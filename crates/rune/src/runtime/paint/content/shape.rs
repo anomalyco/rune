@@ -595,43 +595,99 @@ impl RuntimeCore {
         }
         let n = &self.tree.nodes[i];
         if w > 0.0 && h > 0.0 && let Some(pixels) = &n.vis.pixels {
-            let (rect, crop, border, wrap_param, mip_size, fit_radii) = if let Some(([rx, ry, rw, rh], wrap)) = n.vis.pixels_wrap {
-                let (bx, by, bw, bh) = (r[0] + rx * k_px, r[1] + ry * k_px, rw * k_px, rh * k_px);
-                let ok = bw > 0.0 && bh > 0.0 && bx.is_finite() && by.is_finite() && bw.is_finite() && bh.is_finite();
-                let mode = match wrap {
-                    crate::PixelsWrap::Extend => crate::render::shader_consts::IMAGE_WRAP_EXTEND as f32,
-                    crate::PixelsWrap::Repeat => crate::render::shader_consts::IMAGE_WRAP_REPEAT as f32,
-                    crate::PixelsWrap::Mirror => crate::render::shader_consts::IMAGE_WRAP_MIRROR as f32,
-                };
-                let span = if ok { [0.0, 0.0, 1.0, 1.0] } else { [0.0; 4] };
-                ([r[0], r[1], w, h], span, [bx, by, bw, bh], mode, [bw, bh], false)
-            } else {
-                let snap_u = if snaps && cover.is_none() { (1.0 - (sc - 1.0).abs() * 32.0).clamp(0.0, 1.0) } else { 0.0 };
-                let exact_size = [(r_exact[2] - r_exact[0]).max(0.0), (r_exact[3] - r_exact[1]).max(0.0)];
+            let pixels_fit = n.vis.pixels_fit;
+            let surface_place = n.vis.surface_place;
+            let image_filter = n.vis.image_filter;
+            let snap_u = if snaps && cover.is_none() { (1.0 - (sc - 1.0).abs() * 32.0).clamp(0.0, 1.0) } else { 0.0 };
+            let exact_size = [(r_exact[2] - r_exact[0]).max(0.0), (r_exact[3] - r_exact[1]).max(0.0)];
+            let fit_for = |px_size: (u32, u32)| {
                 let (rect, crop) = crate::pixels::fit_in_exact(
-                    n.vis.pixels_fit,
-                    n.vis.surface_place,
+                    pixels_fit,
+                    surface_place,
                     [r[0], r[1], w, h],
                     exact_size,
-                    pixels.size(),
+                    px_size,
                     snap_u,
                 );
                 let span = [crop[2] - crop[0], crop[3] - crop[1]];
                 // The mip covers the whole image's drawn size, not just its visible window.
                 let mip = if span[0] > 0.0 && span[1] > 0.0 { [rect[2] / span[0], rect[3] / span[1]] } else { [0.0; 2] };
-                (rect, crop, [0.0; 4], 1.0, mip, n.vis.pixels_fit.is_some())
+                (rect, crop, span, mip)
             };
-            let span = [crop[2] - crop[0], crop[3] - crop[1]];
+            let is_wrap = n.vis.pixels_wrap.is_some();
+            let (mut rect, mut crop, border, wrap_param, mip_size, fit_radii, size_before) =
+                if let Some(([rx, ry, rw, rh], wrap)) = n.vis.pixels_wrap {
+                    let (bx, by, bw, bh) = (r[0] + rx * k_px, r[1] + ry * k_px, rw * k_px, rh * k_px);
+                    let ok = bw > 0.0 && bh > 0.0 && bx.is_finite() && by.is_finite() && bw.is_finite() && bh.is_finite();
+                    let mode = match wrap {
+                        crate::PixelsWrap::Extend => crate::render::shader_consts::IMAGE_WRAP_EXTEND as f32,
+                        crate::PixelsWrap::Repeat => crate::render::shader_consts::IMAGE_WRAP_REPEAT as f32,
+                        crate::PixelsWrap::Mirror => crate::render::shader_consts::IMAGE_WRAP_MIRROR as f32,
+                    };
+                    let span = if ok { [0.0, 0.0, 1.0, 1.0] } else { [0.0; 4] };
+                    ([r[0], r[1], w, h], span, [bx, by, bw, bh], mode, [bw, bh], false, (0, 0))
+                } else if pixels_fit.is_some() {
+                    let sz = pixels.size();
+                    let (rect, crop, _, mip) = fit_for(sz);
+                    (rect, crop, [0.0; 4], 1.0, mip, true, sz)
+                } else {
+                    ([r[0], r[1], w, h], [0.0, 0.0, 1.0, 1.0], [0.0; 4], 1.0, [w, h], false, (0, 0))
+                };
+            let mut span = [crop[2] - crop[0], crop[3] - crop[1]];
+            let mut placed = if rect[2] > 0.0 && rect[3] > 0.0 && span[0] > 0.0 && span[1] > 0.0 {
+                self.images.place_at_filtered_held(pixels, mip_size, Some(now), image_filter)
+            } else {
+                None
+            };
+            // Reconcile `fit_in_exact` against the exact frame placed by `place_at_filtered_held`
+            // so a concurrent worker resize between `pixels.size()` and placement can never pair a
+            // stale `Instance::rect` with the new generation's `Held` token.
+            if !is_wrap
+                && pixels_fit.is_some()
+                && let Some((img_premul, img_size)) = placed.as_ref().map(|(img, _, _)| (img.premultiplied, (img.rect[2], img.rect[3])))
+            {
+                if !img_premul {
+                    if img_size != size_before {
+                        (rect, crop, span, _) = fit_for(img_size);
+                    }
+                } else {
+                    let size_after = pixels.size();
+                    if size_after != size_before {
+                        if size_after.0 > 0 && size_after.1 > 0 {
+                            let mip2;
+                            (rect, crop, span, mip2) = fit_for(size_after);
+                            placed = if rect[2] > 0.0 && rect[3] > 0.0 && span[0] > 0.0 && span[1] > 0.0 {
+                                self.images.place_at_filtered_held(pixels, mip2, Some(now), image_filter)
+                            } else {
+                                None
+                            };
+                            if let Some((img2, _, held2)) = &mut placed {
+                                if !img2.premultiplied {
+                                    let ps = (img2.rect[2], img2.rect[3]);
+                                    if ps != size_after {
+                                        (rect, crop, span, _) = fit_for(ps);
+                                    }
+                                } else if pixels.size() != size_after
+                                    || held2.as_ref().is_some_and(|h| !self.images.can_hold(h))
+                                {
+                                    *held2 = None;
+                                }
+                            }
+                        } else if let Some((_, _, held)) = &mut placed {
+                            *held = None;
+                        }
+                    } else if let Some((_, _, held)) = &mut placed
+                        && (size_before == (0, 0)
+                            || held.as_ref().is_some_and(|h| !self.images.can_hold(h)))
+                    {
+                        *held = None;
+                    }
+                }
+            }
             if rect[2] > 0.0 && rect[3] > 0.0 && span[0] > 0.0 && span[1] > 0.0
-                && let Some((image, next, held)) = self.images.place_at_filtered_held(
-                    pixels,
-                    mip_size,
-                    Some(now),
-                    n.vis.image_filter,
-                )
+                && let Some((image, next, held)) = placed
             {
                 self.paint.node_image = held.map_or(paint_keep::NodeImage::Unkeepable, paint_keep::NodeImage::Held);
-                let image_filter = n.vis.image_filter;
                 let pixels_tint = n.vis.pixels_tint;
                 let ignores_invert = n.ignores_invert_colors();
                 if let Some(at) = next {

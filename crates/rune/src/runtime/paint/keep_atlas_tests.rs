@@ -9,35 +9,46 @@ const VP_W: f32 = 1400.0;
 const VP_H: f32 = 760.0;
 const BG: Color = Color { r: 0.08, g: 0.09, b: 0.11, a: 1.0 };
 
-fn fill_atlas_to_two_pages(ts: &mut crate::text::TextSystem) {
+fn fill_atlas_to_pages(ts: &mut crate::text::TextSystem, target_pages: usize) {
     let mut quads = Vec::new();
-    let sample = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
-    for step in 0..200u32 {
-        if ts.atlas.page_count() >= 2 {
+    let sample = "ABCDEFGH";
+    for step in 0..400u32 {
+        if ts.atlas.page_count() >= target_pages {
             break;
         }
-        let sz = 220.0 + step as f32 * 2.0;
+        let sz = 180.0 + step as f32 * 0.5;
         ts.glyphs(sample, TextStyle::new(sz, 400.0), 1.0, [0.0, 0.0], &mut quads);
     }
-    assert_eq!(ts.atlas.page_count(), 2, "setup must open secondary atlas page");
-    assert_eq!(ts.atlas.resets(), 0, "setup must not evict page 0");
+    assert_eq!(ts.atlas.page_count(), target_pages, "setup must open {target_pages} atlas pages");
+}
 
-    // Leave ~220-288 rows free on page 1 so a first 140px line lands on page 1 (marking page 1
-    // `Use::ThisFrame`) and subsequent 140px lines overflow page 1 and evict page 0 mid-frame.
-    for step in 0..200u32 {
-        if ts.atlas.page_rows(1) >= 1760 {
+fn fill_atlas_page_near_full(ts: &mut crate::text::TextSystem, page: usize) {
+    let mut quads = Vec::new();
+    let sample = "ABCDEFGH";
+    // Leave ~128-208 rows free on `page` so a first 140px line lands on it (marking it
+    // `Use::ThisFrame`) and subsequent 140px lines overflow it and evict an older page mid-frame.
+    for step in 0..800u32 {
+        if ts.atlas.page_rows(page) >= 1840 {
             break;
         }
-        let sz = 48.0 + step as f32 * 0.5;
+        let sz = 40.0 + step as f32 * 0.05;
         ts.glyphs(sample, TextStyle::new(sz, 400.0), 1.0, [0.0, 0.0], &mut quads);
     }
-    assert_eq!(ts.atlas.page_count(), 2, "page 1 must stay the second page");
-    assert_eq!(ts.atlas.resets(), 0, "fine fill must not evict page 0");
     assert!(
-        ts.atlas.page_rows(1) >= 1760 && ts.atlas.page_rows(1) < 1920,
-        "unexpected page 1 row fill: {}",
-        ts.atlas.page_rows(1),
+        ts.atlas.page_rows(page) >= 1840 && ts.atlas.page_rows(page) < 1920,
+        "unexpected page {page} row fill: {}",
+        ts.atlas.page_rows(page),
     );
+}
+
+fn fill_atlas_to_steady_pages(ts: &mut crate::text::TextSystem) {
+    let steady = ts.atlas.steady_pages();
+    let last = steady - 1;
+    fill_atlas_to_pages(ts, steady);
+    assert_eq!(ts.atlas.resets(), 0, "setup must not evict page 0");
+    fill_atlas_page_near_full(ts, last);
+    assert_eq!(ts.atlas.page_count(), steady, "page {last} must stay the final steady page");
+    assert_eq!(ts.atlas.resets(), 0, "fine fill must not evict page 0");
 }
 
 fn render_cpu<S: 'static>(rt: &Runtime<S>, w: u32, h: u32) -> Vec<u8> {
@@ -130,7 +141,7 @@ fn mid_frame_atlas_eviction_invalidates_paint_keep_and_matches_fresh() {
     for rt in [&mut strict, &mut copy, &mut fresh] {
         rt.frame(0.0);
         rt.frame(dt);
-        fill_atlas_to_two_pages(&mut rt.core_mut().text);
+        fill_atlas_to_steady_pages(&mut rt.core_mut().text);
         rt.frame(dt);
     }
     copy.core_mut().paint.keep.force_copy = true;
@@ -242,7 +253,7 @@ fn mid_frame_atlas_eviction_invalidates_scroll_shifted_paint_keep() {
     for rt in [&mut strict, &mut copy, &mut fresh] {
         rt.frame(0.0);
         rt.frame(dt);
-        fill_atlas_to_two_pages(&mut rt.core_mut().text);
+        fill_atlas_to_steady_pages(&mut rt.core_mut().text);
         rt.frame(dt);
     }
     copy.core_mut().paint.keep.force_copy = true;
@@ -355,39 +366,16 @@ fn mid_frame_atlas_eviction_keeps_copied_prefix_valid_and_repaints_evicted_suffi
 
     // Place bottom_placeholder & bottom_cached on page 0, fill page 0 to open page 1, then
     // populate top_bubble on page 1 so copying top_bubble touches page 1 while the suffix stays
-    // on page 0.
+    // on page 0, and fill through the final steady page so a stream burst evicts page 0 mid-frame.
     for rt in [&mut strict, &mut copy, &mut fresh] {
         rt.frame(0.0);
-        let mut quads = Vec::new();
-        for step in 0..200u32 {
-            if rt.core().text.atlas.page_count() >= 2 {
-                break;
-            }
-            let sz = 220.0 + step as f32 * 2.0;
-            rt.core_mut().text.glyphs(
-                "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789",
-                TextStyle::new(sz, 400.0),
-                1.0,
-                [0.0, 0.0],
-                &mut quads,
-            );
-        }
-        assert_eq!(rt.core().text.atlas.page_count(), 2);
+        fill_atlas_to_pages(&mut rt.core_mut().text, 2);
         rt.update(|s, _| s.top_text = "espero Pensando contexto".into());
         rt.frame(dt);
-        for step in 0..200u32 {
-            if rt.core().text.atlas.page_rows(1) >= 1760 {
-                break;
-            }
-            let sz = 48.0 + step as f32 * 0.5;
-            rt.core_mut().text.glyphs(
-                "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789",
-                TextStyle::new(sz, 400.0),
-                1.0,
-                [0.0, 0.0],
-                &mut quads,
-            );
-        }
+        let steady = rt.core().text.atlas.steady_pages();
+        fill_atlas_to_pages(&mut rt.core_mut().text, steady);
+        fill_atlas_page_near_full(&mut rt.core_mut().text, steady - 1);
+        assert_eq!(rt.core().text.atlas.page_count(), steady);
         assert_eq!(rt.core().text.atlas.resets(), 0);
         rt.frame(dt);
     }
@@ -673,39 +661,16 @@ fn scoped_paint_keep_survives_single_page_eviction_across_frames_and_mid_frame()
     let mut fresh = Runtime::new(init(), view, (VP_W, VP_H), Env::new(true, 1.0));
 
     // Seed evicted_p0 on page 0, fill page 0 to open page 1, then populate surviving_p1 on page 1
-    // and leave ~220-288 rows free on page 1 so a stream burst evicts page 0 mid-frame.
+    // and fill through the final steady page so a stream burst evicts page 0 mid-frame.
     for rt in [&mut strict, &mut copy, &mut fresh] {
         rt.frame(0.0);
-        let mut quads = Vec::new();
-        for step in 0..200u32 {
-            if rt.core().text.atlas.page_count() >= 2 {
-                break;
-            }
-            let sz = 220.0 + step as f32 * 2.0;
-            rt.core_mut().text.glyphs(
-                "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789",
-                TextStyle::new(sz, 400.0),
-                1.0,
-                [0.0, 0.0],
-                &mut quads,
-            );
-        }
-        assert_eq!(rt.core().text.atlas.page_count(), 2);
+        fill_atlas_to_pages(&mut rt.core_mut().text, 2);
         rt.update(|s, _| s.surviving_text = "Surviving Page One Chrome Label 01234567".into());
         rt.frame(dt);
-        for step in 0..200u32 {
-            if rt.core().text.atlas.page_rows(1) >= 1760 {
-                break;
-            }
-            let sz = 48.0 + step as f32 * 0.5;
-            rt.core_mut().text.glyphs(
-                "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789",
-                TextStyle::new(sz, 400.0),
-                1.0,
-                [0.0, 0.0],
-                &mut quads,
-            );
-        }
+        let steady = rt.core().text.atlas.steady_pages();
+        fill_atlas_to_pages(&mut rt.core_mut().text, steady);
+        fill_atlas_page_near_full(&mut rt.core_mut().text, steady - 1);
+        assert_eq!(rt.core().text.atlas.page_count(), steady);
         assert_eq!(rt.core().text.atlas.resets(), 0);
         rt.frame(dt);
     }
@@ -758,21 +723,22 @@ fn scoped_paint_keep_survives_single_page_eviction_across_frames_and_mid_frame()
             s.stream_size = 14.0;
         });
         rt.frame(dt);
+        let overflow_pages = rt.core().text.atlas.steady_pages() + 1;
+        fill_atlas_to_pages(&mut rt.core_mut().text, overflow_pages);
+        let overflow_idx = overflow_pages - 1;
         let mut quads = Vec::new();
         for step in 0..200u32 {
-            if rt.core().text.atlas.page_count() >= 3 {
+            if rt.core().text.atlas.page_rows(overflow_idx) >= 800 {
                 break;
             }
-            let sz = 220.0 + step as f32 * 2.0;
-            rt.core_mut().text.glyphs(
-                "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789",
-                TextStyle::new(sz, 400.0),
-                1.0,
-                [0.0, 0.0],
-                &mut quads,
-            );
+            let sz = 64.0 + step as f32 * 0.25;
+            rt.core_mut().text.glyphs("ABCDEFGH", TextStyle::new(sz, 400.0), 1.0, [0.0, 0.0], &mut quads);
         }
-        assert_eq!(rt.core().text.atlas.page_count(), 3, "filler must mark page 0 full and open overflow page 2");
+        assert_eq!(
+            rt.core().text.atlas.page_count(),
+            overflow_pages,
+            "filler must mark all steady pages full and open an overflow page",
+        );
         rt.frame(dt);
     }
     // Re-warm PaintKeep on a clean frame with both pages 0 & 1 full (and page 2 reclaimed above),

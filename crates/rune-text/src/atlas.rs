@@ -473,8 +473,9 @@ impl Atlas {
     }
 
     /// Steady-state shelf page budget for the current smoothing mode.
+    #[doc(hidden)]
     #[inline]
-    pub(super) fn steady_pages(&self) -> usize {
+    pub fn steady_pages(&self) -> usize {
         if self.lcd { MAX_STEADY_PAGES_LCD } else { MAX_STEADY_PAGES }
     }
 
