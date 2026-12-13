@@ -80,10 +80,11 @@ fn live_width_spring_bumps_live_layout_gen_only_and_is_paced_while_live_text_sta
         "geometry-only live_width spring must not trigger urgent_non_commit",
     );
 
-    // Geometry-only live_width spring enters Defer without Frame-0 SyncNow or an 80 ms timer.
+    // Geometry-only live_width spring enters Defer without Frame-0 SyncNow or an 80 ms timer;
+    // deadline() exposes strictly the 1000 ms safety cap.
     assert!(link.update_paced(rt.core_mut(), &mut throttle, t0).is_none());
-    assert_eq!(throttle, State::Defer { started_at: t0 });
-    assert_eq!(throttle.deadline(), None);
+    assert_eq!(throttle, State::Defer { cap_due: t0 + MOTION_MAX_DEFER });
+    assert_eq!(throttle.deadline(), Some(t0 + MOTION_MAX_DEFER));
 
     let layout_gen1 = rt.core().frame.live_layout_gen;
     rt.frame(1.0 / 60.0);
@@ -95,7 +96,7 @@ fn live_width_spring_bumps_live_layout_gen_only_and_is_paced_while_live_text_sta
             .is_none(),
         "consecutive live_width spring ticks must remain deferred",
     );
-    assert_eq!(throttle.deadline(), None);
+    assert_eq!(throttle.deadline(), Some(t0 + MOTION_MAX_DEFER));
 
     // Genuine LiveText mutation still increments `live_text_gen` and flushes urgently at 0 ms.
     let t_text = t0 + Duration::from_millis(24);
@@ -321,12 +322,16 @@ fn motion_defer_holds_past_80ms_without_timer_honors_1000ms_cap_and_flushes_urge
         live_w: LiveValue<f32>,
         modal_open: bool,
         edit: TextEdit,
+        slider_val: f64,
+        checked: bool,
+        selected: bool,
+        expanded: bool,
     }
 
     fn view(s: &App, _: &mut Cx<App>) -> El {
         let mut root = col()
             .key("root")
-            .size(360.0, 220.0)
+            .size(360.0, 280.0)
             .child(
                 el().key("pane")
                     .role("region")
@@ -341,6 +346,34 @@ fn motion_defer_holds_past_80ms_without_timer_honors_1000ms_cap_and_flushes_urge
                     .single_line()
                     .w(200.0)
                     .on_edit(|s: &mut App| &mut s.edit),
+            )
+            .child(
+                el().key("vol")
+                    .role("slider")
+                    .label("Volume")
+                    .range_value(s.slider_val, 0.0, 100.0)
+                    .size(120.0, 20.0),
+            )
+            .child(
+                el().key("chk")
+                    .role("checkbox")
+                    .label("Mute")
+                    .checked(s.checked)
+                    .size(80.0, 20.0),
+            )
+            .child(
+                el().key("tab-item")
+                    .role("tab")
+                    .label("Details")
+                    .focus_selected(s.selected)
+                    .size(80.0, 20.0),
+            )
+            .child(
+                el().key("disclosure")
+                    .role("button")
+                    .label("Options")
+                    .expanded(s.expanded)
+                    .size(80.0, 20.0),
             );
         if s.modal_open {
             root = root.child(
@@ -360,9 +393,13 @@ fn motion_defer_holds_past_80ms_without_timer_honors_1000ms_cap_and_flushes_urge
             live_w: live_w.clone(),
             modal_open: false,
             edit: TextEdit::default(),
+            slider_val: 25.0,
+            checked: false,
+            selected: false,
+            expanded: false,
         },
         view,
-        (360.0, 220.0),
+        (360.0, 280.0),
         Env::new(true, 1.0),
     );
     rt.frame(0.0);
@@ -381,7 +418,8 @@ fn motion_defer_holds_past_80ms_without_timer_honors_1000ms_cap_and_flushes_urge
     assert!(!d.urgent_semantic_dirty);
     assert!(d.geometry_dirty);
 
-    // Frame 0 through 999 ms stay deferred with ZERO mid-animation fires and deadline == None.
+    // Frame 0 through 999 ms stay deferred with ZERO mid-animation fires; deadline is strictly
+    // the 1000 ms safety cap (never 80 ms).
     for ms in [0u64, 16, 80, 160, 500, 999] {
         rt.frame(1.0 / 60.0);
         // Keep the spring perpetually active for the cap test.
@@ -394,7 +432,7 @@ fn motion_defer_holds_past_80ms_without_timer_honors_1000ms_cap_and_flushes_urge
             "geometry-only motion at +{ms} ms must hold in Defer without mid-animation flush",
         );
         assert!(throttle.is_deferred());
-        assert_eq!(throttle.deadline(), None);
+        assert_eq!(throttle.deadline(), Some(t0 + MOTION_MAX_DEFER));
     }
 
     // At 1000 ms (MOTION_MAX_DEFER), perpetual motion flushes once so screen readers never starve.
@@ -403,11 +441,12 @@ fn motion_defer_holds_past_80ms_without_timer_honors_1000ms_cap_and_flushes_urge
         link.update_paced(rt.core_mut(), &mut throttle, t_cap).is_some(),
         "1000 ms perpetual-motion safety cap must flush",
     );
-    assert_eq!(throttle, State::Defer { started_at: t_cap });
-    assert_eq!(throttle.deadline(), None);
+    assert_eq!(throttle, State::Defer { cap_due: t_cap + MOTION_MAX_DEFER });
+    assert_eq!(throttle.deadline(), Some(t_cap + MOTION_MAX_DEFER));
 
-    // Urgent semantic changes still flush immediately (0 ms) while motion stays active:
-    // focus move, input value edit, modal open, and announcement.
+    // Urgent semantic & interactive control changes flush immediately (0 ms) during motion:
+    // focus, input edit, slider value, checkbox toggle, selection, non-modal expanded, modal,
+    // and announcement.
     live_w.set(240.0);
     let _ = rt.update_if(|_, tx| {
         tx.focus("editor", true);
@@ -433,10 +472,46 @@ fn motion_defer_holds_past_80ms_without_timer_honors_1000ms_cap_and_flushes_urge
         "focused input edit must flush immediately during deferred motion",
     );
 
+    rt.update(|s, _| s.slider_val = 75.0);
+    rt.frame(1.0 / 60.0);
+    assert!(dirty_state(rt.core().semantic_view()).urgent_semantic_dirty);
+    assert!(
+        link.update_paced(rt.core_mut(), &mut throttle, t_cap + Duration::from_millis(20))
+            .is_some(),
+        "slider numeric value change must flush immediately during deferred motion",
+    );
+
+    rt.update(|s, _| s.checked = true);
+    rt.frame(1.0 / 60.0);
+    assert!(dirty_state(rt.core().semantic_view()).urgent_semantic_dirty);
+    assert!(
+        link.update_paced(rt.core_mut(), &mut throttle, t_cap + Duration::from_millis(24))
+            .is_some(),
+        "checkbox toggled change must flush immediately during deferred motion",
+    );
+
+    rt.update(|s, _| s.selected = true);
+    rt.frame(1.0 / 60.0);
+    assert!(dirty_state(rt.core().semantic_view()).urgent_semantic_dirty);
+    assert!(
+        link.update_paced(rt.core_mut(), &mut throttle, t_cap + Duration::from_millis(28))
+            .is_some(),
+        "selected state change must flush immediately during deferred motion",
+    );
+
+    rt.update(|s, _| s.expanded = true);
+    rt.frame(1.0 / 60.0);
+    assert!(dirty_state(rt.core().semantic_view()).urgent_semantic_dirty);
+    assert!(
+        link.update_paced(rt.core_mut(), &mut throttle, t_cap + Duration::from_millis(32))
+            .is_some(),
+        "non-modal expanded/collapsed toggle must flush immediately during deferred motion",
+    );
+
     rt.update(|s, _| s.modal_open = true);
     rt.frame(1.0 / 60.0);
     assert!(
-        link.update_paced(rt.core_mut(), &mut throttle, t_cap + Duration::from_millis(24))
+        link.update_paced(rt.core_mut(), &mut throttle, t_cap + Duration::from_millis(36))
             .is_some(),
         "modal open must flush immediately during deferred motion",
     );
@@ -447,7 +522,7 @@ fn motion_defer_holds_past_80ms_without_timer_honors_1000ms_cap_and_flushes_urge
     });
     rt.frame(1.0 / 60.0);
     assert!(
-        link.update_paced(rt.core_mut(), &mut throttle, t_cap + Duration::from_millis(32))
+        link.update_paced(rt.core_mut(), &mut throttle, t_cap + Duration::from_millis(40))
             .is_some(),
         "Tx::announce must flush immediately during deferred motion",
     );
@@ -455,7 +530,7 @@ fn motion_defer_holds_past_80ms_without_timer_honors_1000ms_cap_and_flushes_urge
     // Close modal and settle motion: clearing motion flushes final bounds and returns to Rest.
     rt.update(|s, _| s.modal_open = false);
     rt.frame(1.0 / 60.0);
-    let _ = link.update_paced(rt.core_mut(), &mut throttle, t_cap + Duration::from_millis(40));
+    let _ = link.update_paced(rt.core_mut(), &mut throttle, t_cap + Duration::from_millis(44));
     live_w.set(200.0);
     rt.frame(1.0 / 60.0);
     assert!(

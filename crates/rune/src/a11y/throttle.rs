@@ -3,8 +3,8 @@
 //! At rest every host turn syncs tree changes immediately. While non-streaming motion runs
 //! (scroll momentum, pointer/payload drag, layout/size springs, window motion, or non-streaming
 //! animation tracks), geometry-only updates hold in [`State::Defer`] without firing a Frame-0
-//! sync or arming an 80 ms mid-animation wake timer (`deadline() == None`), flushing once motion
-//! clears (with a [`MOTION_MAX_DEFER`] 1000 ms safety cap for genuinely perpetual motion so
+//! sync or arming an 80 ms mid-animation wake timer (exposing only the [`MOTION_MAX_DEFER`]
+//! 1000 ms safety-cap deadline), flushing once motion clears or when the 1000 ms cap expires so
 //! screen readers never starve). Pure `GROWTH | REVEAL` streaming and back-to-back unprompted
 //! background/poll commits (`CommitWhy::POLL | CommitWhy::RETAINED` without `CommitWhy::INPUT`
 //! or layout reset) are paced to [`SYNC_INTERVAL`] (80 ms, adaptive up to
@@ -46,10 +46,11 @@ pub(crate) enum State {
     #[default]
     Rest,
     /// Geometry-only updates are deferred while active motion runs (`motion == true` and
-    /// `!urgent`). Arms no mid-animation wake timer (`deadline() == None`) and flushes once
-    /// motion clears or when continuous motion reaches [`MOTION_MAX_DEFER`] (1000 ms) from
-    /// `started_at`.
-    Defer { started_at: Instant },
+    /// `!urgent`). Never arms an 80 ms mid-animation timer: exposes only the guaranteed
+    /// [`MOTION_MAX_DEFER`] (1000 ms) safety-cap deadline `cap_due` via [`Self::deadline`] so
+    /// finite animations flush cleanly on settle while genuinely perpetual motion can never
+    /// starve assistive clients even across `Unchanged` turns.
+    Defer { cap_due: Instant },
     /// Synced while `GROWTH | REVEAL` streaming was active at `last_sync`;
     /// no update is currently held.
     Cooldown { last_sync: Instant },
@@ -66,17 +67,16 @@ pub(crate) enum State {
 }
 
 impl State {
-    /// Wake deadline for a held streaming or poll-commit update, so the event loop flushes even
-    /// when frames stop arriving. Returns `None` in [`State::Defer`] so active motion never
-    /// arms an 80 ms mid-animation wake timer.
+    /// Wake deadline for a held update, so the event loop flushes even when frames stop arriving
+    /// or remain `FrameOutcome::Unchanged`. In [`State::Defer`] this is strictly the
+    /// [`MOTION_MAX_DEFER`] (1000 ms) safety cap — never an 80 ms mid-animation timer.
     #[inline]
     pub(crate) fn deadline(&self) -> Option<Instant> {
         match *self {
-            Self::Holding { due } | Self::HoldingCommit { due } => Some(due),
-            Self::Rest
-            | Self::Defer { .. }
-            | Self::Cooldown { .. }
-            | Self::CommitCooldown { .. } => None,
+            Self::Defer { cap_due: due } | Self::Holding { due } | Self::HoldingCommit { due } => {
+                Some(due)
+            }
+            Self::Rest | Self::Cooldown { .. } | Self::CommitCooldown { .. } => None,
         }
     }
 
@@ -101,8 +101,8 @@ impl State {
             Self::Cooldown { last_sync } | Self::CommitCooldown { last_sync } => {
                 *last_sync = finished_at;
             }
-            Self::Defer { started_at } => {
-                *started_at = finished_at;
+            Self::Defer { cap_due } => {
+                *cap_due = finished_at + MOTION_MAX_DEFER;
             }
             Self::Rest | Self::Holding { .. } | Self::HoldingCommit { .. } => {}
         }
@@ -200,7 +200,7 @@ pub(crate) fn step_with_interval(
             urgent: true,
             ..
         } => {
-            *state = State::Defer { started_at: now };
+            *state = State::Defer { cap_due: now + MOTION_MAX_DEFER };
             Effects::one(Effect::SyncNow)
         }
         Event::Turn {
@@ -209,9 +209,9 @@ pub(crate) fn step_with_interval(
             urgent: false,
             ..
         } => match *state {
-            State::Defer { started_at } => {
-                if now >= started_at + MOTION_MAX_DEFER {
-                    *state = State::Defer { started_at: now };
+            State::Defer { cap_due } => {
+                if now >= cap_due {
+                    *state = State::Defer { cap_due: now + MOTION_MAX_DEFER };
                     Effects::one(Effect::SyncNow)
                 } else {
                     Effects::none()
@@ -222,7 +222,7 @@ pub(crate) fn step_with_interval(
             | State::Holding { .. }
             | State::CommitCooldown { .. }
             | State::HoldingCommit { .. } => {
-                *state = State::Defer { started_at: now };
+                *state = State::Defer { cap_due: now + MOTION_MAX_DEFER };
                 Effects::none()
             }
         },

@@ -140,21 +140,25 @@ impl InhState {
             | (u32::from(direct_parent) << 16)
             | (u32::from(ordered_list) << 17);
         (bits, parent_role as u8).hash(&mut h);
-        // Inside a transform-origin container (`in_transform == true`), `clip` is guaranteed
-        // `None`, every descendant validates its container-local bounds in `node_geom_hash`, and
-        // any `long_field` reading `clip_y` is `F_DYNAMIC`. Omitting raw `shift` and `clip_y`
-        // lets `WalkCache` skip clean subtrees across rigid container translations.
+        // Inside a transform-origin container (`in_transform == true`), every descendant validates
+        // its container-local bounds in `node_geom_hash` and any `long_field` reading `clip_y` is
+        // `F_DYNAMIC`. Omitting raw `shift` and `clip_y` lets `WalkCache` skip clean subtrees
+        // across rigid container translations, while `hash_clip` hashes any descendant
+        // `El::a11y_clip` viewport shifted into the active container/scroll coordinate space so
+        // scrolling or moving a clip viewport relative to its children still invalidates cleanly.
         if !self.walk.in_transform {
             (
                 self.walk.shift.map(f64::to_bits),
                 self.walk.clip_y.map(f32::to_bits),
             )
                 .hash(&mut h);
+            self.walk
+                .clip
+                .map(|r| [r.x0, r.y0, r.x1, r.y1].map(f64::to_bits))
+                .hash(&mut h);
+        } else {
+            self.walk.hash_clip(&mut h);
         }
-        self.walk
-            .clip
-            .map(|r| [r.x0, r.y0, r.x1, r.y1].map(f64::to_bits))
-            .hash(&mut h);
         h.finish()
     }
 }

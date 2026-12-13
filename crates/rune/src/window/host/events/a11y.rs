@@ -166,6 +166,15 @@ mod tests {
             turn.should_run(Some(now), now, false, false),
             "due sync_deadline must flush even on an Unchanged turn",
         );
+        let cap_due = now + crate::a11y::throttle::MOTION_MAX_DEFER;
+        assert!(
+            !turn.should_run(Some(cap_due), now + Duration::from_millis(80), false, false),
+            "1000 ms motion cap deadline must not fire at 80 ms on an Unchanged turn",
+        );
+        assert!(
+            turn.should_run(Some(cap_due), cap_due, false, false),
+            "1000 ms motion cap deadline must flush at 1000 ms even on an Unchanged turn",
+        );
         assert!(
             turn.should_run(None, now, true, false),
             "deferred adapter creation must still run",

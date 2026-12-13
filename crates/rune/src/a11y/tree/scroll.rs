@@ -62,7 +62,12 @@ pub(super) fn scrolled(
         let view = host.view();
         if i >= view.nodes().len() { continue; }
         let was_sticky = w.in_sticky;
-        let w = if w.scrolled || was_sticky || w.in_transform || w.clip.is_some() { walk_at(view, i) } else { w };
+        let is_own_sticky = view.has_anchor(i) || (view.has_sticky() && view.has_sticky_at(i));
+        let w = if w.scrolled || was_sticky || is_own_sticky || w.in_transform || w.clip.is_some() {
+            walk_at(view, i)
+        } else {
+            w
+        };
         let Some(resolved_role) = node::role(view, i) else { continue };
         let mut built = node::build_node(view, i, resolved_role, &w, &rels);
         let nid = view.nodes()[i].id;
@@ -368,7 +373,14 @@ pub(in crate::a11y) fn is_transform_container(
     resolved_role: Role,
     w: &Walk,
 ) -> bool {
-    if w.gone || w.modal_gone || w.in_sticky || w.in_leaf_control || w.clip.is_some() {
+    if w.gone
+        || w.modal_gone
+        || w.in_sticky
+        || w.in_leaf_control
+        || w.clip.is_some()
+        || view.has_anchor(i)
+        || (view.has_sticky() && view.has_sticky_at(i))
+    {
         return false;
     }
     if !is_transform_container_role(resolved_role) {
@@ -407,6 +419,7 @@ fn walk_at(view: SemanticView<'_>, i: usize) -> Walk {
             w.in_leaf_control = true;
         }
     }
+    w.in_sticky = w.in_sticky || view.has_anchor(i) || (has_sticky && view.has_sticky_at(i));
     w
 }
 

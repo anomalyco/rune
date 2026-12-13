@@ -598,28 +598,72 @@ fn scoped_focus_only_with_unrelated_input_help_cut_and_live_geometry() {
 
 #[test]
 fn rigid_container_translation_reuses_walk_cache_emits_affine_translate_and_keeps_world_bounds_identical() {
-    use accesskit::{Affine, Rect};
+    use accesskit::{Affine, Point, Rect};
 
-    fn world_bounds_map(mirror: &TreeMirror) -> FxHashMap<NodeId, Rect> {
+    fn world_transforms(mirror: &TreeMirror) -> FxHashMap<NodeId, Affine> {
         let mut out = FxHashMap::default();
         let Some(root) = mirror.root else { return out };
         let mut stack = vec![(root, Affine::IDENTITY)];
         while let Some((id, parent_tf)) = stack.pop() {
             let Some(node) = mirror.nodes.get(&id) else { continue };
-            // Mirrors `accesskit_consumer::Node::transform()` & `bounding_box()` verbatim:
-            // `acc = parent_tf * self.direct_transform()`, `acc.transform_rect_bbox(raw_bounds)`.
             let tf = match node.transform() {
                 Some(&local) => parent_tf * local,
                 None => parent_tf,
             };
-            if let Some(raw) = node.bounds() {
-                out.insert(id, tf.transform_rect_bbox(raw));
-            }
+            out.insert(id, tf);
             for &child in node.children() {
                 stack.push((child, tf));
             }
         }
         out
+    }
+
+    // Mirrors `accesskit_consumer::Node::hit_test` / `node_at_point` verbatim: root inverse
+    // transform, last-to-first child descent with `child.direct_transform().inverse() * pt`,
+    // and deepest `raw_bounds().contains(pt)` match (excluding non-hit-testable containers).
+    fn node_at_point(mirror: &TreeMirror, screen_pt: Point) -> Option<NodeId> {
+        let root_id = mirror.root?;
+        let root = mirror.nodes.get(&root_id)?;
+        let root_tf = root.transform().copied().unwrap_or(Affine::IDENTITY);
+        enum Frame {
+            Visit(NodeId, Point),
+            Test(NodeId, Point),
+        }
+        let mut stack = vec![Frame::Visit(root_id, root_tf.inverse() * screen_pt)];
+        while let Some(frame) = stack.pop() {
+            match frame {
+                Frame::Test(id, pt) => {
+                    if let Some(n) = mirror.nodes.get(&id)
+                        && n.bounds().is_some_and(|r| r.contains(pt))
+                    {
+                        return Some(id);
+                    }
+                }
+                Frame::Visit(id, pt) => {
+                    let Some(n) = mirror.nodes.get(&id) else { continue };
+                    stack.push(Frame::Test(id, pt));
+                    for &cid in n.children() {
+                        if let Some(child) = mirror.nodes.get(&cid) {
+                            let ctf = child.transform().copied().unwrap_or(Affine::IDENTITY);
+                            stack.push(Frame::Visit(cid, ctf.inverse() * pt));
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    // Mirrors `accesskit_consumer::TextRange::bounding_boxes` for a single LTR character index.
+    fn char_world_box(mirror: &TreeMirror, tfs: &FxHashMap<NodeId, Affine>, run_id: NodeId, char_idx: usize) -> Rect {
+        let n = &mirror.nodes[&run_id];
+        let mut r = n.bounds().expect("TextRun bounds");
+        let pos = f64::from(n.character_positions().expect("positions")[char_idx]);
+        let wid = f64::from(n.character_widths().expect("widths")[char_idx]);
+        let left = r.x0;
+        r.x0 = left + pos;
+        r.x1 = left + pos + wid;
+        tfs[&run_id].transform_rect_bbox(r)
     }
 
     struct PaneApp {
@@ -698,7 +742,12 @@ fn rigid_container_translation_reuses_walk_cache_emits_affine_translate_and_keep
     rt.frame(0.0);
     let (mut link, mut mirror) = activate_mirror(&mut rt);
 
-    let before_world = world_bounds_map(&mirror);
+    let before_tfs = world_transforms(&mirror);
+    let before_world: FxHashMap<NodeId, Rect> = mirror
+        .nodes
+        .iter()
+        .filter_map(|(&id, n)| n.bounds().map(|r| (id, before_tfs[&id].transform_rect_bbox(r))))
+        .collect();
     let run_ids: Vec<NodeId> = mirror
         .nodes
         .iter()
@@ -709,6 +758,15 @@ fn rigid_container_translation_reuses_walk_cache_emits_affine_translate_and_keep
     let link0_id = mirror.by_key("link-0").expect("link-0").0;
     let act0_id = mirror.by_key("act-0").expect("act-0").0;
     let main_id = mirror.by_key("main-content").expect("main-content").0;
+    let txt0_id = mirror.by_key("txt-0").expect("txt-0").0;
+    let run0_id = mirror.nodes[&txt0_id]
+        .children()
+        .iter()
+        .copied()
+        .find(|cid| mirror.nodes.get(cid).is_some_and(|n| n.role() == Role::TextRun))
+        .expect("txt-0 TextRun");
+    let before_char0 = char_world_box(&mirror, &before_tfs, run0_id, 0);
+    let before_char4 = char_world_box(&mirror, &before_tfs, run0_id, 4);
 
     // Slide `main-content` rigidly right by +240 px (exact integer) and +123.45 px (fractional
     // mid-spring offset) without changing `main-content`'s own width or internal layout.
@@ -726,47 +784,167 @@ fn rigid_container_translation_reuses_walk_cache_emits_affine_translate_and_keep
             .expect("translated container must carry Affine::translate")
             .as_coeffs();
         assert!(
-            (coeffs[4] - f64::from(dx)).abs() < 1e-3 && coeffs[5].abs() < 1e-3,
+            (coeffs[4] - f64::from(dx)).abs() < 1e-6 && coeffs[5].abs() < 1e-6,
             "expected Affine::translate(({dx}, 0)), got {coeffs:?}",
         );
         let main_raw = main_node.bounds().expect("main-content bounds");
         assert_eq!((main_raw.x0, main_raw.y0), (0.0, 0.0));
 
         // WalkCache skipped all clean descendants inside `main-content`, and the incremental
-        // TreeUpdate emitted ZERO descendant leaves, links, or `Role::TextRun` nodes!
+        // TreeUpdate emitted ZERO descendant leaves, links, or `Role::TextRun` nodes.
         let stats = rt.core().a11y_last_walk_stats();
         assert!(
             stats.subtrees_skipped >= 1 && stats.nodes_skipped >= 40,
             "expected WalkCache to skip translated container subtree at dx={dx}: {stats:?}",
         );
-        assert!(
-            delta.nodes.iter().any(|(id, _)| *id == main_id),
-            "translated container must be emitted in delta",
-        );
-        assert!(
-            delta.nodes.iter().all(|(_, n)| n.role() != Role::TextRun),
-            "rigid container slide must rebuild 0 Role::TextRun leaves (dx={dx}): {:?}",
-            delta.nodes.iter().map(|(_, n)| (n.role(), n.author_id())).collect::<Vec<_>>(),
-        );
-        assert!(
-            delta.nodes.iter().all(|(id, _)| *id != act0_id && *id != link0_id),
-            "rigid container slide must rebuild 0 descendant buttons/links (dx={dx})",
-        );
+        assert!(delta.nodes.iter().any(|(id, _)| *id == main_id));
+        assert!(delta.nodes.iter().all(|(_, n)| n.role() != Role::TextRun));
+        assert!(delta.nodes.iter().all(|(id, _)| *id != act0_id && *id != link0_id));
 
-        // World-space bounding boxes in the AccessKit consumer coordinate space shift by exact
-        // `(+dx, 0)` for `main-content`, every `Role::TextRun`, every inline `Role::Link`,
-        // and every descendant button.
-        let after_world = world_bounds_map(&mirror);
+        // Exact (< 1e-6) consumer world-space bounding_box(), hit-testing node_at_point(), and
+        // per-character Role::TextRun bounding boxes shift by exact (+dx, 0).
+        let after_tfs = world_transforms(&mirror);
         for &id in [main_id, act0_id, link0_id].iter().chain(run_ids.iter()) {
             let b0 = before_world[&id];
-            let b1 = after_world[&id];
+            let b1 = after_tfs[&id].transform_rect_bbox(mirror.nodes[&id].bounds().expect("bounds"));
             assert!(
-                (b1.x0 - (b0.x0 + f64::from(dx))).abs() < 0.05
-                    && (b1.x1 - (b0.x1 + f64::from(dx))).abs() < 0.05
-                    && (b1.y0 - b0.y0).abs() < 0.05
-                    && (b1.y1 - b0.y1).abs() < 0.05,
+                (b1.x0 - (b0.x0 + f64::from(dx))).abs() < 1e-6
+                    && (b1.x1 - (b0.x1 + f64::from(dx))).abs() < 1e-6
+                    && (b1.y0 - b0.y0).abs() < 1e-6
+                    && (b1.y1 - b0.y1).abs() < 1e-6,
                 "world bounds mismatch for {id:?} at dx={dx}: before={b0:?}, after={b1:?}",
             );
         }
+        for (c_idx, c0) in [(0usize, before_char0), (4usize, before_char4)] {
+            let c1 = char_world_box(&mirror, &after_tfs, run0_id, c_idx);
+            assert!(
+                (c1.x0 - (c0.x0 + f64::from(dx))).abs() < 1e-6
+                    && (c1.x1 - (c0.x1 + f64::from(dx))).abs() < 1e-6
+                    && (c1.y0 - c0.y0).abs() < 1e-6
+                    && (c1.y1 - c0.y1).abs() < 1e-6,
+                "TextRun char {c_idx} box mismatch at dx={dx}: before={c0:?}, after={c1:?}",
+            );
+        }
+        let act0_box = after_tfs[&act0_id].transform_rect_bbox(mirror.nodes[&act0_id].bounds().unwrap());
+        let link0_box = after_tfs[&link0_id].transform_rect_bbox(mirror.nodes[&link0_id].bounds().unwrap());
+        assert_eq!(
+            node_at_point(&mirror, Point::new((act0_box.x0 + act0_box.x1) * 0.5, (act0_box.y0 + act0_box.y1) * 0.5)),
+            Some(act0_id),
+            "hit-test must resolve translated button at dx={dx}",
+        );
+        assert_eq!(
+            node_at_point(&mirror, Point::new((link0_box.x0 + link0_box.x1) * 0.5, (link0_box.y0 + link0_box.y1) * 0.5)),
+            Some(link0_id),
+            "hit-test must resolve translated inline link at dx={dx}",
+        );
     }
+}
+
+#[test]
+fn transform_container_clip_scroll_invalidation_and_sticky_scroller_no_double_translate() {
+    use accesskit::Affine;
+
+    fn view_clip_and_sticky(tick: &u32, _: &mut Cx<u32>) -> El {
+        let mut inner_rows = col().key("inner-rows").w(180.0);
+        for i in 0..8 {
+            inner_rows = inner_rows.child(
+                el().key(format!("srow-{i}"))
+                    .role("button")
+                    .label(format!("Inner {i}"))
+                    .size(160.0, 30.0)
+                    .focusable(true)
+                    .on_press(|_: &mut u32| {}),
+            );
+        }
+        let mut clip_rows = col().key("clip-rows").w(160.0);
+        for i in 0..6 {
+            clip_rows = clip_rows.child(
+                el().key(format!("crow-{i}"))
+                    .role("button")
+                    .label(format!("Clip {i}"))
+                    .size(140.0, 28.0)
+                    .focusable(true)
+                    .on_press(|_: &mut u32| {}),
+            );
+        }
+        row()
+            .key("shell")
+            .size(460.0, 300.0)
+            .child(el().key("spacer").size(40.0, 300.0))
+            .child(
+                col()
+                    .key("pane")
+                    .role("main")
+                    .label("Pane")
+                    .size(400.0, 300.0)
+                    .child(text(format!("tick {tick}")).key("tick").h(20.0))
+                    // Descendant a11y_clip viewport wrapping a scroller inside a transform container.
+                    .child(
+                        col()
+                            .key("clip-vp")
+                            .size(180.0, 60.0)
+                            .a11y_clip()
+                            .child(
+                                col()
+                                    .key("clip-sc")
+                                    .size(180.0, 60.0)
+                                    .scroll(ScrollSpec { stick_bottom: false })
+                                    .child(clip_rows),
+                            ),
+                    )
+                    // Outer scroller containing a sticky nested scroller.
+                    .child(
+                        col()
+                            .key("outer-sc")
+                            .size(200.0, 140.0)
+                            .scroll(ScrollSpec { stick_bottom: false })
+                            .child(
+                                col()
+                                    .key("sticky-sc")
+                                    .size(190.0, 80.0)
+                                    .sticky_top(0.0)
+                                    .scroll(ScrollSpec { stick_bottom: false })
+                                    .child(inner_rows),
+                            )
+                            .child(el().w(190.0).h(400.0)),
+                    ),
+            )
+    }
+
+    let mut rt = Runtime::new(0u32, view_clip_and_sticky, (460.0, 300.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let (mut link, mut mirror) = activate_mirror(&mut rt);
+
+    // 1. Scroll inside the descendant `a11y_clip` viewport + commit: `WalkCache` must invalidate
+    //    clipped bounds (via container-local `hash_clip`) and match `accessibility_tree()` exactly.
+    rt.update(|t, tx| {
+        *t += 1;
+        tx.scroll_to_instant("clip-sc", 0.0, 45.0);
+    });
+    let _ = step_and_assert(&mut rt, &mut link, &mut mirror, "scroll inside a11y_clip under transform");
+    assert!(
+        mirror.by_key("crow-0").unwrap().1.bounds().is_none(),
+        "scrolled-out item above a11y_clip must omit bounds",
+    );
+    assert!(
+        mirror.by_key("crow-2").unwrap().1.bounds().is_some(),
+        "scrolled-in item inside a11y_clip must keep clipped bounds",
+    );
+
+    // 2. Scroll the outer scroller and sticky nested scroller without a commit (`scrolled_only`):
+    //    `sticky-sc` must not double-translate its descendants and must match full walk bit-for-bit.
+    let commits_before = rt.core().commit.commits;
+    let _ = rt.update_if(|_, tx| {
+        tx.scroll_to_instant("outer-sc", 0.0, 60.0);
+        tx.scroll_to_instant("sticky-sc", 0.0, 35.0);
+        false
+    });
+    let _ = step_and_assert(&mut rt, &mut link, &mut mirror, "sticky nested scroller scrolled_only");
+    assert_eq!(rt.core().commit.commits, commits_before, "scrolled_only must not commit");
+    let (_, sticky_sc) = mirror.by_key("sticky-sc").unwrap();
+    let tf = sticky_sc.transform().copied().unwrap_or(Affine::IDENTITY).as_coeffs();
+    assert!(
+        tf[4].abs() < 1e-6 && (tf[5] - (-35.0)).abs() < 1e-6,
+        "sticky scroller transform must be pure scroll offset (-35), never double-translated: {tf:?}",
+    );
 }
