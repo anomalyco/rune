@@ -1,60 +1,74 @@
 use super::{BadgeOp, apply_badge_op};
-use crate::taskbar::AppBadgeError;
+use crate::taskbar::{AppBadge, AppBadgeError};
 
 #[test]
-fn badge_op_maps_positive_counts_to_set_and_zero_or_none_to_clear() {
-    assert_eq!(BadgeOp::from_count(Some(1)), BadgeOp::Set(1));
-    assert_eq!(BadgeOp::from_count(Some(42)), BadgeOp::Set(42));
-    assert_eq!(BadgeOp::from_count(Some(u32::MAX)), BadgeOp::Set(u32::MAX));
-    assert_eq!(BadgeOp::from_count(Some(0)), BadgeOp::Clear);
-    assert_eq!(BadgeOp::from_count(None), BadgeOp::Clear);
+fn badge_op_maps_counts_dot_and_clear_to_badging_api() {
+    assert_eq!(BadgeOp::from_badge(Some(AppBadge::Count(1))), BadgeOp::SetCount(1));
+    assert_eq!(BadgeOp::from_badge(Some(AppBadge::Count(42))), BadgeOp::SetCount(42));
+    assert_eq!(
+        BadgeOp::from_badge(Some(AppBadge::Count(u32::MAX))),
+        BadgeOp::SetCount(u32::MAX)
+    );
+    assert_eq!(BadgeOp::from_badge(Some(AppBadge::Dot)), BadgeOp::SetDot);
+    assert_eq!(BadgeOp::from_badge(Some(AppBadge::Count(0))), BadgeOp::Clear);
+    assert_eq!(BadgeOp::from_badge(None), BadgeOp::Clear);
 
-    assert_eq!(BadgeOp::Set(3).method_name(), "setAppBadge");
+    assert_eq!(BadgeOp::SetCount(3).method_name(), "setAppBadge");
+    assert_eq!(BadgeOp::SetDot.method_name(), "setAppBadge");
     assert_eq!(BadgeOp::Clear.method_name(), "clearAppBadge");
 }
 
 #[test]
 fn apply_badge_op_invokes_matching_method_when_supported() {
     let mut seen = Vec::new();
+    for badge in [
+        Some(AppBadge::Count(7)),
+        Some(AppBadge::Dot),
+        Some(AppBadge::Count(0)),
+        None,
+    ] {
+        assert_eq!(
+            apply_badge_op(badge, true, true, true, |op| {
+                seen.push(op);
+                true
+            }),
+            Ok(())
+        );
+    }
     assert_eq!(
-        apply_badge_op(Some(7), true, true, true, |op| {
-            seen.push(op);
-            true
-        }),
-        Ok(())
+        seen,
+        vec![
+            BadgeOp::SetCount(7),
+            BadgeOp::SetDot,
+            BadgeOp::Clear,
+            BadgeOp::Clear,
+        ]
     );
-    assert_eq!(
-        apply_badge_op(Some(0), true, true, true, |op| {
-            seen.push(op);
-            true
-        }),
-        Ok(())
-    );
-    assert_eq!(
-        apply_badge_op(None, true, true, true, |op| {
-            seen.push(op);
-            true
-        }),
-        Ok(())
-    );
-    assert_eq!(seen, vec![BadgeOp::Set(7), BadgeOp::Clear, BadgeOp::Clear]);
 }
 
 #[test]
 fn apply_badge_op_returns_unsupported_when_navigator_or_api_is_absent() {
     // Missing `navigator`.
     assert_eq!(
-        apply_badge_op(Some(3), false, true, true, |_| panic!("must not invoke")),
+        apply_badge_op(Some(AppBadge::Count(3)), false, true, true, |_| panic!("must not invoke")),
         Err(AppBadgeError::Unsupported)
     );
-    // Missing `navigator.setAppBadge` for positive counts.
     assert_eq!(
-        apply_badge_op(Some(3), true, false, true, |_| panic!("must not invoke")),
+        apply_badge_op(Some(AppBadge::Dot), false, true, true, |_| panic!("must not invoke")),
         Err(AppBadgeError::Unsupported)
     );
-    // Missing `navigator.clearAppBadge` for `Some(0)` and `None`.
+    // Missing `navigator.setAppBadge` for positive counts and dot.
     assert_eq!(
-        apply_badge_op(Some(0), true, true, false, |_| panic!("must not invoke")),
+        apply_badge_op(Some(AppBadge::Count(3)), true, false, true, |_| panic!("must not invoke")),
+        Err(AppBadgeError::Unsupported)
+    );
+    assert_eq!(
+        apply_badge_op(Some(AppBadge::Dot), true, false, true, |_| panic!("must not invoke")),
+        Err(AppBadgeError::Unsupported)
+    );
+    // Missing `navigator.clearAppBadge` for `Some(Count(0))` and `None`.
+    assert_eq!(
+        apply_badge_op(Some(AppBadge::Count(0)), true, true, false, |_| panic!("must not invoke")),
         Err(AppBadgeError::Unsupported)
     );
     assert_eq!(
@@ -63,7 +77,11 @@ fn apply_badge_op_returns_unsupported_when_navigator_or_api_is_absent() {
     );
     // Synchronous JS failure degrades cleanly to `Unsupported`.
     assert_eq!(
-        apply_badge_op(Some(2), true, true, true, |_| false),
+        apply_badge_op(Some(AppBadge::Count(2)), true, true, true, |_| false),
+        Err(AppBadgeError::Unsupported)
+    );
+    assert_eq!(
+        apply_badge_op(Some(AppBadge::Dot), true, true, true, |_| false),
         Err(AppBadgeError::Unsupported)
     );
 }
