@@ -301,7 +301,7 @@ fn idle_nested_scroll_follows_pinned_fold() {
         )
     }
 
-    for (scale, pad) in [(1.25, 0.0), (1.5, 0.0), (2.0, 0.0), (2.0, 12.0)] {
+    for (scale, pad) in [(1.25, 0.0), (1.5, 0.0), (2.0, 0.0), (2.0, 12.0), (1.5, 13.0), (2.0, 12.25), (2.0, 12.125)] {
         let mut rt = Runtime::new((false, pad), view, (400.0, 360.0), Env::new(true, scale));
         rt.text.set_font_smoothing(rune::text::FontSmoothing::On);
         rt.set_paint_keep_strict(true);
@@ -322,7 +322,10 @@ fn idle_nested_scroll_follows_pinned_fold() {
                 let mut lines = [vec![], vec![]];
                 for i in rt.instances.iter().filter(|i| i.params[1] == KIND_GLYPH) {
                     let side = usize::from(i.rect[0] >= 180.0 * scale);
-                    lines[side].push((i.rect[1], i.params[2], i.uv, i.clip[1], i.clip[3]));
+                    // Padding and negative scroll both round half up at rest. The
+                    // resulting one-pixel separation must stay constant in flight.
+                    let dy = if side == 1 && (pad * scale).fract() == 0.5 { 1.0 } else { 0.0 };
+                    lines[side].push((i.rect[1] - dy, i.params[2], i.uv, i.clip[1] - dy, i.clip[3] - dy));
                     fractional |= i.clip[1].fract() != 0.0;
                 }
                 assert!(!lines[0].is_empty());
@@ -344,7 +347,7 @@ fn outer_scroll_takes_over_settling_inner_y_only() {
     }
     // Both inner axes land on half pixels. Interrupt their 80 ms settle
     // with an outer pan, an instant notch, or a fast wheel ease.
-    for (glide, notch) in [(false, false), (false, true), (true, true)] {
+    for (glide, pan) in [(false, Some(2.0)), (false, Some(2.125)), (false, Some(2.25)), (false, None), (true, None)] {
         let mut rt = Runtime::new((), view, (360.0, 300.0), Env::new(true, 2.0));
         rt.set_paint_keep_strict(true);
         rt.set_wheel_glide(glide);
@@ -359,10 +362,10 @@ fn outer_scroll_takes_over_settling_inner_y_only() {
         for _ in 0..3 { rt.frame(dt); }
         let [x0, y0, ..] = rect_for_fill(&rt);
         assert!(x0.fract() != 0.0 && y0.fract() != 0.0);
-        if notch {
-            rt.wheel_event(rune::WheelEvent::new(0.0, -100.0).at(300.0, 160.0).notch(true));
+        if let Some(dy) = pan {
+            rt.wheel(300.0, 160.0, -dy);
         } else {
-            rt.wheel(300.0, 160.0, -2.125);
+            rt.wheel_event(rune::WheelEvent::new(0.0, -100.0).at(300.0, 160.0).notch(true));
         }
         let mut last = y0;
         for f in 0..16 {
@@ -371,17 +374,25 @@ fn outer_scroll_takes_over_settling_inner_y_only() {
             assert_eq!(rt.paint_keep_mismatches(), 0);
             assert_eq!(rt.scroll_offset_f64("inner"), Some((13.25, 13.25)));
             if f == 0 { assert!(x > x0 && x < x0.ceil(), "X settle interrupted: {x0} -> {x}"); }
-            if notch {
+            if let Some(dy) = pan {
+                // The outer pan can land exactly while the child is half a pixel
+                // out, or vice versa. Only the combined position determines rest.
+                let raw = 300.0 - (13.25 + dy) * 2.0;
+                let target = raw.round();
+                if f == 0 {
+                    assert_eq!(y, raw);
+                } else {
+                    assert!((y - last).abs() < 0.1, "dy={dy} frame={f} y={last} -> {y}");
+                    assert!((last.min(target)..=last.max(target)).contains(&y));
+                }
+                if f == 15 { assert_eq!(y, target); }
+            } else {
                 // Chromium accelerates through the fast-snap threshold on the third tick.
                 if !glide || f >= 2 { assert_eq!(y.fract(), 0.0, "glide={glide} frame={f} y={y}"); }
-            } else {
-                // 300 - (13.25 + 2.125) * 2 = 269.25 px, settling to 269, not 269.5.
-                if f == 0 { assert_eq!(y, 269.25); }
-                assert!(y <= last && y >= 269.0, "frame={f} y={last} -> {y}");
             }
             last = y;
         }
-        assert!(last < y0 - 4.0);
+        if pan.is_none() { assert!(last < y0 - 4.0); }
     }
 }
 
@@ -405,5 +416,29 @@ fn pinned_viewport_tracks_presented_bottom() {
         let bottom = 320.0 + 160.0 * ((f + 1) as f32 / 30.0).min(1.0);
         assert!((y + h - bottom).abs() < 0.02, "frame={f} bottom={bottom} row={}", y + h);
         assert_eq!(rt.paint_keep_mismatches(), 0);
+    }
+}
+
+#[test]
+fn held_short_stack_is_pixel_snapped_at_rest() {
+    fn view(tick: &u32, _: &mut Cx<u32>) -> El {
+        let rows = col().w_full().h(199.7).child(el().size(32.0, 16.0).fill(Color::WHITE));
+        col().size(300.0, 300.0)
+            .child(col().key("short").size(200.0, 200.0).scroll(ScrollSpec::stick_bottom()).child(rows))
+            .child(el().key(format!("tick{tick}")).size(2.0, 2.0).transition(rune::Transition::none()))
+    }
+    for (scale, expected) in [(1.5, 0.0), (2.0, 1.0)] {
+        let mut rt = Runtime::new(0, view, (300.0, 300.0), Env::new(true, scale));
+        rt.set_paint_keep_strict(true);
+        rt.frame(0.0);
+        // Repaint after the first frame arms the bottom hold. The 0.3 pt gap
+        // places the rows but is not a running animation.
+        for k in 1..=3 {
+            rt.update(move |tick, _| *tick = k);
+            rt.frame(1.0 / 120.0);
+            assert_eq!(rt.paint_keep_mismatches(), 0);
+            assert_eq!(rt.scroll_offset_f64("short"), Some((0.0, 0.0)));
+            assert_eq!(rect_for_fill(&rt)[1], expected, "scale={scale} frame={k}");
+        }
     }
 }

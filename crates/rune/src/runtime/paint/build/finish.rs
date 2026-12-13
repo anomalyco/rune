@@ -249,13 +249,13 @@ impl RuntimeCore {
             if n.scroll.is_some()
                 && let Some(st) = self.scroll.scrolls.get(&n.id)
             {
-                let offset = self.stuck_offset(i, p.rect.edges()[3]).unwrap_or(st.offset);
+                let (offset, lag) = self.stuck_offset_with_lag(i, p.rect.edges()[3]).unwrap_or((st.offset, 0.0));
                 let held = self.bottom_offset(i, p.rect.edges()[3]).is_some_and(|b| (offset - b).abs() < 0.5);
                 let exact_f64 = offset + f64::from(st.slack.height());
                 let pinned = st.pinned();
                 let (drawn, hold) = st.drawn.draw(exact_f64, st.offset, pinned, s);
-                // Only a displaced pinned offset contributes scene motion of its own.
-                scroll_y = (Some(drawn), offset != st.offset);
+                // A held, slightly short stack can have a negative offset even at rest.
+                scroll_y = (Some(drawn), lag.abs() * f64::from(s) >= f64::from(pixel_snap::RIGID_EPS));
                 let drawn32 = drawn as f32;
                 let wide = drawn != f64::from(drawn32)
                     || drawn.abs() >= crate::el::virtual_list::VIRTUAL_REBASE_THRESHOLD;

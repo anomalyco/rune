@@ -291,25 +291,28 @@ impl RuntimeCore {
                     }
                 }
             } else {
-                let (y_driven, reflow_only_y, hold_corr_y, target_y_end) =
+                let (mut y_driven, mut reflow_only_y, mut hold_corr_y, target_y_end) =
                     self.scroll_rigid_motion_y(i, st, stuck_y);
-                // An idle child sees its ancestor's translation in raw. Drop even an
-                // unfinished local settle so it cannot chase the moving pixel grid.
-                if reflow_only_y {
-                    if pcold.rigid_gliding[1] {
+                if reflow_only_y && pcold.rigid_gliding[1] {
+                    let owners = std::iter::successors(n.parent(), |&p| self.tree.nodes[p].parent())
+                        .map(|p| &self.tree.nodes[p])
+                        .filter(|p| p.scroll.is_some() || p.growth.is_some())
+                        .map(|p| p.id);
+                    let local_phase = drawn_y.is_some_and(|d| (d * f64::from(s)).fract() != 0.0)
+                        || next_cold.snap_phase != pcold.snap_phase;
+                    if local_phase && let Some((moving, held)) = self.paint.pixel_snap.nested_motion_y(owners, raw[1]) {
+                        // The child may still need to settle when the owner lands exactly,
+                        // or already be at rest while the owner is settling.
+                        y_driven = moving;
+                        hold_corr_y = held;
+                        reflow_only_y = !moving;
+                        next_cold.rigid_gliding[1] = false;
+                        next_cold.rigid_corr[1] = 0.0;
+                    } else {
                         self.paint.pixel_snap.inherit_rigid_y(id);
-                        if pcold.rigid_corr[1] != 0.0 && drawn_y.is_some_and(|d| (d * f64::from(s)).fract() != 0.0) {
-                            let owners = std::iter::successors(n.parent(), |&p| self.tree.nodes[p].parent())
-                                .map(|p| &self.tree.nodes[p])
-                                .filter(|p| p.scroll.is_some() || p.growth.is_some())
-                                .map(|p| p.id);
-                            if let Some(c) = self.paint.pixel_snap.inherited_settle_y(owners, raw[1]) {
-                                next_cold.rigid_corr[1] = c;
-                            }
-                        }
-                    } else if self.enclosing_scroll_snapped_y(i) {
-                        self.paint.pixel_snap.snap_rigid_y(id);
                     }
+                } else if reflow_only_y && self.enclosing_scroll_snapped_y(i) {
+                    self.paint.pixel_snap.snap_rigid_y(id);
                 }
                 let direct_y = n.scroll.is_some() && st.user_hand_moving();
                 let target_raw_y = if target_y_end
