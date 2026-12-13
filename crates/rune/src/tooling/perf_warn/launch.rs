@@ -181,9 +181,6 @@ static IMAGE_START_MONOTONIC_NS: std::sync::atomic::AtomicU64 =
 
 #[cfg(target_os = "macos")]
 pub(super) fn macos_image_start_ns() -> (Option<u64>, Option<u64>) {
-    // Keep a live reference to the `__DATA,__mod_init_func` entry so `ld64 -dead_strip`
-    // retains the CGU and constructor when linking downstream binaries from `librune.rlib`.
-    std::hint::black_box(&RECORD_MACOS_IMAGE_START);
     let rt = IMAGE_START_REALTIME_NS.load(std::sync::atomic::Ordering::Acquire);
     let mono = IMAGE_START_MONOTONIC_NS.load(std::sync::atomic::Ordering::Acquire);
     ((rt != IMAGE_START_UNSET).then_some(rt), (mono != IMAGE_START_UNSET).then_some(mono))
@@ -204,6 +201,8 @@ extern "C" fn record_macos_image_start() {
 // SAFETY: Mach-O `__DATA,__mod_init_func` holds C-ABI function pointers invoked by dyld on the
 // main thread before `main`. `record_macos_image_start` calls only `clock_gettime` and two atomic
 // stores, requiring no allocator, locks, or Rust runtime initialization.
+// Never take `&RECORD_MACOS_IMAGE_START`: macOS 13+ `ld-prime` lowers `__DATA,__mod_init_func`
+// into `__TEXT,__init_offsets` and zeroes the original symbol address, breaking `arm64_adrp_lo12`.
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
 #[used]
