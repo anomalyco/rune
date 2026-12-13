@@ -221,7 +221,7 @@ pub use node_graph::{
     COARSE_NUDGE_MULTIPLIER, ChangePhase, ConnectionError, ConnectionRequest, ConnectionRules,
     DEFAULT_EDGE_HIT_TOLERANCE, DEFAULT_GRID_SPACING, DEFAULT_GROUP_SIZE, DEFAULT_NODE_SIZE, DEFAULT_NUDGE_STEP,
     DEFAULT_PORT_RADIUS, DEFAULT_PORT_SNAP_RADIUS, EdgeRouter, EdgeStyle, GraphEdge, GraphEdgeId, GraphNode,
-    GraphNodeId, GraphPortId, GridStyle, GroupPadding, NodeGraph, NodeGraphChange, NodeGraphEffect, NodeGraphEvent,
+    GraphNodeId, GraphPortId, GridStyle, GroupLayout, GroupPadding, NodeGraph, NodeGraphChange, NodeGraphEffect, NodeGraphEvent,
     NodeGraphKeyAction, NodeGraphPhase, NodeGraphState, NodeMove, NodeRenderCtx, PortDirection, PortEndpoint,
     PortSide, PortSpec, PortTone, ViewportSnapshot, connection_count, cubic_bezier_controls, decode_node_graph_key,
     distance_to_edge, distance_to_path, distance_to_segment, edge_label_el_key, edge_midpoint, edge_path, eval_cubic,

@@ -327,6 +327,43 @@ impl GroupPadding {
     }
 }
 
+/// Auto-sized group configuration stored per group node ID on [`NodeGraphState`](super::NodeGraphState).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GroupLayout {
+    /// Inset padding added around member bounds when fitting the group.
+    pub padding: GroupPadding,
+    /// Fallback `[width, height]` in world points used when the group has no non-dragged members.
+    pub fallback_size: [f32; 2],
+}
+
+impl Default for GroupLayout {
+    fn default() -> Self {
+        Self { padding: GroupPadding::default(), fallback_size: DEFAULT_GROUP_SIZE }
+    }
+}
+
+impl GroupLayout {
+    /// Creates a group layout with explicit `padding` and `fallback_size`.
+    pub fn new(padding: GroupPadding, fallback_size: [f32; 2]) -> Self {
+        let w = if fallback_size[0].is_finite() {
+            fallback_size[0].max(24.0)
+        } else {
+            DEFAULT_GROUP_SIZE[0]
+        };
+        let h = if fallback_size[1].is_finite() {
+            fallback_size[1].max(24.0)
+        } else {
+            DEFAULT_GROUP_SIZE[1]
+        };
+        Self { padding, fallback_size: [w, h] }
+    }
+
+    /// Creates a group layout with explicit `padding` and [`DEFAULT_GROUP_SIZE`] fallback size.
+    pub fn with_padding(padding: GroupPadding) -> Self {
+        Self { padding, fallback_size: DEFAULT_GROUP_SIZE }
+    }
+}
+
 /// One positioned node in a [`NodeGraphState`](super::NodeGraphState).
 #[derive(Clone, Debug, PartialEq)]
 pub struct GraphNode {
@@ -335,8 +372,8 @@ pub struct GraphNode {
     pub subtitle: Option<String>,
     /// Position in world points, or relative to [`Self::parent`] when nested.
     pub position: [f32; 2],
-    /// Dimensions `[width, height]` in world points. For auto-sized groups with members this
-    /// tracks the derived bounds; when empty it reverts to the fallback size.
+    /// Dimensions `[width, height]` in world points. For auto-sized groups registered on
+    /// [`NodeGraphState`](super::NodeGraphState), this tracks the derived bounds when non-empty.
     pub size: [f32; 2],
     /// Optional parent node identifier. When set, [`Self::position`] is interpreted relative to
     /// the parent's world position.
@@ -345,11 +382,6 @@ pub struct GraphNode {
     pub draggable: bool,
     pub selectable: bool,
     pub tone: PortTone,
-    /// When `Some`, this node is an auto-sized group whose bounds derive bottom-up from its
-    /// non-dragged members plus this inset padding.
-    pub group_padding: Option<GroupPadding>,
-    /// Fallback `[width, height]` used when an auto-sized group has no non-dragged members.
-    pub(crate) fallback_size: [f32; 2],
 }
 
 impl GraphNode {
@@ -363,8 +395,8 @@ impl GraphNode {
         Self::new_inner(id.into(), title.into(), position)
     }
 
-    /// Creates an auto-sized group node at `position` with [`DEFAULT_GROUP_SIZE`] fallback size
-    /// and default [`GroupPadding`].
+    /// Creates a node pre-sized to [`DEFAULT_GROUP_SIZE`] for registering with
+    /// [`NodeGraphState::add_group`](super::NodeGraphState::add_group).
     #[inline]
     pub fn group(
         id: impl Into<GraphNodeId>,
@@ -373,8 +405,6 @@ impl GraphNode {
     ) -> Self {
         let mut node = Self::new_inner(id.into(), title.into(), position);
         node.size = DEFAULT_GROUP_SIZE;
-        node.fallback_size = DEFAULT_GROUP_SIZE;
-        node.group_padding = Some(GroupPadding::default());
         node
     }
 
@@ -390,28 +420,7 @@ impl GraphNode {
             draggable: true,
             selectable: true,
             tone: PortTone::Neutral,
-            group_padding: None,
-            fallback_size: DEFAULT_NODE_SIZE,
         }
-    }
-
-    /// Marks this node as an auto-sized group using default [`GroupPadding`] if not already set.
-    pub fn as_group(mut self) -> Self {
-        if self.group_padding.is_none() {
-            self.group_padding = Some(GroupPadding::default());
-        }
-        self
-    }
-
-    /// Marks this node as an auto-sized group with explicit `padding`.
-    pub fn group_padding(mut self, padding: GroupPadding) -> Self {
-        self.group_padding = Some(padding);
-        self
-    }
-
-    /// Returns `true` when this node is an auto-sized group container.
-    pub fn is_group(&self) -> bool {
-        self.group_padding.is_some()
     }
 
     /// Sets an optional secondary line shown under the default node card's title.
@@ -422,12 +431,10 @@ impl GraphNode {
     }
 
     /// Sets the node's `[width, height]` in world points (clamped to positive finite values).
-    /// For auto-sized groups this also sets the fallback size used when the group has no members.
     pub fn size(mut self, width: f32, height: f32) -> Self {
         let w = if width.is_finite() { width.max(24.0) } else { DEFAULT_NODE_SIZE[0] };
         let h = if height.is_finite() { height.max(24.0) } else { DEFAULT_NODE_SIZE[1] };
         self.size = [w, h];
-        self.fallback_size = [w, h];
         self
     }
 
@@ -687,7 +694,6 @@ pub enum NodeGraphChange {
 pub struct NodeRenderCtx {
     pub selected: bool,
     pub dragging: bool,
-    pub drop_target: bool,
     pub read_only: bool,
     pub scale: f32,
 }

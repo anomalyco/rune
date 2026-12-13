@@ -33,6 +33,7 @@ pub fn port_el_key(graph_key: &str, node_id: &GraphNodeId, port_id: &GraphPortId
 pub(super) fn build_node_el<S: 'static>(
     state: &NodeGraphState,
     node: &GraphNode,
+    is_group: bool,
     index: usize,
     total_nodes: usize,
     world_pos: [f32; 2],
@@ -57,16 +58,10 @@ pub(super) fn build_node_el<S: 'static>(
     let body = match custom_view {
         Some(render) => render(
             &display_node,
-            NodeRenderCtx {
-                selected,
-                dragging,
-                drop_target,
-                read_only: shared.read_only,
-                scale,
-            },
+            NodeRenderCtx { selected, dragging, read_only: shared.read_only, scale },
             k,
         ),
-        None if node.is_group() => {
+        None if is_group => {
             default_group_card(&display_node, selected, dragging, drop_target, k)
         }
         None => default_node_card(&display_node, selected, dragging, k),
@@ -87,7 +82,7 @@ pub(super) fn build_node_el<S: 'static>(
     let key_id = node_id.clone();
 
     let depth_bias = (depth.min(20) as i16) * 2;
-    let order: i16 = if node.is_group() {
+    let order: i16 = if is_group {
         if dragging {
             100 + depth_bias
         } else {
@@ -111,7 +106,7 @@ pub(super) fn build_node_el<S: 'static>(
     let mut wrapper = el()
         .key(node_el_key(&shared.graph_key, &node_id))
         .role("group")
-        .role_description(if node.is_group() { "node group" } else { "graph node" })
+        .role_description(if is_group { "node group" } else { "graph node" })
         .label(node.title.clone())
         .description(format!(
             "{} ports{}. Use arrow keys to move, brackets to switch nodes.",
@@ -235,7 +230,9 @@ pub(super) fn build_node_el<S: 'static>(
                             let candidate = graph.hit_test_group(pointer_world, &excluded);
                             let changing: Vec<GraphNodeId> = excluded
                                 .into_iter()
-                                .filter(|nid| graph.node(nid).is_some_and(|n| n.parent != candidate))
+                                .filter(|nid| {
+                                    graph.should_reparent_node_on_drop(nid, candidate.as_ref())
+                                })
                                 .collect();
                             Some((candidate, changing))
                         } else {

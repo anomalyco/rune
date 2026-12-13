@@ -7,7 +7,7 @@ use super::geometry::{
     distance_to_edge, distance_to_path, has_ancestor_in, lookup_endpoint, normalize_rect,
     opposite_side, port_local_anchor_for_size, rects_intersect, snap_point_xy,
 };
-use super::groups::{apply_reparent_in_place, refit_groups_in_place};
+use super::groups::{apply_reparent_in_place, refit_groups_in_place, should_reparent_on_drop};
 use super::layers::{
     NodeGraphTheme, OverlayPreview, ResolvedEdge, build_edges_shape, build_grid_shape,
     build_overlay_shape,
@@ -168,7 +168,7 @@ impl NodeGraphState {
                         node.position = sanitize_point(m.to);
                     }
                 }
-                refit_groups_in_place(&mut self.nodes);
+                refit_groups_in_place(&mut self.nodes, &self.group_layouts);
                 self.sync_live_shapes();
             }
             NodeGraphChange::MoveNodes { phase: ChangePhase::Cancel, moves } => {
@@ -177,7 +177,7 @@ impl NodeGraphState {
                         node.position = sanitize_point(m.from);
                     }
                 }
-                refit_groups_in_place(&mut self.nodes);
+                refit_groups_in_place(&mut self.nodes, &self.group_layouts);
                 self.sync_live_shapes();
             }
             NodeGraphChange::MoveNodes { phase: ChangePhase::Begin, .. } => {}
@@ -202,29 +202,31 @@ impl NodeGraphState {
     /// Returns the closest selectable edge within `self.edge_hit_tolerance` world points of
     /// `world_point`, preferring edges drawn later on ties.
     pub fn hit_test_edge(&self, world_point: [f32; 2]) -> Option<GraphEdgeId> {
+        if self.edges.is_empty() {
+            return None;
+        }
+        let rects = self.compute_effective_rects();
+        let index = self.node_index_map();
         let mut best: Option<(GraphEdgeId, f32)> = None;
         for edge in &self.edges {
             if !edge.selectable {
                 continue;
             }
-            let Some((_, fp)) = lookup_endpoint(&self.nodes, &edge.from) else {
+            let Some((from_w, from_side)) =
+                self.port_world_pos_with_rects(&index, &rects, &edge.from)
+            else {
                 continue;
             };
-            let Some((_, tp)) = lookup_endpoint(&self.nodes, &edge.to) else {
-                continue;
-            };
-            let Some(from_w) = self.port_world_position(&edge.from) else {
-                continue;
-            };
-            let Some(to_w) = self.port_world_position(&edge.to) else {
+            let Some((to_w, to_side)) = self.port_world_pos_with_rects(&index, &rects, &edge.to)
+            else {
                 continue;
             };
             let d = if let Some(custom) =
-                self.custom_edge_path(edge, from_w, fp.side, to_w, tp.side)
+                self.custom_edge_path(edge, from_w, from_side, to_w, to_side)
             {
                 distance_to_path(world_point, &custom)
             } else {
-                distance_to_edge(world_point, edge.style, from_w, fp.side, to_w, tp.side)
+                distance_to_edge(world_point, edge.style, from_w, from_side, to_w, to_side)
             };
             if d <= self.edge_hit_tolerance && best.as_ref().is_none_or(|(_, bd)| d <= *bd) {
                 best = Some((edge.id.clone(), d));
@@ -347,7 +349,7 @@ impl NodeGraphState {
                 node.position = m.to;
             }
         }
-        refit_groups_in_place(&mut self.nodes);
+        refit_groups_in_place(&mut self.nodes, &self.group_layouts);
         self.drag_live_offset.set([0.0, 0.0]);
         self.sync_live_shapes();
         moves
@@ -370,7 +372,7 @@ impl NodeGraphState {
                 }
                 let reparented =
                     apply_reparent_in_place(&mut self.nodes, accepted_reparent, target_parent.clone());
-                refit_groups_in_place(&mut self.nodes);
+                refit_groups_in_place(&mut self.nodes, &self.group_layouts);
                 self.drag_live_offset.set([0.0, 0.0]);
                 self.sync_live_shapes();
                 tx.instant();
@@ -412,8 +414,13 @@ impl NodeGraphState {
             let ok: Vec<GraphNodeId> = excluded
                 .into_iter()
                 .filter(|id| {
-                    self.node(id).is_some_and(|n| n.parent != cand)
-                        && reparent_validator(id, cand.as_ref())
+                    self.node(id).is_some_and(|n| {
+                        should_reparent_on_drop(
+                            n.parent.as_ref(),
+                            cand.as_ref(),
+                            &self.group_layouts,
+                        )
+                    }) && reparent_validator(id, cand.as_ref())
                 })
                 .collect();
             (cand, ok)
@@ -569,7 +576,7 @@ impl NodeGraphState {
         self.sync_overlay_shape();
     }
 
-    fn sync_grid_shape(&self) {
+    pub(super) fn sync_grid_shape(&self) {
         let geom = self.camera.geom();
         let (scale, pan) = self.camera.resolved();
         let origin_s = geom.world_to_screen(scale, pan, [0.0, 0.0]);
@@ -580,27 +587,29 @@ impl NodeGraphState {
         });
     }
 
-    fn sync_edges_shape(&self) {
+    pub(super) fn sync_edges_shape(&self) {
         let geom = self.camera.geom();
         let (scale, pan) = self.camera.resolved();
         let vis = self.visible_world_rect(geom.viewport, self.cached_overscan.get());
         let theme = self.cached_theme.get();
+        let rects = self.compute_effective_rects();
+        let index = self.node_index_map();
         let resolved: Vec<ResolvedEdge<'_>> = self
             .edges
             .iter()
             .filter_map(|edge| {
-                let (_, fp) = lookup_endpoint(&self.nodes, &edge.from)?;
-                let (_, tp) = lookup_endpoint(&self.nodes, &edge.to)?;
-                let from_world = self.port_world_position(&edge.from)?;
-                let to_world = self.port_world_position(&edge.to)?;
+                let (from_world, from_side) =
+                    self.port_world_pos_with_rects(&index, &rects, &edge.from)?;
+                let (to_world, to_side) =
+                    self.port_world_pos_with_rects(&index, &rects, &edge.to)?;
                 let custom_path =
-                    self.custom_edge_path(edge, from_world, fp.side, to_world, tp.side);
+                    self.custom_edge_path(edge, from_world, from_side, to_world, to_side);
                 Some(ResolvedEdge {
                     edge,
                     from_world,
-                    from_side: fp.side,
+                    from_side,
                     to_world,
-                    to_side: tp.side,
+                    to_side,
                     custom_path,
                     selected: self.selected_edges.contains(&edge.id),
                     hovered: self.hovered_edge.as_ref() == Some(&edge.id),
@@ -619,7 +628,7 @@ impl NodeGraphState {
         });
     }
 
-    fn sync_overlay_shape(&self) {
+    pub(super) fn sync_overlay_shape(&self) {
         let geom = self.camera.geom();
         let (scale, pan) = self.camera.resolved();
         let theme = self.cached_theme.get();

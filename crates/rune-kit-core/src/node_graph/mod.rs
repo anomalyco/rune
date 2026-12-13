@@ -61,6 +61,7 @@ pub use types::GraphNode;
 pub use types::GraphNodeId;
 pub use types::GraphPortId;
 pub use types::GridStyle;
+pub use types::GroupLayout;
 pub use types::GroupPadding;
 pub use types::NodeGraphChange;
 pub use types::NodeMove;

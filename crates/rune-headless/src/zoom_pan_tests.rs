@@ -1,4 +1,4 @@
-use rune::{Key, KeyEvent, Mods, Tx, WheelEvent};
+use rune::{Key, KeyEvent, MagnifyEvent, Mods, Tx, WheelEvent};
 
 use super::*;
 
@@ -148,11 +148,28 @@ fn wheel_mode_zoom_zooms_plain_wheel_and_pans_modified_or_touch_wheels() {
     assert!(close(z.scale(), zoomed));
     assert_eq!(z.resolved().1, [pan4[0] - 20.0, pan4[1] + 14.0]);
 
-    // Default mode remains Pan.
+    // Synthetic Ctrl+wheel magnification (Windows/Linux/Web) pans in Zoom mode, while native
+    // trackpad pinch (wheel == false) still zooms.
+    let pan5 = z.resolved().1;
+    assert!(z.handle_magnify(MagnifyEvent::new(0.2).at(200.0, 200.0).wheel(true), &mut tx));
+    assert!(close(z.scale(), zoomed));
+    assert!(close(z.resolved().1[1], pan5[1] + 40.0));
+    assert!(z.handle_magnify(MagnifyEvent::new(0.2).at(200.0, 200.0).wheel(false), &mut tx));
+    assert!(z.scale() > zoomed);
+
+    // Default mode remains Pan; touch events stay panning even with Ctrl/Cmd held.
     let mut default_z = ZoomPan::new_unbounded();
     assert_eq!(default_z.wheel_mode(), WheelMode::Pan);
     default_z.measure(ZoomPanGeom::unbounded([400.0, 400.0]));
     assert!(default_z.handle_wheel(WheelEvent::new(12.0, -8.0).at(200.0, 200.0), &mut tx));
     assert!(close(default_z.scale(), 1.0));
     assert_eq!(default_z.resolved().1, [12.0, -8.0]);
+    assert!(default_z.handle_wheel(
+        WheelEvent::new(5.0, 7.0).at(200.0, 200.0).mods(ctrl).touch(true),
+        &mut tx
+    ));
+    assert!(close(default_z.scale(), 1.0));
+    assert_eq!(default_z.resolved().1, [17.0, -1.0]);
+    assert!(default_z.handle_magnify(MagnifyEvent::new(0.2).at(200.0, 200.0).wheel(true), &mut tx));
+    assert!(default_z.scale() > 1.0);
 }

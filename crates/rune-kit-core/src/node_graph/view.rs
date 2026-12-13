@@ -1,6 +1,7 @@
 //! Interactive [`NodeGraph`] pane builder wiring unbounded pan/zoom, marquee selection, edge
 //! hover/click picking, live vector layers, and keyboard shortcuts.
 
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use rune::{Cursor, Drag, El, KeyEvent, LiveRegion, Phase, Tx, canvas_live, el, text};
@@ -415,9 +416,11 @@ impl<S: 'static> NodeGraph<S> {
                 None => [eff_rect[0], eff_rect[1]],
             };
             let depth = ancestor_depth(state.nodes(), &node.id);
+            let is_group = state.is_group(&node.id);
             world_children.push(build_node_el(
                 state,
                 node,
+                is_group,
                 idx,
                 node_count,
                 layout_pos,
@@ -434,9 +437,12 @@ impl<S: 'static> NodeGraph<S> {
         }
 
         if self.show_edge_labels && scale >= EDGE_LABEL_MIN_SCALE {
+            let node_index = state.node_index_map();
             push_edge_labels(
                 &mut world_children,
                 state,
+                &node_index,
+                &eff_rects,
                 &shared.graph_key,
                 visible_world,
                 self.on_edge_label_press.as_ref(),
@@ -546,7 +552,8 @@ impl<S: 'static> NodeGraph<S> {
             })
             .on_magnify(move |s: &mut S, ev, tx| {
                 let graph = (bg_magnify.lens)(s);
-                let handled = graph.camera_mut().handle_magnify(ev, tx);
+                let mode = bg_magnify.wheel_mode.unwrap_or_else(|| graph.camera().wheel_mode());
+                let handled = graph.camera_mut().handle_magnify_with_mode(ev, mode, tx);
                 if handled {
                     graph.sync_live_shapes();
                 }
@@ -581,9 +588,12 @@ impl<S: 'static> NodeGraph<S> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn push_edge_labels<S: 'static>(
     out: &mut Vec<El>,
     state: &NodeGraphState,
+    node_index: &HashMap<&GraphNodeId, usize>,
+    eff_rects: &[[f32; 4]],
     graph_key: &str,
     visible_world: [f32; 4],
     on_press: Option<&EdgeLabelPressCallback<S>>,
@@ -593,7 +603,7 @@ fn push_edge_labels<S: 'static>(
         let Some(label) = &edge.label else {
             continue;
         };
-        let Some(mid) = state.resolve_edge_midpoint(edge) else {
+        let Some(mid) = state.resolve_edge_midpoint_with_rects(node_index, eff_rects, edge) else {
             continue;
         };
         if !rects_intersect([mid[0] - 60.0, mid[1] - 14.0, 120.0, 28.0], visible_world) {

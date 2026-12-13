@@ -1,7 +1,7 @@
 //! Application-owned graph state, configuration, camera helpers, and node/edge CRUD.
 
 use std::cell::Cell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
 
 use rune::{Live, LiveShape, Path, Shape, Tx};
@@ -10,15 +10,13 @@ use super::geometry::{
     edge_midpoint, edge_path, has_ancestor_in, lookup_endpoint, path_midpoint,
     port_local_anchor_for_size, rects_intersect, resolve_world_position, snap_point_xy,
 };
-use super::groups::{
-    apply_reparent_in_place, compute_effective_rects, hit_test_group_in, refit_groups_in_place,
-};
+use super::groups::{compute_effective_rects, refit_groups_in_place};
 use super::layers::NodeGraphTheme;
 use super::machine::NodeGraphPhase;
 use super::types::{
     ConnectionError, ConnectionRequest, DEFAULT_EDGE_HIT_TOLERANCE, DEFAULT_PORT_SNAP_RADIUS,
-    EdgeRouter, GraphEdge, GraphEdgeId, GraphNode, GraphNodeId, GridStyle, NodeGraphChange,
-    NodeMove, PortEndpoint, PortSide, ViewportSnapshot, sanitize_point,
+    EdgeRouter, GraphEdge, GraphEdgeId, GraphNode, GraphNodeId, GridStyle, GroupLayout,
+    NodeGraphChange, NodeMove, PortEndpoint, PortSide, ViewportSnapshot, sanitize_point,
 };
 use super::validation::{ConnectionRules, has_cycle, validate_connection, would_create_cycle};
 use crate::zoom_pan::{CanvasBounds, WheelMode, ZoomPan, ZoomPanGeom, ZoomPanView};
@@ -32,6 +30,7 @@ use crate::zoom_pan::{CanvasBounds, WheelMode, ZoomPan, ZoomPanGeom, ZoomPanView
 pub struct NodeGraphState {
     pub(super) nodes: Vec<GraphNode>,
     pub(super) edges: Vec<GraphEdge>,
+    pub(super) group_layouts: BTreeMap<GraphNodeId, GroupLayout>,
     pub(super) selected_nodes: BTreeSet<GraphNodeId>,
     pub(super) selected_edges: BTreeSet<GraphEdgeId>,
     pub(super) hovered_edge: Option<GraphEdgeId>,
@@ -63,6 +62,7 @@ impl std::fmt::Debug for NodeGraphState {
         f.debug_struct("NodeGraphState")
             .field("nodes", &self.nodes.len())
             .field("edges", &self.edges.len())
+            .field("groups", &self.group_layouts.len())
             .field("selected_nodes", &self.selected_nodes)
             .field("selected_edges", &self.selected_edges)
             .field("hovered_edge", &self.hovered_edge)
@@ -82,6 +82,7 @@ impl NodeGraphState {
         Self {
             nodes: Vec::new(),
             edges: Vec::new(),
+            group_layouts: BTreeMap::new(),
             selected_nodes: BTreeSet::new(),
             selected_edges: BTreeSet::new(),
             hovered_edge: None,
@@ -375,7 +376,43 @@ impl NodeGraphState {
     /// Computes effective world-space rectangles `[x, y, w, h]` for every node in `self.nodes`
     /// order, deriving auto-sized group bounds bottom-up from non-dragged members.
     pub(crate) fn compute_effective_rects(&self) -> Vec<[f32; 4]> {
-        compute_effective_rects(&self.nodes, &self.phase)
+        compute_effective_rects(&self.nodes, &self.group_layouts, &self.phase)
+    }
+
+    pub(crate) fn node_index_map(&self) -> HashMap<&GraphNodeId, usize> {
+        self.nodes.iter().enumerate().map(|(i, n)| (&n.id, i)).collect()
+    }
+
+    pub(crate) fn port_world_pos_with_rects(
+        &self,
+        index: &HashMap<&GraphNodeId, usize>,
+        rects: &[[f32; 4]],
+        endpoint: &PortEndpoint,
+    ) -> Option<([f32; 2], PortSide)> {
+        let &idx = index.get(&endpoint.node)?;
+        let node = &self.nodes[idx];
+        let port = node.find_port(&endpoint.port)?;
+        let rect = rects[idx];
+        let local = port_local_anchor_for_size(node, [rect[2], rect[3]], &endpoint.port)?;
+        Some(([rect[0] + local[0], rect[1] + local[1]], port.side))
+    }
+
+    pub(crate) fn resolve_edge_midpoint_with_rects(
+        &self,
+        index: &HashMap<&GraphNodeId, usize>,
+        rects: &[[f32; 4]],
+        edge: &GraphEdge,
+    ) -> Option<[f32; 2]> {
+        let (from_w, from_side) = self.port_world_pos_with_rects(index, rects, &edge.from)?;
+        let (to_w, to_side) = self.port_world_pos_with_rects(index, rects, &edge.to)?;
+        if let Some(custom) = self.custom_edge_path(edge, from_w, from_side, to_w, to_side) {
+            Some(
+                path_midpoint(&custom)
+                    .unwrap_or_else(|| [(from_w[0] + to_w[0]) * 0.5, (from_w[1] + to_w[1]) * 0.5]),
+            )
+        } else {
+            Some(edge_midpoint(edge.style, from_w, from_side, to_w, to_side))
+        }
     }
 
     /// Computes a node's rendered world-space rectangle `[x, y, width, height]`, accounting for
@@ -419,45 +456,7 @@ impl NodeGraphState {
         Some([rect[0] + local[0], rect[1] + local[1]])
     }
 
-    /// Recomputes all auto-sized group bounds bottom-up from their members while preserving every
-    /// member's world position.
-    pub fn refit_groups(&mut self) {
-        refit_groups_in_place(&mut self.nodes);
-        self.sync_live_shapes();
-    }
 
-    /// Returns the innermost eligible auto-sized group under `world_point` that is neither in
-    /// `excluded_roots` nor inside one.
-    pub fn hit_test_group(
-        &self,
-        world_point: [f32; 2],
-        excluded_roots: &[GraphNodeId],
-    ) -> Option<GraphNodeId> {
-        let rects = self.compute_effective_rects();
-        hit_test_group_in(&self.nodes, &rects, world_point, excluded_roots)
-    }
-
-    /// Reparents every eligible node in `ids` into `parent` (`None` = root) while preserving
-    /// world coordinates and refitting affected auto-sized groups. Returns IDs whose parent
-    /// changed.
-    pub fn reparent_nodes(
-        &mut self,
-        ids: &[GraphNodeId],
-        parent: Option<GraphNodeId>,
-    ) -> Vec<GraphNodeId> {
-        let changed = apply_reparent_in_place(&mut self.nodes, ids, parent);
-        if !changed.is_empty() {
-            refit_groups_in_place(&mut self.nodes);
-            self.sync_live_shapes();
-        }
-        changed
-    }
-
-    /// Reparents one node into `parent` (`None` = root) while preserving its world position.
-    /// Returns `true` when the node's parent changed.
-    pub fn reparent_node(&mut self, id: &GraphNodeId, parent: Option<GraphNodeId>) -> bool {
-        !self.reparent_nodes(std::slice::from_ref(id), parent).is_empty()
-    }
 
     /// World-space bounding box `[x, y, width, height]` containing all nodes, or `None` when empty.
     pub fn graph_bounds(&self) -> Option<[f32; 4]> {
@@ -561,7 +560,7 @@ impl NodeGraphState {
         } else {
             self.nodes.push(node);
         }
-        refit_groups_in_place(&mut self.nodes);
+        refit_groups_in_place(&mut self.nodes, &self.group_layouts);
         self.sync_live_shapes();
     }
 
@@ -580,7 +579,7 @@ impl NodeGraphState {
             return None;
         }
         node.position = to;
-        refit_groups_in_place(&mut self.nodes);
+        refit_groups_in_place(&mut self.nodes, &self.group_layouts);
         self.sync_live_shapes();
         Some(NodeMove { id: id.clone(), from, to })
     }
@@ -589,6 +588,7 @@ impl NodeGraphState {
     pub fn remove_node(&mut self, id: &GraphNodeId) -> Option<(GraphNode, Vec<GraphEdgeId>)> {
         let idx = self.nodes.iter().position(|n| &n.id == id)?;
         let removed = self.nodes.remove(idx);
+        self.group_layouts.remove(id);
         self.selected_nodes.remove(id);
         let mut removed_edges = Vec::new();
         self.edges.retain(|e| {
@@ -611,7 +611,7 @@ impl NodeGraphState {
                 child.parent.clone_from(&removed.parent);
             }
         }
-        refit_groups_in_place(&mut self.nodes);
+        refit_groups_in_place(&mut self.nodes, &self.group_layouts);
         self.sync_live_shapes();
         Some((removed, removed_edges))
     }

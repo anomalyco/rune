@@ -1,4 +1,4 @@
-use rune::{Cx, El, Env, Key, KeyEvent, Mods, Path, Runtime, Tx, WheelEvent, col};
+use rune::{Cx, El, Env, Key, KeyEvent, MagnifyEvent, Mods, Path, Runtime, Tx, WheelEvent, col};
 
 use super::*;
 use crate::Kit;
@@ -80,6 +80,18 @@ fn node_graph_wheel_mode_zoom_and_pan_modifiers() {
             [pan_before[0] + delta[0], pan_before[1] + delta[1]]
         ));
     }
+
+    // Synthetic Ctrl+wheel magnification (Windows/Linux/Web) pans instead of zooming in Zoom mode,
+    // while native trackpad pinch (wheel == false) still zooms.
+    let pan_mag_before = rt.state.graph.camera().resolved().1;
+    rt.magnify_event(MagnifyEvent::new(0.2).at(400.0, 300.0).wheel(true));
+    rt.frame(1.0 / 60.0);
+    assert!(close(rt.state.graph.scale(), zoomed));
+    assert!(close(rt.state.graph.camera().resolved().1[1], pan_mag_before[1] + 40.0));
+
+    rt.magnify_event(MagnifyEvent::new(0.2).at(400.0, 300.0).wheel(false));
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.graph.scale() > zoomed);
 }
 
 #[test]
@@ -87,17 +99,28 @@ fn auto_sized_groups_derive_bounds_bottom_up_and_preserve_member_world_positions
     let pad_inner = GroupPadding::new(30.0, 10.0, 12.0, 14.0);
     let pad_outer = GroupPadding::new(40.0, 20.0, 20.0, 20.0);
 
+    // Verify GraphNode struct-literal source compatibility (all 10 original pub fields intact).
+    let _literal = GraphNode {
+        id: "lit".into(),
+        title: "Lit".into(),
+        subtitle: None,
+        position: [0.0, 0.0],
+        size: DEFAULT_NODE_SIZE,
+        parent: None,
+        ports: Vec::new(),
+        draggable: true,
+        selectable: true,
+        tone: PortTone::Neutral,
+    };
+
     let mut g = NodeGraphState::new();
-    g.add_node(
-        GraphNode::group("outer", "Outer", [0.0, 0.0])
-            .size(260.0, 160.0)
-            .group_padding(pad_outer),
+    g.add_group_with_padding(
+        GraphNode::group("outer", "Outer", [0.0, 0.0]).size(260.0, 160.0),
+        pad_outer,
     );
-    g.add_node(
-        GraphNode::group("inner", "Inner", [10.0, 10.0])
-            .size(180.0, 100.0)
-            .group_padding(pad_inner)
-            .parent("outer"),
+    g.add_group_with_padding(
+        GraphNode::group("inner", "Inner", [10.0, 10.0]).size(180.0, 100.0).parent("outer"),
+        pad_inner,
     );
     g.add_node(step_node("a", "A", [100.0, 100.0]));
     g.add_node(step_node("b", "B", [300.0, 140.0]));
@@ -134,12 +157,44 @@ fn auto_sized_groups_derive_bounds_bottom_up_and_preserve_member_world_positions
 }
 
 #[test]
+fn cyclic_groups_never_drift_or_double_coordinates_on_refit() {
+    let mut g = NodeGraphState::new();
+    g.add_group(GraphNode::group("self_g", "Self", [10.0, 20.0]).parent("self_g"));
+    g.add_group(GraphNode::group("cyc_a", "A", [30.0, 40.0]).parent("cyc_b"));
+    g.add_group(GraphNode::group("cyc_b", "B", [50.0, 60.0]).parent("cyc_a"));
+    g.add_group_with_padding(
+        GraphNode::group("good", "Good", [0.0, 0.0]),
+        GroupPadding::uniform(10.0),
+    );
+    g.add_node(step_node("leaf", "Leaf", [200.0, 200.0]));
+    g.reparent_node(&"leaf".into(), Some("good".into()));
+
+    for _ in 0..5 {
+        g.refit_groups();
+    }
+
+    // Cyclic groups keep their exact original coordinates without drift or doubling.
+    assert_eq!(g.node(&"self_g".into()).unwrap().position, [10.0, 20.0]);
+    assert_eq!(g.node(&"cyc_a".into()).unwrap().position, [30.0, 40.0]);
+    assert_eq!(g.node(&"cyc_b".into()).unwrap().position, [50.0, 60.0]);
+    // Acyclic group in the same graph still refits cleanly around `leaf`.
+    assert!(close4(
+        g.effective_node_rect(&"good".into()).unwrap(),
+        [190.0, 190.0, 140.0, 80.0]
+    ));
+}
+
+#[test]
 fn drag_member_detaches_visually_refits_group_and_reparents_with_validator() {
     let pad = GroupPadding::new(30.0, 10.0, 10.0, 10.0);
     let mut g = NodeGraphState::new();
-    g.add_node(GraphNode::group("g1", "Group 1", [0.0, 0.0]).size(200.0, 120.0).group_padding(pad));
-    g.add_node(
-        GraphNode::group("g2", "Group 2", [600.0, 0.0]).size(220.0, 140.0).group_padding(pad),
+    g.add_group_with_padding(
+        GraphNode::group("g1", "Group 1", [0.0, 0.0]).size(200.0, 120.0),
+        pad,
+    );
+    g.add_group_with_padding(
+        GraphNode::group("g2", "Group 2", [600.0, 0.0]).size(220.0, 140.0),
+        pad,
     );
     g.add_node(step_node("a", "A", [100.0, 100.0]));
     g.add_node(step_node("b", "B", [300.0, 100.0]));
@@ -253,6 +308,55 @@ fn drag_member_detaches_visually_refits_group_and_reparents_with_validator() {
 }
 
 #[test]
+fn drag_child_of_non_auto_sized_parent_preserves_parent_when_dropped_outside_groups() {
+    let mut g = NodeGraphState::new();
+    g.add_node(GraphNode::new("plain", "Plain Parent", [0.0, 0.0]).size(320.0, 220.0));
+    g.add_node(step_node("child", "Child", [20.0, 40.0]).parent("plain"));
+    g.add_group(GraphNode::group("grp", "Auto Group", [500.0, 0.0]).size(240.0, 160.0));
+
+    let mut tx = Tx::default();
+    let origins = g.drag_origins_for(&"child".into());
+    g.step_interaction(
+        NodeGraphEvent::NodeDown { anchor: "child".into(), origins },
+        &mut tx,
+        false,
+        |_| true,
+    );
+    g.step_interaction(
+        NodeGraphEvent::NodeMove { travel_px: [30.0, 20.0], world_delta: [30.0, 20.0] },
+        &mut tx,
+        false,
+        |_| true,
+    );
+    // Dropping inside `plain` (not an auto-sized group) preserves `parent == Some("plain")`.
+    let ch = g.finish_node_drag_at(Some([90.0, 80.0]), |_, _| true, &mut tx);
+    assert!(!ch.iter().any(|c| matches!(c, NodeGraphChange::Reparent { .. })));
+    assert_eq!(g.node(&"child".into()).unwrap().parent, Some(GraphNodeId::from("plain")));
+
+    // Dropping explicitly onto an auto-sized group `grp` reparents into `grp`.
+    let origins = g.drag_origins_for(&"child".into());
+    g.step_interaction(
+        NodeGraphEvent::NodeDown { anchor: "child".into(), origins },
+        &mut tx,
+        false,
+        |_| true,
+    );
+    g.step_interaction(
+        NodeGraphEvent::NodeMove { travel_px: [520.0, 0.0], world_delta: [520.0, 0.0] },
+        &mut tx,
+        false,
+        |_| true,
+    );
+    let ch2 = g.finish_node_drag_at(Some([560.0, 60.0]), |_, _| true, &mut tx);
+    assert!(ch2.iter().any(|c| matches!(
+        c,
+        NodeGraphChange::Reparent { nodes, parent }
+            if nodes == &[GraphNodeId::from("child")] && parent == &Some(GraphNodeId::from("grp"))
+    )));
+    assert_eq!(g.node(&"child".into()).unwrap().parent, Some(GraphNodeId::from("grp")));
+}
+
+#[test]
 fn drag_to_reparent_innermost_group_and_runtime_live_highlight() {
     struct App {
         graph: NodeGraphState,
@@ -274,8 +378,8 @@ fn drag_to_reparent_innermost_group_and_runtime_live_highlight() {
     }
 
     let mut graph = NodeGraphState::new();
-    graph.add_node(GraphNode::group("outer", "Outer", [0.0, 0.0]).size(320.0, 220.0));
-    graph.add_node(
+    graph.add_group(GraphNode::group("outer", "Outer", [0.0, 0.0]).size(320.0, 220.0));
+    graph.add_group(
         GraphNode::group("inner", "Inner", [40.0, 50.0]).size(180.0, 120.0).parent("outer"),
     );
     graph.add_node(step_node("n1", "N1", [-240.0, 40.0]));

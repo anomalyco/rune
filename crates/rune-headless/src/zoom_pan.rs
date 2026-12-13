@@ -413,7 +413,7 @@ impl ZoomPan {
     /// scrolls (`WheelEvent::touch`) keep panning.
     pub fn handle_wheel_with_mode(&mut self, e: WheelEvent, mode: WheelMode, tx: &mut Tx) -> bool {
         let should_zoom = match mode {
-            WheelMode::Pan => (e.mods.ctrl || e.mods.cmd) && !e.mods.alt,
+            WheelMode::Pan => !e.touch && (e.mods.ctrl || e.mods.cmd) && !e.mods.alt,
             WheelMode::Zoom => {
                 !e.touch && !e.mods.shift && !e.mods.ctrl && !e.mods.cmd && !e.mods.alt
             }
@@ -432,8 +432,30 @@ impl ZoomPan {
         false
     }
 
-    /// Handles trackpad pinch / magnification zooming anchored at the pointer.
+    /// Handles trackpad pinch / magnification using [`Self::wheel_mode`].
     pub fn handle_magnify(&mut self, e: MagnifyEvent, tx: &mut Tx) -> bool {
+        self.handle_magnify_with_mode(e, self.wheel_mode, tx)
+    }
+
+    /// Like [`Self::handle_magnify`], using an explicit `mode` instead of [`Self::wheel_mode`].
+    ///
+    /// Native trackpad pinches (`MagnifyEvent::wheel == false`) always zoom around the pointer.
+    /// Synthetic `Ctrl+wheel` magnification events (`MagnifyEvent::wheel == true`, emitted on
+    /// Windows, Linux, and Web) zoom in [`WheelMode::Pan`] and pan vertically in
+    /// [`WheelMode::Zoom`].
+    pub fn handle_magnify_with_mode(
+        &mut self,
+        e: MagnifyEvent,
+        mode: WheelMode,
+        tx: &mut Tx,
+    ) -> bool {
+        if e.wheel && mode == WheelMode::Zoom {
+            let dy = e.delta * 200.0;
+            if dy.is_finite() && dy != 0.0 {
+                return self.pan_live([0.0, dy], tx);
+            }
+            return false;
+        }
         self.zoom_at(self.scale() * magnify_zoom_factor(e.delta), [e.x, e.y], tx);
         true
     }
@@ -502,7 +524,11 @@ pub fn bind_canvas_lens_with_wheel_mode(
         z.handle_wheel_with_mode(ev, mode, tx)
     }))
     .on_key_handler(KeyHandler::from_erased(move |s, ev, tx| key_lens(s).handle_key(ev, tx)))
-    .on_magnify_handler(MagnifyHandler::from_erased(move |s, ev, tx| magnify_lens(s).handle_magnify(ev, tx)))
+    .on_magnify_handler(MagnifyHandler::from_erased(move |s, ev, tx| {
+        let z = magnify_lens(s);
+        let mode = wheel_mode.unwrap_or_else(|| z.wheel_mode());
+        z.handle_magnify_with_mode(ev, mode, tx)
+    }))
 }
 
 #[cfg(test)]
