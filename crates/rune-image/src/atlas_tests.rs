@@ -361,7 +361,6 @@ fn steady_overflow_scene_keeps_pages_resident_without_per_frame_copies_and_recla
 
         // Steady state: all 20 images remain shown across 5 consecutive frames.
         for frame in 1..=5usize {
-            #[cfg(debug_assertions)]
             let copies_before = atlas.copies;
             let mut moved = 0usize;
             let mut rows_copied = 0usize;
@@ -376,10 +375,7 @@ fn steady_overflow_scene_keeps_pages_resident_without_per_frame_copies_and_recla
             }
             let dirty_pages = atlas.pages.iter().filter(|p| p.dirty.is_some()).count();
             let bytes_copied = rows_copied * (w as usize) * 4;
-            #[cfg(debug_assertions)]
             let copies_delta = atlas.copies - copies_before;
-            #[cfg(not(debug_assertions))]
-            let copies_delta = if rows_copied > 0 { 1 } else { 0 };
             assert_eq!(atlas.pages.len(), count, "{label} frame {frame}: page count stays stable");
             assert_eq!(moved, 0, "{label} frame {frame}: no steady-state overflow slot may move");
             assert_eq!(copies_delta, 0, "{label} frame {frame}: steady-state overflow must not re-copy slots on CPU");

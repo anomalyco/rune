@@ -323,10 +323,7 @@ impl ImageAtlas {
             },
         );
         let page = &mut self.pages[page_idx];
-        #[cfg(debug_assertions)]
-        {
-            self.copies += 1;
-        }
+        self.copies += 1;
         let slot_rect = [x, y, w, h];
         if !page.data().is_empty() {
             let mip = decoded.mips.get(level)?;
@@ -458,10 +455,7 @@ impl ImageAtlas {
             },
         );
         let page = &mut self.pages[page_idx];
-        #[cfg(debug_assertions)]
-        {
-            self.copies += 1;
-        }
+        self.copies += 1;
         page.queue_pending(PendingWrite {
             x,
             y,

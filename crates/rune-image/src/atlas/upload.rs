@@ -121,7 +121,6 @@ impl Default for ImageAtlas {
             unmanaged_pages: std::collections::HashSet::new(),
             budget_pages_dirty: false,
             gauge: procwatch::Lease::empty(&crate::IMAGE_CACHES_GAUGE),
-            #[cfg(debug_assertions)]
             copies: 0,
             #[cfg(test)]
             last_lock_hold: std::time::Duration::ZERO,
