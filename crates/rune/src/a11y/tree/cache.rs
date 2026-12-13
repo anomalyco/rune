@@ -5,7 +5,6 @@
 
 use accesskit::NodeId as AkId;
 use rune_motion::NodeId;
-use rustc_hash::FxHashMap;
 
 use super::super::key_index::NodeIx;
 use super::walk::own_content_print;
@@ -17,6 +16,7 @@ mod buf;
 mod hash;
 mod incremental;
 
+pub(super) use buf::SpokenCache;
 use buf::{CachedNode, WalkBuf, remap_slot};
 pub(super) use hash::{A11yGauge, target_cap};
 use hash::{InhState, clear_cap, input_focus_hash, live_geom_hash, shrink_vec, vec_bytes};
@@ -99,7 +99,7 @@ pub(super) struct WalkCache {
     child_inh: Vec<InhState>,
     kid_prints: Vec<u64>,
     slot_is_new: Vec<bool>,
-    spoken: FxHashMap<usize, Option<String>>,
+    spoken: SpokenCache,
 }
 
 impl WalkCache {
@@ -173,13 +173,7 @@ impl WalkCache {
             + vec_bytes(&self.child_inh)
             + vec_bytes(&self.kid_prints)
             + vec_bytes(&self.slot_is_new)
-            + self.spoken.capacity() * std::mem::size_of::<(usize, Option<String>)>()
-            + self
-                .spoken
-                .values()
-                .flatten()
-                .map(String::capacity)
-                .sum::<usize>()
+            + self.spoken.heap_bytes()
     }
 
     #[inline]
@@ -199,6 +193,12 @@ impl WalkCache {
     #[inline]
     pub(super) fn nodes_capacity(&self) -> usize {
         self.prev.nodes.capacity()
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(super) fn spoken_bytes_exact(&self) -> bool {
+        self.spoken.has_exact_bytes()
     }
 
     fn release_scan_scratch(&mut self, max_n_cap: usize, max_s_cap: usize) {
@@ -233,10 +233,7 @@ impl WalkCache {
         if self.by_id.capacity() > max_n_cap {
             self.by_id.shrink_to(max_n_cap);
         }
-        self.spoken.clear();
-        if self.spoken.capacity() > 32 {
-            self.spoken.shrink_to(32);
-        }
+        self.spoken.clear_and_cap(32);
     }
 
     /// Releases transient post-swap buffers (`next` and per-walk scan scratch) when oversized

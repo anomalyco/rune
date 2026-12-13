@@ -120,6 +120,7 @@ pub(in crate::a11y) fn update_with_revision(
             mut kept_boxes,
             mut sub_stack,
             mut scroll_rels,
+            mut scroll_rels_heap_bytes,
             mut hash_nids,
             mut reused_subs,
         ) = {
@@ -133,6 +134,7 @@ pub(in crate::a11y) fn update_with_revision(
                 std::mem::take(&mut tree.kept_boxes_scratch),
                 std::mem::take(&mut tree.sub_stack),
                 std::mem::take(&mut tree.scroll_rels),
+                std::mem::take(&mut tree.scroll_rels_heap_bytes),
                 std::mem::take(&mut tree.hash_nids_scratch),
                 std::mem::take(&mut tree.reused_subs_scratch),
             )
@@ -211,18 +213,29 @@ pub(in crate::a11y) fn update_with_revision(
             }
             if outcome.relations_dirty {
                 scroll_rels.clear();
+                scroll_rels_heap_bytes = 0;
             }
             for &i in found.scrollers.iter().map(|(i, _)| i).chain(found.sticky_nodes.iter().map(|(i, _)| i)) {
                 if outcome.relations_dirty || !scroll_rels.contains_key(&i) {
                     if let Some(resolved) = Relations::resolve_node(view, i, &rels) {
-                        scroll_rels.insert(i, resolved);
+                        let new_bytes = resolved.heap_bytes();
+                        if let Some(prev) = scroll_rels.insert(i, resolved) {
+                            scroll_rels_heap_bytes =
+                                scroll_rels_heap_bytes - prev.heap_bytes() + new_bytes;
+                        } else {
+                            scroll_rels_heap_bytes += new_bytes;
+                        }
                     }
                 }
             }
             if !outcome.relations_dirty && !scroll_rels.is_empty() {
-                scroll_rels.retain(|&i, _| {
-                    found.scrollers.iter().any(|&(s, _)| s == i)
-                        || found.sticky_nodes.iter().any(|&(s, _)| s == i)
+                scroll_rels.retain(|&i, rel| {
+                    let keep = found.scrollers.iter().any(|&(s, _)| s == i)
+                        || found.sticky_nodes.iter().any(|&(s, _)| s == i);
+                    if !keep {
+                        scroll_rels_heap_bytes -= rel.heap_bytes();
+                    }
+                    keep
                 });
             }
             built
@@ -427,6 +440,7 @@ pub(in crate::a11y) fn update_with_revision(
         { tree.last_stats = outcome.stats; }
         tree.cache = cache;
         tree.scroll_rels = scroll_rels;
+        tree.scroll_rels_heap_bytes = scroll_rels_heap_bytes;
         tree.changed_scratch = changed;
         tree.kept_boxes_scratch = kept_boxes;
         tree.sub_stack = sub_stack;
@@ -461,6 +475,15 @@ fn check_sent(view: SemanticView<'_>) {
         tree.sent_top_count,
         tree.sent.keys().filter(|&&k| is_top_sent_id(k)).count(),
         "incremental sent_top_count diverged"
+    );
+    assert_eq!(
+        tree.scroll_rels_heap_bytes,
+        tree.scroll_rels.values().map(crate::a11y::key_index::ResolvedRels::heap_bytes).sum::<usize>(),
+        "incremental scroll_rels_heap_bytes diverged"
+    );
+    assert!(
+        tree.cache.spoken_bytes_exact(),
+        "incremental SpokenCache string_bytes diverged"
     );
     let whole = accessibility_tree(view);
     assert_eq!(whole.nodes.len(), tree.sent.len(), "the sent tree has the whole tree's nodes");

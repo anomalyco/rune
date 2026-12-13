@@ -108,6 +108,8 @@ pub(crate) struct A11yTree {
     /// Pre-resolved keyed/portal relation targets for scrollers and sticky nodes so `scrolled_only`
     /// rebuilds stay O(1) without constructing a `KeyIndex`.
     scroll_rels: HashMap<usize, ResolvedRels>,
+    /// Incrementally maintained sum of `ResolvedRels::heap_bytes()` across `scroll_rels`.
+    scroll_rels_heap_bytes: usize,
     /// Indices of non-secure nodes that [`stamp::compute`] reads (text inputs, lazy `Paragraphs`
     /// layouts, and positioned text), reused across turns while `stamp_key` holds.
     stamp_nodes: Vec<usize>,
@@ -279,7 +281,7 @@ impl A11yTree {
             + self.stamp_nodes.capacity() * std::mem::size_of::<usize>()
             + self.live_modal.capacity() * std::mem::size_of::<(u64, ModalLive)>()
             + self.scroll_rels.capacity() * std::mem::size_of::<(usize, ResolvedRels)>()
-            + self.scroll_rels.values().map(ResolvedRels::heap_bytes).sum::<usize>()
+            + self.scroll_rels_heap_bytes
             + self.changed_scratch.capacity()
             + self.kept_boxes_scratch.capacity() * std::mem::size_of::<AkId>()
             + self.sub_stack.capacity() * std::mem::size_of::<u64>()

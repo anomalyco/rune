@@ -3,6 +3,7 @@
 use accesskit::{Affine, Node as AkNode, NodeId as AkId, Rect as AkRect, Role};
 
 use super::super::key_index::Relations;
+use super::cache::SpokenCache;
 use super::super::node::{self, A11yModalMask};
 use super::super::{roles, text};
 use super::{
@@ -67,7 +68,7 @@ pub(super) struct WalkOut<'a> {
     pub(super) sticky_nodes: &'a mut Vec<(usize, [f64; 2])>,
     pub(super) long_fields: &'a mut Vec<(usize, Walk, u64)>,
     pub(super) modal_hidden_live: &'a mut Vec<(u64, u64)>,
-    pub(super) spoken: &'a mut rustc_hash::FxHashMap<usize, Option<String>>,
+    pub(super) spoken: &'a mut SpokenCache,
     pub(super) focus: &'a mut AkId,
     pub(super) proxy_focus: &'a mut Option<AkId>,
 }
@@ -87,7 +88,7 @@ fn repeats_control(
     view: SemanticView<'_>,
     i: usize,
     slot: &Slot,
-    spoken: &mut rustc_hash::FxHashMap<usize, Option<String>>,
+    spoken: &mut SpokenCache,
     rels: &Relations<'_>,
 ) -> bool {
     let Some(c) = slot.element.filter(|_| roles::leaf_control(slot.role)) else {
@@ -104,10 +105,7 @@ fn repeats_control(
     {
         return false;
     }
-    let Some(name) = spoken
-        .entry(c)
-        .or_insert_with(|| control_words(view, c, slot.role, rels))
-        .as_deref()
+    let Some(name) = spoken.get_or_insert_with(c, || control_words(view, c, slot.role, rels))
     else {
         return false;
     };
@@ -379,7 +377,7 @@ pub(super) fn walk(
         has_exiting: view.has_exiting(),
     };
     let content = node::content_prints(view);
-    let mut spoken = rustc_hash::FxHashMap::default();
+    let mut spoken = SpokenCache::default();
     let mut out = WalkOut {
         slots: &mut slots,
         kids: &mut kids,
@@ -623,7 +621,11 @@ pub(super) fn build_with_reuse(
             None
         };
         if let Some(old_sent) = reused_old {
-            if built.text_selection().is_none()
+            // `text::text_nodes` only populates `text_selection` for editable inputs and terminal
+            // grids; caret-browsing selection belongs exclusively to `node::build_node`, so a
+            // blurred caret-browsing node must never inherit its previous `old_sent` selection.
+            if (n.input.is_some() || n.vis.grid.is_some())
+                && built.text_selection().is_none()
                 && let Some(&sel) = old_sent.text_selection()
             {
                 built.set_text_selection(sel);

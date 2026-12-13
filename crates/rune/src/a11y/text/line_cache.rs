@@ -21,14 +21,87 @@ use crate::text::TextLayout;
 pub(super) const MAX_ENTRIES: usize = 256;
 pub(super) const MAX_HEAP_BYTES: usize = 256 * 1024;
 
+/// Fingerprint of a shaped `TextLayout`'s wrap dimensions and line-break geometry so in-place
+/// `Rc::make_mut` rebreaks on resize invalidate cached `Line` geometry even when `tl.address()`,
+/// `text_epoch`, and local origin stay unchanged.
+fn layout_break_sig(tl: &TextLayout) -> u64 {
+    let mut h = FxHasher::default();
+    let flow = tl.view();
+    (
+        flow.width().to_bits(),
+        flow.full_width().to_bits(),
+        flow.height().to_bits(),
+    )
+        .hash(&mut h);
+    match tl {
+        TextLayout::Single(l) => {
+            (0u8, l.len()).hash(&mut h);
+            for line in l.lines() {
+                let r = line.text_range();
+                let m = line.metrics();
+                (
+                    r.start,
+                    r.end,
+                    m.offset.to_bits(),
+                    m.inline_min_coord.to_bits(),
+                    m.block_min_coord.to_bits(),
+                    m.block_max_coord.to_bits(),
+                )
+                    .hash(&mut h);
+            }
+        }
+        TextLayout::Columns(c) => {
+            (
+                1u8,
+                c.columns.len(),
+                c.col_width.to_bits(),
+                c.gap_px.to_bits(),
+                c.layout.len(),
+            )
+                .hash(&mut h);
+            for line in c.layout.lines() {
+                let r = line.text_range();
+                let m = line.metrics();
+                (
+                    r.start,
+                    r.end,
+                    m.offset.to_bits(),
+                    m.inline_min_coord.to_bits(),
+                    m.block_min_coord.to_bits(),
+                    m.block_max_coord.to_bits(),
+                )
+                    .hash(&mut h);
+            }
+        }
+        TextLayout::Paragraphs(p) => {
+            (2u8, p.id().get().get(), p.paragraphs.len(), p.waiting()).hash(&mut h);
+        }
+        TextLayout::Custom(c) => {
+            (3u8, c.scale.to_bits(), c.measured.lines.len()).hash(&mut h);
+            for l in &c.measured.lines {
+                (
+                    l.bytes.start,
+                    l.bytes.end,
+                    l.advance.to_bits(),
+                    l.full_advance.to_bits(),
+                    l.height.to_bits(),
+                )
+                    .hash(&mut h);
+            }
+        }
+    }
+    h.finish()
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) struct LineCacheKey {
     tl_addr: usize,
-    para_id: u64,
+    layout_break_sig: u64,
     node_id: u64,
     node_epoch: u32,
     text_epoch: u64,
     content_len: usize,
+    drawn_size_bits: [u32; 2],
     origin_bits: [u32; 2],
     px_bits: u32,
     spec_extras_hash: u64,
@@ -41,13 +114,10 @@ impl LineCacheKey {
         spec: &TextSpec,
         tl: &TextLayout,
         content_len: usize,
+        drawn_size: [f32; 2],
         origin: [f32; 2],
         px: f32,
     ) -> Self {
-        let para_id = match tl {
-            TextLayout::Paragraphs(p) => p.id().get().get(),
-            TextLayout::Single(_) | TextLayout::Columns(_) | TextLayout::Custom(_) => 0,
-        };
         let spec_extras_hash = if !spec.by_line
             && spec.cold.pills.is_empty()
             && spec.cold.uncopied.is_empty()
@@ -68,11 +138,12 @@ impl LineCacheKey {
         };
         Self {
             tl_addr: tl.address(),
-            para_id,
+            layout_break_sig: layout_break_sig(tl),
             node_id: n.id.0,
             node_epoch: n.epoch(),
             text_epoch: n.text_epoch(),
             content_len,
+            drawn_size_bits: [drawn_size[0].to_bits(), drawn_size[1].to_bits()],
             origin_bits: [origin[0].to_bits(), origin[1].to_bits()],
             px_bits: px.to_bits(),
             spec_extras_hash,
@@ -257,7 +328,7 @@ pub(in crate::a11y) fn text_sub_print(
         return 0;
     }
     let mut h = FxHasher::default();
-    (2u8, runs, t.redacted, text_content_hash).hash(&mut h);
+    (2u8, n.input.is_some(), runs, t.redacted, text_content_hash).hash(&mut h);
     let d = view.drawn()[i];
     let base = [
         round(f64::from(d[0]) + w.shift[0]),
@@ -287,13 +358,7 @@ pub(in crate::a11y) fn text_sub_print(
     )
         .hash(&mut h);
     n.text_layout()
-        .map(|tl| {
-            let para = match tl {
-                TextLayout::Paragraphs(p) => (p.id().get().get(), p.waiting()),
-                TextLayout::Single(_) | TextLayout::Columns(_) | TextLayout::Custom(_) => (0, false),
-            };
-            (tl.address(), para)
-        })
+        .map(|tl| (tl.address(), layout_break_sig(tl)))
         .hash(&mut h);
     if let Some(pt) = t.positioned() {
         (
@@ -314,6 +379,8 @@ pub(in crate::a11y) fn text_sub_print(
     }
     if let Some(input) = n.input.as_deref() {
         let e = &input.edit;
+        let read_only = view.is_node_read_only(i);
+        let effective_secure = view.node_is_secure(i);
         (
             e.anchor,
             e.focus,
@@ -322,6 +389,8 @@ pub(in crate::a11y) fn text_sub_print(
             view.input_scroll(&n.path).map(f32::to_bits),
             input.geometry.as_deref().map(|g| (g.as_ptr().addr(), g.len())),
             input.spellcheck,
+            read_only,
+            effective_secure,
         )
             .hash(&mut h);
         if e.has_concealed() {
@@ -330,7 +399,7 @@ pub(in crate::a11y) fn text_sub_print(
         if e.has_replacements() {
             e.replacements().hash(&mut h);
         }
-        if input.spellcheck {
+        if input.spellcheck && !read_only && !effective_secure {
             input.spellcheck_skip.hash(&mut h);
             crate::spell::revision().hash(&mut h);
             if e.focused {

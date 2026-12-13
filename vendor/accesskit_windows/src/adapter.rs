@@ -143,7 +143,10 @@ fn text_children_unchanged(old_node: &NodeRef, new_node: &NodeRef) -> bool {
                 let od = oc.data();
                 let nd = nc.data();
                 if std::ptr::eq(od, nd) {
-                    continue;
+                    if od.children().is_empty() || text_children_unchanged(&oc, &nc) {
+                        continue;
+                    }
+                    return false;
                 }
                 if od.role() != nd.role()
                     || od.value() != nd.value()
@@ -1812,5 +1815,101 @@ mod notification_tests {
         assert!(adapter.is_active());
         let dbg = format!("{adapter:?}");
         assert!(dbg.contains("is_host_focused: true"), "focus preserved across reactivation: {dbg}");
+    }
+
+    #[test]
+    fn text_children_unchanged_detects_grandchild_edit_under_unchanged_container() {
+        let mut root = Node::new(Role::Window);
+        root.set_children(vec![NodeId(1)]);
+
+        let mut field = Node::new(Role::MultilineTextInput);
+        field.set_bounds(accesskit::Rect::new(0.0, 0.0, 200.0, 60.0));
+        field.set_children(vec![NodeId(2)]);
+
+        let mut heading = Node::new(Role::Heading);
+        heading.set_children(vec![NodeId(3)]);
+
+        let mut run = Node::new(Role::TextRun);
+        run.set_value("hello");
+        run.set_character_lengths(vec![1; 5]);
+        run.set_character_positions(vec![0.0, 8.0, 16.0, 24.0, 32.0]);
+        run.set_character_widths(vec![8.0; 5]);
+
+        let mut tree = Tree::new(
+            TreeUpdate {
+                nodes: vec![
+                    (NodeId(0), root),
+                    (NodeId(1), field.clone()),
+                    (NodeId(2), heading),
+                    (NodeId(3), run.clone()),
+                ],
+                tree: Some(TreeInfo::new(NodeId(0))),
+                tree_id: TreeId::ROOT,
+                focus: NodeId(0),
+            },
+            false,
+        );
+        let field_id = tree.state().root().children().next().unwrap().id();
+
+        struct Probe {
+            target: FullNodeId,
+            children_unchanged: Option<bool>,
+            bounds_only: Option<bool>,
+        }
+        impl TreeChangeHandler for Probe {
+            fn node_added(&mut self, _node: &NodeRef) {}
+            fn node_updated(&mut self, old_node: &NodeRef, new_node: &NodeRef) {
+                if new_node.id() == self.target {
+                    self.children_unchanged = Some(text_children_unchanged(old_node, new_node));
+                    self.bounds_only = Some(is_bounds_or_transform_only_update(old_node, new_node));
+                }
+            }
+            fn focus_moved(&mut self, _old_node: Option<&NodeRef>, _new_node: Option<&NodeRef>) {}
+            fn node_removed(&mut self, _node: &NodeRef) {}
+        }
+
+        // 1. Move outer text field while leaving intermediate Heading untouched and editing only
+        //    its grandchild TextRun: must not falsely skip descendant checks.
+        let mut moved_field = field.clone();
+        moved_field.set_bounds(accesskit::Rect::new(0.0, 10.0, 200.0, 70.0));
+        let mut edited_run = run;
+        edited_run.set_value("world");
+        let mut probe = Probe {
+            target: field_id,
+            children_unchanged: None,
+            bounds_only: None,
+        };
+        tree.update_and_process_changes(
+            TreeUpdate {
+                nodes: vec![(NodeId(1), moved_field.clone()), (NodeId(3), edited_run)],
+                tree: None,
+                tree_id: TreeId::ROOT,
+                focus: NodeId(0),
+            },
+            &mut probe,
+        );
+        assert_eq!(probe.children_unchanged, Some(false));
+        assert_eq!(probe.bounds_only, Some(false));
+
+        // 2. Move outer text field again with unchanged Heading and grandchild TextRun:
+        //    bounds-only fast path still accepts.
+        let mut moved_again = moved_field;
+        moved_again.set_bounds(accesskit::Rect::new(0.0, 20.0, 200.0, 80.0));
+        let mut probe2 = Probe {
+            target: field_id,
+            children_unchanged: None,
+            bounds_only: None,
+        };
+        tree.update_and_process_changes(
+            TreeUpdate {
+                nodes: vec![(NodeId(1), moved_again)],
+                tree: None,
+                tree_id: TreeId::ROOT,
+                focus: NodeId(0),
+            },
+            &mut probe2,
+        );
+        assert_eq!(probe2.children_unchanged, Some(true));
+        assert_eq!(probe2.bounds_only, Some(true));
     }
 }

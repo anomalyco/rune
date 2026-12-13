@@ -643,3 +643,228 @@ fn sub_node_pruning_and_text_sub_print_reuse_preserve_full_build_parity() {
         .service(&mut rt, "Window")
         .expect("unmount sibling update");
 }
+
+#[test]
+fn line_cache_invalidates_on_in_place_resize_rebreak() {
+    struct S {
+        w: crate::Live<f32>,
+    }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        col().size(360.0, 200.0).child(
+            col().key("box").w(320.0).h(160.0).live_width(&s.w).child(
+                text("alpha beta gamma delta epsilon zeta eta theta")
+                    .key("wrapped")
+                    .wrap()
+                    .selectable(true)
+                    .w_full(),
+            ),
+        )
+    }
+
+    let w = crate::Live::new(320.0f32);
+    let mut rt = Runtime::new(
+        S { w: w.clone() },
+        view,
+        (360.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let mut link = AccessibilityLink::new();
+    link.activate();
+    let _ = link.service(&mut rt, "Window").expect("initial update");
+
+    let wrapped_info = |rt: &Runtime<S>| {
+        let view = rt.core().semantic_view();
+        let idx = view
+            .nodes()
+            .iter()
+            .position(|n| n.key.as_deref() == Some("wrapped"))
+            .expect("wrapped node");
+        let n = &view.nodes()[idx];
+        let tree = view.a11y().expect("active tree");
+        let sent = &tree.sent[&super::super::element_id(n.id).0];
+        let run_count = sent
+            .children()
+            .iter()
+            .filter(|&&c| super::super::split_id(c).1 != 0)
+            .count();
+        (n.text_epoch(), run_count)
+    };
+
+    let (epoch_before, runs_wide) = wrapped_info(&rt);
+    let commits_before = rt.core().semantic_view().commits();
+    assert!(runs_wide >= 1);
+
+    // Narrow via live_width: rebreaks wrapped layout in place without a commit or text_epoch bump.
+    w.set(70.0);
+    rt.frame(0.0);
+    assert_eq!(rt.core().semantic_view().commits(), commits_before);
+    let _ = link
+        .service(&mut rt, "Window")
+        .expect("resize rebreak update");
+    let (epoch_after, runs_narrow) = wrapped_info(&rt);
+    assert_eq!(
+        epoch_after, epoch_before,
+        "in-place live_width resize keeps text_epoch unchanged"
+    );
+    assert!(
+        runs_narrow > runs_wide,
+        "narrower wrap width must invalidate LineCache and produce more TextRun lines: {runs_wide} -> {runs_narrow}"
+    );
+}
+
+#[test]
+fn caret_browsing_blur_clears_selection_even_when_text_sub_print_matches() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        col()
+            .key("root")
+            .size(400.0, 200.0)
+            .child(
+                text("Hello caret browsing world")
+                    .key("cb")
+                    .selectable(true)
+                    .caret_browsing(true)
+                    .size(300.0, 40.0),
+            )
+            .child(
+                crate::el()
+                    .key("other")
+                    .role("button")
+                    .label("Other")
+                    .focusable(true)
+                    .size(80.0, 30.0),
+            )
+    }
+
+    let mut rt = Runtime::new((), view, (400.0, 200.0), Env::new(true, 1.0));
+    rt.a11y_activate("CaretBlur");
+    rt.frame(0.0);
+    let _ = rt.a11y_update().expect("initial update");
+
+    let cb_id = {
+        let view = rt.core().semantic_view();
+        let n = view
+            .nodes()
+            .iter()
+            .find(|n| n.key.as_deref() == Some("cb"))
+            .expect("cb");
+        super::super::element_id(n.id)
+    };
+
+    let tab = crate::KeyEvent {
+        key: crate::Key::Tab,
+        mods: crate::Mods::default(),
+    };
+    // Focus caret-browsing text -> publishes collapsed caret selection.
+    rt.key(tab.clone());
+    rt.frame(0.0);
+    let focus_upd = rt.a11y_update().expect("focus update");
+    let focused_cb = focus_upd
+        .nodes
+        .iter()
+        .find(|(id, _)| *id == cb_id)
+        .map(|(_, n)| n)
+        .expect("cb updated on focus");
+    assert!(
+        focused_cb.text_selection().is_some(),
+        "focused caret-browsing node must publish text_selection"
+    );
+
+    // Tab to sibling button -> blurs cb while its text/lines/geometry stay unchanged
+    // (text_sub_print matches); blur must clear text_selection rather than restoring stale selection.
+    rt.key(tab);
+    rt.frame(0.0);
+    let blur_upd = rt.a11y_update().expect("blur update");
+    let blurred_cb = blur_upd
+        .nodes
+        .iter()
+        .find(|(id, _)| *id == cb_id)
+        .map(|(_, n)| n)
+        .expect("cb updated on blur");
+    assert!(
+        blurred_cb.text_selection().is_none(),
+        "blurred caret-browsing node must clear text_selection even when sub-nodes are reused"
+    );
+    assert!(
+        rt.core()
+            .semantic_view()
+            .a11y()
+            .expect("active tree")
+            .sent[&cb_id.0]
+            .text_selection()
+            .is_none(),
+        "A11yTree::sent must also clear text_selection on blur"
+    );
+}
+
+#[test]
+fn ancestor_read_only_toggle_invalidates_spelling_error_runs() {
+    let _guard = crate::spell::with_test_misspelled(|s| {
+        s.find("wrnog").map(|p| vec![(p, p + 5)]).unwrap_or_default()
+    });
+
+    struct S {
+        ro: bool,
+        edit: crate::edit::TextEdit,
+    }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        col()
+            .key("outer")
+            .read_only(s.ro)
+            .size(400.0, 120.0)
+            .child(
+                crate::text_input(&s.edit, crate::tok::type_::BODY)
+                    .key("field")
+                    .w(360.0)
+                    .h(60.0)
+                    .spellcheck(true)
+                    .on_edit(|s: &mut S| &mut s.edit),
+            )
+    }
+
+    let mut rt = Runtime::new(
+        S {
+            ro: false,
+            edit: crate::edit::TextEdit::new("hello wrnog world"),
+        },
+        view,
+        (400.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    rt.a11y_activate("ReadOnlySpell");
+    rt.frame(0.0);
+    let _ = rt.a11y_update().expect("initial update");
+
+    let has_spelling_run = |rt: &Runtime<S>| {
+        let tree = rt.accessibility_tree();
+        tree.nodes
+            .iter()
+            .any(|(_, n)| n.role() == Role::TextRun && n.is_spelling_error())
+    };
+    assert!(
+        has_spelling_run(&rt),
+        "writable spellchecked input must emit a spelling-error TextRun"
+    );
+
+    // Toggle ancestor read_only to true: text_sub_print must invalidate and clear spelling runs.
+    rt.update(|s, _| s.ro = true);
+    rt.frame(0.0);
+    let ro_upd = rt.a11y_update().expect("ancestor read_only update");
+    assert!(
+        ro_upd.nodes.iter().any(|(_, n)| n.role() == Role::TextRun),
+        "ancestor read_only toggle must rebuild TextRun sub-nodes rather than reusing stale spelling runs"
+    );
+    assert!(
+        !has_spelling_run(&rt),
+        "ancestor read_only must suppress spelling-error TextRun markers"
+    );
+
+    // Toggle ancestor read_only back to false: spelling-error TextRun returns.
+    rt.update(|s, _| s.ro = false);
+    rt.frame(0.0);
+    let _ = rt.a11y_update().expect("ancestor writable update");
+    assert!(
+        has_spelling_run(&rt),
+        "clearing ancestor read_only must restore spelling-error TextRun markers"
+    );
+}

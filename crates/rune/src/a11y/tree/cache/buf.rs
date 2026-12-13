@@ -190,3 +190,60 @@ pub(super) fn propagate_proxy_focus(open: &[usize], nodes: &mut [CachedNode], pf
         *slot = Some(pf);
     }
 }
+
+/// Per-walk cache of control accessible names (`repeats_control`) with incremental heap
+/// accounting so `A11yTree::sync_gauge` stays strictly O(1).
+#[derive(Default)]
+pub(in crate::a11y::tree) struct SpokenCache {
+    map: rustc_hash::FxHashMap<usize, Option<String>>,
+    string_bytes: usize,
+}
+
+impl SpokenCache {
+    #[inline]
+    pub(in crate::a11y::tree) fn get_or_insert_with(
+        &mut self,
+        key: usize,
+        f: impl FnOnce() -> Option<String>,
+    ) -> Option<&str> {
+        match self.map.entry(key) {
+            std::collections::hash_map::Entry::Occupied(e) => e.into_mut().as_deref(),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                let val = f();
+                if let Some(s) = val.as_ref() {
+                    self.string_bytes += s.capacity();
+                }
+                e.insert(val).as_deref()
+            }
+        }
+    }
+
+    #[inline]
+    pub(super) fn clear(&mut self) {
+        self.map.clear();
+        self.string_bytes = 0;
+    }
+
+    #[inline]
+    pub(super) fn clear_and_cap(&mut self, max_cap: usize) {
+        self.map.clear();
+        self.string_bytes = 0;
+        if self.map.capacity() > max_cap {
+            self.map.shrink_to(max_cap);
+        }
+    }
+
+    #[inline]
+    pub(super) fn heap_bytes(&self) -> usize {
+        self.map
+            .capacity()
+            .saturating_mul(std::mem::size_of::<(usize, Option<String>)>())
+            .saturating_add(self.string_bytes)
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_exact_bytes(&self) -> bool {
+        let exact: usize = self.map.values().flatten().map(String::capacity).sum();
+        self.string_bytes == exact
+    }
+}

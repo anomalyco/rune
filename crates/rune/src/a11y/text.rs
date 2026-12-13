@@ -524,9 +524,10 @@ pub(super) fn node_lines_local<'a>(
             return None;
         }
         let (origin, px) = node_text_origin_with(view, i, spec, layout, true);
-        let cache_key = view
-            .a11y()
-            .map(|_| line_cache::LineCacheKey::new(n, spec, tl, content.len(), origin, px));
+        let r = view.drawn()[i];
+        let cache_key = view.a11y().map(|_| {
+            line_cache::LineCacheKey::new(n, spec, tl, content.len(), [r[2], r[3]], origin, px)
+        });
         if let (Some(tree), Some(key)) = (view.a11y(), cache_key.as_ref())
             && let Ok(mut cache) = tree.line_cache.try_borrow_mut()
             && let Some(cached) = cache.get(key)
