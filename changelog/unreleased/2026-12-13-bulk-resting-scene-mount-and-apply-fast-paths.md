@@ -1,0 +1,1 @@
+- Added O(1) default transition interning and `Scene::insert_resting_child` for bulk resting mounts, fixed immediate cut-root unmounts pushing already-unmounted nodes onto `nodes[present_len..]`, recycled `ApplyScratch` unseen buffers, and short-circuited `unseen_before_and_after` and `check_unkeyed_shifts_into` on instant cuts and parents with no prior unkeyed children.

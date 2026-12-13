@@ -364,7 +364,6 @@ fn check_unkeyed_shifts_inner(
     touched.clear();
 
     let old_skip = SkipRanges::build(reused, old_nodes.len(), nodes.len(), true);
-    let new_skip = SkipRanges::build(reused, old_nodes.len(), nodes.len(), false);
 
     old_skip.for_each_index(old_nodes.len(), |o| {
         let old = &old_nodes[o];
@@ -383,6 +382,14 @@ fn check_unkeyed_shifts_inner(
         }
     });
 
+    // If zero surviving parents had unkeyed children in `old_nodes`, neither debug warnings
+    // (`o > 0 && n > 0`) nor release `Position::Absolute` snaps (`old_unkeyed[p] > 0`) can fire.
+    if touched.is_empty() {
+        return;
+    }
+
+    let new_skip = SkipRanges::build(reused, old_nodes.len(), nodes.len(), false);
+
     UNKEYED_SCRATCH.with(|cell| {
         let mut sc = cell.borrow_mut();
         sc.abs_candidates.clear();
@@ -391,27 +398,20 @@ fn check_unkeyed_shifts_inner(
             new_skip.for_each_index(nodes.len(), |i| {
                 let n = &nodes[i];
                 let Some(p) = n.parent() else { return };
-                if n.key.is_none() && p < nodes.len() {
-                    if new_unkeyed[p] == 0 && old_unkeyed[p] == 0 {
-                        touched.push(p);
-                    }
+                if n.key.is_none() && p < nodes.len() && old_unkeyed[p] > 0 {
                     new_unkeyed[p] = new_unkeyed[p].saturating_add(1);
                 }
             });
         } else {
-            // Release fast path: only `Position::Absolute` unkeyed children under parents whose
-            // unkeyed count changed can snap. Track candidates during the count pass so commits
-            // with no absolute unkeyed children under changed parents skip every map probe and
-            // second pass.
+            // Release fast path: only `Position::Absolute` unkeyed children under surviving
+            // parents with `old_unkeyed[p] > 0` can snap. Guarding both the count increment and
+            // `taffy.style(n.taffy)` behind `old_unkeyed[p] > 0` skips newly mounted parents.
             new_skip.for_each_index(nodes.len(), |i| {
                 let n = &nodes[i];
                 let Some(p) = n.parent() else { return };
-                if n.key.is_none() && p < nodes.len() {
-                    if new_unkeyed[p] == 0 && old_unkeyed[p] == 0 {
-                        touched.push(p);
-                    }
+                if n.key.is_none() && p < nodes.len() && old_unkeyed[p] > 0 {
                     new_unkeyed[p] = new_unkeyed[p].saturating_add(1);
-                    if old_unkeyed[p] > 0 && taffy.style(n.taffy).position() == Position::Absolute {
+                    if taffy.style(n.taffy).position() == Position::Absolute {
                         sc.abs_candidates.push(i);
                     }
                 }
