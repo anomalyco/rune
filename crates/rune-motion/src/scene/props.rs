@@ -32,6 +32,17 @@ impl Scene {
         self.intent(id, Intent::for_prop(prop.id), anim.curve.logical_duration());
     }
 
+    /// Retarget the two offset lanes independently, keeping each component's velocity.
+    pub fn animate_offset_axes(&mut self, id: NodeId, to: Vec2, [x, y]: [Spring; 2]) {
+        let Some(i) = self.slot(id) else { return };
+        self.ensure_prop(i, prop::OFFSET);
+        let t = self.node_track(i, prop::OFFSET.id).unwrap().index_usize();
+        let v = self.store.velocity(id, prop::OFFSET).unwrap_or(Vec2::ZERO);
+        self.store.animate_axes_2(t, [to.x, to.y], [x.into(), y.into()], [v.x, v.y]);
+        self.mark_dirty(i);
+        self.intent(id, Intent::POSITION, x.duration.max(y.duration));
+    }
+
     /// Puts the node at `frame` now, ending any motion toward another: a frame a live value
     /// drives, set after this frame stepped, still draws in it.
     pub fn land_frame(&mut self, id: NodeId, frame: Rect) {

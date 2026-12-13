@@ -8,10 +8,7 @@ use crate::DiagramStyle;
 
 mod edge;
 
-fn fitted(e: El, streaming: bool) -> El {
-    const FIT: rune::Spring = rune::Spring::new(0.24, 0.0);
-    if streaming { e.reflow_motion(FIT).offset_motion(FIT).scale_motion(FIT) } else { e }
-}
+const FIT: rune::Spring = rune::Spring::new(0.24, 0.0);
 
 type Marks<'a> = Option<&'a dyn Fn(&str) -> Vec<TextHighlight>>;
 
@@ -87,7 +84,20 @@ impl Piece {
     }
 }
 
+enum Surface<'a> {
+    Card { streaming: bool },
+    Drawing(Marks<'a>),
+}
+
 impl Scene {
+    // Open the new ranks before closing the old ones. The card's rounded
+    // clip must take the same path as the drawing it frames.
+    fn rank_motion(&self) -> [rune::Spring; 2] {
+        let open = rune::Spring::new(0.14, 0.0);
+        let close = rune::Spring::new(0.40, 0.0);
+        if self.turned { [close, open] } else { [open, close] }
+    }
+
     /// The diagram card. `streaming`: its source is still arriving, so each node, edge and frame
     /// new since the last build comes in on its own ([`Kind::enter`]); otherwise everything shows
     /// the frame it mounts.
@@ -101,8 +111,14 @@ impl Scene {
             .fill(paint.surface)
             .border(0.5, paint.surface_border)
             .clip_rounded(6.0)
+            // The row can still be rising after the last line arrives.
+            .growth_card(0.0, 2.0 * CARD_PAD)
             .animate_layout()
             .transition(still(Transition::opacity()));
+        if streaming {
+            let rank = self.rank_motion();
+            card = card.reflow_motion(FIT).reflow_turn(rank, rank);
+        }
         if self.size[0] > room(paint) + 0.5 {
             // Shrunk as far as `min_scale` lets it and still too wide: its sides fade out under
             // the card's padding rather than stopping at a hard edge.
@@ -111,7 +127,7 @@ impl Scene {
         if let Some(title) = self.title_el(paint, streaming, None) {
             card = card.gap(TITLE_GAP).child(title);
         }
-        card.child(self.diagram_el(streaming, None))
+        card.child(self.diagram_el(Surface::Card { streaming }))
     }
 
     /// The title and drawing without the card around them, and the size they take.
@@ -134,7 +150,7 @@ impl Scene {
             size = [size[0].max(t[0] + 2.0), size[1] + t[1] + TITLE_GAP];
             out = out.gap(TITLE_GAP).child(title);
         }
-        (out.child(self.diagram_el(false, marks)), size)
+        (out.child(self.diagram_el(Surface::Drawing(marks))), size)
     }
 
     fn title_el(&self, paint: &DiagramStyle, streaming: bool, marks: Marks<'_>) -> Option<El> {
@@ -156,34 +172,58 @@ impl Scene {
         })
     }
 
-    fn diagram_el(&self, streaming: bool, marks: Marks<'_>) -> El {
+    fn diagram_el(&self, surface: Surface<'_>) -> El {
+        // Closing a fence can also end the stream. Keep the same linked
+        // pieces on both cards; only new arrivals depend on streaming.
+        // A standalone viewer never takes over a live card.
+        let card = matches!(surface, Surface::Card { .. });
+        let (streaming, marks) = match surface {
+            Surface::Card { streaming } => (streaming, None),
+            Surface::Drawing(marks) => (false, marks),
+        };
         let [w, h] = self.full;
         let still = |t: Transition| if streaming { t } else { Transition::none() };
         // Fit destinations before springing them. Multiplying a springing canvas size by a
         // second, shrinking scale spring makes edges overshoot and reverse between updates.
         let scale = self.scale;
-        let mut body = el()
-            .key("fit")
+        // A straight interpolation puts the label over both ports halfway through
+        // a right-angle turn. Open the new ranks before closing the old ones.
+        let nodes: std::collections::HashMap<_, _> = self.pieces.iter()
+            .filter(|p| card && p.kind == Some(Kind::Node))
+            .map(|p| (p.key.as_str(), p)).collect();
+        let rank = self.rank_motion();
+        let fitted = |e: El, frame| {
+            if !streaming { return e; }
+            let e = e.reflow_motion(FIT).offset_motion(FIT).scale_motion(FIT);
+            if nodes.is_empty() { e } else { e.reflow_turn(frame, rank) }
+        };
+        // The card centres the diagram. Spring both frames with the local
+        // offsets or an instant growth-row update moves the origin first.
+        let mut body = fitted(el().key("fit"), rank)
             .absolute(0.0, 0.0)
             .size(self.size[0], self.size[1])
             .transition(Transition::none());
-        let nodes: std::collections::HashMap<_, _> = self.pieces.iter()
-            .filter(|p| streaming && p.kind == Some(Kind::Node))
-            .map(|p| (p.key.as_str(), p)).collect();
-        let tags: std::collections::HashMap<_, _> = self.label_keys.iter().zip(&self.labels)
-            .filter(|((_, kind), _)| streaming && *kind == Some(Kind::Edge))
-            .filter_map(|((key, _), label)| Some((key.strip_suffix(".t0")?, label)))
+        if !nodes.is_empty() {
+            // One fitted point measures the scale independently of any
+            // changes to a node's content or a wrapping label's width.
+            let unit = el().key(edge::UNIT).absolute(0.0, 0.0).size(1.0, 1.0)
+                .origin(0.0, 0.0).scale(scale).transition(Transition::none()).a11y_hidden();
+            body = body.child(fitted(unit, rank));
+        }
+        let mut tags: std::collections::HashMap<_, _> = self.label_keys.iter().zip(&self.labels)
+            .filter(|((_, kind), _)| card && *kind == Some(Kind::Edge))
+            .filter_map(|((key, _), label)| Some((key.strip_suffix(".t0")?, edge::Tag::new(label))))
             .collect();
         for p in &self.pieces {
             // Shapes and lines draw what the labels and the figure's description say.
             let mut piece = p.el(streaming, scale);
-            if streaming && p.kind == Some(Kind::Edge) {
-                piece = edge::linked(piece, p, &nodes, tags.get(p.key.as_str()).copied(), scale);
+            if card && p.kind == Some(Kind::Edge) {
+                piece = edge::linked(piece, p, &nodes, tags.get_mut(p.key.as_str()), scale);
             }
-            if streaming && p.kind == Some(Kind::Node) {
-                piece = piece.paint_order(1);
+            if card && p.kind == Some(Kind::Node) {
+                piece = piece.paint_order(2);
             }
-            body = body.child(fitted(piece, streaming).a11y_hidden());
+            body = body.child(fitted(piece, rank).a11y_hidden());
         }
         let label = |l: &Label, color: Color| {
             // A point of slack so rounding never breaks a measured line.
@@ -202,17 +242,39 @@ impl Scene {
         // Labels and hover groups are placed by offset, as pieces are ([`Piece::el`]).
         for (l, (key, kind)) in self.labels.iter().zip(&self.label_keys) {
             let (enter, delay) = kind.map_or((Transition::opacity(), 0.0), |k| k.label_enter());
+            // A bypass runs across ranks. Carry its cross-axis displacement on
+            // the lane spring, separately from the rank position, so parallel
+            // labels don't collapse onto each other as the diagram turns.
+            let mut lane = [0.0; 2];
+            if card && *kind == Some(Kind::Edge)
+                && let Some([a, b]) = key.strip_suffix(".t0").and_then(|k| edge::resolve_ends(k, &nodes))
+            {
+                let i = usize::from(!self.turned);
+                let mid = |n: &Piece| n.at[i] + n.size[i] * 0.5;
+                lane[i] = l.at[i] + l.size[i] * 0.5 - (mid(a) + mid(b)) * 0.5;
+            }
             let mut t = marked(label(l, l.color), key, marks)
-                .absolute(0.0, 0.0)
-                .offset((l.at[0] - 1.0) * scale, l.at[1] * scale)
+                .absolute(lane[0] * scale, lane[1] * scale)
+                .offset((l.at[0] - 1.0 - lane[0]) * scale, (l.at[1] - lane[1]) * scale)
                 .origin(0.0, 0.0)
                 .scale(scale)
-                .key(key.clone())
-                .transition(still(enter));
-            if streaming && delay > 0.0 {
-                t = t.enter_delay(delay);
+                .key(key.clone());
+            let arrival = |e: El| {
+                let e = e.transition(still(enter));
+                if streaming && delay > 0.0 { e.enter_delay(delay) } else { e }
+            };
+            t = arrival(t);
+            if card && *kind == Some(Kind::Edge) {
+                // Chips follow all paths at order 0. All edge text comes next,
+                // then nodes with their text, then the hover overlays.
+                if let Some(tag) = key.strip_suffix(".t0").and_then(|id| tags.remove(id))
+                    && let Some(chip) = tag.paper(key, scale, self.size)
+                {
+                    body = body.child(fitted(arrival(chip), rank));
+                }
+                t = t.paint_order(1);
             }
-            if streaming && *kind == Some(Kind::Node) {
+            if card && *kind == Some(Kind::Node) {
                 // Keep a node's text on the same solid paper as its outline. A connector
                 // (including the chip) passing under that node cannot show through the text.
                 if let Some(node) = key.strip_suffix(".t0").and_then(|id| nodes.get(id))
@@ -220,19 +282,13 @@ impl Scene {
                         rune::shape::Op::Stroke { .. }] = node.shape.ops.as_slice()
                     && color.a == 1.0
                 {
-                    t = el().key(format!("{key}.paper"))
-                        .absolute(0.0, 0.0)
-                        .offset((l.at[0] - 1.0) * scale, l.at[1] * scale)
-                        .origin(0.0, 0.0)
-                        .scale(scale)
-                        .size(l.size[0] + 2.0, l.size[1])
-                        .fill(*color)
-                        .transition(enter)
-                        .child(t.offset(0.0, 0.0).scale(1.0).transition(Transition::none()));
+                    // Give the text its own backing. A separate scaling parent
+                    // forces an offscreen affine composite as each node arrives.
+                    t = t.h(l.size[1]).fill(*color);
                 }
-                t = t.paint_order(1);
+                t = t.paint_order(2);
             }
-            body = body.child(fitted(t, streaming));
+            body = body.child(fitted(t, [rank[1], rank[0]]));
         }
         // Over the labels, so a lit label's backing covers the one it lights. Unlit until
         // hovered, so they never animate in and their drawing moves at once. One a streaming
@@ -273,7 +329,7 @@ impl Scene {
                 Transition::none()
             };
             body = body.child(
-                el().key(s.key.clone()).paint_order(2)
+                el().key(s.key.clone()).paint_order(3)
                     .absolute(0.0, 0.0)
                     .offset(r[0] * scale, r[1] * scale)
                     .size(r[2] * scale, r[3] * scale)
@@ -283,7 +339,7 @@ impl Scene {
                     .a11y_hidden(),
             );
         }
-        el().key("diagram")
+        fitted(el().key("diagram"), rank)
             .size(self.size[0], self.size[1])
             .transition(still(Transition::opacity()))
             .child(body)

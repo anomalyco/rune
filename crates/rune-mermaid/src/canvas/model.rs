@@ -7,6 +7,9 @@ use rune::{Align, Color, LineCap, Shape, TextStyle};
 
 use crate::DiagramStyle;
 
+#[path = "cut.rs"]
+pub(crate) mod cut;
+
 /// The card's padding on each side.
 pub(crate) const CARD_PAD: f32 = 16.0;
 
@@ -121,6 +124,17 @@ pub(crate) enum Kind {
     Frame,
 }
 
+/// The router's port tips and directions, and the op boundary between the
+/// shaft, destination head and source head. Dashes and extra cuts are shaft
+/// ops, never inferred from the kind of a painted primitive.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct RouteInk {
+    pub tips: [([f32; 2], [f32; 2]); 2],
+    pub end_head: Range<usize>,
+    /// Shaft endpoints before dashing, with the label's entry and exit in the middle.
+    pub joins: [[f32; 2]; 4],
+}
+
 /// One keyed piece of a finished scene: its own shape, placed at `at` and `size` big, in the
 /// diagram's finished points.
 #[derive(Clone, Debug, PartialEq)]
@@ -130,6 +144,7 @@ pub(crate) struct Piece {
     pub at: [f32; 2],
     pub size: [f32; 2],
     pub shape: Shape,
+    pub route: Option<Box<RouteInk>>,
     /// For a route split by its label: the far strokes and destination head, in draw
     /// order. The final op is the chip; all other ops belong to the source.
     pub far: Option<Range<usize>>,
@@ -145,6 +160,8 @@ pub(crate) type LabelKey = (String, Option<Kind>);
 /// A laid-out diagram, drawn the same way every build.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Scene {
+    /// A horizontal graph laid out vertically to fit the card.
+    pub(crate) turned: bool,
     pub(crate) title: Option<String>,
     /// Pre-measured `[width, height]` of `title` in [`title_font`] when produced by the
     /// `mermaid.wasm` guest (used by `Scene::drawing` on browser `wasm32` so the thin host never

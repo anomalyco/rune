@@ -189,14 +189,13 @@ impl NodeLists {
         let mut has_live_source = has_live;
         if let Some(v) = n.vis.cold.get() {
             let shader_live = v.shader.as_ref().is_some_and(|s| s.has_live());
-            let shape_active = v.shape_builder.as_ref().is_some_and(|sb| sb.is_active());
-            if shader_live || shape_active {
+            let shape_live = v.shape_builder.as_ref().is_some_and(|sb| sb.live_source().is_some());
+            if shader_live || shape_live {
                 has_live = true;
                 has_live_source = true;
             }
             if v.pixels.is_some()
                 || v.shader.as_ref().is_some_and(|s| s.has_textures())
-                || v.shape_builder.as_ref().is_some_and(|sb| sb.live_source().is_some())
             {
                 has_live_source = true;
             }

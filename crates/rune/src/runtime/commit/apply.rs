@@ -296,8 +296,11 @@ impl RuntimeCore {
             let hidden_snap = nodes[i].hidden() || old.is_some_and(|o| self.tree.nodes[o].hidden());
             let instant_child_enter = nodes[i].parent().is_some_and(|p| nodes[p].instant_changes()) && nodes[i].instant_changes();
             let enters_at_once = cut_for_enter || hidden_snap || instant_child_enter;
-            let reflow = nodes[i].vis.reflow_motion && !tx.commit.lands() && !first
-                && !concealing && !hidden_snap && !self.reduced_motion && !nodes[i].instant_changes();
+            let can_reflow = !tx.commit.lands() && !first && !concealing && !hidden_snap && !self.reduced_motion && !nodes[i].instant_changes();
+            let reflow = nodes[i].vis.reflow_motion && can_reflow;
+            let turn = nodes[i].vis.reflow_turn.as_deref().filter(|axes| {
+                reflow && old.and_then(|o| self.tree.nodes[o].vis.reflow_turn.as_deref()).is_some_and(|prev| prev != *axes)
+            }).copied();
             let lands = instant || nodes[i].instant_changes() || hidden_snap;
             let layout_instant = lands || row_like || tx.relayout || is_virtual
                 || (!self.tree.aspect_snap.is_empty() && self.tree.aspect_snap.contains(&id));
@@ -305,7 +308,7 @@ impl RuntimeCore {
             let existing_slot = self.scene.slot_of(id);
             let was_present = existing_slot.is_some();
             let was_exiting = was_present && self.is_exiting(id);
-            let keep_opacity = keeps_flights && was_present && !was_exiting && !hidden_snap && !self.reduced_motion;
+            let keep_flight = keeps_flights && was_present && !was_exiting && !hidden_snap && !self.reduced_motion;
             if was_present && !was_exiting && !enters_at_once && !unseen_ids.is_empty() {
                 self.reenter_unseen_row(&nodes, i, &unseen_ids);
                 if self.scene.phase(id) != Some(PresencePhase::Present) { scratch.entering_ids.insert(id); }
@@ -377,6 +380,7 @@ impl RuntimeCore {
                 self.motion.land_flight(&mut self.scene, id, tracing);
                 landed = true;
             }
+            let mut land_reflow = !can_reflow || !was_present || was_exiting;
             if was_present {
                 // As in SwiftUI, a node leaves with the transition of its last render.
                 if !was_exiting {
@@ -404,13 +408,18 @@ impl RuntimeCore {
                     && !tx.commit.lands()
                     && !first
                     && !self.reduced_motion;
-                let layout_anim = if out_of_sight || hidden_snap || held.get(i).copied().unwrap_or(false) || unkeyed_snap.get(i).copied().unwrap_or(false) || (!unfroze_ids.is_empty() && unfroze_ids.contains(&id)) {
+                let snap_frame = out_of_sight || hidden_snap || held.get(i).copied().unwrap_or(false)
+                    || unkeyed_snap.get(i).copied().unwrap_or(false) || (!unfroze_ids.is_empty() && unfroze_ids.contains(&id));
+                land_reflow |= snap_frame;
+                let layout_anim = if snap_frame {
                     LayoutAnim::INSTANT
                 } else if reflow && !tx.relayout && !follows_window {
                     let anim = frame_motion.unwrap_or(anim_l);
-                    // A growing card's visible bottom already follows the growth
-                    // track. Don't let a second spring chase its hidden height.
-                    if nodes[i].vis.growth_card.is_some() && old.is_some_and(|o| {
+                    if let Some([[x, y], _]) = turn {
+                        LayoutAnim::axes(x, y)
+                    // A fitted frame keeps its own spring between turns, even if the
+                    // row already has room. Plain cards grow with the row itself.
+                    } else if nodes[i].vis.reflow_turn.is_none() && nodes[i].vis.growth_card.is_some() && old.is_some_and(|o| {
                         self.paint.drawn.get(o).is_some_and(|r| r[3] <= scene_rect.h * self.paint.drawn_scale_at(o) + 0.5)
                     }) {
                         LayoutAnim::axes(anim, Anim::INSTANT)
@@ -534,7 +543,16 @@ impl RuntimeCore {
                         parent_dh[i] = scene_rect.h - prev.h;
                     }
                     if tracing && !first && (out_of_sight || nodes[i].instant_changes()) { self.note_landed_frame(id, scene_rect, frame_anim); }
-                    self.scene.set_frame(id, scene_rect, frame_anim);
+                    // A growth row lays out new changes instantly. That isn't a request to
+                    // stop an earlier reflow still heading to the same edges.
+                    let reflowing = self.scene.store().is_reflowing(id, prop::FRAME);
+                    let changed = was.is_none_or(|r| r.edges() != scene_rect.edges());
+                    if reflowing && land_reflow {
+                        self.scene.land_frame(id, scene_rect);
+                    } else if !reflowing || changed {
+                        self.scene.set_frame(id, scene_rect, frame_anim);
+                        if reflow && changed { self.scene.store_mut().mark_reflow(id, prop::FRAME); }
+                    }
                     if reflow && nodes[i].text().is_some_and(|t| t.wrap)
                         && self.scene.store().is_animating(id, prop::FRAME)
                     {
@@ -549,7 +567,7 @@ impl RuntimeCore {
                 self.set_or_anim(id, prop::RADIUS, Corners(nodes[i].vis.radii()), spring_l, (lands && !riding && !joins) || out_of_sight || hidden_snap);
                 if nodes[i].live.iter().any(|b| b.property == crate::live::Property::Opacity) {
                     // The live source owns this property, including across unrelated commits.
-                } else if keep_opacity && self.scene.store().is_animating(id, prop::OPACITY)
+                } else if keep_flight && self.scene.store().is_animating(id, prop::OPACITY)
                     && self.scene.store().target(id, prop::OPACITY) == Some(nodes[i].vis.opacity)
                 {
                     // This commit didn't change the running fade.
@@ -567,6 +585,10 @@ impl RuntimeCore {
             if old.is_some_and(|o| !self.tree.nodes[o].is_moved_stub() && self.tree.nodes[o].vis.origin != nodes[i].vis.origin) { exits::cancel_origin_springs(&mut self.scene, id); }
             let rest_base_quiet = (lands && !riding) || hidden_snap || !was_present || was_exiting;
             let transform_quiet = rest_base_quiet && (!reflow || !was_present || was_exiting);
+            if nodes[i].vis.cold.get().is_some_and(|c| c.shape_builder.is_some()) {
+                let snap = land_reflow && (reflow || self.scene.store().is_reflowing(id, P_SHAPE_MIX));
+                self.retarget_shape(&nodes[i], old, transform_quiet || snap, keep_flight && !land_reflow);
+            }
             let rest_quiet = rest_base_quiet || self.reduced_motion;
             let shift = nodes[i].vis.offset;
             if !slid.is_empty() && nodes[i].parent().is_some_and(|p| slid[p]) { slid[i] = true; }
@@ -602,7 +624,11 @@ impl RuntimeCore {
                         if slid.is_empty() { slid.resize(nodes.len(), false); }
                         slid[i] = true;
                     }
-                    self.scene.animate(id, prop::OFFSET, to, nodes[i].vis.offset_motion.as_deref().copied().unwrap_or_else(|| spring_l.into()));
+                    if let Some([_, axes]) = turn {
+                        self.scene.animate_offset_axes(id, to, axes);
+                    } else {
+                        self.scene.animate(id, prop::OFFSET, to, nodes[i].vis.offset_motion.as_deref().copied().unwrap_or_else(|| spring_l.into()));
+                    }
                 } else if reorder_jump != 0.0 {
                     self.slide_reordered(id, reorder_jump, to, anim_l);
                     if slid.is_empty() { slid.resize(nodes.len(), false); }
@@ -620,7 +646,7 @@ impl RuntimeCore {
                 if slid.is_empty() { slid.resize(nodes.len(), false); }
                 slid[i] = true;
             }
-            let fade = set_group_rest(&mut self.scene, id, nodes[i].vis.group_opacity, nodes[i].opacity_motion.as_deref().copied(), spring_l, rest_quiet, keep_opacity); nodes[i].set_group_fade(fade);
+            let fade = set_group_rest(&mut self.scene, id, nodes[i].vis.group_opacity, nodes[i].opacity_motion.as_deref().copied(), spring_l, rest_quiet, keep_flight); nodes[i].set_group_fade(fade);
             let k = nodes[i].static_scale;
             let prev_scale_track = old.map_or_else(
                 || was_present && self.scene.store().has(id, P_SCALE),

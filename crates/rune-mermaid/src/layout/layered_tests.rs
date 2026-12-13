@@ -8,6 +8,7 @@ fn graph(n: usize, edges: &[(usize, usize)]) -> Graph {
         clusters: Vec::new(),
         ids: Vec::new(),
         across: false,
+        turned: false,
     }
 }
 const SP: Spacing = Spacing { node: 30.0, rank: 40.0, cluster: 10.0 };

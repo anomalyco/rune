@@ -28,6 +28,8 @@ pub(super) mod unseen_presence;
 #[cfg(test)]
 mod completion_tests;
 #[cfg(test)]
+mod shape_links_tests;
+#[cfg(test)]
 mod rest_within_tests;
 #[cfg(test)]
 mod tabular_live_text_tests;
