@@ -6,7 +6,9 @@ use super::machine::{
     self, Effect, Event, KEEP_LINK_WAKE_THRESHOLD_SECS, LinkState, State,
 };
 use super::pacing::{TargetPacer, TargetPhase};
-use super::wake_timer::{MAX_WAKE_TIMER_SECS, wake_delay_ns};
+use super::wake_timer::{
+    MAX_WAKE_TIMER_SECS, remaining_wake_secs, wake_deadline_from, wake_delay_ns,
+};
 
 fn collect(state: &mut State, event: Event) -> Vec<Effect> {
     machine::step(state, event).into_iter().collect()
@@ -48,6 +50,24 @@ fn wake_delay_ns_ceils_sub_ns_remainder_clamps_and_rejects_non_finite() {
     assert_eq!(wake_delay_ns(MAX_WAKE_TIMER_SECS), Some(max_ns));
     assert_eq!(wake_delay_ns(MAX_WAKE_TIMER_SECS + 1234.5), Some(max_ns));
     assert_eq!(wake_delay_ns(f64::MAX), Some(max_ns));
+}
+
+#[test]
+fn wake_deadline_subtracts_post_frame_work_without_drift() {
+    let t0 = crate::time::now();
+    assert_eq!(wake_deadline_from(t0, f64::NAN), None);
+    assert_eq!(wake_deadline_from(t0, f64::INFINITY), None);
+
+    let deadline = wake_deadline_from(t0, 0.050).expect("finite delay should yield deadline");
+    let after_post_frame = t0 + Duration::from_millis(6);
+    let remaining = remaining_wake_secs(deadline, after_post_frame);
+    assert!((remaining - 0.044).abs() < 1e-9);
+    assert_eq!(wake_delay_ns(remaining), Some(44_000_000));
+
+    // If post-frame work overruns the wake deadline, remaining time saturates cleanly at 0.
+    let overrun = t0 + Duration::from_millis(60);
+    assert_eq!(remaining_wake_secs(deadline, overrun), 0.0);
+    assert_eq!(wake_delay_ns(remaining_wake_secs(deadline, overrun)), Some(0));
 }
 
 #[test]
@@ -261,6 +281,7 @@ fn zero_bounds_layout_disarms_wake_timer_and_latches_pending_wake() {
         )
         .is_empty()
     );
+    assert!(!s.can_draw());
     assert_eq!(s.wake_timer, None);
     assert!(s.pending_wake);
     assert_eq!(s.link, LinkState::Stopped);
@@ -282,9 +303,73 @@ fn zero_bounds_layout_disarms_wake_timer_and_latches_pending_wake() {
         ),
         vec![Effect::StartDisplayLink]
     );
+    assert!(s.can_draw());
     assert_eq!(s.link, LinkState::Running);
     assert!(!s.pending_wake);
     assert_eq!(s.wake_timer, None);
+}
+
+#[test]
+fn zero_bounds_layout_blocks_wake_and_pref_reactivation_until_nonzero_layout() {
+    let mut s = attached_state();
+    assert_eq!(
+        collect(
+            &mut s,
+            Event::FrameDone {
+                animating: false,
+                wake_after_secs: None,
+            },
+        ),
+        vec![Effect::StopDisplayLink]
+    );
+    assert!(s.can_draw());
+    assert_eq!(s.link, LinkState::Stopped);
+
+    // Collapsing to 0x0 marks the view undrawable so subsequent wakes or preference updates
+    // cannot restart CADisplayLink while bounds remain zero.
+    assert!(
+        collect(
+            &mut s,
+            Event::LayoutChanged {
+                viewport: (0.0, 0.0),
+                scale: 3.0,
+            },
+        )
+        .is_empty()
+    );
+    assert!(!s.can_draw());
+    assert_eq!(s.link, LinkState::Stopped);
+
+    assert!(collect(&mut s, Event::Wake).is_empty());
+    assert_eq!(s.link, LinkState::Stopped);
+    assert!(s.pending_wake);
+
+    assert_eq!(
+        collect(&mut s, Event::SafeAreaChanged([59.0, 0.0, 34.0, 0.0])),
+        vec![Effect::SetSafeArea([59.0, 0.0, 34.0, 0.0])]
+    );
+    assert_eq!(s.link, LinkState::Stopped);
+    assert!(s.pending_wake);
+
+    // A stray display-link tick while collapsed must not draw.
+    assert!(
+        collect(&mut s, Event::DisplayLinkTick { target_timestamp: Some(1.0) }).is_empty()
+    );
+
+    // Restoring positive bounds makes the view drawable again and flushes pending_wake.
+    assert_eq!(
+        collect(
+            &mut s,
+            Event::LayoutChanged {
+                viewport: (393.0, 852.0),
+                scale: 3.0,
+            },
+        ),
+        vec![Effect::StartDisplayLink]
+    );
+    assert!(s.can_draw());
+    assert_eq!(s.link, LinkState::Running);
+    assert!(!s.pending_wake);
 }
 
 #[cfg(target_os = "macos")]
@@ -298,7 +383,7 @@ fn dispatch_wake_timer_fires_promptly_cancels_on_drop_and_survives_reentrant_rep
     impl Drop for DropSignal {
         fn drop(&mut self) {
             if let Some(tx) = self.0.take() {
-                let _ = tx.send(());
+                tx.send(()).ok();
             }
         }
     }
@@ -313,7 +398,7 @@ fn dispatch_wake_timer_fires_promptly_cancels_on_drop_and_survives_reentrant_rep
     let (tx, rx) = mpsc::channel();
     let started = crate::time::now();
     let _timer = DispatchWakeTimer::arm_on_queue(&queue, 0.020, move || {
-        let _ = tx.send(crate::time::now());
+        tx.send(crate::time::now()).ok();
     })
     .expect("strict GCD timer should arm");
     let fired_at = rx
@@ -331,7 +416,7 @@ fn dispatch_wake_timer_fires_promptly_cancels_on_drop_and_survives_reentrant_rep
     let drop_guard = DropSignal(Some(drop_tx));
     let cancel_timer = DispatchWakeTimer::arm_on_queue(&queue, 0.060, move || {
         let _guard = drop_guard;
-        let _ = fire_tx.send(());
+        fire_tx.send(()).ok();
     })
     .expect("cancellable GCD timer should arm");
     drop(cancel_timer);
@@ -359,13 +444,13 @@ fn dispatch_wake_timer_fires_promptly_cancels_on_drop_and_survives_reentrant_rep
             let seq_tx2 = seq_tx1.clone();
             let replacement = DispatchWakeTimer::arm_on_queue(&queue_cb, 0.010, move || {
                 *slot_cb2.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                let _ = seq_tx2.send(2u8);
+                seq_tx2.send(2u8).ok();
             })
             .expect("replacement GCD timer should arm");
             // Overwriting the slot drops `first` while still inside `first`'s `on_fire`.
             *cb_guard = Some(replacement);
             drop(cb_guard);
-            let _ = seq_tx1.send(1u8);
+            seq_tx1.send(1u8).ok();
         })
         .expect("first GCD timer should arm");
         *guard = Some(first);

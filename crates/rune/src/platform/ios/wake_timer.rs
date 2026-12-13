@@ -26,6 +26,25 @@ pub(crate) fn wake_delay_ns(secs: f64) -> Option<i64> {
     Some((secs.min(MAX_WAKE_TIMER_SECS) * 1_000_000_000.0).ceil() as i64)
 }
 
+/// Captures the absolute wake deadline corresponding to `secs` from `now`, returning `None` for
+/// non-finite values.
+pub(crate) fn wake_deadline_from(
+    now: crate::time::Instant,
+    secs: f64,
+) -> Option<crate::time::Instant> {
+    let ns = wake_delay_ns(secs)?;
+    let delta = std::time::Duration::from_nanos(ns as u64);
+    Some(now.checked_add(delta).unwrap_or(now))
+}
+
+/// Returns the remaining seconds until `deadline` at `now`, saturating at `0.0`.
+pub(crate) fn remaining_wake_secs(
+    deadline: crate::time::Instant,
+    now: crate::time::Instant,
+) -> f64 {
+    deadline.saturating_duration_since(now).as_secs_f64()
+}
+
 #[cfg(any(target_os = "ios", all(test, target_os = "macos")))]
 #[allow(unsafe_code)]
 mod apple {
@@ -137,21 +156,33 @@ mod apple {
     impl DispatchWakeTimer {
         /// Arms a one-shot, zero-leeway `DISPATCH_TIMER_STRICT` timer on the main dispatch queue.
         ///
-        /// Returns `None` for non-finite delays (nothing scheduled) or when `secs <= 0.0` (which
-        /// dispatches directly via [`crate::platform::main_queue::on_main`]).
+        /// Returns `None` for non-finite delays (nothing scheduled), when `secs <= 0.0` (dispatched
+        /// directly via [`crate::platform::main_queue::on_main`]), or if `dispatch_source_create`
+        /// returns null (in which case the callback falls back to
+        /// [`crate::platform::main_queue::on_main_after`] so a logical attempt is never orphaned).
         pub(crate) fn arm_main(secs: f64, f: impl FnOnce() + Send + 'static) -> Option<Self> {
             let delay_ns = wake_delay_ns(secs)?;
             if delay_ns == 0 {
                 crate::platform::main_queue::on_main(f);
                 return None;
             }
+            let job: Job = Box::new(f);
             // SAFETY: `_dispatch_main_q` is libdispatch's process-lifetime main dispatch queue.
-            unsafe {
+            match unsafe {
                 Self::arm_raw_queue(
                     (&raw const _dispatch_main_q).cast_mut().cast::<c_void>(),
                     delay_ns,
-                    f,
+                    job,
                 )
+            } {
+                Ok(timer) => Some(timer),
+                Err(job) => {
+                    crate::platform::main_queue::on_main_after(
+                        std::time::Duration::from_nanos(delay_ns as u64),
+                        job,
+                    );
+                    None
+                }
             }
         }
 
@@ -167,16 +198,12 @@ mod apple {
             let delay_ns = wake_delay_ns(secs)?;
             // SAFETY: `queue.raw` is a live `dispatch_queue_t` owned by `queue` (and retained
             // internally by libdispatch for the lifetime of the created source).
-            unsafe { Self::arm_raw_queue(queue.raw, delay_ns, f) }
+            unsafe { Self::arm_raw_queue(queue.raw, delay_ns, Box::new(f)) }.ok()
         }
 
         /// # Safety
         /// `queue` must be a valid non-null `dispatch_queue_t`.
-        unsafe fn arm_raw_queue(
-            queue: *mut c_void,
-            delay_ns: i64,
-            f: impl FnOnce() + Send + 'static,
-        ) -> Option<Self> {
+        unsafe fn arm_raw_queue(queue: *mut c_void, delay_ns: i64, job: Job) -> Result<Self, Job> {
             // SAFETY: `_dispatch_source_type_timer` is libdispatch's static timer source type, and
             // caller guarantees `queue` is a valid non-null `dispatch_queue_t`.
             let source = unsafe {
@@ -188,11 +215,11 @@ mod apple {
                 )
             };
             if source.is_null() {
-                return None;
+                return Err(job);
             }
             let ctx = Box::into_raw(Box::new(TimerContext {
                 source,
-                job: Mutex::new(Some(Box::new(f))),
+                job: Mutex::new(Some(job)),
             }));
             // SAFETY: `source` is a newly created suspended timer owned by `Self`. Installing
             // context, event handler, cancel handler, and one-shot strict deadline before
@@ -206,7 +233,7 @@ mod apple {
                 dispatch_source_set_timer(source, start, DISPATCH_TIME_FOREVER, 0);
                 dispatch_resume(source);
             }
-            Some(Self { source })
+            Ok(Self { source })
         }
     }
 

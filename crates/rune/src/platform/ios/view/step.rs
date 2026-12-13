@@ -26,7 +26,9 @@ use crate::platform::ios::photos::{self, ActivePhotoPicker};
 use crate::platform::ios::picker::IosModalPick;
 use crate::platform::ios::text::input as text_input_host;
 use crate::platform::ios::text::session::SessionEffect;
-use crate::platform::ios::wake_timer::DispatchWakeTimer;
+use crate::platform::ios::wake_timer::{
+    DispatchWakeTimer, remaining_wake_secs, wake_deadline_from,
+};
 
 use super::{
     ViewCell, ViewInner, cell_ptr, context_menu, drag_drop, inspect, large_content, lifecycle,
@@ -375,6 +377,7 @@ unsafe fn run_event(
     #[cfg(feature = "accessibility")] notifications: &mut Vec<PendingNotification>,
 ) -> PendingModal {
     let mut pending = PendingModal::default();
+    let mut wake_deadline: Option<crate::time::Instant> = None;
     let mut queue = VecDeque::from([initial]);
     while let Some(ev) = queue.pop_front() {
         if matches!(ev, Event::Backgrounded) {
@@ -405,6 +408,7 @@ unsafe fn run_event(
         let effects = machine::step(&mut inner.state, ev);
         if inner.state.wake_timer.is_none() {
             inner.wake_timer = None;
+            wake_deadline = None;
         }
         for effect in effects {
             match effect {
@@ -556,7 +560,11 @@ unsafe fn run_event(
                     unsafe { inner.display_link.set_paused(slot, true) };
                 }
                 Effect::ScheduleWakeAfter { attempt, secs } => {
-                    inner.wake_timer = schedule_wake_after(Arc::clone(slot), attempt, secs);
+                    let remaining_secs = wake_deadline
+                        .take()
+                        .map_or(secs, |deadline| remaining_wake_secs(deadline, crate::time::now()));
+                    inner.wake_timer =
+                        schedule_wake_after(Arc::clone(slot), attempt, remaining_secs);
                 }
                 Effect::Key {
                     key,
@@ -598,6 +606,10 @@ unsafe fn run_event(
                         let _ = inner.app.apply_native_view_focus_events(nv_events);
                     }
                     if let Some(frame) = inner.app.frame_at(paced.target) {
+                        let frame_done_at = crate::time::now();
+                        wake_deadline = frame
+                            .wake_after_secs
+                            .and_then(|s| wake_deadline_from(frame_done_at, s));
                         let haptics = inner.app.take_haptics();
                         // SAFETY: `view` is a live `RuneView` on UIKit's main thread.
                         unsafe { inner.haptics.flush(view, haptics, frame.drew) };
@@ -663,6 +675,7 @@ unsafe fn run_event(
                             wake_after_secs: frame.wake_after_secs,
                         });
                     } else {
+                        wake_deadline = None;
                         let _ = inner.app.take_haptics();
                         queue.push_back(Event::FrameDone {
                             animating: false,
