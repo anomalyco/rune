@@ -35,5 +35,9 @@ wasm-bindgen-futures = { workspace = true }
 web-sys = { workspace = true, features = ["Storage", "Window"] }
 web-time = "1"
 
+[[test]]
+name = "handoff_scrub"
+harness = false
+
 [lints]
 workspace = true
