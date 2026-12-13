@@ -277,7 +277,7 @@ pub(crate) fn warm_gpu_cache() -> Result<(), String> {
     if hwnd.is_null() { return Err("no window could be made to warm the GPU on".into()); }
     // What a window's hand-over makes: the device, the frame and fill pipelines for its swap
     // chain's format, then (started by the warm frame's prepare) the pinned ones.
-    let made = run_prepare_guarded(|| prepare(hwnd as isize, (1280, 800), true, false, crate::WideColorBlend::Linear, true, FRAME_LATENCY, wgpu::Features::empty(), &Mutex::new(WarmInstances::default()), false, false));
+    let made = run_prepare_guarded(|| prepare(hwnd as isize, (1280, 800), true, false, crate::WideColorBlend::Linear, true, None, FRAME_LATENCY, wgpu::Features::empty(), &Mutex::new(WarmInstances::default()), false, false));
     let result = match made {
         PrepareOutcome::Ready(mut prepared) => { prepared.renderer.wait_pinned(); Ok(()) }
         PrepareOutcome::SoftwareDeferred => Ok(()),
