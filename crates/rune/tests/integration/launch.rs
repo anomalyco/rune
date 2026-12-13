@@ -156,7 +156,8 @@ fn a_launch_after_another_commit_in_its_frame_still_leaves_from_the_source() {
     let zoom = 1.6;
     let mut rt = app_at(false, zoom);
     let composer = rect(&rt, "composer", None).0;
-    rt.update(|s, _| s.ticks += 1);
+    // Inserting a row changes the composer's node index before the next paint.
+    rt.update(|s, _| s.sent.push("incoming".into()));
     let frames = send(&mut rt);
     let (first, _) = frames[0];
     assert!((first[0] - composer[0]).abs() < 6.0 * zoom && first[1] >= composer[1] - 3.0 && first[1] + first[3] <= composer[1] + composer[3] + 3.0,

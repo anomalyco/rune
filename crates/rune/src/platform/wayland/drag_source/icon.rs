@@ -6,9 +6,11 @@
 use crate::drag_out::DragImage;
 
 /// Hard pixel dimension cap for a Wayland drag icon surface.
+#[cfg_attr(not(any(feature = "png", test)), allow(dead_code))]
 pub(crate) const MAX_ICON_DIM: u32 = 4096;
 
 /// Hard decoded byte cap for a Wayland drag icon surface (64 MiB).
+#[cfg_attr(not(any(feature = "png", test)), allow(dead_code))]
 pub(crate) const MAX_ICON_BYTES: usize = 64 * 1024 * 1024;
 
 /// How to apply the hotspot offset when attaching a buffer to a `wl_surface`.
@@ -47,6 +49,7 @@ pub(crate) const fn attach_placement((dx, dy): (i32, i32), surface_version: u32)
 }
 
 /// Integer `buffer_scale` supported by `width x height` at `window_scale`.
+#[cfg_attr(not(any(feature = "png", test)), allow(dead_code))]
 pub(crate) fn integer_buffer_scale(width: u32, height: u32, window_scale: f32) -> i32 {
     if !window_scale.is_finite() || window_scale < 1.5 {
         return 1;
@@ -66,6 +69,7 @@ pub(crate) fn integer_buffer_scale(width: u32, height: u32, window_scale: f32) -
 }
 
 /// Converts straight RGBA8 pixels to native-endian premultiplied Wayland `ARGB8888`.
+#[cfg_attr(not(any(feature = "png", test)), allow(dead_code))]
 pub(crate) fn rgba_to_premultiplied_argb8888(rgba: &[u8]) -> Vec<u8> {
     crate::pixels::to_argb8888_premul(rgba)
 }
@@ -90,39 +94,47 @@ pub(crate) fn prepare_icon_with_viewport(
     window_scale: f32,
     has_viewporter: bool,
 ) -> Option<PreparedIcon> {
-    let decoded = image::load_from_memory(image.png_data()).ok()?.to_rgba8();
-    let (width, height) = decoded.dimensions();
-    if width == 0 || height == 0 || width > MAX_ICON_DIM || height > MAX_ICON_DIM {
-        return None;
+    #[cfg(feature = "png")]
+    {
+        let decoded = crate::image::png_rgba8(image.png_data()).ok()?;
+        let (width, height) = decoded.dimensions();
+        if width == 0 || height == 0 || width > MAX_ICON_DIM || height > MAX_ICON_DIM {
+            return None;
+        }
+        let byte_len = (width as usize).checked_mul(height as usize)?.checked_mul(4)?;
+        if byte_len > MAX_ICON_BYTES {
+            return None;
+        }
+        let int_scale = integer_buffer_scale(width, height, window_scale);
+        let eff_scale = if has_viewporter && window_scale.is_finite() && window_scale > 0.0 {
+            window_scale
+        } else {
+            int_scale as f32
+        };
+        let natural_points = (width as f32 / eff_scale, height as f32 / eff_scale);
+        let frame = image.frame(rect, press, natural_points);
+        let dst_w = frame[2].round().clamp(1.0, MAX_ICON_DIM as f32) as i32;
+        let dst_h = frame[3].round().clamp(1.0, MAX_ICON_DIM as f32) as i32;
+        let needs_viewport = has_viewporter
+            && (int_scale <= 1 || (window_scale - int_scale as f32).abs() > 0.01)
+            && (dst_w as u32 != width || dst_h as u32 != height);
+        let (buffer_scale, viewport_size) = if needs_viewport {
+            (1, Some((dst_w, dst_h)))
+        } else {
+            (int_scale, None)
+        };
+        let (hx, hy) = match image.hotspot_point() {
+            Some((x, y)) => (x.round() as i32, y.round() as i32),
+            None => ((press.0 - frame[0]).round() as i32, (press.1 - frame[1]).round() as i32),
+        };
+        let argb8888 = rgba_to_premultiplied_argb8888(decoded.as_raw());
+        Some(PreparedIcon { width, height, argb8888, buffer_scale, viewport_size, offset: (-hx, -hy) })
     }
-    let byte_len = (width as usize).checked_mul(height as usize)?.checked_mul(4)?;
-    if byte_len > MAX_ICON_BYTES {
-        return None;
+    #[cfg(not(feature = "png"))]
+    {
+        let _ = (image, rect, press, window_scale, has_viewporter);
+        None
     }
-    let int_scale = integer_buffer_scale(width, height, window_scale);
-    let eff_scale = if has_viewporter && window_scale.is_finite() && window_scale > 0.0 {
-        window_scale
-    } else {
-        int_scale as f32
-    };
-    let natural_points = (width as f32 / eff_scale, height as f32 / eff_scale);
-    let frame = image.frame(rect, press, natural_points);
-    let dst_w = frame[2].round().clamp(1.0, MAX_ICON_DIM as f32) as i32;
-    let dst_h = frame[3].round().clamp(1.0, MAX_ICON_DIM as f32) as i32;
-    let needs_viewport = has_viewporter
-        && (int_scale <= 1 || (window_scale - int_scale as f32).abs() > 0.01)
-        && (dst_w as u32 != width || dst_h as u32 != height);
-    let (buffer_scale, viewport_size) = if needs_viewport {
-        (1, Some((dst_w, dst_h)))
-    } else {
-        (int_scale, None)
-    };
-    let (hx, hy) = match image.hotspot_point() {
-        Some((x, y)) => (x.round() as i32, y.round() as i32),
-        None => ((press.0 - frame[0]).round() as i32, (press.1 - frame[1]).round() as i32),
-    };
-    let argb8888 = rgba_to_premultiplied_argb8888(decoded.as_raw());
-    Some(PreparedIcon { width, height, argb8888, buffer_scale, viewport_size, offset: (-hx, -hy) })
 }
 
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]

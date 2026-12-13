@@ -41,7 +41,7 @@ pub mod witness;
 
 pub use codec::{RECORDING_VERSION, check_json};
 pub use evidence::dump;
-#[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
+#[cfg(feature = "png")]
 pub use evidence::sheet;
 pub use handovers::Handover;
 pub(crate) use recording::NodeMotionProbe;

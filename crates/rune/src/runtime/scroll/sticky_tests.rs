@@ -894,3 +894,95 @@ fn explicit_keep_on_screen_fold_rearms_stick_bottom_when_closed_doc_fits_viewpor
         );
     }
 }
+
+#[test]
+fn indexed_anchor_keeps_and_finish_keeps_parity_with_retained_and_growth() {
+    use crate::RetainedRegion;
+
+    struct AnchorRetainedState {
+        prepend_h: f32,
+        badge_tick: u32,
+        region: RetainedRegion,
+    }
+
+    fn view(s: &AnchorRetainedState, _: &mut Cx<AnchorRetainedState>) -> El {
+        let header = s
+            .region
+            .view("badge", |s: &AnchorRetainedState, _| {
+                el().key("badge-inner")
+                    .size(120.0, 20.0)
+                    .child(crate::text(format!("b={}", s.badge_tick)))
+            })
+            .size(200.0, 24.0);
+        let mut stack = col().key("stack").w_full().growth(GrowthSpec::default());
+        if s.prepend_h > 0.0 {
+            stack = stack.child(el().key("prep").w_full().h(s.prepend_h));
+        }
+        for i in 0..16 {
+            stack = stack.child(el().key(format!("r-{i}")).w_full().h(40.0));
+        }
+        col()
+            .key("root")
+            .size(260.0, 240.0)
+            .child(header)
+            .child(
+                col()
+                    .key("vp")
+                    .size(260.0, 200.0)
+                    .scroll(ScrollSpec { stick_bottom: false })
+                    .scroll_anchor()
+                    .child(stack),
+            )
+    }
+
+    let mut rt = Runtime::new(
+        AnchorRetainedState {
+            prepend_h: 0.0,
+            badge_tick: 0,
+            region: RetainedRegion::new(),
+        },
+        view,
+        (260.0, 240.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.scroll_to_instant("vp", 0.0, 160.0));
+    rt.frame(1.0 / 60.0);
+    let off0 = rt.scroll.scrolls[&rt.node("vp").unwrap().id].offset;
+    assert!((off0 - 160.0).abs() < 1.0);
+
+    let settle = |rt: &mut Runtime<AnchorRetainedState>, dt: f64| {
+        let frames = (2.0 / dt).ceil() as usize;
+        for _ in 0..frames {
+            rt.frame(dt);
+        }
+    };
+
+    // 1. Unrelated RetainedRegion splice preserves scroll offset and releases any resting keep.
+    rt.update_retained(|s, tx| {
+        s.badge_tick = 1;
+        tx.instant();
+        s.region.invalidate();
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.retained_stats().splices, 1);
+    assert!(!rt.scroll.requests.has_keeps());
+    assert!((rt.scroll.scrolls[&rt.node("vp").unwrap().id].offset - off0).abs() < 0.5);
+
+    // 2. Animated growth prepend inside the anchored viewport captures via NodeLists::scrolls,
+    //    stays held while growth animates (finish_keeps sparse check), and compensates offset.
+    rt.update(|s, tx| {
+        s.prepend_h = 80.0;
+        tx.animated();
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.scroll.requests.has_keeps(), "active growth must keep scroll anchor alive");
+    settle(&mut rt, 1.0 / 60.0);
+    assert!(!rt.scroll.requests.has_keeps(), "settled growth must release scroll anchor");
+    let off1 = rt.scroll.scrolls[&rt.node("vp").unwrap().id].offset;
+    assert!(
+        (off1 - (off0 + 80.0)).abs() < 1.5,
+        "anchored viewport must compensate prepended growth (got {off1} vs {})",
+        off0 + 80.0,
+    );
+}

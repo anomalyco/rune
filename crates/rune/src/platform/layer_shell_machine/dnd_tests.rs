@@ -220,17 +220,31 @@ fn layer_shell_drag_source_mutes_self_drop_unless_within_app_and_scales_icon_wit
     assert!(offers.iter().any(|o| o.mime == "text/uri-list"));
 
     // Fractional scale (1.5x) icon uses wp_viewport logical destination (20x10).
-    let icon = prepare_icon_with_viewport(
-        item.drag_image().unwrap(),
-        [0.0, 0.0, 100.0, 50.0],
-        (50.0, 25.0),
-        1.5,
-        true,
-    )
-    .unwrap();
-    assert_eq!(icon.buffer_scale, 1);
-    assert_eq!(icon.viewport_size, Some((20, 10)));
-    assert_eq!(icon.offset, (-10, -5));
+    #[cfg(feature = "png")]
+    {
+        let icon = prepare_icon_with_viewport(
+            item.drag_image().unwrap(),
+            [0.0, 0.0, 100.0, 50.0],
+            (50.0, 25.0),
+            1.5,
+            true,
+        )
+        .unwrap();
+        assert_eq!(icon.buffer_scale, 1);
+        assert_eq!(icon.viewport_size, Some((20, 10)));
+        assert_eq!(icon.offset, (-10, -5));
+    }
+    #[cfg(not(feature = "png"))]
+    {
+        assert!(prepare_icon_with_viewport(
+            item.drag_image().unwrap(),
+            [0.0, 0.0, 100.0, 50.0],
+            (50.0, 25.0),
+            1.5,
+            true,
+        )
+        .is_none());
+    }
 
     let mut src = src_machine::State::Idle;
     let effects = src_machine::step(&mut src, src_machine::Event::Start {

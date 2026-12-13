@@ -171,14 +171,12 @@ impl Running {
             has_element_shaders: !rt.paint.element_shaders().is_empty(),
             has_layer_masks: !rt.paint.layer_masks().is_empty(),
             has_materials: !rt.paint.materials().is_empty(),
+            has_continuous_pose_blocker: rt.has_continuous_pose_blocker(),
             has_pending_captures: rt.has_pending_frame_captures(),
             has_pending_input_or_stale: rt.has_pending_input()
                 || rt.stale()
                 || !rt.retained_scroll_observers_settled(),
-        }) || !rt.paint.layer_scroll_fade_blurs().is_empty()
-            || !rt.paint.layer_drop_shadows().is_empty()
-            || !rt.paint.backdrop_filters().is_empty()
-        {
+        }) {
             return false;
         }
         let (atlas_epoch, binding_epoch) = side.renderer.pose_epochs();

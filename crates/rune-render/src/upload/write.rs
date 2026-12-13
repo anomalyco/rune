@@ -14,6 +14,21 @@ pub(super) mod spans;
 
 use spans::{push_dirty_bytes, slot_in_ranges};
 
+/// Earliest slot in `dirty_spans` overlapping `wide_skipped` or containing a glyph/layer marker
+/// (valid when `prev_len == instances.len()` and `!rebatch`, so `old.params == new.params`).
+#[inline]
+fn first_compact_dirty_in_spans(
+    instances: &[Instance],
+    dirty_spans: &[(Range<usize>, SpanImageScan)],
+    wide_skipped: &[Range<u32>],
+) -> Option<usize> {
+    dirty_spans.iter().find_map(|(span, _)| {
+        (draw::compact_glyph::span_overlaps_ranges(wide_skipped, span)
+            || instances[span.clone()].iter().any(draw::compact_glyph::affects_compact_plan))
+        .then_some(span.start)
+    })
+}
+
 pub(super) struct WriteInstancesOutcome {
     pub(super) matched_ui: bool,
     pub(super) layers_touched: bool,
@@ -138,23 +153,21 @@ impl Renderer {
         }
 
         if !prev_skipped.is_empty() {
-            flushed_ranges.clear();
-            flushed_ranges.extend(dirty_spans.iter().map(|(r, _)| r.clone()));
-            draw::compact_glyph::for_each_repair_range(
-                &prev_skipped,
-                &new_skipped,
-                &flushed_ranges,
-                instances.len(),
-                |repair| {
-                    image_fast::write_promoted(
-                        inst_buf,
-                        staging,
-                        &mut self.uploads.promoted,
-                        repair.start,
-                        &instances[repair],
-                    );
-                },
-            );
+            let keep = if outcome.deferred_event.is_none() && first_dirty > 0 && !new_skipped.is_empty() {
+                let c = prev_skipped.partition_point(|r| (r.end as usize) < first_dirty).min(new_skipped.len());
+                if prev_skipped[..c] == new_skipped[..c] { c } else { 0 }
+            } else {
+                0
+            };
+            let (prev_tail, new_tail) = (&prev_skipped[keep..], &new_skipped[keep..]);
+            if !prev_tail.is_empty() {
+                let floor = prev_tail[0].start as usize;
+                flushed_ranges.clear();
+                flushed_ranges.extend(dirty_spans.iter().filter(|(r, _)| r.end > floor).map(|(r, _)| r.clone()));
+                draw::compact_glyph::for_each_repair_range(prev_tail, new_tail, &flushed_ranges, instances.len(), |repair| {
+                    image_fast::write_promoted(inst_buf, staging, &mut self.uploads.promoted, repair.start, &instances[repair]);
+                });
+            }
         }
         flushed_ranges.clear();
 
@@ -343,7 +356,12 @@ impl Renderer {
                 && (!dirty_spans.is_empty() || !self.compact_synced_for(allow_compact))
             {
                 let first_dirty = if self.compact_synced_for(allow_compact) {
-                    diff.first_changed.unwrap_or(instances.len())
+                    if !diff.rebatch {
+                        let ws = self.compact_glyphs.active().map_or(&[][..], |cg| cg.wide_skipped.as_slice());
+                        first_compact_dirty_in_spans(instances, &dirty_spans, ws).unwrap_or(instances.len())
+                    } else {
+                        diff.first_changed.unwrap_or(instances.len())
+                    }
                 } else {
                     0
                 };
@@ -516,10 +534,11 @@ impl Renderer {
                 );
                 needs_compact_sync = !can_bypass;
                 if needs_compact_sync && compact_synced {
-                    compact_first_dirty = res
-                        .0
-                        .first_changed
-                        .unwrap_or_else(|| prev_len.min(instances.len()));
+                    compact_first_dirty = if !res.0.rebatch && prev_len == instances.len() {
+                        first_compact_dirty_in_spans(instances, &dirty_spans, wide_skipped).unwrap_or(instances.len())
+                    } else {
+                        res.0.first_changed.unwrap_or_else(|| prev_len.min(instances.len()))
+                    };
                 }
                 res
             }

@@ -1,8 +1,8 @@
 //! Read-only phase queries and cancellation of a [`TabDragState`].
 
 use super::{
-    ActiveDrag, DropState, Gesture, GroupDragActive, Lifted, PressTarget, TabDragMode, TabDragPhase, TabDragState,
-    TabGroupDragMode, TabGroupDragPhase,
+    ActiveDrag, DropOntoDwell, DropState, Gesture, GroupDragActive, Lifted, PressTarget, TabDragMode, TabDragPhase,
+    TabDragState, TabGroupDragMode, TabGroupDragPhase,
 };
 
 impl TabDragState {
@@ -42,8 +42,20 @@ impl TabDragState {
     }
     /// The tab lifted by a single-tab drag (reordering or torn out), by its index.
     pub fn dragging(&self) -> Option<usize> {
-        match self.gesture {
-            Gesture::Dragging { active: ActiveDrag::Tab(TabDragMode::Reorder { from, .. } | TabDragMode::TearOut { from, .. }), .. } => Some(from),
+        match &self.gesture {
+            Gesture::Dragging { active: ActiveDrag::Tab(TabDragMode::Reorder { from, .. } | TabDragMode::TearOut { from, .. }), .. } => Some(*from),
+            _ => None,
+        }
+    }
+    /// The tab targeted for drop-onto during an active in-strip tab drag once hover dwell latches
+    /// on its middle band, by its index.
+    pub fn drop_onto_target(&self) -> Option<usize> {
+        match &self.gesture {
+            Gesture::Dragging {
+                active: ActiveDrag::Tab(TabDragMode::Reorder { .. }),
+                drop_onto: DropOntoDwell::Latched { target, .. },
+                ..
+            } => Some(*target),
             _ => None,
         }
     }

@@ -5,7 +5,7 @@ mod astc;
 mod bc7;
 #[cfg(test)]
 mod codec_tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "png"))]
 mod tests;
 mod zstd;
 

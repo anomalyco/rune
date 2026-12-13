@@ -28,9 +28,16 @@ pub enum QuitResponse {
     /// as usual, and letting a macOS logout or shutdown continue).
     Quit,
     /// Cancel this quit request, keep the app running, and commit any state or [`Tx`] changes
-    /// made in the hook (for example showing an unsaved-changes confirmation dialog). Quit later
-    /// with [`Tx::quit`] or [`AppHandle::quit`](crate::AppHandle::quit) without asking again.
+    /// made in the hook (for example showing an unsaved-changes confirmation dialog). Resume
+    /// later with [`Tx::request_quit`] / [`Tx::quit`] or cancel with [`Tx::cancel_quit`].
     Defer,
+}
+
+impl QuitResponse {
+    /// Alias for [`QuitResponse::Quit`] expressing consent to proceed with a quit, relaunch,
+    /// last-window close, or update handoff.
+    #[allow(non_upper_case_globals)]
+    pub const Allow: Self = Self::Quit;
 }
 
 /// Stored callback for [`App::on_quit_request`] or [`App::on_quit_request_with_reason`].
@@ -68,8 +75,12 @@ impl<S> Clone for QuitCleanupHook<S> {
 impl<S> Copy for QuitCleanupHook<S> {}
 
 impl<S: 'static> App<S> {
-    /// Intercepts an application-level quit request on macOS (the Dock's Quit, the default
-    /// application Quit menu item / unhandled ⌘Q, logout, restart, and shutdown) before
+    /// Intercepts an application-level quit request across macOS, Windows, Linux, web, and
+    /// headless runs (macOS Dock Quit / Quit menu item / unhandled ⌘Q / logout / restart /
+    /// shutdown, closing the last main window on any desktop OS, [`Tx::request_quit`],
+    /// [`Tx::request_relaunch`], [`AppHandle::request_quit`](crate::AppHandle::request_quit),
+    /// [`AppHandle::request_relaunch`](crate::AppHandle::request_relaunch), and
+    /// [`AppHandle::request_quit_then`](crate::AppHandle::request_quit_then)) before
     /// [`quitting`](crate::quitting) becomes `true` or [`App::on_quit`] runs.
     ///
     /// Runs inside a normal update transaction on each live non-finished host (including hidden
@@ -85,23 +96,27 @@ impl<S: 'static> App<S> {
     /// inside the hook—or register [`App::on_quit_request_with_reason`]—to distinguish an
     /// interactive user quit from an OS logout, restart, or shutdown.
     ///
-    /// Programmatic quit or relaunch ([`Tx::quit`], [`AppHandle::quit`](crate::AppHandle::quit),
-    /// [`Tx::relaunch`], [`AppHandle::relaunch`](crate::AppHandle::relaunch)), closing the last
-    /// main window (already gated by [`App::on_close_request`]), teardown, startup/display errors,
-    /// panics, and Force Quit bypass this hook. On macOS, `NSSupportsSuddenTermination` or
+    /// Unconditional programmatic quit or relaunch when idle ([`Tx::quit`],
+    /// [`AppHandle::quit`](crate::AppHandle::quit), [`Tx::relaunch`],
+    /// [`AppHandle::relaunch`](crate::AppHandle::relaunch)), teardown, startup/display errors,
+    /// panics, and Force Quit bypass this hook. Closing the last main window runs
+    /// [`App::on_close_request`] first and, if allowed while any live window registers
+    /// `on_quit_request`, consults `on_quit_request` before closing (preserving `on_close` ->
+    /// `on_quit` -> `on_quit_cleanup`). Closing one of multiple main windows skips
+    /// `on_quit_request`. On Windows, OS session shutdown (`WM_QUERYENDSESSION` / `WM_ENDSESSION`)
+    /// never blocks shutdown and cancels any pending [`AppHandle::request_quit_then`](crate::AppHandle::request_quit_then)
+    /// callback with `false`. On macOS, `NSSupportsSuddenTermination` or
     /// `NSSupportsAutomaticTermination` in `Info.plist` may let the system terminate an idle app
     /// without calling `applicationShouldTerminate:`. Apps that do not register this hook keep
     /// the existing behaviour (`NSTerminateNow` immediately).
     ///
-    /// On Windows, Linux, and the web this builder compiles as a no-op: per-window close
-    /// requests (the close button, Alt+F4) use [`App::on_close_request`]; Windows session
-    /// shutdown (`WM_QUERYENDSESSION` / `ShutdownBlockReasonCreate`), Linux portal inhibition
-    /// (`org.freedesktop.portal.Inhibit`), and the web's `beforeunload` are not interactive
-    /// quit-dialog hooks. On web, opt in to the browser's "Leave site?" prompt while dirty with
+    /// On web, `Tx::request_quit*`, `Tx::request_relaunch*`, `Tx::cancel_quit`, and
+    /// `AppHandle::request_quit*` consult `on_quit_request` identically; for the browser's native
+    /// "Leave site?" prompt while dirty, opt in with
     /// [`Tx::set_confirm_leave`](crate::Tx::set_confirm_leave) or
     /// [`App::confirm_leave`](crate::App::confirm_leave), and flush synchronously on `pagehide`
-    /// with [`App::on_quit`](crate::App::on_quit). Headless scripts deliver it with `{"quit_request": true}` or
-    /// `{"quit_request": "user" | "session_end" | "unknown"}`.
+    /// with [`App::on_quit`](crate::App::on_quit). Headless scripts deliver it with
+    /// `{"quit_request": true}` or `{"quit_request": "user" | "update" | "session_end" | "unknown"}`.
     ///
     /// ```no_run
     /// use rune::{App, AppSpec, QuitResponse, el};

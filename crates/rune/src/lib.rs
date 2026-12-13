@@ -43,6 +43,7 @@ pub mod desktop_pointer;
 pub mod drag_out;
 pub mod el;
 pub mod file_dialog;
+pub mod handoff;
 #[cfg(feature = "hot")]
 pub mod hot;
 pub mod jump_list;

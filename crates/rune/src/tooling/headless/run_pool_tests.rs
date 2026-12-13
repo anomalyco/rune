@@ -8,7 +8,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use serde_json::Value;
 
-use super::{headless_gpu_init_count, skip_gpu_upfront};
+use super::{
+    headless_cpu_init_count, headless_gpu_init_count, headless_raster_frame_count, skip_gpu_upfront,
+};
 use crate::tooling::{Args, headless_run};
 use crate::{App, AppSpec, Color, Cx, El, FrameOutcome, FrameStage, StageBoundary, StateRef, Tx, WindowSpec, col, el, open_window, text};
 
@@ -597,4 +599,273 @@ fn scripted_window_switch_runs_erased_text_idle_turn_on_active_window_state() {
     );
 
     std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn should_skip_raster_frame_skips_uncaptured_intermediate_frames_but_preserves_benchmarks() {
+    use super::super::frame::{headless_cpu_eligible, should_skip_raster_frame};
+
+    // Scripted --snap run: uncaptured intermediate frames skip rasterization; snap_frame draws.
+    let snap_args = parse_args(&["--script", "s.json", "--snap", "out.png"]);
+    assert!(should_skip_raster_frame(false, false, false, false, false, false, &snap_args));
+    assert!(!should_skip_raster_frame(true, false, false, false, false, false, &snap_args));
+    // Custom compositor, pending Tx::capture_frame, or GpuFrameSink range never skip.
+    assert!(!should_skip_raster_frame(false, false, true, false, false, false, &snap_args));
+    assert!(!should_skip_raster_frame(false, false, false, true, false, false, &snap_args));
+    assert!(!should_skip_raster_frame(false, true, false, false, false, true, &snap_args));
+
+    // --cpu-boot compares CPU vs GPU on every frame, so never skips.
+    let boot_args = parse_args(&["--snap", "out.png", "--cpu-boot", "boot"]);
+    assert!(!should_skip_raster_frame(false, false, false, false, false, false, &boot_args));
+
+    // Bare --frames / --script encode benchmarks without pixel or tree outputs keep drawing every frame.
+    let bench_args = parse_args(&["--frames", "60"]);
+    assert!(!should_skip_raster_frame(false, false, false, false, false, false, &bench_args));
+    let script_bench = parse_args(&["--script", "s.json", "--frames", "60"]);
+    assert!(!should_skip_raster_frame(false, false, false, false, false, false, &script_bench));
+
+    // HeadlessCpu eligibility matrix: requires absence of hard GPU host features.
+    assert!(headless_cpu_eligible(false, false, false, false, false));
+    assert!(!headless_cpu_eligible(true, false, false, false, false));
+    assert!(!headless_cpu_eligible(false, true, false, false, false));
+    assert!(!headless_cpu_eligible(false, false, true, false, false));
+    assert!(!headless_cpu_eligible(false, false, false, true, false));
+    assert!(!headless_cpu_eligible(false, false, false, false, true));
+}
+
+#[test]
+fn headless_cpu_only_renders_snap_and_answers_capture_frame_without_gpu() {
+    let _turn = headless_run::test_turn();
+    let dir = tmp_dir("cpu-only-snap");
+    let snap = dir.join("snap.png");
+    let captured_px = Arc::new(std::sync::Mutex::new(None::<[u8; 4]>));
+    let cap_out = Arc::clone(&captured_px);
+
+    const FILL: Color = Color { r: 0.2, g: 0.6, b: 0.8, a: 1.0 };
+    let spec = AppSpec::new(
+        "cpu-snap",
+        (32.0, 24.0),
+        || false,
+        |_: &bool, _: &mut Cx<bool>| el().key("bg").w_full().h_full().fill(FILL),
+    );
+    let app = App::new(spec).cpu_first(crate::CpuFirst::Only);
+    app.handle().update(move |_, tx| {
+        let cap_out = Arc::clone(&cap_out);
+        tx.capture_frame(move |done: &mut bool, res, _| {
+            let frame = res.expect("HeadlessCpu Tx::capture_frame must succeed");
+            assert_eq!((frame.width, frame.height), (32, 24));
+            let center = ((12 * 32 + 16) * 4) as usize;
+            *cap_out.lock().unwrap() = Some([
+                frame.rgba[center],
+                frame.rgba[center + 1],
+                frame.rgba[center + 2],
+                frame.rgba[center + 3],
+            ]);
+            *done = true;
+        });
+    });
+
+    let gpu_before = headless_gpu_init_count();
+    let cpu_before = headless_cpu_init_count();
+    app.args(
+        [
+            "--frames", "2",
+            "--fps", "60",
+            "--scale", "1",
+            "--snap", snap.to_str().unwrap(),
+        ]
+        .map(String::from),
+    )
+    .try_run()
+    .expect("CpuFirst::Only headless --snap run must succeed without GPU");
+
+    assert_eq!(headless_gpu_init_count(), gpu_before, "CpuFirst::Only must not initialize GPU");
+    assert_eq!(headless_cpu_init_count(), cpu_before + 1, "CpuFirst::Only must initialize HeadlessCpu once");
+
+    let img = ::image::open(&snap).expect("snap PNG must be written").into_rgba8();
+    assert_eq!(img.dimensions(), (32, 24));
+    let px = img.get_pixel(16, 12).0;
+    let expected = [
+        (crate::color::srgb_encode(FILL.r) * 255.0).round() as u8,
+        (crate::color::srgb_encode(FILL.g) * 255.0).round() as u8,
+        (crate::color::srgb_encode(FILL.b) * 255.0).round() as u8,
+        255,
+    ];
+    for c in 0..4 {
+        assert!(px[c].abs_diff(expected[c]) <= 2, "snap pixel {px:?} != expected {expected:?}");
+    }
+    let cap_px = captured_px.lock().unwrap().expect("Tx::capture_frame must have delivered pixels");
+    assert_eq!(cap_px, px, "Tx::capture_frame and --snap pixels must match on HeadlessCpu");
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn headless_cpu_degrades_layer_blur_with_one_time_diagnostic_and_renders_snap() {
+    let _turn = headless_run::test_turn();
+    let dir = tmp_dir("cpu-degraded-blur");
+    let snap = dir.join("blur.png");
+    let tid = std::thread::current().id();
+    let diags = Arc::new(std::sync::Mutex::new(Vec::<(rune_core::diagnostic::DiagnosticCode, String)>::new()));
+    let diags_sink = Arc::clone(&diags);
+    let _tap = rune_core::diagnostic::tap_diagnostics(move |d| {
+        if std::thread::current().id() == tid {
+            diags_sink.lock().unwrap().push((d.code(), d.message().to_owned()));
+        }
+    });
+
+    let spec = AppSpec::new(
+        "cpu-blur",
+        (32.0, 24.0),
+        || (),
+        |_: &(), _: &mut Cx<()>| {
+            el().w_full()
+                .h_full()
+                .fill(Color::BLACK)
+                .child(el().size(32.0, 24.0).fill(Color::WHITE).blur(6.0))
+        },
+    );
+
+    let gpu_before = headless_gpu_init_count();
+    App::new(spec)
+        .cpu_first(crate::CpuFirst::Only)
+        .args(
+            [
+                "--out", dir.join("frames").to_str().unwrap(),
+                "--frames", "3",
+                "--fps", "60",
+                "--scale", "1",
+                "--snap", snap.to_str().unwrap(),
+            ]
+            .map(String::from),
+        )
+        .try_run()
+        .expect("degradable LayerBlur must paint degraded on HeadlessCpu");
+
+    assert_eq!(headless_gpu_init_count(), gpu_before, "degradable LayerBlur must stay on HeadlessCpu");
+    let img = ::image::open(&snap).expect("degraded snap PNG must exist").into_rgba8();
+    assert_eq!(img.get_pixel(16, 12).0, [255, 255, 255, 255]);
+    let blur_diags: Vec<_> = diags
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(code, msg)| {
+            *code == rune_core::diagnostic::DiagnosticCode::SurfaceCpuFallback
+                && msg.contains("LayerBlur")
+        })
+        .cloned()
+        .collect();
+    assert_eq!(blur_diags.len(), 1, "degraded LayerBlur diagnostic must emit once across 3 frames: {blur_diags:?}");
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn headless_script_snap_skips_intermediate_rasterization_and_until_idle_renders_once() {
+    let _turn = headless_run::test_turn();
+    let dir = tmp_dir("skip-intermediate");
+    let script = dir.join("script.json");
+    std::fs::write(&script, r#"[{"t": 0.25, "type": "tap", "key": "flip"}]"#).unwrap();
+
+    const RED: Color = Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 };
+    const GREEN: Color = Color { r: 0.0, g: 1.0, b: 0.0, a: 1.0 };
+    let make_app = || {
+        App::new(AppSpec::new(
+            "skip-snap",
+            (32.0, 24.0),
+            || false,
+            |flipped: &bool, _: &mut Cx<bool>| {
+                el().key("flip")
+                    .w_full()
+                    .h_full()
+                    .fill(if *flipped { GREEN } else { RED })
+                    .on_press(|flipped: &mut bool| *flipped = true)
+            },
+        ))
+        .cpu_first(crate::CpuFirst::Only)
+    };
+
+    // 1. Fixed --script + --snap at t=0.5s (31 frames at 60fps): skips frames 0..30, renders frame 30 once!
+    let snap_fixed = dir.join("fixed.png");
+    let rasters_before = headless_raster_frame_count();
+    make_app()
+        .args(
+            [
+                "--script", script.to_str().unwrap(),
+                "--at", "0.5",
+                "--fps", "60",
+                "--scale", "1",
+                "--snap", snap_fixed.to_str().unwrap(),
+            ]
+            .map(String::from),
+        )
+        .try_run()
+        .expect("scripted --snap run must succeed");
+    assert_eq!(
+        headless_raster_frame_count() - rasters_before,
+        1,
+        "only snap_frame should rasterize during a 31-frame --script --snap run"
+    );
+    let fixed_px = ::image::open(&snap_fixed).unwrap().into_rgba8().get_pixel(16, 12).0;
+    assert_eq!(fixed_px, [0, 255, 0, 255], "snap_frame must reflect post-script tapped state");
+
+    // 2. --until-idle early stop before snap_frame: renders last_rendered once inside finish_snapshot!
+    let snap_idle = dir.join("idle.png");
+    let rasters_before = headless_raster_frame_count();
+    make_app()
+        .args(
+            [
+                "--script", script.to_str().unwrap(),
+                "--until-idle", "0.05",
+                "--max-duration", "2.0",
+                "--fps", "60",
+                "--scale", "1",
+                "--snap", snap_idle.to_str().unwrap(),
+            ]
+            .map(String::from),
+        )
+        .try_run()
+        .expect("--until-idle --snap run must succeed");
+    assert_eq!(
+        headless_raster_frame_count() - rasters_before,
+        1,
+        "--until-idle early stop must render last_rendered exactly once in finish_snapshot"
+    );
+    let idle_px = ::image::open(&snap_idle).unwrap().into_rgba8().get_pixel(16, 12).0;
+    assert_eq!(idle_px, [0, 255, 0, 255], "--until-idle snap must capture final post-script pixels");
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn classify_headless_gpu_setup_error_only_falls_back_on_missing_adapter() {
+    use super::super::frame::{HeadlessGpuInitError, classify_headless_gpu_setup_error};
+    use crate::gpu::fallback::Failure;
+    use crate::render::SurfaceSetupError;
+
+    let missing = SurfaceSetupError {
+        kind: Failure::DeviceCreate,
+        message: "no GPU adapter: No suitable graphics adapter found".into(),
+    };
+    assert_eq!(
+        classify_headless_gpu_setup_error(missing),
+        HeadlessGpuInitError::NoAdapter("no GPU adapter: No suitable graphics adapter found".into())
+    );
+
+    // Shader rejection, OOM, device loss, request_device failure, and unmatched WGPU_ADAPTER_NAME
+    // must remain Fatal so lavapipe/WARP errors are never silently masked by CpuPainter.
+    for (kind, msg) in [
+        (Failure::ShaderRejected, "classic shader rejected by driver"),
+        (Failure::OutOfMemory, "out of GPU memory"),
+        (Failure::DeviceLost, "device lost"),
+        (Failure::DeviceCreate, "failed to create GPU device: LimitExceeded"),
+        (Failure::DeviceCreate, r#"no GPU adapter matches WGPU_ADAPTER_NAME="foo""#),
+    ] {
+        let err = SurfaceSetupError { kind, message: msg.into() };
+        assert_eq!(
+            classify_headless_gpu_setup_error(err),
+            HeadlessGpuInitError::Fatal(msg.into()),
+            "must not mask {kind:?}: {msg}"
+        );
+    }
 }

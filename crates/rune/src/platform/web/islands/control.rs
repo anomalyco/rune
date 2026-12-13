@@ -104,7 +104,16 @@ impl IslandManager {
                     if let Some(scheme) = requests.color_scheme {
                         crate::window::set_app_color_scheme_state(scheme);
                     }
-                    if requests.quit.is_some() || matches!(requests.window, Some(crate::app::WindowRequest::Close)) {
+                    if let Some(after) = requests.quit {
+                        if r.take_programmatic_quit(after) {
+                            to_unmount.push(slot.id);
+                            continue;
+                        }
+                    } else if matches!(requests.window, Some(crate::app::WindowRequest::Close)) {
+                        to_unmount.push(slot.id);
+                        continue;
+                    }
+                    if let Some(consent) = requests.quit_consent && r.apply_handle_quit_consent(consent) {
                         to_unmount.push(slot.id);
                         continue;
                     }
@@ -155,7 +164,7 @@ impl IslandManager {
                         match plan {
                             web_math::raf_wake::WebAppWakePlan::QuietNoOp => {
                                 r.commit_requests(&slot.window);
-                                if r.app.rt_mut().shell_request.take().is_some() {
+                                if r.take_quit_or_consent() {
                                     to_unmount.push(slot.id);
                                 }
                                 r.app.rt_mut().schedule_pending_wakes();
@@ -167,7 +176,7 @@ impl IslandManager {
                                 match r.app.app_wake() {
                                     Some(false) => {
                                         r.commit_requests(&slot.window);
-                                        if r.app.rt_mut().shell_request.take().is_some() {
+                                        if r.take_quit_or_consent() {
                                             to_unmount.push(slot.id);
                                         }
                                     }
@@ -192,7 +201,7 @@ impl IslandManager {
                                     }
                                     let _ = r.note_covered_trim_wake(crate::time::Instant::now());
                                     r.commit_requests(&slot.window);
-                                    if r.app.rt_mut().shell_request.take().is_some() {
+                                    if r.take_quit_or_consent() {
                                         to_unmount.push(slot.id);
                                     }
                                 } else {

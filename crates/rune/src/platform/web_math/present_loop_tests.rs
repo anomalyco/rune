@@ -136,4 +136,9 @@ fn loop_only_frame_blocks_lazy_pose_arming() {
     };
     assert!(!can_attempt_web_pose_arm(gate));
     assert!(can_attempt_web_pose_arm(WebPoseArmGate { is_loop_frame: false, ..gate }));
+    assert!(!can_attempt_web_pose_arm(WebPoseArmGate {
+        is_loop_frame: false,
+        has_continuous_pose_blocker: true,
+        ..gate
+    }));
 }

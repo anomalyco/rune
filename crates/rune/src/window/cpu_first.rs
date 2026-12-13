@@ -81,7 +81,17 @@
 ///   pacing animated frames by timer backoff and painting degradable `NeedsGpu` features without
 ///   their GPU-only modifier. [`CpuFirst::Off`] (or `RUNE_CPU_FIRST=0` / `off`) skips the CPU
 ///   renderer and returns the GPU startup error if no Metal device exists.
-/// - **iOS and headless**: ignored (windows open on the GPU as before).
+/// - **Headless**: honored when no hard GPU host feature is active (no custom `Compositor`, no
+///   `GpuFrameSink`, no caller-provided `App::gpu`, no `--cpu-boot`, and non-HDR capture).
+///   [`CpuFirst::Only`] (or `RUNE_CPU_FIRST=only`) selects `CpuPainter` directly without GPU
+///   initialization. Under [`CpuFirst::Auto`] or [`CpuFirst::Gpu`] with automatic adapter selection
+///   (`WGPU_ADAPTER_NAME` unset, `RUNE_GPU_BACKEND` not `gl`/`gles`, `WGPU_BACKEND` not `gl`),
+///   hardware GPUs and primary software GPUs (`lavapipe` Vulkan, Windows WARP) stay on `wgpu`,
+///   while Vulkan-less hosts whose only fallback would be software GL (`llvmpipe`/`softpipe`/`swrast`)
+///   fall back to `CpuPainter` (painting degradable `NeedsGpu` modifiers with a one-time diagnostic
+///   and lazily promoting to `wgpu` only if a non-degradable blocker such as `SlugText` appears).
+///   [`CpuFirst::Off`] (`RUNE_CPU_FIRST=0`/`off`) keeps `wgpu` including software GL.
+/// - **iOS**: ignored (windows open on the GPU as before).
 ///
 /// # First-frame GPU waits and diagnostics
 ///
@@ -586,8 +596,7 @@ impl WebStart {
 /// Threads the CPU renderer paints on: the UI thread and up to eleven workers that park between
 /// frames.
 #[cfg(not(target_arch = "wasm32"))]
-#[cfg_attr(not(any(target_os = "windows", target_os = "linux", target_os = "macos", test)), allow(dead_code))]
-pub(in crate::window) fn painter_threads() -> usize {
+pub(crate) fn painter_threads() -> usize {
     std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 12)
 }
 

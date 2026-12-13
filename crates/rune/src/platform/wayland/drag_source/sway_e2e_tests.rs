@@ -546,7 +546,10 @@ fn headless_sway_second_wl_pointer_serial_and_end_to_end_custom_mime_drag() {
     );
     let icon_rgba = vec![255u8; 32 * 32 * 4];
     let icon_img = DragImage::rgba(32, 32, &icon_rgba).unwrap();
-    let prepared_icon = prepare_icon(&icon_img, [0.0, 0.0, 100.0, 50.0], (50.0, 25.0), 1.0).unwrap();
+    #[cfg(feature = "png")]
+    let prepared_icon = Some(prepare_icon(&icon_img, [0.0, 0.0, 100.0, 50.0], (50.0, 25.0), 1.0).unwrap());
+    #[cfg(not(feature = "png"))]
+    let prepared_icon = prepare_icon(&icon_img, [0.0, 0.0, 100.0, 50.0], (50.0, 25.0), 1.0);
     let outcomes: Arc<Mutex<Vec<DragOutcome>>> = Arc::new(Mutex::new(Vec::new()));
     let outcomes_cb = outcomes.clone();
     src_state.drag_source.start_drag(
@@ -560,7 +563,7 @@ fn headless_sway_second_wl_pointer_serial_and_end_to_end_custom_mime_drag() {
         false,
         offers,
         DND_ACTION_COPY | DND_ACTION_MOVE,
-        Some(prepared_icon),
+        prepared_icon,
         Box::new(move |o| outcomes_cb.lock().unwrap().push(o)),
         &src_qh,
         &src_state.wakers,

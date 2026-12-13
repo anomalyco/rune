@@ -7,14 +7,23 @@
 
 use std::ops::Range;
 use std::rc::Rc;
+use std::time::Duration;
 
 use super::group::GroupLane;
 
+mod drop_onto;
 mod incoming;
 mod motion;
 mod phase;
 mod shift;
 
+pub(super) use drop_onto::{
+    DEFAULT_DROP_ONTO_DWELL, DROP_ONTO_DRAGGED_OPACITY, DROP_ONTO_DRAGGED_SCALE, DROP_TARGET_BORDER_WIDTH,
+    DROP_TARGET_FILL_ALPHA, cross_axis_contains, resolve_incoming_band_index, resolve_incoming_drop_onto,
+    step_incoming_dwell, validate_drop_onto,
+};
+
+use self::drop_onto::{DropOntoDwell, IncomingDwell, resolve_in_strip_drop_onto, step_in_strip_dwell};
 use self::incoming::Incoming;
 
 /// Points the pointer travels before a press becomes a reorder (a finger's 8 points are the
@@ -90,7 +99,7 @@ enum Gesture {
     /// `swallow_click`: a drag was released over its own tab, whose click that follows does nothing.
     Idle { swallow_click: bool },
     Pressed { target: PressTarget, grab: Grab },
-    Dragging { active: ActiveDrag, grab: Grab, lifted: Lifted },
+    Dragging { active: ActiveDrag, grab: Grab, lifted: Lifted, drop_onto: DropOntoDwell },
     Dropping { drop: DropState, swallow_click: bool },
 }
 
@@ -203,7 +212,7 @@ impl Default for TearOutSpec {
 }
 
 /// One tab's place in the gesture: its index, the range it reorders in, its own pitch, and the
-/// strip's per-tab pitches for variable-width reordering.
+/// strip's per-tab pitches and drop-onto settings.
 #[derive(Clone, Debug)]
 pub(super) struct Lane {
     pub index: usize,
@@ -211,7 +220,11 @@ pub(super) struct Lane {
     pub lo: usize,
     pub hi: usize,
     pub pitch: f32,
+    pub gap: f32,
+    /// Leading reach padding inside this tab's slot (`gap / 2.0` on non-first vertical slots, `0.0` horizontally).
+    pub lead_pad: f32,
     pub pitches: Rc<[f32]>,
+    pub drop_onto_dwell: Duration,
     pub pinned: bool,
     pub tear: Option<TearOutSpec>,
     pub slop: f32,
@@ -228,6 +241,12 @@ impl Lane {
     /// midpoint, matching [`GroupLane::resolve`] for variable-width tabs.
     fn resolve(&self, along: f32) -> (usize, f32) {
         rune_headless::tab_strip::resolve_reorder_slot(&self.pitches, self.index, self.lo, self.hi, along)
+    }
+
+    /// Resolves whether the pointer lies in the middle 50% band of another eligible tab in this
+    /// lane's partition, using live per-tab eligibility flags `allow`.
+    fn resolve_drop_onto(&self, allow: &[bool], grab_along: f32, along: f32) -> Option<usize> {
+        resolve_in_strip_drop_onto(&self.pitches, allow, self.index, self.lo, self.hi, self.gap, grab_along, along)
     }
 }
 
@@ -253,6 +272,8 @@ pub(super) enum Release {
     /// A press that never became a drag.
     Click,
     Reorder { from: usize, to: usize },
+    /// Latched drop-onto target tab ID, revalidated against the live strip snapshot on release.
+    DropOnto(Box<str>),
     TearOut { from: usize, offset: [f32; 2] },
     GroupReorder(Box<GroupReorderRelease>),
     GroupTearOut(Box<GroupTearOutRelease>),
@@ -308,15 +329,15 @@ impl TabDragState {
     }
     /// The lifted tab or group header's layout rect `[x, y, w, h]` in window points, once reported.
     pub(super) fn lifted_rect(&self) -> Option<[f32; 4]> {
-        match self.gesture {
+        match &self.gesture {
             Gesture::Dragging { lifted, .. } => lifted.rect,
             _ => None,
         }
     }
 
     fn grip(&self) -> Option<Grab> {
-        match self.gesture {
-            Gesture::Pressed { grab, .. } | Gesture::Dragging { grab, .. } => Some(grab),
+        match &self.gesture {
+            Gesture::Pressed { grab, .. } | Gesture::Dragging { grab, .. } => Some(*grab),
             _ => None,
         }
     }

@@ -158,9 +158,10 @@ pub(crate) fn try_parse_script_bounded(
         if let Some(qr) = e.get("quit_request") {
             let parse_reason = |s: &str| match s {
                 "user" => Ok(crate::QuitReason::User),
+                "update" => Ok(crate::QuitReason::Update),
                 "session_end" | "session-end" => Ok(crate::QuitReason::SessionEnd),
                 "unknown" => Ok(crate::QuitReason::Unknown),
-                other => Err(format!("unknown quit_request reason {other:?}; expected user, session_end, or unknown")),
+                other => Err(format!("unknown quit_request reason {other:?}; expected user, update, session_end, or unknown")),
             };
             if qr.as_bool() == Some(true) {
                 let reason = e["reason"].as_str().map(parse_reason).transpose()?;

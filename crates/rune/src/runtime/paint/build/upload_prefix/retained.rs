@@ -10,8 +10,7 @@
 
 #![forbid(unsafe_code)]
 
-use crate::render::Kind;
-
+use super::spans::classify_layer_and_effect;
 use super::*;
 use crate::present::{
     CompositingMode, FrameId, LayerContentKey, PresentBridge, PresentedFrame, RetainedLayerId,
@@ -86,6 +85,7 @@ pub(super) struct PrevSingleRetainedLayer {
     bounds_px_bits: [u32; 4],
     dx_bits: u32,
     dy_bits: u32,
+    stationary_direct: bool,
     has_layers: bool,
     has_effects: bool,
 }
@@ -98,32 +98,6 @@ pub(super) struct PrevRetainedUpload {
     pub(super) base_len: usize,
     pub(super) first_z_slot: usize,
     pub(super) single: Option<PrevSingleRetainedLayer>,
-}
-
-#[inline]
-fn classify_layer_and_effect(slice: &[Instance]) -> (bool, bool, bool) {
-    let mut depth = 0i32;
-    let mut has_layer = false;
-    let mut has_effect = false;
-    for inst in slice {
-        match inst.kind() {
-            Some(Kind::Layer) => {
-                depth += 1;
-                has_layer = true;
-            }
-            Some(Kind::LayerEnd) => {
-                depth -= 1;
-                if depth < 0 {
-                    return (true, true, false);
-                }
-            }
-            Some(Kind::Effect | Kind::BackdropBlur) => {
-                has_effect = true;
-            }
-            _ => {}
-        }
-    }
-    (has_layer, has_effect, depth == 0)
 }
 
 #[inline]
@@ -145,14 +119,23 @@ fn single_retained_sig_for_frame(
         return None;
     }
     let sample = frame.layer(content.layer_id)?;
-    if sample.compositing != CompositingMode::Direct
-        || !sample.is_visible()
-        || sample.has_active_motion
-    {
+    if !sample.is_visible() {
         return None;
     }
-    let outer_clip =
-        rune_present::composite::sample_outer_clip_px(sample, frame.viewport, frame.dpi_scale)?;
+    let mut stationary_direct =
+        sample.compositing == CompositingMode::Direct && !sample.has_active_motion;
+    let outer_clip = if stationary_direct {
+        match rune_present::composite::sample_outer_clip_px(sample, frame.viewport, frame.dpi_scale)
+        {
+            Some(c) => c,
+            None => {
+                stationary_direct = false;
+                [0.0; 4]
+            }
+        }
+    } else {
+        [0.0; 4]
+    };
     let s = if frame.dpi_scale.is_finite() && frame.dpi_scale > 0.0 {
         frame.dpi_scale
     } else {
@@ -184,6 +167,7 @@ fn single_retained_sig_for_frame(
         bounds_px_bits: bounds_px.map(f32::to_bits),
         dx_bits: dx_px.to_bits(),
         dy_bits: dy_px.to_bits(),
+        stationary_direct,
         has_layers,
         has_effects,
     })
@@ -324,20 +308,25 @@ impl RuntimeCore {
             let prev_s = prev.single?;
             let cur_s = t.active_retained_single?;
             if bridge.last_composited_frame_id() != Some(cur_s.frame_id)
+                || bridge.shifts.entries.len() != 1
                 || cur_s.z_slot != prev_s.z_slot
                 || cur_s.inserted != prev_s.inserted
+                || total_len != bridge.base_instances.len().saturating_add(cur_s.inserted)
+                || prev.comp_len != prev.base_len.saturating_add(prev_s.inserted)
             {
                 return None;
             }
-            let unchanged = cur_s.layer_id == prev_s.layer_id
+            let no_effects = !cur_s.has_effects && !prev_s.has_effects;
+            let unchanged = cur_s.stationary_direct
+                && prev_s.stationary_direct
+                && cur_s.layer_id == prev_s.layer_id
                 && cur_s.content_key == prev_s.content_key
                 && cur_s.content_hash == prev_s.content_hash
                 && cur_s.outer_clip_bits == prev_s.outer_clip_bits
                 && cur_s.bounds_px_bits == prev_s.bounds_px_bits
                 && cur_s.dx_bits == prev_s.dx_bits
                 && cur_s.dy_bits == prev_s.dy_bits
-                && !cur_s.has_effects
-                && !prev_s.has_effects;
+                && no_effects;
             let ret_start = cur_s.z_slot;
             let ret_end = cur_s.z_slot.checked_add(cur_s.inserted)?;
             let at_depth_zero = bridge
@@ -363,12 +352,13 @@ impl RuntimeCore {
                 unchanged,
                 at_depth_zero,
                 clear_custom && clear_loop,
+                no_effects,
             ))
         });
 
         // If `[0..z_slot)` is clean and the single stationary `Direct` retained layer at `z_slot`
         // is unchanged and balanced at depth 0, advance `frontier` past the retained slice.
-        if let Some((_, cur_s, true, true, true)) = single_info
+        if let Some((_, cur_s, true, true, true, true)) = single_info
             && frontier == cur_s.z_slot
             && cur_s.z_slot + cur_s.inserted <= custom_limit
         {
@@ -379,7 +369,8 @@ impl RuntimeCore {
         // Certify trailing base suffix (and merge an unchanged single retained layer into the
         // suffix when an early dirty node stopped `frontier` before `z_slot` and the tail is clean).
         let mut suffix_len = 0usize;
-        if let Some((prev, cur_s, single_unchanged, ret_at_depth_zero, ret_clear)) = single_info
+        if let Some((prev, cur_s, single_unchanged, ret_at_depth_zero, ret_clear, true)) =
+            single_info
             && !k.has_lifted
             && total_len == prev.comp_len
             && bridge.base_instances.len() == prev.base_len
@@ -467,39 +458,41 @@ impl RuntimeCore {
             );
         prefix_has_layers |= interior_has_layers;
 
-        if let Some((_, cur_s, true, true, true)) = single_info {
+        if let Some((_, cur_s, true, true, true, true)) = single_info {
             let ret_start = cur_s.z_slot;
             let ret_end = ret_start + cur_s.inserted;
             if frontier < ret_start
                 && ret_end <= suffix_start.min(shared_len)
-                && cur_s.inserted >= spans::MIN_CLEAN_SPAN_INSTANCES
                 && ret_end <= u32::MAX as usize
             {
                 let span = crate::render::upload::prefix::UploadCleanSpan::new(
                     ret_start as u32,
                     ret_end as u32,
                 );
-                let count = span_count as usize;
-                if count < spans::MAX_INTERIOR_CLEAN_SPANS {
-                    clean_spans[count] = span;
-                    span_count += 1;
-                    prefix_has_layers |= cur_s.has_layers;
-                } else {
-                    let mut min_idx = 0usize;
-                    let mut min_len = clean_spans[0].len();
-                    for (idx, sp) in clean_spans.iter().enumerate().skip(1) {
-                        if sp.len() < min_len {
-                            min_idx = idx;
-                            min_len = sp.len();
-                        }
-                    }
-                    if span.len() > min_len {
-                        clean_spans[min_idx] = span;
-                        clean_spans.sort_unstable_by_key(|s| s.start);
-                        prefix_has_layers |= cur_s.has_layers;
-                    }
-                }
+                spans::merge_clean_span(
+                    &mut clean_spans,
+                    &mut span_count,
+                    span,
+                    cur_s.has_layers,
+                    &mut prefix_has_layers,
+                );
             }
+        }
+
+        if let Some((_, cur_s, _, ret_at_depth_zero, _, true)) = single_info {
+            self.merge_post_retained_clean_spans(
+                n,
+                tree_order,
+                bridge.base_instances.len(),
+                (cur_s.z_slot, cur_s.inserted, ret_at_depth_zero),
+                (frontier, suffix_start.min(shared_len)),
+                (custom_limit_raw, custom_suffix_floor),
+                (t.prev_loop_dirty_min, t.prev_loop_dirty_max_end),
+                &mut clean_spans,
+                &mut span_count,
+                &mut prefix_has_layers,
+                &mut proof_compared,
+            );
         }
 
         let ranges = spans::CertifiedUploadRanges {

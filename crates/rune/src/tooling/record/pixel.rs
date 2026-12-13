@@ -341,7 +341,7 @@ impl DecodedFrame {
 ///
 /// - BT.2020 PQ (`SMPTE ST 2084`): `[9, 16, 0, 1]`
 /// - BT.2020 HLG (`ARIB STD-B67`): `[9, 18, 0, 1]`
-#[cfg_attr(all(target_arch = "wasm32", not(feature = "png")), allow(dead_code))]
+#[cfg_attr(not(feature = "png"), allow(dead_code))]
 #[inline]
 pub(crate) const fn hdr_png_cicp(color: crate::image::ColorInfo) -> Option<[u8; 4]> {
     let transfer = match color.transfer {
@@ -372,7 +372,7 @@ pub(crate) fn write_png_rgba16le(
     rgba64le: &[u8],
     color: crate::image::ColorInfo,
 ) -> std::io::Result<()> {
-    #[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
+    #[cfg(feature = "png")]
     {
         if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
             std::fs::create_dir_all(dir)?;
@@ -397,12 +397,12 @@ pub(crate) fn write_png_rgba16le(
         w.write_image_data(&be).map_err(std::io::Error::other)?;
         Ok(())
     }
-    #[cfg(all(target_arch = "wasm32", not(feature = "png")))]
+    #[cfg(not(feature = "png"))]
     {
         let _ = (path, width, height, rgba64le, color);
         Err(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
-            "write_png_rgba16le is unsupported on wasm32 without the `png` feature",
+            "write_png_rgba16le requires rune's `png` feature",
         ))
     }
 }
