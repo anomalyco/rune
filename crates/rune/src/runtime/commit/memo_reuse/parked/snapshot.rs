@@ -580,6 +580,7 @@ fn build_parked_subtree(
         return None;
     }
 
+    #[allow(clippy::arc_with_non_send_sync)]
     let core = Arc::new(ParkedFlatCore {
         key,
         root_id: flat.root_id,

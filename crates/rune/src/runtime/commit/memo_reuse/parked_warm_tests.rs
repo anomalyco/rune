@@ -256,6 +256,18 @@ fn scroll_chrome_and_scroll_x_children_park_and_splice_cleanly() {
     struct NoopChrome;
     impl ScrollChromeDriver for NoopChrome {
         fn on_normal_scroll(&self, _at: ScrollPos, _scrolled: bool, _instant: bool, _now: f64) {}
+        fn snapshot_vertical_native(&self, _now: f64) -> Option<crate::present::VerticalNativeBarSnapshot> {
+            None
+        }
+        fn commit_pose_scroll(
+            &self,
+            _at: ScrollPos,
+            _slot_local_rect: [f32; 4],
+            _thumb_local_rect: [f32; 4],
+            _overlay: bool,
+            _now: f64,
+        ) {
+        }
     }
 
     struct State {
