@@ -3,7 +3,7 @@
 
 use rune::{Anim, Beat, Color, Easing, El, MotionIntent, Sequence, SpringPair, Transition, col, el, icon, row, text};
 
-use super::drag::{DROP_TARGET_BORDER_WIDTH, DROP_TARGET_FILL_ALPHA, Lane};
+use super::drag::{DROP_ONTO_DRAGGED_OPACITY, DROP_ONTO_DRAGGED_SCALE, DROP_TARGET_BORDER_WIDTH, DROP_TARGET_FILL_ALPHA, Lane};
 use super::layout::{Strip, TabBind, TabBindCtx, TabItemCore};
 use super::{TabDensity, TabItemStatus};
 use crate::{ControlSize, Kit};
@@ -99,7 +99,8 @@ pub(super) fn build(item: TabItemCore<'_>, at: Place, prev: Option<&str>, st: &S
     let closable = item.closable && !item.pinned && bind.has_close() && !editing;
     let two_line = vertical && item.subtitle.is_some();
 
-    let drop_onto_target = !lifted && (st.drag.drop_onto_target() == Some(at.index) || st.drag.incoming_target() == Some(at.index));
+    let item_allows_drop_onto = item.allow_drop_onto.unwrap_or(st.allow_drop_onto);
+    let drop_onto_target = !lifted && item_allows_drop_onto && (st.drag.drop_onto_target() == Some(at.index) || st.drag.incoming_target() == Some(at.index));
     // The tab paints the window's deep background under an overlay: accent tint when targeted for
     // drop-onto, pressed while it's the active or dragged one, the hover wash under the pointer.
     let overlay = if drop_onto_target {
@@ -288,6 +289,7 @@ pub(super) fn build(item: TabItemCore<'_>, at: Place, prev: Option<&str>, st: &S
         // It follows the pointer exactly, over its neighbours.
         slot = slot.raise().offset_motion(Anim::INSTANT);
     }
+    let dropping_onto = tab_lifted && !torn && st.drag.drop_onto_target().is_some();
     if torn && st.drag.handed_off() {
         // Its own window shows it now, under the pointer: the strip only keeps the gesture.
         slot = slot.opacity(0.0).opacity_motion(rune::Spring::NONE).motion_intent(MotionIntent::CUT);
@@ -296,6 +298,13 @@ pub(super) fn build(item: TabItemCore<'_>, at: Place, prev: Option<&str>, st: &S
         slot = slot.opacity(0.0).opacity_motion(rune::Spring::NONE).offset(0.0, 0.0).motion_intent(MotionIntent::CUT);
     } else if torn {
         slot = lift(slot);
+    } else if dropping_onto {
+        // Dim and subtly tuck the raised dragged tab while latched onto a drop-onto target so the
+        // target tab's accent tint and `border_focus` ring remain clearly visible underneath.
+        slot = slot
+            .opacity(DROP_ONTO_DRAGGED_OPACITY)
+            .scale(DROP_ONTO_DRAGGED_SCALE)
+            .scale_motion(rune_motion::motion::SNAP);
     }
     if !editing {
         let lock = at.width.filter(|_| st.horizontal_lock).unwrap_or(0.0);

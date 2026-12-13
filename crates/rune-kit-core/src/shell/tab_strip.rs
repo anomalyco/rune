@@ -301,7 +301,6 @@ impl<S: 'static> TabBind for TabHandlers<S> {
         let Some(access) = access else { return slot };
 
         let claim_threshold = lane.slop;
-        let can_drop_onto = !lane.drop_onto.is_empty();
         let (id, select, reorder, drop_onto, tear, tear_move) = (
             ctx.id.to_owned(),
             self.select.clone(),
@@ -321,7 +320,7 @@ impl<S: 'static> TabBind for TabHandlers<S> {
                 }
             }
             Phase::Move => {
-                if let Some(mv) = tab::drag_move(access(s), &target, d, &id, reorder.is_some(), can_drop_onto, tear_move.is_some(), tx)
+                if let Some(mv) = tab::drag_move(access(s), &target, d, &id, reorder.is_some(), tear_move.is_some(), tx)
                     && let Some(f) = &tear_move
                 {
                     f(s, mv, tx);
@@ -335,11 +334,14 @@ impl<S: 'static> TabBind for TabHandlers<S> {
                     }
                     access(s).dropped();
                 }
-                Release::DropOnto { from, target: target_index } => {
-                    if let Some(target_id) = target.lane.ids.get(target_index).cloned()
+                Release::DropOnto(target_id) => {
+                    let validated = auto_scroll::with_drop_onto_snapshot(&target.auto, |snap| {
+                        drag::validate_drop_onto(snap, &id, &target_id)
+                    });
+                    if let Some(onto) = validated
                         && let Some(f) = &drop_onto
                     {
-                        f(s, TabDropOnto { id: id.clone(), index: from, target_id, target_index }, tx);
+                        f(s, onto, tx);
                     }
                 }
                 Release::TearOut { from, offset } => {
@@ -399,7 +401,7 @@ impl<S: 'static> TabBind for TabHandlers<S> {
                         f(s, out, tx);
                     }
                 }
-                Release::Click | Release::None | Release::Reorder { .. } | Release::DropOnto { .. } | Release::TearOut { .. } => {}
+                Release::Click | Release::None | Release::Reorder { .. } | Release::DropOnto(_) | Release::TearOut { .. } => {}
             },
         })
     }

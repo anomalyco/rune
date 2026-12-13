@@ -22,15 +22,28 @@ pub(super) const FRAME: Duration = Duration::from_micros(16_667);
 /// the map only if `KEPT` live strips are still held.
 const KEPT: usize = 64;
 
+/// Latest strip metadata published on each build so in-flight drag handlers observe current tab
+/// IDs, per-tab drop-onto eligibility (including lazy `> BAND_PAST` overrides), and partition
+/// membership even if the strip mutates mid-drag.
+#[derive(Clone, Debug, Default)]
+pub(super) struct DropOntoSnapshot {
+    pub ids: Vec<String>,
+    pub allow: Vec<bool>,
+    pub partitions: Vec<(usize, usize)>,
+    pub pinned: Vec<bool>,
+    pub hidden: Vec<bool>,
+}
+
 /// Where one strip's scroll viewport is and how far it has scrolled, plus its incoming-drag
-/// drop-onto dwell timer live source. Found while the view builds, where the runtime that draws it
-/// is known, and kept by the strip's handlers.
+/// drop-onto dwell timer live source and latest drop-onto snapshot. Found while the view builds,
+/// where the runtime that draws it is known, and kept by the strip's handlers.
 pub(super) struct View {
     pos: Cell<ScrollPos>,
     rect: Live<[f32; 4]>,
     dwell_live: Live<f32>,
     dwell_seq: Cell<u64>,
     dwell_running: Cell<bool>,
+    drop_onto: RefCell<DropOntoSnapshot>,
 }
 
 #[derive(Default)]
@@ -60,6 +73,7 @@ pub(super) fn view(key: &str) -> Rc<View> {
         dwell_live: Live::new(1.0),
         dwell_seq: Cell::new(0),
         dwell_running: Cell::new(false),
+        drop_onto: RefCell::new(DropOntoSnapshot::default()),
     });
     views.insert(key.to_owned(), Rc::clone(&created));
     created
@@ -79,6 +93,17 @@ pub(super) fn rect(v: &View) -> [f32; 4] {
 /// How far the strip has scrolled along its axis, in points.
 pub(super) fn offset(v: &View, vertical: bool) -> f32 {
     v.pos.get().offset[usize::from(vertical)]
+}
+
+/// Publishes the latest strip drop-onto snapshot for held drag handlers.
+pub(super) fn set_drop_onto_snapshot(v: &View, snap: DropOntoSnapshot) {
+    *v.drop_onto.borrow_mut() = snap;
+}
+
+/// Borrows the latest published strip drop-onto snapshot.
+pub(super) fn with_drop_onto_snapshot<R>(v: &View, f: impl FnOnce(&DropOntoSnapshot) -> R) -> R {
+    let guard = v.drop_onto.borrow();
+    f(&guard)
 }
 
 /// Allocates a fresh non-zero completion token for an incoming drop-onto dwell timer.

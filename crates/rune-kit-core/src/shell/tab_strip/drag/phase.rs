@@ -42,20 +42,20 @@ impl TabDragState {
     }
     /// The tab lifted by a single-tab drag (reordering or torn out), by its index.
     pub fn dragging(&self) -> Option<usize> {
-        match self.gesture {
-            Gesture::Dragging { active: ActiveDrag::Tab(TabDragMode::Reorder { from, .. } | TabDragMode::TearOut { from, .. }), .. } => Some(from),
+        match &self.gesture {
+            Gesture::Dragging { active: ActiveDrag::Tab(TabDragMode::Reorder { from, .. } | TabDragMode::TearOut { from, .. }), .. } => Some(*from),
             _ => None,
         }
     }
     /// The tab targeted for drop-onto during an active in-strip tab drag once hover dwell latches
     /// on its middle band, by its index.
     pub fn drop_onto_target(&self) -> Option<usize> {
-        match self.gesture {
+        match &self.gesture {
             Gesture::Dragging {
                 active: ActiveDrag::Tab(TabDragMode::Reorder { .. }),
-                drop_onto: DropOntoDwell::Latched { target },
+                drop_onto: DropOntoDwell::Latched { target, .. },
                 ..
-            } => Some(target),
+            } => Some(*target),
             _ => None,
         }
     }

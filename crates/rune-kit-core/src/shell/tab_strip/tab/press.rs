@@ -5,7 +5,7 @@ use std::rc::Rc;
 use rune::{Drag, Tx};
 
 use super::super::auto_scroll;
-use super::super::drag::{Lane, Release, TabDragState};
+use super::super::drag::{Lane, Release, TabDragState, cross_axis_contains};
 use super::super::TabTearMove;
 
 pub(in super::super) struct DragTarget {
@@ -30,18 +30,17 @@ pub(in super::super) fn drag_down(drag: &mut TabDragState, t: &DragTarget, d: &D
     false
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(in super::super) fn drag_move(
     drag: &mut TabDragState,
     t: &DragTarget,
     d: &Drag,
     id: &str,
     can_reorder: bool,
-    can_drop_onto: bool,
     want_tear_move: bool,
     tx: &mut Tx,
 ) -> Option<TabTearMove> {
     drag.note_travel([d.dx, d.dy]);
+    let can_drop_onto = auto_scroll::with_drop_onto_snapshot(&t.auto, |snap| snap.allow.iter().any(|&a| a));
     // A strip that neither reorders, drops onto, nor lets a tab tear out (`TabStrip::tear_out`)
     // only selects: its tabs stay put under a drag.
     if !can_reorder && !can_drop_onto && t.lane.tear.is_none() {
@@ -53,8 +52,11 @@ pub(in super::super) fn drag_move(
     let scrolled = drag.scrolled_since(auto_scroll::offset(&t.auto, t.vertical));
     let (dx, dy) = (d.dx, d.dy);
     let (along, across) = if t.vertical { (dy + scrolled, dx) } else { (dx + scrolled, dy) };
+    let in_cross_bounds = cross_axis_contains(auto_scroll::rect(&t.auto), d.window_point(), t.vertical);
     let was_torn = drag.torn_out();
-    let step = drag.follow(&t.lane, along, across, [dx, dy], t.vertical, tx.clock());
+    let step = auto_scroll::with_drop_onto_snapshot(&t.auto, |snap| {
+        drag.follow(&t.lane, id, along, across, [dx, dy], t.vertical, in_cross_bounds, tx.clock(), snap)
+    });
     if let Some(wait) = step.dwell_wait
         && (!auto_scrolling || wait < auto_scroll::FRAME)
     {

@@ -360,12 +360,28 @@ fn drop_onto_zero_dwell_25_50_25_bands_visuals_shifts_and_events_both_orientatio
             b_pill.border_color
         );
         assert_eq!(pill_of(&rt, "t-c").border_color, None, "{orientation:?}: non-target pill has no border");
+        let a_dragged = elem_of(&rt, "t-a");
+        assert!(
+            a_dragged.opacity < 0.85 && a_dragged.scale < 0.98,
+            "{orientation:?}: dragged tab dims and tucks while latched so target highlight stays readable (opacity={}, scale={})",
+            a_dragged.opacity,
+            a_dragged.scale
+        );
 
         // Trailing 25% edge of tab B -> clears drop-onto latch and resumes reorder shift.
         let (trail_x, trail_y) = pt_along(rb, 0.85);
         rt.pointer_move(trail_x, trail_y);
         rt.frame(DT);
+        rt.settle_all();
+        rt.frame(DT);
         assert_eq!(rt.state.drag.drop_onto_target(), None, "{orientation:?}: trailing 25% band clears latch");
+        let a_resumed = elem_of(&rt, "t-a");
+        assert!(
+            a_resumed.opacity > 0.98 && a_resumed.scale > 0.98,
+            "{orientation:?}: dragged tab restores full opacity/scale outside middle band (opacity={}, scale={})",
+            a_resumed.opacity,
+            a_resumed.scale
+        );
         assert!(
             rt.state.drag.tab_shift(1, None, vertical)[usize::from(vertical)] < 0.0,
             "{orientation:?}: sibling shifts again outside middle band"
@@ -635,4 +651,260 @@ fn tab_drop_onto_is_exported_from_rune_kit_core_root_and_shell() {
     let a = crate::TabDropOnto { id: "a".into(), index: 0, target_id: "b".into(), target_index: 1 };
     let b = crate::shell::TabDropOnto { id: "a".into(), index: 0, target_id: "b".into(), target_index: 1 };
     assert_eq!(a, b);
+}
+#[test]
+fn lazy_strip_over_band_past_respects_per_tab_allow_drop_onto_overrides() {
+    const COUNT: usize = BAND_PAST + 10;
+
+    struct LazyApp {
+        strip_allow: bool,
+        opt_out_idx: Option<usize>,
+        opt_in_idx: Option<usize>,
+        drag: TabDragState,
+        drops_onto: Vec<TabDropOnto>,
+    }
+
+    fn view(s: &LazyApp, _: &mut rune::Cx<LazyApp>) -> El {
+        let k = Kit::neutral(true);
+        let slots: Vec<TabSlot<'static>> = (0..COUNT)
+            .map(|i| TabSlot { id: format!("t{i}").into(), pinned: false, two_line: false, keep: false })
+            .collect();
+        let (opt_out, opt_in) = (s.opt_out_idx, s.opt_in_idx);
+        let strip = TabStrip::new("lazy", TabOrientation::Horizontal)
+            .overflow(TabOverflow::Scroll { fade_width: 16.0 })
+            .tab_min_width(80.0)
+            .tab_max_width(80.0)
+            .viewport_width(Some(600.0))
+            .allow_drop_onto(s.strip_allow)
+            .drop_onto_dwell(Duration::ZERO)
+            .lazy_tabs(slots, move |i| {
+                let mut item = TabItem::new(format!("t{i}"), format!("Tab {i}"));
+                if opt_out == Some(i) {
+                    item = item.allow_drop_onto(false);
+                } else if opt_in == Some(i) {
+                    item = item.allow_drop_onto(true);
+                }
+                item
+            })
+            .drag_state(&s.drag, |s: &mut LazyApp| &mut s.drag)
+            .on_drop_onto(|s: &mut LazyApp, onto| s.drops_onto.push(onto))
+            .build(&k);
+        col().size(600.0, 120.0).child(strip)
+    }
+
+    // 1. Strip allow_drop_onto(true) with tab 1 explicitly opted out via allow_drop_onto(false).
+    let mut rt = Runtime::new(
+        LazyApp {
+            strip_allow: true,
+            opt_out_idx: Some(1),
+            opt_in_idx: None,
+            drag: TabDragState::new(),
+            drops_onto: Vec::new(),
+        },
+        view,
+        (600.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(DT);
+
+    let r0 = pill_of(&rt, "t-t0").rect;
+    let r1 = pill_of(&rt, "t-t1").rect;
+    let r2 = pill_of(&rt, "t-t2").rect;
+    let (x0, y0) = (r0[0] + r0[2] * 0.5, r0[1] + r0[3] * 0.5);
+    let (x1, x2) = (r1[0] + r1[2] * 0.5, r2[0] + r2[2] * 0.5);
+
+    // Incoming drag onto opted-out tab 1 must NOT latch; tab 2 MUST latch.
+    rt.update(move |s, _| s.drag.set_incoming(Some([x1, y0])));
+    rt.frame(DT);
+    assert_eq!(rt.state.drag.incoming_target(), None, "lazy >40 strip honors TabItem::allow_drop_onto(false) on incoming");
+    assert!(rt.state.drag.incoming_slot().is_some());
+
+    rt.update(move |s, _| s.drag.set_incoming(Some([x2, y0])));
+    rt.frame(DT);
+    assert_eq!(rt.state.drag.incoming_target(), Some(2));
+    assert_eq!(rt.state.drag.incoming_slot(), None);
+    rt.update(|s, _| s.drag.set_incoming(None));
+    rt.frame(DT);
+
+    // In-strip drag onto opted-out tab 1 stays None; onto tab 2 latches and fires on_drop_onto.
+    rt.pointer_move(x0, y0);
+    rt.pointer_down(x0, y0);
+    rt.frame(DT);
+    rt.pointer_move(x1, y0);
+    rt.frame(DT);
+    assert_eq!(rt.state.drag.drop_onto_target(), None, "lazy >40 strip honors TabItem::allow_drop_onto(false) in-strip");
+    rt.pointer_move(x2, y0);
+    rt.frame(DT);
+    assert_eq!(rt.state.drag.drop_onto_target(), Some(2));
+    rt.pointer_up(x2, y0);
+    rt.frame(DT);
+    assert_eq!(rt.state.drops_onto.len(), 1);
+    assert_eq!(rt.state.drops_onto[0].id, "t0");
+    assert_eq!(rt.state.drops_onto[0].target_id, "t2");
+    assert_eq!(rt.state.drops_onto[0].target_index, 2);
+
+    // 2. Strip allow_drop_onto(false) with tab 1 explicitly opted in via allow_drop_onto(true).
+    rt.update(|s, _| {
+        s.strip_allow = false;
+        s.opt_out_idx = None;
+        s.opt_in_idx = Some(1);
+        s.drops_onto.clear();
+    });
+    rt.frame(DT);
+    rt.update(move |s, _| s.drag.set_incoming(Some([x1, y0])));
+    rt.frame(DT);
+    assert_eq!(rt.state.drag.incoming_target(), Some(1), "lazy >40 strip honors TabItem::allow_drop_onto(true) on incoming");
+    rt.update(|s, _| s.drag.set_incoming(None));
+    rt.frame(DT);
+
+    rt.pointer_move(x0, y0);
+    rt.pointer_down(x0, y0);
+    rt.frame(DT);
+    rt.pointer_move(x1, y0);
+    rt.frame(DT);
+    assert_eq!(rt.state.drag.drop_onto_target(), Some(1), "lazy >40 strip honors TabItem::allow_drop_onto(true) in-strip");
+    rt.pointer_up(x1, y0);
+    rt.frame(DT);
+    assert_eq!(rt.state.drops_onto.len(), 1);
+    assert_eq!(rt.state.drops_onto[0].target_id, "t1");
+}
+
+#[test]
+fn drop_onto_clears_outside_cross_axis_bounds_even_without_tear_out() {
+    for orientation in [TabOrientation::Horizontal, TabOrientation::Vertical] {
+        let vertical = orientation == TabOrientation::Vertical;
+        let mut app = DropOntoApp::new(orientation);
+        app.tear_out = None;
+        app.dwell = Some(Duration::ZERO);
+        let mut rt = mount_drop_onto(app);
+
+        let ra = pill_of(&rt, "t-a").rect;
+        let rb = pill_of(&rt, "t-b").rect;
+        let (ax, ay) = (ra[0] + ra[2] * 0.5, ra[1] + ra[3] * 0.5);
+        let (bx, by) = (rb[0] + rb[2] * 0.5, rb[1] + rb[3] * 0.5);
+        let (far_x, far_y) = if vertical { (bx + 160.0, by) } else { (bx, by + 100.0) };
+
+        // In-strip drag latches inside strip, then clears as soon as pointer leaves strip cross-axis.
+        rt.pointer_move(ax, ay);
+        rt.pointer_down(ax, ay);
+        rt.frame(DT);
+        rt.pointer_move(bx, by);
+        rt.frame(DT);
+        assert_eq!(rt.state.drag.drop_onto_target(), Some(1), "{orientation:?}: latches inside cross-axis");
+        rt.pointer_move(far_x, far_y);
+        rt.frame(DT);
+        assert_eq!(rt.state.drag.drop_onto_target(), None, "{orientation:?}: clears outside cross-axis bounds");
+        rt.pointer_up(far_x, far_y);
+        rt.frame(DT);
+        assert!(rt.state.drops_onto.is_empty(), "{orientation:?}: releasing outside strip must never merge tabs");
+
+        // Incoming drag outside cross-axis bounds also must not latch drop-onto.
+        rt.update(move |s, _| s.drag.set_incoming(Some([far_x, far_y])));
+        rt.frame(DT);
+        assert_eq!(rt.state.drag.incoming_target(), None, "{orientation:?}: incoming outside cross-axis never latches");
+        rt.update(|s, _| s.drag.set_incoming(None));
+        rt.frame(DT);
+    }
+}
+
+#[test]
+fn drop_onto_release_revalidates_against_mid_drag_tab_mutations() {
+    struct MutApp {
+        tabs: Vec<(&'static str, &'static str, bool, Option<bool>)>,
+        drag: TabDragState,
+        drops_onto: Vec<TabDropOnto>,
+    }
+
+    fn view(s: &MutApp, _: &mut rune::Cx<MutApp>) -> El {
+        let k = Kit::neutral(true);
+        let items = s.tabs.iter().map(|&(id, title, pinned, allow)| {
+            let mut item = TabItem::new(id, title).pinned(pinned);
+            if let Some(a) = allow {
+                item = item.allow_drop_onto(a);
+            }
+            item
+        });
+        let strip = TabStrip::new("strip", TabOrientation::Horizontal)
+            .tabs(items)
+            .viewport_width(Some(420.0))
+            .allow_drop_onto(true)
+            .drop_onto_dwell(Duration::ZERO)
+            .drag_state(&s.drag, |s: &mut MutApp| &mut s.drag)
+            .on_drop_onto(|s: &mut MutApp, onto| s.drops_onto.push(onto))
+            .build(&k);
+        col().size(460.0, 120.0).child(strip)
+    }
+
+    let make = || {
+        let mut rt = Runtime::new(
+            MutApp {
+                tabs: vec![
+                    ("a", "Alpha", false, None),
+                    ("b", "Beta", false, None),
+                    ("c", "Gamma", false, None),
+                ],
+                drag: TabDragState::new(),
+                drops_onto: Vec::new(),
+            },
+            view,
+            (460.0, 120.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(DT);
+        let ra = pill_of(&rt, "t-a").rect;
+        let rb = pill_of(&rt, "t-b").rect;
+        let (ax, ay) = (ra[0] + ra[2] * 0.5, ra[1] + ra[3] * 0.5);
+        let bx = rb[0] + rb[2] * 0.5;
+        rt.pointer_move(ax, ay);
+        rt.pointer_down(ax, ay);
+        rt.frame(DT);
+        rt.pointer_move(bx, ay);
+        rt.frame(DT);
+        assert_eq!(rt.state.drag.drop_onto_target(), Some(1));
+        (rt, bx, ay)
+    };
+
+    // 1. Target tab "b" removed mid-drag ("c" shifts into index 1) -> must NOT drop onto "c".
+    let (mut rt, bx, ay) = make();
+    rt.update(|s, _| s.tabs.retain(|t| t.0 != "b"));
+    rt.frame(DT);
+    rt.pointer_up(bx, ay);
+    rt.frame(DT);
+    assert!(rt.state.drops_onto.is_empty(), "removed target must not deliver wrong-target drop");
+
+    // 2. Target tab "b" opts out mid-drag -> must NOT fire on_drop_onto.
+    let (mut rt, bx, ay) = make();
+    rt.update(|s, _| s.tabs[1].3 = Some(false));
+    rt.frame(DT);
+    rt.pointer_up(bx, ay);
+    rt.frame(DT);
+    assert!(rt.state.drops_onto.is_empty(), "ineligible target must not fire on_drop_onto");
+
+    // 3. Target tab "b" becomes pinned mid-drag (different partition from unpinned "a") -> rejected.
+    let (mut rt, bx, ay) = make();
+    rt.update(|s, _| {
+        let mut b = s.tabs.remove(1);
+        b.2 = true;
+        s.tabs.insert(0, b);
+    });
+    rt.frame(DT);
+    rt.pointer_up(bx, ay);
+    rt.frame(DT);
+    assert!(rt.state.drops_onto.is_empty(), "cross-partition mutation must not fire on_drop_onto");
+
+    // 4. Inserting a new tab "x" at index 0 shifts live indices (a: 1, b: 2) -> revalidated indices match!
+    let (mut rt, bx, ay) = make();
+    rt.update(|s, _| s.tabs.insert(0, ("x", "Extra", false, None)));
+    rt.frame(DT);
+    rt.pointer_up(bx, ay);
+    rt.frame(DT);
+    assert_eq!(rt.state.drops_onto.len(), 1);
+    assert_eq!(rt.state.drops_onto[0].id, "a");
+    assert_eq!(rt.state.drops_onto[0].index, 1);
+    assert_eq!(rt.state.drops_onto[0].target_id, "b");
+    assert_eq!(rt.state.drops_onto[0].target_index, 2);
 }

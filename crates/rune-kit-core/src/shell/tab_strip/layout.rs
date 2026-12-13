@@ -1,14 +1,14 @@
 //! Non-generic layout, virtualization band and assembly for [`TabStrip`](super::TabStrip).
 
 use std::borrow::Cow;
-use std::ops::Range;
 use std::rc::Rc;
 use std::time::Duration;
 
 use rune::{Anim, Color, El, Icon, ScrollFade, ScrollSpec, Spring, Transition, col, el, row};
 
 use super::drag::{
-    DEFAULT_DROP_ONTO_DWELL, Lane, TabDragState, TearOutSpec, resolve_incoming_drop_onto, step_incoming_dwell,
+    DEFAULT_DROP_ONTO_DWELL, Lane, TabDragState, TearOutSpec, resolve_incoming_band_index, resolve_incoming_drop_onto,
+    step_incoming_dwell,
 };
 use super::group::{GroupBindCtx, PreparedGroups, TabGroupCore};
 use super::widths::{
@@ -112,6 +112,8 @@ pub(super) struct Strip {
     pub count: usize,
     pub spring: Spring,
     pub select_on_drag_start: bool,
+    /// Strip-level `TabStrip::allow_drop_onto` default.
+    pub allow_drop_onto: bool,
     /// A pointer close locks the remaining tabs' width (horizontal strips).
     pub horizontal_lock: bool,
     /// Active proportional shrink ratio when `intrinsic_widths` is enabled under `ShrinkThenScroll`.
@@ -288,7 +290,7 @@ impl<'a> TabStripCore<'a> {
         let mut nat_cache: Option<StripNaturalCache> = None;
         let strip_drop_onto = self.allow_drop_onto;
         // Tabs given whole take the lazy path too: each is built once, in order.
-        let (slots, mut build, natural_widths, lazy_banded_content, raw_drop_onto): (Vec<TabSlot<'a>>, Build<'a>, Option<Vec<f32>>, bool, Vec<bool>) = match self.lazy.take() {
+        let (slots, mut build, natural_widths, lazy_banded, lazy_banded_content, mut snap_allow): (Vec<TabSlot<'a>>, Build<'a>, Option<Vec<f32>>, bool, bool, Vec<bool>) = match self.lazy.take() {
             Some((slots, mut build_fn)) if slots.len() <= BAND_PAST => {
                 let mut items: Vec<Option<TabItemCore<'a>>> = (0..slots.len()).map(|i| Some(build_fn(i))).collect();
                 let widths = content_width.then(|| items.iter().map(|it| it.as_ref().map_or(fallback_w, &measure_item)).collect());
@@ -296,7 +298,7 @@ impl<'a> TabStripCore<'a> {
                 let take = Box::new(move |i: usize| {
                     items.get_mut(i).and_then(Option::take).unwrap_or_else(|| TabItemCore::new(Cow::Borrowed(""), Cow::Borrowed("")))
                 });
-                (slots, take, widths, false, flags)
+                (slots, take, widths, false, false, flags)
             }
             Some((slots, build_fn)) if content_width => {
                 let cache = StripNaturalCache::open(&list_key, CacheEpoch::new(k.text_scale(), hover_none, has_close), &slots);
@@ -317,25 +319,23 @@ impl<'a> TabStripCore<'a> {
                     .collect();
                 let flags = vec![strip_drop_onto; slots.len()];
                 nat_cache = Some(cache);
-                (slots, build_fn, Some(widths), true, flags)
+                (slots, build_fn, Some(widths), true, true, flags)
             }
             Some((slots, build_fn)) => {
                 let flags = vec![strip_drop_onto; slots.len()];
-                (slots, build_fn, None, false, flags)
+                (slots, build_fn, None, true, false, flags)
             }
             None => {
                 let slots = self.items.iter().map(|t| TabSlot { id: t.id.clone(), pinned: t.pinned, two_line: t.subtitle.is_some(), keep: t.marked || t.editor.is_some() }).collect();
                 let widths = content_width.then(|| self.items.iter().map(&measure_item).collect());
                 let flags = self.items.iter().map(|t| t.allow_drop_onto.unwrap_or(strip_drop_onto)).collect();
                 let mut items: Vec<Option<TabItemCore<'a>>> = std::mem::take(&mut self.items).into_iter().map(Some).collect();
-                (slots, Box::new(move |i| items[i].take().expect("a tab builds once")), widths, false, flags)
+                (slots, Box::new(move |i| items[i].take().expect("a tab builds once")), widths, false, false, flags)
             }
         };
         let count = slots.len();
         let pinned = slots.iter().filter(|t| t.pinned).count();
-        let any_drop_onto = raw_drop_onto.iter().any(|&f| f);
-        let drop_onto_flags: Rc<[bool]> = if any_drop_onto { raw_drop_onto.into() } else { Rc::from([]) };
-        let tab_ids: Rc<[String]> = if any_drop_onto { slots.iter().map(|s| s.id.as_ref().to_owned()).collect() } else { Rc::from([]) };
+        let any_drop_onto = lazy_banded || snap_allow.iter().any(|&f| f);
         let mut drag = self.drag.take().unwrap_or_default();
         // The breaks in the strip's order, each before a tab that exists or after the last.
         let mut breaks = std::mem::take(&mut self.breaks);
@@ -431,14 +431,25 @@ impl<'a> TabStripCore<'a> {
                 .collect()
         };
         let mut landing = None;
+        let mut prebuilt: Option<(usize, TabItemCore<'a>)> = None;
         let (resolved, pitches, dwell_anim) = if let Some(point) = drag.incoming() {
             // Evaluate drop-onto middle bands and drop midpoints against resting (N-tab) pitches
             // so shrinking N tabs to N+1 slots never shifts hit boundaries under the pointer.
             let resting = compute_widths(false, &drag);
             let resting_pitches = pitches_for(&resting);
-            let candidate = any_drop_onto
-                .then(|| resolve_incoming_drop_onto(&resting_pitches, &room, gap, &drop_onto_flags, point, &auto, vertical))
-                .flatten();
+            let candidate = if lazy_banded {
+                resolve_incoming_band_index(&resting_pitches, &room, gap, point, &auto, vertical).and_then(|ci| {
+                    let item = build(ci);
+                    let ok = item.allow_drop_onto.unwrap_or(strip_drop_onto);
+                    snap_allow[ci] = ok;
+                    prebuilt = Some((ci, item));
+                    ok.then_some(ci)
+                })
+            } else {
+                any_drop_onto
+                    .then(|| resolve_incoming_drop_onto(&resting_pitches, &room, gap, &snap_allow, point, &auto, vertical))
+                    .flatten()
+            };
             let step = step_incoming_dwell(&mut drag, candidate, self.drop_onto_dwell, &auto);
             if step.latched {
                 (resting, resting_pitches, step.dwell_anim)
@@ -483,6 +494,7 @@ impl<'a> TabStripCore<'a> {
             count,
             spring: self.spring,
             select_on_drag_start: self.select_on_drag_start.unwrap_or(true),
+            allow_drop_onto: strip_drop_onto,
             horizontal_lock: !vertical && !scroll_content,
             shrink_ratio,
             drag_threshold: self.drag_threshold,
@@ -604,6 +616,12 @@ impl<'a> TabStripCore<'a> {
             }
         };
         let barriers: Vec<bool> = (0..=count).map(|j| broken[j] || prepared.boundaries[j]).collect();
+        let snap_partitions: Vec<(usize, usize)> = (0..count)
+            .map(|i| {
+                let r = rune_headless::tab_strip::partition_bounds(i, count, pinned, slots[i].pinned, &barriers);
+                (r.start, r.end)
+            })
+            .collect();
         for i in 0..count {
             if broken[i] || group_starts[i] {
                 space(&mut tabs, &mut run, i);
@@ -621,7 +639,12 @@ impl<'a> TabStripCore<'a> {
                 continue;
             }
             space(&mut tabs, &mut run, i);
-            let item = build(i);
+            let item = if prebuilt.as_ref().is_some_and(|(pi, _)| *pi == i) {
+                prebuilt.take().expect("prebuilt item matches index").1
+            } else {
+                build(i)
+            };
+            snap_allow[i] = item.allow_drop_onto.unwrap_or(strip_drop_onto);
             let pin = slots[i].pinned;
             let width = if vertical {
                 None
@@ -652,9 +675,7 @@ impl<'a> TabStripCore<'a> {
             let tab_pitch = width.map_or(pitches[i], |w| w + gap);
             let reach = [!tabs.is_empty() || run.is_some(), has_after[i]];
             let lead_pad = if vertical && reach[0] { gap / 2.0 } else { 0.0 };
-            // A single-tab drag stops at breaks and group boundaries: tabs inside a group stay
-            // inside their group, and ungrouped tabs stay outside groups.
-            let Range { start: lo, end: hi } = rune_headless::tab_strip::partition_bounds(i, count, pinned, pin, &barriers);
+            let (lo, hi) = snap_partitions[i];
             let owning_group = prepared.tab_group[i];
             let at = tab::Place {
                 index: i,
@@ -666,8 +687,6 @@ impl<'a> TabStripCore<'a> {
                     gap,
                     lead_pad,
                     pitches: pitches.clone(),
-                    drop_onto: drop_onto_flags.clone(),
-                    ids: tab_ids.clone(),
                     drop_onto_dwell: self.drop_onto_dwell,
                     pinned: pin,
                     tear,
@@ -696,6 +715,13 @@ impl<'a> TabStripCore<'a> {
             prev_visible_tab = Some(i);
             prev_was_tab = true;
         }
+        auto_scroll::set_drop_onto_snapshot(&st.auto, auto_scroll::DropOntoSnapshot {
+            ids: slots.iter().map(|s| s.id.as_ref().to_owned()).collect(),
+            allow: snap_allow,
+            partitions: snap_partitions,
+            pinned: slots.iter().map(|s| s.pinned).collect(),
+            hidden: prepared.hidden,
+        });
         space(&mut tabs, &mut run, count);
         place_breaks(&mut tabs, count, &mut prev_was_tab);
         place_groups(&mut tabs, count, &mut prev_was_tab, &mut group_ghost_header);

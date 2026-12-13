@@ -18,8 +18,9 @@ mod phase;
 mod shift;
 
 pub(super) use drop_onto::{
-    DEFAULT_DROP_ONTO_DWELL, DROP_TARGET_BORDER_WIDTH, DROP_TARGET_FILL_ALPHA,
-    resolve_incoming_drop_onto, step_incoming_dwell,
+    DEFAULT_DROP_ONTO_DWELL, DROP_ONTO_DRAGGED_OPACITY, DROP_ONTO_DRAGGED_SCALE, DROP_TARGET_BORDER_WIDTH,
+    DROP_TARGET_FILL_ALPHA, cross_axis_contains, resolve_incoming_band_index, resolve_incoming_drop_onto,
+    step_incoming_dwell, validate_drop_onto,
 };
 pub(super) use motion::FollowStep;
 
@@ -224,8 +225,6 @@ pub(super) struct Lane {
     /// Leading reach padding inside this tab's slot (`gap / 2.0` on non-first vertical slots, `0.0` horizontally).
     pub lead_pad: f32,
     pub pitches: Rc<[f32]>,
-    pub drop_onto: Rc<[bool]>,
-    pub ids: Rc<[String]>,
     pub drop_onto_dwell: Duration,
     pub pinned: bool,
     pub tear: Option<TearOutSpec>,
@@ -246,9 +245,9 @@ impl Lane {
     }
 
     /// Resolves whether the pointer lies in the middle 50% band of another eligible tab in this
-    /// lane's partition.
-    fn resolve_drop_onto(&self, grab_along: f32, along: f32) -> Option<usize> {
-        resolve_in_strip_drop_onto(&self.pitches, &self.drop_onto, self.index, self.lo, self.hi, self.gap, grab_along, along)
+    /// lane's partition, using live per-tab eligibility flags `allow`.
+    fn resolve_drop_onto(&self, allow: &[bool], grab_along: f32, along: f32) -> Option<usize> {
+        resolve_in_strip_drop_onto(&self.pitches, allow, self.index, self.lo, self.hi, self.gap, grab_along, along)
     }
 }
 
@@ -274,7 +273,8 @@ pub(super) enum Release {
     /// A press that never became a drag.
     Click,
     Reorder { from: usize, to: usize },
-    DropOnto { from: usize, target: usize },
+    /// Latched drop-onto target tab ID, revalidated against the live strip snapshot on release.
+    DropOnto(Box<str>),
     TearOut { from: usize, offset: [f32; 2] },
     GroupReorder(Box<GroupReorderRelease>),
     GroupTearOut(Box<GroupTearOutRelease>),
@@ -330,15 +330,15 @@ impl TabDragState {
     }
     /// The lifted tab or group header's layout rect `[x, y, w, h]` in window points, once reported.
     pub(super) fn lifted_rect(&self) -> Option<[f32; 4]> {
-        match self.gesture {
+        match &self.gesture {
             Gesture::Dragging { lifted, .. } => lifted.rect,
             _ => None,
         }
     }
 
     fn grip(&self) -> Option<Grab> {
-        match self.gesture {
-            Gesture::Pressed { grab, .. } | Gesture::Dragging { grab, .. } => Some(grab),
+        match &self.gesture {
+            Gesture::Pressed { grab, .. } | Gesture::Dragging { grab, .. } => Some(*grab),
             _ => None,
         }
     }
