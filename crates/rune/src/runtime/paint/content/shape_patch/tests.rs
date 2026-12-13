@@ -844,3 +844,88 @@ fn paint_cycle_tick_tree_order_open_layer_advances_paint_id_for_arm_cycle() {
     assert!(!web.core().cycle_shape_spliced());
     assert_eq!(web.core().cycle_paint().0, paint0 + 1);
 }
+
+#[test]
+fn quiet_promotion_splices_and_preserves_keep_across_interaction_and_landed_entrance() {
+    struct PromoState {
+        rev: Rc<Cell<u64>>,
+        extra_child: bool,
+    }
+
+    fn view(s: &PromoState, _: &mut Cx<PromoState>) -> El {
+        let r = Rc::clone(&s.rev);
+        let mut shape_el = el()
+            .key("chart")
+            .size(64.0, 24.0)
+            .shape_with_rev(Rc::clone(&s.rev), move |_, _, sh| {
+                let c = if r.get() == 0 { BAR_A } else { BAR_B };
+                sh.rect([0.0, 0.0, 64.0, 24.0], c)
+            });
+        if s.extra_child {
+            shape_el = shape_el.child(el().key("inner-dot").size(4.0, 4.0).fill(SIBLING));
+        }
+        let mut root = col().key("root").size(220.0, 200.0).fill(BG);
+        for i in 0..24 {
+            root = root.child(el().key(format!("sib-{i}")).size(20.0, 4.0).fill(SIBLING));
+        }
+        root.child(shape_el)
+    }
+
+    // 1. Leaf splice succeeds during Hold -> Live even when Hold set `last_build_interaction`
+    //    and `last_build_landed_entrance`.
+    let rev = Rc::new(Cell::new(0u64));
+    let mut rt = Runtime::new(
+        PromoState { rev: Rc::clone(&rev), extra_child: false },
+        view,
+        (220.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt.set_paint_keep_strict(true);
+    rt.frame(0.0);
+    rev.set(1);
+    RuntimeCore::with_passive_shape_mode_in(&mut rt, Runtime::core_mut, PassiveShapeMode::Hold, |r| {
+        r.frame(DT);
+    });
+    rt.core_mut().paint.fast.last_build_interaction = true;
+    rt.core_mut().paint.fast.last_build_landed_entrance = true;
+    let build_before = rt.core().tree.build_gen;
+    assert!(rt.core_mut().repaint_dirty_versioned_shapes());
+    assert!(
+        rt.core().last_repaint_spliced(),
+        "isolated leaf splice must not bail on post-build interaction/entrance flags"
+    );
+    assert_eq!(rt.core().tree.build_gen, build_before);
+
+    let mut fresh = Runtime::new(
+        PromoState { rev: Rc::new(Cell::new(1)), extra_child: false },
+        view,
+        (220.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    fresh.frame(0.0);
+    assert_instances_bit_identical(&rt, &fresh, "quiet splice with interaction/entrance flags");
+
+    // 2. Non-leaf fallback `self.build()` still preserves `PaintKeep` (`hits >= 24`) instead of
+    //    disabling `PaintKeep` window-wide via `second == true` when `last_build_interaction` is set.
+    let rev2 = Rc::new(Cell::new(0u64));
+    let mut rt2 = Runtime::new(
+        PromoState { rev: Rc::clone(&rev2), extra_child: true },
+        view,
+        (220.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt2.set_paint_keep_strict(true);
+    rt2.frame(0.0);
+    rev2.set(1);
+    RuntimeCore::with_passive_shape_mode_in(&mut rt2, Runtime::core_mut, PassiveShapeMode::Hold, |r| {
+        r.frame(DT);
+    });
+    rt2.core_mut().paint.fast.last_build_interaction = true;
+    assert!(rt2.core_mut().repaint_dirty_versioned_shapes());
+    assert!(!rt2.core().last_repaint_spliced());
+    let (hits, _) = rt2.core().paint.keep_frame_counts();
+    assert!(
+        hits >= 24,
+        "fallback Hold -> Live build must preserve PaintKeep hits even with last_build_interaction (got hits={hits})"
+    );
+}

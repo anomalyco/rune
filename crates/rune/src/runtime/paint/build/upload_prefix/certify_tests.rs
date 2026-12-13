@@ -785,3 +785,133 @@ fn retained_upload_prefix_certifies_suffix_and_interior_spans_past_early_spinner
         ));
     }
 }
+
+#[test]
+fn retained_post_slot_interior_spans_small_prefix_and_invalidate_idle_gate() {
+    use crate::present::{RetainedLayerId, RetainedLayerSpec};
+
+    const STOPS: &[(f32, f32)] = &[(0.0, 0.25), (0.5, 1.0), (1.0, 0.25)];
+    struct PostRetainedScene { tail: LiveText, dirty_sub: LiveText }
+    fn sub_block(prefix: &str, count: usize) -> El {
+        let mut c = col().key(prefix).w_full();
+        for i in 0..count {
+            c = c.child(el().key(format!("{prefix}-{i}")).size(16.0, 2.0).fill(rgb(0.18 + (i % 4) as f32 * 0.05, 0.28, 0.46)));
+        }
+        c
+    }
+    fn view(s: &PostRetainedScene, _: &mut Cx<PostRetainedScene>) -> El {
+        let font = TextStyle::new(11.0, 400.0);
+        let spinner = el().key("early-spin").size(10.0, 10.0).fill(Color::WHITE).a11y_hidden().cycle(crate::Cycle {
+            period: 1.0, phase: 0.0, stops: STOPS, still: 0.5, fps: crate::Cycle::DISPLAY_RATE,
+        });
+        let retained_body = col().key("ret-layer").size(200.0, 160.0)
+            .retained_layer(RetainedLayerSpec::new(RetainedLayerId(9209)))
+            .child(sub_block("ret-item", 72));
+        // 1-quad `.fill()` background + two sub-32 clean blocks (20 + 20) + dirty sibling:
+        // pre-child box comparison keeps background + 40 children merged into a >= 40 span.
+        let post_panel = col().key("post-panel").w_full().fill(rgb(0.10, 0.12, 0.16))
+            .child(sub_block("post-a", 20))
+            .child(sub_block("post-b", 20))
+            .child(text("s0").key("dirty-sub").size(80.0, 12.0).font(font).color(Color::WHITE).live_text(&s.dirty_sub));
+        let tail = text("t0").key("tail").size(140.0, 14.0).font(font).color(Color::WHITE).live_text(&s.tail);
+        col().key("root").size(320.0, 460.0).fill(rgb(0.06, 0.07, 0.10))
+            .child(spinner).child(retained_body).child(post_panel).child(tail)
+    }
+
+    let mut rt = Runtime::new(
+        PostRetainedScene { tail: LiveText::new("t0"), dirty_sub: LiveText::new("s0") },
+        view, (320.0, 460.0), Env::new(true, 1.0),
+    );
+    rt.set_paint_keep_strict(true);
+    rt.set_paint_keep_copies(true);
+    rt.frame(0.0);
+    assert!(rt.core().has_active_retained_layers());
+    let ret_end = {
+        let b = rt.core().paint.present.as_deref().expect("present bridge");
+        b.shifts.entries[0].z_slot + b.shifts.entries[0].inserted
+    };
+
+    // 1. Mutate `dirty_sub` and grow `tail` (`suffix_len == 0`) while `early-spin` stops `prefix_len < 64`:
+    //    post-retained `[ret_end..suffix_start)` must certify the merged post-panel clean span.
+    let prev = rt.instances.clone();
+    rt.state.dirty_sub.set("s1");
+    rt.state.tail.set("t1-longer-hud-status");
+    rt.frame(1.0 / 60.0);
+    assert_ne!(rt.instances.len(), prev.len());
+    let p = rt.upload_prefix_proof().expect("post-retained clean span must emit UploadPrefixProof");
+    assert_ne!(p.base_stream_gen, 0);
+    assert!(p.prefix_len < super::super::MIN_UPLOAD_PREFIX_INSTANCES);
+    assert_eq!(p.suffix_len, 0);
+    assert!(
+        p.clean_spans().iter().any(|sp| sp.start as usize >= ret_end && sp.len() >= 40),
+        "expected post-retained clean span >= 40 starting >= ret_end ({ret_end}), got {:?}",
+        p.clean_spans()
+    );
+    for &sp in p.clean_spans() {
+        assert!(same(&rt.instances[sp.start as usize..sp.end as usize], &prev[sp.start as usize..sp.end as usize]));
+    }
+
+    // 2. `invalidate_idle()` preserves `upload_prefix` while CPU matches GPU `uploaded_stream_gen`,
+    //    and invalidates fail-closed once CPU diverges.
+    let (paint_id, submitted_len) = (rt.core().paint_count(), rt.instances.len());
+    rt.core_mut().note_upload_prefix_submitted(paint_id, Some(p), submitted_len);
+    let gen_before = rt.core().paint.fast.upload_prefix.active_stream_gen;
+    assert_ne!(gen_before, 0);
+    rt.core_mut().paint.fast.invalidate_idle();
+    assert_eq!(rt.core().paint.fast.upload_prefix.active_stream_gen, gen_before);
+    rt.state.tail.set("t2-unsubmitted");
+    rt.frame(1.0 / 60.0);
+    assert_ne!(
+        rt.core().paint.fast.upload_prefix.active_stream_gen,
+        rt.core().paint.fast.upload_prefix.uploaded_stream_gen
+    );
+    rt.core_mut().paint.fast.invalidate_idle();
+    assert_eq!(rt.core().paint.fast.upload_prefix.active_stream_gen, 0);
+}
+
+#[test]
+fn small_prefix_and_small_suffix_certify_alongside_interior_clean_spans() {
+    struct SplitScene { early: LiveText, mid_dirty: LiveText }
+    fn group(key: &str, count: usize) -> El {
+        let mut c = col().key(key).w_full();
+        for i in 0..count {
+            c = c.child(el().key(format!("{key}-{i}")).size(12.0, 2.0).fill(rgb(0.2 + (i % 3) as f32 * 0.1, 0.3, 0.5)));
+        }
+        c
+    }
+    fn view(s: &SplitScene, _: &mut Cx<SplitScene>) -> El {
+        let font = TextStyle::new(11.0, 400.0);
+        col().key("root").size(240.0, 420.0).fill(rgb(0.05, 0.06, 0.09))
+            .child(group("lead", 10))
+            .child(text("aa").key("early").size(40.0, 12.0).font(font).color(Color::WHITE).live_text(&s.early))
+            .child(group("mid-clean", 72))
+            .child(text("bb").key("mid-dirty").size(40.0, 12.0).font(font).color(Color::WHITE).live_text(&s.mid_dirty))
+            .child(group("tail-small", 12))
+    }
+
+    let mut rt = Runtime::new(
+        SplitScene { early: LiveText::new("aa"), mid_dirty: LiveText::new("bb") },
+        view, (240.0, 420.0), Env::new(true, 1.0),
+    );
+    rt.set_paint_keep_strict(true);
+    rt.set_paint_keep_copies(true);
+    rt.frame(0.0);
+    let prev = rt.instances.clone();
+    rt.state.early.set("cc");
+    rt.state.mid_dirty.set("dd");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.instances.len(), prev.len());
+
+    let p = rt.upload_prefix_proof().expect("small prefix + small suffix + interior span >= 64 must certify");
+    assert_ne!(p.base_stream_gen, 0);
+    assert!(p.prefix_len > 0 && p.prefix_len < super::super::MIN_UPLOAD_PREFIX_INSTANCES);
+    assert!(p.suffix_len >= 12 && p.suffix_len < super::super::MIN_UPLOAD_PREFIX_INSTANCES);
+    assert!(p.prefix_len + p.suffix_len < super::super::MIN_UPLOAD_PREFIX_INSTANCES);
+    assert!(p.span_count >= 1 && p.total_clean_instances() >= super::super::MIN_UPLOAD_PREFIX_INSTANCES);
+    assert!(same(&rt.instances[..p.prefix_len], &prev[..p.prefix_len]));
+    let suf = rt.instances.len() - p.suffix_len;
+    assert!(same(&rt.instances[suf..], &prev[suf..]));
+    for &sp in p.clean_spans() {
+        assert!(same(&rt.instances[sp.start as usize..sp.end as usize], &prev[sp.start as usize..sp.end as usize]));
+    }
+}

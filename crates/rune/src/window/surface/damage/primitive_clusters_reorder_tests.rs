@@ -253,3 +253,77 @@ fn scroll_validate_stream_allows_disjoint_edge_mask_and_blur_while_rejecting_ove
         "overlapping backdrop blur must fail closed to Plan::All"
     );
 }
+
+#[test]
+fn non_overlapping_glyph_clusters_30_to_50_pct_stay_partial_below_most() {
+    let size = (1600u32, 1000u32);
+    let clear = [0.0, 0.0, 0.0, 1.0];
+    let atlas = GlyphAtlas::default();
+    let total_area = (size.0 as f32) * (size.1 as f32);
+
+    // Build a ~42% viewport scrolled text panel (`x=40..1120, y=140..760` -> ~670k px^2 = 41.8%,
+    // above the old 27% cliff and below 60% MOST) plus a tiny chrome spinner in the far top-right
+    // (`x=1480..1540, y=20..44`) so their naive single-box union exceeds 60% MOST.
+    let build = |dy: f32, spin_tag: f32| -> Vec<Instance> {
+        let mut out = Vec::with_capacity(1400);
+        // Far top-right chrome spinner (small glyph cluster).
+        for k in 0..4 {
+            out.push(mk_glyph(1480.0 + k as f32 * 12.0, 24.0, spin_tag + k as f32));
+        }
+        // Static left/bottom/right margins stay untouched outside the two dirty clusters.
+        for row in 0..38usize {
+            let y = 144.0 + row as f32 * 16.0 + dy;
+            for col in 0..34usize {
+                let x = 44.0 + col as f32 * 31.5;
+                out.push(mk_glyph(x, y, 100.0 + (row * 34 + col) as f32 + dy));
+            }
+        }
+        out
+    };
+
+    let f0 = build(0.0, 1.0);
+    let f1 = build(4.0, 50.0);
+    let mut scratch = Scratch::default();
+    let Area::Rects(rects) = changed(&f0, &f1, size, &mut scratch) else {
+        panic!("30-50% glyph panel + disjoint chrome spinner must stay clustered partial damage");
+    };
+    assert_eq!(rects.len(), 2, "expected 2 disjoint rects (panel + spinner), got {rects:?}");
+    let covered: u64 = rects
+        .iter()
+        .map(|r| u64::from(r[2] - r[0]) * u64::from(r[3] - r[1]))
+        .sum();
+    let share = covered as f32 / total_area;
+    assert!(
+        (0.30..=0.55).contains(&share),
+        "expected clustered coverage in 30..=55% of window area, got {:.1}% ({rects:?})",
+        share * 100.0
+    );
+
+    let mut dmg = Damage::default();
+    let _ = dmg.plan_with(None, &f0, size, clear, 1, atlas, [0.0; 2], true, false);
+    assert!(
+        matches!(
+            dmg.plan_with(Some(&f0), &f1, size, clear, 1, atlas, [0.0; 2], true, false),
+            Plan::Part { .. }
+        ),
+        "Damage::plan_with must return Plan::Part for ~42% glyph panel + disjoint spinner"
+    );
+
+    // Exceeding MOST (> 60%) still escalates cleanly to Area::Many.
+    let build_over_most = |dy: f32| -> Vec<Instance> {
+        let mut out = Vec::with_capacity(2000);
+        for row in 0..48usize {
+            let y = 20.0 + row as f32 * 19.0 + dy;
+            for col in 0..38usize {
+                let x = 20.0 + col as f32 * 36.0;
+                out.push(mk_glyph(x, y, 500.0 + (row * 38 + col) as f32 + dy));
+            }
+        }
+        out
+    };
+    assert_eq!(
+        changed(&build_over_most(0.0), &build_over_most(4.0), size, &mut scratch),
+        Area::Many,
+        "glyph updates exceeding MOST (60%) must still escalate to Area::Many"
+    );
+}

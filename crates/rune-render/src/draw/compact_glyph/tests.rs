@@ -801,3 +801,81 @@ fn single_pass_style_hash_handles_64_style_block_wrap_and_rollback_identically()
     );
     assert_eq!(retained, 124 + 8);
 }
+
+#[test]
+fn in_place_scissor_kind_layer_compacts_glyphs_and_rolls_back_blend_children() {
+    let scissor_clip = [0.0, 40.0, 400.0, 600.0];
+    let inline_begin = |clip: [f32; 4]| {
+        Instance::begin_layer([clip[0], clip[1], clip[2] - clip[0], clip[3] - clip[1]], clip, LayerSpec::default())
+    };
+    let mut scene = Vec::new();
+    for i in 0..10 {
+        scene.push(gray_glyph(i as f32 * 8.0, 10.0, 0, [1.0; 4]));
+    }
+    // 1. In-place integer-scissor Kind::Layer (e.g. scrolled timeline viewport): MUST compact!
+    scene.push(inline_begin(scissor_clip)); // 10
+    for i in 0..14 {
+        scene.push(gray_glyph(i as f32 * 8.0, 60.0, 0, [0.9, 0.9, 0.95, 1.0]));
+    }
+    scene.push(rect_inst(0.0, 80.0, [0.2; 4])); // 25
+    // Nested in-place Kind::Layer inside outer scissor layer: MUST compact too!
+    scene.push(inline_begin([16.0, 100.0, 380.0, 560.0])); // 26
+    for i in 0..12 {
+        scene.push(gray_glyph(16.0 + i as f32 * 8.0, 120.0, 0, [0.7, 0.85, 1.0, 1.0]));
+    }
+    scene.push(layer_end()); // 39
+    scene.push(layer_end()); // 40
+    // Non-in-place layers (opacity < 1, blur > 0, fractional clip, NO_CLIP) MUST stay wide.
+    scene.push(Instance::begin_layer(
+        [0.0, 0.0, 200.0, 80.0],
+        scissor_clip,
+        LayerSpec { opacity: 0.75, ..LayerSpec::default() },
+    ));
+    for i in 0..10 {
+        scene.push(gray_glyph(i as f32 * 8.0, 200.0, 0, [1.0; 4]));
+    }
+    scene.push(layer_end());
+    scene.push(Instance::begin_layer(
+        [0.0, 0.0, 200.0, 80.0],
+        [0.5, 40.0, 400.0, 600.0],
+        LayerSpec::default(),
+    ));
+    for i in 0..10 {
+        scene.push(gray_glyph(i as f32 * 8.0, 240.0, 0, [1.0; 4]));
+    }
+    scene.push(layer_end());
+
+    let mut plan = CompactGlyphPlan::default();
+    plan.pack(&scene);
+    assert_eq!(plan.runs.len(), 3, "root + outer inline layer + nested inline layer must compact");
+    assert_eq!(plan.runs[0].wide_range(), 0..10);
+    assert_eq!(plan.runs[1].wide_range(), 11..25);
+    assert_eq!(plan.runs[2].wide_range(), 27..39);
+
+    // 2. Incremental `pack_from` inside the open outer in-place layer retains both root and outer
+    //    leading runs (`10 + 14 = 24` glyphs) and matches a fresh pack bit-for-bit.
+    let mut scrolled = scene.clone();
+    scrolled[28].rect[1] += 12.0;
+    let retained = assert_pack_from_matches_fresh(
+        &mut plan,
+        &scrolled,
+        28,
+        "incremental scroll edit inside nested in-place layer",
+    );
+    assert_eq!(retained, 24);
+
+    // 3. Direct child `Kind::Layer` with non-normal `BlendMode` forces its enclosing inline scope
+    //    offscreen (`scopes_blend`), rolling back parent runs identically on both fresh & `pack_from`.
+    let mut with_blend = scene.clone();
+    with_blend[26] = Instance::begin_layer([16.0, 100.0, 364.0, 460.0], [16.0, 100.0, 380.0, 560.0], LayerSpec::default())
+        .with_blend_mode(rune_core::BlendMode::Multiply);
+    let retained_blend = assert_pack_from_matches_fresh(
+        &mut plan,
+        &with_blend,
+        26,
+        "non-normal BlendMode child rolls back enclosing inherited inline layer",
+    );
+    assert_eq!(retained_blend, 0, "inherited inline layer rollback must repack from scratch");
+    assert_eq!(plan.runs.len(), 1, "only root run survives when enclosing inline layer isolates");
+    assert_eq!(plan.runs[0].wide_range(), 0..10);
+}
