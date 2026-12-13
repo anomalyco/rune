@@ -86,9 +86,14 @@ pub(super) fn resize(
     check_event_budget(out.len(), steps.saturating_add(1), max_events)?;
     let d = |k: &str| e[k].as_f64().unwrap_or(0.0) as f32;
     for s in 0..=steps {
-        let f = s as f32 / steps as f32;
-        let f = f * f * (3.0 - 2.0 * f);
-        out.push(Ev { t: t + dur * s as f64 / steps as f64, kind: Kind::Resize(d("dw") * f, d("dh") * f), pos: Pos::Rel(0.0, 0.0) });
+        let (dw, dh) = if s == 0 {
+            (0.0, 0.0)
+        } else {
+            let f = s as f32 / steps as f32;
+            let f = f * f * (3.0 - 2.0 * f);
+            (d("dw") * f, d("dh") * f)
+        };
+        out.push(Ev { t: t + dur * s as f64 / steps as f64, kind: Kind::Resize(dw, dh), pos: Pos::Rel(0.0, 0.0) });
     }
     Ok(())
 }
