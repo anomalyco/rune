@@ -248,6 +248,7 @@ fn code_editor_gutter_hit_test_respects_soft_wrap_continuations_first_line_and_c
     struct S {
         code: TextEdit,
         folds: Vec<FoldRange>,
+        interactive_folds: bool,
         toggles: Vec<usize>,
         presses: Vec<usize>,
         drags: Vec<GutterEvent>,
@@ -255,21 +256,22 @@ fn code_editor_gutter_hit_test_respects_soft_wrap_continuations_first_line_and_c
 
     fn view(s: &S, _: &mut Cx<S>) -> El {
         let k = Kit::neutral(true);
-        CodeEditor::new(&s.code)
+        let mut ed = CodeEditor::new(&s.code)
             .width(Some(220.0))
             .wrap(true)
             .rows(8)
             .first_line(100)
             .folds(&s.folds)
             .on_edit(|st: &mut S| &mut st.code)
-            .on_fold_toggle(|st: &mut S, line, _| {
+            .on_gutter_press(|st: &mut S, line, _| st.presses.push(line))
+            .on_gutter_drag(|st: &mut S, ev, _| st.drags.push(ev));
+        if s.interactive_folds {
+            ed = ed.on_fold_toggle(|st: &mut S, line, _| {
                 st.toggles.push(line);
                 toggle_fold(&mut st.folds, line);
-            })
-            .on_gutter_press(|st: &mut S, line, _| st.presses.push(line))
-            .on_gutter_drag(|st: &mut S, ev, _| st.drags.push(ev))
-            .build(&k)
-            .key("ed")
+            });
+        }
+        ed.build(&k).key("ed")
     }
 
     let line0 = "let very_long_wrapped_line = compute_value(alpha, beta, gamma, delta);";
@@ -287,6 +289,7 @@ fn code_editor_gutter_hit_test_respects_soft_wrap_continuations_first_line_and_c
         S {
             code: TextEdit::new(&src),
             folds: vec![FoldRange::collapsed(1, 3)],
+            interactive_folds: true,
             toggles: Vec::new(),
             presses: Vec::new(),
             drags: Vec::new(),
@@ -345,7 +348,27 @@ fn code_editor_gutter_hit_test_respects_soft_wrap_continuations_first_line_and_c
     assert_eq!(rt.state.presses, vec![1]);
     assert_eq!(rt.state.drags[0].line_number(), 101);
 
-    // 4. Clicking the visual row right below the collapsed fold hits source line 4 (line 104).
+    // 4. Dragging upward from collapsed header line 1 to line 0, then Shift+clicking line 4 below
+    //    the fold normalizes the hidden anchor line back to fold header 1 so the fold header stays included.
+    rt.pointer_down(p_fold_num.0, p_fold_num.1);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_move(p_row0.0, p_row0.1);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_up(p_row0.0, p_row0.1);
+    settle(&mut rt);
+    assert_eq!(rt.state.code.selected(), format!("{line0}\nfn folded() {{\n    step_one();\n}}\n"));
+    assert!(rt.state.code.anchor > rt.state.code.focus, "upward drag from fold header creates backward selection");
+
+    rt.physical_input(PhysicalInput::Modifiers(Mods { shift: true, ..Mods::default() }));
+    click_point(&mut rt, p_line4.0, p_line4.1);
+    rt.physical_input(PhysicalInput::Modifiers(Mods::default()));
+    assert_eq!(
+        rt.state.code.selected(),
+        "fn folded() {\n    step_one();\n}\nafter();\n",
+        "Shift+click below fold after upward drag must include collapsed fold header line 1"
+    );
+
+    // 5. Clicking the visual row right below the collapsed fold hits source line 4 (line 104).
     rt.state.presses.clear();
     rt.state.drags.clear();
     click_point(&mut rt, p_line4.0, p_line4.1);
@@ -353,12 +376,32 @@ fn code_editor_gutter_hit_test_respects_soft_wrap_continuations_first_line_and_c
     assert_eq!(rt.state.presses, vec![4]);
     assert_eq!(rt.state.drags[0].line_number(), 104);
 
-    // 5. Clicking the fold-1 disclosure triangle toggles the fold without firing gutter press/drag or changing selection.
+    // 6. When on_fold_toggle is None, clicking a visible fold marker must not fall through to gutter selection or callbacks.
+    rt.update(|s, _| {
+        s.interactive_folds = false;
+        s.presses.clear();
+        s.drags.clear();
+    });
+    settle(&mut rt);
+    let sel_before_non_interactive_fold = (rt.state.code.anchor, rt.state.code.focus);
+    let fx = fold1_rect[0] + fold1_rect[2] * 0.5;
+    let fy = fold1_rect[1] + fold1_rect[3] * 0.5;
+    click_point(&mut rt, fx, fy);
+    assert!(rt.state.presses.is_empty(), "non-interactive fold click must not fire on_gutter_press");
+    assert!(rt.state.drags.is_empty(), "non-interactive fold click must not fire on_gutter_drag");
+    assert_eq!(
+        (rt.state.code.anchor, rt.state.code.focus),
+        sel_before_non_interactive_fold,
+        "non-interactive fold click must not mutate selection"
+    );
+    assert!(rt.state.code.focused, "non-interactive fold click preserves editor focus");
+
+    // 7. With on_fold_toggle wired, clicking the fold-1 disclosure triangle toggles the fold without firing gutter press/drag or changing selection.
+    rt.update(|s, _| s.interactive_folds = true);
+    settle(&mut rt);
     let sel_before_fold = (rt.state.code.anchor, rt.state.code.focus);
     rt.state.presses.clear();
     rt.state.drags.clear();
-    let fx = fold1_rect[0] + fold1_rect[2] * 0.5;
-    let fy = fold1_rect[1] + fold1_rect[3] * 0.5;
     click_point(&mut rt, fx, fy);
     assert_eq!(rt.state.toggles, vec![1], "fold triangle must still receive primary click");
     assert!(rt.state.presses.is_empty(), "fold click must not trigger on_gutter_press");
@@ -435,9 +478,11 @@ fn code_view_and_standalone_gutter_drive_line_selection_via_on_gutter_drag_and_p
             )
     }
 
+    let mut initial_code = TextEdit::new(SRC);
+    initial_code.set_selection(0, 0);
     let mut rt = Runtime::new(
         S {
-            code: TextEdit::new(SRC),
+            code: initial_code,
             ed_presses: Vec::new(),
             ed_sel: LineSelection::default(),
             cv_presses: Vec::new(),

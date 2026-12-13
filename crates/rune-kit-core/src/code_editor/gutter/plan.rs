@@ -62,6 +62,19 @@ impl GutterPlan {
             .map_or(src_line, |idx| self.collapsed_fold_ends[idx].1)
     }
 
+    /// Normalizes `src_line` to its enclosing collapsed fold header `start_line` when `src_line`
+    /// lies inside a collapsed body (`start_line < src_line <= end_line`), otherwise returns
+    /// `src_line` unchanged.
+    pub(in crate::code_editor) fn collapsed_header_for(&self, src_line: usize) -> usize {
+        let idx = self.collapsed_fold_ends.partition_point(|&(start, _)| start < src_line);
+        if let Some(&(start, end)) = idx.checked_sub(1).and_then(|i| self.collapsed_fold_ends.get(i))
+            && src_line <= end
+        {
+            return start;
+        }
+        src_line
+    }
+
     /// Computes gutter text (when `format_numbers` is true), digit width, soft-wrap continuation
     /// lines, and active-line bounds starting from line `1` with word wrapping.
     #[cfg(test)]

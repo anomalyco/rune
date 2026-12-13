@@ -310,7 +310,7 @@ fn build_gutter_drag_handler(
                 {
                     let before = (edit.anchor, edit.focus);
                     before_selection = Some(before);
-                    select_anchor_line = if shift { selection_anchor_source_line(edit) } else { line };
+                    select_anchor_line = if shift { plan.collapsed_header_for(selection_anchor_source_line(edit)) } else { line };
                     edit.focused = true;
                     apply_gutter_line_selection(edit, &plan, select_anchor_line, line);
                     sel_changed = (edit.anchor, edit.focus) != before;
@@ -534,14 +534,14 @@ pub(super) fn build_gutter(
     }
 
     gutter = gutter.child(numbers);
+    let interactive = !disabled
+        && (on_gutter_press.is_some() || on_gutter_drag.is_some() || editor_select.is_some());
     let fold_markers = std::mem::take(&mut plan.fold_markers);
     if !fold_markers.is_empty() {
-        for btn in build_fold_controls(k, &fold_markers, style, pad_y, on_fold_toggle, fold_labels, disabled) {
+        for btn in build_fold_controls(k, &fold_markers, style, pad_y, on_fold_toggle, fold_labels, interactive, disabled) {
             gutter = gutter.child(btn);
         }
     }
-    let interactive = !disabled
-        && (on_gutter_press.is_some() || on_gutter_drag.is_some() || editor_select.is_some());
     if interactive {
         let slot = gutter_caches_slot();
         gutter = gutter
