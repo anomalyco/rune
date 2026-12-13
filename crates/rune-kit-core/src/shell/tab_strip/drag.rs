@@ -22,7 +22,6 @@ pub(super) use drop_onto::{
     DROP_TARGET_FILL_ALPHA, cross_axis_contains, resolve_incoming_band_index, resolve_incoming_drop_onto,
     step_incoming_dwell, validate_drop_onto,
 };
-pub(super) use motion::FollowStep;
 
 use self::drop_onto::{DropOntoDwell, IncomingDwell, resolve_in_strip_drop_onto, step_in_strip_dwell};
 use self::incoming::Incoming;
