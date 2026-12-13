@@ -557,11 +557,15 @@ impl<T: 'static> OverlaySpec<T> {
         /// `Mailbox` so Vulkan drivers keep the minimum swapchain image count. Ignored on mobile
         /// and the web.
         ///
-        /// With two drawables a frame that runs late waits instead of overlapping the next; at
-        /// 120 Hz that can show as a dropped frame during fast animation, whereas for a rarely
-        /// animating overlay it is the right trade. Applied when the surface is created rather than
-        /// changed live (changing `CAMetalLayer.maximumDrawableCount` while visible forces a
-        /// synchronous reconfigure and can reallocate drawables or drop a frame).
+        /// On Apple `CAMetalLayer` (macOS and iOS), `.frame_latency(1)` configures double-buffering
+        /// (`maximumDrawableCount = 2`), where Core Animation holds the front drawable across
+        /// display scanout past the next vsync boundary—halving continuous animation and scrolling
+        /// presentation rate (60 Hz on 120 Hz ProMotion displays, 30 Hz on 60 Hz displays). Keep
+        /// `.frame_latency(2)` (the default, 3 drawables) for smooth continuous animation or
+        /// scrolling, and reserve `.frame_latency(1)` for static or rarely-animating overlays.
+        /// Applied when the surface is created rather than changed live (changing
+        /// `CAMetalLayer.maximumDrawableCount` while visible forces a synchronous reconfigure and
+        /// can reallocate drawables or drop a frame).
         ///
         /// ```no_run
         /// use rune::{OverlayOptions, OverlaySpec, el};
