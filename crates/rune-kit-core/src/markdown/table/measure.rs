@@ -7,7 +7,7 @@ const WIDTHS_BYTES: usize = 512 << 10;
 const ROW_WIDTHS_BYTES: usize = 256 << 10;
 /// Settled/non-streaming tables taller than this sample column widths on initial mount instead of
 /// shaping every body row upfront.
-const SAMPLE_ROW_THRESHOLD: usize = 32;
+pub(super) const SAMPLE_ROW_THRESHOLD: usize = 32;
 /// Leading body rows always measured when sampling a large table.
 const SAMPLE_HEAD_ROWS: usize = 24;
 /// Widest byte-length body rows retained per column beyond [`SAMPLE_HEAD_ROWS`].
@@ -473,6 +473,7 @@ impl Renderer<'_> {
         cols
     }
 }
+#[derive(Clone)]
 pub(super) struct Geometry {
     pub(super) cols: Rc<Columns>,
     pub(super) total: f32,

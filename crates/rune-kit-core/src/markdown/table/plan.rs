@@ -63,7 +63,7 @@ impl Markdown {
         } else {
             rendered_keys(doc.0.len(), &keys).swap_remove(block_index)
         };
-        let r = self.renderer(src, style, doc.1.clone(), doc.2.clone());
+        let r = self.renderer(style, doc.1.clone(), doc.2.clone());
         let geom = r.table_geometry(data, true);
         // As in render/blocks/stack.rs, a neutral block inherits the last
         // strong block, then the tentative direction or the document root.
@@ -104,7 +104,7 @@ impl Plan {
     }
 
     fn renderer(&self) -> Renderer<'_> {
-        let r = self.cfg.renderer(self.cfg.src.as_str(), &self.style, self.doc.1.clone(), self.doc.2.clone());
+        let r = self.cfg.renderer(&self.style, self.doc.1.clone(), self.doc.2.clone());
         r.current_top_block.set(self.index);
         r.current_block_key.replace(self.key.clone());
         r
@@ -338,8 +338,6 @@ impl TablePlan {
         let Some(cells) = rows.rows.get(row_idx) else { return 0.0 };
         let s = &p.style;
         let g = &p.geom;
-        let font = s.table_font.unwrap_or(s.body);
-        let [x, y] = s.table_pad;
         let available = (pts(width) - 2.0 * g.inset).max(0.0);
         let solved;
         let widths = if s.text_width == Some(width) {
@@ -351,41 +349,22 @@ impl TablePlan {
             solved = auto_layout(&g.cols.natural, floor, available, s.table_full_width, s.table_shrink);
             &solved
         };
-        let mut lines = 1.0f32;
-        for (j, (cell, &w)) in cells.iter().zip(widths).enumerate() {
-            let pad = if j == 0 && s.table_flush_left { x } else { 2.0 * x };
-            let inner = (w - pad).max(1.0);
-            // Estimate advances only where the column actually shrank. Respect
-            // explicit breaks even in an otherwise single-line column.
-            let count = cell
-                .text
-                .split('\n')
-                .map(|line| {
-                    if w >= g.cols.natural[j]
-                        || (!p.cfg.wrap_anywhere && line.is_ascii() && !line.contains(char::is_whitespace))
-                    {
-                        return 1.0;
-                    }
-                    (line.chars().count() as f32 * font.size * 0.52 / inner).ceil().max(1.0)
-                })
-                .sum::<f32>();
-            lines = lines.max(count);
-        }
         let last = row_idx + 1 == rows.rows.len();
-        let rule = if s.table_body.is_none() {
-            0.5
-        } else if last {
-            0.0
-        } else {
-            1.0
-        };
-        let bottom = if last && s.table_body.is_none() && g.ring.is_none() {
+        let outer_bottom = if last && s.table_body.is_none() && g.ring.is_none() {
             0.5
         } else if last {
             g.inset
         } else {
             0.0
         };
-        lines * font.line_px() + 2.0 * y + rule + bottom
+        window::estimate_table_row_height(
+            cells,
+            widths,
+            &g.cols.natural,
+            s,
+            p.cfg.wrap_anywhere,
+            last,
+            outer_bottom,
+        )
     }
 }
