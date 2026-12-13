@@ -296,8 +296,8 @@ impl RuntimeCore {
             let hidden_snap = nodes[i].hidden() || old.is_some_and(|o| self.tree.nodes[o].hidden());
             let instant_child_enter = nodes[i].parent().is_some_and(|p| nodes[p].instant_changes()) && nodes[i].instant_changes();
             let enters_at_once = cut_for_enter || hidden_snap || instant_child_enter;
-            let reflow = nodes[i].vis.reflow_motion && !tx.commit.lands() && !first
-                && !concealing && !hidden_snap && !self.reduced_motion && !nodes[i].instant_changes();
+            let can_reflow = !tx.commit.lands() && !first && !concealing && !hidden_snap && !self.reduced_motion && !nodes[i].instant_changes();
+            let reflow = nodes[i].vis.reflow_motion && can_reflow;
             let turn = nodes[i].vis.reflow_turn.as_deref().filter(|axes| {
                 reflow && old.and_then(|o| self.tree.nodes[o].vis.reflow_turn.as_deref()).is_some_and(|prev| prev != *axes)
             }).copied();
@@ -380,6 +380,7 @@ impl RuntimeCore {
                 self.motion.land_flight(&mut self.scene, id, tracing);
                 landed = true;
             }
+            let mut land_reflow = !can_reflow || !was_present || was_exiting;
             if was_present {
                 // As in SwiftUI, a node leaves with the transition of its last render.
                 if !was_exiting {
@@ -407,7 +408,10 @@ impl RuntimeCore {
                     && !tx.commit.lands()
                     && !first
                     && !self.reduced_motion;
-                let layout_anim = if out_of_sight || hidden_snap || held.get(i).copied().unwrap_or(false) || unkeyed_snap.get(i).copied().unwrap_or(false) || (!unfroze_ids.is_empty() && unfroze_ids.contains(&id)) {
+                let snap_frame = out_of_sight || hidden_snap || held.get(i).copied().unwrap_or(false)
+                    || unkeyed_snap.get(i).copied().unwrap_or(false) || (!unfroze_ids.is_empty() && unfroze_ids.contains(&id));
+                land_reflow |= snap_frame;
+                let layout_anim = if snap_frame {
                     LayoutAnim::INSTANT
                 } else if reflow && !tx.relayout && !follows_window {
                     let anim = frame_motion.unwrap_or(anim_l);
@@ -539,11 +543,15 @@ impl RuntimeCore {
                         parent_dh[i] = scene_rect.h - prev.h;
                     }
                     if tracing && !first && (out_of_sight || nodes[i].instant_changes()) { self.note_landed_frame(id, scene_rect, frame_anim); }
-                    if (nodes[i].instant_changes() || self.reduced_motion) && self.scene.store().is_reflowing(id, prop::FRAME) {
+                    // A growth row lays out new changes instantly. That isn't a request to
+                    // stop an earlier reflow still heading to the same edges.
+                    let reflowing = self.scene.store().is_reflowing(id, prop::FRAME);
+                    let changed = was.is_none_or(|r| r.edges() != scene_rect.edges());
+                    if reflowing && land_reflow {
                         self.scene.land_frame(id, scene_rect);
-                    } else {
+                    } else if !reflowing || changed {
                         self.scene.set_frame(id, scene_rect, frame_anim);
-                        if reflow && was != Some(scene_rect) { self.scene.store_mut().mark_reflow(id, prop::FRAME); }
+                        if reflow && changed { self.scene.store_mut().mark_reflow(id, prop::FRAME); }
                     }
                     if reflow && nodes[i].text().is_some_and(|t| t.wrap)
                         && self.scene.store().is_animating(id, prop::FRAME)
@@ -578,7 +586,8 @@ impl RuntimeCore {
             let rest_base_quiet = (lands && !riding) || hidden_snap || !was_present || was_exiting;
             let transform_quiet = rest_base_quiet && (!reflow || !was_present || was_exiting);
             if nodes[i].vis.cold.get().is_some_and(|c| c.shape_builder.is_some()) {
-                self.retarget_shape(&nodes[i], old, transform_quiet, keep_flight && !nodes[i].instant_changes());
+                let snap = land_reflow && (reflow || self.scene.store().is_reflowing(id, P_SHAPE_MIX));
+                self.retarget_shape(&nodes[i], old, transform_quiet || snap, keep_flight && !land_reflow);
             }
             let rest_quiet = rest_base_quiet || self.reduced_motion;
             let shift = nodes[i].vis.offset;

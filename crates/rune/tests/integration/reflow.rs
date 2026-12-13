@@ -26,6 +26,10 @@ fn view(s: &Card, _: &mut Cx<Card>) -> El {
 }
 
 fn turning() -> Runtime<Card> {
+    turning_with(view)
+}
+
+fn turning_with(view: fn(&Card, &mut Cx<Card>) -> El) -> Runtime<Card> {
     let card = Card { streaming: true, width: 640.0, goal: 20.0, instant: false };
     let mut rt = Runtime::new(card, view, (480.0, 150.0), Env::new(true, 1.0));
     rt.set_system_reduced_motion(false);
@@ -112,4 +116,46 @@ fn a_quiet_change_of_goal_or_explicit_landing_stops_the_port() {
             assert!(!moving, "{mode}");
         }
     }
+}
+
+#[test]
+fn unrelated_commits_in_a_growth_row_keep_the_turn_after_close() {
+    let mut reference = turning();
+    let mut row = turning_with(|s, cx| view(s, cx).growth(rune::GrowthSpec::default()));
+    row.update(|s, tx| { s.streaming = false; tx.instant(); });
+    for k in 0..180 {
+        if k > 0 { row.update(|_, _| {}); }
+        let moving = reference.frame(DT);
+        let more = row.frame(DT);
+        assert_eq!(row.scroll_offset_f64("strip"), reference.scroll_offset_f64("strip"), "frame {k}");
+        assert_eq!(row.scroll_max_f64("strip"), reference.scroll_max_f64("strip"), "frame {k}");
+        assert_eq!(port(&row), port(&reference), "frame {k}");
+        if !moving {
+            assert!(!more && !row.frame(DT));
+            return;
+        }
+    }
+    panic!("turn never landed");
+}
+
+#[test]
+fn hiding_a_turn_lands_the_frame_and_port_together() {
+    let mut rt = turning_with(|s, cx| view(s, cx).hidden(!s.streaming));
+    rt.update(|s, tx| { s.streaming = false; tx.instant(); });
+    assert!(!rt.frame(DT), "hidden turn kept waking");
+    rt.update(|s, tx| { s.streaming = true; tx.instant(); });
+    assert!(!rt.frame(DT));
+    assert_eq!(rt.scroll_offset_f64("strip").unwrap().0, 0.0);
+    assert_eq!(port(&rt), 120.0);
+}
+
+#[test]
+fn a_turn_out_of_sight_before_and_after_the_commit_lands() {
+    let mut rt = turning_with(|s, cx| view(s, cx).reflow_motion(Spring::SMOOTH)
+        .opacity(if s.streaming { 1.0 } else { 0.0 }));
+    rt.update(|s, tx| { s.streaming = false; tx.instant(); });
+    rt.frame(DT);
+    rt.update(|_, tx| tx.instant());
+    assert!(!rt.frame(DT), "unseen turn kept waking");
+    assert_eq!(rt.scroll_max_f64("strip").unwrap().0, 0.0);
 }
