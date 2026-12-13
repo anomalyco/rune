@@ -27,6 +27,9 @@ pub(in crate::runtime) struct TreeScanSummary {
     pub(super) virtual_list: Vec<usize>,
     /// Indices where `scale_track()` is true after `apply`'s main diff loop.
     pub(super) scale_track: Vec<usize>,
+    /// Indices that can still animate during an `instant` commit (`enter_in_instant`,
+    /// `vis.reflow_motion`, or horizontal animated streaming rows), gating `unseen_before_and_after`.
+    pub(super) instant_animated: Vec<usize>,
     /// Sparse node flags, `InputIndices`, `versioned_shape_nodes`, `fade_stops`, and `return_to`
     /// for `0..present_len`, carried across `memo_reused` spans.
     pub(in crate::runtime) flags: super::super::prune::FlagSummary,
@@ -47,6 +50,7 @@ impl TreeScanSummary {
         self.reveal_text.clear();
         self.virtual_list.clear();
         self.scale_track.clear();
+        self.instant_animated.clear();
         self.flags.clear();
         self.node_lists.clear();
     }
@@ -131,6 +135,7 @@ impl TreeScanSummary {
             &mut self.reveal_text,
             &mut self.virtual_list,
             &mut self.scale_track,
+            &mut self.instant_animated,
         ] {
             shrink_vec(v, 16);
         }
@@ -151,6 +156,7 @@ impl TreeScanSummary {
             &mut self.reveal_text,
             &mut self.virtual_list,
             &mut self.scale_track,
+            &mut self.instant_animated,
         ] {
             shrink_clear(v, 16);
         }
@@ -169,6 +175,7 @@ impl TreeScanSummary {
             &self.reveal_text,
             &self.virtual_list,
             &self.scale_track,
+            &self.instant_animated,
         ]
         .into_iter()
         .map(|v| v.capacity() * size_of::<usize>())
@@ -179,6 +186,7 @@ impl TreeScanSummary {
 
     #[inline]
     fn record_node(&mut self, i: usize, n: &Node) {
+        let mut instant_anim = n.in_row() == RowLayout::Horizontal && n.animated_changes();
         if let Some(c) = n.cold.get() {
             if c.scroll.is_some() {
                 self.scroll.push(i);
@@ -189,14 +197,25 @@ impl TreeScanSummary {
             if c.time_scale != 1.0 {
                 self.time_scale.push(i);
             }
-            if let Some(r) = c.rare.get()
-                && (r.matched.is_some() || r.looping.is_some())
-            {
-                self.matched_or_loop.push(i);
+            if let Some(r) = c.rare.get() {
+                if r.matched.is_some() || r.looping.is_some() {
+                    self.matched_or_loop.push(i);
+                }
+                if r.enter_in_instant {
+                    instant_anim = true;
+                }
             }
         }
-        if n.vis.cold.get().is_some_and(|c| c.hold_landing) {
-            self.hold_landing.push(i);
+        if let Some(vr) = n.vis.cold.get().and_then(|vc| vc.rare.get()) {
+            if vr.hold_landing {
+                self.hold_landing.push(i);
+            }
+            if vr.reflow_motion {
+                instant_anim = true;
+            }
+        }
+        if instant_anim {
+            self.instant_animated.push(i);
         }
         if is_revealed_node(n) {
             self.revealed.push(i);
@@ -324,6 +343,7 @@ pub(super) fn scan_new_tree(
         carry_range(&prev.revealed, span.old_start, old_end, r, &mut next.revealed);
         carry_range(&prev.matched_or_loop, span.old_start, old_end, r, &mut next.matched_or_loop);
         carry_range(&prev.reveal_text, span.old_start, old_end, r, &mut next.reveal_text);
+        carry_range(&prev.instant_animated, span.old_start, old_end, r, &mut next.instant_animated);
         let span_has_virtual_list = carry_range(&prev.virtual_list, span.old_start, old_end, r, &mut next.virtual_list);
         let root_non_preorder = nodes[r].parent().is_some_and(|p| p >= r);
         next.flags.carry_range(&prev.flags, span.old_start, old_end, r, root_non_preorder);

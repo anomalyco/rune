@@ -314,3 +314,109 @@ fn exit_delay_preserves_sizes_cold_alloc_memo_hold_layout_and_exit_slots() {
     assert!((b_rect[3] - 44.0).abs() < 0.01, "b keeps full 44 pt height while waiting: {b_rect:?}");
     assert_eq!(b_op, 1.0);
 }
+
+#[test]
+fn immediate_cut_root_unmount_leaves_zero_zombie_nodes_and_cleans_hover_and_shadows() {
+    use crate::{col, el, text};
+
+    struct TabState {
+        tab: u8,
+        hovers: Vec<bool>,
+    }
+
+    fn tab_view(s: &TabState, _: &mut Cx<TabState>) -> El {
+        let body = if s.tab == 0 {
+            let mut panel = col().key("tab-0").w_full().child(
+                el().key("hover-btn")
+                    .size(120.0, 32.0)
+                    .fill(Color::WHITE)
+                    .on_hover_change(|st: &mut TabState, inside: bool, _| {
+                        st.hovers.push(inside);
+                    }),
+            );
+            for i in 0..12 {
+                panel = panel.child(text(format!("tab0-row-{i}")).key(format!("t0-{i}")));
+            }
+            panel
+        } else {
+            let mut panel = col().key("tab-1").w_full();
+            for i in 0..4 {
+                panel = panel.child(text(format!("tab1-row-{i}")).key(format!("t1-{i}")));
+            }
+            panel
+        };
+        col().w_full().h_full().child(body)
+    }
+
+    let mut rt = Runtime::new(
+        TabState { tab: 0, hovers: Vec::new() },
+        tab_view,
+        (300.0, 300.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+
+    let tab0_id = rt
+        .tree
+        .nodes
+        .iter()
+        .find(|n| n.key.as_deref() == Some("tab-0"))
+        .expect("tab-0 mounted")
+        .id;
+
+    let (hx, hy) = rt.find("hover-btn").expect("hover-btn laid out");
+    rt.pointer_move(hx, hy);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.hovers, vec![true], "hover-btn entered");
+
+    // Seed a retreating shadow on the cut root right before the cut commit so the hover frame
+    // cannot retire it early, and assert the precondition before committing the cut.
+    rt.motion.retreating_shadows.insert(
+        tab0_id,
+        vec![crate::runtime::motion::tracks::RetreatingShadow {
+            slot: 0,
+            alpha_cast: false,
+            shadow: crate::el::Shadow {
+                x: 0.0,
+                y: 2.0,
+                blur: 4.0,
+                spread: 0.0,
+                color: Color::BLACK,
+                inset: false,
+            },
+        }],
+    );
+    assert!(
+        !rt.motion.retreating_shadows.is_empty(),
+        "retreating shadow precondition must hold right before cut commit",
+    );
+
+    // Instant tab swap unmounts the entire tab-0 subtree immediately.
+    rt.state.tab = 1;
+    let mut tx = rt.transaction();
+    tx.instant();
+    rt.commit(&tx);
+
+    assert_eq!(
+        rt.tree.nodes.len(),
+        rt.commit.memo.present_len,
+        "immediate cut-root unmount must push zero zombie nodes onto nodes[present_len..]",
+    );
+    assert!(!rt.tree.node_index.contains_key(&tab0_id), "cut root must not remain in node_index");
+    assert!(!rt.scene.contains(tab0_id), "cut root must not remain in scene");
+    assert!(
+        rt.paint.layer_paint_order().is_empty(),
+        "empty exiting tail must not trigger layer_paint_order rebuild",
+    );
+    assert!(
+        rt.motion.retreating_shadows.is_empty(),
+        "cut root retreating shadow must be removed on immediate unmount",
+    );
+    assert!(rt.commit.apply_scratch.pruned.is_empty(), "pruned scratch cleared after apply");
+
+    // Next frame delivers the queued hover leave and keeps nodes.len() == present_len.
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.hovers, vec![true, false], "hovered descendant under cut root must hear leave");
+    assert_eq!(rt.tree.nodes.len(), rt.commit.memo.present_len);
+}

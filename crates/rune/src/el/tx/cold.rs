@@ -202,6 +202,8 @@ tx_cold_fields! {
             /// `Tx::haptic`, in order.
             haptics: Vec<crate::Haptic>,
             open_paths: Vec<crate::open_path::PathRequest>,
+            /// `Tx::look_up`, in call order.
+            look_ups: Vec<crate::look_up::PendingLookUp>,
             /// `AppHandle::register_url_scheme`: schemes to claim with the system.
             url_schemes: Vec<crate::open_url::scheme::Claim>,
             drop_finishes: Vec<(crate::FileDragId, Option<crate::DragOperation>)>,

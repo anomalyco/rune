@@ -1,0 +1,1 @@
+- SVG icons now render CSS `color(srgb …)` fills and gradient stops, and show embedded PNG, JPEG, GIF and WebP images with the default `svg-raster` feature. Use `svg` alone for vector-only builds.

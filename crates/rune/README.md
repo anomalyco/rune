@@ -180,6 +180,17 @@ layout width unless `.border_layout()` is set.
   clamps both axes so long menus scroll). `.sticky_top`, `.sticky_bottom`, and `.sticky_left` pin
   headers during paint and hit testing without re-running layout.
 
+#### Layout differences from CSS
+
+- **Items do not shrink by default (`flex-shrink: 0`):** unlike browser Flexbox (`flex-shrink: 1`),
+  children overflow a narrow row or column unless you opt in with `.shrink()`, `.grow(..)`, or a
+  truncation helper (`.truncate()`, `.truncate_middle()`, `.truncate_head()`, `.truncate_fade()`).
+- **Content-hugging items need an explicit cap:** a `.self_start()` or `.w_fit()` chip inside a
+  column does not clamp to its parent automatically; add `.max_w_full()` (CSS `max-width: 100%`)
+  or `.max_h_full()` (CSS `max-height: 100%`) to keep it within the parent bounds.
+- **Text stays single-line until `.wrap()` is set**, and **borders consume `0 pt`** of layout
+  space unless `.border_layout()` is set.
+
 ### Motion, rendering, and materials
 
 - **Analytic springs:** `Spring::new(duration, bounce)` tracks retarget keeping exact position and

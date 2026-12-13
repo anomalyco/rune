@@ -20,6 +20,21 @@ impl<V> Fired<V> {
         self.last.is_empty()
     }
 
+    #[inline]
+    pub(in crate::runtime) fn get(&self, id: &NodeId) -> Option<&V> {
+        self.last.get(id)
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn insert_in_place(&mut self, id: NodeId, value: V) {
+        self.last.insert(id, value);
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn remove_in_place(&mut self, id: &NodeId) {
+        self.last.remove(id);
+    }
+
     /// The map the last frame filled, and an empty map to fill now.
     #[inline]
     pub(in crate::runtime) fn take(&mut self) -> (HashMap<NodeId, V>, HashMap<NodeId, V>) {
@@ -85,6 +100,42 @@ impl CommitState {
     }
 
     #[inline]
+    pub(in crate::runtime) fn layout_fired_get(
+        &self,
+        screen: bool,
+        id: NodeId,
+    ) -> Option<([f32; 4], u32)> {
+        if screen {
+            self.screen_fired.get(&id).copied()
+        } else {
+            self.layout_fired.get(&id).copied()
+        }
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn layout_fired_insert(
+        &mut self,
+        screen: bool,
+        id: NodeId,
+        value: ([f32; 4], u32),
+    ) {
+        if screen {
+            self.screen_fired.insert_in_place(id, value);
+        } else {
+            self.layout_fired.insert_in_place(id, value);
+        }
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn layout_fired_remove(&mut self, screen: bool, id: NodeId) {
+        if screen {
+            self.screen_fired.remove_in_place(&id);
+        } else {
+            self.layout_fired.remove_in_place(&id);
+        }
+    }
+
+    #[inline]
     pub(in crate::runtime) fn drawn_fired_empty(&self) -> bool {
         self.drawn_fired.is_empty()
     }
@@ -102,6 +153,25 @@ impl CommitState {
     }
 
     #[inline]
+    pub(in crate::runtime) fn drawn_fired_get(&self, id: NodeId) -> Option<([f32; 4], [f32; 4], u32)> {
+        self.drawn_fired.get(&id).copied()
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn drawn_fired_insert(
+        &mut self,
+        id: NodeId,
+        value: ([f32; 4], [f32; 4], u32),
+    ) {
+        self.drawn_fired.insert_in_place(id, value);
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn drawn_fired_remove(&mut self, id: NodeId) {
+        self.drawn_fired.remove_in_place(&id);
+    }
+
+    #[inline]
     pub(in crate::runtime) fn visible_fired_empty(&self) -> bool {
         self.visible_fired.is_empty()
     }
@@ -116,6 +186,25 @@ impl CommitState {
     #[inline]
     pub(in crate::runtime) fn set_visible_fired(&mut self, seen: VisibleMap, last: VisibleMap) {
         self.visible_fired.set(seen, last)
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn visible_fired_get(&self, id: NodeId) -> Option<visible::VisibleState> {
+        self.visible_fired.get(&id).copied()
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn visible_fired_insert(
+        &mut self,
+        id: NodeId,
+        value: visible::VisibleState,
+    ) {
+        self.visible_fired.insert_in_place(id, value);
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn visible_fired_remove(&mut self, id: NodeId) {
+        self.visible_fired.remove_in_place(&id);
     }
 
     #[inline]

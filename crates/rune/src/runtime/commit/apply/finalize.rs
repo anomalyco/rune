@@ -63,7 +63,7 @@ impl RuntimeCore {
             tracing,
             prev_summary_valid,
             any_gone,
-            drew_nothing,
+            mut drew_nothing,
             mut exit_parents,
             time_scaled,
             mut time_scales,
@@ -158,16 +158,23 @@ impl RuntimeCore {
                 &drew_nothing,
                 &exit_parents,
                 &mut scratch,
+                &mut self.motion.retreating_shadows,
+                &self.pointer.hover_within,
+                &self.pointer.hover_delays,
+                self.pointer.link_hover.as_deref().map(|h| h.node_id),
                 &mut pruned,
                 tracing.then_some(&mut self.motion.landed),
             );
-            for old in &pruned {
-                self.hover_pruned(old);
-                self.motion.retreating_shadows.remove(&old.id);
+            if !pruned.is_empty() {
+                for old in &pruned {
+                    self.hover_pruned(old);
+                }
+                pruned.clear();
             }
-            pruned.clear();
             scratch.pruned = pruned;
         }
+        drew_nothing.clear();
+        scratch.drew_nothing = drew_nothing;
         self.tree.spare_nodes = old_nodes;
 
         if time_scaled {

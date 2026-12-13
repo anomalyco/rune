@@ -423,4 +423,22 @@ impl<'a> SemanticView<'a> {
             || self.core.frame.live_size_springs
             || self.core.host.window_motion_moving()
     }
+
+    /// Whether non-streaming motion is active (scroll, pointer/app drag, layout springs,
+    /// window move, or any animation source other than pure `GROWTH | REVEAL` streaming).
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[inline(always)]
+    pub(crate) fn non_streaming_motion_active(self) -> bool {
+        const STREAMING: u16 =
+            crate::runtime::AnimSource::GROWTH | crate::runtime::AnimSource::REVEAL;
+        self.core.a11y_scroll_active()
+            || self.core.pointer_captured()
+            || self.core.is_app_dragging()
+            || self.core.has_active_drag_out()
+            || self.core.frame.live_size_springs
+            || self.core.host.window_motion_moving()
+            || (self.core.animating
+                && (self.core.motion.anim_sources() == 0
+                    || (self.core.motion.anim_sources() & !STREAMING) != 0))
+    }
 }

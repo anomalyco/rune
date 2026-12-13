@@ -69,6 +69,7 @@ fn sample_scene() -> Scene {
         scale: 0.75,
         pieces: vec![
             Piece {
+                far: None,
                 key: "n:A".to_owned(),
                 kind: Some(Kind::Node),
                 at: [4.0, 8.0],
@@ -77,6 +78,7 @@ fn sample_scene() -> Scene {
                 analytic: false,
             },
             Piece {
+                far: None,
                 key: "n:B".to_owned(),
                 kind: Some(Kind::Frame),
                 at: [60.0, 8.0],

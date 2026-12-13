@@ -20,12 +20,24 @@ pub(in crate::runtime) struct UnseenScratch {
     alpha: Vec<f32>,
     /// The answer's buffer, given back once the commit is done with it.
     pub(in crate::runtime) unseen: Vec<bool>,
+    /// Number of full clip-sweep passes executed by `unseen_before_and_after`.
+    #[cfg(test)]
+    pub(in crate::runtime) sweep_runs: u64,
 }
 
 impl UnseenScratch {
     pub(in crate::runtime) fn rest(&mut self) {
         use crate::runtime::rest::shrink_clear;
-        let Self { seen, olds, inner, after, alpha, unseen } = self;
+        let Self {
+            seen,
+            olds,
+            inner,
+            after,
+            alpha,
+            unseen,
+            #[cfg(test)]
+            sweep_runs: _,
+        } = self;
         shrink_clear(seen, 64);
         shrink_clear(olds, 64);
         shrink_clear(inner, 64);
@@ -63,7 +75,7 @@ impl RuntimeCore {
     }
 
     /// [`Self::drew_nothing`], into `nothing`'s buffer.
-    fn drew_nothing_into(&self, nothing: &mut Vec<bool>) {
+    pub(in crate::runtime) fn drew_nothing_into(&self, nothing: &mut Vec<bool>) {
         nothing.clear();
         if !self.tree.built || self.paint.seen().len() != self.tree.nodes.len() || self.paint.inh_scratch.len() != self.tree.nodes.len() {
             return;
@@ -239,11 +251,27 @@ impl RuntimeCore {
         &self,
         nodes: &[Node],
         skip: &[memo_reuse::CleanApplySpan],
+        needed: bool,
         scratch: &mut UnseenScratch,
         last: &mut paint_tracks::Finder,
     ) -> Vec<bool> {
-        let UnseenScratch { seen, olds, inner, after, alpha, unseen } = scratch;
+        let UnseenScratch {
+            seen,
+            olds,
+            inner,
+            after,
+            alpha,
+            unseen,
+            #[cfg(test)]
+            sweep_runs,
+        } = scratch;
         unseen.clear();
+        if !needed
+            || nodes.is_empty()
+            || (skip.len() == 1 && skip[0].new_start == 0 && skip[0].len == nodes.len())
+        {
+            return std::mem::take(unseen);
+        }
         self.drew_nothing_into(seen);
         for s in seen.iter_mut() { *s = !*s; }
         // New nodes may mount out of sight however much drew.
@@ -255,6 +283,8 @@ impl RuntimeCore {
             !s && self.tree.node_index.get(&old.id).is_some_and(|&ni| !memo_reuse::is_in_clean_spans(skip, ni))
         });
         if !any_active_unseen && !mounts { return std::mem::take(unseen); }
+        #[cfg(test)]
+        { *sweep_runs += 1; }
         // Each new node's place in the last build, found walking both trees in step.
         last.rewind();
         olds.clear();

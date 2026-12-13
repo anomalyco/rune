@@ -31,10 +31,12 @@ use crate::{PointerPress, Tx};
 mod field;
 mod menu;
 mod request;
+mod selection;
 mod style;
 pub use field::{FieldMenuContext, FieldMenuRequest};
 pub use menu::{PopupEntry, PopupItem, PopupMenu};
 pub use request::PopupMenuRequest;
+pub use selection::SelectionMenuContext;
 pub use style::PopupMenuStyle;
 
 #[cfg(target_os = "macos")]

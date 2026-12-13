@@ -170,11 +170,18 @@ impl Scene {
         let nodes: std::collections::HashMap<_, _> = self.pieces.iter()
             .filter(|p| streaming && p.kind == Some(Kind::Node))
             .map(|p| (p.key.as_str(), p)).collect();
+        let tags: std::collections::HashMap<_, _> = self.label_keys.iter().zip(&self.labels)
+            .filter(|((_, kind), _)| streaming && *kind == Some(Kind::Edge))
+            .filter_map(|((key, _), label)| Some((key.strip_suffix(".t0")?, label)))
+            .collect();
         for p in &self.pieces {
             // Shapes and lines draw what the labels and the figure's description say.
             let mut piece = p.el(streaming, scale);
             if streaming && p.kind == Some(Kind::Edge) {
-                piece = edge::linked(piece, p, &nodes, scale);
+                piece = edge::linked(piece, p, &nodes, tags.get(p.key.as_str()).copied(), scale);
+            }
+            if streaming && p.kind == Some(Kind::Node) {
+                piece = piece.paint_order(1);
             }
             body = body.child(fitted(piece, streaming).a11y_hidden());
         }
@@ -204,6 +211,26 @@ impl Scene {
                 .transition(still(enter));
             if streaming && delay > 0.0 {
                 t = t.enter_delay(delay);
+            }
+            if streaming && *kind == Some(Kind::Node) {
+                // Keep a node's text on the same solid paper as its outline. A connector
+                // (including the chip) passing under that node cannot show through the text.
+                if let Some(node) = key.strip_suffix(".t0").and_then(|id| nodes.get(id))
+                    && let [rune::shape::Op::Fill { color, .. } | rune::shape::Op::FillDiagram { color, .. },
+                        rune::shape::Op::Stroke { .. }] = node.shape.ops.as_slice()
+                    && color.a == 1.0
+                {
+                    t = el().key(format!("{key}.paper"))
+                        .absolute(0.0, 0.0)
+                        .offset((l.at[0] - 1.0) * scale, l.at[1] * scale)
+                        .origin(0.0, 0.0)
+                        .scale(scale)
+                        .size(l.size[0] + 2.0, l.size[1])
+                        .fill(*color)
+                        .transition(enter)
+                        .child(t.offset(0.0, 0.0).scale(1.0).transition(Transition::none()));
+                }
+                t = t.paint_order(1);
             }
             body = body.child(fitted(t, streaming));
         }
@@ -246,7 +273,7 @@ impl Scene {
                 Transition::none()
             };
             body = body.child(
-                el().key(s.key.clone())
+                el().key(s.key.clone()).paint_order(2)
                     .absolute(0.0, 0.0)
                     .offset(r[0] * scale, r[1] * scale)
                     .size(r[2] * scale, r[3] * scale)

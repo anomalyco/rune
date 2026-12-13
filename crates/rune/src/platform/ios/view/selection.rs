@@ -15,7 +15,7 @@ use objc2::runtime::AnyObject;
 use crate::platform::ios::display_link::WakeSlot;
 use crate::platform::ios::edit_actions::EditAction;
 use crate::platform::ios::edit_menu::{
-    self, EditMenuActions, EditMenuEffect, EditMenuEvent, EditMenuHost,
+    self, EditMenuActions, EditMenuContent, EditMenuEffect, EditMenuEvent, EditMenuHost,
 };
 use crate::platform::ios::field_touch::{
     self, FieldTouchEffect, FieldTouchEvent, HandleOverlayPose, SelectionHandlesOverlay,
@@ -29,9 +29,9 @@ mod callbacks;
 
 pub(super) use callbacks::route_touch;
 pub(in crate::platform::ios) use callbacks::{
-    handle_edit_menu_dismissed, handle_edit_menu_pick, handle_floating_cursor_begin,
-    handle_floating_cursor_end, handle_floating_cursor_update, handle_motion_ended,
-    handle_shake_choice,
+    handle_edit_menu_dismissed, handle_edit_menu_pick, handle_edit_menu_popup_pick,
+    handle_floating_cursor_begin, handle_floating_cursor_end, handle_floating_cursor_update,
+    handle_motion_ended, handle_shake_choice,
 };
 
 /// UIKit objects owned outside `cell.inner` so synchronous delegate callbacks never double-borrow.
@@ -47,8 +47,8 @@ pub(super) struct SelectionUiHost {
 #[derive(Default)]
 pub(super) struct PendingSelectionUi {
     pub(super) overlay: Option<HandleOverlayPose>,
-    pub(super) menu_present: Option<([f32; 4], (f32, f32), EditMenuActions)>,
-    pub(super) menu_update: Option<([f32; 4], EditMenuActions)>,
+    pub(super) menu_present: Option<([f32; 4], (f32, f32), EditMenuContent)>,
+    pub(super) menu_update: Option<([f32; 4], EditMenuContent)>,
     pub(super) menu_dismiss: bool,
     pub(super) shake_present: Option<(bool, bool)>,
     pub(super) shake_dismiss: bool,
@@ -105,10 +105,12 @@ pub(super) unsafe fn flush_ui(
         if let Some(pose) = pending.overlay {
             unsafe { host.handles.apply(view, pose) };
         }
-        if let Some((rect, pt, actions)) = pending.menu_present {
-            unsafe { host.edit_menu.present(view, slot, rect, pt, actions) };
-        } else if let Some((rect, actions)) = pending.menu_update {
-            unsafe { host.edit_menu.update_position(view, rect, actions) };
+        if let Some((rect, pt, content)) = pending.menu_present {
+            // SAFETY: caller guarantees main thread, live `view`, and unborrowed `cell.inner`.
+            unsafe { host.edit_menu.present(view, slot, rect, pt, content) };
+        } else if let Some((rect, content)) = pending.menu_update {
+            // SAFETY: caller guarantees main thread, live `view`, and unborrowed `cell.inner`.
+            unsafe { host.edit_menu.update_position(view, rect, content) };
         }
         if let Some((can_undo, can_redo)) = pending.shake_present {
             let shown = unsafe {
@@ -169,19 +171,19 @@ fn apply_edit_menu_effects(
             EditMenuEffect::Present {
                 target_rect,
                 source_point,
-                actions,
+                content,
             } => {
                 pending.menu_dismiss = false;
                 pending.menu_update = None;
-                pending.menu_present = Some((target_rect, source_point, actions));
+                pending.menu_present = Some((target_rect, source_point, content));
             }
             EditMenuEffect::UpdatePosition {
                 target_rect,
-                actions,
+                content,
                 ..
             } => {
                 if pending.menu_present.is_none() {
-                    pending.menu_update = Some((target_rect, actions));
+                    pending.menu_update = Some((target_rect, content));
                 }
             }
             EditMenuEffect::Dismiss => {
@@ -190,7 +192,7 @@ fn apply_edit_menu_effects(
                 pending.menu_dismiss = true;
             }
             EditMenuEffect::ResolvePopup(picked) => {
-                inner.app.resolve_text_menu(picked);
+                inner.app.resolve_text_menu(picked.as_deref());
                 needs_wake = true;
             }
             EditMenuEffect::DispatchAction(action) => {
@@ -210,7 +212,7 @@ fn request_menu_for_selection(inner: &mut ViewInner, pending: &mut PendingSelect
     if inner.app.open_selection_text_menu()
         && let Some(show) = inner.app.take_text_menu()
     {
-        let actions = EditMenuActions::from_popup_menu(
+        let content = EditMenuContent::from_popup_menu(
             &show.menu,
             snap.is_some_and(|s| s.can_select_all),
         );
@@ -219,11 +221,14 @@ fn request_menu_for_selection(inner: &mut ViewInner, pending: &mut PendingSelect
             EditMenuEvent::Show {
                 target_rect,
                 source_point,
-                actions,
+                content,
                 has_pending_popup: true,
             },
         );
         return apply_edit_menu_effects(inner, effs, pending);
+    }
+    if snap.is_some() {
+        return false;
     }
     let actions = query_live_actions(inner, false);
     if !actions.is_empty() {
@@ -232,7 +237,7 @@ fn request_menu_for_selection(inner: &mut ViewInner, pending: &mut PendingSelect
             EditMenuEvent::Show {
                 target_rect,
                 source_point,
-                actions,
+                content: EditMenuContent::Standard(actions),
                 has_pending_popup: false,
             },
         );
@@ -290,11 +295,19 @@ pub(super) fn sync_after_frame(inner: &mut ViewInner, pending: &mut PendingSelec
         field_touch::step_field_touch(&mut inner.field_touch, FieldTouchEvent::Sync { snapshot: snap });
     let _ = apply_field_touch_effects(inner, ft_effs, pending);
 
-    let (target_rect, source_point) =
-        edit_menu::anchor_for_selection(snap.as_ref(), current_caret_rect(inner), current_viewport(inner));
-
     if let Some(show) = text_menu {
-        let actions = EditMenuActions::from_popup_menu(
+        let fallback_rect = if snap.is_none()
+            && show.at.0.is_finite()
+            && show.at.1.is_finite()
+            && (show.at.0 != 0.0 || show.at.1 != 0.0)
+        {
+            [show.at.0, show.at.1, 2.0, 18.0]
+        } else {
+            current_caret_rect(inner)
+        };
+        let (target_rect, source_point) =
+            edit_menu::anchor_for_selection(snap.as_ref(), fallback_rect, current_viewport(inner));
+        let content = EditMenuContent::from_popup_menu(
             &show.menu,
             snap.is_some_and(|s| s.can_select_all),
         );
@@ -303,21 +316,47 @@ pub(super) fn sync_after_frame(inner: &mut ViewInner, pending: &mut PendingSelec
             EditMenuEvent::Show {
                 target_rect,
                 source_point,
-                actions,
+                content,
                 has_pending_popup: true,
             },
         );
         let _ = apply_edit_menu_effects(inner, effs, pending);
     } else if inner.edit_menu.is_visible() && !inner.field_touch.is_manipulating() {
-        let actions = query_live_actions(inner, false);
-        let effs = edit_menu::step_edit_menu(
-            &mut inner.edit_menu,
+        let (target_rect, source_point) = if inner.edit_menu.has_pending_popup()
+            && snap.is_none()
+            && inner.text_sessions.active().is_none()
+            && let edit_menu::EditMenuPhase::Visible {
+                target_rect,
+                source_point,
+                ..
+            } = &inner.edit_menu.phase
+        {
+            (*target_rect, *source_point)
+        } else {
+            edit_menu::anchor_for_selection(
+                snap.as_ref(),
+                current_caret_rect(inner),
+                current_viewport(inner),
+            )
+        };
+        let ev = if inner.edit_menu.has_pending_popup() {
+            // Preserve the open popup's custom EditMenuContent across subsequent frames while
+            // the runtime's front text menu stays open; only reposition on rect_moved or dismiss
+            // once the runtime's front text menu has ended.
+            EditMenuEvent::SyncPopup {
+                target_rect,
+                source_point,
+                popup_still_open: inner.app.has_open_text_menu(),
+            }
+        } else {
+            let actions = query_live_actions(inner, false);
             EditMenuEvent::Sync {
                 target_rect,
                 source_point,
-                actions,
-            },
-        );
+                content: EditMenuContent::Standard(actions),
+            }
+        };
+        let effs = edit_menu::step_edit_menu(&mut inner.edit_menu, ev);
         let _ = apply_edit_menu_effects(inner, effs, pending);
     }
 }

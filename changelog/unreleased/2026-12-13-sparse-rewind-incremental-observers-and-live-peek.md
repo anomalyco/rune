@@ -1,0 +1,1 @@
+- Accelerated per-frame motion reporting by indexing sparse `Rewind` targets once per commit with a per-commit `(StableKey, tape_slot)` cache, making `LayoutGate` / `DrawnGate` / `VisibleGate` scrollport-scoped and in-place on unchanged trees, and pre-peeking `latch_live` bindings read-only to avoid unnecessary copy-on-write `NodeCold`/`NodeRare` clones.

@@ -198,10 +198,7 @@ impl ImageAtlas {
             slot.frame = 0;
             slot.gamut = gamut;
             slot.static_rgba = false;
-            #[cfg(debug_assertions)]
-            {
-                self.copies += 1;
-            }
+            self.copies += 1;
             let page = &mut self.pages[page_idx];
             if !page.data().is_empty() {
                 page.drop_cpu_data();
