@@ -1,1 +1,0 @@
-- Horizontal scroll views now keep their position as content reflows, clamping to the moving edge instead of jumping to the final width on the first frame.

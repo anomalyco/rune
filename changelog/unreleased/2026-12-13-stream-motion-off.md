@@ -1,1 +1,0 @@
-- Streaming diagrams respect `Markdown::streaming_motion(false)` when new lines move existing nodes. Reflow no longer opts a child out of an ancestor’s `instant_changes()`.

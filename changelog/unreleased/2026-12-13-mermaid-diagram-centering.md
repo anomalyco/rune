@@ -1,1 +1,0 @@
-- Streaming Mermaid diagrams stay centred as they turn or resize, keeping the last node inside the card.

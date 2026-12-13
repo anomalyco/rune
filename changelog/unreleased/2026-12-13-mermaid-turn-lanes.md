@@ -1,1 +1,0 @@
-- Mermaid diagrams keep return labels on the same side of the flow when they turn to fit. Neighbouring labels share the gap between them so they stay separate.

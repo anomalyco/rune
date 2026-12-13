@@ -1,1 +1,1 @@
-- Streaming Mermaid arrows follow the outside of cylinders and keep their size as nodes wrap or labels grow. Labels keep their backing when a scrolled diagram turns wide.
+- Streaming Mermaid diagrams keep their arrows, labels and rounded frame together when a turn reverses, the view narrows or the code block closes. Horizontal scrolling follows the moving edge and `streaming_motion(false)` lands immediately. `El::shape_between_morph` lets a connector spring between poses while its endpoints move.

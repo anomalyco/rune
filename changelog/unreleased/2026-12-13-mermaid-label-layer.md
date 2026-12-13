@@ -1,1 +1,0 @@
-- Streaming Mermaid diagrams keep connector lines behind every edge label, even when a return path crosses another label as the diagram turns.
