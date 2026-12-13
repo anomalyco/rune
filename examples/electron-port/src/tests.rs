@@ -357,13 +357,13 @@ fn older_save_revision_never_overwrites_newer_disk_commit() {
         dir.join("drafts"),
     );
     let rev1 = crate::persistence::DocWriteJob {
-        doc_id: "welcome".to_owned(),
+        instance_id: ws.docs[0].instance_id,
         title: "Migration checklist".to_owned(),
         revision: 1,
         path: doc_path.clone(),
         contents: "Stale revision 1 bytes".to_owned(),
         create_parent: false,
-        is_new_draft: false,
+        explicit_path: Some(doc_path.clone()),
     };
     let rev2 = crate::persistence::DocWriteJob {
         revision: 2,
@@ -455,6 +455,112 @@ fn unique_doc_ids_across_relaunch_and_duplicate_basenames() {
         id_a, id_b,
         "duplicate basenames must receive unique doc IDs"
     );
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn delete_and_reopen_same_basename_commits_fresh_revision() {
+    let dir = std::env::temp_dir().join(format!(
+        "rune-electron-port-reopen-id-{}",
+        std::process::id()
+    ));
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::create_dir_all(&dir).unwrap();
+    let file_path = dir.join("notes.md");
+    std::fs::write(&file_path, "initial").unwrap();
+
+    let ws = Workspace::with_drafts_dir(
+        std::sync::Arc::new(std::sync::Mutex::new(rune::prefs::Prefs::memory())),
+        None,
+        None,
+        dir.join("drafts"),
+    );
+    let mut rt = Runtime::new(ws, view, (760.0, 500.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    // Open notes.md, edit to rev 5, save, then delete from workspace.
+    rt.update(|s: &mut Workspace, tx: &mut Tx| {
+        s.open_from_paths(WindowSlot::Main, vec![file_path.clone()], tx);
+        let idx = s.active_index(WindowSlot::Main);
+        s.docs[idx].body.replace_text("rev 5 content".to_owned());
+        s.docs[idx].dirty = true;
+        s.docs[idx].revision = 5;
+        assert!(s.save_active(WindowSlot::Main, tx));
+        s.delete_doc(idx, WindowSlot::Main, tx);
+    });
+    assert_eq!(
+        std::fs::read_to_string(&file_path).unwrap(),
+        "rev 5 content"
+    );
+
+    // Reopen the same basename: gets a fresh monotonic instance_id so rev 1 commits cleanly.
+    rt.update(|s: &mut Workspace, tx: &mut Tx| {
+        s.open_from_paths(WindowSlot::Main, vec![file_path.clone()], tx);
+        let idx = s.active_index(WindowSlot::Main);
+        s.docs[idx]
+            .body
+            .replace_text("fresh rev 1 content".to_owned());
+        s.docs[idx].dirty = true;
+        s.docs[idx].revision = 1;
+        assert!(s.save_active(WindowSlot::Main, tx));
+    });
+    assert_eq!(
+        std::fs::read_to_string(&file_path).unwrap(),
+        "fresh rev 1 content"
+    );
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn concurrent_first_saves_of_untitled_doc_reuse_single_draft_file() {
+    let dir = std::env::temp_dir().join(format!(
+        "rune-electron-port-single-draft-{}",
+        std::process::id()
+    ));
+    std::fs::remove_dir_all(&dir).ok();
+    let drafts = dir.join("drafts");
+
+    let ws = Workspace::with_drafts_dir(
+        std::sync::Arc::new(std::sync::Mutex::new(rune::prefs::Prefs::memory())),
+        None,
+        None,
+        drafts.clone(),
+    );
+    let first = crate::persistence::DocWriteJob {
+        instance_id: 99,
+        title: "Draft 99".to_owned(),
+        revision: 1,
+        path: drafts.join("draft-99.md"),
+        contents: "First draft snapshot".to_owned(),
+        create_parent: true,
+        explicit_path: None,
+    };
+    let second = crate::persistence::DocWriteJob {
+        revision: 2,
+        contents: "Second draft snapshot".to_owned(),
+        ..first.clone()
+    };
+
+    let s1 = crate::persistence::persist_doc_writes(&ws.save_gate, vec![first]).unwrap();
+    let s2 = crate::persistence::persist_doc_writes(&ws.save_gate, vec![second]).unwrap();
+    assert_eq!(s1.len(), 1);
+    assert_eq!(s2.len(), 1);
+    assert_eq!(
+        s1[0].path, s2[0].path,
+        "both saves must reuse one draft file"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&s2[0].path).unwrap(),
+        "Second draft snapshot"
+    );
+    let md_count = std::fs::read_dir(&drafts)
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| e.path().extension().and_then(|x| x.to_str()) == Some("md"))
+        .count();
+    assert_eq!(md_count, 1, "must not create duplicate draft files");
 
     std::fs::remove_dir_all(&dir).ok();
 }

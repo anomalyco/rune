@@ -108,6 +108,7 @@ pub(crate) enum UnsavedPrompt {
 }
 
 pub(crate) struct Document {
+    pub(crate) instance_id: u64,
     pub(crate) id: String,
     pub(crate) title: String,
     pub(crate) path: Option<PathBuf>,
@@ -117,8 +118,14 @@ pub(crate) struct Document {
 }
 
 impl Document {
-    pub(crate) fn new(id: impl Into<String>, title: impl Into<String>, body: &str) -> Self {
+    pub(crate) fn new(
+        instance_id: u64,
+        id: impl Into<String>,
+        title: impl Into<String>,
+        body: &str,
+    ) -> Self {
         Self {
+            instance_id,
             id: id.into(),
             title: title.into(),
             path: None,
@@ -131,6 +138,7 @@ impl Document {
 
 pub(crate) struct Workspace {
     pub(crate) docs: Vec<Document>,
+    pub(crate) next_instance_id: u64,
     pub(crate) next_doc_num: usize,
     pub(crate) main_doc: usize,
     pub(crate) secondary_doc: usize,
@@ -182,25 +190,35 @@ impl Workspace {
     ) -> Self {
         let mut docs = vec![
             Document::new(
+                1,
                 "welcome",
                 "Migration checklist",
                 "Both windows read and mutate this Workspace directly without ipcMain or ipcRenderer.\n\nTry editing text, right-clicking a row in the list, or opening a deep link.",
             ),
             Document::new(
+                2,
                 "ipc-notes",
                 "Single-process state",
                 "UI handlers mutate &mut Workspace on the UI thread.\nBackground tasks run on rune::task::spawn and push results back with AppHandle::update.",
             ),
             Document::new(
+                3,
                 "packaging",
                 "Bundles & OS APIs",
                 "Window placement, menus, tray icons, file dialogs, and unsaved-close guards run from `cargo run`.\nNotifications on macOS and custom URL schemes need a platform bundle or registration.",
             ),
         ];
+        let mut next_instance_id = 4u64;
         let mut next_doc_num = 4;
-        crate::persistence::load_saved_drafts(&drafts_dir, &mut docs, &mut next_doc_num);
+        crate::persistence::load_saved_drafts(
+            &drafts_dir,
+            &mut docs,
+            &mut next_instance_id,
+            &mut next_doc_num,
+        );
         Self {
             docs,
+            next_instance_id,
             next_doc_num,
             main_doc: 0,
             secondary_doc: 1,
@@ -310,10 +328,17 @@ impl Workspace {
         self.allocate_numbered_id(base).0
     }
 
+    fn next_instance_id(&mut self) -> u64 {
+        let id = self.next_instance_id;
+        self.next_instance_id = self.next_instance_id.saturating_add(1);
+        id
+    }
+
     pub(crate) fn new_doc(&mut self, slot: WindowSlot, tx: &mut Tx) {
         let (id, n) = self.allocate_numbered_id("draft");
+        let instance_id = self.next_instance_id();
         let title = format!("Draft {n}");
-        let mut doc = Document::new(id, title, "");
+        let mut doc = Document::new(instance_id, id, title, "");
         doc.dirty = true;
         self.docs.push(doc);
         let idx = self.docs.len() - 1;
@@ -331,7 +356,8 @@ impl Workspace {
             return;
         };
         let (id, _) = self.allocate_numbered_id(&format!("{src_id}-copy"));
-        let mut copy = Document::new(id, format!("{src_title} (Copy)"), &src_body);
+        let instance_id = self.next_instance_id();
+        let mut copy = Document::new(instance_id, id, format!("{src_title} (Copy)"), &src_body);
         copy.dirty = true;
         self.docs.push(copy);
         let new_idx = self.docs.len() - 1;
@@ -424,8 +450,13 @@ impl Workspace {
                 .to_owned();
             let base_slug = slug_from_name(&name, self.next_doc_num);
             let id = self.allocate_unique_slug_id(&base_slug);
-            let mut doc =
-                Document::new(id.clone(), name.clone(), "Loading file off the UI thread…");
+            let instance_id = self.next_instance_id();
+            let mut doc = Document::new(
+                instance_id,
+                id.clone(),
+                name.clone(),
+                "Loading file off the UI thread…",
+            );
             doc.path = Some(path.clone());
             self.docs.push(doc);
             last_idx = self.docs.len() - 1;
@@ -467,7 +498,8 @@ impl Workspace {
             None => {
                 let title = title_from_slug(id);
                 let body = ["Opened via deep link ", URL_SCHEME, "://open/", id, "."].concat();
-                self.docs.push(Document::new(id, title, &body));
+                let instance_id = self.next_instance_id();
+                self.docs.push(Document::new(instance_id, id, title, &body));
                 self.docs.len() - 1
             }
         };

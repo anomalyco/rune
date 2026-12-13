@@ -224,16 +224,16 @@ pub(crate) fn save_file_dialog(s: &Workspace, tx: &mut Tx) {
         match result {
             Ok(Some(path)) => {
                 let doc = s.active_doc(slot);
+                let instance_id = doc.instance_id;
                 let job = crate::persistence::DocWriteJob {
-                    doc_id: doc.id.clone(),
+                    instance_id,
                     title: doc.title.clone(),
                     revision: doc.revision,
                     path: path.clone(),
                     contents: doc.body.text.clone(),
                     create_parent: false,
-                    is_new_draft: false,
+                    explicit_path: Some(path.clone()),
                 };
-                let doc_id = job.doc_id.clone();
                 let title = job.title.clone();
                 let revision = job.revision;
                 let gate = Arc::clone(&s.save_gate);
@@ -241,7 +241,8 @@ pub(crate) fn save_file_dialog(s: &Workspace, tx: &mut Tx) {
                     match crate::persistence::persist_doc_writes(&gate, vec![job]) {
                         Ok(saved) => {
                             if !saved.is_empty()
-                                && let Some(target) = s.docs.iter_mut().find(|d| d.id == doc_id)
+                                && let Some(target) =
+                                    s.docs.iter_mut().find(|d| d.instance_id == instance_id)
                             {
                                 target.path = Some(path.clone());
                                 if target.revision == revision {
@@ -261,7 +262,8 @@ pub(crate) fn save_file_dialog(s: &Workspace, tx: &mut Tx) {
                     handle.update(move |s: &mut Workspace, tx: &mut Tx| match outcome {
                         Ok(saved) => {
                             if !saved.is_empty()
-                                && let Some(target) = s.docs.iter_mut().find(|d| d.id == doc_id)
+                                && let Some(target) =
+                                    s.docs.iter_mut().find(|d| d.instance_id == instance_id)
                             {
                                 target.path = Some(path.clone());
                                 if target.revision == revision {

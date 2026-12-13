@@ -16,19 +16,19 @@ use crate::state::{Document, UnsavedPrompt, WindowSlot, Workspace, title_from_sl
 /// Snapshot of one dirty document queued for off-UI-thread disk persistence.
 #[derive(Clone, Debug)]
 pub(crate) struct DocWriteJob {
-    pub(crate) doc_id: String,
+    pub(crate) instance_id: u64,
     pub(crate) title: String,
     pub(crate) revision: u64,
     pub(crate) path: PathBuf,
     pub(crate) contents: String,
     pub(crate) create_parent: bool,
-    pub(crate) is_new_draft: bool,
+    pub(crate) explicit_path: Option<PathBuf>,
 }
 
 /// Result recorded for each document written by [`persist_doc_writes`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SavedDoc {
-    pub(crate) doc_id: String,
+    pub(crate) instance_id: u64,
     pub(crate) revision: u64,
     pub(crate) path: PathBuf,
 }
@@ -46,11 +46,11 @@ pub(crate) enum SaveIntent {
 pub(crate) struct PendingSave {
     pub(crate) op_id: u64,
     pub(crate) intent: SaveIntent,
-    pub(crate) target_doc_ids: Vec<String>,
+    pub(crate) target_instance_ids: Vec<u64>,
 }
 
-/// Serializes all disk writes across background save tasks and tracks the highest committed
-/// revision per `doc_id` so an older in-flight save can never overwrite newer edits on disk.
+/// Serializes all disk writes across background save tasks, tracking the highest committed
+/// revision and allocated untitled-draft path per monotonic `instance_id`.
 #[derive(Default)]
 pub(crate) struct SaveCommitGate {
     state: Mutex<SaveCommitState>,
@@ -58,7 +58,8 @@ pub(crate) struct SaveCommitGate {
 
 #[derive(Default)]
 struct SaveCommitState {
-    committed_rev: HashMap<String, u64>,
+    committed_rev: HashMap<u64, u64>,
+    allocated_paths: HashMap<u64, PathBuf>,
     tmp_seq: u64,
 }
 
@@ -109,6 +110,7 @@ fn trailing_numeric_suffix(id: &str) -> Option<usize> {
 pub(crate) fn load_saved_drafts(
     drafts_dir: &Path,
     docs: &mut Vec<Document>,
+    next_instance_id: &mut u64,
     next_doc_num: &mut usize,
 ) {
     let Ok(entries) = std::fs::read_dir(drafts_dir) else {
@@ -142,7 +144,10 @@ pub(crate) fn load_saved_drafts(
             existing.dirty = false;
             existing.revision = 0;
         } else {
-            let mut restored = Document::new(id.clone(), title_from_slug(&id), &contents);
+            let instance_id = *next_instance_id;
+            *next_instance_id = next_instance_id.saturating_add(1);
+            let mut restored =
+                Document::new(instance_id, id.clone(), title_from_slug(&id), &contents);
             restored.path = Some(path);
             docs.push(restored);
         }
@@ -228,27 +233,40 @@ pub(crate) fn persist_doc_writes(
     let mut guard = gate.state.lock().unwrap_or_else(|e| e.into_inner());
     let mut saved = Vec::with_capacity(jobs.len());
     for job in jobs {
-        if let Some(&latest) = guard.committed_rev.get(&job.doc_id)
+        if let Some(&latest) = guard.committed_rev.get(&job.instance_id)
             && job.revision < latest
         {
             continue;
         }
-        if job.create_parent
-            && let Some(parent) = job.path.parent()
-        {
-            std::fs::create_dir_all(parent).map_err(|e| (job.title.clone(), e.to_string()))?;
-        }
-        let final_path = if job.is_new_draft {
-            allocate_new_draft_file(&job.path, &job.contents)
-                .map_err(|e| (job.title.clone(), e.to_string()))?
-        } else {
-            write_atomic_replace(&job.path, &job.contents, &mut guard.tmp_seq)
+        let final_path = if let Some(explicit) = job.explicit_path {
+            if job.create_parent
+                && let Some(parent) = explicit.parent()
+            {
+                std::fs::create_dir_all(parent).map_err(|e| (job.title.clone(), e.to_string()))?;
+            }
+            write_atomic_replace(&explicit, &job.contents, &mut guard.tmp_seq)
                 .map_err(|e| (job.title.clone(), e.to_string()))?;
-            job.path
+            explicit
+        } else if let Some(existing) = guard.allocated_paths.get(&job.instance_id).cloned() {
+            write_atomic_replace(&existing, &job.contents, &mut guard.tmp_seq)
+                .map_err(|e| (job.title.clone(), e.to_string()))?;
+            existing
+        } else {
+            if job.create_parent
+                && let Some(parent) = job.path.parent()
+            {
+                std::fs::create_dir_all(parent).map_err(|e| (job.title.clone(), e.to_string()))?;
+            }
+            let allocated = allocate_new_draft_file(&job.path, &job.contents)
+                .map_err(|e| (job.title.clone(), e.to_string()))?;
+            guard
+                .allocated_paths
+                .insert(job.instance_id, allocated.clone());
+            allocated
         };
-        guard.committed_rev.insert(job.doc_id.clone(), job.revision);
+        guard.committed_rev.insert(job.instance_id, job.revision);
         saved.push(SavedDoc {
-            doc_id: job.doc_id,
+            instance_id: job.instance_id,
             revision: job.revision,
             path: final_path,
         });
@@ -265,18 +283,18 @@ impl Workspace {
                 if !doc.dirty {
                     return None;
                 }
-                let (path, create_parent, is_new_draft) = match &doc.path {
-                    Some(existing) => (existing.clone(), false, false),
-                    None => (self.drafts_dir.join(format!("{}.md", doc.id)), true, true),
+                let (path, create_parent, explicit_path) = match &doc.path {
+                    Some(existing) => (existing.clone(), false, Some(existing.clone())),
+                    None => (self.drafts_dir.join(format!("{}.md", doc.id)), true, None),
                 };
                 Some(DocWriteJob {
-                    doc_id: doc.id.clone(),
+                    instance_id: doc.instance_id,
                     title: doc.title.clone(),
                     revision: doc.revision,
                     path,
                     contents: doc.body.text.clone(),
                     create_parent,
-                    is_new_draft,
+                    explicit_path,
                 })
             })
             .collect()
@@ -289,7 +307,7 @@ impl Workspace {
             self.pending_save = Some(PendingSave {
                 op_id,
                 intent,
-                target_doc_ids: jobs.iter().map(|j| j.doc_id.clone()).collect(),
+                target_instance_ids: jobs.iter().map(|j| j.instance_id).collect(),
             });
         }
         op_id
@@ -309,7 +327,11 @@ impl Workspace {
         match result {
             Ok(saved) => {
                 for item in saved {
-                    if let Some(doc) = self.docs.iter_mut().find(|d| d.id == item.doc_id) {
+                    if let Some(doc) = self
+                        .docs
+                        .iter_mut()
+                        .find(|d| d.instance_id == item.instance_id)
+                    {
                         if doc.path.is_none() || doc.revision == item.revision {
                             doc.path = Some(item.path);
                         }
@@ -340,10 +362,9 @@ impl Workspace {
                             return false;
                         }
                         let still_dirty = self.active_doc(slot).dirty
-                            || pending
-                                .target_doc_ids
-                                .iter()
-                                .any(|id| self.docs.iter().any(|d| d.id == *id && d.dirty));
+                            || pending.target_instance_ids.iter().any(|id| {
+                                self.docs.iter().any(|d| d.instance_id == *id && d.dirty)
+                            });
                         self.sync_window_chrome(slot, tx);
                         if still_dirty {
                             self.status =
@@ -469,7 +490,11 @@ impl Workspace {
             msg
         })?;
         for item in saved {
-            if let Some(doc) = self.docs.iter_mut().find(|d| d.id == item.doc_id) {
+            if let Some(doc) = self
+                .docs
+                .iter_mut()
+                .find(|d| d.instance_id == item.instance_id)
+            {
                 if doc.path.is_none() || doc.revision == item.revision {
                     doc.path = Some(item.path);
                 }
