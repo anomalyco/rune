@@ -429,7 +429,6 @@ pub(super) fn build_surface_content(k: &Kit, surface: &CodeSurfaceOpts, b: Surfa
             surface.on_fold_toggle.as_ref(),
             surface.fold_labels.as_ref(),
             surface.on_gutter_press.as_ref(),
-            surface.on_gutter_drag.as_ref(),
             b.editor_select,
             b.disabled,
         ));

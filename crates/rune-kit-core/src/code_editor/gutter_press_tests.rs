@@ -45,8 +45,7 @@ fn code_editor_gutter_press_and_drag_selects_lines_shift_extends_and_restores_on
         code: TextEdit,
         read_only: bool,
         disabled: bool,
-        presses: Vec<usize>,
-        drags: Vec<GutterEvent>,
+        events: Vec<GutterEvent>,
         sel_events: usize,
         blurs: usize,
     }
@@ -60,8 +59,10 @@ fn code_editor_gutter_press_and_drag_selects_lines_shift_extends_and_restores_on
             .on_edit(|st: &mut S| &mut st.code)
             .on_input_selection(|st: &mut S, _| st.sel_events += 1)
             .on_blur(|st: &mut S, _| st.blurs += 1)
-            .on_gutter_press(|st: &mut S, line, _| st.presses.push(line))
-            .on_gutter_drag(|st: &mut S, ev, _| st.drags.push(ev));
+            .on_gutter_press(|st: &mut S, ev, _| {
+                st.events.push(ev);
+                false
+            });
         if s.disabled {
             ed = ed.state(State::Disabled);
         }
@@ -74,8 +75,7 @@ fn code_editor_gutter_press_and_drag_selects_lines_shift_extends_and_restores_on
             code: TextEdit::new(src),
             read_only: false,
             disabled: false,
-            presses: Vec::new(),
-            drags: Vec::new(),
+            events: Vec::new(),
             sel_events: 0,
             blurs: 0,
         },
@@ -92,33 +92,30 @@ fn code_editor_gutter_press_and_drag_selects_lines_shift_extends_and_restores_on
     let p2 = gutter_row_point(g_rect, PAD_Y, line_px, 2);
     let p3 = gutter_row_point(g_rect, PAD_Y, line_px, 3);
 
-    // 1. Single-line click on line 0 selects "alpha\n", focuses editor, and fires callbacks.
+    // 1. Single-line click on line 0 selects "alpha\n", focuses editor, and emits Down/Up.
     assert!(!rt.state.code.focused);
     click_point(&mut rt, p0.0, p0.1);
     assert!(rt.state.code.focused, "gutter click must focus editor input");
     assert_eq!(rt.state.code.selected(), "alpha\n");
     assert_eq!((rt.state.code.anchor, rt.state.code.focus), (0, 6));
-    assert_eq!(rt.state.presses, vec![0]);
     assert_eq!(rt.state.sel_events, 1);
     assert_eq!(rt.state.blurs, 0);
     assert_eq!(
-        rt.state.drags.iter().map(|e| (e.phase, e.anchor_line, e.line, e.shift)).collect::<Vec<_>>(),
-        vec![(GutterPhase::Down, 0, 0, false), (GutterPhase::Up, 0, 0, false)]
+        rt.state.events.iter().map(|e| (e.phase, e.anchor_line, e.line, e.mods)).collect::<Vec<_>>(),
+        vec![(GutterPhase::Down, 0, 0, Mods::NONE), (GutterPhase::Up, 0, 0, Mods::NONE)]
     );
 
     // 2. Single-line click on final line without trailing '\n' preserves focus (no blur).
-    rt.state.drags.clear();
+    rt.state.events.clear();
     click_point(&mut rt, p3.0, p3.1);
     assert!(rt.state.code.focused, "preserve_focus_on_press keeps editor focused");
     assert_eq!(rt.state.blurs, 0, "gutter press must not blur focused editor");
     assert_eq!(rt.state.code.selected(), "delta");
     assert_eq!((rt.state.code.anchor, rt.state.code.focus), (17, 22));
-    assert_eq!(rt.state.presses, vec![0, 3]);
     assert_eq!(rt.state.sel_events, 2);
 
-    // 3. Downward multi-line drag (line 0 -> line 2) deduplicates Move on same line and skips on_gutter_press.
-    rt.state.presses.clear();
-    rt.state.drags.clear();
+    // 3. Downward multi-line drag (line 0 -> line 2) deduplicates Move on the same line.
+    rt.state.events.clear();
     let sel_before_drag = rt.state.sel_events;
     rt.pointer_down(p0.0, p0.1);
     rt.frame(1.0 / 60.0);
@@ -132,9 +129,8 @@ fn code_editor_gutter_press_and_drag_selects_lines_shift_extends_and_restores_on
     settle(&mut rt);
     assert_eq!(rt.state.code.selected(), "alpha\nbeta\ngamma\n");
     assert_eq!((rt.state.code.anchor, rt.state.code.focus), (0, 17));
-    assert!(rt.state.presses.is_empty(), "multi-line drag must not fire on_gutter_press");
     assert_eq!(
-        rt.state.drags.iter().map(|e| (e.phase, e.anchor_line, e.line)).collect::<Vec<_>>(),
+        rt.state.events.iter().map(|e| (e.phase, e.anchor_line, e.line)).collect::<Vec<_>>(),
         vec![
             (GutterPhase::Down, 0, 0),
             (GutterPhase::Move, 0, 1),
@@ -145,7 +141,7 @@ fn code_editor_gutter_press_and_drag_selects_lines_shift_extends_and_restores_on
     assert_eq!(rt.state.sel_events, sel_before_drag + 3);
 
     // 4. Upward multi-line drag (line 2 -> line 0) sets backward selection (anchor > focus).
-    rt.state.drags.clear();
+    rt.state.events.clear();
     rt.pointer_down(p2.0, p2.1);
     rt.frame(1.0 / 60.0);
     rt.pointer_move(p0.0, p0.1);
@@ -154,20 +150,16 @@ fn code_editor_gutter_press_and_drag_selects_lines_shift_extends_and_restores_on
     settle(&mut rt);
     assert_eq!(rt.state.code.selected(), "alpha\nbeta\ngamma\n");
     assert_eq!((rt.state.code.anchor, rt.state.code.focus), (17, 0));
-    assert!(rt.state.presses.is_empty());
 
     // 5. Shift+click extends selection forward and backward from the anchored line.
     click_point(&mut rt, p1.0, p1.1);
     assert_eq!(rt.state.code.selected(), "beta\n");
-    rt.state.presses.clear();
-    rt.state.drags.clear();
-    let shift_mods = Mods { shift: true, ..Mods::default() };
-    rt.physical_input(PhysicalInput::Modifiers(shift_mods));
+    rt.state.events.clear();
+    rt.physical_input(PhysicalInput::Modifiers(Mods::SHIFT));
     click_point(&mut rt, p3.0, p3.1);
     assert_eq!(rt.state.code.selected(), "beta\ngamma\ndelta");
     assert_eq!((rt.state.code.anchor, rt.state.code.focus), (6, 22));
-    assert_eq!(rt.state.presses, vec![3]);
-    assert!(rt.state.drags.iter().all(|e| e.shift));
+    assert!(rt.state.events.iter().all(|e| e.mods == Mods::SHIFT && e.mods.shift));
 
     // Shift+click above anchor line 1 extends backward to line 0.
     click_point(&mut rt, p0.0, p0.1);
@@ -178,14 +170,13 @@ fn code_editor_gutter_press_and_drag_selects_lines_shift_extends_and_restores_on
     click_point(&mut rt, p2.0, p2.1);
     assert_eq!(rt.state.code.selected(), "beta\ngamma\n");
     assert_eq!((rt.state.code.anchor, rt.state.code.focus), (6, 17));
-    rt.physical_input(PhysicalInput::Modifiers(Mods::default()));
+    rt.physical_input(PhysicalInput::Modifiers(Mods::NONE));
 
-    // 6. Cancel via cancel_pointer restores pre-drag selection, fires Cancel, and skips on_gutter_press.
+    // 6. Cancel via cancel_pointer restores pre-drag selection and emits Cancel.
     click_point(&mut rt, p1.0, p1.1);
     let saved = (rt.state.code.anchor, rt.state.code.focus);
     assert_eq!(saved, (6, 11));
-    rt.state.presses.clear();
-    rt.state.drags.clear();
+    rt.state.events.clear();
     let sel_before_cancel = rt.state.sel_events;
     rt.pointer_down(p0.0, p0.1);
     rt.frame(1.0 / 60.0);
@@ -195,52 +186,186 @@ fn code_editor_gutter_press_and_drag_selects_lines_shift_extends_and_restores_on
     rt.cancel_pointer();
     settle(&mut rt);
     assert_eq!((rt.state.code.anchor, rt.state.code.focus), saved, "cancel must restore pre-drag selection");
-    assert!(rt.state.presses.is_empty(), "cancelled gesture must not fire on_gutter_press");
-    assert_eq!(rt.state.drags.last().map(|e| e.phase), Some(GutterPhase::Cancel));
+    assert_eq!(rt.state.events.last().map(|e| e.phase), Some(GutterPhase::Cancel));
     assert!(rt.state.sel_events > sel_before_cancel);
 
     // 7. Escape cancellation also restores pre-drag selection.
-    rt.state.drags.clear();
+    rt.state.events.clear();
     rt.pointer_down(p3.0, p3.1);
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.code.selected(), "delta");
-    rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+    rt.key(KeyEvent { key: Key::Escape, mods: Mods::NONE });
     settle(&mut rt);
     rt.pointer_up(p3.0, p3.1);
     settle(&mut rt);
     assert_eq!((rt.state.code.anchor, rt.state.code.focus), saved, "Escape cancel must restore selection");
-    assert_eq!(rt.state.drags.last().map(|e| e.phase), Some(GutterPhase::Cancel));
+    assert_eq!(rt.state.events.last().map(|e| e.phase), Some(GutterPhase::Cancel));
 
     // 8. read_only(true) still supports gutter line selection and focus.
     rt.update(|s, _| {
         s.read_only = true;
         s.code.focused = false;
         s.code.set_selection(0, 0);
-        s.presses.clear();
-        s.drags.clear();
+        s.events.clear();
     });
     settle(&mut rt);
     click_point(&mut rt, p2.0, p2.1);
     assert!(rt.state.code.focused, "read_only editor should focus on gutter click");
     assert_eq!(rt.state.code.selected(), "gamma\n");
-    assert_eq!(rt.state.presses, vec![2]);
+    assert_eq!(rt.state.events.last().map(|e| (e.phase, e.line)), Some((GutterPhase::Up, 2)));
 
     // 9. State::Disabled suppresses gutter selection, focus, and all gutter callbacks.
     rt.update(|s, _| {
         s.disabled = true;
         s.code.focused = false;
         s.code.set_selection(0, 0);
-        s.presses.clear();
-        s.drags.clear();
+        s.events.clear();
         s.sel_events = 0;
     });
     settle(&mut rt);
     click_point(&mut rt, p1.0, p1.1);
     assert!(!rt.state.code.focused);
     assert_eq!((rt.state.code.anchor, rt.state.code.focus), (0, 0));
-    assert!(rt.state.presses.is_empty());
-    assert!(rt.state.drags.is_empty());
+    assert!(rt.state.events.is_empty());
     assert_eq!(rt.state.sel_events, 0);
+}
+
+#[test]
+fn code_editor_gutter_press_claiming_suppresses_selection_and_preserves_mods() {
+    struct S {
+        code: TextEdit,
+        breakpoints: Vec<usize>,
+        events: Vec<GutterEvent>,
+        sel_events: usize,
+    }
+
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let k = Kit::neutral(true);
+        CodeEditor::new(&s.code)
+            .width(Some(320.0))
+            .rows(5)
+            .on_edit(|st: &mut S| &mut st.code)
+            .on_input_selection(|st: &mut S, _| st.sel_events += 1)
+            .on_gutter_press(|st: &mut S, ev, _| {
+                st.events.push(ev);
+                // Claim breakpoint line 1 and any Cmd-modified press; let other lines select normally.
+                if ev.phase == GutterPhase::Down && (ev.line == 1 || ev.mods.cmd) {
+                    st.breakpoints.push(ev.line);
+                    return true;
+                }
+                false
+            })
+            .build(&k)
+            .key("ed")
+    }
+
+    let src = "alpha\nbeta\ngamma\ndelta";
+    let mut initial_code = TextEdit::new(src);
+    initial_code.set_selection(0, 0);
+    let mut rt = Runtime::new(
+        S { code: initial_code, breakpoints: Vec::new(), events: Vec::new(), sel_events: 0 },
+        view,
+        (360.0, 260.0),
+        Env::new(true, 1.0),
+    );
+    settle(&mut rt);
+
+    let line_px = Kit::neutral(true).ty.mono.line_px();
+    let g_rect = find_el(&rt, "gutter").expect("gutter").rect;
+    let p0 = gutter_row_point(g_rect, PAD_Y, line_px, 0);
+    let p1 = gutter_row_point(g_rect, PAD_Y, line_px, 1);
+    let p2 = gutter_row_point(g_rect, PAD_Y, line_px, 2);
+    let p3 = gutter_row_point(g_rect, PAD_Y, line_px, 3);
+
+    // 1. Returning true on Down for breakpoint line 1 suppresses focus, selection, and on_input_selection.
+    click_point(&mut rt, p1.0, p1.1);
+    assert!(!rt.state.code.focused, "claimed gutter press must not focus editor");
+    assert_eq!((rt.state.code.anchor, rt.state.code.focus), (0, 0), "claimed press must not mutate selection");
+    assert_eq!(rt.state.sel_events, 0);
+    assert_eq!(rt.state.breakpoints, vec![1]);
+    assert_eq!(
+        rt.state.events.iter().map(|e| (e.phase, e.anchor_line, e.line)).collect::<Vec<_>>(),
+        vec![(GutterPhase::Down, 1, 1), (GutterPhase::Up, 1, 1)]
+    );
+
+    // 2. Claimed multi-line drag (Down on line 1 -> Move to 2, 3 -> Up) stays claimed across all phases.
+    rt.state.events.clear();
+    rt.pointer_down(p1.0, p1.1);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_move(p2.0, p2.1);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_move(p3.0, p3.1);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_up(p3.0, p3.1);
+    settle(&mut rt);
+    assert!(!rt.state.code.focused);
+    assert_eq!((rt.state.code.anchor, rt.state.code.focus), (0, 0));
+    assert_eq!(rt.state.sel_events, 0);
+    assert_eq!(
+        rt.state.events.iter().map(|e| (e.phase, e.anchor_line, e.line)).collect::<Vec<_>>(),
+        vec![
+            (GutterPhase::Down, 1, 1),
+            (GutterPhase::Move, 1, 2),
+            (GutterPhase::Move, 1, 3),
+            (GutterPhase::Up, 1, 3),
+        ]
+    );
+
+    // 3. Claimed drag that is cancelled delivers Cancel and leaves selection untouched.
+    rt.state.events.clear();
+    rt.pointer_down(p1.0, p1.1);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_move(p2.0, p2.1);
+    rt.frame(1.0 / 60.0);
+    rt.cancel_pointer();
+    settle(&mut rt);
+    assert_eq!((rt.state.code.anchor, rt.state.code.focus), (0, 0));
+    assert_eq!(rt.state.sel_events, 0);
+    assert_eq!(
+        rt.state.events.iter().map(|e| (e.phase, e.anchor_line, e.line)).collect::<Vec<_>>(),
+        vec![(GutterPhase::Down, 1, 1), (GutterPhase::Move, 1, 2), (GutterPhase::Cancel, 1, 2)]
+    );
+
+    // 4. Non-breakpoint lines in the SAME editor fall through to built-in click, Shift+click, and drag selection.
+    rt.state.events.clear();
+    click_point(&mut rt, p0.0, p0.1);
+    assert!(rt.state.code.focused);
+    assert_eq!(rt.state.code.selected(), "alpha\n");
+    assert_eq!(rt.state.sel_events, 1);
+
+    rt.physical_input(PhysicalInput::Modifiers(Mods::SHIFT));
+    click_point(&mut rt, p2.0, p2.1);
+    rt.physical_input(PhysicalInput::Modifiers(Mods::NONE));
+    assert_eq!(rt.state.code.selected(), "alpha\nbeta\ngamma\n");
+    assert_eq!(rt.state.sel_events, 2);
+
+    rt.pointer_down(p3.0, p3.1);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_move(p2.0, p2.1);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_up(p2.0, p2.1);
+    settle(&mut rt);
+    assert_eq!(rt.state.code.selected(), "gamma\ndelta");
+    assert_eq!((rt.state.code.anchor, rt.state.code.focus), (22, 11));
+
+    // 5. Mods::CMD press claims line 0 without disturbing existing selection, and Mods::ALT is preserved in ev.mods.
+    let sel_before_cmd = (rt.state.code.anchor, rt.state.code.focus);
+    let sel_count_before_cmd = rt.state.sel_events;
+    rt.state.events.clear();
+    rt.physical_input(PhysicalInput::Modifiers(Mods::CMD));
+    click_point(&mut rt, p0.0, p0.1);
+    rt.physical_input(PhysicalInput::Modifiers(Mods::NONE));
+    assert_eq!((rt.state.code.anchor, rt.state.code.focus), sel_before_cmd, "Cmd-claimed click preserves selection");
+    assert_eq!(rt.state.sel_events, sel_count_before_cmd);
+    assert_eq!(rt.state.breakpoints.last().copied(), Some(0));
+    assert!(rt.state.events.iter().all(|e| e.mods == Mods::CMD && e.mods.cmd));
+
+    rt.state.events.clear();
+    rt.physical_input(PhysicalInput::Modifiers(Mods::ALT));
+    click_point(&mut rt, p0.0, p0.1);
+    rt.physical_input(PhysicalInput::Modifiers(Mods::NONE));
+    assert!(rt.state.events.iter().all(|e| e.mods == Mods::ALT && e.mods.alt));
+    assert_eq!(rt.state.code.selected(), "alpha\n");
 }
 
 #[test]
@@ -250,8 +375,7 @@ fn code_editor_gutter_hit_test_respects_soft_wrap_continuations_first_line_and_c
         folds: Vec<FoldRange>,
         interactive_folds: bool,
         toggles: Vec<usize>,
-        presses: Vec<usize>,
-        drags: Vec<GutterEvent>,
+        events: Vec<GutterEvent>,
     }
 
     fn view(s: &S, _: &mut Cx<S>) -> El {
@@ -263,8 +387,10 @@ fn code_editor_gutter_hit_test_respects_soft_wrap_continuations_first_line_and_c
             .first_line(100)
             .folds(&s.folds)
             .on_edit(|st: &mut S| &mut st.code)
-            .on_gutter_press(|st: &mut S, line, _| st.presses.push(line))
-            .on_gutter_drag(|st: &mut S, ev, _| st.drags.push(ev));
+            .on_gutter_press(|st: &mut S, ev, _| {
+                st.events.push(ev);
+                false
+            });
         if s.interactive_folds {
             ed = ed.on_fold_toggle(|st: &mut S, line, _| {
                 st.toggles.push(line);
@@ -276,12 +402,12 @@ fn code_editor_gutter_hit_test_respects_soft_wrap_continuations_first_line_and_c
 
     let line0 = "let very_long_wrapped_line = compute_value(alpha, beta, gamma, delta);";
     let src = [
-        line0,         // 0 -> line 100 (soft-wraps across multiple visual rows)
-        "fn folded() {", // 1 -> line 101 (collapsed fold 1..=3)
+        line0,             // 0 -> line 100 (soft-wraps across multiple visual rows)
+        "fn folded() {",   // 1 -> line 101 (collapsed fold 1..=3)
         "    step_one();", // 2 -> line 102 (hidden)
-        "}",           // 3 -> line 103 (hidden)
-        "after();",    // 4 -> line 104
-        "tail()",      // 5 -> line 105
+        "}",               // 3 -> line 103 (hidden)
+        "after();",        // 4 -> line 104
+        "tail()",          // 5 -> line 105
     ]
     .join("\n");
 
@@ -291,8 +417,7 @@ fn code_editor_gutter_hit_test_respects_soft_wrap_continuations_first_line_and_c
             folds: vec![FoldRange::collapsed(1, 3)],
             interactive_folds: true,
             toggles: Vec::new(),
-            presses: Vec::new(),
-            drags: Vec::new(),
+            events: Vec::new(),
         },
         view,
         (260.0, 320.0),
@@ -321,32 +446,29 @@ fn code_editor_gutter_hit_test_respects_soft_wrap_continuations_first_line_and_c
     // 1. Clicking a soft-wrap continuation row hits source line 0 with first_line=100.
     click_point(&mut rt, p_cont.0, p_cont.1);
     assert_eq!(rt.state.code.selected(), format!("{line0}\n"));
-    assert_eq!(rt.state.presses, vec![0]);
-    assert_eq!(rt.state.drags[0].first_line, 100);
-    assert_eq!(rt.state.drags[0].line_number(), 100);
+    assert_eq!(rt.state.events[0].first_line, 100);
+    assert_eq!(rt.state.events[0].line_number(), 100);
+    assert_eq!(rt.state.events[0].line, 0);
 
-    // 2. Dragging between visual rows of the same wrapped line deduplicates Move and still fires press.
-    rt.state.presses.clear();
-    rt.state.drags.clear();
+    // 2. Dragging between visual rows of the same wrapped line deduplicates Move.
+    rt.state.events.clear();
     rt.pointer_down(p_row0.0, p_row0.1);
     rt.frame(1.0 / 60.0);
     rt.pointer_move(p_cont.0, p_cont.1);
     rt.frame(1.0 / 60.0);
     rt.pointer_up(p_cont.0, p_cont.1);
     settle(&mut rt);
-    assert_eq!(rt.state.presses, vec![0]);
     assert_eq!(
-        rt.state.drags.iter().map(|e| e.phase).collect::<Vec<_>>(),
-        vec![GutterPhase::Down, GutterPhase::Up]
+        rt.state.events.iter().map(|e| (e.phase, e.line)).collect::<Vec<_>>(),
+        vec![(GutterPhase::Down, 0), (GutterPhase::Up, 0)]
     );
 
     // 3. Clicking the number lane on a collapsed fold header selects header + entire concealed body.
-    rt.state.presses.clear();
-    rt.state.drags.clear();
+    rt.state.events.clear();
     click_point(&mut rt, p_fold_num.0, p_fold_num.1);
     assert_eq!(rt.state.code.selected(), "fn folded() {\n    step_one();\n}\n");
-    assert_eq!(rt.state.presses, vec![1]);
-    assert_eq!(rt.state.drags[0].line_number(), 101);
+    assert_eq!(rt.state.events[0].line, 1);
+    assert_eq!(rt.state.events[0].line_number(), 101);
 
     // 4. Dragging upward from collapsed header line 1 to line 0, then Shift+clicking line 4 below
     //    the fold normalizes the hidden anchor line back to fold header 1 so the fold header stays included.
@@ -359,9 +481,9 @@ fn code_editor_gutter_hit_test_respects_soft_wrap_continuations_first_line_and_c
     assert_eq!(rt.state.code.selected(), format!("{line0}\nfn folded() {{\n    step_one();\n}}\n"));
     assert!(rt.state.code.anchor > rt.state.code.focus, "upward drag from fold header creates backward selection");
 
-    rt.physical_input(PhysicalInput::Modifiers(Mods { shift: true, ..Mods::default() }));
+    rt.physical_input(PhysicalInput::Modifiers(Mods::SHIFT));
     click_point(&mut rt, p_line4.0, p_line4.1);
-    rt.physical_input(PhysicalInput::Modifiers(Mods::default()));
+    rt.physical_input(PhysicalInput::Modifiers(Mods::NONE));
     assert_eq!(
         rt.state.code.selected(),
         "fn folded() {\n    step_one();\n}\nafter();\n",
@@ -369,26 +491,23 @@ fn code_editor_gutter_hit_test_respects_soft_wrap_continuations_first_line_and_c
     );
 
     // 5. Clicking the visual row right below the collapsed fold hits source line 4 (line 104).
-    rt.state.presses.clear();
-    rt.state.drags.clear();
+    rt.state.events.clear();
     click_point(&mut rt, p_line4.0, p_line4.1);
     assert_eq!(rt.state.code.selected(), "after();\n");
-    assert_eq!(rt.state.presses, vec![4]);
-    assert_eq!(rt.state.drags[0].line_number(), 104);
+    assert_eq!(rt.state.events[0].line, 4);
+    assert_eq!(rt.state.events[0].line_number(), 104);
 
     // 6. When on_fold_toggle is None, clicking a visible fold marker must not fall through to gutter selection or callbacks.
     rt.update(|s, _| {
         s.interactive_folds = false;
-        s.presses.clear();
-        s.drags.clear();
+        s.events.clear();
     });
     settle(&mut rt);
     let sel_before_non_interactive_fold = (rt.state.code.anchor, rt.state.code.focus);
     let fx = fold1_rect[0] + fold1_rect[2] * 0.5;
     let fy = fold1_rect[1] + fold1_rect[3] * 0.5;
     click_point(&mut rt, fx, fy);
-    assert!(rt.state.presses.is_empty(), "non-interactive fold click must not fire on_gutter_press");
-    assert!(rt.state.drags.is_empty(), "non-interactive fold click must not fire on_gutter_drag");
+    assert!(rt.state.events.is_empty(), "non-interactive fold click must not fire on_gutter_press");
     assert_eq!(
         (rt.state.code.anchor, rt.state.code.focus),
         sel_before_non_interactive_fold,
@@ -396,31 +515,26 @@ fn code_editor_gutter_hit_test_respects_soft_wrap_continuations_first_line_and_c
     );
     assert!(rt.state.code.focused, "non-interactive fold click preserves editor focus");
 
-    // 7. With on_fold_toggle wired, clicking the fold-1 disclosure triangle toggles the fold without firing gutter press/drag or changing selection.
+    // 7. With on_fold_toggle wired, clicking the fold-1 disclosure triangle toggles the fold without firing gutter press or changing selection.
     rt.update(|s, _| s.interactive_folds = true);
     settle(&mut rt);
     let sel_before_fold = (rt.state.code.anchor, rt.state.code.focus);
-    rt.state.presses.clear();
-    rt.state.drags.clear();
+    rt.state.events.clear();
     click_point(&mut rt, fx, fy);
     assert_eq!(rt.state.toggles, vec![1], "fold triangle must still receive primary click");
-    assert!(rt.state.presses.is_empty(), "fold click must not trigger on_gutter_press");
-    assert!(rt.state.drags.is_empty(), "fold click must not trigger on_gutter_drag");
+    assert!(rt.state.events.is_empty(), "fold click must not trigger on_gutter_press");
     assert_eq!((rt.state.code.anchor, rt.state.code.focus), sel_before_fold, "fold click must not mutate selection");
     let expanded_nums = find_text(&rt, "gutter-numbers");
     assert!(expanded_nums.contains("\n102\n103\n"), "fold should expand: {expanded_nums:?}");
 }
 
 #[test]
-fn code_view_and_standalone_gutter_drive_line_selection_via_on_gutter_drag_and_press() {
+fn code_view_and_standalone_gutter_drive_line_selection_via_on_gutter_press() {
     struct S {
         code: TextEdit,
-        ed_presses: Vec<usize>,
         ed_sel: LineSelection<u32>,
-        cv_presses: Vec<usize>,
         cv_sel: LineSelection<u32>,
         cv_ended: Vec<Option<Lines<u32>>>,
-        lng_presses: Vec<usize>,
         lng_sel: LineSelection<u32>,
         lng_events: Vec<GutterEvent>,
     }
@@ -448,8 +562,10 @@ fn code_view_and_standalone_gutter_drive_line_selection_via_on_gutter_drag_and_p
                     .first_line(10)
                     .gutter_line_selection(false)
                     .on_edit(|st: &mut S| &mut st.code)
-                    .on_gutter_press(|st: &mut S, line, _| st.ed_presses.push(line))
-                    .on_gutter_drag(|st: &mut S, ev, _| step_sel(&mut st.ed_sel, ev, None))
+                    .on_gutter_press(|st: &mut S, ev, _| {
+                        step_sel(&mut st.ed_sel, ev, None);
+                        false
+                    })
                     .build(&k)
                     .key("ed"),
             )
@@ -457,9 +573,9 @@ fn code_view_and_standalone_gutter_drive_line_selection_via_on_gutter_drag_and_p
                 CodeView::new(SRC)
                     .width(Some(300.0))
                     .first_line(50)
-                    .on_gutter_press(|st: &mut S, line, _| st.cv_presses.push(line))
-                    .on_gutter_drag(|st: &mut S, ev, _| {
+                    .on_gutter_press(|st: &mut S, ev, _| {
                         step_sel(&mut st.cv_sel, ev, Some(&mut st.cv_ended));
+                        false
                     })
                     .build(&k)
                     .key("cv"),
@@ -468,10 +584,10 @@ fn code_view_and_standalone_gutter_drive_line_selection_via_on_gutter_drag_and_p
                 LineNumberGutter::new(SRC)
                     .first_line(200)
                     .pad_y(6.0)
-                    .on_gutter_press(|st: &mut S, line, _| st.lng_presses.push(line))
-                    .on_gutter_drag(|st: &mut S, ev, _| {
+                    .on_gutter_press(|st: &mut S, ev, _| {
                         st.lng_events.push(ev);
                         step_sel(&mut st.lng_sel, ev, None);
+                        false
                     })
                     .build(&k)
                     .key("lng"),
@@ -483,12 +599,9 @@ fn code_view_and_standalone_gutter_drive_line_selection_via_on_gutter_drag_and_p
     let mut rt = Runtime::new(
         S {
             code: initial_code,
-            ed_presses: Vec::new(),
             ed_sel: LineSelection::default(),
-            cv_presses: Vec::new(),
             cv_sel: LineSelection::default(),
             cv_ended: Vec::new(),
-            lng_presses: Vec::new(),
             lng_sel: LineSelection::default(),
             lng_events: Vec::new(),
         },
@@ -506,7 +619,6 @@ fn code_view_and_standalone_gutter_drive_line_selection_via_on_gutter_drag_and_p
     let ed_p3 = gutter_row_point(ed_g, PAD_Y, line_px, 3);
     click_point(&mut rt, ed_p1.0, ed_p1.1);
     assert_eq!((rt.state.code.anchor, rt.state.code.focus), (0, 0), "opt-out must not mutate TextEdit");
-    assert_eq!(rt.state.ed_presses, vec![1]);
     assert_eq!(rt.state.ed_sel.selected(), Some(Lines::line(11)));
 
     rt.pointer_down(ed_p1.0, ed_p1.1);
@@ -516,7 +628,6 @@ fn code_view_and_standalone_gutter_drive_line_selection_via_on_gutter_drag_and_p
     rt.pointer_up(ed_p3.0, ed_p3.1);
     settle(&mut rt);
     assert_eq!((rt.state.code.anchor, rt.state.code.focus), (0, 0));
-    assert_eq!(rt.state.ed_presses, vec![1], "drag must not fire on_gutter_press");
     assert_eq!(rt.state.ed_sel.selected(), Some(Lines { start: 11, end: 13 }));
 
     // 2. CodeView drives LineSelection across click, re-click unselect, drag, and cancel.
@@ -527,27 +638,24 @@ fn code_view_and_standalone_gutter_drive_line_selection_via_on_gutter_drag_and_p
     let cv_p3 = gutter_row_point(cv_g, PAD_Y, line_px, 3);
 
     click_point(&mut rt, cv_p1.0, cv_p1.1);
-    assert_eq!(rt.state.cv_presses, vec![1]);
     assert_eq!(rt.state.cv_sel.selected(), Some(Lines::line(51)));
     assert_eq!(rt.state.cv_ended, vec![Some(Lines::line(51))]);
 
     // Re-clicking the sole selected line unselects it in LineSelection.
     click_point(&mut rt, cv_p1.0, cv_p1.1);
-    assert_eq!(rt.state.cv_presses, vec![1, 1]);
     assert_eq!(rt.state.cv_sel.selected(), None);
     assert_eq!(rt.state.cv_ended, vec![Some(Lines::line(51)), None]);
 
-    // Dragging line 0 -> line 2 selects 50..=52 without firing on_gutter_press.
+    // Dragging line 0 -> line 2 selects 50..=52.
     rt.pointer_down(cv_p0.0, cv_p0.1);
     rt.frame(1.0 / 60.0);
     rt.pointer_move(cv_p2.0, cv_p2.1);
     rt.frame(1.0 / 60.0);
     rt.pointer_up(cv_p2.0, cv_p2.1);
     settle(&mut rt);
-    assert_eq!(rt.state.cv_presses, vec![1, 1]);
     assert_eq!(rt.state.cv_sel.selected(), Some(Lines { start: 50, end: 52 }));
 
-    // Cancelling a drag restores 50..=52 and does not fire on_gutter_press.
+    // Cancelling a drag restores 50..=52.
     rt.pointer_down(cv_p1.0, cv_p1.1);
     rt.frame(1.0 / 60.0);
     rt.pointer_move(cv_p3.0, cv_p3.1);
@@ -555,7 +663,6 @@ fn code_view_and_standalone_gutter_drive_line_selection_via_on_gutter_drag_and_p
     rt.cancel_pointer();
     settle(&mut rt);
     assert_eq!(rt.state.cv_sel.selected(), Some(Lines { start: 50, end: 52 }));
-    assert_eq!(rt.state.cv_presses, vec![1, 1]);
 
     // 3. Standalone LineNumberGutter drives LineSelection with custom pad_y, first_line, and Shift+click.
     let lng_g = find_el(&rt, "lng").expect("standalone gutter").rect;
@@ -563,17 +670,16 @@ fn code_view_and_standalone_gutter_drive_line_selection_via_on_gutter_drag_and_p
     let lng_p2 = gutter_row_point(lng_g, 6.0, line_px, 2);
 
     click_point(&mut rt, lng_p2.0, lng_p2.1);
-    assert_eq!(rt.state.lng_presses, vec![2]);
     assert_eq!(rt.state.lng_sel.selected(), Some(Lines::line(202)));
     let first_ev = rt.state.lng_events[0];
     assert_eq!(first_ev.line_number(), 202);
     assert_eq!(first_ev.anchor_line_number(), 202);
+    assert_eq!(first_ev.mods, Mods::NONE);
     assert_eq!(first_ev.to_line_event(), LineEvent::Press { at: 202, column: Column::Numbers, shift: false });
 
-    rt.physical_input(PhysicalInput::Modifiers(Mods { shift: true, ..Mods::default() }));
+    rt.physical_input(PhysicalInput::Modifiers(Mods::SHIFT));
     click_point(&mut rt, lng_p0.0, lng_p0.1);
-    rt.physical_input(PhysicalInput::Modifiers(Mods::default()));
-    assert_eq!(rt.state.lng_presses, vec![2, 0]);
+    rt.physical_input(PhysicalInput::Modifiers(Mods::NONE));
     assert_eq!(rt.state.lng_sel.selected(), Some(Lines { start: 202, end: 200 }));
 
     // 4. GutterEvent::to_line_event saturates huge line numbers to u32::MAX cleanly.
@@ -583,7 +689,7 @@ fn code_view_and_standalone_gutter_drive_line_selection_via_on_gutter_drag_and_p
         line: usize::MAX,
         first_line: 1,
         clicks: 1,
-        shift: true,
+        mods: Mods::SHIFT,
     };
     assert_eq!(huge.line_number(), usize::MAX);
     assert_eq!(huge.to_line_event(), LineEvent::Press { at: u32::MAX, column: Column::Numbers, shift: true });

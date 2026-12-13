@@ -3,7 +3,7 @@ use std::panic::Location;
 use rune::{Color, LineFill, SelectionStyle, Span, TextHighlight, TextStyle};
 
 use super::fold::{FoldLabelsFn, FoldToggleFn};
-use super::gutter::{GutterDragFn, GutterPressFn, resolve_gutter_width_with_folds};
+use super::gutter::{GutterPressFn, resolve_gutter_width_with_folds};
 use super::highlight::{HighlightSource, resolve_spans};
 use super::{CodeLayoutHandle, FoldRange, PAD_X, PAD_Y};
 use crate::syntax::{SyntaxTheme, hash_of};
@@ -46,7 +46,6 @@ pub(crate) struct CodeSurfaceOpts {
     pub(crate) on_fold_toggle: Option<FoldToggleFn>,
     pub(crate) fold_labels: Option<FoldLabelsFn>,
     pub(crate) on_gutter_press: Option<GutterPressFn>,
-    pub(crate) on_gutter_drag: Option<GutterDragFn>,
     pub(crate) layout_handle: Option<CodeLayoutHandle>,
 }
 
@@ -80,7 +79,6 @@ impl CodeSurfaceOpts {
             on_fold_toggle: None,
             fold_labels: None,
             on_gutter_press: None,
-            on_gutter_drag: None,
             layout_handle: None,
         }
     }
@@ -471,20 +469,18 @@ macro_rules! impl_code_surface_builders {
             self
         }
 
-        /// Invoked with the 0-based source line index on a non-cancelled primary gutter click when
-        /// the pointer does not drag onto another line.
-        pub fn on_gutter_press<S: 'static>(mut self, f: impl Fn(&mut S, usize, &mut rune::Tx) + 'static) -> Self {
-            self.surface.on_gutter_press = Some(crate::code_editor::gutter::erase_gutter_press(f));
-            self
-        }
-
-        /// Invoked across primary pointer gestures on the gutter (`Down`, deduplicated `Move`,
-        /// `Up`, and `Cancel`).
-        pub fn on_gutter_drag<S: 'static>(
+        /// Intercepts primary pointer gestures on the gutter (`Down`, deduplicated `Move`, `Up`,
+        /// and `Cancel`).
+        ///
+        /// Return `true` on [`GutterPhase::Down`](crate::code_editor::GutterPhase::Down) to claim
+        /// the gesture and suppress [`CodeEditor`](crate::code_editor::CodeEditor)'s built-in
+        /// gutter line selection and focus changes for the entire gesture; return `false` to fall
+        /// through.
+        pub fn on_gutter_press<S: 'static>(
             mut self,
-            f: impl Fn(&mut S, crate::code_editor::GutterEvent, &mut rune::Tx) + 'static,
+            f: impl Fn(&mut S, crate::code_editor::GutterEvent, &mut rune::Tx) -> bool + 'static,
         ) -> Self {
-            self.surface.on_gutter_drag = Some(crate::code_editor::gutter::erase_gutter_drag(f));
+            self.surface.on_gutter_press = Some(crate::code_editor::gutter::erase_gutter_press(f));
             self
         }
 

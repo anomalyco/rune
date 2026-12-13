@@ -183,8 +183,7 @@ impl CodeEditor {
 
     /// Selects full logical lines on primary gutter press and drag (`true` by default).
     ///
-    /// Disable when handling gutter gestures exclusively via [`Self::on_gutter_press`] or
-    /// [`Self::on_gutter_drag`].
+    /// Disable when handling gutter gestures exclusively via [`Self::on_gutter_press`].
     pub fn gutter_line_selection(mut self, on: bool) -> Self {
         self.gutter_line_selection = on;
         self
