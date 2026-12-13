@@ -489,23 +489,31 @@ impl Gpu {
     }
 
     /// Builds a `wgpu::InstanceDescriptor` for `backends`. Strips `VALIDATION_INDIRECT_CALL`
-    /// everywhere and `DEBUG` on Android by default (before honoring `WGPU_*` environment
-    /// overrides via [`wgpu::InstanceFlags::with_env`]) so Android debug APKs do not enable
-    /// `VK_EXT_debug_utils` and crash in drivers' `vkSetDebugUtilsObjectNameEXT` (#6788). When
-    /// `allow_noncompliant` is true, `ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER` is set so Vulkan
-    /// drivers reporting conformance version `0.0.0.0` (such as Mesa Honeykrisp/Aurora on Apple
-    /// silicon Linux) are enumerated.
+    /// everywhere and strips `DEBUG` by default on Android (unless opted back in via `WGPU_DEBUG`
+    /// or `WGPU_INSTANCE_FLAGS`) so Android debug APKs do not enable `VK_EXT_debug_utils` and
+    /// crash in drivers' `vkSetDebugUtilsObjectNameEXT` (#6788). Desktop and Web `InstanceFlags`
+    /// remain unchanged from wgpu's build-config defaults. When `allow_noncompliant` is true,
+    /// `ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER` is set so Vulkan drivers reporting conformance
+    /// version `0.0.0.0` (such as Mesa Honeykrisp/Aurora on Apple silicon Linux) are enumerated.
     fn instance_descriptor(
         backends: wgpu::Backends,
         allow_noncompliant: bool,
     ) -> wgpu::InstanceDescriptor {
         let mut descriptor = policy::base_instance_descriptor(backends);
         descriptor.backends = backends;
+        #[cfg(target_os = "android")]
+        let (wgpu_debug, wgpu_instance_flags) = (
+            crate::env::var("WGPU_DEBUG"),
+            crate::env::var("WGPU_INSTANCE_FLAGS"),
+        );
+        #[cfg(not(target_os = "android"))]
+        let (wgpu_debug, wgpu_instance_flags): (Option<String>, Option<String>) = (None, None);
         descriptor.flags = policy::resolve_instance_flags(
             descriptor.flags,
             cfg!(target_os = "android"),
             allow_noncompliant,
-            wgpu::InstanceFlags::with_env,
+            wgpu_debug.as_deref(),
+            wgpu_instance_flags.as_deref(),
         );
         // An HWND's DXGI swapchain is opaque only; DirectComposition composites alpha on every GPU.
         // Honour `WGPU_DX12_PRESENTATION_SYSTEM` (`hwnd` enables RenderDoc and Wine/Proton).
