@@ -120,8 +120,7 @@ fn a_detour_keeps_its_dashes_on_their_side_of_the_cut_and_its_heads_on_the_ports
         .stroke([[12.0, 25.0], [15.0, 25.0]], 1.5, Color::WHITE)
         .stroke([[90.0, 5.0], [93.0, 5.0]], 1.5, Color::WHITE)
         .fill([[100.0, 5.0], [92.0, 2.0], [92.0, 8.0]], Color::WHITE)
-        .fill([[10.0, 5.0], [18.0, 2.0], [18.0, 8.0]], Color::WHITE)
-        .fill([[40.0, 35.0], [60.0, 35.0], [60.0, 45.0]], Color::WHITE);
+        .fill([[10.0, 5.0], [18.0, 2.0], [18.0, 8.0]], Color::WHITE);
     let ports = [[0.0, 0.0, 10.0, 10.0], [100.0, 0.0, 10.0, 10.0], [40.0, 35.0, 20.0, 10.0]];
     let mut frames = ports;
     frames[1][0] += 50.0;
@@ -134,11 +133,10 @@ fn a_detour_keeps_its_dashes_on_their_side_of_the_cut_and_its_heads_on_the_ports
     assert!(point(2)[0] > 12.0, "the far dash must follow the target, not the nearer source");
     assert_eq!(point(4), [150.0, 5.0]);
     assert_eq!(point(5), [10.0, 5.0]);
-    assert_eq!(point(6), [40.0, 35.0]);
 }
 
 #[test]
-fn dashed_turn_keeps_both_heads_and_the_chip_in_paint_order() {
+fn dashed_turn_keeps_both_heads_on_the_path_and_the_chip_on_its_label() {
     use super::turn::{Pose, Presenter};
 
     let layout = |dir: &str| {
@@ -150,9 +148,14 @@ fn dashed_turn_keeps_both_heads_and_the_chip_in_paint_order() {
         let frames = nodes.map(|p| [p.at[0] - edge.at[0], p.at[1] - edge.at[1], p.size[0], p.size[1]]);
         let i = scene.label_keys.iter().position(|(key, _)| key == "e:A>B.t0").unwrap();
         let l = &scene.labels[i];
-        let tag = [l.at[0] - edge.at[0] - 1.0, l.at[1] - edge.at[1], l.size[0] + 2.0, l.size[1]];
+        let mut label = super::Tag::new(l);
+        let mut path = edge.shape.clone();
+        let tag = label.take_chip(&mut path, edge.at);
+        let ([x, _, w, _], chip) = label.chip.unwrap();
+        let [Op::Fill { points, .. }] = chip.ops.as_slice() else { panic!("lost label") };
+        assert!(points.iter().all(|p| p[0] >= x - 5.0 && p[0] <= x + w + 5.0));
         let (p, pose) = Presenter::new(edge, nodes, frames, Some(tag)).unwrap();
-        (p, pose, edge.shape.clone(), frames, tag)
+        (p, pose, path, frames, tag)
     };
     let (_, a, _, _, _) = layout("LR");
     let (p, b, shape, mut frames, tag) = layout("TD");
@@ -160,15 +163,13 @@ fn dashed_turn_keeps_both_heads_and_the_chip_in_paint_order() {
     frames[0][0] -= 50.0;
     frames[1][0] += 50.0;
     let mut out = Shape::new();
-    assert!(p.draw(&Pose::mix(&a, &b, 0.5), &shape, &mut out, frames, 1.0, Some((tag, tag))));
-    let (dashes, heads) = out.ops.split_at(out.ops.len() - 3);
+    assert!(p.draw(&Pose::mix(&a, &b, 0.5), &shape, &mut out, frames, 1.0, Some(tag)));
+    let (dashes, heads) = out.ops.split_at(out.ops.len() - 2);
     assert!(dashes.len() >= 4);
     assert!(dashes.iter().all(|op| matches!(op, Op::Stroke { cap: LineCap::Butt, .. })));
-    let [Op::Fill { points: end, .. }, Op::Fill { points: start, .. }, chip] = heads else { panic!("lost heads") };
+    let [Op::Fill { points: end, .. }, Op::Fill { points: start, .. }] = heads else { panic!("lost heads") };
     for (tip, [x, y, w, h]) in [(end[0], frames[1]), (start[0], frames[0])] {
         assert!((x..=x + w).contains(&tip[0]) && (y..=y + h).contains(&tip[1]));
     }
-    let Op::Fill { points, .. } = chip else { panic!("lost label") };
-    assert!(points.iter().all(|p| p[0] >= tag[0] - 5.0 && p[0] <= tag[0] + tag[2] + 5.0));
     assert_all_points_finite(&out);
 }

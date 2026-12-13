@@ -177,18 +177,18 @@ impl Scene {
             .absolute(0.0, 0.0)
             .size(self.size[0], self.size[1])
             .transition(Transition::none());
-        let tags: std::collections::HashMap<_, _> = self.label_keys.iter().zip(&self.labels)
+        let mut tags: std::collections::HashMap<_, _> = self.label_keys.iter().zip(&self.labels)
             .filter(|((_, kind), _)| streaming && *kind == Some(Kind::Edge))
-            .filter_map(|((key, _), label)| Some((key.strip_suffix(".t0")?, label)))
+            .filter_map(|((key, _), label)| Some((key.strip_suffix(".t0")?, edge::Tag::new(label))))
             .collect();
         for p in &self.pieces {
             // Shapes and lines draw what the labels and the figure's description say.
             let mut piece = p.el(streaming, scale);
             if streaming && p.kind == Some(Kind::Edge) {
-                piece = edge::linked(piece, p, &nodes, tags.get(p.key.as_str()).copied(), scale);
+                piece = edge::linked(piece, p, &nodes, tags.get_mut(p.key.as_str()), scale);
             }
             if streaming && p.kind == Some(Kind::Node) {
-                piece = piece.paint_order(1);
+                piece = piece.paint_order(2);
             }
             body = body.child(fitted(piece, rank).a11y_hidden());
         }
@@ -230,6 +230,16 @@ impl Scene {
             if streaming && delay > 0.0 {
                 t = t.enter_delay(delay);
             }
+            if streaming && *kind == Some(Kind::Edge) {
+                // Chips follow all paths at order 0. All edge text comes next,
+                // then nodes with their text, then the hover overlays.
+                if let Some(tag) = key.strip_suffix(".t0").and_then(|id| tags.remove(id))
+                    && let Some(chip) = tag.paper(key, scale)
+                {
+                    body = body.child(chip);
+                }
+                t = t.paint_order(1);
+            }
             if streaming && *kind == Some(Kind::Node) {
                 // Keep a node's text on the same solid paper as its outline. A connector
                 // (including the chip) passing under that node cannot show through the text.
@@ -248,7 +258,7 @@ impl Scene {
                         .transition(enter)
                         .child(t.offset(0.0, 0.0).scale(1.0).transition(Transition::none()));
                 }
-                t = t.paint_order(1);
+                t = t.paint_order(2);
             }
             body = body.child(fitted(t, [rank[1], rank[0]]));
         }
@@ -291,7 +301,7 @@ impl Scene {
                 Transition::none()
             };
             body = body.child(
-                el().key(s.key.clone()).paint_order(2)
+                el().key(s.key.clone()).paint_order(3)
                     .absolute(0.0, 0.0)
                     .offset(r[0] * scale, r[1] * scale)
                     .size(r[2] * scale, r[3] * scale)

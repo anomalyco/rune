@@ -369,6 +369,8 @@ fn painted_port_slides_at_120_hz() {
     }
 
     let mut rt = Runtime::new((LOOP.to_owned(), false), green, (960.0, 900.0), Env::new(true, 1.0));
+    rt.set_srgb_blend(true);
+    rune::render::cpu_boot::attach_text(rt.paint_buffers_mut().atlas);
     let (mut mix, mut velocity, mut goal) = (0.0, 0.0, 0.0);
     let spring = rune::Spring::new(0.24, 0.0);
     for k in 0..=255 {
@@ -381,6 +383,9 @@ fn painted_port_slides_at_120_hz() {
         }
         let dt = if k == 0 { 0.0 } else { 1.0 / 120.0 };
         rt.frame(dt);
+        if matches!(k, 0 | 6 | 75 | 81 | 156 | 164 | 172 | 255) {
+            assert_routes_behind_text(&mut rt, k);
+        }
         (mix, velocity) = spring.sample(mix, velocity, goal, dt as f32);
         let mut green = rt.instances.iter().filter(|i| i.fill[1] > 0.9 && i.fill[0] < 0.1);
         let mut lines = Vec::new();
@@ -428,6 +433,40 @@ fn painted_port_slides_at_120_hz() {
         for [u, v] in pts.into_iter().chain(lines.iter().flat_map(|&[a,b,c,d]| [[a,b], [c,d]])) {
             assert!((ex..=ex + ew).contains(&u) && (ey..=ey + eh).contains(&v), "frame {k}: culled ink");
             assert!(u <= l || u >= l + width || v <= t || v >= t + height, "frame {k}: ink covers text");
+        }
+    }
+}
+
+/// An edge can cross a different edge's label even while its own cut is
+/// perfect. Removing all route ink must leave the pixels under every word
+/// identical, including when the offending route comes last in draw order.
+fn assert_routes_behind_text(rt: &mut Runtime<(String, bool)>, frame: usize) {
+    use rune::render::cpu_boot::{Scene, Target, fill_masks, paint};
+
+    let labels = rt.elements().into_iter()
+        .filter(|e| e.key.as_deref().is_some_and(|key| key.ends_with(".t0")))
+        .collect::<Vec<_>>();
+    assert_eq!(labels.len(), 8);
+    let buf = rt.paint_buffers_mut();
+    fill_masks(buf.atlas, 1);
+    let mut hidden = buf.instances.to_vec();
+    for i in &mut hidden {
+        if i.fill[1] > 0.9 && i.fill[0] < 0.1 {
+            i.fill = [0.0; 4];
+        }
+    }
+    let [actual, bare] = [buf.instances, &hidden[..]].map(|instances| {
+        let mut pixels = vec![0; 960 * 900 * 4];
+        let scene = Scene::new(instances, buf.atlas, buf.images, (960, 900), [0.0; 4]).srgb_blend(true);
+        paint(&scene, &mut Target::new(&mut pixels, 960, 900), 1).unwrap();
+        pixels
+    });
+    assert!(actual != bare, "no visible routes at frame {frame}");
+    for label in labels {
+        let [x, y, w, h] = label.rect;
+        for row in y.ceil() as usize..(y + h).floor() as usize {
+            let line = (row * 960 + x.ceil() as usize) * 4..(row * 960 + (x + w).floor() as usize) * 4;
+            assert!(actual[line.clone()] == bare[line], "frame {frame}: route over {:?} at y={row}", label.key);
         }
     }
 }

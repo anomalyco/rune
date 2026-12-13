@@ -296,7 +296,7 @@ impl Presenter {
         out: &mut Shape,
         frames: [Rect; 2],
         fit: f32,
-        tag: Option<(Rect, Rect)>,
+        tag: Option<Rect>,
     ) -> bool {
         if !pose.moving {
             return false;
@@ -306,7 +306,7 @@ impl Presenter {
         let [p, q] = [0, 1].map(|i| sub(tips[i], mul(dirs[i], pose.inset[i] * fit)));
         let (d, e) = (mul(dirs[0], -1.0), dirs[1]);
         let pen = &shape.ops[0];
-        if let Some((_, frame)) = tag {
+        if let Some(frame) = tag {
             let gap = label_box(frame, fit);
             let [l, r] = pose.cuts.map(|s| cut_point(s, gap));
             let [x, y, w, h] = gap;
@@ -317,8 +317,7 @@ impl Presenter {
             pose.spans[0].draw(out, pen, [p, q], [d, e], fit, None);
         }
         let heads = self.route.end_head.clone();
-        let stop = shape.ops.len() - usize::from(tag.is_some());
-        for (i, range) in [(1, heads.clone()), (0, heads.end..stop)] {
+        for (i, range) in [(1, heads.clone()), (0, heads.end..shape.ops.len())] {
             let (tip, dir) = self.route.tips[i];
             let (sin, cos) = (pose.angles[i] - angle(dir)).sin_cos();
             for op in &shape.ops[range] {
@@ -330,11 +329,6 @@ impl Presenter {
                 }
                 out.ops.push(op);
             }
-        }
-        if let Some((text, frame)) = tag {
-            let mut chip = shape.ops.last().unwrap().clone();
-            super::project(std::slice::from_mut(&mut chip), [text; 2], [frame; 2]);
-            out.ops.push(chip);
         }
         true
     }
