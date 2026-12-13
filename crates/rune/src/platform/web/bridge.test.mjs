@@ -3468,6 +3468,328 @@ test('syncVisualViewport with appHandlesKeyboard keeps translateY=0 across offse
     }
 });
 
+test('iOS flick-down realigns stuck visualViewport pan with focus retained, defers active touch, catches delayed UIKeyboardDidHide in bounded 3-shot settle, and skips pinch-zoom/clickThrough/embedded/page', async () => {
+    const origRaf = Object.getOwnPropertyDescriptor(globalThis, 'requestAnimationFrame');
+    const origCancelRaf = Object.getOwnPropertyDescriptor(globalThis, 'cancelAnimationFrame');
+    const origSetTimeout = globalThis.setTimeout;
+    const origClearTimeout = globalThis.clearTimeout;
+
+    let now = 0;
+    let nextId = 1;
+    const rafs = new Map();
+    const timers = new Map();
+    const makeFakeClock = () => {
+        now = 0;
+        rafs.clear();
+        timers.clear();
+        Object.defineProperty(globalThis, 'requestAnimationFrame', {
+            value: fn => {
+                const id = nextId++;
+                rafs.set(id, { at: now + 16, fn });
+                return id;
+            },
+            configurable: true,
+        });
+        Object.defineProperty(globalThis, 'cancelAnimationFrame', {
+            value: id => { rafs.delete(id); },
+            configurable: true,
+        });
+        globalThis.setTimeout = (fn, ms = 0) => {
+            const id = nextId++;
+            timers.set(id, { at: now + Math.max(0, ms), delay: ms, fn });
+            return id;
+        };
+        globalThis.clearTimeout = id => { timers.delete(id); };
+    };
+    const flushNextRaf = () => {
+        const entry = [...rafs.entries()][0];
+        if (!entry) return false;
+        const [id, item] = entry;
+        rafs.delete(id);
+        now = Math.max(now, item.at);
+        item.fn(now);
+        return true;
+    };
+    const flushNextTimer = () => {
+        const sorted = [...timers.entries()].sort((a, b) => a[1].at - b[1].at);
+        if (!sorted.length) return null;
+        const [id, item] = sorted[0];
+        timers.delete(id);
+        now = Math.max(now, item.at);
+        item.fn();
+        return item.delay;
+    };
+
+    try {
+        makeFakeClock();
+
+        // 1. iOS flick-down with focus retained (win.scrollY === 0, offsetTop === 294, height: 362 -> 699).
+        coarsePointer = true;
+        const { doc, win, body } = installDom({ platform: 'iPhone' });
+        globalThis.innerWidth = 390;
+        globalThis.innerHeight = 699;
+        win.innerHeight = 699;
+        win.scrollX = 0;
+        win.scrollY = 0;
+        const vv = Object.assign(new FakeNode('visualViewport'), {
+            offsetLeft: 0,
+            offsetTop: 294,
+            width: 390,
+            height: 362,
+            scale: 1,
+        });
+        win.visualViewport = vv;
+        const canvas = doc.createElement('canvas');
+        body.append(canvas);
+        const h = bridge.mount(canvas, () => {}, false, false, false);
+        await Promise.resolve();
+        assert.equal(vv.listeners.get('resize')?.length, 1);
+        assert.equal(vv.listeners.get('scroll')?.length, 1);
+
+        let scrollCalls = 0;
+        let unlockedAt = 0;
+        win.scrollTo = (x, y) => {
+            scrollCalls++;
+            if (now >= unlockedAt) {
+                win.scrollX = x;
+                win.scrollY = y;
+                vv.offsetLeft = 0;
+                vv.offsetTop = 0;
+            }
+        };
+
+        // Focus composer and open keyboard (height = 362, offsetTop = 294): keyboard is open, so no reset.
+        bridge.sync(h, 'composer', 'draft', 0, 5, 5, false);
+        bridge.activate(h);
+        assert.equal(doc.activeElement, h.textarea);
+        bridge.syncVisualViewport(h, 294, 656, 699, true, false);
+        vv.dispatchEvent({ type: 'resize' });
+        assert.equal(scrollCalls, 0, 'open keyboard pan must not trigger scrollTo');
+        assert.equal(rafs.size, 0);
+        assert.equal(timers.size, 0);
+
+        // Keyboard flicked down synchronously while focus stays on textarea: snaps immediately with 0 timers.
+        vv.height = 699;
+        bridge.syncVisualViewport(h, 294, 699, 699, true, true);
+        assert.equal(scrollCalls, 1, 'stuck closed-keyboard pan must call window.scrollTo(0, 0)');
+        assert.equal(vv.offsetTop, 0);
+        assert.equal(doc.activeElement, h.textarea, 'focus stays retained on composer');
+        assert.equal(rafs.size, 0, 'synchronous realignment schedules 0 rAFs');
+        assert.equal(timers.size, 0, 'synchronous realignment schedules 0 timers');
+
+        // Aligned visualViewport events schedule 0 rAFs and 0 timers.
+        vv.dispatchEvent({ type: 'scroll' });
+        assert.equal(scrollCalls, 1);
+        assert.equal(rafs.size, 0);
+        assert.equal(timers.size, 0);
+
+        // 2. Active-touch deferral + delayed UIKeyboardDidHide unlock at t = 250 ms caught by 350 ms shot.
+        scrollCalls = 0;
+        now = 0;
+        unlockedAt = 250;
+        vv.offsetTop = 294;
+        vv.height = 362;
+        win.dispatchEvent({ type: 'pointerdown', target: canvas, pointerId: 7, pointerType: 'touch', button: 0 });
+        vv.height = 699;
+        vv.dispatchEvent({ type: 'resize' });
+        bridge.syncVisualViewport(h, 294, 699, 699, true, true);
+        assert.equal(scrollCalls, 0, 'active touch must defer scrollTo(0, 0)');
+        assert.equal(rafs.size, 0);
+        assert.equal(timers.size, 0);
+
+        // Lifting the finger at t = 0 fires immediate attempt (still locked -> schedules rAF shot).
+        win.dispatchEvent({ type: 'pointerup', target: canvas, pointerId: 7, pointerType: 'touch', button: 0 });
+        assert.equal(scrollCalls, 1, 'touch release attempts immediate realignment');
+        assert.equal(vv.offsetTop, 294, 'still locked before UIKeyboardDidHide');
+        assert.equal(rafs.size, 1, 'schedules shot 1 (rAF)');
+        assert.equal(timers.size, 0);
+
+        // Shot 1 (rAF at t = 16 ms): still locked (< 250 ms) -> schedules 120 ms timer.
+        assert.equal(flushNextRaf(), true);
+        assert.equal(scrollCalls, 2);
+        assert.equal(vv.offsetTop, 294);
+        assert.equal(rafs.size, 0);
+        assert.equal(timers.size, 1);
+
+        // Shot 2 (120 ms timer at t = 136 ms): still locked (< 250 ms) -> schedules 350 ms timer.
+        assert.equal(flushNextTimer(), 120);
+        assert.equal(scrollCalls, 3);
+        assert.equal(vv.offsetTop, 294);
+        assert.equal(timers.size, 1);
+
+        // Shot 3 (350 ms timer at t = 486 ms >= 250 ms unlock): realigns and schedules 0 further timers.
+        assert.equal(flushNextTimer(), 350);
+        assert.equal(scrollCalls, 4);
+        assert.equal(vv.offsetTop, 0);
+        assert.equal(rafs.size, 0);
+        assert.equal(timers.size, 0, '0 further timers after 350 ms shot aligns');
+
+        // 3. Hidden-field blur in checkFieldBlur triggers resetAppScrollDrift.
+        scrollCalls = 0;
+        unlockedAt = 0;
+        vv.offsetTop = 180;
+        doc.activeElement = body;
+        h.textarea.dispatchEvent({ type: 'blur' });
+        await Promise.resolve();
+        assert.equal(scrollCalls, 1, 'hidden-field blur realigns displaced visualViewport');
+        assert.equal(vv.offsetTop, 0);
+
+        // 3b. Repeated visualViewport scroll/resize events while a retry is pending or after exhaustion
+        // execute strictly 1 immediate + 3 retry scrollTo(0, 0) calls per displacement episode, and do not
+        // restart until a new alignment/keyboard-open/pinch-zoom/interaction episode resets exhaustion.
+        scrollCalls = 0;
+        now = 0;
+        unlockedAt = Infinity;
+        vv.scale = 1;
+        vv.height = 699;
+        vv.offsetTop = 294;
+        vv.dispatchEvent({ type: 'resize' });
+        assert.equal(scrollCalls, 1, 'episode starts with 1 immediate scrollTo(0, 0)');
+        assert.equal(rafs.size, 1);
+        // Repeated events while rAF is pending must NOT call scrollTo again.
+        for (let i = 0; i < 4; i++) {
+            vv.dispatchEvent({ type: 'scroll' });
+            vv.dispatchEvent({ type: 'resize' });
+        }
+        assert.equal(scrollCalls, 1, 'pending rAF suppresses duplicate scrollTo calls on viewport bursts');
+        assert.equal(rafs.size, 1);
+        assert.equal(timers.size, 0);
+
+        // Shot 1 (rAF): call #2 -> schedules 120 ms timer; bursts while timer pending do not call scrollTo.
+        assert.equal(flushNextRaf(), true);
+        assert.equal(scrollCalls, 2);
+        assert.equal(timers.size, 1);
+        vv.dispatchEvent({ type: 'scroll' });
+        vv.dispatchEvent({ type: 'resize' });
+        assert.equal(scrollCalls, 2, 'pending 120 ms timer suppresses duplicate scrollTo calls');
+
+        // Shot 2 (120 ms): call #3 -> schedules 350 ms timer; bursts while timer pending do not call scrollTo.
+        assert.equal(flushNextTimer(), 120);
+        assert.equal(scrollCalls, 3);
+        assert.equal(timers.size, 1);
+        vv.dispatchEvent({ type: 'scroll' });
+        bridge.syncVisualViewport(h, 294, 699, 699, true, true);
+        assert.equal(scrollCalls, 3, 'pending 350 ms timer suppresses duplicate scrollTo calls');
+
+        // Shot 3 (350 ms): call #4 -> latches exhaustion with 0 further timers.
+        assert.equal(flushNextTimer(), 350);
+        assert.equal(scrollCalls, 4, 'bounded episode runs strictly 1 immediate + 3 retries');
+        assert.equal(rafs.size, 0);
+        assert.equal(timers.size, 0);
+
+        // Further repeated viewport events after exhaustion must NOT restart another sequence.
+        for (let i = 0; i < 5; i++) {
+            vv.dispatchEvent({ type: 'scroll' });
+            vv.dispatchEvent({ type: 'resize' });
+            bridge.syncVisualViewport(h, 294, 699, 699, true, true);
+        }
+        assert.equal(scrollCalls, 4, 'exhausted episode must not restart on repeated viewport events');
+        assert.equal(rafs.size, 0);
+        assert.equal(timers.size, 0);
+
+        // Opening the keyboard clears exhaustion so a subsequent close starts a fresh episode.
+        vv.height = 362;
+        vv.dispatchEvent({ type: 'resize' });
+        unlockedAt = 0;
+        vv.height = 699;
+        vv.dispatchEvent({ type: 'resize' });
+        assert.equal(scrollCalls, 5, 'keyboard open/close starts a fresh realignment episode');
+        assert.equal(vv.offsetTop, 0);
+        assert.equal(rafs.size, 0);
+        assert.equal(timers.size, 0);
+
+        // 3c. Non-touch (mouse & pen) presses outside bridge-owned targets defer realignment until pointerup.
+        for (const [pointerType, pointerId] of [['mouse', 11], ['pen', 12]]) {
+            scrollCalls = 0;
+            unlockedAt = 0;
+            vv.scale = 1;
+            vv.height = 699;
+            vv.offsetTop = 210;
+            win.dispatchEvent({ type: 'pointerdown', target: body, pointerId, pointerType, button: 0 });
+            vv.dispatchEvent({ type: 'resize' });
+            vv.dispatchEvent({ type: 'scroll' });
+            bridge.syncVisualViewport(h, 210, 699, 699, true, true);
+            assert.equal(scrollCalls, 0, `active ${pointerType} press outside canvas must defer scrollTo(0, 0)`);
+            assert.equal(rafs.size, 0);
+            assert.equal(timers.size, 0);
+            win.dispatchEvent({ type: 'pointerup', target: body, pointerId, pointerType, button: 0 });
+            assert.equal(scrollCalls, 1, `${pointerType} pointerup outside canvas triggers deferred realignment`);
+            assert.equal(vv.offsetTop, 0);
+            assert.equal(rafs.size, 0);
+            assert.equal(timers.size, 0);
+        }
+
+        // 4. Pinch-zoom (scale = 2) never calls scrollTo(0, 0) and cancels any pending settle timer.
+        scrollCalls = 0;
+        unlockedAt = Infinity;
+        vv.scale = 1;
+        vv.offsetTop = 294;
+        vv.dispatchEvent({ type: 'scroll' });
+        assert.equal(scrollCalls, 1);
+        assert.equal(rafs.size, 1);
+        vv.scale = 2;
+        vv.dispatchEvent({ type: 'resize' });
+        assert.equal(rafs.size, 0, 'pinch-zoom cancels pending realign rAF');
+        assert.equal(timers.size, 0);
+        assert.equal(scrollCalls, 1, 'pinch-zoom must never call scrollTo(0, 0)');
+        vv.dispatchEvent({ type: 'scroll' });
+        assert.equal(scrollCalls, 1);
+
+        // 5. destroy(h) cancels pending realign timers and removes visualViewport listeners.
+        vv.scale = 1;
+        vv.offsetTop = 294;
+        vv.dispatchEvent({ type: 'scroll' });
+        assert.equal(rafs.size, 1);
+        bridge.destroy(h);
+        assert.equal(rafs.size, 0, 'destroy cancels pending realign rAF');
+        assert.equal(timers.size, 0, 'destroy cancels pending realign timer');
+        assert.equal(vv.listeners.get('resize')?.length ?? 0, 0, 'destroy removes visualViewport resize listener');
+        assert.equal(vv.listeners.get('scroll')?.length ?? 0, 0, 'destroy removes visualViewport scroll listener');
+
+        // 6. clickThroughEmpty, embedded, and page modes never call scrollTo(0, 0).
+        for (const [label, args] of [
+            ['clickThroughEmpty', [false, false, false, 'data-testid', false, true]],
+            ['embedded', [true, false, false, 'data-testid', false, false]],
+            ['page', [false, false, true, 'data-testid', false, false]],
+        ]) {
+            const dom = installDom({ platform: 'iPhone' });
+            globalThis.innerHeight = 699;
+            dom.win.innerHeight = 699;
+            dom.win.scrollY = 0;
+            const modeVv = Object.assign(new FakeNode('visualViewport'), {
+                offsetLeft: 0,
+                offsetTop: 294,
+                width: 390,
+                height: 699,
+                scale: 1,
+            });
+            dom.win.visualViewport = modeVv;
+            let modeCalls = 0;
+            dom.win.scrollTo = () => { modeCalls++; };
+            const modeCanvas = dom.doc.createElement('canvas');
+            dom.body.append(modeCanvas);
+            const mh = bridge.mount(modeCanvas, () => {}, ...args);
+            try {
+                bridge.syncVisualViewport(mh, 294, 699, 699, true, true);
+                modeVv.dispatchEvent({ type: 'resize' });
+                modeVv.dispatchEvent({ type: 'scroll' });
+                assert.equal(modeCalls, 0, `${label} mode must never call scrollTo(0, 0)`);
+                assert.equal(rafs.size, 0);
+                assert.equal(timers.size, 0);
+            } finally {
+                bridge.destroy(mh);
+            }
+        }
+    } finally {
+        if (origRaf) Object.defineProperty(globalThis, 'requestAnimationFrame', origRaf);
+        else delete globalThis.requestAnimationFrame;
+        if (origCancelRaf) Object.defineProperty(globalThis, 'cancelAnimationFrame', origCancelRaf);
+        else delete globalThis.cancelAnimationFrame;
+        globalThis.setTimeout = origSetTimeout;
+        globalThis.clearTimeout = origClearTimeout;
+    }
+});
+
 test('external hidden-input blur reports field_blur, ignores window/menu/sync blurs, and activate refocuses already-focused input', async () => {
     const { doc, body, canvas, win, events, h } = setup({ coarse: true });
     let focusedDoc = true;

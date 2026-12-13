@@ -506,11 +506,11 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         embedded, fitHeight, page, focused: false, presented: false, swapped: false, touchDown: false,
         keepAwakeWanted: false, wakeLockSentinel: null, wakeLockPending: false, wakeLockGen: 0,
         fullScreen: false,
-        touchRing: new Float64Array(MAX_TOUCH_TIMESTAMPS * TOUCH_SAMPLE_STRIDE), touchHead: 0, touchLen: 0, pointerMoveTelemetry: [], lastPointerTelemetry: null, wheelMetaQueue: [], touchHoldConfirm: null, activeTouchId: null, activeTouchIds: new Set(), a11yTouchId: null,
+        touchRing: new Float64Array(MAX_TOUCH_TIMESTAMPS * TOUCH_SAMPLE_STRIDE), touchHead: 0, touchLen: 0, pointerMoveTelemetry: [], lastPointerTelemetry: null, wheelMetaQueue: [], touchHoldConfirm: null, activeTouchId: null, activeTouchIds: new Set(), activePointerIds: new Set(), a11yTouchId: null,
         hoverLink: null, hoverLinkLeave: null, hoverLinkBefore: null, hoverClientX: NaN, hoverClientY: NaN,
         forwarding: false, forwardedWheelSource: null, pendingLinkDrag: null, suppressLinkClickUntil: 0,
         lastScrollAt: 0, staticTimer: 0, scrollEls: new Map(), band, mediaKeys: false, keyUsed: false,
-        visualViewport: null, appHandlesKeyboard: false, keyboardShiftY: 0, resettingScroll: false, pendingFieldBlur: false, domFocused: false, focusGen: 0, reconcileRaf: 0, reconcileTimer: 0, reconcileFollowUp: false,
+        visualViewport: null, appHandlesKeyboard: false, viewportDisplaced: false, keyboardShiftY: 0, resettingScroll: false, realignRaf: 0, realignTimer: 0, realignExhausted: false, pendingFieldBlur: false, domFocused: false, focusGen: 0, reconcileRaf: 0, reconcileTimer: 0, reconcileFollowUp: false,
         pressedPointers: new Map(), pointerEndTimers: new Map(), pointerGen: 0, gesture: { kind: 'idle' }, gestureQueue: [], syntheticGestureWheel: false,
         autoscroll: false, middleDownInAutoscroll: false, suppressMiddlePaste: false, middlePasteTimer: 0, autoscrollSwallowPointerId: null,
         fileDragActive: false, dropEffect: '', dropClaimed: false,
@@ -881,6 +881,9 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
     };
     h.clearAllPointerEndTimers = clearAllPointerEndTimers;
     listen(window, 'pointerdown', event => {
+        if (typeof event.pointerId === 'number') {
+            h.activePointerIds.add(event.pointerId);
+        }
         if (ownsTarget(event.target) && typeof event.pointerId === 'number') {
             clearPointerEndTimer(event.pointerId);
             h.pressedPointers.set(event.pointerId, ++h.pointerGen);
@@ -988,6 +991,8 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
     const checkFieldBlur = () => {
         if (!h.pendingFieldBlur) return;
         if (!reconcileFocus(false)) scheduleReconcile(true);
+        h.realignExhausted = false;
+        resetAppScrollDrift(h);
     };
     const reconcileOnActivity = () => {
         if (h.disposed || h.syncing || !h.key || !h.domFocused || typeof h.menu?.done === 'function') return;
@@ -1016,6 +1021,7 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         h.pressedPointers.delete(pid);
         if (h.disposed) return;
         if (h.pressedPointers.size === 0) {
+            if (!hasActiveTouchOrPointer(h)) h.realignExhausted = false;
             applyKeyboardShift(h);
             if (h.clickThroughEmpty) updateClickThrough(h, false);
         }
@@ -1032,6 +1038,7 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
             h.autoscrollSwallowPointerId = null;
             if (event.target !== canvas) forwardPointerToCanvas(h, event.type, event);
         }
+        const hadActivePointer = typeof pid === 'number' && h.activePointerIds.delete(pid);
         if (event.pointerType === 'touch' && typeof pid === 'number') {
             h.activeTouchIds.delete(pid);
             if (pid === h.activeTouchId) h.activeTouchId = null;
@@ -1045,8 +1052,12 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
                 h.pointerEndTimers.delete(pid);
                 finishPointer(pid, gen);
             }, 0));
-        } else if (h.pendingFieldBlur) {
-            queueMicrotask(checkFieldBlur);
+        } else {
+            if ((hadActivePointer || event.pointerType === 'touch') && !h.disposed && !hasActiveTouchOrPointer(h)) {
+                h.realignExhausted = false;
+                resetAppScrollDrift(h);
+            }
+            if (h.pendingFieldBlur) queueMicrotask(checkFieldBlur);
         }
         recordTouchTimestamp(event.type === 'pointercancel' ? TOUCH_PHASE_CANCEL : TOUCH_PHASE_UP, event);
     };
@@ -1078,11 +1089,11 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         h.ctClientY = NaN;
         updateClickThrough(h, false);
     };
-    listen(window, 'blur', () => { h.modBits = 0; h.activeTouchId = null; h.activeTouchIds.clear(); h.a11yTouchId = null; h.a11yPointers.clear(); h.forwardedClick = null; h.pendingLinkDrag = null; h.pendingFieldBlur = false; stepGesture({ kind: 'cancel' }); resetAutoscrollState(h); clearAllPointerEndTimers(); h.pressedPointers.clear(); applyKeyboardShift(h); disarmLink(h); disarmMenu(h); resetClickThroughSession(); noteNativeViewIframeFocus(h); });
+    listen(window, 'blur', () => { h.modBits = 0; h.activeTouchId = null; h.activeTouchIds.clear(); h.activePointerIds.clear(); h.a11yTouchId = null; h.a11yPointers.clear(); h.forwardedClick = null; h.pendingLinkDrag = null; h.pendingFieldBlur = false; h.realignExhausted = false; stepGesture({ kind: 'cancel' }); resetAutoscrollState(h); clearAllPointerEndTimers(); h.pressedPointers.clear(); applyKeyboardShift(h); disarmLink(h); disarmMenu(h); resetClickThroughSession(); noteNativeViewIframeFocus(h); });
     listen(window, 'focus', () => { if (h.key && h.domFocused && !isFieldFocused(h)) scheduleReconcile(false); });
     listen(document, 'visibilitychange', () => {
         if (document.hidden) {
-            h.modBits = 0; h.activeTouchId = null; h.activeTouchIds.clear(); h.a11yTouchId = null; h.a11yPointers.clear(); h.forwardedClick = null; h.pendingLinkDrag = null; h.pendingFieldBlur = false; stepGesture({ kind: 'cancel' }); resetAutoscrollState(h); clearAllPointerEndTimers(); h.pressedPointers.clear(); applyKeyboardShift(h); disarmLink(h); disarmMenu(h); resetClickThroughSession();
+            h.modBits = 0; h.activeTouchId = null; h.activeTouchIds.clear(); h.activePointerIds.clear(); h.a11yTouchId = null; h.a11yPointers.clear(); h.forwardedClick = null; h.pendingLinkDrag = null; h.pendingFieldBlur = false; h.realignExhausted = false; stepGesture({ kind: 'cancel' }); resetAutoscrollState(h); clearAllPointerEndTimers(); h.pressedPointers.clear(); applyKeyboardShift(h); disarmLink(h); disarmMenu(h); resetClickThroughSession();
         } else if (h.key && h.domFocused && !isFieldFocused(h)) {
             scheduleReconcile(false);
         }
@@ -1918,6 +1929,14 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         listen(window, 'scroll', () => {
             if (!h.disposed) resetAppScrollDrift(h);
         }, { passive: true });
+        const vv = window.visualViewport;
+        if (typeof vv?.addEventListener === 'function') {
+            const onVisualViewport = () => {
+                if (!h.disposed) resetAppScrollDrift(h);
+            };
+            listen(vv, 'resize', onVisualViewport, { passive: true });
+            listen(vv, 'scroll', onVisualViewport, { passive: true });
+        }
     }
     if (page) {
         const scrolled = () => {
@@ -3501,21 +3520,158 @@ function keyboardShift(h) {
     return Math.min(need, maxKeepTop, coveredBottom);
 }
 
-// Corrects iOS Safari document `window.scrollY` drift when a full-window app manages its own
-// keyboard layout (`appHandlesKeyboard`), guarded by a sub-pixel deadband and re-entrancy lock.
-function resetAppScrollDrift(h) {
-    if (!h.appHandlesKeyboard || h.embedded || h.page || h.disposed || h.resettingScroll) return;
-    if (h.pressedPointers.size > 0) return;
-    const win = globalThis.window;
-    if (!win || typeof win.scrollTo !== 'function') return;
+const REALIGN_BACKOFF_MS = [120, 350];
+
+function cancelViewportRealign(h) {
+    if (h.realignRaf) {
+        if (typeof globalThis.cancelAnimationFrame === 'function') globalThis.cancelAnimationFrame(h.realignRaf);
+        else clearTimeout(h.realignRaf);
+        h.realignRaf = 0;
+    }
+    if (h.realignTimer) {
+        clearTimeout(h.realignTimer);
+        h.realignTimer = 0;
+    }
+}
+
+function readViewportDrift(h, win) {
+    const sx = win.scrollX;
     const sy = win.scrollY;
-    if (!Number.isFinite(sy) || Math.abs(sy) <= 0.5) return;
+    const scrollDrifted = (Number.isFinite(sy) && Math.abs(sy) > 0.5)
+        || (Number.isFinite(sx) && Math.abs(sx) > 0.5);
+    const v = win.visualViewport;
+    const scale = v && typeof v.scale === 'number' && Number.isFinite(v.scale) && v.scale > 0 ? v.scale : 1;
+    const layoutH = Number.isFinite(win.innerHeight) && win.innerHeight > 0
+        ? win.innerHeight
+        : (Number.isFinite(globalThis.innerHeight) && globalThis.innerHeight > 0 ? globalThis.innerHeight : 0);
+    const vh = v && typeof v.height === 'number' && Number.isFinite(v.height) && v.height > 0 ? v.height : 0;
+    const keyboardClosed = !v || layoutH <= 0 || vh <= 0 || (layoutH - vh * scale) <= 80;
+    const vvOffsetDrifted = !!(v && (
+        (typeof v.offsetTop === 'number' && Number.isFinite(v.offsetTop) && Math.abs(v.offsetTop) > 0.5)
+        || (typeof v.offsetLeft === 'number' && Number.isFinite(v.offsetLeft) && Math.abs(v.offsetLeft) > 0.5)
+    ));
+    const vvDrifted = keyboardClosed && (vvOffsetDrifted || h.viewportDisplaced);
+    return { scrollDrifted, vvDrifted, keyboardClosed, scale };
+}
+
+function hasActiveTouchOrPointer(h) {
+    return h.pressedPointers.size > 0
+        || h.activeTouchId !== null
+        || h.activeTouchIds.size > 0
+        || h.activePointerIds.size > 0;
+}
+
+function attemptViewportScrollReset(h, win) {
     h.resettingScroll = true;
     try {
         win.scrollTo(0, 0);
     } finally {
         h.resettingScroll = false;
     }
+    h.viewportDisplaced = false;
+}
+
+function scheduleViewportRealign(h) {
+    if (h.realignRaf || h.realignTimer || h.realignExhausted) return;
+    const runShot = nextDelayIdx => {
+        if (h.resettingScroll) return;
+        if (!h.appHandlesKeyboard || h.embedded || h.page || h.clickThroughEmpty || h.disposed) {
+            cancelViewportRealign(h);
+            h.realignExhausted = false;
+            return;
+        }
+        const win = globalThis.window;
+        if (!win || typeof win.scrollTo !== 'function') {
+            cancelViewportRealign(h);
+            h.realignExhausted = false;
+            return;
+        }
+        const before = readViewportDrift(h, win);
+        if (!before.keyboardClosed) h.realignExhausted = false;
+        if (before.scale > 1.01 || (!before.scrollDrifted && !before.vvDrifted)) {
+            cancelViewportRealign(h);
+            h.realignExhausted = false;
+            return;
+        }
+        if (hasActiveTouchOrPointer(h)) {
+            cancelViewportRealign(h);
+            return;
+        }
+        attemptViewportScrollReset(h, win);
+        if (h.disposed || !h.appHandlesKeyboard || h.embedded || h.page || h.clickThroughEmpty) {
+            cancelViewportRealign(h);
+            h.realignExhausted = false;
+            return;
+        }
+        const after = readViewportDrift(h, win);
+        if (!after.keyboardClosed) h.realignExhausted = false;
+        if (after.scale > 1.01 || (!after.scrollDrifted && !after.vvDrifted)) {
+            cancelViewportRealign(h);
+            h.realignExhausted = false;
+            return;
+        }
+        if (nextDelayIdx < REALIGN_BACKOFF_MS.length) {
+            h.realignTimer = setTimeout(() => {
+                h.realignTimer = 0;
+                runShot(nextDelayIdx + 1);
+            }, REALIGN_BACKOFF_MS[nextDelayIdx]);
+        } else {
+            h.realignExhausted = true;
+        }
+    };
+    const onRaf = () => {
+        h.realignRaf = 0;
+        runShot(0);
+    };
+    if (typeof globalThis.requestAnimationFrame === 'function') {
+        h.realignRaf = globalThis.requestAnimationFrame(onRaf);
+    } else {
+        h.realignRaf = setTimeout(onRaf, 0);
+    }
+}
+
+// Corrects iOS Safari document `window.scrollY` drift and stuck `visualViewport.offsetTop` pan
+// when a full-window app manages its own keyboard layout (`appHandlesKeyboard`), guarded by a
+// sub-pixel deadband, pinch-zoom exclusion, pointer deferral, per-episode retry cap, and re-entrancy lock.
+function resetAppScrollDrift(h) {
+    if (h.resettingScroll) return;
+    if (!h.appHandlesKeyboard || h.embedded || h.page || h.clickThroughEmpty || h.disposed) {
+        cancelViewportRealign(h);
+        h.realignExhausted = false;
+        return;
+    }
+    const win = globalThis.window;
+    if (!win || typeof win.scrollTo !== 'function') {
+        cancelViewportRealign(h);
+        h.realignExhausted = false;
+        return;
+    }
+    const before = readViewportDrift(h, win);
+    if (!before.keyboardClosed) h.realignExhausted = false;
+    if (before.scale > 1.01 || (!before.scrollDrifted && !before.vvDrifted)) {
+        cancelViewportRealign(h);
+        h.realignExhausted = false;
+        return;
+    }
+    if (hasActiveTouchOrPointer(h)) {
+        cancelViewportRealign(h);
+        return;
+    }
+    if (h.realignRaf || h.realignTimer || h.realignExhausted) return;
+    attemptViewportScrollReset(h, win);
+    if (h.disposed || !h.appHandlesKeyboard || h.embedded || h.page || h.clickThroughEmpty) {
+        cancelViewportRealign(h);
+        h.realignExhausted = false;
+        return;
+    }
+    const after = readViewportDrift(h, win);
+    if (!after.keyboardClosed) h.realignExhausted = false;
+    if (after.scale > 1.01 || (!after.scrollDrifted && !after.vvDrifted)) {
+        cancelViewportRealign(h);
+        h.realignExhausted = false;
+        return;
+    }
+    scheduleViewportRealign(h);
 }
 
 function applyKeyboardShift(h) {
@@ -3560,9 +3716,11 @@ function visualViewportBox() {
 // `keyboardShiftY = 0` (matching `Cx::visible_viewport` / `Cx::keyboard_inset` / `El::anchored`
 // in one 1:1 coordinate frame) while resetting iOS `window.scrollY` drift.
 // Passing `layoutH <= 0` or `bottom <= top` clears any active shift.
-export function syncVisualViewport(h, top, bottom, layoutH, appHandlesKeyboard = false) {
+export function syncVisualViewport(h, top, bottom, layoutH, appHandlesKeyboard = false, displaced = false) {
     h.appHandlesKeyboard = !!appHandlesKeyboard;
     h.visualViewport = layoutH > 0 && bottom > top ? { top, bottom, layoutH } : null;
+    h.viewportDisplaced = !!displaced;
+    if (!h.appHandlesKeyboard) { cancelViewportRealign(h); h.realignExhausted = false; }
     applyKeyboardShift(h);
     if (h.key && h.domFocused && !isFieldFocused(h)) h.scheduleReconcile?.();
 }
@@ -6546,6 +6704,9 @@ export function destroy(h) {
     h.tabExiting = false;
     h.suppressTabEnter = false;
     h.cancelReconcile?.();
+    cancelViewportRealign(h);
+    h.realignExhausted = false;
+    h.viewportDisplaced = false;
     cancelTouchHoldConfirm(h);
     if (h.touchHandles) {
         h.touchHandles.drag = null;
@@ -6568,6 +6729,7 @@ export function destroy(h) {
     h.forwardedWheelSource = null;
     h.activeTouchId = null;
     h.activeTouchIds?.clear();
+    h.activePointerIds?.clear();
     h.clearGestureTimer?.();
     h.gesture = { kind: 'idle' };
     h.gestureQueue.length = 0;

@@ -93,18 +93,19 @@ impl Running {
         let (moved, insets_moved) = (LARGE_VIEWPORT.replace(h) != h, INSETS.replace(insets) != insets);
         if !insets_moved && !moved {
             if !visual_moved && !applied.needs_frame { return false; }
-            if applied.needs_frame || text_focused { return true; }
-            let bridge_band = parsed.filter(|v| !v.zoomed).map(|v| v.band);
+            let displaced_unzoomed = parsed.is_some_and(|v| !v.zoomed && v.displaced);
+            if !displaced_unzoomed && (applied.needs_frame || text_focused) { return true; }
+            let bridge_visual = parsed.filter(|v| !v.zoomed).map(|v| (v.band, v.displaced));
             let app_handles_keyboard = self.app.rt().keyboard_inset_read();
-            if bridge_band != self.input.visual_viewport_sent
+            if bridge_visual != self.input.visual_viewport_sent
                 || self.input.app_handles_keyboard_sent != app_handles_keyboard
             {
-                self.input.visual_viewport_sent = bridge_band;
+                self.input.visual_viewport_sent = bridge_visual;
                 self.input.app_handles_keyboard_sent = app_handles_keyboard;
-                let [top, bottom, layout_h] = bridge_band.unwrap_or([0.0; 3]);
-                sync_visual_viewport(&self.input.handle, top, bottom, layout_h, app_handles_keyboard);
+                let ([top, bottom, layout_h], displaced) = bridge_visual.unwrap_or(([0.0; 3], false));
+                sync_visual_viewport(&self.input.handle, top, bottom, layout_h, app_handles_keyboard, displaced);
             }
-            return false;
+            return applied.needs_frame || text_focused;
         }
         if moved { self.resize_surface(window, phys, scale); }
         self.app.rt_mut().invalidate();
