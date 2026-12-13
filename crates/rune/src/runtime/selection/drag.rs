@@ -173,7 +173,8 @@ impl RuntimeCore {
     pub(in crate::runtime) fn can_drop_text_into_input(&self, i: usize) -> bool {
         let Some(n) = self.tree.nodes.get(i) else { return false };
         let Some(inp) = n.input.as_deref() else { return false };
-        inp.access.is_some()
+        inp.accepts_text_drop
+            && inp.access.is_some()
             && !self.subtree_exiting(i)
             && self.allowed(i)
             && !self.node_disabled(i)

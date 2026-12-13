@@ -176,6 +176,7 @@ pub(super) fn diff_input(
         || ia.reveal_caret_on_focus != ib.reveal_caret_on_focus
         || ia.select_all_on_focus != ib.select_all_on_focus
         || ia.drag_selection != ib.drag_selection
+        || ia.accepts_text_drop != ib.accepts_text_drop
         || ia.read_only != ib.read_only
         || ia.local_only != ib.local_only
         || ia.selection_style != ib.selection_style

@@ -2,7 +2,7 @@
 //!
 //! The drag state machine, RFC 2483 URI-list decoder, surface routing table, and bounded pipe-read
 //! loop live in `machine` so they compile and run unit tests on every platform; the Wayland wire
-//! binding and reader thread live in `wire` on desktop Unix targets.
+//! binding lives in `wire` on desktop Unix targets and is driven via `window::wayland_wake`.
 
 pub(crate) mod app_drag;
 pub(crate) mod binding;
@@ -22,12 +22,12 @@ pub(crate) use app_drag::AppDragStep;
 pub(crate) use wire::{
     ClipboardHold, DropTarget, begin_app_drag, begin_drag,
     dispatch_pending_clipboard, ensure_clipboard_for_event_loop, ensure_clipboard_for_window,
-    finish_drop, has_active_drag, has_clipboard, has_pending_clipboard_events, hold_clipboard,
-    install, mark_display_dead, needs_clipboard_wake, owns_clipboard, pump_clipboard,
+    finish_drop, has_active_drag, has_clipboard, has_pending_wayland_events, hold_clipboard,
+    install, mark_display_dead, needs_wayland_wake, owns_clipboard, pump_clipboard,
     send_clipboard, set_feedback, shutdown, sync_app_drag, take, take_app_drag, try_write_focused,
 };
 #[cfg(all(test, unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-pub(crate) use wire::{ensure_clipboard_for_display, has_controller, has_watch};
+pub(crate) use wire::{ensure_clipboard_for_display, has_controller};
 
 #[cfg(test)]
 #[path = "drop/tests.rs"]

@@ -363,6 +363,8 @@ pub struct InputSpec {
     pub(crate) select_all_on_focus: bool,
     /// [`El::drag_selection`]: dragging a non-empty selection moves/copies text or starts an OS text drag.
     pub(crate) drag_selection: bool,
+    /// [`El::accepts_text_drop`]: built-in plain-text drag-and-drop insertion into this field.
+    pub(crate) accepts_text_drop: bool,
     /// `El::read_only`: mirrors read-only state onto offscreen virtual inputs.
     pub(crate) read_only: bool,
     /// `El::local_only`: mirrors local-only state onto offscreen virtual inputs.
