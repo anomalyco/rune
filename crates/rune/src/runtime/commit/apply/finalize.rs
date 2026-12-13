@@ -278,6 +278,9 @@ impl RuntimeCore {
             self.reduced_motion,
         );
         taffy.compact_if_sparse(|me, slot| self.tree.nodes[me as usize].taffy = slot);
+        #[cfg(debug_assertions)]
+        let viewport_resized =
+            !first && self.commit.reuse.window_size != self.cx_window_size();
         self.commit.layout = taffy;
         self.commit.reuse.built(
             self.env.scale,
@@ -289,6 +292,10 @@ impl RuntimeCore {
         self.text.end_commit();
         self.commit.text_epoch = self.text.text_epoch();
         self.commit.memo.committed_text_epoch = self.commit.text_epoch;
+        #[cfg(debug_assertions)]
+        if viewport_resized {
+            self.warn_resize_overflows();
+        }
         self.commit.dirty = false;
         self.commit.relayout = false;
         self.clear_a11y_activation_build();

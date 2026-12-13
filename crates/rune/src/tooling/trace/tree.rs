@@ -181,6 +181,8 @@ pub(crate) fn tree_json_core(rt: &crate::runtime::RuntimeCore, real_t: f64) -> V
             v
         })
         .collect();
+    let mut warnings: Vec<String> = rt.key_warnings().map(<[String]>::to_vec).unwrap_or_default();
+    warnings.extend(rt.overflow_warnings().into_iter().map(|w| w.message));
     let mut tree = json!({
         "t": real_t,
         "anim_t": rt.t,
@@ -191,7 +193,7 @@ pub(crate) fn tree_json_core(rt: &crate::runtime::RuntimeCore, real_t: f64) -> V
         "time_scale": rt.time_scale,
         "animating": rt.animating,
         "elements": els,
-        "warnings": rt.key_warnings().unwrap_or_default(),
+        "warnings": warnings,
     });
     if rt.system_reduced_motion()
         || rt.system_reduced_transparency()
