@@ -343,6 +343,13 @@ impl RuntimeCore {
         let mut scroll_anim = self.step_scroll(step as f32);
         self.settle_stick_bottom_stops(app);
         scroll_anim |= self.step_glide_reveal(app);
+        if (growth_anim || scroll_anim)
+            && !self.commit.virtuals.is_empty()
+            && self.virtual_viewport_uncovered()
+        {
+            self.commit_virtual_scroll(app, &Tx::default());
+            self.scene.present();
+        }
         let (snap_anim, snap_moved) = self.settle_scroll_snaps();
         animating |= source(growth_anim, AnimSource::GROWTH);
         animating |= source(scroll_anim || snap_anim, AnimSource::SCROLL);
