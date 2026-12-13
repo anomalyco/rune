@@ -412,3 +412,225 @@ fn drag_threshold_controls_slop_and_click_slop_for_tabs_and_group_headers() {
         rt.frame(1.0 / 60.0);
     }
 }
+
+#[test]
+fn shrink_then_scroll_intrinsic_widths_lazy_over_band_past_does_not_double_shrink() {
+    const COUNT: usize = 50;
+
+    struct S {
+        viewport: f32,
+        tick: u32,
+    }
+
+    fn view(s: &S, _: &mut rune::Cx<S>) -> El {
+        let _ = s.tick;
+        let k = Kit::neutral(true);
+        let slots: Vec<TabSlot<'static>> = (0..COUNT)
+            .map(|i| TabSlot { id: format!("t{i}").into(), pinned: false, two_line: false, keep: false })
+            .collect();
+        let strip = TabStrip::new("lazy-strip", TabOrientation::Horizontal)
+            .overflow(TabOverflow::ShrinkThenScroll {
+                min_width: 28.0,
+                max_width: 224.0,
+                pinned_width: 36.0,
+                fade_width: 24.0,
+            })
+            .intrinsic_widths(true)
+            .viewport_width(Some(s.viewport))
+            .lazy_tabs(slots, |i| {
+                let title = if i % 2 == 0 { "A" } else { "Long Document Title" };
+                TabItem::new(format!("t{i}"), title)
+            })
+            .on_close(|_: &mut S, _, _| {})
+            .build(&k);
+        col().size(800.0, 80.0).child(strip)
+    }
+
+    let mut rt = rune::Runtime::new(
+        S { viewport: 3600.0, tick: 0 },
+        view,
+        (800.0, 80.0),
+        rune::Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(1.0 / 60.0);
+    // One rebuild after initial band measurement stabilizes natural cache for the visible band.
+    rt.update(|s, _| s.tick += 1);
+    rt.frame(1.0 / 60.0);
+    rt.settle_all();
+    rt.frame(1.0 / 60.0);
+
+    let w_short_1 = rect_of(&rt, "t-t0")[2];
+    let w_long_1 = rect_of(&rt, "t-t1")[2];
+    assert!(w_short_1 > 28.0 && w_long_1 > w_short_1, "actively shrunk: short={w_short_1}, long={w_long_1}");
+
+    // Repeated rebuilds must never reuse shrunk layout widths as natural widths or double-shrink.
+    for _ in 0..8 {
+        rt.update(|s, _| s.tick += 1);
+        rt.frame(1.0 / 60.0);
+        rt.settle_all();
+        rt.frame(1.0 / 60.0);
+    }
+    let w_short_2 = rect_of(&rt, "t-t0")[2];
+    let w_long_2 = rect_of(&rt, "t-t1")[2];
+    assert!((w_short_2 - w_short_1).abs() < 0.01, "short tab drifted: {w_short_1} -> {w_short_2}");
+    assert!((w_long_2 - w_long_1).abs() < 0.01, "long tab drifted: {w_long_1} -> {w_long_2}");
+
+    // Shrinking down to min_width and expanding back recovers full natural widths from the cache.
+    rt.update(|s, _| s.viewport = 400.0);
+    rt.frame(1.0 / 60.0);
+    rt.settle_all();
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rect_of(&rt, "t-t0")[2], 28.0);
+    assert_eq!(rect_of(&rt, "t-t1")[2], 28.0);
+
+    rt.update(|s, _| s.viewport = 12_000.0);
+    rt.frame(1.0 / 60.0);
+    rt.settle_all();
+    rt.frame(1.0 / 60.0);
+    assert!(rect_of(&rt, "t-t1")[2] > w_long_1 + 20.0, "cached natural width must recover when viewport widens");
+}
+
+#[test]
+fn shrink_then_scroll_intrinsic_widths_sanitizes_non_finite_and_inverted_bounds() {
+    struct S {
+        viewport: f32,
+        min_w: f32,
+        max_w: f32,
+        pinned_w: f32,
+    }
+
+    fn view(s: &S, _: &mut rune::Cx<S>) -> El {
+        let k = Kit::neutral(true);
+        let strip = TabStrip::new("bounds-strip", TabOrientation::Horizontal)
+            .overflow(TabOverflow::ShrinkThenScroll {
+                min_width: s.min_w,
+                max_width: s.max_w,
+                pinned_width: s.pinned_w,
+                fade_width: 16.0,
+            })
+            .intrinsic_widths(true)
+            .viewport_width(Some(s.viewport))
+            .tabs([
+                TabItem::new("pin", "P").pinned(true),
+                TabItem::new("short", "Hi"),
+                TabItem::new("long", "Long Document Name For Bounds Validation"),
+            ])
+            .on_close(|_: &mut S, _, _| {})
+            .build(&k);
+        col().size(800.0, 80.0).child(strip)
+    }
+
+    let mut rt = rune::Runtime::new(
+        S { viewport: 800.0, min_w: 28.0, max_w: 224.0, pinned_w: 36.0 },
+        view,
+        (800.0, 80.0),
+        rune::Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    let cases = [
+        (f32::INFINITY, 224.0, 36.0),
+        (f32::NEG_INFINITY, 224.0, 36.0),
+        (28.0, f32::INFINITY, 36.0),
+        (28.0, f32::NAN, 36.0),
+        (f32::NAN, 224.0, 36.0),
+        (200.0, 100.0, 36.0),
+        (-20.0, -5.0, f32::NAN),
+        (f32::INFINITY, f32::NAN, f32::INFINITY),
+    ];
+    for (min_w, max_w, pinned_w) in cases {
+        for viewport in [60.0, 800.0] {
+            rt.update(|s, _| {
+                s.viewport = viewport;
+                s.min_w = min_w;
+                s.max_w = max_w;
+                s.pinned_w = pinned_w;
+            });
+            rt.frame(1.0 / 60.0);
+            rt.settle_all();
+            rt.frame(1.0 / 60.0);
+            for key in ["t-pin", "t-short", "t-long"] {
+                let w = rect_of(&rt, key)[2];
+                assert!(
+                    w.is_finite() && w >= 0.0,
+                    "bounds ({min_w:?}, {max_w:?}, {pinned_w:?}) vp={viewport} {key} produced non-finite width {w}"
+                );
+            }
+            if min_w == 200.0 && max_w == 100.0 {
+                assert_eq!(rect_of(&rt, "t-short")[2], 200.0, "min_width wins when inverted");
+                assert_eq!(rect_of(&rt, "t-long")[2], 200.0, "min_width wins when inverted");
+            }
+        }
+    }
+}
+
+#[test]
+fn drag_threshold_gates_tear_out_for_tabs_and_group_headers() {
+    struct S {
+        drag: TabDragState,
+    }
+
+    fn view(s: &S, _: &mut rune::Cx<S>) -> El {
+        let k = Kit::neutral(true);
+        let strip = TabStrip::new("tear-strip", TabOrientation::Horizontal)
+            .viewport_width(Some(600.0))
+            .drag_threshold(50.0)
+            .tear_out(Some(TearOutSpec::default()))
+            .tabs([
+                TabItem::new("t0", "Alpha"),
+                TabItem::new("t1", "Beta"),
+                TabItem::new("t2", "Gamma"),
+            ])
+            .groups([TabGroup::new("grp", 0..2, el().size(60.0, 24.0), 60.0)])
+            .drag_state(&s.drag, |s: &mut S| &mut s.drag)
+            .on_reorder(|_: &mut S, _, _| {})
+            .on_group_reorder(|_: &mut S, _, _| {})
+            .build(&k);
+        col().size(600.0, 200.0).child(strip)
+    }
+
+    let mut rt = rune::Runtime::new(
+        S { drag: TabDragState::new() },
+        view,
+        (600.0, 200.0),
+        rune::Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(1.0 / 60.0);
+
+    // Tab: 40 pt across exceeds default 36 pt detach_distance but stays below drag_threshold(50.0).
+    let r_tab = rect_of(&rt, "t-t0");
+    let (tx, ty) = (r_tab[0] + r_tab[2] / 2.0, r_tab[1] + r_tab[3] / 2.0);
+    rt.pointer_move(tx, ty);
+    rt.pointer_down(tx, ty);
+    rt.pointer_move(tx, ty + 40.0);
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.drag.torn_out(), "40 pt travel below drag_threshold(50.0) must not tear out tab");
+    assert!(matches!(rt.state.drag.phase(), TabDragPhase::Pressed { index: 0, .. }));
+
+    rt.pointer_move(tx, ty + 52.0);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.drag.torn_out(), "52 pt travel past drag_threshold(50.0) tears out tab");
+    rt.pointer_up(tx, ty + 52.0);
+    rt.frame(1.0 / 60.0);
+
+    // Group header: same gate applies before detaching a tab group.
+    let r_grp = rect_of(&rt, "g-grp");
+    let (gx, gy) = (r_grp[0] + r_grp[2] / 2.0, r_grp[1] + r_grp[3] / 2.0);
+    rt.pointer_move(gx, gy);
+    rt.pointer_down(gx, gy);
+    rt.pointer_move(gx, gy + 40.0);
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.drag.torn_out(), "40 pt travel below drag_threshold(50.0) must not tear out group");
+    assert!(matches!(rt.state.drag.group_phase(), TabGroupDragPhase::Pressed { id } if id == "grp"));
+
+    rt.pointer_move(gx, gy + 52.0);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.drag.torn_out(), "52 pt travel past drag_threshold(50.0) tears out group");
+    assert_eq!(rt.state.drag.torn_out_group(), Some("grp"));
+    rt.pointer_up(gx, gy + 52.0);
+    rt.frame(1.0 / 60.0);
+}

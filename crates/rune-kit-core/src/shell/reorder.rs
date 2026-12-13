@@ -190,7 +190,7 @@ impl Reorder {
         let slop = self.slop();
         let (from, pitch) = match self.grip.get() {
             Some(&Lift::Dragging { from, pitch, .. }) => (from, pitch),
-            _ if dy.abs() < slop || dy == 0.0 => return,
+            _ if dy.abs() <= slop => return,
             Some(&Lift::Pressed { index }) => (index, (h + self.gap).max(1.0)),
             None => (index, (h + self.gap).max(1.0)),
         };

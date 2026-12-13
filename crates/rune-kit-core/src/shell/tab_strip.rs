@@ -28,6 +28,7 @@ mod saved_intrinsic_slop_tests;
 mod tab;
 #[cfg(test)]
 mod tests;
+mod widths;
 
 pub use drag::{TabDragMode, TabDragPhase, TabDragState, TabGroupDragMode, TabGroupDragPhase, TearOutSpec};
 

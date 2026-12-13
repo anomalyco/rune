@@ -8,6 +8,10 @@ use rune::{Color, El, Icon, ScrollFade, ScrollSpec, Spring, col, el, row};
 
 use super::drag::{Lane, TabDragState, TearOutSpec};
 use super::group::{GroupBindCtx, PreparedGroups, TabGroupCore};
+use super::widths::{
+    CacheEpoch, FALLBACK_CONTENT_WIDTH, StripNaturalCache, apply_shrink_ratio, clamp_tab_width, intrinsic_shrink_ratio,
+    mean_unpinned_width, scroll_bounds, shrink_intrinsic_bounds,
+};
 use super::{BAND_PAST, TabDensity, TabItemStatus, TabOrientation, TabOverflow, TabSlot, TabWords, auto_scroll, group, tab};
 use crate::{IconButton, Kit, ScrollOverflow, Spinner};
 
@@ -244,24 +248,25 @@ impl<'a> TabStripCore<'a> {
         let scroll_content = !vertical && matches!(overflow, TabOverflow::Scroll { .. });
         let shrink_intrinsic = !vertical && self.intrinsic_widths && matches!(overflow, TabOverflow::ShrinkThenScroll { .. });
         let content_width = scroll_content || shrink_intrinsic;
+        let list_key = [self.key.as_str(), "-list"].concat();
         let (bound_min_w, bound_max_w, bound_pinned_w) = match overflow {
-            TabOverflow::ShrinkThenScroll { min_width, max_width, pinned_width, .. } => (min_width, max_width, pinned_width),
+            TabOverflow::ShrinkThenScroll { min_width, max_width, pinned_width, .. } => shrink_intrinsic_bounds(min_width, max_width, pinned_width),
             TabOverflow::Scroll { .. } => scroll_bounds(self.tab_min_width, self.tab_max_width, self.pinned_tab_width),
         };
         let fallback_w = clamp_tab_width(FALLBACK_CONTENT_WIDTH, bound_min_w, bound_max_w);
         let font = tab::title_font(k);
         let has_close = bind.has_close();
         let hover_none = self.hover_none;
-        let measure_item = |item: &TabItemCore<'_>| -> f32 {
-            if item.pinned {
-                bound_pinned_w
-            } else {
-                let closable_slot = item.closable && has_close;
-                let has_slot = closable_slot || item.status.is_some();
-                let touch_status = hover_none && closable_slot && item.status.is_some();
-                clamp_tab_width(tab::intrinsic_width(&item.title, has_slot, touch_status, font, k), bound_min_w, bound_max_w)
-            }
+        let raw_measure_item = |item: &TabItemCore<'_>| -> f32 {
+            let closable_slot = item.closable && has_close;
+            let has_slot = closable_slot || item.status.is_some();
+            let touch_status = hover_none && closable_slot && item.status.is_some();
+            tab::intrinsic_width(&item.title, has_slot, touch_status, font, k)
         };
+        let measure_item = |item: &TabItemCore<'_>| -> f32 {
+            if item.pinned { bound_pinned_w } else { clamp_tab_width(raw_measure_item(item), bound_min_w, bound_max_w) }
+        };
+        let mut nat_cache: Option<StripNaturalCache> = None;
         // Tabs given whole take the lazy path too: each is built once, in order.
         let (slots, mut build, natural_widths, lazy_banded_content): (Vec<TabSlot<'a>>, Build<'a>, Option<Vec<f32>>, bool) = match self.lazy.take() {
             Some((slots, mut build_fn)) if content_width && slots.len() <= BAND_PAST => {
@@ -273,17 +278,23 @@ impl<'a> TabStripCore<'a> {
                 (slots, take, Some(widths), false)
             }
             Some((slots, build_fn)) if content_width => {
+                let cache = StripNaturalCache::open(&list_key, CacheEpoch::new(k.text_scale(), hover_none, has_close), &slots);
                 let widths = slots
                     .iter()
                     .map(|t| {
                         if t.pinned {
                             bound_pinned_w
                         } else {
-                            let prev = rune::memo::layout_with(&format!("t-{}", t.id), |r| r[2]).filter(|w| w.is_finite() && *w > 0.0);
-                            clamp_tab_width(prev.unwrap_or(FALLBACK_CONTENT_WIDTH), bound_min_w, bound_max_w)
+                            let cached = cache.get(&t.id).or_else(|| {
+                                scroll_content
+                                    .then(|| rune::memo::layout_with(&format!("t-{}", t.id), |r| r[2]).filter(|w| w.is_finite() && *w > 0.0))
+                                    .flatten()
+                            });
+                            clamp_tab_width(cached.unwrap_or(FALLBACK_CONTENT_WIDTH), bound_min_w, bound_max_w)
                         }
                     })
                     .collect();
+                nat_cache = Some(cache);
                 (slots, build_fn, Some(widths), true)
             }
             Some((slots, build_fn)) => (slots, build_fn, None, false),
@@ -334,32 +345,31 @@ impl<'a> TabStripCore<'a> {
         let mut resting_intrinsic: Option<Vec<f32>> = None;
         let mut manual_cap: Option<f32> = None;
         let (tab_w, pinned_w, measured_widths) = match (overflow, natural_widths) {
-            (TabOverflow::ShrinkThenScroll { max_width, pinned_width, min_width, .. }, Some(nats)) => {
-                let floor = if min_width.is_finite() { min_width.max(0.0) } else { 0.0 };
-                let mean_nat = mean_unpinned_width(&nats, &slots, &prepared.hidden, min_width, max_width);
+            (TabOverflow::ShrinkThenScroll { .. }, Some(nats)) => {
+                let mean_nat = mean_unpinned_width(&nats, &slots, &prepared.hidden, bound_min_w, bound_max_w);
                 let compute_ratio = |extra: Option<f32>| -> f32 {
                     let Some(v) = self.viewport else { return 1.0 };
                     let n_unpinned = visible_unpinned + usize::from(extra.is_some());
                     let gaps = (n_unpinned + pinned).saturating_sub(1) as f32 * gap;
-                    let budget = (v - taken) - pinned as f32 * pinned_width - gaps;
+                    let budget = (v - taken) - pinned as f32 * bound_pinned_w - gaps;
                     let visible_nats = nats
                         .iter()
                         .enumerate()
                         .filter(|&(i, _)| !slots[i].pinned && !prepared.hidden[i])
                         .map(|(_, &w)| w)
                         .chain(extra);
-                    intrinsic_shrink_ratio(visible_nats, budget, min_width)
+                    intrinsic_shrink_ratio(visible_nats, budget, bound_min_w)
                 };
                 let incoming_nat = (incoming > 0).then_some(mean_nat);
                 let natural_ratio = compute_ratio(incoming_nat);
                 let ratio = drag.ratio_lock().filter(|r| r.is_finite()).map_or(natural_ratio, |r| r.clamp(0.0, 1.0));
-                manual_cap = drag.width_lock.filter(|_| drag.ratio_lock().is_none()).map(|l| l.max(floor));
+                manual_cap = drag.width_lock.filter(|_| drag.ratio_lock().is_none()).map(|l| l.max(bound_min_w));
                 let apply = |nat: f32, pin: bool, r: f32| -> f32 {
                     if pin {
-                        pinned_width
+                        bound_pinned_w
                     } else {
-                        let w = apply_shrink_ratio(nat, min_width, r);
-                        manual_cap.map_or(w, |cap| w.min(cap).max(floor))
+                        let w = apply_shrink_ratio(nat, bound_min_w, r);
+                        manual_cap.map_or(w, |cap| w.min(cap).max(bound_min_w))
                     }
                 };
                 let ws: Vec<f32> = nats.iter().enumerate().map(|(i, &nat)| apply(nat, slots[i].pinned, ratio)).collect();
@@ -378,7 +388,7 @@ impl<'a> TabStripCore<'a> {
                     incoming_gap_w = Some(apply(inc_nat, false, ratio));
                 }
                 shrink_ratio = Some(ratio);
-                (f32::INFINITY, pinned_width, Some(ws))
+                (f32::INFINITY, bound_pinned_w, Some(ws))
             }
             (TabOverflow::ShrinkThenScroll { max_width, pinned_width, min_width, .. }, None) => {
                 let w = self.viewport.map_or(max_width.max(min_width), |v| overflow.tab_width(v - taken, visible_unpinned + incoming, pinned, gap));
@@ -480,7 +490,7 @@ impl<'a> TabStripCore<'a> {
             words: self.words,
             auto,
             scroll_key,
-            list_key: [self.key.as_str(), "-list"].concat(),
+            list_key,
             layered: layer.is_some(),
             drag,
         };
@@ -605,14 +615,21 @@ impl<'a> TabStripCore<'a> {
                 None
             } else if let Some(ws) = &measured_widths {
                 Some(if lazy_banded_content {
-                    let raw = measure_item(&item);
+                    let nat = if pin {
+                        bound_pinned_w
+                    } else {
+                        let raw = raw_measure_item(&item);
+                        if let Some(cache) = &nat_cache {
+                            cache.record(&item.id, raw);
+                        }
+                        clamp_tab_width(raw, bound_min_w, bound_max_w)
+                    };
                     match (pin, shrink_ratio) {
                         (false, Some(r)) => {
-                            let floor = if bound_min_w.is_finite() { bound_min_w.max(0.0) } else { 0.0 };
-                            let w = apply_shrink_ratio(raw, bound_min_w, r);
-                            manual_cap.map_or(w, |cap| w.min(cap).max(floor))
+                            let w = apply_shrink_ratio(nat, bound_min_w, r);
+                            manual_cap.map_or(w, |cap| w.min(cap).max(bound_min_w))
                         }
-                        _ => raw,
+                        _ => nat,
                     }
                 } else {
                     ws[i]
@@ -701,72 +718,6 @@ fn band(list_key: &str, scroll_key: &str, vertical: bool, step: f32, fallback: f
     let at = start.and_then(|start| rune::memo::window_layout_with(list_key, move |w| ((start - w[a]) / step).floor() as i32)).unwrap_or(0);
     let shows = rune::memo::layout_with(scroll_key, move |r| (r[2 + a] / step).ceil() as i32).unwrap_or((fallback / step).ceil() as i32);
     ((at - 1) as f32 * step, (at + 2 + shows) as f32 * step)
-}
-
-/// Fallback width (points) used before layout for unbuilt horizontal `Scroll` lazy tabs and for
-/// the incoming drop gap when a horizontal `Scroll` strip has no visible unpinned tabs.
-const FALLBACK_CONTENT_WIDTH: f32 = 120.0;
-
-/// Resolves `(min_width, max_width, pinned_width)` for horizontal `TabOverflow::Scroll` strips,
-/// defaulting to [`TabOverflow::HORIZONTAL_DEFAULT`]'s bounds and guarding against negative or
-/// non-finite values (`max_width` may be `f32::INFINITY` for uncapped content width; `NaN` bounds
-/// behave like [`TabOverflow::tab_width`]).
-fn scroll_bounds(min_opt: Option<f32>, max_opt: Option<f32>, pinned_opt: Option<f32>) -> (f32, f32, f32) {
-    let (def_min, def_max, def_pinned) = match TabOverflow::HORIZONTAL_DEFAULT {
-        TabOverflow::ShrinkThenScroll { min_width, max_width, pinned_width, .. } => (min_width, max_width, pinned_width),
-        TabOverflow::Scroll { .. } => (28.0, 224.0, 36.0),
-    };
-    let min_w = match min_opt {
-        Some(v) if v.is_nan() => v,
-        Some(v) if v.is_finite() => v.max(0.0),
-        _ => def_min,
-    };
-    let max_w = match max_opt {
-        Some(v) if v.is_nan() => v,
-        Some(v) => v.max(0.0),
-        None => def_max,
-    };
-    let pinned_w = match pinned_opt {
-        Some(v) if v.is_finite() => v.max(0.0),
-        _ => def_pinned,
-    };
-    (min_w, max_w, pinned_w)
-}
-
-/// Clamps a raw intrinsic tab width against `(min_w, max_w)` without panicking on inverted or
-/// `NaN` bounds (`min_w` wins when `min_w > max_w` or `max_w` is `NaN`).
-fn clamp_tab_width(raw: f32, min_w: f32, max_w: f32) -> f32 {
-    rune_headless::tab_strip::clamp_tab_width(raw, min_w, max_w)
-}
-
-/// Mean width of visible unpinned tabs clamped to `(min_w, max_w)`, falling back to
-/// `FALLBACK_CONTENT_WIDTH` when none are visible.
-fn mean_unpinned_width(ws: &[f32], slots: &[TabSlot<'_>], hidden: &[bool], min_w: f32, max_w: f32) -> f32 {
-    let (sum, n) = ws.iter().enumerate().fold((0.0f32, 0usize), |(s, n), (i, &w)| {
-        if !slots[i].pinned && !hidden[i] && w.is_finite() { (s + w, n + 1) } else { (s, n) }
-    });
-    clamp_tab_width(if n > 0 { sum / n as f32 } else { FALLBACK_CONTENT_WIDTH }, min_w, max_w)
-}
-
-/// Proportional shrink ratio in `0.0..=1.0` for unpinned tabs sharing `budget` points above
-/// `min_width`, so all unpinned tabs reach `min_width` together before scrolling.
-fn intrinsic_shrink_ratio(naturals: impl Iterator<Item = f32>, budget: f32, min_width: f32) -> f32 {
-    let floor = if min_width.is_finite() { min_width.max(0.0) } else { 0.0 };
-    let (mut total_floor, mut total_excess) = (0.0f32, 0.0f32);
-    for nat in naturals {
-        total_floor += nat.min(floor);
-        total_excess += (nat - floor).max(0.0);
-    }
-    if total_excess <= 0.0 || !budget.is_finite() {
-        return if budget.is_nan() || budget.is_sign_positive() { 1.0 } else { 0.0 };
-    }
-    ((budget - total_floor) / total_excess).clamp(0.0, 1.0)
-}
-
-/// Applies `ratio` to natural width `nat` above `min_width`: `min + (nat - min) * ratio`.
-fn apply_shrink_ratio(nat: f32, min_width: f32, ratio: f32) -> f32 {
-    let floor = if min_width.is_finite() { min_width.max(0.0) } else { 0.0 };
-    if nat <= floor { nat } else { floor + (nat - floor) * ratio }
 }
 
 /// The slot a tab dragged in from another strip lands in at `point` (view points): after each
