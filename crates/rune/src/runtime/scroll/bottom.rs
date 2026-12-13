@@ -337,6 +337,7 @@ impl RuntimeCore {
             let Some(st) = self.scroll.scrolls.get_mut(&t.id) else {
                 continue;
             };
+            st.coast_elastic[1] = false;
             let end = snap_end.unwrap_or(st.max);
             let needs_glide = if snap_end.is_some() {
                 (end - t.start).abs() > 0.5

@@ -323,6 +323,12 @@ pub(super) fn exact_need_for_virtual(
             return ExactNeed::All;
         }
     }
+    for (k, [vx, vy]) in &cold.scroll_flings {
+        let vel = if v.horizontal { *vx } else { *vy };
+        if vel.is_finite() && vel != 0.0 && matches_any(k) {
+            return ExactNeed::All;
+        }
+    }
     need
 }
 

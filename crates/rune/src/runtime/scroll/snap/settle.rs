@@ -4,9 +4,10 @@ use super::*;
 
 fn axis_moving(st: &ScrollState, h: bool) -> bool {
     if h {
-        !matches!(st.x.motion, XMotion::Rest)
+        !matches!(st.x.motion, XMotion::Rest) || st.coast_elastic[0]
     } else {
         matches!(st.mode, ScrollMode::Momentum { .. } | ScrollMode::Glide { .. } | ScrollMode::Wheel { .. })
+            || st.coast_elastic[1]
     }
 }
 
@@ -116,6 +117,12 @@ impl RuntimeCore {
                 return (false, false, false);
             }
             TouchHold::None => {}
+        }
+        if let Some(st) = self.scroll.scrolls.get_mut(&id)
+            && st.coast_elastic[if h { 0 } else { 1 }]
+        {
+            st.snap.set_was_coasting(h, true);
+            return (false, false, false);
         }
         let Some((cur, pending, was_coasting, is_snap_glide, moving, prev_target, prev_settled, pinned, cross)) = self.scroll.scrolls.get(&id).map(|st| {
             let sg = if h { matches!(st.x.motion, XMotion::Glide { snap: true, .. }) } else { matches!(st.mode, ScrollMode::Glide { to: GlideTo::Snap(_), .. }) };

@@ -113,6 +113,7 @@ impl RuntimeCore {
                 st.halt();
                 st.spring = None;
                 st.x.motion = XMotion::Rest;
+                st.coast_elastic = [false; 2];
             }
             self.paint.pixel_snap.snap_rigid(id);
             let viewport = self.tree.nodes[i].path.as_str();
@@ -409,7 +410,7 @@ impl RuntimeCore {
 
     /// The viewport keyed (or pathed) `key`, or the nearest one around it, that scrolls
     /// horizontally (`x`) or vertically (`y`).
-    fn scroll_viewport_on(&self, key: &str, x: bool, y: bool) -> Option<usize> {
+    pub(in crate::runtime) fn scroll_viewport_on(&self, key: &str, x: bool, y: bool) -> Option<usize> {
         let i = self.tree.nodes.iter().enumerate()
             .position(|(i, n)| n.named(key) && !self.subtree_exiting(i))
             .or_else(|| self.highlight_target_in(&self.tree.nodes, None, key).map(|(i, _)| i))?;
@@ -497,7 +498,7 @@ impl ScrollState {
     /// A hand, its momentum or a glide is moving the content this frame: what
     /// [`ElementInfo::scrolling`](crate::ElementInfo) reports for everything inside.
     pub(crate) fn moving(&self) -> bool {
-        self.scrolling() || self.glide().is_some() || self.mode.wheel().is_some() || self.x.carried()
+        self.scrolling() || self.glide().is_some() || self.mode.wheel().is_some() || self.x.carried() || self.coast_elastic[0] || self.coast_elastic[1]
     }
 
     /// It follows its content's bottom.

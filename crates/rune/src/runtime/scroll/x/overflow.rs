@@ -16,25 +16,39 @@ impl requests::ScrollTables {
         land_wheel: bool,
         now: f64,
         track_hand: bool,
+        allow_rubber: bool,
+        instant: bool,
     ) -> (bool, bool) {
         let Some(st) = self.scrolls.get_mut(&id) else {
             return (false, false);
         };
         st.x.max = overflow.max(0.0);
         let (was_wheel, before) = (matches!(st.x.motion, XMotion::Wheel(_)), st.x.offset);
+        let elastic = st.coast_elastic[0] && matches!(st.x.motion, XMotion::Momentum(_) | XMotion::Rest);
+        if !elastic {
+            st.coast_elastic[0] = false;
+        }
         let hand = track_hand
             && (was_wheel
                 || matches!(st.x.motion, XMotion::Momentum(_))
+                || elastic
                 || (matches!(st.x.motion, XMotion::Glide { snap: true, .. }) && st.hand_at(now)));
-        let frame = mode::XFrame {
-            spring: st.spring,
-            dt,
-            catch_up,
-            scale,
-            land_wheel,
-        };
         let max = st.x.max;
-        let stepped = st.x.motion.step(&mut st.x.offset, max, frame);
+        let stepped = if elastic {
+            st.x.motion.step_elastic(&mut st.x.offset, max, dt, allow_rubber, instant)
+        } else {
+            let frame = mode::XFrame {
+                spring: st.spring,
+                dt,
+                catch_up,
+                scale,
+                land_wheel,
+            };
+            st.x.motion.step(&mut st.x.offset, max, frame)
+        };
+        if elastic && !stepped.moving {
+            st.coast_elastic[0] = false;
+        }
         if stepped.by_hand {
             st.moved();
         }
@@ -42,10 +56,15 @@ impl requests::ScrollTables {
             st.note_source(source);
         }
         let moving = stepped.moving;
-        let clamped = st.x.offset.clamp(0.0, st.x.max);
-        if (clamped - st.x.offset).abs() > 1e-6 {
-            st.x.offset = clamped;
-            st.note_source(crate::ScrollSource::Programmatic);
+        if elastic && (moving || (st.x.offset - before).abs() > 1e-6) {
+            st.frame_scroll_motion = true;
+        }
+        if !st.coast_elastic[0] {
+            let clamped = st.x.offset.clamp(0.0, st.x.max);
+            if (clamped - st.x.offset).abs() > 1e-6 {
+                st.x.offset = clamped;
+                st.note_source(crate::ScrollSource::Programmatic);
+            }
         }
         let hand_stepped =
             hand && dt > 0.0 && ((st.x.offset - before).abs() > 1e-6 || (was_wheel && moving));
@@ -135,8 +154,11 @@ impl RuntimeCore {
         let scale = f64::from(self.env.scale);
         let land_wheel = !self.wheel_glides();
         let track_hand = self.tracks_hand_scroll_hover();
+        let allow_rubber = self.allows_rubber_band(id, true);
+        let instant = self.reduced_motion || self.settled;
         let (moving, hand_stepped) = self.scroll.step_x_state(
-            id, overflow, dt, catch_up, scale, land_wheel, self.clock, track_hand,
+            id, overflow, dt, catch_up, scale, land_wheel, self.clock, track_hand, allow_rubber,
+            instant,
         );
         if hand_stepped {
             self.note_hand_scroll_frame(id, self.clock);
