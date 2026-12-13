@@ -6,8 +6,8 @@ use super::{
 };
 use crate::caught;
 use crate::linux_format::{
-    BackendStatus, Caps, DbusErrorKind, FdoShown, PortalProbeFallback, PortalShown, actions_for,
-    body_for, fdo_expire_timeout, portal_probe_fallback, status_from_error_kind,
+    BackendStatus, Caps, DbusErrorKind, FdoShown, PortalProbeFallback, PortalShown, ProbeOutcome,
+    actions_for, body_for, combine_sandboxed_probe, fdo_expire_timeout, portal_probe_fallback,
 };
 use std::time::Duration;
 use zbus::proxy::SignalStream;
@@ -65,14 +65,16 @@ async fn connect_fdo(
     Ok((proxy, signals, Caps::from_list(&caps)))
 }
 
-pub(super) async fn probe_fdo(conn: &Connection) -> (ActiveBackend, BackendStatus) {
+pub(super) async fn probe_fdo(conn: &Connection) -> (ActiveBackend, ProbeOutcome) {
     match timeout(PROBE_TIMEOUT, Box::pin(connect_fdo(conn))).await {
         Some(Ok((proxy, signals, caps))) => (
             ActiveBackend::Fdo { proxy, signals, caps, shown: FdoShown::new() },
-            BackendStatus::Ready,
+            ProbeOutcome::Ready,
         ),
-        Some(Err(err)) => (ActiveBackend::None, status_from_error_kind(classify_zbus_error(&err))),
-        None => (ActiveBackend::None, BackendStatus::Unavailable),
+        Some(Err(err)) => {
+            (ActiveBackend::None, ProbeOutcome::from_error_kind(classify_zbus_error(&err)))
+        }
+        None => (ActiveBackend::None, ProbeOutcome::Transient),
     }
 }
 
@@ -80,7 +82,8 @@ pub(super) async fn probe_backend(
     conn: &Connection,
     sandboxed: bool,
     portal_shown: Option<PortalShown>,
-) -> (ActiveBackend, BackendStatus) {
+) -> (ActiveBackend, ProbeOutcome) {
+    let mut portal_outcome = None;
     if sandboxed {
         match timeout(PROBE_TIMEOUT, Box::pin(connect_portal(conn))).await {
             Some(Ok((proxy, signals, version))) => {
@@ -91,20 +94,27 @@ pub(super) async fn probe_backend(
                         version,
                         shown: portal_shown.unwrap_or_else(PortalShown::new),
                     },
-                    BackendStatus::Ready,
+                    ProbeOutcome::Ready,
                 );
             }
             Some(Err(err)) => {
-                if portal_probe_fallback(classify_zbus_error(&err))
-                    == PortalProbeFallback::ReportDenied
-                {
-                    return (ActiveBackend::None, BackendStatus::Denied);
+                let kind = classify_zbus_error(&err);
+                if portal_probe_fallback(kind) == PortalProbeFallback::ReportDenied {
+                    return (ActiveBackend::None, ProbeOutcome::Denied);
                 }
+                portal_outcome = Some(ProbeOutcome::from_error_kind(kind));
             }
-            None => {}
+            None => {
+                portal_outcome = Some(ProbeOutcome::Transient);
+            }
         }
     }
-    probe_fdo(conn).await
+    let (active, fdo_outcome) = probe_fdo(conn).await;
+    let outcome = match portal_outcome {
+        Some(portal) => combine_sandboxed_probe(portal, fdo_outcome),
+        None => fdo_outcome,
+    };
+    (active, outcome)
 }
 
 fn apply_rpc_error(active: &mut ActiveBackend, kind: DbusErrorKind) {

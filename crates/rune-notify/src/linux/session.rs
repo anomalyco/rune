@@ -10,7 +10,8 @@ use super::{
 };
 use crate::{caught, deliver};
 use crate::linux_format::{
-    BackendStatus, OwnerChange, classify_owner_change, click_for, in_flatpak, next_backoff,
+    BackendStatus, OwnerChange, PROBE_RETRY_INITIAL, PROBE_RETRY_MAX, PROBE_RETRY_MAX_ATTEMPTS,
+    ProbeOutcome, ProbeRetry, classify_owner_change, click_for, in_flatpak, next_backoff,
     portal_action_unwire, status_from_error_kind,
 };
 use async_channel::Receiver;
@@ -90,12 +91,41 @@ async fn next_owner_signal(stream: &mut Option<SignalStream<'static>>) -> Option
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProbeTarget {
+    Backend,
+    Fdo,
+}
+
+struct PendingProbeRetry {
+    target: ProbeTarget,
+    schedule: ProbeRetry,
+    timer: async_io::Timer,
+}
+
+fn schedule_probe_retry(target: ProbeTarget, outcome: ProbeOutcome) -> Option<PendingProbeRetry> {
+    let mut schedule =
+        ProbeRetry::new(PROBE_RETRY_INITIAL, PROBE_RETRY_MAX, PROBE_RETRY_MAX_ATTEMPTS);
+    let delay = schedule.on_outcome(outcome)?;
+    Some(PendingProbeRetry { target, schedule, timer: async_io::Timer::after(delay) })
+}
+
+async fn next_probe_retry(pending: &mut Option<PendingProbeRetry>) {
+    match pending {
+        Some(retry) => {
+            (&mut retry.timer).await;
+        }
+        None => std::future::pending().await,
+    }
+}
+
 enum SessionEvent {
     Command(Option<Command>),
     FdoOwner(Option<zbus::Message>),
     PortalOwner(Option<zbus::Message>),
     PortalSignal(Option<zbus::Message>),
     FdoSignal(Option<zbus::Result<zbus::Message>>),
+    ProbeRetry,
 }
 
 async fn next_backend_event(active: &mut ActiveBackend) -> SessionEvent {
@@ -158,17 +188,22 @@ async fn run_session(commands: &Receiver<Command>, conn: Connection, sandboxed: 
     };
     drop(bus);
 
-    let (mut active, initial_status) = Box::pin(probe_backend(&conn, sandboxed, None)).await;
-    publish_status(initial_status);
+    let (mut active, initial_outcome) = Box::pin(probe_backend(&conn, sandboxed, None)).await;
+    publish_status(initial_outcome.status());
     if fdo_owners.is_none() && portal_owners.is_none() && matches!(active, ActiveBackend::None) {
         return true;
     }
+    let mut probe_retry = schedule_probe_retry(ProbeTarget::Backend, initial_outcome);
 
     loop {
         let event = async { SessionEvent::Command(commands.recv().await.ok()) }
             .or(async { SessionEvent::FdoOwner(next_owner_signal(&mut fdo_owners).await) })
             .or(async { SessionEvent::PortalOwner(next_owner_signal(&mut portal_owners).await) })
             .or(next_backend_event(&mut active))
+            .or(async {
+                next_probe_retry(&mut probe_retry).await;
+                SessionEvent::ProbeRetry
+            })
             .await;
 
         match event {
@@ -181,6 +216,24 @@ async fn run_session(commands: &Receiver<Command>, conn: Connection, sandboxed: 
             SessionEvent::Command(Some(Command::Remove(ids))) => Box::pin(handle_remove(&mut active, ids)).await,
             SessionEvent::Command(Some(Command::RemoveGroup(group))) => Box::pin(handle_remove_group(&mut active, group)).await,
             SessionEvent::Command(Some(Command::Delivered(cb))) => handle_delivered(&active, cb),
+            SessionEvent::ProbeRetry => {
+                let Some(mut retry) = probe_retry.take() else {
+                    continue;
+                };
+                if !matches!(active, ActiveBackend::None) {
+                    continue;
+                }
+                let (next_active, outcome) = match retry.target {
+                    ProbeTarget::Backend => Box::pin(probe_backend(&conn, sandboxed, None)).await,
+                    ProbeTarget::Fdo => Box::pin(probe_fdo(&conn)).await,
+                };
+                active = next_active;
+                if let Some(delay) = retry.schedule.on_outcome(outcome) {
+                    retry.timer = async_io::Timer::after(delay);
+                    probe_retry = Some(retry);
+                }
+                publish_status(outcome.status());
+            }
             SessionEvent::FdoOwner(Some(message)) => {
                 let Ok((name, old_owner, new_owner)) =
                     message.body().deserialize::<(String, String, String)>()
@@ -194,15 +247,23 @@ async fn run_session(commands: &Receiver<Command>, conn: Connection, sandboxed: 
                     OwnerChange::Ignored => {}
                     OwnerChange::Lost => {
                         active = ActiveBackend::None;
+                        if !sandboxed
+                            || probe_retry
+                                .as_ref()
+                                .is_some_and(|r| r.target == ProbeTarget::Fdo)
+                        {
+                            probe_retry = None;
+                        }
                         publish_status(BackendStatus::Unavailable);
                     }
                     OwnerChange::Acquired | OwnerChange::Replaced => {
                         {
                             let _prev = std::mem::replace(&mut active, ActiveBackend::None);
                         }
-                        let (next_active, next_status) = Box::pin(probe_fdo(&conn)).await;
+                        let (next_active, outcome) = Box::pin(probe_fdo(&conn)).await;
                         active = next_active;
-                        publish_status(next_status);
+                        probe_retry = schedule_probe_retry(ProbeTarget::Fdo, outcome);
+                        publish_status(outcome.status());
                     }
                 }
             }
@@ -215,13 +276,18 @@ async fn run_session(commands: &Receiver<Command>, conn: Connection, sandboxed: 
                 match classify_owner_change(&name, &old_owner, &new_owner, PORTAL_NAME) {
                     OwnerChange::Ignored => {}
                     OwnerChange::Lost => {
-                        if matches!(active, ActiveBackend::Portal { .. }) {
+                        if matches!(active, ActiveBackend::Portal { .. })
+                            || probe_retry
+                                .as_ref()
+                                .is_some_and(|r| r.target == ProbeTarget::Backend)
+                        {
                             {
                                 let _prev = std::mem::replace(&mut active, ActiveBackend::None);
                             }
-                            let (next_active, next_status) = Box::pin(probe_fdo(&conn)).await;
+                            let (next_active, outcome) = Box::pin(probe_fdo(&conn)).await;
                             active = next_active;
-                            publish_status(next_status);
+                            probe_retry = schedule_probe_retry(ProbeTarget::Fdo, outcome);
+                            publish_status(outcome.status());
                         }
                     }
                     OwnerChange::Acquired | OwnerChange::Replaced => {
@@ -229,10 +295,11 @@ async fn run_session(commands: &Receiver<Command>, conn: Connection, sandboxed: 
                             ActiveBackend::Portal { shown, .. } => Some(shown),
                             _ => None,
                         };
-                        let (next_active, next_status) =
+                        let (next_active, outcome) =
                             Box::pin(probe_backend(&conn, true, prev_shown)).await;
                         active = next_active;
-                        publish_status(next_status);
+                        probe_retry = schedule_probe_retry(ProbeTarget::Backend, outcome);
+                        publish_status(outcome.status());
                     }
                 }
             }

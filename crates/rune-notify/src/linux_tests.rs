@@ -134,6 +134,126 @@ fn reconnect_backoff_doubles_and_clamps_at_max() {
 }
 
 #[test]
+fn probe_retry_schedules_bounded_backoff_on_transient_timeout_and_stops_at_cap() {
+    let mut retry =
+        ProbeRetry::new(PROBE_RETRY_INITIAL, PROBE_RETRY_MAX, PROBE_RETRY_MAX_ATTEMPTS);
+    let mut delays = Vec::new();
+    while let Some(delay) = retry.on_outcome(ProbeOutcome::Transient) {
+        delays.push(delay);
+    }
+    assert_eq!(
+        delays,
+        vec![
+            Duration::from_secs(1),
+            Duration::from_secs(2),
+            Duration::from_secs(4),
+            Duration::from_secs(8),
+            Duration::from_secs(8),
+        ]
+    );
+    assert_eq!(delays.len() as u32, PROBE_RETRY_MAX_ATTEMPTS);
+    assert_eq!(retry.on_outcome(ProbeOutcome::Transient), None);
+
+    let mut clamped = ProbeRetry::new(Duration::from_secs(10), Duration::from_secs(4), 2);
+    assert_eq!(clamped.on_outcome(ProbeOutcome::Transient), Some(Duration::from_secs(4)));
+    assert_eq!(clamped.on_outcome(ProbeOutcome::Transient), Some(Duration::from_secs(4)));
+    assert_eq!(clamped.on_outcome(ProbeOutcome::Transient), None);
+
+    let mut zero = ProbeRetry::new(PROBE_RETRY_INITIAL, PROBE_RETRY_MAX, 0);
+    assert_eq!(zero.on_outcome(ProbeOutcome::Transient), None);
+}
+
+#[test]
+fn probe_retry_stops_immediately_on_access_denied_and_service_unavailable() {
+    assert_eq!(ProbeOutcome::from_error_kind(DbusErrorKind::AccessDenied), ProbeOutcome::Denied);
+    assert_eq!(ProbeOutcome::Denied.status(), BackendStatus::Denied);
+    assert_eq!(
+        ProbeOutcome::from_error_kind(DbusErrorKind::ServiceUnavailable),
+        ProbeOutcome::ServiceUnavailable
+    );
+    assert_eq!(ProbeOutcome::ServiceUnavailable.status(), BackendStatus::Unavailable);
+    assert_eq!(ProbeOutcome::from_error_kind(DbusErrorKind::Other), ProbeOutcome::Transient);
+    assert_eq!(ProbeOutcome::Transient.status(), BackendStatus::Unavailable);
+
+    let mut denied =
+        ProbeRetry::new(PROBE_RETRY_INITIAL, PROBE_RETRY_MAX, PROBE_RETRY_MAX_ATTEMPTS);
+    assert_eq!(denied.on_outcome(ProbeOutcome::Denied), None);
+    assert_eq!(denied.on_outcome(ProbeOutcome::Transient), None);
+
+    let mut after_timeout =
+        ProbeRetry::new(PROBE_RETRY_INITIAL, PROBE_RETRY_MAX, PROBE_RETRY_MAX_ATTEMPTS);
+    assert_eq!(after_timeout.on_outcome(ProbeOutcome::Transient), Some(PROBE_RETRY_INITIAL));
+    assert_eq!(after_timeout.on_outcome(ProbeOutcome::Denied), None);
+    assert_eq!(after_timeout.on_outcome(ProbeOutcome::Transient), None);
+
+    let mut absent =
+        ProbeRetry::new(PROBE_RETRY_INITIAL, PROBE_RETRY_MAX, PROBE_RETRY_MAX_ATTEMPTS);
+    assert_eq!(absent.on_outcome(ProbeOutcome::ServiceUnavailable), None);
+
+    assert_eq!(
+        combine_sandboxed_probe(ProbeOutcome::Transient, ProbeOutcome::ServiceUnavailable),
+        ProbeOutcome::Transient
+    );
+    assert_eq!(
+        combine_sandboxed_probe(ProbeOutcome::Transient, ProbeOutcome::Denied),
+        ProbeOutcome::Denied
+    );
+    assert_eq!(
+        combine_sandboxed_probe(ProbeOutcome::Denied, ProbeOutcome::Transient),
+        ProbeOutcome::Denied
+    );
+    assert_eq!(
+        combine_sandboxed_probe(ProbeOutcome::Transient, ProbeOutcome::Ready),
+        ProbeOutcome::Ready
+    );
+    assert_eq!(
+        combine_sandboxed_probe(ProbeOutcome::ServiceUnavailable, ProbeOutcome::ServiceUnavailable),
+        ProbeOutcome::ServiceUnavailable
+    );
+    assert_eq!(
+        combine_sandboxed_probe(ProbeOutcome::ServiceUnavailable, ProbeOutcome::Transient),
+        ProbeOutcome::Transient
+    );
+}
+
+#[test]
+fn probe_retry_flips_readiness_and_stops_once_retry_succeeds() {
+    let mut slot = None;
+    let mut retry =
+        ProbeRetry::new(PROBE_RETRY_INITIAL, PROBE_RETRY_MAX, PROBE_RETRY_MAX_ATTEMPTS);
+
+    // Initial GetCapabilities timeout publishes Unavailable and schedules the first retry.
+    assert_eq!(
+        apply_status_transition(&mut slot, ProbeOutcome::Transient.status()),
+        Some(Permission::Unavailable)
+    );
+    assert!(!slot.unwrap().is_available());
+    assert_eq!(retry.on_outcome(ProbeOutcome::Transient), Some(Duration::from_secs(1)));
+
+    // A second transient timeout suppresses duplicate permission events and doubles backoff.
+    assert_eq!(apply_status_transition(&mut slot, ProbeOutcome::Transient.status()), None);
+    assert_eq!(retry.on_outcome(ProbeOutcome::Transient), Some(Duration::from_secs(2)));
+
+    // Retry succeeds: stops retrying and emits Allowed so availability flips to true.
+    assert_eq!(retry.on_outcome(ProbeOutcome::Ready), None);
+    assert_eq!(
+        apply_status_transition(&mut slot, ProbeOutcome::Ready.status()),
+        Some(Permission::Allowed)
+    );
+    assert!(slot.unwrap().is_available());
+
+    // Subsequent denial transitions to Denied immediately without scheduling retries.
+    let mut denied_retry =
+        ProbeRetry::new(PROBE_RETRY_INITIAL, PROBE_RETRY_MAX, PROBE_RETRY_MAX_ATTEMPTS);
+    assert_eq!(denied_retry.on_outcome(ProbeOutcome::Denied), None);
+    assert_eq!(
+        apply_status_transition(&mut slot, ProbeOutcome::Denied.status()),
+        Some(Permission::Denied)
+    );
+    assert!(!slot.unwrap().is_available());
+}
+
+#[test]
 fn themed_icon_names_accept_valid_freedesktop_names_and_reject_unsafe_inputs() {
     for valid in [
         "dialog-information",
