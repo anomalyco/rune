@@ -17,6 +17,7 @@ mod haptics;
 mod input;
 #[cfg(test)]
 mod labels_tests;
+mod look_up;
 mod native_menu;
 mod open_path;
 mod open_url;
@@ -144,7 +145,8 @@ pub use el::{
     PointerHandler, PointerKind, PointerMetrics, PointerPress, PressActivation, RadialRadius,
     RevealUnit, RotateHandler, ScaleMode, ScreenScale, ScrollAnchor, ScrollBoolHandler, ScrollFade,
     ScrollGlide, ScrollSnapAlign, ScrollSnapAxis, ScrollSnapHandler, ScrollSnapStop,
-    ScrollSnapType, ScrollSpec, SelectionChangeHandler, SelectionStyle, ShaderPending, ShaderSpec,
+    ScrollSnapType, ScrollSpec, SelectionChangeHandler, SelectionMenuBuildHandler,
+    SelectionMenuPickHandler, SelectionStyle, ShaderPending, ShaderSpec,
     ShaderStatus, ShaderUniforms, Shadow, SharedSpans, Shell, Side, SmartMagnifyHandler,
     SpellcheckLanguagesHandler, StepHandler, SwipeEdge, SystemContextMenuActionHandler,
     SystemContextMenuBuildHandler, TextAnchor, TextGeometryLine, TextHelp, TextPath, TextShadow,
@@ -239,6 +241,7 @@ pub use live::{Live, LiveRev, LiveShape, LiveText, Tween};
 pub use login_item::{
     LoginItemError, LoginItemOptions, LoginItemStatus, login_item_status, set_login_item,
 };
+pub use look_up::{LookUpAnchor, LookUpRequest};
 pub use memo::{
     IntoMemoKey, RegionSubscription, RegionToken, RetainedFallbackReason, RetainedKey,
     RetainedRegion, RetainedStats, memo, region, region_with,
@@ -314,7 +317,7 @@ pub use popup::{
 };
 pub use popup_menu::{
     FieldMenuContext, FieldMenuRequest, PopupAnchor, PopupEntry, PopupItem, PopupMenu,
-    PopupMenuError, PopupMenuRequest, PopupMenuStyle, popup_menu_supported,
+    PopupMenuError, PopupMenuRequest, PopupMenuStyle, SelectionMenuContext, popup_menu_supported,
 };
 pub use power::{PowerEvent, system_idle_time};
 #[cfg(not(target_arch = "wasm32"))]

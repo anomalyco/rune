@@ -29,7 +29,7 @@ use crate::platform::ios::text::session::SessionEffect;
 
 use super::{
     ViewCell, ViewInner, cell_ptr, context_menu, drag_drop, inspect, large_content, lifecycle,
-    pointer, retain_live_view, selection, share, uiview,
+    lookup, pointer, retain_live_view, selection, share, uiview,
 };
 
 pub(super) enum ActiveModalPicker {
@@ -64,6 +64,7 @@ impl ActiveModalPicker {
 struct PendingModal {
     pick: Option<(Arc<WakeSlot>, IosModalPick)>,
     share: Option<crate::share::Shown>,
+    look_up: Option<crate::LookUpRequest>,
 }
 
 fn schedule_wake_after(slot: Arc<WakeSlot>, attempt: Attempt, secs: f64) {
@@ -157,6 +158,10 @@ pub(in crate::platform::ios) unsafe fn step_view_retained(
     if let Some(shown) = pending.share {
         // SAFETY: `view` is strongly retained on the main thread and `cell.inner` is unborrowed.
         unsafe { share::present(&**view, shown) };
+    }
+    if let Some(req) = pending.look_up {
+        // SAFETY: `view` is strongly retained on the main thread and `cell.inner` is unborrowed.
+        unsafe { lookup::present(&**view, req) };
     }
 }
 
@@ -268,6 +273,11 @@ unsafe fn step_view_inner(
             && pending.share.is_none()
         {
             pending.share = Some(s);
+        }
+        if let Some(lu) = pick.look_up
+            && pending.look_up.is_none()
+        {
+            pending.look_up = Some(lu);
         }
         true
     });
@@ -631,6 +641,11 @@ unsafe fn run_event(
                         {
                             pending.share = Some(shown);
                         }
+                        if pending.look_up.is_none()
+                            && let Some(req) = inner.app.take_look_up()
+                        {
+                            pending.look_up = Some(req);
+                        }
                         inspect::pump(inner, slot, &mut queue, true);
                         queue.push_back(Event::FrameDone {
                             animating: frame.animating,
@@ -663,6 +678,7 @@ unsafe fn run_event(
                     inner.a11y.deactivate();
                     pending.pick = None;
                     pending.share = None;
+                    pending.look_up = None;
                     if let Some(active) = inner.active_picker.take() {
                         active.dismiss_and_cleanup();
                     }

@@ -1,14 +1,20 @@
 //! iOS native edit menu (`UIEditMenuInteraction` on iOS 16+ with `UIMenuController` fallback on
-//! iOS 15), presenting Copy / Cut / Paste / Select All (and Undo / Redo on three-finger tap)
-//! anchored at the active selection rect and wired into S3's [`EditAction`] & clipboard pipeline.
+//! iOS 15), presenting standard editing actions (Cut / Copy / Paste / Select All / Undo / Redo)
+//! and full Rune `PopupMenu` trees (`El::field_menu` and `El::selection_menu` / selectable text)
+//! anchored at the active selection rect.
 //!
-//! Pure action availability, anchor-rect computation, and state transitions compile on every
-//! target so host unit tests verify every edit-menu path without a device or simulator.
+//! Pure action availability, `PopupMenu` -> `EditMenuPlan` planning, anchor-rect computation, and
+//! state transitions compile on every target so host unit tests verify every edit-menu path
+//! without a device or simulator.
 
-use crate::PopupMenu;
+use std::collections::HashSet;
+use std::sync::Arc;
+
 use crate::machine::Effects;
 use crate::runtime::selection::touch_ui::TouchSelectionSnapshot;
+use crate::{PopupEntry, PopupMenu};
 
+use super::context_menu::ItemAttributes;
 use super::edit_actions::EditAction;
 
 /// Bitmask of enabled standard editing actions for the iOS edit menu.
@@ -96,6 +102,140 @@ impl EditMenuActions {
     }
 }
 
+/// One planned action or nested submenu in a `PopupMenu`-backed iOS edit menu.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum EditMenuNode {
+    Action {
+        id: String,
+        title: String,
+        symbol: Option<String>,
+        attributes: ItemAttributes,
+    },
+    Submenu {
+        title: String,
+        enabled: bool,
+        sections: Vec<Vec<EditMenuNode>>,
+    },
+}
+
+/// Complete planned UIKit `UIMenu` tree built from a Rune `PopupMenu` for `UIEditMenuInteraction`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct EditMenuPlan {
+    pub(crate) sections: Vec<Vec<EditMenuNode>>,
+}
+
+fn plan_edit_sections(
+    menu: &PopupMenu,
+    can_select_all: bool,
+    ancestors_enabled: bool,
+) -> Vec<Vec<EditMenuNode>> {
+    let mut sections: Vec<Vec<EditMenuNode>> = Vec::new();
+    let mut current: Vec<EditMenuNode> = Vec::new();
+    for entry in menu.entries() {
+        match entry {
+            PopupEntry::Separator => {
+                if !current.is_empty() {
+                    sections.push(std::mem::take(&mut current));
+                }
+            }
+            PopupEntry::Item(item) => {
+                let id = item.id();
+                if id == "select-all" && !can_select_all {
+                    continue;
+                }
+                // Standard editing items that are disabled (such as Cut/Copy on a collapsed caret)
+                // stay omitted from the horizontal iOS edit bar, matching UIKit's native bar.
+                if matches!(id, "cut" | "copy" | "paste" | "select-all") && !item.is_enabled() {
+                    continue;
+                }
+                let effective_enabled = ancestors_enabled && item.is_enabled();
+                let symbol = item
+                    .symbol_name()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                current.push(EditMenuNode::Action {
+                    id: id.to_owned(),
+                    title: item.title().to_owned(),
+                    symbol,
+                    attributes: ItemAttributes {
+                        enabled: effective_enabled,
+                        destructive: item.is_destructive(),
+                        checked: item.is_checked(),
+                    },
+                });
+            }
+            PopupEntry::Submenu {
+                title,
+                menu: child_menu,
+                enabled,
+            } => {
+                let effective_enabled = ancestors_enabled && *enabled;
+                let child_sections =
+                    plan_edit_sections(child_menu, can_select_all, effective_enabled);
+                if !child_sections.is_empty() {
+                    current.push(EditMenuNode::Submenu {
+                        title: title.clone(),
+                        enabled: effective_enabled,
+                        sections: child_sections,
+                    });
+                }
+            }
+        }
+    }
+    if !current.is_empty() {
+        sections.push(current);
+    }
+    sections
+}
+
+impl EditMenuPlan {
+    /// Plans a UIKit `UIMenu` tree from `menu`, returning `None` when validation fails or no
+    /// visible items remain.
+    pub(crate) fn from_popup_menu(menu: &PopupMenu, can_select_all: bool) -> Option<Self> {
+        let mut ids = HashSet::new();
+        if menu.validate(&mut ids).is_err() {
+            return None;
+        }
+        let sections = plan_edit_sections(menu, can_select_all, true);
+        if sections.is_empty() {
+            return None;
+        }
+        Some(Self { sections })
+    }
+}
+
+/// Content shown in the iOS native edit menu: either standard responder actions (e.g.
+/// three-finger tap Undo/Redo bar) or a planned Rune `PopupMenu` tree.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum EditMenuContent {
+    Standard(EditMenuActions),
+    Popup(Arc<EditMenuPlan>),
+}
+
+impl Default for EditMenuContent {
+    fn default() -> Self {
+        Self::Standard(EditMenuActions::NONE)
+    }
+}
+
+impl EditMenuContent {
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        match self {
+            Self::Standard(actions) => actions.is_empty(),
+            Self::Popup(plan) => plan.sections.is_empty(),
+        }
+    }
+
+    pub(crate) fn from_popup_menu(menu: &PopupMenu, can_select_all: bool) -> Self {
+        match EditMenuPlan::from_popup_menu(menu, can_select_all) {
+            Some(plan) => Self::Popup(Arc::new(plan)),
+            None => Self::Standard(EditMenuActions::NONE),
+        }
+    }
+}
+
 /// Computes `(target_rect [x, y, w, h], source_point (x, y))` in view points for anchoring
 /// `UIEditMenuInteraction` above the active selection or caret.
 pub(crate) fn anchor_for_selection(
@@ -166,73 +306,84 @@ fn rect_moved(a: [f32; 4], b: [f32; 4]) -> bool {
 }
 
 /// Explicit visibility state of the iOS native edit menu.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) enum EditMenuPhase {
     #[default]
     Hidden,
     Visible {
         target_rect: [f32; 4],
         source_point: (f32, f32),
-        actions: EditMenuActions,
+        content: EditMenuContent,
         has_pending_popup: bool,
     },
 }
 
 /// State wrapper for one `RuneView`'s edit menu.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct EditMenuState {
     pub(crate) phase: EditMenuPhase,
 }
 
 /// Input events routed into [`EditMenuState`].
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum EditMenuEvent {
     /// Request to present (or refresh) the edit menu at `(target_rect, source_point)`.
     Show {
         target_rect: [f32; 4],
         source_point: (f32, f32),
-        actions: EditMenuActions,
+        content: EditMenuContent,
         has_pending_popup: bool,
     },
     /// Toggle visibility (e.g. three-finger tap): dismiss if open, otherwise show.
     Toggle {
         target_rect: [f32; 4],
         source_point: (f32, f32),
-        actions: EditMenuActions,
+        content: EditMenuContent,
     },
-    /// Post-frame sync: dismiss if actions disappeared, or update position if selection scrolled.
+    /// Post-frame sync for a `Standard` edit menu: dismiss if actions disappeared, re-present if
+    /// content changed, or reposition if selection scrolled.
     Sync {
         target_rect: [f32; 4],
         source_point: (f32, f32),
-        actions: EditMenuActions,
+        content: EditMenuContent,
+    },
+    /// Post-frame sync for a `Popup`-backed edit menu: preserves the open popup's content while
+    /// `popup_still_open` is true (repositioning on `rect_moved`), or dismisses if the runtime's
+    /// front text menu ended.
+    SyncPopup {
+        target_rect: [f32; 4],
+        source_point: (f32, f32),
+        popup_still_open: bool,
     },
     /// Programmatically hide (handle drag began, typing started, backgrounded, or detached).
     Hide,
     /// UIKit notified us via `willDismissMenuForConfiguration:animator:` that the menu closed.
     UiKitDismissed,
-    /// User tapped an action inside the edit menu.
+    /// User tapped a standard responder action inside a `Standard` edit menu.
     ActionPicked(EditAction),
+    /// User tapped a planned `PopupMenu` item by its Rune `PopupItem::id`.
+    PopupItemPicked(String),
 }
 
 /// Declarative side effects emitted by [`step_edit_menu`].
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum EditMenuEffect {
-    /// Present `UIEditMenuInteraction` with `actions` anchored at `(target_rect, source_point)`.
+    /// Present `UIEditMenuInteraction` with `content` anchored at `(target_rect, source_point)`.
     Present {
         target_rect: [f32; 4],
         source_point: (f32, f32),
-        actions: EditMenuActions,
+        content: EditMenuContent,
     },
     /// Reposition an already-visible `UIEditMenuInteraction` (`updateVisibleMenuPositionAnimated:`).
     UpdatePosition {
         target_rect: [f32; 4],
         source_point: (f32, f32),
-        actions: EditMenuActions,
+        content: EditMenuContent,
     },
     /// Dismiss the currently visible `UIEditMenuInteraction`.
     Dismiss,
-    /// Resolve Rune's open `text_menu` popup request (`Some("copy")` / `None` on cancel).
-    ResolvePopup(Option<&'static str>),
+    /// Resolve Rune's open `text_menu` popup request (`Some(id)` / `None` on cancel).
+    ResolvePopup(Option<String>),
     /// Dispatch an [`EditAction`] directly via S3's `perform_edit_action`.
     DispatchAction(EditAction),
 }
@@ -241,6 +392,17 @@ impl EditMenuState {
     #[inline]
     pub(crate) fn is_visible(&self) -> bool {
         matches!(self.phase, EditMenuPhase::Visible { .. })
+    }
+
+    #[inline]
+    pub(crate) fn has_pending_popup(&self) -> bool {
+        matches!(
+            self.phase,
+            EditMenuPhase::Visible {
+                has_pending_popup: true,
+                ..
+            }
+        )
     }
 }
 
@@ -254,10 +416,10 @@ pub(crate) fn step_edit_menu(
         EditMenuEvent::Show {
             target_rect,
             source_point,
-            actions,
+            content,
             has_pending_popup,
         } => {
-            if actions.is_empty() {
+            if content.is_empty() {
                 if has_pending_popup {
                     effects.push(EditMenuEffect::ResolvePopup(None));
                 }
@@ -286,19 +448,19 @@ pub(crate) fn step_edit_menu(
             state.phase = EditMenuPhase::Visible {
                 target_rect,
                 source_point,
-                actions,
+                content: content.clone(),
                 has_pending_popup,
             };
             effects.push(EditMenuEffect::Present {
                 target_rect,
                 source_point,
-                actions,
+                content,
             });
         }
         EditMenuEvent::Toggle {
             target_rect,
             source_point,
-            actions,
+            content,
         } => {
             if let EditMenuPhase::Visible {
                 has_pending_popup, ..
@@ -309,35 +471,35 @@ pub(crate) fn step_edit_menu(
                     effects.push(EditMenuEffect::ResolvePopup(None));
                 }
                 effects.push(EditMenuEffect::Dismiss);
-            } else if !actions.is_empty() {
+            } else if !content.is_empty() {
                 state.phase = EditMenuPhase::Visible {
                     target_rect,
                     source_point,
-                    actions,
+                    content: content.clone(),
                     has_pending_popup: false,
                 };
                 effects.push(EditMenuEffect::Present {
                     target_rect,
                     source_point,
-                    actions,
+                    content,
                 });
             }
         }
         EditMenuEvent::Sync {
             target_rect,
             source_point,
-            actions,
+            content,
         } => {
             let EditMenuPhase::Visible {
                 target_rect: prev_rect,
-                actions: prev_actions,
+                content: ref prev_content,
                 has_pending_popup,
                 ..
             } = state.phase
             else {
                 return effects;
             };
-            if actions.is_empty() {
+            if content.is_empty() {
                 state.phase = EditMenuPhase::Hidden;
                 if has_pending_popup {
                     effects.push(EditMenuEffect::ResolvePopup(None));
@@ -345,29 +507,63 @@ pub(crate) fn step_edit_menu(
                 effects.push(EditMenuEffect::Dismiss);
                 return effects;
             }
-            if actions != prev_actions {
+            if content != *prev_content {
                 state.phase = EditMenuPhase::Visible {
                     target_rect,
                     source_point,
-                    actions,
+                    content: content.clone(),
                     has_pending_popup,
                 };
                 effects.push(EditMenuEffect::Present {
                     target_rect,
                     source_point,
-                    actions,
+                    content,
                 });
             } else if rect_moved(prev_rect, target_rect) {
                 state.phase = EditMenuPhase::Visible {
                     target_rect,
                     source_point,
-                    actions,
+                    content: content.clone(),
                     has_pending_popup,
                 };
                 effects.push(EditMenuEffect::UpdatePosition {
                     target_rect,
                     source_point,
-                    actions,
+                    content,
+                });
+            }
+        }
+        EditMenuEvent::SyncPopup {
+            target_rect,
+            source_point,
+            popup_still_open,
+        } => {
+            let EditMenuPhase::Visible {
+                target_rect: prev_rect,
+                content: ref prev_content,
+                has_pending_popup: true,
+                ..
+            } = state.phase
+            else {
+                return effects;
+            };
+            if !popup_still_open {
+                state.phase = EditMenuPhase::Hidden;
+                effects.push(EditMenuEffect::Dismiss);
+                return effects;
+            }
+            if rect_moved(prev_rect, target_rect) {
+                let content = prev_content.clone();
+                state.phase = EditMenuPhase::Visible {
+                    target_rect,
+                    source_point,
+                    content: content.clone(),
+                    has_pending_popup: true,
+                };
+                effects.push(EditMenuEffect::UpdatePosition {
+                    target_rect,
+                    source_point,
+                    content,
                 });
             }
         }
@@ -395,20 +591,22 @@ pub(crate) fn step_edit_menu(
             }
         }
         EditMenuEvent::ActionPicked(action) => {
-            let has_pending_popup = match state.phase {
-                EditMenuPhase::Visible {
-                    has_pending_popup, ..
-                } => has_pending_popup,
-                EditMenuPhase::Hidden => false,
-            };
+            let has_pending_popup = state.has_pending_popup();
             state.phase = EditMenuPhase::Hidden;
             if has_pending_popup && let Some(id) = EditMenuActions::popup_item_id(action) {
-                effects.push(EditMenuEffect::ResolvePopup(Some(id)));
+                effects.push(EditMenuEffect::ResolvePopup(Some(id.to_owned())));
             } else {
                 if has_pending_popup {
                     effects.push(EditMenuEffect::ResolvePopup(None));
                 }
                 effects.push(EditMenuEffect::DispatchAction(action));
+            }
+        }
+        EditMenuEvent::PopupItemPicked(id) => {
+            let has_pending_popup = state.has_pending_popup();
+            state.phase = EditMenuPhase::Hidden;
+            if has_pending_popup {
+                effects.push(EditMenuEffect::ResolvePopup(Some(id)));
             }
         }
     }
