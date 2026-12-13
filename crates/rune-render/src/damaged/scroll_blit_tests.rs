@@ -91,3 +91,159 @@ fn strip_covered_by_dirty_skips_only_fully_contained_strips() {
     assert!(!strip_covered_by_dirty([0, 38, 64, 10], &dirty));
     assert!(!strip_covered_by_dirty([0, 0, 10, 40], &dirty));
 }
+
+#[test]
+fn scroll_back_idle_grace_exceeds_short_burst_pauses() {
+    assert!(
+        SCROLL_BACK_IDLE_FRAMES >= 300,
+        "ScrollBack idle grace must cover >= 300 frames to avoid 165 Hz mid-scroll churn",
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn scroll_back_survives_catch_up_whole_draw_and_35_non_blit_frames_then_releases_on_lifecycle() {
+    use super::super::hazards::RetainedHazards;
+    use super::super::retained::{
+        Retained, RetainedDamagePolicy, RetainedEffect, RetainedEvent, RetainedSpec, RetainedState,
+    };
+
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).ok();
+    let Some((device, queue)) = adapter.and_then(|a| {
+        pollster::block_on(a.request_device(&wgpu::DeviceDescriptor::default())).ok()
+    }) else {
+        return;
+    };
+
+    let size = (64u32, 64u32);
+    let format = wgpu::TextureFormat::Rgba8Unorm;
+    let policy = RetainedDamagePolicy::Standard;
+
+    let make_retained = |sz: (u32, u32)| -> Retained {
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("scroll-back-lifecycle-kept"),
+            size: wgpu::Extent3d { width: sz.0, height: sz.1, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&Default::default());
+        Retained {
+            texture: texture.into(),
+            view,
+            view_format: format,
+            blit_bind: None,
+            hazards: RetainedHazards::default(),
+            scroll_back: Some(ScrollBack::allocate(&device, sz, format, format)),
+        }
+    };
+
+    // 1. State-machine + ScrollBack lifecycle: survives a catch-up whole draw and 35 non-blit
+    //    frames, then releases on explicit Release and on resize.
+    let mut st = RetainedState::Cold;
+    st.install(make_retained(size));
+    assert!(st.as_allocated().unwrap().scroll_back.is_some());
+    // Catch-up whole draw (`partial: false`) ticks idle once without dropping ScrollBack.
+    assert!(st.tick_scroll_back_idle().is_none());
+    st.step_with_policy(RetainedEvent::FinishDraw { partial: false }, policy);
+    assert!(st.is_current());
+    assert!(st.as_allocated().unwrap().scroll_back.is_some());
+    for _ in 0..35 {
+        assert!(st.tick_scroll_back_idle().is_none());
+    }
+    assert!(
+        st.as_allocated().unwrap().scroll_back.is_some(),
+        "ScrollBack must survive catch-up whole draw + 35 non-blit frames",
+    );
+    // Explicit Release drops Retained together with ScrollBack.
+    let (_, retired) = st.step_with_policy(RetainedEvent::Release, policy);
+    assert!(retired.is_some_and(|r| r.scroll_back.is_some()));
+    assert!(st.as_allocated().is_none());
+
+    // Resize releases the old Retained + ScrollBack cleanly.
+    st.install(make_retained(size));
+    st.step_with_policy(RetainedEvent::FinishDraw { partial: false }, policy);
+    let resized = RetainedSpec { size: (96, 64), format, view_format: format, needs_blit: false };
+    let (eff, retired_resize) = st.step_with_policy(RetainedEvent::ArmScroll { spec: resized }, policy);
+    assert_eq!(eff, RetainedEffect::PrimeDirect);
+    assert!(retired_resize.is_some_and(|r| r.scroll_back.is_some()));
+
+    // 2. End-to-end Renderer::draw_armed: catch-up whole draw + 35 non-blit partial draws keep
+    //    ScrollBack resident (2x DamageCopy) without reallocating, then release_damage_retained drops it.
+    let mut renderer = crate::Renderer::new(&device, format);
+    let mut atlas = rune_text::Atlas::new();
+    let target = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("scroll-back-dst"),
+        size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let target_view = target.create_view(&Default::default());
+    let clear = [0.1, 0.1, 0.12, 1.0];
+    let blit = ScrollBlit { src_x: 0, src_y: 8, dst_x: 0, dst_y: 0, width: 64, height: 56 };
+    let strip = [[0u32, 56, 64, 8]];
+    let insts: Vec<crate::Instance> = vec![crate::Instance {
+        rect: [0.0, 0.0, 64.0, 64.0],
+        fill: clear,
+        params: [0.0, crate::KIND_RECT, 0.0, 1.0],
+        clip: crate::NO_CLIP,
+        ..bytemuck::Zeroable::zeroed()
+    }];
+    let one_tex_bytes = u64::from(size.0) * u64::from(size.1) * 4;
+
+    // Prime (frame 0), allocate & catch up (frame 1), then live ScrollBlit allocating ScrollBack (frame 2).
+    for _ in 0..3 {
+        assert!(renderer.arm_damage_scroll_culled(&device, &queue, &insts, blit, &strip, clear, size, format, true));
+        renderer.prepare_ui(&device, &queue, &mut atlas, &insts, size);
+        let mut enc = device.create_command_encoder(&Default::default());
+        renderer.draw(&mut enc, &target_view, clear);
+        let _ = renderer.damage_drawn();
+        renderer.submit(&queue, enc);
+    }
+    assert_eq!(renderer.retained_damage_residency(), Some((one_tex_bytes * 2, true)));
+
+    // Demote Current -> Behind while preserving ScrollBack, then run a catch-up whole armed draw.
+    {
+        let mut d = super::super::lock(&renderer.damage);
+        let p = d.policy;
+        d.retained.step_with_policy(RetainedEvent::BeginDraw, p);
+    }
+    renderer.arm_damage_culled(&device, &queue, &insts, &strip, clear, size, format, true);
+    renderer.prepare_ui(&device, &queue, &mut atlas, &insts, size);
+    let mut enc = device.create_command_encoder(&Default::default());
+    renderer.draw(&mut enc, &target_view, clear);
+    let drawn_catchup = renderer.damage_drawn();
+    renderer.submit(&queue, enc);
+    assert_eq!(drawn_catchup, Ok(crate::KeptDraw::Whole));
+    assert_eq!(
+        renderer.retained_damage_residency(),
+        Some((one_tex_bytes * 2, true)),
+        "catch-up whole draw must keep ScrollBack allocated",
+    );
+
+    // 35 consecutive non-blit partial draws must keep ScrollBack allocated.
+    for _ in 0..35 {
+        renderer.arm_damage_culled(&device, &queue, &insts, &strip, clear, size, format, true);
+        renderer.prepare_ui(&device, &queue, &mut atlas, &insts, size);
+        let mut enc = device.create_command_encoder(&Default::default());
+        renderer.draw(&mut enc, &target_view, clear);
+        let drawn = renderer.damage_drawn();
+        renderer.submit(&queue, enc);
+        assert_eq!(drawn, Ok(crate::KeptDraw::Partial));
+    }
+    assert_eq!(renderer.retained_damage_residency(), Some((one_tex_bytes * 2, true)));
+
+    // Explicit release drops both Retained and ScrollBack.
+    assert!(renderer.release_damage_retained());
+    assert_eq!(renderer.retained_damage_residency(), None);
+}

@@ -827,3 +827,139 @@ fn middle_slice_stationary_backdrop_blur_carves_and_moving_or_center_blur_fails_
         "center-overlapping BackdropBlur must fail closed to Plan::All"
     );
 }
+
+#[test]
+fn scroll_plan_with_skip_prefix_and_monotonic_fast_path_matches_full_scan_bit_for_bit() {
+    let size = (1280u32, 720u32);
+    let clear = [0.06, 0.07, 0.09, 1.0];
+    let atlas = GlyphAtlas::default();
+    let vp_clip = [260.0, 48.0, 1260.0, 700.0];
+
+    // Build a realistic 2,000+ instance scene with 320 unchanged prefix chrome instances,
+    // > MANY scrolled rows (rects + glyphs) with top rows exiting and bottom rows entering,
+    // a changed scrollbar thumb in the middle, and 32 unchanged trailing chrome instances.
+    let build = |scroll_y: f32, thumb_y: f32| -> (Vec<Instance>, usize) {
+        let mut out = Vec::new();
+        out.push(rect(0.0, 0.0, 1280.0, 720.0, [0.0; 4], clear, NO_CLIP));
+        out.push(rect(0.0, 0.0, 260.0, 720.0, [0.0; 4], [0.08, 0.09, 0.11, 1.0], NO_CLIP));
+        out.push(rect(260.0, 0.0, 1020.0, 48.0, [0.0; 4], [0.10, 0.11, 0.13, 1.0], NO_CLIP));
+        for i in 0..317usize {
+            let x = 12.0 + (i % 16) as f32 * 14.0;
+            let y = 16.0 + (i / 16) as f32 * 28.0;
+            out.push(glyph(x, y, 500.0 + i as f32, [0.0, 0.0, 260.0, 720.0]));
+        }
+        let prefix_len = out.len();
+        assert_eq!(prefix_len, 320);
+
+        // 48 scrollable rows (20 px pitch), ~34 visible * 50 instances = ~1,700 shifted items.
+        for row in 0..48usize {
+            let y = 48.0 + row as f32 * 20.0 - scroll_y;
+            if y + 20.0 <= 48.0 || y >= 700.0 {
+                continue;
+            }
+            let r_ch = 0.12 + (row % 19) as f32 * 0.04;
+            out.push(rect(272.0, y + 2.0, 960.0, 16.0, [0.0; 4], [r_ch, 0.18, 0.24, 1.0], vp_clip));
+            for col in 0..49usize {
+                out.push(glyph(
+                    280.0 + col as f32 * 18.0,
+                    y + 3.0,
+                    (row * 64 + col) as f32,
+                    vp_clip,
+                ));
+            }
+        }
+        // Moving scrollbar thumb + 32 stationary trailing footer chrome items.
+        out.push(rect(1264.0, thumb_y, 8.0, 64.0, [4.0; 4], [0.45, 0.48, 0.55, 1.0], NO_CLIP));
+        for k in 0..32usize {
+            out.push(glyph(280.0 + k as f32 * 14.0, 704.0, 9000.0 + k as f32, NO_CLIP));
+        }
+        (out, prefix_len)
+    };
+
+    let (f0, skip_prefix) = build(0.0, 64.0);
+    let (f1, _) = build(24.0, 88.0);
+
+    // 1. Direct `plan_scroll` with `skip_prefix` + hinted `(0, -24)` + monotonic two-pointer
+    //    must match full-scan sorted reference bit-for-bit.
+    let mut fast_scratch = scroll::ScrollScratch::default();
+    let fast_sp = scroll::plan_scroll(&f0, &f1, size, &[], skip_prefix, Some((0, -24)), &mut fast_scratch)
+        .expect("hinted fast scroll must succeed");
+    let ref_sp = scroll::plan_scroll_full_scan_reference(&f0, &f1, size, &[])
+        .expect("full-scan reference must succeed");
+    assert_eq!(fast_sp.blit, ref_sp.blit, "blit parity");
+    assert_eq!(fast_sp.draw, ref_sp.draw, "draw parity");
+    assert_eq!(fast_sp.present, ref_sp.present, "present parity");
+    assert!(fast_sp.shifted_matches > MANY, "expected > MANY shifted matches");
+
+    // 2. Through `Damage::plan_with_images_surfaces_and_scroll_hint_inline`, the pre-diff fast
+    //    path bypasses `changed_inner_inline`'s HashMap (`counts_is_empty()`) and matches bit-for-bit.
+    let mut dmg = Damage::default();
+    let _ = dmg.plan_with_images_surfaces_and_scroll_hint_inline(
+        None, &f0, size, clear, 1, atlas, [0.0; 2], true, &[], &[], 0, true, false,
+    );
+    let planned = dmg.plan_with_images_surfaces_and_scroll_hint_inline(
+        Some(&f0), &f1, size, clear, 1, atlas, [0.0; 2], true, &[], &[], skip_prefix, true, true,
+    );
+    assert!(
+        dmg.scratch.counts_is_empty(),
+        "scroll-hinted fast path must bypass changed_inner_inline HashMap",
+    );
+    let InlinePlan::ScrollBlit { blit, draw, present } = planned.plan else {
+        panic!("expected InlinePlan::ScrollBlit, got {:?}", planned.plan);
+    };
+    assert_eq!(blit, ref_sp.blit);
+    assert_eq!(draw, ref_sp.draw);
+    assert_eq!(present, ref_sp.present);
+}
+
+#[test]
+fn scroll_monotonic_fast_path_matches_sorted_reference_on_out_of_order_and_gap_edges() {
+    let size = (1280u32, 720u32);
+    let vp_clip = [160.0, 40.0, 1240.0, 700.0];
+
+    let mut f0 = Vec::new();
+    let mut f1 = Vec::new();
+    // Unchanged prefix (64 items).
+    for i in 0..64usize {
+        let g = glyph(12.0 + (i % 8) as f32 * 14.0, 16.0 + (i / 8) as f32 * 24.0, 100.0 + i as f32, NO_CLIP);
+        f0.push(g);
+        f1.push(g);
+    }
+    // Resizing opaque panel (`FlatResized` gap) right at the start of the middle slice.
+    f0.push(rect(160.0, 40.0, 1080.0, 660.0, [0.0; 4], [0.07, 0.08, 0.10, 1.0], NO_CLIP));
+    f1.push(rect(160.0, 40.0, 1080.0, 640.0, [0.0; 4], [0.07, 0.08, 0.10, 1.0], NO_CLIP));
+
+    // Monotonic shifted prefix rows (0..12), then an out-of-order reversed run (12..18),
+    // then monotonic shifted tail rows (18..30).
+    let make_row = |row: usize, scroll_y: f32| -> [Instance; 4] {
+        let y = 60.0 + row as f32 * 20.0 - scroll_y;
+        [
+            rect(180.0, y, 400.0, 16.0, [0.0; 4], [0.15 + row as f32 * 0.02, 0.25, 0.35, 1.0], vp_clip),
+            glyph(190.0, y + 1.0, row as f32 * 10.0 + 1.0, vp_clip),
+            glyph(210.0, y + 1.0, row as f32 * 10.0 + 2.0, vp_clip),
+            glyph(230.0, y + 1.0, row as f32 * 10.0 + 3.0, vp_clip),
+        ]
+    };
+    for row in 0..30usize {
+        f0.extend_from_slice(&make_row(row, 0.0));
+    }
+    for row in 0..12usize {
+        f1.extend_from_slice(&make_row(row, 20.0));
+    }
+    // Reverse order for rows 12..18 so LIS pruning must engage identically to full sorted matching.
+    for row in (12..18usize).rev() {
+        f1.extend_from_slice(&make_row(row, 20.0));
+    }
+    for row in 18..30usize {
+        f1.extend_from_slice(&make_row(row, 20.0));
+    }
+
+    let mut fast_scratch = scroll::ScrollScratch::default();
+    let fast = scroll::plan_scroll(&f0, &f1, size, &[], 64, Some((0, -20)), &mut fast_scratch)
+        .expect("monotonic + gap fallback scroll must succeed");
+    let reference = scroll::plan_scroll_full_scan_reference(&f0, &f1, size, &[])
+        .expect("full-scan reference must succeed");
+    assert_eq!(fast.blit, reference.blit, "out-of-order blit parity");
+    assert_eq!(fast.draw, reference.draw, "out-of-order draw parity");
+    assert_eq!(fast.present, reference.present, "out-of-order present parity");
+}

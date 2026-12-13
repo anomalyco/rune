@@ -15,8 +15,9 @@
 //!
 //! `ScrollBack` is allocated lazily only when a `Current` retained texture actually executes a
 //! scroll-blit frame (within [`SCROLL_BACK_MAX_BYTES`] and only on `COPY_DST` non-Metal targets),
-//! and is retired after [`SCROLL_BACK_IDLE_FRAMES`] consecutive non-scroll frames or on any whole
-//! redraw, trim, or release so steady-state idle VRAM returns to baseline.
+//! survives transient catch-up whole draws while `Retained` remains allocated at the same
+//! `(size, format)`, and is retired after [`SCROLL_BACK_IDLE_FRAMES`] consecutive non-scroll
+//! frames or on any `Retained` trim, resize, format change, or release.
 
 #![forbid(unsafe_code)]
 
@@ -25,9 +26,10 @@
 /// capping out 5K/HDR viewports).
 pub const SCROLL_BACK_MAX_BYTES: u64 = 32 << 20;
 
-/// Consecutive non-scroll partial frames before an allocated `ScrollBack` texture is released
-/// (`0.25 s` at 120 Hz / `0.5 s` at 60 Hz).
-pub const SCROLL_BACK_IDLE_FRAMES: u32 = 30;
+/// Consecutive non-scroll armed frames before an allocated `ScrollBack` texture is released
+/// (`~1.8 s` at 165 Hz / `2.5 s` at 120 Hz / `5.0 s` at 60 Hz; still released immediately on any
+/// `Retained` active/idle trim, unfocused release, resize, or format change).
+pub const SCROLL_BACK_IDLE_FRAMES: u32 = 300;
 const _: () = assert!(SCROLL_BACK_IDLE_FRAMES >= 2);
 
 /// Whether a `(width, height)` target of `format` fits within [`SCROLL_BACK_MAX_BYTES`] so the

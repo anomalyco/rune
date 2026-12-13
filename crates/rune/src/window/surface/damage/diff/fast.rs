@@ -17,6 +17,40 @@ const FAST_DIFF_MAX: usize = MANY - 1;
 const FAST_STACK_MAX: usize = 16;
 /// Maximum qualifying opaque `Kind::Rect` candidates scanned per contiguous diff run.
 const MAX_RUN_CANDIDATES: usize = 16;
+/// Early mismatch sample size at which `try_same_len_fast_diff` checks for a uniform rigid shift
+/// on `> MANY` slices so scroll frames bail after 64 probes instead of scanning 1,023 instances.
+const SCROLL_EARLY_BAIL: usize = 64;
+
+/// Returns `true` when at least three-quarters of the sampled mismatched indices share one
+/// non-zero axis-aligned integer translation `(dx, dy)` on a `> MANY` slice.
+fn looks_like_uniform_scroll(old: &[Instance], new: &[Instance], diffs: &[usize]) -> bool {
+    let mut tally = [(0i32, 0i32, 0usize); 4];
+    let threshold = (diffs.len() * 3) / 4;
+    for &i in diffs {
+        let (dx, dy) = (new[i].rect[0] - old[i].rect[0], new[i].rect[1] - old[i].rect[1]);
+        if (dx == 0.0) == (dy == 0.0)
+            || dx.fract() != 0.0
+            || dy.fract() != 0.0
+            || !dx.is_finite()
+            || !dy.is_finite()
+        {
+            continue;
+        }
+        let (idx, idy) = (dx as i32, dy as i32);
+        for slot in &mut tally {
+            if slot.2 == 0 || (slot.0 == idx && slot.1 == idy) {
+                slot.0 = idx;
+                slot.1 = idy;
+                slot.2 += 1;
+                if slot.2 >= threshold {
+                    return true;
+                }
+                break;
+            }
+        }
+    }
+    false
+}
 
 /// Counts occurrences of `h` in a sorted `(hash, index)` slice.
 #[inline]
@@ -176,6 +210,12 @@ pub(super) fn try_same_len_fast_diff(
                     return None;
                 }
                 s.diffs.push(i);
+                if s.diffs.len() == SCROLL_EARLY_BAIL
+                    && old.len() > MANY
+                    && looks_like_uniform_scroll(old, new, &s.diffs)
+                {
+                    return None;
+                }
             }
         }
         offset = chunk_end;

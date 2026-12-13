@@ -150,3 +150,78 @@ fn unfocused_arm_scroll_reuses_allocated_retained_across_sustained_scroll_and_re
     assert!(st.step_with_clock(RetainedEvent::ActiveTrim, policy, || at(last_scroll_ms + 2_000)).1.is_some());
     assert!(matches!(st, RetainedState::ColdUnfocused { .. }));
 }
+
+#[test]
+fn unfocused_suppression_reports_unfocused_reason_and_skips_surface_forces_whole() {
+    let policy = RetainedDamagePolicy::Standard;
+    let start = rune_core::time::now();
+    let s = make_spec((1280, 720));
+
+    let mut st = RetainedState::Cold;
+    assert!(!st.is_suppressed_unfocused());
+    st.step_with_clock(RetainedEvent::WindowFocus { focused: false }, policy, || start);
+    assert!(st.is_suppressed_unfocused());
+    assert_eq!(policy.reject_reason_for(false, st.is_suppressed_unfocused()), "unfocused");
+    assert_eq!(
+        RetainedDamagePolicy::AppleTbdr.reject_reason_for(true, true),
+        "apple tbdr size",
+    );
+    assert_eq!(
+        st.step_with_clock(RetainedEvent::Arm { spec: s, armed_pixels: 4096 }, policy, || start + Duration::from_secs(3)).0,
+        RetainedEffect::None,
+    );
+
+    // Telemetry classification: "unfocused" increments kept_behind_or_init, NOT surface_forces_whole.
+    let mut reasons = rune_present::DamageWholeReasons::default();
+    reasons.record_reason("unfocused");
+    assert_eq!(reasons.kept_behind_or_init, 1);
+    assert_eq!(reasons.surface_forces_whole, 0);
+
+    // Regaining focus clears suppression immediately.
+    st.step_with_clock(RetainedEvent::WindowFocus { focused: true }, policy, || start + Duration::from_secs(4));
+    assert!(!st.is_suppressed_unfocused());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn unfocused_renderer_short_circuits_arm_damage_culled_and_arm_loop_with_unfocused_reason() {
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).ok();
+    let Some((device, queue)) = adapter.and_then(|a| {
+        pollster::block_on(a.request_device(&wgpu::DeviceDescriptor::default())).ok()
+    }) else {
+        return;
+    };
+
+    let size = (128u32, 128u32);
+    let format = wgpu::TextureFormat::Rgba8Unorm;
+    let clear = [0.1, 0.1, 0.12, 1.0];
+    let insts = vec![crate::Instance {
+        rect: [0.0, 0.0, 128.0, 128.0],
+        fill: clear,
+        params: [0.0, crate::KIND_RECT, 0.0, 1.0],
+        clip: crate::NO_CLIP,
+        ..bytemuck::Zeroable::zeroed()
+    }];
+    let mut renderer = crate::Renderer::new(&device, format);
+    assert!(!renderer.is_damage_suppressed_unfocused());
+
+    let t0 = rune_core::time::now();
+    renderer.set_window_focused_at(false, t0);
+    assert!(renderer.is_damage_suppressed_unfocused());
+
+    // Non-scroll `arm_damage_culled` rejects immediately with "unfocused" without building units.
+    renderer.arm_damage_culled(&device, &queue, &insts, &[[0, 0, 32, 32]], clear, size, format, true);
+    assert_eq!(renderer.damage_drawn(), Err("unfocused"));
+
+    // Loop arming rejects immediately with Err("unfocused").
+    let loop_res = renderer.arm_loop_inline_damage(
+        &device, &queue, 1, &insts, &[0], clear, size, format, true,
+    );
+    assert_eq!(loop_res, Err("unfocused"));
+    assert_eq!(renderer.damage_drawn(), Err("unfocused"));
+
+    // Regaining focus clears the suppression predicate.
+    renderer.set_window_focused_at(true, t0 + Duration::from_secs(3));
+    assert!(!renderer.is_damage_suppressed_unfocused());
+}

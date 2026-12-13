@@ -361,10 +361,11 @@ impl Renderer {
                 back.idle_frames = 0;
             }
             d.last_scroll_blit.record(*blit);
-        } else if partial {
-            retired_scroll = d.retained.tick_scroll_back_idle();
         } else {
-            retired_scroll = d.retained.take_scroll_back();
+            // Keep `ScrollBack` across transient `!partial` catch-up whole draws while `Retained`
+            // stays allocated at the matching `(size, format)` to avoid mid-scroll reallocation
+            // stalls; lifecycle release/trim/resize/format change still drops it with `Retained`.
+            retired_scroll = d.retained.tick_scroll_back_idle();
         }
         let policy = d.policy;
         d.retained.step_with_policy(RetainedEvent::FinishDraw { partial }, policy);
