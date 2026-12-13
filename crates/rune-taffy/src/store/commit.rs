@@ -370,7 +370,7 @@ impl LayoutStore {
             let was_mutated = slot.has_mutated();
             let now_mutated = was_mutated || style_changed || kids_changed || measure_changed;
             let mut inset_bits = slot.child_len_and_flags & INSET_MODE_MASK;
-            let dirty = if let Some(w) = warm.filter(|_| !children_dirty && !w.cache.is_empty()) {
+            let dirty = if let Some(w) = warm.filter(|w| !children_dirty && !w.cache.is_empty()) {
                 // Always overwrite the slot's cache, box_rect, and inset from the parked snapshot
                 // so an intervening view that reused this key under different parent padding/gaps
                 // cannot leave stale child geometry beneath a warm parked parent cache.
