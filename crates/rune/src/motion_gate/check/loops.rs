@@ -31,8 +31,8 @@ fn periodic_phase(t: &Track, n: usize) -> bool {
 pub(crate) fn loops(rec: &Recording) -> HashSet<usize> {
     let tr = &rec.tracks;
     // How long an input's answer may take: its spring, the scroll that follows it.
-    let answer = (0.5 * rec.hz) as usize;
-    let answering = |k: usize| rec.inputs.iter().any(|i| i.0 <= k && k <= i.0 + answer);
+    let answer = (0.5 * super::safe_hz(rec.hz)) as usize;
+    let answering = |k: usize| rec.inputs.iter().any(|i| i.0 <= k && k <= i.0.saturating_add(answer));
     let changed = |a: &Snap, b: &Snap| (0..4).any(|i| (a.rect[i] - b.rect[i]).abs() > 0.01) || (a.op - b.op).abs() > 0.002;
     let mut busy = vec![0usize; tr.len()];
     let mut group_busy: FxHashMap<usize, FxHashSet<usize>> = FxHashMap::default();
@@ -85,7 +85,7 @@ pub(crate) fn loops(rec: &Recording) -> HashSet<usize> {
 /// remount, or a new loop where one was running) steps off it. A phase held still (a delay,
 /// reduced motion) and a sequence that played out aren't checked.
 pub(super) fn jumps(rec: &Recording, out: &mut Vec<Finding>) {
-    let blink = (0.1 * rec.hz) as usize;
+    let blink = (0.1 * super::safe_hz(rec.hz)) as usize;
     for t in rec.tracks.iter().filter(|t| !plays_out(t)) {
         let ph: Vec<(usize, f32)> = t.frames.iter().filter(|f| !f.1.phase.is_nan()).map(|f| (f.0, f.1.phase)).collect();
         // (frame, frames since the last, phase step)

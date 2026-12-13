@@ -270,7 +270,7 @@ fn check_alpha_witness(rec: &Recording, w: &AlphaWitness, out: &mut Vec<Finding>
             }
             best
         };
-        let horizon = ((0.5 * rec.hz).round() as usize).clamp(4, 90);
+        let horizon = ((0.5 * super::safe_hz(rec.hz)).round() as usize).clamp(4, 90);
         let mut k = rec.start.max(1);
         while k + 1 < rec.frames {
             if !in_frame_range(k, w.frames) || user_input_between(rec, k - 1, k) {
@@ -283,7 +283,7 @@ fn check_alpha_witness(rec: &Recording, w: &AlphaWitness, out: &mut Vec<Finding>
                 .or(prev_owner)
                 .is_some_and(|ti| has_own_cut(&rec.tracks[ti], k));
             if !cut_exempt && prev_max >= 0.25 && cur_max <= 0.05 {
-                let end_k = (k + horizon).min(rec.frames - 1);
+                let end_k = k.saturating_add(horizon).min(rec.frames - 1);
                 if let Some(recov_k) = (k + 1..=end_k).find(|&rk| max_eff_at(rk).0 >= 0.15) {
                     let who = cur_owner
                         .or(prev_owner)

@@ -96,6 +96,7 @@ pub struct ViewportWitness {
     pub thumb: Option<String>,
     pub track: Option<String>,
     pub min_thumb_pt: f32,
+    pub clear_border_pt: f32,
     pub snap_device_pixels: bool,
     pub frames: Option<(usize, usize)>,
 }
@@ -107,6 +108,7 @@ impl ViewportWitness {
             thumb: None,
             track: None,
             min_thumb_pt: 24.0,
+            clear_border_pt: 0.0,
             snap_device_pixels: false,
             frames: None,
         }
@@ -118,6 +120,10 @@ impl ViewportWitness {
     }
     pub fn min_thumb_pt(mut self, min_pt: f32) -> Self {
         self.min_thumb_pt = min_pt;
+        self
+    }
+    pub fn clear_border_pt(mut self, border_pt: f32) -> Self {
+        self.clear_border_pt = border_pt;
         self
     }
     pub fn snap_device_pixels(mut self, snap: bool) -> Self {
@@ -374,6 +380,14 @@ impl Recording {
     }
 }
 
+fn matches_exact_or_suffix(haystack: &str, selector: &str) -> bool {
+    let sel = selector.trim_start_matches('/');
+    !sel.is_empty()
+        && haystack.ends_with(sel)
+        && (haystack.len() == sel.len()
+            || haystack.as_bytes()[haystack.len() - sel.len() - 1] == b'/')
+}
+
 pub(super) fn matches_selector(track_path: &str, semantic_id: &str, selector: &str) -> bool {
     if selector.is_empty() {
         return true;
@@ -381,12 +395,8 @@ pub(super) fn matches_selector(track_path: &str, semantic_id: &str, selector: &s
     let clean = track_path.trim_end_matches(" (leaving)");
     clean == selector
         || semantic_id == selector
-        || clean.ends_with(selector)
-            && (clean.len() == selector.len()
-                || selector.starts_with('/')
-                || clean.as_bytes()[clean.len() - selector.len() - 1] == b'/')
-        || clean.contains(selector)
-        || (!semantic_id.is_empty() && semantic_id.contains(selector))
+        || matches_exact_or_suffix(clean, selector)
+        || (!semantic_id.is_empty() && matches_exact_or_suffix(semantic_id, selector))
 }
 
 #[inline]
@@ -411,7 +421,8 @@ pub(super) fn enc_witnesses(w: &WitnessSet) -> Value {
         })).collect::<Vec<_>>(),
         "viewports": w.viewports.iter().map(|vp| json!({
             "viewport": vp.viewport, "thumb": vp.thumb, "track": vp.track,
-            "min_thumb_pt": enc_f32(vp.min_thumb_pt), "snap_device_pixels": vp.snap_device_pixels,
+            "min_thumb_pt": enc_f32(vp.min_thumb_pt), "clear_border_pt": enc_f32(vp.clear_border_pt),
+            "snap_device_pixels": vp.snap_device_pixels,
             "frames": enc_range(vp.frames),
         })).collect::<Vec<_>>(),
         "alphas": w.alphas.iter().map(|a| json!({
@@ -501,6 +512,7 @@ pub(super) fn dec_witnesses(v: &Value) -> Result<WitnessSet, String> {
                 thumb: x["thumb"].as_str().map(str::to_owned),
                 track: x["track"].as_str().map(str::to_owned),
                 min_thumb_pt: dec_f32(&x["min_thumb_pt"])?,
+                clear_border_pt: x.get("clear_border_pt").map_or(Ok(0.0), dec_f32)?,
                 snap_device_pixels: x["snap_device_pixels"].as_bool().unwrap_or(false),
                 frames: dec_range(&x["frames"])?,
             });

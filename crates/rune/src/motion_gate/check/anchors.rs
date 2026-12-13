@@ -9,15 +9,20 @@
 use super::painted::meet;
 use super::recording::seen_eff;
 use super::witness::{AnchorExemption, AnchorWitness, in_frame_range, matches_selector};
-use super::{Finding, PoseSample, Recording, ScrollSample, Snap, Track, on_window, rule, short};
+use super::{Finding, PoseSample, Recording, ScrollSample, Snap, on_window, rule, short};
 
-fn words_on_or_before(t: &Track, k: usize) -> Option<&str> {
-    t.words
-        .iter()
-        .rfind(|(wk, _)| *wk <= k)
-        .map(|(_, w)| w.as_str())
-        .or(t.text.as_deref())
-        .filter(|s| !s.is_empty())
+fn path_has_subpath(path: &str, subpath: &str) -> bool {
+    let clean = path.trim_end_matches(" (leaving)");
+    let sel = subpath.trim_matches('/');
+    if sel.is_empty() {
+        return true;
+    }
+    clean.match_indices(sel).any(|(idx, _)| {
+        let left_ok = idx == 0 || clean.as_bytes()[idx - 1] == b'/';
+        let end = idx + sel.len();
+        let right_ok = end == clean.len() || clean.as_bytes()[end] == b'/';
+        left_ok && right_ok
+    })
 }
 
 fn find_viewport<'a>(
@@ -28,18 +33,26 @@ fn find_viewport<'a>(
 ) -> Option<&'a ScrollSample> {
     let list = rec.scroll_tracks.get(k)?;
     if let Some(sel) = vp_sel {
-        return list.iter().find(|s| matches_selector(&s.path, "", sel));
+        return list.iter().find(|s| {
+            let sem = super::semantic_id_of(&s.path, None, None, None);
+            matches_selector(&s.path, &sem, sel)
+        });
     }
+    let clean = track_path.trim_end_matches(" (leaving)");
     list.iter()
-        .filter(|s| track_path.starts_with(&s.path))
+        .filter(|s| {
+            clean == s.path
+                || (clean.starts_with(&s.path)
+                    && clean.as_bytes().get(s.path.len()) == Some(&b'/'))
+        })
         .max_by_key(|s| s.path.len())
-        .or_else(|| (list.len() == 1).then(|| &list[0]))
 }
 
 fn is_exempt(
     rec: &Recording,
     exemptions: &[AnchorExemption],
     vp_path: &str,
+    witness_vp: Option<&str>,
     track_path: &str,
     k: usize,
     raw_dy: f32,
@@ -49,7 +62,8 @@ fn is_exempt(
             return false;
         }
         let vp_ok = (!vp_path.is_empty() && matches_selector(vp_path, "", &ex.viewport))
-            || matches_selector(track_path, "", &ex.viewport);
+            || witness_vp.is_some_and(|wv| matches_selector(wv, "", &ex.viewport))
+            || path_has_subpath(track_path, &ex.viewport);
         if !vp_ok {
             return false;
         }
@@ -81,7 +95,9 @@ fn predict_axis_step(
     cur_pose: Option<&PoseSample>,
     dt: f32,
     direct_input: bool,
+    cam_steps: [f32; 3],
 ) -> f32 {
+    let [cur_cam, prev_cam, prev2_cam] = cam_steps;
     if let Some(pp) = prev_pose
         && pp.spring_id != 0
         && pp.velocity[axis].abs() > 1e-3
@@ -99,7 +115,7 @@ fn predict_axis_step(
         && cp.spring_id != 0
         && cp.velocity[axis].abs() > 1e-3
     {
-        let step = c.rect[axis] - prev.rect[axis];
+        let step = (c.rect[axis] - prev.rect[axis]) - cur_cam;
         // Starting from rest (v0 = 0), trapezoidal displacement over [0, dt] is 0.5 * v(dt) * dt;
         // if retargeted from non-zero velocity, v(dt) * dt also bounds it.
         let trap_step = 0.5 * cp.velocity[axis] * dt;
@@ -112,10 +128,10 @@ fn predict_axis_step(
         }
     }
     if let Some(p0) = prev_prev {
-        let prev_step = prev.rect[axis] - p0.rect[axis];
+        let prev_step = (prev.rect[axis] - p0.rect[axis]) - prev_cam;
         if prev_step.abs() >= 0.15 {
             if let Some(c) = cur {
-                let cur_step = c.rect[axis] - prev.rect[axis];
+                let cur_step = (c.rect[axis] - prev.rect[axis]) - cur_cam;
                 if cur_step.abs() >= 0.05
                     && cur_step.signum() == prev_step.signum()
                     && (cur_step - prev_step).abs() <= 0.45 * prev_step.abs().max(1.0)
@@ -124,7 +140,7 @@ fn predict_axis_step(
                 }
             }
             let multi_frame_glide = prev_prev2.is_some_and(|pp0| {
-                let step0 = p0.rect[axis] - pp0.rect[axis];
+                let step0 = (p0.rect[axis] - pp0.rect[axis]) - prev2_cam;
                 step0.signum() == prev_step.signum()
                     && step0.abs() >= 0.2 * prev_step.abs()
                     && step0.abs() <= 2.5 * prev_step.abs()
@@ -146,7 +162,7 @@ fn find_successor(
 ) -> Option<usize> {
     let size = rec.size;
     let old_t = &rec.tracks[ti];
-    let old_words = words_on_or_before(old_t, k - 1);
+    let old_words = old_t.words_at(k - 1);
     rec.tracks
         .iter()
         .enumerate()
@@ -162,7 +178,7 @@ fn find_successor(
                 return false;
             }
             let same_words =
-                old_words.is_some() && words_on_or_before(cand, k) == old_words;
+                old_words.is_some() && cand.words_at(k) == old_words;
             let same_sem =
                 !old_t.semantic_id.is_empty() && cand.semantic_id == old_t.semantic_id;
             let same_sel = matches_selector(&cand.path, &cand.semantic_id, &w.selector)
@@ -231,17 +247,60 @@ pub(super) fn check(rec: &Recording, out: &mut Vec<Finding>) {
                     _ => cur_opt.map_or(0.0, |c| c.scrolled[1] - prev.scrolled[1]),
                 };
                 let input_dy = vp_cur.map_or(0.0, |v| v.input_delta_y);
-
-                let spring_dx = predict_axis_step(
-                    0, &prev, cur_opt.as_ref(), prev_prev, prev_prev2, prev_pose, cur_pose, dt, direct_input,
-                );
-                let spring_dy = predict_axis_step(
-                    1, &prev, cur_opt.as_ref(), prev_prev, prev_prev2, prev_pose, cur_pose, dt, direct_input,
-                );
-
+                let keep_dy = vp_cur.map_or(0.0, |v| v.committed_keep_y);
+                let has_pose_spring = prev_pose.is_some_and(|p| p.spring_id != 0)
+                    || cur_pose.is_some_and(|p| p.spring_id != 0);
                 let sticky_clamped = prev.stuck.abs() > 0.01
                     && cur_opt.is_some_and(|c| c.stuck.abs() > 0.01);
-                let camera_dy = if sticky_clamped {
+                let keep_cam_dy = if !sticky_clamped && has_pose_spring && keep_dy.abs() > 0.01 {
+                    -keep_dy
+                } else {
+                    0.0
+                };
+                let cam_at = |fk: usize, a_snap: Option<&Snap>, b_snap: Option<&Snap>| -> f32 {
+                    if a_snap.is_some_and(|s| s.stuck.abs() > 0.01)
+                        && b_snap.is_some_and(|s| s.stuck.abs() > 0.01)
+                    {
+                        return 0.0;
+                    }
+                    let Some(v) = find_viewport(rec, fk, w.viewport.as_deref(), &t.path) else {
+                        return 0.0;
+                    };
+                    let mut c = if v.input_delta_y.abs() > 0.01 { -v.input_delta_y } else { 0.0 };
+                    let fk_spring = t.pose_at(fk).is_some_and(|p| p.spring_id != 0)
+                        || fk.checked_sub(1).and_then(|pk| t.pose_at(pk)).is_some_and(|p| p.spring_id != 0);
+                    if fk_spring && v.committed_keep_y.abs() > 0.01 {
+                        c -= v.committed_keep_y;
+                    }
+                    c
+                };
+                let cur_input_cam = if !sticky_clamped && input_dy.abs() > 0.01 {
+                    -input_dy + keep_cam_dy
+                } else {
+                    keep_cam_dy
+                };
+                let prev_input_cam = cam_at(prev_k, prev_prev, Some(&prev));
+                let prev2_input_cam = prev_k
+                    .checked_sub(1)
+                    .map_or(0.0, |pk1| cam_at(pk1, prev_prev2, prev_prev));
+
+                let spring_dx = predict_axis_step(
+                    0, &prev, cur_opt.as_ref(), prev_prev, prev_prev2, prev_pose, cur_pose, dt, direct_input, [0.0; 3],
+                );
+                let spring_dy = predict_axis_step(
+                    1,
+                    &prev,
+                    cur_opt.as_ref(),
+                    prev_prev,
+                    prev_prev2,
+                    prev_pose,
+                    cur_pose,
+                    dt,
+                    direct_input,
+                    [cur_input_cam, prev_input_cam, prev2_input_cam],
+                );
+
+                let base_camera_dy = if sticky_clamped {
                     0.0
                 } else if input_dy.abs() > 0.01 {
                     -input_dy
@@ -257,6 +316,7 @@ pub(super) fn check(rec: &Recording, out: &mut Vec<Finding>) {
                 } else {
                     0.0
                 };
+                let camera_dy = base_camera_dy + keep_cam_dy;
 
                 let pred_x = prev.rect[0] + spring_dx;
                 let pred_y = prev.rect[1] + spring_dy + camera_dy;
@@ -265,7 +325,7 @@ pub(super) fn check(rec: &Recording, out: &mut Vec<Finding>) {
                 let cur_live = cur_opt.is_some_and(|c| seen_eff(&c, size));
                 if !cur_live {
                     let raw_dy_for_ex = cur_opt.map_or(0.0, |c| c.rect[1] - prev.rect[1]);
-                    if is_exempt(rec, &rec.witnesses.anchor_exemptions, vp_path, &t.path, k, raw_dy_for_ex) {
+                    if is_exempt(rec, &rec.witnesses.anchor_exemptions, vp_path, w.viewport.as_deref(), &t.path, k, raw_dy_for_ex) {
                         continue;
                     }
                     let ink = prev.unclipped_ink();
@@ -323,7 +383,7 @@ pub(super) fn check(rec: &Recording, out: &mut Vec<Finding>) {
                 // catching +590.46 pt prepend tears that clip to 0 on the same frame).
                 if let Some(cur) = cur_opt {
                     let raw_dy = cur.rect[1] - prev.rect[1];
-                    if is_exempt(rec, &rec.witnesses.anchor_exemptions, vp_path, &t.path, k, raw_dy) {
+                    if is_exempt(rec, &rec.witnesses.anchor_exemptions, vp_path, w.viewport.as_deref(), &t.path, k, raw_dy) {
                         continue;
                     }
                     let res_x = cur.rect[0] - pred_x;

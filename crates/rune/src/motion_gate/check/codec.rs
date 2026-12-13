@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use crate::color::Color;
 
 use super::paint::{COLORS, GlyphProbe, Paint, SIZES};
-use super::recording::{FrameMeta, PoseSample, Recording, Snap, Track, semantic_id_of};
+use super::recording::{FrameMeta, LumaFrame, PoseSample, Recording, Snap, Track, semantic_id_of};
 use super::witness::{dec_witnesses, enc_witnesses};
 use super::{Finding, Handover, ScrollSample, check, raster};
 
@@ -107,34 +107,63 @@ fn dec_color(v: &Value) -> Result<Color, String> {
 }
 
 fn resolve_role(s: &str) -> &'static str {
-    for spec in crate::a11y::roles::ROLES {
-        if spec.name == s {
-            return spec.name;
-        }
-    }
-    match s {
-        "text" => "text",
-        "icon" => "icon",
+    crate::a11y::roles::intern_role(s).unwrap_or(match s {
         "scroll-bar" => "scroll-bar",
         _ => "group",
+    })
+}
+
+fn enc_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len().saturating_mul(2));
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
     }
+    out
+}
+
+fn hex_nibble(b: u8) -> Result<u8, &'static str> {
+    match b {
+        b'0'..=b'9' => Ok(b - b'0'),
+        b'a'..=b'f' => Ok(b - b'a' + 10),
+        b'A'..=b'F' => Ok(b - b'A' + 10),
+        _ => Err("invalid hex digit in luma buffer"),
+    }
+}
+
+fn dec_luma_bytes(v: &Value, expected: usize) -> Result<Vec<u8>, String> {
+    if let Some(hex) = v.as_str() {
+        let want_hex = expected.checked_mul(2).ok_or("luma hex length overflow")?;
+        if hex.len() != want_hex {
+            return Err("luma hex length mismatch".into());
+        }
+        let mut out = Vec::with_capacity(expected);
+        for pair in hex.as_bytes().chunks_exact(2) {
+            out.push((hex_nibble(pair[0])? << 4) | hex_nibble(pair[1])?);
+        }
+        return Ok(out);
+    }
+    let arr = v.as_array().ok_or("luma buffer must be hex string or byte array")?;
+    if arr.len() != expected {
+        return Err("luma byte length mismatch".into());
+    }
+    let mut out = Vec::with_capacity(expected);
+    for item in arr {
+        let u = item.as_u64().ok_or("luma byte")?;
+        out.push(u8::try_from(u).map_err(|_| "luma byte out of range")?);
+    }
+    Ok(out)
 }
 
 fn enc_snap(s: &Snap) -> Value {
     json!({
-        "rect": enc_arr4(s.rect),
-        "vis": enc_arr4(s.vis),
-        "text_rect": enc_opt_arr4(s.text_rect),
-        "raw_ink": enc_opt_arr4(s.raw_ink),
-        "clip": enc_arr4(s.clip),
-        "op": enc_f32(s.op),
-        "eff_op": enc_f32(s.eff_op),
-        "scale": enc_f32(s.scale),
-        "flags": s.flags,
-        "phase": enc_f32(s.phase),
+        "rect": enc_arr4(s.rect), "vis": enc_arr4(s.vis),
+        "text_rect": enc_opt_arr4(s.text_rect), "raw_ink": enc_opt_arr4(s.raw_ink),
+        "clip": enc_arr4(s.clip), "op": enc_f32(s.op), "eff_op": enc_f32(s.eff_op),
+        "scale": enc_f32(s.scale), "flags": s.flags, "phase": enc_f32(s.phase),
         "scrolled": [enc_f32(s.scrolled[0]), enc_f32(s.scrolled[1])],
-        "stuck": enc_f32(s.stuck),
-        "draw_order": s.draw_order,
+        "stuck": enc_f32(s.stuck), "draw_order": s.draw_order,
     })
 }
 
@@ -252,14 +281,10 @@ fn dec_paint(v: &Value) -> Result<Paint, String> {
 
 fn enc_pose(p: &PoseSample) -> Value {
     json!({
-        "target": enc_arr4(p.target),
-        "velocity": enc_arr4(p.velocity),
-        "target_op": enc_f32(p.target_op),
-        "vel_op": enc_f32(p.vel_op),
-        "spring_id": p.spring_id,
-        "transition_epoch": p.transition_epoch,
-        "intent": p.intent,
-        "last_retarget": p.last_retarget,
+        "target": enc_arr4(p.target), "velocity": enc_arr4(p.velocity),
+        "target_op": enc_f32(p.target_op), "vel_op": enc_f32(p.vel_op),
+        "spring_id": p.spring_id, "transition_epoch": p.transition_epoch,
+        "intent": p.intent, "last_retarget": p.last_retarget,
         "endpoints": enc_opt_arr4(p.endpoints),
     })
 }
@@ -280,20 +305,13 @@ fn dec_pose(v: &Value) -> Result<PoseSample, String> {
 
 fn enc_scroll(s: &ScrollSample) -> Value {
     json!({
-        "path": s.path,
-        "offset_y": enc_f32(s.offset_y),
-        "max_y": enc_f32(s.max_y),
-        "pinned": s.pinned,
-        "raw_offset_y": enc_f32(s.raw_offset_y),
-        "slack_y": enc_f32(s.slack_y),
-        "viewport_h": enc_f32(s.viewport_h),
-        "viewport_rect": enc_arr4(s.viewport_rect),
-        "input_delta_y": enc_f32(s.input_delta_y),
-        "committed_keep_y": enc_f32(s.committed_keep_y),
-        "user_scrolling": s.user_scrolling,
-        "painted_thumb": enc_opt_arr4(s.painted_thumb),
+        "path": s.path, "offset_y": enc_f32(s.offset_y), "max_y": enc_f32(s.max_y),
+        "pinned": s.pinned, "raw_offset_y": enc_f32(s.raw_offset_y), "slack_y": enc_f32(s.slack_y),
+        "viewport_h": enc_f32(s.viewport_h), "viewport_rect": enc_arr4(s.viewport_rect),
+        "input_delta_y": enc_f32(s.input_delta_y), "committed_keep_y": enc_f32(s.committed_keep_y),
+        "user_scrolling": s.user_scrolling, "painted_thumb": enc_opt_arr4(s.painted_thumb),
         "painted_track": enc_opt_arr4(s.painted_track),
-        "thumb_spec": s.thumb_spec.map(|(a, b)| json!([enc_f32(a), enc_f32(b)])),
+        "thumb_spec": s.thumb_spec.map(|(a, b, c)| json!([enc_f32(a), enc_f32(b), enc_f32(c)])),
     })
 }
 
@@ -302,7 +320,11 @@ fn dec_scroll(v: &Value) -> Result<ScrollSample, String> {
         None
     } else {
         let a = v["thumb_spec"].as_array().ok_or("thumb_spec")?;
-        Some((dec_f32(a.first().ok_or("ts.0")?)?, dec_f32(a.get(1).ok_or("ts.1")?)?))
+        Some((
+            dec_f32(a.first().ok_or("ts.0")?)?,
+            dec_f32(a.get(1).ok_or("ts.1")?)?,
+            a.get(2).map_or(Ok(0.0), dec_f32)?,
+        ))
     };
     let offset_y = dec_f32(&v["offset_y"])?;
     Ok(ScrollSample {
@@ -380,24 +402,30 @@ impl Recording {
 
     /// Streams a versioned, lossless JSON document of this recording into `out`.
     pub fn write_json(&self, out: &mut dyn Write) -> std::io::Result<()> {
-        let mut grid_pool: Vec<Value> = Vec::new();
-        let mut grid_ids: HashMap<usize, usize> = HashMap::new();
-        let mut grid_refs: Vec<Value> = Vec::with_capacity(self.grids.len());
-        for g in &self.grids {
-            match g {
-                None => grid_refs.push(Value::Null),
-                Some(arc) => {
-                    let ptr_key = Arc::as_ptr(arc).addr();
-                    let id = *grid_ids.entry(ptr_key).or_insert_with(|| {
-                        let idx = grid_pool.len();
-                        let cells: Vec<i16> = arc.raw_lab().iter().flat_map(|c| *c).collect();
-                        grid_pool.push(json!({ "w": arc.w, "h": arc.h, "lab": cells }));
-                        idx
-                    });
-                    grid_refs.push(json!(id));
+        fn enc_arc_pool<T>(items: &[Option<Arc<T>>], mut enc: impl FnMut(&T) -> Value) -> (Vec<Value>, Vec<Value>) {
+            let (mut pool, mut ids, mut refs) = (Vec::new(), HashMap::new(), Vec::with_capacity(items.len()));
+            for opt in items {
+                match opt {
+                    None => refs.push(Value::Null),
+                    Some(arc) => {
+                        let id = *ids.entry(Arc::as_ptr(arc).addr()).or_insert_with(|| {
+                            let idx = pool.len();
+                            pool.push(enc(arc));
+                            idx
+                        });
+                        refs.push(json!(id));
+                    }
                 }
             }
+            (pool, refs)
         }
+        let (grid_pool, grid_refs) = enc_arc_pool(&self.grids, |g| {
+            let cells: Vec<i16> = g.raw_lab().iter().flat_map(|c| *c).collect();
+            json!({ "w": g.w, "h": g.h, "lab": cells })
+        });
+        let (luma_pool, luma_refs) = enc_arc_pool(&self.luma_frames, |lf| {
+            json!({ "w": lf.w, "h": lf.h, "luma": enc_hex(&lf.luma) })
+        });
 
         let tracks: Vec<Value> = self
             .tracks
@@ -446,6 +474,8 @@ impl Recording {
             "frame_meta": self.frame_meta.iter().map(enc_meta).collect::<Vec<_>>(),
             "grid_pool": grid_pool,
             "grids": grid_refs,
+            "luma_pool": luma_pool,
+            "luma_frames": luma_refs,
             "tracks": tracks,
             "witnesses": enc_witnesses(&self.witnesses),
             "invariants": self.invariants,
@@ -555,13 +585,15 @@ impl Recording {
         let mut pool: Vec<Arc<raster::Grid>> = Vec::new();
         if let Some(arr) = v.get("grid_pool").and_then(Value::as_array) {
             for g in arr {
-                let w = g["w"].as_u64().ok_or("grid w")? as usize;
-                let h = g["h"].as_u64().ok_or("grid h")? as usize;
+                let w = usize::try_from(g["w"].as_u64().ok_or("grid w")?).map_err(|_| "grid w overflow")?;
+                let h = usize::try_from(g["h"].as_u64().ok_or("grid h")?).map_err(|_| "grid h overflow")?;
                 let flat = g["lab"].as_array().ok_or("grid lab")?;
-                if flat.len() != w * h * 3 {
+                let cells = w.checked_mul(h).ok_or("grid dimensions overflow")?;
+                let flat_expected = cells.checked_mul(3).ok_or("grid lab size overflow")?;
+                if flat.len() != flat_expected {
                     return Err("grid lab length mismatch".into());
                 }
-                let mut lab = Vec::with_capacity(w * h);
+                let mut lab = Vec::with_capacity(cells);
                 for chunk in flat.chunks_exact(3) {
                     lab.push([
                         chunk[0].as_i64().ok_or("lab.0")? as i16,
@@ -577,9 +609,31 @@ impl Recording {
                 if gr.is_null() {
                     rec.grids.push(None);
                 } else {
-                    let idx = gr.as_u64().ok_or("grid index")? as usize;
+                    let idx = usize::try_from(gr.as_u64().ok_or("grid index")?).map_err(|_| "grid index overflow")?;
                     let arc = pool.get(idx).ok_or("grid index out of bounds")?.clone();
                     rec.grids.push(Some(arc));
+                }
+            }
+        }
+
+        let mut luma_pool: Vec<Arc<LumaFrame>> = Vec::new();
+        if let Some(arr) = v.get("luma_pool").and_then(Value::as_array) {
+            for lf in arr {
+                let w = u32::try_from(lf["w"].as_u64().ok_or("luma w")?).map_err(|_| "luma w overflow")?;
+                let h = u32::try_from(lf["h"].as_u64().ok_or("luma h")?).map_err(|_| "luma h overflow")?;
+                let pixels = (w as usize).checked_mul(h as usize).ok_or("luma dimensions overflow")?;
+                let luma = dec_luma_bytes(&lf["luma"], pixels)?;
+                luma_pool.push(Arc::new(LumaFrame { w, h, luma }));
+            }
+        }
+        if let Some(arr) = v.get("luma_frames").and_then(Value::as_array) {
+            for lr in arr {
+                if lr.is_null() {
+                    rec.luma_frames.push(None);
+                } else {
+                    let idx = usize::try_from(lr.as_u64().ok_or("luma index")?).map_err(|_| "luma index overflow")?;
+                    let arc = luma_pool.get(idx).ok_or("luma index out of bounds")?.clone();
+                    rec.luma_frames.push(Some(arc));
                 }
             }
         }
@@ -642,11 +696,18 @@ impl Recording {
                     ));
                 }
             }
+            let parent = match tv.get("parent") {
+                None | Some(Value::Null) => None,
+                Some(pv) => {
+                    let raw = pv.as_u64().ok_or("track parent must be uint or null")?;
+                    Some(usize::try_from(raw).map_err(|_| "track parent index overflow")?)
+                }
+            };
             rec.index.insert(path.clone(), ti);
             rec.tracks.push(Track {
                 path,
                 semantic_id,
-                parent: tv["parent"].as_u64().map(|u| u as usize),
+                parent,
                 role: resolve_role(tv["role"].as_str().unwrap_or("group")),
                 frames,
                 text: tv["text"].as_str().map(str::to_owned),
@@ -658,6 +719,7 @@ impl Recording {
                 lost_samples,
             });
         }
+        validate_track_parents(&rec.tracks)?;
 
         if let Some(wv) = v.get("witnesses") {
             rec.witnesses = dec_witnesses(wv)?;
@@ -675,6 +737,39 @@ impl Recording {
         }
         Ok(rec)
     }
+}
+
+fn validate_track_parents(tracks: &[Track]) -> Result<(), String> {
+    let n = tracks.len();
+    for t in tracks {
+        if let Some(p) = t.parent
+            && p >= n
+        {
+            return Err(format!("track {:?} parent index {p} out of bounds ({n})", t.path));
+        }
+    }
+    let mut visit = vec![0u8; n];
+    for start in 0..n {
+        if visit[start] == 2 {
+            continue;
+        }
+        let mut cur = start;
+        while visit[cur] == 0 {
+            visit[cur] = 1;
+            let Some(p) = tracks[cur].parent else { break };
+            if visit[p] == 1 {
+                return Err(format!("cyclic track parent chain involving {:?}", tracks[cur].path));
+            }
+            cur = p;
+        }
+        let mut cur = start;
+        while visit[cur] == 1 {
+            visit[cur] = 2;
+            let Some(p) = tracks[cur].parent else { break };
+            cur = p;
+        }
+    }
+    Ok(())
 }
 
 /// Offline replay entry point: parses a versioned [`Recording`] JSON document and runs [`check`].

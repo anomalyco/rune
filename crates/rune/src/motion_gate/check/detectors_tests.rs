@@ -221,7 +221,7 @@ fn fold_sweep_sticky_impact_and_finish_snap_catch_empty_body_hard_contact_and_cu
         .collect();
     add_track(&mut rec, "turn/fold/rows/step-28", Some(fold_id), row_frames);
 
-    rec.watch_fold(FoldWitness::new("turn/fold", "rows/step-").with_header("turn/fold/header"));
+    rec.watch_fold(FoldWitness::new("turn/fold", "rows/step-28").with_header("turn/fold/header"));
     let findings = check(&rec);
     assert!(
         findings.iter().any(|f| f.kind == "sticky-impact" && f.frame == 4 && f.detail.contains("-21.37")),
@@ -605,6 +605,21 @@ fn raster_seam_and_detached_edge_catch_wrap_collapse_rgba_luma_pop_and_port_deta
     assert!(rs.iter().any(|f| f.frame == 2 && f.element.contains("c2")), "expected wrap-collapse raster-seam @2: {rs:?}");
     assert!(rs.iter().any(|f| f.frame == 4 && f.element.contains("note")), "expected luma-pop raster-seam @4: {rs:?}");
 
+    // Offline JSON replay preserves `luma_frames` losslessly even when `grids` is empty.
+    assert!(seam.grids.is_empty(), "seam relies on luma_frames rather than grids");
+    let seam_json = seam.to_json();
+    let offline_rs: Vec<_> = check_json(&seam_json)
+        .expect("round-trip luma_frames JSON")
+        .into_iter()
+        .filter(|f| f.kind == "raster-seam")
+        .map(|f| (f.kind, f.element, f.frame, f.detail))
+        .collect();
+    let online_rs: Vec<_> = rs
+        .into_iter()
+        .map(|f| (f.kind, f.element, f.frame, f.detail))
+        .collect();
+    assert_eq!(online_rs, offline_rs, "luma_frames offline JSON replay must match live verdict");
+
     // 2. `detached-edge`: connector endpoint sits 33.39 pt (66.78 px at 2x) above moving node D.
     let mut graph = Recording::new((500.0, 400.0), 120.0);
     graph.frames = 5;
@@ -717,4 +732,141 @@ fn missing_effect_frame_deadline_wake_after_drain_and_lossless_offline_json_repl
         .filter(|f| matches!(f.kind, "missing-effect" | "frame-deadline" | "wake-after-drain"))
         .collect();
     assert!(clean_kinds.is_empty(), "clean drain + budget + action must pass: {clean_kinds:?}");
+}
+
+#[test]
+fn selector_and_viewport_boundaries_reject_substring_prefixes_and_external_anchors_and_catch_uncompensated_keeps() {
+    // 1. `"node-1"` must not match `"diagram/node-10"`.
+    let mut rec = Recording::new((400.0, 300.0), 120.0);
+    rec.frames = 6;
+    rec.start = 1;
+    add_track(
+        &mut rec,
+        "diagram/node-10",
+        None,
+        (0..6)
+            .map(|k| {
+                let y = if k < 3 { 20.0 } else { 120.0 };
+                (k, make_snap([20.0, y, 80.0, 24.0], [20.0, y, 80.0, 24.0], 1.0, 0))
+            })
+            .collect(),
+    );
+    rec.watch_anchor(AnchorWitness::new("only-node-1", "node-1"));
+    assert!(
+        !kinds(&rec).contains(&"anchor-break"),
+        "selector 'node-1' must not match 'diagram/node-10': {:?}",
+        check(&rec)
+    );
+
+    // 2. Stationary header/toolbar anchors outside `#0/vp` (including prefix cousin `#0/vp-header/title`)
+    // must never bind to `#0/vp` even when `scroll_tracks` has only 1 viewport.
+    let mut page = Recording::new((500.0, 400.0), 120.0);
+    for k in 0..6 {
+        let off = k as f32 * 25.0;
+        page.frames = k + 1;
+        page.scroll_samples(vec![ScrollSample {
+            path: "#0/vp".into(),
+            offset_y: off,
+            raw_offset_y: off,
+            max_y: 600.0,
+            user_scrolling: k > 0,
+            viewport_h: 320.0,
+            viewport_rect: [0.0, 48.0, 500.0, 320.0],
+            ..ScrollSample::default()
+        }]);
+    }
+    add_track(
+        &mut page,
+        "#0/toolbar/title",
+        None,
+        (0..6).map(|k| (k, make_snap([16.0, 12.0, 160.0, 20.0], [16.0, 12.0, 160.0, 20.0], 1.0, 0))).collect(),
+    );
+    add_track(
+        &mut page,
+        "#0/vp-header/title",
+        None,
+        (0..6).map(|k| (k, make_snap([16.0, 28.0, 160.0, 18.0], [16.0, 28.0, 160.0, 18.0], 1.0, 0))).collect(),
+    );
+    page.watch_anchor(AnchorWitness::new("toolbar", "toolbar/title"))
+        .watch_anchor(AnchorWitness::new("vp-header", "vp-header/title"));
+    assert!(
+        !kinds(&page).contains(&"anchor-break"),
+        "external stationary anchors must not inherit viewport scroll: {:?}",
+        check(&page)
+    );
+
+    // 3. Uncompensated/partial keep on an unpinned viewport (`committed_keep_y == 0` while `offset_y`
+    // and `max_y` shift in the same direction without scroll motion) is caught by `viewport-phase`.
+    let mut partial = Recording::new((500.0, 400.0), 120.0);
+    partial.start = 1;
+    for k in 0..6 {
+        partial.frames = k + 1;
+        let (off, max_y) = if k < 3 { (120.0, 500.0) } else { (145.0, 580.0) };
+        partial.scroll_samples(vec![ScrollSample {
+            path: "#0/vp".into(),
+            offset_y: off,
+            raw_offset_y: off,
+            max_y,
+            pinned: false,
+            user_scrolling: false,
+            committed_keep_y: 0.0,
+            viewport_h: 320.0,
+            viewport_rect: [0.0, 48.0, 500.0, 320.0],
+            ..ScrollSample::default()
+        }]);
+    }
+    partial.watch_viewport(ViewportWitness::new("vp"));
+    assert!(
+        check(&partial).iter().any(|f| f.kind == "viewport-phase" && f.frame == 3),
+        "uncompensated offset jump without keep must trigger viewport-phase: {:?}",
+        check(&partial)
+    );
+}
+
+#[test]
+fn malformed_json_non_finite_hz_and_zero_tick_drain_are_hardened() {
+    // 1. Overflow / mismatched `grid_pool` and `luma_pool` dimensions fail cleanly with `Err`.
+    for bad_json in [
+        r#"{"version":2,"size":[100,100],"hz":60,"frames":1,"grid_pool":[{"w":18446744073709551615,"h":4,"lab":[]}],"tracks":[]}"#,
+        r#"{"version":2,"size":[100,100],"hz":60,"frames":1,"grid_pool":[{"w":100000,"h":100000,"lab":[]}],"tracks":[]}"#,
+        r#"{"version":2,"size":[100,100],"hz":60,"frames":1,"luma_pool":[{"w":4294967295,"h":4294967295,"luma":""}],"tracks":[]}"#,
+        r#"{"version":2,"size":[100,100],"hz":60,"frames":1,"luma_pool":[{"w":8,"h":8,"luma":"00ff"}],"tracks":[]}"#,
+        // OOB parent, negative parent, self-cycle, and 2-hop cycle.
+        r#"{"version":2,"size":[100,100],"hz":60,"frames":1,"tracks":[{"path":"a","parent":3,"frames":[]}]}"#,
+        r#"{"version":2,"size":[100,100],"hz":60,"frames":1,"tracks":[{"path":"a","parent":-1,"frames":[]}]}"#,
+        r#"{"version":2,"size":[100,100],"hz":60,"frames":1,"tracks":[{"path":"a","parent":0,"frames":[]}]}"#,
+        r#"{"version":2,"size":[100,100],"hz":60,"frames":1,"tracks":[{"path":"a","parent":1,"frames":[]},{"path":"b","parent":0,"frames":[]}]}"#,
+    ] {
+        assert!(
+            check_json(bad_json).is_err(),
+            "malformed JSON must return Err without panicking: {bad_json}"
+        );
+    }
+
+    // 2. Non-finite/invalid `hz` (`NaN`, `+inf`, `-inf`, `0`, `-120`) and `drain_ticks == 0` never panic or false-fire.
+    for hz in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.0, -120.0] {
+        let mut rec = Recording::new((320.0, 240.0), hz);
+        rec.frames = 6;
+        rec.start = 1;
+        rec.inputs.push((2, "tap".into()));
+        rec.quiet_from = Some(2);
+        rec.semantic_end = Some(6);
+        rec.drain_ticks = 0;
+        add_track(
+            &mut rec,
+            "card/label",
+            None,
+            (0..6).map(|k| (k, make_snap([10.0, 10.0, 80.0, 20.0], [10.0, 10.0, 80.0, 20.0], 1.0, 0))).collect(),
+        );
+        rec.watch_alpha(AlphaWitness::new("label"))
+            .watch_raster_seam(RasterSeamSpec::new("label"));
+        assert!((rec.dt_at(1) - 1.0 / 60.0).abs() < 1e-9);
+        let findings = check(&rec);
+        assert!(
+            !findings.iter().any(|f| f.kind == "wake-after-drain"),
+            "drain_ticks=0 must not fire wake-after-drain (hz={hz}): {findings:?}"
+        );
+        let roundtrip = check_json(&rec.to_json()).expect("round-trip non-finite hz JSON");
+        assert_eq!(findings.len(), roundtrip.len());
+    }
 }

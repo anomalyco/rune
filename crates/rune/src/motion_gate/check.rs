@@ -89,6 +89,42 @@ pub(super) const BUTTON: u8 = 64;
 /// that shows. Without it an opacity change draws nothing.
 pub(super) const INK: u8 = 128;
 
+#[inline]
+pub(crate) fn safe_hz(hz: f64) -> f64 {
+    if hz.is_finite() && hz > 0.0 {
+        hz.clamp(1.0, 10_000.0)
+    } else {
+        60.0
+    }
+}
+
+#[derive(Default)]
+pub(super) struct FindingSpan {
+    start: Option<(usize, String, String)>,
+    last: usize,
+}
+
+impl FindingSpan {
+    pub(super) fn note(&mut self, frame: usize, make: impl FnOnce() -> (String, String)) {
+        if self.start.is_none() {
+            let (element, detail) = make();
+            self.start = Some((frame, element, detail));
+        }
+        self.last = frame;
+    }
+
+    pub(super) fn flush(&mut self, kind: &'static str, out: &mut Vec<Finding>) {
+        if let Some((fk, element, base)) = self.start.take() {
+            let detail = if self.last > fk {
+                format!("{base} (frames {fk}–{})", self.last)
+            } else {
+                base
+            };
+            out.push(Finding { kind, element, frame: fk, detail });
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Finding {
     pub kind: &'static str,
@@ -259,7 +295,7 @@ pub fn check(rec: &Recording) -> Vec<Finding> {
                 || (s.rect[2] - first.rect[2]).abs() > 0.5 || (s.rect[3] - first.rect[3]).abs() > 0.5
                 || (s.vis[2] - first.vis[2]).abs() > 0.5 || (s.vis[3] - first.vis[3]).abs() > 0.5)
                 // A row mounting under a point tall that grows open, however gently it starts.
-                || first.rect[3] < 1.0 && (k + 1..=k + (0.25 * rec.hz) as usize).filter_map(|j| t.at(j)).any(|s| s.rect[3] >= 1.0);
+                || first.rect[3] < 1.0 && (k + 1..=k.saturating_add((0.25 * safe_hz(rec.hz)) as usize).min(rec.frames)).filter_map(|j| t.at(j)).any(|s| s.rect[3] >= 1.0);
             if grows || transitioning(i, k, k + 2) {
                 continue;
             }
@@ -464,7 +500,7 @@ pub fn check(rec: &Recording) -> Vec<Finding> {
         while j < fs.len() {
             let s = fs[j].1;
             if fs[j].0 <= rec.start || s.op < 0.6 || s.flags & EXITING != 0 || s.flags & INK == 0 || !seen(&s, size) { j += 1; continue; }
-            let horizon = fs[j].0 + (0.3 * rec.hz) as usize;
+            let horizon = fs[j].0.saturating_add((0.3 * safe_hz(rec.hz)) as usize);
             let mut low = s.op;
             let mut low_at = j;
             let mut back = None;

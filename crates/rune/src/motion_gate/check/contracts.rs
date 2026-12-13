@@ -129,11 +129,14 @@ fn check_action(rec: &Recording, contract: &ActionContract, out: &mut Vec<Findin
 
 fn check_wake_after_drain(rec: &Recording, out: &mut Vec<Finding>) {
     let Some(end_k) = rec.semantic_end else { return };
-    let required = rec.drain_ticks.max(1);
+    if rec.drain_ticks == 0 {
+        return;
+    }
+    let required = rec.drain_ticks;
     let avail = rec.frames.saturating_sub(end_k);
 
     let mut bad_ticks: Vec<(usize, String)> = Vec::new();
-    for k in end_k..rec.frames.min(end_k + required) {
+    for k in end_k..rec.frames.min(end_k.saturating_add(required)) {
         let awake = rec.awake.get(k).copied().unwrap_or(false);
         let meta = rec.frame_meta.get(k);
         let scrolled_why = rec.scrolled.get(k).map_or(0, |s| s.1);

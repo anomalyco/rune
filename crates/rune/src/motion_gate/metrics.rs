@@ -48,7 +48,7 @@ pub fn metrics(rec: &Recording) -> CellMetrics {
     let ink_overlap_frames = overlap::overlap_frames(rec);
     let transient_flaps = series::transient_flap_count(rec, &lp, &parents);
 
-    let hitch_ms_per_s = if rec.frame_cpu_ms.is_empty() || rec.hz <= 0.0 {
+    let hitch_ms_per_s = if rec.frame_cpu_ms.is_empty() || !rec.hz.is_finite() || rec.hz <= 0.0 {
         0.0
     } else {
         let budget_ms = (1000.0 / rec.hz) as f32;

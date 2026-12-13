@@ -300,6 +300,8 @@ impl RuntimeCore {
             st.offset = to;
             if !giving && !hold_clamped {
                 st.note_anchor_shift(actual);
+            } else {
+                st.frame_keep_y += actual;
             }
             st.keep_land(stick && (!growing || end_clamped) && (delta >= 0.0 || (k.explicit && giving)));
             st.keep_moved();

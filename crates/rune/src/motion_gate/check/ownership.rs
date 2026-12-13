@@ -5,26 +5,23 @@ use super::recording::seen_eff;
 use super::witness::{
     ExclusiveInkSpec, RevealGateSpec, RevealPredicate, in_frame_range, matches_selector,
 };
-use super::{Finding, GROWING, Recording, Snap, area, on_window, short, user_input_between};
+use super::{
+    Finding, FindingSpan, GROWING, Recording, Snap, area, on_window, short, user_input_between,
+};
 
 fn is_ancestor(rec: &Recording, anc: usize, mut child: usize) -> bool {
+    let mut hops = 0usize;
     while let Some(p) = rec.tracks[child].parent {
         if p == anc {
             return true;
         }
+        if p >= rec.tracks.len() || hops >= rec.tracks.len() {
+            break;
+        }
         child = p;
+        hops += 1;
     }
     false
-}
-
-fn words_on_or_before(rec: &Recording, ti: usize, k: usize) -> Option<&str> {
-    let t = &rec.tracks[ti];
-    t.words
-        .iter()
-        .rfind(|(wk, _)| *wk <= k)
-        .map(|(_, w)| w.as_str())
-        .or(t.text.as_deref())
-        .filter(|s| !s.is_empty())
 }
 
 fn check_exclusive_spec(rec: &Recording, spec: &ExclusiveInkSpec, out: &mut Vec<Finding>) {
@@ -41,8 +38,7 @@ fn check_exclusive_spec(rec: &Recording, spec: &ExclusiveInkSpec, out: &mut Vec<
         .map(|(i, _)| i)
         .collect();
 
-    let mut span_start: Option<(usize, String, String)> = None;
-    let mut span_last = 0usize;
+    let mut span = FindingSpan::default();
 
     for k in rec.start..rec.frames {
         if !in_frame_range(k, spec.frames) {
@@ -81,7 +77,7 @@ fn check_exclusive_spec(rec: &Recording, spec: &ExclusiveInkSpec, out: &mut Vec<
         };
 
         if violation {
-            if span_start.is_none() {
+            span.note(k, || {
                 let owners_desc: Vec<String> = active
                     .iter()
                     .map(|(ti, s)| {
@@ -94,33 +90,21 @@ fn check_exclusive_spec(rec: &Recording, spec: &ExclusiveInkSpec, out: &mut Vec<
                         )
                     })
                     .collect();
-                let elem = short(&rec.tracks[active[0].0].path);
-                let detail = format!(
-                    "token {:?} painted by {} owners: {}",
-                    spec.token,
-                    active.len(),
-                    owners_desc.join(" + "),
-                );
-                span_start = Some((k, elem, detail));
-            }
-            span_last = k;
-        } else if let Some((fk, elem, base_detail)) = span_start.take() {
-            let detail = if span_last > fk {
-                format!("{base_detail} (frames {fk}–{span_last})")
-            } else {
-                base_detail
-            };
-            out.push(Finding { kind: "exclusive-ink", element: elem, frame: fk, detail });
+                (
+                    short(&rec.tracks[active[0].0].path),
+                    format!(
+                        "token {:?} painted by {} owners: {}",
+                        spec.token,
+                        active.len(),
+                        owners_desc.join(" + "),
+                    ),
+                )
+            });
+        } else {
+            span.flush("exclusive-ink", out);
         }
     }
-    if let Some((fk, elem, base_detail)) = span_start.take() {
-        let detail = if span_last > fk {
-            format!("{base_detail} (frames {fk}–{span_last})")
-        } else {
-            base_detail
-        };
-        out.push(Finding { kind: "exclusive-ink", element: elem, frame: fk, detail });
-    }
+    span.flush("exclusive-ink", out);
 
     // Promised landing destination check.
     if let Some((pf, dest_sel)) = &spec.promised_destination
@@ -128,7 +112,7 @@ fn check_exclusive_spec(rec: &Recording, spec: &ExclusiveInkSpec, out: &mut Vec<
     {
         let source_words = candidates
             .iter()
-            .find_map(|&ti| words_on_or_before(rec, ti, *pf));
+            .find_map(|&ti| rec.tracks[ti].words_at(*pf));
         let dest_matches: Vec<(usize, Snap)> = rec
             .tracks
             .iter()
@@ -153,7 +137,7 @@ fn check_exclusive_spec(rec: &Recording, spec: &ExclusiveInkSpec, out: &mut Vec<
             });
         } else if let Some(sw) = source_words {
             let any_token_ok = dest_matches.iter().any(|&(ti, _)| {
-                match words_on_or_before(rec, ti, *pf) {
+                match rec.tracks[ti].words_at(*pf) {
                     None => true,
                     Some(dw) => dw == sw || dw.contains(sw) || sw.contains(dw) || dw.contains(&spec.token),
                 }
@@ -198,8 +182,7 @@ fn check_reveal_gate(rec: &Recording, gate: &RevealGateSpec, out: &mut Vec<Findi
         .map(|(i, _)| i)
         .collect();
 
-    let mut span_start: Option<(usize, String, String)> = None;
-    let mut span_last = 0usize;
+    let mut span = FindingSpan::default();
 
     for k in rec.start..rec.frames {
         if !in_frame_range(k, gate.frames) {
@@ -210,14 +193,7 @@ fn check_reveal_gate(rec: &Recording, gate: &RevealGateSpec, out: &mut Vec<Findi
             (s.effective_op() > gate.alpha_floor && area(&on_window(&s.vis, size)) >= 1.0)
                 .then_some((ti, *s))
         }) else {
-            if let Some((fk, elem, base)) = span_start.take() {
-                let detail = if span_last > fk {
-                    format!("{base} (frames {fk}–{span_last})")
-                } else {
-                    base
-                };
-                out.push(Finding { kind: "premature-reveal", element: elem, frame: fk, detail });
-            }
+            span.flush("premature-reveal", out);
             continue;
         };
 
@@ -289,28 +265,13 @@ fn check_reveal_gate(rec: &Recording, gate: &RevealGateSpec, out: &mut Vec<Findi
         }
 
         if let Some(why) = failed_reason {
-            if span_start.is_none() {
-                span_start = Some((k, short(&rec.tracks[dep_ti].path), why));
-            }
-            span_last = k;
-        } else if let Some((fk, elem, base)) = span_start.take() {
-            let detail = if span_last > fk {
-                format!("{base} (frames {fk}–{span_last})")
-            } else {
-                base
-            };
-            out.push(Finding { kind: "premature-reveal", element: elem, frame: fk, detail });
+            span.note(k, || (short(&rec.tracks[dep_ti].path), why));
+        } else {
+            span.flush("premature-reveal", out);
         }
     }
 
-    if let Some((fk, elem, base)) = span_start.take() {
-        let detail = if span_last > fk {
-            format!("{base} (frames {fk}–{span_last})")
-        } else {
-            base
-        };
-        out.push(Finding { kind: "premature-reveal", element: elem, frame: fk, detail });
-    }
+    span.flush("premature-reveal", out);
 }
 
 pub(super) fn check(rec: &Recording, out: &mut Vec<Finding>) {

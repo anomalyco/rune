@@ -557,7 +557,7 @@ impl ScrollState {
     }
 
     /// A hand or an app put the offset where it is.
-    pub(in crate::runtime) fn moved(&mut self) { self.user_direct = true; let _ = mode::step(&mut self.mode, mode::Event::Moved); }
+    pub(in crate::runtime) fn moved(&mut self) { self.user_direct = true; self.frame_scroll_motion = true; let _ = mode::step(&mut self.mode, mode::Event::Moved); }
 
     /// A `keep_on_screen` / `scroll_anchor` / `give_way` follow adjusted the offset.
     pub(in crate::runtime) fn keep_moved(&mut self) { let _ = mode::step(&mut self.mode, mode::Event::Moved); }
@@ -573,7 +573,7 @@ impl ScrollState {
     }
 
     /// The viewport was concealed: nothing moved it, whatever a hand did before.
-    pub(in crate::runtime) fn still(&mut self) { self.user_direct = false; self.user_scrolling = false; let _ = mode::step(&mut self.mode, mode::Event::Still); }
+    pub(in crate::runtime) fn still(&mut self) { self.user_direct = false; self.user_scrolling = false; self.frame_scroll_motion = false; let _ = mode::step(&mut self.mode, mode::Event::Still); }
 
     /// Follow the bottom from here (a pinned viewport keeps how its end last stepped).
     pub(in crate::runtime) fn pin(&mut self) {
@@ -646,6 +646,7 @@ impl ScrollState {
     /// Records an anchor-preserving vertical offset shift (points) so stationary rows keep their
     /// sub-pixel snap phase across reflow, `keep_on_screen`, `scroll_anchor`, and fold adjustments.
     pub(in crate::runtime) fn note_anchor_shift(&mut self, delta: f64) {
+        self.frame_keep_y += delta;
         let _ = self.snap_phase.step(SnapEvent::AnchorShift(delta));
     }
 

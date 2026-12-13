@@ -207,6 +207,10 @@ impl RuntimeCore {
         // clear unconsumed decode time when advancing to a fresh non-zero time step.
         if elapsed > 0.0 {
             self.paint.video_decode_ms = 0.0;
+            for st in self.scroll.scrolls.values_mut() {
+                st.frame_keep_y = 0.0;
+                st.frame_scroll_motion = st.user_direct;
+            }
         }
         self.motion.clear_handovers();
         let _ = self.take_share_answers();

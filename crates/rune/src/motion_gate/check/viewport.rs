@@ -150,20 +150,26 @@ fn check_one_viewport(rec: &Recording, w: &ViewportWitness, out: &mut Vec<Findin
             continue;
         }
         let scale = rec.scale_at(k);
-        let (min_thumb, dp) = cur.thumb_spec.unwrap_or((
+        let (min_thumb, dp, clear_border) = cur.thumb_spec.unwrap_or((
             w.min_thumb_pt,
             if w.snap_device_pixels { scale } else { 0.0 },
+            w.clear_border_pt,
         ));
         let final_off = cur.offset_y.clamp(0.0, cur.max_y);
-        let (exp_local_top, exp_len) =
+        let (raw_local_top, raw_len) =
             project_vertical_thumb(shown_h, cur.max_y, final_off, rail[3], min_thumb, dp);
+        let exp_local_top = raw_local_top + clear_border;
+        let exp_len = (raw_len - 2.0 * clear_border).max(0.0);
         let exp_top = rail[1] + exp_local_top;
         let exp_bot = exp_top + exp_len;
 
         // Also compute top projected with the thumb's current drawn length (so a smooth thumb-length
         // glide only passes if its position ratio matches `final_off / cur.max_y`, never a stale pre-keep offset).
         let cur_len = th[3];
-        let ratio_top = rail[1] + (rail[3] - cur_len).max(0.0) * (final_off / cur.max_y).clamp(0.0, 1.0);
+        let cur_raw_len = cur_len + 2.0 * clear_border;
+        let ratio_top = rail[1]
+            + clear_border
+            + (rail[3] - cur_raw_len).max(0.0) * (final_off / cur.max_y).clamp(0.0, 1.0);
         let top_err_px = (th[1] - exp_top).abs().min((th[1] - ratio_top).abs()) * scale;
         let bot_err_px = ((th[1] + th[3]) - exp_bot).abs() * scale;
         let len_err_px = (cur_len - exp_len).abs() * scale;
@@ -186,7 +192,7 @@ fn check_one_viewport(rec: &Recording, w: &ViewportWitness, out: &mut Vec<Findin
         } else {
             top_err_px.max(bot_err_px).max(len_err_px)
         };
-        if err_px > thumb_px_tol {
+        if err_px > thumb_px_tol + 1e-3 {
             out.push(Finding {
                 kind: "thumb-phase",
                 element: short(w.thumb.as_deref().unwrap_or(&cur.path)),

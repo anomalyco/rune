@@ -7,7 +7,10 @@ use super::painted::meet;
 use super::raster::CELL;
 use super::recording::seen_eff;
 use super::witness::{EdgePortSpec, RasterSeamSpec, in_frame_range, matches_selector};
-use super::{Finding, Recording, Snap, Track, area, on_window, short, user_input_between};
+use super::{
+    Finding, FindingSpan, Recording, Snap, Track, area, on_window, safe_hz, short,
+    user_input_between,
+};
 
 fn count_glyph_lines(t: &Track, k: usize) -> Option<usize> {
     let origins = &t.paint_at(k)?.glyph_px.as_ref()?.origins;
@@ -27,16 +30,8 @@ fn count_glyph_lines(t: &Track, k: usize) -> Option<usize> {
     Some(lines)
 }
 
-fn words_len_at(t: &Track, k: usize) -> Option<usize> {
-    t.words
-        .iter()
-        .rfind(|(wk, _)| *wk <= k)
-        .map(|(_, w)| w.len())
-        .or_else(|| t.text.as_ref().map(String::len))
-}
-
 fn future_max_width(rec: &Recording, t: &Track, from_k: usize) -> f32 {
-    let horizon = from_k + ((0.6 * rec.hz).round() as usize).max(12);
+    let horizon = from_k.saturating_add(((0.6 * safe_hz(rec.hz)).round() as usize).max(12));
     let mut max_w = t.at(from_k).map_or(0.0, |s| s.rect[2]);
     if let Some(p) = t.pose_at(from_k) {
         max_w = max_w.max(p.target[2]);
@@ -95,7 +90,10 @@ fn check_raster_seam(rec: &Recording, spec: &RasterSeamSpec, out: &mut Vec<Findi
         let (t_prev, t_cur) = (&rec.tracks[ti_prev], &rec.tracks[ti_cur]);
 
         // 1. Premature wrapped-line collapse before widening column fits replacement lines.
-        let words_did_not_shrink = match (words_len_at(t_prev, k - 1), words_len_at(t_cur, k)) {
+        let words_did_not_shrink = match (
+            t_prev.words_at(k - 1).map(str::len),
+            t_cur.words_at(k).map(str::len),
+        ) {
             (Some(a), Some(b)) => b >= a,
             _ => true,
         };
@@ -281,8 +279,7 @@ fn check_edge_port(rec: &Recording, spec: &EdgePortSpec, out: &mut Vec<Finding>)
         return;
     };
 
-    let mut span_start: Option<(usize, String)> = None;
-    let mut span_last = 0usize;
+    let mut span = FindingSpan::default();
 
     for k in rec.start..rec.frames {
         if !in_frame_range(k, spec.frames) {
@@ -314,48 +311,25 @@ fn check_edge_port(rec: &Recording, spec: &EdgePortSpec, out: &mut Vec<Finding>)
         };
         let worst_px = gap_from_px.max(gap_to_px);
         if worst_px > spec.max_gap_px {
-            if span_start.is_none() {
+            span.note(k, || {
                 let which = if gap_to_px >= gap_from_px {
                     format!("to {:?} ({:.2} px gap)", short(&rec.tracks[ti].path), gap_to_px)
                 } else {
                     format!("from {:?} ({:.2} px gap)", short(&rec.tracks[fi].path), gap_from_px)
                 };
-                span_start = Some((
-                    k,
+                (
+                    short(&rec.tracks[ei].path),
                     format!(
                         "connector endpoint detached {which} (> {:.2} physical px)",
                         spec.max_gap_px,
                     ),
-                ));
-            }
-            span_last = k;
-        } else if let Some((fk, base)) = span_start.take() {
-            let detail = if span_last > fk {
-                format!("{base} over frames {fk}–{span_last}")
-            } else {
-                base
-            };
-            out.push(Finding {
-                kind: "detached-edge",
-                element: short(&rec.tracks[ei].path),
-                frame: fk,
-                detail,
+                )
             });
+        } else {
+            span.flush("detached-edge", out);
         }
     }
-    if let Some((fk, base)) = span_start.take() {
-        let detail = if span_last > fk {
-            format!("{base} over frames {fk}–{span_last}")
-        } else {
-            base
-        };
-        out.push(Finding {
-            kind: "detached-edge",
-            element: short(&rec.tracks[ei].path),
-            frame: fk,
-            detail,
-        });
-    }
+    span.flush("detached-edge", out);
 }
 
 pub(super) fn check(rec: &Recording, out: &mut Vec<Finding>) {

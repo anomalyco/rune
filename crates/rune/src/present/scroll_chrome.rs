@@ -29,6 +29,18 @@ pub trait ScrollChromeDriver: 'static {
     /// (`None` if hidden with no slot, pulsing, gliding, pressed, or non-native).
     fn snapshot_vertical_native(&self, now: f64) -> Option<VerticalNativeBarSnapshot>;
 
+    /// Static vertical thumb projection metrics `(min_thumb_pt, device_pixels, clear_border_pt)`
+    /// regardless of whether `PoseOnly` is currently armed.
+    fn vertical_thumb_metrics(&self, now: f64) -> Option<(f32, f32, f32)> {
+        self.snapshot_vertical_native(now).map(|snap| {
+            (
+                snap.spec.min_thumb,
+                snap.spec.device_pixels,
+                snap.spec.clear_border,
+            )
+        })
+    }
+
     /// Commits a `PoseOnly` (or event-time presented) scroll frame's authoritative `ScrollPos`
     /// and local slot/thumb rects into the scrollbar's kept state without triggering a
     /// `Live::notify` window self-wake.

@@ -190,13 +190,31 @@ impl RuntimeCore {
         for (i, n) in self.tree.nodes.iter().enumerate() {
             let Some(p) = self.scene.presented(n.id) else { continue };
             let exiting = self.subtree_exiting(i);
+            let flight = self
+                .motion
+                .flights()
+                .iter()
+                .find(|f| f.lands(&n.path, n.key.as_deref()));
             let drawn = self.offset_xywh_for_presented(
                 i,
                 self.paint.drawn.get(i).copied().unwrap_or_else(|| {
                     [p.rect.x, p.rect.y + self.root_y_offset(), p.rect.w, p.rect.h]
                 }),
             );
-            let clip_px = self.presented_node_clip_px(i, drawn[1]);
+            let rect = flight.map_or(drawn, |f| {
+                let (d, c) = (f.destination, f.presented);
+                let (zx, zy) = (c.w / d.w.max(1e-3), c.h / d.h.max(1e-3));
+                [
+                    c.x + (drawn[0] - d.x) * zx,
+                    c.y + (drawn[1] - d.y) * zy,
+                    drawn[2] * zx,
+                    drawn[3] * zy,
+                ]
+            });
+            let clip_px = match flight {
+                Some(f) if !self.motion.launches().flying(n.id) => f.clip.map(|v| v * s),
+                _ => self.presented_node_clip_px(i, rect[1]),
+            };
             let ancestor_clip = if clip_px[0] > -1e6
                 && clip_px[1] > -1e6
                 && clip_px[2] < 1e6
@@ -208,8 +226,13 @@ impl RuntimeCore {
             } else {
                 [0.0, 0.0, self.viewport.0, self.viewport.1]
             };
-            let base_op = self.paint.inh_scratch.get(i).map_or(p.opacity, |h| h.opacity);
-            let eff_opacity = base_op * self.tree.effective_layer_opacity(i) * n.vis.paint_alpha;
+            let eff_opacity = flight.map_or_else(
+                || {
+                    let base_op = self.paint.inh_scratch.get(i).map_or(p.opacity, |h| h.opacity);
+                    base_op * self.tree.effective_layer_opacity(i) * n.vis.paint_alpha
+                },
+                |f| f.target_alpha,
+            );
 
             let fv = store
                 .sample_velocity(n.id, prop::FRAME)
@@ -271,6 +294,9 @@ impl RuntimeCore {
             }
             if op_active {
                 active_mask |= 8;
+            }
+            if flight.is_some() {
+                active_mask |= 32;
             }
             let spring_id = if active_mask != 0 {
                 ((n.id.0 as u32).wrapping_mul(0x9e37_79b1) ^ active_mask).max(1)
@@ -359,11 +385,31 @@ impl RuntimeCore {
                     if !matches!(k, "scroll-bar" | "v-scroll-bar" | "thumb") {
                         continue;
                     }
-                    let under_area = std::iter::successors(cn.parent(), |&p| self.tree.nodes[p].parent())
-                        .any(|anc| anc == area_idx && anc != i);
-                    let inside_vp = std::iter::successors(cn.parent(), |&p| self.tree.nodes[p].parent())
-                        .any(|anc| anc == i);
-                    if !under_area || inside_vp {
+                    let mut under_area = false;
+                    let mut nested_scroll = false;
+                    let mut in_vertical_bar = false;
+                    let mut in_horizontal_bar = false;
+                    let mut anc_opt = cn.parent();
+                    while let Some(anc) = anc_opt {
+                        if anc == area_idx {
+                            under_area = true;
+                            break;
+                        }
+                        if anc == i || self.tree.nodes[anc].scroll.is_some() {
+                            nested_scroll = true;
+                            break;
+                        }
+                        match self.tree.nodes[anc].key.as_deref() {
+                            Some("scroll-bar" | "v-scroll-bar") => in_vertical_bar = true,
+                            Some("scroll-bar-x" | "h-scroll-bar") => in_horizontal_bar = true,
+                            _ => {}
+                        }
+                        anc_opt = self.tree.nodes[anc].parent();
+                    }
+                    if !under_area || nested_scroll || in_horizontal_bar {
+                        continue;
+                    }
+                    if k == "thumb" && !in_vertical_bar {
                         continue;
                     }
                     let Some(cp) = self.scene.presented(cn.id) else { continue };
@@ -382,10 +428,7 @@ impl RuntimeCore {
                         continue;
                     }
                     if k == "thumb" {
-                        // Prefer a vertical thumb (taller than wide or inside a vertical bar).
-                        if painted_thumb.is_none() || crect[3] >= crect[2] {
-                            painted_thumb = Some(crect);
-                        }
+                        painted_thumb = Some(crect);
                     } else if painted_track.is_none() || crect[3] >= crect[2] {
                         painted_track = Some(crect);
                     }
@@ -397,8 +440,23 @@ impl RuntimeCore {
                 .get()
                 .and_then(|c| c.rare.get())
                 .and_then(|r| r.scroll_chrome.as_ref())
-                .and_then(|d| d.snapshot_vertical_native(self.clock))
-                .map(|snap| (snap.spec.min_thumb, snap.spec.device_pixels));
+                .and_then(|d| d.vertical_thumb_metrics(self.clock));
+
+            let touch_y = self
+                .pointer
+                .touch_scroll()
+                .is_some_and(|ts| ts.id() == n.id && !ts.horizontal());
+            let mode_scrolling = matches!(
+                st.mode,
+                scroll_mode::ScrollMode::Wheel { .. }
+                    | scroll_mode::ScrollMode::Glide { .. }
+                    | scroll_mode::ScrollMode::Momentum { .. }
+            );
+            let user_scrolling = st.frame_scroll_motion
+                || st.user_scrolling
+                || st.user_direct
+                || mode_scrolling
+                || touch_y;
 
             out.push(crate::motion_gate::check::ScrollSample {
                 path: n.path.to_string(),
@@ -410,8 +468,8 @@ impl RuntimeCore {
                 viewport_h: viewport_rect[3],
                 viewport_rect,
                 input_delta_y: 0.0,
-                committed_keep_y: 0.0,
-                user_scrolling: st.user_scrolling || st.user_direct,
+                committed_keep_y: st.frame_keep_y as f32,
+                user_scrolling,
                 painted_thumb,
                 painted_track,
                 thumb_spec,

@@ -9,7 +9,7 @@ use crate::ElementInfo;
 use super::witness::WitnessSet;
 use super::{
     BUTTON, EXITING, GROWING, Handover, INK, LIVE, Paint, SCROLLING, ScrollSample, TEXT, VIRTUAL,
-    area, on_window, painted, raster, user_input_between,
+    area, on_window, painted, raster,
 };
 
 /// Compact 1-byte-per-pixel sRGB luma buffer captured from `Run::pixels` RGBA frames.
@@ -247,6 +247,16 @@ impl Track {
         self.poses.get(i)?.as_ref()
     }
 
+    /// Latest non-empty words recorded on or before frame `k`.
+    pub fn words_at(&self, k: usize) -> Option<&str> {
+        self.words
+            .iter()
+            .rfind(|(wk, _)| *wk <= k)
+            .map(|(_, w)| w.as_str())
+            .or(self.text.as_deref())
+            .filter(|s| !s.is_empty())
+    }
+
     /// Last visible/live `(frame, Snap)` recorded strictly before `k`.
     pub fn last_live_before(&self, k: usize, size: (f32, f32)) -> Option<(usize, Snap)> {
         if let Some(&(lk, ls)) = self.lost_samples.iter().rfind(|(lk, _)| *lk <= k)
@@ -411,7 +421,7 @@ impl Recording {
                 return dt;
             }
         }
-        if self.hz > 0.0 { 1.0 / self.hz } else { 1.0 / 60.0 }
+        if self.hz.is_finite() && self.hz > 0.0 { 1.0 / self.hz } else { 1.0 / 60.0 }
     }
 
     /// Records frame metadata for the frame just sampled.
@@ -470,7 +480,7 @@ impl Recording {
     }
 
     /// Records the scroll viewport snapshots for the frame just sampled, deriving `input_delta_y`
-    /// and `committed_keep_y` across consecutive frames when unset.
+    /// across consecutive frames while real scroll motion (`user_scrolling`) is active.
     pub fn scroll_samples(&mut self, mut samples: Vec<ScrollSample>) {
         let k = self.frames.saturating_sub(1);
         for s in &mut samples {
@@ -479,21 +489,11 @@ impl Recording {
             }
             if k > 0
                 && s.input_delta_y == 0.0
-                && s.committed_keep_y == 0.0
+                && s.user_scrolling
                 && let Some(prev_list) = self.scroll_tracks.get(k - 1)
                 && let Some(prev) = prev_list.iter().find(|p| p.path == s.path)
             {
-                let d_off = s.offset_y - prev.offset_y;
-                let d_max = s.max_y - prev.max_y;
-                if s.user_scrolling || user_input_between(self, k, k) {
-                    s.input_delta_y = d_off;
-                } else if !s.pinned
-                    && d_max.abs() > 0.01
-                    && d_off.abs() > 0.01
-                    && d_max.signum() == d_off.signum()
-                {
-                    s.committed_keep_y = d_off;
-                }
+                s.input_delta_y = (s.offset_y - prev.offset_y) - s.committed_keep_y;
             }
         }
         self.scroll_tracks.resize_with(self.frames.saturating_sub(1), Vec::new);
