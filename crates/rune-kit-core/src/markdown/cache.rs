@@ -14,6 +14,9 @@ mod lists;
 mod ref_def;
 mod source;
 mod table_tail;
+pub(super) use bytes::{block_heap_bytes, block_map_heap_bytes, source_heap_bytes};
+#[cfg(test)]
+pub(super) use extend::{block_extend_clones, reset_block_extend_clones};
 #[cfg(test)]
 pub(super) use table_tail::{reset_table_tail_clones, table_tail_clones};
 mod verified;

@@ -9,9 +9,52 @@ use super::render::{Flow, Lead};
 use super::*;
 
 /// A block's text and the newlines it asks for before and after it.
-struct Piece {
-    breaks: [u8; 2],
-    text: String,
+pub(super) struct Piece {
+    pub(super) breaks: [u8; 2],
+    pub(super) text: String,
+}
+
+/// Appends the plain-text copy pieces of one top-level `block` (with its local `tasks` slice
+/// starting at index 0) onto `out`.
+pub(super) fn append_block_pieces(
+    block: &Block,
+    map: &BlockMap,
+    tasks: &[Option<(TaskState, usize)>],
+    out: &mut Vec<Piece>,
+) {
+    let mut task = 0usize;
+    let empty_cache = QuotePlainCache::default();
+    plain_iter(
+        std::slice::from_ref(block),
+        std::slice::from_ref(map),
+        tasks,
+        &mut task,
+        0,
+        0,
+        None,
+        &empty_cache,
+        out,
+    );
+}
+
+/// Joins plain-text pieces with the larger of adjacent `breaks` newlines (skipping empty pieces).
+pub(super) fn join_pieces(pieces: &[Piece]) -> String {
+    let cap: usize = pieces.iter().map(|p| p.text.len() + 2).sum();
+    let mut out = String::with_capacity(cap);
+    let mut after = 0u8;
+    let mut first = true;
+    for p in pieces {
+        if p.text.is_empty() {
+            continue;
+        }
+        if !first {
+            out.extend(std::iter::repeat_n('\n', usize::from(after.max(p.breaks[0]).max(1))));
+        }
+        out.push_str(&p.text);
+        after = p.breaks[1];
+        first = false;
+    }
+    out
 }
 
 /// Keyed by `(quote_block_ptr, first_task, cols, lists) -> (task_delta, outer_breaks, text)`.
@@ -69,7 +112,8 @@ impl Renderer<'_> {
             }
         }
         let mut pieces = Vec::new();
-        let mut task = first_task;
+        let start_task = first_task.saturating_sub(self.task_base);
+        let mut task = start_task;
         plain_iter(inner, inner_maps, &self.tasks, &mut task, flow.cols, flow.lists, None, quote_plain_cache, &mut pieces);
         let bounds = match (pieces.first(), pieces.last()) {
             (Some(f), Some(l)) => [f.breaks[0], l.breaks[1]],
@@ -86,7 +130,7 @@ impl Renderer<'_> {
             after = p.breaks[1];
         }
         let rc: Rc<str> = out.into();
-        let task_delta = task.saturating_sub(first_task);
+        let task_delta = task.saturating_sub(start_task);
         quote_plain_cache.insert(key, (task_delta, bounds, rc.clone()));
         rc
     }

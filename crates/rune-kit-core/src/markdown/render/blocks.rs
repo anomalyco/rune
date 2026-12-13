@@ -1,12 +1,16 @@
 //! Iterative block and container rendering: top-level blocks, block quotes, lists, tasks, and
 //! leaf block dispatch.
 
+mod copy;
+mod estimate;
 mod stack;
+mod window;
 
 use super::super::*;
 use super::chunks::{BlockCursor, ChunkIndex};
 use super::{Renderer, collapsed_bottom, collapsed_top, rendered_keys};
 use stack::RenderFrame;
+pub(super) use window::WINDOW_BLOCKS_MIN;
 
 impl Renderer<'_> {
     /// `blocks` in a column, spaced by their collapsed margins. A heading's bottom margin alone
@@ -23,7 +27,7 @@ impl Renderer<'_> {
         top_level: bool,
         dirs: &bidi::Dirs,
     ) -> El {
-        self.blocks_with_chunks(blocks, pre, None, maps, keys, top_level, dirs)
+        self.blocks_with_chunks(blocks, pre, None, maps, &[], keys, top_level, dirs, None)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -33,10 +37,15 @@ impl Renderer<'_> {
         pre: Option<&[Rc<memo::PreBlock>]>,
         chunks: Option<&ChunkIndex>,
         maps: &[BlockMap],
+        starts: &[usize],
         keys: &[String],
         top_level: bool,
         dirs: &bidi::Dirs,
+        copy_src: Option<Rc<CopySourceOwner>>,
     ) -> El {
+        if top_level && self.windowed && blocks.len() > WINDOW_BLOCKS_MIN {
+            return self.windowed_top_level_blocks(blocks, pre, chunks, maps, starts, keys, copy_src);
+        }
         if top_level
             && self.streaming
             && keys.is_empty()
@@ -166,7 +175,7 @@ impl Renderer<'_> {
         }
     }
 
-    fn leaf_block(&self, b: &Block, pre: Option<&memo::PreBlock>, map: &BlockMap, top_level: bool, open_tail: bool, block_key: &str) -> El {
+    pub(super) fn leaf_block(&self, b: &Block, pre: Option<&memo::PreBlock>, map: &BlockMap, top_level: bool, open_tail: bool, block_key: &str) -> El {
         let s = &self.s;
         if open_tail && (self.streaming || self.settled_greedy_tail) && !matches!(b, Block::Para(_)) {
             super::inline::clear_streamed_greedy_doc(self.doc_id);
@@ -206,7 +215,7 @@ impl Renderer<'_> {
             Block::Code(code) => {
                 let n = self.next_source.get();
                 self.next_source.set(n + 1);
-                let source = self.sources.get(n).filter(|src| src.len == code.len());
+                let source = self.source_at(n).filter(|src| src.len == code.len());
                 let open = source.is_some_and(|s| s.open);
                 let lang = source.and_then(|s| s.lang.as_deref());
                 let ink = self.flow.get().ink.unwrap_or(self.s.text);
@@ -309,7 +318,7 @@ impl Renderer<'_> {
                 let n = self.next_source.get();
                 self.next_source.set(n + 1);
                 let avail = eff_w.map(|w| (w - self.flow.get().inset).max(0.0));
-                self.mermaid(src, self.sources.get(n).filter(|s| s.len == src.len()), code_map, n, avail)
+                self.mermaid(src, self.source_at(n).filter(|s| s.len == src.len()), code_map, n, avail)
             }
             Block::Table(t) => {
                 let (head_maps, row_maps) = match map {
@@ -338,11 +347,11 @@ fn list_container(start: Option<u64>) -> El {
     }
 }
 
-fn is_prose_block(b: &Block) -> bool {
+pub(super) fn is_prose_block(b: &Block) -> bool {
     matches!(b, Block::Para(_) | Block::Heading(..) | Block::List { .. } | Block::Quote(_))
 }
 
-fn cap_prose_width(el: El, width: Option<f32>, center: bool) -> El {
+pub(super) fn cap_prose_width(el: El, width: Option<f32>, center: bool) -> El {
     match width {
         Some(w) if center => el.max_w(w).self_center(),
         Some(w) => el.max_w(w),
@@ -350,7 +359,7 @@ fn cap_prose_width(el: El, width: Option<f32>, center: bool) -> El {
     }
 }
 
-fn list_item_gap(s: &MarkdownStyle, items: &[Vec<Block>], k: usize) -> f32 {
+pub(super) fn list_item_gap(s: &MarkdownStyle, items: &[Vec<Block>], k: usize) -> f32 {
     if k == 0 {
         return 0.0;
     }

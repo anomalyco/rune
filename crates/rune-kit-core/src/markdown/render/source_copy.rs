@@ -209,12 +209,30 @@ fn strip_chunk_prefix(path: &str) -> &str {
     tail
 }
 
-pub(in crate::markdown) fn source_copy(src: &str, starts: &[usize], names: &[String], chunked: bool, sel: &rune::TextSelection) -> Option<String> {
+pub(in crate::markdown) fn source_copy(
+    src: &str,
+    starts: &[usize],
+    names: &[String],
+    chunked: bool,
+    windowed: bool,
+    sel: &rune::TextSelection,
+) -> Option<String> {
+    let strip_window = |path: &str| -> &str {
+        if windowed {
+            path.strip_prefix("vblocks/").unwrap_or(path)
+        } else {
+            path
+        }
+    };
     // The longest key that is the path or its first segments: an app's key may hold a `/`.
     let block_of = |path: &str| {
+        let path = strip_window(path);
         if chunked {
             let rel = strip_chunk_prefix(path);
             return parse_prefixed_index(first_segment(rel), 'b').filter(|&b| b < starts.len());
+        }
+        if windowed && names.is_empty() {
+            return parse_prefixed_index(first_segment(path), 'b').filter(|&b| b < starts.len());
         }
         names.iter().enumerate()
             .filter(|(_, k)| path == k.as_str() || path.strip_prefix(k.as_str()).is_some_and(|rest| rest.starts_with('/')))
@@ -228,19 +246,29 @@ pub(in crate::markdown) fn source_copy(src: &str, starts: &[usize], names: &[Str
     let (first, last) = touched?;
     if first == last && !sel.texts().iter().filter(|t| block_of(t.path()) == Some(first)).all(|t| t.is_whole() || t.is_empty()) {
         let owned_prefix;
-        let prefix = if chunked {
+        let base_prefix = if chunked {
             owned_prefix = format!(
                 "g{}/c{}/b{first}",
                 first / super::GROUP_BLOCKS,
                 (first % super::GROUP_BLOCKS) / super::LEAF_SIZE,
             );
             owned_prefix.as_str()
+        } else if windowed {
+            let block_key = names.get(first).map_or_else(|| format!("b{first}"), Clone::clone);
+            let direct = format!("vblocks/{block_key}");
+            let padded = format!("{direct}/#0");
+            owned_prefix = if sel.texts().iter().filter(|t| t.is_selected()).all(|t| under_prefix(t.path(), &padded).is_some()) {
+                padded
+            } else {
+                direct
+            };
+            owned_prefix.as_str()
         } else {
             names.get(first)?.as_str()
         };
         // Fast path: only parse block source when selected texts sit under a list item (`i<n>`).
         let in_list = sel.texts().iter().filter(|t| t.is_selected()).any(|t| {
-            under_prefix(t.path(), prefix)
+            under_prefix(t.path(), base_prefix)
                 .is_some_and(|r| r.split('/').any(|seg| parse_prefixed_index(seg, 'i').is_some()))
         });
         if !in_list {
@@ -251,7 +279,7 @@ pub(in crate::markdown) fn source_copy(src: &str, starts: &[usize], names: &[Str
         let block_src = src.get(start..end)?;
         let tree = parse_block_tree(block_src);
         let root = tree.first()?;
-        return slice_within_node(block_src, root, prefix, sel);
+        return slice_within_node(block_src, root, base_prefix, sel);
     }
     if (first == 0 && last + 1 >= starts.len()) || sel.texts().iter().all(|t| t.is_whole() || t.is_empty()) {
         return Some(src.to_owned());

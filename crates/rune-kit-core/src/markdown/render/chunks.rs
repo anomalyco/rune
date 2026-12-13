@@ -149,6 +149,30 @@ impl ChunkIndex {
             self.groups.shrink_to_fit();
         }
     }
+
+    /// Settled 32-block leaf summaries maintained incrementally across streaming appends.
+    #[inline]
+    pub(super) fn leaves(&self) -> &[ChunkSummary] {
+        &self.leaves
+    }
+}
+
+impl ChunkSummary {
+    /// Combined 128-bit digest of this 32-block leaf's content, sources, tasks, and counts.
+    #[inline]
+    pub(super) fn leaf_digest(&self) -> (u64, u64) {
+        let mut h = PairHasher::new();
+        (
+            self.content_digest,
+            self.sources_digest,
+            self.tasks_digest,
+            self.src_n,
+            self.diff_n,
+            self.task_n,
+        )
+            .hash(&mut h);
+        h.finish128()
+    }
 }
 
 fn summarize_leaf(
