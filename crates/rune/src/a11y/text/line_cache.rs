@@ -74,7 +74,7 @@ fn layout_break_sig(tl: &TextLayout) -> u64 {
             }
         }
         TextLayout::Paragraphs(p) => {
-            (2u8, p.id().get().get(), p.paragraphs.len(), p.waiting()).hash(&mut h);
+            (2u8, p.id().get(), p.paragraphs.len(), p.waiting()).hash(&mut h);
         }
         TextLayout::Custom(c) => {
             (3u8, c.scale.to_bits(), c.measured.lines.len()).hash(&mut h);
