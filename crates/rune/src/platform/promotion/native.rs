@@ -220,14 +220,26 @@ impl CaDisplayLink {
     /// Reconciles `CADisplayLink.preferredFrameRateRange` with `desired` (`None` resets to
     /// `CAFrameRateRangeDefault` so caps / Low Power Mode / 60 Hz panels cast no ProMotion
     /// vote while staying unpaused to pace frames).
+    ///
+    /// Never mutates `preferredFrameRateRange` while `paused == false`: live mutations on an
+    /// unpaused macOS 14+ `NSView` `CADisplayLink` can wedge QuartzCore's ProMotion scheduler
+    /// until a Space switch or link rebuild, so active writes are bracketed with `setPaused: true`
+    /// and `setPaused: false`.
     pub(crate) fn set_desired_range(&mut self, desired: Option<FrameRateRange>) {
-        let Some(range) = self.state.set_desired_range(desired) else { return };
+        let Some((range, pause_bracket)) = self.state.plan_range_update(desired) else { return };
         if let Some(link) = &self.link {
             // SAFETY: `link` is a live `CADisplayLink` verified to respond to
-            // `setPreferredFrameRateRange:` when attached; `FrameRateRange` matches
-            // QuartzCore's `{CAFrameRateRange=fff}` C ABI.
+            // `setPreferredFrameRateRange:` when attached; `CADisplayLink.paused` is a standard
+            // main-thread boolean property; `FrameRateRange` matches QuartzCore's
+            // `{CAFrameRateRange=fff}` C ABI.
             unsafe {
+                if pause_bracket {
+                    let _: () = msg_send![&**link, setPaused: true];
+                }
                 let _: () = msg_send![&**link, setPreferredFrameRateRange: range];
+                if pause_bracket {
+                    let _: () = msg_send![&**link, setPaused: false];
+                }
             }
         }
     }

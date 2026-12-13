@@ -3,6 +3,7 @@
 use super::super::layout::{
     ResolvedDragTarget, SortableLayout, find_item_rect, resolve_drag_target, resolve_drag_target_with_drop_onto,
 };
+use super::super::types::SortableHitPolicy;
 
 /// Read-only geometry adapter shared by eager [`SortableLayout`] and virtualized row snapshots.
 pub(crate) trait DragSource {
@@ -19,6 +20,7 @@ pub(crate) trait DragSource {
         dragged_ids: &[String],
         pointer_y: f32,
         check_drop_onto: bool,
+        hit_policy: SortableHitPolicy,
     ) -> ResolvedDragTarget;
 }
 
@@ -56,6 +58,7 @@ impl DragSource for LayoutDragSource<'_> {
         dragged_ids: &[String],
         pointer_y: f32,
         check_drop_onto: bool,
+        hit_policy: SortableHitPolicy,
     ) -> ResolvedDragTarget {
         if check_drop_onto {
             resolve_drag_target_with_drop_onto(
@@ -66,9 +69,11 @@ impl DragSource for LayoutDragSource<'_> {
                 dragged_ids,
                 self.drop_onto_flags,
                 pointer_y,
+                hit_policy,
             )
         } else {
-            let (target, noop) = resolve_drag_target(self.layout, from_group, from_index, dragged_ids, pointer_y);
+            let (target, noop) =
+                resolve_drag_target(self.layout, from_group, from_index, dragged_ids, pointer_y, hit_policy);
             ResolvedDragTarget::Gap { target, noop }
         }
     }

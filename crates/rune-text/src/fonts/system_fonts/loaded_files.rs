@@ -89,6 +89,20 @@ impl LoadedFiles {
         }
     }
 
+    /// Heap bytes owned by the shared loaded-files table (`0` when private).
+    pub(crate) fn shared_heap_bytes(&self) -> usize {
+        match &self.inner {
+            LoadedFilesInner::Private(_) => 0,
+            LoadedFilesInner::Shared(shared) => {
+                if shared.count.load(Ordering::Acquire) == 0 {
+                    return 0;
+                }
+                let guard = shared.table.lock().unwrap_or_else(|e| e.into_inner());
+                loaded_map_heap_bytes(&guard.files)
+            }
+        }
+    }
+
     /// Number of system font paths recorded so far (lock-free when shared).
     pub(crate) fn len(&self) -> usize {
         match &self.inner {

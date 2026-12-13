@@ -258,4 +258,19 @@ impl RetainedDamagePolicy {
             (Self::Standard, _) => "damage gate",
         }
     }
+
+    /// Static diagnostic reason returned when an armed draw is rejected by this policy or by
+    /// unfocused retained-damage suppression.
+    #[inline]
+    pub const fn reject_reason_for(
+        self,
+        exceeded_cap: bool,
+        suppressed_unfocused: bool,
+    ) -> &'static str {
+        if !exceeded_cap && suppressed_unfocused {
+            "unfocused"
+        } else {
+            self.reject_reason(exceeded_cap)
+        }
+    }
 }

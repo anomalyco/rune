@@ -10,12 +10,14 @@ use crate::cursor::CursorImage;
 /// Pixels per point in a [`CursorImage`] PNG.
 pub(crate) const SOURCE_SCALE: f32 = 2.0;
 /// The largest side a cursor PNG may have, in pixels.
+#[cfg(any(target_arch = "wasm32", feature = "png", test))]
 const MAX_SIDE: u32 = 256;
 pub(crate) const MAX_ENTRIES: usize = 32;
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_BYTES: usize = 8 << 20;
 
 /// Why a `w` × `h` px cursor PNG is refused: `what` it is relative to [`MAX_SIDE`].
+#[cfg(any(target_arch = "wasm32", feature = "png", test))]
 #[cold]
 #[inline(never)]
 fn side_error(w: u32, h: u32, what: &str) -> String {
@@ -58,25 +60,33 @@ pub(crate) struct Decoded {
 /// clamping its hot spot into the result.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn decode(image: CursorImage, scale: f32) -> Result<Decoded, String> {
-    let src = crate::image::png_rgba8(image.bytes()).map_err(|e| e.to_string())?;
-    let (w, h) = src.dimensions();
-    if w > MAX_SIDE || h > MAX_SIDE {
-        return Err(side_error(w, h, "over"));
+    #[cfg(feature = "png")]
+    {
+        let src = crate::image::png_rgba8(image.bytes()).map_err(|e| e.to_string())?;
+        let (w, h) = src.dimensions();
+        if w > MAX_SIDE || h > MAX_SIDE {
+            return Err(side_error(w, h, "over"));
+        }
+        let scale = if scale.is_finite() && scale > 0.0 { scale } else { SOURCE_SCALE };
+        let k = scale / SOURCE_SCALE;
+        let (width, height) = (((w as f32 * k).round() as u32).max(1), ((h as f32 * k).round() as u32).max(1));
+        let rgba = match ((width, height) == (w, h), image.crisp()) {
+            (true, _) => src.into_raw(),
+            (false, true) => ::image::imageops::resize(&src, width, height, ::image::imageops::FilterType::Nearest).into_raw(),
+            (false, false) => resample(src, width, height),
+        };
+        let hot = [(image.hot()[0], width), (image.hot()[1], height)].map(|(p, side)| ((p * scale).floor().max(0.0) as u32).min(side - 1));
+        Ok(Decoded { rgba, width, height, hot, scale })
     }
-    let scale = if scale.is_finite() && scale > 0.0 { scale } else { SOURCE_SCALE };
-    let k = scale / SOURCE_SCALE;
-    let (width, height) = (((w as f32 * k).round() as u32).max(1), ((h as f32 * k).round() as u32).max(1));
-    let rgba = match ((width, height) == (w, h), image.crisp()) {
-        (true, _) => src.into_raw(),
-        (false, true) => ::image::imageops::resize(&src, width, height, ::image::imageops::FilterType::Nearest).into_raw(),
-        (false, false) => resample(src, width, height),
-    };
-    let hot = [(image.hot()[0], width), (image.hot()[1], height)].map(|(p, side)| ((p * scale).floor().max(0.0) as u32).min(side - 1));
-    Ok(Decoded { rgba, width, height, hot, scale })
+    #[cfg(not(feature = "png"))]
+    {
+        let _ = (image, scale);
+        Err("image cursors need rune's `png` feature".into())
+    }
 }
 
 /// Resizes in premultiplied alpha, so transparent pixels' colour doesn't bleed into edges.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "png"))]
 fn resample(mut src: ::image::RgbaImage, width: u32, height: u32) -> Vec<u8> {
     for p in src.pixels_mut() {
         let a = p[3] as u32;

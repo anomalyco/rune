@@ -29,6 +29,7 @@ impl SortableState {
             }
         }
         let outside_x = self.is_outside_cancel_x(point[0], src.horizontal_bounds());
+        let hit_policy = self.hit_policy;
         let SortablePhase::PointerDragging { item_id, from_group, from_index, target, .. } = &mut self.phase else {
             unreachable!("phase checked above");
         };
@@ -39,7 +40,15 @@ impl SortableState {
             self.auto_scroll_clock = None;
             return false;
         }
-        match src.resolve_target(from_group.as_deref(), *from_index, item_id, &self.dragged_ids, point[1], true) {
+        match src.resolve_target(
+            from_group.as_deref(),
+            *from_index,
+            item_id,
+            &self.dragged_ids,
+            point[1],
+            true,
+            hit_policy,
+        ) {
             ResolvedDragTarget::OntoItem { target_id, target_group } => {
                 self.target_noop = true;
                 self.drop_onto = Some(DropOntoTarget { target_id, target_group });
@@ -86,8 +95,17 @@ impl SortableState {
 
     /// Falls back to gap / group-header target resolution after `can_drop_onto` rejects an item.
     pub(crate) fn resolve_gap_only(&mut self, point_y: f32, src: &impl DragSource) {
+        let hit_policy = self.hit_policy;
         if let SortablePhase::PointerDragging { item_id, from_group, from_index, target, .. } = &mut self.phase {
-            match src.resolve_target(from_group.as_deref(), *from_index, item_id, &self.dragged_ids, point_y, false) {
+            match src.resolve_target(
+                from_group.as_deref(),
+                *from_index,
+                item_id,
+                &self.dragged_ids,
+                point_y,
+                false,
+                hit_policy,
+            ) {
                 ResolvedDragTarget::Gap { target: resolved, noop } => {
                     self.target_noop = noop;
                     self.drop_onto = None;

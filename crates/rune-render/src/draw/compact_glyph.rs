@@ -285,71 +285,82 @@ pub fn for_each_draw_segment(
     }
 }
 
-/// Fast single-word pre-check: whether `instances` contains any root-level (`layer_depth == 0`)
-/// contiguous run of `>= MIN_COMPACT_GLYPH_RUN` `Kind::Glyph` records.
 #[inline]
-pub fn has_compact_glyph_candidate(instances: &[Instance]) -> bool {
+fn has_compact_candidate(instances: &[Instance], lcd_only: bool) -> bool {
     if instances.len() < MIN_COMPACT_GLYPH_RUN {
         return false;
     }
-    let mut depth = 0u32;
+    let mut inline_depth = 0usize;
+    let mut non_inline_depth = 0u32;
+    let mut scope_has_cand = [false; plan::MAX_INLINE_LAYER_DEPTH];
     let mut run = 0usize;
     for inst in instances {
         let bits = inst.params[1].to_bits();
-        if bits == KIND_GLYPH_BITS {
-            if depth == 0 {
-                run += 1;
-                if run >= MIN_COMPACT_GLYPH_RUN {
-                    return true;
-                }
-            }
-        } else {
-            run = 0;
-            if bits == KIND_LAYER_BITS {
-                depth = depth.saturating_add(1);
-            } else if bits == KIND_LAYER_END_BITS {
-                depth = depth.saturating_sub(1);
-            }
-        }
-    }
-    false
-}
-
-/// Fast pre-check: whether `instances` contains any root-level (`layer_depth == 0`) contiguous
-/// run of `>= MIN_COMPACT_GLYPH_RUN` LCD atlas `Kind::Glyph` records (`radii[0] > 0.5`,
-/// `radii[3] == 0.0`).
-#[inline]
-pub fn has_compact_lcd_candidate(instances: &[Instance]) -> bool {
-    if instances.len() < MIN_COMPACT_GLYPH_RUN {
-        return false;
-    }
-    let mut depth = 0u32;
-    let mut run = 0usize;
-    for inst in instances {
-        let bits = inst.params[1].to_bits();
-        if bits == KIND_GLYPH_BITS
-            && depth == 0
-            && inst.radii[3] == 0.0
-            && inst.radii[0] > crate::shader_consts::FLAG_ON_THRESHOLD
-            && inst.params[0] == 0.0
-            && inst.uv[2] == 0.0
-            && inst.uv[3] == 0.0
-            && inst.params[3] >= 0.0
-        {
+        let matches = bits == KIND_GLYPH_BITS
+            && non_inline_depth == 0
+            && (!lcd_only
+                || (inst.radii[3] == 0.0
+                    && inst.radii[0] > crate::shader_consts::FLAG_ON_THRESHOLD
+                    && inst.params[0] == 0.0
+                    && inst.uv[2] == 0.0
+                    && inst.uv[3] == 0.0
+                    && inst.params[3] >= 0.0));
+        if matches {
             run += 1;
             if run >= MIN_COMPACT_GLYPH_RUN {
-                return true;
+                if inline_depth == 0 {
+                    return true;
+                }
+                scope_has_cand[inline_depth - 1] = true;
             }
         } else {
             run = 0;
             if bits == KIND_LAYER_BITS {
-                depth = depth.saturating_add(1);
+                if non_inline_depth > 0 {
+                    non_inline_depth = non_inline_depth.saturating_add(1);
+                } else if inline_depth > 0 && !inst.layer_blend_mode().is_normal() {
+                    inline_depth -= 1;
+                    scope_has_cand[inline_depth] = false;
+                    non_inline_depth = 2;
+                } else if inline_depth < plan::MAX_INLINE_LAYER_DEPTH
+                    && plan::layer_is_compact_inline(inst)
+                {
+                    scope_has_cand[inline_depth] = false;
+                    inline_depth += 1;
+                } else {
+                    non_inline_depth = 1;
+                }
             } else if bits == KIND_LAYER_END_BITS {
-                depth = depth.saturating_sub(1);
+                if non_inline_depth > 0 {
+                    non_inline_depth -= 1;
+                } else if inline_depth > 0 {
+                    inline_depth -= 1;
+                    if scope_has_cand[inline_depth] {
+                        if inline_depth == 0 {
+                            return true;
+                        }
+                        scope_has_cand[inline_depth - 1] = true;
+                    }
+                }
             }
         }
     }
-    false
+    scope_has_cand[..inline_depth].iter().any(|&v| v)
+}
+
+/// Fast single-word pre-check: whether `instances` contains any root-level or pure in-place
+/// scissor `Kind::Layer` contiguous run of `>= MIN_COMPACT_GLYPH_RUN` `Kind::Glyph` records.
+#[inline]
+pub fn has_compact_glyph_candidate(instances: &[Instance]) -> bool {
+    has_compact_candidate(instances, false)
+}
+
+/// Fast pre-check: whether `instances` contains any root-level or pure in-place scissor
+/// `Kind::Layer` contiguous run of `>= MIN_COMPACT_GLYPH_RUN` LCD atlas `Kind::Glyph` records
+/// (`radii[0] > 0.5`, `radii[3] == 0.0`).
+#[inline]
+pub fn has_compact_lcd_candidate(instances: &[Instance]) -> bool {
+    has_compact_candidate(instances, true)
 }
 
 /// Whether `inst` can participate in or alter the `24 B` compact glyph plan

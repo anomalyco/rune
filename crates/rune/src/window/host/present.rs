@@ -168,13 +168,7 @@ impl Host {
         if rt.has_pending_input()
             || rt.stale()
             || !rt.retained_scroll_observers_settled()
-            || !rt.surfaces.is_empty()
-            || !rt.paint.element_shaders().is_empty()
-            || !rt.paint.layer_masks().is_empty()
-            || !rt.paint.layer_scroll_fade_blurs().is_empty()
-            || !rt.paint.layer_drop_shadows().is_empty()
-            || !rt.paint.backdrop_filters().is_empty()
-            || !rt.paint.materials().is_empty()
+            || rt.has_continuous_pose_blocker()
             || rt.has_pending_frame_captures()
         {
             return false;

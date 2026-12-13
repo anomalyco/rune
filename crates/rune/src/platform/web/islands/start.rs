@@ -123,6 +123,7 @@ impl IslandManager {
                 adopted_gpu,
             );
             let pending_gpu: Rc<RefCell<Option<Result<gpu::ReadyGpu, String>>>> = Rc::default();
+            let mut shared_gpu_device = false;
             if let Some(adopted) = pending.gpu.take() {
                 *pending_gpu.borrow_mut() = Some(gpu::adopt_canvas_gpu(adopted, &canvas));
             } else if start != super::super::Start::CpuOnly {
@@ -130,6 +131,7 @@ impl IslandManager {
                     && crate::gpu::experimental::filter(pending.compositor_features).is_empty()
                 {
                     *pending_gpu.borrow_mut() = Some(share_webgpu_canvas(shared_gpu, &canvas));
+                    shared_gpu_device = true;
                 } else {
                     let (gpu_slot, gpu_proxy, features, srgb_blend, shared_core, control) = (
                         pending_gpu.clone(),
@@ -198,6 +200,7 @@ impl IslandManager {
                 resize_redraw,
                 start,
                 adopted_gpu,
+                shared_gpu_device,
                 fonts,
                 pending_gpu,
                 pending: Some(pending),
@@ -252,14 +255,23 @@ impl IslandManager {
                     None => continue,
                 }
             };
-            let owns_gpu_device = if let Some(ready) = ready.as_ref() {
+            let (owns_gpu_device, shares_gpu_device) = if let Some(ready) = ready.as_ref() {
                 let is_webgpu = ready.gpu.adapter.get_info().backend == wgpu::Backend::BrowserWebGpu;
-                if !slot.adopted_gpu && is_webgpu && shared_webgpu.is_none() {
+                let shares_device = if slot.adopted_gpu {
+                    false
+                } else if slot.shared_gpu_device {
+                    true
+                } else if is_webgpu && shared_webgpu.is_none() {
                     *shared_webgpu = clone_shared_webgpu(&ready.gpu);
-                }
-                !slot.adopted_gpu && !is_webgpu
+                    true
+                } else {
+                    shared_webgpu
+                        .as_ref()
+                        .is_some_and(|shared| ready.gpu.device == shared.device)
+                };
+                (!slot.adopted_gpu && !shares_device, shares_device)
             } else {
-                false
+                (false, false)
             };
             let mut pending = slot.pending.take().expect("pending island");
             #[cfg(debug_assertions)]
@@ -281,7 +293,7 @@ impl IslandManager {
                 crate::text::register_lazy_font_with(font);
             }
             let on_demand_proxy = proxy.clone();
-            super::super::full_faces::install_on_demand(true, move || {
+            super::super::full_faces::install_on_demand(true, Some(window_key.clone()), move || {
                 on_demand_proxy.send_event(Wake::App).ok();
                 on_demand_proxy.send_event(Wake::Islands).ok();
             });
@@ -335,6 +347,7 @@ impl IslandManager {
                 let h = {
                     let _island = target_ref.enter();
                     let _phase = super::super::panic_hook::enter_phase(crate::PanicPhase::View);
+                    let _startup = observability.scope_stages(None);
                     app.content_height()
                 };
                 app.rt_mut().set_viewport((w, h), scale);
@@ -456,6 +469,14 @@ impl IslandManager {
             });
             let _location_watch = super::super::location::LocationWatch::start(Rc::downgrade(&slot.running), slot.window.clone());
             let doc_focused = web_sys::window().and_then(|w| w.document()).is_none_or(|d| d.has_focus().unwrap_or(true));
+            app.rt_mut().set_gpu_resources_hosted(true);
+            let window_handle = crate::WindowHandle::new(&window_key);
+            let primary_id = slot.independent_shared.then(|| slot.shared.id());
+            let _memory = super::super::memory::Registration::register(
+                primary_id,
+                Some(slot.id),
+                Rc::downgrade(&slot.running),
+            );
             let mut run = Running {
                 draw, app, shared: slot.shared.clone(), proxy: proxy.clone(),
                 resize_redraw: slot.resize_redraw.clone(),
@@ -464,14 +485,16 @@ impl IslandManager {
                 rest: crate::window::Rest::default(),
                 suspended: initial_suspended, frame_touch: web_math::present::WebFrameTouch::Full, raf_wake: web_math::raf_wake::initial_web_raf_state(slot.occluded, !doc_visible), embedded: true, document: false,
                 presented: false, cpu_blocked_on_gpu: false, last_presented: None,
-                window_key, owns_gpu_device, on_ready, frame_reports, observability,
+                window_key, window_handle, owns_gpu_device, shares_gpu_device, gpu_device_lost: false, on_ready, frame_reports, observability,
                 late_fonts, fonts: spec_fonts, band: None, size: physical, cursor,
                 lifecycle,
+                quit_consent: Default::default(),
                 _network,
                 #[cfg(debug_assertions)]
                 _dev_state,
                 _font_watch, _location_watch, panic_target: target_ref, _gpu_panic_cleanup: None, _menus: menus, shortcuts, input,
                 web_images: Default::default(), native_views, clipboard, frame_capture, in_canvas: Default::default(), prewarm_shaders,
+                _memory,
             };
             run.sync_gpu_panic_state();
             run.note_redraw_requested();

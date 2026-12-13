@@ -125,6 +125,7 @@ impl<S: 'static> BoxedApp<S> {
         let on_close = app.on_close;
         let on_quit = app.on_quit;
         let on_edr_headroom = app.on_edr_headroom;
+        let window_key = app.primary_window_key().to_owned();
         let inspect_socket = app.inspect_socket.take();
         #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
         let inspect_deny_input = app.window_options.is_inspect_input_denied();
@@ -152,7 +153,7 @@ impl<S: 'static> BoxedApp<S> {
             on_close,
             on_quit,
             on_edr_headroom,
-            handle: { let h = WindowHandle::new("main"); h.seed_system_chrome(system_chrome); h },
+            handle: { let h = WindowHandle::new(&window_key); h.seed_system_chrome(system_chrome); h },
             handle_events: Arc::new(std::sync::Mutex::new(Vec::new())),
             system_chrome,
             pending_system_chrome: None,
@@ -629,6 +630,7 @@ impl<S: 'static> IosApp for BoxedApp<S> {
 
     fn touch_handle_release(&mut self) { if let Some(h) = self.host.as_mut() { h.runtime_mut().core_mut().touch_handle_release(); } }
     fn take_text_menu(&mut self) -> Option<PopupShow> { self.host.as_mut()?.runtime_mut().core_mut().take_text_menu() }
+    fn has_open_text_menu(&self) -> bool { self.host.as_ref().is_some_and(|h| h.runtime().core().front_is_text_menu()) }
     fn open_selection_text_menu(&mut self) -> bool { self.host.as_mut().is_some_and(|h| { let (c, mut a) = h.runtime_mut().split_mut(); c.open_selection_text_menu(&mut a) }) }
     fn resolve_text_menu(&mut self, picked: Option<&str>) { if let Some(h) = self.host.as_mut() { let _ = h.runtime_mut().resolve_popup(picked).ok(); h.flush_clipboard(); } }
     fn sample_text_session(&mut self) -> Option<SessionSnapshot> { Some(text_session::sample_runtime(self.host.as_mut()?.runtime_mut().core_mut())) }
@@ -743,6 +745,7 @@ impl<S: 'static> IosApp for BoxedApp<S> {
     }
 
     fn take_share(&mut self, waker: Waker) -> Option<crate::share::Shown> { self.host.as_mut()?.runtime_mut().core_mut().take_share(waker) }
+    fn take_look_up(&mut self) -> Option<crate::LookUpRequest> { self.host.as_mut()?.runtime_mut().core_mut().host.take_look_up_requests().pop() }
     fn cancel_shares(&mut self) { if let Some(h) = &mut self.host { let (rt, mut app) = h.runtime_mut().split_mut(); rt.cancel_shares(&mut app); } }
     fn take_inspect_socket(&mut self) -> Option<String> { self.inspect_socket.take() }
     fn receive_frame_captures(&mut self) -> bool { self.host.as_mut().is_some_and(LayerHost::receive_frame_captures) }

@@ -12,15 +12,21 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt::{self, Write as _};
 
+mod anchors;
+pub mod codec;
 mod commits;
+mod contracts;
 mod evidence;
 pub(super) mod excursion;
+mod exits;
+mod folds;
 mod handovers;
 mod jitter;
 mod kicks;
 mod lifecycle;
 pub(super) mod loops;
 pub(super) mod overlap;
+mod ownership;
 pub mod paint;
 mod painted;
 pub mod raster;
@@ -28,15 +34,25 @@ mod recording;
 mod regions;
 mod rules;
 mod scroll;
+mod seams;
 pub(super) mod series;
+mod viewport;
+pub mod witness;
 
+pub use codec::{RECORDING_VERSION, check_json};
 pub use evidence::dump;
-#[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
+#[cfg(feature = "png")]
 pub use evidence::sheet;
 pub use handovers::Handover;
-pub use recording::{Recording, Snap, Track};
+pub(crate) use recording::NodeMotionProbe;
+pub use recording::{FrameMeta, LumaFrame, PoseSample, Recording, Snap, Track, semantic_id_of};
 pub use rules::{RULES, Rule, rule};
 pub use scroll::ScrollSample;
+pub use witness::{
+    ActionContract, AlphaWitness, AnchorExemption, AnchorWitness, EdgePortSpec, ExclusiveInkSpec,
+    ExpectedEffect, FoldWitness, RasterSeamSpec, RevealGateSpec, RevealPredicate, ViewportWitness,
+    WitnessSet,
+};
 use paint::Paint;
 
 /// Isolate controls draw no words: appending inside an isolate still grows the same text.
@@ -72,6 +88,42 @@ pub(super) const BUTTON: u8 = 64;
 /// It or something inside it paints (a fill, words, or a leaf such as an icon) at an opacity
 /// that shows. Without it an opacity change draws nothing.
 pub(super) const INK: u8 = 128;
+
+#[inline]
+pub(crate) fn safe_hz(hz: f64) -> f64 {
+    if hz.is_finite() && hz > 0.0 {
+        hz.clamp(1.0, 10_000.0)
+    } else {
+        60.0
+    }
+}
+
+#[derive(Default)]
+pub(super) struct FindingSpan {
+    start: Option<(usize, String, String)>,
+    last: usize,
+}
+
+impl FindingSpan {
+    pub(super) fn note(&mut self, frame: usize, make: impl FnOnce() -> (String, String)) {
+        if self.start.is_none() {
+            let (element, detail) = make();
+            self.start = Some((frame, element, detail));
+        }
+        self.last = frame;
+    }
+
+    pub(super) fn flush(&mut self, kind: &'static str, out: &mut Vec<Finding>) {
+        if let Some((fk, element, base)) = self.start.take() {
+            let detail = if self.last > fk {
+                format!("{base} (frames {fk}–{})", self.last)
+            } else {
+                base
+            };
+            out.push(Finding { kind, element, frame: fk, detail });
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct Finding {
@@ -243,7 +295,7 @@ pub fn check(rec: &Recording) -> Vec<Finding> {
                 || (s.rect[2] - first.rect[2]).abs() > 0.5 || (s.rect[3] - first.rect[3]).abs() > 0.5
                 || (s.vis[2] - first.vis[2]).abs() > 0.5 || (s.vis[3] - first.vis[3]).abs() > 0.5)
                 // A row mounting under a point tall that grows open, however gently it starts.
-                || first.rect[3] < 1.0 && (k + 1..=k + (0.25 * rec.hz) as usize).filter_map(|j| t.at(j)).any(|s| s.rect[3] >= 1.0);
+                || first.rect[3] < 1.0 && (k + 1..=k.saturating_add((0.25 * safe_hz(rec.hz)) as usize).min(rec.frames)).filter_map(|j| t.at(j)).any(|s| s.rect[3] >= 1.0);
             if grows || transitioning(i, k, k + 2) {
                 continue;
             }
@@ -301,6 +353,9 @@ pub fn check(rec: &Recording) -> Vec<Finding> {
             entering && b.op >= rule("faint") && b.flags & INK != 0 && b.flags & (GROWING | EXITING) == 0
         }).count()
     };
+    // Witnessed anchor checks run before generic geometry heuristics and survive loads/intents/dedup.
+    let mut witnessed: Vec<Finding> = Vec::new();
+    anchors::check(rec, &mut witnessed);
     let mut geo: Vec<(usize, Finding)> = painted::painted(rec, &loops);
     for (i, t) in tr.iter().enumerate() {
         if loops.contains(&i) || t.frames.len() < 3 { continue; }
@@ -445,7 +500,7 @@ pub fn check(rec: &Recording) -> Vec<Finding> {
         while j < fs.len() {
             let s = fs[j].1;
             if fs[j].0 <= rec.start || s.op < 0.6 || s.flags & EXITING != 0 || s.flags & INK == 0 || !seen(&s, size) { j += 1; continue; }
-            let horizon = fs[j].0 + (0.3 * rec.hz) as usize;
+            let horizon = fs[j].0.saturating_add((0.3 * safe_hz(rec.hz)) as usize);
             let mut low = s.op;
             let mut low_at = j;
             let mut back = None;
@@ -521,6 +576,13 @@ pub fn check(rec: &Recording) -> Vec<Finding> {
     out.retain(|f| !(["pop-in", "pop-out", "jump", "step-snap", "offset-jump", "appear-then-jump", "fade-snap"].contains(&f.kind)
         && rec.loads.iter().any(|&l| f.frame >= l && f.frame <= l + 2)));
     painted::intended(rec, &mut out);
+    folds::check(rec, &loops, &mut witnessed);
+    viewport::check(rec, &mut witnessed);
+    exits::check(rec, &mut witnessed);
+    ownership::check(rec, &mut witnessed);
+    seams::check(rec, &mut witnessed);
+    contracts::check(rec, &mut witnessed);
+    out.extend(witnessed);
     let pixels = regions::regions(rec, &loops, &out);
     out.extend(pixels);
     for (frame, element, detail, more) in &rec.invariants {
@@ -539,6 +601,8 @@ fn last_seg(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
 
+#[cfg(test)]
+mod detectors_tests;
 #[cfg(test)]
 #[path = "check_tests.rs"]
 mod tests;

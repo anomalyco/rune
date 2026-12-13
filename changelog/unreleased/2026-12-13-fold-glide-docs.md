@@ -1,0 +1,1 @@
+- Document `El::fold_glide` and `FoldGlide::spring` pinned-end duration flooring (`GROWTH.duration * sqrt(span / WHOLE_REACH)`) and settling thresholds (`1/16 pt` `SETTLE` for fully visible folds; `0.5 pt` base scaled by lift for partially visible pinned glides) (#6767).

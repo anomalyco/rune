@@ -38,6 +38,7 @@ pub struct Reorder {
     gap: f32,
     landing: ReorderLanding,
     cancel_x: Option<f32>,
+    drag_threshold: Option<f32>,
 }
 
 /// A row held by a press: still a press inside the slop, then a drag that carries it from its
@@ -88,6 +89,26 @@ impl Reorder {
     pub fn cancel_outside_x(mut self, max_dx: f32) -> Self {
         self.cancel_x = Some(max_dx.max(0.0));
         self
+    }
+    /// Pointer travel in points before a press on a row becomes a drag (default `4.0`). Negative
+    /// and non-finite values clamp to `0.0`.
+    ///
+    /// ```
+    /// # extern crate rune_kit_core as rune_kit;
+    /// use rune_kit::shell::Reorder;
+    ///
+    /// let reorder = Reorder::new().drag_threshold(6.0);
+    /// assert_eq!(reorder.dragging(), None);
+    /// ```
+    pub fn drag_threshold(mut self, points: f32) -> Self {
+        self.drag_threshold = Some(if points.is_finite() && points > 0.0 { points } else { 0.0 });
+        self
+    }
+    fn slop(&self) -> f32 {
+        self.drag_threshold.unwrap_or(SLOP)
+    }
+    pub(super) fn click_slop(&self) -> Option<f32> {
+        self.drag_threshold
     }
     /// The row being dragged, by its index before the drag.
     pub fn dragging(&self) -> Option<usize> {
@@ -166,9 +187,10 @@ impl Reorder {
         if !dy.is_finite() {
             return;
         }
+        let slop = self.slop();
         let (from, pitch) = match self.grip.get() {
             Some(&Lift::Dragging { from, pitch, .. }) => (from, pitch),
-            _ if dy.abs() < SLOP => return,
+            _ if dy.abs() <= slop => return,
             Some(&Lift::Pressed { index }) => (index, (h + self.gap).max(1.0)),
             None => (index, (h + self.gap).max(1.0)),
         };

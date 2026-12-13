@@ -278,7 +278,7 @@ impl WindowHandle {
     ///
     /// Returns `None` before a snapshot is published (per-frame publishing is opt-in via
     /// [`crate::render::set_residency_tracking`]; `trim_unused` / `give_back` also publish),
-    /// after GPU release/close, and on `wasm32` web targets.
+    /// or after GPU release/loss/close.
     pub fn residency(&self) -> Option<WindowResidency> {
         crate::sync::lock_unpoisoned(&self.native.residency.slot).residency
     }
@@ -322,20 +322,18 @@ impl WindowHandle {
     ///
     /// Populated on demand via [`crate::Tx::read_gpu_resources`], on rest/trim, and on every drawn
     /// frame when [`crate::render::set_residency_tracking`] is enabled. Returns `None` before any
-    /// snapshot is published, after GPU release/close, and on `wasm32` web targets.
+    /// snapshot is published, or after GPU release/loss/close.
     pub fn gpu_resource_usage(&self) -> Option<GpuResourceUsage> {
         crate::sync::lock_unpoisoned(&self.native.residency.slot).usage
     }
 
     /// Usage-only update: the residency publication and its breakdown stay as they are.
-    #[cfg(any(test, not(target_arch = "wasm32")))]
     pub(crate) fn set_gpu_resource_usage(&self, usage: Option<GpuResourceUsage>) {
         crate::sync::lock_unpoisoned(&self.native.residency.slot).usage = usage;
     }
 
     /// Replaces the residency publication, its breakdown, and GPU usage together under one lock.
     /// `None` clears them (GPU release, loss, or close). A kept breakdown box is reused.
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn sync_gpu_snapshots(
         &self,
         sample: Option<ResidencySample>,
@@ -352,7 +350,6 @@ impl WindowHandle {
 
     /// Publishes the runtime's reading (GPU owners plus fresh CPU counters) with `layer_pools`
     /// from the walk that produced its GPU owners.
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn sync_runtime_residency(
         &self,
         rt: &crate::runtime::RuntimeCore,

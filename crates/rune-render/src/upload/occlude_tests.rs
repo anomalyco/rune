@@ -1,0 +1,288 @@
+//! Pure CPU unit tests for inline-layer empty-occlusion preservation and bounded
+//! `Occlusion::rebuild_from` parity against full `Occlusion::rebuild`.
+
+#![forbid(unsafe_code)]
+
+use bytemuck::Zeroable;
+
+use crate::{
+    Blend, BlendMode, Instance, KIND_BACKDROP_BLUR, KIND_EFFECT, KIND_GLYPH, KIND_RECT,
+    LAYER_MASK_PARAM, LayerSpec, NO_CLIP,
+};
+
+use super::{Occlusion, tail_breaks_empty_occlusion};
+
+fn rect(x: f32, y: f32, w: f32, h: f32, alpha: f32) -> Instance {
+    Instance {
+        rect: [x, y, w, h],
+        fill: [0.2, 0.4, 0.6, alpha],
+        params: [0.0, KIND_RECT, 0.0, 0.0],
+        clip: NO_CLIP,
+        ..Zeroable::zeroed()
+    }
+}
+
+fn glyph(x: f32, y: f32) -> Instance {
+    Instance {
+        rect: [x, y, 8.0, 12.0],
+        fill: [1.0, 1.0, 1.0, 1.0],
+        params: [0.0, KIND_GLYPH, 0.0, 0.0],
+        clip: NO_CLIP,
+        ..Zeroable::zeroed()
+    }
+}
+
+fn inline_layer(bounds: [f32; 4], clip: [f32; 4]) -> Instance {
+    Instance::begin_layer(bounds, clip, LayerSpec::default())
+}
+
+fn assert_occ_matches_full(occ: &Occlusion, instances: &[Instance], fences: &[u32], ctx: &str) {
+    let mut full = Occlusion::default();
+    full.rebuild_with_fences(instances, fences);
+    assert_eq!(occ.culled_count(), full.culled_count(), "{ctx}: culled_count mismatch");
+    assert_eq!(occ.is_empty(), full.is_empty(), "{ctx}: is_empty mismatch");
+    for i in 0..instances.len() {
+        assert_eq!(
+            occ.occluded_by(i),
+            full.occluded_by(i),
+            "{ctx}: occluded_by({i}) mismatch"
+        );
+    }
+}
+
+#[test]
+fn tail_breaks_empty_occlusion_allows_pure_inline_layers_and_rejects_effects_and_occluders() {
+    let pure = inline_layer([0.0, 0.0, 400.0, 300.0], [0.0, 0.0, 400.0, 300.0]);
+    assert!(!tail_breaks_empty_occlusion(&pure));
+    assert!(!tail_breaks_empty_occlusion(&Instance::end_layer()));
+
+    // Non-inline / disabling layer variants must break empty occlusion.
+    let translucent = Instance::begin_layer(
+        [0.0, 0.0, 400.0, 300.0],
+        NO_CLIP,
+        LayerSpec { opacity: 0.75, ..LayerSpec::default() },
+    );
+    let additive = Instance::begin_layer(
+        [0.0, 0.0, 400.0, 300.0],
+        NO_CLIP,
+        LayerSpec { blend: Blend::PlusLighter, ..LayerSpec::default() },
+    );
+    let blurred = Instance::begin_layer(
+        [0.0, 0.0, 400.0, 300.0],
+        NO_CLIP,
+        LayerSpec { blur: 4.0, ..LayerSpec::default() },
+    );
+    let blended = pure.with_blend_mode(BlendMode::Multiply);
+    let isolated = pure.isolated();
+    let turned = pure.turned(0.25, [100.0, 100.0]);
+    let mut masked = pure;
+    masked.params[3] = LAYER_MASK_PARAM;
+
+    for bad in [translucent, additive, blurred, blended, isolated, turned, masked] {
+        assert!(tail_breaks_empty_occlusion(&bad));
+    }
+
+    // Large opaque rect still breaks; small opaque rect does not.
+    assert!(tail_breaks_empty_occlusion(&rect(0.0, 0.0, 128.0, 128.0, 1.0)));
+    assert!(!tail_breaks_empty_occlusion(&rect(0.0, 0.0, 32.0, 32.0, 1.0)));
+}
+
+#[test]
+fn bounded_rebuild_stops_at_scrollport_layer_fence_and_preserves_prefix_occlusion() {
+    // Prefix [0..60): sidebar with its own occluded glyph (index 10 covered by modal at 20).
+    // Index 60: pure inline scrollport Kind::Layer (the boundary fence).
+    // Tail [61..120): scrolled content inside the scrollport + closing Kind::LayerEnd at 120.
+    let mut frame1 = Vec::new();
+    for i in 0..60 {
+        if i == 10 {
+            frame1.push(glyph(30.0, 30.0));
+        } else if i == 20 {
+            frame1.push(rect(0.0, 0.0, 120.0, 120.0, 1.0));
+        } else {
+            frame1.push(glyph(300.0 + i as f32, 10.0));
+        }
+    }
+    frame1.push(inline_layer([0.0, 140.0, 800.0, 600.0], [0.0, 140.0, 800.0, 740.0])); // 60
+    for i in 0..59 {
+        frame1.push(glyph(20.0 + (i as f32) * 8.0, 200.0));
+    }
+    frame1.push(Instance::end_layer()); // 120
+
+    let mut occ = Occlusion::default();
+    occ.rebuild_with_fences(&frame1, &[]);
+    assert_eq!(occ.occluded_by(10), Some(20));
+    assert_eq!(occ.culled_count(), 1);
+    let bounded_before = occ.bounded_rebuilds;
+
+    // Frame 2: scroll content [61..120) and introduce an opaque card covering a scrolled glyph.
+    let mut frame2 = frame1.clone();
+    frame2[70] = glyph(200.0, 300.0);
+    frame2[85] = rect(180.0, 280.0, 160.0, 160.0, 1.0);
+    occ.invalidate_from(61);
+    occ.ensure_for_test(&frame2);
+
+    assert_eq!(occ.bounded_rebuilds, bounded_before + 1, "must take bounded rebuild at Layer fence");
+    assert_eq!(occ.last_scanned, frame2.len() - 61, "must scan only [61..len)");
+    assert_occ_matches_full(&occ, &frame2, &[], "scrollport bounded rebuild with card");
+    assert_eq!(occ.occluded_by(10), Some(20));
+    assert_eq!(occ.occluded_by(70), Some(85));
+
+    // Frame 3: scroll card away AND grow length inside scrollport.
+    let mut frame3 = frame2.clone();
+    frame3[85] = glyph(220.0, 300.0);
+    frame3.insert(119, glyph(400.0, 400.0));
+    occ.invalidate_from(61);
+    occ.ensure_for_test(&frame3);
+
+    assert_eq!(occ.bounded_rebuilds, bounded_before + 2);
+    assert_eq!(occ.last_scanned, frame3.len() - 61);
+    assert_occ_matches_full(&occ, &frame3, &[], "scrollport bounded rebuild after card leaves");
+    assert_eq!(occ.occluded_by(10), Some(20));
+    assert_eq!(occ.occluded_by(70), None);
+}
+
+#[test]
+fn bounded_rebuild_handles_unfenced_occluders_early_fence_stop_and_disable_layers_soundly() {
+    // 1. Unfenced prefix with zero prior occluders: new occluder in tail MUST continue past
+    //    `first_changed` to cull earlier prefix glyphs covered by it, then stop at earlier fence.
+    let mut base = Vec::new();
+    for i in 0..40 {
+        base.push(glyph(500.0 + i as f32, 10.0));
+    }
+    base.push(inline_layer([0.0, 0.0, 400.0, 400.0], [0.0, 0.0, 400.0, 400.0])); // 40 (fence)
+    base.push(glyph(50.0, 50.0)); // 41 (inside layer, before first_changed)
+    base.push(glyph(60.0, 50.0)); // 42
+    base.push(glyph(300.0, 300.0)); // 43 (first_changed)
+    base.push(Instance::end_layer()); // 44
+
+    let mut occ = Occlusion::default();
+    occ.rebuild_with_fences(&base, &[]);
+    assert!(occ.is_empty());
+
+    let mut next = base.clone();
+    next[43] = rect(0.0, 0.0, 160.0, 160.0, 1.0); // covers 41 & 42 (< first_changed = 43)!
+    occ.invalidate_from(43);
+    occ.ensure_for_test(&next);
+
+    assert_occ_matches_full(&occ, &next, &[], "unfenced occluder must cull 41 & 42 then stop at 40");
+    assert_eq!(occ.occluded_by(41), Some(43));
+    assert_eq!(occ.occluded_by(42), Some(43));
+    assert!(occ.last_scanned < next.len(), "must stop at Layer fence 40 without scanning 0..40");
+    assert_eq!(occ.bounded_rebuilds, 1);
+
+    // 2. Enclosing disable_inside layer (`PlusLighter`) at index 0 MUST fail closed to full rebuild
+    //    so tentatively occluded slots inside [first_changed..) are cleared back to VISIBLE.
+    let mut disable_scene = vec![
+        Instance::begin_layer(
+            [0.0, 0.0, 400.0, 400.0],
+            NO_CLIP,
+            LayerSpec { blend: Blend::PlusLighter, ..LayerSpec::default() },
+        ),
+        inline_layer([0.0, 0.0, 400.0, 400.0], [0.0, 0.0, 400.0, 400.0]), // 1 (inner fence)
+        glyph(40.0, 40.0),                                                // 2
+        glyph(200.0, 200.0),                                              // 3
+        Instance::end_layer(),                                            // 4
+        Instance::end_layer(),                                            // 5
+    ];
+    let mut occ2 = Occlusion::default();
+    occ2.rebuild_with_fences(&disable_scene, &[]);
+    assert!(occ2.is_empty());
+
+    disable_scene[3] = rect(0.0, 0.0, 200.0, 200.0, 1.0); // would occlude 2 without outer PlusLighter!
+    occ2.invalidate_from(2);
+    occ2.ensure_for_test(&disable_scene);
+    assert_eq!(occ2.bounded_rebuilds, 0, "disable_inside layer must force full rebuild");
+    assert_occ_matches_full(&occ2, &disable_scene, &[], "PlusLighter ancestor clears inner occlusion");
+    assert!(occ2.is_empty());
+
+    // 3. Unfenced non-empty prefix where an occluder in `[first_changed..)` previously occluded
+    //    slot 0 MUST fail closed to full rebuild when that occluder disappears.
+    let mut unfenced = vec![
+        glyph(40.0, 40.0),                     // 0
+        glyph(300.0, 300.0),                   // 1
+        rect(0.0, 0.0, 160.0, 160.0, 1.0),     // 2 (occludes 0)
+    ];
+    let mut occ3 = Occlusion::default();
+    occ3.rebuild_with_fences(&unfenced, &[]);
+    assert_eq!(occ3.occluded_by(0), Some(2));
+    unfenced[2] = glyph(320.0, 300.0);
+    occ3.invalidate_from(2);
+    occ3.ensure_for_test(&unfenced);
+    assert_eq!(occ3.bounded_rebuilds, 0);
+    assert_occ_matches_full(&occ3, &unfenced, &[], "removed unfenced tail occluder uncovers slot 0");
+    assert_eq!(occ3.occluded_by(0), None);
+}
+
+#[test]
+fn bounded_rebuild_respects_effect_backdrop_blur_and_native_surface_fences() {
+    let mut scene = Vec::new();
+    for i in 0..30 {
+        scene.push(glyph(20.0 + i as f32, 20.0));
+    }
+    scene.push(Instance {
+        rect: [0.0, 0.0, 160.0, 160.0],
+        params: [1.0, KIND_EFFECT, 0.0, 0.0],
+        clip: NO_CLIP,
+        ..Zeroable::zeroed()
+    }); // 30: Effect fence
+    scene.push(glyph(40.0, 40.0)); // 31
+    scene.push(Instance {
+        rect: [0.0, 0.0, 160.0, 160.0],
+        params: [8.0, KIND_BACKDROP_BLUR, 0.0, 0.0],
+        clip: NO_CLIP,
+        ..Zeroable::zeroed()
+    }); // 32: BackdropBlur overlapping 31
+    scene.push(rect(0.0, 0.0, 160.0, 160.0, 1.0)); // 33: opaque occluder blocked by blur 32
+
+    let mut occ = Occlusion::default();
+    occ.rebuild_with_fences(&scene, &[15]);
+    assert_occ_matches_full(&occ, &scene, &[15], "initial effect + blur + surface fence");
+
+    // Mutate after Effect fence at 30: bounded rebuild stops at 31!
+    let mut next = scene.clone();
+    next[32] = glyph(400.0, 400.0); // remove blur -> 33 now occludes 31, not 0..30!
+    occ.invalidate_from(31);
+    occ.ensure_for_test(&next);
+    assert_eq!(occ.bounded_rebuilds, 1);
+    assert_eq!(occ.last_scanned, next.len() - 31);
+    assert_occ_matches_full(&occ, &next, &[15], "effect fence bounded rebuild");
+    assert_eq!(occ.occluded_by(31), Some(33));
+
+    // Mutate right after surface fence 15: bounded rebuild stops at 15!
+    let mut next2 = next.clone();
+    next2[16] = rect(0.0, 0.0, 160.0, 160.0, 1.0); // occludes 15, blocked from 0..15 by fence 15
+    occ.invalidate_from(15);
+    occ.ensure_for_test(&next2);
+    assert_eq!(occ.bounded_rebuilds, 2);
+    assert_eq!(occ.last_scanned, next2.len() - 15);
+    assert_occ_matches_full(&occ, &next2, &[15], "surface fence bounded rebuild");
+    assert_eq!(occ.occluded_by(14), None);
+    assert_eq!(occ.occluded_by(15), Some(16));
+}
+
+#[test]
+fn single_instance_disabling_layer_records_flag_and_forces_full_rebuild_on_append() {
+    // Frame 1: single unclosed PlusLighter layer (len == 1 hits early return in `rebuild`).
+    let frame1 = vec![Instance::begin_layer(
+        [0.0, 0.0, 400.0, 400.0],
+        NO_CLIP,
+        LayerSpec { blend: Blend::PlusLighter, ..LayerSpec::default() },
+    )];
+    let mut occ = Occlusion::default();
+    occ.rebuild_with_fences(&frame1, &[]);
+    assert!(occ.is_empty());
+
+    // Frame 2: append glyph + covering opaque rect + LayerEnd. Because frame1[0] is a
+    // disabling PlusLighter layer, `rebuild_from(1)` MUST fail closed to full rebuild so
+    // the outer PlusLighter clears the glyph's tentative occlusion back to VISIBLE.
+    let mut frame2 = frame1;
+    frame2.push(glyph(40.0, 40.0));
+    frame2.push(rect(0.0, 0.0, 200.0, 200.0, 1.0));
+    frame2.push(Instance::end_layer());
+
+    occ.invalidate_from(1);
+    occ.ensure_for_test(&frame2);
+    assert_eq!(occ.bounded_rebuilds, 0, "1-instance disabling layer must force full rebuild");
+    assert!(occ.is_empty(), "PlusLighter layer must clear appended glyph occlusion");
+    assert_occ_matches_full(&occ, &frame2, &[], "1-instance PlusLighter followed by append");
+}

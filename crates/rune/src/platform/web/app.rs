@@ -32,6 +32,7 @@ pub(super) type StartFn = Box<dyn FnOnce(Vec<Vec<u8>>, (f32, f32), Env, Waker, W
 pub(super) struct PendingApp {
     pub(super) title: &'static str,
     pub(super) size: (f32, f32),
+    pub(super) window_key: String,
     pub(super) canvas_id: Option<String>,
     pub(super) embedded: bool,
     pub(super) document: bool,
@@ -124,7 +125,9 @@ pub(super) trait WebApp {
     fn sync_shared_state(&mut self) -> bool { false }
     fn install_state_notify(&mut self, _notify: Box<dyn Fn(u64)>) {}
     fn take_queued_web_islands(&mut self) -> Vec<super::islands::PendingIsland> { Vec::new() }
-    fn run_on_quit(&mut self);
+    fn has_quit_request(&self) -> bool { false }
+    fn run_on_quit_request(&mut self, _reason: crate::QuitReason) -> Option<crate::QuitResponse> { None }
+    fn run_on_quit_with_reason(&mut self, reason: crate::QuitReason);
     fn run_on_rest(&mut self) -> bool { false }
     fn run_on_active_trim(&mut self) -> bool { false }
     #[cfg(debug_assertions)]
@@ -195,6 +198,13 @@ impl dyn WebApp + '_ {
 
     pub(super) fn set_window_focus(&mut self, focused: bool) {
         self.driver(|rt, app| { let _ = rt.window_focus(app, focused); });
+    }
+
+    pub(super) fn deliver_gpu_resource_reads(
+        &mut self,
+        usage: Option<crate::render::GpuResourceUsage>,
+    ) -> bool {
+        self.driver(|rt, app| rt.deliver_gpu_resource_reads(app, usage))
     }
 
     pub(super) fn set_network_status(&mut self, status: crate::NetworkStatus) -> bool {
@@ -359,6 +369,7 @@ pub(super) struct TypedWebApp<S: 'static> {
     shared: Arc<Shared<S>>,
     compositor: Option<Box<dyn Compositor<S>>>,
     on_frame_drawn: Option<crate::frame::encoded::OnFrameDrawn<S>>,
+    on_quit_request: Option<crate::app::QuitRequestHook<S>>,
     on_quit: Option<fn(&mut S, &mut crate::Tx)>,
     on_rest: Option<fn(&mut S, &mut crate::Tx) -> bool>,
     on_active_trim: Option<fn(&mut S, &mut crate::Tx) -> bool>,
@@ -383,6 +394,7 @@ impl<S: 'static> TypedWebApp<S> {
         let srgb_blend = app.runtime.srgb_blend;
         let cpu_first = app.cpu_first;
         let test_id_attribute = app.runtime.test_id_attribute.clone();
+        let on_quit_request = app.on_quit_request;
         let on_quit = app.on_quit;
         let on_rest = app.on_rest;
         let on_active_trim = app.on_active_trim;
@@ -428,6 +440,7 @@ impl<S: 'static> TypedWebApp<S> {
                     #[cfg(debug_assertions)]
                     dev_state,
                 )
+                .with_on_quit_request(on_quit_request)
                 .with_on_quit(on_quit)
                 .with_on_rest(on_rest)
                 .with_on_active_trim(on_active_trim)
@@ -444,6 +457,7 @@ impl<S: 'static> TypedWebApp<S> {
                     shared,
                     compositor,
                     on_frame_drawn,
+                    on_quit_request,
                     on_quit,
                     on_rest,
                     on_active_trim,
@@ -495,6 +509,7 @@ impl<S: 'static> TypedWebApp<S> {
         let embedded = app.web_inline() && !document;
         let title = app.spec.title;
         let size = app.spec.size;
+        let window_key = app.primary_window_key().to_owned();
         let canvas_id = app.canvas_id.take();
         let fit_height = app.fit_content_height;
         let transparent = app.window_options.transparent;
@@ -526,7 +541,7 @@ impl<S: 'static> TypedWebApp<S> {
         let restore_key = dev_state_key.clone();
         let start = Self::build_start(
             app,
-            Some("main".into()),
+            Some(window_key.clone()),
             automation,
             keep_awake,
             #[cfg(debug_assertions)]
@@ -535,6 +550,7 @@ impl<S: 'static> TypedWebApp<S> {
         Ok(PendingApp {
             title,
             size,
+            window_key,
             canvas_id,
             embedded,
             document,
@@ -643,9 +659,20 @@ impl<S: 'static> WebApp for TypedWebApp<S> {
         Vec::new()
     }
 
-    fn run_on_quit(&mut self) {
+    fn has_quit_request(&self) -> bool { self.on_quit_request.is_some() }
+
+    fn run_on_quit_request(&mut self, reason: crate::QuitReason) -> Option<crate::QuitResponse> {
+        let hook = self.on_quit_request?;
+        let mut resp = crate::QuitResponse::Quit;
+        crate::quit::with_scoped_quit(crate::quit::ScopedQuit::Request(reason), || {
+            self.rt.update(|s, tx| { resp = hook.call(s, reason, tx); });
+        });
+        Some(resp)
+    }
+
+    fn run_on_quit_with_reason(&mut self, reason: crate::QuitReason) {
         let Some(f) = self.on_quit else { return };
-        crate::quit::with_scoped_quit(crate::quit::ScopedQuit::Quitting(crate::QuitReason::User), || {
+        crate::quit::with_scoped_quit(crate::quit::ScopedQuit::Quitting(reason), || {
             self.rt.update(f);
         });
     }
@@ -698,7 +725,9 @@ impl<S: 'static> WebApp for SharedWebApp<S> {
     fn paste_event(&mut self, clipboard: &crate::clipboard::Client, content: crate::ClipboardContent, image: Option<&JsValue>) {
         clipboard.paste_event_core(self.rt.rt_mut(), content, image.map(pasted_image_fn));
     }
-    fn run_on_quit(&mut self) { self.rt.run_on_quit(); }
+    fn has_quit_request(&self) -> bool { self.rt.has_quit_request() }
+    fn run_on_quit_request(&mut self, reason: crate::QuitReason) -> Option<crate::QuitResponse> { self.rt.run_on_quit_request(reason) }
+    fn run_on_quit_with_reason(&mut self, reason: crate::QuitReason) { self.rt.run_on_quit_with_reason(reason); }
     fn run_on_rest(&mut self) -> bool { self.rt.run_on_rest() }
     fn run_on_active_trim(&mut self) -> bool { self.rt.run_on_active_trim() }
     fn state_group(&self) -> Option<u64> { Some(self.rt.state_group()) }

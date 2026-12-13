@@ -248,7 +248,7 @@ fn on_edit_opt_drops_events_after_row_removal_without_mutating_sibling() {
     let r1 = rect_of(&rt, "row-1");
     let pop_path = path_of(&rt, "pop");
     // Same-turn handler pops row 1 before non-routed pointer click and subsequent edit actions.
-    rt.frame.queue.push(Action::Press(pop_path, PointerButton::Primary, false, None));
+    rt.frame.queue.push(Action::Press(pop_path, PointerButton::Primary, false, None, 0));
     rt.pointer_down(r1[0] + 8.0, r1[1] + r1[3] * 0.5);
     rt.pointer_up(r1[0] + 8.0, r1[1] + r1[3] * 0.5);
     rt.key(k(Key::Text("z".into())));

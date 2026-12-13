@@ -25,18 +25,34 @@ impl RuntimeCore {
     /// mounts many distinct keys (a long virtual list scrolled end to end) doesn't keep them all.
     /// A path whose id still holds scroll, growth or reveal state keeps it, so it comes back
     /// with that state as before.
+    ///
+    /// Called directly on `rest()` / `trim_unused()` / `trim_after_view_close()` where parked
+    /// subtrees are flushed or trimmed, so parked `NodeId`s are dropped here and any surviving
+    /// parked entries re-register their `path_ids` cleanly on splice.
     pub(in crate::runtime) fn prune_path_ids(&mut self) {
-        if self.tree.path_ids.len() <= self.tree.node_index.len() {
+        self.prune_path_ids_inner(false);
+    }
+
+    fn prune_path_ids_inner(&mut self, keep_parked: bool) {
+        let parked_count = if keep_parked {
+            self.commit.memo.parked.parked_id_count()
+        } else {
+            self.commit.memo.parked.mark_path_ids_pruned();
+            0
+        };
+        if self.tree.path_ids.len() <= self.tree.node_index.len().saturating_add(parked_count) {
             return;
         }
         let Self {
             tree,
             scroll,
             motion,
+            commit,
             ..
         } = self;
         tree.path_ids.retain(|_, id| {
             tree.node_index.contains_key(id)
+                || (keep_parked && commit.memo.parked.contains_node_id(*id))
                 || scroll.scrolls.contains_key(id)
                 || motion.stacks.contains_key(id)
                 || motion.grows.contains_key(id)
@@ -331,7 +347,7 @@ impl RuntimeCore {
             });
         }
         if prune_paths {
-            self.prune_path_ids();
+            self.prune_path_ids_inner(true);
         }
         any_loop
     }

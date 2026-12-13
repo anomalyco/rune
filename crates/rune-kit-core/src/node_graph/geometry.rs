@@ -1,6 +1,6 @@
 //! Pure geometry, port anchor calculation, Bézier/step routing, and distance hit-testing.
 
-use rune::Path;
+use rune::{Color, LineCap, Path, Shape};
 
 use super::types::{
     EdgeStyle, GraphNode, GraphNodeId, GraphPortId, PortEndpoint, PortSide, PortSpec,
@@ -11,10 +11,27 @@ const HIT_TEST_SAMPLES: usize = 24;
 
 /// Snaps `point` to a square grid of `spacing` world points when `spacing` is finite and positive.
 pub fn snap_point(point: [f32; 2], spacing: Option<f32>) -> [f32; 2] {
-    let Some(step) = spacing.filter(|s| s.is_finite() && *s > 0.0) else {
+    snap_point_xy(point, spacing.map(|s| [s, s]))
+}
+
+/// Snaps `point` independently along X and Y using `spacing` (`[step_x, step_y]`) in world points.
+/// Each axis snaps when its step is finite and positive; non-positive or non-finite steps leave
+/// that axis unsnapped.
+pub fn snap_point_xy(point: [f32; 2], spacing: Option<[f32; 2]>) -> [f32; 2] {
+    let Some([sx, sy]) = spacing else {
         return [point[0] + 0.0, point[1] + 0.0];
     };
-    [(point[0] / step).round() * step + 0.0, (point[1] / step).round() * step + 0.0]
+    let x = if sx.is_finite() && sx > 0.0 {
+        (point[0] / sx).round() * sx + 0.0
+    } else {
+        point[0] + 0.0
+    };
+    let y = if sy.is_finite() && sy > 0.0 {
+        (point[1] / sy).round() * sy + 0.0
+    } else {
+        point[1] + 0.0
+    };
+    [x, y]
 }
 
 /// Normalizes two opposite corners into `[min_x, min_y, width, height]`.
@@ -34,9 +51,27 @@ pub fn rects_intersect(a: [f32; 4], b: [f32; 4]) -> bool {
         && a[1] + a[3] >= b[1]
 }
 
+/// Returns `true` when `point` lies inside axis-aligned rectangle `[x, y, w, h]` (inclusive).
+pub(crate) fn point_in_rect(point: [f32; 2], rect: [f32; 4]) -> bool {
+    point[0] >= rect[0]
+        && point[0] <= rect[0] + rect[2]
+        && point[1] >= rect[1]
+        && point[1] <= rect[1] + rect[3]
+}
+
 /// Computes the local anchor offset `[x, y]` of `port_id` relative to `node`'s top-left corner.
 pub fn port_local_anchor(node: &GraphNode, port_id: &GraphPortId) -> Option<[f32; 2]> {
+    port_local_anchor_for_size(node, node.size, port_id)
+}
+
+/// Like [`port_local_anchor`], using an explicit `size` (such as a group's live refitted size).
+pub(crate) fn port_local_anchor_for_size(
+    node: &GraphNode,
+    size: [f32; 2],
+    port_id: &GraphPortId,
+) -> Option<[f32; 2]> {
     let spec = node.find_port(port_id)?;
+    let [w, h] = size;
     let fraction = if let Some(explicit) = spec.offset {
         explicit.clamp(0.0, 1.0)
     } else {
@@ -56,9 +91,9 @@ pub fn port_local_anchor(node: &GraphNode, port_id: &GraphPortId) -> Option<[f32
             // Keep auto-placed side ports below the header strip on Left/Right for balanced cards.
             let raw = (index_on_side as f32 + 1.0) / (same_side_count as f32 + 1.0);
             match spec.side {
-                PortSide::Left | PortSide::Right if node.size[1] >= 72.0 => {
-                    let top_pad = 36.0 / node.size[1];
-                    let bottom_pad = 10.0 / node.size[1];
+                PortSide::Left | PortSide::Right if h >= 72.0 => {
+                    let top_pad = 36.0 / h;
+                    let bottom_pad = 10.0 / h;
                     let span = (1.0 - top_pad - bottom_pad).max(0.15);
                     (top_pad + raw * span).clamp(0.08, 0.92)
                 }
@@ -66,7 +101,6 @@ pub fn port_local_anchor(node: &GraphNode, port_id: &GraphPortId) -> Option<[f32
             }
         }
     };
-    let [w, h] = node.size;
     let pos = match spec.side {
         PortSide::Left => [0.0, h * fraction],
         PortSide::Right => [w, h * fraction],
@@ -257,6 +291,56 @@ pub fn distance_to_segment(p: [f32; 2], a: [f32; 2], b: [f32; 2]) -> f32 {
     (p[0] - proj_x).hypot(p[1] - proj_y)
 }
 
+/// Extracts flattened `(points, closed)` subpaths from a [`Path`].
+pub(crate) fn extract_path_subpaths(path: &Path) -> Vec<(Vec<[f32; 2]>, bool)> {
+    let shape = Shape::new().stroke_path(path, 1.0, LineCap::Butt, Color::TRANSPARENT);
+    shape
+        .ops
+        .into_iter()
+        .filter_map(|op| match op {
+            rune::shape::Op::Stroke { points, closed, .. } if points.len() >= 2 => {
+                Some((points, closed))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Shortest Euclidean distance from `point` to any finite segment of a flattened [`Path`].
+/// Returns `f32::INFINITY` when `path` has no finite segments.
+pub fn distance_to_path(point: [f32; 2], path: &Path) -> f32 {
+    let mut min_d = f32::INFINITY;
+    for (pts, closed) in extract_path_subpaths(path) {
+        for w in pts.windows(2) {
+            if w[0][0].is_finite()
+                && w[0][1].is_finite()
+                && w[1][0].is_finite()
+                && w[1][1].is_finite()
+            {
+                min_d = min_d.min(distance_to_segment(point, w[0], w[1]));
+            }
+        }
+        if closed && pts.len() >= 2 {
+            let a = pts[pts.len() - 1];
+            let b = pts[0];
+            if a[0].is_finite() && a[1].is_finite() && b[0].is_finite() && b[1].is_finite() {
+                min_d = min_d.min(distance_to_segment(point, a, b));
+            }
+        }
+    }
+    min_d
+}
+
+/// Visual arc-length midpoint of `path`, or the center of its bounding box when zero-length.
+pub fn path_midpoint(path: &Path) -> Option<[f32; 2]> {
+    let len = path.length();
+    if len.is_finite() && len > 0.0 {
+        path.sample_at(len * 0.5).map(|s| s.point)
+    } else {
+        path.bounds().map(|b| [b[0] + b[2] * 0.5, b[1] + b[3] * 0.5])
+    }
+}
+
 /// Approximate shortest distance from world point `point` to a routed edge curve.
 pub fn distance_to_edge(
     point: [f32; 2],
@@ -401,4 +485,24 @@ pub(crate) fn has_ancestor_in(
         hops += 1;
     }
     false
+}
+
+/// Returns the parent-chain depth of `node_id` (`0` for root nodes), with a cycle guard.
+pub(crate) fn ancestor_depth(nodes: &[GraphNode], node_id: &GraphNodeId) -> usize {
+    let Some(mut current) = nodes.iter().find(|n| &n.id == node_id) else {
+        return 0;
+    };
+    let mut depth = 0usize;
+    let limit = nodes.len();
+    while let Some(parent_id) = &current.parent {
+        if depth >= limit {
+            break;
+        }
+        let Some(parent) = nodes.iter().find(|n| &n.id == parent_id) else {
+            break;
+        };
+        depth += 1;
+        current = parent;
+    }
+    depth
 }

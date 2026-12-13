@@ -15,6 +15,21 @@ use super::super::parser::{BlockMap, Cut, MAX_TABLE_COLUMNS, ParsedDoc, SpanMap}
 use super::super::{Align, Block, Dialect, Inline};
 #[cfg(test)]
 use super::{PARSES, REPARSED_BLOCKS};
+
+#[cfg(test)]
+thread_local! {
+    static TABLE_TAIL_CLONES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(in crate::markdown) fn reset_table_tail_clones() {
+    TABLE_TAIL_CLONES.with(|n| n.set(0));
+}
+
+#[cfg(test)]
+pub(in crate::markdown) fn table_tail_clones() -> usize {
+    TABLE_TAIL_CLONES.with(std::cell::Cell::get)
+}
 use super::{Parsed, bytes, deep_tail, detect_eof_deep_tail, last_newline_after, rc_into_inner, rc_into_vec, ref_def};
 
 /// Conservative cell ceiling matching `pulldown-cmark`'s `MAX_AUTOCOMPLETED_CELLS` (`1 << 18`) so
@@ -536,6 +551,10 @@ pub(super) fn extend_table_tail_owned(
 
     let (mut blocks, blocks_cloned) = rc_into_vec(blocks_rc);
     let (mut maps, maps_cloned) = rc_into_vec(maps_rc);
+    #[cfg(test)]
+    if blocks_cloned || maps_cloned {
+        TABLE_TAIL_CLONES.with(|n| n.set(n.get() + 1));
+    }
     let (old_rows_cap, old_map_rows_cap, dropped_row_bytes, new_rows_cap, new_map_rows_cap, added_row_bytes) = {
         let (Some(Block::Table(t)), Some(BlockMap::Table(tm))) =
             (blocks.get_mut(last_idx), maps.get_mut(last_idx))
@@ -566,7 +585,11 @@ pub(super) fn extend_table_tail_owned(
     };
 
     let shrink_closed_table = !stayed_single_table || matches!(single_table_next, TableTail::None);
-    let (mut meta, _) = rc_into_vec(meta_rc);
+    let (mut meta, _meta_cloned) = rc_into_vec(meta_rc);
+    #[cfg(test)]
+    if _meta_cloned {
+        TABLE_TAIL_CLONES.with(|n| n.set(n.get() + 1));
+    }
     let prev_pb = meta.pop()?;
     let prev_bytes = prev_pb.heap_bytes();
     let updated_table_pb = {

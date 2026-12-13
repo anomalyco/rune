@@ -10,23 +10,26 @@ use std::process::{Command, Stdio};
 use crate::CliError;
 use crate::android::config::{ResolvedAndroidConfig, SigningConfig, resolve_android_config};
 use crate::android::manifest::{
-    DEFAULT_ACTIVITY, DEFAULT_MIN_SDK, load_android_manifest, resolve_activity_name,
-    validate_android_activity_name,
+    DEFAULT_ACTIVITY, DEFAULT_MIN_SDK, ExtractNativeLibsPatch, load_android_manifest,
+    prepare_manifest_for_compressed_libs, resolve_activity_name, validate_android_activity_name,
 };
+use crate::android::dex::{collect_dex_files, run_dex_compiler};
 use crate::android::metadata::query_cargo_metadata;
 use crate::android::plan::{
     ApkOutputPlan, BuildResult, build_aapt2_compile_args, build_aapt2_link_args,
-    build_adb_install_args, build_adb_launch_args, build_cargo_command_spec, build_d8_args,
-    build_javac_args, build_kotlinc_args, collect_source_files, plan_apk_outputs,
+    build_adb_install_args, build_adb_launch_args, build_cargo_command_spec, build_javac_args,
+    build_kotlinc_args, collect_source_files, plan_apk_outputs, resolve_rune_proguard_rules,
     select_apk_for_device, walk_jvm_sources,
 };
 use crate::android::sign::{
     build_apksigner_invocation, diagnose_zipalign_failure, keytool_debug_keystore_args,
     zipalign_args,
 };
-use crate::android::so::verify_so;
+use crate::android::so::{stage_packaged_so, verify_so};
 use crate::android::toolchain::{AndroidToolchain, ToolEnv, discover_toolchain};
-use crate::android::zip::{StoredEntry, merge_apk_zip, write_stored_zip};
+use crate::android::zip::{
+    ApkZipEntry, StoredEntry, ZipCompression, merge_apk_zip_with_compression, write_stored_zip,
+};
 use crate::android::{AndroidAbi, AndroidBuildArgs, AndroidRunArgs, HostOs};
 use crate::args::error_fmt;
 use crate::cargo_program;
@@ -133,12 +136,26 @@ fn execute_build(
         .unwrap_or_else(|| DEFAULT_ACTIVITY.to_string());
     validate_android_activity_name(&activity)?;
 
+    let manifest_patch = if config.compress_native_libs {
+        Some(prepare_manifest_for_compressed_libs(&config.android_manifest)?)
+    } else {
+        None
+    };
+    for rules in &config.proguard_rules {
+        if !rules.is_file() {
+            return Err(error_fmt(format_args!(
+                "ProGuard/R8 rules file not found: {}",
+                rules.display()
+            )));
+        }
+    }
+
     let cargo = cargo_program();
     let cargo_info = query_cargo_metadata(
         &cargo,
         &config.manifest_path,
         &config.package,
-        config.rune_kotlin_dir.is_none(),
+        config.rune_kotlin_dir.is_none() || config.minify,
     )?;
 
     let lib_stem = config
@@ -159,6 +176,8 @@ fn execute_build(
                 "could not locate Rune's Kotlin host sources (`crates/rune/android/src/main/java/dev/rune`) via `cargo metadata`; pass `--rune-kotlin-dir <dir>`",
             )
         })?;
+    let rune_proguard_rules =
+        resolve_rune_proguard_rules(&rune_kotlin_dir, cargo_info.rune_proguard_rules.as_deref());
 
     let (mut kt_files, mut java_files) = collect_source_files(&rune_kotlin_dir, &config.sources)?;
     let active_res_dir = resolve_active_res_dir(config)?;
@@ -290,13 +309,29 @@ fn execute_build(
         None
     };
 
+    let effective_manifest = match &manifest_patch {
+        Some(ExtractNativeLibsPatch::Patched(patched_xml)) => {
+            let staged = work_dir.join("AndroidManifest.xml");
+            fs::write(&staged, patched_xml).map_err(|err| {
+                error_fmt(format_args!(
+                    "failed to write staged manifest {}: {err}",
+                    staged.display()
+                ))
+            })?;
+            staged
+        }
+        Some(ExtractNativeLibsPatch::AlreadyEnabled) | None => config.android_manifest.clone(),
+    };
+    let aapt2_proguard_path = config.minify.then(|| work_dir.join("aapt2-proguard-rules.pro"));
+
     let base_apk_path = work_dir.join("base.apk");
     let link_args = build_aapt2_link_args(
         &toolchain.android_jar,
-        &config.android_manifest,
+        &effective_manifest,
         min_sdk,
         compiled_res_zip.as_deref(),
         compiled_res_zip.as_ref().map(|_| gen_dir.as_path()),
+        aapt2_proguard_path.as_deref(),
         &base_apk_path,
     );
     run_checked_command(&toolchain.aapt2, &link_args, &[], "aapt2 link")?;
@@ -342,16 +377,19 @@ fn execute_build(
         bundle_dir_to_jar(&classes_dir, &classes_jar)?;
     }
 
-    let d8_args = build_d8_args(
-        &toolchain.android_jar,
+    let dex_tool = run_dex_compiler(
+        config,
+        toolchain,
         min_sdk,
+        &work_dir,
         &dex_dir,
         &classes_jar,
-        &toolchain.kotlin_stdlib_jar,
-    );
-    run_checked_command(&toolchain.d8, &d8_args, &[], "d8")?;
+        aapt2_proguard_path.as_deref(),
+        rune_proguard_rules.as_deref(),
+        |program, args, label| run_checked_command(program, args, &[], label),
+    )?;
 
-    let dex_files = collect_dex_files(&dex_dir)?;
+    let dex_files = collect_dex_files(&dex_dir, dex_tool)?;
     let dex_bytes: Vec<(String, Vec<u8>)> = dex_files
         .iter()
         .map(|p| {
@@ -391,33 +429,72 @@ fn execute_build(
     }
 
     let mut so_bytes_map: BTreeMap<AndroidAbi, Vec<u8>> = BTreeMap::new();
+    let mut printed_oversized_note = false;
     for (&abi, so_path) in &built_sos {
-        let bytes = fs::read(so_path).map_err(|err| {
-            error_fmt(format_args!("failed to read {}: {err}", so_path.display()))
+        let staged_path = work_dir
+            .join("stripped")
+            .join(abi.as_str())
+            .join(format!("lib{lib_stem}.so"));
+        let staged = stage_packaged_so(
+            so_path,
+            &staged_path,
+            config.keep_debug_symbols,
+            toolchain.llvm_strip.as_deref(),
+        )?;
+        if let Some(warning) = &staged.warning {
+            eprintln!("{warning}");
+        }
+        if staged.stripped {
+            println!(
+                "Stripped debug symbols for {} ({:.1} MiB -> {:.1} MiB; unstripped copy kept at {})",
+                abi,
+                staged.unstripped_bytes as f64 / (1024.0 * 1024.0),
+                staged.packaged_bytes as f64 / (1024.0 * 1024.0),
+                so_path.display()
+            );
+        }
+        if !printed_oversized_note
+            && let Some(note) = &staged.oversized_note
+        {
+            eprintln!("{note}");
+            printed_oversized_note = true;
+        }
+        let bytes = fs::read(&staged.packaged_path).map_err(|err| {
+            error_fmt(format_args!(
+                "failed to read {}: {err}",
+                staged.packaged_path.display()
+            ))
         })?;
         so_bytes_map.insert(abi, bytes);
     }
 
+    let entry_compression = if config.compress_native_libs {
+        ZipCompression::DeflateLevel9
+    } else {
+        ZipCompression::Stored
+    };
     for plan in &apks {
-        let mut entries: Vec<StoredEntry<'_>> =
+        let mut entries: Vec<ApkZipEntry<'_>> =
             Vec::with_capacity(dex_bytes.len() + plan.abis.len());
         for (name, bytes) in &dex_bytes {
-            entries.push(StoredEntry {
+            entries.push(ApkZipEntry {
                 name: name.clone(),
                 data: bytes,
+                compression: entry_compression,
             });
         }
         for &abi in &plan.abis {
             let bytes = so_bytes_map.get(&abi).ok_or_else(|| {
                 error_fmt(format_args!("missing built native library for ABI {abi}"))
             })?;
-            entries.push(StoredEntry {
+            entries.push(ApkZipEntry {
                 name: format!("lib/{}/lib{lib_stem}.so", abi.as_str()),
                 data: bytes,
+                compression: entry_compression,
             });
         }
 
-        let merged = merge_apk_zip(&base_apk_bytes, &entries)?;
+        let merged = merge_apk_zip_with_compression(&base_apk_bytes, &entries)?;
         fs::write(&plan.unaligned_path, merged).map_err(|err| {
             error_fmt(format_args!(
                 "failed to write {}: {err}",
@@ -536,36 +613,6 @@ fn collect_all_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), CliError>
     Ok(())
 }
 
-fn collect_dex_files(dex_dir: &Path) -> Result<Vec<PathBuf>, CliError> {
-    let mut dex: Vec<(u32, PathBuf)> = Vec::new();
-    for entry in fs::read_dir(dex_dir)
-        .map_err(|err| error_fmt(format_args!("failed to read {}: {err}", dex_dir.display())))?
-    {
-        let entry = entry
-            .map_err(|err| error_fmt(format_args!("failed to read {}: {err}", dex_dir.display())))?;
-        let path = entry.path();
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        if let Some(mid) = name.strip_prefix("classes").and_then(|s| s.strip_suffix(".dex")) {
-            let order = if mid.is_empty() {
-                1
-            } else {
-                mid.parse::<u32>().unwrap_or(u32::MAX)
-            };
-            dex.push((order, path));
-        }
-    }
-    dex.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    if dex.is_empty() {
-        return Err(error_fmt(format_args!(
-            "`d8` produced no `classes*.dex` files in {}",
-            dex_dir.display()
-        )));
-    }
-    Ok(dex.into_iter().map(|(_, p)| p).collect())
-}
-
 fn query_device_abi(adb: &Path, serial: Option<&str>) -> Result<Option<AndroidAbi>, CliError> {
     let mut args: Vec<OsString> = Vec::new();
     if let Some(id) = serial {
@@ -632,6 +679,67 @@ fn run_checked_command<P: AsRef<std::ffi::OsStr>>(
     Ok(())
 }
 
+pub(crate) fn format_dry_run_plan(
+    config: &ResolvedAndroidConfig,
+    toolchain: &AndroidToolchain,
+    app_id: &str,
+    activity: &str,
+    min_sdk: u32,
+    lib_stem: &str,
+    rune_kotlin_dir: &Path,
+    res_dir: Option<&Path>,
+    signing: &SigningConfig,
+    apks: &[ApkOutputPlan],
+) -> String {
+    let abis: Vec<&str> = config.abis.iter().map(|a| a.as_str()).collect();
+    let sign_kind = match signing {
+        SigningConfig::Debug { keystore } => format!("debug ({})", keystore.display()),
+        SigningConfig::Release { keystore, key_alias, .. } => {
+            format!("release ({}, alias `{key_alias}`)", keystore.display())
+        }
+    };
+    let mut lines = vec![
+        "rune android dry-run plan:".to_string(),
+        format!("  package:        {} (lib{lib_stem}.so)", config.package),
+        format!("  app_id:         {app_id} (activity: {activity})"),
+        format!(
+            "  min_sdk:        {min_sdk} (platform android-{}, build-tools {})",
+            toolchain.platform_api, toolchain.build_tools_version
+        ),
+        format!(
+            "  abis:           {} (split_per_abi: {})",
+            abis.join(", "),
+            config.split_per_abi
+        ),
+        format!("  rune_kotlin:    {}", rune_kotlin_dir.display()),
+        format!(
+            "  resources:      {}",
+            res_dir
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "none".to_string())
+        ),
+        format!(
+            "  packaging:      keep_debug_symbols={}, compress_native_libs={}, minify={} (proguard_rules: {})",
+            config.keep_debug_symbols,
+            config.compress_native_libs,
+            config.minify,
+            config.proguard_rules.len()
+        ),
+        format!("  signing:        {sign_kind}"),
+    ];
+    for apk in apks {
+        let apk_abis: Vec<&str> = apk.abis.iter().map(|a| a.as_str()).collect();
+        lines.push(format!(
+            "  apk [{}]: {} (ABIs: {})",
+            apk.label,
+            apk.output_path.display(),
+            apk_abis.join(", ")
+        ));
+    }
+    lines.push(String::new());
+    lines.join("\n")
+}
+
 fn print_dry_run_plan(
     config: &ResolvedAndroidConfig,
     toolchain: &AndroidToolchain,
@@ -644,42 +752,21 @@ fn print_dry_run_plan(
     signing: &SigningConfig,
     apks: &[ApkOutputPlan],
 ) {
-    let abis: Vec<&str> = config.abis.iter().map(|a| a.as_str()).collect();
-    let sign_kind = match signing {
-        SigningConfig::Debug { keystore } => format!("debug ({})", keystore.display()),
-        SigningConfig::Release { keystore, key_alias, .. } => {
-            format!("release ({}, alias `{key_alias}`)", keystore.display())
-        }
-    };
-    println!("rune android dry-run plan:");
-    println!("  package:        {} (lib{lib_stem}.so)", config.package);
-    println!("  app_id:         {app_id} (activity: {activity})");
-    println!(
-        "  min_sdk:        {min_sdk} (platform android-{}, build-tools {})",
-        toolchain.platform_api, toolchain.build_tools_version
+    print!(
+        "{}",
+        format_dry_run_plan(
+            config,
+            toolchain,
+            app_id,
+            activity,
+            min_sdk,
+            lib_stem,
+            rune_kotlin_dir,
+            res_dir,
+            signing,
+            apks,
+        )
     );
-    println!(
-        "  abis:           {} (split_per_abi: {})",
-        abis.join(", "),
-        config.split_per_abi
-    );
-    println!("  rune_kotlin:    {}", rune_kotlin_dir.display());
-    println!(
-        "  resources:      {}",
-        res_dir
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|| "none".to_string())
-    );
-    println!("  signing:        {sign_kind}");
-    for apk in apks {
-        let apk_abis: Vec<&str> = apk.abis.iter().map(|a| a.as_str()).collect();
-        println!(
-            "  apk [{}]: {} (ABIs: {})",
-            apk.label,
-            apk.output_path.display(),
-            apk_abis.join(", ")
-        );
-    }
 }
 
 fn current_dir() -> Result<PathBuf, CliError> {

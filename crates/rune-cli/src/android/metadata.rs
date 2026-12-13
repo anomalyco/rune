@@ -14,12 +14,16 @@ use crate::config::strip_windows_verbatim;
 /// Relative path inside the `rune` crate pointing at its `dev.rune.*` Kotlin host sources.
 pub const RUNE_KOTLIN_REL_PATH: &str = "android/src/main/java/dev/rune";
 
+/// Relative path inside the `rune` crate pointing at its default R8/ProGuard keep rules.
+pub const RUNE_PROGUARD_RULES_REL_PATH: &str = "android/proguard-rules.pro";
+
 /// Information extracted from `cargo metadata` for an Android build.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CargoAndroidInfo {
     pub target_directory: PathBuf,
     pub lib_stem: String,
     pub rune_kotlin_dir: Option<PathBuf>,
+    pub rune_proguard_rules: Option<PathBuf>,
 }
 
 /// Runs `cargo metadata` for `manifest_path` and extracts target directory, cdylib name,
@@ -90,16 +94,21 @@ pub fn parse_cargo_metadata(
 
     let lib_stem = find_cdylib_stem(app_pkg, package)?;
 
-    let rune_kotlin_dir = if resolve_rune_kotlin {
-        find_rune_kotlin_dir(&value, packages, app_pkg)
+    let rune_crate_dir = if resolve_rune_kotlin {
+        find_rune_crate_dir(&value, packages, app_pkg)
     } else {
         None
     };
+    let rune_kotlin_dir = rune_crate_dir.as_ref().map(|d| d.join(RUNE_KOTLIN_REL_PATH));
+    let rune_proguard_rules = rune_crate_dir
+        .as_ref()
+        .map(|d| d.join(RUNE_PROGUARD_RULES_REL_PATH));
 
     Ok(CargoAndroidInfo {
         target_directory,
         lib_stem,
         rune_kotlin_dir,
+        rune_proguard_rules,
     })
 }
 
@@ -130,7 +139,7 @@ fn find_cdylib_stem(app_pkg: &JsonValue, package: &str) -> Result<String, CliErr
     )))
 }
 
-fn find_rune_kotlin_dir(
+fn find_rune_crate_dir(
     root: &JsonValue,
     packages: &[JsonValue],
     app_pkg: &JsonValue,
@@ -173,7 +182,7 @@ fn find_rune_kotlin_dir(
         while let Some(cur) = queue.pop_front() {
             if let Some(pkg) = pkg_by_id.get(cur)
                 && pkg.get("name").and_then(JsonValue::as_str) == Some("rune")
-                && let Some(dir) = rune_kotlin_dir_from_pkg(pkg)
+                && let Some(dir) = rune_crate_dir_from_pkg(pkg)
             {
                 return Some(dir);
             }
@@ -190,7 +199,7 @@ fn find_rune_kotlin_dir(
     // Fallback: any `rune` package present in metadata.
     for pkg in packages {
         if pkg.get("name").and_then(JsonValue::as_str) == Some("rune")
-            && let Some(dir) = rune_kotlin_dir_from_pkg(pkg)
+            && let Some(dir) = rune_crate_dir_from_pkg(pkg)
         {
             return Some(dir);
         }
@@ -199,8 +208,8 @@ fn find_rune_kotlin_dir(
     None
 }
 
-fn rune_kotlin_dir_from_pkg(pkg: &JsonValue) -> Option<PathBuf> {
+fn rune_crate_dir_from_pkg(pkg: &JsonValue) -> Option<PathBuf> {
     let manifest = pkg.get("manifest_path").and_then(JsonValue::as_str)?;
     let crate_dir = Path::new(manifest).parent()?;
-    Some(strip_windows_verbatim(crate_dir.join(RUNE_KOTLIN_REL_PATH)))
+    Some(strip_windows_verbatim(crate_dir.to_path_buf()))
 }

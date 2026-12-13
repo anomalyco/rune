@@ -488,7 +488,11 @@ impl Gpu {
         }
     }
 
-    /// Builds a `wgpu::InstanceDescriptor` for `backends`. When `allow_noncompliant` is true,
+    /// Builds a `wgpu::InstanceDescriptor` for `backends`. Strips `VALIDATION_INDIRECT_CALL`
+    /// everywhere and strips `DEBUG` by default on Android (unless opted back in via `WGPU_DEBUG`
+    /// or `WGPU_INSTANCE_FLAGS`) so Android debug APKs do not enable `VK_EXT_debug_utils` and
+    /// crash in drivers' `vkSetDebugUtilsObjectNameEXT` (#6788). Desktop and Web `InstanceFlags`
+    /// remain unchanged from wgpu's build-config defaults. When `allow_noncompliant` is true,
     /// `ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER` is set so Vulkan drivers reporting conformance
     /// version `0.0.0.0` (such as Mesa Honeykrisp/Aurora on Apple silicon Linux) are enumerated.
     fn instance_descriptor(
@@ -497,10 +501,20 @@ impl Gpu {
     ) -> wgpu::InstanceDescriptor {
         let mut descriptor = policy::base_instance_descriptor(backends);
         descriptor.backends = backends;
-        descriptor.flags.remove(wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL);
-        if allow_noncompliant {
-            descriptor.flags.insert(wgpu::InstanceFlags::ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER);
-        }
+        #[cfg(target_os = "android")]
+        let (wgpu_debug, wgpu_instance_flags) = (
+            crate::env::var("WGPU_DEBUG"),
+            crate::env::var("WGPU_INSTANCE_FLAGS"),
+        );
+        #[cfg(not(target_os = "android"))]
+        let (wgpu_debug, wgpu_instance_flags): (Option<String>, Option<String>) = (None, None);
+        descriptor.flags = policy::resolve_instance_flags(
+            descriptor.flags,
+            cfg!(target_os = "android"),
+            allow_noncompliant,
+            wgpu_debug.as_deref(),
+            wgpu_instance_flags.as_deref(),
+        );
         // An HWND's DXGI swapchain is opaque only; DirectComposition composites alpha on every GPU.
         // Honour `WGPU_DX12_PRESENTATION_SYSTEM` (`hwnd` enables RenderDoc and Wine/Proton).
         descriptor.backend_options.dx12.presentation_system = Self::dx12_swapchain_kind();
@@ -509,6 +523,11 @@ impl Gpu {
         descriptor.backend_options.dx12.latency_waitable_object = wgpu::Dx12UseFrameLatencyWaitableObject::DontWait;
         // Shipped `dxcompiler.dll` beside the executable by full path, else FXC (`d3dcompiler_47.dll`).
         descriptor.backend_options.dx12.shader_compiler = Self::dx12_compiler();
+        // Honour `WGPU_GL_FENCE_BEHAVIOR`, `WGPU_GLES_MINOR_VERSION`, and `WGPU_GL_DEBUG_FNS`.
+        // Use `default().with_env()` rather than `from_env_or_default()` because `wgpu-types`
+        // 30.0.1's `from_env_or_default()` hardcodes `GlFenceBehavior::Normal` instead of reading
+        // `WGPU_GL_FENCE_BEHAVIOR`.
+        descriptor.backend_options.gl = wgpu::GlBackendOptions::default().with_env();
         descriptor
     }
 
@@ -548,3 +567,6 @@ mod limits_tests;
 #[cfg(test)]
 #[path = "device_power_tests.rs"]
 mod power_tests;
+#[cfg(test)]
+#[path = "device_gl_tests.rs"]
+mod gl_tests;

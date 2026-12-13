@@ -274,6 +274,12 @@ bitflags::bitflags! {
         const MESA_I915_SRGB_SHADER_CLEAR = 1 << 0;
         /// Buffer map must emulated because it is not supported natively
         const EMULATE_BUFFER_MAP = 1 << 1;
+        /// Drain queued GL commands with `glFinish()` in `Queue::submit` before
+        /// releasing the GL context lock (`eglMakeCurrent(None)` / `wglMakeCurrent(0, 0)`)
+        /// so software rasterizer worker threads (Mesa llvmpipe/softpipe/swrast) cannot
+        /// strand unsignaled sync fences across context unbind, and so native
+        /// `GlFenceBehavior::AutoFinish` completes work before marking fences satisfied.
+        const FINISH_ON_SUBMIT = 1 << 2;
     }
 }
 

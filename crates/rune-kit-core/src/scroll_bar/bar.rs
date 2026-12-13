@@ -686,6 +686,22 @@ impl Bar {
         self.reveal(|| self.target.set(inside));
     }
 
+    // A keep moves the same viewport after observers ran. Update geometry without
+    // restarting the overlay's hold, hover or visibility transitions.
+    pub(super) fn project_slot(&self, mut at: ScrollPos) {
+        at.viewport = at.drawn;
+        self.pos.set(at);
+        let (len, shows) = self.track_len(at);
+        let (top, h) = self.pill_at(at, len, shows);
+        self.place_slot(top, h, false, false);
+    }
+
+    fn pill_at(&self, at: ScrollPos, len: f32, shows: bool) -> (f32, f32) {
+        let t = self.style().track;
+        let (top, h) = t.pill(thumb_along(at, len.max(0.0), t.min_thumb, t.along(), t.pixels));
+        (top, if shows { h } else { 0.0 })
+    }
+
     /// Follows the viewport to `at`, from its `on_scroll_offset`, at the size it's drawn at, so
     /// the track keeps to it every frame a layout spring resizes it.
     pub(super) fn follow_with_corner(&self, mut at: ScrollPos, overlay: bool, corner: f32) {
@@ -706,8 +722,7 @@ impl Bar {
         self.hit_rect.set([0.0, 0.0, track_r[2], track_r[3]]);
         self.arrow_start.set(start_r);
         self.arrow_end.set(end_r);
-        let (top, h) = t.pill(thumb_along(at, len.max(0.0), style.track.min_thumb, a, t.pixels));
-        let h = if shows { h } else { 0.0 };
+        let (top, h) = self.pill_at(at, len, shows);
         let corner_changed = (prev_corner - corner).abs() > 0.5;
         let resized = (prev_at.viewport[a] - at.viewport[a]).abs() > 0.5 || corner_changed;
         let lengthened = !resized && (prev_at.max[a] - at.max[a]).abs() > 0.5;
@@ -725,6 +740,10 @@ impl Bar {
             now,
             hold: t.hold,
         }));
+        self.place_slot(top, h, glides, cut);
+    }
+
+    fn place_slot(&self, top: f32, h: f32, glides: bool, cut: bool) {
         let slot = self.slot_rect(top, h);
         let to = |live: &Live<[f32; 4]>, rect| if glides { live.set(rect) } else { live.snap(rect) };
         to(&self.slot, slot);

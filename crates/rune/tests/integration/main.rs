@@ -87,6 +87,7 @@ mod playground_testing;
 mod playground_tree;
 mod pose_hit;
 mod radial_srgb;
+mod raster_codec_features;
 mod reveal_insert;
 mod revive_settle;
 mod row_enter;

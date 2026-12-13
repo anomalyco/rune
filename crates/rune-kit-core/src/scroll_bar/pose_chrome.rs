@@ -43,20 +43,41 @@ impl ScrollBarStyle {
 struct NativeBarChromeDriver {
     bar: Rc<Bar>,
     overlay: bool,
+    horizontal: Option<(Rc<Bar>, bool)>,
 }
 
 pub(super) fn driver(bar: Rc<Bar>, overlay: bool) -> Rc<dyn ScrollChromeDriver> {
-    Rc::new(NativeBarChromeDriver { bar, overlay })
+    Rc::new(NativeBarChromeDriver { bar, overlay, horizontal: None })
+}
+
+pub(super) fn paired(bar: Rc<Bar>, overlay: bool, x: Rc<Bar>, x_overlay: bool) -> Rc<dyn ScrollChromeDriver> {
+    Rc::new(NativeBarChromeDriver { bar, overlay, horizontal: Some((x, x_overlay)) })
 }
 
 impl ScrollChromeDriver for NativeBarChromeDriver {
     fn on_normal_scroll(&self, at: rune::ScrollPos, _scrolled: bool, _instant: bool, _now: f64) {
-        self.bar.follow_with_corner(at, self.overlay, 0.0);
+        if let Some((x, overlay)) = &self.horizontal {
+            let mut drawn = at;
+            drawn.viewport = at.drawn;
+            let (cv, ch) = super::resolve_corners(drawn, &self.bar.style(), &x.style());
+            self.bar.follow_with_corner(at, self.overlay, cv);
+            x.follow_with_corner(at, *overlay, ch);
+        } else {
+            self.bar.follow_with_corner(at, self.overlay, 0.0);
+        }
+    }
+
+    fn project_kept_scroll(&self, at: rune::ScrollPos) -> bool {
+        self.bar.project_slot(at);
+        if let Some((x, _)) = &self.horizontal {
+            x.project_slot(at);
+        }
+        true
     }
 
     fn snapshot_vertical_native(&self, now: f64) -> Option<VerticalNativeBarSnapshot> {
         let style = self.bar.style.get()?;
-        if !style.is_certified_vertical_native() {
+        if self.horizontal.is_some() || !style.is_certified_vertical_native() {
             return None;
         }
         if self.bar.corner.get().abs() > 1e-4 || self.bar.pressed() {
@@ -143,6 +164,11 @@ impl ScrollChromeDriver for NativeBarChromeDriver {
             visible,
             overlay: self.overlay,
         })
+    }
+
+    fn vertical_thumb_metrics(&self, _now: f64) -> Option<(f32, f32, f32)> {
+        let style = self.bar.style.get()?;
+        Some((style.track.min_thumb, style.track.pixels, style.track.border))
     }
 
     fn commit_pose_scroll(

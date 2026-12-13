@@ -26,6 +26,10 @@ use crate::window::Missed;
 
 #[cfg(target_os = "android")]
 mod draw;
+#[cfg(any(target_os = "android", test))]
+pub(crate) mod telemetry;
+#[cfg(any(target_os = "android", test))]
+pub(crate) use telemetry::AndroidGpuTelemetry;
 
 /// Emits a log line and degraded GPU diagnostic when Android falls back to another backend.
 #[cfg(any(target_os = "android", test))]

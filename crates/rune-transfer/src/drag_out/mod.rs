@@ -43,9 +43,7 @@ pub mod windows_promise;
 pub use promise::PromisedFile;
 mod png_enc;
 #[doc(hidden)]
-pub use png_enc::encode_png;
-#[cfg(test)]
-pub(crate) use png_enc::encode_png_stored;
+pub use png_enc::{encode_png, encode_png_stored};
 mod drag_image;
 pub use drag_image::DragImage;
 #[cfg(test)]

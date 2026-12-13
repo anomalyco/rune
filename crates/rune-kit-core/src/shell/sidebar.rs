@@ -704,6 +704,9 @@ impl SidebarRow {
                 // Opaque, on the window's deep background, so the rows it passes don't show through.
                 r = k.elevate(r.raise().offset_motion(Anim::INSTANT).fill(crate::over(c.pressed, c.bg_deep)), &k.elevation.raised);
             }
+            if let Some(slop) = re.state.click_slop() {
+                r = r.click_slop(slop);
+            }
             r = (re.bind)(r);
         }
         // After the handlers, which would make it a button.

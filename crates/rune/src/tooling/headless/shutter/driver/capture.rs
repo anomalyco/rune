@@ -117,6 +117,66 @@ pub(super) fn run_shuttered_frame(
         if is_first_sub && ctx.want_pixels && state.args.chrome_overlay {
             chrome = Some(win.app.rt().headless_chrome_current());
         }
+        if state.gpu.is_none() && state.cpu.is_none() {
+            if let Err(err) = state.ensure_pixel_backend(win.app.as_mut()) {
+                state.record_error(err);
+                break;
+            }
+        }
+        let blocker = state.cpu.as_mut().and_then(|c| c.prepare_and_check_blocker(win.app.rt_mut()));
+        if let Some(hard) = blocker
+            && let Err(err) = state.promote_cpu_to_gpu(win.app.as_mut())
+        {
+            state.record_error(format!(
+                "CPU renderer cannot draw {} and GPU promotion failed: {err}",
+                hard.name()
+            ));
+            break;
+        }
+        if state.cpu.is_some() {
+            let paint_res = state.cpu.as_mut().unwrap().paint_runtime(win.app.rt_mut());
+            if let Err(hard) = paint_res {
+                state.record_error(format!("headless CPU renderer could not paint subframe ({})", hard.name()));
+                break;
+            }
+            #[cfg(test)]
+            crate::tooling::headless::run_pool::note_headless_raster_frame();
+            state.target_rendered_frame = Some(ctx.k);
+            if is_last_sub {
+                state.cpu.as_ref().unwrap().answer_captures(win.app.rt_mut(), state.scale);
+            }
+            any_animating |= animating;
+            if is_first_sub && !state.crop_locked && ctx.k >= state.start_frame {
+                match crop::clip_rect_for(win.app.rt(), state.args, state.scale, (state.wp, state.hp), state.has_sink) {
+                    Ok(rect) => {
+                        state.clip_crop.set(rect);
+                        if let Some(trace) = &mut state.trace { trace.crop(rect, state.scale); }
+                    }
+                    Err(err) => state.record_error(err),
+                }
+                state.crop_locked = true;
+            }
+            if is_first_sub && shot.snap {
+                match crop::snap_rect(win.app.rt(), state.args, state.scale, (state.wp, state.hp)) {
+                    Ok(rect) => state.snap_crop.set(rect),
+                    Err(err) => state.record_error(err),
+                }
+            }
+            if state.error.is_some() {
+                break;
+            }
+            encoded_stamp = state.reports.stamp();
+            if is_last_sub {
+                let rt = win.app.rt_mut();
+                for id in rt.take_after_presented() {
+                    rt.answer_after_presented(id, crate::PresentedOutcome::Presented(None));
+                }
+            }
+            let opacity = win.app.overlay_opacity();
+            let raw = state.cpu.as_mut().unwrap().compose_bgra(win.app.rt(), sub_t, sub_dt, state.dark, opacity);
+            state.shutter_accum.accumulate_raw(&raw, wgpu::TextureFormat::Bgra8Unorm, true, true);
+            continue;
+        }
         let (mut encoder, comp_animating, capture_batch) = {
             let g = state.gpu.as_mut().expect("shuttered capture requires GPU resources");
             {
@@ -231,6 +291,9 @@ pub(super) fn run_shuttered_frame(
             let submission = g.renderer.submit(&g.gpu.queue, encoder);
             g.in_flight.push(submission);
         }
+        #[cfg(test)]
+        crate::tooling::headless::run_pool::note_headless_raster_frame();
+        state.target_rendered_frame = Some(ctx.k);
         encoded_stamp = state.reports.stamp();
         if let Some(batch) = capture_batch {
             let g = state.gpu.as_ref().expect("shuttered capture requires GPU resources");
@@ -279,7 +342,8 @@ pub(super) fn run_shuttered_frame(
             events: ctx.fp_events,
             allocations: procwatch::alloc::thread_allocations() - ctx.fp_alloc0,
             commits: rt.stats.commits - ctx.fp_commits0,
-            why: rt.take_commit_why(),
+            // The gate reads and clears the same reasons after the profile.
+            why: if state.gate.is_some() { rt.commit.commit_why() } else { rt.take_commit_why() },
             shaped: rt.stats.shaped,
             animating: any_animating,
             cpu_ms,
@@ -309,9 +373,9 @@ pub(super) fn run_shuttered_frame(
             let encode = state.gpu_encode();
             let rgba16le = need_rgba16.then(|| state.shutter_accum.resolve_rgba64le(encode));
             let rgba8 = need_rgba8.then(|| state.shutter_accum.resolve_srgb_rgba8());
-            let (target_format, srgb_blend) = {
-                let g = state.gpu.as_ref().expect("shuttered capture requires GPU resources");
-                (g.target_format, g.renderer.srgb_blend())
+            let (target_format, srgb_blend) = match state.gpu.as_ref() {
+                Some(g) => (g.target_format, g.renderer.srgb_blend()),
+                None => (wgpu::TextureFormat::Bgra8Unorm, true),
             };
             let color = encode.color_info(target_format, srgb_blend);
             let frame = crate::tooling::record::DecodedFrame { rgba8, rgba16le, color };

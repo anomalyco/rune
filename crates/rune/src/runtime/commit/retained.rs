@@ -48,6 +48,7 @@ pub(super) struct SplicePlan {
     builder: RetainedBuilderFn,
     child: Option<El>,
     window_size_read: cx::WindowSizeRead,
+    pub(super) expected_focused_input: Option<String>,
     pub(super) windowed_virtuals: Vec<String>,
     #[cfg(debug_assertions)]
     snapshot: Vec<String>,
@@ -169,7 +170,9 @@ impl Measurement<'_> {
                         fallback = Some(RetainedFallbackReason::WindowSettingsChanged);
                         break;
                     }
-                    if let Some(reason) = el_splice_blocker(&child) {
+                    if let Some(reason) =
+                        el_splice_blocker(&child, &plan.path, plan.expected_focused_input.as_deref())
+                    {
                         fallback = Some(reason);
                         break;
                     }
@@ -458,7 +461,7 @@ impl Measurement<'_> {
                         && !plan.windowed_virtuals.iter().any(|p| p == n.path.as_str());
                     let missing_scrollport = n.virtual_list()
                         && !has_interior_scrollport(&nodes, new_container_idx, i);
-                    if !node_subtree_spliceable(n)
+                    if !node_subtree_spliceable(n, plan.expected_focused_input.as_deref())
                         || unwindowed_virtual
                         || missing_scrollport
                         || n.text().is_some_and(|t| t.redacted)

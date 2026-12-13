@@ -14,24 +14,26 @@ use rustc_hash::FxHashMap;
 
 use crate::render::{Instance, Kind, ScrollBlit};
 
-use super::diff::flat_rect::{
-    finalize_with_holes_inline, push_hole, push_rect_diff, shared_opaque_interior,
-    shared_shifted_opaque_interior,
-};
+use super::diff::flat_rect::{finalize_with_holes_inline, push_hole, push_rect_diff};
 use super::diff::{add_inline, area_u64, bounds, clip_bounds, intersect_rect, join};
 use super::trim::trim_common_edges;
 use super::{InlineArea, RectList, SCRATCH_SHRINK_FRAMES};
 
+mod flat;
 mod geom;
+mod hint;
 mod match_order;
 mod occlude;
 
+use flat::{scroll_shared_opaque_interior, scroll_shared_shifted_opaque_interior};
 use geom::{
-    Axis, MAX_LAYER_SCOPE_VISITS, clamp_blit_dst, clip_edges_compatible, disjoint_hazards_clear,
+    Axis, MAX_LAYER_SCOPE_VISITS, clamp_blit_dst, disjoint_hazards_clear, is_opaque_shifted_rect,
     is_stationary_enclosing_scroll_layer, moved_by, safe_clip_rect, shift_rect_clamped,
     stationary_invariant, validate_stream, visit_layer_scope_bounds, vote_key,
 };
 use occlude::{collect_stationary_occluders, subtract_later_occluders};
+pub(super) use hint::{detect_fast_scroll_delta, should_fast_accept_scroll};
+use hint::collect_hinted_vote_rect;
 use match_order::{
     carve_stationary_borders, map_all_layer_ends, match_middle_instances, verify_layer_matches,
     verify_stationary_hazards,
@@ -44,8 +46,6 @@ const MIN_SCROLL_VOTES: u32 = 8;
 /// Per-key bucket size cap for 1D vertical/horizontal voting so repeated identical-key instances
 /// are skipped in O(N) instead of scanning quadratically.
 const MAX_VOTE_BUCKET: usize = 64;
-/// Per-key candidate cap for the 2D fallback voting pass so repeated glyphs never go quadratic.
-const MAX_2D_BUCKET: usize = 32;
 /// Minimum width and height in pixels for a profitable scroll blit.
 const MIN_BLIT_DIM: u32 = 32;
 /// Maximum dirty strip share (`< 45%` of viewport area) to emit a scroll blit instead of whole.
@@ -104,6 +104,7 @@ pub(super) struct ScrollPlan {
     pub blit: ScrollBlit,
     pub draw: RectList<[u32; 4]>,
     pub present: RectList<[i32; 4]>,
+    pub shifted_matches: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -153,6 +154,8 @@ pub(super) struct ScrollScratch {
     dirty: Vec<[u32; 4]>,
     holes: Vec<[u32; 4]>,
     idle_frames: u8,
+    #[cfg(test)]
+    force_sorted_match: bool,
 }
 
 impl ScrollScratch {
@@ -170,6 +173,15 @@ impl ScrollScratch {
     }
 }
 
+#[inline]
+pub(super) fn is_scroll_voter(i: &Instance) -> bool {
+    match i.kind() {
+        Some(Kind::Rect) => is_opaque_shifted_rect(i),
+        Some(Kind::Glyph | Kind::Image) => true,
+        _ => false,
+    }
+}
+
 fn vote_axis(
     old: &[Instance],
     new: &[Instance],
@@ -177,18 +189,17 @@ fn vote_axis(
     s: &mut ScrollScratch,
     axis: Axis,
 ) -> Option<(i32, i32, [u32; 4])> {
-    let voter = |i: &Instance| matches!(i.kind(), Some(Kind::Glyph | Kind::Rect | Kind::Image));
     s.by_key.clear();
     s.by_key.extend(
         old.iter()
             .enumerate()
-            .filter(|(_, i)| voter(i))
+            .filter(|(_, i)| is_scroll_voter(i))
             .map(|(m, i)| (vote_key(i, axis), m as u32)),
     );
     s.by_key.sort_unstable();
     // Pre-filter oversized buckets in one O(N) compaction pass so every key left in `by_key` has
-    // at most `max_bucket` entries, preventing O(N^2) scans across 1D and 2D voting passes.
-    let max_bucket = if axis == Axis::Both { MAX_2D_BUCKET } else { MAX_VOTE_BUCKET };
+    // at most `MAX_VOTE_BUCKET` entries, preventing O(N^2) scans.
+    let max_bucket = MAX_VOTE_BUCKET;
     let (mut write, mut read) = (0usize, 0usize);
     while read < s.by_key.len() {
         let k = s.by_key[read].0;
@@ -208,7 +219,7 @@ fn vote_axis(
     s.by_key.truncate(write);
     s.votes.clear();
     let (max_dx, max_dy) = ((size.0 as f32).min(i32::MAX as f32), (size.1 as f32).min(i32::MAX as f32));
-    for i in new.iter().filter(|i| voter(i)) {
+    for i in new.iter().filter(|i| is_scroll_voter(i)) {
         let Some(nb) = bounds(i, size) else { continue };
         let k = vote_key(i, axis);
         let at = s.by_key.partition_point(|e| e.0 < k);
@@ -230,7 +241,7 @@ fn vote_axis(
             if best.is_some_and(|b| dist >= b.2) {
                 continue;
             }
-            if !clip_edges_compatible(i.clip, o.clip, idx, idy) || !moved_by(i, o, idx, idy) {
+            if !moved_by(i, o, idx, idy) {
                 continue;
             }
             best = Some((idx, idy, dist, o));
@@ -239,7 +250,7 @@ fn vote_axis(
             }
         }
         let Some((dx, dy, _, o)) = best else { continue };
-        if dx == 0 && dy == 0 {
+        if (dx == 0) == (dy == 0) {
             continue;
         }
         let Some(sc) = safe_clip_rect(o, i, dx, dy, size) else { continue };
@@ -260,11 +271,17 @@ fn vote_axis(
     (count >= MIN_SCROLL_VOTES && rect[2] > rect[0] && rect[3] > rect[1]).then_some((dx, dy, rect))
 }
 
-/// Attempts to plan a GPU [`ScrollBlit`] explaining the transition `old -> new` on a `size`
-/// viewport. Returns `None` if no profitable, provably pixel-exact rigid shift exists.
-pub(super) fn plan_scroll(
+/// Plans a GPU [`ScrollBlit`] using a precomputed `(prefix, suffix)` and hinted integer delta
+/// `(dx, dy)` without running `vote_axis`. Returns `None` if the hinted shift fails any exactness
+/// or profitability gate.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn plan_scroll_hinted(
     old: &[Instance],
     new: &[Instance],
+    prefix: usize,
+    suffix: usize,
+    dx: i32,
+    dy: i32,
     size: (u32, u32),
     extra_dirty: &[[u32; 4]],
     s: &mut ScrollScratch,
@@ -278,9 +295,77 @@ pub(super) fn plan_scroll(
     {
         return None;
     }
-    let (dx, dy, vote_rect) = vote_axis(old, new, size, s, Axis::Vertical)
-        .or_else(|| vote_axis(old, new, size, s, Axis::Horizontal))
-        .or_else(|| vote_axis(old, new, size, s, Axis::Both))?;
+    let vote_rect = collect_hinted_vote_rect(old, new, prefix, suffix, dx, dy, size)?;
+    let (old_has_layers, old_has_hazards) = validate_stream(old, size)?;
+    let (new_has_layers, new_has_hazards) = validate_stream(new, size)?;
+    let (has_layers, has_hazards) = (old_has_layers || new_has_layers, old_has_hazards || new_has_hazards);
+    if has_layers {
+        map_all_layer_ends(old, new, s);
+    }
+    plan_scroll_for_delta(old, new, prefix, suffix, dx, dy, vote_rect, size, extra_dirty, has_layers, has_hazards, s)
+}
+
+/// Attempts to plan a GPU [`ScrollBlit`] explaining the transition `old -> new` on a `size`
+/// viewport, skipping a certified `[0..skip_prefix)` prefix and optionally trying a seeded
+/// `hint` delta before falling back to full `vote_axis`.
+pub(super) fn plan_scroll(
+    old: &[Instance],
+    new: &[Instance],
+    size: (u32, u32),
+    extra_dirty: &[[u32; 4]],
+    skip_prefix: usize,
+    hint: Option<(i32, i32)>,
+    s: &mut ScrollScratch,
+) -> Option<ScrollPlan> {
+    s.idle_frames = 0;
+    if size.0 < 64
+        || size.1 < 64
+        || old.len() < MIN_SCROLL_VOTES as usize
+        || new.len() < MIN_SCROLL_VOTES as usize
+        || old.len().saturating_add(new.len()) > MAX_SCROLL_INSTANCES
+    {
+        return None;
+    }
+    let (old_has_layers, old_has_hazards) = validate_stream(old, size)?;
+    let (new_has_layers, new_has_hazards) = validate_stream(new, size)?;
+    let (has_layers, has_hazards) = (old_has_layers || new_has_layers, old_has_hazards || new_has_hazards);
+    let (prefix, suffix) = trim_common_edges(old, new, skip_prefix);
+    if has_layers {
+        map_all_layer_ends(old, new, s);
+    }
+    if let Some((hdx, hdy)) = hint
+        && let Some(vote_rect) = collect_hinted_vote_rect(old, new, prefix, suffix, hdx, hdy, size)
+        && let Some(plan) = plan_scroll_for_delta(old, new, prefix, suffix, hdx, hdy, vote_rect, size, extra_dirty, has_layers, has_hazards, s)
+    {
+        return Some(plan);
+    }
+    for axis in [Axis::Vertical, Axis::Horizontal] {
+        let Some((dx, dy, vote_rect)) = vote_axis(old, new, size, s, axis) else { continue };
+        if let Some(plan) = plan_scroll_for_delta(old, new, prefix, suffix, dx, dy, vote_rect, size, extra_dirty, has_layers, has_hazards, s) {
+            return Some(plan);
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_scroll_for_delta(
+    old: &[Instance],
+    new: &[Instance],
+    prefix: usize,
+    suffix: usize,
+    dx: i32,
+    dy: i32,
+    vote_rect: [u32; 4],
+    size: (u32, u32),
+    extra_dirty: &[[u32; 4]],
+    has_layers: bool,
+    has_hazards: bool,
+    s: &mut ScrollScratch,
+) -> Option<ScrollPlan> {
+    if (dx == 0) == (dy == 0) {
+        return None;
+    }
     let init_dst = clamp_blit_dst(vote_rect, dx, dy, size)?;
     shift_rect_clamped(init_dst, -dx, -dy, size)?;
     let viewport_area = u64::from(size.0).saturating_mul(u64::from(size.1));
@@ -292,15 +377,14 @@ pub(super) fn plan_scroll(
         return None;
     }
 
-    let (prefix, suffix) = trim_common_edges(old, new, 0);
-    let (old_has_layers, old_has_hazards) = validate_stream(old, size)?;
-    let (new_has_layers, new_has_hazards) = validate_stream(new, size)?;
-    let has_layers = old_has_layers || new_has_layers;
-    let has_hazards = old_has_hazards || new_has_hazards;
-    match_middle_instances(old, new, prefix, suffix, dx, dy, init_dst, size, s);
-    if has_layers {
-        map_all_layer_ends(old, new, s);
+    #[cfg(test)]
+    if s.force_sorted_match {
+        match_order::match_middle_instances_sorted(old, new, prefix, suffix, dx, dy, init_dst, size, s);
+    } else {
+        match_middle_instances(old, new, prefix, suffix, dx, dy, init_dst, size, s);
     }
+    #[cfg(not(test))]
+    match_middle_instances(old, new, prefix, suffix, dx, dy, init_dst, size, s);
     let mut occluders =
         collect_stationary_occluders(old, &s.old_tags, &s.old_layer_end, size, has_layers);
 
@@ -560,8 +644,8 @@ pub(super) fn plan_scroll(
             }
             Tag::FlatResized(nj_u) => {
                 let new_inst = &new[nj_u as usize];
-                let inter_shift = shared_shifted_opaque_interior(inst, new_inst, dx, dy, size);
-                let inter_stat = shared_opaque_interior(inst, new_inst, size);
+                let inter_shift = scroll_shared_shifted_opaque_interior(inst, new_inst, dx, dy, size);
+                let inter_stat = scroll_shared_opaque_interior(inst, new_inst, size);
                 if let Some(h) = inter_shift {
                     push_hole(&mut s.holes, h);
                 }
@@ -674,7 +758,20 @@ pub(super) fn plan_scroll(
         add_inline(&mut present_u, r);
     }
     let present = present_u.map(|r| r.map(|v| v as i32));
-    Some(ScrollPlan { blit, draw, present })
+    let shifted_matches = s.pairs.iter().filter(|p| p.kind == MatchKind::Shifted).count();
+    Some(ScrollPlan { blit, draw, present, shifted_matches })
+}
+
+/// Test-only full-scan reference planner (`skip_prefix = 0`, `vote_axis`, full sorted matcher).
+#[cfg(test)]
+pub(super) fn plan_scroll_full_scan_reference(
+    old: &[Instance],
+    new: &[Instance],
+    size: (u32, u32),
+    extra_dirty: &[[u32; 4]],
+) -> Option<ScrollPlan> {
+    let mut s = ScrollScratch { force_sorted_match: true, ..Default::default() };
+    plan_scroll(old, new, size, extra_dirty, 0, None, &mut s)
 }
 
 #[cfg(test)]

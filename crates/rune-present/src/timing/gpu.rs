@@ -23,9 +23,9 @@ pub struct DamageWholeReasons {
     /// (`"surface forces whole"`, `"legacy intel dx12"`, `"dx12 warp"`, `"whole frames"`,
     /// `"not in place"`, `"alpha"`, `"compositor"`, `"translucent clear"`, `"drag resize sync"`).
     pub surface_forces_whole: u64,
-    /// Retained kept frame was behind, priming, resized, cleared, or missing (`"kept behind"`,
-    /// `"no previous frame"`, `"a new swap chain"`, `"first"`, `"size"`, `"clear"`,
-    /// `"no copy or blit"`, `"empty"`).
+    /// Retained kept frame was behind, priming, unfocused, resized, cleared, or missing
+    /// (`"kept behind"`, `"unfocused"`, `"no previous frame"`, `"a new swap chain"`, `"first"`,
+    /// `"size"`, `"clear"`, `"no copy or blit"`, `"empty"`).
     pub kept_behind_or_init: u64,
     /// Glyph atlas reset/eviction/fill or fade-stop change forced a whole redraw (`"glyph atlas"`,
     /// `"glyph atlas reset"`, `"glyph atlas fill"`, `"fade stops"`).
@@ -68,6 +68,7 @@ impl DamageWholeReasons {
             | "scroll"
             | "scroll blit"
             | "kept behind"
+            | "unfocused"
             | "no previous frame"
             | "a new swap chain"
             | "first"

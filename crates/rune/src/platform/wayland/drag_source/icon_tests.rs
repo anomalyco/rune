@@ -36,6 +36,7 @@ fn rgba_to_premultiplied_argb8888_premultiplies_alpha() {
     assert_eq!(px2 & 0xff, 25);
 }
 
+#[cfg(feature = "png")]
 #[test]
 fn prepare_icon_decodes_png_and_computes_centered_and_element_offsets() {
     let rgba = vec![255u8; 40 * 20 * 4];
@@ -58,6 +59,18 @@ fn prepare_icon_decodes_png_and_computes_centered_and_element_offsets() {
     assert_eq!(prepared_hot.viewport_size, None);
 }
 
+#[cfg(not(feature = "png"))]
+#[test]
+fn prepare_icon_returns_none_without_png_feature() {
+    use super::icon::prepare_icon_with_viewport;
+
+    let rgba = vec![255u8; 40 * 20 * 4];
+    let img = DragImage::rgba(40, 20, &rgba).unwrap();
+    assert!(prepare_icon(&img, [0.0, 0.0, 100.0, 50.0], (50.0, 25.0), 2.0).is_none());
+    assert!(prepare_icon_with_viewport(&img, [0.0, 0.0, 100.0, 50.0], (50.0, 25.0), 1.5, true).is_none());
+}
+
+#[cfg(feature = "png")]
 #[test]
 fn prepare_icon_with_viewport_uses_destination_for_fractional_scales_and_keeps_integer_scale() {
     use super::icon::prepare_icon_with_viewport;

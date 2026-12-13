@@ -111,7 +111,7 @@ pub(super) fn known_heights_key(
 /// `virtual_rows` lists.
 pub(super) struct OuterKeepMeta<'a> {
     pub(super) path: &'a str,
-    pub(super) scroll: Option<super::ScrollCtx<'a>>,
+    pub(super) scroll: super::AxisScrollCtx<'a>,
     pub(super) group: Option<&'a str>,
 }
 
@@ -121,6 +121,7 @@ pub(super) struct NestedSnapshot {
     path: String,
     raw_offset: f64,
     held: bool,
+    passed: bool,
     range: std::ops::Range<usize>,
     before: f32,
     after: f32,
@@ -136,6 +137,7 @@ pub(super) struct NestedSnapshot {
 
 impl NestedSnapshot {
     fn restore(self, v: &mut crate::el::virtual_list::VirtualList) {
+        v.set_passed(self.passed);
         v.range = self.range;
         v.before = self.before;
         v.after = self.after;
@@ -272,11 +274,11 @@ pub(super) fn verify_nested_lists(
             return None;
         };
         let v = m.virtuals.get_mut(inner_path).expect("checked in precheck_nested");
-        let (list_offset, list_pinned) = v.at(raw_offset, held);
         let snap = NestedSnapshot {
             path: inner_path.clone(),
             raw_offset,
             held,
+            passed: v.passed(),
             range: v.range.clone(),
             before: v.before,
             after: v.after,
@@ -289,6 +291,7 @@ pub(super) fn verify_nested_lists(
             anchor: v.anchor.take(),
             anchor_offset: v.anchor_offset,
         };
+        let (list_offset, list_pinned) = v.locate(raw_offset, held);
         let shown = std::mem::take(&mut v.shown);
         let budget = if v.indexed && m.pass.spreads_rows() && !tx.commit.lands() {
             crate::el::virtual_list::SelectBudget::Scroll(&shown)
@@ -460,7 +463,7 @@ fn ancestor_chain_valid(
     v: &crate::el::virtual_list::VirtualList,
     scroll_spec: crate::el::ScrollSpec,
     scroll_node: &super::Node,
-    outer_scroll: Option<super::ScrollCtx<'_>>,
+    outer_scroll: super::AxisScrollCtx<'_>,
 ) -> Option<Option<f32>> {
     let mut child = inner_idx;
     let mut steps = 0usize;
@@ -479,9 +482,11 @@ fn ancestor_chain_valid(
         {
             return None;
         }
-        // Check `.scroll(..)` before `virtual_list`, matching `window_tree` where an element with
-        // both starts a fresh non-nested `ScrollCtx` for its children.
-        if first_scroll.is_none() && pn.scroll.is_some() {
+        // Check `.scroll(..)` on the matching axis before `virtual_list`, matching
+        // `AxisScrollCtx::step_for_children` where `.scroll_x()` preserves an enclosing vertical
+        // viewport while starting a fresh horizontal one.
+        let matches_axis = if v.horizontal { pn.scroll_axes.x() } else { pn.scroll_axes.y() };
+        if first_scroll.is_none() && pn.scroll.is_some() && matches_axis {
             first_scroll = Some(p);
         }
         if pn.virtual_list() {
@@ -508,7 +513,7 @@ fn ancestor_chain_valid(
             if !v.nested || scroll_idx >= outer_idx {
                 return None;
             }
-            let osc = outer_scroll?;
+            let osc = if v.horizontal { outer_scroll.x } else { outer_scroll.y }?;
             if osc.path != v.scroll_path
                 || osc.sticky != scroll_spec.stick_bottom
                 || osc.axes != scroll_node.scroll_axes
@@ -599,6 +604,168 @@ pub(super) fn commit_kept_single(
     crate::memo::keep_rows(tags.into_iter());
 }
 
+struct ParkedProbe {
+    path: String,
+    window: super::Window,
+    snap: NestedSnapshot,
+    meta_idx: usize,
+    rows: std::rc::Rc<crate::el::virtual_rows::RowSource>,
+}
+
+fn rollback_parked_probes(m: &mut super::Measurement<'_>, probes: Vec<ParkedProbe>) {
+    for probe in probes {
+        if let Some(v) = m.virtuals.get_mut(&probe.path) { probe.snap.restore(v); }
+        m.windowed.insert(probe.path, probe.window);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn probe_parked_list(
+    m: &mut super::Measurement<'_>, list_el: &super::El, list_path: &str, estimate: f32,
+    scroll: super::AxisScrollCtx<'_>, el_bound_w: f32, list_group: Option<&str>,
+    tx: &super::Tx, force_all: bool, flow: crate::el::Flow,
+    meta: &crate::runtime::memo_reuse::ParkedVirtualMeta, meta_idx: usize,
+) -> Result<ParkedProbe, Option<super::Window>> {
+    if m.virtuals.contains_key(list_path)
+        || m.windowed.contains_key(list_path)
+        || list_el.cold.focus.reveal_selected
+        || m.scroll_requests.owns(&meta.scroll_path)
+        || m.scroll_requests.owns_anchor(&meta.scroll_path)
+        || meta.group_path.as_deref() != list_group
+        || !meta.row_reads.hold()
+    {
+        return Err(None);
+    }
+    let Some(rows) = list_el.cold.virtual_rows.clone() else { return Err(None); };
+    let w = m.window(list_el, list_path, estimate, scroll, el_bound_w, tx, force_all, flow);
+    if !w.same { return Err(Some(w)); }
+    let Some(v) = m.virtuals.get_mut(list_path) else { return Err(Some(w)); };
+    if !v.is_restored_pending() || v.scroll_path.as_str() != meta.scroll_path.as_ref() || v.horizontal != meta.horizontal
+        || v.grid_cols != meta.grid_cols || v.reveal_selected.is_some()
+    {
+        return Err(Some(w));
+    }
+    let old_scroll = m.path_ids.get(v.scroll_path.as_str()).and_then(|id| m.scrolls.get(id));
+    let kept = m.scroll_requests.keeps().any(|k| k.viewport == v.scroll_path);
+    let pinned = !v.horizontal && scroll.y.is_some_and(|s| s.sticky)
+        && (tx.commit.pins_bottom() || (!kept && old_scroll.is_none_or(|s| s.pinned())));
+    let raw_offset = if v.horizontal { old_scroll.map_or(0.0, |s| s.x.offset) } else { old_scroll.map_or(0.0, |s| s.offset) };
+    if !raw_offset.is_finite() { return Err(Some(w)); }
+    let snap = NestedSnapshot {
+        path: list_path.to_owned(), raw_offset, held: pinned, passed: v.passed(), range: v.range.clone(),
+        before: v.before, after: v.after, before_f64: v.before_f64, after_f64: v.after_f64,
+        layout_origin: v.layout_origin, tail_omitted: v.tail_omitted, pinned_header: v.pinned_header,
+        overscan_fill: v.overscan_fill(), anchor: v.anchor.clone(), anchor_offset: v.anchor_offset,
+    };
+    let (list_offset, list_pinned) = v.locate(raw_offset, pinned);
+    v.select_with(list_offset, list_pinned, crate::el::virtual_list::SelectBudget::None, m.committing);
+    let ok = crate::el::virtual_list::Mounted::of(v) == meta.mounted
+        && v.mounted_indices()
+            .map(|i| v.keys[i].as_str())
+            .eq(meta.mounted_keys.iter().map(AsRef::as_ref))
+        && !v.has_deferred_overscan_fill()
+        && !has_offscreen_focus(v, list_path, m.focused)
+        && !has_offscreen_pin(v);
+    if !ok {
+        snap.restore(v);
+        return Err(Some(w));
+    }
+    Ok(ParkedProbe { path: list_path.to_owned(), window: w, snap, meta_idx, rows })
+}
+
+fn finalize_parked_probes(
+    m: &mut super::Measurement<'_>,
+    probes: Vec<ParkedProbe>,
+    metas: &[crate::runtime::memo_reuse::ParkedVirtualMeta],
+) {
+    let commits = m.commits;
+    let mut tags = Vec::new();
+    for probe in probes {
+        let meta = &metas[probe.meta_idx];
+        let v = m.virtuals.get_mut(&probe.path).expect("probed parked list");
+        v.mounted = Some(meta.mounted.clone());
+        v.row_reads = meta.row_reads.clone();
+        v.selection.scope = meta.selection_scope.clone();
+        v.selection.pins.set_source(crate::runtime::selectable::virtual_selection::Source::Rebuild(probe.rows));
+        let quiet: Vec<bool> = v.mounted_indices().map(|i| v.mounts_quietly(i, commits)).collect();
+        v.row_reads.replay();
+        tags.extend(v.mounted_indices().map(|i| crate::memo::virtual_row_tag(&probe.path, &v.keys[i])));
+        m.kept_lists.push((probe.path, quiet));
+    }
+    crate::memo::keep_rows(tags.into_iter());
+}
+
+fn parked_keep_eligible(m: &super::Measurement<'_>, path: &str, tx: &super::Tx, in_secure: bool) -> bool {
+    m.committing && !tx.relayout && !in_secure && !tx.cold().is_some_and(|c| c.scrolls())
+        && (m.virtual_items.is_empty()
+            || !m.virtual_items.keys().any(|k| k == path || is_descendant_path(k, path)))
+}
+
+/// Fail-closed warm verification for a parked `HAS_VIRTUAL` `region` memo.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn keeps_parked_windows(
+    m: &mut super::Measurement<'_>, el: &super::El, built: &crate::memo::Built, path: &str,
+    scroll: super::AxisScrollCtx<'_>, tx: &super::Tx, force_all: bool,
+    bounds_xy: (f32, f32), group: Option<&str>, parent_flow: crate::el::Flow, in_secure: bool,
+) -> bool {
+    if !parked_keep_eligible(m, path, tx, in_secure) { return false; }
+    let Some(metas) = crate::memo::parked_virtuals(crate::runtime::memo_reuse::ParkedKey::Memo(built.id)) else { return false; };
+    let env = park_env(m);
+    if metas.iter().any(|meta| meta.measured_env != env) { return false; }
+    let mut lists = Vec::new();
+    if !super::windowed_lists(el, path, scroll, bounds_xy, group, parent_flow, &mut lists)
+        || lists.len() != metas.len()
+        || lists.iter().any(|(p, ..)| m.windowed.contains_key(p))
+    {
+        return false;
+    }
+    let mut probes = Vec::with_capacity(lists.len());
+    for (list_path, list_el, list_scroll, list_bound_w, list_group, list_flow) in lists {
+        let Some(estimate) = list_el.cold.virtual_estimate else {
+            rollback_parked_probes(m, probes);
+            return false;
+        };
+        let Some(meta_idx) = metas.iter().position(|meta| meta.path.as_ref() == list_path) else {
+            rollback_parked_probes(m, probes);
+            return false;
+        };
+        match probe_parked_list(m, list_el, &list_path, estimate, list_scroll.as_ref(), list_bound_w, list_group.as_deref(), tx, force_all, list_flow, &metas[meta_idx], meta_idx) {
+            Ok(probe) => probes.push(probe),
+            Err(maybe_w) => {
+                if let Some(w) = maybe_w { m.windowed.insert(list_path, w); }
+                rollback_parked_probes(m, probes);
+                return false;
+            }
+        }
+    }
+    finalize_parked_probes(m, probes, &metas);
+    true
+}
+
+/// Fail-closed warm verification for a single parked `virtual_rows` list (`FlatTarget::List`).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn keeps_parked_list_window(
+    m: &mut super::Measurement<'_>, el: &mut super::El, rows_id: std::num::NonZeroU64,
+    path: &str, estimate: f32, scroll: super::AxisScrollCtx<'_>, el_bound_w: f32,
+    tx: &super::Tx, force_all: bool, group: Option<&str>, flow: crate::el::Flow, in_secure: bool,
+) -> bool {
+    if !parked_keep_eligible(m, path, tx, in_secure) { return false; }
+    let Some(metas) = crate::memo::parked_virtuals(crate::runtime::memo_reuse::ParkedKey::List(rows_id.get())) else { return false; };
+    let env = park_env(m);
+    if metas.len() != 1 || metas[0].path.as_ref() != path || metas[0].measured_env != env { return false; }
+    let list_group = if el.flags.has(crate::el::ElFlags::SELECTION_GROUP) { Some(path) } else { group };
+    match probe_parked_list(m, el, path, estimate, scroll, el_bound_w, list_group, tx, force_all, flow, &metas[0], 0) {
+        Ok(probe) => {
+            finalize_parked_probes(m, vec![probe], &metas);
+            el.cold_mut().virtual_flat = crate::el::VirtualFlat::Reuse(rows_id);
+            true
+        }
+        Err(maybe_w) => {
+            if let Some(w) = maybe_w { m.windowed.insert(path.to_owned(), w); }
+            false
+        }
+    }
+}
 #[cfg(test)]
 #[path = "keeps_tests.rs"]
 mod tests;

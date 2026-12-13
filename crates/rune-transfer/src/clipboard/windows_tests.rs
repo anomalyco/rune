@@ -63,7 +63,7 @@ fn unpack_dib_round_trips_pack_dibv5_with_mixed_and_zero_alpha() {
     let (w, h, decoded) = unpack_dib(&dib).expect("unpack packed DIBV5");
     let img = ClipboardImage::from_rgba(w, h, &decoded).expect("encode unpacked RGBA");
     assert_eq!(img.size(), (3, 2));
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(not(target_arch = "wasm32"), feature = "png"))]
     assert_eq!(rune_image::png_rgba8(img.png()).expect("decode PNG").into_raw(), rgba);
 }
 

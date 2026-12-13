@@ -448,6 +448,62 @@ pub(super) fn base_instance_descriptor(backends: wgpu::Backends) -> wgpu::Instan
     wgpu::InstanceDescriptor::new_without_display_handle()
 }
 
+/// Whether Android explicitly opted into `wgpu::InstanceFlags::DEBUG` via `WGPU_DEBUG` (truthy /
+/// `"1"` / `"true"`, matching pinned `wgpu-types` where `"0"` disables and non-empty non-falsy
+/// values enable) or `WGPU_INSTANCE_FLAGS` (case-insensitive token match for `"DEBUG"`).
+fn android_debug_opt_in(
+    wgpu_debug: Option<&str>,
+    wgpu_instance_flags: Option<&str>,
+) -> bool {
+    let debug_env = wgpu_debug.is_some_and(|raw| {
+        let trimmed = raw.trim();
+        !trimmed.is_empty()
+            && trimmed != "0"
+            && !trimmed.eq_ignore_ascii_case("false")
+            && !trimmed.eq_ignore_ascii_case("off")
+            && !trimmed.eq_ignore_ascii_case("no")
+    });
+    let flags_env = wgpu_instance_flags.is_some_and(|raw| {
+        raw.split(|c: char| matches!(c, ',' | '|' | ';' | '+' | ':') || c.is_ascii_whitespace())
+            .any(|token| token.eq_ignore_ascii_case("DEBUG"))
+    });
+    debug_env || flags_env
+}
+
+/// Resolves the `wgpu::InstanceFlags` for a new Rune instance from wgpu's build-config default.
+///
+/// Always strips `VALIDATION_INDIRECT_CALL` (Rune issues no indirect draws or dispatches) and sets
+/// `ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER` when `allow_noncompliant` is true. Desktop and Web
+/// targets keep their build-config `InstanceFlags` unchanged without reading environment
+/// overrides.
+///
+/// On Android, strips `DEBUG` by default so debug APKs do not enable `VK_EXT_debug_utils` and
+/// invoke `vkSetDebugUtilsObjectNameEXT` on every labelled resource, which triggers `SIGSEGV`
+/// inside Android Vulkan drivers and shims that advertise the extension without an initialized
+/// object-name table (#6788). `VALIDATION` is kept untouched, and Android developers can still
+/// opt back into `DEBUG` by setting `WGPU_DEBUG` (e.g. `1` / `true`) or naming `DEBUG` in
+/// `WGPU_INSTANCE_FLAGS`.
+pub(super) fn resolve_instance_flags(
+    mut flags: wgpu::InstanceFlags,
+    is_android: bool,
+    allow_noncompliant: bool,
+    wgpu_debug: Option<&str>,
+    wgpu_instance_flags: Option<&str>,
+) -> wgpu::InstanceFlags {
+    flags.remove(wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL);
+    if is_android {
+        if android_debug_opt_in(wgpu_debug, wgpu_instance_flags) {
+            flags.insert(wgpu::InstanceFlags::DEBUG);
+        } else {
+            flags.remove(wgpu::InstanceFlags::DEBUG);
+        }
+    }
+    if allow_noncompliant {
+        flags.insert(wgpu::InstanceFlags::ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER);
+    }
+    flags
+}
+
 /// Looks up or creates a cached native `wgpu::Instance`, scoping Linux GL-capable instances to
 /// the active display handle generation so Vulkan-only and lazy GL instances never collide,
 /// windowed apps bind to Wayland/X11 EGL, and headless work uses surfaceless EGL.
@@ -621,3 +677,7 @@ mod experimental_tests;
 #[cfg(test)]
 #[path = "policy/linux_gl_tests.rs"]
 mod linux_gl_policy_tests;
+
+#[cfg(test)]
+#[path = "policy/instance_flags_tests.rs"]
+mod instance_flags_tests;

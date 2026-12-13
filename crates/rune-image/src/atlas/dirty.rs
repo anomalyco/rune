@@ -143,7 +143,10 @@ impl ImageAtlas {
                 }
                 let same_format = matches!(
                     &frame.data,
-                    FrameData::Rgba(_, g) | FrameData::SharedRgba(_, g) if *g == slot.gamut
+                    FrameData::Rgba(_, g)
+                        | FrameData::SharedRgba(_, g)
+                        | FrameData::RgbaGpuOnly { bytes: Some(_), gamut: g, .. }
+                        if *g == slot.gamut
                 );
                 if !same_format || frame.data.slice(0, 0, slot.w, slot.h).is_none() {
                     return None;
@@ -173,6 +176,10 @@ impl ImageAtlas {
                 } else {
                     page.copy_subrect_cpu(slot_rect, [0, 0, sw, sh], bytes, |_| {});
                 }
+                if let FrameData::RgbaGpuOnly { bytes: Some(rgba), .. } = &data {
+                    page.record_cpu_gpu_only_pixels_write(slot_rect, rgba);
+                    self.has_cpu_page_data = true;
+                }
             } else if let Some(rects) = dirty_rects {
                 let Some(bytes) = data.slice(0, 0, sw, sh) else { continue };
                 for r in rects {
@@ -198,10 +205,7 @@ impl ImageAtlas {
             slot.upload_rev = self.next_upload_rev;
             slot.generation = generation;
             slot.last_frame = self.frame;
-            #[cfg(debug_assertions)]
-            {
-                self.copies += 1;
-            }
+            self.copies += 1;
             self.mark_page_dirty(page_idx);
             updated.push((id, generation));
         }

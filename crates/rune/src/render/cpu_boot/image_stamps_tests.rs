@@ -653,3 +653,60 @@ fn direct_data_mut_auto_bumps_content_gen_and_invalidates_cached_cpu_crop() {
     assert_eq!(painter.image_stamp_stats().bytes_hashed, 16 * 16 * 4);
     assert_eq!(pixel_bgra(&buf, w, 12, 12), [0, 255, 0, 255]); // BGRA green
 }
+
+#[test]
+fn cpu_painter_gpu_only_pixels_retains_on_cpu_backing_and_recovers_after_gpu_release() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let (w, h) = (32u32, 32u32);
+    let clear = [0.0, 0.0, 0.0, 1.0];
+    let atlas = Atlas::new();
+
+    // 1. Default Backing::Cpu (CpuPainter / handover): paints exact pixels and keeps CPU bytes.
+    let cpu_px = Pixels::from_rgba_gpu_only(16, 16, [200, 40, 60, 255].repeat(16 * 16));
+    let mut cpu_images = ImageAtlas::default();
+    let cpu_slot = cpu_images.place(&cpu_px, [16.0, 16.0]).expect("place in CPU backing");
+    let cpu_insts = [image_inst(cpu_slot.page, [0.0, 0.0, 16.0, 16.0], cpu_slot.rect.map(|v| v as f32))];
+    let mut painter = CpuPainter::new(1);
+    let mut buf = vec![0u8; (w * h * 4) as usize];
+    painter
+        .paint(&Scene::new(&cpu_insts, &atlas, &cpu_images, (w, h), clear).srgb_blend(true), &mut Target::new(&mut buf, w, h))
+        .expect("CPU backing paint");
+    let px_bgra = pixel_bgra(&buf, w, 8, 8);
+    assert!(px_bgra[2] > 180 && px_bgra[0] > 40, "CPU backing paints exact pixels: {px_bgra:?}");
+    assert!(cpu_px.with_rgba(|_, _, _| ()).is_some(), "Backing::Cpu retains GPU-only CPU bytes");
+    assert!(!cpu_px.needs_reload());
+
+    // 2. Backing::Gpu after upload release: CpuPainter read_page_rgba() triggers reload and recovers.
+    let gpu_px = Pixels::from_rgba_gpu_only(16, 16, [200, 40, 60, 255].repeat(16 * 16));
+    let reloads = Arc::new(AtomicUsize::new(0));
+    let reloads_cb = Arc::clone(&reloads);
+    gpu_px.on_reload(move |_| {
+        reloads_cb.fetch_add(1, Ordering::SeqCst);
+    });
+    let mut gpu_images = ImageAtlas::default();
+    gpu_images.set_backing(Backing::Gpu);
+    let gpu_slot = gpu_images.place(&gpu_px, [16.0, 16.0]).expect("place in GPU backing");
+    gpu_images.drain_page_uploads(gpu_slot.page, false, |_, _, _, _, _| {});
+    assert!(gpu_px.with_rgba(|_, _, _| ()).is_none());
+
+    let gpu_insts = [image_inst(gpu_slot.page, [0.0, 0.0, 16.0, 16.0], gpu_slot.rect.map(|v| v as f32))];
+    let mut gpu_painter = CpuPainter::new(1);
+    let mut gpu_buf = vec![0u8; (w * h * 4) as usize];
+    gpu_painter
+        .paint(&Scene::new(&gpu_insts, &atlas, &gpu_images, (w, h), clear).srgb_blend(true), &mut Target::new(&mut gpu_buf, w, h))
+        .expect("frame 1 fallback paint");
+    assert_eq!(pixel_bgra(&gpu_buf, w, 8, 8), [0, 0, 0, 255], "draws transparent before resupply");
+    assert!(gpu_px.needs_reload(), "read_page_rgba fallback must latch needs_reload");
+    assert_eq!(reloads.load(Ordering::SeqCst), 1);
+
+    gpu_px.set_gpu_only(16, 16, [200, 40, 60, 255].repeat(16 * 16));
+    assert!(!gpu_px.needs_reload());
+    let p2 = gpu_painter
+        .paint(&Scene::new(&gpu_insts, &atlas, &gpu_images, (w, h), clear).srgb_blend(true), &mut Target::new(&mut gpu_buf, w, h))
+        .expect("frame 2 recovered paint");
+    assert!(p2.dirty_tiles > 0);
+    let recovered = pixel_bgra(&gpu_buf, w, 8, 8);
+    assert!(recovered[2] > 180 && recovered[0] > 40, "re-supplied pixel must paint: {recovered:?}");
+}

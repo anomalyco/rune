@@ -1,0 +1,1 @@
+- Keep visible rows in place as long virtual folds close, update scroll thumbs with the kept viewport, and finish folds at the lower clip edge. Refreshes preserve closing space and fades. Streaming Markdown tables wrap at the drawn column width, Mermaid labels and arrows follow moving nodes, and playground replays start on their first frame.

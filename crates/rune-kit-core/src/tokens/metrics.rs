@@ -56,6 +56,12 @@ pub struct ButtonMetrics {
     /// Padding left and right of the label.
     pub padding_x: f32,
     pub radius: f32,
+    /// Square icon view-box size, in points.
+    ///
+    /// Built-in kit icons include ~2–4 units of optical padding on their 16-unit grid, so their
+    /// visible strokes sit well inside the view box. Themes using custom edge-to-edge icon sets
+    /// should override `icon` to smaller values (~60% of button size, e.g. `10 / 12 / 14 / 16 / 20`
+    /// across `Mini`–`ExtraLarge`).
     pub icon: f32,
 }
 
@@ -95,7 +101,12 @@ pub struct IconButtonMetrics {
     /// Width and height of the square button, in points.
     pub size: f32,
     pub radius: f32,
-    /// Glyph size, in points.
+    /// Square icon view-box size, in points.
+    ///
+    /// Built-in kit icons include ~2–4 units of optical padding on their 16-unit grid, so the
+    /// default `12 / 16 / 16 / 16 / 18` pt view boxes leave visual margin around the drawn
+    /// strokes. Themes using custom edge-to-edge icon sets should override `icon` to smaller
+    /// values (~60% of button `size`, e.g. `10 / 12 / 14 / 16 / 20` across `Mini`–`ExtraLarge`).
     pub icon: f32,
 }
 
@@ -242,6 +253,12 @@ pub struct Metrics {
     /// Active 12/24-hour preference stored by [`Kit::with_hour_cycle`] or propagated from
     /// [`KitEnv::hour_cycle`](crate::KitEnv::hour_cycle); `None` means [`HourCycle::H24`](crate::HourCycle::H24).
     pub(crate) hour_cycle: Option<crate::HourCycle>,
+    /// Whether the 280 pt-default form controls ([`TextInput`](crate::TextInput),
+    /// [`TextArea`](crate::TextArea), [`Select`](crate::Select) with
+    /// [`SelectAppearance::Field`](crate::SelectAppearance::Field), and
+    /// [`Combobox`](crate::Combobox)) fill their parent container width when no explicit width is
+    /// set. Set by [`Kit::with_fill_fields`]; `false` by default.
+    pub(crate) fill_fields: bool,
 }
 
 impl Kit {

@@ -89,6 +89,52 @@ impl HeadlessWake {
     }
 }
 
+/// Enters headless mode for `scope`, engaging process-level lazy handoff entry
+/// (`enter_if_not_yet()` + `ready_signal::run_starts`) strictly before any app factory or
+/// headless session runs so user code never touches storage before Linux `'G'`.
+#[cfg(any(feature = "tooling", debug_assertions))]
+pub(crate) fn enter_headless_scope(scope: RunScope) -> Option<HeadlessScopeGuard> {
+    match scope {
+        RunScope::Scoped => Some(HeadlessScopeGuard::enter()),
+        RunScope::Process => {
+            #[cfg(not(test))]
+            rune_core::headless::set_headless(true);
+            #[cfg(test)]
+            rune_core::headless::set_headless_for_thread(Some(true));
+            #[cfg(all(not(test), feature = "media"))]
+            crate::audio::set_headless_audio(true);
+            #[cfg(all(test, feature = "media"))]
+            crate::audio::set_headless_audio_for_thread(Some(true));
+            #[cfg(not(target_arch = "wasm32"))]
+            enter_process_headless_handoff();
+            None
+        }
+    }
+}
+
+/// Lazy handoff pipe entry and startup clock anchor for process-level headless runs (both
+/// single-window `App::run` and multi-window `run_windows*` / `--desktop` / `--inspect-socket`).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn enter_process_headless_handoff() {
+    #[cfg(not(test))]
+    if !crate::tooling::headless_run::is_scoped() {
+        rune_core::handoff::enter_if_not_yet();
+        crate::platform::ready_signal::run_starts();
+    }
+}
+
+/// Signals process-level headless readiness (`'R'` + optional `$RUNE_READY_DIR`, without triggering
+/// `image_pages::first_frame`) as soon as Frame 1 / initial headless setup completes.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn signal_process_headless_ready() {
+    #[cfg(not(test))]
+    if !crate::tooling::headless_run::is_scoped() {
+        crate::platform::ready_signal::note_ready(
+            crate::platform::ready_signal::ReadySource::Headless,
+        );
+    }
+}
+
 fn wait_for_profiler() -> Instant {
     // RUNE_HEADLESS_WAIT=SECS holds the run before it starts, so a sampling profiler can attach.
     #[cfg(not(target_arch = "wasm32"))]
@@ -120,6 +166,7 @@ pub fn headless<S: 'static>(app: crate::app::App<S>, args: Args) {
 pub(crate) fn try_headless<S: 'static>(mut app: crate::app::App<S>, args: Args) -> Result<(), StartError> {
     crate::render::discard_prewarm();
     let _opened = OpenedGuard::new();
+    let primary_key = app.primary_window_key().to_owned();
     if app.windows.is_empty() && !app.has_pending_headless_overlays() && args.desktop.is_none() {
         let scale = args.scale.unwrap_or(2.0);
         let script = try_read_script(&args).map_err(StartError::Headless)?;
@@ -128,18 +175,21 @@ pub(crate) fn try_headless<S: 'static>(mut app: crate::app::App<S>, args: Args) 
         crate::window::displays::remember(&displays);
         if args.list_windows {
             if args.scene.is_some() {
-                let main = crate::WindowSpec::from_app("main", app).into();
-                return list_windows_with_scene(vec![main], &args, scale);
+                let main = crate::WindowSpec::from_app(primary_key, app).into();
+                list_windows_with_scene(vec![main], &args, scale)?;
+            } else {
+                println!("{primary_key}");
             }
-            println!("main");
+            #[cfg(not(target_arch = "wasm32"))]
+            signal_process_headless_ready();
             return Ok(());
         }
         let options = app.window_options.clone();
-        return headless_window_spec_keyed("main".into(), app, options, None, false, args, scale);
+        return headless_window_spec_keyed(primary_key, app, options, None, false, args, scale);
     }
     let windows = std::mem::take(&mut app.windows);
     let accessory = app.accessory;
-    let main = crate::WindowSpec::from_app("main", app).into();
+    let main = crate::WindowSpec::from_app(primary_key, app).into();
     try_headless_multi(main, windows, args, accessory)
 }
 
@@ -159,13 +209,28 @@ pub(crate) fn headless_window_spec_keyed<S: 'static>(
             app.spec.size = (w as f32 / scale, h as f32 / scale);
         }
         if args.html.is_some() {
-            return crate::tooling::html::export(app, &key, &args);
+            crate::tooling::html::export(app, &key, &args)?;
+            #[cfg(not(target_arch = "wasm32"))]
+            signal_process_headless_ready();
+            return Ok(());
         }
-        if super::discovery::list(&mut app, &args).map_err(StartError::Headless)? { return Ok(()); }
-        if args.plan.is_some() { return plan::run(key, app, options, handle, secondary, args, scale); }
+        if super::discovery::list(&mut app, &args).map_err(StartError::Headless)? {
+            #[cfg(not(target_arch = "wasm32"))]
+            signal_process_headless_ready();
+            return Ok(());
+        }
+        if args.plan.is_some() {
+            plan::run(key, app, options, handle, secondary, args, scale)?;
+            #[cfg(not(target_arch = "wasm32"))]
+            signal_process_headless_ready();
+            return Ok(());
+        }
         #[cfg(feature = "hot")]
         if args.snap_on_patch.is_some() {
-            return crate::hot::snap_window(app, args).map_err(StartError::Headless);
+            crate::hot::snap_window(app, args).map_err(StartError::Headless)?;
+            #[cfg(not(target_arch = "wasm32"))]
+            signal_process_headless_ready();
+            return Ok(());
         }
     } else if args.html.is_some() || args.list_scenes || args.list_stories.is_some() || args.plan.is_some() {
         return Err(StartError::Headless(format!("no window {:?}; use --list-windows", args.window.as_deref().unwrap_or(""))));
@@ -240,9 +305,10 @@ pub(crate) fn list_windows_with_scene(windows: Vec<crate::AnyWindowSpec>, args: 
 
 #[cfg(test)]
 pub(crate) fn headless_configured<S: 'static>(app: crate::app::App<S>, args: Args, transparent: bool) {
+    let primary_key = app.primary_window_key().to_owned();
     let options = crate::WindowOptions { transparent, ..app.window_options.clone() };
     let scale = args.scale.unwrap_or(2.0);
-    if let Err(error) = headless_window_spec_keyed("main".into(), app, options, None, false, args, scale) {
+    if let Err(error) = headless_window_spec_keyed(primary_key, app, options, None, false, args, scale) {
         panic!("{}", error.message());
     }
 }

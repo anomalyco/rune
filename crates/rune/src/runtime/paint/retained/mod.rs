@@ -379,16 +379,10 @@ impl RuntimeCore {
         let early_fallback = detected
             .first_unsupported()
             .or_else(|| baked.and_then(|b| b.reason_override));
-        if early_fallback.is_none()
-            && self.try_passthrough_ineligible_scrollport_open(
-                i,
-                &spec,
-                stationary_scrollport,
-                has_pose_blocking_descendants,
-                args.layer_depth,
-                duplicate_id,
-            )
-        {
+        if self.try_passthrough_ineligible_scrollport_open(
+            i, &spec, baked_offset, stationary_scrollport, has_pose_blocking_descendants,
+            args.layer_depth, duplicate_id, detected, early_fallback, baked.is_some(),
+        ) {
             return;
         }
         // Keep a stationary scroll viewport's own background, border, shadows, and root wheel/hit
@@ -422,6 +416,9 @@ impl RuntimeCore {
                     *visible = true;
                     self.paint.seen.set(i, true);
                 }
+            }
+            if early_fallback.is_none() {
+                self.paint.keep.retained.begin_open_capture();
             }
             self.paint.keep.cycles.begin_retained_capture();
         }
@@ -609,6 +606,10 @@ impl RuntimeCore {
             }
         }
         if let Some(reason) = traits.first_unsupported() {
+            if cap.fixed_viewport_box && self.retained_presenter_scroll_idle(&cap.spec) {
+                self.close_passthrough_ineligible_scrollport(cap, traits, reason, true);
+                return;
+            }
             if cap.cycles_active {
                 self.paint.keep.cycles.end_retained_capture(false);
             }
@@ -625,14 +626,15 @@ impl RuntimeCore {
         let virtual_window =
             self.build_virtual_window_certificate(&cap, base_scroll_offset, &mut painted_coverage);
         if self.should_passthrough_ineligible_scrollport_close(&cap, &painted_coverage) {
-            if cap.cycles_active {
-                self.paint.keep.cycles.end_retained_capture(false);
-            }
-            self.invalidate_retained_keep_capture(&cap);
-            self.apply_retained_fallback(
+            let memoize = painted_coverage.has_inner_layers_or_effects
+                || painted_coverage.enclosing_layer_depth > 0
+                || painted_coverage.clip_provenance
+                    != crate::present::ClipProvenance::ProvenFixedRect;
+            self.close_passthrough_ineligible_scrollport(
                 cap,
                 LayerTraits::SUPPORTED_2D,
                 crate::present::FallbackReason::StickyOverlap,
+                memoize,
             );
             return;
         }

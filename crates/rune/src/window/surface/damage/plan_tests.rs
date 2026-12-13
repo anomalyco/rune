@@ -187,3 +187,18 @@ fn surface_rects_keep_stationary_frames_quiet_and_localize_advancing_surfaces() 
         .into_plan();
     assert_eq!(p4, Plan::All("most of it changed"));
 }
+
+#[test]
+fn note_whole_updates_shape_and_atlas_baseline_without_diffing() {
+    let size = (1000, 800);
+    let clear = [0.06, 0.07, 0.09, 1.0];
+    let atlas = GlyphAtlas { resets: 2, rasterized: 17, dirty_rows: false, pending_fills: false };
+    let mut damage = Damage::default();
+    assert!(!damage.current(size, clear, 3));
+
+    damage.note_whole(size, clear, 3, atlas, [0.25, 0.75]);
+    assert!(damage.current(size, clear, 3));
+    assert!(!damage.synthetic_present);
+    assert_eq!(damage.seen, None);
+    assert!(damage.scratch.counts_is_empty());
+}

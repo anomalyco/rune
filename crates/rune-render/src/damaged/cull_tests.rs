@@ -711,3 +711,96 @@ fn prefix_bounded_cull_scratch_fails_closed_on_mismatched_baseline_or_untagged_c
         units(&insts, size).expect("parity after abandoned frame")
     );
 }
+
+#[test]
+fn cull_scratch_patches_over_half_dirty_blocks_in_place_preserving_skip_prefix() {
+    let size = (1280u32, 720u32);
+    let rects = [[0i32, 0, 260, 720], [260, 640, 1260, 720]];
+    let mut insts: Vec<Instance> = (0..1280usize)
+        .map(|i| rect_inst([(i % 32) as f32 * 36.0, (i / 32) as f32 * 16.0, 24.0, 14.0]))
+        .collect();
+    // Plain inline rectangular clip layer wrapping the scrollport (indices 256..=1279).
+    insts[256] = Instance::begin_layer([260.0, 48.0, 1000.0, 652.0], [260.0, 48.0, 1260.0, 700.0], LayerSpec::default());
+    insts[1279] = Instance::end_layer();
+
+    let mut scratch = CullScratch::default();
+    let mut active = None;
+    let id_of = |slice: &[Instance]| (slice.as_ptr().addr(), slice.len());
+
+    scratch.set_pending_verified_prefix(0, 100, id_of(&insts), 0);
+    let _ = scratch.cull_instances(&mut active, &insts, size, &rects).expect("seed");
+    assert_eq!(scratch.full_rebuilds, 1);
+
+    // Shift > 60% of blocks (13 of 20 blocks: indices 320..1152) while preserving [0..5) blocks.
+    for inst in &mut insts[320..1152] {
+        inst.rect[1] -= 24.0;
+    }
+    scratch.set_pending_verified_prefix(100, 101, id_of(&insts), 320);
+    let (got_runs, got_layers) = scratch
+        .cull_instances(&mut active, &insts, size, &rects)
+        .expect("in-place >50% dirty patch");
+    assert_eq!(scratch.full_rebuilds, 1, "must patch >50% dirty blocks without full rebuild");
+    assert_eq!(scratch.patched_blocks, 13);
+    assert_eq!(scratch.skipped_blocks, 5);
+    let exp_units = units(&insts, size).expect("fresh units");
+    let (_, exp_runs, exp_layers) = cull_runs(&insts, &exp_units, &rects, &[]);
+    assert_eq!(scratch.units, exp_units);
+    assert_eq!((&*got_runs, got_layers), (&*exp_runs, exp_layers));
+}
+
+#[test]
+fn cull_scratch_length_change_retains_certified_prefix_without_full_rebuild() {
+    let size = (1280u32, 720u32);
+    let rects = [[0i32, 0, 260, 720], [260, 600, 1260, 720]];
+    let mut insts: Vec<Instance> = (0..1280usize)
+        .map(|i| rect_inst([(i % 32) as f32 * 36.0, (i / 32) as f32 * 16.0, 24.0, 14.0]))
+        .collect();
+    // Closed opacity layer in sidebar prefix (block 0) + open plain inline clip layer crossing skip_blocks (256..).
+    insts[12] = opacity_layer([16.0, 16.0, 80.0, 60.0]);
+    insts[24] = Instance::end_layer();
+    insts[256] = Instance::begin_layer([260.0, 48.0, 1000.0, 652.0], [260.0, 48.0, 1260.0, 700.0], LayerSpec::default());
+    insts[1279] = Instance::end_layer();
+
+    let mut scratch = CullScratch::default();
+    let mut active = None;
+    let id_of = |slice: &[Instance]| (slice.as_ptr().addr(), slice.len());
+
+    scratch.set_pending_verified_prefix(0, 200, id_of(&insts), 0);
+    let _ = scratch.cull_instances(&mut active, &insts, size, &rects).expect("seed");
+    assert_eq!(scratch.full_rebuilds, 1);
+
+    // Grow stream (+48 instances inside open plain scrollport layer) with certified prefix 320 (5 blocks).
+    insts.pop(); // remove old LayerEnd
+    for k in 0..48usize {
+        insts.push(rect_inst([280.0 + (k % 16) as f32 * 24.0, 620.0 + (k / 16) as f32 * 18.0, 20.0, 14.0]));
+    }
+    insts.push(Instance::end_layer());
+    let shift_end = insts.len() - 1;
+    for inst in &mut insts[320..shift_end] {
+        inst.rect[1] -= 18.0;
+    }
+    scratch.set_pending_verified_prefix(200, 201, id_of(&insts), 320);
+    let (got_grow, grow_layers) = scratch
+        .cull_instances(&mut active, &insts, size, &rects)
+        .expect("grow retaining prefix");
+    assert_eq!(scratch.full_rebuilds, 1, "length grow with certified prefix must not full-rebuild from 0");
+    assert_eq!(scratch.skipped_blocks, 5);
+    let exp_grow_units = units(&insts, size).expect("fresh grow units");
+    let (_, exp_grow_runs, exp_grow_layers) = cull_runs(&insts, &exp_grow_units, &rects, &[]);
+    assert_eq!(scratch.units, exp_grow_units);
+    assert_eq!((&*got_grow, grow_layers), (&*exp_grow_runs, exp_grow_layers));
+
+    // Shrink stream back (-80 instances) while retaining the same certified prefix 320 (5 blocks).
+    insts.truncate(1247);
+    insts.push(Instance::end_layer());
+    scratch.set_pending_verified_prefix(201, 202, id_of(&insts), 320);
+    let (got_shrink, shrink_layers) = scratch
+        .cull_instances(&mut active, &insts, size, &rects)
+        .expect("shrink retaining prefix");
+    assert_eq!(scratch.full_rebuilds, 1, "length shrink with certified prefix must not full-rebuild from 0");
+    assert_eq!(scratch.skipped_blocks, 10);
+    let exp_shrink_units = units(&insts, size).expect("fresh shrink units");
+    let (_, exp_shrink_runs, exp_shrink_layers) = cull_runs(&insts, &exp_shrink_units, &rects, &[]);
+    assert_eq!(scratch.units, exp_shrink_units);
+    assert_eq!((&*got_shrink, shrink_layers), (&*exp_shrink_runs, exp_shrink_layers));
+}

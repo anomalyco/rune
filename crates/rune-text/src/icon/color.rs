@@ -117,6 +117,18 @@ struct Entry {
 
 impl ColorIcons {
     #[inline]
+    pub(crate) fn estimated_bytes(&self) -> usize {
+        let dyn_bytes = if self.dynamic_kinds.is_empty() {
+            0
+        } else {
+            self.dynamic_kinds
+                .capacity()
+                .saturating_mul(std::mem::size_of::<(u64, (Kind, bool))>())
+        };
+        self.bytes.saturating_add(dyn_bytes)
+    }
+
+    #[inline]
     fn sync_gauge(&mut self) {
         sync_gauge_parts(&mut self.gauge, self.bytes, &self.dynamic_kinds);
     }

@@ -15,7 +15,10 @@ use super::super::app::HeadlessRenderArgs;
 use super::super::report_traffic_light_overlaps;
 #[cfg(feature = "frame-profile")]
 use super::frame_cpu_ms;
-use super::{FrameShot, HeadlessFrame, PreparedGpuFrame, PreparedHeadlessFrame, SETTLE_PASSES, step_window_frame, take_window_frame};
+use super::{
+    FrameShot, HeadlessFrame, PreparedCpuFrame, PreparedGpuFrame, PreparedHeadlessFrame,
+    SETTLE_PASSES, should_skip_raster_frame, step_window_frame, take_window_frame,
+};
 
 impl<F: FnMut(FrameShot, crate::tooling::record::DecodedFrame) -> Result<(), String>> FrameHost for HeadlessFrame<'_, '_, F> {
     type Drawable = ();
@@ -145,20 +148,73 @@ impl<F: FnMut(FrameShot, crate::tooling::record::DecodedFrame) -> Result<(), Str
     }
 
     #[inline]
-    fn prepare_render(&mut self, _drawable: (), _info: &mut StepInfo) -> RenderPrep<PreparedHeadlessFrame> {
-        if self.state.gpu.is_none() {
-            let need_gpu = self.state.has_comp || self.app.rt().has_pending_frame_captures();
-            if !need_gpu {
-                self.want_pixels = false;
-                self.first_pixels = false;
-                return RenderPrep::Ready(PreparedHeadlessFrame::NoGpu);
+    fn prepare_render(&mut self, _drawable: (), info: &mut StepInfo) -> RenderPrep<PreparedHeadlessFrame> {
+        let shot = self.state.frame_shot(self.k);
+        let first_pixels = self.state.args.first_pixels && self.k == 0;
+        let want_pixels = shot.dump || shot.video || shot.sink || shot.snap || first_pixels;
+        let in_gpu_sink_range = self.state.has_gpu_sink()
+            && self.k >= self.state.start_frame
+            && self.k < self.state.start_frame.saturating_add(self.state.frames);
+        let has_pending_captures = self.app.rt().has_pending_frame_captures();
+        if should_skip_raster_frame(
+            want_pixels,
+            in_gpu_sink_range,
+            self.state.has_comp,
+            has_pending_captures,
+            self.state.has_sink,
+            self.state.has_gpu_sink(),
+            self.state.args,
+        ) {
+            if let Some(g) = self.state.gpu.as_mut() {
+                g.renderer.disarm_damage();
+                if let Some((ov, _)) = g.overlay.as_mut() {
+                    let _mask = crate::frame::stage::mask_outer_scope();
+                    let rt = self.app.rt();
+                    let surface_dark = rt.effective_color_scheme().surface_dark(rt.backdrop_dark(), self.state.dark);
+                    let _ = ov.frame(self.real_t, info.dt, surface_dark);
+                }
+            } else if let Some(c) = self.state.cpu.as_mut() {
+                c.tick_overlay_only(self.app.rt(), self.real_t, info.dt, self.state.dark);
             }
-            if let Err(err) = self.state.ensure_gpu(self.app, None, None) {
+            self.want_pixels = false;
+            self.first_pixels = false;
+            return RenderPrep::Ready(PreparedHeadlessFrame::NoGpu);
+        }
+        if self.state.gpu.is_none() && self.state.cpu.is_none() {
+            let res = if self.state.has_comp {
+                self.state
+                    .ensure_gpu_with_policy(self.app, None, None, true)
+                    .map_err(super::HeadlessGpuInitError::into_message)
+            } else {
+                self.state.ensure_pixel_backend(self.app)
+            };
+            if let Err(err) = res {
                 self.state.record_error(err);
                 self.want_pixels = false;
                 self.first_pixels = false;
                 return RenderPrep::Ready(PreparedHeadlessFrame::NoGpu);
             }
+        }
+        let blocker = self.state.cpu.as_mut().and_then(|c| c.prepare_and_check_blocker(self.app.rt_mut()));
+        if let Some(hard) = blocker
+            && let Err(err) = self.state.promote_cpu_to_gpu(self.app)
+        {
+            self.state.record_error(format!(
+                "CPU renderer cannot draw {} and GPU promotion failed: {err}",
+                hard.name()
+            ));
+            self.want_pixels = false;
+            self.first_pixels = false;
+            return RenderPrep::Ready(PreparedHeadlessFrame::NoGpu);
+        }
+        if self.state.cpu.is_some() {
+            let s = &*self.state;
+            let chrome = (want_pixels && s.args.chrome_overlay).then(|| self.app.rt().headless_chrome_current());
+            self.want_pixels = want_pixels;
+            self.first_pixels = first_pixels;
+            return RenderPrep::Ready(PreparedHeadlessFrame::Cpu(PreparedCpuFrame {
+                shot: FrameShot { shot, chrome, size: s.size, wp: s.wp, hp: s.hp, time_s: self.real_t },
+            }));
         }
         let _upload = crate::frame::stage::StageGuard::enter(crate::frame::stage::FrameStage::Upload);
         let s = &mut *self.state;
@@ -168,9 +224,6 @@ impl<F: FnMut(FrameShot, crate::tooling::record::DecodedFrame) -> Result<(), Str
             prepare_gpu_resources(&mut g.renderer, &g.gpu, self.app.rt_mut(), (wp, hp), false);
             g.gpu.device.create_command_encoder(&Default::default())
         };
-        let shot = s.frame_shot(self.k);
-        let first_pixels = s.args.first_pixels && self.k == 0;
-        let want_pixels = shot.dump || shot.video || shot.sink || shot.snap || first_pixels;
         let (gpu_frame, copy_for_implicit_snap) = s.acquire_gpu_frame(self.k, self.real_t, want_pixels);
         let chrome = (want_pixels && s.args.chrome_overlay).then(|| self.app.rt().headless_chrome_current());
         self.want_pixels = want_pixels;
@@ -190,18 +243,58 @@ impl<F: FnMut(FrameShot, crate::tooling::record::DecodedFrame) -> Result<(), Str
         if s.error.is_some() {
             return false;
         }
-        let PreparedHeadlessFrame::Gpu(prepared) = prepared else {
-            if !s.crop_locked && self.k >= s.start_frame {
-                match crop::clip_rect_for(self.app.rt(), s.args, s.scale, (s.wp, s.hp), s.has_sink) {
-                    Ok(rect) => {
-                        s.clip_crop.set(rect);
-                        if let Some(trace) = &mut s.trace { trace.crop(rect, s.scale); }
+        let prepared = match prepared {
+            PreparedHeadlessFrame::NoGpu => {
+                if !s.crop_locked && self.k >= s.start_frame {
+                    match crop::clip_rect_for(self.app.rt(), s.args, s.scale, (s.wp, s.hp), s.has_sink) {
+                        Ok(rect) => {
+                            s.clip_crop.set(rect);
+                            if let Some(trace) = &mut s.trace { trace.crop(rect, s.scale); }
+                        }
+                        Err(err) => s.record_error(err),
                     }
-                    Err(err) => s.record_error(err),
+                    s.crop_locked = true;
                 }
-                s.crop_locked = true;
+                return false;
             }
-            return false;
+            PreparedHeadlessFrame::Cpu(prepared) => {
+                let res = {
+                    let c = s.cpu.as_mut().unwrap();
+                    c.paint_runtime(self.app.rt_mut())
+                };
+                if let Err(hard) = res {
+                    s.record_error(format!(
+                        "headless CPU renderer could not paint frame ({})",
+                        hard.name()
+                    ));
+                    return false;
+                }
+                #[cfg(test)]
+                super::super::run_pool::note_headless_raster_frame();
+                s.target_rendered_frame = Some(self.k);
+                {
+                    let c = s.cpu.as_ref().unwrap();
+                    c.answer_captures(self.app.rt_mut(), s.scale);
+                }
+                if !s.crop_locked && self.k >= s.start_frame {
+                    match crop::clip_rect_for(self.app.rt(), s.args, s.scale, (s.wp, s.hp), s.has_sink) {
+                        Ok(rect) => {
+                            s.clip_crop.set(rect);
+                            if let Some(trace) = &mut s.trace { trace.crop(rect, s.scale); }
+                        }
+                        Err(err) => s.record_error(err),
+                    }
+                    s.crop_locked = true;
+                }
+                if prepared.shot.shot.snap {
+                    match crop::snap_rect(self.app.rt(), s.args, s.scale, (s.wp, s.hp)) {
+                        Ok(rect) => s.snap_crop.set(rect),
+                        Err(err) => s.record_error(err),
+                    }
+                }
+                return false;
+            }
+            PreparedHeadlessFrame::Gpu(prepared) => prepared,
         };
         let _encode = crate::frame::stage::StageGuard::enter(crate::frame::stage::FrameStage::Encode);
         let hdr_encode = s.has_hdr_gpu_encode();
@@ -314,11 +407,14 @@ impl<F: FnMut(FrameShot, crate::tooling::record::DecodedFrame) -> Result<(), Str
             }
         }
         s.run_gpu_before_submit(&mut prepared.encoder, prepared.gpu_frame.as_ref());
+        #[cfg(test)]
+        super::super::run_pool::note_headless_raster_frame();
+        s.target_rendered_frame = Some(self.k);
         comp_animating
     }
 
     #[inline]
-    fn submit_and_present(&mut self, prepared: PreparedHeadlessFrame, _info: &StepInfo) -> Instant {
+    fn submit_and_present(&mut self, prepared: PreparedHeadlessFrame, info: &StepInfo) -> Instant {
         let s = &mut *self.state;
         if s.error.is_some() {
             return crate::time::now();
@@ -326,6 +422,22 @@ impl<F: FnMut(FrameShot, crate::tooling::record::DecodedFrame) -> Result<(), Str
         match prepared {
             PreparedHeadlessFrame::NoGpu => {
                 self.encoded_stamp = s.reports.stamp();
+            }
+            PreparedHeadlessFrame::Cpu(prepared) => {
+                self.encoded_stamp = s.reports.stamp();
+                if self.want_pixels {
+                    let opacity = self.app.overlay_opacity();
+                    let rgba = {
+                        let c = s.cpu.as_mut().unwrap();
+                        c.to_srgb_rgba8(self.app.rt(), self.real_t, info.dt, s.dark, opacity)
+                    };
+                    let frame = crate::tooling::record::DecodedFrame {
+                        rgba8: Some(rgba),
+                        rgba16le: None,
+                        color: crate::image::ColorInfo::default(),
+                    };
+                    self.pending_cpu_frame = Some((prepared.shot, frame));
+                }
             }
             PreparedHeadlessFrame::Gpu(prepared) => {
                 {
@@ -385,7 +497,8 @@ impl<F: FnMut(FrameShot, crate::tooling::record::DecodedFrame) -> Result<(), Str
                 events: self.fp_events,
                 allocations: procwatch::alloc::thread_allocations() - self.fp_alloc0,
                 commits: rt.stats.commits - self.fp_commits0,
-                why: rt.take_commit_why(),
+                // The gate reads and clears the same reasons after the profile.
+                why: if s.gate.is_some() { rt.commit.commit_why() } else { rt.take_commit_why() },
                 shaped: rt.stats.shaped,
                 animating: info.animating,
                 cpu_ms,
@@ -412,7 +525,25 @@ impl<F: FnMut(FrameShot, crate::tooling::record::DecodedFrame) -> Result<(), Str
         if s.error.is_some() {
             return;
         }
-        if self.first_pixels {
+        if let Some((shot, frame)) = self.pending_cpu_frame.take() {
+            if self.first_pixels {
+                use std::io::Write as _;
+                let marker = json!({
+                    "headless_ms": s.launched.elapsed().as_secs_f64() * 1000.0,
+                    "state_ms": s.state_ms,
+                    "runtime_ms": s.runtime_ms,
+                    "gpu_init_ms": s.init_ms,
+                    "frame_cpu_ms": ms,
+                    "readback_ms": 0.0,
+                    "pixel_bytes": frame.byte_len(),
+                });
+                println!("rune-first-pixels {marker}");
+                std::io::stdout().flush().ok();
+            }
+            if let Err(err) = (self.deliver)(shot, frame) {
+                s.record_error(err);
+            }
+        } else if self.first_pixels {
             s.finish_first_pixels_readback(ms, self.deliver);
         } else if self.want_pixels {
             s.poll_ready_readbacks(self.deliver);

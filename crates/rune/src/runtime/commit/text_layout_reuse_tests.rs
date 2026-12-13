@@ -6,6 +6,7 @@ use crate::{Cx, El, Env, GrowthSpec, Runtime, ScrollSpec, TextEdit, TextStyle, c
 
 use super::relayout::take_lay_out_text_calls;
 use super::{MRect, can_keep_reused_text_layout, seq_columns_height_changed};
+use crate::runtime::tracks;
 use crate::runtime::types::Node;
 
 fn node_by_key<'a, S: 'static>(rt: &'a Runtime<S>, key: &str) -> &'a Node {
@@ -424,14 +425,9 @@ fn text_epoch_bump_invalidates_reused_memo_text_and_bumps_paint_epoch() {
 
 #[test]
 fn global_set_language_invalidates_reused_memo_han_label_on_non_text_sibling_update() {
-    struct ResetLang;
-    impl Drop for ResetLang {
-        fn drop(&mut self) {
-            crate::text::set_language(None);
-        }
-    }
-    let _reset = ResetLang;
-    crate::text::set_language(None);
+    // Scope language changes to this thread so `solve()` -> `sync_external_fonts()` ->
+    // `follow_language()` is tested without mutating process-wide language state on other threads.
+    let lang = crate::text::ThreadLanguageGuard::new();
 
     #[derive(Clone)]
     struct State {
@@ -455,8 +451,8 @@ fn global_set_language_invalidates_reused_memo_han_label_on_non_text_sibling_upd
     let han0 = (node_by_key(&rt, "han_label").text_layout().unwrap().clone(), node_by_key(&rt, "han_label").epoch);
     assert_eq!(node_by_key(&rt, "han_label").text_epoch(), epoch0);
 
-    // Change global language without calling per-instance `set_language` or touching any text node.
-    crate::text::set_language(Some("ja"));
+    // Change language externally without calling per-instance `set_language` or touching any text node.
+    lang.set(Some("ja"));
 
     // Only a non-text sibling changes: `solve()` must sync external language before checking text_epoch.
     rt.update(|s, _| s.spacer_h = 20.0);
@@ -464,7 +460,7 @@ fn global_set_language_invalidates_reused_memo_han_label_on_non_text_sibling_upd
     assert_eq!(rt.paint_keep_mismatches(), 0);
 
     let epoch1 = rt.text.text_epoch();
-    assert_ne!(epoch1, epoch0, "global set_language must advance text_epoch via sync_external_fonts");
+    assert_ne!(epoch1, epoch0, "external set_language must advance text_epoch via sync_external_fonts");
     let han1 = node_by_key(&rt, "han_label");
     assert_eq!(han1.text_epoch(), epoch1);
     assert_ne!(han1.text_layout().unwrap().address(), han0.0.address(), "memoized Han label must re-shape");
@@ -566,53 +562,96 @@ fn inline_and_trailing_children_reposition_when_preserved_text_shifts_vertically
 
 #[test]
 fn by_line_paragraphs_and_line_widgets_resize_and_shift_cleanly() {
-    #[derive(Clone)]
-    struct State {
-        header_h: f32,
-    }
+    // 1. Memoized `by_line` text keeps its `ParagraphLayout` across vertical shifts and
+    //    re-breaks cleanly when narrowed.
+    {
+        #[derive(Clone)]
+        struct State {
+            header_h: f32,
+        }
 
-    fn view(s: &State, _: &mut Cx<State>) -> El {
-        let doc = memo("doc", 1u32, || {
-            text("first long wrapped line inside a by_line block with enough words to wrap\nsecond line after widget")
-                .font(TextStyle::new(13.0, 400.0).mono())
+        fn view(s: &State, _: &mut Cx<State>) -> El {
+            let doc = memo("doc", 1u32, || {
+                text("first long wrapped line inside a by_line block with enough words to wrap\nsecond line after break")
+                    .font(TextStyle::new(13.0, 400.0).mono())
+                    .w_full()
+                    .wrap()
+                    .by_line()
+            });
+            col()
+                .key("root")
                 .w_full()
-                .wrap()
-                .by_line()
-                .line_widget(0, 22.0, el().key("widget_0").w_full().h(22.0))
-        });
-        col()
-            .key("root")
-            .w_full()
-            .padding(8.0)
-            .gap(4.0)
-            .child(el().key("hdr").size(40.0, s.header_h))
-            .child(doc)
+                .padding(8.0)
+                .gap(4.0)
+                .child(el().key("hdr").size(40.0, s.header_h))
+                .child(doc)
+        }
+
+        let env = Env::new(true, 1.0);
+        let keys = vec!["doc".to_owned()];
+        let mut rt = Runtime::new(State { header_h: 12.0 }, view, (480.0, 320.0), env);
+        rt.set_paint_keep_strict(true);
+        rt.frame(0.0);
+
+        let doc_addr0 = node_by_key(&rt, "doc").text_layout().unwrap().address();
+
+        let _ = take_lay_out_text_calls();
+        rt.update(|s, _| s.header_h = 44.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(take_lay_out_text_calls(), 0);
+        assert_eq!(rt.paint_keep_mismatches(), 0);
+        assert_eq!(node_by_key(&rt, "doc").text_layout().unwrap().address(), doc_addr0);
+        assert_matches_fresh(&rt, State { header_h: 44.0 }, view, (480.0, 320.0), env, &keys);
+
+        rt.set_viewport((180.0, 320.0), 1.0);
+        rt.frame(2.0 / 60.0);
+        assert_eq!(rt.paint_keep_mismatches(), 0);
+        assert_matches_fresh(&rt, State { header_h: 44.0 }, view, (180.0, 320.0), env, &keys);
     }
 
-    let env = Env::new(true, 1.0);
-    let keys = vec!["doc".to_owned(), "widget_0".to_owned()];
-    let mut rt = Runtime::new(State { header_h: 12.0 }, view, (480.0, 320.0), env);
-    rt.set_paint_keep_strict(true);
-    rt.frame(0.0);
+    // 2. Multi-line `text_input` with `.line_widget(...)` mounts the widget, repositions it
+    //    on vertical shifts, and matches fresh uncached layout across resizes.
+    {
+        #[derive(Clone)]
+        struct InputState {
+            header_h: f32,
+            edit: TextEdit,
+        }
 
-    let doc_addr0 = node_by_key(&rt, "doc").text_layout().unwrap().address();
-    let widget_y0 = node_by_key(&rt, "widget_0").target[1];
+        fn input_view(s: &InputState, _: &mut Cx<InputState>) -> El {
+            let editor = text_input(&s.edit, TextStyle::new(13.0, 400.0).mono())
+                .key("editor")
+                .w_full()
+                .line_widget(0, 22.0, el().key("widget_0").w_full().h(22.0));
+            col()
+                .key("root")
+                .w_full()
+                .padding(8.0)
+                .gap(4.0)
+                .child(el().key("hdr").size(40.0, s.header_h))
+                .child(editor)
+        }
 
-    // Shift vertically at fixed width: ParagraphLayout stays kept and line_widget repositions.
-    let _ = take_lay_out_text_calls();
-    rt.update(|s, _| s.header_h = 44.0);
-    rt.frame(1.0 / 60.0);
-    assert_eq!(take_lay_out_text_calls(), 0);
-    assert_eq!(rt.paint_keep_mismatches(), 0);
-    assert_eq!(node_by_key(&rt, "doc").text_layout().unwrap().address(), doc_addr0);
-    assert!((node_by_key(&rt, "widget_0").target[1] - (widget_y0 + 32.0)).abs() < 0.1);
-    assert_matches_fresh(&rt, State { header_h: 44.0 }, view, (480.0, 320.0), env, &keys);
+        let env = Env::new(true, 1.0);
+        let keys = vec!["editor".to_owned(), "widget_0".to_owned()];
+        let edit = TextEdit::new("first long wrapped line inside a by_line block with enough words to wrap\nsecond line after widget");
+        let mut rt = Runtime::new(InputState { header_h: 12.0, edit: edit.clone() }, input_view, (480.0, 320.0), env);
+        rt.set_paint_keep_strict(true);
+        rt.frame(0.0);
 
-    // Narrow viewport: ParagraphLayout re-breaks at new width and matches fresh uncached layout.
-    rt.set_viewport((180.0, 320.0), 1.0);
-    rt.frame(2.0 / 60.0);
-    assert_eq!(rt.paint_keep_mismatches(), 0);
-    assert_matches_fresh(&rt, State { header_h: 44.0 }, view, (180.0, 320.0), env, &keys);
+        let widget_y0 = node_by_key(&rt, "widget_0").target[1];
+
+        rt.update(|s, _| s.header_h = 44.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.paint_keep_mismatches(), 0);
+        assert!((node_by_key(&rt, "widget_0").target[1] - (widget_y0 + 32.0)).abs() < 0.1);
+        assert_matches_fresh(&rt, InputState { header_h: 44.0, edit: edit.clone() }, input_view, (480.0, 320.0), env, &keys);
+
+        rt.set_viewport((180.0, 320.0), 1.0);
+        rt.frame(2.0 / 60.0);
+        assert_eq!(rt.paint_keep_mismatches(), 0);
+        assert_matches_fresh(&rt, InputState { header_h: 44.0, edit }, input_view, (180.0, 320.0), env, &keys);
+    }
 }
 
 #[test]
@@ -801,23 +840,26 @@ fn can_keep_reused_text_layout_and_take_moved_direct_invariants() {
     let tables = &rt.tree.tables;
     let base = node_by_key(&rt, "plain").clone();
     let w = super::content_width(&base, tables);
-    assert!(can_keep_reused_text_layout(&base, base.text_spec().unwrap(), &base, tables, w, 1.0, false));
-    // Stale epoch, scale mismatch, width mismatch all reject.
-    assert!(!can_keep_reused_text_layout(&base, base.text_spec().unwrap(), &base, tables, w, 1.0, true));
-    assert!(!can_keep_reused_text_layout(&base, base.text_spec().unwrap(), &base, tables, w, 2.0, false));
-    assert!(!can_keep_reused_text_layout(&base, base.text_spec().unwrap(), &base, tables, w + 1.0, 1.0, false));
+    assert!(can_keep_reused_text_layout(&base, base.text_spec().unwrap(), &base, tables, w, 1.0, false, None));
+    // Stale epoch, scale mismatch, width mismatch, and active/stale ReflowState all reject.
+    assert!(!can_keep_reused_text_layout(&base, base.text_spec().unwrap(), &base, tables, w, 1.0, true, None));
+    assert!(!can_keep_reused_text_layout(&base, base.text_spec().unwrap(), &base, tables, w, 2.0, false, None));
+    assert!(!can_keep_reused_text_layout(&base, base.text_spec().unwrap(), &base, tables, w + 1.0, 1.0, false, None));
+    assert!(!can_keep_reused_text_layout(&base, base.text_spec().unwrap(), &base, tables, w, 1.0, false, Some(tracks::ReflowState { width: base.local.w, live: true })));
+    assert!(!can_keep_reused_text_layout(&base, base.text_spec().unwrap(), &base, tables, w, 1.0, false, Some(tracks::ReflowState { width: base.local.w - 4.0, live: false })));
+    assert!(can_keep_reused_text_layout(&base, base.text_spec().unwrap(), &base, tables, w, 1.0, false, Some(tracks::ReflowState { width: base.local.w, live: false })));
 
     // Redacted, advance_in, and input reject.
     let mut redacted = base.clone();
     redacted.text_mut().unwrap().redacted = true;
-    assert!(!can_keep_reused_text_layout(&redacted, redacted.text_spec().unwrap(), &base, tables, w, 1.0, false));
+    assert!(!can_keep_reused_text_layout(&redacted, redacted.text_spec().unwrap(), &base, tables, w, 1.0, false, None));
 
     let mut adv = base.clone();
     adv.text_mut().unwrap().cold.advance_in = Some((Run::new("AB"), 0));
-    assert!(!can_keep_reused_text_layout(&adv, adv.text_spec().unwrap(), &base, tables, w, 1.0, false));
+    assert!(!can_keep_reused_text_layout(&adv, adv.text_spec().unwrap(), &base, tables, w, 1.0, false, None));
 
     let inp = node_by_key(&rt, "inp").clone();
-    assert!(!can_keep_reused_text_layout(&inp, inp.text_spec().unwrap(), &inp, tables, super::content_width(&inp, tables), 1.0, false));
+    assert!(!can_keep_reused_text_layout(&inp, inp.text_spec().unwrap(), &inp, tables, super::content_width(&inp, tables), 1.0, false, None));
 
     // Sequential columns height change rejects; matching height accepts.
     let mut seq = base.clone();
@@ -826,7 +868,7 @@ fn can_keep_reused_text_layout_and_take_moved_direct_invariants() {
     taller.local = MRect::new(0.0, 0.0, seq.local.w, seq.local.h + 12.0);
     assert!(!seq_columns_height_changed(seq.text_spec().unwrap(), &seq, &seq, tables));
     assert!(seq_columns_height_changed(seq.text_spec().unwrap(), &seq, &taller, tables));
-    assert!(!can_keep_reused_text_layout(&taller, taller.text_spec().unwrap(), &seq, tables, w, 1.0, false));
+    assert!(!can_keep_reused_text_layout(&taller, taller.text_spec().unwrap(), &seq, tables, w, 1.0, false, None));
 
     // Direct Node::take_moved check: non-secure keeps text_layout, secure clears it.
     let mut plain_slot = base.clone();

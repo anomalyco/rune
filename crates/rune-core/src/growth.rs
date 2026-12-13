@@ -190,6 +190,12 @@ const FOLD_FEATHER_GROW: f32 = 600.0;
 /// edge's feather (the stack's `StreamEdge::mask_max` when `None`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FoldGlide {
+    /// The fold's own spring, used in place of the stack's spring. Opening from rest at a pinned
+    /// stack end floors its duration at `GROWTH.duration * sqrt(span / WHOLE_REACH)` (see
+    /// [`GROWTH`] and [`WHOLE_REACH`]) to bound opening acceleration. Fully visible folds settle
+    /// smoothly down to within `1/16 pt` (`SETTLE`) before coming to rest, while partially
+    /// visible pinned glides land their off-screen remainder using a `0.5 pt` base scaled by
+    /// lift.
     pub spring: Spring,
     pub feather: Option<f32>,
 }
@@ -644,6 +650,9 @@ impl GrowTrack {
                 let base = if (self.target - aim).abs() <= 1e-4 { SETTLE } else { 0.5 };
                 (base / (1.0 + b.abs())).max(1.0 / 128.0)
             }
+            // The final fraction up to the lower clip edge still shows. Only the
+            // distance beyond that edge is safe to land in one step.
+            (Stage::StopAt(_), _) => SETTLE,
             _ => if (self.target - aim).abs() <= 1e-4 { SETTLE } else { 1.0 },
         };
         if self.stage.is_set() && rem.abs() < stage_eps {

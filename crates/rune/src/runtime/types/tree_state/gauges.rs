@@ -44,6 +44,7 @@ fn handlers_retained_bytes(
             .saturating_add(opt_box_bytes(&r.edge_drags))
             .saturating_add(opt_box_bytes(&r.long_press))
             .saturating_add(opt_box_bytes(&r.system_context_menu))
+            .saturating_add(opt_box_bytes(&r.selection_menu))
             .saturating_add(opt_box_bytes(&r.on_intersection));
         if let Some(m) = &r.modal
             && let Some(scope) = &m.scope
@@ -227,13 +228,7 @@ impl RuntimeCore {
         self.sync_interaction_gauge();
     }
 
-    /// Syncs `rune.runtime.interaction` (`HitState`, `MotionState`, and `ScrollTables` retained
-    /// capacities, excluding shared `Rewind`). Called only on commit-sampled / `trim_unused` /
-    /// `rest` / `release_hidden` paths so scroll-only and focus-only turns stay O(1).
-    pub(in crate::runtime) fn sync_interaction_gauge(&mut self) {
-        if !procwatch::gauges_enabled() {
-            return;
-        }
+    fn interaction_retained_bytes(&self) -> usize {
         let hit_bytes = self.hit.retained_bytes();
         let motion_bytes = self.motion.retained_bytes();
         let scroll_bytes = vec_cap_bytes(&self.scroll.stuck)
@@ -242,11 +237,53 @@ impl RuntimeCore {
             .saturating_add(map_cap_bytes(&self.scroll.fold_sections))
             .saturating_add(map_cap_bytes(&self.scroll.scrolls))
             .saturating_add(vec_cap_bytes(&self.scroll.stop_reanchor));
-        self.paint.interaction_gauge.set(
-            hit_bytes
-                .saturating_add(scroll_bytes)
-                .saturating_add(motion_bytes),
-        );
+        hit_bytes
+            .saturating_add(scroll_bytes)
+            .saturating_add(motion_bytes)
+    }
+
+    /// Syncs `rune.runtime.interaction` (`HitState`, `MotionState`, and `ScrollTables` retained
+    /// capacities, excluding shared `Rewind`). Called only on commit-sampled / `trim_unused` /
+    /// `rest` / `release_hidden` paths so scroll-only and focus-only turns stay O(1).
+    pub(in crate::runtime) fn sync_interaction_gauge(&mut self) {
+        if !procwatch::gauges_enabled() {
+            return;
+        }
+        self.paint
+            .interaction_gauge
+            .set(self.interaction_retained_bytes());
+    }
+
+    /// On-demand per-island CPU heap memory estimate plus font-sharing info
+    /// `(runtime_memory, fonts_shared, shared_font_collection_bytes)`.
+    ///
+    /// Shared font collection bytes are kept out of `runtime_memory.text_caches_bytes` whenever
+    /// `fonts_shared` is `true` so callers can report shared fonts once without double-counting.
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    pub(crate) fn memory_estimate(&mut self) -> (crate::app::RuntimeMemory, bool, u64) {
+        let retained_tree_bytes = self.tree.retained_bytes(!self.commit.memo.is_empty()) as u64;
+        let layout_bytes = self.commit.layout_and_virtuals_bytes() as u64;
+        let paint_interaction_bytes = self
+            .paint
+            .retained_bytes(self.instances.capacity(), self.marks.capacity())
+            .saturating_add(self.interaction_retained_bytes())
+            .saturating_add(self.scene.estimated_bytes())
+            .saturating_add(self.images.cpu_bytes()) as u64;
+        let fonts_shared = self.text.shares_fonts();
+        let shared_font_bytes = self.text.shared_font_collection_bytes();
+        let text_caches_bytes = self.text.private_cache_bytes();
+        let cpu_glyph_atlas_bytes = self.text.atlas.cpu_residency().allocated_bytes;
+        (
+            crate::app::RuntimeMemory {
+                retained_tree_bytes,
+                layout_bytes,
+                paint_interaction_bytes,
+                text_caches_bytes,
+                cpu_glyph_atlas_bytes,
+            },
+            fonts_shared,
+            shared_font_bytes,
+        )
     }
 }
 

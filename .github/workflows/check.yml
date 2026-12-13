@@ -75,6 +75,11 @@ jobs:
           cargo test --locked -p rune-psychoscript --no-default-features --features runtime,serde --no-fail-fast
           cargo test --locked -p rune-psychoscript --no-default-features --features compiler --no-fail-fast
           cargo test --locked -p rune-psychoscript --all-features --no-fail-fast -- sources::tests::precompile_module_stripped
+      - name: Check and test rune-update (all-features, no-default-features, wasm32)
+        run: |
+          cargo test --locked -p rune-update --all-features --no-fail-fast
+          cargo check --locked -p rune-update --no-default-features --lib
+          cargo check --locked -p rune-update --target wasm32-unknown-unknown --lib
 
   windows-check:
     runs-on: windows-latest
@@ -98,6 +103,10 @@ jobs:
           cargo check -p rune-kit --no-default-features --tests
       - name: Check rune-perf-monitor ui feature
         run: cargo check -p rune-perf-monitor --features ui --all-targets
+      - name: Check and test rune-update (all-features, no-default-features)
+        run: |
+          cargo test --locked -p rune-update --all-features --no-fail-fast
+          cargo check --locked -p rune-update --no-default-features --lib
 
   # A lexical coding-convention check (seconds, no Rust toolchain), not a proof of alias safety:
   # no raw-pointer cast of, or reference through, an lParam in the production files of

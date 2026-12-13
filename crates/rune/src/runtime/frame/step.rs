@@ -219,7 +219,7 @@ impl RuntimeCore {
         }
         let mut ran_layout = false;
         if !self.commit.virtuals.is_empty() {
-            let _commit = StageGuard::enter(FrameStage::Commit);
+            let _commit = stage_if(self.commit.commits != commits0, FrameStage::Commit);
             self.report_visible_rows();
         }
         // Hosts take a drag-out inside the move that asked for it; by now nothing will.
@@ -472,8 +472,7 @@ impl RuntimeCore {
             {
                 let _motion = StageGuard::enter(FrameStage::Motion);
                 self.motion.capture_flights(
-                    &self.tree.nodes,
-                    &self.tree.tables,
+                    &self.tree,
                     &mut self.paint,
                     &mut self.text,
                     self.env.scale,
@@ -535,7 +534,6 @@ impl RuntimeCore {
                 || self.edit.caret_follow
                 || self.edit.selectable.pending_move.is_seeking()
                 || defer_shift
-                || !self.commit.virtuals.is_empty()
                 || tx.cold().is_some_and(|c| c.scrolls() || c.select.is_some())
                 || self.needs_frame_interaction(),
             FrameStage::Commit,
@@ -781,6 +779,9 @@ impl RuntimeCore {
         }
         if !end_of_frame.open_paths.is_empty() {
             self.open_paths(end_of_frame.open_paths);
+        }
+        if !end_of_frame.look_ups.is_empty() {
+            self.queue_look_ups(end_of_frame.look_ups);
         }
         if !end_of_frame.haptics.is_empty() {
             let now = self.clock;

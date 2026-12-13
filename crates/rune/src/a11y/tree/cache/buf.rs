@@ -79,6 +79,9 @@ impl CachedNode {
 #[derive(Default)]
 pub(super) struct WalkBuf {
     pub(super) nodes: Vec<CachedNode>,
+    /// Entering `Walk::shift` recorded per node so clean subtrees copied under a translated
+    /// transform-origin container can rebase `walk.shift` in place without re-visiting leaves.
+    pub(super) node_shift: Vec<[f64; 2]>,
     pub(super) slots: Vec<Slot>,
     pub(super) kids: Vec<(usize, AkId)>,
     pub(super) scrollers: Vec<(usize, Walk)>,
@@ -100,6 +103,8 @@ impl WalkBuf {
     pub(super) fn clear_for_walk(&mut self, n_nodes: usize, root_walk: Walk) {
         self.nodes.clear();
         self.nodes.resize(n_nodes, CachedNode::EMPTY);
+        self.node_shift.clear();
+        self.node_shift.resize(n_nodes, [0.0, 0.0]);
         self.slots.clear();
         self.slots.push(Slot {
             id: ROOT,
@@ -107,6 +112,7 @@ impl WalkBuf {
             walk: root_walk,
             role: Role::Window,
             print: 0,
+            text_sub_print: 0,
             live_sig: None,
             set_size: None,
         });
@@ -118,6 +124,7 @@ impl WalkBuf {
 
     pub(super) fn heap_bytes(&self) -> usize {
         vec_bytes(&self.nodes)
+            + vec_bytes(&self.node_shift)
             + vec_bytes(&self.slots)
             + vec_bytes(&self.kids)
             + vec_bytes(&self.scrollers)
@@ -127,6 +134,7 @@ impl WalkBuf {
 
     pub(super) fn shrink(&mut self, clear: bool, n_cap: usize, s_cap: usize) {
         trim_vec(&mut self.nodes, clear, n_cap, 64);
+        trim_vec(&mut self.node_shift, clear, n_cap, 64);
         trim_vec(&mut self.slots, clear, s_cap, 64);
         trim_vec(&mut self.kids, clear, s_cap, 64);
         let aux_cap = if clear { n_cap.min(16) } else { super::hash::target_cap(self.scrollers.len(), 16) };
@@ -180,5 +188,62 @@ pub(super) fn propagate_proxy_focus(open: &[usize], nodes: &mut [CachedNode], pf
             break;
         }
         *slot = Some(pf);
+    }
+}
+
+/// Per-walk cache of control accessible names (`repeats_control`) with incremental heap
+/// accounting so `A11yTree::sync_gauge` stays strictly O(1).
+#[derive(Default)]
+pub(in crate::a11y::tree) struct SpokenCache {
+    map: rustc_hash::FxHashMap<usize, Option<String>>,
+    string_bytes: usize,
+}
+
+impl SpokenCache {
+    #[inline]
+    pub(in crate::a11y::tree) fn get_or_insert_with(
+        &mut self,
+        key: usize,
+        f: impl FnOnce() -> Option<String>,
+    ) -> Option<&str> {
+        match self.map.entry(key) {
+            std::collections::hash_map::Entry::Occupied(e) => e.into_mut().as_deref(),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                let val = f();
+                if let Some(s) = val.as_ref() {
+                    self.string_bytes += s.capacity();
+                }
+                e.insert(val).as_deref()
+            }
+        }
+    }
+
+    #[inline]
+    pub(super) fn clear(&mut self) {
+        self.map.clear();
+        self.string_bytes = 0;
+    }
+
+    #[inline]
+    pub(super) fn clear_and_cap(&mut self, max_cap: usize) {
+        self.map.clear();
+        self.string_bytes = 0;
+        if self.map.capacity() > max_cap {
+            self.map.shrink_to(max_cap);
+        }
+    }
+
+    #[inline]
+    pub(super) fn heap_bytes(&self) -> usize {
+        self.map
+            .capacity()
+            .saturating_mul(std::mem::size_of::<(usize, Option<String>)>())
+            .saturating_add(self.string_bytes)
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_exact_bytes(&self) -> bool {
+        let exact: usize = self.map.values().flatten().map(String::capacity).sum();
+        self.string_bytes == exact
     }
 }

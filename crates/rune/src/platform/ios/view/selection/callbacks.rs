@@ -5,7 +5,7 @@ use objc2::runtime::AnyObject;
 
 use crate::TouchPhase;
 use crate::platform::ios::edit_actions::EditAction;
-use crate::platform::ios::edit_menu::{self, EditMenuEvent};
+use crate::platform::ios::edit_menu::{self, EditMenuContent, EditMenuEvent};
 use crate::platform::ios::field_touch::{self, FieldTouchEvent};
 use crate::platform::ios::machine::Event;
 use crate::platform::ios::text::geometry;
@@ -96,7 +96,7 @@ pub(in crate::platform::ios::view) unsafe fn route_touch(
                         EditMenuEvent::Toggle {
                             target_rect,
                             source_point,
-                            actions,
+                            content: EditMenuContent::Standard(actions),
                         },
                     );
                     wake |= apply_edit_menu_effects(inner, effs, &mut pending);
@@ -311,6 +311,53 @@ pub(in crate::platform::ios) unsafe fn handle_edit_menu_pick(
         }
     }
     if needs_wake {
+        unsafe { step_view_retained(view, Event::Wake) };
+    }
+}
+
+pub(in crate::platform::ios) unsafe fn handle_edit_menu_popup_pick(
+    view: &Retained<AnyObject>,
+    id: String,
+) {
+    // SAFETY: `view` is a strongly retained live `RuneView` on the main thread.
+    let cell = unsafe { cell_ptr(&**view) };
+    if cell.is_null() {
+        return;
+    }
+    let is_select_all = id == "select-all";
+    let mut pending = PendingSelectionUi::default();
+    let needs_wake = {
+        // SAFETY: `cell` stays alive while `view` is retained on the main thread.
+        let Ok(mut guard) = (unsafe { (*cell).inner.try_borrow_mut() }) else {
+            return;
+        };
+        let Some(inner) = guard.as_mut() else {
+            return;
+        };
+        let effs = edit_menu::step_edit_menu(
+            &mut inner.edit_menu,
+            EditMenuEvent::PopupItemPicked(id),
+        );
+        let mut wake = apply_edit_menu_effects(inner, effs, &mut pending);
+        if is_select_all && inner.app.can_perform_edit_action(EditAction::Copy) {
+            wake |= request_menu_for_selection(inner, &mut pending);
+        }
+        wake
+    };
+    if !pending.is_empty() {
+        // SAFETY: main thread, live `view`, and `cell.inner` borrow has ended.
+        unsafe {
+            flush_ui(
+                &(*cell).selection_host,
+                &**view,
+                &(*cell).slot,
+                pending,
+                (*cell).slot.is_alive(),
+            );
+        }
+    }
+    if needs_wake {
+        // SAFETY: `view` is strongly retained on the main thread.
         unsafe { step_view_retained(view, Event::Wake) };
     }
 }

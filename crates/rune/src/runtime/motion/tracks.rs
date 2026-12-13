@@ -35,6 +35,14 @@ pub(in crate::runtime) struct RetreatingShadow {
 }
 
 #[repr(C)]
+/// Last box width and layout mode (`live = true` while springing, `false` at rest) of a
+/// `reflow_motion` text node tracked by `wrap_presented_text`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(in crate::runtime) struct ReflowState {
+    pub(in crate::runtime) width: f32,
+    pub(in crate::runtime) live: bool,
+}
+
 pub(crate) struct MotionState {
     /// Elements flying from a matched one, with their scene target. They paint last.
     pub(in crate::runtime) flying: Vec<(NodeId, MRect)>,
@@ -82,6 +90,8 @@ pub(crate) struct MotionState {
     /// Last `El::ride_bottom` vertical shift applied per node id, frozen across exit start so
     /// an exiting child removed mid-ride keeps its offset instead of snapping back to `0.0`.
     pub(super) ride_dy: HashMap<NodeId, f32>,
+    /// Last wrapped width and live-layout flag of text following an active frame spring.
+    pub(in crate::runtime) reflow_widths: HashMap<NodeId, ReflowState>,
     /// What this frame's commits held at their landing width (`El::hold_landing_width`).
     pub(super) landing_holds: landing_hold::LandingHolds,
     /// Intentional cuts landed on the current frame while tracing (`--trace`).
@@ -103,6 +113,8 @@ pub(crate) struct MotionState {
     pub(super) rewind: Option<crate::rewind::Rewind>,
     /// Monotonic per-window writer ID for shared `Rewind` resync tracking.
     rewind_writer_id: u64,
+    /// Per-commit sparse `(StableKey, tape_slot)` cache for `record_rewind`.
+    pub(super) rewind_cache: std::cell::RefCell<rewind::RewindTargetCache>,
     /// One-shot `Tx::on_anim_complete` callbacks and drained `MotionEvent::Completed` events.
     pub(in crate::runtime) completions: completion::CompletionState,
     #[cfg(debug_assertions)]
@@ -144,6 +156,7 @@ impl MotionState {
             stacks: HashMap::default(),
             fold_headers: HashMap::default(),
             ride_dy: HashMap::default(),
+            reflow_widths: HashMap::default(),
             landing_holds: Default::default(),
             landed: Default::default(),
             reveals: HashMap::default(),
@@ -155,6 +168,7 @@ impl MotionState {
             motion_scratch: Default::default(),
             rewind: None,
             rewind_writer_id,
+            rewind_cache: Default::default(),
             completions: Default::default(),
             #[cfg(debug_assertions)]
             matched_warned: HashSet::default(),
@@ -178,6 +192,7 @@ impl MotionState {
             shrink_vec(&mut stack.order, 16);
             shrink_map(&mut stack.closing, 8);
             shrink_map(&mut stack.tops, 16);
+            shrink_map(&mut stack.margins, 16);
             shrink_map(&mut stack.pending_heights, 8);
             shrink_vec(&mut stack.seams, 8);
             shrink_vec(&mut stack.runs, 8);
@@ -188,6 +203,7 @@ impl MotionState {
         shrink_map(&mut self.fold_headers, 16);
         self.ride_dy.retain(|id, _| node_index.contains_key(id));
         shrink_map(&mut self.ride_dy, 16);
+        shrink_map(&mut self.reflow_widths, 16);
         self.landing_holds.rest();
         self.landed.rest();
         shrink_map(&mut self.reveals, 32);
@@ -197,6 +213,9 @@ impl MotionState {
         self.completions.rest();
         if let Ok(mut scratch) = self.motion_scratch.try_borrow_mut() {
             shrink_clear(&mut scratch, 32);
+        }
+        if let Ok(mut cache) = self.rewind_cache.try_borrow_mut() {
+            cache.rest();
         }
         #[cfg(debug_assertions)]
         crate::runtime::rest::shrink_set(&mut self.matched_warned, 16);
@@ -250,11 +269,17 @@ impl MotionState {
             .saturating_add(mb(&self.stacks))
             .saturating_add(mb(&self.fold_headers))
             .saturating_add(mb(&self.ride_dy))
+            .saturating_add(mb(&self.reflow_widths))
             .saturating_add(mb(&self.reveals))
             .saturating_add(vb(&self.reveals_kept))
             .saturating_add(vb(&self.matched))
             .saturating_add(vb(&self.handovers))
             .saturating_add(self.motion_scratch.try_borrow().map_or(0, |v| vb(&v)))
+            .saturating_add(
+                self.rewind_cache
+                    .try_borrow()
+                    .map_or(0, |c| c.retained_bytes()),
+            )
             .saturating_add(dbg);
         for list in self.retreating_shadows.values() {
             bytes = bytes.saturating_add(vb(list));
@@ -277,6 +302,7 @@ impl MotionState {
                 .saturating_add(vb(&stack.order))
                 .saturating_add(mb(&stack.closing))
                 .saturating_add(mb(&stack.tops))
+                .saturating_add(mb(&stack.margins))
                 .saturating_add(mb(&stack.pending_heights))
                 .saturating_add(vb(&stack.seams))
                 .saturating_add(vb(&stack.runs));
@@ -472,13 +498,18 @@ impl MotionState {
 
     #[inline]
     pub(in crate::runtime) fn set_rewind(&mut self, rewind: Option<crate::rewind::Rewind>) {
-        if let Some(next) = &rewind
-            && self
-                .rewind
-                .as_ref()
-                .is_none_or(|prev| !prev.same_tape(next))
-        {
-            next.mark_needs_resync();
+        let changed = match (&self.rewind, &rewind) {
+            (Some(prev), Some(next)) => !prev.same_tape(next),
+            (None, None) => false,
+            _ => true,
+        };
+        if changed {
+            if let Some(next) = &rewind {
+                next.mark_needs_resync();
+            }
+            if let Ok(mut cache) = self.rewind_cache.try_borrow_mut() {
+                cache.invalidate();
+            }
         }
         self.rewind = rewind;
     }

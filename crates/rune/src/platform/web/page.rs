@@ -130,6 +130,7 @@ pub(super) fn clear_for_shutdown() {
             }
         })
         .ok();
+    super::memory::clear_all();
     crate::platform::web_history::clear_live_page_url();
 }
 

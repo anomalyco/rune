@@ -87,6 +87,12 @@ impl RuntimeCore {
             * sequence.and_then(|l| l.pose(lnow, self.reduced_motion)).map_or(1.0, |pose| pose.scale);
         let (screen_units, screen_fit, own_sc, sc, scale_motion) =
             mode.resolve_node_scale(n, pcold.screen_units, is_flight, &pinh, own_sc_rest * static_k);
+        // A matched flight replaces the inherited target scale with its live screen pose.
+        // Map both the frame and its natural-size content into the capture's coordinates.
+        let crop_ratio = if flight_dest.is_some() && n.vis.flight_fit == crate::el::motion::FlightFit::CropCentered {
+            mode.ratio().unwrap_or(1.0)
+        } else { 1.0 };
+        let sc = sc * crop_ratio;
         if press_off != [0.0; 2] {
             pinh.dx += press_off[0];
             pinh.dy += press_off[1];
@@ -139,7 +145,7 @@ impl RuntimeCore {
         }
         raw_edges = pose::apply_size_frac(raw_edges, n.vis.origin, size_frac);
         let mut rect_pt = if let Some(dest) = flight_dest {
-            pose::flight_frame(&self.scene, n, &p, own_sc, row_h, dest, None)
+            pose::flight_frame(&self.scene, n, &p, own_sc, row_h, dest, None).map(|edge| edge * crop_ratio)
         } else if (sc - 1.0).abs() > 1e-5 || anchor != anchor_to {
             [
                 anchor_to[0] + (raw_edges[0] - anchor[0]) * sc,

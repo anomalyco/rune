@@ -125,9 +125,6 @@ impl RuntimeCore {
         if !self.quiet_loop_slots_eligible() {
             return None;
         }
-        if has_dirty_shapes && self.motion.rewind().is_some() {
-            return None;
-        }
         let wall = self.clock;
         let t = self.t;
         let has_icons = !self.paint.keep.cycles.icons.is_empty();

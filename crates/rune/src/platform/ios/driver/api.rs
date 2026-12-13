@@ -132,6 +132,7 @@ pub(in crate::platform::ios) trait IosApp {
     fn touch_handle_drag(&mut self, x: f32, y: f32) -> bool;
     fn touch_handle_release(&mut self);
     fn take_text_menu(&mut self) -> Option<PopupShow>;
+    fn has_open_text_menu(&self) -> bool;
     fn open_selection_text_menu(&mut self) -> bool;
     fn resolve_text_menu(&mut self, picked: Option<&str>);
     fn sample_text_session(&mut self) -> Option<SessionSnapshot>;
@@ -160,6 +161,7 @@ pub(in crate::platform::ios) trait IosApp {
     fn answer_file_dialog(&mut self, id: u64, outcome: DialogOutcome);
     fn cancel_file_dialogs(&mut self);
     fn take_share(&mut self, waker: Waker) -> Option<crate::share::Shown>;
+    fn take_look_up(&mut self) -> Option<crate::LookUpRequest>;
     fn cancel_shares(&mut self);
     fn current_system_chrome(&self) -> crate::SystemChrome;
     fn take_system_chrome_change(&mut self) -> Option<crate::SystemChrome>;

@@ -25,6 +25,7 @@ pub(crate) enum Secondary {
         left: bool,
         activation: Option<crate::PressActivation>,
         touch: bool,
+        clicks: u32,
     },
     /// An outside secondary press dismissed (or was swallowed by) an active modal; release does
     /// nothing, and on web `secondary_claim()` returns `"app"` so the browser's own context menu
@@ -39,6 +40,8 @@ pub(crate) enum Secondary {
         down: (f32, f32),
         left: bool,
         activation: Option<crate::PressActivation>,
+        is_scrim: bool,
+        touch: bool,
     },
 }
 

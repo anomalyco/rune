@@ -1,0 +1,131 @@
+//! Blocking platform updater backend contract executed on [`crate::service::UpdaterService`]'s
+//! serial worker queue.
+
+#![forbid(unsafe_code)]
+
+use std::path::Path;
+use std::sync::Arc;
+
+use crate::config::UpdaterConfig;
+use crate::machine::Target;
+
+/// Coarse staging step reported from [`Platform::stage`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StageStep {
+    Downloading { delta: bool },
+    Patching,
+    Unpacking,
+    Verifying,
+}
+
+impl StageStep {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Downloading { .. } => "downloading",
+            Self::Patching => "patching",
+            Self::Unpacking => "unpacking",
+            Self::Verifying => "verifying",
+        }
+    }
+
+    pub const fn downloads(self) -> bool {
+        matches!(self, Self::Downloading { .. })
+    }
+}
+
+/// Callback hearing staging step progress `(step, bytes_done, bytes_total)`.
+pub type Report<'a> = &'a dyn Fn(StageStep, u64, u64);
+
+/// OS-specific blocking updater implementation driven off the UI thread.
+pub trait Platform: Send + Sync + 'static {
+    fn version(&self) -> &str;
+    fn check(&self) -> Result<Option<Target>, String>;
+    fn stage(&self, report: Report<'_>) -> Result<(), String>;
+    fn install(&self) -> Result<(), String>;
+
+    fn relaunches(&self) -> bool {
+        false
+    }
+
+    fn supports_install_on_quit(&self) -> bool {
+        false
+    }
+
+    fn installs_on_quit(&self) -> bool {
+        false
+    }
+
+    fn install_on_quit(&self) {}
+
+    fn auto_install(&self) -> bool {
+        false
+    }
+
+    fn external(&self) -> bool {
+        false
+    }
+
+    fn external_install(&self, _url: &str) -> Result<(), String> {
+        Err("External installer is unavailable".to_owned())
+    }
+
+    /// Opens an already-preflighted external download URL via the OS default opener without
+    /// re-running per-platform hooks (used by [`crate::service::UpdaterService`] after its
+    /// authoritative [`crate::hooks::UpdateHooks`] returned `ExternalOpen::UseSystemDefault`).
+    fn external_install_system(&self, url: &str) -> Result<(), String> {
+        self.external_install(url)
+    }
+
+    fn fallback_download_url(&self) -> Option<String> {
+        None
+    }
+
+    fn has_staged(&self) -> bool {
+        true
+    }
+
+    fn take_last_error(&self) -> Option<String> {
+        None
+    }
+}
+
+/// Validates `url` through [`crate::hooks::UpdateHooks::preflight_external_url`] strictly once,
+/// then dispatches to [`crate::hooks::UpdateHooks::open_external_url`], invoking `os_opener` only
+/// when the hook returns `Ok(ExternalOpen::UseSystemDefault)`.
+pub fn open_external_with_hooks(
+    url: &str,
+    hooks: &dyn crate::hooks::UpdateHooks,
+    os_opener: impl FnOnce(&str) -> Result<(), String>,
+) -> Result<(), String> {
+    let clean = url.trim();
+    if clean.is_empty() {
+        return Err("External download URL is empty".to_owned());
+    }
+    hooks.preflight_external_url(clean)?;
+    match hooks.open_external_url(clean)? {
+        crate::hooks::ExternalOpen::Handled => Ok(()),
+        crate::hooks::ExternalOpen::UseSystemDefault => os_opener(clean),
+    }
+}
+
+/// Constructs the active OS platform updater backend, or `None` on non-desktop targets or when
+/// the running build is not self-updatable.
+pub fn make_platform(exe: &Path, config: &UpdaterConfig) -> Option<Arc<dyn Platform>> {
+    #[cfg(target_os = "linux")]
+    {
+        crate::linux::platform(exe, config)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        crate::macos::platform(exe, config)
+    }
+    #[cfg(windows)]
+    {
+        crate::windows::platform(exe, config)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    {
+        let _ = (exe, config);
+        None
+    }
+}

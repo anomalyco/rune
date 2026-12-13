@@ -11,10 +11,57 @@ const STYLE_HASH_SLOTS: usize = COMPACT_MAX_STYLES * 2;
 const STYLE_HASH_MASK: usize = STYLE_HASH_SLOTS - 1;
 const EMPTY_SLOT: u8 = u8::MAX;
 
+/// Maximum nested pure in-place `Kind::Layer` scopes admitted into `24 B` compact glyph packing.
+pub(super) const MAX_INLINE_LAYER_DEPTH: usize = 32;
+
 const _: () = {
     assert!(STYLE_HASH_SLOTS.is_power_of_two());
     assert!(COMPACT_MAX_STYLES < EMPTY_SLOT as usize);
+    assert!(MAX_INLINE_LAYER_DEPTH <= u8::MAX as usize);
 };
+
+/// Rollback snapshot captured on entering an in-place `Kind::Layer` scope so if a direct child
+/// `Kind::Layer` uses a non-normal `BlendMode` (causing `layers/plan/decide.rs` to isolate this
+/// scope offscreen via `scopes_blend`), any runs packed inside this scope roll back cleanly.
+#[derive(Clone, Copy)]
+struct InlineScopeSnap {
+    runs: usize,
+    glyphs: usize,
+    styles: usize,
+    block: u32,
+    has_lcd_runs: bool,
+}
+
+impl InlineScopeSnap {
+    const EMPTY: Self = Self {
+        runs: 0,
+        glyphs: 0,
+        styles: 0,
+        block: 0,
+        has_lcd_runs: false,
+    };
+}
+
+/// Whether a `Kind::Layer` marker is a finite integer-scissor clip scope guaranteed to draw
+/// inline into `target == None` (`Disposition::Inline`) via hardware scissor (matching
+/// `layers/plan/decide.rs`, e.g. scrolled timeline / viewport / retained-layer outer clip scopes),
+/// so glyphs inside it can safely use the `24 B` compact glyph pipeline.
+#[inline]
+pub(super) fn layer_is_compact_inline(inst: &Instance) -> bool {
+    inst.params[3] == 0.0
+        && inst.fill[3].clamp(0.0, 1.0) == 1.0
+        && inst.layer_blend() == crate::Blend::SourceOver
+        && inst.layer_blend_mode().is_normal()
+        && !inst.layer_isolated()
+        && crate::layer_blur::sigma(inst.params[2]) == 0.0
+        && inst.fade[3] == 0
+        && inst.clip != crate::NO_CLIP
+        && crate::layers::is_scissor_clip(inst.clip, inst.fade)
+        && inst.clip[2] > inst.clip[0]
+        && inst.clip[3] > inst.clip[1]
+        && inst.layer_transform().is_none()
+        && inst.radii[3] == 0.0
+}
 
 #[inline]
 fn hash_style_key(key: &GlyphStyleKey) -> usize {
@@ -127,6 +174,9 @@ pub struct CompactGlyphPlan {
     /// Per-run style count (`1..=COMPACT_MAX_STYLES`) in `run.style_block` immediately after
     /// `runs[i]` was committed, enabling O(log R) prefix retention in [`Self::pack_from_with_lcd`].
     run_block_lens: Vec<u8>,
+    /// Open in-place `Kind::Layer` depth (`0..=MAX_INLINE_LAYER_DEPTH`) at the end of `runs[i]`,
+    /// enabling O(log R) prefix retention inside scrolled in-place layers.
+    run_inline_depth: Vec<u8>,
     /// Reusable per-candidate classified style keys populated once in `pack_tail` and consumed
     /// directly by `flush_candidate` (eliminating double `classify_glyph_instance` per glyph).
     cand_keys: Vec<GlyphStyleKey>,
@@ -145,6 +195,7 @@ impl CompactGlyphPlan {
     pub fn clear(&mut self) {
         self.runs.clear();
         self.run_block_lens.clear();
+        self.run_inline_depth.clear();
         self.glyphs.clear();
         self.styles.clear();
         self.cand_keys.clear();
@@ -201,9 +252,9 @@ impl CompactGlyphPlan {
         self.pack_with_lcd(instances, false);
     }
 
-    /// Scans `instances` in a single pass and packs every root-level (`layer_depth == 0`)
-    /// contiguous run of `>= MIN_COMPACT_GLYPH_RUN` eligible gray (and, when `allow_lcd` is true,
-    /// subpixel LCD atlas) glyphs on the same atlas page. Reuses existing `Vec` capacities.
+    /// Scans `instances` in a single pass and packs every root-level or pure in-place
+    /// `Kind::Layer` contiguous run of `>= MIN_COMPACT_GLYPH_RUN` eligible gray (and, when
+    /// `allow_lcd` is true, subpixel LCD atlas) glyphs on the same atlas page.
     pub fn pack_with_lcd(&mut self, instances: &[Instance], allow_lcd: bool) {
         self.clear();
         self.packed_len = instances.len();
@@ -211,7 +262,7 @@ impl CompactGlyphPlan {
         if instances.len() < MIN_COMPACT_GLYPH_RUN {
             return;
         }
-        self.pack_tail(instances, 0, StyleBlockTable::new(), 0, allow_lcd);
+        let _ = self.pack_tail(instances, 0, StyleBlockTable::new(), 0, allow_lcd, 0);
     }
 
     /// Incrementally re-packs `instances` from the last committed run strictly before
@@ -245,7 +296,10 @@ impl CompactGlyphPlan {
         let effective_dirty = first_dirty.min(self.packed_len).min(instances.len());
         // Only runs strictly before `effective_dirty` are immune to boundary merges or style
         // absorption with a changed instance at `effective_dirty`.
-        let keep_runs = if effective_dirty == 0 || self.runs.len() != self.run_block_lens.len() {
+        let keep_runs = if effective_dirty == 0
+            || self.runs.len() != self.run_block_lens.len()
+            || self.runs.len() != self.run_inline_depth.len()
+        {
             0
         } else {
             self.runs
@@ -260,12 +314,14 @@ impl CompactGlyphPlan {
         let retained_glyphs = (last_kept.compact_start as usize) + (last_kept.len() as usize);
         let cur_block = last_kept.style_block;
         let block_len = self.run_block_lens[keep_runs - 1] as usize;
+        let inherited_depth = self.run_inline_depth[keep_runs - 1] as usize;
         let block_base = (cur_block as usize) * COMPACT_MAX_STYLES;
         let kept_styles = block_base + block_len;
         let resume_at = last_kept.wide_end as usize;
 
         if retained_glyphs > self.glyphs.len()
             || block_len > COMPACT_MAX_STYLES
+            || inherited_depth > MAX_INLINE_LAYER_DEPTH
             || kept_styles > self.styles.len()
             || resume_at > instances.len()
         {
@@ -275,16 +331,28 @@ impl CompactGlyphPlan {
 
         self.runs.truncate(keep_runs);
         self.run_block_lens.truncate(keep_runs);
+        self.run_inline_depth.truncate(keep_runs);
         self.glyphs.truncate(retained_glyphs);
         self.styles.truncate(kept_styles);
         self.has_lcd_runs = self.runs.iter().any(|r| r.is_lcd);
 
         let table = StyleBlockTable::from_styles(&self.styles[block_base..kept_styles]);
 
-        // Every committed `CompactGlyphRun` ends at `layer_depth == 0`, so resuming from
-        // `last_kept.wide_end` replays any `Layer`/`LayerEnd` or `< MIN_COMPACT_GLYPH_RUN` tail
-        // in `[last_kept.wide_end..effective_dirty]` identically to a fresh `pack_with_lcd`.
-        self.pack_tail(instances, resume_at, table, cur_block, allow_lcd);
+        // Resume at `last_kept.wide_end` with its recorded `inherited_depth` of open in-place
+        // `Kind::Layer` scopes (`non_inline_depth == 0`). If a direct child `Kind::Layer` with a
+        // non-normal `BlendMode` later forces an inherited inline scope offscreen, `pack_tail`
+        // returns `false` and we fall back to a fresh `pack_with_lcd`.
+        if !self.pack_tail(
+            instances,
+            resume_at,
+            table,
+            cur_block,
+            allow_lcd,
+            inherited_depth,
+        ) {
+            self.pack_with_lcd(instances, allow_lcd);
+            return 0;
+        }
         self.packed_len = instances.len();
         self.packed_allow_lcd = allow_lcd;
         retained_glyphs
@@ -297,10 +365,13 @@ impl CompactGlyphPlan {
         mut table: StyleBlockTable,
         mut cur_block: u32,
         allow_lcd: bool,
-    ) {
+        mut inherited_depth: usize,
+    ) -> bool {
         let mut cand_keys = std::mem::take(&mut self.cand_keys);
         cand_keys.clear();
-        let mut layer_depth = 0u32;
+        let mut inline_depth = inherited_depth;
+        let mut non_inline_depth = 0u32;
+        let mut scope_snaps = [InlineScopeSnap::EMPTY; MAX_INLINE_LAYER_DEPTH];
         let mut cand_start = 0usize;
         let mut cand_page = 0u32;
         let mut cand_is_lcd = false;
@@ -316,12 +387,45 @@ impl CompactGlyphPlan {
                         &cand_keys,
                         cand_page,
                         cand_is_lcd,
+                        inline_depth as u8,
                         &mut table,
                         &mut cur_block,
                     );
                     cand_keys.clear();
                 }
-                layer_depth = layer_depth.saturating_add(1);
+                if non_inline_depth > 0 {
+                    non_inline_depth = non_inline_depth.saturating_add(1);
+                } else if inline_depth > 0 && !inst.layer_blend_mode().is_normal() {
+                    // Direct non-normal `BlendMode` child isolates its parent scope offscreen
+                    // (`scopes_blend` in `layers/plan/decide.rs`), so roll back runs in the parent.
+                    if inline_depth <= inherited_depth {
+                        self.cand_keys = cand_keys;
+                        return false;
+                    }
+                    inline_depth -= 1;
+                    let snap = scope_snaps[inline_depth];
+                    self.runs.truncate(snap.runs);
+                    self.run_block_lens.truncate(snap.runs);
+                    self.run_inline_depth.truncate(snap.runs);
+                    self.glyphs.truncate(snap.glyphs);
+                    self.styles.truncate(snap.styles);
+                    self.has_lcd_runs = snap.has_lcd_runs;
+                    cur_block = snap.block;
+                    let block_base = (cur_block as usize) * COMPACT_MAX_STYLES;
+                    table = StyleBlockTable::from_styles(&self.styles[block_base..snap.styles]);
+                    non_inline_depth = 2;
+                } else if inline_depth < MAX_INLINE_LAYER_DEPTH && layer_is_compact_inline(inst) {
+                    scope_snaps[inline_depth] = InlineScopeSnap {
+                        runs: self.runs.len(),
+                        glyphs: self.glyphs.len(),
+                        styles: self.styles.len(),
+                        block: cur_block,
+                        has_lcd_runs: self.has_lcd_runs,
+                    };
+                    inline_depth += 1;
+                } else {
+                    non_inline_depth = 1;
+                }
                 continue;
             }
             if bits == KIND_LAYER_END_BITS {
@@ -332,15 +436,21 @@ impl CompactGlyphPlan {
                         &cand_keys,
                         cand_page,
                         cand_is_lcd,
+                        inline_depth as u8,
                         &mut table,
                         &mut cur_block,
                     );
                     cand_keys.clear();
                 }
-                layer_depth = layer_depth.saturating_sub(1);
+                if non_inline_depth > 0 {
+                    non_inline_depth -= 1;
+                } else if inline_depth > 0 {
+                    inline_depth -= 1;
+                    inherited_depth = inherited_depth.min(inline_depth);
+                }
                 continue;
             }
-            if layer_depth > 0 {
+            if non_inline_depth > 0 {
                 continue;
             }
             if bits == KIND_GLYPH_BITS
@@ -362,6 +472,7 @@ impl CompactGlyphPlan {
                         &cand_keys,
                         cand_page,
                         cand_is_lcd,
+                        inline_depth as u8,
                         &mut table,
                         &mut cur_block,
                     );
@@ -378,6 +489,7 @@ impl CompactGlyphPlan {
                     &cand_keys,
                     cand_page,
                     cand_is_lcd,
+                    inline_depth as u8,
                     &mut table,
                     &mut cur_block,
                 );
@@ -391,6 +503,7 @@ impl CompactGlyphPlan {
                 &cand_keys,
                 cand_page,
                 cand_is_lcd,
+                inline_depth as u8,
                 &mut table,
                 &mut cur_block,
             );
@@ -403,6 +516,7 @@ impl CompactGlyphPlan {
         } else {
             cur_block + 1
         };
+        true
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -413,6 +527,7 @@ impl CompactGlyphPlan {
         cand_keys: &[GlyphStyleKey],
         page: u32,
         is_lcd: bool,
+        inline_depth: u8,
         table: &mut StyleBlockTable,
         cur_block: &mut u32,
     ) {
@@ -460,6 +575,7 @@ impl CompactGlyphPlan {
                     unfaded: run_unfaded,
                 });
                 self.run_block_lens.push(table.len as u8);
+                self.run_inline_depth.push(inline_depth);
                 self.has_lcd_runs |= is_lcd;
                 break;
             }
@@ -474,6 +590,7 @@ impl CompactGlyphPlan {
                     unfaded: run_unfaded,
                 });
                 self.run_block_lens.push(table.len as u8);
+                self.run_inline_depth.push(inline_depth);
                 self.has_lcd_runs |= is_lcd;
                 rel_pos += packed;
                 if len - rel_pos >= MIN_COMPACT_GLYPH_RUN {
@@ -504,6 +621,7 @@ impl CompactGlyphPlan {
     pub fn heap_bytes(&self) -> usize {
         self.runs.capacity() * std::mem::size_of::<CompactGlyphRun>()
             + self.run_block_lens.capacity() * std::mem::size_of::<u8>()
+            + self.run_inline_depth.capacity() * std::mem::size_of::<u8>()
             + self.glyphs.capacity() * std::mem::size_of::<CompactGlyphInstance>()
             + self.styles.capacity() * std::mem::size_of::<CompactGlyphStyle>()
             + self.cand_keys.capacity() * std::mem::size_of::<GlyphStyleKey>()
@@ -517,6 +635,10 @@ impl CompactGlyphPlan {
         let b_target = self.run_block_lens.len().max(16);
         if self.run_block_lens.capacity() > b_target.saturating_mul(2) {
             self.run_block_lens.shrink_to(b_target);
+        }
+        let d_target = self.run_inline_depth.len().max(16);
+        if self.run_inline_depth.capacity() > d_target.saturating_mul(2) {
+            self.run_inline_depth.shrink_to(d_target);
         }
         let g_target = self.glyphs.len().max(256);
         if self.glyphs.capacity() > g_target.saturating_mul(2) {

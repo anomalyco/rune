@@ -14,6 +14,20 @@ use crate::present::{CapturedLayer, ScrollChromeDriver};
 use crate::runtime::RuntimeCore;
 use crate::runtime::scroll_mode::{self, Event as ModeEvent};
 
+/// Pre-paint structural and ancestor facts shared by `scroll_chrome_blocks_open` and
+/// `try_build_armed_scroll_chrome`.
+pub(super) struct ScrollChromePrecheck {
+    s: f32,
+    arm_logical_scroll_y: f32,
+    outer_origin: [f64; 2],
+    track_idx: usize,
+    track_end: usize,
+    slot_idx: usize,
+    thumb_idx: usize,
+    strip_idx: Option<usize>,
+    hover_strip_idx: Option<usize>,
+}
+
 impl RuntimeCore {
     /// Pre-commit check run inside `take_retained_fallback_retry` (after all nodes and sibling
     /// scrollbars have painted on the first pass): if any stationary idle scrollport fails
@@ -159,13 +173,15 @@ impl RuntimeCore {
         }
     }
 
-    fn try_build_armed_scroll_chrome(
+    /// Shared pre-paint structural and ancestor check for declarative vertical native scrollbars.
+    /// Used both at capture open (`retained/passthrough.rs`) to skip overscan capture up front on
+    /// uncertifiable bars, and at arm certification (`try_build_armed_scroll_chrome`) to keep both
+    /// gates bit-for-bit aligned.
+    pub(super) fn precheck_scroll_chrome_open(
         &self,
         vp_idx: usize,
         driver: &dyn ScrollChromeDriver,
-        content: &RetainedLayerContent,
-        fallback_spans: &[(NodeId, u32, u32, bool)],
-    ) -> Option<ArmedScrollChrome> {
+    ) -> Option<(crate::present::VerticalNativeBarSnapshot, ScrollChromePrecheck)> {
         let vp_node = &self.tree.nodes[vp_idx];
         if vp_node.hidden()
             || vp_node.inert()
@@ -287,8 +303,43 @@ impl RuntimeCore {
                 _ => {}
             }
         }
-        let slot_idx = slot_idx?;
-        let thumb_idx = thumb_idx?;
+        Some((
+            snap,
+            ScrollChromePrecheck {
+                s,
+                arm_logical_scroll_y: st.offset as f32,
+                outer_origin: [outer_origin_x, outer_origin_y],
+                track_idx,
+                track_end,
+                slot_idx: slot_idx?,
+                thumb_idx: thumb_idx?,
+                strip_idx,
+                hover_strip_idx,
+            },
+        ))
+    }
+
+    fn try_build_armed_scroll_chrome(
+        &self,
+        vp_idx: usize,
+        driver: &dyn ScrollChromeDriver,
+        content: &RetainedLayerContent,
+        fallback_spans: &[(NodeId, u32, u32, bool)],
+    ) -> Option<ArmedScrollChrome> {
+        let (
+            snap,
+            ScrollChromePrecheck {
+                s,
+                arm_logical_scroll_y,
+                outer_origin,
+                track_idx,
+                track_end,
+                slot_idx,
+                thumb_idx,
+                strip_idx,
+                hover_strip_idx,
+            },
+        ) = self.precheck_scroll_chrome_open(vp_idx, driver)?;
         let hit_start = content.hit_slot.min(self.hit.hits.len());
         let press_idx = if let Some(hsi) = hover_strip_idx
             && self.hit.hits[hit_start..]
@@ -376,11 +427,10 @@ impl RuntimeCore {
             .and_then(|p| self.paint.inh_scratch.get(p))
             .map_or(NO_CLIP, |h| self.paint.inh_clip_of(h));
         let hit_clip_pt = press_clip_px.map(|v| v / s);
-        let arm_logical_scroll_y = st.offset as f32;
 
         let armed = ArmedScrollChrome {
             spec: snap.spec,
-            outer_origin: [outer_origin_x, outer_origin_y],
+            outer_origin,
             pinh_dxy: [slot_inh.dx, slot_inh.dy],
             pinh_rigid: slot_inh.rigid,
             hit_clip_pt,

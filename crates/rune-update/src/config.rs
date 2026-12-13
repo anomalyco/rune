@@ -1,0 +1,244 @@
+//! App-agnostic updater configuration (`UpdaterConfig`).
+//!
+//! Contains zero app-specific `option_env!` reads: every slug, channel split, legacy environment
+//! prefix, companion DLL name, helper prefix, sibling binary filter, and trust policy is injected
+//! explicitly by the host application.
+
+#![forbid(unsafe_code)]
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use crate::model::{BuildChannel, UpdateError};
+use crate::trust::TrustPolicy;
+
+/// Default delay after app launch before the first scheduled update check (10 seconds).
+pub const DEFAULT_INITIAL_DELAY: Duration = Duration::from_secs(10);
+
+/// Default interval between scheduled update checks (10 minutes).
+pub const DEFAULT_CHECK_INTERVAL: Duration = Duration::from_secs(600);
+
+/// Default filename prefix for temporary Windows update helper links.
+pub const DEFAULT_HELPER_PREFIX: &str = "rune-update-helper-";
+
+/// Default timeout for release manifest HTTP checks (60 seconds).
+pub const DEFAULT_MANIFEST_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Default timeout for full or delta payload streaming downloads (1 hour).
+pub const DEFAULT_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(3600);
+
+/// Complete configuration for an application's self-updater instance.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UpdaterConfig {
+    /// Human-readable application name (used in dialogs and logs).
+    pub app_name: String,
+    /// Filesystem-safe application slug (used for per-bundle update staging directories).
+    pub app_slug: String,
+    /// Reverse-DNS bundle identifier (used for `$RUNE_READY_DIR/<bundle_id>.<pid>` receipts).
+    pub bundle_id: String,
+    /// Running build version string as reported by `--version` and compared against feeds.
+    pub current_version: String,
+    /// Build release channel governing refresh cooldowns and `--version` verification (`dev`/`beta`/`stable`/`local`).
+    pub build_channel: BuildChannel,
+    /// Release feed channel queried remotely (e.g. `beta` builds track `dev` feed while keeping `build_channel == Beta`).
+    pub feed_channel: String,
+    /// Optional legacy environment variable prefix for mixed-version `v1 <-> v2` handoffs (e.g. `Some("OPENCODE_UPDATE")`).
+    pub legacy_env_prefix: Option<String>,
+    /// Optional companion library filename on Windows thin-launcher installs (e.g. `Some("opencode-desktop.dll")`).
+    pub companion_dll: Option<String>,
+    /// Filename prefix for temporary Windows helper executables/DLLs (e.g. `"rune-update-helper-"` or `"opencode-update-helper-"`).
+    pub helper_prefix: String,
+    /// Additional helper prefixes cleaned during startup sweep (supports mixed-version helper cleanup).
+    pub sweep_helper_prefixes: Vec<String>,
+    /// Positive GUI executable names eligible for sibling-process sweep during handoff.
+    pub gui_exe_names: Vec<String>,
+    /// Sidecar binary names strictly excluded from sibling sweeps (e.g. CLI, PTY, browser/office engines).
+    pub excluded_sibling_binaries: Vec<String>,
+    /// Extra helper binaries warmed during background staging (relative paths inside a bundle).
+    pub extra_warm_binaries: Vec<String>,
+    /// Whether background staging pre-warms staged bundles (`--stage-warm` on macOS, `RUNE_STAGE_WARM=1` + `--version` on Linux).
+    pub prewarm: bool,
+    /// Delay after startup before running the first scheduled check.
+    pub initial_delay: Duration,
+    /// Interval between scheduled background checks.
+    pub check_interval: Duration,
+    /// Whether periodic background checks are enabled.
+    pub auto_check: bool,
+    /// Whether to trigger installation automatically once an update enters `Ready`.
+    pub auto_install_on_ready: bool,
+    /// Whether quitting while a verified update is staged installs it on the way out.
+    pub install_on_quit: bool,
+    /// Optional explicit directory for staging updates and writing apply receipts/logs.
+    pub updates_dir: Option<PathBuf>,
+    /// Optional HTTP `User-Agent` header attached to manifest and payload requests.
+    pub user_agent: Option<String>,
+    /// Optional timeout for manifest HTTP checks (defaults to [`DEFAULT_MANIFEST_TIMEOUT`]).
+    pub manifest_timeout: Option<Duration>,
+    /// Optional timeout for payload/delta downloads (defaults to [`DEFAULT_DOWNLOAD_TIMEOUT`]).
+    pub download_timeout: Option<Duration>,
+    /// Cryptographic and OS code-signing trust policy.
+    pub trust: TrustPolicy,
+}
+
+impl UpdaterConfig {
+    /// Creates a new configuration with safe defaults for `app_name` and `current_version`.
+    pub fn new(app_name: impl Into<String>, current_version: impl Into<String>) -> Self {
+        let app_name = app_name.into();
+        let app_slug = slugify(&app_name);
+        let bundle_id = format!("app.{app_slug}");
+        let build_channel = BuildChannel::Stable;
+        let feed_channel = build_channel.default_feed_channel().to_owned();
+        Self {
+            app_name,
+            app_slug,
+            bundle_id,
+            current_version: current_version.into(),
+            build_channel,
+            feed_channel,
+            legacy_env_prefix: None,
+            companion_dll: None,
+            helper_prefix: DEFAULT_HELPER_PREFIX.to_owned(),
+            sweep_helper_prefixes: vec![DEFAULT_HELPER_PREFIX.to_owned()],
+            gui_exe_names: Vec::new(),
+            excluded_sibling_binaries: Vec::new(),
+            extra_warm_binaries: Vec::new(),
+            prewarm: true,
+            initial_delay: DEFAULT_INITIAL_DELAY,
+            check_interval: DEFAULT_CHECK_INTERVAL,
+            auto_check: true,
+            auto_install_on_ready: false,
+            install_on_quit: false,
+            updates_dir: None,
+            user_agent: None,
+            manifest_timeout: None,
+            download_timeout: None,
+            trust: TrustPolicy::default(),
+        }
+    }
+
+    pub fn with_channels(
+        mut self,
+        build_channel: BuildChannel,
+        feed_channel: impl Into<String>,
+    ) -> Self {
+        self.build_channel = build_channel;
+        self.feed_channel = feed_channel.into();
+        self
+    }
+
+    pub fn with_legacy_env_prefix(mut self, prefix: impl Into<String>) -> Self {
+        self.legacy_env_prefix = Some(prefix.into());
+        self
+    }
+
+    pub fn with_companion_dll(mut self, dll_name: impl Into<String>) -> Self {
+        self.companion_dll = Some(dll_name.into());
+        self
+    }
+
+    pub fn with_helper_prefix(mut self, prefix: impl Into<String>) -> Self {
+        let p = prefix.into();
+        if !self.sweep_helper_prefixes.contains(&p) {
+            self.sweep_helper_prefixes.push(p.clone());
+        }
+        self.helper_prefix = p;
+        self
+    }
+
+    pub fn with_trust(mut self, trust: TrustPolicy) -> Self {
+        self.trust = trust;
+        self
+    }
+
+    pub fn with_updates_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.updates_dir = Some(dir.into());
+        self
+    }
+
+    pub fn with_user_agent(mut self, user_agent: impl Into<String>) -> Self {
+        self.user_agent = Some(user_agent.into());
+        self
+    }
+
+    pub fn with_manifest_timeout(mut self, timeout: Duration) -> Self {
+        self.manifest_timeout = Some(timeout);
+        self
+    }
+
+    pub fn with_download_timeout(mut self, timeout: Duration) -> Self {
+        self.download_timeout = Some(timeout);
+        self
+    }
+
+    /// Returns the configured non-empty HTTP `User-Agent`, or `<app_slug>/<current_version>`.
+    pub fn effective_user_agent(&self) -> String {
+        self.user_agent
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map_or_else(
+                || format!("{}/{}", self.app_slug, self.current_version),
+                str::to_owned,
+            )
+    }
+
+    pub fn effective_manifest_timeout(&self) -> Duration {
+        self.manifest_timeout.unwrap_or(DEFAULT_MANIFEST_TIMEOUT)
+    }
+
+    pub fn effective_download_timeout(&self) -> Duration {
+        self.download_timeout.unwrap_or(DEFAULT_DOWNLOAD_TIMEOUT)
+    }
+
+    /// Validates required identity fields and rejects control characters in prefixes or names.
+    pub fn validate(&self) -> Result<(), UpdateError> {
+        if self.app_name.trim().is_empty() {
+            return Err(UpdateError::format(
+                "UpdaterConfig.app_name must not be empty",
+            ));
+        }
+        if self.app_slug.trim().is_empty() || self.app_slug.contains(['/', '\\']) {
+            return Err(UpdateError::format("UpdaterConfig.app_slug is invalid"));
+        }
+        if self.current_version.trim().is_empty() {
+            return Err(UpdateError::format(
+                "UpdaterConfig.current_version must not be empty",
+            ));
+        }
+        if self.feed_channel.trim().is_empty() {
+            return Err(UpdateError::format(
+                "UpdaterConfig.feed_channel must not be empty",
+            ));
+        }
+        if self.helper_prefix.trim().is_empty() || self.helper_prefix.contains(['/', '\\']) {
+            return Err(UpdateError::format(
+                "UpdaterConfig.helper_prefix is invalid",
+            ));
+        }
+        if let Some(ref dll) = self.companion_dll
+            && (dll.trim().is_empty() || dll.contains(['/', '\\']))
+        {
+            return Err(UpdateError::format(
+                "UpdaterConfig.companion_dll is invalid",
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn slugify(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+        } else if !out.ends_with('-') && !out.is_empty() {
+            out.push('-');
+        }
+    }
+    let trimmed = out.trim_end_matches('-').to_owned();
+    if trimmed.is_empty() {
+        "rune-app".to_owned()
+    } else {
+        trimmed
+    }
+}

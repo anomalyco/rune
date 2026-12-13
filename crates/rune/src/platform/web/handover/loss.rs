@@ -132,8 +132,10 @@ impl Browser {
                         .into(),
                 );
                 crate::marks::mark("web.gpu.lost");
+                let lost_epoch = side.gpu.device_key().as_u64();
                 side.gpu.device.destroy();
                 drop(side);
+                r.mark_gpu_device_lost(Some(lost_epoch));
                 r.note_retained_present_device_lost();
                 r.app.release_compositor_gpu();
                 r.in_canvas.release_gpu();
@@ -252,7 +254,9 @@ impl Browser {
         if let Some(r) = &mut *self.running.borrow_mut() {
             r.last_presented = None;
             r.shutdown_retained_present();
+            let lost_epoch = r.draw.gpu().map(|s| s.gpu.device_key().as_u64());
             r.draw.enter_terminal_failed();
+            r.mark_gpu_device_lost(lost_epoch);
             r.app.release_compositor_gpu();
             r.in_canvas.release_gpu();
             r.app.rt_mut().reset_shader_statuses();
@@ -270,7 +274,16 @@ impl Browser {
         if let Some(scheme) = requests.color_scheme {
             crate::window::set_app_color_scheme_state(scheme);
         }
-        if requests.quit.is_some() {
+        if let Some(after) = requests.quit {
+            let end_now = self.running.borrow_mut().as_mut().is_none_or(|r| r.take_programmatic_quit(after));
+            if end_now {
+                self.end(event_loop);
+                return;
+            }
+        }
+        if let Some(consent) = requests.quit_consent
+            && self.running.borrow_mut().as_mut().is_some_and(|r| r.apply_handle_quit_consent(consent))
+        {
             self.end(event_loop);
             return;
         }
@@ -291,7 +304,7 @@ impl Browser {
                 }
             }
             r.commit_requests(window);
-            r.app.rt_mut().shell_request.take().is_some()
+            r.take_quit_or_consent()
         } else {
             false
         };

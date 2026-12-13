@@ -429,6 +429,7 @@ fn diff_handlers_rare(
         hover_delay,
         hover_tracks_bounds,
         wheel_passes_below,
+        secondary_repost,
         on_pointer_move,
         pointer_lock,
         gestures,
@@ -442,6 +443,7 @@ fn diff_handlers_rare(
         edge_drags,
         long_press,
         system_context_menu,
+        selection_menu,
         keymap,
         control_click_presses,
         on_drag_start,
@@ -480,6 +482,7 @@ fn diff_handlers_rare(
         && a.hover_delay == *hover_delay
         && a.hover_tracks_bounds == *hover_tracks_bounds
         && a.wheel_passes_below == *wheel_passes_below
+        && a.secondary_repost == *secondary_repost
         && a.drag_threshold == *drag_threshold
         && opt_f32_eq(a.click_slop, *click_slop)
         && a.touch_at_once == *touch_at_once
@@ -537,6 +540,13 @@ fn diff_handlers_rare(
         }
         && a.gestures.as_ref().map(|g| &g.buttons) == gestures.as_ref().map(|g| &g.buttons)
         && a.app_drag.as_ref().map(|d| &d.preview) == app_drag.as_ref().map(|d| &d.preview)
+        && match (&a.long_press, long_press) {
+            (Some(la), Some(lb)) => {
+                la.delay.map(f64::to_bits) == lb.delay.map(f64::to_bits)
+                    && la.pointer_kinds == lb.pointer_kinds
+            }
+            _ => true,
+        }
         && match (&a.app_drop, app_drop) {
             (None, None) => true,
             (Some(da), Some(db)) => da.drops.same_shape(&db.drops),
@@ -569,6 +579,7 @@ fn diff_handlers_rare(
         && a.edge_drags.is_some() == edge_drags.is_some()
         && a.long_press.is_some() == long_press.is_some()
         && a.system_context_menu.is_some() == system_context_menu.is_some()
+        && a.selection_menu.is_some() == selection_menu.is_some()
         && a.keymap.is_some() == keymap.is_some()
         && a.on_drag_start.is_some() == on_drag_start.is_some()
         && a.on_drag_end.is_some() == on_drag_end.is_some()

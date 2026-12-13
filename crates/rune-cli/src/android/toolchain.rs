@@ -52,14 +52,17 @@ pub struct AndroidToolchain {
     pub build_tools_version: String,
     pub aapt2: PathBuf,
     pub d8: PathBuf,
+    pub d8_jar: Option<PathBuf>,
     pub zipalign: PathBuf,
     pub apksigner: PathBuf,
     pub adb: Option<PathBuf>,
     pub llvm_ar: PathBuf,
     pub llvm_nm: PathBuf,
     pub llvm_readelf: PathBuf,
+    pub llvm_strip: Option<PathBuf>,
     pub kotlinc: PathBuf,
     pub kotlin_stdlib_jar: PathBuf,
+    pub java: Option<PathBuf>,
     pub javac: Option<PathBuf>,
     pub keytool: Option<PathBuf>,
 }
@@ -188,6 +191,7 @@ pub fn discover_toolchain(
     let llvm_nm = find_required_tool(&ndk_bin_dir, &host.exe_candidates("llvm-nm"), "Android NDK")?;
     let llvm_readelf =
         find_required_tool(&ndk_bin_dir, &host.exe_candidates("llvm-readelf"), "Android NDK")?;
+    let llvm_strip = find_tool_in_dir(&ndk_bin_dir, &host.exe_candidates("llvm-strip"));
 
     let (platform_api, android_jar) = resolve_platform_jar(&sdk_dir, compile_sdk)?;
     let bt = resolve_build_tools(host, &sdk_dir)?;
@@ -204,6 +208,7 @@ pub fn discover_toolchain(
         ))
     })?;
 
+    let java = resolve_jdk_tool(host, "java", env);
     let javac = resolve_jdk_tool(host, "javac", env);
     let keytool = resolve_jdk_tool(host, "keytool", env);
 
@@ -218,14 +223,17 @@ pub fn discover_toolchain(
         build_tools_version: bt.version,
         aapt2: bt.aapt2,
         d8: bt.d8,
+        d8_jar: bt.d8_jar,
         zipalign: bt.zipalign,
         apksigner: bt.apksigner,
         adb,
         llvm_ar,
         llvm_nm,
         llvm_readelf,
+        llvm_strip,
         kotlinc,
         kotlin_stdlib_jar,
+        java,
         javac,
         keytool,
     })
@@ -356,6 +364,7 @@ struct DiscoveredBuildTools {
     version: String,
     aapt2: PathBuf,
     d8: PathBuf,
+    d8_jar: Option<PathBuf>,
     zipalign: PathBuf,
     apksigner: PathBuf,
 }
@@ -397,11 +406,14 @@ fn resolve_build_tools(host: HostOs, sdk_dir: &Path) -> Result<DiscoveredBuildTo
         if let (Some(aapt2), Some(d8), Some(zipalign), Some(apksigner)) =
             (aapt2, d8, zipalign, apksigner)
         {
+            let d8_jar_candidate = dir.join("lib").join("d8.jar");
+            let d8_jar = d8_jar_candidate.is_file().then_some(d8_jar_candidate);
             return Ok(DiscoveredBuildTools {
                 dir,
                 version,
                 aapt2,
                 d8,
+                d8_jar,
                 zipalign,
                 apksigner,
             });

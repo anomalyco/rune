@@ -957,3 +957,36 @@ fn release_hidden_frees_atlas_text_layout_and_paint_caches_and_rebuilds_cleanly(
     assert_eq!(bytemuck::cast_slice::<_, u8>(&rt.instances), before_reopen_inst.as_slice());
     assert_eq!(rt.paint.keep_check_mismatches(), 0);
 }
+
+#[test]
+fn release_hidden_triggers_reload_for_released_gpu_only_pixels() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use crate::pixels::{Backing, Pixels};
+
+    let px = Pixels::from_rgba_gpu_only(32, 16, [40, 120, 220, 255].repeat(32 * 16));
+    let reloads = Arc::new(AtomicUsize::new(0));
+    let reloads_cb = Arc::clone(&reloads);
+    px.on_reload(move |_| {
+        reloads_cb.fetch_add(1, Ordering::SeqCst);
+    });
+    let mut rt = Runtime::new(
+        px.clone(),
+        |p: &Pixels, _: &mut Cx<Pixels>| el().size(32.0, 16.0).pixels(p),
+        (64.0, 64.0),
+        Env::new(true, 1.0),
+    );
+    rt.core_mut().images.set_backing(Backing::Gpu);
+    rt.frame(0.0);
+    for idx in 0..rt.core().images.pages.len() {
+        rt.core_mut().images.drain_page_uploads(idx, false, |_, _, _, _, _| {});
+    }
+    assert!(px.with_rgba(|_, _, _| ()).is_none(), "GPU upload drops CPU bytes");
+    assert!(!px.needs_reload());
+    assert_eq!(reloads.load(Ordering::SeqCst), 0);
+
+    rt.core_mut().release_hidden();
+
+    assert!(px.needs_reload(), "release_hidden must latch reload for released GPU-only Pixels");
+    assert_eq!(reloads.load(Ordering::SeqCst), 1, "on_reload must fire once on release_hidden");
+}

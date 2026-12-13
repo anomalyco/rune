@@ -1,0 +1,1 @@
+- Document that `IconButtonMetrics::icon` and `ButtonMetrics::icon` set the square icon view-box size in points, noting built-in kit icons' ~2–4 units of padding on their 16-unit grid and recommending ~60% sizing (e.g. `10 / 12 / 14 / 16 / 20`) when theming custom edge-to-edge icon sets (#6712).

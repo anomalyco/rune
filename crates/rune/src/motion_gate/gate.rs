@@ -3,7 +3,7 @@
 use std::fmt::Write as _;
 
 use super::check::{Finding, RULES, Recording, check, dump};
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "png"))]
 use super::check::sheet;
 
 /// A finding that is the design: `(kind, element contains, cell contains, why)`, the first three
@@ -112,9 +112,37 @@ pub fn run(cells: Vec<(String, Job)>, filter: &str) -> Vec<Cell> {
     cells.into_iter().map(|c| c.1).collect()
 }
 
-/// Writes the evidence `MOTION_GATE_DUMP` and `MOTION_GATE_SHEET` ask for when their cell part
-/// is `cell` or empty, beside `out`.
+/// Writes the evidence `MOTION_GATE_DUMP`, `MOTION_GATE_SHEET`, and `MOTION_GATE_REC` ask for
+/// when their cell part is `cell` or empty (plus automatic `.rec.json` export alongside headless
+/// `RUNE_MOTION_GATE` runs unless `MOTION_GATE_REC=0`), beside `out`.
 pub(crate) fn evidence(cell: &str, rec: &Recording, out: Option<String>) {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let rec_env = rune_core::env::var("MOTION_GATE_REC");
+        let disabled = rec_env.as_deref() == Some("0");
+        let requested = match rec_env.as_deref() {
+            Some("0") => false,
+            Some(spec) => spec.is_empty() || spec == "1" || spec == "*" || spec == cell,
+            None => cell.is_empty() && out.is_some(),
+        };
+        if !disabled && requested {
+            let base = out.clone().unwrap_or_else(|| {
+                std::env::temp_dir().join("motion-gate").display().to_string()
+            });
+            let path = if rec_env.as_deref() == Some("*") && !cell.is_empty() {
+                let clean: String = cell
+                    .chars()
+                    .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+                    .collect();
+                format!("{base}.{clean}.rec.json")
+            } else {
+                format!("{base}.rec.json")
+            };
+            let file = std::fs::File::create(path).unwrap();
+            let mut writer = std::io::BufWriter::new(file);
+            rec.write_json(&mut writer).unwrap();
+        }
+    }
     if let Some(spec) = rune_core::env::var("MOTION_GATE_DUMP") {
         let mut p = spec.split('|');
         if let (Some(c), Some(path)) = (p.next(), p.next())
@@ -129,7 +157,7 @@ pub(crate) fn evidence(cell: &str, rec: &Recording, out: Option<String>) {
             }
         }
     }
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(not(target_arch = "wasm32"), feature = "png"))]
     if let Some(spec) = rune_core::env::var("MOTION_GATE_SHEET") {
         let mut p = spec.split('|');
         if let (Some(c), Some(Ok(at))) = (p.next(), p.next().map(str::parse))

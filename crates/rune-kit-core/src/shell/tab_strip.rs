@@ -1,10 +1,11 @@
 //! A strip of tabs across a titlebar or down a sidebar: keyed tabs that open and close on
-//! springs, shrink then scroll when they overflow, reorder by drag, tear out, and close with a
-//! middle click.
+//! springs, shrink then scroll when they overflow, reorder by drag, drop onto another tab, tear
+//! out, and close with a middle click.
 
 use std::borrow::Cow;
 use std::ops::Range;
 use std::rc::Rc;
+use std::time::Duration;
 
 use rune::{Color, Drag, El, Icon, Phase, Spring, Tx};
 
@@ -15,6 +16,8 @@ mod auto_scroll;
 mod drag;
 #[cfg(test)]
 mod drag_out_scroll_tests;
+#[cfg(test)]
+mod drop_onto_tests;
 mod group;
 #[cfg(test)]
 mod group_tests;
@@ -23,241 +26,23 @@ mod help_tests;
 mod layout;
 #[cfg(test)]
 mod overflow_tests;
+#[cfg(test)]
+mod saved_intrinsic_slop_tests;
 mod tab;
 #[cfg(test)]
 mod tests;
+mod types;
+mod widths;
 
 pub use drag::{TabDragMode, TabDragPhase, TabDragState, TabGroupDragMode, TabGroupDragPhase, TearOutSpec};
+pub use types::{
+    TabDensity, TabDropOnto, TabGroupReorder, TabGroupTearMove, TabGroupTearOut, TabItemStatus, TabOrientation,
+    TabOverflow, TabReorder, TabSlot, TabTearMove, TabTearOut, TabWords,
+};
 
 use drag::Release;
 use group::{GroupBindCtx, TabGroupCore};
 use layout::{TabBind, TabBindCtx, TabBreakCore, TabItemCore, TabStripCore};
-
-/// Which way a [`TabStrip`] runs.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum TabOrientation {
-    /// Across a titlebar, browser style.
-    #[default]
-    Horizontal,
-    /// Down a sidebar, one tab per row.
-    Vertical,
-}
-
-/// How much a horizontal tab shows, from its width ([`TabOverflow::density_for`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum TabDensity {
-    /// Over 64 points: avatar, title fading at its end, and the status or close slot.
-    Full,
-    /// 44 to 64 points: the title hides while the tab is active, hovered or shows a status, so
-    /// the slot never covers the avatar.
-    Compact,
-    /// 44 points or less: the avatar alone, centred, with a status dot on its corner; the close
-    /// button centres over the tab under the pointer, and a busy tab spins in the avatar's place.
-    IconOnly,
-}
-
-/// What a strip does when its tabs don't fit.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum TabOverflow {
-    /// Horizontal tabs share the strip equally, from `max_width` down to `min_width`, then the
-    /// strip scrolls sideways with a `fade_width` linear fade at each edge while anything is
-    /// past it (Desktop's `titlebar-tabs-fade-*`). Pinned tabs keep `pinned_width`. When
-    /// `min_width` exceeds `max_width` (or `max_width` is NaN), `min_width` wins; a NaN
-    /// `min_width` leaves the lower bound open while still capping at `max_width`.
-    ShrinkThenScroll { min_width: f32, max_width: f32, pinned_width: f32, fade_width: f32 },
-    /// Vertically, full-width rows that scroll with top and bottom edges feathering up to
-    /// `fade_width` (Desktop's `--vertical-tabs-fade-*`). Horizontally, unpinned tabs size to
-    /// their intrinsic label width (reserving the close/status slot at rest on closable or
-    /// status-bearing tabs) clamped to [`TabStrip::tab_min_width`] and [`TabStrip::tab_max_width`]
-    /// (defaulting to [`Self::HORIZONTAL_DEFAULT`]'s bounds), with pinned tabs at
-    /// [`TabStrip::pinned_tab_width`], scrolling sideways with `fade_width` linear fades when full.
-    Scroll { fade_width: f32 },
-}
-
-impl TabOverflow {
-    /// OpenCode's titlebar tabs: 28 to 224 points, pinned 36, 24 point fades.
-    pub const HORIZONTAL_DEFAULT: Self = Self::ShrinkThenScroll { min_width: 28.0, max_width: 224.0, pinned_width: 36.0, fade_width: 24.0 };
-    /// OpenCode's side tabs: 16 point fades.
-    pub const VERTICAL_DEFAULT: Self = Self::Scroll { fade_width: 16.0 };
-    /// Minimum horizontal tab width at large text (points at text scale 1); see [`TabStrip::title_floor`].
-    pub const TITLE_FLOOR: f32 = 96.0;
-
-    /// Raises `ShrinkThenScroll::min_width` toward `floor * scale` between text scale `1.0` and `1.3`.
-    pub fn with_title_floor(self, floor: f32, scale: f32) -> Self {
-        let Self::ShrinkThenScroll { min_width, max_width, pinned_width, fade_width } = self else { return self };
-        if !scale.is_finite() || !floor.is_finite() || min_width.is_nan() {
-            return self;
-        }
-        let ramp = ((scale - 1.0) / 0.3).clamp(0.0, 1.0);
-        if ramp <= 0.0 {
-            return self;
-        }
-        let raised = min_width + (floor.max(0.0) * scale - min_width) * ramp;
-        Self::ShrinkThenScroll { min_width: min_width.max(raised), max_width, pinned_width, fade_width }
-    }
-
-    pub fn density_for(width: f32) -> TabDensity {
-        if width <= 44.0 {
-            TabDensity::IconOnly
-        } else if width <= 64.0 {
-            TabDensity::Compact
-        } else {
-            TabDensity::Full
-        }
-    }
-
-    /// The width of each unpinned tab when `unpinned` of them and `pinned` pinned ones share
-    /// `available` points with `gap` between each: equal shares between the policy's bounds.
-    /// Past the minimum the tabs overflow and the strip scrolls. When `min_width` exceeds
-    /// `max_width` (or `max_width` is NaN), `min_width` wins; a NaN `min_width` leaves the lower
-    /// bound open. `f32::INFINITY` for `Scroll`.
-    pub fn tab_width(&self, available: f32, unpinned: usize, pinned: usize, gap: f32) -> f32 {
-        let Self::ShrinkThenScroll { min_width, max_width, pinned_width, .. } = *self else { return f32::INFINITY };
-        rune_headless::tab_strip::shrink_tab_width(available, unpinned, pinned, pinned_width, min_width, max_width, gap)
-    }
-
-    pub(super) fn fade(&self) -> f32 {
-        match *self {
-            Self::ShrinkThenScroll { fade_width, .. } | Self::Scroll { fade_width } => fade_width,
-        }
-    }
-}
-
-/// A tab's status mark, in the slot its close button takes under the pointer.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum TabItemStatus {
-    /// Working: the busy indicator ([`TabStrip::busy_indicator`]), shown on the active tab too.
-    Busy,
-    /// Waiting on the user: a warning dot.
-    Attention,
-    /// Something new: an accent dot.
-    Unread,
-    /// Something new that failed: a danger dot.
-    Failed,
-}
-
-/// A drop that moved tab `id` from index `from` to `to`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TabReorder {
-    pub id: String,
-    pub from: usize,
-    pub to: usize,
-}
-
-/// A tab dragged off the strip and released: the app opens it in a window of its own.
-#[derive(Clone, Debug, PartialEq)]
-pub struct TabTearOut {
-    pub id: String,
-    pub index: usize,
-    /// Pointer travel since the press, in points.
-    pub offset: [f32; 2],
-    /// Where it was released, in window points.
-    pub window_point: Option<[f32; 2]>,
-    /// The same point on the desktop in physical pixels (`Drag::screen_point`), for placing the
-    /// new window under the pointer. `None` headless.
-    pub screen_point: Option<(i32, i32)>,
-}
-
-/// The pointer moving a torn-out tab, or bringing it back to the strip (`torn` false), while
-/// the button is still down: the app can open the tab's window now and move it with the
-/// pointer, so the drag carries on in the new window ([`TabDragState::hand_off`]).
-#[derive(Clone, Debug, PartialEq)]
-pub struct TabTearMove {
-    pub id: String,
-    pub index: usize,
-    /// Off the strip; false once the tab came back within the reattach distance.
-    pub torn: bool,
-    /// Where the press landed in the tab, in points from its top-left: where the pointer sits
-    /// in the tab the new window shows.
-    pub grab: [f32; 2],
-    /// The pointer in window points.
-    pub window_point: [f32; 2],
-    /// The pointer on the desktop in physical pixels. `None` headless.
-    pub screen_point: Option<(i32, i32)>,
-}
-
-/// What a strip knows of a tab it may not build ([`TabStrip::lazy_tabs`]): its id, and what
-/// sets its length along the strip and keeps it built.
-#[derive(Clone, Debug)]
-pub struct TabSlot<'a> {
-    pub id: Cow<'a, str>,
-    pub pinned: bool,
-    /// It has a subtitle ([`TabItem::subtitle`]): a vertical row of 45 points.
-    pub two_line: bool,
-    /// Built wherever the strip has scrolled: its menu is open, or it's being renamed.
-    pub keep: bool,
-}
-
-/// A tab strip's words for assistive technology ([`TabStrip::words`]): the close button's name
-/// and each status a tab's mark shows, said after the tab's title.
-#[derive(Clone, Copy, Debug)]
-pub struct TabWords {
-    pub close: &'static str,
-    pub busy: &'static str,
-    pub attention: &'static str,
-    pub unread: &'static str,
-    pub failed: &'static str,
-}
-
-impl Default for TabWords {
-    fn default() -> Self {
-        TabWords { close: "Close tab", busy: "Working", attention: "Needs attention", unread: "Unread", failed: "Failed" }
-    }
-}
-
-/// A drop that moved tab group `id` across the strip ([`TabStrip::on_group_reorder`]).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TabGroupReorder {
-    /// The dragged group's id.
-    pub id: String,
-    /// Original contiguous tab range (`start..end`) owned by the group.
-    pub from: Range<usize>,
-    /// Destination start index in the tab list after draining `from`:
-    /// `let moved: Vec<_> = tabs.drain(r.from.clone()).collect(); tabs.splice(r.to..r.to, moved);`
-    pub to: usize,
-    /// Original 0-based index among the strip's groups (in strip order).
-    pub from_group: usize,
-    /// Destination 0-based index among the strip's groups after removing `from_group`.
-    pub to_group: usize,
-    /// Ordered member tab IDs belonging to the group.
-    pub tab_ids: Vec<String>,
-}
-
-/// A tab group dragged off the strip and released ([`TabStrip::on_group_tear_out`]): the app
-/// opens the group in a window of its own.
-#[derive(Clone, Debug, PartialEq)]
-pub struct TabGroupTearOut {
-    pub id: String,
-    pub range: Range<usize>,
-    /// Ordered member tab IDs belonging to the group.
-    pub tab_ids: Vec<String>,
-    /// Pointer travel since the press, in points.
-    pub offset: [f32; 2],
-    /// Where it was released, in window points.
-    pub window_point: Option<[f32; 2]>,
-    /// The same point on the desktop in physical pixels (`Drag::screen_point`), for placing the
-    /// new window under the pointer. `None` headless.
-    pub screen_point: Option<(i32, i32)>,
-}
-
-/// The pointer moving a torn-out tab group, or bringing it back to the strip (`torn` false),
-/// while the button is still down ([`TabStrip::on_group_tear_move`]): the app can open the
-/// group's window now and move it with the pointer, handing off with [`TabDragState::hand_off`].
-#[derive(Clone, Debug, PartialEq)]
-pub struct TabGroupTearMove {
-    pub id: String,
-    pub range: Range<usize>,
-    /// Ordered member tab IDs belonging to the group.
-    pub tab_ids: Vec<String>,
-    /// Off the strip; false once the group came back within the reattach distance.
-    pub torn: bool,
-    /// Where the press landed in the group header, in points from its top-left.
-    pub grab: [f32; 2],
-    /// The pointer in window points.
-    pub window_point: [f32; 2],
-    /// The pointer on the desktop in physical pixels. `None` headless.
-    pub screen_point: Option<(i32, i32)>,
-}
 
 /// Something that stands in a strip before one of its tabs and is not a tab ([`TabStrip::breaks`]):
 /// a group's header down a sidebar, a divider across a titlebar.
@@ -329,7 +114,7 @@ type Hover<S> = Rc<dyn Fn(&mut S, &str, bool, &mut Tx)>;
 type Commit<S, T> = Rc<dyn Fn(&mut S, T, &mut Tx)>;
 type Access<S> = Rc<dyn for<'a> Fn(&'a mut S) -> &'a mut TabDragState>;
 
-/// One tab: `TabItem::new(id, title).avatar(..).status(..)`.
+/// One tab: `TabItem::new(id, title).avatar(..).status(..)`
 pub struct TabItem<'a, S: 'static> {
     core: TabItemCore<'a>,
     _s: std::marker::PhantomData<fn(&mut S)>,
@@ -392,20 +177,22 @@ impl<'a, S: 'static> TabItem<'a, S> {
         /// Suppressed while inline-editing via [`Self::editor`]; [`Self::window_drag`] takes
         /// precedence when both are set. Default `false`.
         [set] drag_out(enabled: bool) => core.drag_out;
+        /// Per-tab override for [`TabStrip::allow_drop_onto`]. Pass `false` to opt an already-split
+        /// or pinned tab out of drop-onto targeting, or `true` to opt a single tab in when strip-level
+        /// drop-onto is disabled.
+        [some] allow_drop_onto(allow: bool) => core.allow_drop_onto;
     }
-    /// Wraps the built tab: a context menu handler, a hover card's anchor.
+    /// Wraps the built tab: a context menu handler, a hover card's anchor, or a pane chip with
+    /// `.on_drag(...).claims_drag_axis(vertical).touch_drag_axis(vertical)`.
     pub fn decorate(mut self, f: impl FnOnce(El, TabDensity) -> El + 'a) -> Self { self.core.wrap = Some(Box::new(f)); self }
 }
 
-fn close_handler<S: 'static>(
-    access: Option<Access<S>>,
-    close: Option<Each<S>>,
-    id: String,
-    lock: f32,
-) -> impl Fn(&mut S, &mut Tx) + 'static {
+fn close_handler<S: 'static>(access: Option<Access<S>>, close: Option<Each<S>>, id: String, lock: f32, ratio_lock: Option<f32>) -> impl Fn(&mut S, &mut Tx) + 'static {
     move |s: &mut S, tx: &mut Tx| {
         if let Some(a) = access.as_ref().filter(|_| lock > 0.0) {
-            a(s).width_lock = Some(lock);
+            let drag = a(s);
+            drag.width_lock = Some(lock);
+            drag.set_ratio_lock(ratio_lock);
         }
         if let Some(f) = &close {
             f(s, &id, tx);
@@ -420,6 +207,7 @@ struct TabHandlers<S> {
     double: Option<Each<S>>,
     hover: Option<Hover<S>>,
     reorder: Option<Commit<S, TabReorder>>,
+    drop_onto: Option<Commit<S, TabDropOnto>>,
     tear_out: Option<Commit<S, TabTearOut>>,
     tear_move: Option<Commit<S, TabTearMove>>,
     group_press: Option<Each<S>>,
@@ -442,6 +230,17 @@ impl<S: 'static> TabBind for TabHandlers<S> {
         })
     }
 
+    fn bind_incoming_dwell(&self, sentinel: El) -> El {
+        let Some(access) = self.access.clone() else { return sentinel };
+        sentinel.on_anim_complete(move |s: &mut S, token, finished, tx: &mut Tx| {
+            if finished && access(s).complete_incoming_dwell(token) {
+                tx.animated();
+            } else {
+                tx.live_only();
+            }
+        })
+    }
+
     fn bind_torn_anchor(&self, place: El) -> El {
         let Some(access) = self.access.clone() else { return place };
         place.on_layout_tx(move |s: &mut S, r, tx: &mut Tx| {
@@ -450,8 +249,8 @@ impl<S: 'static> TabBind for TabHandlers<S> {
         })
     }
 
-    fn bind_close_button(&self, button: IconButton, id: String, lock: f32) -> IconButton {
-        button.on_press(close_handler(self.access.clone(), self.close.clone(), id, lock))
+    fn bind_close_button(&self, button: IconButton, id: String, lock: f32, ratio_lock: Option<f32>) -> IconButton {
+        button.on_press(close_handler(self.access.clone(), self.close.clone(), id, lock, ratio_lock))
     }
 
     fn bind_tab(&self, mut slot: El, ctx: TabBindCtx<'_>) -> El {
@@ -459,7 +258,7 @@ impl<S: 'static> TabBind for TabHandlers<S> {
         let (select_early, active) = (ctx.select_early, ctx.active);
         let reveal = (ctx.scroll_key.to_owned(), format!("t-{}", ctx.id));
         if let Some(close) = self.close.clone().filter(|_| ctx.closable) {
-            slot = slot.on_middle_press(close_handler(access.clone(), Some(close), ctx.id.to_owned(), lock));
+            slot = slot.on_middle_press(close_handler(access.clone(), Some(close), ctx.id.to_owned(), lock, ctx.ratio_lock));
         }
         if access.is_some() || self.hover.is_some() {
             let (id, hover, access) = (ctx.id.to_owned(), self.hover.clone(), access.clone());
@@ -478,6 +277,7 @@ impl<S: 'static> TabBind for TabHandlers<S> {
         if ctx.window_drag {
             return slot.window_drag();
         }
+        if let Some(slop) = ctx.click_slop { slot = slot.click_slop(slop); }
         {
             let (id, select, reveal, access) = (ctx.id.to_owned(), self.select.clone(), reveal.clone(), access.clone());
             slot = slot.on_press(move |s: &mut S, tx: &mut Tx| {
@@ -500,9 +300,17 @@ impl<S: 'static> TabBind for TabHandlers<S> {
         }
         let Some(access) = access else { return slot };
 
-        let (id, select, reorder, tear, tear_move) = (ctx.id.to_owned(), self.select.clone(), self.reorder.clone(), self.tear_out.clone(), self.tear_move.clone());
+        let claim_threshold = lane.slop;
+        let (id, select, reorder, drop_onto, tear, tear_move) = (
+            ctx.id.to_owned(),
+            self.select.clone(),
+            self.reorder.clone(),
+            self.drop_onto.clone(),
+            self.tear_out.clone(),
+            self.tear_move.clone(),
+        );
         let target = tab::DragTarget { lane, vertical, select_early, active, scroll: ctx.scroll_key.to_owned(), auto: ctx.auto.clone() };
-        slot.on_drag(move |s: &mut S, d: &mut Drag, tx: &mut Tx| match d.phase {
+        slot.claims_drag_axis(!vertical).drag_threshold(claim_threshold).on_drag(move |s: &mut S, d: &mut Drag, tx: &mut Tx| match d.phase {
             Phase::Down => {
                 if tab::drag_down(access(s), &target, d, select.is_some(), tx)
                     && let Some(f) = &select
@@ -526,6 +334,16 @@ impl<S: 'static> TabBind for TabHandlers<S> {
                     }
                     access(s).dropped();
                 }
+                Release::DropOnto(target_id) => {
+                    let validated = auto_scroll::with_drop_onto_snapshot(&target.auto, |snap| {
+                        drag::validate_drop_onto(snap, &id, &target_id)
+                    });
+                    if let Some(onto) = validated
+                        && let Some(f) = &drop_onto
+                    {
+                        f(s, onto, tx);
+                    }
+                }
                 Release::TearOut { from, offset } => {
                     if let Some(f) = &tear {
                         f(s, TabTearOut { id: id.clone(), index: from, offset, window_point: Some(d.window_point()), screen_point: d.screen_point() }, tx);
@@ -548,6 +366,7 @@ impl<S: 'static> TabBind for TabHandlers<S> {
                 press(s, &id, tx);
             });
         }
+        if let Some(slop) = ctx.click_slop { header = header.click_slop(slop); }
         let Some(access) = access else { return header };
         let (reorder, tear, tear_move) = (self.group_reorder.clone(), self.group_tear_out.clone(), self.group_tear_move.clone());
         let target = group::GroupDragTarget { lane: ctx.lane, vertical: ctx.vertical, scroll: ctx.scroll_key.to_owned(), auto: ctx.auto.clone() };
@@ -582,7 +401,7 @@ impl<S: 'static> TabBind for TabHandlers<S> {
                         f(s, out, tx);
                     }
                 }
-                Release::Click | Release::None | Release::Reorder { .. } | Release::TearOut { .. } => {}
+                Release::Click | Release::None | Release::Reorder { .. } | Release::DropOnto(_) | Release::TearOut { .. } => {}
             },
         })
     }
@@ -605,6 +424,11 @@ impl<S: 'static> TabBind for TabHandlers<S> {
 /// the strip reorders, Escape puts the tab back, and with [`Self::tear_out`] dragging it off
 /// the strip tears it out. A middle click closes a tab.
 ///
+/// Draggable tab slots claim drags along the strip axis (`El::claims_drag_axis(!vertical)` with
+/// the strip's [`Self::drag_threshold`]), so a decorated child chip declaring
+/// `.claims_drag_axis(vertical).touch_drag_axis(vertical)` keeps across-strip drags and hands off
+/// along-strip drags to tab reorder.
+///
 /// [`Self::breaks`] puts what is not a tab between the tabs (a group's header, a divider), and a
 /// drag stays between two of them.
 pub struct TabStrip<'a, S: 'static> {
@@ -618,7 +442,7 @@ impl<'a, S: 'static> TabStrip<'a, S> {
             core: TabStripCore::new(key.into(), orientation),
             handlers: TabHandlers {
                 access: None, select: None, close: None, double: None, hover: None, reorder: None,
-                tear_out: None, tear_move: None, group_press: None, group_reorder: None,
+                drop_onto: None, tear_out: None, tear_move: None, group_press: None, group_reorder: None,
                 group_tear_out: None, group_tear_move: None,
             },
         }
@@ -656,12 +480,24 @@ impl<'a, S: 'static> TabStrip<'a, S> {
     }
     /// A tab's height (default 28).
     pub fn row_height(mut self, points: f32) -> Self { self.core.row_height = Some(points.max(1.0)); self }
+    /// Pointer travel (points) before a tab or group drag starts (default `4.0`), also forwarded
+    /// as [`El::click_slop`] on tabs and group headers and [`El::drag_threshold`] for orthogonal
+    /// child-chip drag handoff. Negative and non-finite values clamp to `0.0`.
+    pub fn drag_threshold(mut self, points: f32) -> Self {
+        self.core.drag_threshold = Some(if points.is_finite() && points > 0.0 { points } else { 0.0 });
+        self
+    }
     /// The strip's gestures, kept in the app's state; `access` finds them there. Without it the
     /// tabs select and close but don't drag, and closing doesn't lock their width.
     pub fn drag_state(mut self, state: &TabDragState, access: impl for<'s> Fn(&'s mut S) -> &'s mut TabDragState + 'static) -> Self {
         self.core.drag = Some(state.clone());
         self.handlers.access = Some(Rc::new(access));
         self
+    }
+    /// Fires when a dragged tab is released onto another drop-onto-eligible tab's middle band
+    /// after dwell latches, instead of [`Self::on_reorder`].
+    pub fn on_drop_onto(self, f: impl Fn(&mut S, TabDropOnto) + 'static) -> Self {
+        self.on_drop_onto_tx(move |s, onto, _| f(s, onto))
     }
     builder_setters! {
         /// The selected tab, by id.
@@ -673,6 +509,10 @@ impl<'a, S: 'static> TabStrip<'a, S> {
         /// The overflow policy (default [`TabOverflow::HORIZONTAL_DEFAULT`] or
         /// [`TabOverflow::VERTICAL_DEFAULT`]).
         [some] overflow(policy: TabOverflow) => core.overflow;
+        /// Sizes unpinned horizontal [`TabOverflow::ShrinkThenScroll`] tabs to their intrinsic
+        /// title width (clamped to `[min_width, max_width]`), shrinking proportionally by excess
+        /// above `min_width` before scrolling (default `false`, equal-width shares).
+        [set] intrinsic_widths(enabled: bool) => core.intrinsic_widths;
         /// Narrowest horizontal tab at large text in points at text scale 1 (default `Some(TabOverflow::TITLE_FLOOR)`). `None` disables the floor.
         [set] title_floor(points: Option<f32>) => core.title_floor;
         /// Whether a horizontal strip overlays [`ScrollOverflow`](crate::ScrollOverflow) paging chevrons when overflowing (default `true`).
@@ -705,6 +545,13 @@ impl<'a, S: 'static> TabStrip<'a, S> {
         /// Lets a drag across the strip tear a tab out ([`Self::on_tear_out`]). Off by default, and
         /// never for the only tab unless [`TearOutSpec::lone`].
         [set] tear_out(spec: Option<TearOutSpec>) => core.tear;
+        /// Opts the strip into dropping a dragged or incoming tab onto another tab's middle 50%
+        /// band (default `false`). Override per tab with [`TabItem::allow_drop_onto`].
+        [set] allow_drop_onto(allow: bool) => core.allow_drop_onto;
+        /// Hover dwell duration before hovering an eligible tab's middle 50% band latches as a
+        /// drop-onto target (default `300ms`; pass [`Duration::ZERO`] to latch immediately). Shared
+        /// by in-strip drags and [`TabDragState::set_incoming`].
+        [set] drop_onto_dwell(dwell: Duration) => core.drop_onto_dwell;
         /// Gives each tab `El::matched("{prefix}-{id}")`, so a tab flies between strips when the
         /// layout swaps one for another.
         [set] matched_prefix(prefix: Option<&'a str>) => core.matched;
@@ -755,8 +602,11 @@ impl<'a, S: 'static> TabStrip<'a, S> {
         /// hover runs no view; without a handler it never does.
         [rc] on_hover(f: impl Fn(&mut S, &str, bool, &mut Tx) + 'static) => handlers.hover;
         [rc] on_reorder(f: impl Fn(&mut S, TabReorder, &mut Tx) + 'static) => handlers.reorder;
+        /// Like [`Self::on_drop_onto`], passing [`Tx`] so the handler can control motion or side
+        /// effects in the same transaction.
+        [rc] on_drop_onto_tx(f: impl Fn(&mut S, TabDropOnto, &mut Tx) + 'static) => handlers.drop_onto;
         [rc] on_tear_out(f: impl Fn(&mut S, TabTearOut, &mut Tx) + 'static) => handlers.tear_out;
-        /// Each move of a torn-out tab, and its return to the strip, while the button is down.
+        /// Each move of a torn-out tab, and its return to the strip, while the button is still down.
         [rc] on_tear_move(f: impl Fn(&mut S, TabTearMove, &mut Tx) + 'static) => handlers.tear_move;
         /// A click (without dragging) on a [`TabGroup`]'s header chip — for example, to toggle
         /// [`TabGroup::collapsed`].
@@ -765,7 +615,7 @@ impl<'a, S: 'static> TabStrip<'a, S> {
         [rc] on_group_reorder(f: impl Fn(&mut S, TabGroupReorder, &mut Tx) + 'static) => handlers.group_reorder;
         /// A [`TabGroup`] dragged past the tear-out threshold and released.
         [rc] on_group_tear_out(f: impl Fn(&mut S, TabGroupTearOut, &mut Tx) + 'static) => handlers.group_tear_out;
-        /// Each move of a torn-out [`TabGroup`], and its return to the strip, while the button is down.
+        /// Each move of a torn-out [`TabGroup`], and its return to the strip, while the button is still down.
         [rc] on_group_tear_move(f: impl Fn(&mut S, TabGroupTearMove, &mut Tx) + 'static) => handlers.group_tear_move;
     }
 

@@ -1,0 +1,452 @@
+//! Host-side tests for Android frame observability hook retention and delivery
+//! (`on_frame_encoded`, `on_frame_drawn`, `on_frame_stage`, `on_frame_observation_when`,
+//! `on_window_focus`, Choreographer `frame_target`, `target_refresh_hz`, `top_wants_gpu_timing`,
+//! and `AndroidGpuTelemetry` `GpuMeta` / `CompletedGpuTime` correlation).
+
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use crate::frame::encoded::FrameReports;
+use crate::frame::stage::{
+    ObservationRegistration, ObservationSlot, WindowObservability, new_host_observability,
+};
+use crate::platform::android::page::{PageEntry, StackEnv};
+use crate::platform::android::stack::PageStack;
+use crate::platform::android::surface::telemetry::{
+    AndroidGpuTelemetry, backend_str, compute_report_started, present_mode_str,
+    should_arm_gpu_timing,
+};
+use crate::runtime::{SharedState, SharedWindowDefaults, Waker};
+use crate::window::WindowHandle;
+use crate::{
+    App, AppSpec, CompletedGpuTime, FrameGate, FrameObservation, FrameOutcome, FrameStage,
+    GpuMeta, SharedWindowSpec, StageBoundary, TouchPhase, WindowSpec, el,
+};
+
+fn noop_waker() -> Waker {
+    Arc::new(|| {})
+}
+
+fn make_stack() -> PageStack {
+    let mut stack = PageStack::new(noop_waker());
+    stack.set_host_visible(true);
+    stack.set_host_focused(true);
+    stack
+}
+
+#[test]
+fn page_from_spec_delivers_encoded_stages_drawn_focus_and_gated_observations() {
+    let timeline = Rc::new(RefCell::new(Vec::<String>::new()));
+    let encoded_meta = Rc::new(RefCell::new(Vec::<(u64, FrameOutcome, Option<String>, Option<f64>, bool, bool, bool)>::new()));
+    let obs_events = Rc::new(RefCell::new(Vec::<String>::new()));
+    let focus_events = Rc::new(RefCell::new(Vec::<bool>::new()));
+    let drawn_states = Rc::new(RefCell::new(Vec::<u32>::new()));
+
+    let gate = FrameGate::new(false);
+
+    let t_stage = Rc::clone(&timeline);
+    let t_enc = Rc::clone(&timeline);
+    let t_drawn = Rc::clone(&timeline);
+    let enc_meta = Rc::clone(&encoded_meta);
+    let obs_sink = Rc::clone(&obs_events);
+    let focus_sink = Rc::clone(&focus_events);
+    let drawn_sink = Rc::clone(&drawn_states);
+
+    let app = App::new(AppSpec::new("Main", (360.0, 800.0), || 42u32, |_, _| el()))
+        .on_frame_stage(move |ev| {
+            if matches!(ev.stage(), FrameStage::Redraw | FrameStage::Runtime) {
+                t_stage.borrow_mut().push(format!(
+                    "stage:{:?}:{:?}:{:?}:{}",
+                    ev.stage(),
+                    ev.boundary(),
+                    ev.seq(),
+                    ev.window().unwrap_or("")
+                ));
+            }
+        })
+        .on_frame_encoded(move |f| {
+            t_enc.borrow_mut().push(format!("encoded:{}", f.seq()));
+            enc_meta.borrow_mut().push((
+                f.seq(),
+                f.outcome(),
+                f.window().map(str::to_owned),
+                f.refresh_hz(),
+                f.presents_at().is_some(),
+                f.present_returned().is_some(),
+                f.cache_counts().is_some(),
+            ));
+        })
+        .on_frame_drawn(move |rt| {
+            t_drawn.borrow_mut().push("drawn".to_owned());
+            drawn_sink.borrow_mut().push(rt.state);
+        })
+        .on_frame_observation_when(gate.clone(), move |obs| match obs {
+            FrameObservation::Stage(ev) if ev.stage() == FrameStage::Redraw => {
+                obs_sink
+                    .borrow_mut()
+                    .push(format!("obs_stage:{:?}:{:?}", ev.boundary(), ev.seq()));
+            }
+            FrameObservation::Encoded(f) => {
+                obs_sink.borrow_mut().push(format!("obs_encoded:{}", f.seq()));
+            }
+            _ => {}
+        })
+        .on_window_focus(move |ev| {
+            focus_sink.borrow_mut().push(ev.focused());
+        });
+
+    let mut stack = make_stack();
+    stack.set_initial(vec![WindowSpec::from_app("main", app).into()]);
+    let _ = stack.pump();
+
+    assert!(
+        !stack.top_wants_gpu_timing(),
+        "disabled FrameGate must not arm Android GPU timing"
+    );
+
+    // Invalid refresh rates are ignored; valid refresh rate propagates to FrameEncoded.
+    stack.set_refresh_hz(f32::NAN);
+    stack.set_refresh_hz(0.0);
+    stack.set_refresh_hz(-60.0);
+    stack.set_refresh_hz(120.0);
+
+    let target0 = crate::time::now() + Duration::from_millis(8);
+    stack.step_top_frame_at(1.0 / 120.0, Some(target0));
+
+    // Frame 0: gate was disabled -> zero observation callbacks, full legacy hooks.
+    assert!(obs_events.borrow().is_empty(), "disabled observation gate must stay silent");
+    assert_eq!(*drawn_states.borrow(), vec![42]);
+    assert_eq!(
+        *encoded_meta.borrow(),
+        vec![(0, FrameOutcome::Drawn, Some("main".to_owned()), Some(120.0), true, true, true)]
+    );
+
+    // Ordering: Redraw::Begin -> Runtime::Begin -> Runtime::End -> Redraw::End -> encoded:0 -> drawn.
+    {
+        let tl = timeline.borrow();
+        let redraw_begin = tl.iter().position(|s| s == "stage:Redraw:Begin:Some(0):main").unwrap();
+        let rt_begin = tl.iter().position(|s| s == "stage:Runtime:Begin:Some(0):main").unwrap();
+        let rt_end = tl.iter().position(|s| s == "stage:Runtime:End:Some(0):main").unwrap();
+        let redraw_end = tl.iter().position(|s| s == "stage:Redraw:End:Some(0):main").unwrap();
+        let enc_idx = tl.iter().position(|s| s == "encoded:0").unwrap();
+        let drawn_idx = tl.iter().position(|s| s == "drawn").unwrap();
+        assert!(redraw_begin < rt_begin && rt_begin < rt_end && rt_end < redraw_end);
+        assert!(redraw_end < enc_idx && enc_idx < drawn_idx);
+    }
+
+    // Enabling the gate arms `top_wants_gpu_timing` and delivers observations on frame 1.
+    gate.set_enabled(true);
+    assert!(
+        stack.top_wants_gpu_timing(),
+        "enabled FrameGate must arm Android GPU timing"
+    );
+
+    let target1 = crate::time::now() + Duration::from_millis(8);
+    stack.step_top_frame_at(1.0 / 120.0, Some(target1));
+    assert_eq!(
+        *obs_events.borrow(),
+        vec![
+            "obs_stage:Begin:Some(1)".to_owned(),
+            "obs_stage:End:Some(1)".to_owned(),
+            "obs_encoded:1".to_owned(),
+        ]
+    );
+
+    // Focus toggle reports to on_window_focus.
+    stack.set_host_focused(false);
+    stack.set_host_focused(true);
+    assert!(focus_events.borrow().contains(&false));
+    assert!(focus_events.borrow().contains(&true));
+
+    gate.set_enabled(false);
+    assert!(!stack.top_wants_gpu_timing());
+}
+
+#[test]
+fn page_from_shared_spec_retains_and_delivers_all_frame_hooks() {
+    let encoded_keys = Arc::new(Mutex::new(Vec::<(u64, Option<String>, Option<f64>)>::new()));
+    let stages = Arc::new(Mutex::new(Vec::<(FrameStage, StageBoundary, Option<u64>)>::new()));
+    let drawn_values = Arc::new(Mutex::new(Vec::<(Option<String>, u32)>::new()));
+    let obs_seqs = Arc::new(Mutex::new(Vec::<u64>::new()));
+
+    let gate = FrameGate::new(true);
+
+    let enc_sink = Arc::clone(&encoded_keys);
+    let stage_sink = Arc::clone(&stages);
+    let drawn_sink = Arc::clone(&drawn_values);
+    let obs_sink = Arc::clone(&obs_seqs);
+
+    let shared_state = SharedState::new(77u32);
+    let primary_app = App::new(AppSpec::new("Primary", (360.0, 800.0), || 0u32, |_, _| el()));
+    shared_state.set_defaults(SharedWindowDefaults::from_app(&primary_app));
+
+    let spec = SharedWindowSpec::new("inspector", "Inspector", (360.0, 800.0), |_: &u32, _| el())
+        .on_frame_encoded(move |f| {
+            enc_sink.lock().unwrap().push((
+                f.seq(),
+                f.window().map(str::to_owned),
+                f.refresh_hz(),
+            ));
+        })
+        .on_frame_stage(move |ev| {
+            if ev.stage() == FrameStage::Redraw {
+                stage_sink
+                    .lock()
+                    .unwrap()
+                    .push((ev.stage(), ev.boundary(), ev.seq()));
+            }
+        })
+        .on_frame_drawn(move |rt| {
+            drawn_sink
+                .lock()
+                .unwrap()
+                .push((rt.window_key().map(str::to_owned), rt.state));
+        })
+        .on_frame_observation_when(gate.clone(), move |obs| {
+            if let FrameObservation::Encoded(f) = obs {
+                obs_sink.lock().unwrap().push(f.seq());
+            }
+        });
+
+    let mut entry = PageEntry::from_shared_spec(
+        spec,
+        Rc::clone(&shared_state),
+        WindowHandle::new("inspector"),
+    );
+
+    assert!(entry.0.wants_gpu_timing(), "enabled shared-page gate must request GPU timing");
+
+    let wake = noop_waker();
+    let target = crate::time::now() + Duration::from_millis(11);
+    entry
+        .0
+        .step_headless_frame(1.0 / 90.0, StackEnv::default(), &wake, Some(target), Some(90.0));
+
+    assert_eq!(
+        *encoded_keys.lock().unwrap(),
+        vec![(0, Some("inspector".to_owned()), Some(90.0))]
+    );
+    assert_eq!(
+        *stages.lock().unwrap(),
+        vec![
+            (FrameStage::Redraw, StageBoundary::Begin, Some(0)),
+            (FrameStage::Redraw, StageBoundary::End, Some(0)),
+        ]
+    );
+    assert_eq!(*drawn_values.lock().unwrap(), vec![(Some("inspector".to_owned()), 77)]);
+    assert_eq!(*obs_seqs.lock().unwrap(), vec![0]);
+
+    gate.set_enabled(false);
+    assert!(!entry.0.wants_gpu_timing());
+}
+
+#[test]
+fn touch_input_dispatch_populates_input_to_frame_on_next_frame_only() {
+    let latencies = Rc::new(RefCell::new(Vec::<Option<Duration>>::new()));
+    let lat_sink = Rc::clone(&latencies);
+
+    let app = App::new(AppSpec::new("Touch", (360.0, 800.0), || (), |_, _| el()))
+        .on_frame_encoded(move |f| {
+            lat_sink.borrow_mut().push(f.input_to_frame());
+        });
+
+    let mut stack = make_stack();
+    stack.set_initial(vec![WindowSpec::from_app("main", app).into()]);
+    let _ = stack.pump();
+
+    stack.touch(1, TouchPhase::Started, 40.0, 40.0, 0.0);
+    stack.step_top_frame(1.0 / 60.0);
+    stack.step_top_frame(1.0 / 60.0);
+
+    let recorded = latencies.borrow();
+    assert_eq!(recorded.len(), 2);
+    assert!(recorded[0].is_some(), "frame following touch must report input_to_frame");
+    assert!(recorded[1].is_none(), "idle frame without new input must report None");
+}
+
+#[test]
+fn android_gpu_telemetry_correlates_gpu_times_and_deduplicates_gpu_meta() {
+    assert!(!should_arm_gpu_timing(false, false));
+    assert!(should_arm_gpu_timing(true, false));
+    assert!(should_arm_gpu_timing(false, true));
+    assert!(should_arm_gpu_timing(true, true));
+
+    assert_eq!(backend_str(wgpu::Backend::Vulkan), "vulkan");
+    assert_eq!(backend_str(wgpu::Backend::Gl), "gl");
+    assert_eq!(present_mode_str(wgpu::PresentMode::Fifo), "Fifo");
+    assert_eq!(present_mode_str(wgpu::PresentMode::Mailbox), "Mailbox");
+
+    let t0 = crate::time::now();
+    let enc = t0 + Duration::from_millis(10);
+    assert_eq!(
+        compute_report_started(t0, Duration::from_millis(3), Some(enc)),
+        t0 + Duration::from_millis(3)
+    );
+    assert_eq!(
+        compute_report_started(t0, Duration::from_millis(25), Some(enc)),
+        enc,
+        "shifted start must clamp at encoded timestamp"
+    );
+
+    let gate = FrameGate::new(true);
+    let metas = Rc::new(RefCell::new(Vec::<String>::new()));
+    let gpu_times = Rc::new(RefCell::new(Vec::<CompletedGpuTime>::new()));
+    let frame_gpu_stats = Rc::new(RefCell::new(Vec::<(u64, Option<u32>, u16, u8)>::new()));
+
+    let m_sink = Rc::clone(&metas);
+    let gt_sink = Rc::clone(&gpu_times);
+    let gs_sink = Rc::clone(&frame_gpu_stats);
+
+    let obs = new_host_observability(
+        WindowObservability {
+            on_frame_observation: Some(ObservationRegistration {
+                gate: gate.clone(),
+                hook: Box::new(move |ev| match ev {
+                    FrameObservation::GpuMeta(meta) => {
+                        m_sink.borrow_mut().push(meta.adapter_name.to_string());
+                    }
+                    FrameObservation::GpuTime(gt) => {
+                        gt_sink.borrow_mut().push(gt);
+                    }
+                    FrameObservation::Encoded(enc) => {
+                        if let Some(stats) = enc.gpu_stats() {
+                            gs_sink.borrow_mut().push((
+                                enc.seq(),
+                                stats.gpu_us,
+                                stats.draw_calls,
+                                stats.render_passes,
+                            ));
+                        }
+                    }
+                    _ => {}
+                }),
+            }),
+            ..Default::default()
+        },
+        Some("main"),
+    );
+    let slot: Option<ObservationSlot> = obs.observation_slot();
+    let mut reports = FrameReports::with_observability(None, obs.wants_stages(), slot, Some("main"));
+    let mut telemetry = AndroidGpuTelemetry::new();
+
+    let key_a = (1u64, wgpu::TextureFormat::Rgba8UnormSrgb, wgpu::PresentMode::Fifo, 2u32, false);
+    let mk_meta = |name: &str| GpuMeta {
+        adapter_name: Arc::from(name),
+        backend: "vulkan",
+        present_mode: "Fifo",
+        ..GpuMeta::default()
+    };
+
+    // Frame 0: arm timer_seq 100 -> obs_seq 0; stage GpuMeta; no GPU completion yet.
+    {
+        let mut scope = obs.enter_frame(&mut reports);
+        let saved = scope.saved_attempt();
+        let (epoch, seq) = reports.obs_fast_path_target().unwrap();
+        assert_eq!(seq, 0);
+        telemetry.record_armed(100, seq);
+        telemetry.record_frame_stats(12, 2, 100, Some("whole"));
+        telemetry.stage_gpu_meta_if_changed(epoch, key_a, || mk_meta("Adreno 750"));
+        scope.end();
+        telemetry.deliver_post_frame(&mut reports, seq, true);
+        let now = crate::time::now();
+        reports.drawn(Some(now), None, now, 1.0);
+        reports.end_attempt(saved);
+    }
+
+    // Frame 1: same gate_epoch + key -> GpuMeta deduplicated; timer_seq 100 completes (backfill
+    // for seq 0), timer_seq 101 completes same-frame (attaches inline to seq 1), unknown timer_seq
+    // 999 is ignored.
+    {
+        let mut scope = obs.enter_frame(&mut reports);
+        let saved = scope.saved_attempt();
+        let (epoch, seq) = reports.obs_fast_path_target().unwrap();
+        assert_eq!(seq, 1);
+        telemetry.record_armed(101, seq);
+        telemetry.on_completed_timer_sample(100, 1_450);
+        telemetry.on_completed_timer_sample(999, 8_888);
+        telemetry.on_completed_timer_sample(101, 920);
+        telemetry.record_frame_stats(8, 1, 100, Some("whole"));
+        telemetry.stage_gpu_meta_if_changed(epoch, key_a, || mk_meta("should-not-emit"));
+        scope.end();
+        telemetry.deliver_post_frame(&mut reports, seq, true);
+        let now = crate::time::now();
+        reports.drawn(Some(now), None, now, 1.0);
+        reports.end_attempt(saved);
+    }
+
+    assert_eq!(*metas.borrow(), vec!["Adreno 750".to_owned()]);
+    assert_eq!(*gpu_times.borrow(), vec![CompletedGpuTime { seq: 0, gpu_us: 1_450 }]);
+    assert_eq!(
+        *frame_gpu_stats.borrow(),
+        vec![(0, None, 12, 2), (1, Some(920), 8, 1)]
+    );
+
+    // Invalidating GPU meta (e.g. surface reattach) forces re-emission on frame 2.
+    telemetry.invalidate_gpu_meta();
+    {
+        let mut scope = obs.enter_frame(&mut reports);
+        let saved = scope.saved_attempt();
+        let (epoch, seq) = reports.obs_fast_path_target().unwrap();
+        telemetry.record_frame_stats(4, 1, 100, Some("whole"));
+        telemetry.stage_gpu_meta_if_changed(epoch, key_a, || mk_meta("Adreno 750 (reattached)"));
+        scope.end();
+        telemetry.deliver_post_frame(&mut reports, seq, true);
+        let now = crate::time::now();
+        reports.drawn(Some(now), None, now, 0.5);
+        reports.end_attempt(saved);
+    }
+    assert_eq!(
+        *metas.borrow(),
+        vec!["Adreno 750".to_owned(), "Adreno 750 (reattached)".to_owned()]
+    );
+    assert_eq!(telemetry.damage_snapshot().whole_frames, 3);
+
+    // Clearing pending telemetry drops staged GPU times cleanly when observation turns off.
+    telemetry.record_armed(102, 3);
+    telemetry.on_completed_timer_sample(102, 777);
+    telemetry.clear_pending();
+    {
+        let mut scope = obs.enter_frame(&mut reports);
+        let saved = scope.saved_attempt();
+        let (_epoch, seq) = reports.obs_fast_path_target().unwrap();
+        scope.end();
+        telemetry.deliver_post_frame(&mut reports, seq, true);
+        let now = crate::time::now();
+        reports.drawn(Some(now), None, now, 0.2);
+        reports.end_attempt(saved);
+    }
+    assert_eq!(
+        *gpu_times.borrow(),
+        vec![CompletedGpuTime { seq: 0, gpu_us: 1_450 }],
+        "cleared pending GPU times must not be delivered"
+    );
+}
+
+#[test]
+fn embed_damage_report_preserves_partial_scroll_blit_and_whole_reasons() {
+    use crate::platform::embed_frame::{EmbedDamageReport, resolve_embed_damage_report};
+    use crate::render::KeptDraw;
+
+    assert_eq!(
+        resolve_embed_damage_report(true, 18, None, Ok(KeptDraw::Partial)),
+        EmbedDamageReport { damage_pct: 18, whole_why: None }
+    );
+    assert_eq!(
+        resolve_embed_damage_report(true, 18, None, Ok(KeptDraw::Whole)),
+        EmbedDamageReport { damage_pct: 100, whole_why: Some("kept behind") }
+    );
+    assert_eq!(
+        resolve_embed_damage_report(true, 18, None, Err("backdrop blur")),
+        EmbedDamageReport { damage_pct: 100, whole_why: Some("backdrop blur") }
+    );
+    assert_eq!(
+        resolve_embed_damage_report(false, 100, Some("first frame"), Ok(KeptDraw::Whole)),
+        EmbedDamageReport { damage_pct: 100, whole_why: Some("first frame") }
+    );
+    assert_eq!(
+        resolve_embed_damage_report(false, 100, Some("scroll blit"), Ok(KeptDraw::Whole)),
+        EmbedDamageReport { damage_pct: 100, whole_why: Some("scroll blit") }
+    );
+}

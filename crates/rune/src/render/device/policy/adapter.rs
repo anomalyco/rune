@@ -11,6 +11,50 @@ use super::{
 };
 
 impl Gpu {
+    /// Pure policy for whether lazy Linux GL fallback may rescue a Vulkan-less host with a
+    /// software GL adapter (`llvmpipe`/`softpipe`/`swrast`).
+    ///
+    /// Returns `false` under automatic selection when a `CpuPainter` fallback is eligible so
+    /// Vulkan-less hosts (such as headless Xvfb+llvmpipe or transparent Linux windows without
+    /// Vulkan) fall back to `CpuPainter` instead of wgpu GLES on Mesa software GL while keeping
+    /// hardware Vulkan, hardware GL, software Vulkan (`lavapipe`), and Windows WARP unchanged.
+    /// Explicit overrides (`!cpu_fallback_eligible` / `CpuFirst::Off`, `WGPU_ADAPTER_NAME`,
+    /// `RUNE_GPU_BACKEND=gl|gles`, `WGPU_BACKEND=gl`) return `true`.
+    pub(crate) fn allow_lazy_software_gl_for(
+        cpu_fallback_eligible: bool,
+        env_policy: crate::gpu::fallback::Policy,
+        rune_gpu_backend: Option<&str>,
+        wgpu_backend: Option<&str>,
+    ) -> bool {
+        if !cpu_fallback_eligible {
+            return true;
+        }
+        if env_policy == crate::gpu::fallback::Policy::Pinned {
+            return true;
+        }
+        if crate::gpu::backend::wgpu_backends_override_for(rune_gpu_backend).is_some() {
+            return true;
+        }
+        wgpu_backend.is_some_and(|raw| {
+            raw.split(',').any(|token| {
+                let t = token.trim();
+                t.eq_ignore_ascii_case("gl")
+                    || t.eq_ignore_ascii_case("gles")
+                    || t.eq_ignore_ascii_case("opengl")
+            })
+        })
+    }
+
+    /// Evaluates [`Self::allow_lazy_software_gl_for`] against the current process environment.
+    pub(crate) fn allow_lazy_software_gl(cpu_fallback_eligible: bool) -> bool {
+        Self::allow_lazy_software_gl_for(
+            cpu_fallback_eligible,
+            crate::gpu::pick::env_policy(),
+            rune_core::env::var("RUNE_GPU_BACKEND").as_deref(),
+            rune_core::env::var("WGPU_BACKEND").as_deref(),
+        )
+    }
+
     /// Whether pre-window `warm_gpu` on Linux should defer until `EventLoop::run_app` registers
     /// the windowing display handle (avoids creating a surfaceless EGL GL device).
     #[cfg(target_os = "linux")]
@@ -57,6 +101,7 @@ impl Gpu {
             let choice = crate::gpu::fallback::pick_with_lazy_gl(
                 primary,
                 allow_gl,
+                true,
                 |p| p.policy() == crate::gpu::fallback::Policy::Pinned,
                 |p| crate::gpu::pick::is_software_info(&p.adapter.get_info()),
                 || {
@@ -125,9 +170,10 @@ impl Gpu {
     pub(in crate::render) fn linux_gl_instance_fallback(
         can_switch_gl: bool,
         allow_widen: bool,
+        allow_software_gl: bool,
         kind: crate::gpu::fallback::Failure,
     ) -> Option<InstanceFallback> {
-        use crate::gpu::fallback::Failure;
+        use crate::gpu::fallback::{self, Failure};
         if can_switch_gl
             && allow_widen
             && matches!(
@@ -138,9 +184,16 @@ impl Gpu {
                     | Failure::ShaderRejected
             )
         {
-            Some(InstanceFallback::SwitchBackend(
-                Self::wgpu_instance_for(wgpu::Backends::GL),
-            ))
+            let gl = Self::wgpu_instance_for(wgpu::Backends::GL);
+            if !allow_software_gl {
+                let has_hw = Self::enumerate_adapters_serialized(&gl)
+                    .iter()
+                    .any(|a| !fallback::is_software_adapter(&a.get_info()));
+                if !has_hw {
+                    return None;
+                }
+            }
+            Some(InstanceFallback::SwitchBackend(gl))
         } else {
             None
         }
@@ -157,12 +210,13 @@ impl Gpu {
         tried_linux_gl: &mut bool,
         policy_override: Option<crate::gpu::fallback::Policy>,
         translucent: bool,
+        allow_software_gl: bool,
         make_surface: &mut impl FnMut(&wgpu::Instance) -> Result<S, String>,
         surface_ref: impl Fn(&S) -> Option<&wgpu::Surface<'_>>,
     ) -> Result<(wgpu::Adapter, crate::gpu::fallback::Policy, Option<String>), SurfaceSetupError> {
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = (tried_linux_gl, make_surface);
+            let _ = (tried_linux_gl, allow_software_gl, make_surface);
             let surf = surface.as_ref().and_then(&surface_ref);
             Self::pick_first_adapter(instance, surf, policy_override, translucent)
         }
@@ -186,13 +240,14 @@ impl Gpu {
             let choice = fallback::pick_with_lazy_gl(
                 primary,
                 true,
+                allow_software_gl,
                 |_| pinned_by_env,
                 |(adapter, _, _)| fallback::is_software_adapter(&adapter.get_info()),
                 || {
                     *tried_linux_gl = true;
                     let gl = Self::wgpu_instance_for(wgpu::Backends::GL);
                     let gl_adapters = Self::enumerate_adapters_serialized(&gl);
-                    let worth_trying = if vk_had_adapter {
+                    let worth_trying = if vk_had_adapter || !allow_software_gl {
                         gl_adapters.iter().any(|a| !fallback::is_software_adapter(&a.get_info()))
                     } else {
                         !gl_adapters.is_empty()
@@ -227,7 +282,7 @@ impl Gpu {
                         }
                     };
                     match Self::pick_first_adapter_quiet(&gl, surface_ref(&gl_surface), policy_override, translucent) {
-                        Ok(picked) if !vk_had_adapter || !fallback::is_software_adapter(&picked.0.get_info()) => {
+                        Ok(picked) if (!vk_had_adapter && allow_software_gl) || !fallback::is_software_adapter(&picked.0.get_info()) => {
                             switched = Some((gl, Some(gl_surface)));
                             Ok(picked)
                         }

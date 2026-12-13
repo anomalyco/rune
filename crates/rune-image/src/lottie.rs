@@ -17,6 +17,6 @@ pub use config::{LottieCacheConfig, LottieCacheStats};
 pub use handle::{Lottie, LottieId, LottieStatus};
 pub use url::LottieUrlPolicy;
 
-#[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
+#[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png"))]
 #[path = "lottie/tests.rs"]
 mod tests;

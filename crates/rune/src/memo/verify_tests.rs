@@ -157,6 +157,27 @@ fn stale_text_label_detected_in_warn_and_panics_in_strict() {
 
 #[cfg(debug_assertions)]
 #[test]
+fn matched_crop_alignment_is_part_of_visual_identity() {
+    use crate::runtime::memo_reuse::same_visual;
+    let leading = el().matched_crop();
+    let centered = el().matched_crop_centered();
+    assert!(!same_visual(&el().vis, &centered.vis));
+    assert!(!same_visual(&leading.vis, &centered.vis));
+    assert!(same_visual(&leading.matched_crop_centered().vis, &centered.vis));
+
+    fn view(centered: &bool, _: &mut Cx<bool>) -> El {
+        memo("card", 0, || if *centered { el().matched_crop_centered() } else { el().matched_crop() })
+    }
+    let mut rt = Runtime::new(false, view, (200.0, 100.0), Env::new(true, 1.0));
+    rt.verify_memos(MemoVerifyMode::WARN);
+    rt.frame(0.0);
+    rt.update(|centered, _| *centered = true);
+    rt.frame(1.0 / 120.0);
+    assert!(rt.stale_memo_reuses().iter().any(|w| w.contains("visuals")));
+}
+
+#[cfg(debug_assertions)]
+#[test]
 fn stale_style_visuals_and_child_count_detected() {
     struct StyleState {
         rev: u64,

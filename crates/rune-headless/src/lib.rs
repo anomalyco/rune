@@ -456,6 +456,7 @@ pub use tree::resolve_tree_drop;
 pub use tree::resolve_tree_reparent;
 pub use tree::tree_item_key;
 pub use zoom_pan::CanvasBounds;
+pub use zoom_pan::WheelMode;
 pub use zoom_pan::ZoomPan;
 pub use zoom_pan::ZoomPanEffect;
 pub use zoom_pan::ZoomPanEvent;

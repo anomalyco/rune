@@ -82,6 +82,7 @@ impl<S: 'static> App<S> {
             quit_cleanup: Default::default(),
         };
         let shared_defaults = crate::runtime::SharedWindowDefaults::from_app(&self);
+        let primary_key = self.primary_window_key().to_owned();
         let startup_shared: Vec<_> = std::mem::take(&mut self.windows)
             .into_iter()
             .filter_map(|w| w.into_shared_spec::<S>().ok())
@@ -105,7 +106,7 @@ impl<S: 'static> App<S> {
         // Keep Live updates on their own `live_pending()` lane (matching desktop hosts) so they do
         // not trip `AppHandle::wake`'s `woken` flag.
         rt.set_live_waker(std::sync::Arc::new(|| {}));
-        rt.set_window_key(Some("main"));
+        rt.set_window_key(Some(&primary_key));
         if let Some(playground) = playground.filter(Playground::is_enabled) {
             rt.attach_playground(Live::new(playground, &spec, false));
         }

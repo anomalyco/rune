@@ -1,20 +1,54 @@
 //! Pointer motion and release transitions of a [`TabDragState`].
 
+use std::time::Duration;
+
+use super::super::auto_scroll::DropOntoSnapshot;
 use super::super::group::GroupLane;
 use super::{
-    ActiveDrag, DropState, Gesture, GroupDragActive, GroupReorderRelease, GroupTearOutRelease, Lane, Lifted, Release,
-    SLOP, TabDragMode, TabDragState,
+    ActiveDrag, DropOntoDwell, DropState, Gesture, GroupDragActive, GroupReorderRelease, GroupTearOutRelease, Lane,
+    Lifted, Release, TabDragMode, TabDragState, step_in_strip_dwell,
 };
+
+/// Result of advancing a single-tab drag in [`TabDragState::follow`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in super::super) struct FollowStep {
+    /// Whether the visible drag phase, offset, or latched drop-onto target changed.
+    pub changed: bool,
+    /// Remaining dwell time to schedule via `Tx::drag_repeat_after`, if hovering a drop-onto band.
+    pub dwell_wait: Option<Duration>,
+}
 
 impl TabDragState {
     /// The pointer moved `along` and `across` the strip since a tab press (points), `offset` in
-    /// both axes. Returns whether the phase changed or the lifted tab moved.
-    pub(in super::super) fn follow(&mut self, lane: &Lane, along: f32, across: f32, offset: [f32; 2]) -> bool {
+    /// both axes, with `in_cross_bounds` reporting whether the pointer lies inside the strip's
+    /// cross-axis bounds, at runtime clock `now` (seconds).
+    #[allow(clippy::too_many_arguments)]
+    pub(in super::super) fn follow(
+        &mut self,
+        lane: &Lane,
+        source_id: &str,
+        along: f32,
+        across: f32,
+        offset: [f32; 2],
+        vertical: bool,
+        in_cross_bounds: bool,
+        now: f64,
+        snap: &DropOntoSnapshot,
+    ) -> FollowStep {
         let torn = self.torn_out();
-        let Some(grab) = self.grip() else { return false };
-        let lifted = match self.gesture {
-            Gesture::Dragging { active: ActiveDrag::Tab(TabDragMode::TearOut { .. }), lifted, .. } => lifted,
-            _ => Lifted::default(),
+        let Some(grab) = self.grip() else { return FollowStep { changed: false, dwell_wait: None } };
+        let dragging = torn || self.reordering();
+        // dnd-kit's Distance constraint measures the travel either way, before reorder or tear-out.
+        let dist = along.hypot(across);
+        if !dragging && (dist < grab.slop || dist == 0.0) {
+            return FollowStep { changed: false, dwell_wait: None };
+        }
+        let (lifted, prev_mode, prev_drop_onto) = match &self.gesture {
+            Gesture::Dragging { active: ActiveDrag::Tab(mode), lifted, drop_onto, .. } => {
+                let kept_lifted = if matches!(mode, TabDragMode::TearOut { .. }) { *lifted } else { Lifted::default() };
+                (kept_lifted, Some(*mode), drop_onto.clone())
+            }
+            _ => (Lifted::default(), None, DropOntoDwell::None),
         };
         // A torn-out tab docks again only back over the strip: near it across, and along it
         // within a tab of its ends, not anywhere level with it.
@@ -22,18 +56,27 @@ impl TabDragState {
         let over = lane.over(along);
         let detach = lane.tear.is_some_and(|t| if torn { across.abs() > t.reattach_distance || !over } else { across.abs() >= t.detach_distance });
         if detach {
-            self.gesture = Gesture::Dragging { active: ActiveDrag::Tab(TabDragMode::TearOut { from: lane.index, offset }), grab, lifted };
-            return true;
+            self.gesture = Gesture::Dragging {
+                active: ActiveDrag::Tab(TabDragMode::TearOut { from: lane.index, offset }),
+                grab,
+                lifted,
+                drop_onto: DropOntoDwell::None,
+            };
+            return FollowStep { changed: true, dwell_wait: None };
         }
-        let reordering = torn || self.reordering();
-        // dnd-kit's Distance constraint measures the travel either way.
-        if !reordering && along.hypot(across) < SLOP {
-            return false;
-        }
+        let grab_along = (if vertical { grab.at[1] } else { grab.at[0] }) - lane.lead_pad;
+        let candidate = if in_cross_bounds {
+            lane.resolve_drop_onto(&snap.allow, grab_along, along)
+                .and_then(|idx| snap.ids.get(idx).filter(|tid| tid.as_str() != source_id).cloned().map(|tid| (idx, tid)))
+        } else {
+            None
+        };
+        let (drop_onto, dwell_wait) = step_in_strip_dwell(&prev_drop_onto, candidate, lane.drop_onto_dwell, now);
         let (to, delta) = lane.resolve(along);
         let mode = TabDragMode::Reorder { from: lane.index, to, delta, pitch, pinned: lane.pinned };
-        self.gesture = Gesture::Dragging { active: ActiveDrag::Tab(mode), grab, lifted: Lifted::default() };
-        true
+        let changed = !dragging || prev_mode != Some(mode) || prev_drop_onto.latched() != drop_onto.latched();
+        self.gesture = Gesture::Dragging { active: ActiveDrag::Tab(mode), grab, lifted: Lifted::default(), drop_onto };
+        FollowStep { changed, dwell_wait }
     }
 
     /// The pointer moved `along` and `across` the strip since a group-header press (points),
@@ -41,8 +84,13 @@ impl TabDragState {
     pub(in super::super) fn follow_group(&mut self, lane: &GroupLane, along: f32, across: f32, offset: [f32; 2]) -> bool {
         let torn = self.torn_out();
         let Some(grab) = self.grip() else { return false };
-        let lifted = match self.gesture {
-            Gesture::Dragging { active: ActiveDrag::Group(GroupDragActive::TearOut { .. }), lifted, .. } => lifted,
+        let dragging = torn || self.reordering();
+        let dist = along.hypot(across);
+        if !dragging && (dist < grab.slop || dist == 0.0) {
+            return false;
+        }
+        let lifted = match &self.gesture {
+            Gesture::Dragging { active: ActiveDrag::Group(GroupDragActive::TearOut { .. }), lifted, .. } => *lifted,
             _ => Lifted::default(),
         };
         let over = lane.over(along);
@@ -59,12 +107,9 @@ impl TabDragState {
                 }),
                 grab,
                 lifted,
+                drop_onto: DropOntoDwell::None,
             };
             return true;
-        }
-        let reordering = torn || self.reordering();
-        if !reordering && along.hypot(across) < SLOP {
-            return false;
         }
         let (to_unit, delta, to, to_group) = lane.resolve(along);
         self.gesture = Gesture::Dragging {
@@ -82,6 +127,7 @@ impl TabDragState {
             }),
             grab,
             lifted: Lifted::default(),
+            drop_onto: DropOntoDwell::None,
         };
         true
     }
@@ -93,6 +139,15 @@ impl TabDragState {
     pub(in super::super) fn release(&mut self, cancelled: bool, on_target: bool, swallow: bool) -> Release {
         let (gesture, release) = match std::mem::take(&mut self.gesture) {
             Gesture::Pressed { grab, .. } => (Gesture::Idle { swallow_click: !cancelled && !grab.past_slop && swallow }, Release::Click),
+            Gesture::Dragging {
+                active: ActiveDrag::Tab(TabDragMode::Reorder { .. }),
+                grab,
+                drop_onto: DropOntoDwell::Latched { target_id, .. },
+                ..
+            } if !cancelled => (
+                Gesture::Idle { swallow_click: on_target && !grab.past_slop },
+                Release::DropOnto(target_id.into_boxed_str()),
+            ),
             Gesture::Dragging { active: ActiveDrag::Tab(TabDragMode::Reorder { from, to, .. }), grab, .. } if !cancelled && from != to => {
                 (Gesture::Dropping { drop: DropState::Tab { from, to }, swallow_click: on_target && !grab.past_slop }, Release::Reorder { from, to })
             }

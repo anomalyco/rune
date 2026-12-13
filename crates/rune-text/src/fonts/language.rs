@@ -4,8 +4,9 @@
 //! Japanese fonts, Hangul Korean ones and Bopomofo Traditional Chinese ones, whatever the
 //! language.
 
+use std::cell::RefCell;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use parley::fontique::{Collection, FallbackKey, FamilyId, Language, Script};
 
@@ -14,6 +15,89 @@ use crate::TextSystem;
 static CHOSEN: Mutex<Option<Language>> = Mutex::new(None);
 /// Counts changes to `CHOSEN`, so a text system notices one with an atomic load.
 static EPOCH: AtomicU64 = AtomicU64::new(0);
+/// Count of active [`ThreadLanguageGuard`] overrides across threads so production calls pay a
+/// single relaxed atomic load and skip TLS when no thread-local override is installed.
+static LOCAL_ACTIVE: AtomicUsize = AtomicUsize::new(0);
+
+struct LocalLanguage {
+    active: bool,
+    epoch: u64,
+    chosen: Option<Language>,
+}
+
+thread_local! {
+    static LOCAL: RefCell<LocalLanguage> = const {
+        RefCell::new(LocalLanguage { active: false, epoch: 0, chosen: None })
+    };
+}
+
+/// Bit distinguishing thread-local language epochs from process-wide [`EPOCH`] values.
+const LOCAL_EPOCH_BIT: u64 = 1 << 63;
+
+fn current_epoch_and_choice() -> (u64, Option<Language>) {
+    if LOCAL_ACTIVE.load(Ordering::Relaxed) != 0 {
+        let local = LOCAL.with_borrow(|l| l.active.then_some((LOCAL_EPOCH_BIT | l.epoch, l.chosen)));
+        if let Some(pair) = local {
+            return pair;
+        }
+    }
+    let epoch = EPOCH.load(Ordering::Relaxed);
+    let chosen = *CHOSEN.lock().unwrap_or_else(|e| e.into_inner());
+    (epoch, chosen)
+}
+
+/// RAII thread-local override for [`set_language`] so parallel tests can exercise
+/// `TextSystem::follow_language` and `sync_external_fonts` without mutating process-wide language
+/// state on other test threads.
+#[doc(hidden)]
+pub struct ThreadLanguageGuard {
+    prev_active: bool,
+    prev_chosen: Option<Language>,
+}
+
+impl ThreadLanguageGuard {
+    /// Installs a thread-local language override initially set to `None` until dropped.
+    pub fn new() -> Self {
+        LOCAL_ACTIVE.fetch_add(1, Ordering::Relaxed);
+        LOCAL.with_borrow_mut(|l| {
+            let prev = Self { prev_active: l.active, prev_chosen: l.chosen };
+            l.active = true;
+            l.epoch = l.epoch.wrapping_add(1);
+            l.chosen = None;
+            prev
+        })
+    }
+
+    /// Updates this thread's language override identically to [`set_language`].
+    pub fn set(&self, tag: Option<&str>) {
+        let language = tag.and_then(|tag| Language::parse(tag).ok());
+        LOCAL.with_borrow_mut(|l| {
+            if l.chosen != language {
+                l.chosen = language;
+                l.epoch = l.epoch.wrapping_add(1);
+            }
+        });
+    }
+}
+
+impl Default for ThreadLanguageGuard {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for ThreadLanguageGuard {
+    fn drop(&mut self) {
+        LOCAL.with_borrow_mut(|l| {
+            l.active = self.prev_active;
+            l.chosen = self.prev_chosen;
+            if self.prev_active {
+                l.epoch = l.epoch.wrapping_add(1);
+            }
+        });
+        LOCAL_ACTIVE.fetch_sub(1, Ordering::Relaxed);
+    }
+}
 
 /// Sets the language of every text system's text: a BCP 47 tag such as `ja`, `zh-Hans`,
 /// `zh-Hant` or `ko`, or `None`. An app passes its interface language. Han text then falls
@@ -32,11 +116,17 @@ pub fn set_language(tag: Option<&str>) {
 
 /// The interface language's tag (`set_language`), if one is set.
 pub(super) fn chosen_tag() -> Option<String> {
-    CHOSEN.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|l| l.to_string())
+    current_epoch_and_choice().1.map(|l| l.to_string())
 }
 
 /// Changes with every new interface language.
 pub(super) fn epoch() -> u64 {
+    if LOCAL_ACTIVE.load(Ordering::Relaxed) != 0 {
+        let local = LOCAL.with_borrow(|l| l.active.then_some(LOCAL_EPOCH_BIT | l.epoch));
+        if let Some(ep) = local {
+            return ep;
+        }
+    }
     EPOCH.load(Ordering::Relaxed)
 }
 
@@ -135,8 +225,8 @@ impl TextSystem {
     /// changed since this text system last shaped, else [`Self::language`].
     #[doc(hidden)]
     pub fn current_language(&self) -> Option<Language> {
-        if !self.isolated && EPOCH.load(Ordering::Relaxed) != self.language_epoch {
-            *CHOSEN.lock().unwrap_or_else(|e| e.into_inner())
+        if !self.isolated && epoch() != self.language_epoch {
+            current_epoch_and_choice().1
         } else {
             self.language
         }
@@ -158,12 +248,11 @@ impl TextSystem {
         if self.isolated {
             return;
         }
-        let epoch = EPOCH.load(Ordering::Relaxed);
-        if epoch == self.language_epoch {
+        if epoch() == self.language_epoch {
             return;
         }
-        self.language_epoch = epoch;
-        let chosen = *CHOSEN.lock().unwrap_or_else(|e| e.into_inner());
+        let (ep, chosen) = current_epoch_and_choice();
+        self.language_epoch = ep;
         self.set_language(chosen);
     }
 }

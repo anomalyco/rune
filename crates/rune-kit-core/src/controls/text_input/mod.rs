@@ -461,6 +461,8 @@ pub(crate) use rune_headless::name_field;
 #[cfg(test)]
 mod builder_tests;
 #[cfg(test)]
+mod fill_and_wrap_tests;
+#[cfg(test)]
 mod no_wrap_tests;
 #[cfg(test)]
 mod select_all_tests;

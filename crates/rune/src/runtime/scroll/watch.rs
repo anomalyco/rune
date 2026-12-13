@@ -81,6 +81,36 @@ impl RuntimeCore {
         viewport_scroll_pos(&self.tree.nodes[i], &self.scene, offset, max, source)
     }
 
+    /// A keep resolves against drawn geometry. Refresh just the thumb before the
+    /// compensated draw, without taking scroll input or calling observers again.
+    pub(in crate::runtime) fn project_kept_chrome(&mut self, instant: bool) -> bool {
+        let mut changed = false;
+        let lists = self.node_lists();
+        for &i in &lists.on_scroll_offset {
+            let n = &self.tree.nodes[i];
+            if n.hidden() { continue; }
+            let Some(driver) = n.cold.get().and_then(|c| c.rare.get()).and_then(|r| r.scroll_chrome.as_ref()) else { continue };
+            let Some(st) = self.scroll.scrolls.get_mut(&n.id) else { continue };
+            let Some(old) = st.chrome_watch.told else { continue };
+            let offset = [st.x.offset as f32, st.offset as f32 + st.slack.height()];
+            let max = [st.x.max as f32, st.max as f32];
+            let at = viewport_scroll_pos(n, &self.scene, offset, max, old.source);
+            if same_geometry(old, at) {
+                continue;
+            }
+            // Drivers without a geometry-only path still need the corrected offset
+            // this frame. Fall back per driver, without replaying user callbacks.
+            if !driver.project_kept_scroll(at) {
+                let prev_ctx = SCROLL_WATCH_STATE.replace((false, instant, self.clock));
+                driver.on_normal_scroll(at, false, instant, self.clock);
+                SCROLL_WATCH_STATE.set(prev_ctx);
+            }
+            st.chrome_watch.note_pose_told(at);
+            changed = true;
+        }
+        changed
+    }
+
     /// Calls each viewport's `on_scroll_offset` (and declarative `scroll_chrome`) whose offset or
     /// extent moved, that is new, or whose handler/driver is; true when it called any.
     pub(in crate::runtime) fn tell_scroll_offsets(&mut self, instant: bool) -> bool {

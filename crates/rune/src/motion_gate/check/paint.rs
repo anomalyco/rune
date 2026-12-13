@@ -55,6 +55,9 @@ pub struct Paint {
     pub rank: u32,
     /// [`MotionIntent`] bits marked on it or an element it sits in.
     pub intent: u16,
+    /// [`MotionIntent`] bits marked directly on this element itself (excluding ancestors), so
+    /// `alpha-kick` honors explicit `MotionIntent::CUT` on the named layer only.
+    pub own_intent: u16,
     /// It or its parent changes at once by design (`El::instant_changes`).
     pub instant: bool,
     /// Channels (a bit per index in [`CHANNELS`]) it lands at once by design: those its own
@@ -76,7 +79,7 @@ pub struct Paint {
 
 impl Default for Paint {
     fn default() -> Self {
-        Paint { colors: [Color::TRANSPARENT; COLORS], sizes: [0.0; SIZES], corners: [0.0; 4], gradient_end: Color::TRANSPARENT, effect: None, image: None, rank: 0, intent: 0, instant: false, at_once: 0, pointer: [0.0; 2], exact_px: None, box_px: None, glyph_px: None }
+        Paint { colors: [Color::TRANSPARENT; COLORS], sizes: [0.0; SIZES], corners: [0.0; 4], gradient_end: Color::TRANSPARENT, effect: None, image: None, rank: 0, intent: 0, own_intent: 0, instant: false, at_once: 0, pointer: [0.0; 2], exact_px: None, box_px: None, glyph_px: None }
     }
 }
 

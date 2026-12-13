@@ -253,6 +253,7 @@ fn display_link_native_source_detaches_callback_observes_wake_and_avoids_instant
         "NSWorkspaceScreensDidWakeNotification",
         "NSWorkspaceDidWakeNotification",
         "NSApplicationDidChangeScreenParametersNotification",
+        "NSWindowDidChangeScreenNotification",
     ] {
         assert!(rec_src.contains(notice), "display_link_recovery.rs must observe {notice}");
     }
@@ -277,13 +278,17 @@ fn macos_wake_observer_records_sleep_wake_reconfig_coalesces_and_removes_on_drop
     use objc2::msg_send;
     use objc2::rc::Retained;
     use objc2::runtime::{AnyClass, AnyObject};
-    use objc2_foundation::NSString;
+    use objc2_foundation::{NSObject, NSString};
 
     let center_cls = AnyClass::get(c"NSNotificationCenter").expect("NSNotificationCenter class");
     // SAFETY: `NSNotificationCenter` is a Foundation class whose `+new` returns a retained instance.
     let workspace: Retained<AnyObject> = unsafe { msg_send![center_cls, new] };
     // SAFETY: same as above for the local test default center.
     let default: Retained<AnyObject> = unsafe { msg_send![center_cls, new] };
+    let this_win = NSObject::new();
+    let other_win = NSObject::new();
+    let this_obj: &AnyObject = &this_win;
+    let other_obj: &AnyObject = &other_win;
     let signal = Arc::new(WakeSignal::default());
     let wakes = Arc::new(AtomicUsize::new(0));
     let wakes_cb = Arc::clone(&wakes);
@@ -291,6 +296,7 @@ fn macos_wake_observer_records_sleep_wake_reconfig_coalesces_and_removes_on_drop
     let observer = super::DisplayWakeObserver::from_centers(
         Some(workspace.clone()),
         Some(default.clone()),
+        Some(this_obj),
         Arc::clone(&signal),
         Arc::new(move || {
             wakes_cb.fetch_add(1, Ordering::SeqCst);
@@ -298,41 +304,60 @@ fn macos_wake_observer_records_sleep_wake_reconfig_coalesces_and_removes_on_drop
     )
     .expect("register DisplayWakeObserver on test notification centers");
 
-    let post = |center: &AnyObject, name: &str| {
+    let post = |center: &AnyObject, name: &str, object: Option<&AnyObject>| {
         let ns_name = NSString::from_str(name);
-        // SAFETY: `center` is a live local `NSNotificationCenter` owned by this test.
+        let obj_ptr: *const AnyObject = object.map_or(std::ptr::null(), std::ptr::from_ref);
+        // SAFETY: `center` is a live local `NSNotificationCenter` owned by this test and `obj_ptr`
+        // is either null or a live `NSObject` for the duration of the call.
         unsafe {
             let _: () = msg_send![
                 center,
                 postNotificationName: &*ns_name,
-                object: std::ptr::null::<AnyObject>()
+                object: obj_ptr
             ];
         }
     };
 
     // Stopped link: notifications mark stale without waking the event loop.
-    post(&workspace, "NSWorkspaceScreensDidSleepNotification");
-    post(&workspace, "NSWorkspaceScreensDidWakeNotification");
-    post(&default, "NSApplicationDidChangeScreenParametersNotification");
+    post(&workspace, "NSWorkspaceScreensDidSleepNotification", None);
+    post(&workspace, "NSWorkspaceScreensDidWakeNotification", None);
+    post(&default, "NSApplicationDidChangeScreenParametersNotification", None);
     assert_eq!(wakes.load(Ordering::SeqCst), 0);
     assert!(signal.take_stale());
 
-    // Running link: sleep is silent, while a wake burst coalesces into a single wake.
-    signal.set_hw_running(true);
-    post(&workspace, "NSWorkspaceWillSleepNotification");
+    // Unrelated windows' screen moves are ignored; this window's move latches stale silently when stopped.
+    post(&default, "NSWindowDidChangeScreenNotification", Some(other_obj));
+    assert_eq!(wakes.load(Ordering::SeqCst), 0);
+    assert!(!signal.take_stale());
+    post(&default, "NSWindowDidChangeScreenNotification", Some(this_obj));
     assert_eq!(wakes.load(Ordering::SeqCst), 0);
     assert!(signal.take_stale());
-    post(&workspace, "NSWorkspaceDidWakeNotification");
-    post(&workspace, "NSWorkspaceScreensDidWakeNotification");
-    post(&default, "NSApplicationDidChangeScreenParametersNotification");
+
+    // Running link: sleep is silent, while a wake/reconfig burst coalesces into a single wake.
+    signal.set_hw_running(true);
+    post(&workspace, "NSWorkspaceWillSleepNotification", None);
+    assert_eq!(wakes.load(Ordering::SeqCst), 0);
+    assert!(signal.take_stale());
+    post(&workspace, "NSWorkspaceDidWakeNotification", None);
+    post(&workspace, "NSWorkspaceScreensDidWakeNotification", None);
+    post(&default, "NSApplicationDidChangeScreenParametersNotification", None);
     assert_eq!(wakes.load(Ordering::SeqCst), 1);
+    assert!(signal.take_stale());
+
+    // Per-window screen move while running wakes once for this window and ignores other windows.
+    post(&default, "NSWindowDidChangeScreenNotification", Some(other_obj));
+    assert_eq!(wakes.load(Ordering::SeqCst), 1);
+    assert!(!signal.take_stale());
+    post(&default, "NSWindowDidChangeScreenNotification", Some(this_obj));
+    assert_eq!(wakes.load(Ordering::SeqCst), 2);
     assert!(signal.take_stale());
 
     // Dropping the observer removes every token from both centers.
     drop(observer);
-    post(&workspace, "NSWorkspaceScreensDidWakeNotification");
-    post(&default, "NSApplicationDidChangeScreenParametersNotification");
-    assert_eq!(wakes.load(Ordering::SeqCst), 1);
+    post(&workspace, "NSWorkspaceScreensDidWakeNotification", None);
+    post(&default, "NSApplicationDidChangeScreenParametersNotification", None);
+    post(&default, "NSWindowDidChangeScreenNotification", Some(this_obj));
+    assert_eq!(wakes.load(Ordering::SeqCst), 2);
     assert!(!signal.take_stale());
 }
 

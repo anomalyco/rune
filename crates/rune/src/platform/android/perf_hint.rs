@@ -525,13 +525,25 @@ impl PerfHintTracker {
             return fx;
         }
         self.last_activity = Some(now);
+        let mut same_frame_gpu: Option<u64> = None;
         for &(done_seq, gpu_ns) in completed_gpu {
-            if let Some(matched) = self.gpu_ring.take_matched(done_seq, gpu_ns) {
+            if armed_gpu_seq == Some(done_seq) {
+                same_frame_gpu = Some(gpu_ns);
+            } else if let Some(matched) = self.gpu_ring.take_matched(done_seq, gpu_ns) {
                 fx.push(PerfHintAction::ReportWorkDuration(matched));
             }
         }
         if let Some(seq) = armed_gpu_seq {
-            if let Some(evicted) = self.gpu_ring.record(
+            if let Some(gpu_ns) = same_frame_gpu {
+                let sample = frame_work_duration_sample(
+                    work_period_start_ns,
+                    draw_wall_ns,
+                    wait_present_ns,
+                    submit_ns,
+                    (gpu_ns > 0).then_some(gpu_ns),
+                );
+                fx.push(PerfHintAction::ReportWorkDuration(sample));
+            } else if let Some(evicted) = self.gpu_ring.record(
                 seq,
                 work_period_start_ns,
                 draw_wall_ns,

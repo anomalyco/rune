@@ -144,14 +144,55 @@ pub fn build_aapt2_compile_args(res_dir: &Path, compiled_zip: &Path) -> Vec<OsSt
     ]
 }
 
-/// Constructs `aapt2 link` arguments, including `--min-sdk-version`, optional compiled resources,
-/// and `R.java` generation.
+/// Bundled R8/ProGuard keep rules matching `crates/rune/android/proguard-rules.pro`
+/// used when building against an older pinned `rune` checkout that does not yet ship the file.
+pub const DEFAULT_RUNE_PROGUARD_RULES: &str =
+    include_str!("../../../rune/android/proguard-rules.pro");
+
+/// Locates Rune's shipped `android/proguard-rules.pro`.
+///
+/// Prefers the pinned `rune` crate's metadata-resolved `android/proguard-rules.pro`. Only falls
+/// back to the sibling `android/proguard-rules.pro` when `rune_kotlin_dir` matches Rune's
+/// canonical `.../android/src/main/java/dev/rune` directory layout (never walking arbitrary
+/// ancestor directories that could pick up an unrelated consumer `proguard-rules.pro`).
+pub fn resolve_rune_proguard_rules(
+    rune_kotlin_dir: &Path,
+    metadata_rules: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(rules) = metadata_rules.filter(|p| p.is_file()) {
+        return Some(rules.to_path_buf());
+    }
+    let expected_suffix = ["android", "src", "main", "java", "dev", "rune"];
+    let components: Vec<&str> = rune_kotlin_dir
+        .components()
+        .filter_map(|c| c.as_os_str().to_str())
+        .collect();
+    if components.len() >= expected_suffix.len()
+        && components[components.len() - expected_suffix.len()..] == expected_suffix
+    {
+        let android_dir = rune_kotlin_dir
+            .parent()
+            .and_then(Path::parent)
+            .and_then(Path::parent)
+            .and_then(Path::parent);
+        if let Some(candidate) = android_dir.map(|d| d.join("proguard-rules.pro"))
+            && candidate.is_file()
+        {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// Constructs `aapt2 link` arguments, including `--min-sdk-version`, optional `--proguard`
+/// manifest keep-rule generation, optional compiled resources, and `R.java` generation.
 pub fn build_aapt2_link_args(
     android_jar: &Path,
     manifest: &Path,
     min_sdk: u32,
     compiled_res_zip: Option<&Path>,
     java_gen_dir: Option<&Path>,
+    proguard_out: Option<&Path>,
     base_apk: &Path,
 ) -> Vec<OsString> {
     let mut args = vec![
@@ -163,6 +204,10 @@ pub fn build_aapt2_link_args(
         OsString::from("--min-sdk-version"),
         OsString::from(min_sdk.to_string()),
     ];
+    if let Some(pg_out) = proguard_out {
+        args.push(OsString::from("--proguard"));
+        args.push(pg_out.as_os_str().to_os_string());
+    }
     if let Some(res_zip) = compiled_res_zip {
         args.push(OsString::from("--auto-add-overlay"));
         if let Some(gen_dir) = java_gen_dir {
@@ -254,6 +299,48 @@ pub fn build_d8_args(
         classes_jar.as_os_str().to_os_string(),
         kotlin_stdlib.as_os_str().to_os_string(),
     ]
+}
+
+/// Constructs `java -cp <d8.jar> com.android.tools.r8.R8 --version` probe arguments.
+pub fn build_r8_version_probe_args(d8_jar: &Path) -> Vec<OsString> {
+    vec![
+        OsString::from("-cp"),
+        d8_jar.as_os_str().to_os_string(),
+        OsString::from("com.android.tools.r8.R8"),
+        OsString::from("--version"),
+    ]
+}
+
+/// Constructs `java -cp <d8.jar> com.android.tools.r8.R8 ...` arguments to shrink and optimize
+/// JVM bytecode and `kotlin-stdlib.jar` into DEX files.
+pub fn build_r8_args(
+    d8_jar: &Path,
+    android_jar: &Path,
+    min_sdk: u32,
+    dex_dir: &Path,
+    proguard_files: &[PathBuf],
+    classes_jar: &Path,
+    kotlin_stdlib: &Path,
+) -> Vec<OsString> {
+    let mut args = vec![
+        OsString::from("-cp"),
+        d8_jar.as_os_str().to_os_string(),
+        OsString::from("com.android.tools.r8.R8"),
+        OsString::from("--release"),
+        OsString::from("--lib"),
+        android_jar.as_os_str().to_os_string(),
+        OsString::from("--min-api"),
+        OsString::from(min_sdk.to_string()),
+        OsString::from("--output"),
+        dex_dir.as_os_str().to_os_string(),
+    ];
+    for rules in proguard_files {
+        args.push(OsString::from("--pg-conf"));
+        args.push(rules.as_os_str().to_os_string());
+    }
+    args.push(classes_jar.as_os_str().to_os_string());
+    args.push(kotlin_stdlib.as_os_str().to_os_string());
+    args
 }
 
 /// Constructs `adb [-s <serial>] install -r <apk>` arguments.

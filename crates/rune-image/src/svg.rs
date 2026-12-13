@@ -1,6 +1,6 @@
 //! Sandboxed SVG and SVGZ decoding and rasterization.
 //!
-//! Enforces bounded SVGZ decompression, CSS Color 4 `color(display-p3 ...)` to sRGB conversion,
+//! Enforces bounded SVGZ decompression, CSS Color 4 sRGB and Display-P3 conversion,
 //! entity-aware XML nesting depth limits, pre-parse `<use>` / resource DAG (`<mask>`, `<marker>`,
 //! `<clipPath>`, `<pattern>`, `<filter>`, `<feImage>`), CSS, and `<tref>` budgets, bounded `data:`
 //! URL validation (validated raster formats plus bounded-depth/size `image/svg+xml`, refusing
@@ -166,7 +166,7 @@ mod imp {
         if svg_exceeds_depth(text, max_xml_depth, max_bytes) {
             return Err(ImageError(format!("SVG exceeds maximum nesting depth of {max_xml_depth}")));
         }
-        let text = color::rewrite_display_p3(text);
+        let text = color::rewrite_colors(text);
         let xml_opt = usvg::roxmltree::ParsingOptions { allow_dtd: true, nodes_limit: MAX_SVG_NODES as u32, ..Default::default() };
         let doc = usvg::roxmltree::Document::parse_with_options(&text, xml_opt)
             .map_err(|e| ImageError(format!("SVG: {e}")))?;
@@ -540,6 +540,6 @@ pub fn svg_rgba_cover(_: &[u8], _: u32) -> Result<Vec<u8>, ImageError> {
     Err(needs_svg_feature())
 }
 
-#[cfg(all(test, feature = "svg"))]
+#[cfg(all(test, feature = "svg", feature = "png"))]
 #[path = "svg_tests.rs"]
 mod tests;

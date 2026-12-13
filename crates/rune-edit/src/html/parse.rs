@@ -2,7 +2,7 @@
 
 mod marks;
 
-use super::{ListKind, decode_entities};
+use super::{HtmlPill, ListKind, decode_entities, extract_attr};
 use crate::{Block, MAX_LIST_LEVEL, TextEdit};
 use marks::{InlineMarks, TagMarks};
 
@@ -13,7 +13,45 @@ struct TagFrame {
     marks: TagMarks,
 }
 
-pub(crate) fn parse_html(html: &str) -> TextEdit {
+/// Finds the closing `>` of an HTML tag in `rest` (immediately after `<`), ignoring `>` inside
+/// quoted attribute values (`"..."` / `'...'`).
+///
+/// If a quote is unclosed before EOF, falls back to the first `>` seen inside that unclosed quote
+/// (or `None` if no `>` exists). Because an unclosed quote means that quote character never recurs
+/// in the remainder of `rest`, this fallback can trigger at most twice per document (once per
+/// quote character), keeping parsing strictly `O(N)`.
+fn find_tag_end(rest: &str) -> Option<usize> {
+    let mut quote: Option<u8> = None;
+    let mut expect_val = false;
+    let mut fallback_gt: Option<usize> = None;
+    for (idx, &b) in rest.as_bytes().iter().enumerate() {
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+                expect_val = false;
+                fallback_gt = None;
+            } else if b == b'>' && fallback_gt.is_none() {
+                fallback_gt = Some(idx);
+            }
+        } else if b == b'>' {
+            return Some(idx);
+        } else if b == b'=' {
+            expect_val = true;
+        } else if expect_val && (b == b'"' || b == b'\'') {
+            quote = Some(b);
+            expect_val = false;
+        } else if !b.is_ascii_whitespace() {
+            expect_val = false;
+        }
+    }
+    fallback_gt
+}
+
+pub(crate) fn parse_html_with(
+    html: &str,
+    keep_data_pills: bool,
+    mut import_image: Option<&mut dyn FnMut(&str, Option<&str>) -> Option<HtmlPill>>,
+) -> TextEdit {
     let mut text = String::new();
     let mut marks = InlineMarks::default();
     let mut blocks: Vec<Block> = vec![Block::Paragraph];
@@ -113,7 +151,7 @@ pub(crate) fn parse_html(html: &str) -> TextEdit {
                 }
                 continue;
             }
-            let Some(close_angle) = html[i + 1..].find('>') else {
+            let Some(close_angle) = find_tag_end(&html[i + 1..]) else {
                 // Unclosed `<`, treat as literal text
                 let decoded = decode_entities(&html[i..]);
                 text.push_str(&decoded);
@@ -201,6 +239,53 @@ pub(crate) fn parse_html(html: &str) -> TextEdit {
                 continue;
             }
 
+            if !is_closing && tag == "img" {
+                if in_pre == 0
+                    && !marks.has_active_pill()
+                    && let Some(cb) = import_image.as_deref_mut()
+                    && let Some(raw_src) = extract_attr(attrs, "src")
+                {
+                    let src = raw_src.trim_ascii();
+                    if !src.is_empty() {
+                        let alt = extract_attr(attrs, "alt");
+                        if let Some(pill) = cb(src, alt.as_deref()) {
+                            let (id, label) = pill.into_parts();
+                            if !line_open {
+                                let blk = current_default_block(&list_stack, in_pre, in_quote, in_li);
+                                if !line_has_block {
+                                    if let Some(last) = blocks.last_mut() {
+                                        *last = blk;
+                                    }
+                                } else {
+                                    start_new_paragraph(
+                                        &mut text,
+                                        &mut blocks,
+                                        &mut marks,
+                                        &mut line_has_block,
+                                        &mut line_open,
+                                        &mut line_has_content,
+                                        blk,
+                                        in_pre,
+                                    );
+                                }
+                            }
+                            if deferred_br == Some((text.len(), blocks.len())) {
+                                push_br(&mut text, &mut blocks, &mut soft_breaks, &mut marks, in_pre);
+                            }
+                            deferred_br = None;
+                            let start = text.len();
+                            text.push_str(&label);
+                            let end = text.len();
+                            marks.push_pill(start, end, id);
+                            line_has_block = true;
+                            line_open = true;
+                            line_has_content = true;
+                        }
+                    }
+                }
+                continue;
+            }
+
             // Deeper nesting than any real document keeps its text but not its tags, so a flood of
             // opening tags can't grow the stack without bound.
             if !is_closing && !self_closing && stack.len() >= MAX_DEPTH {
@@ -263,7 +348,7 @@ pub(crate) fn parse_html(html: &str) -> TextEdit {
                     }
                 }
 
-                let tag_marks = marks.open(tag, attrs, text.len(), in_pre);
+                let tag_marks = marks.open(tag, attrs, text.len(), in_pre, keep_data_pills);
                 if !self_closing {
                     if let Some(count) = open_tags.get_mut(tag) {
                         *count += 1;

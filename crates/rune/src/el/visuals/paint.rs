@@ -376,6 +376,20 @@ impl El {
         self
     }
 
+    /// Build a connector from keyed siblings' presented rectangles relative to this canvas,
+    /// before painting. For axis-aligned, unrotated siblings. The callback gets `None`
+    /// if any anchor is missing, otherwise the rectangles in key order.
+    pub fn shape_between<const N: usize>(
+        mut self,
+        keys: [String; N],
+        build: impl Fn(Option<[[f32; 4]; N]>, Shape) -> Shape + 'static,
+    ) -> Self {
+        let cold = self.vis.cold_mut();
+        cold.shape = None;
+        cold.shape_builder = Some(Rc::new(crate::el::visual::ShapeBuilder::between(keys, build)));
+        self
+    }
+
     /// Paints `shape` (strokes and fills in this element's points, origin top-left) over the
     /// fill and under any text. It does not affect layout or hit testing.
     pub fn shape(mut self, shape: Shape) -> Self {

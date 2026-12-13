@@ -1944,13 +1944,28 @@ impl crate::Queue for super::Queue {
             }
         }
 
-        signal_fence.maintain(gl);
-        signal_fence.signal(gl, signal_value)?;
+        if self
+            .shared
+            .workarounds
+            .contains(super::Workarounds::FINISH_ON_SUBMIT)
+        {
+            // SAFETY: `gl` holds `AdapterContextLock`, so this GL context is current on
+            // this thread. Finishing before signaling the fence and before `gl` drops
+            // (`eglMakeCurrent(None)`) drains software rasterizer worker threads
+            // (Mesa llvmpipe/softpipe/swrast) so fences cannot strand unsignaled across
+            // context unbind.
+            unsafe { gl.finish() };
+            signal_fence.maintain(gl);
+            signal_fence.signal(gl, signal_value)?;
+        } else {
+            signal_fence.maintain(gl);
+            signal_fence.signal(gl, signal_value)?;
 
-        // This is extremely important. If we don't flush, the above fences may never
-        // be signaled, particularly in headless contexts. Headed contexts will
-        // often flush every so often, but headless contexts may not.
-        unsafe { gl.flush() };
+            // This is extremely important. If we don't flush, the above fences may never
+            // be signaled, particularly in headless contexts. Headed contexts will
+            // often flush every so often, but headless contexts may not.
+            unsafe { gl.flush() };
+        }
 
         Ok(())
     }

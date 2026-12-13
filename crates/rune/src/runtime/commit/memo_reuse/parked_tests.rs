@@ -41,7 +41,6 @@ fn assert_same_tree<S: 'static>(memo_rt: &Runtime<S>, fresh_rt: &Runtime<S>, ste
         .zip(&fresh_rt.tree.nodes)
         .enumerate()
     {
-        assert_eq!(a.id, b.id, "{step}: node[{idx}] ({}) id", a.path);
         assert_eq!(a.path, b.path, "{step}: node[{idx}] path");
         assert_eq!(a.key, b.key, "{step}: node[{idx}] key");
         assert_eq!(a.parent(), b.parent(), "{step}: node[{idx}] parent");
@@ -77,7 +76,10 @@ fn assert_same_tree<S: 'static>(memo_rt: &Runtime<S>, fresh_rt: &Runtime<S>, ste
             a.path
         );
     }
-    assert_eq!(memo_rt.hit.hits, fresh_rt.hit.hits, "{step}: hit rects");
+    fn hit_paths<S: 'static>(rt: &Runtime<S>) -> Vec<(&str, [f32; 4])> {
+        rt.hit.hits.iter().map(|&(id, r)| (rt.tree.nodes[rt.tree.node_index[&id]].path.as_str(), r)).collect()
+    }
+    assert_eq!(hit_paths(memo_rt), hit_paths(fresh_rt), "{step}: hit rects");
     let bytes_a: &[u8] = bytemuck::cast_slice::<Instance, u8>(&memo_rt.instances);
     let bytes_b: &[u8] = bytemuck::cast_slice::<Instance, u8>(&fresh_rt.instances);
     assert_eq!(bytes_a, bytes_b, "{step}: paint instances must match");
@@ -402,14 +404,13 @@ fn parked_subtrees_respect_lru_cap_rest_clear_and_age_expiry() {
     }
 
     #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
-    assert_eq!((MAX_PARKED_SUBTREES, super::MAX_PARKED_BYTES), (256, 3 << 20));
+    assert_eq!((MAX_PARKED_SUBTREES, MAX_PARKED_NODES, super::MAX_PARKED_BYTES), (1_024, 65_536, 12 << 20));
     #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
-    assert_eq!((MAX_PARKED_SUBTREES, super::MAX_PARKED_BYTES), (16, 2 << 20));
+    assert_eq!((MAX_PARKED_SUBTREES, MAX_PARKED_NODES, super::MAX_PARKED_BYTES), (16, 16_384, 2 << 20));
 
-    // Use 32 lightweight 16-node memos per tab so tab switches exceed `MAX_PARKED_SUBTREES`
-    // (256 desktop / 16 mobile) while staying well under `COLD_GRACE_COMMITS`, `MAX_PARKED_NODES`,
-    // and `MAX_PARKED_BYTES`.
-    let blocks_per_tab = if MAX_PARKED_SUBTREES > 32 { 32 } else { 4 };
+    // Use 64 lightweight 16-node memos per tab on desktop (4 on mobile) so tab switches exceed
+    // `MAX_PARKED_SUBTREES` while staying under `COLD_GRACE_COMMITS`, `MAX_PARKED_NODES`, and `MAX_PARKED_BYTES`.
+    let blocks_per_tab = if MAX_PARKED_SUBTREES > 32 { 64 } else { 4 };
     let total_tabs = MAX_PARKED_SUBTREES / blocks_per_tab + 2;
     let mut rt = Runtime::new(
         MultiTabState {

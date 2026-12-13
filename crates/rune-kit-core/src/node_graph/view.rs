@@ -1,12 +1,13 @@
 //! Interactive [`NodeGraph`] pane builder wiring unbounded pan/zoom, marquee selection, edge
 //! hover/click picking, live vector layers, and keyboard shortcuts.
 
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use rune::{Cursor, Drag, El, KeyEvent, LiveRegion, Phase, Tx, canvas_live, el, text};
 
 use super::card::{build_node_el, node_el_key};
-use super::geometry::{edge_midpoint, lookup_endpoint, rects_intersect};
+use super::geometry::{ancestor_depth, rects_intersect};
 use super::machine::{
     NodeGraphEvent, NodeGraphKeyAction, NodeGraphPhase, decode_node_graph_key,
 };
@@ -16,11 +17,16 @@ use super::types::{
     GraphNodeId, GridStyle, NodeGraphChange, NodeRenderCtx,
 };
 use crate::Kit;
-use crate::zoom_pan::{DEFAULT_MAX_SCALE, DEFAULT_MIN_SCALE, ZOOM_STEP, ZoomPanKeyAction};
+use crate::zoom_pan::{
+    DEFAULT_MAX_SCALE, DEFAULT_MIN_SCALE, WheelMode, ZOOM_STEP, ZoomPanKeyAction,
+};
 
 pub(super) type StateLens<S> = Rc<dyn for<'a> Fn(&'a mut S) -> &'a mut NodeGraphState>;
 pub(super) type ChangeCallback<S> = Rc<dyn Fn(&mut S, NodeGraphChange, &mut Tx)>;
 pub(super) type ValidatorFn<S> = Rc<dyn Fn(&S, &ConnectionRequest) -> bool>;
+pub(super) type ReparentValidatorFn<S> =
+    Rc<dyn Fn(&S, &GraphNodeId, Option<&GraphNodeId>) -> bool>;
+pub(super) type EdgeLabelPressCallback<S> = Rc<dyn Fn(&mut S, GraphEdgeId, &mut Tx)>;
 type NodeViewFn = Box<dyn Fn(&GraphNode, NodeRenderCtx, &Kit) -> El>;
 
 /// Minimum scale factor at which midpoint edge label badges are rendered.
@@ -60,15 +66,20 @@ pub struct NodeGraph<S> {
     read_only: bool,
     show_edge_labels: bool,
     nudge_step: f32,
+    wheel_mode: Option<WheelMode>,
     node_view: Option<NodeViewFn>,
     validator: Option<ValidatorFn<S>>,
+    reparent_validator: Option<ReparentValidatorFn<S>>,
     on_change: Option<ChangeCallback<S>>,
+    on_edge_label_press: Option<EdgeLabelPressCallback<S>>,
 }
 
 pub(super) struct SharedCtx<S: 'static> {
     pub graph_key: String,
     pub lens: StateLens<S>,
+    pub wheel_mode: Option<WheelMode>,
     pub validator: Option<ValidatorFn<S>>,
+    pub reparent_validator: Option<ReparentValidatorFn<S>>,
     pub on_change: Option<ChangeCallback<S>>,
     pub read_only: bool,
     pub nudge_step: f32,
@@ -77,6 +88,15 @@ pub(super) struct SharedCtx<S: 'static> {
 impl<S: 'static> SharedCtx<S> {
     pub(super) fn validate_extra(&self, state: &S, req: &ConnectionRequest) -> bool {
         self.validator.as_ref().is_none_or(|f| f(state, req))
+    }
+
+    pub(super) fn validate_reparent(
+        &self,
+        state: &S,
+        node: &GraphNodeId,
+        candidate_parent: Option<&GraphNodeId>,
+    ) -> bool {
+        self.reparent_validator.as_ref().is_none_or(|f| f(state, node, candidate_parent))
     }
 
     pub(super) fn emit(&self, state: &mut S, changes: Vec<NodeGraphChange>, tx: &mut Tx) {
@@ -159,9 +179,17 @@ impl<S: 'static> SharedCtx<S> {
                 {
                     graph.select_node(nid, false);
                 }
-                let base = graph.snap_grid().unwrap_or(self.nudge_step);
-                let step = if coarse { base * COARSE_NUDGE_MULTIPLIER } else { base };
-                if let Some(change) = graph.nudge_selection([dx as f32 * step, dy as f32 * step]) {
+                let (base_x, base_y) = match graph.snap_grid_xy() {
+                    Some([sx, sy]) => (
+                        if sx > 0.0 { sx } else { self.nudge_step },
+                        if sy > 0.0 { sy } else { self.nudge_step },
+                    ),
+                    None => (self.nudge_step, self.nudge_step),
+                };
+                let mult = if coarse { COARSE_NUDGE_MULTIPLIER } else { 1.0 };
+                if let Some(change) =
+                    graph.nudge_selection([dx as f32 * base_x * mult, dy as f32 * base_y * mult])
+                {
                     tx.instant();
                     self.emit(state, vec![change], tx);
                     true
@@ -207,9 +235,12 @@ impl<S: 'static> NodeGraph<S> {
             read_only: false,
             show_edge_labels: true,
             nudge_step: DEFAULT_NUDGE_STEP,
+            wheel_mode: None,
             node_view: None,
             validator: None,
+            reparent_validator: None,
             on_change: None,
+            on_edge_label_press: None,
         }
     }
 
@@ -284,6 +315,13 @@ impl<S: 'static> NodeGraph<S> {
         self
     }
 
+    /// Sets how a plain mouse wheel behaves on this graph (default defers to
+    /// [`NodeGraphState::wheel_mode`], which defaults to [`WheelMode::Pan`]).
+    pub fn wheel_mode(mut self, mode: WheelMode) -> Self {
+        self.wheel_mode = Some(mode);
+        self
+    }
+
     /// Supplies a custom Rune element renderer for each visible node body. Interactive controls
     /// inside the returned element receive their own presses and drags; port handles are still
     /// anchored and wired automatically around the node.
@@ -305,13 +343,35 @@ impl<S: 'static> NodeGraph<S> {
         self
     }
 
+    /// Supplies a predicate deciding whether `node` may be reparented into `candidate_parent`
+    /// (`Some(group_id)` or `None` for root). Drives both the live drop-target highlight during
+    /// drag and eager reparenting + [`NodeGraphChange::Reparent`] on drop.
+    pub fn reparent_validator(
+        mut self,
+        f: impl Fn(&S, &GraphNodeId, Option<&GraphNodeId>) -> bool + 'static,
+    ) -> Self {
+        self.reparent_validator = Some(Rc::new(f));
+        self
+    }
+
     /// Registers a typed change-event callback for drags (`Begin`/`Update`/`Commit`/`Cancel`),
-    /// connections, deletions, and selection changes.
+    /// reparenting, connections, deletions, and selection changes.
     pub fn on_change(
         mut self,
         f: impl Fn(&mut S, NodeGraphChange, &mut Tx) + 'static,
     ) -> Self {
         self.on_change = Some(Rc::new(f));
+        self
+    }
+
+    /// Registers a press handler on midpoint edge label pills, making each label pill a focusable
+    /// `role("button")` control activatable by click or `Enter`/`Space`. When unset, edge labels
+    /// remain display-only and `a11y_hidden`.
+    pub fn on_edge_label_press(
+        mut self,
+        f: impl Fn(&mut S, GraphEdgeId, &mut Tx) + 'static,
+    ) -> Self {
+        self.on_edge_label_press = Some(Rc::new(f));
         self
     }
 
@@ -326,10 +386,13 @@ impl<S: 'static> NodeGraph<S> {
             state.measure_viewport(viewport, self.padding, self.min_scale, self.max_scale);
         state.prepare_build(k, self.grid, self.overscan);
 
+        let effective_wheel_mode = self.wheel_mode.unwrap_or_else(|| state.wheel_mode());
         let shared = Rc::new(SharedCtx {
             graph_key: self.key.clone(),
             lens: self.lens,
+            wheel_mode: self.wheel_mode,
             validator: self.validator,
+            reparent_validator: self.reparent_validator,
             on_change: self.on_change,
             read_only: self.read_only,
             nudge_step: self.nudge_step,
@@ -337,27 +400,35 @@ impl<S: 'static> NodeGraph<S> {
 
         let visible_world = state.visible_world_rect(viewport, self.overscan);
         let node_count = state.nodes().len();
+        let eff_rects = state.compute_effective_rects();
 
         let mut world_children: Vec<El> = Vec::with_capacity(node_count.min(64));
         for (idx, node) in state.nodes().iter().enumerate() {
-            let Some(world_pos) = state.world_position(&node.id) else {
-                continue;
-            };
-            let eff_pos = state.effective_world_position(&node.id).unwrap_or(world_pos);
-            let rect = [eff_pos[0], eff_pos[1], node.size[0], node.size[1]];
+            let eff_rect = eff_rects[idx];
             let selected = state.is_node_selected(&node.id);
             let dragging = state.is_node_actively_dragged(&node.id);
-            if !selected && !dragging && !rects_intersect(rect, visible_world) {
+            let drop_target = state.phase().drop_target() == Some(&node.id);
+            if !selected && !dragging && !drop_target && !rects_intersect(eff_rect, visible_world) {
                 continue;
             }
+            let layout_pos = match state.active_drag_delta_for(&node.id) {
+                Some(delta) => [eff_rect[0] - delta[0], eff_rect[1] - delta[1]],
+                None => [eff_rect[0], eff_rect[1]],
+            };
+            let depth = ancestor_depth(state.nodes(), &node.id);
+            let is_group = state.is_group(&node.id);
             world_children.push(build_node_el(
                 state,
                 node,
+                is_group,
                 idx,
                 node_count,
-                world_pos,
+                layout_pos,
+                [eff_rect[2], eff_rect[3]],
+                depth,
                 selected,
                 dragging,
+                drop_target,
                 scale,
                 self.node_view.as_deref(),
                 &shared,
@@ -366,7 +437,17 @@ impl<S: 'static> NodeGraph<S> {
         }
 
         if self.show_edge_labels && scale >= EDGE_LABEL_MIN_SCALE {
-            push_edge_labels(&mut world_children, state, &shared.graph_key, visible_world, k);
+            let node_index = state.node_index_map();
+            push_edge_labels(
+                &mut world_children,
+                state,
+                &node_index,
+                &eff_rects,
+                &shared.graph_key,
+                visible_world,
+                self.on_edge_label_press.as_ref(),
+                k,
+            );
         }
 
         let grid_layer = canvas_live(state.grid_shape())
@@ -420,9 +501,13 @@ impl<S: 'static> NodeGraph<S> {
             .role_description("node graph")
             .label(self.label.unwrap_or_else(|| "Node graph".into()))
             .description(format!(
-                "{} nodes, {} edges. Drag to pan, Shift+drag to box select, Ctrl/Cmd+scroll to zoom, Delete to remove selection.",
+                "{} nodes, {} edges. Drag to pan, Shift+drag to box select, {}, Delete to remove selection.",
                 state.nodes().len(),
-                state.edges().len()
+                state.edges().len(),
+                match effective_wheel_mode {
+                    WheelMode::Pan => "Ctrl/Cmd+scroll to zoom",
+                    WheelMode::Zoom => "Scroll to zoom, Shift/Ctrl/Cmd+scroll to pan",
+                }
             ))
             .multiselectable(true)
             .w_full()
@@ -458,7 +543,8 @@ impl<S: 'static> NodeGraph<S> {
             })
             .on_wheel(move |s: &mut S, ev, tx| {
                 let graph = (bg_wheel.lens)(s);
-                let handled = graph.camera_mut().handle_wheel(ev, tx);
+                let mode = bg_wheel.wheel_mode.unwrap_or_else(|| graph.camera().wheel_mode());
+                let handled = graph.camera_mut().handle_wheel_with_mode(ev, mode, tx);
                 if handled {
                     graph.sync_live_shapes();
                 }
@@ -466,7 +552,8 @@ impl<S: 'static> NodeGraph<S> {
             })
             .on_magnify(move |s: &mut S, ev, tx| {
                 let graph = (bg_magnify.lens)(s);
-                let handled = graph.camera_mut().handle_magnify(ev, tx);
+                let mode = bg_magnify.wheel_mode.unwrap_or_else(|| graph.camera().wheel_mode());
+                let handled = graph.camera_mut().handle_magnify_with_mode(ev, mode, tx);
                 if handled {
                     graph.sync_live_shapes();
                 }
@@ -501,30 +588,24 @@ impl<S: 'static> NodeGraph<S> {
     }
 }
 
-fn push_edge_labels(
+#[allow(clippy::too_many_arguments)]
+fn push_edge_labels<S: 'static>(
     out: &mut Vec<El>,
     state: &NodeGraphState,
+    node_index: &HashMap<&GraphNodeId, usize>,
+    eff_rects: &[[f32; 4]],
     graph_key: &str,
     visible_world: [f32; 4],
+    on_press: Option<&EdgeLabelPressCallback<S>>,
     k: &Kit,
 ) {
     for edge in state.edges() {
         let Some(label) = &edge.label else {
             continue;
         };
-        let Some((_, fp)) = lookup_endpoint(state.nodes(), &edge.from) else {
+        let Some(mid) = state.resolve_edge_midpoint_with_rects(node_index, eff_rects, edge) else {
             continue;
         };
-        let Some((_, tp)) = lookup_endpoint(state.nodes(), &edge.to) else {
-            continue;
-        };
-        let Some(from_w) = state.port_world_position(&edge.from) else {
-            continue;
-        };
-        let Some(to_w) = state.port_world_position(&edge.to) else {
-            continue;
-        };
-        let mid = edge_midpoint(edge.style, from_w, fp.side, to_w, tp.side);
         if !rects_intersect([mid[0] - 60.0, mid[1] - 14.0, 120.0, 28.0], visible_world) {
             continue;
         }
@@ -534,30 +615,45 @@ fn push_edge_labels(
         let pill_h = 20.0;
         let border_c = if selected { k.c.border_focus } else { k.c.border_base };
         let text_c = if selected { k.c.text_base } else { k.c.text_muted };
-        out.push(
-            el()
-                .key(edge_label_el_key(graph_key, &edge.id))
-                .absolute(mid[0] - pill_w * 0.5, mid[1] - pill_h * 0.5)
-                .size(pill_w, pill_h)
-                .center()
-                .px(6.0)
-                .radius(k.radius.sm)
-                .fill(k.c.layer_02)
-                .border(1.0, border_c)
-                .paint_order(1)
-                .a11y_hidden()
-                .child(
-                    text(label.clone())
-                        .font(k.ty.small)
-                        .color(text_c)
-                        .nowrap()
-                        .truncate()
-                        .unselectable(),
-                ),
-        );
+        let base = el()
+            .key(edge_label_el_key(graph_key, &edge.id))
+            .absolute(mid[0] - pill_w * 0.5, mid[1] - pill_h * 0.5)
+            .size(pill_w, pill_h)
+            .center()
+            .px(6.0)
+            .radius(k.radius.sm)
+            .fill(k.c.layer_02)
+            .border(1.0, border_c)
+            .paint_order(5)
+            .child(
+                text(label.clone())
+                    .font(k.ty.small)
+                    .color(text_c)
+                    .nowrap()
+                    .truncate()
+                    .unselectable(),
+            );
+        if let Some(cb) = on_press {
+            let cb = cb.clone();
+            let edge_id = edge.id.clone();
+            let pill = base
+                .role("button")
+                .role_description("edge label")
+                .label(label.clone())
+                .hover_fill(k.c.layer_03)
+                .hover_border(k.c.border_focus)
+                .focusable(true)
+                .press_on_return()
+                .cursor(Cursor::Pointer)
+                .on_press(move |s: &mut S, tx: &mut Tx| cb(s, edge_id.clone(), tx));
+            out.push(k.focus_ring(pill, 2.0, 1.0));
+        } else {
+            out.push(base.a11y_hidden());
+        }
     }
 }
 
-fn edge_label_el_key(graph_key: &str, edge_id: &GraphEdgeId) -> String {
+/// Element key assigned to a mounted midpoint edge label pill inside a [`NodeGraph`].
+pub fn edge_label_el_key(graph_key: &str, edge_id: &GraphEdgeId) -> String {
     format!("{graph_key}:edge-label:{edge_id}")
 }

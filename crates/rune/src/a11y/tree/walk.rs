@@ -3,11 +3,12 @@
 use accesskit::{Affine, Node as AkNode, NodeId as AkId, Rect as AkRect, Role};
 
 use super::super::key_index::Relations;
+use super::cache::SpokenCache;
 use super::super::node::{self, A11yModalMask};
 use super::super::{roles, text};
 use super::{
-    ANNOUNCER, Found, ROOT, Slot, TOOLTIP, Walk, WalkView, element_id, hash_str, link_id,
-    live_muted, mix, rect, round, scroll,
+    ANNOUNCER, Found, ROOT, Slot, TOOLTIP, Walk, WalkView, element_id, hash_str, lines_box_id,
+    link_id, live_muted, mix, rect, round, scroll, split_id,
 };
 use crate::runtime::Node;
 use crate::runtime::semantic::SemanticView;
@@ -46,6 +47,17 @@ pub(super) struct WalkCtx<'a> {
     pub(super) rels: &'a Relations<'a>,
     pub(super) focused: Option<usize>,
     pub(super) has_sticky: bool,
+    pub(super) has_exiting: bool,
+}
+
+/// One node built by [`build`] / [`build_with_reuse`] ready to commit into `A11yTree::sent`.
+pub(super) struct BuiltNode {
+    pub(super) id: AkId,
+    pub(super) node: AkNode,
+    pub(super) print: u64,
+    pub(super) live_sig: Option<u64>,
+    pub(super) text_sub_print: u64,
+    pub(super) reused_subs: bool,
 }
 
 /// Mutable output buffers written by [`visit_node`].
@@ -56,7 +68,7 @@ pub(super) struct WalkOut<'a> {
     pub(super) sticky_nodes: &'a mut Vec<(usize, [f64; 2])>,
     pub(super) long_fields: &'a mut Vec<(usize, Walk, u64)>,
     pub(super) modal_hidden_live: &'a mut Vec<(u64, u64)>,
-    pub(super) spoken: &'a mut rustc_hash::FxHashMap<usize, Option<String>>,
+    pub(super) spoken: &'a mut SpokenCache,
     pub(super) focus: &'a mut AkId,
     pub(super) proxy_focus: &'a mut Option<AkId>,
 }
@@ -76,7 +88,7 @@ fn repeats_control(
     view: SemanticView<'_>,
     i: usize,
     slot: &Slot,
-    spoken: &mut rustc_hash::FxHashMap<usize, Option<String>>,
+    spoken: &mut SpokenCache,
     rels: &Relations<'_>,
 ) -> bool {
     let Some(c) = slot.element.filter(|_| roles::leaf_control(slot.role)) else {
@@ -93,10 +105,7 @@ fn repeats_control(
     {
         return false;
     }
-    let Some(name) = spoken
-        .entry(c)
-        .or_insert_with(|| control_words(view, c, slot.role, rels))
-        .as_deref()
+    let Some(name) = spoken.get_or_insert_with(c, || control_words(view, c, slot.role, rels))
     else {
         return false;
     };
@@ -172,7 +181,7 @@ pub(super) fn visit_node(
             || n.a11y.hidden
             || n.hidden()
             || n.vis.opacity <= 0.01
-            || view.is_exiting(n.id)
+            || (ctx.has_exiting && view.is_exiting(n.id))
             || !view.scene_contains(n.id)
             || crate::runtime::is_elided_inline_child(nodes, i);
     }
@@ -201,10 +210,8 @@ pub(super) fn visit_node(
     };
     let id = element_id(n.id);
     let live_sig = node::live_sig(view, i, content_print, ctx.rels);
-    let mut print = mix(
-        node::print(view, i, resolved_role, w, ctx.rels),
-        content_print,
-    );
+    let (node_print, text_sub_print) = node::print_with_sub(view, i, resolved_role, w, ctx.rels);
+    let mut print = mix(node_print, content_print);
     let parent_slot_idx = w.slot;
     let parent_slot = &out.slots[parent_slot_idx];
     let parent_role = parent_slot.role;
@@ -293,10 +300,14 @@ pub(super) fn visit_node(
         walk: *w,
         role: resolved_role,
         print,
+        text_sub_print,
         live_sig,
         set_size: None,
     });
     w.slot = out.slots.len() - 1;
+    if roles::leaf_control(resolved_role) {
+        w.in_leaf_control = true;
+    }
     VisitResult {
         emitted: true,
         set_size_for_parent,
@@ -346,6 +357,7 @@ pub(super) fn walk(
         walk: root_walk,
         role: Role::Window,
         print: 0,
+        text_sub_print: 0,
         live_sig: None,
         set_size: None,
     });
@@ -362,9 +374,10 @@ pub(super) fn walk(
         rels,
         focused: view.focused_index(),
         has_sticky: view.has_sticky(),
+        has_exiting: view.has_exiting(),
     };
     let content = node::content_prints(view);
-    let mut spoken = rustc_hash::FxHashMap::default();
+    let mut spoken = SpokenCache::default();
     let mut out = WalkOut {
         slots: &mut slots,
         kids: &mut kids,
@@ -386,7 +399,8 @@ pub(super) fn walk(
             ..up
         };
         if let Some(p) = n.parent() {
-            scroll::enter(view, p, &mut w);
+            let p_role = (out.slots[up.slot].element == Some(p)).then_some(out.slots[up.slot].role);
+            scroll::enter(view, p, p_role, &mut w);
         }
         let content_print = content.get(i).copied().unwrap_or(0);
         visit_node(view, i, &mut w, content_print, &ctx, &mut out);
@@ -416,8 +430,8 @@ pub(super) fn walk(
     }
 }
 
-/// The nodes of `found` whose `changed` flag is set, built, with their lines and links:
-/// (id, node, fingerprint). `hold_words`: the announcer goes without its words for now.
+/// The nodes of `found` whose `changed` flag is set, built, with their lines and links.
+/// `hold_words`: the announcer goes without its words for now.
 pub(super) fn build(
     view: SemanticView<'_>,
     found: WalkView<'_>,
@@ -425,7 +439,24 @@ pub(super) fn build(
     fallback_name: &str,
     hold_words: bool,
     rels: &Relations<'_>,
-) -> Vec<(AkId, AkNode, u64)> {
+) -> Vec<BuiltNode> {
+    build_with_reuse(view, found, changed, fallback_name, hold_words, rels, false, None)
+}
+
+/// Like [`build`], but when `reuse_sub_nodes` is true (`!full`), reuses previously sent
+/// non-`lines_box` sub-node children and `text_selection` for any changed element whose
+/// `text_sub_print` still matches `A11yTree::sub_prints`, skipping `text::text_nodes`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_with_reuse(
+    view: SemanticView<'_>,
+    found: WalkView<'_>,
+    changed: &[bool],
+    fallback_name: &str,
+    hold_words: bool,
+    rels: &Relations<'_>,
+    reuse_sub_nodes: bool,
+    mut reused_sub_slots: Option<&mut Vec<AkId>>,
+) -> Vec<BuiltNode> {
     let nodes = view.nodes();
     let vp = view.viewport();
     let mut slot_bucket = vec![u32::MAX; found.slots.len()];
@@ -473,7 +504,14 @@ pub(super) fn build(
                 tip_node.set_label(tip);
                 tip_node.set_bounds(rect(r, [0.0; 2]));
                 kids.push(TOOLTIP);
-                out.push((TOOLTIP, tip_node, s.print));
+                out.push(BuiltNode {
+                    id: TOOLTIP,
+                    node: tip_node,
+                    print: s.print,
+                    live_sig: None,
+                    text_sub_print: 0,
+                    reused_subs: false,
+                });
             }
             // Always there, so its first words are a change a reader announces, not a node
             // that appeared.
@@ -494,12 +532,26 @@ pub(super) fn build(
                 y1: 1.0,
             });
             kids.push(ANNOUNCER);
-            out.push((ANNOUNCER, ann_node, s.print));
+            out.push(BuiltNode {
+                id: ANNOUNCER,
+                node: ann_node,
+                print: s.print,
+                live_sig: None,
+                text_sub_print: 0,
+                reused_subs: false,
+            });
             if let Some((size, _)) = s.set_size {
                 root.set_size_of_set(size);
             }
             root.set_children(kids);
-            out.push((ROOT, root, s.print));
+            out.push(BuiltNode {
+                id: ROOT,
+                node: root,
+                print: s.print,
+                live_sig: None,
+                text_sub_print: 0,
+                reused_subs: false,
+            });
             continue;
         };
         let mut built = node::build_node(view, i, s.role, &s.walk, rels);
@@ -558,16 +610,71 @@ pub(super) fn build(
         if let Some((size, _)) = s.set_size {
             built.set_size_of_set(size);
         }
-        // Its text's lines and links come first, then its element children.
-        let mut text_out = vec![(s.id, built)];
-        text::text_nodes(view, i, &s.walk, &mut text_out);
-        let mut text_iter = text_out.into_iter();
-        let (id, mut built) = text_iter.next().unwrap_or((s.id, AkNode::new(s.role)));
-        let mut kids = built.children().to_vec();
-        kids.append(&mut children[bucket]);
-        built.set_children(kids);
-        out.push((id, built, slot_print));
-        out.extend(text_iter.map(|(id, n)| (id, n, slot_print)));
+        let lbox = lines_box_id(n.id);
+        let reused_old = if reuse_sub_nodes && s.text_sub_print != 0 {
+            view.a11y().and_then(|tree| {
+                (tree.sub_prints.get(&s.id.0) == Some(&s.text_sub_print))
+                    .then(|| tree.sent.get(&s.id.0))
+                    .flatten()
+            })
+        } else {
+            None
+        };
+        if let Some(old_sent) = reused_old {
+            // `text::text_nodes` only populates `text_selection` for editable inputs and terminal
+            // grids; caret-browsing selection belongs exclusively to `node::build_node`, so a
+            // blurred caret-browsing node must never inherit its previous `old_sent` selection.
+            if (n.input.is_some() || n.vis.grid.is_some())
+                && built.text_selection().is_none()
+                && let Some(&sel) = old_sent.text_selection()
+            {
+                built.set_text_selection(sel);
+            }
+            let mut kids: Vec<AkId> = old_sent
+                .children()
+                .iter()
+                .copied()
+                .filter(|&c| split_id(c).1 != 0 && c != lbox)
+                .collect();
+            kids.append(&mut children[bucket]);
+            built.set_children(kids);
+            out.push(BuiltNode {
+                id: s.id,
+                node: built,
+                print: slot_print,
+                live_sig: s.live_sig,
+                text_sub_print: s.text_sub_print,
+                reused_subs: true,
+            });
+            if let Some(reused) = reused_sub_slots.as_deref_mut() {
+                reused.push(s.id);
+            }
+        } else {
+            // Its text's lines and links come first, then its element children.
+            let mut text_out = vec![(s.id, built)];
+            text::text_nodes(view, i, &s.walk, &mut text_out);
+            let mut text_iter = text_out.into_iter();
+            let (id, mut built) = text_iter.next().unwrap_or((s.id, AkNode::new(s.role)));
+            let mut kids = built.children().to_vec();
+            kids.append(&mut children[bucket]);
+            built.set_children(kids);
+            out.push(BuiltNode {
+                id,
+                node: built,
+                print: slot_print,
+                live_sig: s.live_sig,
+                text_sub_print: s.text_sub_print,
+                reused_subs: false,
+            });
+            out.extend(text_iter.map(|(id, n)| BuiltNode {
+                id,
+                node: n,
+                print: slot_print,
+                live_sig: None,
+                text_sub_print: 0,
+                reused_subs: false,
+            }));
+        }
     }
     out
 }

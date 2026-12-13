@@ -333,7 +333,7 @@ impl ImageLimits {
 
     /// Returns whether source dimensions `w × h` fit within `max_source_side` and
     /// `max_source_pixels`. Used by codecs that stream rows or DCT-scale during decode.
-    #[cfg_attr(all(target_arch = "wasm32", target_os = "unknown", not(feature = "png")), allow(dead_code))]
+    #[cfg_attr(not(any(feature = "png", all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "jpeg", feature = "gif", feature = "webp", feature = "bmp", feature = "ico", feature = "exr")))), allow(dead_code))]
     pub(crate) const fn source_fits_dimensions(self, w: u32, h: u32) -> bool {
         if w == 0 || h == 0 || w > self.max_source_side() || h > self.max_source_side() {
             return false;
@@ -343,7 +343,7 @@ impl ImageLimits {
 
     /// Returns whether source dimensions `w × h` at `bytes_per_pixel` fit within
     /// `max_source_side`, `max_source_pixels`, and `max_source_alloc`.
-    #[cfg_attr(all(target_arch = "wasm32", target_os = "unknown", not(feature = "png")), allow(dead_code))]
+    #[cfg_attr(not(any(feature = "png", all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "jpeg", feature = "gif", feature = "webp", feature = "bmp", feature = "ico", feature = "exr")))), allow(dead_code))]
     pub(crate) const fn source_fits_alloc(self, w: u32, h: u32, bytes_per_pixel: u64) -> bool {
         if !self.source_fits_dimensions(w, h) {
             return false;
@@ -423,6 +423,6 @@ impl Default for ImageLimits {
     fn default() -> Self { Self::new() }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "png", feature = "gif"))]
 #[path = "limits_tests.rs"]
 mod tests;

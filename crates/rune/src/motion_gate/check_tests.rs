@@ -6,7 +6,7 @@ fn rec(tracks: Vec<(&str, Vec<(usize, [f32; 4], f32)>)>, frames: usize) -> Recor
     r.frames = frames;
     for (path, fs) in tracks {
         let i = r.track(path, None);
-        r.tracks[i].frames = fs.into_iter().map(|(k, rect, op)| (k, Snap { rect, vis: rect, text_rect: None, op, scale: 1.0, flags: INK, phase: f32::NAN, scrolled: [0.0; 2], stuck: 0.0 })).collect();
+        r.tracks[i].frames = fs.into_iter().map(|(k, rect, op)| (k, Snap { rect, vis: rect, text_rect: None, op, scale: 1.0, flags: INK, phase: f32::NAN, scrolled: [0.0; 2], stuck: 0.0, ..Snap::default() })).collect();
     }
     r
 }
@@ -191,7 +191,7 @@ fn where_counts_roll_a_ticking_count_is_a_text_swap_but_a_rolling_label_is_not()
     assert_eq!(kinds(&r), ["text-swap"], "a clock that snaps instead of rolling");
     // The label over its rolling glyphs reads "9s" then "10s" as its digits roll.
     let glyph = r.track("count/digit-1", Some(0));
-    r.tracks[glyph].frames = (0..60).map(|k| (k, Snap { rect: [0.0, 0.0, 8.0, 20.0], vis: [0.0, 0.0, 8.0, 20.0], text_rect: None, op: 1.0, scale: 1.0, flags: INK, phase: f32::NAN, scrolled: [0.0; 2], stuck: 0.0 })).collect();
+    r.tracks[glyph].frames = (0..60).map(|k| (k, Snap { rect: [0.0, 0.0, 8.0, 20.0], vis: [0.0, 0.0, 8.0, 20.0], text_rect: None, op: 1.0, scale: 1.0, flags: INK, phase: f32::NAN, scrolled: [0.0; 2], stuck: 0.0, ..Snap::default() })).collect();
     assert!(kinds(&r).is_empty());
 }
 
@@ -232,7 +232,7 @@ fn scrolled_list(tracks: Vec<(&str, Vec<[f32; 4]>)>) -> Recording {
         r.tracks[i].frames = rects.into_iter().enumerate().map(|(k, rect)| {
             let (y0, y1) = (rect[1].max(0.0), (rect[1] + rect[3]).min(400.0));
             let vis = [rect[0], y0, rect[2], (y1 - y0).max(0.0)];
-            (k, Snap { rect, vis, text_rect: None, op: 1.0, scale: 1.0, flags: INK, phase: f32::NAN, scrolled: [0.0, 600.0], stuck: 0.0 })
+            (k, Snap { rect, vis, text_rect: None, op: 1.0, scale: 1.0, flags: INK, phase: f32::NAN, scrolled: [0.0, 600.0], stuck: 0.0, ..Snap::default() })
         }).collect();
     }
     r
@@ -545,6 +545,7 @@ fn scroll_fight_catches_opposing_deltas_and_rapid_sign_flip() {
             offset_y,
             max_y,
             pinned: true,
+            ..ScrollSample::default()
         }]);
     }
     assert!(kinds(&r).contains(&"scroll-fight"), "{:?}", check(&r));
@@ -567,6 +568,7 @@ fn scroll_fight_catches_opposing_deltas_and_rapid_sign_flip() {
             offset_y: off,
             max_y: off,
             pinned: true,
+            ..ScrollSample::default()
         }]);
     }
     assert!(kinds(&flip).contains(&"scroll-fight"), "{:?}", check(&flip));
@@ -591,9 +593,84 @@ fn scroll_fight_catches_opposing_deltas_and_rapid_sign_flip() {
             offset_y: off,
             max_y: off,
             pinned: true,
+            ..ScrollSample::default()
         }]);
     }
     assert!(!kinds(&delayed).contains(&"scroll-fight"), "{:?}", check(&delayed));
+}
+
+#[test]
+fn scroll_fight_follows_the_pinned_extreme_through_fractional_steps() {
+    // The tail gives space back faster than the first line of a reply grows.
+    // Each retreat is < 0.32 pt, and a tiny counterstep splits the return.
+    let offsets = [
+        914.773, 914.797, 914.703, 914.438, 914.125, 913.852, 913.711, 913.742,
+        913.961, 913.941, 914.188, 914.375, 915.0,
+    ];
+    let mut r = Recording::new((400.0, 300.0), 120.0);
+    r.frames = offsets.len();
+    for y in offsets {
+        r.scroll_tracks.push(vec![ScrollSample::basic("scroll", y, y, true)]);
+    }
+    r.inputs.push((6, "event: new reply".into()));
+    let turns = |r: &Recording| {
+        check(r).into_iter().filter(|f| f.kind == "scroll-fight").map(|f| f.frame).collect::<Vec<_>>()
+    };
+    assert_eq!(turns(&r), [11]);
+    r.inputs.push((6, "wheel".into()));
+    assert!(turns(&r).is_empty());
+    r.inputs.clear();
+    r.scroll_tracks[6][0].pinned = false;
+    assert!(turns(&r).is_empty());
+
+    r.scroll_tracks = [10., 11., 10.75, 10.5, 10.75, 10.5, 11., 12.]
+        .map(|y| vec![ScrollSample::basic("scroll", y, y, true)]).into();
+    r.frames = r.scroll_tracks.len();
+    assert!(turns(&r).is_empty(), "a half-point plateau is not a reversal");
+}
+
+#[test]
+fn scroll_fight_resets_at_rest_and_measures_what_moved_on_screen() {
+    let pinned = |offsets: &[f32]| {
+        let mut r = Recording::new((400.0, 300.0), 120.0);
+        r.frames = offsets.len();
+        for &y in offsets {
+            r.scroll_tracks.push(vec![ScrollSample::basic("scroll", y, y, true)]);
+        }
+        r
+    };
+    let turns = |r: &Recording| kinds(r).contains(&"scroll-fight");
+    for growth in [250.0, 0.49] {
+        let mut y = [500.0 + growth; 85];
+        y[0] = 500.0;
+        y[83] += 0.025;
+        y[84] -= 25.0;
+        assert!(!turns(&pinned(&y)), "a nudge after rest revived stale movement");
+    }
+    let mut r = pinned(&[10., 12., 11., 10.]);
+    assert!(turns(&r));
+    r.scroll_tracks[2][0].user_scrolling = true;
+    assert!(!turns(&r));
+    r.scroll_tracks[2][0].user_scrolling = false;
+    r.loads.push(2);
+    assert!(!turns(&r));
+
+    let mut rebased = pinned(&[10., 13., 8., 9.]);
+    rebased.scroll_tracks[2][0].committed_keep_y = -5.;
+    assert!(!turns(&rebased));
+    rebased.scroll_tracks[2][0].committed_keep_y = -4.;
+    assert!(turns(&rebased), "real backslide during a keep was lost");
+
+    for scale in [1.25, 1.5, 1.75, 2.25, 3.0] {
+        let grid = 64.0 * scale;
+        let peak = 1037.0 / grid;
+        let bottom = (1037.0 - 0.5 * grid) / grid;
+        let mut plateau = pinned(&[0., peak, bottom]);
+        plateau.frame_meta = vec![FrameMeta { scale, ..FrameMeta::default() }; 3];
+        assert!(!turns(&plateau), "half-point hold at {scale}x");
+        plateau.scroll_tracks[2][0].offset_y -= 1.0 / grid;
+        assert!(turns(&plateau), "one more quantum at {scale}x");
+    }
 }
 
 #[test]
@@ -670,6 +747,7 @@ fn pinned_tail_jitter_catches_footer_jump_and_sibling_lurch_while_scrolling() {
                 offset_y: 500.0 - (k as f32) * 4.0,
                 max_y: 500.0 - (k as f32) * 4.0,
                 pinned: true,
+                ..ScrollSample::default()
             }]);
             if k >= 5 {
                 r.tracks[1].frames[k].1.flags |= SCROLLING;

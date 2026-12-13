@@ -8,10 +8,11 @@ mod request;
 mod span;
 
 use super::{
-    EndRef, MAX_VIRTUAL_COPY_BYTES, MAX_VIRTUAL_COPY_ROWS, OffscreenText, PinsEvent, Source,
-    collect_virtual_row_selection, offscreen_piece,
+    EndRef, MAX_VIRTUAL_COPY_BYTES, MAX_VIRTUAL_COPY_ROWS, OffscreenText, OrderStep, PinsEvent,
+    Source, TreeOrder, collect_virtual_row_selection_with_state, offscreen_piece,
 };
 use crate::el::SelectionCopy;
+use crate::el::virtual_list::VirtualList;
 use crate::runtime::selectable::{CopyJoin, SelectedText, TextSelection};
 use crate::runtime::types::TreeState;
 use crate::runtime::{RuntimeCore, ViewDriver};
@@ -23,6 +24,63 @@ impl TreeState {
             .find(|&p| self.nodes[p].handlers.selection_copy.is_some() && self.is_descendant(n1, p))?;
         Some((p, self.nodes[p].handlers.selection_copy.clone()?))
     }
+}
+
+struct CollectCtx<'a> {
+    app: &'a dyn ViewDriver,
+    base: Option<usize>,
+    base_path: Option<&'a str>,
+    g: usize,
+    g_path: &'a str,
+    first_end: EndRef,
+    first_byte: usize,
+    last_end: EndRef,
+    last_byte: usize,
+    first_ord: TreeOrder,
+    last_ord: TreeOrder,
+    texts: Vec<SelectedText>,
+    out: CopyJoin,
+    unbuilt_rows: usize,
+    prev_mounted: Option<usize>,
+    hit_cap: bool,
+    built_texts: Vec<OffscreenText>,
+    ignored: Vec<(String, SelectionCopy)>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn append_offscreen_piece(
+    anc: &[OrderStep],
+    list_node: usize,
+    r: usize,
+    t: &OffscreenText,
+    first_in_row: &mut bool,
+    g_path: &str,
+    base_path: Option<&str>,
+    first_ord: &TreeOrder,
+    first_byte: usize,
+    last_ord: &TreeOrder,
+    last_byte: usize,
+    out: &mut CopyJoin,
+    texts: &mut Vec<SelectedText>,
+) -> bool {
+    if t.group_path.as_deref() != Some(g_path) {
+        return false;
+    }
+    let ord = TreeOrder::with_row_leaf(anc, list_node, r, t.order_in_row);
+    if &ord < first_ord || &ord > last_ord {
+        return false;
+    }
+    let len = t.spec.content_str().len();
+    let a = if &ord == first_ord { first_byte.min(len) } else { 0 };
+    let b = if &ord == last_ord { last_byte.min(len) } else { len };
+    if a >= b {
+        return false;
+    }
+    let piece = offscreen_piece(t, a..b, base_path);
+    let capped = out.push(&t.spec, a..b, piece.text(), !*first_in_row && t.tab_before, MAX_VIRTUAL_COPY_BYTES);
+    texts.push(piece);
+    *first_in_row = false;
+    capped
 }
 
 impl RuntimeCore {
@@ -51,7 +109,7 @@ impl RuntimeCore {
     }
 
     /// Builds an unmounted row `r` of `list_path` on demand (view only, no layout/mount/GPU) and
-    /// collects its selectable texts.
+    /// collects its selectable texts, expanding nested `RowSource` rows up to `MAX_VIRTUAL_COPY_ROWS`.
     pub(in crate::runtime::selection) fn build_unmounted_row(
         &self,
         app: &dyn ViewDriver,
@@ -60,8 +118,22 @@ impl RuntimeCore {
         texts: &mut Vec<OffscreenText>,
         providers: &mut Vec<(String, SelectionCopy)>,
     ) {
-        let Some(v) = self.commit.virtuals.get(list_path) else { return };
-        let Some(key) = v.keys.get(r) else { return };
+        let _ = self.build_unmounted_row_budgeted(app, list_path, r, MAX_VIRTUAL_COPY_ROWS, texts, providers);
+    }
+
+    /// Like [`Self::build_unmounted_row`], bounding nested `RowSource` expansion to
+    /// `max_nested_rows` and returning `(nested_rows_built, truncated)`.
+    pub(super) fn build_unmounted_row_budgeted(
+        &self,
+        app: &dyn ViewDriver,
+        list_path: &str,
+        r: usize,
+        max_nested_rows: usize,
+        texts: &mut Vec<OffscreenText>,
+        providers: &mut Vec<(String, SelectionCopy)>,
+    ) -> (usize, bool) {
+        let Some(v) = self.commit.virtuals.get(list_path) else { return (0, false) };
+        let Some(key) = v.keys.get(r) else { return (0, false) };
         let (group_path, inert, off, freeze, in_secure) = (
             v.selection.scope.group_path.as_deref(),
             v.selection.scope.inert,
@@ -69,33 +141,41 @@ impl RuntimeCore {
             v.selection.scope.freeze_while_selected,
             v.selection.scope.in_secure,
         );
+        let state = app.states_ref();
         let before = texts.len();
         match v.selection.pins.source() {
             Some(Source::Rebuild(rows)) => {
-                let state = app.states_ref();
                 let mut row = rows.build_row_unrecorded(state, r).key(key.as_str());
                 if !crate::input::key_diagnostics::clean(&row) {
                     let _ = crate::input::key_diagnostics::repair_at(&mut row, &[list_path, "/", key.as_str()].concat());
                 }
-                collect_virtual_row_selection(&row, list_path, key, r, group_path, inert, off, texts, providers);
+                let res = collect_virtual_row_selection_with_state(
+                    &row, list_path, key, r, group_path, inert, off, state, max_nested_rows, texts, providers,
+                );
                 crate::runtime::selectable::freeze::apply_frozen_offscreen(&row, list_path, key, freeze, in_secure, &self.edit.selectable.frozen_texts, &mut texts[before..]);
+                res
             }
             Some(Source::Stored) => {
                 if let Some(row) = v.selection.stored.get(&r) {
-                    collect_virtual_row_selection(row, list_path, key, r, group_path, inert, off, texts, providers);
+                    let res = collect_virtual_row_selection_with_state(
+                        row, list_path, key, r, group_path, inert, off, state, max_nested_rows, texts, providers,
+                    );
                     crate::runtime::selectable::freeze::apply_frozen_offscreen(row, list_path, key, freeze, in_secure, &self.edit.selectable.frozen_texts, &mut texts[before..]);
+                    res
+                } else {
+                    (0, false)
                 }
             }
             // Before the list's first commit there is nothing to build a row from, as dev's
             // default `Source::Stored` with an empty map had.
-            None => {}
+            None => (0, false),
         }
     }
 
     /// Pins row `r` of `list_path` and ensures its offscreen texts are kept.
     pub(crate) fn pin_offscreen_row(&mut self, app: &dyn ViewDriver, list_path: &str, r: usize) {
         let Some(v) = self.commit.virtuals.get(list_path) else { return };
-        if v.range.contains(&r) || r >= v.keys.len() {
+        if v.is_mounted(r) || r >= v.keys.len() {
             return;
         }
         let row_key = v.keys[r].as_str().to_owned();
@@ -114,7 +194,8 @@ impl RuntimeCore {
     }
 
     /// Collects the full [`TextSelection`] when the selection touches offscreen or unbuilt rows,
-    /// bounded by [`MAX_VIRTUAL_COPY_ROWS`] and [`MAX_VIRTUAL_COPY_BYTES`].
+    /// walking every live sibling and nested virtual list under the selection group in pre-order
+    /// and bounded by [`MAX_VIRTUAL_COPY_ROWS`] and [`MAX_VIRTUAL_COPY_BYTES`].
     pub(crate) fn collect_virtual_selection(&self, app: &dyn ViewDriver, base: Option<usize>) -> Option<TextSelection> {
         let h = self.selection_holder_end()?;
         let f = self.focus_holder_end(h)?;
@@ -179,136 +260,156 @@ impl RuntimeCore {
             }
         }
 
-        // General group selection spanning a virtual list.
-        let list_path = self.virtual_end_of(first_end, 0)
-            .or_else(|| self.virtual_end_of(last_end, 0))
-            .map(|e| e.list_path)
-            .or_else(|| {
-                let g = self.live(g_path)?;
-                (g..self.tree.nodes.len())
-                    .take_while(|&j| self.tree.is_descendant(j, g))
-                    .find_map(|j| self.commit.virtuals.contains_key(self.tree.nodes[j].path.as_str()).then(|| self.tree.nodes[j].path.to_string()))
-            })?;
-        let list_node = self.live(&list_path)?;
-        let v = self.commit.virtuals.get(&list_path)?;
-        let g = self.live(g_path)?;
-
-        let (mut texts, mut out) = (Vec::new(), CopyJoin::default());
-        let (mut unbuilt_rows, mut prev_mounted, mut hit_cap) = (0usize, None, false);
-
-        let append_mounted = |j: usize, out: &mut CopyJoin, texts: &mut Vec<SelectedText>, prev_mounted: &mut Option<usize>| -> bool {
-            let end_ref = EndRef::Mounted(j);
-            let ord = self.tree_order(end_ref);
-            if ord < first_ord || ord > last_ord { return false; }
-            let len = self.content_of(j).len();
-            let a = if end_ref == first_end { first_byte.min(len) } else { 0 };
-            let b = if end_ref == last_end { last_byte.min(len) } else { len };
-            if a >= b { return false; }
-            let piece = self.selected_piece(j, a..b, base);
-            let Some(spec) = self.tree.nodes[j].text() else { return false };
-            let beside = prev_mounted.is_some_and(|p| self.beside(p, j));
-            let capped = out.push(spec, a..b, piece.text(), beside, MAX_VIRTUAL_COPY_BYTES);
-            texts.push(piece);
-            *prev_mounted = Some(j);
-            capped
+        // General group selection walking every sibling and nested virtual list under `g` in pre-order.
+        let g = self.selection_live(g_path)?;
+        let g_end = self.tree.subtree_end(g);
+        let mut ctx = CollectCtx {
+            app,
+            base,
+            base_path,
+            g,
+            g_path,
+            first_end,
+            first_byte,
+            last_end,
+            last_byte,
+            first_ord,
+            last_ord,
+            texts: Vec::new(),
+            out: CopyJoin::default(),
+            unbuilt_rows: 0,
+            prev_mounted: None,
+            hit_cap: false,
+            built_texts: Vec::new(),
+            ignored: Vec::new(),
         };
+        self.walk_mounted_range_collect(g, g_end, &mut ctx);
 
-        // 1. Mounted group members before `list_node`.
-        for j in (g + 1..list_node).filter(|&j| self.tree.is_descendant(j, g) && self.member(j, g)) {
-            if append_mounted(j, &mut out, &mut texts, &mut prev_mounted) {
-                hit_cap = true;
+        let text = ctx.out.finish();
+        (!text.is_empty()).then_some(TextSelection {
+            texts: ctx.texts,
+            text,
+            backward: self.selection_backward(),
+            truncated: ctx.hit_cap,
+        })
+    }
+
+    fn append_mounted_collect(&self, j: usize, ctx: &mut CollectCtx<'_>) -> bool {
+        let end_ref = EndRef::Mounted(j);
+        let ord = self.tree_order(end_ref);
+        if ord < ctx.first_ord || ord > ctx.last_ord {
+            return false;
+        }
+        let len = self.content_of(j).len();
+        let a = if end_ref == ctx.first_end { ctx.first_byte.min(len) } else { 0 };
+        let b = if end_ref == ctx.last_end { ctx.last_byte.min(len) } else { len };
+        if a >= b {
+            return false;
+        }
+        let piece = self.selected_piece(j, a..b, ctx.base);
+        let Some(spec) = self.tree.nodes[j].text() else { return false };
+        let beside = ctx.prev_mounted.is_some_and(|p| self.beside(p, j));
+        let capped = ctx.out.push(spec, a..b, piece.text(), beside, MAX_VIRTUAL_COPY_BYTES);
+        ctx.texts.push(piece);
+        ctx.prev_mounted = Some(j);
+        capped
+    }
+
+    fn walk_mounted_range_collect(&self, start: usize, end: usize, ctx: &mut CollectCtx<'_>) {
+        let mut j = start;
+        while j <= end && !ctx.hit_cap {
+            let path = self.tree.nodes[j].path.as_str();
+            if let Some(v) = self.commit.virtuals.get(path)
+                && !self.subtree_exiting(j)
+                && self.selection_allowed(j)
+                && !v.selection.scope.inert
+            {
+                let list_end = self.tree.subtree_end(j);
+                if !v.keys.is_empty()
+                    && let Some((row_start, row_end)) =
+                        self.list_row_span_in_range(j, v, &ctx.first_ord, &ctx.last_ord)
+                {
+                    self.walk_virtual_list_collect(j, list_end, path, v, row_start, row_end, ctx);
+                }
+                j = list_end + 1;
+                continue;
+            }
+            if self.member(j, ctx.g) && self.append_mounted_collect(j, ctx) {
+                ctx.hit_cap = true;
                 break;
             }
+            j += 1;
         }
+    }
 
-        // 2. Rows of the virtual list in `[row_start..=row_end]`.
-        if !hit_cap && !v.keys.is_empty() {
-            let row_start = self.virtual_end_of(first_end, 0)
-                .filter(|e| e.list_path == list_path)
-                .map_or(0, |e| e.row_index);
-            let row_end = self.virtual_end_of(last_end, 0)
-                .filter(|e| e.list_path == list_path)
-                .map_or(v.keys.len() - 1, |e| e.row_index.min(v.keys.len() - 1));
-
-            let list_end = self.tree.subtree_end(list_node);
-
-            let mut built_texts = Vec::new();
-            let mut ignored = Vec::new();
-            let append_offscreen = |t: &OffscreenText,
-                                    r: usize,
-                                    first_in_row: &mut bool,
-                                    out: &mut CopyJoin,
-                                    texts: &mut Vec<SelectedText>|
-             -> bool {
-                if t.group_path.as_deref() != Some(g_path) { return false; }
-                let ord = (list_node * 2 + 1, r, t.order_in_row);
-                if ord < first_ord || ord > last_ord { return false; }
-                let len = t.spec.content_str().len();
-                let a = if ord == first_ord { first_byte.min(len) } else { 0 };
-                let b = if ord == last_ord { last_byte.min(len) } else { len };
-                if a >= b { return false; }
-                let piece = offscreen_piece(t, a..b, base_path);
-                let capped = out.push(&t.spec, a..b, piece.text(), !*first_in_row && t.tab_before, MAX_VIRTUAL_COPY_BYTES);
-                texts.push(piece);
-                *first_in_row = false;
-                capped
-            };
-
-            for r in row_start..=row_end {
-                if v.is_mounted(r) {
-                    let row_path = crate::runtime::flatten::node_path(&list_path, Some(&v.keys[r]), 0);
-                    let Some(row_node) = self.tree.direct_child_by_path(list_node, list_end + 1, &row_path)
-                    else { continue };
-                    for j in (row_node..=list_end).take_while(|&j| self.tree.is_descendant(j, row_node)).filter(|&j| self.member(j, g)) {
-                        if append_mounted(j, &mut out, &mut texts, &mut prev_mounted) {
-                            hit_cap = true;
-                            break;
-                        }
-                    }
-                    if hit_cap { break; }
-                } else {
-                    prev_mounted = None;
-                    let row_key = &v.keys[r];
-                    let mut first_in_row = true;
-                    if v.selection.pins.has_text_row(row_key) {
-                        for t in v.selection.pins.texts().iter().filter(|t| &t.row_key == row_key) {
-                            if append_offscreen(t, r, &mut first_in_row, &mut out, &mut texts) {
-                                hit_cap = true;
-                                break;
-                            }
-                        }
-                    } else {
-                        if unbuilt_rows >= MAX_VIRTUAL_COPY_ROWS || out.text().len() >= MAX_VIRTUAL_COPY_BYTES {
-                            hit_cap = true;
-                            break;
-                        }
-                        unbuilt_rows += 1;
-                        built_texts.clear();
-                        ignored.clear();
-                        self.build_unmounted_row(app, &list_path, r, &mut built_texts, &mut ignored);
-                        for t in &built_texts {
-                            if append_offscreen(t, r, &mut first_in_row, &mut out, &mut texts) {
-                                hit_cap = true;
-                                break;
-                            }
-                        }
-                    }
-                    if hit_cap { break; }
-                }
+    #[allow(clippy::too_many_arguments)]
+    fn walk_virtual_list_collect(
+        &self,
+        list_node: usize,
+        list_end: usize,
+        list_path: &str,
+        v: &VirtualList,
+        row_start: usize,
+        row_end: usize,
+        ctx: &mut CollectCtx<'_>,
+    ) {
+        let anc = self.list_ancestor_steps(list_node);
+        for r in row_start..=row_end {
+            if ctx.hit_cap {
+                break;
             }
-
-            // 3. Mounted group members after the virtual list's subtree.
-            if !hit_cap {
-                for j in (list_end + 1..self.tree.nodes.len()).take_while(|&j| self.tree.is_descendant(j, g)).filter(|&j| self.member(j, g)) {
-                    if append_mounted(j, &mut out, &mut texts, &mut prev_mounted) {
-                        hit_cap = true;
+            if v.is_mounted(r) {
+                let row_path = crate::runtime::flatten::node_path(list_path, Some(&v.keys[r]), 0);
+                let Some(row_node) = self.tree.direct_child_by_path(list_node, list_end + 1, &row_path) else {
+                    continue;
+                };
+                let row_end_node = self.tree.subtree_end(row_node);
+                self.walk_mounted_range_collect(row_node, row_end_node, ctx);
+            } else {
+                ctx.prev_mounted = None;
+                let row_key = &v.keys[r];
+                let mut first_in_row = true;
+                if v.selection.pins.has_text_row(row_key) {
+                    for t in v.selection.pins.texts().iter().filter(|t| &t.row_key == row_key) {
+                        if append_offscreen_piece(
+                            &anc, list_node, r, t, &mut first_in_row,
+                            ctx.g_path, ctx.base_path,
+                            &ctx.first_ord, ctx.first_byte, &ctx.last_ord, ctx.last_byte,
+                            &mut ctx.out, &mut ctx.texts,
+                        ) {
+                            ctx.hit_cap = true;
+                            break;
+                        }
+                    }
+                } else {
+                    if ctx.unbuilt_rows >= MAX_VIRTUAL_COPY_ROWS || ctx.out.text().len() >= MAX_VIRTUAL_COPY_BYTES {
+                        ctx.hit_cap = true;
                         break;
                     }
+                    ctx.unbuilt_rows += 1;
+                    ctx.built_texts.clear();
+                    ctx.ignored.clear();
+                    let remaining = MAX_VIRTUAL_COPY_ROWS.saturating_sub(ctx.unbuilt_rows);
+                    let (nested_built, nested_truncated) = self.build_unmounted_row_budgeted(
+                        ctx.app, list_path, r, remaining, &mut ctx.built_texts, &mut ctx.ignored,
+                    );
+                    ctx.unbuilt_rows = ctx.unbuilt_rows.saturating_add(nested_built);
+                    for t in &ctx.built_texts {
+                        if append_offscreen_piece(
+                            &anc, list_node, r, t, &mut first_in_row,
+                            ctx.g_path, ctx.base_path,
+                            &ctx.first_ord, ctx.first_byte, &ctx.last_ord, ctx.last_byte,
+                            &mut ctx.out, &mut ctx.texts,
+                        ) {
+                            ctx.hit_cap = true;
+                            break;
+                        }
+                    }
+                    if nested_truncated {
+                        ctx.hit_cap = true;
+                    }
                 }
             }
         }
-
-        let text = out.finish();
-        (!text.is_empty()).then_some(TextSelection { texts, text, backward: self.selection_backward(), truncated: hit_cap })
     }
 }

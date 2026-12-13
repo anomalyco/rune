@@ -35,11 +35,19 @@ impl RuntimeCore {
             .max(leaf.x1)
             .max(leaf.rest_origin[0] + flow.full_width().max(1.0) * tk);
 
-        let mut note = |rect_px: [f32; 4]| {
+        // Clipped lines/paragraphs outside `cull_rect_px` (`clear_keep == false`) are tracked in
+        // `RetainedKeepState` so in-view sibling/parent nodes remain shift-reusable while the
+        // straddling text leaf repaints whenever `cull_rect_px` or scroll pose moves. Non-clip
+        // omissions (landing flights, unshaped waiting paragraphs) still clear `PaintRec::keep`.
+        let mut note = |rect_px: [f32; 4], clear_keep: bool| {
             let c = intersect(rect_px, clip);
             if c[2] > c[0] && c[3] > c[1] {
                 cap.note_unpainted_px(c);
-                keep.retained.mark_node_unpainted();
+                if clear_keep {
+                    keep.retained.mark_node_unpainted();
+                } else {
+                    keep.retained.record_partial_text(leaf.i, c);
+                }
             }
         };
 
@@ -51,7 +59,7 @@ impl RuntimeCore {
         if lands && !spec.display_str(n.input.as_deref()).is_empty() {
             let y0 = leaf.r[1].min(leaf.y0);
             let y1 = leaf.r[3].max(leaf.y1).max(y0 + 1.0);
-            note([box_x0, y0, box_x1, y1]);
+            note([box_x0, y0, box_x1, y1], true);
             return;
         }
         if (n.run_layout.is_some() && spec.cold.advance_in.is_some()) || spec.has_text_path() {
@@ -82,7 +90,7 @@ impl RuntimeCore {
                     band_pad,
                     ink_pad_px,
                     [box_x0, box_x1],
-                    &mut note,
+                    &mut |r| note(r, false),
                 );
             }
             crate::text::TextLayout::Columns(cl) => {
@@ -101,7 +109,7 @@ impl RuntimeCore {
                             band_pad,
                             ink_pad_px,
                             [cx0, cx1],
-                            &mut note,
+                            &mut |r| note(r, false),
                         );
                     } else if (col.lines.start..col.lines.end)
                         .any(|li| line_has_ink(&cl.layout, li))
@@ -109,7 +117,7 @@ impl RuntimeCore {
                         let cy0 = leaf.rest_origin[1] - ink_pad_px;
                         let cy1 =
                             (leaf.rest_origin[1] + col.height * tk + ink_pad_px).max(cy0 + 1.0);
-                        note([cx0, cy0, cx1, cy1]);
+                        note([cx0, cy0, cx1, cy1], false);
                     }
                 }
             }
@@ -127,7 +135,7 @@ impl RuntimeCore {
                     let y0 = leaf.rest_origin[1] + first_y * tk - ink_pad_px;
                     let y1 = (leaf.rest_origin[1] + (last_q.y + last_q.height) * tk + ink_pad_px)
                         .max(y0 + 1.0);
-                    note([box_x0, y0, box_x1, y1]);
+                    note([box_x0, y0, box_x1, y1], !last_q.is_shaped());
                 }
                 if let Some(first_q) = p.paragraphs[to..]
                     .iter()
@@ -137,7 +145,7 @@ impl RuntimeCore {
                     let y0 = leaf.rest_origin[1] + first_q.y * tk - ink_pad_px;
                     let y1 = (leaf.rest_origin[1] + (last_q.y + last_q.height) * tk + ink_pad_px)
                         .max(y0 + 1.0);
-                    note([box_x0, y0, box_x1, y1]);
+                    note([box_x0, y0, box_x1, y1], !first_q.is_shaped());
                 }
                 for q in &p.paragraphs[from..to.max(from)] {
                     if !q.is_shaped() {
@@ -145,7 +153,7 @@ impl RuntimeCore {
                         let y1 =
                             (leaf.rest_origin[1] + (q.y + q.height.max(1.0)) * tk + ink_pad_px)
                                 .max(y0 + 1.0);
-                        note([box_x0, y0, box_x1, y1]);
+                        note([box_x0, y0, box_x1, y1], true);
                     } else {
                         note_omitted_layout_lines(
                             &q.layout,
@@ -156,7 +164,7 @@ impl RuntimeCore {
                             band_pad,
                             ink_pad_px,
                             [box_x0, box_x1],
-                            &mut note,
+                            &mut |r| note(r, false),
                         );
                     }
                 }
@@ -168,12 +176,12 @@ impl RuntimeCore {
                     if top > 0.0 {
                         let y0 = leaf.origin[1] - ink_pad_px;
                         let y1 = (leaf.origin[1] + top * tk + ink_pad_px).max(y0 + 1.0);
-                        note([box_x0, y0, box_x1, y1]);
+                        note([box_x0, y0, box_x1, y1], false);
                     }
                     if bottom < c.height {
                         let y0 = leaf.origin[1] + bottom * tk - ink_pad_px;
                         let y1 = (leaf.origin[1] + c.height * tk + ink_pad_px).max(y0 + 1.0);
-                        note([box_x0, y0, box_x1, y1]);
+                        note([box_x0, y0, box_x1, y1], false);
                     }
                 }
             }

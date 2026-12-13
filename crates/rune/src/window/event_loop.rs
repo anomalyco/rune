@@ -78,7 +78,8 @@ impl LaunchConfig {
 #[cfg_attr(any(target_os = "android", target_os = "ios"), allow(dead_code))]
 pub fn run<S: 'static>(app: App<S>, args: Args) -> Result<(), String> {
     let config = LaunchConfig::for_app(&app);
-    run_configured(Box::new(move |_| vec![WindowSpec::from_app("main", app).into()]), args, config)
+    let key = app.primary_window_key().to_owned();
+    run_configured(Box::new(move |_| vec![WindowSpec::from_app(key, app).into()]), args, config)
 }
 
 pub(crate) fn run_windows(factory: Factory, args: Args, options: crate::RunOptions, cpu_first: crate::CpuFirst) -> Result<(), String> {
@@ -165,9 +166,12 @@ fn run_configured(factory: Factory, args: Args, config: LaunchConfig) -> Result<
             return Err(crate::tooling::WITHOUT_TOOLING.to_owned());
         }
     }
+    // Enter lazy update-handoff (`'M'` + Linux `'G'` gate) before waiting on `RUNE_RELAUNCH_AFTER`.
+    rune_core::handoff::enter_if_not_yet();
     // A relaunch goes on once the app it restarts has exited.
     crate::render::reopen_prewarm();
     crate::relaunch::wait_for_previous();
+    crate::handoff::drain_prev_pid_asn();
     super::displays::reset();
     super::display_queue::reset_closed();
     crate::tooling::perf_warn::launch::run_starts();

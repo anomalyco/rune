@@ -251,6 +251,21 @@ impl Windows {
                 .chain(this.quit_cleanup.deadline())
                 .chain(inspect_deadline)
                 .min();
+            if !event_loop.exiting()
+                && !crate::quit::quitting()
+                && this.startup_error.is_none()
+                && this.factory.is_none()
+                && !crate::platform::ready_signal::is_ready()
+                && !this
+                    .hosts
+                    .iter()
+                    .flatten()
+                    .any(|host| host.has_shown() || host.reopen_candidate().visible)
+            {
+                crate::platform::ready_signal::note_ready(
+                    crate::platform::ready_signal::ReadySource::WindowlessTurn,
+                );
+            }
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             if !event_loop.exiting() { sync_device_events(&this.hosts, event_loop); }
             event_loop.set_control_flow(if animating { ControlFlow::Poll }

@@ -14,6 +14,19 @@ impl RuntimeCore {
         self.shell_request.take()
     }
 
+    /// Takes and clears a pending consent-gated quit, relaunch, or cancel request.
+    #[inline]
+    pub(crate) fn take_quit_consent(&mut self) -> Option<crate::quit::QuitConsentTx> {
+        self.quit_consent.take()
+    }
+
+    /// Whether a consent-gated quit, relaunch, or cancel request is pending.
+    #[inline]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn has_quit_consent(&self) -> bool {
+        self.quit_consent.is_some()
+    }
+
     /// Starts an [`Runtime::update`] transaction with the clock reading now and begins its
     /// stall timer right before the app callback runs.
     pub(crate) fn begin_update(&self, app: &dyn ViewDriver) -> (Tx, crate::tooling::perf_warn::Stall) {
@@ -218,6 +231,12 @@ impl RuntimeCore {
         }
         self.latch_drop_finishes(tx);
         self.shell_request = self.shell_request.max(tx.take_cold(|cold| &mut cold.shell));
+        if let Some(next) = tx.take_cold(|cold| &mut cold.quit_consent) {
+            self.quit_consent = Some(match self.quit_consent {
+                Some(prev) => prev.merge(next),
+                None => next,
+            });
+        }
         self.host.user_close_request |= tx.take_cold(|cold| &mut cold.user_close_request);
         self.host.urgent_frame |= tx.take_cold(|cold| &mut cold.urgent_frame);
         if let Some(max) = tx.take_cold(|cold| &mut cold.hold_frame) {
@@ -244,6 +263,8 @@ impl RuntimeCore {
         if !history_urls.is_empty() { self.apply_history_urls(history_urls); }
         let open_paths = tx.take_cold(|cold| &mut cold.open_paths);
         if !open_paths.is_empty() { self.open_paths(open_paths); }
+        let look_ups = tx.take_cold(|cold| &mut cold.look_ups);
+        if !look_ups.is_empty() { self.queue_look_ups(look_ups); }
         let url_schemes = tx.take_cold(|cold| &mut cold.url_schemes);
         if !url_schemes.is_empty() { self.host.claim_url_schemes(url_schemes); }
         if tx.take_cold(|cold| &mut cold.register_remote_notifications) {
@@ -503,7 +524,7 @@ impl RuntimeCore {
     pub(in crate::runtime) fn transaction(&self, app: &dyn ViewDriver) -> Tx {
         let (selection, virtual_selection) = self.selection_state_snapshot(app);
         let mut tx = Tx { mods: self.kbd.held_mods, key_modifier_state: self.kbd.key_modifier_state, key_platform: Some(self.kbd.key_platform), selection,
-            input_time: crate::input::time::current(), clock: self.polled_at(), wall_time_ns: Some(self.frame.wall_now_ns(self.polled_at())), t: self.t, scale: self.env.scale, focus_visible: self.kbd.focus.keyboard(), keyboard_focus_only: self.commit.defaults.keyboard_focus_only, keyboard_cues_latched: self.kbd.access_keys.cues_latched(),
+            input_time: crate::input::time::current(), clock: self.polled_at(), wall_time_ns: Some(self.frame.wall_now_ns(self.polled_at())), t: self.t, scale: self.env.scale, double_click_interval: self.double_click_interval, focus_visible: self.kbd.focus.keyboard(), keyboard_focus_only: self.commit.defaults.keyboard_focus_only, keyboard_cues_latched: self.kbd.access_keys.cues_latched(),
             hover: self.hover_snapshot(),
             assistive: self.host.a11y.is_some() || cfg!(target_arch = "wasm32"), window_hidden: !self.live_visible(), window_key: self.host.window_key.clone(), window_maximized: self.host.maximized, pointer_mode: self.pointer_mode(), raw_pointer: self.share_raw_pointer(), ..Tx::default() };
         self.refresh_tx_focus(&mut tx);

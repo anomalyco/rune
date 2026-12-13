@@ -1,6 +1,16 @@
 #!/usr/bin/env bash
-# Build (and optionally install + launch) an Android debug APK for a Rune example without Gradle.
-# Usage: scripts/android-run.sh [--build-only] [--release] [--abi arm64-v8a|x86_64] [example-dir]
+# Build (and optionally install + launch) an Android APK for a Rune example without Gradle.
+# Usage: scripts/android-run.sh [options] [example-dir]
+#   --build-only                 Build and sign the APK without installing or launching
+#   --release                    Build native libraries with Cargo release profile
+#   --abi arm64-v8a|x86_64       Target Android ABI (default: x86_64)
+#   --compress-native-libs       Deflate lib/<abi>/*.so and classes*.dex (-9) and set
+#                                android:extractNativeLibs="true" if omitted (opt-in)
+#   --minify                     Shrink/optimize DEX with R8 (falls back to d8 if unavailable)
+#   --proguard-rules <file>      Extra R8/ProGuard keep rules file (repeatable)
+#   --compact                    Shorthand enabling --compress-native-libs and --minify
+#   --keep-debug-symbols         Keep DWARF debug symbols in the packaged .so instead of
+#                                stripping the staged copy with llvm-strip --strip-debug
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -8,16 +18,48 @@ BUILD_ONLY=0
 PROFILE="debug"
 CARGO_PROFILE_ARGS=()
 ABI="x86_64"
+COMPRESS_NATIVE_LIBS=0
+MINIFY=0
+KEEP_DEBUG_SYMBOLS=0
+USER_PROGUARD_RULES=()
 EXAMPLE_DIR="examples/android-hello"
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --build-only) BUILD_ONLY=1 ;;
     --release) PROFILE="release"; CARGO_PROFILE_ARGS=(--release) ;;
-    --abi) shift; ABI="$1" ;;
+    --abi)
+      if [ "$#" -lt 2 ]; then
+        echo "missing value for --abi" >&2
+        exit 2
+      fi
+      shift
+      ABI="$1"
+      ;;
+    --abi=*) ABI="${1#--abi=}" ;;
+    --compress-native-libs) COMPRESS_NATIVE_LIBS=1 ;;
+    --minify) MINIFY=1 ;;
+    --compact)
+      COMPRESS_NATIVE_LIBS=1
+      MINIFY=1
+      ;;
+    --keep-debug-symbols) KEEP_DEBUG_SYMBOLS=1 ;;
+    --proguard-rules)
+      if [ "$#" -lt 2 ]; then
+        echo "missing value for --proguard-rules" >&2
+        exit 2
+      fi
+      shift
+      USER_PROGUARD_RULES+=("$1")
+      ;;
+    --proguard-rules=*) USER_PROGUARD_RULES+=("${1#--proguard-rules=}") ;;
     --help|-h)
-      sed -n '2,4p' "$0"
+      sed -n '2,13p' "$0"
       exit 0
+      ;;
+    -*)
+      echo "unknown option: $1" >&2
+      exit 2
       ;;
     *) EXAMPLE_DIR="$1" ;;
   esac
@@ -29,6 +71,84 @@ case "$ABI" in
   x86_64) TARGET="x86_64-linux-android" ;;
   *) echo "unsupported ABI: $ABI (expected arm64-v8a or x86_64)" >&2; exit 2 ;;
 esac
+
+for rule in ${USER_PROGUARD_RULES[@]+"${USER_PROGUARD_RULES[@]}"}; do
+  if [ ! -f "$rule" ]; then
+    echo "ProGuard/R8 rules file not found: $rule" >&2
+    exit 1
+  fi
+done
+
+SRC_MANIFEST="$ROOT/$EXAMPLE_DIR/AndroidManifest.xml"
+if [ ! -f "$SRC_MANIFEST" ]; then
+  echo "AndroidManifest.xml not found: $SRC_MANIFEST" >&2
+  exit 1
+fi
+
+prepare_manifest_for_compressed_libs() {
+  python3 - "$1" "${2:-}" <<'PY'
+import sys
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+ANDROID_NS = "http://schemas.android.com/apk/res/android"
+ATTR = f"{{{ANDROID_NS}}}extractNativeLibs"
+
+src = Path(sys.argv[1])
+dst = Path(sys.argv[2]) if len(sys.argv) > 2 and sys.argv[2] else None
+
+prefixes = {}
+try:
+    for _, (prefix, uri) in ET.iterparse(src, events=("start-ns",)):
+        if prefix and uri not in prefixes:
+            prefixes[uri] = prefix
+            ET.register_namespace(prefix, uri)
+    tree = ET.parse(src)
+except ET.ParseError as err:
+    sys.stderr.write(f"error: failed to parse {src}: {err}\n")
+    sys.exit(1)
+
+if ANDROID_NS not in prefixes:
+    fallback_prefix = "rune_android" if "android" in prefixes.values() else "android"
+    ET.register_namespace(fallback_prefix, ANDROID_NS)
+
+root = tree.getroot()
+app = root.find("application")
+if app is None:
+    sys.stderr.write(
+        f"error: {src} is missing an <application> element required for --compress-native-libs\n"
+    )
+    sys.exit(1)
+
+val = app.attrib.get(ATTR)
+if val is not None:
+    norm = val.strip().lower()
+    if norm == "true":
+        sys.exit(0)
+    if norm == "false":
+        sys.stderr.write(
+            f'error: {src} explicitly sets android:extractNativeLibs="false", which conflicts with '
+            '--compress-native-libs / --compact; remove android:extractNativeLibs="false", '
+            'set it to "true", or omit --compress-native-libs\n'
+        )
+        sys.exit(1)
+    sys.stderr.write(
+        f'error: {src} explicitly sets android:extractNativeLibs="{val.strip()}", which cannot be '
+        'combined with --compress-native-libs / --compact; set it to "true" or omit it\n'
+    )
+    sys.exit(1)
+
+if dst is not None:
+    app.set(ATTR, "true")
+    tree.write(dst, encoding="utf-8", xml_declaration=True)
+    print(str(dst))
+PY
+}
+
+if [ "$COMPRESS_NATIVE_LIBS" -eq 1 ]; then
+  # Fail fast before compiling Rust if AndroidManifest.xml explicitly disables extraction.
+  prepare_manifest_for_compressed_libs "$SRC_MANIFEST" ""
+fi
 
 SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
 if [ -z "$SDK" ] || [ ! -d "$SDK" ]; then
@@ -78,7 +198,7 @@ PKG="$(awk -F'"' '/^name[[:space:]]*=/{print $2; exit}' "$ROOT/$EXAMPLE_DIR/Carg
 LIB_STEM="${PKG//-/_}"
 
 echo "Building $PKG ($TARGET, $PROFILE)..."
-cargo build --manifest-path "$ROOT/Cargo.toml" --target "$TARGET" -p "$PKG" "${CARGO_PROFILE_ARGS[@]}"
+cargo build --manifest-path "$ROOT/Cargo.toml" --target "$TARGET" -p "$PKG" ${CARGO_PROFILE_ARGS[@]+"${CARGO_PROFILE_ARGS[@]}"}
 
 SO_PATH="$ROOT/target/$TARGET/$PROFILE/lib${LIB_STEM}.so"
 if [ ! -f "$SO_PATH" ]; then
@@ -97,8 +217,29 @@ OUT="$ROOT/target/android/$PKG/$ABI"
 rm -rf "$OUT"
 mkdir -p "$OUT/classes" "$OUT/dex" "$OUT/apk/lib/$ABI"
 
+MANIFEST_PATH="$SRC_MANIFEST"
+if [ "$COMPRESS_NATIVE_LIBS" -eq 1 ]; then
+  STAGED_MANIFEST="$(prepare_manifest_for_compressed_libs "$SRC_MANIFEST" "$OUT/AndroidManifest.xml")"
+  if [ -n "$STAGED_MANIFEST" ]; then
+    MANIFEST_PATH="$STAGED_MANIFEST"
+  fi
+fi
+
+AAPT2_LINK_ARGS=(
+  link
+  -I "$ANDROID_JAR"
+  --manifest "$MANIFEST_PATH"
+)
+if [ "$MINIFY" -eq 1 ]; then
+  AAPT2_LINK_ARGS+=(--proguard "$OUT/aapt2-proguard-rules.pro")
+fi
+AAPT2_LINK_ARGS+=(-o "$OUT/unaligned.apk")
+
+echo "Linking Android manifest..."
+"$BUILD_TOOLS/aapt2" "${AAPT2_LINK_ARGS[@]}"
+
 echo "Compiling Kotlin host (dev.rune)..."
-kotlinc   -cp "$ANDROID_JAR"   -jvm-target 11   -d "$OUT/classes.jar"   "$ROOT"/crates/rune/android/src/main/java/dev/rune/*.kt
+kotlinc -cp "$ANDROID_JAR" -jvm-target 11 -d "$OUT/classes.jar" "$ROOT"/crates/rune/android/src/main/java/dev/rune/*.kt
 
 KOTLIN_STDLIB=""
 KOTLINC_BIN="$(command -v kotlinc)"
@@ -114,21 +255,98 @@ if [ -n "$KOTLIN_STDLIB" ]; then
   D8_INPUTS+=("$KOTLIN_STDLIB")
 fi
 
-"$BUILD_TOOLS/d8"   --lib "$ANDROID_JAR"   --min-api 26   --output "$OUT/dex"   "${D8_INPUTS[@]}"
+USED_R8=0
+if [ "$MINIFY" -eq 1 ]; then
+  JAVA_BIN=""
+  if [ -n "${JAVA_HOME:-}" ] && [ -x "$JAVA_HOME/bin/java" ]; then
+    JAVA_BIN="$JAVA_HOME/bin/java"
+  elif command -v java >/dev/null 2>&1; then
+    JAVA_BIN="$(command -v java)"
+  fi
+  D8_JAR="$BUILD_TOOLS/lib/d8.jar"
+  if [ -n "$JAVA_BIN" ] && [ -f "$D8_JAR" ] && "$JAVA_BIN" -cp "$D8_JAR" com.android.tools.r8.R8 --version >/dev/null 2>&1; then
+    R8_PG_ARGS=(
+      --pg-conf "$OUT/aapt2-proguard-rules.pro"
+      --pg-conf "$ROOT/crates/rune/android/proguard-rules.pro"
+    )
+    for rule in ${USER_PROGUARD_RULES[@]+"${USER_PROGUARD_RULES[@]}"}; do
+      R8_PG_ARGS+=(--pg-conf "$rule")
+    done
+    echo "Shrinking and dexing bytecode with R8..."
+    "$JAVA_BIN" -cp "$D8_JAR" com.android.tools.r8.R8 \
+      --release \
+      --lib "$ANDROID_JAR" \
+      --min-api 26 \
+      --output "$OUT/dex" \
+      "${R8_PG_ARGS[@]}" \
+      "${D8_INPUTS[@]}"
+    USED_R8=1
+  else
+    echo "warning: --minify requested, but R8 ($D8_JAR) or java is unavailable; falling back to d8" >&2
+  fi
+fi
+
+if [ "$USED_R8" -eq 0 ]; then
+  "$BUILD_TOOLS/d8" --lib "$ANDROID_JAR" --min-api 26 --output "$OUT/dex" "${D8_INPUTS[@]}"
+fi
 
 echo "Packaging APK..."
-"$BUILD_TOOLS/aapt2" link   -I "$ANDROID_JAR"   --manifest "$ROOT/$EXAMPLE_DIR/AndroidManifest.xml"   -o "$OUT/unaligned.apk"
+cp "$OUT"/dex/classes*.dex "$OUT/apk/"
+STAGED_SO="$OUT/apk/lib/$ABI/lib${LIB_STEM}.so"
+OVERSIZED_UNSTRIPPED_SO_BYTES=$((250 * 1024 * 1024))
+UNSTRIPPED_SO_BYTES="$(wc -c < "$SO_PATH" | tr -d '[:space:]')"
+if [ "$KEEP_DEBUG_SYMBOLS" -eq 1 ]; then
+  cp "$SO_PATH" "$STAGED_SO"
+else
+  WAS_STRIPPED=0
+  LLVM_STRIP="$NDK_BIN/llvm-strip"
+  if [ -x "$LLVM_STRIP" ]; then
+    if "$LLVM_STRIP" --strip-debug -o "$STAGED_SO" "$SO_PATH" && [ -f "$STAGED_SO" ]; then
+      WAS_STRIPPED=1
+    else
+      rm -f "$STAGED_SO"
+      echo "warning: llvm-strip --strip-debug failed for $SO_PATH; packaging unstripped $SO_PATH" >&2
+      cp "$SO_PATH" "$STAGED_SO"
+    fi
+  else
+    echo "warning: llvm-strip not found in $NDK_BIN; packaging unstripped $SO_PATH" >&2
+    cp "$SO_PATH" "$STAGED_SO"
+  fi
+  if [ "$UNSTRIPPED_SO_BYTES" -gt "$OVERSIZED_UNSTRIPPED_SO_BYTES" ]; then
+    UNSTRIPPED_MIB="$((UNSTRIPPED_SO_BYTES / (1024 * 1024)))"
+    if [ "$WAS_STRIPPED" -eq 1 ]; then
+      OVERSIZED_SUMMARY="before stripping (debug symbols were stripped from the packaged APK while the unstripped copy stays in target/ for lldb/ndk-stack). To cut target/ disk usage and link time while keeping app file:line host symbolication"
+    else
+      OVERSIZED_SUMMARY="and was packaged unstripped because llvm-strip was unavailable or failed. To shrink both target/ and the packaged APK while keeping app file:line host symbolication"
+    fi
+    cat >&2 <<EOF
+note: $SO_PATH is ${UNSTRIPPED_MIB} MiB ${OVERSIZED_SUMMARY}, add to Cargo.toml:
 
-cp "$OUT/dex/classes.dex" "$OUT/apk/classes.dex"
-cp "$SO_PATH" "$OUT/apk/lib/$ABI/lib${LIB_STEM}.so"
+[profile.dev]
+debug = "line-tables-only"
 
-# Store native libraries uncompressed (-0) so zipalign -P 16 aligns them on 16 KiB page
-# boundaries for Android 16 KiB page-size devices while keeping classes.dex compressed.
-(
-  cd "$OUT/apk"
-  zip -q "$OUT/unaligned.apk" classes.dex
-  zip -q -0 "$OUT/unaligned.apk" "lib/$ABI/lib${LIB_STEM}.so"
-)
+[profile.dev.package."*"]
+debug = false
+EOF
+  fi
+fi
+
+if [ "$COMPRESS_NATIVE_LIBS" -eq 1 ]; then
+  # Opt-in compressed release artifact path: deflate DEX and native libraries at maximum
+  # compression (requires android:extractNativeLibs="true", staged above if omitted).
+  (
+    cd "$OUT/apk"
+    zip -q -9 "$OUT/unaligned.apk" classes*.dex "lib/$ABI/lib${LIB_STEM}.so"
+  )
+else
+  # Store native libraries uncompressed (-0) so zipalign -P 16 aligns them on 16 KiB page
+  # boundaries for Android 16 KiB page-size devices while keeping classes.dex compressed.
+  (
+    cd "$OUT/apk"
+    zip -q "$OUT/unaligned.apk" classes*.dex
+    zip -q -0 "$OUT/unaligned.apk" "lib/$ABI/lib${LIB_STEM}.so"
+  )
+fi
 
 ZIPALIGN_HELP="$("$BUILD_TOOLS/zipalign" 2>&1 || true)"
 if ! printf '%s\n' "$ZIPALIGN_HELP" | grep -Eq '(^|[[:space:]])-P([[:space:]]|<)'; then
@@ -140,10 +358,10 @@ fi
 "$BUILD_TOOLS/zipalign" -c -P 16 4 "$OUT/aligned.apk"
 
 KEYSTORE="$OUT/debug.keystore"
-keytool -genkeypair -noprompt   -keystore "$KEYSTORE"   -storepass android -keypass android   -alias androiddebugkey   -keyalg RSA -keysize 2048 -validity 10000   -dname "CN=Rune Debug,O=Rune,C=US" >/dev/null 2>&1
+keytool -genkeypair -noprompt -keystore "$KEYSTORE" -storepass android -keypass android -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Rune Debug,O=Rune,C=US" >/dev/null 2>&1
 
 APK="$OUT/${PKG}-${ABI}.apk"
-"$BUILD_TOOLS/apksigner" sign   --ks "$KEYSTORE"   --ks-pass pass:android   --key-pass pass:android   --out "$APK"   "$OUT/aligned.apk"
+"$BUILD_TOOLS/apksigner" sign --ks "$KEYSTORE" --ks-pass pass:android --key-pass pass:android --out "$APK" "$OUT/aligned.apk"
 "$BUILD_TOOLS/zipalign" -c -P 16 4 "$APK"
 
 echo "Built APK: $APK"
@@ -151,7 +369,7 @@ if [ "$BUILD_ONLY" -eq 1 ]; then
   exit 0
 fi
 
-APP_ID="$(awk -F'"' '/package=/{print $2; exit}' "$ROOT/$EXAMPLE_DIR/AndroidManifest.xml")"
+APP_ID="$(awk -F'"' '/package=/{print $2; exit}' "$SRC_MANIFEST")"
 echo "Installing and launching $APP_ID..."
 adb install -r "$APK"
 adb shell am start -n "$APP_ID/dev.rune.RuneActivity"

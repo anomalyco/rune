@@ -223,6 +223,10 @@ pub(crate) struct ScrollState {
     /// A direct/user or explicit scroll (or vertical coast) was active on the last scroll step;
     /// cleared on every `step_scroll` independently of scroll observers.
     pub(super) user_scrolling: bool,
+    /// Net keep/anchor/fold-hold vertical scroll shift (points) committed during the current frame.
+    pub(crate) frame_keep_y: f64,
+    /// Whether any hand, wheel, glide, momentum, or touch scroll moved this viewport on the frame.
+    pub(crate) frame_scroll_motion: bool,
 }
 
 /// What moves a viewport's horizontal offset, one motion at a time.
@@ -312,6 +316,66 @@ impl AxisScroll {
     }
 }
 
+/// Per-row vertical margins owned by a growth [`Stack`], interpolated linearly from
+/// `(start_top, start_bottom)` at `start_h` to `(top, bottom)` at `scale_ref_h` while opening,
+/// resurrecting, or closing (`scale_ref_h == 0.0` = full margins held steady).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) struct RowMargin {
+    pub(super) top: f32,
+    pub(super) bottom: f32,
+    pub(super) start_top: f32,
+    pub(super) start_bottom: f32,
+    pub(super) start_h: f32,
+    /// Reference height for opening/resurrecting/closing margin scaling (`0.0` = full margins).
+    pub(super) scale_ref_h: f32,
+}
+
+impl RowMargin {
+    #[inline]
+    pub(in crate::runtime) fn settled(top: f32, bottom: f32) -> Self {
+        Self { top, bottom, start_top: 0.0, start_bottom: 0.0, start_h: 0.0, scale_ref_h: 0.0 }
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn scaling(
+        top: f32,
+        bottom: f32,
+        start_top: f32,
+        start_bottom: f32,
+        start_h: f32,
+        scale_ref_h: f32,
+    ) -> Self {
+        Self { top, bottom, start_top, start_bottom, start_h, scale_ref_h }
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn scale(self, h: f32) -> f32 {
+        let span = self.scale_ref_h - self.start_h;
+        if self.scale_ref_h > 1e-4 && span > 1e-4 {
+            ((h - self.start_h) / span).clamp(0.0, 1.0)
+        } else {
+            1.0
+        }
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn effective(self, h: f32) -> (f32, f32) {
+        let k = self.scale(h);
+        (
+            self.start_top + (self.top - self.start_top) * k,
+            self.start_bottom + (self.bottom - self.start_bottom) * k,
+        )
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn settle(&mut self) {
+        self.start_top = 0.0;
+        self.start_bottom = 0.0;
+        self.start_h = 0.0;
+        self.scale_ref_h = 0.0;
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub(super) struct Stack {
     /// Row ids in presented order, including rows still closing after removal.
@@ -320,6 +384,8 @@ pub(super) struct Stack {
     pub(super) closing: HashMap<NodeId, f64>,
     /// Last known target top (container-relative) per row, for rows that left.
     pub(super) tops: HashMap<NodeId, f32>,
+    /// Per-row vertical margins; empty (zero allocation) for stacks whose rows have zero margin.
+    pub(super) margins: HashMap<NodeId, RowMargin>,
     pub(super) pad_top: f32,
     pub(super) pad_bottom: f32,
     pub(super) gap: f32,
@@ -354,6 +420,76 @@ impl Stack {
                 .pending_heights
                 .get(id)
                 .is_some_and(|&h| h > g.h + 1.0 / 128.0)
+    }
+
+    /// Effective `(top, bottom)` vertical margins for row `id` at presented height `h`.
+    #[inline]
+    pub(in crate::runtime) fn row_margin(&self, id: &NodeId, h: f32) -> (f32, f32) {
+        if self.margins.is_empty() {
+            return (0.0, 0.0);
+        }
+        self.margins.get(id).map_or((0.0, 0.0), |m| m.effective(h))
+    }
+
+    /// Whether row `id`'s effective vertical margins still differ from its settled margins.
+    #[inline]
+    pub(in crate::runtime) fn row_margin_unsettled(&self, id: &NodeId, h: f32) -> bool {
+        if self.margins.is_empty() {
+            return false;
+        }
+        self.margins.get(id).is_some_and(|m| {
+            let (mt, mb) = m.effective(h);
+            (mt - m.top).abs() > 1e-4 || (mb - m.bottom).abs() > 1e-4
+        })
+    }
+
+    /// Signed difference `(effective_top + effective_bottom) - (top + bottom)` for row `id` at `h`.
+    #[inline]
+    pub(in crate::runtime) fn row_margin_delta(&self, id: &NodeId, h: f32) -> f32 {
+        if self.margins.is_empty() {
+            return 0.0;
+        }
+        self.margins.get(id).map_or(0.0, |m| {
+            let (mt, mb) = m.effective(h);
+            (mt + mb) - (m.top + m.bottom)
+        })
+    }
+
+    /// Container-relative presented top edge of `target_id` along `order` (points), including
+    /// `pad_top`, inter-row `gap`, preceding rows' heights and margins, and `target_id`'s own
+    /// effective top margin. Returns `None` when `target_id` is not in `order`.
+    #[inline]
+    pub(in crate::runtime) fn presented_row_top(
+        &self,
+        order: &[NodeId],
+        grows: &HashMap<NodeId, GrowTrack>,
+        target_id: NodeId,
+    ) -> Option<f64> {
+        let mut y = f64::from(self.pad_top);
+        let mut first_row = true;
+        for id in order {
+            let Some(g) = grows.get(id) else {
+                if *id == target_id {
+                    if !first_row {
+                        y += f64::from(self.gap);
+                    }
+                    let (mt, _) = self.row_margin(id, 0.0);
+                    return Some(y + f64::from(mt));
+                }
+                continue;
+            };
+            if !first_row {
+                y += f64::from(self.gap);
+            }
+            first_row = false;
+            let (mt, mb) = self.row_margin(id, g.h);
+            y += f64::from(mt);
+            if *id == target_id {
+                return Some(y);
+            }
+            y += f64::from(g.h) + f64::from(mb);
+        }
+        None
     }
 }
 

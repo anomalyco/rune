@@ -96,7 +96,7 @@ impl RuntimeCore {
         &mut self,
         viewport_id: NodeId,
     ) {
-        if self.reduced_motion || self.settled || self.time_scale <= 0.0 {
+        if self.has_continuous_pose_blocker_for(Some(viewport_id)) {
             return;
         }
         let Some(bridge) = self.paint.present.as_deref() else {
@@ -170,11 +170,14 @@ impl RuntimeCore {
         if self.reduced_motion || self.settled || self.time_scale <= 0.0 {
             return Err(PoseRejectReason::UnrelatedDirtyOrCommit);
         }
-        if self.motion.anim_sources() != AnimSource::SCROLL {
+        let now_clock = self.now_clock();
+        let sources = self.motion.anim_sources();
+        if (sources & AnimSource::SCROLL) == 0
+            || (sources & !self.pose_frame_allowed_anim_sources(now_clock)) != 0
+        {
             return Err(PoseRejectReason::UnrelatedDirtyOrCommit);
         }
-        if self.motion.rewind().is_some()
-            || !self.scroll.requests.is_empty()
+        if !self.scroll.requests.is_empty()
             || self.scroll.drag_edge.active()
             || self.autoscroll_cursor().is_some()
         {

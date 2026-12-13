@@ -200,6 +200,9 @@ impl Measurement<'_> {
         };
         text.sync_external_fonts();
         let mut text_epoch = text.text_epoch();
+        if text_epoch != self.text_epoch {
+            dirty_text_nodes(&mut taffy, &nodes, |n| n.text().is_some());
+        }
         for span in reused {
             for n in &nodes[span.new_start..span.new_start + span.len] {
                 if n.cold.text_ref().is_some_and(|t| t.epoch != text_epoch) {
@@ -299,21 +302,28 @@ impl Measurement<'_> {
                     .and_then(|s| self.nodes.get(s.old_start + (i - s.new_start)));
                 let has_inline = text_layout::needs_inline_placement(spec);
                 let is_live = spec.cold.live.is_some();
+                let reflow = reused_old.and_then(|old| {
+                    self.reflow_widths.filter(|m| !m.is_empty()).and_then(|m| m.get(&old.id).copied())
+                });
                 let kept_valid = attempt == 0 && reused_old.is_some_and(|old| if is_live {
-                    text_layout::can_keep_live_text_layout(&nodes[i], spec, old, self.tables, w, epoch_stale)
+                    text_layout::can_keep_live_text_layout(&nodes[i], spec, old, self.tables, w, epoch_stale, reflow)
                 } else {
-                    text_layout::can_keep_reused_text_layout(&nodes[i], spec, old, self.tables, w, scale, epoch_stale)
+                    text_layout::can_keep_reused_text_layout(&nodes[i], spec, old, self.tables, w, scale, epoch_stale, reflow)
                 });
                 if kept_valid {
                     any_kept = true;
                     if has_inline { inline::place_inline_children(&mut taffy, text, &mut nodes, self.tables, i, scale); }
                     continue;
                 }
+                let reflow_relaid = reflow.is_some();
                 if is_live {
                     if nodes[i].cold.get().is_some_and(|c| c.live_text_seen.is_some()) {
                         lay_out_text_inner(text, &mut nodes[i], self.tables, w, scale, true);
                         nodes[i].epoch = crate::runtime::paint_keep::next_epoch();
-                        if has_inline { inline::place_inline_children(&mut taffy, text, &mut nodes, self.tables, i, scale); }
+                        if has_inline {
+                            inline::place_inline_children(&mut taffy, text, &mut nodes, self.tables, i, scale);
+                            if reflow_relaid { inline::bump_inline_descendant_epochs(&mut nodes, i); }
+                        }
                         continue;
                     }
                     if reused_old.is_some() { nodes[i].epoch = crate::runtime::paint_keep::next_epoch(); epoch_bumped = true; }
@@ -321,8 +331,11 @@ impl Measurement<'_> {
                     text_layout::release_non_paragraph_layout(&mut nodes[i]);
                 }
                 lay_out_text(text, &mut nodes[i], self.tables, w, scale);
-                if !epoch_bumped && nodes[i].text_epoch() != prev_text_epoch { nodes[i].epoch = crate::runtime::paint_keep::next_epoch(); }
-                if has_inline { inline::place_inline_children(&mut taffy, text, &mut nodes, self.tables, i, scale); }
+                if !epoch_bumped && (reflow_relaid || nodes[i].text_epoch() != prev_text_epoch) { nodes[i].epoch = crate::runtime::paint_keep::next_epoch(); }
+                if has_inline {
+                    inline::place_inline_children(&mut taffy, text, &mut nodes, self.tables, i, scale);
+                    if reflow_relaid { inline::bump_inline_descendant_epochs(&mut nodes, i); }
+                }
             }
             if text.text_epoch() == text_epoch || attempt == 1 { break; }
             // A fixed-size text leaf (unmeasured by Taffy) registered a synchronous fallback

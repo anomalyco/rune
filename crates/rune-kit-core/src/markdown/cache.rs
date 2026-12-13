@@ -14,6 +14,8 @@ mod lists;
 mod ref_def;
 mod source;
 mod table_tail;
+#[cfg(test)]
+pub(super) use table_tail::{reset_table_tail_clones, table_tail_clones};
 mod verified;
 
 use deep_tail::detect_eof_deep_tail;

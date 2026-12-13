@@ -468,10 +468,10 @@ impl<S: 'static> Runtime<S> {
 
     /// Zero-allocation per-window CPU/GPU resource residency snapshot across all 8 Rune owners.
     ///
-    /// Native hosts populate GPU owners when per-frame tracking is enabled via
-    /// [`crate::render::set_residency_tracking`] or on rest/trim. On `wasm32` web and headless
-    /// sessions without a GPU host snapshot, GPU owners report `0` bytes while `CpuGlyphAtlas`
-    /// reflects live CPU glyph-atlas residency.
+    /// Native and `wasm32` web GPU hosts populate GPU owners when per-frame tracking is enabled via
+    /// [`crate::render::set_residency_tracking`] or on rest/trim. On headless or CPU-only sessions
+    /// without a GPU host snapshot, GPU owners report `0` bytes while `CpuGlyphAtlas` reflects
+    /// live CPU glyph-atlas residency.
     #[inline]
     pub fn residency_snapshot(&self) -> crate::render::WindowResidency {
         self.core().residency_snapshot()
@@ -481,7 +481,7 @@ impl<S: 'static> Runtime<S> {
     ///
     /// Populated on demand via [`crate::Tx::read_gpu_resources`], on rest/trim, and on every drawn
     /// frame when [`crate::render::set_residency_tracking`] is enabled. Returns `None` when no GPU
-    /// snapshot has been published yet (headless, `wasm32`, or after GPU loss).
+    /// snapshot has been published yet (headless, CPU-only, or after GPU loss).
     #[inline]
     pub fn gpu_resource_usage(&self) -> Option<crate::render::GpuResourceUsage> {
         self.core().gpu_resource_usage()

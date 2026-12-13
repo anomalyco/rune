@@ -1,8 +1,10 @@
 //! Semantic theme snapshots and live vector [`Shape`] builders for grid, edge, and overlay layers.
 
-use rune::{Color, LineCap, Shape};
+use rune::{Color, LineCap, Path, Shape};
 
-use super::geometry::{edge_bounds, normalize_rect, projected_edge_path, rects_intersect};
+use super::geometry::{
+    edge_bounds, extract_path_subpaths, normalize_rect, projected_edge_path, rects_intersect,
+};
 use super::types::{
     DEFAULT_PORT_RADIUS, EdgeStyle, GraphEdge, GridStyle, PortSide, PortTone,
 };
@@ -90,60 +92,93 @@ pub(crate) fn build_grid_shape(
     match grid {
         GridStyle::None => buf,
         GridStyle::Dots { spacing } => {
-            let step = adaptive_grid_step(spacing, scale, 10.0);
-            if step <= 0.0 {
-                return buf;
-            }
-            let dot = (1.5 * scale.sqrt()).clamp(1.25, 2.5);
-            let half = dot * 0.5;
-            let start_x = origin_screen[0].rem_euclid(step);
-            let start_y = origin_screen[1].rem_euclid(step);
-            let cols = ((vw - start_x) / step).ceil().max(0.0) as usize + 1;
-            let rows = ((vh - start_y) / step).ceil().max(0.0) as usize + 1;
-            if cols.saturating_mul(rows) > 12_000 {
-                return buf;
-            }
-            for r in 0..rows {
-                let y = start_y + r as f32 * step;
-                if y > vh + dot {
-                    break;
-                }
-                for c in 0..cols {
-                    let x = start_x + c as f32 * step;
-                    if x > vw + dot {
-                        break;
-                    }
-                    buf = buf.rounded_rect([x - half, y - half, dot, dot], half, color);
-                }
-            }
-            buf
+            paint_dots_grid(buf, [spacing, spacing], viewport, scale, origin_screen, color)
+        }
+        GridStyle::DotsXy { spacing } => {
+            paint_dots_grid(buf, spacing, viewport, scale, origin_screen, color)
         }
         GridStyle::Lines { spacing } => {
-            let step = adaptive_grid_step(spacing, scale, 12.0);
-            if step <= 0.0 {
-                return buf;
-            }
-            let start_x = origin_screen[0].rem_euclid(step);
-            let start_y = origin_screen[1].rem_euclid(step);
-            let cols = ((vw - start_x) / step).ceil().max(0.0) as usize + 1;
-            let rows = ((vh - start_y) / step).ceil().max(0.0) as usize + 1;
-            for c in 0..cols.min(512) {
-                let x = start_x + c as f32 * step;
-                if x > vw + 1.0 {
-                    break;
-                }
-                buf = buf.line([x, 0.0], [x, vh], 1.0, LineCap::Butt, color);
-            }
-            for r in 0..rows.min(512) {
-                let y = start_y + r as f32 * step;
-                if y > vh + 1.0 {
-                    break;
-                }
-                buf = buf.line([0.0, y], [vw, y], 1.0, LineCap::Butt, color);
-            }
-            buf
+            paint_lines_grid(buf, [spacing, spacing], viewport, scale, origin_screen, color)
+        }
+        GridStyle::LinesXy { spacing } => {
+            paint_lines_grid(buf, spacing, viewport, scale, origin_screen, color)
         }
     }
+}
+
+fn paint_dots_grid(
+    mut buf: Shape,
+    spacing: [f32; 2],
+    viewport: [f32; 2],
+    scale: f32,
+    origin_screen: [f32; 2],
+    color: Color,
+) -> Shape {
+    let [vw, vh] = viewport;
+    let step_x = adaptive_grid_step(spacing[0], scale, 10.0);
+    let step_y = adaptive_grid_step(spacing[1], scale, 10.0);
+    if step_x <= 0.0 || step_y <= 0.0 {
+        return buf;
+    }
+    let dot = (1.5 * scale.sqrt()).clamp(1.25, 2.5);
+    let half = dot * 0.5;
+    let start_x = origin_screen[0].rem_euclid(step_x);
+    let start_y = origin_screen[1].rem_euclid(step_y);
+    let cols = ((vw - start_x) / step_x).ceil().max(0.0) as usize + 1;
+    let rows = ((vh - start_y) / step_y).ceil().max(0.0) as usize + 1;
+    if cols.saturating_mul(rows) > 12_000 {
+        return buf;
+    }
+    for r in 0..rows {
+        let y = start_y + r as f32 * step_y;
+        if y > vh + dot {
+            break;
+        }
+        for c in 0..cols {
+            let x = start_x + c as f32 * step_x;
+            if x > vw + dot {
+                break;
+            }
+            buf = buf.rounded_rect([x - half, y - half, dot, dot], half, color);
+        }
+    }
+    buf
+}
+
+fn paint_lines_grid(
+    mut buf: Shape,
+    spacing: [f32; 2],
+    viewport: [f32; 2],
+    scale: f32,
+    origin_screen: [f32; 2],
+    color: Color,
+) -> Shape {
+    let [vw, vh] = viewport;
+    let step_x = adaptive_grid_step(spacing[0], scale, 12.0);
+    let step_y = adaptive_grid_step(spacing[1], scale, 12.0);
+    if step_x > 0.0 {
+        let start_x = origin_screen[0].rem_euclid(step_x);
+        let cols = ((vw - start_x) / step_x).ceil().max(0.0) as usize + 1;
+        for c in 0..cols.min(512) {
+            let x = start_x + c as f32 * step_x;
+            if x > vw + 1.0 {
+                break;
+            }
+            buf = buf.line([x, 0.0], [x, vh], 1.0, LineCap::Butt, color);
+        }
+    }
+    if step_y > 0.0 {
+        let start_y = origin_screen[1].rem_euclid(step_y);
+        let rows = ((vh - start_y) / step_y).ceil().max(0.0) as usize + 1;
+        for r in 0..rows.min(512) {
+            let y = start_y + r as f32 * step_y;
+            if y > vh + 1.0 {
+                break;
+            }
+            buf = buf.line([0.0, y], [vw, y], 1.0, LineCap::Butt, color);
+        }
+    }
+    buf
 }
 
 fn adaptive_grid_step(spacing: f32, scale: f32, min_screen_px: f32) -> f32 {
@@ -159,13 +194,14 @@ fn adaptive_grid_step(spacing: f32, scale: f32, min_screen_px: f32) -> f32 {
     step
 }
 
-/// Resolved endpoint anchors for rendering an edge in viewport space.
+/// Resolved endpoint anchors (and optional custom world-space path) for rendering an edge.
 pub(crate) struct ResolvedEdge<'a> {
     pub edge: &'a GraphEdge,
     pub from_world: [f32; 2],
     pub from_side: PortSide,
     pub to_world: [f32; 2],
     pub to_side: PortSide,
+    pub custom_path: Option<Path>,
     pub selected: bool,
     pub hovered: bool,
 }
@@ -193,25 +229,6 @@ pub(crate) fn build_edges_shape<'a>(
             if bucket != pass {
                 continue;
             }
-            let bounds = edge_bounds(
-                item.edge.style,
-                item.from_world,
-                item.from_side,
-                item.to_world,
-                item.to_side,
-                24.0,
-            );
-            if !rects_intersect(bounds, visible_world) {
-                continue;
-            }
-            let path = projected_edge_path(
-                item.edge.style,
-                item.from_world,
-                item.from_side,
-                item.to_world,
-                item.to_side,
-                &world_to_screen,
-            );
             let (color, width) = if item.selected {
                 (theme.edge_selected, base_width + 1.0)
             } else if item.hovered {
@@ -220,10 +237,57 @@ pub(crate) fn build_edges_shape<'a>(
                 let c = item.edge.color.unwrap_or_else(|| theme.tone(item.edge.tone));
                 (c, base_width)
             };
-            if item.selected {
-                buf = buf.stroke_path(&path, width + 3.0, LineCap::Round, color.alpha(0.22));
+            if let Some(custom) = &item.custom_path {
+                let Some(raw) = custom.bounds() else {
+                    continue;
+                };
+                let bounds = [raw[0] - 24.0, raw[1] - 24.0, raw[2] + 48.0, raw[3] + 48.0];
+                if !rects_intersect(bounds, visible_world) {
+                    continue;
+                }
+                let projected: Vec<(Vec<[f32; 2]>, bool)> = extract_path_subpaths(custom)
+                    .into_iter()
+                    .map(|(pts, closed)| (pts.into_iter().map(&world_to_screen).collect(), closed))
+                    .collect();
+                if item.selected {
+                    for (pts, closed) in &projected {
+                        buf = buf.stroke_with(
+                            pts.clone(),
+                            *closed,
+                            width + 3.0,
+                            LineCap::Round,
+                            color.alpha(0.22),
+                        );
+                    }
+                }
+                for (pts, closed) in projected {
+                    buf = buf.stroke_with(pts, closed, width, LineCap::Round, color);
+                }
+            } else {
+                let bounds = edge_bounds(
+                    item.edge.style,
+                    item.from_world,
+                    item.from_side,
+                    item.to_world,
+                    item.to_side,
+                    24.0,
+                );
+                if !rects_intersect(bounds, visible_world) {
+                    continue;
+                }
+                let path = projected_edge_path(
+                    item.edge.style,
+                    item.from_world,
+                    item.from_side,
+                    item.to_world,
+                    item.to_side,
+                    &world_to_screen,
+                );
+                if item.selected {
+                    buf = buf.stroke_path(&path, width + 3.0, LineCap::Round, color.alpha(0.22));
+                }
+                buf = buf.stroke_path(&path, width, LineCap::Round, color);
             }
-            buf = buf.stroke_path(&path, width, LineCap::Round, color);
         }
     }
     buf
@@ -241,6 +305,9 @@ pub(crate) enum OverlayPreview {
         snapped: bool,
     },
     Marquee {
+        world_rect: [f32; 4],
+    },
+    DropTarget {
         world_rect: [f32; 4],
     },
 }
@@ -311,6 +378,26 @@ pub(crate) fn build_overlay_shape(
                 true,
                 1.25,
                 LineCap::Butt,
+                theme.marquee_border,
+            )
+        }
+        OverlayPreview::DropTarget { world_rect } => {
+            let tl = world_to_screen([world_rect[0], world_rect[1]]);
+            let br = world_to_screen([
+                world_rect[0] + world_rect[2],
+                world_rect[1] + world_rect[3],
+            ]);
+            let rect = normalize_rect(tl, br);
+            if rect[2] < 0.5 && rect[3] < 0.5 {
+                return buf;
+            }
+            buf = buf.rounded_rect(rect, 6.0, theme.marquee_fill);
+            let [x, y, w, h] = rect;
+            buf.stroke_with(
+                vec![[x, y], [x + w, y], [x + w, y + h], [x, y + h]],
+                true,
+                2.0,
+                LineCap::Round,
                 theme.marquee_border,
             )
         }

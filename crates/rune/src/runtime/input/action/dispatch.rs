@@ -222,7 +222,7 @@ impl RuntimeCore {
                 }
                 true
             }
-            Action::Press(path, button, touch, point) => {
+            Action::Press(path, button, touch, point, clicks) => {
                 let Some(f) = self.node(&path).and_then(|n| n.handlers.on_press.clone()) else {
                     return false;
                 };
@@ -230,10 +230,11 @@ impl RuntimeCore {
                 one.button = button;
                 one.touch_tap = touch;
                 one.press_point = point.map(Box::new);
+                one.press_clicks = clicks;
                 f(app.states(), one);
                 true
             }
-            Action::DoublePress(path, touch, point) => {
+            Action::DoublePress(path, touch, point, clicks) => {
                 let Some(f) = self
                     .node(&path)
                     .and_then(|n| n.handlers.on_double_press.clone())
@@ -243,10 +244,11 @@ impl RuntimeCore {
                 log_event!(self, "double press {path}");
                 one.touch_tap = touch;
                 one.press_point = point.map(Box::new);
+                one.press_clicks = clicks;
                 f(app.states(), one);
                 true
             }
-            Action::MiddlePress(path, point) => {
+            Action::MiddlePress(path, point, clicks) => {
                 let Some(f) = self
                     .node(&path)
                     .and_then(|n| n.handlers.on_middle_press.clone())
@@ -256,10 +258,11 @@ impl RuntimeCore {
                 log_event!(self, "middle press {path}");
                 one.button = crate::PointerButton::Middle;
                 one.press_point = point.map(Box::new);
+                one.press_clicks = clicks;
                 f(app.states(), one);
                 true
             }
-            Action::ModifiedPress(path, mods, touch, point) => {
+            Action::ModifiedPress(path, mods, touch, point, clicks) => {
                 let Some(i) = self
                     .live_index(&path)
                     .filter(|&i| self.allowed(i) && !self.node_disabled(i))
@@ -277,6 +280,7 @@ impl RuntimeCore {
                 one.button = crate::PointerButton::Primary;
                 one.touch_tap = touch;
                 one.press_point = point.map(Box::new);
+                one.press_clicks = clicks;
                 f(app.states(), one);
                 true
             }
@@ -292,38 +296,40 @@ impl RuntimeCore {
                 f(app.states(), button, point, one);
                 true
             }
-            Action::Link(path, k, button) => {
+            Action::Link(path, k, button, touch, point, clicks) => {
                 one.button = button;
+                one.touch_tap = touch;
+                one.press_point = point.map(Box::new);
+                one.press_clicks = clicks;
                 self.press_link(app, &path, k, one)
             }
-            Action::LinkSecondary(path, k, point) => {
+            Action::LinkSecondary(path, k, point, from_pointer, clicks) => {
+                if from_pointer {
+                    one.button = crate::PointerButton::Secondary;
+                    one.touch_tap = point.touch();
+                    one.press_point = Some(Box::new(point));
+                    one.press_clicks = clicks;
+                }
                 self.secondary_press_link_or_menu(app, &path, k, point, one)
             }
             Action::LinkHover(path, url, rect, pressing) => {
                 one.pressing = pressing;
                 self.dispatch_link_hover(app, &path, url.as_deref(), rect, one)
             }
-            Action::SecondaryPress(path, point) => {
+            Action::SecondaryPress(path, point, clicks) => {
                 let Some(n) = self.node(&path).filter(|n| !self.is_exiting(n.id)) else {
                     return false;
                 };
                 if let Some(f) = n.handlers.on_secondary_press.clone() {
                     log_event!(self, "secondary press {path}");
+                    one.press_clicks = clicks;
                     f(app.states(), point, one);
                     true
                 } else {
                     self.open_image_menu_at(app, &path, point.window_x, point.window_y)
                 }
             }
-            Action::SecondaryRepost { inner } => {
-                let SecondaryRepost {
-                    modal,
-                    outer,
-                    down,
-                    up,
-                } = *inner;
-                self.run_secondary_repost(app, &modal, outer.as_deref(), down, up, one)
-            }
+            Action::SecondaryRepost { inner } => self.run_secondary_repost(app, *inner, one),
             Action::Drag(path, mut d, button) | Action::DragRepeat(path, mut d, button) => {
                 let gone = (d.phase == Phase::Up)
                     .then(|| self.pointer.take_drag_gone(&path))

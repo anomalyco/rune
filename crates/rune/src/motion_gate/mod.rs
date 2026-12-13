@@ -53,8 +53,14 @@ pub mod check;
 mod gate;
 pub mod metrics;
 
-pub use check::{Finding, Handover, RULES, Recording, Rule, ScrollSample, Snap, Track, check, dump, rule, short};
-#[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
+pub use check::{
+    ActionContract, AlphaWitness, AnchorExemption, AnchorWitness, EdgePortSpec, ExclusiveInkSpec,
+    ExpectedEffect, Finding, FoldWitness, FrameMeta, Handover, LumaFrame, PoseSample,
+    RECORDING_VERSION, RULES, RasterSeamSpec, Recording, RevealGateSpec, RevealPredicate, Rule,
+    ScrollSample, Snap, Track, ViewportWitness, WitnessSet, check, check_json, dump, rule,
+    semantic_id_of, short,
+};
+#[cfg(feature = "png")]
 pub use check::sheet;
 pub use gate::{Allow, AllowRow, Cell, Job, Report, allowed, gate, gate_rows, report, report_rows, run};
 pub use metrics::{CellMetrics, metrics};
@@ -66,6 +72,14 @@ use crate::{ElementInfo, Runtime};
 
 /// A frame's pixels, for [`Run::pixels`]: width, height and 8-bit sRGB RGBA rows.
 pub type Pixels = (u32, u32, Vec<u8>);
+
+/// Vertical thumb geometry attached via `El::data` for observer-driven scrollbars.
+#[doc(hidden)]
+pub struct VerticalThumbMetrics {
+    pub min_thumb: f32,
+    pub device_pixels: f32,
+    pub clear_border: f32,
+}
 
 /// A runtime being recorded: every [`step`](Run::step) frames it on the virtual clock and samples
 /// its element tree, what each element paints and the composited window into `rec`.
@@ -104,8 +118,15 @@ fn sample(rt: &mut crate::runtime::RuntimeCore, rec: &mut Recording, raster: &mu
     rec.commits(rt.scrolling(), why);
     let els: Vec<ElementInfo> = rt.elements();
     let paints = rt.paints();
+    let probes = rt.motion_probes();
     let frame = rec.frames;
-    rec.sample_with(&els, Some(&paints));
+    let script_step = rec
+        .inputs
+        .iter()
+        .rfind(|(ik, _)| *ik == frame)
+        .map(|(_, what)| what.clone());
+    rec.sample_presented(&els, Some(&paints), Some(&probes));
+    rec.push_frame_meta(rt.frame_meta(why, script_step));
     rec.scroll_samples(rt.scroll_samples());
     for h in rt.matched_handovers() {
         rec.handover(frame, h.from, h.to, h.from_rect, h.to_rect);
@@ -137,7 +158,7 @@ impl Sampler {
 
     /// Clears what the last frame left, before `rt.frame`.
     pub fn before<S>(&mut self, rt: &mut Runtime<S>) {
-        rt.core_mut().clear_commit_why();
+        rt.core_mut().begin_motion_gate_frame();
     }
 
     /// Samples the frame `rt` just took; `awake` is what `rt.frame` returned.
@@ -160,7 +181,7 @@ fn run_idle(core: &mut crate::runtime::RuntimeCore, app: &mut dyn crate::runtime
 }
 
 fn run_step_frame(core: &mut crate::runtime::RuntimeCore, app: &mut dyn crate::runtime::AppDriver, rec: &mut Recording, dt: f64) {
-    core.clear_commit_why();
+    core.begin_motion_gate_frame();
     let played = app.playground_played();
     let t0 = crate::time::now();
     let awake = core.frame(app, dt);
@@ -171,8 +192,16 @@ fn run_step_frame(core: &mut crate::runtime::RuntimeCore, app: &mut dyn crate::r
 
 fn run_step_sample(core: &mut crate::runtime::RuntimeCore, rec: &mut Recording, raster: &mut Raster, pixels: Option<Pixels>) {
     let size = rec.size;
-    let drawn = pixels.map(|(w, h, rgba)| Arc::new(check::raster::from_pixels(&rgba, w, h, size)));
+    let mut raw_rgba = None;
+    let drawn = pixels.map(|(w, h, rgba)| {
+        let g = Arc::new(check::raster::from_pixels(&rgba, w, h, size));
+        raw_rgba = Some((w, h, rgba));
+        g
+    });
     sample(core, rec, raster, drawn);
+    if let Some((w, h, rgba)) = raw_rgba {
+        rec.push_rgba_pixels(w, h, &rgba);
+    }
 }
 
 fn run_tap(core: &mut crate::runtime::RuntimeCore, app: &mut dyn crate::runtime::AppDriver, key: &str) {
@@ -253,6 +282,74 @@ impl<S: 'static> Run<S> {
     /// `"invariant"` finding when `!ok`.
     pub fn assert_invariant(&mut self, element: impl Into<String>, ok: bool, detail: impl Into<String>) {
         self.rec.assert_invariant(element, ok, detail);
+    }
+
+    pub fn watch_anchor(&mut self, witness: AnchorWitness) -> &mut Self {
+        self.rec.watch_anchor(witness);
+        self
+    }
+
+    pub fn watch_anchor_group(&mut self, viewport: Option<&str>, pairs: &[(&str, &str)]) -> &mut Self {
+        self.rec.watch_anchor_group(viewport, pairs);
+        self
+    }
+
+    pub fn exempt_anchor(&mut self, exemption: AnchorExemption) -> &mut Self {
+        self.rec.exempt_anchor(exemption);
+        self
+    }
+
+    pub fn watch_fold(&mut self, fold: FoldWitness) -> &mut Self {
+        self.rec.watch_fold(fold);
+        self
+    }
+
+    pub fn watch_viewport(&mut self, vp: ViewportWitness) -> &mut Self {
+        self.rec.watch_viewport(vp);
+        self
+    }
+
+    pub fn watch_alpha(&mut self, alpha: AlphaWitness) -> &mut Self {
+        self.rec.watch_alpha(alpha);
+        self
+    }
+
+    pub fn declare_exclusive_ink(&mut self, spec: ExclusiveInkSpec) -> &mut Self {
+        self.rec.declare_exclusive_ink(spec);
+        self
+    }
+
+    pub fn require_reveal_after(&mut self, spec: RevealGateSpec) -> &mut Self {
+        self.rec.require_reveal_after(spec);
+        self
+    }
+
+    pub fn watch_edge_ports(&mut self, spec: EdgePortSpec) -> &mut Self {
+        self.rec.watch_edge_ports(spec);
+        self
+    }
+
+    pub fn watch_raster_seam(&mut self, spec: RasterSeamSpec) -> &mut Self {
+        self.rec.watch_raster_seam(spec);
+        self
+    }
+
+    pub fn expect_action(&mut self, contract: ActionContract) -> &mut Self {
+        self.rec.expect_action(contract);
+        self
+    }
+
+    /// Marks semantic end at the next frame and steps `ticks` logical frames to verify complete
+    /// host sleep (`wake-after-drain`).
+    pub fn drain(&mut self, ticks: usize) {
+        self.rec.drain_ticks = ticks;
+        self.rec.mark_semantic_end();
+        self.step_n(ticks);
+    }
+
+    pub fn require_frame_budget(&mut self, budget_ms: f32) -> &mut Self {
+        self.rec.require_frame_budget(budget_ms);
+        self
     }
 
     /// What the checker finds in the recording.

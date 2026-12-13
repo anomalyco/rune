@@ -107,7 +107,7 @@ type OptionLeadingFn = Box<dyn Fn(SelectOptionState<'_>) -> Option<El>>;
 /// Use [`Select::options`] with [`SelectOption`] when labels can repeat or values have stable IDs.
 pub struct Select {
     headless: headless::Select,
-    width: f32,
+    width: Option<f32>,
     fill: bool,
     menu_width: MenuWidth,
     max_height: Option<f32>,
@@ -132,7 +132,7 @@ impl Select {
                 .key_options_by_index(!keyed_options)
                 .match_current_by_id(keyed_options)
                 .emit_active_descendant(false),
-            width: 280.0, fill: false, menu_width: MenuWidth::default(),
+            width: None, fill: false, menu_width: MenuWidth::default(),
             max_height: None, help: None,
             icon: None, leading: None, trailing: None, option_leading: None, invalid: false,
             state: State::Rest, appearance: SelectAppearance::Inline,
@@ -234,9 +234,10 @@ impl Select {
     crate::controls::state_setters!();
 
     builder_setters! {
-        /// The field trigger's width in points (default 280). Ignored when [`Self::fill`] is set
-        /// or when the appearance is [`SelectAppearance::Inline`].
-        [set] width(w: f32) => width;
+        /// The field trigger's width in points (default 280, or full parent width when
+        /// [`Kit::fill_fields`] is `true`). Ignored when [`Self::fill`] is set or when the
+        /// appearance is [`SelectAppearance::Inline`].
+        [some] width(w: f32) => width;
         /// The [`SelectAppearance::Field`] trigger fills its parent's width instead of using
         /// [`Self::width`] (taking precedence regardless of call order), shrinking inside a
         /// horizontal row beside a label. Has no effect on [`SelectAppearance::Inline`].
@@ -587,7 +588,11 @@ impl Select {
                 k.overlay_state(t, self.state, hover, !disabled)
             }
             SelectAppearance::Field => {
-                let t = if self.fill { base.w_full().shrink() } else { base.w(self.width) };
+                let t = if self.fill || (self.width.is_none() && k.fill_fields()) {
+                    base.w_full().shrink()
+                } else {
+                    base.w(self.width.unwrap_or(280.0))
+                };
                 let mut t = attach_children(
                     t.h(m.height).pl(m.pl).pr(m.pr).gap(m.gap).radius(m.radius).fill(
                         if open || self.state == State::Hover { over(c.hover, c.bg_base) } else { c.bg_base },

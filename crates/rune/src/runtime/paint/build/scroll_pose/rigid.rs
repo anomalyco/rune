@@ -117,6 +117,28 @@ fn should_snap_scroll_to_pixels(s: f32, outline_gliding: bool) -> bool {
     )
 }
 
+/// Instantaneous velocity `(vel_pt_per_sec, is_momentum)` for active vertical scroll drivers.
+#[inline]
+fn scroll_driver_velocity_y(mode: scroll_mode::ScrollMode) -> Option<(f64, bool)> {
+    match mode {
+        scroll_mode::ScrollMode::Wheel { curve, .. } => Some((curve.velocity(), false)),
+        scroll_mode::ScrollMode::Glide { v, .. } => Some((f64::from(v), false)),
+        scroll_mode::ScrollMode::Momentum { v, .. } => Some((f64::from(v), true)),
+        scroll_mode::ScrollMode::Rest(_) | scroll_mode::ScrollMode::Pinned(_) => None,
+    }
+}
+
+/// Instantaneous velocity `(vel_pt_per_sec, is_momentum)` for active horizontal scroll drivers.
+#[inline]
+fn scroll_driver_velocity_x(motion: XMotion) -> Option<(f64, bool)> {
+    match motion {
+        XMotion::Wheel(curve) => Some((curve.velocity(), false)),
+        XMotion::Glide { v, .. } => Some((f64::from(v), false)),
+        XMotion::Momentum(v) => Some((f64::from(v), true)),
+        XMotion::Rest => None,
+    }
+}
+
 impl RuntimeCore {
     /// Whether growth stack `id` currently has active row growth, climbs, or slides.
     #[inline]
@@ -298,64 +320,65 @@ impl RuntimeCore {
                     None
                 };
                 let env_override = scroll_pixel_snap_env();
-                let prev_gliding = self.paint.keep.prev_rigid_gliding(i);
-                let scrolling_prev = st.mode.hand().scrolling;
-                let was_snapped_y = !pcold.rigid_gliding[1]
-                    && scrolling_prev
-                    && prev_gliding.is_some_and(|g| !g[1]);
+                let fast_axis_query = |vel_mode: Option<(f64, bool)>| -> Option<(bool, bool, bool)> {
+                    let (vel, is_momentum) = vel_mode?;
+                    Some((
+                        should_snap_fast_wheel_axis(vel, self.time_scale, s, env_override, false),
+                        should_snap_fast_wheel_axis(vel, self.time_scale, s, env_override, true),
+                        is_momentum,
+                    ))
+                };
+                let direct_thresholds = (env_override != Some(false) && s.is_finite() && s > 0.0)
+                    .then_some((
+                        FAST_WHEEL_SNAP_ENTER_PX_PER_SEC,
+                        FAST_WHEEL_SNAP_EXIT_PX_PER_SEC,
+                        self.time_scale,
+                    ));
                 let touch_y = self
                     .pointer
                     .touch_scroll()
                     .is_some_and(|ts| ts.id() == id && !ts.horizontal());
-                let fast_wheel_y = n.scroll.is_some()
-                    && !hold_corr_y
-                    && !touch_y
-                    && st.slack.height() == 0.0
-                    && matches!(
-                        st.mode,
-                        scroll_mode::ScrollMode::Wheel { curve, .. }
-                            if should_snap_fast_wheel_axis(
-                                curve.velocity(),
-                                self.time_scale,
-                                s,
-                                env_override,
-                                was_snapped_y,
-                            )
-                    );
                 let touch_x = self
                     .pointer
                     .touch_scroll()
                     .is_some_and(|ts| ts.id() == id && ts.horizontal());
                 let x_driven =
                     n.scroll_axes.x() && (!matches!(st.x.motion, XMotion::Rest) || touch_x);
-                let was_snapped_x = !pcold.rigid_gliding[0]
-                    && scrolling_prev
-                    && prev_gliding.is_some_and(|g| !g[0]);
-                let fast_wheel_x = n.scroll_axes.x()
-                    && !touch_x
-                    && matches!(
-                        st.x.motion,
-                        XMotion::Wheel(curve)
-                            if should_snap_fast_wheel_axis(
-                                curve.velocity(),
-                                self.time_scale,
-                                s,
-                                env_override,
-                                was_snapped_x,
-                            )
-                    );
+                let x_can_fast = n.scroll_axes.x() && !touch_x && !pcold.rigid_gliding[0];
+                let y_can_fast = n.scroll.is_some()
+                    && !hold_corr_y
+                    && !touch_y
+                    && st.slack.height() == 0.0
+                    && !pcold.rigid_gliding[1];
+                let fast_x_driver = x_can_fast
+                    .then(|| fast_axis_query(scroll_driver_velocity_x(st.x.motion)))
+                    .flatten();
+                let fast_y_driver = y_can_fast
+                    .then(|| fast_axis_query(scroll_driver_velocity_y(st.mode)))
+                    .flatten();
+                let fast_x_direct = (x_can_fast
+                    && matches!(st.x.motion, XMotion::Rest)
+                    && fast_x_driver.is_none())
+                    .then_some(direct_thresholds)
+                    .flatten();
+                let fast_y_direct = (y_can_fast
+                    && !reflow_only_y
+                    && matches!(st.mode, scroll_mode::ScrollMode::Rest(_))
+                    && fast_y_driver.is_none())
+                    .then_some(direct_thresholds)
+                    .flatten();
                 let fingers_held = self.scroll.wheel_active_phased(self.now_clock());
-                if fast_wheel_x {
-                    self.paint.pixel_snap.snap_rigid_x(id);
-                }
-                if fast_wheel_y {
-                    self.paint.pixel_snap.snap_rigid_y(id);
-                }
+                let [fast_scroll_x, fast_scroll_y] = self.paint.pixel_snap.prepare_rigid_fast_snap(
+                    id,
+                    raw,
+                    [fast_x_driver, fast_y_driver],
+                    [fast_x_direct, fast_y_direct],
+                );
                 let (corr, gliding) = self.paint.pixel_snap.rigid_glide_scroll(
                     id,
                     raw,
-                    [x_driven && !fast_wheel_x, y_driven && !fast_wheel_y],
-                    [false, direct_y && !fast_wheel_y],
+                    [x_driven && !fast_scroll_x, y_driven && !fast_scroll_y],
+                    [false, direct_y && !fast_scroll_y],
                     [false, reflow_only_y],
                     [false, hold_corr_y],
                     [None, target_raw_y],
@@ -418,6 +441,7 @@ impl RuntimeCore {
     #[inline]
     pub(in crate::runtime::paint) fn scroll_slot_snap_mode_changed(
         &self,
+        node_id: rune_motion::NodeId,
         (axes_x, axes_y): (bool, bool),
         next_x_motion: XMotion,
         next_mode: scroll_mode::ScrollMode,
@@ -432,49 +456,22 @@ impl RuntimeCore {
             return slot_gliding != [false; 2];
         }
         let env_override = scroll_pixel_snap_env();
-        let scrolling = next_mode.hand().scrolling;
-        if axes_x {
-            match next_x_motion {
-                XMotion::Wheel(curve) => {
-                    let fast_x = should_snap_fast_wheel_axis(
-                        curve.velocity(),
-                        self.time_scale,
-                        s,
-                        env_override,
-                        scrolling && !slot_gliding[0],
-                    );
-                    if fast_x == slot_gliding[0] {
-                        return true;
-                    }
-                }
-                XMotion::Glide { .. } | XMotion::Momentum(_) => {
-                    if !slot_gliding[0] {
-                        return true;
-                    }
-                }
-                XMotion::Rest => {}
+        if axes_x && let Some((vel, is_momentum)) = scroll_driver_velocity_x(next_x_motion) {
+            let enter = should_snap_fast_wheel_axis(vel, self.time_scale, s, env_override, false);
+            let stay = should_snap_fast_wheel_axis(vel, self.time_scale, s, env_override, true);
+            let (fast_x, changed) =
+                self.paint.pixel_snap.eval_rigid_fast_snap(node_id, 0, enter, stay, is_momentum);
+            if fast_x == slot_gliding[0] || changed {
+                return true;
             }
         }
-        if axes_y {
-            match next_mode {
-                scroll_mode::ScrollMode::Wheel { curve, .. } => {
-                    let fast_y = should_snap_fast_wheel_axis(
-                        curve.velocity(),
-                        self.time_scale,
-                        s,
-                        env_override,
-                        scrolling && !slot_gliding[1],
-                    );
-                    if fast_y == slot_gliding[1] {
-                        return true;
-                    }
-                }
-                scroll_mode::ScrollMode::Glide { .. } | scroll_mode::ScrollMode::Momentum { .. } => {
-                    if !slot_gliding[1] {
-                        return true;
-                    }
-                }
-                scroll_mode::ScrollMode::Rest(_) | scroll_mode::ScrollMode::Pinned(_) => {}
+        if axes_y && let Some((vel, is_momentum)) = scroll_driver_velocity_y(next_mode) {
+            let enter = should_snap_fast_wheel_axis(vel, self.time_scale, s, env_override, false);
+            let stay = should_snap_fast_wheel_axis(vel, self.time_scale, s, env_override, true);
+            let (fast_y, changed) =
+                self.paint.pixel_snap.eval_rigid_fast_snap(node_id, 1, enter, stay, is_momentum);
+            if fast_y == slot_gliding[1] || changed {
+                return true;
             }
         }
         false

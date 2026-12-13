@@ -1,304 +1,613 @@
+use crate::machine::Effects;
+
 use super::*;
 
-fn effects(e: Effects<RequestEffect>) -> Vec<RequestEffect> {
+fn effects(e: Effects<ConsentEffect>) -> Vec<ConsentEffect> {
     e.into_iter().collect()
 }
 
 #[test]
 fn no_hooks_or_already_quitting_returns_now_and_stays_idle() {
-    let mut s = RequestState::Idle;
+    let mut s = QuitConsentState::Idle;
     assert_eq!(
-        effects(step(&mut s, RequestEvent::OsQuitRequested { has_hooks: false, quitting: false, reason: QuitReason::User })),
-        vec![RequestEffect::ReturnNow],
+        effects(step(&mut s, ConsentEvent::OsQuitRequested { has_hooks: false, quitting: false, reason: QuitReason::User })),
+        vec![ConsentEffect::ReturnMacNow],
     );
-    assert_eq!(s, RequestState::Idle);
+    assert_eq!(s, QuitConsentState::Idle);
     assert_eq!(s.pending_reason(), None);
 
     assert_eq!(
-        effects(step(&mut s, RequestEvent::OsQuitRequested { has_hooks: true, quitting: true, reason: QuitReason::SessionEnd })),
-        vec![RequestEffect::ReturnNow],
+        effects(step(&mut s, ConsentEvent::OsQuitRequested { has_hooks: true, quitting: true, reason: QuitReason::SessionEnd })),
+        vec![ConsentEffect::ReturnMacNow],
     );
-    assert_eq!(s, RequestState::Idle);
+    assert_eq!(s, QuitConsentState::Idle);
     assert_eq!(s.pending_reason(), None);
 }
 
 #[test]
-fn clean_quit_preserves_session_end_reason_and_replies_yes_exactly_once() {
-    let mut s = RequestState::Idle;
+fn clean_mac_quit_preserves_session_end_reason_and_replies_yes_exactly_once() {
+    let mut s = QuitConsentState::Idle;
     assert_eq!(
-        effects(step(&mut s, RequestEvent::OsQuitRequested { has_hooks: true, quitting: false, reason: QuitReason::SessionEnd })),
-        vec![RequestEffect::WakeAndReturnLater],
+        effects(step(&mut s, ConsentEvent::OsQuitRequested { has_hooks: true, quitting: false, reason: QuitReason::SessionEnd })),
+        vec![ConsentEffect::WakeAndReturnMacLater],
     );
-    assert_eq!(s, RequestState::Asking { reason: QuitReason::SessionEnd });
+    assert_eq!(
+        s,
+        QuitConsentState::Asking {
+            reason: QuitReason::SessionEnd,
+            action: ConsentAction::Exit,
+            mac: MacReply::Open,
+        },
+    );
     assert_eq!(s.pending_reason(), Some(QuitReason::SessionEnd));
 
     assert_eq!(
-        effects(step(&mut s, RequestEvent::Decided { allow: true })),
-        vec![RequestEffect::ScheduleReply],
+        effects(step(&mut s, ConsentEvent::Decided { allow: true })),
+        vec![ConsentEffect::ScheduleMacReply],
     );
-    assert_eq!(s, RequestState::ReplyQueued { decision: ReplyDecision::Allow(QuitReason::SessionEnd) });
+    assert_eq!(
+        s,
+        QuitConsentState::MacReplying {
+            decision: ReplyDecision::Allow(QuitReason::SessionEnd),
+            phase: MacFlushPhase::Queued,
+        },
+    );
     assert_eq!(s.pending_reason(), Some(QuitReason::SessionEnd));
 
     assert_eq!(
-        effects(step(&mut s, RequestEvent::FlushReply { loop_state: Loop::Idle })),
-        vec![RequestEffect::SendReply { decision: ReplyDecision::Allow(QuitReason::SessionEnd) }],
+        effects(step(&mut s, ConsentEvent::FlushReply { loop_state: Loop::Idle })),
+        vec![ConsentEffect::SendMacReply { decision: ReplyDecision::Allow(QuitReason::SessionEnd) }],
     );
-    assert_eq!(s, RequestState::Idle);
+    assert_eq!(s, QuitConsentState::Idle);
     assert_eq!(s.pending_reason(), None);
 
     // A stale flush after replying changes nothing.
-    assert!(effects(step(&mut s, RequestEvent::FlushReply { loop_state: Loop::Idle })).is_empty());
-    assert_eq!(s, RequestState::Idle);
+    assert!(effects(step(&mut s, ConsentEvent::FlushReply { loop_state: Loop::Idle })).is_empty());
+    assert_eq!(s, QuitConsentState::Idle);
 }
 
 #[test]
-fn defer_clears_pending_reason_immediately_replies_no_and_allows_second_request() {
-    let mut s = RequestState::Idle;
-    // First OS quit (SessionEnd) -> Defer -> pending_reason clears immediately -> reply(NO) -> Idle.
+fn mac_defer_clears_pending_reason_replies_no_and_allows_second_request() {
+    let mut s = QuitConsentState::Idle;
     assert_eq!(
-        effects(step(&mut s, RequestEvent::OsQuitRequested { has_hooks: true, quitting: false, reason: QuitReason::SessionEnd })),
-        vec![RequestEffect::WakeAndReturnLater],
+        effects(step(&mut s, ConsentEvent::OsQuitRequested { has_hooks: true, quitting: false, reason: QuitReason::SessionEnd })),
+        vec![ConsentEffect::WakeAndReturnMacLater],
     );
     assert_eq!(s.pending_reason(), Some(QuitReason::SessionEnd));
     assert_eq!(
-        effects(step(&mut s, RequestEvent::Decided { allow: false })),
-        vec![RequestEffect::ScheduleReply],
+        effects(step(&mut s, ConsentEvent::Decided { allow: false })),
+        vec![ConsentEffect::ScheduleMacReply],
     );
-    assert_eq!(s, RequestState::ReplyQueued { decision: ReplyDecision::Defer });
+    assert_eq!(
+        s,
+        QuitConsentState::Deferred {
+            reason: QuitReason::SessionEnd,
+            action: ConsentAction::Exit,
+            mac_no: PendingMacNo::Queued,
+        },
+    );
     assert_eq!(s.pending_reason(), None, "deferred quit must immediately clear pending_reason");
     assert_eq!(
-        effects(step(&mut s, RequestEvent::FlushReply { loop_state: Loop::Idle })),
-        vec![RequestEffect::SendReply { decision: ReplyDecision::Defer }],
+        effects(step(&mut s, ConsentEvent::FlushReply { loop_state: Loop::Idle })),
+        vec![ConsentEffect::SendMacReply { decision: ReplyDecision::Defer }],
     );
-    assert_eq!(s, RequestState::Idle);
-
-    // Second OS quit (User) -> Defer again.
     assert_eq!(
-        effects(step(&mut s, RequestEvent::OsQuitRequested { has_hooks: true, quitting: false, reason: QuitReason::User })),
-        vec![RequestEffect::WakeAndReturnLater],
+        s,
+        QuitConsentState::Deferred {
+            reason: QuitReason::SessionEnd,
+            action: ConsentAction::Exit,
+            mac_no: PendingMacNo::None,
+        },
+    );
+
+    // Cancel clears Deferred back to Idle, then a second OS quit (User) runs cleanly.
+    assert!(effects(step(&mut s, ConsentEvent::CancelQuit)).is_empty());
+    assert_eq!(s, QuitConsentState::Idle);
+
+    assert_eq!(
+        effects(step(&mut s, ConsentEvent::OsQuitRequested { has_hooks: true, quitting: false, reason: QuitReason::User })),
+        vec![ConsentEffect::WakeAndReturnMacLater],
     );
     assert_eq!(s.pending_reason(), Some(QuitReason::User));
     assert_eq!(
-        effects(step(&mut s, RequestEvent::Decided { allow: false })),
-        vec![RequestEffect::ScheduleReply],
+        effects(step(&mut s, ConsentEvent::Decided { allow: false })),
+        vec![ConsentEffect::ScheduleMacReply],
     );
     assert_eq!(
-        effects(step(&mut s, RequestEvent::FlushReply { loop_state: Loop::Idle })),
-        vec![RequestEffect::SendReply { decision: ReplyDecision::Defer }],
+        effects(step(&mut s, ConsentEvent::FlushReply { loop_state: Loop::Idle })),
+        vec![ConsentEffect::SendMacReply { decision: ReplyDecision::Defer }],
     );
-    assert_eq!(s, RequestState::Idle);
-
-    // Later programmatic quit while Idle does not suppress exit or schedule a native reply.
-    assert!(effects(step(&mut s, RequestEvent::ProgrammaticQuit)).is_empty());
-    assert_eq!(s, RequestState::Idle);
 }
 
 #[test]
-fn duplicate_os_quit_while_pending_coalesces_and_upgrades_reason_to_session_end() {
-    let mut s = RequestState::Idle;
+fn duplicate_os_quits_coalesce_and_promote_reason_without_extra_wakes() {
+    let mut s = QuitConsentState::Idle;
     assert_eq!(
-        effects(step(&mut s, RequestEvent::OsQuitRequested { has_hooks: true, quitting: false, reason: QuitReason::User })),
-        vec![RequestEffect::WakeAndReturnLater],
+        effects(step(&mut s, ConsentEvent::OsQuitRequested { has_hooks: true, quitting: false, reason: QuitReason::User })),
+        vec![ConsentEffect::WakeAndReturnMacLater],
     );
-    // Duplicate SessionEnd while Asking upgrades reason without double-waking.
     assert_eq!(
-        effects(step(&mut s, RequestEvent::OsQuitRequested { has_hooks: true, quitting: false, reason: QuitReason::SessionEnd })),
-        vec![RequestEffect::ReturnLater],
+        effects(step(&mut s, ConsentEvent::OsQuitRequested { has_hooks: true, quitting: false, reason: QuitReason::SessionEnd })),
+        vec![ConsentEffect::ReturnMacLater],
     );
-    assert_eq!(s, RequestState::Asking { reason: QuitReason::SessionEnd });
+    assert_eq!(
+        s,
+        QuitConsentState::Asking {
+            reason: QuitReason::SessionEnd,
+            action: ConsentAction::Exit,
+            mac: MacReply::Open,
+        },
+    );
 
-    // Duplicate while ReplyQueued(Defer).
+    let _ = step(&mut s, ConsentEvent::Decided { allow: false });
     assert_eq!(
-        effects(step(&mut s, RequestEvent::Decided { allow: false })),
-        vec![RequestEffect::ScheduleReply],
+        effects(step(&mut s, ConsentEvent::OsQuitRequested { has_hooks: true, quitting: false, reason: QuitReason::User })),
+        vec![ConsentEffect::ReturnMacLater],
     );
+    assert!(effects(step(&mut s, ConsentEvent::FlushReply { loop_state: Loop::Handling })).is_empty());
     assert_eq!(
-        effects(step(&mut s, RequestEvent::OsQuitRequested { has_hooks: true, quitting: false, reason: QuitReason::User })),
-        vec![RequestEffect::ReturnLater],
+        s,
+        QuitConsentState::Deferred {
+            reason: QuitReason::SessionEnd,
+            action: ConsentAction::Exit,
+            mac_no: PendingMacNo::WaitingForIdle,
+        },
     );
-    assert_eq!(s, RequestState::ReplyQueued { decision: ReplyDecision::Defer });
-
-    // Duplicate while WaitingForIdle(Defer).
-    assert!(effects(step(&mut s, RequestEvent::FlushReply { loop_state: Loop::Handling })).is_empty());
-    assert_eq!(s, RequestState::WaitingForIdle { decision: ReplyDecision::Defer });
+    assert_eq!(effects(step(&mut s, ConsentEvent::LoopIdle)), vec![ConsentEffect::ScheduleMacReply]);
     assert_eq!(
-        effects(step(&mut s, RequestEvent::OsQuitRequested { has_hooks: true, quitting: false, reason: QuitReason::User })),
-        vec![RequestEffect::ReturnLater],
+        effects(step(&mut s, ConsentEvent::FlushReply { loop_state: Loop::Idle })),
+        vec![ConsentEffect::SendMacReply { decision: ReplyDecision::Defer }],
     );
-    assert_eq!(s, RequestState::WaitingForIdle { decision: ReplyDecision::Defer });
 }
 
 #[test]
-fn flush_while_handling_defers_until_outermost_handling_drops_and_replies_once() {
-    let mut s = RequestState::Idle;
-    let _ = step(&mut s, RequestEvent::OsQuitRequested { has_hooks: true, quitting: false, reason: QuitReason::User });
-    let _ = step(&mut s, RequestEvent::Decided { allow: true });
+fn flush_during_handling_waits_for_loop_idle_then_reschedules_once() {
+    let mut s = QuitConsentState::Idle;
+    let _ = step(&mut s, ConsentEvent::OsQuitRequested { has_hooks: true, quitting: false, reason: QuitReason::User });
+    let _ = step(&mut s, ConsentEvent::Decided { allow: true });
 
-    // Block fires while winit handler is active: transitions to WaitingForIdle without replying.
-    assert!(effects(step(&mut s, RequestEvent::FlushReply { loop_state: Loop::Handling })).is_empty());
-    assert_eq!(s, RequestState::WaitingForIdle { decision: ReplyDecision::Allow(QuitReason::User) });
-
-    // A stale flush while WaitingForIdle changes nothing.
-    assert!(effects(step(&mut s, RequestEvent::FlushReply { loop_state: Loop::Idle })).is_empty());
-    assert_eq!(s, RequestState::WaitingForIdle { decision: ReplyDecision::Allow(QuitReason::User) });
-
-    // Outermost Handling guard drops -> re-schedules common-mode block.
+    assert!(effects(step(&mut s, ConsentEvent::FlushReply { loop_state: Loop::Handling })).is_empty());
     assert_eq!(
-        effects(step(&mut s, RequestEvent::LoopIdle)),
-        vec![RequestEffect::ScheduleReply],
+        s,
+        QuitConsentState::MacReplying {
+            decision: ReplyDecision::Allow(QuitReason::User),
+            phase: MacFlushPhase::WaitingForIdle,
+        },
     );
-    assert_eq!(s, RequestState::ReplyQueued { decision: ReplyDecision::Allow(QuitReason::User) });
-
-    // Second LoopIdle while already ReplyQueued does not double-schedule.
-    assert!(effects(step(&mut s, RequestEvent::LoopIdle)).is_empty());
-
-    // Now block runs while Idle -> replies YES once with preserved reason.
+    assert!(effects(step(&mut s, ConsentEvent::FlushReply { loop_state: Loop::Idle })).is_empty());
+    assert_eq!(effects(step(&mut s, ConsentEvent::LoopIdle)), vec![ConsentEffect::ScheduleMacReply]);
+    assert!(effects(step(&mut s, ConsentEvent::LoopIdle)).is_empty());
     assert_eq!(
-        effects(step(&mut s, RequestEvent::FlushReply { loop_state: Loop::Idle })),
-        vec![RequestEffect::SendReply { decision: ReplyDecision::Allow(QuitReason::User) }],
+        effects(step(&mut s, ConsentEvent::FlushReply { loop_state: Loop::Idle })),
+        vec![ConsentEffect::SendMacReply { decision: ReplyDecision::Allow(QuitReason::User) }],
     );
-    assert_eq!(s, RequestState::Idle);
+    assert_eq!(s, QuitConsentState::Idle);
 }
 
 #[test]
-fn programmatic_quit_overrides_asking_reply_queued_and_waiting_for_idle() {
-    // 1. Tx::quit() called inside on_quit_request (while Asking with SessionEnd), before Decided(false).
-    let mut s = RequestState::Idle;
-    let _ = step(&mut s, RequestEvent::OsQuitRequested { has_hooks: true, quitting: false, reason: QuitReason::SessionEnd });
+fn clean_update_handoff_approves_and_exits_with_update_reason_without_reasking() {
+    // 1. With on_quit_request hooks registered: Asking -> Decided(true) -> HandoffApproved -> quit().
+    let mut s = QuitConsentState::Idle;
+    let tok = ConsentToken(7);
     assert_eq!(
-        effects(step(&mut s, RequestEvent::ProgrammaticQuit)),
-        vec![RequestEffect::ScheduleReply, RequestEffect::SuppressExit],
+        effects(step(
+            &mut s,
+            ConsentEvent::AppQuitRequested {
+                has_hooks: true,
+                quitting: false,
+                reason: QuitReason::Update,
+                action: ConsentAction::Handoff { token: tok },
+            },
+        )),
+        vec![ConsentEffect::WakeLoop],
     );
-    assert_eq!(s, RequestState::ReplyQueued { decision: ReplyDecision::Allow(QuitReason::SessionEnd) });
-    // Subsequent Decided(false) from the hook returning Defer cannot downgrade or double-schedule.
-    assert!(effects(step(&mut s, RequestEvent::Decided { allow: false })).is_empty());
-    assert_eq!(s, RequestState::ReplyQueued { decision: ReplyDecision::Allow(QuitReason::SessionEnd) });
+    assert_eq!(s.pending_reason(), Some(QuitReason::Update));
     assert_eq!(
-        effects(step(&mut s, RequestEvent::FlushReply { loop_state: Loop::Idle })),
-        vec![RequestEffect::SendReply { decision: ReplyDecision::Allow(QuitReason::SessionEnd) }],
-    );
-    assert_eq!(s, RequestState::Idle);
-
-    // 2. ProgrammaticQuit while ReplyQueued(Defer) upgrades to Allow(User) (not stale SessionEnd).
-    let _ = step(&mut s, RequestEvent::OsQuitRequested { has_hooks: true, quitting: false, reason: QuitReason::SessionEnd });
-    let _ = step(&mut s, RequestEvent::Decided { allow: false });
-    assert_eq!(
-        effects(step(&mut s, RequestEvent::ProgrammaticQuit)),
-        vec![RequestEffect::SuppressExit],
-    );
-    assert_eq!(s, RequestState::ReplyQueued { decision: ReplyDecision::Allow(QuitReason::User) });
-    assert_eq!(
-        effects(step(&mut s, RequestEvent::FlushReply { loop_state: Loop::Idle })),
-        vec![RequestEffect::SendReply { decision: ReplyDecision::Allow(QuitReason::User) }],
-    );
-    assert_eq!(s, RequestState::Idle);
-
-    // 3. ProgrammaticQuit while WaitingForIdle(Defer) upgrades to Allow(User).
-    let _ = step(&mut s, RequestEvent::OsQuitRequested { has_hooks: true, quitting: false, reason: QuitReason::User });
-    let _ = step(&mut s, RequestEvent::Decided { allow: false });
-    let _ = step(&mut s, RequestEvent::FlushReply { loop_state: Loop::Handling });
-    assert_eq!(
-        effects(step(&mut s, RequestEvent::ProgrammaticQuit)),
-        vec![RequestEffect::SuppressExit],
-    );
-    assert_eq!(s, RequestState::WaitingForIdle { decision: ReplyDecision::Allow(QuitReason::User) });
-    assert_eq!(
-        effects(step(&mut s, RequestEvent::LoopIdle)),
-        vec![RequestEffect::ScheduleReply],
+        effects(step(&mut s, ConsentEvent::Decided { allow: true })),
+        vec![ConsentEffect::ResolveToken { token: tok, allow: true }],
     );
     assert_eq!(
-        effects(step(&mut s, RequestEvent::FlushReply { loop_state: Loop::Idle })),
-        vec![RequestEffect::SendReply { decision: ReplyDecision::Allow(QuitReason::User) }],
+        s,
+        QuitConsentState::HandoffApproved {
+            reason: QuitReason::Update,
+            mac_no: PendingMacNo::None,
+        },
     );
-    assert_eq!(s, RequestState::Idle);
-}
-
-#[test]
-fn wake_failed_falls_back_to_terminate_now_and_resets_to_idle() {
-    let mut s = RequestState::Idle;
-    let _ = step(&mut s, RequestEvent::OsQuitRequested { has_hooks: true, quitting: false, reason: QuitReason::SessionEnd });
-    assert_eq!(s, RequestState::Asking { reason: QuitReason::SessionEnd });
-    assert_eq!(
-        effects(step(&mut s, RequestEvent::WakeFailed)),
-        vec![RequestEffect::ReturnNow],
-    );
-    assert_eq!(s, RequestState::Idle);
+    // During normal rendering while updater prepares, quit_reason() is None.
     assert_eq!(s.pending_reason(), None);
-    // WakeFailed in Idle is a no-op.
-    assert!(effects(step(&mut s, RequestEvent::WakeFailed)).is_empty());
+
+    // Updater calls quit() -> carries QuitReason::Update directly into ExecuteAction with zero MacReply.
+    assert_eq!(
+        effects(step(&mut s, ConsentEvent::ProgrammaticQuit { after: After::Exit })),
+        vec![ConsentEffect::ExecuteAction {
+            reason: QuitReason::Update,
+            action: ConsentAction::Exit,
+        }],
+    );
+    assert_eq!(s, QuitConsentState::Idle);
+
+    // 2. Without hooks: immediately transitions to HandoffApproved and resolves token(true).
+    let tok2 = ConsentToken(8);
+    assert_eq!(
+        effects(step(
+            &mut s,
+            ConsentEvent::AppQuitRequested {
+                has_hooks: false,
+                quitting: false,
+                reason: QuitReason::Update,
+                action: ConsentAction::Handoff { token: tok2 },
+            },
+        )),
+        vec![ConsentEffect::ResolveToken { token: tok2, allow: true }],
+    );
+    assert_eq!(
+        s,
+        QuitConsentState::HandoffApproved {
+            reason: QuitReason::Update,
+            mac_no: PendingMacNo::None,
+        },
+    );
+    // Cancel from HandoffApproved returns cleanly to Idle without re-firing token.
+    assert!(effects(step(&mut s, ConsentEvent::CancelQuit)).is_empty());
+    assert_eq!(s, QuitConsentState::Idle);
 }
 
 #[test]
-fn step_with_cleanup_wakes_only_on_interactive_quit_when_only_cleanup_hooks_exist() {
-    let mut s = RequestState::Idle;
-    // SessionEnd with only cleanup hooks (no on_quit_request) returns ReturnNow immediately.
-    assert_eq!(
-        effects(step_with_cleanup(
-            &mut s,
-            RequestEvent::OsQuitRequested { has_hooks: true, quitting: false, reason: QuitReason::SessionEnd },
-            false,
-            true,
-            false,
-        )),
-        vec![RequestEffect::ReturnNow],
+fn deferred_handoff_preserves_token_across_save_and_quit_chaining_and_cancels_cleanly() {
+    let mut s = QuitConsentState::Idle;
+    let tok = ConsentToken(42);
+    let _ = step(
+        &mut s,
+        ConsentEvent::AppQuitRequested {
+            has_hooks: true,
+            quitting: false,
+            reason: QuitReason::Update,
+            action: ConsentAction::Handoff { token: tok },
+        },
     );
-    assert_eq!(s, RequestState::Idle);
+    // Window 2 defers: stay in Deferred, do NOT resolve token, pending_reason == None, no MacReply.
+    assert!(effects(step(&mut s, ConsentEvent::Decided { allow: false })).is_empty());
+    assert_eq!(
+        s,
+        QuitConsentState::Deferred {
+            reason: QuitReason::Update,
+            action: ConsentAction::Handoff { token: tok },
+            mac_no: PendingMacNo::None,
+        },
+    );
+    assert_eq!(s.pending_reason(), None);
 
-    // Interactive User quit with only cleanup hooks wakes loop and returns NSTerminateLater.
+    // Window 2 saves & calls tx.request_quit() -> resumes Asking with Handoff & Update preserved.
     assert_eq!(
-        effects(step_with_cleanup(
+        effects(step(
             &mut s,
-            RequestEvent::OsQuitRequested { has_hooks: true, quitting: false, reason: QuitReason::User },
-            false,
-            true,
-            false,
+            ConsentEvent::AppQuitRequested {
+                has_hooks: true,
+                quitting: false,
+                reason: QuitReason::User,
+                action: ConsentAction::Exit,
+            },
         )),
-        vec![RequestEffect::WakeAndReturnLater],
+        vec![ConsentEffect::WakeLoop],
     );
-    assert_eq!(s, RequestState::Asking { reason: QuitReason::User });
+    assert_eq!(
+        s,
+        QuitConsentState::Asking {
+            reason: QuitReason::Update,
+            action: ConsentAction::Handoff { token: tok },
+            mac: MacReply::None,
+        },
+    );
+
+    // Window 3 is also dirty -> defers again, still keeping token unresolved.
+    assert!(effects(step(&mut s, ConsentEvent::Decided { allow: false })).is_empty());
+
+    // Window 3 saves & calls tx.quit() (ProgrammaticQuit) -> resumes Asking with Handoff & SuppressExit.
+    assert_eq!(
+        effects(step(&mut s, ConsentEvent::ProgrammaticQuit { after: After::Exit })),
+        vec![ConsentEffect::WakeLoop, ConsentEffect::SuppressExit],
+    );
+    assert_eq!(
+        s,
+        QuitConsentState::Asking {
+            reason: QuitReason::Update,
+            action: ConsentAction::Handoff { token: tok },
+            mac: MacReply::None,
+        },
+    );
+
+    // All windows now allow -> HandoffApproved + ResolveToken(true), zero MacReply.
+    assert_eq!(
+        effects(step(&mut s, ConsentEvent::Decided { allow: true })),
+        vec![ConsentEffect::ResolveToken { token: tok, allow: true }],
+    );
+    assert_eq!(
+        s,
+        QuitConsentState::HandoffApproved {
+            reason: QuitReason::Update,
+            mac_no: PendingMacNo::None,
+        },
+    );
+
+    // Cancel path from Deferred fires ResolveToken(false) and returns to Idle.
+    let mut s2 = QuitConsentState::Idle;
+    let tok_cancel = ConsentToken(99);
+    let _ = step(
+        &mut s2,
+        ConsentEvent::AppQuitRequested {
+            has_hooks: true,
+            quitting: false,
+            reason: QuitReason::Update,
+            action: ConsentAction::Handoff { token: tok_cancel },
+        },
+    );
+    let _ = step(&mut s2, ConsentEvent::Decided { allow: false });
+    assert_eq!(
+        effects(step(&mut s2, ConsentEvent::CancelQuit)),
+        vec![ConsentEffect::ResolveToken { token: tok_cancel, allow: false }],
+    );
+    assert_eq!(s2, QuitConsentState::Idle);
 }
 
 #[test]
-fn step_with_cleanup_coalesces_duplicate_interactive_quit_and_lets_session_end_interrupt() {
-    // 1. Duplicate interactive Cmd+Q during active cleanup wakes loop to reply NO instead of terminating now.
-    let mut s = RequestState::Idle;
+fn deferred_relaunch_upgrades_plain_quit_and_request_quit_into_relaunch() {
+    let mut s = QuitConsentState::Idle;
     assert_eq!(
-        effects(step_with_cleanup(
+        effects(step(
             &mut s,
-            RequestEvent::OsQuitRequested { has_hooks: true, quitting: true, reason: QuitReason::User },
-            false,
-            true,
-            true,
+            ConsentEvent::AppQuitRequested {
+                has_hooks: true,
+                quitting: false,
+                reason: QuitReason::User,
+                action: ConsentAction::Relaunch,
+            },
         )),
-        vec![RequestEffect::WakeAndReturnLater],
+        vec![ConsentEffect::WakeLoop],
     );
-    assert_eq!(s, RequestState::Asking { reason: QuitReason::User });
+    assert!(effects(step(&mut s, ConsentEvent::Decided { allow: false })).is_empty());
 
-    // 2. SessionEnd while Idle during active cleanup returns ReturnNow immediately.
-    let mut s2 = RequestState::Idle;
+    // Resuming with tx.request_quit() keeps ConsentAction::Relaunch.
     assert_eq!(
-        effects(step_with_cleanup(
+        effects(step(
+            &mut s,
+            ConsentEvent::AppQuitRequested {
+                has_hooks: true,
+                quitting: false,
+                reason: QuitReason::User,
+                action: ConsentAction::Exit,
+            },
+        )),
+        vec![ConsentEffect::WakeLoop],
+    );
+    assert_eq!(
+        s,
+        QuitConsentState::Asking {
+            reason: QuitReason::User,
+            action: ConsentAction::Relaunch,
+            mac: MacReply::None,
+        },
+    );
+    // Defer again, then resume via unconditional tx.quit() -> MUST re-enter Asking { Relaunch }
+    // (with WakeLoop + SuppressExit) so remaining dirty windows are never skipped!
+    let _ = step(&mut s, ConsentEvent::Decided { allow: false });
+    assert_eq!(
+        effects(step(&mut s, ConsentEvent::ProgrammaticQuit { after: After::Exit })),
+        vec![ConsentEffect::WakeLoop, ConsentEffect::SuppressExit],
+    );
+    assert_eq!(
+        s,
+        QuitConsentState::Asking {
+            reason: QuitReason::User,
+            action: ConsentAction::Relaunch,
+            mac: MacReply::None,
+        },
+    );
+    // Once remaining hosts allow, Decided(true) executes Relaunch.
+    assert_eq!(
+        effects(step(&mut s, ConsentEvent::Decided { allow: true })),
+        vec![ConsentEffect::ExecuteAction {
+            reason: QuitReason::User,
+            action: ConsentAction::Relaunch,
+        }],
+    );
+    assert_eq!(s, QuitConsentState::Idle);
+}
+
+#[test]
+fn session_end_and_superseded_handoff_cancel_pending_token_with_false() {
+    // 1. OS SessionEnd (e.g. Windows WM_QUERYENDSESSION) cancels Deferred Handoff token.
+    let mut s = QuitConsentState::Idle;
+    let tok1 = ConsentToken(11);
+    let _ = step(
+        &mut s,
+        ConsentEvent::AppQuitRequested {
+            has_hooks: true,
+            quitting: false,
+            reason: QuitReason::Update,
+            action: ConsentAction::Handoff { token: tok1 },
+        },
+    );
+    let _ = step(&mut s, ConsentEvent::Decided { allow: false });
+    assert_eq!(
+        effects(step(&mut s, ConsentEvent::OsSessionEnd)),
+        vec![ConsentEffect::ResolveToken { token: tok1, allow: false }],
+    );
+    assert_eq!(s, QuitConsentState::Idle);
+
+    // 2. macOS logout (OsQuitRequested SessionEnd) cancels Deferred Handoff token and never blocks.
+    let mut s2 = QuitConsentState::Idle;
+    let tok2 = ConsentToken(12);
+    let _ = step(
+        &mut s2,
+        ConsentEvent::AppQuitRequested {
+            has_hooks: true,
+            quitting: false,
+            reason: QuitReason::Update,
+            action: ConsentAction::Handoff { token: tok2 },
+        },
+    );
+    let _ = step(&mut s2, ConsentEvent::Decided { allow: false });
+    assert_eq!(
+        effects(step(
             &mut s2,
-            RequestEvent::OsQuitRequested { has_hooks: true, quitting: true, reason: QuitReason::SessionEnd },
+            ConsentEvent::OsQuitRequested {
+                has_hooks: false,
+                quitting: false,
+                reason: QuitReason::SessionEnd,
+            },
+        )),
+        vec![
+            ConsentEffect::ResolveToken { token: tok2, allow: false },
+            ConsentEffect::ReturnMacNow,
+        ],
+    );
+    assert_eq!(s2, QuitConsentState::Idle);
+
+    // 3. Superseded request_quit_then cancels prior Deferred token with false.
+    let mut s3 = QuitConsentState::Idle;
+    let tok_old = ConsentToken(13);
+    let tok_new = ConsentToken(14);
+    let _ = step(
+        &mut s3,
+        ConsentEvent::AppQuitRequested {
+            has_hooks: true,
+            quitting: false,
+            reason: QuitReason::Update,
+            action: ConsentAction::Handoff { token: tok_old },
+        },
+    );
+    let _ = step(&mut s3, ConsentEvent::Decided { allow: false });
+    assert_eq!(
+        effects(step(
+            &mut s3,
+            ConsentEvent::AppQuitRequested {
+                has_hooks: true,
+                quitting: false,
+                reason: QuitReason::Update,
+                action: ConsentAction::Handoff { token: tok_new },
+            },
+        )),
+        vec![
+            ConsentEffect::ResolveToken { token: tok_old, allow: false },
+            ConsentEffect::WakeLoop,
+        ],
+    );
+    assert_eq!(
+        s3,
+        QuitConsentState::Asking {
+            reason: QuitReason::Update,
+            action: ConsentAction::Handoff { token: tok_new },
+            mac: MacReply::None,
+        },
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn step_with_cleanup_handles_cleanup_only_and_active_cleanup_interrupts() {
+    let mut s = QuitConsentState::Idle;
+    assert_eq!(
+        effects(step_with_cleanup(
+            &mut s,
+            ConsentEvent::OsQuitRequested { has_hooks: true, quitting: false, reason: QuitReason::SessionEnd },
             false,
             true,
-            true,
+            false,
         )),
-        vec![RequestEffect::ReturnNow],
+        vec![ConsentEffect::ReturnMacNow],
     );
-    assert_eq!(s2, RequestState::Idle);
+    assert_eq!(s, QuitConsentState::Idle);
 
-    // 3. SessionEnd while a Defer reply is queued during active cleanup upgrades it to Allow(SessionEnd).
-    let mut s3 = RequestState::ReplyQueued { decision: ReplyDecision::Defer };
+    assert_eq!(
+        effects(step_with_cleanup(
+            &mut s,
+            ConsentEvent::OsQuitRequested { has_hooks: true, quitting: false, reason: QuitReason::User },
+            false,
+            true,
+            false,
+        )),
+        vec![ConsentEffect::WakeAndReturnMacLater],
+    );
+    assert_eq!(
+        s,
+        QuitConsentState::Asking {
+            reason: QuitReason::User,
+            action: ConsentAction::Exit,
+            mac: MacReply::Open,
+        },
+    );
+
+    // Active cleanup + SessionEnd upgrades unflushed Defer to Allow(SessionEnd).
+    let mut s3 = QuitConsentState::Deferred {
+        reason: QuitReason::User,
+        action: ConsentAction::Exit,
+        mac_no: PendingMacNo::Queued,
+    };
     assert_eq!(
         effects(step_with_cleanup(
             &mut s3,
-            RequestEvent::OsQuitRequested { has_hooks: true, quitting: true, reason: QuitReason::SessionEnd },
+            ConsentEvent::OsQuitRequested { has_hooks: true, quitting: true, reason: QuitReason::SessionEnd },
             false,
             true,
             true,
         )),
-        vec![RequestEffect::ReturnLater],
+        vec![ConsentEffect::ReturnMacLater],
     );
-    assert_eq!(s3, RequestState::ReplyQueued { decision: ReplyDecision::Allow(QuitReason::SessionEnd) });
+    assert_eq!(
+        s3,
+        QuitConsentState::MacReplying {
+            decision: ReplyDecision::Allow(QuitReason::SessionEnd),
+            phase: MacFlushPhase::Queued,
+        },
+    );
+}
+
+#[test]
+fn asking_handoff_tx_quit_does_not_approve_ahead_of_remaining_hosts() {
+    let mut s = QuitConsentState::Idle;
+    let tok = ConsentToken(55);
+    let _ = step(
+        &mut s,
+        ConsentEvent::AppQuitRequested {
+            has_hooks: true,
+            quitting: false,
+            reason: QuitReason::Update,
+            action: ConsentAction::Handoff { token: tok },
+        },
+    );
+    // Window 1 calls tx.quit() during Asking: stay Asking with SuppressExit only (no ResolveToken).
+    assert_eq!(
+        effects(step(&mut s, ConsentEvent::ProgrammaticQuit { after: After::Exit })),
+        vec![ConsentEffect::SuppressExit],
+    );
+    assert_eq!(
+        s,
+        QuitConsentState::Asking {
+            reason: QuitReason::Update,
+            action: ConsentAction::Handoff { token: tok },
+            mac: MacReply::None,
+        },
+    );
+    // Window 2 then defers -> transitions to Deferred without firing token.
+    assert!(effects(step(&mut s, ConsentEvent::Decided { allow: false })).is_empty());
+    assert_eq!(
+        s,
+        QuitConsentState::Deferred {
+            reason: QuitReason::Update,
+            action: ConsentAction::Handoff { token: tok },
+            mac_no: PendingMacNo::None,
+        },
+    );
+}
+
+#[test]
+fn consent_action_merge_resume_precedence() {
+    let tok = ConsentToken(5);
+    assert_eq!(ConsentAction::Handoff { token: tok }.merge_resume(After::Exit), ConsentAction::Handoff { token: tok });
+    assert_eq!(ConsentAction::Handoff { token: tok }.merge_resume(After::Relaunch), ConsentAction::Handoff { token: tok });
+    assert_eq!(ConsentAction::Relaunch.merge_resume(After::Exit), ConsentAction::Relaunch);
+    assert_eq!(ConsentAction::Exit.merge_resume(After::Relaunch), ConsentAction::Relaunch);
+    assert_eq!(ConsentAction::CloseLastWindow { slot: 2 }.merge_resume(After::Relaunch), ConsentAction::Relaunch);
+    assert_eq!(ConsentAction::CloseLastWindow { slot: 2 }.merge_resume(After::Exit), ConsentAction::CloseLastWindow { slot: 2 });
+    assert_eq!(ConsentAction::Exit.merge_resume(After::Exit), ConsentAction::Exit);
 }

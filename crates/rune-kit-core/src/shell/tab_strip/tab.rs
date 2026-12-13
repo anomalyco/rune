@@ -3,7 +3,7 @@
 
 use rune::{Anim, Beat, Color, Easing, El, MotionIntent, Sequence, SpringPair, Transition, col, el, icon, row, text};
 
-use super::drag::Lane;
+use super::drag::{DROP_ONTO_DRAGGED_OPACITY, DROP_ONTO_DRAGGED_SCALE, DROP_TARGET_BORDER_WIDTH, DROP_TARGET_FILL_ALPHA, Lane};
 use super::layout::{Strip, TabBind, TabBindCtx, TabItemCore};
 use super::{TabDensity, TabItemStatus};
 use crate::{ControlSize, Kit};
@@ -56,7 +56,7 @@ pub(super) struct Place {
     pub group_accent: Option<Color>,
     /// Its width across a horizontal strip; `None` fills a vertical one.
     pub width: Option<f32>,
-    /// Sized to its intrinsic label width (`TabOverflow::Scroll` in horizontal orientation).
+    /// Sized to its intrinsic label width (`TabOverflow::Scroll` or `TabStrip::intrinsic_widths` horizontally).
     pub content_width: bool,
     pub density: TabDensity,
     pub active: bool,
@@ -95,12 +95,17 @@ pub(super) fn build(item: TabItemCore<'_>, at: Place, prev: Option<&str>, st: &S
     let icon_only = at.density == TabDensity::IconOnly;
     let dotted = matches!(status, Some(TabItemStatus::Attention | TabItemStatus::Unread | TabItemStatus::Failed));
     let busy = status == Some(TabItemStatus::Busy);
+    let saved = status == Some(TabItemStatus::Saved);
     let closable = item.closable && !item.pinned && bind.has_close() && !editing;
     let two_line = vertical && item.subtitle.is_some();
 
-    // The tab paints the window's deep background under an overlay: pressed while it's the
-    // active or dragged one, the hover wash under the pointer.
-    let overlay = if at.active || lifted || editing {
+    let item_allows_drop_onto = item.allow_drop_onto.unwrap_or(st.allow_drop_onto);
+    let drop_onto_target = !lifted && item_allows_drop_onto && (st.drag.drop_onto_target() == Some(at.index) || st.drag.incoming_target() == Some(at.index));
+    // The tab paints the window's deep background under an overlay: accent tint when targeted for
+    // drop-onto, pressed while it's the active or dragged one, the hover wash under the pointer.
+    let overlay = if drop_onto_target {
+        c.bg_accent.alpha(DROP_TARGET_FILL_ALPHA)
+    } else if at.active || lifted || editing {
         c.pressed
     } else if item.marked {
         c.hover
@@ -114,10 +119,16 @@ pub(super) fn build(item: TabItemCore<'_>, at: Place, prev: Option<&str>, st: &S
     // The keyboard ring goes on the pill, inside it: the strip scrolls and would clip a ring
     // drawn outside, and a vertical slot reaches into the gaps (`tabs.css`, opencode#64909).
     let mut pill = row().key("pill").w_full().h(h).radius(RADIUS).center_y().focus_ring(2.0, -2.0, c.border_focus);
-    pill = if lifted { grounded(pill, composite, RADIUS) } else { pill.fill(if at.active || editing || item.marked { overlay } else { Color::TRANSPARENT }) };
+    pill = if lifted {
+        grounded(pill, composite, RADIUS)
+    } else if drop_onto_target {
+        pill.fill(overlay).border(DROP_TARGET_BORDER_WIDTH, c.border_focus)
+    } else {
+        pill.fill(if at.active || editing || item.marked { overlay } else { Color::TRANSPARENT })
+    };
     // The hover wash, instant as the web's `:hover` is: the slot's own on a horizontal tab; a
     // vertical slot reaches into the gaps, so its pill carries the wash as a layer.
-    let washes = !at.active && !lifted && !editing && !item.marked;
+    let washes = !at.active && !lifted && !editing && !item.marked && !drop_onto_target;
     if vertical {
         // Mounted whatever the state, so a press that lifts the tab doesn't cut it away.
         pill = pill.child(hidden(el().key("hover").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).radius(RADIUS).fill(c.hover).group_opacity(0.0, if washes { 1.0 } else { 0.0 })));
@@ -128,8 +139,8 @@ pub(super) fn build(item: TabItemCore<'_>, at: Place, prev: Option<&str>, st: &S
         (false, false) => pill.px(6.0).gap(6.0),
     };
 
-    // A busy icon-only tab spins in its avatar's place.
-    let lead = match icon_only && busy {
+    // A busy or saved icon-only tab draws its mark in the centered slot over the avatar.
+    let lead = match icon_only && (busy || saved) {
         true => row().key("avatar").size(k.text_size(16.0), k.text_size(16.0)),
         false => lead(item.avatar, item.icon, at.active, icon_only && dotted, status, k),
     };
@@ -278,6 +289,7 @@ pub(super) fn build(item: TabItemCore<'_>, at: Place, prev: Option<&str>, st: &S
         // It follows the pointer exactly, over its neighbours.
         slot = slot.raise().offset_motion(Anim::INSTANT);
     }
+    let dropping_onto = tab_lifted && !torn && st.drag.drop_onto_target().is_some();
     if torn && st.drag.handed_off() {
         // Its own window shows it now, under the pointer: the strip only keeps the gesture.
         slot = slot.opacity(0.0).opacity_motion(rune::Spring::NONE).motion_intent(MotionIntent::CUT);
@@ -286,14 +298,24 @@ pub(super) fn build(item: TabItemCore<'_>, at: Place, prev: Option<&str>, st: &S
         slot = slot.opacity(0.0).opacity_motion(rune::Spring::NONE).offset(0.0, 0.0).motion_intent(MotionIntent::CUT);
     } else if torn {
         slot = lift(slot);
+    } else if dropping_onto {
+        // Dim and subtly tuck the raised dragged tab while latched onto a drop-onto target so the
+        // target tab's accent tint and `border_focus` ring remain clearly visible underneath.
+        slot = slot
+            .opacity(DROP_ONTO_DRAGGED_OPACITY)
+            .scale(DROP_ONTO_DRAGGED_SCALE)
+            .scale_motion(rune_motion::motion::SNAP);
     }
     if !editing {
         let lock = at.width.filter(|_| st.horizontal_lock).unwrap_or(0.0);
+        let ratio_lock = st.shrink_ratio.filter(|_| st.horizontal_lock);
         slot = bind.bind_tab(slot, TabBindCtx {
             id: &id,
             lane: at.lane,
             vertical,
             lock,
+            ratio_lock,
+            click_slop: st.drag_threshold,
             closable,
             select_early: st.select_on_drag_start,
             active: at.active,

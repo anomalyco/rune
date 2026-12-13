@@ -266,6 +266,12 @@ impl HandlersRare {
                 .saturating_add(rc_closure_bytes_dedup(&scm.on_action, seen));
             sealed_count += 2;
         }
+        if let Some(sm) = self.selection_menu.as_deref() {
+            sealed_bytes = sealed_bytes
+                .saturating_add(rc_closure_bytes_dedup(&sm.build, seen))
+                .saturating_add(rc_closure_bytes_dedup(&sm.on_pick, seen));
+            sealed_count += 2;
+        }
         if let Some(obs) = self.on_intersection.as_deref() {
             sealed_bytes = sealed_bytes.saturating_add(rc_closure_bytes_dedup(&obs.handler, seen));
             sealed_count += 1;

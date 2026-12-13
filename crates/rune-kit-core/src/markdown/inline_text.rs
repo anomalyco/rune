@@ -387,6 +387,7 @@ impl InlineDecorations {
 
 type InlineTextFn = Rc<dyn Fn(&InlineTextCtx<'_>, &str) -> InlineDecorations>;
 
+#[derive(Clone)]
 pub(super) struct InlineTextWire {
     pub(super) run: InlineTextFn,
     pub(super) type_id: TypeId,

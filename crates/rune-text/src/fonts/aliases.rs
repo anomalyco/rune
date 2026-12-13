@@ -122,6 +122,20 @@ impl FamilyAliases {
         }
     }
 
+    /// Heap bytes owned by the shared alias table (`0` when private).
+    pub(crate) fn shared_heap_bytes(&self) -> usize {
+        match &self.inner {
+            FamilyAliasesInner::Private(_) => 0,
+            FamilyAliasesInner::Shared(shared) => {
+                if shared.count.load(Ordering::Acquire) == 0 {
+                    return 0;
+                }
+                let guard = shared.by_lower.read().unwrap_or_else(|e| e.into_inner());
+                alias_map_heap_bytes(&guard.map)
+            }
+        }
+    }
+
     /// Number of recorded aliases; strictly monotonic because aliases are insert-only.
     pub(crate) fn len(&self) -> usize {
         match &self.inner {

@@ -123,13 +123,23 @@ pub(crate) struct AnimatedIcons {
 
 impl AnimatedIcons {
     #[inline]
+    pub(crate) fn estimated_bytes(&self) -> usize {
+        let ov = self.scratch_overrides.capacity().saturating_mul(std::mem::size_of::<NodeOverrides>())
+            .saturating_add(self.scratch_overrides.iter().map(NodeOverrides::heap_bytes).sum::<usize>());
+        let sc = self.scratch_scopes.capacity().saturating_mul(std::mem::size_of::<RenderScope>());
+        let scratch = self.scratch_cov.capacity()
+            .saturating_add(self.scratch_probe_cov.capacity())
+            .saturating_add(self.scratch_buf.capacity())
+            .saturating_add(self.scratch_layers.bytes())
+            .saturating_add(ov)
+            .saturating_add(sc);
+        self.plan_bytes.saturating_add(self.cov_bytes).saturating_add(scratch)
+    }
+
+    #[inline]
     fn sync_gauge(&mut self) {
         if !procwatch::gauges_enabled() { return; }
-        let ov = self.scratch_overrides.capacity() * std::mem::size_of::<NodeOverrides>()
-            + self.scratch_overrides.iter().map(NodeOverrides::heap_bytes).sum::<usize>();
-        let sc = self.scratch_scopes.capacity() * std::mem::size_of::<RenderScope>();
-        let scratch = self.scratch_cov.capacity() + self.scratch_probe_cov.capacity() + self.scratch_buf.capacity() + self.scratch_layers.bytes() + ov + sc;
-        self.gauge.set(self.plan_bytes.saturating_add(self.cov_bytes).saturating_add(scratch));
+        self.gauge.set(self.estimated_bytes());
     }
 
     #[cfg(test)]

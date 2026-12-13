@@ -23,6 +23,7 @@ mod keymap;
 mod keys;
 mod pick;
 mod press;
+mod quit;
 mod rects;
 mod scroll;
 #[cfg(any(test, feature = "test-support"))]
@@ -186,6 +187,10 @@ pub struct Tx {
     pub(crate) t: f64,
     /// `Tx::scale` (0 when unset on `Tx::default()`, which reads as 1.0).
     pub(crate) scale: f32,
+    /// `Tx::press_clicks` (1-based consecutive pointer press count; 0 outside pointer presses).
+    pub(crate) press_clicks: u32,
+    /// `Tx::double_click_interval` (0 when unset on `Tx::default()`, which reads as 0.5).
+    pub(crate) double_click_interval: f64,
     /// Requests few handlers make, boxed the first time one is asked for ([`Tx::cold_mut`]).
     /// `None` on `Tx::default()`, and on the `Tx` the runtime hands a handler unless a motion or
     /// tooling trace is attached (its trace calls live here).

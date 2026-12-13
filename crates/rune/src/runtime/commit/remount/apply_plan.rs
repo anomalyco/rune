@@ -130,7 +130,12 @@ impl Measurement<'_> {
                         can_skip_solve = false;
                         break;
                     }
-                    if n.input.is_some() || spec.cold.advance_in.is_some() {
+                    let mid_reflow = self
+                        .reflow_widths
+                        .filter(|m| !m.is_empty())
+                        .and_then(|m| m.get(&n.id))
+                        .is_some_and(|r| r.live || r.width != n.local.w);
+                    if n.input.is_some() || spec.cold.advance_in.is_some() || mid_reflow {
                         if spec.redacted {
                             can_skip_solve = false;
                             break;
@@ -372,7 +377,7 @@ impl Measurement<'_> {
                             measure::collect_virtual_inputs(&row, &plan.path, i, plan.inert, self.virtual_inputs);
                             if plan.pinned.contains(&i) {
                                 let before = v.selection.pins.texts().len();
-                                selectable::virtual_selection::collect_row_into_pins(
+                                selectable::virtual_selection::collect_row_into_pins_with_state(
                                     &mut v.selection.pins,
                                     &row,
                                     &plan.path,
@@ -381,6 +386,7 @@ impl Measurement<'_> {
                                     plan.list_group.as_deref(),
                                     plan.inert,
                                     plan.selection_off,
+                                    state,
                                 );
                                 if let Some(fm) = self.frozen_texts && let Some((texts, _)) = v.selection.pins.text_buffers() {
                                     selectable::freeze::apply_frozen_offscreen(&row, &plan.path, &v.keys[i], plan.freeze_while_selected, plan.in_secure, fm, &mut texts[before..]);
@@ -393,7 +399,7 @@ impl Measurement<'_> {
                             }
                             let row = build_indexed_row(&plan.rows, state, &plan.path, &v.keys[i], i, enclosing, self.key_diagnostics);
                             let before = v.selection.pins.texts().len();
-                            selectable::virtual_selection::collect_row_into_pins(
+                            selectable::virtual_selection::collect_row_into_pins_with_state(
                                 &mut v.selection.pins,
                                 &row,
                                 &plan.path,
@@ -402,6 +408,7 @@ impl Measurement<'_> {
                                 plan.list_group.as_deref(),
                                 plan.inert,
                                 plan.selection_off,
+                                state,
                             );
                             if let Some(fm) = self.frozen_texts && let Some((texts, _)) = v.selection.pins.text_buffers() {
                                 selectable::freeze::apply_frozen_offscreen(&row, &plan.path, &v.keys[i], plan.freeze_while_selected, plan.in_secure, fm, &mut texts[before..]);

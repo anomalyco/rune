@@ -33,6 +33,68 @@ pub(crate) enum Activation {
     Minimize,
 }
 
+/// One-shot callback wrapper for [`AppHandle::request_quit_then`] that reports `false` if dropped
+/// unresolved (for example when a host closes or another request supersedes it). Always drop
+/// outside any queue mutex.
+pub(crate) struct QuitDecisionCallback(Option<Box<dyn FnOnce(bool) + Send>>);
+
+impl QuitDecisionCallback {
+    pub(crate) fn new(f: Box<dyn FnOnce(bool) + Send>) -> Self {
+        Self(Some(f))
+    }
+
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn into_inner(mut self) -> Option<Box<dyn FnOnce(bool) + Send>> {
+        self.0.take()
+    }
+
+    #[cfg_attr(not(any(target_arch = "wasm32", feature = "tooling", debug_assertions, test)), allow(dead_code))]
+    pub(crate) fn resolve(mut self, allow: bool) {
+        if let Some(f) = self.0.take() {
+            f(allow);
+        }
+    }
+}
+
+impl Drop for QuitDecisionCallback {
+    fn drop(&mut self) {
+        if let Some(f) = self.0.take() {
+            f(false);
+        }
+    }
+}
+
+/// Consent-gated quit, relaunch, update handoff, or cancellation queued through [`AppHandle`].
+pub(crate) enum HandleQuitConsent {
+    Request { after: crate::quit::After, reason: crate::QuitReason },
+    Handoff { reason: crate::QuitReason, on_decision: QuitDecisionCallback },
+    Cancel,
+}
+
+fn replace_handle_quit_consent(
+    slot: &mut Option<HandleQuitConsent>,
+    next: HandleQuitConsent,
+) -> Option<HandleQuitConsent> {
+    match (slot.as_mut(), next) {
+        (
+            Some(HandleQuitConsent::Request { after: a1, reason: r1 }),
+            HandleQuitConsent::Request { after: a2, reason: r2 },
+        ) => {
+            *a1 = (*a1).max(a2);
+            *r1 = r1.merge(r2);
+            None
+        }
+        (
+            Some(HandleQuitConsent::Handoff { reason: r1, .. }),
+            HandleQuitConsent::Request { reason: r2, .. },
+        ) => {
+            *r1 = r1.merge(r2);
+            None
+        }
+        (_, next) => slot.replace(next),
+    }
+}
+
 /// The non-generic part of [`Requests<S>`], drained by the window host.
 #[derive(Default)]
 pub(crate) struct WindowRequests {
@@ -49,6 +111,8 @@ pub(crate) struct WindowRequests {
     pub place: Option<crate::windows::PlaceRequest>,
     /// `AppHandle::quit` or `AppHandle::relaunch`, and what follows the exit.
     pub quit: Option<crate::quit::After>,
+    /// Consent-gated quit, relaunch, update handoff, or cancel queued via `AppHandle`.
+    pub quit_consent: Option<HandleQuitConsent>,
     /// `AppHandle::wake` asked for `poll`.
     pub woken: bool,
     /// `AppHandle::wake_urgent` asked for one-shot urgent frame admission on macOS.
@@ -84,7 +148,7 @@ impl WindowRequests {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn poll_only(&self) -> bool {
         !self.urgent && !self.asks_window() && self.dock.is_none()
-            && self.color_scheme.is_none() && self.quit.is_none()
+            && self.color_scheme.is_none() && self.quit.is_none() && self.quit_consent.is_none()
     }
 }
 
@@ -124,9 +188,19 @@ impl Default for OverlayQueue {
     }
 }
 
+struct SharedCoreId(u64);
+
+impl Default for SharedCoreId {
+    fn default() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
 /// Non-generic shared state backing [`AppHandle<S>`] and the window host.
 #[derive(Default)]
 pub(crate) struct SharedCore {
+    id: SharedCoreId,
     requests: Mutex<WindowRequests>,
     pub(super) wake: Mutex<Option<crate::runtime::Waker>>,
     /// Published by the window host for `AppHandle::is_visible` / `window_error`.
@@ -161,6 +235,12 @@ pub(crate) struct SharedCore {
 }
 
 impl SharedCore {
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    #[inline]
+    pub(crate) fn id(&self) -> u64 {
+        self.id.0
+    }
+
     #[inline]
     pub(crate) fn is_closed(&self) -> bool {
         self.closed.load(Ordering::Acquire)
@@ -174,7 +254,6 @@ impl SharedCore {
 
     /// Closes this core's queues and waker once its host finishes, dropping pending and later
     /// requests without clearing `window_error`.
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn close_host(&self) {
         self.closed.store(true, Ordering::Release);
         self.visible.store(false, Ordering::Release);
@@ -292,6 +371,54 @@ impl SharedCore {
         self.request(|q| q.quit = Some(crate::quit::After::Relaunch));
     }
 
+    fn push_quit_consent(&self, next: HandleQuitConsent) {
+        if self.is_closed() {
+            drop(next);
+            return;
+        }
+        let superseded = {
+            let mut q = self.requests.lock().unwrap();
+            if self.is_closed() {
+                Some(next)
+            } else {
+                replace_handle_quit_consent(&mut q.quit_consent, next)
+            }
+        };
+        drop(superseded);
+        if !self.is_closed() {
+            self.wake();
+        }
+    }
+
+    pub(crate) fn request_quit(&self) {
+        self.push_quit_consent(HandleQuitConsent::Request {
+            after: crate::quit::After::Exit,
+            reason: crate::QuitReason::User,
+        });
+    }
+
+    pub(crate) fn request_relaunch(&self) {
+        self.push_quit_consent(HandleQuitConsent::Request {
+            after: crate::quit::After::Relaunch,
+            reason: crate::QuitReason::User,
+        });
+    }
+
+    pub(crate) fn request_quit_then(
+        &self,
+        reason: crate::QuitReason,
+        on_decision: Box<dyn FnOnce(bool) + Send>,
+    ) {
+        self.push_quit_consent(HandleQuitConsent::Handoff {
+            reason,
+            on_decision: QuitDecisionCallback::new(on_decision),
+        });
+    }
+
+    pub(crate) fn cancel_quit(&self) {
+        self.push_quit_consent(HandleQuitConsent::Cancel);
+    }
+
     pub(crate) fn set_dock_icon(&self, visible: bool) {
         self.request(|q| q.dock = Some(visible));
     }
@@ -394,6 +521,12 @@ impl SharedCore {
 
     pub(crate) fn asks_window(&self) -> bool {
         self.requests.lock().unwrap().asks_window()
+    }
+
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn has_quit_or_consent(&self) -> bool {
+        let q = self.requests.lock().unwrap();
+        q.quit.is_some() || q.quit_consent.is_some()
     }
 
     pub(crate) fn take_place(&self) -> Option<crate::windows::PlaceRequest> {

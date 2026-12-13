@@ -401,7 +401,9 @@ pub(super) fn prepare_window_render(
     let compositor_active = is_compositor_active(host.app.as_ref());
     let (part, whole_why) = if pose_arming {
         if let Some(l) = host.win.as_mut() {
-            l.damage.reset();
+            let rt = host.app.rt();
+            let (clear, atlas, swap) = (rt.clear_color_for([size.0 as f32, size.1 as f32]), damage::GlyphAtlas::of(&rt.text.atlas), l.swap_generation());
+            let _ = l.damage.plan(None, &rt.instances, size, clear, swap, atlas, rt.fade_stops(), false);
         }
         profile.set_whole_why("retained pose arm");
         (None, Some("retained pose arm"))
@@ -416,6 +418,7 @@ pub(super) fn prepare_window_render(
             rune_render::upload::surfaces::SurfaceDamagePlan::Rects(r) => (false, r.as_slice()),
             rune_render::upload::surfaces::SurfaceDamagePlan::Whole => (true, &[]),
         };
+        let clear = rt.clear_color_for([size.0 as f32, size.1 as f32]);
         let copy_dst = crate::render::damage_restore_via_copy(l.config.usage, gpu.backend());
         let whole = if l.alpha.is_some() {
             Some("alpha")
@@ -425,142 +428,115 @@ pub(super) fn prepare_window_render(
             Some("surface")
         } else if compositor_active && !host.app.compositor_partial_frames() {
             Some("compositor")
+        } else if let Some(why) = gpu.whole_frames_reason() {
+            Some(why)
+        } else if damage::whole_frames() {
+            Some("whole frames")
+        } else if !crate::render::supports_clear(clear) {
+            Some("translucent clear")
         } else {
-            gpu.whole_frames_reason()
+            renderer.core.damage_size_cap_reason(size, l.config.format)
         };
-        // A compositor that opted in to partial frames: its `draw_with` takes what's armed, and
-        // its effect slots, unchanged (`Frame::effects_unchanged`), don't stop the arming.
-        // Keep `Slots::Off` while the compositor is quiet so `ScrollBlit` stays eligible.
-        renderer.arm_for_compositor(
-            whole.is_none() && compositor_active && host.app.compositor_partial_frames(),
-        );
-        // A new swap chain (`rebind_alpha`, a replaced surface, any configure: a resize, a blend
-        // switch, `acquire` retrying an outdated surface) draws its first frame whole, through
-        // `plan`, even when only a loop asked for it (the step has run; the frame draws it whole).
         let swap = l.swap_generation();
-        renderer.set_damage_copy_target(damage::copy_ring_target(
-            l.surface.as_ref(),
-            swap,
-            whole.is_none() && corners == 0.0 && !compositor_active,
-        ));
         let atlas = damage::GlyphAtlas::of(&rt.text.atlas);
         let fade_stops = rt.fade_stops();
-        let loop_ok = looped.is_none_or(|p| {
-            match l.damage.can_patch_loop(
-                renderer.last_instances(),
-                &rt.instances,
-                p,
-                size,
-                rt.clear_color_for([size.0 as f32, size.1 as f32]),
-                swap,
-                atlas,
-                fade_stops,
-            ) {
-                Ok(()) => true,
-                Err(why) => {
-                    profile.set_loop_why(why);
-                    false
-                }
-            }
-        });
-        let armed = looped
-            .map(Vec::as_slice)
-            .filter(|_| {
-                whole.is_none() && loop_ok && dirty_images.is_none() && surface_rects.is_empty()
-            })
-            .and_then(|p| {
-                match renderer.core.arm_loop_inline_damage(
-                    &gpu.device,
-                    &gpu.queue,
-                    upload_paint,
-                    &rt.instances,
-                    p,
-                    rt.clear_color_for([size.0 as f32, size.1 as f32]),
-                    size,
-                    l.config.format,
-                    copy_dst,
-                ) {
-                    Ok(rects) => Some(rects),
-                    Err(why) => {
-                        profile.set_loop_why(why);
-                        None
-                    }
-                }
-            });
-        if let Some((present, synthetic_present)) = armed {
-            l.damage.synthetic_present = synthetic_present;
-            (Some(present), None)
+        let allow_scroll =
+            copy_dst && !compositor_active && crate::render::scroll_blit_fits(size, l.config.format);
+        let scrolling = rt.scrolling();
+        let suppressed_unfocused = renderer.core.is_damage_suppressed_unfocused();
+        if suppressed_unfocused && (whole.is_some() || !allow_scroll || looped.is_some() || !scrolling)
+        {
+            renderer.arm_for_compositor(false);
+            renderer.set_damage_copy_target(damage::copy_ring_target(l.surface.as_ref(), swap, false));
+            l.damage.note_whole(size, clear, swap, atlas, fade_stops);
+            let r = whole.unwrap_or("unfocused");
+            profile.set_whole_why(r);
+            (None, Some(r))
         } else {
-            let skip_prefix = renderer
-                .damage_skip_prefix(rt.upload_prefix_proof(looped.is_some()), &rt.instances);
-            let allow_scroll = copy_dst
-                && !compositor_active
-                && crate::render::scroll_blit_fits(size, l.config.format);
-            let planned = l.damage.plan_with_images_and_surfaces_inline(
-                renderer.last_instances(),
-                &rt.instances,
-                size,
-                rt.clear_color_for([size.0 as f32, size.1 as f32]),
-                swap,
-                atlas,
-                fade_stops,
-                whole.is_none(),
-                dirty_images.as_rects(),
-                surface_rects,
-                skip_prefix,
-                allow_scroll,
+            // Opted-in compositor partial frames; keep `Slots::Off` when quiet so `ScrollBlit` stays eligible.
+            renderer.arm_for_compositor(
+                whole.is_none() && compositor_active && host.app.compositor_partial_frames(),
             );
-            match planned.plan {
-                damage::InlinePlan::All(why) => {
-                    let r = whole.unwrap_or(why);
-                    profile.set_whole_why(r);
-                    (None, Some(r))
-                }
-                damage::InlinePlan::Part { draw, present } => {
-                    renderer.arm_damage_culled(
-                        &gpu.device,
-                        &gpu.queue,
-                        &rt.instances,
-                        &draw,
-                        rt.clear_color_for([size.0 as f32, size.1 as f32]),
-                        size,
-                        l.config.format,
-                        copy_dst,
-                    );
-                    let first_dirty = match (
-                        planned.first_dirty_image,
-                        renderer.core.first_changed_surface_before(),
+            renderer.set_damage_copy_target(damage::copy_ring_target(
+                l.surface.as_ref(), swap, whole.is_none() && corners == 0.0 && !compositor_active,
+            ));
+            let loop_ok = !suppressed_unfocused
+                && looped.is_none_or(|p| {
+                    match l.damage.can_patch_loop(
+                        renderer.last_instances(), &rt.instances, p, size, clear, swap, atlas, fade_stops,
                     ) {
-                        (Some(a), Some(b)) => Some(a.min(b)),
-                        (Some(a), None) | (None, Some(a)) => Some(a),
-                        (None, None) => None,
-                    };
-                    renderer.note_armed_dirty_image(&rt.instances, first_dirty);
-                    (Some(present), None)
-                }
-                damage::InlinePlan::ScrollBlit {
-                    blit,
-                    draw,
-                    present,
-                } => {
-                    if !compositor_active
-                        && renderer.arm_damage_scroll_culled(
-                            &gpu.device,
-                            &gpu.queue,
-                            &rt.instances,
-                            blit,
-                            &draw,
-                            rt.clear_color(),
-                            size,
-                            l.config.format,
-                            copy_dst,
-                        )
-                    {
-                        (Some(present), None)
-                    } else {
-                        let r = whole.unwrap_or("scroll");
+                        Ok(()) => true,
+                        Err(why) => {
+                            profile.set_loop_why(why);
+                            false
+                        }
+                    }
+                });
+            let armed = looped
+                .map(Vec::as_slice)
+                .filter(|_| whole.is_none() && loop_ok && dirty_images.is_none() && surface_rects.is_empty())
+                .and_then(|p| {
+                    match renderer.core.arm_loop_inline_damage(
+                        &gpu.device, &gpu.queue, upload_paint, &rt.instances, p, clear, size,
+                        l.config.format, copy_dst,
+                    ) {
+                        Ok(rects) => Some(rects),
+                        Err(why) => {
+                            profile.set_loop_why(why);
+                            None
+                        }
+                    }
+                });
+            if let Some((present, synthetic_present)) = armed {
+                l.damage.synthetic_present = synthetic_present;
+                (Some(present), None)
+            } else {
+                let skip_prefix = renderer
+                    .damage_skip_prefix(rt.upload_prefix_proof(looped.is_some()), &rt.instances);
+                let planned = l.damage.plan_with_images_surfaces_and_scroll_hint_inline(
+                    renderer.last_instances(), &rt.instances, size, clear, swap, atlas, fade_stops,
+                    whole.is_none(), dirty_images.as_rects(), surface_rects, skip_prefix,
+                    allow_scroll, scrolling,
+                );
+                match planned.plan {
+                    damage::InlinePlan::All(why) => {
+                        let r = whole.unwrap_or(why);
                         profile.set_whole_why(r);
                         (None, Some(r))
+                    }
+                    damage::InlinePlan::Part { .. } if suppressed_unfocused => {
+                        profile.set_whole_why("unfocused");
+                        (None, Some("unfocused"))
+                    }
+                    damage::InlinePlan::Part { draw, present } => {
+                        renderer.arm_damage_culled(
+                            &gpu.device, &gpu.queue, &rt.instances, &draw, clear, size,
+                            l.config.format, copy_dst,
+                        );
+                        let first_dirty = match (
+                            planned.first_dirty_image,
+                            renderer.core.first_changed_surface_before(),
+                        ) {
+                            (Some(a), Some(b)) => Some(a.min(b)),
+                            (Some(a), None) | (None, Some(a)) => Some(a),
+                            (None, None) => None,
+                        };
+                        renderer.note_armed_dirty_image(&rt.instances, first_dirty);
+                        (Some(present), None)
+                    }
+                    damage::InlinePlan::ScrollBlit { blit, draw, present } => {
+                        if !compositor_active
+                            && renderer.arm_damage_scroll_culled(
+                                &gpu.device, &gpu.queue, &rt.instances, blit, &draw, clear, size,
+                                l.config.format, copy_dst,
+                            )
+                        {
+                            (Some(present), None)
+                        } else {
+                            let r = whole.unwrap_or("scroll");
+                            profile.set_whole_why(r);
+                            (None, Some(r))
+                        }
                     }
                 }
             }

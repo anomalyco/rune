@@ -6,6 +6,8 @@ use super::*;
 #[cfg(test)]
 thread_local! {
     static HEADLESS_GPU_INITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static HEADLESS_CPU_INITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static HEADLESS_RASTER_FRAMES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -16,6 +18,26 @@ pub(super) fn note_headless_gpu_init() {
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(super) fn headless_gpu_init_count() -> usize {
     HEADLESS_GPU_INITS.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+pub(super) fn note_headless_cpu_init() {
+    HEADLESS_CPU_INITS.with(|c| c.set(c.get().saturating_add(1)));
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(super) fn headless_cpu_init_count() -> usize {
+    HEADLESS_CPU_INITS.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+pub(super) fn note_headless_raster_frame() {
+    HEADLESS_RASTER_FRAMES.with(|c| c.set(c.get().saturating_add(1)));
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(super) fn headless_raster_frame_count() -> usize {
+    HEADLESS_RASTER_FRAMES.with(std::cell::Cell::get)
 }
 
 /// Whether a headless run is a `--tree`-only structure run that can bypass GPU adapter, device,
@@ -52,6 +74,8 @@ pub(super) fn run_headless_pool(
     fallback_size: (f32, f32),
     build_initial: impl FnOnce(&Args, f32, bool, HeadlessWake) -> Result<Vec<HostedWindow>, StartError>,
 ) -> Result<(), StartError> {
+    #[cfg(not(target_arch = "wasm32"))]
+    super::enter_process_headless_handoff();
     if args.headless_inspect_socket() {
         #[cfg(not(target_arch = "wasm32"))]
         return inspect::run(args, scale, build_initial);
@@ -102,18 +126,42 @@ pub(super) fn run_headless_pool(
     let cap_win = pool.capture.map(|i| &pool.windows[i]);
     let transparent = cap_win.is_some_and(|w| w.transparent);
     let rt_srgb_blend = cap_win.is_none_or(|w| w.app.rt().srgb_blend());
+    let cpu_first = cap_win
+        .or_else(|| pool.windows.first())
+        .map_or(crate::CpuFirst::Auto, HostedWindow::effective_cpu_first);
+    let is_hdr = gpu_sink.as_ref().is_some_and(|d| {
+        d.encode().is_hdr()
+            || d.requested_format().is_some_and(crate::tooling::record::is_high_depth_format)
+    });
+    let cpu_eligible = frame::headless_cpu_eligible(
+        has_any_comp,
+        gpu_sink.is_some(),
+        initial_gpu.is_some(),
+        args.cpu_boot.is_some(),
+        is_hdr,
+    );
 
-    let (gpu_state, init_ms, (wp, hp)) = if skip_gpu_upfront(
+    let (gpu_state, cpu_state, init_ms, (wp, hp)) = if skip_gpu_upfront(
         &args,
         has_sink,
         gpu_sink.is_some(),
         has_any_comp,
         initial_gpu.is_some(),
     ) {
-        (None, 0.0, dims_px(size, scale))
+        (None, None, 0.0, dims_px(size, scale))
+    } else if cpu_eligible && cpu_first == crate::CpuFirst::Only {
+        let t0 = crate::time::now();
+        let (cpu_state, (wp, hp)) = frame::HeadlessCpu::try_new(size, scale, &args)
+            .map_err(StartError::Headless)?;
+        if let Some(cap) = pool.capture {
+            cpu_state.attach_runtime(pool.windows[cap].app.rt_mut());
+        }
+        (None, Some(cpu_state), t0.elapsed().as_secs_f64() * 1000.0, (wp, hp))
     } else {
         let t0 = crate::time::now();
-        let (gpu_state, srgb_blend, (wp, hp)) = frame::HeadlessGpu::try_new(
+        let allow_fallback_to_cpu = cpu_eligible && cpu_first != crate::CpuFirst::Off;
+        let allow_software_gl = frame::allow_headless_software_gl(allow_fallback_to_cpu);
+        match frame::HeadlessGpu::try_new_with_policy(
             initial_gpu,
             features,
             gpu_sink,
@@ -122,14 +170,30 @@ pub(super) fn run_headless_pool(
             scale,
             transparent,
             &args,
-        )
-        .map_err(StartError::Headless)?;
-        if let Some(cap) = pool.capture {
-            let rt = pool.windows[cap].app.rt_mut();
-            rt.set_srgb_blend(srgb_blend);
-            gpu_state.renderer.attach_text(&mut rt.text.atlas);
+            allow_software_gl,
+        ) {
+            Ok((gpu_state, srgb_blend, (wp, hp))) => {
+                if let Some(cap) = pool.capture {
+                    let rt = pool.windows[cap].app.rt_mut();
+                    rt.set_renderer_kind(crate::RendererKind::Gpu);
+                    rt.set_srgb_blend(srgb_blend);
+                    gpu_state.renderer.attach_text(&mut rt.text.atlas);
+                }
+                (Some(gpu_state), None, t0.elapsed().as_secs_f64() * 1000.0, (wp, hp))
+            }
+            Err(frame::HeadlessGpuInitError::NoAdapter(gpu_err))
+                if allow_fallback_to_cpu && !allow_software_gl =>
+            {
+                let (cpu_state, (wp, hp)) = frame::HeadlessCpu::try_new(size, scale, &args)
+                    .map_err(StartError::Headless)?;
+                frame::report_headless_cpu_fallback(&gpu_err);
+                if let Some(cap) = pool.capture {
+                    cpu_state.attach_runtime(pool.windows[cap].app.rt_mut());
+                }
+                (None, Some(cpu_state), t0.elapsed().as_secs_f64() * 1000.0, (wp, hp))
+            }
+            Err(gpu_err) => return Err(StartError::Headless(gpu_err.into_message())),
         }
-        (Some(gpu_state), t0.elapsed().as_secs_f64() * 1000.0, (wp, hp))
     };
     let writer = crate::tooling::record::Writer::new((wp, hp));
 
@@ -210,7 +274,10 @@ pub(super) fn run_headless_pool(
         tree_frames: tree_frames.clone(),
         dt, virtual_clock_s: 0.0, shutter_accum: shutter::ShutterAccumulator::new(),
         desktop: &desktop,
+        cpu_first,
         gpu: gpu_state,
+        cpu: cpu_state,
+        target_rendered_frame: None,
         gpu_only_frames: 0,
         reports,
         trace,
@@ -305,7 +372,7 @@ pub(super) fn run_headless_pool(
                 Kind::Reopen => {}
                 Kind::Power(event) => for w in &mut pool.windows { if !w.finished() { w.app.run_power(*event); } },
                 Kind::ClipboardChange => for w in &mut pool.windows { if !w.finished() { w.app.run_clipboard_change(); } },
-                Kind::CloseRequest if !pool.quitting() => { pool.windows[target_idx].close_requested(); }
+                Kind::CloseRequest if !pool.quitting() => { pool.close_requested_at(target_idx, real_t); }
                 Kind::CloseRequest => {}
                 Kind::QuitRequest(reason) => {
                     pool.handle_quit_request(reason.unwrap_or(crate::QuitReason::User), real_t);
@@ -352,6 +419,8 @@ pub(super) fn run_headless_pool(
             }
             if let Some(g) = state.gpu.as_mut() && let Some((ov, _)) = g.overlay.as_mut() {
                 feed_keycap_overlay(ov, e, x, y);
+            } else if let Some(c) = state.cpu.as_mut() && let Some(ov) = c.overlay.as_mut() {
+                feed_keycap_overlay(ov, e, x, y);
             }
             pool.drain_opened(&args, &desktop, Some(k), false)?;
         }
@@ -383,7 +452,9 @@ pub(super) fn run_headless_pool(
             if pool.capture != Some(bg) {
                 let step = if k == 0 || pool.windows[bg].opened_on_frame == Some(k) { 0.0 } else { dt };
                 let quitting = pool.quitting();
-                pool.windows[bg].step_background(step, real_t, scale, &desktop, quitting);
+                if pool.windows[bg].step_background(step, real_t, scale, &desktop, quitting) {
+                    pool.close_requested_at(bg, real_t);
+                }
             }
             bg += 1;
         }
@@ -423,7 +494,8 @@ pub(super) fn run_headless_pool(
                     state: &mut state, app: win.app.as_mut(), shared_core: &win.shared_core,
                     shortcuts: &win.shortcuts, menus: &mut win.menus, deliver: &mut deliver,
                     k, first_frame, real_t, frame_start, script_had_events: next_ev != script_before,
-                    requested_place, want_pixels: false, first_pixels: false, encoded_stamp: None, frame_scope,
+                    requested_place, want_pixels: false, first_pixels: false, encoded_stamp: None,
+                    pending_cpu_frame: None, frame_scope,
                     #[cfg(feature = "frame-profile")] fp_alloc0: alloc0,
                     #[cfg(feature = "frame-profile")] fp_commits0: commits0,
                     #[cfg(feature = "frame-profile")] fp_cpu0: cpu0,
@@ -438,7 +510,7 @@ pub(super) fn run_headless_pool(
             win.idle = state.idle;
             win.placed.clone_from(&state.placed);
             if pool.windows[cap].app.rt_mut().take_user_close_request() && !pool.quitting() {
-                pool.windows[cap].close_requested();
+                pool.close_requested_at(cap, real_t);
             }
             if let Some(p) = pool.drain_all(&args, &desktop, real_t, Some(k))? {
                 state.early_place = Some(p);
@@ -455,7 +527,9 @@ pub(super) fn run_headless_pool(
                         && pool.windows[bg].app.rt().needs_commit()
                     {
                         let quitting = pool.quitting();
-                        pool.windows[bg].step_background(0.0, real_t, scale, &desktop, quitting);
+                        if pool.windows[bg].step_background(0.0, real_t, scale, &desktop, quitting) {
+                            pool.close_requested_at(bg, real_t);
+                        }
                         stepped = true;
                     }
                     bg += 1;
@@ -480,6 +554,10 @@ pub(super) fn run_headless_pool(
         // Explicit snapshots/tree checkpoints are obligations even if motion already stopped.
         let checkpoints_done = (args.at.is_none() && args.at_mark.is_none() || k >= snap_frame)
             && tree_frames.iter().all(|&(f, _)| k >= f);
+        #[cfg(not(target_arch = "wasm32"))]
+        if k == 0 {
+            super::signal_process_headless_ready();
+        }
         if can_stop && k >= start_frame && checkpoints_done { break; }
     }
 
@@ -512,7 +590,8 @@ pub(super) fn run_headless_pool(
         write_strip(p, &sink.strip, sink.strip_size.unwrap_or(pixel_size), &sink.crops_px, gap, args.cols).map_err(StartError::Headless)?;
     }
     clip::write(&args, &state, &script[..next_ev], pixel_size, written, stop.idle_at()).map_err(StartError::Headless)?;
-    if let (Some(g), Some(p)) = (state.gate.take(), &gate_out) {
+    if let (Some(mut g), Some(p)) = (state.gate.take(), &gate_out) {
+        record_gate_timing(&mut g.rec, &state.cpu_ms)?;
         crate::motion_gate::evidence("", &g.rec, Some(p.display().to_string()));
         // One growing buffer: each finding is written in place, not formatted into its own `String`.
         let mut text = String::new();
@@ -523,6 +602,31 @@ pub(super) fn run_headless_pool(
     }
 
     report_run_summary(&mut state, &mut pool, fps, frames, last_rendered, wall).map_err(StartError::CheckFailed)
+}
+
+/// Use the same elapsed UI samples as the headless report, before trace and
+/// motion analysis. Profile and shuttered captures both contribute one per tick.
+fn record_gate_timing(rec: &mut crate::motion_gate::Recording, elapsed: &[f64]) -> Result<(), StartError> {
+    if elapsed.len() != rec.frames {
+        return Err(StartError::Headless(format!(
+            "motion gate: {} timings for {} frames", elapsed.len(), rec.frames,
+        )));
+    }
+    rec.frame_cpu_ms = elapsed.iter().map(|&ms| ms as f32).collect();
+    if let Some(s) = rune_core::env::var("MOTION_GATE_BUDGET_MS") {
+        let ms = s.parse::<f32>().ok().filter(|v| v.is_finite() && *v > 0.0)
+            .ok_or_else(|| StartError::Headless("MOTION_GATE_BUDGET_MS expects positive milliseconds".into()))?;
+        rec.require_frame_budget(ms);
+    }
+    if let Some(s) = rune_core::env::var("MOTION_GATE_DRAIN") {
+        let (start, ticks) = s.split_once(':')
+            .and_then(|(a, b)| Some((a.parse::<usize>().ok()?, b.parse::<usize>().ok()?)))
+            .filter(|&(_, ticks)| ticks > 0)
+            .ok_or_else(|| StartError::Headless("MOTION_GATE_DRAIN expects start_frame:positive_ticks".into()))?;
+        rec.semantic_end = Some(start);
+        rec.drain_ticks = ticks;
+    }
+    Ok(())
 }
 
 #[cold]

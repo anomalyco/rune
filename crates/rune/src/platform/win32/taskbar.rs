@@ -5,8 +5,9 @@
 //! calls, which go to Explorer.
 //!
 //! The badge is an icon drawn here with GDI at the taskbar's small-icon size for the window's
-//! scale: a red disc with the count in white, anti-aliased, kept per count and size for the
-//! run. A button Explorer makes again (it restarted) announces itself with
+//! scale: a red disc (with the count in white for [`crate::taskbar::AppBadge::Count`], or an
+//! unnumbered red disc for [`crate::taskbar::AppBadge::Dot`]), anti-aliased, kept per badge kind
+//! and size for the run. A button Explorer makes again (it restarted) announces itself with
 //! `TaskbarButtonCreated`; each window's subclass hears it and sends its state again.
 
 #![allow(unsafe_code)]
@@ -22,11 +23,62 @@ use windows::Win32::UI::Shell::{ITaskbarList3, TBPF_ERROR, TBPF_INDETERMINATE, T
 use windows::Win32::UI::WindowsAndMessaging::HICON;
 use windows::core::PCWSTR;
 
+use crate::taskbar::windows::{OverlayBadgeKind, overlay_payload, rasterize_badge_bgra};
 use crate::taskbar::{Taskbar, TaskbarProgress};
 
 const SUBCLASS: usize = 0x5255_4e54;
-/// The badge's disc: Windows 11's critical red.
-const DISC: [u8; 3] = [0xC4, 0x2B, 0x1C];
+/// Maximum number of cached `(OverlayBadgeKind, size)` overlay icons before evicting old handles.
+const MAX_CACHED_ICONS: usize = 64;
+
+/// Owning wrapper for a Win32 `HICON` allocated via `CreateIconIndirect`, calling `DestroyIcon`
+/// deterministically on drop so cached overlay icons never leak USER/GDI handles.
+struct OwnedIcon(isize);
+
+impl OwnedIcon {
+    fn hicon(&self) -> HICON {
+        HICON(self.0 as *mut _)
+    }
+}
+
+impl Drop for OwnedIcon {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            // SAFETY: `self.0` is a non-null `HICON` created by `CreateIconIndirect` and owned
+            // exclusively by this wrapper; `ITaskbarList3::SetOverlayIcon` copies the icon data
+            // synchronously, so destroying the handle once here on eviction or drop is safe.
+            unsafe {
+                windows_sys::Win32::UI::WindowsAndMessaging::DestroyIcon(
+                    self.0 as windows_sys::Win32::UI::WindowsAndMessaging::HICON,
+                );
+            }
+        }
+    }
+}
+
+/// Bounded per-worker cache of rendered taskbar overlay icons. Dropping or evicting entries runs
+/// [`OwnedIcon::drop`] so every created `HICON` is destroyed deterministically.
+#[derive(Default)]
+struct IconCache {
+    icons: FxHashMap<(OverlayBadgeKind, i32), OwnedIcon>,
+}
+
+impl IconCache {
+    fn get_or_draw(&mut self, kind: OverlayBadgeKind, size: i32) -> HICON {
+        if let Some(icon) = self.icons.get(&(kind, size)) {
+            return icon.hicon();
+        }
+        // An icon GDI couldn't make shows no badge, and is tried again the next time it's asked for.
+        let Some(icon) = draw_badge(kind, size) else {
+            return HICON::default();
+        };
+        if self.icons.len() >= MAX_CACHED_ICONS {
+            self.icons.clear();
+        }
+        let handle = icon.hicon();
+        self.icons.insert((kind, size), icon);
+        handle
+    }
+}
 
 /// One state for the worker to show: the window, what it showed, what it shows now, and whether
 /// `before` resets the taskbar button baseline (new window or `TaskbarButtonCreated`).
@@ -82,7 +134,7 @@ fn run(from: Receiver<Job>) {
     let Some(list) = list() else { return };
     eprintln!("rune: taskbar: the shell's object in {} µs off the UI thread", started.elapsed().as_micros());
     const MAX_BATCH: usize = 64;
-    let mut icons = FxHashMap::default();
+    let mut icons = IconCache::default();
     let mut batch: Vec<Job> = Vec::new();
     while let Ok(first) = from.recv() {
         batch.clear();
@@ -154,7 +206,13 @@ fn list() -> Option<ITaskbarList3> {
     }
 }
 
-fn apply(list: &ITaskbarList3, icons: &mut FxHashMap<(u32, i32), isize>, hwnd: HWND, before: &Taskbar, state: &Taskbar) {
+fn apply(
+    list: &ITaskbarList3,
+    icons: &mut IconCache,
+    hwnd: HWND,
+    before: &Taskbar,
+    state: &Taskbar,
+) {
     // SAFETY: shell calls about a window of this process (gone, they fail harmlessly).
     unsafe {
         if before.progress != state.progress {
@@ -169,8 +227,8 @@ fn apply(list: &ITaskbarList3, icons: &mut FxHashMap<(u32, i32), isize>, hwnd: H
             list.SetProgressState(hwnd, flag).ok();
         }
         if before.badge != state.badge {
-            let (count, description) = &state.badge;
-            let icon = if *count == 0 { HICON::default() } else { HICON(badge_icon(icons, hwnd, *count) as *mut _) };
+            let (kind, description) = overlay_payload(state);
+            let icon = kind.map_or_else(HICON::default, |kind| badge_icon(icons, hwnd, kind));
             const EMPTY_WIDE: &[u16] = &[0];
             let wide_buf = (!description.is_empty())
                 .then(|| description.encode_utf16().chain([0]).collect::<Vec<u16>>());
@@ -203,63 +261,61 @@ unsafe extern "system" fn procedure(hwnd: windows_sys::Win32::Foundation::HWND, 
     unsafe { DefSubclassProc(hwnd, msg, w, l) }
 }
 
-/// The overlay icon for `count` at the taskbar's small-icon size for `hwnd`'s scale.
-fn badge_icon(icons: &mut FxHashMap<(u32, i32), isize>, hwnd: HWND, count: u32) -> isize {
+/// The overlay icon for `kind` at the taskbar's small-icon size for `hwnd`'s scale.
+fn badge_icon(icons: &mut IconCache, hwnd: HWND, kind: OverlayBadgeKind) -> HICON {
     use windows_sys::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
     use windows_sys::Win32::UI::WindowsAndMessaging::SM_CXSMICON;
     // SAFETY: reads the window's scale and a system metric.
     let size = unsafe { GetSystemMetricsForDpi(SM_CXSMICON, GetDpiForWindow(hwnd.0).max(96)) }.max(16);
-    let count = count.min(10);
-    if let Some(&icon) = icons.get(&(count, size)) { return icon; }
-    // An icon GDI couldn't make shows no badge, and is tried again the next time it's asked for.
-    let Some(icon) = draw_badge(count, size) else { return 0 };
-    icons.insert((count, size), icon);
-    icon
+    icons.get_or_draw(kind, size)
 }
 
-/// A `size` square icon: the disc, and `count` (10 reads "9+") in white, its glyphs' coverage
-/// from GDI's grayscale anti-aliasing. None when GDI can't make one (out of GDI objects or memory).
-fn draw_badge(count: u32, size: i32) -> Option<isize> {
+/// A `size` square icon: the red disc, plus white anti-aliased digits for [`OverlayBadgeKind::Count`]
+/// (`10` reads `"9+"`) or an unnumbered red disc for [`OverlayBadgeKind::Dot`]. None when GDI
+/// can't make one (out of GDI objects or memory).
+fn draw_badge(kind: OverlayBadgeKind, size: i32) -> Option<OwnedIcon> {
     use windows_sys::Win32::Graphics::Gdi::*;
     use windows_sys::Win32::UI::WindowsAndMessaging::{CreateIconIndirect, ICONINFO};
-    let mut label_buf = [0u16; 2];
-    let label: &mut [u16] = if count >= 10 {
-        label_buf = [u16::from(b'9'), u16::from(b'+')];
-        &mut label_buf
-    } else {
-        label_buf[0] = u16::from(b'0' + count as u8);
-        &mut label_buf[..1]
-    };
+    if size <= 0 {
+        return None;
+    }
     // SAFETY: a plain C struct, all zeroes valid.
     let mut info: BITMAPINFO = unsafe { std::mem::zeroed() };
     info.bmiHeader = BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: size, biHeight: -size, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB, biSizeImage: 0, biXPelsPerMeter: 0, biYPelsPerMeter: 0, biClrUsed: 0, biClrImportant: 0 };
-    let n = (size * size) as usize;
+    let dim = size as usize;
+    let n = dim * dim;
     // SAFETY: GDI objects made, used and deleted here; each DIB section, made, holds `n` 32-bit
     // pixels at its non-null bits pointer.
     unsafe {
         let dc = CreateCompatibleDC(std::ptr::null_mut());
         if dc.is_null() { return None; }
-        let mut text_bits = std::ptr::null_mut();
-        let text = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut text_bits, std::ptr::null_mut(), 0);
-        if text.is_null() || text_bits.is_null() {
-            if !text.is_null() { DeleteObject(text); }
-            DeleteDC(dc);
-            return None;
-        }
-        let old = SelectObject(dc, text);
-        let height = -(f64::from(size) * if label.len() > 1 { 0.62 } else { 0.78 }).round() as i32;
-        let font = CreateFontW(height, 0, 0, 0, FW_BOLD as i32, 0, 0, 0, DEFAULT_CHARSET as u32, OUT_DEFAULT_PRECIS as u32, CLIP_DEFAULT_PRECIS as u32, ANTIALIASED_QUALITY as u32, DEFAULT_PITCH as u32, windows_sys::core::w!("Segoe UI"));
-        let old_font = SelectObject(dc, font);
-        SetBkMode(dc, TRANSPARENT as i32);
-        SetTextColor(dc, 0x00FF_FFFF);
-        let mut rect = windows_sys::Win32::Foundation::RECT { left: 0, top: 0, right: size, bottom: size };
-        DrawTextW(dc, label.as_mut_ptr(), label.len() as i32, &mut rect, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-        GdiFlush();
-        let coverage: Vec<u8> = std::slice::from_raw_parts(text_bits.cast::<u8>(), n * 4).chunks_exact(4).map(|p| p[1]).collect();
-        SelectObject(dc, old_font);
-        DeleteObject(font);
-        SelectObject(dc, old);
-        DeleteObject(text);
+        let coverage = if let Some((mut label_buf, label_len)) = kind.label_utf16() {
+            let label = &mut label_buf[..label_len];
+            let mut text_bits = std::ptr::null_mut();
+            let text = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut text_bits, std::ptr::null_mut(), 0);
+            if text.is_null() || text_bits.is_null() {
+                if !text.is_null() { DeleteObject(text); }
+                DeleteDC(dc);
+                return None;
+            }
+            let old = SelectObject(dc, text);
+            let height = -(f64::from(size) * if label.len() > 1 { 0.62 } else { 0.78 }).round() as i32;
+            let font = CreateFontW(height, 0, 0, 0, FW_BOLD as i32, 0, 0, 0, DEFAULT_CHARSET as u32, OUT_DEFAULT_PRECIS as u32, CLIP_DEFAULT_PRECIS as u32, ANTIALIASED_QUALITY as u32, DEFAULT_PITCH as u32, windows_sys::core::w!("Segoe UI"));
+            let old_font = SelectObject(dc, font);
+            SetBkMode(dc, TRANSPARENT as i32);
+            SetTextColor(dc, 0x00FF_FFFF);
+            let mut rect = windows_sys::Win32::Foundation::RECT { left: 0, top: 0, right: size, bottom: size };
+            DrawTextW(dc, label.as_mut_ptr(), label.len() as i32, &mut rect, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            GdiFlush();
+            let cov: Vec<u8> = std::slice::from_raw_parts(text_bits.cast::<u8>(), n * 4).chunks_exact(4).map(|p| p[1]).collect();
+            SelectObject(dc, old_font);
+            DeleteObject(font);
+            SelectObject(dc, old);
+            DeleteObject(text);
+            Some(cov)
+        } else {
+            None
+        };
         let mut bits = std::ptr::null_mut();
         let color = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
         if color.is_null() || bits.is_null() {
@@ -268,20 +324,52 @@ fn draw_badge(count: u32, size: i32) -> Option<isize> {
             return None;
         }
         let out = std::slice::from_raw_parts_mut(bits.cast::<u8>(), n * 4);
-        let r = f64::from(size) / 2.0;
-        for (i, p) in out.chunks_exact_mut(4).enumerate() {
-            let (x, y) = ((i % size as usize) as f64 + 0.5 - r, (i / size as usize) as f64 + 0.5 - r);
-            let a = (r - (x * x + y * y).sqrt()).clamp(0.0, 1.0);
-            let t = f64::from(coverage[i]) / 255.0;
-            let mix = |disc: u8| (f64::from(disc) * (1.0 - t) + 255.0 * t) * a;
-            // Premultiplied BGRA.
-            p.copy_from_slice(&[mix(DISC[2]).round() as u8, mix(DISC[1]).round() as u8, mix(DISC[0]).round() as u8, (a * 255.0).round() as u8]);
-        }
+        rasterize_badge_bgra(dim, coverage.as_deref(), out);
         let mask = CreateBitmap(size, size, 1, 1, std::ptr::null());
         let icon = CreateIconIndirect(&ICONINFO { fIcon: 1, xHotspot: 0, yHotspot: 0, hbmMask: mask, hbmColor: color });
         DeleteObject(mask);
         DeleteObject(color);
         DeleteDC(dc);
-        (!icon.is_null()).then_some(icon as isize)
+        (!icon.is_null()).then(|| OwnedIcon(icon as isize))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{IconCache, MAX_CACHED_ICONS, draw_badge};
+    use crate::taskbar::windows::OverlayBadgeKind;
+
+    #[test]
+    fn owned_icon_and_cache_reuse_and_evict_deterministically() {
+        assert!(draw_badge(OverlayBadgeKind::Dot, 0).is_none());
+        assert!(draw_badge(OverlayBadgeKind::Count(1), -1).is_none());
+
+        let dot = draw_badge(OverlayBadgeKind::Dot, 16).expect("dot HICON");
+        assert!(!dot.hicon().0.is_null());
+        let count = draw_badge(OverlayBadgeKind::Count(3), 16).expect("count HICON");
+        assert!(!count.hicon().0.is_null());
+        let overflow = draw_badge(OverlayBadgeKind::Count(10), 24).expect("9+ HICON");
+        assert!(!overflow.hicon().0.is_null());
+        drop(dot);
+        drop(count);
+        drop(overflow);
+
+        let mut cache = IconCache::default();
+        let h_dot = cache.get_or_draw(OverlayBadgeKind::Dot, 16);
+        assert!(!h_dot.0.is_null());
+        assert_eq!(cache.get_or_draw(OverlayBadgeKind::Dot, 16).0, h_dot.0);
+
+        let h_count = cache.get_or_draw(OverlayBadgeKind::Count(1), 16);
+        assert!(!h_count.0.is_null());
+        assert_ne!(h_count.0, h_dot.0);
+        assert_eq!(cache.icons.len(), 2);
+
+        // Filling past MAX_CACHED_ICONS evicts and drops prior OwnedIcon handles cleanly.
+        for size in 17..(17 + MAX_CACHED_ICONS as i32) {
+            let h = cache.get_or_draw(OverlayBadgeKind::Dot, size);
+            assert!(!h.0.is_null());
+        }
+        assert!(cache.icons.len() <= MAX_CACHED_ICONS);
+        assert_eq!(cache.icons.len(), 2);
     }
 }

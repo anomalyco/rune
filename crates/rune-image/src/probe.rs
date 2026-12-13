@@ -398,6 +398,6 @@ fn exif_orientation(tiff: &[u8]) -> Option<ExifOrientation> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "png", feature = "jpeg", feature = "gif", feature = "webp", feature = "bmp", feature = "ico"))]
 #[path = "probe_tests.rs"]
 mod tests;

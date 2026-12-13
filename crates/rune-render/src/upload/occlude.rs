@@ -58,6 +58,30 @@ impl BlurGuard {
     const EMPTY: Self = Self { index: VISIBLE, reach: [0.0; 4] };
 }
 
+/// Explicit validity and incremental-rebuild state of [`Occlusion`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum OcclusionState {
+    /// Cached map is invalid and requires a full reverse scan.
+    #[default]
+    Invalid,
+    /// Cached map was valid for `prev_len` and `[0..first_changed)` is proven unchanged, so
+    /// `ensure` may bound its reverse scan to `[first_changed..)` (or the first fence below it)
+    /// when cleanly separable.
+    DirtyFrom { first_changed: usize, prev_len: usize },
+    /// Cached map matches the current uploaded instance slice.
+    Valid,
+}
+
+struct ReverseScan {
+    occluders: [Occluder; MAX_OCCLUDERS],
+    occ_len: usize,
+    blurs: [BlurGuard; MAX_BLUR_GUARDS],
+    blur_len: usize,
+    fence_idx: usize,
+    any_disable: bool,
+    any_occ: bool,
+}
+
 /// Reusable per-renderer occlusion state stored on [`super::Uploads`].
 #[derive(Default)]
 pub struct Occlusion {
@@ -76,9 +100,19 @@ pub struct Occlusion {
     pub layer_ends: Vec<u32>,
     /// Instance count this occlusion map was built or validated for.
     pub built_len: usize,
-    pub valid: bool,
+    state: OcclusionState,
+    /// Conservative flag: `false` proves zero `Kind::Layer` records in the last valid build had
+    /// occlusion-disabling flags (`PlusLighter`, non-normal blend mode, shader/mask/blur/shadow).
+    any_disable_layer: bool,
+    /// Conservative flag: `false` proves zero qualifying opaque occluders existed in the last
+    /// valid build.
+    any_occluder: bool,
     #[cfg(any(test, feature = "test-hooks"))]
     pub rebuilds: u64,
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub bounded_rebuilds: u64,
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub last_scanned: usize,
 }
 
 impl Occlusion {
@@ -91,14 +125,14 @@ impl Occlusion {
     /// Returns `true` when the cached occlusion map matches the current uploaded instances.
     #[inline]
     pub fn is_valid(&self) -> bool {
-        self.valid
+        matches!(self.state, OcclusionState::Valid)
     }
 
     /// Returns `true` when the cached occlusion map is valid for `prev_len` and has zero culled
     /// instances (`occluded_by` empty).
     #[inline]
     pub fn is_valid_empty_for(&self, prev_len: usize) -> bool {
-        self.valid
+        matches!(self.state, OcclusionState::Valid)
             && self.culled_count == 0
             && self.occluded_by.is_empty()
             && self.built_len == prev_len
@@ -109,7 +143,11 @@ impl Occlusion {
     /// neither `prev[first_changed..]` nor `instances[first_changed..]` breaks empty occlusion.
     #[inline]
     pub fn keep_empty_for(&mut self, new_len: usize) {
-        debug_assert!(self.valid && self.culled_count == 0 && self.occluded_by.is_empty());
+        debug_assert!(
+            matches!(self.state, OcclusionState::Valid)
+                && self.culled_count == 0
+                && self.occluded_by.is_empty()
+        );
         self.built_len = new_len;
     }
 
@@ -145,10 +183,35 @@ impl Occlusion {
     /// Drops the current occlusion map while retaining allocated capacities for reuse.
     #[inline]
     pub fn invalidate(&mut self) {
-        self.valid = false;
+        self.state = OcclusionState::Invalid;
         self.occluded_by.clear();
         self.culled_count = 0;
         self.built_len = 0;
+        self.any_disable_layer = false;
+        self.any_occluder = false;
+    }
+
+    /// Marks `[first_changed..)` dirty while preserving the cached `[0..first_changed)` prefix
+    /// snapshot so `ensure` can stop its reverse scan at `first_changed` (or the first fence
+    /// below it) when cleanly separable.
+    #[inline]
+    pub fn invalidate_from(&mut self, first_changed: usize) {
+        if first_changed == 0 {
+            self.invalidate();
+            return;
+        }
+        match self.state {
+            OcclusionState::Valid if first_changed <= self.built_len => {
+                self.state = OcclusionState::DirtyFrom { first_changed, prev_len: self.built_len };
+            }
+            OcclusionState::DirtyFrom { first_changed: prev_fc, prev_len } => {
+                self.state = OcclusionState::DirtyFrom {
+                    first_changed: prev_fc.min(first_changed),
+                    prev_len,
+                };
+            }
+            _ => self.invalidate(),
+        }
     }
 
     /// Retained CPU heap bytes across `occluded_by`, `layer_ends`, `surface_fences`, and
@@ -197,9 +260,11 @@ impl Occlusion {
 
     /// Releases heap buffers when the renderer rests (`Renderer::give_back(true)`).
     pub fn give_back(&mut self) {
-        self.valid = false;
+        self.state = OcclusionState::Invalid;
         self.culled_count = 0;
         self.built_len = 0;
+        self.any_disable_layer = false;
+        self.any_occluder = false;
         self.occluded_by = Vec::new();
         self.surface_fences = Vec::new();
         self.scratch_fences = Vec::new();
@@ -242,6 +307,18 @@ impl Occlusion {
         }
     }
 
+    #[inline]
+    fn ensure_inner(&mut self, instances: &[Instance]) {
+        match self.state {
+            OcclusionState::Valid => return,
+            OcclusionState::DirtyFrom { first_changed, prev_len } => {
+                self.rebuild_from(instances, first_changed, prev_len);
+            }
+            OcclusionState::Invalid => self.rebuild(instances),
+        }
+        self.state = OcclusionState::Valid;
+    }
+
     /// Rebuilds the occlusion map if instances or native-surface fences changed since the last
     /// `prepare`. Steady unchanged frames return immediately.
     #[cfg(feature = "media")]
@@ -251,21 +328,19 @@ impl Occlusion {
         surfaces: Option<&rune_media::native_surface::SurfaceRenderer>,
     ) {
         self.sync_surfaces(surfaces);
-        if self.valid {
-            return;
-        }
-        self.rebuild(instances);
-        self.valid = true;
+        self.ensure_inner(instances);
     }
 
     /// Rebuilds the occlusion map if instances changed since the last `prepare`.
     #[cfg(not(feature = "media"))]
     pub fn ensure(&mut self, instances: &[Instance]) {
-        if self.valid {
-            return;
-        }
-        self.rebuild(instances);
-        self.valid = true;
+        self.ensure_inner(instances);
+    }
+
+    /// Runs `ensure` against the currently installed `surface_fences` (feature-independent test hook).
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn ensure_for_test(&mut self, instances: &[Instance]) {
+        self.ensure_inner(instances);
     }
 
     /// Rebuilds occlusion against caller-supplied `fences` (for deterministic unit testing).
@@ -276,7 +351,7 @@ impl Occlusion {
         self.surface_fences.sort_unstable();
         self.surface_fences.dedup();
         self.rebuild(instances);
-        self.valid = true;
+        self.state = OcclusionState::Valid;
     }
 
     #[cfg(any(test, feature = "test-hooks"))]
@@ -338,56 +413,50 @@ impl Occlusion {
         }
     }
 
-    pub fn rebuild(&mut self, instances: &[Instance]) {
-        self.occluded_by.clear();
-        self.culled_count = 0;
-        self.layer_ends.clear();
-        self.built_len = instances.len();
+    #[inline]
+    fn scan_step(
+        &mut self,
+        instances: &[Instance],
+        i: usize,
+        st: &mut ReverseScan,
+        stop_on_fence: bool,
+    ) -> bool {
+        // A native surface with `before_instance == b` draws before instance `b`, so stepping
+        // to `i < b` crosses that fence and forbids culling across it.
+        let mut hit_surface_fence = false;
+        while st.fence_idx > 0 && self.surface_fences[st.fence_idx - 1] as usize > i {
+            st.fence_idx -= 1;
+            st.occ_len = 0;
+            st.blur_len = 0;
+            hit_surface_fence = true;
+        }
+        if stop_on_fence && hit_surface_fence {
+            return true;
+        }
         #[cfg(any(test, feature = "test-hooks"))]
         {
-            self.rebuilds += 1;
-        }
-        if instances.len() < 2 || instances.len() >= VISIBLE as usize {
-            return;
+            self.last_scanned += 1;
         }
 
-        let mut occluders = [Occluder::EMPTY; MAX_OCCLUDERS];
-        let mut occ_len = 0usize;
-        let mut blurs = [BlurGuard::EMPTY; MAX_BLUR_GUARDS];
-        let mut blur_len = 0usize;
-        let mut fence_idx = self.surface_fences.partition_point(|&b| (b as usize) < instances.len());
-
-        for i in (0..instances.len()).rev() {
-            // A native surface with `before_instance == b` draws before instance `b`, so stepping
-            // to `i < b` crosses that fence and forbids culling across it.
-            while fence_idx > 0 && self.surface_fences[fence_idx - 1] as usize > i {
-                fence_idx -= 1;
-                occ_len = 0;
-                blur_len = 0;
+        let inst = &instances[i];
+        match inst.kind() {
+            Some(Kind::LayerEnd) => {
+                st.occ_len = 0;
+                st.blur_len = 0;
+                self.layer_ends.push(i as u32);
+                return stop_on_fence;
             }
-
-            let inst = &instances[i];
-            match inst.kind() {
-                Some(Kind::LayerEnd) => {
-                    occ_len = 0;
-                    blur_len = 0;
-                    self.layer_ends.push(i as u32);
-                    continue;
-                }
-                Some(Kind::Layer) => {
-                    occ_len = 0;
-                    blur_len = 0;
-                    let end = self
-                        .layer_ends
-                        .pop()
-                        .unwrap_or((instances.len() - 1) as u32) as usize;
-                    let disable_inside = inst.layer_blend() == Blend::PlusLighter || !inst.layer_blend_mode().is_normal()
-                        || inst.params[3] == LAYER_SHADER_PARAM
-                        || inst.params[3] == LAYER_MASK_PARAM
-                        || inst.params[3] == LAYER_MOTION_BLUR_PARAM
-                        || inst.params[3] == LAYER_SCROLL_FADE_BLUR_PARAM
-                        || inst.params[3] == LAYER_DROP_SHADOW_PARAM;
-                    if disable_inside && !self.occluded_by.is_empty() {
+            Some(Kind::Layer) => {
+                st.occ_len = 0;
+                st.blur_len = 0;
+                let end = self
+                    .layer_ends
+                    .pop()
+                    .unwrap_or((instances.len() - 1) as u32) as usize;
+                let disable_inside = layer_disables_occlusion(inst);
+                if disable_inside {
+                    st.any_disable = true;
+                    if !self.occluded_by.is_empty() {
                         for slot in &mut self.occluded_by[i..=end] {
                             if *slot != VISIBLE {
                                 *slot = VISIBLE;
@@ -395,71 +464,218 @@ impl Occlusion {
                             }
                         }
                     }
-                    continue;
                 }
-                Some(Kind::Effect) => {
-                    occ_len = 0;
-                    blur_len = 0;
-                    continue;
-                }
-                Some(Kind::BackdropBlur) => {
-                    if occ_len == 0 {
-                        continue;
-                    }
-                    let Some(reach) = blur_source_reach(inst) else {
-                        occ_len = 0;
-                        blur_len = 0;
-                        continue;
-                    };
-                    if !occluders[..occ_len].iter().any(|o| rects_overlap(o.opaque, reach)) {
-                        continue;
-                    }
-                    if blur_len < MAX_BLUR_GUARDS {
-                        blurs[blur_len] = BlurGuard { index: i as u32, reach };
-                        blur_len += 1;
-                    } else {
-                        occ_len = 0;
-                        blur_len = 0;
-                    }
-                    continue;
-                }
-                None => continue,
-                Some(
-                    Kind::Rect
-                    | Kind::Shadow
-                    | Kind::Glyph
-                    | Kind::Inset
-                    | Kind::Gradient
-                    | Kind::Segment
-                    | Kind::Triangle
-                    | Kind::Image
-                    | Kind::Dashed
-                    | Kind::Radial,
-                ) => {}
+                return stop_on_fence && !disable_inside;
             }
-
-            if occ_len > 0
-                && let Some(bounds) = candidate_bounds(inst)
-                && let Some(occ_index) = find_occluder(&occluders[..occ_len], &blurs[..blur_len], bounds)
-            {
-                if self.occluded_by.is_empty() {
-                    self.occluded_by.resize(instances.len(), VISIBLE);
+            Some(Kind::Effect) => {
+                st.occ_len = 0;
+                st.blur_len = 0;
+                return stop_on_fence;
+            }
+            Some(Kind::BackdropBlur) => {
+                if st.occ_len == 0 {
+                    return false;
                 }
-                self.occluded_by[i] = occ_index;
-                self.culled_count += 1;
+                let Some(reach) = blur_source_reach(inst) else {
+                    st.occ_len = 0;
+                    st.blur_len = 0;
+                    return false;
+                };
+                if !st.occluders[..st.occ_len]
+                    .iter()
+                    .any(|o| rects_overlap(o.opaque, reach))
+                {
+                    return false;
+                }
+                if st.blur_len < MAX_BLUR_GUARDS {
+                    st.blurs[st.blur_len] = BlurGuard { index: i as u32, reach };
+                    st.blur_len += 1;
+                } else {
+                    st.occ_len = 0;
+                    st.blur_len = 0;
+                }
+                return false;
             }
-
-            if let Some(opaque) = occluder_opaque_box_max_area(inst) {
-                let area = (opaque[2] - opaque[0]) * (opaque[3] - opaque[1]);
-                insert_occluder(
-                    &mut occluders,
-                    &mut occ_len,
-                    &blurs[..blur_len],
-                    Occluder { index: i as u32, opaque, area },
-                );
-            }
+            None => return false,
+            Some(
+                Kind::Rect
+                | Kind::Shadow
+                | Kind::Glyph
+                | Kind::Inset
+                | Kind::Gradient
+                | Kind::Segment
+                | Kind::Triangle
+                | Kind::Image
+                | Kind::Dashed
+                | Kind::Radial,
+            ) => {}
         }
 
+        if st.occ_len > 0
+            && let Some(bounds) = candidate_bounds(inst)
+            && let Some(occ_index) =
+                find_occluder(&st.occluders[..st.occ_len], &st.blurs[..st.blur_len], bounds)
+        {
+            if self.occluded_by.is_empty() {
+                self.occluded_by.resize(instances.len(), VISIBLE);
+            }
+            self.occluded_by[i] = occ_index;
+            self.culled_count += 1;
+        }
+
+        if let Some(opaque) = occluder_opaque_box_max_area(inst) {
+            st.any_occ = true;
+            let area = (opaque[2] - opaque[0]) * (opaque[3] - opaque[1]);
+            insert_occluder(
+                &mut st.occluders,
+                &mut st.occ_len,
+                &st.blurs[..st.blur_len],
+                Occluder { index: i as u32, opaque, area },
+            );
+        }
+        false
+    }
+
+    pub fn rebuild(&mut self, instances: &[Instance]) {
+        self.occluded_by.clear();
+        self.culled_count = 0;
+        self.layer_ends.clear();
+        self.built_len = instances.len();
+        self.any_disable_layer = false;
+        self.any_occluder = false;
+        #[cfg(any(test, feature = "test-hooks"))]
+        {
+            self.rebuilds += 1;
+            self.last_scanned = 0;
+        }
+        if instances.len() >= VISIBLE as usize {
+            self.any_disable_layer = true;
+            self.any_occluder = true;
+            return;
+        }
+        if instances.len() < 2 {
+            if let Some(inst) = instances.first() {
+                if inst.kind() == Some(Kind::Layer) && layer_disables_occlusion(inst) {
+                    self.any_disable_layer = true;
+                } else if occluder_opaque_box_max_area(inst).is_some() {
+                    self.any_occluder = true;
+                }
+            }
+            return;
+        }
+
+        let mut st = ReverseScan {
+            occluders: [Occluder::EMPTY; MAX_OCCLUDERS],
+            occ_len: 0,
+            blurs: [BlurGuard::EMPTY; MAX_BLUR_GUARDS],
+            blur_len: 0,
+            fence_idx: self
+                .surface_fences
+                .partition_point(|&b| (b as usize) < instances.len()),
+            any_disable: false,
+            any_occ: false,
+        };
+        for i in (0..instances.len()).rev() {
+            let _ = self.scan_step(instances, i, &mut st, false);
+        }
+
+        self.any_disable_layer = st.any_disable;
+        self.any_occluder = st.any_occ;
+        if self.culled_count == 0 {
+            self.occluded_by.clear();
+        }
+    }
+
+    /// Bounded reverse occlusion rebuild reusing cached `[0..first_changed)` when separable
+    /// (empty prior map with zero prior occluders and `occ_len == 0` at `first_changed`, or a
+    /// structural `Layer`/`LayerEnd`/`Effect`/native-surface fence at or below `first_changed`,
+    /// with zero occlusion-disabling layers in `[0..first_changed)`). Falls back to full
+    /// [`Self::rebuild`] on any non-separable case.
+    fn rebuild_from(&mut self, instances: &[Instance], first_changed: usize, prev_len: usize) {
+        let len = instances.len();
+        let prev_empty = self.occluded_by.is_empty();
+        let prefix_ok = first_changed > 0
+            && first_changed <= len
+            && first_changed <= prev_len
+            && len >= 2
+            && len < VISIBLE as usize
+            && !self.any_disable_layer
+            && (prev_empty || (self.occluded_by.len() == prev_len && self.culled_count > 0));
+        if !prefix_ok {
+            self.rebuild(instances);
+            return;
+        }
+
+        // A fence at `first_changed - 1` (or a native-surface fence at `first_changed`) resets
+        // `occ_len` and `blur_len` to 0 in both the prior and current frames, decoupling
+        // `[0..first_changed)` from `[first_changed..)` unconditionally.
+        let prev_boundary = &instances[first_changed - 1];
+        let boundary_fenced = matches!(
+            prev_boundary.kind(),
+            Some(Kind::LayerEnd | Kind::Effect)
+        ) || (prev_boundary.kind() == Some(Kind::Layer) && !layer_disables_occlusion(prev_boundary))
+            || self
+                .surface_fences
+                .binary_search(&(first_changed as u32))
+                .is_ok();
+        let prev_no_occluders = prev_empty && !self.any_occluder;
+        if !prev_empty && !boundary_fenced {
+            self.rebuild(instances);
+            return;
+        }
+
+        if !prev_empty {
+            for &slot in &self.occluded_by[first_changed..] {
+                if slot != VISIBLE {
+                    self.culled_count -= 1;
+                }
+            }
+            self.occluded_by.truncate(first_changed);
+            self.occluded_by.resize(len, VISIBLE);
+        } else {
+            self.culled_count = 0;
+        }
+        self.layer_ends.clear();
+        self.built_len = len;
+        #[cfg(any(test, feature = "test-hooks"))]
+        {
+            self.rebuilds += 1;
+            self.last_scanned = 0;
+        }
+
+        let mut st = ReverseScan {
+            occluders: [Occluder::EMPTY; MAX_OCCLUDERS],
+            occ_len: 0,
+            blurs: [BlurGuard::EMPTY; MAX_BLUR_GUARDS],
+            blur_len: 0,
+            fence_idx: self.surface_fences.partition_point(|&b| (b as usize) < len),
+            any_disable: false,
+            any_occ: self.any_occluder,
+        };
+        for i in (first_changed..len).rev() {
+            let _ = self.scan_step(instances, i, &mut st, false);
+        }
+
+        let mut stopped_early = boundary_fenced || (prev_no_occluders && st.occ_len == 0);
+        if !stopped_early {
+            // `prev_empty` and `!any_disable_layer` hold here: continue scanning down into
+            // `[0..first_changed)` and break as soon as a fence decouples the remaining prefix.
+            for i in (0..first_changed).rev() {
+                if self.scan_step(instances, i, &mut st, true) {
+                    stopped_early = i > 0;
+                    break;
+                }
+            }
+        }
+        #[cfg(any(test, feature = "test-hooks"))]
+        if stopped_early {
+            self.bounded_rebuilds += 1;
+        }
+        #[cfg(not(any(test, feature = "test-hooks")))]
+        let _ = stopped_early;
+
+        self.any_disable_layer = st.any_disable;
+        self.any_occluder = st.any_occ;
         if self.culled_count == 0 {
             self.occluded_by.clear();
         }
@@ -487,13 +703,46 @@ pub fn preserves_occlusion(old: &Instance, new: &Instance) -> bool {
     kind != Kind::Rect || occluder_opaque_box_max_area(old) == occluder_opaque_box_max_area(new)
 }
 
+#[inline]
+fn layer_disables_occlusion(inst: &Instance) -> bool {
+    inst.layer_blend() == Blend::PlusLighter
+        || !inst.layer_blend_mode().is_normal()
+        || inst.params[3] == LAYER_SHADER_PARAM
+        || inst.params[3] == LAYER_MASK_PARAM
+        || inst.params[3] == LAYER_MOTION_BLUR_PARAM
+        || inst.params[3] == LAYER_SCROLL_FADE_BLUR_PARAM
+        || inst.params[3] == LAYER_DROP_SHADOW_PARAM
+}
+
+/// Returns `true` when `inst` is a `Kind::Layer` marker with no opacity, blend, isolation,
+/// blur, effect, fade, transform, cutout, or occlusion-disabling flags.
+#[inline]
+pub(crate) fn is_pure_inline_layer_marker(inst: &Instance) -> bool {
+    inst.kind() == Some(Kind::Layer)
+        && inst.fill[3].clamp(0.0, 1.0) == 1.0
+        && inst.layer_blend() == Blend::SourceOver
+        && inst.layer_blend_mode().is_normal()
+        && !inst.layer_isolated()
+        && crate::layer_blur::sigma(inst.params[2]) == 0.0
+        && inst.params[3] == 0.0
+        && inst.fade == [0; 4]
+        && inst.layer_transform().is_none()
+        && inst.radii[3] == 0.0
+}
+
 /// Returns `true` when `inst` in a changed/appended/removed tail can break an otherwise empty
-/// occlusion map (either an opaque occluder passing `occluder_opaque_box_max_area` or a
-/// `Kind::Layer` / `Kind::LayerEnd` marker that can shift layer-scope pairing during reverse scan).
+/// occlusion map: a qualifying opaque `Kind::Rect` occluder (`>= MIN_OCCLUDER_AREA`) or a
+/// non-inline `Kind::Layer` marker carrying opacity, filter, mask, blend, or disable flags.
+///
+/// Pure inline `Kind::Layer` and `Kind::LayerEnd` markers never introduce occluders or alter
+/// prefix `layer_ends` pairing above `first_changed` (LIFO `< first_changed` entries sit strictly
+/// above tail entries, and popping any tail entry or `unwrap_or(len - 1)` clears all of
+/// `i..first_changed` identically while `[first_changed..)` stays unoccluded).
 #[inline]
 pub fn tail_breaks_empty_occlusion(inst: &Instance) -> bool {
     match inst.kind() {
-        Some(Kind::Layer | Kind::LayerEnd) => true,
+        Some(Kind::LayerEnd) => false,
+        Some(Kind::Layer) => !is_pure_inline_layer_marker(inst),
         Some(Kind::Rect) => {
             inst.fill[3] == 1.0
                 && inst.rect[2] > 0.0
@@ -504,3 +753,7 @@ pub fn tail_breaks_empty_occlusion(inst: &Instance) -> bool {
         _ => false,
     }
 }
+
+#[cfg(test)]
+#[path = "occlude_tests.rs"]
+mod occlude_tests;

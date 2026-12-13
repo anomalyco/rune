@@ -4,12 +4,14 @@ use super::*;
 
 pub(crate) mod inspect;
 mod occluders;
+mod overflow;
 mod queries;
 mod role_query;
 pub use inspect::{FlexAlign, FlexInfo, FlexJustify, FrameDamage, PresentedDamage};
 pub(in crate::runtime) use inspect::LastDamage;
 pub(in crate::runtime) use occluders::tooltip_occluder;
 pub use occluders::Occluder;
+pub use overflow::{OverflowKind, OverflowWarning};
 pub use queries::ClickError;
 pub use role_query::RoleQueryError;
 
@@ -288,25 +290,9 @@ impl RuntimeCore {
     }
 
     /// Per-viewport vertical scroll snapshots for `motion_gate` recording.
+    #[inline]
     pub(crate) fn scroll_samples(&self) -> Vec<crate::motion_gate::check::ScrollSample> {
-        let mut out = Vec::new();
-        for (i, n) in self.tree.nodes.iter().enumerate() {
-            if n.scroll.is_none() || !n.scroll_axes.y() || self.subtree_exiting(i) {
-                continue;
-            }
-            let Some(st) = self.scroll.scrolls.get(&n.id) else { continue };
-            let offset_y = match st.drawn {
-                PixelHold::Unseen => st.offset as f32 + st.slack.height(),
-                other => other.y() as f32,
-            };
-            out.push(crate::motion_gate::check::ScrollSample {
-                path: n.path.to_string(),
-                offset_y,
-                max_y: st.max as f32,
-                pinned: st.pinned(),
-            });
-        }
-        out
+        self.rich_scroll_samples()
     }
 
     pub fn elements(&self) -> Vec<ElementInfo> {

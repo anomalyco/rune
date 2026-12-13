@@ -3,13 +3,19 @@
 
 #![forbid(unsafe_code)]
 
-use rune_motion::Vec2;
+use rune_motion::{Vec2, prop};
+use rune_paint::Kind;
 
+use super::keep::{ACTIVE_CAPTURE_SLOT, BASE_CAPTURE_SLOT, CloseIneligibleMemo};
 use crate::present::{
     CapturedLayer, ClipProvenance, FallbackPose, FallbackReason, LayerTraits, OpenRetainedCapture,
-    PaintedCoverage, RetainedLayerSpec,
+    PaintedCoverage, RetainedLayerId, RetainedLayerSpec,
 };
 use crate::runtime::RuntimeCore;
+use crate::runtime::paint::keep::{
+    RANGE_DROP, RANGE_HELP, RANGE_HITS, RANGE_OVERLAY, RANGE_WHEEL,
+};
+use crate::runtime::rect::intersect;
 
 /// Identity fallback pose used for stationary real scrollports whose `ScrollState` already bakes
 /// the authoritative scroll offset directly into pass-through paint (never double-applying a
@@ -64,8 +70,8 @@ impl RuntimeCore {
     }
 
     /// Pre-paint check for whether `vp_idx`'s attached declarative `scroll_chrome` cannot certify
-    /// on this frame (e.g. unrevealed `Phase::Hidden` overlay bar on an overflowing viewport,
-    /// mid-fade animation, non-native style, 2-axis `scroll-bar-x` twin, or user `on_scroll_offset`).
+    /// on this frame (sharing the exact structural and ancestor checks of
+    /// `try_build_armed_scroll_chrome`, plus unrevealed `Phase::Hidden` overlay bars).
     ///
     /// Letting stationary scrollports skip capture up front keeps `PaintKeep`, `upload_prefix`,
     /// `loop_step`, and `ScrollBlit` completely untouched on ineligible frames.
@@ -79,28 +85,9 @@ impl RuntimeCore {
         else {
             return false;
         };
-        if vp_node.hidden()
-            || vp_node.inert()
-            || self.subtree_exiting(vp_idx)
-            || vp_node
-                .handlers
-                .get()
-                .is_some_and(|h| h.on_scroll_offset.is_some())
-        {
-            return true;
-        }
-        let Some(st) = self.scroll.scrolls.get(&vp_node.id) else {
+        let Some((snap, _)) = self.precheck_scroll_chrome_open(vp_idx, driver.as_ref()) else {
             return true;
         };
-        if st.slack.height().abs() > 1e-5 {
-            return true;
-        }
-        let Some(snap) = driver.snapshot_vertical_native(self.now_clock()) else {
-            return true;
-        };
-        if self.scroll_chrome_animating(vp_idx) {
-            return true;
-        }
         if !snap.visible {
             let sp = &snap.spec;
             let len = sp.viewport_size[1] - sp.top_offset - 2.0 * sp.inset;
@@ -109,14 +96,119 @@ impl RuntimeCore {
                 return true;
             }
         }
-        if let Some(outer_idx) = vp_node.parent() {
-            let n_nodes = self.tree.nodes.len();
-            for j in (outer_idx + 1)..n_nodes {
-                if !self.is_descendant_of(j, outer_idx) {
-                    break;
-                }
-                if self.tree.nodes[j].parent() == Some(outer_idx)
-                    && self.tree.nodes[j].key.as_deref() == Some("scroll-bar-x")
+        false
+    }
+
+    /// Pre-paint check for whether `vp_idx`'s scroll threshold observers cannot be certified at the
+    /// live scroll offset (passing `None` for `require_unpinned` so sticky bounds evaluate at
+    /// `st.offset` rather than the previous frame's stale `st.drawn`; sticky `preview_drawn_y`
+    /// eligibility is already checked in `detect_subtree_traits`).
+    fn scroll_threshold_blocks_open(&self, vp_idx: usize) -> bool {
+        let node = &self.tree.nodes[vp_idx];
+        let Some(sc) = node.scroll else {
+            return false;
+        };
+        let Some(st) = self.scroll.scrolls.get(&node.id) else {
+            return true;
+        };
+        if st.laid().is_some()
+            || st.slack.height() != 0.0
+            || st.slack.moving()
+            || (sc.stick_bottom && st.pinned())
+        {
+            return true;
+        }
+        self.compute_viewport_threshold_bounds_at(vp_idx, st.max, st.offset, None)
+            .is_err()
+    }
+
+    /// Returns the cached close-time fallback `(traits, reason)` if `id` previously fell back at
+    /// close for a structural/inner-layer reason on the exact current `(commit_gen, nodes_gen)`
+    /// and `baked_offset` remains within the memoized viewport span (automatically expiring once
+    /// the user scrolls a full viewport past an offending row so `PoseOnly` can re-admit).
+    #[inline]
+    fn close_ineligible_memo(
+        &self,
+        id: RetainedLayerId,
+        baked_offset: Vec2,
+    ) -> Option<(LayerTraits, FallbackReason)> {
+        let commit_gen = self.commit.commit_gen();
+        let nodes_gen = self.tree.nodes_gen();
+        self.paint
+            .keep
+            .retained
+            .close_ineligible
+            .iter()
+            .flatten()
+            .find(|m| {
+                m.id == id
+                    && m.commit_gen == commit_gen
+                    && m.nodes_gen == nodes_gen
+                    && (baked_offset.x - m.scroll_offset[0]).abs() < m.half_span[0]
+                    && (baked_offset.y - m.scroll_offset[1]).abs() < m.half_span[1]
+            })
+            .map(|m| (m.traits, m.reason))
+    }
+
+    /// Memoizes a close-time structural/inner-layer fallback for `id` bounded to
+    /// `(commit_gen, nodes_gen)` and `(scroll_offset, half_span)` so subsequent frames in the
+    /// same viewport span route directly to open-time zero-overscan pass-through
+    /// (`BASE_CAPTURE_SLOT = 0`), while scrolling a full viewport away re-probes `PoseOnly`.
+    fn record_close_ineligible_memo(
+        &mut self,
+        id: RetainedLayerId,
+        scroll_offset: [f32; 2],
+        half_span: [f32; 2],
+        traits: LayerTraits,
+        reason: FallbackReason,
+    ) {
+        let commit_gen = self.commit.commit_gen();
+        let nodes_gen = self.tree.nodes_gen();
+        let entry = Some(CloseIneligibleMemo {
+            id,
+            commit_gen,
+            nodes_gen,
+            scroll_offset,
+            half_span,
+            traits,
+            reason,
+        });
+        let slots = &mut self.paint.keep.retained.close_ineligible;
+        if let Some(slot) = slots.iter_mut().find(|s| s.is_some_and(|e| e.id == id)) {
+            *slot = entry;
+            return;
+        }
+        if let Some(slot) = slots
+            .iter_mut()
+            .find(|s| s.is_none_or(|e| e.commit_gen != commit_gen || e.nodes_gen != nodes_gen))
+        {
+            *slot = entry;
+            return;
+        }
+        slots.rotate_left(1);
+        slots[slots.len() - 1] = entry;
+    }
+
+    /// Returns `true` when any node in `root_idx`'s subtree has transient opacity/blur/presence
+    /// or retreating-shadow motion that could emit an inner `Kind::Layer` only temporarily without
+    /// changing `(commit_gen, nodes_gen)`.
+    fn subtree_has_transient_layer_motion(&self, root_idx: usize) -> bool {
+        let active_scene = self.scene.store().active_len() > 0;
+        let n_nodes = self.tree.nodes.len();
+        for j in root_idx..n_nodes {
+            if j > root_idx && !self.is_descendant_of(j, root_idx) {
+                break;
+            }
+            let id = self.tree.nodes[j].id;
+            if self.motion.has_retreating_shadows(id) {
+                return true;
+            }
+            if active_scene {
+                let store = self.scene.store();
+                if store.is_animating(id, prop::OPACITY)
+                    || store.is_animating(id, prop::BLUR)
+                    || store.is_animating(id, prop::PRESENCE)
+                    || store.is_animating(id, prop::PRESENCE_OPACITY)
                 {
                     return true;
                 }
@@ -125,41 +217,270 @@ impl RuntimeCore {
         false
     }
 
-    /// Routes an ineligible stationary scrollport directly to a zero-feedback pass-through
-    /// `CapturedLayer::Fallback` before capture opens, returning `true` when handled.
+    /// Routes an ineligible stationary scrollport directly to a zero-overscan pass-through
+    /// `CapturedLayer::Fallback` (`BASE_CAPTURE_SLOT = 0`) before capture opens, returning `true`
+    /// when handled.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn try_passthrough_ineligible_scrollport_open(
         &mut self,
         node_index: usize,
         spec: &RetainedLayerSpec,
+        baked_offset: Vec2,
         stationary_scrollport: bool,
         has_pose_blocking_descendants: bool,
         layer_depth: usize,
         duplicate_id: bool,
+        detected: LayerTraits,
+        early_fallback: Option<FallbackReason>,
+        has_baked: bool,
     ) -> bool {
         let forced_retry = self
             .paint
             .present
             .as_deref()
             .is_some_and(|b| b.fallback_fresh_ids.iter().any(|&(id, _)| id == spec.id));
+        let close_memo = self.close_ineligible_memo(spec.id, baked_offset);
+        let scroll_delta_zero = early_fallback.is_none()
+            || self
+                .paint
+                .present
+                .as_deref()
+                .is_none_or(|b| b.fallback_pose_for(spec).scroll_delta == Vec2::ZERO);
         if !stationary_scrollport
+            || has_baked
+            || !scroll_delta_zero
             || !self.retained_presenter_scroll_idle(spec)
-            || !(forced_retry
+            || !(early_fallback.is_some()
+                || close_memo.is_some()
+                || forced_retry
                 || has_pose_blocking_descendants
                 || layer_depth > 0
-                || self.scroll_chrome_blocks_open(node_index))
+                || self.scroll_chrome_blocks_open(node_index)
+                || self.scroll_threshold_blocks_open(node_index))
         {
             return false;
         }
+        let (traits, reason) = match early_fallback {
+            Some(reason) => (detected, reason),
+            None => close_memo.unwrap_or((LayerTraits::SUPPORTED_2D, FallbackReason::StickyOverlap)),
+        };
         let bridge = self.ensure_present_bridge(false);
         bridge.frame_captures.push(CapturedLayer::Fallback {
             id: spec.id,
-            traits: LayerTraits::SUPPORTED_2D,
-            reason: FallbackReason::StickyOverlap,
+            traits,
+            reason,
             pose: IDENTITY_FALLBACK_POSE,
             duplicate_id,
         });
         true
+    }
+
+    /// Finalizes a close-time fallback for a stationary idle scrollport (`IDENTITY_FALLBACK_POSE`,
+    /// `dx_px == 0, dy_px == 0`), optionally memoizing structural ineligibility on
+    /// `(commit_gen, nodes_gen)` and re-tagging unclipped interior `ACTIVE_CAPTURE_SLOT` records
+    /// back to `BASE_CAPTURE_SLOT` with `rec.keep = true` instead of wiping `PaintKeep`.
+    pub(super) fn close_passthrough_ineligible_scrollport(
+        &mut self,
+        cap: OpenRetainedCapture,
+        traits: LayerTraits,
+        reason: FallbackReason,
+        memoize: bool,
+    ) {
+        if cap.cycles_active {
+            self.paint.keep.cycles.end_retained_capture(false);
+        }
+        let node_index = cap.node_index;
+        if memoize && !self.subtree_has_transient_layer_motion(node_index) {
+            let cur_scroll = self.baked_scroll_offset_for_capture(cap.root_node, &cap.spec);
+            let half_span = [cap.base_bounds.w.max(1.0), cap.base_bounds.h.max(1.0)];
+            self.record_close_ineligible_memo(
+                cap.spec.id,
+                [cur_scroll.x, cur_scroll.y],
+                half_span,
+                traits,
+                reason,
+            );
+        }
+        let inst_len_before = self.instances.len();
+        let hits_before = [
+            self.hit.hits.len(),
+            self.hit.wheel_hits.len(),
+            self.hit.overlay_hits.len(),
+            self.hit.help_hits.len(),
+            self.hit.drop_hits.len(),
+        ];
+        let s = cap.dpi_scale;
+        let eff_clip_px = [
+            cap.outer_clip_px[0].max((cap.base_bounds.x * s).round()),
+            cap.outer_clip_px[1].max((cap.base_bounds.y * s).round()),
+            cap.outer_clip_px[2].min((cap.base_bounds.right() * s).round()),
+            cap.outer_clip_px[3].min((cap.base_bounds.bottom() * s).round()),
+        ];
+        let early_fallback_none = cap.early_fallback.is_none();
+        self.apply_retained_fallback(cap, traits, reason);
+        self.retag_stationary_passthrough_keep(
+            node_index,
+            s,
+            eff_clip_px,
+            inst_len_before,
+            hits_before,
+            early_fallback_none,
+        );
+    }
+
+    /// Re-tags unclipped strictly-interior `ACTIVE_CAPTURE_SLOT` descendants back to
+    /// `BASE_CAPTURE_SLOT` while preserving `rec.keep = true`, leaving clipped, straddling,
+    /// inner-clip/layer, hit-shifted, or unpainted nodes fail-closed (`rec.keep = false`).
+    #[allow(clippy::too_many_arguments)]
+    fn retag_stationary_passthrough_keep(
+        &mut self,
+        node_index: usize,
+        s: f32,
+        eff_clip_px: [f32; 4],
+        inst_len_before: usize,
+        hits_before: [usize; 5],
+        early_fallback_none: bool,
+    ) {
+        let retry = self
+            .paint
+            .present
+            .as_deref()
+            .is_some_and(|b| b.retry_fallback_build);
+        let intact = !retry
+            && self.instances.len() == inst_len_before
+            && eff_clip_px[2] > eff_clip_px[0]
+            && eff_clip_px[3] > eff_clip_px[1];
+        let mut dropped_mask = 0u8;
+        if self.hit.hits.len() != hits_before[0] {
+            dropped_mask |= RANGE_HITS | RANGE_HELP | RANGE_DROP;
+        }
+        if self.hit.wheel_hits.len() != hits_before[1] {
+            dropped_mask |= RANGE_WHEEL;
+        }
+        if self.hit.overlay_hits.len() != hits_before[2] {
+            dropped_mask |= RANGE_OVERLAY;
+        }
+        if self.hit.help_hits.len() != hits_before[3] {
+            dropped_mask |= RANGE_HELP;
+        }
+        if self.hit.drop_hits.len() != hits_before[4] {
+            dropped_mask |= RANGE_DROP;
+        }
+        let open_unpainted_start = self.paint.keep.retained.open_unpainted_start;
+        if self.paint.keep.recording && !self.paint.keep.in_lifted {
+            let hi = self.paint.keep.hi.min(self.paint.keep.recs.len());
+            if intact {
+                let inh_hi = hi.min(self.paint.inh_scratch.len());
+                for k in node_index..inh_hi {
+                    let mut inh = self.paint.inh_scratch[k];
+                    let (old_c, old_pc) = self.paint.inh_clips_of(&inh);
+                    let new_c = intersect(old_c, eff_clip_px);
+                    let new_pc = intersect(old_pc, eff_clip_px);
+                    if new_c != old_c || new_pc != old_pc {
+                        let parent_cid = self.tree.nodes[k]
+                            .parent()
+                            .and_then(|p| self.paint.inh_scratch.get(p))
+                            .map_or(0, |ph| ph.clip_id);
+                        self.paint
+                            .set_inh_clips(&mut inh, parent_cid, new_c, new_pc);
+                        self.paint.inh_scratch[k] = inh;
+                    }
+                }
+            }
+            if let Some(root_rec) = self.paint.keep.recs.get_mut(node_index) {
+                root_rec.keep = false;
+            }
+            let start_node = node_index.saturating_add(1);
+            if start_node < hi {
+                let unpainted_start = open_unpainted_start
+                    .min(self.paint.keep.retained.cur_unpainted.len());
+                // Walk in reverse DFS post-order so child failures propagate upward to parents in
+                // O(subtree) without reading `PaintRec::end` (which `keep_end` populates later).
+                for j in (start_node..hi).rev() {
+                    let rec = self.paint.keep.recs[j];
+                    if rec.capture_slot != ACTIVE_CAPTURE_SLOT {
+                        continue;
+                    }
+                    let mut keep_ok = intact
+                        && rec.keep
+                        && (rec.range_mask & dropped_mask) == 0
+                        && self.paint.seen.get(j).copied().unwrap_or(false)
+                        && rec.inst[0] <= rec.inst[1]
+                        && (rec.inst[1] as usize) <= self.instances.len();
+                    if keep_ok {
+                        let n = &self.tree.nodes[j];
+                        let has_dot = n
+                            .vis
+                            .cold
+                            .get()
+                            .is_some_and(|vc| vc.dot_cycle.is_some());
+                        if n.clip_axes().is_some()
+                            || n.vis.clip_radius.is_some()
+                            || n.vis.clip_corners.is_some()
+                            || n.vis.clip.is_some()
+                            || has_dot
+                            || self.paint.keep.retained.cur_unpainted[unpainted_start..]
+                                .iter()
+                                .any(|u| u.node as usize == j)
+                        {
+                            keep_ok = false;
+                        } else if let Some(&[x, y, w, h]) = self.paint.drawn.get(j) {
+                            // `PaintState::drawn` stores `[x, y, width, height]` in points.
+                            if !(w > 0.0
+                                && h > 0.0
+                                && x * s >= eff_clip_px[0]
+                                && y * s >= eff_clip_px[1]
+                                && (x + w) * s <= eff_clip_px[2]
+                                && (y + h) * s <= eff_clip_px[3])
+                            {
+                                keep_ok = false;
+                            }
+                        } else {
+                            keep_ok = false;
+                        }
+                    }
+                    if keep_ok {
+                        for q in &self.instances[rec.inst[0] as usize..rec.inst[1] as usize] {
+                            if matches!(
+                                q.kind(),
+                                Some(
+                                    Kind::Layer
+                                        | Kind::LayerEnd
+                                        | Kind::BackdropBlur
+                                        | Kind::Effect
+                                        | Kind::Triangle
+                                )
+                            ) || q.clip != eff_clip_px
+                                || q.fade != [0; 4]
+                                || !(q.rect[2] >= 0.0
+                                    && q.rect[3] >= 0.0
+                                    && q.rect[0] >= eff_clip_px[0]
+                                    && q.rect[1] >= eff_clip_px[1]
+                                    && q.rect[0] + q.rect[2] <= eff_clip_px[2]
+                                    && q.rect[1] + q.rect[3] <= eff_clip_px[3])
+                            {
+                                keep_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    let slot_rec = &mut self.paint.keep.recs[j];
+                    slot_rec.capture_slot = BASE_CAPTURE_SLOT;
+                    slot_rec.keep = keep_ok;
+                    if !keep_ok
+                        && let Some(p) = self.tree.nodes[j].parent()
+                        && p >= start_node
+                    {
+                        self.paint.keep.recs[p].keep = false;
+                    }
+                }
+            }
+        }
+        let ret = &mut self.paint.keep.retained;
+        if early_fallback_none {
+            ret.cur_unpainted.truncate(ret.open_unpainted_start);
+        }
+        ret.open_unpainted_start = ret.cur_unpainted.len();
     }
 
     /// Returns `true` when a just-captured stationary scrollport failed post-paint `PoseOnly`

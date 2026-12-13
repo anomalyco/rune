@@ -56,6 +56,9 @@ impl RuntimeCore {
             NodeImage::None if img_insts == 0 => {}
             _ => ok = false,
         }
+        // Only non-clip unpainted omissions (waiting lazy paragraphs, landing text flights, omitted
+        // inline images) clear `keep`; clipped text lines outside `cull_rect_px` are tracked in
+        // `RetainedKeepState` without poisoning ancestor row/stack chains.
         if k.retained.take_node_unpainted() { ok = false; }
         k.recs[i].keep &= ok;
     }

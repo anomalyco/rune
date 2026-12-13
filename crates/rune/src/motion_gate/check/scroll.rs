@@ -13,13 +13,50 @@ use super::{
     rule, seen, short, user_input_between,
 };
 
-/// Per-frame vertical scroll snapshot recorded for each mounted vertical scroll viewport.
-#[derive(Clone, Debug, PartialEq)]
+/// Per-frame vertical scroll snapshot recorded after all keep/clamp passes for each mounted
+/// vertical scroll viewport.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct ScrollSample {
     pub path: String,
+    /// Applied/drawn vertical scroll offset in points (post-keep, post-clamp).
     pub offset_y: f32,
+    /// Maximum vertical scroll extent in points.
     pub max_y: f32,
+    /// Whether the viewport is pinned to its bottom end.
     pub pinned: bool,
+    /// Raw logical vertical scroll offset before slack/snap-phase holds.
+    pub raw_offset_y: f32,
+    /// Slack height held under a pinned growth stack.
+    pub slack_y: f32,
+    /// Viewport visible height in points.
+    pub viewport_h: f32,
+    /// Viewport screen-space `[x, y, w, h]` in window points.
+    pub viewport_rect: [f32; 4],
+    /// Per-frame user/wheel/glide input delta on this viewport (`0.0` when none).
+    pub input_delta_y: f32,
+    /// Net keep/anchor/prepend scroll adjustment committed on this frame (`0.0` when none).
+    pub committed_keep_y: f32,
+    /// True when direct user/hand scrolling was active on this frame.
+    pub user_scrolling: bool,
+    /// Final painted vertical scrollbar thumb `[x, y, w, h]` in window points, when shown.
+    pub painted_thumb: Option<[f32; 4]>,
+    /// Final painted vertical scrollbar rail/track `[x, y, w, h]` in window points, when shown.
+    pub painted_track: Option<[f32; 4]>,
+    /// Scrollbar `(min_thumb_pt, device_pixels, clear_border_pt)` convention when known.
+    pub thumb_spec: Option<(f32, f32, f32)>,
+}
+
+impl ScrollSample {
+    pub fn basic(path: impl Into<String>, offset_y: f32, max_y: f32, pinned: bool) -> Self {
+        Self {
+            path: path.into(),
+            offset_y,
+            max_y,
+            pinned,
+            raw_offset_y: offset_y,
+            ..Self::default()
+        }
+    }
 }
 
 /// Minimum `|Δoffset_y|` per frame to count as opposing `Δmax_y`.
@@ -36,7 +73,7 @@ pub(super) fn check(rec: &Recording, out: &mut Vec<Finding>) {
         return;
     }
     let flip_pt = rule("scroll-fight");
-    let hz = if rec.hz > 0.0 { rec.hz } else { 60.0 };
+    let hz = super::safe_hz(rec.hz);
     let flip_win = (FLIP_WINDOW_S * hz).round().max(1.0) as usize;
 
     let mut by_path: FxHashMap<&str, Vec<(usize, &ScrollSample)>> = FxHashMap::default();
@@ -51,23 +88,26 @@ pub(super) fn check(rec: &Recording, out: &mut Vec<Finding>) {
     for path in paths {
         let samples = &by_path[path];
         let mut oppose_streak = 0usize;
-        let mut prev_run: Option<(f32, f32, usize)> = None;
-        let mut cur_dir = 0.0f32;
-        let mut cur_travel = 0.0f32;
-        let mut cur_last_frame = 0usize;
+        let mut range = None;
+        let mut rising = None;
+        let mut extreme = 0;
+        let mut y = 0.0f64;
 
         for w in samples.windows(2) {
             let ((k0, prev), (k1, cur)) = (w[0], w[1]);
-            if k1 != k0 + 1 || k1 <= rec.start || !prev.pinned || !cur.pinned || user_input_between(rec, k0, k1) {
+            if k1 != k0 + 1 || k1 <= rec.start || !prev.pinned || !cur.pinned
+                || prev.user_scrolling || cur.user_scrolling || rec.loads.contains(&k1)
+                || user_input_between(rec, k0, k1)
+            {
                 oppose_streak = 0;
-                prev_run = None;
-                cur_dir = 0.0;
-                cur_travel = 0.0;
-                cur_last_frame = 0;
+                range = None;
+                rising = None;
+                y = 0.0;
                 continue;
             }
-            let d_max = cur.max_y - prev.max_y;
-            let d_off = cur.offset_y - prev.offset_y;
+            // A prepend or offscreen resize can shift both values while holding the ink still.
+            let d_max = cur.max_y - prev.max_y - cur.committed_keep_y;
+            let d_off = cur.offset_y - prev.offset_y - cur.committed_keep_y;
 
             if d_max.abs() >= OPPOSE_MIN_MAX && d_off.abs() >= OPPOSE_MIN_OFFSET && d_max.signum() != d_off.signum() {
                 oppose_streak += 1;
@@ -85,38 +125,46 @@ pub(super) fn check(rec: &Recording, out: &mut Vec<Finding>) {
                 oppose_streak = 0;
             }
 
-            if d_off.abs() > 0.01 {
-                let sgn = d_off.signum();
-                if cur_dir == 0.0 || sgn == cur_dir {
-                    cur_dir = sgn;
-                    cur_travel += d_off.abs();
-                    cur_last_frame = k1;
-                } else {
-                    if cur_travel >= flip_pt {
-                        prev_run = Some((cur_dir, cur_travel, cur_last_frame));
-                    }
-                    cur_dir = sgn;
-                    cur_travel = d_off.abs();
-                    cur_last_frame = k1;
-                }
-                if cur_travel >= flip_pt
-                    && let Some((p_dir, p_travel, p_end)) = prev_run
-                    && p_dir != cur_dir
-                    && k1.saturating_sub(p_end) <= flip_win
-                    && !user_input_between(rec, p_end, k1)
-                {
+            // A first subpixel step after a long pause starts a new range. This
+            // also drops an old, not-yet-confirmed leg before that step extends it.
+            if k1 - extreme > flip_win {
+                range = None;
+                rising = None;
+            }
+            let (low, high) = range.get_or_insert((y, y));
+            y += f64::from(cur.offset_y) - f64::from(prev.offset_y) - f64::from(cur.committed_keep_y);
+            // PixelHold records 1/64 device-pixel steps. Compare to the nearest
+            // step on real frames; synthetic point-only recordings have no grid.
+            let threshold = f64::from(flip_pt) + if rec.frame_meta.get(k1).is_some() {
+                0.5 / (64.0 * f64::from(rec.scale_at(k1)))
+            } else { 0.0 };
+            if let Some(up) = rising {
+                let (start, peak) = if up { (*low, *high) } else { (*high, *low) };
+                let retreat = if up { peak - y } else { y - peak };
+                if retreat > threshold {
                     out.push(Finding {
                         kind: "scroll-fight",
                         element: short(path),
                         frame: k1,
                         detail: format!(
-                            "pinned offset reversed ({:+.1} pt then {:+.1} pt within {:.2} s)",
-                            p_dir * p_travel,
-                            cur_dir * cur_travel,
-                            (k1 - p_end) as f64 / hz
+                            "pinned offset reversed ({:+.3} pt then {:+.3} pt within {:.2} s)",
+                            peak - start,
+                            y - peak,
+                            (k1 - extreme) as f64 / hz
                         ),
                     });
-                    prev_run = None;
+                    // The return is also the start of a possible next turn.
+                    *low = peak;
+                    *high = peak;
+                }
+            }
+            if y < *low || y > *high {
+                extreme = k1;
+                let up = y > *high;
+                *low = low.min(y);
+                *high = high.max(y);
+                if *high - *low > threshold {
+                    rising = Some(up);
                 }
             }
         }
@@ -223,7 +271,7 @@ fn frame_eligible(rec: &Recording, t: &Track, idx: usize) -> bool {
 pub(super) fn pinned_tail_jitter(rec: &Recording, loops: &HashSet<usize>, out: &mut Vec<(usize, Finding)>) {
     let thresh = rule("pinned-tail-jitter");
     let faint = rule("faint");
-    let hz = if rec.hz > 0.0 { rec.hz } else { 60.0 };
+    let hz = super::safe_hz(rec.hz);
     let win = (2.0 * hz).round().max(2.0) as usize;
 
     let pinned_paths: Vec<HashSet<&str>> = rec
@@ -273,7 +321,7 @@ pub(super) fn pinned_tail_jitter(rec: &Recording, loops: &HashSet<usize>, out: &
                     // deceleration turnaround in the pre-input direction so smooth retargets pass.
                     let prev_dir = track_y_px(t, run_start - 1) - track_y_px(t, run_start - 2);
                     if prev_dir.abs() >= 0.1 {
-                        while eff_start + 1 <= run_end {
+                        while eff_start < run_end {
                             let step = track_y_px(t, eff_start + 1) - track_y_px(t, eff_start);
                             if step * prev_dir <= 0.0 {
                                 break;
@@ -293,7 +341,7 @@ pub(super) fn pinned_tail_jitter(rec: &Recording, loops: &HashSet<usize>, out: &
                 }
                 let base_h = fs[sub].1.rect[3];
                 let mut sub_end = sub;
-                while sub_end + 1 <= run_end {
+                while sub_end < run_end {
                     let (k0, s0) = (fs[sub_end].0, &fs[sub_end].1);
                     let (k1, s1) = (fs[sub_end + 1].0, &fs[sub_end + 1].1);
                     if !frame_eligible(rec, t, sub_end + 1)

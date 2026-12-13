@@ -76,7 +76,7 @@ fn copy_image_writes_a_decoded_image_as_png_and_a_failed_one_leaves_the_clipboar
     rt.update(|_, tx| tx.copy_image(&image));
     let copied = m.content().unwrap().image().cloned().unwrap();
     assert_eq!(copied.size(), (4, 3));
-    assert_eq!(crate::image::png_rgba8(copied.png()).unwrap().into_raw(), rgba, "the PNG holds the decoded pixels");
+    assert_eq!(::image::load_from_memory_with_format(copied.png(), ::image::ImageFormat::Png).unwrap().into_rgba8().into_raw(), rgba, "the PNG holds the decoded pixels");
 
     let bad = cache.load(b"not an image".as_slice());
     assert!(bad.wait().is_err());
@@ -241,16 +241,19 @@ fn copy_image_then_roundtrips_png_and_svg_through_memory_clipboard() {
     rt.frame(0.0);
     let cache = crate::ImageCache::new(Arc::new(|| {}));
 
-    let png_src = vec![250, 10, 20, 255, 30, 240, 40, 255, 50, 60, 230, 255, 0, 0, 0, 0];
-    let png_bytes = crate::drag_out::encode_png(2, 2, &png_src).unwrap();
-    let png_img = cache.load(png_bytes);
-    assert_eq!(png_img.wait(), Ok([2, 2]));
-    rt.update(|_, tx| tx.copy_image_then(&png_img, |s: &mut Vec<Result<(), CopyImageError>>, r, _| s.push(r)));
-    rt.frame(0.0);
-    assert_eq!(rt.state.pop(), Some(Ok(())));
-    let copied = m.content().unwrap().image().cloned().unwrap();
-    assert_eq!(copied.size(), (2, 2));
-    assert_eq!(crate::image::png_rgba8(copied.png()).unwrap().into_raw(), png_src);
+    #[cfg(feature = "png")]
+    {
+        let png_src = vec![250, 10, 20, 255, 30, 240, 40, 255, 50, 60, 230, 255, 0, 0, 0, 0];
+        let png_bytes = crate::drag_out::encode_png(2, 2, &png_src).unwrap();
+        let png_img = cache.load(png_bytes);
+        assert_eq!(png_img.wait(), Ok([2, 2]));
+        rt.update(|_, tx| tx.copy_image_then(&png_img, |s: &mut Vec<Result<(), CopyImageError>>, r, _| s.push(r)));
+        rt.frame(0.0);
+        assert_eq!(rt.state.pop(), Some(Ok(())));
+        let copied = m.content().unwrap().image().cloned().unwrap();
+        assert_eq!(copied.size(), (2, 2));
+        assert_eq!(crate::image::png_rgba8(copied.png()).unwrap().into_raw(), png_src);
+    }
 
     #[cfg(feature = "svg")]
     {
@@ -262,9 +265,10 @@ fn copy_image_then_roundtrips_png_and_svg_through_memory_clipboard() {
         assert_eq!(rt.state.pop(), Some(Ok(())));
         let copied_svg = m.content().unwrap().image().cloned().unwrap();
         assert_eq!(copied_svg.size(), (14, 10));
-        let px = crate::image::png_rgba8(copied_svg.png()).unwrap().into_raw();
+        let px = ::image::load_from_memory_with_format(copied_svg.png(), ::image::ImageFormat::Png).unwrap().into_rgba8().into_raw();
         assert_eq!(&px[..4], &[0x20, 0x80, 0x40, 255]);
     }
+    let _ = (&cache, &mut rt, &m);
 }
 
 #[test]

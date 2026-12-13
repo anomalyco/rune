@@ -246,7 +246,7 @@ impl Running {
             self.note_covered_dirty();
         }
         self.commit_requests(window);
-        self.app.rt_mut().shell_request.take().is_some()
+        self.take_quit_or_consent()
     }
 
     /// Handles `WindowEvent::Occluded(occluded)` for both the primary canvas and sibling islands.
@@ -298,7 +298,7 @@ impl Running {
                 self.note_covered_dirty();
             }
             self.commit_requests(window);
-            should_end |= self.app.rt_mut().shell_request.take().is_some();
+            should_end |= self.take_quit_or_consent();
             (false, should_end)
         } else {
             let was_gpu_unconfigured = self
@@ -350,11 +350,11 @@ impl Running {
             }
             let _ = self.note_covered_trim_wake(now);
             self.commit_requests(window);
-            should_end |= self.app.rt_mut().shell_request.take().is_some();
+            should_end |= self.take_quit_or_consent();
         }
         if !should_end && self.step_covered_trim_tick(now) {
             self.commit_requests(window);
-            should_end |= self.app.rt_mut().shell_request.take().is_some();
+            should_end |= self.take_quit_or_consent();
         }
         should_end
     }
@@ -444,6 +444,7 @@ impl Running {
                 needs_redraw = true;
             }
         }
+        self.publish_gpu_snapshots();
         needs_redraw
     }
 
@@ -523,6 +524,7 @@ impl Running {
                 invalidated = true;
             }
         }
+        self.publish_gpu_snapshots();
         (needs_redraw, invalidated)
     }
 
@@ -558,7 +560,7 @@ impl Running {
             match self.app.resting_wake() {
                 Some(stale) => {
                     self.commit_requests(window);
-                    should_end = self.app.rt_mut().shell_request.take().is_some();
+                    should_end = self.take_quit_or_consent();
                     urgent = self.app.rt_mut().take_urgent_frame();
                     let wants_frame = !should_end && (stale || urgent || self.app.rt().stale());
                     self.app.rt_mut().resting_wake_frame(wants_frame);
@@ -697,6 +699,7 @@ impl Running {
     /// queued. Every path that lands a frame's requests goes through here.
     pub(in crate::platform::web) fn commit_requests(&mut self, window: &Window) {
         self.apply_frame_requests(window);
+        self.apply_gpu_resource_requests(window);
         if !web_math::raf_wake::web_timer_wake_covered(
             self.raf_wake,
             !self.shared.is_visible(),

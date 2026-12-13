@@ -146,7 +146,6 @@ use commit::{Measured, Measurement, flatten};
 use commit::flatten::*;
 use commit::text_layout::*;
 
-#[cfg(test)]
 pub(crate) use input::action;
 pub(crate) use input::field_menu;
 pub use input::help_look::HelpLook;
@@ -274,7 +273,7 @@ pub use input::focus::access_keys::keyboard_cues_visible;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use frame::scene_setup::downcast_scene_windows;
 pub(crate) use frame::scene_setup::{SceneSetup, with_scene_clock, with_scene_setup, with_scene_setup_windows};
-pub use elements::{ClickError, ElementInfo, FlexAlign, FlexInfo, FlexJustify, FrameDamage, MatchedHandover, Occluder, Pose, PresentedDamage, ResolvedTextStyle, RoleQueryError};
+pub use elements::{ClickError, ElementInfo, FlexAlign, FlexInfo, FlexJustify, FrameDamage, MatchedHandover, Occluder, OverflowKind, OverflowWarning, Pose, PresentedDamage, ResolvedTextStyle, RoleQueryError};
 pub use panic_recovery::{PanicPhase, PanicReport};
 pub use pick::{Pick, Picked};
 #[cfg(debug_assertions)]
@@ -286,7 +285,7 @@ pub(crate) use types::{AnimSource, Node};
 pub(crate) use commit::memo_reuse::same_visual;
 pub use types::{FrameStats, TitlebarAction};
 use paint::inh::{Inh, InhCold, ScaleMotion};
-use types::{AxisScroll, GlideTo, NodeCold, RowLayout, ScrollState, Stack, WidthHold, XMotion};
+use types::{AxisScroll, GlideTo, NodeCold, RowLayout, RowMargin, ScrollState, Stack, WidthHold, XMotion};
 pub(crate) use window_requests::HostState;
 
 #[cfg(test)]
@@ -455,6 +454,8 @@ runtime_core_fields! {
     pub copy_request: Option<crate::ClipboardWrite>,
     /// A handler or `update` asked to close the window or quit (the shell takes it).
     pub shell_request: Option<Shell>,
+    /// Consent-gated quit, relaunch, or cancellation asked via `Tx::request_quit*` / `Tx::cancel_quit`.
+    pub(crate) quit_consent: Option<crate::quit::QuitConsentTx>,
     /// Windowed runs read the clock from the wall instead of summing frame steps (`pub(crate)`
     /// engine internal; inspect elapsed time via [`Runtime::clock`]).
     pub(crate) wall_start: Option<crate::time::Instant>,

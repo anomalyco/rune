@@ -98,9 +98,8 @@ impl RuntimeCore {
         Some((self.scroll.stuck[was][1], hold.path.clone())).filter(|&(s, _)| s > 0.5)
     }
 
-    /// A nested fold in growth stack `c` cut `cut` points above its held header
-    /// (`GrowTrack::hide_above`), and `scroll_by_cut` is about to drop the enclosing viewport's
-    /// offset by the same amount. Subtract `cut` from every enclosing `shutting_fold()` track up
+    /// A nested fold in growth stack `c` dropped the part hidden below the viewport
+    /// and the part hidden above its held header. Subtract `cut` from every enclosing `shutting_fold()` track up
     /// to that viewport (without lifting its own contents, which the inner fold already lifted) so
     /// outer and inner fold heights stay locked 1:1 and rows below never jump.
     pub(in crate::runtime) fn cut_enclosing_shutting_folds(&mut self, nodes: &[Node], c: usize, cut: f32) {

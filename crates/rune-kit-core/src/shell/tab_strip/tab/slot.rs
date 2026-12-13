@@ -1,6 +1,6 @@
 //! A tab's status mark and close button, which share one slot.
 
-use rune::{Color, El, el, row};
+use rune::{Color, El, el, icon, row};
 
 use super::{DOT, SLOT_END, SlotLook, grounded, hidden, slot_side};
 use super::super::layout::{Strip, TabBind};
@@ -12,9 +12,12 @@ use crate::{ControlSize, IconButton, IconButtonVariant, Kit};
 pub(super) fn status_slot(look: SlotLook, st: &Strip, bind: &dyn TabBind, id: &str, k: &Kit) -> Option<El> {
     let SlotLook { status, active, vertical, icon_only, hover_overlay, closable, composite, h, width, touch } = look;
     let busy = status == Some(TabItemStatus::Busy);
-    // An icon-only tab carries its dots on the avatar; only a busy ring takes the slot.
+    let saved = status == Some(TabItemStatus::Saved);
+    let in_slot_icon_only = busy || saved;
+    // An icon-only tab carries its dots on the avatar; busy and saved take the slot.
     let mark = match status {
         Some(TabItemStatus::Busy) => Some((st.busy)(k)),
+        Some(TabItemStatus::Saved) => Some(icon(k.glyph.check, k.text_size(14.0)).key(format!("tab-saved-{id}")).color(k.c.success.fg)),
         Some(s) if !icon_only => Some(el().size(DOT, DOT).radius(DOT / 2.0).fill(dot_color(Some(s), k))),
         _ => None,
     };
@@ -28,7 +31,7 @@ pub(super) fn status_slot(look: SlotLook, st: &Strip, bind: &dyn TabBind, id: &s
     // The slot paints the tab under it so a long title never shows through.
     // A vertical tab's slot is clear unless the pointer or a status is on it.
     // Under the pointer it's always painted, in the hover's overlay where the tab has none.
-    let painted = touch || ((status.is_some() || (active && !vertical)) && !(icon_only && !busy));
+    let painted = touch || ((status.is_some() || (active && !vertical)) && !(icon_only && !in_slot_icon_only));
     let side = slot_side(k);
     let top = (h - side) / 2.0;
     let mut slot = row().key("status").size(side, side).center();
@@ -48,18 +51,19 @@ pub(super) fn status_slot(look: SlotLook, st: &Strip, bind: &dyn TabBind, id: &s
         (true, Some(w)) => slot.absolute((w - side) / 2.0, top),
         _ => slot.pin(None, Some(top), Some(SLOT_END), None),
     };
-    // An icon-only tab's slot shows only under the pointer, or while it spins.
-    if icon_only && !busy {
+    // An icon-only tab's slot shows only under the pointer, or while it spins or shows Saved.
+    if icon_only && !in_slot_icon_only {
         slot = hidden(slot.group_opacity(0.0, 1.0));
     }
     if let Some(m) = mark {
-        let keep = icon_only && busy && !active;
+        let keep = icon_only && in_slot_icon_only && !active;
         let m = row().key("status-mark").size(side, side).absolute(0.0, 0.0).center().child(m).a11y_hidden();
         // Without hover the mark stays, beside the close button (`tab-status`'s `inset-inline-end: 20px`).
         slot = slot.child(if touch { m.absolute(4.0 - side, 0.0) } else if close && !keep { hidden(m.group_opacity(1.0, 0.0)) } else { m });
     }
     if close {
         let lock = width.filter(|_| st.horizontal_lock).unwrap_or(0.0);
+        let ratio_lock = st.shrink_ratio.filter(|_| st.horizontal_lock);
         let button = bind
             .bind_close_button(
                 IconButton::new(st.close_icon.unwrap_or(k.glyph.close))
@@ -68,6 +72,7 @@ pub(super) fn status_slot(look: SlotLook, st: &Strip, bind: &dyn TabBind, id: &s
                     .label(tab_word(st.words.close, super::super::TabWords::default().close, rune::Label::CloseTab)),
                 id.to_owned(),
                 lock,
+                ratio_lock,
             )
             .build(k);
         // Pointer only unless the strip makes it a Tab stop: the strip's arrows move between tabs,
@@ -103,5 +108,6 @@ pub(super) fn status_words(w: super::super::TabWords, status: TabItemStatus) -> 
         TabItemStatus::Attention => tab_word(w.attention, defaults.attention, rune::Label::NeedsAttention),
         TabItemStatus::Unread => tab_word(w.unread, defaults.unread, rune::Label::Unread),
         TabItemStatus::Failed => tab_word(w.failed, defaults.failed, rune::Label::Failed),
+        TabItemStatus::Saved => tab_word(w.saved, defaults.saved, rune::Label::Saved),
     }
 }

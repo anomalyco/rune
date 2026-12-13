@@ -14,8 +14,10 @@ enum AreaScrollBar {
 }
 
 /// A multi-line field (`Textarea`): 80 points tall at least, 13/1.35 type, 8 points of padding
-/// (or the kit's own type and padding, `Kit::metrics.text_area`).
-/// Wrap in [`crate::Field`] with `.width(None)` for a visible label and wrapped help text.
+/// (or the kit's own type and padding, `Kit::metrics.text_area`). Breaks long unbroken tokens
+/// inside words by default ([`El::wrap_anywhere`](rune::El::wrap_anywhere)) while wrapping
+/// ordinary prose at spaces. Wrap in [`crate::Field`] with `.width(None)` or
+/// [`Kit::with_fill_fields`] for a visible label and wrapped help text.
 ///
 /// Multi-line layout does not imply newline insertion on Return: by default plain Return submits
 /// (chat-composer semantics). Document and code editors should set
@@ -40,7 +42,7 @@ pub struct TextArea {
     label: Option<String>,
     description: Option<String>,
     placeholder: String,
-    width: Option<f32>,
+    width: Option<Option<f32>>,
     rows: usize,
     grow: Option<(usize, usize)>,
     max_height: Option<f32>,
@@ -62,7 +64,7 @@ impl TextArea {
             label: None,
             description: None,
             placeholder: String::new(),
-            width: Some(280.0),
+            width: None,
             rows: 3,
             grow: None,
             max_height: None,
@@ -178,7 +180,9 @@ impl TextArea {
         /// # ;
         /// ```
         [some_into] description(description: impl Into<String>) => description;
-        [set] width(w: Option<f32>) => width;
+        /// Width in points (default 280, or full parent width when [`Kit::fill_fields`] is `true`);
+        /// `None` always fills the parent.
+        [some] width(w: Option<f32>) => width;
         [val] rows(r: usize) => rows = r.max(1);
         /// Cap the field's height and scroll overflowing text. With [`TextArea::auto_grow`],
         /// also stop growing at this many points of text.
@@ -274,8 +278,15 @@ impl TextArea {
         /// # ;
         /// ```
         [set] stick_bottom(on: bool) => stick_bottom;
-        /// See [`El::wrap_anywhere`](rune::El::wrap_anywhere).
-        [vis_unit] wrap_anywhere;
+    }
+
+    /// Kept for source compatibility: `TextArea` enables
+    /// [`El::wrap_anywhere`](rune::El::wrap_anywhere) by default so long unbroken tokens wrap
+    /// inside the field instead of overflowing its border, while ordinary prose still breaks at
+    /// spaces.
+    #[inline]
+    pub fn wrap_anywhere(self) -> Self {
+        self
     }
 
     edit_core_forwarders!();
@@ -291,7 +302,9 @@ impl TextArea {
         let red = self.invalid && !disabled && (k.invalid_text || self.plain);
         let ink = if red { c.danger.fg } else { c.text_base };
         let hint = if red { c.danger.fg } else { k.field_placeholder_color() };
-        let raw = editor_input(k, &self.edit, style, ink, self.placeholder.clone(), hint).w_full();
+        let raw = editor_input(k, &self.edit, style, ink, self.placeholder.clone(), hint)
+            .w_full()
+            .wrap_anywhere();
         let field = headless::TextField::wrap(raw)
             .label_opt(self.label)
             .placeholder_text(self.placeholder)
@@ -349,7 +362,8 @@ impl TextArea {
         if let Some(h) = min_h {
             e = e.min_h(h);
         }
-        e = match self.width {
+        let width = self.width.unwrap_or_else(|| (!k.fill_fields()).then_some(280.0));
+        e = match width {
             Some(w) => e.w(w),
             None => e.w_full(),
         };

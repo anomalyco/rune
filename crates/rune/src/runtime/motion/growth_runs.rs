@@ -90,7 +90,19 @@ impl GrowthRun {
 
     /// Steps the block and gives each row its share: rows above the edge whole, the row at the
     /// edge its part and the feather, rows past it nothing. Returns how far the rows grew.
+    #[cfg(test)]
     fn step(&mut self, steps: crate::growth::Substeps, spring: rune_motion::Spring, edge: &crate::growth::StreamEdge, grows: &mut HashMap<NodeId, GrowTrack>) -> f32 {
+        self.step_with_margins(steps, spring, edge, grows, &HashMap::default())
+    }
+
+    fn step_with_margins(
+        &mut self,
+        steps: crate::growth::Substeps,
+        spring: rune_motion::Spring,
+        edge: &crate::growth::StreamEdge,
+        grows: &mut HashMap<NodeId, GrowTrack>,
+        margins: &HashMap<NodeId, RowMargin>,
+    ) -> f32 {
         let GrowthRun::Formed { rows, extents, track, .. } = self else { return 0.0 };
         for dt in steps {
             track.step_by(dt, spring, edge, false, false);
@@ -101,7 +113,17 @@ impl GrowthRun {
             left -= extent;
             let Some(g) = grows.get_mut(id) else { continue };
             let at_edge = h > 1e-4 && h < extent - 1e-4;
-            grown += (h - g.h).max(0.0);
+            let h0 = g.h;
+            let (mt0, mb0, mt1, mb1) = if !margins.is_empty()
+                && let Some(m) = margins.get(id)
+            {
+                let (t0, b0) = m.effective(h0);
+                let (t1, b1) = m.effective(h);
+                (t0, b0, t1, b1)
+            } else {
+                (0.0, 0.0, 0.0, 0.0)
+            };
+            grown += ((h + mt1 + mb1) - (h0 + mt0 + mb0)).max(0.0);
             g.h = h;
             g.v = if at_edge { track.v } else { 0.0 };
             g.mask = if at_edge { track.mask } else { 0.0 };
@@ -154,6 +176,7 @@ impl tracks::MotionState {
         let (mut rows, mut grown) = (Vec::new(), 0.0);
         let order = &stack.order;
         let closing = &stack.closing;
+        let margins = &stack.margins;
         stack.runs.retain_mut(|run| {
             let waiting_on_paced = matches!(run, GrowthRun::Formed { rows: r, track, .. }
                 if track.h <= 1e-4 && track.target > 0.0
@@ -173,7 +196,7 @@ impl tracks::MotionState {
             if waiting_on_paced {
                 return true;
             }
-            grown += run.step(steps, spec.spring, &spec.edge, grows);
+            grown += run.step_with_margins(steps, spec.spring, &spec.edge, grows, margins);
             run.moving()
         });
         (rows, grown)

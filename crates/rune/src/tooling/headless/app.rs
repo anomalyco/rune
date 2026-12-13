@@ -18,12 +18,15 @@ pub(super) trait HeadlessApp {
     fn run_reopen(&mut self);
     fn run_power(&mut self, event: crate::PowerEvent);
     fn run_clipboard_change(&mut self);
+    fn ask_close_request(&mut self) -> crate::CloseResponse { crate::CloseResponse::Close }
     fn run_close_request(&mut self) -> crate::CloseResponse;
     fn run_on_close(&mut self);
     fn run_on_quit(&mut self);
     fn quit_cleanup_timeout(&self) -> Option<std::time::Duration>;
     fn keep_visible_during_quit_cleanup(&self) -> bool;
     fn run_on_quit_cleanup(&mut self, cleanup: crate::QuitCleanup);
+    fn has_quit_request(&self) -> bool { false }
+    fn ask_quit_request(&mut self, _reason: crate::QuitReason) -> Option<crate::QuitResponse> { None }
     fn run_quit_request(&mut self, reason: crate::QuitReason) -> crate::QuitResponse;
     fn run_open_url(&mut self, url: &str);
     fn run_open_files(&mut self, paths: &[std::path::PathBuf]);
@@ -173,15 +176,18 @@ impl<S: 'static> HeadlessApp for TypedHeadlessApp<S> {
     fn run_clipboard_change(&mut self) {
         if let Some(f) = self.on_clipboard_change { self.rt.update(f); }
     }
-    fn run_close_request(&mut self) -> crate::CloseResponse {
-        let decision = match self.on_close_request {
+    fn ask_close_request(&mut self) -> crate::CloseResponse {
+        match self.on_close_request {
             Some(f) => {
                 let mut resp = crate::CloseResponse::Close;
                 self.rt.update(|s, tx| { resp = f(s, tx); });
                 resp
             }
             None => crate::CloseResponse::Close,
-        };
+        }
+    }
+    fn run_close_request(&mut self) -> crate::CloseResponse {
+        let decision = self.ask_close_request();
         if decision == crate::CloseResponse::Close && let Some(f) = self.on_close {
             self.rt.update(f);
         }
@@ -207,6 +213,17 @@ impl<S: 'static> HeadlessApp for TypedHeadlessApp<S> {
                 (hook.f)(s, cleanup, tx);
             }
         });
+    }
+    fn has_quit_request(&self) -> bool {
+        self.on_quit_request.is_some()
+    }
+    fn ask_quit_request(&mut self, reason: crate::QuitReason) -> Option<crate::QuitResponse> {
+        let hook = self.on_quit_request?;
+        let mut resp = crate::QuitResponse::Quit;
+        crate::quit::with_scoped_quit(crate::quit::ScopedQuit::Request(reason), || {
+            self.rt.update(|s, tx| { resp = hook.call(s, reason, tx); });
+        });
+        Some(resp)
     }
     fn run_quit_request(&mut self, reason: crate::QuitReason) -> crate::QuitResponse {
         let decision = crate::quit::with_scoped_quit(crate::quit::ScopedQuit::Request(reason), || {

@@ -147,6 +147,7 @@ fn can_attempt_web_pose_arm_rejects_unsafe_host_states() {
         has_element_shaders: false,
         has_layer_masks: false,
         has_materials: false,
+        has_continuous_pose_blocker: false,
         has_pending_captures: false,
         has_pending_input_or_stale: false,
     };

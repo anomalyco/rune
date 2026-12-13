@@ -112,6 +112,18 @@ impl PageEntry {
         let on_rest = app.on_rest;
         let on_memory_warning = app.on_memory_warning;
         let on_share = app.on_share.take();
+        let on_frame_encoded = app.on_frame_encoded.take();
+        let on_frame_drawn = app.on_frame_drawn.take();
+        let observability = crate::frame::stage::new_host_observability(
+            app.observability.take(),
+            Some(&key),
+        );
+        let frame_reports = crate::frame::encoded::FrameReports::with_observability(
+            on_frame_encoded,
+            observability.wants_stages(),
+            observability.observation_slot(),
+            Some(&key),
+        );
         let saved_state = std::mem::take(&mut app.saved_state);
         let shared_defaults = SharedWindowDefaults::from_app(&app);
         let prewarm_shaders = std::mem::take(&mut app.prewarm_shaders);
@@ -161,6 +173,11 @@ impl PageEntry {
             on_rest,
             on_memory_warning,
             on_share,
+            on_frame_drawn,
+            frame_reports,
+            observability,
+            #[cfg(any(target_os = "android", test))]
+            gpu_telemetry: None,
             saved_state,
             saved_state_delivered: false,
             pending: Some(pending),
@@ -219,6 +236,40 @@ impl PageEntry {
             .prewarm_shaders
             .take()
             .unwrap_or_else(|| defaults.prewarm_shaders.clone());
+        let on_frame_drawn = spec
+            .on_frame_drawn
+            .take()
+            .map(|mut f| Box::new(move |rt: &crate::Runtime<S>| f(rt)) as crate::frame::encoded::OnFrameDrawn<S>);
+        let on_frame_encoded = spec
+            .on_frame_encoded
+            .take()
+            .map(|mut f| Box::new(move |e: &crate::FrameEncoded| f(e)) as crate::frame::encoded::OnFrameEncoded);
+        let on_frame_stage = spec.on_frame_stage.take().map(|(gate, mut f)| {
+            crate::frame::stage::StageRegistration {
+                gate,
+                hook: Box::new(move |e: &crate::FrameStageEvent| f(e)),
+            }
+        });
+        let on_frame_observation = spec.on_frame_observation.take().map(|(gate, mut f)| {
+            crate::frame::stage::ObservationRegistration {
+                gate,
+                hook: Box::new(move |e: crate::FrameObservation<'_>| f(e)),
+            }
+        });
+        let observability = crate::frame::stage::new_host_observability(
+            crate::frame::stage::WindowObservability {
+                on_frame_stage,
+                on_frame_observation,
+                ..Default::default()
+            },
+            Some(&key),
+        );
+        let frame_reports = crate::frame::encoded::FrameReports::with_observability(
+            on_frame_encoded,
+            observability.wants_stages(),
+            observability.observation_slot(),
+            Some(&key),
+        );
         Self(Box::new(TypedPage {
             key,
             keep_running,
@@ -246,6 +297,11 @@ impl PageEntry {
             on_rest: None,
             on_memory_warning: None,
             on_share: None,
+            on_frame_drawn,
+            frame_reports,
+            observability,
+            #[cfg(any(target_os = "android", test))]
+            gpu_telemetry: None,
             saved_state: crate::app::SavedStateHooks::default(),
             saved_state_delivered: false,
             pending: Some(PendingPage::SharedSecondary {
@@ -331,6 +387,11 @@ pub(super) struct TypedPage<S: 'static> {
     pub(super) on_rest: Option<fn(&mut S, &mut Tx) -> bool>,
     pub(super) on_memory_warning: Option<fn(&mut S, &mut Tx) -> bool>,
     pub(super) on_share: Option<crate::share::incoming::OnShare<S>>,
+    pub(super) on_frame_drawn: Option<crate::frame::encoded::OnFrameDrawn<S>>,
+    pub(super) frame_reports: crate::frame::encoded::FrameReports,
+    pub(super) observability: crate::frame::stage::HostObservability,
+    #[cfg(any(target_os = "android", test))]
+    pub(super) gpu_telemetry: Option<Box<crate::platform::android::surface::AndroidGpuTelemetry>>,
     pub(super) saved_state: crate::app::SavedStateHooks<S>,
     pub(super) saved_state_delivered: bool,
     pending: Option<PendingPage<S>>,
@@ -360,6 +421,15 @@ pub(super) struct TypedPage<S: 'static> {
     announced: bool,
 }
 
+impl<S: 'static> TypedPage<S> {
+    #[inline]
+    pub(super) fn note_input_dispatch_now(&mut self) {
+        if self.frame_reports.wants_input_clock() {
+            self.frame_reports.note_input_dispatch(crate::time::now());
+        }
+    }
+}
+
 #[cfg(target_os = "android")]
 impl<S: 'static> TypedPage<S> {
     pub(super) fn commit_content_inner(
@@ -370,6 +440,7 @@ impl<S: 'static> TypedPage<S> {
         env: StackEnv,
         wake: &Waker,
     ) -> bool {
+        self.note_input_dispatch_now();
         self.ensure_runtime_inner(env, wake);
         let Some(rt) = &mut self.rt else {
             return false;

@@ -4,9 +4,10 @@
 use rune::{Live, LiveShape, Tx};
 
 use super::geometry::{
-    distance_to_edge, has_ancestor_in, lookup_endpoint, normalize_rect, opposite_side,
-    port_local_anchor, rects_intersect, snap_point,
+    distance_to_edge, distance_to_path, has_ancestor_in, lookup_endpoint, normalize_rect,
+    opposite_side, port_local_anchor_for_size, rects_intersect, snap_point_xy,
 };
+use super::groups::{apply_reparent_in_place, refit_groups_in_place, should_reparent_on_drop};
 use super::layers::{
     NodeGraphTheme, OverlayPreview, ResolvedEdge, build_edges_shape, build_grid_shape,
     build_overlay_shape,
@@ -80,15 +81,13 @@ impl NodeGraphState {
             self.selected_nodes.clear();
             self.selected_edges.clear();
         }
+        let rects = self.compute_effective_rects();
         let hits: Vec<GraphNodeId> = self
             .nodes
             .iter()
-            .filter(|n| n.selectable)
-            .filter_map(|n| {
-                let pos = self.effective_world_position(&n.id)?;
-                let rect = [pos[0], pos[1], n.size[0], n.size[1]];
-                rects_intersect(rect, world_rect).then(|| n.id.clone())
-            })
+            .zip(rects)
+            .filter(|(n, _)| n.selectable)
+            .filter_map(|(n, rect)| rects_intersect(rect, world_rect).then(|| n.id.clone()))
             .collect();
         for id in hits {
             self.selected_nodes.insert(id);
@@ -169,6 +168,7 @@ impl NodeGraphState {
                         node.position = sanitize_point(m.to);
                     }
                 }
+                refit_groups_in_place(&mut self.nodes, &self.group_layouts);
                 self.sync_live_shapes();
             }
             NodeGraphChange::MoveNodes { phase: ChangePhase::Cancel, moves } => {
@@ -177,9 +177,13 @@ impl NodeGraphState {
                         node.position = sanitize_point(m.from);
                     }
                 }
+                refit_groups_in_place(&mut self.nodes, &self.group_layouts);
                 self.sync_live_shapes();
             }
             NodeGraphChange::MoveNodes { phase: ChangePhase::Begin, .. } => {}
+            NodeGraphChange::Reparent { nodes, parent } => {
+                self.reparent_nodes(nodes, parent.clone());
+            }
             NodeGraphChange::Connect { edge } => self.add_edge(edge.clone()),
             NodeGraphChange::RemoveNodes { ids, .. } => {
                 self.remove_nodes(ids);
@@ -198,24 +202,32 @@ impl NodeGraphState {
     /// Returns the closest selectable edge within `self.edge_hit_tolerance` world points of
     /// `world_point`, preferring edges drawn later on ties.
     pub fn hit_test_edge(&self, world_point: [f32; 2]) -> Option<GraphEdgeId> {
+        if self.edges.is_empty() {
+            return None;
+        }
+        let rects = self.compute_effective_rects();
+        let index = self.node_index_map();
         let mut best: Option<(GraphEdgeId, f32)> = None;
         for edge in &self.edges {
             if !edge.selectable {
                 continue;
             }
-            let Some((_, fp)) = lookup_endpoint(&self.nodes, &edge.from) else {
+            let Some((from_w, from_side)) =
+                self.port_world_pos_with_rects(&index, &rects, &edge.from)
+            else {
                 continue;
             };
-            let Some((_, tp)) = lookup_endpoint(&self.nodes, &edge.to) else {
+            let Some((to_w, to_side)) = self.port_world_pos_with_rects(&index, &rects, &edge.to)
+            else {
                 continue;
             };
-            let Some(from_w) = self.port_world_position(&edge.from) else {
-                continue;
+            let d = if let Some(custom) =
+                self.custom_edge_path(edge, from_w, from_side, to_w, to_side)
+            {
+                distance_to_path(world_point, &custom)
+            } else {
+                distance_to_edge(world_point, edge.style, from_w, from_side, to_w, to_side)
             };
-            let Some(to_w) = self.port_world_position(&edge.to) else {
-                continue;
-            };
-            let d = distance_to_edge(world_point, edge.style, from_w, fp.side, to_w, tp.side);
             if d <= self.edge_hit_tolerance && best.as_ref().is_none_or(|(_, bd)| d <= *bd) {
                 best = Some((edge.id.clone(), d));
             }
@@ -231,20 +243,19 @@ impl NodeGraphState {
         world_point: [f32; 2],
         extra_validator: impl Fn(&ConnectionRequest) -> bool,
     ) -> Option<(PortEndpoint, bool)> {
+        let rects = self.compute_effective_rects();
         let mut best: Option<(PortEndpoint, bool, f32)> = None;
-        for node in &self.nodes {
-            let Some(origin) = self.effective_world_position(&node.id) else {
-                continue;
-            };
+        for (node, rect) in self.nodes.iter().zip(rects) {
             for port in &node.ports {
                 let ep = PortEndpoint { node: node.id.clone(), port: port.id.clone() };
                 if &ep == from {
                     continue;
                 }
-                let Some(local) = port_local_anchor(node, &port.id) else {
+                let Some(local) = port_local_anchor_for_size(node, [rect[2], rect[3]], &port.id)
+                else {
                     continue;
                 };
-                let p = [origin[0] + local[0], origin[1] + local[1]];
+                let p = [rect[0] + local[0], rect[1] + local[1]];
                 let d = (world_point[0] - p[0]).hypot(world_point[1] - p[1]);
                 if d <= self.port_snap_radius && best.as_ref().is_none_or(|(_, _, bd)| d < *bd) {
                     let valid = self
@@ -307,12 +318,13 @@ impl NodeGraphState {
         raw_delta: [f32; 2],
     ) -> [f32; 2] {
         let d = sanitize_point(raw_delta);
-        let Some(&(_, anchor_origin)) = origins.first() else {
+        let Some((anchor_id, anchor_origin)) = origins.first() else {
             return d;
         };
-        let target = [anchor_origin[0] + d[0], anchor_origin[1] + d[1]];
-        let snapped = snap_point(target, self.snap_grid);
-        [snapped[0] - anchor_origin[0] + 0.0, snapped[1] - anchor_origin[1] + 0.0]
+        let origin = self.world_position(anchor_id).unwrap_or(*anchor_origin);
+        let target = [origin[0] + d[0], origin[1] + d[1]];
+        let snapped = snap_point_xy(target, self.snap_grid);
+        [snapped[0] - origin[0] + 0.0, snapped[1] - origin[1] + 0.0]
     }
 
     fn build_moves(origins: &[(GraphNodeId, [f32; 2])], delta: [f32; 2]) -> Vec<NodeMove> {
@@ -337,9 +349,85 @@ impl NodeGraphState {
                 node.position = m.to;
             }
         }
+        refit_groups_in_place(&mut self.nodes, &self.group_layouts);
         self.drag_live_offset.set([0.0, 0.0]);
         self.sync_live_shapes();
         moves
+    }
+
+    pub(crate) fn commit_node_drag_with_reparent(
+        &mut self,
+        accepted_reparent: &[GraphNodeId],
+        target_parent: Option<GraphNodeId>,
+        tx: &mut Tx,
+    ) -> Vec<NodeGraphChange> {
+        let mut changes = Vec::new();
+        for effect in step_phase(&mut self.phase, NodeGraphEvent::NodeUp) {
+            if let NodeGraphEffect::MoveCommit { origins, delta } = effect {
+                let moves = Self::build_moves(&origins, delta);
+                for m in &moves {
+                    if let Some(node) = self.nodes.iter_mut().find(|n| n.id == m.id) {
+                        node.position = m.to;
+                    }
+                }
+                let reparented =
+                    apply_reparent_in_place(&mut self.nodes, accepted_reparent, target_parent.clone());
+                refit_groups_in_place(&mut self.nodes, &self.group_layouts);
+                self.drag_live_offset.set([0.0, 0.0]);
+                self.sync_live_shapes();
+                tx.instant();
+                if !moves.is_empty() {
+                    changes.push(NodeGraphChange::MoveNodes {
+                        phase: ChangePhase::Commit,
+                        moves,
+                    });
+                }
+                if !reparented.is_empty() {
+                    changes.push(NodeGraphChange::Reparent {
+                        nodes: reparented,
+                        parent: target_parent.clone(),
+                    });
+                }
+            }
+        }
+        changes
+    }
+
+    /// Completes an active node drag at optional `drop_world`, hit-testing the innermost eligible
+    /// group, filtering candidates through `reparent_validator`, eagerly reparenting accepted
+    /// nodes, refitting affected groups, and emitting `MoveNodes::Commit` + `Reparent`.
+    pub fn finish_node_drag_at(
+        &mut self,
+        drop_world: Option<[f32; 2]>,
+        reparent_validator: impl Fn(&GraphNodeId, Option<&GraphNodeId>) -> bool,
+        tx: &mut Tx,
+    ) -> Vec<NodeGraphChange> {
+        let (candidate, accepted) = if let NodeGraphPhase::DraggingNodes {
+            origins,
+            moved: true,
+            ..
+        } = &self.phase
+            && let Some(world) = drop_world
+        {
+            let excluded: Vec<GraphNodeId> = origins.iter().map(|(id, _)| id.clone()).collect();
+            let cand = self.hit_test_group(world, &excluded);
+            let ok: Vec<GraphNodeId> = excluded
+                .into_iter()
+                .filter(|id| {
+                    self.node(id).is_some_and(|n| {
+                        should_reparent_on_drop(
+                            n.parent.as_ref(),
+                            cand.as_ref(),
+                            &self.group_layouts,
+                        )
+                    }) && reparent_validator(id, cand.as_ref())
+                })
+                .collect();
+            (cand, ok)
+        } else {
+            (None, Vec::new())
+        };
+        self.commit_node_drag_with_reparent(&accepted, candidate, tx)
     }
 
     /// Cancels any active interaction (pan, drag, wire draft, keyboard connect, marquee).
@@ -387,6 +475,7 @@ impl NodeGraphState {
                 NodeGraphEffect::MoveBegin { origins, delta } => {
                     self.drag_live_offset.set(delta);
                     self.sync_edges_shape();
+                    self.sync_overlay_shape();
                     tx.instant();
                     changes.push(NodeGraphChange::MoveNodes {
                         phase: ChangePhase::Begin,
@@ -419,6 +508,7 @@ impl NodeGraphState {
                 NodeGraphEffect::MoveCancel { origins } => {
                     self.drag_live_offset.set([0.0, 0.0]);
                     self.sync_edges_shape();
+                    self.sync_overlay_shape();
                     tx.instant();
                     changes.push(NodeGraphChange::MoveNodes {
                         phase: ChangePhase::Cancel,
@@ -447,6 +537,8 @@ impl NodeGraphState {
                         NodeGraphPhase::Connecting { .. } | NodeGraphPhase::Marquee { .. }
                     ) {
                         tx.live_only();
+                    } else if matches!(self.phase, NodeGraphPhase::DraggingNodes { moved: true, .. }) {
+                        tx.instant();
                     }
                 }
             }
@@ -484,7 +576,7 @@ impl NodeGraphState {
         self.sync_overlay_shape();
     }
 
-    fn sync_grid_shape(&self) {
+    pub(super) fn sync_grid_shape(&self) {
         let geom = self.camera.geom();
         let (scale, pan) = self.camera.resolved();
         let origin_s = geom.world_to_screen(scale, pan, [0.0, 0.0]);
@@ -495,25 +587,30 @@ impl NodeGraphState {
         });
     }
 
-    fn sync_edges_shape(&self) {
+    pub(super) fn sync_edges_shape(&self) {
         let geom = self.camera.geom();
         let (scale, pan) = self.camera.resolved();
         let vis = self.visible_world_rect(geom.viewport, self.cached_overscan.get());
         let theme = self.cached_theme.get();
+        let rects = self.compute_effective_rects();
+        let index = self.node_index_map();
         let resolved: Vec<ResolvedEdge<'_>> = self
             .edges
             .iter()
             .filter_map(|edge| {
-                let (_, fp) = lookup_endpoint(&self.nodes, &edge.from)?;
-                let (_, tp) = lookup_endpoint(&self.nodes, &edge.to)?;
-                let from_world = self.port_world_position(&edge.from)?;
-                let to_world = self.port_world_position(&edge.to)?;
+                let (from_world, from_side) =
+                    self.port_world_pos_with_rects(&index, &rects, &edge.from)?;
+                let (to_world, to_side) =
+                    self.port_world_pos_with_rects(&index, &rects, &edge.to)?;
+                let custom_path =
+                    self.custom_edge_path(edge, from_world, from_side, to_world, to_side);
                 Some(ResolvedEdge {
                     edge,
                     from_world,
-                    from_side: fp.side,
+                    from_side,
                     to_world,
-                    to_side: tp.side,
+                    to_side,
+                    custom_path,
                     selected: self.selected_edges.contains(&edge.id),
                     hovered: self.hovered_edge.as_ref() == Some(&edge.id),
                 })
@@ -531,7 +628,7 @@ impl NodeGraphState {
         });
     }
 
-    fn sync_overlay_shape(&self) {
+    pub(super) fn sync_overlay_shape(&self) {
         let geom = self.camera.geom();
         let (scale, pan) = self.camera.resolved();
         let theme = self.cached_theme.get();
@@ -571,6 +668,13 @@ impl NodeGraphState {
             NodeGraphPhase::Marquee { start_world, current_world, .. } => {
                 OverlayPreview::Marquee {
                     world_rect: normalize_rect(*start_world, *current_world),
+                }
+            }
+            NodeGraphPhase::DraggingNodes { moved: true, drop_target: Some(gid), .. } => {
+                if let Some(world_rect) = self.effective_node_rect(gid) {
+                    OverlayPreview::DropTarget { world_rect }
+                } else {
+                    OverlayPreview::None
                 }
             }
             _ => OverlayPreview::None,

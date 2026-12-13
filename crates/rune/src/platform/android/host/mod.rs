@@ -604,7 +604,8 @@ pub(crate) fn run<S: 'static>(mut app: App<S>) -> Result<(), String> {
         crate::platform::embed::prewarm();
     }
     inspect::set_explicit_endpoint(inspect_endpoint);
-    install_initial_specs(vec![WindowSpec::from_app("main", app).into()]);
+    let key = app.primary_window_key().to_owned();
+    install_initial_specs(vec![WindowSpec::from_app(key, app).into()]);
     Ok(())
 }
 

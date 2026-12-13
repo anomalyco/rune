@@ -163,3 +163,88 @@ fn edges_empty_single_zero_height_negative_cancel_and_huge_dy() {
     huge.follow(1, 1000, 0.0, -1e9, 24.0);
     assert_eq!(huge.target(), Some(0));
 }
+
+#[test]
+fn drag_threshold_customizes_slop_and_clamps_invalid_values() {
+    let mut r = Reorder::new().gap(2.0).drag_threshold(6.0);
+    r.follow(0, 3, 0.0, 5.5, 24.0);
+    assert_eq!(r.dragging(), None, "inside custom 6 pt threshold stays pressed");
+    r.follow(0, 3, 0.0, 6.0, 24.0);
+    assert_eq!(r.dragging(), None, "exact threshold equality stays pressed to match click_slop");
+    r.follow(0, 3, 0.0, 6.5, 24.0);
+    assert_eq!(r.dragging(), Some(0), "strictly past 6 pt threshold starts dragging");
+    assert_eq!(r.click_slop(), Some(6.0));
+
+    let mut tight = Reorder::new().gap(2.0).drag_threshold(2.0);
+    tight.follow(0, 3, 0.0, 2.0, 24.0);
+    assert_eq!(tight.dragging(), None, "exact threshold equality stays pressed");
+    tight.follow(0, 3, 0.0, 2.5, 24.0);
+    assert_eq!(tight.dragging(), Some(0));
+
+    for raw in [0.0, -4.0, f32::NAN, f32::INFINITY] {
+        let mut clamped = Reorder::new().gap(2.0).drag_threshold(raw);
+        assert_eq!(clamped.click_slop(), Some(0.0));
+        clamped.follow(0, 3, 0.0, 0.0, 24.0);
+        assert_eq!(clamped.dragging(), None, "zero travel never starts dragging");
+        clamped.follow(0, 3, 0.0, 0.5, 24.0);
+        assert_eq!(clamped.dragging(), Some(0));
+    }
+
+    assert_eq!(Reorder::default().click_slop(), None);
+}
+
+#[test]
+fn sidebar_row_at_exact_drag_threshold_selects_without_arming_reorder() {
+    struct App {
+        reorder: Reorder,
+        selected: usize,
+        drops: Vec<(usize, usize)>,
+    }
+
+    fn view(s: &App, _: &mut rune::Cx<App>) -> rune::El {
+        let k = crate::Kit::neutral(true);
+        let row0 = crate::shell::SidebarRow::new("Alpha")
+            .on_select(|s: &mut App, _| s.selected += 1)
+            .reorder(&s.reorder, 0, 2, |s: &mut App| &mut s.reorder, |s: &mut App, from, to| s.drops.push((from, to)))
+            .build(&k)
+            .key("row-0");
+        let row1 = crate::shell::SidebarRow::new("Beta")
+            .reorder(&s.reorder, 1, 2, |s: &mut App| &mut s.reorder, |s: &mut App, from, to| s.drops.push((from, to)))
+            .build(&k)
+            .key("row-1");
+        rune::col().size(220.0, 100.0).gap(2.0).child(row0).child(row1)
+    }
+
+    let mut rt = rune::Runtime::new(
+        App { reorder: Reorder::new().gap(2.0).drag_threshold(6.0), selected: 0, drops: Vec::new() },
+        view,
+        (220.0, 100.0),
+        rune::Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+
+    let r0 = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("row-0")).expect("row-0").rect;
+    let (x, y) = (r0[0] + r0[2] / 2.0, r0[1] + r0[3] / 2.0);
+
+    // Exact threshold (6.0 pt): stays within click_slop so on_select fires and reorder never arms.
+    rt.pointer_move(x, y);
+    rt.pointer_down(x, y);
+    rt.pointer_move(x, y + 6.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.reorder.dragging(), None, "exact threshold must not arm reorder");
+    rt.pointer_up(x, y + 6.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.selected, 1, "exact threshold release must still fire on_select");
+
+    // Strictly past threshold (6.5 pt): reorder arms and click is suppressed.
+    rt.pointer_move(x, y);
+    rt.pointer_down(x, y);
+    rt.pointer_move(x, y + 6.5);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.reorder.dragging(), Some(0), "past threshold must arm reorder");
+    rt.pointer_move(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.selected, 1, "past threshold drag must not fire on_select");
+}

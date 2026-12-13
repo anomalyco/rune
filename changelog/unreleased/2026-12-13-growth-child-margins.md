@@ -1,0 +1,1 @@
+- **Growth stacks preserve child vertical margins.** Per-row vertical margins (including asymmetric, negative, percentage, `auto`, and alignment-reconciled separations) now flow through growth stack presentation, extent calculation, scroll anchoring, reveal, caret placement, row reorder, and open/close/resurrection animations while keeping zero-margin stacks allocation-free.

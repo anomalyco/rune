@@ -28,7 +28,7 @@ impl<'a> Reader<'a> {
         if bytes.len() < 5 {
             return Err(WireError::Truncated);
         }
-        if bytes[..4] != WIRE_MAGIC {
+        if bytes[..4] != WIRE_MAGIC && !(expected_kind == KIND_SCENE_RES && bytes[..4] == WIRE_MAGIC_V2) {
             return Err(WireError::BadMagic);
         }
         if bytes[4] != expected_kind {
@@ -431,7 +431,17 @@ impl<'a> Reader<'a> {
             let psize = self.read_size()?;
             let analytic = self.read_bool()?;
             let shape = self.read_shape(&mut total_ops, &mut total_pts, &mut total_cmds)?;
+            let far = if self.bytes.starts_with(&WIRE_MAGIC_V2) && kind == Some(Kind::Edge) && self.read_bool()? {
+                let end_cap = shape.ops.len().checked_sub(1).ok_or(WireError::InvalidLabelIndex)?;
+                let start = self.read_count(end_cap)?;
+                let end = self.read_count(end_cap)?;
+                if start > end { return Err(WireError::InvalidLabelIndex); }
+                Some(start..end)
+            } else {
+                None
+            };
             pieces.push(Piece {
+                far,
                 key,
                 kind,
                 at,

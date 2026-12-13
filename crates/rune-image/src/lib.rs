@@ -6,6 +6,15 @@
 
 use std::sync::{Arc, OnceLock};
 
+#[cfg(any(
+    feature = "png",
+    all(
+        not(all(target_arch = "wasm32", target_os = "unknown")),
+        any(feature = "jpeg", feature = "gif", feature = "webp", feature = "bmp", feature = "ico", feature = "exr")
+    )
+))]
+pub(crate) use ::image as image_crate;
+
 pub(crate) mod animated;
 mod app_icon;
 mod atlas;
@@ -17,34 +26,35 @@ pub mod color_info;
 mod cover;
 mod decode;
 mod decoded;
-#[cfg(test)]
+#[cfg(all(test, feature = "png", feature = "gif"))]
 mod decode_tests;
 mod exr;
 mod freedesktop;
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(all(test, not(target_arch = "wasm32"), feature = "png"))]
 mod freedesktop_tests;
 mod from_url;
 mod gpu_only;
-#[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
+#[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png", feature = "gif"))]
 mod gpu_only_tests;
 mod gpu_upload;
-#[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
+#[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png"))]
 mod gpu_upload_tests;
 #[cfg(any(test, feature = "svg", all(target_arch = "wasm32", target_os = "unknown")))]
 mod gzip;
 #[cfg_attr(not(any(test, all(target_arch = "wasm32", target_os = "unknown"), feature = "svg")), allow(dead_code))]
 mod header;
 mod heif;
-#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png"))]
 mod icc;
-#[cfg(test)]
+#[cfg(all(test, feature = "icc", feature = "png"))]
 mod icc_tests;
+#[cfg(test)]
+mod codec_feature_tests;
 mod image;
 mod jxl;
 pub(crate) mod ktx2;
 mod limits;
 mod lottie;
-#[cfg(test)]
+#[cfg(all(test, feature = "png", feature = "jpeg", feature = "gif"))]
 mod mip_tests;
 mod mips;
 mod pdf;
@@ -55,17 +65,17 @@ pub mod place;
 mod probe;
 mod readback;
 mod residency;
-#[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
+#[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png"))]
 mod residency_ready_tests;
-#[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
+#[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png"))]
 mod residency_tests;
 mod scaled;
-#[cfg(test)]
+#[cfg(all(test, feature = "png", feature = "jpeg", feature = "bmp"))]
 mod scaled_tests;
 mod shelf;
 mod slots;
 mod svg;
-#[cfg(test)]
+#[cfg(all(test, feature = "png", feature = "jpeg", feature = "gif", feature = "webp"))]
 mod tests;
 
 pub use animated::AnimationControl;
@@ -79,10 +89,10 @@ pub use color_info::{
     pq_eotf, pq_inv_eotf,
 };
 pub use cover::raster_rgba_cover;
-#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png"))]
+#[cfg(feature = "png")]
 #[doc(hidden)]
 pub use decode::png_rgba_bytes;
-#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png"))]
+#[cfg(feature = "png")]
 pub use decode::png_rgba8;
 pub use freedesktop::themed_icon_rgba;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
@@ -147,14 +157,18 @@ pub(crate) use decode::icon_pixels;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) use decode::read_regular_file;
 #[cfg(test)]
+#[allow(unused_imports)]
 pub(crate) use decode::{DECODERS, browser_decodes, decode, decode_scaled, wanted};
 pub(crate) use gpu_only::{GpuOnlyImage, ReloadSpec};
 pub(crate) use image::Input;
 #[cfg(test)]
+#[allow(unused_imports)]
 use mips::byte;
 #[cfg(test)]
+#[allow(unused_imports)]
 use mips::mip_chain;
 #[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
+#[allow(unused_imports)]
 use mips::mip_chain_eager;
 
 /// Rust-heap breakdown gauge tracking `ImageAtlas` CPU slot/page tables, `ImageCache` index
@@ -248,6 +262,7 @@ pub(crate) struct State {
 
 impl State {
     #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) fn new(id: ImageId, pixels: Pixels) -> Self {
         Self::new_with_reload_and_waker(id, pixels, None, None)
     }
@@ -280,6 +295,7 @@ impl State {
     }
 
     #[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
+    #[allow(dead_code)]
     pub(crate) fn with_test_gpu_epoch(mut self, epoch: u64) -> Self {
         self.test_gpu_epoch = epoch;
         self

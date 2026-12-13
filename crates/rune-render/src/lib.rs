@@ -324,6 +324,8 @@ macro_rules! def_renderer {
             $vis surface_importer: Option<rune_media::native_surface::SurfaceImporter>,
             #[cfg(feature = "media")]
             $vis surfaces_building: Option<rune_media::native_surface::Building>,
+            #[cfg(feature = "media")]
+            $vis surface_content_gen: u64,
             $vis pipeline: wgpu::RenderPipeline,
             $vis format: wgpu::TextureFormat,
             $vis shader: Option<dxbc::Shaders>,

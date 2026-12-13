@@ -719,6 +719,6 @@ fn check_avis_stbl(
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "png", feature = "jpeg", feature = "gif", feature = "webp", feature = "bmp", feature = "ico"))]
 #[path = "header_tests.rs"]
 mod tests;
