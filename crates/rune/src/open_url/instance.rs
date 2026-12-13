@@ -97,7 +97,9 @@ pub fn single_instance(id: &str) -> bool {
     #[cfg(not(target_arch = "wasm32"))]
     if !primary {
         // Launch was handed to an already-running primary instance and the caller is about to
-        // return `0`; satisfy `'R'` / `$RUNE_READY_DIR` so a racing update does not roll back.
+        // return `0`; ensure lazy handoff captured any pipe/ready-dir before signaling `'R'` /
+        // `$RUNE_READY_DIR` so a racing update does not roll back.
+        rune_core::handoff::enter_if_not_yet();
         crate::platform::ready_signal::note_ready(
             crate::platform::ready_signal::ReadySource::Forwarded,
         );

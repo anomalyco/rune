@@ -259,6 +259,7 @@ mod unix_subprocess_tests {
         std::env::temp_dir().join(format!("rune-handoff-{tag}-{}-{nanos}", std::process::id()))
     }
 
+    #[allow(unsafe_code)]
     #[test]
     fn pipe_m_r_eof_flags_dual_prefix_precedence_and_scrub() {
         if crate::env::var(CHILD_MODE).as_deref() == Some("m_r_dual") {
@@ -266,7 +267,8 @@ mod unix_subprocess_tests {
                 .unwrap()
                 .parse()
                 .unwrap();
-            enter_main(Some("OPENCODE_UPDATE"));
+            // SAFETY: fresh single-threaded test subprocess before spawning any threads.
+            unsafe { enter_main(Some("OPENCODE_UPDATE")) };
             // Both prefixes must be scrubbed.
             for p in ["RUNE_UPDATE", "OPENCODE_UPDATE"] {
                 for s in ["READY_FD", "PREV_PID", "WARMED"] {
@@ -288,7 +290,7 @@ mod unix_subprocess_tests {
             assert_ne!(status_fl & libc::O_NONBLOCK, 0, "O_NONBLOCK must be set");
 
             // Idempotent re-entry must do nothing.
-            enter_if_not_yet(false);
+            enter_if_not_yet();
             signal_ready();
             // Second signal_ready is an idempotent no-op.
             signal_ready();
@@ -331,10 +333,12 @@ mod unix_subprocess_tests {
         );
     }
 
+    #[allow(unsafe_code)]
     #[test]
     fn legacy_only_fallback_and_unscrubbed_enter_if_not_yet() {
         if crate::env::var(CHILD_MODE).as_deref() == Some("legacy_only") {
-            enter_main(Some("OPENCODE_UPDATE"));
+            // SAFETY: fresh single-threaded test subprocess before spawning any threads.
+            unsafe { enter_main(Some("OPENCODE_UPDATE")) };
             assert!(crate::env::var_os("OPENCODE_UPDATE_READY_FD").is_none());
             assert!(crate::env::var_os("OPENCODE_UPDATE_PREV_PID").is_none());
             assert!(crate::env::var_os("OPENCODE_UPDATE_WARMED").is_none());
@@ -344,7 +348,7 @@ mod unix_subprocess_tests {
             return;
         }
         if crate::env::var(CHILD_MODE).as_deref() == Some("lazy_no_scrub") {
-            enter_if_not_yet(false);
+            enter_if_not_yet();
             assert!(
                 crate::env::var_os("RUNE_UPDATE_READY_FD").is_some(),
                 "scrub_env=false must keep env intact"
@@ -390,10 +394,12 @@ mod unix_subprocess_tests {
         assert_eq!(lazy_bytes, b"MR");
     }
 
+    #[allow(unsafe_code)]
     #[test]
     fn stdio_fd_rejection_leaves_stderr_intact() {
         if crate::env::var(CHILD_MODE).as_deref() == Some("stdio_reject") {
-            enter_main(None);
+            // SAFETY: fresh single-threaded test subprocess before spawning any threads.
+            unsafe { enter_main(None) };
             assert!(crate::env::var_os("RUNE_UPDATE_READY_FD").is_none());
             signal_ready();
             writeln!(io::stderr(), "STDERR_ALIVE").ok();
@@ -417,10 +423,12 @@ mod unix_subprocess_tests {
         );
     }
 
+    #[allow(unsafe_code)]
     #[test]
     fn cloexec_prevents_grandchild_from_inheriting_ready_fd() {
         if crate::env::var(CHILD_MODE).as_deref() == Some("cloexec_grandchild") {
-            enter_main(None);
+            // SAFETY: fresh single-threaded test subprocess before spawning any threads.
+            unsafe { enter_main(None) };
             let mut grand = Command::new("/bin/sh")
                 .args(["-c", "sleep 0.4"])
                 .stdin(Stdio::null())
@@ -457,11 +465,13 @@ mod unix_subprocess_tests {
     }
 
     #[cfg(target_os = "linux")]
+    #[allow(unsafe_code)]
     #[test]
     fn linux_m_wait_g_stderr_devnull_and_r_handshake() {
         if crate::env::var(CHILD_MODE).as_deref() == Some("linux_m_g_r") {
             let sentinel = PathBuf::from(crate::env::var("TEST_SENTINEL").unwrap());
-            enter_main(None);
+            // SAFETY: fresh single-threaded test subprocess before spawning any threads.
+            unsafe { enter_main(None) };
             // Post-'G': stderr must now point to /dev/null and marker file can be created.
             std::fs::write(&sentinel, b"woke").unwrap();
             writeln!(io::stderr(), "POST_G_MUST_NOT_REACH_PARENT").ok();
@@ -515,10 +525,12 @@ mod unix_subprocess_tests {
     }
 
     #[cfg(target_os = "linux")]
+    #[allow(unsafe_code)]
     #[test]
     fn linux_post_g_stderr_redirect_clears_cloexec_for_children() {
         if crate::env::var(CHILD_MODE).as_deref() == Some("linux_stderr_no_cloexec") {
-            enter_main(None);
+            // SAFETY: fresh single-threaded test subprocess before spawning any threads.
+            unsafe { enter_main(None) };
             let (fd_fl, _) = fd_flags(2);
             assert!(fd_fl >= 0, "fcntl(2, F_GETFD) failed");
             assert_eq!(
@@ -598,7 +610,8 @@ mod unix_subprocess_tests {
             unsafe {
                 libc::atexit(write_atexit_sentinel);
             }
-            enter_main(None);
+            // SAFETY: fresh single-threaded test subprocess before spawning any threads.
+            unsafe { enter_main(None) };
             // Must never be reached when supervisor closes or sends an invalid byte.
             std::fs::write(&sentinel, b"continued").ok();
             return;
@@ -701,13 +714,15 @@ mod ready_dir_subprocess_tests {
         );
     }
 
+    #[allow(unsafe_code)]
     #[test]
     fn enter_main_scrubs_ready_dir_while_caching_it_for_receipts() {
         if let Some(mode) = crate::env::var(CHILD_MODE) {
             let expected = PathBuf::from(crate::env::var_os(EXPECTED_DIR).unwrap());
             match mode.as_str() {
                 "scrub" => {
-                    enter_main(None);
+                    // SAFETY: fresh single-threaded test subprocess before spawning any threads.
+                    unsafe { enter_main(None) };
                     assert!(
                         crate::env::var_os(READY_DIR_ENV).is_none(),
                         "enter_main must scrub RUNE_READY_DIR so children never inherit it"
@@ -730,10 +745,10 @@ mod ready_dir_subprocess_tests {
                     assert!(written.is_file());
                 }
                 "lazy_no_scrub" => {
-                    enter_if_not_yet(false);
+                    enter_if_not_yet();
                     assert!(
                         crate::env::var_os(READY_DIR_ENV).is_some(),
-                        "scrub_env=false must keep RUNE_READY_DIR intact"
+                        "enter_if_not_yet must keep RUNE_READY_DIR intact"
                     );
                     assert_eq!(ready_dir_cached(), Some(expected.as_path()));
                 }

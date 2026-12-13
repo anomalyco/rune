@@ -53,6 +53,8 @@ impl ReadySource {
     ///
     /// `Forwarded` returns immediately from `single_instance` so the process exits within
     /// microseconds; keeping the receipt lets a polling update supervisor observe it after exit.
+    /// Supervisors should use a unique per-launch `RUNE_READY_DIR` (or remove verified receipts)
+    /// so kept receipts never collide across OS PID reuse.
     #[inline]
     pub(crate) const fn clears_on_exit(self) -> bool {
         !matches!(self, Self::Forwarded)
@@ -106,9 +108,6 @@ pub(crate) fn note_ready(source: ReadySource) {
 }
 
 fn note_ready_in(source: ReadySource, dir: Option<&OsStr>) {
-    if source.captures_image_pages() {
-        crate::platform::image_pages::first_frame();
-    }
     let mut written = WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
     if *written != Written::NotYet {
         return;

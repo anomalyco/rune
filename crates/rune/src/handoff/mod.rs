@@ -8,19 +8,20 @@
 //!    3 s `_exit(0)` watchdog, checks for a default Metal device, precompiles `Bgra8Unorm` Metal
 //!    pipelines via [`crate::prewarm_gpu_with`], and exits `0`.
 //! 2. **Linux stage-warm** (`RUNE_STAGE_WARM=1` or `OPENCODE_STAGE_WARM=1` on `--version` when
-//!    [`Handoff::stage_warm_banner`] is set): prints and flushes the banner, scrubs stage-warm env
-//!    vars and ignores `SIGPIPE`, redirects fd `1` to `/dev/null` via checked `dup3(..., O_CLOEXEC)`,
-//!    arms a fail-closed 3 s `_exit(0)` watchdog, prewarms system fonts and (when a DRM render node
-//!    exists and `RUNE_CPU_FIRST != only`) headless GPU pipelines via `warm_gpu_with`, and exits `0`.
+//!    [`Handoff::stage_warm_banner`] is set): prints and flushes the banner, ignores `SIGPIPE`,
+//!    redirects fd `1` to `/dev/null` via checked `dup3(..., O_CLOEXEC)`, arms a fail-closed 3 s
+//!    `_exit(0)` watchdog, prewarms system fonts and (when a DRM render node exists and
+//!    `RUNE_CPU_FIRST != only`) headless GPU pipelines via `warm_gpu_with`, and exits `0`.
 //! 3. **Linux AppImage install exit**: [`exit_after_appimage_install_if_asked`] exits `0` cleanly
-//!    when `APPIMAGE_EXIT_AFTER_INSTALL=1` is set.
+//!    when `APPIMAGE_EXIT_AFTER_INSTALL` is `"1"` or `"true"`.
 //! 4. **Windows startup hygiene**: [`shed_pca_compat_layers`] strips Windows Program Compatibility
 //!    Assistant shims (`DetectorsAppHealth`, `Installer`) from `__COMPAT_LAYER` and
 //!    [`leave_install_folder`] moves the working directory out of the install folder to
 //!    `%USERPROFILE%` so updates can rename it cleanly.
-//! 5. **Readiness pipe entry**: [`enter_main`] caches and scrubs `RUNE_READY_DIR`, reads and
-//!    scrubs `RUNE_UPDATE_*` (and any configured legacy prefix), writes `'M'`, and (on Linux)
-//!    parks on the `'G'` handover gate.
+//! 5. **Readiness pipe entry**: [`Handoff::init`] calls safe, non-scrubbing
+//!    [`enter_if_not_yet_with_legacy`]; [`Handoff::init_scrubbing`] (and [`enter_main`]) also
+//!    scrubs `RUNE_READY_DIR`, `RUNE_UPDATE_*`, and any configured legacy prefix while
+//!    single-threaded at startup, writes `'M'`, and (on Linux) parks on the `'G'` handover gate.
 //! 6. **macOS foreground QoS promotion**: [`crate::promote_launch_qos`].
 //! 7. **Image-page prefetch**: starts [`ask_image_pages`] when a cache directory was provided.
 //!
@@ -35,8 +36,9 @@ mod tests;
 use std::path::Path;
 
 pub use rune_core::handoff::{
-    READY_DIR_ENV, RELAUNCH_DROPS, ReadyReceipt, enter_main, is_inside_install_dir,
-    ready_dir_cached, resolve_ready_dir, strip_pca_compat_layers, without_relaunch_drops,
+    READY_DIR_ENV, RELAUNCH_DROPS, ReadyReceipt, enter_if_not_yet, enter_if_not_yet_with_legacy,
+    enter_main, is_inside_install_dir, ready_dir_cached, resolve_ready_dir,
+    strip_pca_compat_layers, without_relaunch_drops,
 };
 
 /// Builder for single-threaded startup handoff initialization at the top of `main()`.
@@ -84,21 +86,47 @@ impl<'a> Handoff<'a> {
         self
     }
 
-    /// Executes the single-threaded handoff startup sequence in strict invariant order.
+    /// Executes the handoff startup sequence in strict invariant order without scrubbing
+    /// `RUNE_READY_DIR` / `RUNE_UPDATE_*` from the POSIX process environment.
+    ///
+    /// Safe to call even if libraries have already spawned threads; desktop hosts running while
+    /// strictly single-threaded at the top of `main()` that want startup env scrubbing should call
+    /// [`Handoff::init_scrubbing`].
     pub fn init(self) {
-        stage_warm_macos_if_asked(self.stage_warm_banner.unwrap_or(""));
+        self.run_pre_enter();
+        enter_if_not_yet_with_legacy(self.legacy_env_prefix);
+        self.run_post_enter();
+    }
 
+    /// Executes the handoff startup sequence in strict invariant order and scrubs
+    /// `RUNE_READY_DIR`, `RUNE_UPDATE_*`, and any configured legacy prefix via [`enter_main`] so
+    /// spawned child PTYs, terminals, and sidecars never inherit them.
+    ///
+    /// # Safety
+    ///
+    /// Must be called while the process is still single-threaded at startup (before spawning any
+    /// threads) so `std::env::remove_var` cannot race with concurrent environment accesses.
+    #[allow(unsafe_code)]
+    pub unsafe fn init_scrubbing(self) {
+        self.run_pre_enter();
+        // SAFETY: caller upheld the single-threaded startup precondition of `init_scrubbing`.
+        unsafe {
+            enter_main(self.legacy_env_prefix);
+        }
+        self.run_post_enter();
+    }
+
+    fn run_pre_enter(&self) {
+        stage_warm_macos_if_asked(self.stage_warm_banner);
         if let Some(banner) = self.stage_warm_banner {
             stage_warm_linux_on_version_if_asked(banner);
         }
-
         exit_after_appimage_install_if_asked();
-
         shed_pca_compat_layers();
         leave_install_folder();
+    }
 
-        enter_main(self.legacy_env_prefix);
-
+    fn run_post_enter(&self) {
         #[cfg(target_os = "macos")]
         crate::promote_launch_qos();
 
@@ -145,30 +173,30 @@ pub fn drain_prev_pid_asn() {
 }
 
 /// macOS: intercepts `--stage-warm` (`argv[1] == "--stage-warm"`) before `NSApplication` /
-/// WindowServer initialization, prints `banner` when non-empty, arms a 3 s `_exit(0)` watchdog,
+/// WindowServer initialization, prints `banner` when `Some`, arms a 3 s `_exit(0)` watchdog,
 /// precompiles `Bgra8Unorm` Metal pipelines, and exits `0`. No-op on non-macOS targets or when
 /// `--stage-warm` was not passed.
-pub fn stage_warm_macos_if_asked(banner: &str) {
+pub fn stage_warm_macos_if_asked(banner: Option<&str>) {
     #[cfg(target_os = "macos")]
-    stage_warm::run_macos_if_asked((!banner.is_empty()).then_some(banner));
+    stage_warm::run_macos_if_asked(banner);
     #[cfg(not(target_os = "macos"))]
     let _ = banner;
 }
 
 /// Linux: intercepts `--version` (`argv[1] == "--version"`) when `RUNE_STAGE_WARM=1` or
-/// `OPENCODE_STAGE_WARM=1` is set and `banner` is non-empty, prints and flushes `banner`,
-/// redirects fd `1` to `/dev/null`, arms a 3 s `_exit(0)` watchdog, prewarms system fonts and
-/// headless GPU pipelines, and exits `0`. No-op on non-Linux targets or when not requested.
+/// `OPENCODE_STAGE_WARM=1` is set, prints and flushes `banner`, redirects fd `1` to `/dev/null`,
+/// arms a 3 s `_exit(0)` watchdog, prewarms system fonts and headless GPU pipelines, and exits
+/// `0`. No-op on non-Linux targets or when not requested.
 pub fn stage_warm_linux_on_version_if_asked(banner: &str) {
     #[cfg(target_os = "linux")]
-    stage_warm::run_linux_if_asked((!banner.is_empty()).then_some(banner));
+    stage_warm::run_linux_if_asked(Some(banner));
     #[cfg(not(target_os = "linux"))]
     let _ = banner;
 }
 
-/// Linux: exits cleanly with status `0` when `APPIMAGE_EXIT_AFTER_INSTALL=1` is set in the
-/// environment (used after AppImage installation before entering the app). No-op on non-Linux
-/// targets or when unset.
+/// Linux: exits cleanly with status `0` when `APPIMAGE_EXIT_AFTER_INSTALL` is `"1"` or `"true"`
+/// in the environment (used after AppImage installation before entering the app). No-op on
+/// non-Linux targets or when unset.
 pub fn exit_after_appimage_install_if_asked() {
     #[cfg(target_os = "linux")]
     if stage_warm::should_exit_after_appimage_install(
@@ -193,7 +221,8 @@ pub fn shed_pca_compat_layers() {
             return;
         };
         crate::marks::note("compat.layer", "inherited");
-        // SAFETY: called once while single-threaded at the top of `main`.
+        // SAFETY: Windows-only; Win32 `SetEnvironmentVariableW`/`GetEnvironmentVariableW`
+        // synchronize access through the OS PEB environment lock (no POSIX `environ` mutation).
         unsafe {
             if kept.is_empty() {
                 std::env::remove_var("__COMPAT_LAYER");
