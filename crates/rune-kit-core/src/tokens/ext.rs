@@ -135,6 +135,29 @@ impl KitExtensions {
     pub fn clear(&mut self) {
         self.0 = None;
     }
+
+    /// Merges all entries from `overrides` into `self`, replacing any matching `TypeId`.
+    pub(crate) fn merge(&mut self, overrides: &Self) {
+        let Some(src) = overrides.0.as_ref() else {
+            return;
+        };
+        if self.0.is_none() {
+            self.0 = Some(Arc::clone(src));
+            return;
+        }
+        if let Some(dst_arc) = self.0.as_mut() {
+            if Arc::ptr_eq(dst_arc, src) {
+                return;
+            }
+            let dst = Arc::make_mut(dst_arc);
+            for (id, value) in src.iter() {
+                match dst.binary_search_by_key(id, |(k, _)| *k) {
+                    Ok(idx) => dst[idx].1 = Arc::clone(value),
+                    Err(idx) => dst.insert(idx, (*id, Arc::clone(value))),
+                }
+            }
+        }
+    }
 }
 
 impl Kit {

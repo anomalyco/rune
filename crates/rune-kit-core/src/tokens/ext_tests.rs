@@ -3,7 +3,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use rune::{Color, Cx, Env, Runtime, col, memo, text};
+use rune::{Color, Cx, Env, HourCycle, Runtime, col, memo, text};
 
 use super::*;
 use crate::{KitCx, KitEnv, KitTheme};
@@ -349,4 +349,69 @@ fn kit_theme_with_ext_invalidates_scoped_memos_and_preserves_env_reactivity() {
     rt.frame(3.0 / 60.0);
     assert_eq!(builds.get(), 3);
     assert_eq!(seen_bg.borrow().last().copied(), Some((BLUE, true)));
+}
+
+#[test]
+fn kit_theme_fixed_preserves_hour_cycle_and_merges_with_text_scale() {
+    let env_h12 = KitEnv::new(true).hour_cycle(HourCycle::H12);
+    let base = KitTheme::fixed(Kit::neutral(true).with_ext(NonDebugTokens(9)));
+    assert_eq!(base.kit(&env_h12).hour_cycle(), HourCycle::H24);
+    assert_eq!(base.kit(&env_h12).metrics.hour_cycle, None);
+
+    let custom = ChatTokens {
+        bubble_bg: RED,
+        bubble_fg: GREEN,
+        meta_fg: BLUE,
+        bubble_radius: 10.0,
+        font_size: 14.0,
+    };
+    let with_ext = base.with_ext(custom.clone());
+    let resolved = with_ext.kit(&env_h12);
+    assert_eq!(resolved.hour_cycle(), HourCycle::H24);
+    assert_eq!(resolved.metrics.hour_cycle, None);
+    assert_eq!(resolved.ext::<ChatTokens>(), Cow::Borrowed(&custom));
+    assert_eq!(resolved.ext::<NonDebugTokens>().0, 9);
+
+    // Ordering between `with_ext` and `with_text_scale` preserves both modifiers and H24.
+    let ext_then_scale = with_ext.with_text_scale(1.5);
+    let scale_then_ext = base.with_text_scale(1.5).with_ext(custom.clone());
+    for theme in [&ext_then_scale, &scale_then_ext] {
+        let kit = theme.kit(&env_h12);
+        assert_eq!(kit.hour_cycle(), HourCycle::H24);
+        assert_eq!(kit.metrics.hour_cycle, None);
+        assert_eq!(kit.text_scale(), 1.5);
+        assert_eq!(kit.ext::<ChatTokens>(), Cow::Borrowed(&custom));
+        assert_eq!(kit.ext::<NonDebugTokens>().0, 9);
+    }
+}
+
+#[test]
+fn kit_theme_with_ext_replaces_flat_without_retaining_prior_overrides_or_caches() {
+    let probe_a1 = Arc::new(());
+    let probe_a2 = Arc::new(());
+
+    // Chained replacement drops the temporary theme and A1 immediately.
+    let chained = KitTheme::neutral()
+        .with_ext(TrackedTokens(Arc::clone(&probe_a1)))
+        .with_ext(TrackedTokens(Arc::clone(&probe_a2)));
+    assert_eq!(Arc::strong_count(&probe_a1), 1);
+    assert_eq!(Arc::strong_count(&probe_a2), 2);
+    assert_eq!(
+        Arc::strong_count(&chained.kit(&KitEnv::new(true)).ext_override::<TrackedTokens>().unwrap().0),
+        2,
+    );
+    drop(chained);
+    assert_eq!(Arc::strong_count(&probe_a2), 1);
+
+    // Even after populating the first theme's LRU cache, replacing and dropping it frees A1.
+    let probe_b1 = Arc::new(());
+    let probe_b2 = Arc::new(());
+    let first = KitTheme::neutral().with_ext(TrackedTokens(Arc::clone(&probe_b1)));
+    drop(first.kit(&KitEnv::new(true)));
+    let second = first.with_ext(TrackedTokens(Arc::clone(&probe_b2)));
+    drop(first);
+    assert_eq!(Arc::strong_count(&probe_b1), 1);
+    assert_eq!(Arc::strong_count(&probe_b2), 2);
+    drop(second);
+    assert_eq!(Arc::strong_count(&probe_b2), 1);
 }
