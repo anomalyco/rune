@@ -22,10 +22,9 @@ use crate::tx::windows::{
     publish_plain_with_status, retry_transient,
 };
 use crate::windows::bundle;
+use crate::windows::handoff_spawn::reopen_and_record_failure;
 use crate::windows::receipt::{APPLY_ERROR_FILE, ApplyLog, LEGACY_APPLY_FAILED_FILE};
-use crate::windows::supervisor::{
-    SupervisorConfig, recover_post_publish_mismatch, reopen_and_record_failure, run_apply_args,
-};
+use crate::windows::supervisor::{SupervisorConfig, recover_post_publish_mismatch, run_apply_args};
 
 static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -315,14 +314,22 @@ fn supervisor_publish_respects_install_lock_and_records_reopen_failure() {
     std::fs::write(root.join("app.exe"), b"v1-live").unwrap();
     std::fs::write(staged.join("app.exe"), b"v2-staged").unwrap();
 
-    // 1. Holding InstallLock blocks supervisor publish before mutating root or staged.
+    // 1. Holding InstallLock blocks supervisor publish before mutating root or staged AND
+    //    suppresses reopen even when relaunch=true so we never launch a half-swapped install.
     let held = InstallLock::acquire(&root, false).expect("acquire install lock");
-    let args = mk_args(root.clone(), staged.clone(), updates.clone(), false);
+    let args = mk_args(root.clone(), staged.clone(), updates.clone(), true);
     assert_eq!(run_apply_args(&args, &SupervisorConfig::default()), 1);
     assert_eq!(std::fs::read(root.join("app.exe")).unwrap(), b"v1-live");
     assert_eq!(std::fs::read(staged.join("app.exe")).unwrap(), b"v2-staged");
     let lock_log = std::fs::read_to_string(updates.join("apply.log")).unwrap();
     assert!(lock_log.contains("install lock busy or unavailable"));
+    assert!(
+        !lock_log.contains("started ") && !lock_log.contains("reopening previous install failed:"),
+        "lock contention must suppress reopen even with relaunch=true: {lock_log}"
+    );
+    let lock_err = std::fs::read_to_string(updates.join(APPLY_ERROR_FILE)).unwrap();
+    assert!(lock_err.contains("install lock busy or unavailable"));
+    assert!(!lock_err.contains("relaunch failed"));
     drop(held);
 
     // 2. Failing to reopen logs and persists the spawn error instead of discarding it.

@@ -36,7 +36,9 @@ use crate::handoff::windows::{
 use crate::store::UpdateStore;
 
 pub use super::handoff_spawn::{FAULT_CROSS_DEVICE_EXDEV, hand_off_staged};
-use super::handoff_spawn::{ReadyDirGuard, prepare_ready_dir, spawn_app, wait_new_ready};
+use super::handoff_spawn::{
+    ReadyDirGuard, prepare_ready_dir, reopen_and_record_failure, spawn_app, wait_new_ready,
+};
 use super::receipt::ApplyLog;
 use super::txf::Mode;
 use super::{beside, bundle, plain, receipt, sweep};
@@ -174,6 +176,7 @@ pub fn run_apply_args(args: &WindowsApplyArgs, cfg: &SupervisorConfig) -> i32 {
     let digest = (!args.sha256.is_empty()).then_some(args.sha256.as_str());
     let mut failure_kind = ApplyFailureKind::MechanismBlocked;
     let mut allow_reopen = true;
+    let mut install_lock: Option<crate::tx::InstallLock> = None;
     let record_fail = |kind: ApplyFailureKind, msg: &str| {
         receipt::record_apply_failure_classified(&args.updates, &args.version, digest, kind, msg);
     };
@@ -183,7 +186,7 @@ pub fn run_apply_args(args: &WindowsApplyArgs, cfg: &SupervisorConfig) -> i32 {
         relaunch: args.relaunch,
     };
 
-    loop {
+    let code = loop {
         match step(&mut state, event) {
             HandoffEffect::WaitOldExit { .. } => {
                 let wait_ms = resolve_exit_wait_ms(&effective_cfg);
@@ -203,21 +206,23 @@ pub fn run_apply_args(args: &WindowsApplyArgs, cfg: &SupervisorConfig) -> i32 {
                 if let Some(guard) = warm_guard.take() {
                     guard.finish();
                 }
-                // Hold the exclusive install lock across prior-id capture, publish, post-publish
-                // identity verification, and rollback so no concurrent updater can interleave.
-                let _install_lock = match crate::tx::InstallLock::acquire(&args.root, false) {
-                    Ok(lock) => lock,
+                // Hold the exclusive install lock across prior-id capture, publish, verification,
+                // readiness wait, rollback, and verified relaunch until supervisor exit (child
+                // readiness handshakes never acquire `.install.lock`, so this is deadlock-free).
+                match crate::tx::InstallLock::acquire(&args.root, false) {
+                    Ok(lock) => install_lock = Some(lock),
                     Err(e) => {
                         let reason = format!("install lock busy or unavailable: {e}");
                         log.line(&reason);
                         failure_kind = ApplyFailureKind::MechanismBlocked;
+                        allow_reopen = false;
                         event = HandoffEvent::PublishFailed {
                             reason,
                             status: PublishFailure::Unchanged,
                         };
                         continue;
                     }
-                };
+                }
                 let dll = effective_cfg.companion_dll.as_deref();
                 let expected = match bundle::identify(&args.staged, &args.exe, dll) {
                     Ok(id) => id,
@@ -348,7 +353,7 @@ pub fn run_apply_args(args: &WindowsApplyArgs, cfg: &SupervisorConfig) -> i32 {
             HandoffEffect::ReopenRestoredAndFail { swap, reason } => {
                 let _ = swap.mode;
                 reopen_and_record_failure(args, digest, failure_kind, &reason, args.relaunch, &log);
-                return 1;
+                break 1;
             }
             HandoffEffect::FinishRollbackFailed {
                 swap,
@@ -358,7 +363,7 @@ pub fn run_apply_args(args: &WindowsApplyArgs, cfg: &SupervisorConfig) -> i32 {
                 let _ = swap.mode;
                 let msg = format!("{reason}; rollback failed: {rollback_error}");
                 record_fail(ApplyFailureKind::RollbackFailed, &msg);
-                return 1;
+                break 1;
             }
             HandoffEffect::FailBeforeSwap {
                 reason,
@@ -379,11 +384,11 @@ pub fn run_apply_args(args: &WindowsApplyArgs, cfg: &SupervisorConfig) -> i32 {
                     reopen_old && allow_reopen,
                     &log,
                 );
-                return 1;
+                break 1;
             }
             HandoffEffect::FinalizeQuitOnly { swap } => {
                 finalize_cleanup(args, &effective_cfg, &swap.old_dir, &log);
-                return 0;
+                break 0;
             }
             HandoffEffect::FinalizeRelaunch {
                 swap,
@@ -393,14 +398,16 @@ pub fn run_apply_args(args: &WindowsApplyArgs, cfg: &SupervisorConfig) -> i32 {
                 drop(ready_pipe);
                 drop(child);
                 finalize_cleanup(args, &effective_cfg, &swap.old_dir, &log);
-                return 0;
+                break 0;
             }
             HandoffEffect::Unexpected { reason, .. } => {
                 record_fail(ApplyFailureKind::MechanismBlocked, reason);
-                return 1;
+                break 1;
             }
         }
-    }
+    };
+    drop(install_lock);
+    code
 }
 
 fn finalize_cleanup(
@@ -498,22 +505,6 @@ fn retire_staged_if_safe(root: &Path, staged: &Path, exe_name: &str, log: &Apply
             Ok(_) => log.line(&format!("retired failed stage {}", staged.display())),
             Err(e) => log.line(&format!("kept failed stage {}: {e}", staged.display())),
         }
-    }
-}
-
-pub(crate) fn reopen_and_record_failure(
-    args: &WindowsApplyArgs,
-    digest: Option<&str>,
-    kind: crate::store::ApplyFailureKind,
-    reason: &str,
-    reopen: bool,
-    log: &ApplyLog,
-) {
-    receipt::record_apply_failure_classified(&args.updates, &args.version, digest, kind, reason);
-    if reopen && let Err(err) = spawn_app(args, None, log) {
-        log.line(&format!("reopening previous install failed: {err}"));
-        let full = format!("{reason}; relaunch failed: {err}");
-        receipt::record_apply_failure_classified(&args.updates, &args.version, digest, kind, &full);
     }
 }
 
