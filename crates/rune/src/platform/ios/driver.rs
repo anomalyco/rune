@@ -52,7 +52,7 @@ pub(super) use api::IosApp;
 
 struct PendingApp<S: 'static> {
     spec: AppSpec<S>,
-    state: S,
+    state: Box<S>,
     runtime_config: RuntimeConfig<S>,
     observability: crate::frame::stage::WindowObservability,
 }
@@ -136,7 +136,7 @@ impl<S: 'static> BoxedApp<S> {
         Box::new(Self {
             pending: Some(PendingApp {
                 spec,
-                state: *state,
+                state,
                 runtime_config,
                 observability,
             }),
@@ -309,11 +309,11 @@ impl<S: 'static> IosApp for BoxedApp<S> {
                 self.surface_config.wide_color_depth,
                 self.surface_config.frame_latency,
             )
-        }?
-        .with_system_clipboard()
-        .with_observability(pending.observability, Some(self.handle.key()));
+        }?;
+        host.enable_system_clipboard();
+        host.set_observability(pending.observability, Some(self.handle.key()));
         if let Some(compositor) = self.compositor.take() {
-            host = host.with_boxed_compositor(compositor);
+            host.set_boxed_compositor(compositor);
         }
         {
             let rt = host.runtime_mut();

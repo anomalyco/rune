@@ -8,7 +8,7 @@ use std::sync::{Arc, OnceLock};
 use crate::render::{Gpu, Renderer};
 use crate::runtime::{Env, RuntimeCore, Waker};
 use crate::time::Instant;
-use crate::tooling::{AppSpec, runtime_for, runtime_for_configured};
+use crate::tooling::{AppSpec, runtime_for_configured};
 
 use super::{EmbedError, LayerHost, LayerHostCore, LayerHostOptions};
 
@@ -43,7 +43,7 @@ impl LayerHostCore {
         layer: *mut c_void,
         viewport: (f32, f32),
         scale: f32,
-    ) -> Result<(Self, (f32, f32), f32, Instant), String> {
+    ) -> Result<(Box<Self>, (f32, f32), f32, Instant), String> {
         // SAFETY: caller upholds `from_core_animation_layer_with`'s safety contract.
         unsafe {
             Self::from_core_animation_layer_with(
@@ -70,7 +70,7 @@ impl LayerHostCore {
         wide_color_depth: crate::WideColorDepth,
         transparent: bool,
         frame_latency: Option<u32>,
-    ) -> Result<(Self, (f32, f32), f32, Instant), EmbedError> {
+    ) -> Result<(Box<Self>, (f32, f32), f32, Instant), EmbedError> {
         if layer.is_null() {
             return Err(EmbedError::Surface("null CAMetalLayer pointer".into()));
         }
@@ -161,7 +161,7 @@ impl<S: 'static> LayerHost<S> {
             Self::from_core_animation_layer_inner(
                 layer,
                 spec,
-                state,
+                Box::new(state),
                 viewport,
                 scale,
                 dark,
@@ -180,7 +180,7 @@ impl<S: 'static> LayerHost<S> {
     pub(crate) unsafe fn from_core_animation_layer_configured(
         layer: *mut c_void,
         spec: &AppSpec<S>,
-        state: S,
+        state: Box<S>,
         viewport: (f32, f32),
         scale: f32,
         dark: bool,
@@ -212,7 +212,7 @@ impl<S: 'static> LayerHost<S> {
     pub(crate) unsafe fn from_core_animation_layer_configured_with(
         layer: *mut c_void,
         spec: &AppSpec<S>,
-        state: S,
+        state: Box<S>,
         viewport: (f32, f32),
         scale: f32,
         dark: bool,
@@ -322,7 +322,7 @@ impl<S: 'static> LayerHost<S> {
         let mut host = Self::finish_apple_host(
             core,
             &spec,
-            *state,
+            state,
             size,
             scale,
             eff_dark,
@@ -332,9 +332,9 @@ impl<S: 'static> LayerHost<S> {
             now,
         );
         host.rt.core_mut().host.set_color_scheme(color_scheme);
-        host = host.with_observability(observability, None);
+        host.set_observability(observability, None);
         if let Some(compositor) = compositor {
-            host = host.with_boxed_compositor(compositor);
+            host.set_boxed_compositor(compositor);
         }
         Ok(host)
     }
@@ -343,7 +343,7 @@ impl<S: 'static> LayerHost<S> {
     unsafe fn from_core_animation_layer_inner(
         layer: *mut c_void,
         spec: &AppSpec<S>,
-        state: S,
+        state: Box<S>,
         viewport: (f32, f32),
         scale: f32,
         dark: bool,
@@ -374,9 +374,9 @@ impl<S: 'static> LayerHost<S> {
 
     #[allow(clippy::too_many_arguments)]
     fn finish_apple_host(
-        mut core: LayerHostCore,
+        mut core: Box<LayerHostCore>,
         spec: &AppSpec<S>,
-        state: S,
+        state: Box<S>,
         size: (f32, f32),
         scale: f32,
         dark: bool,
@@ -388,10 +388,7 @@ impl<S: 'static> LayerHost<S> {
         let host_wake = wake.clone();
         #[cfg(target_os = "ios")]
         let (text_scale_wake, hour_cycle_wake) = (wake.clone(), wake.clone());
-        let mut rt = match config {
-            None => runtime_for(spec, state, size, Env::new(dark, scale), wake),
-            Some(cfg) => *runtime_for_configured(spec, Box::new(state), size, Env::new(dark, scale), wake, Some(cfg)),
-        };
+        let mut rt = runtime_for_configured(spec, state, size, Env::new(dark, scale), wake, config);
         #[cfg(target_os = "ios")]
         {
             rt.set_touch_controls(true);

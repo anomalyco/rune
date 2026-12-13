@@ -548,3 +548,48 @@ fn runtime_commit_compacts_interior_layout_holes_and_rest_survives_measure_conte
         }
     }
 }
+
+/// `LayerHost<S>` stores both `LayerHostCore` and `Runtime<S>` behind `Box`, so moving or
+/// returning `LayerHost<S>` across attach frames never puts `S` or `RuntimeCore` on the stack.
+#[cfg(any(target_vendor = "apple", target_os = "android", desktop_embed))]
+#[test]
+fn layer_host_stays_compact_and_independent_of_state_size() {
+    let unit = std::mem::size_of::<crate::embed::LayerHost<()>>();
+    let large = std::mem::size_of::<crate::embed::LayerHost<[u8; 65_536]>>();
+    assert_eq!(large, unit, "LayerHost<S> size must not grow with state S");
+    #[cfg(target_pointer_width = "64")]
+    assert!(unit <= 256, "LayerHost<()> must stay compact on 64-bit (<= 256 bytes), got {unit}");
+}
+
+/// Building a boxed runtime via `App::new` -> `into_parts` -> `runtime_for_configured` with a
+/// 512 KiB state `S` must fit comfortably on a 1 MB thread stack in Debug builds now that
+/// `RuntimeCore::init_at` initializes the ~58 KiB core prefix directly in the heap allocation.
+#[cfg(all(debug_assertions, not(target_arch = "wasm32")))]
+#[test]
+fn debug_runtime_for_configured_launches_512_kib_state_on_1_mb_stack() {
+    struct HalfMeg([u8; 512 * 1024]);
+
+    let handle = std::thread::Builder::new()
+        .name("rune-512k-state-stack".into())
+        .stack_size(1024 * 1024)
+        .spawn(|| {
+            let spec = crate::AppSpec::new(
+                "half-meg",
+                (120.0, 80.0),
+                || HalfMeg([1; 512 * 1024]),
+                |_: &HalfMeg, _: &mut crate::Cx<HalfMeg>| el(),
+            );
+            let (spec, state, _shared, runtime_config) = crate::App::new(spec).into_parts(None);
+            let rt = crate::tooling::runtime_for_configured(
+                &spec,
+                state,
+                spec.size,
+                Env::new(true, 1.0),
+                std::sync::Arc::new(|| {}),
+                Some(runtime_config),
+            );
+            rt.state.0.iter().map(|&b| usize::from(b)).sum::<usize>()
+        })
+        .expect("spawn 1 MB stack thread");
+    assert_eq!(handle.join().expect("512 KiB state launch must not overflow 1 MB stack"), 512 * 1024);
+}

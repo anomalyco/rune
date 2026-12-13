@@ -76,13 +76,16 @@ macro_rules! runtime_core_fields {
                 }
             }
 
-            /// [`Self::from_parts`] built in its heap allocation, the state moved there from its
-            /// own box: neither `S` nor `Runtime<S>` passes through the stack, where an unoptimised
-            /// build gives every by-value move its own slot (a large state overflowed Windows' 1 MB
-            /// main-thread stack at launch).
+            /// [`Self::from_parts`] built in its heap allocation, initializing the [`RuntimeCore`]
+            /// prefix in place via [`RuntimeCore::init_at`] and moving the state from its own box:
+            /// neither `S`, `RuntimeCore`, nor `Runtime<S>` passes by value through `S`-generic
+            /// stack frames, where an unoptimised build gives every by-value move its own slot (a
+            /// large state overflowed 1 MB main-thread stacks on Windows and iOS).
             #[allow(unsafe_code)]
             pub(crate) fn boxed_from_parts(
-                core: RuntimeCore,
+                viewport: (f32, f32),
+                env: Env,
+                text: TextSystem,
                 state: Box<S>,
                 poll: Option<fn(&mut S, f64, &mut Tx) -> bool>,
                 on_key: Option<fn(&mut S, &KeyEvent, &mut Tx) -> bool>,
@@ -106,16 +109,24 @@ macro_rules! runtime_core_fields {
                 }
                 let mut rt = Box::<Self>::new_uninit();
                 let p = rt.as_mut_ptr();
-                let state = Box::into_raw(state);
+                // Initialize `RuntimeCore` in place BEFORE `Box::into_raw(state)` so an unwind
+                // inside `RuntimeCore::init_at` still drops `state` and frees the uninit `rt` box.
                 // SAFETY: `p` is a fresh, aligned allocation for one `Runtime<S>`. Its `#[repr(C)]`
-                // prefix is laid out exactly as `RuntimeCore` up to `size_of::<RuntimeCore>()`, which
-                // every tail field starts at or past (`assert_prefix_layout`), so writing `core`
-                // through the cast initializes every core field and `_core_end`, and the tail
-                // writes initialize the rest without overlap. `state` came from `Box::into_raw`: its
-                // bytes are copied out once and its allocation freed as `MaybeUninit<S>`, without
-                // dropping the `S` now owned by the runtime. Nothing here can panic part-way.
+                // prefix is laid out identically to `RuntimeCore` up to `size_of::<RuntimeCore>()`
+                // (`assert_prefix_layout`), so `p.cast::<RuntimeCore>()` is valid for writes and
+                // properly aligned for `RuntimeCore`.
                 unsafe {
-                    p.cast::<RuntimeCore>().write(core);
+                    RuntimeCore::init_at(p.cast::<RuntimeCore>(), viewport, env, text);
+                }
+                let state = Box::into_raw(state);
+                // SAFETY: `RuntimeCore::init_at` initialized every core field and `_core_end` in
+                // `[0, size_of::<RuntimeCore>())`, and every tail field starts at or past
+                // `size_of::<RuntimeCore>()` (`assert_prefix_layout`), so the tail writes below
+                // initialize the remaining fields without overlap. `state` came from
+                // `Box::into_raw`: its bytes are copied out once and its allocation freed as
+                // `MaybeUninit<S>`, without dropping the `S` now owned by the runtime. Nothing in
+                // this block can panic part-way.
+                unsafe {
                     std::ptr::addr_of_mut!((*p).state).copy_from_nonoverlapping(state, 1);
                     drop(Box::from_raw(state.cast::<std::mem::MaybeUninit<S>>()));
                     std::ptr::addr_of_mut!((*p).poll).write(poll);
