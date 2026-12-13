@@ -269,10 +269,7 @@ fn resized_snaps_detached_active_fold_even_with_unchanged_target_height() {
     );
 }
 
-/// When a new `0 -> 32 pt` nested growth row appends on an unprompted commit (`Commit::Unprompted`)
-/// inside an `El::ride_bottom` container while the enclosing fold is actively opening, the nested
-/// row must start from `0 pt` rather than snapping to `32 pt`, and `ride_bottom` must subtract its
-/// unrevealed height so existing visible siblings are not yanked `-32 pt` upward behind the header.
+/// The card, its painted corner arcs and its footer have one bottom even mid-reversal.
 #[test]
 fn rounded_card_and_footer_follow_the_same_edge_through_a_fold_reversal() {
     fn view(open: &bool, _: &mut Cx<bool>) -> El {
@@ -314,6 +311,10 @@ fn rounded_card_and_footer_follow_the_same_edge_through_a_fold_reversal() {
     }
 }
 
+/// When a new `0 -> 32 pt` nested growth row appends on an unprompted commit (`Commit::Unprompted`)
+/// inside an `El::ride_bottom` container while the enclosing fold is actively opening, the nested
+/// row must start from `0 pt` rather than snapping to `32 pt`, and `ride_bottom` must subtract its
+/// unrevealed height so existing visible siblings are not yanked `-32 pt` upward behind the header.
 #[test]
 fn ride_bottom_accounts_for_unrevealed_nested_growth_row_without_yanking_siblings() {
     struct State {
