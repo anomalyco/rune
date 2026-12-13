@@ -178,7 +178,12 @@ impl Scene {
             // Shapes and lines draw what the labels and the figure's description say.
             let mut piece = p.el(streaming, scale);
             if streaming && p.kind == Some(Kind::Edge) {
-                piece = edge::linked(piece, p, &nodes, tags.get(p.key.as_str()).copied(), scale);
+                let (start, end) = edge::linked(piece, p, &nodes, tags.get(p.key.as_str()).copied(), scale);
+                body = body.child(fitted(start, true).a11y_hidden());
+                if let Some(end) = end {
+                    body = body.child(fitted(end, true).a11y_hidden());
+                }
+                continue;
             }
             if streaming && p.kind == Some(Kind::Node) {
                 piece = piece.paint_order(1);

@@ -100,7 +100,7 @@ fn project_guards_zero_wire_sizes_without_nan_and_translates_endpoints() {
         ([[10.0, 10.0, 0.0, 24.0], [10.0, 90.0, 40.0, 0.0]], [[20.0, 14.0, 12.0, 24.0], [30.0, 102.0, 40.0, 8.0]]),
     ] {
         let mut s = base.clone();
-        project(&mut s, targets, frames, None);
+        project(&mut s, targets, frames);
         assert_all_points_finite(&s);
         let Op::Stroke { points, .. } = &s.ops[0] else { panic!("expected stroke") };
         assert!((points[0][0] - frames[0][0]).abs() < 1e-4 && (points[0][1] - frames[0][1]).abs() < 1e-4);

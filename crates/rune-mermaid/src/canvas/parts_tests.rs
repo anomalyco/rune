@@ -269,3 +269,59 @@ fn upright_first_mount_and_rapid_appends_keep_the_existing_edge_live() {
     }
     assert_ne!(find(&rt, "n:C").unwrap().rect, initial, "no progress during a burst");
 }
+
+fn green_lines(rt: &Runtime<(String, bool)>) -> impl Iterator<Item = [f32; 4]> + '_ {
+    rt.instances.iter()
+        .filter(|i| i.params[1] == rune::render::KIND_SEGMENT && i.fill[1] > 0.9 && i.fill[0] < 0.1)
+        .map(|i| i.radii)
+}
+
+fn tagged(s: &(String, bool), _: &mut Cx<(String, bool)>) -> El {
+    let mut paint = DiagramStyle::neutral(true);
+    paint.line = rune::Color::srgb(0x00ff00);
+    paint.max_width = 920.0;
+    let card = render_streaming(&s.0, &paint, Hover::Off, paint.text).unwrap();
+    col().w_full().h(if s.1 { 68.0 } else { 500.0 }).clip_y()
+        .child(card.absolute(0.0, 0.0).w(920.0))
+}
+
+#[test]
+fn clipping_before_the_label_keeps_the_visible_part_of_the_route() {
+    let src = "flowchart TD\n  A -->|begin| B\n";
+    let mut rt = Runtime::new((src.into(), true), tagged, (920.0, 500.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let [_, top, _, height] = find(&rt, "n:A").unwrap().rect;
+    let label = find(&rt, "e:A>B.t0").unwrap().rect;
+    assert!(top + height < 68.0 && label[1] > 68.0);
+    assert!(green_lines(&rt).any(|[_, y, _, end]| y.min(end) < 68.0 && y.max(end) > top + height),
+        "the visible line must not be culled along with its label");
+}
+
+#[test]
+fn widening_a_node_does_not_squeeze_the_cut_around_its_edge_label() {
+    let src = "flowchart LR\n  A -->|begin| B\n";
+    let mut rt = Runtime::new((src.into(), false), tagged, (920.0, 500.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let initial = find(&rt, "n:B").unwrap().rect[2];
+    rt.update(|s, tx| {
+        tx.instant();
+        s.0.push_str("  B[Waiting for approval] --> C\n");
+    });
+    for tick in 0..55 {
+        rt.frame(1.0 / 120.0);
+        let tag = find(&rt, "e:A>B.t0").unwrap();
+        let [x, _, width, _] = tag.rect;
+        let mut cuts = [f32::NEG_INFINITY, f32::INFINITY];
+        for [a, _, b, _] in green_lines(&rt) {
+            if a.max(b) < x + width * 0.5 {
+                cuts[0] = cuts[0].max(a.max(b));
+            } else {
+                cuts[1] = cuts[1].min(a.min(b));
+            }
+        }
+        for (cut, expected) in cuts.into_iter().zip([x - 5.0 * tag.scale, x + width + 5.0 * tag.scale]) {
+            assert!((cut - expected).abs() < 1.0, "tick {tick}: cut {cut}, expected {expected}");
+        }
+    }
+    assert!(find(&rt, "n:B").unwrap().rect[2] > initial + 40.0);
+}
