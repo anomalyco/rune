@@ -737,7 +737,8 @@ fn dot_cycle_scroll_fade_tab_strip_offloads_interior_and_falls_back_in_fade_ramp
     rt.frame(2.0 / 60.0);
     assert!(rt.core().paint.host_dot_cycles().is_empty(), "x=70: spinner in left fade ramp must use GPU");
     assert_eq!(gpu_dot_instances(&rt).len(), 25);
-    assert!(rt.wake_deadline().is_some());
+    assert!(rt.ambient.is_some_and(|a| (a - 1.0 / 30.0).abs() < 1e-6), "x=70: GPU fallback must arm 30 Hz ambient");
+    rt.frame(0.05); assert!(rt.wake_deadline().is_some(), "x=70: GPU fallback wake must persist past scroll hold");
 
     // Scrolling back to scroll_x = 20 returns the spinner to the interior and resumes CA offload.
     rt.update(|_, tx| tx.scroll_to_instant("strip", 20.0, 0.0));
@@ -790,7 +791,8 @@ fn dot_cycle_scroll_fade_tab_strip_offloads_interior_and_falls_back_in_fade_ramp
             "use_stops={use_stops} y=40: spinner in top fade ramp must use GPU"
         );
         assert_eq!(gpu_dot_instances(&vrt).len(), 25);
-        assert!(vrt.wake_deadline().is_some());
+        assert!(vrt.ambient.is_some_and(|a| (a - 1.0 / 30.0).abs() < 1e-6), "use_stops={use_stops} y=40: GPU fallback must arm 30 Hz ambient");
+        vrt.frame(0.05); assert!(vrt.wake_deadline().is_some(), "use_stops={use_stops} y=40: GPU fallback wake must persist past scroll hold");
     }
 
     // 3. Overlap fallback inside a partial-ramp `scroll_fade` (`0 < scroll_x < full_at`, so
