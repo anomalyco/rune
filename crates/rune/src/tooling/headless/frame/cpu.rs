@@ -307,7 +307,7 @@ impl HeadlessCpu {
                     self.overlay_buffer.resize(expected, 0);
                     painter.forget();
                 }
-                let ov_scene = build_scene(ort, (wp, hp), [0.0; 4]).lcd(false).degraded(true);
+                let ov_scene = build_scene(ort.core(), (wp, hp), [0.0; 4]).lcd(false).degraded(true);
                 if painter.paint(&ov_scene, &mut Target::new(&mut self.overlay_buffer, wp, hp)).is_ok() {
                     blend_premul_bgra_over(&mut raw, &self.overlay_buffer);
                 }
