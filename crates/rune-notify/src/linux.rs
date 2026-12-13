@@ -7,8 +7,9 @@
 //!
 //! All public entry points are non-blocking: the first call spawns the background worker, which
 //! observes `org.freedesktop.DBus::NameOwnerChanged` to connect when a daemon starts later,
-//! reconnect and re-query `GetCapabilities` when a daemon restarts, and retry session-bus
-//! connections with bounded exponential backoff if the bus drops.
+//! reconnect and re-query `GetCapabilities` when a daemon restarts, retries transient probe
+//! timeouts and session-bus drops with bounded exponential backoff, and preserves explicit
+//! `AccessDenied` without retrying.
 
 mod backend;
 mod session;

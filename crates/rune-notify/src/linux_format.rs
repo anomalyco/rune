@@ -186,6 +186,63 @@ pub(crate) fn next_backoff(current: Duration, max: Duration) -> Duration {
     current.saturating_mul(2).min(max)
 }
 
+/// Bounded retry parameters for transient Linux D-Bus backend probe timeouts.
+pub(crate) const PROBE_RETRY_INITIAL: Duration = Duration::from_secs(1);
+pub(crate) const PROBE_RETRY_MAX: Duration = Duration::from_secs(8);
+pub(crate) const PROBE_RETRY_MAX_ATTEMPTS: u32 = 5;
+
+/// Outcome of a single portal or FDO backend probe.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ProbeOutcome { Ready, Denied, ServiceUnavailable, Transient }
+
+impl ProbeOutcome {
+    pub(crate) const fn from_error_kind(kind: DbusErrorKind) -> Self {
+        match kind {
+            DbusErrorKind::AccessDenied => Self::Denied,
+            DbusErrorKind::ServiceUnavailable => Self::ServiceUnavailable,
+            DbusErrorKind::Other => Self::Transient,
+        }
+    }
+    pub(crate) const fn status(self) -> BackendStatus {
+        match self {
+            Self::Ready => BackendStatus::Ready,
+            Self::Denied => BackendStatus::Denied,
+            Self::ServiceUnavailable | Self::Transient => BackendStatus::Unavailable,
+        }
+    }
+}
+
+/// Preserves explicit denial and transient portal timeouts across Flatpak's FDO fallback.
+pub(crate) const fn combine_sandboxed_probe(portal: ProbeOutcome, fdo: ProbeOutcome) -> ProbeOutcome {
+    match (portal, fdo) {
+        (ProbeOutcome::Ready, _) | (_, ProbeOutcome::Ready) => ProbeOutcome::Ready,
+        (ProbeOutcome::Denied, _) | (_, ProbeOutcome::Denied) => ProbeOutcome::Denied,
+        (ProbeOutcome::Transient, ProbeOutcome::ServiceUnavailable) => ProbeOutcome::Transient,
+        (_, outcome) => outcome,
+    }
+}
+
+/// Ignores FDO owner changes while the portal is active or explicitly denied access.
+pub(crate) const fn should_ignore_fdo_owner(portal_active: bool, portal_denied: bool) -> bool { portal_active || portal_denied }
+
+/// Bounded exponential-backoff schedule for retrying transient backend probe timeouts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ProbeRetry { attempts: u32, max_attempts: u32, next_delay: Duration, max_delay: Duration }
+
+impl ProbeRetry {
+    pub(crate) const fn new(initial: Duration, max: Duration, max_attempts: u32) -> Self { Self { attempts: 0, max_attempts, next_delay: initial, max_delay: max } }
+    pub(crate) fn on_outcome(&mut self, outcome: ProbeOutcome) -> Option<Duration> {
+        if outcome == ProbeOutcome::Transient && self.attempts < self.max_attempts {
+            let delay = self.next_delay.min(self.max_delay);
+            self.attempts += 1;
+            self.next_delay = next_backoff(delay, self.max_delay);
+            return Some(delay);
+        }
+        self.attempts = self.max_attempts;
+        None
+    }
+}
+
 /// Returns whether `name` is a safe freedesktop icon-theme name (for example
 /// `dialog-information`, `mail-unread-symbolic`, or `com.example.App`).
 ///
