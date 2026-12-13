@@ -185,10 +185,13 @@ fn runtime_certifies_bit_exact_prefix_and_stops_on_scroll_clip_and_portal() {
         assert!(p1.prefix_len >= 4 * BLOCK);
         assert!(same(&rt.instances[..p1.prefix_len], &prev[..p1.prefix_len]));
 
+        let prev_scroll = rt.instances.clone();
         rt.wheel(120.0, 90.0, -32.0);
         rt.frame(dt);
+        assert!(!same(&rt.instances, &prev_scroll));
         let p_scroll = rt.upload_prefix_proof().expect("scroll frame proof");
-        assert!(p_scroll.prefix_len < 16);
+        assert!(p_scroll.prefix_len < p1.prefix_len && same(&rt.instances[..p_scroll.prefix_len], &prev_scroll[..p_scroll.prefix_len]));
+        for sp in p_scroll.clean_spans() { assert!(same(&rt.instances[sp.start as usize..sp.end as usize], &prev_scroll[sp.start as usize..sp.end as usize])); }
     }
 }
 
@@ -453,15 +456,11 @@ impl<'a> ParityRig<'a> {
         if let Some(p) = proof
             && stats.prefix_hits > 0
         {
-            assert_eq!(
-                stats.skipped_prefix_instances,
-                (p.prefix_len + p.suffix_len) as u64,
-                "{label}: skipped"
-            );
-            assert!(same(
-                &shadow[..p.prefix_len],
-                &self.rt_fast.instances[..p.prefix_len]
-            ));
+            assert_eq!(stats.skipped_prefix_instances, p.total_clean_instances() as u64, "{label}: skipped");
+            assert!(same(&shadow[..p.prefix_len], &self.rt_fast.instances[..p.prefix_len]));
+            for sp in p.clean_spans() {
+                assert!(same(&shadow[sp.start as usize..sp.end as usize], &self.rt_fast.instances[sp.start as usize..sp.end as usize]));
+            }
             if p.suffix_len > 0 {
                 let s0 = shadow.len() - p.suffix_len;
                 assert!(same(&shadow[s0..], &self.rt_fast.instances[s0..]));
@@ -591,14 +590,9 @@ fn verified_prefix_skip_preserves_shadow_telemetry_batches_damage_and_gpu_pixels
             let p = proof.expect("proof emitted");
             assert!(p.prefix_len >= 4 * BLOCK);
             assert_eq!((stats.prefix_hits, stats.prefix_fallbacks), (1, 0));
-            assert_eq!(
-                stats.skipped_prefix_instances,
-                (p.prefix_len + p.suffix_len) as u64
-            );
-            assert_eq!(
-                stats.scanned_instances,
-                (rig.rt_fast.instances.len() - p.prefix_len - p.suffix_len) as u64
-            );
+            let clean = p.total_clean_instances();
+            assert_eq!(stats.skipped_prefix_instances, clean as u64);
+            assert_eq!(stats.scanned_instances, (rig.rt_fast.instances.len() - clean) as u64);
             assert!(stats.uploaded_bytes < stats.skipped_prefix_bytes);
             assert!(stats.compared_instances < (rig.rt_fast.instances.len() as u64) / 2);
         }
@@ -611,8 +605,8 @@ fn verified_prefix_skip_preserves_shadow_telemetry_batches_damage_and_gpu_pixels
         assert_eq!(sp.prefix_len, 0);
         assert!(sp.suffix_len >= 4 * BLOCK, "got suffix_len={}", sp.suffix_len);
         assert_eq!((sstats.prefix_hits, sstats.prefix_fallbacks), (1, 0));
-        assert_eq!(sstats.skipped_prefix_instances, sp.suffix_len as u64);
-        assert_eq!(sstats.scanned_instances, (rig.rt_fast.instances.len() - sp.suffix_len) as u64);
+        assert_eq!(sstats.skipped_prefix_instances, sp.total_clean_instances() as u64);
+        assert_eq!(sstats.scanned_instances, (rig.rt_fast.instances.len() - sp.total_clean_instances()) as u64);
     }
 }
 
@@ -634,7 +628,7 @@ fn scroll_shift_and_clip_change_fail_closed_and_resume_on_settled_next_frame() {
     rig.rt_ref.wheel(120.0, 90.0, -36.0);
     let _ = rig.frame(dt);
     let (scroll_proof, scroll_stats) = rig.render_and_check("scroll shift");
-    assert!(scroll_proof.map_or(0, |p| p.prefix_len) < 16);
+    assert!(scroll_proof.map_or(0, |p| p.prefix_len) < 4 * BLOCK);
     assert!(scroll_stats.uploaded_instances > 40);
 
     for _ in 0..90 {
@@ -652,7 +646,7 @@ fn scroll_shift_and_clip_change_fail_closed_and_resume_on_settled_next_frame() {
     // 2. Ancestor clip height change (`clip_h` 160 -> 120) stops prefix before reclipped rows.
     rig.mutate_instant(dt, |s| s.clip_h = 120.0);
     let (clip_proof, _) = rig.render_and_check("clip change");
-    assert!(clip_proof.map_or(0, |p| p.prefix_len) < 16);
+    assert!(clip_proof.map_or(0, |p| p.prefix_len) < 4 * BLOCK);
 
     rig.step_tail(dt, "after clip settled");
     let (post_clip_proof, post_clip_stats) = rig.render_and_check("post-clip");

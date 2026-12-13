@@ -1,0 +1,1 @@
+- Fix isolated-layer `fade_stops` uniform buffer underflow panic in `slab::bind_group`, keep desktop Metal adapters on `SparePolicy::STANDARD`, count appended `!same_len` shadow spans in `classify_shadow_span_counted`, and align upload-prefix, spare-policy, and macOS Classic/Windfoil GPU test suites.

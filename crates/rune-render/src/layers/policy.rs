@@ -172,15 +172,17 @@ impl SparePolicy {
     ///
     /// Mobile hardware GPUs on Android and iOS select [`Self::MOBILE_TBDR`] even when the driver
     /// reports [`wgpu::DeviceType::IntegratedGpu`] (as Qualcomm Adreno, ARM Mali/Immortalis, and
-    /// Apple A-series GPUs do). Desktop integrated GPUs keep [`Self::INTEGRATED_GPU`] (`2 MiB`
-    /// SDR cap), and software/virtual adapters stay on [`Self::STANDARD`].
+    /// Apple A-series GPUs do). Desktop Metal adapters (such as Apple Silicon unified-memory
+    /// macOS GPUs) and software/virtual adapters stay on [`Self::STANDARD`], while other desktop
+    /// integrated GPUs keep [`Self::INTEGRATED_GPU`] (`2 MiB` SDR cap).
     #[inline]
     pub fn for_adapter_info(info: &wgpu::AdapterInfo) -> Self {
         Self::for_adapter_info_for_target(info, cfg!(any(target_os = "android", target_os = "ios")))
     }
 
     /// Pure policy selector parameterized by `is_mobile_os` so unit tests on every host OS can
-    /// verify Android/iOS mobile hardware GPU selection alongside desktop iGPU and discrete GPUs.
+    /// verify Android/iOS mobile hardware GPU selection alongside desktop Metal, iGPU, and
+    /// discrete GPUs.
     #[inline]
     pub fn for_adapter_info_for_target(info: &wgpu::AdapterInfo, is_mobile_os: bool) -> Self {
         if is_mobile_os {
@@ -193,6 +195,9 @@ impl SparePolicy {
                 }
                 _ => Self::STANDARD,
             };
+        }
+        if info.backend == wgpu::Backend::Metal {
+            return Self::STANDARD;
         }
         Self::for_device_type(info.device_type)
     }

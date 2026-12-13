@@ -100,6 +100,7 @@ pub(in crate::upload) fn classify_shadow_span_counted(
     compared: &mut u64,
 ) -> SpanImageScan {
     if all_outcome_flags_set(outcome) {
+        *compared += span.len() as u64;
         return SpanImageScan::Unknown;
     }
     let params = |i: &Instance| bytemuck::cast::<[f32; 4], u128>(i.params);

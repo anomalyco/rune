@@ -69,7 +69,7 @@ fn gpu_emoji_in_text_draws_in_colour() {
     let mut enc = gpu.device.create_command_encoder(&Default::default());
     renderer.draw(&mut enc, &target.view, [0.0, 0.0, 0.0, 1.0]);
     target.copy(&mut enc);
-    gpu.queue.submit([enc.finish()]);
+    renderer.submit(&gpu.queue, enc);
     let out = target.read(&gpu.device);
     if let Some(path) = std::env::var_os("RUNE_EMOJI_PNG") {
         crate::render::write_png(std::path::Path::new(&path), w, h, &out).unwrap();
@@ -107,7 +107,7 @@ fn an_image_over_its_fill_fades_into_a_soft_edge_like_a_flat_fill() {
     let mut enc = gpu.device.create_command_encoder(&Default::default());
     renderer.draw(&mut enc, &target.view, [0.0, 0.0, 0.0, 1.0]);
     target.copy(&mut enc);
-    gpu.queue.submit([enc.finish()]);
+    renderer.submit(&gpu.queue, enc);
     let out = target.read(&gpu.device);
     let px = |x: usize, y: usize| out[(y * 100 + x) * 4];
     let (image, flat): (Vec<u8>, Vec<u8>) = (0..24).map(|y| (px(20, y), px(70, y))).unzip();
@@ -147,7 +147,7 @@ fn gpu_static_mips_alpha_clip_and_page_order_match_pixels() {
         let mut enc = gpu.device.create_command_encoder(&Default::default());
         renderer.draw(&mut enc, &target.view, [0.0, 0.0, 1.0, 1.0]);
         target.copy(&mut enc);
-        gpu.queue.submit([enc.finish()]);
+        renderer.submit(&gpu.queue, enc);
         target.read(&gpu.device)
     };
     let pixel = |out: &[u8], x: usize, y: usize| <[u8; 4]>::try_from(&out[(y * 8 + x) * 4..(y * 8 + x + 1) * 4]).unwrap();
@@ -208,7 +208,7 @@ fn gpu_draws_pixels_texel_for_texel_and_follows_new_frames() {
         let mut enc = gpu.device.create_command_encoder(&Default::default());
         renderer.draw(&mut enc, &target.view, [0.0, 0.0, 0.0, 1.0]);
         target.copy(&mut enc);
-        gpu.queue.submit([enc.finish()]);
+        renderer.submit(&gpu.queue, enc);
         target.read(&gpu.device)
     };
     let out = draw(&mut rt);
@@ -301,7 +301,7 @@ fn gpu_pixels_fit_letterboxes_and_fill_crops() {
         let mut enc = gpu.device.create_command_encoder(&Default::default());
         renderer.draw(&mut enc, &target.view, [0.0, 0.0, 0.0, 1.0]);
         target.copy(&mut enc);
-        gpu.queue.submit([enc.finish()]);
+        renderer.submit(&gpu.queue, enc);
         target.read(&gpu.device)
     };
     let at = |out: &[u8], x: usize, y: usize| <[u8; 4]>::try_from(&out[(y * 4 + x) * 4..(y * 4 + x + 1) * 4]).unwrap();

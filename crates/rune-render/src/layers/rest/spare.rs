@@ -769,6 +769,8 @@ mod tests {
             assert_eq!(p, SparePolicy::INTEGRATED_GPU);
             assert_eq!(p.max_bytes_for_bpp(4), 2 * 1024 * 1024);
         }
+        let desktop_apple = info(wgpu::Backend::Metal, wgpu::DeviceType::IntegratedGpu, 0x106B, "Apple M4");
+        assert_eq!(SparePolicy::for_adapter_info_for_target(&desktop_apple, false), SparePolicy::STANDARD);
     }
 
     #[cfg(not(target_arch = "wasm32"))]
