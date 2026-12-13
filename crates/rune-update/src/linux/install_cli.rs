@@ -4,7 +4,8 @@
 
 #![forbid(unsafe_code)]
 
-use std::ffi::OsStr;
+use std::collections::VecDeque;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, DirBuilder};
 use std::os::unix::fs::DirBuilderExt as _;
 use std::path::{Component, Path, PathBuf};
@@ -57,67 +58,98 @@ fn normalize_lexical(path: &Path) -> PathBuf {
     out
 }
 
-/// Canonicalizes the nearest existing ancestor of `path` (following even dangling symlinks up to
-/// 16 hops) and re-appends any non-existing relative tail components, normalizing `.` and `..`.
-fn resolve_canonical_with_tail(path: &Path) -> PathBuf {
-    let mut current = normalize_lexical(path);
-    for _ in 0..16 {
-        let mut cur = current.as_path();
-        let mut tail: Vec<std::ffi::OsString> = Vec::new();
-        let next = loop {
-            if let Ok(canon) = fs::canonicalize(cur) {
-                let mut out = canon;
-                for seg in tail.into_iter().rev() {
-                    out.push(seg);
-                }
-                return normalize_lexical(&out);
-            }
-            if let Ok(target) = fs::read_link(cur) {
-                let mut resolved = if target.is_absolute() {
-                    target
-                } else {
-                    cur.parent().unwrap_or_else(|| Path::new("/")).join(target)
-                };
-                for seg in tail.into_iter().rev() {
-                    resolved.push(seg);
-                }
-                break normalize_lexical(&resolved);
-            }
-            let Some(name) = cur.file_name() else {
-                return current;
-            };
-            tail.push(name.to_os_string());
-            match cur.parent() {
-                Some(parent) if !parent.as_os_str().is_empty() => cur = parent,
-                _ => return current,
-            }
-        };
-        current = next;
-    }
-    current
+const MAX_POSIX_SYMLINK_HOPS: usize = 40;
+
+enum PosixStep {
+    Root,
+    Parent,
+    Normal(OsString),
 }
 
-fn paths_overlap_resolved(cand_lex: &Path, cand_can: &Path, forb: &Path) -> bool {
+fn push_path_steps_front(path: &Path, queue: &mut VecDeque<PosixStep>) {
+    let mut steps = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::RootDir | Component::Prefix(_) => steps.push(PosixStep::Root),
+            Component::CurDir => {}
+            Component::ParentDir => steps.push(PosixStep::Parent),
+            Component::Normal(seg) => steps.push(PosixStep::Normal(seg.to_os_string())),
+        }
+    }
+    for step in steps.into_iter().rev() {
+        queue.push_front(step);
+    }
+}
+
+/// Resolves `path` component-by-component following POSIX VFS semantics: every symlink component is
+/// expanded BEFORE any subsequent `..` (`ParentDir`) is applied, and non-existing trailing segments
+/// are preserved. Returns `None` if symlink expansion exceeds `MAX_POSIX_SYMLINK_HOPS` (40) or a
+/// symlink cannot be read (callers fail closed).
+fn resolve_posix_path(path: &Path) -> Option<PathBuf> {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().ok()?.join(path)
+    };
+    let mut queue: VecDeque<PosixStep> = VecDeque::new();
+    push_path_steps_front(&abs, &mut queue);
+
+    let mut out = PathBuf::new();
+    let mut hops: usize = 0;
+
+    while let Some(step) = queue.pop_front() {
+        match step {
+            PosixStep::Root => out = PathBuf::from("/"),
+            PosixStep::Parent => {
+                out.pop();
+            }
+            PosixStep::Normal(seg) => {
+                out.push(&seg);
+                if let Ok(meta) = fs::symlink_metadata(&out)
+                    && meta.file_type().is_symlink()
+                {
+                    hops += 1;
+                    if hops > MAX_POSIX_SYMLINK_HOPS {
+                        return None;
+                    }
+                    let target = fs::read_link(&out).ok()?;
+                    out.pop();
+                    if target.is_absolute() {
+                        out = PathBuf::from("/");
+                    }
+                    push_path_steps_front(&target, &mut queue);
+                }
+            }
+        }
+    }
+    if out.as_os_str().is_empty() {
+        out = PathBuf::from("/");
+    }
+    Some(out)
+}
+
+fn paths_overlap_resolved(cand_lex: &Path, cand_posix: &Path, forb: &Path) -> bool {
     let forb_lex = normalize_lexical(forb);
     if cand_lex == forb_lex || cand_lex.starts_with(&forb_lex) || forb_lex.starts_with(cand_lex) {
         return true;
     }
-    let forb_can = resolve_canonical_with_tail(&forb_lex);
-    cand_can == forb_can || cand_can.starts_with(&forb_can) || forb_can.starts_with(cand_can)
+    let Some(forb_posix) = resolve_posix_path(forb) else {
+        return true;
+    };
+    cand_posix == forb_posix
+        || cand_posix.starts_with(&forb_posix)
+        || forb_posix.starts_with(cand_posix)
 }
 
 fn collect_xdg_base_dirs(
     home: Option<&Path>,
     xdg_paths: Option<&xdg::XdgPaths>,
-    get_env: &dyn Fn(&str) -> Option<std::ffi::OsString>,
+    get_env: &dyn Fn(&str) -> Option<OsString>,
 ) -> Vec<PathBuf> {
     let mut dirs = Vec::with_capacity(8);
     let mut push_abs = |p: PathBuf| {
-        if p.is_absolute() {
-            let norm = normalize_lexical(&p);
-            if !dirs.contains(&norm) {
-                dirs.push(norm);
-            }
+        if p.is_absolute() && !dirs.contains(&p) {
+            dirs.push(p);
         }
     };
     if let Some(paths) = xdg_paths {
@@ -143,8 +175,8 @@ fn collect_xdg_base_dirs(
 }
 
 /// Returns `true` when `prefix` is a reserved system, home, XDG data/config/state/cache, or
-/// configured `forbidden_data_dirs` directory (including canonicalized symlink and ancestor/child
-/// overlap).
+/// configured `forbidden_data_dirs` directory (including POSIX symlink-before-`..` resolution and
+/// ancestor/child overlap).
 pub fn is_forbidden_prefix(prefix: &Path, cfg: &LinuxUpdateConfig) -> bool {
     is_forbidden_prefix_in(prefix, cfg, None)
 }
@@ -162,7 +194,7 @@ pub fn is_forbidden_prefix_with_env(
     prefix: &Path,
     cfg: &LinuxUpdateConfig,
     xdg_paths: Option<&xdg::XdgPaths>,
-    get_env: impl Fn(&str) -> Option<std::ffi::OsString>,
+    get_env: impl Fn(&str) -> Option<OsString>,
 ) -> bool {
     if !prefix.is_absolute()
         || xdg::has_control_chars(prefix)
@@ -173,28 +205,34 @@ pub fn is_forbidden_prefix_with_env(
         return true;
     }
     let norm = normalize_lexical(prefix);
-    let canon = resolve_canonical_with_tail(&norm);
+    let Some(posix) = resolve_posix_path(prefix) else {
+        return true;
+    };
     for sys in [Path::new("/"), Path::new("/usr"), Path::new("/usr/local")] {
-        let sys_can = resolve_canonical_with_tail(sys);
-        if norm == sys || canon == sys || canon == sys_can {
+        let Some(sys_posix) = resolve_posix_path(sys) else {
+            return true;
+        };
+        if norm == sys || posix == sys || posix == sys_posix {
             return true;
         }
     }
     let home = xdg_paths
         .map(|p| p.home.clone())
         .or_else(|| get_env("HOME").map(PathBuf::from))
-        .filter(|h| h.is_absolute())
-        .map(|h| normalize_lexical(&h));
+        .filter(|h| h.is_absolute());
     if let Some(ref h) = home {
-        let home_can = resolve_canonical_with_tail(h);
-        if norm == *h || canon == home_can {
+        let h_lex = normalize_lexical(h);
+        let Some(h_posix) = resolve_posix_path(h) else {
+            return true;
+        };
+        if norm == h_lex || posix == h_posix {
             return true;
         }
     }
 
     let xdg_dirs = collect_xdg_base_dirs(home.as_deref(), xdg_paths, &get_env);
     for base in &xdg_dirs {
-        if paths_overlap_resolved(&norm, &canon, base) {
+        if paths_overlap_resolved(&norm, &posix, base) {
             return true;
         }
     }
@@ -206,18 +244,18 @@ pub fn is_forbidden_prefix_with_env(
         }
         let cand = Path::new(trimmed);
         if cand.is_absolute() {
-            if paths_overlap_resolved(&norm, &canon, cand) {
+            if paths_overlap_resolved(&norm, &posix, cand) {
                 return true;
             }
             continue;
         }
         if let Some(ref h) = home
-            && paths_overlap_resolved(&norm, &canon, &h.join(cand))
+            && paths_overlap_resolved(&norm, &posix, &h.join(cand))
         {
             return true;
         }
         for base in &xdg_dirs {
-            if paths_overlap_resolved(&norm, &canon, &base.join(cand)) {
+            if paths_overlap_resolved(&norm, &posix, &base.join(cand)) {
                 return true;
             }
         }

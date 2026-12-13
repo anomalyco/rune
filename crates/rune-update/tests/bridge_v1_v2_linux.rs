@@ -628,11 +628,7 @@ fn linux_external_open_desktop_v2_v1_forbidden_prefixes_and_env_merge() {
         data_home: sb.join("xdg-data"),
         local_bin: sb.join(".local/bin"),
     };
-    let (wrap, alias_xdg, alias_custom) = (
-        sb.join("wrap"),
-        sb.join("alias-xdg"),
-        sb.join("alias-custom"),
-    );
+    let (wrap, alias_xdg, alias_custom) = (sb.join("w"), sb.join("ax"), sb.join("ac1"));
     let custom = wrap.join("protected-data");
     fs::create_dir_all(&xdg.data_home).unwrap();
     fs::create_dir_all(&custom).unwrap();
@@ -667,13 +663,8 @@ fn linux_external_open_desktop_v2_v1_forbidden_prefixes_and_env_merge() {
         merged.effective_legacy_stage_warm_env().as_deref(),
         Some("BETA_STAGE_WARM")
     );
-    assert_eq!(
-        (
-            merged.package_name.as_str(),
-            merged.prewarm_data_files.as_slice()
-        ),
-        ("acme-app", &["state.db".to_owned()][..])
-    );
+    assert_eq!(merged.package_name, "acme-app");
+    assert_eq!(merged.prewarm_data_files, vec!["state.db"]);
     assert_eq!(merged.updater.excluded_sibling_binaries, vec!["acme-cli"]);
 
     let prefix = sb.join(".local/lib/acme-app");
@@ -697,7 +688,13 @@ fn linux_external_open_desktop_v2_v1_forbidden_prefixes_and_env_merge() {
 
     fs::create_dir_all(custom.join("bin")).unwrap();
     write_receipt_min(&custom);
-    let bad_dirs = [
+    // Symlink-before-`..`: `asub -> custom/sub`, then `asub/..`, `asub/../new_leaf`, and
+    // symlink-target `aup -> asub/..` (no `..` in prefix itself).
+    let (csub, asub, aup) = (custom.join("sub"), sb.join("asub"), sb.join("aup"));
+    fs::create_dir_all(&csub).unwrap();
+    std::os::unix::fs::symlink(&csub, &asub).unwrap();
+    std::os::unix::fs::symlink(asub.join(".."), &aup).unwrap();
+    for bad in [
         xdg.data_home.join("app"),
         alias_xdg.join("app"),
         custom.join("nested"),
@@ -708,28 +705,33 @@ fn linux_external_open_desktop_v2_v1_forbidden_prefixes_and_env_merge() {
         xdg.home.join(".local/state/app"),
         xdg.home.join(".cache/app"),
         xdg.home.join("rel-data"),
-    ];
-    for bad in &bad_dirs {
+        asub.join(".."),
+        asub.join("../new_leaf"),
+        aup.join("new_leaf"),
+    ] {
         let e1 =
-            install_linux_in(&cfg, Some(bad), Some(&valid_exe), false, Some(&xdg)).unwrap_err();
-        let e2 = uninstall_linux_in(&cfg, Some(bad), Some(&xdg)).unwrap_err();
-        assert!(
-            e1.contains("refusing unsafe or reserved install prefix")
-                && e2.contains("refusing unsafe or reserved install prefix"),
-            "{e1} | {e2}"
-        );
+            install_linux_in(&cfg, Some(&bad), Some(&valid_exe), false, Some(&xdg)).unwrap_err();
+        let e2 = uninstall_linux_in(&cfg, Some(&bad), Some(&xdg)).unwrap_err();
+        let want = "refusing unsafe or reserved install prefix";
+        assert!(e1.contains(want) && e2.contains(want), "{e1} | {e2}");
     }
-    assert!(!xdg.data_home.join("app").exists() && !custom.join("nested").exists());
+    for p in [
+        xdg.data_home.join("app"),
+        custom.join("nested"),
+        custom.join("new_leaf"),
+    ] {
+        assert!(!p.exists(), "must not create {}", p.display());
+    }
 
-    let (env_data, env_cfg, alias_cfg) = (sb.join("ed"), sb.join("ec"), sb.join("ac"));
-    fs::create_dir_all(&env_cfg).unwrap();
-    std::os::unix::fs::symlink(&env_cfg, &alias_cfg).unwrap();
+    let (ed, ec, ac) = (sb.join("ed"), sb.join("ec"), sb.join("ac"));
+    fs::create_dir_all(ec.join("sub")).unwrap();
+    std::os::unix::fs::symlink(ec.join("sub"), &ac).unwrap();
     let get_env = |k: &str| match k {
-        "XDG_DATA_HOME" => Some(env_data.clone().into_os_string()),
-        "XDG_CONFIG_HOME" => Some(env_cfg.clone().into_os_string()),
+        "XDG_DATA_HOME" => Some(ed.clone().into_os_string()),
+        "XDG_CONFIG_HOME" => Some(ac.join("..").into_os_string()),
         _ => None,
     };
-    for p in [env_data.join("app"), alias_cfg.join("app")] {
+    for p in [ed.join("app"), ec.join("app")] {
         assert!(install_cli::is_forbidden_prefix_with_env(
             &p, &cfg, None, get_env
         ));
