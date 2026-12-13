@@ -28,6 +28,8 @@ pub(super) const MIN_THUMB: f32 = 24.0;
 pub(super) const HOLD: Duration = Duration::from_millis(750);
 pub(super) const ENTER: Anim = Anim::new(Curve::Spring(Spring::new(0.14, 0.0)));
 pub(super) const LEAVE: Anim = Anim::new(Curve::Spring(Spring::new(0.28, 0.0)));
+/// Minimum fade-out tail (s) for spring `leave` curves, matching the default `LEAVE` spring.
+pub(super) const FADE_TAIL: f64 = 0.35;
 /// Dwell delay (s) matching `ENTER`'s response before a hover-revealed overlay takes hits.
 pub(super) const REVEAL_HIT_DELAY: f32 = 0.14;
 /// CSS `transition: opacity 200ms ease`: a new fade starts from where the last one stopped, at
@@ -125,6 +127,8 @@ pub(super) struct Track {
     /// The track's gap from the viewport's top and bottom, and the thumb's least length.
     pub(super) inset: f32,
     pub(super) min_thumb: f32,
+    /// Minimum thumb length as a fraction of the track length (`0.0..=1.0`).
+    pub(super) min_thumb_ratio: f32,
     /// A clear border at each end of the thumb, inside its length (`border: 2px solid
     /// transparent` on a Chromium thumb): the thumb is sized and placed on the track with it, and
     /// drawn without it.
@@ -160,6 +164,8 @@ pub(super) struct Track {
     pub(super) top: f32,
     pub(super) end: f32,
     pub(super) hold: Duration,
+    /// Extra hold folded from any positive delay on `leave`.
+    pub(super) leave_delay: Duration,
     /// How the overlay fades in, and out at a pulse's end or when let go.
     pub(super) enter: Anim,
     pub(super) leave: Anim,
@@ -175,6 +181,7 @@ pub(super) const KIT_TRACK: Track = Track {
     edge: EDGE,
     inset: INSET,
     min_thumb: MIN_THUMB,
+    min_thumb_ratio: 0.0,
     border: 0.0,
     arrow: 0.0,
     centered: false,
@@ -190,6 +197,7 @@ pub(super) const KIT_TRACK: Track = Track {
     top: 0.0,
     end: 0.0,
     hold: HOLD,
+    leave_delay: Duration::ZERO,
     enter: ENTER,
     leave: LEAVE,
     tint: WIDEN,
@@ -268,6 +276,31 @@ pub(super) const WINDOWS_TRACK: Track = Track {
     ..KIT_TRACK
 };
 
+fn is_instant_curve(curve: Curve) -> bool {
+    match curve {
+        Curve::Instant => true,
+        Curve::Spring(s) => s == Spring::NONE,
+        Curve::Tween { duration, .. } | Curve::Hermite { duration, .. } => duration <= 0.0 || duration.is_nan(),
+        Curve::Decay(_) => false,
+    }
+}
+
+/// Whether `anim` lands immediately with zero delay and no motion.
+pub(super) fn is_instant_anim(anim: Anim) -> bool {
+    (anim.delay <= 0.0 || anim.delay.is_nan()) && is_instant_curve(anim.curve)
+}
+
+fn sanitize_fade_anim(mut anim: Anim) -> (Anim, Duration) {
+    let delay = if anim.delay.is_finite() && anim.delay > 0.0 {
+        Duration::from_secs_f64(f64::from(anim.delay))
+    } else {
+        Duration::ZERO
+    };
+    anim.delay = 0.0;
+    if matches!(anim.curve, Curve::Decay(_)) { anim.curve = Curve::Instant; }
+    (anim, delay)
+}
+
 impl Track {
     /// The index of the axis the thumb runs along in a point or size: 0 sideways, 1 down.
     pub(super) fn along(&self) -> usize {
@@ -277,6 +310,29 @@ impl Track {
     /// The drawn part of a thumb at `top`, `len` long on the track: less its clear border.
     pub(super) fn pill(&self, (top, len): (f32, f32)) -> (f32, f32) {
         (top + self.border, (len - 2.0 * self.border).max(0.0))
+    }
+
+    /// Effective minimum thumb length along a track `track_len` points long.
+    pub(super) fn min_thumb_for(&self, track_len: f32) -> f32 {
+        self.min_thumb.max(track_len.max(0.0) * self.min_thumb_ratio)
+    }
+
+    /// Total hold before fade-out begins: [`ScrollBarStyle::hold`] plus any positive `leave` delay.
+    pub(super) fn effective_hold(&self) -> Duration {
+        self.hold.saturating_add(self.leave_delay)
+    }
+
+    /// Seconds after [`Self::effective_hold`] until `self.leave` finishes fading the overlay out.
+    pub(super) fn fade_tail(&self) -> f64 {
+        if is_instant_anim(self.leave) { return 0.0; }
+        match self.leave.curve {
+            Curve::Instant | Curve::Decay(_) => 0.0,
+            Curve::Spring(s) if s == Spring::NONE => 0.0,
+            Curve::Spring(s) => f64::from(s.duration * 1.25).max(FADE_TAIL),
+            Curve::Tween { duration, .. } | Curve::Hermite { duration, .. } => {
+                if duration.is_finite() { f64::from(duration.max(0.0)) } else { 0.0 }
+            }
+        }
     }
 }
 
@@ -642,10 +698,36 @@ impl ScrollBarStyle {
         self
     }
 
-    /// The thumb is never shorter than `len` points, its clear border included (a browser's
-    /// least thumb length for the look).
+    /// Sets how long an overlay scroll bar stays up after scrolling, thumb release, or pointer
+    /// leave before fading (`Duration::ZERO` fades immediately; no-op when always visible).
+    pub fn hold(mut self, hold: Duration) -> Self {
+        self.track.hold = hold;
+        self
+    }
+
+    /// Sets the fade-in (`enter`) and fade-out (`leave`) opacity animations (`Anim`, `Curve`,
+    /// `Spring`, or `SpringPair`). Non-converging [`Curve::Decay`] normalizes to [`Curve::Instant`],
+    /// `enter` delay is stripped so scroll pulses reveal immediately, and positive finite `leave`
+    /// delay extends [`Self::hold`] so pulse, hit-gate, and `PoseOnly` deadlines stay aligned.
+    pub fn fade(mut self, enter: impl Into<Anim>, leave: impl Into<Anim>) -> Self {
+        let (enter, _) = sanitize_fade_anim(enter.into());
+        let (leave, leave_delay) = sanitize_fade_anim(leave.into());
+        self.track.enter = enter;
+        self.track.leave = leave;
+        self.track.leave_delay = leave_delay;
+        self
+    }
+
+    /// The thumb is never shorter than `len` points, its clear border included.
     pub fn min_thumb(mut self, len: f32) -> Self {
         self.track.min_thumb = len.max(0.0);
+        self
+    }
+
+    /// The thumb is never shorter than `ratio` (`0.0..=1.0`) of the track length, clear border
+    /// included, composed with [`Self::min_thumb`] via `max` (non-finite values reset to `0.0`).
+    pub fn min_thumb_ratio(mut self, ratio: f32) -> Self {
+        self.track.min_thumb_ratio = if ratio.is_finite() { ratio.clamp(0.0, 1.0) } else { 0.0 };
         self
     }
 
@@ -704,6 +786,9 @@ impl ScrollBarStyle {
 
     /// Delay before a hover-revealed overlay strip accepts pointer hits (0 for instant bars).
     pub(super) fn reveal_hit_delay(&self) -> f32 {
-        if self.track.enter == Anim::INSTANT { 0.0 } else { REVEAL_HIT_DELAY }
+        if is_instant_anim(self.track.enter) { return 0.0; }
+        let delay = if self.track.enter.delay.is_nan() { 0.0 } else { self.track.enter.delay.max(0.0) };
+        let dur = self.track.enter.curve.logical_duration();
+        (delay + if dur.is_nan() { 0.0 } else { dur.max(0.0) }).min(REVEAL_HIT_DELAY)
     }
 }
