@@ -250,12 +250,12 @@ impl RuntimeCore {
                     if self.paint.row_h[anc] >= 0.0 && self.tree.nodes[anc].growth.is_none() {
                         let layout_h = self.tree.nodes[anc].target[3] - self.tree.nodes[anc].target[1];
                         let local_y = self.tree.nodes[i].target[1] - self.tree.nodes[anc].target[1];
-                        let unrevealed = if self.paint.row_h[anc] < layout_h {
-                            self.unrevealed_nested_growth_h(i)
+                        let deficit = self.nested_growth_height_delta(i);
+                        let effective_layout_h = if deficit > 0.0 {
+                            (layout_h - deficit).max(self.paint.row_h[anc].min(layout_h)).max(0.0)
                         } else {
-                            0.0
+                            (layout_h - deficit).max(0.0)
                         };
-                        let effective_layout_h = (layout_h - unrevealed).max(self.paint.row_h[anc].min(layout_h)).max(0.0);
                         let shift = (self.paint.row_h[anc] - effective_layout_h).max((min_top - local_y).min(0.0));
                         if shift.abs() > 1e-4 {
                             self.paint.row_dy[i] += shift;
@@ -305,19 +305,55 @@ impl RuntimeCore {
         self.motion.ride_dy = ride_dy;
     }
 
-    /// Unrevealed height of non-virtual nested growth stacks inside node `root`'s live in-flow
-    /// subtree (including `root` itself when it is a growth stack). Stops at nested scroll
-    /// viewports, virtual lists, and exiting subtrees so only in-flow height contributing to the
-    /// enclosing row's layout height is counted, without double-counting doubly-nested stacks.
-    fn unrevealed_nested_growth_h(&self, root: usize) -> f32 {
+    /// Signed height deficit (`layout_h - presented_h`) of non-virtual nested growth stacks inside
+    /// node `root`'s live in-flow subtree (including `root` itself when it is a growth stack).
+    /// Positive values represent unrevealed (growing) height; negative values represent extra
+    /// (collapsing/closing) height. Vertical containers sum child deficits while horizontal and
+    /// parallel containers combine siblings via their extreme vertical contributions instead of
+    /// summing side-by-side stacks. Traversal stops at nested scrollports, virtual lists
+    /// (including scrollport growth rows), and exiting subtrees.
+    fn nested_growth_height_delta(&self, root: usize) -> f32 {
+        fn stacks_vertically(rt: &RuntimeCore, node: &Node) -> bool {
+            let style = rt.commit.layout.style(node.taffy);
+            match style.display() {
+                taffy::style::Display::Flex => matches!(
+                    style.flex_direction(),
+                    taffy::style::FlexDirection::Column | taffy::style::FlexDirection::ColumnReverse
+                ),
+                taffy::style::Display::Block => true,
+                _ => false,
+            }
+        }
+        fn skip_subtree(nodes: &[Node], idx: usize, limit: usize) -> usize {
+            let mut end = idx + 1;
+            while end < limit && nodes[end].parent().is_some_and(|p| p >= idx) {
+                end += 1;
+            }
+            end
+        }
+        fn combine_children(rt: &RuntimeCore, nodes: &[Node], parent_idx: usize, limit: usize) -> (f32, usize) {
+            let vertical = stacks_vertically(rt, &nodes[parent_idx]);
+            let mut sum = 0.0f32;
+            let mut max_pos = 0.0f32;
+            let mut min_neg = 0.0f32;
+            let mut k = parent_idx + 1;
+            while k < limit && nodes[k].parent().is_some_and(|p| p >= parent_idx) {
+                let (u, next_k) = visit(rt, nodes, k, limit);
+                if vertical {
+                    sum += u;
+                } else {
+                    max_pos = max_pos.max(u);
+                    min_neg = min_neg.min(u);
+                }
+                k = next_k;
+            }
+            let combined = if vertical { sum } else { max_pos + min_neg };
+            (combined, k)
+        }
         fn visit(rt: &RuntimeCore, nodes: &[Node], idx: usize, limit: usize) -> (f32, usize) {
             let node = &nodes[idx];
             if !node.in_flow() || node.scroll.is_some() || node.virtual_list() || rt.is_exiting(node.id) {
-                let mut end = idx + 1;
-                while end < limit && nodes[end].parent().is_some_and(|p| p >= idx) {
-                    end += 1;
-                }
-                return (0.0, end);
+                return (0.0, skip_subtree(nodes, idx, limit));
             }
             if node.growth.is_some() && rt.paint.row_h[idx] >= 0.0 {
                 let layout_h = (node.target[3] - node.target[1]).max(0.0);
@@ -326,39 +362,31 @@ impl RuntimeCore {
                 let mut k = idx + 1;
                 while k < limit && nodes[k].parent().is_some_and(|p| p >= idx) {
                     let row = &nodes[k];
-                    if row.parent() == Some(idx) && row.in_flow() && !rt.is_exiting(row.id) {
+                    if row.parent() == Some(idx)
+                        && row.in_flow()
+                        && row.scroll.is_none()
+                        && !row.virtual_list()
+                        && !rt.is_exiting(row.id)
+                    {
                         let own = if rt.paint.row_h[k] >= 0.0 {
-                            ((row.target[3] - row.target[1]).max(0.0) - rt.paint.row_h[k]).max(0.0)
+                            (row.target[3] - row.target[1]).max(0.0) - rt.paint.row_h[k]
                         } else {
                             0.0
                         };
-                        let mut nested = 0.0f32;
-                        let mut c = k + 1;
-                        while c < limit && nodes[c].parent().is_some_and(|p| p >= k) {
-                            let (u, next_c) = visit(rt, nodes, c, limit);
-                            nested += u;
-                            c = next_c;
+                        let (nested, next_k) = combine_children(rt, nodes, k, limit);
+                        if nested > 0.0 {
+                            extra += (nested - own.max(0.0)).max(0.0);
+                        } else if nested < 0.0 {
+                            extra += (nested - own.min(0.0)).min(0.0);
                         }
-                        extra += (nested - own).max(0.0);
-                        k = c;
+                        k = next_k;
                     } else {
-                        let row_idx = k;
-                        k += 1;
-                        while k < limit && nodes[k].parent().is_some_and(|p| p >= row_idx) {
-                            k += 1;
-                        }
+                        k = skip_subtree(nodes, k, limit);
                     }
                 }
-                return ((stack_delta + extra).max(0.0), k);
+                return (stack_delta + extra, k);
             }
-            let mut total = 0.0f32;
-            let mut k = idx + 1;
-            while k < limit && nodes[k].parent().is_some_and(|p| p >= idx) {
-                let (u, next_k) = visit(rt, nodes, k, limit);
-                total += u;
-                k = next_k;
-            }
-            (total, k)
+            combine_children(rt, nodes, idx, limit)
         }
         visit(self, &self.tree.nodes, root, self.tree.nodes.len()).0
     }
