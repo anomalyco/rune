@@ -84,6 +84,11 @@ impl Piece {
     }
 }
 
+enum Surface<'a> {
+    Card { streaming: bool },
+    Drawing(Marks<'a>),
+}
+
 impl Scene {
     /// The diagram card. `streaming`: its source is still arriving, so each node, edge and frame
     /// new since the last build comes in on its own ([`Kind::enter`]); otherwise everything shows
@@ -108,7 +113,7 @@ impl Scene {
         if let Some(title) = self.title_el(paint, streaming, None) {
             card = card.gap(TITLE_GAP).child(title);
         }
-        card.child(self.diagram_el(streaming, None))
+        card.child(self.diagram_el(Surface::Card { streaming }))
     }
 
     /// The title and drawing without the card around them, and the size they take.
@@ -131,7 +136,7 @@ impl Scene {
             size = [size[0].max(t[0] + 2.0), size[1] + t[1] + TITLE_GAP];
             out = out.gap(TITLE_GAP).child(title);
         }
-        (out.child(self.diagram_el(false, marks)), size)
+        (out.child(self.diagram_el(Surface::Drawing(marks))), size)
     }
 
     fn title_el(&self, paint: &DiagramStyle, streaming: bool, marks: Marks<'_>) -> Option<El> {
@@ -153,7 +158,15 @@ impl Scene {
         })
     }
 
-    fn diagram_el(&self, streaming: bool, marks: Marks<'_>) -> El {
+    fn diagram_el(&self, surface: Surface<'_>) -> El {
+        // Closing a fence can also end the stream. Keep the same linked
+        // pieces on both cards; only new arrivals depend on streaming.
+        // A standalone viewer never takes over a live card.
+        let card = matches!(surface, Surface::Card { .. });
+        let (streaming, marks) = match surface {
+            Surface::Card { streaming } => (streaming, None),
+            Surface::Drawing(marks) => (false, marks),
+        };
         let [w, h] = self.full;
         let still = |t: Transition| if streaming { t } else { Transition::none() };
         // Fit destinations before springing them. Multiplying a springing canvas size by a
@@ -162,7 +175,7 @@ impl Scene {
         // A straight interpolation puts the label over both ports halfway through
         // a right-angle turn. Open the new ranks before closing the old ones.
         let nodes: std::collections::HashMap<_, _> = self.pieces.iter()
-            .filter(|p| streaming && p.kind == Some(Kind::Node))
+            .filter(|p| card && p.kind == Some(Kind::Node))
             .map(|p| (p.key.as_str(), p)).collect();
         let open = rune::Spring::new(0.14, 0.0);
         let close = rune::Spring::new(0.40, 0.0);
@@ -186,16 +199,16 @@ impl Scene {
             body = body.child(fitted(unit, rank));
         }
         let mut tags: std::collections::HashMap<_, _> = self.label_keys.iter().zip(&self.labels)
-            .filter(|((_, kind), _)| streaming && *kind == Some(Kind::Edge))
+            .filter(|((_, kind), _)| card && *kind == Some(Kind::Edge))
             .filter_map(|((key, _), label)| Some((key.strip_suffix(".t0")?, edge::Tag::new(label))))
             .collect();
         for p in &self.pieces {
             // Shapes and lines draw what the labels and the figure's description say.
             let mut piece = p.el(streaming, scale);
-            if streaming && p.kind == Some(Kind::Edge) {
+            if card && p.kind == Some(Kind::Edge) {
                 piece = edge::linked(piece, p, &nodes, tags.get_mut(p.key.as_str()), scale);
             }
-            if streaming && p.kind == Some(Kind::Node) {
+            if card && p.kind == Some(Kind::Node) {
                 piece = piece.paint_order(2);
             }
             body = body.child(fitted(piece, rank).a11y_hidden());
@@ -221,7 +234,7 @@ impl Scene {
             // the lane spring, separately from the rank position, so parallel
             // labels don't collapse onto each other as the diagram turns.
             let mut lane = [0.0; 2];
-            if streaming && *kind == Some(Kind::Edge)
+            if card && *kind == Some(Kind::Edge)
                 && let Some([a, b]) = key.strip_suffix(".t0").and_then(|k| edge::resolve_ends(k, &nodes))
             {
                 let i = usize::from(!self.turned);
@@ -233,22 +246,23 @@ impl Scene {
                 .offset((l.at[0] - 1.0 - lane[0]) * scale, (l.at[1] - lane[1]) * scale)
                 .origin(0.0, 0.0)
                 .scale(scale)
-                .key(key.clone())
-                .transition(still(enter));
-            if streaming && delay > 0.0 {
-                t = t.enter_delay(delay);
-            }
-            if streaming && *kind == Some(Kind::Edge) {
+                .key(key.clone());
+            let arrival = |e: El| {
+                let e = e.transition(still(enter));
+                if streaming && delay > 0.0 { e.enter_delay(delay) } else { e }
+            };
+            t = arrival(t);
+            if card && *kind == Some(Kind::Edge) {
                 // Chips follow all paths at order 0. All edge text comes next,
                 // then nodes with their text, then the hover overlays.
                 if let Some(tag) = key.strip_suffix(".t0").and_then(|id| tags.remove(id))
                     && let Some(chip) = tag.paper(key, scale, self.size)
                 {
-                    body = body.child(fitted(chip, rank));
+                    body = body.child(fitted(arrival(chip), rank));
                 }
                 t = t.paint_order(1);
             }
-            if streaming && *kind == Some(Kind::Node) {
+            if card && *kind == Some(Kind::Node) {
                 // Keep a node's text on the same solid paper as its outline. A connector
                 // (including the chip) passing under that node cannot show through the text.
                 if let Some(node) = key.strip_suffix(".t0").and_then(|id| nodes.get(id))
@@ -263,7 +277,7 @@ impl Scene {
                         .scale(scale)
                         .size(l.size[0] + 2.0, l.size[1])
                         .fill(*color)
-                        .transition(enter)
+                        .transition(still(enter))
                         .child(t.offset(0.0, 0.0).scale(1.0).transition(Transition::none()));
                 }
                 t = t.paint_order(2);

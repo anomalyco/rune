@@ -56,7 +56,7 @@ fn distance([x, y]: [f32; 2], [l, t, w, h]: Rect) -> f32 {
 }
 
 /// The router leaves a chip at the end of each labelled connector for
-/// static drawing and export. Streaming paints those chips in a separate
+/// static drawing and export. Cards paint those chips in a separate
 /// pass: above every route, below every word (even a neighbouring label).
 pub(super) struct Tag {
     frame: Rect,
@@ -84,11 +84,9 @@ impl Tag {
         let (local, chip) = self.chip?;
         // Only the text springs. Like the cut, the chip reads its presented
         // frame, including the lane offset and scale, without rounding again.
-        let (enter, delay) = super::Kind::Edge.label_enter();
         Some(rune::el().key(format!("{key}.chip"))
             .absolute(0.0, 0.0).size(size[0], size[1])
             .pixel_snap(false).a11y_hidden()
-            .transition(enter).enter_delay(delay)
             .shape_between([key.to_owned(), UNIT.into()], move |frames, mut out| {
                 let [label, unit] = frames.unwrap_or_else(|| [self.frame.map(|v| v * scale), [scale; 4]]);
                 let paper = |[x, y, w, h]: Rect, k: f32| [x - 4.0 * k, y - 2.0 * k, w + 8.0 * k, h + 4.0 * k];

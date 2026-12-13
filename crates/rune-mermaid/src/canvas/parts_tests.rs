@@ -70,6 +70,50 @@ fn a_finished_diagram_shows_whole_the_frame_it_mounts() {
 }
 
 #[test]
+fn closing_and_reopening_a_zoomed_card_paints_one_backing_per_label() {
+    const SRC: &str = "graph LR
+  A[Start] --> B{Ready?}
+  B -->|yes| C[Ship]
+  B -->|no| D[Fix]
+  D --> B
+";
+    fn draw(open: &bool, _: &mut Cx<bool>) -> El {
+        let mut paint = DiagramStyle::neutral(true);
+        paint.max_width = 600.0;
+        let render = if *open { render_streaming } else { render_with_hover };
+        col().w_full().child(render(SRC, &paint, Hover::Off, paint.text).unwrap()
+            .w(600.0).origin(0.0, 0.0).scale(1.5))
+    }
+    let mut rt = Runtime::new(true, draw, (960.0, 800.0), Env::new(true, 1.0));
+    let mut paths = Vec::new();
+    for k in 0..=100 {
+        if matches!(k, 1 | 6 | 11) {
+            rt.update(|open, _| *open = !*open);
+        }
+        rt.frame(if k == 0 { 0.0 } else { 1.0 / 120.0 });
+        let elements = rt.elements();
+        let chips: Vec<_> = elements.iter().filter(|e| e.key.as_deref().is_some_and(|key| key.ends_with(".chip"))).collect();
+        assert_eq!(chips.len(), 2);
+        for (i, chip) in chips.iter().enumerate() {
+            if k == 0 { paths.push(chip.path.clone()); }
+            assert_eq!(chip.path, paths[i]);
+            assert!(!chip.exiting && chip.opacity == 1.0);
+            let key = chip.key.as_deref().unwrap().strip_suffix(".chip").unwrap();
+            let label = elements.iter().find(|e| e.key.as_deref() == Some(key)).unwrap();
+            let [x, y, w, h] = label.rect;
+            // Count actual layers at an interior point, not just keyed elements.
+            let p = [x + 0.37 * w, y + 0.43 * h];
+            let count = rt.instances.iter().filter(|tri| {
+                if tri.params[1] != rune::render::KIND_TRIANGLE { return false; }
+                let [a, b, c, d] = tri.radii;
+                crate::canvas::contains_polygon(&[[a, b], [c, d], [tri.uv[0], tri.uv[1]]], p)
+            }).count();
+            assert_eq!(count, 1, "frame {k}, {key}: wanted one backing at {p:?}");
+        }
+    }
+}
+
+#[test]
 fn a_streaming_diagram_brings_new_nodes_in_and_glides_the_rest() {
     let mut rt = Runtime::new((ONE.to_owned(), true), view, (600.0, 600.0), Env::new(true, 1.0));
     rt.frame(0.0);
