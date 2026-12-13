@@ -1,7 +1,7 @@
 //! A pane's slot in the split: erased state accessors (`erase_access`), grip/toggle/peek/clear
 //! handlers, and the clipped, springing slot that holds the pane's contents (`dock`).
 
-use std::cell::RefCell;
+use std::cell::Cell;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -13,7 +13,7 @@ use rune::{
 use rune_headless::split_drag::{SplitKeyConfig, SplitKeyOutcome, step_key};
 
 use super::narrow::{
-    NarrowToggleCtx, ShellWidth, apply_main_min_resize, apply_narrow_toggle,
+    NarrowToggleCtx, ResizePolicy, apply_main_min_resize, apply_narrow_toggle,
 };
 use super::{
     DEFAULT_INSPECTOR_GRIP_LABEL, DEFAULT_SIDEBAR_GRIP_LABEL, GRIP, GripStep, Pane, PaneMotion,
@@ -36,9 +36,25 @@ pub(super) fn erase_access<S: 'static>(
 #[derive(Clone)]
 pub(super) struct NarrowResizeCfg {
     pub(super) other: Option<ErasedPaneAccess>,
-    pub(super) shell_w: Option<Rc<RefCell<ShellWidth>>>,
+    pub(super) other_effective_open: bool,
+    pub(super) has_peek: bool,
+    pub(super) shell_w: Option<Rc<Cell<f32>>>,
     pub(super) main_min: Option<f32>,
     pub(super) frame: f32,
+}
+
+impl NarrowResizeCfg {
+    fn policy(&self, leading: bool) -> Option<ResizePolicy> {
+        let (min_main, w_cell) = (self.main_min?, self.shell_w.as_ref()?);
+        Some(ResizePolicy {
+            leading,
+            other_effective_open: self.other_effective_open,
+            has_peek: self.has_peek,
+            shell_w: w_cell.get(),
+            main_min: min_main,
+            frame: self.frame,
+        })
+    }
 }
 
 /// What the panes share.
@@ -97,7 +113,7 @@ pub(super) fn bind_peek_hover(
     ))
 }
 
-/// Attaches window-blur and lost-release pointer-move recovery on the `"shell"` root for any
+/// Attaches window-blur and lost-release pointer-move recovery on the shell root for any
 /// currently resizing or peeking side panes without overwriting handlers across panes.
 pub(super) fn bind_shell_clears(
     mut root: El,
@@ -169,7 +185,7 @@ fn bind_grip(
                 Phase::Move => {
                     let before = {
                         let p = a_drag(s.reborrow());
-                        (p.width(), p.is_open())
+                        (p.width(), p.is_open(), p.is_peeking())
                     };
                     let moved = a_drag(s.reborrow()).drag_grip(
                         d.window_point(),
@@ -177,15 +193,12 @@ fn bind_grip(
                         grip_direction(leading, d.direction()),
                     );
                     let mut collapsed_now = false;
-                    if let (Some(min_main), Some(w_slot)) = (n_drag.main_min, &n_drag.shell_w) {
-                        let sw = w_slot.borrow().0;
+                    if let Some(policy) = n_drag.policy(leading) {
                         collapsed_now = apply_main_min_resize(
                             s.reborrow(),
                             &a_drag,
                             n_drag.other.as_ref(),
-                            sw,
-                            min_main,
-                            n_drag.frame,
+                            policy,
                         );
                         if collapsed_now {
                             a_drag(s.reborrow()).note_collapsed_other();
@@ -194,7 +207,7 @@ fn bind_grip(
                     let changed = if n_drag.main_min.is_some() {
                         let after = {
                             let p = a_drag(s);
-                            (p.width(), p.is_open())
+                            (p.width(), p.is_open(), p.is_peeking())
                         };
                         after != before || collapsed_now
                     } else {
@@ -216,9 +229,8 @@ fn bind_grip(
         ))
         .on_double_press(TxHandler::from_erased(move |mut s: StateAccess<'_>, _: &mut Tx| {
             a_dbl(s.reborrow()).reset_width();
-            if let (Some(min_main), Some(w_slot)) = (n_dbl.main_min, &n_dbl.shell_w) {
-                let sw = w_slot.borrow().0;
-                apply_main_min_resize(s, &a_dbl, n_dbl.other.as_ref(), sw, min_main, n_dbl.frame);
+            if let Some(policy) = n_dbl.policy(leading) {
+                apply_main_min_resize(s, &a_dbl, n_dbl.other.as_ref(), policy);
             }
         }))
         .on_step_handler(StepHandler::from_erased(
@@ -227,18 +239,16 @@ fn bind_grip(
                     let p = a_step(s.reborrow());
                     p.set_width(p.width() + steps as f32 * step.fine);
                 }
-                if let (Some(min_main), Some(w_slot)) = (n_step.main_min, &n_step.shell_w) {
-                    let sw = w_slot.borrow().0;
-                    apply_main_min_resize(s, &a_step, n_step.other.as_ref(), sw, min_main, n_step.frame);
+                if let Some(policy) = n_step.policy(leading) {
+                    apply_main_min_resize(s, &a_step, n_step.other.as_ref(), policy);
                 }
             },
         ))
         .on_set_value_handler(ValueHandler::from_erased(
             move |mut s: StateAccess<'_>, value: f64, _: &mut Tx| {
                 a_val(s.reborrow()).set_width(value as f32);
-                if let (Some(min_main), Some(w_slot)) = (n_val.main_min, &n_val.shell_w) {
-                    let sw = w_slot.borrow().0;
-                    apply_main_min_resize(s, &a_val, n_val.other.as_ref(), sw, min_main, n_val.frame);
+                if let Some(policy) = n_val.policy(leading) {
+                    apply_main_min_resize(s, &a_val, n_val.other.as_ref(), policy);
                 }
             },
         ));
@@ -249,7 +259,7 @@ fn bind_grip(
             move |mut s: StateAccess<'_>, ev: &KeyEvent, tx: &mut Tx| {
                 let before = {
                     let p = a_key(s.reborrow());
-                    let before = p.width();
+                    let before = (p.width(), p.is_open(), p.is_peeking());
                     let dir = grip_direction(leading, tx.key_direction());
                     let cfg = SplitKeyConfig::horizontal(
                         dir,
@@ -260,7 +270,7 @@ fn bind_grip(
                     )
                     .home(p.default_width())
                     .end(p.max_width());
-                    match step_key(before, ev, &cfg) {
+                    match step_key(before.0, ev, &cfg) {
                         SplitKeyOutcome::Set { value, .. } => p.set_width(value),
                         SplitKeyOutcome::Unhandled => {
                             if ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || ev.mods.logo || ev.mods.shift {
@@ -284,18 +294,19 @@ fn bind_grip(
                     before
                 };
                 let mut collapsed = false;
-                if let (Some(min_main), Some(w_slot)) = (n_key.main_min, &n_key.shell_w) {
-                    let sw = w_slot.borrow().0;
+                if let Some(policy) = n_key.policy(leading) {
                     collapsed = apply_main_min_resize(
                         s.reborrow(),
                         &a_key,
                         n_key.other.as_ref(),
-                        sw,
-                        min_main,
-                        n_key.frame,
+                        policy,
                     );
                 }
-                if a_key(s).width() == before && !collapsed {
+                let after = {
+                    let p = a_key(s);
+                    (p.width(), p.is_open(), p.is_peeking())
+                };
+                if after == before && !collapsed {
                     tx.live_only();
                 }
                 true

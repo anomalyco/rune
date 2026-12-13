@@ -14,7 +14,7 @@ use crate::{ControlSize, IconButton, IconButtonVariant, Kit};
 mod narrow;
 mod page;
 mod slot;
-use narrow::{NarrowToggleCtx, available_main_width, resolve_effective_panes, shell_width_slot};
+use narrow::{NarrowToggleCtx, PaneInput, available_main_width, resolve_effective_panes, shell_width_cell};
 pub use page::Page;
 use slot::{
     Contents, Dock, ErasedPaneAccess, NarrowResizeCfg, bind_peek_hover, bind_shell_clears,
@@ -183,6 +183,7 @@ pub struct SplitView {
     sidebar_grip_label: Option<String>,
     inspector_grip_label: Option<String>,
     main_min_width: Option<f32>,
+    key: Option<String>,
 }
 
 impl SplitView {
@@ -207,6 +208,7 @@ impl SplitView {
             sidebar_grip_label: None,
             inspector_grip_label: None,
             main_min_width: None,
+            key: None,
         }
     }
     /// The leading pane. `access` finds its state in the app's; the grip and the toggle button
@@ -348,6 +350,13 @@ impl SplitView {
         self.main_min_width = (points.is_finite() && points > 0.0).then_some(points);
         self
     }
+    /// Sets the shell root element's key (default `"shell"`). Give each `SplitView` in the same
+    /// window its own key when using [`Self::main_min_width`] so layout measurement and cached
+    /// container widths scope independently to each instance. Blank strings keep `"shell"`.
+    pub fn key(mut self, key: impl Into<String>) -> Self {
+        self.key = crate::nonblank(key);
+        self
+    }
 
     pub fn build(self, k: &Kit) -> El {
         let c = &k.c;
@@ -355,18 +364,29 @@ impl SplitView {
         let side = k.icon_button_metrics(t.size).size;
         let frame = self.frame.unwrap_or(if self.flat { 0.0 } else { DEFAULT_FRAME_INSET });
         let top = if self.in_panel { frame } else { 0.0 };
+        let shell_key = self.key.unwrap_or_else(|| "shell".to_owned());
         let sb_pair = self.sidebar.as_ref().map(|p| (p.state, Rc::clone(&p.access)));
         let in_pair = self.inspector.as_ref().map(|p| (p.state, Rc::clone(&p.access)));
         let sidebar_state = sb_pair.as_ref().map(|(s, _)| *s);
         let inspector_state = in_pair.as_ref().map(|(s, _)| *s);
         let main_min = self.main_min_width;
-        let shell_w_slot = main_min.map(|_| shell_width_slot());
-        let sb_input = sidebar_state.map(|s| (s.is_open(), s.width(), s.is_narrow_docked() || s.is_resizing()));
-        let in_input = inspector_state.map(|s| (s.is_open(), s.width(), s.is_resizing()));
-        let effective = if let (Some(min_main), Some(w_slot)) = (main_min, shell_w_slot.as_ref()) {
-            let w_slot = Rc::clone(w_slot);
-            memo::layout_with("shell", move |r| {
-                w_slot.borrow_mut().0 = r[2];
+        let shell_w_cell = main_min.map(|_| shell_width_cell(&shell_key));
+        let sb_input = sidebar_state.map(|s| PaneInput {
+            is_open: s.is_open(),
+            width: s.width(),
+            force_dock: s.is_narrow_docked() || (s.is_resizing() && !s.is_peeking()),
+            narrow_docked: s.is_narrow_docked(),
+        });
+        let in_input = inspector_state.map(|s| PaneInput {
+            is_open: s.is_open(),
+            width: s.width(),
+            force_dock: s.is_resizing(),
+            narrow_docked: false,
+        });
+        let (effective, _) = if let (Some(min_main), Some(w_cell)) = (main_min, shell_w_cell.as_ref()) {
+            let w_cell = Rc::clone(w_cell);
+            memo::layout_with(&shell_key, move |r| {
+                w_cell.set(r[2]);
                 resolve_effective_panes(Some(r[2]), Some(min_main), frame, sb_input, in_input)
             })
             .unwrap_or_else(|| resolve_effective_panes(None, Some(min_main), frame, sb_input, in_input))
@@ -422,7 +442,7 @@ impl SplitView {
                 let toggle_ctx = NarrowToggleCtx {
                     sidebar: Rc::clone(&p.access),
                     inspector: in_pair.as_ref().map(|(_, a)| Rc::clone(a)),
-                    shell_w: shell_w_slot.clone(),
+                    shell_w: shell_w_cell.clone(),
                     main_min,
                     frame,
                     has_peek: peek.is_some(),
@@ -503,7 +523,9 @@ impl SplitView {
                 effective_open: open,
                 narrow: NarrowResizeCfg {
                     other: in_pair.as_ref().map(|(_, a)| Rc::clone(a)),
-                    shell_w: shell_w_slot.clone(),
+                    other_effective_open: inspector_open,
+                    has_peek: peek.is_some(),
+                    shell_w: shell_w_cell.clone(),
                     main_min,
                     frame,
                 },
@@ -555,7 +577,9 @@ impl SplitView {
                 effective_open: inspector_open,
                 narrow: NarrowResizeCfg {
                     other: sb_pair.as_ref().map(|(_, a)| Rc::clone(a)),
-                    shell_w: shell_w_slot.clone(),
+                    other_effective_open: sidebar_open,
+                    has_peek: peek.is_some(),
+                    shell_w: shell_w_cell.clone(),
                     main_min,
                     frame,
                 },
@@ -568,25 +592,28 @@ impl SplitView {
         if let Some(s) = sidebar {
             split = split.child(s);
         }
-        let mut root = el().key("shell").w_full().h_full().fill(c.bg_deep).child(split.child(main)).children(zones);
+        let mut root = el().key(shell_key).w_full().h_full().fill(c.bg_deep).child(split.child(main)).children(zones);
         if let Some(o) = overlay {
             root = root.child(o);
         }
-        if let (Some(min_main), Some(w_slot)) = (main_min, shell_w_slot) {
+        if let (Some(min_main), Some(w_cell)) = (main_min, shell_w_cell) {
             let sb_clear = sb_pair.as_ref().map(|(_, a)| Rc::clone(a));
             root = root.on_layout_handler(LayoutHandler::from_erased(
                 move |s: StateAccess<'_>, rect: [f32; 4], tx| {
-                    w_slot.borrow_mut().0 = rect[2];
+                    w_cell.set(rect[2]);
+                    let mut cleared = false;
                     if let Some(sb_acc) = &sb_clear {
                         let sb = sb_acc(s);
                         if sb.is_open()
                             && (sb.is_narrow_docked() || sb.is_peeking())
                             && available_main_width(rect[2], frame, true, sb.width(), false, 0.0) >= min_main
                         {
-                            sb.clear_narrow_overrides();
+                            cleared = sb.clear_narrow_overrides();
                         }
                     }
-                    tx.live_only();
+                    if !cleared {
+                        tx.live_only();
+                    }
                 },
             ));
         }

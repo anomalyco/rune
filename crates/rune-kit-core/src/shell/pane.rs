@@ -264,11 +264,15 @@ impl PaneState {
         };
     }
     /// Clears transient narrow-mode overrides once the viewport is wide enough to dock naturally.
-    pub(super) fn clear_narrow_overrides(&mut self) {
+    /// Returns `true` when any override was actually cleared.
+    pub(super) fn clear_narrow_overrides(&mut self) -> bool {
         if let Dock::Open { narrow_peek, narrow_dock, .. } = &mut self.dock {
+            let had_override = *narrow_dock || *narrow_peek != ClosedPeek::Rest;
             *narrow_peek = ClosedPeek::Rest;
             *narrow_dock = false;
+            return had_override;
         }
+        false
     }
     /// Back to the width it was made with (double-clicking its edge).
     pub fn reset_width(&mut self) {
@@ -672,7 +676,8 @@ mod tests {
         // Force-docking while narrow sets narrow_dock and keeps is_open(); widening clears it.
         p.force_narrow_dock();
         assert!(p.is_open() && p.is_narrow_docked() && !p.is_peeking());
-        p.clear_narrow_overrides();
+        assert!(p.clear_narrow_overrides());
+        assert!(!p.clear_narrow_overrides());
         assert!(p.is_open() && !p.is_narrow_docked() && !p.is_peeking());
         assert_eq!(p.peek_phase_for(false), Peek::None);
     }
