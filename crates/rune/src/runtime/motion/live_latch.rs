@@ -301,7 +301,9 @@ impl RuntimeCore {
     pub(crate) fn set_live_visible(&mut self, app: &mut dyn AppDriver, visible: bool) {
         let changed = visible != self.frame.live.visible();
         self.frame.live.set_visible(visible);
-        if !visible {
+        if visible {
+            self.host.covered_a11y.reset();
+        } else {
             self.motion.clear_loop_wake();
             self.edit.caret_blink.deactivate();
         }
