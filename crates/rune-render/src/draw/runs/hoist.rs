@@ -200,29 +200,26 @@ const fn hoist_group(kind: RunKind) -> Option<u8> {
 #[inline]
 pub fn hoist_instance_bounds(inst: &Instance) -> Option<[f32; 4]> {
     let kind = inst.kind()?;
+    if !inst.rect.iter().all(|v| v.is_finite())
+        || inst.rect[2] < 0.0
+        || inst.rect[3] < 0.0
+        || !inst.radii.iter().all(|v| v.is_finite())
+        || !inst.fill.iter().all(|v| v.is_finite())
+        || !inst.border.iter().all(|v| v.is_finite())
+        || !inst.params.iter().all(|v| v.is_finite())
+        || !inst.uv.iter().all(|v| v.is_finite())
+        || !inst.clip.iter().all(|v| v.is_finite())
+    {
+        return None;
+    }
     match kind {
         Kind::Rect => {
-            if !inst.rect.iter().all(|v| v.is_finite())
-                || inst.rect[2] < 0.0
-                || inst.rect[3] < 0.0
-                || !inst.clip.iter().all(|v| v.is_finite())
-                || !inst.params.iter().all(|v| v.is_finite())
-                || inst.params[2] < 0.0
-                || !inst.radii.iter().all(|v| v.is_finite())
-                || !inst.uv.iter().all(|v| v.is_finite())
-                || (inst.uv[2] == 0.0 && inst.uv[3] < 0.0)
-            {
+            if inst.params[2] < 0.0 || (inst.uv[2] == 0.0 && inst.uv[3] < 0.0) {
                 return None;
             }
         }
         Kind::Glyph => {
-            if !inst.rect.iter().all(|v| v.is_finite())
-                || inst.rect[2] < 0.0
-                || inst.rect[3] < 0.0
-                || !inst.clip.iter().all(|v| v.is_finite())
-                || !inst.params.iter().all(|v| v.is_finite())
-                || !inst.radii.iter().all(|v| v.is_finite())
-                || inst.params[0] != 0.0
+            if inst.params[0] != 0.0
                 || inst.params[3] < 0.0
                 || inst.radii[0] > shader_consts::FLAG_ON_THRESHOLD
             {
@@ -674,6 +671,57 @@ mod tests {
         nan_rect.rect[0] = 10.0;
         nan_rect.params[2] = -1.0;
         assert!(hoist_instance_bounds(&nan_rect).is_none());
+
+        // Non-finite uv (glyph), fill, and border (rect & glyph) must fail closed and act as barriers.
+        let mut bad_uv_glyph = make_glyph(10.0, 10.0, 12.0, 16.0);
+        bad_uv_glyph.uv[0] = f32::NAN;
+        assert!(hoist_instance_bounds(&bad_uv_glyph).is_none());
+        bad_uv_glyph.uv[0] = 0.0;
+        bad_uv_glyph.fill[0] = f32::INFINITY;
+        assert!(hoist_instance_bounds(&bad_uv_glyph).is_none());
+        bad_uv_glyph.fill[0] = 1.0;
+        bad_uv_glyph.border[3] = f32::NEG_INFINITY;
+        assert!(hoist_instance_bounds(&bad_uv_glyph).is_none());
+
+        let mut bad_style_rect = make_rect(10.0, 10.0, 40.0, 20.0);
+        bad_style_rect.fill[3] = f32::NAN;
+        assert!(hoist_instance_bounds(&bad_style_rect).is_none());
+        bad_style_rect.fill[3] = 1.0;
+        bad_style_rect.border[0] = f32::INFINITY;
+        assert!(hoist_instance_bounds(&bad_style_rect).is_none());
+
+        // Non-finite glyph UV in the middle of disjoint rects disables hoisting across it.
+        let mut bad_sched = DisjointHoistScheduler::new();
+        let mut bad_out = Vec::new();
+        let mut bad_mid = make_glyph(100.0, 0.0, 16.0, 16.0);
+        bad_mid.uv[1] = f32::NAN;
+        let bad_stream = [
+            make_rect(0.0, 0.0, 20.0, 20.0),
+            bad_mid,
+            make_rect(200.0, 0.0, 20.0, 20.0),
+        ];
+        let src = BoundsSource::Instances(&bad_stream);
+        let b0 = ScheduledDraw::new(
+            ScheduledDrawPayload::Wide { start: 0, end: 1, slot: RunPipeline::PinnedRectOpaque },
+            Some(HoistKey::RectOpaque),
+            src.range_bounds(0..1),
+        );
+        let b1 = ScheduledDraw::new(
+            ScheduledDrawPayload::Wide { start: 1, end: 2, slot: RunPipeline::PinnedGlyphAtlas },
+            Some(HoistKey::GlyphAtlas),
+            src.range_bounds(1..2),
+        );
+        let b2 = ScheduledDraw::new(
+            ScheduledDrawPayload::Wide { start: 2, end: 3, slot: RunPipeline::PinnedRectOpaque },
+            Some(HoistKey::RectOpaque),
+            src.range_bounds(2..3),
+        );
+        assert!(b1.hoist_key.is_none(), "non-finite UV must downgrade to barrier");
+        for d in [b0, b1, b2] {
+            bad_sched.push(d, &mut |p| bad_out.push(p));
+        }
+        bad_sched.finish(&mut |p| bad_out.push(p));
+        assert_eq!(bad_out, vec![b0.payload, b1.payload, b2.payload]);
 
         let mut shadow = make_rect(10.0, 10.0, 40.0, 20.0);
         shadow.params[1] = KIND_SHADOW;

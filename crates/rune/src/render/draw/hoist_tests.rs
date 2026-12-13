@@ -56,6 +56,24 @@ fn seeded_text() -> (crate::text::TextSystem, [f32; 2], f32) {
     (text, uv, page)
 }
 
+fn has_hoistable_rect_and_glyph_pipelines(renderer: &Renderer) -> bool {
+    use crate::render::variant::{
+        PINNED_SLOT_GLYPH, PINNED_SLOT_GLYPH_ATLAS, PINNED_SLOT_RECT, PINNED_SLOT_RECT_FAST,
+        PINNED_SLOT_RECT_OPAQUE,
+    };
+    let has_rect = renderer.pinned.as_deref().is_some_and(|p| {
+        p.get(PINNED_SLOT_RECT_FAST).and_then(Option::as_ref).is_some()
+            || p.get(PINNED_SLOT_RECT_OPAQUE).and_then(Option::as_ref).is_some()
+            || p.get(PINNED_SLOT_RECT).and_then(Option::as_ref).is_some()
+    });
+    let has_glyph = renderer.compact_glyphs.active().is_some()
+        || renderer.pinned.as_deref().is_some_and(|p| {
+            p.get(PINNED_SLOT_GLYPH_ATLAS).and_then(Option::as_ref).is_some()
+                || p.get(PINNED_SLOT_GLYPH).and_then(Option::as_ref).is_some()
+        });
+    has_rect && has_glyph
+}
+
 fn render_with_hoist(
     gpu: &Gpu,
     renderer: &mut Renderer,
@@ -134,10 +152,17 @@ fn disjoint_alternating_rect_and_glyph_runs_cut_pipeline_binds_with_zero_lsb_par
             hoisted_px, unhoisted_px,
             "use_ui_prepare={use_ui_prepare}: disjoint Rect/Glyph hoisting must produce 0-LSB bit-identical GPU output"
         );
-        assert!(
-            hoisted_binds < unhoisted_binds,
-            "use_ui_prepare={use_ui_prepare}: expected disjoint hoisting to reduce pipeline binds (unhoisted={unhoisted_binds}, hoisted={hoisted_binds})"
-        );
+        if has_hoistable_rect_and_glyph_pipelines(&renderer) {
+            assert!(
+                hoisted_binds < unhoisted_binds,
+                "use_ui_prepare={use_ui_prepare}: expected disjoint hoisting to reduce pipeline binds (unhoisted={unhoisted_binds}, hoisted={hoisted_binds})"
+            );
+        } else {
+            assert!(
+                hoisted_binds <= unhoisted_binds,
+                "use_ui_prepare={use_ui_prepare}: hoisting must never increase pipeline binds (unhoisted={unhoisted_binds}, hoisted={hoisted_binds})"
+            );
+        }
     }
 }
 
@@ -178,10 +203,17 @@ fn side_by_side_badge_chips_cut_pipeline_binds_and_keep_text_on_top_zero_lsb() {
         hoisted_px, unhoisted_px,
         "disjoint chip rows must keep every glyph painted on top of its own badge with 0-LSB parity"
     );
-    assert!(
-        hoisted_binds < unhoisted_binds,
-        "disjoint chip rows should hoist badges together (unhoisted={unhoisted_binds}, hoisted={hoisted_binds})"
-    );
+    if has_hoistable_rect_and_glyph_pipelines(&renderer) {
+        assert!(
+            hoisted_binds < unhoisted_binds,
+            "disjoint chip rows should hoist badges together (unhoisted={unhoisted_binds}, hoisted={hoisted_binds})"
+        );
+    } else {
+        assert!(
+            hoisted_binds <= unhoisted_binds,
+            "hoisting must never increase pipeline binds (unhoisted={unhoisted_binds}, hoisted={hoisted_binds})"
+        );
+    }
 }
 
 #[test]

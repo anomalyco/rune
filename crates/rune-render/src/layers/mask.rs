@@ -418,6 +418,8 @@ pub struct MaskPipelines {
     shader: Option<crate::dxbc::Shaders>,
     #[cfg(target_os = "windows")]
     shaders_precompiled: bool,
+    #[cfg(all(target_os = "windows", any(test, feature = "test-hooks")))]
+    last_built_precompiled: bool,
     entries: Vec<(wgpu::TextureFormat, BlendMode, wgpu::RenderPipeline)>,
     stride: u32,
     capacity: usize,
@@ -457,6 +459,8 @@ impl MaskPipelines {
             shader: None,
             #[cfg(target_os = "windows")]
             shaders_precompiled: false,
+            #[cfg(all(target_os = "windows", any(test, feature = "test-hooks")))]
+            last_built_precompiled: false,
             entries: Vec::new(),
             stride,
             capacity,
@@ -487,6 +491,11 @@ impl MaskPipelines {
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn has_shader_module(&self) -> bool {
         self.shader.is_some()
+    }
+
+    #[cfg(all(target_os = "windows", any(test, feature = "test-hooks")))]
+    pub fn used_precompiled_dxbc(&self) -> bool {
+        self.last_built_precompiled
     }
 
     fn ensure_shaders(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
@@ -553,6 +562,10 @@ impl MaskPipelines {
                 "compiling WGSL",
                 || make(shaders),
             ) {
+                #[cfg(any(test, feature = "test-hooks"))]
+                {
+                    self.last_built_precompiled = true;
+                }
                 super::super::pipelines::cache::note_pipeline_compiled(device);
                 self.entries.push((format, blend, pipeline));
                 return;
@@ -564,6 +577,10 @@ impl MaskPipelines {
                 &wgsl,
             ));
             self.shaders_precompiled = false;
+        }
+        #[cfg(all(target_os = "windows", any(test, feature = "test-hooks")))]
+        {
+            self.last_built_precompiled = false;
         }
         let pipeline = make(self.shader.as_ref().expect("mask shaders ensured"));
         super::super::pipelines::cache::note_pipeline_compiled(device);

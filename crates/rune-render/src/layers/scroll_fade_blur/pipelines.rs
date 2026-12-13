@@ -167,12 +167,16 @@ pub struct ScrollFadeBlurPipelines {
     pass1_shader: Option<crate::dxbc::Shaders>,
     #[cfg(target_os = "windows")]
     pass1_precompiled: bool,
+    #[cfg(all(target_os = "windows", any(test, feature = "test-hooks")))]
+    pass1_built_precompiled: bool,
     pass1_entries: Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
     pub pass2_uniform_layout: wgpu::BindGroupLayout,
     pass2_layout: wgpu::PipelineLayout,
     pass2_shader: Option<crate::dxbc::Shaders>,
     #[cfg(target_os = "windows")]
     pass2_precompiled: bool,
+    #[cfg(all(target_os = "windows", any(test, feature = "test-hooks")))]
+    pass2_built_precompiled: bool,
     pass2_entries: Vec<(wgpu::TextureFormat, BlendMode, wgpu::RenderPipeline)>,
 }
 
@@ -209,12 +213,16 @@ impl ScrollFadeBlurPipelines {
             pass1_shader: None,
             #[cfg(target_os = "windows")]
             pass1_precompiled: false,
+            #[cfg(all(target_os = "windows", any(test, feature = "test-hooks")))]
+            pass1_built_precompiled: false,
             pass1_entries: Vec::new(),
             pass2_uniform_layout,
             pass2_layout,
             pass2_shader: None,
             #[cfg(target_os = "windows")]
             pass2_precompiled: false,
+            #[cfg(all(target_os = "windows", any(test, feature = "test-hooks")))]
+            pass2_built_precompiled: false,
             pass2_entries: Vec::new(),
         }
     }
@@ -232,6 +240,11 @@ impl ScrollFadeBlurPipelines {
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn has_shader_modules(&self) -> (bool, bool) {
         (self.pass1_shader.is_some(), self.pass2_shader.is_some())
+    }
+
+    #[cfg(all(target_os = "windows", any(test, feature = "test-hooks")))]
+    pub fn used_precompiled_dxbc(&self) -> (bool, bool) {
+        (self.pass1_built_precompiled, self.pass2_built_precompiled)
     }
 
     fn ensure_pass1_shaders(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
@@ -296,6 +309,10 @@ impl ScrollFadeBlurPipelines {
                 "compiling WGSL",
                 || make(shaders),
             ) {
+                #[cfg(any(test, feature = "test-hooks"))]
+                {
+                    self.pass1_built_precompiled = true;
+                }
                 super::super::super::pipelines::cache::note_pipeline_compiled(device);
                 self.pass1_entries.push((format, pipeline));
                 return;
@@ -307,6 +324,10 @@ impl ScrollFadeBlurPipelines {
                 &wgsl,
             ));
             self.pass1_precompiled = false;
+        }
+        #[cfg(all(target_os = "windows", any(test, feature = "test-hooks")))]
+        {
+            self.pass1_built_precompiled = false;
         }
         let pipeline = make(self.pass1_shader.as_ref().expect("pass1 shaders ensured"));
         super::super::super::pipelines::cache::note_pipeline_compiled(device);
@@ -377,6 +398,10 @@ impl ScrollFadeBlurPipelines {
                 "compiling WGSL",
                 || make(shaders),
             ) {
+                #[cfg(any(test, feature = "test-hooks"))]
+                {
+                    self.pass2_built_precompiled = true;
+                }
                 super::super::super::pipelines::cache::note_pipeline_compiled(device);
                 self.pass2_entries.push((format, blend, pipeline));
                 return;
@@ -388,6 +413,10 @@ impl ScrollFadeBlurPipelines {
                 &wgsl,
             ));
             self.pass2_precompiled = false;
+        }
+        #[cfg(all(target_os = "windows", any(test, feature = "test-hooks")))]
+        {
+            self.pass2_built_precompiled = false;
         }
         let pipeline = make(self.pass2_shader.as_ref().expect("pass2 shaders ensured"));
         super::super::super::pipelines::cache::note_pipeline_compiled(device);

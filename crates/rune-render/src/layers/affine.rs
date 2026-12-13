@@ -189,6 +189,8 @@ pub struct AffinePipelines {
     shader: Option<crate::dxbc::Shaders>,
     #[cfg(target_os = "windows")]
     shaders_precompiled: bool,
+    #[cfg(all(target_os = "windows", any(test, feature = "test-hooks")))]
+    last_built_precompiled: bool,
     entries: Vec<(wgpu::TextureFormat, BlendMode, wgpu::RenderPipeline)>,
 }
 
@@ -209,8 +211,15 @@ impl AffinePipelines {
             shader: None,
             #[cfg(target_os = "windows")]
             shaders_precompiled: false,
+            #[cfg(all(target_os = "windows", any(test, feature = "test-hooks")))]
+            last_built_precompiled: false,
             entries: Vec::new(),
         }
+    }
+
+    #[cfg(all(target_os = "windows", any(test, feature = "test-hooks")))]
+    pub fn used_precompiled_dxbc(&self) -> bool {
+        self.last_built_precompiled
     }
 
     pub fn drop_shader_module(&mut self) {
@@ -290,6 +299,10 @@ impl AffinePipelines {
                 "compiling WGSL",
                 || make(shaders),
             ) {
+                #[cfg(any(test, feature = "test-hooks"))]
+                {
+                    self.last_built_precompiled = true;
+                }
                 super::super::pipelines::cache::note_pipeline_compiled(device);
                 self.entries.push((format, blend, pipeline));
                 return;
@@ -301,6 +314,10 @@ impl AffinePipelines {
                 &wgsl,
             ));
             self.shaders_precompiled = false;
+        }
+        #[cfg(all(target_os = "windows", any(test, feature = "test-hooks")))]
+        {
+            self.last_built_precompiled = false;
         }
         let pipeline = make(self.shader.as_ref().expect("affine shaders ensured"));
         super::super::pipelines::cache::note_pipeline_compiled(device);
