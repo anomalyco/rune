@@ -172,6 +172,7 @@ impl RuntimeCore {
             released_layouts: &mut released_layouts,
             panic: &mut panic,
             frozen_texts: None,
+            reflow_widths: None,
         });
         m.keyboard_inset_read = Rc::new(std::cell::Cell::new(false));
         drop(m.finish(&mut self.text, &Tx::default()));

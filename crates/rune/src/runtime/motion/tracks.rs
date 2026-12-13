@@ -35,6 +35,14 @@ pub(in crate::runtime) struct RetreatingShadow {
 }
 
 #[repr(C)]
+/// Last box width and layout mode (`live = true` while springing, `false` at rest) of a
+/// `reflow_motion` text node tracked by `wrap_presented_text`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(in crate::runtime) struct ReflowState {
+    pub(in crate::runtime) width: f32,
+    pub(in crate::runtime) live: bool,
+}
+
 pub(crate) struct MotionState {
     /// Elements flying from a matched one, with their scene target. They paint last.
     pub(in crate::runtime) flying: Vec<(NodeId, MRect)>,
@@ -82,8 +90,8 @@ pub(crate) struct MotionState {
     /// Last `El::ride_bottom` vertical shift applied per node id, frozen across exit start so
     /// an exiting child removed mid-ride keeps its offset instead of snapping back to `0.0`.
     pub(super) ride_dy: HashMap<NodeId, f32>,
-    /// Last wrapped width of text following an active frame spring.
-    pub(in crate::runtime) reflow_widths: HashMap<NodeId, f32>,
+    /// Last wrapped width and live-layout flag of text following an active frame spring.
+    pub(in crate::runtime) reflow_widths: HashMap<NodeId, ReflowState>,
     /// What this frame's commits held at their landing width (`El::hold_landing_width`).
     pub(super) landing_holds: landing_hold::LandingHolds,
     /// Intentional cuts landed on the current frame while tracing (`--trace`).

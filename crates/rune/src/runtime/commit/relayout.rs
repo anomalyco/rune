@@ -456,22 +456,65 @@ pub(in crate::runtime) fn lay_out_text_in_place(text: &mut TextSystem, n: &mut N
 impl RuntimeCore {
     /// Re-break only moving labels, without displacing siblings or filling the
     /// shared layout cache with intermediate widths. Restore the canonical break
-    /// on the final sample, including a spring interrupted by a settle.
-    pub(in crate::runtime) fn wrap_presented_text(&mut self) {
-        self.motion.reflow_widths.retain(|&id, last| {
-            let Some(&i) = self.tree.node_index.get(&id) else { return false };
-            let n = &mut self.tree.nodes[i];
-            if !n.text().is_some_and(|t| t.wrap) { return false; }
-            let moving = self.scene.store().is_animating(id, prop::FRAME);
-            let w = if moving { self.scene.get(id, prop::FRAME).map_or(n.local.w, |f| f.w) } else { n.local.w };
-            if w != *last {
-                let ins = self.tree.tables.node_inset(n);
+    /// on the final sample, including when width converged a tick before `prop::FRAME`.
+    pub(in crate::runtime) fn wrap_presented_text(&mut self) -> bool {
+        if self.motion.reflow_widths.is_empty() {
+            return false;
+        }
+        let present_len = self.commit.memo.present_len.min(self.tree.nodes.len());
+        let scale = self.env.scale;
+        let mut wrapped = false;
+        let mut inline_placed = false;
+        let Self { motion, tree, scene, text, commit, paint, .. } = self;
+        motion.reflow_widths.retain(|&id, last| {
+            let Some(&i) = tree.node_index.get(&id).filter(|&&i| i < present_len) else {
+                return false;
+            };
+            if !tree.nodes[i].text().is_some_and(|t| t.wrap) {
+                return false;
+            }
+            let moving = scene.store().is_animating(id, prop::FRAME);
+            let frame = moving.then(|| scene.get(id, prop::FRAME)).flatten();
+            let w = frame.map_or(tree.nodes[i].local.w, |f| f.w);
+            if w != last.width || (!moving && last.live) {
+                let n = &mut tree.nodes[i];
+                if !moving && n.text_spec().is_some_and(|s| s.cold.live.is_none()) {
+                    text_layout::release_non_paragraph_layout(n);
+                }
+                let ins = tree.tables.node_inset(n);
                 let width = (w - ins[0] - ins[2]).max(0.0);
-                lay_out_text_inner(&mut self.text, n, &self.tree.tables, width, self.env.scale, moving);
-                *last = w;
+                lay_out_text_inner(text, n, &tree.tables, width, scale, moving);
+                n.epoch = crate::runtime::paint_keep::next_epoch();
+                paint.record_moved([id]);
+                if tree.nodes[i].text_spec().is_some_and(text_layout::needs_inline_placement)
+                    && commit.layout.mounted_node_index(id.0) == Some(i)
+                {
+                    let saved_local = tree.nodes[i].local;
+                    if let Some(f) = frame {
+                        tree.nodes[i].local.w = f.w;
+                        tree.nodes[i].local.h = f.h;
+                    }
+                    inline::place_inline_children_live(
+                        &mut commit.layout,
+                        text,
+                        &mut tree.nodes[..present_len],
+                        &mut tree.tables,
+                        scene,
+                        i,
+                        scale,
+                    );
+                    tree.nodes[i].local = saved_local;
+                    inline_placed = true;
+                }
+                *last = tracks::ReflowState { width: w, live: moving };
+                wrapped = true;
             }
             moving
         });
+        if inline_placed {
+            self.scene.present();
+        }
+        wrapped
     }
 }
 
@@ -639,3 +682,6 @@ fn lay_out_text_inner(text: &mut TextSystem, n: &mut Node, tables: &types::NodeT
     }
     finish_text_layout(n, Some(TextLayout::Single(layout)), elided, text.text_epoch());
 }
+
+#[cfg(test)]
+mod tests;

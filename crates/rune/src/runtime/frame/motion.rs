@@ -330,10 +330,10 @@ impl RuntimeCore {
             animating = sources != 0;
             self.scene.present();
         }
+        let wrapped_text = self.wrap_presented_text();
         self.paint
             .record_moved(self.scene.paint_changed().iter().copied());
         let filled_text = self.fill_text();
-        self.wrap_presented_text();
         self.project_shape_links();
         if filled_text {
             animating = true;
@@ -361,6 +361,7 @@ impl RuntimeCore {
             && !reveals
             && !told_scroll
             && !filled_text
+            && !wrapped_text
             && shadow_landed.is_empty();
         let chrome_hold_wake = self.earliest_chrome_hold_wake_at(self.now_clock().max(self.clock));
         if let idle_paint::IdleBuildSkip::Skipped { animating } =

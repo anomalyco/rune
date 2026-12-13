@@ -130,7 +130,12 @@ impl Measurement<'_> {
                         can_skip_solve = false;
                         break;
                     }
-                    if n.input.is_some() || spec.cold.advance_in.is_some() {
+                    let mid_reflow = self
+                        .reflow_widths
+                        .filter(|m| !m.is_empty())
+                        .and_then(|m| m.get(&n.id))
+                        .is_some_and(|r| r.live || r.width != n.local.w);
+                    if n.input.is_some() || spec.cold.advance_in.is_some() || mid_reflow {
                         if spec.redacted {
                             can_skip_solve = false;
                             break;

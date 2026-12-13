@@ -523,7 +523,9 @@ impl RuntimeCore {
                     if reflow && nodes[i].text().is_some_and(|t| t.wrap)
                         && self.scene.store().is_animating(id, prop::FRAME)
                     {
-                        self.motion.reflow_widths.insert(id, scene_rect.w);
+                        let live = nodes[i].text_spec().is_some_and(|s| s.cold.live.is_some())
+                            && nodes[i].cold.get().is_some_and(|c| c.live_text_seen.is_some());
+                        self.motion.reflow_widths.insert(id, tracks::ReflowState { width: nodes[i].local.w, live });
                     }
                 }
                 let quiet = (lands && !riding) || out_of_sight || hidden_snap;

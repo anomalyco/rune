@@ -157,3 +157,48 @@ fn wide_branch_keeps_label_and_arrow_on_the_fitted_node() {
     }
     assert!(mid && find(&rt, "n:C").unwrap().rect[3] < before[3] * 0.85);
 }
+
+#[test]
+fn turned_horizontal_flowchart_keeps_parallel_arrows_on_the_fitted_node() {
+    const TURNED_LR: &str = "flowchart LR
+  A[Start here] --> B[Middle step]
+  B --> C[Target node]
+  B --> C
+";
+    fn diagram(s: &(String, bool), _: &mut Cx<(String, bool)>) -> El {
+        let mut paint = DiagramStyle::neutral(true).min_scale(0.35);
+        paint.max_width = 220.0;
+        paint.line = rune::Color::srgb(0x00ff00);
+        col().key("stack").w_full().growth(rune::GrowthSpec::default())
+            .child(col().key("reply").w_full().streaming(true)
+                .children(render_streaming(&s.0, &paint, Hover::Edges, paint.text)))
+    }
+
+    let mut rt = Runtime::new((TURNED_LR.to_owned(), true), diagram, (260.0, 520.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert!(find(&rt, "e:B>C|v").is_some(), "expected turned primary edge e:B>C|v");
+    assert!(find(&rt, "e:B>C~1|v").is_some(), "expected turned parallel edge e:B>C~1|v");
+    let before = find(&rt, "n:C").unwrap().rect;
+    rt.update(|s, tx| {
+        tx.instant();
+        s.0.push_str("  B --> D[A much wider branch of the turned diagram]
+  B --> E[Another wide branch]
+");
+    });
+    let mut mid = false;
+    for tick in 0..100 {
+        rt.frame(1.0 / 120.0);
+        let [x, y, w, h] = find(&rt, "n:C").unwrap().rect;
+        let label = find(&rt, "n:C.t0").unwrap();
+        mid |= label.scale < 0.97 && label.scale > 0.85;
+        let tips_near_top = rt.instances.iter()
+            .filter(|i| i.params[1] == rune::render::KIND_TRIANGLE && i.fill[1] > 0.9 && i.fill[0] < 0.1)
+            .filter(|i| {
+                let pts = [[i.radii[0], i.radii[1]], [i.radii[2], i.radii[3]], [i.uv[0], i.uv[1]]];
+                pts.iter().any(|[px, py]| (x - 4.0..=x + w + 4.0).contains(px) && (py - y).abs() < 5.0)
+            })
+            .count();
+        assert!(tips_near_top >= 2, "tick {tick}: expected both parallel turned arrowheads on n:C top ({tips_near_top}), node {:?}", [x, y, w, h]);
+    }
+    assert!(mid && find(&rt, "n:C").unwrap().rect[3] < before[3] * 0.85);
+}
