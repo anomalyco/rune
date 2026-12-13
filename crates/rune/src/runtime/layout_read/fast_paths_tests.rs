@@ -556,3 +556,123 @@ fn observer_reports_gate_static_frames_and_shared_hover_reuses_scratch() {
     assert_eq!(rt.core().pointer.hover_hold().shared_hovered.capacity(), cap0, "shared_hovered scratch capacity reused");
     assert!(rt.core().pointer.hover_hold().shared_hovered.is_empty(), "shared_hovered cleared after second pass");
 }
+
+#[test]
+fn retained_splice_preserves_exterior_observer_gates_and_fires_for_interior_observers() {
+    use crate::RetainedRegion;
+
+    struct ObsState {
+        clean_tick: u32,
+        inner_h: f32,
+        inner_visible: bool,
+        clean_region: RetainedRegion,
+        obs_region: RetainedRegion,
+        ext_layouts: usize,
+        ext_screen: usize,
+        ext_drawn: usize,
+        ext_vis: usize,
+        int_layouts: Vec<f32>,
+        int_drawn: Vec<f32>,
+        int_vis: Vec<bool>,
+    }
+
+    fn view(s: &ObsState, _: &mut Cx<ObsState>) -> El {
+        let clean_pane = s
+            .clean_region
+            .view("clean-pane", |s: &ObsState, _| {
+                el().key("clean-inner")
+                    .size(120.0, 24.0)
+                    .child(text(format!("t={}", s.clean_tick)).color(Color::WHITE))
+            })
+            .size(140.0, 28.0);
+        let obs_pane = s
+            .obs_region
+            .view("obs-pane", |s: &ObsState, _| {
+                let mut box_el = el()
+                    .key("int-box")
+                    .size(100.0, s.inner_h)
+                    .fill(Color::WHITE)
+                    .on_layout(|st: &mut ObsState, r| st.int_layouts.push(r[3]))
+                    .on_drawn_layout(|st: &mut ObsState, r| st.int_drawn.push(r[3]))
+                    .on_visible(|st: &mut ObsState, v, _| st.int_vis.push(v));
+                if !s.inner_visible {
+                    box_el = box_el.opacity(0.0);
+                }
+                col().key("obs-wrap").w_full().h_full().child(box_el)
+            })
+            .size(140.0, 60.0);
+        col()
+            .key("root")
+            .size(280.0, 220.0)
+            .child(
+                el().key("ext-obs")
+                    .size(140.0, 24.0)
+                    .fill(Color::WHITE)
+                    .on_layout(|st: &mut ObsState, _| st.ext_layouts += 1)
+                    .on_screen_layout(|st: &mut ObsState, _| st.ext_screen += 1)
+                    .on_drawn_layout(|st: &mut ObsState, _| st.ext_drawn += 1)
+                    .on_visible(|st: &mut ObsState, _, _| st.ext_vis += 1),
+            )
+            .child(clean_pane)
+            .child(obs_pane)
+    }
+
+    let mut rt = Runtime::new(
+        ObsState {
+            clean_tick: 0,
+            inner_h: 20.0,
+            inner_visible: true,
+            clean_region: RetainedRegion::new(),
+            obs_region: RetainedRegion::new(),
+            ext_layouts: 0,
+            ext_screen: 0,
+            ext_drawn: 0,
+            ext_vis: 0,
+            int_layouts: Vec::new(),
+            int_drawn: Vec::new(),
+            int_vis: Vec::new(),
+        },
+        view,
+        (280.0, 220.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+    let g0 = (
+        rt.core().tree.report_gates.layout_passes,
+        rt.core().tree.report_gates.screen_layout_passes,
+        rt.core().tree.report_gates.drawn_passes,
+        rt.core().tree.report_gates.visible_passes,
+    );
+
+    // 1. Splicing `clean_region` (zero observers inside) keeps all 4 observer gates warm.
+    rt.update_retained(|s, tx| {
+        s.clean_tick = 1;
+        tx.instant();
+        s.clean_region.invalidate();
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.retained_stats().splices, 1);
+    assert_eq!(rt.retained_stats().fallbacks, 0);
+    let g1 = (
+        rt.core().tree.report_gates.layout_passes,
+        rt.core().tree.report_gates.screen_layout_passes,
+        rt.core().tree.report_gates.drawn_passes,
+        rt.core().tree.report_gates.visible_passes,
+    );
+    assert_eq!(g1, g0, "observer-free Retained splice must preserve all 4 observer gates");
+
+    // 2. Splicing `obs_region` (with observers inside) invalidates gates and fires interior callbacks.
+    rt.update_retained(|s, tx| {
+        s.inner_h = 44.0;
+        s.inner_visible = false;
+        tx.instant();
+        s.obs_region.invalidate();
+    });
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.retained_stats().splices, 2);
+    assert_eq!(rt.state.int_layouts.last(), Some(&44.0));
+    assert_eq!(rt.state.int_drawn.last(), Some(&44.0));
+    assert_eq!(rt.state.int_vis.last(), Some(&false));
+}

@@ -548,3 +548,285 @@ fn baseline_ancestor_and_external_above_span_y_aspect_fit_fall_back_to_root_solv
         assert_layout_parity(&rt_iso, &rt_full, label);
     }
 }
+
+#[test]
+fn focused_input_in_fixed_retained_region_splices_with_full_parity() {
+    struct ComposerState {
+        edit: TextEdit,
+        region: RetainedRegion,
+        root_views: Arc<AtomicUsize>,
+    }
+
+    fn view(s: &ComposerState, _: &mut Cx<ComposerState>) -> El {
+        s.root_views.fetch_add(1, Ordering::Relaxed);
+        let composer = s
+            .region
+            .view("composer-region", |s: &ComposerState, _| {
+                row()
+                    .key("composer-row")
+                    .w_full()
+                    .h_full()
+                    .child(
+                        text_input(&s.edit, TextStyle::new(14.0, 400.0))
+                            .key("composer")
+                            .single_line()
+                            .size(280.0, 28.0)
+                            .on_edit(|a: &mut ComposerState| &mut a.edit),
+                    )
+            })
+            .size(300.0, 36.0);
+        let mut root = col().key("root").size(360.0, 220.0).child(composer);
+        for i in 0..40 {
+            root = root.child(el().key(format!("row-{i}")).size(300.0, 4.0).fill(Color::WHITE));
+        }
+        root
+    }
+
+    let make = || {
+        let views = Arc::new(AtomicUsize::new(0));
+        let mut rt = Runtime::new(
+            ComposerState {
+                edit: TextEdit::new("hel"),
+                region: RetainedRegion::new(),
+                root_views: Arc::clone(&views),
+            },
+            view,
+            (360.0, 220.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt.click("composer");
+        rt.frame(DT);
+        (rt, views)
+    };
+
+    let (mut rt_iso, views_iso) = make();
+    let (mut rt_full, _) = make();
+    let base_views = views_iso.load(Ordering::Relaxed);
+    assert!(rt_iso.core().focused_input().is_some());
+
+    // 1. Typing characters + caret/selection updates inside the fixed-height region splice cleanly.
+    rt_iso.update_retained(|s, tx| {
+        s.edit.insert("lo");
+        tx.instant();
+        s.region.invalidate();
+    });
+    rt_full.update(|s, tx| {
+        s.edit.insert("lo");
+        tx.instant();
+    });
+    rt_iso.frame(DT);
+    rt_full.frame(DT);
+    assert_eq!(views_iso.load(Ordering::Relaxed), base_views, "typing must skip root view()");
+    assert_eq!(rt_iso.retained_stats().splices, 1);
+    assert_eq!(rt_iso.retained_stats().fallbacks, 0);
+    assert_layout_parity(&rt_iso, &rt_full, "focused input retained insert");
+    assert_eq!(
+        rt_iso.core().focused_input().map(|i| i.edit.text.as_str()),
+        Some("hello")
+    );
+    assert_eq!(
+        rt_iso.core().focused_input().map(|i| (i.edit.anchor, i.edit.focus)),
+        rt_full.core().focused_input().map(|i| (i.edit.anchor, i.edit.focus)),
+    );
+    assert_eq!(rt_iso.core().ime_area, rt_full.core().ime_area);
+
+    // 2. Selection + undo stay bit-identical across retained splices.
+    rt_iso.update_retained(|s, tx| {
+        s.edit.anchor = 0;
+        s.edit.focus = s.edit.text.len();
+        tx.instant();
+        s.region.invalidate();
+    });
+    rt_full.update(|s, tx| {
+        s.edit.anchor = 0;
+        s.edit.focus = s.edit.text.len();
+        tx.instant();
+    });
+    rt_iso.frame(DT);
+    rt_full.frame(DT);
+    assert_eq!(views_iso.load(Ordering::Relaxed), base_views);
+    assert_eq!(rt_iso.retained_stats().splices, 2);
+    assert_eq!(
+        rt_iso.core().focused_input().map(|i| (i.edit.anchor, i.edit.focus)),
+        rt_full.core().focused_input().map(|i| (i.edit.anchor, i.edit.focus)),
+    );
+
+    rt_iso.update_retained(|s, tx| {
+        s.edit.undo();
+        tx.instant();
+        s.region.invalidate();
+    });
+    rt_full.update(|s, tx| {
+        s.edit.undo();
+        tx.instant();
+    });
+    rt_iso.frame(DT);
+    rt_full.frame(DT);
+    assert_eq!(views_iso.load(Ordering::Relaxed), base_views);
+    assert_eq!(rt_iso.retained_stats().splices, 3);
+    assert_eq!(
+        rt_iso.core().focused_input().map(|i| i.edit.text.as_str()),
+        rt_full.core().focused_input().map(|i| i.edit.text.as_str()),
+    );
+    assert_layout_parity(&rt_iso, &rt_full, "focused input retained undo");
+}
+
+#[test]
+fn focused_input_retained_region_falls_back_on_wrap_growth_secure_and_focus_change() {
+    // 1. Auto-height multiline input: same-line edit splices, 2nd-line wrap falls back via LayoutBoundsChanged.
+    struct WrapState {
+        edit: TextEdit,
+        swap_model: bool,
+        other_edit: TextEdit,
+        hide_input: bool,
+        region: RetainedRegion,
+        root_views: Arc<AtomicUsize>,
+    }
+
+    fn wrap_view(s: &WrapState, _: &mut Cx<WrapState>) -> El {
+        s.root_views.fetch_add(1, Ordering::Relaxed);
+        let box_el = s
+            .region
+            .view("auto-composer", |s: &WrapState, _| {
+                if s.hide_input {
+                    el().key("empty").size(200.0, 20.0)
+                } else if s.swap_model {
+                    text_input(&s.other_edit, TextStyle::new(14.0, 400.0))
+                        .key("composer-b")
+                        .w(200.0)
+                        .on_edit(|a: &mut WrapState| &mut a.other_edit)
+                } else {
+                    text_input(&s.edit, TextStyle::new(14.0, 400.0))
+                        .key("composer")
+                        .w(200.0)
+                        .on_edit(|a: &mut WrapState| &mut a.edit)
+                }
+            })
+            .w(220.0);
+        col()
+            .key("root")
+            .size(300.0, 200.0)
+            .child(box_el)
+            .child(el().key("below").size(220.0, 24.0).fill(Color::WHITE))
+    }
+
+    let views = Arc::new(AtomicUsize::new(0));
+    let mut rt = Runtime::new(
+        WrapState {
+            edit: TextEdit::new("a"),
+            swap_model: false,
+            other_edit: TextEdit::new("b"),
+            hide_input: false,
+            region: RetainedRegion::new(),
+            root_views: Arc::clone(&views),
+        },
+        wrap_view,
+        (300.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.click("composer");
+    rt.frame(DT);
+    let base_views = views.load(Ordering::Relaxed);
+
+    // Same-line insert keeps container height fixed -> CommitKind::Retained succeeds.
+    rt.update_retained(|s, tx| {
+        s.edit.insert("b");
+        tx.instant();
+        s.region.invalidate();
+    });
+    rt.frame(DT);
+    assert_eq!(views.load(Ordering::Relaxed), base_views);
+    assert_eq!(rt.retained_stats().splices, 1);
+
+    // Newline grows auto-height container -> LayoutBoundsChanged fallback rebuilds cleanly.
+    rt.update_retained(|s, tx| {
+        s.edit.insert("\nline 2");
+        tx.instant();
+        s.region.invalidate();
+    });
+    rt.frame(DT);
+    assert_eq!(views.load(Ordering::Relaxed), base_views + 1);
+    assert_eq!(
+        rt.retained_stats().last_fallback,
+        Some(RetainedFallbackReason::LayoutBoundsChanged),
+    );
+
+    // Moving focus to a different key ("composer" -> "composer-b") fails closed via FocusOrIme.
+    let v_before_swap = views.load(Ordering::Relaxed);
+    rt.update_retained(|s, tx| {
+        s.other_edit.focused = true;
+        s.swap_model = true;
+        tx.instant();
+        s.region.invalidate();
+    });
+    rt.frame(DT);
+    assert_eq!(views.load(Ordering::Relaxed), v_before_swap + 1);
+    assert_eq!(
+        rt.retained_stats().last_fallback,
+        Some(RetainedFallbackReason::FocusOrIme),
+    );
+
+    // Removing the focused TextInput from the region fails closed via FocusOrIme.
+    let v_before_hide = views.load(Ordering::Relaxed);
+    rt.update_retained(|s, tx| {
+        s.hide_input = true;
+        tx.instant();
+        s.region.invalidate();
+    });
+    rt.frame(DT);
+    assert_eq!(views.load(Ordering::Relaxed), v_before_hide + 1);
+    assert_eq!(
+        rt.retained_stats().last_fallback,
+        Some(RetainedFallbackReason::FocusOrIme),
+    );
+
+    // 2. Secure input (`is_secure()`) always fails closed via FocusOrIme.
+    struct SecState {
+        secret: TextEdit,
+        region: RetainedRegion,
+        root_views: Arc<AtomicUsize>,
+    }
+    fn sec_view(s: &SecState, _: &mut Cx<SecState>) -> El {
+        s.root_views.fetch_add(1, Ordering::Relaxed);
+        col().size(280.0, 120.0).child(
+            s.region
+                .view("sec-region", |s: &SecState, _| {
+                    text_input(&s.secret, TextStyle::new(14.0, 400.0))
+                        .key("pw")
+                        .single_line()
+                        .size(220.0, 28.0)
+                        .on_edit(|a: &mut SecState| &mut a.secret)
+                })
+                .size(240.0, 36.0),
+        )
+    }
+    let sec_views = Arc::new(AtomicUsize::new(0));
+    let mut rt_sec = Runtime::new(
+        SecState {
+            secret: TextEdit::new("pw").secure(),
+            region: RetainedRegion::new(),
+            root_views: Arc::clone(&sec_views),
+        },
+        sec_view,
+        (280.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    rt_sec.frame(0.0);
+    rt_sec.click("pw");
+    rt_sec.frame(DT);
+    let sec_base = sec_views.load(Ordering::Relaxed);
+    rt_sec.update_retained(|s, tx| {
+        s.secret.insert("x");
+        tx.instant();
+        s.region.invalidate();
+    });
+    rt_sec.frame(DT);
+    assert_eq!(sec_views.load(Ordering::Relaxed), sec_base + 1);
+    assert_eq!(rt_sec.retained_stats().splices, 0);
+    assert_eq!(
+        rt_sec.retained_stats().last_fallback,
+        Some(RetainedFallbackReason::UnsupportedSubtree),
+    );
+}
