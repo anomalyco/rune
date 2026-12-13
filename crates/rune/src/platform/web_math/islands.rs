@@ -270,18 +270,12 @@ impl<S: 'static> SharedIslandRuntime<S> {
         }
     }
 
-    /// Builds a sibling island runtime and its [`crate::frame::stage::HostObservability`] from a
-    /// shared state handle, defaults, and `island`, scoping startup text initialization under
-    /// `island`'s stage hooks (`seq == None`, `window == Some(island.canvas_id)`).
+    /// Builds a sibling island runtime and its [`crate::frame::stage::HostObservability`], scoping
+    /// startup text setup under `island`'s stage hooks (`seq == None`, `window == Some(canvas_id)`).
     #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
     pub(crate) fn start_sibling(
-        state: Rc<SharedStateCell<S>>,
-        defaults: SharedIslandDefaults,
-        island: &mut WebIsland<S>,
-        viewport: (f32, f32),
-        env: Env,
-        live_wake: Waker,
-        redraw_key: Option<RedrawKey<S>>,
+        state: Rc<SharedStateCell<S>>, defaults: SharedIslandDefaults, island: &mut WebIsland<S>,
+        viewport: (f32, f32), env: Env, live_wake: Waker, redraw_key: Option<RedrawKey<S>>,
     ) -> (Self, crate::frame::stage::HostObservability) {
         let observability = crate::frame::stage::new_host_observability(
             island.take_window_observability(),
