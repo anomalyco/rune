@@ -3634,6 +3634,91 @@ test('iOS flick-down realigns stuck visualViewport pan with focus retained, defe
         assert.equal(scrollCalls, 1, 'hidden-field blur realigns displaced visualViewport');
         assert.equal(vv.offsetTop, 0);
 
+        // 3b. Repeated visualViewport scroll/resize events while a retry is pending or after exhaustion
+        // execute strictly 1 immediate + 3 retry scrollTo(0, 0) calls per displacement episode, and do not
+        // restart until a new alignment/keyboard-open/pinch-zoom/interaction episode resets exhaustion.
+        scrollCalls = 0;
+        now = 0;
+        unlockedAt = Infinity;
+        vv.scale = 1;
+        vv.height = 699;
+        vv.offsetTop = 294;
+        vv.dispatchEvent({ type: 'resize' });
+        assert.equal(scrollCalls, 1, 'episode starts with 1 immediate scrollTo(0, 0)');
+        assert.equal(rafs.size, 1);
+        // Repeated events while rAF is pending must NOT call scrollTo again.
+        for (let i = 0; i < 4; i++) {
+            vv.dispatchEvent({ type: 'scroll' });
+            vv.dispatchEvent({ type: 'resize' });
+        }
+        assert.equal(scrollCalls, 1, 'pending rAF suppresses duplicate scrollTo calls on viewport bursts');
+        assert.equal(rafs.size, 1);
+        assert.equal(timers.size, 0);
+
+        // Shot 1 (rAF): call #2 -> schedules 120 ms timer; bursts while timer pending do not call scrollTo.
+        assert.equal(flushNextRaf(), true);
+        assert.equal(scrollCalls, 2);
+        assert.equal(timers.size, 1);
+        vv.dispatchEvent({ type: 'scroll' });
+        vv.dispatchEvent({ type: 'resize' });
+        assert.equal(scrollCalls, 2, 'pending 120 ms timer suppresses duplicate scrollTo calls');
+
+        // Shot 2 (120 ms): call #3 -> schedules 350 ms timer; bursts while timer pending do not call scrollTo.
+        assert.equal(flushNextTimer(), 120);
+        assert.equal(scrollCalls, 3);
+        assert.equal(timers.size, 1);
+        vv.dispatchEvent({ type: 'scroll' });
+        bridge.syncVisualViewport(h, 294, 699, 699, true, true);
+        assert.equal(scrollCalls, 3, 'pending 350 ms timer suppresses duplicate scrollTo calls');
+
+        // Shot 3 (350 ms): call #4 -> latches exhaustion with 0 further timers.
+        assert.equal(flushNextTimer(), 350);
+        assert.equal(scrollCalls, 4, 'bounded episode runs strictly 1 immediate + 3 retries');
+        assert.equal(rafs.size, 0);
+        assert.equal(timers.size, 0);
+
+        // Further repeated viewport events after exhaustion must NOT restart another sequence.
+        for (let i = 0; i < 5; i++) {
+            vv.dispatchEvent({ type: 'scroll' });
+            vv.dispatchEvent({ type: 'resize' });
+            bridge.syncVisualViewport(h, 294, 699, 699, true, true);
+        }
+        assert.equal(scrollCalls, 4, 'exhausted episode must not restart on repeated viewport events');
+        assert.equal(rafs.size, 0);
+        assert.equal(timers.size, 0);
+
+        // Opening the keyboard clears exhaustion so a subsequent close starts a fresh episode.
+        vv.height = 362;
+        vv.dispatchEvent({ type: 'resize' });
+        unlockedAt = 0;
+        vv.height = 699;
+        vv.dispatchEvent({ type: 'resize' });
+        assert.equal(scrollCalls, 5, 'keyboard open/close starts a fresh realignment episode');
+        assert.equal(vv.offsetTop, 0);
+        assert.equal(rafs.size, 0);
+        assert.equal(timers.size, 0);
+
+        // 3c. Non-touch (mouse & pen) presses outside bridge-owned targets defer realignment until pointerup.
+        for (const [pointerType, pointerId] of [['mouse', 11], ['pen', 12]]) {
+            scrollCalls = 0;
+            unlockedAt = 0;
+            vv.scale = 1;
+            vv.height = 699;
+            vv.offsetTop = 210;
+            win.dispatchEvent({ type: 'pointerdown', target: body, pointerId, pointerType, button: 0 });
+            vv.dispatchEvent({ type: 'resize' });
+            vv.dispatchEvent({ type: 'scroll' });
+            bridge.syncVisualViewport(h, 210, 699, 699, true, true);
+            assert.equal(scrollCalls, 0, `active ${pointerType} press outside canvas must defer scrollTo(0, 0)`);
+            assert.equal(rafs.size, 0);
+            assert.equal(timers.size, 0);
+            win.dispatchEvent({ type: 'pointerup', target: body, pointerId, pointerType, button: 0 });
+            assert.equal(scrollCalls, 1, `${pointerType} pointerup outside canvas triggers deferred realignment`);
+            assert.equal(vv.offsetTop, 0);
+            assert.equal(rafs.size, 0);
+            assert.equal(timers.size, 0);
+        }
+
         // 4. Pinch-zoom (scale = 2) never calls scrollTo(0, 0) and cancels any pending settle timer.
         scrollCalls = 0;
         unlockedAt = Infinity;
