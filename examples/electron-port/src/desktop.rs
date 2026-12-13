@@ -227,6 +227,7 @@ pub(crate) fn save_file_dialog(s: &Workspace, tx: &mut Tx) {
                 let instance_id = doc.instance_id;
                 let job = crate::persistence::DocWriteJob {
                     instance_id,
+                    submit_seq: s.save_gate.next_seq(),
                     title: doc.title.clone(),
                     revision: doc.revision,
                     path: path.clone(),

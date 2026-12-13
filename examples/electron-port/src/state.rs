@@ -371,6 +371,7 @@ impl Workspace {
             return;
         }
         let removed = self.docs.remove(idx);
+        self.save_gate.invalidate_instance(removed.instance_id);
         self.main_doc = self.main_doc.min(self.docs.len() - 1);
         self.secondary_doc = self.secondary_doc.min(self.docs.len() - 1);
         self.status = format!("Deleted \"{}\"", removed.title);

@@ -358,6 +358,7 @@ fn older_save_revision_never_overwrites_newer_disk_commit() {
     );
     let rev1 = crate::persistence::DocWriteJob {
         instance_id: ws.docs[0].instance_id,
+        submit_seq: ws.save_gate.next_seq(),
         title: "Migration checklist".to_owned(),
         revision: 1,
         path: doc_path.clone(),
@@ -366,6 +367,7 @@ fn older_save_revision_never_overwrites_newer_disk_commit() {
         explicit_path: Some(doc_path.clone()),
     };
     let rev2 = crate::persistence::DocWriteJob {
+        submit_seq: ws.save_gate.next_seq(),
         revision: 2,
         contents: "Newer revision 2 bytes".to_owned(),
         ..rev1.clone()
@@ -530,6 +532,7 @@ fn concurrent_first_saves_of_untitled_doc_reuse_single_draft_file() {
     );
     let first = crate::persistence::DocWriteJob {
         instance_id: 99,
+        submit_seq: ws.save_gate.next_seq(),
         title: "Draft 99".to_owned(),
         revision: 1,
         path: drafts.join("draft-99.md"),
@@ -538,6 +541,7 @@ fn concurrent_first_saves_of_untitled_doc_reuse_single_draft_file() {
         explicit_path: None,
     };
     let second = crate::persistence::DocWriteJob {
+        submit_seq: ws.save_gate.next_seq(),
         revision: 2,
         contents: "Second draft snapshot".to_owned(),
         ..first.clone()
@@ -561,6 +565,112 @@ fn concurrent_first_saves_of_untitled_doc_reuse_single_draft_file() {
         .filter(|e| e.path().extension().and_then(|x| x.to_str()) == Some("md"))
         .count();
     assert_eq!(md_count, 1, "must not create duplicate draft files");
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn deleted_doc_stale_save_never_overwrites_reopened_file() {
+    let dir = std::env::temp_dir().join(format!(
+        "rune-electron-port-deleted-stale-{}",
+        std::process::id()
+    ));
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::create_dir_all(&dir).unwrap();
+    let file_path = dir.join("shared.md");
+    std::fs::write(&file_path, "initial").unwrap();
+
+    let ws = Workspace::with_drafts_dir(
+        std::sync::Arc::new(std::sync::Mutex::new(rune::prefs::Prefs::memory())),
+        None,
+        None,
+        dir.join("drafts"),
+    );
+    let mut rt = Runtime::new(ws, view, (760.0, 500.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    // Open shared.md as doc A, snapshot an in-flight save job, then delete doc A before it runs.
+    let mut doc_a_jobs = Vec::new();
+    rt.update(|s: &mut Workspace, tx: &mut Tx| {
+        s.open_from_paths(WindowSlot::Main, vec![file_path.clone()], tx);
+        let idx = s.active_index(WindowSlot::Main);
+        s.docs[idx]
+            .body
+            .replace_text("stale doc A bytes".to_owned());
+        s.docs[idx].dirty = true;
+        s.docs[idx].revision = 3;
+        doc_a_jobs = s.dirty_write_jobs(&[idx]);
+        s.delete_doc(idx, WindowSlot::Main, tx);
+    });
+    assert_eq!(doc_a_jobs.len(), 1);
+
+    // Reopen the same path as doc B and commit doc B's save to disk.
+    rt.update(|s: &mut Workspace, tx: &mut Tx| {
+        s.open_from_paths(WindowSlot::Main, vec![file_path.clone()], tx);
+        let idx = s.active_index(WindowSlot::Main);
+        s.docs[idx]
+            .body
+            .replace_text("fresh doc B bytes".to_owned());
+        s.docs[idx].dirty = true;
+        s.docs[idx].revision = 1;
+        assert!(s.save_active(WindowSlot::Main, tx));
+    });
+    assert_eq!(
+        std::fs::read_to_string(&file_path).unwrap(),
+        "fresh doc B bytes"
+    );
+
+    // Late-arriving queued save from deleted doc A must be skipped without touching disk.
+    let stale_res =
+        crate::persistence::persist_doc_writes(&rt.state.save_gate, doc_a_jobs).unwrap();
+    assert!(
+        stale_res.is_empty(),
+        "deleted doc's stale save must be skipped"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&file_path).unwrap(),
+        "fresh doc B bytes"
+    );
+
+    // Even for two live instances targeting the same path, an older submit_seq cannot overwrite
+    // a newer submit_seq commit at that path.
+    let old_seq = rt.state.save_gate.next_seq();
+    let new_seq = rt.state.save_gate.next_seq();
+    let newer_job = crate::persistence::DocWriteJob {
+        instance_id: 201,
+        submit_seq: new_seq,
+        title: "Doc 201".to_owned(),
+        revision: 1,
+        path: file_path.clone(),
+        contents: "newer submit_seq bytes".to_owned(),
+        create_parent: false,
+        explicit_path: Some(file_path.clone()),
+    };
+    let older_job = crate::persistence::DocWriteJob {
+        instance_id: 200,
+        submit_seq: old_seq,
+        title: "Doc 200".to_owned(),
+        revision: 1,
+        path: file_path.clone(),
+        contents: "older submit_seq bytes".to_owned(),
+        create_parent: false,
+        explicit_path: Some(file_path.clone()),
+    };
+    assert_eq!(
+        crate::persistence::persist_doc_writes(&rt.state.save_gate, vec![newer_job])
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(
+        crate::persistence::persist_doc_writes(&rt.state.save_gate, vec![older_job])
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        std::fs::read_to_string(&file_path).unwrap(),
+        "newer submit_seq bytes"
+    );
 
     std::fs::remove_dir_all(&dir).ok();
 }

@@ -3,10 +3,11 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::OpenOptions;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use rune::Tx;
@@ -17,6 +18,7 @@ use crate::state::{Document, UnsavedPrompt, WindowSlot, Workspace, title_from_sl
 #[derive(Clone, Debug)]
 pub(crate) struct DocWriteJob {
     pub(crate) instance_id: u64,
+    pub(crate) submit_seq: u64,
     pub(crate) title: String,
     pub(crate) revision: u64,
     pub(crate) path: PathBuf,
@@ -49,18 +51,46 @@ pub(crate) struct PendingSave {
     pub(crate) target_instance_ids: Vec<u64>,
 }
 
-/// Serializes all disk writes across background save tasks, tracking the highest committed
-/// revision and allocated untitled-draft path per monotonic `instance_id`.
+/// Serializes all disk writes across background save tasks, tracking deleted instances, the
+/// highest committed revision per `instance_id`, the highest committed submission sequence per
+/// destination path, and the single allocated untitled-draft path per `instance_id`.
 #[derive(Default)]
 pub(crate) struct SaveCommitGate {
+    next_submit_seq: AtomicU64,
     state: Mutex<SaveCommitState>,
+}
+
+impl SaveCommitGate {
+    /// Allocates a strictly monotonic submission sequence number on the UI thread.
+    pub(crate) fn next_seq(&self) -> u64 {
+        self.next_submit_seq
+            .fetch_add(1, Ordering::AcqRel)
+            .saturating_add(1)
+    }
+
+    /// Marks a deleted document instance invalid so any queued background save for it is skipped.
+    pub(crate) fn invalidate_instance(&self, instance_id: u64) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.deleted_instances.insert(instance_id);
+    }
 }
 
 #[derive(Default)]
 struct SaveCommitState {
+    deleted_instances: HashSet<u64>,
     committed_rev: HashMap<u64, u64>,
+    committed_seq_by_path: HashMap<PathBuf, u64>,
     allocated_paths: HashMap<u64, PathBuf>,
     tmp_seq: u64,
+}
+
+fn normalize_path_key(path: &Path) -> PathBuf {
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
+        && let Ok(canon_parent) = std::fs::canonicalize(parent)
+    {
+        return canon_parent.join(name);
+    }
+    path.to_path_buf()
 }
 
 /// Platform-standard persistent directory for saved untitled drafts across relaunches.
@@ -233,12 +263,21 @@ pub(crate) fn persist_doc_writes(
     let mut guard = gate.state.lock().unwrap_or_else(|e| e.into_inner());
     let mut saved = Vec::with_capacity(jobs.len());
     for job in jobs {
+        if guard.deleted_instances.contains(&job.instance_id) {
+            continue;
+        }
         if let Some(&latest) = guard.committed_rev.get(&job.instance_id)
             && job.revision < latest
         {
             continue;
         }
         let final_path = if let Some(explicit) = job.explicit_path {
+            let path_key = normalize_path_key(&explicit);
+            if let Some(&latest_seq) = guard.committed_seq_by_path.get(&path_key)
+                && job.submit_seq < latest_seq
+            {
+                continue;
+            }
             if job.create_parent
                 && let Some(parent) = explicit.parent()
             {
@@ -246,10 +285,18 @@ pub(crate) fn persist_doc_writes(
             }
             write_atomic_replace(&explicit, &job.contents, &mut guard.tmp_seq)
                 .map_err(|e| (job.title.clone(), e.to_string()))?;
+            guard.committed_seq_by_path.insert(path_key, job.submit_seq);
             explicit
         } else if let Some(existing) = guard.allocated_paths.get(&job.instance_id).cloned() {
+            let path_key = normalize_path_key(&existing);
+            if let Some(&latest_seq) = guard.committed_seq_by_path.get(&path_key)
+                && job.submit_seq < latest_seq
+            {
+                continue;
+            }
             write_atomic_replace(&existing, &job.contents, &mut guard.tmp_seq)
                 .map_err(|e| (job.title.clone(), e.to_string()))?;
+            guard.committed_seq_by_path.insert(path_key, job.submit_seq);
             existing
         } else {
             if job.create_parent
@@ -259,9 +306,11 @@ pub(crate) fn persist_doc_writes(
             }
             let allocated = allocate_new_draft_file(&job.path, &job.contents)
                 .map_err(|e| (job.title.clone(), e.to_string()))?;
+            let path_key = normalize_path_key(&allocated);
             guard
                 .allocated_paths
                 .insert(job.instance_id, allocated.clone());
+            guard.committed_seq_by_path.insert(path_key, job.submit_seq);
             allocated
         };
         guard.committed_rev.insert(job.instance_id, job.revision);
@@ -289,6 +338,7 @@ impl Workspace {
                 };
                 Some(DocWriteJob {
                     instance_id: doc.instance_id,
+                    submit_seq: self.save_gate.next_seq(),
                     title: doc.title.clone(),
                     revision: doc.revision,
                     path,
