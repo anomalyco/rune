@@ -1,0 +1,1 @@
+- Fixed `Runtime::text_offset_at` and `Tx::text_offset_at` returning shifted or mid-UTF-8 model byte offsets during active IME preedit composition by mapping hit-tested display offsets through the field's preedit-aware `DisplayMap` and clamping non-secure results to valid UTF-8 character boundaries (#6939).
