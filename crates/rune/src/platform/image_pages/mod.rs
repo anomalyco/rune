@@ -724,6 +724,14 @@ fn decode(bytes: &[u8], image: &Image) -> Option<Runs> {
     Some(cap_runs(join(runs, 0), max_pages))
 }
 
+/// Byte-based ASCII case-insensitive suffix check requiring a non-empty stem before `suffix`.
+/// Operates on raw UTF-8 bytes so multi-byte non-ASCII paths can never slice mid-codepoint.
+#[cfg(any(target_os = "macos", test))]
+fn has_ascii_extension(text: &str, suffix: &str) -> bool {
+    let (bytes, suf) = (text.as_bytes(), suffix.as_bytes());
+    bytes.len() > suf.len() && bytes[bytes.len() - suf.len()..].eq_ignore_ascii_case(suf)
+}
+
 /// Finds the enclosing `<App>.app/Contents` directory for an executable inside a macOS bundle.
 #[cfg(any(target_os = "macos", test))]
 fn enclosing_app_contents(exe: &Path) -> Option<PathBuf> {
@@ -736,7 +744,7 @@ fn enclosing_app_contents(exe: &Path) -> Option<PathBuf> {
                 .parent()
                 .and_then(Path::file_name)
                 .and_then(std::ffi::OsStr::to_str)
-                .is_some_and(|n| n.len() > 4 && n[n.len() - 4..].eq_ignore_ascii_case(".app"))
+                .is_some_and(|n| has_ascii_extension(n, ".app"))
         {
             return Some(dir.to_path_buf());
         }
@@ -748,9 +756,7 @@ fn enclosing_app_contents(exe: &Path) -> Option<PathBuf> {
 /// directory or its enclosing `.app/Contents/`).
 #[cfg(any(target_os = "macos", test))]
 fn is_bundle_local_dylib(image_path: &str, roots: &[PathBuf]) -> bool {
-    let suffix_ok =
-        image_path.len() > 6 && image_path[image_path.len() - 6..].eq_ignore_ascii_case(".dylib");
-    if !suffix_ok {
+    if !has_ascii_extension(image_path, ".dylib") {
         return false;
     }
     let path = Path::new(image_path);

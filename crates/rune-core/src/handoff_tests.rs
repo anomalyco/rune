@@ -5,25 +5,13 @@ fn os_vec(items: &[&str]) -> Vec<OsString> {
 }
 
 #[test]
-fn parse_handoff_fd_rejects_stdio_negative_and_malformed() {
-    for bad in [
-        None,
-        Some(""),
-        Some("-1"),
-        Some("0"),
-        Some("1"),
-        Some("2"),
-        Some("abc"),
-        Some("3x"),
-    ] {
-        assert_eq!(parse_handoff_fd(bad.map(OsStr::new)), None, "bad={bad:?}");
+fn parse_handoff_fd_and_env_key_handle_edge_cases() {
+    assert_eq!(parse_handoff_fd(None), None);
+    for bad in ["", "-1", "0", "1", "2", "abc", "3x"] {
+        assert_eq!(parse_handoff_fd(Some(OsStr::new(bad))), None, "bad={bad:?}");
     }
     assert_eq!(parse_handoff_fd(Some(OsStr::new("3"))), Some(3));
     assert_eq!(parse_handoff_fd(Some(OsStr::new("42"))), Some(42));
-}
-
-#[test]
-fn env_key_handles_optional_trailing_underscore() {
     assert_eq!(env_key("RUNE_UPDATE", "READY_FD"), "RUNE_UPDATE_READY_FD");
     assert_eq!(
         env_key("OPENCODE_UPDATE", "WAIT_FD"),
@@ -552,43 +540,55 @@ mod unix_subprocess_tests {
             return;
         }
 
-        for (tag, token) in [("eof", None), ("badbyte", Some(b'X'))] {
+        const TEST: &str = "handoff::tests::unix_subprocess_tests::linux_wait_gate_eof_and_invalid_byte_exit_without_atexit";
+        for (tag, valid_ready, token) in [
+            ("wait-no-ready", false, None),
+            ("eof", true, None),
+            ("badbyte", true, Some(b'X')),
+        ] {
             let sentinel = scratch_path(tag);
             let (r_ready, w_ready) = make_pipe();
             let (r_wait, w_wait) = make_pipe();
+            let (ready_val, inherit): (String, Vec<i32>) = if valid_ready {
+                (w_ready.to_string(), vec![w_ready, r_wait])
+            } else {
+                ("2".to_owned(), vec![r_wait])
+            };
             let mut child = spawn_child(
-                "handoff::tests::unix_subprocess_tests::linux_wait_gate_eof_and_invalid_byte_exit_without_atexit",
+                TEST,
                 "linux_abort",
                 &[
                     ("TEST_SENTINEL", sentinel.to_string_lossy().into_owned()),
-                    ("RUNE_UPDATE_READY_FD", w_ready.to_string()),
+                    ("RUNE_UPDATE_READY_FD", ready_val),
                     ("RUNE_UPDATE_WAIT_FD", r_wait.to_string()),
                 ],
-                &[w_ready, r_wait],
+                &inherit,
                 false,
             );
             close_raw(w_ready);
             close_raw(r_wait);
-
             let mut ready_reader = file_from_raw(r_ready);
             let mut wait_writer = file_from_raw(w_wait);
-
-            let mut b = [0u8; 1];
-            ready_reader.read_exact(&mut b).unwrap();
-            assert_eq!(b[0], b'M');
-            if let Some(byte) = token {
-                wait_writer.write_all(&[byte]).unwrap();
+            if valid_ready {
+                let mut b = [0u8; 1];
+                ready_reader.read_exact(&mut b).unwrap();
+                assert_eq!(b[0], b'M');
+                if let Some(byte) = token {
+                    wait_writer.write_all(&[byte]).unwrap();
+                }
             }
             drop(wait_writer);
-
             let mut rest = Vec::new();
             ready_reader.read_to_end(&mut rest).unwrap();
             assert!(rest.is_empty(), "{tag}: aborted child must not write 'R'");
-            let status = child.wait().unwrap();
-            assert_eq!(status.code(), Some(0), "{tag}: aborted child must _exit(0)");
+            assert_eq!(
+                child.wait().unwrap().code(),
+                Some(0),
+                "{tag}: must _exit(0)"
+            );
             assert!(
                 !sentinel.exists(),
-                "{tag}: _exit(0) must skip atexit handlers and never continue past enter_main"
+                "{tag}: _exit(0) must skip atexit and never continue"
             );
         }
     }

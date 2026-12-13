@@ -13,6 +13,10 @@ use std::time::Duration;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 const STAGE_WARM_WATCHDOG: Duration = Duration::from_secs(3);
 
+/// Soft deadline inside Linux stage-warm for headless GPU pipeline warming before exiting.
+#[cfg(target_os = "linux")]
+const LINUX_GPU_WARM_BUDGET: Duration = Duration::from_millis(2500);
+
 #[cfg(any(target_os = "macos", test))]
 pub(super) fn should_stage_warm_macos(arg1: Option<&str>) -> bool {
     arg1 == Some("--stage-warm")
@@ -31,23 +35,31 @@ pub(super) fn should_stage_warm_linux(
             || opencode_stage_warm.is_some_and(|v| v == "1"))
 }
 
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn should_warm_linux_gpu(has_render_node: bool, cpu_first: Option<&OsStr>) -> bool {
+    has_render_node && cpu_first != Some(OsStr::new("only"))
+}
+
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[allow(unsafe_code)]
 fn exit_immediate(code: libc::c_int) -> ! {
-    // SAFETY: terminates immediately without running `atexit` handlers when the watchdog fires.
+    // SAFETY: terminates immediately without running `atexit` handlers when the watchdog fires or
+    // after headless Vulkan/Mesa warm-up.
     unsafe { libc::_exit(code) }
 }
 
-/// Arms a detached daemon thread that calls `libc::_exit(0)` after `timeout`.
+/// Arms a detached daemon thread that calls `libc::_exit(0)` after `timeout`. Returns `false` if
+/// thread creation fails so callers can fail closed rather than running unbounded warming.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-pub(super) fn spawn_exit_watchdog(timeout: Duration) {
+#[must_use]
+pub(super) fn spawn_exit_watchdog(timeout: Duration) -> bool {
     std::thread::Builder::new()
         .name("stage-warm-watchdog".into())
         .spawn(move || {
             std::thread::sleep(timeout);
             exit_immediate(0);
         })
-        .ok();
+        .is_ok()
 }
 
 /// macOS: intercepts `--stage-warm` before `NSApplication` / WindowServer initialization.
@@ -67,7 +79,9 @@ pub(super) fn run_macos_with_arg(arg1: Option<&str>, banner: Option<&str>) {
         writeln!(out, "{banner}").ok();
         out.flush().ok();
     }
-    spawn_exit_watchdog(STAGE_WARM_WATCHDOG);
+    if !spawn_exit_watchdog(STAGE_WARM_WATCHDOG) {
+        std::process::exit(0);
+    }
     if objc2_metal::MTLCreateSystemDefaultDevice().is_none() {
         std::process::exit(0);
     }
@@ -82,8 +96,10 @@ pub(super) fn run_macos_with_arg(arg1: Option<&str>, banner: Option<&str>) {
 }
 
 /// Linux: intercepts `--version` when `RUNE_STAGE_WARM=1` or `OPENCODE_STAGE_WARM=1` and a
-/// banner was supplied, prints the banner, silences fd 1, prewarms system fonts + GPU cache
-/// under a 3 s `_exit(0)` watchdog, and exits `0`.
+/// banner was supplied, prints and flushes the banner, scrubs stage-warm env vars and ignores
+/// `SIGPIPE`, redirects fd `1` to `/dev/null` via checked `dup3(..., O_CLOEXEC)`, arms a
+/// fail-closed 3 s `_exit(0)` watchdog, warms system fonts and headless GPU caches when a DRM
+/// render node is available, and exits `0`.
 #[cfg(target_os = "linux")]
 pub(super) fn run_linux_if_asked(banner: Option<&str>) {
     let arg1 = std::env::args().nth(1);
@@ -103,26 +119,83 @@ pub(super) fn run_linux_with_arg(arg1: Option<&str>, banner: Option<&str>) {
         writeln!(out, "{banner}").ok();
         out.flush().ok();
     }
-    redirect_stdout_to_devnull();
-    spawn_exit_watchdog(STAGE_WARM_WATCHDOG);
+    prepare_linux_stage_warm_env();
+    if !redirect_fd_to_devnull(1) || !spawn_exit_watchdog(STAGE_WARM_WATCHDOG) {
+        std::process::exit(0);
+    }
+
+    let deadline = crate::time::now() + LINUX_GPU_WARM_BUDGET;
+    crate::warm_gpu_cache().ok();
+
+    let cpu_first = rune_core::env::var_os("RUNE_CPU_FIRST");
+    let gpu_rx = if should_warm_linux_gpu(has_drm_render_node(), cpu_first.as_deref()) {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<()>(1);
+        crate::warm_gpu_with(wgpu::Features::empty(), move |_dev| {
+            tx.send(()).ok();
+        });
+        Some(rx)
+    } else {
+        None
+    };
+
     crate::text::prewarm_system_fonts();
     let _ = crate::text::installed_families();
-    crate::warm_gpu_cache().ok();
+
+    if let Some(rx) = gpu_rx {
+        let remaining = deadline.saturating_duration_since(crate::time::now());
+        if !remaining.is_zero() {
+            rx.recv_timeout(remaining).ok();
+        }
+        // Avoid Vulkan/Mesa driver `atexit` teardown hangs after headless warm-up.
+        exit_immediate(0);
+    }
     std::process::exit(0);
+}
+
+/// Checks for a Linux DRM render node (`/dev/dri/renderD*`) without connecting to Wayland or X11.
+#[cfg(target_os = "linux")]
+fn has_drm_render_node() -> bool {
+    let Ok(entries) = std::fs::read_dir("/dev/dri") else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.starts_with("renderD"))
+            && entry
+                .metadata()
+                .is_ok_and(|m| std::os::unix::fs::FileTypeExt::is_char_device(&m.file_type()))
+    })
 }
 
 #[cfg(target_os = "linux")]
 #[allow(unsafe_code)]
-fn redirect_stdout_to_devnull() {
-    // SAFETY: replaces fd 1 with `/dev/null` after the version banner is flushed so fontconfig
-    // or Vulkan/Mesa driver logs never corrupt the version output read by an updater.
+fn prepare_linux_stage_warm_env() {
+    // SAFETY: invoked once on the main thread strictly before spawning the watchdog or any worker
+    // thread; removes stage-warm env vars so children never inherit them and ignores `SIGPIPE`.
+    unsafe {
+        std::env::remove_var("RUNE_STAGE_WARM");
+        std::env::remove_var("OPENCODE_STAGE_WARM");
+        let _ = libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+fn redirect_fd_to_devnull(target_fd: libc::c_int) -> bool {
+    // SAFETY: replaces `target_fd` (fd 1 after banner flush) with `/dev/null` via
+    // `dup3(..., O_CLOEXEC)` so fontconfig or Vulkan/Mesa logs never corrupt the version output.
     unsafe {
         let devnull = libc::open(c"/dev/null".as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
-        if devnull >= 0 {
-            let _ = libc::dup2(devnull, 1);
-            if devnull > 1 {
-                let _ = libc::close(devnull);
-            }
+        if devnull < 0 {
+            return false;
         }
+        if devnull == target_fd {
+            return libc::fcntl(target_fd, libc::F_SETFD, libc::FD_CLOEXEC) >= 0;
+        }
+        let rc = libc::dup3(devnull, target_fd, libc::O_CLOEXEC);
+        let _ = libc::close(devnull);
+        rc >= 0
     }
 }

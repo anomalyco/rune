@@ -164,6 +164,10 @@ impl<S: 'static> App<S> {
                         None
                     }
                 };
+                if matches!(scope, crate::tooling::RunScope::Process) {
+                    rune_core::handoff::enter_if_not_yet(false);
+                    crate::platform::ready_signal::run_starts();
+                }
                 crate::render::discard_prewarm();
                 crate::tooling::try_headless(self, args)?;
                 if matches!(scope, crate::tooling::RunScope::Process) {

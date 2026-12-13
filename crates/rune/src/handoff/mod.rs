@@ -8,9 +8,10 @@
 //!    3 s `_exit(0)` watchdog, checks for a default Metal device, precompiles `Bgra8Unorm` Metal
 //!    pipelines via [`crate::prewarm_gpu_with`], and exits `0`.
 //! 2. **Linux stage-warm** (`RUNE_STAGE_WARM=1` or `OPENCODE_STAGE_WARM=1` on `--version` when
-//!    [`Handoff::stage_warm_banner`] is set): prints the banner, flushes stdout, redirects fd `1`
-//!    to `/dev/null`, arms a 3 s `_exit(0)` watchdog, prewarms system fonts and GPU cache, and
-//!    exits `0`.
+//!    [`Handoff::stage_warm_banner`] is set): prints and flushes the banner, scrubs stage-warm env
+//!    vars and ignores `SIGPIPE`, redirects fd `1` to `/dev/null` via checked `dup3(..., O_CLOEXEC)`,
+//!    arms a fail-closed 3 s `_exit(0)` watchdog, prewarms system fonts and (when a DRM render node
+//!    exists and `RUNE_CPU_FIRST != only`) headless GPU pipelines via `warm_gpu_with`, and exits `0`.
 //! 3. **Windows startup hygiene**: strips Windows Program Compatibility Assistant shims
 //!    (`DetectorsAppHealth`, `Installer`) from `__COMPAT_LAYER` and moves the working directory
 //!    out of the install folder to `%USERPROFILE%` so updates can rename it cleanly.

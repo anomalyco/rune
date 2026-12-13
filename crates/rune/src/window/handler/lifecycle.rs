@@ -253,6 +253,7 @@ impl Windows {
                 .min();
             if !event_loop.exiting()
                 && !crate::quit::quitting()
+                && this.startup_error.is_none()
                 && this.factory.is_none()
                 && !crate::platform::ready_signal::is_ready()
                 && !this

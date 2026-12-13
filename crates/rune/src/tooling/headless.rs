@@ -89,6 +89,29 @@ impl HeadlessWake {
     }
 }
 
+/// Lazy handoff pipe entry and startup clock anchor for process-level headless runs (both
+/// single-window `App::run` and multi-window `run_windows*` / `--desktop` / `--inspect-socket`).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn enter_process_headless_handoff() {
+    #[cfg(not(test))]
+    if !crate::tooling::headless_run::is_scoped() {
+        rune_core::handoff::enter_if_not_yet(false);
+        crate::platform::ready_signal::run_starts();
+    }
+}
+
+/// Signals process-level headless readiness (`'R'` + optional `$RUNE_READY_DIR`, without triggering
+/// `image_pages::first_frame`) as soon as Frame 1 / initial headless setup completes.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn signal_process_headless_ready() {
+    #[cfg(not(test))]
+    if !crate::tooling::headless_run::is_scoped() {
+        crate::platform::ready_signal::note_ready(
+            crate::platform::ready_signal::ReadySource::Headless,
+        );
+    }
+}
+
 fn wait_for_profiler() -> Instant {
     // RUNE_HEADLESS_WAIT=SECS holds the run before it starts, so a sampling profiler can attach.
     #[cfg(not(target_arch = "wasm32"))]

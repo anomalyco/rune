@@ -68,6 +68,16 @@ fn stage_warm_trigger_predicates_match_platform_contracts() {
         zero,
         None,
     ));
+    assert!(stage_warm::should_warm_linux_gpu(true, None));
+    assert!(stage_warm::should_warm_linux_gpu(
+        true,
+        Some(OsStr::new("auto"))
+    ));
+    assert!(!stage_warm::should_warm_linux_gpu(
+        true,
+        Some(OsStr::new("only"))
+    ));
+    assert!(!stage_warm::should_warm_linux_gpu(false, None));
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -99,7 +109,7 @@ mod subprocess_stage_warm_tests {
     #[test]
     fn stage_warm_watchdog_terminates_stalled_process_with_zero() {
         if rune_core::env::var(CHILD_MODE).as_deref() == Some("watchdog") {
-            stage_warm::spawn_exit_watchdog(Duration::from_millis(80));
+            assert!(stage_warm::spawn_exit_watchdog(Duration::from_millis(80)));
             std::thread::sleep(Duration::from_secs(5));
             std::process::exit(99);
         }
@@ -130,7 +140,11 @@ mod subprocess_stage_warm_tests {
             let output = spawn_self(
                 "handoff::tests::subprocess_stage_warm_tests::linux_stage_warm_prints_exact_banner_silences_fd1_and_exits_zero",
                 "linux_warm",
-                &[(env_key, "1"), ("RUNE_SYSTEM_FONTS", "off")],
+                &[
+                    (env_key, "1"),
+                    ("RUNE_SYSTEM_FONTS", "off"),
+                    ("RUNE_CPU_FIRST", "only"),
+                ],
             );
             assert_eq!(
                 output.status.code(),

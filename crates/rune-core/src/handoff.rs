@@ -114,7 +114,10 @@ fn enter_once(legacy_env_prefix: Option<&str>, scrub_env: bool) {
         let Some(fd) = parse_handoff_fd(raw_ready_fd.as_deref()) else {
             #[cfg(target_os = "linux")]
             if let Some(wfd) = wait_fd {
+                // Supervisor supplied a handover wait gate without a valid READY_FD; abort
+                // immediately so this parked process never touches app storage or display.
                 close_fd(wfd);
+                exit_immediate(0);
             }
             return;
         };
@@ -144,7 +147,7 @@ fn enter_once(legacy_env_prefix: Option<&str>, scrub_env: bool) {
                 exit_immediate(0);
             }
             if detach_stderr_pipe {
-                redirect_stderr_to_devnull();
+                let _ = redirect_fd_to_devnull(2);
             }
         }
 
@@ -305,17 +308,21 @@ fn read_go_token(fd: libc::c_int) -> bool {
 
 #[cfg(target_os = "linux")]
 #[allow(unsafe_code)]
-fn redirect_stderr_to_devnull() {
-    // SAFETY: replaces fd 2 (the supervisor's pre-'M' stderr capture pipe) with `/dev/null` so C
-    // libraries never hit broken-pipe writes after the supervisor exits.
+fn redirect_fd_to_devnull(target_fd: libc::c_int) -> bool {
+    // SAFETY: replaces `target_fd` (the supervisor's pre-'M' stderr capture pipe) with `/dev/null`
+    // using `dup3(..., O_CLOEXEC)` so C libraries never hit broken-pipe writes after the
+    // supervisor exits and grandchildren never inherit the redirected descriptor.
     unsafe {
         let devnull = libc::open(c"/dev/null".as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
-        if devnull >= 0 {
-            let _ = libc::dup2(devnull, 2);
-            if devnull > 2 {
-                let _ = libc::close(devnull);
-            }
+        if devnull < 0 {
+            return false;
         }
+        if devnull == target_fd {
+            return libc::fcntl(target_fd, libc::F_SETFD, libc::FD_CLOEXEC) >= 0;
+        }
+        let rc = libc::dup3(devnull, target_fd, libc::O_CLOEXEC);
+        let _ = libc::close(devnull);
+        rc >= 0
     }
 }
 

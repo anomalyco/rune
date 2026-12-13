@@ -209,6 +209,28 @@ fn generalized_macos_bundle_local_dylib_matching() {
         "/Applications/MyApp.appExtra/Contents/Frameworks/libevil.dylib",
         &roots
     ));
+
+    // Non-ASCII UTF-8 paths crossing multi-byte codepoint boundaries must never panic.
+    let utf8_exe = Path::new("/Applications/日本語アプリ.app/Contents/MacOS/café");
+    let utf8_contents = enclosing_app_contents(utf8_exe).expect("finds non-ASCII .app/Contents");
+    assert_eq!(
+        utf8_contents,
+        Path::new("/Applications/日本語アプリ.app/Contents")
+    );
+    assert_eq!(
+        enclosing_app_contents(Path::new("/Applications/aé.x/Contents/MacOS/bin")),
+        None
+    );
+    let utf8_roots = vec![utf8_contents];
+    assert!(is_bundle_local_dylib(
+        "/Applications/日本語アプリ.app/Contents/Frameworks/libé.DYLIB",
+        &utf8_roots
+    ));
+    assert!(!is_bundle_local_dylib(
+        "/Applications/日本語アプリ.app/Contents/Frameworks/éééé",
+        &utf8_roots
+    ));
+    assert!(!is_bundle_local_dylib("/tmp/aé.x", &utf8_roots));
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
