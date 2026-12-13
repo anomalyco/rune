@@ -291,9 +291,11 @@ pub(super) fn is_instant_anim(anim: Anim) -> bool {
 }
 
 fn sanitize_fade_anim(mut anim: Anim) -> (Anim, Duration) {
-    let delay = (anim.delay.is_finite() && anim.delay > 0.0)
-        .then(|| Duration::from_secs_f64(f64::from(anim.delay)))
-        .unwrap_or(Duration::ZERO);
+    let delay = if anim.delay.is_finite() && anim.delay > 0.0 {
+        Duration::from_secs_f64(f64::from(anim.delay))
+    } else {
+        Duration::ZERO
+    };
     anim.delay = 0.0;
     if matches!(anim.curve, Curve::Decay(_)) { anim.curve = Curve::Instant; }
     (anim, delay)
