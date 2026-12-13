@@ -31,6 +31,7 @@ mod image_zoom;
 mod image_zoom_auto;
 mod interactive;
 mod keybind;
+mod kit_ext;
 mod kit_metrics;
 mod kit_motion;
 mod link_callout;

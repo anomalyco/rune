@@ -529,6 +529,10 @@ pub struct Kit {
     /// Optional semantic text-role colour overrides (`meta`, `link`, `code`, `added`, `removed`,
     /// `error`). `TextRoles::default()` keeps every role on its existing [`Palette`] fallback.
     pub roles: TextRoles,
+    /// Typed extension token overrides attached by themes or apps for third-party components
+    /// ([`Kit::ext`], [`Kit::with_ext`], [`Kit::set_ext`]). [`crate::KitExtensions::default`] keeps
+    /// zero heap allocation and lets every [`crate::KitExt`] derive its defaults on demand.
+    pub extensions: crate::KitExtensions,
 }
 
 #[cfg(test)]

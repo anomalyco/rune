@@ -27,7 +27,7 @@ use std::sync::OnceLock;
 
 use rune::{Color, TextStyle, Theme};
 use rune_kit_core::{
-    Elevation, Glyphs, Kit, Metrics, Motion, Palette, Radius, StateColors, TextRoles, Type, css, glyphs,
+    Elevation, Glyphs, Kit, KitExtensions, Metrics, Motion, Palette, Radius, StateColors, TextRoles, Type, css, glyphs,
 };
 use serde_json::Value;
 
@@ -314,6 +314,7 @@ fn build(dark: bool) -> Kit {
         forced: None,
         metrics: Metrics::default(),
         roles: TextRoles::default(),
+        extensions: KitExtensions::default(),
     }
 }
 
