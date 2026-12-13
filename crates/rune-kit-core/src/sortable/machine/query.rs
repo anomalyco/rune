@@ -1,6 +1,8 @@
 //! Read-only accessors and presentation geometry of [`SortableState`].
 
-use super::{AutoScrollConfig, SortableCancelXPolicy, SortablePhase, SortableState, SortableTarget};
+use super::{
+    AutoScrollConfig, SortableCancelXPolicy, SortableHitPolicy, SortablePhase, SortableState, SortableTarget,
+};
 
 impl SortableState {
     /// Current auto-scroll configuration.
@@ -11,6 +13,11 @@ impl SortableState {
     /// Current horizontal cancel policy, if configured.
     pub fn cancel_x_policy(&self) -> Option<SortableCancelXPolicy> {
         self.cancel_x
+    }
+
+    /// Current vertical pointer hit-testing policy.
+    pub fn current_hit_policy(&self) -> SortableHitPolicy {
+        self.hit_policy
     }
 
     /// Current state-machine phase.
