@@ -773,3 +773,68 @@ fn post_frame_a11y_stage_records_in_monitor_snapshots_and_export_ring() {
     assert_eq!(export.frames[0].stage_us(a11y_idx), 3_500);
     assert_eq!(export.frames[1].stage_us(a11y_idx), 1_500);
 }
+
+#[test]
+fn post_frame_a11y_accounts_in_frame_work_max_ms_and_breach() {
+    let base = rune::time::now();
+    let mut mon = WindowMonitor::new(MonitorConfig {
+        work_budget: Duration::from_millis(5),
+        export_capacity: 16,
+        ..Default::default()
+    })
+    .unwrap();
+    mon.set_visible(true);
+    mon.set_export_recording(true);
+
+    // Frame 1: calm update+encode (1.5 ms < 5.0 ms budget), followed by a 55.0 ms post-frame A11y
+    // stall on the same frame sequence.
+    mon.observe_stage_parts(t(base, 0), FrameStage::Redraw, StageBoundary::Begin, Some(1));
+    mon.observe_stage_parts(t(base, 100), FrameStage::Layout, StageBoundary::Begin, Some(1));
+    mon.observe_stage_parts(t(base, 900), FrameStage::Layout, StageBoundary::End, Some(1));
+    mon.observe_stage_parts(t(base, 1_500), FrameStage::Redraw, StageBoundary::End, Some(1));
+    mon.observe_encoded_parts(
+        t(base, 1_550),
+        1,
+        FrameOutcome::Drawn,
+        Some(1.0),
+        Some(0.5),
+        None,
+        None,
+    );
+    assert_eq!(mon.snapshot(t(base, 1_600)).latency().breaches(), 0);
+    assert_eq!(mon.snapshot(t(base, 1_600)).recent_breaches().count(), 0);
+
+    mon.observe_stage_parts(t(base, 2_000), FrameStage::A11y, StageBoundary::Begin, Some(1));
+    mon.observe_stage_parts(t(base, 57_000), FrameStage::A11y, StageBoundary::End, Some(1));
+
+    let expected_work = Duration::from_micros(56_500);
+    let latest = mon.latest_frame().expect("frame 1 recorded");
+    let snap = mon.snapshot(t(base, 58_000));
+    assert_eq!(latest.work, Some(expected_work));
+    assert_eq!(
+        latest.stages.expect("stages").get(FrameStage::A11y),
+        Duration::from_millis(55),
+    );
+    assert_eq!(snap.latency().max(), Some(expected_work));
+    assert_eq!(snap.latency().breaches(), 1);
+    assert_eq!(snap.recent_breaches().count(), 1);
+    assert_eq!(
+        snap.held_peak().expect("held peak").work,
+        Some(expected_work),
+    );
+    assert_eq!(snap.dominant_breach_stage(), Some(FrameStage::A11y));
+
+    let export = mon.capture_export_at(
+        t(base, 58_000),
+        crate::ExportMeta::default(),
+        None,
+        "active",
+    );
+    let a11y_idx = crate::stages::stage_index(FrameStage::A11y).expect("a11y index");
+    assert_eq!(export.rolling.max_us, Some(56_500));
+    assert_eq!(export.rolling.breaches, 1);
+    assert_eq!(export.frames.len(), 1);
+    assert_eq!(export.frames[0].work_us(), Some(56_500));
+    assert!(export.frames[0].is_breach());
+    assert_eq!(export.frames[0].stage_us(a11y_idx), 55_000);
+}

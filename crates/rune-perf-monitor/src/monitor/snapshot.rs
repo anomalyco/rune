@@ -159,6 +159,11 @@ impl WindowMonitor {
             return;
         }
         let mut matched_seq = target_seq;
+        let mut updated_sample: Option<FrameSample> = None;
+        let mut newly_breached = false;
+        let mut now_breached = false;
+        let mut new_work: Option<std::time::Duration> = None;
+
         if let Some(sample) = self.frames.last_mut()
             && target_seq.is_none_or(|s| sample.seq == s)
         {
@@ -167,11 +172,31 @@ impl WindowMonitor {
                 .stages
                 .get_or_insert_with(StageTimes::default)
                 .add_stage(rune::FrameStage::A11y, dur);
-            if sample.work.is_some() {
+            if let Some(prev_work) = sample.work {
+                let was_breached = prev_work >= self.config.work_budget;
+                let total_work = prev_work.saturating_add(dur);
+                now_breached = total_work >= self.config.work_budget;
+                newly_breached = !was_breached && now_breached;
+                sample.work = Some(total_work);
+                new_work = Some(total_work);
+                self.latency.replace_latest(total_work);
+                sample.rolling_p995 = self.latency.quantile(rune_perf::live::Quantile::P995);
                 self.stats_window
-                    .add_latest_stage(rune::FrameStage::A11y, dur);
+                    .add_latest_stage(rune::FrameStage::A11y, dur, now_breached);
             }
+            updated_sample = Some(*sample);
         }
+
+        let backfilled_export = self.export_ring.active_mut().and_then(|ring| {
+            ring.backfill_stage(
+                matched_seq,
+                rune::FrameStage::A11y,
+                dur,
+                new_work,
+                now_breached,
+            )
+        });
+
         if let Some(seq) = matched_seq {
             if let Some(br) = self.recent_breaches.last_mut()
                 && br.seq == seq
@@ -179,7 +204,18 @@ impl WindowMonitor {
                 br.stages
                     .get_or_insert_with(StageTimes::default)
                     .add_stage(rune::FrameStage::A11y, dur);
+                if let Some(w) = new_work {
+                    br.work = Some(w);
+                    if let Some(s) = updated_sample {
+                        br.rolling_p995 = s.rolling_p995;
+                    }
+                }
+            } else if newly_breached
+                && let Some(sample) = updated_sample
+            {
+                self.recent_breaches.push(sample);
             }
+
             if let Some(peak) = self.held_peak.as_mut()
                 && peak.sample.seq == seq
             {
@@ -187,16 +223,43 @@ impl WindowMonitor {
                     .stages
                     .get_or_insert_with(StageTimes::default)
                     .add_stage(rune::FrameStage::A11y, dur);
-                if let Some((frame, _)) = peak.export_frame.as_mut()
-                    && let Some(idx) = crate::stages::stage_index(rune::FrameStage::A11y)
-                {
-                    let us = crate::spans::nanos_to_us_round(dur.as_nanos());
-                    frame.add_stage_us(idx, us);
+                if let Some(w) = new_work {
+                    peak.sample.work = Some(w);
+                    if let Some(s) = updated_sample {
+                        peak.sample.rolling_p995 = s.rolling_p995;
+                    }
                 }
+                if let Some((frame, _)) = peak.export_frame.as_mut() {
+                    if let Some(idx) = crate::stages::stage_index(rune::FrameStage::A11y) {
+                        let us = crate::spans::nanos_to_us_round(dur.as_nanos());
+                        frame.add_stage_us(idx, us);
+                    }
+                    if let Some(w) = new_work {
+                        frame.set_work_and_breach(w, now_breached);
+                    }
+                }
+            } else if let Some(sample) = updated_sample
+                && let Some(w) = new_work
+                && self.held_peak.as_ref().is_none_or(|p| {
+                    sample.at >= p.expires_at || p.sample.work.is_none_or(|prev| w >= prev)
+                })
+            {
+                let host_spans = self.host_spans_for_seq(seq);
+                self.held_peak = Some(super::HeldPeak {
+                    sample,
+                    host_spans,
+                    export_frame: backfilled_export,
+                    expires_at: sample.at + self.config.peak_hold,
+                });
             }
-        }
-        if let Some(ring) = self.export_ring.active_mut() {
-            let _ = ring.backfill_stage(matched_seq, rune::FrameStage::A11y, dur);
+
+            if newly_breached
+                && self.capture == super::CaptureState::ArmedTrigger
+                && let Some(sample) = updated_sample
+            {
+                self.enter_frozen(sample.at);
+                self.sync_gate();
+            }
         }
     }
 }

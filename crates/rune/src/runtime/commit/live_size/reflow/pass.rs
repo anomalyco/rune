@@ -347,7 +347,6 @@ impl RuntimeCore {
         self.text.touch_kept_layouts();
         self.text.end_commit();
         self.commit.text_epoch = self.text.text_epoch();
-        self.frame.live_text_gen = self.frame.live_text_gen.wrapping_add(1);
         if any_rect_changed {
             self.frame.live_layout_gen = self.frame.live_layout_gen.wrapping_add(1);
         }

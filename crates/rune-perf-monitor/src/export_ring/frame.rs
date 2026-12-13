@@ -367,6 +367,18 @@ impl ExportFrame {
         }
     }
     #[inline]
+    pub(crate) fn set_work_and_breach(&mut self, work: Duration, breached: bool) {
+        let mut saturated = false;
+        let work_us = opt_dur_to_us(Some(work), &mut saturated);
+        self.work_us_raw = encode_opt_us(work_us, &mut saturated);
+        if breached {
+            self.flags |= EXPORT_FLAG_BREACH;
+        }
+        if saturated {
+            self.flags |= EXPORT_FLAG_SATURATED;
+        }
+    }
+    #[inline]
     pub fn stages_us(&self) -> [u32; EXPORT_STAGE_COUNT] {
         let mut out = [0u32; EXPORT_STAGE_COUNT];
         for (dst, &raw) in out.iter_mut().zip(self.stages_us_raw.iter()) {

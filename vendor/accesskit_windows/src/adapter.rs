@@ -128,10 +128,43 @@ fn raise_notification_with(
     raise_fallback(element, UIA_LiveRegionChangedEventId)
 }
 
+// Rune (vendor/accesskit_windows.patch): returns true when every descendant text child keeps
+// identical role, value, label, selection, character metrics, and children so a moved
+// `supports_text_ranges()` node can take the bounds-only fast path safely.
+fn text_children_unchanged(old_node: &NodeRef, new_node: &NodeRef) -> bool {
+    if old_node.data().children() != new_node.data().children() {
+        return false;
+    }
+    let mut old_children = old_node.children();
+    let mut new_children = new_node.children();
+    loop {
+        match (old_children.next(), new_children.next()) {
+            (Some(oc), Some(nc)) => {
+                let od = oc.data();
+                let nd = nc.data();
+                if od.role() != nd.role()
+                    || od.value() != nd.value()
+                    || od.label() != nd.label()
+                    || od.text_selection() != nd.text_selection()
+                    || od.character_lengths() != nd.character_lengths()
+                    || od.character_positions() != nd.character_positions()
+                    || od.character_widths() != nd.character_widths()
+                    || !text_children_unchanged(&oc, &nc)
+                {
+                    return false;
+                }
+            }
+            (None, None) => return true,
+            _ => return false,
+        }
+    }
+}
+
 // Rune (vendor/accesskit_windows.patch): returns true only when `old_node` and `new_node` agree
 // on every non-bounds/non-transform field, share the same focus and parent, are outside any
-// active live region (direct or inherited), do not derive text/name from descendants or
-// relations, and (for ScrollPattern nodes) keep identical viewport dimensions.
+// active live region (direct or inherited), keep unchanged text/selection/character metrics on
+// any `supports_text_ranges()` subtree, do not derive names from relations, and (for ScrollPattern
+// nodes) keep identical viewport dimensions.
 fn is_bounds_or_transform_only_update(old_node: &NodeRef, new_node: &NodeRef) -> bool {
     if old_node.is_focused() != new_node.is_focused()
         || old_node.parent_id() != new_node.parent_id()
@@ -143,14 +176,22 @@ fn is_bounds_or_transform_only_update(old_node: &NodeRef, new_node: &NodeRef) ->
     if old_node.live() != Live::Off || new_node.live() != Live::Off {
         return false;
     }
-    // Nodes with inline text runs or derived names/relations from other nodes take the full path.
-    if old_node.supports_text_ranges() || new_node.supports_text_ranges() {
+    let old_text_ranges = old_node.supports_text_ranges();
+    let new_text_ranges = new_node.supports_text_ranges();
+    if old_text_ranges != new_text_ranges {
         return false;
     }
     let old_data = old_node.data();
     let new_data = new_node.data();
+    if new_text_ranges {
+        if old_node.raw_text_selection() != new_node.raw_text_selection()
+            || !text_children_unchanged(old_node, new_node)
+        {
+            return false;
+        }
+    }
     if old_node.label_comes_from_value() != new_node.label_comes_from_value()
-        || (new_node.label_comes_from_value() && !new_data.children().is_empty())
+        || (!new_text_ranges && new_node.label_comes_from_value() && !new_data.children().is_empty())
     {
         return false;
     }

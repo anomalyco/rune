@@ -14,9 +14,9 @@ use std::time::Duration;
 
 use super::{
     FocusEffect, FocusEvent, HostFocus, IDLE_DEACTIVATE_GRACE, IDLE_RECHECK_INTERVAL, IdleProbe,
-    IdleProbeEffect, IdleProbeEvent, NativeFocus, SharedState, flush_pending_focus,
-    focus_event_for_message, handle_focus_message, notify_events, step, step_idle_probe,
-    try_deactivate_idle_with, update_with,
+    IdleProbeEffect, IdleProbeEvent, NativeFocus, ROOT_WINEVENT_INTERVAL, RootWinEventState,
+    SharedState, flush_pending_focus, focus_event_for_message, handle_focus_message,
+    notify_events, step, step_idle_probe, try_deactivate_idle_with, update_with,
 };
 use crate::a11y::{Actions, Activation, AccessibilityLink};
 use crate::machine::Effects;
@@ -882,44 +882,41 @@ fn vendored_accesskit_windows_idle_deactivation_and_shrink_are_in_patch() {
 }
 
 #[test]
-fn notify_events_coalesces_location_change_during_animation_and_flushes_once_on_settle() {
+fn notify_events_coalesces_structure_and_location_during_motion_and_flushes_once_on_settle() {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_REORDER,
     };
 
-    let pending_moved = Cell::new(false);
+    let state = Cell::new(RootWinEventState::default());
     let mut fired = Vec::new();
     let changes = |structure, moved| crate::a11y::tree::Changes { structure, moved };
+    let t0 = crate::time::now();
 
-    // While animating, location changes latch without firing WinEvents, while structure still fires.
-    notify_events(changes(false, true), true, &pending_moved, |e| fired.push(e));
-    notify_events(changes(false, true), true, &pending_moved, |e| fired.push(e));
-    assert!(fired.is_empty(), "moved ticks during animation must coalesce");
-    assert!(pending_moved.get());
+    // While motion is active, both structure (REORDER) and location changes coalesce cleanly.
+    notify_events(changes(false, true), true, t0, &state, |e| fired.push(e));
+    notify_events(changes(true, true), true, t0, &state, |e| fired.push(e));
+    assert!(fired.is_empty(), "structure and moved ticks during motion must coalesce");
+    assert!(state.get().pending_reorder && state.get().pending_moved);
+    assert_eq!(state.get().flush_due, None);
 
-    notify_events(changes(true, true), true, &pending_moved, |e| fired.push(e));
-    assert_eq!(fired, vec![EVENT_OBJECT_REORDER]);
-    assert!(pending_moved.get());
+    // Settling flushes one EVENT_OBJECT_REORDER and one EVENT_OBJECT_LOCATIONCHANGE.
+    notify_events(changes(false, false), false, t0, &state, |e| fired.push(e));
+    assert_eq!(fired, vec![EVENT_OBJECT_REORDER, EVENT_OBJECT_LOCATIONCHANGE]);
+    assert!(!state.get().pending_reorder && !state.get().pending_moved);
 
-    // Settling without another move flushes exactly one EVENT_OBJECT_LOCATIONCHANGE.
+    // A follow-up settled turn with no changes emits nothing.
     fired.clear();
-    notify_events(changes(false, false), false, &pending_moved, |e| fired.push(e));
-    assert_eq!(fired, vec![EVENT_OBJECT_LOCATIONCHANGE]);
-    assert!(!pending_moved.get());
-
-    // A follow-up settled turn with no move emits nothing.
-    fired.clear();
-    notify_events(changes(false, false), false, &pending_moved, |e| fired.push(e));
+    notify_events(changes(false, false), false, t0, &state, |e| fired.push(e));
     assert!(fired.is_empty());
 
-    // Settling on a turn that also carries moved: true still emits only one event.
-    notify_events(changes(false, true), true, &pending_moved, |e| fired.push(e));
+    // After the rest debounce interval elapses, settling a subsequent motion emits once.
+    let t1 = t0 + ROOT_WINEVENT_INTERVAL;
+    notify_events(changes(false, true), true, t1, &state, |e| fired.push(e));
     assert!(fired.is_empty());
-    notify_events(changes(false, true), false, &pending_moved, |e| fired.push(e));
+    notify_events(changes(false, true), false, t1, &state, |e| fired.push(e));
     assert_eq!(fired, vec![EVENT_OBJECT_LOCATIONCHANGE]);
-    assert!(!pending_moved.get());
     fired.clear();
-    notify_events(changes(false, false), false, &pending_moved, |e| fired.push(e));
+    notify_events(changes(false, false), false, t1, &state, |e| fired.push(e));
     assert!(fired.is_empty(), "settled follow-up must not fire duplicate LOCATIONCHANGE");
 }
 

@@ -494,6 +494,7 @@ impl WindowFrame<'_> {
         }
         self.state.frame_scope.end();
         self.host.frame_reports.unchanged(self.state.target);
+        self.host.a11y_turn.note_unchanged();
         #[cfg(target_os = "windows")]
         self.flush_deferred_win32_ime();
     }

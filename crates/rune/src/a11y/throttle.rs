@@ -23,6 +23,19 @@ use crate::time::Instant;
 /// streaming, or back-to-back background poll commits (12.5 Hz).
 pub(crate) const SYNC_INTERVAL: Duration = Duration::from_millis(80);
 
+/// Upper bound for adaptive non-urgent cooldown spacing when platform accessibility dispatch is
+/// slow (`SYNC_INTERVAL.max(last_sync_dur * 2)`).
+pub(crate) const MAX_ADAPTIVE_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Effective non-urgent pacing interval adapted from the previous platform dispatch duration so a
+/// slow synchronous UIA/AX call can never immediately expire its own cooldown.
+#[inline]
+pub(crate) fn adaptive_interval(last_sync_dur: Duration) -> Duration {
+    SYNC_INTERVAL
+        .max(last_sync_dur.saturating_mul(2))
+        .min(MAX_ADAPTIVE_INTERVAL)
+}
+
 /// Mode of the desktop AccessKit motion and commit pacer.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum State {
@@ -58,6 +71,18 @@ impl State {
     #[inline]
     pub(crate) fn reset(&mut self) {
         for Effect::SyncNow in step(self, Event::Reset) {}
+    }
+
+    /// Updates `last_sync` after platform `dispatch()` completes so slow synchronous UIA/AX calls
+    /// start their cooldown window *after* returning rather than before starting.
+    #[inline]
+    pub(crate) fn record_sync_finished(&mut self, finished_at: Instant) {
+        match self {
+            Self::Cooldown { last_sync } | Self::CommitCooldown { last_sync } => {
+                *last_sync = finished_at;
+            }
+            Self::Rest | Self::Holding { .. } | Self::HoldingCommit { .. } => {}
+        }
     }
 }
 
@@ -97,8 +122,19 @@ pub(crate) enum Effect {
     SyncNow,
 }
 
-/// Pure transition for [`State`].
+/// Pure transition for [`State`] using [`SYNC_INTERVAL`].
+#[inline]
 pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
+    step_with_interval(state, event, SYNC_INTERVAL)
+}
+
+/// Pure transition for [`State`] using a caller-supplied pacing `interval` (typically
+/// [`adaptive_interval`]).
+pub(crate) fn step_with_interval(
+    state: &mut State,
+    event: Event,
+    interval: Duration,
+) -> Effects<Effect> {
     match event {
         Event::Reset => {
             *state = State::Rest;
@@ -119,7 +155,7 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
                 Effects::one(Effect::SyncNow)
             }
             State::CommitCooldown { last_sync } => {
-                if now >= last_sync + SYNC_INTERVAL {
+                if now >= last_sync + interval {
                     *state = State::Rest;
                     Effects::one(Effect::SyncNow)
                 } else {
@@ -149,7 +185,7 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
                 Effects::one(Effect::SyncNow)
             }
             State::Cooldown { last_sync } | State::CommitCooldown { last_sync } => {
-                let due = last_sync + SYNC_INTERVAL;
+                let due = last_sync + interval;
                 if now >= due {
                     *state = State::Cooldown { last_sync: now };
                     Effects::one(Effect::SyncNow)
@@ -178,7 +214,7 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
                 Effects::one(Effect::SyncNow)
             }
             State::Cooldown { last_sync } | State::CommitCooldown { last_sync } => {
-                let due = last_sync + SYNC_INTERVAL;
+                let due = last_sync + interval;
                 if now >= due {
                     *state = State::CommitCooldown { last_sync: now };
                     Effects::one(Effect::SyncNow)
@@ -203,3 +239,6 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
 #[cfg(test)]
 #[path = "throttle_tests.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "throttle_pacing_tests.rs"]
+mod pacing_tests;

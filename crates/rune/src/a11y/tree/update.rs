@@ -34,33 +34,54 @@ pub(in crate::a11y) fn update_with_revision(
         host.announcement_mut().advance_if_delivered();
     }
     let stamp = stamp::compute(host);
+    let mut animating_only_unchanged = false;
     let (scrolled_only, focus_only) = {
         let view = host.view();
         let tree = view.a11y()?;
-        if !tree.full && !tree.held && tree.stamp.as_ref() == Some(&stamp) {
-            return None;
+        if !tree.full && !tree.held {
+            if tree.stamp.as_ref() == Some(&stamp) {
+                return None;
+            }
+            if tree
+                .stamp
+                .as_ref()
+                .is_some_and(|s| s.matches_ignoring_animating(&stamp))
+                && tree.drawn_sig == stamp::drawn_geometry_sig(view)
+            {
+                animating_only_unchanged = true;
+            }
         }
-        // Only scrolled or lazily shaped waiting paragraphs: regular rows keep their bounds in
-        // their viewport's content space, so only scroll viewports, sticky subtrees, and long
-        // fields' drawn-line containers update, with zero work proportional to tree size.
-        let scrolled_only = !tree.full && !tree.held
-            && tree.stamp.as_ref().is_some_and(|s| Stamp { scrolls: stamp.scrolls, text_fills: stamp.text_fills, ..s.clone() } == stamp);
-        // Pure focus move when no watched input, descendant-targeted truncation tooltip, live
-        // geometry binding, or queued announcement changed: return the new focus id and skip
-        // the full walk.
-        let focus_only = !scrolled_only
-            && !tree.full
-            && !tree.held
-            && !stamp.animating
-            && tree.cache.matches_nodes_gen(view.nodes_gen())
-            && !view.announcement().has_queued()
-            && tree.stamp.as_ref().is_some_and(|s| !s.animating && Stamp { focus: stamp.focus, ..s.clone() } == stamp)
-            && view.link_focus().is_none_or(|k| {
-                view.focused_index().is_some_and(|i| tree.sent.contains_key(&link_id(view.nodes()[i].id, k).0))
-            })
-            && tree.cache.allows_focus_only(view);
-        (scrolled_only, focus_only)
+        if animating_only_unchanged {
+            (false, false)
+        } else {
+            // Only scrolled or lazily shaped waiting paragraphs: regular rows keep their bounds in
+            // their viewport's content space, so only scroll viewports, sticky subtrees, and long
+            // fields' drawn-line containers update, with zero work proportional to tree size.
+            let scrolled_only = !tree.full && !tree.held
+                && tree.stamp.as_ref().is_some_and(|s| Stamp { scrolls: stamp.scrolls, text_fills: stamp.text_fills, ..s.clone() } == stamp);
+            // Pure focus move when no watched input, descendant-targeted truncation tooltip, live
+            // geometry binding, or queued announcement changed: return the new focus id and skip
+            // the full walk.
+            let focus_only = !scrolled_only
+                && !tree.full
+                && !tree.held
+                && !stamp.animating
+                && tree.cache.matches_nodes_gen(view.nodes_gen())
+                && !view.announcement().has_queued()
+                && tree.stamp.as_ref().is_some_and(|s| !s.animating && Stamp { focus: stamp.focus, ..s.clone() } == stamp)
+                && view.link_focus().is_none_or(|k| {
+                    view.focused_index().is_some_and(|i| tree.sent.contains_key(&link_id(view.nodes()[i].id, k).0))
+                })
+                && tree.cache.allows_focus_only(view);
+            (scrolled_only, focus_only)
+        }
     };
+    if animating_only_unchanged {
+        if let Some(tree) = host.a11y_mut() {
+            tree.stamp = Some(stamp);
+        }
+        return None;
+    }
     let result = if scrolled_only {
         #[cfg(test)]
         if let Some(tree) = host.a11y_mut() { tree.last_stats = cache::A11yWalkStats::default(); }
@@ -156,9 +177,11 @@ pub(in crate::a11y) fn update_with_revision(
             }
         }
         let focus = found.focus;
+        let drawn_sig = stamp::drawn_geometry_sig(host.view());
         let revision = host.next_semantic_revision();
         let tree = host.a11y_mut()?;
         tree.stamp = Some(stamp);
+        tree.drawn_sig = drawn_sig;
         tree.full = false;
         tree.held = hold;
         tree.pass = tree.pass.wrapping_add(1);
