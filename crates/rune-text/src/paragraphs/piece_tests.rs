@@ -232,22 +232,41 @@ fn by_line_defers_all_eligible_lines_on_commit_above_lazy_min_with_exact_geometr
     assert!(!small_pl.waiting(), "8-line by_line block stays eager at LAZY_MIN = 8");
     assert_eq!(small_pl.paragraphs.len(), 8);
 
-    // > LAZY_MIN (16 lines): defers ALL 16 eligible ASCII lines with 0 eager line shapes.
+    // > LAZY_MIN (16 lines): read-only by_line keeps only the final line eager (for streaming
+    // stream_height_lag) and defers the preceding 15 eligible ASCII lines.
     let doc16: String = (0..16)
         .map(|i| format!("let line_{i:02} = compute({i});"))
         .collect::<Vec<_>>()
         .join("\n");
-    // Prime AsciiLine once so we can verify commit shapes 0 lines for the 16-line block.
+    // Prime AsciiLine once so we can verify commit shapes only the 1 tail line.
     let _ = ts.ascii_line_with(style, 1.0, false, &[]);
     let shaped_before = ts.shaped;
     let lazy_pl = unwrap_pl(&ts.layout_text(&make(&doc16, style), false, 1.0, Some(480.0), Alignment::Start, None));
     assert!(lazy_pl.waiting(), "16-line mono by_line block must defer on commit");
     assert_eq!(
         lazy_pl.paragraphs.iter().filter(|p| p.is_shaped()).count(),
-        0,
-        "by_line commit must shape 0 eager lines",
+        1,
+        "read-only by_line commit must keep only the final line eager",
     );
-    assert_eq!(ts.shaped, shaped_before, "offscreen by_line commit must perform 0 Parley shapes");
+    assert!(
+        lazy_pl.paragraphs.last().is_some_and(Paragraph::is_shaped),
+        "final line must stay shaped for stream_height_lag",
+    );
+    assert_eq!(ts.shaped, shaped_before + 1, "offscreen by_line commit must shape only 1 tail line");
+
+    // Editable input with by_line=true must keep (EAGER_START, EAGER_END) eager lines so frame 0
+    // is never blank (fill_visible_by_line skips inputs).
+    let doc40: String = (0..40)
+        .map(|i| format!("let editable_{i:02} = {i};"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let input_pl = unwrap_pl(&ts.layout_text(&make(&doc40, style), true, 1.0, Some(480.0), Alignment::Start, None));
+    assert!(input_pl.waiting(), "40-line editable input defers interior lines past (4, 24)");
+    assert!(input_pl.paragraphs[0].is_shaped(), "editable input must shape leading lines eagerly");
+    assert_eq!(
+        input_pl.paragraphs.iter().filter(|p| p.is_shaped()).count(),
+        EAGER_START + EAGER_END,
+    );
 
     // Filling every waiting line preserves exact Taffy height and width with zero movement.
     let (filled, moved) = ts
@@ -259,7 +278,7 @@ fn by_line_defers_all_eligible_lines_on_commit_above_lazy_min_with_exact_geometr
     assert_eq!(filled.height, lazy_pl.height);
     assert!((filled.width - lazy_pl.width).abs() <= 0.5);
 
-    // Mixed non-ASCII line inside a 20-line by_line block shapes only the non-ASCII line eagerly.
+    // Mixed non-ASCII line inside a 20-line by_line block shapes only the non-ASCII line + tail eagerly.
     let mut mixed_lines: Vec<String> = (0..20).map(|i| format!("let row_{i:02} = {i};")).collect();
     mixed_lines[10] = "let emoji = \"λ café\";".to_owned();
     let mixed_doc = mixed_lines.join("\n");
@@ -268,8 +287,20 @@ fn by_line_defers_all_eligible_lines_on_commit_above_lazy_min_with_exact_geometr
     assert!(mixed_pl.waiting());
     assert_eq!(
         mixed_pl.paragraphs.iter().filter(|p| p.is_shaped()).count(),
-        1,
-        "only the non-ASCII line shapes eagerly while the 19 ASCII lines stay deferred",
+        2,
+        "only the non-ASCII line and final line shape eagerly while the 18 ASCII lines stay deferred",
     );
-    assert_eq!(ts.shaped, shaped_before_mixed + 1);
+    assert_eq!(ts.shaped, shaped_before_mixed + 2);
+
+    // Narrow positive definite width (< line height) must NOT use narrowest() min-content estimate;
+    // it breaks eagerly so narrow code blocks keep exact wrapped height. Likewise wrap_anywhere
+    // at Some(0.0) must not use space-separated narrowest().
+    let narrow_pos = unwrap_pl(&ts.layout_text(&make(&doc16, style), false, 1.0, Some(8.0), Alignment::Start, None));
+    assert!(!narrow_pos.waiting(), "definite positive narrow width must break eagerly, not defer");
+    assert_eq!(narrow_pos.paragraphs.len(), 16);
+
+    let mut anywhere_spec = make(&doc16, style);
+    anywhere_spec.wrap_anywhere = true;
+    let anywhere_min = unwrap_pl(&ts.layout_text(&anywhere_spec, false, 1.0, Some(0.0), Alignment::Start, None));
+    assert!(!anywhere_min.waiting(), "wrap_anywhere at Some(0.0) must not use word-based narrowest()");
 }

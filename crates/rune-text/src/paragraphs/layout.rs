@@ -154,15 +154,16 @@ impl TextSystem {
         let edited = tail.first().map_or(content.len(), |t| t.0).saturating_sub(at);
         // A min-content measure of a text whose lines wait keys an edit's lines into runs too,
         // however few: none of them is shown, and its run held them as one record.
-        let measuring = prev.is_some_and(|p| p.waiting()) && max_width.is_some_and(|m| m < style.line_px() * scale);
+        let measuring = prev.is_some_and(|p| p.waiting()) && max_width == Some(0.0) && !spec.wrap_anywhere;
         let can_defer = no_pills_or_blocks && spec.line_height_mode == crate::LineHeightMode::Relative && (!spec.by_line || (matches!(style.family, Family::Mono | Family::SystemMono)
             && align == Alignment::Start && start_flow == Flow::Ltr && forced != Some(Flow::Rtl)));
         let ascii = (can_defer && (measuring || edited > LAZY_MIN && count_newlines(&bytes[at..at + edited]) >= LAZY_MIN))
             .then(|| self.ascii_line_with(style, scale, spec.wrap_anywhere, spec.element_features)).flatten()
             .filter(|a| !spec.by_line || a.fixed_pitch);
-        // `by_line` blocks defer every eligible ASCII line on commit so offscreen blocks in
-        // virtual-list overscan shape zero lines; `fill_visible_by_line` shapes visible rows before paint.
-        let (eager_s, eager_e) = if spec.by_line { (0, 0) } else { (EAGER_START, EAGER_END) };
+        // Read-only `by_line` blocks keep only the final line eager (for streaming `stream_height_lag`),
+        // deferring all earlier eligible ASCII lines until `fill_visible_by_line` shapes visible rows;
+        // editable inputs keep `(EAGER_START, EAGER_END)` because `fill_visible_by_line` skips inputs.
+        let (eager_s, eager_e) = if spec.by_line && !input { (0, 1) } else { (EAGER_START, EAGER_END) };
         let runs = ascii.as_deref().map(|m| Runs { ascii: m, max_width, edit: true, eager: (eager_s, eager_e) });
         match tail.first().map(|t| t.0) {
             Some(t) => {

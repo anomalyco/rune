@@ -3,6 +3,8 @@
 use std::collections::VecDeque;
 use std::rc::Rc;
 
+use rune_core::HashMap;
+
 use super::{Cache, Entry, LAYOUT_BASE, LAYOUT_PER_BYTE, LAYOUTS_GAUGE, ShapeIndex};
 use crate::{Ink, Layout, ParagraphLayout};
 
@@ -15,6 +17,8 @@ pub(super) const RECYCLE_POOL_MAX_BYTES: usize = 512 << 10;
 pub(super) const RECYCLE_POOL_MAX_BYTES: usize = 128 << 10;
 /// Floor used when rejecting disproportionate recycled buffers (`cap > 4 * est.max(4096)`).
 const RECYCLE_MIN_EST_BYTES: usize = 4096;
+/// Bound on tracked oversized `Keep::Owned` retained capacities so standalone owned drops never grow unbounded.
+const OWNED_CAPS_MAX: usize = 512;
 
 /// Byte-bounded scratch pool of single-owner `parley::Layout<Ink>` backing buffers recycled from
 /// superseded/evicted layouts and paragraphs, accounted to `LAYOUTS_GAUGE` and cleared on
@@ -23,6 +27,9 @@ pub(super) struct LayoutPool {
     slots: VecDeque<(Layout<Ink>, usize)>,
     bytes: usize,
     gauge: procwatch::Lease,
+    /// Retained capacity overrides for `Keep::Owned` layouts (e.g. `ParagraphLayout` lines) that
+    /// reused a larger recycled buffer, keyed by `Rc::as_ptr(&l).addr()`.
+    owned_caps: HashMap<usize, usize>,
 }
 
 impl LayoutPool {
@@ -31,7 +38,28 @@ impl LayoutPool {
             slots: VecDeque::new(),
             bytes: 0,
             gauge: procwatch::Lease::empty(&LAYOUTS_GAUGE),
+            owned_caps: HashMap::default(),
         }
+    }
+
+    fn remember_owned_cap(pool: &mut Option<Box<Self>>, rc: &Rc<Layout<Ink>>, text_len: usize, cap: usize) {
+        let est = text_len
+            .saturating_mul(LAYOUT_PER_BYTE)
+            .saturating_add(LAYOUT_BASE);
+        if cap <= est {
+            return;
+        }
+        let p = pool.get_or_insert_with(|| Box::new(Self::new()));
+        if p.owned_caps.len() >= OWNED_CAPS_MAX {
+            p.owned_caps.clear();
+        }
+        p.owned_caps.insert(Rc::as_ptr(rc).addr(), cap);
+    }
+
+    fn take_owned_cap(pool: &mut Option<Box<Self>>, rc: &Rc<Layout<Ink>>) -> usize {
+        pool.as_mut()
+            .and_then(|p| p.owned_caps.remove(&Rc::as_ptr(rc).addr()))
+            .unwrap_or(0)
     }
 
     /// Unwraps a single-owner `Rc<Layout<Ink>>`, clears its font references via `Layout::clear()`
@@ -55,9 +83,10 @@ impl LayoutPool {
         true
     }
 
-    /// Unwraps an evicted single-owner `Rc<ParagraphLayout>`, forgets each shaped paragraph's
-    /// `LayoutId`, and recycles up to `RECYCLE_POOL_MAX_SLOTS` / `RECYCLE_POOL_MAX_BYTES` of its
-    /// single-owner inner `Layout<Ink>` buffers without bumping `gauge` yet.
+    /// Unwraps an evicted single-owner `Rc<ParagraphLayout>`, forgets each exclusively owned
+    /// shaped paragraph's `LayoutId`, and recycles up to `RECYCLE_POOL_MAX_SLOTS` /
+    /// `RECYCLE_POOL_MAX_BYTES` of its single-owner inner `Layout<Ink>` buffers without bumping
+    /// `gauge` yet.
     pub(super) fn push_paragraph_deferred(
         pool: &mut Option<Box<Self>>,
         para: Rc<ParagraphLayout>,
@@ -69,18 +98,20 @@ impl LayoutPool {
         let mut budget = RECYCLE_POOL_MAX_BYTES;
         let mut count = 0usize;
         for p in para_layout.paragraphs {
-            if !p.is_shaped() {
+            if !p.is_shaped() || Rc::strong_count(&p.layout) != 1 {
                 continue;
             }
+            let retained = Self::take_owned_cap(pool, &p.layout);
             layout_ids.forget(&p.layout);
             if count >= RECYCLE_POOL_MAX_SLOTS || budget == 0 {
                 continue;
             }
-            let cost = p
+            let est = p
                 .end_byte()
                 .saturating_sub(p.start_byte())
                 .saturating_mul(LAYOUT_PER_BYTE)
                 .saturating_add(LAYOUT_BASE);
+            let cost = est.max(retained);
             if cost <= budget && Self::push_rc_deferred(pool, p.layout, cost) {
                 budget -= cost;
                 count += 1;
@@ -146,6 +177,11 @@ impl LayoutPool {
 }
 
 impl Cache<Rc<Layout<Ink>>> {
+    #[inline]
+    pub(super) fn remember_owned_cap(&mut self, rc: &Rc<Layout<Ink>>, text_len: usize, cap: usize) {
+        LayoutPool::remember_owned_cap(&mut self.recycle, rc, text_len, cap);
+    }
+
     #[inline]
     pub(super) fn sync_recycled_gauge(&mut self) {
         if let Some(pool) = self.recycle.as_mut() {
@@ -224,7 +260,8 @@ impl Cache<Rc<ParagraphLayout>> {
             for para in evicted {
                 if let Ok(para_layout) = Rc::try_unwrap(para) {
                     for p in para_layout.paragraphs {
-                        if p.is_shaped() {
+                        if p.is_shaped() && Rc::strong_count(&p.layout) == 1 {
+                            let _ = LayoutPool::take_owned_cap(&mut layouts.recycle, &p.layout);
                             layout_ids.forget(&p.layout);
                         }
                     }

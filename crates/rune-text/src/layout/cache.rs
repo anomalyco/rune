@@ -693,8 +693,10 @@ impl Entry<Rc<Layout<Ink>>> {
         max_width: Option<f32>,
         moved_prepared: u32,
         promoted: bool,
+        min_cost: usize,
     ) -> Self {
         let mut entry = Entry::new(value, used, text_len, shape)
+            .with_min_cost(min_cost)
             .with_single_line_adv(adv)
             .with_unconstrained(max_width.is_none())
             .with_promoted(promoted);
@@ -722,7 +724,11 @@ pub(crate) fn single_line_advance(layout: &Layout<Ink>, text: &str, eligible: bo
         return f32::NAN;
     };
     let m = line.metrics();
-    if line.text_range() != (0..text.len()) || m.offset != 0.0 || m.indent != 0.0 {
+    if line.text_range() != (0..text.len())
+        || m.offset != 0.0
+        || m.indent != 0.0
+        || m.hanging_advance > 0.0
+    {
         return f32::NAN;
     }
     let adv = layout.full_width().max(layout.width()).max(m.advance);

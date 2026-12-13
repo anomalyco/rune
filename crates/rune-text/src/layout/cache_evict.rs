@@ -209,12 +209,15 @@ impl Cutoff {
     }
 }
 
-/// Computes the newest-first `(cutoff, max_possible_admitted_bytes)` keeping up to `budget` bytes
-/// from `items` (sorted in-place by ascending `age`). `max_possible` is an exact order-independent
-/// upper bound on the bytes `Cutoff::admit` can admit in any HashMap iteration order.
-fn compute_cutoff(items: &mut [(u32, usize)], budget: usize) -> (Cutoff, usize) {
+/// Computes the newest-first `(cutoff, younger_bytes, all_fit_bytes)` keeping up to `budget`
+/// bytes from `items` (sorted in-place by ascending `age`).
+fn compute_cutoff(items: &mut [(u32, usize)], budget: usize) -> (Cutoff, usize, Option<usize>) {
     if budget == 0 {
-        return (Cutoff { age: 0, room: 0 }, 0);
+        return (
+            Cutoff { age: 0, room: 0 },
+            0,
+            items.is_empty().then_some(0),
+        );
     }
     items.sort_unstable_by_key(|a| a.0);
     let (mut younger, mut kept, mut cutoff) = (0usize, 0usize, u32::MAX);
@@ -229,16 +232,10 @@ fn compute_cutoff(items: &mut [(u32, usize)], budget: usize) -> (Cutoff, usize) 
         }
     }
     if cutoff == u32::MAX {
-        return (Cutoff { age: u32::MAX, room: 0 }, kept);
+        return (Cutoff { age: u32::MAX, room: 0 }, kept, Some(kept));
     }
     let room = budget.saturating_sub(younger);
-    let fittable_at_cutoff: usize = items
-        .iter()
-        .filter(|&&(age, cost)| age == cutoff && cost <= room)
-        .map(|&(_, cost)| cost)
-        .sum();
-    let max_possible = younger.saturating_add(room.min(fittable_at_cutoff));
-    (Cutoff { age: cutoff, room }, max_possible)
+    (Cutoff { age: cutoff, room }, younger, None)
 }
 
 /// Two-segment scan-resistant SLRU eviction plan (`~80%` protected / `~20%` probationary).
@@ -258,17 +255,28 @@ impl SlruPlan {
         let prot_cap = entry_budget
             .saturating_mul(SLRU_PROTECTED_NUM)
             / SLRU_PROTECTED_DEN;
-        let (prot_cutoff, prot_max) = compute_cutoff(prot, prot_cap);
-        if prot_cutoff.age != u32::MAX {
-            let mut sim = prot_cutoff;
-            for &(age, cost) in prot.iter() {
-                if !sim.admit(age, cost) {
-                    prob.push((age, cost));
+        let (mut prot_cutoff, prot_younger, all_prot_bytes) = compute_cutoff(prot, prot_cap);
+        let prot_used = match all_prot_bytes {
+            Some(used) => used,
+            None => {
+                let mut sim = prot_cutoff;
+                let mut used = 0usize;
+                for &(age, cost) in prot.iter() {
+                    if sim.admit(age, cost) {
+                        used = used.saturating_add(cost);
+                    } else {
+                        prob.push((age, cost));
+                    }
                 }
+                // Cap `prot_cutoff.room` at the simulated `used - prot_younger` so `retain` never
+                // exceeds `prot_used` in any HashMap order while giving 100% of unused protected
+                // headroom to probationary.
+                prot_cutoff.room = used.saturating_sub(prot_younger);
+                used
             }
-        }
-        let prob_budget = entry_budget.saturating_sub(prot_max);
-        let (prob_cutoff, _) = compute_cutoff(prob, prob_budget);
+        };
+        let prob_budget = entry_budget.saturating_sub(prot_used);
+        let (prob_cutoff, _, _) = compute_cutoff(prob, prob_budget);
         Self {
             prot: prot_cutoff,
             prob: prob_cutoff,

@@ -265,3 +265,41 @@ fn unheld_min_content_probe_at_zero_moves_in_place_for_pretty_wrapping_too() {
     let reference = cold.layout_for_spec(&spec, 1.0, Some(160.0), parley::Alignment::Start);
     assert_geometry(&visible, &reference, CELL);
 }
+#[test]
+fn single_line_with_hanging_trailing_spaces_rebreaks_on_narrow_to_wide_transition() {
+    let mut ts = TextSystem::default();
+    let style = TextStyle::new(14.0, 400.0);
+    let sample = "Hello world      ";
+
+    // Measure exact full width vs trimmed width so we can pick a width where the trailing spaces
+    // hang past max_width while the line stays on 1 line (`hanging_advance > 0.0`).
+    let mut probe_ts = TextSystem::default();
+    let unconstrained = probe_ts.layout_rich(sample, &[], style, 1.0, None);
+    let trimmed = probe_ts.layout_rich("Hello world", &[], style, 1.0, None);
+    let hang_w = (trimmed.full_width() + unconstrained.full_width()) * 0.5;
+    assert!(hang_w > trimmed.full_width() && hang_w < unconstrained.full_width());
+
+    let narrow = ts.layout_rich(sample, &[], style, 1.0, Some(hang_w));
+    assert_eq!(narrow.len(), 1, "line with hanging trailing spaces stays single-line");
+    assert!(
+        narrow.get(0).unwrap().metrics().hanging_advance > 0.0,
+        "narrow width must produce nonzero hanging_advance",
+    );
+
+    // Widening past full_width must rebreak rather than reusing the hanging-space single-line layout.
+    let rebroken_before = ts.rebroken;
+    let wide = ts.layout_rich(sample, &[], style, 1.0, Some(unconstrained.full_width() + 100.0));
+    assert_eq!(
+        ts.rebroken,
+        rebroken_before + 1,
+        "single-line entry with hanging_advance > 0 must not reuse across wider max_width",
+    );
+    let mut cold = TextSystem::default();
+    let reference = cold.layout_rich(sample, &[], style, 1.0, Some(unconstrained.full_width() + 100.0));
+    assert_eq!(wide.width().to_bits(), reference.width().to_bits());
+    assert_eq!(wide.full_width().to_bits(), reference.full_width().to_bits());
+    assert_eq!(
+        wide.get(0).unwrap().metrics().hanging_advance.to_bits(),
+        reference.get(0).unwrap().metrics().hanging_advance.to_bits(),
+    );
+}

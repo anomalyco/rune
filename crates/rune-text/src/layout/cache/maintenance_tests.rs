@@ -755,3 +755,172 @@ fn shared_stale_budget_lets_paragraphs_exceed_old_silo_and_slru_resists_one_shot
         text.paragraphs.heap_bytes(),
     );
 }
+#[test]
+fn paragraph_eviction_preserves_shared_ids_keeps_recycled_cap_and_preserves_promoted_on_fill() {
+    use super::super::{Cache, Entry, evict_to};
+
+    // (P2 #4) Evicting an older ParagraphLayout whose unchanged lines are shared by an edited
+    // ParagraphLayout must NOT forget LayoutId for those shared lines, while recycling the 1
+    // exclusively owned old line.
+    let mut text = TextSystem::default();
+    let style = TextStyle::new(13.0, 400.0).mono();
+    let doc0 = (0..6)
+        .map(|i| format!("let shared_{i} = value({i});"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut spec0 = crate::TextInput::plain(&doc0, &[], style);
+    spec0.by_paragraph = true;
+    spec0.by_line = true;
+    let tl0 = text.layout_text(&spec0, false, 1.0, Some(480.0), parley::Alignment::Start, None);
+    let shape0 = tl0.content_key().expect("doc0 content key");
+    let crate::TextLayout::Paragraphs(pl0) = &tl0 else {
+        panic!("expected ParagraphLayout");
+    };
+    let shared_ids: Vec<_> = pl0.paragraphs[..5]
+        .iter()
+        .map(|p| text.layout_id(&p.layout).expect("initial LayoutId"))
+        .collect();
+    text.end_commit();
+
+    // Edit only line 5; lines 0..5 reuse their Rc<Layout<Ink>> from pl0.
+    let doc1 = (0..6)
+        .map(|i| {
+            if i == 5 {
+                "let edited_5 = value(99);".to_owned()
+            } else {
+                format!("let shared_{i} = value({i});")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut spec1 = crate::TextInput::plain(&doc1, &[], style);
+    spec1.by_paragraph = true;
+    spec1.by_line = true;
+    let tl1 = text.layout_text(
+        &spec1,
+        false,
+        1.0,
+        Some(480.0),
+        parley::Alignment::Start,
+        Some(&tl0),
+    );
+    drop(tl0);
+    text.supersede(shape0);
+    text.end_commit();
+
+    let crate::TextLayout::Paragraphs(pl1) = &tl1 else {
+        panic!("expected ParagraphLayout");
+    };
+    for (idx, &expected_id) in shared_ids.iter().enumerate() {
+        assert_eq!(
+            text.layout_id(&pl1.paragraphs[idx].layout),
+            Some(expected_id),
+            "evicting old ParagraphLayout must preserve LayoutId on shared inner line {idx}",
+        );
+    }
+    assert_eq!(
+        text.layouts.recycled_count(),
+        1,
+        "only the 1 exclusively owned edited line should recycle",
+    );
+    drop(tl1);
+
+    // (P2 #5a) In-place rebreak must preserve the recycled buffer's retained capacity estimate.
+    let mut ts = TextSystem::default();
+    let big = "Long streaming paragraph content ".repeat(60); // ~80 KB est
+    let big_shape = crate::shape_key(&big, &[], style, 1.0, false, &[]);
+    drop(ts.layout_rich(&big, &[], style, 1.0, Some(400.0)));
+    ts.end_commit();
+    ts.supersede(big_shape);
+    ts.end_commit();
+    let big_cap = ts.layouts.recycled_gauge_bytes();
+    assert!(big_cap > 64 * 1024);
+
+    let med = "Medium streaming paragraph content ".repeat(32); // ~46 KB est, reuses big_cap
+    drop(ts.layout_rich(&med, &[], style, 1.0, None));
+    assert!(ts.layouts.total_bytes() as usize >= big_cap);
+    // In-place rebreak from MaxContent (None) to Definite(320.0) keeps retained capacity >= big_cap.
+    drop(ts.layout_rich(&med, &[], style, 1.0, Some(320.0)));
+    assert!(
+        ts.layouts.total_bytes() as usize >= big_cap,
+        "in-place rebreak must preserve recycled buffer capacity estimate (>= {big_cap}, got {})",
+        ts.layouts.total_bytes(),
+    );
+
+    // (P2 #5b) Keep::Owned ParagraphLayout line reusing a larger pooled buffer carries retained
+    // capacity back into LayoutPool when evicted.
+    let mut owned_ts = TextSystem::default();
+    let seed = "Seeded medium line content ".repeat(10); // ~12 KB est
+    let seed_shape = crate::shape_key(&seed, &[], style, 1.0, false, &[]);
+    drop(owned_ts.layout_rich(&seed, &[], style, 1.0, Some(480.0)));
+    owned_ts.end_commit();
+    owned_ts.supersede(seed_shape);
+    owned_ts.end_commit();
+    let seed_cap = owned_ts.layouts.recycled_gauge_bytes();
+    assert!(seed_cap > 8 * 1024);
+
+    let short_para = "short_a\nshort_b";
+    let mut p_spec = crate::TextInput::plain(short_para, &[], style);
+    p_spec.by_paragraph = true;
+    p_spec.by_line = true;
+    let p_tl = owned_ts.layout_text(&p_spec, false, 1.0, Some(480.0), parley::Alignment::Start, None);
+    let p_shape = p_tl.content_key().expect("para shape");
+    assert_eq!(owned_ts.layouts.recycled_count(), 0, "short Keep::Owned line consumed pooled buffer");
+    drop(p_tl);
+    owned_ts.end_commit();
+    owned_ts.supersede(p_shape);
+    owned_ts.end_commit();
+    assert!(
+        owned_ts.layouts.recycled_gauge_bytes() >= seed_cap,
+        "recycled Keep::Owned line must preserve retained capacity >= {seed_cap}, got {}",
+        owned_ts.layouts.recycled_gauge_bytes(),
+    );
+
+    // (P2 #6a) Unused protected headroom (entry_budget - prot_used) goes to probationary.
+    let mut headroom: Cache<u32> = Cache::default();
+    assert_eq!(Entry::new(0u32, 0, 200, 0).cost, 9_280);
+    // 2 promoted entries of 9,280 B each = 18,560 B; budget = 17,000 B -> prot_cap = 13,600 B
+    // fits 1 promoted (9,280 B), leaving 7,720 B for probationary (> 3,400 B if prot_cap were used).
+    let mut p0 = Entry::new(0, 0, 200, 0);
+    p0.touch(2);
+    let mut p1 = Entry::new(1, 0, 200, 1);
+    p1.touch(1);
+    headroom.insert(0, p0);
+    headroom.insert(1, p1);
+    // Probationary entry costing 6,280 B (125 * 40 + 1280) fits in 7,720 B but NOT in 3,400 B!
+    headroom.insert(10, Entry::new(10, 3, 125, 10));
+    let h_budget = 17_000 + headroom.map_bytes();
+    evict_to(&mut headroom, 5, h_budget);
+    assert!(headroom.contains_key(&0), "newest promoted entry stays protected");
+    assert!(
+        headroom.contains_key(&10),
+        "probationary entry must receive unused protected headroom (entry_budget - prot_used)",
+    );
+    assert!(headroom.heap_bytes() <= h_budget);
+
+    // (P2 #6b) fill_paragraphs preserves PROMOTED_BIT when replacing a partially filled entry.
+    const INTER: &[u8] = include_bytes!("../../../../rune/assets/Inter-Regular.ttf");
+    const PLEX: &[u8] = include_bytes!("../../../../rune/assets/IBMPlexMono-Regular.ttf");
+    let mut fill_ts = TextSystem::new_local(&[INTER, PLEX], ("Inter", "IBM Plex Mono"));
+    let doc30: String = (0..30).map(|i| format!("let fill_line_{i:02} = {i};")).collect::<Vec<_>>().join("\n");
+    let mut f_spec = crate::TextInput::plain(&doc30, &[], style);
+    f_spec.by_paragraph = true;
+    f_spec.by_line = true;
+    let _ = fill_ts.layout_text(&f_spec, false, 1.0, Some(480.0), parley::Alignment::Start, None);
+    fill_ts.end_commit();
+    // Re-hit in next commit to promote the waiting ParagraphLayout entry.
+    let tl_warm = fill_ts.layout_text(&f_spec, false, 1.0, Some(480.0), parley::Alignment::Start, None);
+    let crate::TextLayout::Paragraphs(pl_warm) = tl_warm else {
+        panic!("expected ParagraphLayout");
+    };
+    assert!(pl_warm.waiting());
+    assert!(fill_ts.paragraphs.values().next().unwrap().is_promoted());
+    let (partial, _) = fill_ts
+        .fill_paragraphs(&pl_warm, std::time::Duration::MAX, (0.0, 40.0), 0.0)
+        .expect("partial fill");
+    assert!(partial.waiting(), "only top rows filled");
+    assert!(
+        fill_ts.paragraphs.values().next().unwrap().is_promoted(),
+        "fill_paragraphs must preserve PROMOTED_BIT on partial-fill replacement",
+    );
+}

@@ -67,7 +67,7 @@ pub(super) fn key_paragraphs(spec: &TextInput<'_>, layout_spans: &[Span], style_
         (None, Some(_)) => count_newlines(&spec.content.as_bytes()[a..z]) + 1,
         (None, None) => 0,
     };
-    let runs = runs.filter(|r| !r.edit || lines > LAZY_MIN || r.ascii.narrow(r.max_width));
+    let runs = runs.filter(|r| !r.edit || lines > LAZY_MIN || (!spec.wrap_anywhere && r.ascii.narrow(r.max_width)));
     let mut record = (runs.is_some() && cache.is_none()).then(|| LineScan { key, ends: Vec::with_capacity(lines), flags: Vec::with_capacity(lines) });
     let mut split = spec.content[a..z].split('\n');
     // The run being gathered: its first byte, last byte, height, width, lines and last flow.
@@ -100,7 +100,7 @@ pub(super) fn key_paragraphs(spec: &TextInput<'_>, layout_spans: &[Span], style_
         let last_flow = run.map(|r| r.5).or_else(|| found.last().map(|f| f.2)).unwrap_or(start_flow);
         if let Some(r) = runs {
             // A measure of the narrowest width is never shown: none of its lines needs shaping.
-            let near = r.edit && !r.ascii.narrow(r.max_width) && (j < r.eager.0 || j + r.eager.1 >= lines);
+            let near = r.edit && !(!spec.wrap_anywhere && r.ascii.narrow(r.max_width)) && (j < r.eager.0 || j + r.eager.1 >= lines);
             let has_span = if layout_spans.is_empty() {
                 false
             } else if disjoint_spans {
@@ -118,7 +118,7 @@ pub(super) fn key_paragraphs(spec: &TextInput<'_>, layout_spans: &[Span], style_
             let flow = forced.or_else(|| letter().then_some(Flow::Ltr)).unwrap_or(last_flow);
             let fits = if near || has_span || words.is_empty() || printable == Some(false) || (spec.by_line && flow == Flow::Rtl) {
                 None
-            } else if r.ascii.narrow(r.max_width) {
+            } else if !spec.wrap_anywhere && r.ascii.narrow(r.max_width) {
                 spec.hanging_indent.is_none().then(|| r.ascii.narrowest(words, floor)).flatten()
             } else {
                 r.ascii.one_line(words, r.max_width, floor, printable == Some(true))

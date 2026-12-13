@@ -784,6 +784,8 @@ impl TextSystem {
                     .with_unconstrained(max_width.is_none()),
             );
             self.shapes.insert(shape_key, key);
+        } else if keep == Keep::Owned && recycled_cap > 0 {
+            self.layouts.remember_owned_cap(&l, text.len(), recycled_cap);
         }
         l
     }
