@@ -289,6 +289,10 @@ impl RuntimeCore {
         self.text.end_commit();
         self.commit.text_epoch = self.text.text_epoch();
         self.commit.memo.committed_text_epoch = self.commit.text_epoch;
+        #[cfg(debug_assertions)]
+        if self.commit.relayout {
+            self.warn_resize_overflows();
+        }
         self.commit.dirty = false;
         self.commit.relayout = false;
         self.clear_a11y_activation_build();

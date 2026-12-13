@@ -4,12 +4,14 @@ use super::*;
 
 pub(crate) mod inspect;
 mod occluders;
+mod overflow;
 mod queries;
 mod role_query;
 pub use inspect::{FlexAlign, FlexInfo, FlexJustify, FrameDamage, PresentedDamage};
 pub(in crate::runtime) use inspect::LastDamage;
 pub(in crate::runtime) use occluders::tooltip_occluder;
 pub use occluders::Occluder;
+pub use overflow::{OverflowKind, OverflowWarning};
 pub use queries::ClickError;
 pub use role_query::RoleQueryError;
 

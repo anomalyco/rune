@@ -393,6 +393,24 @@ impl<S: 'static> Runtime<S> {
     #[inline(always)]
     pub fn presented_focus_key(&self) -> Option<&str> { self.core().presented_focus_key() }
 
+    /// On-demand horizontal layout overflow inspection over the live committed element tree.
+    ///
+    /// Reports [`OverflowKind::Escape`] (outermost element extending more than `1.0` pt past its
+    /// parent, skipping scroll/clip/overlay/portal/zero-width/mark exemptions),
+    /// [`OverflowKind::UnwrappedText`] (unwrapped, untruncated, unclamped text wider than its
+    /// content box), and [`OverflowKind::UnbreakableWord`] (wrapped text or multi-line input with
+    /// a line wider than its box; single-line inputs are exempt). The same warning messages are
+    /// appended to headless `--tree` `"warnings"`.
+    #[inline(always)]
+    pub fn overflow_warnings(&self) -> Vec<OverflowWarning> { self.core().overflow_warnings() }
+
+    /// Opt-in check for editable text fields left at the 280 pt default width inside an explicit
+    /// `role="group"` field container (such as `Field`) whose content width differs from 280 pt,
+    /// or inside a vertical flex column at least 560 pt wide. Kept separate from
+    /// [`Self::overflow_warnings`] and default `--tree` `"warnings"`.
+    #[inline(always)]
+    pub fn default_width_warnings(&self) -> Vec<String> { self.core().default_width_warnings() }
+
     #[inline(always)]
     pub(crate) fn backdrop_dark(&self) -> Option<bool> { self.core().backdrop_dark() }
 
