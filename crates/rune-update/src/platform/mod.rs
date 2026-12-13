@@ -33,6 +33,15 @@ impl StageStep {
     }
 }
 
+/// Structured metadata from the most recent failed apply attempt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LastApplyFailure {
+    pub version: String,
+    pub digest: Option<String>,
+    pub kind: crate::store::ApplyFailureKind,
+    pub message: String,
+}
+
 /// Callback hearing staging step progress `(step, bytes_done, bytes_total)`.
 pub type Report<'a> = &'a dyn Fn(StageStep, u64, u64);
 
@@ -85,6 +94,22 @@ pub trait Platform: Send + Sync + 'static {
     }
 
     fn take_last_error(&self) -> Option<String> {
+        None
+    }
+
+    /// Consumes structured failure metadata from the most recent failed apply attempt, defaulting
+    /// to [`Self::take_last_error`] classified as [`crate::store::ApplyFailureKind::MechanismBlocked`].
+    fn take_last_apply_failure(&self) -> Option<LastApplyFailure> {
+        self.take_last_error().map(|message| LastApplyFailure {
+            version: String::new(),
+            digest: None,
+            kind: crate::store::ApplyFailureKind::MechanismBlocked,
+            message,
+        })
+    }
+
+    /// Version and optional SHA-256 digest of the active staged or checked release candidate.
+    fn pending_version_digest(&self) -> Option<(String, Option<String>)> {
         None
     }
 }

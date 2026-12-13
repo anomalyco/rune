@@ -472,3 +472,32 @@ fn split_colon(raw: &str) -> Vec<String> {
         .map(str::to_owned)
         .collect()
 }
+
+pub(super) struct UnconfiguredFeed;
+
+impl crate::feed::Feed for UnconfiguredFeed {
+    fn id(&self) -> &str {
+        "unconfigured"
+    }
+    fn check(
+        &self,
+        _ctx: &crate::feed::CheckCtx<'_>,
+    ) -> Result<crate::feed::FeedOutcome, crate::model::UpdateError> {
+        Err(crate::model::UpdateError::unsupported(
+            "no feed/transport configured; construct Linux via Linux::new(...)",
+        ))
+    }
+}
+
+pub(super) struct UnconfiguredTransport;
+
+impl crate::transport::Transport for UnconfiguredTransport {
+    fn get(
+        &self,
+        _req: &crate::transport::HttpRequest,
+    ) -> Result<crate::transport::HttpResponse, crate::transport::TransportError> {
+        Err(crate::transport::TransportError::Policy(
+            "no HTTP transport configured for default Linux platform".into(),
+        ))
+    }
+}

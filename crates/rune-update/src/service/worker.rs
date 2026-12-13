@@ -12,9 +12,9 @@ use rune_core::Waker;
 use rune_core::time::{Instant, now};
 
 use crate::hooks::UpdateHooks;
-use crate::machine::{Attempt, Event};
+use crate::machine::{Attempt, Event, Target};
 use crate::platform::{Platform, StageStep};
-use crate::store::UpdateStore;
+use crate::store::{ApplyFailureKind, FailedApply, StoreData, UpdateStore};
 
 use super::{MakePlatform, Progress};
 
@@ -22,14 +22,16 @@ pub(super) enum Job {
     Init(MakePlatform),
     Check(Attempt),
     Stage(Attempt),
-    Install(Attempt),
+    Install(Attempt, Option<String>),
     External(Attempt, String),
     PersistReady(String),
     PersistClear,
 }
 
 pub(super) enum Message {
-    Started(Arc<dyn Platform>, Event),
+    Started(Arc<dyn Platform>, Event, Option<FailedApply>),
+    CandidateDigest(String, Option<String>),
+    FailedApply(Option<FailedApply>),
     Tick,
     Event(Event),
 }
@@ -59,6 +61,20 @@ impl TickTarget {
         wake_all(&self.wakers);
         true
     }
+}
+
+fn schedule_first_tick(target: TickTarget, initial_delay: Duration) {
+    if target.is_stopped() {
+        return;
+    }
+    if initial_delay.is_zero() {
+        let next_interval = target.interval;
+        if target.send_tick() {
+            schedule_tick(target, next_interval);
+        }
+        return;
+    }
+    schedule_tick(target, initial_delay);
 }
 
 fn schedule_tick(target: TickTarget, delay: Duration) {
@@ -117,14 +133,35 @@ impl Worker {
                     self.send(Message::Event(Event::Unavailable));
                     return ControlFlow::Break(());
                 };
-                let persisted = match self.store.load() {
-                    Ok(data) => data.ready_version.filter(|v| !v.is_empty()),
+                let mut data = match self.store.load() {
+                    Ok(d) => d,
                     Err(err) => {
                         eprintln!("updater: failed to load persisted state: {err}");
-                        None
+                        StoreData::default()
                     }
                 };
-                let last_error = platform.take_last_error();
+                let mut dirty = data.clear_failed_apply_if_succeeded(platform.version());
+                let last_failure = platform.take_last_apply_failure();
+                if let Some(ref failure) = last_failure
+                    && !failure.version.is_empty()
+                    && failure.version != platform.version()
+                {
+                    data.record_apply_failure(
+                        &failure.version,
+                        failure.digest.as_deref(),
+                        failure.kind,
+                    );
+                    if failure.kind == ApplyFailureKind::ReplacementCrashed
+                        && data.ready_version.as_deref() == Some(failure.version.as_str())
+                    {
+                        data.ready_version = None;
+                    }
+                    dirty = true;
+                }
+                if dirty && let Err(err) = self.store.save(&data) {
+                    eprintln!("updater: failed to persist apply failure state: {err}");
+                }
+                let persisted = data.ready_version.filter(|v| !v.is_empty());
                 if !self.send(Message::Started(
                     platform.clone(),
                     Event::Started {
@@ -132,16 +169,17 @@ impl Worker {
                         persisted,
                         external: platform.external(),
                     },
+                    data.failed_apply,
                 )) {
                     return ControlFlow::Break(());
                 }
-                if let Some(err) = last_error
-                    && !self.send(Message::Event(Event::ApplyFailed(err)))
+                if let Some(failure) = last_failure
+                    && !self.send(Message::Event(Event::ApplyFailed(failure.message)))
                 {
                     return ControlFlow::Break(());
                 }
                 *slot = Some(platform);
-                schedule_tick(
+                schedule_first_tick(
                     TickTarget {
                         messages: self.messages.clone(),
                         wakers: self.wakers.clone(),
@@ -157,7 +195,15 @@ impl Worker {
                     return ControlFlow::Break(());
                 };
                 let event = match platform.check() {
-                    Ok(target) => Event::CheckSucceeded(a, target),
+                    Ok(target) => {
+                        if let Some(Target::Restart(ref ver)) = target
+                            && let Some((pv, digest)) = platform.pending_version_digest()
+                            && pv == *ver
+                        {
+                            let _ = self.send(Message::CandidateDigest(pv, digest));
+                        }
+                        Event::CheckSucceeded(a, target)
+                    }
                     Err(e) => Event::CheckFailed(a, e),
                 };
                 let ok = self.send(Message::Event(event));
@@ -188,17 +234,45 @@ impl Worker {
                     ControlFlow::Break(())
                 }
             }
-            Job::Install(a) => {
+            Job::Install(a, target_version) => {
                 let Some(platform) = slot.as_ref() else {
                     return ControlFlow::Break(());
                 };
+                let pending = platform.pending_version_digest();
                 let event = match platform.install() {
                     Ok(()) => Event::RestartSucceeded(a),
-                    Err(e) => match platform.fallback_download_url() {
-                        Some(url) => Event::RestartFallback(a, url, e),
-                        None if !platform.has_staged() => Event::RestartInvalidated(a, e),
-                        None => Event::RestartFailed(a, e),
-                    },
+                    Err(e) => {
+                        let classified = platform.take_last_apply_failure();
+                        let kind = classified
+                            .as_ref()
+                            .map_or(ApplyFailureKind::MechanismBlocked, |f| f.kind);
+                        let (ver, digest) = if let Some(ref f) = classified
+                            && !f.version.is_empty()
+                        {
+                            (Some(f.version.clone()), f.digest.clone())
+                        } else if let Some((pv, pd)) = pending {
+                            (Some(pv), pd)
+                        } else {
+                            (target_version, None)
+                        };
+                        if let Some(ref v) = ver
+                            && !v.is_empty()
+                            && v != platform.version()
+                            && let Ok(mut data) = self.store.load()
+                        {
+                            data.record_apply_failure(v, digest.as_deref(), kind);
+                            if self.store.save(&data).is_ok() {
+                                let _ = self.send(Message::FailedApply(data.failed_apply));
+                            }
+                        }
+                        match platform.fallback_download_url() {
+                            Some(url) if kind == ApplyFailureKind::MechanismBlocked => {
+                                Event::RestartFallback(a, url, e)
+                            }
+                            _ if !platform.has_staged() => Event::RestartInvalidated(a, e),
+                            _ => Event::RestartFailed(a, e),
+                        }
+                    }
                 };
                 if self.send(Message::Event(event)) {
                     ControlFlow::Continue(())

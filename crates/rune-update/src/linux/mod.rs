@@ -636,7 +636,15 @@ impl Platform for Linux {
             .lock()
             .ok()
             .is_some_and(|slot| slot.as_deref() == Some(cand.offer.version.as_str()));
-        if failed_same {
+        let mechanism_blocked = !external_url.is_empty()
+            && self.installed_exe_path().is_some_and(|p| p.is_file())
+            && self
+                .engine
+                .store()
+                .load()
+                .ok()
+                .is_some_and(|d| d.is_mechanism_blocked(&cand.offer.version));
+        if failed_same || mechanism_blocked {
             return Ok(Some(external()));
         }
 
@@ -721,37 +729,29 @@ impl Platform for Linux {
     fn relaunches(&self) -> bool {
         false
     }
-
     fn supports_install_on_quit(&self) -> bool {
         self.is_in_place()
     }
-
     fn installs_on_quit(&self) -> bool {
         self.is_in_place() && self.cfg.updater.install_on_quit
     }
-
     fn install_on_quit(&self) {
         if self.is_in_place() {
             self.hand_off(false).ok();
         }
     }
-
     fn auto_install(&self) -> bool {
         self.cfg.updater.auto_install_on_ready
     }
-
     fn external(&self) -> bool {
         true
     }
-
     fn external_install(&self, url: &str) -> Result<(), String> {
         detect::open_external_url(url, self.hooks.as_ref())
     }
-
     fn external_install_system(&self, url: &str) -> Result<(), String> {
         detect::open_external_url_system(url)
     }
-
     fn fallback_download_url(&self) -> Option<String> {
         if !self.is_in_place() {
             return None;
@@ -759,13 +759,27 @@ impl Platform for Linux {
         let cand = self.last_candidate.lock().ok()?.clone();
         self.resolve_external_url(cand.as_ref())
     }
-
     fn has_staged(&self) -> bool {
         self.staged.lock().ok().is_some_and(|s| s.is_some())
     }
-
     fn take_last_error(&self) -> Option<String> {
         receipt::take_apply_failure(&self.updates)
+    }
+
+    fn take_last_apply_failure(&self) -> Option<crate::platform::LastApplyFailure> {
+        receipt::take_apply_failure_info(&self.updates)
+    }
+
+    fn pending_version_digest(&self) -> Option<(String, Option<String>)> {
+        if let Ok(g) = self.staged.lock()
+            && let Some(ref s) = *g
+        {
+            return Some((s.version.clone(), Some(s.sha256.clone())));
+        }
+        let g = self.last_candidate.lock().ok()?;
+        let c = g.as_ref()?;
+        let sha = c.offer.payload.as_ref().map(|p| p.checksum.to_hex());
+        Some((c.offer.version.clone(), sha))
     }
 }
 

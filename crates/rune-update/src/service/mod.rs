@@ -21,7 +21,7 @@ use crate::platform::{Platform, StageStep};
 use crate::schedule::{
     AutoCheckEffect, AutoCheckEvent, AutoCheckState, StageBackoff, ready_refresh_interval,
 };
-use crate::store::{MemoryUpdateStore, UpdateStore};
+use crate::store::{FailedApply, MemoryUpdateStore, UpdateStore};
 
 mod worker;
 
@@ -112,6 +112,8 @@ pub struct UpdaterService {
     install_on_quit_opt_in: bool,
     auto_check: AutoCheckState,
     stage_backoff: StageBackoff,
+    failed_apply: Option<FailedApply>,
+    active_digest: Option<(String, Option<String>)>,
     handoff_quit: bool,
     install_on_quit_active: bool,
     quit_handle: Option<std::thread::JoinHandle<()>>,
@@ -195,6 +197,8 @@ impl UpdaterService {
             install_on_quit_opt_in: config.install_on_quit,
             auto_check: AutoCheckState::default(),
             stage_backoff: StageBackoff::Ready,
+            failed_apply: None,
+            active_digest: None,
             handoff_quit: false,
             install_on_quit_active: false,
             quit_handle: None,
@@ -248,6 +252,37 @@ impl UpdaterService {
 
     pub fn take_apply_error(&mut self) -> Option<String> {
         self.apply_error.take()
+    }
+
+    /// Last persisted failed-apply classification and strike count, if any.
+    pub fn failed_apply(&self) -> Option<&FailedApply> {
+        self.failed_apply.as_ref()
+    }
+
+    fn ready_version_now(&self) -> Option<&str> {
+        match &self.snapshot.state {
+            View::Ready(v) => Some(v.as_str()),
+            _ => None,
+        }
+    }
+
+    fn is_build_quarantined(&self, version: &str) -> bool {
+        let Some(ref failed) = self.failed_apply else {
+            return false;
+        };
+        let digest = self
+            .active_digest
+            .as_ref()
+            .filter(|(v, _)| v == version)
+            .and_then(|(_, d)| d.clone())
+            .or_else(|| {
+                self.platform
+                    .get()
+                    .and_then(|p| p.pending_version_digest())
+                    .filter(|(v, _)| v == version)
+                    .and_then(|(_, d)| d)
+            });
+        failed.is_quarantined(version, digest.as_deref())
     }
 
     pub fn check(&mut self) -> Ticket {
@@ -321,6 +356,9 @@ impl UpdaterService {
             || (!self.handoff_quit
                 && !machine::is_relaunch_handoff_active(&self.state)
                 && machine::can_install_on_quit(&self.state)
+                && !self
+                    .ready_version_now()
+                    .is_some_and(|v| self.is_build_quarantined(v))
                 && self
                     .platform
                     .get()
@@ -375,11 +413,18 @@ impl UpdaterService {
         let had_pending_quit = self.pending_quit_attempt.is_some();
         loop {
             match self.messages.try_recv() {
-                Ok(Message::Started(platform, event)) => {
+                Ok(Message::Started(platform, event, failed_apply)) => {
                     self.snapshot.version = platform.version().to_owned();
+                    self.failed_apply = failed_apply;
                     self.platform.set(platform).ok();
                     self.revision += 1;
                     self.dispatch(event);
+                }
+                Ok(Message::CandidateDigest(ver, digest)) => {
+                    self.active_digest = Some((ver, digest));
+                }
+                Ok(Message::FailedApply(failed_apply)) => {
+                    self.failed_apply = failed_apply;
                 }
                 Ok(Message::Tick) => {
                     if self.auto_check_enabled {
@@ -409,6 +454,7 @@ impl UpdaterService {
         }
         if (self.auto_install_on_ready || self.platform.get().is_some_and(|p| p.auto_install()))
             && let View::Ready(ref ver) = self.snapshot.state
+            && !self.is_build_quarantined(ver)
             && self.auto_install_attempted_version.as_deref() != Some(ver.as_str())
         {
             self.auto_install_attempted_version = Some(ver.clone());
@@ -551,7 +597,11 @@ impl UpdaterService {
             Event::CheckSucceeded(attempt, Some(machine::Target::Restart(version)))
                 if self.scheduled_check_only(*attempt) =>
             {
-                if let Some(reason) = self.stage_backoff.blocks(version, now()).map(str::to_owned) {
+                if self.is_build_quarantined(version) {
+                    event = Event::CheckSucceeded(*attempt, None);
+                } else if let Some(reason) =
+                    self.stage_backoff.blocks(version, now()).map(str::to_owned)
+                {
                     event = Event::CheckFailed(*attempt, reason);
                 }
             }
@@ -624,8 +674,12 @@ impl UpdaterService {
             }
             Effect::Restart(a) => {
                 self.pending_quit_attempt = None;
+                let target_ver = match &self.state {
+                    State::Installing { info, .. } => Some(info.version.clone()),
+                    _ => self.ready_version_now().map(str::to_owned),
+                };
                 self.hooks.on_before_handoff(HandoffKind::Relaunch);
-                self.send(Job::Install(a));
+                self.send(Job::Install(a, target_ver));
             }
             Effect::External(a, url) => self.send(Job::External(a, url)),
             Effect::Cancel(_) => {}
@@ -673,7 +727,7 @@ impl UpdaterService {
                 Job::Init(_) => Event::Unavailable,
                 Job::Check(a) => Event::CheckFailed(a, reason),
                 Job::Stage(a) => Event::StageFailed(a, reason),
-                Job::Install(a) => Event::RestartFailed(a, reason),
+                Job::Install(a, _) => Event::RestartFailed(a, reason),
                 Job::External(a, _) => Event::ExternalFailed(a, reason),
                 Job::PersistReady(_) | Job::PersistClear => return,
             };

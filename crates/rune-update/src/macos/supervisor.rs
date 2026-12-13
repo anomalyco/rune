@@ -211,6 +211,13 @@ pub fn run_supervisor(
         },
     );
 
+    use crate::store::ApplyFailureKind;
+    let digest = (!a.sha256.is_empty()).then_some(a.sha256.as_str());
+    let mut failure_kind = ApplyFailureKind::MechanismBlocked;
+    let record_fail = |kind: ApplyFailureKind, msg: &str| {
+        receipt::record_apply_failure_classified(&a.updates, &a.version, digest, kind, msg);
+    };
+
     loop {
         match effect {
             HandoffEffect::WaitOldExit { .. } => {
@@ -220,6 +227,7 @@ pub fn run_supervisor(
                     timing.log(&format!("process {} exited", a.wait));
                     HandoffEvent::OldPidExited
                 } else {
+                    failure_kind = ApplyFailureKind::MechanismBlocked;
                     HandoffEvent::OldPidTimeout
                 };
                 effect = step(&mut state, next_ev);
@@ -257,6 +265,7 @@ pub fn run_supervisor(
                     }
                     Err(e) => {
                         timing.log(&format!("swap failed: {e}"));
+                        failure_kind = ApplyFailureKind::MechanismBlocked;
                         HandoffEvent::SwapFailed(e)
                     }
                 };
@@ -353,6 +362,7 @@ pub fn run_supervisor(
                         timing.log(&format!(
                             "replacement failed before Frame 1 ({reason}); rolling back to previous bundle"
                         ));
+                        failure_kind = ApplyFailureKind::ReplacementCrashed;
                         HandoffEvent::ChildFailedBeforeFrame(reason)
                     }
                 };
@@ -410,6 +420,7 @@ pub fn run_supervisor(
                         timing.log(&format!(
                             "NSWorkspace launch failed ({err}); rolling back to previous bundle"
                         ));
+                        failure_kind = ApplyFailureKind::MechanismBlocked;
                         HandoffEvent::NsWorkspaceOpenFailed(err)
                     }
                 };
@@ -433,6 +444,7 @@ pub fn run_supervisor(
                         timing.log(&format!(
                             "NSWorkspace fallback pid {pid} failed startup check ({why}); rolling back"
                         ));
+                        failure_kind = ApplyFailureKind::ReplacementCrashed;
                         HandoffEvent::NsWorkspaceCrashed(why)
                     }
                 };
@@ -453,7 +465,7 @@ pub fn run_supervisor(
                 drop(ready_pipe);
                 // Persist the error receipt BEFORE rolling back / reopening so the restored app
                 // reads the failure immediately on boot.
-                receipt::record_apply_failure(&a.updates, &a.version, &reason);
+                record_fail(failure_kind, &reason);
                 let rb_res = match &state {
                     HandoffState::RollingBack { swap, .. } => bundle::rollback_swap(swap),
                     _ => Err("invalid state for RollbackBundle".to_owned()),
@@ -496,7 +508,7 @@ pub fn run_supervisor(
                 rollback_error,
             } => {
                 let full = format!("{reason} (rollback also failed: {rollback_error})");
-                receipt::record_apply_failure(&a.updates, &a.version, &full);
+                record_fail(ApplyFailureKind::RollbackFailed, &full);
                 timing.collect_warm(warm_done.as_ref());
                 timing.flush_json(false, Some(&full));
                 return 1;
@@ -504,7 +516,7 @@ pub fn run_supervisor(
 
             HandoffEffect::FailBeforeSwap { reason, reopen_old } => {
                 timing.log(&reason);
-                receipt::record_apply_failure(&a.updates, &a.version, &reason);
+                record_fail(failure_kind, &reason);
                 if reopen_old {
                     ls_fallback::drain_launch_services(
                         a.wait,
@@ -584,7 +596,7 @@ pub fn run_supervisor(
                         ));
                     }
                 }
-                receipt::record_apply_failure(&a.updates, &a.version, reason);
+                record_fail(ApplyFailureKind::MechanismBlocked, reason);
                 timing.log(reason);
                 timing.collect_warm(warm_done.as_ref());
                 timing.flush_json(false, Some(reason));
@@ -605,7 +617,14 @@ fn abort_unreaped(
         "{context}; child pid {pid} did not confirm termination after SIGKILL (preserving backup without racing live child)"
     );
     timing.log(&msg);
-    receipt::record_apply_failure(&a.updates, &a.version, &msg);
+    let digest = (!a.sha256.is_empty()).then_some(a.sha256.as_str());
+    receipt::record_apply_failure_classified(
+        &a.updates,
+        &a.version,
+        digest,
+        crate::store::ApplyFailureKind::RollbackFailed,
+        &msg,
+    );
     timing.collect_warm(warm_done);
     timing.flush_json(false, Some(&msg));
     1

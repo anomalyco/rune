@@ -13,10 +13,11 @@ use std::sync::atomic::Ordering;
 
 use super::LinuxUpdateConfig;
 use super::appimage;
-use super::clone::{LinuxCloner, sanitize_file_mode};
+use super::clone::LinuxCloner;
 use super::dirfd::{self, VerifiedDir};
 use super::unpacked::{
-    ICON_SIZES, INSTALL_RECEIPT_NAME, INSTALL_SCHEMA, INSTALL_SEQ, InstallReceipt, now_unix_secs,
+    ICON_SIZES, INSTALL_RECEIPT_NAME, INSTALL_SCHEMA, INSTALL_SEQ, InstallReceipt,
+    copy_optional_file, copy_packaged_desktop, discover_source_share, now_unix_secs,
     read_install_receipt, sync_tree_binaries, write_install_receipt,
 };
 use super::xdg;
@@ -237,6 +238,16 @@ pub fn is_forbidden_prefix_with_env(
         }
     }
 
+    overlaps_forbidden_data_dirs(&norm, &posix, home.as_deref(), &xdg_dirs, cfg)
+}
+
+fn overlaps_forbidden_data_dirs(
+    norm: &Path,
+    posix: &Path,
+    home: Option<&Path>,
+    xdg_dirs: &[PathBuf],
+    cfg: &LinuxUpdateConfig,
+) -> bool {
     for raw in &cfg.forbidden_data_dirs {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
@@ -244,23 +255,127 @@ pub fn is_forbidden_prefix_with_env(
         }
         let cand = Path::new(trimmed);
         if cand.is_absolute() {
-            if paths_overlap_resolved(&norm, &posix, cand) {
+            if paths_overlap_resolved(norm, posix, cand) {
                 return true;
             }
             continue;
         }
-        if let Some(ref h) = home
-            && paths_overlap_resolved(&norm, &posix, &h.join(cand))
+        if let Some(h) = home
+            && paths_overlap_resolved(norm, posix, &h.join(cand))
         {
             return true;
         }
-        for base in &xdg_dirs {
-            if paths_overlap_resolved(&norm, &posix, &base.join(cand)) {
-                return true;
-            }
+        if xdg_dirs
+            .iter()
+            .any(|base| paths_overlap_resolved(norm, posix, &base.join(cand)))
+        {
+            return true;
         }
     }
     false
+}
+
+/// Narrowly allows updating, detecting, or uninstalling an **already-existing, receipt-backed**
+/// `$XDG_DATA_HOME/<legacy_xdg_data_app_dir>` install when `prefix` matches that exact directory,
+/// carries a valid channel-matching `install.json`, contains zero user-data sentinels, and never
+/// overlaps any forbidden user-data or non-data XDG directory. Fresh installs are always refused.
+pub(super) fn is_allowed_existing_legacy_xdg_install(
+    prefix: &Path,
+    cfg: &LinuxUpdateConfig,
+    xdg_paths: Option<&xdg::XdgPaths>,
+) -> bool {
+    is_allowed_existing_legacy_xdg_install_with_env(prefix, cfg, xdg_paths, rune_core::env::var_os)
+}
+
+pub(super) fn is_allowed_existing_legacy_xdg_install_with_env(
+    prefix: &Path,
+    cfg: &LinuxUpdateConfig,
+    xdg_paths: Option<&xdg::XdgPaths>,
+    get_env: impl Fn(&str) -> Option<OsString>,
+) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let Some(rel) = cfg
+        .legacy_xdg_data_app_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| {
+            !s.is_empty()
+                && *s != "."
+                && *s != ".."
+                && !s.contains('/')
+                && !s.contains('\\')
+                && !xdg::has_control_chars(Path::new(s))
+        })
+    else {
+        return false;
+    };
+    if !prefix.is_absolute()
+        || xdg::has_control_chars(prefix)
+        || prefix
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+    {
+        return false;
+    }
+    let norm = normalize_lexical(prefix);
+    let Some(posix) = resolve_posix_path(prefix) else {
+        return false;
+    };
+    let home = xdg_paths
+        .map(|p| p.home.clone())
+        .or_else(|| get_env("HOME").map(PathBuf::from))
+        .filter(|h| h.is_absolute());
+    let mut data_homes = Vec::with_capacity(3);
+    for cand in [
+        xdg_paths.map(|p| p.data_home.clone()),
+        get_env("XDG_DATA_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from),
+        home.as_ref().map(|h| h.join(".local/share")),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if cand.is_absolute() && !data_homes.contains(&cand) {
+            data_homes.push(cand);
+        }
+    }
+    let matches_legacy_slot = data_homes.iter().any(|dh| {
+        let expected = dh.join(rel);
+        let exp_lex = normalize_lexical(&expected);
+        resolve_posix_path(&expected).is_some_and(|exp_posix| norm == exp_lex && posix == exp_posix)
+    });
+    if !matches_legacy_slot {
+        return false;
+    }
+    for key in ["XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME"] {
+        if let Some(raw) = get_env(key).filter(|v| !v.is_empty())
+            && paths_overlap_resolved(&norm, &posix, Path::new(&raw))
+        {
+            return false;
+        }
+    }
+    if let Some(ref h) = home {
+        for sub in [".config", ".local/state", ".cache"] {
+            if paths_overlap_resolved(&norm, &posix, &h.join(sub)) {
+                return false;
+            }
+        }
+    }
+    let xdg_dirs = collect_xdg_base_dirs(home.as_deref(), xdg_paths, &get_env);
+    if overlaps_forbidden_data_dirs(&norm, &posix, home.as_deref(), &xdg_dirs, cfg) {
+        return false;
+    }
+    let uid = dirfd::effective_uid();
+    let Ok(meta) = fs::symlink_metadata(prefix) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() || (uid != 0 && meta.uid() != uid) {
+        return false;
+    }
+    !has_user_data_sentinels(prefix, cfg)
+        && read_install_receipt(prefix).is_some_and(|r| cfg.receipt_matches_channel(&r.channel))
 }
 
 fn resolve_prefix(
@@ -282,95 +397,15 @@ fn resolve_prefix(
                 .ok_or_else(|| "could not resolve default install prefix".to_owned())?,
         },
     };
-    if is_forbidden_prefix_in(&prefix, cfg, xdg_paths) {
+    if is_forbidden_prefix_in(&prefix, cfg, xdg_paths)
+        && !is_allowed_existing_legacy_xdg_install(&prefix, cfg, xdg_paths)
+    {
         return Err(format!(
             "refusing unsafe or reserved install prefix {}",
             prefix.display()
         ));
     }
     Ok(prefix)
-}
-
-fn discover_source_share(exe: &Path) -> Option<(PathBuf, bool)> {
-    if let Some(appdir) = rune_core::env::var_os("APPDIR").filter(|v| !v.is_empty()) {
-        let cand = PathBuf::from(appdir).join("usr/share");
-        if cand.is_dir() {
-            return Some((cand, true));
-        }
-    }
-    let bin_dir = exe.parent()?;
-    if bin_dir.file_name() == Some(OsStr::new("bin")) {
-        let cand = bin_dir.parent()?.join("share");
-        if cand.is_dir() {
-            return Some((cand, false));
-        }
-    }
-    None
-}
-
-/// Copies a packaged `.desktop` into `<install_root>/share/applications/`, restoring
-/// `Exec=<pkg> ` -> `Exec=/usr/bin/<pkg> ` when bootstrapped from an AppImage so the file stays
-/// byte-identical to `.tar.zst` for first-update binary delta verification.
-fn copy_packaged_desktop(
-    cloner: &LinuxCloner,
-    src: &Path,
-    dst: &Path,
-    pkg: &str,
-    from_appdir: bool,
-) -> Result<(), String> {
-    if !from_appdir {
-        let _ = copy_optional_file(cloner, src, dst, 0o644)?;
-        return Ok(());
-    }
-    let Ok(meta) = fs::symlink_metadata(src) else {
-        return Ok(());
-    };
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return Ok(());
-    }
-    let raw = fs::read_to_string(src)
-        .map_err(|e| format!("could not read packaged desktop {}: {e}", src.display()))?;
-    let from_prefix = format!("Exec={pkg} ");
-    let to_prefix = format!("Exec=/usr/bin/{pkg} ");
-    let mut normalized = String::with_capacity(raw.len() + 16);
-    for seg in raw.split_inclusive('\n') {
-        if let Some(rest) = seg.strip_prefix(&from_prefix) {
-            normalized.push_str(&to_prefix);
-            normalized.push_str(rest);
-        } else {
-            normalized.push_str(seg);
-        }
-    }
-    let dst_parent = dst
-        .parent()
-        .ok_or_else(|| "desktop file has no parent".to_owned())?;
-    let dst_name = dst
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| "desktop file has invalid name".to_owned())?;
-    xdg::write_file_atomic(dst_parent, dst_name, normalized.as_bytes(), 0o644)
-}
-
-fn copy_optional_file(
-    cloner: &LinuxCloner,
-    src: &Path,
-    dst: &Path,
-    mode: u32,
-) -> Result<bool, String> {
-    let Ok(meta) = fs::symlink_metadata(src) else {
-        return Ok(false);
-    };
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return Ok(false);
-    }
-    if let Some(parent) = dst.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("could not create {}: {e}", parent.display()))?;
-    }
-    cloner
-        .copy_path_or_reflink(src, dst, Some(sanitize_file_mode(mode)))
-        .map_err(|e| format!("could not copy {} -> {}: {e}", src.display(), dst.display()))?;
-    Ok(true)
 }
 
 /// Bootstraps or updates an unpacked user install at `prefix_override` (default
@@ -435,6 +470,14 @@ pub fn install_linux_in(
                         prefix.display()
                     ));
                 };
+                if !cfg.receipt_matches_channel(&prev.channel) {
+                    return Err(format!(
+                        "refusing to replace {} (channel '{}') with '{}' build",
+                        prefix.display(),
+                        prev.channel,
+                        cfg.effective_build_channel()
+                    ));
+                }
                 prev_installed_icons = prev.installed_icons;
             }
             true
@@ -540,9 +583,12 @@ pub fn install_linux_in(
             }
         }
 
+        let channel = cfg
+            .normalize_channel(cfg.effective_build_channel())
+            .to_owned();
         let receipt = InstallReceipt {
             schema: INSTALL_SCHEMA,
-            channel: cfg.updater.feed_channel.clone(),
+            channel,
             installed_at: now_unix_secs(),
             xdg_registered: false,
             installed_icons: prev_installed_icons.clone(),
@@ -625,7 +671,9 @@ pub fn install_linux_in(
         };
         let final_receipt = InstallReceipt {
             schema: INSTALL_SCHEMA,
-            channel: cfg.updater.feed_channel.clone(),
+            channel: cfg
+                .normalize_channel(cfg.effective_build_channel())
+                .to_owned(),
             installed_at: now_unix_secs(),
             xdg_registered: outcome.xdg_registered,
             installed_icons: outcome.installed_icons,
@@ -677,6 +725,14 @@ pub fn uninstall_linux_in(
             prefix.display()
         ));
     };
+    if !cfg.receipt_matches_channel(&receipt.channel) {
+        return Err(format!(
+            "refusing to uninstall {} (channel '{}' does not match '{}' build)",
+            prefix.display(),
+            receipt.channel,
+            cfg.effective_build_channel()
+        ));
+    }
 
     xdg::remove_local_bin_symlink(&prefix, cfg, xdg_paths.map(|p| p.local_bin.as_path()));
     xdg::remove_xdg_registration(

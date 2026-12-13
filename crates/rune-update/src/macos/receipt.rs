@@ -290,12 +290,19 @@ impl StagedBundle {
     }
 }
 
-/// Persisted `apply-error.json` receipt (`v1`-compatible schema).
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+/// Persisted `apply-error.json` receipt (`v1 <-> v2` backward-compatible).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct ApplyError {
     pub version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub digest: Option<String>,
+    #[serde(default)]
+    pub kind: crate::store::ApplyFailureKind,
     pub message: String,
 }
+
+/// Alias matching the cross-platform `ApplyFailure` receipt name.
+pub type ApplyFailure = ApplyError;
 
 pub fn file_id(path: &Path) -> Option<(u64, u64)> {
     let meta = std::fs::metadata(path).ok()?;
@@ -412,6 +419,7 @@ pub fn sync_installed_receipt(
     };
     if file_id(running_exe) == Some((r.dev, r.ino)) {
         if let Ok(mut data) = store.load() {
+            data.clear_failed_apply_if_succeeded(&r.version);
             data.installed_release = Some(InstalledRelease {
                 version: r.version,
                 sha256: r.sha256,
@@ -451,8 +459,29 @@ pub fn write_installed_receipt(updates: &Path, placed_exe: &Path, version: &str,
 }
 
 pub fn record_apply_failure(updates: &Path, version: &str, message: &str) {
+    record_apply_failure_classified(
+        updates,
+        version,
+        None,
+        crate::store::ApplyFailureKind::MechanismBlocked,
+        message,
+    );
+}
+
+pub fn record_apply_failure_classified(
+    updates: &Path,
+    version: &str,
+    digest: Option<&str>,
+    kind: crate::store::ApplyFailureKind,
+    message: &str,
+) {
     let Ok(json) = serde_json::to_vec(&ApplyError {
         version: version.to_owned(),
+        digest: digest
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        kind,
         message: message.to_owned(),
     }) else {
         return;
@@ -464,12 +493,21 @@ pub fn clear_apply_failure(updates: &Path) {
     std::fs::remove_file(updates.join(APPLY_ERROR_RECEIPT)).ok();
 }
 
-pub fn take_apply_failure(updates: &Path) -> Option<String> {
+pub fn take_apply_failure_info(updates: &Path) -> Option<crate::platform::LastApplyFailure> {
     let path = updates.join(APPLY_ERROR_RECEIPT);
     let text = std::fs::read_to_string(&path).ok()?;
     std::fs::remove_file(&path).ok();
     let r: ApplyError = serde_json::from_str(&text).ok()?;
-    Some(format!("Could not install {}: {}", r.version, r.message))
+    Some(crate::platform::LastApplyFailure {
+        message: format!("Could not install {}: {}", r.version, r.message),
+        version: r.version,
+        digest: r.digest.filter(|d| !d.is_empty()),
+        kind: r.kind,
+    })
+}
+
+pub fn take_apply_failure(updates: &Path) -> Option<String> {
+    take_apply_failure_info(updates).map(|f| f.message)
 }
 
 /// Checks whether an administrator turned updates off via `DisableUpdates` in macOS defaults or

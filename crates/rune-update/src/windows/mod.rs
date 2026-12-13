@@ -87,6 +87,7 @@ pub struct WindowsPlatform {
     external_installer_url: Option<String>,
     found: Mutex<Option<FeedCandidate>>,
     pub(super) staged: Mutex<Option<Staged>>,
+    last_install_failure: Mutex<Option<crate::platform::LastApplyFailure>>,
 }
 
 /// Constructs the default [`Platform`] backend for [`crate::platform::make_platform`].
@@ -211,6 +212,7 @@ impl WindowsPlatform {
             external_installer_url,
             found: Mutex::new(None),
             staged: Mutex::new(None),
+            last_install_failure: Mutex::new(None),
         }))
     }
 
@@ -257,7 +259,17 @@ impl WindowsPlatform {
         }) {
             return Ok(None);
         }
-        self.verify_quick(&staged.dir)?;
+        if let Err(e) = self.verify_quick(&staged.dir) {
+            if let Ok(mut slot) = self.last_install_failure.lock() {
+                *slot = Some(crate::platform::LastApplyFailure {
+                    version: staged.version.clone(),
+                    digest: Some(staged.sha256.clone()),
+                    kind: crate::store::ApplyFailureKind::VerificationFailed,
+                    message: e.clone(),
+                });
+            }
+            return Err(e);
+        }
         hand_off_staged(
             &self.root,
             &staged.dir,
@@ -427,6 +439,16 @@ impl Platform for WindowsPlatform {
                             let url = external_url.ok_or_else(missing_url)?;
                             return Ok(Some(Target::External { version, url }));
                         }
+                        if self
+                            .store
+                            .load()
+                            .ok()
+                            .is_some_and(|d| d.is_mechanism_blocked(&version))
+                            && self.root.join(&self.exe_name).is_file()
+                            && let Some(url) = external_url.filter(|u| !u.trim().is_empty())
+                        {
+                            return Ok(Some(Target::External { version, url }));
+                        }
                         Ok(Some(Target::Restart(version)))
                     }
                 }
@@ -576,6 +598,18 @@ impl Platform for WindowsPlatform {
     }
 
     fn take_last_error(&self) -> Option<String> {
+        self.take_last_apply_failure().map(|f| f.message)
+    }
+
+    fn take_last_apply_failure(&self) -> Option<crate::platform::LastApplyFailure> {
+        if let Some(local) = self
+            .last_install_failure
+            .lock()
+            .ok()
+            .and_then(|mut s| s.take())
+        {
+            return Some(local);
+        }
         let installed = receipt::at(
             &self.root,
             &self.exe_name,
@@ -583,12 +617,24 @@ impl Platform for WindowsPlatform {
             self.store.as_ref(),
         )
         .map(|r| r.version);
-        receipt::take_apply_failure_with(
+        receipt::take_apply_failure_info(
             &self.updates_dir,
             &self.config.current_version,
             installed.as_deref(),
-            self.hooks.as_ref(),
+            Some(self.hooks.as_ref()),
         )
+    }
+
+    fn pending_version_digest(&self) -> Option<(String, Option<String>)> {
+        if let Ok(g) = self.staged.lock()
+            && let Some(ref s) = *g
+        {
+            return Some((s.version.clone(), Some(s.sha256.clone())));
+        }
+        let g = self.found.lock().ok()?;
+        let c = g.as_ref()?;
+        let sha = c.offer.payload.as_ref().map(|p| p.checksum.to_hex());
+        Some((c.offer.version.clone(), sha))
     }
 
     fn external(&self) -> bool {
@@ -596,32 +642,15 @@ impl Platform for WindowsPlatform {
     }
 
     fn external_install(&self, url: &str) -> Result<(), String> {
-        crate::platform::open_external_with_hooks(url, self.hooks.as_ref(), open_external_system)
+        crate::platform::open_external_with_hooks(
+            url,
+            self.hooks.as_ref(),
+            plain::open_external_system,
+        )
     }
 
     fn external_install_system(&self, url: &str) -> Result<(), String> {
-        open_external_system(url)
-    }
-}
-
-fn open_external_system(clean: &str) -> Result<(), String> {
-    use std::os::windows::process::CommandExt as _;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let rundll32 = std::env::var_os("SystemRoot")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
-        .join("System32")
-        .join("rundll32.exe");
-    match std::process::Command::new(rundll32)
-        .arg("url.dll,FileProtocolHandler")
-        .arg(clean)
-        .creation_flags(CREATE_NO_WINDOW)
-        .status()
-    {
-        Ok(s) if s.success() => Ok(()),
-        Ok(s) => Err(format!("Could not open the download ({s})")),
-        Err(e) => Err(format!("Could not open the download: {e}")),
+        plain::open_external_system(url)
     }
 }
 

@@ -141,6 +141,7 @@ pub struct MacPlatform {
     install_on_quit_flag: AtomicBool,
     found: Mutex<Option<FeedCandidate>>,
     pub(super) staged: Mutex<Option<Staged>>,
+    last_install_failure: Mutex<Option<crate::platform::LastApplyFailure>>,
 }
 
 impl MacPlatform {
@@ -204,6 +205,7 @@ impl MacPlatform {
             install_on_quit_flag: AtomicBool::new(install_on_quit),
             found: Mutex::new(None),
             staged: Mutex::new(None),
+            last_install_failure: Mutex::new(None),
         })
     }
 
@@ -372,6 +374,14 @@ impl MacPlatform {
             .and_then(|s| s.clone())
             .ok_or_else(|| "No staged update ready to install.".to_owned())?;
         if let Err(e) = self.verify_staged(&staged, relaunch && self.check_gatekeeper()) {
+            if let Ok(mut slot) = self.last_install_failure.lock() {
+                *slot = Some(crate::platform::LastApplyFailure {
+                    version: staged.version.clone(),
+                    digest: Some(staged.sha256.clone()),
+                    kind: crate::store::ApplyFailureKind::VerificationFailed,
+                    message: e.clone(),
+                });
+            }
             receipt::clear_staged_receipt(&self.updates_dir);
             std::fs::remove_dir_all(&staged.dir).ok();
             if let Ok(mut slot) = self.staged.lock() {
@@ -448,6 +458,22 @@ impl Platform for MacPlatform {
                 .unwrap_or_default();
             return Ok(Some(Target::External { version, url }));
         }
+        if self
+            .store
+            .load()
+            .ok()
+            .is_some_and(|d| d.is_mechanism_blocked(&version))
+            && self.bundle.path.join(&self.exe_rel).is_file()
+        {
+            let dmg_target = self.external_target_slug(plat);
+            if let Some(url) = engine
+                .external_download_url_for(Some(&cand), &dmg_target, true)
+                .map(|u| u.trim().to_owned())
+                .filter(|u| !u.is_empty())
+            {
+                return Ok(Some(Target::External { version, url }));
+            }
+        }
         if let Ok(mut slot) = self.found.lock() {
             *slot = Some(*cand);
         }
@@ -513,6 +539,33 @@ impl Platform for MacPlatform {
     }
     fn take_last_error(&self) -> Option<String> {
         receipt::take_apply_failure(&self.updates_dir).map(|raw| self.hooks.format_error(&raw))
+    }
+
+    fn take_last_apply_failure(&self) -> Option<crate::platform::LastApplyFailure> {
+        if let Some(local) = self
+            .last_install_failure
+            .lock()
+            .ok()
+            .and_then(|mut s| s.take())
+        {
+            return Some(local);
+        }
+        receipt::take_apply_failure_info(&self.updates_dir).map(|mut f| {
+            f.message = self.hooks.format_error(&f.message);
+            f
+        })
+    }
+
+    fn pending_version_digest(&self) -> Option<(String, Option<String>)> {
+        if let Ok(g) = self.staged.lock()
+            && let Some(ref s) = *g
+        {
+            return Some((s.version.clone(), Some(s.sha256.clone())));
+        }
+        let g = self.found.lock().ok()?;
+        let c = g.as_ref()?;
+        let sha = c.offer.payload.as_ref().map(|p| p.checksum.to_hex());
+        Some((c.offer.version.clone(), sha))
     }
 }
 

@@ -11,6 +11,60 @@ use serde::{Deserialize, Serialize};
 use crate::model::UpdateError;
 use crate::trust::SequenceState;
 
+/// Classified cause of a failed update apply attempt, persisted across launches to drive
+/// crash quarantine (`ReplacementCrashed`) and the 2-strike installer escape hatch
+/// (`MechanismBlocked`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApplyFailureKind {
+    #[default]
+    MechanismBlocked,
+    ReplacementCrashed,
+    VerificationFailed,
+    RollbackFailed,
+}
+
+/// Persisted counter and classification for the most recent failed apply target.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FailedApply {
+    pub version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub digest: Option<String>,
+    pub count: u8,
+    #[serde(default)]
+    pub kind: ApplyFailureKind,
+}
+
+impl FailedApply {
+    /// Returns `true` when this record targets `version` and (when both carry non-empty digests)
+    /// matches `digest` case-insensitively.
+    pub fn matches_build(&self, version: &str, digest: Option<&str>) -> bool {
+        if self.version != version {
+            return false;
+        }
+        let query = digest.map(str::trim).filter(|s| !s.is_empty());
+        match (self.digest.as_deref().filter(|s| !s.is_empty()), query) {
+            (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+            _ => true,
+        }
+    }
+
+    /// Returns `true` when this exact build is quarantined after a replacement crash.
+    pub fn is_quarantined(&self, version: &str, digest: Option<&str>) -> bool {
+        self.kind == ApplyFailureKind::ReplacementCrashed
+            && self.count >= 1
+            && self.matches_build(version, digest)
+    }
+
+    /// Returns `true` when the in-place apply mechanism has failed at least twice for `version`
+    /// with an intact previous install, qualifying for manual installer fallback.
+    pub fn is_mechanism_blocked(&self, version: &str) -> bool {
+        self.kind == ApplyFailureKind::MechanismBlocked
+            && self.count >= 2
+            && self.version == version
+    }
+}
+
 /// Metadata recording the release currently installed at the target path.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InstalledRelease {
@@ -35,6 +89,8 @@ pub struct StoreData {
     pub staged_bundle: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub installed_bundle: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed_apply: Option<FailedApply>,
 }
 
 impl StoreData {
@@ -45,6 +101,74 @@ impl StoreData {
             .as_ref()
             .filter(|r| r.version == current_version && !r.sha256.is_empty())
             .map(|r| r.sha256.as_str())
+    }
+
+    /// Records or increments `failed_apply` for `(version, digest, kind)`, resetting `count` to
+    /// `1` whenever the target version, non-empty digest, or failure kind changes.
+    pub fn record_apply_failure(
+        &mut self,
+        version: &str,
+        digest: Option<&str>,
+        kind: ApplyFailureKind,
+    ) {
+        let norm_digest = digest
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        match &mut self.failed_apply {
+            Some(prev)
+                if prev.version == version
+                    && prev.kind == kind
+                    && match (
+                        prev.digest.as_deref().filter(|s| !s.is_empty()),
+                        norm_digest.as_deref(),
+                    ) {
+                        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+                        _ => true,
+                    } =>
+            {
+                prev.count = prev.count.saturating_add(1);
+                if prev.digest.is_none() && norm_digest.is_some() {
+                    prev.digest = norm_digest;
+                }
+            }
+            slot => {
+                *slot = Some(FailedApply {
+                    version: version.to_owned(),
+                    digest: norm_digest,
+                    count: 1,
+                    kind,
+                });
+            }
+        }
+    }
+
+    /// Clears `failed_apply` when `current_version` matches the previously failed version
+    /// (meaning that release succeeded on launch). Returns `true` if cleared.
+    pub fn clear_failed_apply_if_succeeded(&mut self, current_version: &str) -> bool {
+        if self
+            .failed_apply
+            .as_ref()
+            .is_some_and(|f| f.version == current_version)
+        {
+            self.failed_apply = None;
+            return true;
+        }
+        false
+    }
+
+    /// Returns `true` when `(version, digest)` is quarantined after a replacement crash.
+    pub fn is_quarantined(&self, version: &str, digest: Option<&str>) -> bool {
+        self.failed_apply
+            .as_ref()
+            .is_some_and(|f| f.is_quarantined(version, digest))
+    }
+
+    /// Returns `true` when `version` hit 2+ `MechanismBlocked` failures with an intact install.
+    pub fn is_mechanism_blocked(&self, version: &str) -> bool {
+        self.failed_apply
+            .as_ref()
+            .is_some_and(|f| f.is_mechanism_blocked(version))
     }
 }
 

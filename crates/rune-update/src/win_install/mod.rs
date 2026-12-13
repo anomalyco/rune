@@ -101,7 +101,7 @@ mod ops {
         let workdir = folders::profile().unwrap_or_else(|| root.to_path_buf());
         let start = folders::programs()
             .ok_or("no Start menu folder")?
-            .join(link_name(spec));
+            .join(spec.shortcut_file_name());
         shortcut::create(
             &start,
             &exe,
@@ -113,7 +113,7 @@ mod ops {
         if desktop_shortcut {
             let desktop = folders::desktop()
                 .ok_or("no Desktop folder")?
-                .join(link_name(spec));
+                .join(spec.shortcut_file_name());
             shortcut::create(
                 &desktop,
                 &exe,
@@ -144,10 +144,11 @@ mod ops {
         let mut refreshed_links = false;
         if exe.is_file() {
             let clsid = spec.toast_activator();
+            let link_file = spec.shortcut_file_name();
             for link in [folders::programs(), folders::desktop()]
                 .into_iter()
                 .flatten()
-                .map(|dir| dir.join(link_name(spec)))
+                .map(|dir| dir.join(&link_file))
             {
                 if shortcut::target_of(&link).is_some_and(|t| same_path(&t, &exe)) {
                     shortcut::stamp_toast_clsid(&link, clsid.as_str())?;
@@ -218,11 +219,8 @@ mod ops {
             folders::desktop(),
             folders::taskbar_pins(),
         ];
-        for link in links
-            .into_iter()
-            .flatten()
-            .map(|dir| dir.join(link_name(spec)))
-        {
+        let link_file = spec.shortcut_file_name();
+        for link in links.into_iter().flatten().map(|dir| dir.join(&link_file)) {
             let ours = shortcut::target_of(&link).is_some_and(|t| same_path(&t, &exe));
             if ours && std::fs::remove_file(&link).is_ok() {
                 done.push(format!("removed {}", link.display()));
@@ -309,10 +307,6 @@ mod ops {
             }
         }
         false
-    }
-
-    fn link_name(spec: &ProductSpec) -> String {
-        format!("{}.lnk", spec.name)
     }
 
     fn size_kb(root: &Path) -> u32 {

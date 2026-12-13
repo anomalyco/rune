@@ -39,11 +39,16 @@ pub fn publish_transacted(
     }
     if let Err(e) = tx.rename(stage, root) {
         drop(tx);
+        if tx_not_supported(&e) {
+            return Err(TransactedError::Unsupported(e));
+        }
         return Err(TransactedError::Failed(e));
     }
-    tx.commit()
-        .map(|()| Mode::Transacted)
-        .map_err(TransactedError::Failed)
+    match tx.commit() {
+        Ok(()) => Ok(Mode::Transacted),
+        Err(e) if tx_not_supported(&e) => Err(TransactedError::Unsupported(e)),
+        Err(e) => Err(TransactedError::Failed(e)),
+    }
 }
 
 /// Attempts a KTM-transacted handle-bound retirement of `old`.
@@ -60,7 +65,9 @@ pub fn retire_transacted(old: &Path, guard_exe: Option<&str>) -> Result<Mode, Tr
         }
         return Err(TransactedError::Failed(e));
     }
-    tx.commit()
-        .map(|()| Mode::Transacted)
-        .map_err(TransactedError::Failed)
+    match tx.commit() {
+        Ok(()) => Ok(Mode::Transacted),
+        Err(e) if tx_not_supported(&e) => Err(TransactedError::Unsupported(e)),
+        Err(e) => Err(TransactedError::Failed(e)),
+    }
 }

@@ -60,15 +60,23 @@ impl Release {
     }
 }
 
-#[derive(Deserialize)]
-struct ApplyFailure {
-    version: String,
-    error: String,
+/// Persisted Windows `apply-error.json` / `apply-failed.json` receipt (`v1 <-> v2`-compatible).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub struct ApplyFailure {
+    pub version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub digest: Option<String>,
+    #[serde(default)]
+    pub kind: crate::store::ApplyFailureKind,
+    pub error: String,
 }
 
 #[derive(Serialize)]
 struct ApplyFailureRef<'a> {
     version: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    digest: Option<&'a str>,
+    kind: crate::store::ApplyFailureKind,
     error: &'a str,
 }
 
@@ -246,6 +254,7 @@ pub fn at(
             if let Ok(value) = serde_json::to_value(&r) {
                 data.installed_bundle = Some(value);
             }
+            data.clear_failed_apply_if_succeeded(&r.version);
             data.installed_release = Some(InstalledRelease {
                 version: r.version.clone(),
                 sha256: r.sha256.clone(),
@@ -265,13 +274,27 @@ pub fn at(
     })
 }
 
-fn write_apply_failure_file(path: &Path, version: &str, error: &str) -> std::io::Result<()> {
+fn write_apply_failure_file(
+    path: &Path,
+    version: &str,
+    digest: Option<&str>,
+    kind: crate::store::ApplyFailureKind,
+    error: &str,
+) -> std::io::Result<()> {
     let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
     let write_res = (|| -> std::io::Result<()> {
         let file = std::fs::File::create(&tmp)?;
         let mut writer = std::io::BufWriter::new(file);
-        serde_json::to_writer(&mut writer, &ApplyFailureRef { version, error })
-            .map_err(std::io::Error::other)?;
+        serde_json::to_writer(
+            &mut writer,
+            &ApplyFailureRef {
+                version,
+                digest: digest.map(str::trim).filter(|s| !s.is_empty()),
+                kind,
+                error,
+            },
+        )
+        .map_err(std::io::Error::other)?;
         writer.flush()
     })();
     if let Err(err) = write_res {
@@ -318,9 +341,41 @@ pub fn default_plain_error(error: &str) -> String {
 /// `updates/apply-failed.json` (`v1`) so a `v1 -> v2` rollback back into `v1` still displays the
 /// failure toast.
 pub fn record_apply_failure(updates: &Path, version: &str, error: &str) {
+    record_apply_failure_classified(
+        updates,
+        version,
+        None,
+        crate::store::ApplyFailureKind::MechanismBlocked,
+        error,
+    );
+}
+
+/// Atomically writes classified failure metadata to both `apply-error.json` (`v2`) and
+/// `apply-failed.json` (`v1`).
+pub fn record_apply_failure_classified(
+    updates: &Path,
+    version: &str,
+    digest: Option<&str>,
+    kind: crate::store::ApplyFailureKind,
+    error: &str,
+) {
     std::fs::create_dir_all(updates).ok();
-    write_apply_failure_file(&updates.join(APPLY_ERROR_FILE), version, error).ok();
-    write_apply_failure_file(&updates.join(LEGACY_APPLY_FAILED_FILE), version, error).ok();
+    write_apply_failure_file(
+        &updates.join(APPLY_ERROR_FILE),
+        version,
+        digest,
+        kind,
+        error,
+    )
+    .ok();
+    write_apply_failure_file(
+        &updates.join(LEGACY_APPLY_FAILED_FILE),
+        version,
+        digest,
+        kind,
+        error,
+    )
+    .ok();
 }
 
 /// Removes both `apply-error.json` and legacy `apply-failed.json` inside `updates`.
@@ -375,16 +430,36 @@ pub fn take_apply_failure(
 
 /// Like [`take_apply_failure`], routing the cleaned error message through
 /// [`crate::hooks::UpdateHooks::format_error`].
+/// Consumes structured failure metadata from `apply-error.json` or legacy `apply-failed.json`.
+pub fn take_apply_failure_info(
+    updates: &Path,
+    running_version: &str,
+    installed_version: Option<&str>,
+    hooks: Option<&dyn crate::hooks::UpdateHooks>,
+) -> Option<crate::platform::LastApplyFailure> {
+    let f = read_apply_failure_raw(updates, running_version, installed_version)?;
+    let clean = default_plain_error(&f.error);
+    let detail = format!("Failed to install update {}: {clean}", f.version);
+    let message = match hooks {
+        Some(h) => h.format_error(&detail),
+        None => detail,
+    };
+    Some(crate::platform::LastApplyFailure {
+        version: f.version,
+        digest: f.digest.filter(|d| !d.is_empty()),
+        kind: f.kind,
+        message,
+    })
+}
+
 pub fn take_apply_failure_with(
     updates: &Path,
     running_version: &str,
     installed_version: Option<&str>,
     hooks: &dyn crate::hooks::UpdateHooks,
 ) -> Option<String> {
-    let f = read_apply_failure_raw(updates, running_version, installed_version)?;
-    let clean = default_plain_error(&f.error);
-    let detail = format!("Failed to install update {}: {clean}", f.version);
-    Some(hooks.format_error(&detail))
+    take_apply_failure_info(updates, running_version, installed_version, Some(hooks))
+        .map(|f| f.message)
 }
 
 /// Append-only microsecond-stamped `updates/apply.log` writer using `rune_core::time::Instant`.

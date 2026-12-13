@@ -85,25 +85,32 @@ fn check(ok: i32) -> io::Result<()> {
     }
 }
 
-/// Returns `true` only for explicit "KTM / TxF unsupported or disabled on this volume" errors.
+/// Returns `true` for Win32 error codes indicating KTM / TxF is unsupported, disabled, or
+/// corrupt on the target volume (including the full `6700..=6899` KTM/TxF/RM/CRM error range).
+pub fn tx_not_supported_code(code: u32) -> bool {
+    (6700..=6899).contains(&code)
+        || matches!(
+            code,
+            ERROR_INVALID_FUNCTION
+                | ERROR_NOT_SUPPORTED
+                | ERROR_CALL_NOT_IMPLEMENTED
+                | ERROR_NOT_SUPPORTED_ON_DAX
+                | ERROR_TRANSACTIONMANAGER_NOT_FOUND
+                | ERROR_TRANSACTIONMANAGER_NOT_ONLINE
+                | ERROR_RM_NOT_ACTIVE
+                | ERROR_RM_DISCONNECTED
+                | ERROR_TRANSACTIONS_UNSUPPORTED_REMOTE
+                | ERROR_TRANSACTIONAL_OPEN_NOT_ALLOWED
+                | ERROR_TRANSACTED_MAPPING_UNSUPPORTED_REMOTE
+        )
+}
+
+/// Returns `true` only for explicit "KTM / TxF unsupported, disabled, or corrupt" errors.
 pub fn tx_not_supported(err: &io::Error) -> bool {
     let Some(code) = err.raw_os_error().and_then(|c| u32::try_from(c).ok()) else {
         return false;
     };
-    matches!(
-        code,
-        ERROR_INVALID_FUNCTION
-            | ERROR_NOT_SUPPORTED
-            | ERROR_CALL_NOT_IMPLEMENTED
-            | ERROR_NOT_SUPPORTED_ON_DAX
-            | ERROR_TRANSACTIONMANAGER_NOT_FOUND
-            | ERROR_TRANSACTIONMANAGER_NOT_ONLINE
-            | ERROR_RM_NOT_ACTIVE
-            | ERROR_RM_DISCONNECTED
-            | ERROR_TRANSACTIONS_UNSUPPORTED_REMOTE
-            | ERROR_TRANSACTIONAL_OPEN_NOT_ALLOWED
-            | ERROR_TRANSACTED_MAPPING_UNSUPPORTED_REMOTE
-    )
+    tx_not_supported_code(code)
 }
 
 #[cfg(any(test, feature = "test-hooks"))]
@@ -556,11 +563,18 @@ pub fn publish_dir(
     }
     if let Err(e) = tx.rename(stage, root) {
         drop(tx);
+        if tx_not_supported(&e) {
+            return publish_plain_with_status(root, stage, previous).map(|()| SwapMode::Plain);
+        }
         return Err((e, PublishFailure::Unchanged));
     }
-    tx.commit()
-        .map(|()| SwapMode::Transacted)
-        .map_err(|e| (e, PublishFailure::Unchanged))
+    if let Err(e) = tx.commit() {
+        if tx_not_supported(&e) {
+            return publish_plain_with_status(root, stage, previous).map(|()| SwapMode::Plain);
+        }
+        return Err((e, PublishFailure::Unchanged));
+    }
+    Ok(SwapMode::Transacted)
 }
 
 /// Retires `old` inside a KTM transaction, falling back to plain handle-bound deletion on
@@ -580,7 +594,13 @@ pub fn retire_dir(old: &Path, guard_exe: Option<&str>) -> io::Result<SwapMode> {
         }
         return Err(e);
     }
-    tx.commit().map(|()| SwapMode::Transacted)
+    match tx.commit() {
+        Ok(()) => Ok(SwapMode::Transacted),
+        Err(e) if tx_not_supported(&e) => {
+            unlink_node(None, old, guard_exe).map(|()| SwapMode::Plain)
+        }
+        Err(e) => Err(e),
+    }
 }
 
 fn is_transient_lock(err: &io::Error) -> bool {

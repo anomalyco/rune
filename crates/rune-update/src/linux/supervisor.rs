@@ -299,7 +299,24 @@ pub fn run_with_argv(
             relaunch: a.relaunch,
         },
     );
+    use crate::store::ApplyFailureKind;
     let mut stderr_buf: Vec<u8> = Vec::new();
+    let digest = (!a.sha256.is_empty()).then_some(a.sha256.as_str());
+    let mut failure_kind = ApplyFailureKind::MechanismBlocked;
+    let record_fail = |kind: ApplyFailureKind, msg: &str| {
+        receipt::record_apply_failure_classified(&a.updates, &a.version, digest, kind, msg);
+    };
+    let classify_swap = |reason: &str| {
+        if reason.contains("SHA-256")
+            || reason.contains("mismatch")
+            || reason.contains("signature")
+            || reason.contains("verification")
+        {
+            ApplyFailureKind::VerificationFailed
+        } else {
+            ApplyFailureKind::MechanismBlocked
+        }
+    };
 
     loop {
         let next_event = match effect {
@@ -349,11 +366,14 @@ pub fn run_with_argv(
                     }
                     Err(SwapError::PreserveStage(reason)) => {
                         timing.log(&reason);
-                        receipt::record_apply_failure(&a.updates, &a.version, &reason);
+                        record_fail(classify_swap(&reason), &reason);
                         timing.flush_json(false, Some(&reason));
                         return 1;
                     }
-                    Err(SwapError::RetireStage(e)) => HandoffEvent::QuitOnlySwapFailed(e),
+                    Err(SwapError::RetireStage(e)) => {
+                        failure_kind = classify_swap(&e);
+                        HandoffEvent::QuitOnlySwapFailed(e)
+                    }
                 }
             }
             HandoffEffect::PrewarmSwapAndSpawn => {
@@ -434,12 +454,13 @@ pub fn run_with_argv(
                     }
                     Err(SwapError::PreserveStage(reason)) => {
                         timing.log(&reason);
-                        receipt::record_apply_failure(&a.updates, &a.version, &reason);
+                        record_fail(classify_swap(&reason), &reason);
                         spawn::write_ctrl_error(a.ctrl_fd, &reason);
                         timing.flush_json(false, Some(&reason));
                         return 1;
                     }
                     Err(SwapError::RetireStage(reason)) => {
+                        failure_kind = classify_swap(&reason);
                         HandoffEvent::SwapOrSpawnFailed { swap: None, reason }
                     }
                 }
@@ -479,10 +500,13 @@ pub fn run_with_argv(
                             tried_extract: true,
                         }
                     }
-                    Err(reason) => HandoffEvent::SwapOrSpawnFailed {
-                        swap: Some(swap),
-                        reason,
-                    },
+                    Err(reason) => {
+                        failure_kind = crate::store::ApplyFailureKind::MechanismBlocked;
+                        HandoffEvent::SwapOrSpawnFailed {
+                            swap: Some(swap),
+                            reason,
+                        }
+                    }
                 }
             }
             HandoffEffect::WaitChildMain { tried_extract } => {
@@ -507,6 +531,7 @@ pub fn run_with_argv(
                         HandoffEvent::ChildEnteredMain
                     }
                     Err(reason) => {
+                        failure_kind = crate::store::ApplyFailureKind::ReplacementCrashed;
                         HandoffEvent::ChildFailedBeforeMain(normalize_pre_main_error(reason))
                     }
                 }
@@ -514,6 +539,7 @@ pub fn run_with_argv(
             HandoffEffect::NotifyParentMainAndWaitOldExit => {
                 #[cfg(any(test, feature = "test-hooks"))]
                 if let Some(msg) = check_supervisor_fault(&crate::fault::FaultSite::AfterMBeforeG) {
+                    failure_kind = crate::store::ApplyFailureKind::MechanismBlocked;
                     effect = step(&mut state, HandoffEvent::CtrlMainFailed(msg));
                     continue;
                 }
@@ -521,6 +547,7 @@ pub fn run_with_argv(
                     timing.log(&format!(
                         "failed sending 'M' to parent ({reason}); aborting handover"
                     ));
+                    failure_kind = crate::store::ApplyFailureKind::MechanismBlocked;
                     HandoffEvent::CtrlMainFailed(reason)
                 } else {
                     timing.mark("helper.ctrl_main_sent");
@@ -529,6 +556,7 @@ pub fn run_with_argv(
                         timing.log(&format!("process {} exited", a.wait));
                         HandoffEvent::OldPidExited
                     } else {
+                        failure_kind = crate::store::ApplyFailureKind::MechanismBlocked;
                         HandoffEvent::OldPidTimeout
                     }
                 }
@@ -558,7 +586,10 @@ pub fn run_with_argv(
                         timing.log("sent 'G' wake token to parked replacement");
                         HandoffEvent::GoSent
                     }
-                    Err(reason) => HandoffEvent::SendGoFailed(reason),
+                    Err(reason) => {
+                        failure_kind = crate::store::ApplyFailureKind::MechanismBlocked;
+                        HandoffEvent::SendGoFailed(reason)
+                    }
                 }
             }
             HandoffEffect::WaitChildFirstFrame => {
@@ -567,6 +598,7 @@ pub fn run_with_argv(
                 };
                 #[cfg(any(test, feature = "test-hooks"))]
                 if let Some(msg) = check_supervisor_fault(&crate::fault::FaultSite::AfterGBeforeR) {
+                    failure_kind = crate::store::ApplyFailureKind::ReplacementCrashed;
                     effect = step(&mut state, HandoffEvent::ChildFailedBeforeFrame(msg));
                     continue;
                 }
@@ -583,7 +615,10 @@ pub fn run_with_argv(
                         timing.log("replacement presented Frame 1 ('R')");
                         HandoffEvent::ChildFrameReady
                     }
-                    Err(reason) => HandoffEvent::ChildFailedBeforeFrame(reason),
+                    Err(reason) => {
+                        failure_kind = crate::store::ApplyFailureKind::ReplacementCrashed;
+                        HandoffEvent::ChildFailedBeforeFrame(reason)
+                    }
                 }
             }
             HandoffEffect::FinalizeSuccess { swap, child } => {
@@ -615,6 +650,7 @@ pub fn run_with_argv(
                     drop(wait_pipe);
                     spawn::reap_or_kill_child(&mut c.child, "pre-'M' abort");
                 }
+                let mut kind = failure_kind;
                 let safe_to_retire = match swap {
                     Some(swap) => match swap.rollback() {
                         Ok(()) => {
@@ -625,6 +661,7 @@ pub fn run_with_argv(
                         Err(rb_err) => {
                             timing.log(&format!("rollback failed: {rb_err}"));
                             reason = format!("{reason}; rollback failed: {rb_err}");
+                            kind = ApplyFailureKind::RollbackFailed;
                             false
                         }
                     },
@@ -633,7 +670,7 @@ pub fn run_with_argv(
                 if safe_to_retire {
                     retire_failed_stage(&a, &cfg);
                 }
-                receipt::record_apply_failure(&a.updates, &a.version, &reason);
+                record_fail(kind, &reason);
                 spawn::write_ctrl_error(a.ctrl_fd, &reason);
                 timing.flush_json(false, Some(&reason));
                 return 1;
@@ -648,6 +685,7 @@ pub fn run_with_argv(
                     "handover aborted ({reason}); stopping parked child & rolling back"
                 ));
                 spawn::abort_parked_child(&mut child, wait_pipe);
+                let mut kind = failure_kind;
                 match swap.rollback() {
                     Ok(()) => {
                         timing.mark("helper.rolled_back");
@@ -656,9 +694,10 @@ pub fn run_with_argv(
                     Err(rb_err) => {
                         timing.log(&format!("rollback failed: {rb_err}"));
                         reason = format!("{reason}; rollback failed: {rb_err}");
+                        kind = ApplyFailureKind::RollbackFailed;
                     }
                 }
-                receipt::record_apply_failure(&a.updates, &a.version, &reason);
+                record_fail(kind, &reason);
                 timing.flush_json(false, Some(&reason));
                 return 1;
             }
@@ -677,7 +716,7 @@ pub fn run_with_argv(
                         retire_failed_stage(&a, &cfg);
                         // Persist apply-error.json strictly BEFORE relaunching the restored build
                         // so its startup `take_last_error()` read never races with the supervisor.
-                        receipt::record_apply_failure(&a.updates, &a.version, &reason);
+                        record_fail(failure_kind, &reason);
                         match spawn::spawn_restored_detached(
                             &launch_exe,
                             &clean_args,
@@ -692,14 +731,14 @@ pub fn run_with_argv(
                             Err(e) => {
                                 timing.log(&format!("failed to relaunch restored build: {e}"));
                                 reason = format!("{reason}; relaunch failed: {e}");
-                                receipt::record_apply_failure(&a.updates, &a.version, &reason);
+                                record_fail(failure_kind, &reason);
                             }
                         }
                     }
                     Err(rb_err) => {
                         timing.log(&format!("rollback failed: {rb_err}"));
                         reason = format!("{reason}; rollback failed: {rb_err}");
-                        receipt::record_apply_failure(&a.updates, &a.version, &reason);
+                        record_fail(ApplyFailureKind::RollbackFailed, &reason);
                     }
                 }
                 timing.flush_json(false, Some(&reason));
@@ -713,7 +752,7 @@ pub fn run_with_argv(
                 if retire_stage {
                     retire_failed_stage(&a, &cfg);
                 }
-                receipt::record_apply_failure(&a.updates, &a.version, &reason);
+                record_fail(failure_kind, &reason);
                 timing.flush_json(false, Some(&reason));
                 return 1;
             }
@@ -726,10 +765,13 @@ pub fn run_with_argv(
                 for mut c in released.children {
                     spawn::reap_or_kill_child(&mut c.child, "unexpected transition");
                 }
+                let mut kind = ApplyFailureKind::MechanismBlocked;
                 for s in released.swaps {
-                    s.rollback().ok();
+                    if s.rollback().is_err() {
+                        kind = ApplyFailureKind::RollbackFailed;
+                    }
                 }
-                receipt::record_apply_failure(&a.updates, &a.version, reason);
+                record_fail(kind, reason);
                 timing.flush_json(false, Some(reason));
                 return 1;
             }

@@ -26,6 +26,9 @@ pub struct ProductIdentity {
 pub struct ProductSpec {
     /// Human-readable display name (Start menu shortcut, Apps & features, toast sender).
     pub name: String,
+    /// Optional custom Start menu / Desktop / Taskbar shortcut basename (without `.lnk`).
+    /// Defaults to `name` when `None` or blank.
+    pub shortcut_basename: Option<String>,
     /// Install folder name under `%LOCALAPPDATA%\Programs\` (e.g. `"MyApp"` or `"com.example.app"`).
     pub folder: String,
     /// AppUserModelID and `HKCU\...\Uninstall\<app_id>` registry key name.
@@ -79,6 +82,7 @@ impl ProductSpec {
         Self {
             publisher: name.clone(),
             name,
+            shortcut_basename: None,
             folder,
             family_prefix: app_id.clone(),
             family_ids: Vec::new(),
@@ -97,6 +101,24 @@ impl ProductSpec {
             allowed_existing_exes: Vec::new(),
             protected_data_dirs: Vec::new(),
         }
+    }
+
+    pub fn with_shortcut_basename(mut self, basename: impl Into<String>) -> Self {
+        let b = basename.into();
+        let trimmed = b.trim();
+        self.shortcut_basename = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+        self
+    }
+
+    /// Returns `<shortcut_basename>.lnk` (falling back to `<name>.lnk` when unset or blank).
+    pub fn shortcut_file_name(&self) -> String {
+        let base = self
+            .shortcut_basename
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&self.name);
+        format!("{base}.lnk")
     }
 
     pub fn with_folder(mut self, folder: impl Into<String>) -> Self {
