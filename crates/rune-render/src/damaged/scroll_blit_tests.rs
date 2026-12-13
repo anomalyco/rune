@@ -202,12 +202,13 @@ fn scroll_back_survives_catch_up_whole_draw_and_35_non_blit_frames_then_releases
     let one_tex_bytes = u64::from(size.0) * u64::from(size.1) * 4;
 
     // Prime (frame 0), allocate & catch up (frame 1), then live ScrollBlit allocating ScrollBack (frame 2).
-    for _ in 0..3 {
+    for step in 0..3 {
         assert!(renderer.arm_damage_scroll_culled(&device, &queue, &insts, blit, &strip, clear, size, format, true));
         renderer.prepare_ui(&device, &queue, &mut atlas, &insts, size);
         let mut enc = device.create_command_encoder(&Default::default());
         renderer.draw(&mut enc, &target_view, clear);
-        let _ = renderer.damage_drawn();
+        let want = if step < 2 { crate::KeptDraw::Whole } else { crate::KeptDraw::Partial };
+        assert_eq!(renderer.damage_drawn(), Ok(want));
         renderer.submit(&queue, enc);
     }
     assert_eq!(renderer.retained_damage_residency(), Some((one_tex_bytes * 2, true)));
