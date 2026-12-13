@@ -109,6 +109,9 @@ pub(crate) fn is_version_rejection(error: &str) -> bool {
                 || contains_ascii_ignore_case(error, "not supported")))
 }
 
+/// Naga WGSL-to-MSL translation failure kept behind a cold heap allocation inside [`AttemptError`].
+pub(crate) struct TranslateAttemptError(pub(crate) String);
+
 /// Metal compiler rejection details kept behind a cold heap allocation inside [`AttemptError`].
 pub(crate) struct CompileAttemptError {
     pub(crate) raw: String,
@@ -119,7 +122,7 @@ pub(crate) struct CompileAttemptError {
 pub(crate) enum AttemptError {
     /// Naga failed to translate WGSL for this MSL version (for example, a shader feature requires
     /// a newer language standard). Stops downgrading immediately.
-    Translate(Box<String>),
+    Translate(Box<TranslateAttemptError>),
     /// Metal rejected the translated MSL source.
     Compile(Box<CompileAttemptError>),
 }
@@ -128,7 +131,7 @@ impl AttemptError {
     #[cold]
     #[inline(never)]
     pub(crate) fn translate(msg: impl Into<String>) -> Self {
-        Self::Translate(Box::new(msg.into()))
+        Self::Translate(Box::new(TranslateAttemptError(msg.into())))
     }
 
     #[cold]
@@ -181,7 +184,7 @@ pub(crate) fn compile_with_fallback<T>(
             Err(AttemptError::Translate(err)) => {
                 return Err(match first_error {
                     Some(first) => format_fallback_error(first, &tried_lower),
-                    None => *err,
+                    None => err.0,
                 });
             }
             Err(AttemptError::Compile(err)) => {

@@ -336,7 +336,6 @@ impl TextSystem {
                 if !at_cap {
                     vac.insert(trak.clone());
                 } else {
-                    drop(vac);
                     self.primary_traks.clear();
                     self.primary_traks.insert(key, trak.clone());
                 }
@@ -366,7 +365,6 @@ impl TextSystem {
                 if !at_cap {
                     vac.insert(axes.clone());
                 } else {
-                    drop(vac);
                     self.primary_axes.clear();
                     self.primary_axes.insert(key, axes.clone());
                 }

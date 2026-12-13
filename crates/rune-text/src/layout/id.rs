@@ -79,7 +79,6 @@ impl LayoutIds {
                 if !at_cap {
                     vac.insert(id);
                 } else {
-                    drop(vac);
                     // The ids that have gone the longest without a build go first. Ids are unique
                     // (one counter), so the O(n) median select picks the same cutoff a full sort did.
                     let mut ids: Vec<LayoutId> = self.by_address.values().copied().collect();

@@ -171,6 +171,7 @@ impl PopupGpuSurface {
             wide_color_blend: crate::WideColorBlend::Linear,
             wide_color_depth: crate::WideColorDepth::Float16,
             vsync: true,
+            present_mode: None,
             frame_latency: crate::window::frame_latency(None),
             prewarm_effects: crate::PrewarmEffects::NONE,
             prewarm_shaders: &[],

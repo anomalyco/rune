@@ -681,7 +681,7 @@ impl SurfaceRenderer {
     }
 
     #[cfg(test)]
-    pub(super) fn byte_ring_pool(&self) -> Option<&byte_ring::ByteRingPool> {
+    fn byte_ring_pool(&self) -> Option<&byte_ring::ByteRingPool> {
         self.staging.as_deref().map(|e| &e.byte_rings)
     }
 

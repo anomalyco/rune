@@ -130,7 +130,7 @@ impl Path {
         } else {
             MAX_ARC_STEP
         };
-        let max_step = chord_step.min(MAX_ARC_STEP).max(1e-3);
+        let max_step = chord_step.clamp(1e-3, MAX_ARC_STEP);
         let n = ((sweep.abs() / max_step).ceil() as usize).clamp(1, MAX_ARC_SEGMENTS);
         let cx = f64::from(center[0]);
         let cy = f64::from(center[1]);

@@ -117,6 +117,8 @@ pub(crate) struct Host {
     pub(in crate::window) wide_color_depth: crate::WideColorDepth,
     /// Swap-chain vsync on desktop platforms (`App::vsync`, default `true`).
     pub(in crate::window) vsync: bool,
+    /// Explicit swap-chain presentation mode override (`App::present_mode`, default `None`).
+    pub(in crate::window) present_mode: Option<wgpu::PresentMode>,
     /// Last winit theme applied to the live `self.win`, avoiding redundant `set_theme` calls.
     pub(in crate::window) applied_theme: Option<winit::window::Theme>,
     pub(in crate::window) native_handle: WindowHandle,

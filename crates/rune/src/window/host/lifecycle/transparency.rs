@@ -6,7 +6,8 @@ use super::*;
 use crate::WindowBackdrop;
 use crate::window::host::create::set_window_alpha;
 use crate::window::surface::{
-    alpha_pass, configure_checked, effective_srgb_blend_for_config, surface_config_with_blend,
+    alpha_pass, configure_checked, effective_srgb_blend_for_config,
+    surface_config_with_present_mode,
 };
 
 /// Native desktop platform family deciding how a live window switches surface transparency.
@@ -350,6 +351,7 @@ impl Host {
         let wide_color = self.wide_color;
         let wide_color_blend = self.wide_color_blend;
         let vsync = self.vsync;
+        let present_mode = self.present_mode;
         let wayland = self.wayland;
         let key = self.native_handle.key().to_owned();
         let Some(client_frame) = self.win.as_ref().map(|w| self.client_frame(&w.window)) else {
@@ -365,7 +367,7 @@ impl Host {
 
             let mut next_config = w.config.clone();
             if next_config.width > 0 && next_config.height > 0 {
-                let Some((_, translucent)) = surface_config_with_blend(
+                let Some((_, translucent)) = surface_config_with_present_mode(
                     surface,
                     &gpu.adapter,
                     (next_config.width, next_config.height),
@@ -374,6 +376,8 @@ impl Host {
                     wide_color,
                     wide_color_blend,
                     vsync,
+                    present_mode,
+                    next_config.desired_maximum_frame_latency,
                 ) else {
                     return;
                 };

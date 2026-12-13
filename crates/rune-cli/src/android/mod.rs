@@ -195,10 +195,9 @@ impl HostOs {
                     (d, 1)
                 } else if let Some(d) = rest.strip_suffix("-clang.bat") {
                     (d, 2)
-                } else if let Some(d) = rest.strip_suffix("-clang") {
-                    (d, 3)
                 } else {
-                    return None;
+                    let d = rest.strip_suffix("-clang")?;
+                    (d, 3)
                 }
             }
             Self::Linux | Self::MacOs => (rest.strip_suffix("-clang")?, 0),

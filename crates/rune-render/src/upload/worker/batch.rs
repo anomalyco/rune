@@ -334,7 +334,7 @@ fn prepare_staged_head<'a>(
             let logical_bytes = crate::residency::texture_logical_bytes(&texture);
             let budget_head = budgeted.then(|| {
                 let supports_purgeable = rune_gpu::supports_purgeable_textures(device);
-                let control = crate::upload::head_control::ManagedHeadTexture::new(
+                let control = crate::upload::head_control::ManagedHeadTexture::new_control(
                     texture.clone(),
                     Some(payload.slot_weak()),
                     device_key,
@@ -402,7 +402,7 @@ fn prepare_staged_head<'a>(
         let logical_bytes = crate::residency::texture_logical_bytes(&texture);
         let budget_head = budgeted.then(|| {
             let supports_purgeable = rune_gpu::supports_purgeable_textures(device);
-            let control = crate::upload::head_control::ManagedHeadTexture::new(
+            let control = crate::upload::head_control::ManagedHeadTexture::new_control(
                 texture.clone(),
                 Some(payload.slot_weak()),
                 device_key,
@@ -484,7 +484,7 @@ fn prepare_staged_head<'a>(
     let logical_bytes = crate::residency::texture_logical_bytes(&texture);
     let budget_head = budgeted.then(|| {
         let supports_purgeable = rune_gpu::supports_purgeable_textures(device);
-        let control = crate::upload::head_control::ManagedHeadTexture::new(
+        let control = crate::upload::head_control::ManagedHeadTexture::new_control(
             texture.clone(),
             Some(payload.slot_weak()),
             device_key,

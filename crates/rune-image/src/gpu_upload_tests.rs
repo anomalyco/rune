@@ -43,7 +43,7 @@ struct MockUploader {
 }
 
 impl MockUploader {
-    fn new(device_key: u64) -> (MockUploaderGuard, mpsc::Receiver<()>) {
+    fn register(device_key: u64) -> (MockUploaderGuard, mpsc::Receiver<()>) {
         let lock = crate::gpu_upload::test_scope::enter();
         let (tx, rx) = mpsc::channel();
         let u = Arc::new(Self {
@@ -105,7 +105,7 @@ impl GpuImageUploader for MockUploader {
 #[test]
 fn warm_and_is_resident_lifecycle_pending_resident_evict_and_device_loss() {
     const DEV_KEY: u64 = 0x7000_0001;
-    let (uploader, rx) = MockUploader::new(DEV_KEY);
+    let (uploader, rx) = MockUploader::register(DEV_KEY);
     let wakes = Arc::new(AtomicUsize::new(0));
     let w = Arc::clone(&wakes);
     let cache = ImageCache::new(Arc::new(move || {
@@ -212,7 +212,7 @@ fn standalone_threshold_routes_large_stills_to_standalone_pages_and_small_to_she
 #[test]
 fn gpu_backed_atlas_defers_non_resident_standalone_image_until_worker_publishes() {
     const DEV_KEY: u64 = 0x7000_0002;
-    let (uploader, rx) = MockUploader::new(DEV_KEY);
+    let (uploader, rx) = MockUploader::register(DEV_KEY);
     let cache = ImageCache::new(Arc::new(|| {}));
     let png = {
         let mut out = Vec::new();
@@ -260,7 +260,7 @@ fn gpu_backed_atlas_defers_non_resident_standalone_image_until_worker_publishes(
 #[test]
 fn rgba_into_without_image_state_falls_back_to_sync_placement() {
     const DEV_KEY: u64 = 0x7000_0003;
-    let (_uploader, _rx) = MockUploader::new(DEV_KEY);
+    let (_uploader, _rx) = MockUploader::register(DEV_KEY);
     let (wake_tx, wake_rx) = mpsc::channel();
     let cache = ImageCache::new(Arc::new(move || {
         wake_tx.send(()).ok();
@@ -291,7 +291,7 @@ fn rgba_into_without_image_state_falls_back_to_sync_placement() {
 #[test]
 fn second_warm_on_resident_gpu_only_image_does_not_reload_cpu_pixels() {
     const DEV_KEY: u64 = 0x7000_0004;
-    let (uploader, rx) = MockUploader::new(DEV_KEY);
+    let (uploader, rx) = MockUploader::register(DEV_KEY);
     let (wake_tx, wake_rx) = mpsc::channel();
     let cache = ImageCache::new(Arc::new(move || {
         wake_tx.send(()).ok();
@@ -341,7 +341,7 @@ fn second_warm_on_resident_gpu_only_image_does_not_reload_cpu_pixels() {
 #[test]
 fn dead_device_publish_preserves_gpu_only_cpu_pixels() {
     const DEV_KEY: u64 = 0x7000_0005;
-    let (uploader, rx) = MockUploader::new(DEV_KEY);
+    let (uploader, rx) = MockUploader::register(DEV_KEY);
     let (wake_tx, wake_rx) = mpsc::channel();
     let cache = ImageCache::new(Arc::new(move || {
         wake_tx.send(()).ok();
@@ -390,7 +390,7 @@ fn dead_device_publish_preserves_gpu_only_cpu_pixels() {
 #[test]
 fn device_key_zero_and_u64_max_report_residency_handle_and_pending_reload() {
     for dev_key in [0u64, u64::MAX] {
-        let (uploader, rx) = MockUploader::new(dev_key);
+        let (uploader, rx) = MockUploader::register(dev_key);
         let (wake_tx, wake_rx) = mpsc::channel();
         let cache = ImageCache::new(Arc::new(move || {
             wake_tx.send(()).ok();

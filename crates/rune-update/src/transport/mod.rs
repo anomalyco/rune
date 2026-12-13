@@ -24,6 +24,9 @@ pub use ureq_net::UreqTransport;
 #[cfg(all(
     test,
     feature = "net",
+    feature = "ed25519-sign",
+    feature = "electron-yaml",
+    feature = "in-app",
     not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))
 ))]
 pub(crate) use ureq_net::resolve_https_redirect;
