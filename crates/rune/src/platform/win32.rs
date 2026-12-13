@@ -8,6 +8,7 @@ mod aspect_ratio;
 pub(crate) mod backdrop;
 mod clicks;
 mod cloak;
+pub(crate) mod compositor_clock;
 pub(crate) mod dark_mode;
 pub(crate) mod dcomp_handover;
 pub(crate) mod dib;

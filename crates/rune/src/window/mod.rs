@@ -268,6 +268,8 @@ pub(crate) use surface::{wide_color_space_of, window_frame_latency_if_known};
 #[cfg(target_os = "windows")]
 pub(crate) use win32::resize_sync::valid_rects as win32_valid_rects;
 #[cfg(target_os = "windows")]
+pub(crate) use win32::compositor_pace::CompositorPace;
+#[cfg(target_os = "windows")]
 pub(crate) use win32::slot;
 
 #[cfg(test)]

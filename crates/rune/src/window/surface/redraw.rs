@@ -39,9 +39,9 @@ pub(in crate::window) enum Redraw {
 pub(in crate::window) enum RedrawEvent {
     /// Something asks for a frame: an input, a wake, a timer, the frame that just drew.
     Ask(Instant),
-    /// A frame drew outside `RedrawRequested` (macOS `DisplayTick` or synchronous resize): an
+    /// A frame drew outside `RedrawRequested` (macOS/Win11 `DisplayTick` or synchronous resize): an
     /// already-queued `RedrawRequested` is stale unless something asks again.
-    #[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+    #[cfg_attr(not(any(test, target_os = "macos", target_os = "windows")), allow(dead_code))]
     DrewOutsidePaint,
     /// A paint starts.
     #[cfg(not(target_os = "macos"))]

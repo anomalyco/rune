@@ -276,7 +276,7 @@ pub(crate) struct Host {
     /// Present times of every window this host opens while tracing.
     #[cfg(target_os = "macos")]
     pub(in crate::window) present_log: Option<Arc<crate::frame::present_time::metal::Log>>,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     pub(in crate::window) frame_wake: Waker,
 }
 

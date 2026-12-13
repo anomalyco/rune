@@ -331,6 +331,7 @@ impl Host {
             ));
             w.native.slot.reset();
             w.native.dxgi_present.reset();
+            w.configure_compositor_pace(gpu.backend());
             w.native.lost_handover_topmost = None;
             if let Some(handover) = fresh_handover {
                 w.native.mode.install_rebinding(handover);
@@ -405,6 +406,8 @@ impl Host {
         w.presented = None;
         w.damage.reset();
         w.native.slot.reset();
+        let hz = w.cached_display_hz();
+        w.native.compositor_pace.on_surface_reconfigured(hz);
         w.native.mode.rebind();
         Ok(true)
     }

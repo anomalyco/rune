@@ -7,7 +7,9 @@ impl OverlayCore {
     pub(in crate::overlay) fn can_hold_frame(&self, app: &dyn OverlayApp, now: Instant) -> bool {
         #[cfg(target_os = "macos")]
         let paced = self.surface.live().and_then(|l| l.pacing.as_ref()).is_some_and(|p| p.paced());
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "windows")]
+        let paced = self.surface.live().is_some_and(|l| l.compositor_pace.paced());
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         let paced = false;
         crate::window::HoldFacts {
             drawable: !self.closed && !self.gpu_loss_failed() && !self.frameless() && !self.presence.fading(),

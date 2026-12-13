@@ -629,17 +629,29 @@ pub(crate) const fn copy_ring_present_mode_eligible(present_mode: wgpu::PresentM
     )
 }
 
-/// Pure core of [`copy_ring_target`] given an already-queried swap-chain `buffer_count`.
+/// Pure core of [`copy_ring_target_with_pacing`] given an already-queried swap-chain
+/// `buffer_count` and whether a Win11 compositor-clock pacer verified 1-per-tick `Mailbox`
+/// presentation (`compositor_paced_mailbox_preserving == true`).
+///
+/// - `AutoVsync` / `Fifo`: preserving when `eligible && swap_generation != 0 && buffer_count >= 2`.
+/// - `Mailbox`: preserving ONLY when `compositor_paced_mailbox_preserving == true` (1-per-tick
+///   compositor-clock paced with `FlipSequentialGuard::force_whole_present_and_reseed == false`);
+///   mid-vblank urgent presents and unpaced `Mailbox` fail closed to `NonPreserving`.
+/// - `Immediate` / `AutoNoVsync` / `FifoRelaxed`: always `NonPreserving`.
 #[cfg(not(target_arch = "wasm32"))]
 #[cfg_attr(not(any(test, target_os = "windows")), allow(dead_code))]
 #[inline]
-pub(crate) const fn copy_ring_target_with_count(
+pub(crate) const fn copy_ring_target_with_count_and_pacing(
     buffer_count: Option<u8>,
     swap_generation: u64,
     present_mode: wgpu::PresentMode,
     eligible: bool,
+    compositor_paced_mailbox_preserving: bool,
 ) -> crate::render::CopyRingTarget {
-    if !eligible || !copy_ring_present_mode_eligible(present_mode) || swap_generation == 0 {
+    let mode_ok = copy_ring_present_mode_eligible(present_mode)
+        || (matches!(present_mode, wgpu::PresentMode::Mailbox)
+            && compositor_paced_mailbox_preserving);
+    if !eligible || !mode_ok || swap_generation == 0 {
         return crate::render::CopyRingTarget::NonPreserving;
     }
     match buffer_count {
@@ -651,13 +663,68 @@ pub(crate) const fn copy_ring_target_with_count(
     }
 }
 
-/// Resolves the fail-closed [`crate::render::CopyRingTarget`] for one window frame.
-///
-/// Only Windows DX12 `DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL` swap chains (with a patched `wgpu-hal`
-/// reporting `buffer_count >= 2`) under FIFO presentation (`AutoVsync` / `Fifo`) guarantee
-/// back-buffer content preservation across flips; all other backends, present modes, unpatched
-/// builds, and ineligible frames return `NonPreserving`.
+/// Pure core of [`copy_ring_target`] given an already-queried swap-chain `buffer_count`.
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(not(any(test, target_os = "windows")), allow(dead_code))]
+#[inline]
+pub(crate) const fn copy_ring_target_with_count(
+    buffer_count: Option<u8>,
+    swap_generation: u64,
+    present_mode: wgpu::PresentMode,
+    eligible: bool,
+) -> crate::render::CopyRingTarget {
+    copy_ring_target_with_count_and_pacing(
+        buffer_count,
+        swap_generation,
+        present_mode,
+        eligible,
+        false,
+    )
+}
+
+/// Resolves the fail-closed [`crate::render::CopyRingTarget`] for one window frame, allowing
+/// 1-per-tick Win11 compositor-clock-paced `Mailbox` frames when `compositor_paced_mailbox_preserving`
+/// is `true`.
 #[cfg(target_os = "windows")]
+#[inline]
+pub(crate) fn copy_ring_target_with_pacing(
+    surface: Option<&wgpu::Surface<'_>>,
+    swap_generation: u64,
+    present_mode: wgpu::PresentMode,
+    eligible: bool,
+    compositor_paced_mailbox_preserving: bool,
+) -> crate::render::CopyRingTarget {
+    let mode_ok = copy_ring_present_mode_eligible(present_mode)
+        || (matches!(present_mode, wgpu::PresentMode::Mailbox)
+            && compositor_paced_mailbox_preserving);
+    if !eligible || !mode_ok || swap_generation == 0 {
+        return crate::render::CopyRingTarget::NonPreserving;
+    }
+    copy_ring_target_with_count_and_pacing(
+        surface.and_then(dx12_copy_ring::buffer_count),
+        swap_generation,
+        present_mode,
+        eligible,
+        compositor_paced_mailbox_preserving,
+    )
+}
+
+/// Resolves the fail-closed [`crate::render::CopyRingTarget`] for one window frame.
+#[cfg(all(not(target_os = "windows"), not(target_arch = "wasm32")))]
+#[inline]
+pub(crate) fn copy_ring_target_with_pacing(
+    _surface: Option<&wgpu::Surface<'_>>,
+    _swap_generation: u64,
+    _present_mode: wgpu::PresentMode,
+    _eligible: bool,
+    _compositor_paced_mailbox_preserving: bool,
+) -> crate::render::CopyRingTarget {
+    crate::render::CopyRingTarget::NonPreserving
+}
+
+/// Resolves the fail-closed [`crate::render::CopyRingTarget`] for one window frame without
+/// compositor-clock `Mailbox` pacing.
+#[cfg(not(target_arch = "wasm32"))]
 #[inline]
 pub(crate) fn copy_ring_target(
     surface: Option<&wgpu::Surface<'_>>,
@@ -665,27 +732,7 @@ pub(crate) fn copy_ring_target(
     present_mode: wgpu::PresentMode,
     eligible: bool,
 ) -> crate::render::CopyRingTarget {
-    if !eligible || !copy_ring_present_mode_eligible(present_mode) || swap_generation == 0 {
-        return crate::render::CopyRingTarget::NonPreserving;
-    }
-    copy_ring_target_with_count(
-        surface.and_then(dx12_copy_ring::buffer_count),
-        swap_generation,
-        present_mode,
-        eligible,
-    )
-}
-
-/// Resolves the fail-closed [`crate::render::CopyRingTarget`] for one window frame.
-#[cfg(all(not(target_os = "windows"), not(target_arch = "wasm32")))]
-#[inline]
-pub(crate) fn copy_ring_target(
-    _surface: Option<&wgpu::Surface<'_>>,
-    _swap_generation: u64,
-    _present_mode: wgpu::PresentMode,
-    _eligible: bool,
-) -> crate::render::CopyRingTarget {
-    crate::render::CopyRingTarget::NonPreserving
+    copy_ring_target_with_pacing(surface, swap_generation, present_mode, eligible, false)
 }
 
 /// `RUNE_WHOLE_FRAMES=1`: every frame draws and presents whole, to check partial frames against.
