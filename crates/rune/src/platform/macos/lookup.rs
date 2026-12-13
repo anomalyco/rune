@@ -153,6 +153,41 @@ pub(crate) fn show_definition(
     show_definition_in_view(&view, word, baseline_origin_pt, font_size);
 }
 
+/// Schedules native macOS Look Up presentation on the next main-runloop turn via
+/// [`crate::platform::macos::run_later`] so any closing `NSMenu` tracking loop fully unwinds
+/// first. Re-checks that the view still belongs to a visible `NSWindow` before presenting.
+pub(crate) fn show_definition_deferred(
+    window: &winit::window::Window,
+    request: crate::LookUpRequest,
+) {
+    let Some(term) = crate::look_up::sanitize_term(request.term()) else {
+        return;
+    };
+    if MainThreadMarker::new().is_none() {
+        return;
+    }
+    let Some(view) = crate::platform::macos::content_view(window) else {
+        return;
+    };
+    let rect = request.rect();
+    crate::platform::macos::run_later("look up", move || {
+        if MainThreadMarker::new().is_none() {
+            return;
+        }
+        if view.window().filter(|w| w.isVisible()).is_none() {
+            return;
+        }
+        let (baseline, font_size) = match rect {
+            Some(r) => crate::look_up::macos_placement(r),
+            None => {
+                let bounds = view.bounds();
+                ([bounds.size.width * 0.5, bounds.size.height * 0.5], 0.0)
+            }
+        };
+        show_definition_in_view(&view, &term, baseline, font_size);
+    });
+}
+
 fn show_definition_in_view(
     view: &NSView,
     word: &str,

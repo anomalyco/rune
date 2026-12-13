@@ -781,6 +781,9 @@ impl RuntimeCore {
         if !end_of_frame.open_paths.is_empty() {
             self.open_paths(end_of_frame.open_paths);
         }
+        if !end_of_frame.look_ups.is_empty() {
+            self.queue_look_ups(end_of_frame.look_ups);
+        }
         if !end_of_frame.haptics.is_empty() {
             let now = self.clock;
             self.host.haptics.push_at(end_of_frame.haptics, now);

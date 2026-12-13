@@ -443,6 +443,7 @@ fn diff_handlers_rare(
         edge_drags,
         long_press,
         system_context_menu,
+        selection_menu,
         keymap,
         control_click_presses,
         on_drag_start,
@@ -578,6 +579,7 @@ fn diff_handlers_rare(
         && a.edge_drags.is_some() == edge_drags.is_some()
         && a.long_press.is_some() == long_press.is_some()
         && a.system_context_menu.is_some() == system_context_menu.is_some()
+        && a.selection_menu.is_some() == selection_menu.is_some()
         && a.keymap.is_some() == keymap.is_some()
         && a.on_drag_start.is_some() == on_drag_start.is_some()
         && a.on_drag_end.is_some() == on_drag_end.is_some()
