@@ -438,7 +438,7 @@ impl RuntimeCore {
         }
         if needs_images && !self.images.hold_all(&self.paint.keep.prev_images[imgs]) {
             if self.paint.keep.track_reasons {
-                self.paint.keep.bump_miss_reason(PaintKeepMissReason::ImageOrMedia);
+                self.paint.keep.bump_pass_miss_reason(PaintKeepMissReason::ImageOrMedia);
             }
             return None;
         }
