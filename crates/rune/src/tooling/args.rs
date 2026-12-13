@@ -410,27 +410,7 @@ impl Args {
     }
 }
 
-/// The flags an app started again never carries over, each with its value (the next argument, or
-/// after `=`): they drive input or act for the person, so a relaunch (`Tx::relaunch`, an updater's
-/// restart) takes the real pointer and keys instead of repeating them. Flags that isolate a run
-/// (`--harness-writes`, `--dirs-root`) or trace it stay. A program that restarts the app itself
-/// strips them with [`without_relaunch_drops`] rather than keeping its own list.
-pub const RELAUNCH_DROPS: &[&str] = &["--window-script", "--inspect-socket"];
-
-/// `args` without each [`RELAUNCH_DROPS`] flag and its value, given as `--flag VALUE` or
-/// `--flag=VALUE`, wherever it stands (a bare `--` ends nothing, as Rune's parser reads it). Every
-/// other argument stays, byte for byte and in order.
-pub fn without_relaunch_drops(args: Vec<std::ffi::OsString>) -> Vec<std::ffi::OsString> {
-    let mut out = Vec::with_capacity(args.len());
-    let mut it = args.into_iter();
-    while let Some(a) = it.next() {
-        if RELAUNCH_DROPS.iter().any(|f| a == *f) { it.next(); continue; }
-        if a == "--inspect-background" { continue; }
-        if a.to_str().is_some_and(|a| RELAUNCH_DROPS.iter().any(|f| a.strip_prefix(f).is_some_and(|rest| rest.starts_with('=')))) { continue; }
-        out.push(a);
-    }
-    out
-}
+pub use rune_core::handoff::{RELAUNCH_DROPS, without_relaunch_drops};
 
 /// Applies opt-in `RUNE_INSPECT_SOCKET` and `RUNE_INSPECT_BACKGROUND` environment variables when
 /// `dev_tooling` is enabled. Strictly a no-op in non-tooling release builds.

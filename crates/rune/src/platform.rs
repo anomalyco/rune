@@ -26,6 +26,7 @@ pub(crate) mod embed_frame;
 pub(crate) mod gl_links;
 pub(crate) mod hour_cycle;
 pub(crate) mod idle_inhibit;
+pub(crate) mod image_pages;
 pub(crate) mod ime;
 #[cfg(target_os = "ios")]
 pub mod ios;

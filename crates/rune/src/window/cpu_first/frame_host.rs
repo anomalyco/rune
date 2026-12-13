@@ -378,6 +378,12 @@ impl<B: CpuFrameBackend> FrameHost for CpuFrame<'_, B> {
         }
         if !unchanged && !self.state.hidden {
             self.host.note_desktop_frame_presented(now, submitted);
+            #[cfg(not(target_arch = "wasm32"))]
+            if self.state.presented {
+                crate::platform::ready_signal::note_ready(
+                    crate::platform::ready_signal::ReadySource::Presented,
+                );
+            }
         }
         crate::haptics::flush_live(self.host.app.rt_mut(), false);
         self.state.frame_scope.end();

@@ -166,6 +166,11 @@ impl<S: 'static> App<S> {
                 };
                 crate::render::discard_prewarm();
                 crate::tooling::try_headless(self, args)?;
+                if matches!(scope, crate::tooling::RunScope::Process) {
+                    crate::platform::ready_signal::note_ready(
+                        crate::platform::ready_signal::ReadySource::Headless,
+                    );
+                }
                 Ok(headless.as_ref().and_then(crate::tooling::HeadlessScopeGuard::report))
             }
             #[cfg(not(any(feature = "tooling", debug_assertions)))]
