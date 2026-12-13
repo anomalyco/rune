@@ -11,8 +11,8 @@
 use std::time::Duration;
 
 use super::{
-    Effect, Event, MAX_ADAPTIVE_INTERVAL, SYNC_INTERVAL, State, adaptive_interval,
-    step_with_interval,
+    Effect, Event, MAX_ADAPTIVE_INTERVAL, MOTION_MAX_DEFER, SYNC_INTERVAL, State,
+    adaptive_interval, step_with_interval,
 };
 use crate::a11y::AccessibilityLink;
 use crate::{Cx, El, Env, Live as LiveValue, LiveText, Runtime, Spring, col, el, text};
@@ -80,9 +80,11 @@ fn live_width_spring_bumps_live_layout_gen_only_and_is_paced_while_live_text_sta
         "geometry-only live_width spring must not trigger urgent_non_commit",
     );
 
-    // First frame enters Cooldown; follow-up spring ticks within the interval are paced (None).
-    assert!(link.update_paced(rt.core_mut(), &mut throttle, t0).is_some());
-    assert_eq!(throttle, State::Cooldown { last_sync: t0 });
+    // Geometry-only live_width spring enters Defer without Frame-0 SyncNow or an 80 ms timer;
+    // deadline() exposes strictly the 1000 ms safety cap.
+    assert!(link.update_paced(rt.core_mut(), &mut throttle, t0).is_none());
+    assert_eq!(throttle, State::Defer { cap_due: t0 + MOTION_MAX_DEFER });
+    assert_eq!(throttle.deadline(), Some(t0 + MOTION_MAX_DEFER));
 
     let layout_gen1 = rt.core().frame.live_layout_gen;
     rt.frame(1.0 / 60.0);
@@ -92,9 +94,9 @@ fn live_width_spring_bumps_live_layout_gen_only_and_is_paced_while_live_text_sta
     assert!(
         link.update_paced(rt.core_mut(), &mut throttle, t0 + Duration::from_millis(16))
             .is_none(),
-        "consecutive live_width spring ticks inside cooldown must be paced",
+        "consecutive live_width spring ticks must remain deferred",
     );
-    assert_eq!(throttle.deadline(), Some(t0 + SYNC_INTERVAL));
+    assert_eq!(throttle.deadline(), Some(t0 + MOTION_MAX_DEFER));
 
     // Genuine LiveText mutation still increments `live_text_gen` and flushes urgently at 0 ms.
     let t_text = t0 + Duration::from_millis(24);
@@ -151,13 +153,13 @@ fn post_dispatch_cooldown_and_adaptive_interval_prevent_slow_sync_self_trigger()
     let t0 = crate::time::now();
     let mut state = State::default();
 
-    // First motion frame syncs at `t0`.
+    // First streaming frame syncs at `t0`.
     let fx: Vec<_> = step_with_interval(
         &mut state,
         Event::Turn {
             now: t0,
-            motion: true,
-            streaming: false,
+            motion: false,
+            streaming: true,
             urgent: false,
         },
         SYNC_INTERVAL,
@@ -166,7 +168,7 @@ fn post_dispatch_cooldown_and_adaptive_interval_prevent_slow_sync_self_trigger()
     .collect();
     assert_eq!(fx, [Effect::SyncNow]);
 
-    // Dispatch took 55 ms: record completion time AFTER dispatch returns.
+    // Full sync took 55 ms: record completion time AFTER tree update + dispatch return.
     let dispatch_dur = Duration::from_millis(55);
     let t_done = t0 + dispatch_dur;
     state.record_sync_finished(t_done);
@@ -175,7 +177,7 @@ fn post_dispatch_cooldown_and_adaptive_interval_prevent_slow_sync_self_trigger()
     let interval = adaptive_interval(dispatch_dur);
     assert_eq!(interval, Duration::from_millis(110));
 
-    // Next frame arrives 16 ms after dispatch finished (71 ms after `t0`, which would have been
+    // Next frame arrives 16 ms after sync finished (71 ms after `t0`, which would have been
     // nearly expired under a pre-dispatch 80 ms timestamp). Must NOT fire immediately!
     let t_next = t_done + Duration::from_millis(16);
     assert!(
@@ -183,8 +185,8 @@ fn post_dispatch_cooldown_and_adaptive_interval_prevent_slow_sync_self_trigger()
             &mut state,
             Event::Turn {
                 now: t_next,
-                motion: true,
-                streaming: false,
+                motion: false,
+                streaming: true,
                 urgent: false,
             },
             interval,
@@ -194,14 +196,14 @@ fn post_dispatch_cooldown_and_adaptive_interval_prevent_slow_sync_self_trigger()
     );
     assert_eq!(state.deadline(), Some(t_done + interval));
 
-    // Still held at 100 ms after dispatch finished.
+    // Still held at 100 ms after sync finished.
     assert!(
         step_with_interval(
             &mut state,
             Event::Turn {
                 now: t_done + Duration::from_millis(100),
-                motion: true,
-                streaming: false,
+                motion: false,
+                streaming: true,
                 urgent: false,
             },
             interval,
@@ -209,13 +211,13 @@ fn post_dispatch_cooldown_and_adaptive_interval_prevent_slow_sync_self_trigger()
         .is_empty(),
     );
 
-    // Flushes cleanly once the full adaptive post-dispatch cooldown elapses.
+    // Flushes cleanly once the full adaptive post-sync cooldown elapses.
     let fx: Vec<_> = step_with_interval(
         &mut state,
         Event::Turn {
             now: t_done + interval,
-            motion: true,
-            streaming: false,
+            motion: false,
+            streaming: true,
             urgent: false,
         },
         interval,
@@ -309,4 +311,343 @@ fn animating_flag_flip_without_geometry_change_skips_full_walk_and_dispatch() {
             .any(|(_, n)| n.author_id() == Some("badge")
                 && n.bounds().is_some_and(|b| (b.width() - 180.0).abs() < 1.0)),
     );
+}
+
+#[test]
+fn motion_defer_holds_past_80ms_without_timer_honors_1000ms_cap_and_flushes_urgent_semantic() {
+    use crate::a11y::tree::dirty_state;
+    use crate::{LiveRegion, TextEdit, text_input};
+
+    struct App {
+        live_w: LiveValue<f32>,
+        modal_open: bool,
+        edit: TextEdit,
+        slider_val: f64,
+        checked: bool,
+        selected: bool,
+        expanded: bool,
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let mut root = col()
+            .key("root")
+            .size(360.0, 280.0)
+            .child(
+                el().key("pane")
+                    .role("region")
+                    .label("Pane")
+                    .live_width(s.live_w.smooth(Spring::new(0.4, 0.0)))
+                    .h(40.0),
+            )
+            .child(
+                text_input(&s.edit, crate::tok::type_::BODY)
+                    .key("editor")
+                    .label("Editor")
+                    .single_line()
+                    .w(200.0)
+                    .on_edit(|s: &mut App| &mut s.edit),
+            )
+            .child(
+                el().key("vol")
+                    .role("slider")
+                    .label("Volume")
+                    .range_value(s.slider_val, 0.0, 100.0)
+                    .size(120.0, 20.0),
+            )
+            .child(
+                el().key("chk")
+                    .role("checkbox")
+                    .label("Mute")
+                    .checked(s.checked)
+                    .size(80.0, 20.0),
+            )
+            .child(
+                el().key("tab-item")
+                    .role("tab")
+                    .label("Details")
+                    .focus_selected(s.selected)
+                    .size(80.0, 20.0),
+            )
+            .child(
+                el().key("disclosure")
+                    .role("button")
+                    .label("Options")
+                    .expanded(s.expanded)
+                    .size(80.0, 20.0),
+            );
+        if s.modal_open {
+            root = root.child(
+                el().key("menu")
+                    .role("dialog")
+                    .label("Menu")
+                    .size(160.0, 80.0)
+                    .modal(true, |s: &mut App| s.modal_open = false),
+            );
+        }
+        root
+    }
+
+    let live_w = LiveValue::new(100.0_f32);
+    let mut rt = Runtime::new(
+        App {
+            live_w: live_w.clone(),
+            modal_open: false,
+            edit: TextEdit::default(),
+            slider_val: 25.0,
+            checked: false,
+            selected: false,
+            expanded: false,
+        },
+        view,
+        (360.0, 280.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    let mut link = AccessibilityLink::new();
+    let mut throttle = State::default();
+    let t0 = crate::time::now();
+    link.activate();
+    let _ = link.receive_core(rt.core_mut(), "MotionDefer");
+    assert!(link.update_paced(rt.core_mut(), &mut throttle, t0).is_some());
+
+    // Start a geometry-only live_width spring: dirty_state reports geometry_dirty only.
+    live_w.set(240.0);
+    rt.frame(1.0 / 60.0);
+    let d = dirty_state(rt.core().semantic_view());
+    assert!(!d.urgent_semantic_dirty);
+    assert!(d.geometry_dirty);
+
+    // Frame 0 through 999 ms stay deferred with ZERO mid-animation fires; deadline is strictly
+    // the 1000 ms safety cap (never 80 ms).
+    for ms in [0u64, 16, 80, 160, 500, 999] {
+        rt.frame(1.0 / 60.0);
+        // Keep the spring perpetually active for the cap test.
+        if ms == 500 {
+            live_w.set(120.0);
+        }
+        assert!(
+            link.update_paced(rt.core_mut(), &mut throttle, t0 + Duration::from_millis(ms))
+                .is_none(),
+            "geometry-only motion at +{ms} ms must hold in Defer without mid-animation flush",
+        );
+        assert!(throttle.is_deferred());
+        assert_eq!(throttle.deadline(), Some(t0 + MOTION_MAX_DEFER));
+    }
+
+    // At 1000 ms (MOTION_MAX_DEFER), perpetual motion flushes once so screen readers never starve.
+    let t_cap = t0 + MOTION_MAX_DEFER;
+    assert!(
+        link.update_paced(rt.core_mut(), &mut throttle, t_cap).is_some(),
+        "1000 ms perpetual-motion safety cap must flush",
+    );
+    assert_eq!(throttle, State::Defer { cap_due: t_cap + MOTION_MAX_DEFER });
+    assert_eq!(throttle.deadline(), Some(t_cap + MOTION_MAX_DEFER));
+
+    // Urgent semantic & interactive control changes flush immediately (0 ms) during motion:
+    // focus, input edit, slider value, checkbox toggle, selection, non-modal expanded, modal,
+    // and announcement.
+    live_w.set(240.0);
+    let _ = rt.update_if(|_, tx| {
+        tx.focus("editor", true);
+        false
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(dirty_state(rt.core().semantic_view()).urgent_semantic_dirty);
+    assert!(
+        link.update_paced(rt.core_mut(), &mut throttle, t_cap + Duration::from_millis(8))
+            .is_some(),
+        "focus change must flush immediately during deferred motion",
+    );
+
+    rt.update(|s, _| {
+        s.edit.text.push_str("abc");
+        s.edit.anchor = 3;
+        s.edit.focus = 3;
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(
+        link.update_paced(rt.core_mut(), &mut throttle, t_cap + Duration::from_millis(16))
+            .is_some(),
+        "focused input edit must flush immediately during deferred motion",
+    );
+
+    rt.update(|s, _| s.slider_val = 75.0);
+    rt.frame(1.0 / 60.0);
+    assert!(dirty_state(rt.core().semantic_view()).urgent_semantic_dirty);
+    assert!(
+        link.update_paced(rt.core_mut(), &mut throttle, t_cap + Duration::from_millis(20))
+            .is_some(),
+        "slider numeric value change must flush immediately during deferred motion",
+    );
+
+    rt.update(|s, _| s.checked = true);
+    rt.frame(1.0 / 60.0);
+    assert!(dirty_state(rt.core().semantic_view()).urgent_semantic_dirty);
+    assert!(
+        link.update_paced(rt.core_mut(), &mut throttle, t_cap + Duration::from_millis(24))
+            .is_some(),
+        "checkbox toggled change must flush immediately during deferred motion",
+    );
+
+    rt.update(|s, _| s.selected = true);
+    rt.frame(1.0 / 60.0);
+    assert!(dirty_state(rt.core().semantic_view()).urgent_semantic_dirty);
+    assert!(
+        link.update_paced(rt.core_mut(), &mut throttle, t_cap + Duration::from_millis(28))
+            .is_some(),
+        "selected state change must flush immediately during deferred motion",
+    );
+
+    rt.update(|s, _| s.expanded = true);
+    rt.frame(1.0 / 60.0);
+    assert!(dirty_state(rt.core().semantic_view()).urgent_semantic_dirty);
+    assert!(
+        link.update_paced(rt.core_mut(), &mut throttle, t_cap + Duration::from_millis(32))
+            .is_some(),
+        "non-modal expanded/collapsed toggle must flush immediately during deferred motion",
+    );
+
+    rt.update(|s, _| s.modal_open = true);
+    rt.frame(1.0 / 60.0);
+    assert!(
+        link.update_paced(rt.core_mut(), &mut throttle, t_cap + Duration::from_millis(36))
+            .is_some(),
+        "modal open must flush immediately during deferred motion",
+    );
+
+    let _ = rt.update_if(|_, tx| {
+        tx.announce("Menu opened", LiveRegion::Polite);
+        false
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(
+        link.update_paced(rt.core_mut(), &mut throttle, t_cap + Duration::from_millis(40))
+            .is_some(),
+        "Tx::announce must flush immediately during deferred motion",
+    );
+
+    // Close modal and settle motion: clearing motion flushes final bounds and returns to Rest.
+    rt.update(|s, _| s.modal_open = false);
+    rt.frame(1.0 / 60.0);
+    let _ = link.update_paced(rt.core_mut(), &mut throttle, t_cap + Duration::from_millis(44));
+    live_w.set(200.0);
+    rt.frame(1.0 / 60.0);
+    assert!(
+        link.update_paced(rt.core_mut(), &mut throttle, t_cap + Duration::from_millis(56))
+            .is_none(),
+    );
+    for _ in 0..240 {
+        rt.frame(1.0 / 60.0);
+        if !rt.core().a11y_non_streaming_motion_active() {
+            break;
+        }
+    }
+    assert!(!rt.core().a11y_non_streaming_motion_active());
+    let settled = link
+        .update_paced(rt.core_mut(), &mut throttle, t_cap + Duration::from_millis(72))
+        .expect("clearing motion must flush deferred geometry immediately");
+    assert_eq!(throttle, State::Rest);
+    assert!(
+        settled
+            .nodes
+            .iter()
+            .any(|(_, n)| n.author_id() == Some("pane")
+                && n.bounds().is_some_and(|b| (b.width() - 200.0).abs() < 1.0)),
+    );
+}
+
+#[test]
+fn full_sync_duration_measures_tree_update_plus_dispatch_for_adaptive_interval() {
+    use std::cell::Cell;
+
+    struct S {
+        content: String,
+    }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        col()
+            .key("root")
+            .size(320.0, 160.0)
+            .child(
+                text(s.content.clone())
+                    .key("stream")
+                    .w_full()
+                    .wrap()
+                    .font(crate::tok::type_::BODY)
+                    .reveal(0.25),
+            )
+    }
+
+    let mut rt = Runtime::new(
+        S {
+            content: "hello".to_owned(),
+        },
+        view,
+        (320.0, 160.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    let mut link = AccessibilityLink::new();
+    let mut throttle = State::default();
+    let mut last_sync_dur = Duration::ZERO;
+    let base = crate::time::now();
+    link.activate();
+    let _ = link.receive_core(rt.core_mut(), "FullSyncDur");
+    assert!(link.update_paced(rt.core_mut(), &mut throttle, base).is_some());
+
+    // Simulate a streaming sync where tree building took 45 ms and OS push_update took 15 ms
+    // (60 ms total -> adaptive_interval = 120 ms, NOT 80 ms from the 15 ms dispatch alone).
+    rt.update(|s, _| s.content.push_str(" world"));
+    rt.frame(1.0 / 120.0);
+    assert!(rt.core().a11y_streaming_active());
+
+    let clock = Cell::new(base);
+    let calls = Cell::new(0u8);
+    let synced = link.sync_paced_with(
+        rt.core_mut(),
+        &mut throttle,
+        &mut last_sync_dur,
+        || {
+            let c = calls.get();
+            calls.set(c + 1);
+            if c == 0 {
+                // Before `update_paced_with_interval`: returns `base`.
+                clock.get()
+            } else {
+                // After `update_paced_with_interval` (45 ms) + `dispatch` (15 ms) = +60 ms.
+                clock.get() + Duration::from_millis(60)
+            }
+        },
+        |_rt, _update| {
+            // Even if dispatch itself took only 15 ms, total sync work was 45 ms + 15 ms = 60 ms.
+        },
+    );
+    assert!(synced);
+    assert_eq!(last_sync_dur, Duration::from_millis(60));
+    assert_eq!(adaptive_interval(last_sync_dur), Duration::from_millis(120));
+    assert_eq!(
+        throttle,
+        State::Cooldown {
+            last_sync: base + Duration::from_millis(60)
+        },
+    );
+
+    // Follow-up streaming commit 90 ms after completion is STILL held because adaptive_interval
+    // reflects the full 60 ms sync (120 ms cooldown), not the 15 ms dispatch alone (80 ms).
+    rt.update(|s, _| s.content.push_str(" again"));
+    rt.frame(1.0 / 120.0);
+    let t_mid = base + Duration::from_millis(150);
+    let synced_mid = link.sync_paced_with(
+        rt.core_mut(),
+        &mut throttle,
+        &mut last_sync_dur,
+        || t_mid,
+        |_rt, _update| {},
+    );
+    assert!(
+        !synced_mid,
+        "90 ms after 60 ms full sync must stay held inside 120 ms adaptive interval",
+    );
+    assert_eq!(throttle.deadline(), Some(base + Duration::from_millis(180)));
 }

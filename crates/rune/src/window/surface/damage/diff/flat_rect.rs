@@ -187,34 +187,6 @@ pub(in crate::window::surface::damage) fn shared_opaque_interior(
     pick_larger(ih, iv)
 }
 
-/// Shared shifted opaque interior `[x0, y0, x1, y1)` in new-frame coordinates where `new` paints
-/// solid `fill` at `p` and `old` painted the exact same solid `fill` at `p - (dx, dy)`.
-#[cfg(not(target_arch = "wasm32"))]
-#[inline]
-pub(in crate::window::surface::damage) fn shared_shifted_opaque_interior(
-    old: &Instance,
-    new: &Instance,
-    dx: i32,
-    dy: i32,
-    size: (u32, u32),
-) -> Option<[u32; 4]> {
-    if !same_flat_rect_style(old, new) {
-        return None;
-    }
-    let (oh, ov) = inscribed_opaque_hv(old, size);
-    let (nh, nv) = inscribed_opaque_hv(new, size);
-    let shift = |r: [u32; 4]| -> Option<[u32; 4]> {
-        let x0 = (i64::from(r[0]) + i64::from(dx)).clamp(0, i64::from(size.0)) as u32;
-        let y0 = (i64::from(r[1]) + i64::from(dy)).clamp(0, i64::from(size.1)) as u32;
-        let x1 = (i64::from(r[2]) + i64::from(dx)).clamp(0, i64::from(size.0)) as u32;
-        let y1 = (i64::from(r[3]) + i64::from(dy)).clamp(0, i64::from(size.1)) as u32;
-        (x1 > x0 && y1 > y0).then_some([x0, y0, x1, y1])
-    };
-    let ih = oh.and_then(shift).and_then(|a| nh.and_then(|b| intersect_rect(a, b)));
-    let iv = ov.and_then(shift).and_then(|a| nv.and_then(|b| intersect_rect(a, b)));
-    pick_larger(ih, iv)
-}
-
 /// Appends the up to four pairwise-disjoint strips of `rect \ hole` into `out`.
 pub(in crate::window::surface::damage) fn push_rect_diff(
     rect: [u32; 4],

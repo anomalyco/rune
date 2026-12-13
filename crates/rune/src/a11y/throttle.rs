@@ -1,17 +1,16 @@
-//! Motion- and commit-pacing state machine for desktop AccessKit tree updates.
+//! Motion-deferral and commit-pacing state machine for desktop AccessKit tree updates.
 //!
-//! At rest every host turn syncs tree changes immediately. While a scroll viewport moves, a
-//! pointer/payload drag is active, or unprompted streaming text growth/reveal runs, non-urgent
-//! updates (scroll offsets, sticky bounds, live-only drag motion, streaming token commits) are
-//! paced to at most once per [`SYNC_INTERVAL`] (80 ms, 12.5 Hz). Back-to-back unprompted
+//! At rest every host turn syncs tree changes immediately. While non-streaming motion runs
+//! (scroll momentum, pointer/payload drag, layout/size springs, window motion, or non-streaming
+//! animation tracks), geometry-only updates hold in [`State::Defer`] without firing a Frame-0
+//! sync or arming an 80 ms mid-animation wake timer (exposing only the [`MOTION_MAX_DEFER`]
+//! 1000 ms safety-cap deadline), flushing once motion clears or when the 1000 ms cap expires so
+//! screen readers never starve). Pure `GROWTH | REVEAL` streaming and back-to-back unprompted
 //! background/poll commits (`CommitWhy::POLL | CommitWhy::RETAINED` without `CommitWhy::INPUT`
-//! or layout reset) are paced to the same 80 ms window even without `GROWTH | REVEAL` motion:
-//! the first commit syncs immediately and enters [`State::CommitCooldown`] (`deadline() == None`),
-//! unchanged follow-up turns stay in [`State::CommitCooldown`] without arming a wake timer,
-//! consecutive non-urgent commits inside 80 ms coalesce into [`State::HoldingCommit`] with a
-//! guaranteed wake deadline, and urgent changes (activation, held announcement, input commit,
-//! live-text update, focus/proxy-focus move, modal/`a11y_modal` toggle, live-region update,
-//! caret-browse selection, `Tx::announce`) always flush immediately (0 ms).
+//! or layout reset) are paced to [`SYNC_INTERVAL`] (80 ms, adaptive up to
+//! [`MAX_ADAPTIVE_INTERVAL`]). Urgent semantic changes (activation, held announcement, live-text
+//! edit, focus/proxy-focus move, modal/`a11y_modal` toggle, live-region update, focused input
+//! edit, caret-browse selection, `Tx::announce`) always flush immediately (0 ms).
 #![cfg_attr(target_arch = "wasm32", allow(dead_code))]
 
 use std::time::Duration;
@@ -19,16 +18,20 @@ use std::time::Duration;
 use crate::machine::Effects;
 use crate::time::Instant;
 
-/// Minimum spacing between non-urgent desktop AccessKit syncs during active scroll, drag,
-/// streaming, or back-to-back background poll commits (12.5 Hz).
+/// Minimum spacing between non-urgent desktop AccessKit syncs during active streaming or
+/// back-to-back background poll commits (12.5 Hz).
 pub(crate) const SYNC_INTERVAL: Duration = Duration::from_millis(80);
 
-/// Upper bound for adaptive non-urgent cooldown spacing when platform accessibility dispatch is
-/// slow (`SYNC_INTERVAL.max(last_sync_dur * 2)`).
+/// Upper bound for adaptive non-urgent cooldown spacing when accessibility tree building and
+/// platform dispatch are slow (`SYNC_INTERVAL.max(last_sync_dur * 2)`).
 pub(crate) const MAX_ADAPTIVE_INTERVAL: Duration = Duration::from_millis(250);
 
-/// Effective non-urgent pacing interval adapted from the previous platform dispatch duration so a
-/// slow synchronous UIA/AX call can never immediately expire its own cooldown.
+/// Safety cap for deferring geometry-only accessibility syncs during genuinely perpetual motion
+/// (such as infinite loop animations or sustained drag/scroll) so screen readers never starve.
+pub(crate) const MOTION_MAX_DEFER: Duration = Duration::from_millis(1000);
+
+/// Effective non-urgent pacing interval adapted from the previous total sync duration
+/// (tree update + platform dispatch) so a slow sync can never immediately expire its own cooldown.
 #[inline]
 pub(crate) fn adaptive_interval(last_sync_dur: Duration) -> Duration {
     SYNC_INTERVAL
@@ -36,17 +39,23 @@ pub(crate) fn adaptive_interval(last_sync_dur: Duration) -> Duration {
         .min(MAX_ADAPTIVE_INTERVAL)
 }
 
-/// Mode of the desktop AccessKit motion and commit pacer.
+/// Mode of the desktop AccessKit motion-deferral and commit pacer.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum State {
     /// At rest: every turn's changes sync immediately.
     #[default]
     Rest,
-    /// Synced while scroll, drag, or `GROWTH | REVEAL` streaming was active at `last_sync`;
+    /// Geometry-only updates are deferred while active motion runs (`motion == true` and
+    /// `!urgent`). Never arms an 80 ms mid-animation timer: exposes only the guaranteed
+    /// [`MOTION_MAX_DEFER`] (1000 ms) safety-cap deadline `cap_due` via [`Self::deadline`] so
+    /// finite animations flush cleanly on settle while genuinely perpetual motion can never
+    /// starve assistive clients even across `Unchanged` turns.
+    Defer { cap_due: Instant },
+    /// Synced while `GROWTH | REVEAL` streaming was active at `last_sync`;
     /// no update is currently held.
     Cooldown { last_sync: Instant },
-    /// A non-urgent turn arrived inside the motion/streaming cooldown window; sync waits until
-    /// `due`, an urgent change, or motion/streaming settling.
+    /// A non-urgent turn arrived inside the streaming cooldown window; sync waits until
+    /// `due`, an urgent change, or streaming settling.
     Holding { due: Instant },
     /// Synced after an unprompted background/poll commit at `last_sync`; no update is currently
     /// held (`deadline() == None`), and a follow-up non-urgent commit inside [`SYNC_INTERVAL`]
@@ -58,13 +67,23 @@ pub(crate) enum State {
 }
 
 impl State {
-    /// Wake deadline for a held update, so the event loop flushes even when frames stop arriving.
+    /// Wake deadline for a held update, so the event loop flushes even when frames stop arriving
+    /// or remain `FrameOutcome::Unchanged`. In [`State::Defer`] this is strictly the
+    /// [`MOTION_MAX_DEFER`] (1000 ms) safety cap — never an 80 ms mid-animation timer.
     #[inline]
     pub(crate) fn deadline(&self) -> Option<Instant> {
         match *self {
-            Self::Holding { due } | Self::HoldingCommit { due } => Some(due),
+            Self::Defer { cap_due: due } | Self::Holding { due } | Self::HoldingCommit { due } => {
+                Some(due)
+            }
             Self::Rest | Self::Cooldown { .. } | Self::CommitCooldown { .. } => None,
         }
+    }
+
+    /// True while geometry-only updates are held in [`State::Defer`] waiting for motion to settle.
+    #[inline]
+    pub(crate) fn is_deferred(&self) -> bool {
+        matches!(*self, Self::Defer { .. })
     }
 
     /// Resets the pacer back to [`State::Rest`] without emitting effects.
@@ -73,13 +92,17 @@ impl State {
         for Effect::SyncNow in step(self, Event::Reset) {}
     }
 
-    /// Updates `last_sync` after platform `dispatch()` completes so slow synchronous UIA/AX calls
-    /// start their cooldown window *after* returning rather than before starting.
+    /// Updates the post-sync anchor after tree building and platform `dispatch()` complete so
+    /// slow synchronous UIA/AX calls start their next cooldown or deferral window *after*
+    /// returning rather than before starting.
     #[inline]
     pub(crate) fn record_sync_finished(&mut self, finished_at: Instant) {
         match self {
             Self::Cooldown { last_sync } | Self::CommitCooldown { last_sync } => {
                 *last_sync = finished_at;
+            }
+            Self::Defer { cap_due } => {
+                *cap_due = finished_at + MOTION_MAX_DEFER;
             }
             Self::Rest | Self::Holding { .. } | Self::HoldingCommit { .. } => {}
         }
@@ -146,7 +169,7 @@ pub(crate) fn step_with_interval(
             streaming: false,
             urgent,
         } => match *state {
-            State::Rest | State::Cooldown { .. } | State::Holding { .. } => {
+            State::Rest | State::Defer { .. } | State::Cooldown { .. } | State::Holding { .. } => {
                 *state = State::Rest;
                 Effects::one(Effect::SyncNow)
             }
@@ -172,15 +195,53 @@ pub(crate) fn step_with_interval(
             }
         },
         Event::Turn {
-            now, urgent: true, ..
+            now,
+            motion: true,
+            urgent: true,
+            ..
+        } => {
+            *state = State::Defer { cap_due: now + MOTION_MAX_DEFER };
+            Effects::one(Effect::SyncNow)
+        }
+        Event::Turn {
+            now,
+            motion: true,
+            urgent: false,
+            ..
+        } => match *state {
+            State::Defer { cap_due } => {
+                if now >= cap_due {
+                    *state = State::Defer { cap_due: now + MOTION_MAX_DEFER };
+                    Effects::one(Effect::SyncNow)
+                } else {
+                    Effects::none()
+                }
+            }
+            State::Rest
+            | State::Cooldown { .. }
+            | State::Holding { .. }
+            | State::CommitCooldown { .. }
+            | State::HoldingCommit { .. } => {
+                *state = State::Defer { cap_due: now + MOTION_MAX_DEFER };
+                Effects::none()
+            }
+        },
+        Event::Turn {
+            now,
+            motion: false,
+            streaming: true,
+            urgent: true,
         } => {
             *state = State::Cooldown { last_sync: now };
             Effects::one(Effect::SyncNow)
         }
         Event::Turn {
-            now, urgent: false, ..
+            now,
+            motion: false,
+            streaming: true,
+            urgent: false,
         } => match *state {
-            State::Rest => {
+            State::Rest | State::Defer { .. } => {
                 *state = State::Cooldown { last_sync: now };
                 Effects::one(Effect::SyncNow)
             }
@@ -209,7 +270,7 @@ pub(crate) fn step_with_interval(
             Effects::one(Effect::SyncNow)
         }
         Event::PollCommit { now, urgent: false } => match *state {
-            State::Rest => {
+            State::Rest | State::Defer { .. } => {
                 *state = State::CommitCooldown { last_sync: now };
                 Effects::one(Effect::SyncNow)
             }

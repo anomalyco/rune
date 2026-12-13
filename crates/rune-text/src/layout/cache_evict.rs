@@ -90,15 +90,104 @@ impl LayoutCxScratch {
 
 /// Shared heap byte budget across `layouts` + `paragraphs` (entry payloads plus hashbrown
 /// `map_bytes()`) kept after the commit that used them, evicted via 2-segment scan-resistant SLRU
-/// (`~80%` protected / `~20%` probationary). Native desktop budgets `5 MiB` (matching the prior
-/// `6 MiB` total ceiling once `LayoutPool` (`512 KiB`), `elisions` (`256 KiB`), and `runs`
-/// (`256 KiB`) are included); `wasm32`, `ios`, and `android` budget `384 KiB` for mobile/Safari
-/// headroom. Live entries used in the current commit (or still held by mounted nodes) are never
-/// evicted regardless of budget, and `TextSystem::rest` still evicts every stale entry to 0 on idle.
+/// (`~80%` protected / `~20%` probationary) with a bounded recently-evicted `shape_key` ghost ring.
+/// Native desktop budgets `16 MiB` so cyclic multi-tab working sets stay warm; `wasm32`, `ios`,
+/// and `android` keep `384 KiB` for mobile/Safari headroom. Live entries used in the current commit
+/// (or still held by mounted nodes) are never evicted regardless of budget, `ColdTrim` still trims
+/// down to `512 KiB`, and `TextSystem::rest` still evicts every stale entry and ghost key to 0.
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
-pub(crate) const STALE_BYTES: usize = 5 << 20;
+pub(crate) const STALE_BYTES: usize = 16 << 20;
 #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
 pub(crate) const STALE_BYTES: usize = 384 << 10;
+
+/// Fixed slot cap for the recently-evicted `shape_key` ghost ring (power of two).
+pub(super) const SHAPE_GHOST_CAP: usize = 4096;
+const _: () = assert!(SHAPE_GHOST_CAP.is_power_of_two());
+
+/// Compact fixed-cap ring of recently SLRU-evicted `shape_key`s so re-shaped layouts under cyclic
+/// multi-tab switching insert directly with `PROMOTED_BIT = 1` instead of starving in the `20%`
+/// probationary segment. Accounted to `rune.text.caches` and cleared on `IdleRest` / `ColdTrim`.
+#[derive(Default)]
+pub(super) struct ShapeGhostRing {
+    ring: Vec<u64>,
+    set: rune_core::HashSet<u64>,
+    cursor: usize,
+    lease: super::CacheLease,
+}
+
+impl ShapeGhostRing {
+    fn sync_gauge(&mut self) {
+        let ring_bytes = self.ring.capacity().saturating_mul(std::mem::size_of::<u64>());
+        let set_bytes = super::hashbrown_map_bytes(self.set.capacity(), std::mem::size_of::<u64>());
+        self.lease.set(
+            std::mem::size_of::<Self>()
+                .saturating_add(ring_bytes)
+                .saturating_add(set_bytes),
+        );
+    }
+
+    #[inline]
+    pub(super) fn push(&mut self, shape: u64) {
+        if shape == 0 || !self.set.insert(shape) {
+            return;
+        }
+        if self.ring.len() < SHAPE_GHOST_CAP {
+            self.ring.push(shape);
+        } else {
+            let evicted = std::mem::replace(&mut self.ring[self.cursor], shape);
+            self.cursor = (self.cursor + 1) & (SHAPE_GHOST_CAP - 1);
+            self.set.remove(&evicted);
+        }
+        self.sync_gauge();
+    }
+
+    #[inline]
+    pub(super) fn contains(&self, shape: u64) -> bool {
+        shape != 0 && self.set.contains(&shape)
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(super) fn len(&self) -> usize {
+        self.ring.len()
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(super) fn gauge_bytes(&self) -> usize {
+        self.lease.bytes()
+    }
+}
+
+impl<T> Cache<T> {
+    #[inline]
+    pub(super) fn record_ghost_shapes(&mut self, shapes: &[u64]) {
+        if shapes.is_empty() {
+            return;
+        }
+        let ghost = self.ghost.get_or_insert_with(Box::default);
+        for &shape in shapes {
+            ghost.push(shape);
+        }
+    }
+
+    #[inline]
+    pub(super) fn clear_ghost(&mut self) {
+        self.ghost = None;
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn ghost_len(&self) -> usize {
+        self.ghost.as_deref().map_or(0, ShapeGhostRing::len)
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn ghost_gauge_bytes(&self) -> usize {
+        self.ghost.as_deref().map_or(0, ShapeGhostRing::gauge_bytes)
+    }
+}
 
 /// Stale byte budget for middle/tail-elided single-line labels (`TextSystem::elisions`).
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
@@ -114,7 +203,7 @@ pub(crate) const STALE_RUN_BYTES: usize = 96 << 10;
 
 /// Shared stale byte floor for `layouts` + `paragraphs` during an explicit post-close cold trim
 /// (`TextSystem::trim_after_view_close` / `Tx::request_cold_trim`): immediately reclaims closed
-/// views below the `5 MiB` desktop `STALE_BYTES` ceiling while keeping a compact `512 KiB` warm
+/// views below the `16 MiB` desktop `STALE_BYTES` ceiling while keeping a compact `512 KiB` warm
 /// cushion for recent labels and code blocks.
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(crate) const COLD_TRIM_STALE_BYTES: usize = 512 << 10;
@@ -353,6 +442,9 @@ pub(super) fn evict_shared_slru(
     max_age: Option<u32>,
     recycle: bool,
 ) {
+    if !recycle {
+        layouts.clear_ghost();
+    }
     if max_age.is_none() && layouts.heap_bytes().saturating_add(paragraphs.heap_bytes()) <= budget {
         return;
     }
@@ -428,6 +520,7 @@ pub(super) fn evict_shared_slru(
         }
     }
     let mut plan = SlruPlan::build(&mut prot, &mut prob, entry_budget);
+    let mut evicted_shapes: Vec<u64> = Vec::new();
     layouts.retain_evicting(shapes, layout_ids, recycle, |_, e| {
         if e.used == g || e.value.is_pinned() {
             return true;
@@ -436,8 +529,15 @@ pub(super) fn evict_shared_slru(
         if max_age.is_some_and(|ma| age >= ma) {
             return false;
         }
-        plan.keep(e, age)
+        let keep = plan.keep(e, age);
+        if !keep && recycle && e.shape != 0 {
+            evicted_shapes.push(e.shape);
+        }
+        keep
     });
+    if recycle {
+        layouts.record_ghost_shapes(&evicted_shapes);
+    }
     paragraphs.retain_evicting(layouts, layout_ids, recycle, |_, e| {
         if e.used == g || e.value.is_pinned() {
             return true;
@@ -516,3 +616,7 @@ pub(super) fn evict_stale_to<T>(
     });
     shrink_oversized_map(cache, budget);
 }
+
+#[cfg(test)]
+#[path = "cache_ghost_tests.rs"]
+mod ghost_tests;

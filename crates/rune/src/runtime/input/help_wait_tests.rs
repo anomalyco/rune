@@ -356,3 +356,185 @@ fn help_changes_and_over_ref_match_element_link_forced_and_suppressed_transition
     assert_eq!(rt.help_tooltip().map(|(t, _)| t), Some("Row A tip"));
     assert!(!rt.core().help_changes());
 }
+
+#[test]
+fn scaled_tooltip_fade_uses_outline_emit_and_motion_wake_without_poll_timer_or_atlas_churn() {
+    use crate::render::KIND_GLYPH;
+    use crate::text::outline::{Emit, Support};
+    use crate::FontSmoothing;
+
+    #[derive(Clone, Copy)]
+    struct Cfg {
+        reduced: bool,
+        time_scale: f32,
+    }
+
+    fn fading_view(c: &Cfg, cx: &mut Cx<Cfg>) -> El {
+        cx.reduced_motion(c.reduced);
+        cx.time_scale(c.time_scale);
+        cx.help_look(HelpLook::system(true).delay(0.5).fade(0.15, 0.15, 0.96));
+        col()
+            .size(400.0, 200.0)
+            .child(el().key("btn").size(160.0, 32.0).help("Fade outline tooltip"))
+    }
+
+    let mut rt = Runtime::new(
+        Cfg { reduced: false, time_scale: 1.0 },
+        fading_view,
+        (400.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt.set_font_smoothing(FontSmoothing::WindfoilChromium);
+    rt.text.atlas.outlines.set_support(Support::Drawn);
+    assert!(rt.text.draws_outlines(), "WindfoilChromium + Support::Drawn must draw outlines");
+    rt.frame(0.0);
+
+    // Rest on the button past the 0.5 s delay so the tooltip starts its scaled fade-in.
+    rt.pointer_move(40.0, 16.0);
+    rt.frame(0.01);
+    rt.frame(0.50);
+    assert_eq!(rt.help_tooltip().map(|(t, _)| t), Some("Fade outline tooltip"));
+
+    let atlas_before_fade = rt.text.atlas.rasterized();
+    let commits_before_fade = rt.commit.commits;
+    let build_gen_before_fade = rt.tree.build_gen;
+    let skips_before_fade = rt.core().idle_skip_counts().0;
+
+    // Mid fade-in frames (scale in 0.96..1.0): outline glyphs only, zero glyph_atlas churn,
+    // zero view commits, zero full-tree build() passes (overlay-only idle redraw), and
+    // motion-only wakes (no Duration::ZERO poll timer).
+    for step in 1..=8u64 {
+        rt.frame(1.0 / 120.0);
+        assert_eq!(rt.text.emit(), Emit::Atlas, "step {step}: draw_tip_text must restore Emit");
+        let glyphs: Vec<_> = rt.instances.iter().filter(|i| i.params[1] == KIND_GLYPH).collect();
+        assert!(!glyphs.is_empty(), "step {step}: fading tooltip must emit glyphs");
+        assert!(
+            glyphs.iter().all(|g| g.radii[3] > 0.0),
+            "step {step}: scaled tooltip fade (k != 1.0) must emit outline glyphs",
+        );
+        assert_eq!(
+            rt.text.atlas.rasterized(),
+            atlas_before_fade,
+            "step {step}: scaled tooltip fade must not allocate single-use glyph_atlas masks",
+        );
+        assert_eq!(
+            rt.commit.commits, commits_before_fade,
+            "step {step}: tooltip fade must not trigger app view commits",
+        );
+        assert_eq!(
+            rt.tree.build_gen, build_gen_before_fade,
+            "step {step}: quiet tooltip fade must take overlay-only path without full-tree build()",
+        );
+        assert_eq!(
+            rt.core().idle_skip_counts().0,
+            skips_before_fade + step,
+            "step {step}: quiet tooltip fade must count as an idle-skipped build",
+        );
+        assert!(
+            rt.frame.wake_deadlines().is_empty(),
+            "step {step}: tooltip fade must not insert unkeyed Duration::ZERO poll timers",
+        );
+        assert_eq!(
+            rt.core().poll_wake_deadline(),
+            None,
+            "step {step}: tooltip fade must keep poll_wake_deadline clear",
+        );
+        let motion_due = rt
+            .core()
+            .motion
+            .loop_wake()
+            .map(|w| w.0)
+            .unwrap_or_else(|| panic!("step {step}: active tooltip fade must arm motion wake"));
+        assert!(
+            motion_due > rt.clock && motion_due <= rt.clock + crate::frame::clock::RESUME_STEP + 1e-6,
+            "step {step}: tooltip fade wake {motion_due} must stay bounded to one frame step",
+        );
+        assert_eq!(rt.wake_deadline(), Some(motion_due));
+    }
+
+    // Finish fade-in: k == 1.0 lands on crisp atlas masks (still via overlay-only redraw) and clears all wakes.
+    rt.frame(0.20);
+    assert_eq!(rt.tree.build_gen, build_gen_before_fade, "fade-in landing must stay overlay-only");
+    let settled_glyphs: Vec<_> = rt.instances.iter().filter(|i| i.params[1] == KIND_GLYPH).collect();
+    assert!(!settled_glyphs.is_empty());
+    assert!(
+        settled_glyphs.iter().all(|g| g.radii[3] == 0.0),
+        "settled tooltip (k == 1.0) must land back on Emit::Atlas masks",
+    );
+    assert_eq!(rt.core().poll_wake_deadline(), None);
+    assert_eq!(rt.core().motion.loop_wake(), None);
+    assert_eq!(rt.wake_deadline(), None);
+
+    // Dismiss to start scaled fade-out: outline glyphs only, zero atlas churn, no poll wake,
+    // and subsequent fade-out ticks stay on the overlay-only path without full-tree build().
+    let atlas_before_out = rt.text.atlas.rasterized();
+    let commits_before_out = rt.commit.commits;
+    rt.core_mut().dismiss_help();
+    rt.frame(0.05);
+    let out_glyphs: Vec<_> = rt.instances.iter().filter(|i| i.params[1] == KIND_GLYPH).collect();
+    assert!(!out_glyphs.is_empty(), "fading-out tooltip must still emit glyphs");
+    assert!(
+        out_glyphs.iter().all(|g| g.radii[3] > 0.0),
+        "scaled tooltip fade-out (k != 1.0) must emit outline glyphs",
+    );
+    assert_eq!(rt.text.atlas.rasterized(), atlas_before_out);
+    assert_eq!(rt.commit.commits, commits_before_out);
+    assert!(rt.frame.wake_deadlines().is_empty());
+    assert_eq!(rt.core().poll_wake_deadline(), None);
+    assert!(rt.core().motion.loop_wake().is_some());
+
+    let build_gen_out = rt.tree.build_gen;
+    let skips_out = rt.core().idle_skip_counts().0;
+    rt.frame(0.04);
+    assert_eq!(rt.tree.build_gen, build_gen_out, "fade-out tick must skip full-tree build()");
+    assert!(rt.core().idle_skip_counts().0 > skips_out);
+    assert_eq!(rt.text.atlas.rasterized(), atlas_before_out);
+    assert!(rt.core().motion.loop_wake().is_some());
+
+    // Finish fade-out: overlay-only redraw clears leaving tooltip and disarms all wakes.
+    rt.frame(0.20);
+    assert_eq!(rt.tree.build_gen, build_gen_out, "fade-out completion must stay overlay-only");
+    assert_eq!(rt.wake_deadline(), None);
+    assert!(!rt.core().tooltip_waiting());
+
+    // Paused animation time (`time_scale == 0.0`): tooltip fade advances on runtime clock and
+    // must NOT discard its motion wake.
+    let mut paused = Runtime::new(
+        Cfg { reduced: false, time_scale: 0.0 },
+        fading_view,
+        (400.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    paused.set_font_smoothing(FontSmoothing::WindfoilChromium);
+    paused.text.atlas.outlines.set_support(Support::Drawn);
+    paused.frame(0.0);
+    paused.pointer_move(40.0, 16.0);
+    paused.frame(0.01);
+    paused.frame(0.50);
+    assert_eq!(paused.help_tooltip().map(|(t, _)| t), Some("Fade outline tooltip"));
+    assert_eq!(paused.core().poll_wake_deadline(), None);
+    assert!(
+        paused.core().motion.loop_wake().is_some(),
+        "tooltip fade wake must survive time_scale == 0.0",
+    );
+    assert!(paused.wake_deadline().is_some());
+    paused.frame(0.20);
+    assert_eq!(paused.wake_deadline(), None, "tooltip fade settles cleanly under time_scale == 0.0");
+
+    // Reduced motion: opens at full scale with zero fade wakes armed.
+    let mut reduced = Runtime::new(
+        Cfg { reduced: true, time_scale: 1.0 },
+        fading_view,
+        (400.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    reduced.set_font_smoothing(FontSmoothing::WindfoilChromium);
+    reduced.text.atlas.outlines.set_support(Support::Drawn);
+    reduced.frame(0.0);
+    reduced.pointer_move(40.0, 16.0);
+    reduced.frame(0.01);
+    reduced.frame(0.50);
+    assert_eq!(reduced.help_tooltip().map(|(t, _)| t), Some("Fade outline tooltip"));
+    assert_eq!(reduced.wake_deadline(), None, "reduced motion must not arm tooltip fade wakes");
+    assert!(!reduced.core().tooltip_waiting());
+}

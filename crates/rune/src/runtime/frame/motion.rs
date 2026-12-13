@@ -109,6 +109,17 @@ impl RuntimeCore {
         self.wake_for_motion(at);
     }
 
+    /// Wakes for the next frame of a tooltip fade on the independent runtime clock `due`, even
+    /// when `time_scale == 0.0`, without inserting an unkeyed poll timer into `frame.wake_deadlines`.
+    pub(in crate::runtime) fn wake_for_tooltip_fade(&mut self, due: f64) {
+        self.paint.note_cycle_other_deadline();
+        if !self.frame.live.visible() {
+            return;
+        }
+        let at = self.t + (due - self.clock).max(0.0) * self.time_scale.max(0.0) as f64;
+        self.motion.arm_loop_wake(due, at);
+    }
+
     /// Earliest pending post-`PoseOnly` overlay scrollbar fade-out deadline (`hold_until > now`)
     /// across all mounted `scroll_chrome` drivers (`None` when none are waiting).
     pub(in crate::runtime) fn earliest_chrome_hold_wake_at(&mut self, now: f64) -> Option<f64> {

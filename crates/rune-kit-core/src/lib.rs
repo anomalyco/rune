@@ -316,6 +316,7 @@ pub use shell::DockNode;
 pub use shell::DockOutcome;
 pub use shell::DockPath;
 pub use shell::DockZoneConfig;
+pub use shell::MasterDetail;
 pub use shell::MinApplies;
 pub use shell::NAV_BAR_HEIGHT;
 pub use shell::NavigationDirection;

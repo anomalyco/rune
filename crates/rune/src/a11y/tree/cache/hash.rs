@@ -127,27 +127,38 @@ impl InhState {
         ordered_list: bool,
     ) -> u64 {
         let mut h = FxHasher::default();
-        let walk_bits = u16::from(self.walk.gone)
-            | (u16::from(self.walk.modal_gone) << 1)
-            | (u16::from(self.walk.scrolled) << 2)
-            | (u16::from(self.walk.in_sticky) << 3)
-            | (u16::from(self.walk.secure) << 4)
-            | (u16::from(self.walk.delegated_a11y) << 5);
+        let walk_bits = u32::from(self.walk.gone)
+            | (u32::from(self.walk.modal_gone) << 1)
+            | (u32::from(self.walk.scrolled) << 2)
+            | (u32::from(self.walk.in_sticky) << 3)
+            | (u32::from(self.walk.secure) << 4)
+            | (u32::from(self.walk.delegated_a11y) << 5)
+            | (u32::from(self.walk.in_transform) << 6)
+            | (u32::from(self.walk.in_leaf_control) << 7);
         let bits = walk_bits
-            | ((self.flags.0 & InhFlags::HASH_MASK) << 6)
-            | (u16::from(direct_parent) << 14)
-            | (u16::from(ordered_list) << 15);
-        (
-            bits,
-            parent_role as u8,
-            self.walk.shift.map(f64::to_bits),
-            self.walk.clip_y.map(f32::to_bits),
-        )
-            .hash(&mut h);
-        self.walk
-            .clip
-            .map(|r| [r.x0, r.y0, r.x1, r.y1].map(f64::to_bits))
-            .hash(&mut h);
+            | (u32::from(self.flags.0 & InhFlags::HASH_MASK) << 8)
+            | (u32::from(direct_parent) << 16)
+            | (u32::from(ordered_list) << 17);
+        (bits, parent_role as u8).hash(&mut h);
+        // Inside a transform-origin container (`in_transform == true`), every descendant validates
+        // its container-local bounds in `node_geom_hash` and any `long_field` reading `clip_y` is
+        // `F_DYNAMIC`. Omitting raw `shift` and `clip_y` lets `WalkCache` skip clean subtrees
+        // across rigid container translations, while `hash_clip` hashes any descendant
+        // `El::a11y_clip` viewport shifted into the active container/scroll coordinate space so
+        // scrolling or moving a clip viewport relative to its children still invalidates cleanly.
+        if !self.walk.in_transform {
+            (
+                self.walk.shift.map(f64::to_bits),
+                self.walk.clip_y.map(f32::to_bits),
+            )
+                .hash(&mut h);
+            self.walk
+                .clip
+                .map(|r| [r.x0, r.y0, r.x1, r.y1].map(f64::to_bits))
+                .hash(&mut h);
+        } else {
+            self.walk.hash_clip(&mut h);
+        }
         h.finish()
     }
 }
@@ -165,7 +176,8 @@ pub(super) fn step_child_inh(
         gone: post.gone || post.secure,
         ..post
     };
-    scroll::enter(view, p, &mut cw);
+    let p_role = (slots[post.slot].element == Some(p)).then_some(slots[post.slot].role);
+    scroll::enter(view, p, p_role, &mut cw);
     let anc_a11y_disabled = up.flags.has(InhFlags::ANC_A11Y_DISABLED) || pn.a11y.disabled;
     let anc_secondary_press = view.allowed(p)
         && ((!(pn.input.is_some() && anc_a11y_disabled)
@@ -302,6 +314,7 @@ pub(super) fn node_has_relation(n: &Node) -> bool {
 }
 
 #[inline]
+#[allow(clippy::too_many_arguments)]
 pub(super) fn node_geom_hash(
     view: SemanticView<'_>,
     i: usize,
@@ -309,6 +322,9 @@ pub(super) fn node_geom_hash(
     modal_mask: Option<&A11yModalMask>,
     has_sticky: bool,
     is_exiting: bool,
+    entering_shift: [f64; 2],
+    is_tf: bool,
+    in_sticky: bool,
 ) -> u64 {
     let mut h = FxHasher::default();
     let tl_addr = n.text_layout().map_or(0, crate::text::TextLayout::address);
@@ -323,7 +339,29 @@ pub(super) fn node_geom_hash(
         n.elided.map(|e| (e.head, e.tail, e.ellipsis_len)),
     )
         .hash(&mut h);
-    sample_node_geom(view, i, &mut h);
+    (
+        [n.local.w.to_bits(), n.local.h.to_bits()],
+        view.node_inset(n).map(f32::to_bits),
+    )
+        .hash(&mut h);
+    if let Some(&d) = view.drawn().get(i) {
+        let r = super::super::rect(d, entering_shift);
+        [r.x0, r.y0, r.x1, r.y1].map(f64::to_bits).hash(&mut h);
+        if is_tf || in_sticky {
+            [
+                f64::from(d[0]) + entering_shift[0],
+                f64::from(d[1]) + entering_shift[1],
+            ]
+            .map(f64::to_bits)
+            .hash(&mut h);
+        }
+    }
+    view.drawn_scale()
+        .get(i)
+        .copied()
+        .unwrap_or(1.0)
+        .to_bits()
+        .hash(&mut h);
     if n.scroll.is_some() {
         if let Some(st) = view.scroll_state(n.id) {
             let c2w = view.content_to_window_f64(i, [f64::from(st.drawn_x), st.drawn.y()]);
@@ -354,6 +392,7 @@ pub(super) fn node_geom_hash(
         n.text_cut(view.node_tables(), view.scale()),
         n.target == [0.0; 4],
         n.hidden(),
+        is_tf,
     ])
     .hash(&mut h);
     h.finish()

@@ -402,14 +402,13 @@ fn parked_subtrees_respect_lru_cap_rest_clear_and_age_expiry() {
     }
 
     #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
-    assert_eq!((MAX_PARKED_SUBTREES, super::MAX_PARKED_BYTES), (256, 3 << 20));
+    assert_eq!((MAX_PARKED_SUBTREES, MAX_PARKED_NODES, super::MAX_PARKED_BYTES), (1_024, 65_536, 12 << 20));
     #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
-    assert_eq!((MAX_PARKED_SUBTREES, super::MAX_PARKED_BYTES), (16, 2 << 20));
+    assert_eq!((MAX_PARKED_SUBTREES, MAX_PARKED_NODES, super::MAX_PARKED_BYTES), (16, 16_384, 2 << 20));
 
-    // Use 32 lightweight 16-node memos per tab so tab switches exceed `MAX_PARKED_SUBTREES`
-    // (256 desktop / 16 mobile) while staying well under `COLD_GRACE_COMMITS`, `MAX_PARKED_NODES`,
-    // and `MAX_PARKED_BYTES`.
-    let blocks_per_tab = if MAX_PARKED_SUBTREES > 32 { 32 } else { 4 };
+    // Use 64 lightweight 16-node memos per tab on desktop (4 on mobile) so tab switches exceed
+    // `MAX_PARKED_SUBTREES` while staying under `COLD_GRACE_COMMITS`, `MAX_PARKED_NODES`, and `MAX_PARKED_BYTES`.
+    let blocks_per_tab = if MAX_PARKED_SUBTREES > 32 { 64 } else { 4 };
     let total_tabs = MAX_PARKED_SUBTREES / blocks_per_tab + 2;
     let mut rt = Runtime::new(
         MultiTabState {

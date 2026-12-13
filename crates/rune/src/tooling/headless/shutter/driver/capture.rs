@@ -342,7 +342,8 @@ pub(super) fn run_shuttered_frame(
             events: ctx.fp_events,
             allocations: procwatch::alloc::thread_allocations() - ctx.fp_alloc0,
             commits: rt.stats.commits - ctx.fp_commits0,
-            why: rt.take_commit_why(),
+            // The gate reads and clears the same reasons after the profile.
+            why: if state.gate.is_some() { rt.commit.commit_why() } else { rt.take_commit_why() },
             shaped: rt.stats.shaped,
             animating: any_animating,
             cpu_ms,

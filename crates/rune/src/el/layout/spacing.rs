@@ -106,12 +106,18 @@ impl El {
         /// call order.
         [style(set_min_width)] min_w_frac / set_min_w_frac(f: f32) => percent(non_neg_finite(f));
         [style(set_max_height)] max_h / set_max_h(h: f32) => length(h);
+        /// Cap height to the parent's height (CSS `max-height: 100%`; shorthand for
+        /// `.max_h_frac(1.0)`).
+        [style(set_max_height)] max_h_full / set_max_h_full() => percent(1.0);
         /// Maximum height as a fraction of the parent's height (CSS `max-height: 80%` is
         /// `.max_h_frac(0.8)`). Non-finite or negative values clamp to `0.0`.
         [style(set_max_height)] max_h_frac / set_max_h_frac(f: f32) => percent(non_neg_finite(f));
         /// Separate row and column gaps (CSS `row-gap`, `column-gap`).
         [style(set_gap)] gaps / set_gaps(row: f32, column: f32) => column, row;
         [style(set_max_width)] max_w / set_max_w(w: f32) => length(w);
+        /// Cap width to the parent's width (CSS `max-width: 100%`; shorthand for
+        /// `.max_w_frac(1.0)`).
+        [style(set_max_width)] max_w_full / set_max_w_full() => percent(1.0);
         /// Maximum width as a fraction of the parent's width (CSS `max-width: 80%` is
         /// `.max_w_frac(0.8)`). Non-finite or negative values clamp to `0.0`.
         [style(set_max_width)] max_w_frac / set_max_w_frac(f: f32) => percent(non_neg_finite(f));

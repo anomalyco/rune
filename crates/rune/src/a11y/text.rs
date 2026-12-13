@@ -103,13 +103,15 @@ pub(super) fn text_nodes(view: SemanticView<'_>, i: usize, w: &Walk, out: &mut V
     let me = out.len() - 1;
     let runs = (n.input.is_some() || spec.selectable) && !n.is_secure();
     let long_field = uses_long_field(view, i);
-    let found = (!long_field && runs).then(|| node_lines(view, i)).flatten();
+    let found = (!long_field && runs).then(|| node_lines_local(view, i)).flatten();
     if let Some((content, lines)) = found {
+        let dr = view.drawn()[i];
+        let base = [round(f64::from(dr[0]) + w.shift[0]), round(f64::from(dr[1]) + w.shift[1])];
         let make_run = |k: usize, l: &Line| -> (AkId, AkNode, AkRect) {
             let id = line_id(n.id, k);
             let bounds = AkRect {
-                x0: round(f64::from(l.rect[0]) + w.shift[0]), y0: round(f64::from(l.rect[1]) + w.shift[1]),
-                x1: round(f64::from(l.rect[0] + l.rect[2]) + w.shift[0]), y1: round(f64::from(l.rect[1] + l.rect[3]) + w.shift[1]),
+                x0: round(f64::from(l.rect[0]) + base[0]), y0: round(f64::from(l.rect[1]) + base[1]),
+                x1: round(f64::from(l.rect[0] + l.rect[2]) + base[0]), y1: round(f64::from(l.rect[1] + l.rect[3]) + base[1]),
             };
             let mut run = AkNode::new(Role::TextRun);
             run.set_value(l.text.as_deref().unwrap_or_else(|| content.get(l.range.clone()).unwrap_or_default()));
@@ -240,7 +242,10 @@ pub(super) fn text_nodes(view: SemanticView<'_>, i: usize, w: &Walk, out: &mut V
         out[me].1.set_text_selection(TextSelection { anchor: at(a), focus: at(f) });
     }
     if spec.redacted { return; }
-    let boxes = view.link_boxes(i, view.drawn_box(i));
+    let db = view.drawn_box(i);
+    let box_base = [round(f64::from(db[0]) + w.shift[0]), round(f64::from(db[1]) + w.shift[1])];
+    let local_box = [0.0, 0.0, db[2] - db[0], db[3] - db[1]];
+    let boxes = view.link_boxes(i, local_box);
     for (k, l) in spec.cold.links.iter().enumerate() {
         let Some(r) = boxes.iter().filter(|(j, _)| *j == k).fold(None, |u: Option<[f32; 4]>, (_, r)| {
             Some(u.map_or(*r, |u| [u[0].min(r[0]), u[1].min(r[1]), u[2].max(r[2]), u[3].max(r[3])]))
@@ -259,8 +264,8 @@ pub(super) fn text_nodes(view: SemanticView<'_>, i: usize, w: &Walk, out: &mut V
             link.set_url(url);
         }
         let bounds = AkRect {
-            x0: round(f64::from(r[0]) + w.shift[0]), y0: round(f64::from(r[1]) + w.shift[1]),
-            x1: round(f64::from(r[2]) + w.shift[0]), y1: round(f64::from(r[3]) + w.shift[1]),
+            x0: round(f64::from(r[0]) + box_base[0]), y0: round(f64::from(r[1]) + box_base[1]),
+            x1: round(f64::from(r[2]) + box_base[0]), y1: round(f64::from(r[3]) + box_base[1]),
         };
         if let Some(bounds) = w.clip_bounds(bounds, w.shift) { link.set_bounds(bounds); }
         let disabled = view.node_disabled(i) || n.inert();
@@ -282,7 +287,7 @@ pub(super) fn text_nodes(view: SemanticView<'_>, i: usize, w: &Walk, out: &mut V
     }
     // An inline icon with a name (`InlineIcon::label`): an image where it draws, as
     // `<span role="img" aria-label>` is on a web page.
-    for (k, r) in view.inline_icon_boxes(i, view.drawn_box(i)) {
+    for (k, r) in view.inline_icon_boxes(i, local_box) {
         let Some(b) = spec.cold.pills.get(k).and_then(|p| p.bare.as_deref()) else { continue };
         if b.replace.is_some() { continue; }
         let Some(label) = b.label.as_deref() else { continue };
@@ -290,8 +295,8 @@ pub(super) fn text_nodes(view: SemanticView<'_>, i: usize, w: &Walk, out: &mut V
         icon.set_label(label);
         if let Some(help) = b.help.as_deref().filter(|h| *h != label) { icon.set_description(help); }
         let bounds = AkRect {
-            x0: round(f64::from(r[0]) + w.shift[0]), y0: round(f64::from(r[1]) + w.shift[1]),
-            x1: round(f64::from(r[2]) + w.shift[0]), y1: round(f64::from(r[3]) + w.shift[1]),
+            x0: round(f64::from(r[0]) + box_base[0]), y0: round(f64::from(r[1]) + box_base[1]),
+            x1: round(f64::from(r[2]) + box_base[0]), y1: round(f64::from(r[3]) + box_base[1]),
         };
         if let Some(bounds) = w.clip_bounds(bounds, w.shift) { icon.set_bounds(bounds); }
         let id = icon_id(n.id, k);
@@ -307,6 +312,7 @@ fn grid_rows(view: SemanticView<'_>, i: usize, g: &crate::el::grid::Grid, w: &Wa
     let n = &view.nodes()[i];
     let me = out.len() - 1;
     let r = view.drawn()[i];
+    let base = [round(f64::from(r[0]) + w.shift[0]), round(f64::from(r[1]) + w.shift[1])];
     let [cw, ch] = g.cell;
     let shown = g.rows.len().min((r[3] / ch.max(1.0)).ceil() as usize);
     let max_runs = LINK_BASE as usize - 2;
@@ -318,7 +324,7 @@ fn grid_rows(view: SemanticView<'_>, i: usize, g: &crate::el::grid::Grid, w: &Wa
         }
         let (mut text, mut places) = row.reading();
         let read = places.len();
-        let y = r[1] + k as f32 * ch;
+        let y = k as f32 * ch;
         // A row's line ends in a line break, as a text field's does, so a reader's text
         // calls (and braille, and say-all) keep rows apart; a wrapped row runs on into the
         // next. The break takes no room, at the row's end.
@@ -351,7 +357,7 @@ fn grid_rows(view: SemanticView<'_>, i: usize, g: &crate::el::grid::Grid, w: &Wa
                 range,
                 text: Some(text),
                 raw_offsets: None,
-                rect: [r[0], y, f32::from(g.cols) * cw, ch],
+                rect: [0.0, y, f32::from(g.cols) * cw, ch],
                 lengths,
                 positions,
                 widths,
@@ -370,10 +376,10 @@ fn grid_rows(view: SemanticView<'_>, i: usize, g: &crate::el::grid::Grid, w: &Wa
             let mut run = AkNode::new(Role::TextRun);
             run.set_text_direction(TextDirection::LeftToRight);
             let bounds = AkRect {
-                x0: round(f64::from(l.rect[0]) + w.shift[0]),
-                y0: round(f64::from(l.rect[1]) + w.shift[1]),
-                x1: round(f64::from(l.rect[0] + l.rect[2]) + w.shift[0]),
-                y1: round(f64::from(l.rect[1] + l.rect[3]) + w.shift[1]),
+                x0: round(f64::from(l.rect[0]) + base[0]),
+                y0: round(f64::from(l.rect[1]) + base[1]),
+                x1: round(f64::from(l.rect[0] + l.rect[2]) + base[0]),
+                y1: round(f64::from(l.rect[1] + l.rect[3]) + base[1]),
             };
             if l.continues_line && ci > 0 {
                 run.set_previous_on_line(line_id(n.id, first_run + ci - 1));
@@ -443,23 +449,40 @@ fn drawn_len(view: SemanticView<'_>, i: usize) -> Option<usize> {
     }
 }
 
-/// Node `i`'s text origin in drawn points and its layout-px-per-drawn-point scale `s / z`,
-/// using the same `text_x` and single-line scroll rule as paint and `links::origin`.
-pub(super) fn node_text_origin(view: SemanticView<'_>, i: usize, spec: &TextSpec, layout: TextFlow<'_>) -> ([f32; 2], f32) {
+/// Node `i`'s text origin in drawn points (or relative to `[0, 0]` when `local` is true) and
+/// its layout-px-per-drawn-point scale `s / z`, using the same `text_x` and single-line scroll
+/// rule as paint and `links::origin`.
+fn node_text_origin_with(view: SemanticView<'_>, i: usize, spec: &TextSpec, layout: TextFlow<'_>, local: bool) -> ([f32; 2], f32) {
     let n = &view.nodes()[i];
     let s = view.scale();
     let z = view.drawn_scale().get(i).copied().unwrap_or(1.0).max(1e-4);
     let r = view.drawn()[i];
-    let [mut x, y] = text_origin(view.node_inset(n), spec, layout, [r[0], r[1], r[0] + r[2], r[1] + r[3]], s, z);
+    let rect = if local { [0.0, 0.0, r[2], r[3]] } else { [r[0], r[1], r[0] + r[2], r[1] + r[3]] };
+    let [mut x, y] = text_origin(view.node_inset(n), spec, layout, rect, s, z);
     if n.input.as_deref().is_some_and(|inp| inp.single_line) {
         x -= view.input_scroll(&n.path).unwrap_or(0.0) * z;
     }
     ([x, y], s / z)
 }
 
+/// Node `i`'s text origin in drawn points and its layout-px-per-drawn-point scale `s / z`.
+pub(super) fn node_text_origin(view: SemanticView<'_>, i: usize, spec: &TextSpec, layout: TextFlow<'_>) -> ([f32; 2], f32) {
+    node_text_origin_with(view, i, spec, layout, false)
+}
+
 /// Node `i`'s laid-out lines, in points in its scroll viewport's content space (before the
 /// walk's shift).
 pub(crate) fn node_lines<'a>(view: SemanticView<'a>, i: usize) -> Option<(Cow<'a, str>, Vec<Line>)> {
+    node_lines_with(view, i, false)
+}
+
+/// Node `i`'s laid-out lines relative to the node's own top-left origin `[0, 0]`, so `text_nodes`
+/// can add container-local `base` in `f64` without `f32` translation drift.
+fn node_lines_local<'a>(view: SemanticView<'a>, i: usize) -> Option<(Cow<'a, str>, Vec<Line>)> {
+    node_lines_with(view, i, true)
+}
+
+fn node_lines_with<'a>(view: SemanticView<'a>, i: usize, local: bool) -> Option<(Cow<'a, str>, Vec<Line>)> {
     if uses_long_field(view, i) { return None; }
     let n = &view.nodes()[i];
     let spec = n.text_spec()?;
@@ -467,10 +490,11 @@ pub(crate) fn node_lines<'a>(view: SemanticView<'a>, i: usize) -> Option<(Cow<'a
     if let Some(pt) = spec.positioned() {
         let r = view.drawn()[i];
         let z = view.drawn_scale().get(i).copied().unwrap_or(1.0).max(1e-4);
+        let win_box = if local { [0.0, 0.0, r[2], r[3]] } else { [r[0], r[1], r[0] + r[2], r[1] + r[3]] };
         let tf = crate::runtime::selection::positioned::PositionedTransform::from_window_box(
             view.node_inset(n),
             pt,
-            [r[0], r[1], r[0] + r[2], r[1] + r[3]],
+            win_box,
             z,
         );
         let mut lines = positioned::positioned_lines(pt, tf)?;
@@ -488,7 +512,8 @@ pub(crate) fn node_lines<'a>(view: SemanticView<'a>, i: usize) -> Option<(Cow<'a
     if let Some(g) = n.input.as_deref().and_then(|inp| inp.geometry.as_deref()) {
         let content = drawn_text(view, i)?;
         let (r, z) = (view.drawn()[i], view.drawn_scale().get(i).copied().unwrap_or(1.0).max(1e-4));
-        let mut lines = runs::geometry_lines(g, &content, [r[0], r[1]], z);
+        let origin = if local { [0.0, 0.0] } else { [r[0], r[1]] };
+        let mut lines = runs::geometry_lines(g, &content, origin, z);
         // In order, end to end, from the start to the end: anything else isn't the text.
         let covers = lines.first().is_some_and(|l| l.range.start == 0)
             && lines.last().is_some_and(|l| l.range.end == content.len())
@@ -512,7 +537,7 @@ pub(crate) fn node_lines<'a>(view: SemanticView<'a>, i: usize) -> Option<(Cow<'a
     {
         return None;
     }
-    let (origin, px) = node_text_origin(view, i, spec, layout);
+    let (origin, px) = node_text_origin_with(view, i, spec, layout, local);
     let mut lines = lines(layout, &content, &spec.cold.pills, px, origin);
     // `line_id` holds up to `LINK_BASE - 2` (`32,766`) runs per node; if a block exceeds that
     // or its runs don't cover `content`, publish its whole value/label without `TextRun`s.

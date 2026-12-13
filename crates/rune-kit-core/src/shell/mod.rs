@@ -8,6 +8,7 @@
 //! The module uses only rune's and rune-kit's public API.
 
 mod dock;
+mod master_detail;
 mod navigation_stack;
 mod pane;
 mod reorder;
@@ -18,6 +19,7 @@ mod tab_strip;
 mod titlebar;
 mod toolbar;
 
+pub use master_detail::MasterDetail;
 pub use dock::{
     DEFAULT_EDGE_FRACTION, DEFAULT_LEAF_SPLIT_RATIO, DEFAULT_MAX_RATIO, DEFAULT_MIN_RATIO,
     DEFAULT_OUTER_EDGE_FRACTION, DEFAULT_SPLIT_RATIO, Dock, DockAxis, DockBranch, DockDropPreview,
