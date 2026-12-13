@@ -246,7 +246,7 @@ fn main() {
                 s.me.place(DisplayTarget::Primary, OverlayPlacement::Edge {
                     edge: ScreenEdge::Top, margin: 150.0, align: Align::Center, inset: 0.0,
                 });
-                s.me.show();
+                s.me.open();
             })
             .on_focus(|_, focused, tx| if !focused { tx.close_window() });
         let launcher_options = if cfg!(target_os = "macos") {

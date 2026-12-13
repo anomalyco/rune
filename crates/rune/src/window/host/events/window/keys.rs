@@ -55,8 +55,20 @@ pub(in crate::window) fn window_key_fallback(
 }
 
 impl Host {
+    /// Whether a native `WindowEvent::Focused` transition should be delivered to
+    /// `App::on_focus` and `El::on_window_focus`: focus gains always deliver, while blurs
+    /// only deliver when the window was actually focused (suppressing initial pre-focus blurs
+    /// such as X11 `MapNotify` re-issuing `Focused(false)` and duplicate blurs).
+    pub(in crate::window) const fn should_deliver_native_focus(
+        currently_focused: bool,
+        next_focused: bool,
+    ) -> bool {
+        next_focused || currently_focused
+    }
+
     /// The focus a window gains or loses before the rest of its event: false when the event
-    /// must stop here as the launcher's first unnotified frame or a stale panel does.
+    /// must stop here as the launcher's first unnotified frame, a stale panel, or a native blur
+    /// before the window was focused does.
     pub(in crate::window) fn on_focus_prologue(&mut self, event_loop: &ActiveEventLoop, focused: bool) -> bool {
         // winit queues an initial false from its hidden source window before
         // adoption. It must not dismiss an already-key panel on first open.
@@ -87,6 +99,10 @@ impl Host {
         self.set_desktop_frame_cap_focused(focused);
         if let Some((_, renderer)) = &mut self.gpu {
             renderer.core.on_window_focus(focused);
+        }
+        if !Self::should_deliver_native_focus(self.app.rt().window_has_focus(), focused) {
+            self.app.keys_lost();
+            return false;
         }
         self.observability.report_focus(focused);
         #[cfg(target_os = "windows")]
