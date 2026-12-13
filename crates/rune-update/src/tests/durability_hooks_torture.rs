@@ -184,6 +184,13 @@ fn store_data_failed_apply_serde_compat_and_policy() {
     }
 
     assert!(!data.clear_failed_apply_if_succeeded("1.0.0"));
+    // Unknown installed digest must fail closed when failed_apply carries a digest.
+    assert!(!data.clear_failed_apply_if_succeeded("2.0.0"));
+    data.installed_release = Some(crate::store::InstalledRelease {
+        version: "2.0.0".to_owned(),
+        sha256: "ccc".to_owned(),
+        sequence: None,
+    });
     assert!(data.clear_failed_apply_if_succeeded("2.0.0"));
     assert_eq!(data.failed_apply, None);
 }

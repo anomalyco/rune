@@ -97,6 +97,14 @@ impl WindowsPlatform {
             app
         };
 
+        let had_companion_dll = verify_companion_dll_if_needed(
+            &app,
+            &self.exe_name,
+            self.config.companion_dll.as_deref(),
+            false,
+        )
+        .map_err(UpdateError::verification)?;
+
         let dest = beside(&self.root, &format!("ready-{target_sha}-{pid}-{seq}"));
         if std::fs::symlink_metadata(&dest).is_ok() {
             return Err(UpdateError::io(format!(
@@ -122,18 +130,11 @@ impl WindowsPlatform {
         if self.config.prewarm {
             first_start(&dest.join(&self.exe_name));
         }
-        let had_companion_dll = self.has_regular_companion_dll(&dest);
         Ok(Staged {
             version: cand.offer.version.clone(),
             sha256: target_sha,
             dir: dest,
             had_companion_dll,
-        })
-    }
-
-    pub(super) fn has_regular_companion_dll(&self, dir: &Path) -> bool {
-        self.config.companion_dll.as_deref().is_some_and(|dll| {
-            std::fs::symlink_metadata(dir.join(dll)).is_ok_and(|m| m.file_type().is_file())
         })
     }
 
@@ -221,6 +222,34 @@ impl WindowsPlatform {
                 "unsupported Windows payload format: {other:?}"
             ))),
         }
+    }
+}
+
+pub(super) fn verify_companion_dll_if_needed(
+    dir: &Path,
+    exe_name: &str,
+    companion_dll: Option<&str>,
+    require_companion_dll: bool,
+) -> Result<bool, String> {
+    let exe = dir.join(exe_name);
+    let exe_meta = std::fs::symlink_metadata(&exe)
+        .ok()
+        .filter(|m| m.file_type().is_file())
+        .ok_or_else(|| format!("the staged update lost {}", exe.display()))?;
+    let Some(dll_name) = companion_dll else {
+        return Ok(false);
+    };
+    let dll = dir.join(dll_name);
+    let meta = std::fs::symlink_metadata(&dll).ok();
+    if meta.as_ref().is_some_and(|m| m.file_type().is_file()) {
+        Ok(true)
+    } else if meta.is_some()
+        || require_companion_dll
+        || exe_meta.len() < super::THIN_LAUNCHER_MAX_BYTES
+    {
+        Err(format!("the staged update lost {}", dll.display()))
+    } else {
+        Ok(false)
     }
 }
 

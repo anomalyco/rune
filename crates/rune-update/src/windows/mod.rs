@@ -47,7 +47,7 @@ pub use supervisor::{run_if_asked, run_if_asked_with};
 pub(super) static SEQ: AtomicU64 = AtomicU64::new(1);
 /// Thin-launcher executables are small stubs (< 4 MiB) that load a companion DLL; legacy
 /// standalone single-file executables are >= 4 MiB.
-const THIN_LAUNCHER_MAX_BYTES: u64 = 4 * 1024 * 1024;
+pub(super) const THIN_LAUNCHER_MAX_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Optional Windows-specific backend knobs supplied alongside [`UpdaterConfig`].
 #[derive(Clone, Debug, Default)]
@@ -317,33 +317,13 @@ impl WindowsPlatform {
             .filter(|u| !u.is_empty())
     }
 
-    pub(crate) fn verify_quick(
-        &self,
-        dir: &Path,
-        require_companion_dll: bool,
-    ) -> Result<(), String> {
-        let exe = dir.join(&self.exe_name);
-        let exe_meta = std::fs::symlink_metadata(&exe)
-            .ok()
-            .filter(|m| m.file_type().is_file())
-            .ok_or_else(|| format!("the staged update lost {}", exe.display()))?;
-        let companion_dll = match self.config.companion_dll.as_deref() {
-            Some(dll_name) => {
-                let dll = dir.join(dll_name);
-                let meta = std::fs::symlink_metadata(&dll).ok();
-                if meta.as_ref().is_some_and(|m| m.file_type().is_file()) {
-                    Some(dll)
-                } else if meta.is_some()
-                    || require_companion_dll
-                    || exe_meta.len() < THIN_LAUNCHER_MAX_BYTES
-                {
-                    return Err(format!("the staged update lost {}", dll.display()));
-                } else {
-                    None
-                }
-            }
-            None => None,
-        };
+    fn verify_quick_inner(&self, dir: &Path, require_companion_dll: bool) -> Result<bool, String> {
+        let has_companion_dll = stage::verify_companion_dll_if_needed(
+            dir,
+            &self.exe_name,
+            self.config.companion_dll.as_deref(),
+            require_companion_dll,
+        )?;
         verify_publisher_policy_supported(&self.config.trust.windows_publisher)
             .map_err(|e| e.to_string())?;
         #[cfg(feature = "authenticode")]
@@ -351,16 +331,25 @@ impl WindowsPlatform {
             self.config.trust.windows_publisher,
             crate::trust::WindowsPublisherPolicy::Disabled
         ) {
+            let exe = dir.join(&self.exe_name);
             crate::authenticode::verify_file(&exe, &self.config.trust.windows_publisher)
                 .map_err(|e| e.to_string())?;
-            if let Some(ref dll) = companion_dll {
-                crate::authenticode::verify_file(dll, &self.config.trust.windows_publisher)
+            if has_companion_dll && let Some(ref dll_name) = self.config.companion_dll {
+                let dll = dir.join(dll_name);
+                crate::authenticode::verify_file(&dll, &self.config.trust.windows_publisher)
                     .map_err(|e| e.to_string())?;
             }
         }
-        #[cfg(not(feature = "authenticode"))]
-        let _ = companion_dll;
-        Ok(())
+        Ok(has_companion_dll)
+    }
+
+    pub(crate) fn verify_quick(
+        &self,
+        dir: &Path,
+        require_companion_dll: bool,
+    ) -> Result<(), String> {
+        self.verify_quick_inner(dir, require_companion_dll)
+            .map(|_| ())
     }
 
     fn run_sweep(&self, keep: Option<(&Path, &str)>) {
@@ -548,12 +537,14 @@ impl Platform for WindowsPlatform {
             .map(|d| (d, fb_sha))
         });
         if let Some((staged_dir, matched_sha)) = matched_persisted {
-            if let Err(e) = self.verify_quick(&staged_dir, false) {
-                self.last_stage_allows_fallback
-                    .store(false, Ordering::Release);
-                return Err(e);
-            }
-            let had_companion_dll = self.has_regular_companion_dll(&staged_dir);
+            let had_companion_dll = match self.verify_quick_inner(&staged_dir, false) {
+                Ok(has_dll) => has_dll,
+                Err(e) => {
+                    self.last_stage_allows_fallback
+                        .store(false, Ordering::Release);
+                    return Err(e);
+                }
+            };
             if self.config.prewarm {
                 first_start(&staged_dir.join(&self.exe_name));
             }

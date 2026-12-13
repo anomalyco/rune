@@ -437,7 +437,8 @@ fn read_apply_failure_raw(
         installed_sha256.map(str::trim).filter(|s| !s.is_empty()),
     ) {
         (Some(fd), Some(inst)) => fd.eq_ignore_ascii_case(inst),
-        _ => true,
+        (Some(_), None) => false,
+        (None, _) => true,
     };
     if version_matches && digest_matches {
         clear_apply_failure(updates);

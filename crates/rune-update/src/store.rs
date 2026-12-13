@@ -224,7 +224,8 @@ impl StoreData {
             .filter(|s| !s.is_empty());
         match (fd, inst) {
             (Some(fd), Some(inst)) => fd.eq_ignore_ascii_case(inst),
-            _ => true,
+            (Some(_), None) => false,
+            (None, _) => true,
         }
     }
 
