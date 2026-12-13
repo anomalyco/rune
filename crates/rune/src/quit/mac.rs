@@ -144,8 +144,13 @@ fn terminate_reply() -> usize {
                 if request::wake_loop() {
                     reply = Some(TERMINATE_LATER);
                 } else {
-                    let fail = request::send(ConsentEvent::WakeFailed);
-                    let _ = request::drain_effects(fail);
+                    for fail_effect in request::send(ConsentEvent::WakeFailed) {
+                        if let ConsentEffect::ResolveToken { token, allow } = fail_effect
+                            && let Some(cb) = request::take_callback(token)
+                        {
+                            pending_callbacks.push((cb, allow));
+                        }
+                    }
                     let _ = super::send(super::Event::Start {
                         ending: false,
                         after: super::After::Exit,

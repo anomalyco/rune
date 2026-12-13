@@ -67,18 +67,25 @@ pub(crate) fn resolve_callbacks_off_ffi(callbacks: Vec<(DecisionCallback, bool)>
     if callbacks.is_empty() {
         return;
     }
-    let run = move || {
-        for (cb, allow) in callbacks {
+    let invoke_all = |batch: Vec<(DecisionCallback, bool)>| {
+        for (cb, allow) in batch {
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cb(allow)));
         }
     };
+    let shared = Arc::new(Mutex::new(callbacks));
+    let worker = Arc::clone(&shared);
     if std::thread::Builder::new()
         .name("rune-quit-cancel".into())
-        .spawn(run)
+        .spawn(move || {
+            let batch = std::mem::take(&mut *crate::sync::lock_unpoisoned(&worker));
+            invoke_all(batch);
+        })
         .is_err()
     {
-        // Extreme OS resource exhaustion during shutdown: never unwind across FFI.
-        eprintln!("rune: could not spawn quit-consent cancellation thread during OS session end");
+        // Extreme OS resource exhaustion: still invoke callbacks inside catch_unwind so
+        // waiters are never silently dropped while guaranteeing no panic unwinds across FFI.
+        let batch = std::mem::take(&mut *crate::sync::lock_unpoisoned(&shared));
+        invoke_all(batch);
     }
 }
 

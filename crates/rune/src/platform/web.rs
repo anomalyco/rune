@@ -543,13 +543,13 @@ impl Running {
 
     fn teardown_handles(mut self, mark_invisible: bool) {
         self.quit_consent.reset();
-        self.shared.close_host();
         self.clear_gpu_residency(None);
         self.native_views.detach_all();
         self.shutdown_retained_present();
         self.in_canvas.shutdown();
         if mark_invisible {
             self.shared.set_visible(false);
+            self.shared.close_host();
         }
         if let Some(side) = self.draw.gpu_mut() {
             let _ = gpu::unconfigure_surface(side);
