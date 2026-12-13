@@ -497,10 +497,11 @@ fn gpu_partial_damage_blurred_turned_and_shader_layers() {
     let (px_b2, d_b2) = render_armed_scene(&gpu, &mut renderer, atlas, &b2, Some(&far_dirty), clear, size);
     assert_eq!(d_b2, Ok(KeptDraw::Partial));
     assert_eq!(px_b2, render_fresh(&gpu, atlas, &b2, clear, size));
-    // Touching vis right edge x=98 aborts.
-    assert_eq!(render_armed_scene(&gpu, &mut renderer, atlas, &b2, Some(&[[98, 60, 12, 12]]), clear, size).1, Err("layer"));
-    // Child color edit inside blurred layer aborts even with a disjoint dirty rect.
-    assert_eq!(render_armed_scene(&gpu, &mut renderer, atlas, &b2, Some(&far_dirty), clear, size).1, Ok(KeptDraw::Whole));
+    // Touching vis right edge x=98 stays partial for an unchanged blurred layer with exact pixels.
+    let (px_b_hit, d_b_hit) = render_armed_scene(&gpu, &mut renderer, atlas, &b2, Some(&[[98, 60, 12, 12]]), clear, size);
+    assert_eq!(d_b_hit, Ok(KeptDraw::Partial));
+    assert_eq!(px_b_hit, render_fresh(&gpu, atlas, &b2, clear, size));
+    // Child color edit inside blurred layer still aborts when dirty rect does not cover the layer.
     let b3 = blurred(6.0, [0.1, 0.9, 0.9, 1.0], [0.2, 1.0, 0.2, 1.0]);
     let (px_b3, d_b3) = render_armed_scene(&gpu, &mut renderer, atlas, &b3, Some(&far_dirty), clear, size);
     assert_eq!(d_b3, Err("layer"));
@@ -520,13 +521,15 @@ fn gpu_partial_damage_blurred_turned_and_shader_layers() {
     let (px_t2, d_t2) = render_armed_scene(&gpu, &mut renderer, atlas, &t2, Some(&mid_dirty), clear, size);
     assert_eq!(d_t2, Ok(KeptDraw::Partial));
     assert_eq!(px_t2, render_fresh(&gpu, atlas, &t2, clear, size));
-    // Hit rotated screen bounds (disjoint from local).
-    assert_eq!(render_armed_scene(&gpu, &mut renderer, atlas, &t2, Some(&[[195, 75, 16, 16]]), clear, size).1, Err("layer"));
-    // Hit unrotated local bounds (disjoint from rotated screen).
-    assert_eq!(render_armed_scene(&gpu, &mut renderer, atlas, &t2, Some(&mid_dirty), clear, size).1, Ok(KeptDraw::Whole));
-    assert_eq!(render_armed_scene(&gpu, &mut renderer, atlas, &t2, Some(&[[25, 65, 16, 16]]), clear, size).1, Err("layer"));
-    // Rotating the layer itself aborts even with the disjoint middle rect.
-    assert_eq!(render_armed_scene(&gpu, &mut renderer, atlas, &t2, Some(&mid_dirty), clear, size).1, Ok(KeptDraw::Whole));
+    // Hit rotated screen bounds (disjoint from local): unchanged turned layer stays partial with exact pixels.
+    let (px_t_scr, d_t_scr) = render_armed_scene(&gpu, &mut renderer, atlas, &t2, Some(&[[195, 75, 16, 16]]), clear, size);
+    assert_eq!(d_t_scr, Ok(KeptDraw::Partial));
+    assert_eq!(px_t_scr, render_fresh(&gpu, atlas, &t2, clear, size));
+    // Hit unrotated local bounds (disjoint from rotated screen): also stays partial with exact pixels.
+    let (px_t_loc, d_t_loc) = render_armed_scene(&gpu, &mut renderer, atlas, &t2, Some(&[[25, 65, 16, 16]]), clear, size);
+    assert_eq!(d_t_loc, Ok(KeptDraw::Partial));
+    assert_eq!(px_t_loc, render_fresh(&gpu, atlas, &t2, clear, size));
+    // Rotating the layer itself still aborts with the disjoint middle rect.
     let t3 = turned(std::f32::consts::PI + 0.25, [0.1, 0.9, 0.5, 1.0]);
     let (px_t3, d_t3) = render_armed_scene(&gpu, &mut renderer, atlas, &t3, Some(&mid_dirty), clear, size);
     assert_eq!(d_t3, Err("layer"));
