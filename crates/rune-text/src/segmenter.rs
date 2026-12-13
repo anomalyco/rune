@@ -318,6 +318,64 @@ fn katakana_edge_joins(
     edge.is_some_and(|c| wb.get(c) == WordBreak::Katakana)
 }
 
+/// Runs ICU4X's non-complex word segmenter over `slice`, preserving UAX #29 WB4 attachment for
+/// `LineBreak::ComplexContext` (`SA`) characters whose `WordBreak` property is `Extend`, `Format`,
+/// or `ZWJ` (such as Thai combining mark `U+0E31` inside `a\u{0E31}b`), which
+/// `WordSegmenter::new_for_non_complex_scripts` otherwise treats as isolated `SA` breaks.
+#[cfg(any(test, all(any(target_os = "windows", target_os = "macos"), not(feature = "segmenter-dictionaries"))))]
+fn segment_rule_slice(slice: &str, mut emit: impl FnMut(usize)) {
+    use icu_properties::{CodePointMapData, props::{LineBreak, WordBreak}};
+    let rule_seg = const {
+        icu_segmenter::WordSegmenter::new_for_non_complex_scripts(
+            icu_segmenter::options::WordBreakInvariantOptions::default(),
+        )
+    };
+    if slice.is_ascii() {
+        for b in rule_seg.segment_str(slice) {
+            emit(b);
+        }
+        return;
+    }
+    let lb = CodePointMapData::<LineBreak>::new();
+    let wb = CodePointMapData::<WordBreak>::new();
+    let needs_shadow = slice.chars().any(|c| {
+        !c.is_ascii()
+            && lb.get(c) == LineBreak::ComplexContext
+            && matches!(wb.get(c), WordBreak::Extend | WordBreak::Format | WordBreak::ZWJ)
+    });
+    if !needs_shadow {
+        for b in rule_seg.segment_str(slice) {
+            emit(b);
+        }
+        return;
+    }
+    let mut shadow = String::with_capacity(slice.len());
+    let mut shadow_to_orig: Vec<(usize, usize)> = Vec::with_capacity(slice.chars().count() + 1);
+    for (orig_b, ch) in slice.char_indices() {
+        shadow_to_orig.push((shadow.len(), orig_b));
+        if !ch.is_ascii() && lb.get(ch) == LineBreak::ComplexContext {
+            match wb.get(ch) {
+                WordBreak::Extend => shadow.push('\u{0300}'),
+                WordBreak::Format => shadow.push('\u{2060}'),
+                WordBreak::ZWJ => shadow.push('\u{200D}'),
+                _ => shadow.push(ch),
+            }
+        } else {
+            shadow.push(ch);
+        }
+    }
+    shadow_to_orig.push((shadow.len(), slice.len()));
+    let mut cursor = 0usize;
+    for sb in rule_seg.segment_str(&shadow) {
+        while cursor < shadow_to_orig.len() && shadow_to_orig[cursor].0 < sb {
+            cursor += 1;
+        }
+        if cursor < shadow_to_orig.len() && shadow_to_orig[cursor].0 == sb {
+            emit(shadow_to_orig[cursor].1);
+        }
+    }
+}
+
 /// Computes UAX #29 word end byte offsets for `text`, running ICU4X's rule-based segmenter only on
 /// non-complex gaps (avoiding missing-model log messages on complex runs) and delegating strictly
 /// interior boundaries of multi-scalar complex-script runs to `segment_run`. When `segment_run`
@@ -330,14 +388,15 @@ pub(crate) fn words_with_complex_segmenter(
     if text.is_empty() {
         return Vec::new();
     }
-    let rule_seg = const {
-        icu_segmenter::WordSegmenter::new_for_non_complex_scripts(
-            icu_segmenter::options::WordBreakInvariantOptions::default(),
-        )
-    };
     let runs = complex_script_runs(text);
     if runs.is_empty() {
-        return rule_seg.segment_str(text).filter(|&b| b > 0).collect();
+        let mut out = Vec::new();
+        segment_rule_slice(text, |b| {
+            if b > 0 {
+                out.push(b);
+            }
+        });
+        return out;
     }
 
     let mut out = Vec::new();
@@ -355,12 +414,12 @@ pub(crate) fn words_with_complex_segmenter(
             && katakana_edge_joins(run_slice, text[cursor..start].chars().next_back(), false);
         if cursor < start {
             let gap = &text[cursor..start];
-            for b in rule_seg.segment_str(gap) {
+            segment_rule_slice(gap, |b| {
                 if b == 0 || (join_before && b == gap.len()) {
-                    continue;
+                    return;
                 }
                 push_ascending(&mut out, cursor + b);
-            }
+            });
         }
         if run_slice.chars().nth(1).is_some() {
             bounds.clear();
@@ -382,11 +441,11 @@ pub(crate) fn words_with_complex_segmenter(
 
     if cursor < text.len() {
         let tail = &text[cursor..];
-        for b in rule_seg.segment_str(tail) {
+        segment_rule_slice(tail, |b| {
             if b > 0 {
                 push_ascending(&mut out, cursor + b);
             }
-        }
+        });
     }
     if out.last() != Some(&text.len()) {
         out.push(text.len());

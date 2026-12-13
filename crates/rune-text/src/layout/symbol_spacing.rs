@@ -373,7 +373,12 @@ mod tests {
 
     #[test]
     fn stacked_combining_marks_lift_cleanly_above_earlier_diacritic() {
-        let mut ts = TextSystem::new_local(&[PLEX], ("IBM Plex Mono", "IBM Plex Mono"));
+        let mut ts = TextSystem::with_config(
+            crate::FontConfig::new()
+                .fonts(&[PLEX])
+                .families("IBM Plex Mono", "IBM Plex Mono")
+                .system_fonts(false),
+        );
         for sample in ["a\u{0308}\u{0304}", "\u{00E4}\u{0304}"] {
             let layout = ts.layout_rich(sample, &[], TextStyle::new(14.0, 400.0).mono(), 1.5, None);
             let mut found_run = false;
@@ -417,7 +422,14 @@ mod tests {
 
     #[test]
     fn rtl_stacked_combining_marks_lift_cleanly_above_earlier_diacritic() {
-        let mut ts = TextSystem::new_local(&[PLEX], ("IBM Plex Mono", "IBM Plex Mono"));
+        // Disable OS font fallback so bidi controls (U+202E/U+202C) never pull in a system font
+        // with GPOS `mkmk` anchors and mask IBM Plex Mono's synthetic stacking fallback.
+        let mut ts = TextSystem::with_config(
+            crate::FontConfig::new()
+                .fonts(&[PLEX])
+                .families("IBM Plex Mono", "IBM Plex Mono")
+                .system_fonts(false),
+        );
         // U+202E (RLO) forces an RTL bidi run so HarfBuzz/Parley emit marks before their base in
         // visual order (`[mark2, mark1, base]`).
         for sample in ["\u{202E}a\u{0308}\u{0304}\u{202C}", "\u{202E}\u{00E4}\u{0304}\u{202C}"] {

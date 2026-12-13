@@ -66,8 +66,7 @@ pub(super) mod web_lanes {
     #[cfg(any(
         test,
         all(
-            target_arch = "wasm32",
-            target_os = "unknown",
+            all(target_arch = "wasm32", target_os = "unknown"),
             not(target_feature = "atomics"),
             feature = "jspi"
         )
@@ -80,8 +79,7 @@ pub(super) mod web_lanes {
     #[cfg(any(
         test,
         all(
-            target_arch = "wasm32",
-            target_os = "unknown",
+            all(target_arch = "wasm32", target_os = "unknown"),
             not(target_feature = "atomics"),
             feature = "jspi"
         )
@@ -103,8 +101,7 @@ pub(super) mod web_lanes {
     #[cfg(any(
         test,
         all(
-            target_arch = "wasm32",
-            target_os = "unknown",
+            all(target_arch = "wasm32", target_os = "unknown"),
             not(target_feature = "atomics"),
             feature = "jspi"
         )
@@ -119,8 +116,7 @@ pub(super) mod web_lanes {
     #[cfg(any(
         test,
         all(
-            target_arch = "wasm32",
-            target_os = "unknown",
+            all(target_arch = "wasm32", target_os = "unknown"),
             not(target_feature = "atomics"),
             feature = "jspi"
         )
@@ -136,8 +132,7 @@ pub(super) mod web_lanes {
     #[cfg(any(
         test,
         all(
-            target_arch = "wasm32",
-            target_os = "unknown",
+            all(target_arch = "wasm32", target_os = "unknown"),
             not(target_feature = "atomics"),
             feature = "jspi"
         )
@@ -151,8 +146,7 @@ pub(super) mod web_lanes {
     #[cfg(any(
         test,
         all(
-            target_arch = "wasm32",
-            target_os = "unknown",
+            all(target_arch = "wasm32", target_os = "unknown"),
             not(target_feature = "atomics"),
             feature = "jspi"
         )
@@ -169,8 +163,7 @@ pub(super) mod web_lanes {
     #[cfg(any(
         test,
         all(
-            target_arch = "wasm32",
-            target_os = "unknown",
+            all(target_arch = "wasm32", target_os = "unknown"),
             not(target_feature = "atomics"),
             feature = "jspi"
         )
@@ -374,8 +367,7 @@ pub(super) mod web_lanes {
         #[cfg(any(
             test,
             all(
-                target_arch = "wasm32",
-                target_os = "unknown",
+                all(target_arch = "wasm32", target_os = "unknown"),
                 not(target_feature = "atomics"),
                 feature = "jspi"
             )

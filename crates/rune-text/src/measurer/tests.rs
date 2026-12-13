@@ -199,8 +199,16 @@ impl TextMeasurer for GridMeasurer {
 
 #[test]
 fn font_config_isolated_instances_do_not_leak_state_or_mutate_globals() {
+    // Scope measurement state to this thread and factor out concurrent process-wide `add_font`
+    // face counts so parallel test threads cannot race `font_epoch()`.
+    let _fonts_guard = crate::with_fonts(&[INTER], ("Inter", "ui-monospace"));
+    let scoped_epoch = || {
+        let faces = crate::fonts::full_faces::count() as u64;
+        let ep = font_epoch();
+        (ep & 0xFFFF_FFFF_0000_0000) | (ep.wrapping_sub(faces) & 0xFFFF_FFFF)
+    };
     let global_sys_before = system_fonts_enabled();
-    let global_epoch_before = font_epoch();
+    let global_epoch_before = scoped_epoch();
 
     let mut a = TextSystem::with_config(
         FontConfig::new()
@@ -226,7 +234,7 @@ fn font_config_isolated_instances_do_not_leak_state_or_mutate_globals() {
     assert!(!a.system_fonts_allowed());
     assert!(!b.system_fonts_allowed());
     assert_eq!(system_fonts_enabled(), global_sys_before);
-    assert_eq!(font_epoch(), global_epoch_before);
+    assert_eq!(scoped_epoch(), global_epoch_before);
 
     // Distinct per-instance metadata.
     assert_eq!(a.families(), ("Inter", "ui-monospace"));
@@ -255,7 +263,7 @@ fn font_config_isolated_instances_do_not_leak_state_or_mutate_globals() {
     assert_eq!(b.families(), ("IBM Plex Mono", "IBM Plex Mono"));
     assert_eq!(b.emoji_family(), Some("MockEmojiB"));
     assert!(b.script_fallback(*b"Arab").is_empty());
-    assert_eq!(font_epoch(), global_epoch_before);
+    assert_eq!(scoped_epoch(), global_epoch_before);
 
     // `system_fonts(false)` keeps `ui-monospace` and unknown installed families on Inter only.
     let (wa_sans, _) = a.measure("iiii mmmm", style, 1.0);
@@ -271,7 +279,7 @@ fn font_config_isolated_instances_do_not_leak_state_or_mutate_globals() {
     let (wa_mono_i, _) = a.measure("iiii", style.mono(), 1.0);
     let (wa_mono_m, _) = a.measure("mmmm", style.mono(), 1.0);
     assert!((wa_mono_m - wa_mono_i).abs() < 0.05);
-    assert_eq!(font_epoch(), global_epoch_before);
+    assert_eq!(scoped_epoch(), global_epoch_before);
 
     // Isolated instances ignore global `choose_families` / `follow_chosen` / `follow_full_faces`.
     assert!(!a.follow_chosen());

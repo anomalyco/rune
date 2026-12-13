@@ -165,7 +165,7 @@ pub(crate) struct NativeViewInner {
 ///
 /// let mut rt = Runtime::new(
 ///     slot,
-///     |s, _| el().size(320.0, 200.0).radius(12.0).native_view(s),
+///     |s, _| el().child(el().size(320.0, 200.0).radius(12.0).native_view(s)),
 ///     (400.0, 300.0),
 ///     Env::default(),
 /// );
@@ -669,7 +669,7 @@ impl<S: 'static> crate::Runtime<S> {
     /// let slot = NativeView::new();
     /// let mut rt = Runtime::new(
     ///     slot,
-    ///     |s, _| el().size(120.0, 80.0).radius(10.0).native_view(s),
+    ///     |s, _| el().child(el().size(120.0, 80.0).radius(10.0).native_view(s)),
     ///     (200.0, 200.0),
     ///     Env::default(),
     /// );
