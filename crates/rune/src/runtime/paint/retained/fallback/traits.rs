@@ -1,6 +1,8 @@
 //! Single-pass subtree trait detection and external anchored-overlay checks for
 //! [`crate::El::retained_layer`].
 
+use rune_motion::NodeId;
+
 use crate::present::LayerTraits;
 use crate::runtime::RuntimeCore;
 use crate::runtime::paint::retained::RetainedOpenArgs;
@@ -84,18 +86,27 @@ impl RuntimeCore {
                 traits = traits.union(LayerTraits::SUPPORTED_2D.with_sticky_overlap());
             }
             if node.virtual_list() {
-                seen_vlists += 1;
-                if j == root_idx || allowed_vlist_idx != Some(j) || seen_vlists > 1 {
-                    pose_blocked = true;
+                if j > root_idx && self.has_inner_scroll_ancestor(root_idx, j) {
+                    // A nested `.virtual_rows` owned by an inner scroller (e.g. a diff/log/tool
+                    // card inside a row) stays stationary during outer `PoseOnly` scrolling; fail
+                    // closed until its fill, mounted state, entering rows, and growth stack settle.
+                    if self.nested_virtual_list_unsettled(j) {
+                        pose_blocked = true;
+                    }
+                } else {
+                    seen_vlists += 1;
+                    if j == root_idx || allowed_vlist_idx != Some(j) || seen_vlists > 1 {
+                        pose_blocked = true;
+                    }
                 }
             }
             if node.virtual_items() || node.vis_flags.cache() {
                 pose_blocked = true;
             }
-            if allowed_vlist_idx.is_some()
-                && j > root_idx
-                && (same_scroll_axis || self.is_exiting(node.id))
-            {
+            if j > root_idx && node.scroll.is_some() && self.inner_scroller_active(node.id) {
+                pose_blocked = true;
+            }
+            if allowed_vlist_idx.is_some() && j > root_idx && self.is_exiting(node.id) {
                 pose_blocked = true;
             }
             if node.ime_cursor() && app_ime {
@@ -120,11 +131,12 @@ impl RuntimeCore {
             if let Some(h) = node.handlers.get() {
                 let obs_blocks = if j == root_idx && node.scroll.is_some() {
                     has_blocking_viewport_root_observer(h)
-                } else if j > root_idx && node.scroll.is_some() && !same_scroll_axis {
-                    // An orthogonal-axis inner scroller (e.g. horizontal `.scroll_x()` code block
-                    // or Markdown table with an overlay horizontal scrollbar) never changes its
-                    // own scroll offset during outer vertical `PoseOnly` scrolling; still reject
-                    // geometry/visibility/caret observers that depend on outer scroll position.
+                } else if j > root_idx && node.scroll.is_some() {
+                    // A stationary inner scroller (orthogonal or same-axis) never changes its own
+                    // scroll offset during outer `PoseOnly` scrolling (wheel/touch targeting the
+                    // inner scroller fails `armed.root_node != viewport_id` with
+                    // `ScrollChainHandoff`); still reject geometry/visibility/caret/row observers
+                    // that depend on outer scroll position.
                     h.on_intersection.is_some()
                         || h.on_visible.is_some()
                         || h.on_drawn_layout.is_some()
@@ -135,6 +147,25 @@ impl RuntimeCore {
                         || h.on_visible_rows.is_some()
                         || h.on_fully_visible_rows.is_some()
                         || h.on_visible_rows_detail.is_some()
+                } else if j > root_idx
+                    && node.virtual_list()
+                    && self.has_inner_scroll_ancestor(root_idx, j)
+                {
+                    // A stationary nested `.virtual_rows` owned by an inner scroller never changes
+                    // its own visible rows during outer `PoseOnly` scrolling; still reject
+                    // outer-scroll-dependent geometry/visibility/caret/scroll observers.
+                    h.on_intersection.is_some()
+                        || h.on_visible.is_some()
+                        || h.on_drawn_layout.is_some()
+                        || h.drawn_rect
+                            .as_ref()
+                            .is_some_and(|l| l.source.has_active_subscribers())
+                        || h.reveal_caret.is_some()
+                        || h.on_scroll_offset.is_some()
+                        || h.on_at_bottom.is_some()
+                        || h.on_far_from_bottom.is_some()
+                        || h.on_near_top.is_some()
+                        || h.on_scroll_snap.is_some()
                 } else {
                     has_non_visible_rows_observer(h)
                         || (allowed_vlist_idx != Some(j) && h.on_visible_rows.is_some())
@@ -265,4 +296,98 @@ impl RuntimeCore {
         }
         false
     }
+
+    /// Returns the nearest strict ancestor of `node_idx` below `root_idx` that is a scroll
+    /// viewport, if any.
+    pub(in crate::runtime::paint::retained) fn inner_scroll_ancestor(
+        &self,
+        root_idx: usize,
+        node_idx: usize,
+    ) -> Option<usize> {
+        let mut cur = self.tree.nodes[node_idx].parent();
+        while let Some(p) = cur {
+            if p == root_idx {
+                return None;
+            }
+            if self.tree.nodes[p].scroll.is_some() {
+                return Some(p);
+            }
+            cur = self.tree.nodes[p].parent();
+        }
+        None
+    }
+
+    /// Returns `true` when any strict ancestor of `node_idx` below `root_idx` is a scroll viewport.
+    #[inline]
+    fn has_inner_scroll_ancestor(&self, root_idx: usize, node_idx: usize) -> bool {
+        self.inner_scroll_ancestor(root_idx, node_idx).is_some()
+    }
+
+    /// Returns `true` when a nested `.virtual_rows` list at `node_idx` (owned by an inner scroll
+    /// viewport) has pending fill, unmounted state, stale extents, unsettled entering rows, or
+    /// active growth-stack motion — mirroring `eligible_virtual_list_for_viewport`.
+    fn nested_virtual_list_unsettled(&self, node_idx: usize) -> bool {
+        let node = &self.tree.nodes[node_idx];
+        let list_path = node.path.as_str();
+        let Some(v) = self.commit.virtuals.get(list_path) else {
+            return true;
+        };
+        if (self.commit.virtual_fill.is_active() && self.virtual_window_changed())
+            || v.has_deferred_overscan_fill()
+            || v.has_stale_extents()
+            || v.is_restored_pending()
+            || v.mounted.is_none()
+        {
+            return true;
+        }
+        if !v.entering.is_empty() {
+            for key in &v.entering {
+                let row_path = crate::runtime::commit::path::node_path(list_path, Some(key), 0);
+                let Some(&id) = self.tree.path_ids.get(row_path.as_str()) else {
+                    continue;
+                };
+                if self.scene.phase(id) != Some(rune_motion::Phase::Present)
+                    || self
+                        .motion
+                        .grows
+                        .get(&id)
+                        .is_some_and(|g| g.moving() || (g.h <= 1e-4 && g.target > 1e-4))
+                {
+                    return true;
+                }
+            }
+        }
+        self.motion.stacks.get(&node.id).is_some_and(|stack| {
+            stack.moving
+                || stack.growing
+                || !stack.closing.is_empty()
+                || !stack.pending_heights.is_empty()
+                || stack.width_hold != crate::runtime::types::WidthHold::Off
+                || stack.handoff.row().is_some()
+                || !stack.runs.is_empty()
+        })
+    }
+
+    /// Returns `true` when an inner scroll viewport `id` has active scroll motion (glide, coast,
+    /// wheel ease, touch pan/coast, shrink-end ease, slack motion, or nudge hold).
+    fn inner_scroller_active(&self, id: NodeId) -> bool {
+        if self.pointer.touch_scroll().is_some_and(|t| t.id() == id) {
+            return true;
+        }
+        self.scroll.scrolls.get(&id).is_some_and(|st| {
+            !matches!(
+                st.mode,
+                crate::runtime::scroll_mode::ScrollMode::Rest(_)
+                    | crate::runtime::scroll_mode::ScrollMode::Pinned(_)
+            ) || !matches!(st.x.motion, crate::runtime::XMotion::Rest)
+                || st.laid().is_some()
+                || st.slack.height() != 0.0
+                || st.slack.moving()
+                || st.nudge.due().is_some()
+        })
+    }
 }
+
+#[cfg(test)]
+#[path = "traits_tests.rs"]
+mod tests;

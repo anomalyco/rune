@@ -1,5 +1,6 @@
 mod animation_frame;
 mod canvas;
+mod detach;
 pub mod event;
 mod event_handle;
 mod fullscreen;
@@ -12,6 +13,7 @@ mod schedule;
 use std::sync::OnceLock;
 
 pub use self::canvas::{Canvas, Style};
+pub(crate) use self::detach::detach_all;
 pub use self::event::ButtonsState;
 pub use self::event_handle::EventListenerHandle;
 pub use self::resize_scaling::ResizeScaleHandle;

@@ -68,6 +68,8 @@ pub use web::{FocusExit, GpuFallback, GpuFallbackStage};
 pub use web_island::{IslandHandle, WebIsland};
 #[cfg(target_arch = "wasm32")]
 pub(crate) use web_island::IslandControl;
+#[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+pub(crate) use web_island::RedrawKey;
 
 pub(crate) use config::{ambient_period_from_fps, normalize_wheel_line, OnFrameLanded, RuntimeConfig};
 #[cfg(any(debug_assertions, test))]
@@ -164,6 +166,8 @@ pub struct App<S: 'static> {
     pub(crate) windows: Vec<crate::AnyWindowSpec>,
     #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
     pub(crate) web_islands: Vec<(WebIsland<S>, IslandHandle)>,
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    pub(crate) redraw_key: Option<RedrawKey<S>>,
     pub(crate) on_window: Option<OnWindow>,
     pub(crate) on_window_released: Option<OnWindow>,
     pub(crate) on_ready: Option<OnWindow>,
@@ -323,6 +327,7 @@ impl<S: 'static> App<S> {
             web_overlays: Vec::new(),
             windows: Vec::new(),
             web_islands: Vec::new(),
+            redraw_key: None,
             on_window: None,
             on_window_released: None,
             on_ready: None,

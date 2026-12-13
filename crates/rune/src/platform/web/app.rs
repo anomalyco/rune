@@ -381,10 +381,12 @@ impl<S: 'static> TypedWebApp<S> {
         let prewarm_shaders = std::mem::take(&mut app.prewarm_shaders);
         let families = app.spec.families;
         let srgb_blend = app.runtime.srgb_blend;
+        let cpu_first = app.cpu_first;
         let test_id_attribute = app.runtime.test_id_attribute.clone();
         let on_quit = app.on_quit;
         let on_rest = app.on_rest;
         let on_active_trim = app.on_active_trim;
+        let redraw_key = app.redraw_key.take();
         Box::new(move |fonts, viewport, env, wake, live_wake| {
             app.spec.fonts = with_fonts(app.spec.fonts, fonts);
             let observability = crate::frame::stage::new_host_observability(app.observability.take(), window_key.as_deref());
@@ -417,6 +419,7 @@ impl<S: 'static> TypedWebApp<S> {
                     test_id_attribute,
                     web_automation: automation,
                     keep_awake,
+                    cpu_first,
                 };
                 let shared_rt = super::web_math::islands::SharedIslandRuntime::from_primary(
                     rt,
@@ -427,7 +430,8 @@ impl<S: 'static> TypedWebApp<S> {
                 )
                 .with_on_quit(on_quit)
                 .with_on_rest(on_rest)
-                .with_on_active_trim(on_active_trim);
+                .with_on_active_trim(on_active_trim)
+                .with_redraw_key(redraw_key);
                 Box::new(SharedWebApp {
                     rt: shared_rt,
                     shared_core,
@@ -452,6 +456,7 @@ impl<S: 'static> TypedWebApp<S> {
             // so initial state `S` and `Tx::wake_after` / `Tx::wake_at` deadlines land before
             // Frame 0 commits for both primary web apps and web islands.
             {
+                let _no_island = super::panic_hook::enter_no_island();
                 let _phase = super::panic_hook::enter_phase(crate::PanicPhase::Update);
                 super::super::web_math::drain_web_startup_updates(
                     &shortcuts,

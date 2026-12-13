@@ -64,6 +64,7 @@ fn make_pair(poll: Option<fn(&mut CounterState, f64, &mut crate::Tx) -> bool>) -
         test_id_attribute: None,
         web_automation: false,
         keep_awake: false,
+        cpu_first: crate::CpuFirst::Auto,
     };
     let primary = SharedIslandRuntime::from_primary(
         rt,
@@ -285,6 +286,7 @@ fn shared_web_island_exposes_canvas_id_as_window_key() {
         test_id_attribute: None,
         web_automation: false,
         keep_awake: false,
+        cpu_first: crate::CpuFirst::Auto,
     };
     let mut primary = SharedIslandRuntime::from_primary(
         rt,
@@ -399,6 +401,7 @@ fn local_only_handler_el_poll_update_and_focus_in_island_a_do_not_dirty_island_b
         test_id_attribute: None,
         web_automation: false,
         keep_awake: false,
+        cpu_first: crate::CpuFirst::Auto,
     };
     let mut island_a = SharedIslandRuntime::from_primary(
         rt,
@@ -553,6 +556,7 @@ fn shared_island_and_primary_both_run_on_frame_drawn_with_independent_trees_and_
         test_id_attribute: None,
         web_automation: false,
         keep_awake: false,
+        cpu_first: crate::CpuFirst::Auto,
     };
     let mut primary = SharedIslandRuntime::from_primary(
         rt,
@@ -712,4 +716,84 @@ fn pending_and_runtime_reject_shared_islands_for_compositor_and_playground() {
     assert!(pg_err.contains("#pg-late"));
     assert!(pg_err.contains("playground"));
     assert_eq!(pg_reported, vec![("pg-late".into(), pg_err)]);
+}
+
+#[test]
+fn web_island_cpu_first_inherits_parent_default_and_supports_per_island_override() {
+    use crate::platform::web_math::cpu_canvas::{resolve_island_cpu_first, resolve_web_start};
+    use crate::window::WebStart;
+    use crate::{CpuFirst, GpuLossPolicy};
+
+    // Unconfigured WebIsland inherits the owning App's CpuFirst default.
+    let inherited = WebIsland::new("panel-a", board_view);
+    assert_eq!(inherited.cpu_first, None);
+    assert_eq!(resolve_island_cpu_first(inherited.cpu_first, CpuFirst::Only), CpuFirst::Only);
+    assert_eq!(resolve_island_cpu_first(inherited.cpu_first, CpuFirst::Auto), CpuFirst::Auto);
+
+    // Explicit WebIsland::cpu_first overrides the parent App's setting per island.
+    let cpu_only = WebIsland::new("panel-b", board_view).cpu_first(CpuFirst::Only);
+    assert_eq!(cpu_only.cpu_first, Some(CpuFirst::Only));
+    let resolved_cpu = resolve_island_cpu_first(cpu_only.cpu_first, CpuFirst::Auto);
+    assert_eq!(resolved_cpu, CpuFirst::Only);
+    assert_eq!(
+        resolve_web_start(resolved_cpu, None, false, true, GpuLossPolicy::Recover, false),
+        WebStart::CpuOnly,
+    );
+
+    let gpu_override = WebIsland::new("panel-c", board_view).cpu_first(CpuFirst::Off);
+    let resolved_gpu = resolve_island_cpu_first(gpu_override.cpu_first, CpuFirst::Only);
+    assert_eq!(resolved_gpu, CpuFirst::Off);
+    assert_eq!(
+        resolve_web_start(resolved_gpu, None, false, true, GpuLossPolicy::Recover, false),
+        WebStart::GpuFirst,
+    );
+    // globalThis.RUNE_CPU_FIRST="only" still overrides per-island settings without a rebuild.
+    assert_eq!(
+        resolve_web_start(resolved_gpu, Some("only"), false, true, GpuLossPolicy::Recover, false),
+        WebStart::CpuOnly,
+    );
+}
+
+#[test]
+fn sibling_island_unmount_keeps_shared_core_visible_until_last_owner_closes() {
+    use super::should_mark_shared_invisible_on_close;
+
+    // Shared-state sibling unmounting while primary or another sibling remains stays visible.
+    assert!(!should_mark_shared_invisible_on_close(true, true, true));
+    assert!(!should_mark_shared_invisible_on_close(false, true, true));
+    assert!(!should_mark_shared_invisible_on_close(true, false, false));
+    assert!(!should_mark_shared_invisible_on_close(true, false, true));
+
+    // Only the last mounted owner of a SharedCore marks it invisible.
+    assert!(should_mark_shared_invisible_on_close(false, false, true));
+    assert!(should_mark_shared_invisible_on_close(false, false, false));
+    assert!(should_mark_shared_invisible_on_close(false, true, false));
+
+    // Verify against a real SharedCore shared by a primary canvas and two sibling islands.
+    let shared = Arc::new(crate::app::SharedCore::default());
+    shared.set_visible(true);
+    let mut reg = IslandRegistry::new(Some("main".into()), true, true);
+    reg.register(1, "island-a").unwrap();
+    reg.register(2, "island-b").unwrap();
+
+    // Unmount island-a while primary and island-b remain mounted: SharedCore stays visible.
+    assert!(reg.unregister(1));
+    if should_mark_shared_invisible_on_close(true, true, reg.primary_alive()) {
+        shared.set_visible(false);
+    }
+    assert!(shared.is_visible(), "remaining sibling island and primary must stay visible");
+
+    // Unmount island-b while primary remains mounted: SharedCore still stays visible.
+    assert!(reg.unregister(2));
+    if should_mark_shared_invisible_on_close(false, true, reg.primary_alive()) {
+        shared.set_visible(false);
+    }
+    assert!(shared.is_visible(), "primary sharing SharedCore must stay visible");
+
+    // Retire primary (last owner): SharedCore transitions to invisible.
+    reg.retire_primary();
+    if should_mark_shared_invisible_on_close(false, true, reg.primary_alive()) {
+        shared.set_visible(false);
+    }
+    assert!(!shared.is_visible());
 }

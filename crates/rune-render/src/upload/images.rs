@@ -167,6 +167,7 @@ impl Renderer {
                 images.clear_page_uploads(index);
                 continue;
             }
+            let is_new_append = index >= old_len;
             if let Some(meta) = block_meta {
                 let retry = self.upload_block_page(
                     device,
@@ -176,6 +177,7 @@ impl Renderer {
                     meta,
                     #[cfg(not(target_arch = "wasm32"))]
                     uploader_key,
+                    is_new_append,
                     &mut dropped_or_replaced,
                 );
                 if retry {
@@ -192,6 +194,7 @@ impl Renderer {
                     meta,
                     #[cfg(not(target_arch = "wasm32"))]
                     uploader_key,
+                    is_new_append,
                     &mut dropped_or_replaced,
                 );
                 if retry {
@@ -206,6 +209,7 @@ impl Renderer {
                     images,
                     index,
                     &shared,
+                    is_new_append,
                     &mut dropped_or_replaced,
                 );
                 continue;
@@ -220,6 +224,7 @@ impl Renderer {
                     index,
                     format,
                     srgb,
+                    is_new_append,
                     &mut dropped_or_replaced,
                 );
                 continue;
@@ -237,12 +242,14 @@ impl Renderer {
                 self.uploads.block_images.page_rings[index] = None;
                 let prev = self.images[index].take();
                 dropped_or_replaced |= prev.is_some();
+                let is_append_only_grow = prev.as_ref().is_some_and(|(old, _)| {
+                    old.width() == width
+                        && height > old.height()
+                        && old.format() == wgpu::TextureFormat::Rgba8UnormSrgb
+                }) && images.can_copy_rows_on_grow(index);
                 let texture = Self::image_texture(device, width, height);
                 if let Some((old, _)) = &prev
-                    && old.width() == width
-                    && height > old.height()
-                    && old.format() == wgpu::TextureFormat::Rgba8UnormSrgb
-                    && images.can_copy_rows_on_grow(index)
+                    && is_append_only_grow
                     && staging.try_copy_texture_rows(old, &texture, old.height())
                 {
                     #[cfg(any(test, feature = "test-hooks"))]
@@ -254,7 +261,11 @@ impl Renderer {
                 self.uploads.block_images.mip_levels[index] = 0;
                 self.uploads.block_images.keys[index] = None;
                 self.uploads.block_images.page_kinds[index] = None;
-                self.layers.bump_image_version(index);
+                if is_new_append || is_append_only_grow {
+                    self.layers.bump_image_version_preserving_uvs(index);
+                } else {
+                    self.layers.bump_image_version(index);
+                }
             }
             let uploaded = if rune_gpu::uses_shared_textures(device) {
                 self.upload_shared_shelf_page(

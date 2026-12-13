@@ -398,9 +398,9 @@ fn page0_unshown_grace_keeps_slots_below_600_frames_and_evicts_at_600_with_clean
     assert_eq!(atlas.pages[0].shelves.used_rows(), 96);
 
     // 599 unshown frames keep cached page-0 `offscreen` resident; redrawing `flicker` resets its grace.
-    for unshown in 1..PAGE0_UNSHOWN_GRACE_FRAMES {
+    for unshown in 1..UNSHOWN_GRACE_FRAMES {
         atlas.place(&pinned, [32.0; 2]).unwrap();
-        if unshown == PAGE0_UNSHOWN_GRACE_FRAMES / 2 {
+        if unshown == UNSHOWN_GRACE_FRAMES / 2 {
             atlas.place(&flicker, [32.0; 2]).unwrap();
         }
         atlas.end_frame();
@@ -435,7 +435,7 @@ fn page0_unshown_grace_keeps_slots_below_600_frames_and_evicts_at_600_with_clean
     let solo = make_px(32, 32, [7, 8, 9, 255]);
     idle.place(&solo, [32.0; 2]).unwrap();
     idle.end_frame();
-    for _ in 1..PAGE0_UNSHOWN_GRACE_FRAMES {
+    for _ in 1..UNSHOWN_GRACE_FRAMES {
         idle.end_frame();
     }
     assert!(idle.has_slot(&solo, 0));
@@ -588,7 +588,7 @@ fn page0_held_slot_refreshed_via_hold_all_survives_past_600_frames() {
     atlas.end_frame();
 
     // Refresh `kept` solely through `hold_all` (PaintKeep replay) across >= 600 frames.
-    for _ in 0..=PAGE0_UNSHOWN_GRACE_FRAMES {
+    for _ in 0..=UNSHOWN_GRACE_FRAMES {
         assert!(atlas.hold_all(&[held_kept]), "held page-0 slot must stay valid on PaintKeep replay");
         atlas.end_frame();
     }
@@ -779,4 +779,117 @@ fn trim_unused_relocates_crossfade_later_shelf_without_thrashing_during_active_f
     atlas.trim_unused();
     assert_eq!(atlas.pages[0].height, 512);
     assert_eq!(atlas.pages[0].shrink_state, ShelfShrinkState::Active);
+}
+
+#[test]
+fn multipage_unshown_grace_keeps_live_slots_across_pages_and_releases_on_rest_and_bounds() {
+    let mut atlas = ImageAtlas::default();
+    atlas.set_backing(Backing::Gpu);
+    let icon0 = make_px(64, 64, [10, 20, 30, 255]);
+    let attach1 = make_px(IMAGE_ATLAS_SIZE + 16, 64, [200, 40, 80, 255]);
+    let attach2 = make_px(IMAGE_ATLAS_SIZE + 16, 64, [40, 200, 80, 255]);
+
+    let p0 = atlas.place(&icon0, [64.0; 2]).unwrap();
+    let p1 = atlas.place(&attach1, [(IMAGE_ATLAS_SIZE + 16) as f32, 64.0]).unwrap();
+    let p2 = atlas.place(&attach2, [(IMAGE_ATLAS_SIZE + 16) as f32, 64.0]).unwrap();
+    assert_eq!((p0.page, p1.page, p2.page), (0, 1, 2));
+    atlas.end_frame();
+    let mut dirty = Vec::new();
+    atlas.take_dirty_pages(&mut dirty);
+    for idx in dirty {
+        atlas.drain_page_uploads(idx, false, |_, _, _, _, _| {});
+    }
+
+    // Switching away from tabs holding page-1 and page-2 attachments keeps live slots warm across
+    // pages `0..IMAGE_ATLAS_MAX_PAGES` for `UNSHOWN_GRACE_FRAMES - 1` unshown frames.
+    for unshown in 1..UNSHOWN_GRACE_FRAMES {
+        assert_eq!(atlas.place(&icon0, [64.0; 2]), Some(p0));
+        if unshown == UNSHOWN_GRACE_FRAMES / 2 {
+            assert_eq!(
+                atlas.place(&attach1, [(IMAGE_ATLAS_SIZE + 16) as f32, 64.0]),
+                Some(p1),
+                "returning to page-1 attachment within grace must reuse slot with zero re-upload",
+            );
+            assert_eq!(atlas.dirty_images(), DirtyImages::None);
+        }
+        atlas.end_frame();
+    }
+    assert!(atlas.has_slot(&attach1, 0), "refreshed page-1 slot survives grace window");
+    assert!(atlas.has_slot(&attach2, 0), "page-2 live slot survives < 600 unshown frames");
+    assert_eq!(atlas.pages.len(), 3);
+
+    // Frame 600 evicts untouched `attach2` cleanly without forcing `DirtyImages::Whole`.
+    assert_eq!(atlas.place(&icon0, [64.0; 2]), Some(p0));
+    atlas.end_frame();
+    assert!(!atlas.has_slot(&attach2, 0), "page-2 slot evicts at 600 unshown frames");
+    assert!(atlas.has_slot(&attach1, 0), "redrawn page-1 slot keeps its fresh grace window");
+    assert_eq!(atlas.dirty_images(), DirtyImages::None);
+
+    // `rest()` releases unshown live slots across all pages immediately.
+    atlas.rest();
+    assert!(!atlas.has_slot(&attach1, 0), "rest() must evict unshown page-1 live slot immediately");
+    assert_eq!(atlas.pages.len(), 1);
+    assert!(atlas.has_slot(&icon0, 0));
+
+    // Bounds enforcement still strictly caps active pages and bytes despite multi-page grace.
+    let mut bounded = ImageAtlas::default();
+    bounded.set_backing(Backing::Gpu);
+    let imgs: Vec<Pixels> = (0..IMAGE_ATLAS_MAX_PAGES + 2)
+        .map(|i| make_px(900, 900, [i as u8, 90, 180, 255]))
+        .collect();
+    for px in &imgs {
+        assert!(bounded.place(px, [900.0; 2]).is_some());
+    }
+    bounded.end_frame();
+    for px in &imgs[..2] {
+        assert!(bounded.place(px, [900.0; 2]).is_some());
+    }
+    bounded.end_frame();
+    assert!(bounded.active_pages() <= IMAGE_ATLAS_MAX_PAGES);
+    assert!(bounded.total_bytes() <= IMAGE_ATLAS_MAX_BYTES);
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[test]
+fn budgeted_unmanaged_multipage_grace_keeps_page1_live_and_releases_on_rest() {
+    struct ResetGuard(crate::gpu_upload::test_scope::ScopeGuard);
+    impl Drop for ResetGuard {
+        fn drop(&mut self) {
+            crate::reset_residency_for_test();
+        }
+    }
+
+    let _guard = ResetGuard(crate::gpu_upload::test_scope::enter());
+    crate::reset_residency_for_test();
+    crate::ImageCache::set_gpu_budget(Some(crate::GpuBudget {
+        resident: 64 * 1024 * 1024,
+        volatile: 0,
+    }));
+
+    let mut atlas = ImageAtlas::default();
+    atlas.set_backing(Backing::Gpu);
+    assert!(atlas.gpu_budget_active());
+
+    let p0_px = make_px(64, 64, [15, 25, 35, 255]);
+    let p1_px = make_px(IMAGE_ATLAS_SIZE + 16, 64, [215, 45, 95, 255]);
+    let p0 = atlas.place(&p0_px, [64.0; 2]).unwrap();
+    let p1 = atlas.place(&p1_px, [(IMAGE_ATLAS_SIZE + 16) as f32, 64.0]).unwrap();
+    assert_eq!((p0.page, p1.page), (0, 1));
+    atlas.end_frame();
+
+    for _ in 0..8 {
+        assert_eq!(atlas.place(&p0_px, [64.0; 2]), Some(p0));
+        atlas.end_frame();
+    }
+    assert!(
+        atlas.has_slot(&p1_px, 0),
+        "budgeted unmanaged page-1 live slot must stay resident during grace window",
+    );
+
+    atlas.rest();
+    assert!(
+        !atlas.has_slot(&p1_px, 0),
+        "budgeted rest() must immediately evict unshown unmanaged page-1 slot",
+    );
+    assert_eq!(atlas.pages.len(), 1);
 }

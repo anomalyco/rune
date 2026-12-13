@@ -188,6 +188,7 @@ impl WindowFrame<'_> {
             info.update_ms,
             self.state.urgent_admitted,
         );
+        self.host.a11y_turn.note_drawn(frame_seq);
         if crate::render::residency_tracking_enabled()
             && let Some((_, renderer)) = &self.host.gpu
         {

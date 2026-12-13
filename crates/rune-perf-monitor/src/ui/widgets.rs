@@ -2,7 +2,6 @@
 //! [`Shape`] icons for [`super::PerfPanel`] (requires no SVG/resvg feature).
 
 use std::collections::hash_map::DefaultHasher;
-use std::f32::consts::{FRAC_PI_2, PI};
 use std::hash::{Hash, Hasher};
 use std::marker::PhantomData;
 use std::rc::Rc;
@@ -10,8 +9,8 @@ use std::rc::Rc;
 mod icons;
 
 use icons::{
-    bolt_shape, chevron_shape, close_shape, copy_shape, dock_bottom_shape, dock_right_shape,
-    download_shape, pause_shape, play_shape, reset_shape,
+    ChevronDir, bolt_shape, chevron_rtl_pair_shape, chevron_shape, close_shape, copy_shape,
+    dock_bottom_shape, dock_right_shape, download_shape, pause_shape, play_shape, reset_shape,
 };
 use rune::{Color, Direction, El, Shape, Side, Tx, col, el, row, text};
 
@@ -243,9 +242,7 @@ fn icon_button<S: 'static>(
         .disabled(disabled)
         .focusable(!disabled)
         .focus_ring(1.5, 1.0, theme.focus_ring);
-    if disabled {
-        btn = btn.opacity(0.4);
-    } else {
+    if !disabled {
         let sink = ctx.on_action.clone();
         btn = btn
             .press_on_return()
@@ -319,9 +316,14 @@ pub(crate) fn export_icon_button<S: 'static>(
     } else {
         "Export JSON performance trace"
     };
+    let ink = if disabled {
+        ctx.theme.icon_weak.alpha(ctx.theme.icon_weak.a * 0.4)
+    } else {
+        ctx.theme.icon_weak
+    };
     let glyph = el()
         .size(icon_size, icon_size)
-        .shape(download_shape(icon_size, ctx.theme.icon_weak));
+        .shape(download_shape(icon_size, ink));
     icon_button(
         key,
         ctx,
@@ -444,24 +446,36 @@ fn toggle_and_close_buttons<S: 'static>(
         let compact = layout.is_compact();
         let horizontal = layout.is_right();
         let next_layout = layout.toggle_compact();
-        // Symmetric up-chevron base: bottom rotates 0 (up) <-> PI (down); right rotates
-        // -PI/2 (left, inward) <-> +PI/2 (right, outward) and mirrors in RTL.
-        let angle = match (horizontal, compact) {
-            (false, true) => 0.0,
-            (false, false) => PI,
-            (true, true) => -FRAC_PI_2,
-            (true, false) => FRAC_PI_2,
+        // Directional pure-vector chevron with zero `.rotate(...)` GPU layers:
+        // - Bottom edge points up (expand) <-> down (collapse).
+        // - Right edge points left (expand inward) <-> right (collapse outward) in LTR and
+        //   mirrors automatically in RTL via a 2×-wide clipped strip (`Flow::Rtl` shifts
+        //   `absolute(0, 0)` to `x = -icon_size`, exposing the mirrored half under `.clip_soft(0)`).
+        let chev_glyph = if horizontal {
+            let (ltr_dir, rtl_dir) = if compact {
+                (ChevronDir::Left, ChevronDir::Right)
+            } else {
+                (ChevronDir::Right, ChevronDir::Left)
+            };
+            el().key([edge_key, "-toggle-glyph"].concat())
+                .size(icon_size, icon_size)
+                .clip_soft(0.0)
+                .child(
+                    el().absolute(0.0, 0.0)
+                        .size(icon_size * 2.0, icon_size)
+                        .shape(chevron_rtl_pair_shape(
+                            icon_size,
+                            ctx.theme.icon_weak,
+                            ltr_dir,
+                            rtl_dir,
+                        )),
+                )
+        } else {
+            let dir = if compact { ChevronDir::Up } else { ChevronDir::Down };
+            el().key([edge_key, "-toggle-glyph"].concat())
+                .size(icon_size, icon_size)
+                .shape(chevron_shape(icon_size, ctx.theme.icon_weak, dir))
         };
-        let mut chev_glyph = el()
-            .key([edge_key, "-toggle-glyph"].concat())
-            .size(icon_size, icon_size)
-            .origin(0.5, 0.5)
-            .rotate(angle)
-            .motion(rune::tok::motion::SNAP)
-            .shape(chevron_shape(icon_size, ctx.theme.icon_weak));
-        if horizontal {
-            chev_glyph = chev_glyph.mirror_in_rtl();
-        }
         Some(
             icon_button(
                 &[edge_key, "-toggle"].concat(),

@@ -28,24 +28,45 @@ pub const LAYER_BLUR_FRAGMENTS: [&[u8]; 5] = [
     include_bytes!("../../shaders/dxbc/layer_blur.fs3.dxbc"),
     include_bytes!("../../shaders/dxbc/layer_blur.fs4.dxbc"),
 ];
-/// The 24 B compact gray-glyph pass (`shaders/glyph_compact.wgsl`): `[vs_glyph_compact, fs_glyph_compact]`,
-/// empty slices until `regen_dxbc` generates `glyph_compact.vs.dxbc` / `glyph_compact.fs.dxbc`.
+/// The 24 B compact gray-glyph pass (`shaders/glyph_compact.wgsl`): `[vs_glyph_compact, fs_glyph_compact]`.
 pub const GLYPH_COMPACT: [&[u8]; 2] = crate::uber_wgsl::GLYPH_COMPACT_DXBC_BYTES;
+/// Standalone SIMD32 unfaded 24 B compact gray-glyph pass (`shaders/glyph_compact_unfaded.wgsl`).
+pub const GLYPH_COMPACT_UNFADED: [&[u8]; 2] = crate::uber_wgsl::GLYPH_COMPACT_UNFADED_DXBC_BYTES;
 /// The 24 B compact dual-source LCD-glyph pass (`shaders/glyph_compact_lcd.wgsl`): `[vs, fs]`.
 pub const GLYPH_COMPACT_LCD: [&[u8]; 2] = crate::uber_wgsl::GLYPH_COMPACT_LCD_DXBC_BYTES;
+/// Standalone SIMD32 unfaded 24 B compact dual-source LCD pass (`shaders/glyph_compact_lcd_unfaded.wgsl`).
+pub const GLYPH_COMPACT_LCD_UNFADED: [&[u8]; 2] = crate::uber_wgsl::GLYPH_COMPACT_LCD_UNFADED_DXBC_BYTES;
+/// Single-source grayscale fallback for packed 3-texel LCD runs (`fs_glyph_compact_lcd_gray`),
+/// sharing `glyph_compact.vs.dxbc`.
+pub const GLYPH_COMPACT_LCD_GRAY: [&[u8]; 2] = [
+    crate::uber_wgsl::GLYPH_COMPACT_DXBC_BYTES[0],
+    crate::uber_wgsl::GLYPH_COMPACT_LCD_GRAY_FS_DXBC_BYTES,
+];
 /// The outline-free wide dual-source LCD atlas glyph pass (`shaders/glyph_lcd_atlas.wgsl`): `[vs, fs]`.
 pub const GLYPH_LCD_ATLAS: [&[u8]; 2] = crate::uber_wgsl::GLYPH_LCD_ATLAS_DXBC_BYTES;
-/// The write-only flat opaque `Kind::Rect` pass (`shaders/rect_opaque.wgsl`): `[vs, fs]`,
-/// empty slices until `regen_dxbc` generates `rect_opaque.vs.dxbc` / `rect_opaque.fs.dxbc`.
+/// The write-only flat opaque `Kind::Rect` pass (`shaders/rect_opaque.wgsl`): `[vs, fs]`.
 pub const RECT_OPAQUE: [&[u8]; 2] = crate::uber_wgsl::RECT_OPAQUE_DXBC_BYTES;
-/// The fast solid/circular-rounded `Kind::Rect` pass (`shaders/rect_fast.wgsl`): `[vs, fs]`,
-/// empty slices until `regen_dxbc` generates `rect_fast.vs.dxbc` / `rect_fast.fs.dxbc`.
+/// The fast solid/circular-rounded `Kind::Rect` pass (`shaders/rect_fast.wgsl`): `[vs, fs]`.
 pub const RECT_FAST: [&[u8]; 2] = crate::uber_wgsl::RECT_FAST_DXBC_BYTES;
+/// The fast clamped premultiplied `Kind::Image` pass (`shaders/image_fast.wgsl`): `[vs, fs]`.
+pub const IMAGE_FAST: [&[u8]; 2] = crate::uber_wgsl::IMAGE_FAST_DXBC_BYTES;
 /// The batched blur-atlas pass (`shaders/blur_atlas.wgsl`): `[vs_blur_atlas, fs_blur_atlas]`.
 pub const BLUR_ATLAS: [&[u8]; 2] = crate::uber_wgsl::BLUR_ATLAS_DXBC_BYTES;
-/// The batched blur-atlas composite pass (`shaders/blur_atlas_composite.wgsl`):
-/// `[vs_blur_atlas_composite, fs_blur_atlas_composite]`.
+/// The batched blur-atlas composite pass (`shaders/blur_atlas_composite.wgsl`): `[vs, fs]`.
 pub const BLUR_ATLAS_COMPOSITE: [&[u8]; 2] = crate::uber_wgsl::BLUR_ATLAS_COMPOSITE_DXBC_BYTES;
+/// The 5x4 color-matrix filtered backdrop composite pass (`backdrop_blur::filter`): `[vs, fs]`.
+pub const BACKDROP_FILTER_COMPOSITE: [&[u8]; 2] =
+    crate::uber_wgsl::BACKDROP_FILTER_COMPOSITE_DXBC_BYTES;
+/// The 2x3 affine and 3x3 perspective layer composite pass (`layers::affine`): `[vs, fs]`.
+pub const AFFINE: [&[u8]; 2] = crate::uber_wgsl::AFFINE_DXBC_BYTES;
+/// The linear-gradient alpha-masked layer composite pass (`layers::mask`): `[vs, fs]`.
+pub const LAYER_MASK: [&[u8]; 2] = crate::uber_wgsl::LAYER_MASK_DXBC_BYTES;
+/// `ScrollFade::blur` Pass 1 fade-axis Gaussian strip pass (`layers::scroll_fade_blur`): `[vs, fs]`.
+pub const SCROLL_FADE_BLUR_PASS1: [&[u8]; 2] =
+    crate::uber_wgsl::SCROLL_FADE_BLUR_PASS1_DXBC_BYTES;
+/// `ScrollFade::blur` Pass 2 cross-axis Gaussian + fade composite (`layers::scroll_fade_blur`): `[vs, fs]`.
+pub const SCROLL_FADE_BLUR_COMPOSITE: [&[u8]; 2] =
+    crate::uber_wgsl::SCROLL_FADE_BLUR_COMPOSITE_DXBC_BYTES;
 
 /// The straight-alpha pass (render/surface_alpha.rs) from its precompiled stages, when they were
 /// compiled from `wgsl` and the driver takes them.
@@ -149,147 +170,6 @@ pub fn layer_blur<T>(
     )
 }
 
-/// Whether the shipped `glyph_compact` DXBC matches compact-glyph's own pipeline ABI
-/// (Windfoil group 0 + dynamic 4 KiB style group 1 + 24 B `CompactGlyphInstance` vertex layout).
-pub const GLYPH_COMPACT_ABI_MATCHES: bool =
-    crate::draw::compact_glyph::glyph_compact_abi_hash() == GLYPH_COMPACT_DXBC_ABI_FNV64;
-
-/// Whether the shipped `glyph_compact_lcd` DXBC matches compact-glyph's pipeline ABI.
-pub const GLYPH_COMPACT_LCD_ABI_MATCHES: bool =
-    crate::draw::compact_glyph::glyph_compact_abi_hash() == GLYPH_COMPACT_LCD_DXBC_ABI_FNV64;
-
-/// Whether the shipped `glyph_lcd_atlas` DXBC matches Windfoil's group-0 + `UBER_VERTEX_ATTRS` ABI.
-pub const GLYPH_LCD_ATLAS_ABI_MATCHES: bool =
-    crate::variant::windfoil_abi_hash() == GLYPH_LCD_ATLAS_DXBC_ABI_FNV64;
-
-/// Whether the shipped `rect_opaque` DXBC matches Windfoil's group-0 + `UBER_VERTEX_ATTRS` ABI.
-pub const RECT_OPAQUE_ABI_MATCHES: bool =
-    crate::variant::windfoil_abi_hash() == RECT_OPAQUE_DXBC_ABI_FNV64;
-
-/// Whether the shipped `rect_fast` DXBC matches Windfoil's group-0 + `UBER_VERTEX_ATTRS` ABI.
-pub const RECT_FAST_ABI_MATCHES: bool =
-    crate::variant::windfoil_abi_hash() == RECT_FAST_DXBC_ABI_FNV64;
-
-/// Whether the shipped `blur_atlas` DXBC matches `layers::blur_atlas`'s layout ABI.
-pub const BLUR_ATLAS_ABI_MATCHES: bool =
-    crate::layers::blur_atlas::blur_atlas_abi_hash() == BLUR_ATLAS_DXBC_ABI_FNV64;
-
-/// Whether the shipped `blur_atlas_composite` DXBC matches Windfoil's group-0 + `UBER_VERTEX_ATTRS` ABI.
-pub const BLUR_ATLAS_COMPOSITE_ABI_MATCHES: bool =
-    crate::variant::windfoil_abi_hash() == BLUR_ATLAS_COMPOSITE_DXBC_ABI_FNV64;
-
-/// Compile-time freshness of `glyph_compact.{vs,fs}.dxbc` against WGSL, stage hashes, and ABI.
-pub const GLYPH_COMPACT_FRESH: bool = {
-    use crate::uber_wgsl::same;
-    glyph_compact_ready(
-        GLYPH_COMPACT[0],
-        GLYPH_COMPACT[1],
-        GLYPH_COMPACT_DXBC_WGSL_BLAKE3,
-        GLYPH_COMPACT_DXBC_VS_BLAKE3,
-        GLYPH_COMPACT_DXBC_FS_BLAKE3,
-        GLYPH_COMPACT_DXBC_ABI_FNV64,
-    ) && GLYPH_COMPACT_ABI_MATCHES
-        && same(crate::uber_wgsl::GLYPH_COMPACT_WGSL_BLAKE3, GLYPH_COMPACT_DXBC_WGSL_BLAKE3)
-        && same(crate::uber_wgsl::GLYPH_COMPACT_VS_BLAKE3, GLYPH_COMPACT_DXBC_VS_BLAKE3)
-        && same(crate::uber_wgsl::GLYPH_COMPACT_FS_BLAKE3, GLYPH_COMPACT_DXBC_FS_BLAKE3)
-};
-
-/// Compile-time freshness of `glyph_compact_lcd.{vs,fs}.dxbc` against WGSL, stage hashes, and ABI.
-pub const GLYPH_COMPACT_LCD_FRESH: bool = {
-    use crate::uber_wgsl::same;
-    glyph_compact_ready(
-        GLYPH_COMPACT_LCD[0],
-        GLYPH_COMPACT_LCD[1],
-        GLYPH_COMPACT_LCD_DXBC_WGSL_BLAKE3,
-        GLYPH_COMPACT_LCD_DXBC_VS_BLAKE3,
-        GLYPH_COMPACT_LCD_DXBC_FS_BLAKE3,
-        GLYPH_COMPACT_LCD_DXBC_ABI_FNV64,
-    ) && GLYPH_COMPACT_LCD_ABI_MATCHES
-        && same(crate::uber_wgsl::GLYPH_COMPACT_LCD_WGSL_BLAKE3, GLYPH_COMPACT_LCD_DXBC_WGSL_BLAKE3)
-        && same(crate::uber_wgsl::GLYPH_COMPACT_LCD_VS_BLAKE3, GLYPH_COMPACT_LCD_DXBC_VS_BLAKE3)
-        && same(crate::uber_wgsl::GLYPH_COMPACT_LCD_FS_BLAKE3, GLYPH_COMPACT_LCD_DXBC_FS_BLAKE3)
-};
-
-/// Compile-time freshness of `glyph_lcd_atlas.{vs,fs}.dxbc` against WGSL, stage hashes, and ABI.
-pub const GLYPH_LCD_ATLAS_FRESH: bool = {
-    use crate::uber_wgsl::same;
-    glyph_compact_ready(
-        GLYPH_LCD_ATLAS[0],
-        GLYPH_LCD_ATLAS[1],
-        GLYPH_LCD_ATLAS_DXBC_WGSL_BLAKE3,
-        GLYPH_LCD_ATLAS_DXBC_VS_BLAKE3,
-        GLYPH_LCD_ATLAS_DXBC_FS_BLAKE3,
-        GLYPH_LCD_ATLAS_DXBC_ABI_FNV64,
-    ) && GLYPH_LCD_ATLAS_ABI_MATCHES
-        && same(crate::uber_wgsl::GLYPH_LCD_ATLAS_WGSL_BLAKE3, GLYPH_LCD_ATLAS_DXBC_WGSL_BLAKE3)
-        && same(crate::uber_wgsl::GLYPH_LCD_ATLAS_VS_BLAKE3, GLYPH_LCD_ATLAS_DXBC_VS_BLAKE3)
-        && same(crate::uber_wgsl::GLYPH_LCD_ATLAS_FS_BLAKE3, GLYPH_LCD_ATLAS_DXBC_FS_BLAKE3)
-};
-
-/// Compile-time freshness of `rect_opaque.{vs,fs}.dxbc` against WGSL, stage hashes, and ABI.
-pub const RECT_OPAQUE_FRESH: bool = {
-    use crate::uber_wgsl::same;
-    glyph_compact_ready(
-        RECT_OPAQUE[0],
-        RECT_OPAQUE[1],
-        RECT_OPAQUE_DXBC_WGSL_BLAKE3,
-        RECT_OPAQUE_DXBC_VS_BLAKE3,
-        RECT_OPAQUE_DXBC_FS_BLAKE3,
-        RECT_OPAQUE_DXBC_ABI_FNV64,
-    ) && RECT_OPAQUE_ABI_MATCHES
-        && same(crate::uber_wgsl::RECT_OPAQUE_WGSL_BLAKE3, RECT_OPAQUE_DXBC_WGSL_BLAKE3)
-        && same(crate::uber_wgsl::RECT_OPAQUE_VS_BLAKE3, RECT_OPAQUE_DXBC_VS_BLAKE3)
-        && same(crate::uber_wgsl::RECT_OPAQUE_FS_BLAKE3, RECT_OPAQUE_DXBC_FS_BLAKE3)
-};
-
-/// Compile-time freshness of `rect_fast.{vs,fs}.dxbc` against WGSL, stage hashes, and ABI.
-pub const RECT_FAST_FRESH: bool = {
-    use crate::uber_wgsl::same;
-    glyph_compact_ready(
-        RECT_FAST[0],
-        RECT_FAST[1],
-        RECT_FAST_DXBC_WGSL_BLAKE3,
-        RECT_FAST_DXBC_VS_BLAKE3,
-        RECT_FAST_DXBC_FS_BLAKE3,
-        RECT_FAST_DXBC_ABI_FNV64,
-    ) && RECT_FAST_ABI_MATCHES
-        && same(crate::uber_wgsl::RECT_FAST_WGSL_BLAKE3, RECT_FAST_DXBC_WGSL_BLAKE3)
-        && same(crate::uber_wgsl::RECT_FAST_VS_BLAKE3, RECT_FAST_DXBC_VS_BLAKE3)
-        && same(crate::uber_wgsl::RECT_FAST_FS_BLAKE3, RECT_FAST_DXBC_FS_BLAKE3)
-};
-
-/// Compile-time freshness of `blur_atlas.{vs,fs}.dxbc` against WGSL, stage hashes, and ABI.
-pub const BLUR_ATLAS_FRESH: bool = {
-    use crate::uber_wgsl::same;
-    glyph_compact_ready(
-        BLUR_ATLAS[0],
-        BLUR_ATLAS[1],
-        BLUR_ATLAS_DXBC_WGSL_BLAKE3,
-        BLUR_ATLAS_DXBC_VS_BLAKE3,
-        BLUR_ATLAS_DXBC_FS_BLAKE3,
-        BLUR_ATLAS_DXBC_ABI_FNV64,
-    ) && BLUR_ATLAS_ABI_MATCHES
-        && same(crate::uber_wgsl::BLUR_ATLAS_WGSL_BLAKE3, BLUR_ATLAS_DXBC_WGSL_BLAKE3)
-        && same(crate::uber_wgsl::BLUR_ATLAS_VS_BLAKE3, BLUR_ATLAS_DXBC_VS_BLAKE3)
-        && same(crate::uber_wgsl::BLUR_ATLAS_FS_BLAKE3, BLUR_ATLAS_DXBC_FS_BLAKE3)
-};
-
-/// Compile-time freshness of `blur_atlas_composite.{vs,fs}.dxbc` against WGSL, stage hashes, and ABI.
-pub const BLUR_ATLAS_COMPOSITE_FRESH: bool = {
-    use crate::uber_wgsl::same;
-    glyph_compact_ready(
-        BLUR_ATLAS_COMPOSITE[0],
-        BLUR_ATLAS_COMPOSITE[1],
-        BLUR_ATLAS_COMPOSITE_DXBC_WGSL_BLAKE3,
-        BLUR_ATLAS_COMPOSITE_DXBC_VS_BLAKE3,
-        BLUR_ATLAS_COMPOSITE_DXBC_FS_BLAKE3,
-        BLUR_ATLAS_COMPOSITE_DXBC_ABI_FNV64,
-    ) && BLUR_ATLAS_COMPOSITE_ABI_MATCHES
-        && same(crate::uber_wgsl::BLUR_ATLAS_COMPOSITE_WGSL_BLAKE3, BLUR_ATLAS_COMPOSITE_DXBC_WGSL_BLAKE3)
-        && same(crate::uber_wgsl::BLUR_ATLAS_COMPOSITE_VS_BLAKE3, BLUR_ATLAS_COMPOSITE_DXBC_VS_BLAKE3)
-        && same(crate::uber_wgsl::BLUR_ATLAS_COMPOSITE_FS_BLAKE3, BLUR_ATLAS_COMPOSITE_DXBC_FS_BLAKE3)
-};
-
 /// Pure presence predicate for paired VS+FS precompiled DXBC blobs and recorded metadata.
 pub const fn glyph_compact_ready(
     vs: &[u8],
@@ -392,156 +272,375 @@ fn load_paired_pass<T>(
     )
 }
 
-/// The 24 B compact gray-glyph pass (`shaders/glyph_compact.wgsl`): from precompiled DXBC when
-/// present, matching both stage hashes, `wgsl`, and compact-glyph's own ABI, and accepted by the driver.
-pub fn glyph_compact<T>(
-    device: &wgpu::Device,
-    wgsl: &str,
-    make_pipeline: impl FnOnce(&Shaders) -> T,
-) -> Option<(Shaders, T)> {
-    load_paired_pass(
-        device,
-        GLYPH_COMPACT,
-        ["vs_glyph_compact", "fs_glyph_compact"],
-        "compact glyph",
-        wgsl,
-        crate::draw::compact_glyph::glyph_compact_abi_hash(),
-        GLYPH_COMPACT_DXBC_WGSL_BLAKE3,
-        GLYPH_COMPACT_DXBC_VS_BLAKE3,
-        GLYPH_COMPACT_DXBC_FS_BLAKE3,
-        GLYPH_COMPACT_DXBC_ABI_FNV64,
-        make_pipeline,
-    )
+macro_rules! paired_dxbc_pass {
+    (
+        $(#[$doc:meta])*
+        $fn_name:ident,
+        blobs = $blobs:ident,
+        abi_const = $abi_const:ident,
+        fresh_const = $fresh_const:ident,
+        abi_fn = $abi_fn:expr,
+        entries = [$vs_entry:literal, $fs_entry:literal],
+        what = $what:literal,
+        build_wgsl = $build_wgsl:path,
+        build_vs = $build_vs:path,
+        build_fs = $build_fs:path,
+        rec_wgsl = $rec_wgsl:ident,
+        rec_vs = $rec_vs:ident,
+        rec_fs = $rec_fs:ident,
+        rec_abi = $rec_abi:ident $(,)?
+    ) => {
+        pub const $abi_const: bool = ($abi_fn) == $rec_abi;
+        pub const $fresh_const: bool = {
+            use crate::uber_wgsl::same;
+            glyph_compact_ready($blobs[0], $blobs[1], $rec_wgsl, $rec_vs, $rec_fs, $rec_abi)
+                && $abi_const
+                && same($build_wgsl, $rec_wgsl)
+                && same($build_vs, $rec_vs)
+                && same($build_fs, $rec_fs)
+        };
+        $(#[$doc])*
+        pub fn $fn_name<T>(
+            device: &wgpu::Device,
+            wgsl: &str,
+            make_pipeline: impl FnOnce(&Shaders) -> T,
+        ) -> Option<(Shaders, T)> {
+            load_paired_pass(
+                device,
+                $blobs,
+                [$vs_entry, $fs_entry],
+                $what,
+                wgsl,
+                $abi_fn,
+                $rec_wgsl,
+                $rec_vs,
+                $rec_fs,
+                $rec_abi,
+                make_pipeline,
+            )
+        }
+    };
 }
 
-/// The 24 B compact dual-source LCD-glyph pass (`shaders/glyph_compact_lcd.wgsl`): from
-/// precompiled DXBC when present, matching both stage hashes, `wgsl`, and compact-glyph's ABI.
-pub fn glyph_compact_lcd<T>(
-    device: &wgpu::Device,
-    wgsl: &str,
-    make_pipeline: impl FnOnce(&Shaders) -> T,
-) -> Option<(Shaders, T)> {
-    load_paired_pass(
-        device,
-        GLYPH_COMPACT_LCD,
-        ["vs_glyph_compact_lcd", "fs_glyph_compact_lcd"],
-        "compact LCD glyph",
-        wgsl,
-        crate::draw::compact_glyph::glyph_compact_abi_hash(),
-        GLYPH_COMPACT_LCD_DXBC_WGSL_BLAKE3,
-        GLYPH_COMPACT_LCD_DXBC_VS_BLAKE3,
-        GLYPH_COMPACT_LCD_DXBC_FS_BLAKE3,
-        GLYPH_COMPACT_LCD_DXBC_ABI_FNV64,
-        make_pipeline,
-    )
+paired_dxbc_pass!(
+    /// The 24 B compact gray-glyph pass (`shaders/glyph_compact.wgsl`).
+    glyph_compact,
+    blobs = GLYPH_COMPACT,
+    abi_const = GLYPH_COMPACT_ABI_MATCHES,
+    fresh_const = GLYPH_COMPACT_FRESH,
+    abi_fn = crate::draw::compact_glyph::glyph_compact_abi_hash(),
+    entries = ["vs_glyph_compact", "fs_glyph_compact"],
+    what = "compact glyph",
+    build_wgsl = crate::uber_wgsl::GLYPH_COMPACT_WGSL_BLAKE3,
+    build_vs = crate::uber_wgsl::GLYPH_COMPACT_VS_BLAKE3,
+    build_fs = crate::uber_wgsl::GLYPH_COMPACT_FS_BLAKE3,
+    rec_wgsl = GLYPH_COMPACT_DXBC_WGSL_BLAKE3,
+    rec_vs = GLYPH_COMPACT_DXBC_VS_BLAKE3,
+    rec_fs = GLYPH_COMPACT_DXBC_FS_BLAKE3,
+    rec_abi = GLYPH_COMPACT_DXBC_ABI_FNV64,
+);
+
+paired_dxbc_pass!(
+    /// Standalone SIMD32 unfaded 24 B compact gray-glyph pass (`shaders/glyph_compact_unfaded.wgsl`).
+    glyph_compact_unfaded,
+    blobs = GLYPH_COMPACT_UNFADED,
+    abi_const = GLYPH_COMPACT_UNFADED_ABI_MATCHES,
+    fresh_const = GLYPH_COMPACT_UNFADED_FRESH,
+    abi_fn = crate::draw::compact_glyph::glyph_compact_abi_hash(),
+    entries = ["vs_glyph_compact_unfaded", "fs_glyph_compact_unfaded"],
+    what = "compact glyph unfaded",
+    build_wgsl = crate::uber_wgsl::GLYPH_COMPACT_UNFADED_WGSL_BLAKE3,
+    build_vs = crate::uber_wgsl::GLYPH_COMPACT_UNFADED_VS_BLAKE3,
+    build_fs = crate::uber_wgsl::GLYPH_COMPACT_UNFADED_FS_BLAKE3,
+    rec_wgsl = GLYPH_COMPACT_UNFADED_DXBC_WGSL_BLAKE3,
+    rec_vs = GLYPH_COMPACT_UNFADED_DXBC_VS_BLAKE3,
+    rec_fs = GLYPH_COMPACT_UNFADED_DXBC_FS_BLAKE3,
+    rec_abi = GLYPH_COMPACT_UNFADED_DXBC_ABI_FNV64,
+);
+
+paired_dxbc_pass!(
+    /// The 24 B compact dual-source LCD-glyph pass (`shaders/glyph_compact_lcd.wgsl`).
+    glyph_compact_lcd,
+    blobs = GLYPH_COMPACT_LCD,
+    abi_const = GLYPH_COMPACT_LCD_ABI_MATCHES,
+    fresh_const = GLYPH_COMPACT_LCD_FRESH,
+    abi_fn = crate::draw::compact_glyph::glyph_compact_abi_hash(),
+    entries = ["vs_glyph_compact_lcd", "fs_glyph_compact_lcd"],
+    what = "compact LCD glyph",
+    build_wgsl = crate::uber_wgsl::GLYPH_COMPACT_LCD_WGSL_BLAKE3,
+    build_vs = crate::uber_wgsl::GLYPH_COMPACT_LCD_VS_BLAKE3,
+    build_fs = crate::uber_wgsl::GLYPH_COMPACT_LCD_FS_BLAKE3,
+    rec_wgsl = GLYPH_COMPACT_LCD_DXBC_WGSL_BLAKE3,
+    rec_vs = GLYPH_COMPACT_LCD_DXBC_VS_BLAKE3,
+    rec_fs = GLYPH_COMPACT_LCD_DXBC_FS_BLAKE3,
+    rec_abi = GLYPH_COMPACT_LCD_DXBC_ABI_FNV64,
+);
+
+paired_dxbc_pass!(
+    /// Standalone SIMD32 unfaded 24 B compact dual-source LCD pass (`shaders/glyph_compact_lcd_unfaded.wgsl`).
+    glyph_compact_lcd_unfaded,
+    blobs = GLYPH_COMPACT_LCD_UNFADED,
+    abi_const = GLYPH_COMPACT_LCD_UNFADED_ABI_MATCHES,
+    fresh_const = GLYPH_COMPACT_LCD_UNFADED_FRESH,
+    abi_fn = crate::draw::compact_glyph::glyph_compact_abi_hash(),
+    entries = ["vs_glyph_compact_lcd_unfaded", "fs_glyph_compact_lcd_unfaded"],
+    what = "compact LCD glyph unfaded",
+    build_wgsl = crate::uber_wgsl::GLYPH_COMPACT_LCD_UNFADED_WGSL_BLAKE3,
+    build_vs = crate::uber_wgsl::GLYPH_COMPACT_LCD_UNFADED_VS_BLAKE3,
+    build_fs = crate::uber_wgsl::GLYPH_COMPACT_LCD_UNFADED_FS_BLAKE3,
+    rec_wgsl = GLYPH_COMPACT_LCD_UNFADED_DXBC_WGSL_BLAKE3,
+    rec_vs = GLYPH_COMPACT_LCD_UNFADED_DXBC_VS_BLAKE3,
+    rec_fs = GLYPH_COMPACT_LCD_UNFADED_DXBC_FS_BLAKE3,
+    rec_abi = GLYPH_COMPACT_LCD_UNFADED_DXBC_ABI_FNV64,
+);
+
+paired_dxbc_pass!(
+    /// Single-source grayscale fallback for packed 3-texel LCD runs (`fs_glyph_compact_lcd_gray`),
+    /// sharing `glyph_compact.vs.dxbc`.
+    glyph_compact_lcd_gray,
+    blobs = GLYPH_COMPACT_LCD_GRAY,
+    abi_const = GLYPH_COMPACT_LCD_GRAY_ABI_MATCHES,
+    fresh_const = GLYPH_COMPACT_LCD_GRAY_FRESH,
+    abi_fn = crate::draw::compact_glyph::glyph_compact_abi_hash(),
+    entries = ["vs_glyph_compact", "fs_glyph_compact_lcd_gray"],
+    what = "compact LCD glyph gray fallback",
+    build_wgsl = crate::uber_wgsl::GLYPH_COMPACT_WGSL_BLAKE3,
+    build_vs = crate::uber_wgsl::GLYPH_COMPACT_VS_BLAKE3,
+    build_fs = crate::uber_wgsl::GLYPH_COMPACT_LCD_GRAY_FS_BLAKE3,
+    rec_wgsl = GLYPH_COMPACT_LCD_GRAY_DXBC_WGSL_BLAKE3,
+    rec_vs = GLYPH_COMPACT_LCD_GRAY_DXBC_VS_BLAKE3,
+    rec_fs = GLYPH_COMPACT_LCD_GRAY_DXBC_FS_BLAKE3,
+    rec_abi = GLYPH_COMPACT_LCD_GRAY_DXBC_ABI_FNV64,
+);
+
+paired_dxbc_pass!(
+    /// The outline-free wide dual-source LCD atlas glyph pass (`shaders/glyph_lcd_atlas.wgsl`).
+    glyph_lcd_atlas,
+    blobs = GLYPH_LCD_ATLAS,
+    abi_const = GLYPH_LCD_ATLAS_ABI_MATCHES,
+    fresh_const = GLYPH_LCD_ATLAS_FRESH,
+    abi_fn = crate::variant::windfoil_abi_hash(),
+    entries = ["vs_glyph_lcd_atlas", "fs_glyph_lcd_atlas"],
+    what = "LCD atlas glyph",
+    build_wgsl = crate::uber_wgsl::GLYPH_LCD_ATLAS_WGSL_BLAKE3,
+    build_vs = crate::uber_wgsl::GLYPH_LCD_ATLAS_VS_BLAKE3,
+    build_fs = crate::uber_wgsl::GLYPH_LCD_ATLAS_FS_BLAKE3,
+    rec_wgsl = GLYPH_LCD_ATLAS_DXBC_WGSL_BLAKE3,
+    rec_vs = GLYPH_LCD_ATLAS_DXBC_VS_BLAKE3,
+    rec_fs = GLYPH_LCD_ATLAS_DXBC_FS_BLAKE3,
+    rec_abi = GLYPH_LCD_ATLAS_DXBC_ABI_FNV64,
+);
+
+paired_dxbc_pass!(
+    /// The write-only flat opaque `Kind::Rect` pass (`shaders/rect_opaque.wgsl`).
+    rect_opaque,
+    blobs = RECT_OPAQUE,
+    abi_const = RECT_OPAQUE_ABI_MATCHES,
+    fresh_const = RECT_OPAQUE_FRESH,
+    abi_fn = crate::variant::windfoil_abi_hash(),
+    entries = ["vs", "fs"],
+    what = "rect opaque",
+    build_wgsl = crate::uber_wgsl::RECT_OPAQUE_WGSL_BLAKE3,
+    build_vs = crate::uber_wgsl::RECT_OPAQUE_VS_BLAKE3,
+    build_fs = crate::uber_wgsl::RECT_OPAQUE_FS_BLAKE3,
+    rec_wgsl = RECT_OPAQUE_DXBC_WGSL_BLAKE3,
+    rec_vs = RECT_OPAQUE_DXBC_VS_BLAKE3,
+    rec_fs = RECT_OPAQUE_DXBC_FS_BLAKE3,
+    rec_abi = RECT_OPAQUE_DXBC_ABI_FNV64,
+);
+
+paired_dxbc_pass!(
+    /// The fast solid/circular-rounded `Kind::Rect` pass (`shaders/rect_fast.wgsl`).
+    rect_fast,
+    blobs = RECT_FAST,
+    abi_const = RECT_FAST_ABI_MATCHES,
+    fresh_const = RECT_FAST_FRESH,
+    abi_fn = crate::variant::windfoil_abi_hash(),
+    entries = ["vs", "fs"],
+    what = "rect fast",
+    build_wgsl = crate::uber_wgsl::RECT_FAST_WGSL_BLAKE3,
+    build_vs = crate::uber_wgsl::RECT_FAST_VS_BLAKE3,
+    build_fs = crate::uber_wgsl::RECT_FAST_FS_BLAKE3,
+    rec_wgsl = RECT_FAST_DXBC_WGSL_BLAKE3,
+    rec_vs = RECT_FAST_DXBC_VS_BLAKE3,
+    rec_fs = RECT_FAST_DXBC_FS_BLAKE3,
+    rec_abi = RECT_FAST_DXBC_ABI_FNV64,
+);
+
+paired_dxbc_pass!(
+    /// The fast clamped premultiplied `Kind::Image` pass (`shaders/image_fast.wgsl`).
+    image_fast,
+    blobs = IMAGE_FAST,
+    abi_const = IMAGE_FAST_ABI_MATCHES,
+    fresh_const = IMAGE_FAST_FRESH,
+    abi_fn = crate::variant::windfoil_abi_hash(),
+    entries = ["vs", "fs"],
+    what = "image fast",
+    build_wgsl = crate::uber_wgsl::IMAGE_FAST_WGSL_BLAKE3,
+    build_vs = crate::uber_wgsl::IMAGE_FAST_VS_BLAKE3,
+    build_fs = crate::uber_wgsl::IMAGE_FAST_FS_BLAKE3,
+    rec_wgsl = IMAGE_FAST_DXBC_WGSL_BLAKE3,
+    rec_vs = IMAGE_FAST_DXBC_VS_BLAKE3,
+    rec_fs = IMAGE_FAST_DXBC_FS_BLAKE3,
+    rec_abi = IMAGE_FAST_DXBC_ABI_FNV64,
+);
+
+paired_dxbc_pass!(
+    /// The batched blur-atlas pass (`shaders/blur_atlas.wgsl`).
+    blur_atlas,
+    blobs = BLUR_ATLAS,
+    abi_const = BLUR_ATLAS_ABI_MATCHES,
+    fresh_const = BLUR_ATLAS_FRESH,
+    abi_fn = crate::layers::blur_atlas::blur_atlas_abi_hash(),
+    entries = ["vs_blur_atlas", "fs_blur_atlas"],
+    what = "blur atlas",
+    build_wgsl = crate::uber_wgsl::BLUR_ATLAS_WGSL_BLAKE3,
+    build_vs = crate::uber_wgsl::BLUR_ATLAS_VS_BLAKE3,
+    build_fs = crate::uber_wgsl::BLUR_ATLAS_FS_BLAKE3,
+    rec_wgsl = BLUR_ATLAS_DXBC_WGSL_BLAKE3,
+    rec_vs = BLUR_ATLAS_DXBC_VS_BLAKE3,
+    rec_fs = BLUR_ATLAS_DXBC_FS_BLAKE3,
+    rec_abi = BLUR_ATLAS_DXBC_ABI_FNV64,
+);
+
+paired_dxbc_pass!(
+    /// The batched blur-atlas composite pass (`clip.wgsl` + `shaders/blur_atlas_composite.wgsl`).
+    blur_atlas_composite,
+    blobs = BLUR_ATLAS_COMPOSITE,
+    abi_const = BLUR_ATLAS_COMPOSITE_ABI_MATCHES,
+    fresh_const = BLUR_ATLAS_COMPOSITE_FRESH,
+    abi_fn = crate::variant::windfoil_abi_hash(),
+    entries = ["vs_blur_atlas_composite", "fs_blur_atlas_composite"],
+    what = "blur atlas composite",
+    build_wgsl = crate::uber_wgsl::BLUR_ATLAS_COMPOSITE_WGSL_BLAKE3,
+    build_vs = crate::uber_wgsl::BLUR_ATLAS_COMPOSITE_VS_BLAKE3,
+    build_fs = crate::uber_wgsl::BLUR_ATLAS_COMPOSITE_FS_BLAKE3,
+    rec_wgsl = BLUR_ATLAS_COMPOSITE_DXBC_WGSL_BLAKE3,
+    rec_vs = BLUR_ATLAS_COMPOSITE_DXBC_VS_BLAKE3,
+    rec_fs = BLUR_ATLAS_COMPOSITE_DXBC_FS_BLAKE3,
+    rec_abi = BLUR_ATLAS_COMPOSITE_DXBC_ABI_FNV64,
+);
+
+macro_rules! paired_inline_dxbc_pass {
+    (
+        $(#[$doc:meta])*
+        $fn_name:ident,
+        blobs = $blobs:ident,
+        abi_const = $abi_const:ident,
+        fresh_const = $fresh_const:ident,
+        abi_fn = $abi_fn:expr,
+        what = $what:literal,
+        build_vs = $build_vs:path,
+        build_fs = $build_fs:path,
+        rec_wgsl = $rec_wgsl:ident,
+        rec_vs = $rec_vs:ident,
+        rec_fs = $rec_fs:ident,
+        rec_abi = $rec_abi:ident $(,)?
+    ) => {
+        pub const $abi_const: bool = ($abi_fn) == $rec_abi;
+        pub const $fresh_const: bool = {
+            use crate::uber_wgsl::same;
+            glyph_compact_ready($blobs[0], $blobs[1], $rec_wgsl, $rec_vs, $rec_fs, $rec_abi)
+                && $abi_const
+                && same($build_vs, $rec_vs)
+                && same($build_fs, $rec_fs)
+        };
+        $(#[$doc])*
+        pub fn $fn_name(device: &wgpu::Device, wgsl: &str) -> Option<Shaders> {
+            load_paired_pass(
+                device,
+                $blobs,
+                ["vs", "fs"],
+                $what,
+                wgsl,
+                $abi_fn,
+                $rec_wgsl,
+                $rec_vs,
+                $rec_fs,
+                $rec_abi,
+                |_| (),
+            )
+            .map(|(shaders, ())| shaders)
+        }
+    };
 }
 
-/// The outline-free wide dual-source LCD atlas glyph pass (`shaders/glyph_lcd_atlas.wgsl`): from
-/// precompiled DXBC when present, matching both stage hashes, `wgsl`, and Windfoil's uber ABI.
-pub fn glyph_lcd_atlas<T>(
-    device: &wgpu::Device,
-    wgsl: &str,
-    make_pipeline: impl FnOnce(&Shaders) -> T,
-) -> Option<(Shaders, T)> {
-    load_paired_pass(
-        device,
-        GLYPH_LCD_ATLAS,
-        ["vs_glyph_lcd_atlas", "fs_glyph_lcd_atlas"],
-        "LCD atlas glyph",
-        wgsl,
-        crate::variant::windfoil_abi_hash(),
-        GLYPH_LCD_ATLAS_DXBC_WGSL_BLAKE3,
-        GLYPH_LCD_ATLAS_DXBC_VS_BLAKE3,
-        GLYPH_LCD_ATLAS_DXBC_FS_BLAKE3,
-        GLYPH_LCD_ATLAS_DXBC_ABI_FNV64,
-        make_pipeline,
-    )
-}
+paired_inline_dxbc_pass!(
+    /// The 5x4 color-matrix filtered backdrop composite pass (`backdrop_blur::filter`).
+    backdrop_filter_composite,
+    blobs = BACKDROP_FILTER_COMPOSITE,
+    abi_const = BACKDROP_FILTER_COMPOSITE_ABI_MATCHES,
+    fresh_const = BACKDROP_FILTER_COMPOSITE_FRESH,
+    abi_fn = crate::backdrop_blur::filter::backdrop_filter_composite_abi_hash(),
+    what = "backdrop blur filter composite",
+    build_vs = crate::uber_wgsl::BACKDROP_FILTER_COMPOSITE_VS_BLAKE3,
+    build_fs = crate::uber_wgsl::BACKDROP_FILTER_COMPOSITE_FS_BLAKE3,
+    rec_wgsl = BACKDROP_FILTER_COMPOSITE_DXBC_WGSL_BLAKE3,
+    rec_vs = BACKDROP_FILTER_COMPOSITE_DXBC_VS_BLAKE3,
+    rec_fs = BACKDROP_FILTER_COMPOSITE_DXBC_FS_BLAKE3,
+    rec_abi = BACKDROP_FILTER_COMPOSITE_DXBC_ABI_FNV64,
+);
 
-/// The write-only flat opaque `Kind::Rect` pass (`shaders/rect_opaque.wgsl`): from precompiled
-/// DXBC when present, matching both stage hashes, `wgsl`, and Windfoil's ABI, and accepted by the driver.
-pub fn rect_opaque<T>(
-    device: &wgpu::Device,
-    wgsl: &str,
-    make_pipeline: impl FnOnce(&Shaders) -> T,
-) -> Option<(Shaders, T)> {
-    load_paired_pass(
-        device,
-        RECT_OPAQUE,
-        ["vs", "fs"],
-        "rect opaque",
-        wgsl,
-        crate::variant::windfoil_abi_hash(),
-        RECT_OPAQUE_DXBC_WGSL_BLAKE3,
-        RECT_OPAQUE_DXBC_VS_BLAKE3,
-        RECT_OPAQUE_DXBC_FS_BLAKE3,
-        RECT_OPAQUE_DXBC_ABI_FNV64,
-        make_pipeline,
-    )
-}
+paired_inline_dxbc_pass!(
+    /// The 2x3 affine and 3x3 perspective layer composite pass (`layers::affine`).
+    affine,
+    blobs = AFFINE,
+    abi_const = AFFINE_ABI_MATCHES,
+    fresh_const = AFFINE_FRESH,
+    abi_fn = crate::variant::windfoil_abi_hash(),
+    what = "affine layer composite",
+    build_vs = crate::uber_wgsl::AFFINE_VS_BLAKE3,
+    build_fs = crate::uber_wgsl::AFFINE_FS_BLAKE3,
+    rec_wgsl = AFFINE_DXBC_WGSL_BLAKE3,
+    rec_vs = AFFINE_DXBC_VS_BLAKE3,
+    rec_fs = AFFINE_DXBC_FS_BLAKE3,
+    rec_abi = AFFINE_DXBC_ABI_FNV64,
+);
 
-/// The fast solid/circular-rounded `Kind::Rect` pass (`shaders/rect_fast.wgsl`): from precompiled
-/// DXBC when present, matching both stage hashes, `wgsl`, and Windfoil's ABI, and accepted by the driver.
-pub fn rect_fast<T>(
-    device: &wgpu::Device,
-    wgsl: &str,
-    make_pipeline: impl FnOnce(&Shaders) -> T,
-) -> Option<(Shaders, T)> {
-    load_paired_pass(
-        device,
-        RECT_FAST,
-        ["vs", "fs"],
-        "rect fast",
-        wgsl,
-        crate::variant::windfoil_abi_hash(),
-        RECT_FAST_DXBC_WGSL_BLAKE3,
-        RECT_FAST_DXBC_VS_BLAKE3,
-        RECT_FAST_DXBC_FS_BLAKE3,
-        RECT_FAST_DXBC_ABI_FNV64,
-        make_pipeline,
-    )
-}
+paired_inline_dxbc_pass!(
+    /// The linear-gradient alpha-masked layer composite pass (`layers::mask`).
+    layer_mask,
+    blobs = LAYER_MASK,
+    abi_const = LAYER_MASK_ABI_MATCHES,
+    fresh_const = LAYER_MASK_FRESH,
+    abi_fn = crate::layers::mask::layer_mask_abi_hash(),
+    what = "linear mask layer composite",
+    build_vs = crate::uber_wgsl::LAYER_MASK_VS_BLAKE3,
+    build_fs = crate::uber_wgsl::LAYER_MASK_FS_BLAKE3,
+    rec_wgsl = LAYER_MASK_DXBC_WGSL_BLAKE3,
+    rec_vs = LAYER_MASK_DXBC_VS_BLAKE3,
+    rec_fs = LAYER_MASK_DXBC_FS_BLAKE3,
+    rec_abi = LAYER_MASK_DXBC_ABI_FNV64,
+);
 
-/// The batched blur-atlas pass (`shaders/blur_atlas.wgsl`): from precompiled DXBC when present,
-/// matching both stage hashes, `wgsl`, and the blur-atlas ABI.
-pub fn blur_atlas<T>(
-    device: &wgpu::Device,
-    wgsl: &str,
-    make_pipeline: impl FnOnce(&Shaders) -> T,
-) -> Option<(Shaders, T)> {
-    load_paired_pass(
-        device,
-        BLUR_ATLAS,
-        ["vs_blur_atlas", "fs_blur_atlas"],
-        "blur atlas",
-        wgsl,
-        crate::layers::blur_atlas::blur_atlas_abi_hash(),
-        BLUR_ATLAS_DXBC_WGSL_BLAKE3,
-        BLUR_ATLAS_DXBC_VS_BLAKE3,
-        BLUR_ATLAS_DXBC_FS_BLAKE3,
-        BLUR_ATLAS_DXBC_ABI_FNV64,
-        make_pipeline,
-    )
-}
+paired_inline_dxbc_pass!(
+    /// The `ScrollFade::blur` Pass 1 fade-axis Gaussian strip pass (`layers::scroll_fade_blur`).
+    scroll_fade_blur_pass1,
+    blobs = SCROLL_FADE_BLUR_PASS1,
+    abi_const = SCROLL_FADE_BLUR_PASS1_ABI_MATCHES,
+    fresh_const = SCROLL_FADE_BLUR_PASS1_FRESH,
+    abi_fn = crate::layers::scroll_fade_blur::scroll_fade_blur_pass1_abi_hash(),
+    what = "scroll fade blur pass1",
+    build_vs = crate::uber_wgsl::SCROLL_FADE_BLUR_PASS1_VS_BLAKE3,
+    build_fs = crate::uber_wgsl::SCROLL_FADE_BLUR_PASS1_FS_BLAKE3,
+    rec_wgsl = SCROLL_FADE_BLUR_PASS1_DXBC_WGSL_BLAKE3,
+    rec_vs = SCROLL_FADE_BLUR_PASS1_DXBC_VS_BLAKE3,
+    rec_fs = SCROLL_FADE_BLUR_PASS1_DXBC_FS_BLAKE3,
+    rec_abi = SCROLL_FADE_BLUR_PASS1_DXBC_ABI_FNV64,
+);
 
-/// The batched blur-atlas composite pass (`clip.wgsl` + `shaders/blur_atlas_composite.wgsl`):
-/// from precompiled DXBC when present, matching both stage hashes, `wgsl`, and Windfoil's ABI.
-pub fn blur_atlas_composite<T>(
-    device: &wgpu::Device,
-    wgsl: &str,
-    make_pipeline: impl FnOnce(&Shaders) -> T,
-) -> Option<(Shaders, T)> {
-    load_paired_pass(
-        device,
-        BLUR_ATLAS_COMPOSITE,
-        ["vs_blur_atlas_composite", "fs_blur_atlas_composite"],
-        "blur atlas composite",
-        wgsl,
-        crate::variant::windfoil_abi_hash(),
-        BLUR_ATLAS_COMPOSITE_DXBC_WGSL_BLAKE3,
-        BLUR_ATLAS_COMPOSITE_DXBC_VS_BLAKE3,
-        BLUR_ATLAS_COMPOSITE_DXBC_FS_BLAKE3,
-        BLUR_ATLAS_COMPOSITE_DXBC_ABI_FNV64,
-        make_pipeline,
-    )
-}
+paired_inline_dxbc_pass!(
+    /// The `ScrollFade::blur` Pass 2 cross-axis blur + fade composite pass (`layers::scroll_fade_blur`).
+    scroll_fade_blur_composite,
+    blobs = SCROLL_FADE_BLUR_COMPOSITE,
+    abi_const = SCROLL_FADE_BLUR_COMPOSITE_ABI_MATCHES,
+    fresh_const = SCROLL_FADE_BLUR_COMPOSITE_FRESH,
+    abi_fn = crate::layers::scroll_fade_blur::scroll_fade_blur_composite_abi_hash(),
+    what = "scroll fade blur composite",
+    build_vs = crate::uber_wgsl::SCROLL_FADE_BLUR_COMPOSITE_VS_BLAKE3,
+    build_fs = crate::uber_wgsl::SCROLL_FADE_BLUR_COMPOSITE_FS_BLAKE3,
+    rec_wgsl = SCROLL_FADE_BLUR_COMPOSITE_DXBC_WGSL_BLAKE3,
+    rec_vs = SCROLL_FADE_BLUR_COMPOSITE_DXBC_VS_BLAKE3,
+    rec_fs = SCROLL_FADE_BLUR_COMPOSITE_DXBC_FS_BLAKE3,
+    rec_abi = SCROLL_FADE_BLUR_COMPOSITE_DXBC_ABI_FNV64,
+);

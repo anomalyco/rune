@@ -166,6 +166,60 @@ pub(crate) enum CpuBackingPrep {
     ReallocStripAndForget,
 }
 
+/// Resolves how a web canvas or island starts from its configured [`crate::CpuFirst`],
+/// optional `globalThis.RUNE_CPU_FIRST` override, layout flags, [`crate::GpuLossPolicy`], and
+/// whether an explicit `App::with_gpu` device was supplied.
+///
+/// `GpuLossPolicy::Terminal` and an explicit caller GPU always start on the GPU
+/// (`WebStart::GpuFirst`). Otherwise follows
+/// `configured.resolve(env_override).web_start(document, embedded)`.
+pub(crate) fn resolve_web_start(
+    configured: crate::CpuFirst,
+    env_override: Option<&str>,
+    document: bool,
+    embedded: bool,
+    gpu_loss_policy: crate::GpuLossPolicy,
+    has_explicit_gpu: bool,
+) -> WebStart {
+    if gpu_loss_policy == crate::GpuLossPolicy::Terminal || has_explicit_gpu {
+        WebStart::GpuFirst
+    } else {
+        configured.resolve(env_override).web_start(document, embedded)
+    }
+}
+
+/// Resolves the configured [`crate::CpuFirst`] for a shared-state `WebIsland`, preferring an
+/// explicit per-island override over the owning app's inherited default.
+pub(crate) const fn resolve_island_cpu_first(
+    island_override: Option<crate::CpuFirst>,
+    parent_default: crate::CpuFirst,
+) -> crate::CpuFirst {
+    match island_override {
+        Some(mode) => mode,
+        None => parent_default,
+    }
+}
+
+/// Whether a web CPU canvas paints directly onto the host's own `<canvas>` (`CpuCanvas::on`)
+/// instead of inserting a sibling underlay `<canvas>` (`CpuCanvas::under`).
+///
+/// Inline embedded canvases and islands sit in normal document flow (`display: block`), where an
+/// underlay sibling would occupy its own flow box above the island. Under `WebStart::CpuOnly`,
+/// they never request WebGPU or WebGL2 and instead take the 2D context directly on their own
+/// `<canvas>`.
+pub(crate) const fn cpu_canvas_in_place(start: WebStart, embedded: bool) -> bool {
+    embedded && matches!(start, WebStart::CpuOnly)
+}
+
+/// Whether the host `<canvas>` must start at `opacity: 0` so a sibling underlay `CpuCanvas`
+/// shows through until GPU hand-over completes.
+///
+/// False for `WebStart::GpuFirst` and for in-place inline `WebStart::CpuOnly` canvases (where
+/// the host canvas itself is the visible 2D surface).
+pub(crate) const fn hide_host_canvas_for_underlay(start: WebStart, embedded: bool) -> bool {
+    !matches!(start, WebStart::GpuFirst) && !cpu_canvas_in_place(start, embedded)
+}
+
 /// Selects the backing-store preparation action for `CpuCanvas::paint`.
 pub(crate) const fn plan_cpu_backing_prep(
     current_size: (u32, u32),
@@ -179,6 +233,85 @@ pub(crate) const fn plan_cpu_backing_prep(
     } else {
         CpuBackingPrep::Keep
     }
+}
+
+/// Like [`plan_cpu_backing_prep`], also checking the DOM `<canvas>`'s current backing
+/// dimensions (`dom_size`).
+///
+/// For an in-place inline CPU canvas (`CpuCanvas::on`), winit or the host DOM may mutate
+/// `canvas.width`/`canvas.height` on resize (which clears the 2D backing store and resets 2D
+/// context defaults per the HTML Canvas spec). Whenever `dom_size != target_size`, forces
+/// [`CpuBackingPrep::ResizeAndReset`] so context state and 100% of tiles are restored cleanly.
+pub(crate) const fn plan_cpu_backing_prep_with_dom(
+    current_size: (u32, u32),
+    dom_size: (u32, u32),
+    target_size: (u32, u32),
+    has_strip: bool,
+) -> CpuBackingPrep {
+    if dom_size.0 != target_size.0 || dom_size.1 != target_size.1 {
+        CpuBackingPrep::ResizeAndReset
+    } else {
+        plan_cpu_backing_prep(current_size, target_size, has_strip)
+    }
+}
+
+/// Result of releasing `CpuCanvas` caches and (when `all == true`) its 2D backing store.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CpuGiveBackOutcome {
+    /// True when an active cached layer entry was evicted from `resident_caches`, requiring
+    /// `RuntimeCore::invalidate()`.
+    pub(crate) evicted_caches: bool,
+    /// True when `all == true` cleared the 2D backing store to `0x0`, so revealing the canvas
+    /// must trigger a full repaint even when no cached layer was evicted.
+    pub(crate) cleared_backing: bool,
+}
+
+/// Computes the [`CpuGiveBackOutcome`] for a `CpuCanvas::give_back` call.
+pub(crate) const fn plan_cpu_give_back(all: bool, evicted_caches: bool) -> CpuGiveBackOutcome {
+    CpuGiveBackOutcome {
+        evicted_caches,
+        cleared_backing: all,
+    }
+}
+
+/// Whether revealing a `CpuCanvas` after `WindowEvent::Occluded(false)` needs a catch-up redraw
+/// in addition to `step_web_occluded`'s `reveal_redraw`.
+///
+/// `CpuCanvas::give_back(true)` releases its BGRA buffer, JS `ImageData` strip, and zeroes the
+/// DOM `<canvas>` (`size == (0, 0)`), so revealing a cleared CPU canvas must always trigger a
+/// full repaint even if `Rest` was already `Unseen` or no cached layers were evicted.
+pub(crate) const fn cpu_reveal_needs_redraw(
+    base_reveal_redraw: bool,
+    cpu_backing_size: (u32, u32),
+    hidden: bool,
+    suspended: bool,
+) -> bool {
+    base_reveal_redraw || (!hidden && !suspended && (cpu_backing_size.0 == 0 || cpu_backing_size.1 == 0))
+}
+
+/// Validates an in-place 2D canvas context acquired for an inline `CpuFirst::Only` canvas against
+/// the requested `transparent` (`alpha`) mode, returning an actionable diagnostic when the
+/// `<canvas>` is already permanently locked to an incompatible context type or alpha mode.
+pub(crate) fn check_in_place_2d_context(
+    has_2d_context: bool,
+    actual_alpha: Option<bool>,
+    requested_transparent: bool,
+) -> Result<(), &'static str> {
+    if !has_2d_context {
+        return Err(
+            "This canvas could not acquire a 2D context for CpuFirst::Only (it may already be locked to WebGPU or WebGL2); remount on a fresh <canvas> element.",
+        );
+    }
+    if let Some(actual) = actual_alpha
+        && actual != requested_transparent
+    {
+        return Err(if requested_transparent {
+            "This canvas is already locked to an opaque 2D context (alpha: false) and cannot remount transparently; use a fresh <canvas> element."
+        } else {
+            "This canvas is already locked to a transparent 2D context (alpha: true) and cannot remount opaquely; use a fresh <canvas> element."
+        });
+    }
+    Ok(())
 }
 
 /// Clamped dirty rectangle (or horizontal strip of one) and its tight row-aligned byte slice inside
@@ -373,3 +506,6 @@ pub(crate) const fn can_take_pending_gpu(
 #[cfg(test)]
 #[path = "cpu_canvas_tests.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "cpu_canvas_inline_tests.rs"]
+mod inline_tests;

@@ -61,11 +61,12 @@ pub fn max_side() -> u32 {
 /// Rows a shelf page starts with (`ImagePage::new`).
 #[doc(hidden)]
 pub const IMAGE_PAGE_START_ROWS: u32 = 64;
-/// Unshown frames a live (`strong_count > 0`) slot on shelf page 0 stays resident before
-/// [`ImageAtlas::end_frame`] evicts it (scales with frame rate: ~3.6 s at 165 Hz, ~10 s at
-/// 60 Hz), stopping offscreen/closed-tab icons from fragmenting page 0 indefinitely while keeping
-/// brief flickers warm.
-pub(crate) const PAGE0_UNSHOWN_GRACE_FRAMES: u64 = 600;
+/// Unshown frames a live (`strong_count > 0`) slot on pages `0..IMAGE_ATLAS_MAX_PAGES` stays
+/// resident before [`ImageAtlas::end_frame`] evicts it (scales with frame rate: ~3.6 s at 165 Hz,
+/// ~10 s at 60 Hz), keeping brief tab switches and flickers warm across pages without letting
+/// offscreen assets fragment pages indefinitely (still bounded by page/byte/slot caps and released
+/// immediately on [`ImageAtlas::rest`]).
+pub(crate) const UNSHOWN_GRACE_FRAMES: u64 = 600;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Placed {

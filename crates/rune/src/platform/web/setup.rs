@@ -11,7 +11,8 @@ use crate::{Env, time::Instant};
 
 use super::{
     Browser, Running, Start, Wake, app, cpu_canvas, frame, full_faces, gpu::{self, Draw},
-    input, islands, lifecycle, location, network, page_fonts, panic_hook, web_math, windows,
+    health, input, islands, lifecycle, location, network, page_fonts, panic_hook, web_math,
+    windows,
 };
 
 #[cfg(debug_assertions)]
@@ -238,6 +239,11 @@ impl Browser {
         let live_wake: crate::Waker = Arc::new(move || {
             live_proxy.send_event(Wake::Live).ok();
         });
+        let target_ref = self
+            .panic_target
+            .as_ref()
+            .expect("primary panic target registered before start_app")
+            .target_ref();
         let app::StartedWebApp {
             mut app,
             menus,
@@ -245,13 +251,17 @@ impl Browser {
             fonts: spec_fonts,
             observability,
             prewarm_shaders,
-        } = pending.start(
-            fonts,
-            (size.width as f32 / scale, size.height as f32 / scale),
-            Env::new(dark, scale),
-            wake.clone(),
-            live_wake.clone(),
-        );
+        } = {
+            let _island = target_ref.enter();
+            let _phase = panic_hook::enter_phase(crate::PanicPhase::View);
+            pending.start(
+                fonts,
+                (size.width as f32 / scale, size.height as f32 / scale),
+                Env::new(dark, scale),
+                wake.clone(),
+                live_wake.clone(),
+            )
+        };
         if let Some(href) = super::current_url() {
             crate::platform::web_history::set_live_page_url(Some(&href));
         }
@@ -276,7 +286,11 @@ impl Browser {
                 rt.host.set_fit_height(true);
                 rt.set_viewport((w, spec_size.1), scale);
             }
-            let h = app.content_height();
+            let h = {
+                let _island = target_ref.enter();
+                let _phase = panic_hook::enter_phase(crate::PanicPhase::View);
+                app.content_height()
+            };
             app.rt_mut().set_viewport((w, h), scale);
             size.height = (h * scale).round().max(1.0) as u32;
             if let Some(canvas) = window.canvas() {
@@ -310,13 +324,24 @@ impl Browser {
         let queued_shared = app.take_queued_web_islands();
         let mut started_webgl = false;
         let mut owns_gpu_device = true;
+        let initial_suspended = window.canvas().as_ref().is_some_and(|c| {
+            web_math::initial_web_suspended(health::canvas_hidden_or_detached(c), css, fit_height)
+        });
         let draw = match gpu {
             Some(ready) => match gpu::gpu_side(
                 ready,
-                physical,
+                gpu::GpuSideConfig {
+                    canvas: window.canvas(),
+                    size: physical,
+                    start_covered: web_math::web_surface_covered(
+                        !doc_visible,
+                        initial_suspended,
+                        self.occluded,
+                    ),
+                    transparent: self.transparent,
+                    policy: self.gpu_loss_policy,
+                },
                 app.rt_mut(),
-                self.transparent,
-                self.gpu_loss_policy,
                 self.lost.clone(),
                 self.proxy.clone(),
             ) {
@@ -377,15 +402,19 @@ impl Browser {
                 let Some(canvas) = window.canvas() else {
                     return;
                 };
-                let Some(cpu) = cpu_canvas::CpuCanvas::under(&canvas, self.transparent) else {
-                    error(
-                        "This page couldn't make a canvas to draw in.",
-                        Some(&canvas),
-                        self.embedded,
-                        self.document,
-                    );
-                    self.end(event_loop);
-                    return;
+                let cpu = if web_math::cpu_canvas::cpu_canvas_in_place(self.start, self.embedded) {
+                    cpu_canvas::CpuCanvas::on(&canvas, self.transparent)
+                } else {
+                    cpu_canvas::CpuCanvas::under(&canvas, self.transparent)
+                        .ok_or("This page couldn't make a canvas to draw in.")
+                };
+                let cpu = match cpu {
+                    Ok(cpu) => cpu,
+                    Err(msg) => {
+                        error(msg, Some(&canvas), self.embedded, self.document);
+                        self.end(event_loop);
+                        return;
+                    }
                 };
                 // The first frame's glyphs queue fills for the CPU painter.
                 crate::render::cpu_boot::attach_text(&mut app.rt_mut().text.atlas);
@@ -438,8 +467,6 @@ impl Browser {
         });
         let _location_watch =
             location::LocationWatch::start(std::rc::Rc::downgrade(&self.running), window.clone());
-        let _panic_cleanup =
-            panic_hook::register_canvas_cleanup(input.handle.clone(), _font_watch.panic_dispose());
         let in_canvas = windows::WebWindows::new(
             "main",
             (physical.0 as f32 / scale, physical.1 as f32 / scale),
@@ -452,7 +479,7 @@ impl Browser {
             initial_in_canvas,
             initial_overlays,
         );
-        *self.running.borrow_mut() = Some(Running {
+        let mut run = Running {
             draw,
             app,
             shared: self.shared.clone(),
@@ -471,7 +498,7 @@ impl Browser {
                 doc_focused,
             ),
             rest: crate::window::Rest::default(),
-            suspended: false,
+            suspended: initial_suspended,
             frame_touch: web_math::present::WebFrameTouch::Full,
             raf_wake: web_math::raf_wake::initial_web_raf_state(self.occluded, !doc_visible),
             embedded: self.embedded,
@@ -495,11 +522,14 @@ impl Browser {
             _dev_state,
             _font_watch,
             _location_watch,
-            _panic_cleanup,
+            panic_target: target_ref,
+            _gpu_panic_cleanup: None,
             _menus: menus,
             shortcuts,
             prewarm_shaders,
-        });
+        };
+        run.sync_gpu_panic_state();
+        *self.running.borrow_mut() = Some(run);
         if !queued_shared.is_empty() {
             for island in queued_shared {
                 if let Err(err) = self.islands.enqueue(island) {

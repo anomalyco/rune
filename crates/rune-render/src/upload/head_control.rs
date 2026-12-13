@@ -320,6 +320,7 @@ impl Renderer {
         images: &ImageAtlas,
         index: usize,
         shared: &rune_image::SharedTailPageRef,
+        is_new_append: bool,
         dropped_or_replaced: &mut bool,
     ) {
         if !shared.is_live() {
@@ -350,7 +351,8 @@ impl Renderer {
         if same_binding {
             return;
         }
-        *dropped_or_replaced |= self.unbind_image_page(index);
+        let replaced = self.unbind_image_page(index);
+        *dropped_or_replaced |= replaced;
         let bind = Self::image_bind_group_mip(
             device,
             &self.bind_layout,
@@ -366,7 +368,11 @@ impl Renderer {
         self.uploads.block_images.mip_levels[index] = 0;
         self.uploads.block_images.keys[index] = None;
         self.uploads.block_images.page_kinds[index] = Some(kind);
-        self.layers.bump_image_version(index);
+        if is_new_append && !replaced {
+            self.layers.bump_image_version_preserving_uvs(index);
+        } else {
+            self.layers.bump_image_version(index);
+        }
         self.layers.sync_uploaded_image_slots(index, images);
         self.layers.invalidate_caches_for_image_page(index);
         self.layers.bump_image_page_content(index);
@@ -385,12 +391,15 @@ impl Renderer {
         index: usize,
         format: BlockFormat,
         srgb: bool,
+        is_new_append: bool,
         dropped_or_replaced: &mut bool,
     ) {
+        let mut replaced = false;
         if self.uploads.block_images.keys[index].is_some()
             || self.uploads.block_images.page_kinds[index].is_some()
         {
-            *dropped_or_replaced |= self.unbind_image_page(index);
+            replaced |= self.unbind_image_page(index);
+            *dropped_or_replaced |= replaced;
         }
         let (width, height) = {
             let page = &images.pages[index];
@@ -416,6 +425,7 @@ impl Renderer {
         });
         if recreated {
             let prev = self.images[index].take();
+            replaced |= prev.is_some();
             *dropped_or_replaced |= prev.is_some();
             let texture = if native_ok {
                 Self::block_image_texture(device, target_format, width, height, 1)
@@ -437,7 +447,11 @@ impl Renderer {
             );
             self.images[index] = Some((ImageSlotTexture::Owned(texture.into()), bind));
             self.uploads.block_images.mip_levels[index] = 0;
-            self.layers.bump_image_version(index);
+            if is_new_append && !replaced {
+                self.layers.bump_image_version_preserving_uvs(index);
+            } else {
+                self.layers.bump_image_version(index);
+            }
         }
         let texture = &self.images[index].as_ref().unwrap().0;
         let uploaded = images.drain_block_tail_uploads(index, recreated, native_ok, |x, y, w, h, bytes| {

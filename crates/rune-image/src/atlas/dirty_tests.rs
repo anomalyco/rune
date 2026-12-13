@@ -42,7 +42,9 @@ fn new_and_grown_active_pages_emit_page_scoped_dirty_rects() {
     drain_dirty(&mut atlas);
     assert_eq!(atlas.dirty_images(), DirtyImages::None);
 
-    // 2. Growing active page 0 (`resized == true`) emits a page-scoped DirtyAtlasRect on page 0.
+    // 2. Growing active page 0 (`resized == true`) conservatively emits a page-scoped
+    //    DirtyAtlasRect covering `[0, 0, w0, h0_grown]` (not `DirtyImages::Whole`) so quads on
+    //    other pages remain untouched while fallback full-page GPU reconstruction stays sound.
     let tall = make_px(IMAGE_ATLAS_SIZE, 256, [0, 255, 0, 255]);
     let p0_grow = atlas.place(&tall, [IMAGE_ATLAS_SIZE as f32, 256.0]).expect("grow page 0");
     assert_eq!(p0_grow.page, 0);
@@ -79,15 +81,17 @@ fn new_and_grown_active_pages_emit_page_scoped_dirty_rects() {
     drain_dirty(&mut atlas);
     assert_eq!(atlas.dirty_images(), DirtyImages::None);
 
-    // 4. Evicting/dropping page 1 returns `DirtyImages::Whole`.
+    // 4. Retiring an empty page (`live_slots == 0`) does NOT force `DirtyImages::Whole`: no live
+    //    quad samples the dropped page and `Damage::plan` already diffs unmounted quads.
     drop(big);
     atlas.place(&first, [64.0, 64.0]).expect("keep page 0 live");
     atlas.place(&tall, [IMAGE_ATLAS_SIZE as f32, 256.0]).expect("keep page 0 live");
     atlas.end_frame();
+    assert_eq!(atlas.pages.len(), 1);
     assert_eq!(
         atlas.dirty_images(),
-        DirtyImages::Whole,
-        "evicting/dropping an atlas page must still return DirtyImages::Whole",
+        DirtyImages::None,
+        "retiring an empty page must not force DirtyImages::Whole",
     );
     drain_dirty(&mut atlas);
     assert_eq!(atlas.dirty_images(), DirtyImages::None);
@@ -275,4 +279,62 @@ fn pre_uploaded_standalone_and_block_replacements_emit_page_scoped_dirty_rects()
     atlas.mark_block_page_uploaded(bp);
     drain_dirty(&mut atlas);
     assert_eq!(atlas.dirty_images(), DirtyImages::None);
+}
+
+#[test]
+fn empty_middle_page_retirement_and_growth_fallbacks_preserve_partial_damage() {
+    let mut atlas = ImageAtlas::default();
+    atlas.set_backing(Backing::Gpu);
+
+    let p0_px = make_px(64, 64, [255, 0, 0, 255]);
+    let p1_px = make_px(IMAGE_ATLAS_SIZE + 16, 64, [0, 255, 0, 255]);
+    let p2_px = make_px(IMAGE_ATLAS_SIZE + 16, 64, [0, 0, 255, 255]);
+    assert_eq!(atlas.place(&p0_px, [64.0, 64.0]).unwrap().page, 0);
+    assert_eq!(atlas.place(&p1_px, [(IMAGE_ATLAS_SIZE + 16) as f32, 64.0]).unwrap().page, 1);
+    assert_eq!(atlas.place(&p2_px, [(IMAGE_ATLAS_SIZE + 16) as f32, 64.0]).unwrap().page, 2);
+    atlas.end_frame();
+    drain_dirty(&mut atlas);
+    assert_eq!(atlas.dirty_images(), DirtyImages::None);
+
+    // Dropping middle page 1 leaves pages.len() == 3 with page 1 inactive and queued for GPU
+    // unbind, yet `dirty_images()` stays `DirtyImages::None` (never forcing `Whole`).
+    drop(p1_px);
+    atlas.place(&p0_px, [64.0, 64.0]).unwrap();
+    atlas.place(&p2_px, [(IMAGE_ATLAS_SIZE + 16) as f32, 64.0]).unwrap();
+    atlas.end_frame();
+    assert_eq!(atlas.pages.len(), 3);
+    assert!(!atlas.pages[1].is_active());
+    assert_eq!(atlas.dirty_images(), DirtyImages::None);
+    drain_dirty(&mut atlas);
+
+    // Growing page 0 conservatively emits a page-scoped `[0, 0, w0, h0]` rect so fallback
+    // full-page GPU reconstruction never leaves stale pixels on page 0 while page 2 stays clean.
+    let tall = make_px(IMAGE_ATLAS_SIZE, 256, [10, 20, 30, 255]);
+    let grown = atlas.place(&tall, [IMAGE_ATLAS_SIZE as f32, 256.0]).unwrap();
+    assert_eq!(grown.page, 0);
+    assert!(atlas.pages[0].resized);
+    let (w0, h0) = (atlas.pages[0].width, atlas.pages[0].height);
+    assert_eq!(
+        atlas.dirty_images(),
+        DirtyImages::Rects(vec![DirtyAtlasRect {
+            page: 0,
+            rect: [0, 0, w0, h0],
+            slot: [0, 0, w0, h0],
+        }]),
+    );
+    drain_dirty(&mut atlas);
+
+    // Subsequent in-place write on page 0 (no resize) emits only the exact slot rectangle.
+    p0_px.set(64, 64, [99, 11, 22, 255].repeat(64 * 64));
+    let updated = atlas.place(&p0_px, [64.0, 64.0]).unwrap();
+    assert_eq!(updated.page, 0);
+    assert!(!atlas.pages[0].resized);
+    assert_eq!(
+        atlas.dirty_images(),
+        DirtyImages::Rects(vec![DirtyAtlasRect {
+            page: 0,
+            rect: updated.rect,
+            slot: updated.rect,
+        }]),
+    );
 }

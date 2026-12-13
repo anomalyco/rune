@@ -183,7 +183,7 @@ pub use canvas::drawing::try_prepare_drawing;
 pub use canvas::model::Hover;
 pub use error::MermaidError;
 pub use fence::{FenceDrawing, FenceId, forget_fence, try_render_streaming_fence};
-pub use style::DiagramStyle;
+pub use style::{DiagramStyle, FlowchartGeometry};
 pub use web_state::set_web_mermaid_url;
 pub use web_state::set_web_waker;
 pub use web_state::web_ready_generation;
@@ -209,6 +209,7 @@ impl DiagramStyle {
             max_items: MAX_ITEMS,
             analytic_fills: false,
             path_budget: rune::shape::PathBudget::DEFAULT,
+            flowchart: FlowchartGeometry::default(),
         }
     }
 }

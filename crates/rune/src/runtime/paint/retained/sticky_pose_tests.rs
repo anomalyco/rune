@@ -3,7 +3,8 @@
 //!   (`y > y_push`).
 //! - Exits cleanly via `OutsidePaintedCoverage` + same-gesture re-arm on crossing `y_stick` or
 //!   `y_push` into clamped state, and refuses to arm while clamped.
-//! - Fails closed whenever `stuck_shadow` or `stuck_fade` is configured.
+//! - Admits `stuck_shadow` while strictly unstuck (clamped before `y_stick`) or pushed, and fails
+//!   closed once stuck (`Clamped`); `stuck_fade` still always fails closed.
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -255,28 +256,138 @@ fn sticky_top_admits_pose_only_while_unstuck_or_pushed_and_exits_at_clamped_edge
 }
 
 #[test]
-fn sticky_top_with_stuck_shadow_or_stuck_fade_always_fails_closed() {
-    for (label, mode) in [
-        ("stuck_shadow", StickyMode::WithShadow),
-        ("stuck_fade", StickyMode::WithFade),
-    ] {
-        let mut rt = Runtime::new(
-            StickyState {
-                views: Rc::new(Cell::new(0)),
-                mode,
-            },
-            sticky_view,
-            (240.0, 190.0),
-            Env::new(true, 1.0),
-        );
-        settle(&mut rt);
-        assert!(
-            rt.present_layer_content(RetainedLayerId(1)).is_none(),
-            "{label}: dynamic sticky visual effect must not capture eligible retained content"
-        );
-        assert!(
-            rt.present_arm_pose_headless([240, 190]).is_err(),
-            "{label}: dynamic sticky visual effect must fail closed even while unstuck"
-        );
+fn sticky_top_with_stuck_shadow_admits_unstuck_clamps_before_stick_and_rejects_once_stuck() {
+    let mut rt = Runtime::new(
+        StickyState {
+            views: Rc::new(Cell::new(0)),
+            mode: StickyMode::WithShadow,
+        },
+        sticky_view,
+        (240.0, 190.0),
+        Env::new(true, 1.0),
+    );
+    settle(&mut rt);
+
+    // 1. Unstuck at y = 0 < y_stick = 90: shadow alpha is 0.0, admitted with travel clamped
+    //    strictly before stick onset (max_pt == 90.0, exclusive).
+    let hdr_idx = rt
+        .core()
+        .tree
+        .nodes
+        .iter()
+        .position(|n| n.key.as_deref() == Some("hdr"))
+        .expect("hdr node");
+    assert_eq!(rt.core().stuck_shadow_alpha(hdr_idx), 0.0);
+
+    let content = rt
+        .present_layer_content(RetainedLayerId(1))
+        .expect("unstuck sticky_top with stuck_shadow must capture eligible retained content");
+    let tb = content.painted_coverage.threshold_bounds;
+    assert_eq!(tb.max_pt, 90.0);
+    assert!(!tb.max_inclusive);
+    assert_eq!(tb.min_pt, f64::NEG_INFINITY);
+
+    let _ = rt
+        .present_arm_pose_headless([240, 190])
+        .expect("unstuck sticky_top with stuck_shadow must arm PoseOnly");
+    let views0 = rt.state.views.get();
+
+    // Scrolling strictly before y_stick = 90 stays on PoseOnly with zero view rebuilds.
+    for dy in [-30.0f32, -50.0] {
+        wheel_y(&mut rt, dy, GesturePhase::Moved);
+        let _ = rt
+            .present_step_pose_headless([240, 190])
+            .expect("unstuck stuck_shadow range (< 90) must stay on PoseOnly");
     }
+    assert_eq!(rt.state.views.get(), views0);
+
+    // 2. Crossing y_stick = 90 (80 -> 110) exits cleanly via OutsidePaintedCoverage + re-arm
+    //    right before the shadow appears.
+    let rej_before = rt
+        .present_pose_telemetry()
+        .rejection_count(PoseRejectReason::OutsidePaintedCoverage);
+    wheel_y(&mut rt, -30.0, GesturePhase::Moved);
+    assert_eq!(
+        rt.present_pose_telemetry()
+            .rejection_count(PoseRejectReason::OutsidePaintedCoverage),
+        rej_before + 1,
+        "crossing y_stick with stuck_shadow must reject via OutsidePaintedCoverage"
+    );
+    assert!(
+        rt.core()
+            .paint
+            .present
+            .as_deref()
+            .unwrap()
+            .wants_lazy_pose_arm(),
+        "crossing y_stick with stuck_shadow must request same-gesture re-arm"
+    );
+
+    // 3. Once stuck (y = 110 in [90, 260]), PoseOnly is rejected and normal paint draws the shadow.
+    let _ = rt.frame(1.0 / 120.0);
+    assert!(
+        rt.present_layer_content(RetainedLayerId(1)).is_none(),
+        "stuck sticky_top with stuck_shadow must fail closed to fallback"
+    );
+    assert!(
+        rt.present_arm_pose_headless([240, 190]).is_err(),
+        "stuck sticky_top with stuck_shadow must refuse PoseOnly arming"
+    );
+    let hdr_idx_stuck = rt
+        .core()
+        .tree
+        .nodes
+        .iter()
+        .position(|n| n.key.as_deref() == Some("hdr"))
+        .expect("hdr node");
+    assert!(
+        rt.core().stuck_shadow_alpha(hdr_idx_stuck) > 0.0,
+        "stuck header must render its stuck_shadow on normal paint"
+    );
+    assert!(
+        rt.core()
+            .paint
+            .present
+            .as_deref()
+            .unwrap()
+            .wants_lazy_pose_arm(),
+        "same-gesture re-arm must survive clamped stuck_shadow fallback frames"
+    );
+
+    // 4. Past y_push = 260 (110 -> 300), sticky shift and shadow alpha are constant again and
+    //    PoseOnly captures on the first pushed frame with travel clamped to (260, +inf).
+    wheel_y(&mut rt, -190.0, GesturePhase::Moved);
+    let _ = rt.frame(1.0 / 120.0);
+    let pushed = rt
+        .present_layer_content(RetainedLayerId(1))
+        .expect("pushed sticky_top with constant stuck_shadow must capture immediately");
+    let tb_push = pushed.painted_coverage.threshold_bounds;
+    assert_eq!(tb_push.min_pt, 260.0);
+    assert!(!tb_push.min_inclusive);
+    assert_eq!(tb_push.max_pt, f64::INFINITY);
+    let _ = rt
+        .present_arm_pose_headless([240, 190])
+        .expect("pushed sticky_top with constant stuck_shadow must arm PoseOnly");
+}
+
+#[test]
+fn sticky_top_with_stuck_fade_always_fails_closed() {
+    let mut rt = Runtime::new(
+        StickyState {
+            views: Rc::new(Cell::new(0)),
+            mode: StickyMode::WithFade,
+        },
+        sticky_view,
+        (240.0, 190.0),
+        Env::new(true, 1.0),
+    );
+    settle(&mut rt);
+    assert!(
+        rt.present_layer_content(RetainedLayerId(1)).is_none(),
+        "stuck_fade: dynamic sticky visual effect must not capture eligible retained content"
+    );
+    assert!(
+        rt.present_arm_pose_headless([240, 190]).is_err(),
+        "stuck_fade: dynamic sticky visual effect must fail closed even while unstuck"
+    );
 }

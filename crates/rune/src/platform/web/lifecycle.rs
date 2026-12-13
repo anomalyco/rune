@@ -14,6 +14,7 @@ use super::web_math::lifecycle::{PageLifecycle, PageLifecycleEffect, PageLifecyc
 pub(super) struct Guard {
     handle: JsValue,
     state: PageLifecycle,
+    _panic_cleanup: super::panic_hook::CleanupGuard,
     _on_page_hide: Closure<dyn FnMut()>,
     _on_page_show: Closure<dyn FnMut(bool)>,
 }
@@ -25,16 +26,22 @@ impl Guard {
     ) -> Self {
         let hide_running = running.clone();
         let on_page_hide = Closure::<dyn FnMut()>::new(move || {
+            if super::panic_hook::is_panicked() { return; }
             let Some(cell) = hide_running.upgrade() else { return };
             let Ok(mut guard) = cell.try_borrow_mut() else { return };
             let Some(r) = guard.as_mut() else { return };
+            let _island = r.panic_target.enter();
+            let _phase = super::panic_hook::enter_phase(crate::PanicPhase::Update);
             r.on_page_hide();
         });
         let show_running = running;
         let on_page_show = Closure::<dyn FnMut(bool)>::new(move |persisted: bool| {
+            if super::panic_hook::is_panicked() { return; }
             let Some(cell) = show_running.upgrade() else { return };
             let Ok(mut guard) = cell.try_borrow_mut() else { return };
             let Some(r) = guard.as_mut() else { return };
+            let _island = r.panic_target.enter();
+            let _phase = super::panic_hook::enter_phase(crate::PanicPhase::Update);
             r.on_page_show(persisted);
         });
         let handle = platform::install_page_lifecycle(
@@ -45,9 +52,15 @@ impl Guard {
         if state.initial_before_unload() {
             platform::set_confirm_leave(&handle, true);
         }
+        let cleanup_handle = handle.clone();
+        let _panic_cleanup = super::panic_hook::register_cleanup(move || {
+            platform::set_confirm_leave(&cleanup_handle, false);
+            platform::dispose_page_lifecycle(&cleanup_handle);
+        });
         Self {
             handle,
             state,
+            _panic_cleanup,
             _on_page_hide: on_page_hide,
             _on_page_show: on_page_show,
         }

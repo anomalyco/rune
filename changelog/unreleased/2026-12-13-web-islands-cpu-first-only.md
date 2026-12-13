@@ -1,0 +1,1 @@
+- Let web inline canvases (`App::canvas_id`) and web islands (`WebIsland`, `rune::web::mount_island`) honor `CpuFirst::Only` (and `globalThis.RUNE_CPU_FIRST = "only"`), painting directly onto their own 2D `<canvas>` via `CpuPainter` without requesting WebGPU or WebGL2, and add `WebIsland::cpu_first` for per-island overrides.

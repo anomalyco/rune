@@ -363,3 +363,438 @@ fn early_probe_and_early_failure_escalate_urgently_on_needs_gpu() {
         Some(GpuStartupEffect::AskWebGl2),
     );
 }
+
+#[test]
+fn webgpu_surface_unconfigures_on_hide_skips_draw_and_reconfigures_on_reveal() {
+    use super::{
+        SurfaceHealth, SurfaceHealthEffect, SurfaceHealthEvent, gpu_reveal_needs_redraw,
+        should_unconfigure_web_surface, web_surface_covered,
+    };
+
+    assert!(should_unconfigure_web_surface(wgpu::Backend::BrowserWebGpu));
+    assert!(!should_unconfigure_web_surface(wgpu::Backend::Gl));
+    assert!(!web_surface_covered(false, false, false));
+    assert!(web_surface_covered(true, false, false));
+    assert!(web_surface_covered(false, true, false));
+    assert!(web_surface_covered(false, false, true));
+
+    let mut seq = Seq::default();
+    let mut health = SurfaceHealth::default();
+    let a1 = seq.next();
+    assert!(health.step(&mut seq, SurfaceHealthEvent::Begin(a1)).is_empty());
+    assert!(health.can_draw());
+    assert!(!health.is_unconfigured());
+
+    // Hide while configure is still in flight -> transitions to Unconfigured and emits Unconfigure.
+    let effects: Vec<_> = health
+        .step(&mut seq, SurfaceHealthEvent::Unconfigure)
+        .into_iter()
+        .collect();
+    assert_eq!(effects, vec![SurfaceHealthEffect::Unconfigure]);
+    assert_eq!(health, SurfaceHealth::Unconfigured);
+    assert!(!health.can_draw());
+    assert!(health.is_unconfigured());
+
+    // Duplicate Unconfigure is idempotent (does not call GPUCanvasContext.unconfigure() again).
+    assert!(health.step(&mut seq, SurfaceHealthEvent::Unconfigure).is_empty());
+
+    // Stale async Outcome (success or failure) and stale RetryDue while hidden are ignored.
+    assert!(
+        health
+            .step(&mut seq, SurfaceHealthEvent::Outcome { attempt: a1, error: None })
+            .is_empty()
+    );
+    assert!(
+        health
+            .step(
+                &mut seq,
+                SurfaceHealthEvent::Outcome {
+                    attempt: a1,
+                    error: Some("stale".into()),
+                },
+            )
+            .is_empty()
+    );
+    let mut retry_due = Some(a1);
+    assert!(!health.drain_retry(&mut seq, &mut retry_due, false));
+    assert_eq!(health, SurfaceHealth::Unconfigured);
+    assert!(!health.can_draw());
+
+    // Reveal while still hidden or suspended does not request redraw yet.
+    assert!(!gpu_reveal_needs_redraw(false, health.is_unconfigured(), true, false));
+    assert!(!gpu_reveal_needs_redraw(false, health.is_unconfigured(), false, true));
+    // Reveal while visible and non-zero forces a full repaint even if Rest did not mark dirty.
+    assert!(gpu_reveal_needs_redraw(false, health.is_unconfigured(), false, false));
+
+    // Reconfiguring transitions Unconfigured -> Configuring -> Ready.
+    let a2 = seq.next();
+    assert!(health.step(&mut seq, SurfaceHealthEvent::Begin(a2)).is_empty());
+    assert!(health.can_draw());
+    assert!(!health.is_unconfigured());
+    assert!(
+        health
+            .step(&mut seq, SurfaceHealthEvent::Outcome { attempt: a2, error: None })
+            .is_empty()
+    );
+    assert_eq!(health, SurfaceHealth::Ready { failures: 0 });
+    assert!(!gpu_reveal_needs_redraw(false, health.is_unconfigured(), false, false));
+}
+
+#[test]
+fn webgpu_surface_unconfigure_preserves_gave_up_and_webgl2_behavior() {
+    use super::{
+        CONFIGURE_MAX_FAILURES, SurfaceHealth, SurfaceHealthEvent, WebResizeSurfaceAction,
+        plan_web_surface_resize,
+    };
+
+    let mut seq = Seq::default();
+    let mut health = SurfaceHealth::default();
+    for _ in 0..CONFIGURE_MAX_FAILURES {
+        let a = seq.next();
+        let _ = health.step(&mut seq, SurfaceHealthEvent::Begin(a));
+        let _ = health.step(
+            &mut seq,
+            SurfaceHealthEvent::Outcome {
+                attempt: a,
+                error: Some("refused".into()),
+            },
+        );
+    }
+    assert_eq!(health, SurfaceHealth::GaveUp);
+    assert!(!health.can_draw());
+    assert!(!health.is_unconfigured());
+
+    // Hiding a GaveUp surface leaves it GaveUp so reveal without resize does not retry-loop.
+    assert!(health.step(&mut seq, SurfaceHealthEvent::Unconfigure).is_empty());
+    assert_eq!(health, SurfaceHealth::GaveUp);
+
+    // WebGL2 never defers configures for covered states and keeps existing resize semantics.
+    let ready = SurfaceHealth::default();
+    assert_eq!(
+        plan_web_surface_resize(
+            wgpu::Backend::Gl,
+            (1800, 2072),
+            (1800, 2072),
+            false,
+            true,
+            true,
+            ready,
+        ),
+        WebResizeSurfaceAction::Keep,
+    );
+    assert_eq!(
+        plan_web_surface_resize(
+            wgpu::Backend::Gl,
+            (1800, 2072),
+            (1200, 900),
+            false,
+            true,
+            true,
+            ready,
+        ),
+        WebResizeSurfaceAction::Configure { size: (1200, 900) },
+    );
+}
+
+#[test]
+fn webgpu_resize_while_covered_defers_configure_and_reconfigures_same_size_on_reveal() {
+    use super::{SurfaceHealth, WebResizeSurfaceAction, plan_web_surface_resize};
+
+    // Covered WebGPU resize updates target size without allocating swap buffers.
+    assert_eq!(
+        plan_web_surface_resize(
+            wgpu::Backend::BrowserWebGpu,
+            (1800, 2072),
+            (1200, 800),
+            false,
+            false,
+            true,
+            SurfaceHealth::Unconfigured,
+        ),
+        WebResizeSurfaceAction::DeferConfigureWhileCovered { size: (1200, 800) },
+    );
+    assert_eq!(
+        plan_web_surface_resize(
+            wgpu::Backend::BrowserWebGpu,
+            (1800, 2072),
+            (1200, 800),
+            false,
+            true,
+            false,
+            SurfaceHealth::default(),
+        ),
+        WebResizeSurfaceAction::DeferConfigureWhileCovered { size: (1200, 800) },
+    );
+
+    // Document canvas shrinking vertically while covered still keeps its band height.
+    assert_eq!(
+        plan_web_surface_resize(
+            wgpu::Backend::BrowserWebGpu,
+            (1179, 2556),
+            (1179, 2400),
+            true,
+            true,
+            false,
+            SurfaceHealth::Unconfigured,
+        ),
+        WebResizeSurfaceAction::DeferConfigureWhileCovered { size: (1179, 2556) },
+    );
+
+    // Returning from 0x0 / display:none at the exact same size while visible MUST reconfigure
+    // because SurfaceHealth is Unconfigured.
+    assert_eq!(
+        plan_web_surface_resize(
+            wgpu::Backend::BrowserWebGpu,
+            (1800, 2072),
+            (1800, 2072),
+            false,
+            false,
+            false,
+            SurfaceHealth::Unconfigured,
+        ),
+        WebResizeSurfaceAction::Configure { size: (1800, 2072) },
+    );
+
+    // Once configured and Ready at the same size, duplicate resizes are no-ops.
+    assert_eq!(
+        plan_web_surface_resize(
+            wgpu::Backend::BrowserWebGpu,
+            (1800, 2072),
+            (1800, 2072),
+            false,
+            false,
+            false,
+            SurfaceHealth::default(),
+        ),
+        WebResizeSurfaceAction::Keep,
+    );
+}
+
+#[test]
+fn hidden_island_display_none_and_reveal_both_observer_orders_reconfigure_once_and_repaint() {
+    use super::super::raf_wake::{WebRafEvent, WebRafPhase, WebRafState, step_web_occluded, step_web_raf};
+    use super::{
+        SurfaceHealth, SurfaceHealthEffect, SurfaceHealthEvent, WebResizeSurfaceAction,
+        gpu_reveal_needs_redraw, plan_web_surface_resize,
+    };
+    use crate::window::Rest;
+    use rune_present::pacing::frame_cap::FrameCap;
+
+    // Order A (Chromium default): Resized(0,0) -> Occluded(true) -> Resized(1800,2072) -> Occluded(false).
+    let mut seq = Seq::default();
+    let mut health = SurfaceHealth::default();
+    let mut raf = WebRafState::default();
+    let mut cap = FrameCap::new(None, None, true);
+    let mut rest_state = Rest::Rested;
+    let mut config_size = (1800u32, 2072u32);
+    let mut unconfigure_calls = 0u32;
+    let mut configure_calls = 0u32;
+
+    // 1. display: none -> Resized(0, 0) suspends and unconfigures once.
+    let mut suspended = true;
+    if health
+        .step(&mut seq, SurfaceHealthEvent::Unconfigure)
+        .into_iter()
+        .any(|e| matches!(e, SurfaceHealthEffect::Unconfigure))
+    {
+        unconfigure_calls += 1;
+    }
+    assert_eq!(unconfigure_calls, 1);
+    assert!(!health.can_draw());
+
+    // 2. IntersectionObserver fires Occluded(true): unconfigure is idempotent and marks covered dirty.
+    let _ = step_web_occluded(&mut raf, &mut cap, &mut rest_state, true, false, suspended);
+    if health
+        .step(&mut seq, SurfaceHealthEvent::Unconfigure)
+        .into_iter()
+        .any(|e| matches!(e, SurfaceHealthEffect::Unconfigure))
+    {
+        unconfigure_calls += 1;
+    }
+    assert_eq!(unconfigure_calls, 1);
+    if health.is_unconfigured() {
+        let _ = step_web_raf(&mut raf, WebRafEvent::CoveredDirty);
+    }
+    assert_eq!(raf.phase, WebRafPhase::Occluded { dirty: true });
+
+    // 3. display: "" -> ResizeObserver fires Resized(1800, 2072) while still Occluded.
+    suspended = false;
+    assert_eq!(
+        plan_web_surface_resize(
+            wgpu::Backend::BrowserWebGpu,
+            config_size,
+            (1800, 2072),
+            false,
+            false,
+            raf.is_occluded(),
+            health,
+        ),
+        WebResizeSurfaceAction::DeferConfigureWhileCovered { size: (1800, 2072) },
+    );
+    assert_eq!(configure_calls, 0);
+    assert!(health.is_unconfigured());
+
+    // 4. IntersectionObserver fires Occluded(false) -> reconfigures ONCE and forces full repaint.
+    let reveal = step_web_occluded(&mut raf, &mut cap, &mut rest_state, false, false, suspended);
+    let needs_repaint = gpu_reveal_needs_redraw(reveal.reveal_redraw, health.is_unconfigured(), false, suspended);
+    assert!(needs_repaint);
+    if health.is_unconfigured() {
+        let a = seq.next();
+        let _ = health.step(&mut seq, SurfaceHealthEvent::Begin(a));
+        configure_calls += 1;
+    }
+    assert_eq!(configure_calls, 1);
+    assert!(health.can_draw());
+    assert!(!health.is_unconfigured());
+
+    // Order B (reverse): Occluded(true) + Resized(0,0) -> Occluded(false) -> Resized(1280,720).
+    suspended = true;
+    let _ = step_web_occluded(&mut raf, &mut cap, &mut rest_state, true, false, suspended);
+    assert_eq!(
+        health.step(&mut seq, SurfaceHealthEvent::Unconfigure).into_iter().count(),
+        1
+    );
+    let _ = step_web_raf(&mut raf, WebRafEvent::CoveredDirty);
+
+    // Occluded(false) arrives before ResizeObserver while still 0x0 -> PendingReveal, no configure yet.
+    let early = step_web_occluded(&mut raf, &mut cap, &mut rest_state, false, false, suspended);
+    assert!(!gpu_reveal_needs_redraw(early.reveal_redraw, health.is_unconfigured(), false, suspended));
+    assert_eq!(raf.phase, WebRafPhase::PendingReveal);
+    assert!(health.is_unconfigured());
+
+    // ResizeObserver delivers (1280, 720) -> !suspended && !occluded -> configures ONCE at new size.
+    suspended = false;
+    assert!(!super::web_surface_covered(false, suspended, raf.is_occluded()));
+    match plan_web_surface_resize(
+        wgpu::Backend::BrowserWebGpu,
+        config_size,
+        (1280, 720),
+        false,
+        false,
+        raf.is_occluded(),
+        health,
+    ) {
+        WebResizeSurfaceAction::Configure { size } => {
+            config_size = size;
+            let _ = health.step(&mut seq, SurfaceHealthEvent::Resized);
+            let a = seq.next();
+            let _ = health.step(&mut seq, SurfaceHealthEvent::Begin(a));
+            configure_calls += 1;
+        }
+        other => panic!("expected Configure on reveal resize, got {other:?}"),
+    }
+    assert_eq!(config_size, (1280, 720));
+    assert_eq!(configure_calls, 2);
+    assert!(health.can_draw());
+
+    // Order C (scrolled offscreen without 0x0 resize, Rest already Rested): Occluded(true) -> Occluded(false).
+    let _ = step_web_occluded(&mut raf, &mut cap, &mut rest_state, true, false, false);
+    assert_eq!(
+        health.step(&mut seq, SurfaceHealthEvent::Unconfigure).into_iter().count(),
+        1
+    );
+    // Even if Rest was already Rested and did not mark CoveredDirty, gpu_reveal_needs_redraw forces repaint.
+    let reveal_offscreen = step_web_occluded(&mut raf, &mut cap, &mut rest_state, false, false, false);
+    assert!(gpu_reveal_needs_redraw(
+        reveal_offscreen.reveal_redraw,
+        health.is_unconfigured(),
+        false,
+        false,
+    ));
+}
+
+#[test]
+fn gave_up_surface_recovers_on_reveal_after_covered_nonzero_resize() {
+    use super::{
+        CONFIGURE_MAX_FAILURES, SurfaceHealth, SurfaceHealthEvent, WebResizeSurfaceAction,
+        gpu_reveal_needs_redraw, plan_web_surface_resize,
+    };
+
+    let mut seq = Seq::default();
+    let mut health = SurfaceHealth::default();
+    for _ in 0..CONFIGURE_MAX_FAILURES {
+        let a = seq.next();
+        let _ = health.step(&mut seq, SurfaceHealthEvent::Begin(a));
+        let _ = health.step(
+            &mut seq,
+            SurfaceHealthEvent::Outcome {
+                attempt: a,
+                error: Some("refused".into()),
+            },
+        );
+    }
+    assert_eq!(health, SurfaceHealth::GaveUp);
+
+    // Non-zero resize arrives while occluded -> defers configure, clears GaveUp -> Unconfigured.
+    assert_eq!(
+        plan_web_surface_resize(
+            wgpu::Backend::BrowserWebGpu,
+            (1800, 2072),
+            (1280, 720),
+            false,
+            false,
+            true,
+            health,
+        ),
+        WebResizeSurfaceAction::DeferConfigureWhileCovered { size: (1280, 720) },
+    );
+    assert!(health.step(&mut seq, SurfaceHealthEvent::Unconfigure).is_empty());
+    assert!(health.step(&mut seq, SurfaceHealthEvent::CoveredResized).is_empty());
+    assert_eq!(health, SurfaceHealth::Unconfigured);
+    assert!(!health.can_draw());
+
+    // On reveal (without a second resize), Unconfigured triggers reconfigure + full repaint.
+    assert!(gpu_reveal_needs_redraw(false, health.is_unconfigured(), false, false));
+    let retry = seq.next();
+    assert!(health.step(&mut seq, SurfaceHealthEvent::Begin(retry)).is_empty());
+    assert!(health.can_draw());
+    assert!(
+        health
+            .step(&mut seq, SurfaceHealthEvent::Outcome { attempt: retry, error: None })
+            .is_empty()
+    );
+    assert_eq!(health, SurfaceHealth::Ready { failures: 0 });
+}
+
+#[test]
+fn initial_web_suspended_detects_zero_sized_and_hidden_startup_canvases() {
+    use super::initial_web_suspended;
+
+    // display: none / detached always start suspended, even when fit_height is set.
+    assert!(initial_web_suspended(true, (900.0, 600.0), false));
+    assert!(initial_web_suspended(true, (900.0, 0.0), true));
+    // Zero CSS width or height starts suspended on non-fit-height canvases.
+    assert!(initial_web_suspended(false, (0.0, 0.0), false));
+    assert!(initial_web_suspended(false, (0.0, 400.0), false));
+    assert!(initial_web_suspended(false, (900.0, 0.0), false));
+    // fit_height with positive width and initial 0 height is not suspended; 0 width is suspended.
+    assert!(!initial_web_suspended(false, (900.0, 0.0), true));
+    assert!(initial_web_suspended(false, (0.0, 0.0), true));
+    // Normal visible non-zero canvas is not suspended.
+    assert!(!initial_web_suspended(false, (900.0, 1036.0), false));
+}
+
+#[test]
+fn intersection_observer_batch_reads_latest_entry_for_rapid_hide_reveal() {
+    use super::latest_intersection_is_intersecting;
+
+    assert_eq!(latest_intersection_is_intersecting(&[]), None);
+    assert_eq!(latest_intersection_is_intersecting(&[false]), Some(false));
+    assert_eq!(latest_intersection_is_intersecting(&[true]), Some(true));
+    // Rapid [hide, reveal] queued in one callback batch must observe visible (true).
+    assert_eq!(latest_intersection_is_intersecting(&[false, true]), Some(true));
+    // Rapid [reveal, hide] queued in one callback batch must observe occluded (false).
+    assert_eq!(latest_intersection_is_intersecting(&[true, false]), Some(false));
+    assert_eq!(latest_intersection_is_intersecting(&[true, false, true]), Some(true));
+
+    // Verify vendored winit's IntersectionObserverHandle reads the latest entry, not index 0.
+    let src = include_str!("../../../../../vendor/winit/src/platform_impl/web/web_sys/intersection_handle.rs");
+    assert!(
+        src.contains("entries.length().checked_sub(1)"),
+        "vendor/winit IntersectionObserverHandle must read the latest entry"
+    );
+    assert!(
+        !src.contains("entries.get(0)"),
+        "vendor/winit IntersectionObserverHandle must not read only entries.get(0)"
+    );
+}

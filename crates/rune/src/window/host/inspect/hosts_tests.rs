@@ -1,0 +1,292 @@
+//! Regression tests for scripted `Kind::Resize` gestures over the live-window `--inspect-socket`
+//! adapter (`apply_live_inspect_resize` + `HostInspectState::resize_from`).
+
+use super::apply_live_inspect_resize;
+use crate::runtime::{Runtime, RuntimeCore};
+use crate::tooling::inspect_socket::HostInspectState;
+use crate::tooling::inspect_socket::protocol::{Method, ParseOutcome, parse_line};
+use crate::tooling::inspect_socket::query::MAX_RESIZE_DIMENSION;
+use crate::tooling::{
+    Ev, InspectWindowSet, Kind, Pos, SyntheticDragOut, dispatch_inspect_one_event,
+    dispatch_inspect_window_batch, step_resize,
+};
+use crate::{Cx, El, Env};
+
+fn blank_view(_: &(), _: &mut Cx<()>) -> El {
+    crate::el().key("root").w_full().h_full()
+}
+
+fn new_runtime(size: (f32, f32), scale: f32) -> Runtime<()> {
+    Runtime::new((), blank_view, size, Env { scale, system_dark: false })
+}
+
+fn parse_input_events(raw: &str) -> Vec<Ev> {
+    let ParseOutcome::Request(req) = parse_line(raw) else {
+        panic!("expected valid JSON-RPC input request: {raw}");
+    };
+    let Method::Input(m) = req.method else {
+        panic!("expected Method::Input: {raw}");
+    };
+    m.events
+}
+
+struct LiveResizeAdapter<'a> {
+    rt: &'a mut Runtime<()>,
+    inspect: &'a mut HostInspectState,
+    requested: Vec<(f32, f32)>,
+}
+
+impl<'a> LiveResizeAdapter<'a> {
+    fn new(rt: &'a mut Runtime<()>, inspect: &'a mut HostInspectState) -> Self {
+        Self { rt, inspect, requested: Vec::new() }
+    }
+}
+
+impl InspectWindowSet for LiveResizeAdapter<'_> {
+    fn find_window(&self, key: &str) -> Option<usize> {
+        (key == "main").then_some(0)
+    }
+
+    fn window_key(&self, _: usize) -> &str {
+        "main"
+    }
+
+    fn available_keys(&self) -> Vec<String> {
+        vec!["main".to_owned()]
+    }
+
+    fn with_window_rt<R>(&mut self, _: usize, f: impl FnOnce(&mut RuntimeCore) -> R) -> R {
+        f(self.rt.core_mut())
+    }
+
+    fn dispatch_one(
+        &mut self,
+        _: usize,
+        event_idx: usize,
+        ev: &Ev,
+        active_drag_out: &mut Option<SyntheticDragOut>,
+    ) -> Result<(), String> {
+        if let Kind::Resize(dw, dh) = ev.kind {
+            let requested = &mut self.requested;
+            apply_live_inspect_resize(
+                self.rt.core_mut(),
+                &mut self.inspect.resize_from,
+                (dw, dh),
+                |target| requested.push(target),
+            );
+            return Ok(());
+        }
+        let (core, mut driver) = self.rt.split_mut();
+        dispatch_inspect_one_event(
+            core,
+            &mut driver,
+            event_idx,
+            ev,
+            "main",
+            &mut self.inspect.last_down,
+            &mut self.inspect.drag_target,
+            active_drag_out,
+            |_| Err(crate::MenuError::NotRunning),
+            |_| {},
+        )
+    }
+}
+
+#[test]
+fn live_inspect_resize_positive_and_negative_multi_step_land_at_exact_target() {
+    // Positive multi-step resize: 1280x820 + (100, 100) over 0.2s must land at 1380x920
+    // (never compounding intermediate offsets to ~2530x2070).
+    let pos_events = parse_input_events(
+        r#"{"jsonrpc":"2.0","id":1,"method":"input","params":{"type":"resize","dw":100,"dh":100,"dur":0.2}}"#,
+    );
+    assert!(pos_events.len() > 10, "expected multi-step eased resize, got {}", pos_events.len());
+    let mut rt = new_runtime((1280.0, 820.0), 2.0);
+    let mut inspect = HostInspectState::default();
+    let requested = {
+        let mut adapter = LiveResizeAdapter::new(&mut rt, &mut inspect);
+        let outcome = dispatch_inspect_window_batch(&mut adapter, 0, &pos_events)
+            .expect("positive resize batch succeeds");
+        assert_eq!(outcome.dispatched, pos_events.len());
+        adapter.requested
+    };
+    assert_eq!(requested.first().copied(), Some((1280.0, 820.0)));
+    assert_eq!(requested.last().copied(), Some((1380.0, 920.0)));
+    for pair in requested.windows(2) {
+        assert!(pair[1].0 >= pair[0].0 && pair[1].1 >= pair[0].1, "positive steps must be monotonic: {pair:?}");
+    }
+    assert_eq!(rt.core().window_viewport(), (1380.0, 920.0));
+    assert_eq!(rt.core().window_scale(), 2.0);
+
+    // Negative multi-step resize: 1280x820 + (-100, -100) over 0.2s must land at 1180x720
+    // (never collapsing to ~31x1).
+    let neg_events = parse_input_events(
+        r#"{"jsonrpc":"2.0","id":2,"method":"input","params":{"type":"resize","dw":-100,"dh":-100,"dur":0.2}}"#,
+    );
+    let mut rt_neg = new_runtime((1280.0, 820.0), 2.0);
+    let mut inspect_neg = HostInspectState::default();
+    let requested_neg = {
+        let mut adapter = LiveResizeAdapter::new(&mut rt_neg, &mut inspect_neg);
+        dispatch_inspect_window_batch(&mut adapter, 0, &neg_events)
+            .expect("negative resize batch succeeds");
+        adapter.requested
+    };
+    assert_eq!(requested_neg.first().copied(), Some((1280.0, 820.0)));
+    assert_eq!(requested_neg.last().copied(), Some((1180.0, 720.0)));
+    for pair in requested_neg.windows(2) {
+        assert!(pair[1].0 <= pair[0].0 && pair[1].1 <= pair[0].1, "negative steps must be monotonic: {pair:?}");
+    }
+    assert_eq!(rt_neg.core().window_viewport(), (1180.0, 720.0));
+
+    // Larger negative resize over 0.6s: 1280x820 + (-380, -200) must land at 900x620 (never 1x1).
+    let big_neg_events = parse_input_events(
+        r#"{"jsonrpc":"2.0","id":3,"method":"input","params":{"type":"resize","dw":-380,"dh":-200,"dur":0.6}}"#,
+    );
+    let mut rt_big_neg = new_runtime((1280.0, 820.0), 1.0);
+    let mut inspect_big_neg = HostInspectState::default();
+    {
+        let mut adapter = LiveResizeAdapter::new(&mut rt_big_neg, &mut inspect_big_neg);
+        dispatch_inspect_window_batch(&mut adapter, 0, &big_neg_events)
+            .expect("large negative resize batch succeeds");
+    }
+    assert_eq!(rt_big_neg.core().window_viewport(), (900.0, 620.0));
+}
+
+#[test]
+fn live_inspect_resize_matches_headless_step_resize_every_step() {
+    let events = parse_input_events(
+        r#"{"jsonrpc":"2.0","id":4,"method":"input","params":{"events":[
+            {"t":0.0,"type":"resize","dw":150,"dh":-80,"dur":0.2},
+            {"t":0.5,"type":"resize","dw":-90,"dh":140,"dur":0.15}
+        ]}}"#,
+    );
+    let mut live_rt = new_runtime((1000.0, 700.0), 1.5);
+    let mut headless_rt = new_runtime((1000.0, 700.0), 1.5);
+    let mut live_inspect = HostInspectState::default();
+    let mut headless_from = headless_rt.core().window_viewport();
+
+    for ev in &events {
+        let Kind::Resize(dw, dh) = ev.kind else {
+            panic!("expected only Resize events, got {:?}", ev.kind);
+        };
+        let mut requested = None;
+        apply_live_inspect_resize(
+            live_rt.core_mut(),
+            &mut live_inspect.resize_from,
+            (dw, dh),
+            |target| requested = Some(target),
+        );
+        step_resize(headless_rt.core_mut(), &mut headless_from, (dw, dh), 1.5);
+        assert_eq!(requested, Some(headless_rt.core().window_viewport()));
+        assert_eq!(live_rt.core().window_viewport(), headless_rt.core().window_viewport());
+    }
+    assert_eq!(live_rt.core().window_viewport(), (1060.0, 760.0));
+}
+
+#[test]
+fn live_inspect_resize_chained_batches_reanchor_each_gesture() {
+    let mut rt = new_runtime((1280.0, 820.0), 1.0);
+    let mut inspect = HostInspectState::default();
+
+    // Chained resize gestures inside a single batch.
+    let batch1 = parse_input_events(
+        r#"{"jsonrpc":"2.0","id":5,"method":"input","params":{"events":[
+            {"t":0.0,"type":"resize","dw":100,"dh":50,"dur":0.2},
+            {"t":0.5,"type":"resize","dw":-40,"dh":70,"dur":0.2},
+            {"t":1.0,"type":"resize","dw":0,"dh":-120,"dur":0.1}
+        ]}}"#,
+    );
+    {
+        let mut adapter = LiveResizeAdapter::new(&mut rt, &mut inspect);
+        dispatch_inspect_window_batch(&mut adapter, 0, &batch1)
+            .expect("chained resize batch succeeds");
+    }
+    assert_eq!(rt.core().window_viewport(), (1340.0, 820.0));
+
+    // A subsequent separate input request re-anchors from the updated viewport.
+    let batch2 = parse_input_events(
+        r#"{"jsonrpc":"2.0","id":6,"method":"input","params":{"type":"resize","dw":-140,"dh":80,"dur":0.2}}"#,
+    );
+    {
+        let mut adapter = LiveResizeAdapter::new(&mut rt, &mut inspect);
+        dispatch_inspect_window_batch(&mut adapter, 0, &batch2)
+            .expect("follow-up resize batch succeeds");
+    }
+    assert_eq!(rt.core().window_viewport(), (1200.0, 900.0));
+}
+
+#[test]
+fn live_inspect_resize_clamps_bounds_handles_lazy_anchor_and_os_rounding() {
+    // 1. Floor clamp at 1x1 when negative delta exceeds viewport.
+    let shrink_past_zero = parse_input_events(
+        r#"{"jsonrpc":"2.0","id":7,"method":"input","params":{"type":"resize","dw":-600,"dh":-500,"dur":0.1}}"#,
+    );
+    let mut rt = new_runtime((400.0, 300.0), 1.0);
+    let mut inspect = HostInspectState::default();
+    {
+        let mut adapter = LiveResizeAdapter::new(&mut rt, &mut inspect);
+        dispatch_inspect_window_batch(&mut adapter, 0, &shrink_past_zero)
+            .expect("floor-clamped resize succeeds");
+    }
+    assert_eq!(rt.core().window_viewport(), (1.0, 1.0));
+
+    // 2. Ceiling clamp at MAX_RESIZE_DIMENSION when positive delta overflows.
+    let grow_past_max = parse_input_events(
+        r#"{"jsonrpc":"2.0","id":8,"method":"input","params":{"type":"resize","dw":20000,"dh":20000,"dur":0.1}}"#,
+    );
+    {
+        let mut adapter = LiveResizeAdapter::new(&mut rt, &mut inspect);
+        dispatch_inspect_window_batch(&mut adapter, 0, &grow_past_max)
+            .expect("ceiling-clamped resize succeeds");
+    }
+    assert_eq!(rt.core().window_viewport(), (MAX_RESIZE_DIMENSION, MAX_RESIZE_DIMENSION));
+
+    // 3. Lazy anchor after an explicit window.resize clears `resize_from`.
+    rt.core_mut().set_viewport((800.0, 600.0), 1.0);
+    inspect.resize_from = None;
+    let raw_non_zero = [Ev { t: 0.0, kind: Kind::Resize(50.0, -25.0), pos: Pos::Rel(0.0, 0.0) }];
+    {
+        let mut adapter = LiveResizeAdapter::new(&mut rt, &mut inspect);
+        dispatch_inspect_window_batch(&mut adapter, 0, &raw_non_zero)
+            .expect("lazy-anchored resize succeeds");
+    }
+    assert_eq!(rt.core().window_viewport(), (850.0, 575.0));
+
+    // 4. Interleaved OS WindowEvent::Resized rounding between paced steps does not drift.
+    let paced_events = parse_input_events(
+        r#"{"jsonrpc":"2.0","id":9,"method":"input","params":{"type":"resize","dw":100,"dh":60,"dur":0.2}}"#,
+    );
+    let mut rt_paced = new_runtime((1280.0, 820.0), 1.0);
+    let mut inspect_paced = HostInspectState::default();
+    for ev in &paced_events {
+        let Kind::Resize(dw, dh) = ev.kind else {
+            panic!("expected Resize event");
+        };
+        apply_live_inspect_resize(
+            rt_paced.core_mut(),
+            &mut inspect_paced.resize_from,
+            (dw, dh),
+            |_| {},
+        );
+        // Simulate OS rounding the intermediate viewport to integer points.
+        let (w, h) = rt_paced.core().window_viewport();
+        rt_paced.core_mut().set_viewport((w.round(), h.round()), 1.0);
+    }
+    assert_eq!(rt_paced.core().window_viewport(), (1380.0, 880.0));
+
+    // 5. Overflowing f64->f32 infinity deltas still emit (0, 0) on step 0 to reset the anchor.
+    let overflow_events = parse_input_events(
+        r#"{"jsonrpc":"2.0","id":10,"method":"input","params":{"type":"resize","dw":1e300,"dh":-1e300,"dur":0.1}}"#,
+    );
+    assert!(matches!(overflow_events.first().map(|e| &e.kind), Some(Kind::Resize(dw, dh)) if (*dw, *dh) == (0.0, 0.0)));
+    rt.core_mut().set_viewport((500.0, 400.0), 1.0);
+    inspect.resize_from = Some((123.0, 456.0));
+    let first_requested = {
+        let mut adapter = LiveResizeAdapter::new(&mut rt, &mut inspect);
+        dispatch_inspect_window_batch(&mut adapter, 0, &overflow_events)
+            .expect("overflowing resize batch succeeds");
+        adapter.requested.first().copied()
+    };
+    assert_eq!(first_requested, Some((500.0, 400.0)));
+    assert_eq!(inspect.resize_from, Some((500.0, 400.0)));
+    assert_eq!(rt.core().window_viewport(), (MAX_RESIZE_DIMENSION, 1.0));
+}

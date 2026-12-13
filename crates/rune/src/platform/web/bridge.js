@@ -3527,7 +3527,8 @@ function applyKeyboardShift(h) {
     h.keyboardShiftY = shift;
     const value = shift > 0 ? `translate3d(0, ${-shift}px, 0)` : '';
     const sibling = h.canvas.previousElementSibling;
-    const targets = sibling?.hasAttribute?.('data-rune-cpu') ? [h.canvas, sibling, h.a11y] : [h.canvas, h.a11y];
+    const isUnderlayCpu = sibling?.hasAttribute?.('data-rune-cpu') && !sibling?.hasAttribute?.('data-rune-canvas');
+    const targets = isUnderlayCpu ? [h.canvas, sibling, h.a11y] : [h.canvas, h.a11y];
     if (h.webImages) targets.push(h.webImages);
     if (h.nativeViews) targets.push(h.nativeViews);
     for (const target of targets) target.style.transform = value;
@@ -6581,7 +6582,7 @@ export function destroy(h) {
     if (h.keyboardShiftY) {
         h.keyboardShiftY = 0;
         const sibling = h.canvas.previousElementSibling;
-        if (sibling?.hasAttribute?.('data-rune-cpu')) sibling.style.transform = '';
+        if (sibling?.hasAttribute?.('data-rune-cpu') && !sibling?.hasAttribute?.('data-rune-canvas')) sibling.style.transform = '';
         h.canvas.style.transform = '';
     }
     h.canvasObserver?.disconnect();

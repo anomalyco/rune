@@ -110,6 +110,7 @@ pub(crate) fn end_fast(last: fn()) -> ! {
             crate::platform::ready_signal::clear();
             crate::clipboard::shutdown();
             crate::tray::remove_all();
+            crate::native_menu::shutdown();
             if send(Event::Exited).contains(&Effect::Relaunch) {
                 relaunch::spawn();
             }

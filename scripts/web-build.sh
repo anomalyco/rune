@@ -589,6 +589,157 @@ validate_dual_gpu_features() {
     done
 }
 
+# Post-processes wasm-bindgen's generated `--target web` ES module so host pages restarting a
+# panicked or torn-down instance in place can drop the old module's references (`wasm`,
+# `wasmInstance`, `wasmModule`, and cached linear-memory typed-array views) via `releaseInstance()`
+# and turn `FinalizationRegistry` callbacks (`CLOSURE_DTORS` and wrapper finalizers) into no-ops
+# once `wasm` is cleared.
+patch_wasm_bindgen_release() {
+    local js_path=$1 dts_path=$2
+    [[ -f $js_path ]] || return 0
+    python3 - "$js_path" "$dts_path" <<'PY'
+import pathlib, re, sys
+
+js_path = pathlib.Path(sys.argv[1])
+dts_path = pathlib.Path(sys.argv[2]) if len(sys.argv) > 2 else None
+src = js_path.read_text(encoding="utf-8")
+
+RELEASE_VAR_RE = re.compile(
+    r"^(?:wasm(?:Instance|Module)?|__wbg_init_memory|cached[A-Za-z0-9_]*Memory[0-9]*)$"
+)
+
+
+def guard_finalization_registries(code: str) -> str:
+    marker = re.compile(r"new\s+FinalizationRegistry\s*\(")
+    out = []
+    pos = 0
+    for m in marker.finditer(code):
+        depth = 1
+        i = m.end()
+        quote = None
+        escaped = False
+        while i < len(code) and depth > 0:
+            ch = code[i]
+            if quote is not None:
+                if escaped:
+                    escaped = False
+                elif ch == "\\":
+                    escaped = True
+                elif ch == quote:
+                    quote = None
+            else:
+                if ch in ("'", '"', "`"):
+                    quote = ch
+                elif ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth -= 1
+            i += 1
+        if depth != 0:
+            continue
+        inner = code[m.end() : i - 1]
+        if "typeof wasm === 'undefined'" in inner:
+            continue
+        arrow = re.match(
+            r"^(\s*(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*=>\s*)([\s\S]*)$",
+            inner,
+        )
+        func = re.match(
+            r"^(\s*function(?:\s+[A-Za-z_$][\w$]*)?\s*\([^)]*\)\s*\{)([\s\S]*)$",
+            inner,
+        )
+        rewritten = None
+        if arrow:
+            head, body = arrow.group(1), arrow.group(2)
+            if body.startswith("{"):
+                rewritten = f"{head}{{ if (typeof wasm === 'undefined') return;{body[1:]}"
+            else:
+                rewritten = f"{head}{{ if (typeof wasm === 'undefined') return; return ({body.strip()}); }}"
+        elif func:
+            rewritten = f"{func.group(1)} if (typeof wasm === 'undefined') return;{func.group(2)}"
+        if rewritten is not None:
+            out.append(code[pos : m.end()])
+            out.append(rewritten)
+            out.append(")")
+            pos = i
+    out.append(code[pos:])
+    return "".join(out)
+
+
+def split_top_level_commas(decl_body: str) -> list[str]:
+    parts = []
+    start = 0
+    depth = 0
+    quote = None
+    escaped = False
+    for idx, ch in enumerate(decl_body):
+        if quote is not None:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == quote:
+                quote = None
+        else:
+            if ch in ("'", '"', "`"):
+                quote = ch
+            elif ch in "([{":
+                depth += 1
+            elif ch in ")]}":
+                depth = max(0, depth - 1)
+            elif ch == "," and depth == 0:
+                parts.append(decl_body[start:idx])
+                start = idx + 1
+    parts.append(decl_body[start:])
+    return parts
+
+
+def discover_release_bindings(code: str) -> list[str]:
+    declared = []
+    seen = set()
+    for match in re.finditer(r"(?m)^(?:let|var)\s+([^;]+);", code):
+        for item in split_top_level_commas(match.group(1)):
+            ident_match = re.match(r"^\s*([A-Za-z_$][\w$]*)", item)
+            if not ident_match:
+                continue
+            name = ident_match.group(1)
+            if RELEASE_VAR_RE.match(name) and name not in seen:
+                seen.add(name)
+                declared.append(name)
+    return declared
+
+
+if "export function releaseInstance(" not in src:
+    src = guard_finalization_registries(src)
+
+    resets = []
+    for name in discover_release_bindings(src):
+        value = "null" if name.startswith("cached") else "undefined"
+        resets.append(f"    {name} = {value};")
+
+    body = "\n".join(resets)
+    snippet = (
+        "\n// Drops module-scope WebAssembly instance and cached linear-memory view references so a\n"
+        "// host page restarting in place can let the old instance be garbage collected.\n"
+        "export function releaseInstance() {\n"
+        + (body + "\n" if body else "")
+        + "}\n"
+    )
+    if src and not src.endswith("\n"):
+        src += "\n"
+    src += snippet
+    js_path.write_text(src, encoding="utf-8")
+
+if dts_path is not None and dts_path.is_file():
+    dts = dts_path.read_text(encoding="utf-8")
+    if "export function releaseInstance(" not in dts:
+        if dts and not dts.endswith("\n"):
+            dts += "\n"
+        dts += "export function releaseInstance(): void;\n"
+        dts_path.write_text(dts, encoding="utf-8")
+PY
+}
+
 build_wasm_variant() {
     local out_name=$1 next_dir=$2 run_wasm_opt=$3 named_copy=$4
     shift 4
@@ -610,6 +761,7 @@ build_wasm_variant() {
     local bindgen=(--target web --out-dir "$next_dir" --out-name "$out_name")
     ($keep_names || $need_named_copy) || bindgen+=(--remove-name-section)
     wasm-bindgen "${bindgen[@]}" "$artifact" || return 1
+    patch_wasm_bindgen_release "$next_dir/${out_name}.js" "$next_dir/${out_name}.d.ts" || return 1
     if $run_wasm_opt; then
         local keep=()
         ($keep_names || $need_named_copy) && keep=(-g)

@@ -13,6 +13,7 @@ use crate::runtime::semantic::{SemanticHost, SemanticView};
 pub(super) struct Stamp {
     pub(super) commits: u64,
     pub(super) live_texts: u64,
+    pub(super) live_layout: u64,
     pub(super) scrolls: u64,
     pub(super) clip_geometry: Option<u64>,
     pub(super) text_fills: u64,
@@ -31,6 +32,32 @@ pub(super) struct Stamp {
     pub(super) spell_pause: u64,
 }
 
+impl Stamp {
+    /// True when every accessibility-visible stamp field matches except `animating`.
+    #[inline]
+    pub(super) fn matches_ignoring_animating(&self, other: &Self) -> bool {
+        Self { animating: other.animating, ..self.clone() } == *other
+    }
+}
+
+/// Compact signature of every node's drawn bounds, scale, zero-opacity visibility, and exiting
+/// state. Evaluated on emissions and when `Stamp::animating` flips with all other stamp fields
+/// equal, so paint-only animations flipping `animating: true -> false` never trigger a full walk.
+pub(super) fn drawn_geometry_sig(view: SemanticView<'_>) -> u64 {
+    let nodes = view.nodes();
+    let drawn = view.drawn();
+    let drawn_scale = view.drawn_scale();
+    let mut h = mix(drawn.len() as u64, u64::from(view.has_exiting()));
+    for (i, (d, n)) in drawn.iter().zip(nodes.iter()).enumerate() {
+        let xy = u64::from(d[0].to_bits()) | (u64::from(d[1].to_bits()) << 32);
+        let wh = u64::from(d[2].to_bits()) | (u64::from(d[3].to_bits()) << 32);
+        let scale_bits = drawn_scale.get(i).copied().unwrap_or(1.0).to_bits();
+        let flags = u64::from(n.vis.opacity <= 0.01) | (u64::from(view.is_exiting(n.id)) << 1);
+        h = mix(mix(mix(h, xy), wh), u64::from(scale_bits) ^ (flags << 32));
+    }
+    h
+}
+
 /// Identifies the node slice `A11yTree::stamp_nodes` and cached `El::a11y_clip` ranges were
 /// collected from.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -38,6 +65,7 @@ struct StampKeyId {
     commits: u64,
     nodes_gen: u64,
     live_texts: u64,
+    live_layout: u64,
     len: usize,
     at: usize,
 }
@@ -288,6 +316,7 @@ pub(super) fn compute(host: &mut SemanticHost<'_>) -> Stamp {
             commits: view.commits(),
             nodes_gen: view.nodes_gen(),
             live_texts: view.live_text_gen(),
+            live_layout: view.live_layout_gen(),
             len: nodes.len(),
             at: nodes.as_ptr() as usize,
         };
@@ -411,6 +440,7 @@ pub(super) fn compute(host: &mut SemanticHost<'_>) -> Stamp {
     Stamp {
         commits: view.commits(),
         live_texts: view.live_text_gen(),
+        live_layout: view.live_layout_gen(),
         scrolls,
         clip_geometry: clip_geom,
         text_fills,

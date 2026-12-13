@@ -22,6 +22,9 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, AnyProtocol, Bool, ClassBuilder, Sel};
 use objc2::{class, msg_send, sel};
 
+#[link(name = "AppKit", kind = "framework")]
+unsafe extern "C" {}
+
 #[link(name = "UserNotifications", kind = "framework")]
 unsafe extern "C" {}
 
@@ -500,6 +503,61 @@ pub(super) fn bring_to_front() {
         }
         let _: () = msg_send![app, activateIgnoringOtherApps: true];
     }
+}
+
+fn bundle_identifier() -> Option<String> {
+    // SAFETY: `NSBundle.mainBundle` and `bundleIdentifier` are thread-safe Foundation getters
+    // invoked inside an autorelease pool; pointers are checked for null before messaging.
+    objc2::rc::autoreleasepool(|_| unsafe {
+        let bundle_cls = AnyClass::get(c"NSBundle")?;
+        let bundle: *mut AnyObject = msg_send![bundle_cls, mainBundle];
+        if bundle.is_null() {
+            return None;
+        }
+        let id: *mut AnyObject = msg_send![bundle, bundleIdentifier];
+        string(id)
+    })
+}
+
+fn open_workspace_url(url: &str) -> Result<(), super::OpenSettingsError> {
+    // SAFETY: `NSURL`, `NSString`, and `NSWorkspace.sharedWorkspace` are standard Foundation /
+    // AppKit classes invoked inside an autorelease pool; every returned pointer is checked for
+    // null before messaging.
+    objc2::rc::autoreleasepool(|_| unsafe {
+        let ns_url_cls = AnyClass::get(c"NSURL")
+            .ok_or_else(|| super::OpenSettingsError::Failed("NSURL unavailable".into()))?;
+        let ns_str = ns(url);
+        if ns_str.is_null() {
+            return Err(super::OpenSettingsError::Failed(
+                "NSString allocation failed".into(),
+            ));
+        }
+        let ns_url: *mut AnyObject = msg_send![ns_url_cls, URLWithString: ns_str];
+        if ns_url.is_null() {
+            return Err(super::OpenSettingsError::Failed(
+                "NSURL.URLWithString: returned nil".into(),
+            ));
+        }
+        let ws_cls = AnyClass::get(c"NSWorkspace")
+            .ok_or_else(|| super::OpenSettingsError::Failed("NSWorkspace unavailable".into()))?;
+        let workspace: *mut AnyObject = msg_send![ws_cls, sharedWorkspace];
+        if workspace.is_null() {
+            return Err(super::OpenSettingsError::Failed("NSWorkspace unavailable".into()));
+        }
+        let opened: Bool = msg_send![workspace, openURL: ns_url];
+        if opened.as_bool() {
+            Ok(())
+        } else {
+            Err(super::OpenSettingsError::Failed(
+                "NSWorkspace could not open notification settings".into(),
+            ))
+        }
+    })
+}
+
+pub(super) fn open_settings() -> Result<(), super::OpenSettingsError> {
+    let bundle_id = bundle_identifier();
+    super::settings::dispatch_macos_open_settings(bundle_id.as_deref(), open_workspace_url)
 }
 
 #[cfg(test)]

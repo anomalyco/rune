@@ -29,6 +29,7 @@ mod files;
 mod paint;
 mod user;
 mod window;
+pub(in crate::window) use a11y::A11yTurnState;
 pub(in crate::window) use window::window_key_fallback;
 #[cfg(test)]
 pub(in crate::window) use paint::clear_quiet_on_expose;

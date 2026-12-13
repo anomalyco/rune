@@ -244,6 +244,7 @@ impl Host {
         for effect in effects {
             if let Effect::RenderDragFrame { size } = effect {
                 if self.execute_render_drag_frame(size) {
+                    self.a11y_turn.note_drawn(self.frame_reports.last_seq());
                     handled = true;
                 } else {
                     self.reconfigure_surface_after_redraw_fallback(prev_surface_size);

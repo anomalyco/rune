@@ -1,0 +1,309 @@
+//! Shared menu-snapshot storage, validation, lookup, and typed action dispatch.
+
+use std::sync::{Arc, Mutex};
+
+use crate::app::Shared;
+use crate::machine::{Attempt, Seq};
+use crate::{AppHandle, Tx};
+
+use super::{
+    Description, EntryKind, Location, MenuAction, MenuError, MenuItem, NATIVE_SUPPORTED,
+};
+
+/// Whether an App's window is running, and whether it runs with no native menu bar.
+pub(super) enum Presence {
+    /// No window of the App runs: `set_menu` says NotRunning and a click goes nowhere.
+    Absent,
+    /// A window runs. Headless runs the menu actions on the state thread with no bar.
+    Running { headless: bool },
+}
+
+impl Presence {
+    pub(super) fn running(&self) -> bool {
+        matches!(self, Self::Running { .. })
+    }
+
+    pub(super) fn headless(&self) -> bool {
+        matches!(self, Self::Running { headless: true })
+    }
+}
+
+pub(super) struct CoreState {
+    pub(super) descriptions: Vec<Description>,
+    /// Incremented whenever `descriptions` is cleared without holding the typed actions lock, so
+    /// the typed table discards stale actions before its next read or write.
+    clear_gen: u64,
+    /// Each new set of items is a new attempt: a click on an item from an earlier set, or a
+    /// guard that drained one, is stale. It is the version of `descriptions`, so it outlives a run.
+    pub(super) revision: Seq,
+    pub(super) presence: Presence,
+    pub(super) errors: Vec<MenuError>,
+}
+
+impl CoreState {
+    pub(super) fn clear(&mut self) {
+        self.descriptions.clear();
+        self.clear_gen += 1;
+    }
+
+    fn check_set(&self, descriptions: &[Description]) -> Result<(), MenuError> {
+        if !NATIVE_SUPPORTED && !self.presence.headless() {
+            return Err(MenuError::Unsupported);
+        }
+        if !self.presence.running() {
+            return Err(MenuError::NotRunning);
+        }
+        validate(descriptions)
+    }
+}
+
+pub(super) struct HubCore {
+    pub(super) state: Mutex<CoreState>,
+}
+
+impl Default for HubCore {
+    fn default() -> Self {
+        Self {
+            state: Mutex::new(CoreState {
+                descriptions: Vec::new(),
+                clear_gen: 0,
+                revision: Seq::default(),
+                presence: Presence::Absent,
+                errors: Vec::new(),
+            }),
+        }
+    }
+}
+
+impl HubCore {
+    pub(super) fn take_errors(&self) -> Vec<MenuError> {
+        std::mem::take(&mut crate::sync::lock_unpoisoned(&self.state).errors)
+    }
+}
+
+pub(crate) struct Hub<S> {
+    pub(super) core: Arc<HubCore>,
+    pub(super) actions: Mutex<(u64, Vec<MenuAction<S>>)>,
+}
+
+impl<S> Default for Hub<S> {
+    fn default() -> Self {
+        Self { core: Arc::default(), actions: Mutex::new((0, Vec::new())) }
+    }
+}
+
+impl<S> Hub<S> {
+    pub(super) fn push(&self, item: MenuItem<S>) {
+        let mut new_actions = Vec::new();
+        let description = item.split(&mut new_actions);
+        let dropped_actions = {
+            let mut state = crate::sync::lock_unpoisoned(&self.core.state);
+            let mut actions = crate::sync::lock_unpoisoned(&self.actions);
+            let cleared = if actions.0 != state.clear_gen {
+                actions.0 = state.clear_gen;
+                std::mem::take(&mut actions.1)
+            } else {
+                Vec::new()
+            };
+            state.descriptions.push(description);
+            actions.1.extend(new_actions);
+            state.revision.next();
+            cleared
+        };
+        drop(dropped_actions);
+    }
+
+    pub(super) fn set(
+        &self,
+        descriptions: Vec<Description>,
+        new_actions: Vec<MenuAction<S>>,
+    ) -> Result<(), MenuError> {
+        let (old_descriptions, old_actions) = {
+            let mut state = crate::sync::lock_unpoisoned(&self.core.state);
+            state.check_set(&descriptions)?;
+            let mut actions = crate::sync::lock_unpoisoned(&self.actions);
+            let old_descriptions = std::mem::replace(&mut state.descriptions, descriptions);
+            let old_actions = std::mem::replace(&mut *actions, (state.clear_gen, new_actions)).1;
+            state.revision.next();
+            (old_descriptions, old_actions)
+        };
+        drop((old_descriptions, old_actions));
+        Ok(())
+    }
+
+    fn resolve_action(&self, revision: Attempt, id: &str) -> Option<MenuAction<S>> {
+        let state = crate::sync::lock_unpoisoned(&self.core.state);
+        if !state.presence.running() || state.revision.current() != revision {
+            return None;
+        }
+        let (index, _) = lookup(&state, id).ok()?;
+        let actions = crate::sync::lock_unpoisoned(&self.actions);
+        (actions.0 == state.clear_gen).then(|| actions.1.get(index).cloned()).flatten()
+    }
+}
+
+pub(super) fn validate(descriptions: &[Description]) -> Result<(), MenuError> {
+    // App-defined menu item ids (trusted internal keys): Fx hashing, membership only.
+    let mut ids =
+        rustc_hash::FxHashSet::with_capacity_and_hasher(descriptions.len(), Default::default());
+    let mut has_about = false;
+    validate_entries(descriptions, false, &mut ids, &mut has_about)
+}
+
+fn validate_entries<'a>(
+    descriptions: &'a [Description],
+    nested: bool,
+    ids: &mut rustc_hash::FxHashSet<&'a str>,
+    has_about: &mut bool,
+) -> Result<(), MenuError> {
+    for d in descriptions {
+        if nested {
+            if d.meta.location != Location::App {
+                return Err(MenuError::Invalid("submenu item cannot set menu or dock".into()));
+            }
+            if d.meta.replaces_about {
+                return Err(MenuError::Invalid("about item must be in the app menu".into()));
+            }
+        } else {
+            if matches!(&d.meta.location, Location::Named(title) if title.trim().is_empty()) {
+                return Err(MenuError::Invalid("empty menu title".into()));
+            }
+            if d.meta.replaces_about {
+                if d.meta.location != Location::App {
+                    return Err(MenuError::Invalid("about item must be in the app menu".into()));
+                }
+                if d.meta.after.is_some() {
+                    return Err(MenuError::Invalid("about item cannot use after".into()));
+                }
+                if d.meta.alternate {
+                    return Err(MenuError::Invalid("about item cannot be an alternate".into()));
+                }
+                if *has_about {
+                    return Err(MenuError::Invalid("duplicate about item".into()));
+                }
+                *has_about = true;
+            }
+        }
+        match &d.kind {
+            EntryKind::Separator => {}
+            EntryKind::Action => {
+                if d.meta.id.trim().is_empty() || d.meta.title.trim().is_empty() {
+                    return Err(MenuError::Invalid("empty id or title".into()));
+                }
+                if !ids.insert(d.meta.id.as_str()) {
+                    return Err(MenuError::Invalid(format!("duplicate id {}", d.meta.id)));
+                }
+            }
+            EntryKind::Submenu(children) => {
+                if d.meta.title.trim().is_empty() {
+                    return Err(MenuError::Invalid("empty submenu title".into()));
+                }
+                validate_entries(children, true, ids, has_about)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+struct LeafMatch<'a> {
+    index: usize,
+    id: &'a str,
+    enabled: bool,
+}
+
+fn walk_leaves<'a>(
+    entries: &'a [Description],
+    ancestors_enabled: bool,
+    next_index: &mut usize,
+    visit: &mut impl FnMut(usize, &'a Description, bool),
+) {
+    for d in entries {
+        match &d.kind {
+            EntryKind::Separator => {}
+            EntryKind::Action => {
+                let index = *next_index;
+                *next_index += 1;
+                visit(index, d, ancestors_enabled && d.meta.enabled);
+            }
+            EntryKind::Submenu(children) => {
+                walk_leaves(children, ancestors_enabled && d.meta.enabled, next_index, visit);
+            }
+        }
+    }
+}
+
+fn lookup(state: &CoreState, selector: &str) -> Result<(usize, String), MenuError> {
+    if !state.presence.running() {
+        return Err(MenuError::NotRunning);
+    }
+    let mut by_id: Option<LeafMatch<'_>> = None;
+    let mut by_title: Option<LeafMatch<'_>> = None;
+    let mut title_ambiguous = false;
+    let mut next_index = 0;
+    walk_leaves(&state.descriptions, true, &mut next_index, &mut |index, d, enabled| {
+        if by_id.is_none() && d.meta.id == selector {
+            by_id = Some(LeafMatch { index, id: &d.meta.id, enabled });
+        }
+        if d.meta.title == selector {
+            if by_title.is_some() {
+                title_ambiguous = true;
+            } else {
+                by_title = Some(LeafMatch { index, id: &d.meta.id, enabled });
+            }
+        }
+    });
+    let found = if let Some(found) = by_id {
+        found
+    } else if title_ambiguous {
+        return Err(MenuError::AmbiguousTitle(selector.into()));
+    } else {
+        by_title.ok_or_else(|| MenuError::UnknownItem(selector.into()))?
+    };
+    if !found.enabled {
+        return Err(MenuError::Disabled(selector.into()));
+    }
+    Ok((found.index, found.id.to_owned()))
+}
+
+pub(super) type Dispatch = Arc<dyn Fn(Attempt, String) + Send + Sync>;
+
+pub(super) fn enqueue_core(
+    core: &HubCore,
+    dispatch: &dyn Fn(Attempt, String),
+    selector: &str,
+    expected: Option<Attempt>,
+) -> Result<(), MenuError> {
+    let state = crate::sync::lock_unpoisoned(&core.state);
+    let revision = state.revision.current();
+    if expected.is_some_and(|r| r != revision) {
+        return Ok(());
+    }
+    let (_, id) = lookup(&state, selector)?;
+    drop(state);
+    dispatch(revision, id);
+    Ok(())
+}
+
+pub(super) fn dispatch_typed<S: 'static>(shared: &Arc<Shared<S>>, revision: Attempt, id: String) {
+    let weak = Arc::downgrade(shared);
+    AppHandle { shared: shared.clone() }.update(move |s, tx| {
+        let Some(shared) = weak.upgrade() else { return };
+        if let Some(action) = shared.menus.resolve_action(revision, &id) {
+            // A menu pick or key equivalent is user input traveling via `AppHandle::update`;
+            // ask for motion so it animates like `on_press`/`on_key` unless the handler opts out
+            // with `tx.instant()` or `tx.settle()`.
+            tx.animated();
+            action.call(s, tx);
+        }
+    });
+}
+
+#[cfg(test)]
+pub(crate) fn fire<S: 'static>(shared: &Arc<Shared<S>>, selector: &str) -> Result<(), MenuError> {
+    enqueue_core(
+        &shared.menus.core,
+        &|revision, id| dispatch_typed(shared, revision, id),
+        selector,
+        None,
+    )
+}

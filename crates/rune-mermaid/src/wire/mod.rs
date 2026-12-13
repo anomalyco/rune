@@ -24,6 +24,8 @@ pub(crate) use encode::{encode_scene_result, encode_style_request, encode_svg_re
 
 /// Magic prefix identifying version 1 of the Mermaid binary wire format.
 pub(crate) const WIRE_MAGIC: [u8; 4] = *b"MD01";
+/// Magic prefix identifying version 2 style requests carrying custom `FlowchartGeometry`.
+pub(crate) const WIRE_MAGIC_V2: [u8; 4] = *b"MD02";
 
 pub(crate) const KIND_STYLE_REQ: u8 = 1;
 pub(crate) const KIND_SCENE_RES: u8 = 2;

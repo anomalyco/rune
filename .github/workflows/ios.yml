@@ -16,6 +16,7 @@ on:
       - "crates/rune-paint/**"
       - "crates/rune-present/**"
       - "crates/rune-render/**"
+      - "crates/rune-speech/**"
       - "examples/ios-hello/**"
       - "ios/**"
       - "scripts/ios-*"
@@ -33,6 +34,7 @@ on:
       - "crates/rune-paint/**"
       - "crates/rune-present/**"
       - "crates/rune-render/**"
+      - "crates/rune-speech/**"
       - "examples/ios-hello/**"
       - "ios/**"
       - "scripts/ios-*"
@@ -72,7 +74,8 @@ jobs:
       - name: Check iOS device target (aarch64-apple-ios)
         run: >-
           cargo check --target aarch64-apple-ios
-          -p rune -p rune-core -p rune-paint -p rune-present -p rune-render -p rune-gpu -p rune-image -p rune-text -p rune-transfer -p ios-hello
+          -p rune -p rune-core -p rune-paint -p rune-present -p rune-render -p rune-gpu -p rune-image -p rune-speech -p rune-text -p rune-transfer -p ios-hello
+          --features rune/speech
       - name: Test ios/RuneView Swift package (host unit tests)
         working-directory: ios/RuneView
         run: |

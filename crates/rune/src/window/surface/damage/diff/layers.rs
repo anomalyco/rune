@@ -1,4 +1,7 @@
-use crate::render::{Instance, Kind, LAYER_FADE_STOPS_PARAM, LAYER_MASK_PARAM};
+use crate::render::{
+    Instance, Kind, LAYER_DROP_SHADOW_PARAM, LAYER_FADE_STOPS_PARAM, LAYER_MASK_PARAM,
+    LAYER_MOTION_BLUR_PARAM, layer_blur,
+};
 
 use super::super::occlude;
 use super::{
@@ -316,8 +319,21 @@ pub(super) fn step_layer_stack(inst: &Instance, h: u64, base_depth: &mut i32, st
     }
 }
 
+#[inline]
+fn layer_is_spatial(inst: &Instance) -> bool {
+    !inst.rect.iter().all(|v| v.is_finite())
+        || !inst.clip.iter().all(|v| v.is_finite())
+        || !inst.params[2].is_finite()
+        || layer_blur::sigma(inst.params[2]) > 0.0
+        || inst.layer_transform().is_some()
+        || inst.params[3] == LAYER_MOTION_BLUR_PARAM
+        || inst.params[3] == LAYER_DROP_SHADOW_PARAM
+}
+
 /// Adds the clipped bounds of every instance inside each changed `Kind::Layer` scope in
-/// `full[start..start + hashes.len()]`. Returns `false` if a changed layer is unclosed.
+/// `full[start..start + hashes.len()]`, and expands any changed child (layer or leaf) enclosed
+/// inside an unchanged spatial ancestor layer through that ancestor's full transformed and padded
+/// scope. Returns `false` if a changed/enclosing layer is unclosed or non-finite.
 pub(super) fn expand_changed_layers(
     full: &[Instance],
     start: usize,
@@ -327,26 +343,109 @@ pub(super) fn expand_changed_layers(
     clip_stack: &mut Vec<[u32; 4]>,
     each: &mut Vec<[u32; 4]>,
 ) -> bool {
+    // Track open `(layer_idx, is_spatial)` ancestors starting from any unclosed layers in
+    // `full[..start]` so changed children inside an unchanged spatial parent expand through it.
+    let mut open_layers: Vec<(usize, bool)> = Vec::new();
+    for (k, inst) in full[..start].iter().enumerate() {
+        match inst.kind() {
+            Some(Kind::Layer) => open_layers.push((k, layer_is_spatial(inst))),
+            Some(Kind::LayerEnd) => {
+                if open_layers.pop().is_none() {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
     let mut i = 0;
     while i < hashes.len() {
         let idx = start + i;
-        if full[idx].kind() == Some(Kind::Layer) && counts[&hashes[i]].0 != 0 {
-            let Some(end_idx) = push_layer_scope_bounds(full, idx, size, clip_stack, each) else {
+        let inst = &full[idx];
+        let changed = counts[&hashes[i]].0 != 0;
+        let spatial_anc = open_layers.iter().position(|&(_, sp)| sp);
+        if changed && let Some(anc_pos) = spatial_anc {
+            let anc_idx = open_layers[anc_pos].0;
+            let Some(end_idx) = push_layer_scope_bounds(full, anc_idx, size, clip_stack, each) else {
                 return false;
             };
-            // Everything inside `idx..=end_idx` (including any nested changed layers) is
-            // already covered; jump past it so each instance is scanned at most once.
+            open_layers.truncate(anc_pos);
             i = (end_idx + 1).saturating_sub(start);
-        } else {
-            i += 1;
+            continue;
+        }
+        match inst.kind() {
+            Some(Kind::Layer) if changed => {
+                let Some(end_idx) = push_layer_scope_bounds(full, idx, size, clip_stack, each) else {
+                    return false;
+                };
+                // Everything inside `idx..=end_idx` (including any nested changed layers) is
+                // already covered; jump past it so each instance is scanned at most once.
+                i = (end_idx + 1).saturating_sub(start);
+            }
+            Some(Kind::Layer) => {
+                open_layers.push((idx, layer_is_spatial(inst)));
+                i += 1;
+            }
+            Some(Kind::LayerEnd) => {
+                open_layers.pop();
+                i += 1;
+            }
+            _ => {
+                i += 1;
+            }
         }
     }
     true
 }
 
+#[inline]
+fn union_f32_edges(a: Option<[f32; 4]>, b: [f32; 4]) -> Option<[f32; 4]> {
+    if b[2] <= b[0] || b[3] <= b[1] {
+        return a;
+    }
+    Some(match a {
+        Some(prev) => [prev[0].min(b[0]), prev[1].min(b[1]), prev[2].max(b[2]), prev[3].max(b[3])],
+        None => b,
+    })
+}
+
+#[inline]
+fn padded_edges_to_u32(edges: [f32; 4], pad: f32, size: (u32, u32)) -> Option<[u32; 4]> {
+    if !edges.iter().all(|v| v.is_finite()) || edges[2] <= edges[0] || edges[3] <= edges[1] {
+        return None;
+    }
+    let x0 = (edges[0] - pad).floor().clamp(0.0, size.0 as f32);
+    let y0 = (edges[1] - pad).floor().clamp(0.0, size.1 as f32);
+    let x1 = (edges[2] + pad).ceil().clamp(0.0, size.0 as f32);
+    let y1 = (edges[3] + pad).ceil().clamp(0.0, size.1 as f32);
+    (x1 > x0 && y1 > y0).then_some([x0 as u32, y0 as u32, x1 as u32, y1 as u32])
+}
+
+#[derive(Clone, Copy)]
+struct ScopeFrame {
+    idx: usize,
+    edges: Option<[f32; 4]>,
+    has_spatial: bool,
+}
+
+impl ScopeFrame {
+    #[inline]
+    fn from_layer(idx: usize, inst: &Instance) -> Self {
+        let edges = (inst.rect[2] > 0.0 && inst.rect[3] > 0.0).then_some([
+            inst.rect[0],
+            inst.rect[1],
+            inst.rect[0] + inst.rect[2],
+            inst.rect[1] + inst.rect[3],
+        ]);
+        Self { idx, edges, has_spatial: false }
+    }
+}
+
 /// Walks from `Kind::Layer` at `full[begin]` to its matching `Kind::LayerEnd`, pushing the
-/// bounds of every instance in the scope intersected with the active layer clip stack.
-/// Returns the index of the matching `Kind::LayerEnd`, or `None` if unclosed.
+/// clipped bounds of every instance in the scope and, for any spatial layer (`turn`/`affine`/
+/// `perspective`, `blur`, `motion_blur`, or `drop_shadow`), expanding its scope rects to both
+/// padded `local_bounds` and transformed/padded `screen_bounds` so `Damage::plan` covers old and
+/// new screen footprints when a spatial layer mutates. Returns the index of the matching
+/// `Kind::LayerEnd`, or `None` if unclosed or non-finite.
 fn push_layer_scope_bounds(
     full: &[Instance],
     begin: usize,
@@ -355,11 +454,16 @@ fn push_layer_scope_bounds(
     each: &mut Vec<[u32; 4]>,
 ) -> Option<usize> {
     clip_stack.clear();
-    let outer_clip = clip_bounds(full[begin].clip, size);
+    let first = &full[begin];
+    let outer_clip = clip_bounds(first.clip, size);
     clip_stack.push(outer_clip);
-    if let Some(r) = bounds(&full[begin], size).and_then(|r| intersect_rect(r, outer_clip)) {
+    if let Some(r) = bounds(first, size).and_then(|r| intersect_rect(r, outer_clip)) {
         each.push(r);
     }
+    let mut frames = [ScopeFrame { idx: 0, edges: None, has_spatial: false }; 32];
+    frames[0] = ScopeFrame::from_layer(begin, first);
+    let mut frame_len = 1usize;
+    let mut frame_overflow: Vec<ScopeFrame> = Vec::new();
     for (k, inst) in full.iter().enumerate().skip(begin + 1) {
         match inst.kind() {
             Some(Kind::Layer) => {
@@ -369,9 +473,88 @@ fn push_layer_scope_bounds(
                 if let Some(r) = bounds(inst, size).and_then(|r| intersect_rect(r, next_clip)) {
                     each.push(r);
                 }
+                let entry = ScopeFrame::from_layer(k, inst);
+                if frame_overflow.is_empty() && frame_len < frames.len() {
+                    frames[frame_len] = entry;
+                    frame_len += 1;
+                } else {
+                    frame_overflow.push(entry);
+                }
             }
             Some(Kind::LayerEnd) => {
                 clip_stack.pop();
+                let frame = if let Some(entry) = frame_overflow.pop() {
+                    entry
+                } else {
+                    frame_len -= 1;
+                    frames[frame_len]
+                };
+                let layer = &full[frame.idx];
+                if !layer.rect.iter().all(|v| v.is_finite())
+                    || !layer.clip.iter().all(|v| v.is_finite())
+                    || !layer.params[2].is_finite()
+                {
+                    return None;
+                }
+                let sigma = layer_blur::sigma(layer.params[2]);
+                let turn = layer.layer_transform();
+                let is_mb = layer.params[3] == LAYER_MOTION_BLUR_PARAM;
+                let is_ds = layer.params[3] == LAYER_DROP_SHADOW_PARAM;
+                let spatial = sigma > 0.0 || turn.is_some() || is_mb || is_ds || frame.has_spatial;
+                let mut propagated = frame.edges;
+                if spatial {
+                    if is_ds {
+                        if size.0 > 0 && size.1 > 0 {
+                            each.push([0, 0, size.0, size.1]);
+                            propagated = Some([0.0, 0.0, size.0 as f32, size.1 as f32]);
+                        }
+                    } else {
+                        if let Some(lt) = turn
+                            && !lt.is_finite()
+                        {
+                            return None;
+                        }
+                        if let Some(mut raw) = frame.edges {
+                            if !raw.iter().all(|v| v.is_finite()) {
+                                return None;
+                            }
+                            let pad = (if sigma > 0.0 { (3.0 * sigma).ceil() } else { 0.0 })
+                                + if is_mb { rune_render::MAX_MOTION_BLUR_RADIUS } else { 0.0 };
+                            if pad > 0.0 {
+                                raw = [raw[0] - pad, raw[1] - pad, raw[2] + pad, raw[3] + pad];
+                            }
+                            if let Some(local_r) = padded_edges_to_u32(raw, 1.0, size) {
+                                each.push(local_r);
+                            }
+                            let screen = match turn {
+                                Some(lt) => {
+                                    let tb = lt.forward_bounds(raw);
+                                    if !tb.iter().all(|v| v.is_finite()) {
+                                        return None;
+                                    }
+                                    tb
+                                }
+                                None => raw,
+                            };
+                            if let Some(screen_r) = padded_edges_to_u32(screen, 1.0, size) {
+                                each.push(screen_r);
+                            }
+                            propagated = union_f32_edges(Some(raw), screen);
+                        }
+                    }
+                }
+                if let Some(parent) = frame_overflow.last_mut() {
+                    if let Some(e) = propagated {
+                        parent.edges = union_f32_edges(parent.edges, e);
+                    }
+                    parent.has_spatial |= spatial;
+                } else if frame_len > 0 {
+                    let parent = &mut frames[frame_len - 1];
+                    if let Some(e) = propagated {
+                        parent.edges = union_f32_edges(parent.edges, e);
+                    }
+                    parent.has_spatial |= spatial;
+                }
                 if clip_stack.is_empty() {
                     return Some(k);
                 }
@@ -381,8 +564,20 @@ fn push_layer_scope_bounds(
                 if let Some(r) = bounds(inst, size).and_then(|r| intersect_rect(r, active_clip)) {
                     each.push(r);
                 }
+                if let Some((x0, y0, x1, y1)) = inst.damage_quad_bounds() {
+                    let top = if let Some(parent) = frame_overflow.last_mut() {
+                        parent
+                    } else {
+                        &mut frames[frame_len - 1]
+                    };
+                    top.edges = union_f32_edges(top.edges, [x0, y0, x1, y1]);
+                }
             }
         }
     }
     None
 }
+
+#[cfg(test)]
+#[path = "layers_tests.rs"]
+mod tests;

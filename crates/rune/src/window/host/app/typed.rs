@@ -523,7 +523,7 @@ impl<S: 'static> WindowApp for TypedWindowApp<S> {
                 menus.drain();
             }
         }
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", all(target_os = "linux", feature = "dbus")))]
         self.rt.core_mut().set_has_native_menubar(menus.has_native_menubar());
     }
 
@@ -537,7 +537,7 @@ impl<S: 'static> WindowApp for TypedWindowApp<S> {
             updated |= changed;
             menus.drain();
         });
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", all(target_os = "linux", feature = "dbus")))]
         {
             let before = self.rt.core().needs_commit();
             self.rt.core_mut().set_has_native_menubar(menus.has_native_menubar());

@@ -30,16 +30,79 @@ pub(crate) enum SyncOutcome {
     TimedOut,
 }
 
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+type LiveDisplayMap =
+    rustc_hash::FxHashMap<usize, std::sync::Arc<std::sync::atomic::AtomicBool>>;
+
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+static LIVE_DISPLAYS: std::sync::OnceLock<std::sync::Mutex<LiveDisplayMap>> =
+    std::sync::OnceLock::new();
+
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+fn live_displays() -> &'static std::sync::Mutex<LiveDisplayMap> {
+    LIVE_DISPLAYS.get_or_init(|| std::sync::Mutex::new(rustc_hash::FxHashMap::default()))
+}
+
+/// Returns the generation-scoped liveness token (`true` while alive, flipped to `false` by
+/// [`mark_display_dead`]) for the currently live Wayland `wl_display` at `display_ptr`.
+///
+/// Foreign-display proxy holders capture this token at bind time so a clean
+/// `wl_display_disconnect` (where `conn.backend().last_error()` stays `None`) marks every
+/// holder for that generation dead permanently, even if a later `wl_display` reuses the same
+/// heap address.
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+pub(crate) fn display_liveness(display_ptr: usize) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+    if display_ptr == 0 {
+        return std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    }
+    let mut map = live_displays().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    map.entry(display_ptr)
+        .or_insert_with(|| std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)))
+        .clone()
+}
+
+/// Registers a freshly opened live Wayland `wl_display` at `display_ptr` with a brand-new
+/// `Arc<AtomicBool>(true)` generation token. Any prior token at the same address is flipped to
+/// `false` so stale holders never resurrect across address reuse.
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+pub(crate) fn mark_display_live(
+    display_ptr: usize,
+) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+    if display_ptr == 0 {
+        return std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    }
+    let token = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let prev = {
+        let mut map = live_displays().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        map.insert(display_ptr, token.clone())
+    };
+    if let Some(old) = prev {
+        old.store(false, std::sync::atomic::Ordering::Release);
+    }
+    token
+}
+
 /// Marks every global Wayland helper installed for `display_ptr` dead so `Drop` and surviving
 /// guards skip `libwayland-client` teardown after a fatal display error or once winit closes
 /// `wl_display`.
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
 pub(crate) fn mark_display_dead(display_ptr: usize) {
+    if display_ptr != 0 {
+        let removed = {
+            let mut map = live_displays().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            map.remove(&display_ptr)
+        };
+        if let Some(token) = removed {
+            token.store(false, std::sync::atomic::Ordering::Release);
+        }
+    }
     crate::platform::layer_shell::SharedGlobals::mark_display_dead(display_ptr);
     crate::platform::wayland::drop::mark_display_dead(display_ptr);
     crate::platform::wayland::popup::wire::mark_display_dead(display_ptr);
     crate::platform::wayland::serial::wire::mark_display_dead(display_ptr);
     crate::platform::wayland::transient::mark_display_dead(display_ptr);
+    crate::platform::wayland::primary_selection::wire::mark_display_dead(display_ptr);
+    crate::platform::wayland::presentation::wire::mark_display_dead(display_ptr);
     #[cfg(all(any(test, feature = "native-file-dialog"), target_os = "linux"))]
     crate::platform::wayland::foreign::wire::mark_display_dead(display_ptr);
 }

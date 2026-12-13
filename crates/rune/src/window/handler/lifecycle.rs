@@ -365,7 +365,10 @@ impl Windows {
             matches!(step, app_events::ExitStep::Orderly { relaunch: true }),
             || {
                 #[cfg(not(target_arch = "wasm32"))]
-                crate::tray::remove_all();
+                {
+                    crate::tray::remove_all();
+                    crate::native_menu::shutdown();
+                }
             },
             || {
                 self.session_lock.release_wayland();

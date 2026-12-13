@@ -281,6 +281,11 @@ impl Host {
             // Wayland has no hidden toplevel: unmap by destroying, recreate on open.
             self.notify_window_released();
             self.reset_frame_presented();
+            #[cfg(all(target_os = "linux", feature = "dbus"))]
+            {
+                self.menus.detach_window();
+                self.app.rt_mut().set_has_native_menubar(false);
+            }
             self.win = None;
             self.clear_native_handle();
             let rt = self.app.rt_mut();

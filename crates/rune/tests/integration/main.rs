@@ -110,6 +110,7 @@ mod selection_toolbar;
 mod setup_measure;
 mod shape_compound;
 mod shape_fade;
+mod speech;
 mod spellcheck;
 mod srgb_blend_runtime;
 mod srgb_default;

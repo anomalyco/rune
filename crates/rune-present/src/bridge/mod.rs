@@ -277,6 +277,8 @@ pub struct PresentBridge {
     pending_pose_wheel: bool,
     /// Set lazily when a wheel/trackpad gesture targets an unarmed pose-eligible retained viewport.
     lazy_pose_arm: pose::LazyPoseArmRequest,
+    /// Tracks consecutive arm-then-reject cycles with zero admitted `PoseOnly` frames.
+    pose_arm_yield: pose::PoseArmYield,
     /// Monotonic revision bumped whenever `base_instances` is saved on a normal commit.
     base_stream_rev: u64,
     /// Last `base_stream_rev` for which host arming was already attempted (prevents re-arming on
@@ -390,6 +392,7 @@ impl PresentBridge {
             pose_telemetry: PoseTelemetry::default(),
             pending_pose_wheel: false,
             lazy_pose_arm: pose::LazyPoseArmRequest::Idle,
+            pose_arm_yield: pose::PoseArmYield::Healthy,
             base_stream_rev: 0,
             last_arm_attempted_rev: 0,
             pose_burst_needs_hover_refresh: false,

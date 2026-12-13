@@ -631,13 +631,14 @@ fn stream_motion_paused_view_holds_atlas_slot_without_thrashing_stream() {
     assert_eq!(nv2, None);
     assert_eq!(stream.test_slot(), slot_before);
 
-    // Evicting `view`'s standalone page while `img.pixels()` stays shown does NOT trim the shared
-    // stream.
+    // Evicting `view`'s standalone page at rest while `img.pixels()` stays shown does NOT trim
+    // the shared stream.
     let gen_before = stream.test_slot().0;
     atlas.end_frame();
     let _pb_keep = atlas.place_at(img.pixels(), drawn, Some(2.5)).unwrap();
     atlas.end_frame();
-    assert!(!atlas.has_slot(&view, 0), "untouched controlled standalone slot evicted");
+    atlas.rest();
+    assert!(!atlas.has_slot(&view, 0), "unshown controlled standalone slot evicted at rest");
     assert!(atlas.has_slot(img.pixels(), 0), "base view slot stays live");
     assert_eq!(stream.test_slot().0, gen_before, "stream stays alive while base view still holds a slot");
 

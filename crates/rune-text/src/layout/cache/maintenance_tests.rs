@@ -59,7 +59,7 @@ fn trim_unused_evicts_unreferenced_stale_layouts_while_keeping_held_and_last_com
     let style = TextStyle::new(14.0, 400.0);
 
     // Commit 0: keep one mounted layout Rc alive and drop enough stale paragraphs to fit cleanly
-    // inside each target's STALE_BYTES (desktop 2 MiB / mobile+wasm 384 KiB).
+    // inside each target's STALE_BYTES (desktop 5 MiB / mobile+wasm 384 KiB).
     #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
     let stale_count = 300usize;
     #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
@@ -280,16 +280,27 @@ fn active_soft_clears_layout_hints_and_aux_caches_attribute_to_caches_gauge() {
         assert!(super::super::CACHES_GAUGE.get() >= aux_sum as i64);
     }
 
-    // ActiveSoft clears LayoutHints and family_stacks on desktop as well as mobile/web.
+    // ActiveSoft keeps LayoutHints warm on desktop while still clearing family_stacks,
+    // and clears LayoutHints immediately on mobile/web.
     text.trim_unused();
-    assert!(!text.layouts.has_hints(), "ActiveSoft must clear LayoutHints on desktop");
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+    assert!(text.layouts.has_hints(), "desktop ActiveSoft must keep LayoutHints warm");
+    #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
+    assert!(!text.layouts.has_hints(), "mobile/web ActiveSoft must clear LayoutHints");
     assert_eq!(text.family_stacks.gauge_bytes(), 0);
     if procwatch::gauges_enabled() {
         assert!(text.feature_cache.gauge_bytes() > 0, "soft trim keeps feature cache warm");
     }
 
-    // Idle rest drops feature_cache; release_hidden drops shapes to 0 B.
+    // ColdTrim clears LayoutHints on all targets.
+    text.trim_after_view_close();
+    assert!(!text.layouts.has_hints(), "ColdTrim must clear LayoutHints");
+
+    // Repopulate LayoutHints and verify IdleRest drops both LayoutHints and feature_cache.
+    let _ = text.content_widths("Probe hint text before idle rest", &[], style);
+    assert!(text.layouts.has_hints());
     text.rest();
+    assert!(!text.layouts.has_hints(), "IdleRest must clear LayoutHints");
     assert_eq!(text.feature_cache.gauge_bytes(), 0);
     text.release_hidden();
     assert_eq!(text.shapes.gauge_bytes(), 0);
@@ -376,20 +387,35 @@ fn parley_layout_recycle_pool_accounts_gauge_and_clears_on_trim_and_rest() {
     assert_eq!(l2.width().to_bits(), reference.width().to_bits());
     assert_eq!(l2.height().to_bits(), reference.height().to_bits());
 
-    // Advance commit so both `s1` and `s2` are prior-commit entries, then supersede both to fill
-    // the 2-slot recycle pool and verify `trim_unused` and `rest` clear it.
+    // Advance commit so both `s1` and `s2` are prior-commit entries, then supersede both to
+    // populate the recycle pool and verify `trim_unused` / `trim_after_view_close` / `rest` clear it.
     drop(l2);
     text.end_commit();
     let shape2 = crate::shape_key(&s2, &[], style, 1.0, false, &[]);
     text.supersede(shape1);
     text.supersede(shape2);
     text.end_commit();
-    assert_eq!(text.layouts.recycled_count(), 2, "recycle pool caps at 2 slots");
+    assert_eq!(text.layouts.recycled_count(), 2, "both superseded layouts recycle into LayoutPool");
     assert!(text.layouts.recycled_gauge_bytes() > 0);
 
     text.trim_unused();
-    assert_eq!(text.layouts.recycled_count(), 0, "trim_unused must drop recycled buffers");
-    assert_eq!(text.layouts.recycled_gauge_bytes(), 0);
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+    {
+        assert_eq!(
+            text.layouts.recycled_count(),
+            2,
+            "desktop ActiveSoft must keep bounded LayoutPool warm",
+        );
+        assert!(text.layouts.recycled_gauge_bytes() > 0);
+        text.trim_after_view_close();
+        assert_eq!(text.layouts.recycled_count(), 0, "ColdTrim must drop recycled buffers");
+        assert_eq!(text.layouts.recycled_gauge_bytes(), 0);
+    }
+    #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
+    {
+        assert_eq!(text.layouts.recycled_count(), 0, "mobile/web trim_unused must drop recycled buffers");
+        assert_eq!(text.layouts.recycled_gauge_bytes(), 0);
+    }
 
     // Repopulate and verify rest() also drops the pool.
     let s3 = "Rest pool check ".repeat(20);
@@ -495,7 +521,7 @@ fn flushing_evict_debt_repoints_surviving_repeat_probe_and_pool_rejects_oversize
 
     // 2. Disproportionate buffer rejection (cap > 4 * est.max(4096)) and retained capacity carryover.
     let mut ts = TextSystem::default();
-    let big = "Long streaming paragraph content ".repeat(100); // ~3,300 B -> ~133 KB est
+    let big = "Long streaming paragraph content ".repeat(60); // ~1,980 B -> ~80 KB est
     let big_shape = crate::shape_key(&big, &[], style, 1.0, false, &[]);
     drop(ts.layout_rich(&big, &[], style, 1.0, Some(400.0)));
     ts.end_commit();
@@ -523,4 +549,378 @@ fn flushing_evict_debt_repoints_surviving_repeat_probe_and_pool_rejects_oversize
         "cached entry must carry forward the recycled buffer's retained capacity estimate",
     );
     drop(med_layout);
+}
+
+#[test]
+fn byte_bounded_layout_pool_holds_many_slots_respects_byte_cap_and_bypasses_secret() {
+    use super::super::pool::{RECYCLE_POOL_MAX_BYTES, RECYCLE_POOL_MAX_SLOTS};
+
+    let mut text = TextSystem::default();
+    let style = TextStyle::new(14.0, 400.0);
+
+    // Supersede 12 distinct small layouts (> old 2-slot cap): all 12 fit inside the byte-bounded pool.
+    let mut shapes = Vec::new();
+    for i in 0..12 {
+        let s = format!("Pooled streaming label {i:02} with ordinary text");
+        shapes.push(crate::shape_key(&s, &[], style, 1.0, false, &[]));
+        drop(text.layout_rich(&s, &[], style, 1.0, Some(300.0)));
+    }
+    text.end_commit();
+    for &sk in &shapes {
+        text.supersede(sk);
+    }
+    text.end_commit();
+
+    assert_eq!(
+        text.layouts.recycled_count(),
+        12,
+        "byte-bounded LayoutPool must retain more than 2 small buffers",
+    );
+    let pooled_before_secret = text.layouts.recycled_gauge_bytes();
+    assert!(pooled_before_secret > 0 && pooled_before_secret <= RECYCLE_POOL_MAX_BYTES);
+
+    // Keep::Secret must neither consume from nor push into LayoutPool.
+    let secret_spec = crate::TextInput::plain("s3cr3t-passphrase-never-pooled", &[], style);
+    drop(text.layout_input(
+        &secret_spec,
+        1.0,
+        Some(300.0),
+        parley::Alignment::Start,
+        crate::Keep::Secret,
+    ));
+    assert_eq!(
+        text.layouts.recycled_count(),
+        12,
+        "Keep::Secret must bypass LayoutPool",
+    );
+    assert_eq!(text.layouts.recycled_gauge_bytes(), pooled_before_secret);
+
+    // Overflowing RECYCLE_POOL_MAX_BYTES with medium layouts must stay strictly within both caps.
+    let body = "overflow pool payload ".repeat(24);
+    let mut overflow_shapes = Vec::new();
+    for i in 0..(RECYCLE_POOL_MAX_SLOTS + 16) {
+        let s = format!("pool_ov_{i:03} {body}");
+        overflow_shapes.push(crate::shape_key(&s, &[], style, 1.0, false, &[]));
+        drop(text.layout_rich(&s, &[], style, 1.0, Some(400.0)));
+    }
+    text.end_commit();
+    for &sk in &overflow_shapes {
+        text.supersede(sk);
+    }
+    text.end_commit();
+    assert!(
+        text.layouts.recycled_count() <= RECYCLE_POOL_MAX_SLOTS,
+        "recycled slots {} exceeded cap {}",
+        text.layouts.recycled_count(),
+        RECYCLE_POOL_MAX_SLOTS,
+    );
+    assert!(
+        text.layouts.recycled_gauge_bytes() <= RECYCLE_POOL_MAX_BYTES,
+        "recycled bytes {} exceeded cap {}",
+        text.layouts.recycled_gauge_bytes(),
+        RECYCLE_POOL_MAX_BYTES,
+    );
+}
+
+#[test]
+fn evicted_paragraph_layouts_recycle_inner_parley_buffers_without_double_counting() {
+    let mut text = TextSystem::default();
+    let style = TextStyle::new(13.0, 400.0).mono();
+    // 6 lines (<= LAZY_MIN = 8) shape eagerly into 6 owned inner `Rc<Layout<Ink>>` buffers.
+    let doc = (0..6)
+        .map(|i| format!("let line_{i} = compute_value({i});"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut spec = crate::TextInput::plain(&doc, &[], style);
+    spec.by_paragraph = true;
+    spec.by_line = true;
+
+    let tl = text.layout_text(&spec, false, 1.0, Some(480.0), parley::Alignment::Start, None);
+    let shape = tl.content_key().expect("ParagraphLayout content key");
+    let crate::TextLayout::Paragraphs(pl) = tl else {
+        panic!("expected ParagraphLayout");
+    };
+    assert_eq!(pl.paragraphs.len(), 6);
+    assert!(pl.paragraphs.iter().all(|p| p.is_shaped()));
+    drop(pl);
+    text.end_commit();
+    assert_eq!(text.paragraphs.len(), 1);
+    assert_eq!(text.layouts.recycled_count(), 0);
+
+    // Supersede the paragraph layout and end commit: its 6 inner `Layout<Ink>` buffers recycle.
+    text.supersede(shape);
+    text.end_commit();
+    assert_eq!(text.paragraphs.len(), 0);
+    assert_eq!(text.paragraphs.total_bytes(), 0);
+    assert_eq!(text.paragraphs.gauge_bytes(), text.paragraphs.map_bytes());
+    assert_eq!(
+        text.layouts.recycled_count(),
+        6,
+        "evicted single-owner ParagraphLayout must recycle its shaped inner Layout<Ink> buffers",
+    );
+    assert!(text.layouts.recycled_gauge_bytes() > 0);
+
+    // A subsequent layout of matching size consumes one recycled inner buffer from the pool.
+    let _reused = text.layout_rich("let next_line = compute_value(9);", &[], style, 1.0, Some(480.0));
+    assert_eq!(
+        text.layouts.recycled_count(),
+        5,
+        "new layout must reuse recycled ParagraphLayout inner buffer",
+    );
+}
+
+#[test]
+fn shared_stale_budget_lets_paragraphs_exceed_old_silo_and_slru_resists_one_shot_scans() {
+    use super::super::{Cache, Entry, STALE_BYTES, evict_to};
+
+    // 1. Unit-level 2-segment SLRU scan resistance + protected overflow demotion.
+    let mut cache: Cache<u32> = Cache::default();
+    let unit_cost = Entry::new(0u32, 0, 200, 0).cost as usize;
+    // Budget holds ~10 entries plus map_bytes: 80% protected cap (~8), >= 20% probationary (~2).
+    let entry_cap = 10 * unit_cost;
+    for k in 0..5u64 {
+        let mut e = Entry::new(k as u32, 0, 200, k);
+        e.touch(1); // Re-hit in commit 1 -> promoted to protected segment (50% of budget).
+        cache.insert(k, e);
+    }
+    // One-shot scan: 15 distinct probationary entries across commits 2..17 (never re-hit).
+    for i in 0..15u64 {
+        let k = 100 + i;
+        cache.insert(k, Entry::new(k as u32, 2 + i as u32, 200, k));
+    }
+    let budget = entry_cap + cache.map_bytes();
+    evict_to(&mut cache, 20, budget);
+
+    for k in 0..5u64 {
+        assert!(
+            cache.contains_key(&k),
+            "promoted warm key {k} must survive one-shot scan under SLRU",
+        );
+        assert!(cache.get(&k).unwrap().is_promoted());
+    }
+    // Newest scan entries fill the remaining 50% while oldest scan entries evict.
+    assert!(cache.contains_key(&114), "newest probationary scan entry survives");
+    assert!(!cache.contains_key(&100), "oldest probationary scan entry evicts first");
+    assert!(cache.heap_bytes() <= budget, "heap {} exceeded budget {budget}", cache.heap_bytes());
+
+    // Protected overflow (> 80% cap): oldest protected entries demote into probationary so new
+    // probationary entries still get their >= 20% foothold.
+    let mut ov: Cache<u32> = Cache::default();
+    for k in 0..10u64 {
+        let mut e = Entry::new(k as u32, 0, 200, k);
+        e.touch(1 + k as u32); // 10 promoted entries (ages 20..11 at g=21), exceeds 80% cap (8).
+        ov.insert(k, e);
+    }
+    // 2 fresh probationary entries at age 1.
+    ov.insert(50, Entry::new(50, 20, 200, 50));
+    ov.insert(51, Entry::new(51, 20, 200, 51));
+    let ov_budget = 10 * unit_cost + ov.map_bytes();
+    evict_to(&mut ov, 21, ov_budget);
+    assert!(ov.contains_key(&50) && ov.contains_key(&51), "fresh probationary entries keep >=20% window");
+    assert!(ov.contains_key(&9), "newest promoted entry stays protected");
+    assert!(!ov.contains_key(&0), "oldest promoted entry overflows protected cap and evicts");
+    assert!(ov.heap_bytes() <= ov_budget);
+
+    // 2. End-to-end TextSystem: paragraphs share STALE_BYTES (no 512 KiB silo thrash!).
+    let mut text = TextSystem::default();
+    let mut scratch = TextSystem::default();
+    let style = TextStyle::new(13.0, 400.0);
+    let g = text.generation;
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+    let (target_entries, old_silo) = (45u64, 512usize << 10); // ~935 KiB > old 512 KiB silo
+    #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
+    let (target_entries, old_silo) = (8u64, 96usize << 10); // ~166 KiB > old 96 KiB silo
+    for i in 0..target_entries {
+        let s = format!("para {i}\nline two");
+        let mut spec = crate::TextInput::plain(&s, &[], style);
+        spec.by_paragraph = true;
+        let crate::TextLayout::Paragraphs(p) =
+            scratch.layout_text(&spec, true, 1.0, Some(240.0), parley::Alignment::Start, None)
+        else {
+            unreachable!();
+        };
+        text.paragraphs.insert(i + 1, Entry::new(p, g, 500, 0));
+    }
+    drop(scratch);
+    text.end_commit();
+    text.end_commit();
+    assert_eq!(
+        text.paragraphs.len(),
+        target_entries as usize,
+        "paragraphs must share STALE_BYTES instead of thrashing at old silo cap",
+    );
+    assert!(
+        text.paragraphs.heap_bytes() > old_silo && text.paragraphs.heap_bytes() <= STALE_BYTES,
+        "paragraphs heap {} must exceed old silo {old_silo} while staying <= STALE_BYTES ({STALE_BYTES})",
+        text.paragraphs.heap_bytes(),
+    );
+}
+#[test]
+fn paragraph_eviction_preserves_shared_ids_keeps_recycled_cap_and_preserves_promoted_on_fill() {
+    use super::super::{Cache, Entry, evict_to};
+
+    // (P2 #4) Evicting an older ParagraphLayout whose unchanged lines are shared by an edited
+    // ParagraphLayout must NOT forget LayoutId for those shared lines, while recycling the 1
+    // exclusively owned old line.
+    let mut text = TextSystem::default();
+    let style = TextStyle::new(13.0, 400.0).mono();
+    let doc0 = (0..6)
+        .map(|i| format!("let shared_{i} = value({i});"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut spec0 = crate::TextInput::plain(&doc0, &[], style);
+    spec0.by_paragraph = true;
+    spec0.by_line = true;
+    let tl0 = text.layout_text(&spec0, false, 1.0, Some(480.0), parley::Alignment::Start, None);
+    let shape0 = tl0.content_key().expect("doc0 content key");
+    let crate::TextLayout::Paragraphs(pl0) = &tl0 else {
+        panic!("expected ParagraphLayout");
+    };
+    let shared_ids: Vec<_> = pl0.paragraphs[..5]
+        .iter()
+        .map(|p| text.layout_id(&p.layout).expect("initial LayoutId"))
+        .collect();
+    text.end_commit();
+
+    // Edit only line 5; lines 0..5 reuse their Rc<Layout<Ink>> from pl0.
+    let doc1 = (0..6)
+        .map(|i| {
+            if i == 5 {
+                "let edited_5 = value(99);".to_owned()
+            } else {
+                format!("let shared_{i} = value({i});")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut spec1 = crate::TextInput::plain(&doc1, &[], style);
+    spec1.by_paragraph = true;
+    spec1.by_line = true;
+    let tl1 = text.layout_text(
+        &spec1,
+        false,
+        1.0,
+        Some(480.0),
+        parley::Alignment::Start,
+        Some(&tl0),
+    );
+    drop(tl0);
+    text.supersede(shape0);
+    text.end_commit();
+
+    let crate::TextLayout::Paragraphs(pl1) = &tl1 else {
+        panic!("expected ParagraphLayout");
+    };
+    for (idx, &expected_id) in shared_ids.iter().enumerate() {
+        assert_eq!(
+            text.layout_id(&pl1.paragraphs[idx].layout),
+            Some(expected_id),
+            "evicting old ParagraphLayout must preserve LayoutId on shared inner line {idx}",
+        );
+    }
+    assert_eq!(
+        text.layouts.recycled_count(),
+        1,
+        "only the 1 exclusively owned edited line should recycle",
+    );
+    drop(tl1);
+
+    // (P2 #5a) In-place rebreak must preserve the recycled buffer's retained capacity estimate.
+    let mut ts = TextSystem::default();
+    let big = "Long streaming paragraph content ".repeat(60); // ~80 KB est
+    let big_shape = crate::shape_key(&big, &[], style, 1.0, false, &[]);
+    drop(ts.layout_rich(&big, &[], style, 1.0, Some(400.0)));
+    ts.end_commit();
+    ts.supersede(big_shape);
+    ts.end_commit();
+    let big_cap = ts.layouts.recycled_gauge_bytes();
+    assert!(big_cap > 64 * 1024);
+
+    let med = "Medium streaming paragraph content ".repeat(32); // ~46 KB est, reuses big_cap
+    drop(ts.layout_rich(&med, &[], style, 1.0, None));
+    assert!(ts.layouts.total_bytes() as usize >= big_cap);
+    // In-place rebreak from MaxContent (None) to Definite(320.0) keeps retained capacity >= big_cap.
+    drop(ts.layout_rich(&med, &[], style, 1.0, Some(320.0)));
+    assert!(
+        ts.layouts.total_bytes() as usize >= big_cap,
+        "in-place rebreak must preserve recycled buffer capacity estimate (>= {big_cap}, got {})",
+        ts.layouts.total_bytes(),
+    );
+
+    // (P2 #5b) Keep::Owned ParagraphLayout line reusing a larger pooled buffer carries retained
+    // capacity back into LayoutPool when evicted.
+    let mut owned_ts = TextSystem::default();
+    let seed = "Seeded medium line content ".repeat(10); // ~12 KB est
+    let seed_shape = crate::shape_key(&seed, &[], style, 1.0, false, &[]);
+    drop(owned_ts.layout_rich(&seed, &[], style, 1.0, Some(480.0)));
+    owned_ts.end_commit();
+    owned_ts.supersede(seed_shape);
+    owned_ts.end_commit();
+    let seed_cap = owned_ts.layouts.recycled_gauge_bytes();
+    assert!(seed_cap > 8 * 1024);
+
+    let short_para = "short_a\nshort_b";
+    let mut p_spec = crate::TextInput::plain(short_para, &[], style);
+    p_spec.by_paragraph = true;
+    p_spec.by_line = true;
+    let p_tl = owned_ts.layout_text(&p_spec, false, 1.0, Some(480.0), parley::Alignment::Start, None);
+    let p_shape = p_tl.content_key().expect("para shape");
+    assert_eq!(owned_ts.layouts.recycled_count(), 0, "short Keep::Owned line consumed pooled buffer");
+    drop(p_tl);
+    owned_ts.end_commit();
+    owned_ts.supersede(p_shape);
+    owned_ts.end_commit();
+    assert!(
+        owned_ts.layouts.recycled_gauge_bytes() >= seed_cap,
+        "recycled Keep::Owned line must preserve retained capacity >= {seed_cap}, got {}",
+        owned_ts.layouts.recycled_gauge_bytes(),
+    );
+
+    // (P2 #6a) Unused protected headroom (entry_budget - prot_used) goes to probationary.
+    let mut headroom: Cache<u32> = Cache::default();
+    assert_eq!(Entry::new(0u32, 0, 200, 0).cost, 9_280);
+    // 2 promoted entries of 9,280 B each = 18,560 B; budget = 17,000 B -> prot_cap = 13,600 B
+    // fits 1 promoted (9,280 B), leaving 7,720 B for probationary (> 3,400 B if prot_cap were used).
+    let mut p0 = Entry::new(0, 0, 200, 0);
+    p0.touch(2);
+    let mut p1 = Entry::new(1, 0, 200, 1);
+    p1.touch(1);
+    headroom.insert(0, p0);
+    headroom.insert(1, p1);
+    // Probationary entry costing 6,280 B (125 * 40 + 1280) fits in 7,720 B but NOT in 3,400 B!
+    headroom.insert(10, Entry::new(10, 3, 125, 10));
+    let h_budget = 17_000 + headroom.map_bytes();
+    evict_to(&mut headroom, 5, h_budget);
+    assert!(headroom.contains_key(&0), "newest promoted entry stays protected");
+    assert!(
+        headroom.contains_key(&10),
+        "probationary entry must receive unused protected headroom (entry_budget - prot_used)",
+    );
+    assert!(headroom.heap_bytes() <= h_budget);
+
+    // (P2 #6b) fill_paragraphs preserves PROMOTED_BIT when replacing a partially filled entry.
+    const INTER: &[u8] = include_bytes!("../../../../rune/assets/Inter-Regular.ttf");
+    const PLEX: &[u8] = include_bytes!("../../../../rune/assets/IBMPlexMono-Regular.ttf");
+    let mut fill_ts = TextSystem::new_local(&[INTER, PLEX], ("Inter", "IBM Plex Mono"));
+    let doc30: String = (0..30).map(|i| format!("let fill_line_{i:02} = {i};")).collect::<Vec<_>>().join("\n");
+    let mut f_spec = crate::TextInput::plain(&doc30, &[], style);
+    f_spec.by_paragraph = true;
+    f_spec.by_line = true;
+    let _ = fill_ts.layout_text(&f_spec, false, 1.0, Some(480.0), parley::Alignment::Start, None);
+    fill_ts.end_commit();
+    // Re-hit in next commit to promote the waiting ParagraphLayout entry.
+    let tl_warm = fill_ts.layout_text(&f_spec, false, 1.0, Some(480.0), parley::Alignment::Start, None);
+    let crate::TextLayout::Paragraphs(pl_warm) = tl_warm else {
+        panic!("expected ParagraphLayout");
+    };
+    assert!(pl_warm.waiting());
+    assert!(fill_ts.paragraphs.values().next().unwrap().is_promoted());
+    let (partial, _) = fill_ts
+        .fill_paragraphs(&pl_warm, std::time::Duration::MAX, (0.0, 40.0), 0.0)
+        .expect("partial fill");
+    assert!(partial.waiting(), "only top rows filled");
+    assert!(
+        fill_ts.paragraphs.values().next().unwrap().is_promoted(),
+        "fill_paragraphs must preserve PROMOTED_BIT on partial-fill replacement",
+    );
 }

@@ -11,17 +11,6 @@
                     {
                       "children": [
                         {
-                          "key": "title",
-                          "name": "Settings",
-                          "role": "label"
-                        }
-                      ],
-                      "key": "center",
-                      "role": "group"
-                    },
-                    {
-                      "children": [
-                        {
                           "actions": [
                             "focus"
                           ],
@@ -30,6 +19,17 @@
                         }
                       ],
                       "key": "leading",
+                      "role": "group"
+                    },
+                    {
+                      "children": [
+                        {
+                          "key": "title",
+                          "name": "Settings",
+                          "role": "label"
+                        }
+                      ],
+                      "key": "center",
                       "role": "group"
                     },
                     {

@@ -388,7 +388,12 @@ impl StatsWindow {
         best.map(|(s, _)| s)
     }
 
-    pub(crate) fn add_latest_stage(&mut self, stage: FrameStage, dur: Duration) {
+    pub(crate) fn add_latest_stage(
+        &mut self,
+        stage: FrameStage,
+        dur: Duration,
+        now_breached: bool,
+    ) {
         let Some(idx) = crate::stages::stage_index(stage) else {
             return;
         };
@@ -398,6 +403,7 @@ impl StatsWindow {
         }
         let slot_idx = (self.head + len - 1) % len;
         let slot = &mut self.slots[slot_idx];
+        let was_breached = slot.breached();
         let had_stages = (slot.flags & SLOT_HAS_STAGES) != 0;
         let old_ns = if had_stages {
             slot.stages.known_ns()[idx]
@@ -410,7 +416,12 @@ impl StatsWindow {
         let new_ns = slot.stages.known_ns()[idx];
         let delta = u128::from(new_ns.saturating_sub(old_ns));
         self.sum_known_ns[idx] = self.sum_known_ns[idx].saturating_add(delta);
-        if slot.breached() {
+        if !was_breached && now_breached {
+            slot.flags |= SLOT_BREACHED;
+            for (i, &ns) in slot.stages.known_ns().iter().enumerate() {
+                self.breach_known_ns[i] = self.breach_known_ns[i].saturating_add(u128::from(ns));
+            }
+        } else if was_breached {
             self.breach_known_ns[idx] = self.breach_known_ns[idx].saturating_add(delta);
         }
     }

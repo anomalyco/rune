@@ -49,7 +49,7 @@ fn make_composite_shaders(device: &wgpu::Device) -> (crate::dxbc::Shaders, bool)
 /// off-thread without allocating any GPU textures, buffers or bind groups until the first blurred
 /// frame.
 pub struct WarmedBackdropBlur {
-    uber_key: crate::pipelines::cache::UberKey,
+    pub(super) uber_key: crate::pipelines::cache::UberKey,
     pub format: wgpu::TextureFormat,
     pub down: wgpu::RenderPipeline,
     pub up: wgpu::RenderPipeline,

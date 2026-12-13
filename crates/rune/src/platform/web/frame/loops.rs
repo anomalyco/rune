@@ -174,6 +174,8 @@ impl Running {
     /// sustained-trim timer (or running one soft trim immediately if `now >= due`). Returns `true`
     /// when a covered trim ran.
     pub(in crate::platform::web) fn note_covered_trim_wake(&mut self, now: Instant) -> bool {
+        let _island = self.panic_target.enter();
+        let _phase = super::super::panic_hook::enter_phase(crate::PanicPhase::Update);
         let mut trimmed = false;
         for effect in web_math::raf_wake::step_covered_trim(
             &mut self.raf_wake.covered_trim,
@@ -191,6 +193,8 @@ impl Running {
     /// turn at `now`. When the 30 s deadline arrived, runs [`Self::trim_unused_covered`] without
     /// waking `rAF` or touching the GPU and returns `true`.
     pub(in crate::platform::web) fn step_covered_trim_tick(&mut self, now: Instant) -> bool {
+        let _island = self.panic_target.enter();
+        let _phase = super::super::panic_hook::enter_phase(crate::PanicPhase::Update);
         let mut trimmed = false;
         for effect in web_math::raf_wake::step_covered_trim(
             &mut self.raf_wake.covered_trim,
@@ -230,6 +234,8 @@ impl Running {
     /// Runs primary `App::on_rest` once if DOM-first hiding (`commit_hidden`) transitioned `Rest`
     /// to `Rest::Rested` without invoking `on_rest`. Returns `true` if `on_rest` requested quit.
     pub(in crate::platform::web) fn flush_pending_unseen_rest(&mut self, window: &Window) -> bool {
+        let _island = self.panic_target.enter();
+        let _phase = super::super::panic_hook::enter_phase(crate::PanicPhase::Update);
         if !web_math::raf_wake::take_pending_unseen_rest(&mut self.raf_wake, self.rest) {
             return false;
         }
@@ -256,6 +262,8 @@ impl Running {
         hidden: bool,
         window: &Window,
     ) -> (bool, bool) {
+        let _island = self.panic_target.enter();
+        let _phase = super::super::panic_hook::enter_phase(crate::PanicPhase::Update);
         let outcome = web_math::raf_wake::step_web_occluded(
             &mut self.raf_wake,
             &mut self.frame_cap,
@@ -271,8 +279,18 @@ impl Running {
                     dirty_from_rest |= self.give_back_visible(true).1;
                 }
             }
+            if self.unconfigure_webgpu_surface() {
+                dirty_from_rest = true;
+            }
             let mut should_end = self.flush_pending_unseen_rest(window);
             if self.in_canvas.step_rest_unseen() {
+                self.last_presented = None;
+                dirty_from_rest = true;
+            }
+            if self.draw.cpu_mut().is_some_and(|cpu| cpu.size() == (0, 0))
+                || self.draw.gpu().is_some_and(super::super::gpu::is_unconfigured)
+            {
+                self.frame_touch.mark_full();
                 self.last_presented = None;
                 dirty_from_rest = true;
             }
@@ -283,7 +301,32 @@ impl Running {
             should_end |= self.app.rt_mut().shell_request.take().is_some();
             (false, should_end)
         } else {
-            (outcome.reveal_redraw, false)
+            let was_gpu_unconfigured = self
+                .draw
+                .gpu()
+                .is_some_and(super::super::gpu::is_unconfigured);
+            let gpu_reveal = web_math::gpu_reveal_needs_redraw(
+                outcome.reveal_redraw,
+                was_gpu_unconfigured,
+                hidden,
+                self.suspended,
+            );
+            let reveal_redraw = self.draw.cpu_mut().map_or(gpu_reveal, |cpu| {
+                web_math::cpu_canvas::cpu_reveal_needs_redraw(
+                    gpu_reveal,
+                    cpu.size(),
+                    hidden,
+                    self.suspended,
+                )
+            });
+            if !hidden && !self.suspended && was_gpu_unconfigured {
+                self.reconfigure_webgpu_surface();
+            }
+            if reveal_redraw && !outcome.reveal_redraw {
+                self.frame_touch.mark_full();
+                self.last_presented = None;
+            }
+            (reveal_redraw, false)
         }
     }
 
@@ -296,6 +339,8 @@ impl Running {
         now: Instant,
         primary_ran: bool,
     ) -> bool {
+        let _island = self.panic_target.enter();
+        let _phase = super::super::panic_hook::enter_phase(crate::PanicPhase::Poll);
         let child_due = self.in_canvas.manager.any_covered_timer_due(now);
         let child_dirty = child_due && self.in_canvas.covered_wake_due(now);
         let mut should_end = false;
@@ -320,6 +365,8 @@ impl Running {
         window: &Window,
         now: Instant,
     ) -> bool {
+        let _island = self.panic_target.enter();
+        let _phase = super::super::panic_hook::enter_phase(crate::PanicPhase::Poll);
         let primary_due = self.covered_primary_timer_due(now);
         if primary_due && self.app.covered_wake() {
             self.note_covered_dirty();
@@ -331,6 +378,8 @@ impl Running {
     /// resulting trim or visible idle give-back. Returns `true` when a visible `on_rest` /
     /// `on_active_trim` callback or cache eviction dirtied the view and requires a redraw.
     pub(in crate::platform::web) fn step_rest(&mut self, event: RestEvent) -> bool {
+        let _island = self.panic_target.enter();
+        let _phase = super::super::panic_hook::enter_phase(crate::PanicPhase::Update);
         if matches!(event, RestEvent::Drew { .. }) {
             self.raf_wake.unseen_rest_hook = web_math::raf_wake::UnseenRestHook::Pending;
         }
@@ -426,13 +475,19 @@ impl Running {
         if stale {
             invalidated = true;
         }
-        if let Some(cpu) = self.draw.cpu_mut()
-            && cpu.give_back(all, &mut self.app.rt_mut().text.atlas.resident_caches)
-        {
-            self.app.rt_mut().invalidate();
-            self.last_presented = None;
-            needs_redraw |= !all;
-            invalidated = true;
+        if let Some(cpu) = self.draw.cpu_mut() {
+            let outcome = cpu.give_back(all, &mut self.app.rt_mut().text.atlas.resident_caches);
+            if outcome.evicted_caches {
+                self.app.rt_mut().invalidate();
+                self.last_presented = None;
+                needs_redraw |= !all;
+                invalidated = true;
+            }
+            if outcome.cleared_backing {
+                self.frame_touch.mark_full();
+                self.last_presented = None;
+                invalidated = true;
+            }
         }
         if let Some(side) = self.draw.gpu_mut() {
             if all {
@@ -462,6 +517,11 @@ impl Running {
                 needs_redraw |= !all;
                 invalidated = true;
             }
+            if all && super::super::gpu::unconfigure_surface(side) {
+                self.frame_touch.mark_full();
+                self.last_presented = None;
+                invalidated = true;
+            }
         }
         (needs_redraw, invalidated)
     }
@@ -475,6 +535,8 @@ impl Running {
         window: &Window,
         now: Instant,
     ) -> bool {
+        let _island = self.panic_target.enter();
+        let _phase = super::super::panic_hook::enter_phase(crate::PanicPhase::Poll);
         self.reset_covered_trim();
         let rest_needs_redraw = self.step_rest(RestEvent::Woke { now });
         let cap_due = self.frame_cap.take_due(now);
@@ -588,7 +650,12 @@ impl Running {
     pub(in crate::platform::web) fn finish_in_canvas_present(&mut self) {
         let ready = self.in_canvas.manager.mark_presented();
         for (handle, mut cb) in ready {
-            super::super::after(std::time::Duration::ZERO, move || cb(&handle));
+            let target = self.panic_target.clone();
+            super::super::after(std::time::Duration::ZERO, move || {
+                let _island = target.enter();
+                let _phase = super::super::panic_hook::enter_phase(crate::PanicPhase::Update);
+                cb(&handle);
+            });
         }
     }
 

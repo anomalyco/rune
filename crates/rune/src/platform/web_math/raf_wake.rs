@@ -146,6 +146,11 @@ impl WebRafState {
     pub(crate) const fn is_armed(self) -> bool {
         matches!(self.phase, WebRafPhase::Armed)
     }
+
+    #[inline]
+    pub(crate) const fn is_occluded(self) -> bool {
+        matches!(self.phase, WebRafPhase::Occluded { .. })
+    }
 }
 
 /// Initial [`WebRafState`] when a canvas starts running.

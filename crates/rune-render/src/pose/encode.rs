@@ -49,7 +49,10 @@ impl Renderer {
         if let Some(pose) = self.pose.as_deref_mut() {
             pose.last_submit = None;
         }
-        if !self.can_execute_pose_plan(&plan) || view.texture().mip_level_count() != 1 {
+        if !self.can_execute_pose_plan(&plan)
+            || !self.pose.as_deref().is_some_and(|p| p.targets_encoded)
+            || view.texture().mip_level_count() != 1
+        {
             return None;
         }
         rune_staging::track_encoder(encoder);
@@ -98,9 +101,32 @@ impl Renderer {
             let unscaled_viewport = pass::apply_subrect_viewport(&mut pass, view, target_size);
             let [vw, vh] = target_size;
             if vw > 0 && vh > 0 {
+                let has_layers = !self.layers.plan_is_empty();
+                let tex = view.texture();
+                let (cw, ch) = (vw.min(tex.width()), vh.min(tex.height()));
                 // 1. Stable prefix [0..prefix_end) with identity globals and full viewport scissor.
+                //    When stationary chrome layers live in prefix/suffix, composite their already-
+                //    resident textures via `draw_layer_range` with 0 offscreen passes.
                 if !prefix.is_empty() {
-                    self.draw_pose_span(&mut pass, self.format, prefix, PoseBindMode::Normal, unscaled_viewport);
+                    if has_layers {
+                        let mut active = pass::ActivePass::borrowed_within(&mut pass, [0, 0, cw, ch])
+                            .with_unscaled_viewport(unscaled_viewport);
+                        self.draw_layer_range(
+                            &mut active,
+                            self.format,
+                            prefix,
+                            None,
+                            &mut |_, _| {},
+                        );
+                    } else {
+                        self.draw_pose_span(
+                            &mut pass,
+                            self.format,
+                            prefix,
+                            PoseBindMode::Normal,
+                            unscaled_viewport,
+                        );
+                    }
                 }
                 // 2. Retained range [retained_start..retained_end) with 16 B pose projection and
                 //    fixed device-space hardware scissor. Fractional scroll offsets, non-zero
@@ -112,8 +138,6 @@ impl Renderer {
                     && plan.projection[0].fract() == 0.0
                     && plan.projection[1].fract() == 0.0
                     && plan.projection[2] == 0.0;
-                let tex = view.texture();
-                let (cw, ch) = (vw.min(tex.width()), vh.min(tex.height()));
                 let [sx, sy, sw, sh] = plan.scissor_px;
                 let x0 = sx.min(cw);
                 let y0 = sy.min(ch);
@@ -130,16 +154,31 @@ impl Renderer {
                     );
                     // Restore scissor strictly within the attachment bounds before suffix.
                     pass.set_scissor_rect(0, 0, cw, ch);
+                } else if has_layers && cw > 0 && ch > 0 {
+                    pass.set_scissor_rect(0, 0, cw, ch);
                 }
                 // 3. Stable suffix [retained_end..total_instances) with restored identity globals.
                 if plan.retained_end < plan.total_instances {
-                    self.draw_pose_span(
-                        &mut pass,
-                        self.format,
-                        plan.retained_end..plan.total_instances,
-                        PoseBindMode::Normal,
-                        unscaled_viewport,
-                    );
+                    let suffix = plan.retained_end..plan.total_instances;
+                    if has_layers {
+                        let mut active = pass::ActivePass::borrowed_within(&mut pass, [0, 0, cw, ch])
+                            .with_unscaled_viewport(unscaled_viewport);
+                        self.draw_layer_range(
+                            &mut active,
+                            self.format,
+                            suffix,
+                            None,
+                            &mut |_, _| {},
+                        );
+                    } else {
+                        self.draw_pose_span(
+                            &mut pass,
+                            self.format,
+                            suffix,
+                            PoseBindMode::Normal,
+                            unscaled_viewport,
+                        );
+                    }
                 }
             }
         }
@@ -211,11 +250,19 @@ impl Renderer {
         clear: [f32; 4],
         input: PoseArmInput<'_>,
     ) -> Option<ArmedPoseDraw> {
+        // Reject pose-incompatible scroll-fade/effect/backdrop markers BEFORE clearing side tables
+        // so scroll-fade-blur layers can never lose their side-table entry and silently degrade.
+        if super::slices_have_pose_incompatible_markers(input.prefix, input.retained, input.suffix)
+        {
+            self.disarm_pose();
+            return None;
+        }
         self.set_fade_stops(input.fade_stops);
         self.set_element_shaders(input.element_shaders);
         self.set_layer_masks(input.layer_masks);
         self.set_layer_motion_blurs(input.layer_motion_blurs);
         self.set_layer_drop_shadows(input.layer_drop_shadows);
+        self.set_layer_scroll_fade_blurs(&[]);
         self.set_backdrop_filters(&[]);
         if self.arm_pose_ui(
             device,
@@ -229,6 +276,12 @@ impl Renderer {
         ) {
             if let Some(armed) = self.pose.as_deref_mut().and_then(|p| p.armed.as_mut()) {
                 armed.base_stream_rev = input.base_stream_rev;
+            }
+            if !self.layers.plan_is_empty() {
+                let _ = self.encode_layers_timed_inner(encoder, None, &mut |_, _| {});
+                if let Some(pose) = self.pose.as_deref_mut() {
+                    pose.targets_encoded = true;
+                }
             }
             if self.draw_pose_only(device, queue, encoder, view, clear, input.plan) {
                 let (atlas_epoch, binding_epoch) = self.pose_epochs();

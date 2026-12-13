@@ -129,9 +129,12 @@ impl WalkBuf {
         trim_vec(&mut self.nodes, clear, n_cap, 64);
         trim_vec(&mut self.slots, clear, s_cap, 64);
         trim_vec(&mut self.kids, clear, s_cap, 64);
-        trim_vec(&mut self.scrollers, clear, 16, 16);
-        trim_vec(&mut self.sticky, clear, 16, 16);
-        trim_vec(&mut self.modal_live, clear, 16, 16);
+        let aux_cap = if clear { n_cap.min(16) } else { super::hash::target_cap(self.scrollers.len(), 16) };
+        trim_vec(&mut self.scrollers, clear, aux_cap, 16);
+        let sticky_cap = if clear { n_cap.min(16) } else { super::hash::target_cap(self.sticky.len(), 16) };
+        trim_vec(&mut self.sticky, clear, sticky_cap, 16);
+        let modal_cap = if clear { n_cap.min(16) } else { super::hash::target_cap(self.modal_live.len(), 16) };
+        trim_vec(&mut self.modal_live, clear, modal_cap, 16);
     }
 }
 

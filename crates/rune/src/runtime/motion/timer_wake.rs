@@ -45,7 +45,9 @@ pub(crate) struct FrameState {
     /// Incremented once per frame when `latch_live` mutates an in-scene, non-secure `LiveText`
     /// in place without a commit, so accessibility stamps notice in O(1).
     pub(crate) live_text_gen: u64,
-    pub(in crate::runtime) live_layout_gen: u64,
+    /// Incremented when in-place live layout or reflow geometry changes without a commit
+    /// (distinct from `live_text_gen`, which stays reserved for genuine text/value mutations).
+    pub(crate) live_layout_gen: u64,
     /// True when the latest `latch_live` mutated any `LiveText` or `Live` property binding.
     pub(in crate::runtime) last_latch_mutated: bool,
     pub(in crate::runtime) live_size_patches: Vec<commit::live_size::LiveSizePatch>,

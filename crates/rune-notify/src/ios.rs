@@ -32,10 +32,12 @@ use super::{Action, Notification, Permission};
 mod badge;
 mod delegate;
 mod delivered;
+mod settings;
 
 pub(super) use self::badge::{app_focused, set_badge};
 pub(super) use self::delegate::install_delegate;
 pub(super) use self::delivered::{delivered, remove_group};
+pub(super) use self::settings::open_settings;
 
 #[link(name = "UserNotifications", kind = "framework")]
 unsafe extern "C" {}

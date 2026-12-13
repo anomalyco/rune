@@ -614,3 +614,123 @@ cp "${fixturePath}" "$out_dir/\${out_name}_bg.wasm"
         rmSync(ws.dir, { recursive: true, force: true });
     }
 });
+
+test('web-build patches generated wasm-bindgen glue with releaseInstance() for comma-separated and separate bindings', async () => {
+    const scenarios = [
+        {
+            label: 'comma-separated (wasm-bindgen 0.2.129+)',
+            decls: [
+                'let wasmModule, wasmInstance, wasm;',
+                'let cachedDataViewMemory0 = null, cachedUint8ArrayMemory0 = null;',
+            ].join('\n'),
+        },
+        {
+            label: 'separate declarations',
+            decls: [
+                'let wasm;',
+                'let wasmInstance;',
+                'let wasmModule;',
+                'let cachedDataViewMemory0 = null;',
+                'let cachedUint8ArrayMemory0 = null;',
+            ].join('\n'),
+        },
+    ];
+
+    for (const scenario of scenarios) {
+        const ws = makeStubWorkspace();
+        try {
+            const bindgenPath = join(ws.dir, 'bin', 'wasm-bindgen');
+            writeFileSync(
+                bindgenPath,
+                `#!/usr/bin/env bash
+set -euo pipefail
+if [[ "\${1:-}" == "--version" ]]; then echo "wasm-bindgen 0.2.129"; exit 0; fi
+out_dir=
+out_name=
+while (($#)); do
+    case "$1" in
+        --out-dir) out_dir=$2; shift 2 ;;
+        --out-name) out_name=$2; shift 2 ;;
+        *) shift ;;
+    esac
+done
+mkdir -p "$out_dir"
+cat <<'JS' > "$out_dir/\${out_name}.js"
+${scenario.decls}
+const CLOSURE_DTORS = new FinalizationRegistry(state => state.dtor(state.a, state.b));
+const WidgetFinalization = new FinalizationRegistry((ptr) => {
+    wasm.__wbg_widget_free(ptr >>> 0, 1);
+});
+let destroyed = 0;
+let freed = 0;
+export function __inspectForTest() {
+    return { wasm, wasmInstance, wasmModule, cachedDataViewMemory0, cachedUint8ArrayMemory0 };
+}
+export function __triggerFinalizersForTest() {
+    CLOSURE_DTORS._cb({ a: 1, b: 2, dtor: (a, b) => wasm.__wbindgen_destroy_closure(a, b) });
+    WidgetFinalization._cb(42);
+}
+export function __countsForTest() { return { destroyed, freed }; }
+export default async function init() {
+    wasm = { __wbindgen_destroy_closure() { destroyed += 1; }, __wbg_widget_free() { freed += 1; } };
+    wasmInstance = { exports: wasm };
+    wasmModule = {};
+    cachedDataViewMemory0 = new DataView(new ArrayBuffer(8));
+    cachedUint8ArrayMemory0 = new Uint8Array(8);
+    return wasm;
+}
+JS
+printf 'export default function init(): Promise<unknown>;\\n' > "$out_dir/\${out_name}.d.ts"
+printf '\\0asm\\1\\0\\0\\0' > "$out_dir/\${out_name}_bg.wasm"
+`,
+            );
+            chmodSync(bindgenPath, 0o755);
+
+            execFileSync('bash', [SCRIPT, 'demo', '--no-html', '--out', ws.out], {
+                cwd: ws.dir,
+                env: ws.env,
+            });
+
+            const js = readFileSync(join(ws.out, 'app.js'), 'utf8');
+            const dts = readFileSync(join(ws.out, 'app.d.ts'), 'utf8');
+            assert.ok(js.includes('export function releaseInstance()'), scenario.label);
+            assert.ok(js.includes('wasmModule = undefined;'), scenario.label);
+            assert.ok(js.includes('wasmInstance = undefined;'), scenario.label);
+            assert.ok(js.includes('wasm = undefined;'), scenario.label);
+            assert.ok(js.includes('cachedDataViewMemory0 = null;'), scenario.label);
+            assert.ok(js.includes('cachedUint8ArrayMemory0 = null;'), scenario.label);
+            assert.ok(dts.includes('export function releaseInstance(): void;'), scenario.label);
+
+            // Execute the patched ES module with a synchronous FakeFinalizationRegistry so we can
+            // deterministically invoke its callbacks before and after releaseInstance().
+            const origFR = globalThis.FinalizationRegistry;
+            globalThis.FinalizationRegistry = class FakeFinalizationRegistry {
+                constructor(cb) { this._cb = cb; }
+                register() {}
+                unregister() {}
+            };
+            try {
+                const mod = await import(`file://${join(ws.out, 'app.js')}?t=${Date.now()}-${Math.random()}`);
+                await mod.default();
+                mod.__triggerFinalizersForTest();
+                assert.deepEqual(mod.__countsForTest(), { destroyed: 1, freed: 1 }, scenario.label);
+
+                mod.releaseInstance();
+                assert.deepEqual(mod.__inspectForTest(), {
+                    wasm: undefined,
+                    wasmInstance: undefined,
+                    wasmModule: undefined,
+                    cachedDataViewMemory0: null,
+                    cachedUint8ArrayMemory0: null,
+                }, scenario.label);
+                // After releaseInstance(), both FinalizationRegistry callbacks must be silent no-ops.
+                assert.doesNotThrow(() => mod.__triggerFinalizersForTest(), scenario.label);
+                assert.deepEqual(mod.__countsForTest(), { destroyed: 1, freed: 1 }, scenario.label);
+            } finally {
+                globalThis.FinalizationRegistry = origFR;
+            }
+        } finally {
+            rmSync(ws.dir, { recursive: true, force: true });
+        }
+    }
+});

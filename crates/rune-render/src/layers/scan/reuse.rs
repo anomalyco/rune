@@ -177,9 +177,16 @@ impl Renderer {
         }
         let slice = &instances[start..end];
         let mut image_mask = 0u64;
+        let mut has_glyph = false;
         for inst in slice {
-            if inst.kind() == Some(Kind::Image) {
-                image_mask |= 1u64 << (inst.params[0] as usize).min(63);
+            match inst.kind() {
+                Some(Kind::Image) => {
+                    image_mask |= 1u64 << (inst.params[0] as usize).min(63);
+                }
+                Some(Kind::Glyph) | None => {
+                    has_glyph = true;
+                }
+                _ => {}
             }
         }
         let (mut h1, mut h2) = damaged::hash_instances(slice);
@@ -208,7 +215,7 @@ impl Renderer {
                     damaged::f32_bits(self.fade_stops[1]),
                 ],
                 bindings: self.layers.bindings,
-                atlas_gen: self.layers.atlas_content_gen,
+                atlas_gen: if has_glyph { self.layers.atlas_content_gen } else { 0 },
                 image_gen: self
                     .layers
                     .page_bindings
@@ -336,7 +343,7 @@ impl Renderer {
                             sig.matches_format_and_srgb(format, srgb_blend)
                                 && sig.fade_stops == fade_stops
                                 && sig.bindings == bindings
-                                && sig.atlas_gen == atlas_gen
+                                && (sig.atlas_gen == 0 || sig.atlas_gen == atlas_gen)
                                 && sig.image_gen == expected_img
                         });
                         if valid && confirmed {
@@ -408,3 +415,7 @@ impl Renderer {
         self.layers.slabs.flush_cached(staging, ctx, &mut self.layers.descriptor_commit);
     }
 }
+
+#[cfg(test)]
+#[path = "reuse_tests.rs"]
+mod tests;

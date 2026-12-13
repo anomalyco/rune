@@ -10,8 +10,11 @@
 //! Planning, label/shortcut formatting, flag calculation, command-ID tables and accelerator
 //! matching are pure Rust so they compile and test on every platform.
 
-use super::{Description, EntryKind, Location};
-use crate::{KeyEvent, Mods, PhysicalKeyCode, Shortcut};
+use super::plan::{chars_match_ci, group_named_menus, order_entries};
+#[cfg(any(test, target_os = "windows"))]
+pub(super) use super::plan::{AcceleratorEntry, find_accelerator};
+use super::{Description, EntryKind};
+use crate::Shortcut;
 
 /// Win32 `MF_*` flag values, kept in plain `u32` so planning tests run on every OS and
 /// cross-checked at compile time against `windows_sys` on Windows.
@@ -37,15 +40,6 @@ const _: () = {
 pub(super) const COMMAND_BASE: u16 = 0x1000;
 /// Last Win32 `WM_COMMAND` id assigned to a menu item (inclusive).
 pub(super) const COMMAND_MAX: u16 = 0xEFFF;
-
-/// Case-insensitive comparison of two Unicode scalar values for menu access keys.
-fn chars_match_ci(a: char, b: char) -> bool {
-    if a.is_ascii() && b.is_ascii() {
-        a.eq_ignore_ascii_case(&b)
-    } else {
-        a.to_lowercase().eq(b.to_lowercase())
-    }
-}
 
 /// Escapes a title so Windows shows it literally: `&` would underline the next character as a
 /// mnemonic and a tab would start the right-aligned shortcut column. Shared with `popup_menu::win32`.
@@ -222,14 +216,6 @@ impl CommandTable {
     }
 }
 
-/// An enabled menu item's keyboard accelerator, active while the Win32 menu bar is attached.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct AcceleratorEntry {
-    pub shortcut: Shortcut,
-    pub id: String,
-    pub keys_first: bool,
-}
-
 /// One planned entry inside a Win32 popup menu.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum EntryPlan {
@@ -261,48 +247,6 @@ pub(super) struct BarPlan {
     pub tops: Vec<TopMenuPlan>,
     pub commands: CommandTable,
     pub accelerators: Vec<AcceleratorEntry>,
-}
-
-/// Standard menu bar ordering: File, Edit, app menus (in first-seen order), Window, Help.
-fn top_rank(name: &str) -> u8 {
-    match name {
-        "File" => 1,
-        "Edit" => 2,
-        "Window" => 4,
-        "Help" => 5,
-        _ => 3,
-    }
-}
-
-/// Orders entries within a single menu according to `MenuItem::after`, matching macOS's
-/// `anchor_index` semantics: items naming the same anchor chain in the order given, and an anchor
-/// not present in this menu appends at the end.
-fn order_entries<'a>(entries: &'a [&'a Description]) -> Vec<&'a Description> {
-    let mut ordered: Vec<&'a Description> = Vec::with_capacity(entries.len());
-    // Tracks the last item placed after each anchor so chained items keep their order.
-    let mut chained: Vec<(&'a str, *const Description)> = Vec::new();
-    for &entry in entries {
-        let insert_at = entry.meta.after.as_deref().and_then(|anchor| {
-            let pos = chained
-                .iter()
-                .find(|(a, _)| *a == anchor)
-                .and_then(|(_, ptr)| ordered.iter().position(|d| std::ptr::eq(*d, *ptr)))
-                .or_else(|| {
-                    ordered
-                        .iter()
-                        .position(|d| !matches!(d.kind, EntryKind::Separator) && d.meta.id == anchor)
-                });
-            pos.map(|i| (anchor, i + 1))
-        });
-        if let Some((anchor, index)) = insert_at {
-            ordered.insert(index, entry);
-            chained.retain(|(a, _)| *a != anchor);
-            chained.push((anchor, entry as *const Description));
-        } else {
-            ordered.push(entry);
-        }
-    }
-    ordered
 }
 
 fn plan_entries(
@@ -362,21 +306,7 @@ pub(super) fn plan_menu_bar(
 
 /// Non-generic body of [`plan_menu_bar`], compiled once for every `label_menu` closure.
 fn plan_menu_bar_dyn(descriptions: &[Description], label_menu: &dyn Fn(&str) -> String) -> BarPlan {
-    let mut groups: Vec<(&str, Vec<&Description>)> = Vec::new();
-    for d in descriptions {
-        let Location::Named(name) = &d.meta.location else {
-            continue;
-        };
-        if let Some((_, list)) = groups.iter_mut().find(|(n, _)| *n == name.as_str()) {
-            list.push(d);
-        } else {
-            let pos = groups
-                .iter()
-                .position(|(n, _)| top_rank(n) > top_rank(name))
-                .unwrap_or(groups.len());
-            groups.insert(pos, (name.as_str(), vec![d]));
-        }
-    }
+    let groups = group_named_menus(descriptions);
     let mut commands = CommandTable::default();
     let mut accelerators = Vec::new();
     let tops = groups
@@ -392,40 +322,6 @@ fn plan_menu_bar_dyn(descriptions: &[Description], label_menu: &dyn Fn(&str) -> 
         })
         .collect();
     BarPlan { tops, commands, accelerators }
-}
-
-/// Whether a key press matches a menu item's `shortcut`. Letter and digit shortcuts follow the
-/// logical character when mapped (matching `menu_keycaps` on alternate layouts like Dvorak);
-/// non-alphanumeric keys (F-keys, arrows, punctuation) and unmapped chords fall back to physical
-/// key + modifiers.
-pub(super) fn matches_accelerator(
-    shortcut: &Shortcut,
-    physical: Option<PhysicalKeyCode>,
-    logical: Option<&KeyEvent>,
-    mods: Mods,
-) -> bool {
-    if let Some(ev) = logical && shortcut.matches_key(ev) {
-        return true;
-    }
-    let is_alnum = crate::shortcuts::us_char(shortcut.physical_key())
-        .is_some_and(|c| c.is_ascii_alphanumeric());
-    if is_alnum && logical.is_some() {
-        return false;
-    }
-    physical.is_some_and(|code| Shortcut::from_physical_key(code, mods).ok().as_ref() == Some(shortcut))
-}
-
-/// Returns the first enabled accelerator matching the key press: `(item_id, keys_first)`.
-pub(super) fn find_accelerator<'a>(
-    accelerators: &'a [AcceleratorEntry],
-    physical: Option<PhysicalKeyCode>,
-    logical: Option<&KeyEvent>,
-    mods: Mods,
-) -> Option<(&'a str, bool)> {
-    accelerators
-        .iter()
-        .find(|entry| matches_accelerator(&entry.shortcut, physical, logical, mods))
-        .map(|entry| (entry.id.as_str(), entry.keys_first))
 }
 
 #[cfg(target_os = "windows")]

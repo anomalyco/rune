@@ -10,7 +10,7 @@ impl IslandManager {
     /// island's window key (ignoring terminal uncaptured errors already reported as `GpuUncapturedError`).
     /// Only clears `shared_webgpu` when the lost device matches the shared WebGPU device, leaving it
     /// intact when an independent island loses its own dedicated device.
-    pub(in crate::platform::web) fn drain_lost_devices(&mut self, shared_webgpu: &mut Option<crate::render::Gpu>) {
+    pub(in crate::platform::web) fn drain_lost_devices(&mut self, shared_webgpu: &mut Option<super::super::SharedWebGpu>) {
         for slot in &self.slots {
             let Some(loss) = slot.lost.borrow_mut().take() else { continue };
             let (key, matches_shared) = {
@@ -39,6 +39,24 @@ impl IslandManager {
         }
     }
 
+    /// Schedules an uncapped redraw on any visible mounted sibling island whose surface-configure
+    /// retry timer is due so `redraw_island` drains and reconfigures it without waiting for other events.
+    pub(in crate::platform::web) fn wake_configure_retries(&mut self) {
+        for slot in &self.slots {
+            if let Some(r) = &mut *slot.running.borrow_mut()
+                && r.draw.gpu().is_some_and(super::super::gpu::has_configure_retry_due)
+                && !web_math::raf_wake::web_canvas_wake_covered(
+                    r.raf_wake,
+                    !slot.shared.is_visible(),
+                    r.suspended,
+                )
+            {
+                r.frame_touch.mark_full();
+                r.request_redraw_uncapped(&slot.window);
+            }
+        }
+    }
+
     /// Processes `IslandHandle::unmount()`, `IslandHandle::request_redraw()`, and independent
     /// `AppHandle` updates/closes across all islands.
     pub(in crate::platform::web) fn process_controls(&mut self, proxy: &EventLoopProxy<Wake>) {
@@ -56,6 +74,7 @@ impl IslandManager {
             if slot.control.take_redraw_requested() {
                 if let Some(r) = &mut *slot.running.borrow_mut() {
                     r.frame_touch.mark_full();
+                    r.last_presented = None;
                     r.note_redraw_requested();
                 }
                 slot.window.request_redraw();
@@ -64,6 +83,15 @@ impl IslandManager {
                 if r.app.rt().text.families_behind() {
                     r.frame_touch.mark_full();
                     slot.window.request_redraw();
+                } else if r.draw.gpu().is_some_and(super::super::gpu::has_configure_retry_due)
+                    && !web_math::raf_wake::web_canvas_wake_covered(
+                        r.raf_wake,
+                        !slot.shared.is_visible(),
+                        r.suspended,
+                    )
+                {
+                    r.frame_touch.mark_full();
+                    r.request_redraw_uncapped(&slot.window);
                 }
                 newly_queued.extend(r.app.take_queued_web_islands());
                 if slot.independent_shared {
@@ -84,6 +112,8 @@ impl IslandManager {
                     let mut urgent_redraw = requests.urgent;
                     let stale_before = r.app.rt().stale();
                     let (had_updates, any_updated) = {
+                        let _no_island = super::super::panic_hook::enter_no_island();
+                        let _phase = super::super::panic_hook::enter_phase(crate::PanicPhase::Update);
                         let _receiving = r.shortcuts.receiving();
                         r.app.drain_updates_checked()
                     };
@@ -129,6 +159,8 @@ impl IslandManager {
                                 r.app.rt_mut().schedule_pending_wakes();
                             }
                             web_math::raf_wake::WebAppWakePlan::TryQuietAppPoll => {
+                                let _island = r.panic_target.enter();
+                                let _phase = super::super::panic_hook::enter_phase(crate::PanicPhase::Poll);
                                 r.app.rt_mut().cancel_timer_frame();
                                 match r.app.app_wake() {
                                     Some(false) => {
@@ -195,8 +227,9 @@ impl IslandManager {
         for slot in &mut self.slots {
             if let Some(r) = &mut *slot.running.borrow_mut()
                 && r.app.state_group() == Some(group_id)
-                && r.app.sync_shared_state()
             {
+                let _island = r.panic_target.enter();
+                if r.app.sync_shared_state() {
                 r.frame_touch.mark_full();
                 if web_math::raf_wake::web_canvas_wake_covered(
                     r.raf_wake,
@@ -210,6 +243,7 @@ impl IslandManager {
                     r.commit_requests(&slot.window);
                 } else {
                     r.request_redraw(&slot.window);
+                }
                 }
             }
         }

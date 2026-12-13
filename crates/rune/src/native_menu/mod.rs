@@ -7,28 +7,40 @@
 //!   submenus, separators, checked/enabled states, `WM_COMMAND` dispatch, and keyboard
 //!   accelerators. Custom-titlebar (`App::titlebar`) and borderless windows keep the Win32 menu
 //!   bar unattached so Rune's custom chrome is not clobbered.
+//! - **Linux (with the `dbus` feature):** exports each window's named top-level menus
+//!   (`MenuItem::menu`) over `com.canonical.dbusmenu` v3 on the session D-Bus and announces them
+//!   to the desktop's global menu host via Wayland `org_kde_kwin_appmenu` or X11
+//!   `_KDE_NET_WM_APPMENU_*` properties and `com.canonical.AppMenu.Registrar`. Reports
+//!   `Cx::has_native_menubar() == true` only while a non-empty menu bar is served, announced, and
+//!   `com.canonical.AppMenu.Registrar` is owned on the session bus so desktops without a global
+//!   menu panel automatically keep in-window fallback bars (`rune_kit::native_menu_bar`).
 //! - **iOS / iPadOS:** publishes the active App's menu tree and hardware-keyboard shortcuts into
 //!   `UIMenuSystem.mainSystem` via `UIMenuBuilder`, `UIMenu`, `UIKeyCommand`, and `UICommand`
 //!   (rebuilding on menu changes and validating live enabled/checked state in `validateCommand:`).
-//! - **Other native platforms** return `MenuError::Unsupported`; headless scripts use the same
-//!   item lookup and action dispatch on every platform.
-use std::sync::{Arc, Mutex};
-use crate::machine::{Attempt, Seq};
-use crate::{App, AppHandle, Shortcut, Tx, app::Shared};
+//! - **Other native platforms** (and Linux built without the `dbus` feature) return
+//!   `MenuError::Unsupported`; headless scripts use the same item lookup and action dispatch on
+//!   every platform.
+use std::sync::Arc;
+use crate::{App, AppHandle, Shortcut, Tx};
 
 mod about_panel;
 #[cfg(any(test, target_os = "macos"))]
 mod bar_wait;
 mod edit_actions;
 mod guard;
+mod hub;
 #[cfg(any(test, target_os = "ios"))]
 pub(crate) mod ios;
+#[cfg(any(test, all(target_os = "linux", feature = "dbus")))]
+pub(crate) mod linux;
 #[cfg(target_os = "macos")]
 pub(crate) mod macos;
 #[cfg(target_os = "macos")]
 mod default_macos;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod key_equivalent;
+#[cfg(any(test, target_os = "windows", all(target_os = "linux", feature = "dbus")))]
+mod plan;
 #[cfg(test)]
 mod fallback_tests;
 #[cfg(test)]
@@ -47,8 +59,16 @@ pub(crate) mod win32;
 pub use about_panel::AboutPanel;
 pub use edit_actions::StandardEditAction;
 
-const NATIVE_SUPPORTED: bool =
-    cfg!(any(target_os = "macos", target_os = "windows", target_os = "ios"));
+const NATIVE_SUPPORTED: bool = cfg!(any(
+    target_os = "macos",
+    target_os = "windows",
+    target_os = "ios",
+    all(target_os = "linux", feature = "dbus"),
+));
+pub(crate) use hub::Hub;
+use hub::{Dispatch, HubCore, Presence, dispatch_typed, enqueue_core, validate};
+#[cfg(test)]
+pub(crate) use hub::fire;
 pub(crate) use guard::MenuGuard;
 #[cfg(target_os = "macos")]
 pub(crate) use guard::{
@@ -301,19 +321,21 @@ impl<S> MenuItem<S> {
     /// menu without the anchor takes the item at its end, as without one.
     pub fn after(mut self, anchor: impl Into<String>) -> Self { self.meta.after = Some(anchor.into()); self }
     pub fn key_equivalent(mut self, shortcut: Shortcut) -> Self { self.meta.equivalent = Some(shortcut); self }
-    /// Explicit mnemonic access key for this item or submenu on Windows (for example `'s'` on
-    /// `"Save & Close"` underlines `S` while keeping the literal `&`). Appends `(&X)` when the
-    /// character does not appear in the title. Does not alter `title` or the default `id`. Control
-    /// characters, whitespace, and `&` are ignored. Ignored on macOS.
+    /// Explicit mnemonic access key for this item or submenu on Windows and Linux global menus
+    /// (for example `'s'` on `"Save & Close"` underlines `S` while escaping literal `&` on Windows
+    /// or `_` on Linux `com.canonical.dbusmenu`). Appends `(&X)` / `(_X)` when the character
+    /// does not appear in the title. Does not alter `title` or the default `id`. Control
+    /// characters, whitespace, and `&` are ignored (`_` is also ignored on Linux). Ignored on
+    /// macOS.
     pub fn access_key(mut self, key: char) -> Self {
         self.meta.access_key = normalize_access_key(key);
         self
     }
     /// Explicit mnemonic access key for the named top-level menu ([`Self::menu`]) that holds this
-    /// item on Windows (for example `'f'` on `"File"` emits `&File` so `Alt+F` opens it). When
-    /// multiple items in the same top-level menu set one, the first wins. Does not alter menu
-    /// grouping or `Label::Menu` lookup. Control characters, whitespace, and `&` are ignored.
-    /// Ignored on macOS.
+    /// item on Windows and Linux global menus (for example `'f'` on `"File"` emits `&File` on
+    /// Windows and `_File` on Linux). When multiple items in the same top-level menu set one, the
+    /// first wins. Does not alter menu grouping or `Label::Menu` lookup. Control characters,
+    /// whitespace, and `&` are ignored (`_` is also ignored on Linux). Ignored on macOS.
     pub fn menu_access_key(mut self, key: char) -> Self {
         self.meta.menu_access_key = normalize_access_key(key);
         self
@@ -443,196 +465,30 @@ impl std::fmt::Display for MenuError {
 }
 impl std::error::Error for MenuError {}
 
-/// Whether an App's window is running, and whether it runs with no native menu bar.
-enum Presence {
-    /// No window of the App runs: `set_menu` says NotRunning and a click goes nowhere.
-    Absent,
-    /// A window runs. Headless runs the menu actions on the state thread with no bar.
-    Running { headless: bool },
-}
-impl Presence {
-    fn running(&self) -> bool { matches!(self, Self::Running { .. }) }
-    fn headless(&self) -> bool { matches!(self, Self::Running { headless: true }) }
-}
-
-struct CoreState {
-    descriptions: Vec<Description>,
-    /// Incremented whenever `descriptions` is cleared without holding the typed actions lock, so
-    /// the typed table discards stale actions before its next read or write.
-    clear_gen: u64,
-    /// Each new set of items is a new attempt: a click on an item from an earlier set, or a
-    /// guard that drained one, is stale. It is the version of `descriptions`, so it outlives a run.
-    revision: Seq,
-    presence: Presence,
-    errors: Vec<MenuError>,
-}
-
-impl CoreState {
-    fn clear(&mut self) {
-        self.descriptions.clear();
-        self.clear_gen += 1;
-    }
-
-    fn check_set(&self, descriptions: &[Description]) -> Result<(), MenuError> {
-        if !NATIVE_SUPPORTED && !self.presence.headless() { return Err(MenuError::Unsupported); }
-        if !self.presence.running() { return Err(MenuError::NotRunning); }
-        validate(descriptions)
-    }
-}
-
-struct HubCore {
-    state: Mutex<CoreState>,
-}
-
-impl Default for HubCore {
-    fn default() -> Self {
-        Self {
-            state: Mutex::new(CoreState {
-                descriptions: Vec::new(),
-                clear_gen: 0,
-                revision: Seq::default(),
-                presence: Presence::Absent,
-                errors: Vec::new(),
-            }),
-        }
-    }
-}
-
-impl HubCore {
-    fn take_errors(&self) -> Vec<MenuError> {
-        std::mem::take(&mut crate::sync::lock_unpoisoned(&self.state).errors)
-    }
-}
-
-pub(crate) struct Hub<S> {
-    core: Arc<HubCore>,
-    actions: Mutex<(u64, Vec<MenuAction<S>>)>,
-}
-
-impl<S> Default for Hub<S> {
-    fn default() -> Self {
-        Self { core: Arc::default(), actions: Mutex::new((0, Vec::new())) }
-    }
-}
-
-impl<S> Hub<S> {
-    fn push(&self, item: MenuItem<S>) {
-        let mut new_actions = Vec::new();
-        let description = item.split(&mut new_actions);
-        let dropped_actions = {
-            let mut state = crate::sync::lock_unpoisoned(&self.core.state);
-            let mut actions = crate::sync::lock_unpoisoned(&self.actions);
-            let cleared = if actions.0 != state.clear_gen {
-                actions.0 = state.clear_gen;
-                std::mem::take(&mut actions.1)
-            } else {
-                Vec::new()
-            };
-            state.descriptions.push(description);
-            actions.1.extend(new_actions);
-            state.revision.next();
-            cleared
-        };
-        drop(dropped_actions);
-    }
-
-    fn set(&self, descriptions: Vec<Description>, new_actions: Vec<MenuAction<S>>) -> Result<(), MenuError> {
-        let (old_descriptions, old_actions) = {
-            let mut state = crate::sync::lock_unpoisoned(&self.core.state);
-            state.check_set(&descriptions)?;
-            let mut actions = crate::sync::lock_unpoisoned(&self.actions);
-            let old_descriptions = std::mem::replace(&mut state.descriptions, descriptions);
-            let old_actions = std::mem::replace(&mut *actions, (state.clear_gen, new_actions)).1;
-            state.revision.next();
-            (old_descriptions, old_actions)
-        };
-        drop((old_descriptions, old_actions));
-        Ok(())
-    }
-
-    fn resolve_action(&self, revision: Attempt, id: &str) -> Option<MenuAction<S>> {
-        let state = crate::sync::lock_unpoisoned(&self.core.state);
-        if !state.presence.running() || state.revision.current() != revision { return None; }
-        let (index, _) = lookup(&state, id).ok()?;
-        let actions = crate::sync::lock_unpoisoned(&self.actions);
-        (actions.0 == state.clear_gen).then(|| actions.1.get(index).cloned()).flatten()
-    }
-}
-
-fn validate(descriptions: &[Description]) -> Result<(), MenuError> {
-    // App-defined menu item ids (trusted internal keys): Fx hashing, membership only.
-    let mut ids =
-        rustc_hash::FxHashSet::with_capacity_and_hasher(descriptions.len(), Default::default());
-    let mut has_about = false;
-    validate_entries(descriptions, false, &mut ids, &mut has_about)
-}
-
-fn validate_entries<'a>(
-    descriptions: &'a [Description],
-    nested: bool,
-    ids: &mut rustc_hash::FxHashSet<&'a str>,
-    has_about: &mut bool,
-) -> Result<(), MenuError> {
-    for d in descriptions {
-        if nested {
-            if d.meta.location != Location::App {
-                return Err(MenuError::Invalid("submenu item cannot set menu or dock".into()));
-            }
-            if d.meta.replaces_about {
-                return Err(MenuError::Invalid("about item must be in the app menu".into()));
-            }
-        } else {
-            if matches!(&d.meta.location, Location::Named(title) if title.trim().is_empty()) {
-                return Err(MenuError::Invalid("empty menu title".into()));
-            }
-            if d.meta.replaces_about {
-                if d.meta.location != Location::App { return Err(MenuError::Invalid("about item must be in the app menu".into())); }
-                if d.meta.after.is_some() { return Err(MenuError::Invalid("about item cannot use after".into())); }
-                if d.meta.alternate { return Err(MenuError::Invalid("about item cannot be an alternate".into())); }
-                if *has_about { return Err(MenuError::Invalid("duplicate about item".into())); }
-                *has_about = true;
-            }
-        }
-        match &d.kind {
-            EntryKind::Separator => {}
-            EntryKind::Action => {
-                if d.meta.id.trim().is_empty() || d.meta.title.trim().is_empty() {
-                    return Err(MenuError::Invalid("empty id or title".into()));
-                }
-                if !ids.insert(d.meta.id.as_str()) {
-                    return Err(MenuError::Invalid(format!("duplicate id {}", d.meta.id)));
-                }
-            }
-            EntryKind::Submenu(children) => {
-                if d.meta.title.trim().is_empty() {
-                    return Err(MenuError::Invalid("empty submenu title".into()));
-                }
-                validate_entries(children, true, ids, has_about)?;
-            }
-        }
-    }
-    Ok(())
-}
-
 impl<S: 'static> App<S> {
     /// Add a custom native item at startup. Deferred failures (including Unsupported on
-    /// unsupported platforms such as Linux/web) are available through AppHandle::take_menu_errors().
-    /// On Windows, named menus (`MenuItem::menu`) attach as a Win32 menu bar on standard
-    /// OS-decorated windows; custom-titlebar (`App::titlebar`) and borderless windows keep the
-    /// Win32 menu bar unattached so Rune's custom chrome is not clobbered.
+    /// unsupported platforms such as web, Android, or Linux without the `dbus` feature) are
+    /// available through AppHandle::take_menu_errors(). On Windows, named menus (`MenuItem::menu`)
+    /// attach as a Win32 menu bar on standard OS-decorated windows; custom-titlebar
+    /// (`App::titlebar`) and borderless windows keep the Win32 menu bar unattached so Rune's
+    /// custom chrome is not clobbered. On Linux (with `dbus`), named menus export over
+    /// `com.canonical.dbusmenu` to the desktop's global menu host (for example KDE Plasma) on all
+    /// toplevel windows.
     pub fn menu_item(self, item: MenuItem<S>) -> Self {
         self.shared.menus.push(item);
         self
     }
 }
+
 impl<S: 'static> AppHandle<S> {
     /// Replace all this App's custom items, preserving native defaults on macOS, rebuilding
-    /// the attached Win32 menu bar on standard OS-decorated Windows windows, and rebuilding
-    /// `UIMenuSystem.mainSystem` on iOS / iPadOS. Validates and queues the new snapshot;
-    /// enabled/checked changes reach the native menu bar on the next event-loop drain. Native
-    /// installation failures are retained by take_menu_errors(). On unsupported platforms
-    /// (Linux, web, Android) this returns Unsupported without changing anything (except inside a
-    /// headless run). Named top-level menus also take the app's current labels
+    /// the attached Win32 menu bar on standard OS-decorated Windows windows, updating the
+    /// exported `com.canonical.dbusmenu` global menu on Linux (with the `dbus` feature), and
+    /// rebuilding `UIMenuSystem.mainSystem` on iOS / iPadOS. Validates and queues the new
+    /// snapshot; enabled/checked changes reach the native menu bar on the next event-loop drain.
+    /// Native installation failures are retained by take_menu_errors(). On unsupported platforms
+    /// (web, Android, or Linux without `dbus`) this returns Unsupported without changing anything
+    /// (except inside a headless run). Named top-level menus also take the app's current labels
     /// (`rune::set_labels`), so an app calls this again after its language changes.
     pub fn set_menu(&self, items: impl IntoIterator<Item = MenuItem<S>>) -> Result<(), MenuError> {
         let items = items.into_iter();
@@ -642,76 +498,21 @@ impl<S: 'static> AppHandle<S> {
         self.shared.core.wake();
         Ok(())
     }
+
     #[inline]
     pub fn take_menu_errors(&self) -> Vec<MenuError> {
         self.shared.menus.core.take_errors()
     }
 }
 
-struct LeafMatch<'a> {
-    index: usize,
-    id: &'a str,
-    enabled: bool,
-}
-
-fn walk_leaves<'a>(
-    entries: &'a [Description],
-    ancestors_enabled: bool,
-    next_index: &mut usize,
-    visit: &mut impl FnMut(usize, &'a Description, bool),
-) {
-    for d in entries {
-        match &d.kind {
-            EntryKind::Separator => {}
-            EntryKind::Action => {
-                let index = *next_index;
-                *next_index += 1;
-                visit(index, d, ancestors_enabled && d.meta.enabled);
-            }
-            EntryKind::Submenu(children) => {
-                walk_leaves(children, ancestors_enabled && d.meta.enabled, next_index, visit);
-            }
-        }
-    }
-}
-
-fn lookup(state: &CoreState, selector: &str) -> Result<(usize, String), MenuError> {
-    if !state.presence.running() { return Err(MenuError::NotRunning); }
-    let mut by_id: Option<LeafMatch<'_>> = None;
-    let mut by_title: Option<LeafMatch<'_>> = None;
-    let mut title_ambiguous = false;
-    let mut next_index = 0;
-    walk_leaves(&state.descriptions, true, &mut next_index, &mut |index, d, enabled| {
-        if by_id.is_none() && d.meta.id == selector {
-            by_id = Some(LeafMatch { index, id: &d.meta.id, enabled });
-        }
-        if d.meta.title == selector {
-            if by_title.is_some() {
-                title_ambiguous = true;
-            } else {
-                by_title = Some(LeafMatch { index, id: &d.meta.id, enabled });
-            }
-        }
-    });
-    let found = if let Some(found) = by_id {
-        found
-    } else if title_ambiguous {
-        return Err(MenuError::AmbiguousTitle(selector.into()));
-    } else {
-        by_title.ok_or_else(|| MenuError::UnknownItem(selector.into()))?
-    };
-    if !found.enabled { return Err(MenuError::Disabled(selector.into())); }
-    Ok((found.index, found.id.to_owned()))
-}
-
-/// The window host, for a key press it maps to `key`: what to do if no handler takes it, when
-/// a menu item (a standard ⌘W or ⌘M, or `MenuItem::keys_first`) is handing Rune that key.
 /// The jump list as the Dock menu (`set_jump_list` on macOS).
 #[cfg(target_os = "macos")]
 pub(crate) fn set_jump_menu(list: &crate::jump_list::JumpList) {
     macos::set_jump_menu(list);
 }
 
+/// The window host, for a key press it maps to `key`: what to do if no handler takes it, when
+/// a menu item (a standard ⌘W or ⌘M, or `MenuItem::keys_first`) is handing Rune that key.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn take_unhandled(key: Option<&crate::KeyEvent>) -> Option<crate::runtime::Unhandled> {
     #[cfg(target_os = "macos")]
@@ -720,35 +521,10 @@ pub(crate) fn take_unhandled(key: Option<&crate::KeyEvent>) -> Option<crate::run
     { let _ = key; None }
 }
 
-type Dispatch = Arc<dyn Fn(Attempt, String) + Send + Sync>;
-
-fn enqueue_core(core: &HubCore, dispatch: &dyn Fn(Attempt, String), selector: &str, expected: Option<Attempt>) -> Result<(), MenuError> {
-    let state = crate::sync::lock_unpoisoned(&core.state);
-    let revision = state.revision.current();
-    if expected.is_some_and(|r| r != revision) { return Ok(()); }
-    let (_, id) = lookup(&state, selector)?;
-    drop(state);
-    dispatch(revision, id);
-    Ok(())
+/// Tears down any process-wide native menu worker before exit (Linux `com.canonical.dbusmenu`
+/// session bus connection).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn shutdown() {
+    #[cfg(all(target_os = "linux", feature = "dbus"))]
+    linux::shutdown();
 }
-
-fn dispatch_typed<S: 'static>(shared: &Arc<Shared<S>>, revision: Attempt, id: String) {
-    let weak = Arc::downgrade(shared);
-    AppHandle { shared: shared.clone() }.update(move |s, tx| {
-        let Some(shared) = weak.upgrade() else { return };
-        if let Some(action) = shared.menus.resolve_action(revision, &id) {
-            // A menu pick or key equivalent is user input traveling via `AppHandle::update`;
-            // ask for motion so it animates like `on_press`/`on_key` unless the handler opts out
-            // with `tx.instant()` or `tx.settle()`.
-            tx.animated();
-            action.call(s, tx);
-        }
-    });
-}
-
-#[cfg(test)]
-pub(crate) fn fire<S: 'static>(shared: &Arc<Shared<S>>, selector: &str) -> Result<(), MenuError> {
-    enqueue_core(&shared.menus.core, &|revision, id| dispatch_typed(shared, revision, id), selector, None)
-}
-
-

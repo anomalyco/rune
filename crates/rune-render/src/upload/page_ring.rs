@@ -439,7 +439,7 @@ impl Renderer {
         }
         #[cfg(any(test, feature = "test-hooks"))]
         crate::upload::worker::note_ring_rotation();
-        self.layers.bump_image_version(index);
+        self.layers.bump_image_version_preserving_uvs(index);
         *dropped_or_replaced = true;
 
         // Write this frame's rectangles directly into the now-active idle texture.

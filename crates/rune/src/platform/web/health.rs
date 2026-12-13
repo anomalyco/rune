@@ -19,9 +19,20 @@ extern "C" {
     #[wasm_bindgen(js_name = dispatchGpuFallback)]
     fn dispatch_gpu_fallback_js(canvas: &web_sys::HtmlCanvasElement, stage: &str, reason: &str) -> bool;
     #[wasm_bindgen(js_name = dispatchPanic)]
-    fn dispatch_panic_js(canvas: &JsValue, message: &str, location: &JsValue, phase: &str) -> bool;
+    fn dispatch_panic_js(
+        canvas: &JsValue,
+        message: &str,
+        location: &JsValue,
+        phase: &str,
+        island: &JsValue,
+        mark_document: bool,
+    ) -> bool;
+    #[wasm_bindgen(js_name = disposeAllGpuWatches)]
+    pub(super) fn dispose_all_gpu_watches();
     #[wasm_bindgen(js_name = canvasHiddenOrDetached)]
     fn canvas_hidden_or_detached_js(canvas: &web_sys::HtmlCanvasElement) -> bool;
+    #[wasm_bindgen(js_name = unconfigureWebGpuCanvas)]
+    fn unconfigure_webgpu_canvas_js(canvas: &web_sys::HtmlCanvasElement) -> bool;
     #[wasm_bindgen(js_name = watchGpu)]
     fn watch_gpu(device: &JsValue, on_error: &js_sys::Function, on_lost: &js_sys::Function, terminal: bool);
     #[wasm_bindgen(js_name = restoreGpu)]
@@ -65,25 +76,34 @@ pub(super) fn dispatch_gpu_fallback(canvas: &web_sys::HtmlCanvasElement, stage: 
     dispatch_gpu_fallback_js(canvas, stage, reason)
 }
 
-/// Marks `canvas` (or `document.documentElement` before a canvas exists) with
-/// `data-rune-panicked="true"` and dispatches a bubbling, cancelable `runepanic` DOM
-/// `CustomEvent` with `detail: { message, location, phase }` on `canvas` (or `window`).
-/// Returns `true` when a listener called `event.preventDefault()`.
+/// Marks `canvas` (or `document.documentElement` when `mark_document` is true and no canvas
+/// exists) with `data-rune-panicked="true"` and dispatches a bubbling, cancelable `runepanic` DOM
+/// `CustomEvent` with `detail: { message, location, phase, island }` on `canvas` (or `window`
+/// when `canvas` is `None`). Returns `true` when a listener called `event.preventDefault()`.
 pub(super) fn dispatch_panic(
     canvas: Option<&web_sys::HtmlCanvasElement>,
     message: &str,
     location: Option<&str>,
     phase: &str,
+    island: Option<&str>,
+    mark_document: bool,
 ) -> bool {
     let null = JsValue::NULL;
     let canvas_js: &JsValue = canvas.map_or(&null, AsRef::as_ref);
     let location_js = location.map_or(JsValue::NULL, JsValue::from_str);
-    dispatch_panic_js(canvas_js, message, &location_js, phase)
+    let island_js = island.map_or(JsValue::NULL, JsValue::from_str);
+    dispatch_panic_js(canvas_js, message, &location_js, phase, &island_js, mark_document)
 }
 
 /// Whether `canvas` is detached from the document or has no CSS layout box (`display: none` / `hidden`).
 pub(super) fn canvas_hidden_or_detached(canvas: &web_sys::HtmlCanvasElement) -> bool {
     canvas_hidden_or_detached_js(canvas)
+}
+
+/// Calls `GPUCanvasContext.unconfigure()` on a WebGPU canvas so Chromium releases its swap-buffer
+/// pool. Must only be called when the canvas's active backend is `wgpu::Backend::BrowserWebGpu`.
+pub(super) fn unconfigure_webgpu_canvas(canvas: &web_sys::HtmlCanvasElement) {
+    let _ = unconfigure_webgpu_canvas_js(canvas);
 }
 
 /// Validation, out-of-memory and internal error scopes on the JS device.
@@ -265,7 +285,9 @@ pub(super) fn watch(
                 }
             })
         };
+        let lost_slot = std::panic::AssertUnwindSafe(lost_slot);
         let on_lost = Closure::once_into_js(move |reason: String, message: String| {
+            let std::panic::AssertUnwindSafe(lost_slot) = lost_slot;
             gpu_lost.store(true, Ordering::Release);
             let taken = lost_slot.borrow_mut().take();
             if let Some(lost) = taken {
@@ -285,6 +307,7 @@ pub(super) fn watch(
 /// Active `webglcontextlost` / `webglcontextrestored` DOM listeners on a canvas; removed on drop.
 pub(super) struct WebglWatch {
     handle: JsValue,
+    _panic_cleanup: super::panic_hook::CleanupGuard,
     _on_lost: Closure<dyn FnMut(String)>,
     _on_restored: Closure<dyn FnMut()>,
 }
@@ -304,7 +327,11 @@ impl WebglWatch {
             on_lost.as_ref().unchecked_ref(),
             on_restored.as_ref().unchecked_ref(),
         );
-        Self { handle, _on_lost: on_lost, _on_restored: on_restored }
+        let cleanup_handle = handle.clone();
+        let _panic_cleanup = super::panic_hook::register_cleanup(move || {
+            dispose_webgl_watch(&cleanup_handle);
+        });
+        Self { handle, _panic_cleanup, _on_lost: on_lost, _on_restored: on_restored }
     }
 
     pub(super) fn is_lost(&self) -> bool {

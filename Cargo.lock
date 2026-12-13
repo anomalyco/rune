@@ -4405,6 +4405,7 @@ dependencies = [
  "rune-present",
  "rune-preview",
  "rune-render",
+ "rune-speech",
  "rune-spell",
  "rune-staging",
  "rune-taffy",
@@ -4790,6 +4791,7 @@ dependencies = [
  "jni-sys 0.3.1",
  "js-sys",
  "objc2 0.6.5",
+ "rune-core",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "windows",
@@ -4913,6 +4915,19 @@ dependencies = [
  "web-sys",
  "wgpu",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "rune-speech"
+version = "0.0.1"
+dependencies = [
+ "js-sys",
+ "objc2 0.6.5",
+ "objc2-foundation 0.3.2",
+ "rune-core",
+ "wasm-bindgen",
+ "windows",
+ "windows-core",
 ]
 
 [[package]]

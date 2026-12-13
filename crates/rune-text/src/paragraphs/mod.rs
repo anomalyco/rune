@@ -46,7 +46,7 @@ const ISOLATE: usize = 3;
 const PARAGRAPHS: u64 = 0x3c6e_f372_fe94_f82b;
 /// More new paragraphs than this in one layout (a long paste) shape only those near the edit;
 /// the others wait (`Lazy`).
-const LAZY_MIN: usize = 64;
+const LAZY_MIN: usize = 8;
 /// How many paragraphs before an edit's end a long paste shapes at once (a field's lines above
 /// its caret, which follows the paste's end), and after its start.
 const EAGER_END: usize = 24;

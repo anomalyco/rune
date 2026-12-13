@@ -27,6 +27,9 @@ use super::{hash, inline_fit, justify, line_break};
 /// better; this is the one place to change.
 const LINE_BREAK: parley::LineBreak = parley::LineBreak::Strict;
 
+/// Cache key discriminator mixed in when `text-wrap: pretty` is active.
+const PRETTY_KEY_MASK: u64 = 0x7072_6574_7479_0001;
+
 /// Invisible zero-width Unicode formatting controls (all 12 bidi controls plus sibling
 /// standalone `Cf` default-ignorable controls that form their own grapheme cluster).
 /// Excludes `Extend`/`ZWJ` controls such as U+200C (ZWNJ) and U+200D (ZWJ), which attach to
@@ -515,26 +518,28 @@ impl TextSystem {
                     has_indented_blocks.then_some(blocks),
                 ),
                 spec.line_layouts,
-            ) ^ if pretty { 0x7072_6574_7479_0001 } else { 0 };
+            ) ^ if pretty { PRETTY_KEY_MASK } else { 0 };
             (sk, k)
         } else {
             (0, 0)
         };
         let g = self.generation;
-        if cache && let Some(Entry { value: l, used, .. }) = self.layouts.get_mut(&key) {
-            *used = g;
+        if cache && let Some(entry) = self.layouts.get_mut(&key) {
+            entry.touch(g);
+            let l = entry.value.clone();
             // A width change re-breaks the newest layout, not one measured since at another.
             self.shapes.entry(shape_key).or_insert(key);
-            return l.clone();
+            return l;
         }
         // Check the cached re-break fast path before allocating or borrowing scratch when the
         // input carries no pills, padded span boxes, or no-wrap ranges.
         let no_inline_extras =
             pills.is_empty() && span_boxes.is_empty() && no_wrap_ranges.is_empty();
         if cache && no_inline_extras {
+            // `pretty::paragraph` is a no-op for `lines.len() < 2`, and `single_line_advance`
+            // already restricts reuse to single-line layouts, so `pretty` stays eligible here.
             let plain_single = align == Alignment::Start
                 && !fit
-                && !pretty
                 && !has_indented_blocks
                 && inline_boxes.is_empty()
                 && spec.line_layouts.is_empty()
@@ -615,13 +620,13 @@ impl TextSystem {
     ) -> Option<Rc<Layout<Ink>>> {
         enum Source {
             Intrinsic,
-            Moved(u32),
-            Shared,
+            Moved(u32, bool, usize),
+            Shared(bool),
         }
         let (mut l, source) = if let Some(&prev) = self.shapes.get(&shape_key) {
             let entry = self.layouts.get_mut(&prev)?;
             if plain_single && entry.fits_single_line(max_width) {
-                entry.used = g;
+                entry.touch(g);
                 if max_width.is_some() {
                     entry.clear_unconstrained();
                 }
@@ -635,19 +640,20 @@ impl TextSystem {
                 // Compare the complete key for simple, unindented layout only.
                 !indented
                     && spec.line_layouts.is_empty()
-                    && !pretty
                     && !fit
                     && spec.text_indent == 0.0
                     && spec.hanging_indent == crate::HangingIndent::None
-                    && prev
-                        == hash::break_key(
+                    && {
+                        let min_key = hash::break_key(
                             shape_key,
                             Some(0.0),
                             align,
                             None,
                             0.0,
                             crate::HangingIndent::None,
-                        )
+                        );
+                        prev == min_key || prev == (min_key ^ PRETTY_KEY_MASK)
+                    }
             }) {
                 Some(prev)
             } else if max_width.is_some() {
@@ -659,9 +665,13 @@ impl TextSystem {
                 let old = self.layouts.remove(&source)?;
                 self.glyph_cache.forget(&old.value);
                 let pass = old.prepared_pass();
-                (old.value, Source::Moved(pass))
+                let promoted = old.is_promoted() || old.used != g;
+                let min_cost = old.cost as usize;
+                (old.value, Source::Moved(pass, promoted, min_cost))
             } else {
-                (self.layouts.get(&prev)?.value.clone(), Source::Shared)
+                let prev_entry = self.layouts.get(&prev)?;
+                let promoted = prev_entry.is_promoted() || prev_entry.used != g;
+                (prev_entry.value.clone(), Source::Shared(promoted))
             };
             if max_width.is_some() && source != Some(prev) {
                 self.layouts.remember_width(shape_key, prev);
@@ -707,7 +717,7 @@ impl TextSystem {
             Source::Intrinsic => Entry::new(l.clone(), g, spec.content.len(), shape_key)
                 .with_single_line_adv(adv)
                 .with_unconstrained(max_width.is_none()),
-            Source::Moved(pass) => Entry::rebroken(
+            Source::Moved(pass, promoted, min_cost) => Entry::rebroken(
                 l.clone(),
                 g,
                 spec.content.len(),
@@ -715,8 +725,10 @@ impl TextSystem {
                 adv,
                 max_width,
                 pass,
+                promoted,
+                min_cost,
             ),
-            Source::Shared => Entry::rebroken(
+            Source::Shared(promoted) => Entry::rebroken(
                 l.clone(),
                 g,
                 spec.content.len(),
@@ -724,10 +736,12 @@ impl TextSystem {
                 adv,
                 max_width,
                 0,
+                promoted,
+                0,
             ),
         };
         self.layouts.insert(key, entry);
-        if max_width.is_some() || !matches!(source, Source::Shared) {
+        if max_width.is_some() || !matches!(source, Source::Shared(_)) {
             self.shapes.insert(shape_key, key);
         }
         Some(l)

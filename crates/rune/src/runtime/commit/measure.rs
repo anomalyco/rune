@@ -157,7 +157,7 @@ impl RuntimeCore {
             primary_pointer: self.host.primary_pointer, primary_pointer_read: false,
             edr_headroom_read: false, shader_status_reads: Vec::new(), network_status_read: false, view_wall_wake: None, app_drag_pointer, app_drag_read: 0,
             layout_seen, layout_reads: Vec::new(), a11y_active,
-            a11y_view: (full && committing).then_some(&mut self.commit.reuse.a11y_view),
+            a11y_view: (full && committing).then_some(&mut self.commit.reuse.a11y_view), view_reads: (full && committing && self.commit.record_view_reads).then_some(&mut self.commit.view_reads),
             nodes: &mut self.tree.nodes, committing, spare_nodes: &mut self.tree.spare_nodes,
             layout: &mut self.commit.layout, node_index: &mut self.tree.node_index,
             path_ids: &mut self.tree.path_ids, tables: &mut self.tree.tables, memo: &mut self.commit.memo,
@@ -369,7 +369,7 @@ impl Measurement<'_> {
     }
 
     fn build_root(&mut self, text: &mut TextSystem, cx: cx::CxCore, tx: &Tx, force_all: bool, keep_windows: bool) -> (El, cx::CxCore) {
-        self.lend_built(text, tx, force_all, keep_windows, |this| this.root_view(cx))
+        self.with_view_reads(|this| this.lend_built(text, tx, force_all, keep_windows, |this| this.root_view(cx)))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -435,10 +435,11 @@ impl Measurement<'_> {
         emptied: crate::memo::MemoCache,
         fresh_cx: impl Fn(&Self) -> cx::CxCore,
     ) -> (El, cx::CxCore, crate::memo::Guard) {
-        let fallback_emptied = emptied.emptied();
+        self.clear_view_reads(); let fallback_emptied = emptied.emptied();
         let mut cx = fresh_cx(self);
         let mut memo = self.enter_memo(emptied, &cx);
         if self.app.has_panic_fallback() {
+            let _scope = panic_recovery::RecoveryScopeGuard::enter();
             let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 self.lend_built(&mut *text, tx, force_all, keep_windows, |this| {
                     let (root, cx) = this.app.panic_fallback(report, cx, this.viewport).expect("has_panic_fallback guarantees Some");
@@ -582,7 +583,7 @@ impl Measurement<'_> {
                         // The failed build's memo scope, cache and context writes go; the startup
                         // view builds from scratch against the retained state.
                         drop(memo);
-                        self.abandon_build_staging();
+                        self.clear_view_reads(); self.abandon_build_staging();
                         let emptied = emptied.unwrap();
                         let fallback_emptied = emptied.emptied();
                         let cx = fresh_cx(self);

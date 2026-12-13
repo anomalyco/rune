@@ -228,6 +228,7 @@ impl HeadlessInspectBridge {
         let win = &mut pool.windows[idx];
         let before_frame = win.inspect.presented_frame;
         win.size = (width, height);
+        win.resize_from = (width, height);
         win.app.rt_mut().set_viewport((width, height), scale);
         win.inspect.redraw = true;
         if await_frame && win.visible() {

@@ -141,6 +141,7 @@ impl RegistryWire for BindWire<'_> {
 }
 
 struct PendingBindInner {
+    liveness: std::sync::Arc<std::sync::atomic::AtomicBool>,
     conn: Connection,
     registry: Option<WlRegistry>,
     sync: Option<WlCallback>,
@@ -149,12 +150,20 @@ struct PendingBindInner {
     surface: WlSurface,
     seq: Seq,
     flash_machine: FlashState,
+    dead: bool,
 }
 
 impl PendingBindInner {
+    fn is_dead(&self) -> bool {
+        self.dead
+            || !self.liveness.load(std::sync::atomic::Ordering::Acquire)
+            || crate::platform::wayland::foreign_connection_is_dead(&self.conn)
+    }
+
     fn destroy_proxies(mut self) {
         self.state.tearing_down = true;
-        if crate::platform::wayland::foreign_connection_is_dead(&self.conn) {
+        if self.is_dead() {
+            self.dead = true;
             crate::platform::wayland::forget_foreign_connection(&self.conn);
             return;
         }
@@ -199,9 +208,17 @@ impl PendingBind {
         now: Instant,
         latch: Latch,
     ) -> Option<Self> {
+        let liveness =
+            crate::platform::wayland::teardown::display_liveness(conn.backend().display_ptr() as usize);
         if wait.is_zero()
+            || !liveness.load(std::sync::atomic::Ordering::Acquire)
             || conn.backend().last_error().as_ref().is_some_and(is_fatal_wayland_error)
         {
+            if !liveness.load(std::sync::atomic::Ordering::Acquire)
+                || crate::platform::wayland::foreign_connection_is_dead(&conn)
+            {
+                crate::platform::wayland::forget_foreign_connection(&conn);
+            }
             return None;
         }
         let mut seq = Seq::default();
@@ -233,11 +250,22 @@ impl PendingBind {
         let fatal = wire.fatal;
         drop(wire);
         if fatal || !started {
+            if !liveness.load(std::sync::atomic::Ordering::Acquire)
+                || crate::platform::wayland::foreign_connection_is_dead(&conn)
+            {
+                crate::platform::wayland::forget_foreign_connection(&conn);
+            }
             return None;
         }
         let (registry, sync) = match (registry, sync) {
             (Some(registry), Some(sync)) => (registry, sync),
             (registry, sync) => {
+                if !liveness.load(std::sync::atomic::Ordering::Acquire)
+                    || crate::platform::wayland::foreign_connection_is_dead(&conn)
+                {
+                    crate::platform::wayland::forget_foreign_connection(&conn);
+                    return None;
+                }
                 if let Some(cb) = sync
                     && cb.is_alive()
                 {
@@ -252,6 +280,7 @@ impl PendingBind {
         };
         Some(Self {
             inner: Some(PendingBindInner {
+                liveness,
                 conn,
                 registry: Some(registry),
                 sync: Some(sync),
@@ -260,6 +289,7 @@ impl PendingBind {
                 surface,
                 seq,
                 flash_machine,
+                dead: false,
             }),
         })
     }
@@ -272,6 +302,11 @@ impl PendingBind {
         let Some(mut inner) = self.inner.take() else {
             return BindPoll::Unavailable;
         };
+        if inner.is_dead() {
+            inner.dead = true;
+            inner.destroy_proxies();
+            return BindPoll::Unavailable;
+        }
         if !inner.flash_machine.is_pending() {
             let latch = inner.flash_machine.latch();
             inner.destroy_proxies();
@@ -280,6 +315,7 @@ impl PendingBind {
         if !drain_queue(&mut inner.queue, &mut inner.state)
             || inner.conn.backend().last_error().as_ref().is_some_and(is_fatal_wayland_error)
         {
+            inner.dead = true;
             inner.destroy_proxies();
             return BindPoll::Unavailable;
         }
@@ -310,6 +346,7 @@ impl PendingBind {
                 FlashState::idle_for(inner.flash_machine.latch())
             };
             let mut activator = Activator::from_bound(BoundParts {
+                liveness: inner.liveness,
                 conn: inner.conn,
                 registry,
                 queue: inner.queue,
@@ -399,13 +436,13 @@ impl PendingBind {
     }
 
     pub(super) fn needs_wake_on_read(&self) -> bool {
-        self.inner.as_ref().is_some_and(|i| i.flash_machine.is_pending())
+        self.inner.as_ref().is_some_and(|i| !i.is_dead() && i.flash_machine.is_pending())
     }
 
     pub(super) fn has_pending_events(&self) -> bool {
-        self.inner
-            .as_ref()
-            .is_some_and(|i| i.flash_machine.is_pending() && i.queue.prepare_read().is_none())
+        self.inner.as_ref().is_some_and(|i| {
+            !i.is_dead() && i.flash_machine.is_pending() && i.queue.prepare_read().is_none()
+        })
     }
 
     pub(super) fn deadline(&self) -> Option<Instant> {

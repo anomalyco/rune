@@ -11,7 +11,7 @@ mod lanes;
 
 use std::collections::HashMap;
 
-use super::draw::{NodeShape, boundary, outline};
+use super::draw::{NodeShape, boundary, outline, outline_with_radius};
 use super::fan::{FanEnd, departure, spread};
 use super::grid::{Grid, overlaps};
 use super::layered::Placed;
@@ -82,9 +82,9 @@ pub(crate) struct Route {
 }
 
 impl<'a> Ctx<'a> {
-    pub(crate) fn new(placed: &'a Placed, sizes: &[[f32; 2]], shapes: Vec<NodeShape>, labels: Vec<Option<[f32; 2]>>, across: bool, ends: Vec<(usize, usize)>) -> Self {
+    pub(crate) fn new(placed: &'a Placed, sizes: &[[f32; 2]], shapes: Vec<NodeShape>, labels: Vec<Option<[f32; 2]>>, across: bool, ends: Vec<(usize, usize)>, rect_radius: f32) -> Self {
         let swap = |p: [f32; 2]| if across { [p[1], p[0]] } else { p };
-        let outlines = (0..sizes.len()).map(|v| outline(shapes[v], swap(placed.centers[v]), sizes[v]).into_iter().map(swap).collect()).collect();
+        let outlines = (0..sizes.len()).map(|v| outline_with_radius(shapes[v], swap(placed.centers[v]), sizes[v], rect_radius).into_iter().map(swap).collect()).collect();
         let centers = placed.centers.clone();
         let twins = compute_twins(&ends);
         let node_boxes: Vec<[f32; 4]> = (0..sizes.len())
@@ -307,6 +307,25 @@ impl<'a> Ctx<'a> {
                 self.screen(t)
             }
         }
+    }
+
+    /// Right-most `x` on node `v`'s screen-space outline at screen coordinate `y`,
+    /// falling back to its bounding-box right edge if no segment crosses `y`.
+    pub(crate) fn right_outline_x(&self, v: usize, y: f32) -> f32 {
+        let poly = &self.outlines[v];
+        let mut best: Option<f32> = None;
+        for i in 0..poly.len() {
+            let a = self.screen(poly[i]);
+            let b = self.screen(poly[(i + 1) % poly.len()]);
+            if (a[1] - y) * (b[1] - y) > 0.0 || (a[1] - b[1]).abs() < 1e-4 {
+                continue;
+            }
+            let x = a[0] + (b[0] - a[0]) * (y - a[1]) / (b[1] - a[1]);
+            if best.is_none_or(|x0| x > x0) {
+                best = Some(x);
+            }
+        }
+        best.unwrap_or_else(|| self.screen(self.centers[v])[0] + self.sizes[v][0] / 2.0)
     }
 
     /// Whether `p` keeps `gap` away from node `v`.

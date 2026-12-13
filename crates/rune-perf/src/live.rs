@@ -156,6 +156,35 @@ impl LatencyHistogram {
         self.sum_nanos = self.sum_nanos.saturating_add(u128::from(ns));
     }
 
+    /// Updates the most recently pushed sample in `O(1)` time (for example, to fold post-frame
+    /// main-thread `FrameStage::A11y` duration into the frame it ran after). Returns `false` when
+    /// the histogram is empty.
+    pub fn replace_latest(&mut self, work: Duration) -> bool {
+        if self.len == 0 {
+            return false;
+        }
+        let slot = (self.head + self.len - 1) % LATENCY_WINDOW;
+        let old_ns = self.samples[slot];
+        let old_bin = bin_of_ns(old_ns);
+        self.bins[old_bin] = self.bins[old_bin].saturating_sub(1);
+        if self.is_slot_breached(slot) {
+            self.breaches = self.breaches.saturating_sub(1);
+        }
+        self.sum_nanos = self.sum_nanos.saturating_sub(u128::from(old_ns));
+
+        let ns = dur_to_ns_u32(work);
+        let is_breach = work >= self.budget;
+        self.samples[slot] = ns;
+        self.set_slot_breached(slot, is_breach);
+        let bin = bin_of_ns(ns);
+        self.bins[bin] = self.bins[bin].saturating_add(1);
+        if is_breach {
+            self.breaches += 1;
+        }
+        self.sum_nanos = self.sum_nanos.saturating_add(u128::from(ns));
+        true
+    }
+
     /// Number of samples currently in the rolling window (`0..=1_000`).
     #[inline]
     pub fn len(&self) -> usize {

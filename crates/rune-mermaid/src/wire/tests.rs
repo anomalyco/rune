@@ -11,7 +11,7 @@ use super::{
     decode_scene_result, decode_style_request, decode_svg_result, encode_scene_result,
     encode_style_request, encode_svg_result,
 };
-use crate::DiagramStyle;
+use crate::{DiagramStyle, FlowchartGeometry};
 use crate::canvas::model::{Code, Hover, Kind, Label, Op, Piece, Scene, Spot};
 use crate::error::MermaidError;
 use crate::steady_mem::{SteadyMemo, SteadyMemory};
@@ -153,11 +153,18 @@ fn sample_steady() -> SteadyMemory {
 
 #[test]
 fn style_request_round_trips_all_fields_and_steady_memory() {
+    let geom = FlowchartGeometry::default()
+        .rect_min_size([120.0, 28.0])
+        .rect_padding([12.0, 4.0])
+        .rect_radius(6.0)
+        .node_spacing(16.0)
+        .rank_spacing(24.0);
     let mut style = DiagramStyle::neutral(true)
         .min_scale(0.5)
         .max_items(900)
         .analytic_fills(true)
-        .path_budget(PathBudget::DEFAULT.with_max_total_curves(128));
+        .path_budget(PathBudget::DEFAULT.with_max_total_curves(128))
+        .flowchart_geometry(geom);
     style.font = TextStyle::new(14.0, 500.0)
         .lh(20.0)
         .family(Family::Named("Inter, 'IBM Plex Sans'"))
@@ -176,9 +183,26 @@ fn style_request_round_trips_all_fields_and_steady_memory() {
     ));
     let steady = sample_steady();
 
+    // Default FlowchartGeometry stays on exact MD01 wire bytes for legacy guest compatibility.
+    let mut v1_buf = Vec::new();
+    let v1_style = style.flowchart_geometry(FlowchartGeometry::default());
+    encode_style_request(&v1_style, hover, Some(&steady), &mut v1_buf).expect("encode MD01");
+    assert_eq!(&v1_buf[..4], b"MD01");
+    assert_eq!(decode_style_request(&v1_buf).expect("decode MD01").style.flowchart, FlowchartGeometry::default());
+
+    // Custom FlowchartGeometry uses versioned MD02 framing with 28 trailing bytes.
     let mut buf = Vec::new();
-    encode_style_request(&style, hover, Some(&steady), &mut buf).expect("encode style");
-    let decoded = decode_style_request(&buf).expect("decode style");
+    encode_style_request(&style, hover, Some(&steady), &mut buf).expect("encode MD02");
+    assert_eq!(&buf[..4], b"MD02");
+    assert_eq!(buf.len(), v1_buf.len() + 28);
+    assert_eq!(decode_style_request(&buf[..buf.len() - 4]), Err(WireError::Truncated));
+    let mut bad_v2 = buf.clone();
+    let tail = bad_v2.len() - 4;
+    bad_v2[tail..].copy_from_slice(&(-1.0f32).to_le_bytes());
+    assert_eq!(decode_style_request(&bad_v2), Err(WireError::NegativeDimension));
+    bad_v2[tail..].copy_from_slice(&f32::NAN.to_le_bytes());
+    assert_eq!(decode_style_request(&bad_v2), Err(WireError::NonFiniteFloat));
+    let decoded = decode_style_request(&buf).expect("decode MD02");
 
     assert_eq!(
         decoded.family_name.as_deref(),
@@ -191,6 +215,7 @@ fn style_request_round_trips_all_fields_and_steady_memory() {
     assert_eq!(decoded.style.max_items, 900);
     assert!(decoded.style.analytic_fills);
     assert_eq!(decoded.style.path_budget.max_total_curves, 128);
+    assert_eq!(decoded.style.flowchart, geom);
     assert_eq!(decoded.style.font.optical_size, OpticalSize::Fixed(16.0));
     assert_eq!(decoded.style.font.tracking, 0.25);
     assert!(decoded.style.font.italic);

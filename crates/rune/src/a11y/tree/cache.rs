@@ -18,8 +18,11 @@ mod hash;
 mod incremental;
 
 use buf::{CachedNode, WalkBuf, remap_slot};
-pub(super) use hash::A11yGauge;
+pub(super) use hash::{A11yGauge, target_cap};
 use hash::{InhState, clear_cap, input_focus_hash, live_geom_hash, shrink_vec, vec_bytes};
+
+/// Minimum node/slot floor before 2x hysteresis or transient scratch release trims buffers.
+const OVERSIZED_FLOOR: usize = 512;
 pub(super) use incremental::walk_cached;
 
 const NONE: u32 = u32::MAX;
@@ -176,12 +179,15 @@ impl WalkCache {
 
     #[inline]
     pub(super) fn is_oversized(&self) -> bool {
-        let n_thresh = self.prev.nodes.len().saturating_mul(4).max(256);
-        let s_thresh = self.prev.slots.len().saturating_mul(4).max(256);
+        let n_thresh = self.prev.nodes.len().saturating_mul(2).max(OVERSIZED_FLOOR);
+        let s_thresh = self.prev.slots.len().saturating_mul(2).max(OVERSIZED_FLOOR);
         self.prev.nodes.capacity() > n_thresh
             || self.prev.slots.capacity() > s_thresh
             || self.next.nodes.capacity() > n_thresh
             || self.next.slots.capacity() > s_thresh
+            || self.child_inh.capacity() > n_thresh
+            || self.geom_hashes.capacity() > n_thresh
+            || self.by_id.capacity() > n_thresh
     }
 
     #[cfg(test)]
@@ -190,17 +196,9 @@ impl WalkCache {
         self.prev.nodes.capacity()
     }
 
-    pub(super) fn rest(&mut self) {
-        let n_cap = self.prev.nodes.len().saturating_mul(2).max(64);
-        let s_cap = self.prev.slots.len().saturating_mul(2).max(64);
-        self.prev.shrink(false, n_cap, s_cap);
-        self.next.shrink(true, n_cap, s_cap);
-        shrink_vec(&mut self.long_fields, 16);
-        shrink_vec(&mut self.input_watch, 16);
-        shrink_vec(&mut self.help_cut_watch, 16);
-        shrink_vec(&mut self.live_geom_watch, 16);
+    fn release_scan_scratch(&mut self, max_n_cap: usize, max_s_cap: usize) {
         for v in [&mut self.old, &mut self.end] {
-            clear_cap(v, n_cap);
+            clear_cap(v, max_n_cap);
         }
         for v in [
             &mut self.own_clean,
@@ -208,30 +206,60 @@ impl WalkCache {
             &mut self.walk_clean,
             &mut self.tail_anc,
         ] {
-            clear_cap(v, n_cap);
+            clear_cap(v, max_n_cap);
         }
         for v in [
             &mut self.geom_hashes,
             &mut self.content,
             &mut self.own_content,
         ] {
-            clear_cap(v, n_cap);
+            clear_cap(v, max_n_cap);
         }
-        clear_cap(&mut self.node_flags, n_cap);
-        clear_cap(&mut self.child_inh, n_cap);
+        clear_cap(&mut self.node_flags, max_n_cap);
+        clear_cap(&mut self.child_inh, max_n_cap);
         clear_cap(&mut self.open, 32);
         clear_cap(&mut self.content_stack, 32);
         clear_cap(&mut self.kids_tmp, 32);
-        clear_cap(&mut self.kid_prints, s_cap);
-        clear_cap(&mut self.slot_is_new, s_cap);
+        clear_cap(&mut self.kid_prints, max_s_cap);
+        clear_cap(&mut self.slot_is_new, max_s_cap);
         self.by_id.clear();
-        if self.by_id.capacity() > n_cap {
-            self.by_id.shrink_to(n_cap);
+        if self.by_id.capacity() > max_n_cap {
+            self.by_id.shrink_to(max_n_cap);
         }
         self.spoken.clear();
         if self.spoken.capacity() > 32 {
             self.spoken.shrink_to(32);
         }
+    }
+
+    /// Releases transient post-swap buffers (`next` and per-walk scan scratch) when oversized
+    /// above [`OVERSIZED_FLOOR`] so idle `rune.runtime.a11y` retains only live `prev` state.
+    pub(super) fn release_oversized_scratch(&mut self) {
+        if self.next.nodes.capacity() > OVERSIZED_FLOOR
+            || self.next.slots.capacity() > OVERSIZED_FLOOR
+            || self.next.kids.capacity() > OVERSIZED_FLOOR
+        {
+            self.next.shrink(true, 0, 0);
+        }
+        if self.child_inh.capacity() > OVERSIZED_FLOOR
+            || self.geom_hashes.capacity() > OVERSIZED_FLOOR
+            || self.by_id.capacity() > OVERSIZED_FLOOR
+            || self.kid_prints.capacity() > OVERSIZED_FLOOR
+        {
+            self.release_scan_scratch(0, 0);
+        }
+    }
+
+    pub(super) fn rest(&mut self) {
+        let n_cap = target_cap(self.prev.nodes.len(), 64);
+        let s_cap = target_cap(self.prev.slots.len(), 64);
+        self.prev.shrink(false, n_cap, s_cap);
+        self.next.shrink(true, 0, 0);
+        shrink_vec(&mut self.long_fields, 16);
+        shrink_vec(&mut self.input_watch, 16);
+        shrink_vec(&mut self.help_cut_watch, 16);
+        shrink_vec(&mut self.live_geom_watch, 16);
+        self.release_scan_scratch(0, 0);
     }
 
     fn reset_scan_scratch(&mut self, n: usize) {

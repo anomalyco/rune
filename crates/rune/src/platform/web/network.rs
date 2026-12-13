@@ -62,6 +62,7 @@ fn call_event_listener(target: &JsValue, method: &str, event: &str, handler: &Js
 pub(super) struct Guard {
     window: Option<JsValue>,
     connection: Option<JsValue>,
+    _panic_cleanup: super::panic_hook::CleanupGuard,
     listener: Closure<dyn FnMut()>,
 }
 
@@ -71,6 +72,9 @@ impl Guard {
         wake: impl Fn() + 'static,
     ) -> Self {
         let listener = Closure::<dyn FnMut()>::new(move || {
+            if super::panic_hook::is_panicked() {
+                return;
+            }
             let status = current_status();
             let Some(cell) = running.upgrade() else {
                 return;
@@ -81,8 +85,12 @@ impl Guard {
             let Some(r) = guard.as_mut() else {
                 return;
             };
+            let _island = r.panic_target.enter();
+            let _phase = super::panic_hook::enter_phase(crate::PanicPhase::Handler);
             if r.app.set_network_status(status) && r.app.rt().stale() {
                 r.frame_touch.mark_full();
+                drop(_phase);
+                drop(_island);
                 drop(guard);
                 wake();
             }
@@ -104,9 +112,23 @@ impl Guard {
             call_event_listener(conn, "addEventListener", "change", handler);
         }
 
+        let cleanup_win = window.clone();
+        let cleanup_conn = connection.clone();
+        let cleanup_handler = handler.clone();
+        let _panic_cleanup = super::panic_hook::register_cleanup(move || {
+            if let Some(win) = &cleanup_win {
+                call_event_listener(win, "removeEventListener", "online", &cleanup_handler);
+                call_event_listener(win, "removeEventListener", "offline", &cleanup_handler);
+            }
+            if let Some(conn) = &cleanup_conn {
+                call_event_listener(conn, "removeEventListener", "change", &cleanup_handler);
+            }
+        });
+
         Self {
             window,
             connection,
+            _panic_cleanup,
             listener,
         }
     }

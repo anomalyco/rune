@@ -8,9 +8,9 @@ use super::{
     KIND_SCENE_RES, KIND_STYLE_REQ, KIND_SVG_RES, MAX_CODE_RANGES, MAX_HOVER_LABELS, MAX_HOVERS,
     MAX_LABELS, MAX_OPS, MAX_PATH_COMMANDS, MAX_PIECES, MAX_POINTS_PER_OP, MAX_STEADY_LAYOUTS,
     MAX_STEADY_NODES, MAX_STEADY_RANK, MAX_STR_BYTES, MAX_STYLE_BYTES, MAX_TOTAL_POINTS,
-    MAX_WIRE_BYTES, WIRE_MAGIC, WireError,
+    MAX_WIRE_BYTES, WIRE_MAGIC, WIRE_MAGIC_V2, WireError,
 };
-use crate::DiagramStyle;
+use crate::{DiagramStyle, FlowchartGeometry};
 use crate::canvas::model::{Hover, Kind, Label, Op, Piece, Scene, Spot};
 use crate::error::MermaidError;
 use crate::steady_mem::{SteadyMemo, SteadyMemory};
@@ -75,6 +75,17 @@ impl<'a> Writer<'a> {
     fn push_f32(&mut self, v: f32) -> Result<(), WireError> {
         if !v.is_finite() {
             return Err(WireError::NonFiniteFloat);
+        }
+        self.push_f32_raw(v)
+    }
+
+    #[inline]
+    fn push_nonneg_f32(&mut self, v: f32) -> Result<(), WireError> {
+        if !v.is_finite() {
+            return Err(WireError::NonFiniteFloat);
+        }
+        if v < 0.0 {
+            return Err(WireError::NegativeDimension);
         }
         self.push_f32_raw(v)
     }
@@ -571,9 +582,10 @@ pub(crate) fn encode_style_request(
     prev_steady: Option<&SteadyMemory>,
     out: &mut Vec<u8>,
 ) -> Result<(), WireError> {
+    let has_custom_flowchart = style.flowchart != FlowchartGeometry::default();
     let mut w = Writer::new(out, MAX_STYLE_BYTES);
     w.check_extra(5)?;
-    w.out.extend_from_slice(&WIRE_MAGIC);
+    w.out.extend_from_slice(if has_custom_flowchart { &WIRE_MAGIC_V2 } else { &WIRE_MAGIC });
     w.out.push(KIND_STYLE_REQ);
     for c in [
         style.text,
@@ -633,6 +645,15 @@ pub(crate) fn encode_style_request(
             w.push_u8(1)?;
             w.push_steady(mem)?;
         }
+    }
+    if has_custom_flowchart {
+        w.push_nonneg_f32(style.flowchart.rect_min_size[0])?;
+        w.push_nonneg_f32(style.flowchart.rect_min_size[1])?;
+        w.push_nonneg_f32(style.flowchart.rect_padding[0])?;
+        w.push_nonneg_f32(style.flowchart.rect_padding[1])?;
+        w.push_nonneg_f32(style.flowchart.rect_radius)?;
+        w.push_nonneg_f32(style.flowchart.node_spacing)?;
+        w.push_nonneg_f32(style.flowchart.rank_spacing)?;
     }
     Ok(())
 }

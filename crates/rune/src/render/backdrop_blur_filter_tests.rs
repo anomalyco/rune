@@ -366,8 +366,67 @@ fn filter_composite_wgsl_validates_with_naga_and_matches_uniform_abi() {
 
     // Sanity check BackdropFilterDraw hash stability across negative zero canonicalization.
     let mut neg = m.to_array();
-    neg[4] = -0.0;
+    neg[3] = -0.0;
     let d1 = BackdropFilterDraw::new(3, m);
     let d2 = BackdropFilterDraw::new(3, ColorMatrix::from_array(neg));
     assert_eq!(d1, d2);
+}
+
+#[test]
+fn backdrop_filter_pipelines_cache_in_device_cache_and_survive_idle_shader_drop() {
+    use crate::render::OFFSCREEN_FORMAT;
+    let Some(gpu) = Gpu::test_headless() else { return };
+    let renderer_a = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let cache = crate::render::pipelines::cache::for_device(&gpu.device)
+        .expect("headless GPU must register DevicePipelineCache");
+    let precompiled = crate::render::pipelines::cache::pass_precompiled();
+
+    let mut filter_a = crate::render::backdrop_blur::filter::BackdropFilterGpu::new(
+        &gpu.device,
+        &renderer_a.bind_layout,
+        renderer_a.uber_key,
+    );
+    filter_a.ensure_composite(&gpu.device, OFFSCREEN_FORMAT);
+    assert!(
+        cache
+            .get_backdrop_filter_pipeline(renderer_a.uber_key, OFFSCREEN_FORMAT, precompiled)
+            .is_some(),
+        "ensure_composite must populate DevicePipelineCache",
+    );
+
+    // Simulate a 5 s idle rest dropping retained ShaderModules while keeping RenderPipelines warm.
+    filter_a.drop_shader_module();
+    cache.drop_shader_modules();
+    assert!(filter_a.shaders.is_none());
+
+    // A second renderer on the same device must hit DevicePipelineCache without recreating shaders.
+    let renderer_b = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let mut filter_b = crate::render::backdrop_blur::filter::BackdropFilterGpu::new(
+        &gpu.device,
+        &renderer_b.bind_layout,
+        renderer_b.uber_key,
+    );
+    filter_b.ensure_composite(&gpu.device, OFFSCREEN_FORMAT);
+    assert!(
+        filter_b.shaders.is_none(),
+        "cache hit after idle shader drop must not recreate or compile ShaderModules",
+    );
+    assert_eq!(filter_b.composites.len(), 1);
+
+    // Cache-bypassed Classic renderer must compile WGSL against its Classic layout, never Windfoil DXBC.
+    crate::render::pipelines::cache::without_cache(|| {
+        let scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let classic = Renderer::new_classic(&gpu.device, OFFSCREEN_FORMAT);
+        let mut classic_filter = crate::render::backdrop_blur::filter::BackdropFilterGpu::new(
+            &gpu.device,
+            &classic.bind_layout,
+            classic.uber_key,
+        );
+        classic_filter.ensure_composite(&gpu.device, OFFSCREEN_FORMAT);
+        assert_eq!(classic_filter.composites.len(), 1);
+        assert!(
+            pollster::block_on(scope.pop()).is_none(),
+            "cache-bypassed Classic BackdropFilterGpu must emit zero validation errors",
+        );
+    });
 }

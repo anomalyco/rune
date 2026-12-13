@@ -1,5 +1,5 @@
 //! CPU-first startup and handover policy ([`CpuFirst`]) for platforms with a live CPU renderer
-//! (Windows, Linux, macOS, and full-window web pages).
+//! (Windows, Linux, macOS, and web pages/islands).
 
 /// Controls whether a window opens on Rune's live CPU renderer (`CpuPainter`) before handing over
 /// to the GPU, stays on the CPU renderer, or skips CPU-first startup altogether.
@@ -58,14 +58,20 @@
 ///   Vulkan, painting degradable `NeedsGpu` features without their GPU-only modifier. Under
 ///   [`CpuFirst::Off`] or a pinned `WGPU_ADAPTER_NAME`, a transparent window returns the GPU
 ///   startup error without falling back to the CPU renderer.
-/// - **Web (`wasm32`)**: applies to full-window apps (`App::web_document` and inline
-///   `App::canvas_id` pages always start on the GPU). Under [`CpuFirst::Auto`], software/fallback
-///   WebGPU and WebGL2 adapters (`DeviceType::Cpu` / `isFallbackAdapter`, SwiftShader, `llvmpipe`)
-///   are rejected before creating a device so the page stays on the 2D CPU canvas. Under
-///   [`CpuFirst::Gpu`], the page still starts on the 2D CPU canvas for instant first paint, then
-///   hands over to WebGPU/WebGL2 once ready—accepting software/fallback adapters—and stays on the
-///   2D CPU canvas if no GPU backend is available. Under [`CpuFirst::Only`], the page stays on the
-///   2D CPU canvas and never requests WebGPU or WebGL2.
+/// - **Web (`wasm32`)**: applies to full-window apps, and [`CpuFirst::Only`] (including
+///   `globalThis.RUNE_CPU_FIRST = "only"`) also applies to inline `App::canvas_id` canvases and
+///   web islands (`WebIsland`, `rune::web::mount_island`). On full-window pages under
+///   [`CpuFirst::Auto`], software/fallback WebGPU and WebGL2 adapters (`DeviceType::Cpu` /
+///   `isFallbackAdapter`, SwiftShader, `llvmpipe`) are rejected before creating a device so the
+///   page stays on the 2D CPU canvas. Under [`CpuFirst::Gpu`], a full-window page starts on the 2D
+///   CPU canvas for instant first paint, then hands over to WebGPU/WebGL2 once ready—accepting
+///   software/fallback adapters—and stays on the 2D CPU canvas if no GPU backend is available.
+///   Under [`CpuFirst::Only`], full-window pages, inline canvases, and web islands stay on the 2D
+///   CPU canvas (inline canvases and islands paint directly onto their own `<canvas>` in document
+///   flow) and never request WebGPU or WebGL2. Because HTML permanently locks a `<canvas>` to its
+///   first context type (`2d` vs `webgpu`/`webgl2`) and `2d` `alpha` mode, remounting an inline
+///   canvas with a different renderer or transparency setting requires a fresh `<canvas>` element.
+///   `App::web_document` pages and inline canvases under `Auto`/`Gpu`/`Off` start on the GPU.
 /// - **macOS**: Macs with a Metal device keep their current GPU path under [`CpuFirst::Auto`] and
 ///   [`CpuFirst::Gpu`]. When no Metal device exists (for example, macOS virtual machines without GPU passthrough)
 ///   and `WGPU_ADAPTER_NAME` is unset, or whenever [`CpuFirst::Only`] / `RUNE_CPU_FIRST=only` is
@@ -133,8 +139,9 @@ pub enum CpuFirst {
     ///
     /// On Windows and Linux, a frame that hits a GPU-only feature still triggers GPU handover so
     /// the frame can render; transparent windows (unless Linux pre-swapchain GPU startup fails
-    /// with no pinned adapter) and windows that already have a GPU keep using the GPU. On
-    /// full-window web pages, stays on the 2D CPU canvas without requesting WebGPU or WebGL2.
+    /// with no pinned adapter) and windows that already have a GPU keep using the GPU. On web
+    /// full-window pages, inline canvases (`App::canvas_id`), and web islands, stays on the 2D
+    /// CPU canvas without requesting WebGPU or WebGL2.
     Only,
     /// Skip CPU-first startup and open directly on the GPU without falling back to the CPU
     /// renderer if no GPU surface can be made (on web, skip the 2D CPU canvas underlay and start
@@ -435,12 +442,19 @@ impl CpuFirst {
 
     /// Resolves how a web page's frames start from this effective mode and page layout flags.
     ///
-    /// Document and inline embedded canvases always start on the GPU; full-window apps follow
-    /// `self`.
+    /// Document pages (`App::web_document`) always start on the GPU. Inline embedded canvases and
+    /// islands honor `CpuFirst::Only` (`WebStart::CpuOnly`) and otherwise start on the GPU
+    /// (`WebStart::GpuFirst`). Full-window apps follow `self`.
     #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
     pub(crate) const fn web_start(self, document: bool, embedded: bool) -> WebStart {
-        if document || embedded {
+        if document {
             return WebStart::GpuFirst;
+        }
+        if embedded {
+            return match self {
+                Self::Only => WebStart::CpuOnly,
+                Self::Auto | Self::Gpu | Self::Off => WebStart::GpuFirst,
+            };
         }
         match self {
             Self::Auto => WebStart::CpuFirst,
@@ -548,8 +562,9 @@ impl NeedsGpuLogGate {
 
 /// How a web page's frames start: on the CPU until WebGPU/WebGL2 takes over (a full-window app
 /// under `CpuFirst::Auto`, rejecting software adapters, or `CpuFirst::Gpu`, accepting software
-/// adapters), on the CPU only (`CpuFirst::Only`), or on the GPU from the first frame
-/// (`CpuFirst::Off`, or a document/inline canvas).
+/// adapters), on the CPU only (`CpuFirst::Only` on a full-window app, inline canvas, or web
+/// island), or on the GPU from the first frame (`CpuFirst::Off`, a document page, or an inline
+/// canvas/island under `Auto`/`Gpu`).
 #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum WebStart {

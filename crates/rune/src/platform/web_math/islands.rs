@@ -8,12 +8,16 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::app::{IslandHandle, Shared, WebIsland};
+use crate::app::{IslandHandle, RedrawKey, Shared, WebIsland};
 use crate::edit::KeyEvent;
 use crate::el::Tx;
 use crate::runtime::{AppDriver, AppRefMut, Runtime, RuntimeCore, RuntimeHooks};
 use crate::text::TextSystem;
-use crate::{App, Env, Waker};
+use crate::{Env, Waker};
+
+mod registry;
+
+pub(crate) use registry::*;
 
 static NEXT_GROUP_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -24,6 +28,8 @@ pub(crate) const SHARED_ISLANDS_UNSUPPORTED_ERR: &str =
 /// Single-threaded shared state cell owned by a primary web app and all of its shared-state
 /// [`WebIsland<S>`] canvases.
 type MutateHook = Box<dyn Fn(u64)>;
+type SharedPanicFallback<S> = Rc<dyn Fn(&S, &crate::PanicReport, &mut crate::Cx<S>) -> crate::El>;
+type SharedOnPanic<S> = Rc<dyn Fn(&mut S, &crate::PanicReport, &mut Tx)>;
 
 pub(crate) struct SharedStateCell<S: 'static> {
     group_id: u64,
@@ -31,6 +37,10 @@ pub(crate) struct SharedStateCell<S: 'static> {
     version: Cell<u64>,
     on_mutate: RefCell<Option<MutateHook>>,
     turn_scope: Cell<Option<crate::app::TurnScope<S>>>,
+    recover_panics: Cell<bool>,
+    capture_panic_location: Cell<bool>,
+    panic_fallback: RefCell<Option<SharedPanicFallback<S>>>,
+    on_panic: RefCell<Option<SharedOnPanic<S>>>,
 }
 
 impl<S: 'static> SharedStateCell<S> {
@@ -41,6 +51,10 @@ impl<S: 'static> SharedStateCell<S> {
             version: Cell::new(1),
             on_mutate: RefCell::new(None),
             turn_scope: Cell::new(None),
+            recover_panics: Cell::new(false),
+            capture_panic_location: Cell::new(false),
+            panic_fallback: RefCell::new(None),
+            on_panic: RefCell::new(None),
         }
     }
 
@@ -50,6 +64,19 @@ impl<S: 'static> SharedStateCell<S> {
 
     pub(crate) fn turn_scope(&self) -> Option<crate::app::TurnScope<S>> {
         self.turn_scope.get()
+    }
+
+    pub(crate) fn set_panic_policy(
+        &self,
+        recover: bool,
+        capture_location: bool,
+        fallback: Option<SharedPanicFallback<S>>,
+        on_panic: Option<SharedOnPanic<S>>,
+    ) {
+        self.recover_panics.set(recover);
+        self.capture_panic_location.set(capture_location);
+        *self.panic_fallback.borrow_mut() = fallback;
+        *self.on_panic.borrow_mut() = on_panic;
     }
 
     #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
@@ -118,6 +145,7 @@ pub(crate) struct SharedIslandDefaults {
     pub(crate) test_id_attribute: Option<String>,
     pub(crate) web_automation: bool,
     pub(crate) keep_awake: bool,
+    pub(crate) cpu_first: crate::CpuFirst,
 }
 
 /// One web island's retained `RuntimeCore` coupled to a shared `Rc<SharedStateCell<S>>`.
@@ -133,6 +161,8 @@ pub(crate) struct SharedIslandRuntime<S: 'static> {
     hooks: Option<RuntimeHooks<S>>,
     shared: Option<Arc<Shared<S>>>,
     defaults: SharedIslandDefaults,
+    redraw_key: Option<RedrawKey<S>>,
+    last_redraw_key: Option<u64>,
     #[cfg(debug_assertions)]
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     dev_state: Option<crate::app::DevState<S>>,
@@ -147,9 +177,16 @@ impl<S: 'static> SharedIslandRuntime<S> {
         defaults: SharedIslandDefaults,
         #[cfg(debug_assertions)] dev_state: Option<crate::app::DevState<S>>,
     ) -> Self {
-        let (core, state, poll, on_key, hooks) = rt.into_parts();
+        let (mut core, state, poll, on_key, hooks) = rt.into_parts();
+        core.enable_view_reads();
         let state = Rc::new(SharedStateCell::new(state));
         state.set_turn_scope(hooks.turn_scope);
+        state.set_panic_policy(
+            core.panic_recovery_enabled(),
+            core.panic_location_capture_enabled(),
+            hooks.panic_fallback.clone(),
+            hooks.on_panic.clone(),
+        );
         let seen_version = state.version();
         Self {
             core: Some(core),
@@ -163,6 +200,8 @@ impl<S: 'static> SharedIslandRuntime<S> {
             hooks: Some(hooks),
             shared: Some(shared),
             defaults,
+            redraw_key: None,
+            last_redraw_key: None,
             #[cfg(debug_assertions)]
             dev_state,
         }
@@ -189,6 +228,7 @@ impl<S: 'static> SharedIslandRuntime<S> {
         rt.core_mut().enable_motion_needs_cause();
         rt.set_live_waker(live_wake);
         let (mut core, _, _, _, _) = rt.into_parts();
+        core.enable_view_reads();
         core.set_window_key(Some(&island.canvas_id));
         core.set_srgb_blend(defaults.srgb_blend);
         core.host.test_id_attribute = defaults.test_id_attribute.clone();
@@ -199,10 +239,14 @@ impl<S: 'static> SharedIslandRuntime<S> {
         core.host.keep_awake = defaults.keep_awake;
         core.host.web_automation = defaults.web_automation;
         core.host.set_fit_height(island.fit_content_height);
+        core.set_panic_recovery_enabled(state.recover_panics.get());
+        core.set_panic_location_capture_enabled(state.capture_panic_location.get());
         let mut hooks = RuntimeHooks::new(island.view);
         hooks.on_focus = island.on_focus;
         hooks.on_focus_exit = island.on_focus_exit;
         hooks.turn_scope = state.turn_scope();
+        hooks.panic_fallback = state.panic_fallback.borrow().clone();
+        hooks.on_panic = state.on_panic.borrow().clone();
         let seen_version = state.version();
         Self {
             core: Some(core),
@@ -216,6 +260,8 @@ impl<S: 'static> SharedIslandRuntime<S> {
             hooks: Some(hooks),
             shared: None,
             defaults,
+            redraw_key: None,
+            last_redraw_key: None,
             #[cfg(debug_assertions)]
             dev_state: None,
         }
@@ -377,15 +423,23 @@ impl<S: 'static> SharedIslandRuntime<S> {
                 .hooks
                 .as_mut()
                 .expect("shared island hooks are lent to a temporary Runtime<S>");
+            let rebuilds_before = core.stats.rebuilds;
             let mut state = self.state.borrow_mut();
-            let mut driver = AppRefMut {
-                state: &mut *state,
-                poll: self.poll,
-                on_key: self.on_key,
-                hooks,
-                state_mutated: Some(&mut mutated),
-            };
-            f(core, &mut driver);
+            {
+                let mut driver = AppRefMut {
+                    state: &mut *state,
+                    poll: self.poll,
+                    on_key: self.on_key,
+                    hooks,
+                    state_mutated: Some(&mut mutated),
+                };
+                f(core, &mut driver);
+            }
+            if core.stats.rebuilds != rebuilds_before
+                && let Some(key_fn) = self.redraw_key.as_deref()
+            {
+                self.last_redraw_key = Some(key_fn(&state));
+            }
         }
         if mutated {
             self.seen_version = self.state.bump();
@@ -420,6 +474,8 @@ impl<S: 'static> SharedIslandRuntime<S> {
             .hooks
             .as_mut()
             .expect("shared island hooks are lent to a temporary Runtime<S>");
+        let redraw_key = self.redraw_key.as_deref();
+        let last_redraw_key = self.last_redraw_key;
         for update in updates {
             let mut state = self.state.borrow_mut();
             let mut mutated = false;
@@ -431,12 +487,23 @@ impl<S: 'static> SharedIslandRuntime<S> {
                 state_mutated: Some(&mut mutated),
             };
             let (mut one, stall) = core.begin_update(&app);
-            let changed = if core.panic_recovery_enabled() {
+            let mut suppressed_primary = false;
+            let stale = if core.panic_recovery_enabled() {
                 let _loc = crate::runtime::panic_recovery::LocationScopeGuard::enter(core.panic_location_capture_enabled());
                 match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| update(app.state, &mut one))) {
                     Ok(changed) => {
-                        core.finish_update(&mut app, stall, one, changed, false);
-                        changed
+                        let unchanged_for_primary = if let Some(key_fn) = redraw_key {
+                            last_redraw_key.is_some_and(|prev| key_fn(app.state) == prev)
+                        } else {
+                            core.view_reads_unchanged()
+                        };
+                        let primary_changed = if changed && !one.stays_local() && unchanged_for_primary {
+                            suppressed_primary = true;
+                            false
+                        } else {
+                            changed
+                        };
+                        core.finish_update(&mut app, stall, one, primary_changed, false).0
                     }
                     Err(payload) => {
                         drop(one);
@@ -448,13 +515,23 @@ impl<S: 'static> SharedIslandRuntime<S> {
                 }
             } else {
                 let changed = update(app.state, &mut one);
-                core.finish_update(&mut app, stall, one, changed, false);
-                changed
+                let unchanged_for_primary = if let Some(key_fn) = redraw_key {
+                    last_redraw_key.is_some_and(|prev| key_fn(app.state) == prev)
+                } else {
+                    core.view_reads_unchanged()
+                };
+                let primary_changed = if changed && !one.stays_local() && unchanged_for_primary {
+                    suppressed_primary = true;
+                    false
+                } else {
+                    changed
+                };
+                core.finish_update(&mut app, stall, one, primary_changed, false).0
             };
-            if mutated {
+            if mutated || suppressed_primary {
                 any_changed = true;
             }
-            any_stale |= changed || mutated;
+            any_stale |= stale;
         }
         if any_changed {
             self.seen_version = self.state.bump();
@@ -501,13 +578,32 @@ impl<S: 'static> SharedIslandRuntime<S> {
             return false;
         }
         self.seen_version = cur;
+        if self.shared_update_unchanged() {
+            return false;
+        }
         self.rt_mut().invalidate();
         true
+    }
+
+    fn shared_update_unchanged(&mut self) -> bool {
+        if self.redraw_key.is_some() {
+            let Some(prev) = self.last_redraw_key else {
+                return false;
+            };
+            return self.in_turn_scope(|rt| {
+                let Some(key_fn) = rt.redraw_key.as_deref() else {
+                    return false;
+                };
+                key_fn(&rt.state.borrow()) == prev
+            });
+        }
+        self.rt().view_reads_unchanged()
     }
 
     pub(crate) fn with_on_quit(mut self, f: Option<fn(&mut S, &mut Tx)>) -> Self { self.on_quit = f; self }
     pub(crate) fn with_on_rest(mut self, f: Option<fn(&mut S, &mut Tx) -> bool>) -> Self { self.on_rest = f; self }
     pub(crate) fn with_on_active_trim(mut self, f: Option<fn(&mut S, &mut Tx) -> bool>) -> Self { self.on_active_trim = f; self }
+    pub(crate) fn with_redraw_key(mut self, f: Option<RedrawKey<S>>) -> Self { self.redraw_key = f; self }
     pub(crate) fn run_on_rest(&mut self) -> bool { self.on_rest.is_some_and(|f| self.in_turn_scope(|rt| rt.run_update_if_hook("an `on_rest` hook", f))) }
     pub(crate) fn run_on_active_trim(&mut self) -> bool { self.on_active_trim.is_some_and(|f| self.in_turn_scope(|rt| rt.run_update_if_hook("an `on_active_trim` hook", f))) }
 
@@ -608,176 +704,9 @@ impl<S: 'static> SharedIslandRuntime<S> {
     }
 }
 
-/// Whether a web `App<S>` should run through `SharedWebApp<S>` so `App::web_island` and
-/// `AppHandle::mount_web_island` share live state `S` across sibling canvases.
-pub(crate) fn app_uses_shared_islands<S: 'static>(app: &App<S>) -> bool {
-    app.compositor.is_none() && app.playground.is_none()
-}
-
-/// Human-readable reason an app running on `TypedWebApp<S>` cannot host shared-state islands.
-pub(crate) fn unsupported_islands_reason<S: 'static>(app: &App<S>) -> &'static str {
-    match (app.compositor.is_some(), app.playground.is_some()) {
-        (true, true) => "custom compositor and playground",
-        (true, false) => "custom compositor",
-        (false, true) => "playground",
-        (false, false) => "this app mode",
-    }
-}
-
-/// Marks every pre-queued shared-state island handle on `app` (both `App::web_island` and
-/// pre-startup `AppHandle::mount_web_island`) as failed with `err`.
-pub(crate) fn fail_pending_web_islands<S: 'static>(app: &mut App<S>, err: &str) {
-    for (_, handle) in &app.web_islands {
-        handle.inner.fail(err);
-    }
-    for (_, handle) in app.shared.take_web_islands() {
-        handle.inner.fail(err);
-    }
-}
-
-/// Validates that `app` can start on web, failing any pre-queued `IslandHandle`s when startup
-/// rejects shared-state islands or unsupported window modes.
-pub(crate) fn check_pending_web_app<S: 'static>(app: &mut App<S>) -> Result<(), String> {
-    let unsupported_window_mode =
-        !app.open || app.on_window.is_some() || app.on_window_released.is_some();
-    let shared_islands_unsupported =
-        (!app.web_islands.is_empty() || app.shared.has_web_islands())
-            && !app_uses_shared_islands(app);
-    let res: Result<(), String> = if unsupported_window_mode {
-        Err("web does not support windowless apps or native window hooks".into())
-    } else if shared_islands_unsupported {
-        Err(SHARED_ISLANDS_UNSUPPORTED_ERR.into())
-    } else {
-        Ok(())
-    };
-    if let Err(err) = &res {
-        fail_pending_web_islands(app, err);
-    }
-    res
-}
-
-/// Drains dynamically queued `WebIsland<S>` requests on an app whose mode (`custom compositor`
-/// or `playground`) cannot host shared-state islands, marks each handle failed, and invokes
-/// `report(canvas_id, message)` so the host surfaces the error loudly.
-pub(crate) fn reject_queued_web_islands<S: 'static>(
-    shared: &Shared<S>,
-    reason: &str,
-    mut report: impl FnMut(&str, &str),
-) -> usize {
-    let queued = shared.take_web_islands();
-    let count = queued.len();
-    for (island, handle) in queued {
-        let msg = format!(
-            "cannot mount web island #{}: web shared-state islands do not support {reason}",
-            island.canvas_id,
-        );
-        handle.inner.fail(msg.clone());
-        report(&island.canvas_id, &msg);
-    }
-    count
-}
-
-/// Pure-Rust registry tracking mounted web canvas IDs, duplicate-canvas rejection, and whether
-/// the shared browser event loop still has any live canvas keeping it alive.
-#[derive(Default)]
-pub(crate) struct IslandRegistry {
-    primary_canvas: Option<String>,
-    primary_alive: bool,
-    primary_inline: bool,
-    islands: Vec<(u64, String)>,
-}
-
-impl IslandRegistry {
-    pub(crate) fn new(primary_canvas: Option<String>, primary_alive: bool, primary_inline: bool) -> Self {
-        Self {
-            primary_canvas,
-            primary_alive,
-            primary_inline,
-            islands: Vec::new(),
-        }
-    }
-
-    /// Validates that `canvas_id` is non-empty and not already claimed by any live island.
-    pub(crate) fn validate_canvas_id(canvas_id: &str) -> Result<(), String> {
-        if canvas_id.trim().is_empty() {
-            return Err("web island canvas_id must not be empty".into());
-        }
-        Ok(())
-    }
-
-    pub(crate) fn has_canvas(&self, canvas_id: &str) -> bool {
-        (self.primary_alive && self.primary_canvas.as_deref() == Some(canvas_id))
-            || self.islands.iter().any(|(_, id)| id == canvas_id)
-    }
-
-    /// Registers a new island on `canvas_id`, rejecting blank or duplicate IDs.
-    pub(crate) fn register(&mut self, island_id: u64, canvas_id: &str) -> Result<(), String> {
-        Self::validate_canvas_id(canvas_id)?;
-        if self.has_canvas(canvas_id) {
-            return Err(already_mounted(canvas_id));
-        }
-        self.islands.push((island_id, canvas_id.to_owned()));
-        Ok(())
-    }
-
-    /// Unregisters an island on unmount, freeing its `canvas_id` for future remounts.
-    pub(crate) fn unregister(&mut self, island_id: u64) -> bool {
-        let before = self.islands.len();
-        self.islands.retain(|(id, _)| *id != island_id);
-        self.islands.len() != before
-    }
-
-    /// Marks the primary canvas retired (for example when its `AppHandle::quit` runs while
-    /// independent sibling islands remain mounted).
-    pub(crate) fn retire_primary(&mut self) {
-        self.primary_alive = false;
-        self.primary_canvas = None;
-    }
-
-
-    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-    pub(crate) fn primary_alive(&self) -> bool {
-        self.primary_alive
-    }
-
-    /// Returns `true` once neither the primary canvas nor any island remains mounted.
-    pub(crate) fn should_exit_loop(&self) -> bool {
-        !self.primary_alive && self.islands.is_empty()
-    }
-
-    /// Decides whether an incoming `App::try_run()` call can attach as an inline island on the
-    /// currently running event loop instead of returning `BUSY`.
-    pub(crate) fn can_attach_inline_app(
-        &self,
-        canvas_id: Option<&str>,
-        embedded: bool,
-        document: bool,
-    ) -> Result<bool, String> {
-        if !embedded || document {
-            return Ok(false);
-        }
-        if self.primary_alive && !self.primary_inline {
-            return Ok(false);
-        }
-        let Some(id) = canvas_id else {
-            return Ok(false);
-        };
-        Self::validate_canvas_id(id)?;
-        if self.has_canvas(id) {
-            return Err(already_mounted(id));
-        }
-        Ok(true)
-    }
-}
-
-/// The duplicate-canvas rejection, outlined so `register` and `can_attach_inline_app` keep
-/// their formatting machinery off the success path.
-#[cold]
-#[inline(never)]
-fn already_mounted(canvas_id: &str) -> String {
-    format!("canvas #{canvas_id} is already mounted by a Rune island")
-}
-
 #[cfg(test)]
 #[path = "islands_tests.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "islands/redraw_tests.rs"]
+mod redraw_tests;

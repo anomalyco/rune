@@ -88,6 +88,11 @@ pub(super) struct DigestKey {
 
 /// Identifies an entry in either `MemoCache::entries` (named `memo` / `region`) or
 /// `MemoCache::digest_entries` (numeric `cached`).
+///
+/// `Named` keys carry internal `\0`-prefixed scope segments for enclosing `RetainedRegion`s
+/// (`\0r<id>/`), `virtual_rows` / `virtual_items` rows (`\0v<row>/`), and `cached()` scopes so
+/// unprefixed named memos inside distinct virtual rows or tabs never collide; `public_memo_id`
+/// strips those internal segments before exposing `ElementInfo::memo`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) enum EntryKey {
     Named(Rc<str>),

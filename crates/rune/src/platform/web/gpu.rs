@@ -8,7 +8,8 @@ pub(super) use super::readback::{DoneBarrier, FINISH_LIMIT, Readback, drift_want
 mod restore;
 pub(super) use restore::{
     acquire_texture, adopt_canvas_gpu, configure_surface, drain_configure_retry,
-    has_configure_retry_due, on_presented, on_resized, reblend,
+    has_configure_retry_due, is_unconfigured, on_covered_resized, on_presented, on_resized,
+    reblend, surface_health, unconfigure_surface,
 };
 
 use super::{Wake, app::{CompositorFrame, WebApp}, health, readback::{PageOnly, poll_until_done}};
@@ -21,10 +22,20 @@ pub(super) struct ReadyGpu {
     pub(super) renderer: Option<Renderer>,
 }
 
+/// Startup parameters for [`gpu_side`].
+pub(super) struct GpuSideConfig {
+    pub(super) canvas: Option<web_sys::HtmlCanvasElement>,
+    pub(super) size: (u32, u32),
+    pub(super) start_covered: bool,
+    pub(super) transparent: bool,
+    pub(super) policy: crate::GpuLossPolicy,
+}
+
 /// The GPU's side of the page: its device, the canvas's surface and Rune's renderer.
 pub(super) struct GpuSide {
     pub(super) gpu: Gpu,
     pub(super) surface: wgpu::Surface<'static>,
+    pub(super) canvas: Option<web_sys::HtmlCanvasElement>,
     pub(super) config: wgpu::SurfaceConfiguration,
     pub(super) renderer: Renderer,
     pub(super) backend: wgpu::Backend,
@@ -197,14 +208,13 @@ pub(super) async fn gpu(
 /// and wakes `proxy` if the device is lost.
 pub(super) fn gpu_side(
     ready: ReadyGpu,
-    size: (u32, u32),
+    init: GpuSideConfig,
     rt: &mut RuntimeCore,
-    transparent: bool,
-    policy: crate::GpuLossPolicy,
     lost: Rc<RefCell<Option<Loss>>>,
     proxy: EventLoopProxy<Wake>,
 ) -> Result<GpuSide, String> {
     let ReadyGpu { gpu, surface, renderer: prebuilt } = ready;
+    let GpuSideConfig { canvas, size, start_covered, transparent, policy } = init;
     let Some((config, format, effective_transparent)) = canvas_config(&gpu, &surface, size, rt.srgb_blend(), transparent) else {
         drop(prebuilt);
         gpu.device.destroy();
@@ -258,9 +268,17 @@ pub(super) fn gpu_side(
     // already cleared `atlas.dirty` and image page dirty rects).
     rt.invalidate_text_atlas();
     rt.images.invalidate();
+    let start_unconfigured =
+        start_covered && super::web_math::should_unconfigure_web_surface(backend);
+    let initial_health = if start_unconfigured {
+        super::web_math::SurfaceHealth::Unconfigured
+    } else {
+        super::web_math::SurfaceHealth::default()
+    };
     let side = GpuSide {
         gpu,
         surface,
+        canvas,
         config,
         renderer,
         backend,
@@ -268,11 +286,13 @@ pub(super) fn gpu_side(
         subtree_readbacks: Default::default(),
         window_key: rt.window_key().map(str::to_owned),
         configure_gen: Rc::new(Cell::new(0)),
-        health: Rc::new(RefCell::new((crate::machine::Seq::default(), super::web_math::SurfaceHealth::default()))),
+        health: Rc::new(RefCell::new((crate::machine::Seq::default(), initial_health))),
         retry_due: Rc::new(Cell::new(None)),
         proxy,
     };
-    configure_surface(&side);
+    if !start_unconfigured {
+        configure_surface(&side);
+    }
     Ok(side)
 }
 

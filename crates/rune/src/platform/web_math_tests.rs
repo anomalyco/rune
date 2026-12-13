@@ -650,6 +650,7 @@ fn drain_web_startup_updates_applies_pre_start_state_and_latches_wake_after_befo
         test_id_attribute: None,
         web_automation: false,
         keep_awake: false,
+        cpu_first: crate::CpuFirst::Auto,
     };
     let mut primary = islands::SharedIslandRuntime::from_primary(
         rt,
@@ -847,6 +848,7 @@ fn web_turn_scope_vault_swap_stays_symmetric_across_drivers_updates_islands_and_
             test_id_attribute: None,
             web_automation: false,
             keep_awake: false,
+            cpu_first: crate::CpuFirst::Auto,
         };
         let mut primary = islands::SharedIslandRuntime::from_primary(
             rt,

@@ -674,7 +674,8 @@ impl Renderer {
         }
         self.count = instances.len() as u32;
         self.ground = draw::ground::ground_of(instances.first(), viewport, self.srgb_blend);
-        if !self.uploads.batched {
+        let was_batched = self.uploads.batched;
+        if !was_batched {
             if let Some((fc, prev_len)) = write_out.batch_resume {
                 self.batch_from(fc, prev_len, instances);
             } else {
@@ -685,6 +686,18 @@ impl Renderer {
             for (at, effect) in &mut self.effects {
                 *effect = instances[*at as usize];
             }
+        }
+        if self.uploads.shadow_instances().is_some() {
+            if self.uploads.run_bounds_valid || !self.uploads.run_bounds.is_empty() {
+                self.uploads.invalidate_run_bounds();
+            }
+        } else if !was_batched
+            || write_out.uploaded_any
+            || !self.uploads.run_bounds_valid_for(instances.len())
+        {
+            draw::runs::build_run_bounds(&self.kinds, instances, &mut self.uploads.run_bounds);
+            self.uploads.run_bounds_len = instances.len();
+            self.uploads.run_bounds_valid = true;
         }
         let occ_before = self.uploads.occlusion.heap_bytes();
         #[cfg(feature = "media")]

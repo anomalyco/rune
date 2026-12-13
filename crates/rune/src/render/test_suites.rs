@@ -114,6 +114,7 @@ mod draw_suite {
     mod compact_glyph_lcd_tests;
     mod compact_glyph_tests;
     mod glyph_pack_tests;
+    mod hoist_tests;
     mod outline_rgb_tests;
 
     #[path = "."]

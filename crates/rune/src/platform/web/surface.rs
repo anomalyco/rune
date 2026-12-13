@@ -39,9 +39,14 @@ impl ResizeRedraw {
 
     pub(super) fn resized(&self) {
         if self.step(web_math::ResizeRedrawEvent::Resized) != Some(web_math::ResizeRedrawEffect::QueueMicrotask) { return; }
-        let proxy = self.proxy.clone();
+        let proxy = std::panic::AssertUnwindSafe(self.proxy.clone());
         let event = self.event;
-        let callback = wasm_bindgen::closure::Closure::once_into_js(move || { proxy.send_event(event).ok(); });
+        let callback = wasm_bindgen::closure::Closure::once_into_js(move || {
+            let std::panic::AssertUnwindSafe(proxy) = proxy;
+            if !super::panic_hook::is_panicked() {
+                proxy.send_event(event).ok();
+            }
+        });
         match web_sys::window() {
             Some(window) => window.queue_microtask(callback.unchecked_ref()),
             None => { self.step(web_math::ResizeRedrawEvent::Drawing); }
@@ -72,27 +77,92 @@ impl Running {
         if self.suspended {
             self.frame_reports.clear_input();
             self.last_presented = None;
-            if let Some(side) = self.draw.gpu_mut() { side.damage.reset(); side.renderer.disarm_pose(); }
+            if let Some(side) = self.draw.gpu_mut() {
+                side.damage.reset();
+                side.renderer.disarm_pose();
+                let _ = gpu::unconfigure_surface(side);
+            }
+            if let Some(cpu) = self.draw.cpu_mut() { cpu.on_host_resized(); }
             return;
         }
         let next = (size.width.min(max_dim), size.height.min(max_dim));
         let document = self.document;
+        let hidden = !self.shared.is_visible();
+        let occluded = self.raf_wake.is_occluded();
         if let Some(side) = self.draw.gpu_mut() {
-            let wake_blocked = gpu::on_resized(side);
-            let (kept, reconfigure) = web_math::should_reconfigure_surface((side.config.width, side.config.height), next, document);
-            if reconfigure || wake_blocked {
-                side.config.width = kept.0;
-                side.config.height = kept.1;
-                side.renderer.disarm_pose();
-                gpu::configure_surface(side);
-                self.last_presented = None;
+            match web_math::plan_web_surface_resize(
+                side.backend,
+                (side.config.width, side.config.height),
+                next,
+                document,
+                hidden,
+                occluded,
+                gpu::surface_health(side),
+            ) {
+                web_math::WebResizeSurfaceAction::Configure { size: kept } => {
+                    gpu::on_resized(side);
+                    side.config.width = kept.0;
+                    side.config.height = kept.1;
+                    side.damage.reset();
+                    side.renderer.disarm_pose();
+                    gpu::configure_surface(side);
+                    self.last_presented = None;
+                }
+                web_math::WebResizeSurfaceAction::DeferConfigureWhileCovered { size: kept } => {
+                    side.config.width = kept.0;
+                    side.config.height = kept.1;
+                    side.damage.reset();
+                    side.renderer.disarm_pose();
+                    gpu::on_covered_resized(side);
+                    self.last_presented = None;
+                }
+                web_math::WebResizeSurfaceAction::Keep => {}
             }
             self.size = (side.config.width, side.config.height);
         } else {
             if self.size != next { self.last_presented = None; }
+            if let Some(cpu) = self.draw.cpu_mut() { cpu.on_host_resized(); }
             self.size = next;
         }
         self.set_surface_viewport((next.0 as f32 / scale, next.1 as f32 / scale), scale);
+    }
+
+    /// Unconfigures this canvas's WebGPU `GPUCanvasContext` if configured, invalidating cached
+    /// presentation state so the next visible reveal forces a full repaint.
+    pub(in crate::platform::web) fn unconfigure_webgpu_surface(&mut self) -> bool {
+        if let Some(side) = self.draw.gpu_mut()
+            && gpu::unconfigure_surface(side)
+        {
+            self.frame_touch.mark_full();
+            self.last_presented = None;
+            return true;
+        }
+        false
+    }
+
+    /// Reconfigures an intentionally unconfigured WebGPU surface and marks a full repaint.
+    pub(in crate::platform::web) fn reconfigure_webgpu_surface(&mut self) {
+        if let Some(side) = self.draw.gpu_mut()
+            && gpu::is_unconfigured(side)
+        {
+            side.damage.reset();
+            side.renderer.disarm_pose();
+            gpu::configure_surface(side);
+            self.frame_touch.mark_full();
+            self.last_presented = None;
+        }
+    }
+
+    /// Reconfigures an unconfigured WebGPU surface once the canvas is visible and non-zero.
+    pub(in crate::platform::web) fn ensure_webgpu_surface_configured(&mut self) {
+        let covered = web_math::web_surface_covered(
+            !self.shared.is_visible(),
+            self.suspended,
+            self.raf_wake.is_occluded(),
+        );
+        if !covered {
+            self.reconfigure_webgpu_surface();
+        }
     }
 
     /// Puts a page's canvas where the band it just drew starts in the document. The browser's

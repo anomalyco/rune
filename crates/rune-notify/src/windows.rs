@@ -27,12 +27,12 @@ use windows::Win32::System::Com::{CLSCTX_LOCAL_SERVER, COINIT_MULTITHREADED, CoI
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId};
 use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize};
 use windows::Win32::UI::Notifications::{INotificationActivationCallback, INotificationActivationCallback_Impl, NOTIFICATION_USER_INPUT_DATA};
-use windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
+use windows::Win32::UI::Shell::{SetCurrentProcessExplicitAppUserModelID, ShellExecuteW};
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, EnumWindows, GW_OWNER, GWL_EXSTYLE, GetForegroundWindow, GetWindow, GetWindowLongW, GetWindowThreadProcessId,
-    IsIconic, IsWindowVisible, SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow, WS_EX_TOOLWINDOW,
+    IsIconic, IsWindowVisible, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, SetForegroundWindow, ShowWindow, WS_EX_TOOLWINDOW,
 };
-use windows::core::{BOOL, HRESULT, HSTRING, Interface, Ref};
+use windows::core::{BOOL, HRESULT, HSTRING, Interface, PCWSTR, Ref};
 
 use super::windows_format::{self, ApartmentGuard, MtaDispatcher, MtaTask};
 use super::{Click, Identity, Permission};
@@ -301,6 +301,17 @@ pub(super) fn wait(clsid: &str, timeout: std::time::Duration) -> Option<Click> {
     let (to, from) = std::sync::mpsc::channel();
     serve(clsid, Some(to)).ok()?;
     from.recv_timeout(timeout).ok()
+}
+
+pub(super) fn open_settings() -> Result<(), super::OpenSettingsError> {
+    let verb = HSTRING::from("open");
+    let target = HSTRING::from(super::settings::WINDOWS_SETTINGS_URI);
+    // SAFETY: `verb` and `target` are live NUL-terminated UTF-16 `HSTRING`s for the duration
+    // of the call; `hwnd` is `None` and the optional parameters and working directory are null.
+    let result = unsafe {
+        ShellExecuteW(None, &verb, &target, PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL)
+    };
+    super::settings::windows_shell_execute_result(result.0 as usize)
 }
 
 pub(super) fn app_focused() -> bool {

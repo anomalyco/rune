@@ -119,6 +119,7 @@ impl RuntimeCore {
             app,
             a11y_active: false,
             a11y_view: None,
+            view_reads: None,
             viewport: size,
             window_size: size,
             viewport_metrics: self.host.viewport_state.resolve(size, self.host.zoom.k, self.keyboard_inset(), self.host.visual_viewport_y),

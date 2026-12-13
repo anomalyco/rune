@@ -619,8 +619,9 @@ impl RuntimeCore {
         // in place and stay within the stale cache byte budget.
         self.text.end_commit();
         self.commit.text_epoch = self.text.text_epoch();
-        // Notify AccessKit, idle-paint stamp, and `El::cache()` layers of updated layout geometry.
-        self.frame.live_text_gen = self.frame.live_text_gen.wrapping_add(1);
+        // Notify AccessKit, idle-paint stamp, and `El::cache()` layers of updated layout geometry
+        // via `live_layout_gen` without bumping `live_text_gen` (which stays reserved for genuine
+        // `LiveText` / `RangeValue` string mutations).
         let relaid_out = would_dirty || any_rect_changed;
         if relaid_out {
             self.frame.live_layout_gen = self.frame.live_layout_gen.wrapping_add(1);

@@ -564,7 +564,9 @@ impl RuntimeCore {
 
     /// Whether descendant `node_idx` inside `viewport_idx` is a Phase-A vertical `.sticky_top`
     /// candidate (vertical-only scrollport, `StickyEdge::Top` only, and no `sticky_x`,
-    /// `stuck_shadow`, `stuck_fade`, or `stuck_reveal`).
+    /// `stuck_fade`, or `stuck_reveal`). `stuck_shadow` is admitted because its shadow alpha is
+    /// constantly `0.0` while `Unstuck` and constant while `Pushed`, and fails closed once
+    /// `Clamped` with `ScrollThresholdBounds` clamping travel strictly before `y_stick`.
     #[inline]
     pub(in crate::runtime) fn is_phase_a_sticky_top_candidate(
         &self,
@@ -585,7 +587,6 @@ impl RuntimeCore {
         };
         matches!(sticky.vertical(), Some((StickyEdge::Top, _, _)))
             && sticky.x.is_none()
-            && sticky.shadows.is_empty()
             && sticky.fade.is_none()
             && sticky.reveal.is_none()
     }

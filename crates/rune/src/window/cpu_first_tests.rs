@@ -450,12 +450,17 @@ fn needs_gpu_policy_keeps_cosmetic_on_cpu_for_software_and_only_while_preserving
 
 #[test]
 fn web_start_decision_matrix() {
-    // Document and inline embedded pages always start on the GPU regardless of CpuFirst.
+    // Document pages always start on the GPU regardless of CpuFirst.
     for mode in [CpuFirst::Auto, CpuFirst::Gpu, CpuFirst::Only, CpuFirst::Off] {
         assert_eq!(mode.web_start(true, false), WebStart::GpuFirst, "{mode:?} document");
-        assert_eq!(mode.web_start(false, true), WebStart::GpuFirst, "{mode:?} embedded");
         assert_eq!(mode.web_start(true, true), WebStart::GpuFirst, "{mode:?} document+embedded");
     }
+
+    // Inline embedded canvases and islands honor CpuFirst::Only; Auto/Gpu/Off start on the GPU.
+    assert_eq!(CpuFirst::Auto.web_start(false, true), WebStart::GpuFirst);
+    assert_eq!(CpuFirst::Gpu.web_start(false, true), WebStart::GpuFirst);
+    assert_eq!(CpuFirst::Only.web_start(false, true), WebStart::CpuOnly);
+    assert_eq!(CpuFirst::Off.web_start(false, true), WebStart::GpuFirst);
 
     // Full-window pages follow the resolved CpuFirst mode.
     assert_eq!(CpuFirst::Auto.web_start(false, false), WebStart::CpuFirst);

@@ -8,7 +8,7 @@ use super::layered::{GCluster, GEdge, Graph, Spacing, layout};
 use super::route::Ctx;
 use crate::canvas::parts::{Kind, Part};
 use crate::canvas::shape;
-pub(crate) use crate::canvas::shape::{NodeShape, boundary, node_size, outline};
+pub(crate) use crate::canvas::shape::{NodeShape, RECT_RADIUS, boundary, node_size, outline, outline_with_radius};
 use crate::canvas::{Canvas, Measured, Scene, ellipse, measure_balanced, measure_wrap, over_color, room, rounded_rect};
 use crate::chart::{bold, small};
 use crate::{DiagramStyle, EdgeStyle, Hover, NodeStyle};
@@ -204,11 +204,26 @@ pub(crate) fn layered_canvas(
     paint: &DiagramStyle,
     hover: Option<(Hover, Color)>,
 ) -> Option<Canvas> {
+    layered_canvas_with_rect_radius(dir, nodes, ids, edges, clusters, spacing, paint, hover, RECT_RADIUS)
+}
+
+#[allow(clippy::too_many_arguments, reason = "one layered diagram's whole drawing")]
+pub(crate) fn layered_canvas_with_rect_radius(
+    dir: Dir,
+    nodes: &[DrawNode],
+    ids: &[String],
+    edges: &[Edge],
+    clusters: &[ClusterSpec],
+    spacing: &Spacing,
+    paint: &DiagramStyle,
+    hover: Option<(Hover, Color)>,
+    rect_radius: f32,
+) -> Option<Canvas> {
     let edge_font = small(paint);
     let title_font = bold(edge_font);
     let labels: Vec<Option<Measured>> = edges.iter().map(|e| e.label.as_ref().map(|l| measure_balanced(l, edge_font))).collect();
     let titles: Vec<Measured> = clusters.iter().map(|c| measure_wrap(&c.title, title_font, TITLE_WRAP)).collect();
-    let parts = Parts { nodes, ids, edges, clusters, labels: &labels, titles: &titles, edge_font, title_font, spacing, paint, hover };
+    let parts = Parts { nodes, ids, edges, clusters, labels: &labels, titles: &titles, edge_font, title_font, spacing, paint, hover, rect_radius };
     let mut canvas = draw_in(dir, &parts)?;
     // The turn: a horizontal diagram that would shrink below `TURN_BELOW` of its size to fit
     // the card is drawn top-down instead, when that comes out narrower.
@@ -237,10 +252,11 @@ struct Parts<'a> {
     spacing: &'a Spacing,
     paint: &'a DiagramStyle,
     hover: Option<(Hover, Color)>,
+    rect_radius: f32,
 }
 
 fn draw_in(dir: Dir, p: &Parts) -> Option<Canvas> {
-    let Parts { nodes, ids, edges, clusters, labels, titles, edge_font, title_font, spacing, paint, hover } = *p;
+    let Parts { nodes, ids, edges, clusters, labels, titles, edge_font, title_font, spacing, paint, hover, rect_radius } = *p;
     let across = matches!(dir, Dir::Right | Dir::Left);
     let ax = |s: [f32; 2]| if across { [s[1], s[0]] } else { s };
     let flip = matches!(dir, Dir::Up | Dir::Left);
@@ -326,7 +342,7 @@ fn draw_in(dir: Dir, p: &Parts) -> Option<Canvas> {
     let ends = edges.iter().map(|e| (e.from, e.to)).collect();
     let boxes = labels.iter().map(|l| l.as_ref().map(|m| ax(label_box(m)))).collect();
     let on_cluster: Vec<[Option<usize>; 2]> = edges.iter().map(|e| e.on_cluster).collect();
-    let ctx = Ctx::new(&placed, &sizes, nodes.iter().map(DrawNode::shape).collect(), boxes, across, ends)
+    let ctx = Ctx::new(&placed, &sizes, nodes.iter().map(DrawNode::shape).collect(), boxes, across, ends, rect_radius)
         .titles(title_boxes.iter().copied())
         .cluster_ends(&on_cluster)
         .homes(nodes.iter().map(|n| chain_of(n.cluster())), &(0..clusters.len()).map(|c| chain_of(Some(c))).collect::<Vec<_>>())
@@ -343,9 +359,9 @@ fn draw_in(dir: Dir, p: &Parts) -> Option<Canvas> {
     connector::edges(&mut c, &ctx, edges, labels, &backs, &title_boxes, flip, edge_font, paint);
 
     for (i, n) in nodes.iter().enumerate() {
-        c.region(i, outline(n.shape(), centers[i], n.size()));
+        c.region(i, outline_with_radius(n.shape(), centers[i], n.size(), rect_radius));
         c.part(Some(Part::Index(Kind::Node, i)));
-        draw_node(&mut c, n, centers[i], paint);
+        draw_node(&mut c, n, centers[i], paint, rect_radius);
     }
     c.part(None);
     Some(c)
@@ -373,7 +389,7 @@ pub(crate) fn title_x(x0: f32, x1: f32, w: f32, edges: &[f32]) -> f32 {
     std::iter::once(lo).chain(edges.iter().map(|&e| e + AIR + 1.0)).chain([hi]).filter(|&x| x >= lo - 0.5 && x <= hi + 0.5).find(|&x| free(x)).unwrap_or(lo)
 }
 
-fn draw_node(c: &mut Canvas, node: &DrawNode, ctr: [f32; 2], paint: &DiagramStyle) {
+fn draw_node(c: &mut Canvas, node: &DrawNode, ctr: [f32; 2], paint: &DiagramStyle, rect_radius: f32) {
     match node {
         DrawNode::Start { .. } => c.fill(ellipse(ctr, 8.0, 8.0), paint.line),
         DrawNode::End { .. } => {
@@ -387,7 +403,7 @@ fn draw_node(c: &mut Canvas, node: &DrawNode, ctr: [f32; 2], paint: &DiagramStyl
         DrawNode::Shape { shape, label, size, style, .. } => {
             let (fill, border, text_color) = style.resolve(paint);
             let start = c.ops.len();
-            shape::draw(c, *shape, label, ctr, *size, [fill, border, text_color], paint);
+            shape::draw_with_radius(c, *shape, label, ctr, *size, [fill, border, text_color], paint, rect_radius);
             // `stroke-width` sets the outline, which every shape draws 1 pt wide.
             if let Some(w) = style.width {
                 for op in &mut c.ops[start..] {

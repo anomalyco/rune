@@ -19,6 +19,7 @@ mod essential_loops;
 mod event_markers;
 mod find_key;
 mod fold_glide;
+mod fold_preserve;
 mod fractional_insets;
 mod glyph_replay;
 mod group_member;

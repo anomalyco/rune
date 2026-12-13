@@ -1,0 +1,228 @@
+//! Windows UIA root WinEvent debouncing and `supports_text_ranges()` bounds-only update tests
+//! (`anomalyco/opencode-rune#3653`).
+
+use std::cell::Cell;
+use std::sync::Arc;
+use std::time::Duration;
+
+use accesskit::{
+    Affine, Node, NodeId, Rect, Role, TextPosition, TextSelection, TreeId, TreeInfo, TreeUpdate,
+};
+use accesskit_windows::{LPARAM, WPARAM};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_REORDER, OBJID_CLIENT,
+};
+
+use super::{
+    NativeFocus, ROOT_WINEVENT_INTERVAL, RootWinEventState, SharedState, notify_events,
+    update_with,
+};
+use crate::a11y::{AccessibilityLink, Actions, Activation};
+
+fn make_shared(hwnd: isize, native: NativeFocus) -> (SharedState, AccessibilityLink) {
+    let link = AccessibilityLink::with_wake(Arc::new(|| {}));
+    let shared = SharedState::new(
+        hwnd,
+        native,
+        Activation(link.shared.clone()),
+        Actions(link.shared.clone()),
+    );
+    (shared, link)
+}
+
+#[test]
+fn root_winevents_debounce_at_rest_and_arm_flush_deadline() {
+    let state = Cell::new(RootWinEventState::default());
+    let mut fired = Vec::new();
+    let changes = |structure, moved| crate::a11y::tree::Changes { structure, moved };
+    let t0 = crate::time::now();
+
+    // First root WinEvents at rest fire immediately.
+    notify_events(changes(true, true), false, t0, &state, |e| fired.push(e));
+    assert_eq!(fired, vec![EVENT_OBJECT_REORDER, EVENT_OBJECT_LOCATIONCHANGE]);
+    assert_eq!(state.get().flush_due, None);
+    fired.clear();
+
+    // Burst changes inside ROOT_WINEVENT_INTERVAL (250 ms) are debounced and arm `flush_due`.
+    let t_burst = t0 + Duration::from_millis(50);
+    notify_events(changes(true, false), false, t_burst, &state, |e| fired.push(e));
+    notify_events(changes(false, true), false, t_burst + Duration::from_millis(20), &state, |e| {
+        fired.push(e)
+    });
+    assert!(fired.is_empty(), "root WinEvents inside 250 ms debounce window must wait");
+    assert_eq!(state.get().flush_due, Some(t0 + ROOT_WINEVENT_INTERVAL));
+
+    // Resuming motion while a rest-debounce deadline is armed clears `flush_due` without dropping
+    // latched pending flags, preventing any overdue deadline spin mid-motion.
+    notify_events(changes(false, false), true, t_burst + Duration::from_millis(40), &state, |e| {
+        fired.push(e)
+    });
+    assert!(fired.is_empty());
+    assert_eq!(state.get().flush_due, None);
+    assert!(state.get().pending_reorder && state.get().pending_moved);
+
+    // Once motion settles and the debounce window elapses, one coalesced flush emits both events.
+    let t_due = t0 + ROOT_WINEVENT_INTERVAL;
+    notify_events(changes(false, false), false, t_due, &state, |e| fired.push(e));
+    assert_eq!(fired, vec![EVENT_OBJECT_REORDER, EVENT_OBJECT_LOCATIONCHANGE]);
+    assert_eq!(state.get().flush_due, None);
+}
+
+#[test]
+fn bounds_only_update_skips_platform_node_for_unchanged_text_ranges_and_notifies_on_changes() {
+    let hwnd: isize = 0x5062;
+    let sample = |h: isize| NativeFocus::from_handles(h, hwnd, hwnd);
+    let (shared, _link) = make_shared(hwnd, sample(hwnd));
+
+    let make_run = |text: &str, rect: Rect| {
+        let mut run = Node::new(Role::TextRun);
+        run.set_value(text);
+        run.set_bounds(rect);
+        let len = text.len();
+        run.set_character_lengths(vec![1u8; len]);
+        run.set_character_positions((0..len).map(|i| i as f32 * 8.0).collect::<Vec<_>>());
+        run.set_character_widths(vec![8.0; len]);
+        run
+    };
+    let make_label = |child_ids: Vec<NodeId>, rect: Rect, transform: Option<Affine>, sel: Option<TextSelection>| {
+        let mut lbl = Node::new(Role::Label);
+        lbl.set_children(child_ids);
+        lbl.set_bounds(rect);
+        if let Some(t) = transform {
+            lbl.set_transform(t);
+        }
+        if let Some(s) = sel {
+            lbl.set_text_selection(s);
+        }
+        lbl
+    };
+
+    // Activate via WM_GETOBJECT -> Placeholder, then deliver initial tree with 3 text labels.
+    let res = {
+        let mut s = shared.state.borrow_mut();
+        let s = &mut *s;
+        s.adapter
+            .handle_wm_getobject(WPARAM(0), LPARAM(OBJID_CLIENT as isize), &mut s.activation)
+    };
+    assert!(res.is_some());
+    drop(res);
+
+    let mut root = Node::new(Role::Window);
+    root.set_children(vec![NodeId(2), NodeId(4), NodeId(6)]);
+    let sel_init = TextSelection {
+        anchor: TextPosition { node: NodeId(3), character_index: 0 },
+        focus: TextPosition { node: NodeId(3), character_index: 2 },
+    };
+    let full = TreeUpdate {
+        nodes: vec![
+            (NodeId(1), root),
+            (NodeId(2), make_label(vec![NodeId(3)], Rect::new(0.0, 0.0, 80.0, 20.0), None, Some(sel_init))),
+            (NodeId(3), make_run("Hello", Rect::new(0.0, 0.0, 40.0, 20.0))),
+            (NodeId(4), make_label(vec![NodeId(5)], Rect::new(0.0, 30.0, 80.0, 20.0), None, None)),
+            (NodeId(5), make_run("World", Rect::new(0.0, 30.0, 40.0, 20.0))),
+            (NodeId(6), make_label(vec![NodeId(7)], Rect::new(0.0, 60.0, 80.0, 20.0), None, None)),
+            (NodeId(7), make_run("Alpha", Rect::new(0.0, 60.0, 40.0, 20.0))),
+        ],
+        tree: Some(TreeInfo::new(NodeId(1))),
+        tree_id: TreeId::ROOT,
+        focus: NodeId(1),
+    };
+    let mut ignore: fn(accesskit_windows::QueuedEvents) = drop;
+    update_with(&shared, hwnd, full, &sample, &mut ignore);
+    let count_init = shared.state.borrow().adapter.cached_platform_node_count();
+
+    // 1. Bounds/transform-only move on `supports_text_ranges()` labels + runs must skip PlatformNode creation.
+    let moved = TreeUpdate {
+        nodes: vec![
+            (
+                NodeId(2),
+                make_label(
+                    vec![NodeId(3)],
+                    Rect::new(24.0, 12.0, 104.0, 32.0),
+                    Some(Affine::translate((4.0, 6.0))),
+                    Some(sel_init),
+                ),
+            ),
+            (NodeId(3), make_run("Hello", Rect::new(24.0, 12.0, 64.0, 32.0))),
+            (NodeId(4), make_label(vec![NodeId(5)], Rect::new(24.0, 42.0, 104.0, 62.0), None, None)),
+            (NodeId(5), make_run("World", Rect::new(24.0, 42.0, 64.0, 62.0))),
+            (NodeId(6), make_label(vec![NodeId(7)], Rect::new(24.0, 72.0, 104.0, 92.0), None, None)),
+            (NodeId(7), make_run("Alpha", Rect::new(24.0, 72.0, 64.0, 92.0))),
+        ],
+        tree: None,
+        tree_id: TreeId::ROOT,
+        focus: NodeId(1),
+    };
+    update_with(&shared, hwnd, moved, &sample, &mut ignore);
+    assert_eq!(
+        shared.state.borrow().adapter.cached_platform_node_count(),
+        count_init,
+        "moved unchanged supports_text_ranges() nodes must skip COM PlatformNode creation",
+    );
+
+    // 2. Changing `text_selection` on NodeId(2) must take the full path and materialize PlatformNode.
+    let sel_next = TextSelection {
+        anchor: TextPosition { node: NodeId(3), character_index: 0 },
+        focus: TextPosition { node: NodeId(3), character_index: 5 },
+    };
+    let sel_delta = TreeUpdate {
+        nodes: vec![(
+            NodeId(2),
+            make_label(
+                vec![NodeId(3)],
+                Rect::new(24.0, 12.0, 104.0, 32.0),
+                Some(Affine::translate((4.0, 6.0))),
+                Some(sel_next),
+            ),
+        )],
+        tree: None,
+        tree_id: TreeId::ROOT,
+        focus: NodeId(1),
+    };
+    update_with(&shared, hwnd, sel_delta, &sample, &mut ignore);
+    let count_after_sel = shared.state.borrow().adapter.cached_platform_node_count();
+    assert!(
+        count_after_sel > count_init,
+        "text_selection change must still materialize PlatformNode",
+    );
+
+    // 3. Changing text value on NodeId(5) alongside NodeId(4) must take the full path.
+    let text_delta = TreeUpdate {
+        nodes: vec![
+            (NodeId(4), make_label(vec![NodeId(5)], Rect::new(24.0, 42.0, 104.0, 62.0), None, None)),
+            (NodeId(5), make_run("Worlds", Rect::new(24.0, 42.0, 72.0, 62.0))),
+        ],
+        tree: None,
+        tree_id: TreeId::ROOT,
+        focus: NodeId(1),
+    };
+    update_with(&shared, hwnd, text_delta, &sample, &mut ignore);
+    let count_after_text = shared.state.borrow().adapter.cached_platform_node_count();
+    assert!(
+        count_after_text > count_after_sel,
+        "TextRun value change must still materialize parent PlatformNode",
+    );
+
+    // 4. Changing children on NodeId(6) must take the full path.
+    let kids_delta = TreeUpdate {
+        nodes: vec![
+            (NodeId(6), make_label(vec![NodeId(7), NodeId(8)], Rect::new(24.0, 72.0, 104.0, 92.0), None, None)),
+            (NodeId(8), make_run("Beta", Rect::new(64.0, 72.0, 96.0, 92.0))),
+        ],
+        tree: None,
+        tree_id: TreeId::ROOT,
+        focus: NodeId(1),
+    };
+    update_with(&shared, hwnd, kids_delta, &sample, &mut ignore);
+    assert!(
+        shared.state.borrow().adapter.cached_platform_node_count() > count_after_text,
+        "children change on supports_text_ranges() node must still materialize PlatformNode",
+    );
+
+    // 5. Patch parity check.
+    let patch = include_str!("../../../../vendor/accesskit_windows.patch").replace("\r\n", "\n");
+    assert!(
+        patch.contains("text_children_unchanged"),
+        "vendor/accesskit_windows.patch must record `text_children_unchanged`",
+    );
+}

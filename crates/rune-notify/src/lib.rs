@@ -71,12 +71,17 @@ mod windows;
 mod windows_format;
 
 mod permission;
+mod settings;
 pub use image::{MAX_IMAGE_BYTES, MAX_IMAGE_DIMENSION, NotificationImage};
 pub use model::{Click, DeliveredNotification, Identity, Notification, Urgency};
 // Shared with the platform backends and tests, each of which uses a subset.
 #[allow(unused_imports)]
 pub(crate) use model::{ACTION, Action, INPUT, TOKEN};
 pub use permission::{Permission, on_permission_change, permission, request_permission};
+pub use settings::{
+    MEMORY_ENV, OpenSettingsError, is_headless, open_settings_supported, set_headless,
+    take_open_settings_requests,
+};
 #[cfg(any(target_os = "ios", target_os = "macos", test))]
 pub(crate) use permission::permission_from_un_authorization_status;
 
@@ -508,6 +513,55 @@ pub fn app_focused() -> bool {
     }
 }
 
+/// Opens the operating system's notification settings page for this app so the person can
+/// re-enable notifications when [`permission`] reports [`Permission::Denied`].
+///
+/// - **macOS 13+:** opens **System Settings › Notifications › `<app>`** via
+///   `NSWorkspace.openURL:` with
+///   `x-apple.systempreferences:com.apple.Notifications-Settings.extension?id=<bundle_id>`
+///   (reading `NSBundle.mainBundle.bundleIdentifier` and falling back to the Notifications pane
+///   when unbundled or if the app-specific URL is refused).
+/// - **Windows:** opens **Settings › System › Notifications** (`ms-settings:notifications`) via
+///   `ShellExecuteW`.
+/// - **iOS:** opens the app's notification settings in Settings via UIKit
+///   (`UIApplicationOpenNotificationSettingsURLString` on iOS 16+, falling back to
+///   `UIApplicationOpenSettingsURLString`).
+/// - **Linux, web, Android, and elsewhere:** returns [`OpenSettingsError::Unsupported`] (there is
+///   no shared system notification settings page); check [`open_settings_supported`] beforehand to
+///   hide the button on unsupported platforms.
+/// - **Headless / memory mode** (automatically engaged by any Rune headless run or
+///   `App::headless_runtime`, or via [`set_headless`], `RUNE_NOTIFY=memory`, or tests): records the
+///   request (readable via [`take_open_settings_requests`]) and returns `Ok(())` without
+///   launching system settings.
+///
+/// Blocks briefly while handing off to the OS; call off the UI thread or from a button action.
+pub fn open_settings() -> Result<(), OpenSettingsError> {
+    if settings::is_headless() {
+        settings::record_open_settings_request();
+        return Ok(());
+    }
+    open_settings_system()
+}
+
+fn open_settings_system() -> Result<(), OpenSettingsError> {
+    #[cfg(target_os = "macos")]
+    {
+        mac::open_settings()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        windows::open_settings()
+    }
+    #[cfg(target_os = "ios")]
+    {
+        ios::open_settings()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "ios")))]
+    {
+        Err(settings::unsupported_for_platform())
+    }
+}
+
 /// Brings the app's main window forward and focuses it, restoring it if minimized (on macOS,
 /// out of the Dock; on web, calls `window.focus()`). Call it on the main thread (from `poll`),
 /// say after a click.
@@ -526,6 +580,8 @@ mod android_tests;
 mod image_tests;
 #[cfg(test)]
 mod ios_tests;
+#[cfg(test)]
+mod settings_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

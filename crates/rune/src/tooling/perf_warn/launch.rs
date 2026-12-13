@@ -107,34 +107,40 @@ pub(crate) fn report(setup: f64, init: f64, view: f64, total: f64) -> Option<Str
     ))
 }
 
-/// Maximum lower-bound gap (in seconds) between Linux `/proc/self/stat` `starttime` (set at
-/// `fork()`, unchanged across `execve()`) and this executable image's `.init_array` timestamp
-/// before `starttime` is treated as inherited from a launcher such as `cargo run`.
-#[cfg(any(target_os = "linux", all(test, debug_assertions)))]
-pub(super) const MAX_DIRECT_PRE_INIT_SECS: f64 = 0.05;
+/// Maximum lower-bound gap (in nanoseconds) between the OS process creation timestamp (set at
+/// `fork()`, unchanged across `execve()`) and this executable image's pre-`main` initializer
+/// timestamp before the OS start time is treated as inherited from a launcher such as `cargo run`
+/// or a shell wrapper.
+#[cfg(any(target_os = "linux", target_os = "macos", all(test, debug_assertions)))]
+pub(super) const MAX_DIRECT_PRE_INIT_NS: u64 = 50_000_000;
 
-/// Sentinel stored in `IMAGE_START_BOOTTIME_NS` before `.init_array` runs.
-#[cfg(target_os = "linux")]
+/// [`MAX_DIRECT_PRE_INIT_NS`] in seconds, for Linux's floating-point `/proc/self/stat`
+/// calculation.
+#[cfg(any(target_os = "linux", all(test, debug_assertions)))]
+pub(super) const MAX_DIRECT_PRE_INIT_SECS: f64 = MAX_DIRECT_PRE_INIT_NS as f64 * 1e-9;
+
+/// Sentinel stored in image-entry timestamp atomics before the pre-`main` initializer runs.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const IMAGE_START_UNSET: u64 = u64::MAX;
 
-/// `CLOCK_BOOTTIME` nanosecond timestamp captured before `main` via `.init_array`. Freshly
-/// initialized when `execve` replaces the process image, unlike `/proc/self/stat` field 22.
-#[cfg(target_os = "linux")]
-static IMAGE_START_BOOTTIME_NS: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(IMAGE_START_UNSET);
-
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[allow(unsafe_code)]
-fn read_boottime_ns() -> Option<u64> {
+fn read_clock_ns(clock_id: libc::clockid_t) -> Option<u64> {
     let mut now = libc::timespec { tv_sec: 0, tv_nsec: 0 };
     // SAFETY: `now` is a live, writable `libc::timespec`.
-    if unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &raw mut now) } != 0 {
+    if unsafe { libc::clock_gettime(clock_id, &raw mut now) } != 0 {
         return None;
     }
     let sec = u64::try_from(now.tv_sec).ok()?;
     let nsec = u64::try_from(now.tv_nsec).ok().filter(|&n| n < 1_000_000_000)?;
     sec.checked_mul(1_000_000_000)?.checked_add(nsec)
 }
+
+/// `CLOCK_BOOTTIME` nanosecond timestamp captured before `main` via `.init_array`. Freshly
+/// initialized when `execve` replaces the process image, unlike `/proc/self/stat` field 22.
+#[cfg(target_os = "linux")]
+static IMAGE_START_BOOTTIME_NS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(IMAGE_START_UNSET);
 
 #[cfg(target_os = "linux")]
 pub(super) fn image_start_boottime_ns() -> Option<u64> {
@@ -144,7 +150,7 @@ pub(super) fn image_start_boottime_ns() -> Option<u64> {
 
 #[cfg(target_os = "linux")]
 extern "C" fn record_image_start() {
-    if let Some(ns) = read_boottime_ns().filter(|&ns| ns != IMAGE_START_UNSET) {
+    if let Some(ns) = read_clock_ns(libc::CLOCK_BOOTTIME).filter(|&ns| ns != IMAGE_START_UNSET) {
         IMAGE_START_BOOTTIME_NS.store(ns, std::sync::atomic::Ordering::Release);
     }
 }
@@ -159,6 +165,131 @@ extern "C" fn record_image_start() {
 #[used]
 #[unsafe(link_section = ".init_array")]
 static RECORD_IMAGE_START: extern "C" fn() = record_image_start;
+
+/// `CLOCK_REALTIME` nanosecond timestamp captured before `main` via `__DATA,__mod_init_func`.
+/// Freshly initialized when `execve` replaces the process image, unlike `proc_bsdinfo.pbi_start_*`.
+#[cfg(target_os = "macos")]
+static IMAGE_START_REALTIME_NS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(IMAGE_START_UNSET);
+
+/// `CLOCK_MONOTONIC` nanosecond timestamp captured before `main` via `__DATA,__mod_init_func`.
+/// Measures elapsed time since image entry monotonically (including system sleep, immune to
+/// wall-clock steps).
+#[cfg(target_os = "macos")]
+static IMAGE_START_MONOTONIC_NS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(IMAGE_START_UNSET);
+
+#[cfg(target_os = "macos")]
+pub(super) fn macos_image_start_ns() -> (Option<u64>, Option<u64>) {
+    let rt = IMAGE_START_REALTIME_NS.load(std::sync::atomic::Ordering::Acquire);
+    let mono = IMAGE_START_MONOTONIC_NS.load(std::sync::atomic::Ordering::Acquire);
+    ((rt != IMAGE_START_UNSET).then_some(rt), (mono != IMAGE_START_UNSET).then_some(mono))
+}
+
+#[cfg(target_os = "macos")]
+extern "C" fn record_macos_image_start() {
+    if let Some(rt_ns) = read_clock_ns(libc::CLOCK_REALTIME).filter(|&ns| ns != IMAGE_START_UNSET) {
+        IMAGE_START_REALTIME_NS.store(rt_ns, std::sync::atomic::Ordering::Release);
+    }
+    if let Some(mono_ns) = read_clock_ns(libc::CLOCK_MONOTONIC).filter(|&ns| ns != IMAGE_START_UNSET) {
+        IMAGE_START_MONOTONIC_NS.store(mono_ns, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Run by dyld on the main thread before `main` to record image entry on `CLOCK_REALTIME` and
+/// `CLOCK_MONOTONIC`.
+// SAFETY: Mach-O `__DATA,__mod_init_func` holds C-ABI function pointers invoked by dyld on the
+// main thread before `main`. `record_macos_image_start` calls only `clock_gettime` and two atomic
+// stores, requiring no allocator, locks, or Rust runtime initialization.
+// Never take `&RECORD_MACOS_IMAGE_START`: macOS 13+ `ld-prime` lowers `__DATA,__mod_init_func`
+// into `__TEXT,__init_offsets` and zeroes the original symbol address, breaking `arm64_adrp_lo12`.
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+#[used]
+#[unsafe(link_section = "__DATA,__mod_init_func")]
+static RECORD_MACOS_IMAGE_START: extern "C" fn() = record_macos_image_start;
+
+/// Converts `proc_bsdinfo`'s `(pbi_start_tvsec, pbi_start_tvusec)` fields into nanoseconds since
+/// `UNIX_EPOCH`, rejecting out-of-range microsecond values (`>= 1_000_000`) or overflow.
+#[cfg(any(target_os = "macos", all(test, debug_assertions)))]
+pub(super) fn macos_proc_start_ns(tvsec: u64, tvusec: u64) -> Option<u64> {
+    if tvusec >= 1_000_000 {
+        return None;
+    }
+    tvsec.checked_mul(1_000_000_000)?.checked_add(tvusec * 1_000)
+}
+
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+pub(super) fn macos_current_proc_start_ns() -> Option<u64> {
+    // SAFETY: `libc::proc_bsdinfo` is a plain C struct for which all zeroes is valid.
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    // SAFETY: `info` is a live, writable `proc_bsdinfo` of `size` bytes; `getpid` has no preconditions.
+    let got = unsafe { libc::proc_pidinfo(libc::getpid(), libc::PROC_PIDTBSDINFO, 0, (&raw mut info).cast(), size) };
+    (got == size)
+        .then(|| macos_proc_start_ns(info.pbi_start_tvsec, info.pbi_start_tvusec))
+        .flatten()
+}
+
+/// Combines macOS's `proc_bsdinfo` start timestamp (`proc_start_realtime_ns`, set at `fork()` and
+/// unchanged across `execve()`) with the `__DATA,__mod_init_func` image-entry timestamps
+/// (`image_start_realtime_ns`, `image_start_monotonic_ns`).
+///
+/// Direct launches reach `__mod_init_func` within `MAX_DIRECT_PRE_INIT_NS` (50 ms) and add the
+/// measured pre-initializer loader time (`image_start_realtime_ns - proc_start_realtime_ns`) to
+/// the monotonic elapsed time since `__mod_init_func`, preserving full launch timing while staying
+/// immune to wall-clock steps after image entry. When the gap from `proc_start_realtime_ns` to
+/// `image_start_realtime_ns` is at least `MAX_DIRECT_PRE_INIT_NS` (such as `sh -c 'sleep 2; exec
+/// ./app'` or `cargo run` compiling before `execvp`), returns elapsed time since image entry
+/// instead.
+#[cfg(any(target_os = "macos", all(test, debug_assertions)))]
+pub(super) fn macos_process_age(
+    proc_start_realtime_ns: Option<u64>,
+    now_realtime_ns: Option<u64>,
+    now_monotonic_ns: Option<u64>,
+    image_start_realtime_ns: Option<u64>,
+    image_start_monotonic_ns: Option<u64>,
+) -> Option<std::time::Duration> {
+    use std::time::Duration;
+    let image_age_mono = now_monotonic_ns
+        .zip(image_start_monotonic_ns)
+        .map(|(now, start)| Duration::from_nanos(now.saturating_sub(start)));
+    let image_age_rt = now_realtime_ns
+        .zip(image_start_realtime_ns)
+        .map(|(now, start)| Duration::from_nanos(now.saturating_sub(start)));
+    let image_age = image_age_mono.or(image_age_rt);
+
+    let Some(proc_start) = proc_start_realtime_ns else {
+        return image_age;
+    };
+
+    match (image_start_realtime_ns, image_age_mono) {
+        (Some(img_rt), Some(mono_age)) => {
+            let pre_init_ns = img_rt.saturating_sub(proc_start);
+            if pre_init_ns >= MAX_DIRECT_PRE_INIT_NS {
+                return Some(mono_age);
+            }
+            return Some(Duration::from_nanos(pre_init_ns).saturating_add(mono_age));
+        }
+        // Realtime capture failed in the initializer, so we cannot verify that `proc_start`
+        // came from a direct launch; prefer monotonic image age over inherited `p_starttime`
+        // so pre-`exec` launcher time is never re-introduced.
+        (None, Some(mono_age)) => return Some(mono_age),
+        (Some(img_rt), None) => {
+            let pre_init_ns = img_rt.saturating_sub(proc_start);
+            if pre_init_ns >= MAX_DIRECT_PRE_INIT_NS {
+                return image_age_rt;
+            }
+        }
+        (None, None) => {}
+    }
+
+    now_realtime_ns
+        .and_then(|now| now.checked_sub(proc_start))
+        .map(Duration::from_nanos)
+        .or(image_age)
+}
 
 /// Extracts field 22 (`starttime`, in clock ticks since boot) from `/proc/self/stat`.
 /// Fields after the command's closing parenthesis start at field 3.
@@ -212,11 +343,11 @@ pub(super) fn linux_process_age(
 
 /// How long this process has run, from the system's record of its start: with [marks](crate::marks),
 /// what places a launch's steps from the process's start, the time before `main` included. On
-/// Linux, if the process was replaced in place by `execve` after its launcher ran for at least
-/// 50 ms (such as `cargo run` compiling first), counts from when this executable image loaded
-/// before `main` instead of the inherited `fork()` time. In a browser, how long the page has
-/// existed, from the start of its navigation: the time spent fetching and compiling the module
-/// included.
+/// Linux and macOS, if the process was replaced in place by `execve` after its launcher ran for at
+/// least 50 ms (such as `cargo run` compiling first or a shell wrapper before `exec`), counts from
+/// when this executable image loaded before `main` instead of the inherited `fork()` time. In a
+/// browser, how long the page has existed, from the start of its navigation: the time spent
+/// fetching and compiling the module included.
 pub fn process_age() -> Option<std::time::Duration> {
     #[cfg(target_arch = "wasm32")]
     return crate::time::page_age();
@@ -227,18 +358,19 @@ pub fn process_age() -> Option<std::time::Duration> {
 #[cfg(not(target_arch = "wasm32"))]
 #[allow(unsafe_code)]
 fn system_process_age() -> Option<std::time::Duration> {
-    #[cfg(any(target_os = "macos", windows))]
+    #[cfg(windows)]
     use std::time::Duration;
     #[cfg(target_os = "macos")]
     {
-        // SAFETY: `libc::proc_bsdinfo` is a plain C struct for which all zeroes is valid.
-        let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
-        let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
-        // SAFETY: `info` is a live, writable `proc_bsdinfo` of `size` bytes; `getpid` has no preconditions.
-        let got = unsafe { libc::proc_pidinfo(libc::getpid(), libc::PROC_PIDTBSDINFO, 0, (&raw mut info).cast(), size) };
-        if got != size { return None }
-        let start = std::time::UNIX_EPOCH + Duration::new(info.pbi_start_tvsec, info.pbi_start_tvusec as u32 * 1000);
-        crate::time::system_now().duration_since(start).ok()
+        let proc_start_rt = macos_current_proc_start_ns();
+        let (img_rt, img_mono) = macos_image_start_ns();
+        let now_mono = read_clock_ns(libc::CLOCK_MONOTONIC);
+        let now_rt = if img_mono.is_some() && now_mono.is_some() {
+            None
+        } else {
+            read_clock_ns(libc::CLOCK_REALTIME)
+        };
+        macos_process_age(proc_start_rt, now_rt, now_mono, img_rt, img_mono)
     }
     #[cfg(target_os = "linux")]
     {
@@ -261,7 +393,7 @@ fn system_process_age() -> Option<std::time::Duration> {
         });
         // SAFETY: sysconf reads a configuration value and takes no pointers.
         let ticks = unsafe { libc::sysconf(libc::_SC_CLK_TCK) } as f64;
-        let now_ns = read_boottime_ns()?;
+        let now_ns = read_clock_ns(libc::CLOCK_BOOTTIME)?;
         linux_process_age(start.map(|s| (s, ticks)), ran, never_blocked, now_ns, image_start_boottime_ns())
     }
     #[cfg(windows)]

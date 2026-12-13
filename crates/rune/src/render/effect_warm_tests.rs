@@ -582,8 +582,8 @@ fn first_effect_frames_reuse_warmed_pipelines_without_synchronous_compilation() 
         "first isolated layer frame must reuse warmed Rgba16Float pipeline and clone composites"
     );
     assert!(renderer.breakers.health(breaker::Feature::Isolation).working());
-    assert!(renderer.layers.affine.is_some(), "ISOLATION prewarm must populate AffinePipelines");
-    assert!(renderer.layers.mask.is_some(), "ISOLATION prewarm must populate MaskPipelines");
+    assert!(renderer.layers.affine.is_none(), "primary ISOLATION prewarm must stay FXC-free without opt-in AFFINE");
+    assert!(renderer.layers.mask.is_none(), "primary ISOLATION prewarm must stay FXC-free without opt-in MASK");
     let mid = ((16 * 64 + 24) * 4) as usize;
     assert!((pixels[mid + 3] as i16 - 128).abs() <= 2, "half-opacity layer pixel: {:?}", &pixels[mid..mid + 4]);
 
@@ -604,7 +604,7 @@ fn first_effect_frames_reuse_warmed_pipelines_without_synchronous_compilation() 
     );
     assert!(renderer.breakers.health(breaker::Feature::PlusLighter).working());
     assert!(renderer.breakers.health(breaker::Feature::LayerBlur).working());
-    assert!(renderer.layers.scroll_fade_blur.pipelines.is_some(), "LAYER_BLUR prewarm must populate ScrollFadeBlurPipelines");
+    assert!(renderer.layers.scroll_fade_blur.pipelines.is_none(), "primary LAYER_BLUR prewarm must stay FXC-free without opt-in SCROLL_FADE_BLUR");
     assert!(renderer.effect_warm.is_consumed(), "all warmed pipelines harvested");
     let glow_outside = ((6 * 64 + 24) * 4) as usize;
     assert!(pixels[glow_outside + 3] > 0, "layer blur spreads past rect edge: {:?}", &pixels[glow_outside..glow_outside + 4]);
@@ -943,5 +943,49 @@ fn startup_shader_drop_runs_once_after_effect_warm_and_pinned_settle() {
     // Shader change re-arms startup_shader_drop to Pending.
     renderer.effect_warm.shader_changed();
     assert_eq!(renderer.effect_warm.startup_shader_drop, StartupShaderDrop::Pending);
+}
+
+#[test]
+fn secondary_prewarm_warms_affine_mask_and_scroll_fade_blur_fxc_free() {
+    let Some(gpu) = Gpu::test_headless() else { return };
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    renderer.set_prewarm_effects(PrewarmEffects::SECONDARY);
+    let mut atlas = crate::text::TextSystem::default().atlas;
+    let target = Offscreen::new(&gpu.device, 32, 32);
+
+    let _ = render_offscreen(&gpu, &mut renderer, &target, &mut atlas, &[rect([0.0, 0.0, 32.0, 32.0], [1.0; 4])]);
+    #[cfg(target_os = "windows")]
+    let (fallbacks, _tap) = {
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sink = Arc::clone(&seen);
+        let guard = crate::tap_diagnostics(move |diag| {
+            if diag.code() == crate::DiagnosticCode::ShaderPrecompiledFallback {
+                let msg = diag.message();
+                if msg.contains("affine") || msg.contains("linear mask") || msg.contains("scroll fade blur") {
+                    sink.lock().unwrap().push(msg.to_owned());
+                }
+            }
+        });
+        (seen, guard)
+    };
+    renderer.warm_effects(&gpu.device);
+    renderer.wait_effect_warm();
+    match &renderer.effect_warm.state {
+        State::Ready(w) => {
+            let affine = w.affine.as_ref().expect("SECONDARY must warm AFFINE");
+            let mask = w.mask.as_ref().expect("SECONDARY must warm MASK");
+            let sfb = w.scroll_fade_blur.as_ref().expect("SECONDARY must warm SCROLL_FADE_BLUR");
+            #[cfg(target_os = "windows")]
+            if gpu.backend() == wgpu::Backend::Dx12 {
+                assert!(affine.used_precompiled_dxbc(), "AFFINE must build from precompiled DXBC on DX12");
+                assert!(mask.used_precompiled_dxbc(), "MASK must build from precompiled DXBC on DX12");
+                assert_eq!(sfb.used_precompiled_dxbc(), (true, true), "SCROLL_FADE_BLUR passes must build from precompiled DXBC on DX12");
+                let list = fallbacks.lock().unwrap();
+                assert!(list.is_empty(), "SECONDARY DX12 prewarm emitted precompiled fallbacks: {:?}", *list);
+            }
+            let _ = (affine, mask, sfb);
+        }
+        _ => panic!("expected State::Ready after SECONDARY warm"),
+    }
 }
 

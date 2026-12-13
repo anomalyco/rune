@@ -475,6 +475,8 @@ impl RuntimeCore {
                 rune_motion::Vec2::new(0.0, -dy),
                 moved,
             );
+        } else if moved && self.paint.has_presenter() {
+            self.request_lazy_pose_arm_for_passthrough_wheel(id);
         }
     }
 
@@ -712,7 +714,7 @@ impl RuntimeCore {
         }
         self.scroll
             .ran_wheel_vertical(id, now, x, y, dy, mods, phased, moved, held);
-        if self.paint.has_active_retained_layers() {
+        if self.paint.has_active_retained_layers() || (moved && self.paint.has_presenter()) {
             let _ = self.route_wheel_notch_to_retained_pose(id, to, moved);
         }
     }
@@ -734,6 +736,20 @@ impl RuntimeCore {
             && let Some(st) = self.scroll.scrolls.get_mut(&id)
         {
             st.mode = st.mode.to_momentum(-velocity);
+        }
+        if velocity != 0.0
+            && let Some(bridge) = self.paint.present.as_deref_mut()
+            && bridge
+                .pose_state()
+                .armed_or_pending()
+                .is_some_and(|armed| armed.root_node != id)
+        {
+            bridge.clear_lazy_pose_arm();
+            let _ = bridge.invalidate_pose(
+                crate::present::PoseRejectReason::ScrollChainHandoff,
+                None,
+                rune_motion::Vec2::ZERO,
+            );
         }
         if velocity != 0.0 && self.tracks_hand_scroll_hover() {
             let now = self.now_clock();

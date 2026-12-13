@@ -18,6 +18,11 @@ impl Activator {
         let Some(pos) = self.pending_link_tokens.iter().position(|(cur, _)| *cur == expected) else {
             return;
         };
+        if self.is_dead() {
+            self.dead = true;
+            let _ = self.pending_link_tokens.swap_remove(pos);
+            return;
+        }
         let _ = drain_queue(&mut self.queue, &mut self.state);
         let (_, token) = self.pending_link_tokens.swap_remove(pos);
         token.destroy();
@@ -136,8 +141,12 @@ impl Activator {
         if !self.link_queue.has_pending() {
             return ready;
         }
-        let flush_err = self.queue.flush().err();
-        if is_fatal_error(flush_err.as_ref(), self.conn.backend().last_error().as_ref()) {
+        if !self.is_dead() {
+            let flush_err = self.queue.flush().err();
+            if is_fatal_error(flush_err.as_ref(), self.conn.backend().last_error().as_ref()) {
+                self.dead = true;
+            }
+        } else {
             self.dead = true;
         }
         let effects = if !self.can_request_token() {

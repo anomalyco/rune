@@ -156,6 +156,38 @@ pub fn replace_url(url: &str) -> Result<(), String> {
     replace_url_resolved(url).map(|_| ())
 }
 
+/// Tears down all active Rune web apps, sibling islands, DOM/viewport/font/lifecycle/network
+/// listeners, winit `ResizeObserver` / `IntersectionObserver` / input listeners, pending timers,
+/// WebGPU watches, and surfaces on this page.
+///
+/// Safe to call multiple times (idempotent). Rune's `wasm32` panic hook also runs this teardown
+/// automatically on fatal panics so restarting a fresh WebAssembly instance in place never leaves
+/// observers or callbacks from the old instance firing.
+pub fn shutdown() {
+    panic_hook::run_shutdown();
+}
+
+/// Shared WebGPU device paired with a panic-time cleanup guard so fatal panics release the
+/// browser's `GPUDevice` even while `Browser` or `Running` is borrowed on the active stack.
+pub(super) struct SharedWebGpu {
+    pub(super) gpu: crate::render::Gpu,
+    _panic_cleanup: panic_hook::CleanupGuard,
+}
+
+impl SharedWebGpu {
+    pub(super) fn new(gpu: crate::render::Gpu) -> Self {
+        let _panic_cleanup = panic_hook::register_gpu_device(gpu.device.clone());
+        Self { gpu, _panic_cleanup }
+    }
+}
+
+impl std::ops::Deref for SharedWebGpu {
+    type Target = crate::render::Gpu;
+    fn deref(&self) -> &Self::Target {
+        &self.gpu
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Wake {
     /// The app's `font_url` fonts are in: the app starts (on the CPU, or with the GPU).
@@ -196,12 +228,13 @@ enum Wake {
     SyncTimer,
 }
 
-/// How a page's frames start (`crate::window::WebStart`): on the CPU until WebGPU/WebGL2 takes
-/// over (a full-window app under `CpuFirst::Auto`, the default, or `CpuFirst::Gpu`, which also
-/// accepts software/fallback adapters), on the CPU only (`CpuFirst::Only`), or on the GPU from
-/// the first frame (`CpuFirst::Off`, or a document or inline canvas). `globalThis.RUNE_CPU_FIRST`
-/// (`"0"`/`"off"`, `"only"`, `"auto"`, `"gpu"`/`"prefer-gpu"`) overrides `App::cpu_first` without
-/// a rebuild.
+/// How a page's or island's frames start (`crate::window::WebStart`): on the CPU until
+/// WebGPU/WebGL2 takes over (a full-window app under `CpuFirst::Auto`, the default, or
+/// `CpuFirst::Gpu`, which also accepts software/fallback adapters), on the CPU only
+/// (`CpuFirst::Only` on a full-window app, inline canvas, or web island), or on the GPU from the
+/// first frame (`CpuFirst::Off`, a document page, or an inline canvas/island under `Auto`/`Gpu`).
+/// `globalThis.RUNE_CPU_FIRST` (`"0"`/`"off"`, `"only"`, `"auto"`, `"gpu"`/`"prefer-gpu"`)
+/// overrides `App::cpu_first` / `WebIsland::cpu_first` without a rebuild.
 type Start = crate::window::WebStart;
 
 fn cpu_first_asked() -> Option<String> {
@@ -283,7 +316,7 @@ fn spawn(mut app: PendingApp) -> Result<(), String> {
     page::occupy(quitting(&shared), app.same_tab_router.take());
     let resize_redraw = frame::ResizeRedraw::new(proxy.clone());
     let running: Rc<RefCell<Option<Running>>> = Rc::default();
-    let panic_target = Some(panic_hook::register_target(true, None, shared.clone(), Rc::downgrade(&running)));
+    let panic_target = Some(panic_hook::register_target(app.canvas_id.clone(), None, shared.clone(), Rc::downgrade(&running)));
     event_loop.spawn_app(Browser { app: Some(app), shared, app_woken, proxy, resize_redraw, window: None, embedded: false, document: false, transparent: false, click_through_empty: false, preserve_host_focus: false, owns_canvas: true,
         borrowed: page::Borrowed::default(), start: Start::GpuFirst, fonts: Rc::default(), pending: Rc::default(), running,
         islands, shared_webgpu: None,
@@ -322,7 +355,7 @@ struct Browser {
     running: Rc<RefCell<Option<Running>>>,
     islands: islands::IslandManager,
     /// Shared WebGPU device reused across sibling canvas surfaces; destroyed in `exiting`.
-    shared_webgpu: Option<crate::render::Gpu>,
+    shared_webgpu: Option<SharedWebGpu>,
     /// Configured `App::gpu_loss_policy`.
     gpu_loss_policy: crate::GpuLossPolicy,
     /// Permanently latched once `GpuLossPolicy::Terminal` sees a GPU failure, and whether its
@@ -405,7 +438,8 @@ struct Running {
     _dev_state: Option<dev_state::Guard>,
     _font_watch: page_fonts::FontWatch,
     _location_watch: location::LocationWatch,
-    _panic_cleanup: panic_hook::CleanupGuard,
+    panic_target: panic_hook::TargetRef,
+    _gpu_panic_cleanup: Option<panic_hook::CleanupGuard>,
     _menus: crate::native_menu::MenuGuard,
     shortcuts: crate::shortcuts::Guard,
     input: input::Bridge,
@@ -418,6 +452,17 @@ struct Running {
 }
 
 impl Running {
+    /// Keeps the panic registry's WebGPU canvas marker and owned-device cleanup guard in sync
+    /// with `self.draw`.
+    pub(super) fn sync_gpu_panic_state(&mut self) {
+        let is_webgpu = self.draw.gpu().is_some_and(|s| s.backend == wgpu::Backend::BrowserWebGpu);
+        panic_hook::set_target_webgpu(self.panic_target.id, is_webgpu);
+        self._gpu_panic_cleanup = self
+            .owns_gpu_device
+            .then(|| self.draw.gpu().map(|s| panic_hook::register_gpu_device(s.gpu.device.clone())))
+            .flatten();
+    }
+
     fn on_page_hide(&mut self) {
         if self.lifecycle.should_flush_page_hide() {
             self.run_quit_flush();
@@ -441,24 +486,30 @@ impl Running {
         }
     }
 
-    /// Ends the app: runs `App::on_quit` if not yet flushed, removes listeners off the page,
-    /// then destroys the GPU device, which the WebGPU backend doesn't destroy on drop.
-    fn close(mut self) {
+    /// Ends the app or island: runs `App::on_quit` if not yet flushed, removes listeners off the
+    /// page, marks `SharedCore` invisible only when `mark_invisible` is true (never when other
+    /// mounted sibling islands still share it), then destroys any owned GPU device.
+    fn close(mut self, mark_invisible: bool) {
         self.flush_on_quit();
-        self.teardown_handles();
+        self.teardown_handles(mark_invisible);
     }
 
     /// Fatal panic teardown: detaches native views, presenter, subwindows, and all DOM listener
     /// guards without invoking `App::on_quit`, then destroys any owned GPU device.
     fn panic_teardown(self) {
-        self.teardown_handles();
+        self.teardown_handles(true);
     }
 
-    fn teardown_handles(mut self) {
+    fn teardown_handles(mut self, mark_invisible: bool) {
         self.native_views.detach_all();
         self.shutdown_retained_present();
         self.in_canvas.shutdown();
-        self.shared.set_visible(false);
+        if mark_invisible {
+            self.shared.set_visible(false);
+        }
+        if let Some(side) = self.draw.gpu_mut() {
+            let _ = gpu::unconfigure_surface(side);
+        }
         let device = self.owns_gpu_device.then(|| self.draw.gpu().map(|side| side.gpu.device.clone())).flatten();
         drop(self);
         if let Some(device) = device { device.destroy(); }
@@ -489,7 +540,7 @@ impl Browser {
         if let Some(mut r) = self.running.borrow_mut().take() {
             r.app.cancel_frame_captures(crate::CaptureError::WindowClosed);
             r.app.cancel_after_presented();
-            r.close();
+            r.close(true);
         }
         self.panic_target = None;
         self.occluded = false;
@@ -508,6 +559,8 @@ impl Browser {
     fn covered_wake(&mut self, event_loop: &ActiveEventLoop) {
         let Some(window) = self.window.as_ref() else { return };
         let should_end = if let Some(r) = &mut *self.running.borrow_mut() {
+            let _island = r.panic_target.enter();
+            let _phase = panic_hook::enter_phase(crate::PanicPhase::Poll);
             r.app.covered_wake();
             r.commit_requests(window);
             r.app.rt_mut().shell_request.take().is_some()
@@ -518,11 +571,34 @@ impl Browser {
     }
 }
 
-/// Runs `f` once `delay` has passed, from the page's timer.
+/// Runs `f` once `delay` has passed, from the page's timer, cancelling automatically on fatal
+/// panic or `rune::web::shutdown()`.
 fn after(delay: Duration, f: impl FnOnce() + 'static) {
-    let callback = wasm_bindgen::closure::Closure::once_into_js(f);
-    if let Some(window) = web_sys::window() {
-        window.set_timeout_with_callback_and_timeout_and_arguments_0(callback.unchecked_ref(), delay.as_millis().min(i32::MAX as u128) as i32).ok();
+    if panic_hook::is_panicked() {
+        return;
+    }
+    let Some(window) = web_sys::window() else {
+        return;
+    };
+    let cleanup_slot: Rc<RefCell<Option<panic_hook::CleanupGuard>>> = Rc::default();
+    let cb_slot = std::panic::AssertUnwindSafe(Rc::clone(&cleanup_slot));
+    let f = std::panic::AssertUnwindSafe(f);
+    let callback = wasm_bindgen::closure::Closure::once_into_js(move || {
+        let std::panic::AssertUnwindSafe(cb_slot) = cb_slot;
+        let std::panic::AssertUnwindSafe(f) = f;
+        let _ = cb_slot.borrow_mut().take();
+        if !panic_hook::is_panicked() {
+            f();
+        }
+    });
+    if let Ok(timer_id) = window.set_timeout_with_callback_and_timeout_and_arguments_0(
+        callback.unchecked_ref(),
+        delay.as_millis().min(i32::MAX as u128) as i32,
+    ) {
+        let cleanup_win = window.clone();
+        *cleanup_slot.borrow_mut() = Some(panic_hook::register_cleanup(move || {
+            cleanup_win.clear_timeout_with_handle(timer_id);
+        }));
     }
 }
 
@@ -532,20 +608,39 @@ async fn yield_turn() {
     sleep_turn(Duration::ZERO).await;
 }
 
-/// Waits `delay` on the browser's timer queue before resuming the async task.
+/// Waits `delay` on the browser's timer queue before resuming the async task, cancelling its
+/// timer automatically on fatal panic or `rune::web::shutdown()`.
 async fn sleep_turn(delay: Duration) {
+    if panic_hook::is_panicked() {
+        return;
+    }
     let ms = delay.as_millis().min(i32::MAX as u128) as i32;
     let promise = js_sys::Promise::new(&mut |resolve, _| {
         let Some(window) = web_sys::window() else {
             resolve.call0(&wasm_bindgen::JsValue::UNDEFINED).ok();
             return;
         };
-        let done = resolve.clone();
+        let cleanup_slot: Rc<RefCell<Option<panic_hook::CleanupGuard>>> = Rc::default();
+        let cb_slot = std::panic::AssertUnwindSafe(Rc::clone(&cleanup_slot));
+        let done = std::panic::AssertUnwindSafe(resolve.clone());
         let callback = wasm_bindgen::closure::Closure::once_into_js(move || {
-            done.call0(&wasm_bindgen::JsValue::UNDEFINED).ok();
+            let std::panic::AssertUnwindSafe(cb_slot) = cb_slot;
+            let std::panic::AssertUnwindSafe(done) = done;
+            let _ = cb_slot.borrow_mut().take();
+            if !panic_hook::is_panicked() {
+                done.call0(&wasm_bindgen::JsValue::UNDEFINED).ok();
+            }
         });
-        if window.set_timeout_with_callback_and_timeout_and_arguments_0(callback.unchecked_ref(), ms).is_err() {
-            resolve.call0(&wasm_bindgen::JsValue::UNDEFINED).ok();
+        match window.set_timeout_with_callback_and_timeout_and_arguments_0(callback.unchecked_ref(), ms) {
+            Ok(timer_id) => {
+                let cleanup_win = window.clone();
+                *cleanup_slot.borrow_mut() = Some(panic_hook::register_cleanup(move || {
+                    cleanup_win.clear_timeout_with_handle(timer_id);
+                }));
+            }
+            Err(_) => {
+                resolve.call0(&wasm_bindgen::JsValue::UNDEFINED).ok();
+            }
         }
     });
     wasm_bindgen_futures::JsFuture::from(promise).await.ok();
