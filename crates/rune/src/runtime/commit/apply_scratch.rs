@@ -84,13 +84,14 @@ pub(crate) struct ApplyScratch {
 /// Registered virtual-list ownership for a scroll viewport (`scroll_path`), populated at commit.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::runtime) enum VirtualScrollOwner {
-    /// Exactly one live non-nested `virtual_rows` / `virtualize` child list is owned by this viewport.
+    /// Exactly one live non-nested `virtual_rows` / `virtualize` child list is directly owned by
+    /// this nearest enclosing viewport.
     Single {
         list_id: NodeId,
         list_path: Rc<str>,
     },
-    /// Multiple virtual lists, a nested virtual list, or a `virtual_items` container share or sit
-    /// beneath this scroll viewport (fail-closed against `PoseOnly`).
+    /// Multiple direct virtual lists, a nested virtual list sharing this viewport, or a
+    /// `virtual_items` container sit beneath this scroll viewport (fail-closed against `PoseOnly`).
     Invalid,
 }
 
@@ -274,8 +275,12 @@ impl RuntimeCore {
                                 *e.get_mut() = VirtualScrollOwner::Invalid;
                             }
                         }
-                    } else {
-                        owners.insert(sid, VirtualScrollOwner::Invalid);
+                        break;
+                    }
+                    owners.insert(sid, VirtualScrollOwner::Invalid);
+                    if idx != li && Some(sid) == resolved_scroll {
+                        saw_resolved_ancestor = true;
+                        break;
                     }
                 }
                 cur = nodes[idx].parent();
@@ -373,3 +378,7 @@ pub(in crate::runtime) fn clear_old_nodes(
     }
     old_nodes
 }
+
+#[cfg(test)]
+#[path = "apply_scratch_tests.rs"]
+mod tests;
