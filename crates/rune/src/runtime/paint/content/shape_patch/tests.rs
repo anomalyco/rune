@@ -959,3 +959,101 @@ fn paint_cycle_tick_tree_order_open_layer_advances_paint_id_for_arm_cycle() {
     assert!(!web.core().cycle_shape_spliced());
     assert_eq!(web.core().cycle_paint().0, paint0 + 1);
 }
+
+#[test]
+fn quiet_promotion_splices_and_preserves_keep_across_real_hover_interaction() {
+    struct PromoState {
+        rev: Rc<Cell<u64>>,
+        show_spacer: bool,
+        extra_child: bool,
+    }
+
+    fn view(s: &PromoState, _: &mut Cx<PromoState>) -> El {
+        let r = Rc::clone(&s.rev);
+        let btn = el()
+            .key("hover-btn")
+            .size(80.0, 24.0)
+            .fill(SIBLING)
+            .hover(Color::WHITE)
+            .hover_motion_within(rune_motion::Anim::INSTANT, rune_motion::Anim::INSTANT);
+        let mut shape_el = el()
+            .key("chart")
+            .size(64.0, 24.0)
+            .shape_with_rev(Rc::clone(&s.rev), move |_, _, sh| {
+                let c = if r.get() == 0 { BAR_A } else { BAR_B };
+                sh.rect([0.0, 0.0, 64.0, 24.0], c)
+            });
+        if s.extra_child {
+            shape_el = shape_el.child(el().key("inner-dot").size(4.0, 4.0).fill(SIBLING));
+        }
+        let mut root = col().key("root").size(220.0, 240.0).fill(BG);
+        if s.show_spacer {
+            root = root.child(el().key("spacer").size(80.0, 30.0));
+        }
+        root = root.child(btn);
+        for i in 0..24 {
+            root = root.child(el().key(format!("sib-{i}")).size(20.0, 4.0).fill(SIBLING));
+        }
+        root.child(shape_el)
+    }
+
+    let make = |extra_child: bool| {
+        let rev = Rc::new(Cell::new(0u64));
+        let mut rt = Runtime::new(
+            PromoState { rev: Rc::clone(&rev), show_spacer: true, extra_child },
+            view,
+            (220.0, 240.0),
+            Env::new(true, 1.0),
+        );
+        rt.set_paint_keep_strict(true);
+        rt.frame(0.0);
+        rt.pointer_move(40.0, 12.0);
+        rt.frame(DT);
+        (rt, rev)
+    };
+
+    // 1. Leaf splice succeeds when removing the spacer slides `hover-btn` under the parked pointer
+    //    during `Hold`, naturally triggering `update_interaction` (`last_build_interaction == true`).
+    let (mut rt, rev) = make(false);
+    let (mut live_ref, ref_rev) = make(false);
+    rev.set(1);
+    ref_rev.set(1);
+    rt.update(|s, tx| { tx.instant(); s.show_spacer = false; });
+    live_ref.update(|s, tx| { tx.instant(); s.show_spacer = false; });
+    RuntimeCore::with_passive_shape_mode_in(&mut rt, Runtime::core_mut, PassiveShapeMode::Hold, |r| {
+        r.frame(DT);
+    });
+    assert!(rt.core().paint.fast.last_build_interaction, "Hold pass must trigger real hover interaction");
+    let build_before = rt.core().tree.build_gen;
+    assert!(rt.core_mut().repaint_dirty_versioned_shapes());
+    assert!(rt.core().last_repaint_spliced(), "isolated leaf splice must succeed under real hover interaction");
+    assert_eq!(rt.core().tree.build_gen, build_before);
+    live_ref.frame(DT);
+    assert_instances_bit_identical(&rt, &live_ref, "quiet leaf splice under real hover interaction");
+    // Subsequent frame must paint the retargeted hover state identically to the Live reference.
+    rt.frame(DT);
+    live_ref.frame(DT);
+    assert_instances_bit_identical(&rt, &live_ref, "next frame after quiet leaf splice preserves hover");
+
+    // 2. Non-leaf fallback `self.build()` with real instant hover mutation flushes `scene.present()`
+    //    into `PaintKeep::moved`, keeping `hits >= 24` while matching a full `off_once` repaint 0-LSB.
+    let (mut rt2, rev2) = make(true);
+    let (mut full_ref, full_rev) = make(true);
+    rev2.set(1);
+    full_rev.set(1);
+    rt2.update(|s, tx| { tx.instant(); s.show_spacer = false; });
+    full_ref.update(|s, tx| { tx.instant(); s.show_spacer = false; });
+    for r in [&mut rt2, &mut full_ref] {
+        RuntimeCore::with_passive_shape_mode_in(r, Runtime::core_mut, PassiveShapeMode::Hold, |r| {
+            r.frame(DT);
+        });
+        assert!(r.core().paint.fast.last_build_interaction);
+    }
+    full_ref.core_mut().paint.keep.off_once = true;
+    assert!(rt2.core_mut().repaint_dirty_versioned_shapes());
+    assert!(full_ref.core_mut().repaint_dirty_versioned_shapes());
+    assert!(!rt2.core().last_repaint_spliced());
+    let (hits, _) = rt2.core().paint.keep_frame_counts();
+    assert!(hits >= 24, "fallback Hold -> Live build must preserve PaintKeep hits (got hits={hits})");
+    assert_instances_bit_identical(&rt2, &full_ref, "fallback Hold -> Live with real hover matches full repaint");
+}
