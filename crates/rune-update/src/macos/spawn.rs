@@ -5,6 +5,7 @@
 #![allow(unsafe_code)]
 
 use std::ffi::{CString, OsString};
+use std::fmt;
 use std::io;
 use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt as _;
@@ -14,8 +15,8 @@ use std::time::Duration;
 use rune_core::handoff::CANONICAL_ENV_PREFIX;
 use rune_core::time::{Instant, now};
 
-use super::ls_fallback::normalize_bundle_path;
 pub use super::ls_fallback::terminate_stale_siblings;
+use super::ls_fallback::{normalize_bundle_path, wait_until_gone};
 
 /// `<sys/spawn.h>`: `#define POSIX_SPAWN_SETSID 0x0400` (omitted from `libc 0.2`).
 const POSIX_SPAWN_SETSID: libc::c_short = 0x0400;
@@ -54,6 +55,29 @@ pub struct SpawnPlan<'a> {
     pub first_frame_timeout: Duration,
 }
 
+/// Error returned by [`spawn_direct`], carrying `unreaped_pid` when a spawned child failed to
+/// confirm termination after `SIGKILL` during `kqueue` setup.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SpawnError {
+    pub message: String,
+    pub unreaped_pid: Option<libc::pid_t>,
+}
+
+impl From<String> for SpawnError {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            unreaped_pid: None,
+        }
+    }
+}
+
+impl fmt::Display for SpawnError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
 /// Linear handle representing a spawned replacement process.
 #[derive(Debug)]
 pub struct SpawnedChild {
@@ -63,15 +87,14 @@ pub struct SpawnedChild {
 }
 
 impl SpawnedChild {
-    pub fn direct(pid: libc::pid_t) -> Self {
+    pub const fn direct(pid: libc::pid_t) -> Self {
         Self {
             pid,
             direct: true,
             reaped: false,
         }
     }
-
-    pub fn workspace(pid: libc::pid_t) -> Self {
+    pub const fn workspace(pid: libc::pid_t) -> Self {
         Self {
             pid,
             direct: false,
@@ -141,9 +164,8 @@ fn create_ready_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
         return Err(io::Error::last_os_error());
     }
     // SAFETY: `pipe(2)` succeeded and returned two newly owned file descriptors.
-    let read_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
-    // SAFETY: `pipe(2)` succeeded and returned two newly owned file descriptors.
-    let write_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+    let (read_fd, write_fd) =
+        unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
     for fd in [read_fd.as_raw_fd(), write_fd.as_raw_fd()] {
         // SAFETY: `fd` is an open pipe descriptor owned by this function.
         if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
@@ -362,13 +384,15 @@ fn check_spawn_fault() -> Option<String> {
 }
 
 /// Spawns `dest/<exe_rel>` directly via `posix_spawn` and prepares its `kqueue` readiness monitor.
-pub fn spawn_direct(plan: &SpawnPlan<'_>) -> Result<(SpawnedChild, ReadyPipe), String> {
+pub fn spawn_direct(plan: &SpawnPlan<'_>) -> Result<(SpawnedChild, ReadyPipe), SpawnError> {
     if let Some(err) = check_spawn_fault() {
-        return Err(format!("injected posix_spawn fault: {err}"));
+        return Err(SpawnError::from(format!(
+            "injected posix_spawn fault: {err}"
+        )));
     }
     let exe_path = normalize_bundle_path(&plan.dest.join(plan.exe_rel));
     let exe_c = CString::new(exe_path.as_os_str().as_bytes())
-        .map_err(|_| "executable path contains NUL".to_owned())?;
+        .map_err(|_| SpawnError::from("executable path contains NUL".to_owned()))?;
     let mut argv_storage = Vec::with_capacity(plan.args.len() + 1);
     argv_storage.push(exe_c.clone());
     for arg in plan.args {
@@ -407,10 +431,10 @@ pub fn spawn_direct(plan: &SpawnPlan<'_>) -> Result<(SpawnedChild, ReadyPipe), S
     drop(actions);
     drop(attr);
     if rc != 0 {
-        return Err(format!(
+        return Err(SpawnError::from(format!(
             "posix_spawn failed: {}",
             io::Error::from_raw_os_error(rc)
-        ));
+        )));
     }
 
     let mut child = SpawnedChild::direct(child_pid);
@@ -418,19 +442,20 @@ pub fn spawn_direct(plan: &SpawnPlan<'_>) -> Result<(SpawnedChild, ReadyPipe), S
     let kq_raw = unsafe { libc::kqueue() };
     if kq_raw < 0 {
         let err = io::Error::last_os_error();
-        terminate_and_reap(&mut child);
-        return Err(format!("kqueue failed: {err}"));
+        let unreaped_pid = (!terminate_and_reap(&mut child)).then_some(child.pid);
+        return Err(SpawnError {
+            message: format!("kqueue failed: {err}"),
+            unreaped_pid,
+        });
     }
     // SAFETY: `kq_raw >= 0` is a newly created kqueue descriptor owned here.
     let kq = unsafe { OwnedFd::from_raw_fd(kq_raw) };
-    let read_ev = libc::kevent {
-        ident: read_fd.as_raw_fd() as libc::uintptr_t,
-        filter: libc::EVFILT_READ,
-        flags: libc::EV_ADD,
-        fflags: 0,
-        data: 0,
-        udata: std::ptr::null_mut(),
-    };
+    let read_ev = kevent_entry(
+        read_fd.as_raw_fd() as libc::uintptr_t,
+        libc::EVFILT_READ,
+        libc::EV_ADD,
+        0,
+    );
     // SAFETY: `kq` is open and `&read_ev` points to one initialized `kevent`.
     if unsafe {
         libc::kevent(
@@ -444,17 +469,18 @@ pub fn spawn_direct(plan: &SpawnPlan<'_>) -> Result<(SpawnedChild, ReadyPipe), S
     } < 0
     {
         let err = io::Error::last_os_error();
-        terminate_and_reap(&mut child);
-        return Err(format!("kevent(EVFILT_READ) failed: {err}"));
+        let unreaped_pid = (!terminate_and_reap(&mut child)).then_some(child.pid);
+        return Err(SpawnError {
+            message: format!("kevent(EVFILT_READ) failed: {err}"),
+            unreaped_pid,
+        });
     }
-    let proc_ev = libc::kevent {
-        ident: child_pid as libc::uintptr_t,
-        filter: libc::EVFILT_PROC,
-        flags: libc::EV_ADD | libc::EV_ONESHOT,
-        fflags: libc::NOTE_EXIT,
-        data: 0,
-        udata: std::ptr::null_mut(),
-    };
+    let proc_ev = kevent_entry(
+        child_pid as libc::uintptr_t,
+        libc::EVFILT_PROC,
+        libc::EV_ADD | libc::EV_ONESHOT,
+        libc::NOTE_EXIT,
+    );
     // SAFETY: `kq` is open and `&proc_ev` points to one initialized `kevent`.
     let child_exited = unsafe {
         libc::kevent(
@@ -596,16 +622,23 @@ fn wait_for_stage(
         }
         let elapsed = now().saturating_duration_since(stage_start);
         if elapsed >= timeout {
-            terminate_and_reap(child);
+            let reaped = terminate_and_reap(child);
             let label = if waiting_frame {
                 "first frame"
             } else {
                 "main entry"
             };
-            return Err(format!(
+            let mut msg = format!(
                 "timed out after {}ms waiting for {label}",
                 timeout.as_millis()
-            ));
+            );
+            if !reaped {
+                msg.push_str(&format!(
+                    " (child pid {} did not confirm termination after SIGKILL)",
+                    child.pid
+                ));
+            }
+            return Err(msg);
         }
         let rem = timeout.saturating_sub(elapsed);
         let ts = libc::timespec {
@@ -630,8 +663,10 @@ fn wait_for_stage(
                 continue;
             }
             let err = io::Error::last_os_error();
-            terminate_and_reap(child);
-            return Err(format!("kqueue wait failed: {err}"));
+            return Err(terminate_with_detail(
+                child,
+                format!("kqueue wait failed: {err}"),
+            ));
         }
         for ev in &out[..n as usize] {
             if ev.filter == libc::EVFILT_PROC {
@@ -693,29 +728,7 @@ fn reap_or_terminate(child: &mut SpawnedChild, prefix: &str) -> String {
         }
         return prefix.to_owned();
     }
-    if !terminate_and_reap(child) {
-        return format!(
-            "{prefix} (child pid {} did not confirm termination after SIGKILL)",
-            child.pid
-        );
-    }
-    prefix.to_owned()
-}
-
-fn wait_until_gone(pid: libc::pid_t, timeout: Duration) -> bool {
-    let start = now();
-    while now().saturating_duration_since(start) < timeout {
-        // SAFETY: `kill(pid, 0)` only probes process existence without delivering a signal.
-        if unsafe { libc::kill(pid, 0) } != 0
-            && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
-        {
-            return true;
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    // SAFETY: final existence probe after timeout.
-    let rc = unsafe { libc::kill(pid, 0) };
-    rc != 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+    terminate_with_detail(child, prefix.to_owned())
 }
 
 /// Terminates and reaps an unresponsive child (`SIGTERM` -> 150 ms -> `SIGKILL` -> `waitpid` reap)
@@ -723,6 +736,7 @@ fn wait_until_gone(pid: libc::pid_t, timeout: Duration) -> bool {
 ///
 /// Returns `true` (and marks `child.reaped = true`) **only** when exit/reap is confirmed by
 /// `waitpid` or `ESRCH`.
+#[must_use]
 pub fn terminate_and_reap(child: &mut SpawnedChild) -> bool {
     if child.reaped || child.pid <= 0 {
         return true;
@@ -750,4 +764,25 @@ pub fn terminate_and_reap(child: &mut SpawnedChild) -> bool {
     };
     child.reaped = confirmed;
     confirmed
+}
+
+fn terminate_with_detail(child: &mut SpawnedChild, mut msg: String) -> String {
+    if !terminate_and_reap(child) {
+        msg.push_str(&format!(
+            " (child pid {} did not confirm termination after SIGKILL)",
+            child.pid
+        ));
+    }
+    msg
+}
+
+fn kevent_entry(ident: libc::uintptr_t, filter: i16, flags: u16, fflags: u32) -> libc::kevent {
+    libc::kevent {
+        ident,
+        filter,
+        flags,
+        fflags,
+        data: 0,
+        udata: std::ptr::null_mut(),
+    }
 }

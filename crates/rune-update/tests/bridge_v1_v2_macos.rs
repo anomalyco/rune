@@ -219,7 +219,7 @@ fn dual_prefix_real_posix_spawn_handoff_pipe_v1_v2() {
         let (mut child, mut pipe) = spawn_direct(&plan).expect("spawn_direct");
         wait_for_main(&mut child, &mut pipe).expect("receive 'M'");
         wait_for_first_frame(&mut child, &mut pipe).expect("receive 'R'");
-        terminate_and_reap(&mut child);
+        assert!(terminate_and_reap(&mut child));
     }
 
     std::fs::remove_dir_all(&sb).ok();

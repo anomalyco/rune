@@ -614,3 +614,19 @@ fn is_swept_gui_pid(
             .is_some_and(|p| p == dest_macos || old_macos.is_some_and(|o| p == o));
     exact_exe || named_gui
 }
+
+pub(super) fn wait_until_gone(pid: libc::pid_t, timeout: Duration) -> bool {
+    let start = now();
+    while now().saturating_duration_since(start) < timeout {
+        // SAFETY: `kill(pid, 0)` only probes process existence without delivering a signal.
+        if unsafe { libc::kill(pid, 0) } != 0
+            && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+        {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // SAFETY: final existence probe after timeout.
+    let rc = unsafe { libc::kill(pid, 0) };
+    rc != 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+}

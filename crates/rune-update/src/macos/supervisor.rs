@@ -360,11 +360,21 @@ pub fn run_supervisor(
                         timing.mark("helper.spawned");
                         HandoffEvent::DirectSpawned { child, ready_pipe }
                     }
-                    Err(reason) => {
+                    Err(err) => {
+                        if let Some(pid) = err.unreaped_pid {
+                            return abort_unreaped(
+                                a,
+                                &mut timing,
+                                warm_done.as_ref(),
+                                pid,
+                                &err.message,
+                            );
+                        }
                         timing.log(&format!(
-                            "direct posix_spawn failed ({reason}); falling back to NSWorkspace"
+                            "direct posix_spawn failed ({}); falling back to NSWorkspace",
+                            err.message
                         ));
-                        HandoffEvent::DirectSpawnFailed(reason)
+                        HandoffEvent::DirectSpawnFailed(err.message)
                     }
                 };
                 effect = step(&mut state, next_ev);
@@ -423,10 +433,14 @@ pub fn run_supervisor(
                 if let Some(ref mut child) = failed_child
                     && !terminate_and_reap(child)
                 {
-                    timing.log(&format!(
-                        "warning: failed child pid {} did not confirm exit before NSWorkspace fallback",
-                        child.pid
-                    ));
+                    drop(ready_pipe);
+                    return abort_unreaped(
+                        a,
+                        &mut timing,
+                        warm_done.as_ref(),
+                        child.pid,
+                        reason.as_deref().unwrap_or("direct spawn failed"),
+                    );
                 }
                 drop(ready_pipe);
                 if let Some(why) = reason {
@@ -495,16 +509,11 @@ pub fn run_supervisor(
                 ready_pipe,
                 reason,
             } => {
-                let mut reason = reason;
                 if let Some(ref mut child) = failed_child
                     && !terminate_and_reap(child)
                 {
-                    let note = format!(
-                        "child pid {} did not confirm termination after SIGKILL",
-                        child.pid
-                    );
-                    timing.log(&format!("warning: {note}"));
-                    reason = format!("{reason}; {note}");
+                    drop(ready_pipe);
+                    return abort_unreaped(a, &mut timing, warm_done.as_ref(), child.pid, &reason);
                 }
                 drop(ready_pipe);
                 // Persist the error receipt BEFORE rolling back / reopening so the restored app
@@ -633,7 +642,12 @@ pub fn run_supervisor(
                 reason,
             } => {
                 for child in &mut released.children {
-                    terminate_and_reap(child);
+                    if !terminate_and_reap(child) {
+                        timing.log(&format!(
+                            "warning: released child pid {} did not confirm termination",
+                            child.pid
+                        ));
+                    }
                 }
                 receipt::record_apply_failure(&a.updates, &a.version, reason);
                 timing.log(reason);
@@ -643,6 +657,23 @@ pub fn run_supervisor(
             }
         }
     }
+}
+
+fn abort_unreaped(
+    a: &MacosApplyArgs,
+    timing: &mut Timing,
+    warm_done: Option<&WarmDone>,
+    pid: libc::pid_t,
+    context: &str,
+) -> i32 {
+    let msg = format!(
+        "{context}; child pid {pid} did not confirm termination after SIGKILL (preserving backup without racing live child)"
+    );
+    timing.log(&msg);
+    receipt::record_apply_failure(&a.updates, &a.version, &msg);
+    timing.collect_warm(warm_done);
+    timing.flush_json(false, Some(&msg));
+    1
 }
 
 fn cleanup_post_commit(swap: &SwapHandle, ready_dir: &PathBuf) {

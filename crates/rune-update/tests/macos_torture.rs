@@ -900,7 +900,7 @@ fn air_hardware_dmg_volume_notarized_spctl_and_warm_bench() {
     let m_ms = now().saturating_duration_since(t0).as_secs_f64() * 1_000.0;
     wait_for_first_frame(&mut child, &mut pipe).expect("receive 'R'");
     let r_ms = now().saturating_duration_since(t0).as_secs_f64() * 1_000.0;
-    terminate_and_reap(&mut child);
+    assert!(terminate_and_reap(&mut child));
     eprintln!(
         "[air_hw_bench] warmed={warmed_bytes}B ({files_advised} files) posix_spawn->'M'={m_ms:.2}ms 'R'={r_ms:.2}ms"
     );
