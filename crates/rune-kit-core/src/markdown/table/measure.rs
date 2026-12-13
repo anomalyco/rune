@@ -393,14 +393,9 @@ impl Renderer<'_> {
                 epoch,
             );
             let mut kh = super::memo::PairHasher::new();
+            (2u8, self.doc_id.or(self.fence_doc), self.current_top_block.get(), n, head_rkey, body, self.s.text)
+                .hash(&mut kh);
             (
-                2u8,
-                self.doc_id.or(self.fence_doc),
-                self.current_top_block.get(),
-                n,
-                head_rkey,
-                body,
-                self.s.text,
                 inline_code_key,
                 epoch,
                 self.link_pill.as_ref().map(|(_, tid)| (*tid, self.link_keys.link_pill)),
