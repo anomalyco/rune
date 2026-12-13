@@ -46,6 +46,11 @@ type UiaRaiseNotificationEventFn = unsafe extern "system" fn(
 
 const LIVE_NOTIFICATION_KIND: NotificationKind = NotificationKind_Other;
 
+/// Rune (vendor/accesskit_windows.patch): shortened idle-deactivation grace for bare root-only
+/// `WM_GETOBJECT` probes (Windows Shell, Taskbar, Snap Assist, PowerToys) that never traversed
+/// children, hit-tested, inspected non-root nodes, or invoked actions/patterns.
+const PROBE_DEACTIVATE_GRACE: Duration = Duration::from_secs(2);
+
 fn notification_processing_for_live(live: Live) -> Option<NotificationProcessing> {
     match live {
         Live::Off => None,
@@ -1051,6 +1056,27 @@ impl Adapter {
         matches!(self.state, State::Placeholder { .. })
     }
 
+    /// Returns whether a UIA client has traversed children, hit-tested, inspected non-root nodes,
+    /// or invoked actions/patterns on the active UIA context (as opposed to a bare root-only
+    /// `WM_GETOBJECT` shell probe).
+    pub fn has_tree_traversed(&self) -> bool {
+        match &self.state {
+            State::Inactive { .. } => false,
+            State::Placeholder { context, .. } | State::Active { context, .. } => {
+                context.has_tree_traversed()
+            }
+        }
+    }
+
+    /// Deterministic test seam marking the active UIA context as traversed without requiring a
+    /// real Win32 HWND for `UiaReturnRawElementProvider`.
+    #[doc(hidden)]
+    pub fn mark_tree_traversed_for_test(&self) {
+        if let State::Placeholder { context, .. } | State::Active { context, .. } = &self.state {
+            context.mark_tree_traversed();
+        }
+    }
+
     /// Returns the number of cached COM `PlatformNode`s currently held by this adapter.
     #[doc(hidden)]
     pub fn cached_platform_node_count(&self) -> usize {
@@ -1115,13 +1141,29 @@ impl Adapter {
         else {
             return None;
         };
-        if now.saturating_duration_since(*activated_at) < min_idle {
-            return None;
-        }
-        if clients_listening() {
-            return None;
-        }
-        let nodes = context.try_take_if_unreferenced()?;
+        let elapsed = now.saturating_duration_since(*activated_at);
+        let nodes = if !context.has_tree_traversed() {
+            if elapsed < min_idle.min(PROBE_DEACTIVATE_GRACE) {
+                return None;
+            }
+            match context.try_take_if_unreferenced_when(false) {
+                Some(nodes) => nodes,
+                None => {
+                    // Abort unless a concurrent AT traversal flipped `tree_traversed` to `true`
+                    // before disconnect committed; if it did, fall through to the full `min_idle`
+                    // + `UiaClientsAreListening()` path.
+                    if !context.has_tree_traversed() || elapsed < min_idle || clients_listening() {
+                        return None;
+                    }
+                    context.try_take_if_unreferenced()?
+                }
+            }
+        } else {
+            if elapsed < min_idle || clients_listening() {
+                return None;
+            }
+            context.try_take_if_unreferenced()?
+        };
         let hwnd = context.hwnd;
         let is_window_focused = context.read_tree().state().is_host_focused();
         let action_handler = Arc::clone(&context.action_handler);
@@ -1766,12 +1808,16 @@ mod notification_tests {
         assert!(adapter.try_deactivate_idle_at(now + grace, grace, false).is_none());
 
         // 1. WM_GETOBJECT transitions Inactive -> Placeholder; drop WmGetObjectResult so no
-        //    external COM ref remains on placeholder_root.
+        //    external COM ref remains on placeholder_root. Mark tree traversed to exercise the
+        //    real-AT 10 s grace and UiaClientsAreListening() protection.
         let mut act = AsyncActivation;
         let res = adapter.handle_wm_getobject(WPARAM(0), LPARAM(OBJID_CLIENT.0 as isize), &mut act);
         assert!(res.is_some());
         drop(res);
         assert!(adapter.is_active());
+        assert!(!adapter.has_tree_traversed());
+        adapter.mark_tree_traversed_for_test();
+        assert!(adapter.has_tree_traversed());
 
         // 2. Before grace period: must refuse deactivation even when no UIA clients listen.
         let before_grace = Instant::now() + Duration::from_secs(5);
@@ -1815,6 +1861,143 @@ mod notification_tests {
         assert!(adapter.is_active());
         let dbg = format!("{adapter:?}");
         assert!(dbg.contains("is_host_focused: true"), "focus preserved across reactivation: {dbg}");
+    }
+
+    #[test]
+    fn root_only_probe_deactivates_at_2s_while_traversed_client_stays_active() {
+        struct AsyncActivation;
+        impl ActivationHandler for AsyncActivation {
+            fn request_initial_tree(&mut self) -> Option<TreeUpdate> {
+                None
+            }
+        }
+
+        // 1. Bare root probes (ProviderOptions, root GetPropertyValue, root GetPatternProvider,
+        //    GetFocus, Navigate(Parent)) must leave has_tree_traversed() == false, whereas
+        //    Navigate(FirstChild) / ElementProviderFromPoint / non-root queries mark it true.
+        let mut root = Node::new(Role::Window);
+        root.set_children(vec![NodeId(1)]);
+        let mut btn = Node::new(Role::Button);
+        btn.set_label("Run");
+        btn.set_bounds(accesskit::Rect::new(0.0, 0.0, 80.0, 24.0));
+        let context = make_context(vec![(NodeId(0), root.clone()), (NodeId(1), btn.clone())]);
+        let root_id = context.read_tree().state().root_id();
+        let root_simple: IRawElementProviderSimple =
+            context.get_or_create_platform_node(root_id).into_interface();
+        let root_frag: IRawElementProviderFragment = root_simple.cast().unwrap();
+        let root_froot: IRawElementProviderFragmentRoot = root_simple.cast().unwrap();
+        // SAFETY: calling our in-process COM provider methods directly in a unit test.
+        unsafe {
+            let _ = root_simple.ProviderOptions().unwrap();
+            let _ = root_simple.GetPropertyValue(UIA_NamePropertyId).unwrap();
+            let _ = root_simple.GetPatternProvider(UIA_WindowPatternId);
+            let _ = root_froot.GetFocus();
+            let _ = root_frag.Navigate(NavigateDirection_Parent);
+            let _ = root_frag.BoundingRectangle().unwrap();
+        }
+        assert!(
+            !context.has_tree_traversed(),
+            "bare root probes (including root BoundingRectangle) must not mark tree_traversed",
+        );
+
+        // Navigating to FirstChild marks tree_traversed == true.
+        // SAFETY: calling our in-process COM provider method directly in a unit test.
+        let child = unsafe { root_frag.Navigate(NavigateDirection_FirstChild) }.unwrap();
+        assert!(context.has_tree_traversed());
+        drop(child);
+
+        // ElementProviderFromPoint on a fresh context also marks tree_traversed == true.
+        let ctx_hit = make_context(vec![(NodeId(0), root.clone()), (NodeId(1), btn.clone())]);
+        let hit_root_id = ctx_hit.read_tree().state().root_id();
+        let hit_froot: IRawElementProviderFragmentRoot = ctx_hit
+            .get_or_create_platform_node(hit_root_id)
+            .into_interface::<IRawElementProviderSimple>()
+            .cast()
+            .unwrap();
+        // SAFETY: calling our in-process COM provider method directly in a unit test.
+        let _ = unsafe { hit_froot.ElementProviderFromPoint(10.0, 10.0) };
+        assert!(ctx_hit.has_tree_traversed());
+
+        // Non-root BoundingRectangle and GetPropertyValue mark tree_traversed == true.
+        let ctx_bounds = make_context(vec![(NodeId(0), root.clone()), (NodeId(1), btn.clone())]);
+        let child_id = ctx_bounds.read_tree().state().root().children().next().unwrap().id();
+        let child_frag: IRawElementProviderFragment = ctx_bounds
+            .get_or_create_platform_node(child_id)
+            .into_interface::<IRawElementProviderSimple>()
+            .cast()
+            .unwrap();
+        // SAFETY: calling our in-process COM provider method directly in a unit test.
+        let _ = unsafe { child_frag.BoundingRectangle() }.unwrap();
+        assert!(ctx_bounds.has_tree_traversed());
+        drop(child_frag);
+        // Probe-only try_take_if_unreferenced_when(false) must refuse without disconnecting!
+        assert!(ctx_bounds.try_take_if_unreferenced_when(false).is_none());
+        assert!(ctx_bounds.try_take_if_unreferenced().is_some());
+
+        // Generated scroll-pattern getter marks tree_traversed == true (even on root).
+        let mut scroll_root = Node::new(Role::ScrollView);
+        scroll_root.set_bounds(accesskit::Rect::new(0.0, 0.0, 200.0, 100.0));
+        scroll_root.set_scroll_y(10.0);
+        scroll_root.set_scroll_y_min(0.0);
+        scroll_root.set_scroll_y_max(100.0);
+        let ctx_scroll = make_context(vec![(NodeId(0), scroll_root)]);
+        let sroot_id = ctx_scroll.read_tree().state().root_id();
+        let scroll_prov: IScrollProvider = ctx_scroll
+            .get_or_create_platform_node(sroot_id)
+            .into_interface::<IRawElementProviderSimple>()
+            .cast()
+            .unwrap();
+        // SAFETY: calling our in-process COM provider method directly in a unit test.
+        let _ = unsafe { scroll_prov.VerticalScrollPercent() }.unwrap();
+        assert!(ctx_scroll.has_tree_traversed());
+
+        // Non-root GetPropertyValue on a fresh context also marks tree_traversed == true.
+        let ctx_prop = make_context(vec![(NodeId(0), root), (NodeId(1), btn)]);
+        let prop_child_id = ctx_prop.read_tree().state().root().children().next().unwrap().id();
+        let child_simple: IRawElementProviderSimple =
+            ctx_prop.get_or_create_platform_node(prop_child_id).into_interface();
+        // SAFETY: calling our in-process COM provider method directly in a unit test.
+        let _ = unsafe { child_simple.GetPropertyValue(UIA_NamePropertyId) }.unwrap();
+        assert!(ctx_prop.has_tree_traversed());
+
+        // 2. Untraversed root-only probe on Adapter: stays active at +1 s, disconnects at +2 s
+        //    even when clients_listening == true (process-wide UIA flag ignored for root probes).
+        let mut adapter = Adapter::with_wrapped_action_handler(
+            HWND::default(),
+            true,
+            Arc::new(DummyActionHandler),
+        );
+        let mut act = AsyncActivation;
+        let grace = Duration::from_secs(10);
+        let res = adapter.handle_wm_getobject(WPARAM(0), LPARAM(OBJID_CLIENT.0 as isize), &mut act);
+        assert!(res.is_some());
+        drop(res);
+        assert!(adapter.is_active());
+        assert!(!adapter.has_tree_traversed());
+
+        let t_1s = Instant::now() + Duration::from_secs(1);
+        assert!(
+            adapter.try_deactivate_idle_at(t_1s, grace, true).is_none(),
+            "root-only probe must wait PROBE_DEACTIVATE_GRACE (2 s)",
+        );
+        let t_2s = Instant::now() + PROBE_DEACTIVATE_GRACE + Duration::from_millis(50);
+        let disconnect = adapter
+            .try_deactivate_idle_at(t_2s, grace, true)
+            .expect("untraversed root-only probe must deactivate at +2 s even with clients_listening = true");
+        assert!(!adapter.is_active());
+        disconnect();
+
+        // 3. Traversed client: stays active across +15 s when clients_listening == true.
+        let res2 = adapter.handle_wm_getobject(WPARAM(0), LPARAM(OBJID_CLIENT.0 as isize), &mut act);
+        assert!(res2.is_some());
+        drop(res2);
+        adapter.mark_tree_traversed_for_test();
+        let t_15s = Instant::now() + Duration::from_secs(15);
+        assert!(
+            adapter.try_deactivate_idle_at(t_15s, grace, true).is_none(),
+            "traversed AT client with clients_listening = true must stay active across +15 s",
+        );
+        assert!(adapter.is_active());
     }
 
     #[test]

@@ -506,6 +506,31 @@ impl ExportFrame {
         }
     }
     #[inline]
+    pub(crate) fn add_ui_alloc(&mut self, delta: procwatch::alloc::ThreadTraffic) {
+        if !self.has_alloc() && delta.bytes == 0 && delta.requests == 0 {
+            return;
+        }
+        let mut saturated = false;
+        let next_bytes = u64::from(self.ui_alloc_bytes_raw).saturating_add(delta.bytes);
+        self.ui_alloc_bytes_raw = if next_bytes > u64::from(u32::MAX) {
+            saturated = true;
+            u32::MAX
+        } else {
+            next_bytes as u32
+        };
+        let next_count = u64::from(self.ui_alloc_count).saturating_add(delta.requests);
+        self.ui_alloc_count = if next_count > u64::from(u32::MAX) {
+            saturated = true;
+            u32::MAX
+        } else {
+            next_count as u32
+        };
+        self.flags |= EXPORT_FLAG_HAS_ALLOC;
+        if saturated {
+            self.flags |= EXPORT_FLAG_SATURATED;
+        }
+    }
+    #[inline]
     pub(crate) fn set_work_and_breach(
         &mut self,
         work: Duration,

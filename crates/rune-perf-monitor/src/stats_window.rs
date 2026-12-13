@@ -398,6 +398,7 @@ impl StatsWindow {
         &mut self,
         stage: FrameStage,
         dur: Duration,
+        extra_alloc_bytes: Option<u64>,
         now_breached: bool,
     ) {
         let Some(idx) = crate::stages::stage_index(stage) else {
@@ -422,6 +423,23 @@ impl StatsWindow {
         let new_ns = slot.stages.known_ns()[idx];
         let delta = u128::from(new_ns.saturating_sub(old_ns));
         self.sum_known_ns[idx] = self.sum_known_ns[idx].saturating_add(delta);
+        if let Some(extra_bytes) = extra_alloc_bytes {
+            let had_alloc = (slot.flags & SLOT_HAS_ALLOC) != 0;
+            if had_alloc || extra_bytes > 0 {
+                let old_bytes = if had_alloc {
+                    u64::from(slot.ui_alloc_bytes)
+                } else {
+                    slot.flags |= SLOT_HAS_ALLOC;
+                    self.alloc_count += 1;
+                    0
+                };
+                let new_bytes = old_bytes.saturating_add(extra_bytes).min(u64::from(u32::MAX));
+                slot.ui_alloc_bytes = new_bytes as u32;
+                self.alloc_sum_bytes = self
+                    .alloc_sum_bytes
+                    .saturating_add(u128::from(new_bytes.saturating_sub(old_bytes)));
+            }
+        }
         if !was_breached && now_breached {
             slot.flags |= SLOT_BREACHED;
             for (i, &ns) in slot.stages.known_ns().iter().enumerate() {
