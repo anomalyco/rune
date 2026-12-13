@@ -195,6 +195,7 @@ fn try_run_windows_with_args_returns_err_for_outer_and_per_window_arg_errors() {
 #[test]
 fn scoped_extra_args_and_headless_state_isolate_runs_and_restore_on_unwind() {
     std::thread::spawn(|| {
+        let _turn = crate::tooling::headless_run::test_turn();
         let dir = TempDir::new("scoped");
         rune_core::headless::set_headless_for_thread(Some(false));
         #[cfg(feature = "media")]
@@ -378,6 +379,7 @@ fn app_run_preserves_exit_codes_in_child_process() {
     let run_mode = |mode: &str| {
         std::process::Command::new(&exe)
             .args(["app::try_run_tests::child_app_run_exit_codes", "--exact", "--nocapture"])
+            .env("RUNE_TEST_ALLOW_PROCESS_EXIT", "1")
             .env(CHILD_MODE_ENV, mode)
             .output()
             .expect("spawn child test")

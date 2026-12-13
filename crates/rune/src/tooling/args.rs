@@ -467,6 +467,9 @@ pub(crate) fn die(msg: &str) -> ! {
 
 #[cfg(test)]
 fn exit_process(code: i32, msg: &str) -> ! {
+    if rune_core::env::var("RUNE_TEST_ALLOW_PROCESS_EXIT").as_deref() == Some("1") {
+        std::process::exit(code);
+    }
     panic!("tooling args exit({code}): {msg}")
 }
 

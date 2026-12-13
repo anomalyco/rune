@@ -570,16 +570,33 @@ mod native {
     }
 
     fn serve_tcp_client(
-        stream: TcpStream,
+        mut stream: TcpStream,
         stopped: Arc<AtomicBool>,
         req_tx: mpsc::SyncSender<IncomingRequest>,
         wake: crate::runtime::Waker,
         global_inflight: Arc<AtomicUsize>,
     ) {
-        let Ok(writer) = stream.try_clone() else { return };
+        use std::io::Read as _;
+
+        let Ok(mut writer) = stream.try_clone() else { return };
         stream.set_read_timeout(Some(CLIENT_READ_TIMEOUT)).ok();
         writer.set_write_timeout(Some(CLIENT_WRITE_TIMEOUT)).ok();
-        serve_stream(stream, writer, stopped, req_tx, wake, global_inflight);
+        serve_stream(&mut stream, &mut writer, stopped, req_tx, wake, global_inflight);
+
+        // Half-close writes so the peer observes a clean FIN after any terminal reply (e.g.
+        // -32600 on an oversized line), then drain a bounded tail of unread bytes so closing
+        // the socket does not emit TCP RST on macOS/BSD and discard the reply in flight.
+        let _ = writer.shutdown(std::net::Shutdown::Write);
+        stream.set_read_timeout(Some(Duration::from_millis(20))).ok();
+        let deadline = crate::time::now() + Duration::from_millis(50);
+        let mut sink = [0u8; 4096];
+        let mut drained = 0usize;
+        while drained < 256 * 1024 && crate::time::now() < deadline {
+            match stream.read(&mut sink) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => drained = drained.saturating_add(n),
+            }
+        }
     }
 }
 

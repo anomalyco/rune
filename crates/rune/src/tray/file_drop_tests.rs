@@ -462,7 +462,10 @@ mod macos_tests {
                 context: std::ptr::null_mut::<std::ffi::c_void>()
             ];
         }
-        let kvo_class = view.class();
+        // Read the runtime `isa` via `AnyObject::class` (`object_getClass`) because Foundation
+        // KVO overrides `-class` (`NSObjectProtocol::class`) to hide `NSKVONotifying_*`.
+        let view_obj: &AnyObject = &view;
+        let kvo_class = view_obj.class();
         assert!(kvo_class.name().to_bytes().starts_with(b"NSKVONotifying_"));
 
         let events: Arc<Mutex<Vec<TrayEvent>>> = Arc::new(Mutex::new(Vec::new()));
@@ -472,7 +475,7 @@ mod macos_tests {
             &view,
             Arc::new(move |ev| cb_events.lock().unwrap().push(ev)),
         );
-        assert!(std::ptr::eq(view.class(), kvo_class), "KVO class must stay on top");
+        assert!(std::ptr::eq(view_obj.class(), kvo_class), "KVO class must stay on top");
         assert!(reg.is_overlay_subview());
         assert_eq!(view.subviews().count(), 1);
         let overlay = reg.target_view().retain();

@@ -140,6 +140,7 @@ mod tests {
         for (gesture, dur) in [("scroll", "601"), ("resize", "601"), ("drag", "601"), ("drag", "-5")] {
             let out = std::process::Command::new(std::env::current_exe().expect("this test binary"))
                 .args(["--exact", "tooling::eased_input::tests::a_gesture_over_ten_minutes_ends_the_run", "--ignored", "--test-threads=1", "--nocapture"])
+                .env("RUNE_TEST_ALLOW_PROCESS_EXIT", "1")
                 .env(GESTURE_ENV, gesture)
                 .env(GESTURE_DUR_ENV, dur)
                 .output()
