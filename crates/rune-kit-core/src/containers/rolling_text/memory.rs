@@ -23,32 +23,107 @@ pub(crate) const MAX_BYTES: usize = 256 * 1024;
 /// LCS only runs while `old × new` middle graphemes fit this budget; longer middles just cross.
 const LCS_BUDGET: usize = 48 * 48;
 
-/// A digit column's wheel. Positions count faces; the reel draws face `p` at `(p − base)` lines.
-#[derive(Clone, Debug, PartialEq)]
+/// A wheel keeps one offset track for its entire lifetime. Rune owns
+/// velocity. Read its last painted travel, never a list of inputs:
+/// with a fast producer none of the last few targets need be visible.
+#[derive(Clone, Debug)]
 pub(crate) struct Wheel {
     pub base: i64,
     pub target: i64,
-    /// The last few targets: the reel can still be anywhere between them, so their faces stay.
-    pub recent: VecDeque<i64>,
-    /// Faces the last roll travelled.
     pub moved: i64,
-    /// Counts this wheel's rolls; a smear replays on each.
     pub rolls: u64,
-    /// The cascade's hold before this roll starts (`Cascade::Start`/`End` only).
     pub delay: f32,
+    /// Last painted position, in lines relative to base. Survives hidden builds.
+    painted: f32,
+    pub track: Option<Track>,
+}
+
+/// Subtract the two screen positions so scrolling or moving the label doesn't
+/// turn the wheel. Both are measured inside the column's entrance transform.
+#[derive(Clone, Debug)]
+pub(crate) struct Track {
+    pub slot: rune::Live<[f32; 4]>,
+    pub reel: rune::Live<[f32; 4]>,
+}
+
+impl Track {
+    fn position(&self) -> Option<f32> {
+        let [_, top, _, h] = self.slot.get();
+        let [_, y, _, height] = self.reel.get();
+        (h > 0.0 && height > 0.0).then(|| (top - y) / h)
+    }
 }
 
 impl Wheel {
-    /// The faces the reel draws, low and high.
+    fn new(digit: u8) -> Self {
+        let base = i64::from(digit);
+        Self { base, target: base, moved: 0, rolls: 0, delay: 0.0, painted: 0.0, track: None }
+    }
+
     pub fn span(&self) -> (i64, i64) {
-        let lo = self.recent.iter().copied().min().unwrap_or(self.target);
-        let hi = self.recent.iter().copied().max().unwrap_or(self.target);
-        if self.recent.len() <= 1 { (lo, hi) } else { (lo - 1, hi + 1) }
+        if self.track.is_none() {
+            return (self.target, self.target);
+        }
+        // Include both ends of a delayed departure, plus room to brake or overshoot.
+        let from = self.base + self.painted.round() as i64;
+        let previous = self.target - self.moved;
+        (from.min(previous).min(self.target) - 2, from.max(previous).max(self.target) + 2)
+    }
+
+    fn retarget(&self, digit: u8, trend: i32, delay: f32, reduced: bool) -> Self {
+        if reduced {
+            return Self::new(digit);
+        }
+        let mut next = self.clone();
+        let mut target = wheel::roll_target(self.target, i64::from(digit), trend);
+        if target == self.target {
+            return next;
+        }
+        next.painted = self.track.as_ref().and_then(Track::position).unwrap_or(self.painted);
+        let from = self.base + next.painted.round() as i64;
+        // Skip whole unpainted revolutions, keeping enough runway for the
+        // wheel to coast instead of braking at each discarded lap.
+        let ahead = target - from;
+        if ahead.abs() > 14 {
+            target = from + ahead.signum() * (5 + (ahead.abs() - 5) % 10);
+        }
+        next.target = target;
+        next.moved = target - self.target;
+        next.rolls += 1;
+        next.delay = delay;
+        next.track.get_or_insert_with(|| Track {
+            slot: rune::Live::new([0.0; 4]),
+            reel: rune::Live::new([0.0; 4]),
+        });
+        next
+    }
+
+    pub fn travel(&self) -> f32 {
+        (self.target - self.base) as f32 - self.painted
+    }
+
+    /// Match the spring's cruising speed (ω·distance/2) up to 36 faces/s.
+    /// Beyond that, use a cubic with the same incoming velocity and a finite
+    /// stop. Its initial acceleration is zero at v = 1.5·distance/duration,
+    /// so a burst sustains that speed instead of piling up a long spring tail.
+    pub fn curve(&self, spring: rune::Spring) -> rune::Curve {
+        use wheel::CRUISE;
+        let delta = self.travel();
+        let lag = delta - self.moved as f32;
+        // A single roll, a reversal or an almost-settled wheel keeps the
+        // caller's exact spring. Only govern sustained, same-direction pulls.
+        if spring.bounce == 0.0 && spring != rune::Spring::NONE
+            && lag * delta > 0.0 && lag.abs() >= 1.5 && delta.abs() * spring.omega() > 2.0 * CRUISE
+        {
+            rune::Curve::Hermite { duration: 1.5 * delta.abs() / CRUISE, end_velocity: 0.0 }
+        } else {
+            spring.into()
+        }
     }
 }
 
 /// One column of the plan.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub(crate) struct Col {
     /// The token's key within the label (`n0d1`, `l7`).
     pub token: String,
@@ -108,7 +183,14 @@ struct Memory {
 
 impl Memory {
     fn bytes(&self, key: &str) -> usize {
-        key.len() + self.text.len() + self.cols.iter().map(|c| c.token.len() + c.text.len() + 120).sum::<usize>()
+        key.len() + self.text.len() + self.cols.iter().map(|c| {
+            let sensors = if c.wheel.as_ref().is_some_and(|w| w.track.is_some()) {
+                2 * (size_of::<rune::live::Source>() + 2 * size_of::<usize>())
+            } else {
+                0
+            };
+            c.token.len() + c.text.len() + size_of::<Col>() + sensors
+        }).sum::<usize>()
     }
 }
 
@@ -120,10 +202,16 @@ struct Store {
 }
 
 impl Store {
-    /// Drops the least recently built labels until both bounds hold, never `keep_key`
-    /// (the label being built, so one label bigger than the byte bound is still remembered).
+    /// Drops the least recently built labels until both bounds hold. A label
+    /// that can't fit on its own renders once without displacing other labels.
     fn evict(&mut self, keep_key: &str) {
         if self.labels.len() <= MAX_LABELS && self.bytes <= MAX_BYTES {
+            return;
+        }
+        if self.labels.get(keep_key).is_some_and(|m| m.bytes(keep_key) > MAX_BYTES)
+            && let Some(oversized) = self.labels.remove(keep_key)
+        {
+            self.bytes -= oversized.bytes(keep_key);
             return;
         }
         let mut order: Vec<(u64, String)> = self
@@ -299,19 +387,7 @@ fn change(previous: &Memory, next: &mut Memory, text: &str, font: TextStyle, o: 
         let col = match prev.get(t.key.as_str()) {
             Some(c) => {
                 let wheel = match (t.kind.digit(), &c.wheel) {
-                    (Some(digit), Some(w)) => {
-                        let target = if c.text == t.text { w.target } else { wheel::roll_target(w.target, i64::from(digit), trend) };
-                        let mut recent = w.recent.clone();
-                        if target != w.target {
-                            recent.push_back(target);
-                            if recent.len() > 3 {
-                                recent.pop_front();
-                            }
-                        }
-                        let rolled = target != w.target;
-                        let moved = if rolled { target - w.target } else { w.moved };
-                        Some(Wheel { target, recent, moved, rolls: w.rolls + u64::from(rolled), delay: if sweep && rolled { delay } else { 0.0 }, ..w.clone() })
-                    }
+                    (Some(digit), Some(w)) => Some(w.retarget(digit, trend, if sweep { delay } else { 0.0 }, o.reduced)),
                     _ => None,
                 };
                 Col { x, w, text: t.text.clone(), at: t.at, enters: false, dx: 0.0, delay: 0.0, replaces: false, wheel, ..(*c).clone() }
@@ -325,7 +401,7 @@ fn change(previous: &Memory, next: &mut Memory, text: &str, font: TextStyle, o: 
                     .or_else(|| (t.kind == Kind::Symbol).then(|| by_identity.get(t.identity.as_str()).copied()).flatten());
                 kiss |= replaced.is_some();
                 let from = replaced.map(|c| c.x).or(starts[i]).unwrap_or(x);
-                let wheel = t.kind.digit().map(|digit| Wheel { base: i64::from(digit), target: i64::from(digit), recent: VecDeque::from([i64::from(digit)]), moved: 0, rolls: 0, delay: 0.0 });
+                let wheel = t.kind.digit().map(Wheel::new);
                 Col {
                     token: t.key.clone(),
                     identity: t.identity.clone(),

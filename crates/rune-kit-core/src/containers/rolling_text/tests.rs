@@ -181,7 +181,8 @@ fn a_burst_keeps_the_faces_the_reel_may_still_be_between() {
     }
     let w = wheel_of(&plan("burst", "8"), "n0d0").clone();
     assert_eq!(w.target, 8, "14 → 8 rolls down six faces, not up four");
-    assert_eq!(w.span(), (4, 15));
+    let (lo, hi) = w.span();
+    assert!(lo <= 1 && hi >= 14, "without an intervening paint the first face must still be present");
 }
 
 #[test]
@@ -357,6 +358,59 @@ fn memory_isolates_same_key_across_runtimes_on_one_thread() {
     rt_b.frame(0.0);
     let (_, wb2) = last_b.borrow().clone().unwrap();
     assert_eq!((wb2.base, wb2.target, wb2.moved, wb2.rolls), (5, 6, 1, 1));
+}
+
+/// Repeatedly retarget faster than a wheel can settle. Every slot must keep
+/// painting digits, even when no recent destination is on screen any more.
+#[test]
+fn bursts_keep_ink_and_carry_speed_until_the_last_digit_lands() {
+    fn view(n: &usize, _: &mut rune::Cx<usize>) -> El {
+        rune::col().size(360.0, 100.0).padding(12.0).child(
+            RollingText::new("burst-counter", n.to_string())
+                .font(TextStyle::new(32.0, 500.0).lh(44.0).features("\"tnum\""))
+                .spring(Spring::new(0.36, 0.0))
+                .trailing()
+                .build(&Kit::neutral(true)),
+        )
+    }
+    let mut rt = rune::Runtime::new(1000, view, (360.0, 100.0), rune::Env::new(true, 1.25));
+    rt.set_paint_keep_strict(true);
+    rt.frame(0.0);
+    let mut last = 0.0;
+    let mut fastest = 0.0_f32;
+    let mut blank = 0;
+    let mut previous_speed = 0.0_f32;
+    let mut ripple = 0.0_f32;
+    for frame in 0..510 {
+        if frame < 240 && frame % 3 == 0 {
+            rt.update(|n, _| *n += 7);
+        } else if (240..360).contains(&frame) && frame % 6 == 0 {
+            rt.update(|n, _| *n -= 1);
+        }
+        rt.frame(1.0 / 120.0);
+        let nodes = rt.elements();
+        let get = |key: &str| nodes.iter().find(|e| e.key.as_deref() == Some(key)).unwrap().rect;
+        let slot = get("burst-counter.4.r");
+        let reel = get("burst-counter.4.t");
+        let pos = (slot[1] - reel[1]) / slot[3];
+        let speed = (pos - last) * 120.0;
+        fastest = fastest.max(speed.abs());
+        if (50..240).contains(&frame) {
+            ripple = ripple.max((speed - previous_speed).abs());
+        }
+        previous_speed = speed;
+        last = pos;
+        let covered = nodes.iter().any(|e| {
+            e.key.as_deref().is_some_and(|k| k.starts_with("burst-counter.4.t."))
+                && (e.rect[1] - slot[1]).abs() <= slot[3] * 0.501
+        });
+        blank += usize::from(!covered);
+    }
+    assert_eq!(blank, 0, "frames without a face at the centre of the slot");
+    assert!(fastest < 48.0, "peak {fastest} faces/s");
+    assert!(ripple < 6.0, "single-frame speed change {ripple} faces/s");
+    assert!((last - (last / 10.0).round() * 10.0).abs() < 0.001, "1540 must land on 0, got {last}");
+    assert!(!rt.animating(), "settled counters must stop requesting frames");
 }
 
 /// Rolled digits ("9" -> "10" -> "11" -> "12") must land on the exact same device-pixel baseline

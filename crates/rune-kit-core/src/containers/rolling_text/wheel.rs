@@ -37,6 +37,9 @@ pub(crate) fn roll_target(position: i64, index: i64, trend: i32) -> i64 {
     target
 }
 
+/// Nominal speed of a continuously retargeted wheel, in faces per second.
+pub(crate) const CRUISE: f32 = 36.0;
+
 const FACE_STRS: [&str; 10] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"];
 
 /// The face a wheel shows at `position`.
@@ -180,28 +183,37 @@ pub(crate) fn blur_envelope(rows: f32, duration: f32, full: f32) -> [f32; 49] {
 /// Keyframes for a roll of `rows` faces over `duration`: the sharp strip's opacity and the
 /// smear's, or none when the roll never gets fast enough to smear. Built once per roll length
 /// and duration (in 10 ms steps) and kept for the life of the thread, at most 256 of them.
-pub(crate) fn blur_beats(rows: u64, duration: f32) -> (Option<&'static [Beat]>, Option<&'static [Beat]>) {
+pub(crate) fn blur_beats(rows: u64, duration: f32, cruising: bool) -> (Option<&'static [Beat]>, Option<&'static [Beat]>) {
     type Beats = (Option<&'static [Beat]>, Option<&'static [Beat]>);
-    type BeatsCache = HashMap<(u64, u32), Beats, BuildHasherDefault<rune_motion::Fx>>;
+    type BeatsCache = HashMap<(u64, u32, bool), Beats, BuildHasherDefault<rune_motion::Fx>>;
     thread_local! {
         // Pure font- and runtime-independent mathematical blur-beat table bounded at 256 entries.
         static CACHE: RefCell<BeatsCache> = RefCell::new(HashMap::default());
     }
-    let rows = rows.min(12);
+    let rows = if cruising { 1 } else { rows.min(12) };
     let ms = (duration * 100.0).round() as u32;
     if rows == 0 {
         return (None, None);
     }
     CACHE.with_borrow_mut(|cache| {
         let at_cap = cache.len() >= 256;
-        match cache.entry((rows, ms)) {
+        match cache.entry((rows, ms, cruising)) {
             std::collections::hash_map::Entry::Occupied(occ) => *occ.get(),
             std::collections::hash_map::Entry::Vacant(vac) => {
                 if at_cap {
                     return (None, None);
                 }
                 let d = ms as f32 / 100.0;
-                let env = blur_envelope(rows as f32, d, 24.0);
+                let env = if cruising {
+                    // The cubic enters at cruising speed and brakes as 1 − t².
+                    // A retarget must not flash the sharp layer back on.
+                    std::array::from_fn(|i| {
+                        let t = i as f32 / 48.0;
+                        ((CRUISE * (1.0 - t * t) - 4.0) / 20.0).clamp(0.0, 1.0)
+                    })
+                } else {
+                    blur_envelope(rows as f32, d, 24.0)
+                };
                 let beats = |f: &dyn Fn(f32) -> f32| -> &'static [Beat] {
                     Box::leak(Box::new(std::array::from_fn::<Beat, 49, _>(|i| {
                         Beat::new(f64::from(d) * i as f64 / 48.0).opacity(f(env[i])).easing(Easing::LINEAR)

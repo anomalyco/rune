@@ -1,0 +1,1 @@
+- `RollingText` keeps the visible digits on the wheel during fast counter updates. Long rolls carry their speed into the next change without building up extra revolutions.
