@@ -17,11 +17,15 @@ pub enum Mark {
     Strike,
     Code,
     Link(String),
-    /// An atomic inline object (an `@file` or `@agent` mention, an attachment) carrying the
-    /// app's id; its text is the label. The caret steps over it, deleting takes it whole, a
-    /// selection that touches it covers it, and typing never extends it. A field draws it as a
-    /// chip (`El::pill_style`, `El::pill_colors`, `El::pill_icon`). Insert one with
-    /// [`TextEdit::insert_pill`](super::TextEdit::insert_pill).
+    /// An atomic inline object (an `@file` or `@agent` mention, an attachment, or an inline
+    /// image) carrying the app's id; its text is the label. The caret steps over it, deleting
+    /// takes it whole, a selection that touches it covers it, and typing never extends it. A
+    /// field draws it as a chip (`El::pill_style`, `El::pill_colors`, `El::pill_icon`) or as a
+    /// replaced inline image (`El::pill_inline_image`). Insert one with
+    /// [`TextEdit::insert_pill`](super::TextEdit::insert_pill), or map HTML `<img>` elements to
+    /// and from pills with [`TextEdit::from_html_with_images`](super::TextEdit::from_html_with_images),
+    /// [`TextEdit::to_html_with_images`](super::TextEdit::to_html_with_images), and
+    /// [`HtmlOptions`](super::HtmlOptions).
     Pill(String),
     /// Inline text colour stored as lowercase `#rrggbb` (sRGB hex).
     ///

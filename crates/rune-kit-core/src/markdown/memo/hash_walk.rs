@@ -93,7 +93,7 @@ impl Renderer<'_> {
         true
     }
 
-    fn can_use_pre(&self, flags: u8, links: &[Rc<str>]) -> bool {
+    pub(in crate::markdown) fn can_use_pre(&self, flags: u8, links: &[Rc<str>]) -> bool {
         self.emoji.is_none()
             && (self.code_link.is_none() || flags & HAS_INLINE_CODE == 0)
             && (self.link_targets.is_none() || links.is_empty())

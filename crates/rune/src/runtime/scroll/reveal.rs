@@ -535,28 +535,23 @@ impl RuntimeCore {
                     self.tree.nodes[c].growth.as_ref()?;
                     let stack = self.motion.stacks.get(&self.tree.nodes[c].id)?;
                     let rid = self.tree.nodes[row].id;
-                    let mut count = 0usize;
-                    let before_r: f32 = stack.order.iter()
-                        .take_while(|&&id| id != rid)
-                        .filter_map(|id| self.motion.grows.get(id))
-                        .map(|g| { count += 1; g.h })
-                        .sum::<f32>() + stack.gap * count as f32;
-                    let r_top = (self.tree.nodes[c].target[1] - parent.target[1]) + stack.pad_top + before_r;
+                    let presented_top = stack.presented_row_top(&stack.order, &self.motion.grows, rid)?;
+                    let r_top = f64::from(self.tree.nodes[c].target[1] - parent.target[1]) + presented_top;
                     let r_h = self.motion.grows.get(&rid).map_or(self.tree.nodes[row].local.h, |g| g.h);
                     if i == row && is_whole_node {
-                        Some((r_top, r_h))
+                        Some((r_top, f64::from(r_h)))
                     } else {
-                        let in_row = target_top - self.tree.nodes[row].target[1];
-                        Some((r_top + in_row, target_h))
+                        let in_row = f64::from(target_top - self.tree.nodes[row].target[1]);
+                        Some((r_top + in_row, f64::from(target_h)))
                     }
                 })
-                .unwrap_or((laid_top, laid_h));
+                .unwrap_or((f64::from(laid_top), f64::from(laid_h)));
             let origin = self.virtual_layout_origin_between(i, s);
             let laid_end = self.scroll_children(s)
                 .map(|c| f64::from(self.tree.nodes[c].target[3] - parent.target[1]) + self.virtual_omitted_under(c, &parent.path))
                 .reduce(f64::max)
                 .unwrap_or(0.0);
-            Some((parent.path.to_string(), f64::from(top) + origin, f64::from(height), f64::from(parent.local.h), f64::from(laid_top) + origin, f64::from(laid_h), laid_end))
+            Some((parent.path.to_string(), top + origin, height, f64::from(parent.local.h), f64::from(laid_top) + origin, f64::from(laid_h), laid_end))
         }).or_else(|| {
             let (v, index) = self.resolve_virtual_row(scope, key)?;
             if v.horizontal { return None; }

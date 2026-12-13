@@ -66,6 +66,13 @@ impl A11yTurnState {
     }
 }
 
+/// Combines app-driven window motion with active OS live window-border resize so geometry-only
+/// accessibility updates defer smoothly while resizing without altering `Host::window_motion_moving`.
+#[inline]
+const fn a11y_window_moving(host_motion_moving: bool, os_live_resize: bool) -> bool {
+    host_motion_moving || os_live_resize
+}
+
 impl Host {
     /// Runs what assistive clients asked; an action or stale first activation builds or draws
     /// the frame that runs it.
@@ -93,7 +100,19 @@ impl Host {
         let a11y_owed = self.a11y_owed();
         #[cfg(not(target_os = "linux"))]
         let a11y_owed = false;
-        let window_moving = self.window_motion_moving();
+        #[cfg(target_os = "windows")]
+        let os_live_resize = self
+            .win
+            .as_ref()
+            .is_some_and(|w| crate::platform::win32::in_size_move(&w.window));
+        #[cfg(target_os = "macos")]
+        let os_live_resize = self
+            .win
+            .as_ref()
+            .is_some_and(|w| crate::platform::macos::in_live_resize(&w.window));
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        let os_live_resize = false;
+        let window_moving = a11y_window_moving(self.window_motion_moving(), os_live_resize);
         self.app.rt_mut().host.window_motion_moving = window_moving;
         let sync_deadline = self
             .win
@@ -142,7 +161,7 @@ impl Host {
 mod tests {
     use std::time::Duration;
 
-    use super::A11yTurnState;
+    use super::{A11yTurnState, a11y_window_moving};
 
     #[test]
     fn unchanged_frame_skips_a11y_turn_unless_wake_or_due_deadline() {
@@ -243,5 +262,13 @@ mod tests {
                 (FrameStage::A11y, StageBoundary::End, Some(43)),
             ],
         );
+    }
+
+    #[test]
+    fn os_live_resize_marks_a11y_window_moving_until_settled() {
+        assert!(!a11y_window_moving(false, false));
+        assert!(a11y_window_moving(true, false));
+        assert!(a11y_window_moving(false, true));
+        assert!(a11y_window_moving(true, true));
     }
 }

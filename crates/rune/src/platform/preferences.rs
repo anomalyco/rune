@@ -126,17 +126,29 @@ pub(crate) fn reduced_motion() -> bool {
     CACHED_REDUCED_MOTION.get_or_init_notifying(read_reduced_motion_fallback, redraw_fallback_windows)
 }
 
-/// Default double-click interval (milliseconds) when the Linux desktop reports none.
+/// Default double-click interval (milliseconds) when the desktop reports none.
 #[cfg(any(test, target_os = "linux"))]
 pub(crate) const DEFAULT_DOUBLE_CLICK_MS: u32 = 500;
-/// Default double-click interval (seconds) when the Linux desktop reports none.
-#[cfg(any(test, all(target_os = "linux", feature = "dbus")))]
-pub(crate) const DEFAULT_DOUBLE_CLICK_SECS: f64 = DEFAULT_DOUBLE_CLICK_MS as f64 / 1000.0;
+/// Default double-click interval (seconds) when the platform reports none or headless.
+pub(crate) const DEFAULT_DOUBLE_CLICK_SECS: f64 = 0.5;
+/// Sane OS bounds for a double-click interval in seconds (matching `50..=5000` ms).
+pub(crate) const MIN_DOUBLE_CLICK_SECS: f64 = 0.05;
+pub(crate) const MAX_DOUBLE_CLICK_SECS: f64 = 5.0;
 /// Bounds for a Linux desktop's reported double-click interval (milliseconds).
 #[cfg(any(test, target_os = "linux"))]
 pub(crate) const MIN_DOUBLE_CLICK_MS: u32 = 50;
 #[cfg(any(test, target_os = "linux"))]
 pub(crate) const MAX_DOUBLE_CLICK_MS: u32 = 5000;
+
+/// Sanitizes a double-click interval in seconds: finite values in `0.05..=5.0` s pass through,
+/// while NaN, infinite, non-positive, or out-of-range values fall back to `0.5` s.
+pub(crate) fn sanitize_double_click_interval(secs: f64) -> f64 {
+    if secs.is_finite() && (MIN_DOUBLE_CLICK_SECS..=MAX_DOUBLE_CLICK_SECS).contains(&secs) {
+        secs
+    } else {
+        DEFAULT_DOUBLE_CLICK_SECS
+    }
+}
 
 /// Clamps a positive millisecond double-click interval to `MIN_DOUBLE_CLICK_MS..=MAX_DOUBLE_CLICK_MS`,
 /// returning `None` for zero.
@@ -145,17 +157,42 @@ pub(crate) fn clamp_double_click_ms(ms: u32) -> Option<u32> {
     (ms > 0).then(|| ms.clamp(MIN_DOUBLE_CLICK_MS, MAX_DOUBLE_CLICK_MS))
 }
 
+/// The macOS configured double-click interval in seconds (`NSEvent.doubleClickInterval`),
+/// falling back to `0.5` s if non-finite or outside `0.05..=5.0` s.
+#[cfg(target_os = "macos")]
+pub(crate) fn double_click_interval() -> f64 {
+    sanitize_double_click_interval(crate::window::chrome::mac::double_click_interval())
+}
+
+/// The Windows configured double-click interval in seconds (`GetDoubleClickTime`), falling back
+/// to `0.5` s if zero or outside `0.05..=5.0` s.
+#[cfg(target_os = "windows")]
+pub(crate) fn double_click_interval() -> f64 {
+    // SAFETY: `GetDoubleClickTime` takes no arguments and reads the system setting.
+    let ms = unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime() };
+    sanitize_double_click_interval(f64::from(ms) / 1000.0)
+}
+
 /// The Linux desktop's configured double-click interval in seconds: from the XDG Settings portal
 /// (`org.gnome.desktop.peripherals.mouse` `double-click`), falling back off the UI thread to
 /// `kdeglobals` or GSettings, or `0.5` s when none answers.
 #[cfg(all(target_os = "linux", feature = "dbus"))]
 pub(crate) fn double_click_interval() -> f64 {
-    crate::platform::portal_appearance::double_click_interval().unwrap_or(DEFAULT_DOUBLE_CLICK_SECS)
+    crate::platform::portal_appearance::double_click_interval()
+        .map_or(DEFAULT_DOUBLE_CLICK_SECS, sanitize_double_click_interval)
 }
 
 #[cfg(all(target_os = "linux", not(feature = "dbus")))]
 pub(crate) fn double_click_interval() -> f64 {
-    CACHED_DOUBLE_CLICK.get_or_init_notifying(read_double_click_fallback, redraw_fallback_windows)
+    sanitize_double_click_interval(
+        CACHED_DOUBLE_CLICK.get_or_init_notifying(read_double_click_fallback, redraw_fallback_windows),
+    )
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) fn double_click_interval() -> f64 {
+    DEFAULT_DOUBLE_CLICK_SECS
 }
 
 #[cfg(target_os = "ios")]

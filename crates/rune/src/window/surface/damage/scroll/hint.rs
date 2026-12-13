@@ -1,0 +1,241 @@
+//! O(1) scroll-delta probing and O(N) hinted vote-rect collection for [`super::plan_scroll`].
+//!
+//! Avoids full-stream `vote_axis` sorting and `changed_inner_inline` HashMap thrashing on clean
+//! rigid scroll frames while preserving 100% exact validation inside `plan_scroll_for_delta`.
+
+#![forbid(unsafe_code)]
+
+use crate::render::Instance;
+
+use super::super::diff::{bounds, intersect_rect, join};
+use super::geom::{clamp_blit_dst, moved_by, safe_clip_rect};
+use super::super::MANY;
+use super::{MAX_SCROLL_INSTANCES, MIN_SCROLL_VOTES, ScrollPlan, is_scroll_voter};
+
+const RESYNC_INITIAL: usize = 512;
+const RESYNC_DIAG: usize = 64;
+/// Cumulative lookahead probe cap across `collect_hinted_vote_rect` so long stationary prefixes
+/// before scrolling content stay strictly O(N) instead of repeating 512-step searches per element.
+const MAX_HINT_RESYNC_PROBES: usize = 1024;
+
+#[inline]
+fn axis_delta_if_moved(o: &Instance, n: &Instance, max_dx: f32, max_dy: f32) -> Option<(i32, i32)> {
+    let (dx, dy) = (n.rect[0] - o.rect[0], n.rect[1] - o.rect[1]);
+    if (dx == 0.0) == (dy == 0.0)
+        || dx.fract() != 0.0
+        || dy.fract() != 0.0
+        || dx.abs() >= max_dx
+        || dy.abs() >= max_dy
+    {
+        return None;
+    }
+    let (idx, idy) = (dx as i32, dy as i32);
+    moved_by(n, o, idx, idy).then_some((idx, idy))
+}
+
+/// O(1) bounded-sample probe detecting a dominant axis-aligned integer scroll delta `(dx, dy)`
+/// across `old[prefix..old_end]` -> `new[prefix..new_end]` before running `changed_inner_inline`
+/// or `vote_axis`. Checks both same-index pairs and bounded-offset anchors (for virtualized lists).
+pub(in super::super) fn detect_fast_scroll_delta(
+    old: &[Instance],
+    new: &[Instance],
+    prefix: usize,
+    suffix: usize,
+    size: (u32, u32),
+) -> Option<(i32, i32)> {
+    if size.0 < 64
+        || size.1 < 64
+        || old.len().saturating_add(new.len()) > MAX_SCROLL_INSTANCES
+    {
+        return None;
+    }
+    let (old_mid, new_mid) = (&old[prefix..old.len() - suffix], &new[prefix..new.len() - suffix]);
+    let min_len = old_mid.len().min(new_mid.len());
+    if min_len < MIN_SCROLL_VOTES as usize {
+        return None;
+    }
+    let (max_dx, max_dy) = (
+        (size.0 as f32).min(i32::MAX as f32),
+        (size.1 as f32).min(i32::MAX as f32),
+    );
+    let mut tally = [(0i32, 0i32, 0u32); 4];
+    let step = (min_len / 32).max(1);
+    for k in 0..32usize {
+        let idx = k * step;
+        if idx >= min_len {
+            break;
+        }
+        let (o, n) = (&old_mid[idx], &new_mid[idx]);
+        if !is_scroll_voter(o) || !is_scroll_voter(n) {
+            continue;
+        }
+        let Some((dx, dy)) = axis_delta_if_moved(o, n, max_dx, max_dy) else {
+            continue;
+        };
+        for slot in &mut tally {
+            if slot.2 == 0 || (slot.0 == dx && slot.1 == dy) {
+                slot.0 = dx;
+                slot.1 = dy;
+                slot.2 += 1;
+                if slot.2 >= MIN_SCROLL_VOTES {
+                    return Some((dx, dy));
+                }
+                break;
+            }
+        }
+    }
+    for anchor_base in [new_mid.len() / 4, new_mid.len() / 2, (new_mid.len() * 3) / 4] {
+        let Some(nj) = (anchor_base..(anchor_base + 16).min(new_mid.len()))
+            .find(|&j| is_scroll_voter(&new_mid[j]))
+        else {
+            continue;
+        };
+        let n = &new_mid[nj];
+        let lo = nj.saturating_sub(128);
+        let hi = (nj + 129).min(old_mid.len());
+        for (oi, o) in old_mid.iter().enumerate().take(hi).skip(lo) {
+            if o.rect[2] != n.rect[2]
+                || o.rect[3] != n.rect[3]
+                || o.params != n.params
+                || o.uv != n.uv
+                || o.fill != n.fill
+                || !is_scroll_voter(o)
+            {
+                continue;
+            }
+            let Some((dx, dy)) = axis_delta_if_moved(o, n, max_dx, max_dy) else {
+                continue;
+            };
+            let shift = oi as isize - nj as isize;
+            let p_step = (new_mid.len() / 24).max(1);
+            let mut hits = 0u32;
+            for pk in 0..24usize {
+                let pj = pk * p_step;
+                let pi = pj as isize + shift;
+                if pj >= new_mid.len() || pi < 0 || pi as usize >= old_mid.len() {
+                    continue;
+                }
+                if is_scroll_voter(&new_mid[pj])
+                    && moved_by(&new_mid[pj], &old_mid[pi as usize], dx, dy)
+                {
+                    hits += 1;
+                    if hits >= MIN_SCROLL_VOTES {
+                        return Some((dx, dy));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Computes the exact `vote_rect` for a hinted integer scroll delta `(dx, dy)` in one linear
+/// two-pointer pass over `[prefix..end)`, avoiding `vote_axis`'s sort + hash map on clean scrolls.
+pub(super) fn collect_hinted_vote_rect(
+    old: &[Instance],
+    new: &[Instance],
+    prefix: usize,
+    suffix: usize,
+    dx: i32,
+    dy: i32,
+    size: (u32, u32),
+) -> Option<[u32; 4]> {
+    let (old_end, new_end) = (old.len() - suffix, new.len() - suffix);
+    let (mut oi, mut nj) = (prefix, prefix);
+    let mut acc: Option<[u32; 4]> = None;
+    let mut votes = 0u32;
+    let mut remaining_probes = MAX_HINT_RESYNC_PROBES;
+    let shifted_voter = |o: &Instance, n: &Instance| {
+        is_scroll_voter(o) && is_scroll_voter(n) && moved_by(n, o, dx, dy)
+    };
+    while oi < old_end && nj < new_end {
+        if shifted_voter(&old[oi], &new[nj]) {
+            if let Some(nb) = bounds(&new[nj], size)
+                && let Some(sc) = safe_clip_rect(&old[oi], &new[nj], dx, dy, size)
+                && let Some(clipped) = intersect_rect(nb, sc)
+                && let Some(r) = clamp_blit_dst(clipped, dx, dy, size)
+            {
+                acc = Some(acc.map_or(r, |a| join(a, r)));
+                votes += 1;
+            }
+            oi += 1;
+            nj += 1;
+            continue;
+        }
+        if remaining_probes == 0 {
+            if votes == 0 {
+                return None;
+            }
+            oi += 1;
+            nj += 1;
+            continue;
+        }
+        let win = if votes == 0 { RESYNC_INITIAL } else { 32 };
+        let mut next = None;
+        for d in 1..=win {
+            if remaining_probes == 0 {
+                break;
+            }
+            if d <= RESYNC_DIAG && oi + d < old_end && nj + d < new_end {
+                remaining_probes -= 1;
+                if shifted_voter(&old[oi + d], &new[nj + d]) {
+                    next = Some((oi + d, nj + d));
+                    break;
+                }
+                if remaining_probes == 0 {
+                    break;
+                }
+            }
+            if oi + d < old_end {
+                remaining_probes -= 1;
+                if shifted_voter(&old[oi + d], &new[nj]) {
+                    next = Some((oi + d, nj));
+                    break;
+                }
+                if remaining_probes == 0 {
+                    break;
+                }
+            }
+            if nj + d < new_end {
+                remaining_probes -= 1;
+                if shifted_voter(&old[oi], &new[nj + d]) {
+                    next = Some((oi, nj + d));
+                    break;
+                }
+            }
+        }
+        if let Some((no, nn)) = next {
+            (oi, nj) = (no, nn);
+        } else {
+            oi += 1;
+            nj += 1;
+        }
+    }
+    let rect = acc?;
+    (votes >= MIN_SCROLL_VOTES && rect[2] > rect[0] && rect[3] > rect[1]).then_some(rect)
+}
+
+/// Whether a pre-diff hinted [`ScrollPlan`] is guaranteed to win over `classify_changed_from_inline`
+/// (either `> MANY` shifted matches, or an active runtime scroll moving `> 20%` of the viewport
+/// with dirty strips covering less than half of the blitted area).
+#[inline]
+pub(in super::super) fn should_fast_accept_scroll(
+    sp: &ScrollPlan,
+    size: (u32, u32),
+    scrolling_hint: bool,
+) -> bool {
+    if sp.shifted_matches > MANY {
+        return true;
+    }
+    if !scrolling_hint || sp.shifted_matches < 64 {
+        return false;
+    }
+    let dst_area = u64::from(sp.blit.width).saturating_mul(u64::from(sp.blit.height));
+    let dirty_area: u64 = sp
+        .draw
+        .iter()
+        .map(|&[_, _, w, h]| u64::from(w).saturating_mul(u64::from(h)))
+        .sum();
+    let viewport_area = u64::from(size.0).saturating_mul(u64::from(size.1));
+    dst_area.saturating_mul(5) > viewport_area && dirty_area.saturating_mul(2) < dst_area
+}

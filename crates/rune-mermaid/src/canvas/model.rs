@@ -130,6 +130,9 @@ pub(crate) struct Piece {
     pub at: [f32; 2],
     pub size: [f32; 2],
     pub shape: Shape,
+    /// For a route split by its label: the far strokes and destination head, in draw
+    /// order. The final op is the chip; all other ops belong to the source.
+    pub far: Option<Range<usize>>,
     /// True when `shape` carries at least one opt-in `Op::FillDiagram` (scaled uniformly via
     /// `El::scale` instead of stretched through `view_box` so rounded layout pixels never skew
     /// the uniform scale test).

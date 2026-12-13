@@ -56,6 +56,7 @@ pub use display_map::{DisplayMap, DisplaySpan};
 pub use drag::DraggedSlice;
 #[doc(hidden)]
 pub use history::History;
+pub use html::{HtmlImage, HtmlOptions, HtmlPill, IMAGE_FALLBACK_LABEL};
 pub use ime::{Clause, Ime};
 #[doc(hidden)]
 pub use ime::{IME_WINDOW_BYTES, ImeText};
@@ -399,6 +400,8 @@ impl TextEdit {
 mod color_tests;
 #[cfg(test)]
 mod heading_rule_tests;
+#[cfg(test)]
+mod html_image_tests;
 #[cfg(test)]
 mod max_len_tests;
 #[cfg(test)]

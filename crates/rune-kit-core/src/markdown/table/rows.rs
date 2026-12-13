@@ -55,37 +55,69 @@ impl Rows<'_> {
                     if round { row.clip_corners([radius, radius, bottom, bottom]) } else { row }
                 }
             },
-            || renderer.table_row(&t.head, head_maps, t, geom, font, s.table_head_text, pad, "columnheader").key("th"),
+            || renderer.table_row(&t.head, head_maps, &t.align, geom, font, s.table_head_text, pad, "columnheader").key("th"),
         )
     }
 
     pub(super) fn body(self, renderer: &Renderer<'_>, geom: &Geometry, i: usize) -> El {
         let Self { t, pre, row_maps, .. } = self;
-        let s = renderer.s;
-        let cells = &t.rows[i];
-        let maps = row_maps.get(i).map_or(&[][..], Vec::as_slice);
-        let font = renderer.body_font();
+        renderer.body_row_el(
+            i,
+            t.rows.len(),
+            t.open,
+            &t.align,
+            &t.rows[i],
+            row_maps.get(i).map_or(&[][..], Vec::as_slice),
+            pre.and_then(|p| p.rows.get(i)),
+            geom,
+            false,
+        )
+    }
+}
+
+impl Renderer<'_> {
+    /// Builds body row `i` from borrowed cells/maps/pre-row digest.
+    ///
+    /// When `top_card_rule` is `true` (windowed card tables), the interior hairline sits on the
+    /// top edge of every row `i > 0` instead of the bottom edge of `!last`, so appending row `N`
+    /// never mutates row `N - 1`'s border, memo digest, measured height, or unmeasured estimate.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn body_row_el(
+        &self,
+        i: usize,
+        row_count: usize,
+        open: bool,
+        align: &[Align],
+        cells: &[Inline],
+        maps: &[SpanMap],
+        pre: Option<&memo::PreRow>,
+        geom: &Geometry,
+        top_card_rule: bool,
+    ) -> El {
+        let s = self.s;
+        let font = self.body_font();
         let key = format!("r{i}");
-        let live = renderer.has_streaming_motion();
-        let last = i + 1 == t.rows.len();
+        let live = self.has_streaming_motion();
+        let last = i + 1 == row_count;
         let card = s.table_body.is_some();
+        let card_rule = if top_card_rule { i > 0 } else { !last };
         let rounded = last && geom.ring.is_some() && s.table_row_hover.is_some();
         let radius = (6.0 - geom.inset).max(0.0);
         let extra = if card {
-            hash_of((2u8, !last, live))
+            hash_of((2u8, card_rule, top_card_rule, live))
         } else if rounded {
             hash_of((4u8, true, radius.to_bits(), live))
         } else {
             hash_of((4u8, false, live))
         };
-        renderer.memoized_table_row(
-            !renderer.streaming || !t.open || !last,
+        self.memoized_table_row(
+            !self.streaming || !open || !last,
             || {
-                renderer.settled_table_row_digest(
+                self.settled_table_row_digest(
                     cells,
-                    pre.and_then(|p| p.rows.get(i)),
+                    pre,
                     maps,
-                    &t.align,
+                    align,
                     geom.dir,
                     &geom.cols.natural,
                     &geom.cols.min,
@@ -99,9 +131,10 @@ impl Rows<'_> {
                 )
             },
             |row| {
-                if card && !last {
+                if card && card_rule {
                     // The card's rule takes one snapped device pixel out of the row.
-                    row.border_sides([0.0, 0.0, 0.5, 0.0], s.table_rule).border_layout()
+                    let sides = if top_card_rule { [0.5, 0.0, 0.0, 0.0] } else { [0.0, 0.0, 0.5, 0.0] };
+                    row.border_sides(sides, s.table_rule).border_layout()
                 } else if !card && rounded {
                     row.clip_corners([0.0, 0.0, radius, radius])
                 } else {
@@ -109,7 +142,7 @@ impl Rows<'_> {
                 }
             },
             || {
-                let row = renderer.table_row(cells, maps, t, geom, font, s.text, s.table_pad, "cell").key(key.as_str());
+                let row = self.table_row(cells, maps, align, geom, font, s.text, s.table_pad, "cell").key(key.as_str());
                 let Some(color) = s.table_row_hover else { return row };
                 let row = row.hover(color);
                 match s.hover_motion {

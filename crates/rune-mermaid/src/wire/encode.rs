@@ -436,6 +436,7 @@ impl<'a> Writer<'a> {
             size,
             shape,
             analytic,
+            far,
         } in &scene.pieces
         {
             self.push_str(key, MAX_STR_BYTES)?;
@@ -444,6 +445,16 @@ impl<'a> Writer<'a> {
             self.push_pt(*size)?;
             self.push_bool(*analytic)?;
             self.push_shape(shape, &mut total_ops, &mut total_pts, &mut total_cmds)?;
+            if self.out.starts_with(&WIRE_MAGIC_V2) && *kind == Some(Kind::Edge) {
+                self.push_bool(far.is_some())?;
+                if let Some(range) = far {
+                    if range.start > range.end || range.end >= shape.ops.len() {
+                        return Err(WireError::InvalidLabelIndex);
+                    }
+                    self.push_usize_u32(range.start)?;
+                    self.push_usize_u32(range.end)?;
+                }
+            }
         }
 
         self.push_usize_u32(scene.labels.len())?;
@@ -668,7 +679,8 @@ pub(crate) fn encode_scene_result(
 ) -> Result<(), WireError> {
     let mut w = Writer::new(out, MAX_WIRE_BYTES);
     w.check_extra(5)?;
-    w.out.extend_from_slice(&WIRE_MAGIC);
+    let cuts = result.as_ref().is_ok_and(|s| s.pieces.iter().any(|p| p.far.is_some()));
+    w.out.extend_from_slice(if cuts { &WIRE_MAGIC_V2 } else { &WIRE_MAGIC });
     w.out.push(KIND_SCENE_RES);
     match steady {
         None => w.push_u8(0)?,

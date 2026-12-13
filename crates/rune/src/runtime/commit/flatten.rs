@@ -63,16 +63,38 @@ fn flatten_node<E: FlattenEl>(
     } = at;
     let scale = t.scale;
     let el_ref = el.as_el();
-    if parent_sx.is_none()
+    let sx_eligible = el_ref.cold.list_disc.is_none()
+        && el_ref.vis.pixels.is_none()
+        && el_ref.cold.live.is_empty();
+    let can_memo_sx = parent_sx.is_none() || sx_eligible;
+    let sx_expect = sx_eligible.then(|| match parent_sx {
+        None => memo_reuse::ScrollXRootExpect::from_style(&el_ref.style),
+        Some(sx) => {
+            let mut st = el_ref.style.clone();
+            apply_scroll_x_child(&mut st, sx);
+            memo_reuse::ScrollXRootExpect::from_style(&st)
+        }
+    });
+    if can_memo_sx
         && let Some((slot, dirty)) = memo_reuse::try_reuse_memo(
-            el_ref, parent, t.path_buf, index, motion, in_row, scale, t.taffy, t.nodes, t.memo_ctx,
+            el_ref,
+            parent,
+            t.path_buf,
+            index,
+            motion,
+            in_row,
+            scale,
+            sx_expect,
+            t.taffy,
+            t.nodes,
+            t.memo_ctx,
         )
     {
         return (slot, dirty);
     }
     if let crate::el::VirtualFlat::Reuse(list_id) = el_ref.cold.virtual_flat {
-        if parent_sx.is_none()
-            && let Some(slot) = memo_reuse::try_reuse_virtual_list(
+        if can_memo_sx
+            && let Some((slot, dirty)) = memo_reuse::try_reuse_virtual_list(
                 el_ref,
                 list_id.get(),
                 parent,
@@ -81,19 +103,20 @@ fn flatten_node<E: FlattenEl>(
                 motion,
                 in_row,
                 scale,
+                sx_expect,
                 t.taffy,
                 t.nodes,
                 t.memo_ctx,
             )
         {
-            return (slot, false);
+            return (slot, dirty);
         }
         t.memo_ctx.missed_virtual_memo = true;
     }
     if el_ref.flags.has(ElFlags::HAS_VIRTUAL) && el_ref.cold.has_memo() {
         t.memo_ctx.missed_virtual_memo = true;
     }
-    let (record_built, record_list) = if parent_sx.is_none() {
+    let (record_built, record_list) = if can_memo_sx {
         let built_pair = el_ref
             .memo_built()
             .filter(|b| b.reusable && memo_reuse::same_root_el(el_ref, b, false))

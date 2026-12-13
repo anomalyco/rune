@@ -18,6 +18,7 @@ Desktop migration demo showing how an Electron app's main-process and renderer p
 | `close` + `preventDefault()`, `before-quit`, `will-quit`, `setDocumentEdited` | `App::on_close_request`, `App::on_quit_request`, `App::on_quit`, `Tx::set_document_edited` | [`src/desktop.rs:114`](src/desktop.rs#L114), [`src/desktop.rs:125`](src/desktop.rs#L125), [`src/desktop.rs:135`](src/desktop.rs#L135), [`src/state.rs:219`](src/state.rs#L219) |
 | `app.dock.setBadge` / `app.setBadgeCount` | `Taskbar::new().badge(...)`, `WindowHandle::set_taskbar` | [`src/state.rs:225`](src/state.rs#L225), [`src/main.rs:117`](src/main.rs#L117) |
 | `clipboard.writeText` | `Tx::copy` | [`src/desktop.rs:230`](src/desktop.rs#L230), [`src/view.rs:193`](src/view.rs#L193) |
+| `autoUpdater` (`checkForUpdates`, `downloadUpdate`, `quitAndInstall`) | `rune-update` (`UpdateEngine`, `UpdaterService`, `packaging::build_and_sign_manifest`), `rune::handoff::Handoff`, `App::on_quit_request_with_reason`, `Tx::cancel_quit` | [`src/main.rs`](src/main.rs), [`src/update_demo.rs`](src/update_demo.rs), [`src/desktop.rs`](src/desktop.rs), [`src/view.rs`](src/view.rs) |
 
 ## Run interactively
 
@@ -30,6 +31,7 @@ cargo run -p electron-port
 - Right-click any document row for a native context menu (`Open in Secondary/Main window`, `Duplicate`, `Mark Unsaved/Saved`, `Copy Deep Link`, `Delete`).
 - Click **Notify** to post a notification from a background task.
 - Closing either window with unsaved changes opens the confirmation dialog; closing both clean windows keeps the process running in the system tray until **Quit**.
+- Click **Check for Updates** in the bottom `rune-update` status bar (or **Updates** menu) to verify a real Ed25519-signed `schema: 1` manifest served from an in-process loopback feed, click **Download** to stream and SHA-256-verify the payload through `UpdaterService`, then click **Restart to Update** with an unsaved document to exercise the `App::on_quit_request_with_reason(QuitReason::Update)` dirty-document consent prompt (**Save & Quit**, **Discard & Quit**, or **Cancel** via `Tx::cancel_quit`).
 
 ## Run headlessly
 
@@ -48,6 +50,8 @@ cargo run -p electron-port -- --window secondary --snap target/electron-port-sec
 cargo run -p electron-port -- --scene unsaved-close --snap target/electron-port-unsaved-close.png
 cargo run -p electron-port -- --scene unsaved-quit --snap target/electron-port-unsaved-quit.png
 cargo run -p electron-port -- --scene deep-link --snap target/electron-port-deep-link.png
+cargo run -p electron-port -- --scene update-ready --snap target/electron-port-update-ready.png
+cargo run -p electron-port -- --scene update-restart --snap target/electron-port-update-restart.png
 
 # Drive editing, an incoming electronport://open/architecture deep link, and a close request
 cargo run -p electron-port -- --script examples/electron-port/scripts/demo.json --frames 30 --tree target/electron-port-tree.json

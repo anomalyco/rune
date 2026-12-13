@@ -189,6 +189,28 @@ impl timer_wake::FrameState {
                 inline_placed = true;
             }
             let node = &mut nodes[i];
+            let needs_mut = match node.cold.get().and_then(|c| c.rare.get()) {
+                Some(rare) if !rare.live.is_empty() => {
+                    let mut any_dirty = false;
+                    for bound in &rare.live {
+                        let (op, active_now) = bound.peek_read(&self.live_clock, clock);
+                        if op.is_some() {
+                            any_dirty = true;
+                            break;
+                        }
+                        if active_now {
+                            active = true;
+                            mutated = true;
+                            bound.attach(&self.live_clock, clock);
+                        }
+                    }
+                    any_dirty
+                }
+                _ => false,
+            };
+            if !needs_mut {
+                continue;
+            }
             let Some(ex) = node.cold.extra_mut() else { continue };
             let Some(cold) = ex.cold.get_mut_if_some() else { continue };
             let Some(rare) = cold.rare.get_mut_if_some() else { continue };
@@ -454,3 +476,7 @@ fn fixed_taffy_box(taffy: &LayoutEngine, nodes: &[Node], i: usize) -> bool {
             })
     })
 }
+
+#[cfg(test)]
+#[path = "latch_tests.rs"]
+mod tests;

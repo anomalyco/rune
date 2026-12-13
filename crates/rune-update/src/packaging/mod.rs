@@ -1,0 +1,13 @@
+//! Pure-Rust release packaging helpers: macOS `Info.plist` XML generation and deterministic
+//! Ed25519-signed `schema: 1` `latest.json` manifest assembly.
+
+#![forbid(unsafe_code)]
+
+pub mod manifest;
+pub mod plist;
+
+pub use manifest::{
+    DeltaArtifactInput, Ed25519Keypair, ManifestBuildInput, TargetArtifactInput,
+    build_and_sign_manifest, generate_keypair, sha256_checksum,
+};
+pub use plist::{DocumentType, InfoPlist, UrlScheme, escape_xml, render_info_plist};

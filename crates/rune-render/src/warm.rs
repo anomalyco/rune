@@ -159,6 +159,8 @@ impl Renderer {
             fade_stops: [0.0; 2],
             #[cfg(feature = "media")]
             surfaces_building,
+            #[cfg(feature = "media")]
+            surface_content_gen: 0,
             pipeline,
             format,
             shader,
@@ -275,6 +277,8 @@ impl Renderer {
             fade_stops: _,
             #[cfg(feature = "media")]
             surfaces_building,
+            #[cfg(feature = "media")]
+            surface_content_gen: _,
             pipeline,
             format,
             shader,

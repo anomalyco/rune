@@ -18,6 +18,7 @@ pub(in crate::runtime) struct Measurement<'a> {
     pub(in crate::runtime) content_sizing: crate::ContentSizing,
     pub(in crate::runtime) content_limits: crate::overlay::sizing::SizeLimits,
     pub(in crate::runtime) system_reduced_motion: bool,
+    pub(in crate::runtime) double_click_interval: f64,
     pub(in crate::runtime) pointer_locked: bool,
     pub(in crate::runtime) pointer_mode: crate::PointerMode,
     pub(in crate::runtime) titlebar_inset: f32,

@@ -264,8 +264,14 @@ impl Renderer {
     #[cfg(target_os = "windows")]
     pub fn set_punched_surfaces(&mut self, keys: Vec<usize>) {
         #[cfg(feature = "media")]
-        if let Some(s) = &mut self.surfaces {
-            s.set_punched(keys);
+        {
+            self.surface_content_gen = self.surface_content_gen.wrapping_add(1);
+            if let Some(blur) = &mut self.backdrop_blur {
+                blur.prepared_prefix_sig = None;
+            }
+            if let Some(s) = &mut self.surfaces {
+                s.set_punched(keys);
+            }
         }
         #[cfg(not(feature = "media"))]
         let _ = keys;
@@ -300,6 +306,10 @@ impl Renderer {
         };
         if built.is_some() {
             self.surfaces_building = None;
+            self.surface_content_gen = self.surface_content_gen.wrapping_add(1);
+            if let Some(blur) = &mut self.backdrop_blur {
+                blur.prepared_prefix_sig = None;
+            }
         }
         if self.surfaces.is_none() && self.surfaces_building.is_some() {
             return;
@@ -337,6 +347,12 @@ impl Renderer {
                 s.add_plus_lighter(device, layer_fmt);
             }
             s.prepare(device, queue, draws, viewport);
+            if !s.changed_before_instances().is_empty() {
+                self.surface_content_gen = self.surface_content_gen.wrapping_add(1);
+                if let Some(blur) = &mut self.backdrop_blur {
+                    blur.prepared_prefix_sig = None;
+                }
+            }
             self.invalidate_layers_for_changed_surfaces();
         } else if let Some(importer) = &mut self.surface_importer {
             importer.prune_stale();

@@ -262,6 +262,44 @@ pub(in crate::markdown) fn tail_para_closed(src: &str, map: Option<&SpanMap>, qu
     })
 }
 
+/// Evaluates [`tail_para_closed`] once for the document's single trailing `open_tail` paragraph
+/// while `src` is borrowed, so `'static` virtual closures never need to retain or copy `src`.
+pub(in crate::markdown) fn doc_tail_para_closed(src: &str, blocks: &[Block], maps: &[BlockMap]) -> bool {
+    let mut cur_blocks = blocks;
+    let mut cur_maps = maps;
+    let mut quoted = false;
+    loop {
+        let Some(last) = cur_blocks.last() else { return false };
+        let last_map = cur_maps.get(cur_blocks.len() - 1);
+        match last {
+            Block::Para(_) => {
+                let map = match last_map {
+                    Some(BlockMap::Inline(m)) => Some(m),
+                    _ => None,
+                };
+                return tail_para_closed(src, map, quoted);
+            }
+            Block::Quote(inner) => {
+                quoted = true;
+                cur_blocks = inner;
+                cur_maps = match last_map {
+                    Some(BlockMap::Quote(m)) => m.as_slice(),
+                    _ => &[],
+                };
+            }
+            Block::List { items, .. } => {
+                let Some(last_item) = items.last() else { return false };
+                cur_blocks = last_item;
+                cur_maps = match last_map {
+                    Some(BlockMap::List(m)) => m.last().map_or(&[][..], Vec::as_slice),
+                    _ => &[],
+                };
+            }
+            _ => return false,
+        }
+    }
+}
+
 /// What a justified paragraph keeps whole: each inline code span with its padding, and each
 /// link's label.
 pub(in crate::markdown) fn atoms(inl: &Inline) -> Vec<std::ops::Range<usize>> {
@@ -602,7 +640,7 @@ impl Renderer<'_> {
         let live_tail = open_tail
             && self.streaming
             && self.reveal_lines.is_none()
-            && (self.input_transform.is_some() || !tail_para_closed(self.src, map, flow.quoted));
+            && (self.input_transform.is_some() || !self.tail_para_closed);
         if live_tail {
             if let Some(doc_id) = self.doc_id {
                 let para_key = greedy_para_key(

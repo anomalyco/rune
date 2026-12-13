@@ -11,6 +11,9 @@ pub(crate) mod ring;
 
 use std::collections::VecDeque;
 use std::mem::size_of;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_TAPE_ID: AtomicU64 = AtomicU64::new(1);
 
 use crate::runtime::HashMap;
 
@@ -93,6 +96,14 @@ pub(crate) struct Tape {
     /// `(names.len(), evicted_nonempty_frames)` from the last no-op active `trim_unused()` scan.
     #[cfg(any(test, not(target_arch = "wasm32")))]
     last_trim_scan: (usize, u64),
+    /// Unique monotonic ID per `Tape` instance so swapping attached `Rewind` tapes invalidates caches.
+    tape_id: u64,
+    /// Monotonic epoch bumped whenever dead-ID compaction remaps interned slot indices.
+    compaction_epoch: u64,
+    /// Last observed `names.len()` so compaction run in `budget.rs` is detected in O(1).
+    tracked_names_len: usize,
+    /// Bumped whenever `record_resolved_slot_deltas` mutates `last` without advancing `serial`.
+    delta_epoch: u64,
     lease: procwatch::Lease,
 }
 
@@ -128,8 +139,41 @@ impl Tape {
             evicted_nonempty_frames: 0,
             #[cfg(any(test, not(target_arch = "wasm32")))]
             last_trim_scan: (0, 0),
+            tape_id: NEXT_TAPE_ID.fetch_add(1, Ordering::Relaxed),
+            compaction_epoch: 0,
+            tracked_names_len: 0,
+            delta_epoch: 0,
             lease: procwatch::Lease::empty(&REWIND_GAUGE),
         }
+    }
+
+    #[inline]
+    pub(crate) fn tape_id(&self) -> u64 {
+        self.tape_id
+    }
+
+    #[inline]
+    pub(crate) fn serial(&self) -> u32 {
+        self.serial
+    }
+
+    #[inline]
+    pub(crate) fn delta_epoch(&self) -> u64 {
+        self.delta_epoch
+    }
+
+    /// Detects any dead-ID compaction that shrunk `names` since the last observation and bumps
+    /// `compaction_epoch`, invalidating cached slot indices.
+    #[inline]
+    pub(crate) fn sync_compaction_epoch(&mut self) -> u64 {
+        let len = self.names.len();
+        if len < self.tracked_names_len {
+            self.compaction_epoch = self.compaction_epoch.wrapping_add(1);
+            self.tracked_names_len = len;
+        } else if len > self.tracked_names_len {
+            self.tracked_names_len = len;
+        }
+        self.compaction_epoch
     }
 
     #[inline]
@@ -144,6 +188,7 @@ impl Tape {
 
     /// Starts a frame presented at `t` seconds.
     pub(crate) fn begin(&mut self, t: f64, viewport: (f32, f32)) {
+        self.sync_compaction_epoch();
         if self.serial == u32::MAX {
             self.seen.fill(0);
             for &id in &self.present {
@@ -172,7 +217,7 @@ impl Tape {
         static_name: Option<&'static str>,
         dynamic_name: impl FnOnce() -> String,
     ) {
-        self.sample_tagged_with(
+        let _ = self.sample_tagged_with(
             StableKey::from_raw_node(node),
             q,
             secure,
@@ -193,9 +238,34 @@ impl Tape {
         static_name: Option<&'static str>,
         dynamic_name: impl FnOnce() -> &'a str,
     ) {
-        self.sample_tagged_with(key, q, secure, static_name, || {
+        let _ = self.sample_tagged_with(key, q, secure, static_name, || {
             TapeName::from_str(dynamic_name())
         });
+    }
+
+    /// Samples `key` in O(1) via `cached_slot` when `element_keys[cached_slot] == key`,
+    /// falling back to `ids` lookup/interning otherwise, and returns the resolved slot ID.
+    #[inline]
+    pub(crate) fn sample_cached_slot<'a>(
+        &mut self,
+        cached_slot: u32,
+        key: StableKey,
+        q: Q,
+        secure: bool,
+        static_name: Option<&'static str>,
+        dynamic_name: impl FnOnce() -> &'a str,
+    ) -> u32 {
+        let idx = cached_slot as usize;
+        if idx < self.element_keys.len() && self.element_keys[idx] == key {
+            if secure {
+                self.scrub_name(cached_slot);
+            }
+            self.record_sample(cached_slot, q);
+            return cached_slot;
+        }
+        self.sample_tagged_with(key, q, secure, static_name, || {
+            TapeName::from_str(dynamic_name())
+        })
     }
 
     #[inline]
@@ -206,7 +276,7 @@ impl Tape {
         secure: bool,
         static_name: Option<&'static str>,
         make_dyn: impl FnOnce() -> TapeName,
-    ) {
+    ) -> u32 {
         let (id, existed) = match self.ids.entry(key) {
             std::collections::hash_map::Entry::Occupied(entry) => (*entry.get(), true),
             std::collections::hash_map::Entry::Vacant(entry) => {
@@ -231,6 +301,7 @@ impl Tape {
                 self.name_heap_bytes = self.name_heap_bytes.saturating_add(name.heap_bytes());
                 self.element_keys.push(key);
                 self.names.push(name);
+                self.tracked_names_len = self.names.len();
                 self.static_names.push(is_static);
                 entry.insert(id);
                 self.last.push([i32::MIN; FIELDS]);
@@ -243,6 +314,7 @@ impl Tape {
             self.scrub_name(id);
         }
         self.record_sample(id, q);
+        id
     }
 
     /// Clears and zeroizes an already-interned element's name when it transitions to secure,
@@ -318,6 +390,7 @@ impl Tape {
         self.next_present.clear();
         self.push_frame(t, byte_len);
         self.maybe_compact_after_frame();
+        self.sync_compaction_epoch();
         self.rec.step(RecEvent::EndFullFrame {
             writer_id,
             viewport_bits: viewport_bits(self.viewport),
@@ -358,11 +431,19 @@ impl Tape {
         if !self.can_record_unchanged(writer_id, viewport) {
             return false;
         }
+        self.sync_compaction_epoch();
         self.viewport = viewport;
         self.push_frame(t, 0);
         self.maybe_compact_after_frame();
+        self.sync_compaction_epoch();
         self.sync_gauge();
         true
+    }
+
+    /// Looks up the interned slot ID for `key` regardless of whether it was seen last frame.
+    #[inline]
+    pub(crate) fn lookup_slot(&self, key: StableKey) -> Option<u32> {
+        self.ids.get(&key).copied()
     }
 
     /// Looks up the interned slot ID for `key` when it was present on the previous frame.
@@ -370,6 +451,21 @@ impl Tape {
     pub(crate) fn lookup_present_slot(&self, key: StableKey) -> Option<u32> {
         let &id = self.ids.get(&key)?;
         (self.seen[id as usize] == self.serial).then_some(id)
+    }
+
+    /// Returns true in O(1) when `slot` currently maps to `key` and was present on the last frame.
+    #[inline]
+    pub(crate) fn is_present_slot_for_key(&self, slot: u32, key: StableKey) -> bool {
+        let i = slot as usize;
+        i < self.element_keys.len()
+            && self.element_keys[i] == key
+            && self.seen[i] == self.serial
+    }
+
+    /// Last quantized state recorded for valid interned `slot`.
+    #[inline]
+    pub(crate) fn last_q(&self, slot: u32) -> Q {
+        self.last[slot as usize]
     }
 
     /// Records an incremental O(slots) frame for pre-resolved interned slot IDs `(slot_id as u64,
@@ -391,6 +487,7 @@ impl Tape {
             (0..deltas.len()).all(|a| (a + 1..deltas.len()).all(|b| deltas[a].0 != deltas[b].0)),
             "record_resolved_slot_deltas expects deduplicated slot IDs"
         );
+        self.sync_compaction_epoch();
         for &(slot_u64, _, _) in deltas {
             let Ok(id) = u32::try_from(slot_u64) else {
                 return false;
@@ -399,6 +496,7 @@ impl Tape {
                 return false;
             }
         }
+        self.delta_epoch = self.delta_epoch.wrapping_add(1);
         self.viewport = viewport;
         let start = self.ring.len();
         for &(slot_u64, q, secure) in deltas {
@@ -419,6 +517,43 @@ impl Tape {
         };
         self.push_frame(t, byte_len);
         self.maybe_compact_after_frame();
+        self.sync_compaction_epoch();
+        self.sync_gauge();
+        true
+    }
+
+    /// Records pre-validated, deduplicated, non-secure `(slot_id, q)` deltas for targets that were
+    /// already present on the previous frame without bumping `delta_epoch`.
+    pub(crate) fn record_slot_q_deltas(
+        &mut self,
+        writer_id: u64,
+        t: f64,
+        viewport: (f32, f32),
+        deltas: &[(u32, Q)],
+    ) -> bool {
+        if self.rec.is_paused() {
+            return true;
+        }
+        if !self.can_record_unchanged(writer_id, viewport) {
+            return false;
+        }
+        self.viewport = viewport;
+        let start = self.ring.len();
+        for &(id, q) in deltas {
+            let i = id as usize;
+            if self.ring.push_q_delta(id, self.last[i], q, false) {
+                self.last[i] = q;
+            }
+        }
+        let Ok(byte_len) = u32::try_from(self.ring.len() - start) else {
+            self.ring.truncate_tail(start);
+            self.rec.step(RecEvent::MarkNeedsSync);
+            self.sync_gauge();
+            return false;
+        };
+        self.push_frame(t, byte_len);
+        self.maybe_compact_after_frame();
+        self.sync_compaction_epoch();
         self.sync_gauge();
         true
     }
@@ -528,6 +663,11 @@ impl Tape {
     #[inline]
     pub(crate) fn next_present_capacity(&self) -> usize {
         self.next_present.capacity()
+    }
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn compaction_epoch(&self) -> u64 {
+        self.compaction_epoch
     }
 
     /// Decodes a frozen [`Clip`](super::Clip) frame's expanded absolute words into

@@ -1,0 +1,1 @@
+- Preserve `NodeId`s, Taffy `CompactCache`/`box_rect`/`inset` snapshots, and `Arc<ParkedFlatCore>` payloads across parked subtrees, expanding parked reuse to same-path `scroll_chrome`, `scroll_x` children, `Pixels` with matching `pixel_aspect`, and settled `virtual_rows` windows.

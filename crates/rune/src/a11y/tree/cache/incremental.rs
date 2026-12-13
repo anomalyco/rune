@@ -45,8 +45,12 @@ pub(in crate::a11y::tree) fn walk_cached(
         view.web_focus(),
         modal_mask.is_some(),
     );
-    let (has_sticky, has_virtuals, nodes_gen) =
-        (view.has_sticky(), view.has_virtuals(), view.nodes_gen());
+    let (has_sticky, has_virtuals, has_exiting, nodes_gen) = (
+        view.has_sticky(),
+        view.has_virtuals(),
+        view.has_exiting(),
+        view.nodes_gen(),
+    );
 
     let can_use_prev = !full
         && !cache.prev.nodes.is_empty()
@@ -55,6 +59,17 @@ pub(in crate::a11y::tree) fn walk_cached(
     let commits = view.commits();
     let live_text_gen = view.live_text_gen();
     let tree_changed = commits != cache.prev_commits || nodes_gen != cache.prev_nodes_gen;
+    let same_topology = can_use_prev
+        && !tree_changed
+        && !has_exiting
+        && !cache.prev_has_exiting
+        && !cache.prev_has_non_contiguous
+        && cache.prev.nodes.len() == n_nodes
+        && cache
+            .prev
+            .nodes
+            .first()
+            .is_none_or(|r| (r.flags & F_HAD_TAIL_CHILD) == 0);
     let relations_dirty = tree_changed
         || live_text_gen != cache.prev_live_text_gen
         || modal_active != cache.prev_modal_active
@@ -65,32 +80,35 @@ pub(in crate::a11y::tree) fn walk_cached(
 
     // Step 1: Match `old[i]`, compute contiguous subtree `end[i]`, scalar `geom_hash[i]`, and node flags.
     cache.reset_scan_scratch(n_nodes);
-    let (mut cursor, mut has_any_exiting, mut has_non_contiguous) = (0usize, false, false);
+    let (mut cursor, mut has_any_exiting, mut has_non_contiguous, mut all_own_clean) =
+        (0usize, false, false, can_use_prev);
     #[cfg(test)]
     let mut geom_hashed = 0usize;
     for (i, n) in nodes.iter().enumerate() {
         let parent = n.parent();
-        while let Some(&r) = cache.open.last()
-            && parent.is_none_or(|p| r > p)
-        {
-            cache.end[r] = i as u32;
-            cache.open.pop();
-        }
-        let contiguous =
-            parent.map_or_else(|| cache.open.is_empty(), |p| cache.open.last() == Some(&p));
-        if !contiguous || has_non_contiguous {
-            has_non_contiguous = true;
-            cache.tail_anc[i] = true;
-            let mut cur = parent;
-            while let Some(a) = cur {
-                if cache.tail_anc[a] {
-                    break;
-                }
-                cache.tail_anc[a] = true;
-                cur = nodes[a].parent();
+        if !same_topology {
+            while let Some(&r) = cache.open.last()
+                && parent.is_none_or(|p| r > p)
+            {
+                cache.end[r] = i as u32;
+                cache.open.pop();
             }
+            let contiguous =
+                parent.map_or_else(|| cache.open.is_empty(), |p| cache.open.last() == Some(&p));
+            if !contiguous || has_non_contiguous {
+                has_non_contiguous = true;
+                cache.tail_anc[i] = true;
+                let mut cur = parent;
+                while let Some(a) = cur {
+                    if cache.tail_anc[a] {
+                        break;
+                    }
+                    cache.tail_anc[a] = true;
+                    cur = nodes[a].parent();
+                }
+            }
+            cache.open.push(i);
         }
-        cache.open.push(i);
         let is_input = n.input.is_some();
         let has_help_cut_target = n.has_help_cut_target();
         if is_input {
@@ -106,7 +124,7 @@ pub(in crate::a11y::tree) fn walk_cached(
         if n.has_live_geometry() {
             cache.live_geom_watch.push((i, NONE, NONE, 0));
         }
-        let is_exiting = view.is_exiting(n.id);
+        let is_exiting = has_exiting && view.is_exiting(n.id);
         has_any_exiting |= is_exiting;
 
         let mut flags = 0u16;
@@ -132,12 +150,13 @@ pub(in crate::a11y::tree) fn walk_cached(
         if subtree_gone {
             flags |= F_SUBTREE_GONE;
         }
+        let in_scene = !subtree_gone && view.scene_contains(n.id);
         let anc_s1 = parent.map_or(0u8, |p| cache.step1_flags[p]);
         let gone = (anc_s1 & S1_GONE) != 0
             || n.is_moved_stub()
             || subtree_gone
             || is_exiting
-            || !view.scene_contains(n.id)
+            || !in_scene
             || crate::runtime::is_elided_inline_child(nodes, i);
         let modal_gone = (anc_s1 & S1_MODAL_GONE) != 0
             || (!gone && modal_mask.is_some_and(|m| !m.visible(i)));
@@ -209,6 +228,7 @@ pub(in crate::a11y::tree) fn walk_cached(
                 modal_mask,
                 has_sticky,
                 is_exiting,
+                in_scene,
                 entering_shift,
                 is_tf,
                 in_sticky,
@@ -220,32 +240,46 @@ pub(in crate::a11y::tree) fn walk_cached(
         if !can_use_prev {
             continue;
         }
-        let o = if cache.prev.nodes.get(cursor).is_some_and(|r| r.id == n.id) {
-            Some(cursor)
+        let o = if same_topology {
+            let r = &cache.prev.nodes[i];
+            debug_assert_eq!(r.id, n.id);
+            debug_assert_eq!(r.flags & F_HAD_TAIL_CHILD, 0);
+            cache.end[i] = r.end;
+            i
         } else {
-            if cache.by_id.is_empty() {
-                cache.by_id.extend(
-                    cache
-                        .prev
-                        .nodes
-                        .iter()
-                        .enumerate()
-                        .map(|(oi, r)| (r.id, oi as u32)),
-                );
-            }
-            cache.by_id.get(&n.id).map(|&oi| oi as usize)
+            let found = if cache.prev.nodes.get(cursor).is_some_and(|r| r.id == n.id) {
+                Some(cursor)
+            } else {
+                if cache.by_id.is_empty() {
+                    cache.by_id.extend(
+                        cache
+                            .prev
+                            .nodes
+                            .iter()
+                            .enumerate()
+                            .map(|(oi, r)| (r.id, oi as u32)),
+                    );
+                }
+                cache.by_id.get(&n.id).map(|&oi| oi as usize)
+            };
+            let Some(o) = found else {
+                all_own_clean = false;
+                continue;
+            };
+            cursor = o + 1;
+            o
         };
-        let Some(o) = o else { continue };
         cache.old[i] = o as u32;
-        cursor = o + 1;
         let r = &cache.prev.nodes[o];
         let same_epoch = r.epoch == n.epoch();
-        let had_tail = (r.flags & F_HAD_TAIL_CHILD) != 0;
+        let had_tail = !same_topology && (r.flags & F_HAD_TAIL_CHILD) != 0;
         if same_epoch && !is_input {
             cache.own_clean[i] = true;
-            if !had_tail && !cache.tail_anc[i] {
+            if same_topology || (!had_tail && !cache.tail_anc[i]) {
                 cache.content_clean[i] = true;
             }
+        } else {
+            all_own_clean = false;
         }
         let combined = flags | r.flags;
         if same_epoch
@@ -256,7 +290,7 @@ pub(in crate::a11y::tree) fn walk_cached(
             && !(caret_dirty && (combined & F_CARET_BROWSE) != 0)
             && !(tree_changed && (combined & (F_VIRTUAL_LIST | F_VIRTUAL_ROW)) != 0)
             && !had_tail
-            && !cache.tail_anc[i]
+            && (same_topology || !cache.tail_anc[i])
         {
             cache.walk_clean[i] = true;
         }
@@ -264,7 +298,19 @@ pub(in crate::a11y::tree) fn walk_cached(
     cache.open.clear();
 
     // Step 2: Bottom-up subtree isomorphism & cleanliness propagation.
-    if can_use_prev {
+    let skip_step3 = same_topology && live_text_gen == cache.prev_live_text_gen && all_own_clean;
+    if same_topology {
+        for i in (0..n_nodes).rev() {
+            if let Some(p) = nodes[i].parent() {
+                if !skip_step3 && !cache.content_clean[i] {
+                    cache.content_clean[p] = false;
+                }
+                if !cache.walk_clean[i] {
+                    cache.walk_clean[p] = false;
+                }
+            }
+        }
+    } else if can_use_prev {
         for i in (0..n_nodes).rev() {
             let o = cache.old[i];
             if cache.tail_anc[i]
@@ -291,15 +337,17 @@ pub(in crate::a11y::tree) fn walk_cached(
         }
     }
 
-    // Step 3: Incremental `content_prints` (hashes only `!own_clean[i]`).
+    // Step 3: Incremental `content_prints` (skipped when topology and all own-content prints hold).
     #[cfg(test)]
     let mut stats = A11yWalkStats { geom_hashed, ..Default::default() };
-    cache.compute_content_prints(
-        nodes,
-        has_non_contiguous,
-        #[cfg(test)]
-        &mut stats,
-    );
+    if !skip_step3 {
+        cache.compute_content_prints(
+            nodes,
+            has_non_contiguous,
+            #[cfg(test)]
+            &mut stats,
+        );
+    }
 
     // Step 4: Top-down walk, jumping over clean subtrees whose inherited context matches.
     let root_walk = Walk {
@@ -403,6 +451,7 @@ pub(in crate::a11y::tree) fn walk_cached(
                 rels,
                 focused,
                 has_sticky,
+                has_exiting,
             };
             walk::visit_node(view, i, &mut w, sub_c, &ctx, &mut out)
         };
@@ -444,7 +493,8 @@ pub(in crate::a11y::tree) fn walk_cached(
             propagate_proxy_focus(&cache.open, &mut cache.next.nodes, pf);
         }
         if (cache.end[i] as usize) > i + 1 || cache.tail_anc[i] {
-            cache.child_inh[i] = step_child_inh(view, i, &entering, w, &cache.next.slots);
+            cache.child_inh[i] =
+                step_child_inh(view, i, &entering, w, &cache.next.slots, has_exiting);
         }
         #[cfg(test)]
         {
@@ -478,6 +528,7 @@ pub(in crate::a11y::tree) fn walk_cached(
     cache.prev_caret_sel_hash = caret_sel_hash;
     cache.prev_modal_active = modal_active;
     cache.prev_has_exiting = has_any_exiting;
+    cache.prev_has_non_contiguous = has_non_contiguous;
     cache.prev_focused = focused.and_then(NodeIx::from_usize);
     for &mut (i, ref mut s0, ref mut s1, ref mut hash) in &mut cache.live_geom_watch {
         let slots = &cache.prev.slots[cache.prev.nodes[i].slots.range()];

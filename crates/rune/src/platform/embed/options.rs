@@ -45,9 +45,15 @@ impl LayerHostOptions {
     /// Unix/Linux (`1` = 2 drawables / swapchain buffers, `2` = 3; clamped to `1..=2`; default
     /// `None` keeps the platform default of `2` / 3 drawables). Ignored on Android.
     ///
-    /// Passing `1` on a rarely-drawing iOS or desktop view keeps `CAMetalLayer.maximumDrawableCount`
-    /// at `2` (or `BufferCount = 2` on DX12) instead of `3`, and persists across resize, scale or
-    /// orientation changes, foreground resume, and surface reattachment.
+    /// Passing `1` configures double-buffering (`CAMetalLayer.maximumDrawableCount = 2` on iOS and
+    /// macOS, or `BufferCount = 2` on DX12) instead of `3` and persists across resize, scale or
+    /// orientation changes, foreground resume, and surface reattachment. On Apple `CAMetalLayer`
+    /// (iOS and macOS), under sustained drawable contention during continuous animation or
+    /// scrolling, Core Animation holds the front drawable across display scanout past the next
+    /// vsync boundary, which can halve presentation rate (for example, 60 Hz on a 120 Hz ProMotion
+    /// display or 30 Hz on 60 Hz). Keep `.frame_latency(2)` (the default, 3 drawables) for smooth
+    /// continuous animation or scrolling, and reserve `.frame_latency(1)` for static or
+    /// rarely-animating views.
     pub const fn frame_latency(mut self, frames: u32) -> Self {
         let clamped = if frames <= 1 { 1 } else { 2 };
         self.frame_latency = Some(clamped);

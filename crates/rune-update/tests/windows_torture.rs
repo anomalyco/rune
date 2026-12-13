@@ -1,8 +1,7 @@
 //! Real-OS Windows subprocess torture suite for `rune-update` (Phase C3).
 //!
 //! 1. Single-`.exe` KTM TxF swap + `WinTxfUnsupported` `Mode::Plain` + `SwapThreeStepPlaceNew` + `repair_interrupted` + `BundleTx`.
-//! 2. Thin-launcher (`.exe` + `.dll`) swap with frozen `"1.1.0"` `.exe` + versioned `"1.0.0" -> "2.0.0"` `.dll`,
-//!    real Win32 `LoadLibraryW` `SEC_IMAGE` mapping, `hand_off_staged` + `CrossDeviceExdev`, and `install_on_quit`.
+//! 2. Thin-launcher (`.exe` + `.dll`) swap (`LoadLibraryW`, `hand_off_staged`, `CrossDeviceExdev`, `install_on_quit`).
 //! 3. Live `120 ms` exclusive `share_mode(0)` `ERROR_SHARING_VIOLATION` quick-retry + 128-try exhaustion.
 //! 4. Unprivileged NTFS junction refusal + `FILE_ATTRIBUTE_READONLY` clear + live mapped `.exe` guard.
 //! 5. Multi-profile live vs dead PID `.ready-*` + dead `helper-<pid>.{exe,dll}` sweep across both prefixes.
@@ -24,22 +23,26 @@ use std::time::Duration;
 
 use rune_core::handoff::READY_DIR_ENV;
 use rune_core::time::now;
-use rune_update::apply::{WindowsApplyArgs, build_windows_apply_argv};
-use rune_update::fault::{FaultAction, FaultLedger, FaultPlan, FaultSite, with_fault_plan};
-use rune_update::handoff::windows::PublishFailure;
-use rune_update::store::MemoryUpdateStore;
-use rune_update::tx::{BundleTx, TxState};
-use rune_update::windows::bundle::{self, FAULT_WIN_DISABLE_FILE_ID_INFO};
-use rune_update::windows::plain::{self, FAULT_SWAP_THREE_STEP_PLACE_NEW};
-use rune_update::windows::receipt::ApplyLog;
-use rune_update::windows::supervisor::{
-    self, FAULT_WIN_PUBLISH_SHARING_VIOLATION, RENAME_TRIES, SupervisorConfig,
-    TEST_UNINSTALL_KEY_ENV,
-};
-use rune_update::windows::txf::{FAULT_WIN_TXF_UNSUPPORTED, Mode};
-use rune_update::windows::{
-    FAULT_CROSS_DEVICE_EXDEV, beside, default_updates_dir, hand_off_staged, receipt, sweep,
-    verify_publisher_policy_supported,
+use rune_update::{
+    apply::{WindowsApplyArgs, build_windows_apply_argv},
+    fault::{FaultAction, FaultLedger, FaultPlan, FaultSite, with_fault_plan},
+    handoff::windows::PublishFailure,
+    store::MemoryUpdateStore,
+    tx::{BundleTx, TxState},
+    windows::{
+        FAULT_CROSS_DEVICE_EXDEV, beside,
+        bundle::{self, FAULT_WIN_DISABLE_FILE_ID_INFO},
+        default_updates_dir, hand_off_staged,
+        plain::{self, FAULT_SWAP_THREE_STEP_PLACE_NEW},
+        receipt::{self, ApplyLog},
+        supervisor::{
+            self, FAULT_WIN_PUBLISH_SHARING_VIOLATION, RENAME_TRIES, SupervisorConfig,
+            TEST_UNINSTALL_KEY_ENV,
+        },
+        sweep,
+        txf::{FAULT_WIN_TXF_UNSUPPORTED, Mode},
+        verify_publisher_policy_supported,
+    },
 };
 
 use support::probe_builder::{ProbeSpec, patch_stamp_in_place, stamp_probe_binary};
@@ -91,8 +94,7 @@ fn stamp_thin_dll(dst: &Path, spec: &ProbeSpec<'_>) {
     assert!(repl_u16.len() < 32);
     repl_u16.resize(32, 0);
     let repl: Vec<u8> = repl_u16.into_iter().flat_map(u16::to_le_bytes).collect();
-    let mut replaced = 0usize;
-    let mut pos = 0usize;
+    let (mut replaced, mut pos) = (0usize, 0usize);
     while pos + 64 <= bytes.len() {
         let Some(rel) = bytes[pos..]
             .windows(needle.len())
@@ -105,13 +107,11 @@ fn stamp_thin_dll(dst: &Path, spec: &ProbeSpec<'_>) {
         replaced += 1;
         pos = at + 64;
     }
-    assert!(
-        replaced >= 2,
-        "expected ProductVersion + FileVersion slots, patched {replaced}"
-    );
-    if let Some(p) = dst.parent() {
-        std::fs::create_dir_all(p).unwrap();
-    }
+    assert!(replaced >= 2, "patched {replaced}");
+    dst.parent()
+        .map(std::fs::create_dir_all)
+        .transpose()
+        .unwrap();
     std::fs::write(dst, bytes).expect("write stamped thin DLL");
 }
 
@@ -128,30 +128,28 @@ fn create_thin_bundle(dir: &Path, exe: &str, dll: &str, version: &str) {
     stamp_thin_dll(&dir.join(dll), &spec);
 }
 
-fn spawn_quiet(exe: &Path, args: &[&str]) -> Child {
-    Command::new(exe)
-        .args(args)
+fn quiet_cmd(exe: &Path, args: &[impl AsRef<std::ffi::OsStr>]) -> Command {
+    let mut c = Command::new(exe);
+    c.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn child")
+        .stderr(Stdio::null());
+    c
 }
-
+fn spawn_quiet(exe: &Path, args: &[&str]) -> Child {
+    quiet_cmd(exe, args).spawn().expect("spawn")
+}
 fn isolated_reg_key(tag: &str) -> String {
     format!(r"Software\RuneUpdateTest\{tag}-{}", std::process::id())
 }
-
-fn isolated_cfg(reg_base: &str) -> SupervisorConfig {
-    #[cfg_attr(not(feature = "win-install"), allow(unused_mut))]
-    let mut cfg = SupervisorConfig::default();
+fn isolated_cfg(_reg_base: &str) -> SupervisorConfig {
     #[cfg(feature = "win-install")]
-    {
-        cfg.registry_base = Some(reg_base.to_owned());
-    }
+    return SupervisorConfig {
+        registry_base: Some(_reg_base.to_owned()),
+        ..Default::default()
+    };
     #[cfg(not(feature = "win-install"))]
-    let _ = reg_base;
-    cfg
+    SupervisorConfig::default()
 }
 
 fn run_helper_cmd(
@@ -161,13 +159,8 @@ fn run_helper_cmd(
     ready_dir: Option<&Path>,
     reg_base: &str,
 ) {
-    let mut cmd = Command::new(helper);
-    cmd.args(argv)
-        .current_dir(cwd)
-        .env(TEST_UNINSTALL_KEY_ENV, reg_base)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+    let mut cmd = quiet_cmd(helper, argv);
+    cmd.current_dir(cwd).env(TEST_UNINSTALL_KEY_ENV, reg_base);
     if let Some(dir) = ready_dir {
         cmd.env(READY_DIR_ENV, dir);
     }
@@ -431,13 +424,14 @@ fn windows_single_exe_transacted_and_plain_swap_relaunch() {
     assert_eq!(supervisor::run_apply_args(&args_bad, &iso_cfg), 1);
     assert!(
         !staged_bad.exists(),
-        "FailBeforeSwap retire_stage must remove failed .ready-* stage"
+        "FailBeforeSwap retire_stage must remove stage"
     );
-
     #[cfg(feature = "win-install")]
     {
         rune_update::win_install::registry::remove_entry_under(&test_reg_base, &spec.app_id);
-        let _ = windows_registry::CURRENT_USER.remove_tree(&test_reg_base);
+        if let Err(e) = windows_registry::CURRENT_USER.remove_tree(&test_reg_base) {
+            assert_eq!(e.code().0, 0x8007_0002_u32 as i32, "remove_tree: {e:?}");
+        }
     }
     std::fs::remove_dir_all(&sandbox).ok();
 }
@@ -445,11 +439,14 @@ fn windows_single_exe_transacted_and_plain_swap_relaunch() {
 #[test]
 fn windows_thin_launcher_exe_plus_dll_swap_and_helper_dll() {
     let sandbox = support::unique_sandbox("win-thin-dll");
-    let root = sandbox.join("ThinApp");
-    let updates = sandbox.join("updates");
-    let ready_dir = sandbox.join("ready");
-    std::fs::create_dir_all(&updates).unwrap();
-    std::fs::create_dir_all(&ready_dir).unwrap();
+    let (root, updates, ready_dir) = (
+        sandbox.join("ThinApp"),
+        sandbox.join("updates"),
+        sandbox.join("ready"),
+    );
+    for d in [&updates, &ready_dir] {
+        std::fs::create_dir_all(d).unwrap();
+    }
 
     let (exe_name, dll_name) = ("thin-app.exe", "thin-app.dll");
     create_thin_bundle(&root, exe_name, dll_name, "1.0.0");
@@ -517,7 +514,7 @@ fn windows_thin_launcher_exe_plus_dll_swap_and_helper_dll() {
     ));
     let thin_reg = isolated_reg_key("c3-thin");
     run_helper_cmd(&helper_exe, &argv, &updates, Some(&ready_dir), &thin_reg);
-    let _ = dummy_parent.wait();
+    let _parent_exit = dummy_parent.wait().expect("reap dummy_parent");
     assert!(helper_dll.is_file());
     assert_eq!(
         run_version(&root.join(exe_name)),
@@ -653,10 +650,14 @@ fn windows_reparse_point_junction_refusal_and_readonly_clear() {
             .contains("reparse")
     );
     assert_eq!(std::fs::read(&sentinel).unwrap(), b"untouched");
-    let _ = Command::new("cmd")
-        .args(["/C", "rmdir"])
-        .arg(&junction)
-        .status();
+    assert!(
+        Command::new("cmd")
+            .args(["/C", "rmdir"])
+            .arg(&junction)
+            .status()
+            .expect("rmdir")
+            .success()
+    );
 
     // FILE_ATTRIBUTE_READONLY cleared via FileBasicInfo.
     let ro_bundle = sandbox.join("old-readonly");
@@ -708,7 +709,7 @@ fn windows_multi_profile_pid_tagged_ready_and_dead_helper_exe_dll_sweep() {
     let live_pid = live_child.id();
     let mut exited = spawn_quiet(probe_bin(), &["--version"]);
     let dead_pid = exited.id();
-    let _ = exited.wait();
+    assert!(exited.wait().expect("reap exited probe").success());
     assert!(bundle::process_gone(dead_pid) && !bundle::process_gone(live_pid));
 
     let sha = "a".repeat(64);
@@ -935,30 +936,32 @@ fn blade_defender_authenticode_and_non_txf_volume_stress() {
 
     // 3. 200-iter concurrent handle-churn stress alternating TxF and Mode::Plain.
     let churn_root = sandbox.join("ChurnApp");
-    let churn_stage = beside(&churn_root, "ready-churn");
-    let churn_old = beside(&churn_root, "old-churn");
-    std::fs::create_dir_all(&churn_root).unwrap();
-    std::fs::create_dir_all(&churn_stage).unwrap();
+    let (churn_stage, churn_old) = (
+        beside(&churn_root, "ready-churn"),
+        beside(&churn_root, "old-churn"),
+    );
+    for d in [&churn_root, &churn_stage] {
+        std::fs::create_dir_all(d).unwrap();
+    }
     std::fs::write(churn_root.join("ver.txt"), b"0").unwrap();
     std::fs::write(churn_stage.join("ver.txt"), b"1").unwrap();
-
     let stop = Arc::new(AtomicBool::new(false));
     let churners: Vec<_> = (0..2)
         .map(|_| {
-            let s = stop.clone();
-            let t = churn_root.join("ver.txt");
+            let (s, t) = (stop.clone(), churn_root.join("ver.txt"));
             std::thread::spawn(move || {
                 while !s.load(Ordering::Acquire) {
-                    let _ = OpenOptions::new().read(true).share_mode(7).open(&t);
+                    if let Err(e) = OpenOptions::new().read(true).share_mode(7).open(&t) {
+                        assert!(
+                            matches!(e.raw_os_error(), Some(2 | 3 | 5 | 32 | 33 | 6700..=6899)),
+                            "churn: {e:?}"
+                        );
+                    }
                 }
             })
         })
         .collect();
-    let log = ApplyLog::new(&updates);
-    let txf_off = FaultPlan::default().with_rule(
-        FaultSite::Custom(FAULT_WIN_TXF_UNSUPPORTED.to_owned()),
-        FaultAction::Fail("enlist".to_owned()),
-    );
+    let (log, txf_off) = (ApplyLog::new(&updates), txf_off_plan("enlist"));
     let churn_start = now();
     for iter in 0..200u32 {
         let tag = format!("{}", iter + 1);
@@ -987,9 +990,7 @@ fn blade_defender_authenticode_and_non_txf_volume_stress() {
         }
     }
     stop.store(true, Ordering::Release);
-    for h in churners {
-        h.join().unwrap();
-    }
+    churners.into_iter().for_each(|h| h.join().unwrap());
     eprintln!(
         "[blade] 200-iter alternating TxF/Plain handle-churn swaps: {} ms",
         now().saturating_duration_since(churn_start).as_millis()

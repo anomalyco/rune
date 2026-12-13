@@ -169,6 +169,7 @@ pub(super) fn step_child_inh(
     up: &InhState,
     post: Walk,
     slots: &[Slot],
+    has_exiting: bool,
 ) -> InhState {
     let nodes = view.nodes();
     let pn = &nodes[p];
@@ -213,7 +214,7 @@ pub(super) fn step_child_inh(
     if up.flags.has(InhFlags::ANC_INVISIBLE) || pn.inert() || pn.hidden() || pn.vis.opacity <= 0.0 {
         raw |= InhFlags::ANC_INVISIBLE;
     }
-    if up.flags.has(InhFlags::ANC_EXITING) || view.is_exiting(pn.id) {
+    if up.flags.has(InhFlags::ANC_EXITING) || (has_exiting && view.is_exiting(pn.id)) {
         raw |= InhFlags::ANC_EXITING;
     }
     if up.flags.has(InhFlags::ANC_READ_ONLY) || pn.a11y.more.as_ref().is_some_and(|m| m.read_only) {
@@ -322,6 +323,7 @@ pub(super) fn node_geom_hash(
     modal_mask: Option<&A11yModalMask>,
     has_sticky: bool,
     is_exiting: bool,
+    in_scene: bool,
     entering_shift: [f64; 2],
     is_tf: bool,
     in_sticky: bool,
@@ -383,7 +385,7 @@ pub(super) fn node_geom_hash(
     let has_sticky_own = view.has_anchor(i) || (has_sticky && view.has_sticky_at(i));
     pack_bits(&[
         is_exiting,
-        view.scene_contains(n.id),
+        in_scene,
         n.is_moved_stub(),
         has_sticky_own,
         modal_mask.is_none_or(|m| m.visible(i)),

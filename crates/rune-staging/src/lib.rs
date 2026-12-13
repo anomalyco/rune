@@ -12,6 +12,7 @@
 //! whose buffers or textures the CPU can write in place registers a `Direct` / `DirectTexture`
 //! writer, and writes it takes skip the staging.
 
+mod batch;
 mod buffer;
 #[cfg(test)]
 mod coalesce_tests;
@@ -28,6 +29,7 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+pub use batch::StagingWriteGuard;
 pub use buffer::GrowBuffer;
 pub use buffer::Readback;
 pub use buffer::padded_row_bytes;
@@ -344,11 +346,7 @@ impl Staging {
             return self.write_buffer_wasm(buffer, offset, data);
         }
         self.with_locked(|s, atomics, returned, retired| {
-            let size = data.len() as u64;
-            let (src, at) = s.stage(size, wgpu::MAP_ALIGNMENT, atomics, returned, retired, |view| {
-                view.slice(..data.len()).copy_from_slice(data);
-            });
-            s.push_buffer_write(src, at, size, buffer, offset);
+            s.stage_buffer_write(buffer, offset, data, atomics, returned, retired);
         });
     }
 

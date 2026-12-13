@@ -2,6 +2,16 @@
 
 use super::*;
 
+#[inline]
+fn intersect_clip(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    [a[0].max(b[0]), a[1].max(b[1]), a[2].min(b[2]), a[3].min(b[3])]
+}
+
+#[inline]
+fn clip_non_empty(c: [f32; 4]) -> bool {
+    c.iter().all(|v| v.is_finite()) && c[2] > c[0] && c[3] > c[1]
+}
+
 impl Renderer {
     fn all_active_formats_satisfy(
         &self,
@@ -257,4 +267,137 @@ impl Renderer {
             && has_fmt(self.format)
             && self.extra.iter().all(|(f, _)| has_fmt(*f))
     }
+
+    /// Reuses the cached layer plan in `O(#layers)` when `same_layer_structure` holds and every
+    /// layer overlapping `first_changed..` is a pure `Disposition::Inline` scissor scope whose
+    /// marker remains inline and visibly intersects its effective clip. Updates moved inline
+    /// scissor clips in `O(#layers)` when the entire plan is inline-only, and fails closed on
+    /// any structural, offscreen, blur, mask, opacity, blend, transform, cutout, or `Skip` change.
+    pub fn try_keep_inline_only_layers(
+        &mut self,
+        instances: &[Instance],
+        viewport: (u32, u32),
+        staging: &rune_staging::Staging,
+        first_changed: usize,
+    ) -> bool {
+        if !self.can_keep_unchanged_layers(instances.len(), viewport, staging) {
+            return false;
+        }
+        let layers = &self.layers;
+        let all_inline = layers
+            .planner
+            .dispositions
+            .iter()
+            .all(|&d| d == Disposition::Inline);
+        if all_inline
+            && (layers.hazards.has_shader
+                || layers.hazards.non_finite
+                || !layers.hazards.entries.is_empty()
+                || !layers.hazards.scopes.is_empty()
+                || !layers.blur_atlas.cohort.is_empty()
+                || layers.blur_atlas.has_active()
+                || !layers.scroll_fade_blur.active.is_empty()
+                || !layers.drop_shadow.active.is_empty()
+                || !layers.tiled.active.is_empty()
+                || !layers.inline_cutouts.is_empty()
+                || layers.targets.iter().any(Option::is_some))
+        {
+            return false;
+        }
+        let vp_clip = [0.0, 0.0, viewport.0 as f32, viewport.1 as f32];
+        let mut any_clip_changed = false;
+        // Preorder DFS guarantees `parent < child`, so one parent-first pass computes effective
+        // clips in `O(#layers)` with zero heap allocation up to 64 layers.
+        const INLINE_CLIP_STACK: usize = 64;
+        let mut eff_stack = [NO_CLIP; INLINE_CLIP_STACK];
+        let mut eff_overflow: Vec<[f32; 4]> = Vec::new();
+        for (i, l) in layers.plan.iter().enumerate() {
+            if (l.end as usize) < first_changed {
+                continue;
+            }
+            if layers.planner.dispositions[i] != Disposition::Inline
+                || l.planned != Planned::Inline
+                || l.begin >= l.end
+                || (l.end as usize) >= instances.len()
+            {
+                return false;
+            }
+            let inst = &instances[l.begin as usize];
+            let end_inst = &instances[l.end as usize];
+            if end_inst.kind() != Some(Kind::LayerEnd)
+                || !crate::upload::occlude::is_pure_inline_layer_marker(inst)
+                || !clip_non_empty(inst.clip)
+                || !is_scissor_clip(inst.clip, inst.fade)
+            {
+                return false;
+            }
+            let clip_changed = inst.clip.map(f32::to_bits) != l.clip.map(f32::to_bits);
+            if clip_changed {
+                if !all_inline {
+                    return false;
+                }
+                any_clip_changed = true;
+            }
+            let limit = match l.parent {
+                None => NO_CLIP,
+                Some(p) => {
+                    if p >= i || (layers.plan[p].end as usize) < first_changed {
+                        return false;
+                    }
+                    if p < INLINE_CLIP_STACK {
+                        eff_stack[p]
+                    } else {
+                        eff_overflow[p - INLINE_CLIP_STACK]
+                    }
+                }
+            };
+            let my_eff = intersect_clip(inst.clip, limit);
+            if i < INLINE_CLIP_STACK {
+                eff_stack[i] = my_eff;
+            } else {
+                let idx = i - INLINE_CLIP_STACK;
+                if eff_overflow.len() <= idx {
+                    eff_overflow.resize(idx + 1, NO_CLIP);
+                }
+                eff_overflow[idx] = my_eff;
+            }
+            let eff = intersect_clip(my_eff, vp_clip);
+            if !clip_non_empty(eff) {
+                return false;
+            }
+            // `scan_layer_instance` initializes `edges` from `inst.rect` and only grows it via
+            // child unions. Requiring `inst.rect` itself to intersect `eff` guarantees `vis` is
+            // non-empty, so `prepare_layers_inner` would keep `Disposition::Inline` (never `Skip`).
+            let r = inst.rect;
+            if !r.iter().all(|v| v.is_finite())
+                || !(r[2] > 0.0 && r[3] > 0.0)
+                || !(r[0] + r[2] > eff[0] && r[0] < eff[2] && r[1] + r[3] > eff[1] && r[1] < eff[3])
+            {
+                return false;
+            }
+        }
+        if any_clip_changed {
+            for i in 0..self.layers.plan.len() {
+                let l = self.layers.plan[i];
+                if (l.end as usize) < first_changed {
+                    continue;
+                }
+                let clip = instances[l.begin as usize].clip;
+                let limit = match l.parent {
+                    None => NO_CLIP,
+                    Some(p) => {
+                        let pl = self.layers.plan[p];
+                        intersect_clip(pl.clip, pl.limit)
+                    }
+                };
+                self.layers.plan[i].clip = clip;
+                self.layers.plan[i].limit = limit;
+            }
+        }
+        true
+    }
 }
+
+#[cfg(test)]
+#[path = "keep_tests.rs"]
+mod keep_tests;

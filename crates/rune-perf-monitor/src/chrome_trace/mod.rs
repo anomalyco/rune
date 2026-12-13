@@ -129,6 +129,10 @@ impl TraceRing {
     }
 
     fn push(&mut self, event: TraceEvent) {
+        self.push_inner(event, true);
+    }
+
+    fn push_inner(&mut self, event: TraceEvent, allow_grow: bool) {
         if self.len < self.items.len() {
             let idx = (self.head + self.len) % self.items.len();
             self.items[idx] = event;
@@ -137,16 +141,20 @@ impl TraceRing {
         }
         if self.items.len() < self.capacity {
             if self.items.len() == self.items.capacity() {
+                let floor = self.capacity.min(INITIAL_TRACE_CAPACITY);
                 let target = self
                     .items
                     .capacity()
                     .saturating_mul(2)
-                    .clamp(INITIAL_TRACE_CAPACITY, self.capacity);
-                if self.items.try_reserve_exact(target - self.items.len()).is_ok() {
+                    .clamp(floor, self.capacity);
+                if allow_grow && self.items.try_reserve_exact(target - self.items.len()).is_ok() {
                     self.items.push(event);
                     self.len += 1;
                     return;
                 }
+                // Clamp logical capacity to what is currently allocated so wrap-overwrite never
+                // interleaves with a later Vec::push and corrupts circular eviction order.
+                self.capacity = self.items.len();
             } else {
                 self.items.push(event);
                 self.len += 1;
@@ -205,7 +213,7 @@ pub struct ChromeTraceRecorder {
     next_order: u64,
     open: [OpenStage; MAX_STACK_DEPTH],
     open_len: usize,
-    recent_encoded: [Option<(u64, u64)>; RECENT_ENCODED_CAP],
+    recent_encoded: [Option<(u64, u64, Option<FrameGpuStats>)>; RECENT_ENCODED_CAP],
     recent_encoded_next: usize,
     gpu_meta: Option<Box<rune::GpuMeta>>,
     dropped_unallocated: u64,
@@ -373,7 +381,7 @@ impl ChromeTraceRecorder {
                 );
             }
             FrameObservation::GpuTime(gt) => {
-                let Some(anchor_ns) = self.lookup_encoded_ts(gt.seq) else {
+                let Some((anchor_ns, stats)) = self.lookup_encoded(gt.seq) else {
                     self.unmatched_gpu_times = self.unmatched_gpu_times.saturating_add(1);
                     return;
                 };
@@ -382,9 +390,9 @@ impl ChromeTraceRecorder {
                     TraceEventKind::GpuFrame {
                         seq: gt.seq,
                         gpu_us: gt.gpu_us,
-                        draw_calls: None,
-                        render_passes: None,
-                        damage_pct: None,
+                        draw_calls: stats.map(|s| s.draw_calls),
+                        render_passes: stats.map(|s| s.render_passes),
+                        damage_pct: stats.map(|s| s.damage_pct),
                     },
                 );
             }
@@ -464,18 +472,23 @@ impl ChromeTraceRecorder {
         self.push_event_ordered(order, ts_ns, kind);
     }
 
-    fn record_encoded_ts(&mut self, seq: u64, ts_ns: u64) {
-        self.recent_encoded[self.recent_encoded_next] = Some((seq, ts_ns));
+    fn record_encoded_ts(&mut self, seq: u64, ts_ns: u64, gpu_stats: Option<FrameGpuStats>) {
+        self.recent_encoded[self.recent_encoded_next] = Some((seq, ts_ns, gpu_stats));
         self.recent_encoded_next = (self.recent_encoded_next + 1) % RECENT_ENCODED_CAP;
     }
 
-    fn lookup_encoded_ts(&self, seq: u64) -> Option<u64> {
+    fn lookup_encoded(&self, seq: u64) -> Option<(u64, Option<FrameGpuStats>)> {
         self.recent_encoded
             .iter()
             .copied()
             .flatten()
             .rev()
-            .find_map(|(s, ts)| (s == seq).then_some(ts))
+            .find_map(|(s, ts, gs)| (s == seq).then_some((ts, gs)))
+    }
+
+    #[inline]
+    pub(crate) fn ring_allocated_capacity(&self) -> usize {
+        self.ring.as_ref().map_or(0, |r| r.items.capacity())
     }
 
     pub(crate) fn record_stage_parts(
@@ -556,7 +569,7 @@ impl ChromeTraceRecorder {
         }
         let ts_ns = self.rel_ns(at);
         if outcome == FrameOutcome::Drawn {
-            self.record_encoded_ts(seq, ts_ns);
+            self.record_encoded_ts(seq, ts_ns, gpu_stats);
         }
         let input_to_frame_us = input_to_frame.map(|d| nanos_to_us_round_u64(d.as_nanos()));
         self.push_event(
@@ -725,4 +738,51 @@ impl WindowMonitor {
             },
         }
     }
+}
+#[cfg(test)]
+pub(crate) fn verify_reserve_clamp_preserves_order() {
+    let mut ring = TraceRing::try_new(INITIAL_TRACE_CAPACITY * 4).expect("ring alloc");
+    for i in 0..INITIAL_TRACE_CAPACITY as u64 {
+        ring.push_inner(
+            TraceEvent {
+                order: i,
+                ts_ns: i * 1_000,
+                kind: TraceEventKind::Interrupted,
+            },
+            true,
+        );
+    }
+    assert_eq!(ring.items.len(), INITIAL_TRACE_CAPACITY);
+    assert_eq!(ring.capacity, INITIAL_TRACE_CAPACITY * 4);
+
+    // Simulate a try_reserve_exact failure on the growth boundary: must clamp capacity and wrap.
+    let first_overflow = INITIAL_TRACE_CAPACITY as u64;
+    ring.push_inner(
+        TraceEvent {
+            order: first_overflow,
+            ts_ns: first_overflow * 1_000,
+            kind: TraceEventKind::Interrupted,
+        },
+        false,
+    );
+    assert_eq!(ring.capacity, INITIAL_TRACE_CAPACITY);
+    assert_eq!(ring.dropped, 1);
+
+    // Subsequent pushes with allow_grow = true MUST NOT grow past the clamped capacity or corrupt order.
+    for extra in 1..=4u64 {
+        let ord = first_overflow + extra;
+        ring.push_inner(
+            TraceEvent {
+                order: ord,
+                ts_ns: ord * 1_000,
+                kind: TraceEventKind::Interrupted,
+            },
+            true,
+        );
+    }
+    assert_eq!(ring.items.len(), INITIAL_TRACE_CAPACITY);
+    assert_eq!(ring.dropped, 5);
+    let ordered: Vec<u64> = ring.copy_to_vec().into_iter().map(|e| e.order).collect();
+    let expected: Vec<u64> = (5..5 + INITIAL_TRACE_CAPACITY as u64).collect();
+    assert_eq!(ordered, expected);
 }

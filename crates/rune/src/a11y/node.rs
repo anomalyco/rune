@@ -195,9 +195,10 @@ pub(crate) fn role_description<'a>(view: SemanticView<'a>, i: usize) -> Option<&
     has_role.then_some(desc)
 }
 
-/// A hash of everything [`build_node`] and its text's lines and links read of node
-/// `i`, besides its children and the text inside it ([`content_prints`]).
-pub(super) fn print(view: SemanticView<'_>, i: usize, resolved_role: Role, w: &Walk, rels: &Relations<'_>) -> u64 {
+/// Hashes everything [`build_node`] and its text/grid sub-nodes read of node `i` (besides its
+/// children and [`content_prints`]), paired with a narrower `text_sub_print` covering only the
+/// inputs read by [`text::text_nodes`] (`0` when `i` has no reusable non-`lines_box` sub-nodes).
+pub(super) fn print_with_sub(view: SemanticView<'_>, i: usize, resolved_role: Role, w: &Walk, rels: &Relations<'_>) -> (u64, u64) {
     let nodes = view.nodes();
     let n = &nodes[i];
     let mut h = rustc_hash::FxHasher::default();
@@ -229,6 +230,7 @@ pub(super) fn print(view: SemanticView<'_>, i: usize, resolved_role: Role, w: &W
         n.text_spec().and_then(|t| t.shape().map(|(_, k)| k))
             .or_else(|| n.text_layout().and_then(crate::text::TextLayout::content_key))
     }).flatten();
+    let mut text_content_hash = 0u64;
     if let Some(t) = n.text_spec() {
         if !secure {
             if let Some(pt) = t.positioned() {
@@ -241,8 +243,11 @@ pub(super) fn print(view: SemanticView<'_>, i: usize, resolved_role: Role, w: &W
                 match long_key {
                     Some(k) => (k, t.display_str(n.input.as_deref()).len()).hash(&mut h),
                     None => {
-                        t.display_str(n.input.as_deref()).hash(&mut h);
-                        if t.cold.source.is_some() { t.source_text_for(n.input.as_deref()).hash(&mut h); }
+                        let mut ch = rustc_hash::FxHasher::default();
+                        t.display_str(n.input.as_deref()).hash(&mut ch);
+                        if t.cold.source.is_some() { t.source_text_for(n.input.as_deref()).hash(&mut ch); }
+                        text_content_hash = ch.finish();
+                        text_content_hash.hash(&mut h);
                     }
                 }
             }
@@ -286,7 +291,11 @@ pub(super) fn print(view: SemanticView<'_>, i: usize, resolved_role: Role, w: &W
                     // `long_key` already hashed it; only hash `e.text.len()` + preedit metadata.
                     e.text.len().hash(&mut h);
                 } else {
-                    e.text.hash(&mut h);
+                    let mut eh = rustc_hash::FxHasher::default();
+                    e.text.hash(&mut eh);
+                    let e_hash = eh.finish();
+                    e_hash.hash(&mut h);
+                    text_content_hash = mix(text_content_hash, e_hash);
                 }
             }
             (e.anchor, e.focus, e.preedit().map(|p| (p.0.len(), p.1))).hash(&mut h);
@@ -362,7 +371,8 @@ pub(super) fn print(view: SemanticView<'_>, i: usize, resolved_role: Role, w: &W
         g.rows.iter().for_each(|row| (std::rc::Rc::as_ptr(row) as usize).hash(&mut h));
         g.caret.hash(&mut h);
     }
-    h.finish()
+    let sub_print = text::text_sub_print(view, i, w, long_field, text_content_hash);
+    (h.finish(), sub_print)
 }
 
 /// Signature of a live region's spoken content and politeness (`Polite` or `Assertive`),

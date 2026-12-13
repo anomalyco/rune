@@ -3,6 +3,28 @@
 use super::*;
 
 impl Renderer {
+    /// Whether non-scroll partial-damage arming is currently suppressed while unfocused
+    /// (`ColdUnfocused`, `PrimingUnfocused`, or `PrimedUnfocused`). Unfocused scroll-blit arming
+    /// (`arm_damage_scroll_culled`) remains eligible.
+    #[inline]
+    pub fn is_damage_suppressed_unfocused(&self) -> bool {
+        lock(&self.damage).retained.is_suppressed_unfocused()
+    }
+
+    /// Static policy rejection reason when `(size, format)` exceeds the active retained-damage
+    /// size cap (`"apple tbdr size"` / `"mobile tbdr size"`), or `None` when within cap.
+    #[inline]
+    pub fn damage_size_cap_reason(
+        &self,
+        size: (u32, u32),
+        format: wgpu::TextureFormat,
+    ) -> Option<&'static str> {
+        let policy = lock(&self.damage).policy;
+        policy
+            .exceeds_cap_for(size, format)
+            .then(|| policy.reject_reason(true))
+    }
+
     /// The next `draw` may redraw only `rects` (`[x, y, width, height]` each, target pixels, at
     /// most `MAX_RECTS`) of a `size` drawable of `format`, cleared to `clear`. `copy_dst` is
     /// whether the presentation target supports `COPY_DST`; when false, a fullscreen exact-texel
@@ -89,7 +111,10 @@ impl Renderer {
             d.hazard_scratch.reset_armed();
             let old_runs = d.runs.take();
             d.scratch.stash_runs(old_runs);
-            let reason = policy.reject_reason(policy.exceeds_cap_for(size, format));
+            let reason = policy.reject_reason_for(
+                policy.exceeds_cap_for(size, format),
+                d.retained.is_suppressed_unfocused(),
+            );
             (d.layers_reached, d.use_copy, d.drawn) = (false, false, Some(Err(reason)));
             #[cfg(not(target_arch = "wasm32"))]
             d.present_baseline.begin_frame();
@@ -279,16 +304,16 @@ impl Renderer {
             format,
             copy_dst,
         };
-        let policy = self
-            .damage
-            .get_mut()
-            .unwrap_or_else(|e| e.into_inner())
-            .policy;
+        let (policy, suppressed_unfocused) = {
+            let d = self.damage.get_mut().unwrap_or_else(|e| e.into_inner());
+            (d.policy, d.retained.is_suppressed_unfocused())
+        };
         let gate_cap = policy.exceeds_cap_for(size, format);
         let gate_pixels = (!scroll_blit && !gate_cap && policy.gates_small_area_for(size, format))
             .then(|| armed_rect_pixels(rects, size));
-        let gate_skip =
-            gate_cap || gate_pixels.is_some_and(|px| !RetainedSpec::is_small_area_for(size, px));
+        let gate_skip = gate_cap
+            || (!scroll_blit && suppressed_unfocused)
+            || gate_pixels.is_some_and(|px| !RetainedSpec::is_small_area_for(size, px));
         if !supports_clear(clear) || size.0 == 0 || size.1 == 0 || gate_skip {
             self.arm_damage_target(device, queue, rects, target, gate_pixels, scroll_blit);
             return;
@@ -417,14 +442,14 @@ impl Renderer {
         if !supports_clear(target.clear) {
             return Err("clear");
         }
-        let policy = self
-            .damage
-            .get_mut()
-            .unwrap_or_else(|e| e.into_inner())
-            .policy;
-        if policy.exceeds_cap_for(target.size, target.format) {
+        let (policy, suppressed_unfocused) = {
+            let d = self.damage.get_mut().unwrap_or_else(|e| e.into_inner());
+            (d.policy, d.retained.is_suppressed_unfocused())
+        };
+        let exceeded_cap = policy.exceeds_cap_for(target.size, target.format);
+        if exceeded_cap || suppressed_unfocused {
             self.arm_damage_target(device, queue, &[], target, None, false);
-            return Err(policy.reject_reason(true));
+            return Err(policy.reject_reason_for(exceeded_cap, suppressed_unfocused));
         }
         let (cull, out) = plan(self)?;
         let (draw, runs, layers) = cull.borrow();
@@ -544,14 +569,14 @@ impl Renderer {
         if !supports_clear(clear) {
             return Err("clear");
         }
-        let policy = self
-            .damage
-            .get_mut()
-            .unwrap_or_else(|e| e.into_inner())
-            .policy;
-        if policy.exceeds_cap_for(size, format) {
+        let (policy, suppressed_unfocused) = {
+            let d = self.damage.get_mut().unwrap_or_else(|e| e.into_inner());
+            (d.policy, d.retained.is_suppressed_unfocused())
+        };
+        let exceeded_cap = policy.exceeds_cap_for(size, format);
+        if exceeded_cap || suppressed_unfocused {
             self.arm_damage_target(device, queue, &[], target, None, false);
-            return Err(policy.reject_reason(true));
+            return Err(policy.reject_reason_for(exceeded_cap, suppressed_unfocused));
         }
         let compositor = self.armed_for_compositor();
         self.non_spatial_in_place(compositor)?;

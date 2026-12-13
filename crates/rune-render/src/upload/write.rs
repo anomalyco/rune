@@ -34,6 +34,7 @@ pub(super) struct WriteInstancesOutcome {
     pub(super) layers_touched: bool,
     pub(super) same_layer_structure: bool,
     pub(super) uploaded_any: bool,
+    pub(super) first_changed: Option<usize>,
     pub(super) installed_proof: Option<prefix::UploadPrefixProof>,
     pub(super) batch_resume: Option<(usize, usize)>,
 }
@@ -123,50 +124,52 @@ impl Renderer {
 
         let inst_buf = self.instances.buffer();
         let promoted = &mut self.uploads.promoted;
-        for (span, scan) in dirty_spans {
-            if new_skipped.is_empty()
-                || draw::compact_glyph::should_coalesce_wide_span(span, &new_skipped)
-            {
-                image_fast::write_promoted_classified(
-                    inst_buf, staging, promoted, span.start, &instances[span.clone()], *scan,
-                );
-            } else {
-                let flush_sub = |sub: Range<usize>| {
-                    let sub_scan = if sub == *span {
-                        *scan
-                    } else if matches!(scan, SpanImageScan::ProvenNone) {
-                        SpanImageScan::ProvenNone
-                    } else {
-                        SpanImageScan::Unknown
-                    };
-                    image_fast::write_promoted_classified(
-                        inst_buf, staging, promoted, sub.start, &instances[sub], sub_scan,
+        {
+            let mut batch = staging.write_batch();
+            for (span, scan) in dirty_spans {
+                if new_skipped.is_empty()
+                    || draw::compact_glyph::should_coalesce_wide_span(span, &new_skipped)
+                {
+                    image_fast::write_promoted_with_scan(
+                        promoted, span.start, &instances[span.clone()], *scan,
+                        |off, bytes| batch.write_buffer(inst_buf, off, bytes),
                     );
-                };
-                #[cfg(target_arch = "wasm32")]
-                for_each_excluding_coalesced(
-                    span.clone(), &new_skipped, WASM_WIDE_HOLE_COALESCE_MAX, flush_sub,
-                );
-                #[cfg(not(target_arch = "wasm32"))]
-                draw::compact_glyph::for_each_excluding(span.clone(), &new_skipped, flush_sub);
+                } else {
+                    for_each_excluding_coalesced(
+                        span.clone(), &new_skipped, WIDE_HOLE_COALESCE_MAX, |sub| {
+                            let sub_scan = if sub == *span {
+                                *scan
+                            } else if matches!(scan, SpanImageScan::ProvenNone) {
+                                SpanImageScan::ProvenNone
+                            } else {
+                                SpanImageScan::Unknown
+                            };
+                            image_fast::write_promoted_with_scan(
+                                promoted, sub.start, &instances[sub], sub_scan,
+                                |off, bytes| batch.write_buffer(inst_buf, off, bytes),
+                            );
+                        },
+                    );
+                }
             }
-        }
-
-        if !prev_skipped.is_empty() {
-            let keep = if outcome.deferred_event.is_none() && first_dirty > 0 && !new_skipped.is_empty() {
-                let c = prev_skipped.partition_point(|r| (r.end as usize) < first_dirty).min(new_skipped.len());
-                if prev_skipped[..c] == new_skipped[..c] { c } else { 0 }
-            } else {
-                0
-            };
-            let (prev_tail, new_tail) = (&prev_skipped[keep..], &new_skipped[keep..]);
-            if !prev_tail.is_empty() {
-                let floor = prev_tail[0].start as usize;
-                flushed_ranges.clear();
-                flushed_ranges.extend(dirty_spans.iter().filter(|(r, _)| r.end > floor).map(|(r, _)| r.clone()));
-                draw::compact_glyph::for_each_repair_range(prev_tail, new_tail, &flushed_ranges, instances.len(), |repair| {
-                    image_fast::write_promoted(inst_buf, staging, &mut self.uploads.promoted, repair.start, &instances[repair]);
-                });
+            if !prev_skipped.is_empty() {
+                let keep = if outcome.deferred_event.is_none() && first_dirty > 0 && !new_skipped.is_empty() {
+                    let c = prev_skipped.partition_point(|r| (r.end as usize) < first_dirty).min(new_skipped.len());
+                    if prev_skipped[..c] == new_skipped[..c] { c } else { 0 }
+                } else {
+                    0
+                };
+                let (prev_tail, new_tail) = (&prev_skipped[keep..], &new_skipped[keep..]);
+                if !prev_tail.is_empty() {
+                    let floor = prev_tail[0].start as usize;
+                    flushed_ranges.clear();
+                    flushed_ranges.extend(dirty_spans.iter().filter(|(r, _)| r.end > floor).map(|(r, _)| r.clone()));
+                    draw::compact_glyph::for_each_repair_range(prev_tail, new_tail, &flushed_ranges, instances.len(), |repair| {
+                        image_fast::write_promoted_with(promoted, repair.start, &instances[repair], |off, bytes| {
+                            batch.write_buffer(inst_buf, off, bytes);
+                        });
+                    });
+                }
             }
         }
         flushed_ranges.clear();
@@ -236,36 +239,16 @@ impl Renderer {
                     if *held_paint == Some(*paint) && instances.len() == held.len()
             )
         {
-            let touches_compact = {
+            let touches_compact = !self.compact_synced_for(allow_compact) || {
                 let held_slice = self.uploads.shadow_instances().unwrap_or(&[]);
-                match self.compact_glyphs.active() {
-                    Some(cg) => {
-                        !self.compact_synced_for(allow_compact)
-                            || patched.iter().any(|&slot| {
-                                let i = slot as usize;
-                                slot_in_ranges(&cg.wide_skipped, slot)
-                                    || instances
-                                        .get(i)
-                                        .is_some_and(draw::compact_glyph::affects_compact_plan)
-                                    || held_slice
-                                        .get(i)
-                                        .is_some_and(draw::compact_glyph::affects_compact_plan)
-                            })
-                    }
-                    None => {
-                        !self.compact_synced_for(allow_compact)
-                            || (compact_allowed
-                                && patched.iter().any(|&slot| {
-                                    let i = slot as usize;
-                                    instances
-                                        .get(i)
-                                        .is_some_and(draw::compact_glyph::affects_compact_plan)
-                                        || held_slice
-                                            .get(i)
-                                            .is_some_and(draw::compact_glyph::affects_compact_plan)
-                                }))
-                    }
-                }
+                let active_skipped = self.compact_glyphs.active().map(|cg| cg.wide_skipped.as_slice());
+                (active_skipped.is_some() || compact_allowed)
+                    && patched.iter().any(|&slot| {
+                        let i = slot as usize;
+                        active_skipped.is_some_and(|ws| slot_in_ranges(ws, slot))
+                            || instances.get(i).is_some_and(draw::compact_glyph::affects_compact_plan)
+                            || held_slice.get(i).is_some_and(draw::compact_glyph::affects_compact_plan)
+                    })
             };
             let prev_len = instances.len();
             let prev_scratch_caps = (
@@ -295,15 +278,11 @@ impl Renderer {
                         |off, bytes| push_dirty_bytes(&mut dirty_spans, off, bytes.len()),
                     )
                 } else {
-                    write_patched_slots(
-                        self.instances.buffer(),
-                        held,
-                        &mut self.uploads.promoted,
-                        staging,
-                        instances,
-                        patched,
-                        occ_valid,
-                        layer_scopes,
+                    let inst_buf = self.instances.buffer();
+                    let mut batch = staging.write_batch();
+                    block_hash::write_patched_slots_with(
+                        held, &mut self.uploads.promoted, instances, patched, occ_valid, layer_scopes,
+                        |off, bytes| batch.write_buffer(inst_buf, off, bytes),
                     )
                 }
             };
@@ -385,7 +364,11 @@ impl Renderer {
             );
             self.uploads.batched &= !diff.rebatch;
             if diff.invalidate_occlusion {
-                self.uploads.occlusion.invalidate();
+                if let Some(fc) = diff.first_changed.filter(|&fc| fc > 0 && occ_valid) {
+                    self.uploads.occlusion.invalidate_from(fc);
+                } else {
+                    self.uploads.occlusion.invalidate();
+                }
             }
             if (
                 self.uploads.promoted.capacity(),
@@ -419,6 +402,7 @@ impl Renderer {
                     && !diff.layer_structure_changed
                     && has_layer_scopes,
                 uploaded_any: diff.uploaded_instances > 0,
+                first_changed: diff.first_changed,
                 installed_proof,
                 batch_resume,
             };
@@ -679,14 +663,11 @@ impl Renderer {
         } else {
             if !dirty_spans.is_empty() {
                 let inst_buf = self.instances.buffer();
+                let mut batch = staging.write_batch();
                 for (span, scan) in &dirty_spans {
-                    image_fast::write_promoted_classified(
-                        inst_buf,
-                        staging,
-                        &mut self.uploads.promoted,
-                        span.start,
-                        &instances[span.clone()],
-                        *scan,
+                    image_fast::write_promoted_with_scan(
+                        &mut self.uploads.promoted, span.start, &instances[span.clone()], *scan,
+                        |off, bytes| batch.write_buffer(inst_buf, off, bytes),
                     );
                 }
             }
@@ -705,7 +686,11 @@ impl Renderer {
         );
         self.uploads.batched &= !diff.rebatch;
         if diff.invalidate_occlusion {
-            self.uploads.occlusion.invalidate();
+            if let Some(fc) = shadow_prev_len.filter(|_| occ_valid).and_then(|_| diff.first_changed).filter(|&fc| fc > 0) {
+                self.uploads.occlusion.invalidate_from(fc);
+            } else {
+                self.uploads.occlusion.invalidate();
+            }
         } else if occ_empty_valid {
             self.uploads.occlusion.keep_empty_for(instances.len());
         }
@@ -747,6 +732,7 @@ impl Renderer {
                 && !diff.layer_structure_changed
                 && has_layer_scopes,
             uploaded_any: diff.uploaded_instances > 0,
+            first_changed: diff.first_changed,
             installed_proof,
             batch_resume,
         }

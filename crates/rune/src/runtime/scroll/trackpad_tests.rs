@@ -867,3 +867,109 @@ fn native_window_and_shared_defaults_honour_app_trackpad_momentum() {
     );
     assert!(shared_rt_on.core.trackpad_momentum());
 }
+
+#[test]
+fn trackpad_and_horizontal_scroll_prearm_passthrough_retained_scrollport() {
+    use crate::present::{PopulatedRange, RetainedLayerId, RetainedLayerSpec, ScrollConfig};
+
+    fn vertical_passthrough_view(_: &(), _: &mut Cx<()>) -> El {
+        let rows = (0..32usize).map(|i| {
+            el().key(format!("row-{i}"))
+                .size(180.0, 28.0)
+                .fill(crate::Color { r: 0.2, g: 0.25, b: 0.35, a: 1.0 })
+        });
+        let spec = RetainedLayerSpec::new(RetainedLayerId(91))
+            .with_scroll(ScrollConfig::vertical(PopulatedRange::vertical(0.0, 960.0), 0.0));
+        el().w_full().h_full().fill(crate::Color { r: 0.08, g: 0.1, b: 0.14, a: 1.0 }).child(
+            col()
+                .key("list")
+                .absolute(10.0, 10.0)
+                .size(200.0, 160.0)
+                .scroll(ScrollSpec::default())
+                .children(rows)
+                .retained_layer(spec),
+        )
+    }
+
+    let mut rt = Runtime::new((), vertical_passthrough_view, (240.0, 190.0), Env::new(true, 1.0));
+    rt.set_system_reduced_motion(false);
+    rt.set_trackpad_momentum(true);
+    settle(&mut rt, 16);
+
+    // Put the retained scrollport into stationary pass-through (`has_presenter() == true`,
+    // `has_active_retained_layers() == false`), matching hidden/fading overlay scrollbars.
+    {
+        let bridge = rt.core_mut().paint.present.as_deref_mut().expect("present bridge");
+        bridge.contents.clear();
+        bridge.clear_lazy_pose_arm();
+    }
+    assert!(!rt.core().paint.has_active_retained_layers());
+    assert!(rt.core().paint.has_presenter());
+
+    rt.wheel_event(
+        WheelEvent::new(0.0, -24.0)
+            .at(100.0, 100.0)
+            .phase(GesturePhase::Began)
+            .precise(true),
+    );
+    assert!(
+        rt.core()
+            .paint
+            .present
+            .as_deref()
+            .is_some_and(|b| b.wants_lazy_pose_arm()),
+        "trackpad scroll on a stationary passthrough scrollport must request lazy pose arming"
+    );
+
+    // Next frame captures and arms `PoseOnly`, so follow-up trackpad deltas stay on `PoseOnly`.
+    let _ = rt.frame(DT);
+    let _ = rt
+        .present_arm_pose_headless([240, 190])
+        .expect("pre-armed trackpad scrollport must arm PoseOnly");
+    rt.wheel_event(
+        WheelEvent::new(0.0, -20.0)
+            .at(100.0, 100.0)
+            .phase(GesturePhase::Moved)
+            .precise(true),
+    );
+    assert_eq!(rt.core().can_pose_only_frame(), Ok(()));
+    rt.present_shutdown();
+
+    // Horizontal wheel on a stationary passthrough scrollport requests lazy pose arming too.
+    fn horizontal_passthrough_view(_: &(), _: &mut Cx<()>) -> El {
+        let spec = RetainedLayerSpec::new(RetainedLayerId(92))
+            .with_scroll(ScrollConfig::vertical(PopulatedRange::horizontal(0.0, 960.0), 0.0));
+        el().w_full().h_full().fill(crate::Color { r: 0.08, g: 0.1, b: 0.14, a: 1.0 }).child(
+            row()
+                .key("hlist")
+                .absolute(10.0, 10.0)
+                .size(200.0, 160.0)
+                .scroll_x()
+                .child(
+                    el().key("wide")
+                        .size(960.0, 140.0)
+                        .fill(crate::Color { r: 0.2, g: 0.25, b: 0.35, a: 1.0 }),
+                )
+                .retained_layer(spec),
+        )
+    }
+
+    let mut hrt = Runtime::new((), horizontal_passthrough_view, (240.0, 190.0), Env::new(true, 1.0));
+    hrt.set_system_reduced_motion(false);
+    settle(&mut hrt, 16);
+    {
+        let bridge = hrt.core_mut().paint.present.as_deref_mut().expect("present bridge");
+        bridge.contents.clear();
+        bridge.clear_lazy_pose_arm();
+    }
+    hrt.wheel_xy(100.0, 100.0, -24.0, 0.0);
+    assert!(
+        hrt.core()
+            .paint
+            .present
+            .as_deref()
+            .is_some_and(|b| b.wants_lazy_pose_arm()),
+        "horizontal scroll on a stationary passthrough scrollport must request lazy pose arming"
+    );
+    hrt.present_shutdown();
+}

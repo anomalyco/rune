@@ -366,7 +366,7 @@ pub(crate) fn action_fenced(
                 host.queue_a11y(path.to_string(), A11yAct::Select(a, b), queued_fence);
                 return Ok(());
             }
-            let Some((_, lines)) = text::node_lines(view, i) else {
+            let Some((_, lines)) = text::node_lines_local(view, i) else {
                 return Err(SemanticActionRejection::Unsupported);
             };
             let byte = |p: accesskit::TextPosition| {
@@ -388,7 +388,7 @@ pub(crate) fn action_fenced(
                 if line == 0 || line >= tree::LINK_BASE { return None; }
                 let ti = view.index_of_id(pid)?;
                 if !view.caret_browsing_contains(i, ti) { return None; }
-                let (_, lines) = text::node_lines(view, ti)?;
+                let (_, lines) = text::node_lines_local(view, ti)?;
                 let byte = text::byte_at(&lines, line as usize - 1, p.character_index)?;
                 Some((nodes[ti].path.to_string(), byte))
             };
