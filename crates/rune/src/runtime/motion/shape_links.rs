@@ -1,7 +1,7 @@
 use super::*;
 
 impl RuntimeCore {
-    pub(in crate::runtime) fn retarget_shape(&mut self, n: &Node, old: Option<usize>, quiet: bool) {
+    pub(in crate::runtime) fn retarget_shape(&mut self, n: &Node, old: Option<usize>, quiet: bool, keep_flight: bool) {
         let Some(link) = n.vis.shape_builder.as_ref().and_then(|b| b.link()) else { return };
         let id = n.id;
         let animate = !quiet && !self.reduced_motion;
@@ -12,11 +12,12 @@ impl RuntimeCore {
                 let v = self.scene.store().velocity(id, P_SHAPE_MIX).unwrap_or(0.0);
                 self.scene.snap(id, P_SHAPE_MIX, start);
                 self.scene.animate_with_velocity(id, P_SHAPE_MIX, 1.0, v * sign, spring);
+                if n.vis.reflow_motion { self.scene.store_mut().mark_reflow(id, P_SHAPE_MIX); }
             }
         }
         // A moved memo already owns its source even when the previous slot is a stub.
         // Peek can resolve this node before the next frame projects the anchors.
-        if animate && link.active() {
+        if link.active() && (animate || (keep_flight && self.scene.store().is_reflowing(id, P_SHAPE_MIX))) {
             link.sync(self.shape_progress(id));
         } else {
             if self.scene.store().is_animating(id, P_SHAPE_MIX) { self.scene.snap(id, P_SHAPE_MIX, 1.0); }

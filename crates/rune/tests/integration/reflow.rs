@@ -1,0 +1,115 @@
+use rune::{Color, Cx, El, Env, Runtime, Spring, col, el};
+
+const DT: f64 = 1.0 / 120.0;
+
+struct Card {
+    streaming: bool,
+    width: f32,
+    goal: f32,
+    instant: bool,
+}
+
+fn view(s: &Card, _: &mut Cx<Card>) -> El {
+    let spring = Spring::new(0.4, 0.0);
+    let fit = |e: El| {
+        if s.instant { e.instant_changes() } else if s.streaming { e.reflow_motion(spring) } else { e }
+    };
+    let goal = s.goal;
+    // The port has its own pose spring but its layout never changes.
+    let port = el().key("port").size(160.0, 30.0).shape_between_morph(
+        [], goal, spring, |a, b, t| a + (b - a) * t,
+        move |_, pose, shape| shape.rect([0.0, 0.0, pose.copied().unwrap_or(goal), 6.0], Color::WHITE),
+    );
+    col().child(col().key("strip").size(480.0, 80.0).scroll_x()
+        .child(fit(el().key("canvas").size(s.width, 40.0))))
+        .child(fit(port))
+}
+
+fn turning() -> Runtime<Card> {
+    let card = Card { streaming: true, width: 640.0, goal: 20.0, instant: false };
+    let mut rt = Runtime::new(card, view, (480.0, 150.0), Env::new(true, 1.0));
+    rt.set_system_reduced_motion(false);
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.scroll_to_x("strip", 80.0));
+    rt.frame(DT);
+    rt.update(|s, tx| { tx.instant(); s.width = 300.0; s.goal = 120.0; });
+    for _ in 0..4 { assert!(rt.frame(DT)); }
+    assert_eq!(rt.scroll_offset_f64("strip").unwrap().0, 80.0);
+    assert!((21.0..119.0).contains(&port(&rt)));
+    rt
+}
+
+fn port(rt: &Runtime<Card>) -> f32 {
+    rt.instances().iter().find(|i| i.fill[3] == 1.0).unwrap().rect[2]
+}
+
+fn close_during_turn(check: impl Fn(&Runtime<Card>, &Runtime<Card>)) {
+    let mut reference = turning();
+    let mut closing = turning();
+    for k in 0..180 {
+        if k < 8 { closing.update(|s, tx| { s.streaming = false; tx.instant(); }); }
+        let moving = reference.frame(DT);
+        let more = closing.frame(DT);
+        check(&closing, &reference);
+        assert_eq!(more, moving);
+        if !moving {
+            assert!(!closing.frame(DT));
+            return;
+        }
+    }
+    panic!("turn never landed");
+}
+
+#[test]
+fn closing_stream_keeps_the_moving_scroll_limit() {
+    close_during_turn(|rt, reference| {
+        assert_eq!(rt.scroll_offset_f64("strip"), reference.scroll_offset_f64("strip"));
+        assert_eq!(rt.scroll_max_f64("strip"), reference.scroll_max_f64("strip"));
+    });
+}
+
+#[test]
+fn closing_stream_keeps_the_port_on_its_original_trajectory() {
+    close_during_turn(|rt, reference| assert_eq!(port(rt), port(reference)));
+}
+
+#[test]
+fn a_new_ordinary_resize_and_pose_do_not_inherit_the_reflow() {
+    let mut rt = turning();
+    rt.update(|s, tx| { s.streaming = false; tx.instant(); });
+    rt.frame(DT);
+    rt.update(|s, tx| { s.width = 900.0; s.goal = 60.0; tx.scroll_to_x("strip", 400.0); });
+    rt.frame(DT);
+    assert_eq!(rt.scroll_offset_f64("strip").unwrap().0, 400.0);
+    assert_ne!(port(&rt), 60.0);
+    rt.update(|_, tx| tx.instant());
+    rt.frame(DT);
+    assert_eq!(port(&rt), 60.0);
+}
+
+#[test]
+fn a_quiet_change_of_goal_or_explicit_landing_stops_the_port() {
+    for mode in ["changed", "settle", "instant", "reduced"] {
+        let mut rt = turning();
+        if mode == "reduced" { rt.set_system_reduced_motion(true); }
+        rt.update(|s, tx| {
+            s.streaming = false;
+            tx.instant();
+            match mode {
+                "changed" => s.goal = 60.0,
+                "settle" => tx.settle(),
+                "instant" => s.instant = true,
+                _ => {}
+            }
+        });
+        let moving = rt.frame(DT);
+        if mode == "changed" {
+            assert_eq!(port(&rt), 60.0);
+            assert!(moving, "the frame still has the same goal");
+        } else {
+            assert_eq!(port(&rt), 120.0, "{mode}");
+            assert_eq!(rt.scroll_offset_f64("strip").unwrap().0, 0.0, "{mode}");
+            assert!(!moving, "{mode}");
+        }
+    }
+}

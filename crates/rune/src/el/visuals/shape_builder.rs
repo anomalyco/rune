@@ -136,13 +136,15 @@ impl<T: PartialEq> Morph<T> {
         self.progress.replace(progress) != progress || landed
     }
 
-    fn retarget(&self, old: &Self, t: f32) -> Option<(f32, f32)> {
+    fn retarget(&self, old: &Self, t: Option<f32>) -> Option<(f32, f32)> {
         if std::ptr::eq(self, old) { return None; }
         let from = old.from.borrow();
         if self.goal == old.goal {
             self.from.replace(from.clone());
             return None;
         }
+        // A quiet rebuild may carry an unchanged flight, but cannot start a new one.
+        let t = t?;
         // A reversal traverses exactly the same curve backwards, including its velocity.
         if from.as_ref() == Some(&self.goal) {
             self.from.replace(Some(old.goal.clone()));
@@ -187,7 +189,7 @@ impl<T: 'static + PartialEq, const N: usize> ShapeLink for Anchors<T, N> {
         let old = (old as &dyn std::any::Any).downcast_ref::<Self>()?;
         if self.keys == old.keys { self.frames.set(old.frames.get()); }
         let m = self.morph.as_ref()?;
-        let (start, sign) = m.retarget(old.morph.as_ref()?, t?)?;
+        let (start, sign) = m.retarget(old.morph.as_ref()?, t)?;
         Some((start, sign, m.spring))
     }
 

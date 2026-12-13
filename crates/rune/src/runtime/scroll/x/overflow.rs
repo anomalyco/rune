@@ -88,8 +88,7 @@ impl RuntimeCore {
                 let child = &self.tree.nodes[c];
                 // A reflow can outlive the commit that narrowed the content. Clamp to
                 // its current local layout edge, without counting paint offsets or scale.
-                if child.vis.reflow_motion
-                    && self.scene.store().is_animating(child.id, prop::FRAME)
+                if self.scene.store().is_reflowing(child.id, prop::FRAME)
                     && let Some(frame) = self.scene.get(child.id, prop::FRAME)
                 {
                     return f64::from(match flow {

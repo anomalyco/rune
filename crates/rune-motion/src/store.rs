@@ -115,6 +115,8 @@ const META_ALIVE: u8 = 1 << 0;
 /// retire settled at-base tracks and recreate them from `Scene::base` on demand). Cleared on
 /// direct `AnimationStore` / `Choreography` writes so explicitly seeded tracks survive compaction.
 const META_SCENE_OWNED: u8 = 1 << 1;
+/// This flight, not the property or the node, originated in a layout reflow.
+const META_REFLOW: u8 = 1 << 2;
 
 #[derive(Clone, Copy)]
 struct Meta {
@@ -481,6 +483,22 @@ impl AnimationStore {
             v[i] = b;
         }
         true
+    }
+
+    /// Remember a reflow until this track lands or takes a new target.
+    #[doc(hidden)]
+    pub fn mark_reflow<T>(&mut self, node: NodeId, prop: Prop<T>) {
+        if let Some(&t) = self.index.get(&(node.0, prop.id.0))
+            && self.t_slot[t as usize] != NONE
+        {
+            self.t_meta[t as usize].flags |= META_REFLOW;
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn is_reflowing<T>(&self, node: NodeId, prop: Prop<T>) -> bool {
+        !self.active.is_empty() && self.index.get(&(node.0, prop.id.0))
+            .is_some_and(|&t| self.t_meta[t as usize].flags & META_REFLOW != 0)
     }
 
     pub fn active_len(&self) -> usize {
