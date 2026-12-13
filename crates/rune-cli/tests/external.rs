@@ -178,8 +178,10 @@ fn external_subcommand_executes_forwards_args_env_exit_code_and_help() {
         "missing RUNE_EXTERNAL_DEPTH:\n{stdout}"
     );
 
-    // 2. Outside a Rune workspace, RUNE_PINNED_REV and RUNE_WORKSPACE_ROOT are omitted.
+    // 2. Outside a Rune workspace, stale inherited RUNE_PINNED_REV and RUNE_WORKSPACE_ROOT are cleared.
     let out_outside = rune_cmd(temp_bin.path(), empty_home.path(), outside.path())
+        .env("RUNE_WORKSPACE_ROOT", "/stale/parent/workspace")
+        .env("RUNE_PINNED_REV", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
         .args(["ui", "status"])
         .output()
         .expect("run rune ui outside");
@@ -199,6 +201,16 @@ fn external_subcommand_executes_forwards_args_env_exit_code_and_help() {
         "unexpected stderr: {}",
         String::from_utf8_lossy(&out_code.stderr)
     );
+
+    #[cfg(windows)]
+    {
+        let out_win_code = rune_cmd(temp_bin.path(), empty_home.path(), outside.path())
+            .args(["ui", "--exit-code", "3010"])
+            .output()
+            .expect("run rune ui --exit-code 3010");
+        assert_eq!(out_win_code.status.code(), Some(3010));
+        assert!(out_win_code.stderr.is_empty());
+    }
 
     // 4. `rune help ui` delegates to `rune-ui --help`.
     let out_help_ui = rune_cmd(temp_bin.path(), empty_home.path(), outside.path())
@@ -270,4 +282,39 @@ fn external_subcommand_executes_forwards_args_env_exit_code_and_help() {
         "unexpected stderr: {}",
         String::from_utf8_lossy(&out_recurse.stderr)
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn external_subcommand_forwards_non_utf8_args_verbatim() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp_bin = TempDir::new("non-utf8-bin");
+    let empty_home = TempDir::new("non-utf8-home");
+    let work = TempDir::new("non-utf8-work");
+
+    let plugin = temp_bin.path().join("rune-raw");
+    fs::write(&plugin, "#!/bin/sh\nprintf '%s' \"$1\" > \"$2\"\n").expect("write rune-raw");
+    let mut perms = fs::metadata(&plugin).expect("meta").permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&plugin, perms).expect("chmod");
+
+    let raw_bytes = b"pre\xffpost".to_vec();
+    let raw_arg = OsString::from_vec(raw_bytes.clone());
+    let out_file = work.path().join("captured.bin");
+
+    let out = rune_cmd(temp_bin.path(), empty_home.path(), work.path())
+        .arg("raw")
+        .arg(&raw_arg)
+        .arg(&out_file)
+        .output()
+        .expect("run rune raw");
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(fs::read(&out_file).expect("read captured"), raw_bytes);
 }

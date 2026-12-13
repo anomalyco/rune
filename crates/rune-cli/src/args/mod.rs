@@ -5,6 +5,7 @@ mod commands;
 mod flags;
 mod help;
 
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::path::PathBuf;
 
@@ -194,51 +195,94 @@ pub enum Command {
 /// Parses command-line arguments (including `argv[0]`).
 /// When invoked as a Cargo subcommand (`cargo rune ...`), strips the leading `"rune"` token.
 pub fn parse(argv: &[String]) -> Result<Command, CliError> {
-    parse_impl(argv, None)
+    let os: Vec<OsString> = argv.iter().map(OsString::from).collect();
+    parse_os_impl(&os, None)
 }
 
 /// Parses command-line arguments using explicit external-command search directories.
 pub fn parse_with_dirs(argv: &[String], dirs: &[PathBuf]) -> Result<Command, CliError> {
-    parse_impl(argv, Some(dirs))
+    let os: Vec<OsString> = argv.iter().map(OsString::from).collect();
+    parse_os_impl(&os, Some(dirs))
 }
 
-fn parse_impl(argv: &[String], explicit_dirs: Option<&[PathBuf]>) -> Result<Command, CliError> {
+/// Parses OS-native command-line arguments (including `argv[0]`), preserving non-UTF-8
+/// arguments verbatim when dispatching external `rune-<name>` subcommands.
+pub fn parse_os(argv: &[OsString]) -> Result<Command, CliError> {
+    parse_os_impl(argv, None)
+}
+
+/// Parses OS-native command-line arguments using explicit external-command search directories.
+pub fn parse_os_with_dirs(argv: &[OsString], dirs: &[PathBuf]) -> Result<Command, CliError> {
+    parse_os_impl(argv, Some(dirs))
+}
+
+fn os_args_to_utf8(cmd: &str, args: &[OsString]) -> Result<Vec<String>, CliError> {
+    let mut out = Vec::with_capacity(args.len());
+    for arg in args {
+        let Some(s) = arg.to_str() else {
+            return Err(usage_fmt(format_args!(
+                "non-UTF-8 argument for `rune {cmd}`: {}",
+                arg.to_string_lossy()
+            )));
+        };
+        out.push(s.to_string());
+    }
+    Ok(out)
+}
+
+fn parse_os_impl(
+    argv: &[OsString],
+    explicit_dirs: Option<&[PathBuf]>,
+) -> Result<Command, CliError> {
     let mut slice = argv.get(1..).unwrap_or(&[]);
     if let Some(exe) = argv.first() {
-        let stem = std::path::Path::new(exe)
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("");
-        if stem == "cargo-rune" && slice.first().is_some_and(|a| a == "rune") {
+        let stem = std::path::Path::new(exe).file_stem();
+        if stem == Some(OsStr::new("cargo-rune"))
+            && slice.first().is_some_and(|a| a.as_os_str() == OsStr::new("rune"))
+        {
             slice = &slice[1..];
         }
     }
 
-    let Some(first) = slice.first().map(String::as_str) else {
+    let Some(first_os) = slice.first() else {
         return Ok(Command::Help(None));
+    };
+    let Some(first) = first_os.to_str() else {
+        return Err(usage_fmt(format_args!(
+            "unknown command '{}'. Run `rune --help` to see available commands.",
+            first_os.to_string_lossy()
+        )));
     };
 
     match first {
         "-h" | "--help" => Ok(Command::Help(None)),
-        "help" => Ok(Command::Help(slice.get(1).cloned())),
+        "help" => Ok(Command::Help(
+            slice.get(1).and_then(|s| s.to_str()).map(ToString::to_string),
+        )),
         "-V" | "--version" | "version" => Ok(Command::Version),
-        "--list" => match slice.get(1).map(String::as_str) {
+        "--list" => match slice.get(1) {
             None => Ok(Command::List),
-            Some("-h" | "--help") => Ok(Command::Help(None)),
+            Some(arg)
+                if arg.as_os_str() == OsStr::new("-h")
+                    || arg.as_os_str() == OsStr::new("--help") =>
+            {
+                Ok(Command::Help(None))
+            }
             Some(extra) => Err(usage_fmt(format_args!(
-                "unexpected argument for `rune --list`: {extra}"
+                "unexpected argument for `rune --list`: {}",
+                extra.to_string_lossy()
             ))),
         },
-        "new" => parse_new(&slice[1..]),
-        "dev" => parse_dev(&slice[1..]),
-        "check" => parse_check(&slice[1..]),
-        "pins" => parse_pins(&slice[1..]),
-        "doctor" => parse_doctor(&slice[1..]),
-        "preview" => crate::preview::parse_preview(&slice[1..]),
-        "capture" => parse_capture(&slice[1..]),
-        "replay" => parse_replay(&slice[1..]),
-        "inspect" => crate::inspect::parse_inspect(&slice[1..]),
-        "android" => crate::android::parse_android(&slice[1..]),
+        "new" => parse_new(&os_args_to_utf8("new", &slice[1..])?),
+        "dev" => parse_dev(&os_args_to_utf8("dev", &slice[1..])?),
+        "check" => parse_check(&os_args_to_utf8("check", &slice[1..])?),
+        "pins" => parse_pins(&os_args_to_utf8("pins", &slice[1..])?),
+        "doctor" => parse_doctor(&os_args_to_utf8("doctor", &slice[1..])?),
+        "preview" => crate::preview::parse_preview(&os_args_to_utf8("preview", &slice[1..])?),
+        "capture" => parse_capture(&os_args_to_utf8("capture", &slice[1..])?),
+        "replay" => parse_replay(&os_args_to_utf8("replay", &slice[1..])?),
+        "inspect" => crate::inspect::parse_inspect(&os_args_to_utf8("inspect", &slice[1..])?),
+        "android" => crate::android::parse_android(&os_args_to_utf8("android", &slice[1..])?),
         other => {
             if crate::external::is_valid_external_name(other) {
                 let program = match explicit_dirs {

@@ -27,6 +27,7 @@ pub mod replay;
 pub mod pins_sync;
 pub mod watch;
 
+use std::ffi::OsString;
 use std::fmt;
 
 /// Default Rune git repository URL used when scaffolding new apps.
@@ -98,9 +99,22 @@ impl fmt::Display for CliError {
 
 impl std::error::Error for CliError {}
 
+/// Returns the non-zero process exit code to emit for `err`, preserving full `i32` codes.
+pub fn exit_code_for_error(err: &CliError) -> i32 {
+    if err.exit_code == 0 { 1 } else { err.exit_code }
+}
+
 /// Parses `argv` (including `argv[0]`) and executes the requested subcommand.
 pub fn run(argv: &[String]) -> Result<(), CliError> {
-    let command = args::parse(argv)?;
+    run_command(args::parse(argv)?)
+}
+
+/// Parses OS-native `argv` (including `argv[0]`) and executes the requested subcommand.
+pub fn run_os(argv: &[OsString]) -> Result<(), CliError> {
+    run_command(args::parse_os(argv)?)
+}
+
+fn run_command(command: args::Command) -> Result<(), CliError> {
     match command {
         args::Command::Help(topic) => match topic.as_deref() {
             None => {
@@ -118,7 +132,7 @@ pub fn run(argv: &[String]) -> Result<(), CliError> {
                         return external::run(&external::ExternalArgs {
                             name: name.to_string(),
                             program,
-                            args: vec!["--help".to_string()],
+                            args: vec![OsString::from("--help")],
                         });
                     }
                 }

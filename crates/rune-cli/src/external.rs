@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
@@ -28,7 +28,7 @@ pub const BUILTIN_COMMANDS: &[&str] = &[
 pub struct ExternalArgs {
     pub name: String,
     pub program: PathBuf,
-    pub args: Vec<String>,
+    pub args: Vec<OsString>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -116,6 +116,7 @@ pub fn run(args: &ExternalArgs) -> Result<(), CliError> {
     let next_depth = check_recursion_depth(&args.name, env::var_os(RECURSION_ENV).as_deref())?;
     let mut cmd = Command::new(&args.program);
     cmd.args(&args.args)
+        .env_remove("RUNE_CLI_REV").env_remove("RUNE_WORKSPACE_ROOT").env_remove("RUNE_PINNED_REV")
         .env("RUNE_CLI_VERSION", env!("CARGO_PKG_VERSION"))
         .env(RECURSION_ENV, next_depth.to_string());
     if let Ok(exe) = env::current_exe() { cmd.env("RUNE_CLI", exe); }

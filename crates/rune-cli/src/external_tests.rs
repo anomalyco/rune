@@ -5,7 +5,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::args::{Command, help_text, is_builtin_topic, parse_with_dirs, render_help_with_dirs, render_list_with_dirs};
+use crate::args::{
+    Command, help_text, is_builtin_topic, parse_os_with_dirs, parse_with_dirs,
+    render_help_with_dirs, render_list_with_dirs,
+};
+use crate::{CliError, exit_code_for_error};
 use crate::external::{
     BUILTIN_COMMANDS, ExternalArgs, MAX_RECURSION_DEPTH, check_recursion_depth,
     discover_workspace_context, find_in_dirs, is_builtin_command, is_valid_external_name,
@@ -251,7 +255,10 @@ fn parse_with_dirs_and_help_rendering() {
         Command::External(ExternalArgs {
             name: "ui".to_string(),
             program: ui_bin.clone(),
-            args: svec(&["add", "dialog", "--dry-run"]),
+            args: ["add", "dialog", "--dry-run"]
+                .into_iter()
+                .map(OsString::from)
+                .collect(),
         })
     );
 
@@ -352,4 +359,61 @@ fn discovers_offline_pinned_rev_from_pin_file_or_cargo_toml() {
     .expect("write Cargo.toml");
     fs::write(broken.path().join(RUNE_PIN_FILE), "{ not json").expect("write broken");
     assert_eq!(discover_workspace_context(broken.path()), None);
+}
+
+#[test]
+fn exit_code_for_error_preserves_full_i32_codes() {
+    assert_eq!(exit_code_for_error(&CliError::with_code("", 3010)), 3010);
+    assert_eq!(exit_code_for_error(&CliError::with_code("", 42)), 42);
+    assert_eq!(exit_code_for_error(&CliError::with_code("", -1)), -1);
+    assert_eq!(exit_code_for_error(&CliError::with_code("", 0)), 1);
+}
+
+#[test]
+fn parse_os_preserves_non_unicode_external_args_and_rejects_builtin_non_unicode() {
+    let tmp = TempDir::new("non-utf8");
+    let ui_bin = make_exec(tmp.path(), "rune-ui");
+    let dirs = vec![tmp.path().to_path_buf()];
+
+    #[cfg(unix)]
+    let non_utf8 = {
+        use std::os::unix::ffi::OsStringExt;
+        OsString::from_vec(vec![b'f', b'o', b'o', 0xff, b'b', b'a', b'r'])
+    };
+    #[cfg(windows)]
+    let non_utf8 = {
+        use std::os::windows::ffi::OsStringExt;
+        OsString::from_wide(&[b'f' as u16, 0xD800, b'b' as u16])
+    };
+
+    let parsed = parse_os_with_dirs(
+        &[
+            OsString::from("rune"),
+            OsString::from("ui"),
+            OsString::from("--raw"),
+            non_utf8.clone(),
+        ],
+        &dirs,
+    )
+    .unwrap();
+    assert_eq!(
+        parsed,
+        Command::External(ExternalArgs {
+            name: "ui".to_string(),
+            program: ui_bin,
+            args: vec![OsString::from("--raw"), non_utf8.clone()],
+        })
+    );
+
+    let builtin_err = parse_os_with_dirs(
+        &[OsString::from("rune"), OsString::from("dev"), non_utf8.clone()],
+        &dirs,
+    )
+    .unwrap_err();
+    assert_eq!(builtin_err.exit_code, 2);
+    assert!(builtin_err.message.contains("non-UTF-8"));
+
+    let unknown_err = parse_os_with_dirs(&[OsString::from("rune"), non_utf8], &dirs).unwrap_err();
+    assert_eq!(unknown_err.exit_code, 2);
+    assert!(unknown_err.message.contains("unknown command"));
 }
