@@ -296,7 +296,6 @@ fn tree_scroll_bar_renders_drags_wheels_pages_reveals_with_zero_commits() {
     rt.pointer_up(x, y0 + 60.0);
     rt.frame(7.0 / 60.0);
     assert_eq!(SCROLL_VIEW_RUNS.with(|c| c.get()), runs_before, "dragging the tree scroll bar must not re-run the app view");
-    assert!(rt.live_only_warnings().is_empty(), "{:#?}", rt.live_only_warnings());
     let moved_thumb = find_key(&rt, "thumb").unwrap().rect;
     assert!(moved_thumb[1] > thumb.rect[1] + 20.0, "thumb moved down: {:?} -> {:?}", thumb.rect, moved_thumb);
 
@@ -304,6 +303,7 @@ fn tree_scroll_bar_renders_drags_wheels_pages_reveals_with_zero_commits() {
     rt.wheel(bar.rect[0] + bar.rect[2] * 0.5, 60.0, 200.0);
     rt.frame(8.0 / 60.0);
     assert_eq!(SCROLL_VIEW_RUNS.with(|c| c.get()), runs_before, "wheeling over the scroll bar must not re-run the app view");
+    rt.check_live_only(true);
     let after_wheel = find_key(&rt, "thumb").unwrap().rect;
     assert!(after_wheel[1] < moved_thumb[1], "wheel over bar scrolled back up: {:?} -> {:?}", moved_thumb, after_wheel);
 
@@ -322,6 +322,11 @@ fn tree_scroll_bar_renders_drags_wheels_pages_reveals_with_zero_commits() {
     }
     let revealed = find_key(&rt, "row45").expect("row45 mounted after reveal");
     assert!(revealed.visible[3] > 20.0, "row45 visible: {:?}", revealed.visible);
+
+    // Exercise debug LIVE_ONLY_CHECK (> 0.25s after last commit) and assert zero stale-view warnings.
+    rt.wheel(bar.rect[0] + bar.rect[2] * 0.5, 60.0, -4.0);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.live_only_warnings().is_empty(), "{:#?}", rt.live_only_warnings());
 }
 
 #[test]

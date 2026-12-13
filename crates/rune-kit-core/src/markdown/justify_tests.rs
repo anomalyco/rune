@@ -1,21 +1,11 @@
 //! `Markdown::justify` and `Markdown::reveal_lines`.
 
-use std::sync::Mutex;
-
 use rune::{Cx, Env, Runtime, col};
 
 use super::render::{ParaJustify, capture_para_justifies, tail_para_closed};
 use super::*;
 
-pub(crate) static MARKDOWN_HOOK_LOCK: Mutex<()> = Mutex::new(());
-
-pub(super) fn capture_justifies<R>(f: impl FnOnce() -> R) -> (R, Vec<(String, ParaJustify)>) {
-    let _guard = MARKDOWN_HOOK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    capture_para_justifies(f)
-}
-
 pub(super) fn capture_frame<S: 'static>(rt: &mut Runtime<S>, dt: f64) -> (bool, Vec<(String, ParaJustify)>) {
-    let _guard = MARKDOWN_HOOK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let before = rt.stats.commits;
     let (_, log) = capture_para_justifies(|| rt.frame(dt));
     (rt.stats.commits > before, log)
@@ -49,7 +39,7 @@ fn last_inline_map(map: &BlockMap) -> Option<&SpanMap> {
 }
 
 fn render_justifies(md: Markdown, style: &MarkdownStyle) -> Vec<(String, ParaJustify)> {
-    let (el, log) = capture_justifies(|| md.render(style));
+    let (el, log) = capture_para_justifies(|| md.render(style));
     drop(el);
     log
 }

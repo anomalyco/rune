@@ -742,6 +742,14 @@ fn runtime_hover_and_press_stateless_zero_view_commits() {
     rt.frame(1.0 / 60.0);
 
     assert_eq!(RUNS.load(Ordering::Relaxed), before, "hover/press feedback must not commit views");
+    rt.check_live_only(true);
+    for _ in 0..20 {
+        rt.frame(1.0 / 60.0);
+    }
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.live_only_warnings().is_empty(), "{:?}", rt.live_only_warnings());
 }
 
 #[test]

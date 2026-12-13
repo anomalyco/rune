@@ -1,1 +1,1 @@
-- Preserved custom Markdown diagram renderer element keys inside the `"card"` wrapper and isolated `rune-kit-core` / `rune-kit` headless tests against parallel hook races, debug `LIVE_ONLY_CHECK` commits, and platform copy modifiers (Refs #6275).
+- Preserved custom Markdown diagram renderer element keys inside the `"card"` wrapper and aligned `rune-kit-core` / `rune-kit` headless tests with per-runtime commit checks, scoped debug `LIVE_ONLY_CHECK` windows, settled streaming frame assertions, and platform copy modifiers (Refs #6275).
