@@ -117,15 +117,16 @@ impl Canvas {
         self.marks.push((self.ops.len(), self.labels.len(), part));
     }
 
-    /// What `part` is keyed by, in its pieces and its hover groups alike.
-    pub(crate) fn part_key(&self, part: &Part) -> (String, Kind) {
-        let (mut key, kind) = self.names.key(part);
-        // Turned on its side, every edge takes a new route: a diagram streaming in glides its
-        // nodes to their new places and draws its edges on afresh, rather than bending the old
-        // lines into the new ones.
-        if self.turned && kind == Kind::Edge {
+    /// A turned edge has a different route and different hit regions, but the same label.
+    fn route_key(&self, key: &mut String, kind: Option<Kind>) {
+        if self.turned && kind == Some(Kind::Edge) {
             key.push_str("|v");
         }
+    }
+
+    pub(crate) fn part_key(&self, part: &Part) -> (String, Kind) {
+        let (mut key, kind) = self.names.key(part);
+        self.route_key(&mut key, Some(kind));
         (key, kind)
     }
 
@@ -175,7 +176,7 @@ pub(crate) fn pieces(
     for (part, ops, labels) in runs {
         let (mut run_key, kind) = match part {
             Some(p) => {
-                let (key, kind) = c.part_key(p);
+                let (key, kind) = c.names.key(p);
                 (key, Some(kind))
             }
             None => {
@@ -198,17 +199,21 @@ pub(crate) fn pieces(
             seen.insert(run_key.clone(), 1);
             0
         };
-        if n > 0 {
-            write!(run_key, "~{n}").ok();
-        }
+        // A new route replaces the line, not its words. Keep a label's identity (including
+        // parallel-edge and extra-run suffixes) when the layout turns.
         for (j, i) in labels.enumerate() {
             label_keys[i] = match kind {
+                Some(k) if n > 0 => (format!("{run_key}~{n}.t{j}"), Some(k)),
                 Some(k) => (format!("{run_key}.t{j}"), Some(k)),
                 None => {
                     rest_labels += 1;
                     (format!("t{}", rest_labels - 1), None)
                 }
             };
+        }
+        c.route_key(&mut run_key, kind);
+        if n > 0 {
+            write!(run_key, "~{n}").ok();
         }
         if let Some(piece) = piece(c, ops, run_key, kind, &map, analytic) {
             pieces.push(piece);
