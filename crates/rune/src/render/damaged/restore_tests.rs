@@ -1,4 +1,4 @@
-use super::{RestorePath, restore_via_copy};
+use super::{RestorePath, restore_via_copy, supports_scroll_blit};
 use super::super::*;
 
 fn last_restore(renderer: &Renderer) -> Option<RestorePath> {
@@ -87,6 +87,85 @@ fn restore_via_copy_disables_blit_encoder_on_metal_only() {
         assert!(!restore_via_copy(no_copy, backend), "{backend:?} without COPY_DST");
         assert!(restore_via_copy(copy_only, backend), "{backend:?} with COPY_DST");
         assert!(restore_via_copy(full_surface, backend), "{backend:?} with full surface usage");
+    }
+}
+
+#[test]
+fn supports_scroll_blit_matrix_across_backends_usages_base_vertex_and_formats() {
+    use wgpu::{Backend, TextureFormat as F, TextureUsages as U};
+
+    let usages = [
+        U::empty(),
+        U::RENDER_ATTACHMENT | U::COPY_SRC,
+        U::RENDER_ATTACHMENT | U::COPY_DST,
+        U::RENDER_ATTACHMENT | U::COPY_SRC | U::COPY_DST | U::TEXTURE_BINDING,
+    ];
+    let float_formats = [
+        F::Rgba8Unorm,
+        F::Rgba8UnormSrgb,
+        F::Bgra8Unorm,
+        F::Bgra8UnormSrgb,
+        F::Rgba16Float,
+        F::Rgb10a2Unorm,
+    ];
+    let non_float_formats = [F::Rgba8Uint, F::Rgba8Sint, F::Depth32Float, F::Stencil8];
+    let backends = [
+        Backend::Metal,
+        Backend::Dx12,
+        Backend::Vulkan,
+        Backend::Gl,
+        Backend::BrowserWebGpu,
+        Backend::Noop,
+    ];
+
+    // Metal keeps restore_via_copy = false unconditionally while enabling render-pass ScrollBlit
+    // whenever BASE_VERTEX (non-zero first_instance) and a float-sampleable view_format hold.
+    for usage in usages {
+        assert!(!restore_via_copy(usage, Backend::Metal));
+        for fmt in float_formats {
+            assert!(
+                supports_scroll_blit(usage, Backend::Metal, true, fmt),
+                "Metal with BASE_VERTEX + {fmt:?} (usage={usage:?}) must support ScrollBlit",
+            );
+            assert!(
+                !supports_scroll_blit(usage, Backend::Metal, false, fmt),
+                "Metal without BASE_VERTEX must fail closed for ScrollBlit ({fmt:?})",
+            );
+        }
+        for fmt in non_float_formats {
+            assert!(
+                !supports_scroll_blit(usage, Backend::Metal, true, fmt),
+                "Metal non-float {fmt:?} must fail closed for render-pass ScrollBlit",
+            );
+            assert!(
+                !supports_scroll_blit(usage, Backend::Metal, false, fmt),
+                "Metal non-float {fmt:?} without BASE_VERTEX must fail closed",
+            );
+        }
+    }
+
+    // Non-Metal backends allow COPY_DST copy-path unconditionally, and allow non-COPY_DST targets
+    // (e.g. WebGPU/render-pass surfaces) only when BASE_VERTEX and float-sampleable format hold.
+    for backend in backends.into_iter().filter(|&b| b != Backend::Metal) {
+        for usage in usages {
+            let can_copy = restore_via_copy(usage, backend);
+            for first_instance in [false, true] {
+                for fmt in float_formats {
+                    assert_eq!(
+                        supports_scroll_blit(usage, backend, first_instance, fmt),
+                        can_copy || first_instance,
+                        "{backend:?} usage={usage:?} first_instance={first_instance} fmt={fmt:?}",
+                    );
+                }
+                for fmt in non_float_formats {
+                    assert_eq!(
+                        supports_scroll_blit(usage, backend, first_instance, fmt),
+                        can_copy,
+                        "{backend:?} non-float {fmt:?} usage={usage:?} first_instance={first_instance}",
+                    );
+                }
+            }
+        }
     }
 }
 

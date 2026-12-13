@@ -119,6 +119,7 @@ impl Default for DamageState {
             retained: RetainedState::default(),
             policy: RetainedDamagePolicy::platform_default(),
             blit: None,
+            offset_blit: None,
             clear_transparent: None,
             armed: Vec::new(),
             runs: None,
@@ -295,6 +296,7 @@ impl Renderer {
         let d = self.damage.get_mut().unwrap_or_else(|e| e.into_inner());
         drop(d.clear_retained());
         d.blit = None;
+        d.offset_blit = None;
         d.clear_transparent = None;
     }
 

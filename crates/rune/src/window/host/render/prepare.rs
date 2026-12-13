@@ -172,8 +172,12 @@ pub(in crate::window::host) fn prepare_window_render(
             let swap = l.swap_generation();
             let atlas = damage::GlyphAtlas::of(&rt.text.atlas);
             let fade_stops = rt.fade_stops();
-            let allow_scroll = copy_dst
-                && !compositor_active
+            let allow_scroll = crate::render::damage_supports_scroll_blit(
+                l.config.usage,
+                gpu.backend(),
+                renderer.supports_first_instance(),
+                renderer.format(),
+            ) && !compositor_active
                 && crate::render::scroll_blit_fits(size, l.config.format);
             let scrolling = rt.scrolling();
             let suppressed_unfocused = renderer.core.is_damage_suppressed_unfocused();

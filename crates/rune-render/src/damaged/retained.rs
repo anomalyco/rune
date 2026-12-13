@@ -15,7 +15,7 @@ use std::time::Duration;
 
 mod blit;
 mod policy;
-pub use self::blit::{Blit, Clear};
+pub use self::blit::{Blit, Clear, OffsetBlit};
 pub use self::policy::{
     LOW_FILL_RATE_UMA_GATE_MIN_BYTES, RetainedDamagePolicy, is_intel_pre_xe_integrated_device_id,
     is_low_fill_rate_uma,
@@ -194,6 +194,13 @@ impl Retained {
 
     pub fn matches(&self, spec: RetainedSpec) -> bool {
         self.matches_geometry_and_format(spec) && (!spec.needs_blit || self.blit_bind.is_some())
+    }
+
+    /// Like [`Self::matches`], requiring `COPY_DST` when `!spec.needs_blit` so copy-path
+    /// `ScrollBlit` reallocates when switching from `copy_dst = false` to `true`.
+    pub fn matches_scroll(&self, spec: RetainedSpec) -> bool {
+        self.matches(spec)
+            && (spec.needs_blit || self.texture.usage().contains(wgpu::TextureUsages::COPY_DST))
     }
 
     #[inline]
@@ -383,7 +390,7 @@ impl RetainedState {
             return (RetainedEffect::None, self.release());
         }
         if let Some(r) = self.as_allocated()
-            && r.matches(spec)
+            && if scroll_blit { r.matches_scroll(spec) } else { r.matches(spec) }
         {
             return (
                 if eligible {
@@ -397,7 +404,7 @@ impl RetainedState {
         if !eligible {
             return (RetainedEffect::None, self.release());
         }
-        // Same geometry but upgraded to TEXTURE_BINDING: demand is already proven.
+        // Same geometry but upgraded usage (TEXTURE_BINDING / COPY_DST): demand is already proven.
         let upgrade = self
             .as_allocated()
             .is_some_and(|r| r.matches_geometry_and_format(spec));
@@ -553,7 +560,7 @@ impl RetainedState {
                     match self {
                         Self::Behind { retained, unfocused_since, .. }
                         | Self::Current { retained, unfocused_since, .. }
-                            if retained.matches(spec) =>
+                            if retained.matches_scroll(spec) =>
                         {
                             *unfocused_since = Some(t);
                             return (RetainedEffect::Reuse, None);

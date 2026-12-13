@@ -49,6 +49,12 @@ impl Renderer {
         self.core.set_device_key(key);
         self.core
             .set_prefer_backdrop_blit(rune_render::should_prefer_backdrop_blit(Some(&gpu.adapter)));
+        self.core.set_supports_first_instance(
+            gpu.adapter
+                .get_downlevel_capabilities()
+                .flags
+                .contains(wgpu::DownlevelFlags::BASE_VERTEX),
+        );
         self.core.set_retained_damage_policy(
             rune_render::damaged::RetainedDamagePolicy::for_adapter(Some(&gpu.adapter)),
         );
