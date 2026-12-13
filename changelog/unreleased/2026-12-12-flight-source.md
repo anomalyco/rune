@@ -1,0 +1,1 @@
+- `Tx::launch` and `Tx::fly_text` now start at the last drawn text position when a poll inserts or removes rows in the same frame as a send.
