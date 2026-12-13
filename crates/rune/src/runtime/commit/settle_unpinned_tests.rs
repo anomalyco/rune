@@ -580,17 +580,17 @@ fn unpinned_deferred_fill_hydrates_full_overscan_within_eight_frames() {
     const VIEW_H: f32 = 180.0;
     const ROW_H: f32 = 32.0;
 
-    fn view(_: &(), _: &mut Cx<()>) -> El {
-        let list = col()
-            .key("rows")
-            .w_full()
-            .growth(GrowthSpec::default())
-            .virtual_rows(
-                COUNT,
-                ROW_H,
-                |_: &(), i| Cow::Owned(format!("r{i}")),
-                |_: &(), _| el().w_full().h(ROW_H).fill(Color::WHITE),
-            );
+    fn view(overscan: &Option<(f32, f32)>, _: &mut Cx<Option<(f32, f32)>>) -> El {
+        let mut list = col().key("rows").w_full().growth(GrowthSpec::default());
+        if let Some((ov, edge)) = *overscan {
+            list = list.virtual_overscan(ov, edge);
+        }
+        let list = list.virtual_rows(
+            COUNT,
+            ROW_H,
+            |_: &Option<(f32, f32)>, i| Cow::Owned(format!("r{i}")),
+            |_: &Option<(f32, f32)>, _| el().w_full().h(ROW_H).fill(Color::WHITE),
+        );
         col()
             .key("scroll")
             .size(300.0, VIEW_H)
@@ -598,70 +598,54 @@ fn unpinned_deferred_fill_hydrates_full_overscan_within_eight_frames() {
             .child(list)
     }
 
-    let mut rt = Runtime::new((), view, (300.0, VIEW_H), Env::new(true, 1.0));
-    rt.frame(0.0);
+    let drain_fill = |rt: &mut Runtime<Option<(f32, f32)>>, initial_frames: usize, label: &str| {
+        let path = "scroll/rows";
+        let rebuilds_before = rt.stats.rebuilds;
+        let remounts_before = rt.stats.remounts;
+        let mut frames = initial_frames;
+        loop {
+            let animating = rt.frame(1.0 / 120.0);
+            frames += 1;
+            assert!(
+                frames <= 8,
+                "{label} must settle within 8 frames (including terminal frame), stuck at {:?}",
+                rt.core().commit.virtuals[path].range,
+            );
+            if !animating {
+                break;
+            }
+        }
+        assert!(!rt.core().commit.virtuals[path].has_deferred_overscan_fill(), "{label}: cleared deferred fill");
+        assert!(rt.wake_deadline().is_none(), "{label}: settled without arming a resume timer");
+        assert_eq!(rt.stats.rebuilds, rebuilds_before, "{label}: overscan hydration stays on Remount");
+        assert!(rt.stats.remounts > remounts_before, "{label}: overscan hydration runs Remount commits");
+    };
+
     let path = "scroll/rows";
+    let mut rt = Runtime::new(None, view, (300.0, VIEW_H), Env::new(true, 1.0));
+    rt.frame(0.0);
     assert_eq!(rt.core().commit.virtuals[path].range, 0..7);
     assert!(rt.core().commit.virtuals[path].has_deferred_overscan_fill());
-
-    // Keep full INDEXED_BUDGET (0.5 vp/side) until OverscanFill::Settled so the remaining
-    // <= 6 tail rows past buffer_floor never drop to 0.15 vp/frame and stall past FILL_FRAMES.
-    let rebuilds_after_f0 = rt.stats.rebuilds;
-    let mut fill_frames = 0usize;
-    while rt.frame(1.0 / 120.0) {
-        fill_frames += 1;
-        assert!(
-            fill_frames <= 8,
-            "fresh unpinned deferred fill must settle within 8 frames, stuck at {:?}",
-            rt.core().commit.virtuals[path].range,
-        );
-    }
-    assert!(
-        !rt.core().commit.virtuals[path].has_deferred_overscan_fill(),
-        "fresh unpinned deferred fill must clear has_deferred_overscan_fill()",
-    );
-    assert!(
-        rt.wake_deadline().is_none(),
-        "fresh unpinned fill must settle without arming a resume timer",
-    );
+    drain_fill(&mut rt, 0, "fresh default unpinned fill");
     assert_eq!(rt.core().commit.virtuals[path].range, 0..17);
-    assert_eq!(
-        rt.stats.rebuilds, rebuilds_after_f0,
-        "fresh unpinned overscan hydration stays on Remount",
-    );
 
     // Mid-list jump: both sides cross buffer_floor with <= 6 rows remaining; continuing fill
-    // must still finish full ±2.0 vp overscan (48..77) within <= 8 frames via Remount.
+    // must still finish full ±2.0 vp overscan (48..77) within <= 8 total frames via Remount.
     rt.update_if(|_, tx| {
         tx.scroll_to_instant("scroll", 0.0, 1920.0);
         false
     });
     let anim_jump = rt.frame(1.0 / 120.0);
-    assert!(
-        anim_jump && rt.core().commit.virtuals[path].has_deferred_overscan_fill(),
-        "uncovered jump must arm deferred overscan fill",
-    );
-    let rebuilds_after_jump = rt.stats.rebuilds;
-    let mut jump_frames = 1usize;
-    while rt.frame(1.0 / 120.0) {
-        jump_frames += 1;
-        assert!(
-            jump_frames <= 8,
-            "unpinned jump deferred fill must settle within 8 frames, stuck at {:?}",
-            rt.core().commit.virtuals[path].range,
-        );
-    }
-    assert!(
-        !rt.core().commit.virtuals[path].has_deferred_overscan_fill(),
-        "unpinned jump must clear has_deferred_overscan_fill() without stalling",
-    );
-    assert!(
-        rt.wake_deadline().is_none(),
-        "unpinned jump fill must settle without arming a resume timer",
-    );
+    assert!(anim_jump && rt.core().commit.virtuals[path].has_deferred_overscan_fill());
+    drain_fill(&mut rt, 1, "unpinned jump fill");
     assert_eq!(rt.core().commit.virtuals[path].range, 48..77);
-    assert_eq!(
-        rt.stats.rebuilds, rebuilds_after_jump,
-        "unpinned jump overscan hydration stays on Remount",
-    );
+
+    // Maximum configured overscan (8.0 vp) scales the fill budget so hydration still completes
+    // within <= 8 total frames without hitting FILL_FRAMES (12) / State::Waiting.
+    let mut rt_wide = Runtime::new(Some((8.0, 7.5)), view, (300.0, VIEW_H), Env::new(true, 1.0));
+    rt_wide.frame(0.0);
+    assert_eq!(rt_wide.core().commit.virtuals[path].range, 0..7);
+    assert!(rt_wide.core().commit.virtuals[path].has_deferred_overscan_fill());
+    drain_fill(&mut rt_wide, 0, "max 8.0 vp overscan fill");
+    assert_eq!(rt_wide.core().commit.virtuals[path].range, 0..51);
 }
