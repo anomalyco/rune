@@ -161,6 +161,8 @@ pub enum Label<'a> {
     Unread,
     /// A failed status in a tab strip (English: `"Failed"`).
     Failed,
+    /// A saved status in a tab strip (English: `"Saved"`).
+    Saved,
     /// An indeterminate spinner or loader (English: `"Loading"`).
     Loading,
     /// A search field's placeholder or accessible name, optionally naming what it searches
@@ -306,6 +308,7 @@ pub(crate) fn english(label: Label<'_>) -> String {
         Label::NeedsAttention => "Needs attention".into(),
         Label::Unread => "Unread".into(),
         Label::Failed => "Failed".into(),
+        Label::Saved => "Saved".into(),
         Label::Loading => "Loading".into(),
         Label::Search(Some(name)) if !name.is_empty() => ["Search ", name].concat(),
         Label::Search(_) => "Search".into(),

@@ -56,7 +56,7 @@ pub(super) struct Place {
     pub group_accent: Option<Color>,
     /// Its width across a horizontal strip; `None` fills a vertical one.
     pub width: Option<f32>,
-    /// Sized to its intrinsic label width (`TabOverflow::Scroll` in horizontal orientation).
+    /// Sized to its intrinsic label width (`TabOverflow::Scroll` or `TabStrip::intrinsic_widths` horizontally).
     pub content_width: bool,
     pub density: TabDensity,
     pub active: bool,
@@ -95,6 +95,7 @@ pub(super) fn build(item: TabItemCore<'_>, at: Place, prev: Option<&str>, st: &S
     let icon_only = at.density == TabDensity::IconOnly;
     let dotted = matches!(status, Some(TabItemStatus::Attention | TabItemStatus::Unread | TabItemStatus::Failed));
     let busy = status == Some(TabItemStatus::Busy);
+    let saved = status == Some(TabItemStatus::Saved);
     let closable = item.closable && !item.pinned && bind.has_close() && !editing;
     let two_line = vertical && item.subtitle.is_some();
 
@@ -128,8 +129,8 @@ pub(super) fn build(item: TabItemCore<'_>, at: Place, prev: Option<&str>, st: &S
         (false, false) => pill.px(6.0).gap(6.0),
     };
 
-    // A busy icon-only tab spins in its avatar's place.
-    let lead = match icon_only && busy {
+    // A busy or saved icon-only tab draws its mark in the centered slot over the avatar.
+    let lead = match icon_only && (busy || saved) {
         true => row().key("avatar").size(k.text_size(16.0), k.text_size(16.0)),
         false => lead(item.avatar, item.icon, at.active, icon_only && dotted, status, k),
     };
@@ -289,11 +290,14 @@ pub(super) fn build(item: TabItemCore<'_>, at: Place, prev: Option<&str>, st: &S
     }
     if !editing {
         let lock = at.width.filter(|_| st.horizontal_lock).unwrap_or(0.0);
+        let ratio_lock = st.shrink_ratio.filter(|_| st.horizontal_lock);
         slot = bind.bind_tab(slot, TabBindCtx {
             id: &id,
             lane: at.lane,
             vertical,
             lock,
+            ratio_lock,
+            click_slop: st.drag_threshold,
             closable,
             select_early: st.select_on_drag_start,
             active: at.active,

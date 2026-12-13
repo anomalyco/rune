@@ -19,7 +19,7 @@ use self::incoming::Incoming;
 
 /// Points the pointer travels before a press becomes a reorder (a finger's 8 points are the
 /// runtime's touch slop, which holds its moves back until then, as dnd-kit's touch constraint).
-const SLOP: f32 = 4.0;
+pub(super) const SLOP: f32 = 4.0;
 
 /// The gestures of one [`TabStrip`](super::TabStrip), owned by the app (`TabDragState::default()`)
 /// and passed to [`TabStrip::drag_state`](super::TabStrip::drag_state). One instance can serve a
@@ -31,6 +31,8 @@ pub struct TabDragState {
     /// the next close button lands under the pointer. Set when a tab closes from the pointer;
     /// cleared when the pointer leaves the strip, and the tabs then spring to their new width.
     pub width_lock: Option<f32>,
+    /// Holds the proportional shrink ratio while closing tabs under `intrinsic_widths(true)`.
+    ratio_lock: Option<f32>,
     hovered: Option<String>,
     /// A tab dragged from another strip hovers here ([`Self::set_incoming`]).
     incoming: Incoming,
@@ -146,6 +148,8 @@ struct Grab {
     at: [f32; 2],
     scrolled: f32,
     pitch: f32,
+    /// Points the pointer travels before a press becomes a drag (matches `El::click_slop`).
+    slop: f32,
     /// Crossed the runtime's click slop on either axis, so no `on_press` follows the release.
     past_slop: bool,
 }
@@ -210,6 +214,7 @@ pub(super) struct Lane {
     pub pitches: Rc<[f32]>,
     pub pinned: bool,
     pub tear: Option<TearOutSpec>,
+    pub slop: f32,
 }
 
 impl Lane {
@@ -282,7 +287,14 @@ impl TabDragState {
     /// The pointer left the strip: whether that let go of a width lock, which moves the tabs.
     pub(super) fn leave(&mut self) -> bool {
         self.hovered = None;
+        self.ratio_lock = None;
         self.width_lock.take().is_some()
+    }
+    pub(super) fn set_ratio_lock(&mut self, ratio: Option<f32>) {
+        self.ratio_lock = ratio;
+    }
+    pub(super) fn ratio_lock(&self) -> Option<f32> {
+        self.width_lock.and(self.ratio_lock)
     }
     pub(super) fn report_rect(&mut self, rect: [f32; 4]) {
         if let Gesture::Dragging {
@@ -316,7 +328,7 @@ impl TabDragState {
 
     /// The press landed at `grab` in a tab, with the strip scrolled `scrolled` along itself.
     pub(super) fn press(&mut self, lane: &Lane, grab: [f32; 2], scrolled: f32) {
-        let grab = Grab { at: grab, scrolled, pitch: lane.pitch, past_slop: false };
+        let grab = Grab { at: grab, scrolled, pitch: lane.pitch, slop: lane.slop, past_slop: false };
         self.gesture = Gesture::Pressed {
             target: PressTarget::Tab { index: lane.index, pinned: lane.pinned, tab_pitch: lane.pitch },
             grab,
@@ -325,18 +337,19 @@ impl TabDragState {
 
     /// The press landed at `grab` in a group header, with the strip scrolled `scrolled` along itself.
     pub(super) fn press_group(&mut self, lane: &GroupLane, grab: [f32; 2], scrolled: f32) {
-        let grab = Grab { at: grab, scrolled, pitch: lane.drag_span, past_slop: false };
+        let grab = Grab { at: grab, scrolled, pitch: lane.drag_span, slop: lane.slop, past_slop: false };
         self.gesture = Gesture::Pressed { target: PressTarget::Group { id: lane.id.clone() }, grab };
     }
 
     /// Records pointer travel `offset` since the press, to know whether the runtime will suppress
     /// the release's `on_press`.
     pub(super) fn note_travel(&mut self, offset: [f32; 2]) {
-        if offset[0].abs() <= SLOP && offset[1].abs() <= SLOP {
-            return;
-        }
         match &mut self.gesture {
-            Gesture::Pressed { grab, .. } | Gesture::Dragging { grab, .. } => grab.past_slop = true,
+            Gesture::Pressed { grab, .. } | Gesture::Dragging { grab, .. } => {
+                if offset[0].abs() > grab.slop || offset[1].abs() > grab.slop {
+                    grab.past_slop = true;
+                }
+            }
             _ => {}
         }
     }

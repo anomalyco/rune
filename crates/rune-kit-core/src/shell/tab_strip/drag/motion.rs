@@ -3,7 +3,7 @@
 use super::super::group::GroupLane;
 use super::{
     ActiveDrag, DropState, Gesture, GroupDragActive, GroupReorderRelease, GroupTearOutRelease, Lane, Lifted, Release,
-    SLOP, TabDragMode, TabDragState,
+    TabDragMode, TabDragState,
 };
 
 impl TabDragState {
@@ -12,6 +12,12 @@ impl TabDragState {
     pub(in super::super) fn follow(&mut self, lane: &Lane, along: f32, across: f32, offset: [f32; 2]) -> bool {
         let torn = self.torn_out();
         let Some(grab) = self.grip() else { return false };
+        let dragging = torn || self.reordering();
+        // dnd-kit's Distance constraint measures the travel either way, before reorder or tear-out.
+        let dist = along.hypot(across);
+        if !dragging && (dist < grab.slop || dist == 0.0) {
+            return false;
+        }
         let lifted = match self.gesture {
             Gesture::Dragging { active: ActiveDrag::Tab(TabDragMode::TearOut { .. }), lifted, .. } => lifted,
             _ => Lifted::default(),
@@ -25,11 +31,6 @@ impl TabDragState {
             self.gesture = Gesture::Dragging { active: ActiveDrag::Tab(TabDragMode::TearOut { from: lane.index, offset }), grab, lifted };
             return true;
         }
-        let reordering = torn || self.reordering();
-        // dnd-kit's Distance constraint measures the travel either way.
-        if !reordering && along.hypot(across) < SLOP {
-            return false;
-        }
         let (to, delta) = lane.resolve(along);
         let mode = TabDragMode::Reorder { from: lane.index, to, delta, pitch, pinned: lane.pinned };
         self.gesture = Gesture::Dragging { active: ActiveDrag::Tab(mode), grab, lifted: Lifted::default() };
@@ -41,6 +42,11 @@ impl TabDragState {
     pub(in super::super) fn follow_group(&mut self, lane: &GroupLane, along: f32, across: f32, offset: [f32; 2]) -> bool {
         let torn = self.torn_out();
         let Some(grab) = self.grip() else { return false };
+        let dragging = torn || self.reordering();
+        let dist = along.hypot(across);
+        if !dragging && (dist < grab.slop || dist == 0.0) {
+            return false;
+        }
         let lifted = match self.gesture {
             Gesture::Dragging { active: ActiveDrag::Group(GroupDragActive::TearOut { .. }), lifted, .. } => lifted,
             _ => Lifted::default(),
@@ -61,10 +67,6 @@ impl TabDragState {
                 lifted,
             };
             return true;
-        }
-        let reordering = torn || self.reordering();
-        if !reordering && along.hypot(across) < SLOP {
-            return false;
         }
         let (to_unit, delta, to, to_group) = lane.resolve(along);
         self.gesture = Gesture::Dragging {

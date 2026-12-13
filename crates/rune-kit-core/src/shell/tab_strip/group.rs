@@ -53,6 +53,7 @@ pub(super) struct GroupLane {
     pub drag_span: f32,
     pub units: Rc<[StripUnit]>,
     pub tear: Option<TearOutSpec>,
+    pub slop: f32,
 }
 
 impl GroupLane {
@@ -189,6 +190,7 @@ impl PreparedGroups {
         broken: &[bool],
         gap: f32,
         tear: Option<TearOutSpec>,
+        slop: f32,
     ) -> GroupLayout {
         let count = pitches.len();
         let mut units: Vec<StripUnit> = Vec::new();
@@ -260,6 +262,7 @@ impl PreparedGroups {
                     drag_span: units_rc[u_idx].span,
                     units: units_rc.clone(),
                     tear: group_tear,
+                    slop,
                 }
             })
             .collect();
@@ -277,6 +280,7 @@ pub(super) struct GroupLayout {
 pub(super) struct GroupBindCtx<'a> {
     pub lane: GroupLane,
     pub vertical: bool,
+    pub click_slop: Option<f32>,
     pub scroll_key: &'a str,
     pub auto: &'a Rc<auto_scroll::View>,
 }
@@ -393,7 +397,7 @@ pub(super) fn build_header(
 
     wrap = bind.bind_group_header(
         wrap,
-        GroupBindCtx { lane, vertical, scroll_key: &st.scroll_key, auto: &st.auto },
+        GroupBindCtx { lane, vertical, click_slop: st.drag_threshold, scroll_key: &st.scroll_key, auto: &st.auto },
     );
     if let Some(f) = g.wrap {
         wrap = f(wrap);

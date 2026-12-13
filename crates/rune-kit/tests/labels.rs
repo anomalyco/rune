@@ -36,6 +36,7 @@ fn install_german_labels() {
         Label::NeedsAttention => Some("Aufmerksamkeit".into()),
         Label::Unread => Some("Ungelesen".into()),
         Label::Failed => Some("Fehlgeschlagen".into()),
+        Label::Saved => Some("Gespeichert".into()),
         Label::Loading => Some("Wird geladen".into()),
         Label::Search(None) => Some("Suchen".into()),
         Label::Search(Some(name)) => Some(format!("{name} durchsuchen")),
@@ -145,10 +146,12 @@ fn kit_accessible_names_and_tab_words_follow_set_labels_and_respect_overrides() 
             TabItem::new("b", "Two").status(Some(TabItemStatus::Attention)),
             TabItem::new("c", "Three").status(Some(TabItemStatus::Unread)),
             TabItem::new("d", "Four").status(Some(TabItemStatus::Failed)),
+            TabItem::new("e", "Five").status(Some(TabItemStatus::Saved)),
         ]).on_close(|_: &mut S, _, _| {}).build(&k);
         let tabs_cus = TabStrip::new("tabs-cus", TabOrientation::Horizontal).tabs(vec![
             TabItem::new("x", "Custom").status(Some(TabItemStatus::Busy)),
-        ]).words(TabWords { close: "Tab zu", busy: "Läuft", ..TabWords::default() })
+            TabItem::new("y", "Custom Saved").status(Some(TabItemStatus::Saved)),
+        ]).words(TabWords { close: "Tab zu", busy: "Läuft", saved: "Gesichert", ..TabWords::default() })
             .on_close(|_: &mut S, _, _| {}).build(&k);
 
         // ImageZoom default vs custom labels + Stage default labels.
@@ -215,9 +218,11 @@ fn kit_accessible_names_and_tab_words_follow_set_labels_and_respect_overrides() 
     assert_eq!(tab("tabs-def", "t-b").description.as_deref(), Some("Aufmerksamkeit"));
     assert_eq!(tab("tabs-def", "t-c").description.as_deref(), Some("Ungelesen"));
     assert_eq!(tab("tabs-def", "t-d").description.as_deref(), Some("Fehlgeschlagen"));
+    assert_eq!(tab("tabs-def", "t-e").description.as_deref(), Some("Gespeichert"));
     let tab_close_def = els.iter().find(|e| e.path.contains("tabs-def") && e.path.contains("t-a/") && e.role == "button").unwrap();
     assert_eq!(tab_close_def.label.as_deref(), Some("Tab schließen"));
     assert_eq!(tab("tabs-cus", "t-x").description.as_deref(), Some("Läuft"));
+    assert_eq!(tab("tabs-cus", "t-y").description.as_deref(), Some("Gesichert"));
     let tab_close_cus = els.iter().find(|e| e.path.contains("tabs-cus") && e.path.contains("t-x/") && e.role == "button").unwrap();
     assert_eq!(tab_close_cus.label.as_deref(), Some("Tab zu"));
 
