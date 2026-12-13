@@ -326,10 +326,13 @@ fn compute_layout_inner(
             }
             if known.height.is_none()
                 && !is_masked_secure
-                && !matches!(l, TextFlow::Custom(_))
                 && let Some(inp) = nodes[i].input.as_deref()
             {
-                lh = lh.max(placeholder_height(text, inp, spec, scale, w) / scale);
+                let is_custom = matches!(l, TextFlow::Custom(_))
+                    && !types::TreeState::node_is_secure_in(nodes, i);
+                lh = lh.max(
+                    placeholder_height(text, inp, spec, scale, w, min_content, is_custom) / scale,
+                );
             }
             Size {
                 width: known.width.unwrap_or(lw),
@@ -390,18 +393,50 @@ pub(super) fn placeholder_height(
     spec: &TextSpec,
     scale: f32,
     width_pt: Option<f32>,
+    min_content: bool,
+    is_custom: bool,
 ) -> f32 {
     if !measures_placeholder(inp) {
         return 0.0;
     }
     let wraps = placeholder_wraps(spec, inp);
+    let indent = if wraps { placeholder_indent(spec, scale) } else { 0.0 };
+    let style = inp.placeholder_style.unwrap_or(spec.style);
+    if is_custom {
+        let pl_input = spec.as_text_input_unkeyed(&inp.placeholder, style);
+        let tw = if !wraps {
+            crate::text::TextWidth::MaxContent
+        } else if min_content {
+            crate::text::TextWidth::MinContent
+        } else if let Some(w_pt) = width_pt {
+            crate::text::TextWidth::AtMost((w_pt * scale - indent).max(0.0) / scale.max(1e-4))
+        } else {
+            crate::text::TextWidth::MaxContent
+        };
+        let pw = if wraps { plain_wrap(spec) } else { crate::text::PlainWrap::NoWrap };
+        let align = if wraps { line_alignment(spec) } else { parley::Alignment::Start };
+        if let Some(TextLayout::Custom(c)) =
+            text.try_layout_custom(&pl_input, tw, pw, align, spec.exact_lines, scale)
+        {
+            let h = c.clamped_height(
+                spec.max_lines as usize,
+                style,
+                scale,
+                spec.exact_lines,
+                spec.cold.line_height_mode,
+            );
+            return if spec.max_lines == 0 {
+                h + 2.0 * placeholder_vgap(spec, scale)
+            } else {
+                h
+            };
+        }
+    }
     let wrap = if wraps {
-        let indent = placeholder_indent(spec, scale);
         width_pt.map(|w| (w * scale - indent).max(0.0) + FIT_SLACK)
     } else {
         None
     };
-    let style = inp.placeholder_style.unwrap_or(spec.style);
     let options = placeholder_options(spec, inp, wraps);
     let l = text.layout_rich_with(&inp.placeholder, &[], style, scale, wrap, options);
     let h = clamped_style_height(&l, style, spec, scale);
