@@ -1,0 +1,1 @@
+- Words in streaming Markdown tables glide between lines as columns resize, without briefly jumping to an intermediate line or being cut off as the row shrinks.

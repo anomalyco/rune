@@ -19,6 +19,11 @@ impl RuntimeCore {
         let (Some(spec), Some(laid)) = (&n.text(), &n.text_layout()) else { return };
         let text_str = spec.display_str(n.input.as_deref());
         let flow = laid.view();
+        let wrap = (!self.motion.wrap_glides.is_empty()).then(|| self.motion.wrap_glides.get(&n.id)).flatten();
+        // A growth card can be shorter than the row it is uncovering. Bring
+        // the ink in as it clears the edge rather than slicing through it.
+        let growing = clip[3] < leaf.y1 && (n.vis.glide_wrap || wrap.is_some())
+            && n.parent().is_some_and(|p| self.paint.inh_cold_of(&self.paint.inh_scratch[p]).growth_bottom.is_some());
         let reveal = if spec.cold.advance_in.is_none() { self.motion.reveal_fade(n.id) } else { None };
         let has_fx = spec.has_glyph_effects();
         let text_grad = spec.cold.get().and_then(|c| c.text_gradient.as_deref()).filter(|g| !g.is_empty());
@@ -75,7 +80,11 @@ impl RuntimeCore {
                 f32::NEG_INFINITY..f32::INFINITY
             };
             let piece_lines = piece.line_range();
-            let (band_lo, band_hi) = band_line_range(layout, &band);
+            let (band_lo, band_hi) = if wrap.is_some() {
+                (0, layout.len())
+            } else {
+                band_line_range(layout, &band)
+            };
             let vis_lines = band_lo.max(piece_lines.start)..band_hi.min(piece_lines.end);
             if vis_lines.is_empty() && n.run_layout.is_none() && tabular.is_none() {
                 continue;
@@ -87,7 +96,7 @@ impl RuntimeCore {
             } else {
                 reveal
             };
-            let bytes = piece_reveal.is_some() || !link_fx.is_empty() || has_hl_fg || selected_ink.is_some();
+            let bytes = wrap.is_some() || piece_reveal.is_some() || !link_fx.is_empty() || has_hl_fg || selected_ink.is_some();
             let run_advance = match (n.run_layout.as_deref(), &spec.cold.advance_in) {
                 (Some(r), Some((_, at))) => r.x(*at).map(|x| (r, *at, x)),
                 _ => None,
@@ -103,6 +112,7 @@ impl RuntimeCore {
             let cache_eligible = scale_motion == ScaleMotion::Still
                 && glide_key.is_some()
                 && !bytes
+                && !growing
                 && !place_masks
                 && !has_fx
                 && !has_grad
@@ -307,6 +317,9 @@ impl RuntimeCore {
                 tk / raster
             };
             self.text.set_glide([0.0; 2]);
+            if let Some(wrap) = wrap {
+                wrap.place(&mut self.paint.glyph_scratch, raster);
+            }
             let grad_sampler = text_grad.zip(grad_screen_box).and_then(|(grad, sb)| {
                 let grad_box = if zoom == 1.0 && origin == r_origin {
                     sb
@@ -407,7 +420,7 @@ impl RuntimeCore {
                 if let Some(c) = span_color(q.ink) {
                     override_color = Some(premul(c, o, srgb));
                 }
-                let reveal_a = if bytes {
+                let mut reveal_a = if bytes {
                     let cbyte = piece.content(q.byte as usize);
                     if let Some((a, b, c)) = selected_ink && (a..b).contains(&cbyte) {
                         override_color = Some(c);
@@ -433,6 +446,11 @@ impl RuntimeCore {
                 } else {
                     1.0
                 };
+                if growing {
+                    let clearance = clip[3] - y1;
+                    if clearance <= 0.0 { continue; }
+                    reveal_a *= (clearance / (s * tk * 4.0)).min(1.0);
+                }
                 if q.color == 0
                     && override_color.is_none()
                     && let Some(sampler) = &grad_sampler

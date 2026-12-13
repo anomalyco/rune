@@ -205,6 +205,8 @@ impl RuntimeCore {
                 true
             });
         }
+        let motion = &mut self.motion;
+        motion.wrap_glides.retain(|id, _| motion.reflow_widths.contains_key(id));
         next_summary.mark_valid(
             self.tree.nodes_gen(),
             present_len,

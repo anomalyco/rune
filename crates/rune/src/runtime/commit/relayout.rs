@@ -476,6 +476,18 @@ impl RuntimeCore {
             }
             let moving = scene.store().is_animating(id, prop::FRAME);
             let frame = moving.then(|| scene.get(id, prop::FRAME)).flatten();
+            if let Some(glide) = motion.wrap_glides.get_mut(&id) {
+                if let Some(f) = frame {
+                    glide.sample(f);
+                } else {
+                    motion.wrap_glides.remove(&id);
+                }
+                // The layout stays canonical; only the glyph origins change.
+                tree.nodes[i].epoch = crate::runtime::paint_keep::next_epoch();
+                paint.record_moved([id]);
+                wrapped = true;
+                return moving;
+            }
             let w = frame.map_or(tree.nodes[i].local.w, |f| f.w);
             if w != last.width || (!moving && last.live) {
                 let n = &mut tree.nodes[i];

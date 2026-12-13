@@ -246,6 +246,8 @@ pub struct VisualRare {
     pub(crate) motion_snaps: bool,
     /// Spring both axes inside a growth row and wrap text at the presented width.
     pub(crate) reflow_motion: bool,
+    /// Paint the same clusters between the old and new wraps on this frame spring.
+    pub(crate) glide_wrap: bool,
     /// `El::hairline`: scales its thin axis by half around its midpoint at paint time, matching
     /// CSS `height: 1px; transform: scaleY(0.5)` across DPI scales.
     pub(crate) hairline: bool,
@@ -479,6 +481,7 @@ impl Empty for VisualRare {
         paint_contain: None,
         motion_snaps: false,
         reflow_motion: false,
+        glide_wrap: false,
         hairline: false,
         no_offset_snap: false,
         growth_card: None,

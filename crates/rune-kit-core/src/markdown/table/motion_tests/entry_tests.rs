@@ -117,3 +117,75 @@ fn appended_row_tracks_the_wrapped_row_above_through_promotion() {
         }
     }
 }
+
+#[test]
+fn two_promotions_move_the_painted_words_between_their_actual_wraps() {
+    let k = Kit::neutral(true);
+    let mut rt = new_rt(
+        StreamDoc {
+            src: "| Item | Qty |\n|---|---:|\n| Box | 3 |\n| Red oak box | 2 |".into(),
+            style: MarkdownStyle::from_kit(&k).table_card(&k).table_full_width(false)
+                .table_cell_padding(12.0, 9.0).text_width(600.0),
+            width: 600.0,
+            streaming: true,
+            streaming_motion: true,
+            scroll_wide: true,
+        },
+        2.0,
+    );
+    rt.set_paint_keep_strict(true);
+    // Track painted masks in source order, in the cell's moving coordinates.
+    // The leading edge of the last word is the seventh and ninth letter.
+    let ink = |rt: &Runtime<StreamDoc>, row: &str| {
+        let [x, y, w, h] = by_suffix(rt, row).rect;
+        rt.instances.iter().filter_map(|g| {
+            if g.params[1] != rune::render::KIND_GLYPH { return None; }
+            let [gx, gy, gw, gh] = g.rect.map(|v| v / 2.0);
+            if !(x..x + w).contains(&(gx + gw / 2.0)) || !(y..y + h).contains(&(gy + gh / 2.0)) {
+                return None;
+            }
+            assert!(gy + gh <= (y + h).min(g.clip[3] / 2.0) + 0.25,
+                "{row}: mask ends at {}, cell bottom {}, clip {}", gy + gh, y + h, g.clip[3] / 2.0);
+            Some([gx - x, gy - y])
+        }).collect::<Vec<_>>()
+    };
+    let first = ink(&rt, "/r1/c0");
+    assert_eq!(first.len(), 9);
+    assert!(first[6][1] > first[0][1] + 25.0, "expected three lines: {first:?}");
+    let mut last = [Some(first[6]), None];
+    let mut samples = [0; 2];
+    let mut max_step = [0.0_f32; 2];
+    push_chunk(&mut rt, "\n| Return to shore | 4 |");
+    for tick in 0..120 {
+        if tick == 3 {
+            let third = by_suffix(&rt, "/r2/c0/#0");
+            assert!(third.text_size.unwrap()[1] > 1.5 * by_suffix(&rt, "/r0/c0/#0").text_size.unwrap()[1]);
+            push_chunk(&mut rt, "\n");
+        }
+        if tick == 7 { push_chunk(&mut rt, "\nMore"); }
+        rt.frame(1.0 / 120.0);
+        for (j, (path, index, count)) in [("/r1/c0", 6, 9), ("/r2/c0", 8, 13)].into_iter().enumerate() {
+            let masks = ink(&rt, path);
+            if j == 1 && masks.len() < count && last[j].is_none() && tick < 24 { continue; }
+            assert_eq!(masks.len(), count, "tick {tick} {path}: {masks:?}");
+            let pos = masks[index];
+            if let Some(prev) = last[j] {
+                let dx = pos[0] - prev[0];
+                let dy = pos[1] - prev[1];
+                assert!(dx >= -0.55 && dy <= 0.55, "reversal at {tick} {path}: {prev:?} -> {pos:?}");
+                max_step[j] = max_step[j].max(dx.hypot(dy));
+                assert!(max_step[j] < 10.0, "jump at {tick} {path}: {prev:?} -> {pos:?}");
+                if dx > 0.25 { samples[j] += 1; }
+            }
+            last[j] = Some(pos);
+        }
+    }
+    assert!(samples[0] >= 8 && samples[1] >= 3, "missing travel: {samples:?}");
+    assert!(last[0].unwrap()[0] > first[6][0] + 30.0);
+    assert!(last[1].unwrap()[0] > 50.0);
+    for row in ["/r1/c0/#0", "/r2/c0/#0"] {
+        assert_eq!(by_suffix(&rt, row).text_size.unwrap()[1], by_suffix(&rt, "/r0/c0/#0").text_size.unwrap()[1]);
+    }
+    assert!(!rt.animating);
+    eprintln!("painted word travel: {samples:?} moving samples, max steps {max_step:?} pt");
+}

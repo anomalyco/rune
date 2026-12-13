@@ -381,6 +381,13 @@ impl RuntimeCore {
                 d.rect[1] += glide[1];
             }
         }
+        if let Some(wrap) = self.motion.wrap_glides.get(&n.id) {
+            for d in &mut self.paint.deco_scratch {
+                let [dx, dy] = wrap.offset(d.byte as usize);
+                d.rect[0] += dx * tk;
+                d.rect[1] += dy * tk;
+            }
+        }
         let deco_time = self.scene.store().node_time(n.id);
         for d in &self.paint.deco_scratch {
             let alpha = reveal.map_or(1.0, |fade_rev| fade_rev.alpha(d.byte, deco_time));

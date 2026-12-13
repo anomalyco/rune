@@ -546,6 +546,9 @@ impl RuntimeCore {
                         let live = nodes[i].text_spec().is_some_and(|s| s.cold.live.is_some())
                             && nodes[i].cold.get().is_some_and(|c| c.live_text_seen.is_some());
                         self.motion.reflow_widths.insert(id, tracks::ReflowState { width: nodes[i].local.w, live });
+                        if nodes[i].vis.glide_wrap && let Some(frame) = self.scene.get(id, prop::FRAME) {
+                            self.motion.track_wrap(&nodes[i], old.map(|j| &self.tree.nodes[j]), frame, self.env.scale);
+                        }
                     }
                 }
                 let quiet = (lands && !riding) || out_of_sight || hidden_snap;
