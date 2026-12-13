@@ -499,11 +499,8 @@ impl RuntimeCore {
             } else {
                 let growth_row = row_h >= 0.0;
                 let mut frac_applied = false;
-                let motion = if exact_snap
-                    && unscaled
-                    // A launch, unlike a matched flight, uses its own layout. Snap its resting
-                    // frame on the children's scroll grid: a 1/64 px disagreement at a half
-                    // pixel can move a centred child's rounded baseline by a whole pixel.
+                // Launches use their children's scroll grid; rounding twice can flip a baseline by a pixel.
+                let motion = if exact_snap && unscaled
                     && (!is_flight || (flight_dest.is_none() && has_children && pixel_snap::frames(&n.vis)))
                     && n.above.is_none()
                     && let (Some(rest_key), Some((exact_rest, rest_y64))) = (rest, self.scene.exact_rest_with_y_f64(n.id))
