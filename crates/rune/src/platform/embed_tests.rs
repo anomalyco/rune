@@ -29,7 +29,7 @@ impl Compositor<()> for MarkProbe {
 
 /// A fresh `CAMetalLayer` and the host core made on it, or `None` without a GPU.
 #[allow(clippy::type_complexity)]
-fn layer_core() -> Option<(Retained<AnyObject>, super::LayerHostCore, (f32, f32), f32, crate::time::Instant)> {
+fn layer_core() -> Option<(Retained<AnyObject>, Box<super::LayerHostCore>, (f32, f32), f32, crate::time::Instant)> {
     // SAFETY: `CAMetalLayer` is a QuartzCore class whose `+new` returns a retained instance.
     let layer: Retained<AnyObject> = unsafe { msg_send![AnyClass::get(c"CAMetalLayer").expect("QuartzCore"), new] };
     // SAFETY: `layer` is a valid retained `CAMetalLayer` the caller keeps alive past the core.
@@ -160,7 +160,7 @@ fn layer_host_configured_and_detach_reattach_preserve_state_and_blend_mode() {
         LayerHost::from_core_animation_layer_configured(
             Retained::as_ptr(&layer1) as *mut std::ffi::c_void,
             &spec,
-            *state,
+            state,
             (100.0, 60.0),
             2.0,
             true,
@@ -646,7 +646,7 @@ fn layer_host_reattach_preserves_compact_wide_color_depth_on_main(_mtm: MainThre
         LayerHost::from_core_animation_layer_configured_with(
             Retained::as_ptr(&layer1) as *mut std::ffi::c_void,
             &spec,
-            (),
+            Box::new(()),
             (120.0, 80.0),
             2.0,
             true,
