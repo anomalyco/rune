@@ -3,6 +3,8 @@ use rune::{Color, Cx, Env, GrowthSpec, PillStyle, Runtime, col};
 
 use super::super::*;
 
+mod entry_tests;
+
 struct StreamDoc {
     src: String,
     style: MarkdownStyle,
