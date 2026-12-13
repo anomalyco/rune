@@ -1,8 +1,16 @@
-//! An inserted row has no previous frame. Join its neighbours once, at mount;
-//! the ordinary frame springs then carry it through later column changes.
+//! A mount has no old frame. Join shared edges once, then let the ordinary
+//! frame springs carry them through subsequent changes.
 use super::*;
 
-fn preceding(nodes: &[Node], i: usize) -> Option<usize> {
+fn compatible(node: &Node, peer: &Node) -> bool {
+    peer.in_flow() && peer.vis.reflow_motion && peer.frame_motion == node.frame_motion
+}
+
+fn same_span(a: &Node, b: &Node) -> bool {
+    (a.local.x - b.local.x).abs() <= 1e-3 && (a.local.w - b.local.w).abs() <= 1e-3
+}
+
+fn above(nodes: &[Node], i: usize) -> Option<usize> {
     let parent = nodes[i].parent()?;
     if i == parent + 1 { return None; }
     // Preorder: the previous node is the preceding sibling's last descendant.
@@ -10,107 +18,107 @@ fn preceding(nodes: &[Node], i: usize) -> Option<usize> {
     while let Some(p) = nodes[j].parent().filter(|&p| p > parent) {
         j = p;
     }
-    Some(j)
+    (compatible(&nodes[i], &nodes[j]) && (nodes[j].local.bottom() - nodes[i].local.y).abs() <= 1e-3).then_some(j)
 }
 
-fn same_span(a: &Node, b: &Node) -> bool {
-    (a.local.x - b.local.x).abs() <= 1e-3 && (a.local.w - b.local.w).abs() <= 1e-3
-}
-
-/// Walk the reference row's cells just once as the new row mounts in preorder.
-pub(super) struct Columns {
-    row: usize,
-    source: usize,
-    next: usize,
-}
-
-impl Columns {
-    fn for_row(nodes: &[Node], row: usize, mut above: Option<usize>) -> Option<Self> {
-        // The first row of an inset body shares columns with the header outside the card.
-        let mut group = row;
-        while above.is_none() {
-            group = nodes[group].parent()?;
-            if nodes[group].vis.growth_card.is_none() || nodes[group].role() == "table" { return None; }
-            above = preceding(nodes, group);
-        }
-        let mut source = above?;
-        if nodes[source].role() == "separator" && nodes[source].vis.reflow_motion {
-            source = preceding(nodes, source)?;
-        }
-        let peer = &nodes[source];
-        (peer.role() == "row" && peer.in_flow() && peer.vis.reflow_motion && same_span(peer, &nodes[group])
-            && peer.frame_motion == nodes[row].frame_motion)
-            .then_some(Self { row, source, next: source + 1 })
-    }
-
-    fn cell(&mut self, nodes: &[Node], cell: &Node) -> Option<usize> {
-        if cell.parent() != Some(self.row) || cell.key.is_none() { return None; }
-        while self.next < self.row {
-            let j = self.next;
-            self.next += 1;
-            let peer = &nodes[j];
-            if peer.parent() != Some(self.source) || !matches!(peer.role(), "cell" | "columnheader") { continue; }
-            return (peer.key == cell.key && same_span(peer, cell)).then_some(j);
-        }
-        None
-    }
-}
-
-// A separator or a cell can itself have joined earlier in this commit, before
-// the first tick publishes its inherited velocity.
-fn sample(scene: &Scene, peer: &Node, node: &Node) -> Option<(MRect, MRect)> {
-    if !peer.in_flow() || !peer.vis.reflow_motion || peer.frame_motion != node.frame_motion
-        || !scene.store().is_animating(peer.id, prop::FRAME)
-    {
-        return None;
-    }
+// A shared edge may itself have joined earlier in this commit, before the
+// first tick publishes its inherited velocity.
+fn sample(scene: &Scene, peer: &Node) -> Option<(MRect, MRect)> {
     let store = scene.store();
+    if !store.is_animating(peer.id, prop::FRAME) { return None; }
     Some((store.sample(peer.id, prop::FRAME)?, store.sample_velocity(peer.id, prop::FRAME)?))
 }
 
-pub(super) fn join(nodes: &[Node], i: usize, scene: &mut Scene, columns: &mut Option<Columns>) {
-    let node = &nodes[i];
-    let Some(&anim) = node.frame_motion.as_deref() else { return };
-    let Some(parent) = node.parent() else { return };
-    let above = preceding(nodes, i);
-    let mut start = node.local;
-    let mut velocity = MRect::ZERO;
-
-    // Follow the preceding bottom with both vertical edges, keeping this row's own height.
-    if let Some(j) = above
-        && (nodes[j].local.bottom() - node.local.y).abs() <= 1e-3
-        && let Some((frame, speed)) = sample(scene, &nodes[j], node)
-    {
-        start.y += frame.bottom() - nodes[j].local.bottom();
-        velocity.y = speed.bottom();
-    }
-
-    let table = nodes[parent].vis.growth_card.is_some() || nodes[parent].role() == "table";
-    let peer = match node.role() {
-        "row" if table => {
-            *columns = Columns::for_row(nodes, i, above);
-            columns.as_ref().map(|c| c.source)
+impl RuntimeCore {
+    /// Look up the matching child in the row above, including gaps. Using the
+    /// commit's path index makes nested rows and missing keys independent.
+    fn column_peer(&mut self, nodes: &[Node], node: &Node, mut row: usize) -> Option<usize> {
+        let key = node.key.as_deref()?;
+        if !compatible(node, &nodes[row]) { return None; }
+        // The first row may be inside one or more flush body wrappers.
+        while let Some(p) = nodes[row].parent() && row == p + 1 {
+            let r = nodes[row].local;
+            if !compatible(node, &nodes[p]) || r.x.abs() > 1e-3 || r.y.abs() > 1e-3
+                || (r.w - nodes[p].local.w).abs() > 1e-3
+            {
+                return None;
+            }
+            row = p;
         }
-        "separator" if table => above.filter(|&j| nodes[j].role() == "row" && same_span(&nodes[j], node)),
-        "cell" => columns.as_mut().and_then(|c| c.cell(nodes, node)),
-        _ => None,
-    };
-    if let Some(j) = peer && let Some((frame, speed)) = sample(scene, &nodes[j], node) {
-        start.x += frame.x - nodes[j].local.x;
-        start.w = frame.w;
-        velocity.x = speed.x;
-        velocity.w = speed.w;
-    } else if node.text().is_some_and(|t| t.wrap) && nodes[parent].role() == "cell"
-        && columns.as_ref().is_some_and(|c| nodes[parent].parent() == Some(c.row))
-        && let Some((frame, speed)) = sample(scene, &nodes[parent], node)
-    {
-        // The full-width label keeps its own padding and canonical line layout.
-        // Only its presented right edge follows the cell, not the old row's text.
-        start.w = (start.w + (frame.w - nodes[parent].local.w)).max(0.0);
-        velocity.w = speed.w;
+        let aligned = |i| above(nodes, i).filter(|&j| same_span(&nodes[j], &nodes[i]));
+        let mut source = aligned(row)?;
+        // A full-width rule can sit between adjacent rows.
+        if source + 1 == row && !nodes[source].has_text() { source = aligned(source)?; }
+
+        let path = &mut self.commit.memo.path_scratch;
+        path.clear();
+        path.push_str(nodes[source].path.as_str());
+        element_path::push_segment(path, Some(key), 0);
+        let id = self.tree.id_of_path(path);
+        path.clear();
+        let j = self.tree.index_of_id(id?)?;
+        let peer = nodes.get(j)?;
+        (peer.parent() == Some(source) && peer.key == node.key && compatible(node, peer) && same_span(peer, node)).then_some(j)
     }
-    if start == node.local && velocity == MRect::ZERO { return; }
-    scene.set(node.id, prop::FRAME, start);
-    scene.animate_with_velocity(node.id, prop::FRAME, node.local, velocity, anim);
-    scene.store_mut().mark_reflow(node.id, prop::FRAME);
+
+    pub(super) fn join_reflow_edge(&mut self, nodes: &[Node], i: usize) {
+        let node = &nodes[i];
+        let Some(&anim) = node.frame_motion.as_deref() else { return };
+        let Some(parent) = node.parent() else { return };
+        let mut start = node.local;
+        let mut velocity = MRect::ZERO;
+
+        let mut span = None;
+        if let Some(j) = above(nodes, i) && let Some((f, v)) = sample(&self.scene, &nodes[j]) {
+            start.y += f.bottom() - nodes[j].local.bottom();
+            velocity.y = v.bottom();
+            if same_span(&nodes[j], node) { span = Some((f, v)); }
+        }
+
+        if span.is_none() && let Some(j) = self.column_peer(nodes, node, parent) {
+            // A matching column at rest also wins over a resizing parent.
+            span = sample(&self.scene, &nodes[j]);
+        } else if span.is_none() && compatible(node, &nodes[parent]) {
+            // A full-width child keeps its own insets. The parent's leading
+            // edge already moves it; only the change of width is local.
+            let p = &nodes[parent];
+            let [l, _, r, _] = self.tree.tables.node_inset(p);
+            if (node.local.x - l).abs() <= 1e-3 && (node.local.right() + r - p.local.w).abs() <= 1e-3
+                && let Some((f, v)) = sample(&self.scene, p)
+            {
+                start.w = (node.local.w + (f.w - p.local.w)).max(0.0);
+                velocity.w = v.w;
+            }
+        }
+        if let Some((f, v)) = span {
+            (start.x, start.w) = (f.x, f.w);
+            (velocity.x, velocity.w) = (v.x, v.w);
+        }
+
+        if start == node.local && velocity == MRect::ZERO { return; }
+        self.scene.set(node.id, prop::FRAME, start);
+        self.scene.animate_with_velocity(node.id, prop::FRAME, node.local, velocity, anim);
+        self.scene.store_mut().mark_reflow(node.id, prop::FRAME);
+    }
+
+    pub(super) fn track_reflow_text(&mut self, n: &Node, old: Option<usize>, reflowing: bool, was: Option<MRect>) {
+        let Some(spec) = n.text_spec().filter(|s| s.wrap) else { return };
+        if !self.scene.store().is_animating(n.id, prop::FRAME) { return; }
+        let old = old.map(|j| &self.tree.nodes[j]);
+        // A label joining an in-flight column has no departing line layout.
+        // Appending more text doesn't give it one. Keep the measured lines
+        // until a new column width actually moves the same text.
+        if reflowing && n.in_flow() && n.input.is_none() && n.has_zero_inset()
+            && !self.motion.reflow_widths.contains_key(&n.id)
+            && (was.is_some_and(|r| r.w == n.local.w)
+                || old.and_then(Node::text_spec).is_some_and(|s| s.content_str() != spec.content_str()))
+        {
+            return;
+        }
+        let live = spec.cold.live.is_some() && n.cold.get().is_some_and(|c| c.live_text_seen.is_some());
+        self.motion.reflow_widths.insert(n.id, tracks::ReflowState { width: n.local.w, live });
+        if n.vis.glide_wrap && let Some(frame) = self.scene.get(n.id, prop::FRAME) {
+            self.motion.track_wrap(n, old, frame, self.env.scale);
+        }
+    }
 }

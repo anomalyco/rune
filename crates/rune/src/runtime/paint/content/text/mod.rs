@@ -11,6 +11,14 @@ pub(in crate::runtime) use gradient::GradientGlyphCache;
 
 use super::{icon::IconPaint, *};
 
+// A newly mounted label keeps its measured lines. Allow the ink to borrow
+// padding, leaving two points for glyph overhang, then fade in over four.
+fn clearance(spare: f32, pad: f32) -> f32 {
+    if spare >= 0.0 { return 1.0; }
+    let room = pad - 2.0;
+    if room <= 0.0 { 0.0 } else { ((spare + room) / room.min(4.0)).clamp(0.0, 1.0) }
+}
+
 /// Shared per-leaf geometry and paint state across text setup, field overlays, decorations and
 /// glyph emission.
 pub(in crate::runtime::paint) struct TextLeaf {
@@ -67,7 +75,7 @@ impl RuntimeCore {
     ) -> Option<usize> {
         let (s, srgb, now) = (self.env.scale, self.paint.srgb_blend, self.t);
         let LeafBox {
-            r, r_exact, exact_off, snaps, sc, o, clip: outer_clip, fade, pressed, press_to,
+            r, r_exact, exact_off, snaps, sc, mut o, clip: outer_clip, fade, pressed, press_to,
             cover, scale_motion, rest, still_r, moving_to_one, gliding, rigid_gliding, pos_gliding, rotated, loop_vis, caret: input_caret, shown: outer_shown, shown_x: outer_shown_x, ..
         } = *b;
         let text_start = self.instances.len();
@@ -136,17 +144,43 @@ impl RuntimeCore {
             };
             let (x0, x1) = (zr[0] + ins[0], zr[2] - ins[2]);
             let (y0, y1) = (zr[1] + ins[1], zr[3] - ins[3]);
+            let height = text_height(spec, flow, s);
+            let mut dx = 0.0;
+            if spec.wrap && n.in_flow() && n.input.is_none() && n.has_zero_inset() && cover.is_none()
+                && b.raw_size != [n.local.w, n.local.h]
+                && let Some(p) = n.parent().map(|p| &self.tree.nodes[p])
+                && p.vis.clip.is_some() && self.scene.store().is_reflowing(node_id, prop::FRAME)
+                && !self.motion.reflow_widths.contains_key(&node_id)
+            {
+                // Parley aligned the lines in the target width. Translate
+                // their common origin with the moving edge instead of
+                // rewrapping into extra lines that won't fit the cell.
+                use crate::el::Flow;
+                let [l, _, r, bottom] = self.tree.tables.node_inset(p);
+                let (anchor, pad) = match (spec.align, flow.flow()) {
+                    (Align::Center, _) => (0.5, l.min(r)),
+                    (Align::End, Flow::Ltr) | (Align::Start, Flow::Rtl) => (1.0, l),
+                    _ => (0.0, r),
+                };
+                let [w, h] = b.raw_size;
+                dx = (w - n.local.w) * s * anchor;
+                o *= clearance(w - flow.width() / s, pad).min(clearance(h - height / s, bottom));
+                if o <= 0.0 || w <= 0.0 || h <= 0.0 {
+                    self.text.set_emit(crate::text::outline::Emit::Atlas);
+                    return None;
+                }
+            }
             let origin = [
-                text_x(spec, x0, x1, text_width(flow.full_width() * tk), flow.flow()),
-                text_y(spec, y0, y1, text_height(spec, flow, s) * tk),
+                text_x(spec, x0, x1, text_width(flow.full_width() * tk), flow.flow()) + dx * tk,
+                text_y(spec, y0, y1, height * tk),
             ];
             let still_origin = still_r.map(|sr| {
                 let sins = raw_ins.map(|v| v * raster * s);
                 let (sx0, sx1) = (sr[0] + sins[0], sr[2] - sins[2]);
                 let (sy0, sy1) = (sr[1] + sins[1], sr[3] - sins[3]);
                 [
-                    text_x(spec, sx0, sx1, text_width(flow.full_width() * raster), flow.flow()),
-                    text_y(spec, sy0, sy1, text_height(spec, flow, s) * raster),
+                    text_x(spec, sx0, sx1, text_width(flow.full_width() * raster), flow.flow()) + dx * raster,
+                    text_y(spec, sy0, sy1, height * raster),
                 ]
             });
             (ins, x0, x1, y0, y1, origin, still_origin)

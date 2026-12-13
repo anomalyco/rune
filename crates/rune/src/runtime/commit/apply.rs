@@ -226,7 +226,6 @@ impl RuntimeCore {
         // A crossing carries its paint and exits; a resizing row carries its inset. Its
         // stationary neighbour only rounds a changed corner, not its opacity or contents.
         let mut live_row = None;
-        let mut columns = None;
         let mut i = 0usize;
         while i < nodes.len() {
             while skip_cursor < skip_spans.len() && skip_spans[skip_cursor].new_start + skip_spans[skip_cursor].len <= i {
@@ -334,12 +333,12 @@ impl RuntimeCore {
                 let mount = if already_initial || enters_unseen { Mount::Initial } else { Mount::Animated };
                 if tracing && !first && (enters_unseen || instant_child_enter) { self.motion.landed.note(id, rune_motion::Intent::TRANSITION | rune_motion::Intent::OPACITY); }
                 // An instant entrance can still need a frame spring to follow a moving sibling.
-                let join_edge = reflow && !was_present && !tx.relayout && !has_parent_virtual && nodes[i].in_flow();
+                let join_edge = reflow && !was_present && !tx.relayout && !has_parent_virtual && !nodes[i].virtual_mount() && nodes[i].in_flow();
                 if !was_present && old.is_none() && mount == Mount::Initial && self.motion.flying.is_empty()
                     && holds.is_empty() && !self.motion.has_retreating_shadows(id) && apply_scratch::is_plain_resting_mount(&nodes[i])
                 {
                     apply_scratch::mount_resting_child(&mut self.scene, &mut parent_slots, &nodes, i, scene_rect, fit_ride, &rides_y);
-                    if join_edge { reflow::join(&nodes, i, &mut self.scene, &mut columns); }
+                    if join_edge { self.join_reflow_edge(&nodes, i); }
                     if !slid.is_empty() && nodes[i].parent().is_some_and(|p| slid[p]) { slid[i] = true; }
                     continue;
                 }
@@ -351,7 +350,7 @@ impl RuntimeCore {
                 if let Some(pid) = parent_id { spec = spec.parent(pid); }
                 exits::sync_transition_motion(&mut self.scene, id, &nodes[i]);
                 self.scene.insert_delayed(id, spec, mount, nodes[i].vis.enter_delay);
-                if join_edge { reflow::join(&nodes, i, &mut self.scene, &mut columns); }
+                if join_edge { self.join_reflow_edge(&nodes, i); }
                 if self.scene.phase(id) != Some(PresencePhase::Present) { scratch.entering_ids.insert(id); }
             } else if tx.commit.lands() { self.scene.enter_now(id); }
             if nodes.get(i + 1).and_then(Node::parent) == Some(i)
@@ -556,15 +555,8 @@ impl RuntimeCore {
                         self.scene.set_frame(id, scene_rect, frame_anim);
                         if reflow && changed { self.scene.store_mut().mark_reflow(id, prop::FRAME); }
                     }
-                    if reflow && nodes[i].text().is_some_and(|t| t.wrap)
-                        && self.scene.store().is_animating(id, prop::FRAME)
-                    {
-                        let live = nodes[i].text_spec().is_some_and(|s| s.cold.live.is_some())
-                            && nodes[i].cold.get().is_some_and(|c| c.live_text_seen.is_some());
-                        self.motion.reflow_widths.insert(id, tracks::ReflowState { width: nodes[i].local.w, live });
-                        if nodes[i].vis.glide_wrap && let Some(frame) = self.scene.get(id, prop::FRAME) {
-                            self.motion.track_wrap(&nodes[i], old.map(|j| &self.tree.nodes[j]), frame, self.env.scale);
-                        }
+                    if reflow && nodes[i].has_text() {
+                        self.track_reflow_text(&nodes[i], old, reflowing, was);
                     }
                 }
                 let quiet = (lands && !riding) || out_of_sight || hidden_snap;

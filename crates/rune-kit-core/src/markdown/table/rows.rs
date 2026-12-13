@@ -162,6 +162,6 @@ impl Renderer<'_> {
             self.s.table_rule
         };
         let key = before.map_or_else(|| "s-end".into(), |i| format!("s{i}"));
-        col_motion(el().key(key).role("separator").w_full().h(0.5).fill(color).a11y_hidden(), self.has_streaming_motion())
+        col_motion(el().key(key).w_full().h(0.5).fill(color).a11y_hidden(), self.has_streaming_motion())
     }
 }
