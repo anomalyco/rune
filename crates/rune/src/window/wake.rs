@@ -307,6 +307,12 @@ pub(crate) trait AnyHost {
     fn wants_network_watch(&self) -> bool { false }
     /// Delivers a host network reachability update to `Cx::network_status` and `App::on_network_change`.
     fn network_status_changed(&mut self, _event_loop: &ActiveEventLoop, _status: crate::NetworkStatus) {}
+    /// Whether this live host watches wall-clock or time-zone changes (`App::on_clock_change`,
+    /// `Cx::clock_generation`, or an armed wall-clock wake).
+    fn wants_clock_watch(&self) -> bool { false }
+    /// Quietly invalidates dormant `Cx::clock_generation`-dependent memos when desktop clock
+    /// monitoring stops so cached views do not restore stale local times after an unmonitored gap.
+    fn invalidate_dormant_clock_memos(&mut self) {}
     /// Delivers a system wall-clock, time-zone, or sleep/wake notification to this host.
     fn clock_change(&mut self, _event_loop: &ActiveEventLoop, _kind: crate::ClockChangeKind) {}
     /// Applies what was asked of it through its handle since the last wake, now rather than

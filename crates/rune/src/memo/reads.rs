@@ -163,7 +163,7 @@ pub(super) fn replay_cx(cx: &[Read], replayed: &mut Replayed) {
             Read::EdrHeadroom(..) => replayed.edr_headroom = true,
             Read::ShaderStatus(_, hash, _) => crate::runtime::note_shader_read(&mut replayed.shader_statuses, *hash),
             Read::NetworkStatus(..) => replayed.network_status = true,
-            Read::ClockGeneration(..) => {}
+            Read::ClockGeneration(..) => replayed.clock_generation = true,
             Read::WallWake(_, deadline_ns) => {
                 replayed.wall_wake = Some(match replayed.wall_wake {
                     Some(cur) => cur.min(*deadline_ns),
@@ -221,6 +221,7 @@ pub(crate) struct Replayed {
     pub(crate) edr_headroom: bool,
     pub(crate) shader_statuses: Vec<u64>,
     pub(crate) network_status: bool,
+    pub(crate) clock_generation: bool,
     pub(crate) wall_wake: Option<i128>,
     pub(crate) retained_seen: bool,
     pub(crate) layout: crate::runtime::layout_read::LayoutReads,
@@ -401,38 +402,88 @@ fn end_recording(
     reads
 }
 
-/// Runs `f` scoped to retained region `region_id`, isolating and returning the window-size reads
-/// replayed by memos reused inside `f` without leaking them into the enclosing scope's
-/// `replayed.window_size`.
-pub(crate) fn in_retained_region_window_reads<R>(
+/// Per-retained-region reads isolated from the enclosing view so `CommitKind::Retained` splices
+/// can both latch and release them without a full rebuild.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RetainedRegionReads {
+    pub(crate) window_size: crate::runtime::WindowSizeRead,
+    pub(crate) clock_generation: bool,
+    pub(crate) wall_wake: Option<i128>,
+}
+
+impl RetainedRegionReads {
+    pub(crate) const NONE: Self = Self {
+        window_size: crate::runtime::WindowSizeRead::NONE,
+        clock_generation: false,
+        wall_wake: None,
+    };
+
+    #[inline]
+    pub(crate) fn merge(self, other: Self) -> Self {
+        Self {
+            window_size: self.window_size.merge(other.window_size),
+            clock_generation: self.clock_generation || other.clock_generation,
+            wall_wake: match (self.wall_wake, other.wall_wake) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            },
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(self) -> bool {
+        self.window_size == crate::runtime::WindowSizeRead::NONE
+            && !self.clock_generation
+            && self.wall_wake.is_none()
+    }
+}
+
+/// Runs `f` scoped to retained region `region_id`, isolating and returning window-size,
+/// clock-generation, and wall-wake reads replayed by memos reused inside `f` without leaking
+/// them into the enclosing scope's `Replayed`.
+pub(crate) fn in_retained_region_reads<R>(
     region_id: u64,
     f: impl FnOnce() -> R,
-) -> (R, crate::runtime::WindowSizeRead) {
-    struct Restore(Option<crate::runtime::WindowSizeRead>);
+) -> (R, RetainedRegionReads) {
+    struct Restore(Option<RetainedRegionReads>);
     impl Drop for Restore {
         fn drop(&mut self) {
             if let Some(prev) = self.0.take() {
                 SCOPES.with_borrow_mut(|scopes| {
                     if let Some(s) = scopes.last_mut() {
-                        s.replayed.window_size = prev;
+                        s.replayed.window_size = prev.window_size;
+                        s.replayed.clock_generation = prev.clock_generation;
+                        s.replayed.wall_wake = prev.wall_wake;
                     }
                 });
             }
         }
     }
     let prev = SCOPES.with_borrow_mut(|scopes| {
-        scopes.last_mut().map(|s| {
-            std::mem::replace(&mut s.replayed.window_size, crate::runtime::WindowSizeRead::NONE)
+        scopes.last_mut().map(|s| RetainedRegionReads {
+            window_size: std::mem::replace(
+                &mut s.replayed.window_size,
+                crate::runtime::WindowSizeRead::NONE,
+            ),
+            clock_generation: std::mem::replace(&mut s.replayed.clock_generation, false),
+            wall_wake: s.replayed.wall_wake.take(),
         })
     });
     let mut restore = Restore(prev);
     let out = super::in_retained_region(region_id, f);
     let inner = SCOPES.with_borrow_mut(|scopes| {
         if let Some(s) = scopes.last_mut() {
-            let prev = restore.0.take().unwrap_or(crate::runtime::WindowSizeRead::NONE);
-            std::mem::replace(&mut s.replayed.window_size, prev)
+            let prev = restore.0.take().unwrap_or(RetainedRegionReads::NONE);
+            RetainedRegionReads {
+                window_size: std::mem::replace(&mut s.replayed.window_size, prev.window_size),
+                clock_generation: std::mem::replace(
+                    &mut s.replayed.clock_generation,
+                    prev.clock_generation,
+                ),
+                wall_wake: std::mem::replace(&mut s.replayed.wall_wake, prev.wall_wake),
+            }
         } else {
-            crate::runtime::WindowSizeRead::NONE
+            RetainedRegionReads::NONE
         }
     });
     (out, inner)

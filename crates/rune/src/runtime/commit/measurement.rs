@@ -122,6 +122,7 @@ pub(in crate::runtime) struct Measurement<'a> {
     pub(in crate::runtime) edr_headroom_read: bool,
     pub(in crate::runtime) shader_status_reads: Vec<u64>,
     pub(in crate::runtime) network_status_read: bool,
+    pub(in crate::runtime) clock_generation_read: bool,
     pub(in crate::runtime) view_wall_wake: Option<i128>,
     pub(in crate::runtime) app_drag_pointer: Option<[f32; 2]>,
     pub(in crate::runtime) app_drag_read: u8,

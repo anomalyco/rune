@@ -248,7 +248,10 @@ enum PlatformClockWatch {
 
 /// Desktop event-loop subsystem owning the zero-polling OS wall-clock and time-zone watcher.
 ///
-/// Starts once the event loop resumes and tears down cleanly on [`Self::shutdown`] or `Drop`.
+/// Starts lazily when at least one live host registers
+/// [`App::on_clock_change`](crate::App::on_clock_change), commits a view that reads
+/// [`Cx::clock_generation`](crate::Cx::clock_generation), or arms a wall-clock wake, and tears down
+/// cleanly when no live host watches clock changes or when the event loop exits.
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]
 pub(crate) struct ClockWatch {
@@ -258,19 +261,48 @@ pub(crate) struct ClockWatch {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl ClockWatch {
-    /// Starts the platform clock and time-zone watcher if not already running.
+    /// Starts the platform clock and time-zone watcher once any live host wants clock changes, or
+    /// tears it down if no live host remains that listens for clock changes.
+    pub(crate) fn sync(
+        &mut self,
+        hosts: &mut [Option<Box<dyn crate::window::AnyHost>>],
+        proxy: &winit::event_loop::EventLoopProxy<crate::window::WakeEvent>,
+    ) {
+        self.sync_with(hosts, |this| this.start_platform(proxy));
+    }
+
+    fn sync_with(
+        &mut self,
+        hosts: &mut [Option<Box<dyn crate::window::AnyHost>>],
+        start: impl FnOnce(&mut Self) -> bool,
+    ) {
+        let needed = hosts
+            .iter()
+            .flatten()
+            .any(|h| !h.finished() && h.wants_clock_watch());
+        if !needed {
+            self.shutdown();
+            for host in hosts.iter_mut().flatten() {
+                if !host.finished() {
+                    host.invalidate_dormant_clock_memos();
+                }
+            }
+            return;
+        }
+        if self.started {
+            return;
+        }
+        self.started = start(self);
+    }
+
     #[cfg_attr(
         not(any(target_os = "macos", target_os = "windows", target_os = "linux")),
         allow(unused_variables)
     )]
-    pub(crate) fn start(
+    fn start_platform(
         &mut self,
         proxy: &winit::event_loop::EventLoopProxy<crate::window::WakeEvent>,
-    ) {
-        if self.started {
-            return;
-        }
-        self.started = true;
+    ) -> bool {
         #[cfg(target_os = "macos")]
         {
             let wake_proxy = proxy.clone();
@@ -301,6 +333,7 @@ impl ClockWatch {
                 self.platform = PlatformClockWatch::Linux(watch);
             }
         }
+        !matches!(self.platform, PlatformClockWatch::None)
     }
 
     /// Unregisters and tears down the platform clock watcher before the event loop closes.
