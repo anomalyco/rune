@@ -17,6 +17,8 @@ use super::*;
 use crate::el::col;
 use crate::{TextStyle, text};
 
+mod reset_tests;
+
 /// The gated walk's depth: every sequence up to this many letters.
 const LENGTH: usize = 5;
 /// The ignored deep run's depth: the same walk, one letter further.

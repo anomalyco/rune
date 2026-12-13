@@ -1,0 +1,1 @@
+- `El::reveal(0.0)` now shows the whole text immediately, even when a keyed child returns mid-fade. Only new words fade when streaming resumes. Negative durations opt out of tracking.
