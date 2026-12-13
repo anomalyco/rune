@@ -59,6 +59,26 @@ fn sidebar_view(x: &f32, _: &mut Cx<f32>) -> El {
     )
 }
 
+#[test]
+fn explicit_settle_draws_gliding_text_from_the_atlas_on_the_landing_frame() {
+    let mut rt = Runtime::new(0.0, sidebar_view, (320.0, 200.0), Env::new(true, 1.5));
+    rt.set_system_reduced_motion(false);
+    let _ = rt.text.set_respect_user_font_smoothing(false);
+    rt.set_font_smoothing(FontSmoothing::Windfoil);
+    rt.text.atlas.outlines.set_support(crate::text::outline::Support::Drawn);
+    rt.set_outline_gliding(true);
+    rt.frame(0.0);
+    rt.update(|x, _| *x = 16.0);
+    rt.frame(1.0 / 120.0);
+    assert!(rt.instances.iter().any(|g| g.params[1] == KIND_GLYPH && g.radii[3] > 0.0));
+
+    rt.update(|_, tx| tx.settle());
+    let wants_frame = rt.frame(1.0 / 120.0);
+    let glyphs: Vec<_> = rt.instances.iter().filter(|g| g.params[1] == KIND_GLYPH).collect();
+    assert!(!glyphs.is_empty() && glyphs.iter().all(|g| g.radii[3] == 0.0), "must already draw atlas masks");
+    assert!(!wants_frame, "no outline-to-atlas handoff left to finish");
+}
+
 /// Sliding text (such as a spring-animated sidebar) under `Emit::Atlas` (both GPU
 /// `Support::Drawn` and CPU `Support::MasksOnly` Windfoil modes, `WindfoilRgb` RGB/BGR,
 /// `DirectWrite`, `ClearType`, and `On`) warms and hits `TextQuads` across quantized glide
