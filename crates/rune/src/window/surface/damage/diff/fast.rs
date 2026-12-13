@@ -1,6 +1,4 @@
-use crate::render::{
-    Instance, Kind, LAYER_DROP_SHADOW_PARAM, LAYER_MOTION_BLUR_PARAM, layer_blur,
-};
+use crate::render::{Instance, Kind};
 
 use super::super::RectList;
 use super::super::trim::{FAST_BLOCK, same_block};
@@ -8,6 +6,7 @@ use super::flat_rect::{
     MAX_SYM_HOLES, SymPair, finalize_with_holes_inline, is_flat_opaque_rect, middle_layers_safe,
     push_sym_diff_strips, shared_opaque_interior,
 };
+use super::layers::{layer_is_spatial, prefix_has_open_spatial_layer};
 use super::{InlineArea, MANY, Scratch, bounds, hash};
 
 /// Maximum mismatched indices handled on the zero-HashMap same-length fast path before delegating
@@ -172,51 +171,14 @@ fn collect_run_pairs(
     }
 }
 
-/// Matches `layers::layer_is_spatial`: any `Kind::Layer` with non-finite bounds/clip/blur,
-/// blur sigma `> 0`, a layer transform, motion blur, or drop shadow requires full scope expansion
-/// in `expand_changed_layers` whenever a descendant changes.
-#[inline]
-fn layer_is_spatial(inst: &Instance) -> bool {
-    !inst.rect.iter().all(|v| v.is_finite())
-        || !inst.clip.iter().all(|v| v.is_finite())
-        || !inst.params[2].is_finite()
-        || layer_blur::sigma(inst.params[2]) > 0.0
-        || inst.layer_transform().is_some()
-        || inst.params[3] == LAYER_MOTION_BLUR_PARAM
-        || inst.params[3] == LAYER_DROP_SHADOW_PARAM
-}
-
 /// Returns `true` when `old_prefix` underflows or leaves a spatial `Kind::Layer` open across
 /// `old`, or when `old` contains any unchanged spatial `Kind::Layer` that could surround a
 /// changed child and require `expand_changed_layers`.
 fn has_enclosing_or_middle_spatial_layer(old_prefix: &[Instance], old: &[Instance]) -> bool {
-    let mut depth = 0usize;
-    let mut spatial_depth: Option<usize> = None;
-    for inst in old_prefix {
-        match inst.kind() {
-            Some(Kind::Layer) => {
-                if spatial_depth.is_none() && layer_is_spatial(inst) {
-                    spatial_depth = Some(depth);
-                }
-                depth += 1;
-            }
-            Some(Kind::LayerEnd) => {
-                let Some(next) = depth.checked_sub(1) else {
-                    return true;
-                };
-                depth = next;
-                if spatial_depth == Some(depth) {
-                    spatial_depth = None;
-                }
-            }
-            _ => {}
-        }
-    }
-    if spatial_depth.is_some() {
-        return true;
-    }
-    old.iter()
-        .any(|inst| inst.kind() == Some(Kind::Layer) && layer_is_spatial(inst))
+    prefix_has_open_spatial_layer(old_prefix)
+        || old
+            .iter()
+            .any(|inst| inst.kind() == Some(Kind::Layer) && layer_is_spatial(inst))
 }
 
 /// Zero-HashMap fast path for equal-length trimmed slices `old` and `new`.

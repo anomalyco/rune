@@ -5,9 +5,9 @@
 
 #![forbid(unsafe_code)]
 
-use crate::render::Instance;
+use crate::render::{Instance, Kind};
 
-use super::super::diff::{bounds, intersect_rect, join};
+use super::super::diff::{area_u64, bounds, intersect_rect, join};
 use super::geom::{clamp_blit_dst, moved_by, safe_clip_rect};
 use super::super::MANY;
 use super::{MAX_SCROLL_INSTANCES, MIN_SCROLL_VOTES, ScrollPlan, is_scroll_voter};
@@ -17,6 +17,26 @@ const RESYNC_DIAG: usize = 64;
 /// Cumulative lookahead probe cap across `collect_hinted_vote_rect` so long stationary prefixes
 /// before scrolling content stay strictly O(N) instead of repeating 512-step searches per element.
 const MAX_HINT_RESYNC_PROBES: usize = 1024;
+
+/// Stratified non-aliasing probe index in `0..len` for `pk in 0..probes` (`probes <= len`).
+///
+/// Mixing a Murmur3 finalizer inside each stratum `[base, next_base)` breaks periodicity against
+/// regular `R`-instance row layouts (e.g. `len = 160, probes = 32, R = 5`) so repeating row
+/// backgrounds cannot align all probes onto slot `0 mod R`.
+#[inline]
+fn stratified_probe_index(pk: usize, len: usize, probes: usize) -> usize {
+    let base = (pk * len) / probes;
+    let next_base = ((pk + 1) * len) / probes;
+    let width = next_base - base;
+    if width <= 1 {
+        return base;
+    }
+    let mut x = (pk as u32).wrapping_add(1);
+    x = (x ^ (x >> 16)).wrapping_mul(0x85EB_CA6B);
+    x = (x ^ (x >> 13)).wrapping_mul(0xC2B2_AE35);
+    x ^= x >> 16;
+    base + (x as usize % width)
+}
 
 #[inline]
 fn axis_delta_if_moved(o: &Instance, n: &Instance, max_dx: f32, max_dy: f32) -> Option<(i32, i32)> {
@@ -78,7 +98,7 @@ pub(in super::super) fn detect_fast_scroll_delta(
     let mut tally = [(0i32, 0i32, 0u32); 4];
     let samples = min_len.min(32);
     for k in 0..samples {
-        let idx = (k * min_len) / samples;
+        let idx = stratified_probe_index(k, min_len, samples);
         let (o, n) = (&old_mid[idx], &new_mid[idx]);
         if !is_scroll_voter(o) || !is_scroll_voter(n) {
             continue;
@@ -98,13 +118,21 @@ pub(in super::super) fn detect_fast_scroll_delta(
     for &(dx, dy, count) in &tally {
         consider(&mut best, count, dx, dy);
     }
-    if best.is_some_and(|(hits, _, _, _)| hits.saturating_mul(2) >= samples as u32) {
+    if best.is_some_and(|(hits, _, _, _)| hits.saturating_mul(8) >= (samples as u32).saturating_mul(7)) {
         return best.map(|(_, _, dx, dy)| (dx, dy));
     }
     let probes = new_mid.len().min(32);
     let mut tested = [(0isize, 0i32, 0i32); 24];
     let mut tested_len = 0usize;
-    for anchor_base in [new_mid.len() / 4, new_mid.len() / 2, (new_mid.len() * 3) / 4] {
+    let last_new = new_mid.len() - 1;
+    // Offset the three anchor bases by `+0, +1, +2` so periodic row strides dividing `len / 4`
+    // (such as 32 rows × 5 instances = 160) still sample interior glyphs rather than only row rects.
+    let anchor_bases = [
+        new_mid.len() / 4,
+        (new_mid.len() / 2 + 1).min(last_new),
+        ((new_mid.len() * 3) / 4 + 2).min(last_new),
+    ];
+    for anchor_base in anchor_bases {
         let Some(nj) = (anchor_base..(anchor_base + 16).min(new_mid.len()))
             .find(|&j| is_scroll_voter(&new_mid[j]))
         else {
@@ -147,7 +175,7 @@ pub(in super::super) fn detect_fast_scroll_delta(
                 anchor_tested += 1;
                 let mut hits = 0u32;
                 for pk in 0..probes {
-                    let pj = (pk * new_mid.len()) / probes;
+                    let pj = stratified_probe_index(pk, new_mid.len(), probes);
                     let pi = pj as isize + shift;
                     if pi < 0 || pi as usize >= old_mid.len() {
                         continue;
@@ -160,7 +188,7 @@ pub(in super::super) fn detect_fast_scroll_delta(
                 }
                 consider(&mut best, hits, dx, dy);
                 if best.is_some_and(|(h, _, _, _)| {
-                    h.saturating_mul(4) >= (probes as u32).saturating_mul(3)
+                    h.saturating_mul(8) >= (probes as u32).saturating_mul(7)
                 }) {
                     return best.map(|(_, _, bdx, bdy)| (bdx, bdy));
                 }
@@ -256,21 +284,75 @@ pub(super) fn collect_hinted_vote_rect(
     (votes >= MIN_SCROLL_VOTES && rect[2] > rect[0] && rect[3] > rect[1]).then_some(rect)
 }
 
-/// Whether a pre-diff hinted [`ScrollPlan`] is guaranteed to win over `classify_changed_from_inline`
-/// (either `> MANY` shifted matches, or an active runtime scroll moving `> 20%` of the viewport
-/// with dirty strips covering less than half of the blitted area).
+/// Zero-allocation, pairwise-disjoint `8×8` cell lower bound on the partial-damage pixel area
+/// covered by scrolling primitives inside `dst` (excluding layer markers, large potentially
+/// `flat_rect`-stripped backgrounds, and full-span axis-invariant rects).
+fn partial_coverage_lower_bound(
+    new_mid: &[Instance],
+    dst: [u32; 4],
+    dx: i32,
+    dy: i32,
+    size: (u32, u32),
+) -> u64 {
+    const GRID: usize = 8;
+    if size.0 == 0 || size.1 == 0 {
+        return 0;
+    }
+    let dst_area = area_u64(dst);
+    let mut cells: [Option<[u32; 4]>; GRID * GRID] = [None; GRID * GRID];
+    let (w, h) = (u64::from(size.0), u64::from(size.1));
+    for inst in new_mid {
+        let Some(kind) = inst.kind() else { continue };
+        if matches!(kind, Kind::Layer | Kind::LayerEnd) {
+            continue;
+        }
+        let Some(b) = bounds(inst, size) else { continue };
+        let Some(in_d) = intersect_rect(b, dst) else { continue };
+        if kind == Kind::Rect {
+            let full_span = (dy != 0 && b[1] <= dst[1] && b[3] >= dst[3])
+                || (dx != 0 && b[0] <= dst[0] && b[2] >= dst[2]);
+            if full_span || area_u64(in_d).saturating_mul(2) >= dst_area {
+                continue;
+            }
+        }
+        let bx0 = ((u64::from(in_d[0]) * GRID as u64) / w).min((GRID - 1) as u64) as usize;
+        let bx1 = (((u64::from(in_d[2] - 1) * GRID as u64) / w) + 1).min((GRID - 1) as u64) as usize;
+        let by0 = ((u64::from(in_d[1]) * GRID as u64) / h).min((GRID - 1) as u64) as usize;
+        let by1 = (((u64::from(in_d[3] - 1) * GRID as u64) / h) + 1).min((GRID - 1) as u64) as usize;
+        for by in by0..=by1 {
+            let cy0 = ((by as u64 * h) / GRID as u64) as u32;
+            let cy1 = (((by + 1) as u64 * h) / GRID as u64) as u32;
+            for bx in bx0..=bx1 {
+                let cx0 = ((bx as u64 * w) / GRID as u64) as u32;
+                let cx1 = (((bx + 1) as u64 * w) / GRID as u64) as u32;
+                if let Some(piece) = intersect_rect(in_d, [cx0, cy0, cx1, cy1]) {
+                    let slot = &mut cells[by * GRID + bx];
+                    *slot = Some(slot.map_or(piece, |prev| join(prev, piece)));
+                }
+            }
+        }
+    }
+    cells.into_iter().flatten().map(area_u64).sum()
+}
+
+/// Whether a pre-diff hinted [`ScrollPlan`] (with zero suffix opaque occluders) is provably
+/// cheaper than `classify_changed_from_inline` (matching `scroll_beats_area`), either on `> MANY`
+/// shifted matches or an active runtime scroll moving `> 20%` of the viewport with narrow dirty strips.
 #[inline]
 pub(in super::super) fn should_fast_accept_scroll(
     sp: &ScrollPlan,
+    new_mid: &[Instance],
+    dx: i32,
+    dy: i32,
     size: (u32, u32),
     scrolling_hint: bool,
 ) -> bool {
-    if sp.shifted_matches > MANY {
-        return true;
-    }
-    if !scrolling_hint || sp.shifted_matches < 64 {
-        return false;
-    }
+    let dst = [
+        sp.blit.dst_x,
+        sp.blit.dst_y,
+        sp.blit.dst_x + sp.blit.width,
+        sp.blit.dst_y + sp.blit.height,
+    ];
     let dst_area = u64::from(sp.blit.width).saturating_mul(u64::from(sp.blit.height));
     let dirty_area: u64 = sp
         .draw
@@ -278,5 +360,15 @@ pub(in super::super) fn should_fast_accept_scroll(
         .map(|&[_, _, w, h]| u64::from(w).saturating_mul(u64::from(h)))
         .sum();
     let viewport_area = u64::from(size.0).saturating_mul(u64::from(size.1));
-    dst_area.saturating_mul(5) > viewport_area && dirty_area.saturating_mul(2) < dst_area
+    if sp.shifted_matches <= MANY
+        && (!scrolling_hint
+            || sp.shifted_matches < 64
+            || dst_area.saturating_mul(5) <= viewport_area
+            || dirty_area.saturating_mul(2) >= dst_area)
+    {
+        return false;
+    }
+    let covered = partial_coverage_lower_bound(new_mid, dst, dx, dy, size);
+    covered > dirty_area
+        && (dirty_area.saturating_mul(2) < covered || covered.saturating_mul(5) > viewport_area)
 }

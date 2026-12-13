@@ -563,7 +563,25 @@ impl Damage {
                                 last, instances, start, end, hdx, hdy, size, &extra_dirty, &mut self.scroll,
                             )
                         {
-                            if scroll::should_fast_accept_scroll(&sp, size, scrolling_hint) {
+                            let suffix_occluded = if end > 0 {
+                                occlude::collect_suffix_occluders(
+                                    last, instances, start, end, size,
+                                    &mut self.scratch.suffix_occluders,
+                                );
+                                !self.scratch.suffix_occluders.is_empty()
+                            } else {
+                                false
+                            };
+                            if !suffix_occluded
+                                && scroll::should_fast_accept_scroll(
+                                    &sp,
+                                    &instances[start..instances.len() - end],
+                                    hdx,
+                                    hdy,
+                                    size,
+                                    scrolling_hint,
+                                )
+                            {
                                 if img_first_idx.is_some() {
                                     first_dirty_image = img_first_idx;
                                 }

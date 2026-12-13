@@ -21,7 +21,10 @@ mod primitive_clusters;
 
 use fast::try_same_len_fast_diff;
 use flat_rect::{SymPair, finalize_with_holes_inline, middle_layers_safe, push_sym_diff_strips};
-use layers::{expand_changed_layers, middle_union_with_occlude, step_layer_stack};
+use layers::{
+    expand_changed_layers, middle_union_with_occlude, prefix_has_open_spatial_layer,
+    step_layer_stack,
+};
 pub(super) use layers::layer_is_in_place;
 #[cfg(test)]
 pub(super) use layers::middle_union;
@@ -68,7 +71,7 @@ pub(super) struct Scratch {
     old_layers: Vec<u64>,
     new_layers: Vec<u64>,
     pub(super) clip_stack: Vec<[u32; 4]>,
-    suffix_occluders: Vec<[u32; 4]>,
+    pub(super) suffix_occluders: Vec<[u32; 4]>,
     sub_scratch: Vec<[u32; 4]>,
     pub(super) sym_holes: Vec<[u32; 4]>,
     pub(super) sym_pairs: Vec<SymPair>,
@@ -484,7 +487,7 @@ fn changed_inner_inline(
     }
     // A changed group marker composites its entire scope (including shadows, overflowing children,
     // and nested groups), which may extend past the trimmed middle slice into the common suffix.
-    if has_layer
+    if (has_layer || prefix_has_open_spatial_layer(&old_full[..start]))
         && (!expand_changed_layers(old_full, start, &s.old, counts, size, &mut s.clip_stack, &mut s.each)
             || !expand_changed_layers(new_full, start, &s.new, counts, size, &mut s.clip_stack, &mut s.each))
     {
