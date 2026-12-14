@@ -178,12 +178,15 @@ fn fling_boxes_into_cold_and_merges_in_call_order() {
     assert!(base.frame_work());
 
     let mut later = Tx::default();
-    later.fling("board", [-450.0, 300.0]);
+    later.fling_with("board", [-450.0, 300.0], ScrollFling::deceleration(1500.0));
     base.cold_mut().merge(*later.cold.take().expect("later boxed"));
 
     let cold = base.cold().expect("boxed");
     assert_eq!(
         cold.scroll_flings,
-        [("list".to_owned(), [120.0, -900.0]), ("board".to_owned(), [-450.0, 300.0])]
+        [
+            ("list".to_owned(), [120.0, -900.0], ScrollFling::new()),
+            ("board".to_owned(), [-450.0, 300.0], ScrollFling::deceleration(1500.0)),
+        ]
     );
 }

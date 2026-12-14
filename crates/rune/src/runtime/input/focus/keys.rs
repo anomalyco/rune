@@ -266,7 +266,7 @@ impl RuntimeCore {
                 .any(|p| nodes[p].scroll.is_some())
         };
         cold.scroll_offsets.iter().any(|r| hits_ancestor_viewport(&r.key))
-            || cold.scroll_flings.iter().any(|(k, _)| hits_ancestor_viewport(k))
+            || cold.scroll_flings.iter().any(|(k, ..)| hits_ancestor_viewport(k))
             || cold.scroll_bottom.iter().any(|(k, _)| hits_ancestor_viewport(k))
             || cold.scroll_pages.iter().any(|(k, ..)| hits_ancestor_viewport(k))
             || cold.scroll_stops.iter().any(|k| hits_ancestor_viewport(k))

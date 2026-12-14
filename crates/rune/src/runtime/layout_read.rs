@@ -461,6 +461,8 @@ impl RuntimeCore {
                     || st.mode.wheel().is_some()
                     || st.x.coast().abs() > 1.0
                     || st.x.carried()
+                    || st.coast_elastic[0]
+                    || st.coast_elastic[1]
             })
     }
 }

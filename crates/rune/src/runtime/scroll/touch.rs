@@ -403,6 +403,7 @@ impl RuntimeCore {
                     if let Some(st) = self.scroll.scrolls.get_mut(&id) {
                         st.halt();
                         st.coast_elastic[1] = false;
+                        st.coast_decel[1] = 0.0;
                         st.fling_snap[1] = false;
                     }
                     self.cancel_glide_reveal_for(id);
@@ -415,6 +416,7 @@ impl RuntimeCore {
                     {
                         st.x.motion = XMotion::Rest;
                         st.coast_elastic[0] = false;
+                        st.coast_decel[0] = 0.0;
                         st.fling_snap[0] = false;
                     }
                 }
@@ -466,6 +468,7 @@ impl RuntimeCore {
                     let moved = (*offset - before).abs() > 1e-6;
                     let axis = if horizontal { 0 } else { 1 };
                     st.coast_elastic[axis] = false;
+                    st.coast_decel[axis] = 0.0;
                     st.fling_snap[axis] = false;
                     if !horizontal { st.mode = st.mode.to_rest(); }
                     st.moved();

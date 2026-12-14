@@ -151,8 +151,8 @@ tx_cold_fields! {
             scroll_pages: Vec<(String, i32, crate::ScrollSource)>,
             /// Scroll viewports to move to offsets (`Tx::scroll_to` and kin).
             scroll_offsets: Vec<crate::runtime::ScrollRequest>,
-            /// Scroll viewports to release into decaying momentum (`Tx::fling`): (key, velocity).
-            scroll_flings: Vec<(String, [f32; 2])>,
+            /// Scroll viewports to release into decaying momentum (`Tx::fling` / `Tx::fling_with`): (key, velocity, options).
+            scroll_flings: Vec<(String, [f32; 2], crate::el::ScrollFling)>,
             /// Scroll viewports to halt where they stand (`Tx::stop_scroll`).
             scroll_stops: Vec<String>,
             /// `stick_bottom` viewports whose bottom-follow to release without scrolling (`Tx::release_stick_bottom`).

@@ -335,6 +335,7 @@ impl RuntimeCore {
                 && matches!(st.mode, ScrollMode::Momentum { .. } | ScrollMode::Rest(_));
             if !elastic_y {
                 st.coast_elastic[1] = false;
+                st.coast_decel[1] = 0.0;
             }
             if elastic_y {
                 st.frame_scroll_motion = true;
@@ -347,6 +348,7 @@ impl RuntimeCore {
                         dt,
                         allow_rubber_y,
                         instant_y,
+                        st.coast_decel[1],
                     );
                 let _ = scroll_mode::step(
                     &mut st.mode,
@@ -361,6 +363,7 @@ impl RuntimeCore {
                     moving = true;
                 } else {
                     st.coast_elastic[1] = false;
+                    st.coast_decel[1] = 0.0;
                     st.land(sp.stick_bottom);
                 }
                 if track_hand && dt > 0.0 && moved {

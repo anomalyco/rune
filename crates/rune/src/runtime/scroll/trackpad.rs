@@ -457,6 +457,7 @@ impl RuntimeCore {
                     let mut settled = false;
                     if st.coast_elastic[0] {
                         st.x.motion = XMotion::Rest;
+                        st.coast_decel[0] = 0.0;
                         if st.x.offset >= 0.0 && st.x.offset <= st.x.max {
                             st.coast_elastic[0] = false;
                             settled = true;
@@ -470,6 +471,7 @@ impl RuntimeCore {
                     }
                     if st.coast_elastic[1] {
                         st.halt();
+                        st.coast_decel[1] = 0.0;
                         if st.offset >= 0.0 && st.offset <= st.max {
                             st.coast_elastic[1] = false;
                             settled = true;
@@ -510,6 +512,7 @@ impl RuntimeCore {
                         st.halt();
                     }
                     st.coast_elastic[axis] = false;
+                    st.coast_decel[axis] = 0.0;
                     st.fling_snap[axis] = false;
                     interrupted = true;
                 }

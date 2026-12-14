@@ -27,6 +27,7 @@ impl requests::ScrollTables {
         let elastic = st.coast_elastic[0] && matches!(st.x.motion, XMotion::Momentum(_) | XMotion::Rest);
         if !elastic {
             st.coast_elastic[0] = false;
+            st.coast_decel[0] = 0.0;
         }
         let hand = track_hand
             && (was_wheel
@@ -35,7 +36,7 @@ impl requests::ScrollTables {
                 || (matches!(st.x.motion, XMotion::Glide { snap: true, .. }) && st.hand_at(now)));
         let max = st.x.max;
         let stepped = if elastic {
-            st.x.motion.step_elastic(&mut st.x.offset, max, dt, allow_rubber, instant)
+            st.x.motion.step_elastic(&mut st.x.offset, max, dt, allow_rubber, instant, st.coast_decel[0])
         } else {
             let frame = mode::XFrame {
                 spring: st.spring,
@@ -48,6 +49,7 @@ impl requests::ScrollTables {
         };
         if elastic && !stepped.moving {
             st.coast_elastic[0] = false;
+            st.coast_decel[0] = 0.0;
         }
         if !matches!(st.x.motion, XMotion::Glide { snap: true, .. }) {
             st.fling_snap[0] = false;

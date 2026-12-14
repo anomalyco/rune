@@ -231,6 +231,10 @@ pub(crate) struct ScrollState {
     /// touch-parity `TOUCH_END_COAST_VEL` stop cutoff and rubber-band rebound
     /// (`runtime/scroll/fling.rs`).
     pub(super) coast_elastic: [bool; 2],
+    /// Per-axis constant deceleration (`pt/s²`) for an in-flight `Tx::fling_with` linear coast
+    /// (`0.0` = touch-parity exponential `SCROLL_DECAY`, `> 0.0` = constant linear deceleration
+    /// until exact rest `v == 0.0`).
+    pub(super) coast_decel: [f32; 2],
     /// Whether an in-flight CSS Scroll Snap glide on `[x, y]` was launched by `Tx::fling` so a
     /// new mouse press (`interrupt_scroll_coast(None)`) halts it cleanly.
     pub(super) fling_snap: [bool; 2],
