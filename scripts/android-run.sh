@@ -260,7 +260,11 @@ PKG="$(awk -F'"' '/^name[[:space:]]*=/{print $2; exit}' "$ROOT/$EXAMPLE_DIR/Carg
 LIB_STEM="${PKG//-/_}"
 
 echo "Building $PKG ($TARGET, $PROFILE)..."
-cargo build --manifest-path "$ROOT/Cargo.toml" --target "$TARGET" -p "$PKG" ${CARGO_PROFILE_ARGS[@]+"${CARGO_PROFILE_ARGS[@]}"}
+if [ "$PROFILE" = "release" ] && [ "$KEEP_DEBUG_SYMBOLS" -eq 1 ]; then
+  CARGO_PROFILE_RELEASE_STRIP=none cargo build --manifest-path "$ROOT/Cargo.toml" --target "$TARGET" -p "$PKG" ${CARGO_PROFILE_ARGS[@]+"${CARGO_PROFILE_ARGS[@]}"}
+else
+  cargo build --manifest-path "$ROOT/Cargo.toml" --target "$TARGET" -p "$PKG" ${CARGO_PROFILE_ARGS[@]+"${CARGO_PROFILE_ARGS[@]}"}
+fi
 
 SO_PATH="$ROOT/target/$TARGET/$PROFILE/lib${LIB_STEM}.so"
 if [ ! -f "$SO_PATH" ]; then

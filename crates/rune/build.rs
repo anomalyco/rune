@@ -33,7 +33,8 @@ fn rune_build_rev() {
     println!("cargo::rerun-if-env-changed=RUNE_TRACK_GIT_HEAD");
     println!("cargo::rerun-if-env-changed=CI");
     let track_git_head = std::env::var_os("RUNE_TRACK_GIT_HEAD").is_some_and(|v| v == "1")
-        || std::env::var_os("CI").is_some_and(|v| !v.is_empty() && v != "0" && v != "false");
+        || std::env::var_os("CI").is_some_and(|v| !v.is_empty() && v != "0" && v != "false")
+        || std::env::var("PROFILE").as_deref() == Ok("release");
 
     let manifest_dir = PathBuf::from(env("CARGO_MANIFEST_DIR"));
     let rev = git_head_rev(&manifest_dir, track_git_head)
