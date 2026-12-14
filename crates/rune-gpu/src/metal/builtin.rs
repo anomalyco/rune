@@ -212,34 +212,51 @@ fn lookup_entry(key: &str) -> Option<(usize, &'static [u8], BuiltinMetalFunction
 
 /// Returns the cached `MTLLibrary` for `slot`, loading `bytes` zero-copy outside the mutex on
 /// `Cold` and dropping any stale or redundant handle outside the mutex inside an autoreleasepool.
+///
+/// Retries if a concurrent `drop_builtin_shader_library()` (`release_all`) bumped the generation
+/// while this thread was loading, so lean Metal-only builds do not fall back to an absent WGSL
+/// compiler on a transient rest/park race. Returns `None` immediately on permanent `Failed` or
+/// `disable_all()`.
 fn load_or_get(shared: &Shared, slot: usize, bytes: &'static [u8]) -> Option<Obj<dyn MTLLibrary>> {
-    let load_gen = {
-        let state = shared.builtin.lock();
-        if state.is_disabled() {
-            return None;
+    const MAX_GENERATION_RETRIES: usize = 4;
+    for _ in 0..MAX_GENERATION_RETRIES {
+        let load_gen = {
+            let state = shared.builtin.lock();
+            if state.is_disabled() {
+                return None;
+            }
+            match state.slot(slot) {
+                Some(s) => match s.phase() {
+                    BuiltinLibPhase::Loaded(lib) => return Some(lib.clone()),
+                    BuiltinLibPhase::Failed => return None,
+                    BuiltinLibPhase::Cold => s.generation(),
+                },
+                None => state.base_generation(),
+            }
+        };
+        let loaded = library_static(shared, bytes).ok();
+        let (outcome, retry_cold) = {
+            let mut state = shared.builtin.lock();
+            let outcome = builtin_lib::step(
+                state.slot_mut(slot),
+                BuiltinLibEvent::LoadFinished { load_gen, loaded },
+            );
+            let retry_cold = outcome.library.is_none()
+                && !state.is_disabled()
+                && matches!(
+                    state.slot(slot).map(builtin_lib::BuiltinLibState::phase),
+                    Some(BuiltinLibPhase::Cold)
+                );
+            (outcome, retry_cold)
+        };
+        if let Some(extra) = outcome.drop_outside_lock {
+            autoreleasepool(|_| drop(extra));
         }
-        match state.slot(slot) {
-            Some(s) => match s.phase() {
-                BuiltinLibPhase::Loaded(lib) => return Some(lib.clone()),
-                BuiltinLibPhase::Failed => return None,
-                BuiltinLibPhase::Cold => s.generation(),
-            },
-            None => state.base_generation(),
+        if outcome.library.is_some() || !retry_cold {
+            return outcome.library;
         }
-    };
-    let loaded = library_static(shared, bytes).ok();
-    let outcome = {
-        let mut state = shared.builtin.lock();
-        let slot_state = state.slot_mut(slot);
-        builtin_lib::step(
-            slot_state,
-            BuiltinLibEvent::LoadFinished { load_gen, loaded },
-        )
-    };
-    if let Some(extra) = outcome.drop_outside_lock {
-        autoreleasepool(|_| drop(extra));
     }
-    outcome.library
+    None
 }
 
 /// Releases all cached precompiled `MTLLibrary` handles (core + any registered crate-local

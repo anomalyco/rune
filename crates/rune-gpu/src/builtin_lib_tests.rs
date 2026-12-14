@@ -328,3 +328,53 @@ fn builtin_lib_set_lazy_slots_release_and_disable_all() {
     assert_eq!(*set.slot(0).unwrap().phase(), BuiltinLibPhase::Failed);
     assert_eq!(*set.slot_mut(4).phase(), BuiltinLibPhase::Failed);
 }
+
+#[test]
+fn builtin_lib_set_distinguishes_transient_release_retry_from_permanent_disable() {
+    use super::BuiltinLibSet;
+
+    let mut set: BuiltinLibSet<u32> = BuiltinLibSet::new();
+    let gen0 = set.base_generation();
+
+    // Concurrent release_all invalidates gen0 while keeping slot 1 transiently Cold.
+    assert!(set.release_all().is_empty());
+    let stale = step(
+        set.slot_mut(1),
+        BuiltinLibEvent::LoadFinished {
+            load_gen: gen0,
+            loaded: Some(100),
+        },
+    );
+    assert_eq!(
+        stale,
+        BuiltinLibOutcome {
+            library: None,
+            drop_outside_lock: Some(100),
+        }
+    );
+    assert!(!set.is_disabled());
+    assert_eq!(*set.slot(1).unwrap().phase(), BuiltinLibPhase::Cold);
+
+    // Retrying against the slot's new generation succeeds cleanly Cold -> Loaded.
+    let gen1 = set.slot(1).unwrap().generation();
+    assert_ne!(gen1, gen0);
+    let retry = step(
+        set.slot_mut(1),
+        BuiltinLibEvent::LoadFinished {
+            load_gen: gen1,
+            loaded: Some(101),
+        },
+    );
+    assert_eq!(
+        retry,
+        BuiltinLibOutcome {
+            library: Some(101),
+            drop_outside_lock: None,
+        }
+    );
+
+    // Permanent disable_all transitions to Failed so callers must not retry.
+    assert_eq!(set.disable_all(), vec![101]);
+    assert!(set.is_disabled());
+    assert_eq!(*set.slot(1).unwrap().phase(), BuiltinLibPhase::Failed);
+}
