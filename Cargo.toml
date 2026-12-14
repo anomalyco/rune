@@ -317,6 +317,18 @@ lto = "thin"
 codegen-units = 1
 strip = "symbols"
 
+# Parallelize LLVM backend codegen on the three largest workspace crates while keeping
+# `opt-level = "s"` and `lto = "thin"` so ThinLTO's cross-module summary preserves dead-code
+# stripping and binary size without serializing the tail onto one core.
+[profile.release.package.rune]
+codegen-units = 16
+
+[profile.release.package.rune-text]
+codegen-units = 8
+
+[profile.release.package.rune-render]
+codegen-units = 8
+
 # Keep the optional `math` sandbox interpreter compact (saves ~558 KiB in FAT-LTO release builds
 # with zero effect on the UI thread since math typesets on a background worker and caches results).
 [profile.release.package.wasmi]

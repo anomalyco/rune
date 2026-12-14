@@ -361,6 +361,7 @@ pub fn headless_run() -> Option<&'static HeadlessRun> {
 /// Makes `run` the current headless run (thread-local inside a scoped `try_run*`, process-wide
 /// otherwise). Each run leaks its small description so earlier references stay valid; a process
 /// renders one run, or a few in tests.
+#[cfg(any(feature = "tooling", feature = "devtools", debug_assertions, test))]
 pub(crate) fn publish(run: HeadlessRun) {
     let leaked: &'static HeadlessRun = Box::leak(Box::new(run));
     let scoped = SCOPED_RUN.with(|slot| {

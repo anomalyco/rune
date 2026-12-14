@@ -12,6 +12,7 @@ pub(crate) mod budget;
 mod commits;
 mod idle;
 pub(crate) mod launch;
+#[cfg(any(feature = "tooling", feature = "devtools", debug_assertions, test))]
 pub(crate) mod runq;
 
 #[cfg(debug_assertions)]
