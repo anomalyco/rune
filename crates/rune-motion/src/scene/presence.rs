@@ -48,17 +48,7 @@ impl Scene {
         ride_trailing: bool,
         ride_vertical: f32,
     ) -> u32 {
-        let parent = match (parent, parent_slot) {
-            (Some(pid), Some(p))
-                if (p as usize) < self.nodes.len()
-                    && self.nodes[p as usize].is_alive()
-                    && self.nodes[p as usize].id == pid =>
-            {
-                p
-            }
-            (Some(pid), _) => self.index.get(&pid.0).copied().unwrap_or(NONE),
-            (None, _) => NONE,
-        };
+        let parent = self.resolve_active_parent(parent, parent_slot);
         if transition.is_some() && self.presences.live_len() > 0 {
             return self.insert_resting_fallback(
                 id,
@@ -219,7 +209,7 @@ impl Scene {
     /// once if its insertion effect is invisible, or else leaves from that effect.
     pub fn insert_delayed(&mut self, id: NodeId, spec: NodeSpec, mount: Mount, delay: f32) {
         self.bump_mutation_gen();
-        if let Some(i) = self.slot(id) {
+        if let Some(i) = self.active_or_promote(id) {
             self.set_node_transition(i, spec.transition);
             let exiting = self.presence_exiting(i);
             if exiting && mount == Mount::Initial {
@@ -242,7 +232,7 @@ impl Scene {
         }
         // A parent removed since the app asked to insert: the node roots, as it would have on
         // its own, rather than aborting the app for a stale id.
-        let parent = match spec.parent.and_then(|p| self.slot(p)) {
+        let parent = match spec.parent.and_then(|p| self.active_or_promote(p)) {
             Some(i) => i as u32,
             None => NONE,
         };
@@ -400,10 +390,14 @@ impl Scene {
     /// leaves with, and how it enters if it revives. An entrance already running keeps its look;
     /// an exiting node keeps the transition it is leaving with.
     pub fn set_transition(&mut self, id: NodeId, transition: Transition) {
-        if let Some(i) = self.slot(id)
-            && !self.presence_exiting(i)
-        {
-            self.set_node_transition(i, transition);
+        match self.slot_ref(id) {
+            Some(SlotRef::Active(i)) => {
+                if !self.presence_exiting(i) {
+                    self.set_node_transition(i, transition);
+                }
+            }
+            Some(SlotRef::Resting(r)) => self.set_resting_transition(r, transition),
+            None => {}
         }
     }
 
@@ -538,7 +532,7 @@ impl Scene {
     /// entering ignores the delay so it does not freeze mid-entrance, and re-inserting while it
     /// waits cancels the exit cleanly.
     pub fn remove_delayed(&mut self, id: NodeId, delay: f32) {
-        let Some(i) = self.slot(id) else { return };
+        let Some(i) = self.active_or_promote(id) else { return };
         if self.presence_exiting(i) {
             return;
         }
@@ -580,8 +574,10 @@ impl Scene {
     /// The app removed a keyed node with no exit: it and its subtree unmount now and are reported
     /// in the next frame's `exited`.
     pub fn unmount(&mut self, id: NodeId) {
-        if let Some(i) = self.slot(id) {
-            self.remove_now(i);
+        match self.slot_ref(id) {
+            Some(SlotRef::Active(i)) => self.remove_now(i),
+            Some(SlotRef::Resting(r)) => self.remove_resting_node(r),
+            None => {}
         }
     }
 
@@ -610,7 +606,7 @@ impl Scene {
     /// A present node enters again from nothing, as if just mounted: one nobody saw that a
     /// change brings into view.
     pub fn reenter(&mut self, id: NodeId) {
-        if let Some(i) = self.slot(id)
+        if let Some(i) = self.active_or_promote(id)
             && self.presence_resting(i)
         {
             self.bump_mutation_gen();

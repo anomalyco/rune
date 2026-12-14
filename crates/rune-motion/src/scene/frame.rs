@@ -29,8 +29,8 @@ impl Scene {
                 if p != prop::PRESENCE.id && p != prop::PRESENCE_OPACITY.id {
                     continue;
                 }
-                let Some(&i) = self.index.get(&node.0) else { continue };
-                let idx = i as usize;
+                let Some(SlotRef::Active(idx)) = self.index.get(&node.0).copied().and_then(decode_slot) else { continue };
+                let i = idx as u32;
                 let spatial =
                     Self::node_track_parts(&self.nodes, &self.hot_tracks, &self.cold_tracks, idx, prop::PRESENCE.id)
                         .is_none_or(|t| self.store.is_settled(t));
@@ -68,8 +68,8 @@ impl Scene {
             if p != prop::PRESENCE.id && p != prop::PRESENCE_OPACITY.id {
                 continue;
             }
-            let Some(&i) = self.index.get(&node.0) else { continue };
-            let idx = i as usize;
+            let Some(SlotRef::Active(idx)) = self.index.get(&node.0).copied().and_then(decode_slot) else { continue };
+            let i = idx as u32;
             if !Self::presence_exiting_parts(&self.nodes, &self.presences, idx) || self.nodes[idx].is_retiring() {
                 continue;
             }
@@ -96,10 +96,21 @@ impl Scene {
             }
         }
         self.to_remove = retire;
+        // Promote any lazy resting node whose tracks were mutated directly via `store_mut()`.
+        if self.resting.live_len() > 0 {
+            let mut to_promote: Vec<NodeId> = Vec::new();
+            for (_, node, _) in self.store.touched_tracks() {
+                if let Some(SlotRef::Resting(_)) = self.index.get(&node.0).copied().and_then(decode_slot) {
+                    to_promote.push(node);
+                }
+            }
+            for id in to_promote {
+                self.active_or_promote(id);
+            }
+        }
         // Mark what moved; refresh the track cache from the store.
         for (tid, node, p) in self.store.touched_tracks() {
-            if let Some(&i) = self.index.get(&node.0) {
-                let idx = i as usize;
+            if let Some(SlotRef::Active(idx)) = self.index.get(&node.0).copied().and_then(decode_slot) {
                 if (p.0 as usize) < B {
                     Self::set_node_track_parts(
                         &mut self.nodes,
@@ -197,18 +208,20 @@ impl Scene {
     /// again; one only `paint_dirty` presents alone.
     fn present_dirty(&mut self) {
         let scale = self.store.pixel_scale();
-        if scale != self.presented_scale {
+        let scale_changed = scale != self.presented_scale;
+        if scale_changed {
             self.mark_all_dirty();
-            if !self.dirty_all {
-                self.presented_scale = scale;
-                return;
-            }
         }
         #[cfg(test)]
         let force_full = self.force_full_present;
         #[cfg(not(test))]
         let force_full = false;
         if !force_full && !self.dirty_all && self.dirty_slots.is_empty() {
+            self.presented_scale = scale;
+            if scale_changed && self.resting.live_len() > 0 {
+                self.emit_resting_on_scale_change();
+            }
+            self.resting.mark_all_presented();
             return;
         }
         let reduced = self.store.reduced_motion();
@@ -267,6 +280,10 @@ impl Scene {
             }
             self.dirty_slots.clear();
             self.presented_scale = scale;
+            if scale_changed && self.resting.live_len() > 0 {
+                self.emit_resting_on_scale_change();
+            }
+            self.resting.mark_all_presented();
             return;
         }
         self.dirty_all = false;
@@ -294,10 +311,42 @@ impl Scene {
             self.nodes[slot as usize].set_cascades(false);
         }
         self.presented_scale = scale;
+        if scale_changed && self.resting.live_len() > 0 {
+            self.emit_resting_on_scale_change();
+        }
+        self.resting.mark_all_presented();
     }
 
     #[inline]
     fn present_node(&mut self, i: usize, scale: f32, reduced: bool, own: bool, parent_dirty: bool) {
+        self.present_node_inner(i, scale, reduced, own, parent_dirty, true);
+    }
+
+    #[inline]
+    pub(super) fn present_node_inner(
+        &mut self,
+        i: usize,
+        scale: f32,
+        reduced: bool,
+        own: bool,
+        parent_dirty: bool,
+        check_resting: bool,
+    ) {
+        let prev_active = if check_resting && self.nodes[i].has_resting_children() {
+            let n = &self.nodes[i];
+            let r = &self.rests[i];
+            Some(PrevActivePose {
+                presented: n.last.is_presented(),
+                origin_x: r.origin_x,
+                origin_y: r.origin_y,
+                rest_x: r.rest_x,
+                rest_y: r.rest_y,
+                moving: r.moving,
+                parent_intent: n.last.parent_intent_bits(),
+            })
+        } else {
+            None
+        };
         let prev = if own {
             None
         } else {
@@ -311,6 +360,23 @@ impl Scene {
         });
         if !unchanged {
             self.paint_changed.push(p.node);
+        }
+        if let Some(prev_pose) = prev_active {
+            let r = &self.rests[i];
+            let cur_intent = self.nodes[i].last.parent_intent_bits();
+            let needs_promote = (prev_pose.presented
+                && (prev_pose.origin_x.to_bits() != r.origin_x.to_bits()
+                    || prev_pose.origin_y.to_bits() != r.origin_y.to_bits()
+                    || prev_pose.moving != r.moving
+                    || (r.moving
+                        && (prev_pose.rest_x.to_bits() != r.rest_x.to_bits()
+                            || prev_pose.rest_y.to_bits() != r.rest_y.to_bits()))))
+                || r.moving
+                || cur_intent != prev_pose.parent_intent
+                || !self.presence_resting(i);
+            if needs_promote {
+                self.promote_and_present_resting_subtree(i, prev_pose, scale, reduced);
+            }
         }
     }
 

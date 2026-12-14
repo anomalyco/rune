@@ -34,9 +34,32 @@ impl Scene {
     /// [`set_frame`](Self::set_frame) for a node drawn `drawn[0]` away from its scene rect,
     /// moving `drawn[1]` faster: a screen path starts there, at that speed.
     pub(super) fn set_frame_drawn(&mut self, id: NodeId, frame: Rect, anim: LayoutAnim, drawn: [Vec2; 2]) {
-        let Some(i) = self.slot(id) else { return };
+        let has_store_frame = self.store.track_len() > 0 && self.store.has(id, prop::FRAME);
+        let i = match self.slot_ref(id) {
+            Some(SlotRef::Active(i)) => i,
+            Some(SlotRef::Resting(r)) => {
+                if self.resting.nodes[r].frame == frame && !has_store_frame {
+                    return;
+                }
+                if anim == LayoutAnim::INSTANT
+                    && !self.resting.is_presented(&self.resting.nodes[r])
+                    && !has_store_frame
+                {
+                    self.resting.nodes[r].frame = frame;
+                    return;
+                }
+                self.promote_resting(r)
+            }
+            None => return,
+        };
         let old = self.nodes[i].frame;
-        if old == frame && !self.nodes[i].has_path() && self.node_track(i, prop::FRAME.id).is_none() {
+        let pending_store_diff =
+            has_store_frame && self.store.get(id, prop::FRAME).is_some_and(|v| v != frame);
+        if old == frame
+            && !pending_store_diff
+            && !self.nodes[i].has_path()
+            && self.node_track(i, prop::FRAME.id).is_none()
+        {
             return;
         }
         if frame.w != old.w {
@@ -51,14 +74,16 @@ impl Scene {
         if anim == LayoutAnim::INSTANT && !had_path && self.in_flight_to(id, prop::FRAME, frame) {
             return;
         }
-        if anim == LayoutAnim::INSTANT && (had_path || self.store.is_animating(id, prop::FRAME)) {
+        if anim == LayoutAnim::INSTANT
+            && (had_path || pending_store_diff || self.store.is_animating(id, prop::FRAME))
+        {
             self.end_path(i);
             self.nodes[i].frame = frame;
             self.track_set(i, prop::FRAME, frame);
             self.mark_dirty(i);
             return;
         }
-        if old == frame && !had_path {
+        if old == frame && !had_path && !pending_store_diff {
             return;
         }
         let ms = match anim.x.curve {
@@ -116,7 +141,11 @@ impl Scene {
             let tid = t.index_usize();
             self.store.animate_raw(tid, &local.edges(), Anim::new(Curve::Spring(Spring::SMOOTH)), Some(&lv));
         } else if self.node_track(i, prop::FRAME.id).is_none() {
-            self.track_set(i, prop::FRAME, old);
+            if let Some(tid) = self.store.track_id(id, prop::FRAME) {
+                self.set_node_track(i, prop::FRAME.id, tid);
+            } else {
+                self.track_set(i, prop::FRAME, old);
+            }
         }
         self.nodes[i].frame = frame;
         let t = self.node_track(i, prop::FRAME.id).unwrap().index_usize();

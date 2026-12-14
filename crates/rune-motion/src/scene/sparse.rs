@@ -16,6 +16,7 @@ const FLAG_RETIRING: u16 = 1 << 6;
 const FLAG_HAS_REVEAL: u16 = 1 << 7;
 const FLAG_HAS_ANCHOR: u16 = 1 << 8;
 const FLAG_HAS_RIDE_VERTICAL: u16 = 1 << 9;
+const FLAG_HAS_RESTING_CHILDREN: u16 = 1 << 10;
 
 /// Default normalized transform anchor `(0.5, 0.5)` matching [`Effect::IDENTITY`].
 const DEFAULT_ANCHOR: Vec2 = Vec2::new(0.5, 0.5);
@@ -133,6 +134,16 @@ impl Node {
     #[inline]
     pub(super) fn set_has_ride_vertical(&mut self, on: bool) {
         self.set_flag(FLAG_HAS_RIDE_VERTICAL, on);
+    }
+
+    #[inline]
+    pub(super) const fn has_resting_children(&self) -> bool {
+        self.flag(FLAG_HAS_RESTING_CHILDREN)
+    }
+
+    #[inline]
+    pub(super) fn set_has_resting_children(&mut self, on: bool) {
+        self.set_flag(FLAG_HAS_RESTING_CHILDREN, on);
     }
 
     #[inline]

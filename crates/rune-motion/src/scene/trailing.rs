@@ -9,9 +9,13 @@ impl Scene {
     /// and one that moved relative to it travels only that difference, on its own curve. Exiting
     /// children hold their distance too.
     pub fn set_ride_trailing(&mut self, id: NodeId, on: bool) {
-        if let Some(i) = self.slot(id)
-            && self.nodes[i].ride_trailing() != on
-        {
+        let Some(slot) = self.slot_ref(id) else { return };
+        let i = match slot {
+            SlotRef::Active(i) => i,
+            SlotRef::Resting(_) if !on => return,
+            SlotRef::Resting(r) => self.promote_resting(r),
+        };
+        if self.nodes[i].ride_trailing() != on {
             self.nodes[i].set_ride_trailing(on);
             self.mark_dirty(i);
         }
@@ -46,9 +50,13 @@ impl Scene {
     /// difference, on its own curve. Exiting children hold their distance too.
     pub fn set_ride_vertical(&mut self, id: NodeId, factor: f32) {
         let factor = if factor.is_finite() { factor.clamp(0.0, 1.0) } else { 0.0 };
-        if let Some(i) = self.slot(id)
-            && self.node_ride_vertical(i) != factor
-        {
+        let Some(slot) = self.slot_ref(id) else { return };
+        let i = match slot {
+            SlotRef::Active(i) => i,
+            SlotRef::Resting(_) if factor == 0.0 => return,
+            SlotRef::Resting(r) => self.promote_resting(r),
+        };
+        if self.node_ride_vertical(i) != factor {
             self.set_node_ride_vertical(i, factor);
             self.mark_dirty(i);
         }
@@ -67,7 +75,7 @@ impl Scene {
         if dy == 0.0 || !dy.is_finite() {
             return;
         }
-        if let Some(i) = self.slot(id) {
+        if let Some(i) = self.active_or_promote(id) {
             let frame_track = self.node_track(i, prop::FRAME.id);
             self.nodes[i].frame.y += dy;
             if let Some(path) = self.node_path_mut(i) {
