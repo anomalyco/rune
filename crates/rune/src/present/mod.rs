@@ -124,7 +124,6 @@ pub(crate) use rune_present::bridge::CapturedLayer;
 pub(crate) use rune_present::bridge::FallbackPose;
 pub(crate) use rune_present::bridge::OpenRetainedCapture;
 pub(crate) use rune_present::bridge::PresentBridge;
-#[cfg(test)] pub(crate) use rune_present::composite::CompositeShifts;
 pub(crate) use rune_present::composite::intersect_instance_clip;
 pub use rune_present::composite_isolated_premul;
 pub use rune_present::compute_pose_projection;
@@ -139,6 +138,7 @@ pub use rune_present::sample_translation_px;
 pub use rune_present::slice_has_layers_or_effects;
 pub use rune_present::step_pose_fast_path;
 pub use rune_present::step_present;
+
 #[doc(hidden)]
 pub use scroll_chrome::ScrollChromeDriver;
 #[doc(hidden)]

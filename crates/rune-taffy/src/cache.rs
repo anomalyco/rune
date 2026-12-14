@@ -131,6 +131,17 @@ impl CompactCache {
 
     #[inline]
     pub fn get(&mut self, overflow: u32, pool: &CacheOverflowPool, input: &LayoutInput) -> Option<LayoutOutput> {
+        self.get_with_parent_h(overflow, pool, input, false)
+    }
+
+    #[inline]
+    pub(crate) fn get_with_parent_h(
+        &mut self,
+        overflow: u32,
+        pool: &CacheOverflowPool,
+        input: &LayoutInput,
+        ignore_parent_h: bool,
+    ) -> Option<LayoutOutput> {
         let meta = self.final_entry.meta;
         if (meta & VALID_BITS_MASK) == 0 || self.mode() != cache_mode(input) {
             return None;
@@ -141,8 +152,14 @@ impl CompactCache {
                 if (meta & FINAL_VALID_BIT) == 0 {
                     return None;
                 }
+                let parent_matches = if ignore_parent_h {
+                    CacheKey::x_axis_parent_size_with_axis(self.final_entry.parent_size)
+                        == CacheKey::x_axis_parent_size_with_axis(key.parent_size)
+                } else {
+                    self.final_entry.parent_size == key.parent_size
+                };
                 if self.final_entry.kd_available_space != key.kd_available_space
-                    || self.final_entry.parent_size != key.parent_size
+                    || !parent_matches
                     || self.final_kd_def() != key.kd_def
                 {
                     return None;

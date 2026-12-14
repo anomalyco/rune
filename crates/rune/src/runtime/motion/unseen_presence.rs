@@ -204,7 +204,9 @@ impl RuntimeCore {
         let s = self.env.scale;
         let (w, h) = self.viewport;
         let mut land = Vec::new();
+        let mut drained_entering = false;
         for (path, v) in &mut self.commit.virtuals {
+            let before = v.entering.len();
             let grows = &self.motion.grows;
             let path_ids = &self.tree.path_ids;
             let node_index = &self.tree.node_index;
@@ -230,6 +232,10 @@ impl RuntimeCore {
                 if !shows { land.push(id); }
                 false
             });
+            drained_entering |= v.entering.len() != before;
+        }
+        if drained_entering {
+            self.commit.sync_virtuals_gauge();
         }
         if !land.is_empty() {
             self.paint.fast.last_build_landed_entrance = true;

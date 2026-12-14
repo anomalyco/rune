@@ -7,11 +7,12 @@ const ENCODE_SUBMITTED: u8 = 1;
 const ENCODE_COMPLETED: u8 = 2;
 const ENCODE_DROPPED: u8 = 3;
 
-/// Collision-free identity of a live `wgpu::CommandEncoder`, captured verbatim from the exact
-/// discriminant and backend handle ID fed to `wgpu::CommandEncoder::hash` (zero lossy hashing,
-/// zero heap allocation on `wgpu-core` and WebGPU backends).
+/// Collision-free identity of a `wgpu::CommandEncoder`, using a monotonic non-reusable ID on
+/// Rune's native Metal backend and the exact generational backend handle ID fed to
+/// `wgpu::CommandEncoder::hash` on `wgpu-core` and WebGPU backends (zero heap allocation).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EncoderKey {
+    Metal(u64),
     Inline { len: u8, bytes: [u8; 32] },
     Heap(Box<[u8]>),
 }
@@ -77,6 +78,9 @@ impl Hasher for ExactHashCapture {
 impl EncoderKey {
     #[inline]
     pub fn from_encoder(encoder: &wgpu::CommandEncoder) -> Self {
+        if let Some(id) = rune_gpu::metal_encoder_id(encoder) {
+            return Self::Metal(id);
+        }
         let mut capture = ExactHashCapture::new();
         encoder.hash(&mut capture);
         capture.into_key()

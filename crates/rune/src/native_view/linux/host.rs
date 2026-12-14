@@ -624,7 +624,15 @@ impl NativeViews {
     /// Detaches and destroys every hosted container attached to this window without destroying
     /// live [`NativeView`](super::super::NativeView) handles (returning them to the unbacked
     /// state so they can lazily back again if mounted in a new window).
-    pub(crate) fn detach_all(&mut self) {
+    pub(crate) fn detach_all(&mut self) { self.detach_inner(false); }
+
+    /// Detaches every hosted container whose host window was already destroyed externally,
+    /// skipping dead-XID X11 requests while cleaning up bookkeeping and Wayland subsurfaces.
+    pub(crate) fn detach_destroyed(&mut self) { self.detach_inner(true); }
+
+    fn detach_inner(&mut self, host_destroyed: bool) {
+        #[cfg(not(x11))]
+        let _ = host_destroyed;
         *self.pending_focus.borrow_mut() = None;
         match std::mem::take(&mut self.host) {
             ActiveHost::None => {}
@@ -632,11 +640,15 @@ impl NativeViews {
             ActiveHost::X11(mut x11) => {
                 for entry in x11.tracked.drain(..) {
                     if let Some(inner) = entry.weak.upgrade() {
-                        let _had = inner.backend.detach_if_in_x11_parent(x11.parent_win);
+                        if host_destroyed {
+                            inner.backend.detach_destroyed_x11_parent(x11.parent_win);
+                        } else {
+                            let _had = inner.backend.detach_if_in_x11_parent(x11.parent_win);
+                        }
                     }
                 }
                 x11.conn.unregister_host(u64::from(x11.parent_win));
-                flush_connection(&x11.conn.conn);
+                if !host_destroyed { flush_connection(&x11.conn.conn); }
             }
             ActiveHost::Wayland(mut wl) => {
                 for entry in wl.tracked.drain(..) {
@@ -644,9 +656,7 @@ impl NativeViews {
                         inner.backend.detach_if_in_wayland_parent(wl.parent_ptr);
                     }
                 }
-                if !wl.globals.is_dead() {
-                    wl.globals.conn().flush().ok();
-                }
+                if !wl.globals.is_dead() { wl.globals.conn().flush().ok(); }
             }
         }
     }

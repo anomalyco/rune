@@ -53,7 +53,10 @@ fn runtime_trim_unused_preserves_visible_glyph_cache_after_180_paint_keep_frames
     rt.set_paint_keep_copies(true);
     let flat_before_loop = rt.text.glyph_cache.flattened;
     for _ in 0..185 {
-        rt.update(|s, _| s.badge = !s.badge);
+        rt.update(|s, tx| {
+            s.badge = !s.badge;
+            tx.instant();
+        });
         rt.frame(1.0 / 60.0);
     }
     assert_eq!(

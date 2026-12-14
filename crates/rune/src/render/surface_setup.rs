@@ -122,6 +122,10 @@ impl Gpu {
     /// cached wgpu `wgpu::Instance`.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn fallback_from_native_metal(reason: &str) -> wgpu::Instance {
+        #[cfg(test)]
+        if super::shader_check::refuse_classic() {
+            return Self::wgpu_instance();
+        }
         crate::gpu::backend::mark_metal_unavailable(reason);
         Self::wgpu_instance()
     }

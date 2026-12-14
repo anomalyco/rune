@@ -212,6 +212,23 @@ impl PaintFastState {
     }
 
     #[inline]
+    pub(in crate::runtime) fn retained_bytes(&self) -> usize {
+        self.shape_slots
+            .capacity()
+            .saturating_mul(std::mem::size_of::<(NodeId, VersionedShapeSlot)>() + 1)
+            .saturating_add(
+                self.painted_revs
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<(NodeId, (u32, u64))>() + 1),
+            )
+            .saturating_add(
+                self.splice_scratch
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<Instance>()),
+            )
+    }
+
+    #[inline]
     pub(super) fn painted_rev(&self, id: NodeId, epoch: u32) -> Option<u64> {
         self.painted_revs
             .get(&id)

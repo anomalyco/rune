@@ -22,7 +22,7 @@
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicPtr, Ordering::Relaxed};
 
 /// Gauges there's room for; more still count but aren't listed.
-pub const GAUGES: usize = 64;
+pub const GAUGES: usize = 256;
 
 const ON: bool = cfg!(any(debug_assertions, feature = "release-gauges"));
 
@@ -250,5 +250,22 @@ mod tests {
         assert_eq!(C.get(), 150);
         drop(l1);
         assert_eq!(C.get(), 0);
+    }
+
+    #[test]
+    fn registry_holds_more_than_64_gauges_up_to_256() {
+        assert_eq!(GAUGES, 256);
+        assert_eq!(REGISTRY.len(), 256);
+        if !ON {
+            return;
+        }
+        static BULK: [Gauge; 70] = [const { Gauge::heap("test.bulk_256") }; 70];
+        let mut leases = Vec::with_capacity(BULK.len());
+        for (i, g) in BULK.iter().enumerate() {
+            leases.push(g.track(i + 1));
+        }
+        let count = gauges().iter().filter(|(n, _)| *n == "test.bulk_256").count();
+        assert_eq!(count, 70, "all 70 gauges must register past the old 64-slot cap");
+        drop(leases);
     }
 }

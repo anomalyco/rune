@@ -455,7 +455,7 @@ fn bug3_and_bug4_trace_ring_clamp_and_async_gpu_time_metadata() {
 
 #[test]
 fn export_frame_size_new_cols_dictionaries_presented_backfill_and_fast_paths_json() {
-    assert_eq!(std::mem::size_of::<ExportFrame>(), 176);
+    assert_eq!(std::mem::size_of::<ExportFrame>(), 184);
 
     let mon = Rc::new(RefCell::new(
         WindowMonitor::new(MonitorConfig {
@@ -707,7 +707,7 @@ fn export_frame_size_new_cols_dictionaries_presented_backfill_and_fast_paths_jso
         .iter()
         .map(Json::as_str)
         .collect();
-    assert_eq!(cols.len(), 27);
+    assert_eq!(cols.len(), 28);
     assert_eq!(
         &cols[20..],
         &[
@@ -717,7 +717,8 @@ fn export_frame_size_new_cols_dictionaries_presented_backfill_and_fast_paths_jso
             "pacing",
             "presentWaitUs",
             "presentDtUs",
-            "targetLagUs"
+            "targetLagUs",
+            "netAllocB"
         ]
     );
     let row0 = parsed.get("frames").get("rows").as_arr()[0].as_arr();
@@ -791,4 +792,175 @@ fn export_frame_size_new_cols_dictionaries_presented_backfill_and_fast_paths_jso
     assert_eq!(dr_j.get("probesUnchanged").as_f64(), 1.0);
     assert_eq!(dr_j.get("probesInconclusive").as_f64(), 1.0);
     assert_eq!(dr_j.get("floorLatches").as_f64(), 1.0);
+}
+
+#[test]
+fn stage_memory_and_net_alloc_b_separate_retained_stages_from_zero_net_churn() {
+    let base = rune::time::now();
+    // 1. Direct AttemptReducer exclusive per-stage accounting: Poll retains +64 KiB while Paint
+    //    allocates and drops 128 KiB (0 net); Redraw exclusive stays 0/0.
+    let mut reducer = crate::stages::AttemptReducer::default();
+    let mut direct_kept: Vec<Vec<u8>> = Vec::with_capacity(2);
+    reducer.on_stage_parts(t(base, 0), FrameStage::Redraw, StageBoundary::Begin, Some(1));
+    reducer.on_stage_parts(t(base, 100), FrameStage::Poll, StageBoundary::Begin, Some(1));
+    direct_kept.push(std::hint::black_box(Vec::with_capacity(64 * 1024)));
+    reducer.on_stage_parts(t(base, 400), FrameStage::Poll, StageBoundary::End, Some(1));
+    reducer.on_stage_parts(t(base, 500), FrameStage::Paint, StageBoundary::Begin, Some(1));
+    drop(std::hint::black_box(Vec::<u8>::with_capacity(128 * 1024)));
+    reducer.on_stage_parts(t(base, 900), FrameStage::Paint, StageBoundary::End, Some(1));
+    reducer.on_stage_parts(t(base, 1_000), FrameStage::Redraw, StageBoundary::End, Some(1));
+
+    let (_times, stage_alloc, ui_alloc) = reducer.take_for_encoded(1);
+    let sa = stage_alloc.expect("stage alloc recorded with Counting allocator");
+    let ua = ui_alloc.expect("ui alloc recorded with Counting allocator");
+    assert_eq!(sa.get(FrameStage::Poll), (64 * 1024, 64 * 1024));
+    assert_eq!(sa.get(FrameStage::Paint), (128 * 1024, 0));
+    assert_eq!(sa.get(FrameStage::Redraw), (0, 0));
+    assert_eq!(ua.alloc_bytes(), 192 * 1024);
+    assert_eq!(ua.dealloc_bytes, 128 * 1024);
+    assert_eq!(ua.net_bytes(), 64 * 1024);
+    drop(direct_kept);
+
+    // 2. Full WindowMonitor + ExportRing + rune.perf.v1 JSON export across drawn frames, an
+    //    omitted quiet Unchanged attempt, and ring wrap-around (export_capacity = 2):
+    //    Frame 10 (breach):  Poll retains +64 KiB, Paint churns 128 KiB (0 net).
+    //    Frame 11 (quiet):   Unchanged < quiet_attempt_threshold_us, omitted from frames.rows,
+    //                        Poll retains +16 KiB (still accumulated in cumulative stageMemory!).
+    //    Frame 12 (calm):    View drops the 64 KiB buffer (0 gross, -64 KiB net).
+    //    Frame 13 (calm):    Evicts Frame 10 from the 2-slot ring; stageMemory keeps Frame 10!
+    let mut mon = WindowMonitor::new(MonitorConfig {
+        work_budget: Duration::from_millis(5),
+        export_capacity: 2,
+        quiet_attempt_threshold_us: 1_000,
+        ..Default::default()
+    })
+    .unwrap();
+    mon.set_visible(true);
+    mon.set_export_recording(true);
+
+    let mut kept: Vec<Vec<u8>> = Vec::with_capacity(4);
+    mon.observe_stage_parts(t(base, 2_000), FrameStage::Redraw, StageBoundary::Begin, Some(10));
+    mon.observe_stage_parts(t(base, 2_100), FrameStage::Poll, StageBoundary::Begin, Some(10));
+    kept.push(std::hint::black_box(Vec::with_capacity(64 * 1024)));
+    mon.observe_stage_parts(t(base, 2_500), FrameStage::Poll, StageBoundary::End, Some(10));
+    mon.observe_stage_parts(t(base, 2_600), FrameStage::Paint, StageBoundary::Begin, Some(10));
+    drop(std::hint::black_box(Vec::<u8>::with_capacity(128 * 1024)));
+    mon.observe_stage_parts(t(base, 3_000), FrameStage::Paint, StageBoundary::End, Some(10));
+    mon.observe_stage_parts(t(base, 3_200), FrameStage::Redraw, StageBoundary::End, Some(10));
+    mon.observe_encoded_parts(
+        t(base, 3_200),
+        10,
+        FrameOutcome::Drawn,
+        Some(6.0),
+        Some(1.0),
+        None,
+        None,
+    );
+
+    // Quiet Unchanged attempt (100 us < 1,000 us threshold): omitted from frames.rows, counted in stageMemory.
+    mon.observe_stage_parts(t(base, 10_000), FrameStage::Redraw, StageBoundary::Begin, Some(11));
+    mon.observe_stage_parts(t(base, 10_010), FrameStage::Poll, StageBoundary::Begin, Some(11));
+    kept.push(std::hint::black_box(Vec::with_capacity(16 * 1024)));
+    mon.observe_stage_parts(t(base, 10_090), FrameStage::Poll, StageBoundary::End, Some(11));
+    mon.observe_stage_parts(t(base, 10_100), FrameStage::Redraw, StageBoundary::End, Some(11));
+    mon.observe_encoded_parts(t(base, 10_100), 11, FrameOutcome::Unchanged, None, None, None, None);
+
+    // Frame 12: View drops the 64 KiB buffer (kept[0]) -> 0 gross, -64 KiB net.
+    mon.observe_stage_parts(t(base, 20_000), FrameStage::Redraw, StageBoundary::Begin, Some(12));
+    mon.observe_stage_parts(t(base, 20_100), FrameStage::View, StageBoundary::Begin, Some(12));
+    drop(kept.remove(0));
+    mon.observe_stage_parts(t(base, 20_400), FrameStage::View, StageBoundary::End, Some(12));
+    mon.observe_stage_parts(t(base, 20_600), FrameStage::Redraw, StageBoundary::End, Some(12));
+    mon.observe_encoded_parts(
+        t(base, 20_600),
+        12,
+        FrameOutcome::Drawn,
+        Some(1.0),
+        Some(0.5),
+        None,
+        None,
+    );
+
+    // Pre-wrap check: frames.rows holds Frame 10 & Frame 12 with exact signed netAllocB.
+    let pre_raw = mon
+        .capture_export_at(t(base, 21_000), ExportMeta::default(), None, "active")
+        .to_json_string();
+    let pre = JsonParser::parse(&pre_raw).expect("valid pre-wrap RFC 8259 JSON");
+    let cols: Vec<&str> = pre
+        .get("frames")
+        .get("cols")
+        .as_arr()
+        .iter()
+        .map(Json::as_str)
+        .collect();
+    assert_eq!(cols.len(), 28);
+    assert_eq!(cols[8], "allocB");
+    assert_eq!(cols[26], "targetLagUs");
+    assert_eq!(cols[27], "netAllocB");
+    let pre_rows = pre.get("frames").get("rows").as_arr();
+    assert_eq!(pre_rows.len(), 2);
+    assert_eq!(pre_rows[0].as_arr()[8].as_f64(), (192 * 1024) as f64);
+    assert_eq!(pre_rows[0].as_arr()[27].as_f64(), (64 * 1024) as f64);
+    assert_eq!(pre_rows[1].as_arr()[8].as_f64(), 0.0);
+    assert_eq!(pre_rows[1].as_arr()[27].as_f64(), -(64.0 * 1024.0));
+
+    // Frame 13 wraps the 2-slot ExportRing, evicting Frame 10 from frames.rows.
+    mon.observe_stage_parts(t(base, 30_000), FrameStage::Redraw, StageBoundary::Begin, Some(13));
+    mon.observe_stage_parts(t(base, 30_200), FrameStage::Redraw, StageBoundary::End, Some(13));
+    mon.observe_encoded_parts(
+        t(base, 30_200),
+        13,
+        FrameOutcome::Drawn,
+        Some(0.5),
+        Some(0.2),
+        None,
+        None,
+    );
+
+    let raw = mon
+        .capture_export_at(t(base, 31_000), ExportMeta::default(), None, "active")
+        .to_json_string();
+    let parsed = JsonParser::parse(&raw).expect("valid post-wrap RFC 8259 JSON");
+
+    // Ring wrapped to [12, 13] and omitted quiet attempt 11, while spike 10 still keeps netAllocBytes.
+    assert_eq!(parsed.get("frames").get("seqBase").as_f64(), 12.0);
+    assert_eq!(parsed.get("frames").get("rows").as_arr().len(), 2);
+    assert_eq!(parsed.get("summary").get("ring").get("omittedQuietAttempts").as_f64(), 1.0);
+    let spikes = parsed.get("spikes").as_arr();
+    assert_eq!(spikes.len(), 1);
+    assert_eq!(spikes[0].get("allocBytes").as_f64(), (192 * 1024) as f64);
+    assert_eq!(spikes[0].get("netAllocBytes").as_f64(), (64 * 1024) as f64);
+
+    // summary.stageMemoryScope is explicitly "attempts": cumulative across wrapped Frame 10,
+    // omitted quiet Frame 11 (+16 KiB Poll), and retained Frames 12..13!
+    let summary = parsed.get("summary");
+    assert_eq!(summary.get("stageMemoryScope").as_str(), "attempts");
+    let sm = summary.get("stageMemory").as_arr();
+    assert_eq!(sm.len(), 3);
+    assert_eq!(sm[0].get("stage").as_str(), "poll");
+    assert_eq!(sm[0].get("grossBytes").as_f64(), (80 * 1024) as f64);
+    assert_eq!(sm[0].get("netBytes").as_f64(), (80 * 1024) as f64);
+    assert_eq!(sm[1].get("stage").as_str(), "paint");
+    assert_eq!(sm[1].get("grossBytes").as_f64(), (128 * 1024) as f64);
+    assert_eq!(sm[1].get("netBytes").as_f64(), 0.0);
+    assert_eq!(sm[2].get("stage").as_str(), "view");
+    assert_eq!(sm[2].get("grossBytes").as_f64(), 0.0);
+    assert_eq!(sm[2].get("netBytes").as_f64(), -(64.0 * 1024.0));
+    drop(kept);
+
+    // Control::Clear resets stageMemory so empty captures omit stageMemory & stageMemoryScope.
+    mon.control(crate::Control::Clear, t(base, 32_000));
+    let cleared = JsonParser::parse(
+        &mon.capture_export_at(t(base, 32_100), ExportMeta::default(), None, "idle")
+            .to_json_string(),
+    )
+    .expect("valid cleared JSON");
+    assert!(
+        !cleared.get("summary").as_obj().contains_key("stageMemory"),
+        "empty stageMemory must be omitted after Clear"
+    );
+    assert!(
+        !cleared.get("summary").as_obj().contains_key("stageMemoryScope"),
+        "stageMemoryScope must be omitted when stageMemory is empty"
+    );
 }

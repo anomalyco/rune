@@ -1,6 +1,7 @@
 //! Retained node tree, id/key lookup tables, and per-commit node capability flags.
 
 mod gauges;
+pub(in crate::runtime) use gauges::sync_tracked_slab_gauge;
 
 use super::*;
 

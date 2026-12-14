@@ -33,6 +33,7 @@ mod os_version;
 mod usage;
 mod watcher;
 
+pub use gauge::GAUGES;
 pub use gauge::Gauge;
 pub use gauge::GaugeKind;
 pub use gauge::Lease;

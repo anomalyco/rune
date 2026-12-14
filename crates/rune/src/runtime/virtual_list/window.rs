@@ -229,14 +229,21 @@ impl RuntimeCore {
 
     /// Queues scroll reveals for virtual lists whose `reveal_selected` row changed on a commit.
     pub(in crate::runtime) fn queue_reveal_selected(&mut self, tx: &mut Tx, pointer_hover: bool) {
+        let mut took_reveal = false;
         for (path, v) in &mut self.commit.virtuals {
-            if let Some(key) = v.reveal_selected.take() && !pointer_hover {
-                // Use the keyed ancestor path so identical row keys in other lists do not
-                // intercept the reveal, including when this row is still virtual.
-                let scope = element_path::keyed_scope(path);
-                let key = if scope.is_empty() { key } else { format!("{scope}/{key}") };
-                tx.cold_mut().scroll_to.push(ScrollReveal::into_view(None, key));
+            if let Some(key) = v.reveal_selected.take() {
+                took_reveal = true;
+                if !pointer_hover {
+                    // Use the keyed ancestor path so identical row keys in other lists do not
+                    // intercept the reveal, including when this row is still virtual.
+                    let scope = element_path::keyed_scope(path);
+                    let key = if scope.is_empty() { key } else { format!("{scope}/{key}") };
+                    tx.cold_mut().scroll_to.push(ScrollReveal::into_view(None, key));
+                }
             }
+        }
+        if took_reveal {
+            self.commit.sync_virtuals_gauge();
         }
     }
 

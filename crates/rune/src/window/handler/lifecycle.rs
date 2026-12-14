@@ -162,12 +162,19 @@ impl Windows {
             if wayland && !event_loop.exiting() {
                 wayland_wake::dispatch_pending_queues(&mut this.hosts);
             }
-            // A window or overlay that closed, or an overlay queued via `AppHandle::overlay`,
+            // A window or overlay that closed, or a window/overlay queued this turn,
             // is reconciled before the loop sleeps.
-            if this.hosts.iter().flatten().any(|host| host.finished() || host.has_pending_overlays() || host.has_pending_focus_window())
-                || crate::quit::cleanup::has_pending_quit()
-                || this.needs_wayland_flash_cleanup()
-            {
+            if needs_turn_cleanup(
+                this.hosts.iter().flatten().map(|host| TurnCleanupHostFlags {
+                    finished: host.finished(),
+                    pending_overlays: host.has_pending_overlays(),
+                    pending_shared_windows: host.has_pending_shared_windows(),
+                    pending_focus_window: host.has_pending_focus_window(),
+                }),
+                crate::windows::has_opened(),
+                crate::quit::cleanup::has_pending_quit(),
+                this.needs_wayland_flash_cleanup(),
+            ) {
                 this.cleanup(event_loop);
             }
             this.poll_quit_cleanup(event_loop);
@@ -402,6 +409,31 @@ impl Windows {
             },
         );
     }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct TurnCleanupHostFlags {
+    pub(super) finished: bool,
+    pub(super) pending_overlays: bool,
+    pub(super) pending_shared_windows: bool,
+    pub(super) pending_focus_window: bool,
+}
+
+/// Whether `Windows::finish_event_loop_turn` must run `Windows::cleanup` before sleeping so
+/// closed hosts, pending overlays, dynamically opened windows or shared windows, focus requests,
+/// pending quit cleanup, or Wayland flash-close waits are reconciled immediately.
+pub(super) fn needs_turn_cleanup(
+    hosts: impl IntoIterator<Item = TurnCleanupHostFlags>,
+    has_opened: bool,
+    has_pending_quit: bool,
+    needs_wayland_flash_cleanup: bool,
+) -> bool {
+    has_opened
+        || has_pending_quit
+        || needs_wayland_flash_cleanup
+        || hosts.into_iter().any(|h| {
+            h.finished || h.pending_overlays || h.pending_shared_windows || h.pending_focus_window
+        })
 }
 
 fn reconcile_file_dialog_suspension(

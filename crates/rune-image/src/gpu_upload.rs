@@ -700,4 +700,40 @@ impl GpuResidentSlot {
         drop(dropped);
         drop(dead_tails);
     }
+
+    /// Atomically evicts stale GPU **head** handles on `device_key` only when
+    /// `(device_key, generation)` is neither live-resident nor currently in flight, preventing a
+    /// concurrent enqueue from losing its in-flight marker between check and eviction.
+    pub(crate) fn evict_device_if_idle(&self, device_key: u64, generation: u64) {
+        let mut dropped = Vec::new();
+        let mut dead_tails = Vec::new();
+        {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            dropped.extend(Self::prune_dead(&mut inner, &self.has_resident));
+            let busy = inner
+                .entries
+                .iter()
+                .any(|e| e.device_key == device_key && e.generation == generation)
+                || inner
+                    .in_flight
+                    .iter()
+                    .any(|&(k, g)| k == device_key && g == generation);
+            if !busy {
+                inner.in_flight.retain(|&(k, _)| k != device_key);
+                let mut i = 0;
+                while i < inner.entries.len() {
+                    if inner.entries[i].device_key == device_key {
+                        dropped.push(inner.entries.swap_remove(i).handle);
+                    } else {
+                        i += 1;
+                    }
+                }
+                self.has_resident
+                    .store(!inner.entries.is_empty(), Ordering::Release);
+            }
+            dead_tails.extend(Self::prune_dead_tails(&mut inner, &self.has_tail));
+        }
+        drop(dropped);
+        drop(dead_tails);
+    }
 }

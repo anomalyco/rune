@@ -94,6 +94,13 @@ impl X11AppMenuState {
             delete(self.window_id);
         }
     }
+
+    /// Drops local announcement tracking without issuing X11 `DeleteProperty` calls (used when
+    /// the X11 window has already been destroyed externally).
+    #[cfg(x11)]
+    pub(crate) fn discard_announced(&mut self) {
+        self.announced = None;
+    }
 }
 
 #[cfg(x11)]
@@ -208,6 +215,11 @@ mod native {
         /// Deletes `_KDE_NET_WM_APPMENU_*` properties from the X11 window if previously written.
         pub(crate) fn clear_address(&mut self) {
             self.state.clear_with(delete_properties);
+        }
+
+        /// Marks the X11 window already destroyed so `clear_address` / `Drop` skip `DeleteProperty`.
+        pub(crate) fn mark_window_destroyed(&mut self) {
+            self.state.discard_announced();
         }
     }
 

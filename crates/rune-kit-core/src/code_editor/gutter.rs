@@ -131,7 +131,11 @@ pub(crate) struct GutterCaches {
 
 impl GutterCaches {
     fn new() -> Self {
-        Self { wrap_widths: HashMap::default(), wrap_rows: Budget::per_runtime(WRAP_ROWS_BUDGET), active_drag: None }
+        Self {
+            wrap_widths: HashMap::default(),
+            wrap_rows: Budget::per_runtime_with_gauge(WRAP_ROWS_BUDGET, &crate::syntax::SYNTAX_GAUGE),
+            active_drag: None,
+        }
     }
 
     fn rest(&mut self, commit_gen: u64) {

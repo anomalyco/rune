@@ -452,6 +452,12 @@ impl Renderer {
         self.forget_compact_glyphs();
     }
 
+    pub(crate) fn rotate_compact_glyphs(&mut self) {
+        if let Some(cg) = self.compact_glyphs.active_mut() {
+            cg.mark_force_recreate();
+        }
+    }
+
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn set_hoist_disjoint_runs(&mut self, enabled: bool) {
         self.uploads.hoist_disjoint_runs = enabled;

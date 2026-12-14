@@ -20,7 +20,13 @@ use crate::types::HitRegion;
 /// Maximum number of recycled buffers retained per pool on one window's [`PresentBridge`].
 const MAX_POOLED_BUFFERS: usize = 2;
 /// Maximum total Rust heap bytes retained across all recycle pools on one [`PresentBridge`].
-const MAX_POOL_BYTES: usize = 512 << 10;
+/// Native desktop budgets `4 MiB` so timeline captures above `4,096` instances (`512 KiB`) recycle
+/// across scroll frames instead of reallocating every frame; `wasm32`, `ios`, and `android` keep
+/// `512 KiB`. All pooled buffers still release to `0 B` on [`PresentBridge::rest`] and `clear()`.
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+pub(super) const MAX_POOL_BYTES: usize = 4 << 20;
+#[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
+pub(super) const MAX_POOL_BYTES: usize = 512 << 10;
 /// Floor below which over-capacity reuse is permitted without allocating a smaller buffer.
 const MAX_OVERCAP_FLOOR: usize = 64;
 

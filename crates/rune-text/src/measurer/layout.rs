@@ -12,16 +12,50 @@ use crate::{BlockLine, Hit, LineHeightMode};
 
 use super::{CaretSide, LineEnd, MeasuredLine, MeasuredText, finite_or_zero, non_neg_finite, sanitize_scale};
 
-/// Internal wrapper storing a provider-produced [`MeasuredText`] alongside its display `scale` and
-/// cached device-pixel bounds so [`crate::TextFlow::Custom`] matches Parley's device-pixel units.
+/// Internal wrapper storing a provider-produced [`MeasuredText`] alongside its display `scale`,
+/// cached device-pixel bounds, and a `LAYOUTS_GAUGE` heap lease so [`crate::TextFlow::Custom`]
+/// matches Parley's device-pixel units and Rust-heap telemetry.
 #[doc(hidden)]
-#[derive(Clone, Debug)]
 pub struct CustomTextLayout {
     pub measured: MeasuredText,
     pub scale: f32,
     pub width: f32,
     pub full_width: f32,
     pub height: f32,
+    lease: procwatch::Lease,
+}
+
+impl Clone for CustomTextLayout {
+    fn clone(&self) -> Self {
+        let measured = self.measured.clone();
+        let lease = crate::layout::cache::LAYOUTS_GAUGE.track(measured_heap_bytes(&measured));
+        Self { measured, scale: self.scale, width: self.width, full_width: self.full_width, height: self.height, lease }
+    }
+}
+
+impl std::fmt::Debug for CustomTextLayout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CustomTextLayout")
+            .field("measured", &self.measured)
+            .field("scale", &self.scale)
+            .field("width", &self.width)
+            .field("full_width", &self.full_width)
+            .field("height", &self.height)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Real Rust-heap bytes held by `measured`'s backing `lines`, `clusters`, and `carets` vectors
+/// plus `size_of::<CustomTextLayout>()`.
+pub(crate) fn measured_heap_bytes(measured: &MeasuredText) -> usize {
+    let mut bytes = std::mem::size_of::<CustomTextLayout>()
+        .saturating_add(measured.lines.capacity().saturating_mul(std::mem::size_of::<MeasuredLine>()));
+    for line in &measured.lines {
+        bytes = bytes
+            .saturating_add(line.clusters.capacity().saturating_mul(std::mem::size_of::<super::VisualCluster>()))
+            .saturating_add(line.carets.capacity().saturating_mul(std::mem::size_of::<super::CaretStop>()));
+    }
+    bytes
 }
 
 impl CustomTextLayout {
@@ -31,7 +65,28 @@ impl CustomTextLayout {
         let width = measured.width() * s;
         let full_width = measured.full_width() * s;
         let height = measured.height() * s;
-        Self { measured, scale: s, width, full_width, height }
+        let lease = crate::layout::cache::LAYOUTS_GAUGE.track(measured_heap_bytes(&measured));
+        Self { measured, scale: s, width, full_width, height, lease }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_with_gauge(
+        measured: MeasuredText,
+        scale: f32,
+        gauge: &'static procwatch::Gauge,
+    ) -> Self {
+        let s = sanitize_scale(scale);
+        let width = measured.width() * s;
+        let full_width = measured.full_width() * s;
+        let height = measured.height() * s;
+        let lease = gauge.track(measured_heap_bytes(&measured));
+        Self { measured, scale: s, width, full_width, height, lease }
+    }
+
+    /// Real Rust-heap bytes accounted to `rune.text.layouts` for this custom layout.
+    #[inline]
+    pub fn heap_bytes(&self) -> usize {
+        self.lease.bytes()
     }
 
     #[inline]

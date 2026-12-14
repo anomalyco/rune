@@ -697,7 +697,7 @@ fn export_residency_stays_separate_from_heap_breakdown_and_os_rows() {
 fn export_frame_packing_geometric_ring_growth_hidden_release_and_monitor_gauge_drop() {
     use crate::export_ring::ExportFrameParts;
 
-    assert!(std::mem::size_of::<ExportFrame>() <= 176);
+    assert!(std::mem::size_of::<ExportFrame>() <= 184);
 
     // 1. Packed ExportFrame round-trips all 21 24-bit stages (including 2s and max 16.78s),
     //    8 packed host spans, top_system index, and scalars without setting SATURATED.
@@ -731,6 +731,7 @@ fn export_frame_packing_geometric_ring_growth_hidden_release_and_monitor_gauge_d
         flags: EXPORT_FLAG_STAGE_VALID | EXPORT_FLAG_HOST_VALID | EXPORT_FLAG_HAS_ALLOC,
         ui_alloc_bytes: 262_144,
         ui_alloc_count: 17,
+        ui_net_alloc_bytes: 65_536,
         stages_us: stages,
         host_spans: spans,
         host_span_len: EXPORT_TOP_SPANS as u8,
@@ -761,6 +762,7 @@ fn export_frame_packing_geometric_ring_growth_hidden_release_and_monitor_gauge_d
     assert_eq!(frame.input_to_frame_us(), Some(9_876));
     assert_eq!(frame.ui_alloc_bytes(), 262_144);
     assert_eq!(frame.ui_alloc_count, 17);
+    assert_eq!(frame.ui_net_alloc_bytes(), 65_536);
     assert_eq!(frame.omitted_host_us(), 555);
     assert_eq!(frame.runtime_uninstrumented_us(), 777);
     assert_eq!(frame.top_system_from(&["sys.render"]), Some("sys.render"));
@@ -782,6 +784,7 @@ fn export_frame_packing_geometric_ring_growth_hidden_release_and_monitor_gauge_d
         flags: EXPORT_FLAG_STAGE_VALID | EXPORT_FLAG_HOST_VALID | EXPORT_FLAG_HAS_ALLOC,
         ui_alloc_bytes: u64::from(u32::MAX) + 1,
         ui_alloc_count: 1,
+        ui_net_alloc_bytes: -12_345,
         stages_us: over_stages,
         host_spans: over_spans,
         host_span_len: 1,

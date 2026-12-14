@@ -245,7 +245,6 @@ impl Measurement<'_> {
         }
         let orig_root_style = self.content_sizing.fits_width().then(|| taffy.style(root_id).clone());
         let mut above_fit_styles = Vec::new();
-        let mut any_kept = false;
         for attempt in 0..2 {
             let mut trailing_sizes = inline::measure_trailing_children_mut(&mut taffy, &mut nodes, self.tables, text, scale);
             {
@@ -344,7 +343,6 @@ impl Measurement<'_> {
                     text_layout::can_keep_reused_text_layout(&nodes[i], spec, old, self.tables, w, scale, epoch_stale, reflow)
                 });
                 if kept_valid {
-                    any_kept = true;
                     if has_inline { inline::place_inline_children(&mut taffy, text, &mut nodes, self.tables, i, scale); }
                     continue;
                 }
@@ -381,9 +379,6 @@ impl Measurement<'_> {
             dirty_text_nodes(&mut taffy, &nodes, |n| n.text().is_some());
         }
 
-        if any_kept && self.committing {
-            text.touch_kept_layouts();
-        }
         if self.committing {
             self.stats.layout_total_nodes = nodes.len();
             self.stats.layout_solver_visits = self.stats.layout_solver_visits.saturating_add(taffy_visits(&taffy));

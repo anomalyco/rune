@@ -179,6 +179,7 @@ impl Renderer {
         if let Some(s) = &self.uploads.staging {
             s.flush(encoder);
         }
+        self.layers.descriptor_commit.track_outstanding_encoder(encoder, &self.uploads.outstanding_encoders);
         self.layers.descriptor_commit.attach_to_encoder(encoder);
         self.encode_fills(encoder);
         #[cfg(feature = "media")]
@@ -456,7 +457,8 @@ impl Renderer {
         self.maybe_drop_startup_shader_modules(device);
         #[cfg(feature = "frame-profile")]
         super::report_pinned();
-        let unsubmitted_flush = self.uploads.unsubmitted_flush.swap(false, Ordering::AcqRel);
+        let unsubmitted_flush = self.uploads.unsubmitted_flush.swap(false, Ordering::AcqRel)
+            || self.uploads.outstanding_encoders.load(Ordering::Acquire) > 0;
         #[cfg(not(target_arch = "wasm32"))]
         let host_lost = self.is_host_lost_or_terminal_failed();
         #[cfg(target_arch = "wasm32")]
@@ -551,8 +553,9 @@ impl Renderer {
         }
         Self::release_cpu_outlines(atlas, retain_cpu || self.is_software_adapter);
         glyph_atlas_stage.end();
-        let buffer_reallocated = self.instances.ensure(device, instances.len());
+        let buffer_reallocated = self.instances.ensure_or_recreate(device, instances.len(), unsubmitted_flush);
         if buffer_reallocated {
+            if unsubmitted_flush { self.rotate_compact_glyphs(); }
             self.forget_instances();
             crate::damaged::lock(&self.damage)
                 .scratch

@@ -413,6 +413,16 @@ pub fn key_version(version: u64) -> u64 {
     version & !DEAD
 }
 
+/// Approximate retained heap bytes of the global [`Tracked`] slot table and free-slot pool.
+pub fn tracked_slab_bytes() -> usize {
+    slab::tracked_slab_bytes()
+}
+
+/// Shrinks the global [`Tracked`] free-slot pool with 4×/2× hysteresis when oversized.
+pub fn shrink_tracked_slab() {
+    slab::shrink_tracked_slab();
+}
+
 /// Whether raw tracked reads currently contribute to a recording scope.
 #[doc(hidden)]
 pub fn is_recording() -> bool { RECORDING.get() > 0 }

@@ -141,6 +141,15 @@ fn nowrap_by_line_end_aligned_gutter_uses_paragraph_layout_and_reuses_prefix() {
     let h0 = TextFlow::Paragraphs(pl0).height();
     assert!((h0 - 400.0 * 20.0 * 2.0).abs() <= 1.0, "400-line gutter height: {h0}");
 
+    // Finish background lazy paragraph fill before measuring the incremental 1-line append.
+    for step in 1..1000 {
+        rt.frame(step as f64 / 60.0);
+        let n = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("nums")).unwrap();
+        if matches!(n.text_layout(), Some(TextLayout::Paragraphs(p)) if !p.waiting()) {
+            break;
+        }
+    }
+
     // Appending one line (400 -> 401) reuses prefix paragraphs instead of reshaping all 401.
     let shaped_before = rt.text.shaped;
     rt.update(|s, _| s.lines = 401);
