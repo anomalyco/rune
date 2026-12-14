@@ -479,6 +479,31 @@ impl Turn {
         perspective_bounds(r, self.hom)
     }
 
+    /// Swept local bounding box and `(pivot, radius)` for an element rotating a full turn about
+    /// its normalized `origin` (defaulting to centre `[0.5, 0.5]`) inside `r`.
+    #[inline]
+    pub(super) fn swept_rotation(r: [f32; 4], origin: Option<[f32; 2]>) -> ([f32; 4], ([f32; 2], f32)) {
+        let [ox, oy] = origin.unwrap_or([0.5, 0.5]);
+        let (px, py) = (r[0] + (r[2] - r[0]) * ox, r[1] + (r[3] - r[1]) * oy);
+        let rad = (px - r[0]).abs().max((r[2] - px).abs()).hypot((py - r[1]).abs().max((r[3] - py).abs()));
+        ([px - rad, py - rad, px + rad, py + rad], ([px, py], rad))
+    }
+
+    /// The upright bounding box of a disk centred at `c` with radius `rad` once transformed.
+    /// Exact for affine transforms (rotation-invariant, avoiding corner-box `sqrt(2)` bloat);
+    /// falls back to [`Self::bbox`] of the circumscribed square under perspective.
+    pub(super) fn disk_bbox(self, c: [f32; 2], rad: f32) -> [f32; 4] {
+        if let Some([a, b, c0, d, tx, ty]) = self.as_affine() {
+            let (qx, qy) = (a * c[0] + b * c[1] + tx, c0 * c[0] + d * c[1] + ty);
+            let (rx, ry) = (rad * a.hypot(b), rad * c0.hypot(d));
+            if qx.is_finite() && qy.is_finite() && rx.is_finite() && ry.is_finite() {
+                return [qx - rx, qy - ry, qx + rx, qy + ry];
+            }
+            return [0.0; 4];
+        }
+        self.bbox([c[0] - rad, c[1] - rad, c[0] + rad, c[1] + rad])
+    }
+
     /// Maps screen-space edges `r` back into this layer's upright device-pixel bounds.
     pub(super) fn inverse_bounds(self, r: [f32; 4]) -> Option<[f32; 4]> {
         if let Some(m) = self.as_affine() {

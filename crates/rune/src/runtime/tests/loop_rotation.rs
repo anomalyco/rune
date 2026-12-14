@@ -321,3 +321,37 @@ fn reduced_motion_essential_fps_pacing_offscreen_sleep_and_icon_fast_path() {
         "icon rotation must not write prop::ROTATION"
     );
 }
+
+#[test]
+fn partially_visible_rotating_bar_spins_past_ninety_degrees_while_swept_offscreen_sleeps() {
+    use std::f32::consts::FRAC_PI_4;
+
+    fn bar_view((x, base): &(f32, f32), _: &mut Cx<(f32, f32)>) -> El {
+        el().size(100.0, 100.0).child(
+            el().key("bar")
+                .absolute(*x, 40.0)
+                .size(100.0, 20.0)
+                .fill(Color::WHITE)
+                .rotate(*base)
+                .looping(LoopSpec::rotation(1.0)),
+        )
+    }
+
+    // 100x20 bar at x=75 in a 100-wide viewport: center is (125, 50), swept radius ~50.99
+    // (swept x in [74.01, 175.99]), so at 90 deg its instantaneous box [115, 135] is outside
+    // the viewport yet it must keep scheduling frames and swing back into view at 180 deg.
+    let mut partial = Runtime::new((75.0, 0.0), bar_view, (100.0, 100.0), Env::new(true, 1.0));
+    assert!(partial.frame(0.0), "partially visible bar starts animating");
+    assert!(partial.frame(0.25), "bar at 90 deg must not freeze when swept circle intersects viewport");
+    assert!(approx(partial.presented_pose("bar").unwrap().rotation(), FRAC_PI_2, 1e-4));
+    assert!(partial.frame(0.25), "bar continues past 90 deg back into view at 180 deg");
+    assert!(approx(partial.presented_pose("bar").unwrap().rotation(), PI, 1e-4));
+    assert!(partial.frame(0.25), "bar continues through 270 deg");
+    assert!(approx(partial.presented_pose("bar").unwrap().rotation(), 3.0 * FRAC_PI_2, 1e-4));
+
+    // 100x20 bar at x=110 (center 160, swept x in [109.01, 210.99]) never enters [0, 100],
+    // even at 45 deg, so it sleeps with zero wakes.
+    let mut offscreen = Runtime::new((110.0, FRAC_PI_4), bar_view, (100.0, 100.0), Env::new(true, 1.0));
+    assert!(!offscreen.frame(0.0), "genuinely offscreen swept circle must not animate");
+    assert_eq!(offscreen.wake_deadline(), None, "genuinely offscreen swept circle must arm zero wakes");
+}
