@@ -158,9 +158,6 @@ mod imp {
     thread_local! {
         /// Cached `(low, high)` bounds of the currently executing thread or fiber stack.
         static STACK_BOUNDS: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
-        /// Active Win32 fiber pointer while executing inside `grow`, avoiding a TEB read on
-        /// nested segment continuations.
-        static CURRENT_FIBER: Cell<*mut c_void> = const { Cell::new(ptr::null_mut()) };
     }
 
     #[inline(always)]
@@ -212,8 +209,9 @@ mod imp {
     }
 
     /// Reads `NtCurrentTeb()->NtTib.FiberData`, matching the Windows SDK `GetCurrentFiber()`
-    /// inline helper (which is not exported as a symbol from `kernel32.dll`). Used only when
-    /// external host code already converted the thread to a fiber before calling `maybe_grow`.
+    /// inline helper (which is not exported as a symbol from `kernel32.dll`). Always queried
+    /// live when `IsThreadAFiber() != 0` so nested continuations resume the exact running fiber
+    /// even if host code switches fibers mid-call.
     #[cfg(target_arch = "x86_64")]
     unsafe fn current_fiber_from_teb() -> *mut c_void {
         let fiber: *mut c_void;
@@ -298,7 +296,6 @@ mod imp {
 
     struct FiberGuard {
         prev_bounds: (usize, usize),
-        prev_fiber: *mut c_void,
         child_fiber: *mut c_void,
         converted_thread: bool,
     }
@@ -307,9 +304,6 @@ mod imp {
         fn drop(&mut self) {
             STACK_BOUNDS
                 .try_with(|cell| cell.set(self.prev_bounds))
-                .ok();
-            CURRENT_FIBER
-                .try_with(|cell| cell.set(self.prev_fiber))
                 .ok();
             if !self.child_fiber.is_null() {
                 // SAFETY: `self.child_fiber` was created by `CreateFiberEx` and has already
@@ -332,27 +326,25 @@ mod imp {
         // SAFETY: `IsThreadAFiber` is a side-effect-free query on the current thread.
         let already_fiber = unsafe { IsThreadAFiber() != 0 };
         let (caller_fiber, converted_thread) = if already_fiber {
-            let tracked = CURRENT_FIBER.try_with(Cell::get).unwrap_or(ptr::null_mut());
-            let fiber = if !tracked.is_null() {
-                tracked
-            } else {
-                // SAFETY: `already_fiber` is true, so `NT_TIB.FiberData` holds the active fiber.
-                unsafe { current_fiber_from_teb() }
-            };
+            // SAFETY: `already_fiber` is true, so `NT_TIB.FiberData` holds the live active fiber.
+            let fiber = unsafe { current_fiber_from_teb() };
+            assert!(
+                !fiber.is_null(),
+                "rune-taffy: failed to read active Win32 fiber from TEB while growing stack segment"
+            );
             (fiber, false)
         } else {
             // SAFETY: The current thread is not yet a fiber; `FIBER_FLAG_FLOAT_SWITCH` preserves
             // floating-point and SIMD registers across fiber switches.
             let fiber = unsafe { ConvertThreadToFiberEx(ptr::null_mut(), FIBER_FLAG_FLOAT_SWITCH) };
-            (fiber, !fiber.is_null())
+            assert!(
+                !fiber.is_null(),
+                "rune-taffy: ConvertThreadToFiberEx failed while growing stack segment"
+            );
+            (fiber, true)
         };
 
-        if caller_fiber.is_null() {
-            return f();
-        }
-
         let prev_bounds = STACK_BOUNDS.try_with(Cell::get).unwrap_or((0, 0));
-        let prev_fiber = CURRENT_FIBER.try_with(Cell::get).unwrap_or(ptr::null_mut());
         let mut ctx = FiberContext {
             caller_fiber,
             func: Some(f),
@@ -360,7 +352,6 @@ mod imp {
         };
         let mut guard = FiberGuard {
             prev_bounds,
-            prev_fiber,
             child_fiber: ptr::null_mut(),
             converted_thread,
         };
@@ -378,16 +369,16 @@ mod imp {
             )
         };
         if child_fiber.is_null() {
-            let fallback = ctx.func.take();
             drop(guard);
-            return fallback.expect("fallback closure missing before fiber switch")();
+            panic!(
+                "rune-taffy: CreateFiberEx failed to allocate {STACK_SEGMENT_SIZE}-byte stack segment"
+            );
         }
         guard.child_fiber = child_fiber;
 
         // Clear cached bounds so the child fiber queries its own `GetCurrentThreadStackLimits`
-        // lazily on its first `remaining_stack()` check, and record `child_fiber` for nesting.
+        // lazily on its first `remaining_stack()` check.
         STACK_BOUNDS.try_with(|cell| cell.set((0, 0))).ok();
-        CURRENT_FIBER.try_with(|cell| cell.set(child_fiber)).ok();
         STACK_GROW_COUNT.fetch_add(1, Ordering::Relaxed);
 
         // SAFETY: `child_fiber` is a valid, freshly created fiber whose trampoline catches all
@@ -716,9 +707,11 @@ mod imp {
     }
 
     pub(super) fn grow<F: FnOnce() -> R, R>(f: F) -> R {
-        let Some(segment) = take_segment() else {
-            return f();
-        };
+        let segment = take_segment().unwrap_or_else(|| {
+            panic!(
+                "rune-taffy: failed to map {STACK_SEGMENT_SIZE}-byte stack segment via mmap/mprotect"
+            )
+        });
         let new_sp = segment.seg_high & !15usize;
         let seg_bounds = (segment.seg_low, segment.seg_high);
         let prev_bounds = ACTIVE_BOUNDS.try_with(Cell::get).unwrap_or((0, 0));
