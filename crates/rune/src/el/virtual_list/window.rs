@@ -89,7 +89,7 @@ impl VirtualList {
     /// keys shown last commit), unpinned lists mount at most [`INDEXED_BUDGET`] of new rows per
     /// side beyond the viewport while pinned lists mount their full end window; see
     /// [`Self::select_with`] for freshly mounted/restored pinned overscan deferral.
-    #[cfg(test)] pub fn select(&mut self, offset: f64, pinned: bool, budget: Option<&HashSet<String>>) {
+    #[cfg(test)] pub fn select(&mut self, offset: f64, pinned: bool, budget: Option<&HashSet<RowKey>>) {
         self.select_with(offset, pinned, budget.map_or(SelectBudget::None, SelectBudget::Scroll), true);
     }
 

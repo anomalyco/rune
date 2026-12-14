@@ -18,13 +18,26 @@ impl VirtualList {
     /// Replaces the rows while deduplicating repeated keys in place (`key#dup1`, `key#dup2`, ...)
     /// and building `Places` in a single pass. Skips empty-list probes on initial load, tracks
     /// order equality and reorder membership inline, and bounds anchor lookup to the viewport.
+    #[cfg(test)]
     #[allow(clippy::type_complexity)]
     pub(crate) fn set_keys_deduping(
+        &mut self,
+        keys: Vec<RowKey>,
+        commit: u64,
+        offset: Option<f64>,
+        skip_anchor_on_reorder: bool,
+    ) -> (Option<(String, f64)>, Vec<(usize, String)>) {
+        self.set_keys_deduping_notifying(keys, commit, offset, skip_anchor_on_reorder, |_| {})
+    }
+
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn set_keys_deduping_notifying(
         &mut self,
         mut keys: Vec<RowKey>,
         commit: u64,
         offset: Option<f64>,
         skip_anchor_on_reorder: bool,
+        mut on_dropped: impl FnMut(&str),
     ) -> (Option<(String, f64)>, Vec<(usize, String)>) {
         let n = keys.len();
         let grid_cols = self.grid_cols;
@@ -94,6 +107,18 @@ impl VirtualList {
         } else {
             extents_builder.finish(f64::from(self.estimate), f64::from(self.gap))
         };
+        if !(all_existed && renamed.is_empty() && n == self.keys.len()) {
+            let mut dropped = 0usize;
+            for old_key in &self.keys {
+                if places.get(&keys, old_key.as_str()).is_none() {
+                    on_dropped(old_key.as_str());
+                    dropped += 1;
+                    if dropped >= 1024 {
+                        break;
+                    }
+                }
+            }
+        }
         self.finish_rekey(keys, places, measured, known, estimates, row_no_anchor, born, extents, new_row_map);
         (anchor, renamed)
     }

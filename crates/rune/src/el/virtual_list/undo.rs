@@ -11,7 +11,7 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use super::heights::HeightsCache;
-use super::{GridFullRow, KnownHeightsKey, Mounted, OptExtent, OverscanFill, VirtualFill, VirtualList};
+use super::{GridFullRow, KnownHeightsKey, Mounted, OptExtent, OverscanFill, RowKey, RowKeySet, VirtualFill, VirtualList};
 use crate::el::virtual_rows::{EagerSetItems, RowHeights, RowLabels, RowSetPos};
 use crate::runtime::HashSet;
 use crate::runtime::selectable::virtual_selection::PinnedSelection;
@@ -91,7 +91,7 @@ pub(crate) struct VirtualListDelta {
     heights_cache: HeightsCache,
     keys_fresh: bool,
     held: bool,
-    entering: HashSet<String>,
+    entering: RowKeySet,
     range: Range<usize>,
     before: f32,
     after: f32,
@@ -115,7 +115,7 @@ pub(crate) struct VirtualListDelta {
     set_pos: Option<RowSetPos>,
     row_labels: Option<RowLabels>,
     eager_set_items: Option<EagerSetItems>,
-    shown: HashSet<String>,
+    shown: HashSet<RowKey>,
     focused_row: Option<String>,
     selection: PinnedSelection,
     selected_row: Option<String>,

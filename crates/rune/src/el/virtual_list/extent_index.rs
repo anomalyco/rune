@@ -433,7 +433,6 @@ impl RowExtentIndex {
     }
 
     /// Replaces `range` with `insert_count` default-height rows as a single compressed run in `O(log N)`.
-    #[cfg(test)]
     pub(crate) fn splice_default(&mut self, range: Range<usize>, insert_count: usize) {
         let runs = if insert_count == 0 { Vec::new() } else { vec![Run::default_run(insert_count)] };
         self.splice_coalesced_with_gen(range, runs, self.generation);

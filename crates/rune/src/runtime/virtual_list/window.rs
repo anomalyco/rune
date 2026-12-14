@@ -30,7 +30,7 @@ impl types::TreeState {
                 let (pos, ext) = if v.horizontal { (drawn[j][0], drawn[j][2]) } else { (drawn[j][1], drawn[j][3]) };
                 ext > 0.0 && pos < end && pos + ext > start
             }) {
-                v.drawn.extend(nodes[j].key.as_deref().map(str::to_owned));
+                v.drawn.extend(nodes[j].key.as_deref().map(crate::el::virtual_list::RowKey::new));
             }
         }
     }

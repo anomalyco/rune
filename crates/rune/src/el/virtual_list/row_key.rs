@@ -6,7 +6,9 @@ use std::borrow::{Borrow, Cow};
 use std::cmp::Ordering;
 use std::fmt;
 use std::hash::{Hash, Hasher};
-use std::ops::Deref;
+use std::ops::{Deref, DerefMut};
+
+use crate::runtime::HashSet;
 
 /// Maximum UTF-8 byte length stored inline inside [`RowKey`] without heap allocation.
 pub(crate) const INLINE_CAP: usize = 22;
@@ -58,6 +60,15 @@ impl RowKey {
         match s {
             Cow::Borrowed(b) => Self::new(b),
             Cow::Owned(o) => Self::from_string(o),
+        }
+    }
+
+    /// Borrows this key's UTF-8 bytes directly without re-running UTF-8 validation.
+    #[inline]
+    pub(crate) fn as_bytes(&self) -> &[u8] {
+        match &self.0 {
+            RowKeyRepr::Inline { len, bytes } => &bytes[..usize::from(*len).min(INLINE_CAP)],
+            RowKeyRepr::Spilled(s) => s.as_bytes(),
         }
     }
 
@@ -139,7 +150,7 @@ impl Borrow<str> for RowKey {
 impl PartialEq for RowKey {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
-        self.as_str() == other.as_str()
+        self.as_bytes() == other.as_bytes()
     }
 }
 
@@ -155,7 +166,7 @@ impl PartialOrd for RowKey {
 impl Ord for RowKey {
     #[inline]
     fn cmp(&self, other: &Self) -> Ordering {
-        self.as_str().cmp(other.as_str())
+        self.as_bytes().cmp(other.as_bytes())
     }
 }
 
@@ -169,56 +180,56 @@ impl Hash for RowKey {
 impl PartialEq<str> for RowKey {
     #[inline]
     fn eq(&self, other: &str) -> bool {
-        self.as_str() == other
+        self.as_bytes() == other.as_bytes()
     }
 }
 
 impl PartialEq<&str> for RowKey {
     #[inline]
     fn eq(&self, other: &&str) -> bool {
-        self.as_str() == *other
+        self.as_bytes() == other.as_bytes()
     }
 }
 
 impl PartialEq<String> for RowKey {
     #[inline]
     fn eq(&self, other: &String) -> bool {
-        self.as_str() == other.as_str()
+        self.as_bytes() == other.as_bytes()
     }
 }
 
 impl PartialEq<Cow<'_, str>> for RowKey {
     #[inline]
     fn eq(&self, other: &Cow<'_, str>) -> bool {
-        self.as_str() == other.as_ref()
+        self.as_bytes() == other.as_bytes()
     }
 }
 
 impl PartialEq<RowKey> for str {
     #[inline]
     fn eq(&self, other: &RowKey) -> bool {
-        self == other.as_str()
+        self.as_bytes() == other.as_bytes()
     }
 }
 
 impl PartialEq<RowKey> for &str {
     #[inline]
     fn eq(&self, other: &RowKey) -> bool {
-        *self == other.as_str()
+        self.as_bytes() == other.as_bytes()
     }
 }
 
 impl PartialEq<RowKey> for String {
     #[inline]
     fn eq(&self, other: &RowKey) -> bool {
-        self.as_str() == other.as_str()
+        self.as_bytes() == other.as_bytes()
     }
 }
 
 impl PartialEq<RowKey> for Cow<'_, str> {
     #[inline]
     fn eq(&self, other: &RowKey) -> bool {
-        self.as_ref() == other.as_str()
+        self.as_bytes() == other.as_bytes()
     }
 }
 
@@ -270,5 +281,61 @@ impl fmt::Debug for RowKey {
 impl fmt::Display for RowKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Display::fmt(self.as_str(), f)
+    }
+}
+
+/// Set of inline [`RowKey`] values with ergonomic `insert(impl Into<RowKey>)` so callers holding
+/// either [`RowKey`] or `String`/`&str` share compact inline storage.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RowKeySet(HashSet<RowKey>);
+
+impl RowKeySet {
+    #[inline]
+    pub(crate) fn insert(&mut self, key: impl Into<RowKey>) -> bool {
+        self.0.insert(key.into())
+    }
+
+    #[inline]
+    pub(crate) fn estimated_bytes(&self) -> usize {
+        self.0.iter().fold(
+            self.0.capacity().saturating_mul(size_of::<RowKey>() + 1),
+            |acc, k| acc.saturating_add(k.heap_bytes()),
+        )
+    }
+}
+
+impl Deref for RowKeySet {
+    type Target = HashSet<RowKey>;
+
+    #[inline]
+    fn deref(&self) -> &HashSet<RowKey> {
+        &self.0
+    }
+}
+
+impl DerefMut for RowKeySet {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut HashSet<RowKey> {
+        &mut self.0
+    }
+}
+
+impl<'a> IntoIterator for &'a RowKeySet {
+    type Item = &'a RowKey;
+    type IntoIter = std::collections::hash_set::Iter<'a, RowKey>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
+    }
+}
+
+impl IntoIterator for RowKeySet {
+    type Item = RowKey;
+    type IntoIter = std::collections::hash_set::IntoIter<RowKey>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.into_iter()
     }
 }

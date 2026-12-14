@@ -195,11 +195,25 @@ impl Measurement<'_> {
         let prev_version = v.keys_version;
         let prefix_version = el.cold.virtual_rows_prefix_version.filter(|_| source.is_some());
         let prev_prefix_version = v.keys_prefix_version;
+        let mut probed_prefix: Option<usize> = None;
         let same = match source {
-            Some(rows) => rows.count == v.keys.len()
-                && ((!restored && self.state_unchanged)
+            Some(rows) => {
+                if rows.count != v.keys.len() {
+                    false
+                } else if (!restored && self.state_unchanged)
                     || (version.is_some() && version == prev_version)
-                    || rows.all_keys_match(state, &v.keys)),
+                {
+                    true
+                } else {
+                    let prefix = rows.common_prefix_len(state, &v.keys);
+                    if prefix == rows.count {
+                        true
+                    } else {
+                        probed_prefix = Some(prefix);
+                        false
+                    }
+                }
+            }
             None => v.same_keys(el.children.iter().map(|c| c.key.as_deref())),
         };
         v.keys_version = version;
@@ -219,9 +233,57 @@ impl Measurement<'_> {
                 v.try_append_rows(path, rows, state, self.commits, (!held && !pinned && !v.passed()).then_some(offset))
             });
         let appended_from = appended.as_ref().map(|_| prev_len);
+        let anchor_offset = (!held && !pinned && !v.passed()).then_some(offset);
+        let spliced = if !same
+            && appended.is_none()
+            && v.grid_cols == 0
+            && !v.keys.is_empty()
+            && let Some(rows) = source
+        {
+            let prefix = probed_prefix.unwrap_or_else(|| rows.common_prefix_len(state, &v.keys));
+            let suffix = rows.common_suffix_len(state, &v.keys, prefix);
+            let old_hi = v.keys.len() - suffix;
+            let new_hi = rows.count - suffix;
+            let old_mid = old_hi - prefix;
+            let new_mid = new_hi - prefix;
+            let max_len = v.keys.len().max(rows.count);
+            if (prefix > 0 || suffix > 0) && old_mid.saturating_add(new_mid) <= (max_len / 4).max(64) {
+                let slides = !tx.commit.snaps() && !tx.commit.lands() && !tx.relayout && !self.reduced_motion;
+                let skip_anchor_on_reorder = anchor_offset.is_some()
+                    && rows.count == v.keys.len()
+                    && (slides || list.is_some_and(|list| self.nodes.iter().any(|n| n.vis.offset != [0.0; 2] && n.parent() == Some(list))));
+                let mid_keys = rows.collect_keys_range(state, prefix..new_hi);
+                if let Some(undo) = self.splice_undo.as_mut() {
+                    undo.promote_full(path, v);
+                }
+                let memo = &mut *self.memo;
+                let committing = self.committing;
+                v.try_splice_rekey(
+                    prefix..old_hi,
+                    mid_keys,
+                    self.commits,
+                    anchor_offset,
+                    skip_anchor_on_reorder,
+                    |dropped_key| {
+                        if committing {
+                            crate::memo::note_dropped_virtual_row_active(
+                                memo,
+                                crate::memo::virtual_row_tag(path, dropped_key),
+                            );
+                        }
+                    },
+                )
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let anchor = if same {
             if held || pinned || v.passed() || v.no_anchor || (restored && !has_old_scroll) { None } else { v.first_visible(offset, |_| true) }
         } else if let Some(anchor) = appended {
+            anchor
+        } else if let Some(anchor) = spliced {
             anchor
         } else {
             let mut had_unkeyed = false;
@@ -246,7 +308,6 @@ impl Measurement<'_> {
             // (`row_reorder.rs`). Anchoring to the formerly first row as it changes slots
             // would scroll the entire list a second time. Inserts/removals still preserve
             // the reader's anchor, and so does a reorder that lands at once.
-            let anchor_offset = (!held && !pinned && !v.passed()).then_some(offset);
             let slides = !tx.commit.snaps() && !tx.commit.lands() && !tx.relayout && !self.reduced_motion;
             let skip_anchor_on_reorder = anchor_offset.is_some() && keys.len() == v.keys.len()
                 && (slides || list.is_some_and(|list| self.nodes.iter().any(|n| n.vis.offset != [0.0; 2] && n.parent() == Some(list))));
@@ -254,7 +315,22 @@ impl Measurement<'_> {
             if let Some(undo) = self.splice_undo.as_mut() {
                 undo.promote_full(path, v);
             }
-            let (anchor, renamed) = v.set_keys_deduping(keys, self.commits, anchor_offset, skip_anchor_on_reorder);
+            let memo = &mut *self.memo;
+            let notify_dropped = self.committing && source.is_some();
+            let (anchor, renamed) = v.set_keys_deduping_notifying(
+                keys,
+                self.commits,
+                anchor_offset,
+                skip_anchor_on_reorder,
+                |dropped_key| {
+                    if notify_dropped {
+                        crate::memo::note_dropped_virtual_row_active(
+                            memo,
+                            crate::memo::virtual_row_tag(path, dropped_key),
+                        );
+                    }
+                },
+            );
             if !renamed.is_empty() {
                 let sibling_count = v.keys.len();
                 let duplicates: Vec<_> = renamed.iter().map(|(_, key)| {
