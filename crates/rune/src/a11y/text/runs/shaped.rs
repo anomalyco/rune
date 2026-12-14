@@ -335,7 +335,7 @@ fn push_bidi_line_runs(
 
         let run_start = cur_byte;
         let has_label = slice.iter().any(|c| c.5.is_some());
-        let cap = (slice.len() + usize::from(is_last_slice)).min(A11Y_MAX_CHARS);
+        let cap = (slice.len() + usize::from(is_last_slice)).min(A11Y_MAX_CHARS + 1);
         let (mut lengths, mut positions, mut widths, mut word_starts) = (
             Vec::with_capacity(cap),
             Vec::with_capacity(cap),

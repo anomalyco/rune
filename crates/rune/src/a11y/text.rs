@@ -123,7 +123,7 @@ impl Walk {
 fn for_each_run(
     lines: LocalLines,
     content: &str,
-    node_id: u64,
+    node_id: rune_motion::NodeId,
     base: [f64; 2],
     w: &Walk,
     mut emit: impl FnMut(usize, &str, AkId, AkNode, AkRect),
