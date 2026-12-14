@@ -110,10 +110,10 @@ use reads::Seen;
 #[cfg(test)]
 use reads::dedup_states;
 
-/// Shared `rune.runtime.memo.cold` gauge leased by cold memo entries and parked subtrees.
-#[inline]
 pub(crate) use retention::note_dropped_virtual_row_active;
 
+/// Shared `rune.runtime.memo.cold` gauge leased by cold memo entries and parked subtrees.
+#[inline]
 pub(crate) fn cold_gauge() -> &'static procwatch::Gauge {
     &retention::MEMO_COLD_GAUGE
 }
