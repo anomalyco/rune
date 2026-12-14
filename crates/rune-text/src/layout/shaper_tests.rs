@@ -475,28 +475,76 @@ fn ascii_shape_table_matches_harfrust_bit_for_bit_across_fonts_features_and_edge
             // Warm the shape plan past Cold (1st run) -> Ready (2nd run builds AsciiShapeTable).
             let _ = shape_with_options(&mut warm, "warmup one", font, 16.0, feats);
             let _ = shape_with_options(&mut warm, "warmup two", font, 16.0, feats);
+            let hits_before = warm.ascii_table_hits();
+            assert!(
+                hits_before >= 1,
+                "{font_name}/{feat_name}: second ASCII run must build and hit AsciiShapeTable"
+            );
+
+            // Forced HarfRust reference shaper with the ASCII fast path explicitly disabled.
+            let mut reference = Shaper::default();
+            reference.set_ascii_fast_path_enabled(false);
 
             for &sample in &samples {
                 for size in [11.0_f32, 16.0, 24.5] {
-                    // A fresh Shaper always takes the Cold HarfRust path on its first run.
-                    let mut reference = Shaper::default();
                     let expected = shape_with_options(&mut reference, sample, font, size, feats);
+                    let hits_pre = warm.ascii_table_hits();
                     let actual = shape_with_options(&mut warm, sample, font, size, feats);
                     let label = format!("{font_name}/{feat_name}@{size} {sample:?}");
                     assert_shaped_bit_identical(&expected, &actual, &label);
+                    if sample == "AVATAR Wait To Yo Va We Te Tr Ta Wo Ly Pa" {
+                        assert_eq!(
+                            warm.ascii_table_hits(),
+                            hits_pre + 1,
+                            "{label}: kerned ASCII sample must execute through AsciiShapeTable"
+                        );
+                    }
                 }
             }
+            assert_eq!(
+                reference.ascii_table_hits(),
+                0,
+                "{font_name}/{feat_name}: reference shaper must bypass AsciiShapeTable"
+            );
+            assert!(
+                warm.ascii_table_hits() > hits_before,
+                "{font_name}/{feat_name}: warmed shaper must serve runs via AsciiShapeTable"
+            );
         }
     }
 }
 
 #[test]
-fn ascii_single_probe_font_selection_coalesces_uniform_segments_and_splits_on_style_change() {
-    struct CountingStyleSelector {
+fn ascii_font_selection_preserves_primary_preference_and_style_splits() {
+    // Primary font covers 'A' (not '!'); fallback font covers both '!' and 'A'.
+    // Shaping "!A" must pick fallback for '!' and still prefer primary for 'A', with exact
+    // per-grapheme callbacks and zero duplicate probes.
+    struct FallbackPrioritySelector {
+        primary: FontInstance,
+        fallback: FontInstance,
+        calls: usize,
+    }
+    impl FontSelector for &mut FallbackPrioritySelector {
+        fn select_font(
+            &mut self,
+            _segment: &Segment,
+            _options: &ShapeOptions<'_>,
+            cluster: &mut CharCluster,
+        ) -> Option<FontInstanceRef<'_>> {
+            self.calls += 1;
+            if cluster.chars()[0].ch == '!' {
+                Some(self.fallback.as_ref())
+            } else {
+                Some(self.primary.as_ref())
+            }
+        }
+    }
+
+    struct StyleSelector {
         fonts: [FontInstance; 2],
         calls: usize,
     }
-    impl FontSelector for &mut CountingStyleSelector {
+    impl FontSelector for &mut StyleSelector {
         fn select_font(
             &mut self,
             _segment: &Segment,
@@ -516,20 +564,20 @@ fn ascii_single_probe_font_selection_coalesces_uniform_segments_and_splits_on_st
     let mut shaper = Shaper::default();
     let mut shaped = ShapedText::new();
 
-    // Uniform-style 200-char plain ASCII segment must probe `select_font` exactly once.
-    let long_ascii = "AVATAR Wait To quick brown fox jumps over the lazy dog 0123456789 ".repeat(4);
-    analyzer.analyze(&long_ascii, &AnalysisOptions::default(), &mut analysis);
-    let uniform_styles = vec![0u16; long_ascii.len()];
-    let mut selector = CountingStyleSelector {
-        fonts: [inter.clone(), mono.clone()],
+    let fallback_text = "!A";
+    analyzer.analyze(fallback_text, &AnalysisOptions::default(), &mut analysis);
+    let styles = vec![0u16; fallback_text.len()];
+    let mut fb = FallbackPrioritySelector {
+        primary: inter.clone(),
+        fallback: mono.clone(),
         calls: 0,
     };
     shaper.shape_text(
-        &long_ascii,
+        fallback_text,
         &analysis,
-        &uniform_styles,
+        &styles,
         [Item {
-            char_end: u32::try_from(long_ascii.len()).unwrap(),
+            char_end: 2,
             options: ShapeOptions {
                 font_size: 16.0,
                 language: None,
@@ -537,21 +585,25 @@ fn ascii_single_probe_font_selection_coalesces_uniform_segments_and_splits_on_st
                 variations: &[],
             },
         }],
-        &mut selector,
+        &mut fb,
         &mut shaped,
     );
-    assert_eq!(selector.calls, 1, "uniform ASCII segment should probe select_font once");
-    assert_eq!(shaped.runs().len(), 1);
-    assert_eq!(shaped.characters().len(), long_ascii.len());
+    assert_eq!(fb.calls, 2, "must invoke select_font once per grapheme without duplicates");
+    assert_eq!(shaped.runs().len(), 2, "fallback '!' must not steal primary 'A'");
+    assert_eq!(shaped.runs()[0].range.byte_range, 0..1);
+    assert_eq!(shaped.runs()[1].range.byte_range, 1..2);
+    assert_eq!(shaped.fonts()[shaped.runs()[0].font_index], mono);
+    assert_eq!(shaped.fonts()[shaped.runs()[1].font_index], inter);
 
-    // Changing style_index mid-segment must NOT coalesce across different styles.
+    // Changing style_index mid-segment must split into two font runs.
     let mixed = "Hello world code";
     analyzer.analyze(mixed, &AnalysisOptions::default(), &mut analysis);
     let mut mixed_styles = vec![0u16; mixed.len()];
-    for s in &mut mixed_styles[12..] {
-        *s = 1;
-    }
-    selector.calls = 0;
+    mixed_styles[12..].fill(1);
+    let mut style_sel = StyleSelector {
+        fonts: [inter.clone(), mono.clone()],
+        calls: 0,
+    };
     shaper.shape_text(
         mixed,
         &analysis,
@@ -565,9 +617,10 @@ fn ascii_single_probe_font_selection_coalesces_uniform_segments_and_splits_on_st
                 variations: &[],
             },
         }],
-        &mut selector,
+        &mut style_sel,
         &mut shaped,
     );
+    assert_eq!(style_sel.calls, mixed.len());
     assert_eq!(shaped.runs().len(), 2, "style change must split into two font runs");
     assert_eq!(shaped.runs()[0].range.byte_range, 0..12);
     assert_eq!(shaped.runs()[1].range.byte_range, 12..16);

@@ -96,12 +96,11 @@ pub struct Shaper {
     shape_plan_cache: LruCache<cache::ShapePlanId, harfrust::ShapePlan>,
     /// Each run's font metrics and units per em (Rune: `vendor/parley_engine.patch`).
     run_metrics_cache: LruCache<cache::RunMetricsId, (FontMetrics, f32)>,
-    /// Cached 128-bit printable-ASCII cmap coverage per `(font_id, font_index)`
-    /// (Rune: `vendor/parley_engine.patch`).
-    ascii_cmap_cache: LruCache<cache::ShapeDataKey, u128>,
     /// Lazily verified per-`ShapePlan` ASCII shaping fast-path tables
     /// (Rune: `vendor/parley_engine.patch`).
     ascii_table_cache: cache::AsciiTableCache,
+    ascii_fast_path_enabled: bool,
+    ascii_table_hits: usize,
     unicode_buffer: Option<harfrust::UnicodeBuffer>,
     features: Vec<harfrust::Feature>,
     char_cluster: CharCluster,
@@ -115,15 +114,15 @@ impl Default for Shaper {
         const MAX_SHAPE_INSTANCE_ENTRIES: usize = 12;
         const MAX_SHAPE_PLAN_ENTRIES: usize = 12;
         const MAX_RUN_METRICS_ENTRIES: usize = 16;
-        const MAX_ASCII_CMAP_ENTRIES: usize = 16;
         const MAX_ASCII_TABLE_ENTRIES: usize = 12;
         Self {
             shape_data_cache: LruCache::new(MAX_SHAPE_DATA_ENTRIES),
             shape_instance_cache: LruCache::new(MAX_SHAPE_INSTANCE_ENTRIES),
             shape_plan_cache: LruCache::new(MAX_SHAPE_PLAN_ENTRIES),
             run_metrics_cache: LruCache::new(MAX_RUN_METRICS_ENTRIES),
-            ascii_cmap_cache: LruCache::new(MAX_ASCII_CMAP_ENTRIES),
             ascii_table_cache: cache::AsciiTableCache::new(MAX_ASCII_TABLE_ENTRIES),
+            ascii_fast_path_enabled: true,
+            ascii_table_hits: 0,
             unicode_buffer: Some(harfrust::UnicodeBuffer::new()),
             features: Vec::new(),
             char_cluster: CharCluster::default(),
@@ -181,8 +180,7 @@ impl Shaper {
                 .iter()
                 .map(|e| e.id.heap_bytes())
                 .sum::<usize>();
-        let ascii_caches = self.ascii_cmap_cache.retained_vec_bytes()
-            + self.ascii_table_cache.retained_bytes();
+        let ascii_caches = self.ascii_table_cache.retained_bytes();
         let features = self.features.capacity() * size_of::<harfrust::Feature>();
         let char_cluster = self.char_cluster.retained_bytes();
         let unicode_buffer = self.peak_buffer_chars
@@ -203,6 +201,22 @@ impl Shaper {
     #[inline]
     pub fn total_retained_bytes() -> usize {
         TOTAL_SHAPER_BYTES.load(Ordering::Relaxed)
+    }
+
+    /// Enables or disables the verified `AsciiShapeTable` fast path for differential testing
+    /// against full HarfRust shaping (Rune: `vendor/parley_engine.patch`).
+    #[doc(hidden)]
+    #[inline]
+    pub fn set_ascii_fast_path_enabled(&mut self, enabled: bool) {
+        self.ascii_fast_path_enabled = enabled;
+    }
+
+    /// Number of shaped runs served by `AsciiShapeTable` on this shaper instance
+    /// (Rune: `vendor/parley_engine.patch`).
+    #[doc(hidden)]
+    #[inline]
+    pub fn ascii_table_hits(&self) -> usize {
+        self.ascii_table_hits
     }
 
     fn sync_retained_bytes(&mut self) {
@@ -408,18 +422,18 @@ fn shape_run(
     }
 
     let run_text = &text[range.byte_range.clone()];
-    let run_ascii_mask =
-        if direction == harfrust::Direction::LeftToRight && hb_script == harfrust::script::LATIN {
-            known_ascii_mask.or_else(|| {
-                (range.byte_range.len() == range.char_range.len())
-                    .then(|| {
-                        ascii_table::scan_plain_ascii(run_text.as_bytes()).map(|(all, _, _)| all)
-                    })
-                    .flatten()
-            })
-        } else {
-            None
-        };
+    let run_ascii_mask = if scx.ascii_fast_path_enabled
+        && direction == harfrust::Direction::LeftToRight
+        && hb_script == harfrust::script::LATIN
+    {
+        known_ascii_mask.or_else(|| {
+            (range.byte_range.len() == range.char_range.len())
+                .then(|| ascii_table::scan_plain_ascii(run_text.as_bytes()))
+                .flatten()
+        })
+    } else {
+        None
+    };
 
     let mut build_ascii_table = false;
     if let Some(used_mask) = run_ascii_mask {
@@ -455,6 +469,7 @@ fn shape_run(
                         table,
                         metrics,
                     );
+                    scx.ascii_table_hits += 1;
                     return;
                 }
             }
@@ -577,6 +592,7 @@ fn shape_run(
                     table,
                     metrics,
                 );
+                scx.ascii_table_hits += 1;
                 scx.unicode_buffer = Some(buffer);
                 return;
             }
@@ -699,97 +715,12 @@ fn shape_segment(
         )
     }));
 
-    // Single-probe font selection for uniform-style plain-ASCII segments: probe once on the first
-    // grapheme (plus the first printable byte if leading with `\r`/`\n`), check the cached 128-bit
-    // ASCII cmap coverage mask, and coalesce the entire segment into one run in O(1).
-    if segment_text.len() == segment_char_info.len()
-        && let Some((seg_all_mask, seg_printable_mask, first_printable)) =
-            ascii_table::scan_plain_ascii(segment_text.as_bytes())
-        && let Some(&first_style) = segment_char_style_indices.first()
-        && segment_char_style_indices.iter().all(|&s| s == first_style)
-    {
-        let seg_bytes = segment_text.as_bytes();
-        let first_grapheme_len = if seg_bytes.len() >= 2
-            && seg_bytes[0] == b'\r'
-            && seg_bytes[1] == b'\n'
-            && !segment_char_info[1].is_grapheme_start()
-        {
-            2
-        } else {
-            1
-        };
-        let mut probe_byte_end = text_range.start;
-        scx.char_cluster.fill(
-            (0..first_grapheme_len).map(|i| {
-                (
-                    char::from(seg_bytes[i]),
-                    segment_char_info[i],
-                    first_style,
-                )
-            }),
-            &mut probe_byte_end,
-        );
-        let first_font: FontInstance = select_font
-            .select_font(segment, options, &mut scx.char_cluster)
-            .ok_or(())?
-            .into();
-
-        let face_covers_all = |scx: &mut Shaper, shaper_grew: &mut bool, font: &FontInstance| {
-            let face_mask = *scx.ascii_cmap_cache.entry(
-                cache::ShapeDataKey::new(font.font.data.id(), font.font.index),
-                || {
-                    *shaper_grew = true;
-                    ascii_table::compute_ascii_cmap_mask(
-                        font.font.data.as_ref(),
-                        font.font.index,
-                    )
-                },
-            );
-            (seg_printable_mask & !face_mask) == 0
-        };
-
-        let coalesce = match first_printable {
-            None => true,
-            Some(0) => face_covers_all(scx, shaper_grew, &first_font),
-            Some(fp) => {
-                let mut fp_byte_end = text_range.start + fp;
-                scx.char_cluster.fill(
-                    core::iter::once((
-                        char::from(seg_bytes[fp]),
-                        segment_char_info[fp],
-                        first_style,
-                    )),
-                    &mut fp_byte_end,
-                );
-                let printable_font = select_font
-                    .select_font(segment, options, &mut scx.char_cluster)
-                    .ok_or(())?;
-                first_font.as_ref() == printable_font
-                    && face_covers_all(scx, shaper_grew, &first_font)
-            }
-        };
-
-        if coalesce {
-            shape_run(
-                scx,
-                text,
-                text_is_ascii,
-                segment,
-                options,
-                direction,
-                hb_script,
-                language.as_ref(),
-                char_info,
-                char_style_indices,
-                &first_font,
-                segment.range.clone(),
-                Some(seg_all_mask),
-                shaped_text,
-                shaper_grew,
-            );
-            return Ok(());
-        }
-    }
+    // Pre-scan plain ASCII segments once so single-run shaping avoids rescanning bytes, while
+    // keeping exact per-grapheme `select_font` calls to preserve font-stack fallback priority and
+    // custom selector behaviour with zero duplicate callbacks.
+    let seg_ascii_mask = (segment_text.len() == segment_char_info.len())
+        .then(|| ascii_table::scan_plain_ascii(segment_text.as_bytes()))
+        .flatten();
 
     // This is the run being accumulated, i.e., consecutive graphemes for which `select_font`
     // returns the same font.
@@ -856,6 +787,7 @@ fn shape_segment(
         }
     }
     if let Some((run_font, run_range)) = run {
+        let known_mask = (run_range == segment.range).then_some(seg_ascii_mask).flatten();
         shape_run(
             scx,
             text,
@@ -869,7 +801,7 @@ fn shape_segment(
             char_style_indices,
             &run_font,
             run_range,
-            None,
+            known_mask,
             shaped_text,
             shaper_grew,
         );

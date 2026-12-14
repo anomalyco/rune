@@ -76,37 +76,31 @@ pub(super) fn resolve_paragraph_languages(
 }
 
 impl TextSystem {
-    /// Single-pass check that a plain-ASCII, span-free layout uses one face with no `trak`, no
-    /// optical-scale correction, and no family feature override so pre-`align` post-passes can be
-    /// skipped. (`layout_has_notdef` still runs after `align` so GSUB `.notdef` is never missed.)
+    /// Single-pass check that a plain-ASCII, span-free layout uses one face with no `trak`,
+    /// optical-scale correction, or family feature override (skipping pre-`align` post-passes).
     pub(super) fn plain_ascii_single_face_clean(
         &mut self,
         layout: &Layout<Ink>,
-        predicted_family_feats: Option<&[([u8; 4], u16)]>,
+        predicted: Option<&[([u8; 4], u16)]>,
         has_ctrl: bool,
     ) -> bool {
         if has_ctrl { return false; }
         let mut single: Option<(u64, u32, parley::fontique::Blob<u8>)> = None;
-        for line in layout.lines() {
-            for run in line.runs() {
-                if run.font_size() <= 0.0 || crate::is_hidden_size(run.font_size()) { return false; }
-                let f = run.font();
-                match &single {
-                    Some((id, idx, _)) if *id == f.data.id() && *idx == f.index => {}
-                    Some(_) => return false,
-                    None => single = Some((f.data.id(), f.index, f.data.clone())),
-                }
+        for run in layout.lines().flat_map(|l| l.runs()) {
+            if run.font_size() <= 0.0 || crate::is_hidden_size(run.font_size()) { return false; }
+            let f = run.font();
+            match &single {
+                Some((id, idx, _)) if *id == f.data.id() && *idx == f.index => {}
+                Some(_) => return false,
+                None => single = Some((f.data.id(), f.index, f.data.clone())),
             }
         }
-        let Some((_, index, blob)) = single else { return false };
-        if self.traks.has_trak(&blob, index)
-            || crate::fonts::optical_scale::scale_for_font(&blob, index).is_some()
-        {
-            return false;
-        }
-        self.family_features.is_empty()
-            || self.face_family_features(&blob, index).as_deref().unwrap_or(&[])
-                == predicted_family_feats.unwrap_or(&[])
+        let Some((_, idx, blob)) = single else { return false };
+        !self.traks.has_trak(&blob, idx)
+            && crate::fonts::optical_scale::scale_for_font(&blob, idx).is_none()
+            && (self.family_features.is_empty()
+                || self.face_family_features(&blob, idx).as_deref().unwrap_or(&[])
+                    == predicted.unwrap_or(&[]))
     }
     /// Checks whether any shaped run requires `exact_spacings` (an AAT `trak` table or a
     /// zero-size run with non-zero `base_spacing`), caching the last face ID across lines so

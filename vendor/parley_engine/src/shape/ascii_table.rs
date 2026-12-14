@@ -11,17 +11,13 @@ use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use skrifa::raw::tables::gpos::{
-    self, PairPos, PositionSubtables, Value, ValueContext, ValueFormat,
-};
+use skrifa::raw::tables::gpos::{self, PairPos, PositionSubtables, Value, ValueContext, ValueFormat};
 use skrifa::raw::tables::gsub::{self, SingleSubst, SubstitutionSubtables};
 use skrifa::raw::tables::kern::SubtableKind;
 use skrifa::raw::tables::layout::{
-    ChainedSequenceContext, Condition, CoverageTable, Feature, FeatureList,
-    FeatureTableSubstitution, FeatureVariations, LangSys, LookupFlag, Script, ScriptList,
+    ChainedSequenceContext, CoverageTable, FeatureList, LangSys, LookupFlag, Script, ScriptList,
     SequenceContext,
 };
-use skrifa::raw::types::F2Dot14;
 use skrifa::raw::{FontRef, ReadError, TableProvider};
 use skrifa::{GlyphId, GlyphId16, MetadataProvider, Tag};
 
@@ -33,42 +29,19 @@ const SLOT_LF: usize = 96;
 const TOTAL_SLOTS: usize = 97;
 const PRINTABLE_MASK: u128 = ((1_u128 << ASCII_COUNT) - 1) << ASCII_START;
 
-/// Scans `bytes` in one pass for plain ASCII (`0x20..=0x7E` plus `\r`/`\n`), returning
-/// `Some((all_mask, printable_mask, first_printable_index))` or `None` on any other byte.
+/// Scans `bytes` in one pass for plain ASCII (`0x20..=0x7E` plus `\r`/`\n`), returning its
+/// 128-bit byte-presence mask or `None` if any byte lies outside that set.
 #[inline]
-pub(crate) fn scan_plain_ascii(bytes: &[u8]) -> Option<(u128, u128, Option<usize>)> {
-    let (mut all, mut printable, mut first) = (0_u128, 0_u128, None);
-    for (i, &b) in bytes.iter().enumerate() {
-        if matches!(b, ASCII_START..=ASCII_END) {
-            let bit = 1_u128 << b;
-            all |= bit;
-            printable |= bit;
-            if first.is_none() {
-                first = Some(i);
-            }
-        } else if b == b'\r' || b == b'\n' {
+pub(crate) fn scan_plain_ascii(bytes: &[u8]) -> Option<u128> {
+    let mut all = 0_u128;
+    for &b in bytes {
+        if matches!(b, ASCII_START..=ASCII_END | b'\r' | b'\n') {
             all |= 1_u128 << b;
         } else {
             return None;
         }
     }
-    Some((all, printable, first))
-}
-
-/// Computes a 128-bit presence mask of printable ASCII bytes (`0x20..=0x7E`) mapped to non-zero
-/// glyphs by `(data, index)`'s `cmap` table.
-pub(crate) fn compute_ascii_cmap_mask(data: &[u8], index: u32) -> u128 {
-    let Ok(font_ref) = skrifa::FontRef::from_index(data, index) else {
-        return 0;
-    };
-    let charmap = font_ref.charmap();
-    let mut mask = 0_u128;
-    for b in ASCII_START..=ASCII_END {
-        if charmap.map(u32::from(b)).is_some_and(|g| g.to_u32() != 0) {
-            mask |= 1_u128 << b;
-        }
-    }
-    mask
+    Some(all)
 }
 
 #[inline]
@@ -208,6 +181,13 @@ struct AuditState {
     pair_deltas: Option<Vec<i32>>,
 }
 
+struct LangSysResult {
+    lookups: Vec<u16>,
+    has_optional_kern: bool,
+    has_any_kern: bool,
+    has_rvrn_lookups: bool,
+}
+
 fn build_inner(
     font_data: &[u8],
     font_index: u32,
@@ -227,15 +207,18 @@ fn build_inner(
     {
         return None;
     }
+    let mut has_horizontal_legacy_kern = false;
     if font.table_data(Tag::new(b"kern")).is_some() {
         for sub in font.kern().ok()?.subtables() {
             let sub = sub.ok()?;
-            if sub.is_state_machine()
-                || sub.is_cross_stream()
-                || sub.is_variable()
-                || (sub.is_horizontal() && !matches!(sub.kind(), Ok(SubtableKind::Format0(_))))
-            {
+            if sub.is_state_machine() || sub.is_cross_stream() || sub.is_variable() {
                 return None;
+            }
+            if sub.is_horizontal() {
+                if !matches!(sub.kind(), Ok(SubtableKind::Format0(_))) {
+                    return None;
+                }
+                has_horizontal_legacy_kern = true;
             }
         }
     }
@@ -286,8 +269,9 @@ fn build_inner(
             && let Ok(gid16) = u16::try_from(infos[0].glyph_id)
         {
             let (sg, pos) = (GlyphId16::new(gid16), positions[0]);
-            let offsets_ok = slot >= ASCII_COUNT
-                || (pos.x_offset == 0 && pos.y_offset == 0 && pos.y_advance == 0);
+            // Require zero offsets on CR/LF too: `process_shaped_clusters` pushes non-zero-offset
+            // glyphs into out-of-line `glyphs` even before eliding newline clusters.
+            let offsets_ok = pos.x_offset == 0 && pos.y_offset == 0 && pos.y_advance == 0;
             if offsets_ok && !is_mark(cmap_gid) && !is_mark(sg) {
                 st.eligible |= 1_u128 << byte;
                 slot_gid[slot] = sg;
@@ -316,7 +300,7 @@ fn build_inner(
             &font.gsub().ok()?,
             &active_tags,
             language.is_some(),
-            coords,
+            has_nonzero_coords,
             &is_mark,
             &mut reachable,
             &mut st,
@@ -326,25 +310,31 @@ fn build_inner(
         return None;
     }
 
-    let has_gpos_kern = if font.table_data(Tag::new(b"GPOS")).is_some() {
+    let (has_optional_gpos_kern, has_any_gpos_kern) = if font.table_data(Tag::new(b"GPOS")).is_some()
+    {
         audit_gpos(
             &font.gpos().ok()?,
             &active_tags,
             language.is_some(),
-            coords,
             has_nonzero_coords,
             &slot_gid,
             &mut st,
         )?
     } else {
-        false
+        (false, false)
     };
 
-    // Legacy `kern` runs when `kern` is enabled and GPOS has no `kern` feature; HarfRust's
+    // Fail closed when a font carries both GPOS `kern` and a horizontal legacy `kern` table so
+    // required-only vs optional GPOS `kern` precedence can never diverge from HarfRust.
+    if has_horizontal_legacy_kern && has_any_gpos_kern {
+        return None;
+    }
+
+    // Legacy `kern` runs when `kern` is enabled and GPOS has no optional `kern` feature. HarfRust's
     // `machine_kern` sets non-zero `x_offset` on glyph 2, so exclude any non-zero pair.
     if active_tags.contains(&Tag::new(b"kern"))
-        && !has_gpos_kern
-        && font.table_data(Tag::new(b"kern")).is_some()
+        && !has_optional_gpos_kern
+        && has_horizontal_legacy_kern
     {
         for sub in font.kern().ok()?.subtables() {
             let sub = sub.ok()?;
@@ -452,39 +442,6 @@ fn active_feature_tags(user_features: &[harfrust::Feature]) -> Vec<Tag> {
     tags
 }
 
-fn eval_fv<'a>(
-    fv: Option<Result<FeatureVariations<'a>, ReadError>>,
-    coords: &[F2Dot14],
-) -> Option<Option<FeatureTableSubstitution<'a>>> {
-    let Some(fv) = fv else {
-        return Some(None);
-    };
-    let fv = fv.ok()?;
-    let fv_data = fv.offset_data();
-    for rec in fv.feature_variation_records() {
-        let mut matched = true;
-        if let Some(cs) = rec.condition_set(fv_data) {
-            for cond in cs.ok()?.conditions().iter() {
-                let Condition::Format1AxisRange(f1) = cond.ok()? else {
-                    return None;
-                };
-                let c = coords
-                    .get(usize::from(f1.axis_index()))
-                    .copied()
-                    .unwrap_or(F2Dot14::ZERO);
-                if c < f1.filter_range_min_value() || c > f1.filter_range_max_value() {
-                    matched = false;
-                    break;
-                }
-            }
-        }
-        if matched {
-            return Some(rec.feature_table_substitution(fv_data).transpose().ok()?);
-        }
-    }
-    Some(None)
-}
-
 fn select_latin<'a>(sl: &ScriptList<'a>) -> Option<Option<Script<'a>>> {
     let Some(sel) = sl.select(&[Tag::new(b"latn")]) else {
         return Some(None);
@@ -493,15 +450,32 @@ fn select_latin<'a>(sl: &ScriptList<'a>) -> Option<Option<Script<'a>>> {
     Some(Some(rec.script(sl.offset_data()).ok()?))
 }
 
+/// Selects the default `LangSys` matching `harfrust` (`hb/ot/mod.rs:530-546`): tries a named
+/// `'dflt'` record first, falling back to `default_lang_sys`.
+fn select_default_lang_sys<'a>(script: &Script<'a>) -> Option<Option<LangSys<'a>>> {
+    if let Some(idx) = script.lang_sys_index_for_tag(Tag::new(b"dflt")) {
+        let rec = script.lang_sys_records().get(usize::from(idx))?;
+        return Some(Some(rec.lang_sys(script.offset_data()).ok()?));
+    }
+    match script.default_lang_sys() {
+        Some(res) => Some(Some(res.ok()?)),
+        None => Some(None),
+    }
+}
+
 fn lang_sys_lookups(
     lang_sys: &LangSys<'_>,
     fl: &FeatureList<'_>,
     active_tags: &[Tag],
-    fv_subst: Option<&FeatureTableSubstitution<'_>>,
-) -> Option<(Vec<u16>, bool)> {
+) -> Option<LangSysResult> {
     let (fl_data, records) = (fl.offset_data(), fl.feature_records());
-    let (mut lookups, mut has_kern) = (Vec::new(), false);
+    let mut lookups = Vec::new();
+    let mut has_optional_kern = false;
+    let mut has_any_kern = false;
+    let mut has_rvrn_lookups = false;
     let kern_tag = Tag::new(b"kern");
+    let rvrn_tag = Tag::new(b"rvrn");
+
     let mut add = |fi: u16, req: bool| -> Option<()> {
         let rec = records.get(usize::from(fi))?;
         let tag = rec.feature_tag();
@@ -509,27 +483,17 @@ fn lang_sys_lookups(
             return Some(());
         }
         if tag == kern_tag {
-            has_kern = true;
+            has_any_kern = true;
+            if !req {
+                has_optional_kern = true;
+            }
         }
-        if let Some(subst) = fv_subst
-            && let Some(sr) = subst
-                .substitutions()
-                .iter()
-                .find(|r| r.feature_index() == fi)
-        {
-            let alt_off = usize::try_from(sr.alternate_feature_offset().to_u32()).ok()?;
-            let alt = subst.offset_data().slice(alt_off..)?;
-            let feat = Feature::read(alt, Tag::new(b"    ")).ok()?;
-            lookups.extend(feat.lookup_list_indices().iter().map(|i| i.get()));
-            return Some(());
+        let feat = rec.feature(fl_data).ok()?;
+        let indices = feat.lookup_list_indices();
+        if tag == rvrn_tag && !indices.is_empty() {
+            has_rvrn_lookups = true;
         }
-        lookups.extend(
-            rec.feature(fl_data)
-                .ok()?
-                .lookup_list_indices()
-                .iter()
-                .map(|i| i.get()),
-        );
+        lookups.extend(indices.iter().map(|i| i.get()));
         Some(())
     };
     if lang_sys.required_feature_index() != 0xFFFF {
@@ -540,7 +504,12 @@ fn lang_sys_lookups(
     }
     lookups.sort_unstable();
     lookups.dedup();
-    Some((lookups, has_kern))
+    Some(LangSysResult {
+        lookups,
+        has_optional_kern,
+        has_any_kern,
+        has_rvrn_lookups,
+    })
 }
 
 fn covered_mask(sets: &[Vec<GlyphId16>], cov: &CoverageTable<'_>, eligible: u128) -> u128 {
@@ -580,17 +549,13 @@ fn audit_cov_rule<'a>(
     Some(())
 }
 
-fn audit_seq(
-    ctx: &SequenceContext<'_>,
-    sets: &[Vec<GlyphId16>],
-    st: &mut AuditState,
-) -> Option<()> {
+fn audit_seq(ctx: &SequenceContext<'_>, sets: &[Vec<GlyphId16>], st: &mut AuditState) -> Option<()> {
     match ctx {
         SequenceContext::Format1(f1) => {
-            st.eligible &= !covered_mask(sets, &f1.coverage().ok()?, st.eligible)
+            st.eligible &= !covered_mask(sets, &f1.coverage().ok()?, st.eligible);
         }
         SequenceContext::Format2(f2) => {
-            st.eligible &= !covered_mask(sets, &f2.coverage().ok()?, st.eligible)
+            st.eligible &= !covered_mask(sets, &f2.coverage().ok()?, st.eligible);
         }
         SequenceContext::Format3(f3) => {
             let mut it = f3.coverages().iter();
@@ -608,10 +573,10 @@ fn audit_chained(
 ) -> Option<()> {
     match ctx {
         ChainedSequenceContext::Format1(f1) => {
-            st.eligible &= !covered_mask(sets, &f1.coverage().ok()?, st.eligible)
+            st.eligible &= !covered_mask(sets, &f1.coverage().ok()?, st.eligible);
         }
         ChainedSequenceContext::Format2(f2) => {
-            st.eligible &= !covered_mask(sets, &f2.coverage().ok()?, st.eligible)
+            st.eligible &= !covered_mask(sets, &f2.coverage().ok()?, st.eligible);
         }
         ChainedSequenceContext::Format3(f3) => {
             let mut it = f3.input_coverages().iter();
@@ -634,26 +599,46 @@ fn audit_gsub(
     gsub: &gsub::Gsub<'_>,
     active_tags: &[Tag],
     has_language: bool,
-    coords: &[F2Dot14],
+    has_nonzero_coords: bool,
     is_mark: &impl Fn(GlyphId16) -> bool,
     reachable: &mut [Vec<GlyphId16>],
     st: &mut AuditState,
 ) -> Option<()> {
+    // Match HarfRust `hb/face.rs:185-204`: skip `FeatureVariations` when coords are empty/default;
+    // fail closed cleanly when non-default variation coords meet a `FeatureVariations` table.
+    if has_nonzero_coords && gsub.feature_variations().is_some() {
+        return None;
+    }
     let Some(script) = select_latin(&gsub.script_list().ok()?)? else {
         return Some(());
     };
     let (fl, ll) = (gsub.feature_list().ok()?, gsub.lookup_list().ok()?);
-    let fv = eval_fv(gsub.feature_variations(), coords)?;
+
     let mut active = Vec::new();
-    if let Some(dflt) = script.default_lang_sys() {
-        active.extend(lang_sys_lookups(&dflt.ok()?, &fl, active_tags, fv.as_ref())?.0);
+    if let Some(dflt) = select_default_lang_sys(&script)? {
+        let res = lang_sys_lookups(&dflt, &fl, active_tags)?;
+        // HarfRust executes `rvrn` in an earlier stage before ordinary GSUB lookups; fail closed
+        // whenever an active `rvrn` feature has lookups.
+        if res.has_rvrn_lookups {
+            return None;
+        }
+        active.extend(res.lookups);
     }
     if has_language {
         let s_data = script.offset_data();
         for rec in script.lang_sys_records() {
-            active.extend(
-                lang_sys_lookups(&rec.lang_sys(s_data).ok()?, &fl, active_tags, fv.as_ref())?.0,
-            );
+            let res = lang_sys_lookups(&rec.lang_sys(s_data).ok()?, &fl, active_tags)?;
+            if res.has_rvrn_lookups {
+                return None;
+            }
+            active.extend(res.lookups);
+        }
+        if let Some(dflt) = script.default_lang_sys() {
+            let res = lang_sys_lookups(&dflt.ok()?, &fl, active_tags)?;
+            if res.has_rvrn_lookups {
+                return None;
+            }
+            active.extend(res.lookups);
         }
     }
     active.sort_unstable();
@@ -705,14 +690,12 @@ fn audit_gsub(
             }
             SubstitutionSubtables::Multiple(subs) => {
                 for sub in subs.iter() {
-                    st.eligible &=
-                        !covered_mask(reachable, &sub.ok()?.coverage().ok()?, st.eligible);
+                    st.eligible &= !covered_mask(reachable, &sub.ok()?.coverage().ok()?, st.eligible);
                 }
             }
             SubstitutionSubtables::Alternate(subs) => {
                 for sub in subs.iter() {
-                    st.eligible &=
-                        !covered_mask(reachable, &sub.ok()?.coverage().ok()?, st.eligible);
+                    st.eligible &= !covered_mask(reachable, &sub.ok()?.coverage().ok()?, st.eligible);
                 }
             }
             SubstitutionSubtables::Ligature(subs) => {
@@ -804,19 +787,27 @@ fn audit_gpos(
     gpos: &gpos::Gpos<'_>,
     active_tags: &[Tag],
     has_language: bool,
-    coords: &[F2Dot14],
     has_nonzero_coords: bool,
     slot_gid: &[GlyphId16; TOTAL_SLOTS],
     st: &mut AuditState,
-) -> Option<bool> {
+) -> Option<(bool, bool)> {
+    // Match HarfRust `hb/face.rs:185-204`: skip `FeatureVariations` when coords are empty/default;
+    // fail closed cleanly when non-default variation coords meet a `FeatureVariations` table.
+    if has_nonzero_coords && gpos.feature_variations().is_some() {
+        return None;
+    }
     let Some(script) = select_latin(&gpos.script_list().ok()?)? else {
-        return Some(false);
+        return Some((false, false));
     };
     let (fl, ll) = (gpos.feature_list().ok()?, gpos.lookup_list().ok()?);
-    let fv = eval_fv(gpos.feature_variations(), coords)?;
-    let (dflt, has_gpos_kern) = match script.default_lang_sys() {
-        Some(d) => lang_sys_lookups(&d.ok()?, &fl, active_tags, fv.as_ref())?,
-        None => (Vec::new(), false),
+    let dflt = match select_default_lang_sys(&script)? {
+        Some(ls) => lang_sys_lookups(&ls, &fl, active_tags)?,
+        None => LangSysResult {
+            lookups: Vec::new(),
+            has_optional_kern: false,
+            has_any_kern: false,
+            has_rvrn_lookups: false,
+        },
     };
     let lookups = ll.lookups();
     let is_pair = |idx: u16| -> Option<bool> {
@@ -826,23 +817,23 @@ fn audit_gpos(
         ))
     };
 
-    let mut active = dflt.clone();
+    let mut active = dflt.lookups.clone();
+    let mut has_any_kern = dflt.has_any_kern;
     if has_language && !script.lang_sys_records().is_empty() {
         let mut dflt_pair = Vec::new();
-        for &i in &dflt {
+        for &i in &dflt.lookups {
             if is_pair(i)? {
                 dflt_pair.push(i);
             }
         }
-        let s_data = script.offset_data();
-        for rec in script.lang_sys_records() {
-            let (ls, ls_kern) =
-                lang_sys_lookups(&rec.lang_sys(s_data).ok()?, &fl, active_tags, fv.as_ref())?;
-            if ls_kern != has_gpos_kern {
+        let mut check_alt_lang_sys = |ls: &LangSys<'_>| -> Option<()> {
+            let res = lang_sys_lookups(ls, &fl, active_tags)?;
+            has_any_kern |= res.has_any_kern;
+            if res.has_optional_kern != dflt.has_optional_kern {
                 return None;
             }
             let mut ls_pair = Vec::new();
-            for &i in &ls {
+            for &i in &res.lookups {
                 if is_pair(i)? {
                     ls_pair.push(i);
                 } else {
@@ -852,6 +843,14 @@ fn audit_gpos(
             if ls_pair != dflt_pair {
                 return None;
             }
+            Some(())
+        };
+        let s_data = script.offset_data();
+        for rec in script.lang_sys_records() {
+            check_alt_lang_sys(&rec.lang_sys(s_data).ok()?)?;
+        }
+        if let Some(base_dflt) = script.default_lang_sys() {
+            check_alt_lang_sys(&base_dflt.ok()?)?;
         }
         active.sort_unstable();
         active.dedup();
@@ -929,7 +928,7 @@ fn audit_gpos(
             }
         }
     }
-    Some(has_gpos_kern)
+    Some((dflt.has_optional_kern, has_any_kern))
 }
 
 fn audit_pair_subtable(
@@ -946,9 +945,7 @@ fn audit_pair_subtable(
             let cov = f1.coverage().ok()?;
             let bad = !f1.value_format2().is_empty()
                 || (has_nonzero_coords
-                    && f1
-                        .value_format1()
-                        .intersects(ValueFormat::ANY_DEVICE_OR_VARIDX));
+                    && f1.value_format1().intersects(ValueFormat::ANY_DEVICE_OR_VARIDX));
             let (pair_sets, data) = (f1.pair_sets(), f1.offset_data());
             for (s1, &g1) in slot_gid.iter().enumerate() {
                 let b1 = slot_to_byte(s1);
@@ -992,9 +989,7 @@ fn audit_pair_subtable(
             let cov = f2.coverage().ok()?;
             let bad = !f2.value_format2().is_empty()
                 || (has_nonzero_coords
-                    && f2
-                        .value_format1()
-                        .intersects(ValueFormat::ANY_DEVICE_OR_VARIDX));
+                    && f2.value_format1().intersects(ValueFormat::ANY_DEVICE_OR_VARIDX));
             let (cd1, cd2) = (f2.class_def1().ok()?, f2.class_def2().ok()?);
             let (c1_count, c2_count) = (f2.class1_count(), f2.class2_count());
             let mut slot_c2 = [0_u16; TOTAL_SLOTS];
