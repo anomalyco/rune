@@ -12,7 +12,6 @@ impl ImageAtlas {
         reclaim_stale: bool,
     ) -> Option<(usize, u32, u32, bool)> {
         let retain_cpu = self.backing == Backing::Cpu;
-        let frame = self.frame;
         let limit = max_pages.min(self.pages.len());
         for i in 0..limit {
             if !self.pages[i].is_active() {
@@ -20,7 +19,7 @@ impl ImageAtlas {
                 if retain_cpu { self.has_cpu_page_data = true; }
                 self.budget_pages_dirty = true;
             }
-            if let Some((x, y, disjoint)) = self.pages[i].allocate_at(w, h, frame) {
+            if let Some((x, y, disjoint)) = self.pages[i].allocate(w, h) {
                 self.mark_page_dirty(i);
                 return Some((i, x, y, disjoint));
             }
@@ -32,16 +31,10 @@ impl ImageAtlas {
         }) {
             let mut reloads = Vec::new();
             self.collect_page_gpu_only_reloads(i, false, &mut reloads);
-            let last_used = self
-                .slots
-                .values()
-                .filter(|s| s.page == i)
-                .map(|s| s.last_frame)
-                .max();
             self.slots.drop_page(&mut self.pages, i);
             let page = &mut self.pages[i];
-            page.reset_shelves_at(last_used);
-            let (x, y, disjoint) = page.allocate_at(w, h, frame).unwrap();
+            page.reset_shelves();
+            let (x, y, disjoint) = page.allocate(w, h).unwrap();
             self.rebuild_budget_indices();
             self.dirty_whole = true;
             self.mark_page_dirty(i);
@@ -61,7 +54,7 @@ impl ImageAtlas {
             self.collect_page_gpu_only_reloads(i, false, &mut reloads);
             self.slots.drop_page(&mut self.pages, i);
             self.pages[i] = ImagePage::new(w, h, retain_cpu);
-            let (x, y, disjoint) = self.pages[i].allocate_at(w, h, frame).unwrap();
+            let (x, y, disjoint) = self.pages[i].allocate(w, h).unwrap();
             self.rebuild_budget_indices();
             self.dirty_whole = true;
             self.mark_page_dirty(i);
@@ -83,8 +76,8 @@ impl ImageAtlas {
             for (key, _, _) in evictable {
                 if let Some(s) = self.remove_indexed_slot(&key) {
                     Self::collect_gpu_only_reload(&s, &mut reloads);
-                    self.pages[s.page].free_rect_at(s.x, s.y, s.w, s.last_frame);
-                    if let Some((x, y, disjoint)) = self.pages[s.page].allocate_at(w, h, frame) {
+                    self.pages[s.page].free_rect(s.x, s.y, s.w);
+                    if let Some((x, y, disjoint)) = self.pages[s.page].allocate(w, h) {
                         self.mark_page_dirty(s.page);
                         Self::notify_gpu_only_reloads(reloads);
                         return Some((s.page, x, y, disjoint));
@@ -104,9 +97,8 @@ impl ImageAtlas {
             return placed;
         }
         let retain_cpu = self.backing == Backing::Cpu;
-        let frame = self.frame;
         let mut page = ImagePage::new(w, h, retain_cpu);
-        let (x, y, disjoint) = page.allocate_at(w, h, frame).unwrap();
+        let (x, y, disjoint) = page.allocate(w, h).unwrap();
         if retain_cpu {
             self.has_cpu_page_data = true;
         }

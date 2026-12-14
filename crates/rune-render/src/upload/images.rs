@@ -83,6 +83,12 @@ impl Renderer {
             || self.uploads.block_images.last_atlas_id != Some(atlas_id)
             || self.uploads.block_images.last_full_sync_epoch != full_sync_epoch;
 
+        if rune_gpu::uses_shared_textures(device)
+            && (images.has_any_unsealed_frees() || self.has_pending_shelf_free_fences())
+        {
+            self.poll_shared_shelf_fences(device, images);
+        }
+
         // Fast O(1) steady-state exit when nothing changed since the previous frame.
         if !full_sync
             && !layout_changed
@@ -143,7 +149,7 @@ impl Renderer {
 
         let mut next_retry: Vec<usize> = Vec::new();
         let mut shelf_budget = rune_image::pixels::SHELF_UPLOAD_BUDGET_BYTES;
-        let mut shelf_uploaded_any = false;
+        let mut shelf_deferred_any = false;
         let mut deferred_budgeted = false;
         for &index in &to_visit {
             if index >= new_len {
@@ -267,14 +273,7 @@ impl Renderer {
                     && is_append_only_grow
                     && (staging.try_copy_texture_rows(old, &texture, old.height())
                         || (rune_gpu::uses_shared_textures(device)
-                            && rune_gpu::copy_shared_texture_rect(
-                                old,
-                                &texture,
-                                0,
-                                0,
-                                old.width(),
-                                old.height(),
-                            )))
+                            && rune_gpu::copy_shared_texture_rect(old, &texture, 0, 0, old.width(), old.height())))
                 {
                     #[cfg(any(test, feature = "test-hooks"))]
                     crate::upload::worker::note_gpu_copy();
@@ -282,6 +281,7 @@ impl Renderer {
                 }
                 let bind = Self::image_bind_group(device, &self.bind_layout, &self.globals, self.uber.outlines(), &self.atlas, &texture, &self.image_sampler, None);
                 self.images[index] = Some((super::ImageSlotTexture::Owned(texture.into()), bind));
+                images.retire_all_page_frees(index);
                 self.uploads.block_images.mip_levels[index] = 0;
                 self.uploads.block_images.keys[index] = None;
                 self.uploads.block_images.page_kinds[index] = None;
@@ -302,7 +302,7 @@ impl Renderer {
                     recreated,
                     force_full,
                     &mut shelf_budget,
-                    &mut shelf_uploaded_any,
+                    &mut shelf_deferred_any,
                     &mut deferred_budgeted,
                     &mut dropped_or_replaced,
                 )
@@ -313,7 +313,7 @@ impl Renderer {
                     index,
                     force_full,
                     &mut shelf_budget,
-                    &mut shelf_uploaded_any,
+                    &mut shelf_deferred_any,
                     |x, y, w, h, bytes| {
                         wrote = true;
                         #[cfg(any(test, feature = "test-hooks"))]

@@ -45,6 +45,10 @@ impl ImageAtlas {
             }
             return;
         }
+        let has_pending = !p.pending.is_empty();
+        let is_deferred = |slot: &crate::slots::Slot| -> bool {
+            has_pending && p.pending.iter().any(|w| w.same_slot(slot.x, slot.y, slot.w))
+        };
         if self.gpu_budget_active() && !self.budget_indices_dirty && !p.is_tail_page() {
             for &key @ (id, _level) in &self.unmanaged_slots {
                 if let Some(slot) = self.slots.get(&key)
@@ -53,6 +57,7 @@ impl ImageAtlas {
                     && slot.upload_rev != 0
                     && slot.x + slot.w <= p.width
                     && slot.y + slot.h <= p.height
+                    && !is_deferred(slot)
                 {
                     out.push((id, slot.upload_rev));
                 }
@@ -65,6 +70,7 @@ impl ImageAtlas {
                 && slot.upload_rev != 0
                 && slot.x + slot.w <= p.width
                 && slot.y + slot.h <= p.height
+                && !is_deferred(slot)
             {
                 out.push((id, slot.upload_rev));
             }

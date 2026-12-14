@@ -100,57 +100,67 @@ impl UploadJob for GpuUploadPayload {
     }
 }
 
-/// LIFO upload queue that prioritizes newest viewport requests during scroll bursts and skips
-/// dropped, superseded, or already-published jobs before any GPU staging work begins.
+#[cfg(not(target_arch = "wasm32"))]
+struct GenEntry { latest: u64, active: usize }
+
+/// LIFO upload queue prioritizing newest viewport requests and keeping generation tracking
+/// strictly O(in_flight_jobs) by pruning entries as each job skips or completes.
 #[cfg(not(target_arch = "wasm32"))]
 struct UploadJobQueue<J> {
     jobs: VecDeque<J>,
-    latest_gen: HashMap<(u64, Option<usize>), u64>,
+    tracked: HashMap<(u64, Option<usize>), GenEntry>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl<J> Default for UploadJobQueue<J> {
-    fn default() -> Self { Self { jobs: VecDeque::new(), latest_gen: HashMap::new() } }
+    fn default() -> Self { Self { jobs: VecDeque::new(), tracked: HashMap::new() } }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl<J: UploadJob> UploadJobQueue<J> {
     fn push(&mut self, job: J) {
         let (key, generation) = (job.dedup_key(), job.generation());
-        self.latest_gen.entry(key).and_modify(|c| *c = (*c).max(generation)).or_insert(generation);
+        let e = self.tracked.entry(key).or_insert(GenEntry { latest: generation, active: 0 });
+        e.latest = e.latest.max(generation);
+        e.active += 1;
         self.jobs.push_back(job);
     }
 
-    fn pop_lifo_batch(
-        &mut self,
-        device_key: u64,
-        max_jobs: usize,
-        batch: &mut Vec<J>,
-        skipped: &mut Vec<J>,
-    ) {
+    fn release_key(&mut self, key: (u64, Option<usize>)) {
+        if let Some(e) = self.tracked.get_mut(&key) {
+            e.active = e.active.saturating_sub(1);
+            if e.active == 0 { self.tracked.remove(&key); }
+        }
+    }
+
+    fn pop_lifo_batch(&mut self, device_key: u64, max_jobs: usize, batch: &mut Vec<J>, skipped: &mut Vec<J>) {
         while batch.len() < max_jobs {
             let Some(job) = self.jobs.pop_back() else { break };
             let (key, generation) = (job.dedup_key(), job.generation());
             let stale = !job.is_alive()
-                || self.latest_gen.get(&key).is_some_and(|&latest| generation < latest)
+                || self.tracked.get(&key).is_some_and(|e| generation < e.latest)
                 || batch.iter().any(|b| b.dedup_key() == key && b.generation() >= generation)
                 || job.is_already_published(device_key);
-            if stale { skipped.push(job); } else { batch.push(job); }
+            if stale { self.release_key(key); skipped.push(job); } else { batch.push(job); }
+        }
+    }
+
+    fn finish_keys(&mut self, keys: impl IntoIterator<Item = (u64, Option<usize>)>) {
+        for key in keys { self.release_key(key); }
+        let cap = self.tracked.capacity();
+        if cap > 64 && self.tracked.len().saturating_mul(4) < cap {
+            self.tracked.shrink_to(self.tracked.len().saturating_mul(2).max(64));
         }
     }
 
     #[inline]
     fn is_empty(&self) -> bool { self.jobs.is_empty() }
 
-    fn clear_latest_if_idle(&mut self) {
-        if self.jobs.is_empty() {
-            self.latest_gen.clear();
-            if self.latest_gen.capacity() > 64 { self.latest_gen.shrink_to(64); }
-        }
-    }
+    #[cfg(test)]
+    fn tracked_len(&self) -> usize { self.tracked.len() }
 
     fn take_all(&mut self) -> VecDeque<J> {
-        self.latest_gen.clear();
+        self.tracked.clear();
         std::mem::take(&mut self.jobs)
     }
 }
@@ -659,9 +669,6 @@ fn worker_loop(worker: Arc<ImageUploadWorker>) {
             st.queue
                 .pop_lifo_batch(device_key, MAX_BATCH_JOBS, &mut batch, &mut skipped);
             if batch.is_empty() && st.queue.is_empty() {
-                if st.active_workers <= 1 {
-                    st.queue.clear_latest_if_idle();
-                }
                 active.release_locked(&mut st);
                 true
             } else {
@@ -671,19 +678,17 @@ fn worker_loop(worker: Arc<ImageUploadWorker>) {
         for stale in skipped.drain(..) {
             stale.cancel(device_key);
         }
-        if should_exit {
-            return;
-        }
-        if batch.is_empty() {
-            continue;
-        }
+        if should_exit { return; }
+        if batch.is_empty() { continue; }
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             encode::upload_batch(&worker, &device, &queue, &batch);
         }));
+        {
+            let mut st = worker.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.queue.finish_keys(batch.iter().map(UploadJob::dedup_key));
+        }
         if res.is_err() {
-            for p in &batch {
-                p.cancel(device_key);
-            }
+            for p in &batch { p.cancel(device_key); }
         }
     }
 }

@@ -664,15 +664,14 @@ impl ImageAtlas {
             if old.touched {
                 self.deferred_this_frame.push((old.page, old.x, old.y, old.w));
             } else {
-                let freed_at = if old.shown { self.frame } else { old.last_frame };
-                self.pages[old.page].free_rect_at(old.x, old.y, old.w, freed_at);
+                self.pages[old.page].free_rect(old.x, old.y, old.w);
             }
         } else if let Some((cur_page, cur_y)) = self.slots.get(&key).and_then(|s| (s.relocate && !s.touched).then_some((s.page, s.y))) {
             let moved = if cur_page >= IMAGE_ATLAS_MAX_PAGES {
                 self.try_allocate_within(w, h, IMAGE_ATLAS_MAX_PAGES, true)
             } else {
                 self.pages[cur_page]
-                    .allocate_below_at(w, h, cur_y, self.frame)
+                    .allocate_below(w, h, cur_y)
                     .map(|(x, y, d)| (cur_page, x, y, d))
             };
             if let Some((page, x, y, disjoint)) = moved {
@@ -681,7 +680,7 @@ impl ImageAtlas {
                     if old.shown {
                         self.deferred_prev_frame.push((old.page, old.x, old.y, old.w));
                     } else {
-                        self.pages[old.page].free_rect_at(old.x, old.y, old.w, old.last_frame);
+                        self.pages[old.page].free_rect(old.x, old.y, old.w);
                     }
                 }
                 self.insert_indexed_slot(key, Slot {

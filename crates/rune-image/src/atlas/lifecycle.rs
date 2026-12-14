@@ -24,7 +24,7 @@ impl ImageAtlas {
         self.frame = self.frame.saturating_add(1);
         if !self.deferred_prev_frame.is_empty() {
             for (page, x, y, w) in self.deferred_prev_frame.drain(..) {
-                if let Some(p) = self.pages.get_mut(page) { p.free_rect_at(x, y, w, frame); }
+                if let Some(p) = self.pages.get_mut(page) { p.free_rect(x, y, w); }
             }
         }
         let mut reloads = Vec::new();
@@ -47,8 +47,7 @@ impl ImageAtlas {
                     shown_slots.push(key);
                 }
             } else {
-                let freed_at = if s.shown || s.touched { frame } else { s.last_frame };
-                pages[s.page].free_rect_at(s.x, s.y, s.w, freed_at);
+                pages[s.page].free_rect(s.x, s.y, s.w);
                 Self::collect_gpu_only_reload(s, &mut reloads);
                 dropped.push((key, s.page));
             }
@@ -122,17 +121,15 @@ impl ImageAtlas {
         if self.gpu_budget_active() {
             return self.rest_budgeted();
         }
-        let frame = self.frame;
         for (page, x, y, w) in self.deferred_prev_frame.drain(..).chain(self.deferred_this_frame.drain(..)) {
-            if let Some(p) = self.pages.get_mut(page) { p.free_rect_at(x, y, w, frame); }
+            if let Some(p) = self.pages.get_mut(page) { p.free_rect(x, y, w); }
         }
         let mut reloads = Vec::new();
         let Self { pages, slots, .. } = self;
         slots.retain(pages, |_, s, pages| {
             let keep = s.shown && s.live.strong_count() > 0;
             if !keep {
-                let freed_at = if s.shown || s.touched { frame } else { s.last_frame };
-                pages[s.page].free_rect_at(s.x, s.y, s.w, freed_at);
+                pages[s.page].free_rect(s.x, s.y, s.w);
                 Self::collect_gpu_only_reload(s, &mut reloads);
             }
             keep
@@ -344,7 +341,7 @@ impl ImageAtlas {
         slots.retain(pages, |_, s, pages| {
             let keep = s.shown || s.touched;
             if !keep {
-                pages[s.page].free_rect_at(s.x, s.y, s.w, s.last_frame);
+                pages[s.page].free_rect(s.x, s.y, s.w);
                 Self::collect_gpu_only_reload(s, &mut reloads);
             } else if s.live.strong_count() == 0 {
                 if unrecoverable.is_empty() {
@@ -459,9 +456,8 @@ impl ImageAtlas {
             if !over(self.slots.len(), bytes, active) { break; }
             if let Some(s) = self.remove_indexed_slot(&key) {
                 Self::collect_gpu_only_reload(&s, reloads);
-                let freed_at = if s.touched { self.frame } else { s.last_frame };
                 let page = &mut self.pages[s.page];
-                page.free_rect_at(s.x, s.y, s.w, freed_at);
+                page.free_rect(s.x, s.y, s.w);
                 if !deferred.get(s.page).copied().unwrap_or(false) && page.live_slots == 0 {
                     bytes -= page.pixel_bytes();
                     active -= usize::from(page.is_active());

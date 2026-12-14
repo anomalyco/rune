@@ -4,11 +4,6 @@ use rune_core::machine::Effects;
 
 use crate::pixels::{IMAGE_ATLAS_SIZE, IMAGE_PAGE_START_ROWS};
 
-/// Minimum frames a freed shelf span must stay unallocated before direct `replaceRegion` reuse
-/// is considered GPU-disjoint (`> 4` comfortably clears triple-buffered Metal/DX12/Vulkan
-/// in-flight frames).
-pub(crate) const IN_FLIGHT_GPU_FRAMES: u64 = 4;
-
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum ShelfShrinkState {
     #[default]
@@ -75,9 +70,11 @@ impl ShelfShrinkState {
 
 /// Horizontal free span `[x0, x1)` within a shelf band.
 ///
-/// `freed_after == None` marks virgin texels never allocated since page creation/recreation;
-/// `Some(frame)` marks the last atlas frame on which any slot occupying these texels could have
-/// been sampled by the GPU (`u64::MAX` conservatively marks an unknown/always-hot free).
+/// `freed_after == None` marks virgin texels never allocated on the current GPU texture;
+/// `Some(serial)` marks the page's monotonic free serial when the slot occupying these texels was
+/// freed (`u64::MAX` conservatively marks an unretirable always-hot free). A span is provably
+/// GPU-disjoint once `serial <= retired_serial`, where `retired_serial` only advances after a real
+/// GPU submission fence completes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct FreeSpan {
     x0: u32,
@@ -86,10 +83,10 @@ struct FreeSpan {
 }
 
 #[inline]
-fn is_span_cold(freed_after: Option<u64>, current_frame: u64) -> bool {
+fn is_span_cold(freed_after: Option<u64>, retired_serial: u64) -> bool {
     match freed_after {
         None => true,
-        Some(f) => current_frame != u64::MAX && current_frame.saturating_sub(f) > IN_FLIGHT_GPU_FRAMES,
+        Some(serial) => serial <= retired_serial && serial != u64::MAX,
     }
 }
 
@@ -104,9 +101,9 @@ fn max_freed_after(a: Option<u64>, b: Option<u64>) -> Option<u64> {
 struct Band {
     y: u32,
     h: u32,
-    /// Sorted, non-overlapping free horizontal spans `[x0, x1)` with per-span GPU cool-down age.
-    /// Adjacent spans with matching `freed_after` coalesce; virgin (`None`) stays distinct from
-    /// hot freed spans so fresh allocations avoid recently sampled holes.
+    /// Sorted, non-overlapping free horizontal spans `[x0, x1)` with per-span GPU retirement
+    /// serials. Adjacent spans with matching `freed_after` coalesce; virgin (`None`) stays
+    /// distinct from unretired freed spans so GPU-backed allocations avoid hot holes.
     free: Vec<FreeSpan>,
     /// Live slots (plus any mid-frame deferred-free rects) currently occupying this band.
     live: u32,
@@ -119,15 +116,34 @@ impl Band {
     }
 }
 
-#[derive(Default)]
 pub(crate) struct Shelves {
     bands: Vec<Band>,
     /// Rows occupied from `0..used_rows` on a shelf page, or `0`/`h` on a standalone page.
     used_rows: u32,
     /// High-water row below which texels are provably virgin on the current GPU texture.
     virgin_from_y: u32,
-    /// Latest frame after which any popped trailing band in `used_rows..virgin_from_y` was freed.
+    /// Highest free serial across any popped trailing bands or reset/freed standalone rows.
     tail_freed_after: Option<u64>,
+    /// Next monotonic free serial stamped onto newly freed spans (starts at `1`).
+    current_serial: u64,
+    /// Highest free serial stamped onto any span on this page (`>= current_serial` means unsealed).
+    max_freed_serial: u64,
+    /// Highest free serial proven retired by a completed GPU submission fence (`0` initially).
+    retired_serial: u64,
+}
+
+impl Default for Shelves {
+    fn default() -> Self {
+        Self {
+            bands: Vec::new(),
+            used_rows: 0,
+            virgin_from_y: 0,
+            tail_freed_after: None,
+            current_serial: 1,
+            max_freed_serial: 0,
+            retired_serial: 0,
+        }
+    }
 }
 
 impl Shelves {
@@ -138,6 +154,42 @@ impl Shelves {
     /// Sum of heights of active (`live > 0`) bands on this shelf page.
     pub(crate) fn live_rows(&self) -> u32 {
         self.bands.iter().filter(|b| b.live > 0).map(|b| b.h).sum()
+    }
+
+    /// Whether this page has freed spans not yet sealed into a GPU completion fence.
+    #[inline]
+    pub(crate) fn has_unsealed_frees(&self) -> bool {
+        self.max_freed_serial >= self.current_serial && self.current_serial < u64::MAX
+    }
+
+    /// Seals all frees stamped at `self.current_serial` and advances `current_serial` so future
+    /// frees require a newer GPU fence. Returns the sealed serial when any unsealed frees existed.
+    pub(crate) fn seal_free_serial(&mut self) -> Option<u64> {
+        if !self.has_unsealed_frees() {
+            return None;
+        }
+        let sealed = self.current_serial;
+        self.current_serial = self.current_serial.saturating_add(1);
+        Some(sealed)
+    }
+
+    /// Advances the proven-completed GPU retirement serial monotonically.
+    #[inline]
+    pub(crate) fn advance_retired_serial(&mut self, completed: u64) {
+        if completed != u64::MAX {
+            self.retired_serial = self.retired_serial.max(completed);
+        }
+    }
+
+    /// Marks every previously freed span retired after swapping in an idle/fresh GPU texture
+    /// (`uses == 0`), advancing `current_serial` so any subsequent frees stay hot until fenced.
+    pub(crate) fn retire_all_frees(&mut self) {
+        if self.max_freed_serial != u64::MAX {
+            if self.max_freed_serial >= self.current_serial && self.current_serial < u64::MAX {
+                self.current_serial = self.max_freed_serial.saturating_add(1);
+            }
+            self.retired_serial = self.retired_serial.max(self.max_freed_serial);
+        }
     }
 
     /// Removes empty bands (`live == 0`) and slides active bands up contiguously from `y = 0`,
@@ -177,26 +229,41 @@ impl Shelves {
             return false;
         }
         self.bands.iter().take_while(|b| b.y < max_y).any(|b| {
-            b.h >= h && (b.live == 0 || find_span_run(&b.free, w, false, 0).is_some())
+            b.h >= h && (b.live == 0 || find_span_run(&b.free, w, false, self.retired_serial).is_some())
         })
     }
 
-    /// Resets shelf bands on an existing GPU texture whose texels may still be sampled by frames
-    /// up to `freed_after`, keeping all reused regions marked hot until `> IN_FLIGHT_GPU_FRAMES`
-    /// frames elapse.
-    pub(crate) fn reset_with_freed_after(&mut self, freed_after: Option<u64>) {
+    /// Resets shelf bands on an existing GPU texture, folding every existing active/empty band's
+    /// free spans, every surviving live band (`self.current_serial`), and `self.tail_freed_after`
+    /// so no hot span can ever be forgotten across a page reset.
+    pub(crate) fn reset_with_current_serial(&mut self) {
         let prev_high = self.virgin_from_y.max(self.used_rows);
+        let mut max_serial = self.tail_freed_after;
+        for band in &self.bands {
+            for span in &band.free {
+                max_serial = max_freed_after(max_serial, span.freed_after);
+            }
+            if band.live > 0 {
+                max_serial = max_freed_after(max_serial, Some(self.current_serial));
+            }
+        }
         self.bands.clear();
         self.used_rows = 0;
         self.virgin_from_y = prev_high;
-        self.tail_freed_after = max_freed_after(self.tail_freed_after, freed_after);
+        self.tail_freed_after = max_serial;
+        if let Some(s) = max_serial
+            && s != u64::MAX
+        {
+            self.max_freed_serial = self.max_freed_serial.max(s);
+        }
     }
 
-    /// Resets per-span GPU cool-down tracking after a page texture is recreated from scratch
+    /// Resets per-span GPU retirement tracking after a page texture is recreated from scratch
     /// (e.g. `shrink_to_fit_rows` with `full_upload = true`).
     pub(crate) fn reset_virgin_after_recreate(&mut self) {
         self.virgin_from_y = self.used_rows;
         self.tail_freed_after = None;
+        self.retire_all_frees();
         for band in &mut self.bands {
             for span in &mut band.free {
                 span.freed_after = None;
@@ -210,6 +277,9 @@ impl Shelves {
         self.used_rows = 0;
         self.virgin_from_y = 0;
         self.tail_freed_after = None;
+        self.current_serial = 1;
+        self.max_freed_serial = 0;
+        self.retired_serial = 0;
     }
 
     pub(crate) fn heap_bytes(&self) -> usize {
@@ -223,10 +293,26 @@ impl Shelves {
     }
 
     pub(super) fn alloc_standalone(&mut self, page_w: u32, page_h: u32, w: u32, h: u32) -> Option<(u32, u32)> {
+        self.alloc_standalone_checked(page_w, page_h, w, h).map(|(x, y, _)| (x, y))
+    }
+
+    /// Exact-size non-shelf allocation respecting GPU fence retirement when reusing a freed page.
+    pub(super) fn alloc_standalone_checked(
+        &mut self,
+        page_w: u32,
+        page_h: u32,
+        w: u32,
+        h: u32,
+    ) -> Option<(u32, u32, bool)> {
         if self.used_rows == 0 && w == page_w && h == page_h {
+            let disjoint = if self.virgin_from_y == 0 {
+                true
+            } else {
+                is_span_cold(self.tail_freed_after, self.retired_serial)
+            };
             self.used_rows = h;
             self.virgin_from_y = self.virgin_from_y.max(h);
-            Some((0, 0))
+            Some((0, 0, disjoint))
         } else {
             None
         }
@@ -236,11 +322,16 @@ impl Shelves {
         self.alloc_shelf_bounded(w, h, IMAGE_ATLAS_SIZE, IMAGE_ATLAS_SIZE)
     }
 
-    /// Allocates `(w, h)` on a standard `IMAGE_ATLAS_SIZE` shelf page at `current_frame`,
-    /// preferring virgin or cold (`age > IN_FLIGHT_GPU_FRAMES`) spans and returning
-    /// `(x, y, disjoint)`.
-    pub(crate) fn alloc_shelf_at(&mut self, w: u32, h: u32, current_frame: u64) -> Option<(u32, u32, bool)> {
-        self.alloc_shelf_bounded_at(w, h, IMAGE_ATLAS_SIZE, IMAGE_ATLAS_SIZE, current_frame)
+    /// Allocates `(w, h)` on a standard `IMAGE_ATLAS_SIZE` shelf page, returning `(x, y, disjoint)`.
+    /// When `prefer_cold` is true (`Backing::Gpu`), prefers virgin or fence-retired spans before
+    /// reusing hot spans.
+    pub(crate) fn alloc_shelf_checked(
+        &mut self,
+        w: u32,
+        h: u32,
+        prefer_cold: bool,
+    ) -> Option<(u32, u32, bool)> {
+        self.alloc_shelf_bounded_checked(w, h, IMAGE_ATLAS_SIZE, IMAGE_ATLAS_SIZE, prefer_cold)
     }
 
     /// Allocates `(w, h)` within a fixed `page_w × page_h` shelf surface (used for both standard
@@ -252,60 +343,62 @@ impl Shelves {
         page_w: u32,
         page_h: u32,
     ) -> Option<(u32, u32)> {
-        self.alloc_shelf_bounded_at(w, h, page_w, page_h, 0).map(|(x, y, _)| (x, y))
+        self.alloc_shelf_bounded_checked(w, h, page_w, page_h, false)
+            .map(|(x, y, _)| (x, y))
     }
 
-    /// Allocates `(w, h)` within `page_w × page_h` at `current_frame`, returning `(x, y, disjoint)`
-    /// where `disjoint == true` guarantees the returned rectangle overlaps neither any live slot
-    /// nor any slot freed within the last `IN_FLIGHT_GPU_FRAMES` frames.
-    pub(crate) fn alloc_shelf_bounded_at(
+    /// Allocates `(w, h)` within `page_w × page_h`, returning `(x, y, disjoint)` where
+    /// `disjoint == true` guarantees the returned rectangle overlaps neither any live slot nor any
+    /// unretired freed span (`freed_after > retired_serial`).
+    pub(crate) fn alloc_shelf_bounded_checked(
         &mut self,
         w: u32,
         h: u32,
         page_w: u32,
         page_h: u32,
-        current_frame: u64,
+        prefer_cold: bool,
     ) -> Option<(u32, u32, bool)> {
         if w == 0 || h == 0 || w > page_w || h > page_h {
             return None;
         }
         let max_tight = h.saturating_mul(2).max(h.saturating_add(32));
-        // 1. Cold/virgin best-height active band within a tight height envelope.
-        if let Some((bi, lo, hi)) = self.find_active_band(w, h, max_tight, true, current_frame) {
-            return Some(self.take_from_band_run(bi, lo, hi, w, current_frame));
-        }
-        // 2. Cold/virgin smallest coalesced empty band tall enough.
-        if let Some(bi) = self.find_empty_band(h, u32::MAX, true, current_frame) {
-            return Some(self.split_empty_band_bounded(bi, w, h, page_w, current_frame));
-        }
-        // 3. Append a new band below `used_rows` when those rows are virgin or cold.
         let append_freed = if self.used_rows >= self.virgin_from_y {
             None
         } else {
             self.tail_freed_after
         };
-        if self.used_rows.saturating_add(h) <= page_h && is_span_cold(append_freed, current_frame) {
-            return Some(self.append_band(w, h, page_w, append_freed, current_frame));
+        if prefer_cold {
+            // 1. Cold/virgin best-height active band within a tight height envelope.
+            if let Some((bi, lo, hi)) = self.find_active_band(w, h, max_tight, true) {
+                return Some(self.take_from_band_run(bi, lo, hi, w));
+            }
+            // 2. Cold/virgin smallest coalesced empty band tall enough.
+            if let Some(bi) = self.find_empty_band(h, u32::MAX, true) {
+                return Some(self.split_empty_band_bounded(bi, w, h, page_w));
+            }
+            // 3. Append a new band below `used_rows` when those rows are virgin or retired.
+            if self.used_rows.saturating_add(h) <= page_h
+                && is_span_cold(append_freed, self.retired_serial)
+            {
+                return Some(self.append_band(w, h, page_w, append_freed));
+            }
+            // 4. Cold/virgin fallback active band when no virgin/cold vertical room remains.
+            if let Some((bi, lo, hi)) = self.find_active_band(w, h, page_h, true) {
+                return Some(self.take_from_band_run(bi, lo, hi, w));
+            }
         }
-        // 4. Cold/virgin fallback active band when no virgin/cold vertical room remains.
-        if let Some((bi, lo, hi)) = self.find_active_band(w, h, page_h, true, current_frame) {
-            return Some(self.take_from_band_run(bi, lo, hi, w, current_frame));
+        // Standard / hot fallback order (returns exact `disjoint` based on `retired_serial`).
+        if let Some((bi, lo, hi)) = self.find_active_band(w, h, max_tight, false) {
+            return Some(self.take_from_band_run(bi, lo, hi, w));
         }
-        // 5. Hot tight active band (requires `disjoint = false` GPU sync / ring rotation).
-        if let Some((bi, lo, hi)) = self.find_active_band(w, h, max_tight, false, current_frame) {
-            return Some(self.take_from_band_run(bi, lo, hi, w, current_frame));
+        if let Some(bi) = self.find_empty_band(h, u32::MAX, false) {
+            return Some(self.split_empty_band_bounded(bi, w, h, page_w));
         }
-        // 6. Hot smallest empty band.
-        if let Some(bi) = self.find_empty_band(h, u32::MAX, false, current_frame) {
-            return Some(self.split_empty_band_bounded(bi, w, h, page_w, current_frame));
-        }
-        // 7. Hot append below `used_rows` (reusing recently popped tail rows).
         if self.used_rows.saturating_add(h) <= page_h {
-            return Some(self.append_band(w, h, page_w, append_freed, current_frame));
+            return Some(self.append_band(w, h, page_w, append_freed));
         }
-        // 8. Hot fallback active band.
-        if let Some((bi, lo, hi)) = self.find_active_band(w, h, page_h, false, current_frame) {
-            return Some(self.take_from_band_run(bi, lo, hi, w, current_frame));
+        if let Some((bi, lo, hi)) = self.find_active_band(w, h, page_h, false) {
+            return Some(self.take_from_band_run(bi, lo, hi, w));
         }
         None
     }
@@ -316,7 +409,6 @@ impl Shelves {
         h: u32,
         page_w: u32,
         freed_after: Option<u64>,
-        current_frame: u64,
     ) -> (u32, u32, bool) {
         let y = self.used_rows;
         let mut free = Vec::new();
@@ -326,36 +418,28 @@ impl Shelves {
         self.bands.push(Band { y, h, free, live: 1 });
         self.used_rows = y + h;
         self.virgin_from_y = self.virgin_from_y.max(self.used_rows);
-        (0, y, is_span_cold(freed_after, current_frame))
+        (0, y, is_span_cold(freed_after, self.retired_serial))
     }
 
-    pub(super) fn free_at(&mut self, is_shelf: bool, x: u32, y: u32, w: u32, freed_after_frame: u64) {
-        self.free_bounded_at(is_shelf, x, y, w, IMAGE_ATLAS_SIZE, freed_after_frame);
+    pub(super) fn free(&mut self, is_shelf: bool, x: u32, y: u32, w: u32) {
+        self.free_bounded(is_shelf, x, y, w, IMAGE_ATLAS_SIZE);
     }
 
     pub(super) fn free_bounded(&mut self, is_shelf: bool, x: u32, y: u32, w: u32, page_w: u32) {
-        self.free_bounded_at(is_shelf, x, y, w, page_w, u64::MAX);
-    }
-
-    pub(super) fn free_bounded_at(
-        &mut self,
-        is_shelf: bool,
-        x: u32,
-        y: u32,
-        w: u32,
-        page_w: u32,
-        freed_after_frame: u64,
-    ) {
+        let serial = self.current_serial;
+        if serial != u64::MAX {
+            self.max_freed_serial = self.max_freed_serial.max(serial);
+        }
         if !is_shelf {
             self.used_rows = 0;
-            self.tail_freed_after = max_freed_after(self.tail_freed_after, Some(freed_after_frame));
+            self.tail_freed_after = max_freed_after(self.tail_freed_after, Some(serial));
             return;
         }
         let Ok(idx) = self.bands.binary_search_by_key(&y, |b| b.y) else { return; };
         let band = &mut self.bands[idx];
         band.live = band.live.saturating_sub(1);
         if band.live == 0 {
-            let band_freed = max_freed_after(band.empty_freed_after(), Some(freed_after_frame));
+            let band_freed = max_freed_after(band.empty_freed_after(), Some(serial));
             band.free.clear();
             band.free.push(FreeSpan { x0: 0, x1: page_w, freed_after: band_freed });
             if idx + 1 < self.bands.len() && self.bands[idx + 1].live == 0 {
@@ -386,7 +470,7 @@ impl Shelves {
             return;
         }
         let (lo, hi) = (x, x + w);
-        let freed = Some(freed_after_frame);
+        let freed = Some(serial);
         let pos = band.free.partition_point(|s| s.x0 < lo);
         let merge_prev = pos > 0 && band.free[pos - 1].x1 == lo && band.free[pos - 1].freed_after == freed;
         let merge_next = pos < band.free.len() && band.free[pos].x0 == hi && band.free[pos].freed_after == freed;
@@ -399,8 +483,8 @@ impl Shelves {
             (false, true) => band.free[pos].x0 = lo,
             (false, false) => band.free.insert(pos, FreeSpan { x0: lo, x1: hi, freed_after: freed }),
         }
-        if band.free.len() > 8 && freed_after_frame != u64::MAX {
-            coalesce_adjacent_cold(&mut band.free, freed_after_frame);
+        if band.free.len() > 8 {
+            coalesce_adjacent_cold(&mut band.free, self.retired_serial);
         }
     }
 
@@ -410,12 +494,11 @@ impl Shelves {
         w: u32,
         h: u32,
         page_w: u32,
-        current_frame: u64,
     ) -> (u32, u32, bool) {
         let y = self.bands[bi].y;
         let rem = self.bands[bi].h - h;
         let freed_after = self.bands[bi].empty_freed_after();
-        let disjoint = is_span_cold(freed_after, current_frame);
+        let disjoint = is_span_cold(freed_after, self.retired_serial);
         self.bands[bi].h = h;
         self.bands[bi].live = 1;
         self.bands[bi].free.clear();
@@ -434,77 +517,57 @@ impl Shelves {
     }
 
     /// Allocates `(w, h)` strictly above `max_y` (`y < max_y`) without appending new rows below
-    /// `used_rows`, packing relocated high-`y` slots down into lower active or empty bands
-    /// (preferring cold/virgin spans).
-    pub(super) fn alloc_shelf_below_at(
+    /// `used_rows`, packing relocated high-`y` slots down into lower active or empty bands.
+    pub(super) fn alloc_shelf_below_checked(
         &mut self,
         w: u32,
         h: u32,
         max_y: u32,
-        current_frame: u64,
+        prefer_cold: bool,
     ) -> Option<(u32, u32, bool)> {
         if w == 0 || h == 0 || w > IMAGE_ATLAS_SIZE || h > IMAGE_ATLAS_SIZE || max_y == 0 {
             return None;
         }
         let max_tight = h.saturating_mul(2).max(h.saturating_add(32));
-        for cold_only in [true, false] {
+        let passes: &[bool] = if prefer_cold { &[true, false] } else { &[false] };
+        for &cold_only in passes {
             if let Some((bi, lo, hi)) =
-                self.find_active_band_below(w, h, max_tight, max_y, cold_only, current_frame)
+                self.find_active_band_below(w, h, max_tight, max_y, cold_only)
             {
-                return Some(self.take_from_band_run(bi, lo, hi, w, current_frame));
+                return Some(self.take_from_band_run(bi, lo, hi, w));
             }
-            if let Some(bi) = self.find_empty_band_first_below(h, max_y, cold_only, current_frame) {
-                return Some(self.split_empty_band_bounded(
-                    bi,
-                    w,
-                    h,
-                    IMAGE_ATLAS_SIZE,
-                    current_frame,
-                ));
+            if let Some(bi) = self.find_empty_band_first_below(h, max_y, cold_only) {
+                return Some(self.split_empty_band_bounded(bi, w, h, IMAGE_ATLAS_SIZE));
             }
             if let Some((bi, lo, hi)) =
-                self.find_active_band_below(w, h, IMAGE_ATLAS_SIZE, max_y, cold_only, current_frame)
+                self.find_active_band_below(w, h, IMAGE_ATLAS_SIZE, max_y, cold_only)
             {
-                return Some(self.take_from_band_run(bi, lo, hi, w, current_frame));
+                return Some(self.take_from_band_run(bi, lo, hi, w));
             }
         }
         None
     }
 
-    fn find_empty_band(
-        &self,
-        h: u32,
-        max_y: u32,
-        cold_only: bool,
-        current_frame: u64,
-    ) -> Option<usize> {
+    fn find_empty_band(&self, h: u32, max_y: u32, cold_only: bool) -> Option<usize> {
+        let retired = self.retired_serial;
         self.bands
             .iter()
             .enumerate()
             .take_while(|(_, b)| b.y < max_y)
             .filter(|(_, b)| {
-                b.live == 0
-                    && b.h >= h
-                    && (!cold_only || is_span_cold(b.empty_freed_after(), current_frame))
+                b.live == 0 && b.h >= h && (!cold_only || is_span_cold(b.empty_freed_after(), retired))
             })
             .min_by_key(|(_, b)| b.h)
             .map(|(i, _)| i)
     }
 
-    fn find_empty_band_first_below(
-        &self,
-        h: u32,
-        max_y: u32,
-        cold_only: bool,
-        current_frame: u64,
-    ) -> Option<usize> {
+    fn find_empty_band_first_below(&self, h: u32, max_y: u32, cold_only: bool) -> Option<usize> {
+        let retired = self.retired_serial;
         self.bands
             .iter()
             .take_while(|b| b.y < max_y)
             .position(|b| {
-                b.live == 0
-                    && b.h >= h
-                    && (!cold_only || is_span_cold(b.empty_freed_after(), current_frame))
+                b.live == 0 && b.h >= h && (!cold_only || is_span_cold(b.empty_freed_after(), retired))
             })
     }
 
@@ -514,9 +577,8 @@ impl Shelves {
         h: u32,
         max_h: u32,
         cold_only: bool,
-        current_frame: u64,
     ) -> Option<(usize, usize, usize)> {
-        self.find_active_band_below(w, h, max_h, u32::MAX, cold_only, current_frame)
+        self.find_active_band_below(w, h, max_h, u32::MAX, cold_only)
     }
 
     fn find_active_band_below(
@@ -526,15 +588,15 @@ impl Shelves {
         max_h: u32,
         max_y: u32,
         cold_only: bool,
-        current_frame: u64,
     ) -> Option<(usize, usize, usize)> {
+        let retired = self.retired_serial;
         self.bands
             .iter()
             .enumerate()
             .take_while(|(_, b)| b.y < max_y)
             .filter(|(_, b)| b.live > 0 && b.h >= h && b.h <= max_h)
             .filter_map(|(bi, b)| {
-                let (lo, hi) = find_span_run(&b.free, w, cold_only, current_frame)?;
+                let (lo, hi) = find_span_run(&b.free, w, cold_only, retired)?;
                 Some((bi, lo, hi, b.h - h))
             })
             .min_by_key(|&(_, _, _, waste)| waste)
@@ -547,8 +609,8 @@ impl Shelves {
         lo: usize,
         hi: usize,
         w: u32,
-        current_frame: u64,
     ) -> (u32, u32, bool) {
+        let retired = self.retired_serial;
         let band = &mut self.bands[bi];
         let x0 = band.free[lo].x0;
         let end = x0 + w;
@@ -556,7 +618,7 @@ impl Shelves {
         for span in &band.free[lo..=hi] {
             max_freed = max_freed_after(max_freed, span.freed_after);
         }
-        let disjoint = is_span_cold(max_freed, current_frame);
+        let disjoint = is_span_cold(max_freed, retired);
         if band.free[hi].x1 == end {
             band.free.drain(lo..=hi);
         } else {
@@ -571,16 +633,16 @@ impl Shelves {
 }
 
 /// Finds the first contiguous run `lo..=hi` of adjacent spans in `free` whose combined width is
-/// `>= w`, requiring every span in the run to be cold/virgin when `cold_only` is true.
+/// `>= w`, requiring every span in the run to be virgin or retired when `cold_only` is true.
 fn find_span_run(
     free: &[FreeSpan],
     w: u32,
     cold_only: bool,
-    current_frame: u64,
+    retired_serial: u64,
 ) -> Option<(usize, usize)> {
     let mut i = 0;
     while i < free.len() {
-        if cold_only && !is_span_cold(free[i].freed_after, current_frame) {
+        if cold_only && !is_span_cold(free[i].freed_after, retired_serial) {
             i += 1;
             continue;
         }
@@ -592,7 +654,7 @@ fn find_span_run(
             }
             if j + 1 < free.len()
                 && free[j].x1 == free[j + 1].x0
-                && (!cold_only || is_span_cold(free[j + 1].freed_after, current_frame))
+                && (!cold_only || is_span_cold(free[j + 1].freed_after, retired_serial))
             {
                 j += 1;
             } else {
@@ -616,13 +678,13 @@ fn coalesce_adjacent_matching(free: &mut Vec<FreeSpan>) {
     }
 }
 
-fn coalesce_adjacent_cold(free: &mut Vec<FreeSpan>, ref_frame: u64) {
+fn coalesce_adjacent_cold(free: &mut Vec<FreeSpan>, retired_serial: u64) {
     let mut i = 0;
     while i + 1 < free.len() {
         if free[i].x1 == free[i + 1].x0
             && let (Some(a), Some(b)) = (free[i].freed_after, free[i + 1].freed_after)
-            && is_span_cold(Some(a), ref_frame)
-            && is_span_cold(Some(b), ref_frame)
+            && is_span_cold(Some(a), retired_serial)
+            && is_span_cold(Some(b), retired_serial)
         {
             free[i].x1 = free[i + 1].x1;
             free[i].freed_after = Some(a.max(b));

@@ -34,8 +34,6 @@ mod bands;
 mod pending;
 mod tail;
 
-#[cfg(test)]
-pub(crate) use bands::IN_FLIGHT_GPU_FRAMES;
 pub(crate) use bands::{ShelfShrinkEffect, ShelfShrinkEvent, ShelfShrinkState, Shelves};
 pub(crate) use pending::{DeferredGpuOnlyRelease, DeferredGpuOnlyTarget, PendingData, PendingWrite};
 pub use tail::{SharedTailPageRef, TailPageMeta, TailShelfAllocator, tail_page_dimensions, tail_page_logical_bytes};
@@ -543,28 +541,15 @@ impl ImagePage {
     }
 
     pub(crate) fn free_rect(&mut self, x: u32, y: u32, w: u32) {
-        self.free_rect_at(x, y, w, u64::MAX);
-    }
-
-    pub(crate) fn free_rect_at(&mut self, x: u32, y: u32, w: u32, freed_after_frame: u64) {
         if self.active {
             if self.shared_tail.is_none() {
                 match self.tail {
-                    Some(TailPageMeta::Rgba8) => {
-                        self.shelves.free_bounded_at(true, x, y, w, self.width, freed_after_frame);
-                    }
+                    Some(TailPageMeta::Rgba8) => self.shelves.free_bounded(true, x, y, w, self.width),
                     Some(TailPageMeta::Block { format, .. }) => {
                         let (bw, _) = format.block_dimensions();
-                        self.shelves.free_bounded_at(
-                            true,
-                            x,
-                            y,
-                            w.next_multiple_of(bw),
-                            self.width,
-                            freed_after_frame,
-                        );
+                        self.shelves.free_bounded(true, x, y, w.next_multiple_of(bw), self.width);
                     }
-                    None => self.shelves.free_at(self.is_shelf(), x, y, w, freed_after_frame),
+                    None => self.shelves.free(self.is_shelf(), x, y, w),
                 }
             }
             self.has_freed_since_reset = true;
@@ -581,8 +566,8 @@ impl ImagePage {
         self.pending.iter().any(|p| p.data.is_patch())
     }
 
-    pub(crate) fn reset_shelves_at(&mut self, last_used_frame: Option<u64>) {
-        self.shelves.reset_with_freed_after(last_used_frame);
+    pub(crate) fn reset_shelves(&mut self) {
+        self.shelves.reset_with_current_serial();
         self.has_freed_since_reset = false;
         self.pending.clear();
         self.gpu_uploaded = false;
@@ -750,31 +735,17 @@ impl ImagePage {
         shrunk
     }
 
-    pub(crate) fn allocate_below_at(
-        &mut self,
-        w: u32,
-        h: u32,
-        max_y: u32,
-        current_frame: u64,
-    ) -> Option<(u32, u32, bool)> {
+    pub(crate) fn allocate_below(&mut self, w: u32, h: u32, max_y: u32) -> Option<(u32, u32, bool)> {
         if !self.active || !self.is_shelf() { return None; }
-        self.shelves.alloc_shelf_below_at(w, h, max_y, current_frame)
+        self.shelves.alloc_shelf_below_checked(w, h, max_y, self.data.is_empty())
     }
 
-    pub(crate) fn allocate_at(
-        &mut self,
-        w: u32,
-        h: u32,
-        current_frame: u64,
-    ) -> Option<(u32, u32, bool)> {
+    pub(crate) fn allocate(&mut self, w: u32, h: u32) -> Option<(u32, u32, bool)> {
         if !self.active || self.is_standalone_image() || self.is_tail_page() { return None; }
         if !self.is_shelf() {
-            return self
-                .shelves
-                .alloc_standalone(self.width, self.height, w, h)
-                .map(|(x, y)| (x, y, true));
+            return self.shelves.alloc_standalone_checked(self.width, self.height, w, h);
         }
-        let at = self.shelves.alloc_shelf_at(w, h, current_frame)?;
+        let at = self.shelves.alloc_shelf_checked(w, h, self.data.is_empty())?;
         if self.shelves.used_rows() > self.height {
             self.height = self.shelves.used_rows().next_power_of_two().min(IMAGE_ATLAS_SIZE);
             if !self.data.is_empty() {
