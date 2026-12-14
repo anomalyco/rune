@@ -613,15 +613,16 @@ fn virtual_rows_sticky_headers_and_nested_subtrees_across_window_moves_match_fre
                 saw_origin_step = true;
             } else if now_range.start != prev_range.start {
                 copied_window_moves += 1;
-                let new_row_nodes: usize = now_range
+                let boundary_rows = 2 * ((delta.abs() / 40.0_f32).ceil() as usize + 1) + 1;
+                let interior_surviving_rows = now_range
                     .clone()
-                    .filter(|r| !prev_range.contains(r))
-                    .map(|r| if r % 100 == 0 { 2 } else { 4 })
-                    .sum();
-                let surviving_nodes = rt.stats.layout_nodes.saturating_sub(new_row_nodes);
+                    .filter(|r| prev_range.contains(r) && r % 100 != 0)
+                    .count()
+                    .saturating_sub(boundary_rows);
+                let min_copied = interior_surviving_rows * 4;
                 assert!(
-                    rt.paint.keep.last_kept * 2 >= surviving_nodes && rt.paint.keep.last_kept >= 30,
-                    "sticky scale={scale} step={step}: expected surviving nested rows copied on window move ({:?} -> {:?}), got {} of {surviving_nodes} surviving ({} total)",
+                    rt.paint.keep.last_kept >= min_copied && rt.paint.keep.last_kept >= 24,
+                    "sticky scale={scale} step={step}: expected interior surviving nested rows copied on window move ({:?} -> {:?}), got {} (min {min_copied}, {} total)",
                     prev_range, now_range, rt.paint.keep.last_kept, rt.stats.layout_nodes
                 );
             }

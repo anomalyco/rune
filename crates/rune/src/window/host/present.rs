@@ -99,6 +99,59 @@ impl Host {
             .step_retained_pose_only(target_size, atlas_epoch, binding_epoch)
     }
 
+    /// Flushes strictly disjoint offscreen image shelf uploads ahead of a `PoseOnly` pass without
+    /// disarming `PoseOnly`. Fails closed (retiring `pose_plan` so the frame takes the full commit
+    /// path) whenever `dirty_images` may recreate/rebind a bound page texture, overlaps any armed
+    /// instance's sampled slot, or changes renderer pose epochs / plan validity during upload.
+    pub(in crate::window::host) fn flush_disjoint_images_for_pose(
+        &mut self,
+        pose_plan: &mut Option<PosePlan>,
+    ) {
+        if pose_plan.is_none() || self.app.rt().images.dirty_images().is_none() {
+            return;
+        }
+        if !self.app.rt().dirty_images_safe_for_pose_only() {
+            if let Some(plan) = pose_plan.take() {
+                self.retire_failed_retained_frame(
+                    plan.encoded_frame_id,
+                    true,
+                    PoseRejectReason::CompositorOrEffectPass,
+                );
+                self.app.rt_mut().reconcile_retired_pose_frame();
+            }
+            return;
+        }
+        let Some((gpu, renderer)) = self.gpu.as_mut() else {
+            if let Some(plan) = pose_plan.take() {
+                self.retire_failed_retained_frame(
+                    plan.encoded_frame_id,
+                    true,
+                    PoseRejectReason::SurfaceOrDeviceLost,
+                );
+                self.app.rt_mut().reconcile_retired_pose_frame();
+            }
+            return;
+        };
+        let epochs_before = renderer.pose_epochs();
+        let img_binds_before = renderer.armed_pose_image_binding_hash();
+        let rt = self.app.rt_mut();
+        renderer.upload_images(&gpu.device, &gpu.queue, &mut rt.images);
+        let still_valid = renderer.pose_epochs() == epochs_before
+            && renderer.armed_pose_image_binding_hash() == img_binds_before
+            && rt.dirty_images_safe_for_pose_only()
+            && pose_plan
+                .as_ref()
+                .is_some_and(|plan| renderer.can_execute_pose_plan(plan));
+        if !still_valid && let Some(plan) = pose_plan.take() {
+            self.retire_failed_retained_frame(
+                plan.encoded_frame_id,
+                true,
+                PoseRejectReason::AtlasOrBindingChanged,
+            );
+            self.app.rt_mut().reconcile_retired_pose_frame();
+        }
+    }
+
     /// Validates and stages a [`PosePlan`] for `prepare_window_render`. Returns
     /// `(encoded_present_frame_id, pose_only_staged)`.
     ///
@@ -239,7 +292,10 @@ impl Host {
     }
 
     /// Transitions a successfully submitted pose-only frame (`PosePending -> Armed`) using its
-    /// exact prepared `encoded_frame_id`.
+    /// exact prepared `encoded_frame_id`. Queued `Tx::after_presented` callbacks on the frame are
+    /// claimed in `settle_window_frame` and delivered through the same drawable confirmation path
+    /// (`apply_drawable_after_presented` / `apply_wayland_after_presented` / `NextTurn`) without
+    /// vetoing `PoseOnly`.
     #[inline]
     pub(in crate::window) fn note_retained_pose_submit_succeeded(
         &mut self,

@@ -16,11 +16,14 @@ mod bmp;
 mod cache;
 #[doc(hidden)]
 pub mod color_info;
+mod contain;
 mod cover;
 mod decode;
 mod decoded;
 #[cfg(all(test, feature = "png", feature = "gif"))]
 mod decode_tests;
+#[cfg(test)]
+mod downsample_tests;
 mod exr;
 mod freedesktop;
 #[cfg(all(test, not(target_arch = "wasm32"), feature = "png"))]
@@ -32,9 +35,9 @@ mod gpu_only_tests;
 mod gpu_upload;
 #[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png"))]
 mod gpu_upload_tests;
-#[cfg(any(test, feature = "svg", all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(any(test, feature = "svg", all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser")))]
 mod gzip;
-#[cfg_attr(not(any(test, all(target_arch = "wasm32", target_os = "unknown"), feature = "svg")), allow(dead_code))]
+#[cfg_attr(not(any(test, all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"), feature = "svg")), allow(dead_code))]
 mod header;
 mod heif;
 mod icc;
@@ -84,11 +87,15 @@ pub use color_info::{
     ColorInfo, DEFAULT_HDR_PEAK_NITS, Matrix, PQ_PEAK_NITS, SDR_REFERENCE_WHITE_NITS, Transfer,
     pq_eotf, pq_inv_eotf,
 };
+pub use contain::raster_rgba_contain;
 pub use cover::raster_rgba_cover;
 pub use decode::{RgbaImage, RgbaPixel};
 #[cfg(feature = "png")]
 #[doc(hidden)]
 pub use decode::png_rgba_bytes;
+#[cfg(feature = "png")]
+#[doc(hidden)]
+pub use decode::png_rgba_bytes_srgb;
 #[cfg(feature = "png")]
 pub use decode::png_rgba8;
 pub use freedesktop::themed_icon_rgba;
@@ -115,8 +122,7 @@ pub use heif::heif_release;
 pub use image::Image;
 pub use limits::ImageLimits;
 pub use lottie::{Lottie, LottieCache, LottieCacheConfig, LottieCacheStats, LottieId, LottieStatus, LottieUrlPolicy};
-#[doc(hidden)]
-pub use mips::downsample_rgba_to as downsample_rgba;
+pub use mips::downsample_rgba;
 #[doc(hidden)]
 pub use mips::scaled_dimensions;
 #[cfg(any(test, feature = "test-hooks"))]
@@ -253,11 +259,23 @@ pub(crate) enum Followers {
     Done,
 }
 
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+static REQUEST_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Allocates a strictly increasing draw/request epoch sequence number for LIFO decode priority.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[inline]
+pub(crate) fn next_request_seq() -> u64 {
+    REQUEST_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 pub(crate) struct State {
     id: ImageId,
     pixels: Pixels,
     decoded: OnceLock<Result<DecodedSlot, DecodeFailure>>,
     ready: std::sync::atomic::AtomicBool,
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    last_requested_seq: std::sync::atomic::AtomicU64,
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     ready_wait: (std::sync::Mutex<()>, std::sync::Condvar),
     reload: std::sync::Mutex<Option<ReloadSpec>>,
@@ -269,7 +287,7 @@ pub(crate) struct State {
     following: std::sync::Mutex<Option<Arc<State>>>,
     #[cfg(all(any(test, feature = "test-hooks"), not(all(target_arch = "wasm32", target_os = "unknown"))))]
     pub(crate) test_gpu_epoch: u64,
-    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
     pub(crate) fetch_cancel: std::sync::atomic::AtomicU32,
 }
 
@@ -292,6 +310,8 @@ impl State {
             decoded: OnceLock::new(),
             ready: std::sync::atomic::AtomicBool::new(false),
             #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+            last_requested_seq: std::sync::atomic::AtomicU64::new(next_request_seq()),
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
             ready_wait: (std::sync::Mutex::new(()), std::sync::Condvar::new()),
             reload: std::sync::Mutex::new(reload),
             gpu: Arc::new(gpu_upload::GpuResidentSlot::new()),
@@ -302,7 +322,7 @@ impl State {
             following: std::sync::Mutex::new(None),
             #[cfg(all(any(test, feature = "test-hooks"), not(all(target_arch = "wasm32", target_os = "unknown"))))]
             test_gpu_epoch: 0,
-            #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+            #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
             fetch_cancel: std::sync::atomic::AtomicU32::new(0),
         }
     }
@@ -352,6 +372,24 @@ impl State {
         self.ready.load(std::sync::atomic::Ordering::Acquire)
     }
 
+    /// Bumps this image's recency epoch so pending decodes currently visible in the viewport
+    /// jump ahead of stale off-screen jobs in the LIFO decode queue.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    #[inline]
+    pub(crate) fn touch_request_seq(&self) -> u64 {
+        let seq = next_request_seq();
+        self.last_requested_seq
+            .fetch_max(seq, std::sync::atomic::Ordering::Relaxed)
+            .max(seq)
+    }
+
+    /// Returns this image's most recent draw/request epoch sequence number.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    #[inline]
+    pub(crate) fn request_seq(&self) -> u64 {
+        self.last_requested_seq.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Atomically flips `ready` from `false` to `true` and wakes any `Image::wait` threads.
     /// Returns `true` only for the winning transition so callers wake once.
     pub(crate) fn mark_ready(&self) -> bool {
@@ -391,7 +429,7 @@ impl State {
     }
 }
 
-#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+#[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
 impl Drop for State {
     fn drop(&mut self) {
         let cancel_id = self.fetch_cancel.swap(0, std::sync::atomic::Ordering::AcqRel);

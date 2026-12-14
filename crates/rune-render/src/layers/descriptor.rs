@@ -17,14 +17,14 @@ mod registry;
 mod slot;
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex};
 
 use super::super::{Instance, LayerSpec, LayerTransform, Renderer};
 use super::{CompositeGlobalsState, Layers, Target};
 
 pub(crate) use registry::{
-    OutstandingEncoderGuard, TrackedDescriptorRegistry, confirm_tracked_encoder,
-    drop_tracked_encoder, register_tracked_encoder,
+    TrackedDescriptorRegistry, confirm_tracked_encoder, drop_tracked_encoder,
+    register_tracked_encoder,
 };
 pub use slot::{DescriptorSlot, SlotMeta, SlotSync};
 

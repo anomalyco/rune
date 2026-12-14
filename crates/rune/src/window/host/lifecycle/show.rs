@@ -246,11 +246,11 @@ impl Host {
     /// Whether `--inspect-background` currently locks this window out of foreground activation.
     #[inline]
     pub(in crate::window) fn inspect_background_locked(&self) -> bool {
-        #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+        #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
         {
             self.inspect.background_lock
         }
-        #[cfg(not(any(feature = "tooling", feature = "hot", debug_assertions, test)))]
+        #[cfg(not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)))]
         {
             false
         }

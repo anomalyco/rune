@@ -23,12 +23,16 @@ pub(crate) mod scrub;
 mod silent;
 mod spec;
 mod types;
-#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "macos",
+    all(target_os = "windows", feature = "windows-media")
+)))]
 mod unsupported;
-#[cfg(any(target_os = "windows", test))]
+#[cfg(any(all(target_os = "windows", feature = "windows-media"), test))]
 pub(crate) mod wasapi;
 pub(crate) mod waveform;
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", feature = "windows-media"))]
 mod windows;
 mod worker;
 
@@ -72,9 +76,13 @@ use worker::{Inner, Shared, apply_event};
 use linux as backend;
 #[cfg(target_os = "macos")]
 use macos as backend;
-#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "macos",
+    all(target_os = "windows", feature = "windows-media")
+)))]
 use unsupported as backend;
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", feature = "windows-media"))]
 use windows as backend;
 
 /// Minimum supported sample rate in Hz.

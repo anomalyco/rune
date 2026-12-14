@@ -163,11 +163,12 @@ impl TreeState {
             }
         }
         let rc_hdr = 2 * size_of::<usize>();
+        let path_hdr = NodePath::HEADER_BYTES;
         let mut path_bytes: usize = self
             .path_ids
             .keys()
             .filter(|p| !p.is_empty())
-            .map(|p| rc_hdr.saturating_add(p.len()))
+            .map(|p| path_hdr.saturating_add(p.len()))
             .sum();
         let mut key_bytes = 0usize;
         let mut text_box_bytes = 0usize;
@@ -176,11 +177,11 @@ impl TreeState {
         for n in &self.nodes {
             if !n.path.is_empty() && n.path.strong_count() == 1 {
                 path_bytes = path_bytes
-                    .saturating_add(rc_hdr)
+                    .saturating_add(path_hdr)
                     .saturating_add(n.path.len());
             }
-            if let Some(k) = n.key.as_ref()
-                && count_shared(Rc::strong_count(k), k.as_ref(), skip_shared, seen)
+            if let Some((strong, k)) = n.key.shared_heap_info()
+                && count_shared(strong, k, skip_shared, seen)
             {
                 key_bytes = key_bytes.saturating_add(rc_hdr).saturating_add(k.len());
             }

@@ -4,13 +4,8 @@ use std::thread;
 
 use parking_lot::Mutex;
 use windows::{
-    core::Interface as _,
+    core::{Interface as _, GUID},
     Win32::{
-        Devices::DeviceAndDriverInstallation::{
-            SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInfo, SetupDiGetClassDevsW,
-            SetupDiGetDeviceRegistryPropertyW, DIGCF_PRESENT, GUID_DEVCLASS_DISPLAY, HDEVINFO,
-            SPDRP_ADDRESS, SPDRP_BUSNUMBER, SPDRP_HARDWAREID, SP_DEVINFO_DATA,
-        },
         Foundation::{GetLastError, ERROR_NO_MORE_ITEMS},
         Graphics::{Direct3D, Direct3D12, Dxgi},
         UI::WindowsAndMessaging,
@@ -450,7 +445,14 @@ impl super::Adapter {
             heap_create_not_zeroed,
             casting_fully_typed_format_supported,
             // See https://github.com/gfx-rs/wgpu/issues/3552
-            suballocation_supported: !info.name.contains("Iris(R) Xe"),
+            suballocation_supported: supports_d3d12_placed_suballocation(
+                desc.VendorId,
+                desc.DeviceId,
+                features_architecture.UMA.as_bool(),
+                options.ResourceHeapTier,
+                driver_version.ok(),
+                &info.name,
+            ),
             shader_model,
             max_sampler_descriptor_heap_size,
             unrestricted_buffer_texture_copy_pitch_supported,
@@ -1405,16 +1407,219 @@ impl crate::Adapter for super::Adapter {
     }
 }
 
+const DIGCF_PRESENT: u32 = 0x0000_0002;
+const GUID_DEVCLASS_DISPLAY: GUID = GUID::from_u128(0x4d36e968_e325_11ce_bfc1_08002be10318);
+const SPDRP_HARDWAREID: u32 = 1;
+const SPDRP_BUSNUMBER: u32 = 21;
+const SPDRP_ADDRESS: u32 = 28;
+
+#[repr(C)]
+#[derive(Default)]
+#[allow(dead_code)]
+struct SpDevinfoData {
+    cb_size: u32,
+    class_guid: GUID,
+    dev_inst: u32,
+    reserved: usize,
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(size_of::<SpDevinfoData>() == 32);
+#[cfg(target_pointer_width = "32")]
+const _: () = assert!(size_of::<SpDevinfoData>() == 28);
+
+#[link(name = "setupapi")]
+unsafe extern "system" {
+    fn SetupDiGetClassDevsW(
+        class_guid: *const GUID,
+        enumerator: *const u16,
+        hwnd_parent: *mut core::ffi::c_void,
+        flags: u32,
+    ) -> isize;
+    fn SetupDiDestroyDeviceInfoList(device_info_set: isize) -> i32;
+    fn SetupDiEnumDeviceInfo(
+        device_info_set: isize,
+        member_index: u32,
+        device_info_data: *mut SpDevinfoData,
+    ) -> i32;
+    fn SetupDiGetDeviceRegistryPropertyW(
+        device_info_set: isize,
+        device_info_data: *const SpDevinfoData,
+        property: u32,
+        property_reg_data_type: *mut u32,
+        property_buffer: *mut u8,
+        property_buffer_size: u32,
+        required_size: *mut u32,
+    ) -> i32;
+}
+
+/// Whether D3D12 placed-resource suballocation (`gpu-allocator`) is safe on this adapter.
+///
+/// Intel Gen7–Gen12 integrated GPUs, Resource Heap Tier 1 UMA adapters, and pre-31.0 Intel
+/// UMA drivers have known driver bugs where placed suballocations can lose writes or alias
+/// across page residency transitions (see https://github.com/gfx-rs/wgpu/issues/3552).
+/// Non-Intel adapters, discrete Intel Arc GPUs, and modern Xe2/Xe3 Tier-2 UMA adapters on
+/// 31.x+ drivers remain eligible for placed suballocation.
+fn supports_d3d12_placed_suballocation(
+    vendor_id: u32,
+    device_id: u32,
+    is_uma: bool,
+    heap_tier: Direct3D12::D3D12_RESOURCE_HEAP_TIER,
+    driver_version: Option<[u16; 4]>,
+    name: &str,
+) -> bool {
+    if vendor_id != 0x8086 || !is_uma {
+        return true;
+    }
+    if heap_tier == Direct3D12::D3D12_RESOURCE_HEAP_TIER_1 {
+        return false;
+    }
+    if matches!(driver_version, Some([major, ..]) if major < 31) {
+        return false;
+    }
+    let legacy_intel_igpu = matches!(
+        device_id,
+        0x0150..=0x016F
+            | 0x0400..=0x043F
+            | 0x0A00..=0x0A3F
+            | 0x0C00..=0x0C3F
+            | 0x0D00..=0x0D3F
+            | 0x1600..=0x16FF
+            | 0x22B0..=0x22B3
+            | 0x1900..=0x19FF
+            | 0x5A84..=0x5A85
+            | 0x5900..=0x59FF
+            | 0x3E90..=0x3EFF
+            | 0x9B00..=0x9BFF
+            | 0x3184..=0x3185
+            | 0x87C0
+            | 0x87CA
+            | 0x8A50..=0x8A7F
+            | 0x4540..=0x457F
+            | 0x4600..=0x46FF
+            | 0x4C80..=0x4C9A
+            | 0x4E50..=0x4E7F
+            | 0x9A00..=0x9AFF
+            | 0xA700..=0xA7FF
+    ) || name.contains("Iris(R) Xe")
+        || name.contains("HD Graphics")
+        || name.contains("UHD Graphics")
+        || name.contains("Iris(R) Plus")
+        || name.contains("Iris(R) Pro");
+    !legacy_intel_igpu
+}
+
+#[cfg(test)]
+mod suballocation_policy_tests {
+    use super::*;
+
+    const TIER1: Direct3D12::D3D12_RESOURCE_HEAP_TIER = Direct3D12::D3D12_RESOURCE_HEAP_TIER_1;
+    const TIER2: Direct3D12::D3D12_RESOURCE_HEAP_TIER = Direct3D12::D3D12_RESOURCE_HEAP_TIER_2;
+
+    #[test]
+    fn disables_placed_suballocation_on_intel_gen7_to_gen12_tier1_and_pre31_uma() {
+        assert!(!supports_d3d12_placed_suballocation(
+            0x8086,
+            0x1916,
+            true,
+            TIER2,
+            Some([31, 0, 101, 2125]),
+            "Intel(R) HD Graphics 520",
+        ));
+        assert!(!supports_d3d12_placed_suballocation(
+            0x8086,
+            0x5917,
+            true,
+            TIER2,
+            Some([31, 0, 101, 2125]),
+            "Intel(R) UHD Graphics 620",
+        ));
+        assert!(!supports_d3d12_placed_suballocation(
+            0x8086,
+            0x9A49,
+            true,
+            TIER2,
+            Some([32, 0, 101, 6078]),
+            "Intel(R) Iris(R) Xe Graphics",
+        ));
+        assert!(!supports_d3d12_placed_suballocation(
+            0x8086,
+            0x4C8A,
+            true,
+            TIER2,
+            Some([32, 0, 101, 6078]),
+            "Intel(R) Rocket Lake GPU",
+        ));
+        assert!(!supports_d3d12_placed_suballocation(
+            0x8086,
+            0x64A0,
+            true,
+            TIER1,
+            Some([32, 0, 101, 6078]),
+            "Intel(R) Arc(TM) 140V GPU",
+        ));
+        assert!(!supports_d3d12_placed_suballocation(
+            0x8086,
+            0x64A0,
+            true,
+            TIER2,
+            Some([30, 0, 101, 1340]),
+            "Intel(R) Arc(TM) 140V GPU",
+        ));
+    }
+
+    #[test]
+    fn keeps_placed_suballocation_on_non_intel_discrete_arc_and_modern_xe2_uma() {
+        assert!(supports_d3d12_placed_suballocation(
+            0x1002,
+            0x15BF,
+            true,
+            TIER2,
+            Some([31, 0, 24027, 1012]),
+            "AMD Radeon 780M Graphics",
+        ));
+        assert!(supports_d3d12_placed_suballocation(
+            0x10DE,
+            0x2684,
+            false,
+            TIER2,
+            Some([32, 0, 15, 6094]),
+            "NVIDIA GeForce RTX 4090",
+        ));
+        assert!(supports_d3d12_placed_suballocation(
+            0x8086,
+            0x56A0,
+            false,
+            TIER2,
+            Some([30, 0, 101, 3490]),
+            "Intel(R) Arc(TM) A770 Graphics",
+        ));
+        assert!(supports_d3d12_placed_suballocation(
+            0x8086,
+            0x64A0,
+            true,
+            TIER2,
+            Some([32, 0, 101, 6078]),
+            "Intel(R) Arc(TM) 140V GPU",
+        ));
+    }
+}
+
 fn get_adapter_pci_info(vendor_id: u32, device_id: u32) -> String {
     // SAFETY: SetupDiGetClassDevsW is called with valid parameters
     let device_info_set = unsafe {
-        match SetupDiGetClassDevsW(Some(&GUID_DEVCLASS_DISPLAY), None, None, DIGCF_PRESENT) {
-            Ok(set) => set,
-            Err(_) => return String::new(),
-        }
+        SetupDiGetClassDevsW(
+            &GUID_DEVCLASS_DISPLAY,
+            ptr::null(),
+            ptr::null_mut(),
+            DIGCF_PRESENT,
+        )
     };
+    if device_info_set == 0 || device_info_set == -1 {
+        return String::new();
+    }
 
-    struct DeviceInfoSetGuard(HDEVINFO);
+    struct DeviceInfoSetGuard(isize);
     impl Drop for DeviceInfoSetGuard {
         fn drop(&mut self) {
             // SAFETY: device_info_set is a valid HDEVINFO and is only dropped once via this guard
@@ -1427,16 +1632,15 @@ fn get_adapter_pci_info(vendor_id: u32, device_id: u32) -> String {
 
     let mut device_index = 0u32;
     loop {
-        let mut device_info_data = SP_DEVINFO_DATA {
-            cbSize: size_of::<SP_DEVINFO_DATA>() as u32,
+        let mut device_info_data = SpDevinfoData {
+            cb_size: size_of::<SpDevinfoData>() as u32,
             ..Default::default()
         };
 
         // SAFETY: device_info_set is a valid HDEVINFO, device_index starts at 0 and
         // device_info_data is properly initialized above
         unsafe {
-            if SetupDiEnumDeviceInfo(device_info_set, device_index, &mut device_info_data).is_err()
-            {
+            if SetupDiEnumDeviceInfo(device_info_set, device_index, &mut device_info_data) == 0 {
                 if GetLastError() == ERROR_NO_MORE_ITEMS {
                     break;
                 }
@@ -1452,9 +1656,10 @@ fn get_adapter_pci_info(vendor_id: u32, device_id: u32) -> String {
                 device_info_set,
                 &device_info_data,
                 SPDRP_HARDWAREID,
-                None,
-                None,
-                Some(&mut hardware_id_size),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                0,
+                &mut hardware_id_size,
             );
         }
 
@@ -1470,11 +1675,11 @@ fn get_adapter_pci_info(vendor_id: u32, device_id: u32) -> String {
                 device_info_set,
                 &device_info_data,
                 SPDRP_HARDWAREID,
-                None,
-                Some(&mut hardware_id_buffer),
-                Some(&mut hardware_id_size),
-            )
-            .is_err()
+                ptr::null_mut(),
+                hardware_id_buffer.as_mut_ptr(),
+                hardware_id_size,
+                &mut hardware_id_size,
+            ) == 0
             {
                 device_index += 1;
                 continue;
@@ -1506,11 +1711,11 @@ fn get_adapter_pci_info(vendor_id: u32, device_id: u32) -> String {
                 device_info_set,
                 &device_info_data,
                 SPDRP_BUSNUMBER,
-                None,
-                Some(&mut bus_buffer),
-                Some(&mut data_size),
-            )
-            .is_err()
+                ptr::null_mut(),
+                bus_buffer.as_mut_ptr(),
+                bus_buffer.len() as u32,
+                &mut data_size,
+            ) == 0
             {
                 device_index += 1;
                 continue;
@@ -1526,11 +1731,11 @@ fn get_adapter_pci_info(vendor_id: u32, device_id: u32) -> String {
                 device_info_set,
                 &device_info_data,
                 SPDRP_ADDRESS,
-                None,
-                Some(&mut addr_buffer),
-                Some(&mut addr_size),
-            )
-            .is_err()
+                ptr::null_mut(),
+                addr_buffer.as_mut_ptr(),
+                addr_buffer.len() as u32,
+                &mut addr_size,
+            ) == 0
             {
                 device_index += 1;
                 continue;

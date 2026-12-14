@@ -60,6 +60,7 @@ impl Tx {
             // None once the playground has dropped the stage that asked.
             if let Some(s) = s.cast::<S>() { on_answer(s, result.map(DialogAnswer::into_many), tx); }
         });
+        register_file_dialog();
         self.cold_mut().file_dialogs.push(Call(Rc::new(RefCell::new(Some(Request {
             kind: FileDialogKind::Open,
             multiple: true,
@@ -83,6 +84,7 @@ impl Tx {
             // None once the playground has dropped the stage that asked.
             if let Some(s) = s.cast::<S>() { on_answer(s, result.map(DialogAnswer::into_save_choice), tx); }
         });
+        register_file_dialog();
         self.cold_mut().file_dialogs.push(Call(Rc::new(RefCell::new(Some(Request {
             kind: FileDialogKind::Save,
             multiple: false,
@@ -97,6 +99,7 @@ impl Tx {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn save_file_any(&mut self, options: FileDialogOptions, on_answer: impl FnOnce(FileDialogResult, &mut Tx) + 'static) {
         let on_answer: AnswerFn = Box::new(move |_, result, tx| on_answer(result.map(DialogAnswer::into_single), tx));
+        register_file_dialog();
         self.cold_mut().file_dialogs.push(Call(Rc::new(RefCell::new(Some(Request {
             kind: FileDialogKind::Save,
             multiple: false,
@@ -143,6 +146,7 @@ impl Tx {
             // None once the playground has dropped the stage that asked.
             if let Some(s) = s.cast::<S>() { on_answer(s, result.map(DialogAnswer::into_many), tx); }
         });
+        register_file_dialog();
         self.cold_mut().file_dialogs.push(Call(Rc::new(RefCell::new(Some(Request {
             kind: FileDialogKind::Folder,
             multiple: true,
@@ -166,6 +170,7 @@ impl Tx {
         let on_answer: AnswerFn = Box::new(move |s, result, tx| {
             if let Some(s) = s.cast::<S>() { on_answer(s, result.map(DialogAnswer::into_handles), tx); }
         });
+        register_file_dialog();
         self.cold_mut().file_dialogs.push(Call(Rc::new(RefCell::new(Some(Request {
             kind: FileDialogKind::Open,
             multiple: true,
@@ -186,6 +191,7 @@ impl Tx {
         let on_answer: AnswerFn = Box::new(move |s, result, tx| {
             if let Some(s) = s.cast::<S>() { on_answer(s, result.map(DialogAnswer::into_handle), tx); }
         });
+        register_file_dialog();
         self.cold_mut().file_dialogs.push(Call(Rc::new(RefCell::new(Some(Request {
             kind,
             multiple: false,
@@ -201,6 +207,7 @@ impl Tx {
             // None once the playground has dropped the stage that asked.
             if let Some(s) = s.cast::<S>() { on_answer(s, result.map(DialogAnswer::into_single), tx); }
         });
+        register_file_dialog();
         self.cold_mut().file_dialogs.push(Call(Rc::new(RefCell::new(Some(Request {
             kind,
             multiple: false,

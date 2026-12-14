@@ -65,11 +65,16 @@ impl Scene {
         let i = match slot {
             SlotRef::Active(i) => i,
             SlotRef::Resting(r) => {
-                if self.resting.nodes[r].frame == frame && !has_store_frame {
+                if self.resting.target_frame(r) == frame && !has_store_frame {
                     return;
                 }
-                if !self.resting.is_presented(&self.resting.nodes[r]) && !has_store_frame {
-                    self.resting.nodes[r].frame = frame;
+                if !has_store_frame {
+                    if self.resting.is_presented(&self.resting.nodes[r]) {
+                        self.resting.queue_pending_frame(r, frame);
+                    } else {
+                        self.resting.nodes[r].frame = frame;
+                        self.resting.nodes[r].set_edge_frame(!rect_edges_roundtrip_exact(frame));
+                    }
                     return;
                 }
                 self.promote_resting(r)
@@ -87,9 +92,16 @@ impl Scene {
         }
         if frame.w != old.w { self.rebase_trailing(i, frame.w - old.w); }
         if frame.h != old.h { self.rebase_vertical(i, frame.h - old.h); }
-        self.end_path(i);
+        if self.nodes[i].has_path() {
+            self.end_path(i);
+        }
         self.nodes[i].frame = frame;
-        self.track_set(i, prop::FRAME, frame);
+        if has_store_frame || self.node_track(i, prop::FRAME.id).is_some() {
+            self.nodes[i].set_edge_frame(false);
+            self.track_set(i, prop::FRAME, frame);
+        } else {
+            self.nodes[i].set_edge_frame(!rect_edges_roundtrip_exact(frame));
+        }
         self.mark_dirty(i);
     }
 
@@ -134,6 +146,7 @@ impl Scene {
     }
 
     /// The property's presented value (last frame), falling back to the node's base value.
+    #[inline]
     pub fn get<T: Animatable>(&self, id: NodeId, prop: Prop<T>) -> Option<T> {
         match self.slot_ref(id)? {
             SlotRef::Active(i) => self.store.get(id, prop).or_else(|| self.base::<T>(i, prop.id)),
@@ -149,11 +162,20 @@ impl Scene {
                 let n = &self.nodes[i];
                 self.presence_resting(i)
                     && !n.has_path()
-                    && self.values(i, prop::FRAME.id).map_or(n.frame, Rect::read_lanes) == frame
+                    && self
+                        .values(i, prop::FRAME.id)
+                        .map_or_else(|| n.display_frame(), Rect::read_lanes)
+                        == frame
                     && (self.store.active_len() == 0 || !self.store.is_node_animating(id))
             }
             Some(SlotRef::Resting(r)) => {
-                self.resting.nodes[r].frame == frame
+                let rn = &self.resting.nodes[r];
+                let cur = if rn.has_pending_frame() {
+                    Rect::read_lanes(&self.resting.target_frame(r).edges())
+                } else {
+                    rn.display_frame()
+                };
+                cur == frame
                     && (self.store.active_len() == 0 || !self.store.is_node_animating(id))
             }
             None => false,

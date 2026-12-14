@@ -173,10 +173,11 @@ Options:
   -F, --features <a,b>          Extra Cargo features (repeatable or comma-separated)
   --patch <glob>                Relative source globs eligible for live fn-body patching (repeatable)
   --port <port>                 Devserver port for dx hot patching (default: 18745)
-  --mode <auto|hot|restart>     Dev loop mode (default: auto)
+  --mode <auto|cdylib|hot|restart>  Dev loop mode (default: auto)
+  --cdylib                      Opt into native cdylib hot reload (alias for --mode cdylib; also via [package.metadata.rune] hot = \"cdylib\")
   --interactive[=<bool>]        Enable or disable dx interactive TUI (default: auto on TTY)
   --no-interactive              Disable dx interactive TUI (alias for --interactive=false)
-  -j, --jobs <n>                Cargo build jobs (default: RUNE_DEV_JOBS / CARGO_BUILD_JOBS / 2)
+  -j, --jobs <n>                Cargo build jobs (default: RUNE_DEV_JOBS / CARGO_BUILD_JOBS / CPU count)
   --target-dir <dir>            Override Cargo target directory (default: <workspace>/target)
   -h, --help                    Show this help message
 

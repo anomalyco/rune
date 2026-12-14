@@ -10,14 +10,14 @@ use std::sync::mpsc;
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 use crate::decode::{INLINE_RGBA_PIXELS, Job, JobTarget, decode_later};
-#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+#[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
 use crate::decode::{browser_decodes, decode_encoded_in_browser, wanted};
 use crate::image::{Image, Input};
 use crate::pixels::Pixels;
-#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+#[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
 use crate::{DecodeFailure, Decoded};
 use crate::{ImageError, ImageId, ImageLimits, ReloadSpec, State, MAX_SIDE};
-#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+#[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
 use crate::from_url;
 
 /// Why [`ImageCache::try_rgba_into`] rejected an RGBA buffer without modifying the target
@@ -243,6 +243,7 @@ impl CacheEntries {
 pub struct ImageCache {
     pub(crate) entries: Arc<Mutex<CacheEntries>>,
     waker: rune_core::Waker,
+    default_limits: ImageLimits,
     #[cfg(all(any(test, feature = "test-hooks"), not(all(target_arch = "wasm32", target_os = "unknown"))))]
     test_gpu_epoch: u64,
 }
@@ -251,9 +252,38 @@ impl ImageCache {
         Self {
             entries: Arc::new(Mutex::new(CacheEntries::new())),
             waker,
+            default_limits: ImageLimits::new(),
             #[cfg(all(any(test, feature = "test-hooks"), not(all(target_arch = "wasm32", target_os = "unknown"))))]
             test_gpu_epoch: crate::gpu_upload::test_scope::current_thread_epoch(),
         }
+    }
+
+    /// Configures default [`ImageLimits`] applied by loads on this cache that do not pass explicit
+    /// per-load limits (`load`, `load_keyed`, `load_scaled`, `load_resized`, `file`,
+    /// `file_scaled`, `file_resized`, and `load_mime`).
+    ///
+    /// Image-heavy apps can enable [`ImageLimits::with_gpu_only`] and
+    /// [`ImageLimits::with_first_frame_only`] on file-backed loads without affecting default caches
+    /// that rely on CPU pixel readback. Explicit `*_with_limits` calls override these defaults.
+    ///
+    /// # Example
+    /// ```
+    /// use std::sync::Arc;
+    /// use rune_image::{ImageCache, ImageLimits};
+    ///
+    /// let limits = ImageLimits::new().with_gpu_only(true).with_first_frame_only(true);
+    /// let cache = ImageCache::new(Arc::new(|| {})).with_default_limits(limits);
+    /// assert_eq!(cache.default_limits(), limits);
+    /// ```
+    pub fn with_default_limits(mut self, limits: ImageLimits) -> Self {
+        self.default_limits = limits;
+        self
+    }
+
+    /// Returns the default [`ImageLimits`] applied to loads on this cache when no explicit
+    /// per-load limits are passed.
+    pub fn default_limits(&self) -> ImageLimits {
+        self.default_limits
     }
 
     fn new_state(&self, id: ImageId, pixels: Pixels, reload: Option<ReloadSpec>) -> Arc<State> {
@@ -292,7 +322,7 @@ impl ImageCache {
 
     /// Non-generic body of [`ImageCache::rgba`].
     fn rgba_arc(&self, width: u32, height: u32, bytes: Arc<[u8]>) -> Image {
-        let mut hash = blake3::Hasher::new();
+        let mut hash = rune_core::blake3::Hasher::new();
         hash.update(b"rune-rgba8\0");
         hash.update(&width.to_le_bytes());
         hash.update(&height.to_le_bytes());
@@ -408,7 +438,7 @@ impl ImageCache {
                 return Err(RgbaError::WorkerStopped);
             }
         }
-        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
         {
             let weak = target.downgrade();
             let wake = self.waker.clone();
@@ -431,6 +461,27 @@ impl ImageCache {
                     None => {}
                 }
             });
+        }
+        #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), not(feature = "web-browser")))]
+        {
+            let weak = target.downgrade();
+            match Input::Rgba(width, height, bytes).decode(&|| weak.is_current(ticket)) {
+                Some(Ok(decoded)) => {
+                    if weak.store_mips_if_current(ticket, Arc::new(decoded)) {
+                        (self.waker)();
+                    }
+                }
+                Some(Err(err)) => {
+                    rune_core::diagnostic::emit(
+                        rune_core::diagnostic::DiagnosticSubsystem::Image,
+                        rune_core::diagnostic::DiagnosticSeverity::Error,
+                        rune_core::diagnostic::DiagnosticCode::ImagePixelUpdateDropped,
+                        None,
+                        format!("pixel update failed and was dropped: {}", err.error),
+                    );
+                }
+                None => {}
+            }
         }
         Ok(())
     }
@@ -464,6 +515,8 @@ impl ImageCache {
         {
             let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(state) = entries.get(&id).and_then(Weak::upgrade) {
+                #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+                state.touch_request_seq();
                 return Image::new(state);
             }
         }
@@ -529,8 +582,11 @@ impl ImageCache {
         let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(state) = entries.get(&id).and_then(Weak::upgrade) {
             #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-            if let Some((path, hdr)) = ktx2_header {
-                entries.register_ktx2_header_live(path, hdr, Arc::downgrade(&state));
+            {
+                state.touch_request_seq();
+                if let Some((path, hdr)) = ktx2_header {
+                    entries.register_ktx2_header_live(path, hdr, Arc::downgrade(&state));
+                }
             }
             return Image::new(state);
         }
@@ -581,12 +637,16 @@ impl ImageCache {
             Input::UrlLimited(limited) => Some(limited.0.as_str().into()),
             #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
             Input::UrlScaled(scaled) => Some(scaled.0.as_str().into()),
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+            Input::UrlResized(resized) => Some(resized.0.as_str().into()),
             #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
             Input::File(path, _) => Some(path.to_string_lossy().into()),
             #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
             Input::FileLimited(limited) => Some(limited.0.to_string_lossy().into()),
             #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
             Input::FileScaled(scaled) => Some(scaled.0.to_string_lossy().into()),
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+            Input::FileResized(resized) => Some(resized.0.to_string_lossy().into()),
             _ => None,
         };
         let reload = crate::gpu_only::ReloadInput::from_input(&input)
@@ -602,7 +662,7 @@ impl ImageCache {
         if !decode_later(Job { target: JobTarget::Image(Arc::downgrade(image.state())), input, waker: self.waker.clone(), ktx2_register }) {
             image.finish(Err(ImageError("image worker stopped".into())));
         }
-        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
         {
             // The task holds the image weakly, so a request dropped before it runs (a view's
             // guess, replaced in the same frame once layout knows the size) fetches nothing,
@@ -619,11 +679,18 @@ impl ImageCache {
                 wake();
             });
         }
+        #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), not(feature = "web-browser")))]
+        {
+            if let Some(decoded) = input.decode(&|| true) {
+                image.finish(decoded);
+                (self.waker)();
+            }
+        }
         image
     }
 }
 
-#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+#[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
 pub(crate) async fn decode_input_web(
     input: Input,
     weak: &Weak<State>,
@@ -642,6 +709,12 @@ pub(crate) async fn decode_input_web(
         Input::UrlScaled(scaled) => {
             let (url, max_px, limits) = *scaled;
             from_url::fetch_and_land_scaled_in_slices(&url, max_px, limits, weak, alive)
+                .await
+                .map(|res| res.map_err(DecodeFailure::from))
+        }
+        Input::UrlResized(resized) => {
+            let (url, target, limits) = *resized;
+            from_url::fetch_and_land_scaled_in_slices(&url, target.max_px(), limits, weak, alive)
                 .await
                 .map(|res| res.map_err(DecodeFailure::from))
         }
@@ -669,9 +742,35 @@ pub(crate) async fn decode_input_web(
                 .await
                 .map(|res| res.map_err(DecodeFailure::from))
         }
+        Input::EncodedResized(resized) if browser_decodes(&resized.0) => {
+            let (bytes, target, limits) = *resized;
+            let orig = crate::probe::web_upright_dimensions(&bytes);
+            let max_px = orig.map_or_else(|| target.max_px(), |[w, h]| {
+                let (tw, th) = target.dimensions(w, h);
+                tw.max(th)
+            });
+            let allow_anim = crate::animated::web::allow_browser_animation(Some(max_px), limits);
+            decode_encoded_in_browser(&bytes, limits, Some(max_px), allow_anim, alive)
+                .await
+                .map(|mut res| {
+                    if let (Ok(decoded), Some([w, h])) = (&mut res, orig)
+                        && decoded.intrinsic.is_none()
+                    {
+                        decoded.intrinsic = Some([w as f32, h as f32]);
+                    }
+                    res.map_err(DecodeFailure::from)
+                })
+        }
         #[cfg(not(feature = "svg"))]
         Input::Svg(bytes, px) => {
             from_url::decode_svg_in_browser("svg", &bytes, px, ImageLimits::new(), alive)
+                .await
+                .map(|res| res.map_err(DecodeFailure::from))
+        }
+        #[cfg(not(feature = "svg"))]
+        Input::SvgLimited(svg) => {
+            let (bytes, px, limits) = *svg;
+            from_url::decode_svg_in_browser("svg", &bytes, px, limits, alive)
                 .await
                 .map(|res| res.map_err(DecodeFailure::from))
         }

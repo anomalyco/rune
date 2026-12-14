@@ -13,42 +13,50 @@ use super::FamilyCoverage;
 #[cfg(not(windows))]
 use super::non_emoji;
 
-impl TextSystem {
-    /// Moves any characters in `pending` not covered by `families` into `missing` (and into
-    /// `symbol_math` when `symbol_math` is `Some` and `needs_symbols` holds off Windows).
-    fn drain_uncovered(
-        &mut self,
-        pending: &mut Vec<char>,
-        families: &[&str],
-        attributes: Attributes,
-        missing: &mut Vec<char>,
-        mut symbol_math: Option<&mut Vec<char>>,
-    ) {
-        if pending.is_empty() {
-            return;
+/// Moves any characters in `pending` not covered by `families` into `missing` (and into
+/// `symbol_math` when `symbol_math` is `Some` and `needs_symbols` holds off Windows).
+///
+/// Takes disjoint `TextSystem` fields so callers can borrow `self.math` / `self.emoji` directly
+/// without cloning or temporarily moving them out of `self`.
+#[allow(clippy::too_many_arguments)]
+fn drain_uncovered(
+    font_cx: &mut parley::FontContext,
+    family_aliases: &crate::fonts::aliases::FamilyAliases,
+    fallbacks: &super::super::Fallbacks,
+    math_unloaded: bool,
+    pending: &mut Vec<char>,
+    families: &[&str],
+    attributes: Attributes,
+    missing: &mut Vec<char>,
+    mut symbol_math: Option<&mut Vec<char>>,
+) {
+    if pending.is_empty() {
+        return;
+    }
+    let mut cov = if families.is_empty() {
+        None
+    } else {
+        Some(FamilyCoverage::from_names(&mut font_cx.collection, family_aliases, families.iter().copied(), attributes))
+    };
+    for ch in pending.drain(..) {
+        if cov.as_mut().is_some_and(|c| c.covers(font_cx, ch)) {
+            continue;
         }
-        let mut cov = if families.is_empty() {
-            None
-        } else {
-            Some(FamilyCoverage::from_names(&mut self.font_cx.collection, &self.family_aliases, families.iter().copied(), attributes))
-        };
-        for ch in pending.drain(..) {
-            if cov.as_mut().is_some_and(|c| c.covers(&mut self.font_cx, ch)) {
-                continue;
-            }
-            if !self.fallbacks.asked.contains(&ch) && !missing.contains(&ch) {
-                missing.push(ch);
-            }
-            if let Some(sm) = symbol_math.as_deref_mut()
-                && !cfg!(windows)
-                && self.math.is_none()
-                && fallback::needs_symbols(ch)
-                && !sm.contains(&ch)
-            {
-                sm.push(ch);
-            }
+        if !fallbacks.asked.contains(&ch) && !missing.contains(&ch) {
+            missing.push(ch);
+        }
+        if let Some(sm) = symbol_math.as_deref_mut()
+            && !cfg!(windows)
+            && math_unloaded
+            && fallback::needs_symbols(ch)
+            && !sm.contains(&ch)
+        {
+            sm.push(ch);
         }
     }
+}
+
+impl TextSystem {
 
     /// Loads the system fonts `text` needs and the active fonts lack, each the first time:
     /// a script's fallback (`fallback::SCRIPT_FONTS`), CJK fonts, math fonts, the colour emoji
@@ -354,13 +362,31 @@ impl TextSystem {
             }
         }
         // Check already-loaded emoji/math fonts before deciding whether any fallback work is needed.
-        if !emoji {
-            let loaded_emoji = self.emoji;
-            self.drain_uncovered(&mut emoji_chars, loaded_emoji.as_slice(), attributes, &mut missing, Some(&mut symbol_math_chars));
+        if !emoji && !emoji_chars.is_empty() {
+            drain_uncovered(
+                &mut self.font_cx,
+                &self.family_aliases,
+                &self.fallbacks,
+                self.math.is_none(),
+                &mut emoji_chars,
+                self.emoji.as_slice(),
+                attributes,
+                &mut missing,
+                Some(&mut symbol_math_chars),
+            );
         }
-        if !math {
-            let loaded_math: Vec<&'static str> = self.math.as_deref().unwrap_or(&[]).to_vec();
-            self.drain_uncovered(&mut math_chars, &loaded_math, attributes, &mut missing, None);
+        if !math && !math_chars.is_empty() {
+            drain_uncovered(
+                &mut self.font_cx,
+                &self.family_aliases,
+                &self.fallbacks,
+                false,
+                &mut math_chars,
+                self.math.as_deref().unwrap_or(&[]),
+                attributes,
+                &mut missing,
+                None,
+            );
         }
         #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
         let windows_upgrades_empty = msyh_upgrade.is_empty() && segoe_upgrade.is_empty();
@@ -412,13 +438,31 @@ impl TextSystem {
                 self.load_msyh_weights_maybe_async(msyh_upgrade);
             }
         }
-        if emoji && self.load_emoji_maybe_async() {
-            let loaded_emoji = self.emoji;
-            self.drain_uncovered(&mut emoji_chars, loaded_emoji.as_slice(), attributes, &mut missing, Some(&mut symbol_math_chars));
+        if emoji && self.load_emoji_maybe_async() && !emoji_chars.is_empty() {
+            drain_uncovered(
+                &mut self.font_cx,
+                &self.family_aliases,
+                &self.fallbacks,
+                self.math.is_none(),
+                &mut emoji_chars,
+                self.emoji.as_slice(),
+                attributes,
+                &mut missing,
+                Some(&mut symbol_math_chars),
+            );
         }
-        if math && self.load_math_maybe_async() {
-            let loaded_math: Vec<&'static str> = self.math.as_deref().unwrap_or(&[]).to_vec();
-            self.drain_uncovered(&mut math_chars, &loaded_math, attributes, &mut missing, None);
+        if math && self.load_math_maybe_async() && !math_chars.is_empty() {
+            drain_uncovered(
+                &mut self.font_cx,
+                &self.family_aliases,
+                &self.fallbacks,
+                false,
+                &mut math_chars,
+                self.math.as_deref().unwrap_or(&[]),
+                attributes,
+                &mut missing,
+                None,
+            );
         }
         #[cfg(windows)]
         self.finish_windows_missing(missing, locale.as_deref(), missing_segoe, segoe_upgrade, style, attributes);

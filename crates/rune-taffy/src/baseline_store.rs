@@ -221,6 +221,30 @@ impl BaselineLayoutStore {
         }
     }
 
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub fn sync_node_hinted(
+        &mut self,
+        key: u64,
+        _hint: Option<SlotId>,
+        node_idx: u32,
+        style: CompactStyle,
+        measure: Option<u64>,
+        force_measure_dirty: bool,
+        child_mark: usize,
+        children_dirty: bool,
+    ) -> (SlotId, bool) {
+        self.sync_node(
+            key,
+            node_idx,
+            style,
+            measure,
+            force_measure_dirty,
+            child_mark,
+            children_dirty,
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn sync_node(
         &mut self,
@@ -430,6 +454,34 @@ impl BaselineLayoutStore {
         drop(self.tree.mark_dirty(tid));
     }
 
+    #[inline]
+    pub fn has_cached_layout(&self, _id: SlotId) -> bool {
+        false
+    }
+
+    #[inline]
+    pub fn clear_slot_cache(&mut self, _id: SlotId) {}
+
+    #[inline]
+    pub fn set_scroll_cull_targets(
+        &mut self,
+        _targets: Vec<crate::flex::cull::ScrollCullTarget>,
+    ) {
+    }
+
+    #[inline]
+    pub fn scroll_cull_targets(&self) -> &[crate::flex::cull::ScrollCullTarget] {
+        &[]
+    }
+
+    #[inline]
+    pub fn take_scroll_cull_targets(&mut self) -> Vec<crate::flex::cull::ScrollCullTarget> {
+        Vec::new()
+    }
+
+    #[inline]
+    pub fn clear_scroll_cull_targets(&mut self) {}
+
     pub fn mark_all_dirty(&mut self) {
         for s in self.slots.iter().flatten() {
             if s.measure.is_some() {
@@ -463,11 +515,33 @@ impl BaselineLayoutStore {
             .unwrap();
     }
 
+    pub fn compute_layout_with_parent_independent_measure<F>(
+        &mut self,
+        root: SlotId,
+        available_space: Size<AvailableSpace>,
+        measure_leaf: F,
+    ) where
+        F: FnMut(LayoutInput, Option<usize>, &CompactStyle) -> LayoutOutput,
+    {
+        self.compute_layout(root, available_space, measure_leaf);
+    }
+
     pub fn compute_subtree_layout<F>(&mut self, subroot: SlotId, available_space: Size<AvailableSpace>, measure_leaf: F)
     where
         F: FnMut(LayoutInput, Option<usize>, &CompactStyle) -> LayoutOutput,
     {
         self.compute_layout(subroot, available_space, measure_leaf);
+    }
+
+    pub fn compute_subtree_layout_with_parent_independent_measure<F>(
+        &mut self,
+        subroot: SlotId,
+        available_space: Size<AvailableSpace>,
+        measure_leaf: F,
+    ) where
+        F: FnMut(LayoutInput, Option<usize>, &CompactStyle) -> LayoutOutput,
+    {
+        self.compute_subtree_layout(subroot, available_space, measure_leaf);
     }
 
     pub fn storage_stats(&self) -> StorageStats {

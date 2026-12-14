@@ -33,6 +33,7 @@ struct MockState {
     captured: Vec<u8>,
     writes: usize,
     flushes: usize,
+    flush_pending_calls: usize,
     latency: u64,
     available: Option<usize>,
     script: VecDeque<ScriptedWrite>,
@@ -53,6 +54,7 @@ impl MockHandle {
                 captured: Vec::new(),
                 writes: 0,
                 flushes: 0,
+                flush_pending_calls: 0,
                 latency: 0,
                 available: None,
                 script: VecDeque::new(),
@@ -173,6 +175,13 @@ impl SinkDevice for MockSink {
                 Ok(max_frames)
             }
         }
+    }
+
+    fn flush_pending(&mut self) -> Result<(), SinkError> {
+        let mut s = self.0.0.lock().unwrap();
+        s.flush_pending_calls += 1;
+        self.0.1.notify_all();
+        Ok(())
     }
 
     fn latency_frames(&mut self) -> Result<u64, SinkError> {
@@ -714,4 +723,64 @@ fn pull_callback_can_query_audio_output_without_deadlock() {
     audio.play();
     wait_until("re-entrant audio getter probe", || probed.load(Ordering::SeqCst));
     *handle_slot.lock().unwrap() = None;
+}
+
+#[test]
+fn zero_render_after_concurrent_pause_or_flush_skips_flush_pending() {
+    use std::sync::mpsc;
+
+    for do_flush in [false, true] {
+        let clock = TestClock::new();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let calls_cb = calls.clone();
+
+        let spec = AudioOutputSpec::new(SampleFormat::F32, 48_000, 1)
+            .on_render(move |out, _info| {
+                let n = calls_cb.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    out.fill(0.25);
+                    160.min(out.len())
+                } else if n == 1 {
+                    entered_tx.send(()).ok();
+                    release_rx
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(5))
+                        .ok();
+                    0
+                } else {
+                    0
+                }
+            })
+            .validate()
+            .unwrap();
+
+        let (mock, dev) = MockHandle::new(spec.frame_bytes);
+        mock.set_latency(160);
+        let audio = AudioOutput::from_device(spec, dev, clock.clock_fn()).unwrap();
+        audio.play();
+
+        mock.wait_for("first render quantum accepted", |s| s.writes >= 1);
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("second render callback did not enter");
+
+        if do_flush {
+            audio.flush();
+        } else {
+            audio.pause();
+        }
+        release_tx.send(()).unwrap();
+
+        mock.wait_for("device flush completed", |s| s.flushes >= 1);
+        assert_eq!(
+            mock.0.0.lock().unwrap().flush_pending_calls,
+            0,
+            "concurrent {} before zero-frame render must not call flush_pending()",
+            if do_flush { "flush" } else { "pause" }
+        );
+    }
 }

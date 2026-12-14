@@ -169,12 +169,14 @@ impl El {
     /// Move commits are instant unless the handler calls [`Tx::animated`].
     #[inline]
     pub fn on_drag<S: 'static>(self, f: impl Fn(&mut S, &mut Drag, &mut Tx) + 'static) -> Self {
+        rune_render::layers::register_layer_effects();
         self.on_drag_handler(DragHandler::new(f))
     }
     /// [`El::on_drag`] for a component that doesn't read the app's state (a scroll bar that
     /// only scrolls through its `Tx`), so it works in any app.
     #[inline]
     pub fn on_drag_any(self, f: impl Fn(&mut Drag, &mut Tx) + 'static) -> Self {
+        rune_render::layers::register_layer_effects();
         self.on_drag_handler(DragHandler::any(f))
     }
     /// Drag this element out of the window into another app, as a file, image or text. Once
@@ -199,6 +201,8 @@ impl El {
         mut self,
         f: impl Fn(&S) -> Option<crate::DragItem> + 'static,
     ) -> Self {
+        crate::drag_out::register_drag_out();
+        rune_render::layers::register_layer_effects();
         self.handlers.drag_out = Some(Rc::new(move |s| {
             f(s.cast::<S>()
                 .expect("handler registered for a different state type than the app's"))

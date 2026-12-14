@@ -57,6 +57,10 @@ pub(crate) struct Cache<T> {
     l1: Option<Box<L1Cache>>,
     l1_len: usize,
     has_probationary: bool,
+    used_gen: u32,
+    used_gen_bytes: u64,
+    oldest_prob_gen: u32,
+    prob_bytes: u64,
 }
 
 impl<T> Cache<T> {
@@ -68,6 +72,10 @@ impl<T> Cache<T> {
             l1: None,
             l1_len: 0,
             has_probationary: false,
+            used_gen: 0,
+            used_gen_bytes: 0,
+            oldest_prob_gen: 0,
+            prob_bytes: 0,
             map: KeyMap::default(),
             bytes: 0,
             direct_bytes: 0,
@@ -99,8 +107,6 @@ pub(crate) fn hashbrown_map_bytes(cap: usize, entry_size: usize) -> usize {
         .saturating_mul(entry_size.saturating_add(1))
         .saturating_add(16)
 }
-
-
 
 impl<T> Cache<T> {
     /// Hashbrown physical bucket + control-byte + group-padding overhead of `self.map`.
@@ -141,16 +147,6 @@ impl<T> Cache<T> {
     pub(super) fn clear_l1(&mut self) {
         self.l1 = None;
         self.l1_len = self.map.len();
-    }
-
-    #[inline]
-    pub(super) fn has_probationary(&self) -> bool {
-        self.has_probationary
-    }
-
-    #[inline]
-    pub(super) fn set_probationary(&mut self, has_probationary: bool) {
-        self.has_probationary = has_probationary;
     }
 
     #[inline]
@@ -271,11 +267,18 @@ pub(super) fn take_layout_cx_resets() -> usize {
 fn retain_shapes(shapes: &mut ShapeIndex, layouts: &Cache<Rc<Layout<Ink>>>) {
     #[cfg(test)]
     SHAPES_RETAINS.with(|c| c.set(c.get() + 1));
+    if shapes.is_exact(layouts.len()) {
+        debug_assert!(shapes.map.values().all(|key| layouts.contains_key(key)));
+        shapes.evict_debt = 0;
+        shapes.sync_gauge();
+        return;
+    }
     let before = shapes.map.len();
+    let untracked = shapes.untracked;
     shapes.map.retain(|_, key| layouts.contains_key(key));
     // Repoint any evicted `shapes[shape]` to a surviving layout (preferring definite over repeat probe),
     // including entries already removed in O(1) via `ShapeIndex::note_evicted` (`evict_debt > 0`).
-    if (shapes.map.len() < before || shapes.evict_debt > 0) && layouts.len() > 0 {
+    if (untracked || shapes.map.len() < before || shapes.evict_debt > 0) && layouts.len() > 0 {
         for (&key, entry) in layouts.iter() {
             match shapes.map.entry(entry.shape) {
                 std::collections::hash_map::Entry::Vacant(slot) => {
@@ -292,12 +295,17 @@ fn retain_shapes(shapes: &mut ShapeIndex, layouts: &Cache<Rc<Layout<Ink>>>) {
         }
     }
     shapes.evict_debt = 0;
+    shapes.untracked = false;
     shapes.sync_gauge();
 }
 
-/// Keys only: the previous width can be reused once its node lets go.
+/// Keys only: the previous widths can be reused once their nodes let go.
 /// Eviction and ownership stay with the ordinary cache.
-const ALTERNATES: usize = 2048;
+/// Organized as 64 sets × 32 ways (2,048 entries, 32 KiB) so multi-width flex/grid passes on the
+/// same `shape_key` retain up to 32 alternate widths without direct-mapped thrashing.
+const ALTERNATE_SETS: usize = 64;
+const ALTERNATE_WAYS: usize = 32;
+const ALTERNATES: usize = ALTERNATE_SETS * ALTERNATE_WAYS;
 const INTRINSICS: usize = 1024;
 const PROBE_BYTES: usize = 128 << 10;
 
@@ -309,12 +317,24 @@ struct Intrinsic {
     cost: usize,
 }
 
-#[derive(Default)]
 struct LayoutHints {
     alternate: Box<[(u64, u64)]>,
+    alt_cursor: [u8; ALTERNATE_SETS],
     intrinsic: Box<[Intrinsic]>,
     probe_bytes: usize,
     lease: CacheLease,
+}
+
+impl Default for LayoutHints {
+    fn default() -> Self {
+        Self {
+            alternate: Box::default(),
+            alt_cursor: [0; ALTERNATE_SETS],
+            intrinsic: Box::default(),
+            probe_bytes: 0,
+            lease: CacheLease::default(),
+        }
+    }
 }
 
 impl LayoutHints {
@@ -345,8 +365,12 @@ impl Cache<Rc<Layout<Ink>>> {
     #[inline]
     fn get_hit_rc_slow(&mut self, key: u64, g: u32) -> Option<Rc<Layout<Ink>>> {
         let entry = self.map.get_mut(&key)?;
+        let (was_used, was_promoted, cost) = (entry.used, entry.is_promoted(), entry.cost);
         entry.touch(g);
         let rc = entry.value.clone();
+        if was_used != g {
+            self.note_used_touch(g, cost, was_promoted);
+        }
         self.l1.get_or_insert_with(L1Cache::new).put(key, g, &rc);
         self.l1_len = self.map.len();
         Some(rc)
@@ -378,12 +402,12 @@ impl Cache<Rc<Layout<Ink>>> {
         self.recycle.as_ref().map_or(0, |p| p.gauge_bytes())
     }
 
-    pub(super) fn take_recycled(&mut self, text_len: usize) -> (Layout<Ink>, usize) {
+    pub(super) fn take_recycled(&mut self, text_len: usize) -> (Rc<Layout<Ink>>, usize) {
         let want = estimate_layout_bytes(text_len);
         self.recycle
             .as_mut()
             .and_then(|p| p.take(want))
-            .unwrap_or_else(|| (Layout::default(), 0))
+            .unwrap_or_else(|| (Rc::new(Layout::default()), 0))
     }
 
     #[cfg(test)]
@@ -397,21 +421,39 @@ impl Cache<Rc<Layout<Ink>>> {
             hints.alternate = vec![(0, 0); ALTERNATES].into_boxed_slice();
             hints.sync();
         }
-        hints.alternate[shape as usize % ALTERNATES] = (shape, key);
+        let set = (shape as usize) & (ALTERNATE_SETS - 1);
+        let base = set * ALTERNATE_WAYS;
+        let ways = &mut hints.alternate[base..base + ALTERNATE_WAYS];
+        if ways.contains(&(shape, key)) {
+            return;
+        }
+        let cursor = &mut hints.alt_cursor[set];
+        let way = (*cursor as usize) & (ALTERNATE_WAYS - 1);
+        ways[way] = (shape, key);
+        *cursor = cursor.wrapping_add(1) & ((ALTERNATE_WAYS - 1) as u8);
     }
 
     pub(super) fn spare_width(&self, shape: u64, g: u32) -> Option<u64> {
-        let &(tag, key) = self
-            .hints
-            .as_ref()?
-            .alternate
-            .get(shape as usize % ALTERNATES)?;
-        if tag != shape {
-            return None;
+        let hints = self.hints.as_ref()?;
+        let set = (shape as usize) & (ALTERNATE_SETS - 1);
+        let base = set * ALTERNATE_WAYS;
+        let ways = hints.alternate.get(base..base + ALTERNATE_WAYS)?;
+        let start = (hints.alt_cursor[set] as usize) & (ALTERNATE_WAYS - 1);
+        let (before, from_start) = ways.split_at(start);
+        for &(tag, key) in from_start.iter().chain(before.iter()) {
+            if tag != shape {
+                continue;
+            }
+            if let Some(e) = self.get(&key)
+                && e.shape == shape
+                && e.used != g
+                && !e.is_repeat_probe()
+                && Rc::strong_count(&e.value) == 1
+            {
+                return Some(key);
+            }
         }
-        let e = self.get(&key)?;
-        (e.shape == shape && e.used != g && !e.is_repeat_probe() && Rc::strong_count(&e.value) == 1)
-            .then_some(key)
+        None
     }
 
     pub(super) fn intrinsic_widths(&self, key: u64) -> Option<(f32, f32)> {
@@ -517,8 +559,10 @@ const UNCONSTRAINED_BIT: u32 = 1 << 31;
 const REPEAT_PROBE_BIT: u32 = 1 << 30;
 /// Bit 29 of `Entry::prepared`: marks an entry re-hit across commits (SLRU protected segment).
 const PROMOTED_BIT: u32 = 1 << 29;
+/// Bit 28 of `Entry::prepared`: tracked as a single container pointer in `LayoutTracker` (O(1)).
+const TRACKED_WHOLE_BIT: u32 = 1 << 28;
 /// Flag bits preserved across `keep_prepared` pass updates.
-const ENTRY_FLAGS_MASK: u32 = UNCONSTRAINED_BIT | REPEAT_PROBE_BIT | PROMOTED_BIT;
+const ENTRY_FLAGS_MASK: u32 = UNCONSTRAINED_BIT | REPEAT_PROBE_BIT | PROMOTED_BIT | TRACKED_WHOLE_BIT;
 /// Low 29 bits of `Entry::prepared`: the `Tx::prepare_text` pass counter (`1..=PREPARED_MASK`).
 const PREPARED_MASK: u32 = !ENTRY_FLAGS_MASK;
 
@@ -541,6 +585,8 @@ impl<T: CacheValue> Entry<T> {
 }
 
 impl<T> Entry<T> {
+    #[inline] pub(crate) fn with_tracked_whole(mut self) -> Self { self.prepared |= TRACKED_WHOLE_BIT; self }
+    #[inline] pub(crate) fn is_tracked_whole(&self) -> bool { self.prepared & TRACKED_WHOLE_BIT != 0 }
     #[inline]
     pub(crate) fn with_min_cost(mut self, min_cost: usize) -> Self {
         let min_u32 = min_cost.min(u32::MAX as usize) as u32;
@@ -748,3 +794,7 @@ mod tests;
 #[cfg(test)]
 #[path = "cache/shape_fallback_tests.rs"]
 mod shape_fallback_tests;
+
+#[cfg(test)]
+#[path = "cache_ring_tests.rs"]
+mod ring_tests;

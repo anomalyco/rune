@@ -361,7 +361,7 @@ fn bars_that_keep_their_springs_draw_the_same_frames() {
     };
     let got = [record(0), record(1)];
     eprintln!("GOLDEN = [{:#018x}, {:#018x}]", got[0], got[1]);
-    const GOLDEN: [u64; 2] = [0x64ef_8842_6b44_fac8, 0x629b_5e0d_a6dd_5f85];
+    const GOLDEN: [u64; 2] = [0x4635_fc17_963a_df0d, 0xad34_6550_61e3_55a5];
     assert_eq!(got, GOLDEN, "kit bar, native bar");
 }
 

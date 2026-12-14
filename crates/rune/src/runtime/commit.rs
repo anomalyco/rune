@@ -72,6 +72,11 @@ mod prepare;
 pub(super) mod apply;
 pub(super) mod apply_scratch;
 mod device;
+pub(super) mod eager_scroll_cull;
+#[cfg(test)]
+mod eager_scroll_cull_edge_tests;
+#[cfg(test)]
+mod eager_scroll_cull_tests;
 mod fired;
 mod measurement;
 pub(super) mod flatten;
@@ -167,8 +172,10 @@ pub(crate) struct CommitState {
     pub(crate) defaults: cx::ViewDefaults,
     pub(in crate::runtime) reuse: relayout::Reuse,
     pub(in crate::runtime) layout: LayoutEngine,
+    pub(in crate::runtime) eager_scroll_cull: eager_scroll_cull::EagerScrollCullState,
     gauges: parked_virtuals::CommitGauges,
     pub(in crate::runtime) memo: crate::memo::MemoCache,
+    pub(in crate::runtime) a11y_reused: memo_reuse::A11yReusedTracker,
     apply_scratch: apply_scratch::ApplyScratch,
     pub(in crate::runtime) watch: crate::tooling::perf_warn::Watch,
     /// Per-runtime sibling key diagnostics (duplicate keys, opt-in `--tree` warnings, strict mode).
@@ -222,8 +229,10 @@ impl CommitState {
     pub(in crate::runtime) fn new() -> Self {
         Self {
             layout: LayoutEngine::new(),
+            eager_scroll_cull: eager_scroll_cull::EagerScrollCullState::default(),
             gauges: parked_virtuals::CommitGauges::new(),
             memo: Default::default(),
+            a11y_reused: Default::default(),
             memo_since: 0,
             apply_scratch: Default::default(),
             commits: 0,
@@ -361,8 +370,12 @@ impl CommitState {
 
     pub(in crate::runtime) fn rest(&mut self) {
         self.memo.rest();
+        self.a11y_reused.rest();
         self.retained.rest();
         self.recent_virtuals.clear();
+        for v in self.virtuals.values_mut() {
+            v.rest();
+        }
         self.layout_seen.flush_cold();
         self.layout.trim_in_place(true);
         self.shrink_tables();
@@ -378,6 +391,8 @@ impl CommitState {
             .total_retained_bytes
             .saturating_add(self.apply_scratch.estimated_bytes())
             .saturating_add(self.layout_seen.estimated_bytes())
+            .saturating_add(self.a11y_reused.heap_bytes())
+            .saturating_add(self.eager_scroll_cull.estimated_bytes())
     }
 
     /// Estimated retained CPU heap bytes across layout arenas and mounted/parked virtual lists.
@@ -426,6 +441,7 @@ impl CommitState {
     fn shrink_tables(&mut self) {
         use crate::runtime::rest::{shrink_map, shrink_set};
         self.apply_scratch.rest();
+        self.eager_scroll_cull.shrink();
         self.layout_seen.shrink_tables();
         self.layout_fired.rest();
         self.screen_fired.rest();
@@ -568,7 +584,7 @@ impl CommitState {
     }
 }
 
-pub(super) use measure::{Measured, unwrapped_width};
+pub(super) use measure::Measured;
 pub(super) use measurement::Measurement;
 use fired::Fired;
 
@@ -677,15 +693,27 @@ impl RuntimeCore {
     }
 
     /// Settles `measured`'s layout reads, then re-measures (up to 4 times) while a requested
-    /// focus moves into a node the last pass hadn't mounted.
+    /// focus moves into a node the last pass hadn't mounted or a focus callback mutates state
+    /// or redirects focus.
     fn settle_reads_and_focus(&mut self, app: &mut dyn AppDriver, measured: Measured, tx: &Tx) -> Measured {
         let mut measured = self.settle_layout_reads(app, measured, tx);
-        for _ in 0..4 {
-            if !self.sync_requested_focus(app, &mut measured.nodes, &measured.memo_reused, measured.defaults.no_focus_rescue) { break; }
+        for pass in 0..4 {
+            let changed = self.sync_requested_focus(
+                app,
+                &mut measured.nodes,
+                &measured.memo_reused,
+                measured.defaults.no_focus_rescue,
+                pass > 0,
+            );
+            if !changed {
+                if self.kbd.focus_request.is_some() {
+                    continue;
+                }
+                break;
+            }
             self.discard_measured_for(measured, crate::memo::retained::RetainedFallbackReason::FocusOrIme);
             measured = self.measure(app, tx);
             measured = self.settle_layout_reads(app, measured, tx);
-            if self.kbd.focus_request.is_none() { break; }
         }
         measured
     }
@@ -699,7 +727,7 @@ impl RuntimeCore {
 
     /// Remounts virtual windows after a scroll request moved a viewport, without re-running
     /// `view` when nothing the view reads has changed since the last commit.
-    pub(in crate::runtime) fn commit_virtual_scroll(&mut self, app: &mut dyn AppDriver, tx: &Tx) {
+    pub(in crate::runtime) fn commit_virtual_scroll_impl(&mut self, app: &mut dyn AppDriver, tx: &Tx) {
         self.commit.set_state_unchanged(!self.commit.dirty && !self.commit.relayout && self.commit.commits > 0);
         if self.settled && !tx.commit.lands() {
             let settled_tx = Tx { commit: tx.commit.merge(Commit::SettleKeepScroll), ..Tx::default() };
@@ -715,6 +743,15 @@ impl RuntimeCore {
 
     /// Restores any nodes moved out of `self.nodes` and recycles `measured`'s buffers before a
     /// commit pass re-measures.
+    /// Bumps `tree.nodes_gen` for an in-place measurement or retry restore while keeping
+    /// `a11y_reused` chained across the logically unchanged `tree.nodes` slice.
+    #[inline]
+    pub(super) fn advance_measure_nodes_gen(&mut self) {
+        let before_gen = self.tree.nodes_gen();
+        self.tree.nodes_changed();
+        self.commit.a11y_reused.on_identity_gen(before_gen, self.tree.nodes_gen());
+    }
+
     #[inline]
     pub(super) fn discard_measured(&mut self, measured: Measured) {
         self.discard_measured_for(measured, crate::memo::retained::RetainedFallbackReason::GlobalBlocked);
@@ -723,7 +760,7 @@ impl RuntimeCore {
     #[inline]
     pub(super) fn discard_measured_for(&mut self, measured: Measured, reason: crate::memo::retained::RetainedFallbackReason) {
         let was_retained = measured.kind == relayout::CommitKind::Retained;
-        self.tree.nodes_changed();
+        self.advance_measure_nodes_gen();
         self.commit.discard_measured(
             &mut self.tree.nodes,
             &mut self.tree.spare_nodes,

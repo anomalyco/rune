@@ -120,6 +120,7 @@ fn items_plan_unchanged(
 }
 
 impl Measurement<'_> {
+    #[cfg(test)]
     pub(in crate::runtime) fn remount_virtuals(
         self,
         text: &mut TextSystem,
@@ -176,7 +177,7 @@ impl Measurement<'_> {
             let overscroll = self.nodes[scroll_idx].scroll_edges.overscroll(horizontal);
             let old_scroll = self.scrolls.get(&scroll_id);
             let held = !horizontal && sticky && old_scroll.is_none_or(|s| s.pinned());
-            let offset = if horizontal { old_scroll.map_or(0.0, |s| s.x.offset) } else { old_scroll.map_or(0.0, |s| s.offset) };
+            let raw_offset = if horizontal { old_scroll.map_or(0.0, |s| s.x.offset) } else { old_scroll.map_or(0.0, |s| s.offset) };
             v.viewport = if horizontal { self.nodes[scroll_idx].local.w } else { self.nodes[scroll_idx].local.h };
             let (mut offset, pinned) = virtual_list::enclosing_growth::locate_in_tree(
                 self.nodes,
@@ -184,12 +185,14 @@ impl Measurement<'_> {
                 scroll_idx,
                 self.motion,
                 v,
-                offset,
+                raw_offset,
                 held,
                 virtual_list::enclosing_growth::TreeGrowthMode::Applied,
             );
-            v.anchor = if held || pinned || v.passed() || v.no_anchor { None } else { v.first_visible(offset, |_| true) };
-            if held {
+            let can_anchor = crate::runtime::commit::measure::virtuals::nested_anchor::list_may_own_anchor(self.virtuals, &path, true, raw_offset);
+            let v = self.virtuals.get_mut(&path).expect("virtual list");
+            v.anchor = if held || pinned || v.passed() || v.no_anchor || !can_anchor { None } else { v.first_visible(offset, |_| true) };
+            if held || !can_anchor {
                 v.anchor_offset = None;
             }
             let owned = self.scroll_requests.owns_anchor(&v.scroll_path);
@@ -199,8 +202,11 @@ impl Measurement<'_> {
                 scroll_offset::shift_scroll_anchor(self.scrolls, self.touch_scroll, scroll_id, horizontal, delta, overscroll);
             }
             let shown = std::mem::take(&mut v.shown);
+            let instant_pose = v.take_instant_pose_fill();
             let budget = if full_virtual_window || v.fill_mode() == crate::el::VirtualFill::Eager {
                 crate::el::virtual_list::SelectBudget::None
+            } else if instant_pose && v.fits_instant_pose_overscan(offset, pinned) {
+                crate::el::virtual_list::SelectBudget::InstantPose(&shown)
             } else if pinned {
                 if v.has_deferred_overscan_fill() {
                     crate::el::virtual_list::SelectBudget::PinnedFill(&shown)
@@ -211,7 +217,7 @@ impl Measurement<'_> {
                 crate::el::virtual_list::SelectBudget::Scroll(&shown)
             };
             v.select_with(offset, pinned, budget, true);
-            if held {
+            if held || !can_anchor {
                 v.anchor = None;
                 v.anchor_offset = None;
             }
@@ -267,8 +273,8 @@ impl Measurement<'_> {
                 {
                     row_end += 1;
                 }
-                if let Some(k) = &self.nodes[cur].key {
-                    mounted_rows.insert(k.to_string(), (cur, row_end));
+                if let Some(k) = self.nodes[cur].key.as_deref() {
+                    mounted_rows.insert(k.to_owned(), (cur, row_end));
                 }
                 cur = row_end;
             }

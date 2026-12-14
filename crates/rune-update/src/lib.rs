@@ -17,16 +17,27 @@
 //! - [`delta`] (desktop, `feature = "delta"`): dual-magic (`rnpatch-v1` + `ocpatch-v1`) binary delta engine.
 //! - [`packaging`] (desktop, `feature = "packaging"`): macOS `Info.plist` XML generator and Ed25519-signed `schema: 1` manifest builder.
 
+#[cfg(feature = "runtime")]
 pub mod config;
+#[cfg(feature = "runtime")]
 pub mod fault;
+#[cfg(feature = "runtime")]
 pub mod feed;
+#[cfg(feature = "runtime")]
 pub mod handoff;
+#[cfg(feature = "runtime")]
 pub mod hooks;
+#[cfg(feature = "runtime")]
 pub mod machine;
+#[cfg(feature = "runtime")]
 pub mod model;
+#[cfg(feature = "runtime")]
 pub mod policy;
+#[cfg(feature = "runtime")]
 pub mod store;
+#[cfg(feature = "runtime")]
 pub mod transport;
+#[cfg(feature = "runtime")]
 pub mod trust;
 
 #[cfg(feature = "in-app")]
@@ -70,6 +81,16 @@ pub mod packaging;
 #[cfg(all(target_os = "linux", feature = "in-app"))]
 pub mod linux;
 
+#[cfg(any(
+    all(target_os = "macos", feature = "in-app"),
+    all(
+        test,
+        feature = "runtime",
+        not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))
+    )
+))]
+pub(crate) mod plist_read;
+
 #[cfg(all(target_os = "macos", feature = "in-app"))]
 pub mod macos;
 
@@ -91,5 +112,5 @@ pub const fn is_desktop_target() -> bool {
     ))
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "runtime"))]
 mod tests;

@@ -13,6 +13,18 @@ use super::sticky::{Hold, Keep, Reveal};
 use super::{AppDriver, Commit, HashMap, NodeId, RuntimeCore, ScrollKeyAnchor, ScrollRequest, ScrollState, Tx, element_path, scroll_x};
 use crate::machine::{Attempt, Effects};
 
+/// Per-gesture web wheel claim latched on a gesture's first non-zero delta so browser
+/// passthrough (e.g. sideways trackpad Back/Forward swipes) and mid-gesture edge hits stay
+/// consistent for the entire gesture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+pub(in crate::runtime) enum WebWheelClaim {
+    /// Rune owns this gesture (handler, modal, pointer lock, scrollable viewport, or contained overscroll).
+    Claimed,
+    /// Rune left this gesture to the browser (`horizontal`: x vs y; `positive`: opening delta sign).
+    Unclaimed { horizontal: bool, positive: bool },
+}
+
 /// Retained scroll viewports, wheel gesture locking, scroll requests and per-frame sticky state.
 /// Ordered hot-first under `#[repr(C)]` so per-node sticky vectors and `scrolls` stay contiguous.
 #[repr(C)]
@@ -50,6 +62,9 @@ pub(crate) struct ScrollTables {
     /// (including after a zero-delta `Began`, diagonal slop, edge reversal, or mouse drift past
     /// `RUN_SLOP`) keep resolving from the forwarded viewport instead of `(ev.x, ev.y)`.
     wheel_forward: Option<(Attempt, NodeId)>,
+    /// Per-gesture web wheel claim latched on the first non-zero delta of a wheel gesture.
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    web_wheel_claim: Option<(Attempt, WebWheelClaim)>,
     /// Reusable scratch buffers for `SnapPhase` sampling and pinned-reflow row matching.
     pub(in crate::runtime) snap_scratch: super::drawn::SnapScratch,
     /// Viewports whose `El::stick_bottom_stop_at` fired this step while virtual lists exist,
@@ -77,6 +92,7 @@ impl ScrollTables {
             wheel_curve: crate::WheelCurve::Chromium,
             wheel_line: None,
             wheel_forward: None,
+            web_wheel_claim: None,
             snap_scratch: Default::default(),
             stop_reanchor: Vec::new(),
         }
@@ -171,6 +187,11 @@ impl ScrollTables {
     }
 
     #[inline]
+    pub(in crate::runtime) fn wheel_precise_on(&self, id: NodeId, now: f64) -> bool {
+        self.wheel_lock.wheel_precise_on(id, now)
+    }
+
+    #[inline]
     pub(in crate::runtime) fn wheel_phased_carrying(&self, now: f64) -> bool {
         self.wheel_lock.phased_carrying(now)
     }
@@ -183,6 +204,12 @@ impl ScrollTables {
     #[inline]
     pub(in crate::runtime) fn wheel_notched(&mut self, now: f64, notch: bool) -> bool {
         self.wheel_lock.notched(now, notch)
+    }
+
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    #[inline]
+    pub(in crate::runtime) fn wheel_would_be_notched(&self, now: f64, notch: bool) -> bool {
+        self.wheel_lock.would_be_notched(now, notch)
     }
 
     #[inline]
@@ -223,6 +250,23 @@ impl ScrollTables {
         if self.wheel_forward.is_some_and(|(g, _)| g == gesture) {
             self.wheel_forward = None;
         }
+    }
+
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    #[inline]
+    pub(in crate::runtime) fn web_wheel_claim_of(&self, gesture: Attempt) -> Option<WebWheelClaim> {
+        self.web_wheel_claim.and_then(|(g, claim)| (g == gesture).then_some(claim))
+    }
+
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    #[inline]
+    pub(in crate::runtime) fn set_web_wheel_claim(&mut self, gesture: Attempt, claim: WebWheelClaim) {
+        self.web_wheel_claim = Some((gesture, claim));
+    }
+
+    #[inline]
+    pub(super) fn clear_web_wheel_claim(&mut self) {
+        self.web_wheel_claim = None;
     }
 
     #[inline]
@@ -352,7 +396,7 @@ impl Requests {
     pub fn keeps_mut(&mut self) -> impl Iterator<Item = &mut Keep> { self.keeps.iter_mut() }
     pub fn reveals(&self) -> impl Iterator<Item = &Reveal> { self.reveals.iter() }
 
-    #[cfg(test)]
+    #[inline]
     pub(in crate::runtime) fn glide_reveal(&self) -> &GlideRevealState { &self.glide_reveal }
 
     #[inline]
@@ -389,6 +433,17 @@ impl Requests {
     #[inline]
     pub(in crate::runtime) fn step_glide_reveal(&mut self, event: GlideRevealEvent<'_>) -> Effects<GlideRevealEffect> {
         step_glide_reveal(&mut self.glide_reveal, event)
+    }
+
+    /// Read-only check matching [`Self::cancel_reveal_for_viewport`]: whether `id` (or its
+    /// `path`) has an active glide reveal or pending reveal request.
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    pub(in crate::runtime) fn has_reveal_for_viewport(&self, id: NodeId, path: Option<&str>) -> bool {
+        self.glide_reveal.viewport_id() == Some(id)
+            || path.is_some_and(|vp| {
+                self.glide_reveal.viewport() == Some(vp)
+                    || self.reveals.iter().any(|r| r.viewport == vp)
+            })
     }
 
     /// Cancels any active glide reveal and companion `Reveal` targeting viewport `(id, path)`.
@@ -584,6 +639,10 @@ where G: Fn(&str) -> bool, A: Fn(&str) -> bool, M: Fn(&Reveal) -> bool {
 impl RuntimeCore {
     /// Resolve stops, reveals and destinations against the tree from the update that requested them.
     pub(in crate::runtime) fn finish_scroll_requests(&mut self, app: &mut dyn AppDriver, tx: &mut Tx, follow: bool) {
+        let pending_reveals = self.frame.pending.take_cold(|c| &mut c.scroll_to);
+        if !pending_reveals.is_empty() {
+            tx.cold_mut().scroll_to.extend(pending_reveals);
+        }
         let snaps = tx.commit.snaps();
         let Some(cold) = tx.cold.as_deref_mut().filter(|cold| cold.scrolls()) else {
             // No request: only the caret to follow, if that.

@@ -423,11 +423,13 @@ impl Win {
             pacing.note_transactional_frame();
             return;
         }
-        if !hidden
-            && surface::present_mode_tracks_fifo_drain(self.config.present_mode)
-            && let (Some(seq), Some(target)) = (drawable, target)
-        {
-            pacing.note_submitted(seq, target, cpu_work);
+        if !hidden {
+            pacing.note_cpu_work(cpu_work);
+            if surface::present_mode_tracks_fifo_drain(self.config.present_mode)
+                && let (Some(seq), Some(target)) = (drawable, target)
+            {
+                pacing.note_submitted(seq, target, cpu_work);
+            }
         }
     }
 

@@ -78,8 +78,8 @@ enum ActiveHost {
     Wayland(WaylandHost),
 }
 
-/// Per-window Linux coordinator for hosted [`El::native_view`](crate::El::native_view) slots.
-pub(crate) struct NativeViews {
+/// Concrete per-window Linux coordinator stored behind [`super::NativeViews`]'s lazy hook shell.
+pub(super) struct NativeViewsInner {
     host: ActiveHost,
     owned_display: Option<OwnedDisplayHandle>,
     inbox: Rc<FocusInbox>,
@@ -87,7 +87,7 @@ pub(crate) struct NativeViews {
     wake: RefCell<Option<Rc<dyn Fn()>>>,
 }
 
-impl Default for NativeViews {
+impl Default for NativeViewsInner {
     fn default() -> Self {
         Self {
             host: ActiveHost::None,
@@ -99,7 +99,7 @@ impl Default for NativeViews {
     }
 }
 
-impl NativeViews {
+impl NativeViewsInner {
     /// Stores winit's owned display handle (from `ActiveEventLoop::owned_display_handle`) so
     /// backed slots keep the underlying `wl_display` / X11 `Display` alive for the entire
     /// lifetime of any borrowed `DisplayHandle<'_>`.
@@ -662,7 +662,7 @@ impl NativeViews {
     }
 }
 
-impl Drop for NativeViews {
+impl Drop for NativeViewsInner {
     fn drop(&mut self) {
         self.detach_all();
     }

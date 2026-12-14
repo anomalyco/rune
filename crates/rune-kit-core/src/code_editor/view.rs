@@ -30,11 +30,37 @@ macro_rules! with_some {
     };
 }
 
+/// `\n` bytes in `s`, counted eight bytes at a time via carry-free MSB-masked SWAR.
+#[inline]
+pub(super) fn count_newlines(s: &[u8]) -> usize {
+    let (chunks, rem) = s.as_chunks::<8>();
+    let mut n = 0usize;
+    for &c in chunks {
+        let xor = u64::from_le_bytes(c) ^ 0x0a0a_0a0a_0a0a_0a0a;
+        let eq_lo = (xor & 0x7f7f_7f7f_7f7f_7f7f).wrapping_add(0x7f7f_7f7f_7f7f_7f7f);
+        let eq = !(eq_lo | xor | 0x7f7f_7f7f_7f7f_7f7f);
+        n += eq.count_ones() as usize;
+    }
+    n + rem.iter().filter(|&&b| b == b'\n').count()
+}
+
+/// Steps a forward selection whose active `focus` lands immediately after `'\n'` back by one byte
+/// so the active-line band and gutter highlight stay on the last selected line.
+#[inline]
+fn step_back_trailing_newline(bytes: &[u8], anchor: usize, focus: usize) -> usize {
+    let a = anchor.min(bytes.len());
+    let f = focus.min(bytes.len());
+    if f > a && bytes[f - 1] == b'\n' { f - 1 } else { f }
+}
+
 /// Borrows `edit.text` zero-copy when no display transforms, IME preedit, or secure masking are
 /// active, and computes the caret's byte offset in the resulting display text.
 pub(super) fn display_text_and_caret(edit: &TextEdit) -> (Cow<'_, str>, usize) {
     if !edit.has_display_transforms() && edit.preedit().is_none() && !edit.is_masked() {
-        return (Cow::Borrowed(&edit.text), edit.focus.min(edit.text.len()));
+        return (
+            Cow::Borrowed(&edit.text),
+            step_back_trailing_newline(edit.text.as_bytes(), edit.anchor, edit.focus),
+        );
     }
     let (owned, pre_range) = edit.display();
     let caret = match pre_range {
@@ -46,7 +72,10 @@ pub(super) fn display_text_and_caret(edit: &TextEdit) -> (Cow<'_, str>, usize) {
                 .min(pre_end - pre_start);
             (pre_start + rel).min(owned.len())
         }
-        None => edit.display_index(edit.focus).min(owned.len()),
+        None => {
+            let (da, df) = edit.display_selection_range(edit.anchor, edit.focus);
+            step_back_trailing_newline(owned.as_bytes(), da, df)
+        }
     };
     (Cow::Owned(owned), caret)
 }
@@ -106,10 +135,15 @@ impl CodeEditor {
         };
 
         let mut plan_wrap_width = None;
+        let mut active_line_for_syntax: Option<usize> = None;
         let plan = if has_plan {
             let (display_text, line_count, active_line) = if has_folds {
-                let focus_clamped = edit.focus.min(edit.text.len());
-                let active_src = edit.text.as_bytes()[..focus_clamped].iter().filter(|&&b| b == b'\n').count();
+                let focus_clamped = if edit.is_composing() {
+                    edit.focus.min(edit.text.len())
+                } else {
+                    step_back_trailing_newline(edit.text.as_bytes(), edit.anchor, edit.focus)
+                };
+                let active_src = count_newlines(&edit.text.as_bytes()[..focus_clamped]);
                 let display_text = if !edit.has_display_transforms() && edit.preedit().is_none() && !edit.is_masked() {
                     match &fold_byte_map {
                         Some(bm) => bm.display_text(&edit.text),
@@ -127,10 +161,11 @@ impl CodeEditor {
                 let (display_text, display_caret) = display_text_and_caret(&edit);
                 let bytes = display_text.as_bytes();
                 let caret_clamped = display_caret.min(bytes.len());
-                let active_line = bytes[..caret_clamped].iter().filter(|&&b| b == b'\n').count();
-                let tail_newlines = bytes[caret_clamped..].iter().filter(|&&b| b == b'\n').count();
+                let active_line = count_newlines(&bytes[..caret_clamped]);
+                let tail_newlines = count_newlines(&bytes[caret_clamped..]);
                 (display_text, active_line + tail_newlines + 1, active_line)
             };
+            active_line_for_syntax = Some(active_line);
             let wrap_width = resolve_wrap(line_count);
             plan_wrap_width = wrap_width;
             let source_text: &str = if has_folds { &edit.text } else { &display_text };
@@ -190,13 +225,26 @@ impl CodeEditor {
             handle.publish_snapshot(snapshot, wrap_settled);
         }
 
-        // Syntax highlighting spans (cached per revision) + user spans; never pass secure
-        // plaintext into the shared highlight cache or bracket matcher.
-        let spans = if edit.is_secure() {
-            rune::SharedSpans::from_vec(std::mem::take(&mut self.surface.extra_spans))
+        // Syntax highlighting spans (incrementally cached per model & revision) + user spans;
+        // never pass secure plaintext into the shared highlight cache or bracket matcher.
+        let (spans, syntax_pending) = if edit.is_secure() {
+            (rune::SharedSpans::from_vec(std::mem::take(&mut self.surface.extra_spans)), None)
         } else {
-            self.surface
-                .take_merged_shared_spans(k, self.highlighter.as_ref(), self.highlight_key, lang, &edit.text)
+            if !edit.text.is_empty() && (self.highlighter.is_some() || lang.is_some()) {
+                let _ = edit.certify_text_hash();
+            }
+            let active_line = active_line_for_syntax.unwrap_or_else(|| {
+                let focus = edit.focus.min(edit.text.len());
+                count_newlines(&edit.text.as_bytes()[..focus])
+            });
+            self.surface.take_merged_editor_spans(
+                k,
+                self.highlighter.as_ref(),
+                self.highlight_key,
+                lang,
+                &edit,
+                active_line,
+            )
         };
         let min_inner = self.surface.min_inner(line_px, pad_y);
         let focused = edit.focused;
@@ -233,11 +281,7 @@ impl CodeEditor {
             field = field.wrap_anywhere();
         }
         field = attach_layout_observer(field, self.wrap, gutter_slot, site_key, self.surface.layout_handle.clone());
-        field = match spans {
-            rune::SharedSpans::Empty => field,
-            rune::SharedSpans::Shared(rc) => field.spans_shared(rc),
-            other => field.spans(other.into_vec()),
-        };
+        field = spans.apply_to_el(field);
         let line_fills = std::mem::take(&mut self.surface.line_fills);
         with_some!(field:
             (!fold_conceal.is_empty()).then_some(fold_conceal) => conceal,
@@ -297,15 +341,17 @@ impl CodeEditor {
                     {
                         return true;
                     }
-                    // `(text_fingerprint, selection)` before the key, and whether it was handled.
-                    let Some(((before_fp, before_sel), true)) = lens.try_call(s.reborrow()).map(|e| {
-                        let before = (e.text_fingerprint(), (e.anchor, e.focus));
+                    // `(content_revision, selection)` before the key, and whether it was handled.
+                    // `handle_code_key` mutates only through `TextEdit` editing methods, so
+                    // `content_revision()` detects text changes in O(1) without hashing the doc.
+                    let Some(((before_rev, before_sel), true)) = lens.try_call(s.reborrow()).map(|e| {
+                        let before = (e.content_revision(), (e.anchor, e.focus));
                         (before, handle_code_key(e, ev, edit_opts))
                     }) else {
                         return false;
                     };
                     let (text_changed, sel_changed) = lens.try_call(s.reborrow()).map_or((false, false), |e| {
-                        (e.text_fingerprint() != before_fp, (e.anchor, e.focus) != before_sel)
+                        (e.content_revision() != before_rev, (e.anchor, e.focus) != before_sel)
                     });
                     if text_changed && let Some(f) = &change_for_key {
                         f.call(s.reborrow(), tx);
@@ -352,6 +398,20 @@ impl CodeEditor {
         );
 
         let mut root = col().role("textbox").dir(Direction::Ltr).child(content);
+        if let Some((pending_rev, step_seq)) = syntax_pending {
+            root = root.child(
+                el().key(format!("syntax-tick-{pending_rev}-{step_seq}"))
+                    .pin(Some(0.0), Some(0.0), None, None)
+                    .size(0.0, 0.0)
+                    .transition(rune::Transition::none())
+                    .inert()
+                    .a11y_hidden()
+                    .on_layout_any(|_, tx| {
+                        tx.instant();
+                        tx.wake_after(std::time::Duration::ZERO);
+                    }),
+            );
+        }
         if !self.surface.plain && self.surface.internal_scroll {
             root = root.clip_rounded(k.field_metrics().radius);
         }

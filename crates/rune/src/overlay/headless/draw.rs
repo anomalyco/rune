@@ -36,6 +36,7 @@ pub(crate) fn draw_ui_faded(
         renderer.draw(encoder, target, clear);
         return;
     }
+    rune_render::layers::register_layer_effects();
     let bounds = [0.0, 0.0, size.0 as f32, size.1 as f32];
     let mut wrapped = Vec::with_capacity(rt.instances.len() + 2);
     wrapped.push(Instance::begin_layer(

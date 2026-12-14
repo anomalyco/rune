@@ -30,8 +30,8 @@ impl TextSystem {
     /// [`measure::with_text`]'s thread-local measurer.
     pub(crate) fn new_local(fonts: &[&'static [u8]], families: (&str, &str)) -> Self {
         let _warm = crate::profile::TextStageScope::enter(crate::profile::TextStage::Warm);
-        // Platform word/line dictionaries for complex scripts (Windows `icu.dll`, macOS `libicucore`).
-        #[cfg(all(any(target_os = "windows", target_os = "macos"), not(feature = "segmenter-dictionaries")))]
+        // Platform word/line dictionaries for complex scripts (Windows `icu.dll`, Apple `libicucore`, Linux `libicuuc`).
+        #[cfg(all(any(target_os = "windows", target_vendor = "apple", target_os = "linux"), not(feature = "segmenter-dictionaries")))]
         crate::segmenter::install();
         #[cfg(not(test))]
         if fonts.is_empty() {
@@ -50,7 +50,7 @@ impl TextSystem {
         families: (&str, &str),
     ) -> Self {
         let _warm = crate::profile::TextStageScope::enter(crate::profile::TextStage::Warm);
-        #[cfg(all(any(target_os = "windows", target_os = "macos"), not(feature = "segmenter-dictionaries")))]
+        #[cfg(all(any(target_os = "windows", target_vendor = "apple", target_os = "linux"), not(feature = "segmenter-dictionaries")))]
         crate::segmenter::install();
         Self::finish_new_shared(shared, families, true)
     }
@@ -62,7 +62,7 @@ impl TextSystem {
         families: (&str, &str),
     ) -> Self {
         let _warm = crate::profile::TextStageScope::enter(crate::profile::TextStage::Warm);
-        #[cfg(all(any(target_os = "windows", target_os = "macos"), not(feature = "segmenter-dictionaries")))]
+        #[cfg(all(any(target_os = "windows", target_vendor = "apple", target_os = "linux"), not(feature = "segmenter-dictionaries")))]
         crate::segmenter::install();
         Self::finish_new_shared(shared, families, false)
     }
@@ -92,7 +92,7 @@ impl TextSystem {
         let (registered, has_embedded_inter) =
             fonts::default_fonts::register_boot_fonts(&mut collection, &mut family_aliases, fonts);
         // In a browser, the face the page draws what no other font has (`platform_face`).
-        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
         platform_face::register(&mut collection);
         Self::finish_new(
             collection,
@@ -172,13 +172,13 @@ impl TextSystem {
         measurer: Option<Rc<dyn TextMeasurer>>,
     ) -> Self {
         // No system font loads here: each comes the first time a text needs it (`load_fallbacks`).
-        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
         let families = if is_default {
             fonts::web_fallback::web_default_families(cfg!(feature = "embedded-fonts"))
         } else {
             families
         };
-        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        #[cfg(not(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser")))]
         let _ = is_default;
         let (sans, mono) = families::slots(families.0, families.1);
         let family_features_hash = fonts::family_features::family_features_map_hash(&family_features);
@@ -234,6 +234,7 @@ impl TextSystem {
             runs: Cache::with_tracker(layout_tracker),
             generation: 0,
             shaped_epoch: 0,
+            fallback_chain: (0, 0),
             has_unresolved_fallback: false,
             layout_ids: LayoutIds::default(),
             families: (String::new(), String::new()),
@@ -244,7 +245,7 @@ impl TextSystem {
             has_embedded_inter: false,
             #[cfg(test)]
             local_embedded_inter: None,
-            #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+            #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
             platform_font_gen: platform_face::generation(),
             sans: String::new(),
             mono: String::new(),
@@ -421,7 +422,7 @@ impl TextSystem {
         let style = if italic { FontStyle::Italic } else { FontStyle::Normal };
         query.set_attributes(parley::fontique::Attributes::new(parley::fontique::FontWidth::NORMAL, style, FontWeight::new(weight)));
         let first = query.first_available_font();
-        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
         if first.is_none() {
             query.set_families(platform_face::FAMILY.iter().copied().map(parley::fontique::QueryFamily::Named));
             return query.first_available_font();

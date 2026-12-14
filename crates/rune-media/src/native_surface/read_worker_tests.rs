@@ -16,15 +16,6 @@ impl Drop for DeviceWitness {
     }
 }
 
-struct SignalingWitness(Arc<AtomicBool>, mpsc::Sender<()>);
-
-impl Drop for SignalingWitness {
-    fn drop(&mut self) {
-        self.0.store(true, Ordering::SeqCst);
-        self.1.send(()).ok();
-    }
-}
-
 #[test]
 fn read_worker_idle_joins_and_releases_device_on_drop() {
     let released = Arc::new(AtomicBool::new(false));

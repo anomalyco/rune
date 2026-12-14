@@ -7,7 +7,7 @@ mod lookup;
 
 /// Minimum hit entries before building a spatial grid; below this a linear reverse scan fits in
 /// a few cache lines and allocates nothing.
-pub(super) const GRID_THRESHOLD: usize = 64;
+pub(super) const GRID_THRESHOLD: usize = 16;
 
 /// Max 2D cells a single hit rect may replicate into before promoting to a 1D band or `overflow`.
 const MAX_CELLS_PER_RECT: usize = 16;
@@ -110,6 +110,11 @@ fn cell_index_fast(v: f32, scale: f32, count: usize) -> usize {
 }
 
 fn grid_dims(len: usize, vw: f32, vh: f32) -> (usize, usize) {
+    // Small lists (16..64 entries, such as a 30-row viewport or popup menu) get a compact 8×16
+    // vertical-band grid (~516 B offsets) so stacked full-width rows separate cleanly into YBands.
+    if len < 64 {
+        return (MIN_DIM, (MIN_DIM * 2).min(MAX_DIM));
+    }
     let target = (len / 2).clamp(MIN_DIM * MIN_DIM, MAX_DIM * MAX_DIM) as f64;
     let aspect = (f64::from(vw) / f64::from(vh)).clamp(0.125, 8.0);
     let cols = (target * aspect).sqrt().round().clamp(MIN_DIM as f64, MAX_DIM as f64) as usize;
@@ -365,6 +370,81 @@ impl SpatialGrid {
         }
         cell_index_fast(x_lo, self.scale_x, self.cols) == cell_index_fast(x_hi, self.scale_x, self.cols)
             && cell_index_fast(y_lo, self.scale_y, self.rows) == cell_index_fast(y_hi, self.scale_y, self.rows)
+    }
+}
+
+/// Walks a [`GridQuery`] in exact descending index order with a zero-merge fast-out over the
+/// leading suffix of `cell` or `y_band` strictly above the maximum index of the other buckets.
+#[inline]
+pub(super) fn find_rev_query<T>(query: GridQuery<'_>, mut f: impl FnMut(usize) -> Option<T>) -> Option<T> {
+    match query {
+        GridQuery::Single(indices) => {
+            for &idx in indices.iter().rev() {
+                if let Some(out) = f(idx as usize) {
+                    return Some(out);
+                }
+            }
+            None
+        }
+        GridQuery::Multi(mut slices) => {
+            let [cell, y_band, x_band, overflow] = slices;
+            let cell_top = cell.last().copied();
+            let y_top = y_band.last().copied();
+            let x_top = x_band.last().copied();
+            let ov_top = overflow.last().copied();
+            let x_ov_max = match (x_top, ov_top) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (a, b) => a.or(b),
+            };
+            let cell_floor = match (y_top, x_ov_max) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (a, b) => a.or(b),
+            };
+            if let Some(ct) = cell_top
+                && cell_floor.is_none_or(|fl| ct > fl)
+            {
+                let mut cutoff = cell.len();
+                while cutoff > 0 {
+                    let idx = cell[cutoff - 1];
+                    if cell_floor.is_some_and(|fl| idx <= fl) {
+                        break;
+                    }
+                    cutoff -= 1;
+                    if let Some(out) = f(idx as usize) {
+                        return Some(out);
+                    }
+                }
+                slices[0] = &cell[..cutoff];
+            } else {
+                let y_floor = match (cell_top, x_ov_max) {
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                    (a, b) => a.or(b),
+                };
+                if let Some(yt) = y_top
+                    && y_floor.is_none_or(|fl| yt > fl)
+                {
+                    let mut cutoff = y_band.len();
+                    while cutoff > 0 {
+                        let idx = y_band[cutoff - 1];
+                        if y_floor.is_some_and(|fl| idx <= fl) {
+                            break;
+                        }
+                        cutoff -= 1;
+                        if let Some(out) = f(idx as usize) {
+                            return Some(out);
+                        }
+                    }
+                    slices[1] = &y_band[..cutoff];
+                }
+            }
+            let mut cur = RevCursor::Grid(slices);
+            while let Some(idx) = cur.next() {
+                if let Some(out) = f(idx) {
+                    return Some(out);
+                }
+            }
+            None
+        }
     }
 }
 

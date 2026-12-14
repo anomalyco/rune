@@ -125,6 +125,7 @@ impl RuntimeCore {
             return true;
         }
 
+        crate::runtime::hooks::register_selection();
         let mut sel = phase::Selection::new(a_path, a_content, (a_byte, f_byte), (a_byte, a_byte));
         sel.host_owned = true;
         sel.anchor_end = Some(norm_anchor.to_virtual_end(ra));
@@ -641,6 +642,7 @@ impl RuntimeCore {
 
     /// Selection highlight ranges to paint (`empty` when the active selectable selection belongs
     /// to a group with host-managed selection chrome).
+    #[cfg(test)]
     pub(in crate::runtime) fn painted_selection_ranges(&self) -> Vec<(usize, usize, usize)> {
         let mut out = Vec::new();
         self.painted_selection_ranges_into(&mut out);

@@ -325,6 +325,7 @@ fn emit_attrs<'a>(node: &FlatNode<'a>, seen_ids: Option<&mut FxHashSet<String>>)
 
 /// `widths`: the scene at each `(min-width, nodes)`, narrowest first. Returns the merged body
 /// across all requested widths and the stylesheet.
+#[cfg(any(test, feature = "devtools"))]
 pub(crate) fn page(widths: &[(f32, Vec<ExportNode>)]) -> (String, String) {
     let (body, css, _) = page_with_count(widths);
     (body, css)
@@ -433,6 +434,7 @@ fn escaped_css_len(s: &str) -> usize {
 }
 
 /// Same as [`page`], plus the total number of elements emitted in the merged HTML body.
+#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
 pub(crate) fn page_with_count(widths: &[(f32, Vec<ExportNode>)]) -> (String, String, usize) {
     match page_with_limit(widths, None, 0, None, false) {
         Ok(res) => res,

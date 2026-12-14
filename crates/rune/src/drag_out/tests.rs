@@ -103,6 +103,7 @@ fn snapshot_unpremultiplies_correctly_on_srgb_and_unorm_targets() {
 #[test]
 fn prepare_image_delivers_snapshot_or_custom_image_to_on_image_cross_platform() {
     use std::sync::Mutex;
+    super::register_drag_out();
     let seen: Arc<Mutex<Vec<Vec<u8>>>> = Arc::default();
 
     // Without a GPU source, a custom image still triggers on_image; no custom image skips it.

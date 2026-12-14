@@ -112,6 +112,7 @@ impl GridRow {
     }
 
     fn new_inner(content: super::TextStr, spans: Vec<Span>, style: TextStyle) -> GridRow {
+        crate::runtime::hooks::register_grid();
         let mut line = TextSpec::new(content);
         if !spans.is_empty() {
             let flat = if super::spans_already_flat(&spans) {
@@ -185,6 +186,7 @@ impl GridRow {
     /// Vector strokes and fills over the text, in the row's points (box drawing, curly and
     /// double underlines, strikethrough).
     pub fn shape(mut self, shape: Shape) -> GridRow {
+        crate::runtime::hooks::register_vector();
         self.over = (!shape.is_empty()).then_some(shape);
         self
     }
@@ -287,6 +289,7 @@ impl Grid {
 /// height are clipped by it as any content is. Accessibility reads it as a terminal with a
 /// text line per row, each ending in a line break unless it [wraps](GridRow::wraps) on.
 pub fn grid(cols: u16, cell_w: f32, cell_h: f32, rows: Vec<Rc<GridRow>>) -> El {
+    crate::runtime::hooks::register_grid();
     let mut e = base(FlexDirection::Row);
     e.vis.cold_mut().grid = Some(Rc::new(Grid { cols, cell: [cell_w, cell_h], rows, caret: None }));
     e.set_role_name("terminal");
@@ -298,6 +301,7 @@ impl El {
     /// caret: it reads the character there and moves from it by character, word and line. It
     /// draws nothing; leave it unset while the program hides its cursor.
     pub fn grid_caret(mut self, col: u16, row: u16) -> Self {
+        crate::runtime::hooks::register_grid();
         if let Some(g) = self.vis.cold_mut().grid.as_mut().and_then(Rc::get_mut) {
             g.caret = Some((col, row));
         }

@@ -293,6 +293,7 @@ impl RuntimeCore {
         self.paint.drawn.get(i).copied().filter(|r| r[2] > 0.0 || r[3] > 0.0).map(|r| self.offset_xywh_for_presented(i, r))
     }
 
+    #[cfg(any(feature = "json", target_arch = "wasm32", test))]
     pub(crate) fn popup_json(&self) -> Option<serde_json::Value> {
         let request = self.host.popups.front()?;
         let mut v = request.menu.to_json();

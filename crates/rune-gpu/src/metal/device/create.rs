@@ -11,12 +11,14 @@ use objc2_foundation::NSString;
 #[cfg(debug_assertions)]
 use objc2_metal::{MTLCommandQueue, MTLEvent};
 use objc2_metal::{MTLDevice, MTLGPUFamily};
-use parking_lot::Mutex;
+use rune_core::sync::Mutex;
 
 use super::super::Obj;
 use super::super::queue::MetalQueue;
 use super::super::submit::State;
-use super::{ErrorScopes, Lost, MetalDevice, Shared, probe_residency_set};
+#[cfg(feature = "metal-ray-query")]
+use super::probe_residency_set;
+use super::{ErrorScopes, Lost, MetalDevice, Shared};
 
 pub(in crate::metal) fn new(
     device: Obj<dyn MTLDevice>,
@@ -93,6 +95,7 @@ pub(in crate::metal) fn new(
         &desc.required_limits,
         hw_rq,
     );
+    #[cfg(feature = "metal-ray-query")]
     let supports_residency_set = probe_residency_set(&device);
     let supports_indirect = crate::features::supports_indirect_first_instance(caps);
     let supports_bgr10_xr = caps.apple3 && objc2::available!(macos = 11.0, ios = 10.0, tvos = 10.0, visionos = 1.0);
@@ -111,8 +114,9 @@ pub(in crate::metal) fn new(
         device_features: desc.required_features,
         binding_array_limits,
         ray_query_limits,
+        #[cfg(feature = "metal-ray-query")]
         supports_residency_set,
-        #[cfg(test)]
+        #[cfg(all(test, feature = "metal-ray-query"))]
         force_legacy_residency: AtomicBool::new(false),
         counter_caps,
         timestamp_period,
@@ -131,9 +135,10 @@ pub(in crate::metal) fn new(
         zeros: OnceLock::new(),
         timestamp_scratch: OnceLock::new(),
         default_external_texture_params: OnceLock::new(),
+        #[cfg(feature = "metal-ray-query")]
         rt_zero_buffer: OnceLock::new(),
         default_depth_stencil: OnceLock::new(),
-        builtin: Mutex::new(crate::builtin_lib::BuiltinLibState::new()),
+        builtin: Mutex::new(crate::builtin_lib::BuiltinLibSet::new()),
         lost: Mutex::new(Lost::default()),
         dispatch: Mutex::new(()),
         scopes: Mutex::new(ErrorScopes::default()),

@@ -38,7 +38,7 @@ pub(super) fn check(bytes: &[u8]) -> Result<(), ImageError> {
     check_with_limits(bytes, ImageLimits::new())
 }
 
-#[cfg_attr(not(any(test, all(target_arch = "wasm32", target_os = "unknown"))), allow(dead_code))]
+#[cfg_attr(not(any(test, all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))), allow(dead_code))]
 pub(super) fn check_with_limits(bytes: &[u8], limits: ImageLimits) -> Result<(), ImageError> {
     if crate::exr::is_exr(bytes) || crate::heif::is_heif(bytes) {
         return Err(ImageError(

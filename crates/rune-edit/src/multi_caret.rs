@@ -6,7 +6,6 @@
 
 use parley::Layout;
 use rune_text::{Ink, TextFlow};
-use unicode_segmentation::UnicodeSegmentation;
 
 use super::*;
 
@@ -479,9 +478,7 @@ impl TextEdit {
         self.sync_invariants();
         let (pa, pb) = self.range();
         if pa == pb {
-            let word = self
-                .text
-                .split_word_bound_indices()
+            let word = rune_text::segmenter::split_word_bound_indices(&self.text)
                 .map(|(i, w)| (i, i + w.len(), w))
                 .find(|&(s, e, w)| !w.trim().is_empty() && s <= pa && pa <= e);
             let Some((ws, we, _)) = word else {

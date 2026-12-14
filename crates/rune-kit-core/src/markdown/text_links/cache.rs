@@ -133,7 +133,7 @@ impl TextLinksCache {
         self.rows.rest();
         self.docs.clear();
         if self.docs.capacity() > 0 {
-            self.docs.shrink_to_fit();
+            self.docs = VecDeque::new();
         }
     }
 
@@ -143,7 +143,7 @@ impl TextLinksCache {
         self.docs.retain(DocEntry::is_alive);
         if self.docs.is_empty() {
             if self.docs.capacity() > 0 {
-                self.docs.shrink_to_fit();
+                self.docs = VecDeque::new();
             }
         } else if self.docs.capacity() > RECENT_DOCS {
             self.docs.shrink_to(RECENT_DOCS);

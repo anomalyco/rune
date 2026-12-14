@@ -24,9 +24,9 @@ pub(crate) use spans::ResolvedSpanStyles;
 pub(super) use variations::resolve_variations;
 
 /// The family every stack ends in: in a browser, the face the page draws (`platform_face`).
-#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+#[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
 const PLATFORM_FAMILY: &[&str] = crate::fonts::platform_face::FAMILY;
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(not(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser")))]
 const PLATFORM_FAMILY: &[&str] = &[];
 
 fn into_owned_family(f: FontFamilyName<'_>) -> FontFamilyName<'static> {
@@ -86,6 +86,7 @@ pub(super) const DIRTY_PLACED_BOXES: u32 = 1 << 4;
 pub(super) const DIRTY_SPAN_AXES: u32 = 1 << 5;
 pub(super) const DIRTY_RESOLVED: u32 = 1 << 6;
 pub(super) const DIRTY_STACKS: u32 = 1 << 7;
+pub(super) const DIRTY_LANG_OVERRIDES: u32 = 1 << 8;
 
 #[derive(Default)]
 pub(super) struct ShapeScratch {
@@ -104,6 +105,7 @@ pub(super) struct ShapeScratch {
     pub(super) routed: Vec<(Range<usize>, usize)>,
     pub(super) mono_ranges: Vec<Range<usize>>,
     pub(super) cuts: Vec<usize>,
+    pub(super) lang_overrides: Vec<(Range<usize>, Option<parley::fontique::Language>)>,
 }
 
 impl ShapeScratch {
@@ -145,6 +147,9 @@ impl ShapeScratch {
                 clear_vec(stack);
             }
             clear_vec(&mut self.routed);
+        }
+        if (d & DIRTY_LANG_OVERRIDES) != 0 {
+            clear_vec(&mut self.lang_overrides);
         }
     }
 
@@ -266,6 +271,7 @@ impl ShapeScratch {
             .saturating_add(vec_bytes(&self.routed))
             .saturating_add(vec_bytes(&self.mono_ranges))
             .saturating_add(vec_bytes(&self.cuts))
+            .saturating_add(vec_bytes(&self.lang_overrides))
     }
 
     #[cfg(test)]
@@ -276,6 +282,7 @@ impl ShapeScratch {
             + self.resolved_styles.total_capacity()
             + self.stacks.iter().map(Vec::capacity).sum::<usize>()
             + self.routed.capacity() + self.mono_ranges.capacity() + self.cuts.capacity()
+            + self.lang_overrides.capacity()
     }
 }
 
@@ -289,7 +296,7 @@ fn family_name_heap_bytes(f: &FontFamilyName<'static>) -> usize {
 
 const MAX_NAMED_STACKS: usize = 32;
 
-fn family_slice_bytes(slice: Option<&[FontFamilyName<'static>]>) -> usize {
+pub(super) fn family_slice_bytes(slice: Option<&[FontFamilyName<'static>]>) -> usize {
     let Some(slice) = slice else {
         return 0;
     };
@@ -312,6 +319,55 @@ fn named_map_bytes<V>(map: &FxHashMap<Box<str>, V>, value_bytes: impl Fn(&V) -> 
     table.saturating_add(entries)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct PlainAsciiPlanKey {
+    pub(super) shaped_epoch: u64,
+    pub(super) shared_epoch: u64,
+    pub(super) collection_families: usize,
+    pub(super) font_files_len: usize,
+    pub(super) family_features_hash: u64,
+    pub(super) family: Family,
+    pub(super) weight_bits: u32,
+    pub(super) italic: bool,
+    pub(super) style_features: &'static str,
+    pub(super) elem_features_hash: u64,
+}
+
+#[derive(Clone)]
+pub(super) enum PlainAsciiLigated { None, DefaultOn, Custom(Box<[parley::FontFeature]>) }
+
+pub(super) struct PlainAsciiReadyPlan {
+    pub(super) hint: Option<(parley_engine::FontInstance, u128)>,
+    pub(super) sans: Rc<[FontFamilyName<'static>]>,
+    pub(super) features: Box<[parley::FontFeature]>,
+    pub(super) ligated: PlainAsciiLigated,
+    pub(super) explicit_trak: Option<bool>,
+    pub(super) stripped: bool,
+    pub(super) unligated: Option<Box<[parley::FontFeature]>>,
+    pub(super) predicted_family_feats: Option<Rc<[([u8; 4], u16)]>>,
+    pub(super) base_axes: Rc<[parley::FontVariation]>,
+}
+
+#[derive(Clone)]
+pub(super) enum PlainAsciiPlan { Ineligible, Ready(Rc<PlainAsciiReadyPlan>) }
+
+#[derive(Clone)]
+pub(super) struct PlainAsciiPlanEntry {
+    pub(super) elem_features: Option<Rc<[([u8; 4], u16)]>>,
+    pub(super) plan: PlainAsciiPlan,
+}
+
+/// 1-slot front cache + bounded 32-entry map of resolved plain-ASCII face plans, owned by
+/// [`FamilyStackCache`] so heap accounting, `CACHES_GAUGE`, invalidation, and idle teardown stay
+/// unified.
+#[derive(Default)]
+pub(super) struct PlainAsciiPlanCache {
+    pub(super) last: Option<(PlainAsciiPlanKey, PlainAsciiPlanEntry)>,
+    pub(super) map: FxHashMap<PlainAsciiPlanKey, PlainAsciiPlanEntry>,
+    #[cfg(test)] pub(crate) builds: usize,
+    #[cfg(test)] pub(crate) hits: usize,
+}
+
 /// Cached resolved `with_symbols` family stacks and active `FamilyId` slices for `Family::Sans`,
 /// `Family::Mono`, `Family::SystemMono`, and bounded `Family::Named` lists, keyed by exact
 /// input equality plus monotonic alias/epoch/font counters, alongside the reusable shape scratch.
@@ -327,8 +383,9 @@ pub(crate) struct FamilyStackCache {
     mono_scripts_key: Vec<&'static str>,
     alias_len: usize,
     shaped_epoch: u64,
+    pub(super) shared_epoch: u64,
     font_files_len: usize,
-    collection_families: usize,
+    pub(super) collection_families: usize,
     full_faces_count: usize,
     emoji_key: Option<&'static str>,
     lazy_pua_key: (usize, u64),
@@ -340,6 +397,7 @@ pub(crate) struct FamilyStackCache {
     mono_ids: Option<Rc<[FamilyId]>>,
     system_mono_ids: Option<Rc<[FamilyId]>>,
     named_ids: FxHashMap<Box<str>, Rc<[FamilyId]>>,
+    pub(super) plain_ascii_plan: PlainAsciiPlanCache,
     shape_scratch: Option<Box<ShapeScratch>>,
     lease: crate::layout::cache::CacheLease,
     #[cfg(test)]
@@ -379,11 +437,24 @@ impl FamilyStackCache {
             .saturating_add(id_slice_bytes(self.mono_ids.as_deref()))
             .saturating_add(id_slice_bytes(self.system_mono_ids.as_deref()))
             .saturating_add(named_map_bytes(&self.named_ids, |v| id_slice_bytes(Some(v))))
+            .saturating_add(self.plain_ascii_plan_bytes())
             .saturating_add(self.shape_scratch.as_deref().map_or(0, ShapeScratch::heap_bytes))
     }
 
     #[inline]
-    fn sync_gauge(&mut self) {
+    pub(super) fn has_counted_stack(&self, ptr: usize) -> bool {
+        self.sans.as_ref().is_some_and(|rc| Rc::as_ptr(rc).cast::<()>().addr() == ptr)
+            || self.mono.as_ref().is_some_and(|rc| Rc::as_ptr(rc).cast::<()>().addr() == ptr)
+            || self.system_mono.as_ref().is_some_and(|rc| Rc::as_ptr(rc).cast::<()>().addr() == ptr)
+            || self.named.values().any(|rc| Rc::as_ptr(rc).cast::<()>().addr() == ptr)
+    }
+
+    pub(super) fn plain_ascii_plan_bytes(&self) -> usize {
+        self.plain_ascii_plan.heap_bytes_with(|ptr| self.has_counted_stack(ptr))
+    }
+
+    #[inline]
+    pub(super) fn sync_gauge(&mut self) {
         if procwatch::gauges_enabled() {
             self.lease.set(self.heap_bytes());
         }
@@ -416,6 +487,7 @@ impl FamilyStackCache {
         self.mono_ids = None;
         self.system_mono_ids = None;
         self.named_ids = FxHashMap::default();
+        self.plain_ascii_plan.clear();
         self.shape_scratch = None;
         self.sync_gauge();
     }
@@ -478,6 +550,7 @@ impl FamilyStackCache {
         mono_scripts: &[&'static str],
         alias_len: usize,
         shaped_epoch: u64,
+        shared_epoch: u64,
         font_files_len: usize,
         collection_families: usize,
         full_faces_count: usize,
@@ -487,6 +560,7 @@ impl FamilyStackCache {
         if self.valid
             && self.alias_len == alias_len
             && self.shaped_epoch == shaped_epoch
+            && self.shared_epoch == shared_epoch
             && self.font_files_len == font_files_len
             && self.collection_families == collection_families
             && self.full_faces_count == full_faces_count
@@ -516,6 +590,7 @@ impl FamilyStackCache {
         self.mono_scripts_key.extend_from_slice(mono_scripts);
         self.alias_len = alias_len;
         self.shaped_epoch = shaped_epoch;
+        self.shared_epoch = shared_epoch;
         self.font_files_len = font_files_len;
         self.collection_families = collection_families;
         self.full_faces_count = full_faces_count;
@@ -529,6 +604,7 @@ impl FamilyStackCache {
         self.mono_ids = None;
         self.system_mono_ids = None;
         self.named_ids.clear();
+        self.plain_ascii_plan.clear();
         self.sync_gauge();
     }
 }
@@ -611,6 +687,12 @@ impl TextSystem {
                 crate::fonts::lazy_pua::materialized_epoch()
             },
         );
+        let shared_epoch = self.shared_fonts.as_deref().map_or(0, |s| s.mutation_epoch());
+        if self.family_stacks.shared_epoch != shared_epoch {
+            self.primary_traks.clear();
+            self.primary_axes.clear();
+            self.primary_family_features.clear();
+        }
         self.family_stacks.sync(
             self.sans.as_str(),
             self.mono.as_str(),
@@ -620,6 +702,7 @@ impl TextSystem {
             mono_scripts,
             self.family_aliases.len(),
             self.shaped_epoch,
+            shared_epoch,
             self.font_files.len(),
             collection_families,
             full_faces_count,

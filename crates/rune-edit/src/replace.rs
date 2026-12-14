@@ -6,9 +6,7 @@ use super::*;
 /// tone whole.
 #[doc(hidden)]
 pub fn prev_char(s: &str, i: usize) -> usize {
-    use unicode_segmentation::UnicodeSegmentation;
-    let prev = s[..i].grapheme_indices(true).next_back();
-    prev.map_or(0, |(j, _)| j)
+    rune_text::segmenter::prev_grapheme_boundary(s, i)
 }
 
 /// Where Backspace deletes back to from `i`, as Chromium's `BackspaceStateMachine` and native
@@ -29,8 +27,7 @@ pub fn prev_backspace(s: &str, i: usize) -> usize {
 
 #[doc(hidden)]
 pub fn next_char(s: &str, i: usize) -> usize {
-    use unicode_segmentation::UnicodeSegmentation;
-    s[i..].graphemes(true).next().map_or(i, |g| i + g.len())
+    rune_text::segmenter::next_grapheme_boundary(s, i)
 }
 
 /// `\n` bytes in `s`. Counts into `u8` lanes so it vectorizes: `filter().count()` widens every
@@ -301,10 +298,22 @@ impl TextEdit {
     /// Replaces `a..b` with `s`, shifting display transforms and the history group, and puts the
     /// caret after the inserted text.
     fn splice_text(&mut self, (a, b): (usize, usize), s: &str) {
-        let prev_hash = secure::fx_hash_bytes(self.text.as_bytes());
-        self.text.replace_range(a..b, s);
-        let new_hash = secure::fx_hash_bytes(self.text.as_bytes());
-        self.content_rev.bump_splice(prev_hash, new_hash, a, b - a, s.len());
+        if &self.text[a..b] != s {
+            let prefix_aligned = a & !7;
+            let h_prefix = secure::fx_hash_aligned_prefix(&self.text.as_bytes()[..prefix_aligned]);
+            let prev_hash = secure::fx_hash_from_prefix(
+                h_prefix,
+                &self.text.as_bytes()[prefix_aligned..],
+                self.text.len(),
+            );
+            self.text.replace_range(a..b, s);
+            let new_hash = secure::fx_hash_from_prefix(
+                h_prefix,
+                &self.text.as_bytes()[prefix_aligned..],
+                self.text.len(),
+            );
+            self.content_rev.bump_splice(prev_hash, new_hash, a, b - a, s.len(), self.text.len());
+        }
         self.shift_display_transforms_for_replace(a, b, s.len());
         self.record_group_shift(a, b - a, s.len());
         self.anchor = a + s.len();

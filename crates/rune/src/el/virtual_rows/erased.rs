@@ -4,7 +4,7 @@
 use std::borrow::Cow;
 use std::rc::Rc;
 
-use super::{RowHeights, RowKeyOps, RowLabels, RowSource};
+use super::{ErasedRowSource, RowHeights, RowLabels, RowSource};
 use crate::El;
 use crate::states::StateRef;
 
@@ -151,47 +151,37 @@ impl RowHeights {
     }
 }
 
-struct ErasedCowKeyOps<F>(F);
+struct ErasedCowRowSource<K, B> {
+    key: K,
+    build: B,
+}
 
-impl<F> RowKeyOps for ErasedCowKeyOps<F>
+impl<K, B> ErasedRowSource for ErasedCowRowSource<K, B>
 where
-    F: for<'a> Fn(StateRef<'a>, usize) -> Cow<'a, str> + 'static,
+    K: for<'a> Fn(StateRef<'a>, usize) -> Cow<'a, str> + 'static,
+    B: Fn(StateRef<'_>, usize) -> El + 'static,
 {
+    fn build_row(&self, s: crate::states::StatesRef<'_>, index: usize) -> El {
+        (self.build)(StateRef::new(s), index)
+    }
+
     fn common_prefix(
         &self,
         s: crate::states::StatesRef<'_>,
-        existing: &[crate::el::virtual_list::RowKey],
+        existing: &std::collections::VecDeque<crate::el::virtual_list::RowKey>,
         limit: usize,
     ) -> usize {
-        let st = StateRef::new(s);
-        for (i, exp) in existing[..limit].iter().enumerate() {
-            if (self.0)(st, i).as_bytes() != exp.as_bytes() {
-                return i;
-            }
-        }
-        limit
+        super::cow_common_prefix_deque(StateRef::new(s), &self.key, existing, limit)
     }
 
     fn common_suffix(
         &self,
         s: crate::states::StatesRef<'_>,
-        existing: &[crate::el::virtual_list::RowKey],
+        existing: &std::collections::VecDeque<crate::el::virtual_list::RowKey>,
         prefix: usize,
         count: usize,
     ) -> usize {
-        let st = StateRef::new(s);
-        let old_len = existing.len();
-        let max_suf = (old_len - prefix).min(count - prefix);
-        let mut k = 0usize;
-        while k < max_suf {
-            let old_i = old_len - 1 - k;
-            let new_i = count - 1 - k;
-            if (self.0)(st, new_i).as_bytes() != existing[old_i].as_bytes() {
-                break;
-            }
-            k += 1;
-        }
-        k
+        super::cow_common_suffix_deque(StateRef::new(s), &self.key, existing, prefix, count)
     }
 
     fn key_mismatch(
@@ -200,7 +190,7 @@ where
         index: usize,
         expected: &str,
     ) -> Option<String> {
-        let got = (self.0)(StateRef::new(s), index);
+        let got = (self.key)(StateRef::new(s), index);
         (got.as_bytes() != expected.as_bytes()).then(|| got.into_owned())
     }
 
@@ -212,13 +202,13 @@ where
     ) {
         let st = StateRef::new(s);
         for i in range {
-            out.push(crate::el::virtual_list::RowKey::from((self.0)(st, i)));
+            out.push(crate::el::virtual_list::RowKey::from((self.key)(st, i)));
         }
     }
 
     #[cfg(test)]
     fn cow_key<'a>(&self, s: crate::states::StatesRef<'a>, index: usize) -> Cow<'a, str> {
-        (self.0)(StateRef::new(s), index)
+        (self.key)(StateRef::new(s), index)
     }
 }
 
@@ -228,10 +218,6 @@ impl RowSource {
         key: impl for<'a> Fn(StateRef<'a>, usize) -> Cow<'a, str> + 'static,
         build: impl Fn(StateRef<'_>, usize) -> El + 'static,
     ) -> Self {
-        Self::from_parts(
-            count,
-            Box::new(ErasedCowKeyOps(key)),
-            Box::new(move |s, i| build(StateRef::new(s), i)),
-        )
+        Self::from_ops(count, Box::new(ErasedCowRowSource { key, build }))
     }
 }

@@ -6,7 +6,18 @@ license.workspace = true
 description = "Content-addressed image decoding, linear-light mip generation, shelf pixel atlas, SVG/AVIF/JXL/EXR/HEIF codecs, and OS app icon rasterization for Rune."
 
 [features]
-default = ["bmp", "gif", "icc", "ico", "jpeg", "pdf-preview", "png", "svg", "svg-raster", "webp"]
+default = ["bmp", "gif", "icc", "ico", "jpeg", "json", "pdf-preview", "png", "svg", "svg-raster", "web-browser", "webp"]
+# Bodymovin / dotLottie JSON parsing via `rune-core/json`. On by default so `LottieCache`
+# decodes Lottie animations out of the box; disable with `default-features = false` to omit
+# `serde` and `serde_json` completely.
+json = ["rune-core/json"]
+# Web (`wasm32-unknown-unknown`): enable browser JS bindings (`from_url.js`, `fetch`,
+# `createImageBitmap`, WebCodecs `ImageDecoder`, and Canvas 2D SVG rasterization) and async
+# `wasm_bindgen_futures::spawn_local` scheduling. Off (for example with `default-features = false`),
+# `rune-image` emits no `wasm-bindgen` JS snippets, runs in-memory decodes synchronously on
+# `wasm32-unknown-unknown`, and reports that `web-browser` is required for URL fetches. No effect
+# on native or WASI targets.
+web-browser = ["dep:js-sys", "dep:wasm-bindgen", "dep:wasm-bindgen-futures"]
 # macOS: bounded off-UI-thread PDF page rasterization (`PdfPreview`) backed by system CoreGraphics
 # (`CGPDFDocument` / `CGBitmapContext`), linking no extra Rust crates and requiring no main thread.
 # Off (for example with `default-features = false`) or on non-macOS targets, `PdfPreview` stays
@@ -85,7 +96,6 @@ heif = ["dep:libc"]
 test-hooks = []
 
 [dependencies]
-blake3 = { workspace = true }
 # Direct optional raster codecs & embedded ICC conversion; opt-out via default-features = false.
 # `image` is strictly gated behind opt-in `exr` (off by default).
 image = { workspace = true, optional = true }
@@ -119,9 +129,9 @@ png = { workspace = true }
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
-js-sys = { workspace = true }
-wasm-bindgen = { workspace = true }
-wasm-bindgen-futures = { workspace = true }
+js-sys = { workspace = true, optional = true }
+wasm-bindgen = { workspace = true, optional = true }
+wasm-bindgen-futures = { workspace = true, optional = true }
 
 [dev-dependencies]
 image = { workspace = true, features = ["bmp", "gif", "ico", "jpeg", "png", "webp"] }

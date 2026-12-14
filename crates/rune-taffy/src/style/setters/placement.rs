@@ -91,13 +91,13 @@ impl CompactStyle {
             if !self.is_full() {
                 self.set_display_bits(Display::None);
             } else {
-                self.modify_cold(|s| s.display = Display::None);
+                self.modify_cold_preserve_display(|s| s.display = Display::None);
             }
         } else if self.is_hidden() {
             if !self.is_full() {
                 self.set_display_bits(Display::Flex);
             } else {
-                self.modify_cold(|s| {
+                self.modify_cold_preserve_display(|s| {
                     s.display = if has_grid_container_fields(s) {
                         Display::Grid
                     } else {
@@ -134,7 +134,7 @@ impl CompactStyle {
                 };
             });
         } else {
-            self.modify_cold(|s| {
+            self.modify_cold_preserve_display(|s| {
                 s.grid_column = Line {
                     start: line(1),
                     end: line(-1),
@@ -155,7 +155,7 @@ impl CompactStyle {
                 (bm.grid_column, bm.grid_row) = (at(col, cols), at(row, rows));
             });
         } else {
-            self.modify_cold(|s| {
+            self.modify_cold_preserve_display(|s| {
                 let at = |l, n| Line {
                     start: line(l),
                     end: span(n),
@@ -198,7 +198,7 @@ impl CompactStyle {
             });
             return;
         }
-        self.modify_cold(|s| {
+        self.modify_cold_preserve_display(|s| {
             s.position = Position::Absolute;
             s.inset = inset;
         });
@@ -251,19 +251,19 @@ impl CompactStyle {
         let outer = match Rc::unwrap_or_clone(rc) {
             ColdStyle::Full(mut b) => {
                 let outer = split_box_placement_style(&mut b);
-                *self = Self::from_boxed_style(b);
+                *self = Self::from_boxed_style_unhooked(b);
                 outer
             }
             ColdStyle::BoxModel(bm) => {
                 let mut b = self.box_model_to_style(&bm);
                 let outer = split_box_placement_style(&mut b);
-                *self = Self::from_style(b);
+                *self = Self::from_style_unhooked(b);
                 outer
             }
         };
         if whole {
             self.justify_content_u8 |= JUSTIFY_WHOLE_ROWS;
         }
-        Self::from_style(outer)
+        Self::from_style_unhooked(outer)
     }
 }

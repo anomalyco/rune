@@ -40,66 +40,8 @@ pub struct StreamEdge {
     pub accel: f32,
 }
 
-pub mod edge {
-    use super::StreamEdge;
-    pub const FEATHER: StreamEdge = StreamEdge {
-        name: "feather",
-        mask_max: 24.0,
-        floor: 0.0,
-        shrink: 300.0,
-        catch_up: 1.0,
-        duration: 1.0,
-        clip: true,
-        overflow: false,
-        word_fade: 0.10,
-        line_lag: true,
-        trail: 0.0,
-        accel: 0.0,
-    };
-    pub const FAST_FEATHER: StreamEdge = StreamEdge {
-        name: "fast-feather",
-        mask_max: 12.0,
-        floor: 6.0,
-        shrink: 4.0 * 60.0,
-        catch_up: 2.4,
-        duration: 0.55,
-        clip: true,
-        overflow: false,
-        word_fade: 0.18,
-        line_lag: true,
-        trail: 0.0,
-        accel: 0.0,
-    };
-    pub const NO_MASK: StreamEdge = StreamEdge {
-        name: "no-mask",
-        mask_max: 0.0,
-        floor: 0.0,
-        shrink: 28.0 * 60.0,
-        catch_up: 1.0,
-        duration: 1.0,
-        clip: false,
-        overflow: false,
-        word_fade: 0.0,
-        line_lag: true,
-        trail: 0.0,
-        accel: 0.0,
-    };
-    pub const WORD_FADE: StreamEdge = StreamEdge {
-        name: "word-fade",
-        mask_max: 0.0,
-        floor: 0.0,
-        shrink: 28.0 * 60.0,
-        catch_up: 1.0,
-        duration: 1.0,
-        clip: false,
-        overflow: false,
-        word_fade: 0.36,
-        line_lag: true,
-        trail: 0.0,
-        accel: 0.0,
-    };
-    pub const ALL: [StreamEdge; 4] = [FEATHER, FAST_FEATHER, NO_MASK, WORD_FADE];
-}
+#[path = "growth/edge.rs"]
+pub mod edge;
 
 /// `timeline.growth`: 0.32 s, bounce 0 (`row-growth.ts:6-14 @ 39eb86d`).
 pub const GROWTH: Spring = Spring::new(0.32, 0.0);
@@ -334,13 +276,13 @@ impl GrowTrack {
         GrowTrack { h, v: 0.0, target: h, age: 0.0, mask: 0.0, linear_edge: false, streaming: false, whole: false, duration: 0.0, span: 0.0, motion: Motion::Spring, stage: Stage::Free, lift: Lift::None, restore: 0.0, give: None, pace: Pace::Rest, rate: 0.0, raw_rate: 0.0, a: 0.0, rest_age: 0.0, rested_at: None, was_moving: false, h_exact: f64::from(h) }
     }
 
-    #[inline]
-    pub(crate) fn exact_h(&self) -> f64 {
+    #[inline] #[doc(hidden)]
+    pub fn exact_h(&self) -> f64 {
         if self.h_exact as f32 == self.h { self.h_exact } else { f64::from(self.h) }
     }
 
-    #[inline]
-    pub(crate) fn set_exact_h(&mut self, h: f64) {
+    #[inline] #[doc(hidden)]
+    pub fn set_exact_h(&mut self, h: f64) {
         self.h_exact = h;
         self.h = h as f32;
     }

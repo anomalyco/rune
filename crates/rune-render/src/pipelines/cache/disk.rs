@@ -138,11 +138,10 @@ fn acquire_disk_cache(
         if cache.is_evicted() {
             return None;
         }
-        let (fresh, loaded_hash) = DeviceDiskCache::reopen_handle(device, &key);
-        let mut fresh = Some(fresh);
+        let mut fresh = Some(DeviceDiskCache::reopen_handle(device, &key));
         let res = cache.write_disk_cache(|dc| {
             let dc = dc?;
-            Some(dc.install_reopened(fresh.take()?, loaded_hash, observed_reopen_gen, mode))
+            Some(dc.install_reopened(fresh.take()?, observed_reopen_gen, mode))
         });
         match res {
             Some(Some(InstallReopenedResult::Installed { cache: pc, coordinator, discard })) => {
@@ -225,12 +224,14 @@ pub fn wgpu_pipeline_cache(device: &wgpu::Device) -> Option<wgpu::PipelineCache>
 }
 
 /// Marks that a new render pipeline was created against `device`'s persistent `PipelineCache`.
+/// On macOS `MTLBinaryArchive`, only marks the cache dirty when a pipeline actually missed and
+/// was added to the archive.
 pub fn note_pipeline_compiled(device: &wgpu::Device) {
     #[cfg(any(target_os = "android", target_os = "linux", target_os = "macos"))]
     if let Some(cache) = for_device(device) {
         cache.read_disk_cache(|dc| {
             if let Some(dc) = dc {
-                dc.mark_dirty();
+                dc.note_compiled();
             }
         });
     }
@@ -245,7 +246,11 @@ pub fn flush_pipeline_cache_async(device: &wgpu::Device) {
     if let Some(cache) = for_device(device)
         && let Some((key, coordinator)) = cache
             .read_disk_cache(|dc| {
-                dc.filter(|dc| dc.has_pending()).map(DeviceDiskCache::save_handle)
+                dc.inspect(|dc| {
+                    dc.sync_metal_epoch();
+                })
+                .filter(|dc| dc.has_pending())
+                .map(DeviceDiskCache::save_handle)
             })
             .flatten()
     {

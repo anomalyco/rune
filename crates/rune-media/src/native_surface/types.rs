@@ -262,6 +262,7 @@ pub(crate) enum Source {
     Shared(windows::SharedTexture),
     /// A video decoder's NV12 picture and the fence value that marks it written.
     #[cfg(target_os = "windows")]
+    #[cfg_attr(not(feature = "windows-media"), allow(dead_code))]
     Decoded(Arc<windows::DecodedPlanes>, u64),
     #[cfg(target_os = "linux")]
     Dmabuf(linux::Dmabuf),

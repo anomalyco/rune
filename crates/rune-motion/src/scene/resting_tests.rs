@@ -688,3 +688,227 @@ fn set_transition_preserves_prior_insertion_effect_on_resting_node() {
     assert!(!lazy.presence_scales(b));
     assert_eq!(lazy.resting_len(), 1, "LandedIdentity node stays resting on transition swap");
 }
+
+#[test]
+fn resting_bfs_scratch_reuses_capacity_across_resizes_and_trims_on_shrink_to_live() {
+    let mut lazy = Scene::new();
+    let mut eager = Scene::new();
+    lazy.set_pixel_scale(1.5);
+    eager.set_pixel_scale(1.5);
+
+    const ROWS: usize = 256;
+    let root = NodeId(1);
+    let root_r = Rect::new(0.0, 0.0, 800.0, (ROWS as f32) * 24.0);
+    let rs = lazy.insert_lazy_resting(
+        root, None, None, root_r, 1.0, Corners::ZERO, Color::TRANSPARENT, None, false, 0.0,
+    );
+    eager.insert(root, NodeSpec::new(root_r), Mount::Initial);
+    for k in 0..ROWS {
+        let id = NodeId((k + 2) as u64);
+        let r = Rect::new(8.0, (k as f32) * 24.0, if k % 2 == 0 { 784.0 } else { 120.0 }, 20.0);
+        lazy.insert_lazy_resting(
+            id, Some(root), Some(rs), r, 1.0, Corners::ZERO, Color::TRANSPARENT, None, false, 0.0,
+        );
+        eager.insert(id, NodeSpec::new(r).parent(root), Mount::Initial);
+    }
+
+    lazy.frame_at(0.0);
+    eager.frame_at(0.0);
+    assert_eq!(lazy.materialized_len(), 0);
+    assert_eq!(lazy.resting.bfs_queue.capacity(), 0);
+
+    let widths = [760.0f32, 720.0, 840.0, 680.0, 800.0];
+    let mut steady_bfs_cap = 0usize;
+    let mut steady_roots_cap = 0usize;
+    for (step, &w) in widths.iter().enumerate() {
+        let rr = Rect::new(0.0, 0.0, w, (ROWS as f32) * 24.0);
+        lazy.set_frame(root, rr, LayoutAnim::INSTANT);
+        eager.set_frame(root, rr, LayoutAnim::INSTANT);
+        for k in (0..ROWS).step_by(2) {
+            let id = NodeId((k + 2) as u64);
+            let cr = Rect::new(8.0, (k as f32) * 24.0, w - 16.0, 20.0);
+            lazy.set_frame(id, cr, LayoutAnim::INSTANT);
+            eager.set_frame(id, cr, LayoutAnim::INSTANT);
+        }
+        let t = ((step + 1) as f64) / 60.0;
+        lazy.frame_at(t);
+        eager.frame_at(t);
+
+        assert_eq!(lazy.materialized_len(), 0, "step {step}: resize stays unmaterialized");
+        assert_eq!(lazy.changed().len(), eager.changed().len(), "step {step}: changed len");
+        assert_eq!(lazy.paint_changed(), eager.paint_changed(), "step {step}: paint_changed");
+        for (lp, ep) in lazy.changed().iter().zip(eager.changed()) {
+            assert_presented_eq(*lp, *ep, "resize-scratch");
+        }
+        assert!(lazy.resting.bfs_queue.is_empty());
+        assert!(lazy.resting.pending_roots.is_empty());
+        if step == 0 {
+            steady_bfs_cap = lazy.resting.bfs_queue.capacity();
+            steady_roots_cap = lazy.resting.pending_roots.capacity();
+            assert!(steady_bfs_cap >= ROWS, "bfs_queue retains capacity for wide tree");
+            assert!(steady_roots_cap >= 1, "pending_roots retains capacity");
+        } else {
+            assert_eq!(lazy.resting.bfs_queue.capacity(), steady_bfs_cap, "bfs_queue reused without realloc");
+            assert_eq!(lazy.resting.pending_roots.capacity(), steady_roots_cap, "pending_roots reused without realloc");
+        }
+    }
+
+    let scratch_bytes = lazy
+        .resting
+        .bfs_queue
+        .capacity()
+        .saturating_mul(size_of::<present::RestingBfsItem>())
+        .saturating_add(lazy.resting.pending_roots.capacity().saturating_mul(size_of::<u32>()));
+    assert!(scratch_bytes > 0);
+    assert!(lazy.resting.estimated_bytes() >= scratch_bytes);
+
+    let peak_bytes = lazy.estimated_bytes();
+    lazy.shrink_to_live();
+    assert_eq!(lazy.resting.bfs_queue.capacity(), 0, "shrink_to_live trims bfs_queue");
+    assert_eq!(lazy.resting.pending_roots.capacity(), 0, "shrink_to_live trims pending_roots");
+    assert_eq!(lazy.resting.active_seeds.capacity(), 0, "shrink_to_live trims active_seeds");
+    assert_eq!(lazy.resting.promoted_active.capacity(), 0, "shrink_to_live trims promoted_active");
+    assert_eq!(lazy.resting.cascaded_active_marks.capacity(), 0, "shrink_to_live trims cascaded_active_marks");
+    let after_trim = lazy.estimated_bytes();
+    assert!(after_trim < peak_bytes, "trim_scratch must reduce estimated_bytes");
+    lazy.shrink_to_live();
+    assert_eq!(lazy.estimated_bytes(), after_trim, "shrink_to_live remains idempotent");
+}
+
+#[test]
+fn resting_mixed_sparse_scratch_and_detached_roots_match_eager_and_trim_cleanly() {
+    let mut lazy = Scene::new();
+    let mut eager = Scene::new();
+
+    // Two detached resting roots so the sole-root short-circuit must NOT skip root_b's subtree.
+    let (root_a, a1, root_b, b1) = (NodeId(1), NodeId(2), NodeId(3), NodeId(4));
+    let ra0 = Rect::new(0.0, 0.0, 200.0, 100.0);
+    let a10 = Rect::new(10.0, 10.0, 60.0, 20.0);
+    let rb0 = Rect::new(220.0, 0.0, 200.0, 100.0);
+    let b10 = Rect::new(12.0, 12.0, 80.0, 24.0);
+
+    let rsa = lazy.insert_lazy_resting(
+        root_a, None, None, ra0, 1.0, Corners::ZERO, Color::TRANSPARENT, None, false, 0.0,
+    );
+    lazy.insert_lazy_resting(
+        a1, Some(root_a), Some(rsa), a10, 1.0, Corners::ZERO, Color::TRANSPARENT, None, false, 0.0,
+    );
+    let rsb = lazy.insert_lazy_resting(
+        root_b, None, None, rb0, 1.0, Corners::ZERO, Color::TRANSPARENT, None, false, 0.0,
+    );
+    lazy.insert_lazy_resting(
+        b1, Some(root_b), Some(rsb), b10, 1.0, Corners::ZERO, Color::TRANSPARENT, None, false, 0.0,
+    );
+
+    eager.insert(root_a, NodeSpec::new(ra0), Mount::Initial);
+    eager.insert(a1, NodeSpec::new(a10).parent(root_a), Mount::Initial);
+    eager.insert(root_b, NodeSpec::new(rb0), Mount::Initial);
+    eager.insert(b1, NodeSpec::new(b10).parent(root_b), Mount::Initial);
+
+    lazy.frame_at(0.0);
+    eager.frame_at(0.0);
+
+    // Update root_a (slot 0) AND detached child b1 on the same instant frame.
+    let ra1 = Rect::new(0.0, 0.0, 240.0, 100.0);
+    let b11 = Rect::new(16.0, 14.0, 90.0, 24.0);
+    lazy.set_frame(root_a, ra1, LayoutAnim::INSTANT);
+    eager.set_frame(root_a, ra1, LayoutAnim::INSTANT);
+    lazy.set_frame(b1, b11, LayoutAnim::INSTANT);
+    eager.set_frame(b1, b11, LayoutAnim::INSTANT);
+
+    lazy.frame_at(1.0 / 60.0);
+    eager.frame_at(1.0 / 60.0);
+    assert_eq!(lazy.changed().len(), eager.changed().len(), "detached root pending child must emit");
+    assert_eq!(lazy.paint_changed(), eager.paint_changed());
+    for (lp, ep) in lazy.changed().iter().zip(eager.changed()) {
+        assert_presented_eq(*lp, *ep, "detached-roots");
+    }
+
+    // Promote root_a then root_b (preserving tree root order) so both own resting children.
+    // On the next frame, animate root_a's frame (cascading into a1 via promoted_active) while
+    // queuing an instant resting frame on b1 under active root_b (exercising active_seeds).
+    lazy.animate(root_a, prop::OPACITY, 0.95, Spring::SMOOTH);
+    eager.animate(root_a, prop::OPACITY, 0.95, Spring::SMOOTH);
+    lazy.animate(root_b, prop::OPACITY, 0.9, Spring::SMOOTH);
+    eager.animate(root_b, prop::OPACITY, 0.9, Spring::SMOOTH);
+    lazy.frame_at(2.0 / 60.0);
+    eager.frame_at(2.0 / 60.0);
+
+    let ra2 = Rect::new(20.0, 0.0, 240.0, 100.0);
+    let b12 = Rect::new(16.0, 20.0, 96.0, 24.0);
+    lazy.set_frame(root_a, ra2, Spring::SMOOTH);
+    eager.set_frame(root_a, ra2, Spring::SMOOTH);
+    lazy.set_frame(b1, b12, LayoutAnim::INSTANT);
+    eager.set_frame(b1, b12, LayoutAnim::INSTANT);
+
+    lazy.frame_at(3.0 / 60.0);
+    eager.frame_at(3.0 / 60.0);
+    assert_eq!(lazy.changed().len(), eager.changed().len(), "mixed sparse changed len");
+    assert_eq!(lazy.paint_changed(), eager.paint_changed(), "mixed sparse paint_changed");
+    for (lp, ep) in lazy.changed().iter().zip(eager.changed()) {
+        assert_presented_eq(*lp, *ep, "mixed-sparse");
+    }
+    assert!(lazy.resting.bfs_queue.is_empty());
+    assert!(lazy.resting.active_seeds.is_empty());
+    assert!(lazy.resting.promoted_active.is_empty());
+    assert!(lazy.resting.pending_roots.is_empty());
+
+    lazy.shrink_to_live();
+    assert_eq!(lazy.resting.bfs_queue.capacity(), 0);
+    assert_eq!(lazy.resting.active_seeds.capacity(), 0);
+    assert_eq!(lazy.resting.promoted_active.capacity(), 0);
+    assert_eq!(lazy.resting.pending_roots.capacity(), 0);
+}
+
+#[test]
+fn quarter_octave_resting_and_index_growth_caps_at_163840_for_150k_nodes() {
+    use super::arena::reserve_quarter_octave;
+
+    let mut v: Vec<u32> = Vec::new();
+    let mut prev_cap = 0usize;
+    let mut total_copied = 0usize;
+    let mut cap_at_150k = 0usize;
+    for i in 0..200_000usize {
+        reserve_quarter_octave(&mut v, 1);
+        let cap = v.capacity();
+        assert!(cap >= prev_cap);
+        if cap > prev_cap {
+            total_copied += i;
+            prev_cap = cap;
+        }
+        v.push(i as u32);
+        if v.len() == 150_003 {
+            cap_at_150k = v.capacity();
+        }
+    }
+    assert!(cap_at_150k >= 150_003 && cap_at_150k <= 163_840, "cap_at_150k = {cap_at_150k}");
+    assert!(total_copied <= 200_000 * 8, "amortized copies = {total_copied}");
+
+    let mut scene = Scene::new();
+    let rect = Rect::new(0.0, 0.0, 100.0, 20.0);
+    for id in 0..150_003u64 {
+        scene.insert_lazy_resting(
+            NodeId(id),
+            None,
+            None,
+            rect,
+            1.0,
+            Corners::ZERO,
+            Color::TRANSPARENT,
+            None,
+            false,
+            0.0,
+        );
+    }
+    assert_eq!(scene.resting_len(), 150_003);
+    assert!(
+        scene.resting.nodes.capacity() <= 163_840,
+        "resting.nodes cap = {}",
+        scene.resting.nodes.capacity()
+    );
+    assert!(
+        scene.index.dense.capacity() <= 163_840,
+        "index.dense cap = {}",
+        scene.index.dense.capacity()
+    );
+}

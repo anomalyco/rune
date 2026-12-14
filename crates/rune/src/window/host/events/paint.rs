@@ -38,6 +38,15 @@ impl Host {
         PAINT_PROVENANCE.get() == PaintProvenance::UnsolicitedOs
     }
 
+    /// Returns `true` while `Host::paint` is servicing a `RedrawRequested` callback (as opposed
+    /// to an out-of-paint draw such as `first_frame_after_create`, `DisplayTick`, or a
+    /// synchronous resize draw).
+    #[cfg(target_os = "macos")]
+    #[inline]
+    pub(in crate::window::host) fn in_paint(&self) -> bool {
+        PAINT_PROVENANCE.get() != PaintProvenance::Outside
+    }
+
     pub(in crate::window) fn paint(&mut self, event_loop: &ActiveEventLoop) {
         // An unrequested platform/OS expose or Wayland configure arrives while `redraw` is `Idle`:
         // record unsolicited OS provenance for the duration of this paint and clear any latched
@@ -191,13 +200,14 @@ impl Host {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum PaintProvenance {
     #[default]
+    Outside,
     Requested,
     UnsolicitedOs,
 }
 
 thread_local! {
     static PAINT_PROVENANCE: std::cell::Cell<PaintProvenance> =
-        const { std::cell::Cell::new(PaintProvenance::Requested) };
+        const { std::cell::Cell::new(PaintProvenance::Outside) };
 }
 
 struct PaintProvenanceGuard(PaintProvenance);
@@ -394,7 +404,7 @@ mod tests {
 
     #[test]
     fn paint_provenance_guard_tracks_unsolicited_os_and_restores_on_drop() {
-        assert_eq!(PAINT_PROVENANCE.get(), PaintProvenance::Requested);
+        assert_eq!(PAINT_PROVENANCE.get(), PaintProvenance::Outside);
         {
             let _outer = PaintProvenanceGuard::enter(PaintProvenance::UnsolicitedOs);
             assert_eq!(PAINT_PROVENANCE.get(), PaintProvenance::UnsolicitedOs);
@@ -404,7 +414,7 @@ mod tests {
             }
             assert_eq!(PAINT_PROVENANCE.get(), PaintProvenance::UnsolicitedOs);
         }
-        assert_eq!(PAINT_PROVENANCE.get(), PaintProvenance::Requested);
+        assert_eq!(PAINT_PROVENANCE.get(), PaintProvenance::Outside);
     }
 
     #[test]

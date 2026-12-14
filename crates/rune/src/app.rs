@@ -39,6 +39,7 @@ pub(crate) mod config;
 pub(crate) mod dev_state;
 mod frame_sink;
 mod handle;
+mod headless;
 mod hooks;
 mod keymap;
 mod observability;
@@ -264,9 +265,9 @@ pub struct App<S: 'static> {
     pub(crate) attach_playground: Option<crate::playground::Attach<S>>,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) settle_ready: Option<settle::SettleReady<S>>,
-    #[cfg_attr(any(target_arch = "wasm32", target_os = "android", target_os = "ios", not(any(feature = "tooling", debug_assertions))), allow(dead_code))]
+    #[cfg_attr(any(target_arch = "wasm32", target_os = "android", target_os = "ios", not(any(feature = "tooling", all(debug_assertions, feature = "json")))), allow(dead_code))]
     pub(crate) frame_sink: Option<Box<dyn crate::tooling::FrameSink>>,
-    #[cfg_attr(any(target_arch = "wasm32", target_os = "android", target_os = "ios", not(any(feature = "tooling", debug_assertions))), allow(dead_code))]
+    #[cfg_attr(any(target_arch = "wasm32", target_os = "android", target_os = "ios", not(any(feature = "tooling", all(debug_assertions, feature = "json")))), allow(dead_code))]
     pub(crate) gpu_frame_sink: Option<Box<dyn crate::tooling::GpuFrameSink>>,
     #[cfg_attr(not(any(target_os = "android", target_os = "ios", test)), allow(dead_code))]
     pub(crate) inspect_socket: Option<String>,
@@ -485,7 +486,7 @@ impl<S: 'static> App<S> {
         }
     }
 
-    #[cfg_attr(not(any(feature = "tooling", debug_assertions)), allow(dead_code))]
+    #[cfg_attr(not(any(feature = "tooling", all(debug_assertions, feature = "json"))), allow(dead_code))]
     pub(crate) fn has_pending_headless_overlays(&self) -> bool {
         #[cfg(not(target_arch = "wasm32"))]
         { !self.overlays.is_empty() || self.shared.core.has_overlays() }

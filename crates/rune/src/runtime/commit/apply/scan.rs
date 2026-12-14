@@ -30,6 +30,8 @@ pub(in crate::runtime) struct TreeScanSummary {
     /// Indices that can still animate during an `instant` commit (`enter_in_instant`,
     /// `vis.reflow_motion`, or horizontal animated streaming rows), gating `unseen_before_and_after`.
     pub(super) instant_animated: Vec<usize>,
+    /// Indices where `!n.in_flow() && n.key.is_none()` (superset of unkeyed `Position::Absolute`).
+    pub(super) unkeyed_out_of_flow: Vec<usize>,
     /// Sparse node flags, `InputIndices`, `versioned_shape_nodes`, `fade_stops`, and `return_to`
     /// for `0..present_len`, carried across `memo_reused` spans.
     pub(in crate::runtime) flags: super::super::prune::FlagSummary,
@@ -51,6 +53,7 @@ impl TreeScanSummary {
         self.virtual_list.clear();
         self.scale_track.clear();
         self.instant_animated.clear();
+        self.unkeyed_out_of_flow.clear();
         self.flags.clear();
         self.node_lists.clear();
     }
@@ -136,6 +139,7 @@ impl TreeScanSummary {
             &mut self.virtual_list,
             &mut self.scale_track,
             &mut self.instant_animated,
+            &mut self.unkeyed_out_of_flow,
         ] {
             shrink_vec(v, 16);
         }
@@ -157,6 +161,7 @@ impl TreeScanSummary {
             &mut self.virtual_list,
             &mut self.scale_track,
             &mut self.instant_animated,
+            &mut self.unkeyed_out_of_flow,
         ] {
             shrink_clear(v, 16);
         }
@@ -176,6 +181,7 @@ impl TreeScanSummary {
             &self.virtual_list,
             &self.scale_track,
             &self.instant_animated,
+            &self.unkeyed_out_of_flow,
         ]
         .into_iter()
         .map(|v| v.capacity() * size_of::<usize>())
@@ -225,6 +231,9 @@ impl TreeScanSummary {
         }
         if n.virtual_list() {
             self.virtual_list.push(i);
+        }
+        if !n.in_flow() && n.key.is_none() {
+            self.unkeyed_out_of_flow.push(i);
         }
         self.flags.record_node(i, n);
         self.node_lists.push_node(i, n);
@@ -344,6 +353,7 @@ pub(super) fn scan_new_tree(
         carry_range(&prev.matched_or_loop, span.old_start, old_end, r, &mut next.matched_or_loop);
         carry_range(&prev.reveal_text, span.old_start, old_end, r, &mut next.reveal_text);
         carry_range(&prev.instant_animated, span.old_start, old_end, r, &mut next.instant_animated);
+        carry_range(&prev.unkeyed_out_of_flow, span.old_start, old_end, r, &mut next.unkeyed_out_of_flow);
         let span_has_virtual_list = carry_range(&prev.virtual_list, span.old_start, old_end, r, &mut next.virtual_list);
         let root_non_preorder = nodes[r].parent().is_some_and(|p| p >= r);
         next.flags.carry_range(&prev.flags, span.old_start, old_end, r, root_non_preorder);
@@ -447,9 +457,8 @@ pub(super) fn sync_scroll_viewports(
             e.halt();
             e.spring = None;
             e.x.motion = XMotion::Rest;
-            e.coast_elastic = [false; 2];
-            e.coast_decel = [0.0; 2];
-            e.fling_snap = [false; 2];
+            e.clear_fling_axis(0);
+            e.clear_fling_axis(1);
             e.still();
             continue;
         }
@@ -458,13 +467,16 @@ pub(super) fn sync_scroll_viewports(
             e.halt();
             e.max = 0.0;
             e.held = false;
-            e.coast_elastic = [false; 2];
-            e.coast_decel = [0.0; 2];
-            e.fling_snap = [false; 2];
+            e.clear_fling_axis(0);
+            e.clear_fling_axis(1);
             e.still();
             let _ = e.snap_phase.step(SnapEvent::Concealed);
             e.slack = scroll_bottom::Slack::landed(viewport);
             e.x = AxisScroll::default();
+            e.prev_layout_overflow = None;
+            e.paint_drawn_y = 0.0;
+            e.paint_exact_y = 0.0;
+            e.paint_scroll_idx = None;
         }
         if !sp.stick_bottom {
             e.unpin();

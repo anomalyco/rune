@@ -215,6 +215,7 @@ impl RuntimeCore {
         self.motion.clear_flights();
         self.text.release_masks();
         self.paint.text_quads.clear();
+        self.paint.clear_isolated_caches();
         self.paint.gradient_glyphs.clear();
     }
 
@@ -243,7 +244,7 @@ impl RuntimeCore {
         self.motion.clear_flights();
         self.motion.launches_mut().clear_recent_sources();
         self.text.release_hidden();
-        paint::shape::clear_stroke_cache();
+        hooks::clear_stroke_cache();
         self.paint.release_hidden();
         self.hit.release_hidden();
         self.commit.clear_memo();
@@ -287,9 +288,9 @@ impl RuntimeCore {
         }
         self.scroll.rest(idle_rest);
         if idle_rest {
-            paint::shape::clear_stroke_cache();
+            hooks::clear_stroke_cache();
         } else {
-            paint::shape::trim_stroke_cache();
+            hooks::trim_stroke_cache();
         }
         let live_sticky_frames = self.scroll.sticky_frame.frames_len();
         self.paint.rest(live_nodes, live_inst, live_hits, live_marks, live_sticky_frames, idle_rest, &self.tree);
@@ -325,6 +326,37 @@ impl RuntimeCore {
         }
     }
 
+    /// Skips rebuilding `pinned_unmounted_paths` when `path_ids` is already pruned and every
+    /// tracked unmounted pin still holds scroll, growth, or reveal state, keeping repeated
+    /// `rest()` calls allocation-free while preserving `prune_path_ids` postconditions.
+    fn prune_path_ids_if_needed(&mut self) {
+        let already_pruned = !self.tree.parked_paths_exact
+            && self.commit.memo.parked.parked_id_count() == 0
+            && self.tree.retired_paths.is_empty()
+            && self.tree.path_ids.len()
+                == self
+                    .tree
+                    .node_index
+                    .len()
+                    .saturating_add(self.tree.pinned_unmounted_paths.len())
+            && self.tree.pinned_unmounted_paths.iter().all(|path| {
+                self.tree.path_ids.get(path.as_str()).is_some_and(|id| {
+                    !self.tree.node_index.contains_key(id)
+                        && (self.scroll.scrolls.contains_key(id)
+                            || self.motion.stacks.contains_key(id)
+                            || self.motion.grows.contains_key(id)
+                            || self.motion.has_reveal(*id))
+                })
+            });
+        if already_pruned {
+            self.commit.memo.parked.mark_path_ids_pruned();
+            self.tree.retired_paths = Vec::new();
+            types::NodePath::without_retired_tracking(types::NodePath::clear_retired);
+            return;
+        }
+        self.prune_path_ids();
+    }
+
     /// Periodic soft trim during sustained continuous drawing (`RestEffect::TrimUnused`): releases
     /// stale text layouts (keeping the last commit and every layout or elision still held by a
     /// live node), unshown image atlas slots and empty pages (preserving `shown` slots, deferred
@@ -343,7 +375,7 @@ impl RuntimeCore {
         // references from prior commits drop their strong counts on this pass; if zero view
         // commits occurred in the last 30 s window, drop `spare_nodes`'s backing buffer too.
         let drop_spare = self.host.companion.record_trim_commits(self.commit.commits);
-        self.prune_path_ids();
+        self.prune_path_ids_if_needed();
         let now_s = self.now_clock();
         self.commit.trim_unused(now_s);
         self.tree.rest(drop_spare, Some(&self.commit.memo));
@@ -369,8 +401,8 @@ impl RuntimeCore {
     /// dirty or disturbing mounted views or active loops.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn trim_after_view_close(&mut self) {
-        self.prune_path_ids();
         self.commit.trim_after_view_close();
+        self.prune_path_ids_if_needed();
         self.tree.rest(true, Some(&self.commit.memo));
         self.touch_visible_glyph_cache();
         if self.text.trim_after_view_close() {
@@ -417,17 +449,37 @@ impl RuntimeCore {
         self.rest_inner(true);
     }
 
-    /// Trims budgeted GPU image residency in response to OS memory pressure (`Warning` demotes
-    /// offscreen heads to volatile; `Critical` frees volatile and offscreen heads immediately).
+    /// Trims budgeted GPU image residency on OS memory pressure and remaps any compacted slots.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn on_memory_pressure(&mut self, critical: bool, unseen: bool) {
-        self.images.on_memory_pressure(critical, unseen);
+        if !unseen { self.classify_settled_image_visibility(); }
+        let pinned = self.element_shader_pinned_rects();
+        let moved = self.images.on_memory_pressure_with_moves(critical, unseen, |p, r| slot_overlaps_pinned(p, r, &pinned));
+        self.finish_compacted_image_moves(&moved);
+    }
+
+    /// Invalidates `UploadPrefixTracker` after a visible-only quiet settlement.
+    #[inline]
+    pub(crate) fn invalidate_upload_prefix(&mut self) { self.paint.fast.upload_prefix.invalidate(); }
+
+    fn finish_compacted_image_moves(&mut self, moved: &[crate::pixels::RelocatedSlot]) {
+        if moved.is_empty() { return; }
+        self.remap_compacted_image_uvs(moved);
+        self.paint.keep.cycles.bump_paint();
+        self.paint.keep.invalidate();
+        self.paint.fast.invalidate_idle();
+    }
+
+    fn element_shader_pinned_rects(&self) -> Vec<(usize, [f32; 4])> {
+        self.element_shaders().iter()
+            .flat_map(|d| d.textures.iter().filter_map(|t| t.page.map(|p| (p as usize, t.atlas_uv))))
+            .collect()
     }
 
     fn rest_inner(&mut self, unseen_budgeted: bool) {
         self.host.companion.note_rest_commits(self.commit.commits);
-        self.prune_path_ids();
         self.commit.rest();
+        self.prune_path_ids_if_needed();
         self.tree.rest(true, Some(&self.commit.memo));
         self.touch_visible_glyph_cache();
         if self.text.rest() {
@@ -439,18 +491,15 @@ impl RuntimeCore {
         if unseen_budgeted {
             self.images.rest_unseen();
         } else {
-            let moved = self.images.rest_with_moves();
-            if !moved.is_empty() {
-                self.remap_compacted_image_uvs(&moved);
-                self.paint.keep.cycles.bump_paint();
-                self.paint.keep.invalidate();
-                self.paint.fast.invalidate_idle();
-            }
+            self.classify_settled_image_visibility();
+            let pinned = self.element_shader_pinned_rects();
+            let moved = self.images.rest_with_moves_pinned(|page, rect| {
+                slot_overlaps_pinned(page, rect, &pinned)
+            });
+            self.finish_compacted_image_moves(&moved);
         }
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some(rewind) = self.motion.rewind() {
-            rewind.rest();
-        }
+        self.motion.rest_rewind();
         self.motion.rest(&self.tree.node_index);
         self.shrink_frame_tables(true);
         self.host.companion.rest(self.commit.commits);
@@ -461,10 +510,63 @@ impl RuntimeCore {
         }
     }
 
-    /// Updates already-built `KIND_IMAGE` instance UVs in place — across both `self.instances` and
-    /// any saved retained-layer presenter streams — when [`ImageAtlas::rest_with_moves`] compacts
-    /// shelf pages to a smaller height, so wake/expose redraws and retained-layer recompositions
-    /// before the next `build()` sample the relocated atlas texels cleanly.
+    /// Whether incremental off-screen `virtual_fill` hydration is the sole pending frame work.
+    #[inline]
+    pub(crate) fn virtual_fill_sole_pending(&self) -> bool {
+        let fill_due = self.commit.virtual_fill.resuming(self.clock)
+            || self.commit.virtual_fill.is_active()
+            || self.commit.virtual_items.fill_resuming(self.clock);
+        fill_due
+            && !self.has_active_scroll_coast()
+            && !self.wheel_gesture_active()
+            && (self.anim_sources() == 0 || self.anim_sources() == AnimSource::VIRTUAL_FILL)
+    }
+
+    /// Fast post-`on_rest` image atlas sweep used after unseen `GiveBackAll` (`all == true`).
+    pub(crate) fn sweep_images_after_on_rest(&mut self, unseen_budgeted: bool) {
+        if self.images.pages.is_empty() { return; }
+        if unseen_budgeted { self.images.rest_unseen(); return; }
+        self.classify_settled_image_visibility();
+        let pinned = self.element_shader_pinned_rects();
+        let moved = self.images.rest_with_moves_pinned(|p, r| slot_overlaps_pinned(p, r, &pinned));
+        self.finish_compacted_image_moves(&moved);
+    }
+
+    /// Classifies settled `ImageAtlas` slots as `on_screen: true/false`; images inside any
+    /// `Kind::Layer` scope or referenced by element shaders are conservatively kept `on_screen: true`.
+    fn classify_settled_image_visibility(&mut self) {
+        let (vp_w, vp_h) = ((self.viewport.0 * self.env.scale).ceil() as i32, (self.viewport.1 * self.env.scale).ceil() as i32);
+        if self.instances.is_empty() || vp_w <= 0 || vp_h <= 0 || self.images.pages.is_empty() { return; }
+        let (mut visible_quads, mut layer_depth) = (Vec::new(), 0usize);
+        for inst in &self.instances {
+            match inst.kind() {
+                Some(crate::render::Kind::Layer) => layer_depth += 1,
+                Some(crate::render::Kind::LayerEnd) => { if layer_depth == 0 { return; } layer_depth -= 1; }
+                Some(crate::render::Kind::Image) => {
+                    let page_f = inst.params[0];
+                    if (layer_depth > 0 || inst.pixel_bounds(vp_w, vp_h) != [0; 4])
+                        && page_f.is_finite() && page_f >= 0.0 && page_f.fract() == 0.0
+                        && inst.uv[0].is_finite() && inst.uv[1].is_finite() && inst.uv[2] > 0.0 && inst.uv[3] > 0.0
+                    {
+                        visible_quads.push((page_f as usize, [inst.uv[0], inst.uv[1]]));
+                    }
+                }
+                _ => {}
+            }
+        }
+        if layer_depth != 0 { return; }
+        let pinned = self.element_shader_pinned_rects();
+        self.images.mark_settled_visibility(|page, rect @ [sx, sy, sw, sh]| {
+            slot_overlaps_pinned(page, rect, &pinned) || visible_quads.iter().any(|&(p, [u0, v0])| {
+                p == page && u0 >= sx as f32 && u0 < (sx + sw) as f32 && v0 >= sy as f32 && v0 < (sy + sh) as f32
+            })
+        });
+    }
+
+    /// Updates already-built `KIND_IMAGE` instance UVs and atlas page indices in place — across
+    /// both `self.instances` and any saved retained-layer presenter streams — when
+    /// [`ImageAtlas::rest_with_moves`] compacts shelf pages within or across pages, so wake/expose
+    /// redraws and retained-layer recompositions before the next `build()` sample cleanly.
     fn remap_compacted_image_uvs(&mut self, moved: &[crate::pixels::RelocatedSlot]) {
         remap_image_uvs_slice(&mut self.instances, moved);
         if let Some(bridge) = self.paint.present.as_deref_mut() {
@@ -472,7 +574,7 @@ impl RuntimeCore {
                 |instances| {
                     instances
                         .iter()
-                        .any(|inst| relocated_image_uv_delta(inst, moved).is_some())
+                        .any(|inst| relocated_image_uv_target(inst, moved).is_some())
                 },
                 |instances| remap_image_uvs_slice(instances, moved),
             );
@@ -633,10 +735,19 @@ impl RuntimeCore {
     }
 }
 
-fn relocated_image_uv_delta(
+fn slot_overlaps_pinned(page: usize, [sx, sy, sw, sh]: [u32; 4], pinned: &[(usize, [f32; 4])]) -> bool {
+    pinned.iter().any(|&(p, [u0, v0, uw, vh])| {
+        p == page
+            && u0.is_finite() && v0.is_finite() && uw > 0.0 && vh > 0.0
+            && u0 < (sx + sw) as f32 && (u0 + uw) > sx as f32
+            && v0 < (sy + sh) as f32 && (v0 + vh) > sy as f32
+    })
+}
+
+fn relocated_image_uv_target(
     inst: &Instance,
     moved: &[crate::pixels::RelocatedSlot],
-) -> Option<[f32; 2]> {
+) -> Option<(usize, [f32; 2])> {
     if inst.params[1] != KIND_IMAGE {
         return None;
     }
@@ -650,7 +761,7 @@ fn relocated_image_uv_delta(
         return None;
     }
     for mv in moved {
-        if mv.page != page {
+        if mv.old_page != page {
             continue;
         }
         let [ox, oy, ow, oh] = mv.old;
@@ -660,7 +771,7 @@ fn relocated_image_uv_delta(
             && v0 >= oy as f32
             && v0 < (oy + oh) as f32
         {
-            return Some([nx as f32 - ox as f32, ny as f32 - oy as f32]);
+            return Some((mv.new_page, [nx as f32 - ox as f32, ny as f32 - oy as f32]));
         }
     }
     None
@@ -672,7 +783,8 @@ fn remap_image_uvs_slice(
 ) -> bool {
     let mut changed = false;
     for inst in instances {
-        if let Some([dx, dy]) = relocated_image_uv_delta(inst, moved) {
+        if let Some((new_page, [dx, dy])) = relocated_image_uv_target(inst, moved) {
+            inst.params[0] = new_page as f32;
             inst.uv[0] += dx;
             inst.uv[1] += dy;
             changed = true;

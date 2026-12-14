@@ -752,7 +752,7 @@ fn sub_test_with(ignore_doc_comments: bool, source: &str, expected_tokens: &[Tok
 
 #[test]
 fn test_numbers() {
-    use half::f16;
+    use crate::f16::f16;
     // WGSL spec examples //
 
     // decimal integer

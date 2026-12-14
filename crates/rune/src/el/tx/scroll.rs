@@ -75,9 +75,16 @@ impl ScrollGlide {
 /// exponential decay with the touch stop cutoff. [`ScrollFling::deceleration`] instead brakes at a
 /// constant deceleration in logical points per second squared (`pt/s²`) until exact rest
 /// (`v == 0`).
+///
+/// By default, reduced motion skips fling momentum and lands any active CSS Scroll Snap target
+/// immediately. Call [`ScrollFling::keep_under_reduced_motion`] with `true` to keep the fling
+/// gliding when reduced motion is active; explicit [`Tx::instant`], [`Tx::settle`], and settled
+/// frames still land immediately. Apps that want to honor OS Reduce Motion while bypassing
+/// [`Cx::reduced_motion`](crate::Cx::reduced_motion) can pass `!cx.system_reduced_motion()`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ScrollFling {
     deceleration: Option<f32>,
+    keep_under_reduced_motion: bool,
 }
 
 impl Default for ScrollFling {
@@ -89,7 +96,10 @@ impl Default for ScrollFling {
 impl ScrollFling {
     /// Default fling options: touch-parity exponential decay (matching [`Tx::fling`]).
     pub const fn new() -> Self {
-        Self { deceleration: None }
+        Self {
+            deceleration: None,
+            keep_under_reduced_motion: false,
+        }
     }
 
     /// Constant linear deceleration in logical points per second squared (`pt/s²`), braking to
@@ -99,11 +109,32 @@ impl ScrollFling {
     /// Non-positive or non-finite values fall back cleanly to zero travel at rest (while still
     /// letting an already-overscrolled viewport rebound).
     pub const fn deceleration(pt_per_s2: f32) -> Self {
-        Self { deceleration: Some(pt_per_s2) }
+        Self {
+            deceleration: Some(pt_per_s2),
+            keep_under_reduced_motion: false,
+        }
+    }
+
+    /// Keeps this fling's momentum glide (along with elastic edge rebound and CSS Scroll Snap
+    /// glide) running even when reduced motion is active.
+    ///
+    /// Defaults to `false`. Explicit [`Tx::instant`], [`Tx::settle`], and settled frames still
+    /// land immediately even when `on` is `true`. Apps that want to respect OS Reduce Motion
+    /// while bypassing [`Cx::reduced_motion`](crate::Cx::reduced_motion) can pass
+    /// `!cx.system_reduced_motion()`.
+    #[inline]
+    #[must_use]
+    pub const fn keep_under_reduced_motion(mut self, on: bool) -> Self {
+        self.keep_under_reduced_motion = on;
+        self
     }
 
     pub(crate) const fn constant_deceleration(self) -> Option<f32> {
         self.deceleration
+    }
+
+    pub(crate) const fn keeps_under_reduced_motion(self) -> bool {
+        self.keep_under_reduced_motion
     }
 }
 
@@ -419,7 +450,9 @@ impl Tx {
     /// rebound unless [`crate::OverscrollBehavior::None`]) and CSS Scroll Snap targets; a new
     /// mouse press or [`Tx::stop_scroll`] halts the coast. Under [`Tx::instant`], [`Tx::settle`],
     /// reduced motion, or a settled frame, momentum is skipped and any active CSS Scroll Snap
-    /// target lands at rest.
+    /// target lands at rest (use [`Tx::fling_with`] with
+    /// [`ScrollFling::keep_under_reduced_motion`] to opt into keeping the glide under reduced
+    /// motion).
     ///
     /// ```
     /// # let mut tx = rune::Tx::default();
@@ -436,6 +469,11 @@ impl Tx {
     /// squared (`pt/s²`). On 2D [`El::scroll_xy`] viewports, constant deceleration is decomposed
     /// radially along the 2D velocity vector so diagonal flings travel in a straight line and stop
     /// simultaneously; CSS Scroll Snap projects the exact `v² / (2a)` landing distance.
+    ///
+    /// Chain [`ScrollFling::keep_under_reduced_motion`] with `true` to keep the glide running
+    /// under reduced motion (explicit [`Tx::instant`], [`Tx::settle`], and settled frames still
+    /// land immediately; pass `!cx.system_reduced_motion()` to honor OS Reduce Motion while
+    /// bypassing [`Cx::reduced_motion`](crate::Cx::reduced_motion)).
     ///
     /// ```
     /// # let mut tx = rune::Tx::default();

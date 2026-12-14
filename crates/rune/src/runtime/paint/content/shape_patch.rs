@@ -16,7 +16,7 @@ use super::*;
 
 /// Pure geometry and appearance arguments passed to [`emit_shape_instances`].
 #[derive(Clone, Copy)]
-pub(in crate::runtime::paint) struct ShapeEmitArgs {
+pub(in crate::runtime) struct ShapeEmitArgs {
     pub(super) r: [f32; 4],
     pub(super) r_exact: [f32; 4],
     pub(super) origin_pt: [f32; 2],
@@ -128,7 +128,7 @@ pub(in crate::runtime) struct PaintFastState {
     /// Active semantic frame snapshot recorder, populated strictly inside `Runtime::frame_snapshot`.
     pub(in crate::runtime::paint) snapshot: Option<Box<crate::runtime::paint::build::snapshot::SnapshotRecorder>>,
     /// Scale ratio (`target_scale / env.scale`) during isolated `paint_*_at_scale` passes.
-    pub(in crate::runtime::paint) isolated_scale_ratio: Option<f32>,
+    pub(in crate::runtime) isolated_scale_ratio: Option<f32>,
     #[cfg(test)]
     pub(in crate::runtime) last_repaint_spliced: bool,
     #[cfg(test)]
@@ -303,7 +303,7 @@ pub(super) fn slice_overlaps_host_dot_cycles(
 /// rules shared between [`RuntimeCore::paint_box_shape_and_pixels`] and
 /// [`RuntimeCore::try_splice_dirty_versioned_shapes`].
 #[inline]
-pub(in crate::runtime::paint) fn emit_shape_instances(
+pub(in crate::runtime) fn emit_shape_instances(
     out: &mut Vec<Instance>,
     shape: &crate::Shape,
     a: &ShapeEmitArgs,
@@ -349,11 +349,11 @@ pub(in crate::runtime::paint) fn emit_shape_instances(
     };
     if let Some(t) = a.trim {
         let end = t.x + (t.y - t.x) * a.draw;
-        push_shape(out, &shape.trimmed(t.x, end), origin, k, k_px, stroke_k_px, rect_snap, a.direct_turn, a.o, srgb, a.clip, a.fade, outlines)
+        paint::shape::push_shape(out, &shape.trimmed(t.x, end), origin, k, k_px, stroke_k_px, rect_snap, a.direct_turn, a.o, srgb, a.clip, a.fade, outlines)
     } else if a.draw < 1.0 {
-        push_shape(out, &shape.drawn(a.draw), origin, k, k_px, stroke_k_px, rect_snap, a.direct_turn, a.o, srgb, a.clip, a.fade, outlines)
+        paint::shape::push_shape(out, &shape.drawn(a.draw), origin, k, k_px, stroke_k_px, rect_snap, a.direct_turn, a.o, srgb, a.clip, a.fade, outlines)
     } else {
-        push_shape(out, shape, origin, k, k_px, stroke_k_px, rect_snap, a.direct_turn, a.o, srgb, a.clip, a.fade, outlines)
+        paint::shape::push_shape(out, shape, origin, k, k_px, stroke_k_px, rect_snap, a.direct_turn, a.o, srgb, a.clip, a.fade, outlines)
     }
 }
 
@@ -549,7 +549,7 @@ impl RuntimeCore {
     /// leaf under the current `PassiveShapeMode` without mutating `self.instances`, `marks`,
     /// `painted_revs`, or `PaintKeep`. Returns `Err("versioned shape changed")` on any length
     /// change, cached/culled/wrapped/conflicting shape, or failed precondition.
-    pub(in crate::runtime::paint) fn plan_loop_shape_splices(
+    pub(in crate::runtime) fn plan_loop_shape_splices_impl(
         &mut self,
     ) -> Result<LoopShapePlan, &'static str> {
         if !self.tree.has_versioned_shapes() || !self.loop_shape_splice_preconditions() {
@@ -702,7 +702,7 @@ impl RuntimeCore {
 
     /// Writes planned same-length shape splices into `predicted` for `RUNE_LOOP_CHECK=1` and
     /// restores the reusable scratch buffer without mutating runtime state or builder caches.
-    pub(in crate::runtime::paint) fn predict_loop_shape_splices(
+    pub(in crate::runtime) fn predict_loop_shape_splices_impl(
         &mut self,
         mut plan: LoopShapePlan,
         predicted: &mut [Instance],
@@ -721,7 +721,7 @@ impl RuntimeCore {
     /// publishes staged shapes into `ShapeBuilder`, records spliced ranges on `CyclePaint` so a
     /// missed drawable never desyncs `held` while keeping `held_paint` valid for `arm_loop_inline`,
     /// and restores the reusable scratch buffer.
-    pub(in crate::runtime::paint) fn apply_loop_shape_splices(
+    pub(in crate::runtime) fn apply_loop_shape_splices_impl(
         &mut self,
         mut plan: LoopShapePlan,
     ) {
@@ -784,7 +784,7 @@ struct LoopShapePatch {
 }
 
 /// Validated zero-shift in-place splice plan for dirty `El::shape_with_rev` leaves in `loop_step`.
-pub(in crate::runtime::paint) struct LoopShapePlan {
+pub(in crate::runtime) struct LoopShapePlan {
     patches: Vec<LoopShapePatch>,
     scratch: Vec<Instance>,
 }

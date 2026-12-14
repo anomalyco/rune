@@ -318,7 +318,10 @@ impl<T: 'static> OverlayHandle<T> {
     /// Like `show`, fading the window's alpha in from zero over `duration` on macOS
     /// (AppKit's default ease). Elsewhere the overlay appears at once.
     #[inline(always)]
-    pub fn fade_in(&self, duration: Duration) { self.shared.core.fade_in(duration); }
+    pub fn fade_in(&self, duration: Duration) {
+        rune_render::layers::register_layer_effects();
+        self.shared.core.fade_in(duration);
+    }
 
     /// Like `hide`, fading the window's alpha out over `duration` on macOS and Windows before
     /// it goes. Input stops at once, but the overlay keeps drawing until the fade ends, so
@@ -327,7 +330,10 @@ impl<T: 'static> OverlayHandle<T> {
     /// given back while hidden goes only once the fade ends. Showing again cancels the fade,
     /// and that motion carries on from where it is. Elsewhere the overlay hides at once.
     #[inline(always)]
-    pub fn fade_out(&self, duration: Duration) { self.shared.core.fade_out(duration); }
+    pub fn fade_out(&self, duration: Duration) {
+        rune_render::layers::register_layer_effects();
+        self.shared.core.fade_out(duration);
+    }
 
     /// Change the overlay's state on the UI thread, in call order, shown or not.
     /// `Tx::wake_after` invokes the configured poll at its deadline, including while hidden.

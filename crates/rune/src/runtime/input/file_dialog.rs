@@ -351,6 +351,7 @@ impl RuntimeCore {
         self.frame.queue.retain(|a| !matches!(a, Action::FileDialog(..)));
     }
 
+    #[cfg(any(feature = "json", target_arch = "wasm32", test))]
     pub(crate) fn file_dialog_json(&self) -> Option<serde_json::Value> {
         self.host.file_dialog.pending().map(Pending::to_json)
     }

@@ -53,6 +53,11 @@ impl RuntimeCore {
         stall.end_named("an `update` closure");
         let queued_before = self.frame.queue.len();
         let dirty_before = self.commit.dirty;
+        let live_only = std::mem::take(&mut one.live_only);
+        let local_only = live_only || one.local_only;
+        if live_only {
+            one.strip_live_only_motion();
+        }
         let had_cold = one.cold.is_some();
         let pending_picks_before = if had_cold {
             self.frame.pending.cold().map_or(0, |cold| cold.pick_reads.len())
@@ -112,8 +117,6 @@ impl RuntimeCore {
         if std::mem::take(&mut one.request_poll) {
             one.wakes.push(std::time::Duration::ZERO);
         }
-        let live_only = one.live_only;
-        let local_only = one.stays_local();
         self.cancel_timer_frame();
         merge(&mut self.frame.pending, one);
         let dirty_changed = changed && !live_only;
@@ -180,7 +183,10 @@ impl RuntimeCore {
             if self.kbd.focus.path().is_some() {
                 self.kbd.focus_request = Some(focus_machine::FocusRequest::Blur);
                 self.commit.dirty = true;
-            } else if matches!(self.kbd.focus_request, Some(focus_machine::FocusRequest::Focus(..))) {
+            } else if matches!(
+                self.kbd.focus_request,
+                Some(focus_machine::FocusRequest::Focus(..) | focus_machine::FocusRequest::StepIn { .. })
+            ) {
                 self.kbd.focus_request = None;
             }
             // An explicit blur is not the temporary pointer-down blur of a scrim, and nothing
@@ -189,7 +195,16 @@ impl RuntimeCore {
             self.kbd.focus.step(focus_machine::FocusEvent::Settled);
         }
         if let Some((scope, key, ring, ask)) = tx.take_cold(|cold| &mut cold.focus_to) {
-            self.kbd.focus_request = Some(focus_machine::FocusRequest::Focus(scope, key, ring, ask));
+            self.kbd.focus_request = Some(match ask {
+                crate::el::FocusAsk::NextIn | crate::el::FocusAsk::PreviousIn => {
+                    focus_machine::FocusRequest::StepIn {
+                        scope: scope.unwrap_or_default(),
+                        backward: ask == crate::el::FocusAsk::PreviousIn,
+                        ring,
+                    }
+                }
+                _ => focus_machine::FocusRequest::Focus(scope, key, ring, ask),
+            });
             self.commit.dirty = true;
         } else if !had_explicit && matches!(return_op, Some(crate::el::MenuReturnFocusOp::Restore)) {
             if let Some(saved) = self.kbd.access_keys.take_saved_focus() {
@@ -465,6 +480,7 @@ impl RuntimeCore {
         if let Some(on) = tx.take_cold(|cold| &mut cold.wheel_glide) { self.set_wheel_glide(on); }
         if let Some(curve) = tx.take_cold(|cold| &mut cold.wheel_curve) { self.set_wheel_curve(curve); }
         if let Some(on) = tx.take_cold(|cold| &mut cold.trackpad_momentum) { self.set_trackpad_momentum(on); }
+        #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
         if let Some(rewind) = tx.take_cold(|cold| &mut cold.rewind) { self.motion.set_rewind(rewind); }
         self.latch_focus(tx);
         if tx.take_cold(|cold| &mut cold.cancel_pointer) {

@@ -4,15 +4,36 @@
 use super::*;
 
 impl Scene {
-    pub(in crate::scene) fn resting_world_pose(&self, r: usize) -> Option<RestingPose> {
-        let rn = &self.resting.nodes[r];
+    /// Accumulates only the unquantized root-space `(origin_x64, origin_y64)` of a presented
+    /// resting node, avoiding `Rest`/flag loads and `rest_x/y` math when only origin is needed.
+    #[inline]
+    pub(in crate::scene) fn resting_world_origin_f64(&self, r: usize) -> Option<(f64, f64)> {
+        let nodes = self.resting.nodes.as_slice();
+        let rn = &nodes[r];
         if !self.resting.is_presented(rn) {
             return None;
         }
+        match decode_slot(rn.parent) {
+            None => Some((0.0 + f64::from(rn.frame.x), 0.0 + f64::from(rn.frame.y))),
+            Some(SlotRef::Active(ap)) => {
+                if !self.nodes[ap].last.is_presented() {
+                    return None;
+                }
+                let ar = &self.rests[ap];
+                Some((ar.origin_x + f64::from(rn.frame.x), ar.origin_y + f64::from(rn.frame.y)))
+            }
+            Some(SlotRef::Resting(pr)) => self.resting_world_origin_f64_chain(r as u32, pr as u32),
+        }
+    }
+
+    #[inline(never)]
+    fn resting_world_origin_f64_chain(&self, r: u32, first_parent: u32) -> Option<(f64, f64)> {
+        let nodes = self.resting.nodes.as_slice();
         let mut stack = [0u32; 32];
-        let mut len = 0usize;
+        stack[0] = r;
+        let mut len = 1usize;
         let mut overflow: Vec<u32> = Vec::new();
-        let mut cur = r as u32;
+        let mut cur = first_parent;
         let active_anc = loop {
             if len < stack.len() {
                 stack[len] = cur;
@@ -20,40 +41,162 @@ impl Scene {
             } else {
                 overflow.push(cur);
             }
-            match decode_slot(self.resting.nodes[cur as usize].parent) {
+            match decode_slot(nodes[cur as usize].parent) {
                 None => break None,
                 Some(SlotRef::Active(ap)) => break Some(ap),
                 Some(SlotRef::Resting(pr)) => cur = pr as u32,
             }
         };
-        let (mut ox, mut oy, mut rx, mut ry, anc_moving, anc_flags, anc_parent_intent) =
-            match active_anc {
-                None => (0.0, 0.0, 0.0, 0.0, false, 0, 0),
-                Some(ap) => {
-                    let an = &self.nodes[ap];
-                    if !an.last.is_presented() {
-                        return None;
-                    }
-                    let ar = &self.rests[ap];
-                    (
-                        ar.origin_x,
-                        ar.origin_y,
-                        ar.rest_x,
-                        ar.rest_y,
-                        ar.moving,
-                        an.last.flags,
-                        an.last.parent_intent_bits(),
-                    )
+        let (mut ox, mut oy) = match active_anc {
+            None => (0.0, 0.0),
+            Some(ap) => {
+                if !self.nodes[ap].last.is_presented() {
+                    return None;
                 }
-            };
-        for &slot in overflow.iter().rev().chain(stack[..len].iter().rev()) {
-            let f = self.resting.nodes[slot as usize].frame;
-            let fx = f64::from(f.x);
-            let fy = f64::from(f.y);
-            ox += fx;
-            oy += fy;
-            rx += fx;
-            ry += fy;
+                let ar = &self.rests[ap];
+                (ar.origin_x, ar.origin_y)
+            }
+        };
+        if !overflow.is_empty() {
+            for &slot in overflow.iter().rev() {
+                let f = nodes[slot as usize].frame;
+                ox += f64::from(f.x);
+                oy += f64::from(f.y);
+            }
+        }
+        for &slot in stack[..len].iter().rev() {
+            let f = nodes[slot as usize].frame;
+            ox += f64::from(f.x);
+            oy += f64::from(f.y);
+        }
+        Some((ox, oy))
+    }
+
+    #[inline]
+    pub(in crate::scene) fn resting_world_pose(&self, r: usize) -> Option<RestingPose> {
+        let nodes = self.resting.nodes.as_slice();
+        let rn = &nodes[r];
+        if !self.resting.is_presented(rn) {
+            return None;
+        }
+        match decode_slot(rn.parent) {
+            None => {
+                let fx = 0.0 + f64::from(rn.frame.x);
+                let fy = 0.0 + f64::from(rn.frame.y);
+                Some(RestingPose {
+                    origin_x64: fx,
+                    origin_y64: fy,
+                    rest_x64: fx,
+                    rest_y64: fy,
+                    moving: false,
+                    anc_parent_intent: 0,
+                })
+            }
+            Some(SlotRef::Active(ap)) => {
+                let an = &self.nodes[ap];
+                if !an.last.is_presented() {
+                    return None;
+                }
+                let ar = &self.rests[ap];
+                let fx = f64::from(rn.frame.x);
+                let fy = f64::from(rn.frame.y);
+                let ox = ar.origin_x + fx;
+                let oy = ar.origin_y + fy;
+                let (rx, ry, moving) = if ar.moving {
+                    let rx = ar.rest_x + fx;
+                    let ry = ar.rest_y + fy;
+                    (rx, ry, (rx as f32) != (ox as f32) || (ry as f32) != (oy as f32))
+                } else {
+                    (ox, oy, false)
+                };
+                Some(RestingPose {
+                    origin_x64: ox,
+                    origin_y64: oy,
+                    rest_x64: rx,
+                    rest_y64: ry,
+                    moving,
+                    anc_parent_intent: an.last.parent_intent_bits(),
+                })
+            }
+            Some(SlotRef::Resting(pr)) => self.resting_world_pose_chain(r as u32, pr as u32),
+        }
+    }
+
+    #[inline(never)]
+    fn resting_world_pose_chain(&self, r: u32, first_parent: u32) -> Option<RestingPose> {
+        let nodes = self.resting.nodes.as_slice();
+        let mut stack = [0u32; 32];
+        stack[0] = r;
+        let mut len = 1usize;
+        let mut overflow: Vec<u32> = Vec::new();
+        let mut cur = first_parent;
+        let active_anc = loop {
+            if len < stack.len() {
+                stack[len] = cur;
+                len += 1;
+            } else {
+                overflow.push(cur);
+            }
+            match decode_slot(nodes[cur as usize].parent) {
+                None => break None,
+                Some(SlotRef::Active(ap)) => break Some(ap),
+                Some(SlotRef::Resting(pr)) => cur = pr as u32,
+            }
+        };
+        let (mut ox, mut oy, mut rx, mut ry, anc_moving, anc_parent_intent) = match active_anc {
+            None => (0.0, 0.0, 0.0, 0.0, false, 0),
+            Some(ap) => {
+                let an = &self.nodes[ap];
+                if !an.last.is_presented() {
+                    return None;
+                }
+                let ar = &self.rests[ap];
+                (
+                    ar.origin_x,
+                    ar.origin_y,
+                    ar.rest_x,
+                    ar.rest_y,
+                    ar.moving,
+                    an.last.parent_intent_bits(),
+                )
+            }
+        };
+        if anc_moving {
+            if !overflow.is_empty() {
+                for &slot in overflow.iter().rev() {
+                    let f = nodes[slot as usize].frame;
+                    let fx = f64::from(f.x);
+                    let fy = f64::from(f.y);
+                    ox += fx;
+                    oy += fy;
+                    rx += fx;
+                    ry += fy;
+                }
+            }
+            for &slot in stack[..len].iter().rev() {
+                let f = nodes[slot as usize].frame;
+                let fx = f64::from(f.x);
+                let fy = f64::from(f.y);
+                ox += fx;
+                oy += fy;
+                rx += fx;
+                ry += fy;
+            }
+        } else {
+            if !overflow.is_empty() {
+                for &slot in overflow.iter().rev() {
+                    let f = nodes[slot as usize].frame;
+                    ox += f64::from(f.x);
+                    oy += f64::from(f.y);
+                }
+            }
+            for &slot in stack[..len].iter().rev() {
+                let f = nodes[slot as usize].frame;
+                ox += f64::from(f.x);
+                oy += f64::from(f.y);
+            }
+            rx = ox;
+            ry = oy;
         }
         let moving = anc_moving && ((rx as f32) != (ox as f32) || (ry as f32) != (oy as f32));
         Some(RestingPose {
@@ -62,7 +205,6 @@ impl Scene {
             rest_x64: rx,
             rest_y64: ry,
             moving,
-            anc_flags,
             anc_parent_intent,
         })
     }
@@ -70,7 +212,8 @@ impl Scene {
     pub(in crate::scene) fn presented_resting(&self, r: usize) -> Option<Presented> {
         let pose = self.resting_world_pose(r)?;
         let rn = &self.resting.nodes[r];
-        let shown = Rect::new(pose.origin_x64 as f32, pose.origin_y64 as f32, rn.frame.w, rn.frame.h);
+        let disp = rn.display_frame();
+        let shown = Rect::new(pose.origin_x64 as f32, pose.origin_y64 as f32, disp.w, disp.h);
         let (radius, fill) = self.visuals.get(rn.visual, rn.id);
         let parent = match decode_slot(rn.parent) {
             None => None,
@@ -106,26 +249,21 @@ impl Scene {
 
     #[inline]
     pub(in crate::scene) fn resting_exact_rect(&self, r: usize) -> Option<Rect> {
-        let pose = self.resting_world_pose(r)?;
-        let f = self.resting.nodes[r].frame;
-        Some(Rect::new(pose.origin_x64 as f32, pose.origin_y64 as f32, f.w, f.h))
+        let (ox, oy) = self.resting_world_origin_f64(r)?;
+        let f = self.resting.nodes[r].display_frame();
+        Some(Rect::new(ox as f32, oy as f32, f.w, f.h))
     }
 
     #[inline]
     pub(in crate::scene) fn resting_exact_origin_f64(&self, r: usize) -> Option<(f64, f64)> {
-        let pose = self.resting_world_pose(r)?;
-        Some((pose.origin_x64, pose.origin_y64))
+        self.resting_world_origin_f64(r)
     }
 
     #[inline]
     pub(in crate::scene) fn resting_exact_scroll_pose(&self, r: usize) -> Option<(Rect, f64, f32)> {
-        let pose = self.resting_world_pose(r)?;
-        let f = self.resting.nodes[r].frame;
-        Some((
-            Rect::new(pose.origin_x64 as f32, pose.origin_y64 as f32, f.w, f.h),
-            pose.origin_y64,
-            0.5,
-        ))
+        let (ox, oy) = self.resting_world_origin_f64(r)?;
+        let f = self.resting.nodes[r].display_frame();
+        Some((Rect::new(ox as f32, oy as f32, f.w, f.h), oy, 0.5))
     }
 
     #[inline]
@@ -134,7 +272,7 @@ impl Scene {
         if !pose.moving {
             return None;
         }
-        let f = self.resting.nodes[r].frame;
+        let f = self.resting.nodes[r].display_frame();
         let shown = Rect::new(pose.origin_x64 as f32, pose.origin_y64 as f32, f.w, f.h);
         let rest_r = Rect::new(pose.rest_x64 as f32, pose.rest_y64 as f32, f.w, f.h);
         let target = snap_rect(rest_r, self.presented_scale);
@@ -147,7 +285,7 @@ impl Scene {
         if !pose.moving {
             return None;
         }
-        let f = self.resting.nodes[r].frame;
+        let f = self.resting.nodes[r].display_frame();
         Some((Rect::new(pose.rest_x64 as f32, pose.rest_y64 as f32, f.w, f.h), pose.rest_y64))
     }
 
@@ -179,7 +317,7 @@ impl Scene {
             x if x == prop::SCALE.id || x == prop::PRESENCE.id || x == prop::PRESENCE_OPACITY.id => {
                 l[0] = 1.0;
             }
-            x if x == prop::FRAME.id => l[..4].copy_from_slice(&rn.frame.edges()),
+            x if x == prop::FRAME.id => l[..4].copy_from_slice(&self.resting.target_frame(r).edges()),
             x if x == prop::RADIUS.id => l[..4].copy_from_slice(&self.visuals.get(rn.visual, rn.id).0.0),
             x if x == prop::FILL.id => l = lanes(&self.visuals.get(rn.visual, rn.id).1),
             x if x == prop::OFFSET.id

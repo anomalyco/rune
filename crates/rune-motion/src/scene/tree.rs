@@ -152,6 +152,72 @@ impl Scene {
             SlotRef::Resting(r) => self.resting_exact_scroll_pose(r),
         }
     }
+    /// Single-lookup scroll pose `(exact_rect, exact_y_f64, anchor_frac.y)` using an already-known
+    /// presented parent's unquantized root-space origin `(exact_x_f64, exact_y_f64)` to resolve a
+    /// lazy resting child in O(1) without walking its ancestor chain.
+    ///
+    /// Falls back to [`Self::exact_scroll_pose`] whenever `id` is materialized in active storage
+    /// or its parent link does not match `parent_id`.
+    #[inline]
+    pub fn resting_child_world_pose(
+        &self,
+        id: NodeId,
+        parent_id: Option<NodeId>,
+        parent_world_origin: (f64, f64),
+    ) -> Option<(Rect, f64, f32)> {
+        match self.slot_ref(id)? {
+            SlotRef::Resting(r) => {
+                let rn = &self.resting.nodes[r];
+                if !self.resting.is_presented(rn) {
+                    return None;
+                }
+                match (decode_slot(rn.parent), parent_id) {
+                    (None, _) => {
+                        let f = rn.display_frame();
+                        let ox = 0.0 + f64::from(f.x);
+                        let oy = 0.0 + f64::from(f.y);
+                        return Some((Rect::new(ox as f32, oy as f32, f.w, f.h), oy, 0.5));
+                    }
+                    (Some(SlotRef::Active(ap)), Some(pid)) => {
+                        let an = &self.nodes[ap];
+                        if an.id == pid {
+                            if !an.last.is_presented() {
+                                return None;
+                            }
+                            let f = rn.display_frame();
+                            let ox = parent_world_origin.0 + f64::from(f.x);
+                            let oy = parent_world_origin.1 + f64::from(f.y);
+                            return Some((Rect::new(ox as f32, oy as f32, f.w, f.h), oy, 0.5));
+                        }
+                    }
+                    (Some(SlotRef::Resting(pr)), Some(pid)) => {
+                        let prn = &self.resting.nodes[pr];
+                        if prn.id == pid {
+                            if !self.resting.is_presented(prn) {
+                                return None;
+                            }
+                            let f = rn.display_frame();
+                            let ox = parent_world_origin.0 + f64::from(f.x);
+                            let oy = parent_world_origin.1 + f64::from(f.y);
+                            return Some((Rect::new(ox as f32, oy as f32, f.w, f.h), oy, 0.5));
+                        }
+                    }
+                    _ => {}
+                }
+                self.resting_exact_scroll_pose(r)
+            }
+            SlotRef::Active(i) => {
+                let n = &self.nodes[i];
+                n.last.is_presented().then(|| {
+                    (
+                        Rect::new(n.origin.x, n.origin.y, n.world.w, n.world.h),
+                        self.rests[i].origin_y,
+                        self.node_anchor(i).y,
+                    )
+                })
+            }
+        }
+    }
     /// Normalized transform anchor fraction `(ax, ay)` of node `id`.
     pub fn anchor_frac(&self, id: NodeId) -> Option<Vec2> {
         match self.slot_ref(id)? {

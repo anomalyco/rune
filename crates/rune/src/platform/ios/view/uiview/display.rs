@@ -301,6 +301,13 @@ pub(super) extern "C" fn did_move_to_window(this: *mut AnyObject, _cmd: Sel) {
             // Sync `contentScaleFactor` and `CAMetalLayer.contentsScale` from the window/screen
             // scale before reading bounds so `WindowAttached` reports true Retina scale.
             let (viewport, scale) = read_view_geometry(&*view);
+            let cell = cell_ptr(&*view);
+            if !cell.is_null()
+                && let Ok(guard) = (*cell).inner.try_borrow()
+                && let Some(inner) = guard.as_ref()
+            {
+                inner.scroll_top.sync_window(viewport.0);
+            }
             let safe_area = read_view_safe_area(&*view);
             let dark = read_view_dark(&*view).unwrap_or(true);
             step_view_retained(

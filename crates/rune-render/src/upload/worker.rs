@@ -13,7 +13,7 @@ mod batch;
 mod encode;
 
 #[cfg(not(target_arch = "wasm32"))]
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(not(target_arch = "wasm32"))]
@@ -79,10 +79,97 @@ struct ResidentRecord {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+trait UploadJob {
+    fn dedup_key(&self) -> (u64, Option<usize>);
+    fn generation(&self) -> u64;
+    fn is_alive(&self) -> bool;
+    fn is_already_published(&self, device_key: u64) -> bool;
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl UploadJob for GpuUploadPayload {
+    #[inline]
+    fn dedup_key(&self) -> (u64, Option<usize>) { (self.source_id, self.target_tail_level) }
+    #[inline]
+    fn generation(&self) -> u64 { self.generation }
+    #[inline]
+    fn is_alive(&self) -> bool { GpuUploadPayload::is_alive(self) }
+    #[inline]
+    fn is_already_published(&self, device_key: u64) -> bool {
+        self.target_tail_level.is_some_and(|lv| self.has_live_tail_level(device_key, lv))
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct GenEntry { latest: u64, active: usize }
+
+/// LIFO upload queue prioritizing newest viewport requests and keeping generation tracking
+/// strictly O(in_flight_jobs) by pruning entries as each job skips or completes.
+#[cfg(not(target_arch = "wasm32"))]
+struct UploadJobQueue<J> {
+    jobs: VecDeque<J>,
+    tracked: HashMap<(u64, Option<usize>), GenEntry>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl<J> Default for UploadJobQueue<J> {
+    fn default() -> Self { Self { jobs: VecDeque::new(), tracked: HashMap::new() } }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl<J: UploadJob> UploadJobQueue<J> {
+    fn push(&mut self, job: J) {
+        let (key, generation) = (job.dedup_key(), job.generation());
+        let e = self.tracked.entry(key).or_insert(GenEntry { latest: generation, active: 0 });
+        e.latest = e.latest.max(generation);
+        e.active += 1;
+        self.jobs.push_back(job);
+    }
+
+    fn release_key(&mut self, key: (u64, Option<usize>)) {
+        if let Some(e) = self.tracked.get_mut(&key) {
+            e.active = e.active.saturating_sub(1);
+            if e.active == 0 { self.tracked.remove(&key); }
+        }
+    }
+
+    fn pop_lifo_batch(&mut self, device_key: u64, max_jobs: usize, batch: &mut Vec<J>, skipped: &mut Vec<J>) {
+        while batch.len() < max_jobs {
+            let Some(job) = self.jobs.pop_back() else { break };
+            let (key, generation) = (job.dedup_key(), job.generation());
+            let stale = !job.is_alive()
+                || self.tracked.get(&key).is_some_and(|e| generation < e.latest)
+                || batch.iter().any(|b| b.dedup_key() == key && b.generation() >= generation)
+                || job.is_already_published(device_key);
+            if stale { self.release_key(key); skipped.push(job); } else { batch.push(job); }
+        }
+    }
+
+    fn finish_keys(&mut self, keys: impl IntoIterator<Item = (u64, Option<usize>)>) {
+        for key in keys { self.release_key(key); }
+        let cap = self.tracked.capacity();
+        if cap > 64 && self.tracked.len().saturating_mul(4) < cap {
+            self.tracked.shrink_to(self.tracked.len().saturating_mul(2).max(64));
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool { self.jobs.is_empty() }
+
+    #[cfg(test)]
+    fn tracked_len(&self) -> usize { self.tracked.len() }
+
+    fn take_all(&mut self) -> VecDeque<J> {
+        self.tracked.clear();
+        std::mem::take(&mut self.jobs)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 struct WorkerState {
     closed: bool,
     active_workers: usize,
-    queue: VecDeque<GpuUploadPayload>,
+    queue: UploadJobQueue<GpuUploadPayload>,
     gpu: Option<(wgpu::Device, wgpu::Queue)>,
     lru: VecDeque<ResidentRecord>,
     resident_bytes: u64,
@@ -372,7 +459,7 @@ impl ImageUploadWorker {
             st.closed = true;
             st.resident_bytes = 0;
             (
-                std::mem::take(&mut st.queue),
+                st.queue.take_all(),
                 st.lru.drain(..).map(|r| r.slot).collect::<Vec<_>>(),
             )
         };
@@ -466,7 +553,7 @@ impl GpuImageUploader for ImageUploadWorker {
             if st.closed || st.gpu.is_none() || !self.is_live() {
                 return false;
             }
-            st.queue.push_back(payload);
+            st.queue.push(payload);
             let max_workers = MAX_UPLOAD_WORKERS
                 .min(std::thread::available_parallelism().map_or(1, |n| n.get()))
                 .max(1);
@@ -487,7 +574,7 @@ impl GpuImageUploader for ImageUploadWorker {
                 st.active_workers = st.active_workers.saturating_sub(1);
                 if st.active_workers == 0 {
                     self.done_cvar.notify_all();
-                    std::mem::take(&mut st.queue)
+                    st.queue.take_all()
                 } else {
                     VecDeque::new()
                 }
@@ -568,33 +655,40 @@ fn worker_loop(worker: Arc<ImageUploadWorker>) {
         (device, queue)
     };
     let mut batch: Vec<GpuUploadPayload> = Vec::with_capacity(MAX_BATCH_JOBS);
+    let mut skipped: Vec<GpuUploadPayload> = Vec::new();
+    let device_key = worker.device_key;
     loop {
         batch.clear();
-        {
+        skipped.clear();
+        let should_exit = {
             let mut st = worker.state.lock().unwrap_or_else(|e| e.into_inner());
             if st.closed || !worker.is_live() {
                 active.release_locked(&mut st);
                 return;
             }
-            while batch.len() < MAX_BATCH_JOBS {
-                let Some(job) = st.queue.pop_front() else {
-                    break;
-                };
-                batch.push(job);
-            }
-            if batch.is_empty() {
+            st.queue
+                .pop_lifo_batch(device_key, MAX_BATCH_JOBS, &mut batch, &mut skipped);
+            if batch.is_empty() && st.queue.is_empty() {
                 active.release_locked(&mut st);
-                return;
+                true
+            } else {
+                false
             }
+        };
+        for stale in skipped.drain(..) {
+            stale.cancel(device_key);
         }
-        let device_key = worker.device_key;
+        if should_exit { return; }
+        if batch.is_empty() { continue; }
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             encode::upload_batch(&worker, &device, &queue, &batch);
         }));
+        {
+            let mut st = worker.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.queue.finish_keys(batch.iter().map(UploadJob::dedup_key));
+        }
         if res.is_err() {
-            for p in &batch {
-                p.cancel(device_key);
-            }
+            for p in &batch { p.cancel(device_key); }
         }
     }
 }
@@ -632,7 +726,7 @@ impl ImageUploadGuard {
             state: Mutex::new(WorkerState {
                 closed: false,
                 active_workers: 0,
-                queue: VecDeque::new(),
+                queue: UploadJobQueue::default(),
                 gpu: Some((device.clone(), queue.clone())),
                 lru: VecDeque::new(),
                 resident_bytes: 0,
@@ -698,3 +792,7 @@ impl Drop for ImageUploadGuard {
         self.worker.shutdown_and_join();
     }
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "worker_tests.rs"]
+mod tests;

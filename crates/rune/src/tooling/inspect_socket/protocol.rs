@@ -723,7 +723,7 @@ pub(crate) fn hello_result(
 }
 
 /// Builds the `hello` result payload with transport and background-lock metadata.
-#[cfg_attr(any(target_arch = "wasm32", target_os = "android", target_os = "ios", not(any(feature = "tooling", feature = "hot", debug_assertions, test))), allow(dead_code))]
+#[cfg_attr(any(target_arch = "wasm32", target_os = "android", target_os = "ios", not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))), allow(dead_code))]
 pub(crate) fn hello_result_with_meta(
     default_window: Option<&str>,
     windows: Vec<Value>,
@@ -741,7 +741,7 @@ pub(crate) fn hello_result_with_meta(
 }
 
 /// Builds the `hello` result payload with an explicit wire transport label.
-#[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", feature = "hot", debug_assertions, test))), allow(dead_code))]
+#[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))), allow(dead_code))]
 pub(crate) fn hello_result_for_transport(
     default_window: Option<&str>,
     windows: Vec<Value>,

@@ -615,23 +615,9 @@ pub(crate) fn run(
             f(app.states(), value, tx);
             true
         }
-        A11yAct::SetValue(value) => {
-            if host.view().node_index(&path).is_some_and(|i| host.view().is_node_read_only(i)) { return false; }
-            edit(host, app, path, tx, move |e| {
-                let len = e.text.len();
-                e.set_selection(0, len);
-                e.paste(&value)
-            })
-        }
-        A11yAct::Replace(value) => {
-            if host.view().node_index(&path).is_some_and(|i| host.view().is_node_read_only(i)) { return false; }
-            edit(host, app, path, tx, move |e| e.paste(&value))
-        }
-        A11yAct::Select(a, b) => edit(host, app, path, tx, move |e| {
-            let (a, b) = (e.model_index(a), e.model_index(b));
-            e.set_selection(a, b);
-            crate::edit::EditOutcome::default()
-        }),
+        A11yAct::SetValue(value) => crate::runtime::hooks::a11y_edit_set_value(host, app, path, value, tx),
+        A11yAct::Replace(value) => crate::runtime::hooks::a11y_edit_replace(host, app, path, value, tx),
+        A11yAct::Select(a, b) => crate::runtime::hooks::a11y_edit_select(host, app, path, a, b, tx),
         A11yAct::SelectText(sel) => {
             let SelectTextAct { anchor_path, anchor, focus_path, focus } = *sel;
             host.set_caret_browse_selection(app, &path, anchor_path.into_string(), anchor, focus_path.into_string(), focus)
@@ -733,6 +719,51 @@ pub(crate) fn run(
             true
         }
     }
+}
+
+pub(crate) fn edit_set_value(
+    host: &mut SemanticHost<'_>,
+    app: &mut dyn AppDriver,
+    path: String,
+    value: zeroize::Zeroizing<String>,
+    tx: &mut Tx,
+) -> bool {
+    if host.view().node_index(&path).is_some_and(|i| host.view().is_node_read_only(i)) {
+        return false;
+    }
+    edit(host, app, path, tx, move |e| {
+        let len = e.text.len();
+        e.set_selection(0, len);
+        e.paste(&value)
+    })
+}
+
+pub(crate) fn edit_replace(
+    host: &mut SemanticHost<'_>,
+    app: &mut dyn AppDriver,
+    path: String,
+    value: zeroize::Zeroizing<String>,
+    tx: &mut Tx,
+) -> bool {
+    if host.view().node_index(&path).is_some_and(|i| host.view().is_node_read_only(i)) {
+        return false;
+    }
+    edit(host, app, path, tx, move |e| e.paste(&value))
+}
+
+pub(crate) fn edit_select(
+    host: &mut SemanticHost<'_>,
+    app: &mut dyn AppDriver,
+    path: String,
+    a: usize,
+    b: usize,
+    tx: &mut Tx,
+) -> bool {
+    edit(host, app, path, tx, move |e| {
+        let (a, b) = (e.model_index(a), e.model_index(b));
+        e.set_selection(a, b);
+        crate::edit::EditOutcome::default()
+    })
 }
 
 /// Focuses field `path` (as a reader focuses it first) and edits it through its editor, so

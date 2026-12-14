@@ -851,3 +851,61 @@ fn renderer_recreation_counter_reset_gate_gap_window_switch_and_two_window_isola
     w1.control(Control::Arm, t(base, 8_500));
     assert_eq!(w1.snapshot(t(base, 8_500)).fast_paths(), None);
 }
+
+#[test]
+fn pacing_watchdog_phase_shift_and_signed_lead_round_trip_in_perf_json() {
+    let mut mon = WindowMonitor::new(MonitorConfig::default()).unwrap();
+    mon.set_visible(true);
+    let base = rune::time::now();
+    let rem = mk_remount(1, 1, 0, 0);
+
+    let mut p0 = PacingFastPathSnapshot::new().with_producer(3);
+    p0.hw_period_us = 8_333;
+    p0.effective_period_us = 8_333;
+    p0.watchdog_rebuilds = 1;
+    p0.ca_target_phase_shifts = 2;
+    p0.last_tick_age_us = 900;
+    p0.last_raw_lead_us = 1_500;
+    p0.last_tick_interval_us = 16_667;
+    let fp0 = FrameFastPaths::new(1, 0, rem, None).with_pacing(Some(p0));
+    mon.observe(FrameObservation::FastPaths(&fp0));
+
+    // Gauge drops (including negative `last_raw_lead_us = -700`) preserve the interval while
+    // `watchdog_rebuilds` and `ca_target_phase_shifts` project as interval deltas.
+    let mut p1 = p0;
+    p1.watchdog_rebuilds = 3;
+    p1.ca_target_phase_shifts = 9;
+    p1.last_tick_age_us = 220;
+    p1.last_raw_lead_us = -700;
+    p1.last_tick_interval_us = 8_333;
+    let fp1 = FrameFastPaths::new(1, 1, rem, None).with_pacing(Some(p1));
+    mon.observe(FrameObservation::FastPaths(&fp1));
+
+    let report = mon.snapshot(t(base, 1_000)).fast_paths().unwrap().pacing.unwrap();
+    assert_eq!(report.interval_resets, 0);
+    assert_eq!(report.watchdog_rebuilds, 2);
+    assert_eq!(report.ca_target_phase_shifts, 7);
+    assert_eq!(report.last_tick_age_us, 220);
+    assert_eq!(report.last_raw_lead_us, -700);
+    assert_eq!(report.last_tick_interval_us, 8_333);
+
+    let raw = mon
+        .capture_export_at(t(base, 1_000), ExportMeta::default(), None, "active")
+        .to_json_string();
+    let pc = parse_json(&raw);
+    let p_obj = pc.get("fastPaths").get("pacing");
+    assert_eq!(p_obj.get("intervalResets").as_f64(), 0.0);
+    assert_eq!(p_obj.get("watchdogRebuilds").as_f64(), 2.0);
+    assert_eq!(p_obj.get("caTargetPhaseShifts").as_f64(), 7.0);
+    assert_eq!(p_obj.get("lastTickAgeUs").as_f64(), 220.0);
+    assert_eq!(p_obj.get("lastRawLeadUs").as_f64(), -700.0);
+    assert_eq!(p_obj.get("lastTickIntervalUs").as_f64(), 8_333.0);
+
+    // Regressing a monotonic watchdog counter triggers an interval reset.
+    let mut p2 = p1;
+    p2.watchdog_rebuilds = 0;
+    let fp2 = FrameFastPaths::new(1, 2, rem, None).with_pacing(Some(p2));
+    mon.observe(FrameObservation::FastPaths(&fp2));
+    let after_reset = mon.snapshot(t(base, 2_000)).fast_paths().unwrap().pacing.unwrap();
+    assert_eq!(after_reset.interval_resets, 1);
+}

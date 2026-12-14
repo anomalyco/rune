@@ -185,15 +185,14 @@ impl RuntimeCore {
     /// Exact horizontal overflow matching `scroll/x.rs::scroll_overflow_x` for viewports without
     /// `LineLayout { nowrap: true }` descendants (rejected during `record_scroll_slots`).
     fn plain_scroll_overflow_x(&self, v: usize) -> f64 {
-        let view = self.tree.nodes[v].target;
-        let flow = self.tree.nodes[v].flow();
+        let (view, flow, end_pad) = (self.tree.nodes[v].target, self.tree.nodes[v].flow(), f64::from(self.scroll_end_inset_x(v)));
         let content_w = self.scroll_children(v)
             .map(|c| {
                 let r = self.tree.nodes[c].target;
                 f64::from(match flow {
                     crate::el::Flow::Ltr => r[2] - view[0],
                     crate::el::Flow::Rtl => view[2] - r[0],
-                })
+                }) + end_pad
             })
             .reduce(f64::max)
             .unwrap_or(0.0);
@@ -478,7 +477,7 @@ impl RuntimeCore {
 
     pub(super) fn plan_scroll_slots(&mut self, step_dt: f32) -> Result<Vec<ScrollStep>, &'static str> {
         if (self.motion.anim_sources() & AnimSource::SCROLL) == 0 { return Ok(Vec::new()); }
-        if self.paint.keep.cycles.scrolls.is_empty() || self.motion.rewind().is_some()
+        if self.paint.keep.cycles.scrolls.is_empty() || self.motion.has_rewind()
             || !self.scroll.requests.is_empty()
             || self.scroll.drag_edge.active() || self.pointer.touch_scroll().is_some()
             || self.pointer.captured() || self.edit.selectable.phase.dragging() || self.autoscroll_cursor().is_some()
@@ -507,7 +506,7 @@ impl RuntimeCore {
             if axes_x && self.plain_scroll_overflow_x(v).max(0.0).to_bits() != st.x.max.to_bits() { return Err("motion: a scroll"); }
             let (mut next_x, mut x_moving, mut moved_hand, mut source_x) = (st.x, false, false, None);
             if axes_x && !matches!(next_x.motion, XMotion::Rest) {
-                let frame = scroll_mode::XFrame { spring: st.spring, dt: step_dt, catch_up: false, scale: scale_f64, land_wheel: land_wheels };
+                let frame = scroll_mode::XFrame { spring: st.spring, dt: step_dt, catch_up: false, scale: scale_f64, land_wheel: land_wheels, settled: self.settled };
                 let stepped = next_x.motion.step(&mut next_x.offset, next_x.max, frame);
                 if !stepped.moving || next_x.offset <= 0.0 || next_x.offset >= next_x.max { return Err("motion: a scroll"); }
                 moved_hand |= stepped.by_hand;
@@ -776,6 +775,9 @@ impl RuntimeCore {
                             ]);
                         }
                     }
+                }
+                if node + 1 < end {
+                    self.paint.bump_drawn_gen();
                 }
                 let vh = &mut self.paint.inh_scratch[node];
                 if let Some(ref b) = base {

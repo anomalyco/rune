@@ -13,21 +13,22 @@ use std::time::Duration;
 
 use rune::time::Instant;
 use rune::{
-    Align, App, AppHandle, AppSpec, Color, ColorScheme, CpuFirst, Cursor, Cx, El, GrowthSpec, Key,
-    KeyEvent, PresentedOutcome, ScrollSpec, TextEdit, TextStyle, Tx, col, el, oklch, oklcha, row,
-    text, text_input,
+    Align, App, AppHandle, AppSpec, ColorScheme, CpuFirst, Cursor, Cx, El, GrowthSpec, Key,
+    KeyEvent, PresentedOutcome, ScrollSpec, TextEdit, TextStyle, Tx, col, el, oklcha, row, text,
+    text_input,
 };
 
 use crate::layout::{
-    CARD_GAP, FILTER_BAR_H, HEADER_H, LayoutMode, MasonryPlan, Palette, SHELF_PAD, STRIP_H,
-    UNIFORM_CARD_H, UNIFORM_MEDIA_H, WINDOW_H, WINDOW_W, build_card, shelf_columns,
+    CARD_GAP, FILTER_BAR_H, HEADER_H, LayoutMode, MasonryPlan, Palette, SHELF_OVERSCAN_EDGE,
+    SHELF_OVERSCAN_VP, SHELF_PAD, STRIP_H, UNIFORM_CARD_H, UNIFORM_MEDIA_H, WINDOW_H, WINDOW_W,
+    build_card, empty_shelf_state, mode_pill, shelf_columns, tag_chip, tile_mask_for_band,
 };
 use crate::probes::{
     FirstPixelsPhase, FrameKind, IdleRamPhase, MAX_DISCARD_RETRIES, ProbeKind, ProbeRecorder,
-    ProbeState, SHELF_SCROLL_KEY, ScrollStep, emit_json_line, first_pixels_json, idle_ram_json,
-    parse_args,
+    ProbeState, SHELF_SCROLL_KEY, ScrollStep, emit_json_line, first_pixels_elapsed,
+    first_pixels_json, idle_ram_json, parse_args,
 };
-use crate::tiles::{Catalog, ITEM_COUNT, TAGS};
+use crate::tiles::{Catalog, ITEM_COUNT, TAG_KEYS, TAGS, format_prefixed_usize};
 
 #[global_allocator]
 static ALLOC: procwatch::alloc::Counting = procwatch::alloc::Counting::system();
@@ -42,6 +43,9 @@ struct AppState {
     filter_version: u64,
     selected_id: Option<usize>,
     masonry: RefCell<MasonryPlan>,
+    viewport_size: Cell<(f32, f32)>,
+    scroll_y: Cell<f32>,
+    status_cache: RefCell<Option<((LayoutMode, usize, Option<usize>), Rc<str>)>>,
     handle: AppHandle<AppState>,
     probe: ProbeState,
     recorder: Rc<RefCell<ProbeRecorder>>,
@@ -62,11 +66,39 @@ impl AppState {
     ) -> Self {
         let catalog = Catalog::build();
         let visible: Vec<usize> = (0..catalog.items.len()).collect();
-        let masonry = MasonryPlan::build(&catalog, &visible, WINDOW_W - SHELF_PAD * 2.0, 1, 1);
+        let mut masonry = MasonryPlan::empty();
+        if mode == LayoutMode::Masonry {
+            masonry.ensure(&catalog, &visible, WINDOW_W - SHELF_PAD * 2.0, 1);
+        }
+        let initial_tiles = tile_mask_for_band(
+            &catalog,
+            &visible,
+            mode,
+            &masonry,
+            (WINDOW_W, WINDOW_H),
+            0.0,
+            SHELF_OVERSCAN_VP,
+        );
+        catalog.prewarm_tiles(initial_tiles);
         Self {
-            catalog, mode, search: TextEdit::new(""), last_query: String::new(), tag_filter: None,
-            visible, filter_version: 1, selected_id: None, masonry: RefCell::new(masonry),
-            handle, probe: ProbeState::from_kind(probe), recorder, exit_code, boot_instant, boot_age,
+            catalog,
+            mode,
+            search: TextEdit::new(""),
+            last_query: String::new(),
+            tag_filter: None,
+            visible,
+            filter_version: 1,
+            selected_id: None,
+            masonry: RefCell::new(masonry),
+            viewport_size: Cell::new((WINDOW_W, WINDOW_H)),
+            scroll_y: Cell::new(0.0),
+            status_cache: RefCell::new(None),
+            handle,
+            probe: ProbeState::from_kind(probe),
+            recorder,
+            exit_code,
+            boot_instant,
+            boot_age,
         }
     }
 
@@ -79,13 +111,16 @@ impl AppState {
 
     fn rebuild_filter(&mut self) {
         self.last_query.clone_from(&self.search.text);
-        self.visible = self.catalog.filter_indices(&self.last_query, self.tag_filter);
+        self.visible = self
+            .catalog
+            .filter_indices(&self.last_query, self.tag_filter);
         self.filter_version = self.filter_version.wrapping_add(1);
     }
 
     fn set_mode(&mut self, next: LayoutMode, tx: &mut Tx) {
         if self.mode != next {
             self.mode = next;
+            self.scroll_y.set(0.0);
             tx.scroll_to_y(SHELF_SCROLL_KEY, 0.0);
             tx.instant();
         }
@@ -94,6 +129,7 @@ impl AppState {
     fn toggle_tag(&mut self, tag: Option<u8>, tx: &mut Tx) {
         self.tag_filter = if self.tag_filter == tag { None } else { tag };
         self.rebuild_filter();
+        self.scroll_y.set(0.0);
         tx.scroll_to_y(SHELF_SCROLL_KEY, 0.0);
     }
 
@@ -101,14 +137,71 @@ impl AppState {
         self.search = TextEdit::new("");
         self.tag_filter = None;
         self.rebuild_filter();
+        self.scroll_y.set(0.0);
         tx.scroll_to_y(SHELF_SCROLL_KEY, 0.0);
+    }
+
+    /// Keeps `scroll_y` tracked across interactive wheel/scrollbar remounts without attaching a
+    /// scrollport observer that would block `PoseOnly`.
+    fn note_mounted_band(&self, band_y: f32, band_h: f32) {
+        let vp_h = (self.viewport_size.get().1 - HEADER_H - FILTER_BAR_H).max(1.0);
+        let cur = self.scroll_y.get();
+        if band_y > cur + vp_h * 3.0 {
+            self.scroll_y.set((band_y - vp_h * 2.0).max(0.0));
+        } else if band_y + band_h < cur - vp_h * 2.0 {
+            self.scroll_y.set((band_y + vp_h * 1.5).max(0.0));
+        }
+    }
+
+    /// Bitmask of procedural tile indices intersecting the currently visible shelf viewport.
+    fn visible_tile_mask(&self) -> u128 {
+        let plan = self.masonry.borrow();
+        tile_mask_for_band(
+            &self.catalog,
+            &self.visible,
+            self.mode,
+            &plan,
+            self.viewport_size.get(),
+            self.scroll_y.get(),
+            0.0,
+        )
+    }
+
+    fn status_text(&self, cols: usize) -> Rc<str> {
+        let key = (self.mode, cols, self.selected_id);
+        let mut cache = self.status_cache.borrow_mut();
+        if let Some((cached_key, cached_text)) = cache.as_ref()
+            && *cached_key == key
+        {
+            return Rc::clone(cached_text);
+        }
+        let text: Rc<str> = match self.selected_id.and_then(|id| self.catalog.items.get(id)) {
+            Some(item) => format!(
+                "Selected: {} · {} · #{:06x}",
+                item.title_display(),
+                item.tag,
+                item.palette_seed & 0xFF_FFFF,
+            )
+            .into(),
+            None => format!(
+                "Mode: {} · {cols} cols · Click any card to inspect",
+                self.mode.as_str()
+            )
+            .into(),
+        };
+        *cache = Some((key, Rc::clone(&text)));
+        text
     }
 }
 
 fn on_first_pixels_presented(s: &mut AppState, outcome: PresentedOutcome, tx: &mut Tx) {
     tx.live_only();
-    let ProbeState::FirstPixels(phase) = &mut s.probe else { return };
-    let FirstPixelsPhase::Armed { discards } = phase else { return };
+    let ProbeState::FirstPixels(phase) = &mut s.probe else {
+        return;
+    };
+    let FirstPixelsPhase::Armed { discards } = phase else {
+        return;
+    };
     if outcome.is_discarded() {
         *discards += 1;
         if *discards < MAX_DISCARD_RETRIES {
@@ -116,19 +209,29 @@ fn on_first_pixels_presented(s: &mut AppState, outcome: PresentedOutcome, tx: &m
             tx.wake_after(Duration::ZERO);
         } else {
             *phase = FirstPixelsPhase::Done;
-            s.fail_and_quit("--first-pixels aborted after repeated discarded presentations", tx);
+            s.fail_and_quit(
+                "--first-pixels aborted after repeated discarded presentations",
+                tx,
+            );
         }
         return;
     }
     *phase = FirstPixelsPhase::Done;
-    emit_json_line(&first_pixels_json(s.mode, s.boot_age + s.boot_instant.elapsed()));
+    emit_json_line(&first_pixels_json(
+        s.mode,
+        first_pixels_elapsed(s.boot_age, s.boot_instant, outcome),
+    ));
     tx.quit();
 }
 
 fn on_idle_ram_presented(s: &mut AppState, outcome: PresentedOutcome, tx: &mut Tx) {
     tx.live_only();
-    let ProbeState::IdleRam(phase) = &mut s.probe else { return };
-    let IdleRamPhase::Armed { secs, discards } = phase else { return };
+    let ProbeState::IdleRam(phase) = &mut s.probe else {
+        return;
+    };
+    let IdleRamPhase::Armed { secs, discards } = phase else {
+        return;
+    };
     if outcome.is_discarded() {
         *discards += 1;
         if *discards < MAX_DISCARD_RETRIES {
@@ -136,7 +239,10 @@ fn on_idle_ram_presented(s: &mut AppState, outcome: PresentedOutcome, tx: &mut T
             tx.wake_after(Duration::ZERO);
         } else {
             *phase = IdleRamPhase::Done;
-            s.fail_and_quit("--idle-ram aborted after repeated discarded presentations", tx);
+            s.fail_and_quit(
+                "--idle-ram aborted after repeated discarded presentations",
+                tx,
+            );
         }
         return;
     }
@@ -163,7 +269,9 @@ fn on_idle_ram_presented(s: &mut AppState, outcome: PresentedOutcome, tx: &mut T
 fn on_scroll_presented(s: &mut AppState, outcome: PresentedOutcome, tx: &mut Tx) {
     tx.live_only();
     let mode = s.mode;
-    let ProbeState::ScrollBench(machine) = &mut s.probe else { return };
+    let ProbeState::ScrollBench(machine) = &mut s.probe else {
+        return;
+    };
     if outcome.is_discarded() {
         s.recorder.borrow_mut().discard_pending();
         machine.discards += 1;
@@ -171,7 +279,10 @@ fn on_scroll_presented(s: &mut AppState, outcome: PresentedOutcome, tx: &mut Tx)
             tx.after_presented(on_scroll_presented);
             tx.wake_after(Duration::ZERO);
         } else {
-            s.fail_and_quit("--scroll-bench aborted after repeated discarded presentations", tx);
+            s.fail_and_quit(
+                "--scroll-bench aborted after repeated discarded presentations",
+                tx,
+            );
         }
         return;
     }
@@ -179,6 +290,7 @@ fn on_scroll_presented(s: &mut AppState, outcome: PresentedOutcome, tx: &mut Tx)
     s.recorder.borrow_mut().commit_presented();
     match machine.next_step() {
         ScrollStep::MoveTo { y, kind } => {
+            s.scroll_y.set(y);
             s.recorder.borrow_mut().current_kind = kind;
             tx.scroll_to_y(SHELF_SCROLL_KEY, y);
             tx.after_presented(on_scroll_presented);
@@ -193,7 +305,10 @@ fn on_scroll_presented(s: &mut AppState, outcome: PresentedOutcome, tx: &mut Tx)
             s.recorder.borrow_mut().current_kind = FrameKind::Ignore;
             let result = s.recorder.borrow().scroll_json(mode);
             match result {
-                Ok(json) => { emit_json_line(&json); tx.quit(); }
+                Ok(json) => {
+                    emit_json_line(&json);
+                    tx.quit();
+                }
                 Err(msg) => s.fail_and_quit(&msg, tx),
             }
         }
@@ -203,7 +318,9 @@ fn on_scroll_presented(s: &mut AppState, outcome: PresentedOutcome, tx: &mut Tx)
 fn on_static_presented(s: &mut AppState, outcome: PresentedOutcome, tx: &mut Tx) {
     tx.live_only();
     let mode = s.mode;
-    let ProbeState::StaticRepaint(machine) = &mut s.probe else { return };
+    let ProbeState::StaticRepaint(machine) = &mut s.probe else {
+        return;
+    };
     if outcome.is_discarded() {
         s.recorder.borrow_mut().discard_pending();
         machine.discards += 1;
@@ -211,7 +328,10 @@ fn on_static_presented(s: &mut AppState, outcome: PresentedOutcome, tx: &mut Tx)
             tx.after_presented(on_static_presented);
             tx.wake_after(Duration::ZERO);
         } else {
-            s.fail_and_quit("--static-repaint aborted after repeated discarded presentations", tx);
+            s.fail_and_quit(
+                "--static-repaint aborted after repeated discarded presentations",
+                tx,
+            );
         }
         return;
     }
@@ -225,7 +345,10 @@ fn on_static_presented(s: &mut AppState, outcome: PresentedOutcome, tx: &mut Tx)
         s.recorder.borrow_mut().current_kind = FrameKind::Ignore;
         let result = s.recorder.borrow().static_json(mode);
         match result {
-            Ok(json) => { emit_json_line(&json); tx.quit(); }
+            Ok(json) => {
+                emit_json_line(&json);
+                tx.quit();
+            }
             Err(msg) => s.fail_and_quit(&msg, tx),
         }
     }
@@ -235,6 +358,7 @@ fn poll(s: &mut AppState, _clock: f64, tx: &mut Tx) -> bool {
     let mut changed = false;
     if s.search.text != s.last_query {
         s.rebuild_filter();
+        s.scroll_y.set(0.0);
         tx.scroll_to_y(SHELF_SCROLL_KEY, 0.0);
         changed = true;
     }
@@ -255,6 +379,7 @@ fn poll(s: &mut AppState, _clock: f64, tx: &mut Tx) -> bool {
         }
         ProbeState::ScrollBench(machine) => {
             if machine.begin() {
+                s.catalog.warm_all_tiles();
                 s.recorder.borrow_mut().current_kind = FrameKind::Ignore;
                 tx.live_only();
                 tx.after_presented(on_scroll_presented);
@@ -274,6 +399,12 @@ fn poll(s: &mut AppState, _clock: f64, tx: &mut Tx) -> bool {
     changed
 }
 
+fn on_rest(s: &mut AppState, _tx: &mut Tx) -> bool {
+    let visible = s.visible_tile_mask();
+    s.catalog.prune_unshown_tiles(visible);
+    false
+}
+
 fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if tx.text_focused() {
         if ev.key == Key::Escape && !s.search.text.is_empty() {
@@ -283,106 +414,198 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return false;
     }
     match &ev.key {
-        Key::Home => { tx.scroll_to(SHELF_SCROLL_KEY, 0.0, 0.0); true }
-        Key::Escape if s.selected_id.is_some() => { s.selected_id = None; true }
-        Key::Escape if !s.search.text.is_empty() || s.tag_filter.is_some() => { s.clear_filters(tx); true }
-        Key::Text(ch) if ch == "1" => { s.set_mode(LayoutMode::Masonry, tx); true }
-        Key::Text(ch) if ch == "2" => { s.set_mode(LayoutMode::Uniform, tx); true }
+        Key::Home => {
+            s.scroll_y.set(0.0);
+            tx.scroll_to(SHELF_SCROLL_KEY, 0.0, 0.0);
+            true
+        }
+        Key::Escape if s.selected_id.is_some() => {
+            s.selected_id = None;
+            true
+        }
+        Key::Escape if !s.search.text.is_empty() || s.tag_filter.is_some() => {
+            s.clear_filters(tx);
+            true
+        }
+        Key::Text(ch) if ch == "1" => {
+            s.set_mode(LayoutMode::Masonry, tx);
+            true
+        }
+        Key::Text(ch) if ch == "2" => {
+            s.set_mode(LayoutMode::Uniform, tx);
+            true
+        }
         _ => false,
     }
 }
 
-fn mode_pill(label: &'static str, active: bool, target: LayoutMode, p: Palette) -> El {
-    let key = if target == LayoutMode::Masonry { "mode-masonry" } else { "mode-uniform" };
-    row().key(key).h(28.0).px(12.0).center().radius(6.0)
-        .fill(if active { p.pill_active } else { Color::TRANSPARENT })
-        .hover(if active { Color::TRANSPARENT } else { oklcha(1.0, 0.0, 0.0, 0.06) })
-        .cursor(Cursor::Pointer)
-        .on_press(move |s: &mut AppState, tx: &mut Tx| s.set_mode(target, tx))
+fn header_bar(s: &AppState, p: Palette) -> El {
+    let count: Cow<'static, str> = if s.visible.len() == ITEM_COUNT {
+        Cow::Borrowed("7300 items")
+    } else {
+        Cow::Owned(format!("{} / {ITEM_COUNT}", s.visible.len()))
+    };
+    let brand = row()
+        .gap(10.0)
+        .items_center()
+        .child(el().size(10.0, 10.0).radius(5.0).fill(p.accent))
         .child(
-            text(label)
-                .font(TextStyle::new(12.0, if active { 600.0 } else { 500.0 }))
-                .color(if active { oklch(0.99, 0.0, 0.0) } else { p.text_muted }),
+            text("Shelf Bench")
+                .font(TextStyle::new(14.5, 600.0))
+                .color(p.text),
+        )
+        .child(
+            row()
+                .key("count-badge")
+                .h(22.0)
+                .px(8.0)
+                .center()
+                .radius(11.0)
+                .fill(p.pill_bg)
+                .border(1.0, p.card_border)
+                .child(
+                    text(count)
+                        .font(TextStyle::new(11.0, 500.0))
+                        .color(p.text_muted),
+                ),
+        );
+    let search_field = text_input(&s.search, TextStyle::new(12.5, 400.0))
+        .key("search-input")
+        .single_line()
+        .h(32.0)
+        .grow(1.0)
+        .px(10.0)
+        .align_y(Align::Center)
+        .color(p.text)
+        .placeholder("Filter 7,300 cards by title or tag…", p.text_muted)
+        .on_edit(|s: &mut AppState| &mut s.search);
+    let mut search_box = row()
+        .w(320.0)
+        .h(32.0)
+        .radius(8.0)
+        .items_center()
+        .fill(p.bg)
+        .border(1.0, p.card_border)
+        .child(search_field);
+    if !s.search.text.is_empty() {
+        search_box = search_box.child(
+            row()
+                .key("clear-search")
+                .size(26.0, 26.0)
+                .mr(3.0)
+                .center()
+                .radius(6.0)
+                .hover(oklcha(1.0, 0.0, 0.0, 0.08))
+                .cursor(Cursor::Pointer)
+                .on_press(|s: &mut AppState, tx: &mut Tx| s.clear_filters(tx))
+                .child(
+                    text("×")
+                        .font(TextStyle::new(14.0, 500.0))
+                        .color(p.text_muted),
+                ),
+        );
+    }
+    let mode_toggle = row()
+        .key("mode-toggle")
+        .h(34.0)
+        .padding(3.0)
+        .gap(2.0)
+        .items_center()
+        .radius(8.0)
+        .fill(p.pill_bg)
+        .border(1.0, p.card_border)
+        .child(mode_pill(
+            "Masonry",
+            s.mode == LayoutMode::Masonry,
+            LayoutMode::Masonry,
+            p,
+            |s: &mut AppState, tx: &mut Tx| s.set_mode(LayoutMode::Masonry, tx),
+        ))
+        .child(mode_pill(
+            "Uniform",
+            s.mode == LayoutMode::Uniform,
+            LayoutMode::Uniform,
+            p,
+            |s: &mut AppState, tx: &mut Tx| s.set_mode(LayoutMode::Uniform, tx),
+        ));
+    let top_btn = row()
+        .key("jump-top")
+        .h(32.0)
+        .px(12.0)
+        .center()
+        .radius(8.0)
+        .fill(p.pill_bg)
+        .border(1.0, p.card_border)
+        .hover(oklcha(1.0, 0.0, 0.0, 0.06))
+        .cursor(Cursor::Pointer)
+        .on_press(|s: &mut AppState, tx: &mut Tx| {
+            s.scroll_y.set(0.0);
+            tx.scroll_to(SHELF_SCROLL_KEY, 0.0, 0.0);
+        })
+        .child(text("Top").font(TextStyle::new(12.0, 500.0)).color(p.text));
+
+    row()
+        .key("header")
+        .w_full()
+        .h(HEADER_H)
+        .px(SHELF_PAD)
+        .gap(14.0)
+        .items_center()
+        .justify_between()
+        .fill(p.bar)
+        .border(1.0, p.card_border)
+        .child(brand)
+        .child(search_box)
+        .child(
+            row()
+                .gap(10.0)
+                .items_center()
+                .child(mode_toggle)
+                .child(top_btn),
         )
 }
 
-fn header_bar(s: &AppState, p: Palette) -> El {
-    let count = if s.visible.len() == ITEM_COUNT {
-        format!("{ITEM_COUNT} items")
-    } else {
-        format!("{} / {ITEM_COUNT}", s.visible.len())
-    };
-    let brand = row().gap(10.0).items_center()
-        .child(el().size(10.0, 10.0).radius(5.0).fill(p.accent))
-        .child(text("Shelf Bench").font(TextStyle::new(14.5, 600.0)).color(p.text))
-        .child(
-            row().key("count-badge").h(22.0).px(8.0).center().radius(11.0)
-                .fill(p.pill_bg).border(1.0, p.card_border)
-                .child(text(count).font(TextStyle::new(11.0, 500.0)).color(p.text_muted)),
-        );
-    let search_field = text_input(&s.search, TextStyle::new(12.5, 400.0))
-        .key("search-input").single_line().h(32.0).grow(1.0).px(10.0).align_y(Align::Center)
-        .color(p.text).placeholder("Filter 7,300 cards by title or tag…", p.text_muted)
-        .on_edit(|s: &mut AppState| &mut s.search);
-    let mut search_box = row().w(320.0).h(32.0).radius(8.0).items_center()
-        .fill(p.bg).border(1.0, p.card_border).child(search_field);
-    if !s.search.text.is_empty() {
-        search_box = search_box.child(
-            row().key("clear-search").size(26.0, 26.0).mr(3.0).center().radius(6.0)
-                .hover(oklcha(1.0, 0.0, 0.0, 0.08)).cursor(Cursor::Pointer)
-                .on_press(|s: &mut AppState, tx: &mut Tx| s.clear_filters(tx))
-                .child(text("×").font(TextStyle::new(14.0, 500.0)).color(p.text_muted)),
-        );
-    }
-    let mode_toggle = row().key("mode-toggle").h(34.0).padding(3.0).gap(2.0).items_center()
-        .radius(8.0).fill(p.pill_bg).border(1.0, p.card_border)
-        .child(mode_pill("Masonry", s.mode == LayoutMode::Masonry, LayoutMode::Masonry, p))
-        .child(mode_pill("Uniform", s.mode == LayoutMode::Uniform, LayoutMode::Uniform, p));
-    let top_btn = row().key("jump-top").h(32.0).px(12.0).center().radius(8.0)
-        .fill(p.pill_bg).border(1.0, p.card_border).hover(oklcha(1.0, 0.0, 0.0, 0.06))
-        .cursor(Cursor::Pointer)
-        .on_press(|_: &mut AppState, tx: &mut Tx| tx.scroll_to(SHELF_SCROLL_KEY, 0.0, 0.0))
-        .child(text("Top").font(TextStyle::new(12.0, 500.0)).color(p.text));
-
-    row().key("header").w_full().h(HEADER_H).px(SHELF_PAD).gap(14.0).items_center().justify_between()
-        .fill(p.bar).border(1.0, p.card_border)
-        .child(brand).child(search_box)
-        .child(row().gap(10.0).items_center().child(mode_toggle).child(top_btn))
-}
-
 fn filter_bar(s: &AppState, cols: usize, p: Palette) -> El {
-    let mut chips = row().gap(6.0).items_center()
-        .child(tag_chip("All", None, s.tag_filter.is_none(), p));
+    let mut chips = row().gap(6.0).items_center().child(tag_chip(
+        "tag-All",
+        "All",
+        s.tag_filter.is_none(),
+        p,
+        |s: &mut AppState, tx: &mut Tx| s.toggle_tag(None, tx),
+    ));
     for (idx, &label) in TAGS.iter().enumerate() {
         let tag = Some(idx as u8);
-        chips = chips.child(tag_chip(label, tag, s.tag_filter == tag, p));
+        chips = chips.child(tag_chip(
+            TAG_KEYS[idx],
+            label,
+            s.tag_filter == tag,
+            p,
+            move |s: &mut AppState, tx: &mut Tx| s.toggle_tag(tag, tx),
+        ));
     }
-    let status = match s.selected_id.and_then(|id| s.catalog.items.get(id)) {
-        Some(item) => format!("Selected: {} · {} · #{:06x}", item.title, item.tag, item.palette_seed & 0xFF_FFFF),
-        None => format!("Mode: {} · {cols} cols · Click any card to inspect", s.mode.as_str()),
-    };
-    row().key("filter-bar").w_full().h(FILTER_BAR_H).px(SHELF_PAD).gap(12.0)
-        .items_center().justify_between().fill(p.bg)
+    row()
+        .key("filter-bar")
+        .w_full()
+        .h(FILTER_BAR_H)
+        .px(SHELF_PAD)
+        .gap(12.0)
+        .items_center()
+        .justify_between()
+        .fill(p.bg)
         .child(chips)
-        .child(text(status).font(TextStyle::new(11.5, 400.0)).color(p.text_muted).truncate())
-}
-
-fn tag_chip(label: &'static str, tag: Option<u8>, active: bool, p: Palette) -> El {
-    row().key(format!("tag-{label}")).h(24.0).px(10.0).center().radius(12.0)
-        .fill(if active { p.accent.alpha(0.22) } else { p.pill_bg })
-        .border(1.0, if active { p.accent } else { p.card_border })
-        .hover(oklcha(1.0, 0.0, 0.0, 0.05)).cursor(Cursor::Pointer)
-        .on_press(move |s: &mut AppState, tx: &mut Tx| s.toggle_tag(tag, tx))
         .child(
-            text(label)
-                .font(TextStyle::new(11.0, if active { 600.0 } else { 500.0 }))
-                .color(if active { p.text } else { p.text_muted }),
+            text(s.status_text(cols))
+                .font(TextStyle::new(11.5, 400.0))
+                .color(p.text_muted)
+                .truncate(),
         )
 }
 
 fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     let p = Palette::dark();
-    let avail_w = (cx.window_size().0 - SHELF_PAD * 2.0).max(320.0);
+    let win = cx.window_size();
+    s.viewport_size.set(win);
+    let avail_w = (win.0 - SHELF_PAD * 2.0).max(320.0);
     let (uniform_cols, uniform_col_w) = shelf_columns(avail_w);
     let active_cols = match s.mode {
         LayoutMode::Masonry => {
@@ -394,57 +617,91 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     };
 
     let shelf_body = if s.visible.is_empty() {
-        col().key("empty-state").w_full().h(360.0).center().gap(12.0)
-            .child(text("No matching cards").font(TextStyle::new(15.0, 600.0)).color(p.text))
-            .child(
-                row().key("reset-filters").h(32.0).px(14.0).center().radius(8.0)
-                    .fill(p.accent).cursor(Cursor::Pointer)
-                    .on_press(|s: &mut AppState, tx: &mut Tx| s.clear_filters(tx))
-                    .child(text("Reset filters").font(TextStyle::new(12.0, 600.0)).color(oklch(0.99, 0.0, 0.0))),
-            )
+        empty_shelf_state(p, |s: &mut AppState, tx: &mut Tx| s.clear_filters(tx))
     } else if s.mode == LayoutMode::Masonry {
         let (strip_count, plan_version) = {
             let plan = s.masonry.borrow();
             (plan.strips.len(), plan.version)
         };
-        col().key("masonry-shelf").w_full().px(SHELF_PAD).py(SHELF_PAD).growth(GrowthSpec::default())
-            .virtual_rows(
+        col()
+            .key("masonry-shelf")
+            .w_full()
+            .px(SHELF_PAD)
+            .py(SHELF_PAD)
+            .growth(GrowthSpec::default())
+            .virtual_rows_key_with(
                 strip_count,
                 STRIP_H,
-                |_: &AppState, i| Cow::Owned(format!("ms-{i}")),
+                |_: &AppState, i, emit| {
+                    let mut buf = [0u8; 24];
+                    emit(format_prefixed_usize(b"ms-", i, &mut buf));
+                },
                 move |s: &AppState, i| build_masonry_strip(s, i, p),
             )
-            .virtual_row_heights(|s: &AppState, i| s.masonry.borrow().strips.get(i).map_or(STRIP_H, |st| st.h))
+            .virtual_row_heights(|s: &AppState, i| {
+                s.masonry.borrow().strips.get(i).map_or(STRIP_H, |st| st.h)
+            })
             .virtual_row_heights_version(plan_version)
             .virtual_rows_version(plan_version)
-            .virtual_overscan(1.0, 0.5)
+            .virtual_overscan(SHELF_OVERSCAN_VP, SHELF_OVERSCAN_EDGE)
     } else {
         let version = (s.filter_version, uniform_cols, uniform_col_w.round() as u32);
-        col().key("uniform-shelf").w_full().px(SHELF_PAD).py(SHELF_PAD).gap(CARD_GAP)
+        col()
+            .key("uniform-shelf")
+            .w_full()
+            .px(SHELF_PAD)
+            .py(SHELF_PAD)
+            .gap(CARD_GAP)
             .virtual_grid(
                 s.visible.len(),
                 (uniform_col_w, UNIFORM_CARD_H),
-                |s: &AppState, i| Cow::Owned(format!("u-{}", s.visible[i])),
+                |s: &AppState, i| Cow::Borrowed(s.catalog.uniform_key(s.visible[i])),
                 move |s: &AppState, i| {
+                    if i % uniform_cols == 0 {
+                        let row_y =
+                            SHELF_PAD + (i / uniform_cols) as f32 * (UNIFORM_CARD_H + CARD_GAP);
+                        s.note_mounted_band(row_y, UNIFORM_CARD_H);
+                    }
                     let item = &s.catalog.items[s.visible[i]];
                     let id = item.id;
-                    let pixels = &s.catalog.tiles[item.tile_index];
-                    build_card(item, pixels, uniform_col_w, UNIFORM_MEDIA_H, s.selected_id == Some(id), p, move |st: &mut AppState| {
-                        st.selected_id = if st.selected_id == Some(id) { None } else { Some(id) };
-                    })
+                    let pixels = s.catalog.tile(item.tile_index);
+                    build_card(
+                        item,
+                        pixels,
+                        uniform_col_w,
+                        UNIFORM_MEDIA_H,
+                        s.selected_id == Some(id),
+                        p,
+                        move |st: &mut AppState| {
+                            st.selected_id = if st.selected_id == Some(id) {
+                                None
+                            } else {
+                                Some(id)
+                            };
+                        },
+                    )
                 },
             )
             .virtual_grid_cols(uniform_cols)
             .virtual_rows_version(version)
-            .virtual_overscan(1.0, 0.5)
+            .virtual_overscan(SHELF_OVERSCAN_VP, SHELF_OVERSCAN_EDGE)
     };
 
-    col().w_full().h_full().fill(p.bg)
+    col()
+        .w_full()
+        .h_full()
+        .fill(p.bg)
         .child(header_bar(s, p))
         .child(filter_bar(s, active_cols, p))
         .child(
-            col().key(SHELF_SCROLL_KEY).w_full().grow(1.0).min_h(0.0)
-                .scroll(ScrollSpec { stick_bottom: false })
+            col()
+                .key(SHELF_SCROLL_KEY)
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
                 .child(shelf_body),
         )
 }
@@ -454,16 +711,29 @@ fn build_masonry_strip(s: &AppState, strip_idx: usize, p: Palette) -> El {
     let Some(strip) = plan.strips.get(strip_idx).copied() else {
         return el().w_full().h(STRIP_H);
     };
+    s.note_mounted_band(SHELF_PAD + strip.y, strip.h);
     let cards: Vec<El> = plan.cards[strip.start..strip.end]
         .iter()
         .map(|placed| {
             let item = &s.catalog.items[placed.catalog_idx];
             let id = item.id;
-            let pixels = &s.catalog.tiles[item.tile_index];
-            build_card(item, pixels, placed.w, placed.media_h, s.selected_id == Some(id), p, move |st: &mut AppState| {
-                st.selected_id = if st.selected_id == Some(id) { None } else { Some(id) };
-            })
-            .key(format!("m-{id}"))
+            let pixels = s.catalog.tile(item.tile_index);
+            build_card(
+                item,
+                pixels,
+                placed.w,
+                placed.media_h,
+                s.selected_id == Some(id),
+                p,
+                move |st: &mut AppState| {
+                    st.selected_id = if st.selected_id == Some(id) {
+                        None
+                    } else {
+                        Some(id)
+                    };
+                },
+            )
+            .key(s.catalog.masonry_key(id))
             .absolute(placed.x, placed.y - strip.y)
         })
         .collect();
@@ -489,7 +759,9 @@ fn main() {
         ],
         ..AppSpec::without_init("Shelf Bench", (WINDOW_W, WINDOW_H), view)
     };
-    let mut app = App::new(spec).color_scheme(ColorScheme::Dark);
+    let mut app = App::new(spec)
+        .color_scheme(ColorScheme::Dark)
+        .on_rest(on_rest);
     app = if cfg.probe.is_benchmark() {
         app.cpu_first(CpuFirst::Off).args(Vec::new())
     } else {
@@ -504,8 +776,18 @@ fn main() {
     let handle = app.handle();
     let (mode, probe) = (cfg.mode, cfg.probe);
     let state_exit = Rc::clone(&exit_code);
-    app.init(move || AppState::new(mode, probe, handle, recorder, state_exit, boot_instant, boot_age))
-        .run();
+    app.init(move || {
+        AppState::new(
+            mode,
+            probe,
+            handle,
+            recorder,
+            state_exit,
+            boot_instant,
+            boot_age,
+        )
+    })
+    .run();
     if exit_code.get() != 0 {
         std::process::exit(exit_code.get());
     }

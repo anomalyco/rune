@@ -98,12 +98,16 @@ impl RuntimeCore {
                     aim_offset,
                     &bridge.contents[0],
                 ));
+            let sub = self.classify_unarmed_pose_subreason(viewport_id, can_lazy_arm);
+            if can_lazy_arm {
+                self.note_lazy_pose_arm_viewport(Some(viewport_id));
+            }
             if let Some(bridge) = self.paint.present.as_deref_mut() {
                 bridge.record_pose_wheel_frame();
                 if can_lazy_arm {
                     bridge.request_lazy_pose_arm();
                 }
-                bridge.record_pose_rejection(PoseRejectReason::NoArmedLayer);
+                bridge.record_pose_no_armed_rejection(sub);
             }
             return false;
         };
@@ -185,15 +189,16 @@ impl RuntimeCore {
         {
             return;
         }
-        let Some(bridge) = self.paint.present.as_deref_mut() else {
-            return;
-        };
-        if bridge.armed_pose_layer().is_some() || !bridge.contents.is_empty() {
+        let sub = self.classify_unarmed_pose_subreason(viewport_id, false);
+        if self.paint.present.as_deref().is_none_or(|b| b.armed_pose_layer().is_some() || !b.contents.is_empty()) {
             return;
         }
-        bridge.record_pose_wheel_frame();
-        bridge.request_lazy_pose_arm();
-        bridge.record_pose_rejection(PoseRejectReason::NoArmedLayer);
+        self.note_lazy_pose_arm_viewport(Some(viewport_id));
+        if let Some(bridge) = self.paint.present.as_deref_mut() {
+            bridge.record_pose_wheel_frame();
+            bridge.request_lazy_pose_arm();
+            bridge.record_pose_no_armed_rejection(sub);
+        }
     }
 
     fn viewport_allows_passthrough_pose_prearm(
@@ -330,7 +335,9 @@ impl RuntimeCore {
             return Err(PoseRejectReason::UnrelatedDirtyOrCommit);
         }
         let now_clock = self.now_clock();
-        if (self.motion.anim_sources() & !self.pose_frame_allowed_anim_sources(now_clock)) != 0 {
+        let allowed = self.pose_frame_allowed_anim_sources(now_clock)
+            | if self.only_armed_chrome_opacity_tracks_active() { AnimSource::TRACKS } else { 0 };
+        if (self.motion.anim_sources() & !allowed) != 0 {
             return Err(PoseRejectReason::UnrelatedDirtyOrCommit);
         }
         if !self.scroll.requests.is_empty()
@@ -647,7 +654,7 @@ impl RuntimeCore {
     /// one trailing non-`view()` `build()` pass.
     #[inline]
     pub(super) fn schedule_rewind_resync_at(&mut self, due: f64) {
-        if self.motion.rewind().is_some_and(|r| !r.is_paused()) && !self.needs_commit() {
+        if self.motion.rewind_recording() && !self.needs_commit() {
             let now = self.now_clock();
             let target = self
                 .earliest_retained_scroll_hold_due(now)
@@ -721,10 +728,17 @@ impl RuntimeCore {
                 let _ = bridge.invalidate_pose(reason, None, Vec2::ZERO);
             }
             PoseGateRejectAction::RecordOnly { rearm } => {
-                if rearm {
-                    bridge.request_same_gesture_rearm();
+                if rearm { bridge.request_same_gesture_rearm(); }
+                if reason == PoseRejectReason::NoArmedLayer {
+                    let sub = match bridge.pose_state() {
+                        crate::present::PoseFastPathState::Reconcile { .. } => rune_present::PoseNoArmedReason::Reconciling,
+                        _ if bridge.contents.is_empty() => rune_present::PoseNoArmedReason::NotCaptured,
+                        _ => rune_present::PoseNoArmedReason::NotYetCommitted,
+                    };
+                    bridge.record_pose_no_armed_rejection(sub);
+                } else {
+                    bridge.record_pose_rejection(reason);
                 }
-                bridge.record_pose_rejection(reason);
             }
         }
     }

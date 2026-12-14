@@ -107,8 +107,8 @@ impl state::PaintState {
         let glyphs = *glyph_count - glyph_start;
         let is_tiled = fits_tiled || text.atlas.resident_cache_tiles.contains_key(&ac.node_id.0);
         let is_resident = text.atlas.resident_caches.get(&ac.node_id.0) == Some(&sig)
-            && (!is_tiled || crate::render::tiled_cache_resident(
-                &text.atlas.resident_cache_tiles, ac.node_id.0, sig, [b0, b1, b2, b3], ac.outer_vis));
+            && (!is_tiled || (ac.allow_tiled && crate::render::tiled_cache_resident(
+                &text.atlas.resident_cache_tiles, ac.node_id.0, sig, [b0, b1, b2, b3], ac.outer_vis)));
         if cached_materials.is_empty() && let Some(prev) = self.node_caches.get_mut(&ac.node_id) {
             cached_materials = std::mem::take(&mut prev.materials);
             cached_materials.clear();

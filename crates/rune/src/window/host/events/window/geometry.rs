@@ -462,7 +462,6 @@ impl Host {
         let gpu = self.gpu.as_ref().map(|(gpu, _)| &**gpu);
         let app = &mut *self.app;
         let (chrome, titlebar) = (self.chrome, self.titlebar);
-        l.damage.reset();
         #[cfg(target_os = "macos")]
         if let Some(shadow) = &l.native.shadow { shadow.redraw(); }
         let scale = scale_factor as f32;
@@ -493,7 +492,14 @@ impl Host {
             }
             let viewport = (target_w as f32 / scale, target_h as f32 / scale);
             let rt = app.rt_mut();
-            if resized || viewport != rt.window_viewport() || scale != rt.window_scale() {
+            if reset_damage_if_scale_changed(
+                &mut l.damage,
+                resized,
+                viewport,
+                rt.window_viewport(),
+                scale,
+                rt.window_scale(),
+            ) {
                 rt.set_viewport(viewport, scale);
                 sync_chrome_core(rt, l, chrome, titlebar);
                 #[cfg(target_os = "macos")]
@@ -543,5 +549,25 @@ impl Host {
             l.request_redraw();
         }
         self.note_edr_screen_change();
+    }
+}
+
+/// Resets `damage` and returns `true` only when `ScaleFactorChanged` actually changed the
+/// surface size, logical viewport, or scale factor. Winit's initial macOS launch callback
+/// (`scale_factor != 1.0`) when Frame 1 already rendered at that scale is an O(1) no-op.
+#[inline]
+pub(super) fn reset_damage_if_scale_changed(
+    damage: &mut crate::window::surface::damage::Damage,
+    resized: bool,
+    viewport: (f32, f32),
+    current_viewport: (f32, f32),
+    scale: f32,
+    current_scale: f32,
+) -> bool {
+    if resized || viewport != current_viewport || scale != current_scale {
+        damage.reset();
+        true
+    } else {
+        false
     }
 }

@@ -35,6 +35,33 @@ pub(super) fn definite_equal_track_size(track: &FastTrack, parent_size: Option<f
     (min_sz == max_sz).then_some(track.base_size)
 }
 
+/// Whether a placed fast-path grid item's inline `min-content` contribution could change once its
+/// row track `base_size` is resolved. Skips re-probing only when the row track height did not
+/// change from Pass 1 or the item has a definite inline size without `aspect_ratio` (never
+/// assuming leaves ignore `known_dimensions.height` or `available_space.height`).
+#[inline]
+pub(super) fn inline_min_may_depend_on_row_size<F>(
+    view: &LayoutStoreView<'_, F>,
+    item: &FastGridItem,
+    row_track: &FastTrack,
+    inner_height: Option<f32>,
+    col_est: Option<f32>,
+) -> bool
+where
+    F: FnMut(LayoutInput, Option<usize>, &CompactStyle) -> LayoutOutput,
+{
+    if definite_track_value(row_track.max.into_raw(), inner_height) == Some(row_track.base_size) {
+        return false;
+    }
+    let slot = &view.store.slots[u64::from(item.node) as usize];
+    if slot.style.aspect_ratio().is_some() {
+        return true;
+    }
+    let w_raw = item.size.width.into_raw();
+    !(w_raw.tag() == CompactLength::LENGTH_TAG
+        || (w_raw.tag() == CompactLength::PERCENT_TAG && col_est.is_some()))
+}
+
 #[inline(always)]
 fn track_limit_for_axis(track: &FastTrack, parent_size: Option<f32>, use_base: bool) -> Option<f32> {
     if use_base {

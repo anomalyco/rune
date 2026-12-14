@@ -3,7 +3,8 @@
 //! delta seeding when `st.scrolling()` transiently clears mid-glide.
 
 use super::super::{
-    DirtyAtlasRect, InlineArea, Instance, area_u64, images, occlude, scroll, trim,
+    Damage, DirtyAtlasRect, GlyphAtlas, InlineArea, InlineImagePlan, InlinePlan, Instance, Shape,
+    area_u64, images, occlude, scroll, trim,
 };
 
 /// Consecutive localized non-scroll partial frames before scroll-hint continuity expires.
@@ -95,7 +96,7 @@ impl ScrollContinuity {
 /// Rejects a `ScrollBlit` whose redraw strip area is not strictly smaller than `InlineArea::Rects`
 /// (e.g., when a static opaque overlay already narrows partial damage more tightly than scrolling).
 #[inline]
-pub(super) fn scroll_beats_area(
+fn scroll_beats_area(
     now: &InlineArea,
     sp: &scroll::ScrollPlan,
     size: (u32, u32),
@@ -117,9 +118,18 @@ pub(super) fn scroll_beats_area(
     }
 }
 
+/// Pre-diff scroll state carried from [`preplan_scroll_for_frame`] into [`postplan_scroll_for_frame`]
+/// so post-diff planning can reuse a deferred plan and skip re-running `plan_scroll_for_delta` on
+/// any `(dx, dy)` already evaluated and rejected in pre-diff planning.
+pub(super) struct PreplanState {
+    prev_delta: Option<(i32, i32)>,
+    deferred: Option<(scroll::ScrollPlan, Option<usize>)>,
+    ctx: scroll::ScrollPlanContext,
+}
+
 /// Outcome of the pre-diff hinted scroll probe.
-pub(super) enum PreplanScroll {
-    None,
+enum PreplanScroll {
+    None(scroll::ScrollPlanContext),
     /// Provably cheaper than partial damage with zero suffix occluders: return immediately.
     FastAccept(scroll::ScrollPlan, Option<usize>),
     /// Valid scroll plan saved to compare against `classify_changed_from_inline` if needed.
@@ -127,7 +137,7 @@ pub(super) enum PreplanScroll {
 }
 
 #[inline]
-pub(super) fn scroll_image_damage_slice(
+fn scroll_image_damage_slice(
     dmg: &images::ImageDamage,
 ) -> Option<(&[[u32; 4]], Option<usize>)> {
     match dmg {
@@ -138,9 +148,11 @@ pub(super) fn scroll_image_damage_slice(
 }
 
 /// Attempts the pre-diff hinted `ScrollBlit` probe using fast delta detection or previous-frame
-/// scroll continuity (`prev_delta`), caching `ImageDamage` across subsequent damage stages.
+/// scroll continuity (`prev_delta`), caching `ImageDamage` across subsequent damage stages and
+/// recording `(hdx, hdy)` in `ScrollPlanContext` only when `plan_scroll_for_delta` actually ran
+/// and rejected it.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn try_preplan_scroll(
+fn try_preplan_scroll(
     last: &[Instance],
     instances: &[Instance],
     dirty_images: &[DirtyAtlasRect],
@@ -153,14 +165,15 @@ pub(super) fn try_preplan_scroll(
     suffix_occluders: &mut Vec<[u32; 4]>,
     scroll_scratch: &mut scroll::ScrollScratch,
 ) -> PreplanScroll {
+    let mut ctx = scroll::ScrollPlanContext::default();
     let (start, end) = trim::trim_common_edges(last, instances, skip_prefix);
     if last.len() - start - end < 64 || instances.len() - start - end < 64 {
-        return PreplanScroll::None;
+        return PreplanScroll::None(ctx);
     }
     let Some((hdx, hdy)) =
         scroll::detect_fast_scroll_delta(last, instances, start, end, size).or(prev_delta)
     else {
-        return PreplanScroll::None;
+        return PreplanScroll::None(ctx);
     };
     let dmg = super::cached_image_damage(
         image_damage_cache,
@@ -170,9 +183,9 @@ pub(super) fn try_preplan_scroll(
         clip_stack,
     );
     let Some((extra_dirty, img_first_idx)) = scroll_image_damage_slice(dmg) else {
-        return PreplanScroll::None;
+        return PreplanScroll::None(ctx);
     };
-    let Some(sp) = scroll::plan_scroll_hinted(
+    let sp = match scroll::plan_scroll_hinted(
         last,
         instances,
         start,
@@ -182,8 +195,15 @@ pub(super) fn try_preplan_scroll(
         size,
         extra_dirty,
         scroll_scratch,
-    ) else {
-        return PreplanScroll::None;
+    ) {
+        scroll::HintedScrollOutcome::Planned(sp) => sp,
+        scroll::HintedScrollOutcome::RejectedAfterDelta(vote_rect) => {
+            ctx.record_tested((hdx, hdy), vote_rect);
+            return PreplanScroll::None(ctx);
+        }
+        scroll::HintedScrollOutcome::NoCandidate => {
+            return PreplanScroll::None(ctx);
+        }
     };
     let suffix_occluded = if end > 0 {
         occlude::collect_suffix_occluders(last, instances, start, end, size, suffix_occluders);
@@ -207,11 +227,12 @@ pub(super) fn try_preplan_scroll(
     }
 }
 
-/// Evaluates post-diff scroll planning (reusing `preplanned_scroll` or seeding `scroll::plan_scroll`
-/// with `prev_delta` before falling back to `vote_axis`).
+/// Evaluates post-diff scroll planning (reusing `preplanned` or forwarding `ctx` into
+/// `scroll::plan_scroll_with_context` so already-rejected deltas never re-run `plan_scroll_for_delta`).
 #[allow(clippy::too_many_arguments)]
-pub(super) fn try_postplan_scroll(
+fn try_postplan_scroll(
     preplanned: Option<(scroll::ScrollPlan, Option<usize>)>,
+    ctx: scroll::ScrollPlanContext,
     now: &InlineArea,
     last: &[Instance],
     instances: &[Instance],
@@ -234,14 +255,148 @@ pub(super) fn try_postplan_scroll(
         clip_stack,
     );
     let (extra_dirty, img_first_idx) = scroll_image_damage_slice(dmg)?;
-    let sp = scroll::plan_scroll(
+    let sp = scroll::plan_scroll_with_context(
         last,
         instances,
         size,
         extra_dirty,
         skip_prefix,
         prev_delta,
+        ctx,
         scroll_scratch,
     )?;
     scroll_beats_area(now, &sp, size).then_some((sp, img_first_idx))
+}
+
+/// Runs pre-diff hinted scroll coordination for `Damage::plan_inline_inner`, returning either an
+/// immediate `Ok(InlineImagePlan)` on fast-accepted `ScrollBlit` or `Err(PreplanState)` to feed
+/// into [`postplan_scroll_for_frame`] after `classify_changed_from_inline`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn preplan_scroll_for_frame(
+    dmg: &mut Damage,
+    last: &[Instance],
+    instances: &[Instance],
+    dirty_images: &[DirtyAtlasRect],
+    surface_rects: &[[u32; 4]],
+    size: (u32, u32),
+    swap: u64,
+    shape: Shape,
+    atlas: GlyphAtlas,
+    prev_rasterized: u64,
+    skip_prefix: usize,
+    allow_scroll: bool,
+    scrolling_hint: bool,
+    image_damage_cache: &mut Option<images::ImageDamage>,
+) -> Result<InlineImagePlan, PreplanState> {
+    let active_scroll = dmg.scroll_continuity.peek(swap, size);
+    let effective_scrolling_hint = scrolling_hint || active_scroll.is_some();
+    let prev_delta = active_scroll.and_then(|h| h.last_delta);
+    let mut state = PreplanState {
+        prev_delta,
+        deferred: None,
+        ctx: scroll::ScrollPlanContext::default(),
+    };
+    if !allow_scroll
+        || !surface_rects.is_empty()
+        || (atlas.dirty_rows && atlas.rasterized == prev_rasterized)
+    {
+        return Err(state);
+    }
+    match try_preplan_scroll(
+        last,
+        instances,
+        dirty_images,
+        size,
+        skip_prefix,
+        prev_delta,
+        effective_scrolling_hint,
+        image_damage_cache,
+        &mut dmg.scratch.clip_stack,
+        &mut dmg.scratch.suffix_occluders,
+        &mut dmg.scroll,
+    ) {
+        PreplanScroll::FastAccept(sp, img_first_idx) => {
+            dmg.scroll_continuity.note_scroll(swap, size, sp.blit.delta());
+            dmg.seen = Some([
+                sp.blit.dst_x,
+                sp.blit.dst_y,
+                sp.blit.dst_x + sp.blit.width,
+                sp.blit.dst_y + sp.blit.height,
+            ]);
+            dmg.shape = Some(shape);
+            dmg.atlas_rasterized = atlas.rasterized;
+            Ok(InlineImagePlan {
+                plan: InlinePlan::ScrollBlit {
+                    blit: sp.blit,
+                    draw: sp.draw,
+                    present: sp.present,
+                },
+                first_dirty_image: img_first_idx,
+            })
+        }
+        PreplanScroll::Deferred(sp, img_first_idx) => {
+            state.deferred = Some((sp, img_first_idx));
+            Err(state)
+        }
+        PreplanScroll::None(ctx) => {
+            state.ctx = ctx;
+            Err(state)
+        }
+    }
+}
+
+/// Runs post-diff scroll coordination for `Damage::plan_inline_inner`, updating `first_dirty_image`,
+/// `seen`, and `scroll_plan` when a validated `ScrollBlit` beats `now`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn postplan_scroll_for_frame(
+    dmg: &mut Damage,
+    mut state: PreplanState,
+    now: &InlineArea,
+    why: &'static str,
+    last: &[Instance],
+    instances: &[Instance],
+    dirty_images: &[DirtyAtlasRect],
+    surface_rects: &[[u32; 4]],
+    size: (u32, u32),
+    atlas: GlyphAtlas,
+    prev_rasterized: u64,
+    skip_prefix: usize,
+    allow_scroll: bool,
+    image_damage_cache: &mut Option<images::ImageDamage>,
+    first_dirty_image: &mut Option<usize>,
+    seen: &mut Option<[u32; 4]>,
+    scroll_plan: &mut Option<scroll::ScrollPlan>,
+) {
+    if allow_scroll
+        && scroll::worth_trying_scroll(now, size)
+        && surface_rects.is_empty()
+        && !(atlas.dirty_rows && atlas.rasterized == prev_rasterized)
+        && why != "glyph atlas"
+        && why != "image"
+        && let Some((sp, img_first_idx)) = try_postplan_scroll(
+            state.deferred.take(),
+            state.ctx,
+            now,
+            last,
+            instances,
+            dirty_images,
+            size,
+            skip_prefix,
+            state.prev_delta,
+            image_damage_cache,
+            &mut dmg.scratch.clip_stack,
+            &mut dmg.scroll,
+        )
+    {
+        if img_first_idx.is_some() {
+            *first_dirty_image = img_first_idx;
+        }
+        *seen = Some([
+            sp.blit.dst_x,
+            sp.blit.dst_y,
+            sp.blit.dst_x + sp.blit.width,
+            sp.blit.dst_y + sp.blit.height,
+        ]);
+        *scroll_plan = Some(sp);
+    }
 }

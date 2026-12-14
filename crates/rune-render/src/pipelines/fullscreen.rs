@@ -155,6 +155,8 @@ pub fn fullscreen_pipeline(device: &wgpu::Device, pass: FullscreenPipeline<'_>) 
             },
         ),
     };
-    super::cache::note_pipeline_compiled(device);
+    if pipeline_cache.is_some() {
+        super::cache::note_pipeline_compiled(device);
+    }
     pipeline
 }

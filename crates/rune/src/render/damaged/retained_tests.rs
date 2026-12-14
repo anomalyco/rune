@@ -12,11 +12,11 @@ fn spec(size: (u32, u32), format: wgpu::TextureFormat, needs_blit: bool) -> Reta
 }
 
 fn arm(spec: RetainedSpec) -> RetainedEvent {
-    RetainedEvent::Arm { spec, armed_pixels: 128 }
+    RetainedEvent::Arm { spec, armed_pixels: 128, synthetic_present: false }
 }
 
 fn arm_px(spec: RetainedSpec, armed_pixels: u64) -> RetainedEvent {
-    RetainedEvent::Arm { spec, armed_pixels }
+    RetainedEvent::Arm { spec, armed_pixels, synthetic_present: false }
 }
 
 #[test]
@@ -63,15 +63,14 @@ fn retained_state_machine_requires_two_consecutive_matching_frames_before_alloca
 }
 
 #[test]
-fn apple_tbdr_bypasses_retained_damage_above_32_mib_and_keeps_small_overlays_fast() {
-    assert_eq!(APPLE_TBDR_RETAINED_MAX_BYTES, 32 << 20);
+fn apple_tbdr_bypasses_retained_damage_above_8_mib_and_keeps_small_overlays_fast() {
+    assert_eq!(APPLE_TBDR_RETAINED_MAX_BYTES, 8 << 20);
     assert_eq!(APPLE_TBDR_GATE_MIN_BYTES, 8 << 20);
     assert_eq!(APPLE_TBDR_SMALL_AREA_FRAMES, 8);
     assert_eq!(APPLE_TBDR_BEHIND_RELEASE_FRAMES, 16);
     assert_eq!(IS_APPLE_SILICON_TBDR, cfg!(all(target_vendor = "apple", target_arch = "aarch64")));
     let small_popup = spec((1280, 720), wgpu::TextureFormat::Bgra8Unorm, true);
     let exact_gate = spec((2048, 1024), wgpu::TextureFormat::Bgra8Unorm, true);
-    let exact_cap = spec((4096, 2048), wgpu::TextureFormat::Bgra8Unorm, true);
     let macbook_air = spec((2940, 1847), wgpu::TextureFormat::Bgra8Unorm, true);
     let macbook_pro_14 = spec((3024, 1964), wgpu::TextureFormat::Bgra8Unorm, true);
     let uhd_4k_sdr = spec((3840, 2160), wgpu::TextureFormat::Bgra8Unorm, true);
@@ -81,18 +80,17 @@ fn apple_tbdr_bypasses_retained_damage_above_32_mib_and_keeps_small_overlays_fas
     assert_eq!(exact_gate.logical_bytes(), APPLE_TBDR_GATE_MIN_BYTES);
     assert!(!small_popup.exceeds_apple_tbdr_gate());
     assert!(!exact_gate.exceeds_apple_tbdr_gate());
+    assert!(!exact_gate.exceeds_apple_tbdr_cap());
     assert!(macbook_air.exceeds_apple_tbdr_gate());
-    assert_eq!(exact_cap.logical_bytes(), APPLE_TBDR_RETAINED_MAX_BYTES);
-    assert!(!exact_cap.exceeds_apple_tbdr_cap());
-    assert!(!macbook_air.exceeds_apple_tbdr_cap());
-    assert!(!macbook_pro_14.exceeds_apple_tbdr_cap());
-    assert!(!uhd_4k_sdr.exceeds_apple_tbdr_cap());
+    assert!(macbook_air.exceeds_apple_tbdr_cap());
+    assert!(macbook_pro_14.exceeds_apple_tbdr_cap());
+    assert!(uhd_4k_sdr.exceeds_apple_tbdr_cap());
     assert!(retina_5k.exceeds_apple_tbdr_cap());
     assert!(uhd_4k_hdr.exceeds_apple_tbdr_cap());
 
-    // Apple Silicon TBDR bypasses retained allocation on > 32 MiB targets across consecutive arms.
+    // Apple Silicon TBDR bypasses retained allocation on > 8 MiB Retina/4K/5K/HDR targets.
     let mut st = RetainedState::Cold;
-    for target in [retina_5k, uhd_4k_hdr] {
+    for target in [macbook_air, macbook_pro_14, uhd_4k_sdr, retina_5k, uhd_4k_hdr] {
         for _ in 0..3 {
             let (effect, retired) = st.step_with_apple_tbdr(arm(target), true);
             assert_eq!(effect, RetainedEffect::None);
@@ -855,40 +853,51 @@ fn apple_tbdr_large_viewport_gates_on_8_small_area_frames_and_resets_on_large_or
     assert!(!air.is_small_area(over_20_pct));
     assert!(!air.is_small_area(0));
 
-    // > 20% dirty / scroll frames stay Cold with zero allocation.
+    // AppleTbdr skips > 24 MiB 4K targets immediately even on tiny areas, while 2940×1847
+    // (20.70 MiB <= 24 MiB) gates > 1 px small areas via `TbdrDamageGate`.
+    let uhd_4k = spec((3840, 2160), wgpu::TextureFormat::Bgra8Unorm, true);
+    let mut apple_st = RetainedState::Cold;
+    for _ in 0..=APPLE_TBDR_SMALL_AREA_FRAMES {
+        assert_eq!(apple_st.step_with_apple_tbdr(arm_px(uhd_4k, 128), true).0, RetainedEffect::None);
+        assert!(matches!(apple_st, RetainedState::Cold));
+    }
+    assert_eq!(apple_st.step_with_apple_tbdr(arm_px(air, 128), true).0, RetainedEffect::PrimeDirect);
+
+    // MobileTbdr (> 8 MiB, <= 32 MiB): > 20% dirty / scroll frames stay Cold with zero allocation.
+    let mobile = RetainedDamagePolicy::MobileTbdr;
     let mut st = RetainedState::Cold;
     for px in [over_20_pct, viewport_px, 0] {
-        assert_eq!(st.step_with_apple_tbdr(arm_px(air, px), true).0, RetainedEffect::None);
+        assert_eq!(st.step_with_policy(arm_px(air, px), mobile).0, RetainedEffect::None);
         assert!(matches!(st, RetainedState::Cold));
     }
 
     // 7 consecutive small-area frames stay in TbdrGate; a > 20% frame resets to Cold.
     for expected in 1..APPLE_TBDR_SMALL_AREA_FRAMES {
-        assert_eq!(st.step_with_apple_tbdr(arm_px(air, exact_20_pct), true).0, RetainedEffect::PrimeDirect);
+        assert_eq!(st.step_with_policy(arm_px(air, exact_20_pct), mobile).0, RetainedEffect::PrimeDirect);
         assert_eq!(st.priming_spec(), Some(air));
-        assert_eq!(st.step_with_apple_tbdr(RetainedEvent::FinishDraw { partial: false }, true).0, RetainedEffect::None);
+        assert_eq!(st.step_with_policy(RetainedEvent::FinishDraw { partial: false }, mobile).0, RetainedEffect::None);
         assert!(
             matches!(st, RetainedState::TbdrGate(TbdrDamageGate::Settled { spec: s, streak }) if s == air && streak == expected)
         );
     }
-    assert_eq!(st.step_with_apple_tbdr(arm_px(air, over_20_pct), true).0, RetainedEffect::None);
+    assert_eq!(st.step_with_policy(arm_px(air, over_20_pct), mobile).0, RetainedEffect::None);
     assert!(matches!(st, RetainedState::Cold));
 
     // A whole/unarmed draw mid-streak also resets to Cold.
-    assert_eq!(st.step_with_apple_tbdr(arm_px(air, 128), true).0, RetainedEffect::PrimeDirect);
-    assert_eq!(st.step_with_apple_tbdr(RetainedEvent::FinishDraw { partial: false }, true).0, RetainedEffect::None);
-    assert_eq!(st.step_with_apple_tbdr(RetainedEvent::DrawFailedOrUnarmed, true).0, RetainedEffect::None);
+    assert_eq!(st.step_with_policy(arm_px(air, 128), mobile).0, RetainedEffect::PrimeDirect);
+    assert_eq!(st.step_with_policy(RetainedEvent::FinishDraw { partial: false }, mobile).0, RetainedEffect::None);
+    assert_eq!(st.step_with_policy(RetainedEvent::DrawFailedOrUnarmed, mobile).0, RetainedEffect::None);
     assert!(matches!(st, RetainedState::Cold));
 
     // 8 consecutive <= 20% small-area frames unlock Allocate on the next matching small-area arm.
     for expected in 1..=APPLE_TBDR_SMALL_AREA_FRAMES {
-        assert_eq!(st.step_with_apple_tbdr(arm_px(air, 128), true).0, RetainedEffect::PrimeDirect);
-        assert_eq!(st.step_with_apple_tbdr(RetainedEvent::FinishDraw { partial: false }, true).0, RetainedEffect::None);
+        assert_eq!(st.step_with_policy(arm_px(air, 128), mobile).0, RetainedEffect::PrimeDirect);
+        assert_eq!(st.step_with_policy(RetainedEvent::FinishDraw { partial: false }, mobile).0, RetainedEffect::None);
         assert!(
             matches!(st, RetainedState::TbdrGate(TbdrDamageGate::Settled { spec: s, streak }) if s == air && streak == expected)
         );
     }
-    assert_eq!(st.step_with_apple_tbdr(arm_px(air, 128), true).0, RetainedEffect::Allocate);
+    assert_eq!(st.step_with_policy(arm_px(air, 128), mobile).0, RetainedEffect::Allocate);
 
     // Non-TBDR (Windows/Linux/Android) allocates the same > 8 MiB viewport in 2 frames even at > 20%.
     let mut desktop = RetainedState::Cold;

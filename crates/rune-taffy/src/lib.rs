@@ -2,15 +2,25 @@
 //!
 //! Keeps Taffy's Flexbox, CSS Grid, Block, out-of-flow positioning, and intrinsic sizing
 //! algorithms while replacing `TaffyTree`'s `SlotMap`s, 552-byte inline `Style`, 408-byte
-//! inline `Cache`, dual 92-byte `Layout`s, and per-node child `Vec`s with 152-byte dense
-//! `RetainedSlot`s, 48-byte `CompactStyle`, 64-byte `CompactCache`, and flat child arenas.
+//! inline `Cache`, dual 92-byte `Layout`s, and per-node child `Vec`s with 144-byte dense
+//! `RetainedSlot`s, 48-byte `CompactStyle`, 56-byte `CompactCache`, and flat child arenas.
 
-// Every module except Windows' `SetThreadStackGuarantee` FFI in `stack` forbids `unsafe`.
-#![cfg_attr(not(windows), forbid(unsafe_code))]
+// Every module except native OS stack continuation in `stack` forbids `unsafe`.
+#![cfg_attr(
+    not(any(
+        windows,
+        all(
+            any(target_os = "macos", target_os = "linux"),
+            any(target_arch = "aarch64", target_arch = "x86_64")
+        )
+    )),
+    forbid(unsafe_code)
+)]
 
 mod aspect;
 #[cfg(test)]
 mod aspect_tests;
+#[cfg(any(test, feature = "baseline-taffy"))]
 mod baseline_store;
 mod cache;
 #[cfg(test)]
@@ -26,6 +36,8 @@ mod scratch;
 #[cfg(test)]
 mod scratch_tests;
 mod stack;
+#[cfg(test)]
+mod stack_tests;
 mod store;
 mod style;
 #[cfg(test)]
@@ -33,11 +45,16 @@ mod tests;
 mod view;
 
 pub use aspect::compute_leaf_layout;
+#[cfg(any(test, feature = "baseline-taffy"))]
 pub use baseline_store::BaselineLayoutStore;
+#[cfg(any(test, feature = "baseline-taffy"))]
 pub use baseline_store::baseline_storage_stats;
 pub use cache::CacheOverflowPool;
 pub use cache::CompactCache;
 pub use cache::NO_OVERFLOW;
+pub use flex::cull::MIN_SCROLL_CULL_ROWS;
+pub use flex::cull::ScrollCullResult;
+pub use flex::cull::ScrollCullTarget;
 #[doc(hidden)]
 pub use stack::maybe_grow;
 pub use stack::stack_grow_count;
@@ -51,7 +68,10 @@ pub use style::CompactStyle;
 pub use taffy::DetailedGridInfo;
 pub use taffy::DetailedGridItemsInfo;
 pub use taffy::DetailedGridTracksInfo;
+#[cfg(any(test, feature = "baseline-taffy"))]
 pub use taffy::TaffyTree as BaselineTaffyTree;
+pub use view::register_block_layout;
+pub use view::register_css_grid_layout;
 
 #[cfg(not(feature = "baseline-taffy"))]
 pub type LayoutEngine = LayoutStore;

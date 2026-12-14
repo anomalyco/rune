@@ -3,6 +3,7 @@
 //! reports when it builds or fails to build it (`note_outlines`), and subpixel text needs
 //! dual-source blending (`note_dual_source`). An app's setting lists every mode with this.
 
+use std::cell::Cell;
 use std::sync::atomic::{AtomicU8, Ordering};
 
 use super::coretext_match::FontSmoothing;
@@ -25,6 +26,29 @@ static OUTLINES: AtomicU8 = AtomicU8::new(0);
 /// Whether the GPU blends by a second fragment output: 0 nothing yet, 1 yes, 2 no.
 static DUAL: AtomicU8 = AtomicU8::new(0);
 
+thread_local! {
+    static DUAL_THREAD_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
+fn dual_override() -> Option<bool> {
+    DUAL_THREAD_OVERRIDE.with(Cell::get)
+}
+
+/// Overrides dual-source blending support on the current thread for the duration of `f`,
+/// restoring the prior override even if `f` panics.
+#[doc(hidden)]
+pub fn with_dual_source_for_test<R>(yes: bool, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<bool>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            DUAL_THREAD_OVERRIDE.with(|cell| cell.set(self.0));
+        }
+    }
+    let prev = DUAL_THREAD_OVERRIDE.with(|cell| cell.replace(Some(yes)));
+    let _reset = Reset(prev);
+    f()
+}
+
 /// Records whether a renderer's device can blend subpixel text (`DUAL_SOURCE_BLENDING`, and its
 /// pipeline built).
 #[doc(hidden)]
@@ -35,7 +59,8 @@ pub fn note_dual_source(yes: bool) {
 /// Whether subpixel text can draw: outline mask fills are backed (`Drawn` or CPU `MasksOnly`)
 /// and dual-source blending is supported.
 pub(crate) fn lcd_ok(outlines: Outlines) -> bool {
-    outlines.queues_fills() && DUAL.load(Ordering::Relaxed) == 1
+    let dual = dual_override().unwrap_or_else(|| DUAL.load(Ordering::Relaxed) == 1);
+    outlines.queues_fills() && dual
 }
 
 /// Records what a GPU renderer can do with outlines, for [`FontSmoothing::support`].
@@ -68,7 +93,10 @@ impl FontSmoothing {
     /// Whether this machine draws `self` as named, and if not, why in a line.
     pub fn support(self) -> SmoothingSupport {
         let outlines_out = OUTLINES.load(Ordering::Relaxed) == 2;
-        let no_dual = DUAL.load(Ordering::Relaxed) == 2;
+        let no_dual = match dual_override() {
+            Some(yes) => !yes,
+            None => DUAL.load(Ordering::Relaxed) == 2,
+        };
         match self {
             FontSmoothing::DirectWrite if !cfg!(target_os = "windows") => SmoothingSupport::No("DirectWrite is Windows only"),
             FontSmoothing::ClearType if !cfg!(target_os = "windows") => SmoothingSupport::No("ClearType is Windows only"),

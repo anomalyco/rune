@@ -240,9 +240,9 @@ pub(super) fn collect_matching_urls(
                 if crate::is_hidden_size(run.font_size()) {
                     continue;
                 }
-                #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+                #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
                 let is_platform = crate::fonts::platform_face::is(run.font());
-                #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+                #[cfg(not(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser")))]
                 let is_platform = false;
 
                 if is_platform {

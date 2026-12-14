@@ -191,7 +191,7 @@ fn dcomp_under_visual_lifecycle_parking_generation_rotation_and_switch() {
     if let Ok(handover2) = Handover::new(parent2.hwnd() as isize) {
         let mut host2 = NativeViews::default();
         assert!(!host2.sync_with_handover(parent2.hwnd(), rt.native_views(), Some(&handover2), false));
-        let vis3 = slot.dcomp_visual().expect("reparented visual bound");
+        let _ = slot.dcomp_visual().expect("reparented visual bound");
         let gen3 = slot.dcomp_generation();
         assert!(gen3 > gen2);
 

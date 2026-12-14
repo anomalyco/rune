@@ -9,7 +9,9 @@
 
 use std::ops::Range;
 use std::sync::Arc;
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroize;
+#[cfg(feature = "json")]
+use zeroize::Zeroizing;
 
 use rune_core::color::Color;
 use rune_text::Link;
@@ -26,6 +28,7 @@ mod display_map;
 mod document;
 mod format;
 mod history;
+#[cfg(feature = "json")]
 mod history_json;
 mod html;
 mod ime;
@@ -52,6 +55,8 @@ pub use caret_motion::{
 pub use commands::{EditCmd, KeyCommands};
 #[doc(hidden)]
 pub use direction_keys::{DirChord, step_dir_chord};
+#[doc(hidden)]
+pub use display::PreeditDisplay;
 pub use display_map::{DisplayMap, DisplaySpan};
 pub use drag::DraggedSlice;
 #[doc(hidden)]
@@ -328,7 +333,7 @@ impl TextEdit {
             allowed_marks: self.allowed_marks,
             allowed_blocks: self.allowed_blocks,
             edited_tag: self.edited_tag,
-            content_rev: self.content_rev,
+            content_rev: self.content_rev.detached(),
             column: self.column,
             affinity: self.affinity,
             dir: self.dir,
@@ -340,6 +345,174 @@ impl TextEdit {
             text_replacements: self.text_replacements.clone(),
             quote_style: self.quote_style.clone(),
         }
+    }
+
+    /// Refreshes `dst` into a detached view snapshot of `self`, reusing `dst.text`'s heap
+    /// capacity (and secondary/transform buffers) strictly when neither `self` nor `dst` is
+    /// secure.
+    ///
+    /// When either `self` or `dst` is secure, replaces `*dst` with a fresh `view_snapshot()` so
+    /// `TextEdit::drop` runs full-capacity volatile zeroization on `dst`'s previous allocation.
+    #[doc(hidden)]
+    pub fn refresh_view_snapshot_into(&self, dst: &mut TextEdit) {
+        if self.secure || dst.secure {
+            *dst = self.view_snapshot();
+            return;
+        }
+        let Self {
+            text,
+            anchor,
+            focus,
+            secondary,
+            composition,
+            focused,
+            marks,
+            blocks,
+            soft_breaks,
+            typing,
+            history: _,
+            identity,
+            group: _,
+            secure: _,
+            revealed,
+            line_mode,
+            input_budget,
+            line_home_end,
+            return_inserts_newline,
+            rich,
+            allowed_marks,
+            allowed_blocks,
+            edited_tag,
+            content_rev,
+            column,
+            affinity,
+            dir,
+            concealed,
+            replacements,
+            plain_map,
+            byte_order,
+            substitutions,
+            text_replacements,
+            quote_style,
+        } = self;
+        dst.text.clear();
+        if dst.text.capacity() > 65_536 && dst.text.capacity() > text.len().saturating_mul(4) {
+            dst.text.shrink_to(text.len().saturating_mul(2).max(4096));
+        }
+        dst.text.push_str(text);
+        dst.anchor = *anchor;
+        dst.focus = *focus;
+        dst.secondary.clone_from(secondary);
+        dst.composition.clone_from(composition);
+        dst.focused = *focused;
+        dst.marks = marks.clone();
+        dst.blocks.clone_from(blocks);
+        dst.soft_breaks = soft_breaks.clone();
+        dst.typing.clone_from(typing);
+        dst.history = history::empty_history();
+        dst.identity.clone_from_identity(identity);
+        dst.group = Group::Closed;
+        dst.secure = false;
+        dst.revealed = *revealed;
+        dst.line_mode = *line_mode;
+        dst.input_budget = *input_budget;
+        dst.line_home_end = *line_home_end;
+        dst.return_inserts_newline = *return_inserts_newline;
+        dst.rich = *rich;
+        dst.allowed_marks = *allowed_marks;
+        dst.allowed_blocks = *allowed_blocks;
+        dst.edited_tag = *edited_tag;
+        dst.content_rev = content_rev.detached();
+        dst.column = *column;
+        dst.affinity = *affinity;
+        dst.dir = *dir;
+        dst.concealed.clone_from(concealed);
+        dst.replacements.clone_from(replacements);
+        dst.plain_map.clone_from(plain_map);
+        dst.byte_order = *byte_order;
+        dst.substitutions = *substitutions;
+        dst.text_replacements = text_replacements.clone();
+        dst.quote_style = quote_style.clone();
+    }
+
+    /// Clears every field of a non-secure detached snapshot for pooled reuse while retaining only
+    /// `self.text`'s heap capacity and `self.identity`. Returns `false` without modifying `self`
+    /// if `self.secure` is set so the caller drops and zeroizes it immediately.
+    #[doc(hidden)]
+    pub fn reset_for_non_secure_pool(&mut self) -> bool {
+        if self.secure {
+            return false;
+        }
+        self.cancel_composition();
+        let Self {
+            text,
+            anchor,
+            focus,
+            secondary,
+            composition,
+            focused,
+            marks,
+            blocks,
+            soft_breaks,
+            typing,
+            history,
+            identity: _,
+            group,
+            secure: _,
+            revealed,
+            line_mode,
+            input_budget,
+            line_home_end,
+            return_inserts_newline,
+            rich,
+            allowed_marks,
+            allowed_blocks,
+            edited_tag,
+            content_rev,
+            column,
+            affinity,
+            dir,
+            concealed,
+            replacements,
+            plain_map,
+            byte_order,
+            substitutions,
+            text_replacements,
+            quote_style,
+        } = self;
+        text.clear();
+        *anchor = 0;
+        *focus = 0;
+        *secondary = Vec::new();
+        *composition = Default::default();
+        *focused = false;
+        marks.clear();
+        blocks.clear();
+        soft_breaks.clear();
+        *typing = Typing::Inherited;
+        *history = history::empty_history();
+        *group = Group::Closed;
+        *revealed = false;
+        *line_mode = LineMode::Default;
+        *input_budget = None;
+        *line_home_end = false;
+        *return_inserts_newline = false;
+        *rich = false;
+        *allowed_marks = None;
+        *allowed_blocks = None;
+        *edited_tag = EditedTag(false);
+        content_rev.reset();
+        *column = Column::Free;
+        *affinity = parley::Affinity::Downstream;
+        *dir = FieldDir::default();
+        *concealed = Vec::new();
+        *replacements = Vec::new();
+        *plain_map = PlainMapCache::default();
+        *byte_order = false;
+        *substitutions = TextSubstitutions::default();
+        *text_replacements = None;
+        *quote_style = None;
+        true
     }
 
     /// Whether plain `Home` and `End` (and `Shift+Home` / `Shift+End`) move to the current visual

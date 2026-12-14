@@ -1,6 +1,8 @@
 //! Lazy promotion from [`super::RestingStore`] to active `Scene::nodes` storage, cascading
 //! subtree presentation, motion-trace materialization, and rest-time resting compaction.
 
+use std::collections::VecDeque;
+
 use super::*;
 
 impl Scene {
@@ -21,11 +23,12 @@ impl Scene {
         for rs in chain.into_iter().rev() {
             let parent_presented =
                 active_parent == NONE || self.nodes[active_parent as usize].last.is_presented();
-            let (pox, poy, prx, pry) = if active_parent == NONE {
-                (0.0, 0.0, 0.0, 0.0)
+            let (pox, poy, prx, pry, anc_intent) = if active_parent == NONE {
+                (0.0, 0.0, 0.0, 0.0, 0)
             } else {
                 let pr = &self.rests[active_parent as usize];
-                (pr.origin_x, pr.origin_y, pr.rest_x, pr.rest_y)
+                let intent = self.nodes[active_parent as usize].last.parent_intent_bits();
+                (pr.origin_x, pr.origin_y, pr.rest_x, pr.rest_y, intent)
             };
             let new_slot = self.promote_single_resting(
                 rs,
@@ -34,6 +37,7 @@ impl Scene {
                 poy,
                 prx,
                 pry,
+                anc_intent,
                 parent_presented,
                 true,
             );
@@ -54,6 +58,7 @@ impl Scene {
         parent_oy: f64,
         parent_rx: f64,
         parent_ry: f64,
+        parent_anc_intent: u32,
         parent_presented: bool,
         unlink_from_parent: bool,
     ) -> u32 {
@@ -62,13 +67,14 @@ impl Scene {
         if unlink_from_parent {
             self.unlink_resting_node(rs);
         }
+        let disp = rn.display_frame();
         let (world, origin, rest, last, needs_dirty) = if was_presented && parent_presented {
-            let ox = parent_ox + f64::from(rn.frame.x);
-            let oy = parent_oy + f64::from(rn.frame.y);
-            let rx = parent_rx + f64::from(rn.frame.x);
-            let ry = parent_ry + f64::from(rn.frame.y);
-            let shown = Rect::new(ox as f32, oy as f32, rn.frame.w, rn.frame.h);
-            let rest_rect = Rect::new(rx as f32, ry as f32, rn.frame.w, rn.frame.h);
+            let ox = parent_ox + f64::from(disp.x);
+            let oy = parent_oy + f64::from(disp.y);
+            let rx = parent_rx + f64::from(disp.x);
+            let ry = parent_ry + f64::from(disp.y);
+            let shown = Rect::new(ox as f32, oy as f32, disp.w, disp.h);
+            let rest_rect = Rect::new(rx as f32, ry as f32, disp.w, disp.h);
             (
                 shown,
                 Vec2::new(shown.x, shown.y),
@@ -77,18 +83,13 @@ impl Scene {
                     origin_y: oy,
                     rest_x: rx,
                     rest_y: ry,
-                    w: rn.frame.w,
-                    h: rn.frame.h,
+                    w: disp.w,
+                    h: disp.h,
                     moving: rest_rect != shown,
                 },
                 {
-                    let anc_intent = if active_parent == NONE {
-                        0
-                    } else {
-                        self.nodes[active_parent as usize].last.parent_intent_bits()
-                    };
-                    let fl = if rn.ancestor_presented() || anc_intent != 0 {
-                        flags::ANCESTOR_ANIMATED | (anc_intent << 16)
+                    let fl = if rn.ancestor_presented() || parent_anc_intent != 0 {
+                        flags::ANCESTOR_ANIMATED | (parent_anc_intent << 16)
                     } else {
                         flags::ANIMATED
                     };
@@ -99,19 +100,29 @@ impl Scene {
         } else {
             (Rect::ZERO, Vec2::ZERO, REST_ZERO, LastPose::NONE, true)
         };
+        let pending_frame = if rn.has_pending_frame() {
+            self.resting.pending_frames.remove(&rs)
+        } else {
+            None
+        };
+        let needs_dirty = needs_dirty || pending_frame.is_some();
+        let (node_frame, edge_frame) = match pending_frame {
+            Some(pf) => (pf, !rect_edges_roundtrip_exact(pf)),
+            None => (rn.frame, rn.has_edge_frame()),
+        };
         let presence = if rn.landed_identity() {
             PresenceSlot::LandedIdentity
         } else {
             PresenceSlot::LandedTransition
         };
-        let node = Node {
+        let mut node = Node {
             id: rn.id,
             parent: active_parent,
             first_child: NONE,
             last_child: NONE,
             next_sibling: NONE,
             prev_sibling: NONE,
-            frame: rn.frame,
+            frame: node_frame,
             opacity: rn.opacity,
             transition: rn.transition,
             visual: rn.visual,
@@ -124,6 +135,9 @@ impl Scene {
             origin,
             last,
         };
+        if edge_frame {
+            node.set_edge_frame(true);
+        }
         let i = match self.free.pop() {
             Some(slot) => {
                 self.nodes[slot as usize] = node;
@@ -183,10 +197,47 @@ impl Scene {
         i
     }
 
-    /// Promotes the entire resting subtree hanging off `active_parent` in exact preorder (seeding
+    /// Promotes only the direct resting children of `active_parent` (in forward sibling order),
+    /// transferring any resting grandchildren onto each promoted child's `active_children`, and
+    /// enqueues them at `next_depth` for unified BFS presentation so descendants never emit ahead
+    /// of active siblings at the same depth.
+    pub(in crate::scene) fn promote_direct_resting_children(
+        &mut self,
+        active_parent: usize,
+        prev: PrevActivePose,
+        next_depth: u32,
+        promoted_active: &mut VecDeque<(u32, usize, bool)>,
+    ) {
+        let Some((first, _last)) = self.resting.active_children.remove(&(active_parent as u32)) else {
+            self.nodes[active_parent].set_has_resting_children(false);
+            return;
+        };
+        self.nodes[active_parent].set_has_resting_children(false);
+        let mut c = first;
+        while c != NONE {
+            let rn = self.resting.nodes[c as usize];
+            let next_sib = rn.next_sibling;
+            let had_pending = rn.has_pending_frame();
+            let new_slot = self.promote_single_resting(
+                c,
+                active_parent as u32,
+                prev.origin_x,
+                prev.origin_y,
+                prev.rest_x,
+                prev.rest_y,
+                prev.parent_intent,
+                prev.presented,
+                false,
+            );
+            self.nodes[new_slot as usize].clear_present_dirty();
+            promoted_active.push_back((next_depth, new_slot as usize, had_pending));
+            c = next_sib;
+        }
+    }
+
+    /// Promotes the entire resting subtree hanging off `active_parent` in exact BFS order (seeding
     /// each promoted node's previous pose from `prev`), then immediately presents every promoted
-    /// node in the current frame so `out`, `paint_changed`, `ANCESTOR_ANIMATED`, and `rest()` stay
-    /// bit-identical to an eagerly materialized tree.
+    /// node in the current frame (used on `scale_changed` paths outside the unified BFS loop).
     pub(in crate::scene) fn promote_and_present_resting_subtree(
         &mut self,
         active_parent: usize,
@@ -194,34 +245,36 @@ impl Scene {
         scale: f32,
         reduced: bool,
     ) {
-        let Some((_first, last)) = self.resting.active_children.remove(&(active_parent as u32)) else {
+        let Some((first, _last)) = self.resting.active_children.remove(&(active_parent as u32)) else {
             self.nodes[active_parent].set_has_resting_children(false);
             return;
         };
         self.nodes[active_parent].set_has_resting_children(false);
         let mut promoted = Vec::new();
-        let mut work = Vec::new();
-        let mut c = last;
+        let mut work = VecDeque::new();
+        let mut c = first;
         while c != NONE {
-            let prev_sib = self.resting.nodes[c as usize].prev_sibling;
-            work.push((
+            let next_sib = self.resting.nodes[c as usize].next_sibling;
+            work.push_back((
                 c,
                 active_parent as u32,
                 prev.origin_x,
                 prev.origin_y,
                 prev.rest_x,
                 prev.rest_y,
+                prev.parent_intent,
                 prev.presented,
             ));
-            c = prev_sib;
+            c = next_sib;
         }
-        while let Some((rs, ap, pox, poy, prx, pry, p_pres)) = work.pop() {
+        while let Some((rs, ap, pox, poy, prx, pry, p_intent, p_pres)) = work.pop_front() {
             let rn = self.resting.nodes[rs as usize];
             let was_presented = self.resting.is_presented(&rn);
-            let child_last = rn.last_child;
+            let had_pending = rn.has_pending_frame();
+            let child_first = rn.first_child;
             self.resting.nodes[rs as usize].first_child = NONE;
             self.resting.nodes[rs as usize].last_child = NONE;
-            let new_slot = self.promote_single_resting(rs, ap, pox, poy, prx, pry, p_pres, false);
+            let new_slot = self.promote_single_resting(rs, ap, pox, poy, prx, pry, p_intent, p_pres, false);
             let child_pres = was_presented && p_pres;
             let (cox, coy, crx, cry) = if child_pres {
                 let r = &self.rests[new_slot as usize];
@@ -229,17 +282,17 @@ impl Scene {
             } else {
                 (0.0, 0.0, 0.0, 0.0)
             };
-            let mut ch = child_last;
+            let mut ch = child_first;
             while ch != NONE {
-                let prev_sib = self.resting.nodes[ch as usize].prev_sibling;
-                work.push((ch, new_slot, cox, coy, crx, cry, child_pres));
-                ch = prev_sib;
+                let next_sib = self.resting.nodes[ch as usize].next_sibling;
+                work.push_back((ch, new_slot, cox, coy, crx, cry, p_intent, child_pres));
+                ch = next_sib;
             }
-            promoted.push(new_slot as usize);
+            promoted.push((new_slot as usize, had_pending));
         }
-        for slot in promoted {
+        for (slot, had_pending) in promoted {
             self.nodes[slot].clear_present_dirty();
-            self.present_node_inner(slot, scale, reduced, false, true, false);
+            self.present_node_inner(slot, scale, reduced, had_pending, true, false);
         }
     }
 
@@ -257,12 +310,14 @@ impl Scene {
             .collect();
         for (ap, last) in active_entries {
             self.nodes[ap as usize].set_has_resting_children(false);
-            let p_pres = self.nodes[ap as usize].last.is_presented();
+            let an = &self.nodes[ap as usize];
+            let p_pres = an.last.is_presented();
+            let p_intent = an.last.parent_intent_bits();
             let pr = self.rests[ap as usize];
             let mut c = last;
             while c != NONE {
                 let prev_sib = self.resting.nodes[c as usize].prev_sibling;
-                work.push((c, ap, pr.origin_x, pr.origin_y, pr.rest_x, pr.rest_y, p_pres));
+                work.push((c, ap, pr.origin_x, pr.origin_y, pr.rest_x, pr.rest_y, p_intent, p_pres));
                 c = prev_sib;
             }
         }
@@ -271,16 +326,16 @@ impl Scene {
         self.resting.root_tail = NONE;
         while r != NONE {
             let prev_sib = self.resting.nodes[r as usize].prev_sibling;
-            work.push((r, NONE, 0.0, 0.0, 0.0, 0.0, true));
+            work.push((r, NONE, 0.0, 0.0, 0.0, 0.0, 0, true));
             r = prev_sib;
         }
-        while let Some((rs, ap, pox, poy, prx, pry, p_pres)) = work.pop() {
+        while let Some((rs, ap, pox, poy, prx, pry, p_intent, p_pres)) = work.pop() {
             let rn = self.resting.nodes[rs as usize];
             let was_presented = self.resting.is_presented(&rn);
             let child_last = rn.last_child;
             self.resting.nodes[rs as usize].first_child = NONE;
             self.resting.nodes[rs as usize].last_child = NONE;
-            let new_slot = self.promote_single_resting(rs, ap, pox, poy, prx, pry, p_pres, false);
+            let new_slot = self.promote_single_resting(rs, ap, pox, poy, prx, pry, p_intent, p_pres, false);
             let child_pres = was_presented && p_pres;
             let (cox, coy, crx, cry) = if child_pres {
                 let rr = &self.rests[new_slot as usize];
@@ -291,11 +346,12 @@ impl Scene {
             let mut ch = child_last;
             while ch != NONE {
                 let prev_sib = self.resting.nodes[ch as usize].prev_sibling;
-                work.push((ch, new_slot, cox, coy, crx, cry, child_pres));
+                work.push((ch, new_slot, cox, coy, crx, cry, p_intent, child_pres));
                 ch = prev_sib;
             }
         }
         debug_assert_eq!(self.resting.live_len(), 0);
+        debug_assert!(self.resting.pending_frames.is_empty());
     }
 
     /// Remaps active parent indices stored in `resting.active_children` and direct resting
@@ -324,6 +380,7 @@ impl Scene {
 
     /// Compacts dead resting slots and trims idle/sparse resting buffers during `shrink_to_live`.
     pub(in crate::scene) fn compact_resting(&mut self) {
+        self.resting.trim_scratch();
         let live = self.resting.live_len();
         if live == 0 {
             if self.resting.nodes.capacity() > 0 {
@@ -335,6 +392,9 @@ impl Scene {
             if self.resting.active_children.capacity() > 0 {
                 self.resting.active_children = FxMap::default();
             }
+            if self.resting.pending_frames.capacity() > 0 {
+                self.resting.pending_frames = FxMap::default();
+            }
             self.resting.root_head = NONE;
             self.resting.root_tail = NONE;
             return;
@@ -344,7 +404,9 @@ impl Scene {
         } else {
             live.saturating_mul(2).max(64)
         };
-        let sparse = self.resting.nodes.capacity() > floor || self.resting.free.capacity() > 64;
+        let sparse = self.resting.nodes.capacity() > floor
+            || self.resting.free.capacity() > 64
+            || (!self.resting.free.is_empty() && live.saturating_mul(2) <= self.resting.nodes.len());
         if sparse {
             let old_len = self.resting.nodes.len();
             let mut remap = vec![NONE; old_len];
@@ -377,6 +439,19 @@ impl Scene {
                 pair.0 = map_rest(pair.0);
                 pair.1 = map_rest(pair.1);
             }
+            if !self.resting.pending_frames.is_empty() {
+                let mut next_pending = FxMap::with_capacity_and_hasher(
+                    self.resting.pending_frames.len(),
+                    Default::default(),
+                );
+                for (old_r, rect) in self.resting.pending_frames.drain() {
+                    let mapped = remap[old_r as usize];
+                    if mapped != NONE {
+                        next_pending.insert(mapped, rect);
+                    }
+                }
+                self.resting.pending_frames = next_pending;
+            }
             self.resting.nodes = new_nodes;
             self.resting.free = Vec::new();
         }
@@ -388,6 +463,16 @@ impl Scene {
             let ac_target = (self.resting.active_children.len().saturating_mul(2)).max(16);
             if self.resting.active_children.capacity() > ac_target.saturating_mul(2) {
                 self.resting.active_children.shrink_to(ac_target);
+            }
+        }
+        if self.resting.pending_frames.is_empty() {
+            if self.resting.pending_frames.capacity() > 0 {
+                self.resting.pending_frames = FxMap::default();
+            }
+        } else {
+            let pf_target = (self.resting.pending_frames.len().saturating_mul(2)).max(16);
+            if self.resting.pending_frames.capacity() > pf_target.saturating_mul(2) {
+                self.resting.pending_frames.shrink_to(pf_target);
             }
         }
     }

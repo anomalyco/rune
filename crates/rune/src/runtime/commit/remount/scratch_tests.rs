@@ -35,7 +35,7 @@ fn scroll_remount_reuses_spine_and_old_to_new_scratch_and_rest_shrinks_them() {
     // Warm up scratch capacity past both upper and lower OVERSCAN buffers so mounted row count stabilizes.
     rt.update(|_, tx| {
         tx.instant();
-        tx.scroll_to_y("vp", 240.0);
+        tx.scroll_to_y("vp", 600.0);
     });
     rt.frame(1.0 / 60.0);
     for _ in 0..8 {

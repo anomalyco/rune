@@ -38,6 +38,7 @@ impl<F: FnMut(FrameShot, crate::tooling::record::DecodedFrame) -> Result<(), Str
             let rt = self.app.rt_mut();
             rt.host.window_resting = s.frame_anim.is_none() && rt.host.window_frame.is_none();
         }
+        #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
         if let Some(g) = s.gate.as_mut() { self.app.gate_before(g); }
     }
 
@@ -528,6 +529,7 @@ impl<F: FnMut(FrameShot, crate::tooling::record::DecodedFrame) -> Result<(), Str
             self.app.rt_mut().paint.add_video_decode_ms(decode_ms);
             tr.frame_timed_core(self.app.rt_mut(), self.real_t * 1000.0, ms, FrameTiming::default());
         }
+        #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
         if let Some(g) = s.gate.as_mut() { self.app.gate_frame(g, info.animating); }
         if s.error.is_some() {
             return;

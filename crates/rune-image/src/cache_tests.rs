@@ -467,7 +467,7 @@ fn load_keyed_is_domain_separated_from_load_and_distinct_keys() {
     let unkeyed = cache.load(png.clone());
     // Even passing load()'s own derived ImageId or raw BLAKE3(bytes) as the caller key must not collide.
     let keyed_same_id = cache.load_keyed(unkeyed.id(), png.clone());
-    let keyed_raw_hash = cache.load_keyed(*blake3::hash(&png).as_bytes(), png.clone());
+    let keyed_raw_hash = cache.load_keyed(*rune_core::blake3::hash(&png).as_bytes(), png.clone());
     let keyed_other = cache.load_keyed([0x99; 32], png);
 
     assert_eq!(unkeyed.wait(), Ok([12, 10]));
@@ -601,4 +601,149 @@ fn load_keyed_eviction_reload_invalidation_and_poison_recovery() {
     assert!(cache.entries.lock().is_err());
     let hit_after_poison = cache.load_keyed(key_v1, NeverConvert);
     assert!(Arc::ptr_eq(reloaded.state(), hit_after_poison.state()));
+}
+
+#[test]
+fn load_resized_and_file_resized_preserve_intrinsic_size_and_clamp_target_dimensions() {
+    use crate::SurfaceFit;
+
+    let cache = ImageCache::new(Arc::new(|| {}));
+    // 400x200 (2:1) PNG.
+    let png = encode_test_png(400, 200, [40, 140, 220, 255]);
+
+    // 1. Fit into non-square 150x40 pt @ 2x (300x80 px) -> 160x80 px, intrinsic stays 400x200.
+    let fit_wide = cache.load_resized(png.clone(), [150.0, 40.0], 2.0, SurfaceFit::Fit);
+    assert_eq!(fit_wide.wait(), Ok([160, 80]));
+    assert_eq!(fit_wide.size(), Some([160, 80]));
+    assert_eq!(fit_wide.intrinsic_size(), Some([400.0, 200.0]));
+
+    // Identical physical target + fit deduplicates to the same State.
+    let fit_wide_same = cache.load_resized(png.clone(), [300.0, 80.0], 1.0, SurfaceFit::Fit);
+    assert!(Arc::ptr_eq(fit_wide.state(), fit_wide_same.state()));
+
+    // 2. Fill a 100x60 pt @ 2x (200x120 px) card -> 240x120 px (covers both axes at 1:1 Retina).
+    let fill_card = cache.load_resized(png.clone(), [100.0, 60.0], 2.0, SurfaceFit::Fill);
+    assert_eq!(fill_card.wait(), Ok([240, 120]));
+    assert_eq!(fill_card.intrinsic_size(), Some([400.0, 200.0]));
+    assert!(!Arc::ptr_eq(fit_wide.state(), fill_card.state()));
+
+    // 3. Stretch into 80x50 pt @ 2x (160x100 px) -> exact 160x100 px, intrinsic stays 400x200.
+    let stretched = cache.load_resized(png.clone(), [80.0, 50.0], 2.0, SurfaceFit::Stretch);
+    assert_eq!(stretched.wait(), Ok([160, 100]));
+    assert_eq!(stretched.intrinsic_size(), Some([400.0, 200.0]));
+
+    // 4. Never upscales when source already fits target box.
+    let no_up = cache.load_resized(png.clone(), [500.0, 500.0], 2.0, SurfaceFit::Fit);
+    assert_eq!(no_up.wait(), Ok([400, 200]));
+    assert_eq!(no_up.intrinsic_size(), Some([400.0, 200.0]));
+
+    // 5. File-backed `file_resized` matches `load_resized` semantics and preserves intrinsic_size.
+    let path = std::env::temp_dir().join(format!("rune-file-resized-{}.png", std::process::id()));
+    std::fs::write(&path, &png).expect("write temp png");
+    let file_fit = cache.file_resized(&path, [150.0, 40.0], 2.0, SurfaceFit::Fit);
+    let file_fill = cache.file_resized(&path, [100.0, 60.0], 2.0, SurfaceFit::Fill);
+    assert_eq!(file_fit.wait(), Ok([160, 80]));
+    assert_eq!(file_fit.intrinsic_size(), Some([400.0, 200.0]));
+    assert_eq!(file_fill.wait(), Ok([240, 120]));
+    assert_eq!(file_fill.intrinsic_size(), Some([400.0, 200.0]));
+    std::fs::remove_file(&path).ok();
+}
+
+#[test]
+fn with_default_limits_applies_to_cache_loads_without_affecting_default_caches() {
+    use crate::SurfaceFit;
+
+    let default_cache = ImageCache::new(Arc::new(|| {}));
+    assert_eq!(default_cache.default_limits(), ImageLimits::new());
+
+    let strict_limits = ImageLimits::new()
+        .with_gpu_only(true)
+        .with_first_frame_only(true)
+        .with_mips(false);
+    let gpu_cache = ImageCache::new(Arc::new(|| {})).with_default_limits(strict_limits);
+    assert_eq!(gpu_cache.default_limits(), strict_limits);
+
+    let png = encode_test_png(64, 32, [90, 160, 210, 255]);
+    let path = std::env::temp_dir().join(format!("rune-default-limits-{}.png", std::process::id()));
+    std::fs::write(&path, &png).expect("write temp png");
+
+    // Default cache retains full mip chain and CPU backing.
+    let img_default = default_cache.file(&path, 32.0, 1.0);
+    assert_eq!(img_default.wait(), Ok([64, 32]));
+    assert!(matches!(img_default.decoded_slot(), Some(Ok(crate::DecodedSlot::Retained(_)))));
+    assert!(img_default.mip_count() > 1);
+
+    // Configured cache applies `gpu_only(true)` + `mips(false)` automatically to `file`,
+    // `file_resized`, and `load` without requiring per-call `*_with_limits`.
+    let img_gpu = gpu_cache.file(&path, 32.0, 1.0);
+    assert_eq!(img_gpu.wait(), Ok([64, 32]));
+    assert!(matches!(img_gpu.decoded_slot(), Some(Ok(crate::DecodedSlot::GpuOnly(_)))));
+    assert_eq!(img_gpu.mip_count(), 1);
+
+    let img_gpu_resized = gpu_cache.file_resized(&path, [32.0, 16.0], 1.0, SurfaceFit::Fit);
+    assert_eq!(img_gpu_resized.wait(), Ok([32, 16]));
+    assert_eq!(img_gpu_resized.intrinsic_size(), Some([64.0, 32.0]));
+    assert!(matches!(img_gpu_resized.decoded_slot(), Some(Ok(crate::DecodedSlot::GpuOnly(_)))));
+
+    // Explicit `*_with_limits(..., ImageLimits::new())` overrides cache defaults cleanly.
+    let img_override = gpu_cache.file_with_limits(&path, 32.0, 1.0, ImageLimits::new());
+    assert_eq!(img_override.wait(), Ok([64, 32]));
+    assert!(matches!(img_override.decoded_slot(), Some(Ok(crate::DecodedSlot::Retained(_)))));
+    assert!(img_override.mip_count() > 1);
+
+    // Explicit `load_with_limits(..., ImageLimits::new())` also overrides without recursing.
+    let bytes_override = gpu_cache.load_with_limits(png, ImageLimits::new());
+    assert_eq!(bytes_override.wait(), Ok([64, 32]));
+    assert!(matches!(bytes_override.decoded_slot(), Some(Ok(crate::DecodedSlot::Retained(_)))));
+
+    #[cfg(feature = "gif")]
+    {
+        let mut gif = Vec::new();
+        {
+            let mut enc = ::image::codecs::gif::GifEncoder::new(&mut gif);
+            let delay = ::image::Delay::from_numer_denom_ms(100, 1);
+            for rgba in [[255, 0, 0, 255], [0, 255, 0, 255]] {
+                let frame = ::image::Frame::from_parts(
+                    ::image::RgbaImage::from_pixel(16, 16, ::image::Rgba(rgba)),
+                    0,
+                    0,
+                    delay,
+                );
+                enc.encode_frame(frame).unwrap();
+            }
+        }
+        let anim_default = default_cache.load(gif.clone());
+        assert_eq!(anim_default.wait(), Ok([16, 16]));
+        assert!(anim_default.is_animated());
+
+        let anim_first_only = gpu_cache.load(gif);
+        assert_eq!(anim_first_only.wait(), Ok([16, 16]));
+        assert!(!anim_first_only.is_animated(), "default_limits.first_frame_only(true) must decode frame 0 still");
+    }
+
+    std::fs::remove_file(&path).ok();
+}
+
+#[cfg(feature = "svg")]
+#[test]
+fn svg_load_resized_stretch_and_load_mime_honor_default_limits() {
+    use crate::SurfaceFit;
+
+    let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="8"><rect width="16" height="8" fill="#123456"/></svg>"##;
+
+    // SurfaceFit::Stretch on SVG must produce exact rectangular target dimensions while keeping
+    // the SVG document's intrinsic size.
+    let cache = ImageCache::new(Arc::new(|| {}));
+    let stretched = cache.load_resized(&svg[..], [30.0, 20.0], 2.0, SurfaceFit::Stretch);
+    assert_eq!(stretched.wait(), Ok([60, 40]));
+    assert_eq!(stretched.intrinsic_size(), Some([16.0, 8.0]));
+
+    // `load_mime("image/svg+xml")` must honor `ImageCache::with_default_limits`.
+    let gpu_limits = ImageLimits::new().with_gpu_only(true).with_mips(false);
+    let gpu_cache = ImageCache::new(Arc::new(|| {})).with_default_limits(gpu_limits);
+    let mime_svg = gpu_cache.load_mime(&svg[..], "image/svg+xml; charset=utf-8", 16.0, 2.0);
+    assert_eq!(mime_svg.wait(), Ok([32, 16]));
+    assert_eq!(mime_svg.intrinsic_size(), Some([16.0, 8.0]));
+    assert!(matches!(mime_svg.decoded_slot(), Some(Ok(crate::DecodedSlot::GpuOnly(_)))));
+    assert_eq!(mime_svg.mip_count(), 1);
 }

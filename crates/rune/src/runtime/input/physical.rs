@@ -151,6 +151,11 @@ impl RuntimeCore {
         self.kbd.key_modifier_state
     }
 
+    #[inline]
+    pub(crate) fn held_mods(&self) -> crate::Mods {
+        self.kbd.held_mods
+    }
+
     fn cancel_drag_key(&mut self, event: &PhysicalInput) -> bool {
         matches!(event, PhysicalInput::Key { key: PhysicalKeyCode::Escape, pressed: true, .. })
             && (self.escape_drag() || self.release_pointer_lock())
@@ -220,6 +225,21 @@ impl RuntimeCore {
         };
         self.physical_then(app, event, Some(key), base, Some(unhandled));
     }
+    /// Queue a physical keyboard event with an optional logical [`KeyEvent`], unmodified layout
+    /// character (`Tx::key_base`), and layout-level logical modifier override (such as
+    /// [`Modifier::AltGraph`](crate::Modifier::AltGraph) when physical `AltRight` is mapped to
+    /// `ISO_Level3_Shift`). Returns whether the host needs to request a frame for this event.
+    pub(crate) fn physical_key_input_with_modifier(
+        &mut self,
+        app: &mut dyn AppDriver,
+        event: PhysicalInput,
+        key: Option<KeyEvent>,
+        base: Option<char>,
+        logical_modifier: Option<crate::Modifier>,
+    ) -> bool {
+        self.observe_mods(&event);
+        self.physical_then_with_modifier(app, event, key, base, None, logical_modifier)
+    }
     /// Return whether the native host needs to request a frame for this event.
     #[cfg_attr(any(target_os = "windows", target_os = "ios", target_os = "android", target_arch = "wasm32"), allow(dead_code))]
     pub(crate) fn physical_with_fallback(&mut self, app: &mut dyn AppDriver, event: PhysicalInput, key: Option<KeyEvent>) -> bool {
@@ -286,6 +306,9 @@ impl RuntimeCore {
         };
         let live_only = std::mem::take(&mut tx.live_only);
         let local_only = std::mem::take(&mut tx.local_only);
+        if consumed && live_only {
+            tx.strip_live_only_motion();
+        }
         self.latch_requests(app, &mut tx);
         merge(&mut self.frame.pending, tx);
         if consumed && live_only {
@@ -370,6 +393,7 @@ impl RuntimeCore {
                     let ran = self.route_key_up(app, &key, &mut one);
                     fold_live(&mut live, ran, &one);
                     fold_local(&mut local, ran, &one);
+                    if ran && one.live_only { one.strip_live_only_motion(); }
                     merge(tx, one);
                     (ran, ran)
                 }
@@ -394,6 +418,7 @@ impl RuntimeCore {
                     let commits = outcome.commits() || fell;
                     fold_live(&mut live, commits, &one);
                     fold_local(&mut local, commits, &one);
+                    if commits && one.live_only { one.strip_live_only_motion(); }
                     merge(tx, one);
                     (took || fell, commits)
                 }
@@ -410,6 +435,7 @@ impl RuntimeCore {
                     let commits = outcome.commits();
                     fold_live(&mut live, commits, &one);
                     fold_local(&mut local, commits, &one);
+                    if commits && one.live_only { one.strip_live_only_motion(); }
                     merge(tx, one);
                     (outcome.consumed(), commits)
                 }
@@ -434,6 +460,7 @@ impl RuntimeCore {
         if !app.on_mods(mods, &mut one) { return false; }
         fold_live(live, true, &one);
         fold_local(local, true, &one);
+        if one.live_only { one.strip_live_only_motion(); }
         merge(tx, one);
         true
     }
@@ -451,6 +478,7 @@ impl RuntimeCore {
         if consumed && node_local { one.local_only = true; }
         fold_live(live, consumed, &one);
         fold_local(local, consumed, &one);
+        if consumed && one.live_only { one.strip_live_only_motion(); }
         merge(tx, one);
         consumed
     }
@@ -464,6 +492,7 @@ impl RuntimeCore {
         if node_local { one.local_only = true; }
         fold_live(live, true, &one);
         fold_local(local, true, &one);
+        if one.live_only { one.strip_live_only_motion(); }
         merge(tx, one);
         true
     }

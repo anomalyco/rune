@@ -28,22 +28,21 @@ pub(crate) use pending::{PendingIsland, pending_from_app};
 pub(super) use pending::pending_from_shared;
 
 /// Shares an already-acquired WebGPU device with another `<canvas>` by creating a new
-/// `wgpu::Surface` from the same `wgpu::Instance` and reusing the same adapter, device, and queue.
+/// `wgpu::Surface` from the same `wgpu::Instance` and reusing the same adapter, device, and queue
+/// with the target-sized `profile` negotiated by `health::probe_webgpu_canvas`.
 fn share_webgpu_canvas(
-    shared: &crate::render::Gpu,
+    instance: wgpu::Instance,
+    adapter: wgpu::Adapter,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    profile: web_math::WebGpuCanvasProfile,
     canvas: &web_sys::HtmlCanvasElement,
 ) -> Result<gpu::ReadyGpu, String> {
-    let surface = shared
-        .instance
+    let surface = instance
         .create_surface(wgpu::SurfaceTarget::Canvas(canvas.clone()))
         .map_err(|e| e.to_string())?;
-    let gpu = crate::render::Gpu::from_device(
-        shared.instance.clone(),
-        shared.adapter.clone(),
-        shared.device.clone(),
-        shared.queue.clone(),
-    );
-    gpu.set_web_canvas_profile(shared.web_canvas_profile());
+    let gpu = crate::render::Gpu::from_device(instance, adapter, device, queue);
+    gpu.set_web_canvas_profile(profile);
     Ok(gpu::ReadyGpu { gpu, surface, renderer: None })
 }
 
@@ -80,6 +79,7 @@ struct IslandSlot {
     fonts: Rc<RefCell<Option<Vec<Vec<u8>>>>>,
     pending_gpu: Rc<RefCell<Option<Result<gpu::ReadyGpu, String>>>>,
     pending: Option<PendingIsland>,
+    on_gpu_fallback: Option<crate::app::OnGpuFallback>,
     occluded: bool,
     lost: Rc<RefCell<Option<gpu::Loss>>>,
     panic_target: super::panic_hook::TargetGuard,

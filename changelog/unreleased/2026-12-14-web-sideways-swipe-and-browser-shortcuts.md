@@ -1,0 +1,1 @@
+- Web: leave unclaimed sideways trackpad swipes and standard browser shortcuts outside text fields to the browser unless consumed by Rune.

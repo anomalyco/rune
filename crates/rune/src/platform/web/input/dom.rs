@@ -27,6 +27,7 @@ pub(super) struct FastViewport {
     h: f32,
     insets: [f32; 4],
     visual: Option<web_math::viewport_keyboard::WebVisualViewport>,
+    pinch_scale: f32,
 }
 
 fn parse_opt_nonneg_f32(token: &str) -> Option<f32> {
@@ -54,8 +55,8 @@ pub(super) fn parse_fast_viewport(raw: &str) -> Option<FastViewport> {
         return None;
     }
     let visual_str = rest.strip_suffix('}')?;
-    let visual = if visual_str == "null" {
-        None
+    let (visual, pinch_scale) = if visual_str == "null" {
+        (None, 1.0)
     } else {
         let inner = visual_str.strip_prefix('[')?.strip_suffix(']')?;
         let mut vp = inner.split(',');
@@ -69,9 +70,12 @@ pub(super) fn parse_fast_viewport(raw: &str) -> Option<FastViewport> {
         if vp.next().is_some() {
             return None;
         }
-        web_math::viewport_keyboard::resolve_scaled_visual_viewport(top, bottom, layout_h, scale)
+        (
+            web_math::viewport_keyboard::resolve_scaled_visual_viewport(top, bottom, layout_h, scale),
+            web_math::viewport_keyboard::sanitize_pinch_scale(scale),
+        )
     };
-    Some(FastViewport { h, insets, visual })
+    Some(FastViewport { h, insets, visual, pinch_scale })
 }
 
 impl Running {
@@ -80,50 +84,78 @@ impl Running {
         insets: [f32; 4],
         h: f32,
         parsed: Option<web_math::viewport_keyboard::WebVisualViewport>,
+        pinch_scale: f32,
         window: &Arc<Window>,
     ) -> bool {
         let visual_moved = self.input.visual_viewport != parsed;
         self.input.visual_viewport = parsed;
-        let (phys, scale) = (window.inner_size(), (window.scale_factor() as f32).max(1e-3));
+        let pinch_scale = web_math::viewport_keyboard::sanitize_pinch_scale(pinch_scale);
+        let pinch_moved = pinch_scale != self.input.pinch_scale;
+        self.input.pinch_scale = pinch_scale;
+        let (phys, scale) = (window.inner_size(), self.current_device_scale(window));
         let text_focused = self.app.rt().web_has_text_proxy_focus();
         let applied = web_math::viewport_keyboard::apply_web_viewport(self.app.rt_mut(), &mut self.input.viewport_kb, web_math::viewport_keyboard::WebViewportSample {
             layout_w: phys.width as f32 / scale, layout_h: phys.height as f32 / scale, large_h: h,
             visual: parsed.map(|v| v.band), embedded: self.input.embedded_viewport, hover_none: hover_none(), text_focused,
         });
         let (moved, insets_moved) = (LARGE_VIEWPORT.replace(h) != h, INSETS.replace(insets) != insets);
-        if !insets_moved && !moved {
-            if !visual_moved && !applied.needs_frame { return false; }
-            let displaced_unzoomed = parsed.is_some_and(|v| !v.zoomed && v.displaced);
-            if !displaced_unzoomed && (applied.needs_frame || text_focused) { return true; }
-            let bridge_visual = parsed.filter(|v| !v.zoomed).map(|v| (v.band, v.displaced));
-            let app_handles_keyboard = self.app.rt().keyboard_inset_read();
-            if bridge_visual != self.input.visual_viewport_sent
-                || self.input.app_handles_keyboard_sent != app_handles_keyboard
-            {
-                self.input.visual_viewport_sent = bridge_visual;
-                self.input.app_handles_keyboard_sent = app_handles_keyboard;
-                let ([top, bottom, layout_h], displaced) = bridge_visual.unwrap_or(([0.0; 3], false));
-                sync_visual_viewport(&self.input.handle, top, bottom, layout_h, app_handles_keyboard, displaced);
-            }
-            return applied.needs_frame || text_focused;
+        if moved {
+            self.resize_surface(window, phys, scale);
+            self.app.rt_mut().invalidate();
+            return true;
         }
-        if moved { self.resize_surface(window, phys, scale); }
-        self.app.rt_mut().invalidate();
-        true
+        let mut pinch_resized = false;
+        if pinch_moved && self.pinch_zoom_eligible() {
+            pinch_resized = self.resize_surface_changed(window, phys, scale);
+            if pinch_resized {
+                self.frame_touch.mark_full();
+                self.app.rt_mut().invalidate();
+                if self.shared.is_visible() && !self.raf_wake.is_occluded() {
+                    self.frame_cap.arm_urgent();
+                    self.resize_redraw.resized();
+                } else {
+                    self.note_covered_dirty();
+                }
+            }
+        }
+        if insets_moved {
+            self.app.rt_mut().invalidate();
+            return true;
+        }
+        if !visual_moved && !applied.needs_frame {
+            return false;
+        }
+        let displaced_unzoomed = parsed.is_some_and(|v| !v.zoomed && v.displaced);
+        if !displaced_unzoomed && (applied.needs_frame || text_focused) {
+            return !pinch_resized;
+        }
+        let bridge_visual = parsed.filter(|v| !v.zoomed).map(|v| (v.band, v.displaced));
+        let app_handles_keyboard = self.app.rt().keyboard_inset_read();
+        if bridge_visual != self.input.visual_viewport_sent
+            || self.input.app_handles_keyboard_sent != app_handles_keyboard
+        {
+            self.input.visual_viewport_sent = bridge_visual;
+            self.input.app_handles_keyboard_sent = app_handles_keyboard;
+            let ([top, bottom, layout_h], displaced) = bridge_visual.unwrap_or(([0.0; 3], false));
+            sync_visual_viewport(&self.input.handle, top, bottom, layout_h, app_handles_keyboard, displaced);
+        }
+        !pinch_resized && (applied.needs_frame || text_focused)
     }
 
     fn apply_viewport(&mut self, event: &serde_json::Value, window: &Arc<Window>) -> bool {
         let insets = std::array::from_fn(|i| event["insets"][i].as_f64().unwrap_or(0.0).max(0.0) as f32);
         let h = event["h"].as_f64().unwrap_or(0.0).max(0.0) as f32;
         let parsed = web_math::viewport_keyboard::parse_web_visual_viewport(&event["visual"]);
-        self.apply_viewport_values(insets, h, parsed, window)
+        let pinch_scale = web_math::viewport_keyboard::parse_web_pinch_scale(&event["visual"]);
+        self.apply_viewport_values(insets, h, parsed, pinch_scale, window)
     }
 
     /// Dispatches a stack-parsed `viewport` event without `serde_json::Value` allocations.
     pub(super) fn apply_fast_viewport(&mut self, vp: FastViewport, window: &Arc<Window>) -> bool {
         if matches!(self.draw, Draw::TerminalFailed) { return false; }
-        self.frame_touch.mark_full();
-        self.apply_viewport_values(vp.insets, vp.h, vp.visual, window)
+        let redraw = self.apply_viewport_values(vp.insets, vp.h, vp.visual, vp.pinch_scale, window);
+        if redraw { self.frame_touch.mark_full(); }
+        redraw
     }
 
     fn apply_mods_bits(&mut self, bits: u32) -> bool {

@@ -27,7 +27,7 @@ pub(super) use cpu::{
 };
 
 /// Bound on extra zero-dt layout-callback passes `--settle` runs at the capture frame.
-pub(in crate::tooling) const SETTLE_PASSES: usize = 3;
+pub(in crate::tooling) use super::SETTLE_PASSES;
 
 /// Maximum sleep interval between readiness polls when a background worker does not call `wake()`.
 const SETTLE_POLL_STEP: std::time::Duration = std::time::Duration::from_millis(2);
@@ -343,6 +343,7 @@ pub(super) struct HeadlessLoop<'a> {
     pub(super) gpu_only_frames: usize,
     pub(super) reports: crate::frame::encoded::FrameReports,
     pub(super) trace: Option<Box<Trace>>,
+    #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
     pub(super) gate: Option<Box<crate::motion_gate::Sampler>>,
     pub(super) frame_anim: Option<crate::window::frame::FrameAnim>,
     pub(super) idle: bool,
@@ -413,13 +414,14 @@ impl HeadlessLoop<'_> {
         if self.gpu.is_some() || self.cpu.is_some() {
             return Ok(());
         }
-        let cpu_eligible = headless_cpu_eligible(
-            self.has_comp,
-            false,
-            false,
-            self.args.cpu_boot.is_some(),
-            false,
-        );
+        let cpu_eligible = cfg!(feature = "cpu-boot")
+            && headless_cpu_eligible(
+                self.has_comp,
+                false,
+                false,
+                self.args.cpu_boot.is_some(),
+                false,
+            );
         if cpu_eligible && self.cpu_first == crate::CpuFirst::Only {
             let t0 = crate::time::now();
             let (cpu, (wp, hp)) = HeadlessCpu::try_new(self.size, self.scale, self.args)?;

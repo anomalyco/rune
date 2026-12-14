@@ -480,7 +480,7 @@ impl RuntimeCore {
     /// second of a double press; `link` when the press landed on a link in `ji`'s own text;
     /// `direct` when the press landed directly on `ji` rather than an outer `role="textbox"` wrapper.
     #[allow(clippy::too_many_arguments)]
-    pub(in crate::runtime) fn input_down(&mut self, ji: usize, (x, y): (f32, f32), down_at: f64, second: bool, link: Option<usize>, direct: bool, activation: Option<crate::PressActivation>) {
+    pub(in crate::runtime) fn input_down_impl(&mut self, ji: usize, (x, y): (f32, f32), down_at: f64, second: bool, link: Option<usize>, direct: bool, activation: Option<crate::PressActivation>) {
         let shift = self.kbd.held_mods.shift;
         let additive = self.is_additive_multi_caret_down(ji, false);
         let clicks = self.record_input_clicks(ji, (x, y), shift, false);
@@ -499,7 +499,7 @@ impl RuntimeCore {
 
     /// Touch down on text field `ji`: holds the press for active feedback and link tracking
     /// without moving focus, caret or selection until the finger lifts as a tap.
-    pub(in crate::runtime) fn input_touch_down(&mut self, ji: usize, (x, y): (f32, f32), down_at: f64, second: bool, link: Option<usize>) {
+    pub(in crate::runtime) fn input_touch_down_impl(&mut self, ji: usize, (x, y): (f32, f32), down_at: f64, second: bool, link: Option<usize>) {
         self.hold_input_press(ji, (x, y), down_at, second, link, 1, true, None);
     }
 
@@ -565,7 +565,7 @@ impl RuntimeCore {
         self.frame.queue.push(Action::Focus(path.to_string(), x, y));
     }
 
-    pub(in crate::runtime) fn input_drag(&mut self, x: f32, y: f32, drag_move: bool) {
+    pub(in crate::runtime) fn input_drag_impl(&mut self, x: f32, y: f32, drag_move: bool) {
         if !drag_move {
             return;
         }
@@ -604,7 +604,7 @@ impl RuntimeCore {
         crate::InputPress::new(crate::PointerPress { x, y }, pointer, offset, glyph_offset, mods, clicks)
     }
 
-    pub(in crate::runtime) fn focus_input(&mut self, app: &mut dyn AppDriver, path: String, x: f32, y: f32, one: &mut Tx) -> bool {
+    pub(in crate::runtime) fn focus_input_impl(&mut self, app: &mut dyn AppDriver, path: String, x: f32, y: f32, one: &mut Tx) -> bool {
         let step = if self.edit.input_click.steps.front().is_some_and(|(p, _)| *p == path) {
             self.edit.input_click.steps.pop_front().unwrap().1
         } else {

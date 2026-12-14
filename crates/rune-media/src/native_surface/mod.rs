@@ -41,6 +41,14 @@ mod importer_tests;
 pub mod linux;
 #[cfg(target_os = "macos")]
 pub mod macos;
+#[cfg(any(
+    not(all(target_arch = "wasm32", target_os = "unknown")),
+    all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"),
+    test
+))]
+mod metal;
+#[cfg(test)]
+mod metal_tests;
 #[cfg(test)]
 mod observer_tests;
 #[cfg(test)]
@@ -507,6 +515,7 @@ impl NativeSurface {
     /// Shows a decoded NV12 picture (`video::windows`), sampled in place once its fence reaches
     /// `value`.
     #[cfg(target_os = "windows")]
+    #[cfg_attr(not(feature = "windows-media"), allow(dead_code))]
     pub(crate) fn push_decoded(
         &self,
         planes: Arc<windows::DecodedPlanes>,

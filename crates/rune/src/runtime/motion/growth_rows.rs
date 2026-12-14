@@ -100,13 +100,19 @@ impl RuntimeCore {
         self.paint.row_dy.clear();
         self.paint.row_h.clear();
         self.paint.row_mask.clear();
+        self.paint.row_phase_pt.clear();
+        self.paint.row_after_phase_pt.clear();
+        self.paint.row_dy_exact.clear();
         self.paint.clear_row_lifts();
         self.motion.has_active_growth = false;
         if self.motion.stacks.is_empty() {
             if !self.scroll.fold_sections.is_empty() {
                 self.scroll.fold_sections.retain(|(row, section), _| {
                     self.tree.node_index.contains_key(row) && self.tree.node_index.contains_key(section)
-                        && self.motion.grows.get(row).is_some_and(|g| g.shutting_fold())
+                        && (self.motion.grows.get(row).is_some_and(|g| g.shutting_fold())
+                            || self.tree.node_index.get(row).is_some_and(|&ri| {
+                                self.paint.row_h_at(ri) > (self.tree.nodes[ri].target[3] - self.tree.nodes[ri].target[1]) + 0.5
+                            }))
                 });
             }
             if !self.motion.fold_headers.is_empty() {
@@ -118,13 +124,31 @@ impl RuntimeCore {
             self.apply_frozen_ride_dy(n_nodes, false);
             return;
         }
+        for stack in self.motion.stacks.values_mut() {
+            if !stack.shut_exits.is_empty() {
+                stack.shut_exits.retain(|id| {
+                    matches!(self.scene.phase(*id), Some(PresencePhase::Exiting { .. }))
+                });
+            }
+        }
         let mut emptied = Vec::new();
         let mut any_row_unsettled = false;
-        for (cid, stack) in &self.motion.stacks {
+        let mut stack_order = std::mem::take(&mut self.motion.order_scratch);
+        stack_order.clear();
+        stack_order.extend(
+            self.motion
+                .stacks
+                .keys()
+                .filter_map(|&cid| self.tree.node_index.get(&cid).copied().map(|ci| (ci, cid))),
+        );
+        if stack_order.len() > 1 {
+            stack_order.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        }
+        for &(ci, cid) in &stack_order {
+            let Some(stack) = self.motion.stacks.get(&cid) else { continue };
             if stack.moving || stack.growing || stack.slides.shifts().next().is_some() {
                 self.motion.has_active_growth = true;
             }
-            let Some(&ci) = self.tree.node_index.get(cid) else { continue };
             let Some(spec) = self.tree.nodes[ci].growth.as_deref().copied() else { continue };
             self.paint.ensure_growth_rows(n_nodes);
             // Rows live in the list's scene space: layout less `scene_before`.
@@ -137,25 +161,51 @@ impl RuntimeCore {
             let mut y = f64::from(stack.pad_top) - scene_before;
             let mut first_row = true;
             let mut settled_prefix = true;
+            let mut prefix_pt = stack.pinned_lead;
             for id in &stack.order {
-                let Some(g) = self.motion.grows.get(id) else { continue };
+                let after_add = stack.pinned_after.get(id).copied().unwrap_or(0.0);
+                let Some(g) = self.motion.grows.get(id) else {
+                    prefix_pt += after_add;
+                    continue;
+                };
                 if !first_row { y += f64::from(stack.gap); }
                 first_row = false;
                 let (mt, mb) = stack.row_margin(id, g.h);
+                let nested_d = if stack.nested_deficits.is_empty() {
+                    0.0
+                } else {
+                    stack.nested_deficits.get(id).copied().unwrap_or(0.0)
+                };
+                let presented_h64 = (f64::from(g.h) - nested_d).max(0.0);
+                let presented_h = presented_h64 as f32;
                 y += f64::from(mt);
                 let top_rel = f64::from(stack.tops.get(id).copied().unwrap_or(0.0)) - scene_before;
                 let cur = y;
                 if let Some(&ri) = self.tree.node_index.get(id) {
                     let target = self.tree.nodes[ri].target;
-                    let row_unsettled = (g.h - (target[3] - target[1])).abs() > 1e-4
+                    let row_unsettled = (presented_h - (target[3] - target[1])).abs() > 1e-4
                         || stack.row_margin_unsettled(id, g.h);
                     any_row_unsettled |= row_unsettled;
-                    let diff = (cur - top_rel) as f32;
+                    let diff64 = cur - top_rel;
+                    let diff = diff64 as f32;
                     if !(settled_prefix && origin != 0.0 && diff.abs() <= 1e-3) {
                         self.paint.row_dy[ri] += diff;
+                        if diff64 != 0.0 || !self.paint.row_dy_exact.is_empty() {
+                            self.paint.ensure_row_phases(n_nodes);
+                            self.paint.row_dy_exact[ri] += diff64;
+                        }
+                    }
+                    if prefix_pt != 0.0 {
+                        self.paint.ensure_row_phases(n_nodes);
+                        self.paint.row_phase_pt[ri] += prefix_pt;
+                    }
+                    prefix_pt += after_add;
+                    if prefix_pt != 0.0 {
+                        self.paint.ensure_row_phases(n_nodes);
+                        self.paint.row_after_phase_pt[ri] += prefix_pt;
                     }
                     settled_prefix &= !row_unsettled;
-                    self.paint.row_h[ri] = g.h;
+                    self.paint.row_h[ri] = presented_h;
                     let withheld = if g.streaming { (self.tree.nodes[ri].local.h - g.target).max(0.0) } else { 0.0 };
                     let rewrap = stack.pending_heights.contains_key(id) && self.tree.nodes[ri].local.h > g.h + 0.01;
                     let overflows = spec.edge.overflow && (g.streaming || g.paced());
@@ -208,22 +258,96 @@ impl RuntimeCore {
                     if lift > 0.0 {
                         self.paint.push_row_lift(ri, lift);
                     }
-                } else if g.h > 1e-4 || mt.abs() > 1e-4 || mb.abs() > 1e-4 {
-                    settled_prefix = false;
+                } else {
+                    prefix_pt += after_add;
+                    if presented_h > 1e-4 || mt.abs() > 1e-4 || mb.abs() > 1e-4 {
+                        settled_prefix = false;
+                    }
                 }
-                y = cur + f64::from(g.h) + f64::from(mb);
+                y = cur + presented_h64 + f64::from(mb);
             }
             // The stack itself presents the rows' heights, which scrolling follows.
             self.paint.row_h[ci] = (y + f64::from(stack.pad_bottom)) as f32;
             for (id, dy) in stack.slides.shifts() {
-                if let Some(&i) = self.tree.node_index.get(&id) { self.paint.row_dy[i] += dy; }
+                if let Some(&i) = self.tree.node_index.get(&id) {
+                    self.paint.row_dy[i] += dy;
+                    if dy != 0.0 || !self.paint.row_dy_exact.is_empty() {
+                        self.paint.ensure_row_phases(n_nodes);
+                        self.paint.row_dy_exact[i] += f64::from(dy);
+                    }
+                }
             }
         }
+        if any_row_unsettled || !self.paint.row_after_phase_pt.is_empty() {
+            let stack_count = stack_order.len();
+            for idx in 0..stack_count {
+                let mut cur = self.tree.nodes[stack_order[idx].0].parent();
+                while let Some(p) = cur {
+                    let pn = &self.tree.nodes[p];
+                    if pn.scroll.is_some() || pn.growth.is_some() {
+                        break;
+                    }
+                    if !pn.virtual_list() {
+                        let vertical = crate::runtime::commit::apply::node_stacks_forward_vertically(
+                            &self.commit.layout,
+                            pn,
+                        );
+                        if vertical
+                            && !stack_order[stack_count..].iter().any(|&(existing, _)| existing == p)
+                        {
+                            stack_order.push((p, pn.id));
+                        }
+                    }
+                    cur = pn.parent();
+                }
+            }
+            for idx in stack_count..stack_order.len() {
+                let p = stack_order[idx].0;
+                let mut cum_dy = 0.0f64;
+                let mut cum_phase = 0.0f64;
+                let mut ch = p + 1;
+                while ch < n_nodes && self.tree.nodes[ch].parent().is_some_and(|par| par >= p) {
+                    if self.tree.nodes[ch].parent() == Some(p) {
+                        let cn = &self.tree.nodes[ch];
+                        if cn.in_flow() && !self.is_exiting(cn.id) {
+                            if cum_dy.abs() > 1e-6 || cum_phase != 0.0 {
+                                self.paint.ensure_growth_rows(n_nodes);
+                                self.paint.row_dy[ch] += cum_dy as f32;
+                                self.paint.ensure_row_phases(n_nodes);
+                                self.paint.row_dy_exact[ch] += cum_dy;
+                                self.paint.row_phase_pt[ch] += cum_phase;
+                                self.paint.row_after_phase_pt[ch] += cum_phase;
+                            }
+                            let deficit = crate::runtime::commit::apply::compute_nested_growth_deficit(
+                                &self.tree.nodes,
+                                self.commit.memo.present_len,
+                                &self.commit.layout,
+                                &self.commit.virtuals,
+                                &self.motion,
+                                |nid| self.is_exiting(nid),
+                                ch,
+                            )
+                            .0;
+                            cum_dy -= deficit;
+                            cum_phase += self.subtree_pinned_after_delta(ch);
+                        }
+                    }
+                    ch += 1;
+                }
+            }
+        }
+        stack_order.clear();
+        self.motion.order_scratch = stack_order;
         // The height spring may finish before the presence fade. The row has left
         // stack.order (including its gap), but its retained paint must stay clipped.
         for id in self.scene.exiting() {
             if let Some(&i) = self.tree.node_index.get(id)
-                && self.tree.nodes[i].parent().is_some_and(|p| self.motion.stacks.contains_key(&self.tree.nodes[p].id))
+                && self.tree.nodes[i].parent().is_some_and(|p| {
+                    self.motion
+                        .stacks
+                        .get(&self.tree.nodes[p].id)
+                        .is_some_and(|stack| stack.shut_exits.contains(id))
+                })
                 && self.tree.nodes[i].in_flow()
                 && !self.motion.grows.contains_key(id)
             {
@@ -237,7 +361,10 @@ impl RuntimeCore {
         }
         self.scroll.fold_sections.retain(|(row, section), _| {
             self.tree.node_index.contains_key(row) && self.tree.node_index.contains_key(section)
-                && self.motion.grows.get(row).is_some_and(|g| g.shutting_fold())
+                && (self.motion.grows.get(row).is_some_and(|g| g.shutting_fold())
+                    || self.tree.node_index.get(row).is_some_and(|&ri| {
+                        self.paint.row_h_at(ri) > (self.tree.nodes[ri].target[3] - self.tree.nodes[ri].target[1]) + 0.5
+                    }))
         });
         // A fold's lifted contents (`GrowTrack::hide_above`) draw that far up inside it, all but
         // the header it shuts under.
@@ -245,29 +372,72 @@ impl RuntimeCore {
             let (ri, lift) = self.paint.row_lifts()[idx];
             let mut k = ri + 1;
             while k < n_nodes && self.tree.nodes[k].parent().is_some_and(|p| p >= ri) {
-                if self.tree.nodes[k].parent() == Some(ri) { self.paint.row_dy[k] -= lift; }
+                if self.tree.nodes[k].parent() == Some(ri) {
+                    self.paint.row_dy[k] -= lift;
+                    if !self.paint.row_dy_exact.is_empty() {
+                        self.paint.row_dy_exact[k] -= f64::from(lift);
+                    }
+                }
                 k += 1;
             }
             let header = self.motion.fold_headers.get(&self.tree.nodes[ri].id).and_then(|p| self.tree.path_ids.get(p.as_str())).and_then(|id| self.tree.node_index.get(id));
-            if let Some(&h) = header.filter(|&&h| h > ri && h < k) { self.paint.row_dy[h] += lift; }
+            if let Some(&h) = header.filter(|&&h| h > ri && h < k) {
+                self.paint.row_dy[h] += lift;
+                if !self.paint.row_dy_exact.is_empty() {
+                    self.paint.row_dy_exact[h] += f64::from(lift);
+                }
+            }
         }
         // `El::ride_bottom`: an element rides its growth row's presented bottom, never above
         // `min_top` (unless its layout already puts it there). Live rows at their layout move
         // nothing; exiting elements preserve the `ride_bottom` offset they held before exit start
         // so removing them mid-ride neither snaps them back nor pushes them with a shrinking row.
-        if any_row_unsettled {
+        let any_ride_phase = !self.paint.row_after_phase_pt.is_empty();
+        if any_row_unsettled || any_ride_phase {
             for i in 0..n_nodes {
                 use crate::el::RowBottom;
                 let Some(ride) = self.tree.nodes[i].cold.get().and_then(|c| c.ride_bottom) else { continue };
                 let id = self.tree.nodes[i].id;
                 if self.subtree_exiting(i) {
-                    if let Some(&frozen) = self.motion.ride_dy.get(&id) {
-                        self.paint.row_dy[i] += frozen;
+                    if any_row_unsettled
+                        && let Some(&frozen) = self.motion.ride_dy.get(&id)
+                    {
+                        let mut anc_dy = 0.0f64;
+                        let mut cur = self.tree.nodes[i].parent();
+                        while let Some(anc) = cur {
+                            if self.tree.nodes[anc].scroll.is_some()
+                                || (self.paint.row_h[anc] >= 0.0
+                                    && self.tree.nodes[anc].growth.is_none()
+                                    && !self.tree.nodes[anc].cold.get().is_some_and(|c| c.ride_bottom == Some(RowBottom::Stretch)))
+                            {
+                                break;
+                            }
+                            anc_dy += if !self.paint.row_dy_exact.is_empty() {
+                                self.paint.row_dy_exact_at(anc)
+                            } else {
+                                f64::from(self.paint.row_dy_at(anc))
+                            };
+                            cur = self.tree.nodes[anc].parent();
+                        }
+                        let rem64 = f64::from(frozen) - anc_dy;
+                        let rem = rem64 as f32;
+                        if rem.abs() > 1e-4 {
+                            self.paint.row_dy[i] += rem;
+                            if !self.paint.row_dy_exact.is_empty() {
+                                self.paint.row_dy_exact[i] += rem64;
+                            }
+                        }
                     }
                     continue;
                 }
                 let mut cur = self.tree.nodes[i].parent();
-                let mut applied = 0.0f32;
+                let mut applied: Option<f32> = None;
+                let mut carried_dy = if !self.paint.row_dy_exact.is_empty() {
+                    self.paint.row_dy_exact_at(i)
+                } else {
+                    f64::from(self.paint.row_dy_at(i))
+                };
+                let mut carried_phase = self.paint.row_phase_pt_at(i);
                 while let Some(anc) = cur {
                     if self.tree.nodes[anc].scroll.is_some() { break; }
                     if self.paint.row_h[anc] >= 0.0 && self.tree.nodes[anc].growth.is_none()
@@ -278,30 +448,53 @@ impl RuntimeCore {
                         let RowBottom::Move { min_top_bits } = ride else {
                             // Apply the row's actual displacement to the painted frame only.
                             // Its own children (including bottom riders) still use the row.
-                            if self.paint.row_h[i] < 0.0 {
+                            if any_row_unsettled && delta.abs() > 1e-4 && self.paint.row_h[i] < 0.0 {
                                 self.paint.row_h[i] = (self.tree.nodes[i].local.h + delta).max(0.0);
                             }
                             break;
                         };
-                        let min_top = f32::from_bits(min_top_bits);
-                        let local_y = self.tree.nodes[i].target[1] - self.tree.nodes[anc].target[1];
-                        let deficit = self.nested_growth_height_delta(i);
-                        let effective_layout_h = if deficit > 0.0 {
-                            (layout_h - deficit).max(self.paint.row_h[anc].min(layout_h)).max(0.0)
-                        } else {
-                            (layout_h - deficit).max(0.0)
-                        };
-                        let shift = (self.paint.row_h[anc] - effective_layout_h).max((min_top - local_y).min(0.0));
-                        if shift.abs() > 1e-4 {
-                            self.paint.row_dy[i] += shift;
-                            applied = shift;
+                        let phase_delta = (self.paint.row_after_phase_pt_at(anc) - self.paint.row_phase_pt_at(anc))
+                            - carried_phase;
+                        if phase_delta.abs() > 1e-9 {
+                            self.paint.ensure_row_phases(n_nodes);
+                            self.paint.row_phase_pt[i] += phase_delta;
+                        }
+                        if any_row_unsettled {
+                            let min_top = f32::from_bits(min_top_bits);
+                            let local_y = self.tree.nodes[i].target[1] - self.tree.nodes[anc].target[1];
+                            let deficit = self.nested_growth_height_delta(i);
+                            let effective_layout_h = if deficit > 0.0 {
+                                (layout_h - deficit).max(self.paint.row_h[anc].min(layout_h)).max(0.0)
+                            } else {
+                                (layout_h - deficit).max(0.0)
+                            };
+                            let total_shift64 = (f64::from(self.paint.row_h[anc]) - f64::from(effective_layout_h))
+                                .max(f64::from((min_top - local_y).min(0.0)));
+                            let shift64 = total_shift64 - carried_dy;
+                            let shift = shift64 as f32;
+                            if shift.abs() > 1e-4 {
+                                self.paint.row_dy[i] += shift;
+                                if !self.paint.row_dy_exact.is_empty() || phase_delta.abs() > 1e-9 {
+                                    self.paint.ensure_row_phases(n_nodes);
+                                    self.paint.row_dy_exact[i] += shift64;
+                                }
+                            }
+                            if total_shift64.abs() > 1e-4 || carried_dy.abs() > 1e-4 {
+                                applied = Some(total_shift64 as f32);
+                            }
                         }
                         break;
                     }
+                    carried_dy += if !self.paint.row_dy_exact.is_empty() {
+                        self.paint.row_dy_exact_at(anc)
+                    } else {
+                        f64::from(self.paint.row_dy_at(anc))
+                    };
+                    carried_phase += self.paint.row_phase_pt_at(anc);
                     cur = self.tree.nodes[anc].parent();
                 }
-                if applied != 0.0 {
-                    self.motion.ride_dy.insert(id, applied);
+                if let Some(total) = applied {
+                    self.motion.ride_dy.insert(id, total);
                 } else {
                     self.motion.ride_dy.remove(&id);
                 }
@@ -332,6 +525,9 @@ impl RuntimeCore {
                 if !keep_live {
                     self.paint.ensure_growth_rows(n_nodes);
                     self.paint.row_dy[i] += dy;
+                    if !self.paint.row_dy_exact.is_empty() {
+                        self.paint.row_dy_exact[i] += f64::from(dy);
+                    }
                 }
                 return true;
             }
@@ -340,25 +536,27 @@ impl RuntimeCore {
         self.motion.ride_dy = ride_dy;
     }
 
-    /// Signed height deficit (`layout_h - presented_h`) of non-virtual nested growth stacks inside
-    /// node `root`'s live in-flow subtree (including `root` itself when it is a growth stack).
-    /// Positive values represent unrevealed (growing) height; negative values represent extra
-    /// (collapsing/closing) height. Vertical containers sum child deficits while horizontal and
-    /// parallel containers combine siblings via their extreme vertical contributions instead of
-    /// summing side-by-side stacks. Traversal stops at nested scrollports, virtual lists
-    /// (including scrollport growth rows), and exiting subtrees.
+    /// Signed height deficit (`layout_h - presented_h`) of nested growth stacks (including
+    /// vertical growth-row virtual lists) inside node `root`'s live in-flow subtree.
     fn nested_growth_height_delta(&self, root: usize) -> f32 {
-        fn stacks_vertically(rt: &RuntimeCore, node: &Node) -> bool {
-            let style = rt.commit.layout.style(node.taffy);
-            match style.display() {
-                taffy::style::Display::Flex => matches!(
-                    style.flex_direction(),
-                    taffy::style::FlexDirection::Column | taffy::style::FlexDirection::ColumnReverse
-                ),
-                taffy::style::Display::Block => true,
-                _ => false,
-            }
-        }
+        crate::runtime::commit::apply::compute_nested_growth_deficit(
+            &self.tree.nodes,
+            self.commit.memo.present_len,
+            &self.commit.layout,
+            &self.commit.virtuals,
+            &self.motion,
+            |nid| self.is_exiting(nid),
+            root,
+        )
+        .0 as f32
+    }
+
+    /// Aggregate causal pinned-growth phase (`pinned_lead + sum(pinned_after)`) across top-most
+    /// live in-flow vertical growth stacks at or under `root`, stopping at nested scrollports,
+    /// non-growth virtual lists, and exiting subtrees. Vertical containers sum child phases while
+    /// horizontal/parallel containers compare `max(cur_h) - max(prev_h)` across live in-flow
+    /// children so neither overtaking nor side-by-side stacks overcount.
+    fn subtree_pinned_after_delta(&self, root: usize) -> f64 {
         fn skip_subtree(nodes: &[Node], idx: usize, limit: usize) -> usize {
             let mut end = idx + 1;
             while end < limit && nodes[end].parent().is_some_and(|p| p >= idx) {
@@ -366,64 +564,64 @@ impl RuntimeCore {
             }
             end
         }
-        fn combine_children(rt: &RuntimeCore, nodes: &[Node], parent_idx: usize, limit: usize) -> (f32, usize) {
-            let vertical = stacks_vertically(rt, &nodes[parent_idx]);
-            let mut sum = 0.0f32;
-            let mut max_pos = 0.0f32;
-            let mut min_neg = 0.0f32;
-            let mut k = parent_idx + 1;
-            while k < limit && nodes[k].parent().is_some_and(|p| p >= parent_idx) {
-                let (u, next_k) = visit(rt, nodes, k, limit);
-                if vertical {
-                    sum += u;
+        fn visit(core: &RuntimeCore, idx: usize, limit: usize) -> (f64, usize) {
+            let nodes = &core.tree.nodes;
+            let node = &nodes[idx];
+            let non_growth_virtual = node.virtual_list()
+                && !core
+                    .commit
+                    .virtuals
+                    .get(node.path.as_str())
+                    .is_some_and(crate::el::virtual_list::VirtualList::uses_growth_rows);
+            if !node.in_flow()
+                || node.scroll.is_some()
+                || non_growth_virtual
+                || core.is_exiting(node.id)
+            {
+                return (0.0, skip_subtree(nodes, idx, limit));
+            }
+            if node.growth.is_some()
+                && let Some(stack) = core.motion.stacks.get(&node.id)
+            {
+                let phase = stack.pinned_lead + stack.pinned_after.values().copied().sum::<f64>();
+                return (phase, skip_subtree(nodes, idx, limit));
+            }
+            let vertical = crate::runtime::commit::apply::node_stacks_vertically(
+                &core.commit.layout,
+                node,
+            );
+            let mut sum = 0.0f64;
+            let mut max_cur_h = 0.0f64;
+            let mut max_prev_h = 0.0f64;
+            let mut k = idx + 1;
+            while k < limit && nodes[k].parent().is_some_and(|p| p >= idx) {
+                let child = &nodes[k];
+                let in_flow_live = child.in_flow() && !core.is_exiting(child.id);
+                let cur_h = if !vertical && in_flow_live {
+                    f64::from(child.local.h.max(0.0))
                 } else {
-                    max_pos = max_pos.max(u);
-                    min_neg = min_neg.min(u);
+                    0.0
+                };
+                let (phase, next_k) = visit(core, k, limit);
+                if vertical {
+                    sum += phase;
+                } else if in_flow_live {
+                    let prev_h = (cur_h - phase).max(0.0);
+                    max_cur_h = max_cur_h.max(cur_h);
+                    max_prev_h = max_prev_h.max(prev_h);
                 }
                 k = next_k;
             }
-            let combined = if vertical { sum } else { max_pos + min_neg };
+            let combined = if vertical { sum } else { max_cur_h - max_prev_h };
+            let combined = if combined.abs() <= 1e-9 { 0.0 } else { combined };
             (combined, k)
         }
-        fn visit(rt: &RuntimeCore, nodes: &[Node], idx: usize, limit: usize) -> (f32, usize) {
-            let node = &nodes[idx];
-            if !node.in_flow() || node.scroll.is_some() || node.virtual_list() || rt.is_exiting(node.id) {
-                return (0.0, skip_subtree(nodes, idx, limit));
-            }
-            if node.growth.is_some() && rt.paint.row_h[idx] >= 0.0 {
-                let layout_h = (node.target[3] - node.target[1]).max(0.0);
-                let stack_delta = layout_h - rt.paint.row_h[idx];
-                let mut extra = 0.0f32;
-                let mut k = idx + 1;
-                while k < limit && nodes[k].parent().is_some_and(|p| p >= idx) {
-                    let row = &nodes[k];
-                    if row.parent() == Some(idx)
-                        && row.in_flow()
-                        && row.scroll.is_none()
-                        && !row.virtual_list()
-                        && !rt.is_exiting(row.id)
-                    {
-                        let own = if rt.paint.row_h[k] >= 0.0 {
-                            (row.target[3] - row.target[1]).max(0.0) - rt.paint.row_h[k]
-                        } else {
-                            0.0
-                        };
-                        let (nested, next_k) = combine_children(rt, nodes, k, limit);
-                        if nested > 0.0 {
-                            extra += (nested - own.max(0.0)).max(0.0);
-                        } else if nested < 0.0 {
-                            extra += (nested - own.min(0.0)).min(0.0);
-                        }
-                        k = next_k;
-                    } else {
-                        k = skip_subtree(nodes, k, limit);
-                    }
-                }
-                return (stack_delta + extra, k);
-            }
-            combine_children(rt, nodes, idx, limit)
+        let nodes = &self.tree.nodes;
+        if self.motion.stacks.is_empty() || root >= nodes.len() {
+            return 0.0;
         }
-        visit(self, &self.tree.nodes, root, self.tree.nodes.len()).0
+        let limit = skip_subtree(nodes, root, nodes.len());
+        visit(self, root, limit).0
     }
 
     /// Something inside row `ri` is leaving. Leaving nodes follow the ones that stay, so they

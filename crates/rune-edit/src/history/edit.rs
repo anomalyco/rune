@@ -56,10 +56,20 @@ impl TextEdit {
     /// Text bytes `at..at + len` become `with`, and the rest of the document `meta`.
     fn restore(&mut self, (at, len, with): (usize, usize, &str), meta: &Meta, shifts: &[TransformShift], reverse: bool) {
         if &self.text[at..at + len] != with {
-            let prev_hash = secure::fx_hash_bytes(self.text.as_bytes());
+            let prefix_aligned = at & !7;
+            let h_prefix = secure::fx_hash_aligned_prefix(&self.text.as_bytes()[..prefix_aligned]);
+            let prev_hash = secure::fx_hash_from_prefix(
+                h_prefix,
+                &self.text.as_bytes()[prefix_aligned..],
+                self.text.len(),
+            );
             self.text.replace_range(at..at + len, with);
-            let new_hash = secure::fx_hash_bytes(self.text.as_bytes());
-            self.content_rev.bump_splice(prev_hash, new_hash, at, len, with.len());
+            let new_hash = secure::fx_hash_from_prefix(
+                h_prefix,
+                &self.text.as_bytes()[prefix_aligned..],
+                self.text.len(),
+            );
+            self.content_rev.bump_splice(prev_hash, new_hash, at, len, with.len(), self.text.len());
         }
         self.shift_display_transforms_for_restore((at, len, with.len()), shifts, reverse);
         self.anchor = meta.anchor;

@@ -1,4 +1,4 @@
-use rune::{Cx, El, Env, Key, KeyEvent, Mods, PhysicalInput, Runtime, TextEdit, col};
+use rune::{Color, Cx, El, Env, FrameSnapshot, Key, KeyEvent, Mods, PaintCommand, PhysicalInput, Runtime, TextEdit, col};
 
 use super::{CodeEditor, CodeView, FoldRange, GutterEvent, GutterPhase, LineNumberGutter, PAD_Y, toggle_fold};
 use crate::line_selection::{Column, LineEffect, LineEvent, LineSelection, Lines};
@@ -37,6 +37,40 @@ fn click_point<S: 'static>(rt: &mut Runtime<S>, x: f32, y: f32) {
     rt.frame(1.0 / 60.0);
     rt.pointer_up(x, y);
     settle(rt);
+}
+
+fn drag_points<S: 'static>(rt: &mut Runtime<S>, from: (f32, f32), to: (f32, f32)) {
+    rt.pointer_down(from.0, from.1);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_move(to.0, to.1);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_up(to.0, to.1);
+    settle(rt);
+}
+
+fn gutter_number_color(snap: &FrameSnapshot, row: usize) -> Color {
+    let mut colors = snap.commands.iter().filter_map(|cmd| match cmd {
+        PaintCommand::Text(r) if r.key.as_deref() == Some("gutter-numbers") && r.line_index == row => Some(r.color),
+        _ => None,
+    });
+    let first = colors.next().unwrap_or_else(|| panic!("missing gutter-numbers run at visual row {row}"));
+    assert!(colors.all(|c| c == first), "non-uniform ink on gutter-numbers row {row}");
+    first
+}
+
+fn assert_active_band<S: 'static>(rt: &mut Runtime<S>, k: &Kit, line_px: f32, row: usize, span: usize, adj: &[usize]) {
+    let snap = rt.frame_snapshot(0.0).snapshot;
+    let gy = find_el(rt, "gutter").expect("gutter").rect[1] + PAD_Y + row as f32 * line_px;
+    let cy = find_el(rt, "code-pane").expect("code-pane").rect[1] + PAD_Y + row as f32 * line_px;
+    let ga = find_el(rt, "gutter-active-line").expect("gutter-active-line").rect;
+    let ca = find_el(rt, "active-line").expect("active-line").rect;
+    let h = span as f32 * line_px;
+    assert!((ga[1] - gy).abs() < 0.5 && (ga[3] - h).abs() < 0.5, "gutter-active-line={ga:?} want y={gy} h={h}");
+    assert!((ca[1] - cy).abs() < 0.5 && (ca[3] - h).abs() < 0.5, "active-line={ca:?} want y={cy} h={h}");
+    assert_eq!(gutter_number_color(&snap, row), k.c.text_base, "active row {row} must paint with text_base");
+    for &r in adj {
+        assert_eq!(gutter_number_color(&snap, r), k.c.text_faint, "adjacent row {r} must paint with text_faint");
+    }
 }
 
 #[test]
@@ -754,4 +788,191 @@ fn code_editor_gutter_press_clears_and_restores_multi_caret_selections() {
     settle(&mut rt);
     assert_eq!(rt.state.code.carets(), before_carets, "cancel after drag must restore full multi-caret state");
     assert_eq!(rt.state.sel_events, 5);
+}
+
+#[test]
+fn code_editor_active_line_tracks_gutter_selection_drag_shift_triple_click_and_line_endings() {
+    fn view(code: &TextEdit, _: &mut Cx<TextEdit>) -> El {
+        let k = Kit::neutral(true);
+        CodeEditor::new(code).width(Some(320.0)).rows(5).on_edit(|e: &mut TextEdit| e).build(&k).key("ed")
+    }
+
+    let k = Kit::neutral(true);
+    let line_px = k.ty.mono.line_px();
+    let mut rt = Runtime::new(TextEdit::new("alpha\nbeta\ngamma\ndelta"), view, (360.0, 260.0), Env::new(true, 1.0));
+    settle(&mut rt);
+
+    let g = find_el(&rt, "gutter").expect("gutter").rect;
+    let [p0, p1, p2, p3] = [0, 1, 2, 3].map(|r| gutter_row_point(g, PAD_Y, line_px, r));
+
+    // 1a. Single-line gutter click on row 2 and final line without trailing '\n'.
+    click_point(&mut rt, p2.0, p2.1);
+    assert_eq!(rt.state.selected(), "gamma\n");
+    assert_active_band(&mut rt, &k, line_px, 2, 1, &[1, 3]);
+    click_point(&mut rt, p3.0, p3.1);
+    assert_eq!(rt.state.selected(), "delta");
+    assert_active_band(&mut rt, &k, line_px, 3, 1, &[2]);
+
+    // 2. Downward drag 0 -> 2, upward drag 2 -> 0, Shift+click below & above anchor, and cancel rollback.
+    drag_points(&mut rt, p0, p2);
+    assert_eq!(rt.state.selected(), "alpha\nbeta\ngamma\n");
+    assert_active_band(&mut rt, &k, line_px, 2, 1, &[1, 3]);
+    drag_points(&mut rt, p2, p0);
+    assert_eq!((rt.state.anchor, rt.state.focus), (17, 0));
+    assert_active_band(&mut rt, &k, line_px, 0, 1, &[1]);
+
+    click_point(&mut rt, p1.0, p1.1);
+    rt.physical_input(PhysicalInput::Modifiers(Mods::SHIFT));
+    click_point(&mut rt, p2.0, p2.1);
+    assert_eq!(rt.state.selected(), "beta\ngamma\n");
+    assert_active_band(&mut rt, &k, line_px, 2, 1, &[1, 3]);
+    click_point(&mut rt, p0.0, p0.1);
+    assert_eq!(rt.state.selected(), "alpha\nbeta\n");
+    assert_active_band(&mut rt, &k, line_px, 0, 1, &[1]);
+    rt.physical_input(PhysicalInput::Modifiers(Mods::NONE));
+
+    click_point(&mut rt, p1.0, p1.1);
+    rt.pointer_down(p0.0, p0.1);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_move(p2.0, p2.1);
+    rt.frame(1.0 / 60.0);
+    assert_active_band(&mut rt, &k, line_px, 2, 1, &[1, 3]);
+    rt.cancel_pointer();
+    settle(&mut rt);
+    assert_eq!((rt.state.anchor, rt.state.focus), (6, 11));
+    assert_active_band(&mut rt, &k, line_px, 1, 1, &[0, 2]);
+
+    // 3. Triple-click inside "input" selects "beta\n" on row 1; extending 1 byte to "beta\ng" advances to row 2.
+    rt.frame(1.0);
+    let in_rect = find_el(&rt, "input").expect("input").rect;
+    let beta_pt = (in_rect[0] + 10.0, in_rect[1] + 1.5 * line_px);
+    rt.pointer_move(beta_pt.0, beta_pt.1);
+    for _ in 0..3 {
+        rt.pointer_down(beta_pt.0, beta_pt.1);
+        rt.pointer_up(beta_pt.0, beta_pt.1);
+        rt.frame(1.0 / 60.0);
+    }
+    settle(&mut rt);
+    assert_eq!(rt.state.selected(), "beta\n");
+    assert_active_band(&mut rt, &k, line_px, 1, 1, &[0, 2]);
+    rt.key(KeyEvent { key: Key::Right, mods: Mods::SHIFT });
+    settle(&mut rt);
+    assert_eq!(rt.state.selected(), "beta\ng");
+    assert_active_band(&mut rt, &k, line_px, 2, 1, &[1, 3]);
+
+    // 1b. Empty middle line and CRLF line endings stay on the selected row.
+    rt.update(|s, _| *s = TextEdit::new("a\n\nb"));
+    settle(&mut rt);
+    let g = find_el(&rt, "gutter").expect("gutter").rect;
+    let p1 = gutter_row_point(g, PAD_Y, line_px, 1);
+    click_point(&mut rt, p1.0, p1.1);
+    assert_eq!(rt.state.selected(), "\n");
+    assert_active_band(&mut rt, &k, line_px, 1, 1, &[0, 2]);
+
+    rt.update(|s, _| *s = TextEdit::new("a\r\nb\r\nc"));
+    settle(&mut rt);
+    let g = find_el(&rt, "gutter").expect("gutter").rect;
+    let [c0, c1] = [0, 1].map(|r| gutter_row_point(g, PAD_Y, line_px, r));
+    click_point(&mut rt, c0.0, c0.1);
+    assert_eq!(rt.state.selected(), "a\r\n");
+    assert_active_band(&mut rt, &k, line_px, 0, 1, &[1]);
+    click_point(&mut rt, c1.0, c1.1);
+    assert_eq!(rt.state.selected(), "b\r\n");
+    assert_active_band(&mut rt, &k, line_px, 1, 1, &[0, 2]);
+}
+
+#[test]
+fn code_editor_active_line_handles_soft_wrap_folds_and_display_transforms() {
+    struct FoldState {
+        code: TextEdit,
+        folds: Vec<FoldRange>,
+    }
+    fn fold_view(s: &FoldState, _: &mut Cx<FoldState>) -> El {
+        let k = Kit::neutral(true);
+        CodeEditor::new(&s.code)
+            .width(Some(220.0))
+            .wrap(true)
+            .rows(10)
+            .first_line(100)
+            .folds(&s.folds)
+            .on_edit(|st: &mut FoldState| &mut st.code)
+            .on_fold_toggle(|st: &mut FoldState, line, _| { let _ = toggle_fold(&mut st.folds, line); })
+            .build(&k)
+            .key("ed")
+    }
+    fn plain_view(code: &TextEdit, _: &mut Cx<TextEdit>) -> El {
+        let k = Kit::neutral(true);
+        CodeEditor::new(code).width(Some(320.0)).rows(6).on_edit(|e: &mut TextEdit| e).build(&k).key("ed")
+    }
+
+    let k = Kit::neutral(true);
+    let line_px = k.ty.mono.line_px();
+    let line0 = "let very_long_wrapped_line = compute_value(alpha, beta, gamma, delta);";
+    let src = [line0, "fn folded() {", "    step_one();", "}", "after();", "tail()"].join("\n");
+    let mut rt = Runtime::new(
+        FoldState { code: TextEdit::new(&src), folds: vec![FoldRange::collapsed(1, 3)] },
+        fold_view,
+        (260.0, 360.0),
+        Env::new(true, 1.0),
+    );
+    settle(&mut rt);
+
+    let nums = find_text(&rt, "gutter-numbers");
+    let rows: Vec<&str> = nums.split('\n').collect();
+    let wrapped_rows = rows.iter().position(|&r| r == "101").expect("101");
+    let row_104 = rows.iter().position(|&r| r == "104").expect("104");
+    assert!(wrapped_rows >= 2 && row_104 == wrapped_rows + 1);
+
+    let g = find_el(&rt, "gutter").expect("gutter").rect;
+    let p_cont = gutter_row_point(g, PAD_Y, line_px, 1);
+    let p_fold_hdr = gutter_row_point(g, PAD_Y, line_px, wrapped_rows);
+
+    // 4. Soft-wrapped line selection spans all wrapped rows; collapsed fold stays on header "101", then expands cleanly.
+    click_point(&mut rt, p_cont.0, p_cont.1);
+    assert_eq!(rt.state.code.selected(), format!("{line0}\n"));
+    assert_active_band(&mut rt, &k, line_px, 0, wrapped_rows, &[wrapped_rows]);
+
+    click_point(&mut rt, p_fold_hdr.0, p_fold_hdr.1);
+    assert_eq!(rt.state.code.selected(), "fn folded() {\n    step_one();\n}\n");
+    assert_active_band(&mut rt, &k, line_px, wrapped_rows, 1, &[0, row_104]);
+
+    rt.update(|s, _| { assert!(toggle_fold(&mut s.folds, 1)); });
+    settle(&mut rt);
+    assert_active_band(&mut rt, &k, line_px, wrapped_rows + 2, 1, &[wrapped_rows + 1, wrapped_rows + 3]);
+    click_point(&mut rt, p_fold_hdr.0, p_fold_hdr.1);
+    assert_eq!(rt.state.code.selected(), "fn folded() {\n");
+    assert_active_band(&mut rt, &k, line_px, wrapped_rows, 1, &[0, wrapped_rows + 1]);
+
+    // 5. Direct TextEdit::set_concealed / set_replacements transform parity (!has_folds).
+    let mut concealed = TextEdit::new("top\nhidden1\nhidden2\nmid\ntail");
+    let h0 = concealed.text.find("hidden1").unwrap();
+    let m0 = concealed.text.find("mid").unwrap();
+    let t0 = concealed.text.find("tail").unwrap();
+    concealed.set_concealed([h0..m0]);
+    concealed.set_selection(m0, t0);
+    let mut rt2 = Runtime::new(concealed, plain_view, (360.0, 260.0), Env::new(true, 1.0));
+    settle(&mut rt2);
+    assert_eq!(find_text(&rt2, "gutter-numbers"), "1\n2\n3");
+    assert_active_band(&mut rt2, &k, line_px, 1, 1, &[0, 2]);
+    rt2.update(|s, _| s.set_selection(m0, t0 + 1));
+    settle(&mut rt2);
+    assert_active_band(&mut rt2, &k, line_px, 2, 1, &[1]);
+
+    rt2.update(|s, _| {
+        *s = TextEdit::new("alpha\nbeta\ngamma");
+        s.set_replacements([(0..5, "L0\nL1")]);
+        s.set_selection(6, 11);
+    });
+    settle(&mut rt2);
+    assert_eq!(find_text(&rt2, "gutter-numbers"), "1\n2\n3\n4");
+    assert_active_band(&mut rt2, &k, line_px, 2, 1, &[1, 3]);
+
+    rt2.update(|s, _| {
+        *s = TextEdit::new("alpha\nbeta\ngamma");
+        s.set_replacements([(6..11, "BETA\n")]);
+        s.set_selection(6, 11);
+    });
+    settle(&mut rt2);
+    assert_eq!(find_text(&rt2, "gutter-numbers"), "1\n2\n3");
+    assert_active_band(&mut rt2, &k, line_px, 1, 1, &[0, 2]);
 }

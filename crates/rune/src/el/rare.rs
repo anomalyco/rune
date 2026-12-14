@@ -480,91 +480,167 @@ impl std::ops::DerefMut for ElColdSlot {
     }
 }
 
-/// An element's optional sibling key (`El::key`), stored as `Option<Rc<str>>` so memo/region
-/// reuse and flatten move or clone keys in O(1) with zero heap allocations, carrying its caller
-/// source location in debug builds within the same three-word inline footprint (`24` bytes on
-/// 64-bit, `12` bytes on 32-bit) so `size_of::<El>() == 160` on 64-bit in both debug and release
-/// without allocating `ElCold`.
+/// Maximum inline UTF-8 key bytes stored directly inside [`ElKey`] (`15 B` in debug 64-bit
+/// alongside `Location`, `22 B` in release 64-bit; `7 B` / `10 B` on 32-bit/`wasm32`).
+#[cfg(debug_assertions)]
+pub(crate) const EL_KEY_INLINE_CAP: usize = crate::runtime::NodeKey::INLINE_CAP;
+#[cfg(all(not(debug_assertions), target_pointer_width = "64"))]
+pub(crate) const EL_KEY_INLINE_CAP: usize = 22;
+#[cfg(all(not(debug_assertions), not(target_pointer_width = "64")))]
+pub(crate) const EL_KEY_INLINE_CAP: usize = 10;
+
+#[cfg(not(debug_assertions))]
+#[derive(Clone)]
+enum ElKeyRepr { None, Shared(Rc<str>), Inline { len: u8, buf: [u8; EL_KEY_INLINE_CAP] } }
+#[cfg(not(debug_assertions))]
+#[inline(always)]
+fn el_key_inline_str(len: u8, buf: &[u8; EL_KEY_INLINE_CAP]) -> &str { std::str::from_utf8(&buf[..(len as usize).min(EL_KEY_INLINE_CAP)]).unwrap_or("") }
+#[cfg(not(debug_assertions))]
+#[inline]
+fn el_key_inline_repr(key: &str) -> ElKeyRepr {
+    debug_assert!(key.len() <= EL_KEY_INLINE_CAP);
+    let mut buf = [0u8; EL_KEY_INLINE_CAP];
+    buf[..key.len()].copy_from_slice(key.as_bytes());
+    ElKeyRepr::Inline { len: key.len() as u8, buf }
+}
+
+/// Optional sibling key (`El::key`), storing short UTF-8 keys inline and longer or memo-shared
+/// keys as `Rc<str>` within a three-word footprint (`24 B` on 64-bit, `12 B` on 32-bit) so
+/// `size_of::<El>() == 160` in both debug (carrying caller `Location`) and release.
 #[derive(Clone)]
 pub(crate) struct ElKey {
-    text: Option<Rc<str>>,
+    #[cfg(debug_assertions)]
+    inner: crate::runtime::NodeKey,
     #[cfg(debug_assertions)]
     source: Option<&'static std::panic::Location<'static>>,
     #[cfg(not(debug_assertions))]
-    _pad: usize,
+    repr: ElKeyRepr,
 }
 
 const _: () = assert!(std::mem::size_of::<ElKey>() == std::mem::size_of::<Option<String>>());
 
 impl ElKey {
-    pub(crate) const NONE: Self = Self {
-        text: None,
-        #[cfg(debug_assertions)]
-        source: None,
-        #[cfg(not(debug_assertions))]
-        _pad: 0,
-    };
+    #[cfg(test)]
+    pub(crate) const INLINE_CAP: usize = EL_KEY_INLINE_CAP;
+    #[cfg(debug_assertions)]
+    pub(crate) const NONE: Self = Self { inner: crate::runtime::NodeKey::NONE, source: None };
+    #[cfg(not(debug_assertions))]
+    pub(crate) const NONE: Self = Self { repr: ElKeyRepr::None };
 
     #[inline(always)]
     pub(crate) fn as_deref(&self) -> Option<&str> {
-        self.text.as_deref()
+        #[cfg(debug_assertions)] { self.inner.as_deref() }
+        #[cfg(not(debug_assertions))]
+        match &self.repr { ElKeyRepr::None => None, ElKeyRepr::Shared(rc) => Some(rc), ElKeyRepr::Inline { len, buf } => Some(el_key_inline_str(*len, buf)) }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn shared_rc(&self) -> Option<Rc<str>> {
+        #[cfg(debug_assertions)] { self.inner.shared_rc() }
+        #[cfg(not(debug_assertions))]
+        match &self.repr { ElKeyRepr::Shared(rc) => Some(Rc::clone(rc)), _ => None }
     }
 
     #[cfg(test)]
     #[inline(always)]
-    pub(crate) fn rc(&self) -> Option<&Rc<str>> {
-        self.text.as_ref()
+    pub(crate) fn is_inline(&self) -> bool {
+        #[cfg(debug_assertions)] { self.inner.is_inline() }
+        #[cfg(not(debug_assertions))] { matches!(self.repr, ElKeyRepr::Inline { .. }) }
+    }
+
+    /// Borrows the key slice only when backed by a heap `Rc<str>` (`None` for `NONE` / inline).
+    #[inline(always)]
+    pub(crate) fn shared_str(&self) -> Option<&str> {
+        #[cfg(debug_assertions)] { self.inner.shared_str() }
+        #[cfg(not(debug_assertions))]
+        match &self.repr { ElKeyRepr::Shared(rc) => Some(rc), _ => None }
     }
 
     #[inline]
-    pub(crate) fn to_string_opt(&self) -> Option<String> {
-        self.text.as_deref().map(str::to_owned)
-    }
+    pub(crate) fn to_string_opt(&self) -> Option<String> { self.as_deref().map(str::to_owned) }
 
+    /// Moves into a compact [`NodeKey`] for `flatten_owned`, preserving inline and `Rc<str>` keys.
     #[inline]
-    pub(crate) fn into_rc(self) -> Option<Rc<str>> {
-        self.text
+    pub(crate) fn take_node_key(&mut self) -> crate::runtime::NodeKey {
+        #[cfg(debug_assertions)] { std::mem::replace(&mut self.inner, crate::runtime::NodeKey::NONE) }
+        #[cfg(not(debug_assertions))]
+        match std::mem::replace(&mut self.repr, ElKeyRepr::None) {
+            ElKeyRepr::None => crate::runtime::NodeKey::NONE,
+            ElKeyRepr::Shared(rc) => crate::runtime::NodeKey::from_rc(rc),
+            ElKeyRepr::Inline { len, buf } => crate::runtime::NodeKey::from_str(el_key_inline_str(len, &buf)),
+        }
     }
 
+    /// Clones into a compact [`NodeKey`] for `flatten_ref` with zero heap allocs for inline/`Rc`.
     #[inline]
-    pub(crate) fn clone_rc(&self) -> Option<Rc<str>> {
-        self.text.clone()
+    pub(crate) fn to_node_key(&self) -> crate::runtime::NodeKey {
+        #[cfg(debug_assertions)] { self.inner.clone() }
+        #[cfg(not(debug_assertions))]
+        match &self.repr {
+            ElKeyRepr::None => crate::runtime::NodeKey::NONE,
+            ElKeyRepr::Shared(rc) => crate::runtime::NodeKey::from_rc(Rc::clone(rc)),
+            ElKeyRepr::Inline { len, buf } => crate::runtime::NodeKey::from_str(el_key_inline_str(*len, buf)),
+        }
     }
 
-    /// Takes the shared key text while preserving any debug caller location on `self` (for `Built::new`).
+    /// Takes the key as `Option<Rc<str>>` while preserving any debug caller location (for `Built::new`).
     #[inline]
     pub(crate) fn take_rc(&mut self) -> Option<Rc<str>> {
-        self.text.take()
+        #[cfg(debug_assertions)] { std::mem::replace(&mut self.inner, crate::runtime::NodeKey::NONE).into_rc() }
+        #[cfg(not(debug_assertions))]
+        match std::mem::replace(&mut self.repr, ElKeyRepr::None) {
+            ElKeyRepr::None => None, ElKeyRepr::Shared(rc) => Some(rc),
+            ElKeyRepr::Inline { len, buf } => Some(Rc::from(el_key_inline_str(len, &buf))),
+        }
+    }
+
+    /// Sets the key from an [`IntoMemoKey`], storing short non-`Rc` keys inline with zero allocs.
+    #[cfg_attr(debug_assertions, track_caller)]
+    #[inline]
+    pub(crate) fn set_from_memo_key(&mut self, key: impl crate::memo::IntoMemoKey) {
+        match key.try_into_rc_str() {
+            Ok(rc) => self.set_rc(rc),
+            Err(key) => {
+                let s = key.memo_key_str();
+                if s.len() <= EL_KEY_INLINE_CAP { self.set_inline_str(s); } else { self.set_rc(key.into_rc_str()); }
+            }
+        }
+    }
+
+    #[cfg_attr(debug_assertions, track_caller)]
+    #[inline]
+    fn set_inline_str(&mut self, key: &str) {
+        #[cfg(debug_assertions)] { self.inner = crate::runtime::NodeKey::from_str(key); self.source = Some(std::panic::Location::caller()); }
+        #[cfg(not(debug_assertions))] { self.repr = el_key_inline_repr(key); }
     }
 
     /// Sets the shared key text and, in debug builds, records the caller location.
     #[cfg_attr(debug_assertions, track_caller)]
     #[inline]
     pub(crate) fn set_rc(&mut self, key: Rc<str>) {
-        self.text = Some(key);
-        #[cfg(debug_assertions)]
-        {
-            self.source = Some(std::panic::Location::caller());
-        }
+        #[cfg(debug_assertions)] { self.inner = crate::runtime::NodeKey::from_rc(key); self.source = Some(std::panic::Location::caller()); }
+        #[cfg(not(debug_assertions))] { self.repr = ElKeyRepr::Shared(key); }
     }
 
     /// Sets the key text without altering any recorded debug caller location.
     #[inline]
     pub(crate) fn set_text(&mut self, key: String) {
-        self.text = Some(Rc::from(key));
+        #[cfg(debug_assertions)] { self.inner = crate::runtime::NodeKey::from_str(&key); }
+        #[cfg(not(debug_assertions))]
+        { self.repr = if key.len() <= EL_KEY_INLINE_CAP { el_key_inline_repr(&key) } else { ElKeyRepr::Shared(Rc::from(key)) }; }
     }
 
     /// Replaces the optional shared key text without altering any recorded debug caller location.
     #[inline]
     pub(crate) fn replace_rc(&mut self, key: Option<Rc<str>>) {
-        self.text = key;
+        #[cfg(debug_assertions)] { self.inner = key.map_or(crate::runtime::NodeKey::NONE, crate::runtime::NodeKey::from_rc); }
+        #[cfg(not(debug_assertions))] { self.repr = key.map_or(ElKeyRepr::None, ElKeyRepr::Shared); }
     }
 
     #[cfg(debug_assertions)]
     #[inline(always)]
-    pub(crate) fn source(&self) -> Option<&'static std::panic::Location<'static>> {
-        self.source
-    }
+    pub(crate) fn source(&self) -> Option<&'static std::panic::Location<'static>> { self.source }
 }
 
 /// Per-list flattened-slice reuse state for a `virtual_rows` list inside a kept `region`.

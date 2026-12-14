@@ -174,7 +174,7 @@ fn compact_four_to_eight_node_row_memos_park_and_splice_cleanly() {
 fn parked_flat_core_deduplicates_memo_closures_and_charges_unmemoized_list_closures() {
     use std::borrow::Cow;
 
-    use crate::ScrollSpec;
+    use crate::{GrowthSpec, ScrollSpec};
 
     struct ClosureTab {
         active: usize,
@@ -242,44 +242,46 @@ fn parked_flat_core_deduplicates_memo_closures_and_charges_unmemoized_list_closu
         "ParkedFlatCore must not double-count closures already accounted by MemoCache (small={memo_parked_small}, large={memo_parked_large})",
     );
 
-    // 2. Unmemoized `ParkedKey::List` (`virtual_rows` outside any `memo(...)`): its row closures
-    // are NOT in `MemoCache`, so `ParkedFlatCore` must include their full captured closure bytes.
+    // 2. Unmemoized `ParkedKey::List` (`virtual_rows` inside a `memo::region`, outside `memo(...)`):
+    // its row closures are NOT in `MemoCache`, so `ParkedFlatCore` must include their captured bytes.
     fn list_view(s: &ClosureTab, _: &mut Cx<ClosureTab>) -> El {
         let body = if s.active == 0 {
-            col()
-                .key("scroll-host")
-                .w_full()
-                .h(200.0)
-                .scroll(ScrollSpec { stick_bottom: false })
-                .child(col().key("rows").w_full().virtual_rows(
-                    6,
-                    20.0,
-                    |_: &ClosureTab, i| Cow::Owned(format!("vr-{i}")),
-                    |st: &ClosureTab, i| {
-                        if st.large_capture {
-                            let payload = [i as u8; 512];
-                            let rare_payload = [i as u8; 512];
-                            el().size(40.0, 20.0)
-                                .on_press(move |_: &mut ClosureTab| {
-                                    std::hint::black_box(payload);
-                                })
-                                .on_double_press(move |_: &mut ClosureTab| {
-                                    std::hint::black_box(rare_payload);
-                                })
-                        } else {
-                            el().size(40.0, 20.0)
-                                .on_press(|_: &mut ClosureTab| {})
-                                .on_double_press(|_: &mut ClosureTab| {})
-                        }
-                    },
-                ))
+            crate::memo::region("list-tab", || {
+                col()
+                    .key("scroll-host")
+                    .w_full()
+                    .h(200.0)
+                    .scroll(ScrollSpec { stick_bottom: false })
+                    .child(col().key("rows").w_full().growth(GrowthSpec::default()).virtual_rows(
+                        6,
+                        20.0,
+                        |_: &ClosureTab, i| Cow::Owned(format!("vr-{i}")),
+                        |st: &ClosureTab, i| {
+                            if st.large_capture {
+                                let payload = [i as u8; 512];
+                                let rare_payload = [i as u8; 512];
+                                el().size(40.0, 20.0)
+                                    .on_press(move |_: &mut ClosureTab| {
+                                        std::hint::black_box(payload);
+                                    })
+                                    .on_double_press(move |_: &mut ClosureTab| {
+                                        std::hint::black_box(rare_payload);
+                                    })
+                            } else {
+                                el().size(40.0, 20.0)
+                                    .on_press(|_: &mut ClosureTab| {})
+                                    .on_double_press(|_: &mut ClosureTab| {})
+                            }
+                        },
+                    ))
+            })
         } else {
             el().key("other").w_full().h(200.0).child(text("Other").key("o"))
         };
         col().key("root").w_full().h_full().child(body)
     }
 
-    let measure_list = |large_capture: bool| -> usize {
+    let measure_list = |large_capture: bool| -> (usize, u64) {
         let mut rt = Runtime::new(
             ClosureTab { active: 0, large_capture },
             list_view,
@@ -293,11 +295,14 @@ fn parked_flat_core_deduplicates_memo_closures_and_charges_unmemoized_list_closu
         });
         rt.frame(1.0 / 60.0);
         assert_eq!(rt.commit.memo.parked.len(), 1, "virtual_rows list must park on unmount");
-        assert_eq!(rt.commit.memo.cold_bytes(), 0, "unmemoized list has 0 MemoCache cold bytes");
-        rt.commit.memo.parked.total_bytes()
+        (rt.commit.memo.parked.total_bytes(), rt.commit.memo.cold_bytes())
     };
-    let list_small = measure_list(false);
-    let list_large = measure_list(true);
+    let (list_small, list_cold_small) = measure_list(false);
+    let (list_large, list_cold_large) = measure_list(true);
+    assert_eq!(
+        list_cold_large, list_cold_small,
+        "region-wrapped list must not account row closures in MemoCache cold bytes",
+    );
     assert!(
         list_large >= list_small + 6 * 1024,
         "unmemoized ParkedKey::List must include captured inline & rare closure heap bytes (small={list_small}, large={list_large})",
@@ -320,7 +325,6 @@ fn live_virtual_list_skips_individual_row_parking_while_unmounted_tab_and_list_s
         let body = if s.tab == 0 {
             crate::memo::region("list-tab", || {
                 col()
-                    .key("scroll-host")
                     .w_full()
                     .h(200.0)
                     .scroll(ScrollSpec { stick_bottom: false })
@@ -380,6 +384,17 @@ fn live_virtual_list_skips_individual_row_parking_while_unmounted_tab_and_list_s
         0,
         "scrolled-out row memos under a still-mounted virtual list must not park",
     );
+    assert_eq!(rt.commit.memo.parked.entry_index_len(), 0);
+
+    // Scroll back to y = 0.0 before leaving Tab 0 so the parked snapshot captures the top window
+    // and warm-splices cleanly on Tab 0 return (a scroll request during return disqualifies splice).
+    rt.update(|s, tx| {
+        tx.instant();
+        tx.scroll_to_y("list-tab", 0.0);
+        s.tick += 1;
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.commit.memo.parked.len(), 0);
     assert_eq!(rt.commit.memo.parked.entry_index_len(), 0);
 
     // Switch to Tab 1 (unmounting the whole virtual list): `FlatTarget::List` must still park.

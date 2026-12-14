@@ -87,23 +87,27 @@ impl Rest {
     }
 
     /// Event-loop wake deadline for idle rest, omitted while an external pacer (display link or
-    /// swap-chain slot wait) is already waking the loop every frame, and quantized upward to
-    /// 1-second steps anchored at `soft_due` while unpaced (except when the remaining wait is at
-    /// most [`PRESSED_AFTER`], so low-memory rest never waits an extra second).
+    /// swap-chain slot wait) is already waking the loop every frame.
+    ///
+    /// Once the window is settled idle (`idle == true`), no further frames will reprogram the OS
+    /// wait timer before rest, so this returns the exact `due` (`t_last_draw + REST_AFTER`)
+    /// instead of rounding upward by up to an extra second. While unpaced and still actively
+    /// drawing (`!paced && !idle`), 1-second upward quantization anchored at `soft_due` keeps
+    /// `ControlFlow::WaitUntil` constant across up to a full second of frames instead of
+    /// reprogramming the OS timer (`CFRunLoopTimerSetNextFireDate` / Win32 timer) on every draw
+    /// (except when the remaining wait is at most [`PRESSED_AFTER`], so low-memory rest never
+    /// waits an extra second).
     ///
     /// While `paced` is true, active frames still step `RestEvent::Woke` each turn so
     /// [`RestEffect::TrimUnused`] (`SUSTAINED_TRIM_AFTER`) continues firing on schedule, and the
-    /// remaining idle deadline arms automatically the turn pacing stops. While unpaced, 1-second
-    /// quantization keeps `ControlFlow::WaitUntil` constant across up to a full second of frames
-    /// instead of reprogramming the OS wait timer (`CFRunLoopTimerSetNextFireDate` / Win32 timer)
-    /// on every draw.
-    pub(crate) fn wake_deadline(self, paced: bool, now: Instant) -> Option<Instant> {
+    /// remaining idle deadline arms automatically the turn pacing stops.
+    pub(crate) fn wake_deadline(self, paced: bool, idle: bool, now: Instant) -> Option<Instant> {
         if paced {
             return None;
         }
         match self {
             Rest::Drawing { due, soft_due } => {
-                if due.saturating_duration_since(now) <= PRESSED_AFTER {
+                if idle || due.saturating_duration_since(now) <= PRESSED_AFTER {
                     Some(due)
                 } else {
                     Some(quantize_due(due, soft_due))
@@ -201,300 +205,9 @@ pub(crate) use super::heap_trim::{
     maybe_trim_heap, maybe_trim_heap_post_compile, set_trim_c_heap as set_c_heap_trim_enabled,
     set_trim_enabled as set_heap_trim_enabled,
 };
+#[cfg(target_os = "macos")]
+pub(crate) use super::heap_trim::note_active_frame_at;
 
 #[cfg(test)]
-mod tests {
-    use std::time::Duration;
-
-    use super::{REST_AFTER, Rest, RestEffect, RestEvent, SUSTAINED_TRIM_AFTER, step};
-
-    #[test]
-    fn sustained_animation_emits_periodic_soft_give_back_every_30s() {
-        let t0 = crate::time::now();
-        let mut state = Rest::default();
-        assert!(step(&mut state, RestEvent::Drew { now: t0, low: false }).is_empty());
-
-        // Continuous drawing every 1 s keeps resetting the 2 s idle timer, never going Idle.
-        let mut trims = Vec::new();
-        for sec in 1..=95 {
-            let now = t0 + Duration::from_secs(sec);
-            let eff: Vec<_> = step(&mut state, RestEvent::Woke { now }).into_iter().collect();
-            if !eff.is_empty() {
-                assert_eq!(eff, vec![RestEffect::TrimUnused], "sustained trim must emit TrimUnused, not GiveBackUnused");
-                assert!(matches!(state, Rest::Drawing { .. }), "soft trim stays Drawing");
-                trims.push(sec);
-            }
-            assert!(step(&mut state, RestEvent::Drew { now, low: false }).is_empty());
-        }
-        assert_eq!(trims, vec![30, 60, 90], "soft trim fires once every SUSTAINED_TRIM_AFTER");
-
-        // Stopping animation transitions to Idle after REST_AFTER with no periodic idle timer.
-        let idle_at = t0 + Duration::from_secs(95) + REST_AFTER;
-        assert_eq!(
-            step(&mut state, RestEvent::Woke { now: idle_at }).into_iter().collect::<Vec<_>>(),
-            vec![RestEffect::GiveBackUnused],
-        );
-        assert_eq!(state, Rest::Idle);
-        assert_eq!(state.deadline(), None);
-        assert!(step(&mut state, RestEvent::Woke { now: idle_at + SUSTAINED_TRIM_AFTER * 2 }).is_empty());
-    }
-
-    #[test]
-    fn unseen_and_sleep_jump_reset_sustained_trim_cleanly() {
-        let t0 = crate::time::now();
-        let mut state = Rest::default();
-        assert!(step(&mut state, RestEvent::Drew { now: t0, low: false }).is_empty());
-        assert!(step(&mut state, RestEvent::Drew { now: t0 + Duration::from_secs(20), low: false }).is_empty());
-
-        // Going unseen drops everything and clears the sustained clock.
-        assert_eq!(
-            step(&mut state, RestEvent::Unseen).into_iter().collect::<Vec<_>>(),
-            vec![RestEffect::GiveBackAll],
-        );
-        let resume = t0 + Duration::from_secs(29);
-        assert!(step(&mut state, RestEvent::Drew { now: resume, low: false }).is_empty());
-        assert!(step(&mut state, RestEvent::Woke { now: t0 + SUSTAINED_TRIM_AFTER }).is_empty());
-
-        // Jumping past both due and soft_due transitions directly to Idle with one effect.
-        assert_eq!(
-            step(&mut state, RestEvent::Woke { now: resume + SUSTAINED_TRIM_AFTER + REST_AFTER })
-                .into_iter()
-                .collect::<Vec<_>>(),
-            vec![RestEffect::GiveBackUnused],
-        );
-        assert_eq!(state, Rest::Idle);
-    }
-
-    #[test]
-    fn continuous_120hz_drawing_emits_trim_unused_on_interval_and_respects_min_gap() {
-        let t0 = crate::time::now();
-        let mut state = Rest::default();
-        assert!(step(&mut state, RestEvent::Drew { now: t0, low: false }).is_empty());
-
-        let frame_step = Duration::from_micros(8_333);
-        let total = SUSTAINED_TRIM_AFTER * 3 + Duration::from_secs(5);
-        let mut elapsed = Duration::ZERO;
-        let mut trim_times = Vec::new();
-        while elapsed < total {
-            elapsed += frame_step;
-            let now = t0 + elapsed;
-            let eff: Vec<_> = step(&mut state, RestEvent::Woke { now }).into_iter().collect();
-            if !eff.is_empty() {
-                assert_eq!(eff, vec![RestEffect::TrimUnused]);
-                assert!(matches!(state, Rest::Drawing { .. }));
-                if let Some(&prev) = trim_times.last() {
-                    assert!(
-                        now.saturating_duration_since(prev) >= SUSTAINED_TRIM_AFTER,
-                        "consecutive active trims must respect SUSTAINED_TRIM_AFTER gap",
-                    );
-                }
-                trim_times.push(now);
-                // Extra sub-frame wakes right after a trim must not re-fire.
-                assert!(step(&mut state, RestEvent::Woke { now: now + Duration::from_millis(1) }).is_empty());
-            }
-            assert!(step(&mut state, RestEvent::Drew { now, low: false }).is_empty());
-        }
-        assert_eq!(trim_times.len(), 3, "expected 3 soft trims across 95 s at 120 Hz");
-
-        // Stopping animation triggers a single real idle rest and resets the sustained timer.
-        let idle_at = t0 + elapsed + REST_AFTER;
-        assert_eq!(
-            step(&mut state, RestEvent::Woke { now: idle_at }).into_iter().collect::<Vec<_>>(),
-            vec![RestEffect::GiveBackUnused],
-        );
-        assert_eq!(state, Rest::Idle);
-        assert_eq!(state.deadline(), None);
-
-        // Resuming starts a fresh SUSTAINED_TRIM_AFTER window while drawing keeps due sliding.
-        let resume = idle_at + Duration::from_secs(10);
-        assert!(step(&mut state, RestEvent::Drew { now: resume, low: false }).is_empty());
-        for sec in 1..30 {
-            let t = resume + Duration::from_secs(sec);
-            assert!(step(&mut state, RestEvent::Woke { now: t }).is_empty());
-            assert!(step(&mut state, RestEvent::Drew { now: t, low: false }).is_empty());
-        }
-        assert!(
-            step(&mut state, RestEvent::Woke { now: resume + SUSTAINED_TRIM_AFTER - Duration::from_millis(1) })
-                .is_empty()
-        );
-        assert_eq!(
-            step(&mut state, RestEvent::Woke { now: resume + SUSTAINED_TRIM_AFTER })
-                .into_iter()
-                .collect::<Vec<_>>(),
-            vec![RestEffect::TrimUnused],
-        );
-    }
-
-    #[test]
-    fn low_memory_continuous_drawing_keeps_sustained_trim_cadence_and_rests_at_pressed_after() {
-        use super::PRESSED_AFTER;
-
-        let t0 = crate::time::now();
-        let mut state = Rest::default();
-        assert!(step(&mut state, RestEvent::Drew { now: t0, low: true }).is_empty());
-
-        // Drawing every 200 ms under low-memory pressure keeps pushing the 1 s deadline out
-        // without thrashing trims every PRESSED_AFTER.
-        let mut trims = 0usize;
-        let mut elapsed = Duration::ZERO;
-        while elapsed < Duration::from_secs(65) {
-            elapsed += Duration::from_millis(200);
-            let now = t0 + elapsed;
-            let eff: Vec<_> = step(&mut state, RestEvent::Woke { now }).into_iter().collect();
-            if !eff.is_empty() {
-                assert_eq!(eff, vec![RestEffect::TrimUnused]);
-                trims += 1;
-            }
-            assert!(step(&mut state, RestEvent::Drew { now, low: true }).is_empty());
-        }
-        assert_eq!(trims, 2, "low memory during sustained drawing still trims every 30 s");
-
-        // Once drawing stops under low memory, idle rest fires at PRESSED_AFTER.
-        let last = t0 + elapsed;
-        assert_eq!(state.deadline(), Some(last + PRESSED_AFTER));
-        assert_eq!(
-            step(&mut state, RestEvent::Woke { now: last + PRESSED_AFTER }).into_iter().collect::<Vec<_>>(),
-            vec![RestEffect::GiveBackUnused],
-        );
-        assert_eq!(state, Rest::Idle);
-        assert_eq!(state.deadline(), None);
-    }
-
-    #[test]
-    fn wake_deadline_suppressed_while_paced_and_restored_when_unpaced_with_sustained_trim() {
-        let t0 = crate::time::now();
-        let mut state = Rest::default();
-        assert_eq!(state.wake_deadline(false, t0), None);
-        assert_eq!(state.wake_deadline(true, t0), None);
-
-        assert!(step(&mut state, RestEvent::Drew { now: t0, low: false }).is_empty());
-        assert_eq!(state.wake_deadline(true, t0), None, "paced window omits sliding rest timer");
-        assert_eq!(state.wake_deadline(false, t0), Some(t0 + REST_AFTER));
-
-        // 35 s of 120 Hz paced drawing keeps wake_deadline(true) == None while still firing
-        // TrimUnused at SUSTAINED_TRIM_AFTER via active Woke turns.
-        let frame_step = Duration::from_micros(8_333);
-        let mut elapsed = Duration::ZERO;
-        let mut trims = 0usize;
-        while elapsed < Duration::from_secs(35) {
-            elapsed += frame_step;
-            let now = t0 + elapsed;
-            let eff: Vec<_> = step(&mut state, RestEvent::Woke { now }).into_iter().collect();
-            if !eff.is_empty() {
-                assert_eq!(eff, vec![RestEffect::TrimUnused]);
-                trims += 1;
-            }
-            assert!(step(&mut state, RestEvent::Drew { now, low: false }).is_empty());
-            assert_eq!(state.wake_deadline(true, now), None);
-        }
-        assert_eq!(trims, 1, "sustained TrimUnused still fires while paced");
-
-        // The instant pacing stops, wake_deadline(false) arms the remaining idle rest deadline.
-        let stop = t0 + elapsed;
-        let exact_due = state.deadline().expect("drawing deadline");
-        let armed = state.wake_deadline(false, stop).expect("unpaced wake deadline");
-        assert!(armed >= exact_due, "quantized deadline must never fire early");
-        assert!(
-            armed.saturating_duration_since(exact_due) < Duration::from_secs(1),
-            "quantized deadline must stay within 1 s of exact due",
-        );
-
-        // Waking at the armed deadline transitions directly to Idle in one wake.
-        assert_eq!(
-            step(&mut state, RestEvent::Woke { now: armed }).into_iter().collect::<Vec<_>>(),
-            vec![RestEffect::GiveBackUnused],
-        );
-        assert_eq!(state, Rest::Idle);
-        assert_eq!(state.wake_deadline(false, armed), None);
-        assert_eq!(state.wake_deadline(true, armed), None);
-    }
-
-    #[test]
-    fn unpaced_wake_deadline_quantizes_to_stable_one_second_steps_and_keeps_low_memory_exact() {
-        use super::PRESSED_AFTER;
-
-        let t0 = crate::time::now();
-        let mut state = Rest::default();
-        assert!(step(&mut state, RestEvent::Drew { now: t0, low: false }).is_empty());
-
-        // Across 120 frames in (t0, t0 + 1s], wake_deadline(false) stays constant instead of
-        // reprogramming the OS wait timer every frame.
-        let mut distinct = Vec::new();
-        for frame in 1..=120u64 {
-            let now = t0 + Duration::from_millis(frame * 8);
-            assert!(step(&mut state, RestEvent::Drew { now, low: false }).is_empty());
-            let exact = state.deadline().expect("drawing deadline");
-            let wake = state.wake_deadline(false, now).expect("unpaced wake deadline");
-            assert!(wake >= exact);
-            assert!(wake.saturating_duration_since(exact) < Duration::from_secs(1));
-            if distinct.last() != Some(&wake) {
-                distinct.push(wake);
-            }
-        }
-        assert_eq!(
-            distinct.len(),
-            1,
-            "all frames within one second must share one WaitUntil deadline",
-        );
-
-        // Also exercise the due > soft_due branch (29 s of drawing pushes due past 30 s anchor).
-        let late = t0 + Duration::from_secs(29);
-        let mut late_distinct = Vec::new();
-        for frame in 1..=60u64 {
-            let now = late + Duration::from_millis(frame * 16);
-            assert!(step(&mut state, RestEvent::Drew { now, low: false }).is_empty());
-            let exact = state.deadline().expect("late drawing deadline");
-            let wake = state.wake_deadline(false, now).expect("late unpaced wake deadline");
-            assert!(wake >= exact);
-            assert!(wake.saturating_duration_since(exact) < Duration::from_secs(1));
-            if late_distinct.last() != Some(&wake) {
-                late_distinct.push(wake);
-            }
-        }
-        assert_eq!(
-            late_distinct.len(),
-            1,
-            "frames past soft_due within one second must also share one deadline",
-        );
-
-        // Under low-memory pressure (PRESSED_AFTER), wake_deadline skips upward quantization so
-        // memory reclamation never waits an extra second.
-        let pressed_at = late + Duration::from_millis(1234);
-        assert!(step(&mut state, RestEvent::Drew { now: pressed_at, low: true }).is_empty());
-        assert_eq!(
-            state.wake_deadline(false, pressed_at),
-            Some(pressed_at + PRESSED_AFTER),
-            "low-memory deadline must remain exact",
-        );
-    }
-
-    #[test]
-    fn should_poll_after_resource_drop_polls_on_any_dx12_or_vulkan_vendor_when_resources_dropped() {
-        use super::should_poll_after_resource_drop;
-        let intel = rune_gpu::present_policy::INTEL_VENDOR_ID;
-        let nvidia = 0x10DE_u32;
-        let amd = 0x1002_u32;
-        for backend in [wgpu::Backend::Dx12, wgpu::Backend::Vulkan] {
-            for vendor in [intel, nvidia, amd, 0x1414, 0] {
-                assert!(
-                    should_poll_after_resource_drop(backend, vendor, true),
-                    "{backend:?} vendor {vendor:#x} must poll after dropping GPU resources",
-                );
-                assert!(
-                    !should_poll_after_resource_drop(backend, vendor, false),
-                    "{backend:?} vendor {vendor:#x} must skip post-drop poll when nothing dropped",
-                );
-            }
-        }
-        for backend in [
-            wgpu::Backend::Metal,
-            wgpu::Backend::Gl,
-            wgpu::Backend::BrowserWebGpu,
-            wgpu::Backend::Noop,
-        ] {
-            assert!(!should_poll_after_resource_drop(backend, intel, true));
-            assert!(!should_poll_after_resource_drop(backend, nvidia, true));
-            assert!(!should_poll_after_resource_drop(backend, amd, true));
-        }
-    }
-}
+#[path = "rest_tests.rs"]
+mod tests;

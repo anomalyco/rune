@@ -327,6 +327,7 @@ pub(crate) fn reopen_prewarm() {
 /// redundant, or evicted `wgpu::Instance`, so `wgpu-hal` `log::*` callbacks never execute under
 /// this mutex.
 #[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(all(target_vendor = "apple", not(feature = "wgpu-metal-fallback"), not(test)), allow(dead_code))]
 static MADE_INSTANCES: std::sync::Mutex<Vec<((wgpu::Backends, u64), bool, wgpu::Instance)>> =
     std::sync::Mutex::new(Vec::new());
 
@@ -436,6 +437,7 @@ pub(super) const fn allow_linux_lazy_gl_for_display(presented: bool, display_gen
 
 /// Builds the base `wgpu::InstanceDescriptor`, attaching the active Linux display handle when
 /// `backends` includes `Backends::GL` so Wayland and X11 EGL surfaces configure cleanly.
+#[cfg_attr(all(target_vendor = "apple", not(feature = "wgpu-metal-fallback"), not(test)), allow(dead_code))]
 pub(super) fn base_instance_descriptor(backends: wgpu::Backends) -> wgpu::InstanceDescriptor {
     #[cfg(target_os = "linux")]
     if backends.contains(wgpu::Backends::GL)
@@ -451,6 +453,7 @@ pub(super) fn base_instance_descriptor(backends: wgpu::Backends) -> wgpu::Instan
 /// Whether Android explicitly opted into `wgpu::InstanceFlags::DEBUG` via `WGPU_DEBUG` (truthy /
 /// `"1"` / `"true"`, matching pinned `wgpu-types` where `"0"` disables and non-empty non-falsy
 /// values enable) or `WGPU_INSTANCE_FLAGS` (case-insensitive token match for `"DEBUG"`).
+#[cfg_attr(all(target_vendor = "apple", not(feature = "wgpu-metal-fallback"), not(test)), allow(dead_code))]
 fn android_debug_opt_in(
     wgpu_debug: Option<&str>,
     wgpu_instance_flags: Option<&str>,
@@ -483,6 +486,7 @@ fn android_debug_opt_in(
 /// object-name table (#6788). `VALIDATION` is kept untouched, and Android developers can still
 /// opt back into `DEBUG` by setting `WGPU_DEBUG` (e.g. `1` / `true`) or naming `DEBUG` in
 /// `WGPU_INSTANCE_FLAGS`.
+#[cfg_attr(all(target_vendor = "apple", not(feature = "wgpu-metal-fallback"), not(test)), allow(dead_code))]
 pub(super) fn resolve_instance_flags(
     mut flags: wgpu::InstanceFlags,
     is_android: bool,
@@ -512,6 +516,7 @@ pub(super) fn resolve_instance_flags(
 /// so `wgpu-hal` `log::*` hooks triggered during `wgpu::Instance::new` never run under the cache
 /// lock.
 #[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(all(target_vendor = "apple", not(feature = "wgpu-metal-fallback"), not(test)), allow(dead_code))]
 pub(super) fn cached_wgpu_instance(
     backends: wgpu::Backends,
     unlimited_vulkan: bool,

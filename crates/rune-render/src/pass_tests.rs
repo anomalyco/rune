@@ -159,7 +159,7 @@ fn owned_pass_tracks_render_state_resets_on_deref_mut_and_seeds_on_split() {
     let limits = wgpu::Limits::downlevel_defaults()
         .using_resolution(pick.adapter.limits())
         .using_alignment(pick.adapter.limits());
-    let Ok((device, _queue)) = pollster::block_on(pick.adapter.request_device(&wgpu::DeviceDescriptor {
+    let Ok((device, _queue)) = rune_core::task::block_on(pick.adapter.request_device(&wgpu::DeviceDescriptor {
         label: Some("rune-render-pass-tests"),
         required_features: rune_gpu::backend::free_features(&pick.adapter),
         required_limits: limits,
@@ -305,4 +305,174 @@ fn owned_pass_tracks_render_state_resets_on_deref_mut_and_seeds_on_split() {
         },
     );
     drop(active);
+}
+
+#[test]
+fn split_failure_classifies_only_missing_target_copy_usages_for_surfacing() {
+    use super::SplitFailure;
+
+    assert!(!SplitFailure::NoPooledBackdrop.is_missing_target_copy_usage());
+    assert!(!SplitFailure::BorrowedPass.is_missing_target_copy_usage());
+    assert!(!SplitFailure::ParkedPass.is_missing_target_copy_usage());
+    assert!(
+        SplitFailure::UnsupportedCopyPath {
+            src_format: wgpu::TextureFormat::Rgba8Unorm,
+            src_usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            prefer_blit: false,
+        }
+        .is_missing_target_copy_usage()
+    );
+    assert!(
+        SplitFailure::UnsupportedCopyPath {
+            src_format: wgpu::TextureFormat::Bgra8Unorm,
+            src_usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            prefer_blit: true,
+        }
+        .is_missing_target_copy_usage()
+    );
+    assert!(
+        SplitFailure::UnpackableBlitOffset {
+            src_format: wgpu::TextureFormat::Bgra8Unorm,
+            src_usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING,
+        }
+        .is_missing_target_copy_usage()
+    );
+}
+
+#[test]
+fn report_missing_backdrop_copy_usage_deduplicates_per_tap_and_delivers_to_new_tap() {
+    use std::sync::{Arc, Mutex};
+
+    use rune_core::diagnostic::{
+        DiagnosticCode, DiagnosticSeverity, DiagnosticSubsystem, tap_diagnostics,
+    };
+
+    use super::SplitFailure;
+
+    const TAG: &str = "pass_tests::report_missing_backdrop_copy_usage_dedup";
+    let missing = SplitFailure::UnsupportedCopyPath {
+        src_format: wgpu::TextureFormat::Rgba8Unorm,
+        src_usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        prefer_blit: false,
+    };
+
+    // First tap: non-missing-usage variants emit nothing; missing COPY_SRC emits once across
+    // repeated calls under the same listener epoch.
+    let seen_a = Arc::new(Mutex::new(Vec::new()));
+    let sink_a = Arc::clone(&seen_a);
+    let tap_a = tap_diagnostics(move |diag| {
+        if diag.message().contains(TAG) {
+            sink_a.lock().unwrap().push(diag.clone());
+        }
+    });
+    for ignored in [
+        SplitFailure::NoPooledBackdrop,
+        SplitFailure::BorrowedPass,
+        SplitFailure::ParkedPass,
+    ] {
+        super::split::report_missing_backdrop_copy_usage(
+            TAG,
+            ignored,
+            wgpu::TextureFormat::Rgba8Unorm,
+            false,
+            &[],
+        );
+    }
+    super::split::report_missing_backdrop_copy_usage(
+        TAG,
+        missing,
+        wgpu::TextureFormat::Rgba8Unorm,
+        false,
+        &[],
+    );
+    super::split::report_missing_backdrop_copy_usage(
+        TAG,
+        missing,
+        wgpu::TextureFormat::Rgba8Unorm,
+        false,
+        &[],
+    );
+    drop(tap_a);
+    {
+        let list = seen_a.lock().unwrap();
+        assert_eq!(list.len(), 1, "expected exactly 1 diagnostic on first tap: {list:?}");
+        assert_eq!(list[0].subsystem(), DiagnosticSubsystem::Surface);
+        assert_eq!(list[0].severity(), DiagnosticSeverity::Degraded);
+        assert_eq!(list[0].code(), DiagnosticCode::SurfaceFeatureFallback);
+        assert!(list[0].window().is_none());
+        assert!(list[0].message().contains("COPY_SRC"), "msg={}", list[0].message());
+    }
+
+    // Second tap installed later bumps `listener_epoch()` and must still receive one delivery even
+    // though the process-wide console warning was already claimed above.
+    let seen_b = Arc::new(Mutex::new(Vec::new()));
+    let sink_b = Arc::clone(&seen_b);
+    let tap_b = tap_diagnostics(move |diag| {
+        if diag.message().contains(TAG) {
+            sink_b.lock().unwrap().push(diag.clone());
+        }
+    });
+    super::split::report_missing_backdrop_copy_usage(
+        TAG,
+        missing,
+        wgpu::TextureFormat::Rgba8Unorm,
+        false,
+        &[],
+    );
+    super::split::report_missing_backdrop_copy_usage(
+        TAG,
+        missing,
+        wgpu::TextureFormat::Rgba8Unorm,
+        false,
+        &[],
+    );
+    drop(tap_b);
+    let list_b = seen_b.lock().unwrap();
+    assert_eq!(list_b.len(), 1, "expected exactly 1 diagnostic on new tap: {list_b:?}");
+    assert_eq!(list_b[0].code(), DiagnosticCode::SurfaceFeatureFallback);
+}
+
+#[test]
+fn missing_copy_diagnostic_dedup_suppresses_overflow_and_resets_on_new_tap_epoch() {
+    use super::split::{MAX_THREAD_DEDUP_KEYS, should_emit_diagnostic_for_epoch};
+
+    const BASE: u64 = 0xDEDE_0000_0000_0000;
+    const EPOCH_A: u64 = 10_001;
+    const EPOCH_B: u64 = 10_002;
+
+    // Epoch 0 (no active diagnostic listeners) never emits.
+    assert!(!should_emit_diagnostic_for_epoch(BASE, 0));
+
+    // Fill all `MAX_THREAD_DEDUP_KEYS` (64) slots in `EPOCH_A`; each emits once and deduplicates.
+    for i in 0..MAX_THREAD_DEDUP_KEYS {
+        let fp = BASE + i as u64;
+        assert!(
+            should_emit_diagnostic_for_epoch(fp, EPOCH_A),
+            "slot {i} within cap must emit once",
+        );
+        assert!(
+            !should_emit_diagnostic_for_epoch(fp, EPOCH_A),
+            "repeat of slot {i} in same epoch must be deduplicated",
+        );
+    }
+
+    // 65th and 66th distinct fingerprints in `EPOCH_A` are suppressed without growing the table.
+    let fp_overflow_1 = BASE + MAX_THREAD_DEDUP_KEYS as u64;
+    let fp_overflow_2 = BASE + MAX_THREAD_DEDUP_KEYS as u64 + 1;
+    assert!(!should_emit_diagnostic_for_epoch(fp_overflow_1, EPOCH_A));
+    assert!(!should_emit_diagnostic_for_epoch(fp_overflow_2, EPOCH_A));
+
+    // Advancing to `EPOCH_B` prunes stale `EPOCH_A` entries and delivers previously suppressed
+    // and previously seen fingerprints once each.
+    assert!(
+        should_emit_diagnostic_for_epoch(fp_overflow_1, EPOCH_B),
+        "new epoch must prune stale entries and admit previously suppressed fingerprint",
+    );
+    assert!(!should_emit_diagnostic_for_epoch(fp_overflow_1, EPOCH_B));
+    assert!(
+        should_emit_diagnostic_for_epoch(BASE, EPOCH_B),
+        "new epoch must admit previously seen fingerprint again",
+    );
+    assert!(!should_emit_diagnostic_for_epoch(BASE, EPOCH_B));
 }

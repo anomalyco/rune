@@ -223,7 +223,7 @@ pub(super) struct Windows {
     #[cfg(all(debug_assertions, not(target_os = "android")))]
     pub(super) dev_state: Option<dev_state::DevStateBridge>,
     /// Optional live inspector and synthetic input socket (`--inspect-socket`).
-    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+    #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
     pub(super) inspect: Option<host::inspect::InspectBridge>,
 }
 #[cfg(not(target_arch = "wasm32"))]
@@ -288,7 +288,7 @@ impl Windows {
                 #[cfg(all(debug_assertions, not(target_os = "android")))]
                 let mut empty_dev_states = std::collections::HashMap::new();
                 let slot = self.hosts.len();
-                let host = spec.start(args, Start { proxy: self.proxy.clone(), slot, gpu: self.gpu.clone(), wayland, traced: false, dynamic: true, #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))] inspect_socket: self.inspect.is_some(), overlays: &mut overlays, on_display_close: &mut self.on_display_close, on_displays: &mut on_displays, #[cfg(all(debug_assertions, not(target_os = "android")))] dev_states: &mut empty_dev_states });
+                let host = spec.start(args, Start { proxy: self.proxy.clone(), slot, gpu: self.gpu.clone(), wayland, traced: false, dynamic: true, #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))] inspect_socket: self.inspect.is_some(), overlays: &mut overlays, on_display_close: &mut self.on_display_close, on_displays: &mut on_displays, #[cfg(all(debug_assertions, not(target_os = "android")))] dev_states: &mut empty_dev_states });
                 self.hosts.push(host);
                 let mut live = false;
                 if let Some(Some(host)) = self.hosts.get_mut(slot) {
@@ -326,7 +326,9 @@ impl Windows {
 
     /// Builds and connects any overlays queued through `AppHandle::overlay`.
     fn connect_requested_overlays(&mut self, event_loop: &ActiveEventLoop) {
-        if self.factory.is_some() { return; }
+        if self.factory.is_some() || !crate::runtime::hooks::overlay_registered() {
+            return;
+        }
         drain_overlay_batches(
             self,
             Self::take_requested_overlays,
@@ -335,51 +337,38 @@ impl Windows {
         );
     }
 
-    pub(super) fn connect_overlays(&mut self, overlays: Vec<Box<dyn crate::overlay::PendingOverlay>>, event_loop: &ActiveEventLoop) {
-        if overlays.is_empty() { return; }
+    pub(super) fn connect_overlays(
+        &mut self,
+        overlays: Vec<Box<dyn crate::overlay::PendingOverlay>>,
+        event_loop: &ActiveEventLoop,
+    ) {
+        if overlays.is_empty() || !crate::runtime::hooks::overlay_registered() {
+            return;
+        }
         self.session_lock.poll(event_loop);
         self.connect_overlay_batch(overlays, event_loop);
     }
 
-    fn connect_overlay_batch(&mut self, overlays: Vec<Box<dyn crate::overlay::PendingOverlay>>, event_loop: &ActiveEventLoop) {
-        for mut overlay in overlays {
-            let reused = self.free_overlay_slots.pop();
-            let slot = reused.unwrap_or(self.hosts.len());
-            let proxy = self.proxy.clone();
-            let frame_proxy = proxy.clone();
-            #[cfg(target_os = "windows")]
-            let ticket_proxy = proxy.clone();
-            let app_woken = WakeGate::new();
-            let wake = app_woken.waker(move || proxy.send_event(WakeEvent::App(slot)).is_ok());
-            #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
-            let inspect_active = self.inspect.is_some() || self.args.inspect_socket.is_some();
-            #[cfg(not(any(feature = "tooling", feature = "hot", debug_assertions, test)))]
-            let inspect_active = false;
-            overlay.set_virtual_file_dialogs(crate::file_dialog::Presenter::virtual_dialogs_for(
-                crate::tooling::dev_tooling_enabled(),
-                inspect_active,
-            ));
-            overlay.set_app_wake_gate(app_woken);
-            #[cfg(target_os = "windows")]
-            overlay.set_slot_wake_ticketed(Arc::new(move |ticket| {
-                ticket_proxy.send_event(WakeEvent::FrameSlot(slot, ticket)).ok();
-            }));
-            overlay.connect(wake,
-                Arc::new(move || { frame_proxy.send_event(WakeEvent::DisplayTick(slot)).ok(); }),
-                Arc::new(|| {}), self.gpu.clone());
-            if self.hosts.iter().flatten().any(|host| host.has_active_file_dialog()) {
-                overlay.sync_file_dialog_suspension(event_loop, true);
-            }
-            if overlay.prepare_session_lock_app_wake() {
-                self.session_lock.poll(event_loop);
-            }
-            overlay.resumed(event_loop);
-            if let Some(slot) = reused {
-                self.hosts[slot] = Some(overlay);
-            } else {
-                self.hosts.push(Some(overlay));
-            }
-        }
+    fn connect_overlay_batch(
+        &mut self,
+        overlays: Vec<Box<dyn crate::overlay::PendingOverlay>>,
+        event_loop: &ActiveEventLoop,
+    ) {
+        #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
+        let inspect_active = self.inspect.is_some() || self.args.inspect_socket.is_some();
+        #[cfg(not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)))]
+        let inspect_active = false;
+        let session_lock = &mut self.session_lock;
+        crate::runtime::hooks::connect_overlay_batch(
+            overlays,
+            &mut self.hosts,
+            &mut self.free_overlay_slots,
+            &self.proxy,
+            &self.gpu,
+            &mut |el| session_lock.poll(el),
+            inspect_active,
+            event_loop,
+        );
     }
 
     /// Drains any `Tx::focus_window(key)` requests queued this turn and activates the latest
@@ -410,7 +399,7 @@ pub(crate) struct Start<'a> {
     /// True for windows opened dynamically (`open_window` / `open_shared_window`).
     pub(super) dynamic: bool,
     /// True when the event loop has an active `--inspect-socket` bridge.
-    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+    #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
     pub(super) inspect_socket: bool,
     pub(super) overlays: &'a mut Vec<Box<dyn crate::overlay::PendingOverlay>>,
     pub(super) on_display_close: &'a mut Vec<crate::app::OnDisplayClose>,
@@ -434,9 +423,9 @@ impl Start<'_> {
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn start<S: 'static>(mut spec: WindowSpec<S>, handle: Option<WindowHandle>, keeps_loop: bool, inherited: Args, cx: Start<'_>) -> Option<Box<dyn AnyHost>> {
     let args = spec.app.resolve_args(cx.inherit_args(inherited));
-    #[cfg(not(any(feature = "tooling", debug_assertions)))]
+    #[cfg(not(any(feature = "tooling", all(debug_assertions, feature = "json"), test)))]
     if args.headless() { crate::tooling::die(crate::tooling::WITHOUT_TOOLING); }
-    #[cfg(any(feature = "tooling", debug_assertions))]
+    #[cfg(any(feature = "tooling", all(debug_assertions, feature = "json"), test))]
     if args.headless() {
         let scale = args.scale.unwrap_or(2.0);
         crate::tooling::finish_start(crate::tooling::headless_window_spec_keyed(spec.key, spec.app, spec.options, handle, !keeps_loop, args, scale));

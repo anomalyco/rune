@@ -26,9 +26,26 @@ pub(crate) use rune_transfer::drag_out::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use snapshot::snapshot;
+#[cfg(target_os = "macos")]
+pub(crate) use start::consume_macos_escape;
+#[cfg(x11)]
+pub(crate) use start::{pump_x11, shutdown_x11};
 #[cfg(not(target_arch = "wasm32"))]
 #[allow(unused_imports)]
 pub(crate) use start::{SnapshotSource, begin_from, capture_and_notify};
+
+/// Registers the OS drag-out host hooks on first `El::drag_out`, `Tx::handoff_drag_out`, or
+/// `text_input` construction.
+#[inline]
+pub(crate) fn register_drag_out() {
+    #[cfg(not(target_arch = "wasm32"))]
+    start::register_drag_out();
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) fn drag_out_hook_registered() -> bool {
+    start::drag_out_hook_registered()
+}
 
 /// Starts the OS drag session for `start` from inside the pointer event that crossed the
 /// threshold. `done` runs once with how it ended (also when it couldn't start: `Cancelled`).

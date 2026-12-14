@@ -21,6 +21,9 @@ impl Gpu {
         presented: bool,
         hardware_only: bool,
     ) -> Result<Gpu, DisplayDeviceError> {
+        #[cfg(all(target_vendor = "apple", not(feature = "wgpu-metal-fallback")))]
+        let fallback = false;
+        #[cfg(not(all(target_vendor = "apple", not(feature = "wgpu-metal-fallback"))))]
         let fallback = surface.is_none() && crate::gpu::backend::native_instance(&instance);
         Self::try_picked_with_fallback_for(
             instance,
@@ -180,7 +183,7 @@ impl Gpu {
         let mut candidates: Vec<Candidate> = Vec::new();
         let (mut widened, mut tried_gl, mut saw_software_fallback) = (false, false, false);
         let enumerate = |inst: &wgpu::Instance, tried: &[Candidate], saw_sw: &mut bool| {
-            let list = pollster::block_on(inst.enumerate_adapters(Self::default_backends()));
+            let list = rune_core::task::block_on(inst.enumerate_adapters(Self::default_backends()));
             let cands: Vec<_> = list.iter().enumerate().map(|(i, o)| Self::candidate_info(i, o, surface)).collect();
             let mut ordered = fallback::order_fallbacks(tried, &cands, &crate::gpu::pick::display_devices(), compositor.as_deref(), translucent);
             if effective_hardware_only {
@@ -395,7 +398,7 @@ impl Gpu {
         let (required_features, experimental_features) = crate::gpu::experimental::resolve(adapter.features(), optional_features);
         let adapter_limits = adapter.limits();
         let required_limits = Self::required_device_limits_for(&adapter_limits, required_features);
-        let made = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        let made = rune_core::task::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("rune"),
             required_features,
             required_limits,
@@ -471,7 +474,7 @@ impl Gpu {
     #[cfg(not(target_arch = "wasm32"))]
     pub(in crate::render) fn enumerate_adapters_serialized(instance: &wgpu::Instance) -> Vec<wgpu::Adapter> {
         let _serial = GPU_INIT.lock().unwrap_or_else(|e| e.into_inner());
-        pollster::block_on(instance.enumerate_adapters(Self::default_backends()))
+        rune_core::task::block_on(instance.enumerate_adapters(Self::default_backends()))
     }
 }
 

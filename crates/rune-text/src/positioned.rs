@@ -77,6 +77,7 @@ struct PositionedLine {
     visual_count: u32,
     first_visual: u32,
     last_visual: u32,
+    rtl: bool,
 }
 
 impl PositionedLine {
@@ -85,6 +86,7 @@ impl PositionedLine {
             byte_start: bs as u32, byte_end: be as u32, vis_byte_end: vbe as u32,
             char_start: cs as u32, vis_char_end: vce as u32,
             x0: 0.0, y0: 0.0, x1: 0.0, y1: 0.0, visual_count: 0, first_visual: 0, last_visual: 0,
+            rtl: false,
         }
     }
 }
@@ -103,10 +105,13 @@ pub struct PositionedA11yChunk {
     pub rect: [f32; 4],
     /// UTF-8 byte length of each AccessKit character (trailing `"\r\n"` is one 2-byte character).
     pub lengths: Vec<u8>,
-    /// Left offset of each character relative to `rect[0]` in source coordinates.
+    /// Leading-edge offset of each character relative to `rect[0]` (LTR) or `rect[0] + rect[2]`
+    /// (RTL) in source coordinates.
     pub positions: Vec<f32>,
     /// Width of each character in source coordinates.
     pub widths: Vec<f32>,
+    /// True when this line runs right-to-left (positions are measured from `rect[0] + rect[2]`).
+    pub rtl: bool,
     /// True when this chunk continues the same `'\n'`-delimited line as the previous chunk.
     pub continues_line: bool,
 }
@@ -142,9 +147,23 @@ fn sanitize_rect(r: [f32; 4]) -> [f32; 4] {
 
 #[inline] fn is_visual(r: [f32; 4]) -> bool { r[2] > 0.0 && r[3] > 0.0 }
 
+#[inline]
+pub(super) fn same_visual_row(a: [f32; 4], b: [f32; 4]) -> bool {
+    let overlap = (a[1] + a[3]).min(b[1] + b[3]) - a[1].max(b[1]);
+    let min_h = a[3].min(b[3]);
+    overlap > 0.0 && min_h > 0.0 && overlap >= 0.35 * min_h
+}
+
 /// Evenly subdivides identical or heavily overlapping adjacent visual rects (ligatures such as
 /// `"fi"` or `"ffl"`) along their shared horizontal span within one line's visual char range.
-fn subdivide_ligatures(rects: &mut [[f32; 4]], start: usize, end: usize) {
+fn subdivide_ligatures(
+    rects: &mut [[f32; 4]],
+    text: &str,
+    char_bytes: &[u32],
+    start: usize,
+    end: usize,
+    line_rtl: bool,
+) {
     let mut i = start;
     while i < end {
         if !is_visual(rects[i]) { i += 1; continue; }
@@ -154,7 +173,7 @@ fn subdivide_ligatures(rects: &mut [[f32; 4]], start: usize, end: usize) {
         while j < end && is_visual(rects[j]) {
             let c = rects[j];
             let (cx0, cy0, cx1, cy1) = (c[0], c[1], c[0] + c[2], c[1] + c[3]);
-            if gy1.min(cy1) <= gy0.max(cy0) { break; }
+            if !same_visual_row(r0, c) { break; }
             let h_overlap = gx1.min(cx1) - gx0.max(cx0);
             let min_w = (gx1 - gx0).min(c[2]);
             let same_span = (cx0 - gx0).abs() <= 0.01 && (cx1 - gx1).abs() <= 0.01;
@@ -164,10 +183,16 @@ fn subdivide_ligatures(rects: &mut [[f32; 4]], start: usize, end: usize) {
         }
         let count = j - i;
         if count > 1 {
+            let group_text = &text[char_bytes[i] as usize..char_bytes[j] as usize];
+            let rtl = match crate::first_strong_char(group_text, false) {
+                Some(dir) => dir == crate::Direction::Rtl,
+                None => line_rtl,
+            };
             let (gh, step) = (gy1 - gy0, (gx1 - gx0) / count as f32);
             for m in 0..count {
-                let sx0 = gx0 + m as f32 * step;
-                let sx1 = if m + 1 == count { gx1 } else { gx0 + (m + 1) as f32 * step };
+                let slot = if rtl { count - 1 - m } else { m };
+                let sx0 = gx0 + slot as f32 * step;
+                let sx1 = if slot + 1 == count { gx1 } else { gx0 + (slot + 1) as f32 * step };
                 rects[i + m] = [sx0, gy0, (sx1 - sx0).max(f32::MIN_POSITIVE), gh];
             }
         }
@@ -232,9 +257,42 @@ impl PositionedText {
 
         let (mut px0, mut py0, mut px1, mut py1) = (f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
         let mut y_order = Vec::with_capacity(lines.len());
+        let mut prev_rtl = false;
         for (li, line) in lines.iter_mut().enumerate() {
             let (cs, ve) = (line.char_start as usize, line.vis_char_end as usize);
-            subdivide_ligatures(&mut rects, cs, ve);
+            let (mut has_visual, mut geom_rtl) = (false, None);
+            let (mut row_first, mut row_last) = (None::<[f32; 4]>, [0.0f32; 4]);
+            for &r in &rects[cs..ve] {
+                if !is_visual(r) { continue; }
+                has_visual = true;
+                match row_first {
+                    None => { row_first = Some(r); row_last = r; }
+                    Some(rf) if same_visual_row(rf, r) => row_last = r,
+                    Some(rf) => {
+                        let (f_mid, l_mid) = (rf[0] + rf[2] * 0.5, row_last[0] + row_last[2] * 0.5);
+                        if (f_mid - l_mid).abs() > 0.01 { geom_rtl = Some(f_mid > l_mid); break; }
+                        row_first = Some(r); row_last = r;
+                    }
+                }
+            }
+            if geom_rtl.is_none() && let Some(rf) = row_first {
+                let (f_mid, l_mid) = (rf[0] + rf[2] * 0.5, row_last[0] + row_last[2] * 0.5);
+                if (f_mid - l_mid).abs() > 0.01 { geom_rtl = Some(f_mid > l_mid); }
+            }
+            let line_text = &text_slice[line.byte_start as usize..line.vis_byte_end as usize];
+            let rtl = if let Some(dir) = geom_rtl {
+                dir
+            } else if has_visual {
+                crate::first_strong_char(line_text, false) == Some(crate::Direction::Rtl)
+            } else {
+                match crate::first_strong_char(line_text, false) {
+                    Some(dir) => dir == crate::Direction::Rtl,
+                    None => prev_rtl,
+                }
+            };
+            line.rtl = rtl;
+            prev_rtl = rtl;
+            subdivide_ligatures(&mut rects, text_slice, &char_bytes, cs, ve, rtl);
             let (mut lx0, mut ly0, mut lx1, mut ly1) = (f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
             let (mut count, mut first, mut last) = (0u32, 0u32, 0u32);
             for (ci, &r) in rects.iter().enumerate().take(ve).skip(cs) {
@@ -406,14 +464,73 @@ impl PositionedText {
         }
     }
 
+    /// Whether visual character `ci` on line `line_idx` progresses right-to-left, resolving
+    /// mixed-direction runs (e.g. LTR digits inside an RTL line) from adjacent visual geometry.
+    pub(super) fn char_is_rtl(&self, line_idx: usize, ci: usize) -> bool {
+        let line = &self.inner.lines[line_idx];
+        let (cs, ve) = (line.char_start as usize, line.vis_char_end as usize);
+        if ci < cs || ci >= ve { return line.rtl; }
+        let rects = &self.inner.rects;
+        let r = rects[ci];
+        if !is_visual(r) { return line.rtl; }
+        let (lo, hi) = (r[0], r[0] + r[2]);
+        let mid = lo + r[2] * 0.5;
+        let mut prev: Option<(f32, f32)> = None;
+        for &pr in rects[cs..ci].iter().rev() {
+            if !is_visual(pr) { continue; }
+            if !same_visual_row(r, pr) { break; }
+            let pmid = pr[0] + pr[2] * 0.5;
+            if (pmid - mid).abs() > 0.01 {
+                let gap = (pr[0] - hi).max(lo - (pr[0] + pr[2])).max(0.0);
+                prev = Some((gap, pmid));
+                break;
+            }
+        }
+        let mut next: Option<(f32, f32)> = None;
+        for &nr in &rects[(ci + 1)..ve] {
+            if !is_visual(nr) { continue; }
+            if !same_visual_row(r, nr) { break; }
+            let nmid = nr[0] + nr[2] * 0.5;
+            if (nmid - mid).abs() > 0.01 {
+                let gap = (nr[0] - hi).max(lo - (nr[0] + nr[2])).max(0.0);
+                next = Some((gap, nmid));
+                break;
+            }
+        }
+        match (next, prev) {
+            (Some((ng, nmid)), Some((pg, pmid))) => {
+                if ng <= pg + 1e-4 { nmid < mid } else { pmid > mid }
+            }
+            (Some((_, nmid)), None) => nmid < mid,
+            (None, Some((_, pmid))) => pmid > mid,
+            (None, None) => {
+                let ch = &self.inner.text[self.inner.char_bytes[ci] as usize..self.inner.char_bytes[ci + 1] as usize];
+                match crate::first_strong_char(ch, false) {
+                    Some(dir) => dir == crate::Direction::Rtl,
+                    None => line.rtl,
+                }
+            }
+        }
+    }
+
     fn blank_line_rect(&self, line_idx: usize) -> Option<[f32; 4]> {
         let lines = &self.inner.lines;
         let prev = lines[..line_idx].iter().rfind(|l| l.visual_count > 0);
         let next = lines[line_idx + 1..].iter().find(|l| l.visual_count > 0);
         match (prev, next) {
-            (Some(p), Some(n)) if n.y0 > p.y1 => Some([p.x0, p.y1, 0.0, (n.y0 - p.y1).min((p.y1 - p.y0).max(1.0)).max(1.0)]),
-            (Some(p), _) => Some([p.x0, p.y1, 0.0, (p.y1 - p.y0).max(1.0)]),
-            (None, Some(n)) => { let nh = (n.y1 - n.y0).max(1.0); Some([n.x0, (n.y0 - nh).max(0.0), 0.0, nh]) }
+            (Some(p), Some(n)) if n.y0 > p.y1 => {
+                let x = if p.rtl { p.x1 } else { p.x0 };
+                Some([x, p.y1, 0.0, (n.y0 - p.y1).min((p.y1 - p.y0).max(1.0)).max(1.0)])
+            }
+            (Some(p), _) => {
+                let x = if p.rtl { p.x1 } else { p.x0 };
+                Some([x, p.y1, 0.0, (p.y1 - p.y0).max(1.0)])
+            }
+            (None, Some(n)) => {
+                let x = if n.rtl { n.x1 } else { n.x0 };
+                let nh = (n.y1 - n.y0).max(1.0);
+                Some([x, (n.y0 - nh).max(0.0), 0.0, nh])
+            }
             (None, None) => None,
         }
     }
@@ -431,16 +548,49 @@ impl Iterator for PositionedA11yLines<'_> {
         let has_break = break_bytes > 0;
         let continues_line = self.emitted_for_line;
 
-        let rem_vis = vis_end.saturating_sub(self.char_cursor);
-        let take_vis = if rem_vis + usize::from(has_break) <= A11Y_MAX_CHARS {
-            rem_vis
-        } else if rem_vis == A11Y_MAX_CHARS && has_break {
+        let scan_limit = (self.char_cursor + A11Y_MAX_CHARS + 1).min(vis_end);
+        let mut row_anchor: Option<[f32; 4]> = None;
+        let mut chunk_rtl: Option<bool> = None;
+        let mut prev_ltr_end = f32::NEG_INFINITY;
+        let mut prev_rtl_start = f32::INFINITY;
+        let mut run_end = self.char_cursor;
+        while run_end < scan_limit {
+            let r = inner.rects[run_end];
+            if is_visual(r) {
+                if row_anchor.is_some_and(|ar| !same_visual_row(ar, r)) { break; }
+                let c_rtl = self.text.char_is_rtl(li, run_end);
+                match chunk_rtl {
+                    None => {
+                        row_anchor = Some(r);
+                        chunk_rtl = Some(c_rtl);
+                        prev_ltr_end = r[0] + r[2];
+                        prev_rtl_start = r[0];
+                    }
+                    Some(dir) if dir != c_rtl => break,
+                    Some(false) => {
+                        if r[0] + 1e-3 < prev_ltr_end { break; }
+                        prev_ltr_end = prev_ltr_end.max(r[0] + r[2]);
+                    }
+                    Some(true) => {
+                        if r[0] + r[2] - 1e-3 > prev_rtl_start { break; }
+                        prev_rtl_start = prev_rtl_start.min(r[0]);
+                    }
+                }
+            }
+            run_end += 1;
+        }
+        let chunk_rtl = chunk_rtl.unwrap_or(line.rtl);
+        let rem_run = run_end.saturating_sub(self.char_cursor);
+        let trailing_break = has_break && run_end == vis_end;
+        let take_vis = if rem_run + usize::from(trailing_break) <= A11Y_MAX_CHARS {
+            rem_run
+        } else if rem_run == A11Y_MAX_CHARS && trailing_break {
             A11Y_MAX_CHARS - 1
         } else {
             A11Y_MAX_CHARS
         };
         let chunk_vis_end = self.char_cursor + take_vis;
-        let include_break = has_break && chunk_vis_end == vis_end;
+        let include_break = trailing_break && chunk_vis_end == vis_end;
         let byte_start = inner.char_bytes[self.char_cursor] as usize;
         let byte_end = if include_break { line.byte_end as usize } else { inner.char_bytes[chunk_vis_end] as usize };
 
@@ -464,7 +614,12 @@ impl Iterator for PositionedA11yLines<'_> {
             lengths.push((inner.char_bytes[ci + 1] - inner.char_bytes[ci]) as u8);
             let r = inner.rects[ci];
             if is_visual(r) {
-                let pos = (r[0] - rect[0]).max(0.0);
+                let raw = if chunk_rtl {
+                    (rect[0] + rect[2] - (r[0] + r[2])).max(0.0)
+                } else {
+                    (r[0] - rect[0]).max(0.0)
+                };
+                let pos = raw.max(positions.last().copied().unwrap_or(0.0));
                 positions.push(pos); widths.push(r[2]);
                 last_end = last_end.max(pos + r[2]);
             } else {
@@ -473,7 +628,7 @@ impl Iterator for PositionedA11yLines<'_> {
         }
         if include_break {
             lengths.push(break_bytes as u8);
-            positions.push(rect[2]);
+            positions.push(rect[2].max(last_end));
             widths.push(0.0);
         }
 
@@ -486,7 +641,7 @@ impl Iterator for PositionedA11yLines<'_> {
             self.emitted_for_line = false;
         }
 
-        Some(PositionedA11yChunk { line_idx: li, range: byte_start..byte_end, rect, lengths, positions, widths, continues_line })
+        Some(PositionedA11yChunk { line_idx: li, range: byte_start..byte_end, rect, lengths, positions, widths, rtl: chunk_rtl, continues_line })
     }
 }
 

@@ -365,11 +365,13 @@ impl RuntimeCore {
                 &mut animating,
             );
         }
+        let materialized_scroll = self.materialize_eager_scroll_culls();
         let wrapped_text = self.wrap_presented_text();
         self.paint
             .record_moved(self.scene.paint_changed().iter().copied());
         let filled_text = self.fill_text();
         self.project_shape_links();
+        let mut non_text_fill = animating;
         if filled_text {
             animating = true;
             sources |= AnimSource::TEXT_FILL;
@@ -395,6 +397,7 @@ impl RuntimeCore {
             && hold_wake.is_none()
             && !reveals
             && !told_scroll
+            && !materialized_scroll
             && !filled_text
             && !wrapped_text
             && shadow_landed.is_empty();
@@ -410,6 +413,7 @@ impl RuntimeCore {
         if let idle_paint::IdleBuildSkip::Skipped { animating } =
             self.try_skip_idle_build(motion_clean)
         {
+            self.motion.set_non_text_fill_animating(animating);
             let phased_hold_wake = (self.pointer.hover_held() && self.tracks_hand_scroll_hover())
                 .then(|| self.scroll.wheel_phased_hover_hold_due(self.clock))
                 .flatten();
@@ -458,7 +462,7 @@ impl RuntimeCore {
         self.finish_keeps();
         self.paint.drawn_rect_wrote = self.write_drawn_rects();
         self.step_placeholder_clearance();
-        animating |= build_anim | self.paint.drawn_rect_wrote;
+        let mut post_anim = build_anim | self.paint.drawn_rect_wrote;
         // A selection's edge scroll stepped: it follows the pointer over this layout, and shows.
         let edge = self.laid_edge_scroll(app);
         if edge.repaint {
@@ -479,20 +483,22 @@ impl RuntimeCore {
             }
             let repaint_anim = self.build();
             build_anim |= repaint_anim;
-            animating |= repaint_anim;
+            post_anim |= repaint_anim;
         }
-        animating |= edge.queued;
-        animating |= self.laid_drag_edge_scroll();
+        post_anim |= edge.queued;
+        post_anim |= self.laid_drag_edge_scroll();
         self.laid_autoscroll();
-        animating |= self.has_due_scroll_snap();
+        post_anim |= self.has_due_scroll_snap();
         self.report_at_bottom();
         self.report_near_top();
-        animating |= self.report_scroll_snap();
-        animating |= self.report_visible_rows();
+        post_anim |= self.report_scroll_snap();
+        post_anim |= self.report_visible_rows();
         self.report_layout();
         let lock_changed = self.sync_pointer_lock();
         // A report waits for the next frame: draw one to deliver it.
-        animating |= self.report_drawn() | self.report_visible() | lock_changed;
+        post_anim |= self.report_drawn() | self.report_visible() | lock_changed;
+        animating |= post_anim;
+        non_text_fill |= post_anim;
         self.end_exit_mask();
         let mut source = |on: bool, bit: u16| {
             if on {
@@ -600,6 +606,8 @@ impl RuntimeCore {
         }
         self.commit.sync_scene_gauge(&self.scene);
         self.motion.set_anim_sources(sources);
+        self.motion
+            .set_non_text_fill_animating(non_text_fill || (sources & !AnimSource::TEXT_FILL) != 0);
         self.record_idle_paint_stamp(other_anim, animating, build_anim);
         animating
     }
@@ -702,16 +710,16 @@ impl RuntimeCore {
         if self.paint.fast.can_reuse_keep_same_frame() {
             self.paint.advance_keep_frame();
         }
-        let mut animating = self.step_motion(app, 0.0, aspect_snaps)
-            || live_animating
-            || live_size.layout_reads_moved;
-        if self.paint.has_presenter() {
-            animating |= self.step_retained_present_after_motion();
-        }
+        let prev_non_text_fill = self.motion.non_text_fill_animating();
+        let motion_anim = self.step_motion(app, 0.0, aspect_snaps);
+        let retained_anim = self.paint.has_presenter() && self.step_retained_present_after_motion();
+        let extra = live_animating || live_size.layout_reads_moved || retained_anim;
+        self.motion
+            .or_non_text_fill_animating(prev_non_text_fill || extra);
         if live_animating {
             self.motion.add_anim_sources(AnimSource::LIVE);
         }
-        let animating = animating && self.time_scale > 0.0;
+        let animating = (motion_anim || extra) && self.time_scale > 0.0;
         self.animating |= animating;
         animating
     }

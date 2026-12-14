@@ -133,6 +133,7 @@ fn scrub_redacted_text_cold(t: &mut TextSpec, input: Option<&InputSpec>) {
 pub(super) fn prepare_text(
     text: &mut Option<crate::cold::SharedBox<TextSpec>>,
     input: Option<&InputSpec>,
+    old_text: Option<&TextSpec>,
     scale: f32,
     flow: Option<crate::el::Flow>,
     in_secure: bool,
@@ -144,8 +145,11 @@ pub(super) fn prepare_text(
         t.redacted = true;
         t.clear_shape();
         if let Some(inp) = input {
+            crate::text::ParagraphLayout::evict_model_edit_hints(inp.edit.model_id());
             if t.is_input_plain_content() {
                 t.replace_content(inp.edit.display().0.into());
+            } else {
+                t.content.materialize_owned();
             }
         } else {
             t.cold.secure_revealed = true;
@@ -225,7 +229,28 @@ pub(super) fn prepare_text(
     if text.as_ref().is_some_and(|t| t.redacted || t.shape().is_none_or(|s| s.0 != scale.to_bits()))
         && let Some(t) = text
     {
-        t.key_shape_with(input, scale);
+        let scale_bits = scale.to_bits();
+        if input.is_none()
+            && !t.redacted
+            && t.spans.is_empty()
+            && t.cold.get().is_none()
+            && let Some(prev) = old_text
+            && !prev.redacted
+            && prev.spans.is_empty()
+            && prev.cold.get().is_none()
+            && let Some((prev_scale, prev_key)) = prev.shape()
+            && prev_scale == scale_bits
+            && TextSpec::style_ptr_eq(t, prev)
+            && t.dir() == prev.dir()
+            && t.wrap_anywhere() == prev.wrap_anywhere()
+            && t.total_fit() == prev.total_fit()
+            && t.content_str() == prev.content_str()
+        {
+            debug_assert_eq!(prev_key, t.fresh_shape_key_for(t.content_str(), scale));
+            t.set_shape(Some((prev_scale, prev_key)));
+        } else {
+            t.key_shape_with(input, scale);
+        }
     }
     text_measure_key(text.as_deref(), input, scale)
 }
@@ -256,6 +281,16 @@ pub(super) fn text_measure_key(
         ^ crate::text::mix_line_widgets(0, &t.cold.line_widgets)
         ^ crate::text::mix_line_layouts(0, &t.cold.line_layouts)
         ^ t.text_path().map_or(0, |tp| tp.hash_bits() ^ 0x7465_7874_7061_7468)
+        ^ match t.cold.text_columns.hash_bits() {
+            (1, 0, 0, 1, 1) => 0,
+            (count, gap_bits, tag, orphans, widows) => {
+                (u64::from(gap_bits) | (u64::from(count) << 32) | (u64::from(tag) << 48))
+                    .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                    ^ (u64::from(orphans) | (u64::from(widows) << 16))
+                        .wrapping_mul(0x517c_c1b7_2722_0a95)
+                    ^ 0x7465_7874_636f_6c73
+            }
+        }
         ^ super::super::text_layout::placeholder_measure_key(input, t, scale).rotate_left(29));
     // Secure leaves remeasure without retaining a content-derived dictionary oracle.
     let secure_measure = text.is_some_and(|t| t.redacted);

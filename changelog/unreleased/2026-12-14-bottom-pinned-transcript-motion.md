@@ -1,0 +1,1 @@
+- **Bottom-pinned transcript motion:** eliminate zero-time fold jump regressions across fractional viewports and scales, delegate nested `.growth()` motion bottom-up with `.whole_rows()` inheritance so stationary siblings never move or clip, and snap actively growing row bottom edges using post-`after_delta` phase corrections (#7202).

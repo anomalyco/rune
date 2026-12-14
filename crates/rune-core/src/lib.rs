@@ -3,7 +3,10 @@
 //! background requests, launch marks, app directories, and preferences, with no GPU or windowing
 //! dependencies. Apps normally reach these modules and types through `rune`, which re-exports them.
 
+#[doc(hidden)]
+pub mod android_jni;
 pub mod back_gesture;
+pub mod blake3;
 pub mod blend_mode;
 #[doc(hidden)]
 pub mod cold;

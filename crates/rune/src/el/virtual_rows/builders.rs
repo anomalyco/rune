@@ -35,6 +35,7 @@ impl El {
     /// ```
     #[cfg_attr(debug_assertions, track_caller)]
     pub fn virtualize(mut self, estimated_row_height: f32) -> Self {
+        crate::runtime::hooks::register_virtual();
         self.cold_mut().virtual_estimate = Some(estimated_row_height.max(1.0));
         self.flags.set(ElFlags::HAS_VIRTUAL, true);
         #[cfg(debug_assertions)]

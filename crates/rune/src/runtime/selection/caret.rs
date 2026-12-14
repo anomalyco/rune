@@ -12,16 +12,26 @@ pub(in crate::runtime) struct CaretFollowCheck {
 
 impl CaretFollowCheck {
     pub(in crate::runtime) fn new(path: String, edit: &crate::TextEdit) -> Self {
+        // Detached frame snapshots carry a certified hash; live app-owned `TextEdit` models have
+        // `certified == false` and always hash live bytes so out-of-band `pub edit.text` writes
+        // are never missed.
+        let text_fp = edit
+            .certified_text_hash()
+            .map_or_else(|| edit.text_fingerprint(), |h| (edit.text.len(), h));
         Self {
             path,
-            text_fp: edit.text_fingerprint(),
+            text_fp,
             carets: edit.caret_stamp(),
         }
     }
 
     pub(in crate::runtime) fn changed(&self, path: &str, edit: &crate::TextEdit) -> bool {
         if self.path != path { return false; }
-        self.carets != edit.caret_stamp() || self.text_fp != edit.text_fingerprint()
+        if self.carets != edit.caret_stamp() { return true; }
+        let fp = edit
+            .certified_text_hash()
+            .map_or_else(|| edit.text_fingerprint(), |h| (edit.text.len(), h));
+        self.text_fp != fp
     }
 }
 
@@ -120,8 +130,15 @@ pub(crate) struct TextInputState {
     clipboard: Option<crate::clipboard::MemoryClipboard>,
 }
 
+impl Drop for TextInputState {
+    fn drop(&mut self) {
+        crate::el::InputSpec::clear_pool();
+    }
+}
+
 impl TextInputState {
     pub(in crate::runtime) fn rest(&mut self) {
+        crate::el::InputSpec::clear_pool();
         crate::runtime::rest::shrink_map(&mut self.input_scroll, 16);
         self.sel_heard.rest();
     }

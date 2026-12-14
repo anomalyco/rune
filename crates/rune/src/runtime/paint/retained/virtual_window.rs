@@ -4,12 +4,22 @@
 
 use rune_motion::{NodeId, Vec2, snap::grid};
 
+mod auto_pose;
+
 use crate::el::virtual_list::VirtualList;
+
 use crate::present::{
     ArmedPoseLayer, ClipProvenance, OpenRetainedCapture, POSE_MAX_RETAINED_INSTANCES,
     POSE_VIRTUAL_REBASE_LIMIT_PT, PaintedCoverage, PopulatedRange, PoseRejectReason, PresentRect,
-    RetainedLayerSpec, VirtualWindowCertificate,
+    RetainedLayerId, RetainedLayerSpec, ScrollConfig, VirtualWindowCertificate,
 };
+
+/// Synthetic `RetainedLayerId` for an implicitly auto-armed vertical scrollport.
+/// Uses bit 62 so it is non-zero and disjoint from user `RetainedLayerId`s and scroll bit 63.
+#[inline]
+pub(super) fn auto_retained_layer_id(node_id: NodeId) -> RetainedLayerId {
+    RetainedLayerId((node_id.0 & !(1u64 << 63)) | (1u64 << 62))
+}
 use crate::runtime::RuntimeCore;
 use crate::runtime::commit::apply_scratch::VirtualScrollOwner;
 use crate::runtime::scroll::touch::TouchScroll;
@@ -84,41 +94,17 @@ impl RuntimeCore {
         base_bounds: PresentRect,
         mut spec: RetainedLayerSpec,
     ) -> RetainedLayerSpec {
-        let (Some(sc), Some(st), Some(node)) = (
-            spec.scroll.as_mut(),
-            self.scroll.scrolls.get(&root_node),
-            self.tree.nodes.get(viewport_idx),
-        ) else {
-            return spec;
-        };
-        if node.scroll.is_none() {
-            return spec;
-        }
-        let is_default_pop = sc.populated.min_x == 0.0
-            && sc.populated.max_x == 0.0
-            && sc.populated.min_y == 0.0
-            && sc.populated.max_y == 0.0;
-        let is_single_vlist = matches!(
-            self.structural_virtual_list_for_viewport(viewport_idx),
-            Ok(Some(_))
-        );
+        let (Some(sc), Some(st), Some(node)) =
+            (spec.scroll.as_mut(), self.scroll.scrolls.get(&root_node), self.tree.nodes.get(viewport_idx))
+        else { return spec };
+        if node.scroll.is_none() { return spec; }
+        let is_default_pop = sc.populated == PopulatedRange::default();
+        let is_single_vlist = matches!(self.structural_virtual_list_for_viewport(viewport_idx), Ok(Some(_)));
+        let live_max_y = (st.max.max(0.0) + f64::from(base_bounds.h.max(0.0))) as f32;
         if is_default_pop {
-            let max_x = if node.scroll_axes.x() {
-                (st.x.max.max(0.0) + f64::from(base_bounds.w.max(0.0))) as f32
-            } else {
-                0.0
-            };
-            let max_y = if node.scroll_axes.y() {
-                (st.max.max(0.0) + f64::from(base_bounds.h.max(0.0))) as f32
-            } else {
-                0.0
-            };
-            sc.populated = PopulatedRange::new(0.0, max_x, 0.0, max_y);
-        } else if is_single_vlist
-            && sc.populated.min_y <= 0.0
-            && sc.populated.max_x <= sc.populated.min_x
-        {
-            let live_max_y = (st.max.max(0.0) + f64::from(base_bounds.h.max(0.0))) as f32;
+            let max_x = if node.scroll_axes.x() { (st.x.max.max(0.0) + f64::from(base_bounds.w.max(0.0))) as f32 } else { 0.0 };
+            sc.populated = PopulatedRange::new(0.0, max_x, 0.0, if node.scroll_axes.y() { live_max_y } else { 0.0 });
+        } else if is_single_vlist && sc.populated.min_y <= 0.0 && sc.populated.max_x <= sc.populated.min_x {
             sc.populated = PopulatedRange::vertical(0.0, live_max_y);
         }
         spec
@@ -178,37 +164,16 @@ impl RuntimeCore {
         viewport_idx: usize,
         target_offset_y: Option<f32>,
     ) -> Result<Option<(usize, &VirtualList)>, ()> {
-        let Some(scroll_node) = self.tree.nodes.get(viewport_idx) else {
-            return Err(());
-        };
-        if scroll_node.hidden()
-            || self.subtree_exiting(viewport_idx)
-            || scroll_node.virtual_list()
-            || scroll_node.virtual_items()
-        {
+        let Some(scroll_node) = self.tree.nodes.get(viewport_idx) else { return Err(()) };
+        if scroll_node.hidden() || self.subtree_exiting(viewport_idx) || scroll_node.virtual_list() || scroll_node.virtual_items() {
             return Err(());
         }
         let viewport_id = scroll_node.id;
-        let Some(owner) = self.commit.virtual_scroll_owner(viewport_id) else {
-            return Ok(None);
-        };
-        let VirtualScrollOwner::Single {
-            list_id,
-            ref list_path,
-        } = *owner
-        else {
-            return Err(());
-        };
-        let Some(sc) = scroll_node.scroll else {
-            return Err(());
-        };
-        if scroll_node.scroll_axes != crate::el::ScrollAxes::Y || scroll_node.scroll_snap.is_some()
-        {
-            return Err(());
-        }
-        let Some(st) = self.scroll.scrolls.get(&viewport_id) else {
-            return Err(());
-        };
+        let Some(owner) = self.commit.virtual_scroll_owner(viewport_id) else { return Ok(None) };
+        let VirtualScrollOwner::Single { list_id, ref list_path } = *owner else { return Err(()) };
+        let Some(sc) = scroll_node.scroll else { return Err(()) };
+        if scroll_node.scroll_axes != crate::el::ScrollAxes::Y || scroll_node.scroll_snap.is_some() { return Err(()); }
+        let Some(st) = self.scroll.scrolls.get(&viewport_id) else { return Err(()) };
         let eval_y = target_offset_y.map_or(st.offset, f64::from);
         let live_held = if st.pinned() || st.laid().is_some() {
             st.held
@@ -249,26 +214,16 @@ impl RuntimeCore {
             return Err(());
         }
 
-        let Some(&list_idx) = self.tree.node_index.get(&list_id) else {
-            return Err(());
-        };
-        if list_idx <= viewport_idx || !self.is_descendant_of(list_idx, viewport_idx) {
-            return Err(());
-        }
+        let Some(&list_idx) = self.tree.node_index.get(&list_id) else { return Err(()) };
+        if list_idx <= viewport_idx || !self.is_descendant_of(list_idx, viewport_idx) { return Err(()); }
         let mut anc = self.tree.nodes[list_idx].parent();
         while let Some(p) = anc {
-            if p == viewport_idx {
-                break;
-            }
+            if p == viewport_idx { break; }
             let pn = &self.tree.nodes[p];
-            if pn.scroll.is_some() || pn.virtual_list() || pn.virtual_items() {
-                return Err(());
-            }
+            if pn.scroll.is_some() || pn.virtual_list() || pn.virtual_items() { return Err(()); }
             anc = pn.parent();
         }
-        if anc != Some(viewport_idx) {
-            return Err(());
-        }
+        if anc != Some(viewport_idx) { return Err(()); }
 
         let list_node = &self.tree.nodes[list_idx];
         let lp = list_path.as_ref();
@@ -439,18 +394,18 @@ impl RuntimeCore {
         base_scroll_offset: Vec2,
         painted_coverage: &mut PaintedCoverage,
     ) -> Option<VirtualWindowCertificate> {
+        macro_rules! block_cert {
+            () => {{
+                painted_coverage.has_pose_blocking_descendants = true;
+                return None;
+            }};
+        }
         let (list_idx, v) = match self.eligible_virtual_list_for_viewport(cap.node_index) {
             Ok(None) => return None,
             Ok(Some(pair)) => pair,
-            Err(()) => {
-                painted_coverage.has_pose_blocking_descendants = true;
-                return None;
-            }
+            Err(()) => block_cert!(),
         };
-        let Some(st) = self.scroll.scrolls.get(&cap.root_node) else {
-            painted_coverage.has_pose_blocking_descendants = true;
-            return None;
-        };
+        let Some(st) = self.scroll.scrolls.get(&cap.root_node) else { block_cert!() };
         let (arm_list_offset, arm_pinned) = v.at(st.offset, st.pinned());
         let (baked_list_offset, _) = v.at(f64::from(base_scroll_offset.y), false);
         if arm_pinned
@@ -459,97 +414,40 @@ impl RuntimeCore {
             || v.needs_window(baked_list_offset, false)
             || v.viewport_uncovered(baked_list_offset, false)
         {
-            painted_coverage.has_pose_blocking_descendants = true;
-            return None;
+            block_cert!();
         }
 
-        let rows = v.row_count();
-        let cur = v.mounted_row_range();
-        let pad = v.pad_start_f64();
-        let vp = f64::from(v.viewport);
-        let max_list_offset = v.max_offset();
-        let has_vis_obs = self.tree.nodes[list_idx]
-            .handlers
-            .get()
-            .is_some_and(|h| h.on_visible_rows.is_some());
-        if has_vis_obs && v.is_grid() {
-            // `VirtualWindowCertificate::observed_visible_*` compares row indices directly against
-            // `0..total_rows`, whereas `virtual_grid` reports item ranges (`0..keys.len()`); fail
-            // closed only when a grid attaches `on_visible_rows`.
-            painted_coverage.has_pose_blocking_descendants = true;
-            return None;
-        }
+        let (rows, cur, pad, vp, max_list_offset) =
+            (v.row_count(), v.mounted_row_range(), v.pad_start_f64(), f64::from(v.viewport), v.camera_max_offset());
+        let has_vis_obs = self.tree.nodes[list_idx].handlers.get().is_some_and(|h| h.on_visible_rows.is_some());
+        // `observed_visible_*` compares row indices against `0..total_rows`, whereas `virtual_grid`
+        // reports item ranges (`0..keys.len()`); fail closed only when a grid attaches `on_visible_rows`.
+        if has_vis_obs && v.is_grid() { block_cert!(); }
 
         let (obs_start, obs_end, vis_off_min, vis_off_max_excl, vis_bot_min_excl, vis_bot_max_incl) =
             if has_vis_obs {
-                let Some(reported) = v.reported_visible.as_ref() else {
-                    painted_coverage.has_pose_blocking_descendants = true;
-                    return None;
-                };
+                let Some(reported) = v.reported_visible.as_ref() else { block_cert!() };
                 if v.visible_range(arm_list_offset, false) != *reported
                     || v.visible_range(baked_list_offset, false) != *reported
                 {
-                    painted_coverage.has_pose_blocking_descendants = true;
-                    return None;
+                    block_cert!();
                 }
                 let (s, e) = (reported.start, reported.end);
-                let arm_cl = arm_list_offset.clamp(0.0, max_list_offset);
-                let baked_cl = baked_list_offset.clamp(0.0, max_list_offset);
-                let min_cl = arm_cl.min(baked_cl);
-                let max_cl = arm_cl.max(baked_cl);
-
-                let off_min = if s > 0 {
-                    let raw = pad + v.row_end(s);
-                    if min_cl >= raw + VISIBLE_BOUND_GUARD_PT {
-                        raw + VISIBLE_BOUND_GUARD_PT
-                    } else {
-                        min_cl
-                    }
-                } else {
-                    f64::NEG_INFINITY
-                };
+                let (arm_cl, baked_cl) = (arm_list_offset.clamp(0.0, max_list_offset), baked_list_offset.clamp(0.0, max_list_offset));
+                let (min_cl, max_cl) = (arm_cl.min(baked_cl), arm_cl.max(baked_cl));
+                let off_min = if s > 0 { (pad + v.row_end(s) + VISIBLE_BOUND_GUARD_PT).min(min_cl) } else { f64::NEG_INFINITY };
                 let off_max_excl = if s < rows {
-                    let raw = pad + v.row_end(s + 1);
-                    if max_cl < raw - VISIBLE_BOUND_GUARD_PT {
-                        raw - VISIBLE_BOUND_GUARD_PT
-                    } else {
-                        painted_coverage.has_pose_blocking_descendants = true;
-                        return None;
-                    }
-                } else {
-                    f64::INFINITY
-                };
+                    let lim = pad + v.row_end(s + 1) - VISIBLE_BOUND_GUARD_PT;
+                    if max_cl < lim { lim } else { block_cert!() }
+                } else { f64::INFINITY };
                 let bot_min_excl = if e > s {
-                    let raw = pad + v.prefix(e - 1);
-                    if min_cl + vp > raw + VISIBLE_BOUND_GUARD_PT {
-                        raw + VISIBLE_BOUND_GUARD_PT
-                    } else {
-                        painted_coverage.has_pose_blocking_descendants = true;
-                        return None;
-                    }
-                } else {
-                    f64::NEG_INFINITY
-                };
-                let bot_max_incl = if e < rows {
-                    let raw = pad + v.prefix(e);
-                    if max_cl + vp <= raw - VISIBLE_BOUND_GUARD_PT {
-                        raw - VISIBLE_BOUND_GUARD_PT
-                    } else {
-                        max_cl + vp
-                    }
-                } else {
-                    f64::INFINITY
-                };
+                    let lim = pad + v.prefix(e - 1) + VISIBLE_BOUND_GUARD_PT;
+                    if min_cl + vp > lim { lim } else { block_cert!() }
+                } else { f64::NEG_INFINITY };
+                let bot_max_incl = if e < rows { (pad + v.prefix(e) - VISIBLE_BOUND_GUARD_PT).max(max_cl + vp) } else { f64::INFINITY };
                 (s, e, off_min, off_max_excl, bot_min_excl, bot_max_incl)
             } else {
-                (
-                    0,
-                    0,
-                    f64::NEG_INFINITY,
-                    f64::INFINITY,
-                    f64::NEG_INFINITY,
-                    f64::INFINITY,
-                )
+                (0, 0, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY)
             };
 
         if painted_coverage.has_pose_blocking_descendants {
@@ -558,11 +456,12 @@ impl RuntimeCore {
         let tb = painted_coverage.threshold_bounds;
 
         let win_vp = PresentRect::new(0.0, 0.0, self.viewport.0, self.viewport.1);
+        let subtree_digest = self.scrollport_scoped_digest(cap.node_index, list_idx);
         let cert = VirtualWindowCertificate {
             owner_node: cap.root_node,
             list_node: self.tree.nodes[list_idx].id,
             commit_gen: self.commit.commit_gen(),
-            nodes_gen: self.tree.nodes_gen(),
+            nodes_gen: subtree_digest,
             keys_gen: v.keys_gen(),
             layout_gen: v.layout_gen(),
             extents_gen: v.extents_gen(),
@@ -572,7 +471,7 @@ impl RuntimeCore {
             content_origin: cap.base_bounds.origin(),
             viewport: win_vp,
             dpi_scale: cap.dpi_scale,
-            list_top_pt: f64::from(v.top),
+            list_top_pt: v.top,
             list_pad_top_pt: pad,
             list_viewport_pt: vp,
             scroll_max_y_pt: st.max,
@@ -613,7 +512,7 @@ impl RuntimeCore {
     /// arm-time logical `f64` [`crate::present::ScrollThresholdBounds`] against current runtime
     /// generations, observer report states, virtual-list state, and candidate `f64` + snapped
     /// scroll offsets.
-    pub(super) fn verify_armed_virtual_window_live(
+    pub(in crate::runtime) fn verify_armed_virtual_window_live(
         &self,
         armed: &ArmedPoseLayer,
         candidate_scroll: Option<(f64, f64)>,
@@ -627,39 +526,39 @@ impl RuntimeCore {
         if let Some(&vi) = self.tree.node_index.get(&armed.root_node)
             && self.tree.nodes[vi].scroll.is_some()
         {
-            let Some(st) = self.scroll.scrolls.get(&armed.root_node) else {
-                return Err(PoseRejectReason::GenerationMismatch);
-            };
-            if st.laid().is_some() || st.slack.height() != 0.0 || st.slack.moving() {
-                return Err(PoseRejectReason::UnsupportedSubtree);
-            }
+            let Some(st) = self.scroll.scrolls.get(&armed.root_node) else { return Err(PoseRejectReason::GenerationMismatch) };
+            if st.laid().is_some() || st.slack.height() != 0.0 || st.slack.moving() { return Err(PoseRejectReason::UnsupportedSubtree); }
             let tb = &armed.painted_coverage.threshold_bounds;
-            if st.max.to_bits() != tb.scroll_max_y_pt.to_bits() {
-                return Err(PoseRejectReason::GenerationMismatch);
-            }
-            if !tb.admits(sy) || st.pinned() {
-                return Err(PoseRejectReason::OutsidePaintedCoverage);
-            }
-            if !self.verify_viewport_observers_reported_at(vi, st, sy.clamp(0.0, st.max)) {
-                return Err(PoseRejectReason::UnsupportedSubtree);
-            }
+            if st.max.to_bits() != tb.scroll_max_y_pt.to_bits() { return Err(PoseRejectReason::GenerationMismatch); }
+            if !tb.admits(sy) || st.pinned() { return Err(PoseRejectReason::OutsidePaintedCoverage); }
+            if !self.verify_viewport_observers_reported_at(vi, st, sy.clamp(0.0, st.max)) { return Err(PoseRejectReason::UnsupportedSubtree); }
         }
         let Some(cert) = &armed.virtual_window else {
-            if self.commit.virtual_scroll_owner(armed.root_node).is_some() {
-                return Err(PoseRejectReason::UnsupportedSubtree);
-            }
-            return Ok(());
+            return if self.commit.virtual_scroll_owner(armed.root_node).is_some() { Err(PoseRejectReason::UnsupportedSubtree) } else { Ok(()) };
         };
-        if self.commit.commit_gen() != cert.commit_gen || self.tree.nodes_gen() != cert.nodes_gen {
+        let Some(&vi) = self.tree.node_index.get(&armed.root_node) else { return Err(PoseRejectReason::GenerationMismatch) };
+        let Some(&list_idx) = self.tree.node_index.get(&cert.list_node) else { return Err(PoseRejectReason::GenerationMismatch) };
+        let vp_node = &self.tree.nodes[vi];
+        let list_node = &self.tree.nodes[list_idx];
+        let live_digest = self.scrollport_scoped_digest(vi, list_idx);
+        let target_w = (vp_node.target[2] - vp_node.target[0]).max(0.0);
+        let target_h = (vp_node.target[3] - vp_node.target[1]).max(0.0);
+        let drawn_ok = self.paint.drawn.get(vi).is_some_and(|d| {
+            (d[0] - armed.base_bounds.x).abs() <= 0.5
+                && (d[1] - armed.base_bounds.y).abs() <= 0.5
+                && (d[2] - armed.base_bounds.w).abs() <= 0.5
+                && (d[3] - armed.base_bounds.h).abs() <= 0.5
+        });
+        if vp_node.id != cert.owner_node
+            || list_node.id != cert.list_node
+            || live_digest != cert.nodes_gen
+            || (target_w - armed.base_bounds.w).abs() > 0.5
+            || (target_h - armed.base_bounds.h).abs() > 0.5
+            || !drawn_ok
+        {
             return Err(PoseRejectReason::GenerationMismatch);
         }
-        let Some(&vi) = self.tree.node_index.get(&armed.root_node) else {
-            return Err(PoseRejectReason::GenerationMismatch);
-        };
-        let Some(&list_idx) = self.tree.node_index.get(&cert.list_node) else {
-            return Err(PoseRejectReason::GenerationMismatch);
-        };
-        let lp = self.tree.nodes[list_idx].path.as_str();
+        let lp = list_node.path.as_str();
         let Some(v) = self.commit.virtuals.get(lp) else {
             return Err(PoseRejectReason::GenerationMismatch);
         };
@@ -668,16 +567,15 @@ impl RuntimeCore {
             .scrolls
             .get(&armed.root_node)
             .map(|st| st.max.to_bits());
-        if self.tree.nodes[list_idx].id != cert.list_node
-            || v.keys_gen() != cert.keys_gen
+        if v.keys_gen() != cert.keys_gen
             || v.layout_gen() != cert.layout_gen
             || v.extents_gen() != cert.extents_gen
             || v.row_count() != cert.total_rows
             || v.mounted_row_range() != (cert.mounted_start..cert.mounted_end)
-            || f64::from(v.top).to_bits() != cert.list_top_pt.to_bits()
+            || v.top.to_bits() != cert.list_top_pt.to_bits()
             || f64::from(v.viewport).to_bits() != cert.list_viewport_pt.to_bits()
             || v.pad_start_f64().to_bits() != cert.list_pad_top_pt.to_bits()
-            || v.max_offset().to_bits() != cert.max_list_offset_pt.to_bits()
+            || v.camera_max_offset().to_bits() != cert.max_list_offset_pt.to_bits()
             || (f64::from(v.viewport) * f64::from(v.edge_vp())).to_bits() != cert.edge_pt.to_bits()
             || live_scroll_max != Some(cert.scroll_max_y_pt.to_bits())
         {
@@ -725,4 +623,5 @@ impl RuntimeCore {
         }
         Ok(())
     }
+
 }

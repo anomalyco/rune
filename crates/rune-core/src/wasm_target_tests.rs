@@ -176,7 +176,7 @@ fn phase2_manifests_gate_browser_deps_on_wasm32_unknown_os() {
     let text = read_crate_file("rune-text", "Cargo.toml");
     assert!(
         text.contains(
-            r#"[target.'cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), not(target_os = "windows"), not(target_os = "macos")))'.dependencies]"#,
+            r#"[target.'cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), not(target_os = "windows"), not(target_vendor = "apple"), not(target_os = "linux")))'.dependencies]"#,
         ),
         "crates/rune-text/Cargo.toml must enable parley/complex-scripts on non-browser wasm32 targets",
     );

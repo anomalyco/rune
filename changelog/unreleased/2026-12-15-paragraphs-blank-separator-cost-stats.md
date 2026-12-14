@@ -1,0 +1,1 @@
+- Seed `Lazy::cost_stats` from `cache_cost_parts` after blank-separator or splice layouts and keep `prev_metrics` width tracking active on unseeded fills, eliminating repeated full-paragraph cache-cost and width scans during background paragraph fills.

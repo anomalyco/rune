@@ -126,6 +126,49 @@ fn inline_cap_boundary_and_multibyte_utf8() {
 }
 
 #[test]
+fn from_string_inlines_short_strings_with_zero_heap_allocs_and_wipes_released_buf() {
+    // Exact-cap `String` at `INLINE_CAP` inlines without allocating and wipes the released buffer.
+    let exact_at = "x".repeat(INLINE_CAP);
+    assert_eq!(exact_at.capacity(), INLINE_CAP);
+    let (ptr, cap) = (exact_at.as_ptr(), exact_at.capacity());
+    let before = allocs();
+    let (inlined, check) = watch_release(ptr, cap, || TextStr::from(exact_at));
+    assert_eq!(allocs() - before, 0, "From<String> <= INLINE_CAP must allocate 0 heap bytes");
+    assert_eq!(check, ReleaseCheck::Zeroed, "released short String buffer must be wiped");
+    assert!(inlined.is_inline());
+    assert_eq!(inlined.as_str(), "x".repeat(INLINE_CAP));
+    assert_eq!(inlined.capacity(), 0);
+    assert_eq!(inlined.heap_bytes(), 0);
+
+    // Over-allocated short `String` (e.g. `format!`) inlines with 0 new heap allocations.
+    let mut padded = String::with_capacity(64);
+    padded.push_str("Row 42");
+    let before = allocs();
+    let padded_ts = TextStr::from(padded);
+    assert_eq!(allocs() - before, 0, "over-allocated short String must inline with 0 new allocs");
+    assert!(padded_ts.is_inline());
+    assert_eq!(padded_ts.as_str(), "Row 42");
+    assert_eq!(padded_ts.capacity(), 0);
+
+    // Multibyte UTF-8 `String` right at `INLINE_CAP` stays inline; one char past spills to Owned.
+    let utf8_at = "é".repeat(INLINE_CAP / 2);
+    assert_eq!(utf8_at.len(), INLINE_CAP);
+    let utf8_owned = utf8_at.clone();
+    let before = allocs();
+    let u_in = TextStr::from(utf8_owned);
+    assert_eq!(allocs() - before, 0, "multibyte UTF-8 String at INLINE_CAP must inline with 0 allocs");
+    assert!(u_in.is_inline());
+    assert_eq!(u_in.as_str(), utf8_at);
+
+    let over = "y".repeat(INLINE_CAP + 1);
+    let s_over = TextStr::from(over.clone());
+    assert!(!s_over.is_inline());
+    assert_eq!(s_over.as_str(), over);
+    assert_eq!(s_over.capacity(), INLINE_CAP + 1);
+    assert_eq!(s_over.heap_bytes(), INLINE_CAP + 1);
+}
+
+#[test]
 fn secure_zeroizes_inline_at_cap_and_truncated_string_spare_capacity() {
     // 1. Inline secret of exact length `INLINE_CAP` materializes onto the heap on `.secure()` and
     //    wipes cleanly on `set_content` and `drop`.
@@ -151,13 +194,23 @@ fn secure_zeroizes_inline_at_cap_and_truncated_string_spare_capacity() {
     assert!(inline_val.is_static() && inline_val.is_empty());
 
     // 3. Truncated non-empty `String` spare capacity is zeroed when converted into `TextStr`.
+    //    Short prefixes (`<= INLINE_CAP`) inline with 0 heap allocation; longer ones spill to `Owned`.
     let mut truncated = String::from("prefix-and-secret-spare-capacity-tail");
     truncated.truncate(6);
     let (t_ptr, t_cap) = (truncated.as_ptr(), truncated.capacity());
     let (ts, t_check) = watch_release(t_ptr, t_cap, || TextStr::from(truncated));
     assert_eq!(t_check, ReleaseCheck::Zeroed, "truncated String spare capacity must be zeroed on conversion");
     assert_eq!(ts.as_str(), "prefix");
-    assert_eq!(ts.capacity(), 6);
+    assert!(ts.is_inline());
+    assert_eq!(ts.capacity(), 0);
+
+    let mut long_truncated = format!("{}-secret-spare-capacity-tail", "p".repeat(INLINE_CAP + 2));
+    long_truncated.truncate(INLINE_CAP + 2);
+    let (lt_ptr, lt_cap) = (long_truncated.as_ptr(), long_truncated.capacity());
+    let (lts, lt_check) = watch_release(lt_ptr, lt_cap, || TextStr::from(long_truncated));
+    assert_eq!(lt_check, ReleaseCheck::Zeroed, "long truncated String spare capacity must be zeroed");
+    assert!(!lts.is_inline());
+    assert_eq!(lts.capacity(), INLINE_CAP + 2);
 
     // 4. Cleared empty `String` with non-zero spare capacity is also zeroed on `TextStr::from`.
     let mut cleared = String::from("cleared-secret-remaining-in-spare-buf");
@@ -175,7 +228,7 @@ fn text_str_eq_hash_and_heap_accounting_are_consistent_across_variants() {
     let v_static = TextStr::from_static(raw);
     let v_inline = TextStr::from(raw);
     let v_shared = TextStr::from(Rc::<str>::from(raw));
-    let v_owned = TextStr::from(raw.to_owned());
+    let v_owned = TextStr::owned_from_str(raw);
 
     assert!(v_static.is_static());
     assert!(v_inline.is_inline());
@@ -600,4 +653,95 @@ fn color_spans_survive_pills_dir_by_paragraph_and_keep_custom_measurer_parity() 
     assert_eq!(run_kind(1), 0, "rich text must bypass custom TextMeasurer");
     assert_eq!(run_kind(2), 0, "rich_certified must match rich on custom TextMeasurer");
     assert_eq!(run_kind(3), 0, "color_spans_shared must match rich on custom TextMeasurer");
+}
+
+#[test]
+fn text_input_zero_copy_shared_spans_fast_path_and_slow_path_parity() {
+    use crate::text::{CertifiedSpans, ColorSpan};
+    use crate::{Ime, PaintCommand, TextEdit, text_input};
+
+    let kw = crate::color::hex("#c792ea").unwrap();
+    let ident = crate::color::hex("#82aaff").unwrap();
+    let src = "fn main() { let x = 1; }";
+    let color_rc: Rc<[ColorSpan]> = Rc::from([ColorSpan::new(0, 2, kw), ColorSpan::new(3, 7, ident)]);
+    let span_rc: Rc<[Span]> = Rc::from([Span::new(0, 2).color(kw), Span::new(3, 7).color(ident)]);
+    let edit = TextEdit::new(src);
+    let style = TextStyle::new(14.0, 400.0);
+
+    // 1. Plain direct-display text_input shares `ColorShared` zero-copy across InputSpec and TextSpec.
+    let el_color = text_input(&edit, style).color_spans_shared(Rc::clone(&color_rc));
+    let inp_color = el_color.cold.get().and_then(|c| c.input.as_deref()).expect("input spec");
+    let txt_color = el_color.text.as_deref().expect("text spec");
+    assert!(inp_color.decorations.is_color_shared());
+    assert!(txt_color.spans.is_color_shared());
+    assert!(
+        Rc::ptr_eq(inp_color.decorations.as_color_shared().unwrap(), &color_rc)
+            && Rc::ptr_eq(txt_color.spans.as_color_shared().unwrap(), &color_rc),
+        "color_spans_shared on plain direct-display text_input must share Rc<[ColorSpan]> zero-copy"
+    );
+
+    // 2. `spans_shared` and `spans_certified` also share / preserve proof on plain direct-display fields.
+    let el_shared = text_input(&edit, style).spans_shared(Rc::clone(&span_rc));
+    let txt_shared = el_shared.text.as_deref().expect("text spec");
+    assert!(
+        Rc::ptr_eq(txt_shared.spans.as_shared().unwrap(), &span_rc),
+        "spans_shared on plain direct-display text_input must share Rc<[Span]> zero-copy"
+    );
+
+    let cert: CertifiedSpans = [Span::new(0, 2).color(kw), Span::new(3, 7).color(ident)].into_iter().collect();
+    let el_cert = text_input(&edit, style).spans_certified(cert);
+    let txt_cert = el_cert.text.as_deref().expect("text spec");
+    assert!(txt_cert.spans.proof().is_paint_only_and_disjoint());
+
+    // 3. `InputSpec::decorations` PartialEq matches across ColorShared and full Span forms in O(1) for ptr_eq.
+    let el_color2 = text_input(&edit, style).color_spans_shared(Rc::clone(&color_rc));
+    let inp_color2 = el_color2.cold.get().and_then(|c| c.input.as_deref()).unwrap();
+    let inp_shared = el_shared.cold.get().and_then(|c| c.input.as_deref()).unwrap();
+    assert_eq!(inp_color.decorations, inp_color2.decorations);
+    assert_eq!(inp_color.decorations, inp_shared.decorations);
+
+    // 4. Slow path: `.conceal(...)` after `.color_spans_shared(...)` maps ColorSpan through DisplayMap.
+    let el_concealed = text_input(&edit, style).color_spans_shared(Rc::clone(&color_rc)).conceal([0..3]);
+    let txt_concealed = el_concealed.text.as_deref().expect("text spec");
+    assert_eq!(
+        txt_concealed.spans.color_at(0),
+        Some(ident),
+        "concealed fallback must remap ColorSpan offsets onto displayed bytes"
+    );
+
+    // 5. Transparent placeholder underline still resolves on plain direct-display fields.
+    let el_ul = text_input(&edit, style).color(kw).spans(vec![Span::new(0, 2).underline(Color::TRANSPARENT)]);
+    let ul_span = &el_ul.text.as_deref().unwrap().spans.as_slice()[0];
+    assert_eq!(ul_span.underline, Some(kw));
+
+    // 6. Runtime frame_snapshot parity: plain and IME preedit both paint `kw` on `text_input`.
+    struct S {
+        edit: TextEdit,
+        spans: Rc<[ColorSpan]>,
+    }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        col().size(240.0, 80.0).child(
+            text_input(&s.edit, TextStyle::new(14.0, 400.0))
+                .key("inp")
+                .w_full()
+                .on_edit(|s: &mut S| &mut s.edit)
+                .color_spans_shared(Rc::clone(&s.spans)),
+        )
+    }
+    let mut rt = Runtime::new(S { edit: TextEdit::new(src), spans: Rc::clone(&color_rc) }, view, (240.0, 80.0), Env::new(true, 1.0));
+    let snap = rt.frame_snapshot(0.0).snapshot;
+    assert!(
+        snap.commands.iter().any(|c| matches!(c, PaintCommand::Text(run) if run.color == kw)),
+        "text_input with ColorShared must paint syntax color"
+    );
+    let rect = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("inp")).unwrap().rect;
+    rt.pointer_down(rect[0] + 4.0, rect[1] + 4.0);
+    rt.pointer_up(rect[0] + 4.0, rect[1] + 4.0);
+    rt.frame(1.0 / 60.0);
+    rt.ime(Ime::Preedit("X".into(), Some((1, 1)), Vec::new()));
+    let snap_ime = rt.frame_snapshot(1.0 / 60.0).snapshot;
+    assert!(
+        snap_ime.commands.iter().any(|c| matches!(c, PaintCommand::Text(run) if run.color == kw)),
+        "text_input with ColorShared must keep syntax color during IME preedit"
+    );
 }

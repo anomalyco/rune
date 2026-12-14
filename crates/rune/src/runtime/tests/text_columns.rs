@@ -489,3 +489,58 @@ fn live_check_and_keep_epoch_detect_text_columns_change() {
         assert!(diff.is_some(), "live_check must detect text_columns change");
     }
 }
+
+#[test]
+fn toggling_orphans_and_widows_updates_intrinsic_height_in_taffy_cache() {
+    fn view(cols: &TextColumns, _: &mut Cx<TextColumns>) -> El {
+        let mut el = text(ARTICLE)
+            .key("mc")
+            .font(style())
+            .w(340.0)
+            .max_lines(3);
+        el.set_text_columns(*cols);
+        col().size(400.0, 300.0).child(el)
+    }
+
+    let unconstrained = TextColumns::new(2, 20.0);
+    let constrained = unconstrained.orphans(2).widows(2);
+
+    let mut rt = Runtime::new(unconstrained, view, (400.0, 300.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    let node0 = node_by_key(&rt, "mc");
+    let h0 = node0.local.h;
+    let cl0 = node0.text_layout().unwrap().columns().expect("unconstrained 2-col layout");
+    assert_eq!(cl0.column_count(), 2);
+    assert_eq!(cl0.columns[0].lines, 0..2);
+    assert_eq!(cl0.columns[1].lines, 2..3);
+
+    // Toggling only orphans/widows on unchanged text must invalidate Taffy's measure cache and
+    // grow intrinsic height from 2 lines (~40px) to 3 lines (~60px) as the 3-line paragraph stays whole.
+    rt.update(|cols, _| *cols = constrained);
+    rt.frame(1.0 / 60.0);
+
+    let node1 = node_by_key(&rt, "mc");
+    let h1 = node1.local.h;
+    let cl1 = node1.text_layout().unwrap().columns().expect("constrained layout");
+    assert_eq!(cl1.column_count(), 1);
+    assert_eq!(cl1.columns[0].lines, 0..3);
+    assert!(
+        h1 > h0 + 15.0,
+        "enabling orphans(2).widows(2) must increase measured height ({h0} -> {h1})"
+    );
+
+    // Toggling back restores the 2-column balanced split and original intrinsic height.
+    rt.update(|cols, _| *cols = unconstrained);
+    rt.frame(2.0 / 60.0);
+
+    let node2 = node_by_key(&rt, "mc");
+    let cl2 = node2.text_layout().unwrap().columns().expect("restored 2-col layout");
+    assert_eq!(cl2.column_count(), 2);
+    assert_eq!(cl2.columns[0].lines, 0..2);
+    assert!(
+        (node2.local.h - h0).abs() <= 1.0,
+        "restoring unconstrained columns must restore measured height ({h0} vs {})",
+        node2.local.h
+    );
+}

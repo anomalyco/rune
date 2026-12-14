@@ -174,9 +174,9 @@ pub(in crate::runtime) enum Action {
     /// A `Tx::capture_subtree` callback's id and the captured pixels or error.
     SubtreeCapture(u64, Result<crate::Pixels, String>),
     Focus(String, f32, f32),
-    /// A text field's menu: the field, the window point it opens at, and the window point where a
-    /// press asked for it (none from the keyboard).
-    FieldMenu(String, (f32, f32), Option<(f32, f32)>),
+    /// A text field's menu: the field, the window point it opens at, the window point where a
+    /// press asked for it (none from the keyboard), and whether it came from a touch long-press.
+    FieldMenu(String, (f32, f32), Option<(f32, f32)>, bool),
     /// A native touch selection handle drag step queued by edge scroll for a focused text field.
     HandleDrag(f32, f32),
     /// An in-window text selection drag-and-drop commit (same-field or cross-field move/copy).
@@ -426,6 +426,10 @@ impl RuntimeCore {
             };
         }
         if is_physical {
+            if live_only {
+                // A handler that asks for no commit cannot change another handler's animation.
+                one.strip_live_only_motion();
+            }
             merge(tx, one);
             if ran && live_only {
                 return ActionResult {
@@ -442,11 +446,7 @@ impl RuntimeCore {
         }
         if live_only && live_label.is_some() {
             // A handler that asks for no commit cannot change another handler's animation.
-            one.commit = Commit::Animate;
-            one.asked_motion = false;
-            one.motion = None;
-            one.follow_edge = false;
-            one.color_motion = None;
+            one.strip_live_only_motion();
         }
         merge(tx, one);
         if ran

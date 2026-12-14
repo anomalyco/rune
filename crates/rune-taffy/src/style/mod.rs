@@ -596,45 +596,6 @@ impl CompactStyle {
         }
     }
 
-    #[cold]
-    #[inline(never)]
-    pub fn modify_cold(&mut self, f: impl FnOnce(&mut Style)) {
-        let whole = self.whole_rows();
-        if let Some(rc) = &mut self.extra
-            && matches!(rc.as_ref(), ColdStyle::Full(_))
-        {
-            let (mut next, tier) = {
-                let ColdStyle::Full(b) = Rc::make_mut(rc) else {
-                    unreachable!();
-                };
-                f(b);
-                Self::pack_inline(b)
-            };
-            if whole {
-                next.justify_content_u8 |= JUSTIFY_WHOLE_ROWS;
-            }
-            match tier {
-                ColdTier::Full => {
-                    // Reuse the uniquely owned `Rc<ColdStyle::Full(Box<Style>)>` in place.
-                    next.extra = self.extra.take();
-                }
-                ColdTier::BoxModel(bm) => {
-                    next.extra = Some(Rc::new(ColdStyle::BoxModel(bm)));
-                }
-                ColdTier::Inline => {}
-            }
-            *self = next;
-            return;
-        }
-        let mut s = self.to_style();
-        f(&mut s);
-        let mut next = Self::from_style(s);
-        if whole {
-            next.justify_content_u8 |= JUSTIFY_WHOLE_ROWS;
-        }
-        *self = next;
-    }
-
     #[inline(always)]
     pub fn display(&self) -> Display {
         decode_display(self.mode_flags)
@@ -753,14 +714,33 @@ impl CompactStyle {
             && ((self.box_flags >> 2) & 0b11) == 0
     }
 
+    /// Whether this node's layout computation is independent of `inputs.parent_size.width`
+    /// (no aspect ratio, no percentage horizontal `size`/`min_size`/`max_size`, and no
+    /// percentage `padding`, `border`, or `margin` on any side).
+    #[inline(always)]
+    pub(crate) fn ignores_parent_width(&self) -> bool {
+        let t = self.len_tags;
+        let inline_ok = (t & 0b11) != 1
+            && ((t >> 4) & 0b11) != 1
+            && ((t >> 8) & 0b11) != 1
+            && (t & 0xF000) == 0;
+        match self.extra.as_deref() {
+            None => inline_ok,
+            Some(cold) => cold.ignores_parent_width(inline_ok),
+        }
+    }
+
     /// Whether this node's layout computation is independent of `inputs.parent_size.height`
     /// (no aspect ratio and no percentage vertical `size`/`min_size`/`max_size`).
     #[inline(always)]
     pub(crate) fn ignores_parent_height(&self) -> bool {
-        self.aspect_ratio().is_none()
-            && self.size().height.into_raw().tag() != CompactLength::PERCENT_TAG
-            && self.min_size().height.into_raw().tag() != CompactLength::PERCENT_TAG
-            && self.max_size().height.into_raw().tag() != CompactLength::PERCENT_TAG
+        let t = self.len_tags;
+        let inline_ok =
+            ((t >> 2) & 0b11) != 1 && ((t >> 6) & 0b11) != 1 && ((t >> 10) & 0b11) != 1;
+        match self.extra.as_deref() {
+            None => inline_ok,
+            Some(cold) => cold.ignores_parent_height(inline_ok),
+        }
     }
 }
 

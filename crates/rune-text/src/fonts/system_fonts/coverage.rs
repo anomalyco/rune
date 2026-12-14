@@ -301,18 +301,15 @@ impl TextSystem {
     all(test, not(target_arch = "wasm32")),
 ))]
 pub(super) fn script_tags(chars: &[char]) -> Vec<[u8; 4]> {
-    use icu_properties::{CodePointMapData, PropertyNamesShort, props::Script as UScript};
-    let names = PropertyNamesShort::<UScript>::new();
+    use icu_properties::{CodePointMapData, props::Script as UScript};
+    let script_map = CodePointMapData::<UScript>::new();
     let mut scripts: Vec<[u8; 4]> = Vec::new();
     for &ch in chars {
-        let script = CodePointMapData::<UScript>::new().get(ch);
+        let script = script_map.get(ch);
         if matches!(script, UScript::Common | UScript::Inherited | UScript::Unknown) {
             continue;
         }
-        let Some(tag) = names.get_locale_script(script) else {
-            continue;
-        };
-        let Ok(bytes) = <[u8; 4]>::try_from(tag.as_str().as_bytes()) else {
+        let Some(bytes) = crate::fonts::script_fonts::script_iso_tag(script) else {
             continue;
         };
         if !scripts.contains(&bytes) {
@@ -341,3 +338,7 @@ pub(super) fn canonical_script_cache_key(
     );
     (script, key.locale())
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "coverage_tests.rs"]
+mod tests;

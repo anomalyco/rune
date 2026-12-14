@@ -34,7 +34,7 @@ fn idx(rt: &Runtime<State>, key: &str) -> usize {
     rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some(key)).unwrap()
 }
 
-fn assert_same(copy: &Runtime<State>, fresh: &Runtime<State>, label: &str) {
+fn assert_same<S: 'static>(copy: &Runtime<S>, fresh: &Runtime<S>, label: &str) {
     assert_eq!(bytemuck::cast_slice::<Instance, u8>(&copy.core().instances), bytemuck::cast_slice::<Instance, u8>(&fresh.core().instances), "{label}: instances differ");
     assert_eq!(copy.core().marks, fresh.core().marks, "{label}: marks differ");
     assert_eq!(copy.core().hit.hits, fresh.core().hit.hits, "{label}: hits differ");
@@ -862,4 +862,134 @@ fn scan_dynamic_excl_matches_dynamic_ok_and_sticky_ancestors_reuse_with_holds() 
     assert!(tbl.is_ancestor(2));
     assert!(tbl.prepare_reusing_ancestors_keyed(8, Some((10, 99))));
     assert!(!tbl.is_ancestor(2));
+}
+
+#[test]
+fn same_topo_structural_detection_and_end_reuse_across_commits() {
+    #[derive(Clone)]
+    struct TopoState {
+        tick: u64,
+        mode: u8,
+    }
+
+    fn view(s: &TopoState, _: &mut Cx<TopoState>) -> El {
+        let leaf = |k: &str, label: String| {
+            el().key(k)
+                .size(80.0, 20.0)
+                .fill(Color { r: 0.2, g: 0.3, b: 0.5, a: 1.0 })
+                .child(text(label))
+        };
+        let mut group_a = col().key("group-a").w_full();
+        let mut group_b = col().key("group-b").w_full();
+        match s.mode {
+            // Baseline / unchanged topology across commits (`tick` updates text only).
+            0 => {
+                group_a = group_a
+                    .child(leaf("n1", format!("A1-{}", s.tick)))
+                    .child(leaf("n2", "A2".into()));
+                group_b = group_b
+                    .child(leaf("n3", "B1".into()))
+                    .child(leaf("n4", "B2".into()));
+            }
+            // Reordered siblings (same node count, different order).
+            1 => {
+                group_a = group_a
+                    .child(leaf("n2", "A2".into()))
+                    .child(leaf("n1", format!("A1-{}", s.tick)));
+                group_b = group_b
+                    .child(leaf("n4", "B2".into()))
+                    .child(leaf("n3", "B1".into()));
+            }
+            // Reparented node (`n2` moves from `group-a` to `group-b`, same node count).
+            2 => {
+                group_a = group_a.child(leaf("n1", format!("A1-{}", s.tick)));
+                group_b = group_b
+                    .child(leaf("n2", "A2".into()))
+                    .child(leaf("n3", "B1".into()))
+                    .child(leaf("n4", "B2".into()));
+            }
+            // Inserted node (`n` grows).
+            3 => {
+                group_a = group_a
+                    .child(leaf("n1", format!("A1-{}", s.tick)))
+                    .child(leaf("n2", "A2".into()))
+                    .child(leaf("n5", "A3".into()));
+                group_b = group_b
+                    .child(leaf("n3", "B1".into()))
+                    .child(leaf("n4", "B2".into()));
+            }
+            // Deleted node (`n` shrinks).
+            _ => {
+                group_a = group_a.child(leaf("n1", format!("A1-{}", s.tick)));
+                group_b = group_b.child(leaf("n3", "B1".into()));
+            }
+        }
+        col().key("root").size(240.0, 240.0).child(group_a).child(group_b)
+    }
+
+    let oracle_ends = |nodes: &[Node]| -> Vec<u32> {
+        let n = nodes.len();
+        let mut end = vec![n as u32; n];
+        let mut open: Vec<usize> = Vec::new();
+        for i in 0..n {
+            let parent = nodes[i].parent();
+            while let Some(&r) = open.last()
+                && parent.is_none_or(|p| r > p)
+            {
+                end[r] = i as u32;
+                open.pop();
+            }
+            open.push(i);
+        }
+        end
+    };
+
+    let dt = 1.0 / 60.0;
+    let make = || Runtime::new(TopoState { tick: 0, mode: 0 }, view, (240.0, 240.0), Env::new(true, 1.0));
+    let (mut copy, mut fresh) = (make(), make());
+    copy.set_paint_keep_strict(true);
+    copy.set_paint_keep_copies(true);
+    copy.frame(0.0);
+    fresh.frame(0.0);
+
+    // Commit sequence:
+    // - 2 same-topo commits (mode 0) -> structural `same_topo == true` and `k.end` reuse
+    // - reorder siblings (mode 1) -> `same_topo == false`, full stack rebuild
+    // - off_once + reparent (mode 2) then same-topo commit (mode 2) -> stale `k.end` must NOT reuse
+    // - insert (mode 3) and delete (mode 4) -> `same_topo == false`, exact ends
+    let steps: &[(u8, bool, bool, &str)] = &[
+        (0, false, true, "commit-same-topo-1"),
+        (0, false, true, "commit-same-topo-2"),
+        (1, false, false, "reorder-siblings"),
+        (2, true, false, "off-once-reparent"),
+        (2, false, true, "post-off-once-same-topo"),
+        (2, false, true, "reparent-steady-same-topo"),
+        (3, false, false, "insert-node"),
+        (4, false, false, "delete-nodes"),
+    ];
+    for &(mode, force_off, expect_same_topo, label) in steps {
+        for rt in [&mut copy, &mut fresh] {
+            rt.update(|s, tx| {
+                s.tick += 1;
+                s.mode = mode;
+                tx.instant();
+            });
+        }
+        if force_off {
+            copy.core_mut().paint.keep.off_once = true;
+        }
+        copy.frame(dt);
+        fresh.core_mut().paint.keep.off_once = true;
+        fresh.frame(dt);
+
+        if !force_off {
+            let k = &copy.core().paint.keep;
+            assert!(k.on, "{label}: PaintKeep must be active");
+            assert_eq!(k.last_same_topo, expect_same_topo, "{label}: last_same_topo mismatch");
+            assert_eq!(k.end, oracle_ends(&copy.core().tree.nodes), "{label}: k.end diverged from stack oracle");
+            assert_eq!(k.end_nodes_gen, Some(copy.core().tree.nodes_gen()), "{label}: end_nodes_gen not synced");
+        }
+        assert_eq!(copy.paint_keep_mismatches(), 0, "{label}: strict mismatch");
+        assert_same(&copy, &fresh, label);
+    }
 }

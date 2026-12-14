@@ -281,6 +281,8 @@ fn wrap_anywhere_toggle_invalidates_whole_doc_and_settled_memo_caches() {
     srt.update(|s, tx| { tx.instant(); s.wrap_anywhere = true; });
     srt.frame(1.0 / 60.0);
     assert!(block_builds() > builds_off, "toggling wrap_anywhere must invalidate settled-block memo");
+    srt.settle_all();
+    srt.frame(0.0);
     let sb0_on = find_by_suffix(&srt, "md/b0").rect[3];
     let sb1_on = find_by_suffix(&srt, "md/b1").rect[3];
     let sb2_on = find_by_suffix(&srt, "md/b2").rect[3];

@@ -9,6 +9,7 @@
 
 mod place;
 mod track;
+mod uniform;
 
 use taffy::geometry::{AbstractAxis, Line, Point, Rect, Size};
 use taffy::style::{
@@ -93,50 +94,40 @@ fn expand_explicit_axis<F>(
 where
     F: FnMut(LayoutInput, Option<usize>, &CompactStyle) -> LayoutOutput,
 {
-    {
-        let style = view.get_grid_container_style(node);
-        let auto_ok = if is_col {
-            style.grid_auto_columns().all(|t| track_is_fast(t, definite_axis))
-        } else {
-            style.grid_auto_rows().all(|t| track_is_fast(t, definite_axis))
-        };
-        if !auto_ok {
-            return None;
-        }
+    let store = &mut *view.store;
+    let style = &store.slots[u64::from(node) as usize].style;
+    let auto_ok = if is_col {
+        style.grid_auto_columns().all(|t| track_is_fast(t, definite_axis))
+    } else {
+        style.grid_auto_rows().all(|t| track_is_fast(t, definite_axis))
+    };
+    if !auto_ok {
+        return None;
     }
     let tracks_vec = if is_col {
-        &mut view.store.scratch.grid_cols
+        &mut store.scratch.grid_cols
     } else {
-        &mut view.store.scratch.grid_rows
+        &mut store.scratch.grid_rows
     };
     tracks_vec.push(FastTrack::gutter(LengthPercentage::ZERO));
-    let comp_count = {
-        let style = view.get_grid_container_style(node);
-        let list = if is_col {
-            style.grid_template_columns()
-        } else {
-            style.grid_template_rows()
-        };
-        list.map_or(0, |it| it.len())
+    let list = if is_col {
+        style.grid_template_columns()
+    } else {
+        style.grid_template_rows()
     };
     let mut explicit = 0usize;
-    for comp_i in 0..comp_count {
-        let mut single_track: Option<TrackSizingFunction> = None;
-        let mut rep_count = 0usize;
-        let mut rep_len = 0usize;
-        {
-            let style = view.get_grid_container_style(node);
-            let comp = if is_col {
-                style.grid_template_columns().unwrap().nth(comp_i).unwrap()
-            } else {
-                style.grid_template_rows().unwrap().nth(comp_i).unwrap()
-            };
+    if let Some(list) = list {
+        for comp in list {
             match comp {
                 GenericGridTemplateComponent::Single(t) => {
-                    if !track_is_fast(t, definite_axis) {
+                    if !track_is_fast(t, definite_axis) || explicit >= MAX_FAST_GRID_TRACKS {
                         return None;
                     }
-                    single_track = Some(t);
+                    if explicit > 0 {
+                        tracks_vec.push(FastTrack::gutter(gap));
+                    }
+                    tracks_vec.push(FastTrack::track(t.min, t.max));
+                    explicit += 1;
                 }
                 GenericGridTemplateComponent::Repeat(rep) => {
                     let RepetitionCount::Count(n) = rep.count() else {
@@ -147,53 +138,22 @@ where
                     {
                         return None;
                     }
-                    rep_count = n as usize;
-                    rep_len = rep.tracks().len();
-                }
-            }
-        }
-        if let Some(t) = single_track {
-            if explicit >= MAX_FAST_GRID_TRACKS {
-                return None;
-            }
-            let tracks_vec = if is_col {
-                &mut view.store.scratch.grid_cols
-            } else {
-                &mut view.store.scratch.grid_rows
-            };
-            if explicit > 0 {
-                tracks_vec.push(FastTrack::gutter(gap));
-            }
-            tracks_vec.push(FastTrack::track(t.min, t.max));
-            explicit += 1;
-        } else {
-            if explicit.saturating_add(rep_count.saturating_mul(rep_len)) > MAX_FAST_GRID_TRACKS {
-                return None;
-            }
-            for _ in 0..rep_count {
-                for ti in 0..rep_len {
-                    let t = {
-                        let style = view.get_grid_container_style(node);
-                        let comp = if is_col {
-                            style.grid_template_columns().unwrap().nth(comp_i).unwrap()
-                        } else {
-                            style.grid_template_rows().unwrap().nth(comp_i).unwrap()
-                        };
-                        let GenericGridTemplateComponent::Repeat(rep) = comp else {
-                            unreachable!()
-                        };
-                        rep.tracks().nth(ti).unwrap()
-                    };
-                    let tracks_vec = if is_col {
-                        &mut view.store.scratch.grid_cols
-                    } else {
-                        &mut view.store.scratch.grid_rows
-                    };
-                    if explicit > 0 {
-                        tracks_vec.push(FastTrack::gutter(gap));
+                    let rep_count = n as usize;
+                    let rep_len = rep.tracks().len();
+                    if explicit.saturating_add(rep_count.saturating_mul(rep_len))
+                        > MAX_FAST_GRID_TRACKS
+                    {
+                        return None;
                     }
-                    tracks_vec.push(FastTrack::track(t.min, t.max));
-                    explicit += 1;
+                    for _ in 0..rep_count {
+                        for t in rep.tracks() {
+                            if explicit > 0 {
+                                tracks_vec.push(FastTrack::gutter(gap));
+                            }
+                            tracks_vec.push(FastTrack::track(t.min, t.max));
+                            explicit += 1;
+                        }
+                    }
                 }
             }
         }
@@ -334,6 +294,35 @@ where
         {
             return Some(LayoutOutput::from_outer_size(Size { width, height: 0.0 }));
         }
+    }
+
+    if let Some(out) = uniform::try_compute_uniform_grid(
+        view,
+        node,
+        &uniform::UniformGridCtx {
+            inputs,
+            col_base,
+            contain,
+            padding,
+            border,
+            padding_border_size,
+            min_size,
+            max_size,
+            preferred_size,
+            scrollbar_gutter,
+            is_scroll_container,
+            content_box_inset,
+            align_content,
+            justify_content,
+            align_items,
+            justify_items,
+            inner_min_size,
+            inner_node_size,
+            flow,
+            gap,
+        },
+    ) {
+        return Some(out);
     }
 
     let explicit_cols = expand_explicit_axis(view, node, true, outer_node_size.width.is_some(), gap.width)?;
@@ -562,14 +551,15 @@ where
         for item_idx in item_base..item_end {
             let Some(area) = ({
                 let s = &view.store.scratch;
-                let item = &s.grid_items[item_idx];
+                let item = s.grid_items[item_idx];
                 let ct = s.grid_cols[col_base + item.col_track as usize];
                 if !ct.has_intrinsic_sizing_function() {
                     None
                 } else {
                     let rt = s.grid_rows[row_base + item.row_track as usize];
                     let col_est = track::definite_equal_track_size(&ct, inner_node_size.width);
-                    Some(Size { width: col_est, height: Some(rt.base_size) })
+                    track::inline_min_may_depend_on_row_size(view, &item, &rt, inner_node_size.height, col_est)
+                        .then_some(Size { width: col_est, height: Some(rt.base_size) })
                 }
             }) else {
                 continue;

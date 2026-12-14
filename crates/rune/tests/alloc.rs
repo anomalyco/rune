@@ -251,6 +251,7 @@ fn text_lend_allocates_nothing() {
 #[test]
 fn small_overlay_text_atlas_stays_256_kib_and_steady_frames_allocate_nothing() {
     use rune::Color;
+    #[cfg(feature = "cpu-boot")]
     use rune::render::cpu_boot::{Scene, Target, paint, record};
 
     fn bar(_: &(), _: &mut Cx<()>) -> El {
@@ -269,17 +270,20 @@ fn small_overlay_text_atlas_stays_256_kib_and_steady_frames_allocate_nothing() {
 
     // CPU-first painter and RCB1 recording round-trip must both handle the shorter 256 KiB page safely
     // and render identical non-blank pixels.
-    let size = (400, 56);
-    let scene = Scene::new(&rt.instances, &rt.text.atlas, &rt.images, size, [0.0, 0.0, 0.0, 1.0]);
-    let mut direct = vec![0u8; size.0 as usize * size.1 as usize * 4];
-    paint(&scene, &mut Target::new(&mut direct, size.0, size.1), 1).expect("direct CPU paint");
-    assert!(direct.as_chunks::<4>().0.iter().any(|p| p[0] > 0), "CPU painter drew text from 256 KiB atlas");
+    #[cfg(feature = "cpu-boot")]
+    {
+        let size = (400, 56);
+        let scene = Scene::new(&rt.instances, &rt.text.atlas, &rt.images, size, [0.0, 0.0, 0.0, 1.0]);
+        let mut direct = vec![0u8; size.0 as usize * size.1 as usize * 4];
+        paint(&scene, &mut Target::new(&mut direct, size.0, size.1), 1).expect("direct CPU paint");
+        assert!(direct.as_chunks::<4>().0.iter().any(|p| p[0] > 0), "CPU painter drew text from 256 KiB atlas");
 
-    let encoded = record::encode(&scene);
-    let decoded = record::Recording::decode(&encoded).expect("RCB1 recording decodes shorter atlas page");
-    let mut replayed = vec![0u8; size.0 as usize * size.1 as usize * 4];
-    paint(&decoded.scene(), &mut Target::new(&mut replayed, size.0, size.1), 1).expect("replayed CPU paint");
-    assert_eq!(direct, replayed, "RCB1 replay matches direct CPU paint byte for byte");
+        let encoded = record::encode(&scene);
+        let decoded = record::Recording::decode(&encoded).expect("RCB1 recording decodes shorter atlas page");
+        let mut replayed = vec![0u8; size.0 as usize * size.1 as usize * 4];
+        paint(&decoded.scene(), &mut Target::new(&mut replayed, size.0, size.1), 1).expect("replayed CPU paint");
+        assert_eq!(direct, replayed, "RCB1 replay matches direct CPU paint byte for byte");
+    }
 
     // Steady frames drawing known glyphs allocate nothing.
     rt.settle_all();
@@ -305,11 +309,14 @@ fn small_overlay_text_atlas_stays_256_kib_and_steady_frames_allocate_nothing() {
     let mut dense_rt = Runtime::new((), dense, (400.0, 400.0), Env::new(true, 2.0));
     dense_rt.frame(0.0);
     assert!(dense_rt.text.atlas.data.len() >= 512 * 1024, "dense multi-size text grew atlas past 256 KiB");
-    let dsize = (800, 800);
-    let dscene = Scene::new(&dense_rt.instances, &dense_rt.text.atlas, &dense_rt.images, dsize, [0.0, 0.0, 0.0, 1.0]);
-    let mut dout = vec![0u8; dsize.0 as usize * dsize.1 as usize * 4];
-    paint(&dscene, &mut Target::new(&mut dout, dsize.0, dsize.1), 1).expect("dense CPU paint");
-    assert!(dout.as_chunks::<4>().0.iter().any(|p| p[0] > 0), "CPU painter drew text after atlas growth");
+    #[cfg(feature = "cpu-boot")]
+    {
+        let dsize = (800, 800);
+        let dscene = Scene::new(&dense_rt.instances, &dense_rt.text.atlas, &dense_rt.images, dsize, [0.0, 0.0, 0.0, 1.0]);
+        let mut dout = vec![0u8; dsize.0 as usize * dsize.1 as usize * 4];
+        paint(&dscene, &mut Target::new(&mut dout, dsize.0, dsize.1), 1).expect("dense CPU paint");
+        assert!(dout.as_chunks::<4>().0.iter().any(|p| p[0] > 0), "CPU painter drew text after atlas growth");
+    }
 }
 
 #[test]
@@ -342,7 +349,10 @@ fn cached_fallback_material_steady_frames_allocate_nothing() {
 
 #[test]
 fn steady_cpu_overlay_frame_allocates_nothing_and_default_gpu_frame_unchanged() {
-    use rune::{Color, RendererKind};
+    use rune::Color;
+    #[cfg(feature = "cpu-boot")]
+    use rune::RendererKind;
+    #[cfg(feature = "cpu-boot")]
     use rune::render::cpu_boot::{CpuPainter, Scene, Target, attach_text};
 
     fn overlay_view(_: &(), cx: &mut Cx<()>) -> El {
@@ -367,27 +377,30 @@ fn steady_cpu_overlay_frame_allocates_nothing_and_default_gpu_frame_unchanged() 
     assert_eq!(allocs() - before_gpu, 0, "default Gpu steady overlay frames must allocate nothing");
 
     // 2. Opt-in RendererKind::Cpu steady frame (runtime + transparent Scene + CpuPainter) allocates nothing.
-    let mut rt = Runtime::new((), overlay_view, (160.0, 48.0), Env::new(true, 1.0));
-    rt.set_renderer_kind(RendererKind::Cpu);
-    attach_text(&mut rt.text.atlas);
-    rt.frame(0.0);
-    rt.settle_all();
-    rt.frame(0.0);
-    let size = (160u32, 48u32);
-    let mut painter = CpuPainter::new(1);
-    painter.fill_masks(&mut rt.text.atlas);
-    let mut dib = vec![0u8; size.0 as usize * size.1 as usize * 4];
-    let first_scene = Scene::new(&rt.instances, &rt.text.atlas, &rt.images, size, [0.0; 4]).lcd(false);
-    painter.paint(&first_scene, &mut Target::new(&mut dib, size.0, size.1)).expect("warm CPU overlay frame");
+    #[cfg(feature = "cpu-boot")]
+    {
+        let mut rt = Runtime::new((), overlay_view, (160.0, 48.0), Env::new(true, 1.0));
+        rt.set_renderer_kind(RendererKind::Cpu);
+        attach_text(&mut rt.text.atlas);
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+        let size = (160u32, 48u32);
+        let mut painter = CpuPainter::new(1);
+        painter.fill_masks(&mut rt.text.atlas);
+        let mut dib = vec![0u8; size.0 as usize * size.1 as usize * 4];
+        let first_scene = Scene::new(&rt.instances, &rt.text.atlas, &rt.images, size, [0.0; 4]).lcd(false);
+        painter.paint(&first_scene, &mut Target::new(&mut dib, size.0, size.1)).expect("warm CPU overlay frame");
 
-    let before_cpu = allocs();
-    for _ in 0..30 {
-        let _ = rt.frame(1.0 / 60.0);
-        let scene = Scene::new(&rt.instances, &rt.text.atlas, &rt.images, size, [0.0; 4]).lcd(false);
-        let painted = painter.paint(&scene, &mut Target::new(&mut dib, size.0, size.1)).expect("steady CPU overlay frame");
-        assert!(painted.rects.is_empty());
+        let before_cpu = allocs();
+        for _ in 0..30 {
+            let _ = rt.frame(1.0 / 60.0);
+            let scene = Scene::new(&rt.instances, &rt.text.atlas, &rt.images, size, [0.0; 4]).lcd(false);
+            let painted = painter.paint(&scene, &mut Target::new(&mut dib, size.0, size.1)).expect("steady CPU overlay frame");
+            assert!(painted.rects.is_empty());
+        }
+        assert_eq!(allocs() - before_cpu, 0, "steady CPU overlay frames must allocate nothing after warm-up");
     }
-    assert_eq!(allocs() - before_cpu, 0, "steady CPU overlay frames must allocate nothing after warm-up");
 }
 
 #[test]

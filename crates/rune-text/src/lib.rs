@@ -444,6 +444,8 @@ pub use raster::subpixel::SubpixelOrder;
 pub use raster::support::SmoothingSupport;
 #[doc(hidden)]
 pub use raster::support::note_dual_source;
+#[doc(hidden)]
+pub use raster::support::with_dual_source_for_test;
 pub use rune_motion::AnimLoop;
 pub use rune_motion::AnimPlayback;
 pub use rune_motion::AnimRate;
@@ -459,7 +461,7 @@ use atlas::MAX_STEADY_PAGES;
 use atlas::{glyph_cache, glyph_emit};
 use atlas::glyph_emit::Face;
 use fonts::hidden_axes::hidden_axes;
-#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+#[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
 use fonts::platform_face;
 #[cfg(test)]
 use fonts::fallback::{self, Route};
@@ -518,6 +520,9 @@ pub struct TextSystem {
     /// Incremented whenever [`Self::drop_shaped`] clears shaped caches so stale
     /// [`ParagraphLayout`]s are not reused.
     shaped_epoch: u64,
+    /// Inclusive epoch chain `(base, head)` connected solely by additive system fallback
+    /// registrations; layouts built in `base..head` can be validated instead of rebuilt.
+    pub(crate) fallback_chain: (u64, u64),
     /// Whether any layout shaped in the current `shaped_epoch` produced a `.notdef` glyph or
     /// deferred an async fallback lookup. Synchronous fallback registration only invalidates
     /// earlier shaped caches and advances `shaped_epoch` when this is set.
@@ -540,7 +545,7 @@ pub struct TextSystem {
     #[cfg(test)]
     local_embedded_inter: Option<std::sync::Arc<fonts::full_faces::EmbeddedInterDemand>>,
     /// Browser `document.fonts` generation last observed on `wasm32` (`platform_face`).
-    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
     platform_font_gen: u32,
     pub sans: String,
     pub mono: String,
@@ -702,3 +707,6 @@ mod rewrap_tests;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod web_browser_tests;

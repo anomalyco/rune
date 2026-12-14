@@ -36,6 +36,7 @@ fn a_group_is_closed_in_clones_and_holds_undo_until_it_closes() {
     assert_eq!(e.text, "c", "replace_text in the group discards the history before it");
 }
 
+#[cfg(feature = "json")]
 #[test]
 fn a_stored_soft_break_past_u32_is_rejected_not_wrapped() {
     // A stored line index wider than the `u32` the model keeps must not wrap into a real line.
@@ -54,6 +55,7 @@ fn a_stored_soft_break_past_u32_is_rejected_not_wrapped() {
     assert_eq!(target.text, "a\ncbd");
 }
 
+#[cfg(feature = "json")]
 #[test]
 fn a_stored_step_at_the_end_of_memory_is_rejected_not_overflowed() {
     // `"at": u64::MAX` fits `usize` on a 64-bit build; adding the inserted text's length to it
@@ -550,6 +552,7 @@ fn shared_rich_metadata_arcs_deduplicate_across_discrete_undo_steps() {
     assert!(e.blocks.ptr_eq(&initial_blocks));
 }
 
+#[cfg(feature = "json")]
 #[test]
 fn history_json_emits_compact_plain_blocks_and_accepts_legacy_dense_paragraphs() {
     // Plain multi-line doc emits `"k": []` instead of repeating `"p"` per line.
@@ -658,6 +661,7 @@ fn sparse_blocks_rule_navigation_and_unshared_history_eviction() {
     assert_eq!(e.text, after);
 }
 
+#[cfg(feature = "json")]
 #[test]
 fn history_json_bounds_dense_block_output_on_10k_styled_doc() {
     let lines = 10_000usize;
@@ -708,6 +712,7 @@ fn history_json_bounds_dense_block_output_on_10k_styled_doc() {
     assert_eq!(plain_json["undo"].as_array().unwrap().len(), 80);
 }
 
+#[cfg(feature = "json")]
 #[test]
 fn history_partial_eq_ignores_arc_sharing_and_internal_watermarks() {
     let mut live = TextEdit::from_parts(

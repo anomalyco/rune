@@ -336,6 +336,16 @@ impl Renderer {
     }
 
     #[inline]
+    pub fn draw_over_with(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        view: &wgpu::TextureView,
+        hook: &mut EffectHook<'_>,
+    ) {
+        self.core.draw_over_with(encoder, view, hook);
+    }
+
+    #[inline]
     pub fn draw_with_backdrop(
         &self,
         encoder: &mut wgpu::CommandEncoder,
@@ -344,6 +354,28 @@ impl Renderer {
         hook: &mut EffectBackdropHook<'_>,
     ) {
         self.core.draw_with_backdrop(encoder, view, clear, hook);
+    }
+
+    #[inline]
+    pub fn draw_over_with_backdrop(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        view: &wgpu::TextureView,
+        hook: &mut EffectBackdropHook<'_>,
+    ) {
+        self.core.draw_over_with_backdrop(encoder, view, hook);
+    }
+
+    #[inline]
+    pub fn draw_with_backdrop_load(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        view: &wgpu::TextureView,
+        load: wgpu::LoadOp<wgpu::Color>,
+        hook: &mut EffectBackdropHook<'_>,
+    ) {
+        self.core
+            .draw_with_backdrop_load(encoder, view, load, hook);
     }
 
     #[inline]
@@ -451,7 +483,7 @@ impl Renderer {
     }
 
     #[inline]
-    pub(crate) fn draw_over(&self, encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView) {
+    pub fn draw_over(&self, encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView) {
         self.core.draw_over(encoder, view);
     }
 

@@ -359,14 +359,7 @@ pub(in crate::runtime::paint) fn copy_prev_slices(
     hit_base: usize,
     shift_pt: Option<[f32; 2]>,
 ) {
-    let shift_rect = |rect: [f32; 4], d: [f32; 2]| {
-        [
-            rect[0] + d[0],
-            rect[1] + d[1],
-            rect[2] + d[0],
-            rect[3] + d[1],
-        ]
-    };
+    let shift_rect = |rect: [f32; 4], d: [f32; 2]| [rect[0] + d[0], rect[1] + d[1], rect[2] + d[0], rect[3] + d[1]];
     let mut found_marker = false;
     {
         let prev = prev_paint_slices(&rt.paint, r);
@@ -388,6 +381,12 @@ pub(in crate::runtime::paint) fn copy_prev_slices(
             rt.hit.hits.extend_from_slice(prev.hits);
             rt.hit.wheel_hits.extend_from_slice(prev.wheel);
             rt.hit.overlay_hits.extend_from_slice(prev.overlay);
+        }
+        if r.capture_slot == BASE_CAPTURE_SLOT {
+            let prev_range = range_of(r.hits(&rt.paint.keep.prev_rec_extras));
+            rt.hit.copy_kept_packed_hits(prev_range, rt.paint.keep.hits.len(), hit_base, rt.tree.nodes_gen(), rt.commit.commit_gen(), shift_pt);
+        } else if !prev.hits.is_empty() {
+            rt.hit.abort_packed_recording();
         }
         if !prev.help.is_empty() || !prev.drop.is_empty() {
             let r_hits0 = r.hits(&rt.paint.keep.prev_rec_extras)[0] as usize;
@@ -696,6 +695,7 @@ impl RuntimeCore {
         content_key: LayerContentKey,
         starts: [usize; 5],
     ) {
+        self.hit.abort_packed_recording();
         if !self.paint.keep.recording || self.paint.keep.in_lifted {
             return;
         }

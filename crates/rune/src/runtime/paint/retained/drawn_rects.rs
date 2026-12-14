@@ -127,7 +127,7 @@ impl RuntimeCore {
                 let dy_pt = sample.snapped_translation.y
                     - (sample.snapped_scroll_offset.y - group.base_scroll_offset.y);
                 if !sample.has_active_motion {
-                    ((dx_pt * s).round() / s, (dy_pt * s).round() / s)
+                    ((dx_pt * s + 0.5).floor() / s, (dy_pt * s + 0.5).floor() / s)
                 } else {
                     (dx_pt, dy_pt)
                 }
@@ -484,7 +484,6 @@ impl RuntimeCore {
         now_s: f64,
     ) {
         let s = self.env.scale.max(1e-3);
-        let snap = |v: f32| (v * s).round() / s;
         let mut updates: Vec<(crate::present::RetainedLayerId, Vec2)> = Vec::new();
         for content in &bridge.contents {
             let Some(st) = self.scroll.scrolls.get(&content.root_node) else {
@@ -493,12 +492,14 @@ impl RuntimeCore {
             if let Some(sample) = frame.layer(content.layer_id) {
                 let log_x = st.x.offset as f32;
                 let log_y = st.offset as f32;
-                let target_x = if (snap(log_x) - content.base_scroll_offset.x).abs() <= 1e-4 {
+                let snapped = crate::present::SnapPolicy::WholeDevicePixelWhenSettled
+                    .snap_scroll_offset(Vec2::new(log_x, log_y), s, false);
+                let target_x = if (snapped.x - content.base_scroll_offset.x).abs() <= 1e-4 {
                     log_x
                 } else {
                     content.base_scroll_offset.x
                 };
-                let target_y = if (snap(log_y) - content.base_scroll_offset.y).abs() <= 1e-4 {
+                let target_y = if (snapped.y - content.base_scroll_offset.y).abs() <= 1e-4 {
                     log_y
                 } else {
                     content.base_scroll_offset.y

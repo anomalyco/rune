@@ -51,13 +51,13 @@ mod draw;
 pub(crate) mod focus;
 #[cfg(target_os = "ios")]
 pub(crate) mod ios;
-pub(crate) mod linux;
+#[cfg(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))] pub(crate) mod linux;
 #[cfg(target_os = "macos")]
 pub(crate) mod macos;
 #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "windows", target_arch = "wasm32", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))))]
 mod stub;
-pub(crate) mod web;
-pub(crate) mod windows;
+#[cfg(any(test, target_arch = "wasm32"))] pub(crate) mod web;
+#[cfg(any(test, target_os = "windows"))] pub(crate) mod windows;
 
 #[cfg(test)]
 mod focus_tests;
@@ -100,6 +100,27 @@ use self::windows::Backend;
 use self::stub::Backend;
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Registers the native-view paint and host coordinator hooks on first [`NativeView`],
+/// [`El::native_view`](crate::El::native_view), or [`El::native_view_under`](crate::El::native_view_under)
+/// use.
+#[inline]
+pub(crate) fn register_native_view() {
+    crate::runtime::hooks::register_native_view_paint();
+    #[cfg(target_os = "macos")]
+    macos::register_native_views();
+    #[cfg(target_os = "windows")]
+    windows::register_native_views();
+    #[cfg(all(
+        unix,
+        not(target_os = "macos"),
+        not(target_os = "ios"),
+        not(target_os = "android")
+    ))]
+    linux::register_native_views();
+    #[cfg(target_arch = "wasm32")]
+    web::register_native_views();
+}
 
 /// Where a hosted [`NativeView`] composites relative to Rune's canvas.
 ///
@@ -190,6 +211,7 @@ impl NativeView {
     /// Off the main thread or on platforms without native view hosting yet, returns an unbacked
     /// slot whose [`HasWindowHandle::window_handle`] returns `Err(HandleError::Unavailable)`.
     pub fn new() -> Self {
+        register_native_view();
         let id = NativeViewId::next();
         Self {
             inner: Rc::new(NativeViewInner {
@@ -496,6 +518,8 @@ impl crate::El {
     /// let _host = el().size(320.0, 200.0).radius(8.0).native_view(&slot);
     /// ```
     pub fn native_view(mut self, view: &NativeView) -> Self {
+        register_native_view();
+        rune_render::layers::register_layer_effects();
         self.cold_mut().native_view = Some(view.with_placement(NativeViewPlacement::Above));
         self
     }
@@ -520,6 +544,8 @@ impl crate::El {
     /// On targets where [`NativeView::under_supported`] is `false`, records
     /// [`NativeViewPlacement::Above`] gracefully.
     pub fn native_view_under(mut self, view: &NativeView) -> Self {
+        register_native_view();
+        rune_render::layers::register_layer_effects();
         let placement = if NativeView::under_supported() {
             NativeViewPlacement::Under
         } else {
@@ -535,6 +561,7 @@ impl crate::El {
         view: &NativeView,
         placement: NativeViewPlacement,
     ) -> Self {
+        register_native_view();
         self.cold_mut().native_view = Some(view.with_placement(placement));
         self
     }

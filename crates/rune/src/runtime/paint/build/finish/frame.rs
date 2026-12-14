@@ -21,7 +21,7 @@ impl RuntimeCore {
                 // Quads a text hasn't drawn with for a while go, with the layouts they hold.
                 self.paint.text_quads.begin_frame();
                 self.paint.gradient_glyphs.begin_frame();
-                crate::runtime::paint::shape::begin_stroke_frame();
+                crate::runtime::hooks::begin_stroke_frame();
                 let mut pinned_pages = self.paint.pinned_retained_glyph_pages();
                 let pin_outlines = !self.motion.flights().is_empty() || self.paint.keep.prev_has_outlines;
                 for f in self.motion.flights() {
@@ -39,15 +39,17 @@ impl RuntimeCore {
             }
             self.marks.clear();
             self.paint.icon_aprons.clear();
+            #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
             if !self.paint.pixel_probes.is_empty() { self.paint.pixel_probes.clear(); }
             self.surfaces.clear();
             self.paint.clear_materials();
             self.paint.clear_web_images();
             self.paint.clear_native_views();
             self.paint.clear_dot_cycles();
-            self.hit.clear_frame_hits();
+            self.hit.clear_frame_hits(retry);
             self.hit.clear_help_hits();
             self.clear_drop_hits();
+            self.hit.sync_pending_packed_seq();
             self.motion.reset_loops_active();
             self.paint.scale_frame = None;
             self.paint.videos_active = false;
@@ -223,7 +225,7 @@ impl RuntimeCore {
             self.snapshot_drag_preview();
             return false;
         }
-        crate::runtime::paint::shape::end_stroke_frame();
+        crate::runtime::hooks::end_stroke_frame();
         if !self.paint.caret_blink_seen {
             self.edit.caret_blink.deactivate();
         }
@@ -267,6 +269,8 @@ impl RuntimeCore {
         self.close_layers(None, &mut layers, &mut active_cache, &mut glyph_count);
         self.paint.layer_scratch = layers;
         self.finish_retained_paint();
+        self.hit
+            .finish_frame_packed_hits(self.tree.nodes_gen(), self.commit.commit_gen());
         let was_built = self.tree.built && self.tree.built_matches();
         let hit_changed = self.update_hit_geom_gens(was_built) || self.paint.has_active_retained_layers();
         // A moving chip can enter a stationary pointer. Re-evaluate against this frame's

@@ -437,8 +437,8 @@ fn presented_run_cache_invalidates_on_target_and_layer_order_changes_with_same_b
 
     check_frame(&rt, "frame0");
     assert_eq!(rt.core().presented_runs_rebuilds(), 1);
-    let top_0 = rt.core().top_hit_id_at(80.0, 75.0).map(|id| rt.core().tree.nodes[rt.core().tree.node_index[&id]].key.clone());
-    assert_eq!(top_0.flatten().as_deref(), Some("layer-b"));
+    let top_0 = rt.core().top_hit_id_at(80.0, 75.0).and_then(|id| rt.core().tree.nodes[rt.core().tree.node_index[&id]].key.as_deref());
+    assert_eq!(top_0, Some("layer-b"));
 
     // Frame 1: add a retained target inside layer-a while keeping base_len identical.
     rt.update(|s, _| s.extra_target = true);
@@ -453,8 +453,8 @@ fn presented_run_cache_invalidates_on_target_and_layer_order_changes_with_same_b
     assert_eq!(rt.core().hit.hits.len(), base_len_0, "base_len must stay identical");
     check_frame(&rt, "frame2-swapped-order");
     assert_eq!(rt.core().presented_runs_rebuilds(), 3, "run cache must invalidate when layer order swaps");
-    let top_2 = rt.core().top_hit_id_at(80.0, 75.0).map(|id| rt.core().tree.nodes[rt.core().tree.node_index[&id]].key.clone());
-    assert_eq!(top_2.flatten().as_deref(), Some("layer-a-extra"));
+    let top_2 = rt.core().top_hit_id_at(80.0, 75.0).and_then(|id| rt.core().tree.nodes[rt.core().tree.node_index[&id]].key.as_deref());
+    assert_eq!(top_2, Some("layer-a-extra"));
 }
 
 #[cfg(target_os = "windows")]
@@ -549,4 +549,203 @@ fn windows_drag_hit_at_matches_drag_hits_with_retained_controls_and_grid() {
             );
         }
     }
+}
+
+#[test]
+fn presented_local_space_grid_matches_linear_scan_across_scroll_offsets_without_rebuilding() {
+    use crate::present::{PopulatedRange, ScrollConfig};
+    use crate::{ScrollSpec, col};
+
+    const ROW_COUNT: usize = GRID_THRESHOLD + 48;
+    const LAYER_ID: RetainedLayerId = RetainedLayerId(305);
+
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let total_h = (ROW_COUNT as f32) * 24.0;
+        let spec = RetainedLayerSpec::new(LAYER_ID)
+            .with_scroll(ScrollConfig::vertical(PopulatedRange::vertical(0.0, total_h), 0.0));
+        let mut sc = col()
+            .key("scroll-host")
+            .absolute(20.0, 40.0)
+            .size(300.0, 240.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .retained_layer(spec);
+        for idx in 0..ROW_COUNT {
+            sc = sc.child(
+                el().key(format!("ret-row-{idx}"))
+                    .size(300.0, 24.0)
+                    .fill(CARD)
+                    .on_press(|_: &mut ()| {}),
+            );
+        }
+        el().key("root").size(360.0, 320.0).fill(BG).child(sc)
+    }
+
+    let snapped_scroll_y = |core: &RuntimeCore| -> f32 {
+        let bridge = core.paint.present.as_deref().expect("present bridge active");
+        let (frame, _, _) = bridge
+            .select_frame_for_query(&HitQuery::hover(
+                Vec2::new(120.0, 140.0),
+                core.present_event_time_s(),
+            ))
+            .expect("presented frame selected");
+        frame
+            .layer(LAYER_ID)
+            .expect("retained scroll layer sampled")
+            .snapped_scroll_offset
+            .y
+    };
+
+    let check_probes = |core: &RuntimeCore, label: &str| {
+        for iy in 0..16 {
+            for ix in 0..8 {
+                let x = 10.0 + ix as f32 * 44.0;
+                let y = 20.0 + iy as f32 * 18.0;
+                let expected = brute_presented_hits_rev(core, x, y);
+                let mut rev = Vec::new();
+                let _ = core.find_hit_with_presented(x, y, |k, id, r| {
+                    rev.push((k, id, r));
+                    None::<()>
+                });
+                assert_eq!(rev, expected, "{label}: rev mismatch at ({x}, {y})");
+
+                let mut fwd = Vec::new();
+                core.for_each_hit_with_presented(x, y, |id, r| fwd.push((id, r)));
+                let expected_fwd: Vec<(NodeId, [f32; 4])> =
+                    expected.iter().rev().map(|&(_, id, r)| (id, r)).collect();
+                assert_eq!(fwd, expected_fwd, "{label}: fwd mismatch at ({x}, {y})");
+            }
+        }
+    };
+
+    let mut rt = Runtime::new((), view, (360.0, 320.0), Env::new(true, 1.0));
+    let _ = rt.frame(0.0);
+
+    let scroll_y_0 = snapped_scroll_y(rt.core());
+    check_probes(rt.core(), "scroll-0");
+    assert_eq!(
+        rt.core().presented_layer_grid_rebuilds(),
+        1,
+        "initial query must build the local-space retained target grid exactly once"
+    );
+
+    // Advance scroll via wheel ticks without changing retained content: local-space grid must
+    // match the linear oracle at every scroll offset with zero additional layer-grid rebuilds.
+    let mut saw_scroll_change = false;
+    for step in 1..=6 {
+        rt.wheel(120.0, 140.0, -72.0);
+        let _ = rt.frame((step as f64) * (1.0 / 60.0));
+        if (snapped_scroll_y(rt.core()) - scroll_y_0).abs() > 1.0 {
+            saw_scroll_change = true;
+        }
+        check_probes(rt.core(), &format!("scroll-{step}"));
+    }
+    assert!(
+        saw_scroll_change,
+        "wheel ticks must advance the retained layer's snapped_scroll_offset (stayed at {scroll_y_0})"
+    );
+    assert_eq!(
+        rt.core().presented_layer_grid_rebuilds(),
+        1,
+        "local-space retained target grid must stay at 1 build across PoseOnly scroll ticks"
+    );
+}
+
+#[test]
+fn presented_layer_grid_rebuilds_when_invisible_target_moves_with_same_content_key() {
+    const LAYER_ID: RetainedLayerId = RetainedLayerId(306);
+
+    struct State {
+        moved: bool,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let mut layer = el()
+            .key("layer")
+            .absolute(20.0, 40.0)
+            .size(300.0, 240.0)
+            .fill(CARD);
+        for idx in 0..(GRID_THRESHOLD + 8) {
+            let col = (idx % 20) as f32;
+            let row = (idx / 20) as f32;
+            layer = layer.child(
+                el().key(format!("tile-{idx}"))
+                    .absolute(col * 12.0, row * 12.0)
+                    .size(10.0, 10.0)
+                    .fill(POPOVER)
+                    .on_press(|_: &mut State| {}),
+            );
+        }
+        // Invisible hit target (no fill/border => zero GPU instances): moving it preserves
+        // `RetainedLayerContent::key` while changing `targets` geometry.
+        layer = layer
+            .child(
+                el().key("ghost-hit")
+                    .absolute(if s.moved { 200.0 } else { 20.0 }, 120.0)
+                    .size(48.0, 28.0)
+                    .on_press(|_: &mut State| {}),
+            )
+            .retained_layer(RetainedLayerSpec::new(LAYER_ID));
+        el().key("root").size(360.0, 320.0).fill(BG).child(layer)
+    }
+
+    let content_key = |rt: &Runtime<State>| {
+        rt.core()
+            .paint
+            .present
+            .as_deref()
+            .expect("present bridge active")
+            .contents
+            .iter()
+            .find(|c| c.layer_id == LAYER_ID)
+            .expect("retained layer captured")
+            .key
+    };
+    fn top_hit_key(rt: &Runtime<State>, x: f32, y: f32) -> Option<&str> {
+        rt.core().top_hit_id_at(x, y).and_then(|id| {
+            let &ni = rt.core().tree.node_index.get(&id)?;
+            rt.core().tree.nodes[ni].key.as_deref()
+        })
+    }
+    let check_point = |rt: &Runtime<State>, x: f32, y: f32, label: &str| {
+        let expected = brute_presented_hits_rev(rt.core(), x, y);
+        let mut actual = Vec::new();
+        let _ = rt.core().find_hit_with_presented(x, y, |k, id, r| {
+            actual.push((k, id, r));
+            None::<()>
+        });
+        assert_eq!(actual, expected, "{label}: rev hit mismatch at ({x}, {y})");
+    };
+
+    let mut rt = Runtime::new(State { moved: false }, view, (360.0, 320.0), Env::new(true, 1.0));
+    let _ = rt.frame(0.0);
+
+    let key_before = content_key(&rt);
+    let old_pt = (52.0, 172.0);
+    let new_pt = (232.0, 172.0);
+    check_point(&rt, old_pt.0, old_pt.1, "before-old");
+    check_point(&rt, new_pt.0, new_pt.1, "before-new");
+    assert_eq!(top_hit_key(&rt, old_pt.0, old_pt.1), Some("ghost-hit"));
+    assert_eq!(top_hit_key(&rt, new_pt.0, new_pt.1), None);
+    assert_eq!(rt.core().presented_layer_grid_rebuilds(), 1);
+
+    rt.update(|s, tx| {
+        tx.instant();
+        s.moved = true;
+    });
+    let _ = rt.frame(1.0 / 60.0);
+
+    assert_eq!(
+        content_key(&rt),
+        key_before,
+        "moving an invisible hit target must preserve LayerContentKey"
+    );
+    check_point(&rt, new_pt.0, new_pt.1, "after-new");
+    check_point(&rt, old_pt.0, old_pt.1, "after-old");
+    assert_eq!(
+        rt.core().presented_layer_grid_rebuilds(),
+        2,
+        "layer target grid must rebuild when invisible target geometry changes under the same key"
+    );
+    assert_eq!(top_hit_key(&rt, new_pt.0, new_pt.1), Some("ghost-hit"));
+    assert_eq!(top_hit_key(&rt, old_pt.0, old_pt.1), None);
 }

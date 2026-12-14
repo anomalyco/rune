@@ -235,7 +235,6 @@ unsafe extern "system" fn native_spell_check_result(
                 suggestions,
             });
         }
-        let delivered = crate::spell::android::deliver(req_id, &spans);
-        drop(delivered);
+        let _ = crate::spell::android::deliver(req_id, &spans);
     })
 }

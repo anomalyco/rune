@@ -288,16 +288,19 @@ impl PaintState {
         self.material_fallback_warned
     }
 
+    #[cfg_attr(not(any(feature = "devtools", all(debug_assertions, feature = "json"), test)), allow(dead_code))]
     #[inline]
     pub(crate) fn enable_paint_rank(&mut self) {
         self.paint_rank = Some(Vec::new());
     }
 
+    #[cfg_attr(not(any(feature = "devtools", all(debug_assertions, feature = "json"), test)), allow(dead_code))]
     #[inline]
     pub(in crate::runtime) fn paint_rank(&self, i: usize) -> u32 {
         self.paint_rank.as_ref().and_then(|r| r.get(i)).copied().unwrap_or(i as u32)
     }
 
+    #[cfg_attr(not(any(feature = "devtools", all(debug_assertions, feature = "json"), test)), allow(dead_code))]
     #[inline]
     pub(crate) fn icon_aprons(&self) -> &[[u32; 3]] {
         &self.icon_aprons

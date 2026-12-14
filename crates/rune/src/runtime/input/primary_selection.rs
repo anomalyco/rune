@@ -78,7 +78,8 @@ impl RuntimeCore {
 
     /// Once per frame, after pointer releases and keyboard selection updates have landed:
     /// claims the primary selection for what's selected, if non-empty and changed.
-    pub(in crate::runtime) fn note_primary_selection(&mut self, app: &mut dyn AppDriver) {
+    #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+    pub(in crate::runtime) fn note_primary_selection_impl(&mut self, app: &mut dyn AppDriver) {
         if !std::mem::take(&mut self.edit.primary.pending) { return; }
         let Some((key, offer)) = self.primary_offer(app) else { return };
         if self.edit.primary.claimed == Some(key) { return; }
@@ -166,7 +167,8 @@ impl RuntimeCore {
     }
 
     /// Builds the text the primary selection was asked for, from what's offered now.
-    pub(crate) fn serve_primary(&mut self, app: &mut dyn AppDriver) {
+    #[cfg_attr(not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
+    pub(in crate::runtime) fn serve_primary_impl(&mut self, app: &mut dyn AppDriver) {
         if !std::mem::take(&mut self.edit.primary.wanted) { return; }
         let text = match self.edit.primary.offer.clone() {
             Offer::None => None,

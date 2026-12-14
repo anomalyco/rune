@@ -62,7 +62,10 @@ fn rigid_glide_late_retarget_across_half_pixel_converges_without_settling() {
             g.begin_frame(2.0 / 60.0, [800.0, 600.0]);
             let (c2, gl2) = g.rigid_glide_targeted(id, [0.0, -10.515625], [false, true], [false, false], [false, true], [None, Some(-10.5)], true);
             assert_eq!(gl2, [false, true]);
-            assert!((c2[1] - 0.5).abs() < RIGID_EPS, "must align to +0.50 px by halfway step before settle: {c2:?}");
+            assert!(
+                c2[1] > -0.46875 && (c2[1] - (-0.46875)) <= 0.015625 + 1e-5,
+                "monotone release slope must stay <= 1.0 on 1/64 px step: {c2:?}"
+            );
 
             g.begin_frame(3.0 / 60.0, [800.0, 600.0]);
             let (_, gl3) = g.rigid_glide_targeted(id, [0.0, -10.5], [false, false], [false, true], [false, false], [None, None], true);
@@ -150,8 +153,8 @@ fn observer_less_wheel_scroll_interrupts_hold_corr_and_clears_after_step() {
     let (_, _, hold_corr_after_wheel, target_after_wheel) = rt.core().debug_scroll_rigid_motion_y(scroll_idx, st);
     assert!(!hold_corr_after_wheel && !target_after_wheel, "live wheel interruption must disable hold_corr_y and target_y_end");
 
-    // 3. Pinned collapse (`st.pinned() == true`) keeps `hold_corr_y == true` and `target_y_end == false`
-    //    so `from_corr` stays locked while `SnapPhase` anchors the pinned tail.
+    // 3. Pinned collapse (`st.pinned() == true`) enables `hold_corr_y` and `target_y_end` so
+    //    above-fold cohorts target-lock onto the resting pinned pixel grid and land at Rest.
     let mut rt_pin = Runtime::new(State { open: true }, view, (300.0, 320.0), Env::new(true, 1.25));
     rt_pin.set_system_reduced_motion(false);
     rt_pin.frame(0.0);
@@ -166,7 +169,7 @@ fn observer_less_wheel_scroll_interrupts_hold_corr_and_clears_after_step() {
     let st_pin = rt_pin.core().scroll.scrolls.get(&pin_id).unwrap();
     assert!(st_pin.pinned());
     let (py_driven, _, phold_corr_y, ptarget_y_end) = rt_pin.core().debug_scroll_rigid_motion_y(pin_idx, st_pin);
-    assert!(py_driven && phold_corr_y && !ptarget_y_end, "pinned collapse must hold from_corr without target_y_end");
+    assert!(py_driven && phold_corr_y && ptarget_y_end, "pinned collapse must target-lock hold_corr_y onto resting offset");
 }
 
 #[test]
@@ -769,5 +772,63 @@ fn bottom_clamped_fold_lifted_interior_and_following_glyphs_stay_bit_exact() {
             assert!(lifted_samples >= 3, "scale={scale} hz={hz}: expected >= 3 lifted samples, got {lifted_samples}");
             assert!(after_samples >= 30, "scale={scale} hz={hz}: expected >= 30 after samples, got {after_samples}");
         }
+    }
+}
+
+#[test]
+fn targeted_rigid_release_is_monotone_and_lands_at_rest_without_settling_tail() {
+    let cases = [
+        // Exact sub-1 px opposite-phase span (`10.60 -> 11.40`): old `0.5 * span` reversed backward.
+        (10.60_f32, 11.40_f32, 16usize),
+        // Reverse direction (`11.40 -> 10.60`).
+        (11.40_f32, 10.60_f32, 16usize),
+        // Typical bottom-pinned fold spans crossing fractional pixel phases (e.g. 1.98x / 1.8125x).
+        (-210.40_f32, -321.28_f32, 24usize),
+        (-321.28_f32, -210.40_f32, 24usize),
+        (-100.375_f32, -101.625_f32, 20usize),
+    ];
+    for (idx, &(start, end, steps)) in cases.iter().enumerate() {
+        let id = NodeId(900 + idx as u64);
+        let mut g = Glides::default();
+        let mut t = 0.0_f64;
+        g.begin_frame(t, [800.0, 600.0]);
+        let (_, gl0) = g.rigid_glide_targeted(id, [0.0, start], [false, false], [false, false], [false, false], [None, None], true);
+        assert_eq!(gl0, [false, false]);
+        let start_snapped = (start + 0.5).floor();
+        let end_snapped = (end + 0.5).floor();
+
+        // Commit frame (`delta = 0`): must hold `round(start)` with 0.000 px jump.
+        t += 1.0 / 60.0;
+        g.begin_frame(t, [800.0, 600.0]);
+        let (c0, gl_c0) = g.rigid_glide_targeted(id, [0.0, start], [false, true], [false, false], [false, true], [None, Some(end)], true);
+        assert_eq!(gl_c0, [false, true]);
+        let mut prev_eff = start + c0[1];
+        assert!((prev_eff - start_snapped).abs() < 1e-4, "case {idx}: dt=0 jumped {start_snapped} -> {prev_eff}");
+
+        let dir = (end - start).signum();
+        for s in 1..=steps {
+            t += 1.0 / 60.0;
+            g.begin_frame(t, [800.0, 600.0]);
+            let frac = s as f32 / steps as f32;
+            let raw = start + (end - start) * frac;
+            let (c, gl) = g.rigid_glide_targeted(id, [0.0, raw], [false, true], [false, false], [false, true], [None, Some(end)], true);
+            assert_eq!(gl, [false, true]);
+            let eff = raw + c[1];
+            let step_signed = (eff - prev_eff) * dir;
+            assert!(
+                step_signed >= -1e-4,
+                "case {idx} step {s}: non-monotone reversal {prev_eff} -> {eff} (dir={dir})"
+            );
+            prev_eff = eff;
+        }
+        assert!((prev_eff - end_snapped).abs() < 1e-3, "case {idx}: arrival eff {prev_eff} != {end_snapped}");
+
+        // Settle frame: moving_hint flips false -> lands directly at Rest with zero Settling tail.
+        t += 1.0 / 60.0;
+        g.begin_frame(t, [800.0, 600.0]);
+        let (_, gl_land) = g.rigid_glide_targeted(id, [0.0, end], [false, false], [false, false], [false, false], [None, None], true);
+        assert_eq!(gl_land, [false, false], "case {idx}: must land directly at Rest");
+        assert!(!g.easing(), "case {idx}: must not schedule RIGID_SETTLE tail");
+        assert!(!g.has_active_rigid(id), "case {idx}: rigid track must be idle at Rest");
     }
 }

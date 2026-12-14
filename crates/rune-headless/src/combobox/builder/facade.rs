@@ -3,7 +3,7 @@
 use std::marker::PhantomData;
 use std::rc::Rc;
 
-use rune::{El, HasPopup, Tx};
+use rune::{El, HasPopup, Transition, Tx};
 
 use super::ErasedCombobox;
 use crate::combobox::{ComboboxFilter, ComboboxOption, ComboboxOptionState, ComboboxState};
@@ -46,7 +46,10 @@ impl<S: 'static> Combobox<S> {
         (page_size(page: usize))
         (placement(placement: Placement))
         (gap(gap: f32))
+        (margin(margin: f32))
         (floating(floating: FloatingPlacement))
+        (transition(transition: Transition))
+        (wrap_anchored(wrap: impl FnOnce(El) -> El + 'static))
         (has_popup(popup: Option<HasPopup>))
         (render_option(render: impl Fn(ComboboxOptionState<'_>) -> El + 'static))
         (build_trigger() -> El)

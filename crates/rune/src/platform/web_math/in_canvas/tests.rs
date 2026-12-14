@@ -587,8 +587,14 @@ fn in_canvas_secondary_window_fires_on_active_trim_and_on_rest_across_lifecycle(
     let shared_origin = mgr.wall_start();
     mgr.for_each_rt_mut(|rt| assert_eq!(rt.wall_start, Some(shared_origin)));
     assert!(mgr.step_rest_windows(RestEvent::Drew { now: t0, low: false }).actions.is_empty());
-    assert!(mgr.rest_wake_deadline(false, t0).is_some());
-    assert!(mgr.rest_wake_deadline(true, t0).is_none());
+    assert_eq!(mgr.rest_wake_deadline(false, true, t0), Some(t0 + rest::REST_AFTER));
+    assert!(mgr.rest_wake_deadline(true, false, t0).is_none());
+
+    // Off-grid draw stays exact once settled idle while active unpaced drawing quantizes to +3 s.
+    let t_off = t0 + Duration::from_millis(8);
+    assert!(mgr.step_rest_windows(RestEvent::Drew { now: t_off, low: false }).actions.is_empty());
+    assert_eq!(mgr.rest_wake_deadline(false, true, t_off), Some(t_off + rest::REST_AFTER));
+    assert_eq!(mgr.rest_wake_deadline(false, false, t_off), Some(t0 + Duration::from_secs(3)));
 
     // Continuous drawing every 1 s for 35 s fires on_active_trim once at 30 s and never on_rest.
     let mut active_trim_secs = Vec::new();
@@ -612,7 +618,7 @@ fn in_canvas_secondary_window_fires_on_active_trim_and_on_rest_across_lifecycle(
     assert_eq!(trims.load(Ordering::SeqCst), 1);
     assert_eq!(rests.load(Ordering::SeqCst), 0);
 
-    // Stopping draws for REST_AFTER (10 s) fires on_rest (GiveBackUnused) and propagates needs_redraw.
+    // Stopping draws for REST_AFTER (2 s) fires on_rest (GiveBackUnused) and propagates needs_redraw.
     let idle_at = t0 + Duration::from_secs(35) + rest::REST_AFTER;
     let idle = mgr.step_rest_windows(RestEvent::Woke { now: idle_at });
     assert_eq!(idle.actions.len(), 1);
@@ -620,7 +626,7 @@ fn in_canvas_secondary_window_fires_on_active_trim_and_on_rest_across_lifecycle(
     assert_eq!(idle.actions[0].effect, RestEffect::GiveBackUnused);
     assert!(idle.needs_redraw, "on_rest returning true must request redraw");
     assert_eq!(rests.load(Ordering::SeqCst), 1);
-    assert_eq!(mgr.rest_wake_deadline(false, idle_at), None);
+    assert_eq!(mgr.rest_wake_deadline(false, true, idle_at), None);
 
     // Host canvas going unseen (Occluded(true) / document.hidden) fires GiveBackAll once and is idempotent.
     let unseen = mgr.step_rest_windows(RestEvent::Unseen);

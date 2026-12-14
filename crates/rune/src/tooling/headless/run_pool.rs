@@ -26,6 +26,7 @@ pub(super) fn note_headless_cpu_init() {
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg_attr(not(feature = "cpu-boot"), allow(dead_code))]
 pub(super) fn headless_cpu_init_count() -> usize {
     HEADLESS_CPU_INITS.with(std::cell::Cell::get)
 }
@@ -77,8 +78,15 @@ pub(super) fn run_headless_pool(
     #[cfg(not(target_arch = "wasm32"))]
     super::enter_process_headless_handoff();
     if args.headless_inspect_socket() {
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(all(not(target_arch = "wasm32"), any(feature = "devtools", all(debug_assertions, feature = "json"), test)))]
         return inspect::run(args, scale, build_initial);
+        #[cfg(all(not(target_arch = "wasm32"), not(any(feature = "devtools", all(debug_assertions, feature = "json"), test))))]
+        {
+            let _ = (scale, fallback_size, build_initial);
+            return Err(StartError::Headless(
+                crate::tooling::inspect_socket::TOOLING_DISABLED_ERROR.into(),
+            ));
+        }
         #[cfg(target_arch = "wasm32")]
         {
             let _ = (scale, fallback_size, build_initial);
@@ -127,8 +135,11 @@ pub(super) fn run_headless_pool(
     } = init_headless_renderers(&mut pool, &args, size, scale, has_sink)?;
     let writer = crate::tooling::record::Writer::new((wp, hp));
 
+    #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
     let gate_out = std::env::var_os("RUNE_MOTION_GATE").map(std::path::PathBuf::from);
-    let (mut reports, trace, gate, limits, has_comp) = if let Some(cap) = pool.capture {
+    #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
+    let mut gate = None;
+    let (mut reports, trace, limits, has_comp) = if let Some(cap) = pool.capture {
         let w = &mut pool.windows[cap];
         let mut reports = crate::frame::encoded::FrameReports::with_observability(
             w.on_frame_encoded.take(),
@@ -144,12 +155,15 @@ pub(super) fn run_headless_pool(
         }).transpose().map_err(StartError::Headless)?;
         w.app.rt_mut().frame.enable_trace_channels(trace.is_some());
         w.app.rt_mut().scene.store_mut().audit_retargets(trace.is_some());
-        let gate = gate_out.as_ref().map(|_| Box::new(w.app.new_gate(fps)));
-        (reports, trace, gate, w.limits, w.app.has_compositor())
+        #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
+        {
+            gate = gate_out.as_ref().map(|_| Box::new(w.app.new_gate(fps)));
+        }
+        (reports, trace, w.limits, w.app.has_compositor())
     } else {
         let mut reports = crate::frame::encoded::FrameReports::default();
         reports.set_refresh(Some(fps));
-        (reports, None, None, ((0.0, 0.0), None), false)
+        (reports, None, ((0.0, 0.0), None), false)
     };
     let _ = &mut reports;
     let mut bound_capture = pool.capture;
@@ -211,6 +225,7 @@ pub(super) fn run_headless_pool(
         gpu_only_frames: 0,
         reports,
         trace,
+        #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
         gate,
         frame_anim: None,
         // As on macOS, a frame change asked for while nothing moves waits a frame to start.
@@ -270,6 +285,7 @@ pub(super) fn run_headless_pool(
             if is_input {
                 script_had_input = true;
             }
+            #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
             if let Some(g) = state.gate.as_deref_mut() && is_input {
                 g.input("script");
             }
@@ -395,7 +411,18 @@ pub(super) fn run_headless_pool(
 
         if let Some(cap) = pool.capture {
             if bound_capture != Some(cap) {
-                rebind_capture_target(&mut state, &mut sink, &mut pool.windows[cap], &args, &script, &timeline, scale, fps, gate_out.as_ref())
+                rebind_capture_target(
+                    &mut state,
+                    &mut sink,
+                    &mut pool.windows[cap],
+                    &args,
+                    &script,
+                    &timeline,
+                    scale,
+                    fps,
+                    #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
+                    gate_out.as_ref(),
+                )
                     .map_err(StartError::Headless)?;
                 bound_capture = Some(cap);
             } else if pool.windows[cap].size != state.size {
@@ -520,6 +547,7 @@ pub(super) fn run_headless_pool(
         write_strip(p, &sink.strip, sink.strip_size.unwrap_or(pixel_size), &sink.crops_px, gap, args.cols).map_err(StartError::Headless)?;
     }
     clip::write(&args, &state, &script[..next_ev], pixel_size, written, stop.idle_at()).map_err(StartError::Headless)?;
+    #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
     if let (Some(mut g), Some(p)) = (state.gate.take(), &gate_out) {
         record_gate_timing(&mut g.rec, &state.cpu_ms)?;
         crate::motion_gate::evidence("", &g.rec, Some(p.display().to_string()));
@@ -536,6 +564,7 @@ pub(super) fn run_headless_pool(
 
 /// Use the same elapsed UI samples as the headless report, before trace and
 /// motion analysis. Profile and shuttered captures both contribute one per tick.
+#[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
 fn record_gate_timing(rec: &mut crate::motion_gate::Recording, elapsed: &[f64]) -> Result<(), StartError> {
     if elapsed.len() != rec.frames {
         return Err(StartError::Headless(format!(
@@ -594,13 +623,14 @@ fn init_headless_renderers(
         d.encode().is_hdr()
             || d.requested_format().is_some_and(crate::tooling::record::is_high_depth_format)
     });
-    let cpu_eligible = frame::headless_cpu_eligible(
-        has_any_comp,
-        gpu_sink.is_some(),
-        initial_gpu.is_some(),
-        args.cpu_boot.is_some(),
-        is_hdr,
-    );
+    let cpu_eligible = cfg!(feature = "cpu-boot")
+        && frame::headless_cpu_eligible(
+            has_any_comp,
+            gpu_sink.is_some(),
+            initial_gpu.is_some(),
+            args.cpu_boot.is_some(),
+            is_hdr,
+        );
 
     let (gpu, cpu, init_ms, dims) = if skip_gpu_upfront(
         args,

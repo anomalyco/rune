@@ -70,6 +70,20 @@ impl tracks::MotionState {
         self.loop_clock.last = Some((clock, t));
     }
 
+    /// Preserves this frame's loop lead and anchors the loop clock at a checked `(clock, target_t)`
+    /// instant without running `catch_loops_up`.
+    #[inline]
+    pub(in crate::runtime) fn keep_loops_on_checked_clock(
+        &mut self,
+        clock: f64,
+        target_t: f64,
+        time_scale: f32,
+        dt: f64,
+    ) {
+        self.loop_clock.lead = dt * f64::from(time_scale);
+        self.note_loop_clock_step(clock, target_t);
+    }
+
     /// Runs each of `nodes` from `scales.len()` on at its `El::time_scale` times its parent's,
     /// pushing the products onto `scales`, preserving an `exiting` node's positive `time_scale`
     /// multiplied with its parent's inherited factor while releasing a frozen `0.0` scale so

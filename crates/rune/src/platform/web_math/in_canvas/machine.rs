@@ -322,14 +322,14 @@ impl InCanvasManager {
     }
 
     /// Earliest visible `Rest` idle-trim deadline across all live in-canvas secondary windows.
-    pub(crate) fn rest_wake_deadline(&self, paced: bool, now: Instant) -> Option<Instant> {
+    pub(crate) fn rest_wake_deadline(&self, paced: bool, idle: bool, now: Instant) -> Option<Instant> {
         let mut earliest: Option<Instant> = None;
         for slot in self.slots.iter().flatten() {
             let Slot::Window(win) = slot else { continue };
             if !win.visible() {
                 continue;
             }
-            if let Some(due) = win.rest().wake_deadline(paced, now) {
+            if let Some(due) = win.rest().wake_deadline(paced, idle, now) {
                 earliest = Some(match earliest {
                     Some(best) => best.min(due),
                     None => due,

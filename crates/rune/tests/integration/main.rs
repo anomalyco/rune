@@ -74,6 +74,7 @@ mod offscreen_runtime;
 mod opacity_motion;
 mod pinned_scroll;
 mod pixel_scale;
+mod pixels_fit_scale;
 mod playground_deep;
 mod popup_menu;
 mod playground_folds;

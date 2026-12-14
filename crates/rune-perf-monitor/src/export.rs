@@ -233,6 +233,8 @@ pub struct CaptureExport {
     pub(crate) residency: Option<rune::render::WindowResidency>,
     /// Boxed: 9 classes of `OwnerResidency` would add 432 B to every export.
     pub(crate) layer_pools: Option<Box<LayerSurfacePools>>,
+    /// Boxed: export-time macOS `phys_footprint` VM + libmalloc breakdown (`None` on non-macOS).
+    pub(crate) macos_footprint: Option<Box<procwatch::MacosFootprint>>,
     pub(crate) memory_rows: Box<[MemoryRow]>,
     pub(crate) frames: Box<[ExportFrame]>,
 }
@@ -338,6 +340,29 @@ impl CaptureExport {
     pub fn with_residency_sample(mut self, sample: ResidencySample) -> Self {
         self.residency = Some(sample.residency());
         self.set_layer_pools(sample.layer_pools());
+        self
+    }
+
+    pub fn macos_footprint(&self) -> Option<procwatch::MacosFootprint> {
+        self.macos_footprint.as_deref().copied()
+    }
+
+    pub fn with_macos_footprint(mut self, footprint: Option<procwatch::MacosFootprint>) -> Self {
+        self.set_macos_footprint(footprint);
+        self
+    }
+
+    pub fn set_macos_footprint(&mut self, footprint: Option<procwatch::MacosFootprint>) {
+        self.macos_footprint = footprint.map(Box::new);
+    }
+
+    /// Attaches the O(1) Metal driver allocation counter (`-[MTLDevice currentAllocatedSize]`)
+    /// to an existing [`procwatch::MacosFootprint`] snapshot (no-op when `macos_footprint` is
+    /// `None`).
+    pub fn with_metal_driver_allocated_bytes(mut self, bytes: u64) -> Self {
+        if let Some(fp) = self.macos_footprint.as_deref_mut() {
+            fp.metal_driver_allocated_bytes = Some(bytes);
+        }
         self
     }
 
@@ -487,6 +512,7 @@ pub(crate) fn build_export(
         procwatch_keys,
         residency: None,
         layer_pools: None,
+        macos_footprint: procwatch::macos_footprint().map(Box::new),
         memory_rows,
         frames: frames.into_boxed_slice(),
     }

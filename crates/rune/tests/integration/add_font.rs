@@ -435,7 +435,7 @@ fn global_lazy_pua_fonts_materialize_across_windows_and_additive_subsets() {
 }
 
 fn global_lazy_pua_fonts_materialize_across_windows_and_additive_subsets_body() {
-    let subset_a = make_pua_test_font("Global Lazy PUA Icons", &['\u{E0A0}']);
+    let subset_a = make_pua_test_font("Global Lazy PUA Icons", &['\u{E700}']);
     let subset_b = make_pua_test_font("Global Lazy PUA Icons", &['\u{F120}']);
     let batch: &'static [&'static [u8]] = Box::leak(vec![subset_a, subset_b].into_boxed_slice());
 
@@ -463,11 +463,11 @@ fn global_lazy_pua_fonts_materialize_across_windows_and_additive_subsets_body() 
     );
 
     // First PUA glyph in win1 materializes both additive subsets synchronously before shaping.
-    win1.update(|s, _| *s = "git \u{E0A0} \u{F120}".to_owned());
+    win1.update(|s, _| *s = "git \u{E700} \u{F120}".to_owned());
     win1.frame(1.0 / 60.0);
     assert_ne!(font_epoch(), epoch_before, "first PUA glyph must materialize and bump font_epoch");
     assert!(
-        layout_has_zero_notdef(&mut win1.text, "\u{E0A0}", subset_a.as_ptr()),
+        layout_has_zero_notdef(&mut win1.text, "\u{E700}", subset_a.as_ptr()),
         "win1 must resolve subset A zero-copy with zero .notdef",
     );
     assert!(
@@ -477,7 +477,7 @@ fn global_lazy_pua_fonts_materialize_across_windows_and_additive_subsets_body() 
 
     // Sibling win2 shaping PUA on its very first PUA frame adopts the faces synchronously.
     assert!(
-        layout_has_zero_notdef(&mut win2.text, "\u{E0A0}", subset_a.as_ptr()),
+        layout_has_zero_notdef(&mut win2.text, "\u{E700}", subset_a.as_ptr()),
         "win2 must adopt materialized lazy PUA subset A before shaping frame 1",
     );
     assert!(

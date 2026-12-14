@@ -32,6 +32,8 @@ impl Renderer {
                 if used0 > 0 {
                     staging.copy_texture_rows(&old, &self.atlas, used0);
                     copied = true;
+                } else {
+                    self.uploads.set_atlas_page_state(0, (0, 0));
                 }
                 rebind_page0 = true;
             }
@@ -58,6 +60,8 @@ impl Renderer {
                 if used > 0 {
                     staging.copy_texture_rows(&old, &self.atlas_pages[index].0, used);
                     copied = true;
+                } else {
+                    self.uploads.set_atlas_page_state(index + 1, (0, 0));
                 }
                 self.layers.bump_glyph_version(index);
                 page_replaced = true;

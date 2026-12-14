@@ -162,6 +162,51 @@ impl Announcement {
         out
     }
 
+    /// Drains any undelivered active announcement plus all queued announcements in priority-FIFO
+    /// order (`Assertive` strictly ahead of `Polite`, FIFO within each lane), returning clean
+    /// authored text without the `\u{200B}` diffing suffix used by [`Self::words`].
+    pub(crate) fn take_all(&mut self) -> Vec<(String, crate::LiveRegion)> {
+        let active = (!self.delivered
+            && self.how != crate::LiveRegion::Off
+            && !self.text.trim().is_empty())
+        .then(|| (std::mem::take(&mut self.text), self.how));
+        self.text.clear();
+        self.how = crate::LiveRegion::Off;
+        self.at = None;
+        self.delivered = true;
+        self.frame_sealed = false;
+
+        let total = usize::from(active.is_some())
+            + self.pending_assertive.len()
+            + self.pending_polite.len();
+        if total == 0 {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(total);
+        let mut active_polite = None;
+        if let Some((text, how)) = active {
+            match how {
+                crate::LiveRegion::Assertive => out.push((text, how)),
+                crate::LiveRegion::Polite => active_polite = Some((text, how)),
+                crate::LiveRegion::Off => {}
+            }
+        }
+        out.extend(
+            self.pending_assertive
+                .drain(..)
+                .map(|text| (text, crate::LiveRegion::Assertive)),
+        );
+        if let Some(item) = active_polite {
+            out.push(item);
+        }
+        out.extend(
+            self.pending_polite
+                .drain(..)
+                .map(|text| (text, crate::LiveRegion::Polite)),
+        );
+        out
+    }
+
     /// Said in the last moments: a reader that attached as it was said should still hear it.
     pub(crate) fn recent(&self) -> bool {
         self.at.is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(1500))

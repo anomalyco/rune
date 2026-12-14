@@ -32,9 +32,14 @@ pub(in crate::overlay) struct CpuOverlay {
 impl OverlayCore {
     /// Whether this overlay should run on the Windows CPU layered path right now.
     pub(in crate::overlay) fn uses_cpu_layered(&mut self, app: &dyn OverlayApp) -> bool {
+        let requested = if cfg!(feature = "cpu-boot") {
+            self.requested_renderer
+        } else {
+            crate::RendererKind::Gpu
+        };
         let choice = select_overlay_backend(
             OverlayTarget::current(),
-            self.requested_renderer,
+            requested,
             app.has_compositor(),
             self.cpu_layered_failed,
         );
@@ -133,6 +138,14 @@ impl OverlayCore {
                 return false;
             }
         };
+        if self.options.keys.takes_keys() {
+            let paste_wake = wake.clone();
+            crate::platform::win32::wm_paste::install(&window, move || {
+                if let Some(w) = &paste_wake {
+                    w();
+                }
+            });
+        }
         // A new surface must build its first view without the previous adapter's tree.
         app.rt_mut().a11y_deactivate();
         let a11y = wake.and_then(|w| crate::a11y::Adapter::new(&window, w));

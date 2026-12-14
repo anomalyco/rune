@@ -431,3 +431,451 @@ fn live_value_published_in_poll_draws_one_frame_without_extra_live_wake() {
     rt.set_live_visible(true);
     assert!(rt.live_pending(), "retained wake resurfaces on show");
 }
+
+fn taint_live_only_motion(tx: &mut Tx, instant: bool) {
+    tx.live_only();
+    tx.animated();
+    if instant {
+        tx.instant();
+    }
+    tx.motion(crate::Spring::new(0.9, 0.0));
+    tx.color_motion(crate::Spring::new(0.8, 0.0));
+    tx.follow_edge();
+}
+
+fn assert_tx_motion_clean(tx: &Tx, site: &str) {
+    assert_eq!(tx.commit, Commit::Animate, "{site}: live_only leaked commit mode");
+    assert!(!tx.asked_motion, "{site}: live_only leaked asked_motion");
+    assert!(tx.motion.is_none(), "{site}: live_only leaked motion");
+    assert!(!tx.follow_edge, "{site}: live_only leaked follow_edge");
+    assert!(tx.color_motion.is_none(), "{site}: live_only leaked color_motion");
+}
+
+#[test]
+fn live_only_strips_all_five_motion_fields_across_all_nine_runtime_sites() {
+    use crate::{
+        App, AppSpec, Color, FocusExit, Link, LinkFocusHandler, ScrollSpec, Spring, TextHighlight,
+        TextStyle, col,
+    };
+
+    // 0. Direct unit check on Tx::strip_live_only_motion.
+    let mut tx = Tx::default();
+    taint_live_only_motion(&mut tx, true);
+    assert_eq!(tx.commit, Commit::Instant);
+    assert!(tx.asked_motion && tx.motion.is_some() && tx.follow_edge && tx.color_motion.is_some());
+    tx.strip_live_only_motion();
+    assert_tx_motion_clean(&tx, "strip_live_only_motion");
+
+    // 1. input/focus/set.rs (on_focus_change) & 2. input/focus/link_focus.rs (on_link_focus)
+    // 3. input/pointer/press.rs (finish_pressing_for_stage)
+    // 5. selection/highlight_reads.rs (read_highlights_after_layout)
+    // 6. input/action.rs (is_physical) & 7. input/action.rs (live_label.is_some())
+    // 8. input/physical.rs (physical_with_fallback at rest)
+    // 10. frame/latch.rs (finish_update)
+    #[derive(Default)]
+    struct Matrix {
+        focus_cb: usize,
+        link_cb: usize,
+        press_end_cb: usize,
+        hl_cb: usize,
+        phys_cb: usize,
+        key_up_cb: usize,
+        shifted: bool,
+    }
+
+    fn matrix_view(s: &Matrix, _: &mut Cx<Matrix>) -> El {
+        let style = TextStyle::new(14.0, 400.0).lh(20.0);
+        col().size(240.0, 220.0)
+            .child(
+                el().key("btn")
+                    .size(80.0, 30.0)
+                    .focusable(true)
+                    .on_press(|_: &mut Matrix, tx: &mut Tx| tx.live_only())
+                    .on_focus_change(|s: &mut Matrix, focused, tx| {
+                        tx.live_only();
+                        if focused {
+                            s.focus_cb += 1;
+                            taint_live_only_motion(tx, true);
+                        }
+                    })
+                    .on_pressing_change(|s: &mut Matrix, pressing, tx| {
+                        if !pressing {
+                            s.press_end_cb += 1;
+                            taint_live_only_motion(tx, true);
+                        } else {
+                            tx.live_only();
+                        }
+                    })
+                    .on_physical_input(|s: &mut Matrix, e, tx| {
+                        if !matches!(e, PhysicalInput::Key { pressed: false, .. }) {
+                            return false;
+                        }
+                        s.phys_cb += 1;
+                        taint_live_only_motion(tx, true);
+                        true
+                    })
+                    .on_key_up(|s: &mut Matrix, _, tx| {
+                        s.key_up_cb += 1;
+                        taint_live_only_motion(tx, true);
+                        true
+                    }),
+            )
+            .child(
+                text("Open docs now")
+                    .key("links")
+                    .selectable(true)
+                    .font(style)
+                    .w(180.0)
+                    .link(Link::new(5..9, "docs"))
+                    .on_link_focus_handler(LinkFocusHandler::new(|s: &mut Matrix, id, _, tx| {
+                        tx.live_only();
+                        if id == Some("docs") {
+                            s.link_cb += 1;
+                            taint_live_only_motion(tx, true);
+                        }
+                    })),
+            )
+            .child(
+                col().key("scroll")
+                    .size(200.0, 40.0)
+                    .scroll(ScrollSpec { stick_bottom: false })
+                    .child(
+                        text("match needle here")
+                            .key("row")
+                            .font(style)
+                            .w_full()
+                            .h(20.0)
+                            .text_highlight(TextHighlight::new(6..12, Color::WHITE).key("hl")),
+                    ),
+            )
+            .child(
+                el().key("spring_box")
+                    .mt(if s.shifted { 60.0 } else { 0.0 })
+                    .size(40.0, 20.0)
+                    .motion(Spring::new(0.4, 0.0)),
+            )
+    }
+
+    let mut rt = Runtime::new(Matrix::default(), matrix_view, (240.0, 220.0), Env::new(true, 1.0));
+    rt.check_live_only(false);
+    rt.frame(0.0);
+
+    // Site 1: input/focus/set.rs (on_focus_change live_only motion strip).
+    rt.update(|_, tx| tx.focus("btn", true));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.focus_cb, 1);
+    assert_tx_motion_clean(&rt.frame.pending, "input/focus/set.rs");
+
+    // Site 2: input/focus/link_focus.rs (on_link_focus live_only motion strip).
+    rt.update(|_, tx| tx.focus("docs", true));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.link_cb, 1);
+    assert_tx_motion_clean(&rt.frame.pending, "input/focus/link_focus.rs");
+
+    // Site 3: input/pointer/press.rs (finish_pressing_for_stage live_only motion strip).
+    let (bx, by) = rt.find("btn").unwrap();
+    rt.pointer_down(bx, by);
+    rt.frame(1.0 / 60.0);
+    {
+        let (core, mut app) = rt.split_mut();
+        core.finish_pressing_for_stage(&mut app);
+    }
+    assert_eq!(rt.state.press_end_cb, 1);
+    assert_tx_motion_clean(&rt.frame.pending, "input/pointer/press.rs");
+    rt.pointer_up(bx, by);
+    rt.frame(1.0 / 60.0);
+
+    // Site 4: selection/highlight_reads.rs (read_highlights_after_layout live_only motion strip).
+    rt.update(|_, tx| {
+        tx.read_highlights_after_layout("scroll", ["hl"], |s: &mut Matrix, batch, tx| {
+            assert!(batch.highlights[0].is_some());
+            s.hl_cb += 1;
+            taint_live_only_motion(tx, true);
+        });
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.hl_cb, 1);
+    assert_tx_motion_clean(&rt.frame.pending, "selection/highlight_reads.rs");
+
+    // Focus "btn" cleanly for physical / key_up action sites.
+    rt.update(|_, tx| tx.focus("btn", true));
+    rt.frame(1.0 / 60.0);
+    for _ in 0..60 {
+        rt.frame(1.0 / 60.0);
+    }
+
+    // Site 5: input/action.rs (is_physical live_only motion strip).
+    let release = PhysicalInput::Key {
+        key: PhysicalKeyCode::ShiftLeft,
+        mods: Mods::default(),
+        pressed: false,
+        repeat: false,
+        text: None,
+        consumed_mods: Default::default(),
+    };
+    let mut action_tx = Tx::default();
+    let phys_res = {
+        let (core, mut app) = rt.split_mut();
+        core.run_action(&mut app, Action::Physical(release.clone(), None, None), None, None, &mut action_tx)
+    };
+    assert!(!phys_res.ran, "live_only Action::Physical skips view commit");
+    assert_eq!(rt.state.phys_cb, 1);
+    assert_tx_motion_clean(&action_tx, "input/action.rs (is_physical)");
+
+    // Site 6: input/action.rs (live_label.is_some() live_only motion strip).
+    let mut key_up_tx = Tx::default();
+    let ku_res = {
+        let (core, mut app) = rt.split_mut();
+        core.run_action(
+            &mut app,
+            Action::KeyUp(KeyEvent { key: Key::Right, mods: Mods::default() }),
+            None,
+            None,
+            &mut key_up_tx,
+        )
+    };
+    assert!(!ku_res.ran, "live_only Action::KeyUp skips view commit");
+    assert_eq!(rt.state.key_up_cb, 1);
+    assert_tx_motion_clean(&key_up_tx, "input/action.rs (live_label)");
+
+    // Site 7: input/physical.rs (physical_with_fallback at rest live_only motion strip).
+    assert!(rt.physical_with_fallback(release, None));
+    assert_eq!(rt.state.phys_cb, 2);
+    assert!(!rt.commit.dirty);
+    assert_tx_motion_clean(&rt.frame.pending, "input/physical.rs");
+    rt.frame(1.0 / 60.0);
+
+    // Site 8: frame/latch.rs (finish_update live_only motion strip + no snap of sibling animated commit).
+    let y0 = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("spring_box")).unwrap().rect[1];
+    rt.update(|_, tx| taint_live_only_motion(tx, true));
+    assert!(!rt.commit.dirty);
+    assert_tx_motion_clean(&rt.frame.pending, "frame/latch.rs");
+    rt.update(|s, tx| {
+        s.shifted = true;
+        tx.animated();
+    });
+    rt.frame(1.0 / 60.0);
+    let y1 = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("spring_box")).unwrap().rect[1];
+    assert!(
+        y1 < y0 + 59.0,
+        "live_only update tx.instant() must not snap sibling animated commit (y0={y0}, y1={y1})"
+    );
+
+    // Site 9: frame/mount.rs (on_mount live_only must not leak asked_motion into sibling mount commit).
+    #[derive(Default)]
+    struct MountMatrix {
+        show: bool,
+        shifted: bool,
+        live_mounts: usize,
+        mut_mounts: usize,
+    }
+    fn mount_view(s: &MountMatrix, _: &mut Cx<MountMatrix>) -> El {
+        col().size(200.0, 200.0)
+            .child(
+                el().key("spring_box")
+                    .mt(if s.shifted { 60.0 } else { 0.0 })
+                    .size(40.0, 20.0)
+                    .motion(Spring::new(0.4, 0.0)),
+            )
+            .children(s.show.then(|| {
+                el().key("live_mounter").size(20.0, 20.0).on_mount(|s: &mut MountMatrix, tx| {
+                    s.live_mounts += 1;
+                    taint_live_only_motion(tx, false);
+                })
+            }))
+            .children(s.show.then(|| {
+                el().key("mut_mounter").size(20.0, 20.0).on_mount(|s: &mut MountMatrix, _| {
+                    s.mut_mounts += 1;
+                    s.shifted = true;
+                })
+            }))
+    }
+    let mut mrt = Runtime::new(MountMatrix::default(), mount_view, (200.0, 200.0), Env::new(true, 1.0));
+    mrt.check_live_only(false);
+    mrt.on_key = Some(|s, _, _| {
+        s.show = true;
+        true
+    });
+    mrt.frame(0.0);
+    let my0 = mrt.elements().into_iter().find(|e| e.key.as_deref() == Some("spring_box")).unwrap().rect[1];
+    mrt.key(KeyEvent { key: Key::Right, mods: Mods::default() });
+    mrt.frame(1.0 / 60.0);
+    assert_eq!((mrt.state.live_mounts, mrt.state.mut_mounts), (1, 1));
+    let my1 = mrt.elements().into_iter().find(|e| e.key.as_deref() == Some("spring_box")).unwrap().rect[1];
+    assert!(
+        (my1 - (my0 + 60.0)).abs() < 1e-3,
+        "live_only on_mount tx.animated() must not leak asked_motion into sibling mount commit (my0={my0}, my1={my1})"
+    );
+
+    // Site 10: input/focus/keys/tab.rs (on_focus_exit live_only motion strip).
+    #[derive(Default)]
+    struct ExitState {
+        exits: usize,
+    }
+    fn exit_view(_: &ExitState, _: &mut Cx<ExitState>) -> El {
+        col().size(200.0, 100.0)
+            .child(el().key("only").role("button").label("only").size(80.0, 28.0).focusable(true))
+    }
+    let spec = AppSpec::new("exit-live-only", (200.0, 100.0), ExitState::default, exit_view);
+    let mut ert = App::new(spec)
+        .on_focus_exit(|s: &mut ExitState, _, tx: &mut Tx| {
+            s.exits += 1;
+            taint_live_only_motion(tx, true);
+        })
+        .headless_runtime((200.0, 100.0), Env::new(true, 1.0));
+    ert.core_mut().set_preserve_host_focus(true);
+    ert.frame(0.0);
+    ert.update(|_, tx| tx.focus("only", true));
+    ert.frame(0.0);
+    let mut exit_tx = Tx::default();
+    {
+        let (core, mut app) = ert.split_mut();
+        let redirected = core.exit_host_focus(&mut app, FocusExit::Forward, &mut exit_tx);
+        assert!(!redirected);
+    }
+    assert_eq!(ert.state.exits, 1);
+    assert_tx_motion_clean(&exit_tx, "input/focus/keys/tab.rs");
+}
+#[test]
+fn live_only_physical_subtransactions_do_not_snap_sibling_modifiers_or_focus_lost_commits() {
+    use crate::{Spring, col};
+
+    // 1. A `live_only` `on_physical_input` calling `tx.instant()` alongside a committing
+    //    `App::on_modifiers` calling `tx.animated()` must NOT snap the animated commit.
+    #[derive(Default)]
+    struct ModMix {
+        phys_calls: usize,
+        mod_calls: usize,
+        shifted: bool,
+    }
+    fn mod_view(s: &ModMix, _: &mut Cx<ModMix>) -> El {
+        col().size(200.0, 200.0)
+            .child(
+                el().key("target")
+                    .size(60.0, 30.0)
+                    .focusable(true)
+                    .on_physical_input(|s: &mut ModMix, e, tx| {
+                        if !matches!(e, PhysicalInput::Modifiers(_)) {
+                            return false;
+                        }
+                        s.phys_calls += 1;
+                        taint_live_only_motion(tx, true);
+                        true
+                    }),
+            )
+            .child(
+                el().key("spring_box")
+                    .mt(if s.shifted { 60.0 } else { 0.0 })
+                    .size(40.0, 20.0)
+                    .motion(Spring::new(0.4, 0.0)),
+            )
+    }
+    let mut rt = Runtime::new(ModMix::default(), mod_view, (200.0, 200.0), Env::new(true, 1.0));
+    rt.check_live_only(false);
+    rt.hooks.on_mods = Some(|s, mods, tx| {
+        s.mod_calls += 1;
+        if mods.shift {
+            s.shifted = true;
+            tx.animated();
+        }
+    });
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.focus("target", true));
+    rt.frame(1.0 / 60.0);
+
+    let y0 = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("spring_box")).unwrap().rect[1];
+    rt.physical_input(PhysicalInput::Modifiers(Mods { shift: true, ..Mods::default() }));
+    let animating = rt.frame(1.0 / 60.0);
+    let y1 = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("spring_box")).unwrap().rect[1];
+    assert_eq!((rt.state.phys_calls, rt.state.mod_calls), (1, 1));
+    assert!(
+        animating && y1 < y0 + 59.0,
+        "live_only on_physical_input tx.instant() must not snap sibling on_modifiers animated commit (y0={y0}, y1={y1})"
+    );
+
+    // 2. Focus-loss physical handler path (`physical_focus_lost_shared`):
+    //    (a) pure live_only `on_physical_input(FocusLost)` + `on_focus_lost` strips all motion;
+    //    (b) live_only `on_physical_input(FocusLost)` calling `tx.instant()` alongside a
+    //        committing `on_focus_lost` calling `tx.animated()` does NOT snap the commit.
+    #[derive(Default)]
+    struct LossMix {
+        phys_lost: usize,
+        obs_lost: usize,
+        obs_commit: bool,
+        shifted: bool,
+    }
+    fn loss_view(s: &LossMix, _: &mut Cx<LossMix>) -> El {
+        col().size(200.0, 200.0)
+            .child(
+                el().key("target")
+                    .size(60.0, 30.0)
+                    .focusable(true)
+                    .on_physical_input(|s: &mut LossMix, e, tx| {
+                        if !matches!(e, PhysicalInput::FocusLost) {
+                            return false;
+                        }
+                        s.phys_lost += 1;
+                        taint_live_only_motion(tx, true);
+                        true
+                    })
+                    .on_focus_lost(|s: &mut LossMix, tx| {
+                        s.obs_lost += 1;
+                        if s.obs_commit {
+                            s.shifted = true;
+                            tx.animated();
+                        } else {
+                            taint_live_only_motion(tx, true);
+                        }
+                    }),
+            )
+            .child(
+                el().key("spring_box")
+                    .mt(if s.shifted { 60.0 } else { 0.0 })
+                    .size(40.0, 20.0)
+                    .motion(Spring::new(0.4, 0.0)),
+            )
+    }
+
+    // (a) Pure live_only focus-loss handlers leave `frame.pending` motion-clean.
+    let mut lrt = Runtime::new(LossMix::default(), loss_view, (200.0, 200.0), Env::new(true, 1.0));
+    lrt.check_live_only(false);
+    lrt.frame(0.0);
+    lrt.update(|_, tx| tx.focus("target", true));
+    lrt.frame(1.0 / 60.0);
+    {
+        let (core, mut app) = lrt.split_mut();
+        let (changed, _) = core.physical_focus_lost_shared(&mut app);
+        assert!(changed);
+    }
+    assert_eq!((lrt.state.phys_lost, lrt.state.obs_lost), (1, 1));
+    assert_tx_motion_clean(&lrt.frame.pending, "physical_focus_lost_shared (pure live_only)");
+
+    // (b) Mixed live_only `on_physical_input(FocusLost)` tx.instant() + committing `on_focus_lost` tx.animated().
+    let mut mrt = Runtime::new(
+        LossMix { obs_commit: true, ..LossMix::default() },
+        loss_view,
+        (200.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    mrt.check_live_only(false);
+    mrt.frame(0.0);
+    mrt.update(|_, tx| tx.focus("target", true));
+    mrt.frame(1.0 / 60.0);
+    let my0 = mrt.elements().into_iter().find(|e| e.key.as_deref() == Some("spring_box")).unwrap().rect[1];
+    {
+        let (core, mut app) = mrt.split_mut();
+        let (changed, _) = core.physical_focus_lost_shared(&mut app);
+        assert!(changed);
+    }
+    assert_eq!((mrt.state.phys_lost, mrt.state.obs_lost), (1, 1));
+    assert!(mrt.kbd.focus_lost_dirty, "committing on_focus_lost must mark focus_lost_dirty");
+    assert_eq!(mrt.frame.pending.commit, Commit::Animate, "live_only FocusLost must not snap committing on_focus_lost");
+    assert!(mrt.frame.pending.asked_motion);
+    mrt.commit.dirty = true;
+    let animating = mrt.frame(1.0 / 60.0);
+    let my1 = mrt.elements().into_iter().find(|e| e.key.as_deref() == Some("spring_box")).unwrap().rect[1];
+    assert!(
+        animating && my1 < my0 + 59.0,
+        "mixed FocusLost must animate instead of snapping (my0={my0}, my1={my1})"
+    );
+}

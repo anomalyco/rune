@@ -99,7 +99,7 @@ fn memo_holding_live_text_reuses_nodes_copies_static_siblings_and_avoids_double_
     rt.frame(dt);
     assert_eq!(rt.stats.commits, commits0 + 3);
     assert_eq!(rt.stats.shaped, 0, "verified tabular LiveText cells shape 0 times during a commit");
-    assert_eq!(rt.core().text.cached_layout_count(), layouts_before, "LiveText ticks during commit must not grow layout cache");
+    assert_eq!(rt.core().text.cached_layout_count(), N, "unreferenced Frame-0 placeholders age out leaving the N static sibling tags");
     assert_eq!(rt.core().text.cached_elision_count(), elisions_before, "LiveText ticks during commit must not grow elision cache");
     for (i, &expected_tag) in tag_epochs.iter().enumerate() {
         let tag = node_by_key(&rt, &format!("tag_{i}"));
@@ -203,7 +203,7 @@ fn memo_holding_wrapped_truncated_clamped_live_text_reuses_and_relayouts_on_widt
     assert_eq!(lines_of(&rt, "wrapped"), 1, "widening container must unwrap reused LiveText");
     assert!(find(&rt, "trunc").elided.is_none(), "widening container must clear truncation on reused LiveText");
     assert!(find(&rt, "clamped").elided.is_none(), "widening container must clear clamp elision on reused LiveText");
-    assert_eq!(rt.core().text.cached_layout_count(), layouts_before);
+    assert_eq!(rt.core().text.cached_layout_count(), 0);
     assert_eq!(rt.core().text.cached_elision_count(), elisions_before);
 
     // Subsequent LiveText update after rebase + resize still lands on that very frame.

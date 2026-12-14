@@ -27,7 +27,8 @@ impl<S: 'static> Table<S> {
                 columns: Vec::new(), header_els: HashMap::new(), zebra: false, stick_bottom: false,
                 cursor_outline: true, scroll_wide: false, scroll_bar: ViewportScrollBar::None,
                 selectable_cells: false, virtual_columns: false, frozen_columns: 0,
-                virtual_overscan: None, auto_row_height: false, tree_column: None,
+                frozen_trailing_columns: 0, virtual_overscan: None, auto_row_height: false,
+                tree_column: None,
                 tree_indent: DEFAULT_TREE_INDENT, style: None, name: None,
             },
             handlers: TableHandlers {
@@ -242,6 +243,33 @@ impl<S: 'static> Table<S> {
         ///     .build(&app, &k);
         /// ```
         [set] frozen_columns(count: usize) => core.frozen_columns;
+        /// Keep the last `count` visible columns pinned to the trailing edge with
+        /// [`El::sticky_right`] while scrolling sideways inside [`Self::scroll_wide`]`(true)`
+        /// (default `0`).
+        ///
+        /// Frozen trailing header cells compose with the sticky top header so the top-trailing
+        /// corner stays fixed in both directions, paint an opaque fill over scrolled columns, and
+        /// mirror to the physical left edge under [`Direction::Rtl`](rune::Direction::Rtl).
+        /// Clamped to the remaining visible columns after [`Self::frozen_columns`]; has no effect
+        /// when `scroll_wide` is `false`.
+        ///
+        /// ```
+        /// # extern crate rune_kit_core as rune_kit;
+        /// use std::borrow::Cow;
+        /// use rune_kit::{Cell, Kit, Table, TableColumn, TableState};
+        ///
+        /// struct App { rows: Vec<String>, table: TableState }
+        /// let app = App { rows: vec!["r0".into()], table: TableState::new() };
+        /// let k = Kit::neutral(true);
+        /// let _el = Table::new(|s: &App| &s.table, |s: &mut App| &mut s.table, |s: &App| s.rows.len(), |s: &App, i| Cow::Borrowed(s.rows[i].as_str()))
+        ///     .scroll_wide(true)
+        ///     .frozen_trailing_columns(1)
+        ///     .column(TableColumn::new("val", "Value").width(200.0))
+        ///     .column(TableColumn::new("actions", "Actions").width(80.0))
+        ///     .cell(|s: &App, i, col| Cell::text(format!("{}:{col}", s.rows[i])))
+        ///     .build(&app, &k);
+        /// ```
+        [set] frozen_trailing_columns(count: usize) => core.frozen_trailing_columns;
         [some] style(s: TableStyle) => core.style;
         /// The table's accessibility label.
         [some_into] name(n: impl Into<String>) => core.name;

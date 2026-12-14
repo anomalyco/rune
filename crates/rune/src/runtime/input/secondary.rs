@@ -415,7 +415,7 @@ impl RuntimeCore {
             .and_then(|id| self.tree.node_index.get(&id).copied());
         let Some(di) = focus::ancestor_indices(&self.tree.nodes, hit)
             .take_while(|&i| !self.subtree_exiting(i) && self.allowed(i))
-            .find(|&i| self.drags_with(i, crate::PointerButton::Secondary))
+            .find(|&i| !self.node_disabled(i) && self.drags_with(i, crate::PointerButton::Secondary))
         else {
             return false;
         };
@@ -497,7 +497,7 @@ impl RuntimeCore {
         let (Some(input), Some((x, y))) = (n.input.as_deref(), self.pointer.pos) else { return false };
         if !input.spellcheck || input.edit.is_secure() || self.tree.node_is_secure(i) || self.is_node_read_only(i) { return false; }
         let Some(caret) = self.input_hit_at(i, &input.edit, x, y, input.single_line).map(|h| h.caret) else { return false };
-        crate::spell::misspelled_at(&input.edit.text, caret)
+        hooks::spell_misspelled_at(&input.edit.text, caret)
             .is_some_and(|(a, b)| !input.is_spellcheck_skipped(a, b))
     }
 
@@ -575,7 +575,7 @@ impl RuntimeCore {
                 (None, None)
                     if !self.open_image_menu_at(app, &path, x, y)
                         && !self.selection_menu(app, &path, x, y, from_touch)
-                        && !self.queue_field_menu(&path, x, y) =>
+                        && !self.queue_field_menu(&path, x, y, from_touch) =>
                 {
                     self.frame.queue.push_press(Action::SecondaryPress(path, point, clicks), activation);
                 }
@@ -620,7 +620,7 @@ impl RuntimeCore {
             Some(capture::SecondaryLink::Default(k)) => { self.open_link_menu(app, &path, k, up.0, up.1, Some(up)); }
             None if !self.open_image_menu_at(app, &path, up.0, up.1)
                 && !self.selection_menu(app, &path, up.0, up.1, touch)
-                && !self.queue_field_menu(&path, up.0, up.1) =>
+                && !self.queue_field_menu(&path, up.0, up.1, touch) =>
             {
                 let clicks = self.count_secondary_press(&path, up, touch, had_press_held, true);
                 self.frame.queue.push_press(Action::SecondaryPress(path, point, clicks), activation);
@@ -671,7 +671,7 @@ impl RuntimeCore {
                 if self.open_image_menu_at(app, &path, up.0, up.1) { return true; }
                 if self.selection_menu(app, &path, up.0, up.1, touch) { return true; }
                 if self.tree.nodes[i].handlers.on_secondary_press.is_none() && self.editable_field_menu(i) {
-                    return self.field_menu(app, path, up, Some(up), one);
+                    return self.field_menu(app, path, up, Some(up), touch, one);
                 }
                 let Some(f) = self.tree.nodes[i].handlers.on_secondary_press.clone() else { return false };
                 log_event!(self, "secondary press {path}");
@@ -684,10 +684,10 @@ impl RuntimeCore {
 
     /// A secondary press at (x, y) on text field `path` with no `on_secondary_press` of its own:
     /// its menu (`field_menu`), queued.
-    fn queue_field_menu(&mut self, path: &str, x: f32, y: f32) -> bool {
+    fn queue_field_menu(&mut self, path: &str, x: f32, y: f32, from_touch: bool) -> bool {
         let Some(i) = self.live(path) else { return false };
         if self.tree.nodes[i].handlers.on_secondary_press.is_some() || !self.editable_field_menu(i) { return false; }
-        self.frame.queue.push(Action::FieldMenu(path.to_owned(), (x, y), Some((x, y))));
+        self.frame.queue.push(Action::FieldMenu(path.to_owned(), (x, y), Some((x, y)), from_touch));
         true
     }
 
@@ -736,7 +736,7 @@ impl RuntimeCore {
         let (x, y) = (fx0, fy1);
         if self.tree.nodes[focused].handlers.on_secondary_press.is_none() && self.editable_field_menu(focused) {
             let path = self.tree.nodes[focused].path.clone();
-            return self.field_menu(app, path.to_string(), (x, y), None, tx);
+            return self.field_menu(app, path.to_string(), (x, y), None, false, tx);
         }
         let caret_browse =
             self.is_caret_browsing_node(&self.tree.nodes[focused]) && !self.node_disabled(focused);

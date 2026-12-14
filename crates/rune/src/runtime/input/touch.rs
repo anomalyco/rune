@@ -383,6 +383,7 @@ impl RuntimeCore {
                 TouchEffect::PointerLeave => self.pointer_leave(),
                 TouchEffect::ReleaseWithoutClick => {
                     self.pointer.note_button_up(crate::PointerButton::Primary);
+                    self.drop_press();
                     self.pointer_leave();
                 }
                 TouchEffect::ClaimDrag { node, horizontal, origin } => {

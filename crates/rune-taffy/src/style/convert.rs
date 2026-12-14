@@ -181,7 +181,21 @@ impl CompactStyle {
         )
     }
 
-    pub fn from_style(s: Style) -> Self {
+    #[inline]
+    fn register_display_layout_hook(display: Display) {
+        match display {
+            Display::Grid => crate::register_css_grid_layout(),
+            Display::Block | Display::FlowRoot => crate::register_block_layout(),
+            Display::Flex | Display::None => {}
+        }
+    }
+
+    /// Packs `s` without touching lazy Grid/Block solver registration hooks.
+    ///
+    /// Callers must guarantee `s.display` is either `Display::Flex` / `Display::None` or
+    /// preserved from an already-constructed [`CompactStyle`] whose solver hook was registered on
+    /// creation.
+    pub(super) fn from_style_unhooked(s: Style) -> Self {
         let (mut out, tier) = Self::pack_inline(&s);
         out.extra = match tier {
             ColdTier::Inline => None,
@@ -191,9 +205,39 @@ impl CompactStyle {
         out
     }
 
+    /// Re-packs an already-boxed `Style` without touching lazy Grid/Block solver hooks, reusing
+    /// its `Box<Style>` allocation when [`ColdStyle::Full`] is still required.
+    pub(super) fn from_boxed_style_unhooked(b: Box<Style>) -> Self {
+        let (mut out, tier) = Self::pack_inline(&b);
+        out.extra = match tier {
+            ColdTier::Inline => None,
+            ColdTier::BoxModel(bm) => Some(Rc::new(ColdStyle::BoxModel(bm))),
+            ColdTier::Full => Some(Rc::new(ColdStyle::Full(b))),
+        };
+        out
+    }
+
+    pub fn from_style(s: Style) -> Self {
+        Self::register_display_layout_hook(s.display);
+        Self::from_style_unhooked(s)
+    }
+
+    /// Packs a modified `Style` derived from `self` without re-rooting lazy Grid/Block solver
+    /// hooks. Requires `s.display == self.display()` (already registered when `self` was built).
+    #[inline]
+    pub fn from_style_preserving_display(&self, s: Style) -> Self {
+        debug_assert_eq!(
+            s.display,
+            self.display(),
+            "from_style_preserving_display requires preserving self.display()"
+        );
+        Self::from_style_unhooked(s)
+    }
+
     /// Packs `s` by reference, avoiding allocating a 552-byte `taffy::Style` unless full cold
     /// fields (such as CSS Grid tracks or exotic layout keywords) require [`ColdStyle::Full`].
     pub fn from_style_ref(s: &Style) -> Self {
+        Self::register_display_layout_hook(s.display);
         let (mut out, tier) = Self::pack_inline(s);
         out.extra = match tier {
             ColdTier::Inline => None,
@@ -203,16 +247,64 @@ impl CompactStyle {
         out
     }
 
-    /// Re-packs an already-boxed `Style`, reusing its `Box<Style>` allocation when
-    /// [`ColdStyle::Full`] is still required, or demoting to [`ColdStyle::BoxModel`] / inline.
-    pub(super) fn from_boxed_style(b: Box<Style>) -> Self {
-        let (mut out, tier) = Self::pack_inline(&b);
-        out.extra = match tier {
-            ColdTier::Inline => None,
-            ColdTier::BoxModel(bm) => Some(Rc::new(ColdStyle::BoxModel(bm))),
-            ColdTier::Full => Some(Rc::new(ColdStyle::Full(b))),
+    #[cold]
+    #[inline(never)]
+    pub fn modify_cold(&mut self, f: impl FnOnce(&mut Style)) {
+        self.modify_cold_inner(f, true);
+    }
+
+    /// Mutates the full cold [`Style`] when `f` is guaranteed not to introduce a newly
+    /// unregistered `Display::Grid`, `Display::Block`, or `Display::FlowRoot` mode, avoiding
+    /// statically rooting those solvers from Flex-only setters.
+    #[cold]
+    #[inline(never)]
+    pub fn modify_cold_preserve_display(&mut self, f: impl FnOnce(&mut Style)) {
+        self.modify_cold_inner(f, false);
+    }
+
+    #[inline(always)]
+    fn modify_cold_inner(&mut self, f: impl FnOnce(&mut Style), register_display: bool) {
+        let whole = self.whole_rows();
+        if let Some(rc) = &mut self.extra
+            && matches!(rc.as_ref(), ColdStyle::Full(_))
+        {
+            let (mut next, tier) = {
+                let ColdStyle::Full(b) = Rc::make_mut(rc) else {
+                    unreachable!();
+                };
+                f(b);
+                if register_display {
+                    Self::register_display_layout_hook(b.display);
+                }
+                Self::pack_inline(b)
+            };
+            if whole {
+                next.justify_content_u8 |= JUSTIFY_WHOLE_ROWS;
+            }
+            match tier {
+                ColdTier::Full => {
+                    // Reuse the uniquely owned `Rc<ColdStyle::Full(Box<Style>)>` in place.
+                    next.extra = self.extra.take();
+                }
+                ColdTier::BoxModel(bm) => {
+                    next.extra = Some(Rc::new(ColdStyle::BoxModel(bm)));
+                }
+                ColdTier::Inline => {}
+            }
+            *self = next;
+            return;
+        }
+        let mut s = self.to_style();
+        f(&mut s);
+        let mut next = if register_display {
+            Self::from_style(s)
+        } else {
+            Self::from_style_unhooked(s)
         };
-        out
+        if whole {
+            next.justify_content_u8 |= JUSTIFY_WHOLE_ROWS;
+        }
+        *self = next;
     }
 
     pub(super) fn box_model_to_style(&self, bm: &BoxModelStyle) -> Style {

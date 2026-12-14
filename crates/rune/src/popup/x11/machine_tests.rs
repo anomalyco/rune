@@ -262,17 +262,38 @@ fn root_hit_testing_prefers_topmost_interactive_popup_and_detects_outside_clicks
         decode_x11_button(3, Mods::default()),
         Some(X11ButtonAction::Pointer(PointerButton::Secondary))
     );
-    match decode_x11_button(
-        4,
-        Mods {
-            shift: true,
-            ..Mods::default()
-        },
-    ) {
+    let shift = Mods {
+        shift: true,
+        ..Mods::default()
+    };
+    match decode_x11_button(4, shift) {
         Some(X11ButtonAction::Wheel(w)) => {
             assert_eq!(w.dx, X11_WHEEL_LINE_POINTS);
             assert_eq!(w.dy, 0.0);
+            assert_eq!(w.ticks, Some(1.0));
+            assert_eq!(w.ticks_x, Some(0.0));
+            assert_eq!(w.unrouted_dy, Some(X11_WHEEL_LINE_POINTS));
         }
         other => panic!("expected shifted wheel, got {other:?}"),
+    }
+    match decode_x11_button(6, Mods::default()) {
+        Some(X11ButtonAction::Wheel(w)) => {
+            assert_eq!(w.dx, X11_WHEEL_LINE_POINTS);
+            assert_eq!(w.dy, 0.0);
+            assert_eq!(w.ticks, Some(0.0));
+            assert_eq!(w.ticks_x, Some(1.0));
+            assert_eq!(w.unrouted_dy, None);
+        }
+        other => panic!("expected horizontal left wheel (button 6), got {other:?}"),
+    }
+    match decode_x11_button(7, shift) {
+        Some(X11ButtonAction::Wheel(w)) => {
+            assert_eq!(w.dx, -X11_WHEEL_LINE_POINTS);
+            assert_eq!(w.dy, 0.0);
+            assert_eq!(w.ticks, Some(0.0));
+            assert_eq!(w.ticks_x, Some(-1.0));
+            assert_eq!(w.unrouted_dy, None);
+        }
+        other => panic!("expected horizontal right wheel (button 7), got {other:?}"),
     }
 }

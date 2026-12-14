@@ -2,10 +2,53 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::VecDeque;
 use std::ops::Range;
 
 use super::RowKey;
 use crate::runtime::HashMap;
+
+/// Random-access view over a row-key sequence (`[RowKey]`, `Vec<RowKey>`, or `VecDeque<RowKey>`).
+pub(super) trait KeyLookup {
+    fn key_len(&self) -> usize;
+    fn key_at(&self, index: usize) -> &RowKey;
+}
+
+impl KeyLookup for [RowKey] {
+    #[inline(always)]
+    fn key_len(&self) -> usize {
+        self.len()
+    }
+
+    #[inline(always)]
+    fn key_at(&self, index: usize) -> &RowKey {
+        &self[index]
+    }
+}
+
+impl KeyLookup for Vec<RowKey> {
+    #[inline(always)]
+    fn key_len(&self) -> usize {
+        self.len()
+    }
+
+    #[inline(always)]
+    fn key_at(&self, index: usize) -> &RowKey {
+        &self[index]
+    }
+}
+
+impl KeyLookup for VecDeque<RowKey> {
+    #[inline(always)]
+    fn key_len(&self) -> usize {
+        self.len()
+    }
+
+    #[inline(always)]
+    fn key_at(&self, index: usize) -> &RowKey {
+        &self[index]
+    }
+}
 
 #[inline]
 pub(super) fn assert_row_count_fits_u32(len: usize) {
@@ -85,8 +128,9 @@ impl Places {
         assert_row_count_fits_u32(keys.len());
         let mut places = Places::with_capacity(keys.len());
         let mut dups = Vec::new();
-        for (i, key) in keys.iter().enumerate() {
-            if !places.insert_or_dup(keys, key, hash_fn(key), i) {
+        for i in 0..keys.len() {
+            let hash = hash_fn(&keys[i]);
+            if !places.insert_or_dup(&*keys, &keys[i], hash, i) {
                 dups.push(i);
             }
         }
@@ -124,13 +168,13 @@ impl Places {
                 candidate.truncate(prefix_len);
                 write!(&mut candidate, "{n}").ok();
                 let hash = hash_fn(&candidate);
-                if self.get_hashed(keys, &candidate, hash).is_none() {
+                if self.get_hashed(&*keys, &candidate, hash).is_none() {
                     break hash;
                 }
                 n += 1;
             };
             let old = std::mem::replace(&mut keys[i], RowKey::new(&candidate)).into_string();
-            self.insert_hashed(keys, &keys[i], hash, i);
+            self.insert_hashed(&*keys, &keys[i], hash, i);
             if let Some(slot) = next_dup.get_mut(&old) {
                 *slot = n + 1;
             } else {
@@ -147,9 +191,9 @@ impl Places {
 
     /// Inserts `key` at `i` if absent from `keys[..i]`; returns `false` when `key` duplicates
     /// an earlier key.
-    pub(super) fn insert_or_dup(
+    pub(super) fn insert_or_dup<K: KeyLookup + ?Sized>(
         &mut self,
-        keys: &[RowKey],
+        keys: &K,
         key: &RowKey,
         hash: u32,
         i: usize,
@@ -163,7 +207,7 @@ impl Places {
                 true
             }
             std::collections::hash_map::Entry::Occupied(e) => {
-                if keys[e.get().wrapping_add(head) as usize].as_bytes() == key.as_bytes()
+                if keys.key_at(e.get().wrapping_add(head) as usize).as_bytes() == key.as_bytes()
                     || self.collided.contains_key(key.as_str())
                 {
                     return false;
@@ -179,11 +223,17 @@ impl Places {
     }
 
     /// Inserts `key` at index `i`, assuming `key` is not already present in `keys`.
-    pub(super) fn insert(&mut self, keys: &[RowKey], key: &RowKey, i: usize) {
+    pub(super) fn insert<K: KeyLookup + ?Sized>(&mut self, keys: &K, key: &RowKey, i: usize) {
         self.insert_hashed(keys, key, Self::hash(key), i);
     }
 
-    pub(super) fn insert_hashed(&mut self, keys: &[RowKey], key: &RowKey, hash: u32, i: usize) {
+    pub(super) fn insert_hashed<K: KeyLookup + ?Sized>(
+        &mut self,
+        keys: &K,
+        key: &RowKey,
+        hash: u32,
+        i: usize,
+    ) {
         let head = self.head_offset;
         let raw = row_index_u32(i).wrapping_sub(head);
         match self.by_hash.entry(hash) {
@@ -192,7 +242,7 @@ impl Places {
             }
             std::collections::hash_map::Entry::Occupied(e) => {
                 debug_assert_ne!(
-                    keys[e.get().wrapping_add(head) as usize].as_bytes(),
+                    keys.key_at(e.get().wrapping_add(head) as usize).as_bytes(),
                     key.as_bytes(),
                     "virtual row keys must be unique"
                 );
@@ -208,7 +258,12 @@ impl Places {
 
     /// Removes `key` from `self` while `keys` still holds pre-splice indices, promoting any
     /// surviving collided key with the same 32-bit hash back into `by_hash`.
-    fn remove_key_with(&mut self, keys: &[RowKey], key: &RowKey, hash_fn: &impl Fn(&str) -> u32) {
+    fn remove_key_with<K: KeyLookup + ?Sized>(
+        &mut self,
+        keys: &K,
+        key: &RowKey,
+        hash_fn: &impl Fn(&str) -> u32,
+    ) {
         let heap = key.heap_bytes();
         self.keys_heap_bytes = self.keys_heap_bytes.saturating_sub(heap);
         if self.collided.remove(key.as_str()).is_some() {
@@ -218,7 +273,7 @@ impl Places {
         let hash = hash_fn(key);
         let Some(&raw) = self.by_hash.get(&hash) else { return };
         let i = self.decode(raw);
-        if keys[i].as_bytes() != key.as_bytes() {
+        if keys.key_at(i).as_bytes() != key.as_bytes() {
             return;
         }
         if self.collided.is_empty() {
@@ -264,12 +319,12 @@ impl Places {
     }
 
     /// Shifts surviving indices after `keys[prefix..old_hi]` have been removed and before
-    /// `keys.splice` runs: `O(1)` for prepend/pop-front/append/truncate, `O(min(prefix, suffix))`
+    /// `splice_deque` runs: `O(1)` for prepend/pop-front/append/truncate, `O(min(prefix, suffix))`
     /// near either end (iterating in the collision-free direction), and a zero-alloc linear
     /// `values_mut` sweep for deep mid-list edits.
-    fn shift_after_remove_with(
+    fn shift_after_remove_with<K: KeyLookup + ?Sized>(
         &mut self,
-        keys: &[RowKey],
+        keys: &K,
         prefix: usize,
         old_hi: usize,
         delta: isize,
@@ -279,7 +334,8 @@ impl Places {
             return;
         }
         let delta_u32 = wrapping_delta_u32(delta);
-        let suffix = keys.len() - old_hi;
+        let len = keys.key_len();
+        let suffix = len - old_hi;
         if prefix == 0 {
             self.head_offset = self.head_offset.wrapping_add(delta_u32);
             return;
@@ -292,11 +348,11 @@ impl Places {
             let neg_delta = delta_u32.wrapping_neg();
             if delta < 0 {
                 for i in (0..prefix).rev() {
-                    self.adjust_live_index_with(&keys[i], i, neg_delta, hash_fn);
+                    self.adjust_live_index_with(keys.key_at(i), i, neg_delta, hash_fn);
                 }
             } else {
-                for (i, key) in keys[..prefix].iter().enumerate() {
-                    self.adjust_live_index_with(key, i, neg_delta, hash_fn);
+                for i in 0..prefix {
+                    self.adjust_live_index_with(keys.key_at(i), i, neg_delta, hash_fn);
                 }
             }
             self.head_offset = self.head_offset.wrapping_add(delta_u32);
@@ -304,12 +360,12 @@ impl Places {
         }
         if suffix <= small_side_limit {
             if delta > 0 {
-                for i in (old_hi..keys.len()).rev() {
-                    self.adjust_live_index_with(&keys[i], i, delta_u32, hash_fn);
+                for i in (old_hi..len).rev() {
+                    self.adjust_live_index_with(keys.key_at(i), i, delta_u32, hash_fn);
                 }
             } else {
-                for (off, key) in keys[old_hi..].iter().enumerate() {
-                    self.adjust_live_index_with(key, old_hi + off, delta_u32, hash_fn);
+                for i in old_hi..len {
+                    self.adjust_live_index_with(keys.key_at(i), i, delta_u32, hash_fn);
                 }
             }
             return;
@@ -332,18 +388,18 @@ impl Places {
     /// surviving keys outside `range`.
     pub(super) fn splice_range(
         &mut self,
-        keys: &mut Vec<RowKey>,
+        keys: &mut VecDeque<RowKey>,
         range: Range<usize>,
-        new_keys: Vec<RowKey>,
+        new_keys: impl ExactSizeIterator<Item = RowKey> + DoubleEndedIterator,
     ) {
         self.splice_range_with(keys, range, new_keys, Self::hash);
     }
 
     pub(super) fn splice_range_with(
         &mut self,
-        keys: &mut Vec<RowKey>,
+        keys: &mut VecDeque<RowKey>,
         range: Range<usize>,
-        new_keys: Vec<RowKey>,
+        new_keys: impl ExactSizeIterator<Item = RowKey> + DoubleEndedIterator,
         hash_fn: impl Fn(&str) -> u32,
     ) {
         let old_len = keys.len();
@@ -351,16 +407,16 @@ impl Places {
         let new_len = old_len - range.len() + added;
         assert_row_count_fits_u32(new_len);
         let delta = added as isize - range.len() as isize;
-        for key in &keys[range.clone()] {
-            self.remove_key_with(keys, key, &hash_fn);
+        for idx in range.clone() {
+            self.remove_key_with(&*keys, &keys[idx], &hash_fn);
         }
-        self.shift_after_remove_with(keys, range.start, range.end, delta, &hash_fn);
-        keys.splice(range.clone(), new_keys);
+        self.shift_after_remove_with(&*keys, range.start, range.end, delta, &hash_fn);
+        super::splice::splice_deque(keys, range.clone(), new_keys);
         if added > 0 {
             self.reserve(added);
             for idx in range.start..range.start + added {
                 let hash = hash_fn(&keys[idx]);
-                self.insert_hashed(keys, &keys[idx], hash, idx);
+                self.insert_hashed(&*keys, &keys[idx], hash, idx);
             }
         }
         if delta < 0 {
@@ -375,8 +431,9 @@ impl Places {
     }
 
     /// Removes all keys appended at `prev_len..keys.len()` in `O(added)` during delta rollback.
-    pub(super) fn remove_tail(&mut self, keys: &[RowKey], prev_len: usize) {
-        for key in keys[prev_len..].iter().rev() {
+    pub(super) fn remove_tail<K: KeyLookup + ?Sized>(&mut self, keys: &K, prev_len: usize) {
+        for idx in (prev_len..keys.key_len()).rev() {
+            let key = keys.key_at(idx);
             let heap = key.heap_bytes();
             self.keys_heap_bytes = self.keys_heap_bytes.saturating_sub(heap);
             if self.collided.remove(key.as_str()).is_some() {
@@ -416,14 +473,19 @@ impl Places {
     }
 
     /// Where `key` is in `keys` (those `self` was made of).
-    pub(super) fn get(&self, keys: &[RowKey], key: &str) -> Option<usize> {
+    pub(super) fn get<K: KeyLookup + ?Sized>(&self, keys: &K, key: &str) -> Option<usize> {
         self.get_hashed(keys, key, Self::hash(key))
     }
 
-    pub(super) fn get_hashed(&self, keys: &[RowKey], key: &str, hash: u32) -> Option<usize> {
+    pub(super) fn get_hashed<K: KeyLookup + ?Sized>(
+        &self,
+        keys: &K,
+        key: &str,
+        hash: u32,
+    ) -> Option<usize> {
         let &raw = self.by_hash.get(&hash)?;
         let i = self.decode(raw);
-        if keys[i].as_bytes() == key.as_bytes() {
+        if keys.key_at(i).as_bytes() == key.as_bytes() {
             return Some(i);
         }
         if self.collided.is_empty() {

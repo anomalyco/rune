@@ -1,8 +1,10 @@
 //! Shelf layout modes (`masonry` and `uniform`), strip-indexed masonry placement, and card view.
 
-use rune::{Color, Cursor, El, Pixels, SurfaceFit, TextStyle, col, el, oklch, oklcha, row, text};
+use rune::{
+    Color, Cursor, El, Pixels, SurfaceFit, TextStyle, Tx, col, el, oklch, oklcha, row, text,
+};
 
-use crate::tiles::{Catalog, CatalogItem};
+use crate::tiles::{Catalog, CatalogItem, tile_mask_bit};
 
 pub const WINDOW_W: f32 = 1280.0;
 pub const WINDOW_H: f32 = 820.0;
@@ -14,6 +16,8 @@ pub const CARD_FOOTER_H: f32 = 52.0;
 pub const UNIFORM_MEDIA_H: f32 = 196.0;
 pub const UNIFORM_CARD_H: f32 = UNIFORM_MEDIA_H + CARD_FOOTER_H;
 pub const STRIP_H: f32 = 480.0;
+pub const SHELF_OVERSCAN_VP: f32 = 2.0;
+pub const SHELF_OVERSCAN_EDGE: f32 = 0.5;
 
 /// Visual layout mode for the 7,300-item image shelf.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -46,7 +50,9 @@ impl LayoutMode {
 /// Computes responsive shelf column count and exact card width for an available inner width.
 pub fn shelf_columns(avail_w: f32) -> (usize, f32) {
     let inner = avail_w.max(320.0);
-    let cols = ((inner + CARD_GAP) / (230.0 + CARD_GAP)).floor().clamp(2.0, 6.0) as usize;
+    let cols = ((inner + CARD_GAP) / (230.0 + CARD_GAP))
+        .floor()
+        .clamp(2.0, 6.0) as usize;
     let total_gaps = CARD_GAP * (cols.saturating_sub(1) as f32);
     let col_w = ((inner - total_gaps) / cols as f32).floor().max(120.0);
     (cols, col_w)
@@ -83,6 +89,25 @@ pub struct MasonryPlan {
 }
 
 impl MasonryPlan {
+    /// Empty placeholder plan kept until masonry mode is first rendered (zero allocations).
+    pub const fn empty() -> Self {
+        Self {
+            cols: 0,
+            width_bucket: 0,
+            filter_version: 0,
+            version: 0,
+            cards: Vec::new(),
+            strips: Vec::new(),
+        }
+    }
+
+    /// Whether this plan has been built for a concrete viewport width and filter version.
+    #[cfg(test)]
+    #[inline]
+    pub const fn is_built(&self) -> bool {
+        self.width_bucket != 0
+    }
+
     /// Builds a global gapless shortest-column masonry plan for `visible` catalog items.
     pub fn build(
         catalog: &Catalog,
@@ -111,7 +136,13 @@ impl MasonryPlan {
             let x = best_col as f32 * (col_w + CARD_GAP);
             let y = best_y;
             col_y[best_col] = y + h + CARD_GAP;
-            raw.push(PlacedCard { catalog_idx, x, y, w: col_w, media_h });
+            raw.push(PlacedCard {
+                catalog_idx,
+                x,
+                y,
+                w: col_w,
+                media_h,
+            });
         }
 
         let total_height = col_y.into_iter().fold(0.0_f32, f32::max).max(1.0);
@@ -165,7 +196,13 @@ impl MasonryPlan {
     }
 
     /// Rebuilds the plan only when the rounded viewport width or filter version changed.
-    pub fn ensure(&mut self, catalog: &Catalog, visible: &[usize], avail_w: f32, filter_version: u64) {
+    pub fn ensure(
+        &mut self,
+        catalog: &Catalog,
+        visible: &[usize],
+        avail_w: f32,
+        filter_version: u64,
+    ) {
         let bucket = avail_w.round().max(320.0) as u32;
         if self.width_bucket == bucket && self.filter_version == filter_version {
             return;
@@ -206,6 +243,177 @@ impl Palette {
     }
 }
 
+/// Bitmask of procedural tile indices intersecting the shelf viewport expanded by `overscan_vp`
+/// viewport heights. At `0.0`, matches strictly visible cards for idle pruning; at
+/// `SHELF_OVERSCAN_VP`, matches the full strips/rows mounted on Frame 0 for parallel prewarm.
+pub fn tile_mask_for_band(
+    catalog: &Catalog,
+    visible: &[usize],
+    mode: LayoutMode,
+    plan: &MasonryPlan,
+    viewport: (f32, f32),
+    scroll_y: f32,
+    overscan_vp: f32,
+) -> u128 {
+    let (win_w, win_h) = viewport;
+    let vp_h = (win_h - HEADER_H - FILTER_BAR_H).max(0.0);
+    let scroll_y = scroll_y.max(0.0);
+    let pad_vp = vp_h * overscan_vp.max(0.0);
+    let vis_top = scroll_y - pad_vp - SHELF_PAD;
+    let vis_bot = scroll_y + vp_h + pad_vp - SHELF_PAD;
+    if vis_bot <= 0.0 || visible.is_empty() {
+        return 0;
+    }
+    let mut mask = 0u128;
+    match mode {
+        LayoutMode::Masonry => {
+            let first = ((vis_top.max(0.0) / STRIP_H).floor() as usize).min(plan.strips.len());
+            let last = ((vis_bot / STRIP_H).ceil() as usize).min(plan.strips.len());
+            let strip_start = if overscan_vp == 0.0 {
+                first.saturating_sub(1)
+            } else {
+                first
+            };
+            for strip in &plan.strips[strip_start..last] {
+                for placed in &plan.cards[strip.start..strip.end] {
+                    if overscan_vp > 0.0
+                        || (placed.y < vis_bot
+                            && placed.y + placed.media_h + CARD_FOOTER_H > vis_top)
+                    {
+                        mask |= tile_mask_bit(catalog.items[placed.catalog_idx].tile_index);
+                    }
+                }
+            }
+        }
+        LayoutMode::Uniform => {
+            let avail_w = (win_w - SHELF_PAD * 2.0).max(320.0);
+            let (cols, _) = shelf_columns(avail_w);
+            let stride = UNIFORM_CARD_H + CARD_GAP;
+            let total_rows = visible.len().div_ceil(cols);
+            let first =
+                (((vis_top - UNIFORM_CARD_H).max(0.0) / stride).floor() as usize).min(total_rows);
+            let last = ((vis_bot / stride).ceil() as usize).min(total_rows);
+            for row in first..last {
+                let row_top = row as f32 * stride;
+                if overscan_vp > 0.0 || (row_top < vis_bot && row_top + UNIFORM_CARD_H > vis_top) {
+                    let start = row * cols;
+                    let end = (start + cols).min(visible.len());
+                    for &cat_idx in &visible[start..end] {
+                        mask |= tile_mask_bit(catalog.items[cat_idx].tile_index);
+                    }
+                }
+            }
+        }
+    }
+    mask
+}
+
+/// Builds one segmented layout-mode pill button for the header bar.
+pub fn mode_pill<S: 'static>(
+    label: &'static str,
+    active: bool,
+    target: LayoutMode,
+    p: Palette,
+    on_select: impl Fn(&mut S, &mut Tx) + 'static,
+) -> El {
+    let key = if target == LayoutMode::Masonry {
+        "mode-masonry"
+    } else {
+        "mode-uniform"
+    };
+    row()
+        .key(key)
+        .h(28.0)
+        .px(12.0)
+        .center()
+        .radius(6.0)
+        .fill(if active {
+            p.pill_active
+        } else {
+            Color::TRANSPARENT
+        })
+        .hover(if active {
+            Color::TRANSPARENT
+        } else {
+            oklcha(1.0, 0.0, 0.0, 0.06)
+        })
+        .cursor(Cursor::Pointer)
+        .on_press(on_select)
+        .child(
+            text(label)
+                .font(TextStyle::new(12.0, if active { 600.0 } else { 500.0 }))
+                .color(if active {
+                    oklch(0.99, 0.0, 0.0)
+                } else {
+                    p.text_muted
+                }),
+        )
+}
+
+/// Builds one category filter chip for the filter bar.
+pub fn tag_chip<S: 'static>(
+    key: &'static str,
+    label: &'static str,
+    active: bool,
+    p: Palette,
+    on_toggle: impl Fn(&mut S, &mut Tx) + 'static,
+) -> El {
+    row()
+        .key(key)
+        .h(24.0)
+        .px(10.0)
+        .center()
+        .radius(12.0)
+        .fill(if active {
+            p.accent.alpha(0.22)
+        } else {
+            p.pill_bg
+        })
+        .border(1.0, if active { p.accent } else { p.card_border })
+        .hover(oklcha(1.0, 0.0, 0.0, 0.05))
+        .cursor(Cursor::Pointer)
+        .on_press(on_toggle)
+        .child(
+            text(label)
+                .font(TextStyle::new(11.0, if active { 600.0 } else { 500.0 }))
+                .color(if active { p.text } else { p.text_muted }),
+        )
+}
+
+/// Builds the empty-results view shown when search/tag filters match zero cards.
+pub fn empty_shelf_state<S: 'static>(
+    p: Palette,
+    on_reset: impl Fn(&mut S, &mut Tx) + 'static,
+) -> El {
+    col()
+        .key("empty-state")
+        .w_full()
+        .h(360.0)
+        .center()
+        .gap(12.0)
+        .child(
+            text("No matching cards")
+                .font(TextStyle::new(15.0, 600.0))
+                .color(p.text),
+        )
+        .child(
+            row()
+                .key("reset-filters")
+                .h(32.0)
+                .px(14.0)
+                .center()
+                .radius(8.0)
+                .fill(p.accent)
+                .cursor(Cursor::Pointer)
+                .on_press(on_reset)
+                .child(
+                    text("Reset filters")
+                        .font(TextStyle::new(12.0, 600.0))
+                        .color(oklch(0.99, 0.0, 0.0)),
+                ),
+        )
+}
+
 /// Builds one image card with rounded artwork media, title, subtitle, tag, and selection ring.
 pub fn build_card<S: 'static>(
     item: &CatalogItem,
@@ -217,7 +425,11 @@ pub fn build_card<S: 'static>(
     on_select: impl Fn(&mut S) + 'static,
 ) -> El {
     let border_w = if selected { 1.5 } else { 1.0 };
-    let border_col = if selected { palette.accent } else { palette.card_border };
+    let border_col = if selected {
+        palette.accent
+    } else {
+        palette.card_border
+    };
     let card_h = media_h + CARD_FOOTER_H;
 
     let media = el()
@@ -227,12 +439,14 @@ pub fn build_card<S: 'static>(
         .corners([10.0, 10.0, 0.0, 0.0])
         .pixels_fit(pixels, SurfaceFit::Fill);
 
+    let mut title_buf = [0u8; 32];
+    let title = item.format_title_into(&mut title_buf);
     let title_row = row()
         .w_full()
         .gap(6.0)
         .items_center()
         .child(
-            text(item.title.as_str())
+            text(title)
                 .font(TextStyle::new(12.5, 600.0))
                 .color(palette.text)
                 .truncate()
@@ -271,7 +485,11 @@ pub fn build_card<S: 'static>(
         .radius(10.0)
         .fill(palette.card)
         .border(border_w, border_col)
-        .hover_border(if selected { palette.accent } else { palette.card_hover_border })
+        .hover_border(if selected {
+            palette.accent
+        } else {
+            palette.card_hover_border
+        })
         .cursor(Cursor::Pointer)
         .on_press(on_select)
         .child(media)
@@ -281,7 +499,7 @@ pub fn build_card<S: 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tiles::ITEM_COUNT;
+    use crate::tiles::{ITEM_COUNT, TILE_POOL_SIZE};
 
     #[test]
     fn masonry_plan_places_all_7300_items_without_dropping_any() {
@@ -297,9 +515,127 @@ mod tests {
     }
 
     #[test]
+    fn masonry_plan_empty_stays_unbuilt_until_first_ensure() {
+        let catalog = Catalog::build();
+        let visible: Vec<usize> = (0..ITEM_COUNT).collect();
+        let mut plan = MasonryPlan::empty();
+        assert!(!plan.is_built());
+        assert!(plan.cards.is_empty());
+        assert!(plan.strips.is_empty());
+
+        plan.ensure(&catalog, &visible, WINDOW_W - SHELF_PAD * 2.0, 1);
+        assert!(plan.is_built());
+        assert_eq!(plan.version, 1);
+        assert_eq!(plan.cards.len(), ITEM_COUNT);
+
+        plan.ensure(&catalog, &visible, WINDOW_W - SHELF_PAD * 2.0, 1);
+        assert_eq!(
+            plan.version, 1,
+            "unchanged width and filter must reuse cached plan"
+        );
+    }
+
+    #[test]
     fn layout_mode_parses_both_variants() {
         assert_eq!(LayoutMode::parse("masonry"), Some(LayoutMode::Masonry));
         assert_eq!(LayoutMode::parse("UNIFORM"), Some(LayoutMode::Uniform));
         assert_eq!(LayoutMode::parse("other"), None);
+    }
+
+    #[test]
+    fn frame0_prewarm_mask_stays_bounded_and_visible_mask_prunes_overscan_in_both_modes() {
+        let mut uniform_catalog = Catalog::build();
+        let visible: Vec<usize> = (0..uniform_catalog.items.len()).collect();
+        let empty_masonry = MasonryPlan::empty();
+        let uniform_prewarm = tile_mask_for_band(
+            &uniform_catalog,
+            &visible,
+            LayoutMode::Uniform,
+            &empty_masonry,
+            (WINDOW_W, WINDOW_H),
+            0.0,
+            SHELF_OVERSCAN_VP,
+        );
+        let uniform_vis = tile_mask_for_band(
+            &uniform_catalog,
+            &visible,
+            LayoutMode::Uniform,
+            &empty_masonry,
+            (WINDOW_W, WINDOW_H),
+            0.0,
+            0.0,
+        );
+        assert!(
+            !empty_masonry.is_built(),
+            "uniform launch must leave MasonryPlan unbuilt"
+        );
+        assert_eq!(
+            uniform_vis & !uniform_prewarm,
+            0,
+            "visible tiles must be a subset of Frame-0 prewarm"
+        );
+        assert!(
+            uniform_prewarm.count_ones() >= 15
+                && (uniform_prewarm.count_ones() as usize) < TILE_POOL_SIZE
+        );
+        uniform_catalog.prewarm_tiles(uniform_prewarm);
+        assert_eq!(
+            uniform_catalog.materialized_tile_count(),
+            uniform_prewarm.count_ones() as usize
+        );
+        let pruned_u = uniform_catalog.prune_unshown_tiles(uniform_vis);
+        assert!(
+            pruned_u > 0,
+            "idle prune must reclaim overscan-only uniform tiles"
+        );
+        assert_eq!(
+            uniform_catalog.materialized_tile_count(),
+            uniform_vis.count_ones() as usize
+        );
+
+        let mut masonry_catalog = Catalog::build();
+        let mut masonry = MasonryPlan::empty();
+        masonry.ensure(&masonry_catalog, &visible, WINDOW_W - SHELF_PAD * 2.0, 1);
+        let masonry_prewarm = tile_mask_for_band(
+            &masonry_catalog,
+            &visible,
+            LayoutMode::Masonry,
+            &masonry,
+            (WINDOW_W, WINDOW_H),
+            0.0,
+            SHELF_OVERSCAN_VP,
+        );
+        let masonry_vis = tile_mask_for_band(
+            &masonry_catalog,
+            &visible,
+            LayoutMode::Masonry,
+            &masonry,
+            (WINDOW_W, WINDOW_H),
+            0.0,
+            0.0,
+        );
+        assert_eq!(
+            masonry_vis & !masonry_prewarm,
+            0,
+            "visible masonry tiles must be a subset of Frame-0 prewarm"
+        );
+        assert!(
+            masonry_prewarm.count_ones() >= 15
+                && (masonry_prewarm.count_ones() as usize) < TILE_POOL_SIZE
+        );
+        masonry_catalog.prewarm_tiles(masonry_prewarm);
+        assert_eq!(
+            masonry_catalog.materialized_tile_count(),
+            masonry_prewarm.count_ones() as usize
+        );
+        let pruned_m = masonry_catalog.prune_unshown_tiles(masonry_vis);
+        assert!(
+            pruned_m > 0,
+            "idle prune must reclaim overscan-only masonry tiles"
+        );
+        assert_eq!(
+            masonry_catalog.materialized_tile_count(),
+            masonry_vis.count_ones() as usize
+        );
     }
 }

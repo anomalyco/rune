@@ -3,7 +3,7 @@
 #![allow(unsafe_code)]
 
 use std::ffi::c_void;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::render::{Gpu, Renderer};
 use crate::runtime::{Env, RuntimeCore, Waker};
@@ -12,12 +12,45 @@ use crate::tooling::{AppSpec, runtime_for_configured};
 
 use super::{EmbedError, LayerHost, LayerHostCore, LayerHostOptions};
 
-static SHARED_GPU: OnceLock<Result<Arc<Gpu>, String>> = OnceLock::new();
+static SHARED_GPU: Mutex<Option<Arc<Gpu>>> = Mutex::new(None);
+
+fn create_shared_gpu() -> Result<Arc<Gpu>, String> {
+    #[cfg(all(target_vendor = "apple", not(feature = "metal-backend"), not(feature = "wgpu-metal-fallback")))]
+    {
+        return Err("no Apple GPU backend is enabled (enable Rune's `metal-backend` or `wgpu-metal-fallback` feature)".into());
+    }
+    #[cfg(all(target_vendor = "apple", feature = "metal-backend", not(feature = "wgpu-metal-fallback")))]
+    if !crate::gpu::metal::enabled() {
+        return Err("GpuBackend::Wgpu requires Rune's `wgpu-metal-fallback` feature on Apple targets".into());
+    }
+    #[cfg(any(not(target_vendor = "apple"), feature = "metal-backend", feature = "wgpu-metal-fallback"))]
+    Gpu::try_for_display(Gpu::instance(), wgpu::Features::empty()).map(Arc::new)
+}
 
 fn shared_gpu() -> Result<Arc<Gpu>, String> {
-    SHARED_GPU
-        .get_or_init(|| Gpu::try_for_display(Gpu::instance(), wgpu::Features::empty()).map(Arc::new))
-        .clone()
+    let mut evicted: Option<Arc<Gpu>> = None;
+    let mut slot = SHARED_GPU.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(gpu) = slot.as_ref() {
+        if gpu.is_lost() {
+            evicted = slot.take();
+        } else {
+            return Ok(Arc::clone(gpu));
+        }
+    }
+    let fresh = create_shared_gpu();
+    let result = match fresh {
+        Ok(gpu) => {
+            let prev = slot.replace(Arc::clone(&gpu));
+            if prev.is_some() {
+                evicted = prev;
+            }
+            Ok(gpu)
+        }
+        Err(err) => Err(err),
+    };
+    drop(slot);
+    drop(evicted);
+    result
 }
 
 /// Warms the shared Metal device and compiles the default `Bgra8Unorm` uber pipeline on a
@@ -76,11 +109,8 @@ impl LayerHostCore {
         }
         let gpu = shared_gpu().map_err(EmbedError::Surface)?;
         // SAFETY: caller guarantees non-null `layer` is a valid `CAMetalLayer` outliving this surface on an allowed thread.
-        let surface = unsafe {
-            gpu.instance
-                .create_surface_unsafe(wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(layer))
-                .map_err(|e| EmbedError::Surface(format!("create_surface_unsafe: {e}")))?
-        };
+        let surface = unsafe { crate::gpu::create_metal_surface_from_layer(&gpu.instance, layer) }
+            .map_err(EmbedError::Surface)?;
         Self::from_gpu_and_surface(
             gpu, surface, viewport, scale, wide_color, wide_color_blend, wide_color_depth, transparent, frame_latency,
         )
@@ -99,12 +129,7 @@ impl LayerHostCore {
         // Drop any previous swapchain before creating a new surface.
         self.detach_surface();
         // SAFETY: caller guarantees non-null `layer` is a valid `CAMetalLayer` outliving this surface.
-        let surface = unsafe {
-            self.gpu
-                .instance
-                .create_surface_unsafe(wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(layer))
-                .map_err(|e| format!("create_surface_unsafe: {e}"))?
-        };
+        let surface = unsafe { crate::gpu::create_metal_surface_from_layer(&self.gpu.instance, layer) }?;
         self.attach_surface(rt, surface, viewport, scale, "CAMetalLayer has no supported wgpu surface configuration")
     }
 }

@@ -40,6 +40,8 @@ use crate::window::{WakeEvent, sync_screen_origin_core};
 mod a11y;
 mod first_frame;
 mod gpu;
+#[cfg(any(target_os = "macos", test))]
+mod mac_post_frame;
 mod plan;
 mod recovery;
 mod surface;
@@ -58,6 +60,10 @@ pub(in crate::window) use plan::{macos_defers_initial_show, x11_defers_initial_s
 #[cfg(any(test, target_os = "windows", target_os = "linux", target_arch = "wasm32"))]
 #[allow(unused_imports)]
 pub(crate) use surface::alpha_mode;
+#[cfg(target_os = "macos")]
+pub(in crate::window) use mac_post_frame::{
+    MacPostFrameChores, MacPostFrameEffect, MacPostFrameEvent, step_mac_post_frame_chores,
+};
 #[cfg(target_os = "windows")]
 pub(in crate::window) use recovery::{HandoverStatus, handle_rebind_commit_failure};
 pub(in crate::window) use recovery::{
@@ -126,6 +132,13 @@ impl Host {
         #[cfg(target_os = "windows")]
         crate::platform::win32::touch_input::install(&window);
         #[cfg(target_os = "windows")]
+        {
+            let handle = self.native_handle.clone();
+            crate::platform::win32::wm_paste::install(&window, move || {
+                handle.send(WakeEvent::Paste);
+            });
+        }
+        #[cfg(target_os = "windows")]
         crate::platform::win32::dark_mode::install_theme_refresh(&window);
         // Before it shows, so the title bar never appears.
         #[cfg(target_os = "windows")]
@@ -163,7 +176,7 @@ impl Host {
         let cloak = crate::platform::win32::Cloak::default();
         // Its first frame on the CPU renderer, painted before it shows (`cpu_frame`).
         #[cfg(target_os = "windows")]
-        let cpu_first = visible && !launcher && !self.is_terminal_gpu_policy() && cpu_frame::opens_on_cpu(self);
+        let cpu_first = cfg!(feature = "cpu-boot") && visible && !launcher && !self.is_terminal_gpu_policy() && cpu_frame::opens_on_cpu(self);
         #[cfg(target_os = "windows")]
         if visible && !cpu_first {
             // Unfocused (`App::open_inactive` or `WindowsWindowOptions::no_activate`), it never activates.
@@ -346,7 +359,7 @@ impl Host {
             None
         };
         #[cfg(target_os = "macos")]
-        if !self.is_terminal_gpu_policy() && crate::window::macos::opens_on_cpu(self) {
+        if cfg!(feature = "cpu-boot") && !self.is_terminal_gpu_policy() && crate::window::macos::opens_on_cpu(self) {
             match self.open_on_cpu(
                 event_loop,
                 window,
@@ -363,7 +376,7 @@ impl Host {
             }
         }
         #[cfg(target_os = "linux")]
-        let (window, mut a11y, mut wayland_transient) = if crate::window::CpuFirst::linux_can_open_on_cpu(visible, self.wayland) && !self.is_terminal_gpu_policy() && crate::window::linux::cpu_frame::opens_on_cpu(self) {
+        let (window, mut a11y, mut wayland_transient) = if cfg!(feature = "cpu-boot") && crate::window::CpuFirst::linux_can_open_on_cpu(visible, self.wayland) && !self.is_terminal_gpu_policy() && crate::window::linux::cpu_frame::opens_on_cpu(self) {
             match self.open_on_cpu(event_loop, window, a11y, wayland_transient, crate::window::linux::cpu_frame::CpuOpen { built, visible, own_frame }) {
                 Ok(()) => {
                     #[cfg(x11)]

@@ -602,6 +602,7 @@ impl<S: 'static> NodeGraph<S> {
             .origin(0.0, 0.0)
             .scale(scale)
             .live_offset(state.camera().pan_live_binding())
+            .instant_changes()
             .children(world_children);
 
         let overlay_layer = canvas_live(state.overlay_shape())

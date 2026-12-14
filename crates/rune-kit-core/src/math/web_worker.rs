@@ -613,9 +613,10 @@ fn spawn(cell: &Rc<RefCell<WebSandbox>>, id: Attempt) -> SpawnResult {
     let Some(deflated) = cell.borrow().assets.wasm_bytes() else {
         return SpawnResult::Failed;
     };
-    let Ok(wasm) = miniz_oxide::inflate::decompress_to_vec_with_limit(&deflated, MAX_WASM_INFLATE_BYTES) else {
+    let mut wasm = Vec::new();
+    if rune_core::deflate::inflate_raw_stream(&deflated, 0, &mut wasm, MAX_WASM_INFLATE_BYTES).is_err() {
         return SpawnResult::CorruptWasm;
-    };
+    }
     if !wasm.starts_with(b"\0asm") {
         return SpawnResult::CorruptWasm;
     }

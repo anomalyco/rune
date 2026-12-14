@@ -21,8 +21,8 @@ EXPECTED_CRATES = [
     ("crates/rune-motion", "rune-motion", "rune-ui-motion", "rune_ui_motion", "MIT"),
     ("crates/rune-justify", "rune-justify", "rune-ui-justify", "rune_ui_justify", "MIT"),
     ("crates/rune-staging", "rune-staging", "rune-ui-staging", "rune_ui_staging", "MIT"),
-    ("crates/rune-taffy", "rune-taffy", "rune-ui-taffy", "rune_ui_taffy", "MIT"),
     ("crates/procwatch", "procwatch", "rune-ui-procwatch", "rune_ui_procwatch", "MIT"),
+    ("crates/rune-taffy", "rune-taffy", "rune-ui-taffy", "rune_ui_taffy", "MIT"),
     ("vendor/tiny-skia-path", "rune-tiny-skia-path", "rune-ui-tiny-skia-path", "rune_ui_tiny_skia_path", "BSD-3-Clause"),
     ("vendor/accesskit_atspi_common", "rune-accesskit-atspi-common", "rune-ui-accesskit-atspi-common", "accesskit_atspi_common", "MIT OR Apache-2.0"),
     ("vendor/accesskit_macos", "rune-accesskit-macos", "rune-ui-accesskit-macos", "accesskit_macos", "MIT OR Apache-2.0"),
@@ -233,6 +233,39 @@ class PublishCratesTests(unittest.TestCase):
 
         text_pkg = tomllib.loads((self.stage_dir / "src" / "crates" / "rune-text" / "Cargo.toml").read_text(encoding="utf-8"))
         self.assertEqual(text_pkg["package"]["license"], "MIT AND OFL-1.1")
+        orig_text_pkg = tomllib.loads((REPO_ROOT / "crates" / "rune-text" / "Cargo.toml").read_text(encoding="utf-8"))
+        self.assertEqual(orig_text_pkg["package"]["license"], "MIT AND OFL-1.1")
+
+    def test_staged_rune_text_has_crate_local_font_assets_and_paths(self) -> None:
+        expected_font_files = (
+            "Inter-Regular.ttf",
+            "Inter-Medium.ttf",
+            "Inter-SemiBold.ttf",
+            "IBMPlexMono-Regular.ttf",
+            "Inter-LICENSE.txt",
+            "IBMPlexMono-LICENSE.txt",
+            "web/Inter-Regular.ttf",
+            "web/Inter-Medium.ttf",
+            "web/Inter-SemiBold.ttf",
+            "web/first/Inter-Regular.ttf",
+            "web/first/Inter-Medium.ttf",
+            "web/first/Inter-SemiBold.ttf",
+        )
+        staged_assets = self.stage_dir / "src" / "crates" / "rune-text" / "assets"
+        repo_text_assets = REPO_ROOT / "crates" / "rune-text" / "assets"
+        repo_rune_assets = REPO_ROOT / "crates" / "rune" / "assets"
+        for rel in expected_font_files:
+            staged_file = staged_assets / rel
+            self.assertTrue(staged_file.is_file(), f"missing staged rune-text font asset: {rel}")
+            staged_bytes = staged_file.read_bytes()
+            self.assertEqual(staged_bytes, (repo_text_assets / rel).read_bytes(), f"staged mismatch vs rune-text: {rel}")
+            self.assertEqual(staged_bytes, (repo_rune_assets / rel).read_bytes(), f"staged mismatch vs rune: {rel}")
+
+        default_fonts_rs = (
+            self.stage_dir / "src" / "crates" / "rune-text" / "src" / "fonts" / "default_fonts.rs"
+        ).read_text(encoding="utf-8")
+        self.assertEqual(default_fonts_rs.count('include_bytes!("../../assets/'), 7)
+        self.assertEqual(default_fonts_rs.count("../../../rune/assets/"), 0)
 
     def test_consumer_smoke_manifest_and_source(self) -> None:
         consumer_toml = tomllib.loads(

@@ -23,8 +23,8 @@ fn instructions() -> u64 {
 }
 
 pub(super) fn gpu() -> (wgpu::Device, wgpu::Queue) {
-    let adapter = pollster::block_on(instance().request_adapter(&Default::default())).unwrap();
-    pollster::block_on(adapter.request_device(&Default::default())).unwrap()
+    let adapter = rune_core::task::block_on(instance().request_adapter(&Default::default())).unwrap();
+    rune_core::task::block_on(adapter.request_device(&Default::default())).unwrap()
 }
 
 pub(super) fn clear<'e>(encoder: &'e mut wgpu::CommandEncoder, view: &wgpu::TextureView) -> wgpu::RenderPass<'e> {
@@ -50,6 +50,13 @@ pub fn dispatch_overhead() {
         dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::Bgra8UnormSrgb, usage: wgpu::TextureUsages::RENDER_ATTACHMENT, view_formats: &[],
     });
     let uniforms = device.create_buffer(&wgpu::BufferDescriptor { label: None, size: 256, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+    // Direct submissions commit unretained command buffers with an empty Keep, so drain all GPU
+    // work before `uniforms` and `target` drop and mark their Metal storage purgeable-empty.
+    struct DrainBeforeDrop<'a>(&'a wgpu::Device);
+    impl Drop for DrainBeforeDrop<'_> {
+        fn drop(&mut self) { let _ = self.0.poll(wgpu::PollType::wait_indefinitely()); }
+    }
+    let _drain = DrainBeforeDrop(&device);
     let shared = device.as_custom::<MetalDevice>().unwrap().shared.clone();
     let raw_target = target.as_custom::<MetalTexture>().unwrap().raw.raw.clone().unwrap();
     let raw_uniforms = uniforms.as_custom::<MetalBuffer>().unwrap().raw().unwrap();

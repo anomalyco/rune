@@ -204,7 +204,7 @@ pub(super) fn note_painted(rt: &mut RuntimeCore, i: usize, info: ShiftNode, shap
         && n.vis.clip.is_none_or(|f| f == [0.0; 4])
         && !(info.hover_owner && info.effective_opacity <= 0.001)
         && n.vis.cold.get().is_none_or(|c| c.mask.is_none() && c.motion_blur.is_none())
-        && n.growth.is_none()
+        && n.growth.is_none() && !(rt.paint.row_phase_pt_at(i) != 0.0 && n.parent().is_none_or(|p| rt.tree.nodes[p].growth.is_none()))
         && !(n.virtual_list() && (rt.paint.row_dy_at(i) != 0.0 || rt.virtual_growth_origin(i) != 0.0))
         && c.scroll_dy_err.is_finite()
         && c.scroll_rigid_err.is_finite()
@@ -222,6 +222,7 @@ pub(super) fn note_painted(rt: &mut RuntimeCore, i: usize, info: ShiftNode, shap
         && (!has_round || (info.visible && snapped_grid))
         && n.vis.grid.is_none() && !(rt.paint.native_dot_cycles && n.vis.cold.get().is_some_and(|c| c.dot_cycle.is_some()))
         && !n.cold.get().is_some_and(|c| c.help_open)
+        && !n.deferred_offscreen()
         && !matches!(n.text_layout(), Some(TextLayout::Paragraphs(p)) if p.waiting());
     let shift_off = common_ok
         && !info.isolate
@@ -551,30 +552,20 @@ pub(super) fn plan(
         }
     }
 
-    let vp = rt.paint.retained_capture_cull_px().unwrap_or(k.vp);
+    let (prev_vp, vp) = match rt.paint.retained_capture_cull_px() {
+        Some(cull) => (cull, cull),
+        None => (k.prev_vp, k.vp),
+    };
+    let vp_edges = super::reclip::changed_edges(prev_vp, vp, prev_vp, vp);
+    // At non-pow2 scales (e.g. 1.8x), `grid(x + w, s) * s - grid(x, s) * s` can differ by 1 ULP
+    // after a translation, so fail closed on shifted copies when viewport edges change.
+    if vp_edges != 0 && (ddx != 0.0 || ddy != 0.0) && !is_pow2_scale(s) {
+        return None;
+    }
     let vis_clip = pinh_paint_clip;
     let (mode, edge_clipped) = if (sr.flags & ANY_SEEN) == 0 {
-        if (sr.flags & SHIFT_OFF) == 0
-            || (fade_origin_changed && (sr.flags & INNER_CLIP) != 0)
-            || r.inst[0] != r.inst[1]
-            || (r.range_mask & (super::RANGE_IMAGES | super::RANGE_HIT_ANY)) != 0
-        {
+        if !offscreen_still_hidden(rt, i, r, sr, vis_clip, vp, vp_edges, fade_origin_changed, ddx_px, ddy_px) {
             return None;
-        }
-        let clip_has_area = vis_clip[2] > vis_clip[0] && vis_clip[3] > vis_clip[1];
-        if clip_has_area {
-            let has_round = (sr.flags & INNER_ROUND) != 0;
-            let v = if has_round { vis_clip } else { [vis_clip[0].max(vp[0]), vis_clip[1].max(vp[1]), vis_clip[2].min(vp[2]), vis_clip[3].min(vp[3])] };
-            let box_r = if has_round { sr.bounds } else { sr.cull };
-            let pad = 3.0;
-            let nx0 = box_r[0] + ddx_px;
-            let ny0 = box_r[1] + ddy_px;
-            let nx1 = box_r[2] + ddx_px;
-            let ny1 = box_r[3] + ddy_px;
-            let still_off = nx1 < v[0] - pad || nx0 > v[2] + pad || ny1 < v[1] - pad || ny0 > v[3] + pad;
-            if !still_off {
-                return None;
-            }
         }
         (ShiftMode::Offscreen, false)
     } else {
@@ -601,16 +592,16 @@ pub(super) fn plan(
             }
         }
         let edge_clipped = if contain::visible_safe_bounds(
-            sr, pcold, vp,
+            sr, pcold, (prev_vp, vp),
             (old_outer_clip, old_outer_paint_clip),
             (pinh_clip, vis_clip),
             (old_fade_origin, old_paint_fade_origin),
-            (clip_changed, fade_origin_changed, clip_edges | fade_edges),
+            (clip_changed, fade_origin_changed, clip_edges | fade_edges | vp_edges),
             (ddx, ddy, ddx_px, ddy_px, shift_x, shift_y),
         ) {
             false
-        } else if contain::edge_clip_flat_rect_ok(
-            rt, i, o, sr, pcold, vp,
+        } else if vp_edges == 0 && contain::edge_clip_flat_rect_ok(
+            rt, i, o, sr, pcold, (prev_vp, vp),
             (old_outer_clip, old_outer_paint_clip),
             (pinh_clip, vis_clip),
             (clip_changed, fade_origin_changed),
@@ -662,6 +653,99 @@ pub(super) fn plan(
         snap_layer: contain_plan.snap_layer,
         edge_clipped,
     })
+}
+
+#[inline]
+fn has_x_expanding_text(nodes: &[Node]) -> bool {
+    nodes.iter().any(|n| {
+        n.text_spec().is_some_and(|sp| {
+            !sp.cold.line_layouts.is_empty()
+                && (sp.cold.has_nowrap_line_layout() || sp.cold.has_negative_line_layout())
+        })
+    })
+}
+
+/// Validates that a previously offscreen subtree remains strictly outside `intersect(vis_clip, cur_vp)`
+/// by `3.0 px` (including guarding horizontal `line_layouts` expansion when viewport edges move).
+#[allow(clippy::too_many_arguments)]
+fn offscreen_still_hidden(
+    rt: &RuntimeCore,
+    i: usize,
+    r: PaintRec,
+    sr: ShiftRec,
+    vis_clip: [f32; 4],
+    cur_vp: [f32; 4],
+    vp_edges: u8,
+    fade_origin_changed: bool,
+    ddx_px: f32,
+    ddy_px: f32,
+) -> bool {
+    if (sr.flags & SHIFT_OFF) == 0
+        || (fade_origin_changed && (sr.flags & INNER_CLIP) != 0)
+        || r.inst[0] != r.inst[1]
+        || (r.range_mask & (super::RANGE_IMAGES | super::RANGE_HIT_ANY)) != 0
+    {
+        return false;
+    }
+    if !(vis_clip[2] > vis_clip[0] && vis_clip[3] > vis_clip[1]) {
+        return vp_edges == 0;
+    }
+    let has_round = (sr.flags & INNER_ROUND) != 0;
+    let v = if has_round {
+        vis_clip
+    } else {
+        [vis_clip[0].max(cur_vp[0]), vis_clip[1].max(cur_vp[1]), vis_clip[2].min(cur_vp[2]), vis_clip[3].min(cur_vp[3])]
+    };
+    let box_r = if has_round { sr.bounds } else { sr.cull };
+    let pad = 3.0;
+    let (nx0, ny0, nx1, ny1) = (box_r[0] + ddx_px, box_r[1] + ddy_px, box_r[2] + ddx_px, box_r[3] + ddy_px);
+    let y_outside = ny1 < v[1] - pad || ny0 > v[3] + pad;
+    if !(y_outside || nx1 < v[0] - pad || nx0 > v[2] + pad) {
+        return false;
+    }
+    if !y_outside && has_x_expanding_text(&rt.tree.nodes[i..rt.paint.keep.end[i] as usize]) {
+        return false;
+    }
+    true
+}
+
+/// Validates unshifted (`r.inh == inh`) base-stream subtree reuse across a viewport size change.
+pub(super) fn vp_change_unshifted_ok(
+    rt: &RuntimeCore,
+    i: usize,
+    o: usize,
+    (pinh_clip, vis_clip): ([f32; 4], [f32; 4]),
+    pcold: &InhCold,
+) -> bool {
+    let k = &rt.paint.keep;
+    let (r, sr) = (k.prev[o], k.prev_shift[o]);
+    let (prev_vp, cur_vp) = (k.prev_vp, k.vp);
+    let prev_h = k.inh[o];
+    let vp_edges = if pcold.snap_layer == 0
+        && prev_h.turn == 0
+        && !prev_h.in_cache()
+        && (sr.flags & HAS_LAYER) == 0
+    {
+        k.effective_vp_changed_edges(pinh_clip, vis_clip)
+    } else {
+        super::reclip::changed_edges(prev_vp, cur_vp, prev_vp, cur_vp)
+    };
+    if vp_edges == 0 {
+        return true;
+    }
+    if (sr.flags & ANY_SEEN) == 0 {
+        return offscreen_still_hidden(rt, i, r, sr, vis_clip, cur_vp, vp_edges, false, 0.0, 0.0);
+    }
+    if (sr.flags & SHIFT_VIS) == 0 {
+        return false;
+    }
+    contain::visible_safe_bounds(
+        sr, pcold, (prev_vp, cur_vp),
+        (pinh_clip, vis_clip), (pinh_clip, vis_clip),
+        (pcold.fade_origin, pcold.paint_fade_origin),
+        (false, false, vp_edges),
+        (0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+    )
 }
 
 #[inline(always)]

@@ -4,7 +4,7 @@ use rune::{Color, LineFill, SelectionStyle, Span, TextHighlight, TextStyle};
 
 use super::fold::{FoldLabelsFn, FoldToggleFn};
 use super::gutter::{GutterPressFn, resolve_gutter_width_with_folds};
-use super::highlight::{HighlightSource, resolve_spans};
+use super::highlight::{HighlightSource, resolve_editor_shared_spans, resolve_shared_spans};
 use super::{CodeLayoutHandle, FoldRange, PAD_X, PAD_Y};
 use crate::syntax::{SyntaxTheme, hash_of};
 use crate::{Kit, ScrollBarStyle};
@@ -146,16 +146,40 @@ impl CodeSurfaceOpts {
         let extra = std::mem::take(&mut self.extra_spans);
         if highlighter.is_some() || language.is_some() {
             let theme = self.syntax_theme.take().unwrap_or_else(|| SyntaxTheme::from_kit(k));
-            let syntax_spans = resolve_spans(highlighter, highlight_key, language, &theme, text);
+            let syntax_spans = resolve_shared_spans(highlighter, highlight_key, language, &theme, text);
             if extra.is_empty() {
-                return rune::SharedSpans::from_shared(syntax_spans);
+                return syntax_spans;
             }
-            let mut combined = Vec::with_capacity(syntax_spans.len() + extra.len());
-            combined.extend_from_slice(&syntax_spans);
+            let mut combined = syntax_spans.into_vec();
             combined.extend(extra);
             rune::SharedSpans::from_vec(combined)
         } else {
             rune::SharedSpans::from_vec(extra)
+        }
+    }
+
+    pub(super) fn take_merged_editor_spans(
+        &mut self,
+        k: &Kit,
+        highlighter: Option<&HighlightSource>,
+        highlight_key: Option<u64>,
+        language: Option<&str>,
+        edit: &rune::TextEdit,
+        active_line: usize,
+    ) -> (rune::SharedSpans, Option<(u64, u64)>) {
+        let extra = std::mem::take(&mut self.extra_spans);
+        if highlighter.is_some() || language.is_some() {
+            let theme = self.syntax_theme.take().unwrap_or_else(|| SyntaxTheme::from_kit(k));
+            let (syntax_spans, pending) =
+                resolve_editor_shared_spans(highlighter, highlight_key, language, &theme, edit, active_line);
+            if extra.is_empty() {
+                return (syntax_spans, pending);
+            }
+            let mut combined = syntax_spans.into_vec();
+            combined.extend(extra);
+            (rune::SharedSpans::from_vec(combined), pending)
+        } else {
+            (rune::SharedSpans::from_vec(extra), None)
         }
     }
 }

@@ -4,7 +4,7 @@ use accesskit::{Action, Live, Node, NodeId, Role};
 
 use super::{IosTreeState, WalkAcc, WalkCtx};
 use crate::a11y::ios::{
-    IosCustomAction, IosElement, IosFrame, is_atomic_control, is_internal_text_node,
+    IosCustomAction, IosElement, IosFrame, IosTraits, is_atomic_control, is_internal_text_node,
     is_item_or_text_container, is_node_actionable, is_scroll_container, is_status_or_meter,
     mul_affine, non_blank, resolve_hint, resolve_value, scroll_axes_of, supports_activate,
     traits_for_node, transform_rect,
@@ -440,6 +440,7 @@ impl IosTreeState {
         let adjustable = !disabled
             && (node.supports_action(Action::Increment)
                 || node.supports_action(Action::Decrement));
+        let editable = !disabled && !node.is_read_only() && traits.contains(IosTraits::TEXT_ENTRY);
 
         let custom_actions = if disabled {
             Vec::new()
@@ -477,6 +478,7 @@ impl IosTreeState {
             frame,
             activatable,
             adjustable,
+            editable,
             custom_actions,
             scroll_container,
             scroll_axes,

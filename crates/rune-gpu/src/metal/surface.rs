@@ -8,13 +8,13 @@ mod edr;
 mod hosting;
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 
 use objc2::rc::{Retained, autoreleasepool};
 use objc2_core_foundation::{CFRetained, CGSize};
 use objc2_core_graphics::CGColorSpace;
 use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
-use parking_lot::Mutex;
+use rune_core::sync::Mutex;
 use raw_window_metal::Layer;
 use wgpu::custom::*;
 
@@ -74,13 +74,25 @@ impl std::fmt::Debug for ConfiguredSurface {
 pub(crate) struct MetalSurface {
     id: u64,
     layer: Retained<CAMetalLayer>,
+    /// Serializes `configure`, `set_frame_latency`, and `get_current_texture` so `max_in_flight`,
+    /// `CAMetalLayer.maximumDrawableCount`, and `nextDrawable()` + `acquired_drawables` stay
+    /// mutually consistent.
+    layer_lock: Mutex<()>,
     configured: Mutex<Option<ConfiguredSurface>>,
+    /// Number of currently checked-out (`get_current_texture`) drawables whose `MetalOutput` has
+    /// not yet been presented (and dropped after `Shared::frames` records the submission) or
+    /// discarded.
+    acquired_drawables: Arc<AtomicUsize>,
     pace_wake: Mutex<Option<PaceWake>>,
     #[cfg(target_os = "macos")]
     window_cache: Mutex<Option<CachedWindow>>,
     last_timeout: AtomicU8,
     wake_armed: AtomicBool,
     compact_wide_color: AtomicBool,
+    /// Set when `configure` deferred mutating `CAMetalLayer` (device loss or pending external
+    /// `MTLEvent` wait) so `get_current_texture` returns `Outdated` instead of `Good` with stale
+    /// dimensions or format until reconfiguration succeeds.
+    needs_reconfigure: AtomicBool,
 }
 
 impl Drop for MetalSurface {
@@ -92,6 +104,7 @@ impl Drop for MetalSurface {
         }
         self.last_timeout.store(TIMEOUT_NONE, Ordering::Relaxed);
         self.wake_armed.store(false, Ordering::Relaxed);
+        self.needs_reconfigure.store(false, Ordering::Relaxed);
         if let Some(cfg) = self.configured.get_mut().take() {
             cfg.shared.cancel_pace_wake(self.id);
         }
@@ -105,6 +118,20 @@ pub(crate) struct MetalOutput {
     pub(super) transaction: bool,
     pub(super) surface_id: u64,
     shared: Option<Arc<Shared>>,
+    /// Surface's checked-out drawable counter, decremented on drop after `drawable` is released
+    /// (and, on present, after `MetalQueue::present` has pushed the submission to `Shared::frames`).
+    acquired_drawables: Option<Arc<AtomicUsize>>,
+}
+
+impl Drop for MetalOutput {
+    fn drop(&mut self) {
+        // Release the `CAMetalDrawable` ref before decrementing `acquired_drawables` so a
+        // concurrent `set_frame_latency(1)` observing `0` never races with a held drawable.
+        let _ = self.drawable.take();
+        if let Some(acquired) = self.acquired_drawables.take() {
+            acquired.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
 }
 
 send_sync!(MetalSurface, MetalOutput);
@@ -121,30 +148,84 @@ enum ResolvedColorSpace {
 /// `target` must hold a valid, non-null, live `CALayer`, AppKit `NSView`, or UIKit `UIView`
 /// handle for the duration of this call; AppKit and UIKit view targets must be created on the
 /// main thread.
-pub(super) unsafe fn create(target: wgpu::SurfaceTargetUnsafe) -> DispatchSurface {
-    // SAFETY: caller guarantees `target` holds a live layer or view (on the main thread for AppKit/UIKit views).
-    let layer = unsafe {
-        match target {
-            wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(layer) => Layer::from_ca_layer(std::ptr::NonNull::new(layer).expect("a CALayer")),
-            wgpu::SurfaceTargetUnsafe::RawHandle { raw_window_handle: wgpu::rwh::RawWindowHandle::AppKit(handle), .. } => Layer::from_ns_view(handle.ns_view),
-            wgpu::SurfaceTargetUnsafe::RawHandle { raw_window_handle: wgpu::rwh::RawWindowHandle::UiKit(handle), .. } => Layer::from_ui_view(handle.ui_view),
-            _ => panic!("RUNE_GPU_BACKEND=metal needs an AppKit or UIKit view or a CALayer"),
-        }
-    };
+fn from_raw_layer(layer: Layer) -> DispatchSurface {
     // SAFETY: `into_raw` hands over its retain of a CAMetalLayer.
     let layer = unsafe { Retained::from_raw(layer.into_raw().as_ptr().cast::<CAMetalLayer>()) }.expect("a CAMetalLayer");
     let id = NEXT_SURFACE_ID.fetch_add(1, Ordering::Relaxed);
     DispatchSurface::custom(MetalSurface {
         id,
         layer,
+        layer_lock: Mutex::new(()),
         configured: Mutex::new(None),
+        acquired_drawables: Arc::new(AtomicUsize::new(0)),
         pace_wake: Mutex::new(None),
         #[cfg(target_os = "macos")]
         window_cache: Mutex::new(None),
         last_timeout: AtomicU8::new(TIMEOUT_NONE),
         wake_armed: AtomicBool::new(false),
         compact_wide_color: AtomicBool::new(false),
+        needs_reconfigure: AtomicBool::new(false),
     })
+}
+
+pub(super) unsafe fn create(target: wgpu::SurfaceTargetUnsafe) -> DispatchSurface {
+    // SAFETY: caller guarantees `target` holds a live layer or view (on the main thread for AppKit/UIKit views).
+    let layer = unsafe {
+        match target {
+            #[cfg(feature = "wgpu-metal-fallback")]
+            wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(layer) => Layer::from_ca_layer(std::ptr::NonNull::new(layer).expect("a CALayer")),
+            wgpu::SurfaceTargetUnsafe::RawHandle { raw_window_handle: wgpu::rwh::RawWindowHandle::AppKit(handle), .. } => Layer::from_ns_view(handle.ns_view),
+            wgpu::SurfaceTargetUnsafe::RawHandle { raw_window_handle: wgpu::rwh::RawWindowHandle::UiKit(handle), .. } => Layer::from_ui_view(handle.ui_view),
+            _ => panic!("RUNE_GPU_BACKEND=metal needs an AppKit or UIKit view or a CALayer"),
+        }
+    };
+    from_raw_layer(layer)
+}
+
+/// One-shot `InstanceInterface` wrapper used by [`create_surface_from_layer`] to construct a
+/// `wgpu::Surface<'static>` directly from a `CALayer` pointer without `wgpu/metal`'s
+/// `SurfaceTargetUnsafe::CoreAnimationLayer` variant.
+struct CaLayerSurfaceFactory(std::ptr::NonNull<std::ffi::c_void>);
+send_sync!(CaLayerSurfaceFactory);
+super::shader::debug_stub!(CaLayerSurfaceFactory);
+
+impl InstanceInterface for CaLayerSurfaceFactory {
+    fn new(_: wgpu::InstanceDescriptor) -> Self {
+        unreachable!("CaLayerSurfaceFactory is only constructed directly")
+    }
+    unsafe fn create_surface(&self, _: wgpu::SurfaceTargetUnsafe) -> Result<DispatchSurface, wgpu::CreateSurfaceError> {
+        // SAFETY: `create_surface_from_layer` requires caller to pass a live `CALayer` pointer.
+        Ok(from_raw_layer(unsafe { Layer::from_ca_layer(self.0) }))
+    }
+    fn request_adapter(&self, _: &wgpu::RequestAdapterOptions<'_, '_>) -> std::pin::Pin<Box<dyn RequestAdapterFuture>> {
+        unreachable!("CaLayerSurfaceFactory only creates surfaces")
+    }
+    fn poll_all_devices(&self, _: bool) -> bool { true }
+    fn wgsl_language_features(&self) -> wgpu::WgslLanguageFeatures { wgpu::WgslLanguageFeatures::empty() }
+    fn enumerate_adapters(&self, _: wgpu::Backends) -> std::pin::Pin<Box<dyn EnumerateAdapterFuture>> {
+        unreachable!("CaLayerSurfaceFactory only creates surfaces")
+    }
+}
+
+/// Creates a native Metal `wgpu::Surface<'static>` directly from a non-null `CALayer` /
+/// `CAMetalLayer` pointer without requiring `wgpu/metal`.
+///
+/// # Safety
+///
+/// `layer` must be a valid, live `CALayer` / `CAMetalLayer` pointer that outlives the returned
+/// surface.
+pub(crate) unsafe fn create_surface_from_layer(layer: *mut std::ffi::c_void) -> Result<wgpu::Surface<'static>, String> {
+    let Some(ptr) = std::ptr::NonNull::new(layer) else {
+        return Err("null CAMetalLayer pointer".into());
+    };
+    let factory = wgpu::Instance::from_custom(CaLayerSurfaceFactory(ptr));
+    let dummy = wgpu::SurfaceTargetUnsafe::RawHandle {
+        raw_display_handle: None,
+        raw_window_handle: wgpu::rwh::RawWindowHandle::AppKit(wgpu::rwh::AppKitWindowHandle::new(ptr)),
+    };
+    // SAFETY: `CaLayerSurfaceFactory::create_surface` ignores `dummy` and forwards `ptr` to
+    // `Layer::from_ca_layer`, which the caller guarantees is a valid live `CALayer`.
+    unsafe { factory.create_surface_unsafe(dummy) }.map_err(|e| format!("create_surface_unsafe: {e}"))
 }
 
 impl MetalSurface {
@@ -156,6 +237,53 @@ impl MetalSurface {
 
     pub(super) fn active_compact_wide_color(&self) -> Option<crate::CompactWideColorFormat> {
         self.configured.lock().as_ref().and_then(|c| c.compact)
+    }
+
+    /// Updates `max_in_flight` (`1` for 2 drawables, `2` for 3 drawables) and
+    /// `CAMetalLayer.maximumDrawableCount` atomically under `layer_lock` without running a full
+    /// `Surface::configure`.
+    ///
+    /// Raising `1 -> 2` applies immediately so active motion unlocks 3 drawables without blocking
+    /// or resetting swap-chain state. Lowering `2 -> 1` requires both `acquired_drawables == 0`
+    /// and zero presented in-flight GPU frames (after reaping completed submissions) so
+    /// `CAMetalLayer.setMaximumDrawableCount:` never runs while a drawable is checked out or in
+    /// flight.
+    pub(super) fn set_frame_latency(&self, max_in_flight: u32) -> bool {
+        let clamped = max_in_flight.clamp(1, 2) as usize;
+        let _layer_guard = self.layer_lock.lock();
+        if self.needs_reconfigure.load(Ordering::Acquire) {
+            return false;
+        }
+        let (shared, prev) = {
+            let guard = self.configured.lock();
+            let Some(cfg) = guard.as_ref() else {
+                return false;
+            };
+            (cfg.shared.clone(), cfg.max_in_flight)
+        };
+        if clamped == prev {
+            return true;
+        }
+        if clamped < prev {
+            if self.acquired_drawables.load(Ordering::Acquire) != 0 {
+                return false;
+            }
+            shared.reap();
+            if shared.oldest_in_flight_surface(self.id).is_some()
+                || self.acquired_drawables.load(Ordering::Acquire) != 0
+            {
+                return false;
+            }
+        }
+        {
+            let mut guard = self.configured.lock();
+            let Some(cfg) = guard.as_mut() else {
+                return false;
+            };
+            cfg.max_in_flight = clamped;
+        }
+        self.layer.setMaximumDrawableCount(clamped + 1);
+        true
     }
 
     pub(super) fn set_pace_wake(&self, wake: Option<PaceWake>) {
@@ -265,92 +393,146 @@ impl SurfaceInterface for MetalSurface {
         // When explicitly tagging the layer (`Srgb`, `DisplayP3`, `Extended*`, `Bt2100*`), save
         // the pre-override `colorspace` so returning to `Auto` restores it cleanly.
         let max_in_flight = config.desired_maximum_frame_latency.clamp(1, 2) as usize;
-        let current_colorspace = layer.colorspace();
-        let (target_space, wants_edr, prev_configured) = {
-            let mut guard = self.configured.lock();
-            let prev_override = guard.as_mut().and_then(|c| c.overridden_auto_colorspace.take());
-            let (target, saved) = match resolved_tagged {
-                None => (
-                    ResolvedColorSpace::Preserve(prev_override.unwrap_or(current_colorspace)),
-                    None,
-                ),
-                Some(space) => (
-                    ResolvedColorSpace::Tagged(space),
-                    Some(prev_override.unwrap_or(current_colorspace)),
-                ),
+        let (prev_shared, prev_configured) = 'configure: {
+            let _layer_guard = self.layer_lock.lock();
+            if device.shared.is_lost() {
+                let prev_shared = self.configured.lock().as_ref().map(|c| c.shared.clone());
+                if let Some(p) = &prev_shared {
+                    p.cancel_pace_wake(self.id);
+                }
+                self.needs_reconfigure.store(true, Ordering::Release);
+                break 'configure (prev_shared, None);
+            }
+            let prev_shared = self.configured.lock().as_ref().map(|c| c.shared.clone());
+            if let Some(prev) = &prev_shared {
+                prev.cancel_pace_wake(self.id);
+                match prev.drain_surface(self.id) {
+                    super::submit::DrainOutcome::Drained => {}
+                    super::submit::DrainOutcome::DeviceLost
+                        if !Arc::ptr_eq(prev, &device.shared) => {}
+                    super::submit::DrainOutcome::DeviceLost => {
+                        let old = self.configured.lock().take();
+                        self.needs_reconfigure.store(true, Ordering::Release);
+                        break 'configure (prev_shared, old);
+                    }
+                    super::submit::DrainOutcome::ExternalWait => {
+                        self.needs_reconfigure.store(true, Ordering::Release);
+                        break 'configure (prev_shared, None);
+                    }
+                }
+            }
+            let current_colorspace = layer.colorspace();
+            let (target_space, wants_edr, prev_configured) = {
+                let mut guard = self.configured.lock();
+                let prev_override = guard.as_mut().and_then(|c| c.overridden_auto_colorspace.take());
+                let (target, saved) = match resolved_tagged {
+                    None => (
+                        ResolvedColorSpace::Preserve(prev_override.unwrap_or(current_colorspace)),
+                        None,
+                    ),
+                    Some(space) => (
+                        ResolvedColorSpace::Tagged(space),
+                        Some(prev_override.unwrap_or(current_colorspace)),
+                    ),
+                };
+                let prev = guard.replace(ConfiguredSurface {
+                    shared: device.shared.clone(),
+                    format: config.format,
+                    compact: compact.map(|(fmt, _)| fmt),
+                    usage: config.usage,
+                    max_in_flight,
+                    overridden_auto_colorspace: saved,
+                });
+                (target, action.wants_edr(), prev)
             };
-            let prev = guard.replace(ConfiguredSurface {
-                shared: device.shared.clone(),
-                format: config.format,
-                compact: compact.map(|(fmt, _)| fmt),
-                usage: config.usage,
-                max_in_flight,
-                overridden_auto_colorspace: saved,
-            });
-            (target, action.wants_edr(), prev)
-        };
-        #[cfg(target_os = "macos")]
-        {
-            let prev_window = self.window_cache.lock().take();
-            drop(prev_window);
-        }
-        self.last_timeout.store(TIMEOUT_NONE, Ordering::Relaxed);
-        self.wake_armed.store(false, Ordering::Release);
-        if let Some(prev) = prev_configured {
-            prev.shared.cancel_pace_wake(self.id);
-            drop(prev);
-        }
+            #[cfg(target_os = "macos")]
+            {
+                let prev_window = self.window_cache.lock().take();
+                drop(prev_window);
+            }
+            self.last_timeout.store(TIMEOUT_NONE, Ordering::Relaxed);
+            self.wake_armed.store(false, Ordering::Release);
+            self.needs_reconfigure.store(false, Ordering::Release);
 
-        layer.setDevice(Some(&device.shared.device));
-        layer.setPixelFormat(mtl_format);
-        edr::set_wants_edr(layer, wants_edr);
-        if !wants_edr {
-            edr::clear_edr_metadata_if_present(layer);
-        }
-        match target_space {
-            ResolvedColorSpace::Preserve(saved) => layer.setColorspace(saved.as_deref()),
-            ResolvedColorSpace::Tagged(space) => layer.setColorspace(Some(&space)),
-        }
-        layer.setFramebufferOnly(config.usage == wgpu::TextureUsages::RENDER_ATTACHMENT);
-        match config.alpha_mode {
-            wgpu::CompositeAlphaMode::Auto | wgpu::CompositeAlphaMode::Opaque => layer.setOpaque(true),
-            wgpu::CompositeAlphaMode::PreMultiplied | wgpu::CompositeAlphaMode::PostMultiplied => layer.setOpaque(false),
-            _ => {}
-        }
-        layer.setMaximumDrawableCount(max_in_flight + 1);
-        layer.setDrawableSize(CGSize::new(f64::from(config.width), f64::from(config.height)));
-        // Allow `nextDrawable()` to time out cleanly into `SurfaceStatus::Timeout` instead of
-        // blocking the AppKit main thread indefinitely if WindowServer holds all drawables.
-        #[cfg(target_os = "macos")]
-        {
-            layer.setAllowsNextDrawableTimeout(true);
-            layer.setDisplaySyncEnabled(!matches!(config.present_mode, wgpu::PresentMode::Immediate | wgpu::PresentMode::AutoNoVsync));
-        }
+            layer.setDevice(Some(&device.shared.device));
+            layer.setPixelFormat(mtl_format);
+            edr::set_wants_edr(layer, wants_edr);
+            if !wants_edr {
+                edr::clear_edr_metadata_if_present(layer);
+            }
+            match target_space {
+                ResolvedColorSpace::Preserve(saved) => layer.setColorspace(saved.as_deref()),
+                ResolvedColorSpace::Tagged(space) => layer.setColorspace(Some(&space)),
+            }
+            layer.setFramebufferOnly(config.usage == wgpu::TextureUsages::RENDER_ATTACHMENT);
+            match config.alpha_mode {
+                wgpu::CompositeAlphaMode::Auto | wgpu::CompositeAlphaMode::Opaque => layer.setOpaque(true),
+                wgpu::CompositeAlphaMode::PreMultiplied | wgpu::CompositeAlphaMode::PostMultiplied => layer.setOpaque(false),
+                _ => {}
+            }
+            layer.setMaximumDrawableCount(max_in_flight + 1);
+            layer.setDrawableSize(CGSize::new(f64::from(config.width), f64::from(config.height)));
+            // Allow `nextDrawable()` to time out cleanly into `SurfaceStatus::Timeout` instead of
+            // blocking the AppKit main thread indefinitely if WindowServer holds all drawables.
+            #[cfg(target_os = "macos")]
+            {
+                layer.setAllowsNextDrawableTimeout(true);
+                layer.setDisplaySyncEnabled(!matches!(config.present_mode, wgpu::PresentMode::Immediate | wgpu::PresentMode::AutoNoVsync));
+            }
+            (prev_shared, prev_configured)
+        };
+        drop(prev_configured);
+        drop(prev_shared);
     }
 
     fn get_current_texture(&self) -> (Option<DispatchTexture>, wgpu::SurfaceStatus, DispatchSurfaceOutputDetail) {
         self.last_timeout.store(TIMEOUT_NONE, Ordering::Relaxed);
+        let surface_id = self.id;
+        let none = |status, shared| {
+            (
+                None,
+                status,
+                DispatchSurfaceOutputDetail::custom(MetalOutput {
+                    drawable: None,
+                    transaction: false,
+                    surface_id,
+                    shared,
+                    acquired_drawables: None,
+                }),
+            )
+        };
+        let layer_guard = self.layer_lock.lock();
+        if self.needs_reconfigure.load(Ordering::Acquire) {
+            drop(layer_guard);
+            return none(wgpu::SurfaceStatus::Outdated, None);
+        }
         let (shared, format, usage, max_in_flight) = match self.configured.lock().as_ref() {
             Some(cfg) => (Some(cfg.shared.clone()), cfg.format, cfg.usage, cfg.max_in_flight),
             None => (None, wgpu::TextureFormat::Bgra8Unorm, wgpu::TextureUsages::RENDER_ATTACHMENT, IN_FLIGHT),
         };
-        let surface_id = self.id;
-        let none = |status, shared| {
-            (None, status, DispatchSurfaceOutputDetail::custom(MetalOutput { drawable: None, transaction: false, surface_id, shared }))
-        };
-        if self.is_occluded() { return none(wgpu::SurfaceStatus::Occluded, shared) }
+        if self.is_occluded() {
+            drop(layer_guard);
+            return none(wgpu::SurfaceStatus::Occluded, shared);
+        }
         let transaction = self.layer.presentsWithTransaction();
         if let Some(shared) = &shared {
             // Drop completed `CAMetalDrawable`s before asking the layer for a new one.
             shared.reap();
             if transaction {
                 // Synchronous Core Animation transaction (`presentsWithTransaction = YES`: live
-                // resize, native materials, first frame, DotCycle handoff): wait for an in-flight
-                // frame to retire so the transaction acquires its drawable in order.
-                shared.pace_surface(surface_id, max_in_flight);
+                // resize, native materials, first frame, DotCycle handoff): drain any unretired
+                // non-transactional frames so an older async present cannot overtake this
+                // transaction, and pace in-flight transactional frames in order.
+                if let Some(target) = shared.pace_transactional_surface(surface_id, max_in_flight) {
+                    drop(layer_guard);
+                    self.last_timeout.store(TIMEOUT_SLOT_BUSY, Ordering::Release);
+                    self.arm_pace_wake(shared, target);
+                    return none(wgpu::SurfaceStatus::Timeout, Some(shared.clone()));
+                }
             } else if let Err(target) = shared.try_pace_surface(surface_id, max_in_flight) {
                 // Non-transactional frame: yield immediately as `Timeout` instead of stalling the
                 // AppKit main thread, while retiring the oldest in-flight frame and waking off-thread.
+                drop(layer_guard);
                 self.last_timeout.store(TIMEOUT_SLOT_BUSY, Ordering::Release);
                 self.arm_pace_wake(shared, target);
                 return none(wgpu::SurfaceStatus::Timeout, Some(shared.clone()));
@@ -361,6 +543,7 @@ impl SurfaceInterface for MetalSurface {
             let texture = drawable.texture();
             Some((drawable, texture))
         }) else {
+            drop(layer_guard);
             self.last_timeout.store(TIMEOUT_NEXT_DRAWABLE_NIL, Ordering::Release);
             if !transaction
                 && let Some(shared) = &shared
@@ -370,6 +553,16 @@ impl SurfaceInterface for MetalSurface {
             }
             return none(wgpu::SurfaceStatus::Timeout, shared);
         };
+        self.acquired_drawables.fetch_add(1, Ordering::AcqRel);
+        let output_transaction = self.layer.presentsWithTransaction();
+        let output = MetalOutput {
+            drawable: Some(drawable),
+            transaction: output_transaction,
+            surface_id,
+            shared: shared.clone(),
+            acquired_drawables: Some(Arc::clone(&self.acquired_drawables)),
+        };
+        drop(layer_guard);
         if self.wake_armed.swap(false, Ordering::AcqRel)
             && let Some(shared) = &shared
         {
@@ -379,8 +572,7 @@ impl SurfaceInterface for MetalSurface {
             Some(s) => s.pool.make_drawable_texture(raw_texture, format, usage),
             None => Arc::new(TextureRaw::drawable(raw_texture, format, usage)),
         };
-        let texture = MetalTexture { raw, shared: shared.clone() };
-        let output = MetalOutput { drawable: Some(drawable), transaction: self.layer.presentsWithTransaction(), surface_id, shared };
+        let texture = MetalTexture { raw, shared };
         (Some(DispatchTexture::custom(texture)), wgpu::SurfaceStatus::Good, DispatchSurfaceOutputDetail::custom(output))
     }
 }
@@ -392,6 +584,18 @@ impl SurfaceOutputDetailInterface for MetalOutput {
     fn texture_release(&self) {}
 }
 
+/// Fast-path update of `max_in_flight` and `CAMetalLayer.maximumDrawableCount` for a
+/// configured Rune native Metal surface without running a full `Surface::configure`.
+pub fn set_surface_frame_latency(surface: &wgpu::Surface<'_>, max_in_flight: u32) -> bool {
+    surface
+        .as_custom::<MetalSurface>()
+        .is_some_and(|metal| metal.set_frame_latency(max_in_flight))
+}
+
 #[cfg(all(test, target_os = "macos"))]
 #[path = "surface_cache_tests.rs"]
 mod surface_cache_tests;
+
+#[cfg(all(test, target_os = "macos"))]
+#[path = "surface_latency_tests.rs"]
+mod surface_latency_tests;

@@ -538,59 +538,25 @@ impl Damage {
             (_, _, Some(last), _, _, _, _) => {
                 let mut image_damage_cache: Option<images::ImageDamage> = None;
                 #[cfg(not(target_arch = "wasm32"))]
-                let active_scroll = self.scroll_continuity.peek(swap, size);
-                #[cfg(not(target_arch = "wasm32"))]
-                let effective_scrolling_hint = scrolling_hint || active_scroll.is_some();
-                #[cfg(not(target_arch = "wasm32"))]
-                let prev_delta = active_scroll.and_then(|h| h.last_delta);
-                #[cfg(not(target_arch = "wasm32"))]
-                let mut preplanned_scroll: Option<(scroll::ScrollPlan, Option<usize>)> = None;
-                #[cfg(not(target_arch = "wasm32"))]
-                if allow_scroll
-                    && surface_rects.is_empty()
-                    && !(atlas.dirty_rows && atlas.rasterized == prev_rasterized)
-                {
-                    match continuity::try_preplan_scroll(
-                        last,
-                        instances,
-                        dirty_images,
-                        size,
-                        skip_prefix,
-                        prev_delta,
-                        effective_scrolling_hint,
-                        &mut image_damage_cache,
-                        &mut self.scratch.clip_stack,
-                        &mut self.scratch.suffix_occluders,
-                        &mut self.scroll,
-                    ) {
-                        continuity::PreplanScroll::FastAccept(sp, img_first_idx) => {
-                            if img_first_idx.is_some() {
-                                first_dirty_image = img_first_idx;
-                            }
-                            self.scroll_continuity.note_scroll(swap, size, sp.blit.delta());
-                            self.seen = Some([
-                                sp.blit.dst_x,
-                                sp.blit.dst_y,
-                                sp.blit.dst_x + sp.blit.width,
-                                sp.blit.dst_y + sp.blit.height,
-                            ]);
-                            self.shape = Some(shape);
-                            self.atlas_rasterized = atlas.rasterized;
-                            return InlineImagePlan {
-                                plan: InlinePlan::ScrollBlit {
-                                    blit: sp.blit,
-                                    draw: sp.draw,
-                                    present: sp.present,
-                                },
-                                first_dirty_image,
-                            };
-                        }
-                        continuity::PreplanScroll::Deferred(sp, img_first_idx) => {
-                            preplanned_scroll = Some((sp, img_first_idx));
-                        }
-                        continuity::PreplanScroll::None => {}
-                    }
-                }
+                let preplan_state = match continuity::preplan_scroll_for_frame(
+                    self,
+                    last,
+                    instances,
+                    dirty_images,
+                    surface_rects,
+                    size,
+                    swap,
+                    shape,
+                    atlas,
+                    prev_rasterized,
+                    skip_prefix,
+                    allow_scroll,
+                    scrolling_hint,
+                    &mut image_damage_cache,
+                ) {
+                    Ok(fast_plan) => return fast_plan,
+                    Err(state) => state,
+                };
                 let (now, why, mut seen) = classify_changed_from_inline(
                     last,
                     instances,
@@ -649,37 +615,25 @@ impl Damage {
                     other => (other, why),
                 };
                 #[cfg(not(target_arch = "wasm32"))]
-                if allow_scroll
-                    && scroll::worth_trying_scroll(&now, size)
-                    && surface_rects.is_empty()
-                    && !(atlas.dirty_rows && atlas.rasterized == prev_rasterized)
-                    && why != "glyph atlas"
-                    && why != "image"
-                    && let Some((sp, img_first_idx)) = continuity::try_postplan_scroll(
-                        preplanned_scroll.take(),
-                        &now,
-                        last,
-                        instances,
-                        dirty_images,
-                        size,
-                        skip_prefix,
-                        prev_delta,
-                        &mut image_damage_cache,
-                        &mut self.scratch.clip_stack,
-                        &mut self.scroll,
-                    )
-                {
-                    if img_first_idx.is_some() {
-                        first_dirty_image = img_first_idx;
-                    }
-                    seen = Some([
-                        sp.blit.dst_x,
-                        sp.blit.dst_y,
-                        sp.blit.dst_x + sp.blit.width,
-                        sp.blit.dst_y + sp.blit.height,
-                    ]);
-                    scroll_plan = Some(sp);
-                }
+                continuity::postplan_scroll_for_frame(
+                    self,
+                    preplan_state,
+                    &now,
+                    why,
+                    last,
+                    instances,
+                    dirty_images,
+                    surface_rects,
+                    size,
+                    atlas,
+                    prev_rasterized,
+                    skip_prefix,
+                    allow_scroll,
+                    &mut image_damage_cache,
+                    &mut first_dirty_image,
+                    &mut seen,
+                    &mut scroll_plan,
+                );
                 self.seen = seen;
                 (now, why)
             }

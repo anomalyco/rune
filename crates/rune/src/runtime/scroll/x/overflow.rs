@@ -18,6 +18,7 @@ impl requests::ScrollTables {
         track_hand: bool,
         allow_rubber: bool,
         instant: bool,
+        settled: bool,
         shared_t_stop: Option<f64>,
     ) -> (bool, bool) {
         let Some(st) = self.scrolls.get_mut(&id) else {
@@ -29,6 +30,7 @@ impl requests::ScrollTables {
         if !elastic {
             st.coast_elastic[0] = false;
             st.coast_decel[0] = 0.0;
+            st.coast_keep_reduced[0] = false;
         }
         let hand = track_hand
             && (was_wheel
@@ -46,12 +48,16 @@ impl requests::ScrollTables {
                 catch_up,
                 scale,
                 land_wheel,
+                settled,
             };
             st.x.motion.step(&mut st.x.offset, max, frame)
         };
         if elastic && !stepped.moving {
             st.coast_elastic[0] = false;
             st.coast_decel[0] = 0.0;
+            if !st.snap.was_coasting(true) {
+                st.coast_keep_reduced[0] = false;
+            }
         }
         if !matches!(st.x.motion, XMotion::Glide { snap: true, .. }) {
             st.fling_snap[0] = false;
@@ -80,11 +86,24 @@ impl requests::ScrollTables {
 }
 
 impl RuntimeCore {
+    /// End-edge padding + laid-out border inset of horizontal scroll viewport `i` (points),
+    /// clamped at 0 (physical right in LTR, physical left in RTL).
+    #[inline]
+    pub(in crate::runtime) fn scroll_end_inset_x(&self, i: usize) -> f32 {
+        let ins = self.tree.tables.node_inset(&self.tree.nodes[i]);
+        (match self.tree.nodes[i].flow() {
+            crate::el::Flow::Ltr => ins[2],
+            crate::el::Flow::Rtl => ins[0],
+        })
+        .max(0.0)
+    }
+
     /// How far horizontal viewport `i`'s content reaches past its end edge (its right, or its
     /// left right to left), negative while it fits.
     fn scroll_overflow_x(&self, i: usize) -> f64 {
         let view = self.tree.nodes[i].target;
         let flow = self.tree.nodes[i].flow();
+        let end_pad = f64::from(self.scroll_end_inset_x(i));
         let s = self.env.scale;
         let mut content_w = self
             .scroll_children(i)
@@ -98,13 +117,13 @@ impl RuntimeCore {
                     return f64::from(match flow {
                         crate::el::Flow::Ltr => frame.x + frame.w,
                         crate::el::Flow::Rtl => view[2] - view[0] - frame.x,
-                    });
+                    }) + end_pad;
                 }
                 let r = child.target;
                 f64::from(match flow {
                     crate::el::Flow::Ltr => r[2] - view[0],
                     crate::el::Flow::Rtl => view[2] - r[0],
-                })
+                }) + end_pad
             })
             .reduce(f64::max)
             .unwrap_or(0.0);
@@ -138,7 +157,7 @@ impl RuntimeCore {
                     crate::el::Flow::Ltr if full_w > inner_w + 0.5 => {
                         let right =
                             n.target[0] + ins[0] + full_w.ceil() + ins[2].max(caret_pad);
-                        content_w = content_w.max(f64::from(right - view[0]));
+                        content_w = content_w.max(f64::from(right - view[0]) + end_pad);
                     }
                     crate::el::Flow::Rtl => {
                         if let Some((lo, _)) = laid.view().extent() {
@@ -146,7 +165,7 @@ impl RuntimeCore {
                             if lo_pt < -0.5 {
                                 let left = n.target[0] + ins[0] + lo_pt.floor()
                                     - ins[0].max(caret_pad);
-                                content_w = content_w.max(f64::from(view[2] - left));
+                                content_w = content_w.max(f64::from(view[2] - left) + end_pad);
                             }
                         }
                     }
@@ -179,10 +198,15 @@ impl RuntimeCore {
         let land_wheel = !self.wheel_glides();
         let track_hand = self.tracks_hand_scroll_hover();
         let allow_rubber = self.allows_rubber_band(id, true);
-        let instant = self.reduced_motion || self.settled;
+        let keep_reduced = self
+            .scroll
+            .scrolls
+            .get(&id)
+            .is_some_and(|st| st.coast_keep_reduced[0]);
+        let instant = (self.reduced_motion && !keep_reduced) || self.settled;
         let (moving, hand_stepped) = self.scroll.step_x_state(
             id, overflow, dt, catch_up, scale, land_wheel, self.clock, track_hand, allow_rubber,
-            instant, shared_t_stop,
+            instant, self.settled, shared_t_stop,
         );
         if hand_stepped {
             self.note_hand_scroll_frame(id, self.clock);
@@ -234,7 +258,7 @@ impl RuntimeCore {
                     let v = *self.tree.node_index.get(&id)?;
                     estimated = true;
                     let left =
-                        f64::from(list.top) + f64::from(list.pad_left) + list.item_offset(index);
+                        list.top + f64::from(list.pad_left) + list.item_offset(index);
                     let width = f64::from(list.item_extent(index));
                     Some((v, left, width, f64::from(list.viewport)))
                 });

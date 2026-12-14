@@ -307,7 +307,7 @@ impl Shared {
             let (init_tx, init_rx) = mpsc::sync_channel::<WorkerInit>(1);
 
             spawn_worker_thread(move || {
-                #[cfg(target_os = "windows")]
+                #[cfg(all(target_os = "windows", feature = "windows-media"))]
                 let _com = match super::windows::ComGuard::init() {
                     Ok(guard) => guard,
                     Err(err) => {

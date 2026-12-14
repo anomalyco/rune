@@ -25,6 +25,14 @@ pub(in crate::window) fn defers_input_wake(event: &WindowEvent) -> bool {
     matches!(event, WindowEvent::CursorMoved { .. } | WindowEvent::Ime(_))
 }
 
+/// Returns `true` only when a cover update genuinely transitioned a window from covered to
+/// uncovered. A no-op `Occluded(false)` confirming visibility already drawn under `PresumeShown`
+/// returns `false` so Frame 1's `Damage` baseline is preserved.
+#[inline]
+pub(super) fn cover_transition_uncovered(was_covered: bool, now_covered: bool) -> bool {
+    was_covered && !now_covered
+}
+
 impl Host {
     pub(in crate::window) fn handle_window_event(
         &mut self,
@@ -225,18 +233,24 @@ impl Host {
             } else {
                 "window.uncovered"
             });
-            if !occluded && let Some(w) = self.win.as_mut() {
-                w.damage.reset();
-            }
             // Alpha-zero launcher panels remain renderable on explicit invalidation.
             // Their native occlusion transitions must not settle or redraw a reveal.
             if !(self.macos_window.launcher && cfg!(target_os = "macos")) {
+                let was_covered = self.life.covered();
                 let rest_before = self.rest;
                 self.set_cover(Cover::System, occluded);
+                if cover_transition_uncovered(was_covered, self.life.covered())
+                    && let Some(w) = self.win.as_mut()
+                {
+                    w.damage.reset();
+                }
                 if occluded && self.flush_rest_if_ran(event_loop, rest_before) {
                     return;
                 }
             } else {
+                if !occluded && let Some(w) = self.win.as_mut() {
+                    w.damage.reset();
+                }
                 #[cfg(target_os = "macos")]
                 if !occluded
                     && let Some(w) = self.win.as_mut()

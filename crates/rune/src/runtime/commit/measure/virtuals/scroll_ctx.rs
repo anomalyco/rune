@@ -89,7 +89,7 @@ impl RuntimeCore {
 /// viewport each windows against, as `window_tree` would find them. False when one can't be
 /// windowed without expanding: a list built from children, or a memo given extra children.
 #[derive(Clone, Copy)]
-pub(in crate::runtime::commit) struct ScrollCtx<'a> {
+pub(in crate::runtime) struct ScrollCtx<'a> {
     pub(in crate::runtime::commit::measure) path: &'a str,
     pub(in crate::runtime::commit::measure) sticky: bool,
     pub(super) axes: crate::el::ScrollAxes,
@@ -118,6 +118,7 @@ pub(super) struct AxisScrollCtx<'a> {
     pub(super) y: Option<ScrollCtx<'a>>,
     pub(super) x: Option<ScrollCtx<'a>>,
     pub(super) inherited_instant: bool,
+    pub(super) in_whole_rows: bool,
 }
 
 impl<'a> ScrollCtx<'a> {
@@ -147,6 +148,7 @@ impl<'a> AxisScrollCtx<'a> {
                 y: sc.axes.y().then_some(sc),
                 x: sc.axes.x().then_some(sc),
                 inherited_instant: false,
+                in_whole_rows: false,
             },
             None => Self::default(),
         }
@@ -213,6 +215,7 @@ impl<'a> AxisScrollCtx<'a> {
             y,
             x: self.x,
             inherited_instant: el_instant,
+            in_whole_rows: el.cold.above.is_none() && el.cold.scroll.is_none() && self.in_whole_rows,
         }
     }
 
@@ -298,6 +301,8 @@ impl<'a> AxisScrollCtx<'a> {
             pending_growth_stack: None,
             ..sc
         };
+        let next_whole_rows = (self.in_whole_rows && el.cold.above.is_none() && el.cold.scroll.is_none())
+            || el.style.whole_rows_column();
         let next = match el.cold.scroll {
             Some(s) => {
                 let fresh = ScrollCtx::from_el(path, s.stick_bottom, el, bound_w, bound, flow);
@@ -307,12 +312,14 @@ impl<'a> AxisScrollCtx<'a> {
                     y: if axes.y() { Some(fresh_y) } else { self.y.map(inherit_y) },
                     x: if axes.x() { Some(fresh) } else { self.x.map(inherit_x) },
                     inherited_instant: next_instant,
+                    in_whole_rows: next_whole_rows,
                 }
             }
             None => Self {
                 y: self.y.map(inherit_y),
                 x: self.x.map(inherit_x),
                 inherited_instant: next_instant,
+                in_whole_rows: next_whole_rows,
             },
         };
         (next, sole_idx)
@@ -324,6 +331,7 @@ impl<'a> AxisScrollCtx<'a> {
             y: self.y.map(|sc| ScrollCtx { sole_child: sc.sole_child && is_sole_in_flow, ..sc }),
             x: self.x.map(|sc| ScrollCtx { sole_child: sc.sole_child && is_sole_in_flow, ..sc }),
             inherited_instant: self.inherited_instant,
+            in_whole_rows: self.in_whole_rows,
         }
     }
 }
@@ -381,6 +389,7 @@ pub(super) struct OwnedAxisScrollCtx {
     y: Option<OwnedScrollCtx>,
     x: Option<OwnedScrollCtx>,
     inherited_instant: bool,
+    in_whole_rows: bool,
 }
 
 impl OwnedAxisScrollCtx {
@@ -389,6 +398,7 @@ impl OwnedAxisScrollCtx {
             y: c.y.map(OwnedScrollCtx::from_ctx),
             x: c.x.map(OwnedScrollCtx::from_ctx),
             inherited_instant: c.inherited_instant,
+            in_whole_rows: c.in_whole_rows,
         }
     }
     pub(super) fn as_ref(&self) -> AxisScrollCtx<'_> {
@@ -396,6 +406,7 @@ impl OwnedAxisScrollCtx {
             y: self.y.as_ref().map(OwnedScrollCtx::as_ref),
             x: self.x.as_ref().map(OwnedScrollCtx::as_ref),
             inherited_instant: self.inherited_instant,
+            in_whole_rows: self.in_whole_rows,
         }
     }
 }

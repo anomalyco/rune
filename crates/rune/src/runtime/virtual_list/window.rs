@@ -70,7 +70,7 @@ impl types::TreeState {
 }
 
 impl RuntimeCore {
-    pub(in crate::runtime) fn virtual_window_changed(&self) -> bool {
+    pub(in crate::runtime) fn virtual_window_changed_impl(&self) -> bool {
         self.commit.virtuals.iter().any(|(path, v)| self.wants_window(path, v))
             || self.virtual_items_changed()
     }
@@ -140,7 +140,7 @@ impl RuntimeCore {
                             enclosing_growth::TreeGrowthMode::Applied,
                         );
                         if proj.unsettled {
-                            let top = f64::from(v_ref.top);
+                            let top = v_ref.top;
                             let eff_top = (top + proj.dy).max(0.0);
                             (s.offset - (eff_top - top), false)
                         } else if s.pinned() {
@@ -217,7 +217,7 @@ impl RuntimeCore {
         (reports, uncovered_eager)
     }
 
-    pub(in crate::runtime) fn report_visible_rows(&mut self) -> bool {
+    pub(in crate::runtime) fn report_visible_rows_impl(&mut self) -> bool {
         let quiet = !self.layout_feedback_open() && !self.scrolling();
         let (reports, uncovered_eager) = self.take_visible_row_reports(quiet);
         let queued = !reports.is_empty();
@@ -228,7 +228,7 @@ impl RuntimeCore {
     }
 
     /// Queues scroll reveals for virtual lists whose `reveal_selected` row changed on a commit.
-    pub(in crate::runtime) fn queue_reveal_selected(&mut self, tx: &mut Tx, pointer_hover: bool) {
+    pub(in crate::runtime) fn queue_reveal_selected_impl(&mut self, tx: &mut Tx, pointer_hover: bool) {
         let mut took_reveal = false;
         for (path, v) in &mut self.commit.virtuals {
             if let Some(key) = v.reveal_selected.take() {
@@ -249,7 +249,7 @@ impl RuntimeCore {
 
     /// Delivers changed `on_visible_rows` ranges in the same frame after commits and scroll
     /// requests settle, bounded to at most `layout_read::PASSES` follow-up commits.
-    pub(in crate::runtime) fn deliver_visible_rows(
+    pub(in crate::runtime) fn deliver_visible_rows_impl(
         &mut self,
         app: &mut dyn AppDriver,
         tx: &Tx,
@@ -341,7 +341,7 @@ impl RuntimeCore {
     /// should draw another. Each such frame commits more rows; a few frames fill it. A list
     /// whose heights keep changing past those frames waits a few frames out and resumes, until
     /// the unfilled range stops shrinking.
-    pub(in crate::runtime) fn virtual_filling(&mut self) -> bool {
+    pub(in crate::runtime) fn virtual_filling_impl(&mut self) -> bool {
         let now = self.clock;
         let rows_draw = {
             let (wanted, moved) = self.virtual_demand();

@@ -12,7 +12,7 @@ pub mod remote;
 pub mod thumbnail;
 pub mod video;
 pub mod voice;
-#[cfg(all(test, not(target_os = "windows")))]
+#[cfg(all(test, not(all(target_os = "windows", feature = "windows-media"))))]
 #[path = "video/windows/state.rs"]
 #[allow(dead_code)]
 mod windows_state;

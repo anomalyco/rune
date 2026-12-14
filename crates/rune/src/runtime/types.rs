@@ -8,13 +8,13 @@ mod node_pack;
 mod tables;
 mod tree_state;
 
-pub(crate) use flags::NodeFlags;
+pub(crate) use flags::{NodeFlags, NodeLayoutFlags};
 pub(crate) use node_cold::{NodeCold, NodeRare};
-pub(crate) use node_pack::{NodeColdSlot, NodePath, NodeText, ParentIdx};
+pub(crate) use node_pack::{NodeColdSlot, NodeKey, NodePath, NodeText, ParentIdx};
 pub(crate) use rune_present::timing::fast_paths::CrossBoundaryCounts;
 pub(crate) use tables::NodeTables;
 pub(crate) use tree_state::TreeState;
-pub(in crate::runtime) use tree_state::{HitGeomMeta, InputIndices, sync_tracked_slab_gauge};
+pub(in crate::runtime) use tree_state::{HitGeomMeta, InputIndices, reserve_quarter_octave, sync_tracked_slab_gauge};
 
 /// A node's place under a growth stack's row. The row's height carries vertical motion there.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -49,7 +49,7 @@ pub(in crate::runtime) struct LivePlaceholder {
 pub(crate) struct Node {
     pub id: NodeId,
     pub path: NodePath,
-    pub key: Option<Rc<str>>,
+    pub key: NodeKey,
     pub(crate) handlers: crate::cold::Cold<crate::el::Handlers>,
     /// Combined text + cold metadata slot (`8 B` inline on 64-bit).
     pub(super) cold: NodeColdSlot,
@@ -78,13 +78,15 @@ pub(crate) struct Node {
     /// Per-tree table index for padding + border inset (`0` = `[0.0; 4]`, `255` =
     /// `NodeRare::inset_overflow`).
     pub(super) inset_idx: u8,
+    /// Bit-packed layout-axis metadata captured from Taffy's `CompactStyle` (`NodeLayoutFlags`).
+    pub(super) layout_flags: NodeLayoutFlags,
 }
 
-// Keep `Node` packed at 144 bytes on 64-bit (down from 160 B, saving 16 B per node across
-// both ping-pong `Vec<Node>` buffers `nodes` and `spare_nodes`, with zero extra heap boxes
-// on keyed container nodes; text nodes and cold/memo roots share one 40 B `NodeExtra` box).
+// Keep `Node` packed at 136 bytes on 64-bit (down from 144 B via thin 8 B `NodePath`, saving
+// 8 B per node across both ping-pong `Vec<Node>` buffers `nodes` and `spare_nodes`, with zero
+// extra heap boxes on keyed container nodes; text nodes and cold/memo roots share one `NodeExtra` box).
 #[cfg(target_pointer_width = "64")]
-const _: () = assert!(std::mem::size_of::<Node>() == 144);
+const _: () = assert!(std::mem::size_of::<Node>() == 136);
 
 impl std::ops::Deref for Node {
     type Target = NodeCold;
@@ -235,9 +237,32 @@ pub(crate) struct ScrollState {
     /// (`0.0` = touch-parity exponential `SCROLL_DECAY`, `> 0.0` = constant linear deceleration
     /// until exact rest `v == 0.0`).
     pub(super) coast_decel: [f32; 2],
+    /// Whether an in-flight `Tx::fling_with` coast (or its pending same-frame post-coast snap
+    /// settle) on `[x, y]` keeps gliding under reduced motion.
+    pub(super) coast_keep_reduced: [bool; 2],
     /// Whether an in-flight CSS Scroll Snap glide on `[x, y]` was launched by `Tx::fling` so a
     /// new mouse press (`interrupt_scroll_coast(None)`) halts it cleanly.
     pub(super) fling_snap: [bool; 2],
+    /// Last committed layout overflow (points, negative while content fits), updated at the end of
+    /// commit layout/scroll sync so `apply_growth_stack` knows pre-commit spare/available room.
+    pub(super) prev_layout_overflow: Option<f64>,
+    /// Drawn vertical scroll offset (points) painted for this viewport on the current frame.
+    pub(super) paint_drawn_y: f64,
+    /// Exact unquantized vertical scroll offset (points) painted for this viewport on this frame.
+    pub(super) paint_exact_y: f64,
+    /// Tree node index of this viewport during the current paint walk (`None` when concealed/unpainted).
+    pub(super) paint_scroll_idx: Option<usize>,
+}
+
+impl ScrollState {
+    /// Clears all per-axis `Tx::fling` / `Tx::fling_with` runtime flags on `axis` (`0 = x`, `1 = y`).
+    #[inline]
+    pub(in crate::runtime) fn clear_fling_axis(&mut self, axis: usize) {
+        self.coast_elastic[axis] = false;
+        self.coast_decel[axis] = 0.0;
+        self.coast_keep_reduced[axis] = false;
+        self.fling_snap[axis] = false;
+    }
 }
 
 /// What moves a viewport's horizontal offset, one motion at a time.
@@ -397,6 +422,9 @@ pub(super) struct Stack {
     pub(super) tops: HashMap<NodeId, f32>,
     /// Per-row vertical margins; empty (zero allocation) for stacks whose rows have zero margin.
     pub(super) margins: HashMap<NodeId, RowMargin>,
+    /// Per-row signed height deficit (`layout_h - presented_h`, points) delegated to descendant
+    /// growth stacks; empty (zero allocation) for flat stacks.
+    pub(super) nested_deficits: HashMap<NodeId, f64>,
     pub(super) pad_top: f32,
     pub(super) pad_bottom: f32,
     pub(super) gap: f32,
@@ -420,9 +448,52 @@ pub(super) struct Stack {
     pub(super) slides: content_slide::ContentSlides,
     /// Fold rows opening or shutting together as one block.
     pub(super) runs: Vec<growth_runs::GrowthRun>,
+    /// Last committed Taffy vertical slot extent per live row (`layout_h + mt + mb`), for causal
+    /// pinned-growth delta accounting across commits.
+    pub(super) layout_slots: HashMap<NodeId, f64>,
+    /// Stack row gap at the previous commit, for gap delta accounting when rows enter `closing`.
+    pub(super) prev_gap: f32,
+    /// Causal pinned-growth phase (points) folded from rows that retired ahead of `order[0]`.
+    pub(super) pinned_lead: f64,
+    /// Causal pinned-growth scroll-absorbed phase (points) accumulated strictly after each row.
+    pub(super) pinned_after: HashMap<NodeId, f64>,
+    /// Effective display scale `pinned_lead` / `pinned_after` were accumulated at; scale change resets them.
+    pub(super) pinned_scale: f32,
+    /// Exiting rows whose growth height collapsed to zero while their presence fade still runs.
+    pub(super) shut_exits: Vec<NodeId>,
 }
 
 impl Stack {
+    /// Folds a retiring row's `pinned_after` shift into its immediate surviving predecessor in
+    /// `order`, or into `pinned_lead` if none precedes it.
+    #[inline]
+    pub(in crate::runtime) fn fold_retired_pinned_after(
+        pinned_after: &mut HashMap<NodeId, f64>,
+        pinned_lead: &mut f64,
+        old: NodeId,
+        prev_surviving: Option<NodeId>,
+    ) {
+        if let Some(v) = pinned_after.remove(&old)
+            && v != 0.0
+        {
+            match prev_surviving {
+                Some(prev) => {
+                    let entry = pinned_after.entry(prev).or_insert(0.0);
+                    *entry += v;
+                    if entry.abs() < 1e-9 {
+                        pinned_after.remove(&prev);
+                    }
+                }
+                None => {
+                    *pinned_lead += v;
+                    if pinned_lead.abs() < 1e-9 {
+                        *pinned_lead = 0.0;
+                    }
+                }
+            }
+        }
+    }
+
     /// Whether row `id` currently has an active or deferred target taller than its height.
     #[inline]
     pub(in crate::runtime) fn row_growing(&self, id: &NodeId, g: &GrowTrack) -> bool {
@@ -498,7 +569,12 @@ impl Stack {
             if *id == target_id {
                 return Some(y);
             }
-            y += f64::from(g.h) + f64::from(mb);
+            let nested = if self.nested_deficits.is_empty() {
+                0.0
+            } else {
+                self.nested_deficits.get(id).copied().unwrap_or(0.0)
+            };
+            y += (f64::from(g.h) - nested).max(0.0) + f64::from(mb);
         }
         None
     }

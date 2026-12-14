@@ -356,6 +356,60 @@ impl CaretBlink {
         }
     }
 
+    /// Active hard-blink parameters `(target, started)` when currently `Visible` or `Hidden`.
+    #[inline]
+    pub(in crate::runtime) fn hard_state(&self) -> Option<(CaretFingerprint, f64)> {
+        match self.state {
+            BlinkState::Visible { target, started, .. }
+            | BlinkState::Hidden { target, started, .. } => Some((target, started)),
+            _ => None,
+        }
+    }
+
+    /// Purely computes the next hard-blink opacity (`1.0` or `0.0`) and optional next wake
+    /// deadline at `now` for `(target, expected_started, timing)`. Returns `Some((1.0, None))`
+    /// when transitioning to or resting at `Resting` after `IDLE_TIMEOUT_SECS`, and `None` when
+    /// an ordinary frame is needed (state mismatch, activity reset, or backwards clock).
+    #[inline]
+    pub(in crate::runtime) fn peek_hard_step(
+        &self,
+        target: CaretFingerprint,
+        expected_started: f64,
+        timing: CaretBlinkTiming,
+        now: f64,
+    ) -> Option<(f32, Option<f64>)> {
+        if !now.is_finite()
+            || !timing.on.is_finite()
+            || !timing.off.is_finite()
+            || timing.on <= 0.0
+            || timing.off <= 0.0
+        {
+            return None;
+        }
+        match self.state {
+            BlinkState::Visible { target: prev, started, .. }
+            | BlinkState::Hidden { target: prev, started, .. }
+                if prev == target
+                    && (started - expected_started).abs() <= EPS
+                    && now + EPS >= started =>
+            {
+                match sample_phase(started, now, timing) {
+                    Phase::Visible { due } => Some((1.0, Some(due))),
+                    Phase::Hidden { due } => Some((0.0, Some(due))),
+                    Phase::Resting => Some((1.0, None)),
+                }
+            }
+            BlinkState::Resting { target: prev }
+                if prev == target
+                    && now + EPS >= expected_started
+                    && (now - expected_started).max(0.0) + EPS >= IDLE_TIMEOUT_SECS =>
+            {
+                Some((1.0, None))
+            }
+            _ => None,
+        }
+    }
+
     /// Purely computes the next smooth pulse opacity at `now` for `(target, period)` if the
     /// machine is still in `Pulsing` and has not reached `IDLE_TIMEOUT_SECS`; returns `None` when
     /// an ordinary frame is needed (state mismatch, backwards clock, or idle-timeout transition to

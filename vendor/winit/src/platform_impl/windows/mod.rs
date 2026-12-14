@@ -1,6 +1,8 @@
+use std::ptr;
+
 use smol_str::SmolStr;
 use windows_sys::Win32::Foundation::{HANDLE, HWND};
-use windows_sys::Win32::UI::WindowsAndMessaging::{HMENU, WINDOW_LONG_PTR_INDEX};
+use windows_sys::Win32::UI::WindowsAndMessaging::WINDOW_LONG_PTR_INDEX;
 
 pub(crate) use self::event_loop::{
     ActiveEventLoop, EventLoop, EventLoopProxy, OwnedDisplayHandle,
@@ -24,8 +26,8 @@ use crate::platform::windows::{BackdropType, Color, CornerPreference};
 
 #[derive(Clone, Debug)]
 pub struct PlatformSpecificWindowAttributes {
-    pub owner: Option<HWND>,
-    pub menu: Option<HMENU>,
+    pub owner: Option<crate::platform::windows::HWND>,
+    pub menu: Option<crate::platform::windows::HMENU>,
     pub taskbar_icon: Option<Icon>,
     pub no_redirection_bitmap: bool,
     pub drag_and_drop: bool,
@@ -76,7 +78,7 @@ impl DeviceId {
 impl DeviceId {
     pub fn persistent_identifier(&self) -> Option<String> {
         if self.0 != 0 {
-            raw_input::get_raw_input_device_name(self.0 as HANDLE)
+            raw_input::get_raw_input_device_name(self.0 as usize as HANDLE)
         } else {
             None
         }
@@ -105,13 +107,13 @@ unsafe impl Sync for WindowId {}
 
 impl WindowId {
     pub const fn dummy() -> Self {
-        WindowId(0)
+        WindowId(ptr::null_mut())
     }
 }
 
 impl From<WindowId> for u64 {
     fn from(window_id: WindowId) -> Self {
-        window_id.0 as u64
+        window_id.0 as usize as u64
     }
 }
 
@@ -123,7 +125,7 @@ impl From<WindowId> for HWND {
 
 impl From<u64> for WindowId {
     fn from(raw_id: u64) -> Self {
-        Self(raw_id as HWND)
+        Self(raw_id as usize as HWND)
     }
 }
 

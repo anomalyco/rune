@@ -3,10 +3,10 @@
 
 #![allow(unsafe_code)]
 
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
 
 use objc2::rc::Retained;
-use parking_lot::Mutex;
+use rune_core::sync::Mutex;
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::{NSArray, NSError};
 #[cfg(debug_assertions)]
@@ -18,14 +18,14 @@ use objc2_metal::{
     MTLVertexStepFunction, MTLWinding,
 };
 use wgpu::custom::*;
-use wgpu::naga;
 
-use super::cache::PipelineCache;
+
+use super::cache::{ArchiveInner, PipelineCache};
 use super::derive::{self, Use};
 use super::format::{compact_pixel_format, try_pixel_format, try_vertex_format};
 use super::layout::{LayoutRaw, PipelineLayout};
 use super::resource::{Live, compare};
-use super::shader::{CompileError, CompileErrorKind, Stage, compile};
+use super::shader::{CompileError, CompileErrorKind, Point, ResourceBinding, ShaderModule, ShaderStage, Stage, compile};
 use super::{Obj, Shared, send_sync};
 
 /// Metal's buffer slots per stage; vertex buffers count down from the last.
@@ -60,25 +60,69 @@ impl std::ops::Deref for PipelineStateRef<'_> {
     }
 }
 
+/// How `XrSpecializer` obtains vertex/fragment `MTLFunction`s without pinning `builtin_native.metallib`.
+#[derive(Debug)]
+enum XrFunctions {
+    /// Both stages came from `builtin_native.metallib`: functions are detached from `descriptor`
+    /// between compiles so `drop_builtin_shader_library()` releases the `MTLLibrary` cleanly.
+    Builtin { vs: Box<str>, fs: Option<Box<str>> },
+    /// Non-builtin stages (e.g. passthrough `uber_native.metallib` or custom WGSL) stay attached.
+    Retained,
+}
+
+/// Outcome of compiling a lazy `BGR10_XR` / `BGR10_XR_sRGB` specialization.
+enum XrCompileResult {
+    Ready(Obj<dyn MTLRenderPipelineState>),
+    /// Transient built-in library reload raced `drop_builtin_shader_library()`; leave slot empty to retry.
+    RetryBuiltin,
+    /// Permanent compile failure (e.g. Metal rejected the descriptor or builtins were disabled).
+    Failed,
+}
+
+/// Resolves a precompiled built-in function, retrying once immediately if a concurrent
+/// `drop_builtin_shader_library()` invalidated an in-flight load generation (`builtin_lib.rs`).
+fn resolve_builtin_fn(shared: &Shared, key: &str) -> Result<Obj<dyn objc2_metal::MTLFunction>, bool> {
+    for _ in 0..2 {
+        if let Some(found) = super::builtin::find(shared, key) {
+            return Ok(found.function);
+        }
+        if !shared.builtin_usable() {
+            return Err(false);
+        }
+    }
+    Err(shared.builtin_usable())
+}
+
 /// Lazily compiles and caches per-slot 4-byte `BGR10_XR` / `BGR10_XR_sRGB` Metal pipeline states
-/// for pipelines that target `wgpu::TextureFormat::Rgba16Float` on `Apple3+` devices.
+/// for single-sample pipelines targeting `wgpu::TextureFormat::Rgba16Float` on `Apple3+` devices.
 #[derive(Debug)]
 struct XrSpecializer {
     descriptor: Mutex<Retained<MTLRenderPipelineDescriptor>>,
+    functions: XrFunctions,
+    /// Weak handle to the `MTLBinaryArchive` cache passed at creation so XR specializations hit
+    /// and populate the archive without pinning it past idle `give_back()`.
+    cache: Option<Weak<ArchiveInner>>,
     /// Bit `i` is set when color attachment `i` targeted `wgpu::TextureFormat::Rgba16Float`.
     rgba16f_mask: u8,
-    /// Fast lock-free cache for `[Some(Bgr10Xr), None, ...]` (only slot 0 is XR).
-    slot0_bgr10_xr: OnceLock<Option<Obj<dyn MTLRenderPipelineState>>>,
-    /// Fast lock-free cache for `[Some(Bgr10XrSrgb), None, ...]` (only slot 0 is XR).
-    slot0_bgr10_xr_srgb: OnceLock<Option<Obj<dyn MTLRenderPipelineState>>>,
+    /// Fast lock-free cache for `[Some(Bgr10Xr), None, ...]` (populated only on `Ready`).
+    slot0_bgr10_xr: OnceLock<Obj<dyn MTLRenderPipelineState>>,
+    /// Fast lock-free cache for `[Some(Bgr10XrSrgb), None, ...]` (populated only on `Ready`).
+    slot0_bgr10_xr_srgb: OnceLock<Obj<dyn MTLRenderPipelineState>>,
     /// Cache for arbitrary per-slot MRT combinations (e.g. slot 1 XR or multiple XR slots).
     other: Mutex<Vec<(CompactColorTargets, Option<Obj<dyn MTLRenderPipelineState>>)>>,
 }
 
 impl XrSpecializer {
-    fn new(descriptor: Retained<MTLRenderPipelineDescriptor>, rgba16f_mask: u8) -> Self {
+    fn new(
+        descriptor: Retained<MTLRenderPipelineDescriptor>,
+        functions: XrFunctions,
+        cache: Option<Weak<ArchiveInner>>,
+        rgba16f_mask: u8,
+    ) -> Self {
         Self {
             descriptor: Mutex::new(descriptor),
+            functions,
+            cache,
             rgba16f_mask,
             slot0_bgr10_xr: OnceLock::new(),
             slot0_bgr10_xr_srgb: OnceLock::new(),
@@ -86,8 +130,23 @@ impl XrSpecializer {
         }
     }
 
-    fn compile(&self, shared: &Shared, key: CompactColorTargets) -> Option<Obj<dyn MTLRenderPipelineState>> {
+    fn compile(&self, shared: &Shared, key: CompactColorTargets) -> XrCompileResult {
         let desc = self.descriptor.lock();
+        if let XrFunctions::Builtin { vs, fs } = &self.functions {
+            let vs_fn = match resolve_builtin_fn(shared, vs) {
+                Ok(f) => f,
+                Err(retry) => return if retry { XrCompileResult::RetryBuiltin } else { XrCompileResult::Failed },
+            };
+            let fs_fn = match fs.as_deref() {
+                Some(k) => match resolve_builtin_fn(shared, k) {
+                    Ok(f) => Some(f),
+                    Err(retry) => return if retry { XrCompileResult::RetryBuiltin } else { XrCompileResult::Failed },
+                },
+                None => None,
+            };
+            desc.setVertexFunction(Some(&vs_fn));
+            desc.setFragmentFunction(fs_fn.as_deref());
+        }
         for (i, slot_xr) in key.iter().enumerate() {
             if (self.rgba16f_mask & (1u8 << i)) != 0 {
                 // SAFETY: `i` was validated `< fragment.targets.len() <= max_targets <= 8` at creation.
@@ -99,15 +158,54 @@ impl XrSpecializer {
                 attachment.setPixelFormat(mtl_fmt);
             }
         }
-        shared
-            .device
-            .newRenderPipelineStateWithDescriptor_options_reflection_error(
-                &desc,
-                MTLPipelineOption::empty(),
-                None,
-            )
-            .ok()
+        let make = |options| {
+            shared
+                .device
+                .newRenderPipelineStateWithDescriptor_options_reflection_error(&desc, options, None)
+        };
+        let compiled = match self.cache.as_ref().and_then(Weak::upgrade) {
+            Some(archive) => archive
+                .make(
+                    |archives| desc.setBinaryArchives(Some(archives)),
+                    |a| a.addRenderPipelineFunctionsWithDescriptor_error(&desc).is_ok(),
+                    make,
+                )
+                .ok()
+                .map(|(state, _)| state),
+            None => make(MTLPipelineOption::empty()).ok(),
+        };
+        if objc2::available!(macos = 11.0, ios = 14.0, tvos = 14.0, visionos = 1.0) {
+            desc.setBinaryArchives(None);
+        }
+        if matches!(self.functions, XrFunctions::Builtin { .. }) {
+            desc.setVertexFunction(None);
+            desc.setFragmentFunction(None);
+        }
+        match compiled {
+            Some(state) => XrCompileResult::Ready(state),
+            None => XrCompileResult::Failed,
+        }
     }
+}
+
+fn stage_builtin_key(
+    stage: &Stage<'_>,
+    layout: &LayoutRaw,
+    stage_index: usize,
+    points: bool,
+) -> Option<Box<str>> {
+    if layout.has_binding_arrays() {
+        return None;
+    }
+    let ShaderModule::Naga(ir) = stage.module.as_custom::<ShaderModule>()? else {
+        return None;
+    };
+    let point = Point {
+        kind: stage.kind,
+        entry: stage.entry,
+        constants: stage.constants,
+    };
+    Some(super::builtin::key(ir, &point, &layout.stages[stage_index], points).into_boxed_str())
 }
 
 #[derive(Debug)]
@@ -128,7 +226,7 @@ pub(crate) struct PipelineRaw {
     pub(super) writes_depth: bool,
     pub(super) writes_stencil: bool,
     /// Per stage, the `(binding, array_index)` entries whose lengths its sizes buffer holds.
-    pub(super) sized: [Vec<(naga::ResourceBinding, u32)>; 2],
+    pub(super) sized: [Vec<(ResourceBinding, u32)>; 2],
     _live: Option<Live>,
 }
 send_sync!(PipelineRaw);
@@ -168,13 +266,16 @@ impl PipelineRaw {
                 crate::CompactWideColorFormat::Bgr10XrSrgb => &xr.slot0_bgr10_xr_srgb,
             };
             if let Some(cached) = slot.get() {
-                return cached.as_deref().map(PipelineStateRef::Borrowed);
+                return Some(PipelineStateRef::Borrowed(cached));
             }
             let shared = shared();
-            return slot
-                .get_or_init(|| xr.compile(&shared, key))
-                .as_deref()
-                .map(PipelineStateRef::Borrowed);
+            return match xr.compile(&shared, key) {
+                XrCompileResult::Ready(state) => {
+                    slot.set(state).ok();
+                    slot.get().map(|s| PipelineStateRef::Borrowed(s))
+                }
+                XrCompileResult::RetryBuiltin | XrCompileResult::Failed => None,
+            };
         }
         if let Some((_, cached)) = xr.other.lock().iter().find(|(k, _)| *k == key) {
             return cached.clone().map(PipelineStateRef::Owned);
@@ -185,8 +286,17 @@ impl PipelineRaw {
         if let Some((_, cached)) = other.iter().find(|(k, _)| *k == key) {
             return cached.clone().map(PipelineStateRef::Owned);
         }
-        other.push((key, compiled.clone()));
-        compiled.map(PipelineStateRef::Owned)
+        match compiled {
+            XrCompileResult::Ready(state) => {
+                other.push((key, Some(state.clone())));
+                Some(PipelineStateRef::Owned(state))
+            }
+            XrCompileResult::RetryBuiltin => None,
+            XrCompileResult::Failed => {
+                other.push((key, None));
+                None
+            }
+        }
     }
 }
 
@@ -397,10 +507,10 @@ pub(super) fn create(shared: &Arc<Shared>, desc: &wgpu::RenderPipelineDescriptor
     let label = desc.label.unwrap_or("pipeline");
     let (class, primitive) = topology(desc.primitive.topology);
     let points = class == MTLPrimitiveTopologyClass::Point;
-    let vertex_use = Use { module: desc.vertex.module, entry: desc.vertex.entry_point, kind: naga::ShaderStage::Vertex };
-    let fragment_use = desc.fragment.as_ref().map(|f| Use { module: f.module, entry: f.entry_point, kind: naga::ShaderStage::Fragment });
+    let vertex_use = Use { module: desc.vertex.module, entry: desc.vertex.entry_point, kind: ShaderStage::Vertex };
+    let fragment_use = desc.fragment.as_ref().map(|f| Use { module: f.module, entry: f.entry_point, kind: ShaderStage::Fragment });
     let max_targets = shared.max_color_attachments;
-    type Built = (Obj<dyn MTLRenderPipelineState>, Option<Box<XrSpecializer>>, Option<(Obj<dyn MTLDepthStencilState>, wgpu::DepthBiasState)>, [Vec<(naga::ResourceBinding, u32)>; 2]);
+    type Built = (Obj<dyn MTLRenderPipelineState>, Option<Box<XrSpecializer>>, Option<(Obj<dyn MTLDepthStencilState>, wgpu::DepthBiasState)>, [Vec<(ResourceBinding, u32)>; 2]);
     // A layout derived from the shaders can fail like the pipeline: both go to the error scope.
     let built = resolve_or_derive_layout(shared, desc.layout, [Some(vertex_use), fragment_use].into_iter().flatten()).and_then(|layout| {
         let Some(layout) = layout else { return Ok(None) };
@@ -408,25 +518,27 @@ pub(super) fn create(shared: &Arc<Shared>, desc: &wgpu::RenderPipelineDescriptor
         #[cfg(debug_assertions)]
         if let Some(label) = desc.label { d.setLabel(Some(&NSString::from_str(label))); }
         (|| -> Result<Built, CompileError> {
-            let vertex = Stage { module: desc.vertex.module, entry: desc.vertex.entry_point, constants: desc.vertex.compilation_options.constants, kind: naga::ShaderStage::Vertex };
+            let vertex = Stage { module: desc.vertex.module, entry: desc.vertex.entry_point, constants: desc.vertex.compilation_options.constants, kind: ShaderStage::Vertex };
             let fragment_stage = desc.fragment.as_ref().map(|f| Stage {
-                module: f.module, entry: f.entry_point, constants: f.compilation_options.constants, kind: naga::ShaderStage::Fragment,
+                module: f.module, entry: f.entry_point, constants: f.compilation_options.constants, kind: ShaderStage::Fragment,
             });
-            let compile_stages = |sized: &mut [Vec<(naga::ResourceBinding, u32)>; 2]| -> Result<bool, CompileError> {
+            let compile_stages = |sized: &mut [Vec<(ResourceBinding, u32)>; 2]| -> Result<(bool, bool), CompileError> {
                 let vs = compile(shared, &vertex, &layout, 0, points)?;
-                let mut used_builtin = vs.from_builtin;
+                let vs_builtin = vs.from_builtin;
                 d.setVertexFunction(Some(&vs.function));
                 sized[0] = vs.sized;
-                if let Some(stage) = &fragment_stage {
+                let fs_builtin = if let Some(stage) = &fragment_stage {
                     let fs = compile(shared, stage, &layout, 1, points)?;
-                    used_builtin |= fs.from_builtin;
                     d.setFragmentFunction(Some(&fs.function));
                     sized[1] = fs.sized;
-                }
-                Ok(used_builtin)
+                    fs.from_builtin
+                } else {
+                    true
+                };
+                Ok((vs_builtin || (fragment_stage.is_some() && fs_builtin), vs_builtin && fs_builtin))
             };
             let mut sized = [Vec::new(), Vec::new()];
-            let used_builtin = compile_stages(&mut sized)?;
+            let (used_builtin, mut all_builtin) = compile_stages(&mut sized)?;
             let mut rgba16f_mask = 0u8;
             if let Some(fragment) = &desc.fragment {
                 if fragment.targets.len() > max_targets {
@@ -478,15 +590,33 @@ pub(super) fn create(shared: &Arc<Shared>, desc: &wgpu::RenderPipelineDescriptor
                 |archives| d.setBinaryArchives(Some(archives)),
                 |archive| archive.addRenderPipelineFunctionsWithDescriptor_error(&d).is_ok(),
                 |options| shared.device.newRenderPipelineStateWithDescriptor_options_reflection_error(&d, options, None),
-                || compile_stages(&mut sized).map(|_| ()),
+                || {
+                    let (_, rebuilt_all_builtin) = compile_stages(&mut sized)?;
+                    all_builtin = rebuilt_all_builtin;
+                    Ok(())
+                },
             )?;
-            let xr = if shared.supports_bgr10_xr && rgba16f_mask != 0 {
+            let xr = if shared.supports_bgr10_xr && rgba16f_mask != 0 && desc.multisample.count.max(1) == 1 {
                 if desc.cache.is_some()
                     && objc2::available!(macos = 11.0, ios = 14.0, tvos = 14.0, visionos = 1.0)
                 {
                     d.setBinaryArchives(None);
                 }
-                Some(Box::new(XrSpecializer::new(d, rgba16f_mask)))
+                let functions = if all_builtin
+                    && let Some(vs_key) = stage_builtin_key(&vertex, &layout, 0, points)
+                    && let Some(fs_key) = match &fragment_stage {
+                        Some(stage) => stage_builtin_key(stage, &layout, 1, points).map(Some),
+                        None => Some(None),
+                    }
+                {
+                    d.setVertexFunction(None);
+                    d.setFragmentFunction(None);
+                    XrFunctions::Builtin { vs: vs_key, fs: fs_key }
+                } else {
+                    XrFunctions::Retained
+                };
+                let cache_weak = PipelineCache::of(desc.cache).and_then(PipelineCache::archive_weak);
+                Some(Box::new(XrSpecializer::new(d, functions, cache_weak, rgba16f_mask)))
             } else {
                 None
             };

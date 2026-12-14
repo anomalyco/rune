@@ -88,20 +88,22 @@ impl Host {
             }
             self.shell(event_loop);
         }
-        // The launch's menu bar, which waited for that frame: winit's default menu, the
-        // standard items, then this window's own.
+        // Keep lightweight drag-and-drop registration (< 0.1 ms, pure in-process NSView subclass
+        // and type list) synchronous right after Frame 0 flushes so early drags are never missed.
+        // Defer heavier post-flush Turn-0 chores (Window-menu listing, `menus.drain()`,
+        // `DisplayLink::new`, and deferred accessibility adapter creation) to the very first
+        // `Host::about_to_wait_in_turn`. (`Windows::resume_hosts` still calls `bar_ready()` at
+        // the end of `Resumed` after Frame 0 flushes so windowless launches also build their menu
+        // bar.)
         #[cfg(target_os = "macos")]
         {
-            if crate::native_menu::bar_ready() && visible && let Some(w) = &self.win { crate::native_menu::list_window(&w.window); }
-            self.menus.drain();
-            // The display link that waited for the first frame, or for a window not drawn here.
-            if let Some(w) = self.win.as_mut() && w.native.pacing.is_none() && !w.native.mode.cpu_draws() {
-                w.native.pacing = crate::platform::display_link::DisplayLink::new(&w.window, self.frame_wake.clone())
-                    .map(|p| self.pacing_config.apply(p));
+            if let Some(w) = self.win.as_mut()
+                && w.native._drop.is_none()
+            {
+                w.native._drop = crate::platform::macos::drop::install(&w.window);
             }
-            // Install deferred macOS accessibility adapter (when no screen reader was active at
-            // creation) and drag-and-drop registration after Frame 1 has flushed to WindowServer.
-            self.finish_macos_post_frame_setup();
+            let fx = step_mac_post_frame_chores(&mut self.mac_chores, MacPostFrameEvent::Schedule);
+            debug_assert!(fx.is_empty());
         }
         // Direct-GPU windows on Windows and Linux X11 already have a live, configured swapchain
         // right after `create()`: draw Frame 1 immediately instead of waiting an extra
@@ -153,6 +155,44 @@ impl Host {
         }
         if !drew && (visible || launcher) && let Some(w) = &self.win {
             w.request_redraw();
+        }
+    }
+
+    /// Steps [`MacPostFrameChores`] on the very first `Host::about_to_wait_in_turn`, reconciling
+    /// live window visibility (`self.life.shown()`) and running the deferred Window-menu sync,
+    /// `menus.drain()`, `DisplayLink` creation, and accessibility adapter installation once per
+    /// window creation.
+    #[cfg(target_os = "macos")]
+    pub(in crate::window) fn run_macos_post_frame_chores(&mut self) {
+        if self.life.finished() || self.win.is_none() {
+            let fx = step_mac_post_frame_chores(&mut self.mac_chores, MacPostFrameEvent::Cancel);
+            debug_assert!(fx.is_empty());
+            return;
+        }
+        let effects = step_mac_post_frame_chores(&mut self.mac_chores, MacPostFrameEvent::AboutToWait);
+        for effect in effects {
+            let MacPostFrameEffect::RunChores = effect;
+            crate::native_menu::bar_ready();
+            if self.life.shown()
+                && let Some(w) = &self.win
+            {
+                crate::native_menu::list_window(&w.window);
+            }
+            self.menus.drain();
+            // The display link that waited for the first frame, or for a window not drawn here.
+            if let Some(w) = self.win.as_mut()
+                && w.native.pacing.is_none()
+                && !w.native.mode.cpu_draws()
+            {
+                w.native.pacing = crate::platform::display_link::DisplayLink::new(
+                    &w.window,
+                    self.frame_wake.clone(),
+                )
+                .map(|p| self.pacing_config.apply(p));
+            }
+            // Install deferred macOS accessibility adapter (when no screen reader was active at
+            // creation); drag-and-drop is already installed synchronously right after Frame 0.
+            self.finish_macos_post_frame_setup();
         }
     }
 

@@ -36,29 +36,36 @@ pub(in crate::a11y) fn update_with_revision(
     }
     let stamp = stamp::compute(host);
     let mut animating_only_unchanged = false;
+    let mut live_clean_drawn_gen = None;
     let (scrolled_only, focus_only) = {
         let view = host.view();
         let tree = view.a11y()?;
         if !tree.full && !tree.held {
+            let drawn_gen = view.drawn_gen();
             if tree.stamp.as_ref() == Some(&stamp) {
-                return None;
-            }
-            if tree
+                if tree.drawn_gen == drawn_gen {
+                    return None;
+                }
+                if tree.cache.live_geom_clean(view) {
+                    live_clean_drawn_gen = Some(drawn_gen);
+                }
+            } else if tree
                 .stamp
                 .as_ref()
                 .is_some_and(|s| s.matches_ignoring_animating(&stamp))
-                && tree.drawn_sig == stamp::drawn_geometry_sig(view)
+                && tree.drawn_gen == drawn_gen
             {
                 animating_only_unchanged = true;
             }
         }
-        if animating_only_unchanged {
+        if animating_only_unchanged || live_clean_drawn_gen.is_some() {
             (false, false)
         } else {
             // Only scrolled or lazily shaped waiting paragraphs: regular rows keep their bounds in
             // their viewport's content space, so only scroll viewports, sticky subtrees, and long
             // fields' drawn-line containers update, with zero work proportional to tree size.
             let scrolled_only = !tree.full && !tree.held
+                && tree.cache.live_geom_clean(view)
                 && tree.stamp.as_ref().is_some_and(|s| Stamp { scrolls: stamp.scrolls, text_fills: stamp.text_fills, ..s.clone() } == stamp);
             // Pure focus move when no watched input, descendant-targeted truncation tooltip, live
             // geometry binding, or queued announcement changed: return the new focus id and skip
@@ -77,6 +84,12 @@ pub(in crate::a11y) fn update_with_revision(
             (scrolled_only, focus_only)
         }
     };
+    if let Some(drawn_gen) = live_clean_drawn_gen {
+        if let Some(tree) = host.a11y_mut() {
+            tree.drawn_gen = drawn_gen;
+        }
+        return None;
+    }
     if animating_only_unchanged {
         if let Some(tree) = host.a11y_mut() {
             tree.stamp = Some(stamp);
@@ -88,14 +101,15 @@ pub(in crate::a11y) fn update_with_revision(
         if let Some(tree) = host.a11y_mut() { tree.last_stats = cache::A11yWalkStats::default(); }
         scroll::scrolled(host, stamp)?
     } else if focus_only {
-        let (focus, focused_idx) = {
+        let (focus, focused_idx, drawn_gen) = {
             let view = host.view();
-            (focus_now(view), view.focused_index())
+            (focus_now(view), view.focused_index(), view.drawn_gen())
         };
         let revision = host.next_semantic_revision();
         let tree = host.a11y_mut()?;
         tree.cache.note_focus_only(focused_idx);
         tree.stamp = Some(stamp);
+        tree.drawn_gen = drawn_gen;
         tree.changes = Changes::default();
         tree.revision = revision;
         #[cfg(test)]
@@ -122,7 +136,6 @@ pub(in crate::a11y) fn update_with_revision(
             mut scroll_rels,
             mut scroll_rels_heap_bytes,
             mut hash_nids,
-            mut reused_subs,
         ) = {
             let tree = host.a11y_mut()?;
             (
@@ -136,10 +149,10 @@ pub(in crate::a11y) fn update_with_revision(
                 std::mem::take(&mut tree.scroll_rels),
                 std::mem::take(&mut tree.scroll_rels_heap_bytes),
                 std::mem::take(&mut tree.hash_nids_scratch),
-                std::mem::take(&mut tree.reused_subs_scratch),
             )
         };
         let outcome = cache::walk_cached(host.view(), modal_mask.as_ref(), &rels, &mut cache, full, stamp.caret_sel);
+        host.note_a11y_walk_gen(host.view().nodes_gen());
         let found = cache.as_view();
         let hold = full && host.view().announcement().recent();
         host.a11y_mut()?.sync_modal_live(found, full);
@@ -156,7 +169,6 @@ pub(in crate::a11y) fn update_with_revision(
                 let print = if tree.is_live_muted(s.id) { mix(s.print, 1) } else { s.print };
                 changed.push(full || (held && k == 0) || tree.sent.get(&s.id.0).is_none_or(|old| old.print != print));
             }
-            reused_subs.clear();
             let mut built = walk::build_with_reuse(
                 view,
                 found,
@@ -165,7 +177,6 @@ pub(in crate::a11y) fn update_with_revision(
                 hold,
                 &rels,
                 !full,
-                Some(&mut reused_subs),
             );
             kept_boxes.clear();
             let rt_nodes = view.nodes();
@@ -249,11 +260,11 @@ pub(in crate::a11y) fn update_with_revision(
             }
         }
         let focus = found.focus;
-        let drawn_sig = stamp::drawn_geometry_sig(host.view());
+        let drawn_gen = host.view().drawn_gen();
         let revision = host.next_semantic_revision();
         let tree = host.a11y_mut()?;
         tree.stamp = Some(stamp);
-        tree.drawn_sig = drawn_sig;
+        tree.drawn_gen = drawn_gen;
         tree.full = false;
         tree.held = hold;
         tree.pass = tree.pass.wrapping_add(1);
@@ -363,67 +374,98 @@ pub(in crate::a11y) fn update_with_revision(
                 }
             }
         }
-        // Only when at least one previously-sent top-level node unmounted do we mark unchanged
-        // sub-nodes and sweep `tree.sent`.
-        if kept_top != prev_top_count {
+        // Directly remove unmounted top-level slots and their owned sub-nodes in O(unmounted)
+        // using the previous walk's slot list, falling back to a full sweep only if unmatched.
+        if kept_top < prev_top_count {
+            let mut remaining = prev_top_count - kept_top;
+            let prev_slots = cache.prev_walk_slots();
+            let mut cur = 0usize;
             sub_stack.clear();
-            for (s, &is_changed) in found.slots.iter().zip(changed.iter()) {
-                if is_changed {
+            for ps in prev_slots {
+                if found.slots.get(cur).is_some_and(|s| s.id == ps.id) {
+                    cur += 1;
                     continue;
                 }
-                if let Some(o) = tree.sent.get(&s.id.0)
-                    && o.has_sub_nodes()
+                if tree.sent.get(&ps.id.0).is_some_and(|o| o.pass != pass)
+                    && let Some(removed) = tree.sent_remove(ps.id.0)
                 {
-                    sub_stack.extend(
-                        o.children()
-                            .iter()
-                            .map(|c| c.0)
-                            .filter(|&k| split_id(AkId(k)).1 != 0),
-                    );
-                }
-            }
-            for &reused_id in &reused_subs {
-                if let Some(o) = tree.sent.get(&reused_id.0)
-                    && o.has_sub_nodes()
-                {
-                    sub_stack.extend(
-                        o.children()
-                            .iter()
-                            .map(|c| c.0)
-                            .filter(|&k| split_id(AkId(k)).1 != 0),
-                    );
-                }
-            }
-            while let Some(k) = sub_stack.pop() {
-                if let Some(old) = tree.sent.get_mut(&k) {
-                    old.pass = pass;
-                    if old.has_sub_nodes() {
+                    tree.sub_prints.remove(&ps.id.0);
+                    structure = true;
+                    if removed.has_sub_nodes() {
                         sub_stack.extend(
-                            old.children()
+                            removed
+                                .children()
                                 .iter()
                                 .map(|c| c.0)
-                                .filter(|&c| split_id(AkId(c)).1 != 0),
+                                .filter(|&k| split_id(AkId(k)).1 != 0),
+                        );
+                        while let Some(k) = sub_stack.pop() {
+                            if tree.sent.get(&k).is_some_and(|o| o.pass != pass)
+                                && let Some(sub_removed) = tree.sent_remove(k)
+                                && sub_removed.has_sub_nodes()
+                            {
+                                sub_stack.extend(
+                                    sub_removed
+                                        .children()
+                                        .iter()
+                                        .map(|c| c.0)
+                                        .filter(|&c| split_id(AkId(c)).1 != 0),
+                                );
+                            }
+                        }
+                    }
+                    remaining -= 1;
+                    if remaining == 0 {
+                        break;
+                    }
+                }
+            }
+            debug_assert_eq!(remaining, 0, "prev_walk_slots missed unmounted top-level nodes");
+            if remaining != 0 {
+                sub_stack.clear();
+                for s in found.slots {
+                    if let Some(o) = tree.sent.get(&s.id.0)
+                        && o.has_sub_nodes()
+                    {
+                        sub_stack.extend(
+                            o.children()
+                                .iter()
+                                .map(|c| c.0)
+                                .filter(|&k| split_id(AkId(k)).1 != 0),
                         );
                     }
                 }
-            }
-            for &box_id in &kept_boxes {
-                sub_stack.clear();
-                if let Some(o) = tree.sent.get_mut(&box_id.0) {
-                    o.pass = pass;
-                    sub_stack.extend(o.children().iter().map(|c| c.0));
-                }
-                for &k in &sub_stack {
+                while let Some(k) = sub_stack.pop() {
                     if let Some(old) = tree.sent.get_mut(&k) {
                         old.pass = pass;
+                        if old.has_sub_nodes() {
+                            sub_stack.extend(
+                                old.children()
+                                    .iter()
+                                    .map(|c| c.0)
+                                    .filter(|&c| split_id(AkId(c)).1 != 0),
+                            );
+                        }
                     }
                 }
-            }
-            let before = tree.sent.len();
-            tree.sent_retain(|_, s| s.pass == pass);
-            structure |= tree.sent.len() != before;
-            if !tree.sub_prints.is_empty() {
-                tree.sub_prints.retain(|id, _| tree.sent.contains_key(id));
+                for &box_id in &kept_boxes {
+                    sub_stack.clear();
+                    if let Some(o) = tree.sent.get_mut(&box_id.0) {
+                        o.pass = pass;
+                        sub_stack.extend(o.children().iter().map(|c| c.0));
+                    }
+                    for &k in &sub_stack {
+                        if let Some(old) = tree.sent.get_mut(&k) {
+                            old.pass = pass;
+                        }
+                    }
+                }
+                let before = tree.sent.len();
+                tree.sent_retain(|_, s| s.pass == pass);
+                structure |= tree.sent.len() != before;
+                if !tree.sub_prints.is_empty() {
+                    tree.sub_prints.retain(|id, _| tree.sent.contains_key(id));
+                }
             }
         }
         tree.changes = Changes { structure, moved };
@@ -445,7 +487,6 @@ pub(in crate::a11y) fn update_with_revision(
         tree.kept_boxes_scratch = kept_boxes;
         tree.sub_stack = sub_stack;
         tree.hash_nids_scratch = hash_nids;
-        tree.reused_subs_scratch = reused_subs;
         (TreeUpdate { nodes: out, tree: full.then(tree_info), tree_id: TreeId::ROOT, focus }, revision)
     };
     host.clear_a11y_commit_why();

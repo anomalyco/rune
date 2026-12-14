@@ -11,9 +11,9 @@ const MAX_RETIRED_PATHS: usize = 2048;
 const MAX_RETIRED_BYTES: usize = 64 << 10;
 
 /// Maximum empty `Box<NodeExtra>` allocations retained in the thread-local recycle pool
-/// (~2.5 MiB on 64-bit at `40 B` per box, covering 50k-text-node rebuilds with zero `malloc` /
-/// `free` syscalls).
-const MAX_EXTRA_POOL_LEN: usize = 65_536;
+/// (~5 MiB on 64-bit at `40 B` per box, covering 50k-row × 2-text-leaf rebuilds = 100k text nodes
+/// with zero `malloc` / `free` syscalls; drained to `0 B` on idle `rest()`).
+const MAX_EXTRA_POOL_LEN: usize = 131_072;
 
 /// Flat byte scratch for paths retired during commit-time `old_nodes` teardown. Stores copied
 /// UTF-8 bytes + `Rc` data addresses with zero `Rc<str>` / `Weak<str>` retention so unmounted

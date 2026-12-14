@@ -173,6 +173,7 @@ pub(crate) const fn web_mods(shift: bool, ctrl: bool, alt: bool, logo: bool) -> 
 ///   and Windows it still matches `mod+...` via `Chord::matches`, but handlers checking `Mods::cmd`
 ///   (or `Key::Command`) will not see `cmd` set and `ctrl: true` will not match `mod+...` on
 ///   macOS/iOS. Use `ctrl: true` only for bindings that explicitly require physical Control.
+#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
 pub(crate) const fn mods_from_script(shift: bool, ctrl: bool, alt: bool, logo: bool, cmd: bool) -> Mods {
     let mac = cfg!(any(target_os = "macos", target_os = "ios"));
     Mods { shift, cmd, alt, ctrl: ctrl || (cmd && !mac), logo: logo || (cmd && mac) }

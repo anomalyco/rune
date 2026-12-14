@@ -695,6 +695,8 @@ fn growth_track_motion_still_settles_smoothly_while_idle_growth_ignores_ancestor
     }
 
     let mut rt = Runtime::new(State { grow_h: 24.0 }, view, (240.0, 200.0), Env::new(true, 1.5));
+    rt.set_font_smoothing(crate::FontSmoothing::Windfoil);
+    rt.text.atlas.outlines.set_support(crate::text::outline::Support::Drawn);
     rt.set_system_reduced_motion(false);
     rt.set_wheel_glide(false);
     rt.set_paint_keep_strict(true);

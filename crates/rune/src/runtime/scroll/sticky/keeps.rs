@@ -158,7 +158,7 @@ impl RuntimeCore {
         let v = self.commit.virtuals.get(v_path)?;
         if v.horizontal { return None; }
         let idx = v.index_of(row_key)?;
-        Some(f64::from(v.top) + f64::from(v.pad_top) + v.item_offset(idx) + f64::from(*in_row))
+        Some(v.top + f64::from(v.pad_top) + v.item_offset(idx) + f64::from(*in_row))
     }
 
     fn resolve_keep_target(&self, k: &mut Keep, s: usize) -> ResolvedKeep {
@@ -410,11 +410,19 @@ impl RuntimeCore {
     /// compensation loop finishes, bounding post-landing suppression to at most 1 frame.
     #[inline]
     pub(in crate::runtime) fn clear_finished_shut_holds(&mut self) {
-        for k in self.scroll.requests.keeps_mut() {
-            if let Some(h) = &mut k.hold {
+        if !self.scroll.requests.has_keeps() {
+            return;
+        }
+        let mut requests = std::mem::take(&mut self.scroll.requests);
+        for k in requests.keeps_mut() {
+            if let Some(h) = &mut k.hold
+                && h.just_finished_shut_frames > 0
+                && !self.fold_hold_spine_moving(&h.path, &k.viewport)
+            {
                 h.just_finished_shut_frames = h.just_finished_shut_frames.saturating_sub(1);
             }
         }
+        self.scroll.requests = requests;
     }
 
     /// A user or explicit scroll ends the holds and reveals that would pull the view back.

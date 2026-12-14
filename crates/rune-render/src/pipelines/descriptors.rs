@@ -45,7 +45,9 @@ impl Renderer {
                 cache: pipeline_cache.as_deref(),
             },
         );
-        cache::note_pipeline_compiled(device);
+        if pipeline_cache.is_some() {
+            cache::note_pipeline_compiled(device);
+        }
         pipeline
     }
 

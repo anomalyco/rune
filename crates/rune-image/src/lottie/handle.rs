@@ -1,12 +1,47 @@
 //! Cheap, cloneable [`Lottie`] handle wrapping an off-UI-thread parsed animation and its decoded
 //! embedded/external raster images.
 
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+use std::cell::Cell;
 use std::fmt;
 use std::sync::{Arc, OnceLock};
 
 use rune_core::{LottieAnimation, LottieControl, LottieError};
 
 use crate::Image;
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+std::thread_local! {
+    static IN_LOTTIE_WAKER: Cell<usize> = const { Cell::new(0) };
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+fn is_in_lottie_waker(state_addr: usize) -> bool {
+    IN_LOTTIE_WAKER.with(|cell| cell.get() == state_addr)
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub(super) struct NotifyGuard<'a> {
+    state: &'a State,
+    prev_waker_addr: usize,
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+impl<'a> NotifyGuard<'a> {
+    pub(super) fn enter(state: &'a State) -> Self {
+        let addr = std::ptr::from_ref(state).addr();
+        let prev_waker_addr = IN_LOTTIE_WAKER.with(|cell| cell.replace(addr));
+        Self { state, prev_waker_addr }
+    }
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+impl Drop for NotifyGuard<'_> {
+    fn drop(&mut self) {
+        IN_LOTTIE_WAKER.with(|cell| cell.set(self.prev_waker_addr));
+        self.state.notified.set(()).ok();
+    }
+}
 
 /// Content-addressed or key-derived 32-byte identifier for a cached [`Lottie`] load.
 pub type LottieId = [u8; 32];
@@ -37,7 +72,9 @@ pub(crate) struct State {
     pub(crate) source_url: Option<Arc<str>>,
     pub(crate) animation_id: Option<Arc<str>>,
     pub(crate) result: OnceLock<Result<Arc<LoadedLottie>, LottieError>>,
-    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub(crate) notified: OnceLock<()>,
+    #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
     pub(crate) fetch_cancel: std::sync::atomic::AtomicU32,
 }
 
@@ -52,13 +89,21 @@ impl State {
             source_url,
             animation_id,
             result: OnceLock::new(),
-            #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+            notified: OnceLock::new(),
+            #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
             fetch_cancel: std::sync::atomic::AtomicU32::new(0),
         }
     }
+
+    pub(crate) fn set_immediate_error(&self, err: LottieError) {
+        self.result.set(Err(err)).ok();
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        self.notified.set(()).ok();
+    }
 }
 
-#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+#[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
 impl Drop for State {
     fn drop(&mut self) {
         let cancel_id = self
@@ -200,10 +245,71 @@ impl Lottie {
             }
         };
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-        let res = self.0.result.wait();
+        let res = {
+            let addr = Arc::as_ptr(&self.0).addr();
+            if !is_in_lottie_waker(addr) {
+                self.0.notified.wait();
+            }
+            self.0.result.wait()
+        };
         match res {
             Ok(loaded) => Ok(Arc::clone(&loaded.animation)),
             Err(err) => Err(err.clone()),
         }
+    }
+}
+
+#[cfg(test)]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+mod wait_tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, OnceLock, mpsc};
+    use std::time::Duration;
+
+    use super::super::LottieCache;
+
+    const MINIMAL_JSON: &[u8] = br#"{"v":"5.12.2","nm":"Reentrant","fr":60,"ip":0,"op":10,"w":16,"h":16,"layers":[]}"#;
+
+    #[test]
+    fn reentrant_waker_wait_does_not_deadlock_and_external_wait_observes_waker() {
+        let cache_slot: Arc<OnceLock<Arc<LottieCache>>> = Arc::new(OnceLock::new());
+        let cache_waker = Arc::clone(&cache_slot);
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wakes_waker = Arc::clone(&wakes);
+        let reentrant_name: Arc<OnceLock<Option<String>>> = Arc::new(OnceLock::new());
+        let reentrant_waker = Arc::clone(&reentrant_name);
+
+        let cache = Arc::new(LottieCache::new(Arc::new(move || {
+            if let Some(c) = cache_waker.get() {
+                let cached = c.load(MINIMAL_JSON);
+                let anim = cached.wait().expect("reentrant wait inside waker must not deadlock");
+                reentrant_waker.set(anim.name().map(str::to_owned)).ok();
+            }
+            wakes_waker.fetch_add(1, Ordering::SeqCst);
+        })));
+        assert!(cache_slot.set(Arc::clone(&cache)).is_ok());
+
+        let handle = cache.load(MINIMAL_JSON);
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let res = handle.wait().map(|a| a.name().map(str::to_owned));
+            tx.send(res).ok();
+        });
+
+        let external = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("external wait timed out (deadlocked)")
+            .expect("lottie load must succeed");
+        assert_eq!(external.as_deref(), Some("Reentrant"));
+        assert_eq!(
+            wakes.load(Ordering::SeqCst),
+            1,
+            "external wait() must not return before waker completes"
+        );
+        assert_eq!(
+            reentrant_name.get().and_then(|n| n.as_deref()),
+            Some("Reentrant"),
+            "waker must observe parsed animation via reentrant wait()"
+        );
     }
 }

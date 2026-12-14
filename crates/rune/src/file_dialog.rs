@@ -37,7 +37,7 @@ mod portal;
 #[cfg(all(not(target_arch = "wasm32"), any(all(feature = "native-file-dialog", target_os = "linux"), test)))]
 mod portal_format;
 #[cfg(all(feature = "native-file-dialog", target_os = "linux"))]
-pub(crate) use portal::{window_focus, window_hidden};
+pub(crate) use presenter::{window_focus, window_hidden};
 #[cfg(all(feature = "native-file-dialog", target_os = "linux"))]
 use portal::{
     show as native, show_files as native_files, show_folders as native_folders,
@@ -65,7 +65,12 @@ use windows::{
 #[cfg(not(target_arch = "wasm32"))]
 mod presenter;
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) use presenter::Presenter;
+pub(crate) use presenter::{Presenter, register_file_dialog};
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) use presenter::file_dialog_hook_registered;
+#[cfg(target_arch = "wasm32")]
+#[inline]
+pub(crate) fn register_file_dialog() {}
 mod tx;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -124,6 +129,7 @@ pub struct FileDialogOptions {
 }
 impl Default for FileDialogOptions {
     fn default() -> Self {
+        register_file_dialog();
         Self {
             title: String::new(),
             directory: None,
@@ -210,6 +216,7 @@ impl FileDialogOptions {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FileDialogKind { Open, Save, Folder }
 
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 impl FileDialogKind {
     fn name(self) -> &'static str { match self { Self::Open => "open", Self::Save => "save", Self::Folder => "folder" } }
 }
@@ -252,8 +259,12 @@ impl FileDialogs {
     /// `pollster::block_on`) deadlocks Cocoa's dialog presentation. On Linux, `open`,
     /// `open_files` and `save` return an error when the desktop has no XDG portal FileChooser.
     #[cfg(feature = "native-file-dialog")]
-    pub fn native() -> Self { Self(Backend::Native) }
+    pub fn native() -> Self {
+        register_file_dialog();
+        Self(Backend::Native)
+    }
     pub fn scripted(responses: impl IntoIterator<Item = ScriptedFileDialog>) -> Self {
+        register_file_dialog();
         let entries = responses.into_iter().map(|r| ScriptedEntry {
             kind: r.kind,
             multiple: false,
@@ -268,6 +279,7 @@ impl FileDialogs {
     /// expected dialog kind, whether it expects multi-select, and the handles to return (or
     /// `None` for cancellation).
     pub fn scripted_handles(responses: impl IntoIterator<Item = (FileDialogKind, bool, Option<Vec<FileHandle>>)>) -> Self {
+        register_file_dialog();
         let entries = responses.into_iter().map(|(kind, multiple, handles)| ScriptedEntry {
             kind,
             multiple,
@@ -716,6 +728,7 @@ impl DialogState {
 }
 
 impl Pending {
+    #[cfg(any(feature = "json", target_arch = "wasm32", test))]
     pub(crate) fn to_json(&self) -> serde_json::Value {
         if let Some(photos) = &self.photos { return photos.to_json(); }
         let o = &self.options;

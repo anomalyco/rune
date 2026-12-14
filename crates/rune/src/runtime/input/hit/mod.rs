@@ -87,12 +87,17 @@ impl HitState {
     }
 
     #[inline]
-    pub(in crate::runtime) fn clear_frame_hits(&mut self) {
-        self.prev_hits_seq = self.grid_seq;
+    pub(in crate::runtime) fn clear_frame_hits(&mut self, retry: bool) {
+        let prev_seq = self.grid_seq;
+        if !retry {
+            self.prev_hits_seq = prev_seq;
+        }
         self.hits.clear();
         self.wheel_hits.clear();
         self.invalidate_grids();
-        self.packed_hits.get_mut().begin_frame(self.grid_seq);
+        self.packed_hits
+            .get_mut()
+            .begin_frame(prev_seq, self.grid_seq, retry);
     }
 
     /// Appends baked `24 B` [`packed::HitEntry`] records for `hits[hits_before..hits_after]`
@@ -106,12 +111,14 @@ impl HitState {
         commit_gen: u64,
         meta: (u32, u16, u16),
     ) {
+        let cur_seq = self.grid_seq;
         let packed = self.packed_hits.get_mut();
         if packed.recording_pending && hits_before == 0 {
             packed.entries.clear();
             packed.stamp = None;
             packed.recording = true;
             packed.recording_pending = false;
+            packed.recorded_seq = cur_seq;
             packed.recorded_nodes_gen = nodes_gen;
             packed.recorded_commit_gen = commit_gen;
         }
@@ -128,6 +135,98 @@ impl HitState {
         } else {
             packed.recording = false;
             packed.recording_pending = false;
+        }
+    }
+
+    /// Copies (and optionally translates by `shift_pt`) a previous-frame `PaintKeep` hit slice
+    /// `prev_range` into `packed_hits` when `prev_entries` aligns 1:1 with `PaintKeep::hits` on
+    /// the same `(nodes_gen, commit_gen)` and carries no turned layers. Falls back cleanly by
+    /// cancelling live recording whenever topology/commit changed or a rotated entry is encountered,
+    /// triggering the lazy fallback rebuild on the next point query.
+    #[inline]
+    pub(in crate::runtime) fn copy_kept_packed_hits(
+        &mut self,
+        prev_range: std::ops::Range<usize>,
+        prev_hits_len: usize,
+        hits_before: usize,
+        nodes_gen: u64,
+        commit_gen: u64,
+        shift_pt: Option<[f32; 2]>,
+    ) {
+        if prev_range.is_empty() {
+            return;
+        }
+        let cur_seq = self.grid_seq;
+        let packed = self.packed_hits.get_mut();
+        if packed.recording_pending && hits_before == 0 {
+            packed.entries.clear();
+            packed.stamp = None;
+            packed.recording = true;
+            packed.recording_pending = false;
+            packed.recorded_seq = cur_seq;
+            packed.recorded_nodes_gen = nodes_gen;
+            packed.recorded_commit_gen = commit_gen;
+        }
+        let valid = packed.recording
+            && packed.entries.len() == hits_before
+            && packed.recorded_nodes_gen == nodes_gen
+            && packed.recorded_commit_gen == commit_gen
+            && packed.prev_meta == Some((nodes_gen, commit_gen, 0, prev_hits_len))
+            && prev_range.end <= packed.prev_entries.len();
+        if !valid {
+            packed.recording = false;
+            packed.recording_pending = false;
+            return;
+        }
+        // Any turned entry carries a frame-local `turn_plus_one` index into `turn_scratch` and
+        // unturned coordinates, so fail closed to the lazy rebuild if a turned entry is present.
+        let src = &packed.prev_entries[prev_range];
+        if src.iter().any(|e| (e.flags & packed::HIT_HAS_TURN) != 0) {
+            packed.recording = false;
+            packed.recording_pending = false;
+            return;
+        }
+        if let Some([dx, dy]) = shift_pt {
+            packed.entries.reserve(src.len());
+            for &entry in src {
+                let mut shifted = entry;
+                shifted.rect = [
+                    entry.rect[0] + dx,
+                    entry.rect[1] + dy,
+                    entry.rect[2] + dx,
+                    entry.rect[3] + dy,
+                ];
+                packed.entries.push(shifted);
+            }
+        } else {
+            packed.entries.extend_from_slice(src);
+        }
+    }
+
+    /// Cancels live `packed_hits` recording when a non-base slice appends to `hits` directly
+    /// or mutates hit geometry out of band.
+    #[inline]
+    pub(in crate::runtime) fn abort_packed_recording(&mut self) {
+        let packed = self.packed_hits.get_mut();
+        packed.recording = false;
+        packed.recording_pending = false;
+    }
+
+    /// Mirrors recomputed `hits[start..]` rects into live-recorded `packed_hits.entries[start..]`
+    /// after fractional-scroll `recompute_shifted_hit_y` so packed and base rects never diverge.
+    #[inline]
+    pub(in crate::runtime) fn sync_recorded_packed_hit_rects_from(&mut self, start: usize) {
+        let packed = self.packed_hits.get_mut();
+        if !packed.recording {
+            return;
+        }
+        if packed.entries.len() != self.hits.len() || start > packed.entries.len() {
+            packed.recording = false;
+            packed.recording_pending = false;
+            return;
+        }
+        for (entry, &(_, rect)) in packed.entries[start..].iter_mut().zip(&self.hits[start..]) {
+            entry.rect = rect;
         }
     }
 
@@ -273,15 +372,61 @@ impl HitState {
 
     #[inline]
     pub(in crate::runtime) fn clear_help_hits(&mut self) {
+        let had = !self.help_hits.is_empty() || self.help_held.is_some();
         self.help_hits.clear();
         self.help_held = None;
-        self.invalidate_grids();
+        if had {
+            self.invalidate_grids();
+        }
     }
 
     #[inline]
     pub(in crate::runtime) fn clear_drop_hits(&mut self) {
-        self.drop_hits.clear();
-        self.invalidate_grids();
+        if !self.drop_hits.is_empty() {
+            self.drop_hits.clear();
+            self.invalidate_grids();
+        }
+    }
+
+    /// Synchronizes `packed_hits.recorded_seq` with `self.grid_seq` after clearing sibling hit
+    /// tables (`help_hits`, `drop_hits`) at frame start, strictly while live recording is pending
+    /// on an empty `hits` list.
+    #[inline]
+    pub(in crate::runtime) fn sync_pending_packed_seq(&mut self) {
+        let packed = self.packed_hits.get_mut();
+        if packed.recording_pending && self.hits.is_empty() {
+            packed.recorded_seq = self.grid_seq;
+        }
+    }
+
+    /// Finalizes live-recorded `packed_hits` at the end of a paint frame, validating that
+    /// `recorded_seq` still matches `self.grid_seq` (no out-of-band hit mutation occurred) and
+    /// that `entries.len() == hits.len()`.
+    #[inline]
+    pub(in crate::runtime) fn finish_frame_packed_hits(&mut self, nodes_gen: u64, commit_gen: u64) {
+        let packed = self.packed_hits.get_mut();
+        if packed.recording
+            && packed.recorded_seq == self.grid_seq
+            && packed.recorded_nodes_gen == nodes_gen
+            && packed.recorded_commit_gen == commit_gen
+            && packed.entries.len() == self.hits.len()
+        {
+            // Live recording completed in lockstep with `self.hits`; leave `recording = true` so
+            // `rebuild_packed_hits` promotes it in O(1) on first query and `begin_frame` can
+            // snapshot it into `prev_entries` even if the frame received no pointer queries.
+        } else if packed.recording_pending
+            && packed.recorded_seq == self.grid_seq
+            && self.hits.is_empty()
+        {
+            packed.entries.clear();
+            packed.recording = true;
+            packed.recording_pending = false;
+            packed.recorded_nodes_gen = nodes_gen;
+            packed.recorded_commit_gen = commit_gen;
+        } else {
+            packed.recording = false;
+            packed.recording_pending = false;
+        }
     }
 
     #[inline]

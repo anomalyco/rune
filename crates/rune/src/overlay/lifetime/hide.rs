@@ -113,6 +113,8 @@ impl OverlayCore {
     /// Records a visible frame reaching the screen so unused pools are given back once the
     /// overlay rests.
     pub(in crate::overlay) fn note_presented(&mut self, now: Instant) {
+        #[cfg(target_os = "macos")]
+        crate::window::rest::note_active_frame_at(now);
         self.note_presented_with(now, crate::window::rest::low_memory());
     }
 

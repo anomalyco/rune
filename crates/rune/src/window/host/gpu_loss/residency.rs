@@ -89,13 +89,13 @@ impl Host {
         }
         let prewarm = self.app.rt().take_prewarm_shaders();
         if !prewarm.is_empty() {
-            let changed = rune_render::element_shader::merge_prewarm_specs(&mut self.prewarm_shaders, prewarm.iter().cloned());
-            if let Some((gpu, renderer)) = &mut self.gpu {
-                renderer.set_frame_wake(self.app.rt().live_wake());
-                if changed { renderer.set_prewarm_shaders(self.prewarm_shaders.iter().cloned()); }
-                for spec in &prewarm { renderer.prewarm_shader(&gpu.device, spec); }
-                crate::frame::host_step::watch_element_shaders(renderer, gpu, self.app.rt_mut());
-            }
+            let gpu_and_renderer = self.gpu.as_mut().map(|(gpu, renderer)| (&**gpu, renderer));
+            crate::runtime::hooks::apply_prewarm_shaders(
+                &mut self.prewarm_shaders,
+                &prewarm,
+                gpu_and_renderer,
+                self.app.rt_mut(),
+            );
         }
         if !self.app.rt().has_pending_gpu_resource_reads() {
             return;

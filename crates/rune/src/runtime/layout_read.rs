@@ -405,6 +405,16 @@ pub(crate) fn split_scoped_key(key: &str) -> (Option<&str>, &str) {
     }
 }
 
+/// Strips any [`WINDOW`] / [`ANCHOR`] prefix from an encoded layout-read key and splits any
+/// [`SCOPE`] wrapper into `(scope, target_key)`.
+pub(crate) fn unwrap_key(key: &str) -> (Option<&str>, &str) {
+    let bare = key
+        .strip_prefix(WINDOW)
+        .or_else(|| key.strip_prefix(ANCHOR))
+        .unwrap_or(key);
+    split_scoped_key(bare)
+}
+
 /// The prefix of a window-position read's key, which no element key starts with.
 const WINDOW: &str = "\u{1}window:";
 /// The prefix of a subtree-scoped read's key, which no element key starts with.

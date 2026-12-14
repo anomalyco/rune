@@ -604,6 +604,7 @@ fn virtual_desktop_validates_crops_and_runs_dynamic_window_on_ready() {
 #[test]
 fn feed_keycap_overlay_routes_keys_chords_physical_presses_and_clicks() {
     use crate::input::keycaps::{Corner, Overlay};
+    use crate::tooling::{Ev, Pos};
     use crate::{Key, KeyEvent, KeyPlatform, Mods, PhysicalInput, PhysicalKeyCode, Shortcut};
 
     let mut ov = Overlay::new((400.0, 300.0), 1.0, Some(Corner::default()), Some(true), true);

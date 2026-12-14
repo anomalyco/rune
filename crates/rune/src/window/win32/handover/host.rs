@@ -312,11 +312,11 @@ impl Host {
         // warm worker, and while the GPU finishes that frame nothing is prepared: a frame it is
         // slow to finish would read to the worker as a window at rest.
         if !matches!(w.native.mode, SurfaceMode::HandingOver { .. }) {
-            renderer.set_prewarm_effects(crate::window::surface::setup::host_prewarm_effects(
+            renderer.core.set_prewarm_effects_if_hooked(crate::window::surface::setup::host_prewarm_effects(
                 self.prewarm_effects,
                 gpu.adapter.get_info().device_type,
             ));
-            renderer.set_prewarm_shaders(self.prewarm_shaders.iter().cloned());
+            crate::runtime::hooks::set_prewarm_shaders(&mut renderer, &self.prewarm_shaders);
         }
         self.recover_wake.bind(self.life.shown(), &self.terminal_loss, &gpu);
         self.gpu = Some((gpu, renderer));
@@ -373,8 +373,8 @@ impl Host {
                 renderer.upload_images_retaining_cpu(&gpu.device, &gpu.queue, &mut rt.images);
                 #[cfg(feature = "media")]
                 {
-                    renderer.build_surfaces(&gpu.device, &rt.surfaces, rt.live_notifier());
-                    renderer.prepare_surfaces(&gpu.device, &gpu.queue, &rt.surfaces, size);
+                    crate::runtime::hooks::build_gpu_surfaces(&mut *renderer, &gpu.device, rt);
+                    crate::runtime::hooks::prepare_gpu_surfaces(&mut *renderer, &gpu.device, &gpu.queue, rt, size);
                 }
                 renderer.set_frame_wake(rt.live_wake());
             }
@@ -396,7 +396,7 @@ impl Host {
             } else {
                 let rt = self.app.rt_mut();
                 renderer.set_fade_stops(rt.fade_stops());
-                renderer.set_element_shaders(rt.element_shaders());
+                crate::runtime::hooks::set_element_shaders(&mut *renderer, rt.element_shaders());
                 renderer.set_layer_masks(rt.layer_masks());
                 renderer.set_layer_motion_blurs(rt.layer_motion_blurs());
                 renderer.set_layer_scroll_fade_blurs(rt.layer_scroll_fade_blurs());
@@ -488,11 +488,11 @@ impl Host {
                 crate::marks::mark("gpu.window.handed");
                 // The window is the GPU's: its effects are named now (`gpu_ready`), and the warm
                 // worker starts its rest from here.
-                renderer.set_prewarm_effects(crate::window::surface::setup::host_prewarm_effects(
+                renderer.core.set_prewarm_effects_if_hooked(crate::window::surface::setup::host_prewarm_effects(
                     self.prewarm_effects,
                     gpu.adapter.get_info().device_type,
                 ));
-                renderer.set_prewarm_shaders(self.prewarm_shaders.iter().cloned());
+                crate::runtime::hooks::set_prewarm_shaders(renderer, &self.prewarm_shaders);
                 renderer.warm_effects(&gpu.device);
                 crate::platform::win32::unidle_d3d_threads_soon();
                 // A first frame only the GPU could draw showed cloaked: it comes on screen now.

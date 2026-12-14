@@ -69,6 +69,7 @@ impl BlockedDecoders {
                 }
             }
             if all_started {
+                crate::decode::reset_aging_if_empty_for_test();
                 return Self { _serial: serial, _handles: handles, releases };
             }
             for tx in releases {
@@ -446,4 +447,175 @@ fn animation_decode_stops_between_frames_when_handle_drops() {
     done_rx.recv_timeout(Duration::from_secs(5)).expect("gated worker did not drop inner input");
     assert!(!inner_ran.load(Ordering::SeqCst), "dropped handle must not run inner decode after gate opens");
     assert_eq!(wakes.load(Ordering::SeqCst), 0, "cancelled in-flight decode must not wake the window");
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[test]
+fn decode_queue_pops_highest_recency_lifo_promotes_touched_skips_dead_and_ages() {
+    use crate::decode::{DecodeQueue, DecodeWork, Job, JobTarget};
+
+    let make_job = |state: &Arc<State>| -> DecodeWork {
+        DecodeWork::Job(Job {
+            target: JobTarget::Image(Arc::downgrade(state)),
+            input: Input::Rgba(1, 1, vec![255, 255, 255, 255].into()),
+            waker: Arc::new(|| {}),
+            ktx2_register: None,
+        })
+    };
+
+    let mut queue = DecodeQueue::new();
+    let state_a = Arc::new(State::new([0xA1; 32], Pixels::new()));
+    let state_b = Arc::new(State::new([0xB2; 32], Pixels::new()));
+    let state_c = Arc::new(State::new([0xC3; 32], Pixels::new()));
+    let state_dead = Arc::new(State::new([0xD4; 32], Pixels::new()));
+
+    queue.push(make_job(&state_a));
+    queue.push(make_job(&state_b));
+    queue.push(make_job(&state_dead));
+    queue.push(make_job(&state_c));
+    drop(state_dead);
+
+    // Without touching A, LIFO pops C first, pruning the dead job into `dead` and deferring
+    // temporary strong `State` refs into `retired` for lock-free drop.
+    let mut dead = Vec::new();
+    let mut retired = Vec::new();
+    let first = queue.pop_next(&mut dead, &mut retired).expect("pop C");
+    assert_eq!(dead.len(), 1, "dead job must be pruned into caller-owned drop list");
+    assert!(!retired.is_empty(), "temporary upgraded Arc<State> must defer drop to retired");
+    retired.clear();
+    match first {
+        DecodeWork::Job(Job { target: JobTarget::Image(w), .. }) => {
+            assert!(Arc::ptr_eq(&w.upgrade().unwrap(), &state_c), "newest job C must pop first");
+        }
+        _ => panic!("expected Image job C"),
+    }
+
+    // Re-requesting older state A bumps its epoch above B, promoting A ahead of B.
+    state_a.touch_request_seq();
+    let tail_state = Arc::new(State::new([0xE5; 32], Pixels::new()));
+    queue.push(DecodeWork::PublishTail(Arc::downgrade(&tail_state)));
+
+    // PublishTail takes priority over pending CPU decodes so finished images appear immediately.
+    assert!(matches!(queue.pop_next(&mut dead, &mut retired), Some(DecodeWork::PublishTail(_))));
+    retired.clear();
+
+    // Next pop must be promoted A, followed by B.
+    match queue.pop_next(&mut dead, &mut retired).expect("pop promoted A") {
+        DecodeWork::Job(Job { target: JobTarget::Image(w), .. }) => {
+            assert!(Arc::ptr_eq(&w.upgrade().unwrap(), &state_a), "touched job A must jump ahead of B");
+        }
+        _ => panic!("expected promoted Image job A"),
+    }
+    match queue.pop_next(&mut dead, &mut retired).expect("pop B") {
+        DecodeWork::Job(Job { target: JobTarget::Image(w), .. }) => {
+            assert!(Arc::ptr_eq(&w.upgrade().unwrap(), &state_b));
+        }
+        _ => panic!("expected Image job B"),
+    }
+    retired.clear();
+    assert!(queue.pop_next(&mut dead, &mut retired).is_none());
+
+    // Anti-starvation aging: on a fresh queue with 10 jobs (0..10), pops 1..=7 take LIFO newest
+    // (9, 8, 7, 6, 5, 4, 3) and pop 8 takes the oldest live job (0).
+    let mut aged_q = DecodeQueue::new();
+    let states: Vec<Arc<State>> = (0u8..10)
+        .map(|i| Arc::new(State::new([i; 32], Pixels::new())))
+        .collect();
+    for s in &states {
+        aged_q.push(make_job(s));
+    }
+    let mut order = Vec::new();
+    for _ in 0..8 {
+        match aged_q.pop_next(&mut dead, &mut retired).expect("pop") {
+            DecodeWork::Job(Job { target: JobTarget::Image(w), .. }) => {
+                let s = w.upgrade().unwrap();
+                let idx = states.iter().position(|x| Arc::ptr_eq(x, &s)).unwrap();
+                order.push(idx);
+            }
+            _ => panic!("expected Image job"),
+        }
+        retired.clear();
+    }
+    assert_eq!(order, vec![9, 8, 7, 6, 5, 4, 3, 0], "every 8th pop must serve the oldest live job");
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[test]
+fn decode_workers_pop_newest_requested_job_first_across_scroll_burst() {
+    let mut blockers = BlockedDecoders::acquire();
+    let cache = ImageCache::new(Arc::new(|| {}));
+    let started = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let (step_tx, step_rx) = mpsc::channel::<u8>();
+
+    let make_hook = |tag: u8, started: Arc<Mutex<Vec<u8>>>, step_tx: mpsc::Sender<u8>, gate: mpsc::Receiver<()>| {
+        Input::Hook(Box::new(move || {
+            started.lock().unwrap().push(tag);
+            step_tx.send(tag).ok();
+            gate.recv().ok();
+            mip_chain(1, 1, &[tag, 0, 0, 255]).map_err(DecodeFailure::from)
+        }))
+    };
+
+    let (g1_tx, g1_rx) = mpsc::channel();
+    let (g2_tx, g2_rx) = mpsc::channel();
+    let (g3_tx, g3_rx) = mpsc::channel();
+    let img_old = cache.request([0xF1; 32], make_hook(1, started.clone(), step_tx.clone(), g1_rx));
+    let img_mid = cache.request([0xF2; 32], make_hook(2, started.clone(), step_tx.clone(), g2_rx));
+    let img_new = cache.request([0xF3; 32], make_hook(3, started.clone(), step_tx, g3_rx));
+
+    // Releasing exactly one blocked worker drains jobs strictly one at a time in priority order.
+    let one = blockers.releases.pop().expect("at least one worker");
+    one.send(()).ok();
+    assert_eq!(step_rx.recv_timeout(Duration::from_secs(5)), Ok(3), "newest job 3 must start first (LIFO)");
+
+    // Drawing/requesting img_old again via `pixels()` bumps its draw epoch ahead of img_mid.
+    let _ = img_old.pixels();
+    g3_tx.send(()).ok();
+    assert_eq!(step_rx.recv_timeout(Duration::from_secs(5)), Ok(1), "re-requested job 1 must jump ahead of job 2");
+
+    g1_tx.send(()).ok();
+    assert_eq!(step_rx.recv_timeout(Duration::from_secs(5)), Ok(2), "remaining job 2 runs last");
+    g2_tx.send(()).ok();
+
+    blockers.release();
+    assert_eq!(img_old.wait(), Ok([1, 1]));
+    assert_eq!(img_mid.wait(), Ok([1, 1]));
+    assert_eq!(img_new.wait(), Ok([1, 1]));
+    assert_eq!(*started.lock().unwrap(), vec![3, 1, 2]);
+}
+
+#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "jpeg", feature = "webp"))]
+#[test]
+fn jpeg_and_webp_decoders_abort_cleanly_when_alive_is_false() {
+    use crate::mips::ResizeTarget;
+    use image::ImageEncoder;
+
+    let rgb = [110u8, 150, 200].repeat(128 * 128);
+    let mut jpg = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpg, 85)
+        .write_image(&rgb, 128, 128, image::ExtendedColorType::Rgb8)
+        .unwrap();
+    let mut webp = Vec::new();
+    image::codecs::webp::WebPEncoder::new_lossless(&mut webp)
+        .write_image(&rgb, 128, 128, image::ExtendedColorType::Rgb8)
+        .unwrap();
+
+    // Flip alive false right after the first check so decode aborts mid-pipeline without returning Ok/Err.
+    let jpg_checks = AtomicUsize::new(0);
+    let jpg_res = crate::decode::decode_still_raster_alive(
+        &jpg,
+        ImageLimits::new(),
+        Some(ResizeTarget::max_square(64)),
+        &|| jpg_checks.fetch_add(1, Ordering::SeqCst) < 2,
+    );
+    assert!(jpg_res.is_none(), "JPEG decode must return None on cancellation");
+
+    let webp_checks = AtomicUsize::new(0);
+    let webp_res = crate::decode::decode_still_raster_alive(
+        &webp,
+        ImageLimits::new(),
+        Some(ResizeTarget::max_square(64)),
+        &|| webp_checks.fetch_add(1, Ordering::SeqCst) < 2,
+    );
+    assert!(webp_res.is_none(), "WebP decode must return None on cancellation");
 }

@@ -1,0 +1,1 @@
+- **Native caption button state motion:** own-frame Windows caption buttons now snap into hover/press states and fade their hover wash out linearly over 150 ms (with a 100 ms dissolve cross-fade on the Close glyph), and Linux round caption buttons now ease hover and press fills over libadwaita's 200 ms `ease-out-quad` curve with proportional mid-flight reversal.

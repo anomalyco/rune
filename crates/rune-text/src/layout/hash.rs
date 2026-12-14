@@ -1,14 +1,18 @@
+#![forbid(unsafe_code)]
 //! The shaped-layout caches' keys. A text is hashed once per commit into its shape key (see
 //! [`crate::el::TextSpec`]), and each width it breaks at only mixes that key with the width, so
 //! measuring and re-breaking a long paragraph doesn't rehash its bytes.
 use std::hash::{Hash, Hasher};
 
-use crate::{CertifiedSpans, InlineBoxRun, LineHeightMode, PillChip, Span, SpanBoxRun, SpanProof, SpanStyle};
+use crate::{
+    CertifiedSpans, InlineBoxRun, LineHeightMode, PillChip, Span, SpanBoxRun, SpanProof, SpanStyle,
+};
 use rune_core::tok::{OpticalSize, TextStyle};
 
-/// A fast, non-cryptographic hasher: bytes go through `rustc_hash`'s string hash and each word
-/// through a folded multiply, as foldhash and wyhash mix. Keys are 64 bits and never leave the
-/// process, so it needs to avoid accidental collisions, not adversarial ones.
+/// A fast, non-cryptographic hasher: byte slices run through a 4-lane parallel folded-multiply
+/// loop (two independent 128-bit widening multiplies per 32-byte chunk) and scalar words mix
+/// through SplitMix64. Keys are 64 bits and never leave the process, so it needs to avoid
+/// accidental collisions, not adversarial ones.
 #[derive(Default)]
 pub(crate) struct KeyHasher(u64);
 
@@ -16,6 +20,10 @@ const SEED: u64 = 0x243f_6a88_85a3_08d3;
 const STYLE_K0: u64 = 0x9e37_79b9_7f4a_7c15;
 const STYLE_K1: u64 = 0xbf58_476d_1ce4_e5b9;
 const STYLE_K2: u64 = 0x94d0_49bb_1331_11eb;
+const HASH_K0: u64 = 0xa076_1d64_78bd_642f;
+const HASH_K1: u64 = 0xe703_7ed1_a0b4_28db;
+const HASH_K2: u64 = 0x8ebc_6af0_9c88_c6e3;
+const HASH_K3: u64 = 0x5899_65cc_7537_4cc3;
 
 /// Bijective 64-bit SplitMix64 (Stafford Mix13) avalanche permutation: strictly invertible so
 /// single-word differences never fold-collide and carry-based additions break XOR linearity.
@@ -28,32 +36,125 @@ fn mix64(mut x: u64) -> u64 {
     x ^ (x >> 31)
 }
 
+/// 64×64 -> 128-bit widening multiply folded by XORing low and high halves.
+#[inline(always)]
+fn folded_mul(a: u64, b: u64) -> u64 {
+    let prod = (a as u128).wrapping_mul(b as u128);
+    (prod as u64) ^ ((prod >> 64) as u64)
+}
+
+#[inline(always)]
+fn read_u64_le(bytes: &[u8], offset: usize) -> u64 {
+    u64::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap())
+}
+
+#[inline(always)]
+fn read_u32_le(bytes: &[u8], offset: usize) -> u32 {
+    u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
+}
+
 impl Hasher for KeyHasher {
     #[inline(always)]
     fn write(&mut self, bytes: &[u8]) {
-        let mut fx = rustc_hash::FxHasher::default();
-        fx.write(bytes);
-        self.write_u64(fx.finish() ^ bytes.len() as u64);
+        let len = bytes.len();
+        if len <= 16 {
+            let (a, b) = if len >= 8 {
+                (read_u64_le(bytes, 0), read_u64_le(bytes, len - 8))
+            } else if len >= 4 {
+                (
+                    read_u32_le(bytes, 0) as u64,
+                    read_u32_le(bytes, len - 4) as u64,
+                )
+            } else if len > 0 {
+                (
+                    ((bytes[0] as u64) << 16)
+                        | ((bytes[len >> 1] as u64) << 8)
+                        | (bytes[len - 1] as u64),
+                    0,
+                )
+            } else {
+                (0, 0)
+            };
+            let s = self.0;
+            self.0 = folded_mul(s ^ a ^ HASH_K0, b.wrapping_add(HASH_K1) ^ (len as u64))
+                ^ s.rotate_left(27)
+                    .wrapping_add(a.wrapping_add(b.rotate_left(13)));
+            return;
+        }
+        let mut s0 = self.0 ^ HASH_K0;
+        let mut s1 = self.0.wrapping_add(HASH_K1);
+        let mut chunks = bytes.chunks_exact(32);
+        for chunk in &mut chunks {
+            let w0 = read_u64_le(chunk, 0);
+            let w1 = read_u64_le(chunk, 8);
+            let w2 = read_u64_le(chunk, 16);
+            let w3 = read_u64_le(chunk, 24);
+            s0 = folded_mul(w0 ^ s0, w1.wrapping_add(HASH_K2))
+                ^ s0.rotate_left(27)
+                    .wrapping_add(w0.wrapping_add(w1.rotate_left(13)));
+            s1 = folded_mul(w2 ^ s1, w3.wrapping_add(HASH_K3))
+                ^ s1.rotate_left(31)
+                    .wrapping_add(w2.wrapping_add(w3.rotate_left(17)));
+        }
+        let rem = chunks.remainder();
+        let rlen = rem.len();
+        if rlen >= 17 {
+            let w0 = read_u64_le(rem, 0);
+            let w1 = read_u64_le(rem, 8);
+            let w2 = read_u64_le(rem, rlen - 16);
+            let w3 = read_u64_le(rem, rlen - 8);
+            s0 = folded_mul(w0 ^ s0, w1.wrapping_add(HASH_K2))
+                ^ s0.rotate_left(27)
+                    .wrapping_add(w0.wrapping_add(w1.rotate_left(13)));
+            s1 = folded_mul(w2 ^ s1, w3.wrapping_add(HASH_K3))
+                ^ s1.rotate_left(31)
+                    .wrapping_add(w2.wrapping_add(w3.rotate_left(17)));
+        } else if rlen > 0 {
+            let tail = &bytes[len - 16..];
+            let t0 = read_u64_le(tail, 0);
+            let t1 = read_u64_le(tail, 8);
+            s0 = folded_mul(s0 ^ t0, HASH_K2) ^ s0.rotate_left(27).wrapping_add(t0);
+            s1 = folded_mul(s1 ^ t1, HASH_K3) ^ s1.rotate_left(31).wrapping_add(t1);
+        }
+        self.0 = folded_mul(s0 ^ (len as u64), HASH_K2)
+            ^ folded_mul(s1 ^ HASH_K1, HASH_K3)
+            ^ s0.rotate_left(19).wrapping_add(s1);
     }
     #[inline(always)]
-    fn write_u8(&mut self, i: u8) { self.write_u64(i as u64) }
+    fn write_u8(&mut self, i: u8) {
+        self.write_u64(i as u64)
+    }
     #[inline(always)]
-    fn write_u16(&mut self, i: u16) { self.write_u64(i as u64) }
+    fn write_u16(&mut self, i: u16) {
+        self.write_u64(i as u64)
+    }
     #[inline(always)]
-    fn write_u32(&mut self, i: u32) { self.write_u64(i as u64) }
+    fn write_u32(&mut self, i: u32) {
+        self.write_u64(i as u64)
+    }
     #[inline(always)]
-    fn write_usize(&mut self, i: usize) { self.write_u64(i as u64) }
+    fn write_usize(&mut self, i: usize) {
+        self.write_u64(i as u64)
+    }
     #[inline(always)]
     fn write_u64(&mut self, i: u64) {
         self.0 = mix64(self.0.wrapping_add(SEED) ^ i);
     }
     #[inline(always)]
-    fn finish(&self) -> u64 { self.0 }
+    fn finish(&self) -> u64 {
+        self.0
+    }
 }
 
 /// A key of `text` in `style` at `scale`, with `width` when given (see [`shape_key`]).
 /// Colour-only spans resolve at glyph emission and do not enter the key.
-pub fn text_hash(text: &str, spans: &[Span], style: TextStyle, scale: f32, width: Option<f32>) -> u64 {
+pub fn text_hash(
+    text: &str,
+    spans: &[Span],
+    style: TextStyle,
+    scale: f32,
+    width: Option<f32>,
+) -> u64 {
     text_hash_with_proof(text, spans, SpanProof::UNCERTIFIED, style, scale, width)
 }
 
@@ -69,7 +170,7 @@ pub fn text_hash_certified(
     text_hash_with_proof(text, spans.as_slice(), spans.proof(), style, scale, width)
 }
 
-#[inline]
+#[inline(always)]
 pub(crate) fn text_hash_with_proof(
     text: &str,
     spans: &[Span],
@@ -142,7 +243,7 @@ pub(crate) fn text_hash_with_proof(
 
 /// Computes `(raw_shape_key, shape_key, break_key)` for a plain (`spans.is_empty()`,
 /// `Alignment::Start`, `BaseDirection::Auto`) `layout_rich` call without constructing `TextInput`.
-#[inline]
+#[inline(always)]
 pub(crate) fn plain_layout_keys(
     text: &str,
     style: TextStyle,
@@ -165,8 +266,23 @@ pub(crate) fn plain_layout_keys(
 
 /// What shaping depends on: the text, its spans, style and scale, overflow-wrap and pills.
 #[doc(hidden)]
-pub fn shape_key(text: &str, spans: &[Span], style: TextStyle, scale: f32, wrap_anywhere: bool, pills: &[PillChip]) -> u64 {
-    shape_key_with_proof(text, spans, SpanProof::UNCERTIFIED, style, scale, wrap_anywhere, pills)
+pub fn shape_key(
+    text: &str,
+    spans: &[Span],
+    style: TextStyle,
+    scale: f32,
+    wrap_anywhere: bool,
+    pills: &[PillChip],
+) -> u64 {
+    shape_key_with_proof(
+        text,
+        spans,
+        SpanProof::UNCERTIFIED,
+        style,
+        scale,
+        wrap_anywhere,
+        pills,
+    )
 }
 
 /// Like [`shape_key`], binding `spans` and its internally-proven [`SpanProof`] together so
@@ -180,7 +296,15 @@ pub fn shape_key_certified(
     wrap_anywhere: bool,
     pills: &[PillChip],
 ) -> u64 {
-    shape_key_with_proof(text, spans.as_slice(), spans.proof(), style, scale, wrap_anywhere, pills)
+    shape_key_with_proof(
+        text,
+        spans.as_slice(),
+        spans.proof(),
+        style,
+        scale,
+        wrap_anywhere,
+        pills,
+    )
 }
 
 pub(crate) fn shape_key_with_proof(
@@ -216,7 +340,13 @@ pub(crate) fn hash_pill_layout(p: &PillChip, h: &mut impl Hasher) {
         p.has_lead_visual(),
         p.pad_x.map(nonneg_bits),
         p.margin_x.map(nonneg_bits),
-        p.bare.as_ref().map(|b| (b.size.to_bits(), b.gap.to_bits(), b.replace.as_ref().map(replace))),
+        p.bare.as_ref().map(|b| {
+            (
+                b.size.to_bits(),
+                b.gap.to_bits(),
+                b.replace.as_ref().map(replace),
+            )
+        }),
     )
         .hash(h);
 }
@@ -232,7 +362,13 @@ pub fn mix_span_boxes(key: u64, span_boxes: &[SpanBoxRun]) -> u64 {
     (key, 0x7370_616e_626f_7801u64).hash(&mut h);
     for b in span_boxes {
         if b.style.has_padding() {
-            (b.start, b.end, b.style.pad_left().to_bits(), b.style.pad_right().to_bits()).hash(&mut h);
+            (
+                b.start,
+                b.end,
+                b.style.pad_left().to_bits(),
+                b.style.pad_right().to_bits(),
+            )
+                .hash(&mut h);
         }
     }
     h.finish()
@@ -271,12 +407,18 @@ pub fn mix_element_features(key: u64, features: &[([u8; 4], u16)]) -> u64 {
 /// Mixes per-font-family default OpenType features into a [`shape_key`]. Returns `key` unchanged
 /// when empty, keeping plain text keys bit-identical.
 #[doc(hidden)]
-pub fn mix_family_features(key: u64, features: &crate::fonts::family_features::FamilyFeatureMap) -> u64 {
-    mix_family_features_hash(key, crate::fonts::family_features::family_features_map_hash(features))
+pub fn mix_family_features(
+    key: u64,
+    features: &crate::fonts::family_features::FamilyFeatureMap,
+) -> u64 {
+    mix_family_features_hash(
+        key,
+        crate::fonts::family_features::family_features_map_hash(features),
+    )
 }
 
 /// Mixes a precomputed per-family feature map hash (`0` when empty) into `key`.
-#[inline]
+#[inline(always)]
 pub(crate) fn mix_family_features_hash(key: u64, map_hash: u64) -> u64 {
     if map_hash == 0 {
         return key;
@@ -380,12 +522,16 @@ pub fn directed(key: u64, base: parley::BaseDirection) -> u64 {
 /// Returns `key` unchanged when `byte_order` is false.
 #[doc(hidden)]
 pub fn byte_ordered(key: u64, byte_order: bool) -> u64 {
-    if byte_order { key ^ 0x510e_527f_ade6_82d1 } else { key }
+    if byte_order {
+        key ^ 0x510e_527f_ade6_82d1
+    } else {
+        key
+    }
 }
 
 /// A shaping broken at `max_width`, aligned and block-, first-line-, or hanging-indented: the
 /// shape key itself when the layout is unwrapped, start-aligned and unindented.
-#[inline]
+#[inline(always)]
 pub(crate) fn break_key(
     shape: u64,
     max_width: Option<f32>,
@@ -440,7 +586,11 @@ pub fn mix_line_layouts(key: u64, layouts: &[crate::LineLayout]) -> u64 {
 
 /// Mixes non-default [`CodeBlockLayout`] settings into a [`break_key`] when `blocks` contains
 /// [`crate::Block::Code`]. Returns `key` unchanged otherwise.
-pub(crate) fn mix_code_block(key: u64, code_block: crate::CodeBlockLayout, blocks: Option<&[crate::Block]>) -> u64 {
+pub(crate) fn mix_code_block(
+    key: u64,
+    code_block: crate::CodeBlockLayout,
+    blocks: Option<&[crate::Block]>,
+) -> u64 {
     if code_block.is_default() || blocks.is_none_or(|b| !b.contains(&crate::Block::Code)) {
         return key;
     }
@@ -478,3 +628,7 @@ pub(super) fn run_key(run: u64, style: TextStyle, scale: f32) -> u64 {
     (run, text_hash("", &[], style, scale, None)).hash(&mut h);
     h.finish()
 }
+
+#[cfg(test)]
+#[path = "hash_tests.rs"]
+mod tests;

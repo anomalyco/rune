@@ -109,18 +109,21 @@ pub struct ImagePage {
     pub(crate) source_live: Option<std::sync::Weak<crate::pixels::FrameInner>>,
     /// Latest `Slot::upload_rev` for standalone/block single-slot pages (O(1) slot-tag sync).
     pub(crate) source_upload_rev: u64,
-    /// True once `free_rect` has freed any slot on this shelf page since creation/reset.
+    /// Legacy flag retained for `shelf::tail` construction; disjointness now uses per-span
+    /// `freed_after` timestamps inside `self.shelves`.
+    #[allow(dead_code)]
     pub(crate) has_freed_since_reset: bool,
 }
 
 impl ImagePage {
-    fn initial_size(w: u32, h: u32) -> (u32, u32) {
+    fn initial_size_for(w: u32, h: u32, full_shelf: bool) -> (u32, u32) {
         if w > IMAGE_ATLAS_SIZE || h > IMAGE_ATLAS_SIZE { (w, h) }
+        else if full_shelf { (IMAGE_ATLAS_SIZE, IMAGE_ATLAS_SIZE) }
         else { (IMAGE_ATLAS_SIZE, h.next_power_of_two().max(IMAGE_PAGE_START_ROWS)) }
     }
 
-    pub(crate) fn initial_bytes(w: u32, h: u32) -> usize {
-        let (pw, ph) = Self::initial_size(w, h);
+    pub(crate) fn initial_bytes_for(w: u32, h: u32, full_shelf: bool) -> usize {
+        let (pw, ph) = Self::initial_size_for(w, h, full_shelf);
         (pw as usize).saturating_mul(ph as usize).saturating_mul(4)
     }
 
@@ -298,8 +301,15 @@ impl ImagePage {
     /// `IMAGE_ATLAS_SIZE`: a window that shows a few icons holds 256 KiB of it, not 4 MiB.
     /// In GPU-backed mode (`retain_cpu == false`), `data` stays empty (0 bytes) and dirty
     /// rectangles upload directly from `Pixels`.
+    #[cfg(test)]
     pub(crate) fn new(w: u32, h: u32, retain_cpu: bool) -> Self {
-        let (width, height) = Self::initial_size(w, h);
+        Self::new_with_shelf_rows(w, h, retain_cpu, false)
+    }
+
+    /// Creates a shelf or oversized page; when `full_shelf` is true (2nd+ shelf page once page 0
+    /// has already filled), allocates all `IMAGE_ATLAS_SIZE` rows upfront to avoid growth spikes.
+    pub(crate) fn new_with_shelf_rows(w: u32, h: u32, retain_cpu: bool, full_shelf: bool) -> Self {
+        let (width, height) = Self::initial_size_for(w, h, full_shelf);
         let page_id = next_page_id();
         Self {
             width,
@@ -565,7 +575,7 @@ impl ImagePage {
     }
 
     pub(crate) fn reset_shelves(&mut self) {
-        self.shelves.reset();
+        self.shelves.reset_with_current_serial();
         self.has_freed_since_reset = false;
         self.pending.clear();
         self.gpu_uploaded = false;
@@ -697,6 +707,7 @@ impl ImagePage {
                 self.data.truncate(self.width as usize * self.height as usize * 4);
                 self.data.shrink_to_fit();
             }
+            self.shelves.reset_virgin_after_recreate();
             self.full_upload = true;
             self.resized = false;
             self.gpu_uploaded = false;
@@ -732,17 +743,17 @@ impl ImagePage {
         shrunk
     }
 
-    pub(crate) fn allocate_below(&mut self, w: u32, h: u32, max_y: u32) -> Option<(u32, u32)> {
+    pub(crate) fn allocate_below(&mut self, w: u32, h: u32, max_y: u32) -> Option<(u32, u32, bool)> {
         if !self.active || !self.is_shelf() { return None; }
-        self.shelves.alloc_shelf_below(w, h, max_y)
+        self.shelves.alloc_shelf_below_checked(w, h, max_y, self.data.is_empty())
     }
 
-    pub(crate) fn allocate(&mut self, w: u32, h: u32) -> Option<(u32, u32)> {
+    pub(crate) fn allocate(&mut self, w: u32, h: u32) -> Option<(u32, u32, bool)> {
         if !self.active || self.is_standalone_image() || self.is_tail_page() { return None; }
         if !self.is_shelf() {
-            return self.shelves.alloc_standalone(self.width, self.height, w, h);
+            return self.shelves.alloc_standalone_checked(self.width, self.height, w, h);
         }
-        let at = self.shelves.alloc_shelf(w, h)?;
+        let at = self.shelves.alloc_shelf_checked(w, h, self.data.is_empty())?;
         if self.shelves.used_rows() > self.height {
             self.height = self.shelves.used_rows().next_power_of_two().min(IMAGE_ATLAS_SIZE);
             if !self.data.is_empty() {

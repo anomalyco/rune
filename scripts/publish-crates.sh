@@ -164,8 +164,8 @@ CRATES=(
   "crates/rune-motion|rune-motion|rune-ui-motion|rune_ui_motion|MIT"
   "crates/rune-justify|rune-justify|rune-ui-justify|rune_ui_justify|MIT"
   "crates/rune-staging|rune-staging|rune-ui-staging|rune_ui_staging|MIT"
-  "crates/rune-taffy|rune-taffy|rune-ui-taffy|rune_ui_taffy|MIT"
   "crates/procwatch|procwatch|rune-ui-procwatch|rune_ui_procwatch|MIT"
+  "crates/rune-taffy|rune-taffy|rune-ui-taffy|rune_ui_taffy|MIT"
   "vendor/tiny-skia-path|rune-tiny-skia-path|rune-ui-tiny-skia-path|rune_ui_tiny_skia_path|BSD-3-Clause"
   "vendor/accesskit_atspi_common|rune-accesskit-atspi-common|rune-ui-accesskit-atspi-common|accesskit_atspi_common|MIT OR Apache-2.0"
   "vendor/accesskit_macos|rune-accesskit-macos|rune-ui-accesskit-macos|accesskit_macos|MIT OR Apache-2.0"
@@ -270,9 +270,10 @@ else
   exit 1
 fi
 
-# 2. Copy default fonts and OFL licenses into staged crates/rune-text/assets/
-#    and rewrite include_bytes! paths in default_fonts.rs.
-echo "==> Copying default fonts into staged rune-ui-text"
+# 2. Verify crate-local default fonts and OFL licenses in crates/rune-text/assets/
+#    exist and match crates/rune/assets/ byte-for-byte, and verify default_fonts.rs
+#    uses crate-local paths.
+echo "==> Verifying crate-local default fonts in staged rune-ui-text"
 FONT_FILES=(
   "Inter-Regular.ttf"
   "Inter-Medium.ttf"
@@ -280,36 +281,33 @@ FONT_FILES=(
   "IBMPlexMono-Regular.ttf"
   "Inter-LICENSE.txt"
   "IBMPlexMono-LICENSE.txt"
+  "web/Inter-Regular.ttf"
+  "web/Inter-Medium.ttf"
+  "web/Inter-SemiBold.ttf"
   "web/first/Inter-Regular.ttf"
   "web/first/Inter-Medium.ttf"
   "web/first/Inter-SemiBold.ttf"
 )
-mkdir -p "$SRC/crates/rune-text/assets/web/first"
 for rel in "${FONT_FILES[@]}"; do
   src_f="$SRC/crates/rune/assets/$rel"
   dst_f="$SRC/crates/rune-text/assets/$rel"
   [ -f "$src_f" ] || { printf 'error: expected font asset missing at %s: %s\n' "$SHORT_SHA" "$rel" >&2; exit 1; }
-  cp "$src_f" "$dst_f"
+  [ -f "$dst_f" ] || { printf 'error: expected crate-local rune-text font asset missing at %s: %s\n' "$SHORT_SHA" "$rel" >&2; exit 1; }
+  if ! cmp -s "$src_f" "$dst_f"; then
+    printf 'error: crates/rune-text/assets/%s differs from crates/rune/assets/%s at %s\n' "$rel" "$rel" "$SHORT_SHA" >&2
+    exit 1
+  fi
 done
 
 DEFAULT_FONTS_RS="$SRC/crates/rune-text/src/fonts/default_fonts.rs"
 [ -f "$DEFAULT_FONTS_RS" ] || { echo "error: missing crates/rune-text/src/fonts/default_fonts.rs" >&2; exit 1; }
-awk '
-  {
-    sub(/\r$/, "")
-    gsub(/include_bytes!\("..\/..\/..\/rune\/assets\//, "include_bytes!(\"../../assets/")
-    print
-  }
-' "$DEFAULT_FONTS_RS" > "$DEFAULT_FONTS_RS.tmp"
-mv "$DEFAULT_FONTS_RS.tmp" "$DEFAULT_FONTS_RS"
-
 if grep -q '../../../rune/assets/' "$DEFAULT_FONTS_RS"; then
   echo "error: leftover ../../../rune/assets/ path in staged default_fonts.rs" >&2
   exit 1
 fi
-rewritten_count="$(grep -c 'include_bytes!("../../assets/' "$DEFAULT_FONTS_RS" || true)"
-if [ "$rewritten_count" -lt 7 ]; then
-  printf 'error: expected at least 7 rewritten font include_bytes! paths, found %s\n' "$rewritten_count" >&2
+local_font_count="$(grep -c 'include_bytes!("../../assets/' "$DEFAULT_FONTS_RS" || true)"
+if [ "$local_font_count" -lt 7 ]; then
+  printf 'error: expected at least 7 crate-local font include_bytes! paths, found %s\n' "$local_font_count" >&2
   exit 1
 fi
 

@@ -4,7 +4,7 @@
 
 use std::rc::Rc;
 
-use rune::{Cursor, El, StateAccess, TextStyle, Tx, TxHandler, el, icon};
+use rune::{Cursor, El, MotionIntent, Spring, StateAccess, TextStyle, Tx, TxHandler, el, icon};
 
 use crate::Kit;
 
@@ -104,6 +104,9 @@ pub(in crate::code_editor) fn build_fold_controls(
             .size(FOLD_LANE_WIDTH, m.height)
             .center()
             .radius(k.radius_xs().min(2.0))
+            .motion(Spring::NONE)
+            .motion_intent(MotionIntent::STEP)
+            .transition(rune::Transition::none())
             .child(icon(glyph, glyph_size).color(tint).a11y_hidden());
         if !disabled && let Some(cb) = on_toggle {
             let cb = cb.clone();
@@ -113,7 +116,11 @@ pub(in crate::code_editor) fn build_fold_controls(
                 .press_on_return()
                 .cursor(Cursor::Pointer)
                 .hover_fill(k.c.hover)
-                .on_press(TxHandler::from_erased(move |s, tx| cb(s, start_line, tx)));
+                .on_press(TxHandler::from_erased(move |s, tx| {
+                    // Step fold layout atomically with `MotionIntent::STEP`; `cb` can opt in via `tx.animated()`.
+                    tx.instant();
+                    cb(s, start_line, tx);
+                }));
         } else if !disabled && block_pointer {
             btn = btn.hit().preserve_focus_on_press(true).cursor(Cursor::Default);
         }

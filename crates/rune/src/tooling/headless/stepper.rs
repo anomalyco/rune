@@ -1,40 +1,35 @@
 //! Pull-based deterministic headless frame stepper ([`HeadlessStepper`]) with synchronous raw RGBA
 //! readback and structured per-pass CPU/GPU timing capture.
 
-#[path = "stepper/frame.rs"]
-mod frame;
-#[cfg(test)]
-#[path = "stepper/sinks_tests.rs"]
-mod sinks_tests;
-
-use std::cell::RefCell;
-use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
 
 use crate::app::App;
-use crate::compose::Compositor;
-use crate::el::Tx;
-use crate::frame::encoded::FrameReports;
-use crate::frame::stage::{HostObservability, StageRegistration, new_host_observability};
-use crate::render::surface_alpha::AlphaSurface;
-use crate::render::{Gpu, OFFSCREEN_FORMAT, OFFSCREEN_FORMAT_LINEAR, Offscreen, Renderer};
-use crate::runtime::{Env, Runtime};
-use crate::tooling::record::decode_readback_to_srgb_rgba8;
-use crate::tooling::{CaptureEncode, FrameSink};
+use crate::render::Gpu;
 
-use super::HeadlessWake;
-use super::capture::clamped_dims_px;
-use super::gpu_sink::{
-    CapturePlan, GpuSinkDriver, make_headless_target_with_binding, resolve_capture_plan,
+use super::rgba::HeadlessStepperConfig;
+
+#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
+use std::{cell::RefCell, rc::Rc, time::Duration};
+#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
+use crate::{
+    compose::Compositor,
+    el::Tx,
+    frame::{encoded::FrameReports, stage::HostObservability},
+    render::{
+        OFFSCREEN_FORMAT, OFFSCREEN_FORMAT_LINEAR, Offscreen, Renderer, surface_alpha::AlphaSurface,
+    },
+    runtime::{Env, Runtime},
+    tooling::{CaptureEncode, FrameSink},
 };
-use super::rgba::{
-    HeadlessPixelFormat, HeadlessStepperConfig, LinearRgbaFrame, RgbaFrame,
-    decode_raw_to_linear_f32,
+#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
+use super::{
+    HeadlessWake,
+    gpu_sink::{CapturePlan, GpuSinkDriver, resolve_capture_plan},
+    rgba::{HeadlessPixelFormat, LinearRgbaFrame, RgbaFrame},
+    timings::{PassTimings, StageAccumulator},
 };
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test)))]
 use super::timings::GpuTimer;
-use super::timings::{PassTimings, StageAccumulator};
 
 /// Pull-based deterministic headless frame stepper with synchronous raw RGBA readback and
 /// structured per-pass CPU/GPU timing export.
@@ -44,6 +39,7 @@ use super::timings::{PassTimings, StageAccumulator};
 /// harnesses, and deterministic performance benchmarks can step frames explicitly, settle pending
 /// layout and async work, read uncompressed RGBA pixels without PNG/JPEG compression, and inspect
 /// or export [`PassTimings`] as JSON.
+#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
 pub struct HeadlessStepper<S: 'static> {
     rt: Box<Runtime<S>>,
     shared: Arc<crate::app::Shared<S>>,
@@ -87,18 +83,16 @@ pub struct HeadlessStepper<S: 'static> {
     pub(super) record_history: bool,
 }
 
+#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
 impl<S: 'static> Drop for HeadlessStepper<S> {
     fn drop(&mut self) {
-        if !self.sink_failed {
-            if let Some(driver) = self.gpu_sink.take() {
-                drop(driver.finish_all(&self.gpu.device));
-            }
-            if let Some(mut sink) = self.frame_sink.take()
-                && self.frame_sink_used
-            {
-                drop(sink.finish());
-            }
-        }
+        core::drop_sinks_core(
+            self.sink_failed,
+            &mut self.gpu_sink,
+            &mut self.frame_sink,
+            self.frame_sink_used,
+            &self.gpu.device,
+        );
         if let Some(mut comp) = self.comp.take() {
             comp.release_gpu();
         }
@@ -108,11 +102,13 @@ impl<S: 'static> Drop for HeadlessStepper<S> {
 impl<S: 'static> App<S> {
     /// Builds a pull-based deterministic [`HeadlessStepper`] for this app, creating a headless
     /// GPU device (or adopting [`App::with_gpu`] when provided).
+    #[inline]
     pub fn headless_stepper(self, config: HeadlessStepperConfig) -> Result<HeadlessStepper<S>, String> {
         HeadlessStepper::new(self, config)
     }
 
     /// Builds a pull-based deterministic [`HeadlessStepper`] sharing an existing [`Arc<Gpu>`].
+    #[inline]
     pub fn headless_stepper_with_gpu(
         self,
         gpu: Arc<Gpu>,
@@ -122,6 +118,25 @@ impl<S: 'static> App<S> {
     }
 }
 
+#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
+#[path = "stepper/core.rs"]
+mod core;
+#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
+#[path = "stepper/frame.rs"]
+mod frame;
+#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
+#[path = "stepper/render.rs"]
+mod render;
+#[cfg(test)]
+#[path = "stepper/sinks_tests.rs"]
+mod sinks_tests;
+#[cfg(not(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test)))]
+#[path = "stepper/stub.rs"]
+mod stub;
+#[cfg(not(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test)))]
+pub use stub::HeadlessStepper;
+
+#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
 impl<S: 'static> HeadlessStepper<S> {
     /// Creates a new deterministic headless stepper, using the app's [`App::with_gpu`] device if
     /// installed or creating a fresh headless [`Gpu`] device.
@@ -130,29 +145,18 @@ impl<S: 'static> HeadlessStepper<S> {
         if let Some(gpu) = app.gpu.take() {
             return Self::with_gpu(app, Arc::new(gpu), config);
         }
-        let gpu_sink = app
-            .gpu_frame_sink
-            .take()
-            .map(|sink| GpuSinkDriver::try_new(sink, 1))
-            .transpose()?;
-        let plan = resolve_stepper_capture_plan(gpu_sink.as_ref(), config.pixel_format, None);
-        let comp_features = app.compositor.as_ref().map_or(wgpu::Features::empty(), |c| c.features());
-        #[cfg(not(target_arch = "wasm32"))]
-        let features = if config.gpu_timestamps && app.compositor.is_some() {
-            comp_features
-                | wgpu::Features::TIMESTAMP_QUERY
-                | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS
-        } else {
-            comp_features
-        };
-        #[cfg(target_arch = "wasm32")]
-        let features = comp_features;
-        let (gpu, renderer) = Gpu::for_headless_setup(features, |gpu| {
-            Renderer::try_new_classified(&gpu.device, plan.render_format)
-                .map_err(crate::render::SurfaceSetupError::from_shader)
-        })
-        .map_err(|e| e.message)?;
-        Self::build(app, Arc::new(gpu), Some(renderer), gpu_sink, config)
+        let gpu_sink = core::take_gpu_sink_core(app.gpu_frame_sink.take())?;
+        let comp_features = app
+            .compositor
+            .as_ref()
+            .map_or(wgpu::Features::empty(), |c| c.features());
+        let (gpu, renderer) = core::create_headless_gpu_and_renderer(
+            gpu_sink.as_ref(),
+            &config,
+            comp_features,
+            app.compositor.is_some(),
+        )?;
+        Self::build(app, gpu, Some(renderer), gpu_sink, config)
     }
 
     /// Creates a new deterministic headless stepper reusing an existing [`Arc<Gpu>`].
@@ -161,15 +165,8 @@ impl<S: 'static> HeadlessStepper<S> {
         gpu: Arc<Gpu>,
         config: HeadlessStepperConfig,
     ) -> Result<Self, String> {
-        config.validate()?;
-        if gpu.is_lost() {
-            return Err("the provided GPU device was lost before headless stepping started".into());
-        }
-        let gpu_sink = app
-            .gpu_frame_sink
-            .take()
-            .map(|sink| GpuSinkDriver::try_new(sink, 1))
-            .transpose()?;
+        core::validate_existing_gpu(&config, &gpu)?;
+        let gpu_sink = core::take_gpu_sink_core(app.gpu_frame_sink.take())?;
         Self::build(app, gpu, None, gpu_sink, config)
     }
 
@@ -181,11 +178,7 @@ impl<S: 'static> HeadlessStepper<S> {
         config: HeadlessStepperConfig,
     ) -> Result<Self, String> {
         let size = config.size.unwrap_or(app.spec.size);
-        if !size.0.is_finite() || !size.1.is_finite() || size.0 <= 0.0 || size.1 <= 0.0 {
-            return Err(bad_viewport(size));
-        }
-        let max_dim = gpu.device.limits().max_texture_dimension_2d;
-        let (wp, hp) = clamped_dims_px(size, config.scale, max_dim);
+        let (wp, hp) = core::validated_dims_px(size, config.scale, &gpu)?;
         let transparent = config.transparent || app.window_options.transparent;
         let (chrome, titlebar, borderless) = (app.chrome, app.titlebar, app.window_options.borderless);
         let (fit_height, resize_anchor, color_scheme) =
@@ -196,29 +189,9 @@ impl<S: 'static> HeadlessStepper<S> {
         let window_key = app.primary_window_key().to_owned();
         let on_ready = if config.run_on_ready { app.on_ready.take() } else { None };
         let on_frame_encoded = app.on_frame_encoded.take();
-        let mut user_obs = app.observability.take();
-        let stage_acc = Rc::new(RefCell::new(StageAccumulator::default()));
-        let acc_hook = Rc::clone(&stage_acc);
-        let mut prev_stage = user_obs.on_frame_stage.take();
-        user_obs.on_frame_stage = Some(StageRegistration {
-            gate: None,
-            hook: Box::new(move |ev| {
-                acc_hook.borrow_mut().observe(ev);
-                if let Some(prev) = prev_stage.as_mut()
-                    && prev.gate.as_ref().is_none_or(crate::FrameGate::enabled)
-                {
-                    (prev.hook)(ev);
-                }
-            }),
-        });
-        let observability = new_host_observability(user_obs, Some(&window_key));
-        let mut reports = FrameReports::with_observability(
-            on_frame_encoded,
-            observability.wants_stages(),
-            observability.observation_slot(),
-            Some(&window_key),
-        );
-        reports.set_refresh(Some(config.fps));
+        let user_obs = app.observability.take();
+        let (stage_acc, observability, reports) =
+            core::setup_observability_core(user_obs, on_frame_encoded, &window_key, config.fps);
 
         crate::credentials::note_headless_runtime();
         let wake = HeadlessWake::default();
@@ -233,58 +206,68 @@ impl<S: 'static> HeadlessStepper<S> {
             wake.waker(),
             Some(runtime_cfg),
         );
-        let plan = resolve_stepper_capture_plan(gpu_sink.as_ref(), config.pixel_format, None);
-        let target_format = plan.render_format;
-        let srgb_blend = plan.srgb_blend;
-        let hdr_encode = plan.needs_hdr_pass;
-        rt.core_mut().set_window_key(Some(&window_key));
-        rt.core_mut().headless_chrome(chrome, titlebar, borderless);
-        rt.core_mut().transparent = transparent;
-        rt.core_mut().host.set_fit_height(fit_height);
-        rt.core_mut().host.set_color_scheme(color_scheme);
-        rt.core_mut().host.set_resize_anchor(resize_anchor);
-        rt.core_mut().track_marks = comp.is_some();
-        rt.set_srgb_blend(srgb_blend);
-
-        let mut renderer = match prebuilt_renderer {
-            Some(r) => r,
-            None => Renderer::try_new_classified(&gpu.device, target_format).map_err(|e| e.message)?,
-        };
-        renderer.attach_gpu(&gpu);
-        renderer.set_srgb_blend(srgb_blend);
-        renderer.attach_text(&mut rt.core_mut().text.atlas);
-
-        let has_gpu_sink = gpu_sink.is_some();
-        let shutter_active = config.shutter.is_some_and(super::shutter::Shutter::is_active);
-        let target = make_headless_target_with_binding(
-            &gpu.device,
-            wp,
-            hp,
-            target_format,
-            has_gpu_sink,
-            !has_gpu_sink || frame_sink.is_some() || hdr_encode || shutter_active,
-            hdr_encode,
-        );
-        let alpha = transparent.then(|| AlphaSurface::new(&gpu.device, target_format, (wp, hp)));
-        #[cfg(not(target_arch = "wasm32"))]
-        let gpu_timer = config.gpu_timestamps.then(|| GpuTimer::new(&gpu)).flatten();
-        let prev_layer_allocations = renderer.layer_stats().allocations;
+        let setup = core::init_gpu_stepper_core(
+            rt.core_mut(),
+            &gpu,
+            prebuilt_renderer,
+            gpu_sink.as_ref(),
+            frame_sink.is_some(),
+            &config,
+            core::InitStepperCoreArgs {
+                window_key: &window_key,
+                chrome,
+                titlebar,
+                borderless,
+                transparent,
+                fit_height,
+                color_scheme,
+                resize_anchor,
+                has_comp: comp.is_some(),
+                wp,
+                hp,
+            },
+        )?;
 
         Ok(Self {
-            rt, shared, wake, comp, settle_ready, window_key, on_ready, reports, observability, stage_acc,
-            gpu, renderer, target, alpha,
+            rt,
+            shared,
+            wake,
+            comp,
+            settle_ready,
+            window_key,
+            on_ready,
+            reports,
+            observability,
+            stage_acc,
+            gpu,
+            renderer: setup.renderer,
+            target: setup.target,
+            alpha: setup.alpha,
             #[cfg(not(target_arch = "wasm32"))]
-            gpu_timer,
-            frame_sink, frame_sink_used: false, gpu_sink, sink_failed: false, sink_frame_index: 0,
-            config, target_format, size, wp, hp,
-            frame_index: 0, time_s: 0.0, virtual_clock_s: 0.0,
-            shutter_accum: super::shutter::ShutterAccumulator::new(), rendered_any: false,
+            gpu_timer: setup.gpu_timer,
+            frame_sink,
+            frame_sink_used: false,
+            gpu_sink,
+            sink_failed: false,
+            sink_frame_index: 0,
+            config,
+            target_format: setup.target_format,
+            size,
+            wp,
+            hp,
+            frame_index: 0,
+            time_s: 0.0,
+            virtual_clock_s: 0.0,
+            shutter_accum: super::shutter::ShutterAccumulator::new(),
+            rendered_any: false,
             #[cfg(not(target_arch = "wasm32"))]
             target_has_readback_frame: false,
             #[cfg(not(target_arch = "wasm32"))]
             cached_raw_readback: None,
-            last_timings: None, prev_layer_allocations,
-            timings_history: Vec::new(), record_history: false,
+            last_timings: None,
+            prev_layer_allocations: setup.prev_layer_allocations,
+            timings_history: Vec::new(),
+            record_history: false,
         })
     }
 
@@ -400,23 +383,23 @@ impl<S: 'static> HeadlessStepper<S> {
 
     /// Reads back the most recently stepped frame as uncompressed straight sRGB RGBA8 bytes
     /// (`RgbaFrame { width, height, bytes }`) without PNG or JPEG encoding overhead.
+    #[inline]
     pub fn read_rgba_buffer(&mut self) -> Result<RgbaFrame, String> {
         if let Some(frame) = self.read_shutter_rgba() { return Ok(frame); }
         let (format, premultiplied, width, height) =
             (self.target_format, self.alpha.is_none(), self.wp, self.hp);
-        let raw = self.read_raw_target_bytes()?.to_vec();
-        let bytes = decode_readback_to_srgb_rgba8(raw, format, premultiplied);
-        Ok(RgbaFrame { width, height, bytes })
+        let raw = self.read_raw_target_bytes()?;
+        Ok(core::decode_rgba_frame_core(raw, format, premultiplied, width, height))
     }
 
     /// Reads back the most recently stepped frame as uncompressed linear-light RGBA `f32`
     /// channels alongside the raw GPU texture readback bytes.
+    #[inline]
     pub fn read_linear_rgba_buffer(&mut self) -> Result<LinearRgbaFrame, String> {
         if let Some(frame) = self.read_shutter_linear() { return Ok(frame); }
         let (format, width, height) = (self.target_format, self.wp, self.hp);
-        let raw_bytes = self.read_raw_target_bytes()?.to_vec();
-        let rgba = decode_raw_to_linear_f32(&raw_bytes, format);
-        Ok(LinearRgbaFrame { width, height, rgba, raw_bytes, format })
+        let raw = self.read_raw_target_bytes()?;
+        Ok(core::decode_linear_rgba_frame_core(raw, format, width, height))
     }
 
     /// Steps one deterministic frame and immediately reads back its raw RGBA8 buffer and timings.
@@ -427,38 +410,31 @@ impl<S: 'static> HeadlessStepper<S> {
     }
 
     /// Resizes the logical viewport and reallocates the offscreen render target.
+    #[inline]
     pub fn resize(&mut self, size: (f32, f32), scale: f32) -> Result<(), String> {
-        if !size.0.is_finite() || !size.1.is_finite() || size.0 <= 0.0 || size.1 <= 0.0
-            || !scale.is_finite() || scale <= 0.0
-        {
-            return Err(bad_resize(size, scale));
-        }
-        self.config.scale = scale;
-        self.size = size;
-        self.rt.set_viewport(size, scale);
-        let max_dim = self.gpu.device.limits().max_texture_dimension_2d;
-        let (new_wp, new_hp) = clamped_dims_px(size, scale, max_dim);
-        if (new_wp, new_hp) != (self.wp, self.hp) {
-            if let Some(driver) = self.gpu_sink.as_mut()
-                && let Err(err) = driver.finish_in_flight(&self.gpu.device)
-            {
-                self.sink_failed = true;
-                return Err(err);
-            }
-            self.wp = new_wp;
-            self.hp = new_hp;
-            self.target = self.make_target(new_wp, new_hp);
-            if self.alpha.is_some() {
-                self.alpha = Some(AlphaSurface::new(&self.gpu.device, self.target_format, (new_wp, new_hp)));
-            }
-        }
-        self.shutter_accum.clear();
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            self.target_has_readback_frame = false;
-            self.cached_raw_readback = None;
-        }
-        Ok(())
+        let shutter_active = self.active_shutter().is_some();
+        core::resize_stepper_core(
+            self.rt.core_mut(),
+            &self.gpu,
+            &mut self.config,
+            &mut self.size,
+            &mut self.wp,
+            &mut self.hp,
+            &mut self.target,
+            &mut self.alpha,
+            self.target_format,
+            &mut self.gpu_sink,
+            self.frame_sink.is_some(),
+            &mut self.sink_failed,
+            &mut self.shutter_accum,
+            #[cfg(not(target_arch = "wasm32"))]
+            &mut self.target_has_readback_frame,
+            #[cfg(not(target_arch = "wasm32"))]
+            &mut self.cached_raw_readback,
+            shutter_active,
+            size,
+            scale,
+        )
     }
 
     /// Flushes and finalizes any attached [`App::gpu_frame_sink`] and [`App::frame_sink`] once
@@ -467,28 +443,20 @@ impl<S: 'static> HeadlessStepper<S> {
     /// Sinks are left untouched if zero frames were delivered or if an earlier sink callback
     /// returned an error. Dropping the stepper without calling `finish()` also finalizes
     /// unfinished sinks while discarding finish errors.
+    #[inline]
     pub fn finish(mut self) -> Result<(), String> {
         let failed = self.sink_failed;
         self.sink_failed = true;
         let gpu_sink = self.gpu_sink.take();
         let frame_sink = self.frame_sink.take();
-        if failed {
-            return Ok(());
-        }
-        if let Some(driver) = gpu_sink {
-            driver.finish_all(&self.gpu.device)?;
-        }
-        if let Some(mut sink) = frame_sink
-            && self.frame_sink_used
-        {
-            sink.finish()?;
-        }
-        Ok(())
+        core::finish_sinks_core(failed, gpu_sink, frame_sink, self.frame_sink_used, &self.gpu.device)
     }
 
     /// Enables or disables accumulating every rendered frame's [`PassTimings`] into [`Self::timings_history`].
+    #[inline]
     pub fn set_record_history(&mut self, enabled: bool) { self.record_history = enabled; }
     /// Clears recorded [`Self::timings_history`].
+    #[inline]
     pub fn clear_timings_history(&mut self) { self.timings_history.clear(); }
     /// Returns the most recently rendered frame's [`PassTimings`], if any frame has been rendered.
     #[inline]
@@ -499,14 +467,9 @@ impl<S: 'static> HeadlessStepper<S> {
 
     /// Exports recorded [`Self::timings_history`] (or the single [`Self::last_timings`] entry if
     /// history recording is off) as a JSON array string.
+    #[inline]
     pub fn export_timings_json(&self) -> String {
-        if !self.timings_history.is_empty() {
-            PassTimings::export_series_json(&self.timings_history)
-        } else if let Some(last) = self.last_timings.as_ref() {
-            PassTimings::export_series_json(std::slice::from_ref(last))
-        } else {
-            "[]".to_owned()
-        }
+        core::export_timings_json_core(&self.timings_history, self.last_timings.as_ref())
     }
 
     /// Current zero-based frame index.
@@ -540,6 +503,7 @@ impl<S: 'static> HeadlessStepper<S> {
     #[inline]
     pub fn state_mut(&mut self) -> &mut S { &mut self.rt.state }
     /// Runs a state update closure with [`Tx`] against the underlying runtime.
+    #[inline]
     pub fn update(&mut self, f: impl FnOnce(&mut S, &mut Tx)) { self.rt.update(f); }
     /// Borrows the shared [`Gpu`] device.
     #[inline]
@@ -547,15 +511,6 @@ impl<S: 'static> HeadlessStepper<S> {
     /// Borrows the offscreen [`Renderer`].
     #[inline]
     pub fn renderer(&self) -> &Renderer { &self.renderer }
-
-    #[inline]
-    pub(super) fn capture_plan(&self) -> CapturePlan {
-        resolve_stepper_capture_plan(
-            self.gpu_sink.as_ref(),
-            self.config.pixel_format,
-            Some(self.rt.srgb_blend()),
-        )
-    }
 
     #[inline]
     pub(super) fn gpu_encode(&self) -> CaptureEncode {
@@ -567,43 +522,16 @@ impl<S: 'static> HeadlessStepper<S> {
         self.gpu_encode().is_hdr()
     }
 
-    pub(super) fn make_target(&self, width: u32, height: u32) -> Offscreen {
-        let has_gpu_sink = self.gpu_sink.is_some();
-        let hdr_encode = self.has_hdr_gpu_encode();
-        let shutter_active = self.active_shutter().is_some();
-        let with_readback = !has_gpu_sink || self.frame_sink.is_some() || hdr_encode || shutter_active;
-        make_headless_target_with_binding(
-            &self.gpu.device,
-            width,
-            height,
-            self.target_format,
-            has_gpu_sink,
-            with_readback,
-            hdr_encode,
-        )
-    }
-
     #[cfg(not(target_arch = "wasm32"))]
+    #[inline]
     fn read_raw_target_bytes(&mut self) -> Result<&[u8], String> {
-        if !self.rendered_any {
-            return Err("no frame has been rendered yet; call step_frame() or seek_to_time() first".into());
-        }
-        if self.cached_raw_readback.is_none() {
-            if !self.target_has_readback_frame || !self.target.has_readback() {
-                return Err(
-                    "CPU pixel readback is unavailable when rendering directly into a zero-readback GpuFrameSink without a companion FrameSink, HDR encode pass, or shutter"
-                        .into(),
-                );
-            }
-            if self.gpu.is_lost() {
-                return Err("GPU device was lost before pixel readback".into());
-            }
-            let raw = self.target.read(&self.gpu.device);
-            self.cached_raw_readback = Some(raw);
-        }
-        self.cached_raw_readback
-            .as_deref()
-            .ok_or_else(|| "missing cached readback buffer".into())
+        core::read_raw_target_bytes_core(
+            self.rendered_any,
+            self.target_has_readback_frame,
+            &self.target,
+            &self.gpu,
+            &mut self.cached_raw_readback,
+        )
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -612,6 +540,7 @@ impl<S: 'static> HeadlessStepper<S> {
     }
 }
 
+#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
 pub(super) fn resolve_stepper_capture_plan(
     driver: Option<&GpuSinkDriver>,
     pixel_format: HeadlessPixelFormat,
@@ -644,19 +573,39 @@ pub(super) fn resolve_stepper_capture_plan(
 }
 
 // Error text for the per-frame entry points, outlined so their hot paths stay small.
-#[cold] #[inline(never)]
-fn bad_viewport(size: (f32, f32)) -> String {
+#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
+#[cold]
+#[inline(never)]
+pub(super) fn bad_viewport(size: (f32, f32)) -> String {
     format!("headless stepper viewport size must be finite and positive, got ({}, {})", size.0, size.1)
 }
-#[cold] #[inline(never)]
-fn bad_step_dt(dt: f64) -> String { format!("step_by dt must be finite and non-negative, got {dt}") }
-#[cold] #[inline(never)]
-fn seek_back_frame(from: u64, to: u64) -> String { format!("cannot seek backward from frame {from} to frame {to}") }
-#[cold] #[inline(never)]
-fn bad_seek_time(t: f64) -> String { format!("seek_to_time target must be finite and non-negative, got {t}") }
-#[cold] #[inline(never)]
-fn seek_back_time(from: f64, to: f64) -> String { format!("cannot seek backward from {from:.6}s to {to:.6}s") }
-#[cold] #[inline(never)]
-fn bad_resize(size: (f32, f32), scale: f32) -> String {
+#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
+#[cold]
+#[inline(never)]
+fn bad_step_dt(dt: f64) -> String {
+    format!("step_by dt must be finite and non-negative, got {dt}")
+}
+#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
+#[cold]
+#[inline(never)]
+fn seek_back_frame(from: u64, to: u64) -> String {
+    format!("cannot seek backward from frame {from} to frame {to}")
+}
+#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
+#[cold]
+#[inline(never)]
+fn bad_seek_time(t: f64) -> String {
+    format!("seek_to_time target must be finite and non-negative, got {t}")
+}
+#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
+#[cold]
+#[inline(never)]
+fn seek_back_time(from: f64, to: f64) -> String {
+    format!("cannot seek backward from {from:.6}s to {to:.6}s")
+}
+#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
+#[cold]
+#[inline(never)]
+pub(super) fn bad_resize(size: (f32, f32), scale: f32) -> String {
     format!("resize requires finite positive size and scale, got size={size:?}, scale={scale}")
 }

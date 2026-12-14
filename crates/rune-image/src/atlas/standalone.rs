@@ -8,7 +8,7 @@ use crate::gpu_upload::{GpuImageHandle, StandalonePageMeta};
 use crate::pixels::{FrameData, Pixels};
 use crate::place::ImageFilter;
 use crate::shelf::{PendingData, PendingWrite};
-use crate::slots::Slot;
+use crate::slots::{Slot, SlotExposure};
 use crate::{ColorGamut, Decoded, GpuOnlyImage};
 
 /// Snapshot of a standalone RGBA8 still image's CPU mip chain handed to the renderer when no
@@ -153,7 +153,7 @@ impl ImageAtlas {
                     .is_some_and(ImagePage::is_standalone_rgba)
         }) && let Some(old) = self.remove_indexed_slot(&key)
         {
-            if old.touched {
+            if old.exposure.is_touched() {
                 self.deferred_this_frame.push((old.page, old.x, old.y, old.w));
             } else {
                 self.pages[old.page].free_rect(old.x, old.y, old.w);
@@ -177,8 +177,7 @@ impl ImageAtlas {
                     upload_rev: 0,
                     frame: 0,
                     live: Arc::downgrade(&pixels.inner),
-                    shown: false,
-                    touched: false,
+                    exposure: SlotExposure::Cold,
                     last_frame: self.frame,
                     relocate: false,
                     gamut,

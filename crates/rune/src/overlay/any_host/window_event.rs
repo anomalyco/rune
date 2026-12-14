@@ -199,14 +199,14 @@ impl OverlayCore {
                 let live_window = pressed.then(|| core.live_window().cloned()).flatten();
                 let key_commands = live_window
                     .as_ref()
-                    .map(|window| crate::platform::ime::take_key_commands(window))
+                    .map(|window| crate::runtime::hooks::ime_take_key_commands(window))
                     .unwrap_or_default();
                 let queued = if let Some(window) = live_window
-                    && let Some(text) = crate::platform::ime::take_direct_commit(&window)
+                    && let Some(text) = crate::runtime::hooks::ime_take_direct_commit(&window)
                 {
                     let has_on_ime = app.has_on_ime();
                     let mut redraw = host_events::ime(app.rt_mut(), has_on_ime, &window, &mut core.ime, winit::event::Ime::Commit(text)).redraw;
-                    let follow_up = crate::edit::KeyCommands::from_macos_selectors(&key_commands);
+                    let follow_up = crate::runtime::hooks::key_commands_from_macos_selectors(&key_commands);
                     if !follow_up.cmds.is_empty() {
                         app.rt_mut().queue_edit_commands(follow_up);
                         redraw = true;
@@ -215,7 +215,7 @@ impl OverlayCore {
                 } else {
                     let suppress = core.ime.step_dead_key(&event);
                     let commands = if pressed && !suppress {
-                        crate::edit::KeyCommands::from_macos_selectors(&key_commands)
+                        crate::runtime::hooks::key_commands_from_macos_selectors(&key_commands)
                     } else {
                         crate::edit::KeyCommands::default()
                     };

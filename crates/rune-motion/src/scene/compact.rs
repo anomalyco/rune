@@ -7,7 +7,7 @@ use super::storage::{
 };
 use super::{
     Anim, Animatable, Color, FxMap, Handover, NONE, Node, NodeId, Path, Presented, PropId, Rect,
-    Rest, Reveal, Scene, TrackId, Vec2, encode_resting, lanes, prop,
+    Rest, Reveal, Scene, SceneIndex, TrackId, Vec2, encode_resting, lanes, prop,
 };
 
 const IDLE_OUT_CAP: usize = 256;
@@ -65,7 +65,6 @@ impl Scene {
         } else {
             active_live.saturating_mul(2).max(64)
         };
-        let index_floor = total_live.saturating_mul(2).max(64);
 
         // 1. Always safe even during active loops: trim overshot transient and side buffers
         //    without ever erasing unread `out`/`paint_changed` entries.
@@ -100,7 +99,6 @@ impl Scene {
         let nodes_sparse = self.nodes.capacity() > node_floor
             || self.rests.capacity() > node_floor
             || self.free.capacity() > 64
-            || self.index.capacity() > index_floor
             || self.order.capacity() > node_floor
             || self.order_pos.capacity() > node_floor
             || self.dirty_slots.capacity() > node_floor;
@@ -122,7 +120,24 @@ impl Scene {
             let map_slot = |slot: u32| -> u32 {
                 if slot == NONE { NONE } else { remap[slot as usize] }
             };
-            let mut new_index = FxMap::with_capacity_and_hasher(total_live, Default::default());
+            let dense_cap = SceneIndex::dense_cap_for(total_live);
+            let mut max_dense_plus_one = 0usize;
+            let mut sparse_count = 0usize;
+            for node in &new_nodes {
+                match usize::try_from(node.id.0) {
+                    Ok(idx) if idx < dense_cap => max_dense_plus_one = max_dense_plus_one.max(idx + 1),
+                    _ => sparse_count += 1,
+                }
+            }
+            for rn in &self.resting.nodes {
+                if rn.is_alive() {
+                    match usize::try_from(rn.id.0) {
+                        Ok(idx) if idx < dense_cap => max_dense_plus_one = max_dense_plus_one.max(idx + 1),
+                        _ => sparse_count += 1,
+                    }
+                }
+            }
+            let mut new_index = SceneIndex::with_exact_parts(max_dense_plus_one, sparse_count);
             for (i, node) in new_nodes.iter_mut().enumerate() {
                 node.parent = map_slot(node.parent);
                 node.first_child = map_slot(node.first_child);
@@ -216,8 +231,10 @@ impl Scene {
         shrink_map(&mut self.ride_verticals, 16);
         shrink_map(&mut self.presented_extras, 16);
 
-        // 2b. Compact lazy resting storage and trim sparse resting buffers.
+        // 2b. Compact lazy resting storage, trim sparse resting buffers, and shrink the hybrid
+        //     node index (demoting any surviving high dense keys above dense_cap into sparse).
         self.compact_resting();
+        self.index.shrink_to_live();
 
         // 3. Compact interned transitions, base visuals, and dense active presence slab.
         self.transitions.compact_with_resting(&mut self.nodes, &mut self.resting.nodes);
@@ -414,7 +431,7 @@ impl Scene {
             self.nodes.capacity().saturating_mul(size_of::<Node>()),
             self.rests.capacity().saturating_mul(size_of::<Rest>()),
             self.free.capacity().saturating_mul(size_of::<u32>()),
-            self.index.capacity().saturating_mul(size_of::<(u64, u32)>() + 1),
+            self.index.estimated_bytes(),
             self.order.capacity().saturating_mul(size_of::<u32>()),
             self.order_pos.capacity().saturating_mul(size_of::<u32>()),
             self.dirty_slots.capacity().saturating_mul(size_of::<u32>()),

@@ -459,7 +459,7 @@ impl TextSystem {
     }
 
     fn registry_behind(&self, count: &AtomicUsize) -> bool {
-        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
         if super::platform_face::generation() != self.platform_font_gen {
             return true;
         }
@@ -473,7 +473,7 @@ impl TextSystem {
     }
 
     fn follow_from_registry(&mut self, registry: &Mutex<Registry>, count: &AtomicUsize) -> bool {
-        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
         let platform_changed = {
             let current = super::platform_face::generation();
             if current != self.platform_font_gen {
@@ -483,7 +483,7 @@ impl TextSystem {
                 false
             }
         };
-        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        #[cfg(not(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser")))]
         let platform_changed = false;
 
         if self.isolated || count.load(Ordering::Acquire) <= self.faces_taken {

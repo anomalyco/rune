@@ -90,9 +90,8 @@ mod host {
         flags: u32,
     }
 
-    /// Per-window Windows coordinator for hosted [`El::native_view`](crate::El::native_view)
-    /// child `HWND`s.
-    pub(crate) struct NativeViews {
+    /// Concrete per-window Windows coordinator stored behind [`NativeViews`]'s lazy hook shell.
+    struct NativeViewsInner {
         parent: Option<HWND>,
         tracked: Vec<Tracked>,
         shown: Vec<WinAppliedState>,
@@ -103,7 +102,7 @@ mod host {
         focus_hook: Option<FocusHook>,
     }
 
-    impl Default for NativeViews {
+    impl Default for NativeViewsInner {
         fn default() -> Self {
             let inbox = Rc::new(FocusInbox::default());
             let dispatch = WinDispatch::new(Rc::clone(&inbox));
@@ -120,7 +119,7 @@ mod host {
         }
     }
 
-    impl NativeViews {
+    impl NativeViewsInner {
         /// Installs the event-loop wake callback triggered when a hosted native view reports a
         /// focus transition (`Entered`, `Refused`, `ClickedIn`, or `TabbedOut`).
         pub(crate) fn set_wake(&self, wake: Rc<dyn Fn()>) {
@@ -426,9 +425,270 @@ mod host {
         }
     }
 
-    impl Drop for NativeViews {
+    impl Drop for NativeViewsInner {
         fn drop(&mut self) {
             self.detach_all();
+        }
+    }
+
+    #[allow(clippy::type_complexity)]
+    struct NativeViewWinHooks {
+        create: fn(Option<Rc<dyn Fn()>>) -> Box<dyn std::any::Any>,
+        set_wake: fn(&dyn std::any::Any, Rc<dyn Fn()>),
+        schedule_focus: fn(&dyn std::any::Any, ResponderCommand),
+        take_focus_events: fn(&dyn std::any::Any) -> Vec<PlatformFocusEvent>,
+        has_hosted_first_responder: fn(&dyn std::any::Any) -> bool,
+        schedule_reclaim_on_rune_press: fn(&dyn std::any::Any),
+        has_active_under_visuals: fn(&dyn std::any::Any) -> bool,
+        clear_under_visuals: fn(&mut dyn std::any::Any, Option<&Handover>),
+        sync: fn(&mut dyn std::any::Any, HWND, &[NativeViewDraw]),
+        sync_with_handover: fn(
+            &mut dyn std::any::Any,
+            HWND,
+            &[NativeViewDraw],
+            Option<&Handover>,
+            bool,
+        ) -> bool,
+        detach_all: fn(&mut dyn std::any::Any),
+        drop_inner: fn(Box<dyn std::any::Any>),
+    }
+
+    static WIN_NATIVE_VIEW_HOOK: crate::runtime::hooks::HookSlot<NativeViewWinHooks> =
+        crate::runtime::hooks::HookSlot::new();
+
+    fn create_impl(wake: Option<Rc<dyn Fn()>>) -> Box<dyn std::any::Any> {
+        let inner = NativeViewsInner::default();
+        if let Some(wake) = wake {
+            inner.set_wake(wake);
+        }
+        Box::new(inner)
+    }
+
+    fn downcast_ref(inner: &dyn std::any::Any) -> &NativeViewsInner {
+        inner
+            .downcast_ref::<NativeViewsInner>()
+            .expect("Windows NativeViews hook state type mismatch")
+    }
+
+    fn downcast_mut(inner: &mut dyn std::any::Any) -> &mut NativeViewsInner {
+        inner
+            .downcast_mut::<NativeViewsInner>()
+            .expect("Windows NativeViews hook state type mismatch")
+    }
+
+    fn set_wake_impl(inner: &dyn std::any::Any, wake: Rc<dyn Fn()>) {
+        downcast_ref(inner).set_wake(wake);
+    }
+
+    fn schedule_focus_impl(inner: &dyn std::any::Any, cmd: ResponderCommand) {
+        downcast_ref(inner).schedule_focus(cmd);
+    }
+
+    fn take_focus_events_impl(inner: &dyn std::any::Any) -> Vec<PlatformFocusEvent> {
+        downcast_ref(inner).take_focus_events()
+    }
+
+    fn has_hosted_first_responder_impl(inner: &dyn std::any::Any) -> bool {
+        downcast_ref(inner).has_hosted_first_responder()
+    }
+
+    fn schedule_reclaim_on_rune_press_impl(inner: &dyn std::any::Any) {
+        downcast_ref(inner).schedule_reclaim_on_rune_press();
+    }
+
+    fn has_active_under_visuals_impl(inner: &dyn std::any::Any) -> bool {
+        downcast_ref(inner).has_active_under_visuals()
+    }
+
+    fn clear_under_visuals_impl(inner: &mut dyn std::any::Any, handover: Option<&Handover>) {
+        downcast_mut(inner).clear_under_visuals(handover);
+    }
+
+    fn sync_impl(inner: &mut dyn std::any::Any, parent: HWND, draws: &[NativeViewDraw]) {
+        downcast_mut(inner).sync(parent, draws);
+    }
+
+    fn sync_with_handover_impl(
+        inner: &mut dyn std::any::Any,
+        parent: HWND,
+        draws: &[NativeViewDraw],
+        handover: Option<&Handover>,
+        defer_dcomp_commit: bool,
+    ) -> bool {
+        downcast_mut(inner).sync_with_handover(parent, draws, handover, defer_dcomp_commit)
+    }
+
+    fn detach_all_impl(inner: &mut dyn std::any::Any) {
+        downcast_mut(inner).detach_all();
+    }
+
+    fn drop_inner_impl(boxed: Box<dyn std::any::Any>) {
+        if let Ok(mut inner) = boxed.downcast::<NativeViewsInner>() {
+            inner.detach_all();
+        }
+    }
+
+    #[inline]
+    pub(crate) fn register_native_views() {
+        if WIN_NATIVE_VIEW_HOOK.get().is_some() {
+            return;
+        }
+        register_native_views_cold();
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn register_native_views_cold() {
+        WIN_NATIVE_VIEW_HOOK.register(NativeViewWinHooks {
+            create: create_impl,
+            set_wake: set_wake_impl,
+            schedule_focus: schedule_focus_impl,
+            take_focus_events: take_focus_events_impl,
+            has_hosted_first_responder: has_hosted_first_responder_impl,
+            schedule_reclaim_on_rune_press: schedule_reclaim_on_rune_press_impl,
+            has_active_under_visuals: has_active_under_visuals_impl,
+            clear_under_visuals: clear_under_visuals_impl,
+            sync: sync_impl,
+            sync_with_handover: sync_with_handover_impl,
+            detach_all: detach_all_impl,
+            drop_inner: drop_inner_impl,
+        });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn native_views_hook_registered() -> bool {
+        WIN_NATIVE_VIEW_HOOK.get().is_some()
+    }
+
+    /// Per-window Windows coordinator for hosted [`El::native_view`](crate::El::native_view)
+    /// child `HWND`s, lazily initialized through [`WIN_NATIVE_VIEW_HOOK`].
+    #[derive(Default)]
+    pub(crate) struct NativeViews {
+        wake: std::cell::RefCell<Option<Rc<dyn Fn()>>>,
+        inner: std::cell::RefCell<Option<Box<dyn std::any::Any>>>,
+    }
+
+    impl NativeViews {
+        pub(crate) fn set_wake(&self, wake: Rc<dyn Fn()>) {
+            *self.wake.borrow_mut() = Some(Rc::clone(&wake));
+            if let Some(inner) = self.inner.borrow().as_deref()
+                && let Some(h) = WIN_NATIVE_VIEW_HOOK.get()
+            {
+                (h.set_wake)(inner, wake);
+            }
+        }
+
+        pub(crate) fn schedule_focus(&self, cmd: ResponderCommand) {
+            let Some(h) = WIN_NATIVE_VIEW_HOOK.get() else {
+                return;
+            };
+            let mut slot = self.inner.borrow_mut();
+            let inner = slot.get_or_insert_with(|| (h.create)(self.wake.borrow().clone()));
+            (h.schedule_focus)(inner.as_ref(), cmd);
+        }
+
+        pub(crate) fn take_focus_events(&self) -> Vec<PlatformFocusEvent> {
+            let slot = self.inner.borrow();
+            let (Some(inner), Some(h)) = (slot.as_deref(), WIN_NATIVE_VIEW_HOOK.get()) else {
+                return Vec::new();
+            };
+            (h.take_focus_events)(inner)
+        }
+
+        pub(crate) fn has_hosted_first_responder(&self) -> bool {
+            let slot = self.inner.borrow();
+            let (Some(inner), Some(h)) = (slot.as_deref(), WIN_NATIVE_VIEW_HOOK.get()) else {
+                return false;
+            };
+            (h.has_hosted_first_responder)(inner)
+        }
+
+        pub(crate) fn schedule_reclaim_on_rune_press(&self) {
+            let slot = self.inner.borrow();
+            let (Some(inner), Some(h)) = (slot.as_deref(), WIN_NATIVE_VIEW_HOOK.get()) else {
+                return;
+            };
+            (h.schedule_reclaim_on_rune_press)(inner);
+        }
+
+        #[inline]
+        pub(crate) fn has_active_under_visuals(&self) -> bool {
+            let slot = self.inner.borrow();
+            let (Some(inner), Some(h)) = (slot.as_deref(), WIN_NATIVE_VIEW_HOOK.get()) else {
+                return false;
+            };
+            (h.has_active_under_visuals)(inner)
+        }
+
+        pub(crate) fn clear_under_visuals(&mut self, handover: Option<&Handover>) {
+            if let Some(inner) = self.inner.get_mut().as_deref_mut()
+                && let Some(h) = WIN_NATIVE_VIEW_HOOK.get()
+            {
+                (h.clear_under_visuals)(inner, handover);
+            }
+        }
+
+        pub(crate) fn sync(&mut self, parent: HWND, draws: &[NativeViewDraw]) {
+            let slot = self.inner.get_mut();
+            if slot.is_none() && draws.is_empty() {
+                return;
+            }
+            let Some(h) = WIN_NATIVE_VIEW_HOOK.get() else {
+                debug_assert!(
+                    draws.is_empty(),
+                    "NativeViews::sync dispatched without native view hook registered"
+                );
+                return;
+            };
+            let inner = slot.get_or_insert_with(|| (h.create)(self.wake.borrow().clone()));
+            (h.sync)(inner.as_mut(), parent, draws);
+        }
+
+        pub(crate) fn sync_with_handover(
+            &mut self,
+            parent: HWND,
+            draws: &[NativeViewDraw],
+            handover: Option<&Handover>,
+            defer_dcomp_commit: bool,
+        ) -> bool {
+            let slot = self.inner.get_mut();
+            if slot.is_none() && draws.is_empty() {
+                return false;
+            }
+            let Some(h) = WIN_NATIVE_VIEW_HOOK.get() else {
+                debug_assert!(
+                    draws.is_empty(),
+                    "NativeViews::sync_with_handover dispatched without native view hook registered"
+                );
+                return false;
+            };
+            let inner = slot.get_or_insert_with(|| (h.create)(self.wake.borrow().clone()));
+            (h.sync_with_handover)(inner.as_mut(), parent, draws, handover, defer_dcomp_commit)
+        }
+
+        pub(crate) fn detach_all(&mut self) {
+            if let Some(inner) = self.inner.get_mut().as_deref_mut()
+                && let Some(h) = WIN_NATIVE_VIEW_HOOK.get()
+            {
+                (h.detach_all)(inner);
+            }
+        }
+
+        #[cfg(test)]
+        pub(super) fn flush_pending_focus(&self) {
+            if let Some(inner) = self.inner.borrow().as_deref() {
+                downcast_ref(inner).flush_pending_focus();
+            }
+        }
+    }
+
+    impl Drop for NativeViews {
+        fn drop(&mut self) {
+            if let Some(inner) = self.inner.get_mut().take()
+                && let Some(h) = WIN_NATIVE_VIEW_HOOK.get()
+            {
+                (h.drop_inner)(inner);
+            }
         }
     }
 
@@ -511,4 +771,6 @@ mod host {
 }
 
 #[cfg(target_os = "windows")]
-pub(crate) use self::host::NativeViews;
+pub(crate) use self::host::{NativeViews, register_native_views};
+#[cfg(all(test, target_os = "windows"))]
+pub(crate) use self::host::native_views_hook_registered;

@@ -162,7 +162,7 @@ impl state::PaintState {
             if let Some(shape) = &row.over {
                 let at = [rx0, ry0];
                 let rect_snap = paint::shape::RectSnap::Window { origin_pt: None, s, rigid: [0.0; 2], shift: [0.0; 2] };
-                has_unquantized = push_shape(instances, shape, at, [s, s], s, s, rect_snap, None, o, srgb, clip, fade, None).unquantized_tri;
+                has_unquantized = crate::runtime::hooks::push_shape(instances, shape, at, [s, s], s, s, rect_snap, None, o, srgb, clip, fade, None).unquantized_tri;
                 for op in &shape.ops {
                     let rect = match op {
                         Op::Rect { rect, .. } | Op::RectGradient { rect, .. } => Some(*rect),

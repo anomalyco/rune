@@ -8,38 +8,103 @@ use super::*;
 /// redundant full-string ASCII / tab / newline scans across PUA, zero-spacing, script, route,
 /// language, fallback, symbol-spacing, and mono-quantization gates.
 #[derive(Clone, Copy)]
-pub(super) struct TextScanFlags {
-    pub(super) is_ascii: bool,
-    pub(super) first_tab: Option<usize>,
-    pub(super) has_newline: bool,
+pub(crate) struct TextScanFlags {
+    pub(crate) is_ascii: bool,
+    pub(crate) has_ctrl: bool,
+    pub(crate) first_tab: Option<usize>,
+    pub(crate) has_newline: bool,
+    pub(crate) has_para_break: bool,
+    pub(crate) may_have_cjk_lang: bool,
+    pub(crate) may_have_guarded_symbol: bool,
 }
 
 impl TextScanFlags {
     #[inline]
-    pub(super) fn scan(text: &str) -> Self {
+    pub(crate) fn scan(text: &str) -> Self {
         let bytes = text.as_bytes();
-        let mut non_ascii = 0u8;
-        let mut first_tab = None;
-        let mut has_newline = false;
+        let (mut non_ascii, mut has_ctrl, mut first_tab) = (0u8, false, None);
+        let (mut has_newline, mut has_para_sep) = (false, false);
+        let (mut may_have_cjk_lang, mut may_have_guarded_symbol) = (false, false);
         for (i, &b) in bytes.iter().enumerate() {
             non_ascii |= b & 0x80;
-            if b <= b'\r' {
-                if b == b'\t' && first_tab.is_none() {
-                    first_tab = Some(i);
-                } else if b == b'\n' || b == b'\r' {
-                    has_newline = true;
+            if b < 0x20 || b == 0x7F {
+                match b {
+                    b'\t' => { let _ = first_tab.get_or_insert(i); }
+                    b'\n' | b'\r' => has_newline = true,
+                    _ => has_ctrl = true,
+                }
+            } else if b >= 0xE1 {
+                if b == 0xE2 {
+                    if let Some(&b1) = bytes.get(i + 1) {
+                        if b1 == 0x83 || (0x86..=0xAB).contains(&b1) {
+                            may_have_guarded_symbol = true;
+                        } else if b1 == 0x80 && bytes.get(i + 2) == Some(&0xA9) {
+                            has_para_sep = true;
+                        }
+                    }
+                } else if b <= 0xEF || (b == 0xF0 && bytes.get(i + 1).is_some_and(|&b1| b1 >= 0xA0)) {
+                    may_have_cjk_lang = true;
                 }
             }
         }
         Self {
-            is_ascii: non_ascii == 0,
-            first_tab,
-            has_newline,
+            is_ascii: non_ascii == 0, has_ctrl, first_tab, has_newline,
+            has_para_break: has_newline || has_para_sep, may_have_cjk_lang, may_have_guarded_symbol,
         }
     }
 }
 
+/// Resolves the paragraph's default language and (for multi-paragraph text that may contain CJK
+/// scripts) fills `scratch.lang_overrides` in place without per-call heap allocations.
+pub(super) fn resolve_paragraph_languages(
+    text: &str,
+    chosen: Option<parley::fontique::Language>,
+    scan: TextScanFlags,
+    scratch: &mut ShapeScratch,
+) -> Option<parley::fontique::Language> {
+    if !scan.may_have_cjk_lang {
+        return chosen;
+    }
+    if !scan.has_para_break {
+        return language::of_text_non_ascii(text, chosen);
+    }
+    let lang = language::paragraph_languages_into(text, chosen, &mut scratch.lang_overrides);
+    if !scratch.lang_overrides.is_empty() {
+        scratch.dirty |= crate::layout::shape_styles::DIRTY_LANG_OVERRIDES;
+    }
+    lang
+}
+
 impl TextSystem {
+    /// Single-pass check that a plain-ASCII, span-free layout uses one face with no `trak`,
+    /// optical-scale correction, or family feature override (skipping pre-`align` post-passes).
+    pub(super) fn plain_ascii_single_face_clean(
+        &mut self,
+        layout: &Layout<Ink>,
+        predicted: Option<&[([u8; 4], u16)]>,
+        has_ctrl: bool,
+    ) -> bool {
+        if has_ctrl { return false; }
+        let mut single: Option<(u64, u32, parley::fontique::Blob<u8>)> = None;
+        for run in layout.lines().flat_map(|l| l.runs()) {
+            if run.font_size() <= 0.0 || crate::is_hidden_size(run.font_size()) { return false; }
+            let f = run.font();
+            match &single {
+                Some((id, idx, _)) if *id == f.data.id() && *idx == f.index => {}
+                Some(_) => return false,
+                None => single = Some((f.data.id(), f.index, f.data.clone())),
+            }
+        }
+        let Some((_, idx, blob)) = single else { return false };
+        #[cfg(any(windows, test))]
+        if crate::fonts::optical_scale::scale_for_font(&blob, idx).is_some() {
+            return false;
+        }
+        !self.traks.has_trak(&blob, idx)
+            && (self.family_features.is_empty()
+                || self.face_family_features(&blob, idx).as_deref().unwrap_or(&[])
+                    == predicted.unwrap_or(&[]))
+    }
     /// Checks whether any shaped run requires `exact_spacings` (an AAT `trak` table or a
     /// zero-size run with non-zero `base_spacing`), caching the last face ID across lines so
     /// single-font wrapped paragraphs avoid `Rc<Trak>` clones and per-run subrange walks.
@@ -627,11 +692,8 @@ pub(super) fn push_no_wrap(
     // `NoWrap` suppresses every soft break strictly inside `start..end` while preserving
     // breaks before `start` and after `end` (and still honoring explicit `\n` breaks).
     for &(start, end) in &scratch.no_wrap {
-        if let Some((last_rel, _)) =
-            unicode_segmentation::UnicodeSegmentation::grapheme_indices(&text[start..end], true)
-                .next_back()
-            && last_rel > 0
-        {
+        let last_rel = crate::segmenter::prev_grapheme_boundary(&text[start..end], end - start);
+        if last_rel > 0 {
             b.push(
                 StyleProperty::TextWrapMode(parley::TextWrapMode::NoWrap),
                 start..start + last_rel,

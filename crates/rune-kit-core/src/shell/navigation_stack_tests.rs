@@ -315,7 +315,7 @@ fn rtl_right_edge_swipe_and_reduced_motion_settle_immediately() {
     rt.frame(0.2);
     assert!(rt.state.nav.is_swiping());
     assert!(
-        rt.presented("nav-underlay-page-home").is_some(),
+        rt.presented("nav-page-home").is_some(),
         "interactive edge swipe keeps underlay mounted while dragging under reduced motion"
     );
     rt.touch(1, TouchPhase::Moved, 180.0, 300.0, 0.4);

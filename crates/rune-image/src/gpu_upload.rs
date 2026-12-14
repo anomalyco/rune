@@ -301,28 +301,36 @@ impl GpuResidentSlot {
         let published = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             dropped.extend(Self::prune_dead_tails(&mut inner, &self.has_tail));
-            let mut i = 0;
-            while i < inner.tails.len() {
-                let replace = inner.tails[i].device_key == tail.device_key
-                    && (inner.tails[i].generation != tail.generation
-                        || inner.tails[i].level == tail.level);
-                if replace {
-                    dropped.push(inner.tails.swap_remove(i));
-                } else {
-                    i += 1;
-                }
-            }
+            let superseded = inner
+                .tails
+                .iter()
+                .any(|t| t.device_key == tail.device_key && t.generation > tail.generation)
+                || inner
+                    .in_flight_tails
+                    .iter()
+                    .any(|&(k, g, _)| k == tail.device_key && g > tail.generation);
             inner
                 .in_flight_tails
                 .retain(|&(k, g, lv)| !(k == tail.device_key && g == tail.generation && lv == tail.level));
-            if tail.is_live() {
-                inner.tails.push(tail);
-                self.has_tail.store(true, Ordering::Release);
-                true
-            } else {
+            if superseded || !tail.is_live() {
                 dropped.push(tail);
                 self.has_tail.store(!inner.tails.is_empty(), Ordering::Release);
                 false
+            } else {
+                let mut i = 0;
+                while i < inner.tails.len() {
+                    let replace = inner.tails[i].device_key == tail.device_key
+                        && (inner.tails[i].generation != tail.generation
+                            || inner.tails[i].level == tail.level);
+                    if replace {
+                        dropped.push(inner.tails.swap_remove(i));
+                    } else {
+                        i += 1;
+                    }
+                }
+                inner.tails.push(tail);
+                self.has_tail.store(true, Ordering::Release);
+                true
             }
         };
         drop(dropped);
@@ -643,15 +651,31 @@ impl GpuResidentSlot {
         let published = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             dropped.extend(Self::prune_dead(&mut inner, &self.has_resident));
-            let mut i = 0;
-            while i < inner.entries.len() {
-                if inner.entries[i].device_key == device_key {
-                    dropped.push(inner.entries.swap_remove(i).handle);
-                } else {
-                    i += 1;
+            let superseded = inner
+                .entries
+                .iter()
+                .any(|e| e.device_key == device_key && e.generation > generation)
+                || inner
+                    .in_flight
+                    .iter()
+                    .any(|&(k, g)| k == device_key && g > generation);
+            if superseded || !alive.upgrade().is_some_and(|f| f.load(Ordering::Acquire)) {
+                inner
+                    .in_flight
+                    .retain(|&(k, g)| !(k == device_key && g == generation));
+                dropped.push(handle);
+                self.has_resident
+                    .store(!inner.entries.is_empty(), Ordering::Release);
+                false
+            } else {
+                let mut i = 0;
+                while i < inner.entries.len() {
+                    if inner.entries[i].device_key == device_key {
+                        dropped.push(inner.entries.swap_remove(i).handle);
+                    } else {
+                        i += 1;
+                    }
                 }
-            }
-            if alive.upgrade().is_some_and(|f| f.load(Ordering::Acquire)) {
                 inner.entries.push(ResidentEntry {
                     device_key,
                     generation,
@@ -660,14 +684,6 @@ impl GpuResidentSlot {
                 });
                 self.has_resident.store(true, Ordering::Release);
                 true
-            } else {
-                inner
-                    .in_flight
-                    .retain(|&(k, g)| !(k == device_key && g == generation));
-                dropped.push(handle);
-                self.has_resident
-                    .store(!inner.entries.is_empty(), Ordering::Release);
-                false
             }
         };
         drop(dropped);

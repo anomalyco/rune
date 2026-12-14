@@ -243,6 +243,7 @@ impl TransitionTable {
 
     /// Rebuilds the table around transitions still referenced by live nodes and rewrites each live
     /// node's [`TransitionId`]. Idempotent when called twice in a row.
+    #[cfg(test)]
     pub(super) fn compact(&mut self, nodes: &mut [super::Node]) {
         self.compact_with_resting(nodes, &mut []);
     }
@@ -508,6 +509,7 @@ impl VisualTable {
 
     /// Rebuilds the table around base visuals still referenced by live nodes and rewrites each
     /// live node's [`VisualId`]. Idempotent when called twice in a row.
+    #[cfg(test)]
     pub(super) fn compact(&mut self, nodes: &mut [super::Node]) {
         self.compact_with_resting(nodes, &mut []);
     }

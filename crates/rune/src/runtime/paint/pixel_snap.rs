@@ -222,12 +222,45 @@ impl Parent {
         self.left != [0.0; 4]
     }
 
+    /// Shifts a non-gliding parent's exact and snapped horizontal edges by `(ddx_px, shift_x)`.
+    #[inline]
+    pub(in crate::runtime) fn translate_rest_x(mut self, ddx_px: f32, shift_x: f32) -> Self {
+        (self.rest.exact[0], self.rest.exact[2], self.now.exact[0], self.now.exact[2]) = (self.rest.exact[0] + ddx_px, self.rest.exact[2] + ddx_px, self.now.exact[0] + ddx_px, self.now.exact[2] + ddx_px);
+        (self.rest.at[0], self.rest.at[2], self.now.at[0], self.now.at[2]) = (self.rest.at[0] + shift_x, self.rest.at[2] + shift_x, self.now.at[0] + shift_x, self.now.at[2] + shift_x);
+        self
+    }
+    /// Updates a steady-target gliding parent's current horizontal edges and remaining glide progress.
+    #[inline]
+    pub(in crate::runtime) fn advance_glide_x(mut self, free_x: [f32; 2], at_x: [f32; 2], left: [f32; 4]) -> Self {
+        (self.now.exact[0], self.now.exact[2], self.now.at[0], self.now.at[2], self.left) = (free_x[0], free_x[1], at_x[0], at_x[1], left);
+        self
+    }
+    /// True when `other` kept the same resting/vertical state while translating `now` horizontally by `(ddx_px, shift_x)`.
+    #[inline]
+    pub(in crate::runtime) fn matches_gliding_x(&self, other: &Self, ddx_px: f32, shift_x: f32) -> bool {
+        let eq = |a: f32, b: f32| a.to_bits() == b.to_bits() && !a.is_nan();
+        (0..4).all(|k| eq(self.rest.exact[k], other.rest.exact[k]) && eq(self.rest.at[k], other.rest.at[k]))
+            && eq(self.now.exact[0] + ddx_px, other.now.exact[0]) && eq(self.now.exact[2] + ddx_px, other.now.exact[2])
+            && eq(self.now.exact[1], other.now.exact[1]) && eq(self.now.exact[3], other.now.exact[3])
+            && eq(self.now.at[0] + shift_x, other.now.at[0]) && eq(self.now.at[2] + shift_x, other.now.at[2])
+            && eq(self.now.at[1], other.now.at[1]) && eq(self.now.at[3], other.now.at[3]) && eq(self.left[1], other.left[1]) && eq(self.left[3], other.left[3])
+    }
+
     /// Its bits, for `paint_keep`'s comparison of inherited snapping geometry.
     pub(in crate::runtime) fn hash_bits(&self, h: &mut impl std::hash::Hasher) {
         for v in self.rest.exact.iter().chain(&self.rest.at).chain(&self.now.exact).chain(&self.now.at).chain(&self.left) {
             h.write_u32(v.to_bits());
         }
     }
+}
+
+/// Read-only preview of a steady-target horizontal spring glide for `PaintKeep` layout-shift reuse.
+#[derive(Clone, Copy)]
+pub(in crate::runtime) struct KeptXGlidePreview {
+    pub(in crate::runtime) out_x: [f32; 2],
+    pub(in crate::runtime) prev_out_x: [f32; 2],
+    pub(in crate::runtime) shift_x: f32,
+    pub(in crate::runtime) left: [f32; 4],
 }
 
 /// Rigid pixel-snap context (device px) passed to [`Glides::snapped`] and [`Glides::glide`].
@@ -361,6 +394,52 @@ impl Glides {
     #[inline]
     pub(in crate::runtime) fn node_gliding(&self, id: NodeId) -> bool {
         self.gliding & glide_bit(id) != 0 && self.glides.contains_key(&id)
+    }
+
+    /// Read-only steady-target horizontal glide proof for `PaintKeep` layout-shift reuse.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::runtime) fn preview_kept_x_glide(
+        &self, id: NodeId, m_rest: [f32; 4], r_x: [f32; 2], prev_r_x: [f32; 2],
+        by_x: [f32; 2], prev_by_x: [f32; 2], rigid_x: f32, eff_shift_x: f32, parent: Option<Parent>, cap_thin: bool,
+    ) -> Option<KeptXGlidePreview> {
+        if self.gliding & glide_bit(id) == 0 { return None; }
+        let (g, (follow, parent_rest)) = (self.glides.get(&id)?, parent.map_or(([0.0; 4], [0.0; 4]), |p| (p.left, p.rest.exact)));
+        let q = |v: f32| (v * 64.0).round() / 64.0;
+        let (ra, rb) = (q(r_x[0] - by_x[0] - rigid_x), q(r_x[1] - by_x[1] - rigid_x));
+        if g.rest != m_rest || g.k != 1.0 || g.self_origin != [0.0; 2] || g.off_d != [0.0; 2] || g.parent != parent_rest
+            || (g.span[0] - g.span[2]).abs() > 1.0 / 64.0 || (g.from[0] - g.to[0]).to_bits() != (g.from[2] - g.to[2]).to_bits()
+            || [1usize, 3].into_iter().any(|k| g.span[k].abs() <= 1.0 / 64.0 && g.from[k].to_bits() != g.to[k].to_bits() && g.follow[k].to_bits() != follow[k].to_bits())
+            || ra.to_bits() != q(prev_r_x[0] - prev_by_x[0] - rigid_x).to_bits() || rb.to_bits() != q(prev_r_x[1] - prev_by_x[1] - rigid_x).to_bits()
+        { return None; }
+        let (out_x, prev_out_x) = if rb - ra < 0.5 { (r_x, prev_r_x) } else {
+            let (lo, hi) = parent.and_then(|p| resting(p.rest, 0, (ra, rb))).unwrap_or_else(|| {
+                let lo = round(ra);
+                (lo, if cap_thin && rb - ra <= 1.5 { lo + 1.0 } else { round(rb).max(lo + 1.0) })
+            });
+            if (lo - ra).to_bits() != g.to[0].to_bits() || (hi - rb).to_bits() != g.to[2].to_bits() { return None; }
+            let edge = |k: usize, rest: f32, at: f32, by: f32, fol: f32| {
+                let (c, eased) = (at - rest, g.at(k, at - rest, by, fol));
+                (if eased == c { at } else { rest + eased }) + eff_shift_x + by
+            };
+            ([edge(0, ra, lo, by_x[0], follow[0]), edge(2, rb, hi, by_x[1], follow[2])], [edge(0, ra, lo, prev_by_x[0], g.follow[0]), edge(2, rb, hi, prev_by_x[1], g.follow[2])])
+        };
+        let shift_x = out_x[0] - prev_out_x[0];
+        if !shift_x.is_finite() || (prev_out_x[0] + shift_x).to_bits() != out_x[0].to_bits()
+            || (prev_out_x[1] + shift_x).to_bits() != out_x[1].to_bits()
+            || (out_x[1] - out_x[0]).to_bits() != (prev_out_x[1] - prev_out_x[0]).to_bits()
+        { return None; }
+        let left = [g.left(0, by_x[0], follow[0]), g.left(1, 0.0, follow[1]), g.left(2, by_x[1], follow[2]), g.left(3, 0.0, follow[3])];
+        Some(KeptXGlidePreview { out_x, prev_out_x, shift_x, left })
+    }
+
+    /// Refreshes a kept gliding node's `Glide` (`seen`, `follow`, `parent`) from `copy_layout_shifted`.
+    #[inline]
+    pub(in crate::runtime) fn commit_kept_x_glide(&mut self, id: NodeId, parent: Option<Parent>) {
+        if let Some(g) = self.glides.get_mut(&id) {
+            let (follow, parent_rest) = parent.map_or(([0.0; 4], [0.0; 4]), |p| (p.left, p.rest.exact));
+            (g.seen, g.follow, g.parent) = (self.frame, follow, parent_rest);
+            self.gliding |= glide_bit(id);
+        }
     }
 
     /// Hashes non-horizontal fields of `layer`'s [`LayerSnap`] into `h` for `inh_base`.

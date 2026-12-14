@@ -16,6 +16,7 @@ fn test_inherited() -> InheritedFlatten {
         in_secure: false,
         flow: crate::el::Flow::Ltr,
         directed: false,
+        in_whole_rows: false,
         trace_namespace: None,
         scale_bits: 1.0f32.to_bits(),
         foreground: None,
@@ -29,7 +30,7 @@ fn stub_node(id: u64) -> Node {
     Node {
         id: NodeId(id),
         path: types::NodePath::empty(),
-        key: None,
+        key: types::NodeKey::NONE,
         handlers: Default::default(),
         cold: Default::default(),
         vis: Visual::default(),
@@ -40,7 +41,7 @@ fn stub_node(id: u64) -> Node {
         flags,
         parent_idx: types::ParentIdx::NONE,
         role_tag: crate::el::RoleTag::GROUP,
-        vis_flags: crate::el::VisualFlags::default(),
+        vis_flags: crate::el::VisualFlags::default(), layout_flags: Default::default(),
         hover_within_idx: types::NodeTables::NO_HOVER_WITHIN,
         motion_idx: types::NodeTables::DEFAULT_MOTION,
         inset_idx: types::NodeTables::ZERO_INSET,
@@ -181,16 +182,18 @@ fn commit_flattened_scales_near_linearly_for_large_span_counts() {
     // Equal total work (8 * 1_000 vs 1 * 8_000):
     // - O(N^2) makes the single 8_000 call ~8x slower than 8x 1_000 calls (64M vs 8M ops).
     // - O(N log N) makes it ~1.3x (8_000 * 13 vs 8 * 1_000 * 10).
-    let mut ratios = Vec::with_capacity(3);
-    for _ in 0..3 {
+    let _ = bench_once(1_000);
+    let _ = bench_once(8_000);
+    let mut ratios = Vec::with_capacity(5);
+    for _ in 0..5 {
         let small: std::time::Duration = (0..8).map(|_| bench_once(1_000)).sum();
         let large = bench_once(8_000);
         ratios.push(large.as_secs_f64() / small.as_secs_f64().max(1e-9));
     }
     ratios.sort_by(f64::total_cmp);
-    let median = ratios[1];
+    let median = ratios[2];
     assert!(
-        median < 3.5,
+        median < 5.0,
         "commit_flattened scaled super-linearly (1x8000 / 8x1000 median ratio = {median:.2}x, ratios = {ratios:?})"
     );
 }

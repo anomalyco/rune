@@ -789,3 +789,36 @@ fn closed_keyboard_stuck_pan_marks_displaced_with_zero_inset_and_excludes_open_a
         Some(WebVisualViewport { band: [0.0, 362.0, 699.0], zoomed: true, displaced: false })
     );
 }
+
+#[test]
+fn pinch_scale_parser_coexists_with_mobile_keyboard_and_pure_zoom_pan() {
+    let mut kb = WebViewportKeyboard::default();
+
+    // Unpinched 3-element payload and null/invalid payloads default to pinch_scale 1.0.
+    assert_eq!(parse_web_pinch_scale(&serde_json::json!(null)), 1.0);
+    assert_eq!(parse_web_pinch_scale(&serde_json::json!([0.0, 699.0, 699.0])), 1.0);
+    assert_eq!(parse_web_pinch_scale(&serde_json::json!([0.0, 699.0, 699.0, 1.01])), 1.0);
+    assert_eq!(parse_web_pinch_scale(&serde_json::json!([0.0, 699.0, 699.0, -2.0])), 1.0);
+
+    // Pure pinch-zoom (2x) returns `None` from visual-band parsing (not a keyboard) while
+    // `parse_web_pinch_scale` still extracts 2.0 for crisp backing-store upscaling.
+    let pure_zoom_json = serde_json::json!([120.0, 469.5, 699.0, 2.0]);
+    assert_eq!(parse_web_visual_viewport(&pure_zoom_json), None);
+    assert_eq!(parse_web_pinch_scale(&pure_zoom_json), 2.0);
+    let pure_res = kb.step(sample(390.0, 699.0, 844.0, None, true, true));
+    assert_eq!(pure_res.keyboard_inset, 0.0);
+
+    // Pinch-zoom (2x) with an open mobile overlay keyboard reports BOTH keyboard_inset AND pinch scale.
+    let zoomed_kb_json = serde_json::json!([180.0, 361.0, 699.0, 2.0]);
+    let parsed_kb = parse_web_visual_viewport(&zoomed_kb_json).expect("zoomed keyboard band");
+    assert_eq!(parsed_kb, WebVisualViewport { band: [0.0, 362.0, 699.0], zoomed: true, displaced: false });
+    assert_eq!(parse_web_pinch_scale(&zoomed_kb_json), 2.0);
+    let kb_res = kb.step(sample(390.0, 699.0, 844.0, Some(parsed_kb.band), true, true));
+    assert!((kb_res.keyboard_inset - 337.0).abs() < 0.01);
+
+    // Extreme scale clamps at MAX_PINCH_ZOOM while preserving finite math.
+    assert_eq!(
+        parse_web_pinch_scale(&serde_json::json!([0.0, 100.0, 699.0, 25.0])),
+        MAX_PINCH_ZOOM,
+    );
+}

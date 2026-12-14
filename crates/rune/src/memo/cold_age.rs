@@ -191,7 +191,7 @@ impl super::MemoCache {
     /// `FrozenMap`, `ParkedKey::List`, or sibling clones) remain accurately counted once.
     pub(crate) fn seed_owned_rc_addrs(&self, seen: &mut crate::runtime::HashSet<usize>) {
         fn visit_el(el: &crate::El, seen: &mut crate::runtime::HashSet<usize>) {
-            if let Some(k) = el.key.as_deref() {
+            if let Some(k) = el.key.shared_str() {
                 seen.insert(std::ptr::from_ref(k).cast::<u8>().addr());
             }
             if let Some(h) = el.handlers.get()

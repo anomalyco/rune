@@ -167,18 +167,118 @@ impl Atlas {
         Some((w, h))
     }
 
-    /// Every mask the GPU filled, by page, with the bytes `outline::fill_mask` gives for it:
-    /// what a CPU fill of the same mask writes (`Renderer::fill_drift` compares the two).
+    /// Every mask the GPU filled whose CPU outline texels are still retained, by page, with the
+    /// bytes `outline::fill_mask` gives for it (`Renderer::fill_drift` compares the two).
+    ///
+    /// Masks whose outline texels were dropped by `OutlineBacking::Gpu` or promoted to settled
+    /// `Residency::GpuMask` are skipped rather than emitting blank zero masks.
     #[doc(hidden)]
     pub fn gpu_fills(&self) -> Vec<(u16, [u32; 4], Vec<u8>)> {
-        self.map.values().filter_map(|r| match *r {
-            Residency::Filled(g, fill) => {
-                let (x, y, w, h) = (u32::from(g.x), u32::from(g.y), u32::from(g.w), u32::from(g.h));
-                let mut bytes = Vec::with_capacity(g.texels() as usize);
-                crate::outline::fill_mask(&self.outlines, &fill, [x, y], w, h, &mut bytes);
-                Some((u16::from(g.page), [x, y, w, h], bytes))
+        self.gpu_fills_with_unavailable().0
+    }
+
+    /// Like [`Self::gpu_fills`], also returning the count of GPU-filled masks whose CPU reference
+    /// is unavailable from `Atlas` alone (dropped `Residency::Filled` outline records plus settled
+    /// `Residency::GpuMask` entries whose outline epoch was already released).
+    #[doc(hidden)]
+    pub fn gpu_fills_with_unavailable(&self) -> (Vec<(u16, [u32; 4], Vec<u8>)>, usize) {
+        let mut fills = Vec::new();
+        let mut unavailable = 0usize;
+        for r in self.map.values() {
+            match *r {
+                Residency::Filled(g, fill) => {
+                    let (x, y, w, h) = (u32::from(g.x), u32::from(g.y), u32::from(g.w), u32::from(g.h));
+                    if w == 0 || h == 0 {
+                        continue;
+                    }
+                    let Some(need) = (w as usize).checked_mul(h as usize) else {
+                        unavailable += 1;
+                        continue;
+                    };
+                    if !self.outlines.has_cpu_record(fill.record, fill.hint) {
+                        unavailable += 1;
+                        continue;
+                    }
+                    let mut bytes = Vec::with_capacity(need);
+                    crate::outline::fill_mask(&self.outlines, &fill, [x, y], w, h, &mut bytes);
+                    if bytes.len() != need {
+                        unavailable += 1;
+                        continue;
+                    }
+                    fills.push((u16::from(g.page), [x, y, w, h], bytes));
+                }
+                Residency::GpuMask(g) => {
+                    if g.w > 0 && g.h > 0 {
+                        unavailable += 1;
+                    }
+                }
+                Residency::Blank | Residency::Uploaded(_) | Residency::Pending(..) => {}
             }
-            _ => None,
-        }).collect()
+        }
+        (fills, unavailable)
     }
 }
+
+impl crate::TextSystem {
+    /// Every mask the GPU filled, reconstructing CPU reference bytes even after
+    /// [`crate::outline::OutlineBacking::Gpu`] drops CPU outline texels or an idle epoch promotes
+    /// `Residency::Filled` entries to settled `Residency::GpuMask`.
+    ///
+    /// Returns `(masks, unavailable)`, incrementing `unavailable` only when font-blob lookup or
+    /// outline extraction fails for a GPU-filled entry.
+    #[doc(hidden)]
+    pub fn gpu_fills_reconstructed(&self) -> (Vec<(u16, [u32; 4], Vec<u8>)>, usize) {
+        let mut fills = Vec::new();
+        let mut unavailable = 0usize;
+        for (key, r) in &self.atlas.map {
+            match *r {
+                Residency::Filled(g, fill) => {
+                    let (x, y, w, h) = (u32::from(g.x), u32::from(g.y), u32::from(g.w), u32::from(g.h));
+                    if w == 0 || h == 0 {
+                        continue;
+                    }
+                    let Some(need) = (w as usize).checked_mul(h as usize) else {
+                        unavailable += 1;
+                        continue;
+                    };
+                    let mut bytes = Vec::with_capacity(need);
+                    if self.atlas.outlines.has_cpu_record(fill.record, fill.hint) {
+                        crate::outline::fill_mask(&self.atlas.outlines, &fill, [x, y], w, h, &mut bytes);
+                    } else if let Some((local_store, local_fill)) = self.rebuild_outline_fill(&fill) {
+                        crate::outline::fill_mask(&local_store, &local_fill, [x, y], w, h, &mut bytes);
+                    } else {
+                        unavailable += 1;
+                        continue;
+                    }
+                    if bytes.len() != need {
+                        unavailable += 1;
+                        continue;
+                    }
+                    fills.push((u16::from(g.page), [x, y, w, h], bytes));
+                }
+                Residency::GpuMask(g) => {
+                    let (x, y, w, h) = (u32::from(g.x), u32::from(g.y), u32::from(g.w), u32::from(g.h));
+                    if w == 0 || h == 0 {
+                        continue;
+                    }
+                    let Some(need) = (w as usize).checked_mul(h as usize) else {
+                        unavailable += 1;
+                        continue;
+                    };
+                    match self.reconstruct_gpu_mask_at(key, g, [x, y]) {
+                        Some(bytes) if bytes.len() == need => {
+                            fills.push((u16::from(g.page), [x, y, w, h], bytes));
+                        }
+                        _ => unavailable += 1,
+                    }
+                }
+                Residency::Blank | Residency::Uploaded(_) | Residency::Pending(..) => {}
+            }
+        }
+        (fills, unavailable)
+    }
+}
+
+#[cfg(test)]
+#[path = "readback_tests.rs"]
+mod readback_tests;

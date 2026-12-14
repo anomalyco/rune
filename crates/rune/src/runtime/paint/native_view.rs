@@ -14,6 +14,50 @@ fn intersect_edges(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
     ]
 }
 
+#[allow(clippy::type_complexity)]
+struct NativeViewPaintHooks {
+    record: fn(
+        &mut RuntimeCore,
+        usize,
+        [f32; 4],
+        [f32; 4],
+        f32,
+        [f32; 4],
+        [f32; 4],
+        [f32; 4],
+        [f32; 4],
+        [f32; 4],
+        Option<([f32; 4], [f32; 4])>,
+        bool,
+    ) -> bool,
+    resolve_occluders: fn(&mut RuntimeCore),
+}
+
+static NATIVE_VIEW_PAINT_HOOK: crate::runtime::hooks::HookSlot<NativeViewPaintHooks> =
+    crate::runtime::hooks::HookSlot::new();
+
+#[inline]
+pub(crate) fn register_native_view_paint() {
+    if NATIVE_VIEW_PAINT_HOOK.get().is_some() {
+        return;
+    }
+    register_native_view_paint_cold();
+}
+
+#[cold]
+#[inline(never)]
+fn register_native_view_paint_cold() {
+    NATIVE_VIEW_PAINT_HOOK.register(NativeViewPaintHooks {
+        record: RuntimeCore::record_native_view_draw_impl,
+        resolve_occluders: RuntimeCore::resolve_native_view_occluders_impl,
+    });
+}
+
+#[cfg(test)]
+pub(crate) fn native_view_paint_hook_registered() -> bool {
+    NATIVE_VIEW_PAINT_HOOK.get().is_some()
+}
+
 impl RuntimeCore {
     /// Visible `El::native_view` elements of the last built frame, in paint order and physical pixels.
     #[inline]
@@ -30,6 +74,41 @@ impl RuntimeCore {
     /// hole at this element's paint-order position when `placement == NativeViewPlacement::Under`.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn record_native_view_draw(
+        &mut self,
+        i: usize,
+        r: [f32; 4],
+        radii: [f32; 4],
+        effective_opacity: f32,
+        pinh_clip: [f32; 4],
+        content_clip: [f32; 4],
+        fade: [f32; 4],
+        fade_origin: [f32; 4],
+        vp: [f32; 4],
+        turned: Option<([f32; 4], [f32; 4])>,
+        in_isolated_layer: bool,
+    ) -> bool {
+        let Some(h) = NATIVE_VIEW_PAINT_HOOK.get() else {
+            debug_assert!(false, "record_native_view_draw dispatched without native view hook registered");
+            return false;
+        };
+        (h.record)(
+            self,
+            i,
+            r,
+            radii,
+            effective_opacity,
+            pinh_clip,
+            content_clip,
+            fade,
+            fade_origin,
+            vp,
+            turned,
+            in_isolated_layer,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_native_view_draw_impl(
         &mut self,
         i: usize,
         r: [f32; 4],
@@ -191,6 +270,17 @@ impl RuntimeCore {
     ///
     /// Returns immediately in O(1) when the frame contains no native views.
     pub(super) fn resolve_native_view_occluders(&mut self) {
+        if self.paint.native_views().is_empty() {
+            return;
+        }
+        let Some(h) = NATIVE_VIEW_PAINT_HOOK.get() else {
+            debug_assert!(false, "resolve_native_view_occluders dispatched without native view hook registered");
+            return;
+        };
+        (h.resolve_occluders)(self);
+    }
+
+    fn resolve_native_view_occluders_impl(&mut self) {
         let len = self.paint.native_views().len();
         if len == 0 {
             return;

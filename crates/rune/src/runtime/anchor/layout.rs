@@ -32,6 +32,24 @@ fn is_box_written(_taffy: &LayoutEngine, _slot: rune_taffy::SlotId) -> bool {
     true
 }
 
+/// Summary collected during [`Measurement::place_with_reused_for_solve`] so `solve_inner` skips
+/// empty `fit_anchored` scans and clean moved `ReusedSpan` text loops in O(1).
+pub(in crate::runtime) struct PlaceSummary {
+    pub(in crate::runtime) has_above_fit: bool,
+    pub(in crate::runtime) clean_text_spans: Vec<(usize, usize)>,
+}
+
+#[inline(always)]
+fn node_text_clean_for_skip(n: &Node, text_epoch: u64, scale_bits: u32) -> bool {
+    let Some(tn) = n.cold.text_ref() else { return true };
+    let spec = &tn.spec;
+    let Some(layout) = tn.layout.as_ref() else { return false };
+    !matches!(layout, crate::text::TextLayout::Paragraphs(p) if p.waiting())
+        && tn.epoch == text_epoch && !n.is_secure() && !n.in_secure()
+        && n.input.is_none() && !spec.redacted && spec.cold.live.is_none()
+        && spec.cold.advance_in.is_none() && spec.shape().is_some_and(|(sb, _)| sb == scale_bits)
+}
+
 #[inline]
 fn rect_bits_eq(a: MRect, b: MRect) -> bool {
     a.x.to_bits() == b.x.to_bits()
@@ -257,19 +275,31 @@ impl Measurement<'_> {
     /// Places every node from `taffy`'s layout: ids, local and window rects, insets, and
     /// anchored overlays beside their anchors.
     pub(in crate::runtime) fn place(&mut self, taffy: &LayoutEngine, nodes: &mut [Node]) {
-        self.place_with_reused(taffy, nodes, &[]);
+        let _ = self.place_with_reused_inner(taffy, nodes, &[], None);
     }
 
     /// Places every node from `taffy`'s layout, skipping `taffy.box_layout` and
-    /// `tables.set_node_inset` on unchanged `same_path` [`ReusedSpan`] interiors whose root
-    /// geometry/inset is bit-identical and whose interior Taffy slots were not written this solve.
-    pub(in crate::runtime) fn place_with_reused(
-        &mut self,
-        taffy: &LayoutEngine,
-        nodes: &mut [Node],
-        reused: &[ReusedSpan],
-    ) {
-        self.node_index.rebuild(nodes.len());
+    /// `tables.set_node_inset` on unchanged `same_path` [`ReusedSpan`] interiors/siblings whose
+    /// geometry/inset is bit-identical, and reporting `above.fit` presence and clean text spans.
+    pub(in crate::runtime) fn place_with_reused_for_solve(&mut self, taffy: &LayoutEngine, nodes: &mut [Node], reused: &[ReusedSpan], text_epoch: u64, scale_bits: u32) -> PlaceSummary {
+        self.place_with_reused_inner(taffy, nodes, reused, Some((text_epoch, scale_bits)))
+    }
+
+    fn place_with_reused_inner(&mut self, taffy: &LayoutEngine, nodes: &mut [Node], reused: &[ReusedSpan], text_check: Option<(u64, u32)>) -> PlaceSummary {
+        let reuse_index = {
+            let (node_index, old_nodes, path_ids, next_id) = (&*self.node_index, &*self.nodes, &mut *self.path_ids, &mut *self.next_id);
+            node_index.reuse_if_same_ids(old_nodes, nodes, reused, |path| {
+                if let Some(&id) = path_ids.get(path) { return id; }
+                let id = NodeId(*next_id);
+                *next_id += 1;
+                path_ids.insert(types::NodePath::from(path), id);
+                id
+            })
+        };
+        if text_check.is_none() { self.node_index.clear_solve_meta(); }
+        if !reuse_index { self.node_index.rebuild(nodes.len()); }
+        let mut has_above_fit = false;
+        let mut clean_text_spans = Vec::new();
         let mut deferred = Vec::new();
         let mut span_y = Vec::new();
         let mut span_idx = 0usize;
@@ -282,7 +312,20 @@ impl Measurement<'_> {
                 self.node_id(&nodes[i].path)
             };
             nodes[i].id = id;
-            self.node_index.insert(id, i);
+            if !reuse_index {
+                self.node_index.insert(id, i);
+            }
+            if nodes[i].deferred_offscreen() {
+                has_above_fit |= nodes[i].above.as_ref().is_some_and(|a| a.fit);
+                nodes[i].local = MRect::new(0.0, 0.0, 0.0, 0.0);
+                let (px, py) = nodes[i]
+                    .parent()
+                    .map_or((0.0, 0.0), |p| (nodes[p].target[0], nodes[p].target[1]));
+                nodes[i].target = [px, py, px, py];
+                nodes[i].clear_inset();
+                i += 1;
+                continue;
+            }
             let mut l = taffy.box_layout(nodes[i].taffy);
             // Right to left: laid out left to right, then mirrored inside the parent (`El::dir`).
             if let Some(p) = nodes[i].parent().filter(|&p| nodes[p].flow() == Flow::Rtl && nodes[i].pin() == Pin::Flowing) {
@@ -297,6 +340,7 @@ impl Measurement<'_> {
             let mut y = py + l.y;
             let mut resolved = true;
             if let Some(a) = &nodes[i].above {
+                has_above_fit |= a.fit;
                 if let Some(j) = anchor_index(nodes, i, a) {
                     let b = boundary_index(nodes, i);
                     if j < i && b.is_none_or(|b| b < i) && deferred.is_empty() {
@@ -366,38 +410,40 @@ impl Measurement<'_> {
                         && nodes[i].same_inset_bits(r_old)
                 }
             {
-                let span_root = i;
+                let (span_root, span_parent, r_old_parent) = (i, nodes[i].parent(), self.nodes[span.old_start].parent());
+                let sibling_parent_ok = span_parent.is_some_and(|p| {
+                    nodes[p].flow() != Flow::Rtl && r_old_parent.and_then(|op| self.nodes.get(op)).is_some_and(|old_p| {
+                        old_p.id == nodes[p].id && old_p.flow() != Flow::Rtl
+                            && old_p.target[0].to_bits() == nodes[p].target[0].to_bits()
+                            && old_p.target[1].to_bits() == nodes[p].target[1].to_bits()
+                    })
+                });
+                let track_text = span.moved.then_some(text_check).flatten();
+                let root_text_clean = track_text.is_some_and(|(te, sb)| node_text_clean_for_skip(&nodes[span_root], te, sb));
+                let mut interior_text_clean = track_text.is_some();
                 let mut k = 1usize;
                 while k < span.len {
-                    let ni = span_root + k;
-                    let oi = span.old_start + k;
-                    let old = &self.nodes[oi];
-                    let n = &nodes[ni];
-                    // Stop before any slot Taffy wrote since the last committed `apply` or any
-                    // text node with detached inline/trailing/line-widget children (whose
-                    // geometry is overwritten after `place()` by `place_inline_children`).
-                    let can_copy = n.id != NodeId(0)
-                        && n.id == old.id
-                        && n.taffy == old.taffy
-                        && !is_box_written(taffy, n.taffy)
-                        && n.flow() != Flow::Rtl
-                        && n.parent().is_some_and(|p| p >= span_root && p < ni)
-                        && !n
-                            .text_spec()
-                            .is_some_and(crate::runtime::commit::text_layout::needs_inline_placement)
-                        && n.cold
-                            .get()
-                            .and_then(|c| c.rare.get())
-                            .is_none_or(|r| r.above.is_none() && r.span_y_of.is_none());
-                    if !can_copy {
-                        break;
+                    let (ni, oi) = (span_root + k, span.old_start + k);
+                    let (old, n) = (&self.nodes[oi], &nodes[ni]);
+                    let parent_ok = n.parent().is_some_and(|p| p >= span_root && p < ni)
+                        || (sibling_parent_ok && n.parent() == span_parent && old.parent() == r_old_parent);
+                    let can_copy = n.id != NodeId(0) && !n.deferred_offscreen() && !old.deferred_offscreen()
+                        && n.id == old.id && n.taffy == old.taffy && !is_box_written(taffy, n.taffy)
+                        && n.flow() != Flow::Rtl && parent_ok
+                        && !n.text_spec().is_some_and(crate::runtime::commit::text_layout::needs_inline_placement)
+                        && n.cold.get().and_then(|c| c.rare.get()).is_none_or(|r| r.above.is_none() && r.span_y_of.is_none());
+                    if !can_copy { break; }
+                    if interior_text_clean && let Some((te, sb)) = track_text && !node_text_clean_for_skip(n, te, sb) {
+                        interior_text_clean = false;
                     }
                     let id = n.id;
                     debug_assert_eq!(self.path_ids.get(n.path.as_str()).copied(), Some(id));
                     nodes[ni].local = old.local;
                     nodes[ni].target = old.target;
                     nodes[ni].copy_inset_from(old);
-                    self.node_index.insert(id, ni);
+                    if !reuse_index {
+                        self.node_index.insert(id, ni);
+                    }
                     #[cfg(debug_assertions)]
                     {
                         let expected = taffy.box_layout(nodes[ni].taffy);
@@ -425,6 +471,10 @@ impl Measurement<'_> {
                     }
                     k += 1;
                 }
+                if interior_text_clean && k > 1 {
+                    let start = if root_text_clean { span_root } else { span_root + 1 };
+                    clean_text_spans.push((start, span_root + k));
+                }
                 i = span_root + k;
                 span_idx += 1;
                 continue;
@@ -436,6 +486,10 @@ impl Measurement<'_> {
         }
         for i in span_y {
             self.place_span_y(nodes, i);
+        }
+        PlaceSummary {
+            has_above_fit,
+            clean_text_spans,
         }
     }
 

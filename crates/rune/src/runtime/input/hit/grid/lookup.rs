@@ -100,26 +100,7 @@ impl RuntimeCore {
             drop(borrow);
             return slice.iter().enumerate().rev().find_map(|(k, e)| f(k, e));
         };
-        match query {
-            GridQuery::Single(indices) => {
-                for &idx in indices.iter().rev() {
-                    let idx = idx as usize;
-                    if let Some(out) = f(idx, &slice[idx]) {
-                        return Some(out);
-                    }
-                }
-                None
-            }
-            GridQuery::Multi(slices) => {
-                let mut cur = RevCursor::Grid(slices);
-                while let Some(idx) = cur.next() {
-                    if let Some(out) = f(idx, &slice[idx]) {
-                        return Some(out);
-                    }
-                }
-                None
-            }
-        }
+        find_rev_query(query, |idx| f(idx, &slice[idx]))
     }
 
     #[inline]

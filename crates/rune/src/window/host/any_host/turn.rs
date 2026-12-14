@@ -424,6 +424,8 @@ impl Host {
             self.app.rt_mut().refuse_user_presence();
         }
         self.hidden_input(event_loop);
+        #[cfg(target_os = "macos")]
+        self.run_macos_post_frame_chores();
         self.a11y_turn();
         // After the first frame: its on_ready, hooks, the GPU's start and the accessibility
         // adapter, one a turn, none while input waits; the loop turns again while some are owed.

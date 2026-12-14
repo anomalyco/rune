@@ -912,3 +912,53 @@ fn home_end_preserves_soft_wrap_affinity_on_parley_layout() {
     e.apply_command(EditCmd::MoveToBeginningOfLine { extend: false }, some_flow, false, None, 10);
     assert_eq!((e.anchor, e.focus, e.affinity), (0, 0, Downstream));
 }
+
+#[test]
+fn paragraph_navigation_platform_semantics_selection_multi_caret_and_secure() {
+    let mut ts = TextSystem::default();
+    let text = "alpha bravo charlie delta echo foxtrot\nsecond para\nthird";
+    let (p1, p2) = (text.find('\n').unwrap(), text.rfind('\n').unwrap());
+    let layout = ts.layout_rich(text, &[], TextStyle::new(14.0, 400.0), 1.0, Some(90.0));
+    assert!(layout.lines().count() >= 4, "paragraph 0 must soft-wrap");
+    let flow = Some(TextFlow::Single(&layout));
+    let (opt, opt_s) = (Mods { alt: true, ..Mods::default() }, Mods { alt: true, shift: true, ..Mods::default() });
+    let (ctrl_cmd, ctrl_only) = (Mods { ctrl: true, cmd: true, ..Mods::default() }, Mods { ctrl: true, ..Mods::default() });
+    let ctrl_s = Mods { ctrl: true, cmd: true, shift: true, ..Mods::default() };
+
+    let mut e = TextEdit::new(text);
+    e.set_caret(3);
+    e.key_in_on(&plain(Key::Down), flow, KeyPlatform::Mac);
+    assert!(e.focus < p1 && matches!(e.column, Column::Kept(_)));
+    for exp in [p1, p2, text.len()] {
+        e.key_in_on(&key(Key::Down, opt), flow, KeyPlatform::Mac);
+        assert_eq!((e.anchor, e.focus, matches!(e.column, Column::Free)), (exp, exp, true));
+    }
+    e.set_caret(p2 + 2);
+    for exp in [p2 + 1, p1 + 1, 0] { e.key_in_on(&key(Key::Up, opt), flow, KeyPlatform::Mac); assert_eq!(e.focus, exp); }
+    e.key_in_on(&key(Key::Down, opt_s), flow, KeyPlatform::Mac);
+    assert_eq!((e.anchor, e.focus), (0, p1));
+
+    e.set_caret(3);
+    e.key_in_on(&key(Key::Down, opt), flow, KeyPlatform::Linux);
+    assert!(e.focus < p1);
+    e.set_caret(3);
+    for (m, plat, exp) in [(ctrl_cmd, KeyPlatform::Windows, p1 + 1), (ctrl_only, KeyPlatform::Linux, p2 + 1), (ctrl_cmd, KeyPlatform::Linux, text.len())] {
+        e.key_in_on(&key(Key::Down, m), flow, plat);
+        assert_eq!((e.anchor, e.focus, matches!(e.column, Column::Free)), (exp, exp, true));
+    }
+    e.key_in_on(&key(Key::Up, ctrl_s), flow, KeyPlatform::Linux);
+    assert_eq!((e.anchor, e.focus), (text.len(), p2 + 1));
+
+    e.set_caret(2); assert!(e.add_caret(p1 + 3));
+    e.key_in_on(&key(Key::Up, ctrl_cmd), flow, KeyPlatform::Linux);
+    assert_eq!((e.focus, e.secondary_carets().map(|(_, f, _)| f).collect::<Vec<_>>()), (0, vec![p1 + 1]));
+    e.key_in_on(&key(Key::Up, ctrl_cmd), flow, KeyPlatform::Linux);
+    assert_eq!((e.focus, e.has_extra_carets()), (0, false));
+    e.set_caret(2);
+    e.key_in_read_only_on(&key(Key::Down, ctrl_cmd), flow, KeyPlatform::Linux);
+    assert_eq!((e.focus, e.text.as_str()), (p1 + 1, text));
+    let mut sec = TextEdit::new("secret1\nsecret2").secure(); sec.set_single_line(false);
+    assert_eq!((sec.paragraph_jump(3, false, true), sec.paragraph_jump(3, true, false)), (0, sec.text.len()));
+    sec.key_in_on(&key(Key::Up, opt_s), None, KeyPlatform::Mac); assert_eq!((sec.anchor, sec.focus), (0, sec.text.len()));
+    sec.key_in_on(&key(Key::Down, ctrl_cmd), None, KeyPlatform::Linux); assert_eq!((sec.anchor, sec.focus), (sec.text.len(), sec.text.len()));
+}

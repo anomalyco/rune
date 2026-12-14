@@ -25,6 +25,7 @@ pub(super) struct Snapshot {
     pub(super) soft_breaks: SharedSlice<u32>,
 }
 
+#[cfg(feature = "json")]
 impl Snapshot {
     pub(super) fn from_text_and_meta(text: Arc<Wiped>, meta: Meta) -> Self {
         Self {
@@ -204,6 +205,7 @@ impl Change {
     }
 
     /// The step from `before` to `after`.
+    #[cfg(feature = "json")]
     pub(super) fn between(before: &Snapshot, after: &Snapshot) -> Change {
         Change::to_text(before, &after.text, Meta::of(after), &[])
     }

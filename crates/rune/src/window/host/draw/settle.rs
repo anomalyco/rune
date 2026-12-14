@@ -151,10 +151,12 @@ impl WindowFrame<'_> {
             l.redraw_step(RedrawEvent::DrewOutsidePaint);
         }
         #[cfg(target_os = "macos")]
+        let redraw_ev = crate::window::surface::redraw::macos_draw_redraw_event(self.host.in_paint(), self.host.ime_waits);
+        #[cfg(target_os = "macos")]
         if let Some(l) = self.host.win.as_mut() {
             l.native.copy_src.note_presented(self.state.used_copy_src);
             l.native.metal_alpha.note_presented(self.state.used_metal_alpha);
-            l.redraw_step(RedrawEvent::DrewOutsidePaint);
+            l.redraw_step(redraw_ev);
             if let Some(pacing) = &mut l.native.pacing {
                 pacing.presented(submitted);
             }
@@ -265,6 +267,12 @@ impl WindowFrame<'_> {
         {
             self.host.rearm_window_wayland_presentation(seq);
         }
+        #[cfg(target_os = "macos")]
+        let macos_hook = self.host.win.as_ref().is_some_and(|l| l.native.present.is_some());
+        #[cfg(target_os = "macos")]
+        if !self.state.hidden && macos_hook && let Some(seq) = drawable {
+            self.host.after_presented.rearm_drawable(seq);
+        }
         let after_ids = if self.state.hidden {
             Vec::new()
         } else {
@@ -286,17 +294,10 @@ impl WindowFrame<'_> {
                 }
                 #[cfg(target_os = "macos")]
                 {
-                    drawable
-                        .filter(|_| {
-                            self.host
-                                .win
-                                .as_ref()
-                                .is_some_and(|l| l.native.present.is_some())
-                        })
-                        .map_or(
-                            crate::frame::after_presented::WaitKind::NextTurn { ready: false },
-                            crate::frame::after_presented::WaitKind::Drawable,
-                        )
+                    drawable.filter(|_| macos_hook).map_or(
+                        crate::frame::after_presented::WaitKind::NextTurn { ready: false },
+                        crate::frame::after_presented::WaitKind::Drawable,
+                    )
                 }
                 #[cfg(target_os = "windows")]
                 {
@@ -416,38 +417,32 @@ impl WindowFrame<'_> {
         );
         #[cfg(not(feature = "media"))]
         let surfaces_advanced = false;
+        let moving = info.animating || window_moving
+            || self.host.app.rt().retained_present_animating() || surfaces_advanced;
         self.host.idle = Presented::settle_with_policy(
-            &mut l.presented,
-            self.host.app.rt(),
-            &l.config,
-            surface,
-            info.animating
-                || window_moving
-                || self.host.app.rt().retained_present_animating()
-                || surfaces_advanced,
-            next_tick,
-            rests && !surfaces_advanced,
-            self.host.app.compositor_draws_own(),
-            record_moving,
+            &mut l.presented, self.host.app.rt(), &l.config, surface, moving, next_tick,
+            rests && !surfaces_advanced, self.host.app.compositor_draws_own(), record_moving,
         );
         if !self.state.hidden {
-            let _ = rest::step(
-                &mut self.host.rest,
-                RestEvent::Drew {
-                    now,
-                    low: rest::low_memory(),
-                },
-            );
+            #[cfg(target_os = "macos")]
+            rest::note_active_frame_at(now);
+            let _ = rest::step(&mut self.host.rest, RestEvent::Drew { now, low: rest::low_memory() });
         }
-        #[cfg(target_os = "macos")]
-        self.settle_launch_drawables(now);
-        let Some(l) = self.host.win.as_mut() else {
-            return;
-        };
         #[cfg(target_os = "macos")]
         let gesture_active = self.host.app.rt().wheel_gesture_active();
         #[cfg(not(target_os = "macos"))]
         let gesture_active = false;
+        #[cfg(target_os = "macos")]
+        {
+            let scroll_active = scroll_promotes_drawables(self.host.app.rt(), gesture_active);
+            let ext = window_moving || surfaces_advanced
+                || (info.animating && !info.runtime_animating) || self.host.app.compositor_animating();
+            let active = frame_promotes_drawables(self.host.app.rt(), self.host.idle, trace_frames, ext, next_tick);
+            self.settle_drawable_count(active, scroll_active);
+        }
+        let Some(l) = self.host.win.as_mut() else {
+            return;
+        };
         if !self.state.hidden && (!self.host.idle || gesture_active || trace_frames) {
             self.schedule_non_idle_redraw(now, submitted);
             if let Some(l) = self.host.win.as_ref() {
@@ -475,52 +470,134 @@ impl WindowFrame<'_> {
         }
         self.host.apply_post_frame_cold_trim();
     }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn settle_drawable_count(&mut self, active: bool, scroll_active: bool) {
+        if self.state.hidden { return; }
+        if self.host.frame_latency.is_some_and(|n| n <= 1) {
+            let next = self.host.win.as_mut().and_then(|l| {
+                l.native.launch_drawables.sync_target(1, l.config.desired_maximum_frame_latency)
+            });
+            if let Some(latency) = next { self.host.apply_frame_latency(latency); }
+            return;
+        }
+        let next = self.host.win.as_mut().and_then(|l| l.native.launch_drawables.settle_frame(active, scroll_active));
+        if let Some(latency) = next { self.host.apply_frame_latency(latency); }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn settle_drawable_count_idle(&mut self) {
+        if !self.state.hidden && let Some(l) = self.host.win.as_mut() {
+            drop(l.native.launch_drawables.step(
+                crate::window::surface::launch_drawables::DrawableCountEvent::SettledIdle,
+            ));
+        }
+    }
+}
+
+/// True when phased trackpad gestures, smooth mouse-wheel/momentum coasting, or direct unphased
+/// mouse-wheel scrolling is active so `DrawableCountPolicy` promotes immediately to 3 drawables.
+#[cfg(all(not(target_arch = "wasm32"), any(test, target_os = "macos")))]
+#[inline]
+pub(super) fn scroll_promotes_drawables(rt: &RuntimeCore, gesture_active: bool) -> bool {
+    gesture_active || rt.has_active_scroll_coast() || rt.scrolling()
+}
+
+/// True when a settled frame represents active motion for `DrawableCountPolicy`, excluding
+/// background-only `AnimSource::VIRTUAL_FILL` overscan hydration from promoting `TwoWarm -> Three`.
+#[cfg(all(not(target_arch = "wasm32"), any(test, target_os = "macos")))]
+#[inline]
+pub(super) fn frame_promotes_drawables(
+    rt: &RuntimeCore, idle: bool, trace_frames: bool, external_moving: bool, next_tick: Option<Instant>,
+) -> bool {
+    if trace_frames { return true; }
+    if idle { return false; }
+    if rt.anim_sources() == crate::runtime::AnimSource::VIRTUAL_FILL
+        && !external_moving && !rt.retained_present_animating()
+    { return !Presented::runtime_idle(rt, false, next_tick); }
+    true
+}
+
+/// Demote only on actual idle/unseen rest (`GiveBackUnused`/`GiveBackAll`), never on active memory warnings.
+#[cfg(all(not(target_arch = "wasm32"), any(test, target_os = "macos")))]
+#[inline]
+pub(super) const fn can_demote_on_rest(rest: crate::window::Rest, memory_warning: bool) -> bool {
+    !memory_warning && matches!(rest, crate::window::Rest::Idle | crate::window::Rest::Rested)
+}
+
+#[cfg(all(not(target_arch = "wasm32"), any(test, target_os = "macos")))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DemoteOp { ApplyLatency(u32), RetireNowIsIdle }
+
+/// Resolves deferred `Demoting -> Two` after `Retire::retire_now`, immediately stepping
+/// `GpuDrained` if `retire_now` drained synchronously so `Demoting` never stalls.
+#[cfg(all(not(target_arch = "wasm32"), any(test, target_os = "macos")))]
+pub(super) fn finish_demote_step(
+    policy: &mut crate::window::surface::launch_drawables::DrawableCountPolicy,
+    demote_to: Option<u32>,
+    mut needs_retire: bool,
+    can_demote: bool,
+    mut run: impl FnMut(DemoteOp) -> bool,
+) {
+    use crate::window::surface::launch_drawables::{
+        DrawableCountEffect, DrawableCountEvent, DrawableCountPolicy,
+    };
+    if let Some(latency) = demote_to && !run(DemoteOp::ApplyLatency(latency)) {
+        drop(policy.step(DrawableCountEvent::DemoteDeferred));
+        needs_retire = true;
+    }
+    if needs_retire && run(DemoteOp::RetireNowIsIdle) && *policy == DrawableCountPolicy::Demoting {
+        let retry = policy.step(DrawableCountEvent::GpuDrained { can_demote })
+            .into_iter().next().map(|DrawableCountEffect::SetLatency(n)| n);
+        if let Some(latency) = retry && !run(DemoteOp::ApplyLatency(latency)) {
+            drop(policy.step(DrawableCountEvent::DemoteDeferred));
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
 impl Host {
-    /// Reconciles `desired_maximum_frame_latency` against the macOS target (`FRAME_LATENCY`, 3
-    /// drawables across all refresh rates) without calling `configure`, returning `Some(next)`
-    /// when the caller must configure the surface (unless an upcoming `resize_surface` already
-    /// does). Skips hidden, shrunk (`1×1`), minimized, zero-sized, or unconfigured surfaces so
-    /// hidden drawables are never expanded.
+    /// Reconciles `desired_maximum_frame_latency` against the macOS steady target ceiling without
+    /// calling `configure`, returning `Some(next)` only when the policy lowers the active latency.
     pub(in crate::window) fn stage_display_frame_latency(&mut self) -> Option<u32> {
-        if self.frame_latency.is_some() || !self.life.shown() {
-            return None;
-        }
+        if self.frame_latency.is_some() || !self.life.shown() { return None; }
         let l = self.win.as_mut()?;
-        if !l.surface_ok
-            || l.surface.is_none()
-            || self.gpu.is_none()
-            || l.minimized()
+        if !l.surface_ok || l.surface.is_none() || self.gpu.is_none() || l.minimized()
             || l.native.hidden_drawable == crate::window::surface::HiddenDrawable::Shrunk
-            || l.config.width == 0
-            || l.config.height == 0
+            || l.config.width == 0 || l.config.height == 0
         {
             return None;
         }
         let target = crate::window::window_frame_latency_if_known(&l.window)?;
-        let next = l
-            .native
-            .launch_drawables
-            .sync_target(target, l.config.desired_maximum_frame_latency)?;
+        let next = l.native.launch_drawables.sync_target(target, l.config.desired_maximum_frame_latency)?;
         l.config.desired_maximum_frame_latency = next;
         Some(next)
     }
 
-    pub(in crate::window) fn apply_frame_latency(&mut self, latency: u32) {
-        let Some(l) = self.win.as_mut() else { return };
-        l.config.desired_maximum_frame_latency = latency;
-        if !l.surface_ok
-            || l.native.hidden_drawable == crate::window::surface::HiddenDrawable::Shrunk
-            || l.config.width == 0
-            || l.config.height == 0
-        {
-            return;
+    /// Applies `latency` (`1` = 2 drawables, `2` = 3 drawables): fast-path native Metal update
+    /// (~2 µs, zero `Surface::configure` or swap-gen bump), falling back to `configure` on wgpu.
+    fn try_apply_frame_latency(&mut self, latency: u32) -> bool {
+        let latency = latency.clamp(1, 2);
+        let Some(l) = self.win.as_mut() else { return true };
+        if !l.surface_ok || l.config.width == 0 || l.config.height == 0 {
+            l.config.desired_maximum_frame_latency = latency;
+            return true;
         }
         let (Some(surface), Some((gpu, _))) = (l.surface.as_ref(), self.gpu.as_ref()) else {
-            return;
+            l.config.desired_maximum_frame_latency = latency;
+            return true;
         };
+        if crate::gpu::native(&gpu.queue) {
+            if crate::gpu::set_metal_surface_frame_latency(surface, latency) {
+                l.config.desired_maximum_frame_latency = latency;
+                return true;
+            }
+            return false;
+        }
+        l.config.desired_maximum_frame_latency = latency;
+        if l.native.hidden_drawable == crate::window::surface::HiddenDrawable::Shrunk {
+            return true;
+        }
         match configure(surface, gpu, &l.config) {
             Ok(()) => {
                 rune_core::diagnostic::reset_code_for_window(
@@ -530,6 +607,7 @@ impl Host {
                 l.bump_swap_generation();
                 l.note_surface_configured();
                 self.meter.configured();
+                true
             }
             Err(error) => {
                 let msg = format!("a window's surface refused its frame latency: {error}");
@@ -542,17 +620,90 @@ impl Host {
                     &msg,
                 );
                 l.surface_ok = false;
+                false
             }
         }
     }
 
-    /// Reconciles `desired_maximum_frame_latency` for an auto-latency window against the macOS
-    /// target (`FRAME_LATENCY`, 3 drawables across all display refresh rates, including 60 Hz).
-    /// No-ops while hidden/shrunk/minimized/zero-sized, when an explicit `.frame_latency(...)` is
-    /// set, while `LaunchDrawables` holds the launch cap, or when the latency is unchanged.
+    pub(in crate::window) fn apply_frame_latency(&mut self, latency: u32) {
+        let _ = self.try_apply_frame_latency(latency);
+    }
+
     pub(in crate::window) fn sync_display_frame_latency(&mut self) {
-        if let Some(next) = self.stage_display_frame_latency() {
-            self.apply_frame_latency(next);
+        if let Some(next) = self.stage_display_frame_latency() { self.apply_frame_latency(next); }
+    }
+
+    fn finish_macos_demote(&mut self, demote_to: Option<u32>, needs_retire: bool, can_demote: bool) {
+        let Some(mut policy) = self.win.as_ref().map(|l| l.native.launch_drawables) else { return };
+        finish_demote_step(&mut policy, demote_to, needs_retire, can_demote, |op| match op {
+            DemoteOp::ApplyLatency(latency) => self.try_apply_frame_latency(latency),
+            DemoteOp::RetireNowIsIdle => {
+                if let Some((gpu, _)) = self.gpu.as_ref() {
+                    self.retire.retire_now(gpu, crate::time::now());
+                }
+                self.retire.deadline().is_none()
+            }
+        });
+        if let Some(l) = self.win.as_mut() { l.native.launch_drawables = policy; }
+    }
+
+    /// Demotes `Three -> Two` on actual `GiveBackUnused`/`GiveBackAll` rest once GPU completion
+    /// drains, and shrinks `CAMetalLayer.drawableSize` to `1×1` on `GiveBackAll` when minimized or
+    /// occluded. Never demotes during active drawing on OS memory-pressure warnings.
+    pub(in crate::window) fn on_macos_drawable_rest(&mut self, all: bool) {
+        use crate::window::surface::launch_drawables::DrawableCountPolicy;
+        if can_demote_on_rest(self.rest, false) {
+            let wants_demote = self.win.as_ref().is_some_and(|l| l.native.launch_drawables.wants_idle_demote());
+            let can_demote = self.gpu.as_ref().is_some_and(|(gpu, _)| !gpu.is_lost() && crate::gpu::native(&gpu.queue));
+            let gpu_drained = wants_demote && can_demote && self.retire.deadline().is_none()
+                && self.gpu.as_ref().is_some_and(|(gpu, _)| {
+                    matches!(
+                        rune_gpu::health::poll(&gpu.device, wgpu::PollType::Poll),
+                        Ok(wgpu::PollStatus::QueueEmpty | wgpu::PollStatus::WaitSucceeded)
+                    )
+                });
+            let (demote_to, pending) = {
+                let Some(l) = self.win.as_mut() else { return };
+                let next = l.native.launch_drawables.idle_rest(gpu_drained, can_demote);
+                (next, l.native.launch_drawables == DrawableCountPolicy::Demoting)
+            };
+            self.finish_macos_demote(demote_to, pending, can_demote);
+        }
+        if all { self.shrink_macos_unseen_drawable(); }
+    }
+
+    /// Completes a deferred `Three -> Two` demotion once `Retire::poll_due` finishes at rest.
+    pub(in crate::window) fn on_macos_drawable_retire_due(&mut self) {
+        use crate::window::surface::launch_drawables::{DrawableCountEffect, DrawableCountEvent};
+        if !can_demote_on_rest(self.rest, false) { return; }
+        let can_demote = self.gpu.as_ref().is_some_and(|(gpu, _)| !gpu.is_lost() && crate::gpu::native(&gpu.queue));
+        let demote_to = self.win.as_mut().and_then(|l| {
+            l.native.launch_drawables.step(DrawableCountEvent::GpuDrained { can_demote })
+                .into_iter().next().map(|DrawableCountEffect::SetLatency(n)| n)
+        });
+        self.finish_macos_demote(demote_to, false, can_demote);
+    }
+
+    /// Shrinks `CAMetalLayer.drawableSize` to `1×1` when a shown macOS window is minimized or
+    /// fully occluded, releasing back-buffer IOSurfaces until `restore_hidden_drawable()` runs.
+    pub(in crate::window) fn shrink_macos_unseen_drawable(&mut self) {
+        if !self.life.shown() { return; }
+        let (launcher, covered) = (self.launcher(), self.life.covered());
+        let Some(l) = self.win.as_mut() else { return };
+        let unseen = covered || l.minimized() || (!l.native.prime.presumes() && l.natively_occluded());
+        if !crate::window::surface::HiddenDrawable::should_shrink_unseen_window(
+            launcher, l.surface_ok, (l.config.width, l.config.height), unseen,
+        ) {
+            return;
+        }
+        for effect in l.native.hidden_drawable.step(crate::window::surface::HiddenDrawableEvent::Unseen) {
+            if effect == crate::window::surface::HiddenDrawableEffect::Shrink
+                && let Some(surface) = l.surface.as_ref()
+            {
+                crate::platform::macos::set_drawable_size(surface, 1, 1);
+                l.bump_swap_generation();
+                l.damage.reset();
+            }
         }
     }
 }
@@ -640,3 +791,7 @@ pub(in crate::window::host) fn finalize_present_retries(
     }
     !lost
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "settle_drawable_tests.rs"]
+mod settle_drawable_tests;

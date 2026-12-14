@@ -18,11 +18,9 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 #[cfg(any(test, not(target_arch = "wasm32")))]
 use std::sync::atomic::AtomicU64;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 #[cfg(any(test, not(target_arch = "wasm32")))]
 use std::sync::mpsc;
-#[cfg(any(test, not(target_arch = "wasm32")))]
-use std::sync::OnceLock;
 #[cfg(any(test, not(target_arch = "wasm32")))]
 use std::time::Duration;
 use rune_core::{machine::Seq, time::Instant};
@@ -117,7 +115,18 @@ pub use process::native_worker_started;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> { rune_core::sync::lock_unpoisoned(m) }
 
+/// Extractor returning `(byte_range, pill_id)` pairs parsed from clipboard HTML.
+pub type HtmlPillExtractor = fn(&str) -> Vec<(std::ops::Range<usize>, String)>;
 
+static HTML_PILL_EXTRACTOR: OnceLock<HtmlPillExtractor> = OnceLock::new();
+
+/// Registers the HTML pill extractor used to recognize Rune's own copied pills on round-trip
+/// paste. Called lazily by `rune` when text editing is first used so apps without editable fields
+/// never root `rune_edit::TextEdit::from_html` through `rune-transfer`.
+#[inline]
+pub fn register_html_pill_extractor(extractor: HtmlPillExtractor) {
+    HTML_PILL_EXTRACTOR.set(extractor).ok();
+}
 
 /// How often the worker checks that a held secret is still on the clipboard. Where there is no
 /// change count (Linux) it compares the text's fingerprint, so it checks less often.
@@ -129,10 +138,15 @@ const WATCH: Duration = if cfg!(any(target_os = "macos", target_os = "ios", targ
 };
 
 /// The pill copy Rune wrote last, while the clipboard still holds that exact write.
+///
+/// When copied before `register_html_pill_extractor` has run, `html` keeps the copied markup so
+/// pill ranges can be extracted lazily once text editing mounts (or compared via sanitized HTML
+/// equality when `rune-transfer` is used standalone without `rune-edit`).
 struct OwnPills {
     revision: Option<u64>,
     text_print: u64,
-    pills: Vec<(std::ops::Range<usize>, String)>,
+    html: String,
+    pills: Option<Vec<(std::ops::Range<usize>, String)>>,
 }
 
 /// The outside moments of a write, in the order it reaches them: encoding an image, starting a
@@ -244,16 +258,24 @@ impl Core {
 
     fn answer<B: Backend>(&mut self, cb: &mut B, purpose: Purpose) -> Option<Reply> {
         let mut reply = purpose.answer(cb)?;
-        if let Reply::Content { content, .. } = &mut reply && let Some(own) = &self.own_pills {
+        if let Reply::Content { content, .. } = &mut reply && let Some(own) = &mut self.own_pills {
             let rev_ok = match (own.revision, cb.revision()) {
                 (Some(a), Some(b)) => a == b,
                 (None, None) => true,
                 _ => false,
             };
             let html_ok = content.html().is_some_and(|h| {
-                let frag = rune_edit::TextEdit::from_html(h);
-                frag.pills().count() == own.pills.len()
-                    && frag.pills().zip(&own.pills).all(|((r1, id1), (r2, id2))| r1 == *r2 && id1 == id2)
+                if let Some(extract) = HTML_PILL_EXTRACTOR.get() {
+                    let expected = own.pills.get_or_insert_with(|| extract(&own.html));
+                    if expected.is_empty() {
+                        return false;
+                    }
+                    let pills = extract(h);
+                    pills.len() == expected.len()
+                        && pills.iter().zip(expected.iter()).all(|((r1, id1), (r2, id2))| r1 == r2 && id1 == id2)
+                } else {
+                    !own.html.is_empty() && html::sanitize_html(&own.html) == h
+                }
             });
             if rev_ok && self.keys.hash_one(content.text()) == own.text_print && html_ok {
                 content.mark_own_pills();
@@ -315,15 +337,25 @@ impl Core {
             .then(|| copy.content.html())
             .flatten()
             .filter(|h| h.contains("<span data-pill="))
-            .map(|h| {
-                let frag = rune_edit::TextEdit::from_html(h);
-                OwnPills {
-                    revision: rev,
-                    text_print: self.keys.hash_one(copy.content.text()),
-                    pills: frag.pills().map(|(r, id)| (r, id.to_owned())).collect(),
+            .and_then(|h| {
+                let text_print = self.keys.hash_one(copy.content.text());
+                if let Some(extract) = HTML_PILL_EXTRACTOR.get() {
+                    let pills = extract(h);
+                    (!pills.is_empty()).then(|| OwnPills {
+                        revision: rev,
+                        text_print,
+                        html: String::new(),
+                        pills: Some(pills),
+                    })
+                } else {
+                    Some(OwnPills {
+                        revision: rev,
+                        text_print,
+                        html: h.to_owned(),
+                        pills: None,
+                    })
                 }
-            })
-            .filter(|o| !o.pills.is_empty());
+            });
         if let (Some(delay), Some(slot)) = (copy.clear_after, slot) {
             slot.held();
             let due = steps.now().checked_add(delay);

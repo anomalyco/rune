@@ -5,8 +5,7 @@ use super::{DialogAnswer, DialogOutcome, FileDialogError, FileDialogFilesResult,
 use super::portal_format::{Filter, accept_label, filters, filters_indexed, outcome, outcome_many, outcome_save, parent_window, path_bytes};
 use crate::platform::portal::{self, DEST, PATH, RequestError, RequestTimeouts};
 use futures_lite::FutureExt;
-use std::{collections::HashMap, sync::atomic::{AtomicU32, Ordering}, time::Duration};
-use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use std::{collections::HashMap, time::Duration};
 use zbus::{Connection, Proxy, zvariant::{OwnedValue, Value}};
 
 const INTERFACE: &str = "org.freedesktop.portal.FileChooser";
@@ -14,27 +13,7 @@ const INTERFACE: &str = "org.freedesktop.portal.FileChooser";
 /// has no timeout.
 const RPC_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// The focused X11 window, the dialog's parent. 0 is none; a Wayland window's parent is its
-/// xdg-foreign export (`platform/wayland/foreign`).
-static PARENT: AtomicU32 = AtomicU32::new(0);
 
-pub(crate) fn window_focus(window: &winit::window::Window, focused: bool) {
-    crate::platform::wayland::foreign::wire::window_focus(window, focused);
-    let Ok(handle) = window.window_handle() else { return };
-    let id = match handle.as_raw() {
-        RawWindowHandle::Xlib(w) => u32::try_from(w.window).unwrap_or(0),
-        RawWindowHandle::Xcb(w) => w.window.get(),
-        _ => 0,
-    };
-    if id == 0 { return; }
-    if focused { PARENT.store(id, Ordering::Relaxed); }
-    else { PARENT.compare_exchange(id, 0, Ordering::Relaxed, Ordering::Relaxed).ok(); }
-}
-
-/// The window is hiding or closing: a Wayland window's export goes with it.
-pub(crate) fn window_hidden(window: &winit::window::Window) {
-    crate::platform::wayland::foreign::wire::window_hidden(window);
-}
 
 #[cold]
 #[inline(never)]
@@ -104,7 +83,7 @@ async fn show_outcome_with_parent(
 
 pub(super) async fn show_outcome(kind: FileDialogKind, multiple: bool, options: FileDialogOptions) -> DialogOutcome {
     let wayland = crate::platform::wayland::foreign::wire::parent();
-    let parent = parent_window(PARENT.load(Ordering::Relaxed), wayland.as_deref());
+    let parent = parent_window(super::presenter::focused_x11_parent(), wayland.as_deref());
     show_outcome_with_parent(kind, multiple, options, parent).await
 }
 
