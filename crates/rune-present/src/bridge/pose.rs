@@ -568,13 +568,15 @@ impl PresentBridge {
     /// Clears `Reconcile` / `Armed` back to `Full` on a normal full commit or rest/shutdown
     /// without double-counting rejection telemetry.
     pub(super) fn reset_pose_to_full_quiet(&mut self) {
+        let was_armed_or_pending = self.pose_state.armed_or_pending().is_some();
+        let under_cap = self.consecutive_zero_pose_arms() < Self::MAX_ZERO_YIELD_REARMS;
         self.pending_pose_wheel = false;
         self.pose_burst_needs_hover_refresh = false;
         self.last_applied_chrome = None;
         if !self.wants_lazy_pose_arm() {
             self.pose_arm_yield = PoseArmYield::Healthy;
         }
-        if self.consecutive_zero_pose_arms() < Self::MAX_ZERO_YIELD_REARMS {
+        if was_armed_or_pending && under_cap {
             self.last_arm_attempted_rev = 0;
         }
         if let PoseFastPathState::PosePending { plan, .. } = self.pose_state {
