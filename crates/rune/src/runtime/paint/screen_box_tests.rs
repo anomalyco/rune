@@ -109,7 +109,7 @@ fn screen_box_sizes_zero_alloc_and_same_visual() {
     #[cfg(target_pointer_width = "64")]
     assert_eq!(size_of::<Visual>(), 32);
     #[cfg(target_pointer_width = "64")]
-    assert_eq!(size_of::<Node>(), 144);
+    assert_eq!(size_of::<Node>(), 136);
     assert!(size_of::<Tx>() <= 400, "Tx grew past 400 bytes: {}", size_of::<Tx>());
     assert!(size_of::<Inh>() <= 96, "Inh grew past 96 bytes: {}", size_of::<Inh>());
     assert_eq!(size_of::<ScreenUnitOverride>(), 1);

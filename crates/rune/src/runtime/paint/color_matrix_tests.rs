@@ -53,7 +53,7 @@ fn struct_sizes_and_cold_allocation_invariants_hold() {
     #[cfg(target_pointer_width = "64")]
     {
         assert_eq!(std::mem::size_of::<El>(), 160, "El must remain 160 bytes");
-        assert_eq!(std::mem::size_of::<crate::runtime::Node>(), 144, "Node must remain 144 bytes");
+        assert_eq!(std::mem::size_of::<crate::runtime::Node>(), 136, "Node must remain 136 bytes");
         assert_eq!(std::mem::size_of::<crate::el::Visual>(), 32, "Visual must remain 32 bytes");
         assert!(std::mem::size_of::<crate::Tx>() <= 400, "Tx grew past 400 bytes: {}", std::mem::size_of::<crate::Tx>());
         assert!(std::mem::size_of::<Inh>() <= 96, "Inh grew past 96 bytes: {}", std::mem::size_of::<Inh>());

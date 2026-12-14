@@ -222,7 +222,7 @@ pub(in crate::runtime) enum VirtualScrollOwner {
     /// this nearest enclosing viewport.
     Single {
         list_id: NodeId,
-        list_path: Rc<str>,
+        list_path: types::NodePath,
     },
     /// Multiple direct virtual lists, a nested virtual list sharing this viewport, or a
     /// `virtual_items` container sit beneath this scroll viewport (fail-closed against `PoseOnly`).
@@ -426,14 +426,14 @@ impl RuntimeCore {
                         saw_resolved_ancestor = true;
                         match owners.entry(sid) {
                             std::collections::hash_map::Entry::Vacant(e) => {
-                                let rc = ln
-                                    .path
-                                    .as_rc()
-                                    .cloned()
-                                    .unwrap_or_else(|| Rc::from(list_path.as_str()));
+                                let path = if !ln.path.is_empty() {
+                                    ln.path.clone()
+                                } else {
+                                    types::NodePath::from(list_path.as_str())
+                                };
                                 e.insert(VirtualScrollOwner::Single {
                                     list_id,
-                                    list_path: rc,
+                                    list_path: path,
                                 });
                             }
                             std::collections::hash_map::Entry::Occupied(mut e) => {
@@ -521,7 +521,7 @@ pub(in crate::runtime) fn clear_old_nodes(
                 debug_assert!(
                     stub.is_moved_stub()
                         && stub.path.is_empty()
-                        && stub.path.as_rc().is_none()
+                        && stub.path.ptr_addr().is_none()
                         && stub.key.is_none()
                         && stub.text().is_none()
                         && stub.text_layout().is_none()

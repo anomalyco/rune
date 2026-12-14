@@ -24,7 +24,7 @@ fn elements_and_nodes_stay_small() {
     #[cfg(target_pointer_width = "64")]
     {
         assert_eq!(el, 160, "El must stay packed at 160 bytes");
-        assert_eq!(node, 144, "Node must stay packed at 144 bytes");
+        assert_eq!(node, 136, "Node must stay packed at 136 bytes");
         assert_eq!(std::mem::size_of::<crate::el::Visual>(), 32, "Visual must stay packed at 32 bytes");
         assert_eq!(std::mem::size_of::<rune_taffy::CompactStyle>(), 48, "CompactStyle must stay packed at 48 bytes");
         assert!(std::mem::size_of::<super::types::NodeCold>() <= 160, "NodeCold must stay compact (<= 160 bytes)");
@@ -34,7 +34,7 @@ fn elements_and_nodes_stay_small() {
         assert_eq!(std::mem::size_of::<crate::el::TextSpec>(), 112, "TextSpec must stay packed at 112 bytes");
         assert!(std::mem::size_of::<super::paint::keep::PaintRec>() <= 64, "PaintRec must stay packed to <= 64 bytes");
     }
-    assert!(el <= 160 && node <= 144, "El is {el} bytes and Node {node}");
+    assert!(el <= 160 && node <= 136, "El is {el} bytes and Node {node}");
 }
 
 #[test]

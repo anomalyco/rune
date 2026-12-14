@@ -50,7 +50,7 @@ fn el_key_el_and_node_sizes_stay_pinned_and_flatten_shares_rc_key() {
     {
         assert_eq!(std::mem::size_of::<El>(), 160);
         assert_eq!(std::mem::size_of::<Option<El>>(), 160);
-        assert_eq!(std::mem::size_of::<crate::runtime::Node>(), 144);
+        assert_eq!(std::mem::size_of::<crate::runtime::Node>(), 136);
     }
 
     // Passing `Rc<str>` to `El::key` and flattening into `Node::key` moves/shares the exact `Rc`.

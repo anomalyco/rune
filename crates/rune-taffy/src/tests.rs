@@ -15,7 +15,7 @@ fn compact_types_stay_within_size_budgets() {
     #[cfg(target_pointer_width = "64")]
     assert_eq!(size_of::<CompactStyle>(), 48);
     assert!(size_of::<CompactStyle>() <= 48);
-    assert_eq!(size_of::<CompactCache>(), 64);
+    assert_eq!(size_of::<CompactCache>(), 56);
     assert_eq!(size_of::<BoxLayout>(), 32);
 }
 

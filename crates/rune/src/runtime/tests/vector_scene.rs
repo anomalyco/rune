@@ -137,7 +137,7 @@ struct LottieRuntimeState {
 fn lottie_element_a11y_live_playback_reduced_motion_and_size_invariants() {
     assert_eq!(std::mem::size_of::<El>(), 160, "El must remain 160 bytes");
     #[cfg(target_pointer_width = "64")]
-    assert_eq!(std::mem::size_of::<crate::runtime::Node>(), 144, "Node must remain 144 bytes");
+    assert_eq!(std::mem::size_of::<crate::runtime::Node>(), 136, "Node must remain 136 bytes");
     assert!(
         std::mem::size_of::<Tx>() <= 400,
         "Tx must remain <= 400 bytes, got {}",
@@ -215,7 +215,7 @@ fn lottie_element_a11y_live_playback_reduced_motion_and_size_invariants() {
 fn lottie_cache_loads_cached_animation_into_runtime_and_keeps_size_invariants() {
     assert_eq!(std::mem::size_of::<El>(), 160, "El must remain 160 bytes");
     #[cfg(target_pointer_width = "64")]
-    assert_eq!(std::mem::size_of::<crate::runtime::Node>(), 144, "Node must remain 144 bytes");
+    assert_eq!(std::mem::size_of::<crate::runtime::Node>(), 136, "Node must remain 136 bytes");
     assert!(
         std::mem::size_of::<Tx>() <= 400,
         "Tx must remain <= 400 bytes, got {}",

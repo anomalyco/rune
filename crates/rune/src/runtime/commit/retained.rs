@@ -326,7 +326,7 @@ impl Measurement<'_> {
         taffy.begin_commit();
         let mut nodes = std::mem::take(self.spare_nodes);
         nodes.clear();
-        nodes.reserve(old_len.max(32));
+        types::reserve_quarter_octave(&mut nodes, old_len.max(32));
         let mut pending = std::mem::take(&mut self.memo.pending_scratch);
         pending.clear();
         let mut reused = std::mem::take(&mut self.memo.reused_scratch);
