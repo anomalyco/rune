@@ -15,9 +15,7 @@ use icu_normalizer::properties::{
     CanonicalDecompositionBorrowed,
 };
 use icu_properties::props::{BidiMirroringGlyph, GeneralCategory, GraphemeClusterBreak, Script};
-use icu_properties::{
-    CodePointMapData, CodePointMapDataBorrowed, PropertyNamesShort, PropertyNamesShortBorrowed,
-};
+use icu_properties::{CodePointMapData, CodePointMapDataBorrowed};
 use icu_segmenter::options::{
     LineBreakOptions, LineBreakStrictness, LineBreakWordOption, WordBreakInvariantOptions,
 };
@@ -137,11 +135,6 @@ impl AnalysisDataSources {
     #[inline(always)]
     pub fn decomposing_normalizer(&self) -> CanonicalDecompositionBorrowed<'_> {
         const { CanonicalDecomposition::new() }
-    }
-
-    #[inline(always)]
-    pub fn script_short_name(&self) -> PropertyNamesShortBorrowed<'static, Script> {
-        PropertyNamesShort::new()
     }
 
     #[inline(always)]

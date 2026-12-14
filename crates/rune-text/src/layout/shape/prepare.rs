@@ -692,11 +692,8 @@ pub(super) fn push_no_wrap(
     // `NoWrap` suppresses every soft break strictly inside `start..end` while preserving
     // breaks before `start` and after `end` (and still honoring explicit `\n` breaks).
     for &(start, end) in &scratch.no_wrap {
-        if let Some((last_rel, _)) =
-            unicode_segmentation::UnicodeSegmentation::grapheme_indices(&text[start..end], true)
-                .next_back()
-            && last_rel > 0
-        {
+        let last_rel = crate::segmenter::prev_grapheme_boundary(&text[start..end], end - start);
+        if last_rel > 0 {
             b.push(
                 StyleProperty::TextWrapMode(parley::TextWrapMode::NoWrap),
                 start..start + last_rel,

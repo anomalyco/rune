@@ -42,9 +42,7 @@ pub(crate) fn mono_tab_stops_with_styles(
                 }
             }
         } else {
-            for (i, grapheme) in
-                unicode_segmentation::UnicodeSegmentation::grapheme_indices(run, true)
-            {
+            for (i, grapheme) in crate::segmenter::grapheme_indices(run) {
                 match grapheme {
                     "\n" | "\r\n" => column = 0,
                     "\t" => {

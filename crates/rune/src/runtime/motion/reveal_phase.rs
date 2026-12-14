@@ -378,44 +378,14 @@ fn word_starts(s: &str, from: usize, out: &mut Vec<u32>) {
     }
 }
 
-/// First extended grapheme cluster boundary in `s` at or after `from`: returns `from` when `from`
-/// is already a boundary, or skips past a grapheme that began before `from` (combining marks,
-/// ZWJ sequences, regional indicator pairs) so a continuing cluster never restarts mid-grapheme.
-fn next_grapheme_start(s: &str, from: usize) -> usize {
-    use unicode_segmentation::{GraphemeCursor, GraphemeIncomplete};
-    if from == 0 || from >= s.len() {
-        return from.min(s.len());
-    }
-    let mut cursor = GraphemeCursor::new(from, s.len(), true);
-    let is_boundary = loop {
-        match cursor.is_boundary(s, 0) {
-            Ok(b) => break b,
-            Err(GraphemeIncomplete::PreContext(n)) => cursor.provide_context(&s[..n], 0),
-            Err(_) => break true,
-        }
-    };
-    if is_boundary {
-        return from;
-    }
-    loop {
-        match cursor.next_boundary(s, 0) {
-            Ok(Some(next)) => return next,
-            Ok(None) => return s.len(),
-            Err(GraphemeIncomplete::PreContext(n)) => cursor.provide_context(&s[..n], 0),
-            Err(_) => return s.len(),
-        }
-    }
-}
-
 /// Where each non-whitespace extended grapheme cluster of `s` at or after `from` starts, as byte
 /// offsets.
 fn grapheme_starts(s: &str, from: usize, out: &mut Vec<u32>) {
-    use unicode_segmentation::UnicodeSegmentation;
-    let start = next_grapheme_start(s, from);
+    let start = rune_text::segmenter::ceil_grapheme_boundary(s, from);
     if start >= s.len() {
         return;
     }
-    for (rel, g) in s[start..].grapheme_indices(true) {
+    for (rel, g) in rune_text::segmenter::grapheme_indices(&s[start..]) {
         if !g.chars().all(char::is_whitespace) {
             out.push((start + rel) as u32);
         }

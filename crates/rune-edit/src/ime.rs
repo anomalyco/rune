@@ -90,8 +90,9 @@ impl ImeText {
     /// The word (UAX #29) around byte `at` of `text`, for reconversion with no selection.
     #[doc(hidden)]
     pub fn word_at(&self, at: usize) -> Range<usize> {
-        use unicode_segmentation::UnicodeSegmentation;
-        self.text.split_word_bound_indices().map(|(i, w)| i..i + w.len()).find(|r| r.start <= at && at < r.end && !self.text[r.clone()].trim().is_empty())
+        rune_text::segmenter::split_word_bound_indices(&self.text)
+            .map(|(i, w)| i..i + w.len())
+            .find(|r| r.start <= at && at < r.end && !self.text[r.clone()].trim().is_empty())
             .unwrap_or(at..at)
     }
 }

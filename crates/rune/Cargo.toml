@@ -301,7 +301,6 @@ blake3 = { workspace = true }
 rustc-hash = { workspace = true }
 zeroize = { workspace = true }
 png = { workspace = true, optional = true }
-unicode-segmentation = { workspace = true }
 
 [target.'cfg(all(unix, not(target_os = "linux")))'.dependencies]
 # The thread CPU clock for frame profiles and debug builds' stall warnings.
@@ -438,6 +437,8 @@ naga = { version = "~30.0.1", default-features = false, features = ["wgsl-in", "
 rune-render = { workspace = true, features = ["test-hooks"] }
 # Experimental skrifa/zeno oracle in `examples/text_quality.rs`.
 skrifa = { workspace = true }
+# Differential UAX #29 grapheme oracle in `line_clamp_tests.rs` and `truncate_tests.rs`.
+unicode-segmentation = { workspace = true }
 zeno = { workspace = true }
 
 # Test fixtures and snapshot assertions when running `--no-default-features --tests`.
