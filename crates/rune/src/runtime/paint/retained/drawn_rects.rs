@@ -75,22 +75,28 @@ impl RuntimeCore {
                 st.x.offset as f32
             };
             let s = self.env.scale;
-            let vcold = self
+            if !(s.is_finite() && s > 0.0) {
+                return Vec2::new(raw_x, raw_y);
+            }
+            let (rigid_corr, rigid_gliding) = self
                 .tree
                 .node_index
                 .get(&root_node)
                 .and_then(|&idx| self.paint.inh_scratch.get(idx))
-                .map(|inh| self.paint.inh_cold_of(inh));
-            let align = |raw: f32, axis: usize| -> f32 {
-                if !(s.is_finite() && s > 0.0) {
-                    return raw;
-                }
-                match vcold {
-                    Some(c) if c.rigid_gliding[axis] => raw - c.rigid_corr[axis] / s,
-                    _ => (raw * s).round() / s,
-                }
-            };
-            Vec2::new(align(raw_x, 0), align(raw_y, 1))
+                .map_or(([0.0; 2], [false; 2]), |inh| {
+                    let c = self.paint.inh_cold_of(inh);
+                    (c.rigid_corr, c.rigid_gliding)
+                });
+            let rigid = [
+                crate::runtime::paint::pixel_snap::quantize_px(-raw_x * s),
+                crate::runtime::paint::pixel_snap::quantize_px(-raw_y * s),
+            ];
+            let eff_shift = crate::runtime::paint::pixel_snap::rigid_shift_px(
+                rigid,
+                rigid_corr,
+                rigid_gliding,
+            );
+            Vec2::new(-eff_shift[0] / s + 0.0, -eff_shift[1] / s + 0.0)
         } else {
             spec.scroll.map_or(Vec2::ZERO, |sc| sc.initial_offset)
         }

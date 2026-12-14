@@ -261,11 +261,8 @@ fn certificate_matches_virtual_list_predicates_and_hands_off_across_refills_and_
     );
     assert!(rt.core().can_pose_only_frame().is_err());
 
-    let mut animating = rt.frame(1.0 / 120.0);
-    if animating {
-        animating = rt.frame(1.0 / 120.0);
-    }
-    assert!(!animating, "single-step band refill must settle within 2 frames");
+    let animating = rt.frame(1.0 / 120.0);
+    assert!(!animating, "single-step band refill must settle in 1 frame");
     assert_eq!(
         rt.state.views.get(),
         views0,
