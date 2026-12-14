@@ -959,7 +959,7 @@ fn apple_tbdr_8_mib_cap_skips_retina_and_cold_synthetic_present_never_allocates(
     pop.step_with_policy(RetainedEvent::FinishDraw { partial: false }, policy);
     assert_eq!(pop.step_with_policy(arm_px(popover, 64), policy).0, RetainedEffect::Allocate);
     if let Some(device) = test_device() {
-        let s64 = spec((64, 64), wgpu::TextureFormat::Bgra8Unorm, false);
+        let s64 = spec((64, 64), wgpu::TextureFormat::Rgba8Unorm, false);
         let mut alloc = RetainedState::Cold;
         alloc.install(test_retained(&device, s64.size, "synthetic-reuse"));
         assert_eq!(alloc.step_with_policy(arm_synthetic(s64), policy).0, RetainedEffect::Reuse);
