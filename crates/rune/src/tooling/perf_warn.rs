@@ -312,6 +312,19 @@ pub(crate) fn live_text_ignored(site: Option<&std::panic::Location>, reason: &st
     });
 }
 
+/// `.wrap()`, `.set_wrap()`, or `.wrap_anywhere()`, called at `site`, was ignored because the
+/// element has no text (text wrapping is separate from flex-container child wrapping).
+#[cfg(debug_assertions)]
+pub(crate) fn text_wrap_ignored(method: &str, site: &std::panic::Location) {
+    warn_once(format!("text_wrap {method} {site}"), || {
+        format!(
+            "`{method}` at {site} was ignored because this element has no text: `{method}` wraps \
+             text inside `text(..)`, `rich(..)`, or `text_input(..)`; to wrap flex children onto \
+             new lines, use `.flex_wrap()` / `.set_flex_wrap()`"
+        )
+    });
+}
+
 #[cfg(debug_assertions)]
 enum Stamp {
     Real(Instant, crate::frame::profile::ThreadCpuMark, Option<u64>),
