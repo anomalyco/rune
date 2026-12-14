@@ -22,8 +22,8 @@ fn t(base: Instant, us: u64) -> Instant {
 }
 
 #[test]
-fn export_frame_packs_gpu_stats_and_backfill_within_176_byte_lock() {
-    assert!(std::mem::size_of::<ExportFrame>() <= 176);
+fn export_frame_packs_gpu_stats_and_backfill_within_184_byte_lock() {
+    assert!(std::mem::size_of::<ExportFrame>() <= 184);
 
     let mut frame = ExportFrame::from_parts(ExportFrameParts {
         seq: 7,
@@ -36,6 +36,7 @@ fn export_frame_packs_gpu_stats_and_backfill_within_176_byte_lock() {
         flags: EXPORT_FLAG_HAS_GPU_STATS,
         ui_alloc_bytes: 0,
         ui_alloc_count: 0,
+        ui_net_alloc_bytes: 0,
         stages_us: [0; EXPORT_STAGE_COUNT],
         host_spans: [HostSpanEntry::default(); EXPORT_TOP_SPANS],
         host_span_len: 0,
@@ -529,7 +530,8 @@ fn active_frame_scope_delivers_gpu_meta_same_frame_and_async_gpu_time_through_ob
         .iter()
         .map(Json::as_str)
         .collect();
-    assert_eq!(cols.len(), 27);
+    assert_eq!(cols.len(), 28);
+    assert_eq!(cols[27], "netAllocB");
     let rows = parsed.get("frames").get("rows").as_arr();
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[0].as_arr()[16].as_f64(), 910.0);
