@@ -196,11 +196,16 @@ fn non_virtual_79_7_logical_threshold_o1_far_cut_same_gesture_rearm_and_wheel_ro
         let _ = rt.present_arm_pose_headless([240, 190]).unwrap();
     }
     rt.wheel_event(
-        WheelEvent::new(0.0, 24.0)
-            .at(100.0, 80.0)
+        WheelEvent::new(0.0, 360.0)
+            .at(110.0, 90.0)
             .precise(false)
             .notch(true),
     );
+    if rt.core().can_pose_only_frame().is_ok() {
+        // Bezier `WheelCurve::Chromium` consumes its fresh frame with zero displacement before
+        // stepping on the next tick; advance past that fresh tick so preflight observes motion.
+        let _ = rt.present_step_pose_headless([240, 190]).unwrap();
+    }
     let preflight = rt.core().can_pose_only_frame();
     assert_eq!(preflight, Err(PoseRejectReason::OutsidePaintedCoverage));
     let rej0 = rt

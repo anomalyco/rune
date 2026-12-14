@@ -5,8 +5,11 @@
 //! never desync by 1 px), and smoothstep-ease back onto `round(rigid)` over [`RIGID_SETTLE`]
 //! once motion settles.
 
+mod scroll;
+
 use rune_motion::NodeId;
 
+use self::scroll::{DirectPanState, FastSnap};
 use super::{Glides, round};
 
 /// Seconds a settled rigid translation takes to ease onto the integer device pixel grid.
@@ -17,11 +20,6 @@ const RIGID_RELEASE_PX: f32 = 1.0;
 
 /// Sub-pixel threshold (device px) below which motion/residual is treated as settled.
 pub(in crate::runtime) const RIGID_EPS: f32 = 1.0 / 256.0;
-
-/// Maximum real-time gap (seconds) between consecutive direct trackpad/wheel pan samples before
-/// smoothed direct velocity resets to 0 (absorbs 60 Hz trackpad cadence on 120/240 Hz displays
-/// without carrying stale speed across sparse isolated scroll steps).
-const DIRECT_PAN_IDLE_TIMEOUT: f64 = 0.05;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum RigidPhase {
@@ -58,66 +56,6 @@ enum RigidPhase {
         /// Animation time `t` when settling began.
         since: f64,
     },
-}
-
-/// Per-axis input feeding [`FastSnap`] evaluation inside `prepare_rigid_fast_snap`.
-#[derive(Clone, Copy, Debug)]
-enum FastSnapInput {
-    Disabled,
-    Driver { enter: bool, stay: bool, is_momentum: bool },
-    Direct { enter_px_s: f64, exit_px_s: f64, time_scale: f32, can_sample: bool },
-}
-
-/// Per-axis smoothed direct trackpad/wheel pan velocity state stored inline on [`RigidTrack`].
-#[derive(Clone, Copy)]
-struct DirectPanState {
-    vel_px: [f32; 2],
-    last_t: [f64; 2],
-    samples: [u8; 2],
-}
-
-impl DirectPanState {
-    const IDLE: Self = Self { vel_px: [0.0; 2], last_t: [f64::NEG_INFINITY; 2], samples: [0; 2] };
-
-    #[inline]
-    fn clear_axis(&mut self, a: usize) {
-        self.vel_px[a] = 0.0;
-        self.last_t[a] = f64::NEG_INFINITY;
-        self.samples[a] = 0;
-    }
-}
-
-/// Per-axis fast-scroll whole-pixel snap hysteresis state stored directly on [`RigidTrack`]
-/// (independent of `PaintKeep` recording or `ScrollMode::hand().scrolling`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum FastSnap {
-    /// Smooth sub-pixel gliding.
-    #[default]
-    Off,
-    /// First coast frame handing off from an active direct pan: preserves sub-pixel continuity
-    /// across finger-lift and arms whole-pixel snap on the following coast frame if still fast.
-    MomentumHandoff,
-    /// Active fast-scroll whole-pixel snap (`round(raw)`).
-    Active,
-}
-
-impl FastSnap {
-    #[inline]
-    fn step(self, prev_moving: bool, enter: bool, stay: bool, is_momentum: bool) -> Self {
-        match self {
-            Self::Active => if stay { Self::Active } else { Self::Off },
-            Self::MomentumHandoff => if enter { Self::Active } else { Self::Off },
-            Self::Off => {
-                if !enter {
-                    Self::Off
-                } else if is_momentum && prev_moving {
-                    Self::MomentumHandoff
-                } else {
-                    Self::Active
-                }
-            }
-        }
-    }
 }
 
 /// Per-rigid-owner (scroll viewport or growth stack) continuous sub-pixel correction state.
@@ -318,6 +256,17 @@ impl Glides {
             let delta = (raw[a] - prev_raw).abs();
             tr.last_raw[a] = raw[a];
             let rc = rest_corr[a];
+            if tr.phase[a] == RigidPhase::Rest
+                && delta <= RIGID_EPS
+                && tr.corr[a].abs() < RIGID_EPS
+            {
+                tr.corr[a] = rc;
+                if was_snapped[a] && !moving_hint[a] && a == 1 {
+                    tr.snapped_y_frame = Some(frame);
+                    self.snapped_y_this_frame = true;
+                }
+                continue;
+            }
             if was_snapped[a] {
                 if moving_hint[a] {
                     // Seed `from_corr = round(prev_rigid) - rigid_now` so motion crossing a
@@ -648,145 +597,4 @@ impl Glides {
     }
 
 
-    /// Evaluates the next fast-scroll snap state for axis `axis` of `id` without mutating
-    /// `RigidTrack`, returning `(snap_active, state_changed)` so `cycle/scroll.rs` stays
-    /// bit-for-bit aligned with `step_node_rigid_glide`.
-    #[inline]
-    pub(in crate::runtime) fn eval_rigid_fast_snap(
-        &self,
-        id: NodeId,
-        axis: usize,
-        enter: bool,
-        stay: bool,
-        is_momentum: bool,
-    ) -> (bool, bool) {
-        let (prev, prev_moving) = self.rigid_tracks.get(&id).map_or(
-            (FastSnap::Off, false),
-            |tr| (tr.fast_snap[axis], matches!(tr.phase[axis], RigidPhase::Moving { .. })),
-        );
-        let next = prev.step(prev_moving, enter, stay, is_momentum);
-        (next == FastSnap::Active, next != prev)
-    }
-
-    /// Advances per-axis fast-scroll snap hysteresis directly on `id`'s `RigidTrack`, snapping
-    /// active axes to `Rest` ahead of `rigid_glide_scroll` and persisting `fast_snap` (plus
-    /// smoothed direct-pan velocity) from Frame 0. Guarded by `self.frame` so same-frame fallback
-    /// retries (`reset_pass`) re-evaluate identically without double-stepping.
-    #[inline]
-    pub(in crate::runtime) fn prepare_rigid_fast_snap(
-        &mut self,
-        id: NodeId,
-        raw: [f32; 2],
-        driver_axes: [Option<(bool, bool, bool)>; 2],
-        direct_axes: [Option<(f64, f64, f32, bool)>; 2],
-    ) -> [bool; 2] {
-        let (frame, t) = (self.frame, self.t);
-        let inputs: [FastSnapInput; 2] = core::array::from_fn(|a| {
-            if let Some((enter, stay, is_momentum)) = driver_axes[a] {
-                FastSnapInput::Driver { enter, stay, is_momentum }
-            } else if let Some((enter_px_s, exit_px_s, time_scale, can_sample)) = direct_axes[a] {
-                FastSnapInput::Direct { enter_px_s, exit_px_s, time_scale, can_sample }
-            } else {
-                FastSnapInput::Disabled
-            }
-        });
-        let (prev, prev_moving, prev_direct, prev_raw) = self.rigid_tracks.get(&id).map_or(
-            ([FastSnap::Off; 2], [false; 2], DirectPanState::IDLE, raw),
-            |tr| {
-                if tr.fast_snap_frame == Some(frame) {
-                    (tr.fast_snap_prev, tr.fast_snap_prev_moving, tr.direct_prev, tr.last_raw_prev)
-                } else {
-                    (
-                        tr.fast_snap,
-                        [
-                            matches!(tr.phase[0], RigidPhase::Moving { .. }),
-                            matches!(tr.phase[1], RigidPhase::Moving { .. }),
-                        ],
-                        tr.direct,
-                        tr.last_raw,
-                    )
-                }
-            },
-        );
-        let mut next_direct = DirectPanState::IDLE;
-        let mut next = [FastSnap::Off; 2];
-        for a in 0..2 {
-            match inputs[a] {
-                FastSnapInput::Disabled => next[a] = prev[a].step(prev_moving[a], false, false, false),
-                FastSnapInput::Driver { enter, stay, is_momentum } => {
-                    next[a] = prev[a].step(prev_moving[a], enter, stay, is_momentum);
-                }
-                FastSnapInput::Direct { enter_px_s, exit_px_s, time_scale, can_sample } => {
-                    if !time_scale.is_finite() || time_scale <= 0.0 {
-                        next[a] = prev[a].step(prev_moving[a], false, false, false);
-                        continue;
-                    }
-                    let delta = (raw[a] - prev_raw[a]).abs();
-                    let elapsed_anim = if prev_direct.last_t[a].is_finite() { t - prev_direct.last_t[a] } else { f64::INFINITY };
-                    let elapsed_real = elapsed_anim / f64::from(time_scale);
-                    let (enter, stay) = if can_sample && delta > RIGID_EPS {
-                        if elapsed_real > 1e-6 && elapsed_real <= DIRECT_PAN_IDLE_TIMEOUT {
-                            let inst_px_s = (f64::from(delta) / elapsed_real) as f32;
-                            let vel = if prev_direct.samples[a] == 0 { inst_px_s } else { prev_direct.vel_px[a] * 0.5 + inst_px_s * 0.5 };
-                            let samples = prev_direct.samples[a].saturating_add(1);
-                            (next_direct.vel_px[a], next_direct.last_t[a], next_direct.samples[a]) = (vel, t, samples);
-                            (samples >= 2 && f64::from(vel) >= enter_px_s, samples >= 2 && f64::from(vel) >= exit_px_s)
-                        } else {
-                            next_direct.last_t[a] = t;
-                            (false, false)
-                        }
-                    } else if prev_direct.last_t[a].is_finite()
-                        && (0.0..=DIRECT_PAN_IDLE_TIMEOUT).contains(&elapsed_real)
-                    {
-                        next_direct.vel_px[a] = prev_direct.vel_px[a];
-                        next_direct.last_t[a] = prev_direct.last_t[a];
-                        next_direct.samples[a] = prev_direct.samples[a];
-                        (false, prev_direct.samples[a] >= 2 && f64::from(prev_direct.vel_px[a]) >= exit_px_s)
-                    } else {
-                        (false, false)
-                    };
-                    next[a] = prev[a].step(prev_moving[a], enter, stay, false);
-                }
-            }
-        }
-        let active = [next[0] == FastSnap::Active, next[1] == FastSnap::Active];
-        if let Some(tr) = self.rigid_tracks.get_mut(&id) {
-            if tr.fast_snap_frame != Some(frame) {
-                (tr.fast_snap_prev, tr.fast_snap_prev_moving, tr.direct_prev, tr.last_raw_prev, tr.fast_snap_frame) =
-                    (prev, prev_moving, prev_direct, prev_raw, Some(frame));
-            }
-            (tr.fast_snap, tr.direct) = (next, next_direct);
-            for a in 0..2 {
-                if active[a] {
-                    tr.phase[a] = RigidPhase::Rest;
-                    tr.corr[a] = round(tr.last_raw[a]) - tr.last_raw[a];
-                    tr.snapped[a] = true;
-                }
-            }
-        } else if next != [FastSnap::Off; 2] || next_direct.last_t[0].is_finite() || next_direct.last_t[1].is_finite() {
-            let rest_corr = [round(raw[0]) - raw[0], round(raw[1]) - raw[1]];
-            let mut tr = RigidTrack::new(raw, rest_corr, [RigidPhase::Rest; 2], frame);
-            (tr.snapped, tr.fast_snap, tr.fast_snap_prev, tr.fast_snap_prev_moving, tr.fast_snap_frame) =
-                (active, next, prev, prev_moving, Some(frame));
-            (tr.direct, tr.direct_prev, tr.last_raw_prev) = (next_direct, prev_direct, prev_raw);
-            self.rigid_tracks.insert(id, tr);
-        }
-        active
-    }
-
-    /// Whether any rigid owner snapped Y to `Rest` on the current paint frame.
-    #[inline]
-    pub(in crate::runtime) fn any_snapped_y_this_frame(&self) -> bool {
-        self.snapped_y_this_frame
-    }
-
-    /// Whether rigid owner `id` snapped Y to `Rest` on the current paint frame.
-    #[inline]
-    pub(in crate::runtime) fn snapped_y_this_frame(&self, id: NodeId) -> bool {
-        self.snapped_y_this_frame
-            && self
-                .rigid_tracks
-                .get(&id)
-                .is_some_and(|tr| tr.snapped_y_frame == Some(self.frame))
-    }
 }

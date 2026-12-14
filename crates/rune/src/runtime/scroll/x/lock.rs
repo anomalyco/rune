@@ -577,6 +577,13 @@ impl WheelLock {
         }
     }
 
+    /// Whether an active precise-wheel/trackpad run is latched to `id` within `RUN_IDLE`.
+    #[inline]
+    pub(in crate::runtime) fn wheel_precise_on(&self, id: NodeId, now: f64) -> bool {
+        matches!(self.kind, DeltaKind::Precise { at } if now - at <= RUN_IDLE)
+            && self.vertical.is_some_and(|v| v.id == id)
+    }
+
     /// No viewport takes the run: the next delta starts afresh.
     pub(in crate::runtime) fn end_vertical(&mut self) {
         self.vertical = None;

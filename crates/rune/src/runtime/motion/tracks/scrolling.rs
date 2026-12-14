@@ -433,6 +433,14 @@ impl RuntimeCore {
                         if self.settled && let GlideTo::Snap(aim) = to {
                             st.offset = aim.clamp(0.0, st.max);
                             st.land(sp.stick_bottom);
+                        } else if !catch_up
+                            && self
+                                .scroll
+                                .requests
+                                .glide_reveal()
+                                .launched_on(id, self.frame.frame_seq)
+                        {
+                            moving = true;
                         } else {
                             moving |= scroll_bottom::glide(st, dt);
                         }

@@ -236,6 +236,7 @@ fn scroll_virtual_rows_without_retained_layer_lazily_auto_arms_and_releases_when
         .as_deref_mut()
         .unwrap()
         .clear_lazy_pose_arm();
+    let _ = rt.frame(0.06);
     rt.update(|s, _| s.header_rev += 1);
     let _ = rt.frame(1.0 / 60.0);
     rt.update(|s, _| s.header_rev += 1);
@@ -554,7 +555,17 @@ fn disjoint_offscreen_image_upload_preserves_pose_only_while_recreate_or_visible
     drain_all_atlas_uploads(&mut rt);
     assert_eq!(rt.core().can_pose_only_frame(), Ok(()));
 
-    // 3. Whole-atlas invalidation (DirtyImages::Whole) -> fail closed!
+    // 3. Visible-slot in-place rewrite overlaps an armed instance's sampled slot -> fail closed!
+    //    Run before `images.invalidate()` while `visible_tile` still holds a live shown generation.
+    visible_tile.set_gpu_only(32, 32, [90, 230, 110, 255].repeat(32 * 32));
+    assert!(rt.core_mut().images.try_refresh_shown_in_place().is_some());
+    assert!(matches!(rt.core().images.dirty_images(), DirtyImages::Rects(_)));
+    assert!(!rt.core().dirty_images_safe_for_pose_only());
+    assert!(rt.core().can_pose_only_frame().is_err());
+    drain_all_atlas_uploads(&mut rt);
+    assert_eq!(rt.core().can_pose_only_frame(), Ok(()));
+
+    // 4. Whole-atlas invalidation (DirtyImages::Whole) -> fail closed!
     rt.core_mut().images.invalidate();
     assert_eq!(rt.core().images.dirty_images(), DirtyImages::Whole);
     assert!(!rt.core().dirty_images_safe_for_pose_only());
@@ -564,13 +575,6 @@ fn disjoint_offscreen_image_upload_preserves_pose_only_while_recreate_or_visible
     );
     drain_all_atlas_uploads(&mut rt);
     assert_eq!(rt.core().can_pose_only_frame(), Ok(()));
-
-    // 4. Visible-slot in-place rewrite overlaps an armed instance's sampled slot -> fail closed!
-    visible_tile.set_gpu_only(32, 32, [90, 230, 110, 255].repeat(32 * 32));
-    assert!(rt.core_mut().images.try_refresh_shown_in_place().is_some());
-    assert!(matches!(rt.core().images.dirty_images(), DirtyImages::Rects(_)));
-    assert!(!rt.core().dirty_images_safe_for_pose_only());
-    assert!(rt.core().can_pose_only_frame().is_err());
 }
 
 #[test]

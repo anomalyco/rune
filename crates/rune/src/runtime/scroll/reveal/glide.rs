@@ -44,6 +44,15 @@ impl GlideRevealState {
     }
 
     #[inline]
+    pub(in crate::runtime) fn launched_on(&self, target: NodeId, frame: u64) -> bool {
+        matches!(
+            self,
+            Self::Approaching { id, launch_frame: Some(f), .. }
+                if *id == target && *f == frame
+        )
+    }
+
+    #[inline]
     pub(in crate::runtime) fn viewport(&self) -> Option<&str> {
         match self {
             Self::Idle => None,

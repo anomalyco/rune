@@ -906,7 +906,7 @@ fn scrollport_scoped_virtual_window_cert_survives_sibling_commit_and_catches_chi
 
     fn sib_view(s: &SibState, _: &mut Cx<SibState>) -> El {
         let (rows, row0_alt) = (s.rows, s.row0_alt);
-        let list_pane = crate::memo("tl-memo", (rows, row0_alt), move || {
+        let list_pane = crate::memo("sc-tl", (rows, row0_alt), move || {
             let list = col().key("vlist").w_full().growth(GrowthSpec::default()).virtual_rows(
                 rows,
                 32.0,
