@@ -366,14 +366,14 @@ fn line_fit_view(s: &LineFitState, _: &mut Cx<LineFitState>) -> El {
     col().items_start().child(col().dir(s.dir).w(s.width).child(chart.build(&k)))
 }
 
-fn settle_fit(rt: &mut Runtime<LineFitState>) {
+fn settle_fit<S: 'static>(rt: &mut Runtime<S>) {
     rt.frame(0.0);
     rt.settle_all();
     rt.frame(1.0 / 60.0);
     rt.frame(1.0 / 60.0);
 }
 
-fn rendered_x_labels(rt: &Runtime<LineFitState>, prefix: &str) -> Vec<(usize, [f32; 4])> {
+fn rendered_x_labels<S: 'static>(rt: &Runtime<S>, prefix: &str) -> Vec<(usize, [f32; 4])> {
     let mut out: Vec<(usize, [f32; 4])> = rt
         .elements()
         .into_iter()
@@ -523,4 +523,163 @@ fn line_chart_single_and_empty_labels_render_cleanly() {
     rt.update(|s, _| s.count = 0);
     settle_fit(&mut rt);
     assert!(rendered_x_labels(&rt, "cpu-x-").is_empty());
+}
+
+#[test]
+fn line_chart_keeps_fitted_x_labels_across_rest_and_non_resize_updates() {
+    struct RestState {
+        tick: usize,
+        hovered: Option<usize>,
+    }
+
+    fn rest_view(s: &RestState, _: &mut Cx<RestState>) -> El {
+        let k = Kit::neutral(true);
+        let labels: Vec<String> = (0..60).map(|i| format!("12:{i:02}")).collect();
+        let values: Vec<f32> = (0..60).map(|i| ((i + s.tick) % 10) as f32 * 10.0).collect();
+        let chart = LineChart::new("cpu")
+            .label("CPU")
+            .labels(labels)
+            .series("CPU", values)
+            .hovered(s.hovered)
+            .on_hover(|s: &mut RestState, i| s.hovered = i);
+        col().w_full().child(chart.build(&k))
+    }
+
+    let mut rt = Runtime::new(RestState { tick: 0, hovered: None }, rest_view, (240.0, 320.0), Env::new(true, 1.0));
+    settle_fit(&mut rt);
+
+    let plot = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("cpu-plot")).unwrap().rect;
+    let fitted = rendered_x_labels(&rt, "cpu-x-");
+    let fitted_indices: Vec<usize> = fitted.iter().map(|&(i, _)| i).collect();
+    assert!(
+        !fitted.is_empty() && fitted.len() < DEFAULT_MAX_X_LABELS,
+        "240 pt runtime must thin below 12 labels, got {}",
+        fitted.len(),
+    );
+    assert_physical_rects_non_overlapping(plot, &fitted);
+
+    // Consecutive rests retain the mounted chart's cached width idempotently.
+    rt.rest();
+    rt.rest();
+
+    // Update series values and hover without resizing or shifting the plot.
+    rt.update(|s, _| {
+        s.tick = 1;
+        s.hovered = Some(5);
+    });
+    settle_fit(&mut rt);
+
+    let plot_after = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("cpu-plot")).unwrap().rect;
+    assert!((plot_after[2] - plot[2]).abs() < 0.01 && (plot_after[1] - plot[1]).abs() < 0.01);
+    let after = rendered_x_labels(&rt, "cpu-x-");
+    let after_indices: Vec<usize> = after.iter().map(|&(i, _)| i).collect();
+    assert_eq!(after_indices, fitted_indices, "x labels must keep exact fitted indices after rest");
+    assert_physical_rects_non_overlapping(plot_after, &after);
+}
+
+#[test]
+fn memoized_line_chart_keeps_fitted_x_labels_after_outer_commits_and_rest() {
+    struct MemoState {
+        outer: usize,
+        chart_ver: usize,
+    }
+
+    fn memo_view(s: &MemoState, _: &mut Cx<MemoState>) -> El {
+        let ver = s.chart_ver;
+        let chart = rune::memo("cpu-memo", ver, move || {
+            let k = Kit::neutral(true);
+            let labels: Vec<String> = (0..60).map(|i| format!("12:{i:02}")).collect();
+            let values: Vec<f32> = (0..60).map(|i| ((i + ver) % 10) as f32 * 10.0).collect();
+            col().w_full().child(LineChart::new("cpu").label("CPU").labels(labels).series("CPU", values).build(&k))
+        });
+        col().w_full().child(rune::text(format!("outer-{}", s.outer)).key("outer-label")).child(chart)
+    }
+
+    let mut rt = Runtime::new(MemoState { outer: 0, chart_ver: 0 }, memo_view, (240.0, 320.0), Env::new(true, 1.0));
+    settle_fit(&mut rt);
+    // Rebuild the memo once after initial layout records the plot width so it settles into fitted labels.
+    rt.update(|s, _| s.chart_ver = 1);
+    settle_fit(&mut rt);
+
+    let plot = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("cpu-plot")).unwrap().rect;
+    let fitted = rendered_x_labels(&rt, "cpu-x-");
+    let fitted_indices: Vec<usize> = fitted.iter().map(|&(i, _)| i).collect();
+    assert!(
+        !fitted.is_empty() && fitted.len() < DEFAULT_MAX_X_LABELS,
+        "memoized narrow chart must thin below 12 labels, got {}",
+        fitted.len(),
+    );
+    assert_physical_rects_non_overlapping(plot, &fitted);
+
+    // Unrelated outer commits reuse the memoized chart subtree without rebuilding LineChart.
+    for next in 1..=3 {
+        rt.update(|s, _| s.outer = next);
+        rt.frame(1.0 / 60.0);
+    }
+    rt.rest();
+
+    // Later memo invalidation at the same width still sees the retained plot width.
+    rt.update(|s, _| s.chart_ver = 2);
+    settle_fit(&mut rt);
+
+    let plot_after = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("cpu-plot")).unwrap().rect;
+    assert!((plot_after[2] - plot[2]).abs() < 0.01);
+    let after = rendered_x_labels(&rt, "cpu-x-");
+    let after_indices: Vec<usize> = after.iter().map(|&(i, _)| i).collect();
+    assert_eq!(after_indices, fitted_indices, "memo invalidation after rest must keep fitted x labels");
+    assert_physical_rects_non_overlapping(plot_after, &after);
+}
+
+#[test]
+fn unmounting_line_chart_evicts_cached_plot_width_on_rest() {
+    use std::cell::RefCell;
+    use std::rc::Weak;
+
+    struct MountState {
+        mounted: bool,
+        slot: Rc<RefCell<Option<Weak<RefCell<PlotWidths>>>>>,
+    }
+
+    fn mount_view(s: &MountState, _: &mut Cx<MountState>) -> El {
+        *s.slot.borrow_mut() = Some(Rc::downgrade(&plot_widths_slot()));
+        if !s.mounted {
+            return col().w_full();
+        }
+        let k = Kit::neutral(true);
+        let labels: Vec<String> = (0..60).map(|i| format!("12:{i:02}")).collect();
+        let values: Vec<f32> = (0..60).map(|i| (i % 10) as f32 * 10.0).collect();
+        col().w_full().child(LineChart::new("cpu").label("CPU").labels(labels).series("CPU", values).build(&k))
+    }
+
+    let slot_cap: Rc<RefCell<Option<Weak<RefCell<PlotWidths>>>>> = Rc::new(RefCell::new(None));
+    let mut rt = Runtime::new(
+        MountState { mounted: true, slot: Rc::clone(&slot_cap) },
+        mount_view,
+        (240.0, 320.0),
+        Env::new(true, 1.0),
+    );
+    settle_fit(&mut rt);
+
+    let weak_slot = slot_cap.borrow().clone().expect("captured runtime PlotWidths slot");
+    {
+        let slot = weak_slot.upgrade().expect("runtime PlotWidths slot live");
+        let w = slot.borrow().get("cpu").expect("mounted chart caches plot width");
+        assert!(w > 0.0 && w <= 240.0, "expected positive narrow plot width, got {w}");
+    }
+
+    rt.rest();
+    {
+        let slot = weak_slot.upgrade().expect("runtime PlotWidths slot live");
+        assert!(slot.borrow().get("cpu").is_some(), "mounted chart must retain cached width across rest");
+    }
+
+    rt.update(|s, _| s.mounted = false);
+    settle_fit(&mut rt);
+    rt.rest();
+    {
+        let slot = weak_slot.upgrade().expect("runtime PlotWidths slot live");
+        let guard = slot.borrow();
+        assert_eq!(guard.get("cpu"), None, "unmounted chart must be evicted on rest");
+        assert_eq!(guard.0.capacity(), 0, "empty PlotWidths map must drop backing capacity on rest");
+    }
 }
