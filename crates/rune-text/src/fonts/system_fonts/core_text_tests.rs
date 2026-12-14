@@ -211,3 +211,344 @@ fn core_text_queries_drain_autorelease_pool_on_plain_background_thread() {
         .join()
         .expect("background CoreText thread must exit cleanly");
 }
+
+/// Synthesizes a minimal valid TrueType SFNT covering a single BMP glyph `ch` whose `name` table
+/// has `count = 0` (zero name records), so CoreText's `CTFontCopyFamilyName` /
+/// `kCTFontFamilyNameAttribute` returns `NULL`.
+fn nameless_sfnt(ch: char) -> Vec<u8> {
+    let cp = u16::try_from(u32::from(ch)).expect("test char must be in BMP");
+    assert!(cp < 0xFFFF, "test char must not be the cmap sentinel 0xFFFF");
+
+    // `cmap`: Format 4 subtable mapping `cp -> glyph 1`, exposed under both Unicode BMP (0, 3)
+    // and Windows BMP (3, 1).
+    let id_delta = 1u16.wrapping_sub(cp);
+    let mut cmap = Vec::with_capacity(52);
+    for v in [0u16, 2, 0, 3] {
+        cmap.extend_from_slice(&v.to_be_bytes());
+    }
+    cmap.extend_from_slice(&20u32.to_be_bytes());
+    for v in [3u16, 1] {
+        cmap.extend_from_slice(&v.to_be_bytes());
+    }
+    cmap.extend_from_slice(&20u32.to_be_bytes());
+    for v in [4u16, 32, 0, 4, 4, 1, 0, cp, 0xFFFF, 0, cp, 0xFFFF, id_delta, 1, 0, 0] {
+        cmap.extend_from_slice(&v.to_be_bytes());
+    }
+    assert_eq!(cmap.len(), 52);
+
+    // `glyf`: glyph 0 (`.notdef`) is empty; glyph 1 is a 1-contour, 3-point triangle.
+    let mut glyf = Vec::with_capacity(32);
+    for v in [1i16, 0, 0, 500, 700] {
+        glyf.extend_from_slice(&v.to_be_bytes());
+    }
+    glyf.extend_from_slice(&2u16.to_be_bytes()); // endPtsOfContours[0]
+    glyf.extend_from_slice(&0u16.to_be_bytes()); // instructionLength
+    glyf.extend_from_slice(&[0x01, 0x01, 0x01]); // flags: all on-curve, 16-bit deltas
+    for dx in [0i16, 500, -250] {
+        glyf.extend_from_slice(&dx.to_be_bytes());
+    }
+    for dy in [0i16, 0, 700] {
+        glyf.extend_from_slice(&dy.to_be_bytes());
+    }
+    glyf.resize(32, 0);
+
+    // `loca` (long 32-bit offsets, `indexToLocFormat = 1`): glyph 0 = 0..0, glyph 1 = 0..32.
+    let mut loca = Vec::with_capacity(12);
+    for off in [0u32, 0, glyf.len() as u32] {
+        loca.extend_from_slice(&off.to_be_bytes());
+    }
+
+    // `head` (54 bytes; `checkSumAdjustment` at bytes 8..12 is filled after SFNT assembly).
+    let mut head = Vec::with_capacity(54);
+    head.extend_from_slice(&0x0001_0000u32.to_be_bytes()); // majorVersion=1, minorVersion=0
+    head.extend_from_slice(&0x0001_0000u32.to_be_bytes()); // fontRevision=1.0
+    head.extend_from_slice(&0u32.to_be_bytes()); // checkSumAdjustment placeholder
+    head.extend_from_slice(&0x5F0F_3CF5u32.to_be_bytes()); // magicNumber
+    for v in [0x0003u16, 1000] {
+        head.extend_from_slice(&v.to_be_bytes());
+    }
+    head.extend_from_slice(&[0u8; 16]); // created, modified
+    for v in [0i16, 0, 500, 700, 0, 8, 2, 1, 0] {
+        head.extend_from_slice(&v.to_be_bytes());
+    }
+    assert_eq!(head.len(), 54);
+
+    // `hhea` (36 bytes): 2 horizontal metrics.
+    let mut hhea = Vec::with_capacity(36);
+    hhea.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+    for v in [800i16, -200, 0, 600, 0, 100, 500, 1, 0, 0, 0, 0, 0, 0, 0, 2] {
+        hhea.extend_from_slice(&v.to_be_bytes());
+    }
+    assert_eq!(hhea.len(), 36);
+
+    // `hmtx` (8 bytes): advanceWidth=600, lsb=0 for both glyphs.
+    let mut hmtx = Vec::with_capacity(8);
+    for v in [600u16, 0, 600, 0] {
+        hmtx.extend_from_slice(&v.to_be_bytes());
+    }
+
+    // `maxp` (32 bytes, version 1.0): 2 glyphs, 3 points, 1 contour.
+    let mut maxp = vec![0u8; 32];
+    maxp[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+    maxp[4..6].copy_from_slice(&2u16.to_be_bytes());
+    maxp[6..8].copy_from_slice(&3u16.to_be_bytes());
+    maxp[8..10].copy_from_slice(&1u16.to_be_bytes());
+
+    // `OS/2` (96 bytes, version 4).
+    let mut os2 = vec![0u8; 96];
+    os2[0..2].copy_from_slice(&4u16.to_be_bytes()); // version
+    os2[2..4].copy_from_slice(&600i16.to_be_bytes()); // xAvgCharWidth
+    os2[4..6].copy_from_slice(&400u16.to_be_bytes()); // usWeightClass
+    os2[6..8].copy_from_slice(&5u16.to_be_bytes()); // usWidthClass
+    if (0xE000..=0xF8FF).contains(&cp) {
+        os2[46..50].copy_from_slice(&(1u32 << 28).to_be_bytes()); // ulUnicodeRange2: Private Use
+    } else if (0x2A00..=0x2AFF).contains(&cp) {
+        os2[46..50].copy_from_slice(&(1u32 << 6).to_be_bytes()); // ulUnicodeRange2: Math
+    }
+    os2[58..62].copy_from_slice(b"TEST"); // achVendID
+    os2[62..64].copy_from_slice(&0x0040u16.to_be_bytes()); // fsSelection = REGULAR
+    os2[64..66].copy_from_slice(&cp.to_be_bytes()); // usFirstCharIndex
+    os2[66..68].copy_from_slice(&cp.to_be_bytes()); // usLastCharIndex
+    os2[68..70].copy_from_slice(&800i16.to_be_bytes()); // sTypoAscender
+    os2[70..72].copy_from_slice(&(-200i16).to_be_bytes()); // sTypoDescender
+    os2[74..76].copy_from_slice(&800u16.to_be_bytes()); // usWinAscent
+    os2[76..78].copy_from_slice(&200u16.to_be_bytes()); // usWinDescent
+    os2[86..88].copy_from_slice(&500i16.to_be_bytes()); // sxHeight
+    os2[88..90].copy_from_slice(&700i16.to_be_bytes()); // sCapHeight
+    os2[92..94].copy_from_slice(&0x0020u16.to_be_bytes()); // usBreakChar
+
+    // `name` (6 bytes): format 0, count 0, stringOffset 6 — zero name records.
+    let name = vec![0, 0, 0, 0, 0, 6];
+
+    // `post` (32 bytes, version 3.0 — no glyph names).
+    let mut post = vec![0u8; 32];
+    post[0..4].copy_from_slice(&0x0003_0000u32.to_be_bytes());
+    post[8..10].copy_from_slice(&(-100i16).to_be_bytes()); // underlinePosition
+    post[10..12].copy_from_slice(&50i16.to_be_bytes()); // underlineThickness
+
+    let mut tables: Vec<([u8; 4], Vec<u8>)> = vec![
+        (*b"OS/2", os2),
+        (*b"cmap", cmap),
+        (*b"glyf", glyf),
+        (*b"head", head),
+        (*b"hhea", hhea),
+        (*b"hmtx", hmtx),
+        (*b"loca", loca),
+        (*b"maxp", maxp),
+        (*b"name", name),
+        (*b"post", post),
+    ];
+    tables.sort_by_key(|(tag, _)| *tag);
+
+    let checksum = |bytes: &[u8]| -> u32 {
+        let mut sum = 0u32;
+        for chunk in bytes.chunks(4) {
+            let mut word = [0u8; 4];
+            word[..chunk.len()].copy_from_slice(chunk);
+            sum = sum.wrapping_add(u32::from_be_bytes(word));
+        }
+        sum
+    };
+
+    let count = tables.len() as u16;
+    let mut entry_sel = 0u16;
+    while (1u16 << (entry_sel + 1)) <= count {
+        entry_sel += 1;
+    }
+    let search_range = (1u16 << entry_sel) * 16;
+    let range_shift = count * 16 - search_range;
+
+    let mut out = Vec::new();
+    out.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+    for v in [count, search_range, entry_sel, range_shift] {
+        out.extend_from_slice(&v.to_be_bytes());
+    }
+
+    let mut offset = 12 + tables.len() * 16;
+    let mut head_offset = 0usize;
+    for (tag, data) in &tables {
+        if tag == b"head" {
+            head_offset = offset;
+        }
+        out.extend_from_slice(tag);
+        out.extend_from_slice(&checksum(data).to_be_bytes());
+        out.extend_from_slice(&(offset as u32).to_be_bytes());
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        offset += (data.len() + 3) & !3;
+    }
+    for (_, data) in tables {
+        out.extend_from_slice(&data);
+        while out.len() % 4 != 0 {
+            out.push(0);
+        }
+    }
+    let adj = 0xB1B0_AFBAu32.wrapping_sub(checksum(&out));
+    out[head_offset + 8..head_offset + 12].copy_from_slice(&adj.to_be_bytes());
+    out
+}
+
+/// Writes a temporary `.ttf` file and optionally registers it with CoreText in `Process` scope,
+/// unregistering and deleting the file on drop.
+struct RegisteredTempFont {
+    path: PathBuf,
+    url: CFRetained<CFURL>,
+    registered: bool,
+}
+
+impl RegisteredTempFont {
+    fn create(bytes: &[u8], register: bool) -> Self {
+        static COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let id = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::fs::canonicalize(std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir());
+        let path = dir.join(format!("rune-text-nameless-{}-{id}.ttf", std::process::id()));
+        std::fs::write(&path, bytes).expect("write temporary nameless font");
+        let url = CFURL::from_file_path(&path).expect("file URL for temporary nameless font");
+        let registered = if register {
+            // SAFETY: `url` is a live file URL pointing to a valid `.ttf` file and `error` is null.
+            unsafe {
+                objc2_core_text::CTFontManagerRegisterFontsForURL(
+                    &url,
+                    objc2_core_text::CTFontManagerScope::Process,
+                    std::ptr::null_mut(),
+                )
+            }
+        } else {
+            false
+        };
+        Self { path, url, registered }
+    }
+
+    fn canonical_path(&self) -> PathBuf {
+        std::fs::canonicalize(&self.path).unwrap_or_else(|_| self.path.clone())
+    }
+}
+
+impl Drop for RegisteredTempFont {
+    fn drop(&mut self) {
+        if self.registered {
+            // SAFETY: `self.url` was registered in `Process` scope by `Self::create`; `error` is null.
+            unsafe {
+                objc2_core_text::CTFontManagerUnregisterFontsForURL(
+                    &self.url,
+                    objc2_core_text::CTFontManagerScope::Process,
+                    std::ptr::null_mut(),
+                );
+            }
+        }
+        drop(std::fs::remove_file(&self.path));
+    }
+}
+
+/// Finds a BMP codepoint not covered by any font currently installed on this Mac (CoreText resolves
+/// it to `.LastResort`), preferring assigned BMP codepoints before falling back to PUA.
+fn find_uncovered_bmp_char() -> Option<char> {
+    const ASSIGNED: &[char] = &[
+        '\u{A930}', '\u{1C00}', '\u{AA00}', '\u{A800}', '\u{1A00}', '\u{1900}', '\u{1980}',
+        '\u{1B05}', '\u{A840}', '\u{A882}', '\u{ABC0}', '\u{2AF9}',
+    ];
+    // SAFETY: queries CoreText's system UI font for single BMP characters only.
+    let base = unsafe { CTFont::new_ui_font_for_language(CTFontUIFontType::System, 0.0, None)? };
+    let is_uncovered = |ch: char| {
+        let text = CFString::from_str(ch.encode_utf8(&mut [0; 4]));
+        let range = CFRange { location: 0, length: text.length() };
+        // SAFETY: `base` is a live `CTFont` and `range` spans `text`.
+        let fallback = unsafe { CTFont::for_string_with_language(&base, &text, range, None) };
+        // SAFETY: `fallback` is a live `CTFont`.
+        unsafe { font_family_name(&fallback) }.as_deref().is_some_and(is_last_resort)
+    };
+    if let Some(&ch) = ASSIGNED.iter().find(|&&ch| is_uncovered(ch)) {
+        return Some(ch);
+    }
+    (0xE123u32..=0xE8FFu32).filter_map(char::from_u32).find(|&ch| is_uncovered(ch))
+}
+
+/// A fallback font whose `name` table has zero records (`CTFontCopyFamilyName` returns `NULL`)
+/// must return `None` from `font_family_name` without panicking, and `stand_in` must accept it
+/// when backed by a URL and reject it when URL-less.
+#[test]
+fn nameless_font_family_name_and_stand_in_do_not_panic() {
+    let ch = '\u{E123}';
+    let bytes = nameless_sfnt(ch);
+    let data = objc2_core_foundation::CFData::from_bytes(&bytes);
+    // SAFETY: `data` is a live `CFData` containing a valid SFNT; the returned array holds
+    // `CTFontDescriptor` items per CoreText documentation.
+    let data_font = unsafe {
+        let descs: CFRetained<CFArray<CTFontDescriptor>> = CFRetained::cast_unchecked(
+            objc2_core_text::CTFontManagerCreateFontDescriptorsFromData(&data),
+        );
+        let desc = descs.get(0).expect("descriptor from nameless SFNT bytes");
+        CTFont::with_font_descriptor(&desc, 12.0, std::ptr::null())
+    };
+    // SAFETY: `data_font` is a live `CTFont`.
+    assert_eq!(unsafe { font_family_name(&data_font) }, None);
+    assert!(covers(&data_font, ch), "nameless in-memory font must cover {ch:?}");
+
+    let temp = RegisteredTempFont::create(&bytes, false);
+    // SAFETY: `temp.url` points to a valid `.ttf` file; the returned array holds `CTFontDescriptor`
+    // items per CoreText documentation.
+    let url_font = unsafe {
+        let descs: CFRetained<CFArray<CTFontDescriptor>> = CFRetained::cast_unchecked(
+            CTFontManagerCreateFontDescriptorsFromURL(&temp.url)
+                .expect("descriptors from temporary nameless .ttf"),
+        );
+        let desc = descs.get(0).expect("descriptor from temporary nameless .ttf");
+        CTFont::with_font_descriptor(&desc, 12.0, std::ptr::null())
+    };
+    // SAFETY: `url_font` is a live `CTFont`.
+    assert_eq!(unsafe { font_family_name(&url_font) }, None);
+    assert!(covers(&url_font, ch), "nameless URL-backed font must cover {ch:?}");
+
+    let text = CFString::from_str(ch.encode_utf8(&mut [0; 4]));
+    assert!(
+        stand_in(&[CascadeFont { font: url_font, via: None }], ch, &text).is_some(),
+        "stand_in must accept a URL-backed nameless font without panicking"
+    );
+    assert!(
+        stand_in(&[CascadeFont { font: data_font, via: None }], ch, &text).is_none(),
+        "stand_in must reject a URL-less nameless font without panicking"
+    );
+}
+
+/// Process-registering a nameless `.ttf` and resolving fallback for its covered glyph must not
+/// panic, must return its file path once, and must never query `matching("")` / `family_paths("")`.
+#[test]
+fn fallback_family_files_handles_process_registered_nameless_font() {
+    let Some(ch) = find_uncovered_bmp_char() else {
+        eprintln!("skipping: no uncovered BMP codepoint available");
+        return;
+    };
+    let bytes = nameless_sfnt(ch);
+    let temp = RegisteredTempFont::create(&bytes, true);
+    assert!(temp.registered, "CTFontManagerRegisterFontsForURL must register nameless .ttf");
+
+    let mut queried_families: Vec<String> = Vec::new();
+    let mut chinese = Chinese::default();
+    let files = fallback_family_files_with_lookup(
+        &[ch, ch],
+        None,
+        &mut ChineseStore::Local(&mut chinese),
+        public_family,
+        |name| {
+            queried_families.push(name.to_owned());
+            family_paths(name)
+        },
+    );
+    assert!(
+        queried_families.iter().all(|name| !name.is_empty()),
+        "nameless fallback must never query matching(\"\"): {queried_families:?}"
+    );
+    assert!(
+        queried_families.is_empty(),
+        "nameless fallback must load by path without querying family_paths: {queried_families:?}"
+    );
+    let expected = temp.canonical_path();
+    let canonical_files: Vec<PathBuf> = files
+        .iter()
+        .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.clone()))
+        .collect();
+    assert_eq!(
+        canonical_files,
+        vec![expected],
+        "fallback must return the process-registered nameless font path exactly once"
+    );
+}
