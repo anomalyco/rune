@@ -176,16 +176,10 @@ impl TextSystem {
                     span::is_slice_sorted_disjoint(spec.spans)
                 };
                 let want_proof = SpanProof::from_resolved(cached.span_proof.get().is_paint_only(), want_disjoint);
-                if cached.disjoint_spans.get() == want_disjoint && cached.span_proof.get() == want_proof {
-                    return TextLayout::Paragraphs(cached.clone());
-                }
-                if !want_disjoint || cached.disjoint_spans.get() {
+                if cached.disjoint_spans.get() != want_disjoint || cached.span_proof.get() != want_proof {
                     cached.update_span_proof_in_place(want_disjoint, want_proof);
-                    return TextLayout::Paragraphs(cached.clone());
                 }
-                let updated = Rc::new(cached.with_span_proof(want_disjoint, want_proof));
-                self.paragraphs.replace_value(&key, updated.clone());
-                return TextLayout::Paragraphs(updated);
+                return TextLayout::Paragraphs(cached.clone());
             }
             let stale_rc = e.value.clone();
             let was_promoted = e.is_promoted();

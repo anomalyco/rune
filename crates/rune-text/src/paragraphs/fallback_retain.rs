@@ -372,19 +372,13 @@ impl TextSystem {
                 }
                 probe.shaped_epoch.set(self.shaped_epoch);
                 refresh_keyed_hint(&probe, spec);
-                if probe.disjoint_spans.get() == want_disjoint && probe.span_proof.get() == want_proof {
-                    return Some(probe);
-                }
-                if meta.sole_owner || !want_disjoint || probe.disjoint_spans.get() {
+                if probe.disjoint_spans.get() != want_disjoint || probe.span_proof.get() != want_proof {
                     probe.update_span_proof_in_place(want_disjoint, want_proof);
-                    return Some(probe);
                 }
-                let updated = Rc::new(probe.with_span_proof(want_disjoint, want_proof));
-                self.paragraphs.replace_value(&key, updated.clone());
-                return Some(updated);
+                return Some(probe);
             }
             drop(probe);
-            let mut pl_rc = match std::mem::replace(prev, layout::PrevLayout::None) {
+            let pl_rc = match std::mem::replace(prev, layout::PrevLayout::None) {
                 layout::PrevLayout::Owned(TextLayout::Paragraphs(p)) => p,
                 layout::PrevLayout::Borrowed(TextLayout::Paragraphs(p)) => p.clone(),
                 _ => return None,
@@ -392,12 +386,7 @@ impl TextSystem {
             pl_rc.shaped_epoch.set(self.shaped_epoch);
             refresh_keyed_hint(&pl_rc, spec);
             if pl_rc.disjoint_spans.get() != want_disjoint || pl_rc.span_proof.get() != want_proof {
-                let sole = Rc::strong_count(&pl_rc) == 1 && Rc::weak_count(&pl_rc) == 0;
-                if sole || !want_disjoint || pl_rc.disjoint_spans.get() {
-                    pl_rc.update_span_proof_in_place(want_disjoint, want_proof);
-                } else {
-                    pl_rc = Rc::new(pl_rc.with_span_proof(want_disjoint, want_proof));
-                }
+                pl_rc.update_span_proof_in_place(want_disjoint, want_proof);
             }
             let cost = pl_rc.keyed.as_ref().map(|k| k.cost_units.get() as usize).filter(|&c| c > 0).unwrap_or_else(|| {
                 let c = pl_rc.cache_cost_fast();

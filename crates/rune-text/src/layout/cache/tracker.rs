@@ -284,7 +284,14 @@ impl LayoutTracker {
             .set(self.detached_bytes.min(usize::MAX as u64) as usize);
     }
 
-    #[inline] pub(super) fn has_detached(&self, addr: usize) -> bool { self.detached.contains_key(&addr) }
+    #[inline] pub(super) fn detached_cost(&self, addr: usize) -> Option<u32> { self.detached.get(&addr).map(|e| e.cost) }
+    pub(super) fn remove_detached_children(&mut self, pl: &ParagraphLayout) {
+        let mut removed = 0u64;
+        for p in &pl.paragraphs {
+            if p.is_shaped() && let Some(e) = self.detached.remove(&Rc::as_ptr(&p.layout).addr()) { removed += u64::from(e.cost); }
+        }
+        if removed > 0 { self.detached_bytes = self.detached_bytes.saturating_sub(removed); self.sync_detached_gauge(); }
+    }
     /// Charges `addr` once across all caches sharing this tracker, moving it out of `detached` if
     /// it was previously evicted while externally pinned.
     pub(super) fn acquire_ptr(&mut self, addr: usize, cost: u32) {
@@ -503,24 +510,23 @@ impl CacheValue for Rc<ParagraphLayout> {
                 total = total.saturating_add(u64::from(cost));
             }
         }
-        if let Some(k) = self.keyed.as_ref() { k.tracked_bytes.set(total.min(u32::MAX as u64) as u32); }
+        self.set_tracked_bytes(total.min(u32::MAX as u64) as u32);
     }
     fn tracker_acquire_whole(&self, tracker: &mut LayoutTracker, _entry_cost: u32) {
         let addr = Rc::as_ptr(self).addr();
-        let bytes = if tracker.has_detached(addr) { paragraph_meta_bytes(self) } else { self.keyed.as_ref().map(|k| k.tracked_bytes.get()).filter(|&b| b > 0).unwrap_or_else(|| paragraph_meta_bytes(self)) };
-        tracker.acquire_ptr(addr, bytes);
+        let full = match self.tracked_bytes() { 0 => paragraph_meta_bytes(self), b => b };
+        let was_meta_detached = tracker.detached_cost(addr).is_some_and(|c| c < full);
+        tracker.acquire_ptr(addr, full);
+        if was_meta_detached { tracker.remove_detached_children(self); }
     }
     fn tracker_release_whole(&self, tracker: &mut LayoutTracker) {
-        let addr = Rc::as_ptr(self).addr();
         let pinned = Rc::strong_count(self) > 1;
-        tracker.release_ptr(addr, || pinned.then(|| DetachedWeak::Paragraph(Rc::downgrade(self))));
+        tracker.release_ptr(Rc::as_ptr(self).addr(), || pinned.then(|| DetachedWeak::Paragraph(Rc::downgrade(self))));
     }
     fn tracker_release(&self, tracker: &mut LayoutTracker) {
-        let para_pinned = Rc::strong_count(self) > 1;
-        tracker.release_ptr(Rc::as_ptr(self).addr(), || {
-            para_pinned.then(|| DetachedWeak::Paragraph(Rc::downgrade(self)))
-        });
-        release_paragraph_layouts(self, tracker, para_pinned);
+        let pinned = Rc::strong_count(self) > 1;
+        tracker.release_ptr(Rc::as_ptr(self).addr(), || pinned.then(|| DetachedWeak::Paragraph(Rc::downgrade(self))));
+        release_paragraph_layouts(self, tracker, pinned);
     }
 }
 

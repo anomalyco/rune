@@ -649,6 +649,8 @@ fn layout_tracker_stays_zero_balanced_across_promotion_refresh_and_rest() {
     // Evict from `self.paragraphs` and promote from `prev` (uncached O(1) whole-tracked re-insert).
     drop(snapshot);
     ts.paragraphs.clear();
+    assert_eq!(ts.paragraphs.tracked_active_bytes(), 0);
+    assert_eq!(ts.paragraphs.detached_bytes(), active_after_build);
     ts.invalidate_for_system_fallback();
     let clean3 = ts.layout_text_owned(
         &editor_input(&clean_doc, &[], style),
@@ -662,6 +664,16 @@ fn layout_tracker_stays_zero_balanced_across_promotion_refresh_and_rest() {
         ts.paragraphs.total_bytes(),
         total_bytes_after_build,
         "uncached Tier 1 promotion must preserve total_bytes via Keyed::cost_units"
+    );
+    assert_eq!(
+        ts.paragraphs.tracked_active_bytes(),
+        active_after_build,
+        "uncached Tier 1 reinsertion must restore exact full active gauge bytes"
+    );
+    assert_eq!(
+        ts.paragraphs.detached_bytes(),
+        0,
+        "uncached Tier 1 reinsertion must clear stale detached bytes"
     );
     drop(clean3);
 

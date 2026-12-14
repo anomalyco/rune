@@ -396,9 +396,16 @@ impl ParagraphLayout {
         Self { id: std::cell::Cell::new(id), paragraphs, line_widgets: line_widgets.clone(), width: width_top2.max, full_width: full_width_top2.max, height, shaped_epoch: std::cell::Cell::new(shaped_epoch), lazy, max_width: *max_width, align: *align, text_indent: *text_indent, text_indent_px: *text_indent_px, hanging_indent: *hanging_indent, line_layouts: line_layouts.clone(), scale: *scale, code_block: *code_block, whole: *whole, newline: *newline, blank_box: *blank_box, disjoint_spans: disjoint_spans.clone(), span_proof: span_proof.clone(), keyed: next_keyed }
     }
 
-    pub(super) fn with_span_proof(&self, disjoint_spans: bool, span_proof: SpanProof) -> Self {
-        let Self { id: _, paragraphs, line_widgets, width, full_width, height, max_width, align, text_indent, text_indent_px, hanging_indent, line_layouts, scale, code_block, whole, shaped_epoch, newline, blank_box, disjoint_spans: _, span_proof: _, keyed, lazy } = self;
-        Self { id: std::cell::Cell::new(ParagraphLayoutId::next()), paragraphs: paragraphs.clone(), line_widgets: line_widgets.clone(), width: *width, full_width: *full_width, height: *height, max_width: *max_width, align: *align, text_indent: *text_indent, text_indent_px: *text_indent_px, hanging_indent: *hanging_indent, line_layouts: line_layouts.clone(), scale: *scale, code_block: *code_block, whole: *whole, shaped_epoch: shaped_epoch.clone(), newline: *newline, blank_box: *blank_box, disjoint_spans: std::cell::Cell::new(disjoint_spans), span_proof: std::cell::Cell::new(span_proof), keyed: keyed.clone(), lazy: lazy.clone() }
+    #[inline]
+    pub(crate) fn tracked_bytes(&self) -> u32 {
+        self.keyed.as_ref().map_or(0, |k| k.tracked_bytes.get())
+    }
+
+    #[inline]
+    pub(crate) fn set_tracked_bytes(&self, bytes: u32) {
+        if let Some(k) = self.keyed.as_ref() {
+            k.tracked_bytes.set(bytes);
+        }
     }
 
     #[inline]
