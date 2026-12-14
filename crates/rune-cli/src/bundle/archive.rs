@@ -229,9 +229,9 @@ fn has_windows_drive_prefix(s: &str) -> bool {
     bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
 }
 
-fn prepare_sorted_entries<'a>(
-    entries: &'a [ArchiveEntry],
-) -> Result<Vec<(String, &'a [u8], bool)>, CliError> {
+fn prepare_sorted_entries(
+    entries: &[ArchiveEntry],
+) -> Result<Vec<(String, &[u8], bool)>, CliError> {
     let mut normalized = Vec::with_capacity(entries.len());
     let mut seen = BTreeSet::new();
     for entry in entries {

@@ -11,7 +11,7 @@ use std::path::Path;
 #[cfg_attr(not(any(target_os = "linux", all(target_os = "windows", feature = "windows-media"), test)), allow(dead_code))]
 pub(crate) const OPUS_SAMPLE_RATE: u32 = 48_000;
 /// Opus 20 ms frame length at 48 kHz (960 samples per channel).
-#[cfg_attr(not(any(target_os = "linux", all(target_os = "windows", feature = "windows-media"), test)), allow(dead_code))]
+#[cfg(any(target_os = "linux", all(target_os = "windows", feature = "windows-media")))]
 pub(crate) const OPUS_FRAME_SAMPLES: usize = 960;
 /// Standard Opus encoder pre-skip (312 samples = 6.5 ms at 48 kHz).
 #[cfg_attr(not(any(target_os = "linux", all(target_os = "windows", feature = "windows-media"), test)), allow(dead_code))]

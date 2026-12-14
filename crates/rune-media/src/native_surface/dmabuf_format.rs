@@ -91,6 +91,7 @@ pub(crate) enum VkFormatTag {
 }
 
 impl VkFormatTag {
+    #[cfg(target_os = "linux")]
     pub(crate) const ALL: [Self; 7] = [
         Self::B8G8R8A8Unorm,
         Self::R8G8B8A8Unorm,
@@ -101,6 +102,7 @@ impl VkFormatTag {
         Self::G10X6B10X6R10X62Plane420Unorm3Pack16,
     ];
 
+    #[cfg(target_os = "linux")]
     pub(crate) const fn index(self) -> usize {
         self as usize
     }

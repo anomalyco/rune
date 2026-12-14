@@ -449,7 +449,7 @@ pub(crate) fn classify_linux_snapshot(
 }
 
 /// Wire codes sent by Android `RuneView.kt` into `nativeNetworkStatus(Z, Z, Z, I)`.
-#[cfg_attr(not(any(test, target_os = "android")), allow(dead_code))]
+#[cfg(test)]
 pub(crate) const ANDROID_KIND_UNKNOWN: i32 = 0;
 #[cfg_attr(not(any(test, target_os = "android")), allow(dead_code))]
 pub(crate) const ANDROID_KIND_OFFLINE: i32 = 1;

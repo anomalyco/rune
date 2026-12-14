@@ -17,7 +17,9 @@ mod css;
 mod deco;
 mod page;
 mod snapshot;
-pub(crate) use page::{page, page_with_count, page_with_limit};
+#[cfg(any(test, feature = "devtools"))]
+pub(crate) use page::page;
+pub(crate) use page::{page_with_count, page_with_limit};
 pub use snapshot::{
     DEFAULT_STATIC_HTML_MAX_BYTES, StaticHtmlError, StaticHtmlOptions, StaticHtmlSnapshot,
 };
@@ -74,6 +76,7 @@ impl RuntimeCore {
     /// [`Self::export_nodes`] because they are non-secure editable text inputs (exported only as
     /// inert layout-box placeholders) or secure elements (excluded entirely):
     /// `(input_subtrees, secure_subtrees)`.
+    #[cfg(any(test, feature = "devtools"))]
     pub(crate) fn export_omitted_counts(&self) -> (usize, usize) {
         let mut inputs = 0usize;
         let mut secure = 0usize;

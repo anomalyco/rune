@@ -190,7 +190,6 @@ pub(super) struct RestingPose {
     pub(super) rest_x64: f64,
     pub(super) rest_y64: f64,
     pub(super) moving: bool,
-    pub(super) anc_flags: u32,
     pub(super) anc_parent_intent: u32,
 }
 

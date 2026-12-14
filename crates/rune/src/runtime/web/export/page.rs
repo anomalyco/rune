@@ -325,6 +325,7 @@ fn emit_attrs<'a>(node: &FlatNode<'a>, seen_ids: Option<&mut FxHashSet<String>>)
 
 /// `widths`: the scene at each `(min-width, nodes)`, narrowest first. Returns the merged body
 /// across all requested widths and the stylesheet.
+#[cfg(any(test, feature = "devtools"))]
 pub(crate) fn page(widths: &[(f32, Vec<ExportNode>)]) -> (String, String) {
     let (body, css, _) = page_with_count(widths);
     (body, css)

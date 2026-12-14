@@ -7,11 +7,11 @@
 use crate::drag_out::DragImage;
 
 /// Hard pixel dimension cap for an X11 floating drag preview window.
-#[cfg_attr(not(any(feature = "png", test)), allow(dead_code))]
+#[cfg(feature = "png")]
 pub(crate) const MAX_ICON_DIM: u32 = 2048;
 
 /// Hard decoded byte cap for an X11 drag preview window (16 MiB).
-#[cfg_attr(not(any(feature = "png", test)), allow(dead_code))]
+#[cfg(feature = "png")]
 pub(crate) const MAX_ICON_BYTES: usize = 16 * 1024 * 1024;
 
 /// Decoded premultiplied BGRA8 icon ready to upload to a 32-bit ARGB (or 24-bit BGRX) X11 pixmap.

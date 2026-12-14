@@ -15,9 +15,9 @@ mod wire {
     use wayland_client::Proxy;
     use wayland_client::protocol::wl_surface::WlSurface;
     use wayland_protocols_plasma::appmenu::client::org_kde_kwin_appmenu::OrgKdeKwinAppmenu;
-    use winit::raw_window_handle::{
-        HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle,
-    };
+    #[cfg(all(target_os = "linux", feature = "dbus"))]
+    use winit::raw_window_handle::{HasDisplayHandle, HasWindowHandle};
+    use winit::raw_window_handle::{RawDisplayHandle, RawWindowHandle};
 
     use crate::platform::layer_shell::SharedGlobals;
 
@@ -38,6 +38,7 @@ mod wire {
         /// Attaches to a winit `Window`'s `wl_surface` when running on a Wayland compositor that
         /// advertises `org_kde_kwin_appmenu_manager`. Returns `None` off Wayland, on compositors
         /// without `org_kde_kwin_appmenu_manager` (such as GNOME or Sway), or on display error.
+        #[cfg(all(target_os = "linux", feature = "dbus"))]
         pub(crate) fn for_window(window: &winit::window::Window) -> Option<Self> {
             let display = window.display_handle().ok()?.as_raw();
             let handle = window.window_handle().ok()?.as_raw();

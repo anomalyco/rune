@@ -189,7 +189,7 @@ fn push_line_row_ys(
     raw_first_h: f32,
     line_px: f32,
     cursor_y: &mut f64,
-    mut row_ys: Option<&mut Vec<f32>>,
+    row_ys: Option<&mut Vec<f32>>,
 ) -> (f32, f32, f32) {
     let rows = rows.max(1);
     let row_y = *cursor_y as f32;
@@ -203,7 +203,7 @@ fn push_line_row_ys(
     } else {
         line_px.min(line_h)
     };
-    if let Some(ys) = row_ys.as_deref_mut() {
+    if let Some(ys) = row_ys {
         ys.push(row_y);
         if rows > 1 {
             let rem_step = (f64::from(line_h) - f64::from(first_h)).max(0.0) / (rows - 1) as f64;

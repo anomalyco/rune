@@ -264,7 +264,10 @@ pub(in crate::a11y::tree) fn walk_cached(
         if (anc_s1 & S1_ANC_FOCUS_DISABLED) != 0 || n.focus.disabled {
             child_s1 |= S1_ANC_FOCUS_DISABLED;
         }
-        if (anc_s1 & S1_ANC_INVISIBLE) != 0 || n.inert() || !(n.vis.opacity > 0.0) {
+        if (anc_s1 & S1_ANC_INVISIBLE) != 0
+            || n.inert()
+            || !matches!(n.vis.opacity.partial_cmp(&0.0), Some(std::cmp::Ordering::Greater))
+        {
             child_s1 |= S1_ANC_INVISIBLE;
         }
         if (anc_s1 & S1_ANC_EXITING) != 0 || is_exiting {

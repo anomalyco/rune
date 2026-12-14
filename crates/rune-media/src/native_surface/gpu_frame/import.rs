@@ -24,7 +24,7 @@ impl GpuFrame {
             all(target_arch = "wasm32", target_os = "unknown", feature = "web-video")
         )))]
         {
-            drop((frame_id, orient));
+            let _ = (frame_id, orient);
             match self.handle {}
         }
         #[cfg(any(

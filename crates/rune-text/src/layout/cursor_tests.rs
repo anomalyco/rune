@@ -907,7 +907,7 @@ fn direct_move_line_and_hit_line_middle_match_reference_across_ltr_rtl_wrapped_a
 fn midpoint_rounding_and_pill_caret_width_match_original_arithmetic() {
     // Pin the exact `x - cx <= adv * 0.5` rounding boundary where `x <= cx + adv * 0.5` differs.
     assert!(
-        !cluster_leading_half(102.550003f32, 100.0f32, 5.1f32),
+        !cluster_leading_half(102.55_f32, 100.0f32, 5.1f32),
         "x - cx (= 2.550003) > adv * 0.5 (= 2.55) must pick the trailing half"
     );
     assert!(

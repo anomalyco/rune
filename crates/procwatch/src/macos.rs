@@ -191,7 +191,7 @@ pub(crate) type MachBoolean = i32;
 #[cfg(any(target_os = "macos", test))]
 #[allow(dead_code)] // Full ABI layout; not every kernel field is read by bucketing.
 #[repr(C, packed(4))]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub(crate) struct VmRegionSubmapInfo64 {
     pub(crate) protection: i32,
     pub(crate) max_protection: i32,
@@ -213,34 +213,6 @@ pub(crate) struct VmRegionSubmapInfo64 {
     pub(crate) flags: u16,
     pub(crate) pages_reusable: u32,
     pub(crate) object_id_full: u64,
-}
-
-#[cfg(any(target_os = "macos", test))]
-impl Default for VmRegionSubmapInfo64 {
-    fn default() -> Self {
-        Self {
-            protection: 0,
-            max_protection: 0,
-            inheritance: 0,
-            offset: 0,
-            user_tag: 0,
-            pages_resident: 0,
-            pages_shared_now_private: 0,
-            pages_swapped_out: 0,
-            pages_dirtied: 0,
-            ref_count: 0,
-            shadow_depth: 0,
-            external_pager: 0,
-            share_mode: 0,
-            is_submap: 0,
-            behavior: 0,
-            object_id: 0,
-            user_wired_count: 0,
-            flags: 0,
-            pages_reusable: 0,
-            object_id_full: 0,
-        }
-    }
 }
 
 /// `VM_REGION_SUBMAP_INFO_V2_COUNT_64` (`76 / 4 = 19` `natural_t` words).

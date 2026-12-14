@@ -270,7 +270,7 @@ pub fn cursor_geometry(cursor: &parley::editing::Cursor, layout: &Layout<Ink>, s
 /// The x just outside the pill chip whose label starts or ends at byte `at`, on `line`: after
 /// the chip of a pill ending there, else before one starting there.
 fn pill_edge(layout: &Layout<Ink>, line: &parley::Line<'_, Ink>, at: usize) -> Option<f32> {
-    if layout.inline_boxes().next().is_none() { return None; }
+    layout.inline_boxes().next()?;
     let ids: Vec<u64> = layout.inline_boxes().filter(|b| b.index == at && b.id & PILL_BOX != 0).map(|b| b.id).collect();
     if ids.is_empty() { return None; }
     let boxes: Vec<parley::PositionedInlineBox> = line.items().filter_map(|it| match it {

@@ -227,7 +227,7 @@ fn compact_scroll_faded_and_rounded_clip_gray_glyphs_match_wide_0_lsb() {
         let mut compact_px = render_frame(&gpu, &mut compact_r, &mut text_c.atlas, &target_c, &instances, use_ui_prepare);
         if !compact_r.compact_glyphs.is_active() {
             if !compact_r.compact_glyphs.is_building() {
-                compact_px = render_frame(&gpu, &mut compact_r, &mut text_c.atlas, &target_c, &instances, use_ui_prepare);
+                let _ = render_frame(&gpu, &mut compact_r, &mut text_c.atlas, &target_c, &instances, use_ui_prepare);
             }
             if compact_r.compact_glyphs.is_building() {
                 compact_r.wait_compact_glyphs();

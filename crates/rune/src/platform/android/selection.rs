@@ -33,7 +33,7 @@ pub(crate) const TOOLBAR_SELECT_ALL: i32 = 4;
 /// JNI action code for Learn Spelling ("Add to dictionary").
 pub(crate) const TOOLBAR_LEARN_SPELLING: i32 = 5;
 /// Base JNI action code for spellcheck replacement suggestions (`100..=104` -> `"suggestion-0"`..`"suggestion-4"`).
-#[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+#[cfg(test)]
 pub(crate) const TOOLBAR_SUGGESTION_BASE: i32 = 100;
 /// Maximum number of spellcheck replacement suggestions offered in Android's floating toolbar.
 #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]

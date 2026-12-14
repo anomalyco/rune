@@ -30,7 +30,7 @@ pub(in crate::window) enum CompositorGateOutcome {
 
 /// Seam over the process-wide Win11 compositor clock so `CompositorPaceInner` is unit-testable
 /// off-screen with deterministic counters and subscription tracking.
-pub(super) trait ClockSource: Default {
+pub(crate) trait ClockSource: Default {
     type Subscription;
     fn is_supported(&self) -> bool;
     fn counters(&self) -> ClockCounters;

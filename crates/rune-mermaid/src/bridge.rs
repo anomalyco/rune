@@ -323,7 +323,7 @@ pub(crate) fn forget_fence(id: FenceId) {
         if encode_worker_request(&WorkerRequest::ForgetFence(fk), &mut payload).is_ok()
             && let Some(frame) = encode_rw01_request(req_id, &payload)
         {
-            drop(post_mermaid_worker_request_js(&handle, &frame));
+            let _ = post_mermaid_worker_request_js(&handle, &frame);
         }
     }
 }
