@@ -633,6 +633,13 @@ fn aligned_and_rtl_cell_ink_keeps_gliding_when_streaming_ends_mid_flight() {
             },
             1.0,
         );
+        // The Arabic digit's side bearing varies with the platform font.
+        // Compare each moving edge with the same stationary label.
+        let paths = ["/th/c1", "/r0/c1", "/r0/c0"];
+        let pads = paths.map(|s| {
+            let c = by_suffix(&rt, s).rect;
+            c[0] + c[2] - cell_ink_bounds(&rt, c, 1.0, s).1
+        });
         push_chunk(&mut rt, "| crates/rune-kit/src/markdown/table/measure.rs | قيمة عربية طويلة جدا لتوسيع العمود الثاني |\n");
         rt.frame(dt);
         rt.frame(dt);
@@ -644,12 +651,12 @@ fn aligned_and_rtl_cell_ink_keeps_gliding_when_streaming_ends_mid_flight() {
         });
         for step in 0..120 {
             rt.frame(dt);
-            for suffix in ["/th/c1", "/r0/c1", "/r0/c0"] {
+            for (suffix, pad) in paths.into_iter().zip(pads) {
                 let c = by_suffix(&rt, suffix).rect;
                 let (_, ink_r) = cell_ink_bounds(&rt, c, 1.0, suffix);
                 assert!(
-                    (ink_r - (c[0] + c[2] - 10.0)).abs() < 2.5,
-                    "step {step} ({suffix}): RTL-table ink ({ink_r}) detached after streaming=false in {c:?}"
+                    (ink_r - (c[0] + c[2] - pad)).abs() < 2.0,
+                    "step {step} ({suffix}): RTL-table ink ({ink_r}) detached after streaming=false in {c:?}, rest inset {pad}"
                 );
             }
         }

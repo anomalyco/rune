@@ -364,6 +364,31 @@ fn streamed_value_already_measured_at_both_widths_does_not_fade_again() {
     }
 }
 
+// Measure the ink inside each mask: the quad can grow by a pixel when
+// the pen crosses an atlas phase, without moving the letter by a pixel.
+fn value_centers(rt: &Runtime<StreamDoc>) -> Vec<[f32; 2]> {
+    let [x, y, ..] = by_suffix(rt, "/r0/c1").rect;
+    rt.instances.iter().filter_map(|g| {
+        let [l, t, w, h] = g.rect;
+        if g.params[1] != rune::render::KIND_GLYPH || g.fill[3] <= 0.0 || l + w <= 2.0 * x || t + h <= 2.0 * y {
+            return None;
+        }
+        assert!(g.radii[3] == 0.0 && !g.is_lcd_glyph());
+        let page = rt.text.atlas.page_data(g.params[2] as usize).unwrap();
+        let (mut mass, mut mx, mut my) = (0.0, 0.0, 0.0);
+        for row in 0..h as usize {
+            let base = (g.uv[1] as usize + row) * rune::text::ATLAS_SIZE as usize + g.uv[0] as usize;
+            for col in 0..w as usize {
+                let a = page[base + col] as f32;
+                mass += a;
+                mx += a * col as f32;
+                my += a * row as f32;
+            }
+        }
+        assert!(mass > 0.0);
+        Some([(l + mx / mass) / 2.0 - x, (t + my / mass) / 2.0 - y])
+    }).collect()
+}
 #[test]
 fn streamed_value_appended_during_a_wrap_keeps_the_prefix_on_its_arc() {
     for suffix in ["55555555", " 55555555"] {
@@ -392,8 +417,12 @@ fn check_mid_wrap_append(suffix: &str) {
         if tick == 3 {
             assert!(expected[4][0] > initial[4][0] && expected[4][1] > expected[0][1] + 5.0);
         }
-        for (a, b) in ink.iter().zip(&expected) {
-            assert!((a[0] - b[0]).abs() < 0.55 && (a[1] - b[1]).abs() < 0.55,
+        let centers = value_centers(&rt);
+        let reference = value_centers(&control);
+        assert_eq!(centers.len(), ink.len());
+        assert_eq!(reference.len(), expected.len());
+        for (a, b) in centers.iter().zip(&reference) {
+            assert!((a[0] - b[0]).abs() <= 0.5 && (a[1] - b[1]).abs() <= 0.5,
                 "prefix jumped at {tick}: {a:?} vs {b:?}");
         }
         if visible == 14 { assert_eq!(ink[6][1], ink[0][1], "unmeasured line at {tick}"); }

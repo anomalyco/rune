@@ -277,9 +277,13 @@ fn an_overwide_open_word_starts_at_its_normal_edge_before_settle() {
         rt.frame(1.0 / 120.0);
         for j in 0..3 {
             let cell = by_suffix(&rt, &format!("/r1/c{j}"));
-            let left = masks(&rt, &cell).map(|(r, clip)| r[0].max(clip[0])).fold(f32::INFINITY, f32::min);
+            // A neighboring overflow mask can overlap this cell's exact edge by
+            // the clip's pixel rounding. Its own clip ends at the divider.
+            let left = masks(&rt, &cell).filter(|(_, clip)| clip[2] > 0.5)
+                .map(|(r, clip)| r[0].max(clip[0])).fold(f32::INFINITY, f32::min);
             assert!((left - 12.0).abs() < 2.0,
-                "missing or displaced overflow in column {j} at {tick}: {left} vs {:?}", cell.rect);
+                "missing or displaced overflow in column {j} at {tick}: {left} vs {:?}; masks {:?}",
+                cell.rect, masks(&rt, &cell).collect::<Vec<_>>());
         }
         // Parley falls back only on the overflowing line. The short first
         // line keeps its own alignment as the second arrives.
