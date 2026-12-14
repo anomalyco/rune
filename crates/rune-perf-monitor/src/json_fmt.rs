@@ -350,7 +350,9 @@ fn write_summary(out: &mut impl Write, exp: &CaptureExport) -> io::Result<()> {
     }
     close_array(out, exp.top_systems.is_empty(), b"]")?;
     if !exp.stage_memory.is_empty() {
-        out.write_all(b",\n    \"stageMemory\": [")?;
+        // Cumulative across all attempted frames since export ring start/clear (including omitted
+        // quiet attempts and frames older than ring capacity), matching summary.ring counters.
+        out.write_all(b",\n    \"stageMemoryScope\": \"attempts\",\n    \"stageMemory\": [")?;
         for (i, row) in exp.stage_memory.iter().enumerate() {
             out.write_all(if i == 0 { b"\n      " } else { b",\n      " })?;
             kv(

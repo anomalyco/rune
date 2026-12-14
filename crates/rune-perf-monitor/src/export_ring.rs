@@ -107,6 +107,10 @@ pub(crate) struct ExportRing {
     memo_cache: CacheCounts,
     paint_cache: CacheCounts,
     host_unavailable_count: u64,
+    /// Cumulative exclusive UI-thread TLS allocation traffic (`gross`, `net = alloc - dealloc`)
+    /// across all attempted frames since this ring started or last cleared (including omitted
+    /// quiet attempts and frames evicted by ring wrap-around, matching `outcome_counts` and
+    /// `memo_cache`/`paint_cache`). Reset to zero in [`Self::clear`].
     stage_alloc: StageAlloc,
 }
 
@@ -555,6 +559,8 @@ impl ExportRing {
     pub(crate) fn paint_cache(&self) -> CacheCounts { self.paint_cache }
     #[inline]
     pub(crate) fn host_unavailable_count(&self) -> u64 { self.host_unavailable_count }
+    /// Cumulative per-stage UI-thread TLS allocation traffic across all attempted frames since
+    /// this ring started or last cleared (scope: `"attempts"`, not bounded to retained `items`).
     #[inline]
     pub(crate) fn stage_alloc(&self) -> StageAlloc { self.stage_alloc }
 }

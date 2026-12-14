@@ -163,6 +163,11 @@ pub(crate) struct RollingWindowSummary {
     pub(crate) dominant_breach_stage: Option<&'static str>,
 }
 
+/// Exclusive UI-thread TLS allocation totals (`gross_bytes`, `net_bytes = alloc - dealloc`) for
+/// one stage, accumulated across all attempted frames since the export ring started or cleared
+/// (`summary.stageMemoryScope == "attempts"`, including omitted quiet attempts and wrapped frames).
+/// Because counters are UI-thread TLS, cross-thread frees from worker threads can leave `net_bytes`
+/// positive.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct StageMemoryRow {
     pub(crate) stage_idx: u8,
@@ -213,6 +218,7 @@ pub struct CaptureExport {
     pub(crate) ring: RingSummary,
     pub(crate) top_host_spans: Box<[TopHostSpan]>,
     pub(crate) top_systems: Box<[TopSystem]>,
+    /// Cumulative across all attempted frames since ring start/clear (`stageMemoryScope: "attempts"`).
     pub(crate) stage_memory: Box<[StageMemoryRow]>,
     pub(crate) top_system_names: Box<[&'static str]>,
     pub(crate) whole_reason_names: Box<[&'static str]>,
