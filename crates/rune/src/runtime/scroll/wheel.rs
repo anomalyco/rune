@@ -365,10 +365,87 @@ impl WheelEase {
         moving
     }
 
+    /// Keeps both the ease's target and its current position inside `[lo, hi]` when the viewport's
+    /// scroll bounds shrink underneath an active wheel glide.
+    ///
+    /// If the current value was overtaken past a bound (`value() > hi` or `value() < lo`):
+    /// - When the clamped target sits at that bound (or within `THERE` device pixels), lands
+    ///   immediately at the bound so the ease completes on this frame instead of retaining a stale
+    ///   out-of-bounds origin (`from > hi`) that would jump back if `hi` grows next frame.
+    /// - Otherwise rebases the active segment from the bound toward the clamped target, capping a
+    ///   Bézier segment's duration to its remaining time so repeated collapse frames never stretch
+    ///   ease duration, and preserving only velocity already moving toward the target.
+    pub(in crate::runtime) fn clamp_bounds(&mut self, lo: f64, hi: f64, scale: f64) {
+        let hi = hi.max(lo);
+        let to = self.to.clamp(lo, hi);
+        let cur = self.value();
+        if cur > hi || cur < lo {
+            let edge = cur.clamp(lo, hi);
+            let delta = to - edge;
+            if self.done() || (delta * scale).abs() < THERE {
+                self.land_at(edge);
+                self.applied = edge;
+                return;
+            }
+            let v = if self.fresh && self.t == 0.0 {
+                0.0
+            } else {
+                let v = self.velocity();
+                if v * delta > 0.0 { v } else { 0.0 }
+            };
+            match self.kind {
+                CurveKind::Bezier { base, duration: prev_dur, .. } => {
+                    let remaining = (prev_dur - self.t).max(0.0);
+                    let bound = if (v * scale).abs() < THERE {
+                        f64::INFINITY
+                    } else {
+                        delta / v * 2.5
+                    };
+                    let dur = remaining.min(duration(delta, scale)).min(bound);
+                    if dur < THERE {
+                        self.land_at(to);
+                        self.applied = to;
+                        return;
+                    }
+                    let ease = if self.fresh && self.t == 0.0 {
+                        base
+                    } else {
+                        let slope = (v * dur / delta).clamp(-1000.0, 1000.0) as f32;
+                        let rx1 = if base.x1 > 1e-3 { base.x1 } else { 0.1 };
+                        CubicBezier::new(
+                            rx1,
+                            (rx1 * slope).clamp(-1000.0, 1000.0),
+                            base.x2,
+                            base.y2,
+                        )
+                    };
+                    self.from = edge;
+                    self.to = to;
+                    self.t = 0.0;
+                    self.applied = edge;
+                    self.kind = CurveKind::Bezier { base, ease, duration: dur };
+                }
+                CurveKind::Spring { spring, .. } => {
+                    let v0 = f64::from(super::offset::retarget_v(spring, edge, v as f32, to));
+                    self.from = edge;
+                    self.to = to;
+                    self.t = 0.0;
+                    self.applied = edge;
+                    self.kind = CurveKind::Spring { spring, v0, landed: false };
+                }
+            }
+        } else if to != self.to {
+            self.retarget(to, scale);
+            self.to = self.to.clamp(lo, hi);
+            self.applied = self.applied.clamp(lo, hi);
+        }
+    }
+
     fn land_at(&mut self, to: f64) {
         self.from = to;
         self.to = to;
         self.t = 0.0;
+        self.fresh = false;
         match &mut self.kind {
             CurveKind::Bezier { duration, .. } => *duration = 0.0,
             CurveKind::Spring { v0, landed, .. } => {

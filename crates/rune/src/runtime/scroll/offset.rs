@@ -586,10 +586,10 @@ impl ScrollState {
         if self.pinned() || matches!(self.mode, ScrollMode::Glide { to: GlideTo::Bottom, .. }) {
             let _ = mode::step(&mut self.mode, mode::Event::Rest);
             self.spring = None;
-        } else if let ScrollMode::Glide { to, .. } = &mut self.mode
-            && let GlideTo::Offset(y) = *to
-        {
+        } else if let ScrollMode::Glide { to, .. } = &mut self.mode && let GlideTo::Offset(y) = *to {
             *to = GlideTo::OffsetDetached(y);
+        } else if let ScrollMode::Wheel { curve, .. } = &mut self.mode {
+            curve.aimed_at_end(false);
         }
         self.let_down = true;
     }
