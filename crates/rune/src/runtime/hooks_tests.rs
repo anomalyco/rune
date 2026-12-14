@@ -298,6 +298,7 @@ fn video_and_native_surface_register_video_hook_and_emit_surface_draw() {
     assert!(rt_direct.surfaces_mut().is_empty());
     assert!(video().is_some());
 }
+
 #[test]
 fn icon_constructors_register_icon_hook_and_render_leaf_inline_pill_and_snapshot_identically() {
     use crate::{HelpKey, HelpLook, Icon, InlineIcon, PaintCommand, PillStyle, icon as icon_el, text};
@@ -498,5 +499,35 @@ fn popup_menu_file_dialog_drag_out_and_clipboard_constructors_register_hooks() {
     assert_eq!(
         board.text().as_deref().map(String::as_str),
         Some("hook-clipboard")
+
+    );
+}
+
+#[test]
+fn element_shader_and_compositor_builders_register_metal_wgsl_compiler() {
+    struct NoopCompositor;
+    impl crate::compose::Compositor<()> for NoopCompositor {
+        fn render(&mut self, _f: &mut crate::compose::Frame<'_, ()>) {}
+    }
+
+    struct NoopEffectCompositor;
+    impl crate::compose::EffectCompositor for NoopEffectCompositor {
+        fn render(&mut self, _f: &mut crate::compose::PaintFrame<'_>) {}
+    }
+
+    let _shader = ElementShader::new(INVERT_WGSL);
+    let _app = crate::App::new(crate::AppSpec::new("hook", (32.0, 32.0), || (), |_, _| el()))
+        .compositor(NoopCompositor);
+    let _eff = crate::App::new(crate::AppSpec::new("hook-eff", (32.0, 32.0), || (), |_, _| el()))
+        .effect_compositor(NoopEffectCompositor);
+    let _shared = crate::SharedWindowSpec::new("shared", "Shared", (32.0, 32.0), |_, _| el())
+        .compositor(NoopCompositor);
+    let _overlay = crate::OverlaySpec::new("overlay", (32.0, 32.0), |_, _| el())
+        .compositor(NoopCompositor);
+
+    #[cfg(all(target_vendor = "apple", feature = "metal-backend", feature = "metal-wgsl-compiler"))]
+    assert!(
+        crate::gpu::metal::wgsl_compiler_registered(),
+        "ElementShader and Compositor builders must register the native Metal WGSL compiler hook"
     );
 }

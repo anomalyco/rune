@@ -727,6 +727,7 @@ pub fn build_pipeline(
     full.push('\n');
     full.push_str(spec.source());
     let pipeline = crate::dxbc::release_vulkan_ir_after(|| {
+        rune_gpu::register_metal_wgsl_compiler();
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("element shader"),
             source: wgpu::ShaderSource::Wgsl(full.into()),

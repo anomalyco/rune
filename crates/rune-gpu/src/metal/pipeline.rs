@@ -18,14 +18,14 @@ use objc2_metal::{
     MTLVertexStepFunction, MTLWinding,
 };
 use wgpu::custom::*;
-use wgpu::naga;
+
 
 use super::cache::{ArchiveInner, PipelineCache};
 use super::derive::{self, Use};
 use super::format::{compact_pixel_format, try_pixel_format, try_vertex_format};
 use super::layout::{LayoutRaw, PipelineLayout};
 use super::resource::{Live, compare};
-use super::shader::{CompileError, CompileErrorKind, Point, ShaderModule, Stage, compile};
+use super::shader::{CompileError, CompileErrorKind, Point, ResourceBinding, ShaderModule, ShaderStage, Stage, compile};
 use super::{Obj, Shared, send_sync};
 
 /// Metal's buffer slots per stage; vertex buffers count down from the last.
@@ -226,7 +226,7 @@ pub(crate) struct PipelineRaw {
     pub(super) writes_depth: bool,
     pub(super) writes_stencil: bool,
     /// Per stage, the `(binding, array_index)` entries whose lengths its sizes buffer holds.
-    pub(super) sized: [Vec<(naga::ResourceBinding, u32)>; 2],
+    pub(super) sized: [Vec<(ResourceBinding, u32)>; 2],
     _live: Option<Live>,
 }
 send_sync!(PipelineRaw);
@@ -507,10 +507,10 @@ pub(super) fn create(shared: &Arc<Shared>, desc: &wgpu::RenderPipelineDescriptor
     let label = desc.label.unwrap_or("pipeline");
     let (class, primitive) = topology(desc.primitive.topology);
     let points = class == MTLPrimitiveTopologyClass::Point;
-    let vertex_use = Use { module: desc.vertex.module, entry: desc.vertex.entry_point, kind: naga::ShaderStage::Vertex };
-    let fragment_use = desc.fragment.as_ref().map(|f| Use { module: f.module, entry: f.entry_point, kind: naga::ShaderStage::Fragment });
+    let vertex_use = Use { module: desc.vertex.module, entry: desc.vertex.entry_point, kind: ShaderStage::Vertex };
+    let fragment_use = desc.fragment.as_ref().map(|f| Use { module: f.module, entry: f.entry_point, kind: ShaderStage::Fragment });
     let max_targets = shared.max_color_attachments;
-    type Built = (Obj<dyn MTLRenderPipelineState>, Option<Box<XrSpecializer>>, Option<(Obj<dyn MTLDepthStencilState>, wgpu::DepthBiasState)>, [Vec<(naga::ResourceBinding, u32)>; 2]);
+    type Built = (Obj<dyn MTLRenderPipelineState>, Option<Box<XrSpecializer>>, Option<(Obj<dyn MTLDepthStencilState>, wgpu::DepthBiasState)>, [Vec<(ResourceBinding, u32)>; 2]);
     // A layout derived from the shaders can fail like the pipeline: both go to the error scope.
     let built = resolve_or_derive_layout(shared, desc.layout, [Some(vertex_use), fragment_use].into_iter().flatten()).and_then(|layout| {
         let Some(layout) = layout else { return Ok(None) };
@@ -518,11 +518,11 @@ pub(super) fn create(shared: &Arc<Shared>, desc: &wgpu::RenderPipelineDescriptor
         #[cfg(debug_assertions)]
         if let Some(label) = desc.label { d.setLabel(Some(&NSString::from_str(label))); }
         (|| -> Result<Built, CompileError> {
-            let vertex = Stage { module: desc.vertex.module, entry: desc.vertex.entry_point, constants: desc.vertex.compilation_options.constants, kind: naga::ShaderStage::Vertex };
+            let vertex = Stage { module: desc.vertex.module, entry: desc.vertex.entry_point, constants: desc.vertex.compilation_options.constants, kind: ShaderStage::Vertex };
             let fragment_stage = desc.fragment.as_ref().map(|f| Stage {
-                module: f.module, entry: f.entry_point, constants: f.compilation_options.constants, kind: naga::ShaderStage::Fragment,
+                module: f.module, entry: f.entry_point, constants: f.compilation_options.constants, kind: ShaderStage::Fragment,
             });
-            let compile_stages = |sized: &mut [Vec<(naga::ResourceBinding, u32)>; 2]| -> Result<(bool, bool), CompileError> {
+            let compile_stages = |sized: &mut [Vec<(ResourceBinding, u32)>; 2]| -> Result<(bool, bool), CompileError> {
                 let vs = compile(shared, &vertex, &layout, 0, points)?;
                 let vs_builtin = vs.from_builtin;
                 d.setVertexFunction(Some(&vs.function));

@@ -574,7 +574,12 @@ pub fn uber_msl_hash(vs_msl: &str, fs_msl: &str) -> blake3::Hash {
 }
 
 /// The MSL Rune's Metal backend compiles the uber shader to, which `uber_native.metallib` holds.
-#[cfg(all(any(test, feature = "test-hooks"), target_os = "macos", feature = "metal-backend"))]
+#[cfg(all(
+    any(test, feature = "test-hooks"),
+    target_os = "macos",
+    feature = "metal-backend",
+    feature = "metal-wgsl-compiler",
+))]
 pub fn native_uber_msl(wgsl: &str) -> [String; 2] {
     rune_gpu::metal::render_msl(wgsl, &uber_bind_entries(), NATIVE_MSL_VERSION)
 }

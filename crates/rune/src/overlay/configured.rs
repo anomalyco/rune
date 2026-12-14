@@ -455,11 +455,16 @@ impl<T: 'static> OverlaySpec<T> {
         animate_reveal => animate_reveal;
     }
 
+    /// Draw every rendered overlay frame, including hidden prewarm frames, through this
+    /// compositor. `Frame::draw_ui` keeps the overlay's transparent clear. Runtime-only
+    /// hidden timer updates do not render or call the compositor.
+    pub fn compositor(mut self, compositor: impl crate::compose::Compositor<T>) -> Self {
+        crate::gpu::register_metal_wgsl_compiler();
+        self.compositor = Some(Box::new(compositor));
+        self
+    }
+
     overlay_setters! { @box
-        /// Draw every rendered overlay frame, including hidden prewarm frames, through this
-        /// compositor. `Frame::draw_ui` keeps the overlay's transparent clear. Runtime-only
-        /// hidden timer updates do not render or call the compositor.
-        compositor(compositor: impl crate::compose::Compositor<T>) => compositor;
         /// Called on the event thread after native creation, before the first show, and again for
         /// each window made later (Windows and macOS make a new one for each show with
         /// `release_gpu_when_hidden`), so a window number in a capture filter stays current.

@@ -26,7 +26,7 @@ use wgpu::{
 pub const RENDER_DOWNSAMPLE_USAGES: TextureUsages =
     TextureUsages::TEXTURE_BINDING.union(TextureUsages::RENDER_ATTACHMENT);
 
-const DOWNSAMPLE_WGSL: &str = r#"
+pub(crate) const DOWNSAMPLE_WGSL: &str = r#"
 struct VsOut {
     @builtin(position) pos: vec4<f32>,
     @location(0) uv: vec2<f32>,

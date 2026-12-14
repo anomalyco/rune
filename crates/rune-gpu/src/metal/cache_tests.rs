@@ -1,11 +1,13 @@
 #![allow(unsafe_code)]
 
+#[cfg(feature = "metal-wgsl-compiler")]
 use std::sync::atomic::Ordering;
 
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol};
 use objc2::{ClassType, Message, define_class, msg_send};
 
+#[cfg(feature = "metal-wgsl-compiler")]
 use super::cache::PipelineCache;
 use super::instance;
 
@@ -23,10 +25,12 @@ fn cache(device: &wgpu::Device, data: Option<&[u8]>) -> wgpu::PipelineCache {
     unsafe { device.create_pipeline_cache(&wgpu::PipelineCacheDescriptor { label: None, data, fallback: true }) }
 }
 
+#[cfg(feature = "metal-wgsl-compiler")]
 fn misses(cache: &wgpu::PipelineCache) -> u64 {
     cache.as_custom::<PipelineCache>().unwrap().misses.load(Ordering::Relaxed)
 }
 
+#[cfg(feature = "metal-wgsl-compiler")]
 const SHADERS: &str = r#"
 @group(0) @binding(0) var<storage, read_write> v: array<u32>;
 @compute @workgroup_size(4)
@@ -43,6 +47,7 @@ fn fs() -> @location(0) vec4<f32> { return vec4<f32>(0.25, 0.5, 0.75, 1.0); }
 
 /// Makes a compute and a render pipeline with `cache` and runs both: what the dispatch wrote and
 /// the pixel the draw filled.
+#[cfg(feature = "metal-wgsl-compiler")]
 fn run(device: &wgpu::Device, queue: &wgpu::Queue, cache: Option<&wgpu::PipelineCache>) -> (Vec<u32>, Vec<u8>) {
     use wgpu::BufferUsages as B;
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("cached"), source: wgpu::ShaderSource::Wgsl(SHADERS.into()) });
@@ -95,8 +100,10 @@ fn run(device: &wgpu::Device, queue: &wgpu::Queue, cache: Option<&wgpu::Pipeline
     (bytemuck::pod_collect_to_vec(&read(&out)), read(&pixels)[..4].to_vec())
 }
 
+#[cfg(feature = "metal-wgsl-compiler")]
 const WANT: ([u32; 4], [u8; 4]) = ([4, 7, 10, 13], [64, 128, 191, 255]);
 
+#[cfg(feature = "metal-wgsl-compiler")]
 #[test]
 fn a_saved_cache_makes_working_pipelines_without_compiling_them() {
     let Some((device, queue)) = device() else { return };
@@ -112,6 +119,7 @@ fn a_saved_cache_makes_working_pipelines_without_compiling_them() {
     assert_eq!(again.get_data().as_deref(), Some(&data[..]), "nothing new to save");
 }
 
+#[cfg(feature = "metal-wgsl-compiler")]
 #[test]
 fn stale_or_foreign_data_recompiles_instead_of_failing() {
     let Some((device, queue)) = device() else { return };
@@ -132,6 +140,7 @@ fn stale_or_foreign_data_recompiles_instead_of_failing() {
     }
 }
 
+#[cfg(feature = "metal-wgsl-compiler")]
 #[test]
 fn threads_share_one_cache() {
     let Some((device, queue)) = device() else { return };
@@ -152,6 +161,7 @@ fn threads_share_one_cache() {
     assert_eq!(misses(&again), 0);
 }
 
+#[cfg(all(feature = "metal-wgsl-compiler", feature = "wgpu-metal-fallback"))]
 #[test]
 fn wgpus_metal_backend_has_no_pipeline_cache() {
     let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();

@@ -40,7 +40,9 @@ use super::resource::BufferRaw;
 use super::submit::Keep;
 use super::{Obj, Shared, send_sync};
 
-pub(super) use build::{encode_build, mark_built, validate_stage_ray_query};
+pub(super) use build::{encode_build, mark_built};
+#[cfg(feature = "metal-wgsl-compiler")]
+pub(super) use build::validate_stage_ray_query;
 
 const _: () = assert!(
     std::mem::size_of::<MTLIndirectAccelerationStructureInstanceDescriptor>()

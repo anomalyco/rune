@@ -6,12 +6,16 @@
 //! group records its resources per stage at slots relative to its group's first, so binding it is
 //! adding the layout's base.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use super::submit::TextureUses;
 
 use objc2_metal::{MTLBuffer, MTLSamplerState, MTLTexture};
 use wgpu::custom::*;
-use wgpu::naga::{self, back::msl};
+
+use super::shader::{
+    BindExternalTextureTarget, BindSamplerTarget, BindTarget, EntryPointResources, ResourceBinding,
+};
 
 use crate::lazy_init::SubresourceRange;
 use super::external_texture::{self, MetalExternalTexture};
@@ -49,10 +53,11 @@ pub(crate) struct LayoutRaw {
     pub(super) invalid: bool,
     /// Each group's first slots, per stage.
     pub(super) bases: Vec<[Counts; 3]>,
-    pub(super) stages: [msl::EntryPointResources; 3],
+    pub(super) stages: [EntryPointResources; 3],
     /// Declared element counts for storage buffer `binding_array` entries, for Naga's
     /// `_mslBufferSizes` layout.
-    pub(super) binding_array_lengths: naga::FastHashMap<naga::ResourceBinding, u32>,
+    #[cfg_attr(not(feature = "metal-wgsl-compiler"), allow(dead_code))]
+    pub(super) binding_array_lengths: BTreeMap<ResourceBinding, u32>,
     pub(super) immediates: u32,
     /// Each group's entries, for `get_bind_group_layout` and binding-array validation.
     groups: Vec<Arc<[wgpu::BindGroupLayoutEntry]>>,
@@ -60,6 +65,7 @@ pub(crate) struct LayoutRaw {
 
 impl LayoutRaw {
     /// Returns the layout entry at `(group, binding)`, if present.
+    #[cfg_attr(not(feature = "metal-wgsl-compiler"), allow(dead_code))]
     pub(super) fn entry(&self, group: u32, binding: u32) -> Option<&wgpu::BindGroupLayoutEntry> {
         let entries = self.groups.get(group as usize)?;
         entries
@@ -149,8 +155,8 @@ send_sync!(GroupRaw);
 super::shader::debug_stub!(BindGroupLayout, PipelineLayout, LayoutRaw, BindGroup, GroupRaw);
 
 /// The bind target an entry takes in a stage, advancing `counts` with overflow checks.
-fn try_target(entry: &wgpu::BindGroupLayoutEntry, counts: &mut Counts) -> Result<msl::BindTarget, String> {
-    let mut target = msl::BindTarget::default();
+fn try_target(entry: &wgpu::BindGroupLayoutEntry, counts: &mut Counts) -> Result<BindTarget, String> {
+    let mut target = BindTarget::default();
     if entry.count.is_some() {
         let Some(next) = counts.buffers.checked_add(1) else {
             return Err("stage buffer binding slots exceed maximum (255)".into());
@@ -172,7 +178,7 @@ fn try_target(entry: &wgpu::BindGroupLayoutEntry, counts: &mut Counts) -> Result
             let Some(next) = counts.samplers.checked_add(1) else {
                 return Err("stage sampler binding slots exceed maximum (255)".into());
             };
-            target.sampler = Some(msl::BindSamplerTarget::Resource(counts.samplers));
+            target.sampler = Some(BindSamplerTarget::Resource(counts.samplers));
             counts.samplers = next;
         }
         wgpu::BindingType::Texture { .. } => {
@@ -196,7 +202,7 @@ fn try_target(entry: &wgpu::BindGroupLayoutEntry, counts: &mut Counts) -> Result
             else {
                 return Err("stage external texture binding slots exceed maximum (255)".into());
             };
-            target.external_texture = Some(msl::BindExternalTextureTarget { planes, params });
+            target.external_texture = Some(BindExternalTextureTarget { planes, params });
             counts.textures = next_textures;
             counts.buffers = next_buffers;
         }
@@ -267,6 +273,7 @@ impl BindGroupLayout {
 
     /// Builds a valid layout from already-validated entries (used by `derive::layout` and the
     /// dev-only `render_msl` translator).
+    #[cfg_attr(not(feature = "metal-wgsl-compiler"), allow(dead_code))]
     pub(super) fn from_entries_unchecked(entries: &[wgpu::BindGroupLayoutEntry]) -> Self {
         let mut sorted = entries.to_vec();
         sorted.sort_unstable_by_key(|e| e.binding);
@@ -352,8 +359,8 @@ impl PipelineLayout {
             return Ok(Self::invalid());
         }
         let mut counts = [Counts::default(); 3];
-        let mut stages: [msl::EntryPointResources; 3] = Default::default();
-        let mut binding_array_lengths = naga::FastHashMap::default();
+        let mut stages: [EntryPointResources; 3] = Default::default();
+        let mut binding_array_lengths = BTreeMap::new();
         let mut storage = [false; 3];
         if immediate_size > 0 {
             for (s, resources) in stages.iter_mut().enumerate() {
@@ -368,7 +375,7 @@ impl PipelineLayout {
             entries.push(layout.map_or_else(|| Arc::from([]), |l| l.entries.clone()));
             let Some(layout) = layout else { continue };
             for entry in layout.entries.iter() {
-                let binding = naga::ResourceBinding { group: group as u32, binding: entry.binding };
+                let binding = ResourceBinding { group: group as u32, binding: entry.binding };
                 let is_storage = matches!(entry.ty, wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { .. }, .. });
                 if let Some(count) = entry.count && is_storage {
                     binding_array_lengths.insert(binding, count.get());
@@ -582,7 +589,7 @@ impl BindGroup {
                         binds.textures.push((at, raw.clone()));
                     }
                     wgpu::BindingResource::Sampler(sampler) => {
-                        let Some(msl::BindSamplerTarget::Resource(at)) = slot.sampler else {
+                        let Some(BindSamplerTarget::Resource(at)) = slot.sampler else {
                             shared.report(
                                 wgpu::ErrorFilter::Validation,
                                 format!("{label}: binding {} layout type {:?} does not accept Sampler", entry.binding, entry.ty),
