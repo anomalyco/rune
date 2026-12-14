@@ -833,7 +833,7 @@ fn assert_pending_parity(next: &Rc<ParagraphLayout>, doc: &str, style: TextStyle
 fn edit_single_pending(
     ts: &mut TextSystem, pl: &mut Option<Rc<ParagraphLayout>>, doc: &mut String,
     model: u64, rev: &mut u64, hash: &mut u64, style: TextStyle, scale: f32, max_w: Option<f32>,
-    needle: &str, expect_run: bool, owned: bool, at_off: usize, rem: usize, ins: &str, max_shaped: usize, label: &str,
+    needle: &str, expect_run: bool, owned: bool, at_off: usize, rem: usize, ins: &str, max_shaped: u32, label: &str,
 ) -> usize {
     let start = doc.find(needle).unwrap_or_else(|| panic!("{label}: missing needle"));
     let (pi, ptr_before, cap_before) = {
