@@ -503,8 +503,8 @@ impl RuntimeCore {
                 }
             }
         }
-        let seen_len = self.paint.seen.len();
-        let can_skip_unseen = seen_len == n
+        let seen = self.paint.seen();
+        let can_skip_unseen = seen.len() == n
             && !stamp.has_hover_scale
             && !stamp.has_group_scale
             && stamp.turn_len == 0;
@@ -516,11 +516,11 @@ impl RuntimeCore {
                 continue;
             };
             // Skip offscreen / clipped-out nodes whose drawn box was culled during paint:
-            // `paint.seen[i]` already incorporates `expand_text_line_layout_x` and a >= 2 px margin
+            // `paint.seen()[i]` already incorporates `expand_text_line_layout_x` and a >= 2 px margin
             // against both the ancestor clip and the viewport, so when no live hover/group scale
             // or turned layer is active, any non-anchor-hidden unseen node cannot overlap
             // `(0..vw, 0..vh)`.
-            if can_skip_unseen && !self.paint.seen[i] && !h.in_cache() && !h.anchor_hidden() {
+            if can_skip_unseen && !seen[i] && !h.in_cache() && !h.anchor_hidden() {
                 continue;
             }
             let Some((rect, exact)) = self.node_conservative_screen_rect(i) else {
