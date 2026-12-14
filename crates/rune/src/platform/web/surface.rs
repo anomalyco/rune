@@ -13,6 +13,65 @@ const SKIRT: f32 = 256.0;
 /// The largest texture side a canvas may have before a GPU says: WebGPU's default limit.
 pub(super) const CPU_MAX_DIM: u32 = 8192;
 
+/// Target geometry and format options for probing a detached WebGPU `<canvas>` before locking the
+/// host `<canvas>` to `"webgpu"`.
+#[derive(Clone, Copy)]
+pub(super) struct ProbeTarget {
+    pub(super) known_size: Option<(u32, u32)>,
+    pub(super) spec_size: (f32, f32),
+    pub(super) scale: f32,
+    pub(super) inner_size: (u32, u32),
+    pub(super) fit_height: bool,
+    pub(super) document_view_css: Option<f32>,
+    pub(super) srgb_blend: bool,
+    pub(super) transparent: bool,
+}
+
+impl ProbeTarget {
+    /// Captures window sizing parameters before spawning an async WebGPU probe or recovery task.
+    pub(super) fn from_window(
+        window: &Window,
+        known_size: Option<(u32, u32)>,
+        spec_size: (f32, f32),
+        fit_height: bool,
+        document: bool,
+        srgb_blend: bool,
+        transparent: bool,
+    ) -> Self {
+        let scale = window.scale_factor() as f32;
+        let inner = window.inner_size();
+        let document_view_css = document.then(|| document_view_css(window, scale));
+        Self {
+            known_size,
+            spec_size,
+            scale,
+            inner_size: (inner.width, inner.height),
+            fit_height,
+            document_view_css,
+            srgb_blend,
+            transparent,
+        }
+    }
+
+    /// Resolves the live physical `(width, height)` to probe on `canvas` once `max_dim` is known.
+    pub(super) fn resolve_size(self, canvas: &web_sys::HtmlCanvasElement, max_dim: u32) -> (u32, u32) {
+        let css = (canvas.client_width().max(0) as f32, canvas.client_height().max(0) as f32);
+        let hidden_or_detached = super::health::canvas_hidden_or_detached(canvas);
+        web_math::startup::resolve_webgpu_probe_size(web_math::startup::WebGpuProbeSizeInput {
+            known_physical: self.known_size,
+            hidden_or_detached,
+            css,
+            inner: self.inner_size,
+            spec: self.spec_size,
+            scale: self.scale,
+            fit_height: self.fit_height,
+            document_view_css: self.document_view_css,
+            document_skirt: SKIRT,
+            max_dim,
+        })
+    }
+}
+
 /// The frame a resize owes, drawn in a microtask (`web_math::step_resize_redraw`).
 #[derive(Clone)]
 pub(super) struct ResizeRedraw {
@@ -179,17 +238,19 @@ impl Running {
     }
 }
 
+fn document_view_css(window: &Window, scale: f32) -> f32 {
+    let scale = scale.max(1e-3);
+    let reported = large_viewport();
+    if reported > 0.0 { reported } else { window.inner_size().height as f32 / scale }
+}
+
 /// A page's band in CSS points: `view`, how much of the document the window shows at once, and
 /// `band`, the canvas that covers it. The view height is the *largest* viewport (`100lvh`), so a
 /// phone's toolbar coming and going never changes the band. The skirt is clamped so the texture
 /// stays inside the device's limit; a viewport already at the limit has no skirt.
 pub(super) fn band_css(window: &Window, scale: f32, max_dim: u32) -> (f32, f32) {
-    let scale = scale.max(1e-3);
-    let reported = large_viewport();
-    let view = if reported > 0.0 { reported } else { window.inner_size().height as f32 / scale };
-    let max = max_dim as f32 / scale;
-    let band = (view + 2.0 * SKIRT).min(max.max(view));
-    (view, band)
+    let view = document_view_css(window, scale);
+    web_math::startup::band_css_for_view(view, scale, SKIRT, max_dim)
 }
 
 /// The canvas's CSS height is its band, in points.

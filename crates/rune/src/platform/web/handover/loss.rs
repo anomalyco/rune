@@ -56,6 +56,10 @@ impl Browser {
     /// brings WebGL2 back. True when the app ended.
     pub(in crate::platform::web) fn lost_device(&mut self, event_loop: &ActiveEventLoop) -> bool {
         self.islands.drain_lost_devices(&mut self.shared_webgpu);
+        if self.islands.should_exit_loop() {
+            event_loop.exit();
+            return true;
+        }
         let mut loss = self.lost.borrow_mut().take();
         if loss.is_none()
             && self
@@ -74,6 +78,9 @@ impl Browser {
         let Some(window) = self.window.clone() else {
             return false;
         };
+        if let Loss::SwapchainError(why) = loss {
+            return self.handle_swapchain_error(event_loop, &window, &why);
+        }
         let why = loss.reason();
         let window_key = self
             .running
@@ -169,6 +176,74 @@ impl Browser {
                     why,
                     &message,
                 );
+                true
+            }
+            CpuCanvasFallback::UpdatedReason | CpuCanvasFallback::Unchanged => false,
+        }
+    }
+
+    /// Handles a post-configure WebGPU `getCurrentTexture()` error caught in an error scope
+    /// (for example a live-resize Vulkan/Dawn GOB-alignment failure). Fails hand-over closed,
+    /// latches terminal mode, ends fatal GPU-first/inline/document pages, or falls back a
+    /// full-window `CpuFirst` page to `CpuCanvas` without destroying `shared_webgpu` when the
+    /// primary canvas shares its device. Returns true when the app ended.
+    fn handle_swapchain_error(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        window: &std::sync::Arc<winit::window::Window>,
+        why: &str,
+    ) -> bool {
+        self.cancel_webgpu_recovery();
+        if self.gpu_loss_policy == crate::GpuLossPolicy::Terminal {
+            let message = format!("The WebGPU canvas swapchain failed ({why}).");
+            self.enter_terminal_gpu_loss(message);
+            let _ = self.notify_gpu_fallback(crate::GpuFallbackStage::Init, why);
+            return false;
+        }
+        let is_handing_over = self
+            .running
+            .borrow()
+            .as_ref()
+            .is_some_and(|r| r.draw.mode() == web_math::draw_mode::WebDrawMode::HandingOver);
+        if is_handing_over {
+            self.fail_handover_gpu_error();
+            return false;
+        }
+        if self.start == Start::GpuFirst || self.embedded || self.document {
+            let message = format!("The WebGPU canvas swapchain failed ({why}).");
+            self.fail_gpu_fatal(event_loop, crate::GpuFallbackStage::Init, why, &message);
+            return true;
+        }
+        let warn = format!(
+            "rune: the WebGPU canvas swapchain failed ({why}); the page draws on the CPU"
+        );
+        match self.fall_back_to_cpu_canvas(
+            Some(window),
+            |has_cpu_canvas| {
+                web_math::draw_mode::WebDrawEvent::SwapchainFailedFallback { has_cpu_canvas }
+            },
+            Some(&warn),
+            Some("web.gpu.failed"),
+        ) {
+            CpuCanvasFallback::Switched => {
+                let window_key = self
+                    .running
+                    .borrow()
+                    .as_ref()
+                    .map(|r| r.window_key.clone());
+                rune_core::diagnostic::emit(
+                    rune_core::diagnostic::DiagnosticSubsystem::Surface,
+                    rune_core::diagnostic::DiagnosticSeverity::Degraded,
+                    rune_core::diagnostic::DiagnosticCode::SurfaceCpuFallback,
+                    window_key.as_deref(),
+                    format!("the page draws on the CPU ({why})"),
+                );
+                let _ = self.notify_gpu_fallback(crate::GpuFallbackStage::Init, why);
+                false
+            }
+            CpuCanvasFallback::NoCpuCanvas => {
+                let message = format!("The WebGPU canvas swapchain failed ({why}).");
+                self.fail_gpu_fatal(event_loop, crate::GpuFallbackStage::Init, why, &message);
                 true
             }
             CpuCanvasFallback::UpdatedReason | CpuCanvasFallback::Unchanged => false,
