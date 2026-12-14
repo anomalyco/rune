@@ -604,12 +604,12 @@ impl WindowFrame<'_> {
         let quiet_tick = self.state.quiet_tick.is_active();
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         if quiet_tick { l.unclaim_pacing(); }
-        let next_tick = l.next_tick(now).filter(|_| !self.state.hidden);
+        let (next_tick, surface_swap) = (l.next_tick(now).filter(|_| !self.state.hidden), l.swap_generation());
         let gesture_active = quiet_tick && self.host.app.rt().wheel_gesture_active();
         let (action, settled_idle) = settle_unchanged_core(
             &mut l.presented, &mut self.host.idle, self.host.app.rt(), info.animating,
             window_moving, next_tick, gesture_active, trace_frames, self.state.hidden,
-            async_pending, l.swap_generation(), self.state.pose_plan.is_none(), composed, quiet_tick,
+            async_pending, surface_swap, self.state.pose_plan.is_none(), composed, quiet_tick,
         );
         let pacing_moving = match action {
             UnchangedPacing::KeepActive {
