@@ -443,6 +443,18 @@ impl AfterPresentedTracker {
         }
     }
 
+    /// Re-arms every batch waiting on a Wayland layer-shell `wl_surface.frame` fallback callback
+    /// onto `frame_id` after a superseding commit replaces the surface's outstanding frame
+    /// callback object.
+    #[cfg_attr(not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
+    pub(crate) fn rearm_wayland_frame(&mut self, frame_id: u64) {
+        for entry in &mut self.in_flight {
+            if let TrackedWait::WaylandFrame(id) = &mut entry.wait {
+                *id = frame_id;
+            }
+        }
+    }
+
     /// Completes any batch waiting on Wayland layer-shell `wl_surface.frame` callback `frame_id`
     /// with `Presented(None)`.
     #[cfg_attr(not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]

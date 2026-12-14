@@ -261,6 +261,7 @@ impl OverlayCore {
             self.close_tokens();
             self.close_after_hidden(app);
             self.close_after_presented(app);
+            self.close_after_committed(app);
             return;
         }
         self.record_wayland_display(event_loop);
@@ -637,6 +638,7 @@ impl OverlayCore {
         self.apply_input(app.rt());
         self.drain_injected_pointers(app);
         let _ = self.take_shell_close(app);
+        self.sync_after_committed(app);
         if self.frameless()
             && !self.dialog_suspend.is_suspended()
             && (app.rt().has_input_waiting() || app.rt().drag_ends_pending())

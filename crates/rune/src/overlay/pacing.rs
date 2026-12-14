@@ -185,6 +185,7 @@ impl OverlayCore {
         app.popup_cancel(&mut self.popup);
         app.driver(|rt, app| rt.cancel_frame_captures(app, crate::CaptureError::WindowClosed));
         self.close_after_presented(app);
+        self.close_after_committed(app);
         self.hide(app);
         self.release();
         crate::overlay::surface::clear_detached_render_tier(app.rt_mut());

@@ -310,7 +310,7 @@ pub use overlay::options::{
 };
 pub use overlay::sizing::ContentSizing;
 pub use overlay::wayland_layer::{ExclusiveZone, WaylandLayer};
-pub use overlay::{Availability, OverlayHandle, OverlaySpec, ScreenEdge};
+pub use overlay::{Availability, CommittedOutcome, OverlayHandle, OverlaySpec, ScreenEdge};
 pub use pixels::Pixels;
 pub use platform::accent::{SystemAccent, system_accent};
 #[cfg(target_os = "android")]

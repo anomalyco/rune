@@ -147,6 +147,7 @@ impl OverlayCore {
         self.on_explicit_hide(app);
         self.close_after_hidden(app);
         self.close_after_presented(app);
+        self.close_after_committed(app);
         if needs_refuse {
             self.surface_refused(app, reason);
         }

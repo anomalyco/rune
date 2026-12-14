@@ -37,6 +37,7 @@ impl AnyHost for OverlayHost {
         if self.core.closed || self.core.poll_terminal_gpu_loss(&mut *self.app) { return; }
         self.core.after_hidden_new_turn(&mut *self.app);
         self.core.after_presented_new_turn();
+        self.core.after_committed_new_turn();
         self.core.meter.turn(matches!(cause, StartCause::ResumeTimeReached { .. } | StartCause::Poll), crate::frame::surface_stats::slept(cause));
         self.core.turn_frame.step(frame::TurnEvent::NewEvents);
         #[cfg(target_os = "macos")]
@@ -124,6 +125,7 @@ impl AnyHost for OverlayHost {
         self.app.close_updates();
         self.core.close_after_hidden(&mut *self.app);
         self.core.close_after_presented(&mut *self.app);
+        self.core.close_after_committed(&mut *self.app);
     }
 
     #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -180,6 +182,7 @@ impl AnyHost for OverlayHost {
             self.core.close_tokens();
             self.core.close_after_hidden(&mut *self.app);
             self.core.close_after_presented(&mut *self.app);
+            self.core.close_after_committed(&mut *self.app);
             return;
         }
         self.core.meter.waited();
@@ -407,6 +410,7 @@ impl AnyHost for OverlayHost {
         }
         if core.poll_terminal_gpu_loss(app) {
             core.close_tokens();
+            core.close_after_committed(app);
             return false;
         }
         #[cfg(target_os = "macos")]
@@ -425,6 +429,7 @@ impl AnyHost for OverlayHost {
                 core.refuse_hidden_file_dialog(app);
             }
             core.poll_after_presented(app);
+            core.poll_after_committed(app);
             core.hidden_input(app);
             #[cfg(target_os = "windows")]
             let more = if core.has_cpu() { core.draw_cpu(app, Some(_event_loop)) } else { core.draw(app, Some(_event_loop)) };
@@ -432,7 +437,7 @@ impl AnyHost for OverlayHost {
             let more = core.draw(app, Some(_event_loop));
             core.poll_activation_tokens(crate::time::now());
             core.poll_after_hidden(app);
-            return core.a11y_turn(app.rt_mut()) || more;
+            return core.a11y_turn(app.rt_mut()) || more || core.after_committed.has_pending_next_turn();
         }
         #[cfg(x11)]
         if let Some(live) = core.surface.live()
@@ -504,6 +509,7 @@ impl AnyHost for OverlayHost {
         }
         core.flush_files(app);
         core.poll_after_presented(app);
+        core.poll_after_committed(app);
         #[cfg(target_os = "windows")]
         let more = if core.has_cpu() { core.draw_cpu(app, Some(_event_loop)) } else { core.draw(app, Some(_event_loop)) };
         #[cfg(not(target_os = "windows"))]
@@ -518,7 +524,7 @@ impl AnyHost for OverlayHost {
         let a11y = core.a11y_turn(app.rt_mut());
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         core.sync_layer_secure_focus(app.rt());
-        a11y || more
+        a11y || more || core.after_committed.has_pending_next_turn()
     }
 
     fn has_live_wayland_layer(&self) -> bool {

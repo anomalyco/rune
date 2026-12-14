@@ -255,6 +255,8 @@ pub(super) fn try_submit_on_macos_worker(
 pub(super) struct PresentSubmitted {
     pub(super) materials_ok: bool,
     pub(super) after_presented_wait: Option<crate::frame::after_presented::WaitKind>,
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    pub(super) wayland_frame_id: Option<u64>,
 }
 
 /// Presents a frame whose command buffer has already been submitted on a healthy device.
@@ -294,6 +296,8 @@ pub(super) fn present_submitted(
         #[cfg(all(unix, not(target_os = "ios"), not(target_os = "android")))]
         let mut after_presented_wait = None;
         #[cfg(all(unix, not(target_os = "ios"), not(target_os = "android")))]
+        let mut wayland_frame_id = None;
+        #[cfg(all(unix, not(target_os = "ios"), not(target_os = "android")))]
         if !gpu.is_lost() {
             if let Some(blur) = live.wayland_backdrop.as_mut() {
                 blur.sync_frame_materials(
@@ -329,6 +333,7 @@ pub(super) fn present_submitted(
                         None
                     };
                     let wl_frame = layer.request_frame();
+                    wayland_frame_id = wl_frame;
                     if want_present_feedback {
                         after_presented_wait = crate::frame::after_presented::wayland_layer_wait(wp_seq, wl_frame);
                     }
@@ -383,13 +388,19 @@ pub(super) fn present_submitted(
         #[cfg(all(unix, not(target_os = "ios"), not(target_os = "android")))]
         if gpu.is_lost() {
             after_presented_wait = None;
+            wayland_frame_id = None;
         }
         #[cfg(not(all(unix, not(target_os = "ios"), not(target_os = "android"))))]
         let after_presented_wait = (want_present_feedback && !gpu.is_lost())
             .then_some(crate::frame::after_presented::WaitKind::NextTurn { ready: false });
         #[cfg(not(all(target_os = "windows", feature = "windows-system-material")))]
         let materials_ok = true;
-        PresentSubmitted { materials_ok, after_presented_wait }
+        PresentSubmitted {
+            materials_ok,
+            after_presented_wait,
+            #[cfg(all(unix, not(target_os = "ios"), not(target_os = "android")))]
+            wayland_frame_id,
+        }
     }
 }
 

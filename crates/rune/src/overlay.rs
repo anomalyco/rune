@@ -78,6 +78,8 @@ mod app;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "overlay/backdrop.rs"]
 mod backdrop;
+#[path = "overlay/committed.rs"]
+mod committed;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "overlay/cpu.rs"]
 mod cpu;
@@ -158,6 +160,7 @@ pub(crate) use app::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 use frame::{OverlayRenderArgs, idle_after, render_frame};
+pub use committed::CommittedOutcome;
 pub use handle::OverlayHandle;
 #[allow(unused_imports)]
 pub(crate) use handle::{Shared, SharedCore};
@@ -541,6 +544,8 @@ pub(in crate::overlay) struct OverlayCore {
     pub(in crate::overlay) after_hidden: after_hidden::AfterHiddenState,
     /// In-flight one-shot `Tx::after_presented` / `OverlayHandle::after_presented` batches.
     pub(in crate::overlay) after_presented: crate::frame::after_presented::AfterPresentedTracker,
+    /// In-flight one-shot `OverlayHandle::after_committed` batches.
+    pub(in crate::overlay) after_committed: committed::AfterCommittedState,
     /// In-flight non-blocking `OverlayHandle::activation_token` requests.
     pub(in crate::overlay) activation_tokens: requests::ActivationTokens,
     /// Wayland layer-shell outside-press catcher namespace from `OverlaySpec::outside`.
@@ -600,6 +605,12 @@ pub(in crate::overlay) struct OverlayCore {
     /// Test hooks for Wayland frame callbacks, activation tokens, and headless window-backed drag assertions.
     #[cfg(test)]
     layer_frame_pending: bool,
+    #[cfg(test)]
+    pub(in crate::overlay) test_presented_once: bool,
+    #[cfg(test)]
+    pub(in crate::overlay) test_present_mode: Option<wgpu::PresentMode>,
+    #[cfg(test)]
+    pub(in crate::overlay) test_layer_can_present: Option<bool>,
     #[cfg(test)]
     test_window_backing: bool,
     #[cfg(test)]

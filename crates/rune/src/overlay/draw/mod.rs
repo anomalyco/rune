@@ -9,6 +9,11 @@ mod present;
 mod warm;
 mod work;
 
+#[cfg(test)]
+pub(in crate::overlay) use present::{CoveredCommitGate, covered_commit_gate};
+#[cfg(any(test, all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")))))]
+pub(in crate::overlay) use present::present_mode_commits_without_frame_callback;
+
 #[cfg(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
 use warm::{deliver_layer_ime, sync_layer_ime};
 #[cfg(test)]
@@ -334,6 +339,12 @@ impl OverlayCore {
             #[cfg(target_os = "macos")]
             if missed == crate::window::Missed::Occluded { self.set_occluded(app, true); }
             self.missed(app, missed, paced, built);
+            if self.after_committed.has_waiting_commit()
+                && (missed == crate::window::Missed::Occluded
+                    || (self.awaiting_layer_frame() && missed == crate::window::Missed::Timeout))
+            {
+                self.fail_waiting_after_committed(app);
+            }
         }
     }
 
@@ -423,6 +434,7 @@ impl OverlayCore {
         self.quiet.step(frame::QuietEvent::Forget);
         if occluded {
             self.reset_frame_hold();
+            self.fail_after_committed(app);
             if let Some(live) = self.surface.live_mut() {
                 live.presented_once = false;
                 live.reset_damage();
