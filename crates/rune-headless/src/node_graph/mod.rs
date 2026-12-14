@@ -15,6 +15,7 @@ mod interaction;
 mod layers;
 mod look;
 mod machine;
+mod navigation;
 mod ports;
 mod state;
 mod types;
@@ -23,6 +24,7 @@ mod view;
 
 pub use crate::zoom_pan::WheelMode;
 pub use edges::EdgeLabelCtx;
+pub use edges::edge_el_key;
 pub use edges::edge_label_el_key;
 pub use geometry::cubic_bezier_controls;
 pub use geometry::distance_to_edge;
@@ -51,7 +53,10 @@ pub use machine::NodeGraphEvent;
 pub use machine::NodeGraphKeyAction;
 pub use machine::NodeGraphPhase;
 pub use machine::decode_node_graph_key;
+pub use machine::decode_node_graph_key_with;
 pub use machine::step_phase;
+pub use navigation::ArrowKeys;
+pub use navigation::DEFAULT_REVEAL_MARGIN;
 pub use ports::node_el_key;
 pub use ports::port_el_key;
 pub use state::NodeGraphState;
@@ -95,6 +100,8 @@ pub use view::NodeGraph;
 
 #[cfg(test)]
 mod features_tests;
+#[cfg(test)]
+mod keyboard_tests;
 #[cfg(test)]
 mod look_tests;
 #[cfg(test)]

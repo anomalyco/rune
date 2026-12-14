@@ -100,6 +100,7 @@ impl RuntimeCore {
         let _blend = crate::theme::scope(self.paint.srgb_blend());
         let _bars = crate::platform::scroll_bars::scope(self.host.scroll_bars.state, self.host.scroll_bars.runtime_id);
         let _companion = self.host.companion.scope(self.commit.commits.saturating_add(1));
+        let _focus_keys = self.scope_focus_target_keys();
         let selection = self.selection_by_path();
         let (m, text) = self.measurement(app, committing);
         Measured { selection, ..m.finish_from(text, tx, passes) }

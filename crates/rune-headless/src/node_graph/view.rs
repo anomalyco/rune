@@ -3,28 +3,24 @@
 
 use std::rc::Rc;
 
-use rune::{Cursor, Drag, El, KeyEvent, LiveRegion, Phase, Tx, canvas_live, el};
+use rune::{Cursor, Drag, El, Phase, Tx, canvas_live, el};
 
 use super::edges::{
-    EDGE_LABEL_MIN_SCALE, EdgeLabelCtx, default_headless_edge_label, push_edge_labels,
+    EDGE_LABEL_MIN_SCALE, EdgeLabelCtx, default_headless_edge_label, push_edge_overlays,
 };
 use super::geometry::{ancestor_depth, rects_intersect};
 use super::look::{NodeGraphLook, PortRenderCtx, PortShape, PortStyle};
-use super::machine::{
-    NodeGraphEvent, NodeGraphKeyAction, NodeGraphPhase, decode_node_graph_key,
-};
+use super::machine::{NodeGraphEvent, NodeGraphPhase};
+use super::navigation::{ArrowKeys, KeyTarget};
 use super::ports::{
-    build_node_el, default_headless_node_view, default_port_visual, node_el_key,
-    resolve_port_metrics,
+    build_node_el, default_headless_node_view, default_port_visual, resolve_port_metrics,
 };
 use super::state::NodeGraphState;
 use super::types::{
-    COARSE_NUDGE_MULTIPLIER, ConnectionRequest, DEFAULT_NUDGE_STEP, GraphEdge, GraphEdgeId,
-    GraphNode, GraphNodeId, GridStyle, NodeGraphChange, NodeRenderCtx, PortSpec,
+    ConnectionRequest, DEFAULT_NUDGE_STEP, GraphEdge, GraphEdgeId, GraphNode, GraphNodeId,
+    GridStyle, NodeGraphChange, NodeRenderCtx, PortSpec,
 };
-use crate::zoom_pan::{
-    DEFAULT_MAX_SCALE, DEFAULT_MIN_SCALE, WheelMode, ZOOM_STEP, ZoomPanKeyAction,
-};
+use crate::zoom_pan::{DEFAULT_MAX_SCALE, DEFAULT_MIN_SCALE, WheelMode};
 
 pub(super) type StateLens<S> = Rc<dyn for<'a> Fn(&'a mut S) -> &'a mut NodeGraphState>;
 pub(super) type ChangeCallback<S> = Rc<dyn Fn(&mut S, NodeGraphChange, &mut Tx)>;
@@ -32,6 +28,7 @@ pub(super) type ValidatorFn<S> = Rc<dyn Fn(&S, &ConnectionRequest) -> bool>;
 pub(super) type ReparentValidatorFn<S> =
     Rc<dyn Fn(&S, &GraphNodeId, Option<&GraphNodeId>) -> bool>;
 pub(super) type EdgeLabelPressCallback<S> = Rc<dyn Fn(&mut S, GraphEdgeId, &mut Tx)>;
+pub(super) type NodeActivateCallback<S> = Rc<dyn Fn(&mut S, GraphNodeId, &mut Tx)>;
 type NodeViewFn = Box<dyn Fn(&GraphNode, NodeRenderCtx) -> El>;
 type EdgeLabelViewFn = Box<dyn Fn(&GraphEdge, EdgeLabelCtx) -> El>;
 type PortStyleFn = Box<dyn Fn(&GraphNode, &PortSpec) -> PortStyle>;
@@ -77,6 +74,9 @@ pub struct NodeGraph<S> {
     overscan: f32,
     read_only: bool,
     show_edge_labels: bool,
+    follow_focus: bool,
+    arrow_keys: ArrowKeys,
+    focusable_edges: bool,
     nudge_step: f32,
     wheel_mode: Option<WheelMode>,
     node_view: Option<NodeViewFn>,
@@ -87,6 +87,7 @@ pub struct NodeGraph<S> {
     reparent_validator: Option<ReparentValidatorFn<S>>,
     on_change: Option<ChangeCallback<S>>,
     on_edge_label_press: Option<EdgeLabelPressCallback<S>>,
+    on_node_activate: Option<NodeActivateCallback<S>>,
 }
 
 pub(super) struct SharedCtx<S: 'static> {
@@ -96,7 +97,10 @@ pub(super) struct SharedCtx<S: 'static> {
     pub validator: Option<ValidatorFn<S>>,
     pub reparent_validator: Option<ReparentValidatorFn<S>>,
     pub on_change: Option<ChangeCallback<S>>,
+    pub on_node_activate: Option<NodeActivateCallback<S>>,
     pub read_only: bool,
+    pub follow_focus: bool,
+    pub arrow_keys: ArrowKeys,
     pub nudge_step: f32,
 }
 
@@ -121,116 +125,6 @@ impl<S: 'static> SharedCtx<S> {
             }
         }
     }
-
-    pub(super) fn handle_key(
-        &self,
-        state: &mut S,
-        focused_node: Option<&GraphNodeId>,
-        ev: &KeyEvent,
-        tx: &mut Tx,
-    ) -> bool {
-        let Some(action) = decode_node_graph_key(ev) else {
-            return false;
-        };
-        let graph = (self.lens)(state);
-        match action {
-            NodeGraphKeyAction::Zoom(ZoomPanKeyAction::ZoomIn) => {
-                graph.camera_mut().zoom_by(ZOOM_STEP, tx);
-                graph.sync_live_shapes();
-                true
-            }
-            NodeGraphKeyAction::Zoom(ZoomPanKeyAction::ZoomOut) => {
-                graph.camera_mut().zoom_by(1.0 / ZOOM_STEP, tx);
-                graph.sync_live_shapes();
-                true
-            }
-            NodeGraphKeyAction::Zoom(ZoomPanKeyAction::Fit) => {
-                graph.fit_graph(tx);
-                true
-            }
-            NodeGraphKeyAction::Escape => {
-                if !matches!(graph.phase(), NodeGraphPhase::Idle) {
-                    let changes = graph.cancel_interaction(tx);
-                    tx.announce("Cancelled graph interaction", LiveRegion::Polite);
-                    self.emit(state, changes, tx);
-                    true
-                } else if graph.clear_selection() {
-                    let ch = graph.selection_change();
-                    tx.announce("Cleared selection", LiveRegion::Polite);
-                    self.emit(state, vec![ch], tx);
-                    true
-                } else {
-                    false
-                }
-            }
-            NodeGraphKeyAction::SelectAll => {
-                if graph.select_all() {
-                    let count = graph.selected_nodes().len() + graph.selected_edges().len();
-                    let ch = graph.selection_change();
-                    tx.announce(format!("Selected {count} items"), LiveRegion::Polite);
-                    self.emit(state, vec![ch], tx);
-                }
-                true
-            }
-            NodeGraphKeyAction::DeleteSelection => {
-                if self.read_only {
-                    return false;
-                }
-                let changes = graph.delete_selection();
-                if changes.is_empty() {
-                    return false;
-                }
-                tx.focus(self.graph_key.clone(), true);
-                tx.announce("Deleted selection", LiveRegion::Polite);
-                self.emit(state, changes, tx);
-                true
-            }
-            NodeGraphKeyAction::Nudge { dx, dy, coarse } => {
-                if self.read_only {
-                    return false;
-                }
-                if graph.selected_nodes().is_empty()
-                    && let Some(nid) = focused_node
-                {
-                    graph.select_node(nid, false);
-                }
-                let (base_x, base_y) = match graph.snap_grid_xy() {
-                    Some([sx, sy]) => (
-                        if sx > 0.0 { sx } else { self.nudge_step },
-                        if sy > 0.0 { sy } else { self.nudge_step },
-                    ),
-                    None => (self.nudge_step, self.nudge_step),
-                };
-                let mult = if coarse { COARSE_NUDGE_MULTIPLIER } else { 1.0 };
-                if let Some(change) =
-                    graph.nudge_selection([dx as f32 * base_x * mult, dy as f32 * base_y * mult])
-                {
-                    tx.instant();
-                    self.emit(state, vec![change], tx);
-                    true
-                } else {
-                    false
-                }
-            }
-            NodeGraphKeyAction::CycleNode { forward } => {
-                let anchor = focused_node.or_else(|| graph.selected_nodes().iter().next());
-                let Some(next) = graph.adjacent_node_id(anchor, forward) else {
-                    return false;
-                };
-                let changed = graph.select_node(&next, false);
-                let ch = changed.then(|| graph.selection_change());
-                let title = graph.node(&next).map(|n| n.title.clone()).unwrap_or_default();
-                tx.focus(node_el_key(&self.graph_key, &next), true);
-                if !title.is_empty() {
-                    tx.announce(format!("Node {title}"), LiveRegion::Polite);
-                }
-                if let Some(ch) = ch {
-                    self.emit(state, vec![ch], tx);
-                }
-                true
-            }
-        }
-    }
 }
 
 impl<S: 'static> NodeGraph<S> {
@@ -251,6 +145,9 @@ impl<S: 'static> NodeGraph<S> {
             overscan: 120.0,
             read_only: false,
             show_edge_labels: true,
+            follow_focus: true,
+            arrow_keys: ArrowKeys::Nudge,
+            focusable_edges: false,
             nudge_step: DEFAULT_NUDGE_STEP,
             wheel_mode: None,
             node_view: None,
@@ -261,6 +158,7 @@ impl<S: 'static> NodeGraph<S> {
             reparent_validator: None,
             on_change: None,
             on_edge_label_press: None,
+            on_node_activate: None,
         }
     }
 
@@ -454,9 +352,42 @@ impl<S: 'static> NodeGraph<S> {
         self
     }
 
+    /// Controls whether keyboard focus moving onto an off-screen node pans the camera by the
+    /// minimum delta needed to reveal it without changing zoom (default `true`).
+    pub fn follow_focus(mut self, follow: bool) -> Self {
+        self.follow_focus = follow;
+        self
+    }
+
+    /// Configures whether plain arrow keys nudge selected nodes ([`ArrowKeys::Nudge`], default)
+    /// or move keyboard focus spatially to the nearest node in that direction
+    /// ([`ArrowKeys::Focus`], with `Alt`/`Option` + arrow keys nudging).
+    pub fn arrow_keys(mut self, policy: ArrowKeys) -> Self {
+        self.arrow_keys = policy;
+        self
+    }
+
+    /// Opts selectable edges into keyboard focus stops (`role("button")`) at their midpoints so
+    /// connections can be reached, selected (`Enter`/`Space`), and deleted (`Delete`/`Backspace`)
+    /// without a pointer (default `false`).
+    pub fn focusable_edges(mut self, focusable: bool) -> Self {
+        self.focusable_edges = focusable;
+        self
+    }
+
+    /// Registers an activation callback fired when pressing `Enter` on a focused node or
+    /// double-clicking a node body (without dragging, and never on ports or edge labels).
+    pub fn on_node_activate(
+        mut self,
+        f: impl Fn(&mut S, GraphNodeId, &mut Tx) + 'static,
+    ) -> Self {
+        self.on_node_activate = Some(Rc::new(f));
+        self
+    }
+
     /// Registers a press handler on midpoint edge label pills, making each label pill a focusable
     /// `role("button")` control activatable by click or `Enter`/`Space`. When unset, edge labels
-    /// remain display-only and `a11y_hidden`.
+    /// remain display-only and `a11y_hidden` unless [`Self::focusable_edges`] is enabled.
     pub fn on_edge_label_press(
         mut self,
         f: impl Fn(&mut S, GraphEdgeId, &mut Tx) + 'static,
@@ -538,7 +469,10 @@ impl<S: 'static> NodeGraph<S> {
             validator: self.validator,
             reparent_validator: self.reparent_validator,
             on_change: self.on_change,
+            on_node_activate: self.on_node_activate,
             read_only: self.read_only,
+            follow_focus: self.follow_focus,
+            arrow_keys: self.arrow_keys,
             nudge_step: self.nudge_step,
         });
 
@@ -584,7 +518,22 @@ impl<S: 'static> NodeGraph<S> {
                     eff_rect[3] + pad * 2.0,
                 ]
             };
-            if !selected && !dragging && !drop_target && !rects_intersect(cull_rect, visible_world) {
+            let focused = rune::runtime::focus_target_key_matches(|k| {
+                k.strip_prefix(shared.graph_key.as_str()).is_some_and(|rest| {
+                    rest.strip_prefix(":node:").is_some_and(|nid| nid == node.id.as_str())
+                        || rest.strip_prefix(":port:").is_some_and(|port_rest| {
+                            port_rest
+                                .strip_prefix(node.id.as_str())
+                                .is_some_and(|tail| tail.starts_with(':'))
+                        })
+                })
+            });
+            if !selected
+                && !dragging
+                && !drop_target
+                && !focused
+                && !rects_intersect(cull_rect, visible_world)
+            {
                 continue;
             }
             let layout_pos = match state.active_drag_delta_for(&node.id) {
@@ -615,18 +564,21 @@ impl<S: 'static> NodeGraph<S> {
             ));
         }
 
-        if self.show_edge_labels && scale >= EDGE_LABEL_MIN_SCALE {
+        let show_labels = self.show_edge_labels && scale >= EDGE_LABEL_MIN_SCALE;
+        if show_labels || self.focusable_edges {
             let node_index = state.node_index_map();
-            push_edge_labels(
+            push_edge_overlays(
                 &mut world_children,
                 state,
                 &node_index,
                 &eff_rects,
-                &shared.graph_key,
                 visible_world,
                 scale,
+                show_labels,
+                self.focusable_edges,
                 self.on_edge_label_press.as_ref(),
                 &edge_label_renderer,
+                &shared,
                 look,
             );
         }
@@ -739,7 +691,7 @@ impl<S: 'static> NodeGraph<S> {
                 }
                 handled
             })
-            .on_key(move |s: &mut S, ev, tx| bg_key.handle_key(s, None, ev, tx))
+            .on_key(move |s: &mut S, ev, tx| bg_key.handle_key(s, KeyTarget::Canvas, ev, tx))
             .on_pointer_move_local(move |s: &mut S, ev, tx| {
                 if ev.pressing {
                     return;

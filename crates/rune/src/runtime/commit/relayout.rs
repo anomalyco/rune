@@ -171,7 +171,7 @@ impl RuntimeCore {
             }
             return (CommitKind::Rebuild, None);
         }
-        let unchanged = self.commit.state_unchanged && !tx.commit.lands() && !self.commit.reuse.read_moved
+        let unchanged = self.commit.state_unchanged && !tx.commit.lands() && !self.commit.reuse.read_moved && self.kbd.focus_request.is_none() && self.kbd.focus_owed.is_none()
             && self.commit.reuse.scale == self.env.scale
             && !self.window_size_moved()
             && self.commit.reuse.srgb == Some(self.paint.srgb_blend())

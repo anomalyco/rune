@@ -8,12 +8,14 @@ use rune::{Cursor, Drag, El, Key, LineCap, LiveRegion, Path, Phase, Shape, Tx, c
 use super::geometry::port_local_anchor_for_size;
 use super::look::{NodeGraphLook, PortRenderCtx, PortShape, PortStyle};
 use super::machine::{NodeGraphEvent, NodeGraphPhase};
+use super::navigation::{ArrowKeys, KeyTarget};
 use super::state::NodeGraphState;
 use super::types::{
     GraphNode, GraphNodeId, GraphPortId, NodeGraphChange, NodeRenderCtx, PortDirection,
     PortEndpoint, PortSide, PortSpec,
 };
 use super::view::SharedCtx;
+use crate::zoom_pan::DRAG_THRESHOLD;
 
 /// Element key assigned to a mounted node wrapper inside a [`NodeGraph`](super::NodeGraph).
 pub fn node_el_key(graph_key: &str, node_id: &GraphNodeId) -> String {
@@ -249,13 +251,17 @@ pub(super) fn build_node_el<S: 'static>(
         Cursor::Move
     };
 
+    let nav_hint = match shared.arrow_keys {
+        ArrowKeys::Nudge => "Use arrow keys to move, brackets to switch nodes.",
+        ArrowKeys::Focus => "Use arrow keys or brackets to switch nodes, Alt+arrow keys to move.",
+    };
     let mut wrapper = el()
         .key(node_el_key(&shared.graph_key, &node_id))
         .role("group")
         .role_description(if is_group { "node group" } else { "graph node" })
         .label(node.title.clone())
         .description(format!(
-            "{} ports{}. Use arrow keys to move, brackets to switch nodes.",
+            "{} ports{}. {nav_hint}",
             node.ports.len(),
             if selected { ", selected" } else { "" }
         ))
@@ -271,6 +277,7 @@ pub(super) fn build_node_el<S: 'static>(
             let additive = mods.shift || mods.cmd || mods.ctrl;
             let allow_live = drag_ctx.on_change.is_none();
             let mut changes = Vec::new();
+            let mut should_activate = false;
             match d.phase {
                 Phase::Down => {
                     let graph = (drag_ctx.lens)(s);
@@ -385,6 +392,7 @@ pub(super) fn build_node_el<S: 'static>(
                             None
                         }
                     };
+                    let was_drag = drop_info.is_some();
                     if let Some((candidate, changing)) = drop_info {
                         let accepted: Vec<GraphNodeId> = changing
                             .into_iter()
@@ -403,13 +411,28 @@ pub(super) fn build_node_el<S: 'static>(
                             |_| true,
                         ));
                     }
+                    let moved = was_drag || d.dx.hypot(d.dy) >= DRAG_THRESHOLD;
+                    let plain_mods = !mods.shift && !mods.cmd && !mods.ctrl && !mods.alt;
+                    should_activate = !moved && plain_mods && d.clicks == 2;
                 }
             }
             drag_ctx.emit(s, changes, tx);
+            if should_activate && let Some(cb) = &drag_ctx.on_node_activate {
+                cb(s, drag_id.clone(), tx);
+            }
         })
-        .on_key(move |s: &mut S, ev, tx| key_ctx.handle_key(s, Some(&key_id), ev, tx))
+        .on_key(move |s: &mut S, ev, tx| key_ctx.handle_key(s, KeyTarget::Node(&key_id), ev, tx))
         .children(children);
 
+    if shared.follow_focus {
+        let focus_ctx = shared.clone();
+        let focus_id = node_id;
+        wrapper = wrapper.on_focus_change(move |s: &mut S, focused: bool, tx: &mut Tx| {
+            if focused && tx.focus_visible() {
+                (focus_ctx.lens)(s).reveal_node(&focus_id, tx);
+            }
+        });
+    }
     if dragging {
         wrapper = wrapper.live_offset(state.drag_live_offset());
     }
@@ -492,11 +515,14 @@ fn build_port_el<S: 'static>(
             let no_mods = !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt;
             let activate = no_mods
                 && (matches!(ev.key, Key::Enter) || matches!(&ev.key, Key::Text(t) if t == " "));
-            if activate && !key_ctx.read_only {
-                handle_port_keyboard_connect(&key_ctx, &key_ep, &port_label, s, tx);
-                return true;
+            if activate {
+                if !key_ctx.read_only {
+                    handle_port_keyboard_connect(&key_ctx, &key_ep, &port_label, s, tx);
+                    return true;
+                }
+                return false;
             }
-            key_ctx.handle_key(s, Some(&key_ep.node), ev, tx)
+            key_ctx.handle_key(s, KeyTarget::Port(&key_ep.node), ev, tx)
         })
         .child(visual)
         .focus_ring(look.focus_ring_width, 1.0, look.focus_ring)

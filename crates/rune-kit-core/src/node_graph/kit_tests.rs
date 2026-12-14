@@ -28,6 +28,7 @@ fn canonical_type_ids_match_rune_headless() {
     assert_eq!(TypeId::of::<crate::PortSpec>(), TypeId::of::<rune_headless::PortSpec>());
     assert_eq!(TypeId::of::<crate::NodeRenderCtx>(), TypeId::of::<rune_headless::NodeRenderCtx>());
     assert_eq!(TypeId::of::<crate::NodeGraphLook>(), TypeId::of::<rune_headless::NodeGraphLook>());
+    assert_eq!(TypeId::of::<crate::ArrowKeys>(), TypeId::of::<rune_headless::ArrowKeys>());
     assert_eq!(TypeId::of::<crate::NodeGraphChange>(), TypeId::of::<rune_headless::NodeGraphChange>());
     assert_eq!(TypeId::of::<crate::NodeGraphPhase>(), TypeId::of::<rune_headless::NodeGraphPhase>());
     assert_eq!(TypeId::of::<crate::HitSpace>(), TypeId::of::<rune_headless::HitSpace>());
@@ -368,4 +369,81 @@ fn themed_port_shape_port_style_for_and_kit_aware_port_view() {
     rt.pointer_up(p_to[0], p_to[1]);
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.graph.edges().len(), 1);
+}
+
+#[test]
+fn kit_node_graph_forwards_activate_follow_focus_arrow_keys_and_focusable_edges() {
+    struct App {
+        graph: NodeGraphState,
+        activated: Vec<GraphNodeId>,
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let kit = Kit::neutral(true);
+        col().size(800.0, 600.0).child(
+            NodeGraph::new(|a: &mut App| &mut a.graph)
+                .key("kit-kbd")
+                .follow_focus(true)
+                .arrow_keys(ArrowKeys::Focus)
+                .focusable_edges(true)
+                .on_node_activate(|a, id, _| a.activated.push(id))
+                .build(&s.graph, [800.0, 600.0], &kit),
+        )
+    }
+
+    let mut graph = NodeGraphState::new();
+    graph.add_node(
+        GraphNode::new("a", "Start", [-160.0, -40.0])
+            .size(160.0, 80.0)
+            .port(PortSpec::output("out", "Out")),
+    );
+    graph.add_node(
+        GraphNode::new("b", "Finish", [2800.0, -40.0])
+            .size(160.0, 80.0)
+            .port(PortSpec::input("in", "In")),
+    );
+    graph.add_edge(GraphEdge::new("e1", PortEndpoint::new("a", "out"), PortEndpoint::new("b", "in")));
+
+    let mut rt = Runtime::new(
+        App { graph, activated: Vec::new() },
+        view,
+        (800.0, 600.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    // Spatial Right arrow moves focus to off-screen `b` and `follow_focus(true)` pans it on-screen.
+    let a_key = node_el_key("kit-kbd", &"a".into());
+    rt.update(|s, tx| {
+        s.graph.select_node(&"a".into(), false);
+        tx.focus(a_key.clone(), true);
+    });
+    rt.frame(1.0 / 60.0);
+    rt.key(KeyEvent { key: Key::Right, mods: Mods::default() });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.graph.is_node_selected(&"b".into()));
+    let b_br = rt.state.graph.world_to_screen([2960.0, 40.0]);
+    assert!(b_br[0] <= 800.0 - DEFAULT_REVEAL_MARGIN + 0.1);
+
+    // Enter activates focused node `b` via forwarded `on_node_activate`.
+    rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.activated, vec![GraphNodeId::from("b")]);
+
+    // Off-screen focusable edge `e1` is immediately reachable in `accessibility_json` without
+    // manually panning to its midpoint first.
+    let edge_key = edge_el_key("kit-kbd", &"e1".into());
+    let tree = rt.accessibility_json();
+    let edge_a11y = find_a11y(&tree, &edge_key).expect("themed off-screen focusable edge stop");
+    assert_eq!(edge_a11y["role"], "button");
+    assert_eq!(edge_a11y["name"], "From Start to Finish");
+
+    rt.update(|_, tx| tx.focus(edge_key.clone(), true));
+    rt.frame(1.0 / 60.0);
+    rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.graph.is_edge_selected(&"e1".into()));
+    rt.key(KeyEvent { key: Key::Delete, mods: Mods::default() });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.graph.edges().is_empty());
 }

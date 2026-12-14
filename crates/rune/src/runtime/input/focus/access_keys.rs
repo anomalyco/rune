@@ -11,6 +11,31 @@ use crate::{Key, KeyEvent, Modifier, Mods, PhysicalInput, PhysicalKeyCode as Cod
 
 thread_local! {
     static KEYBOARD_CUES: Cell<bool> = const { Cell::new(false) };
+    static FOCUS_TARGET_KEYS: std::cell::RefCell<(Option<String>, Option<String>)> =
+        const { std::cell::RefCell::new((None, None)) };
+}
+
+/// Returns whether `f` matches either the currently focused element's key or a pending
+/// `Tx::focus` / `Tx::focus_when_shown` target key during the active view build.
+///
+/// Returns `false` outside a view build. Viewport-culled canvases (such as `NodeGraph`) use this
+/// to keep a focused or focus-targeted off-screen element mounted so focus lands and
+/// `on_focus_change` can reveal it.
+pub fn focus_target_key_matches(mut f: impl FnMut(&str) -> bool) -> bool {
+    FOCUS_TARGET_KEYS.with(|cell| {
+        let keys = cell.borrow();
+        keys.0.as_deref().is_some_and(&mut f) || keys.1.as_deref().is_some_and(f)
+    })
+}
+
+/// RAII scope restoring [`FOCUS_TARGET_KEYS`] after a view measurement pass.
+pub(in crate::runtime) struct FocusTargetKeysGuard((Option<String>, Option<String>));
+
+impl Drop for FocusTargetKeysGuard {
+    fn drop(&mut self) {
+        let prev = std::mem::take(&mut self.0);
+        FOCUS_TARGET_KEYS.with(|cell| cell.replace(prev));
+    }
 }
 
 /// Whether menu access-key underlines should be drawn during the active view build.
@@ -158,6 +183,22 @@ fn plain_alt_modifier(code: Code, logical: Option<Modifier>, alt_graph: bool) ->
 }
 
 impl RuntimeCore {
+    /// Scopes the currently focused and pending-focus element keys for [`focus_target_key_matches`]
+    /// during a view measurement pass.
+    pub(in crate::runtime) fn scope_focus_target_keys(&self) -> FocusTargetKeysGuard {
+        let focused = self.kbd.focus.path().and_then(|path| {
+            self.tree
+                .find_path(path, |i| !self.subtree_exiting(i))
+                .and_then(|i| self.tree.nodes[i].key.as_deref().map(str::to_owned))
+        });
+        let requested = match &self.kbd.focus_request {
+            Some(focus_machine::FocusRequest::Focus(_, key, _, _)) => Some(key.clone()),
+            Some(focus_machine::FocusRequest::Blur) => None,
+            None => self.kbd.focus_owed.as_ref().map(|(_, key, _)| key.clone()),
+        };
+        FocusTargetKeysGuard(FOCUS_TARGET_KEYS.with(|cell| cell.replace((focused, requested))))
+    }
+
     /// Sets whether menu access-key underline cues are always visible (mirroring Windows'
     /// `SPI_GETKEYBOARDCUES` preference).
     pub fn set_keyboard_cues(&mut self, always_show: bool) {

@@ -4,6 +4,7 @@ use rune::machine::Effects;
 use rune::{Key, KeyEvent};
 
 use super::geometry::normalize_rect;
+use super::navigation::ArrowKeys;
 use super::types::{GraphNodeId, PortEndpoint};
 use crate::zoom_pan::{DRAG_THRESHOLD, ZoomPanKeyAction, ZoomPanView, decode_zoom_pan_key};
 
@@ -357,18 +358,54 @@ pub enum NodeGraphKeyAction {
     DeleteSelection,
     SelectAll,
     Escape,
+    /// Activate the currently focused node (`Enter`).
+    ActivateNode,
     /// Arrow-key nudge direction `(dx, dy)` in `{-1, 0, 1}` plus `coarse` (`Shift`).
     Nudge { dx: i8, dy: i8, coarse: bool },
+    /// Move focus spatially to the nearest node in direction `(dx, dy)` in `{-1, 0, 1}`.
+    FocusNode { dx: i8, dy: i8 },
     /// Move focus to the next (`forward = true`) or previous (`forward = false`) node.
     CycleNode { forward: bool },
 }
 
-/// Decodes standard node graph keyboard shortcuts.
+/// Decodes standard node graph keyboard shortcuts using the default [`ArrowKeys::Nudge`] policy.
 pub fn decode_node_graph_key(ev: &KeyEvent) -> Option<NodeGraphKeyAction> {
+    decode_node_graph_key_with(ev, ArrowKeys::Nudge)
+}
+
+/// Decodes standard node graph keyboard shortcuts under the given [`ArrowKeys`] policy.
+pub fn decode_node_graph_key_with(
+    ev: &KeyEvent,
+    arrow_keys: ArrowKeys,
+) -> Option<NodeGraphKeyAction> {
     if let Some(zoom) = decode_zoom_pan_key(ev) {
         return Some(NodeGraphKeyAction::Zoom(zoom));
     }
     let m = ev.mods;
+    let arrow_dir = match &ev.key {
+        Key::Left => Some((-1_i8, 0_i8)),
+        Key::Right => Some((1_i8, 0_i8)),
+        Key::Up => Some((0_i8, -1_i8)),
+        Key::Down => Some((0_i8, 1_i8)),
+        _ => None,
+    };
+    if let Some((dx, dy)) = arrow_dir {
+        if !m.cmd && !m.ctrl && !m.logo {
+            return match arrow_keys {
+                ArrowKeys::Nudge if !m.alt => {
+                    Some(NodeGraphKeyAction::Nudge { dx, dy, coarse: m.shift })
+                }
+                ArrowKeys::Focus if m.alt => {
+                    Some(NodeGraphKeyAction::Nudge { dx, dy, coarse: m.shift })
+                }
+                ArrowKeys::Focus if !m.alt && !m.shift => {
+                    Some(NodeGraphKeyAction::FocusNode { dx, dy })
+                }
+                _ => None,
+            };
+        }
+        return None;
+    }
     if m.alt {
         return None;
     }
@@ -377,21 +414,12 @@ pub fn decode_node_graph_key(ev: &KeyEvent) -> Option<NodeGraphKeyAction> {
             Some(NodeGraphKeyAction::DeleteSelection)
         }
         Key::Escape => Some(NodeGraphKeyAction::Escape),
+        Key::Enter if !m.cmd && !m.ctrl && !m.logo && !m.shift => {
+            Some(NodeGraphKeyAction::ActivateNode)
+        }
         Key::Command('a') => Some(NodeGraphKeyAction::SelectAll),
         Key::Text(t) if (m.cmd || m.ctrl) && t.eq_ignore_ascii_case("a") => {
             Some(NodeGraphKeyAction::SelectAll)
-        }
-        Key::Left if !m.cmd && !m.ctrl && !m.logo => {
-            Some(NodeGraphKeyAction::Nudge { dx: -1, dy: 0, coarse: m.shift })
-        }
-        Key::Right if !m.cmd && !m.ctrl && !m.logo => {
-            Some(NodeGraphKeyAction::Nudge { dx: 1, dy: 0, coarse: m.shift })
-        }
-        Key::Up if !m.cmd && !m.ctrl && !m.logo => {
-            Some(NodeGraphKeyAction::Nudge { dx: 0, dy: -1, coarse: m.shift })
-        }
-        Key::Down if !m.cmd && !m.ctrl && !m.logo => {
-            Some(NodeGraphKeyAction::Nudge { dx: 0, dy: 1, coarse: m.shift })
         }
         Key::Text(t) if !m.cmd && !m.ctrl && !m.logo && t == "]" => {
             Some(NodeGraphKeyAction::CycleNode { forward: true })
