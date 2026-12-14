@@ -337,7 +337,10 @@ impl GlyphPainter<'_> {
         let outlined = if let Some(outliner) = self.font.outline_glyphs().get(glyph_id) {
             let mut builder = Builder::new(self.path_buf);
             let ok = outliner
-                .draw(DrawSettings::unhinted(Size::unscaled(), self.location), &mut builder)
+                .draw(
+                    DrawSettings::unhinted(Size::unscaled(), self.location),
+                    &mut builder,
+                )
                 .is_ok();
             if ok {
                 builder.finish();

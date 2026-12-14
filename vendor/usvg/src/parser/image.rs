@@ -356,7 +356,9 @@ fn decode_svg_data_url(after_colon: &str) -> Option<Vec<u8>> {
     if header.contains('#') {
         return None;
     }
-    let body = body_and_frag.split_once('#').map_or(body_and_frag, |(b, _)| b);
+    let body = body_and_frag
+        .split_once('#')
+        .map_or(body_and_frag, |(b, _)| b);
 
     let mut parts = header.split(';');
     if !parts.next()?.trim().eq_ignore_ascii_case("image/svg+xml") {
@@ -408,8 +410,7 @@ fn decode_base64(input: &[u8]) -> Option<Vec<u8>> {
     let mut padding = 0usize;
 
     for &b in input {
-        if matches!(b, b' ' | b'	' | b'
-' | b'' | 0x0c) {
+        if matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0c) {
             continue;
         }
         if b == b'=' {

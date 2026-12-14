@@ -1546,10 +1546,7 @@ impl ImageKind {
                 .and_then(|size| Size::from_wh(size.width as f32, size.height as f32))
                 .log_none(|| log::warn!("Image has an invalid size. Skipped.")),
             #[cfg(not(feature = "raster-images"))]
-            ImageKind::JPEG(_)
-            | ImageKind::PNG(_)
-            | ImageKind::GIF(_)
-            | ImageKind::WEBP(_) => {
+            ImageKind::JPEG(_) | ImageKind::PNG(_) | ImageKind::GIF(_) | ImageKind::WEBP(_) => {
                 log::warn!("Images decoding was disabled by a build feature.");
                 None
             }

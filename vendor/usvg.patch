@@ -86,7 +86,7 @@ index 4ecf4b7..b85158e 100644
  optional = true
  default-features = false
 diff --git a/src/parser/image.rs b/src/parser/image.rs
-index 97a8365..08bb6c9 100644
+index 97a8365..6d2802e 100644
 --- a/src/parser/image.rs
 +++ b/src/parser/image.rs
 @@ -64,6 +64,7 @@ impl ImageHrefResolver<'_> {
@@ -142,7 +142,7 @@ index 97a8365..08bb6c9 100644
      if let Ok(url) = data_url::DataUrl::process(href) {
          let (data, _) = url.decode_to_vec().ok()?;
  
-@@ -312,10 +324,132 @@ pub(crate) fn get_href_data(href: &str, state: &converter::State) -> Option<Imag
+@@ -312,12 +324,135 @@ pub(crate) fn get_href_data(href: &str, state: &converter::State) -> Option<Imag
              url.mime_type().subtype.as_str()
          );
  
@@ -168,18 +168,21 @@ index 97a8365..08bb6c9 100644
 +    let trimmed = href.trim_matches(|ch: char| ch <= ' ');
 +    if trimmed.get(..5)?.eq_ignore_ascii_case("data:") {
 +        Some(&trimmed[5..])
-+    } else {
+     } else {
+-        (state.opt.image_href_resolver.resolve_string)(href, state.opt)
 +        None
-+    }
-+}
-+
+     }
+ }
+ 
 +#[cfg(not(feature = "raster-images"))]
 +fn decode_svg_data_url(after_colon: &str) -> Option<Vec<u8>> {
 +    let (header, body_and_frag) = after_colon.split_once(',')?;
 +    if header.contains('#') {
 +        return None;
 +    }
-+    let body = body_and_frag.split_once('#').map_or(body_and_frag, |(b, _)| b);
++    let body = body_and_frag
++        .split_once('#')
++        .map_or(body_and_frag, |(b, _)| b);
 +
 +    let mut parts = header.split(';');
 +    if !parts.next()?.trim().eq_ignore_ascii_case("image/svg+xml") {
@@ -192,8 +195,7 @@ index 97a8365..08bb6c9 100644
 +    let decoded = percent_decode(body.as_bytes());
 +    if is_base64 {
 +        decode_base64(&decoded)
-     } else {
--        (state.opt.image_href_resolver.resolve_string)(href, state.opt)
++    } else {
 +        Some(decoded)
 +    }
 +}
@@ -232,8 +234,7 @@ index 97a8365..08bb6c9 100644
 +    let mut padding = 0usize;
 +
 +    for &b in input {
-+        if matches!(b, b' ' | b'	' | b'
-+' | b'' | 0x0c) {
++        if matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0c) {
 +            continue;
 +        }
 +        if b == b'=' {
@@ -262,7 +263,7 @@ index 97a8365..08bb6c9 100644
 +            out.push((buf[2] << 6) | buf[3]);
 +            len = 0;
 +        }
-     }
++    }
 +
 +    match (len, padding) {
 +        (0, 0) => {}
@@ -274,10 +275,12 @@ index 97a8365..08bb6c9 100644
 +        _ => return None,
 +    }
 +    Some(out)
- }
- 
++}
++
  /// Checks that file has a PNG, a GIF, a JPEG or a WebP magic bytes.
-@@ -330,6 +464,7 @@ fn get_image_file_format(path: &std::path::Path, data: &[u8]) -> Option<ImageFor
+ /// Or an SVG(Z) extension.
+ fn get_image_file_format(path: &std::path::Path, data: &[u8]) -> Option<ImageFormat> {
+@@ -330,6 +465,7 @@ fn get_image_file_format(path: &std::path::Path, data: &[u8]) -> Option<ImageFor
  }
  
  /// Checks that file has a PNG, a GIF, a JPEG or a WebP magic bytes.
@@ -285,7 +288,7 @@ index 97a8365..08bb6c9 100644
  fn get_image_data_format(data: &[u8]) -> Option<ImageFormat> {
      match imagesize::image_type(data).ok()? {
          imagesize::ImageType::Gif => Some(ImageFormat::GIF),
-@@ -340,6 +475,11 @@ fn get_image_data_format(data: &[u8]) -> Option<ImageFormat> {
+@@ -340,6 +476,11 @@ fn get_image_data_format(data: &[u8]) -> Option<ImageFormat> {
      }
  }
  
@@ -795,7 +798,7 @@ index d7d6fbc..485253b 100644
  
      Tree::from_data(svg.end_document().as_bytes(), &Options::default()).ok()
 diff --git a/src/text/colr.rs b/src/text/colr.rs
-index 26f5081..8f99f6d 100644
+index 26f5081..878640a 100644
 --- a/src/text/colr.rs
 +++ b/src/text/colr.rs
 @@ -2,9 +2,11 @@
@@ -833,16 +836,19 @@ index 26f5081..8f99f6d 100644
      pub(crate) svg: &'a mut xmlwriter::XmlWriter,
      pub(crate) path_buf: &'a mut String,
      pub(crate) gradient_index: usize,
-@@ -333,7 +337,7 @@ impl GlyphPainter<'_> {
+@@ -333,7 +337,10 @@ impl GlyphPainter<'_> {
          let outlined = if let Some(outliner) = self.font.outline_glyphs().get(glyph_id) {
              let mut builder = Builder::new(self.path_buf);
              let ok = outliner
 -                .draw(&DrawOptions::default(), DrawMemory::Scratch, &mut builder)
-+                .draw(DrawSettings::unhinted(Size::unscaled(), self.location), &mut builder)
++                .draw(
++                    DrawSettings::unhinted(Size::unscaled(), self.location),
++                    &mut builder,
++                )
                  .is_ok();
              if ok {
                  builder.finish();
-@@ -393,7 +397,7 @@ impl GlyphPainter<'_> {
+@@ -393,7 +400,7 @@ impl GlyphPainter<'_> {
          let lookup = || -> Option<Color> {
              // We always use the first palette. `ColorPalettes` handles
              // per-palette record offsets internally.
@@ -851,7 +857,7 @@ index 26f5081..8f99f6d 100644
              let palette = palettes.get(0)?;
              let color = palette.colors().get(palette_index as usize)?;
              Some(Color {
-@@ -417,7 +421,7 @@ impl GlyphPainter<'_> {
+@@ -417,7 +424,7 @@ impl GlyphPainter<'_> {
      }
  }
  
@@ -861,7 +867,7 @@ index 26f5081..8f99f6d 100644
          self.transforms_stack.push(self.transform);
          self.transform = self.transform * transform;
 diff --git a/src/text/layout.rs b/src/text/layout.rs
-index 61cd686..041d6f0 100644
+index 61cd686..5b44a80 100644
 --- a/src/text/layout.rs
 +++ b/src/text/layout.rs
 @@ -1221,22 +1221,26 @@ fn resolve_font(
@@ -997,7 +1003,7 @@ index 61cd686..041d6f0 100644
  
      let mut features = Vec::new();
      if small_caps {
-@@ -1447,41 +1467,39 @@ fn shape_text_with_font(
+@@ -1447,41 +1467,42 @@ fn shape_text_with_font(
              harfrust::Direction::RightToLeft
          };
  
@@ -1037,10 +1043,12 @@ index 61cd686..041d6f0 100644
 -        harfrust::shape(
 -            &shaper,
 -            &mut buffer,
--            ShapeOptions::new().features(&features).plan(Some(plan)),
++        let output = shaper.shape(
++            buffer,
+             ShapeOptions::new().features(&features).plan(Some(plan)),
 -        )
 -        .ok()?;
-+        let output = shaper.shape(buffer, ShapeOptions::new().features(&features).plan(Some(plan)));
++        );
  
 -        let positions = buffer.glyph_positions();
 -        let infos = buffer.glyph_infos();
@@ -1053,7 +1061,7 @@ index 61cd686..041d6f0 100644
              let info = infos[i];
              let idx = run.start + info.cluster as usize;
 diff --git a/src/tree/mod.rs b/src/tree/mod.rs
-index fd0a806..a8f58f0 100644
+index fd0a806..b6135ee 100644
 --- a/src/tree/mod.rs
 +++ b/src/tree/mod.rs
 @@ -15,6 +15,7 @@ pub use tiny_skia_path;
@@ -1072,15 +1080,12 @@ index fd0a806..a8f58f0 100644
              ImageKind::JPEG(data)
              | ImageKind::PNG(data)
              | ImageKind::GIF(data)
-@@ -1543,6 +1545,14 @@ impl ImageKind {
+@@ -1543,6 +1545,11 @@ impl ImageKind {
                  .ok()
                  .and_then(|size| Size::from_wh(size.width as f32, size.height as f32))
                  .log_none(|| log::warn!("Image has an invalid size. Skipped.")),
 +            #[cfg(not(feature = "raster-images"))]
-+            ImageKind::JPEG(_)
-+            | ImageKind::PNG(_)
-+            | ImageKind::GIF(_)
-+            | ImageKind::WEBP(_) => {
++            ImageKind::JPEG(_) | ImageKind::PNG(_) | ImageKind::GIF(_) | ImageKind::WEBP(_) => {
 +                log::warn!("Images decoding was disabled by a build feature.");
 +                None
 +            }

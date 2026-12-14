@@ -1494,7 +1494,10 @@ fn shape_text_with_font(
             }
         };
 
-        let output = shaper.shape(buffer, ShapeOptions::new().features(&features).plan(Some(plan)));
+        let output = shaper.shape(
+            buffer,
+            ShapeOptions::new().features(&features).plan(Some(plan)),
+        );
 
         let positions = output.glyph_positions();
         let infos = output.glyph_infos();
