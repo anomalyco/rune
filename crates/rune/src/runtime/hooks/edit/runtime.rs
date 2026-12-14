@@ -133,9 +133,7 @@ impl RuntimeCore {
         at: (f32, f32),
         hit_offset: Option<usize>,
     ) -> Option<(crate::PopupMenu, field_menu::FieldMenu)> {
-        let Some(h) = edit() else {
-            return None;
-        };
+        let h = edit()?;
         (h.build_field_menu)(self, app, i, path, at, hit_offset)
     }
 

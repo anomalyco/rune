@@ -365,9 +365,7 @@ pub(in crate::runtime) fn spell_pause_waiting_for(
     path: &str,
     range: (usize, usize),
 ) -> Option<usize> {
-    let Some(h) = edit() else {
-        return None;
-    };
+    let h = edit()?;
     (h.spell_pause_waiting_for)(watch, path, range)
 }
 
@@ -400,9 +398,7 @@ pub(crate) fn spell_refresh_user_replacements() {
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 #[inline]
 pub(in crate::runtime) fn spell_misspelled_at(text: &str, at: usize) -> Option<(usize, usize)> {
-    let Some(h) = edit() else {
-        return None;
-    };
+    let h = edit()?;
     (h.spell_misspelled_at)(text, at)
 }
 
@@ -502,9 +498,7 @@ pub(crate) fn ime_take_key_commands(window: &winit::window::Window) -> Vec<Strin
 )]
 #[inline]
 pub(crate) fn ime_take_direct_commit(window: &winit::window::Window) -> Option<String> {
-    let Some(h) = edit() else {
-        return None;
-    };
+    let h = edit()?;
     (h.ime_take_direct_commit)(window)
 }
 

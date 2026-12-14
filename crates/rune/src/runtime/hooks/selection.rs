@@ -191,6 +191,12 @@ fn register_selection_cold() {
     });
 }
 
+/// Returns `true` if the selection subsystem hook has already been registered in this process.
+#[inline(always)]
+pub(crate) fn selection_registered() -> bool {
+    SELECTION_HOOK.get().is_some()
+}
+
 /// Returns the registered selection subsystem hooks, or `None` if no selectable text, input, link,
 /// or image-menu API has been used in this process.
 #[inline(always)]

@@ -42,6 +42,24 @@ impl El {
         }
         self
     }
+    /// Marks this text selectable only when `SELECTION_HOOK` is already registered, so internal
+    /// fallback UI (such as panic recovery) never statically roots `runtime::selection` into
+    /// apps that do not otherwise use text selection.
+    pub(crate) fn set_selectable_if_hooked(&mut self) {
+        if !crate::runtime::hooks::selection_registered() {
+            return;
+        }
+        if let Some(t) = &mut self.text {
+            if self.cold.input.is_some() || t.redacted || t.has_text_path() {
+                return;
+            }
+            t.selectable = true;
+            if self.handlers.cursor.is_none() {
+                t.flags
+                    .set(crate::el::text_spec::TextFlags::SELECTABLE_CURSOR, true);
+            }
+        }
+    }
     /// Makes the [`El::selectable`] texts inside this element one selection, in tree order, as
     /// the paragraphs of a web page are: a drag from one into another selects across them (the
     /// gaps between included), Shift-click extends into any of them, Cmd+A selects them all and

@@ -63,7 +63,7 @@ pub(in crate::runtime) use icon::{
 #[cfg(test)]
 pub(crate) use paint::native_view::native_view_paint_hook_registered;
 pub(crate) use paint::native_view::register_native_view_paint;
-pub(crate) use selection::register_selection;
+pub(crate) use selection::{register_selection, selection_registered};
 pub(crate) use shader::{
     flush_element_shader_statuses, register_shader, set_sync_element_shaders, watch_element_shaders,
 };
