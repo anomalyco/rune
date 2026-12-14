@@ -261,11 +261,13 @@ impl RuntimeCore {
             let giving = k.hold.as_ref().is_some_and(|h| h.just_finished_give || self.fold_header_giving(&h.path));
             let hold_clamped = delta < 0.0
                 && k.hold.as_ref().is_some_and(|h| {
-                    if h.just_finished_shut_frames > 0 {
+                    if h.just_finished_shut_frames >= 2 {
                         delta.abs() <= 1.0 / 32.0
                             || self.live_index(&h.path).is_some_and(|hi| {
                                 keep_y(&self.paint.drawn, &self.paint.drawn_scale, hi, s) <= h.inset - 1.0 / 64.0
                             })
+                    } else if h.just_finished_shut_frames == 1 {
+                        delta.abs() <= 1.0 / 32.0
                     } else {
                         self.fold_header_shut(&h.path)
                             && self.live_index(&h.path).is_some_and(|hi| {
