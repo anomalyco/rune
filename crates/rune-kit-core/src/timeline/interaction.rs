@@ -88,6 +88,7 @@ impl TimelineState {
 
     fn hit_clip_id(&self, lane_x: f32, lane_y: f32) -> Option<&ClipId> {
         let track = self.track_at_y(lane_y)?;
+        let mut exterior = None;
         for clip in self.clips.iter().rev() {
             if clip.track_id != track.id {
                 continue;
@@ -97,9 +98,14 @@ impl TimelineState {
             if lane_x < x0 - 2.0 || lane_x > x1 + 2.0 {
                 continue;
             }
-            return Some(&clip.id);
+            if lane_x >= x0 && lane_x <= x1 {
+                return Some(&clip.id);
+            }
+            if exterior.is_none() && (x1 - x0).max(0.0) >= 6.0 {
+                exterior = Some(&clip.id);
+            }
         }
-        None
+        exterior
     }
 
     /// Updates hovered clip state from a lane-local pointer position. Returns `true` if changed.

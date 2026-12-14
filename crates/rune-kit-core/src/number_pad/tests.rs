@@ -643,6 +643,18 @@ fn runtime_focus_routed_preserves_date_field_focus_and_disabled_digits() {
     click(&mut rt, "birth-year");
     assert_eq!(focused_key(&rt).as_deref(), Some("birth-year"));
 
+    // Clicking empty grid gutter or a disabled key on a focus-routed keypad keeps field focus.
+    let k1 = el_info(&rt, "kp-1").rect;
+    let k2 = el_info(&rt, "kp-2").rect;
+    let gutter_x = (k1[0] + k1[2] + k2[0]) * 0.5;
+    let gutter_y = k1[1] + k1[3] * 0.5;
+    rt.pointer_down(gutter_x, gutter_y);
+    rt.pointer_up(gutter_x, gutter_y);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(focused_key(&rt).as_deref(), Some("birth-year"), "gutter click must keep focus");
+    click(&mut rt, "kp-0");
+    assert_eq!(focused_key(&rt).as_deref(), Some("birth-year"), "disabled key click must keep focus");
+
     // Year constrained to 1900..=2026 -> only '1' and '2' enabled!
     let mask = date_disabled_digits(
         &rt.state.date,

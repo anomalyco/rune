@@ -535,7 +535,13 @@ fn optional_arrow_renders_flips_clamps_uses_surface_colors_and_hides_when_disabl
         let tris: Vec<_> = rt.instances.iter().filter(|i| i.params[1] == KIND_TRIANGLE).collect();
         assert!(tris.iter().any(|t| approx4(t.fill, card.fill, 1e-3)), "arrow fill matching {:?} missing in {tris:?}", card.fill);
         let border_legs: Vec<_> = rt.instances.iter().filter(|i| (i.params[1] == KIND_SEGMENT || i.params[1] == KIND_TRIANGLE) && approx4(i.fill, card.border, 1e-3)).collect();
-        assert!(border_legs.len() >= 2, "expected outer arrow border strokes matching {:?}, got {}", card.border, border_legs.len());
+        let (axis, mid) = if matches!(side, Side::Top | Side::Bottom) { (0usize, arr[0] + arr[2] * 0.5) } else { (1usize, arr[1] + arr[3] * 0.5) };
+        let (mut has_lo, mut has_hi) = (false, false);
+        for leg in &border_legs {
+            let pts: &[[f32; 2]] = if leg.params[1] == KIND_SEGMENT { &[[leg.radii[0], leg.radii[1]], [leg.radii[2], leg.radii[3]]] } else { &[[leg.radii[0], leg.radii[1]], [leg.radii[2], leg.radii[3]], [leg.uv[0], leg.uv[1]]] };
+            for p in pts { has_lo |= p[axis] < mid - 1.0; has_hi |= p[axis] > mid + 1.0; }
+        }
+        assert!(has_lo && has_hi, "side={side:?}: arrow border must cover both legs around {mid} ({} prims)", border_legs.len());
     }
 
     // Order independence of arrow_size(8.0) before vs after arrow(true).

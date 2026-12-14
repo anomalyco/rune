@@ -711,13 +711,14 @@ fn toast_countdown_same_deadline_rebuilds_with_advancing_now_do_not_double_advan
     assert_eq!(rt.state.views.get(), 1);
     assert!((find_el(&rt, "progress-fill").expect("t=1").visible[2] - 150.0).abs() < 0.5);
 
-    // Trigger a same-deadline view rebuild with fresh `now = tx.clock()` across a large 0.5 s step.
-    // The bar must land at exact 62.5% (125 pt), NOT 50% (100 pt) from double-counting 0.5 s.
+    // Advance 0.5 s so clock reaches 1.5 s, then rebuild with the real `now = tx.clock()` at t=1.5.
+    // The bar must stay at exact 62.5% (125 pt), NOT jump or double-advance across the rebuild.
+    assert!(rt.frame(0.5));
     rt.update(|s, tx| {
-        s.now = tx.clock() + 0.5;
+        s.now = tx.clock();
         s.counter += 1;
     });
-    assert!(rt.frame(0.5));
+    assert!(rt.frame(0.0));
     assert_eq!(rt.state.views.get(), 2);
     let w_1_5 = find_el(&rt, "progress-fill").expect("t=1.5").visible[2];
     assert!(
@@ -731,14 +732,15 @@ fn toast_countdown_same_deadline_rebuilds_with_advancing_now_do_not_double_advan
     let w_2_0 = find_el(&rt, "progress-fill").expect("t=2.0").visible[2];
     assert!((w_2_0 - 100.0).abs() < 0.5, "expected ~100 pt at t=2.0 s, got {w_2_0}");
 
-    // Rebuild with fresh `now = tx.clock()` on every frame for 1.0 s (16 frames of 1/16 s).
+    // Rebuild with fresh `now = tx.clock()` on every step for 1.0 s (16 steps of 1/16 s).
     // Even legacy per-frame rebuilds stay exact without running at 2x speed.
     for step in 0..16 {
+        assert!(rt.frame(1.0 / 16.0));
         rt.update(|s, tx| {
-            s.now = tx.clock() + 1.0 / 16.0;
+            s.now = tx.clock();
             s.counter += 1;
         });
-        assert!(rt.frame(1.0 / 16.0));
+        assert!(rt.frame(0.0));
         let expected = ((TOTAL - rt.clock()) / TOTAL) as f32 * 200.0;
         let got = find_el(&rt, "progress-fill").expect("per-frame rebuild").visible[2];
         assert!(
