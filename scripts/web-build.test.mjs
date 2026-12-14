@@ -102,7 +102,7 @@ done
 mkdir -p "$out_dir"
 printf 'export default async function init() {}\\n' > "$out_dir/\${out_name}.js"
 if [[ "$out_name" == "app-webgl" ]]; then
-    printf '\\0asm\\1\\0\\0\\0webgl-extra-bytes' > "$out_dir/\${out_name}_bg.wasm"
+    printf '\\0asm\\1\\0\\0\\0\\0\\022\\005webgl-extra-bytes' > "$out_dir/\${out_name}_bg.wasm"
 else
     printf '\\0asm\\1\\0\\0\\0' > "$out_dir/\${out_name}_bg.wasm"
 fi
@@ -1113,7 +1113,7 @@ import { variant } from "./snippets/webgl-only-bbbb111122223333/gl.js";
 export function info() { return { shared, variant }; }
 export default async function init() {}
 JS
-    printf '\\0asm\\1\\0\\0\\0webgl-extra-bytes' > "$out_dir/\${out_name}_bg.wasm"
+    printf '\\0asm\\1\\0\\0\\0\\0\\022\\005webgl-extra-bytes' > "$out_dir/\${out_name}_bg.wasm"
 else
     mkdir -p "$out_dir/snippets/rune-1111111111111111" "$out_dir/snippets/webgpu-only-aaaa111122223333"
     printf "export const shared = 'same-snippet';\\n" > "$out_dir/snippets/rune-1111111111111111/inline0.js"
@@ -1477,4 +1477,209 @@ printf '\\0asm\\1\\0\\0\\0' > "$out_dir/\${out_name}_bg.wasm"
     } finally {
         rmSync(ws.dir, { recursive: true, force: true });
     }
+});
+
+test('content-addressing rewrites real _bg.wasm section 2 imports before wasm-opt and executes via V8 WebAssembly.instantiate (#7229)', async () => {
+    const ws = makeStubWorkspace();
+    try {
+        const encU32 = (n) => {
+            const out = [];
+            let v = n >>> 0;
+            do {
+                let b = v & 0x7f;
+                v >>>= 7;
+                if (v !== 0) b |= 0x80;
+                out.push(b);
+            } while (v !== 0);
+            return Buffer.from(out);
+        };
+        const encStr = (s) => {
+            const raw = Buffer.from(s, 'utf8');
+            return Buffer.concat([encU32(raw.length), raw]);
+        };
+        const encSec = (id, payload) => Buffer.concat([Buffer.from([id]), encU32(payload.length), payload]);
+
+        const oldBridgeMod = './snippets/rune-bcdf3621eaa7cec8/src/platform/web/bridge.js';
+        const oldInlineMod = './snippets/unique/inline0.js';
+        const dataSentinel = `${oldBridgeMod}|${oldInlineMod}`;
+        const dataSentinelBytes = Buffer.from(dataSentinel, 'utf8');
+
+        // Real executable Wasm module:
+        // - type 0: () -> i32
+        // - import 0 (func 0): bridgePing() -> i32 from oldBridgeMod
+        // - import 1 (func 1): inlinePing() -> i32 from oldInlineMod
+        // - func 2 (call_both): call 0; call 1; i32.add -> returns 40 + 2 = 42
+        // - memory 0 (min 1 page) exported as "memory"
+        // - active Data Section (id 11) at offset 0 holding the exact old snippet paths!
+        const typeSec = encSec(1, Buffer.concat([encU32(1), Buffer.from([0x60, 0x00, 0x01, 0x7f])]));
+        const importSec = encSec(
+            2,
+            Buffer.concat([
+                encU32(2),
+                encStr(oldBridgeMod), encStr('bridgePing'), Buffer.from([0x00, 0x00]),
+                encStr(oldInlineMod), encStr('inlinePing'), Buffer.from([0x00, 0x00]),
+            ]),
+        );
+        const funcSec = encSec(3, Buffer.concat([encU32(1), encU32(0)]));
+        const memSec = encSec(5, Buffer.concat([encU32(1), Buffer.from([0x00, 0x01])]));
+        const exportSec = encSec(
+            7,
+            Buffer.concat([
+                encU32(2),
+                encStr('memory'), Buffer.from([0x02, 0x00]),
+                encStr('call_both'), Buffer.from([0x00, 0x02]),
+            ]),
+        );
+        const body = Buffer.from([0x00, 0x10, 0x00, 0x10, 0x01, 0x6a, 0x0b]);
+        const codeSec = encSec(10, Buffer.concat([encU32(1), encU32(body.length), body]));
+        const dataSeg = Buffer.concat([
+            Buffer.from([0x00, 0x41, 0x00, 0x0b]),
+            encU32(dataSentinelBytes.length),
+            dataSentinelBytes,
+        ]);
+        const dataSec = encSec(11, Buffer.concat([encU32(1), dataSeg]));
+
+        const unpatchedWasm = Buffer.concat([
+            Buffer.from([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]),
+            typeSec,
+            importSec,
+            funcSec,
+            memSec,
+            exportSec,
+            codeSec,
+            dataSec,
+        ]);
+        const unpatchedWasmPath = join(ws.dir, 'unpatched_bg.wasm');
+        writeFileSync(unpatchedWasmPath, unpatchedWasm);
+        const unpatchedHash = sha256_16(unpatchedWasmPath);
+
+        const bindgenPath = join(ws.dir, 'bin', 'wasm-bindgen');
+        writeFileSync(
+            bindgenPath,
+            `#!/usr/bin/env bash
+set -euo pipefail
+if [[ "\${1:-}" == "--version" ]]; then echo "wasm-bindgen 0.2.129"; exit 0; fi
+out_dir=
+out_name=
+while (($#)); do
+    case "$1" in
+        --out-dir) out_dir=$2; shift 2 ;;
+        --out-name) out_name=$2; shift 2 ;;
+        *) shift ;;
+    esac
+done
+mkdir -p "$out_dir/snippets/rune-bcdf3621eaa7cec8/src/platform/web" "$out_dir/snippets/unique"
+printf 'export function bridgePing() { return 40; }\\n' > "$out_dir/snippets/rune-bcdf3621eaa7cec8/src/platform/web/bridge.js"
+printf 'export function inlinePing() { return 2; }\\n' > "$out_dir/snippets/unique/inline0.js"
+cat <<'JS' > "$out_dir/\${out_name}.js"
+import { readFileSync } from 'node:fs';
+import * as import0 from './snippets/rune-bcdf3621eaa7cec8/src/platform/web/bridge.js';
+import * as import1 from './snippets/unique/inline0.js';
+
+let wasm;
+function __wbg_get_imports() {
+    const imports = { __proto__: null };
+    imports['./snippets/rune-bcdf3621eaa7cec8/src/platform/web/bridge.js'] = import0;
+    imports['./snippets/unique/inline0.js'] = import1;
+    return imports;
+}
+export function call_both() { return wasm.call_both(); }
+export function getMemory() { return wasm.memory; }
+export default async function init() {
+    const wasmBytes = readFileSync(new URL('app_bg.wasm', import.meta.url));
+    const { instance } = await WebAssembly.instantiate(wasmBytes, __wbg_get_imports());
+    wasm = instance.exports;
+    return wasm;
+}
+JS
+cp "${toPosix(unpatchedWasmPath)}" "$out_dir/\${out_name}_bg.wasm"
+`,
+        );
+        chmodSync(bindgenPath, 0o755);
+
+        // Stub wasm-opt asserts via V8 WebAssembly.Module.imports() that the wasm imports
+        // are ALREADY content-addressed BEFORE wasm-opt runs.
+        const optImportsLog = join(ws.dir, 'wasm-opt-imports.json');
+        const wasmOptPath = join(ws.dir, 'bin', 'wasm-opt');
+        writeFileSync(
+            wasmOptPath,
+            `#!/usr/bin/env bash
+set -euo pipefail
+in_file=
+out_file=
+while (($#)); do
+    case "$1" in
+        -o) out_file=$2; shift 2 ;;
+        -*) shift ;;
+        *) in_file=$1; shift ;;
+    esac
+done
+"${toPosix(process.execPath)}" -e '
+const fs = require("node:fs");
+const bytes = fs.readFileSync(process.argv[1]);
+const imports = WebAssembly.Module.imports(new WebAssembly.Module(bytes));
+fs.writeFileSync(process.argv[2], JSON.stringify(imports));
+' "$in_file" "${toPosix(optImportsLog)}"
+cp "$in_file" "$out_file"
+`,
+        );
+        chmodSync(wasmOptPath, 0o755);
+
+        execFileSync('bash', [SCRIPT, 'demo', '--opt', '--out', ws.out], { cwd: ws.dir, env: ws.env });
+
+        const snippetDirs = readdirSync(join(ws.out, 'snippets')).sort();
+        const runeDir = snippetDirs.find((d) => d.startsWith('rune-'));
+        const uniqueDir = snippetDirs.find((d) => d.startsWith('unique-'));
+        assert.ok(runeDir && runeDir !== 'rune-bcdf3621eaa7cec8', snippetDirs.join(', '));
+        assert.ok(uniqueDir && /^unique-[0-9a-f]{16}$/.test(uniqueDir), snippetDirs.join(', '));
+
+        // 1. wasm-opt received already-patched section 2 imports BEFORE optimizing.
+        const optImports = JSON.parse(readFileSync(optImportsLog, 'utf8'));
+        assert.deepEqual(
+            optImports.map((entry) => [entry.module, entry.name]),
+            [
+                [`./snippets/${runeDir}/src/platform/web/bridge.js`, 'bridgePing'],
+                [`./snippets/${uniqueDir}/inline0.js`, 'inlinePing'],
+            ],
+        );
+
+        // 2. Real V8 WebAssembly.instantiate() via generated app.js executes both snippet imports!
+        const mod = await import(`${pathToFileURL(join(ws.out, 'app.js')).href}?t=wasm-inst-${Date.now()}`);
+        await mod.default();
+        assert.equal(mod.call_both(), 42);
+
+        // 3. Data Section (id 11) bytes at linear memory offset 0 stayed byte-for-byte untouched!
+        const memSlice = Buffer.from(new Uint8Array(mod.getMemory().buffer, 0, dataSentinelBytes.length)).toString('utf8');
+        assert.equal(memSlice, dataSentinel);
+
+        // 4. index.html ?v= hashes the patched app_bg.wasm (not unpatched).
+        const patchedHash = sha256_16(join(ws.out, 'app_bg.wasm'));
+        assert.notEqual(patchedHash, unpatchedHash);
+        const html = readFileSync(join(ws.out, 'index.html'), 'utf8');
+        assert.ok(html.includes(`await init({ module_or_path: './app_bg.wasm?v=${patchedHash}' });`), html);
+        assert.ok(!html.includes(unpatchedHash), html);
+
+        // 5. Corrupt app_bg.wasm fails loudly and leaves existing $out completely untouched.
+        const goodAppJs = readFileSync(join(ws.out, 'app.js'), 'utf8');
+        const goodAppWasm = readFileSync(join(ws.out, 'app_bg.wasm'));
+        writeFileSync(unpatchedWasmPath, Buffer.from('\x00asm\x01\x00\x00\x00\x02\x05\x01', 'latin1'));
+        assert.throws(
+            () => execFileSync('bash', [SCRIPT, 'demo', '--out', ws.out], {
+                cwd: ws.dir,
+                env: ws.env,
+                stdio: 'pipe',
+            }),
+            /truncated wasm section|invalid wasm/,
+        );
+        assert.equal(readFileSync(join(ws.out, 'app.js'), 'utf8'), goodAppJs);
+        assert.deepEqual(readFileSync(join(ws.out, 'app_bg.wasm')), goodAppWasm);
+    } finally {
+        rmSync(ws.dir, { recursive: true, force: true });
+    }
+});
+
+test('Python unit test suite scripts/web_build_snippets_tests.py passes', () => {
+    const python = process.env.PYTHON || 'python3';
+    const pyTests = resolve(fileURLToPath(new URL('./web_build_snippets_tests.py', import.meta.url)));
+    execFileSync(python, ['-m', 'unittest', '-v', pyTests], { stdio: 'pipe' });
 });
