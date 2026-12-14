@@ -1716,7 +1716,6 @@ checksum = "6ea2d84b969582b4b1864a92dc5d27cd2b77b622a8d79306834f1be5ba20d84b"
 dependencies = [
  "cfg-if",
  "crunchy",
- "num-traits",
  "zerocopy 0.8.63",
 ]
 
@@ -2739,9 +2738,7 @@ dependencies = [
  "bit-set 0.10.0",
  "bitflags 2.13.2",
  "cfg-if",
- "cfg_aliases",
  "codespan-reporting",
- "half",
  "hashbrown",
  "indexmap",
  "libm",
@@ -4429,10 +4426,10 @@ version = "0.0.1"
 dependencies = [
  "icu_normalizer",
  "js-sys",
- "miniz_oxide 0.9.1",
  "procwatch",
  "pulldown-cmark",
  "rune",
+ "rune-core",
  "rune-headless",
  "rune-highlights",
  "rune-mermaid",
@@ -4738,7 +4735,6 @@ dependencies = [
  "icu_segmenter",
  "js-sys",
  "libc",
- "miniz_oxide 0.9.1",
  "objc2",
  "objc2-core-foundation",
  "objc2-core-graphics",
@@ -6545,7 +6541,6 @@ dependencies = [
  "block2",
  "bytemuck",
  "cfg-if",
- "cfg_aliases",
  "glow",
  "glutin_wgl_sys",
  "gpu-allocator",

@@ -115,6 +115,7 @@ pub mod common;
 pub mod compact;
 pub mod diagnostic_filter;
 pub mod error;
+pub mod f16;
 pub mod front;
 pub mod ir;
 pub mod keywords;
