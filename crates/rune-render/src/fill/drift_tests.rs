@@ -63,13 +63,16 @@ fn zero_masks_and_unavailable_are_distinguishable_from_exact_agreement() {
     ]);
     atlas.outlines.drain_dirty_rects(|_, _, _, _, _| {});
     crate::Renderer::release_cpu_outlines(&mut atlas, false);
-    if cfg!(target_vendor = "apple") || super::fill_drift_enabled() {
+    if cfg!(target_vendor = "apple")
+        || super::fill_drift_enabled()
+        || rune_text::fill_bench::is_recording()
+    {
         assert_eq!(atlas.outlines.backing(), rune_text::OutlineBacking::Cpu);
     } else {
         assert_eq!(
             atlas.outlines.backing(),
             rune_text::OutlineBacking::Gpu,
-            "release_cpu_outlines must still switch to OutlineBacking::Gpu in #[cfg(test)] when RUNE_FILL_DRIFT is unset",
+            "release_cpu_outlines must still switch to OutlineBacking::Gpu in #[cfg(test)] when RUNE_FILL_DRIFT and RUNE_FILL_RECORD are unset",
         );
     }
 }
@@ -93,7 +96,16 @@ fn fill_drift_after_outline_release_reports_unavailable_regenerates_clean_and_ca
     let Some((device, queue)) = real_test_device_and_queue() else {
         return;
     };
-    let mut renderer = crate::Renderer::new(&device, crate::OFFSCREEN_FORMAT);
+    // Explicitly request Windfoil (`classic = false`) so macOS does not start in `Uber::Classic`
+    // (`Support::Untried`, which fills masks on CPU instead of queueing GPU fills), and check
+    // Windfoil availability before rasterizing.
+    let Ok(mut renderer) = crate::Renderer::try_create(&device, crate::OFFSCREEN_FORMAT, false)
+    else {
+        return;
+    };
+    if !matches!(renderer.uber, crate::variant::Uber::Windfoil { .. }) {
+        return;
+    }
     // Force hardware GPU FillPass path even on software CI adapters (WARP / lavapipe) while
     // skipping only `wgpu::Backend::Noop` above.
     renderer.set_software_adapter_for_test(false);
@@ -128,9 +140,6 @@ fn fill_drift_after_outline_release_reports_unavailable_regenerates_clean_and_ca
         false,
         true,
     );
-    if !matches!(renderer.uber, crate::variant::Uber::Windfoil { .. }) {
-        return;
-    }
     assert_eq!(text.atlas.outlines.backing(), rune_text::OutlineBacking::Cpu);
 
     let retained = renderer.fill_drift(&device, &queue, &text.atlas);

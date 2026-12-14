@@ -291,6 +291,13 @@ impl TextSystem {
     }
 
     pub(crate) fn reconstruct_gpu_mask_at(&self, key: &GlyphKey, g: crate::atlas::AtlasGlyph, at: [u32; 2]) -> Option<Vec<u8>> {
+        let smoothing = smoothing_from_key_tag(key.apple())?;
+        if gpu_mask_needs_cg_hint(key.apple())
+            && (smoothing != self.smoothing
+                || self.apple.pipeline() != smoothing.pipeline_with_user_smoothing(true))
+        {
+            return None;
+        }
         let blob = self.mask_font_blob(key.font)?;
         let coords: &[i16] = self
             .outline_coords

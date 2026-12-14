@@ -96,17 +96,22 @@ fn gpu_fills_skips_dropped_cpu_outlines_and_counts_unavailable() {
 
 #[test]
 fn gpu_fills_reconstructed_matches_retained_at_nonzero_shelf_coords_and_settled_gpu_mask() {
-    // Two distinct font sizes force multiple atlas shelves so filled glyphs span non-zero [x, y].
+    // Pack > 2,048 horizontal texels of wide glyphs so `Shelf::alloc` genuinely wraps onto
+    // shelf 1+ (`y > 1`), then add small glyphs so both large and small masks land at `x > 1, y > 1`.
+    const WIDE: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
     let mut ts = setup_windfoil_text(&[
-        (14.0, "Shelf row one: ABCDEFGHIJKLMNOPQRSTUVWXYZ 0123456789"),
-        (26.0, "Shelf row two: abcdefghijklmnopqrstuvwxyz !@#%&?"),
+        (64.0, WIDE),
+        (72.0, WIDE),
+        (80.0, WIDE),
+        (15.0, "Wrapped shelf check abcdefghijklmnopqrstuvwxyz !@#%&?"),
     ]);
 
     let (retained, retained_unavailable) = ts.atlas.gpu_fills_with_unavailable();
     assert_eq!(retained_unavailable, 0);
+    let max_y = retained.iter().map(|(_, [_, y, _, _], _)| *y).max().unwrap_or(0);
     assert!(
         retained.iter().any(|(_, [x, y, _, _], _)| *x > 1 && *y > 1),
-        "test must exercise masks placed at non-zero shelf [x, y] coordinates",
+        "test must exercise masks wrapped onto shelf 1+ with non-zero [x, y] (max_y={max_y})",
     );
     let retained_map = to_mask_map(retained);
 
@@ -173,4 +178,62 @@ fn gpu_fills_reconstructed_matches_retained_at_nonzero_shelf_coords_and_settled_
     let (with_orphan, orphan_unavailable) = ts.gpu_fills_reconstructed();
     assert_eq!(orphan_unavailable, 1);
     assert_eq!(to_mask_map(with_orphan), retained_map);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn settled_windfoil_gpu_masks_report_unavailable_after_switching_smoothing_mode() {
+    let mut ts = TextSystem::default();
+    let _ = ts.set_respect_user_font_smoothing(false);
+    ts.set_font_smoothing(FontSmoothing::Windfoil);
+    ts.atlas.outlines.set_support(outline::Support::Drawn);
+
+    let style = TextStyle::new(14.0, 400.0);
+    let layout = ts.layout_rich("Windfoil CG hint parity 012345", &[], style, 1.0, None);
+    let mut quads = Vec::new();
+    ts.glyphs_for_layout(&layout, 1.0, [0.0, 0.0], true, &mut quads);
+    assert!(!ts.atlas.take_fills().is_empty());
+
+    let (retained, retained_unavail) = ts.atlas.gpu_fills_with_unavailable();
+    assert_eq!(retained_unavail, 0);
+    let windfoil_count = retained.len();
+    assert!(windfoil_count > 0);
+    let retained_map = to_mask_map(retained);
+
+    // Promote Windfoil entries to settled `Residency::GpuMask`.
+    ts.atlas.outlines.drain_dirty_rects(|_, _, _, _, _| {});
+    assert!(!ts.atlas.outlines.set_backing(OutlineBacking::Gpu));
+    ts.atlas.set_backing(crate::AtlasBacking::Gpu);
+    let mut i = 1u32;
+    while ts.atlas.outlines.rows() <= outline::OutlineStore::MIN_ROWS {
+        assert_ne!(
+            ts.atlas
+                .outlines
+                .hint([f64::from(i), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+            0,
+        );
+        i += 1;
+    }
+    ts.atlas.outlines.drain_dirty_rects(|_, _, _, _, _| {});
+    ts.rest();
+    assert_eq!(ts.atlas.outlines.rows(), 0);
+    assert!(ts.atlas.has_gpu_masks());
+
+    // While still in `FontSmoothing::Windfoil`, reconstruction matches bit-for-bit.
+    let (same_mode, same_unavail) = ts.gpu_fills_reconstructed();
+    assert_eq!(same_unavail, 0);
+    assert_eq!(to_mask_map(same_mode), retained_map);
+
+    // Switching to `FontSmoothing::WindfoilChromium` changes `self.apple` to `UNSMOOTHED`:
+    // settled `Windfoil` `GpuMask`s must report `unavailable` rather than reconstructing with
+    // mismatched CoreGraphics dilation, and switching back restores exact reconstruction.
+    ts.set_font_smoothing(FontSmoothing::WindfoilChromium);
+    let (switched, switched_unavail) = ts.gpu_fills_reconstructed();
+    assert!(switched.is_empty());
+    assert_eq!(switched_unavail, windfoil_count);
+
+    ts.set_font_smoothing(FontSmoothing::Windfoil);
+    let (restored, restored_unavail) = ts.gpu_fills_reconstructed();
+    assert_eq!(restored_unavail, 0);
+    assert_eq!(to_mask_map(restored), retained_map);
 }
