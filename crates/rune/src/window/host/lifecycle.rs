@@ -770,7 +770,7 @@ impl Host {
     }
 
     fn give_back(&mut self, all: bool) {
-        self.give_back_with_warning(all, false); #[cfg(target_os = "macos")] self.on_macos_drawable_rest(all);
+        self.give_back_with_warning(all, false); #[cfg(target_os = "macos")] { self.on_macos_drawable_rest(all); crate::platform::macos::launch::on_idle_rest(all, !self.idle, self.app.rt().scrolling(), !self.after_presented.is_empty() || self.app.rt().has_pending_after_presented()); }
     }
 
     pub(in crate::window) fn give_back_with_warning(&mut self, all: bool, memory_warning: bool) {

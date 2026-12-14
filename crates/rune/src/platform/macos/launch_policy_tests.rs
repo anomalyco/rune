@@ -372,3 +372,154 @@ fn vendored_winit_macos_view_defers_input_context_and_patch_is_synced() {
         );
     }
 }
+
+#[test]
+fn launch_role_state_defers_demotion_while_active_unfocused_and_demotes_at_idle_rest() {
+    let idle = LaunchActivity::default();
+
+    // Active launch keeps foreground role and never demotes.
+    let mut state = LaunchRoleState::Unraised;
+    assert!(!state.is_pending());
+    assert!(step_launch_role(&mut state, LaunchRoleEvent::Promoted).is_empty());
+    assert_eq!(state, LaunchRoleState::Raised);
+    assert!(state.is_pending());
+    let eff: Vec<_> = step_launch_role(&mut state, LaunchRoleEvent::LaunchFinished)
+        .into_iter()
+        .collect();
+    assert_eq!(eff, vec![LaunchRoleEffect::ArmPostLaunchCheck]);
+    assert_eq!(state, LaunchRoleState::Checking);
+    // Duplicate LaunchFinished does not re-arm the check timer.
+    assert!(step_launch_role(&mut state, LaunchRoleEvent::LaunchFinished).is_empty());
+    assert!(
+        step_launch_role(
+            &mut state,
+            LaunchRoleEvent::PostLaunchCheck { is_active: true, activity: idle },
+        )
+        .is_empty()
+    );
+    assert_eq!(state, LaunchRoleState::KeptForeground);
+    assert!(!state.is_pending());
+
+    // Static or windowless inactive launch with no continuous work demotes at PostLaunchCheck.
+    let mut static_bg = LaunchRoleState::Unraised;
+    step_launch_role(&mut static_bg, LaunchRoleEvent::Promoted);
+    step_launch_role(&mut static_bg, LaunchRoleEvent::LaunchFinished);
+    // Pre-grace IdleRest while Checking waits for PostLaunchCheck so AppKit finishes activation.
+    assert!(
+        step_launch_role(
+            &mut static_bg,
+            LaunchRoleEvent::IdleRest { is_active: false, activity: idle },
+        )
+        .is_empty()
+    );
+    assert_eq!(static_bg, LaunchRoleState::Checking);
+    let eff: Vec<_> = step_launch_role(
+        &mut static_bg,
+        LaunchRoleEvent::PostLaunchCheck { is_active: false, activity: idle },
+    )
+    .into_iter()
+    .collect();
+    assert_eq!(eff, vec![LaunchRoleEffect::Demote]);
+    assert_eq!(static_bg, LaunchRoleState::Demoted);
+    assert!(!static_bg.is_pending());
+
+    // Every active-work signal defers demotion past PostLaunchCheck until true IdleRest.
+    let active_cases = [
+        LaunchActivity { active_frames: true, ..idle },
+        LaunchActivity { scrolling: true, ..idle },
+        LaunchActivity { after_presented: true, ..idle },
+        LaunchActivity { perf_probe: true, ..idle },
+    ];
+    for active_work in active_cases {
+        assert!(active_work.keeps_foreground_qos());
+        let mut s = LaunchRoleState::Unraised;
+        step_launch_role(&mut s, LaunchRoleEvent::Promoted);
+        step_launch_role(&mut s, LaunchRoleEvent::LaunchFinished);
+        assert!(
+            step_launch_role(
+                &mut s,
+                LaunchRoleEvent::PostLaunchCheck { is_active: false, activity: active_work },
+            )
+            .is_empty(),
+            "active unfocused work {active_work:?} must defer demotion instead of dropping to E-cores"
+        );
+        assert_eq!(s, LaunchRoleState::DeferredUntilRest);
+        assert!(s.is_pending());
+
+        // IdleRest on one window while work is still active (e.g. another window scrolling or
+        // RUNE_PERF=1) keeps DeferredUntilRest without demoting.
+        assert!(
+            step_launch_role(
+                &mut s,
+                LaunchRoleEvent::IdleRest { is_active: false, activity: active_work },
+            )
+            .is_empty()
+        );
+        assert_eq!(s, LaunchRoleState::DeferredUntilRest);
+
+        // Once continuous work stops and the window enters IdleRest while inactive, demote once.
+        let eff: Vec<_> = step_launch_role(
+            &mut s,
+            LaunchRoleEvent::IdleRest { is_active: false, activity: idle },
+        )
+        .into_iter()
+        .collect();
+        assert_eq!(eff, vec![LaunchRoleEffect::Demote]);
+        assert_eq!(s, LaunchRoleState::Demoted);
+        assert!(!s.is_pending());
+
+        // Subsequent IdleRest events are idempotent no-ops.
+        assert!(
+            step_launch_role(
+                &mut s,
+                LaunchRoleEvent::IdleRest { is_active: false, activity: idle },
+            )
+            .is_empty()
+        );
+    }
+
+    // Becoming active while DeferredUntilRest hands ownership to AppKit without demoting.
+    let mut activated = LaunchRoleState::Unraised;
+    step_launch_role(&mut activated, LaunchRoleEvent::Promoted);
+    step_launch_role(&mut activated, LaunchRoleEvent::LaunchFinished);
+    step_launch_role(
+        &mut activated,
+        LaunchRoleEvent::PostLaunchCheck {
+            is_active: false,
+            activity: LaunchActivity { scrolling: true, ..idle },
+        },
+    );
+    assert_eq!(activated, LaunchRoleState::DeferredUntilRest);
+    assert!(
+        step_launch_role(
+            &mut activated,
+            LaunchRoleEvent::IdleRest { is_active: true, activity: idle },
+        )
+        .is_empty()
+    );
+    assert_eq!(activated, LaunchRoleState::KeptForeground);
+    assert!(!activated.is_pending());
+
+    // Unraised state ignores LaunchFinished / IdleRest.
+    let mut unraised = LaunchRoleState::Unraised;
+    assert!(step_launch_role(&mut unraised, LaunchRoleEvent::LaunchFinished).is_empty());
+    assert!(
+        step_launch_role(
+            &mut unraised,
+            LaunchRoleEvent::IdleRest { is_active: false, activity: idle },
+        )
+        .is_empty()
+    );
+    assert_eq!(unraised, LaunchRoleState::Unraised);
+}
+
+#[test]
+fn perf_probe_enabled_matches_explicit_one_only() {
+    assert!(perf_probe_enabled(Some("1")));
+    assert!(perf_probe_enabled(Some(" 1 ")));
+    assert!(!perf_probe_enabled(None));
+    assert!(!perf_probe_enabled(Some("")));
+    assert!(!perf_probe_enabled(Some("0")));
+    assert!(!perf_probe_enabled(Some("true")));
+    assert!(ACTIVE_QOS_QUIET_WINDOW < std::time::Duration::from_secs(1));
+}

@@ -63,8 +63,9 @@ pub(crate) fn should_parallel_launch_for(
 /// even when [`should_parallel_launch`] is `false`: promoting the task role and main-thread QoS
 /// on the main thread makes zero off-thread AppKit or SkyLight calls, keeping `main()`, storage
 /// startup, GPU prewarm, and early `NSApplication.shared` off Apple Silicon efficiency cores
-/// (`TASK_DEFAULT_APPLICATION`). `launch::settle` demotes the role back 1 second later if the
-/// app stayed inactive (`open -g`, `open -j`, or focus taken elsewhere).
+/// (`TASK_DEFAULT_APPLICATION`). `launch::settle` keeps the foreground role across active continuous frames,
+/// scrolling, `after_presented` chains, and `RUNE_PERF=1` probes, and demotes back once inactive
+/// at idle rest (`open -g`, `open -j`, or after motion stops).
 #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
 pub(crate) const fn should_promote_foreground(_is_bundled: bool, takes_activation: bool) -> bool {
     takes_activation
@@ -164,6 +165,157 @@ impl LaunchActivation {
     /// Value to pass to winit's `EventLoopBuilderExtMacOS::with_activate_ignoring_other_apps`.
     pub(crate) const fn activate_ignoring_other_apps(self) -> bool {
         !self.inactive
+    }
+}
+
+/// Maximum elapsed time since the last active frame (`!idle`, scrolling, or `after_presented`)
+/// that still counts as continuous motion during macOS post-launch and idle-rest QoS checks
+/// (`900 ms` — strictly below both `PRESSED_AFTER = 1 s` and `REST_AFTER = 2 s` so a genuinely
+/// idle window passes the quiet window cleanly while active 1.2–120 Hz motion and multi-window
+/// updates stay on performance cores).
+pub(crate) const ACTIVE_QOS_QUIET_WINDOW: std::time::Duration =
+    std::time::Duration::from_millis(900);
+
+/// Snapshot of live frame/benchmark activity used to decide whether an inactive macOS process
+/// should keep its launch foreground scheduling role (`TASK_FOREGROUND_APPLICATION` +
+/// `QOS_CLASS_USER_INTERACTIVE`) across active motion instead of demoting onto efficiency cores.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LaunchActivity {
+    /// Any window has continuous active frames (`!host.idle`) within [`ACTIVE_QOS_QUIET_WINDOW`].
+    pub(crate) active_frames: bool,
+    /// Any window is actively scrolling (`rt.scrolling()`) within [`ACTIVE_QOS_QUIET_WINDOW`].
+    pub(crate) scrolling: bool,
+    /// Any window has an active `Tx::after_presented` chain in flight or queued.
+    pub(crate) after_presented: bool,
+    /// Process was launched with `RUNE_PERF=1` performance measurement enabled.
+    pub(crate) perf_probe: bool,
+}
+
+impl LaunchActivity {
+    /// Whether the process currently has active continuous presentation or benchmark work that
+    /// must remain on Apple Silicon performance cores even while unfocused.
+    #[inline]
+    pub(crate) const fn keeps_foreground_qos(self) -> bool {
+        self.active_frames || self.scrolling || self.after_presented || self.perf_probe
+    }
+}
+
+/// Whether `RUNE_PERF` requests keeping performance-core QoS active (`RUNE_PERF=1`).
+#[inline]
+pub(crate) fn perf_probe_enabled(raw: Option<&str>) -> bool {
+    raw.is_some_and(|v| v.trim() == "1")
+}
+
+/// Explicit lifecycle state for macOS launch foreground scheduling promotion
+/// (`TASK_FOREGROUND_APPLICATION` + `QOS_CLASS_USER_INTERACTIVE`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum LaunchRoleState {
+    /// Launch did not raise task role or main-thread QoS.
+    #[default]
+    Unraised,
+    /// Launch promoted foreground scheduling and is waiting for AppKit to finish launching.
+    Raised,
+    /// One-shot post-launch grace check (`1 s`) has been armed; suppresses duplicate timers.
+    Checking,
+    /// App stayed inactive after launch, but continuous active frames, scrolling,
+    /// `after_presented`, or `RUNE_PERF=1` deferred demotion until idle rest (`GiveBackUnused` /
+    /// `GiveBackAll` with no active continuous work).
+    DeferredUntilRest,
+    /// App became active (`NSRunningApplication::isActive()`): AppKit owns the foreground role.
+    KeptForeground,
+    /// Prior task role (`TASK_DEFAULT_APPLICATION`) and main-thread QoS were restored once
+    /// inactive and idle.
+    Demoted,
+}
+
+impl LaunchRoleState {
+    /// Whether launch-promoted scheduling still awaits a post-launch or idle-rest decision.
+    #[inline]
+    pub(crate) const fn is_pending(self) -> bool {
+        matches!(self, Self::Raised | Self::Checking | Self::DeferredUntilRest)
+    }
+}
+
+/// Events driving [`LaunchRoleState`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LaunchRoleEvent {
+    /// `promote_foreground()` raised Mach task role and/or main-thread QoS.
+    Promoted,
+    /// Event-loop turn observed `!launching()` (AppKit finished launching).
+    LaunchFinished,
+    /// One-shot post-launch grace check (`1 s` after `LaunchFinished`) observed AppKit activation
+    /// and current continuous frame/benchmark activity.
+    PostLaunchCheck {
+        is_active: bool,
+        activity: LaunchActivity,
+    },
+    /// A window entered idle or unseen rest (`RestEffect::GiveBackUnused` or `GiveBackAll`).
+    IdleRest {
+        is_active: bool,
+        activity: LaunchActivity,
+    },
+}
+
+/// Side effect returned by [`step_launch_role`] for `platform::macos::launch` to execute.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LaunchRoleEffect {
+    /// Arm the one-shot post-launch grace check (`1 s` after AppKit finishes launching).
+    ArmPostLaunchCheck,
+    /// Restore prior Mach task role (`TASK_DEFAULT_APPLICATION`) and main-thread QoS.
+    Demote,
+}
+
+/// Pure transition function for [`LaunchRoleState`].
+///
+/// - Never demotes an active app (`is_active == true` transitions to [`LaunchRoleState::KeptForeground`]).
+/// - Never demotes an inactive app while continuous frames, scrolling, `after_presented`, or
+///   `RUNE_PERF=1` are active (`PostLaunchCheck` transitions to [`LaunchRoleState::DeferredUntilRest`]).
+/// - Demotes cleanly once inactive and truly idle: either at `PostLaunchCheck` (for static or
+///   windowless inactive launches) or on `IdleRest` (`GiveBackUnused` / `GiveBackAll`) once all
+///   continuous work has ceased.
+pub(crate) fn step_launch_role(
+    state: &mut LaunchRoleState,
+    event: LaunchRoleEvent,
+) -> crate::machine::Effects<LaunchRoleEffect> {
+    use crate::machine::Effects;
+    use LaunchRoleEffect as Eff;
+    use LaunchRoleEvent as Ev;
+    use LaunchRoleState as St;
+
+    match (*state, event) {
+        (St::Unraised, Ev::Promoted) => {
+            *state = St::Raised;
+            Effects::none()
+        }
+        (St::Raised, Ev::LaunchFinished) => {
+            *state = St::Checking;
+            Effects::one(Eff::ArmPostLaunchCheck)
+        }
+        (St::Checking, Ev::PostLaunchCheck { is_active: true, .. })
+        | (St::DeferredUntilRest, Ev::IdleRest { is_active: true, .. }) => {
+            *state = St::KeptForeground;
+            Effects::none()
+        }
+        (St::Checking, Ev::PostLaunchCheck { is_active: false, activity }) => {
+            if activity.keeps_foreground_qos() {
+                *state = St::DeferredUntilRest;
+                Effects::none()
+            } else {
+                *state = St::Demoted;
+                Effects::one(Eff::Demote)
+            }
+        }
+        (St::DeferredUntilRest, Ev::IdleRest { is_active: false, activity }) => {
+            if activity.keeps_foreground_qos() {
+                Effects::none()
+            } else {
+                *state = St::Demoted;
+                Effects::one(Eff::Demote)
+            }
+        }
+        // Ignore stale, duplicate, or pre-grace idle notifications (`Raised`/`Checking` wait for
+        // `PostLaunchCheck` so AppKit finishes launch activation before any demotion).
+        _ => Effects::none(),
     }
 }
 
