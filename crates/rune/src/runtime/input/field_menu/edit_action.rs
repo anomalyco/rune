@@ -93,7 +93,7 @@ impl RuntimeCore {
         match action {
             EditAction::Copy => {
                 if self.focused_input().is_some() {
-                    if !self.can_perform_edit_action(app, EditAction::Copy) {
+                    if !self.can_perform_edit_action_impl(app, EditAction::Copy) {
                         return false;
                     }
                     let mut tx = self.transaction(app);
@@ -114,7 +114,7 @@ impl RuntimeCore {
                 }
             }
             EditAction::Cut => {
-                if !self.can_perform_edit_action(app, EditAction::Cut) {
+                if !self.can_perform_edit_action_impl(app, EditAction::Cut) {
                     return false;
                 }
                 let mut tx = self.transaction(app);
@@ -139,7 +139,7 @@ impl RuntimeCore {
             }
             EditAction::SelectAll => {
                 if self.focused_input().is_some() {
-                    if !self.can_perform_edit_action(app, EditAction::SelectAll) {
+                    if !self.can_perform_edit_action_impl(app, EditAction::SelectAll) {
                         return false;
                     }
                     let ev = KeyEvent {
@@ -176,7 +176,7 @@ impl RuntimeCore {
                 }
             }
             EditAction::Undo | EditAction::Redo => {
-                if !self.can_perform_edit_action(app, action) {
+                if !self.can_perform_edit_action_impl(app, action) {
                     return false;
                 }
                 let mut tx = self.transaction(app);

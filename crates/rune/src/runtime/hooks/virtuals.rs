@@ -71,6 +71,97 @@ pub(in crate::runtime) struct VirtualHooks {
 
 static VIRTUAL_HOOK: HookSlot<VirtualHooks> = HookSlot::new();
 
+#[allow(clippy::too_many_arguments)]
+fn window_tree_fn(
+    m: &mut Measurement<'_>,
+    el: &mut El,
+    parent: &str,
+    index: usize,
+    scroll: Option<ScrollCtx<'_>>,
+    tx: &Tx,
+    force_all: bool,
+    bounds_xy: (f32, f32),
+    inert: bool,
+    disabled: bool,
+    selection_off: bool,
+    freeze_while_selected: bool,
+    in_secure: bool,
+    group: Option<&str>,
+    parent_sx: bool,
+    keep_windows: bool,
+    in_region: bool,
+) {
+    m.window_tree_impl(
+        el,
+        parent,
+        index,
+        scroll,
+        tx,
+        force_all,
+        bounds_xy,
+        inert,
+        disabled,
+        selection_off,
+        freeze_while_selected,
+        in_secure,
+        group,
+        parent_sx,
+        keep_windows,
+        in_region,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn window_tree_inner_fn(
+    m: &mut Measurement<'_>,
+    el: &mut El,
+    parent: &str,
+    index: usize,
+    scroll: Option<ScrollCtx<'_>>,
+    tx: &Tx,
+    force_all: bool,
+    bounds_xy: (f32, f32),
+    inert: bool,
+    disabled: bool,
+    selection_off: bool,
+    freeze_while_selected: bool,
+    in_secure: bool,
+    group: Option<&str>,
+    parent_sx: bool,
+    keep_windows: bool,
+    in_region: bool,
+    parent_flow: crate::el::Flow,
+) {
+    m.window_tree_inner_impl(
+        el,
+        parent,
+        index,
+        scroll,
+        tx,
+        force_all,
+        bounds_xy,
+        inert,
+        disabled,
+        selection_off,
+        freeze_while_selected,
+        in_secure,
+        group,
+        parent_sx,
+        keep_windows,
+        in_region,
+        parent_flow,
+    );
+}
+
+fn measure_virtuals_fn(
+    m: &mut Measurement<'_>,
+    nodes: &[Node],
+    pin_bottom: bool,
+    tx: Option<&Tx>,
+) -> bool {
+    m.measure_virtuals_impl(nodes, pin_bottom, tx)
+}
+
 fn virtual_frame_begins_impl(
     virtuals: &mut HashMap<String, crate::el::virtual_list::VirtualList>,
 ) {
@@ -92,9 +183,9 @@ pub(crate) fn register_virtual() {
 #[inline(never)]
 fn register_virtual_cold() {
     VIRTUAL_HOOK.register(VirtualHooks {
-        window_tree: Measurement::window_tree_impl,
-        window_tree_inner: Measurement::window_tree_inner_impl,
-        measure_virtuals: Measurement::measure_virtuals_impl,
+        window_tree: window_tree_fn,
+        window_tree_inner: window_tree_inner_fn,
+        measure_virtuals: measure_virtuals_fn,
         frame_begins: virtual_frame_begins_impl,
         report_visible_rows: RuntimeCore::report_visible_rows_impl,
         queue_reveal_selected: RuntimeCore::queue_reveal_selected_impl,

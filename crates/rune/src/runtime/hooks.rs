@@ -35,9 +35,15 @@ pub(crate) use edit::edit;
 pub(crate) use edit::{
     a11y_edit_replace, a11y_edit_select, a11y_edit_set_value, a11y_field_display_misspelled,
     a11y_field_display_misspelled_in_bands, a11y_split_lines_for_spelling,
-    a11y_split_lines_for_spelling_with, host_ime, ime_blur_cleanup, ime_take_direct_commit,
-    ime_take_key_commands, key_commands_from_macos_selectors, register_edit, spell_revision,
-    sync_ime,
+    a11y_split_lines_for_spelling_with, register_edit, spell_revision,
+};
+#[cfg_attr(
+    any(target_arch = "wasm32", target_os = "ios", target_os = "android"),
+    allow(unused_imports)
+)]
+pub(crate) use edit::{
+    host_ime, ime_blur_cleanup, ime_take_direct_commit, ime_take_key_commands,
+    key_commands_from_macos_selectors, sync_ime,
 };
 pub(in crate::runtime) use edit::{
     single_line_scroll, spell_misspelled_at, spell_pause_state_sig, spell_pause_tick,
@@ -59,9 +65,12 @@ pub(crate) use paint::native_view::native_view_paint_hook_registered;
 pub(crate) use paint::native_view::register_native_view_paint;
 pub(crate) use selection::register_selection;
 pub(crate) use shader::{
-    apply_prewarm_shaders, flush_element_shader_statuses, register_shader, set_element_shaders,
-    set_prewarm_shaders, set_sync_element_shaders, watch_element_shaders,
+    flush_element_shader_statuses, register_shader, set_sync_element_shaders, watch_element_shaders,
 };
+#[cfg_attr(target_arch = "wasm32", allow(unused_imports))]
+pub(crate) use shader::{apply_prewarm_shaders, set_prewarm_shaders};
+#[cfg_attr(not(target_os = "windows"), allow(unused_imports))]
+pub(crate) use shader::set_element_shaders;
 pub(in crate::runtime) use shader::emit_element_shader_layer;
 #[cfg(test)]
 pub(in crate::runtime) use shader::shader;

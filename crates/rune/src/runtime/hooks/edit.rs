@@ -19,10 +19,8 @@ use crate::a11y::text::runs::Line;
 use crate::edit::EditOutcome;
 use crate::el::{EditFn, InputSpec, Tx};
 use crate::runtime::semantic::{SemanticHost, SemanticView};
-use crate::runtime::{
-    AppDriver, HashMap, KeyboardEdit, KeyboardTarget, RuntimeCore, field_menu, frame, paint,
-    selection,
-};
+use crate::runtime::app_ime::{KeyboardEdit, KeyboardTarget};
+use crate::runtime::{AppDriver, HashMap, RuntimeCore, field_menu, frame, paint, selection};
 
 /// Dispatch table for text-field editing, spellcheck, IME, field context menus, and field paint.
 #[allow(clippy::type_complexity)]

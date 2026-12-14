@@ -4,9 +4,8 @@ use super::edit;
 use crate::KeyEvent;
 use crate::edit::EditOutcome;
 use crate::el::{EditFn, Tx};
-use crate::runtime::{
-    AppDriver, KeyboardEdit, KeyboardTarget, RuntimeCore, field_menu, frame, paint, selection,
-};
+use crate::runtime::app_ime::{KeyboardEdit, KeyboardTarget};
+use crate::runtime::{AppDriver, RuntimeCore, field_menu, frame, paint, selection};
 
 impl RuntimeCore {
     #[inline]
