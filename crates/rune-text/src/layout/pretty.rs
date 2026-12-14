@@ -28,9 +28,8 @@ static SEGMENTER_INITS: AtomicUsize = AtomicUsize::new(0);
 ///
 /// Mirrors `parley_engine`'s `line_segmenter_impl`: uses ICU4X's compiled Thai/Lao/Khmer/Burmese
 /// line dictionaries on every target where `rune-text` enables `parley/complex-scripts` (Linux,
-/// iOS, Android, non-browser wasm32, or `feature = "segmenter-dictionaries"`) or
-/// `parley_engine/line-dictionaries` (Windows), and the rule-based non-complex segmenter on macOS
-/// and browser wasm32 without `segmenter-dictionaries`.
+/// iOS, Android, non-browser wasm32, or `feature = "segmenter-dictionaries"`), and the rule-based
+/// non-complex segmenter on Windows, macOS, and browser wasm32 without `segmenter-dictionaries`.
 fn line_segmenter() -> LineSegmenterBorrowed<'static> {
     *LINE_SEGMENTER.get_or_init(|| {
         #[cfg(test)]
@@ -41,14 +40,22 @@ fn line_segmenter() -> LineSegmenterBorrowed<'static> {
 
 #[cfg(any(
     feature = "segmenter-dictionaries",
-    not(any(all(target_arch = "wasm32", target_os = "unknown"), target_os = "macos")),
+    not(any(
+        all(target_arch = "wasm32", target_os = "unknown"),
+        target_os = "macos",
+        target_os = "windows",
+    )),
 ))]
 fn build_line_segmenter() -> LineSegmenterBorrowed<'static> {
     LineSegmenter::new_dictionary(LineBreakOptions::default())
 }
 
 #[cfg(all(
-    any(all(target_arch = "wasm32", target_os = "unknown"), target_os = "macos"),
+    any(
+        all(target_arch = "wasm32", target_os = "unknown"),
+        target_os = "macos",
+        target_os = "windows",
+    ),
     not(feature = "segmenter-dictionaries"),
 ))]
 fn build_line_segmenter() -> LineSegmenterBorrowed<'static> {

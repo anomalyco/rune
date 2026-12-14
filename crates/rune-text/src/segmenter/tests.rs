@@ -641,6 +641,117 @@ mod win32_live {
             assert_eq!(mixed_parts.concat(), mixed);
         }
     }
+
+    #[test]
+    fn southeast_asian_line_bounds_via_icu_dll() {
+        let samples = [
+            (ComplexLang::Th, "th", "ภาษาไทยเป็นภาษาประจำชาติของประเทศไทย"),
+            (ComplexLang::Lo, "lo", "ພາສາລາວເປັນພາສາທາງການຂອງປະເທດລາວ"),
+            (ComplexLang::Km, "km", "ភាសាខ្មែរជាភាសាផ្លូវការរបស់ប្រទេសកម្ពុជា"),
+            (ComplexLang::My, "my", "မြန်မာဘာသာစကားသည်မြန်မာနိုင်ငံ၏ရုံးသုံးဘာသာစကားဖြစ်သည်"),
+        ];
+
+        for (lang, code, text) in samples {
+            let mut dict_out = Vec::new();
+            super::super::win32::dictionary_words(text, code, &mut dict_out);
+            let state = wait_settled(lang);
+            assert!(
+                matches!(state, LangLoadState::Ready | LangLoadState::Unavailable),
+                "{code}: expected slot to settle, got {state:?}",
+            );
+            if state != LangLoadState::Ready {
+                continue;
+            }
+            assert!(
+                !dict_out.is_empty(),
+                "{code}: expected interior UBRK_LINE dictionary breaks in {text:?}",
+            );
+            for &b in &dict_out {
+                assert!(b > 0 && b < text.len() && text.is_char_boundary(b));
+            }
+
+            let cached = super::super::win32::line_bounds_for_test(text, lang)
+                .expect("cached UBRK_LINE should succeed when icu.dll is ready");
+            let uncached = super::super::win32::line_bounds_uncached_for_test(text, lang)
+                .expect("uncached UBRK_LINE should succeed when icu.dll is ready");
+            assert_eq!(cached, uncached, "{code}: cached and uncached UBRK_LINE must match");
+            assert_eq!(cached.last(), Some(&text.len()));
+            assert!(
+                cached.len() > 1,
+                "{code}: expected multi-segment UBRK_LINE breaks, got {cached:?}",
+            );
+
+            // Alternate between UBRK_WORD and UBRK_LINE iterators on the same thread across lengths.
+            let repeated = text.repeat(4);
+            let long_line = super::super::win32::line_bounds_for_test(&repeated, lang)
+                .expect("repeated UBRK_LINE should succeed");
+            assert_eq!(long_line.last(), Some(&repeated.len()));
+            assert_eq!(slices(&repeated, &long_line).concat(), repeated);
+            let word_ends_after = words(text);
+            assert_eq!(word_ends_after.last(), Some(&text.len()));
+        }
+    }
+
+    #[test]
+    fn parley_wraps_spaceless_sea_paragraphs_at_narrow_width() {
+        let mut ts = crate::TextSystem::default();
+        let style = rune_core::tok::TextStyle::new(15.0, 400.0).lh(22.0);
+        for (lang, label, text) in [
+            (ComplexLang::Th, "Thai", "ภาษาไทยเป็นภาษาประจำชาติของประเทศไทย"),
+            (ComplexLang::Lo, "Lao", "ພາສາລາວເປັນພາສາທາງການຂອງປະເທດລາວ"),
+            (ComplexLang::Km, "Khmer", "ភាសាខ្មែរជាភាសាផ្លូវការរបស់ប្រទេសកម្ពុជា"),
+            (
+                ComplexLang::My,
+                "Burmese",
+                "မြန်မာဘာသာစကားသည်မြန်မာနိုင်ငံ၏ရုံးသုံးဘာသာစကားဖြစ်သည်",
+            ),
+        ] {
+            let layout = ts.layout_blocks_inner(
+                text,
+                &[],
+                &[],
+                &[],
+                style,
+                1.0,
+                Some(60.0),
+                parley::Alignment::Start,
+                false,
+                true,
+            );
+            let state = wait_settled(lang);
+            assert!(
+                matches!(state, LangLoadState::Ready | LangLoadState::Unavailable),
+                "{label}: expected slot to settle, got {state:?}",
+            );
+            if state == LangLoadState::Ready {
+                assert!(
+                    layout.len() >= 2,
+                    "{label}: expected Parley to wrap spaceless text at 60px via icu.dll UBRK_LINE, got {} line(s)",
+                    layout.len(),
+                );
+            }
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn manifest_omits_windows_baked_line_dictionaries_by_default() {
+    let manifest = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"))
+        .expect("read crates/rune-text/Cargo.toml");
+    assert!(
+        manifest.contains(r#"segmenter-dictionaries = ["parley/complex-scripts"]"#),
+        "segmenter-dictionaries must remain opt-in and forward parley/complex-scripts"
+    );
+    let win_section = manifest
+        .split(r#"[target.'cfg(target_os = "windows")'.dependencies]"#)
+        .nth(1)
+        .and_then(|s| s.split("\n[").next())
+        .expect("windows target dependency table");
+    assert!(
+        !win_section.contains("line-dictionaries"),
+        "default Windows build must delegate SEA line breaks to icu.dll instead of linking parley_engine/line-dictionaries"
+    );
 }
 
 #[cfg(target_os = "macos")]
