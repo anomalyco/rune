@@ -896,7 +896,7 @@ fn code_editor_active_line_handles_soft_wrap_folds_and_display_transforms() {
             .first_line(100)
             .folds(&s.folds)
             .on_edit(|st: &mut FoldState| &mut st.code)
-            .on_fold_toggle(|st: &mut FoldState, line, _| toggle_fold(&mut st.folds, line))
+            .on_fold_toggle(|st: &mut FoldState, line, _| { let _ = toggle_fold(&mut st.folds, line); })
             .build(&k)
             .key("ed")
     }
@@ -936,7 +936,7 @@ fn code_editor_active_line_handles_soft_wrap_folds_and_display_transforms() {
     assert_eq!(rt.state.code.selected(), "fn folded() {\n    step_one();\n}\n");
     assert_active_band(&mut rt, &k, line_px, wrapped_rows, 1, &[0, row_104]);
 
-    rt.update(|s, _| toggle_fold(&mut s.folds, 1));
+    rt.update(|s, _| { assert!(toggle_fold(&mut s.folds, 1)); });
     settle(&mut rt);
     assert_active_band(&mut rt, &k, line_px, wrapped_rows + 2, 1, &[wrapped_rows + 1, wrapped_rows + 3]);
     click_point(&mut rt, p_fold_hdr.0, p_fold_hdr.1);
