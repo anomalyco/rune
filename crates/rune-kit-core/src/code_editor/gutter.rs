@@ -479,7 +479,9 @@ pub(super) fn build_gutter(
         .align(Align::End)
         .color(if has_aligned { Color::TRANSPARENT } else { k.c.text_faint })
         .w_full()
-        .by_line();
+        .by_line()
+        .motion(Spring::NONE)
+        .motion_intent(MotionIntent::STEP);
     if has_aligned && plan.total_height > 0.0 {
         numbers = numbers.h(plan.total_height);
     } else if plan.total_height > 0.0 {

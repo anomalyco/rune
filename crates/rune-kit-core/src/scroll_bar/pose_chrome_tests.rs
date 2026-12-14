@@ -516,8 +516,10 @@ fn scroll_view_and_hover_target_certify_once_settled_advance_hold_and_fade_out_a
         rt.wheel_event(
             WheelEvent::new(0.0, 0.0).at(100.0, 100.0).phase(GesturePhase::Ended).precise(true).notch(false),
         );
-        if rt.present_step_pose_headless([280, 220]).is_ok() {
-            cur_clock += 1.0 / 120.0;
+        match rt.present_step_pose_headless([280, 220]) {
+            Ok(_) => cur_clock += 1.0 / 120.0,
+            Err(PoseRejectReason::NoArmedLayer) => {}
+            Err(reason) => panic!("unexpected PoseOnly rejection on 0-delta GesturePhase::Ended: {reason:?}"),
         }
         rt.wheel_event(WheelEvent::new(0.0, -110.0).at(100.0, 100.0).precise(false).notch(true));
         let mut last_changed_clock = cur_clock;

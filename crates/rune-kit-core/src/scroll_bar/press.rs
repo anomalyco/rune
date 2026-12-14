@@ -176,7 +176,13 @@ impl Bar {
                         BarPress::Pages { toward: if y < top { -1 } else { 1 } }
                     } else {
                         let (grab, to) = if on_thumb {
-                            (y - top, at.offset[a])
+                            let travel = len - h;
+                            let exact_top = if at.max[a] > 0.0 && travel > 0.0 {
+                                travel * (at.offset[a] / at.max[a]).clamp(0.0, 1.0)
+                            } else {
+                                top
+                            };
+                            (y - exact_top, at.offset[a])
                         } else {
                             let grab = h / 2.0;
                             let to = offset_along(at, len, y - grab, min_thumb, a, t.pixels);
