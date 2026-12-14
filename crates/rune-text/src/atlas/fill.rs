@@ -46,6 +46,27 @@ impl Fill {
     }
 }
 
+/// Tracks the CoreGraphics [`crate::ApplePipeline`] that rasterized GPU-filled Windfoil masks
+/// currently resident in [`Atlas`], so settled `Residency::GpuMask` reconstruction uses the exact
+/// original pipeline or yields `None` (`unavailable`) when conflicting pipelines coexist.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum CgHintPipeline {
+    #[default]
+    None,
+    Same(crate::ApplePipeline),
+    Mixed,
+}
+
+impl CgHintPipeline {
+    #[inline]
+    pub(crate) const fn exact(self) -> Option<crate::ApplePipeline> {
+        match self {
+            Self::Same(pipeline) => Some(pipeline),
+            Self::None | Self::Mixed => None,
+        }
+    }
+}
+
 /// Where an atlas entry's texels are.
 #[derive(Clone, Copy)]
 pub(crate) enum Residency {
@@ -264,11 +285,37 @@ impl Atlas {
     }
 
     #[inline]
+    pub(super) fn set_outline_fills(&mut self, active: bool) {
+        self.outline_fills = active;
+        if !active {
+            self.cg_hint_pipeline = CgHintPipeline::None;
+        }
+    }
+
+    /// Records the CoreGraphics [`crate::ApplePipeline`] used to rasterize a GPU-filled Windfoil
+    /// mask; transitions to [`CgHintPipeline::Mixed`] if a second, distinct pipeline is observed.
+    #[inline]
+    pub(crate) fn note_cg_hint_pipeline(&mut self, pipeline: crate::ApplePipeline) {
+        self.cg_hint_pipeline = match self.cg_hint_pipeline {
+            CgHintPipeline::None => CgHintPipeline::Same(pipeline),
+            CgHintPipeline::Same(prev) if prev == pipeline => CgHintPipeline::Same(prev),
+            CgHintPipeline::Same(_) | CgHintPipeline::Mixed => CgHintPipeline::Mixed,
+        };
+    }
+
+    /// The single CoreGraphics [`crate::ApplePipeline`] that rasterized every CG-hinted GPU mask
+    /// in this atlas, or `None` if none were recorded or conflicting pipelines coexist.
+    #[inline]
+    pub(crate) const fn cg_hint_pipeline(&self) -> Option<crate::ApplePipeline> {
+        self.cg_hint_pipeline.exact()
+    }
+
+    #[inline]
     pub(super) fn dec_gpu_only(&mut self, page: usize) {
         if page < MAX_OVERFLOW_PAGES {
             self.gpu_only_counts[page] = self.gpu_only_counts[page].saturating_sub(1);
         }
-        self.outline_fills = self.gpu_only_counts.iter().any(|&c| c > 0);
+        self.set_outline_fills(self.gpu_only_counts.iter().any(|&c| c > 0));
     }
 
     #[inline]
@@ -276,7 +323,7 @@ impl Atlas {
         if page < MAX_OVERFLOW_PAGES {
             self.gpu_only_counts[page] = 0;
         }
-        self.outline_fills = self.gpu_only_counts.iter().any(|&c| c > 0);
+        self.set_outline_fills(self.gpu_only_counts.iter().any(|&c| c > 0));
     }
 
     #[cfg(test)]
@@ -340,7 +387,7 @@ impl Atlas {
         if !any {
             self.gpu_only_counts = [0; MAX_OVERFLOW_PAGES];
         }
-        self.outline_fills = any;
+        self.set_outline_fills(any);
         let requeued = !queued.is_empty();
         for key in queued {
             self.queue(page, key);
@@ -628,7 +675,7 @@ impl Atlas {
             }
         });
         self.gpu_only_counts = [0; MAX_OVERFLOW_PAGES];
-        self.outline_fills = false;
+        self.set_outline_fills(false);
         self.fills.clear();
         self.note_evicted_slots_on_pages(evicted_mask);
         self.clock += 1;
@@ -669,7 +716,7 @@ impl Atlas {
             keep
         });
         self.gpu_only_counts = counts;
-        self.outline_fills = any_gpu_only;
+        self.set_outline_fills(any_gpu_only);
         self.fills.clear();
         self.note_evicted_slots_on_pages(evicted_mask);
         self.clock += 1;
