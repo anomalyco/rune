@@ -1,7 +1,7 @@
 //! Quiet `El::drawn_rect_into` synchronization, `O(1)` IEEE-754 `f64` scroll-threshold interval
 //! computation, and observer report-state verification for [`crate::El::retained_layer`].
 
-use rune_motion::Vec2;
+use rune_motion::{NodeId, Vec2};
 
 use crate::present::{
     OpenRetainedCapture, PosePlan, PoseRejectReason, PresentBridge, PropertyUpdate,
@@ -54,6 +54,54 @@ pub(super) fn far_from_bottom_offset_cut(scroll_max_y: f64, thresh: f64) -> f64 
 }
 
 impl RuntimeCore {
+    /// Returns the baked scroll offset at capture time for node `root_node`: if `root_node` is a
+    /// real scroll viewport, aligns each axis with the actual scroll pose baked into child
+    /// instances at `self.env.scale`; otherwise uses `spec.scroll.initial_offset` (or `Vec2::ZERO`).
+    #[inline]
+    pub(super) fn baked_scroll_offset_for_capture(
+        &self,
+        root_node: NodeId,
+        spec: &crate::present::RetainedLayerSpec,
+    ) -> Vec2 {
+        if let Some(st) = self.scroll.scrolls.get(&root_node) {
+            // Match the exact drawn scroll pose baked into child instances in `finish.rs:249-302`.
+            let raw_y = match st.drawn {
+                crate::runtime::PixelHold::Unseen => st.offset as f32,
+                _ => st.drawn.y() as f32,
+            };
+            let raw_x = if st.drawn_x != 0.0 || st.x.offset == 0.0 {
+                st.drawn_x
+            } else {
+                st.x.offset as f32
+            };
+            let s = self.env.scale;
+            if !(s.is_finite() && s > 0.0) {
+                return Vec2::new(raw_x, raw_y);
+            }
+            let (rigid_corr, rigid_gliding) = self
+                .tree
+                .node_index
+                .get(&root_node)
+                .and_then(|&idx| self.paint.inh_scratch.get(idx))
+                .map_or(([0.0; 2], [false; 2]), |inh| {
+                    let c = self.paint.inh_cold_of(inh);
+                    (c.rigid_corr, c.rigid_gliding)
+                });
+            let rigid = [
+                crate::runtime::paint::pixel_snap::quantize_px(-raw_x * s),
+                crate::runtime::paint::pixel_snap::quantize_px(-raw_y * s),
+            ];
+            let eff_shift = crate::runtime::paint::pixel_snap::rigid_shift_px(
+                rigid,
+                rigid_corr,
+                rigid_gliding,
+            );
+            Vec2::new(-eff_shift[0] / s + 0.0, -eff_shift[1] / s + 0.0)
+        } else {
+            spec.scroll.map_or(Vec2::ZERO, |sc| sc.initial_offset)
+        }
+    }
+
     /// Updates every captured descendant read-only `El::drawn_rect_into` target inside active
     /// retained layers to match `frame` (and optional `plan` projection) at effective device scale
     /// via `Live::store_quiet` (zero `live_pending` wakes).

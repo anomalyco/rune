@@ -631,7 +631,10 @@ fn horizontal_inner_scroller_admits_vertical_pose_preserves_upload_prefix_loop_s
     );
 
     // 2. Stationary Direct retained layer preserves `upload_prefix_proof` over the unshifted prefix.
-    rt.update(|t, _| *t += 1);
+    rt.update(|t, tx| {
+        *t += 1;
+        tx.instant();
+    });
     let _ = rt.frame(1.0 / 60.0);
     let proof = rt
         .core()
@@ -757,17 +760,17 @@ fn notch1_up_from_stick_bottom_requests_lazy_pose_arm_immediately() {
         )
     }
 
-    // 1. Active retained layer pinned at `stick_bottom`: Notch 1 UP requests `lazy_pose_arm`
-    //    immediately on the notch event (before the first frame steps `st.offset` off `st.max`).
+    // 1. Stationary pinned `stick_bottom` viewport routes to pass-through (`!has_active_layers()`)
+    //    and Notch 1 UP immediately requests `lazy_pose_arm` against target `aim_y`.
     let mut rt = Runtime::new((), chat_view, (240.0, 190.0), Env::new(true, 1.0));
     settle(&mut rt);
     assert_eq!(rt.scroll_pinned("chat-scroll"), Some(true));
     assert!(
-        rt.present_layer_content(RetainedLayerId(51)).is_some(),
-        "active retained layer must be captured while pinned at stick_bottom",
+        rt.present_layer_content(RetainedLayerId(51)).is_none(),
+        "stationary pinned stick_bottom viewport must route to pass-through",
     );
     let b = rt.core().paint.present.as_deref().unwrap();
-    assert!(b.has_active_layers() && b.armed_pose_layer().is_none() && !b.wants_lazy_pose_arm());
+    assert!(!b.has_active_layers() && b.armed_pose_layer().is_none() && !b.wants_lazy_pose_arm());
 
     rt.wheel_event(
         WheelEvent::new(0.0, 120.0)
@@ -783,40 +786,63 @@ fn notch1_up_from_stick_bottom_requests_lazy_pose_arm_immediately() {
             .as_deref()
             .unwrap()
             .wants_lazy_pose_arm(),
-        "Notch 1 UP from stick_bottom must request lazy_pose_arm before st.offset steps",
+        "passthrough Notch 1 UP from stick_bottom must request lazy_pose_arm against aim_y",
     );
 
-    // 2. Passthrough retained viewport (`!bridge.has_active_layers()`) pinned at `stick_bottom`:
-    //    Notch 1 UP likewise requests `lazy_pose_arm` immediately against target `aim_y`.
-    let mut rt_pass = Runtime::new((), chat_view, (240.0, 190.0), Env::new(true, 1.0));
-    settle(&mut rt_pass);
-    assert_eq!(rt_pass.scroll_pinned("chat-scroll"), Some(true));
-    rt_pass
+    // 2. Active unarmed retained layer (`bridge.has_active_layers()`) pinned at `stick_bottom`:
+    //    Notch 1 UP evaluates target `aim_offset` and requests `lazy_pose_arm` immediately.
+    let mut rt_act = Runtime::new((), chat_view, (240.0, 190.0), Env::new(true, 1.0));
+    settle(&mut rt_act);
+    rt_act.wheel_event(
+        WheelEvent::new(0.0, 120.0)
+            .at(100.0, 80.0)
+            .precise(true)
+            .notch(false),
+    );
+    settle(&mut rt_act);
+    assert!(
+        rt_act.present_layer_content(RetainedLayerId(51)).is_some(),
+        "detached stick_bottom viewport must capture active retained layer",
+    );
+    let chat_id = rt_act
+        .core()
+        .tree
+        .nodes
+        .iter()
+        .find(|n| n.key.as_deref() == Some("chat-scroll"))
+        .expect("chat-scroll")
+        .id;
+    {
+        let st = rt_act.core_mut().scroll.scrolls.get_mut(&chat_id).unwrap();
+        st.offset = st.max;
+        st.pin();
+    }
+    rt_act
         .core_mut()
         .paint
         .present
         .as_deref_mut()
         .unwrap()
-        .contents
-        .clear();
-    let bp = rt_pass.core().paint.present.as_deref().unwrap();
-    assert!(!bp.has_active_layers() && bp.armed_pose_layer().is_none() && !bp.wants_lazy_pose_arm());
-    rt_pass.wheel_event(
+        .clear_lazy_pose_arm();
+    assert_eq!(rt_act.scroll_pinned("chat-scroll"), Some(true));
+    let ba = rt_act.core().paint.present.as_deref().unwrap();
+    assert!(ba.has_active_layers() && ba.armed_pose_layer().is_none() && !ba.wants_lazy_pose_arm());
+    rt_act.wheel_event(
         WheelEvent::new(0.0, 120.0)
             .at(100.0, 80.0)
             .precise(false)
             .notch(true),
     );
-    assert_eq!(rt_pass.scroll_pinned("chat-scroll"), Some(false));
+    assert_eq!(rt_act.scroll_pinned("chat-scroll"), Some(false));
     assert!(
-        rt_pass
+        rt_act
             .core()
             .paint
             .present
             .as_deref()
             .unwrap()
             .wants_lazy_pose_arm(),
-        "passthrough Notch 1 UP from stick_bottom must request lazy_pose_arm against aim_y",
+        "active-layer Notch 1 UP from stick_bottom must request lazy_pose_arm before st.offset steps",
     );
 }
 

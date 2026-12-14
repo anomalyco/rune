@@ -233,12 +233,12 @@ fn certificate_matches_virtual_list_predicates_and_hands_off_across_refills_and_
     assert_eq!(rt.present_pose_telemetry().pose_only_frames, 3);
 
     rt.wheel_event(
-        WheelEvent::new(0.0, -36.0)
+        WheelEvent::new(0.0, -45.0)
             .at(100.0, 100.0)
             .phase(GesturePhase::Moved)
             .precise(true),
     );
-    expected_y += 36.0;
+    expected_y += 45.0;
     assert!(
         (scroll_y_of(&rt, "code-scroller") - expected_y).abs() < 1e-5,
         "handoff must never replay or lose the accepted wheel delta"
