@@ -255,7 +255,7 @@ impl<S: 'static> SharedCtx<S> {
             }
             NodeGraphKeyAction::DeleteSelection => {
                 if self.read_only {
-                    return false;
+                    return matches!(target, KeyTarget::Edge(_));
                 }
                 let changes = match target {
                     KeyTarget::Edge(edge_id) => {
@@ -286,7 +286,7 @@ impl<S: 'static> SharedCtx<S> {
                     }
                 };
                 if changes.is_empty() {
-                    return false;
+                    return matches!(target, KeyTarget::Edge(_));
                 }
                 tx.focus(self.graph_key.clone(), true);
                 tx.announce("Deleted selection", LiveRegion::Polite);

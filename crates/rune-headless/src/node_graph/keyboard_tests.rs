@@ -496,6 +496,14 @@ fn focusable_edges_exposes_accessible_stops_selects_deletes_and_deduplicates_lab
     );
     non_sel.selectable = false;
     graph.add_edge(non_sel);
+    let mut non_sel_labeled = GraphEdge::new(
+        "e_locked_lbl",
+        PortEndpoint::new("c", "out"),
+        PortEndpoint::new("b", "in"),
+    )
+    .label("Pinned");
+    non_sel_labeled.selectable = false;
+    graph.add_edge(non_sel_labeled);
 
     let mut rt = Runtime::new(
         App {
@@ -546,6 +554,19 @@ fn focusable_edges_exposes_accessible_stops_selects_deletes_and_deduplicates_lab
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.label_presses, vec![GraphEdgeId::from("e_labeled")]);
     assert!(rt.state.graph.is_edge_selected(&"e_labeled".into()));
+
+    // Pressing Delete on a focused non-selectable interactive edge label must consume the key
+    // without bubbling to the canvas to delete an unrelated selected node.
+    let locked_lbl_key = edge_label_el_key("fe", &"e_locked_lbl".into());
+    rt.update(|s, tx| {
+        s.graph.select_node(&"a".into(), false);
+        tx.focus(locked_lbl_key.clone(), true);
+    });
+    rt.frame(1.0 / 60.0);
+    rt.key(KeyEvent { key: Key::Delete, mods: Mods::default() });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.graph.node(&"a".into()).is_some(), "selected node must survive locked edge Delete");
+    assert!(rt.state.graph.edge(&"e_locked_lbl".into()).is_some(), "locked edge must survive Delete");
 
     // Turn off `on_edge_label_press`; Enter selects unlabeled edge and Delete removes it.
     rt.update(|s, tx| {

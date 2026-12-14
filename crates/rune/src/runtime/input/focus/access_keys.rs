@@ -189,7 +189,7 @@ impl RuntimeCore {
         let focused = self.kbd.focus.path().and_then(|path| {
             self.tree
                 .find_path(path, |i| !self.subtree_exiting(i))
-                .and_then(|i| self.tree.nodes[i].key.clone())
+                .and_then(|i| self.tree.nodes[i].key.as_deref().map(str::to_owned))
         });
         let requested = match &self.kbd.focus_request {
             Some(focus_machine::FocusRequest::Focus(_, key, _, _)) => Some(key.clone()),
