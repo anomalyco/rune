@@ -19,6 +19,7 @@ pub(crate) use semantic::{SemanticActionFence, SemanticActionRejection, Semantic
 pub(crate) mod actions;
 #[cfg(test)]
 mod actions_tests;
+#[cfg(any(target_os = "android", target_os = "ios", test))]
 pub(crate) mod android;
 #[cfg(test)]
 mod announce_tests;
@@ -40,6 +41,7 @@ pub(crate) mod dump;
 mod dump_tests;
 #[cfg(test)]
 mod help_name_tests;
+#[cfg(any(target_os = "ios", test))]
 pub(crate) mod ios;
 #[cfg(test)]
 mod ios_tests;
