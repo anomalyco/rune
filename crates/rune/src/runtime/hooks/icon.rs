@@ -39,7 +39,13 @@ pub(in crate::runtime) struct IconHooks {
     pub(in crate::runtime) icon_slots_ready: fn(&RuntimeCore) -> bool,
     pub(in crate::runtime) predict_icon_slots: fn(&mut RuntimeCore, f64, &mut [Instance]),
     pub(in crate::runtime) sample_icon_slots: fn(&mut RuntimeCore, &mut Vec<u32>) -> Option<f64>,
-    pub(in crate::runtime) node_has_live_animated_icon: fn(&RuntimeCore, &types::Node) -> bool,
+    pub(in crate::runtime) node_has_live_animated_icon: fn(
+        &mut crate::text::TextSystem,
+        &rune_motion::Scene,
+        &paint::state::PaintState,
+        f64,
+        &types::Node,
+    ) -> bool,
     pub(in crate::runtime) icon_kind_source:
         fn(&mut crate::text::TextSystem, &crate::text::IconSource) -> crate::text::IconKind,
     pub(in crate::runtime) icon_kind:
@@ -192,11 +198,17 @@ pub(in crate::runtime) fn sample_icon_slots(
 }
 
 #[inline]
-pub(in crate::runtime) fn node_has_live_animated_icon(rt: &RuntimeCore, n: &types::Node) -> bool {
+pub(in crate::runtime) fn node_has_live_animated_icon(
+    text: &mut crate::text::TextSystem,
+    scene: &rune_motion::Scene,
+    paint: &paint::state::PaintState,
+    t: f64,
+    n: &types::Node,
+) -> bool {
     let Some(h) = icon() else {
         return false;
     };
-    (h.node_has_live_animated_icon)(rt, n)
+    (h.node_has_live_animated_icon)(text, scene, paint, t, n)
 }
 
 #[inline]
