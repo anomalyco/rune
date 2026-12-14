@@ -64,6 +64,14 @@ fn media_feature_is_default_on_and_opt_out_drops_rune_media() {
         rune_manifest.contains(r#"web-video = ["media", "rune-media?/web-video"]"#),
         "web-video must imply media and use weak rune-media?/web-video"
     );
+    assert!(
+        rune_manifest.contains(r#"windows-media = ["media", "rune-media?/windows-media"]"#),
+        "windows-media must imply media and use weak rune-media?/windows-media"
+    );
+    assert!(
+        rune_default.contains(r#""windows-media""#),
+        "windows-media must stay enabled by default in crates/rune/Cargo.toml: {rune_default}"
+    );
 
     assert!(
         render_manifest.contains(r#"media = ["dep:rune-media"]"#),
