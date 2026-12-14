@@ -552,7 +552,11 @@ fn acquire_checked_inner(
     // Native Metal checks `occluded(&self.layer)` inside `MetalSurface::get_current_texture`
     // without touching wgpu-core's texture ID table, so a pre-check superlayer walk is redundant.
     let native_metal = crate::gpu::native(&gpu.queue);
-    let occluded = check_occlusion && !native_metal && crate::platform::macos::surface_occluded(surface);
+    #[cfg(test)]
+    let force_precheck = objc2::MainThreadMarker::new().is_none();
+    #[cfg(not(test))]
+    let force_precheck = false;
+    let occluded = check_occlusion && (!native_metal || force_precheck) && crate::platform::macos::surface_occluded(surface);
     let skip_occluded_failure = check_occlusion && native_metal;
     acquire_checked_with_timeout_cause(
         gpu.is_lost(),

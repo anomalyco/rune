@@ -620,7 +620,7 @@ impl TextSystem {
     ) -> Option<Rc<Layout<Ink>>> {
         enum Source {
             Intrinsic,
-            Moved(u32, bool, usize),
+            Moved(u32, bool, usize, bool),
             Shared(bool),
         }
         let (mut l, source) = if let Some(&prev) = self.shapes.get(&shape_key) {
@@ -667,7 +667,8 @@ impl TextSystem {
                 let pass = old.prepared_pass();
                 let promoted = old.is_promoted() || old.used != g;
                 let min_cost = old.cost as usize;
-                (old.value, Source::Moved(pass, promoted, min_cost))
+                let repeat_probe = max_width.is_none() && old.used != g;
+                (old.value, Source::Moved(pass, promoted, min_cost, repeat_probe))
             } else {
                 let prev_entry = self.layouts.get(&prev)?;
                 let promoted = prev_entry.is_promoted() || prev_entry.used != g;
@@ -717,7 +718,7 @@ impl TextSystem {
             Source::Intrinsic => Entry::new(l.clone(), g, spec.content.len(), shape_key)
                 .with_single_line_adv(adv)
                 .with_unconstrained(max_width.is_none()),
-            Source::Moved(pass, promoted, min_cost) => Entry::rebroken(
+            Source::Moved(pass, promoted, min_cost, repeat_probe) => Entry::rebroken(
                 l.clone(),
                 g,
                 spec.content.len(),
@@ -727,6 +728,7 @@ impl TextSystem {
                 pass,
                 promoted,
                 min_cost,
+                repeat_probe,
             ),
             Source::Shared(promoted) => Entry::rebroken(
                 l.clone(),
@@ -738,6 +740,7 @@ impl TextSystem {
                 0,
                 promoted,
                 0,
+                max_width.is_none(),
             ),
         };
         self.layouts.insert(key, entry);

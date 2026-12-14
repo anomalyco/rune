@@ -112,14 +112,16 @@ impl RuntimeCore {
         if std::mem::take(&mut one.request_poll) {
             one.wakes.push(std::time::Duration::ZERO);
         }
+        let live_only = one.live_only;
         let local_only = one.stays_local();
         self.cancel_timer_frame();
         merge(&mut self.frame.pending, one);
-        self.commit.dirty |= changed;
-        if (changed || retained_pending) && !local_only {
+        let dirty_changed = changed && !live_only;
+        self.commit.dirty |= dirty_changed;
+        if (dirty_changed || retained_pending) && !local_only {
             app.notify_state_changed();
         }
-        if changed && !self.live_visible() {
+        if dirty_changed && !self.live_visible() {
             self.drop_images();
         }
         (stale, minimize)

@@ -341,6 +341,7 @@ impl RuntimeCore {
         {
             self.commit_virtual_scroll(app, &Tx::default());
             self.scene.present();
+            self.commit.sync_scene_gauge(&self.scene);
         }
         let (snap_anim, snap_moved) = self.settle_scroll_snaps();
         animating |= source(growth_anim, AnimSource::GROWTH);
@@ -420,6 +421,7 @@ impl RuntimeCore {
             if scroll_hold_wake.is_some() {
                 self.wake_for_scroll_hold(scroll_hold_wake);
             }
+            self.commit.sync_scene_gauge(&self.scene);
             return animating;
         }
         self.paint.begin_frame();
@@ -597,6 +599,7 @@ impl RuntimeCore {
         if self.track_marks {
             self.marks.resize(self.instances.len(), 0);
         }
+        self.commit.sync_scene_gauge(&self.scene);
         self.motion.set_anim_sources(sources);
         self.record_idle_paint_stamp(other_anim, animating, build_anim);
         animating

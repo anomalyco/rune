@@ -583,6 +583,7 @@ impl Walk {
             Letter::Lost => {
                 self.rt.cancel_pointer();
                 self.dev.dragging = false;
+                self.dev.presses = None;
             }
             Letter::Shift => {
                 let shift = !self.dev.shift;

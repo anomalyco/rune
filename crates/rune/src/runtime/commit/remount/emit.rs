@@ -30,13 +30,35 @@ pub(super) struct ListPlan {
     pub(super) keep_flat: Option<(u64, memo_reuse::InheritedFlatten, Option<(Anim, Anim)>)>,
 }
 
+/// Whether every node in `range` still owns a live slot in `taffy`, preventing reuse of
+/// Taffy slots freed by an earlier aborted remount pass's `finish_flatten()`.
+#[inline]
+pub(super) fn subtree_taffy_live(nodes: &[Node], taffy: &LayoutEngine, range: Range<usize>) -> bool {
+    nodes[range].iter().all(|n| taffy.mounted_style(n.id.0, n.taffy).is_some())
+}
+
+#[inline]
+pub(super) fn can_reuse_item(
+    nodes: &[Node],
+    taffy: &LayoutEngine,
+    plan: &virtual_items::ItemsPlan,
+    key: &str,
+) -> bool {
+    plan.mounted_items
+        .get(key)
+        .is_some_and(|&(rs, re)| subtree_taffy_live(nodes, taffy, rs..re))
+}
+
 impl ListPlan {
     pub(super) fn mounted_indices(&self) -> impl Iterator<Item = usize> + Clone + use<> {
         self.pinned_header.into_iter().chain(self.range.clone())
     }
 
     pub(super) fn can_reuse_row(&self, nodes: &[Node], taffy: &LayoutEngine, key: &str, row_i: usize) -> bool {
-        let Some(&(rs, _)) = self.mounted_rows.get(key) else { return false };
+        let Some(&(rs, re)) = self.mounted_rows.get(key) else { return false };
+        if !subtree_taffy_live(nodes, taffy, rs..re) {
+            return false;
+        }
         if self.pinned_header == Some(row_i) {
             !nodes[rs].in_flow()
                 && taffy.style(nodes[rs].taffy).inset().top

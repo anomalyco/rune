@@ -472,7 +472,6 @@ impl AccessibilityLink {
         let mut motion = live_visible && view.non_streaming_motion_active();
         let pending_commit = tree::has_pending_commit(view);
         if streaming
-            && pending_commit
             && !dragging
             && !rt.a11y_scroll_active()
             && !rt.host.window_motion_moving()

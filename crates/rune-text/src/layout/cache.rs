@@ -673,9 +673,10 @@ impl<T> Entry<T> {
 impl Entry<Rc<Layout<Ink>>> {
     /// True when this cached layout can be removed and re-broken in place for commit `g` at
     /// `max_width`: never if another caller holds a clone or if it is a retained repeat probe;
-    /// in the same commit only when a min- or max-content probe becomes a definite width;
-    /// across commits whenever the new request is definite (or the old entry was unconstrained),
-    /// keeping a prior-commit definite layout intact when a repeat `MaxContent` probe arrives.
+    /// in the same commit when a min- or max-content probe becomes a definite width or a
+    /// min-content probe advances to a max-content probe; across commits whenever the new request
+    /// is definite (or the old entry was unconstrained), keeping a prior-commit definite layout
+    /// intact when a repeat `MaxContent` probe arrives.
     #[inline]
     pub(crate) fn can_rebreak_in_place(
         &self,
@@ -687,14 +688,18 @@ impl Entry<Rc<Layout<Ink>>> {
             return false;
         }
         if self.used == g {
-            max_width.is_some() && (self.is_unconstrained() || min_probe())
+            if max_width.is_some() {
+                self.is_unconstrained() || min_probe()
+            } else {
+                min_probe()
+            }
         } else {
             max_width.is_some() || self.is_unconstrained()
         }
     }
 
     /// Builds the replacement cache entry after re-breaking, preserving `moved_prepared` when
-    /// moved in place and marking recreated unconstrained probes with `REPEAT_PROBE_BIT`.
+    /// moved in place and marking retained repeat unconstrained probes with `REPEAT_PROBE_BIT`.
     #[allow(clippy::too_many_arguments)]
     #[inline]
     pub(crate) fn rebroken(
@@ -707,6 +712,7 @@ impl Entry<Rc<Layout<Ink>>> {
         moved_prepared: u32,
         promoted: bool,
         min_cost: usize,
+        repeat_probe: bool,
     ) -> Self {
         let mut entry = Entry::new(value, used, text_len, shape)
             .with_min_cost(min_cost)
@@ -716,7 +722,7 @@ impl Entry<Rc<Layout<Ink>>> {
         if moved_prepared != 0 {
             entry.set_prepared_pass(moved_prepared);
         }
-        if max_width.is_none() {
+        if repeat_probe {
             entry.set_repeat_probe();
         }
         entry

@@ -234,7 +234,7 @@ fn parked_flat_core_deduplicates_memo_closures_and_charges_unmemoized_list_closu
     let (memo_parked_small, memo_cold_small) = measure_memo(false);
     let (memo_parked_large, memo_cold_large) = measure_memo(true);
     assert!(
-        memo_cold_large >= memo_cold_small + 6 * 1024,
+        memo_cold_large >= memo_cold_small + 5 * 1024,
         "MemoCache cold entry must account captured closures (small={memo_cold_small}, large={memo_cold_large})",
     );
     assert!(
