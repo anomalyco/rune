@@ -18,7 +18,7 @@ use crate::{
     node::{NodeWrapper, PlatformNode, Value},
 };
 use accesskit_consumer::TextPosition;
-use objc2::rc::Id;
+use objc2::rc::Retained;
 
 // Rune (vendor/accesskit_macos.patch): AppKit/WebKit `AXSelectedTextChanged` userInfo keys and
 // platform enum values consumed by VoiceOver.
@@ -92,7 +92,7 @@ pub(crate) struct TextSelectionChange {
 }
 
 fn set_user_info_object(
-    user_info: &mut NSMutableDictionary<NSAccessibilityNotificationUserInfoKey, AnyObject>,
+    user_info: &NSMutableDictionary<NSAccessibilityNotificationUserInfoKey, AnyObject>,
     key: &str,
     value: &AnyObject,
 ) {
@@ -105,46 +105,33 @@ fn set_user_info_object(
 fn build_text_selection_user_info(
     platform_node: &PlatformNode,
     change: TextSelectionChange,
-) -> Id<NSMutableDictionary<NSAccessibilityNotificationUserInfoKey, AnyObject>> {
-    let mut user_info =
-        NSMutableDictionary::<NSAccessibilityNotificationUserInfoKey, AnyObject>::new();
+) -> Retained<NSMutableDictionary<NSAccessibilityNotificationUserInfoKey, AnyObject>> {
+    let user_info = NSMutableDictionary::<NSAccessibilityNotificationUserInfoKey, AnyObject>::new();
 
     let change_type = NSNumber::new_usize(change.change_type as usize);
-    set_user_info_object(
-        &mut user_info,
-        AX_TEXT_STATE_CHANGE_TYPE_KEY,
-        &*change_type,
-    );
+    set_user_info_object(&user_info, AX_TEXT_STATE_CHANGE_TYPE_KEY, &change_type);
 
     let direction = NSNumber::new_usize(change.direction as usize);
-    set_user_info_object(
-        &mut user_info,
-        AX_TEXT_SELECTION_DIRECTION_KEY,
-        &*direction,
-    );
+    set_user_info_object(&user_info, AX_TEXT_SELECTION_DIRECTION_KEY, &direction);
 
     let granularity = NSNumber::new_usize(change.granularity as usize);
-    set_user_info_object(
-        &mut user_info,
-        AX_TEXT_SELECTION_GRANULARITY_KEY,
-        &*granularity,
-    );
+    set_user_info_object(&user_info, AX_TEXT_SELECTION_GRANULARITY_KEY, &granularity);
 
     let state_sync = NSNumber::new_bool(change.state_sync);
-    set_user_info_object(&mut user_info, AX_TEXT_STATE_SYNC_KEY, &*state_sync);
+    set_user_info_object(&user_info, AX_TEXT_STATE_SYNC_KEY, &state_sync);
 
     let changed_focus = NSNumber::new_bool(change.changed_focus);
     set_user_info_object(
-        &mut user_info,
+        &user_info,
         AX_TEXT_SELECTION_CHANGED_FOCUS_KEY,
-        &*changed_focus,
+        &changed_focus,
     );
 
-    set_user_info_object(&mut user_info, AX_TEXT_CHANGE_ELEMENT_KEY, platform_node);
+    set_user_info_object(&user_info, AX_TEXT_CHANGE_ELEMENT_KEY, platform_node);
 
     if let Some(edit_type) = change.edit_type {
         let edit_type = NSNumber::new_usize(edit_type as usize);
-        set_user_info_object(&mut user_info, AX_TEXT_EDIT_TYPE_KEY, &*edit_type);
+        set_user_info_object(&user_info, AX_TEXT_EDIT_TYPE_KEY, &edit_type);
     }
 
     user_info
@@ -1021,9 +1008,9 @@ impl QueuedEvent {
         Self::Announcement {
             text,
             priority: if live == Live::Assertive {
-                NSAccessibilityPriorityLevel::NSAccessibilityPriorityHigh
+                NSAccessibilityPriorityLevel::High
             } else {
-                NSAccessibilityPriorityLevel::NSAccessibilityPriorityMedium
+                NSAccessibilityPriorityLevel::Medium
             },
         }
     }
@@ -1073,7 +1060,7 @@ impl QueuedEvent {
                     }
                 };
 
-                let mut user_info = NSMutableDictionary::<_, AnyObject>::new();
+                let user_info = NSMutableDictionary::<_, AnyObject>::new();
                 let text = NSString::from_str(&text);
                 unsafe {
                     user_info.setObject_forKey(
@@ -1359,8 +1346,7 @@ mod tests {
         TreeId, TreeInfo, TreeUpdate,
     };
     use accesskit_consumer::Tree;
-    use objc2::{ClassType, msg_send, rc::WeakId, runtime::Bool};
-    use objc2_foundation::MainThreadMarker;
+    use objc2::{ClassType, MainThreadMarker, msg_send, rc::Weak, runtime::Bool};
 
     struct NoopActions;
     impl ActionHandler for NoopActions {
@@ -1370,7 +1356,7 @@ mod tests {
     fn make_context(update: TreeUpdate) -> Rc<Context> {
         let tree = Tree::new(update, true);
         Context::new(
-            WeakId::default(),
+            Weak::default(),
             tree,
             Rc::new(ActionHandlerWrapper::new(NoopActions)),
             unsafe { MainThreadMarker::new_unchecked() },
@@ -1493,10 +1479,10 @@ mod tests {
         key: &str,
     ) -> Option<usize> {
         let ns_key = NSString::from_str(key);
-        let obj = dict.get(&*ns_key)?;
-        let is_number: Bool = unsafe { msg_send![obj, isKindOfClass: NSNumber::class()] };
+        let obj = dict.objectForKey(&ns_key)?;
+        let is_number: Bool = unsafe { msg_send![&*obj, isKindOfClass: NSNumber::class()] };
         assert!(is_number.as_bool(), "expected NSNumber for key {key}");
-        let number = unsafe { &*(obj as *const AnyObject).cast::<NSNumber>() };
+        let number = unsafe { &*(&*obj as *const AnyObject).cast::<NSNumber>() };
         Some(number.as_usize())
     }
 
@@ -1505,10 +1491,10 @@ mod tests {
         key: &str,
     ) -> Option<bool> {
         let ns_key = NSString::from_str(key);
-        let obj = dict.get(&*ns_key)?;
-        let is_number: Bool = unsafe { msg_send![obj, isKindOfClass: NSNumber::class()] };
+        let obj = dict.objectForKey(&ns_key)?;
+        let is_number: Bool = unsafe { msg_send![&*obj, isKindOfClass: NSNumber::class()] };
         assert!(is_number.as_bool(), "expected NSNumber for key {key}");
-        let number = unsafe { &*(obj as *const AnyObject).cast::<NSNumber>() };
+        let number = unsafe { &*(&*obj as *const AnyObject).cast::<NSNumber>() };
         Some(number.as_bool())
     }
 
@@ -2055,11 +2041,11 @@ mod tests {
         assert_eq!(user_info_usize(&dict, AX_TEXT_EDIT_TYPE_KEY), None);
         let elem_key = NSString::from_str(AX_TEXT_CHANGE_ELEMENT_KEY);
         let elem = dict
-            .get(&*elem_key)
+            .objectForKey(&elem_key)
             .expect("AXTextChangeElement must be populated");
         let platform_obj: &AnyObject = &platform_node;
         assert!(std::ptr::eq(
-            elem as *const AnyObject,
+            &*elem as *const AnyObject,
             platform_obj as *const AnyObject
         ));
 

@@ -5,24 +5,21 @@
 
 use accesskit::{ActionHandler, ActivationHandler, TreeUpdate};
 use objc2::{
-    ClassType, DeclaredClass,
-    declare::ClassBuilder,
-    declare_class,
+    AnyThread, ClassType, DefinedClass, MainThreadMarker, define_class,
     ffi::{
         OBJC_ASSOCIATION_RETAIN_NONATOMIC, objc_getAssociatedObject, objc_setAssociatedObject,
         object_setClass,
     },
-    msg_send, msg_send_id,
-    mutability::InteriorMutable,
-    rc::Id,
-    runtime::{AnyClass, AnyObject, Bool, Sel},
+    msg_send,
+    rc::Retained,
+    runtime::{AnyClass, AnyObject, Bool, ClassBuilder, Sel},
     sel,
 };
 use objc2_app_kit::{NSView, NSWindow};
-use objc2_foundation::{MainThreadMarker, NSArray, NSObject, NSPoint};
+use objc2_foundation::{NSArray, NSObject, NSPoint};
 use std::{
     cell::{Cell, RefCell},
-    ffi::c_void,
+    ffi::{CString, c_void},
     sync::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicU64, Ordering},
@@ -56,18 +53,11 @@ struct AssociatedObjectIvars {
     last_ax_query_ms: Arc<AtomicU64>,
 }
 
-declare_class!(
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[name = "AccessKitSubclassAssociatedObject"]
+    #[ivars = AssociatedObjectIvars]
     struct AssociatedObject;
-
-    unsafe impl ClassType for AssociatedObject {
-        type Super = NSObject;
-        type Mutability = InteriorMutable;
-        const NAME: &'static str = "AccessKitSubclassAssociatedObject";
-    }
-
-    impl DeclaredClass for AssociatedObject {
-        type Ivars = AssociatedObjectIvars;
-    }
 );
 
 impl AssociatedObject {
@@ -75,7 +65,7 @@ impl AssociatedObject {
         adapter: Adapter,
         activation_handler: impl 'static + ActivationHandler,
         prev_class: &'static AnyClass,
-    ) -> Id<Self> {
+    ) -> Retained<Self> {
         let last_ax_query_ms = Arc::clone(adapter.last_ax_query_ms());
         let state = RefCell::new(AssociatedObjectState {
             adapter,
@@ -87,7 +77,7 @@ impl AssociatedObject {
             last_ax_query_ms,
         });
 
-        unsafe { msg_send_id![super(this), init] }
+        unsafe { msg_send![super(this), init] }
     }
 }
 
@@ -157,13 +147,13 @@ unsafe fn is_self_or_ancestor(view: &NSView, candidate: *const AnyObject) -> boo
         return true;
     }
     if let Some(window) = view.window() {
-        if std::ptr::eq(candidate, Id::as_ptr(&window).cast::<AnyObject>()) {
+        if std::ptr::eq(candidate, Retained::as_ptr(&window).cast::<AnyObject>()) {
             return true;
         }
     }
     let mut cur = unsafe { view.superview() };
     while let Some(sv) = cur {
-        if std::ptr::eq(candidate, Id::as_ptr(&sv).cast::<AnyObject>()) {
+        if std::ptr::eq(candidate, Retained::as_ptr(&sv).cast::<AnyObject>()) {
             return true;
         }
         cur = unsafe { sv.superview() };
@@ -244,7 +234,7 @@ unsafe fn focused_native_subview(view: &NSView) -> Option<*mut NSObject> {
     let window = view.window()?;
     let responder = window.firstResponder()?;
     if std::ptr::eq(
-        Id::as_ptr(&responder).cast::<AnyObject>(),
+        Retained::as_ptr(&responder).cast::<AnyObject>(),
         (view as *const NSView).cast::<AnyObject>(),
     ) {
         return None;
@@ -253,8 +243,8 @@ unsafe fn focused_native_subview(view: &NSView) -> Option<*mut NSObject> {
     if !is_view.as_bool() {
         return None;
     }
-    let responder_view: &NSView = unsafe { &*(Id::as_ptr(&responder).cast::<NSView>()) };
-    if !unsafe { responder_view.isDescendantOf(view) } {
+    let responder_view: &NSView = unsafe { &*(Retained::as_ptr(&responder).cast::<NSView>()) };
+    if !responder_view.isDescendantOf(view) {
         return None;
     }
     let focused: *mut NSObject =
@@ -359,7 +349,9 @@ fn subclass_of(prev_class: &'static AnyClass) -> &'static AnyClass {
     {
         Some(entry) => entry.1,
         None => {
-            let name = format!("AccessKitSubclassOf{}", prev_class.name());
+            let name =
+                CString::new(format!("AccessKitSubclassOf{}", prev_class.name().to_string_lossy()))
+                    .unwrap();
             let mut builder = ClassBuilder::new(&name, prev_class).unwrap();
             unsafe {
                 builder.add_method(
@@ -389,8 +381,8 @@ fn subclass_of(prev_class: &'static AnyClass) -> &'static AnyClass {
 /// Uses dynamic Objective-C subclassing to implement the `NSView`
 /// accessibility methods when normal subclassing isn't an option.
 pub struct SubclassingAdapter {
-    view: Id<NSView>,
-    associated: Id<AssociatedObject>,
+    view: Retained<NSView>,
+    associated: Retained<AssociatedObject>,
 }
 
 impl SubclassingAdapter {
@@ -410,16 +402,16 @@ impl SubclassingAdapter {
         action_handler: impl 'static + ActionHandler,
     ) -> Self {
         let view = view as *mut NSView;
-        let retained_view = unsafe { Id::retain(view) }.unwrap();
+        let retained_view = unsafe { Retained::retain(view) }.unwrap();
         Self::new_internal(retained_view, activation_handler, action_handler)
     }
 
     fn new_internal(
-        retained_view: Id<NSView>,
+        retained_view: Retained<NSView>,
         activation_handler: impl 'static + ActivationHandler,
         action_handler: impl 'static + ActionHandler,
     ) -> Self {
-        let view = Id::as_ptr(&retained_view) as *mut NSView;
+        let view = Retained::as_ptr(&retained_view) as *mut NSView;
         if !unsafe {
             objc_getAssociatedObject(view as *const NSView as *const _, associated_object_key())
         }
@@ -438,8 +430,8 @@ impl SubclassingAdapter {
             if !std::ptr::eq(reported_class, actual_class) {
                 panic!(
                     "view {view:?} is already observed with key-value observing (its class {} reports itself as {}); create the subclassing adapter before anything observes the view",
-                    actual_class.name(),
-                    reported_class.name()
+                    actual_class.name().to_string_lossy(),
+                    reported_class.name().to_string_lossy()
                 );
             }
         }
@@ -451,9 +443,9 @@ impl SubclassingAdapter {
         let associated = AssociatedObject::new(adapter, activation_handler, prev_class);
         unsafe {
             objc_setAssociatedObject(
-                view as *mut _,
+                view.cast(),
                 associated_object_key(),
-                Id::as_ptr(&associated) as *mut _,
+                Retained::as_ptr(&associated) as *mut _,
                 OBJC_ASSOCIATION_RETAIN_NONATOMIC,
             )
         };
@@ -461,7 +453,7 @@ impl SubclassingAdapter {
         // the subclass doesn't add any instance variables;
         // it uses an associated object instead.
         if installed.is_none() {
-            unsafe { object_setClass(view as *mut _, (subclass as *const AnyClass).cast()) };
+            unsafe { object_setClass(view.cast(), subclass) };
         }
         Self {
             view: retained_view,
@@ -573,10 +565,10 @@ impl Drop for SubclassingAdapter {
             .and_then(|mut state| state.adapter.take_active_state());
         drop(dropped);
         let prev_class = self.associated.ivars().prev_class;
-        let view = Id::as_ptr(&self.view) as *mut NSView;
+        let view = Retained::as_ptr(&self.view) as *mut NSView;
         unsafe {
             objc_setAssociatedObject(
-                view as *mut _,
+                view.cast(),
                 associated_object_key(),
                 std::ptr::null_mut(),
                 OBJC_ASSOCIATION_RETAIN_NONATOMIC,
@@ -593,12 +585,7 @@ impl Drop for SubclassingAdapter {
             .iter()
             .any(|entry| std::ptr::eq(entry.1, runtime_class(view)));
         if is_our_subclass {
-            unsafe {
-                object_setClass(
-                    view as *const _ as *mut _,
-                    (prev_class as *const AnyClass).cast(),
-                )
-            };
+            unsafe { object_setClass((view as *const NSView as *mut NSView).cast(), prev_class) };
         }
     }
 }
