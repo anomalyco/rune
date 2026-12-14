@@ -380,10 +380,7 @@ impl Scene {
 
     /// Compacts dead resting slots and trims idle/sparse resting buffers during `shrink_to_live`.
     pub(in crate::scene) fn compact_resting(&mut self) {
-        if self.resting.cascaded_active_marks.capacity() > 0 {
-            self.resting.cascaded_active_marks = Vec::new();
-            self.resting.cascaded_active_gen = 0;
-        }
+        self.resting.trim_scratch();
         let live = self.resting.live_len();
         if live == 0 {
             if self.resting.nodes.capacity() > 0 {

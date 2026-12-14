@@ -6,7 +6,7 @@ use std::collections::VecDeque;
 
 use super::*;
 
-struct RestingBfsItem {
+pub(in crate::scene) struct RestingBfsItem {
     depth: u32,
     slot: u32,
     /// `true` when parent origin/intent must be resolved lazily from `slot`'s parent.
@@ -60,73 +60,83 @@ impl Scene {
     /// Presents all queued resting frame updates (and their resting descendants) in strict BFS
     /// tree order when no active nodes are dirty.
     pub(in crate::scene) fn present_pending_resting(&mut self, scale: f32) {
-        let roots = self.collect_maximal_pending_roots();
+        let mut roots = core::mem::take(&mut self.resting.pending_roots);
+        self.collect_maximal_pending_roots(&mut roots);
         if roots.is_empty() {
+            self.resting.pending_roots = roots;
             return;
         }
-        // Fast path 1: single maximal dirty resting root — direct single-queue BFS.
+        let mut queue = core::mem::take(&mut self.resting.bfs_queue);
+        queue.clear();
         if roots.len() == 1 {
-            let mut queue = VecDeque::new();
+            // Fast path 1: single maximal dirty resting root — direct single-queue BFS.
             queue.push_back(RestingBfsItem::pending_root(0, roots[0]));
             while let Some(item) = queue.pop_front() {
                 self.emit_or_traverse_resting_item(item, scale, &mut queue);
             }
-            debug_assert!(self.resting.pending_frames.is_empty());
-            return;
-        }
-        // Fast path 2: all maximal dirty resting roots share one parent — walk its sibling list
-        // once into one BFS queue for exact level and sibling order with zero ancestor marking.
-        let p0 = self.resting.nodes[roots[0] as usize].parent;
-        if roots.iter().all(|&r| self.resting.nodes[r as usize].parent == p0) {
-            let first = match decode_slot(p0) {
-                None => self.resting.root_head,
-                Some(SlotRef::Resting(pr)) => self.resting.nodes[pr].first_child,
-                Some(SlotRef::Active(ap)) => self
-                    .resting
-                    .active_children
-                    .get(&(ap as u32))
-                    .map_or(NONE, |&(f, _)| f),
-            };
-            let mut queue = VecDeque::with_capacity(roots.len());
-            let mut c = first;
-            while c != NONE {
-                if self.resting.nodes[c as usize].has_pending_frame() {
-                    queue.push_back(RestingBfsItem::pending_root(0, c));
+        } else {
+            // Fast path 2: all maximal dirty resting roots share one parent — walk its sibling list
+            // once into one BFS queue for exact level and sibling order with zero ancestor marking.
+            let p0 = self.resting.nodes[roots[0] as usize].parent;
+            if roots.iter().all(|&r| self.resting.nodes[r as usize].parent == p0) {
+                let first = match decode_slot(p0) {
+                    None => self.resting.root_head,
+                    Some(SlotRef::Resting(pr)) => self.resting.nodes[pr].first_child,
+                    Some(SlotRef::Active(ap)) => self
+                        .resting
+                        .active_children
+                        .get(&(ap as u32))
+                        .map_or(NONE, |&(f, _)| f),
+                };
+                if queue.capacity() < roots.len() {
+                    queue.reserve(roots.len());
                 }
-                c = self.resting.nodes[c as usize].next_sibling;
-            }
-            while let Some(item) = queue.pop_front() {
-                self.emit_or_traverse_resting_item(item, scale, &mut queue);
-            }
-            debug_assert!(self.resting.pending_frames.is_empty());
-            return;
-        }
-        // General path: mark resting ancestors of maximal roots with `REST_SUBTREE_PENDING` and
-        // run a single unified level-order BFS so cousins at the same depth (e.g. `left.leaf` and
-        // `right.leaf`) always emit in exact tree order.
-        let (mut queue, active_seeds) = self.seed_marked_resting_bfs(&roots);
-        let mut seed_idx = 0usize;
-        loop {
-            let next_s = active_seeds.get(seed_idx).map(|&(d, _, _)| d);
-            let next_q = queue.front().map(|item| item.depth);
-            let Some(depth) = [next_s, next_q].into_iter().flatten().min() else {
-                break;
-            };
-            while seed_idx < active_seeds.len() && active_seeds[seed_idx].0 == depth {
-                let slot = active_seeds[seed_idx].2;
-                seed_idx += 1;
-                self.emit_or_traverse_resting_item(
-                    RestingBfsItem::pending_root(depth, slot),
-                    scale,
-                    &mut queue,
-                );
-            }
-            while queue.front().is_some_and(|item| item.depth == depth) {
-                if let Some(item) = queue.pop_front() {
+                let mut c = first;
+                while c != NONE {
+                    if self.resting.nodes[c as usize].has_pending_frame() {
+                        queue.push_back(RestingBfsItem::pending_root(0, c));
+                    }
+                    c = self.resting.nodes[c as usize].next_sibling;
+                }
+                while let Some(item) = queue.pop_front() {
                     self.emit_or_traverse_resting_item(item, scale, &mut queue);
                 }
+            } else {
+                // General path: mark resting ancestors of maximal roots with `REST_SUBTREE_PENDING`
+                // and run a single unified level-order BFS so cousins at the same depth (e.g.
+                // `left.leaf` and `right.leaf`) always emit in exact tree order.
+                let mut active_seeds = core::mem::take(&mut self.resting.active_seeds);
+                self.seed_marked_resting_bfs(&roots, &mut queue, &mut active_seeds);
+                let mut seed_idx = 0usize;
+                loop {
+                    let next_s = active_seeds.get(seed_idx).map(|&(d, _, _)| d);
+                    let next_q = queue.front().map(|item| item.depth);
+                    let Some(depth) = [next_s, next_q].into_iter().flatten().min() else {
+                        break;
+                    };
+                    while seed_idx < active_seeds.len() && active_seeds[seed_idx].0 == depth {
+                        let slot = active_seeds[seed_idx].2;
+                        seed_idx += 1;
+                        self.emit_or_traverse_resting_item(
+                            RestingBfsItem::pending_root(depth, slot),
+                            scale,
+                            &mut queue,
+                        );
+                    }
+                    while queue.front().is_some_and(|item| item.depth == depth) {
+                        if let Some(item) = queue.pop_front() {
+                            self.emit_or_traverse_resting_item(item, scale, &mut queue);
+                        }
+                    }
+                }
+                active_seeds.clear();
+                self.resting.active_seeds = active_seeds;
             }
         }
+        roots.clear();
+        self.resting.pending_roots = roots;
+        queue.clear();
+        self.resting.bfs_queue = queue;
         debug_assert!(self.resting.pending_frames.is_empty());
     }
 
@@ -135,14 +145,20 @@ impl Scene {
     /// cascades, and queued resting frame updates.
     pub(in crate::scene) fn present_mixed_sparse(&mut self, scale: f32, reduced: bool) {
         self.resting.begin_cascaded_active_pass();
-        let (mut resting_queue, active_seeds) = if self.resting.has_pending_frames() {
-            let roots = self.collect_maximal_pending_roots();
-            self.seed_marked_resting_bfs(&roots)
-        } else {
-            (VecDeque::new(), Vec::new())
-        };
+        let mut resting_queue = core::mem::take(&mut self.resting.bfs_queue);
+        resting_queue.clear();
+        let mut active_seeds = core::mem::take(&mut self.resting.active_seeds);
+        active_seeds.clear();
+        if self.resting.has_pending_frames() {
+            let mut roots = core::mem::take(&mut self.resting.pending_roots);
+            self.collect_maximal_pending_roots(&mut roots);
+            self.seed_marked_resting_bfs(&roots, &mut resting_queue, &mut active_seeds);
+            roots.clear();
+            self.resting.pending_roots = roots;
+        }
         let mut dirty_list = core::mem::take(&mut self.dirty_slots);
-        let mut promoted_active: VecDeque<(u32, usize, bool)> = VecDeque::new();
+        let mut promoted_active = core::mem::take(&mut self.resting.promoted_active);
+        promoted_active.clear();
         let mut active_idx = 0usize;
         let mut seed_idx = 0usize;
         loop {
@@ -215,6 +231,12 @@ impl Scene {
         if dirty_list.capacity() > self.dirty_slots.capacity() {
             self.dirty_slots = dirty_list;
         }
+        promoted_active.clear();
+        self.resting.promoted_active = promoted_active;
+        active_seeds.clear();
+        self.resting.active_seeds = active_seeds;
+        resting_queue.clear();
+        self.resting.bfs_queue = resting_queue;
         debug_assert!(self.resting.pending_frames.is_empty());
     }
 
@@ -223,13 +245,19 @@ impl Scene {
     /// frame updates.
     pub(in crate::scene) fn present_mixed_all(&mut self, scale: f32, reduced: bool) {
         self.resting.begin_cascaded_active_pass();
-        let (mut resting_queue, active_seeds) = if self.resting.has_pending_frames() {
-            let roots = self.collect_maximal_pending_roots();
-            self.seed_marked_resting_bfs(&roots)
-        } else {
-            (VecDeque::new(), Vec::new())
-        };
-        let mut promoted_active: VecDeque<(u32, usize, bool)> = VecDeque::new();
+        let mut resting_queue = core::mem::take(&mut self.resting.bfs_queue);
+        resting_queue.clear();
+        let mut active_seeds = core::mem::take(&mut self.resting.active_seeds);
+        active_seeds.clear();
+        if self.resting.has_pending_frames() {
+            let mut roots = core::mem::take(&mut self.resting.pending_roots);
+            self.collect_maximal_pending_roots(&mut roots);
+            self.seed_marked_resting_bfs(&roots, &mut resting_queue, &mut active_seeds);
+            roots.clear();
+            self.resting.pending_roots = roots;
+        }
+        let mut promoted_active = core::mem::take(&mut self.resting.promoted_active);
+        promoted_active.clear();
         let mut order_idx = 0usize;
         let mut seed_idx = 0usize;
         loop {
@@ -300,6 +328,12 @@ impl Scene {
                 }
             }
         }
+        promoted_active.clear();
+        self.resting.promoted_active = promoted_active;
+        active_seeds.clear();
+        self.resting.active_seeds = active_seeds;
+        resting_queue.clear();
+        self.resting.bfs_queue = resting_queue;
         debug_assert!(self.resting.pending_frames.is_empty());
     }
 
@@ -361,9 +395,34 @@ impl Scene {
     }
 
     /// Collects all maximal pending resting roots (pending resting nodes with no pending resting
-    /// ancestor).
-    fn collect_maximal_pending_roots(&self) -> Vec<u32> {
-        let mut roots: Vec<u32> = Vec::new();
+    /// ancestor) into `roots` (cleared first).
+    fn collect_maximal_pending_roots(&self, roots: &mut Vec<u32>) {
+        roots.clear();
+        if self.resting.pending_frames.is_empty() {
+            return;
+        }
+        // O(1) short-circuit when a single resting root owns the entire resting forest (no
+        // detached sibling roots and no active-parented resting subtrees) and that root is pending:
+        // every other live pending resting node descends from it.
+        if self.resting.active_children.is_empty() {
+            let r0 = self.resting.root_head;
+            if r0 != NONE
+                && r0 == self.resting.root_tail
+                && self.resting.nodes[r0 as usize].is_alive()
+                && self.resting.nodes[r0 as usize].has_pending_frame()
+            {
+                roots.push(r0);
+                return;
+            }
+        }
+        if self.resting.pending_frames.len() == 1 {
+            if let Some(&r) = self.resting.pending_frames.keys().next()
+                && self.resting.nodes[r as usize].is_alive()
+            {
+                roots.push(r);
+            }
+            return;
+        }
         for &r in self.resting.pending_frames.keys() {
             if !self.resting.nodes[r as usize].is_alive() {
                 continue;
@@ -381,17 +440,20 @@ impl Scene {
                 roots.push(r);
             }
         }
-        roots
     }
 
-    /// Marks resting ancestors of `roots` with `REST_SUBTREE_PENDING` and returns:
-    /// - depth-0 resting roots (`resting.root_head..`) in sibling order, and
-    /// - `(depth, active_parent, resting_child)` seeds for marked direct resting children of
-    ///   active nodes in `self.order` BFS order.
+    /// Marks resting ancestors of `roots` with `REST_SUBTREE_PENDING` and populates:
+    /// - `queue`: depth-0 resting roots (`resting.root_head..`) in sibling order, and
+    /// - `active_seeds`: `(depth, active_parent, resting_child)` seeds for marked direct resting
+    ///   children of active nodes in `self.order` BFS order.
     fn seed_marked_resting_bfs(
         &mut self,
         roots: &[u32],
-    ) -> (VecDeque<RestingBfsItem>, Vec<(u32, u32, u32)>) {
+        queue: &mut VecDeque<RestingBfsItem>,
+        active_seeds: &mut Vec<(u32, u32, u32)>,
+    ) {
+        queue.clear();
+        active_seeds.clear();
         let mut has_active_parents = false;
         for &r in roots {
             let mut cur = self.resting.nodes[r as usize].parent;
@@ -412,16 +474,14 @@ impl Scene {
                 }
             }
         }
-        let mut depth0 = VecDeque::new();
         let mut r = self.resting.root_head;
         while r != NONE {
             let rn = &self.resting.nodes[r as usize];
             if rn.has_pending_frame() || rn.has_subtree_pending() {
-                depth0.push_back(RestingBfsItem::pending_root(0, r));
+                queue.push_back(RestingBfsItem::pending_root(0, r));
             }
             r = rn.next_sibling;
         }
-        let mut active_seeds = Vec::new();
         if has_active_parents && !self.resting.active_children.is_empty() {
             for &ap in &self.order {
                 if let Some(&(first, _)) = self.resting.active_children.get(&ap) {
@@ -438,7 +498,6 @@ impl Scene {
                 }
             }
         }
-        (depth0, active_seeds)
     }
 
     fn emit_or_traverse_resting_item(
@@ -609,6 +668,53 @@ impl Scene {
                 anc_parent_intent: anc_intent,
             });
             ch = self.resting.nodes[ch as usize].next_sibling;
+        }
+    }
+
+    /// Emits every previously-presented resting node in parent-before-child order into
+    /// `self.out` (`changed`) and `self.paint_changed` when `pixel_scale` changes, matching eager
+    /// `Scene::mark_all_dirty()` without promoting resting nodes to active storage.
+    pub(in crate::scene) fn emit_resting_on_scale_change(&mut self) {
+        if self.resting.live_len() == 0 {
+            return;
+        }
+        // BFS traversal matching `Scene::rebuild_order` so parents always precede children and
+        // sibling order matches an eagerly materialized tree.
+        let mut queue = Vec::with_capacity(self.resting.live_len());
+        let mut r = self.resting.root_head;
+        while r != NONE {
+            queue.push(r);
+            r = self.resting.nodes[r as usize].next_sibling;
+        }
+        if !self.resting.active_children.is_empty() {
+            for &slot in &self.order {
+                if let Some(&(first, _)) = self.resting.active_children.get(&slot) {
+                    let mut ch = first;
+                    while ch != NONE {
+                        queue.push(ch);
+                        ch = self.resting.nodes[ch as usize].next_sibling;
+                    }
+                }
+            }
+        }
+        let mut k = 0usize;
+        while k < queue.len() {
+            let rs = queue[k];
+            k += 1;
+            let rn = self.resting.nodes[rs as usize];
+            let mut ch = rn.first_child;
+            while ch != NONE {
+                queue.push(ch);
+                ch = self.resting.nodes[ch as usize].next_sibling;
+            }
+            if !self.resting.is_presented(&rn) {
+                continue;
+            }
+            self.resting.nodes[rs as usize].set_ancestor_presented(rn.parent != NONE);
+            if let Some(p) = self.presented_resting(rs as usize) {
+                self.paint_changed.push(p.node);
+                self.out.push(p);
+            }
         }
     }
 }

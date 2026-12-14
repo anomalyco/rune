@@ -420,3 +420,93 @@ fn immediate_cut_root_unmount_leaves_zero_zombie_nodes_and_cleans_hover_and_shad
     assert_eq!(rt.state.hovers, vec![true, false], "hovered descendant under cut root must hear leave");
     assert_eq!(rt.tree.nodes.len(), rt.commit.memo.present_len);
 }
+
+#[test]
+fn scratch_exit_slots_preserves_chaining_across_sequential_and_multi_parent_deletions_and_trims_on_rest() {
+    use crate::{col, el, row};
+
+    struct ChurnState {
+        left: Vec<(&'static str, i16)>,
+        right: Vec<&'static str>,
+    }
+    fn churn_view(s: &ChurnState, _: &mut Cx<ChurnState>) -> El {
+        let mk = |k: &'static str, order: i16| {
+            let mut e = el()
+                .key(k)
+                .size(60.0, 20.0)
+                .fill(Color::WHITE)
+                .transition(Transition::opacity().hold_layout())
+                .exit_delay(0.25);
+            if order != 0 {
+                e = e.paint_order(order);
+            }
+            e
+        };
+        row()
+            .w_full()
+            .h_full()
+            .child(col().key("left").children(s.left.iter().map(|&(k, o)| mk(k, o))))
+            .child(col().key("right").children(s.right.iter().map(|&k| mk(k, 0))))
+    }
+
+    let mut rt = Runtime::new(
+        ChurnState {
+            left: vec![("a", 0), ("b", 0), ("c", 0), ("d", 0), ("r1", 2), ("r2", 2)],
+            right: vec!["x1", "x2", "x3"],
+        },
+        churn_view,
+        (240.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    let id_of = |rt: &Runtime<ChurnState>, k: &str| {
+        rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(k)).unwrap().id
+    };
+    let (id_b, id_c, id_d, id_r1, id_r2, id_x1, id_x2) = (
+        id_of(&rt, "b"),
+        id_of(&rt, "c"),
+        id_of(&rt, "d"),
+        id_of(&rt, "r1"),
+        id_of(&rt, "r2"),
+        id_of(&rt, "x1"),
+        id_of(&rt, "x2"),
+    );
+
+    // Step 1: single-parent deletion (b before c, plus ranked r1 before r2).
+    rt.update(|s, _| s.left.retain(|&(k, _)| k != "b" && k != "r1"));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.tree.exit_slots.get(&id_b), Some(&id_c));
+    assert_eq!(rt.tree.exit_slots.get(&id_r1), Some(&id_r2));
+    assert!(rt.commit.apply_scratch.exit_live_slots.is_empty());
+    assert!(rt.commit.apply_scratch.exit_slots_prev.is_empty());
+    assert!(rt.commit.apply_scratch.exit_slot_parents.is_empty());
+    assert!(rt.commit.apply_scratch.exit_next_ranked.is_empty());
+
+    // Step 2: overlapping multi-parent deletion while b & r1 are still exiting (c before d, x1 before x2).
+    rt.update(|s, _| {
+        s.left.retain(|&(k, _)| k != "c");
+        s.right.retain(|&k| k != "x1");
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.tree.exit_slots.get(&id_b), Some(&id_c));
+    assert_eq!(rt.tree.exit_slots.get(&id_c), Some(&id_d));
+    assert_eq!(rt.tree.exit_slots.get(&id_r1), Some(&id_r2));
+    assert_eq!(rt.tree.exit_slots.get(&id_x1), Some(&id_x2));
+    assert!(rt.commit.apply_scratch.exit_slots_prev.capacity() > 0, "double-buffered prev map keeps capacity");
+    assert!(rt.commit.apply_scratch.exit_live_slots.is_empty());
+    assert!(rt.commit.apply_scratch.exit_slots_prev.is_empty());
+    assert!(rt.commit.apply_scratch.exit_parent_map.is_empty());
+    assert!(rt.commit.apply_scratch.exit_next_by_parent.is_empty());
+    assert!(rt.commit.apply_scratch.estimated_bytes() > 0);
+
+    // Step 3: settle all exits and verify rest() trims scratch cleanly.
+    rt.update(|_, tx| tx.settle());
+    rt.frame(1.0 / 60.0);
+    rt.rest();
+    assert!(rt.tree.exit_slots.is_empty());
+    assert!(rt.commit.apply_scratch.exit_live_slots.capacity() <= 32);
+    assert!(rt.commit.apply_scratch.exit_slots_prev.capacity() <= 32);
+    assert!(rt.commit.apply_scratch.exit_slot_parents.capacity() <= 16);
+    assert!(rt.commit.apply_scratch.exit_next_ranked.capacity() <= 16);
+}

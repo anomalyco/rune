@@ -201,6 +201,18 @@ pub(crate) struct ApplyScratch {
     pub(in crate::runtime) last_apply_scene_gen: Option<u64>,
     /// Commit-registered virtual-list ownership per enclosing scroll viewport (`scroll_path`).
     pub(in crate::runtime) virtual_scroll_owners: HashMap<NodeId, VirtualScrollOwner>,
+    /// Reusable per-commit map of removed node -> next surviving sibling for `plan_exit_slots`.
+    pub(in crate::runtime) exit_live_slots: HashMap<NodeId, NodeId>,
+    /// Double-buffer swap map for `finish_exit_slots` so `TreeState::exit_slots` retains capacity.
+    pub(in crate::runtime) exit_slots_prev: HashMap<NodeId, NodeId>,
+    /// Reusable `(old_parent_idx, new_parent_idx)` list for `plan_exit_slots`.
+    pub(in crate::runtime) exit_slot_parents: Vec<(usize, usize)>,
+    /// Reusable non-default sibling rank slots for single-parent `plan_exit_slots`.
+    pub(in crate::runtime) exit_next_ranked: Vec<((i16, u8), NodeId)>,
+    /// Reusable `old_parent_idx -> new_parent_idx` map for multi-parent `plan_exit_slots`.
+    pub(in crate::runtime) exit_parent_map: HashMap<usize, usize>,
+    /// Reusable `(old_parent_idx, rank) -> next_live_id` map for multi-parent `plan_exit_slots`.
+    pub(in crate::runtime) exit_next_by_parent: HashMap<(usize, (i16, u8)), NodeId>,
 }
 
 /// Registered virtual-list ownership for a scroll viewport (`scroll_path`), populated at commit.
@@ -320,6 +332,16 @@ impl ApplyScratch {
         self.next_summary.rest_clear();
         shrink_set(&mut self.entering_ids, 16);
         crate::runtime::rest::shrink_map(&mut self.virtual_scroll_owners, 16);
+        self.exit_live_slots.clear();
+        crate::runtime::rest::shrink_map(&mut self.exit_live_slots, 16);
+        self.exit_slots_prev.clear();
+        crate::runtime::rest::shrink_map(&mut self.exit_slots_prev, 16);
+        shrink_clear(&mut self.exit_slot_parents, 16);
+        shrink_clear(&mut self.exit_next_ranked, 16);
+        self.exit_parent_map.clear();
+        crate::runtime::rest::shrink_map(&mut self.exit_parent_map, 16);
+        self.exit_next_by_parent.clear();
+        crate::runtime::rest::shrink_map(&mut self.exit_next_by_parent, 16);
     }
 
     pub(in crate::runtime) fn estimated_bytes(&self) -> usize {
@@ -360,6 +382,12 @@ impl ApplyScratch {
             + self.entering_ids.capacity() * size_of::<NodeId>()
             + self.virtual_scroll_owners.capacity()
                 * (size_of::<(NodeId, VirtualScrollOwner)>() + 1)
+            + self.exit_live_slots.capacity() * (size_of::<(NodeId, NodeId)>() + 1)
+            + self.exit_slots_prev.capacity() * (size_of::<(NodeId, NodeId)>() + 1)
+            + self.exit_slot_parents.capacity() * size_of::<(usize, usize)>()
+            + self.exit_next_ranked.capacity() * size_of::<((i16, u8), NodeId)>()
+            + self.exit_parent_map.capacity() * (size_of::<(usize, usize)>() + 1)
+            + self.exit_next_by_parent.capacity() * (size_of::<((usize, (i16, u8)), NodeId)>() + 1)
             + self.prev_summary.estimated_bytes()
             + self.next_summary.estimated_bytes()
     }
