@@ -732,14 +732,16 @@ fn nested_scroll_fade_blur_downgrades_preserving_inner_fade_or_inlining_plain_sc
 
     let outer_bounds = [0.0, 0.0, 300.0, 300.0];
     let inner_bounds = [20.0, 20.0, 220.0, 160.0];
+    let alpha_fade = crate::pack_fade([0.0, 24.0, 0.0, 0.0], inner_bounds, inner_bounds);
+    assert_eq!(alpha_fade[3], 0, "alpha-only fade must leave corner radii lane zero");
     let mut planner = Planner::default();
 
-    // 1. Direct nested scroll_fade_blur with fade falls through to Disposition::Render.
+    // 1. Direct nested scroll_fade_blur with alpha fade falls through to Disposition::Render.
     let mut outer = plain_scissor_layer(0, 5, None, outer_bounds, outer_bounds, BlendMode::Normal, false);
     outer.scroll_fade_blur = Some(0);
     let mut inner_faded = plain_scissor_layer(1, 4, Some(0), inner_bounds, inner_bounds, BlendMode::Normal, false);
     inner_faded.scroll_fade_blur = Some(1);
-    inner_faded.fade = [0, 0, 0, 1];
+    inner_faded.fade = alpha_fade;
     let plan_faded = [outer, inner_faded];
     let slots2: [Option<TestTarget>; 2] = [None, None];
     let pools2 = Pools { slots: &slots2, retained: &[], spare: &[], bpp: 4 };
@@ -747,7 +749,16 @@ fn nested_scroll_fade_blur_downgrades_preserving_inner_fade_or_inlining_plain_sc
     assert!(matches!(planner.dispositions[0], Disposition::ScrollFadeBlur { .. }));
     assert!(matches!(planner.dispositions[1], Disposition::Render { cache: None, .. }));
 
-    // 2. Direct nested scroll_fade_blur with plain scissor falls through to Disposition::Inline.
+    // 2. Direct nested scroll_fade_blur with rounded corners also falls through to Disposition::Render.
+    let mut inner_rounded = plain_scissor_layer(1, 4, Some(0), inner_bounds, inner_bounds, BlendMode::Normal, false);
+    inner_rounded.scroll_fade_blur = Some(1);
+    inner_rounded.fade[3] = crate::pack_clip_radii(inner_bounds, [8.0; 4]);
+    let plan_rounded = [outer, inner_rounded];
+    planner.decide(&plan_rounded, &pools2, 64 << 20, true, 4096, 8192);
+    assert!(matches!(planner.dispositions[0], Disposition::ScrollFadeBlur { .. }));
+    assert!(matches!(planner.dispositions[1], Disposition::Render { cache: None, .. }));
+
+    // 3. Direct nested scroll_fade_blur with plain scissor falls through to Disposition::Inline.
     let mut inner_plain = plain_scissor_layer(1, 4, Some(0), inner_bounds, inner_bounds, BlendMode::Normal, false);
     inner_plain.scroll_fade_blur = Some(1);
     let plan_plain = [outer, inner_plain];
@@ -755,11 +766,11 @@ fn nested_scroll_fade_blur_downgrades_preserving_inner_fade_or_inlining_plain_sc
     assert!(matches!(planner.dispositions[0], Disposition::ScrollFadeBlur { .. }));
     assert_eq!(planner.dispositions[1], Disposition::Inline);
 
-    // 3. Grandchild scroll_fade_blur behind an inline middle layer also downgrades cleanly.
+    // 4. Grandchild scroll_fade_blur behind an inline middle layer also downgrades cleanly.
     let mid_inline = plain_scissor_layer(1, 6, Some(0), outer_bounds, outer_bounds, BlendMode::Normal, false);
     let mut grand_faded = plain_scissor_layer(2, 5, Some(1), inner_bounds, inner_bounds, BlendMode::Normal, false);
     grand_faded.scroll_fade_blur = Some(1);
-    grand_faded.fade = [0, 0, 0, 1];
+    grand_faded.fade = alpha_fade;
     let mut outer3 = outer;
     outer3.end = 7;
     let plan_grand = [outer3, mid_inline, grand_faded];
