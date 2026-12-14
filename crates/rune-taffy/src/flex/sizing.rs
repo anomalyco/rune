@@ -13,7 +13,8 @@ use taffy::util::{MaybeMath, MaybeResolve};
 
 use super::{AlgoConstants, item_known_dimension_definiteness, measure_child_size};
 use crate::scratch::{
-    FlexItem, FlexLineRange, RectAxisExt, RectAxisSumExt, SizeAxisExt, SizingKeywordResolution,
+    FlexItem, FlexLineRange, PointAxisExt, RectAxisExt, RectAxisSumExt, SizeAxisExt,
+    SizingKeywordResolution,
     SolverScratch, dir_cross_axis, dir_main_axis, no_calc, overflow_auto_min,
     resolve_sizing_keyword, sum_axis_gaps,
 };
