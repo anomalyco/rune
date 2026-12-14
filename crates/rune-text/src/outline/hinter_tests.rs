@@ -169,22 +169,38 @@ fn web_hinting_options_uses_interpreter_only_for_hinted_truetype_and_never_autoh
 }
 
 #[test]
-fn manifest_disables_skrifa_autohint_shaping_on_browser_wasm32() {
+fn manifest_gates_skrifa_autohint_shaping_behind_opt_in_feature() {
     let root_manifest = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../Cargo.toml"))
         .expect("read workspace Cargo.toml");
     assert!(
         root_manifest.contains(r#"skrifa = { version = "0.44", default-features = false, features = ["std"] }"#),
-        "workspace skrifa must disable default features so browser wasm32 drops autohint_shaping"
+        "workspace skrifa must disable default features so autohint_shaping stays opt-in"
     );
     let text_manifest = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"))
         .expect("read crates/rune-text/Cargo.toml");
-    let non_web_section = text_manifest
-        .split(r#"[target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies]"#)
+    let features_section = text_manifest
+        .split("[features]")
         .nth(1)
         .and_then(|s| s.split("\n[").next())
-        .expect("non-browser wasm32 dependency table");
+        .expect("rune-text [features] table");
     assert!(
-        non_web_section.contains(r#"skrifa = { workspace = true, features = ["autohint_shaping"] }"#),
-        "rune-text must enable skrifa/autohint_shaping strictly on non-browser targets"
+        features_section.contains(r#"autohint-shaping = ["skrifa/autohint_shaping"]"#),
+        "rune-text must expose opt-in autohint-shaping feature forwarding skrifa/autohint_shaping"
+    );
+    let default_line = features_section
+        .lines()
+        .find(|line| line.trim_start().starts_with("default ="))
+        .expect("rune-text default feature list");
+    assert!(
+        !default_line.contains("autohint-shaping"),
+        "rune-text default features must not enable autohint-shaping"
+    );
+    let deps_and_targets = text_manifest
+        .split("[dependencies]")
+        .nth(1)
+        .expect("rune-text dependencies sections");
+    assert!(
+        !deps_and_targets.contains("autohint_shaping"),
+        "rune-text must not unconditionally enable skrifa/autohint_shaping in any target dependency table"
     );
 }

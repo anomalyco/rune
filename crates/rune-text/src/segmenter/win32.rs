@@ -1,20 +1,28 @@
-//! Word boundaries in Thai, Lao, Khmer, Burmese, Chinese and Japanese from Windows' own ICU
-//! (`icu.dll`, Windows 10 1903 and later), for selection only: a double-click, word movement and
-//! the words Parley marks in those runs (`parley_engine::dictionary`). Line breaks never come
-//! from here: Thai, Lao, Khmer and Burmese break lines with ICU4X's baked line dictionaries
-//! (`parley_engine`'s `line-dictionaries`), and Chinese and Japanese break lines without one. So
-//! the exe leaves out ICU4X's word dictionaries (Chinese and Japanese words above all), and
-//! nothing a frame draws ever waits for `icu.dll`.
+//! Word and Southeast Asian line-break boundaries in Thai, Lao, Khmer, Burmese, Chinese and
+//! Japanese from Windows' own ICU (`icu.dll`, Windows 10 1903 and later), mirroring macOS's
+//! `libicucore.A.dylib` backend (`segmenter/macos.rs`). Parley takes `ubrk_open(UBRK_WORD, ...)`
+//! boundaries (filtered for UAX #14 LB9/LB21) for both word navigation inside those runs and
+//! line-break opportunities in Thai, Lao, Khmer and Burmese (`parley_engine::dictionary`), while
+//! double-click and word movement take `UBRK_WORD` boundaries from [`words`]. The default Windows
+//! build therefore links none of ICU4X's complex-script word or line dictionaries (~3.8 MB:
+//! ~2.0 MB CJK word data plus ~1.8 MB Thai/Lao/Khmer/Burmese word and line data).
 //!
 //! ASCII, Latin, and other non-complex scripts stay on ICU4X's rule-based segmenter
 //! (`WordSegmenter::new_for_non_complex_scripts`) and never load `icu.dll` or spawn a thread.
 //! Each complex-script language (`th`, `lo`, `km`, `my`, `ja`) tracks its own explicit load state
-//! (`Unloaded | Warming | Ready | Unavailable`) and warms lazily in the background on first
-//! encounter via `rune_core::task::spawn`, returning rule-based boundaries until ready so the UI
-//! thread never stalls. Once ready, each thread caches per-locale `UBreakIterator` instances via
-//! `ubrk_setText` (detaching back to `EMPTY_U16` after each run), falling back cleanly to
-//! `ubrk_open`/`ubrk_close` when `ubrk_setText` is not exported. The `segmenter-dictionaries`
-//! feature links ICU4X's word dictionaries instead.
+//! (`Unloaded | Warming | Ready | Unavailable`):
+//! - Word selection (`words`) and CJK (`ja`) dictionary words warm lazily in the background on
+//!   first encounter after `first_frame_presented()` via `rune_core::task::spawn`, returning
+//!   rule-based boundaries until ready so cold launch and non-SEA frames never stall on `icu.dll`.
+//! - Southeast Asian (`th`, `lo`, `km`, `my`) Parley dictionary queries (`dictionary_words`) load
+//!   `icu.dll` and query `UBRK_WORD` on demand so spaceless SEA paragraphs wrap cleanly on the
+//!   first layout while preserving full word navigation boundaries (such as Burmese `၏`), falling
+//!   back gracefully (leaving `out` untouched) when `icu.dll` is unavailable.
+//!
+//! Once loaded, each thread caches per-locale `UBreakIterator` instances via `ubrk_setText`
+//! (detaching back to `EMPTY_U16` after each run), falling back cleanly to
+//! `ubrk_open`/`ubrk_close` when `ubrk_setText` is not exported. The opt-in
+//! `segmenter-dictionaries` feature links ICU4X's word and line dictionaries instead.
 
 #![allow(unsafe_code)]
 
@@ -33,19 +41,30 @@ const UBRK_DONE: i32 = -1;
 const MAX_SCRATCH_UTF16: usize = 4096;
 const MAX_SCRATCH_UNITS: usize = 1024;
 
+/// Whether `lang` requires dictionary lookup for UAX #14 line breaking (class `SA`: Thai, Lao,
+/// Khmer, Burmese). Chinese and Japanese (`Ja`) break lines by Unicode rules and only use
+/// dictionary boundaries for word selection and movement.
+const fn is_sea_line_break_lang(lang: ComplexLang) -> bool {
+    matches!(
+        lang,
+        ComplexLang::Th | ComplexLang::Lo | ComplexLang::Km | ComplexLang::My
+    )
+}
+
 /// Per-language lazy load state table (`th`, `lo`, `km`, `my`, `ja`).
 static LANG_STATES: LangLoadTable = LangLoadTable::new();
 
-/// Process-wide `icu.dll` break-iterator exports, loaded lazily on the first background warm job.
+/// Process-wide `icu.dll` break-iterator exports, loaded lazily on the first complex-script query
+/// or background warm job.
 static ICU: OnceLock<Option<Icu>> = OnceLock::new();
 
 /// Static empty UTF-16 buffer used to detach cached `UBreakIterator`s after each call so no
 /// iterator ever retains a pointer into the reusable `utf16` scratch `Vec`.
 static EMPTY_U16: [u16; 1] = [0];
 
-/// Registers Windows' lazy per-language `icu.dll` word segmenter with Parley, once per process.
-/// Spawns zero threads and loads zero DLLs; each complex-script dictionary warms in the background
-/// on first encounter after the first frame is presented.
+/// Registers Windows' `icu.dll` word and Southeast Asian line-break segmenter with Parley, once
+/// per process. Spawns zero threads and loads zero DLLs; pure ASCII/Latin launches never touch
+/// `icu.dll`.
 pub(crate) fn install() {
     parley_engine::dictionary::set_dictionary_segmenter(dictionary_words);
 }
@@ -66,9 +85,15 @@ pub(crate) fn first_frame_presented() {
 }
 
 /// Appends the word boundaries strictly inside `text` (ascending UTF-8 byte offsets) for one
-/// dictionary language (`th`, `lo`, `km`, `my`, or `ja`) once that language is `Ready`; before
-/// then (or if `icu.dll` is unavailable), leaves `out` untouched so Parley's rule-based words
-/// stand without stalling the UI thread.
+/// dictionary language (`th`, `lo`, `km`, `my`, or `ja`).
+///
+/// Mirrors `segmenter/macos.rs` by querying ICU's `UBRK_WORD` (`1`) iterator so Parley gets both
+/// exact word navigation boundaries (preserving Burmese boundaries that `UBRK_LINE` omits) and
+/// UAX #14 Southeast Asian line-break opportunities (after LB9/LB21 filtering). Southeast Asian
+/// runs (`th`, `lo`, `km`, `my`) load `icu.dll` on demand so spaceless paragraphs wrap on the
+/// first layout without baked ICU4X line dictionaries, falling back gracefully (leaving `out`
+/// untouched) when `icu.dll` is unavailable. CJK (`ja`) runs break lines by rule and keep the lazy
+/// background-warm path.
 pub(super) fn dictionary_words(text: &str, language: &str, out: &mut Vec<usize>) {
     if text.is_empty() {
         return;
@@ -76,10 +101,15 @@ pub(super) fn dictionary_words(text: &str, language: &str, out: &mut Vec<usize>)
     let Some(lang) = ComplexLang::from_language(language) else {
         return;
     };
-    if !ensure_ready(lang) {
-        return;
-    }
-    let Some(bounds) = word_bounds(text, lang) else {
+    let bounds = if is_sea_line_break_lang(lang) {
+        sea_dictionary_bounds(text, lang)
+    } else {
+        if !ensure_ready(lang) {
+            return;
+        }
+        word_bounds(text, lang)
+    };
+    let Some(bounds) = bounds else {
         return;
     };
     // ICU's word iterator can end a token where UAX #14 forbids a line break: after standalone
@@ -113,6 +143,36 @@ pub(crate) fn words(text: &str) -> Vec<usize> {
     })
 }
 
+/// Queries `icu.dll`'s `UBRK_WORD` (`1`) iterator synchronously for a Southeast Asian language
+/// (`th`, `lo`, `km`, `my`), advancing its `LANG_STATES` slot to `Ready` or `Unavailable` on first
+/// use so subsequent word queries reuse the settled state without redundant background warming.
+fn sea_dictionary_bounds(text: &str, lang: ComplexLang) -> Option<Vec<usize>> {
+    match LANG_STATES.transition(lang, LangLoadEvent::Encountered) {
+        LangLoadEffect::UseIcu => word_bounds(text, lang),
+        LangLoadEffect::SpawnWarmAndFallback => {
+            let mut guard = WarmGuard {
+                lang,
+                completed: false,
+            };
+            let bounds = word_bounds(text, lang);
+            guard.completed = true;
+            let event = if bounds.is_some() {
+                LangLoadEvent::WarmSucceeded
+            } else {
+                LangLoadEvent::WarmFailed
+            };
+            LANG_STATES.transition(lang, event);
+            bounds
+        }
+        LangLoadEffect::Fallback => {
+            if icu_known_unavailable() {
+                return None;
+            }
+            word_bounds(text, lang)
+        }
+    }
+}
+
 /// Returns `true` when `lang`'s `icu.dll` dictionary is ready for synchronous use. Before
 /// `first_frame_presented()`, records `lang` in the pending bitmask while leaving its slot
 /// `Unloaded` (avoiding Windows DLL loader-lock contention during cold launch). Once the first
@@ -135,7 +195,7 @@ fn ensure_ready(lang: ComplexLang) -> bool {
     }
 }
 
-/// Ensures an unexpected unwind during background warming never wedges a language in `Warming`.
+/// Ensures an unexpected unwind during warming never wedges a language in `Warming`.
 struct WarmGuard {
     lang: ComplexLang,
     completed: bool,
@@ -192,7 +252,7 @@ struct Icu {
     close: UbrkCloseFn,
 }
 
-/// Returns `true` if a prior warm job already proved `icu.dll` is missing on this host.
+/// Returns `true` if a prior load attempt already proved `icu.dll` is missing on this host.
 fn icu_known_unavailable() -> bool {
     ICU.get().is_some_and(Option::is_none)
 }
