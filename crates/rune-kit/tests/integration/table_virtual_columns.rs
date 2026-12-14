@@ -75,7 +75,7 @@ fn defaults_off_leave_cells_visuals_and_accessibility_tree_unchanged() {
         .name("Plain")
         .scroll_wide(true);
         if s.explicit_defaults {
-            t = t.virtual_columns(false).frozen_columns(0);
+            t = t.virtual_columns(false).frozen_columns(0).frozen_trailing_columns(0);
         }
         for c in 0..12 {
             t = t.column(TableColumn::new(format!("c{c}"), format!("Col {c}")).width(COL_W));
