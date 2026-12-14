@@ -203,6 +203,7 @@ impl TextSystem {
         if clear_probe_and_pool {
             self.layouts.clear_hints();
             self.layouts.clear_recycled();
+            self.paragraphs.clear_ghost();
         }
         let layouts_before = self.layouts.len();
         if self.generation > 0 {

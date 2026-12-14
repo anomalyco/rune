@@ -107,11 +107,13 @@ pub(crate) const STALE_BYTES: usize = 384 << 10;
 /// in `ShapeGhostRing` so cyclic tab revisits promote directly into the protected SLRU.
 pub(crate) const PROB_MAX_AGE_COMMITS: u32 = 2;
 
-/// Shared heap byte cap for unreferenced single-hit probationary entries (`!is_promoted()`)
-/// within the `PROB_MAX_AGE_COMMITS` window across `layouts` + `paragraphs`. Native desktop caps
-/// probationary single-hit entries at `2 MiB` (preserving post-close cold-trim and active-trim
-/// headroom while preventing one-shot dynamic list churn from occupying the `16 MiB` protected
-/// SLRU); `wasm32`, `ios`, and `android` cap probationary single-hit entries at `256 KiB`.
+/// Shared entry-byte cap for unreferenced single-hit probationary entries (`!is_promoted()`)
+/// within the `PROB_MAX_AGE_COMMITS` window across `layouts` + `paragraphs` (applied against
+/// probationary entry bytes rather than full-table `map_bytes()` so sparse tables never starve
+/// probationary headroom). Native desktop caps probationary entries at `2 MiB` (preserving
+/// post-close cold-trim and active-trim headroom while preventing one-shot dynamic list churn
+/// from occupying the `16 MiB` protected SLRU); `wasm32`, `ios`, and `android` cap them at
+/// `256 KiB`.
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(crate) const PROB_STALE_BYTES: usize = 2 << 20;
 #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
@@ -361,13 +363,22 @@ impl SlruPlan {
     ) -> Self {
         let prot_cap = match prob_cap {
             Some(cap) => {
-                let prob_total = prob
-                    .iter()
-                    .fold(0usize, |acc, &(_, cost)| acc.saturating_add(cost));
-                let prob_reserve = (entry_budget / SLRU_PROTECTED_DEN)
-                    .min(cap)
-                    .min(prob_total);
-                entry_budget.saturating_sub(prob_reserve)
+                let max_reserve = (entry_budget / SLRU_PROTECTED_DEN).min(cap);
+                let (reserve_cutoff, _, all_fit) = compute_cutoff(prob, max_reserve);
+                let admitted_prob = match all_fit {
+                    Some(used) => used,
+                    None => {
+                        let mut sim = reserve_cutoff;
+                        let mut used = 0usize;
+                        for &(age, cost) in prob.iter() {
+                            if sim.admit(age, cost) {
+                                used = used.saturating_add(cost);
+                            }
+                        }
+                        used
+                    }
+                };
+                entry_budget.saturating_sub(admitted_prob)
             }
             None => entry_budget.saturating_mul(SLRU_PROTECTED_NUM) / SLRU_PROTECTED_DEN,
         };
@@ -450,12 +461,21 @@ pub(super) fn evict_to<T: CachePinned + CacheValue>(cache: &mut Cache<T>, g: u32
         }
     }
     let mut plan = SlruPlan::build(&mut prot, &mut prob, entry_budget, None);
+    let mut has_prob = false;
     cache.retain(|_, e| {
         if e.used == g || e.value.is_pinned() {
+            if !e.is_promoted() {
+                has_prob = true;
+            }
             return true;
         }
-        plan.keep(e, g.wrapping_sub(e.used))
+        let keep = plan.keep(e, g.wrapping_sub(e.used));
+        if keep && !e.is_promoted() {
+            has_prob = true;
+        }
+        keep
     });
+    cache.set_probationary(has_prob);
     shrink_oversized_map(cache, budget);
 }
 
@@ -544,6 +564,7 @@ pub(super) fn evict_shared_slru(
     paragraphs.prune_detached();
     if !recycle {
         layouts.clear_ghost();
+        paragraphs.clear_ghost();
     }
     if max_age.is_none()
         && !layouts.has_probationary()
@@ -555,7 +576,7 @@ pub(super) fn evict_shared_slru(
     shrink_oversized_shared(layouts, paragraphs, budget);
     let map_bytes = layouts.map_bytes().saturating_add(paragraphs.map_bytes());
     let entry_budget = budget.saturating_sub(map_bytes);
-    let prob_cap = PROB_STALE_BYTES.saturating_sub(map_bytes).min(entry_budget);
+    let prob_cap = PROB_STALE_BYTES.min(entry_budget);
     let l_scan = scan_stale(layouts, g, max_age);
     let p_scan = scan_stale(paragraphs, g, max_age);
     layouts.set_probationary(l_scan.has_prob);
@@ -588,16 +609,24 @@ pub(super) fn evict_shared_slru(
             layouts.record_ghost_shapes(&evicted_shapes);
         }
         layouts.set_probationary(layouts_still_prob);
+        let mut evicted_para_shapes: Vec<u64> = Vec::new();
         let mut paragraphs_still_prob = false;
         paragraphs.retain_evicting(layouts, layout_ids, recycle, |_, e| {
             let keep = e.used == g
                 || e.value.is_pinned()
                 || !is_over_age(e, g.wrapping_sub(e.used), max_age);
-            if keep && !e.is_promoted() {
-                paragraphs_still_prob = true;
+            if keep {
+                if !e.is_promoted() {
+                    paragraphs_still_prob = true;
+                }
+            } else if recycle && e.shape != 0 {
+                evicted_para_shapes.push(e.shape);
             }
             keep
         });
+        if recycle {
+            paragraphs.record_ghost_shapes(&evicted_para_shapes);
+        }
         paragraphs.set_probationary(paragraphs_still_prob);
         shrink_oversized_shared(layouts, paragraphs, budget);
         return;
@@ -637,6 +666,7 @@ pub(super) fn evict_shared_slru(
         layouts.record_ghost_shapes(&evicted_shapes);
     }
     layouts.set_probationary(layouts_still_prob);
+    let mut evicted_para_shapes: Vec<u64> = Vec::new();
     let mut paragraphs_still_prob = false;
     paragraphs.retain_evicting(layouts, layout_ids, recycle, |_, e| {
         if e.used == g || e.value.is_pinned() {
@@ -647,14 +677,24 @@ pub(super) fn evict_shared_slru(
         }
         let age = g.wrapping_sub(e.used);
         if is_over_age(e, age, max_age) {
+            if recycle && e.shape != 0 {
+                evicted_para_shapes.push(e.shape);
+            }
             return false;
         }
         let keep = plan.keep(e, age);
-        if keep && !e.is_promoted() {
-            paragraphs_still_prob = true;
+        if keep {
+            if !e.is_promoted() {
+                paragraphs_still_prob = true;
+            }
+        } else if recycle && e.shape != 0 {
+            evicted_para_shapes.push(e.shape);
         }
         keep
     });
+    if recycle {
+        paragraphs.record_ghost_shapes(&evicted_para_shapes);
+    }
     paragraphs.set_probationary(paragraphs_still_prob);
     shrink_oversized_shared(layouts, paragraphs, budget);
 }
@@ -692,7 +732,15 @@ pub(super) fn evict_stale_to<T: CacheValue>(
         return;
     }
     if stale_bytes <= entry_budget {
-        cache.retain(|_, e| keep_always(e) || g.wrapping_sub(e.used) < max_age);
+        let mut has_prob = false;
+        cache.retain(|_, e| {
+            let keep = keep_always(e) || g.wrapping_sub(e.used) < max_age;
+            if keep && !e.is_promoted() {
+                has_prob = true;
+            }
+            keep
+        });
+        cache.set_probationary(has_prob);
         shrink_oversized_map(cache, budget);
         return;
     }
@@ -713,16 +761,25 @@ pub(super) fn evict_stale_to<T: CacheValue>(
         }
     }
     let mut plan = SlruPlan::build(&mut prot, &mut prob, entry_budget, None);
+    let mut has_prob = false;
     cache.retain(|_, e| {
         if keep_always(e) {
+            if !e.is_promoted() {
+                has_prob = true;
+            }
             return true;
         }
         let age = g.wrapping_sub(e.used);
         if age >= max_age {
             return false;
         }
-        plan.keep(e, age)
+        let keep = plan.keep(e, age);
+        if keep && !e.is_promoted() {
+            has_prob = true;
+        }
+        keep
     });
+    cache.set_probationary(has_prob);
     shrink_oversized_map(cache, budget);
 }
 

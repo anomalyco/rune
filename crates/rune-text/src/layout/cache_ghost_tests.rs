@@ -11,6 +11,10 @@ use super::{
 };
 use crate::{Ink, Layout, ParagraphLayout, TextStyle, TextSystem};
 
+fn layout_key(text: &TextSystem, s: &str, style: TextStyle, width: Option<f32>) -> u64 {
+    crate::layout::hash::plain_layout_keys(s, style, 1.0, width, text.family_features_hash).2
+}
+
 #[test]
 fn shape_ghost_ring_is_bounded_and_releases_gauge_on_drop() {
     let mut ring = ShapeGhostRing::default();
@@ -230,8 +234,10 @@ fn probationary_single_hit_churn_stays_bounded_and_recycles_into_layout_pool() {
     assert_eq!(burst.layouts.len(), burst_count as usize, "current commit stays intact");
     burst.end_commit();
     assert!(
-        burst.layouts.heap_bytes() <= PROB_STALE_BYTES,
-        "age-1 single-hit burst must clamp to PROB_STALE_BYTES ({} > {PROB_STALE_BYTES})",
+        burst.layouts.total_bytes() as usize <= PROB_STALE_BYTES
+            && burst.layouts.heap_bytes() <= STALE_BYTES,
+        "age-1 single-hit burst must clamp entry bytes to PROB_STALE_BYTES (entries={} > {PROB_STALE_BYTES}, heap={})",
+        burst.layouts.total_bytes(),
         burst.layouts.heap_bytes(),
     );
     for _ in 0..PROB_MAX_AGE_COMMITS {
@@ -253,7 +259,7 @@ fn protected_multi_hit_and_ghost_promoted_working_set_survives_single_hit_churn(
     // 1. Create a ghost-promoted real layout: shape once, age it out past PROB_MAX_AGE_COMMITS
     //    into ShapeGhostRing, then re-shape so it inserts directly with PROMOTED_BIT = 1.
     let ghost_line = "Ghost-promoted cyclic tab heading that returns after brief churn";
-    let ghost_key = crate::layout::hash::text_hash(ghost_line, &[], style, 1.0, Some(400.0));
+    let ghost_key = layout_key(&text, ghost_line, style, Some(400.0));
     drop(text.layout_rich(ghost_line, &[], style, 1.0, Some(400.0)));
     text.end_commit();
     for _ in 0..=PROB_MAX_AGE_COMMITS {
@@ -275,7 +281,7 @@ fn protected_multi_hit_and_ghost_promoted_working_set_survives_single_hit_churn(
 
     // 2. Create a multi-hit (hits >= 2) real layout promoted across two commits.
     let warm_line = "Warm multi-hit document heading preserved across list churn";
-    let warm_key = crate::layout::hash::text_hash(warm_line, &[], style, 1.0, Some(400.0));
+    let warm_key = layout_key(&text, warm_line, style, Some(400.0));
     drop(text.layout_rich(warm_line, &[], style, 1.0, Some(400.0)));
     text.end_commit();
     drop(text.layout_rich(warm_line, &[], style, 1.0, Some(400.0)));
@@ -347,12 +353,17 @@ fn probationary_eviction_keeps_l1_cache_shape_index_and_layouts_gauge_exact() {
     // also hit L1Cache in the same commit (must NOT promote!).
     let pinned_text = "Externally pinned single-hit layout";
     let pinned = text.layout_rich(pinned_text, &[], style, 1.0, Some(300.0));
-    let pinned_key = crate::layout::hash::text_hash(pinned_text, &[], style, 1.0, Some(300.0));
+    let pinned_key = layout_key(&text, pinned_text, style, Some(300.0));
 
     let shared_text = "Shared layout across layouts and elisions";
     let shared = text.layout_rich(shared_text, &[], style, 1.0, Some(300.0));
-    let shared_key = crate::layout::hash::text_hash(shared_text, &[], style, 1.0, Some(300.0));
-    let shared_shape = crate::shape_key(shared_text, &[], style, 1.0, false, &[]);
+    let (_, shared_shape, shared_key) = crate::layout::hash::plain_layout_keys(
+        shared_text,
+        style,
+        1.0,
+        Some(300.0),
+        text.family_features_hash,
+    );
     text.insert_elision(
         0xBEEF,
         shared_shape,
@@ -372,7 +383,7 @@ fn probationary_eviction_keeps_l1_cache_shape_index_and_layouts_gauge_exact() {
         let a = text.layout_rich(&s, &[], style, 1.0, Some(300.0));
         let b = text.layout_rich(&s, &[], style, 1.0, Some(300.0));
         assert!(Rc::ptr_eq(&a, &b), "same-commit repeat hits L1Cache");
-        let k = crate::layout::hash::text_hash(&s, &[], style, 1.0, Some(300.0));
+        let k = layout_key(&text, &s, style, Some(300.0));
         assert!(
             !text.layouts.get(&k).expect("cached").is_promoted(),
             "same-commit L1 hit must not promote a single-hit entry",
@@ -451,4 +462,106 @@ fn probationary_eviction_keeps_l1_cache_shape_index_and_layouts_gauge_exact() {
     }
     assert_eq!(text.layouts.detached_count(), 0);
     assert!(text.shapes.values().all(|k| text.layouts.contains_key(k)));
+}
+
+#[test]
+fn oversized_probationary_entry_never_starves_promoted_working_set() {
+    let mut layouts: Cache<Rc<Layout<Ink>>> = Cache::default();
+    let mut paragraphs: Cache<Rc<ParagraphLayout>> = Cache::default();
+    let mut shapes = ShapeIndex::default();
+    let mut layout_ids = crate::layout::id::LayoutIds::default();
+
+    // 15 MiB promoted entry + 3 MiB oversized single-hit probationary entry (3 MiB > PROB_STALE_BYTES)
+    // under a 16 MiB entry budget: the oversized probationary entry cannot fit in `prob_cap`, so
+    // `SlruPlan::build` must reserve 0 B for it and keep the 15 MiB promoted entry intact.
+    layouts.insert(
+        1,
+        Entry::new(Rc::new(Layout::default()), 0, 1, 1001)
+            .with_min_cost(15 << 20)
+            .with_promoted(true),
+    );
+    layouts.insert(
+        2,
+        Entry::new(Rc::new(Layout::default()), 1, 1, 2002).with_min_cost(3 << 20),
+    );
+    let budget = (16 << 20) + layouts.map_bytes() + paragraphs.map_bytes();
+    evict_shared_slru(
+        &mut layouts,
+        &mut paragraphs,
+        &mut shapes,
+        &mut layout_ids,
+        2,
+        budget,
+        None,
+        true,
+    );
+
+    let kept = layouts
+        .get(&1)
+        .expect("15 MiB promoted entry must not be starved by an oversized 3 MiB probationary entry");
+    assert!(kept.is_promoted(), "surviving 15 MiB entry must stay promoted");
+    assert!(
+        !layouts.contains_key(&2),
+        "oversized 3 MiB probationary entry exceeding PROB_STALE_BYTES must evict",
+    );
+}
+
+#[test]
+fn evicted_probationary_paragraphs_record_ghost_shapes_and_promote_on_revisit() {
+    let mut text = TextSystem::default();
+    let style = TextStyle::new(13.0, 400.0).mono();
+    let doc = (0..6)
+        .map(|i| format!("let ghost_para_line_{i} = compute({i});"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut spec = crate::TextInput::plain(&doc, &[], style);
+    spec.by_paragraph = true;
+    spec.by_line = true;
+
+    // Shape once (probationary), drop external Rc, and age out past PROB_MAX_AGE_COMMITS.
+    drop(text.layout_text(&spec, false, 1.0, Some(480.0), parley::Alignment::Start, None));
+    assert_eq!(text.paragraphs.len(), 1);
+    text.end_commit();
+    for _ in 0..=PROB_MAX_AGE_COMMITS {
+        text.end_commit();
+    }
+    assert_eq!(
+        text.paragraphs.len(),
+        0,
+        "single-hit unreferenced paragraph layout must age out past PROB_MAX_AGE_COMMITS",
+    );
+    assert!(
+        text.paragraphs.ghost_len() > 0,
+        "evicted probationary paragraph shape key must be recorded in paragraphs ghost ring",
+    );
+
+    // Revisiting the evicted paragraph layout hits the ghost ring and promotes directly.
+    drop(text.layout_text(&spec, false, 1.0, Some(480.0), parley::Alignment::Start, None));
+    let revisited = text
+        .paragraphs
+        .values()
+        .next()
+        .expect("revisited paragraph cached");
+    assert!(
+        revisited.is_promoted(),
+        "re-shaping recently evicted paragraph must promote straight into protected SLRU",
+    );
+
+    // ColdTrim and IdleRest both clear `paragraphs`'s ghost ring cleanly.
+    text.end_commit();
+    text.trim_after_view_close();
+    assert_eq!(text.paragraphs.ghost_len(), 0, "ColdTrim must clear paragraphs ghost ring");
+
+    let doc2 = "let rest_para_a = 1;\nlet rest_para_b = 2;";
+    let mut spec2 = crate::TextInput::plain(doc2, &[], style);
+    spec2.by_paragraph = true;
+    spec2.by_line = true;
+    drop(text.layout_text(&spec2, false, 1.0, Some(480.0), parley::Alignment::Start, None));
+    text.end_commit();
+    for _ in 0..=PROB_MAX_AGE_COMMITS {
+        text.end_commit();
+    }
+    assert!(text.paragraphs.ghost_len() > 0);
+    text.rest();
+    assert_eq!(text.paragraphs.ghost_len(), 0, "IdleRest must clear paragraphs ghost ring");
 }
