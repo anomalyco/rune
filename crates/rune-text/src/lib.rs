@@ -444,6 +444,8 @@ pub use raster::subpixel::SubpixelOrder;
 pub use raster::support::SmoothingSupport;
 #[doc(hidden)]
 pub use raster::support::note_dual_source;
+#[doc(hidden)]
+pub use raster::support::with_dual_source_for_test;
 pub use rune_motion::AnimLoop;
 pub use rune_motion::AnimPlayback;
 pub use rune_motion::AnimRate;

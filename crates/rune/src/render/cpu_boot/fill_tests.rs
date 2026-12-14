@@ -223,7 +223,7 @@ fn parallel_bgr_windfoil_rgb_fill_masks_matches_sync_and_swaps_rgb() {
 
 #[test]
 fn cpu_fill_and_flush_never_fabricate_zero_masks_for_dropped_outline_records() {
-    use crate::text::{OutlineBacking, SubpixelOrder, note_dual_source};
+    use crate::text::{OutlineBacking, SubpixelOrder, with_dual_source_for_test};
 
     // 1. Alpha/RGB Windfoil fills targeting outline records below texel_base stay Pending for GPU
     //    FillPass instead of being stepped to Uploaded with all-zero bytes.
@@ -274,43 +274,44 @@ fn cpu_fill_and_flush_never_fabricate_zero_masks_for_dropped_outline_records() {
     assert!(!text.atlas.has_pending_fills());
 
     // 2. BGR CPU-only fills whose outline records were dropped must never flush zeros or panic.
-    note_dual_source(true);
-    let mut bgr = TextSystem::default();
-    let _c2 = bgr.set_respect_user_font_smoothing(false);
-    attach_text(&mut bgr.atlas);
-    bgr.set_font_smoothing(FontSmoothing::WindfoilRgb);
-    assert!(bgr.set_subpixel_order(SubpixelOrder::Bgr));
-    let bgr_layout = bgr.layout_rich(sample, &[], style, 1.25, None);
-    let mut bgr_quads = Vec::new();
-    bgr.begin_frame();
-    bgr.glyphs_for_layout(&bgr_layout, 1.25, [0.0, 0.0], true, &mut bgr_quads);
-    assert!(fill_with(&mut bgr.atlas, &|_| Spawn(1)).masks > 0);
+    with_dual_source_for_test(true, || {
+        let mut bgr = TextSystem::default();
+        let _c2 = bgr.set_respect_user_font_smoothing(false);
+        attach_text(&mut bgr.atlas);
+        bgr.set_font_smoothing(FontSmoothing::WindfoilRgb);
+        assert!(bgr.set_subpixel_order(SubpixelOrder::Bgr));
+        let bgr_layout = bgr.layout_rich(sample, &[], style, 1.25, None);
+        let mut bgr_quads = Vec::new();
+        bgr.begin_frame();
+        bgr.glyphs_for_layout(&bgr_layout, 1.25, [0.0, 0.0], true, &mut bgr_quads);
+        assert!(fill_with(&mut bgr.atlas, &|_| Spawn(1)).masks > 0);
 
-    bgr.atlas.outlines.set_backing(OutlineBacking::Gpu);
-    bgr.atlas.outlines.drain_dirty_rects(|_, _, _, _, _| {});
-    assert!(!bgr.atlas.outlines.has_full_cpu_texels());
+        bgr.atlas.outlines.set_backing(OutlineBacking::Gpu);
+        bgr.atlas.outlines.drain_dirty_rects(|_, _, _, _, _| {});
+        assert!(!bgr.atlas.outlines.has_full_cpu_texels());
 
-    bgr_quads.clear();
-    bgr.begin_frame();
-    for x in [0.25f32, 0.5, 0.75] {
-        bgr.glyphs_for_layout(&bgr_layout, 1.25, [x, 0.0], true, &mut bgr_quads);
-    }
-    assert!(bgr.atlas.has_pending_fills());
-    let clock_before = bgr.atlas.clock();
-    assert!(
-        !bgr.atlas.flush_cpu_only_fills(),
-        "flush_cpu_only_fills must not write all-zero BGR masks when CPU outlines are absent",
-    );
-    assert!(
-        !bgr.atlas.has_pending_fills(),
-        "unbacked CPU-only BGR fills must be evicted instead of blocking compaction forever",
-    );
-    assert!(
-        bgr.atlas.clock() > clock_before,
-        "evicting unbacked BGR fills must bump atlas clock so the next frame re-extracts them",
-    );
-    assert!(
-        bgr.atlas.take_fills().is_empty(),
-        "GPU FillPass must not receive CPU-only BGR fills",
-    );
+        bgr_quads.clear();
+        bgr.begin_frame();
+        for x in [0.25f32, 0.5, 0.75] {
+            bgr.glyphs_for_layout(&bgr_layout, 1.25, [x, 0.0], true, &mut bgr_quads);
+        }
+        assert!(bgr.atlas.has_pending_fills());
+        let clock_before = bgr.atlas.clock();
+        assert!(
+            !bgr.atlas.flush_cpu_only_fills(),
+            "flush_cpu_only_fills must not write all-zero BGR masks when CPU outlines are absent",
+        );
+        assert!(
+            !bgr.atlas.has_pending_fills(),
+            "unbacked CPU-only BGR fills must be evicted instead of blocking compaction forever",
+        );
+        assert!(
+            bgr.atlas.clock() > clock_before,
+            "evicting unbacked BGR fills must bump atlas clock so the next frame re-extracts them",
+        );
+        assert!(
+            bgr.atlas.take_fills().is_empty(),
+            "GPU FillPass must not receive CPU-only BGR fills",
+        );
+    });
 }
