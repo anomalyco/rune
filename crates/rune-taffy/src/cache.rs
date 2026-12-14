@@ -131,35 +131,30 @@ impl CompactCache {
 
     #[inline]
     pub fn get(&mut self, overflow: u32, pool: &CacheOverflowPool, input: &LayoutInput) -> Option<LayoutOutput> {
-        self.get_with_parent_h(overflow, pool, input, false)
+        self.get_masked(overflow, pool, input, false, false)
     }
 
     #[inline]
-    pub(crate) fn get_with_parent_h(
+    pub(crate) fn get_masked(
         &mut self,
         overflow: u32,
         pool: &CacheOverflowPool,
         input: &LayoutInput,
+        ignore_parent_w: bool,
         ignore_parent_h: bool,
     ) -> Option<LayoutOutput> {
         let meta = self.final_entry.meta;
         if (meta & VALID_BITS_MASK) == 0 || self.mode() != cache_mode(input) {
             return None;
         }
-        let key = CacheKey::from_input(input);
+        let key = CacheKey::from_input_masked(input, ignore_parent_w, ignore_parent_h);
         match input.run_mode {
             RunMode::PerformLayout => {
                 if (meta & FINAL_VALID_BIT) == 0 {
                     return None;
                 }
-                let parent_matches = if ignore_parent_h {
-                    CacheKey::x_axis_parent_size_with_axis(self.final_entry.parent_size)
-                        == CacheKey::x_axis_parent_size_with_axis(key.parent_size)
-                } else {
-                    self.final_entry.parent_size == key.parent_size
-                };
                 if self.final_entry.kd_available_space != key.kd_available_space
-                    || !parent_matches
+                    || self.final_entry.parent_size != key.parent_size
                     || self.final_kd_def() != key.kd_def
                 {
                     return None;
@@ -236,12 +231,25 @@ impl CompactCache {
         }
     }
 
+    #[inline]
     pub fn store(
         &mut self,
         overflow: &mut u32,
         pool: &mut CacheOverflowPool,
         input: &LayoutInput,
         layout_output: LayoutOutput,
+    ) {
+        self.store_masked(overflow, pool, input, layout_output, false, false);
+    }
+
+    pub(crate) fn store_masked(
+        &mut self,
+        overflow: &mut u32,
+        pool: &mut CacheOverflowPool,
+        input: &LayoutInput,
+        layout_output: LayoutOutput,
+        ignore_parent_w: bool,
+        ignore_parent_h: bool,
     ) {
         if input.run_mode == RunMode::PerformHiddenLayout {
             return;
@@ -251,7 +259,7 @@ impl CompactCache {
             self.clear(overflow, pool);
             self.set_mode(mode);
         }
-        let key = CacheKey::from_input(input);
+        let key = CacheKey::from_input_masked(input, ignore_parent_w, ignore_parent_h);
         match input.run_mode {
             RunMode::PerformLayout => {
                 self.final_entry.meta |= FINAL_VALID_BIT;
@@ -397,7 +405,7 @@ impl CompactCache {
         self.strip_overflow_measures(overflow, pool);
         self.final_entry.meta &= !(INLINE_MEASURE_MASK | (INLINE_MEASURE_MASK << RECENT_SHIFT));
         self.set_next_measure_entry(0);
-        // Every valid `CacheKey::from_input` sets at least one axis sign bit in `parent_size`,
+        // Every valid `CacheKey::from_input_masked` sets at least one axis sign bit in `parent_size`,
         // so `0` can never match any future `LayoutInput`.
         self.final_entry.parent_size = 0;
     }
@@ -486,3 +494,6 @@ impl CompactCache {
         }
     }
 }
+
+#[cfg(test)]
+mod invariance_tests;

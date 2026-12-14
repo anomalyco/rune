@@ -426,11 +426,15 @@ where
         let idx = u64::from(node_id) as usize;
         let store = &mut *self.store;
         let slot = &mut store.slots[idx];
-        // Custom leaf measurers receive the full `LayoutInput` (including `parent_size.height`),
-        // so only container slots (handled by built-in Taffy algorithms) may ignore `parent_size.height`.
-        let ignore_parent_h = slot.child_len() != 0 && slot.style.ignores_parent_height();
-        slot.cache
-            .get_with_parent_h(slot.cache_overflow, &store.cache_overflows, input, ignore_parent_h)
+        let ignore_parent_w = slot.style.ignores_parent_width();
+        let ignore_parent_h = slot.style.ignores_parent_height();
+        slot.cache.get_masked(
+            slot.cache_overflow,
+            &store.cache_overflows,
+            input,
+            ignore_parent_w,
+            ignore_parent_h,
+        )
     }
 
     #[inline(always)]
@@ -438,8 +442,16 @@ where
         let idx = u64::from(node_id) as usize;
         let store = &mut *self.store;
         let slot = &mut store.slots[idx];
-        slot.cache
-            .store(&mut slot.cache_overflow, &mut store.cache_overflows, input, layout_output);
+        let ignore_parent_w = slot.style.ignores_parent_width();
+        let ignore_parent_h = slot.style.ignores_parent_height();
+        slot.cache.store_masked(
+            &mut slot.cache_overflow,
+            &mut store.cache_overflows,
+            input,
+            layout_output,
+            ignore_parent_w,
+            ignore_parent_h,
+        );
     }
 
     #[inline(always)]

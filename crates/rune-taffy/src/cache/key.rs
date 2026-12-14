@@ -52,7 +52,11 @@ pub(super) struct CacheKey {
 
 impl CacheKey {
     #[inline(always)]
-    pub(super) fn from_input(input: &LayoutInput) -> Self {
+    pub(super) fn from_input_masked(
+        input: &LayoutInput,
+        ignore_parent_w: bool,
+        ignore_parent_h: bool,
+    ) -> Self {
         let extra_bits = match input.axis {
             RequestedAxis::Horizontal => SIGN_BIT_1,
             RequestedAxis::Vertical => SIGN_BIT_2,
@@ -60,9 +64,13 @@ impl CacheKey {
         };
         let def_w = input.known_dimensions_are_definite.width || input.known_dimensions.width.is_none();
         let def_h = input.known_dimensions_are_definite.height || input.known_dimensions.height.is_none();
+        let parent_size = Size {
+            width: if ignore_parent_w { None } else { input.parent_size.width },
+            height: if ignore_parent_h { None } else { input.parent_size.height },
+        };
         Self {
             kd_available_space: size_mixed_cache_key(input.known_dimensions, input.available_space),
-            parent_size: (size_option_cache_key(input.parent_size) & NON_SIGN_BITS_MASK) | extra_bits,
+            parent_size: (size_option_cache_key(parent_size) & NON_SIGN_BITS_MASK) | extra_bits,
             kd_def: (def_w as u8) | ((def_h as u8) << 1),
         }
     }
@@ -70,11 +78,6 @@ impl CacheKey {
     #[inline(always)]
     pub(super) fn x_axis_parent_size(parent_size: u64) -> u64 {
         parent_size & (X_AXIS_VALUE_MASK & NON_SIGN_BITS_MASK)
-    }
-
-    #[inline(always)]
-    pub(super) fn x_axis_parent_size_with_axis(parent_size: u64) -> u64 {
-        parent_size & (X_AXIS_VALUE_MASK | BOTH_SIGN_BITS_MASK)
     }
 
     #[inline(always)]

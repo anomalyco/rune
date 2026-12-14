@@ -1,0 +1,230 @@
+#![forbid(unsafe_code)]
+
+use core::mem::size_of;
+
+use taffy::geometry::{Point, Rect, Size};
+use taffy::tree::Layout;
+
+use super::*;
+
+#[test]
+fn dense_and_sparse_key_index_sync_across_mount_growth_rekey_unmount_and_trim() {
+    let mut store = LayoutStore::with_capacity(16);
+
+    // 1. Mount dense sequential keys 0..200: sparse_by_key stays completely empty.
+    store.begin_commit();
+    let mut slots = Vec::new();
+    for k in 0..200u64 {
+        let m = store.begin_children();
+        let (s, _) = store.sync_node(k, k as u32, CompactStyle::default(), Some(k + 1), false, m, false);
+        slots.push((k, s));
+    }
+    store.finish_flatten();
+
+    assert_eq!(store.live_count(), 200);
+    assert_eq!(store.sparse_by_key.len(), 0);
+    assert_eq!(store.storage_stats().sparse_capacity, 0);
+    assert_eq!(store.dense_live, 200);
+    for &(k, s) in &slots {
+        assert_eq!(store.mounted_node_index(k), Some(k as usize));
+        assert_eq!(store.measure_hash(k), Some(Some(k + 1)));
+        assert!(store.mounted_style(k, s).is_some());
+    }
+
+    // 2. Mount high sparse keys (including u64::MAX - 5) and a boundary key (900) that initially
+    //    spills to sparse_by_key while dense_cap is smaller, then grow the store so dense_cap > 900.
+    let sparse_keys = [u64::MAX - 5, u64::MAX, 1_000_000, 900];
+    store.begin_commit();
+    for &(k, _) in &slots {
+        let m = store.begin_children();
+        let _ = store.sync_node(k, k as u32, CompactStyle::default(), Some(k + 1), false, m, false);
+    }
+    let mut sparse_slots = Vec::new();
+    for (i, &sk) in sparse_keys.iter().enumerate() {
+        let m = store.begin_children();
+        let idx = 200 + i as u32;
+        let (s, _) = store.sync_node(sk, idx, CompactStyle::default(), Some(sk), false, m, false);
+        sparse_slots.push((sk, s, idx));
+    }
+    store.finish_flatten();
+    assert_eq!(store.live_count(), 204);
+    assert!(store.dense_by_key.len() <= store.dense_key_cap());
+    for &(sk, s, idx) in &sparse_slots {
+        assert_eq!(store.mounted_node_index(sk), Some(idx as usize));
+        assert_eq!(store.measure_hash(sk), Some(Some(sk)));
+        assert!(store.mounted_style(sk, s).is_some());
+    }
+
+    // Grow past 300 nodes so dense_cap exceeds 900, while keeping key 900 & u64::MAX - 5 live.
+    store.begin_commit();
+    for k in 0..320u64 {
+        let m = store.begin_children();
+        let _ = store.sync_node(k, k as u32, CompactStyle::default(), Some(k + 1), false, m, false);
+    }
+    for (i, &sk) in sparse_keys.iter().enumerate() {
+        let m = store.begin_children();
+        let idx = 320 + i as u32;
+        let _ = store.sync_node(sk, idx, CompactStyle::default(), Some(sk), false, m, false);
+    }
+    store.finish_flatten();
+    assert_eq!(store.live_count(), 324);
+    assert!(store.dense_key_cap() > 900);
+    assert_eq!(store.mounted_node_index(900), Some(323));
+    assert_eq!(store.mounted_node_index(u64::MAX - 5), Some(320));
+
+    // Rekey a dense key to a sparse key and a sparse key to a dense key.
+    let s_dense = SlotId(store.key_get(10).unwrap());
+    let s_sparse = SlotId(store.key_get(u64::MAX - 5).unwrap());
+    store.begin_commit();
+    let rekeys = [
+        (10u64, u64::MAX - 99, s_dense, 0u32),
+        (u64::MAX - 5, 10u64, s_sparse, 1u32),
+    ];
+    store.rekey_and_reuse_batch(rekeys.into_iter());
+    let m900 = store.begin_children();
+    let (mut s900, _) = store.sync_node(900, 2, CompactStyle::default(), Some(900), false, m900, false);
+    store.finish_flatten();
+    assert_eq!(store.live_count(), 3);
+    assert_eq!(store.mounted_node_index(10), Some(1));
+    assert_eq!(store.mounted_node_index(u64::MAX - 99), Some(0));
+    assert_eq!(store.mounted_node_index(900), Some(2));
+    assert_eq!(store.mounted_node_index(u64::MAX - 5), None);
+    assert_eq!(store.mounted_node_index(0), None);
+
+    // Compact via trim(false) & verify stats accounting + lookups after compaction.
+    assert!(store.needs_compact());
+    let mut remapped = [s_dense, s_sparse, s900];
+    store.trim(false, Some(&mut s900), |me, new_s| remapped[me as usize] = new_s);
+    assert_eq!(remapped[2], s900);
+    assert_eq!(store.live_count(), 3);
+    assert!(store.mounted_style(u64::MAX - 99, remapped[0]).is_some());
+    assert!(store.mounted_style(10, remapped[1]).is_some());
+    assert!(store.mounted_style(900, remapped[2]).is_some());
+
+    let stats = store.storage_stats();
+    assert_eq!(stats.live_nodes, 3);
+    assert!(
+        stats.inline_buffer_bytes >= store.dense_by_key.capacity() * size_of::<u32>(),
+        "storage_stats must account for dense_by_key capacity"
+    );
+
+    // Idle trim preserves live mappings and shrinks dense_by_key cleanly.
+    store.trim(true, Some(&mut s900), |me, new_s| remapped[me as usize] = new_s);
+    assert_eq!(store.live_count(), 3);
+    assert!(store.mounted_style(u64::MAX - 99, remapped[0]).is_some());
+    assert!(store.mounted_style(10, remapped[1]).is_some());
+    assert!(store.mounted_style(900, remapped[2]).is_some());
+
+    // Unmount everything -> idle rest releases both dense_by_key and sparse_by_key to 0.
+    store.begin_commit();
+    store.finish_flatten();
+    assert_eq!(store.live_count(), 0);
+    store.trim(true, None, |_, _| {});
+    assert_eq!(store.dense_by_key.capacity(), 0);
+    assert_eq!(store.sparse_by_key.capacity(), 0);
+    assert_eq!(store.storage_stats().total_retained_bytes, 0);
+}
+
+#[test]
+fn set_box_layout_skips_mark_box_written_when_rect_and_inset_bits_are_unchanged() {
+    let mut store = LayoutStore::new();
+    store.begin_commit();
+
+    // Slot A: zero inset (`INSET_ZERO`)
+    let st_zero = CompactStyle::default();
+    let ma = store.begin_children();
+    let (sa, _) = store.sync_node(1, 0, st_zero, None, false, ma, false);
+
+    // Slot B: inline length padding (`INSET_INLINE_PAD`)
+    let mut st_pad = CompactStyle::default();
+    st_pad.set_padding_all(8.0);
+    let mb = store.begin_children();
+    let (sb, _) = store.sync_node(2, 1, st_pad, None, false, mb, false);
+
+    // Slot C: padding + border (`INSET_SIDE`)
+    let mut st_border = CompactStyle::default();
+    st_border.set_padding_all(4.0);
+    st_border.set_border([2.0, 2.0, 2.0, 2.0]);
+    let mc = store.begin_children();
+    let (sc, _) = store.sync_node(3, 2, st_border, None, false, mc, false);
+    store.finish_flatten();
+
+    // Fresh store reports written until first `clear_box_written()`.
+    assert!(store.is_box_written(sa));
+    assert!(store.is_box_written(sb));
+    assert!(store.is_box_written(sc));
+
+    let lay_a = Layout {
+        location: Point { x: 10.0, y: 20.0 },
+        size: Size { width: 100.0, height: 40.0 },
+        ..Layout::default()
+    };
+    let lay_b = Layout {
+        location: Point { x: 0.0, y: 60.0 },
+        size: Size { width: 120.0, height: 50.0 },
+        padding: Rect { left: 8.0, right: 8.0, top: 8.0, bottom: 8.0 },
+        ..Layout::default()
+    };
+    let lay_c = Layout {
+        location: Point { x: 0.0, y: 110.0 },
+        size: Size { width: 120.0, height: 50.0 },
+        padding: Rect { left: 4.0, right: 4.0, top: 4.0, bottom: 4.0 },
+        border: Rect { left: 2.0, right: 2.0, top: 2.0, bottom: 2.0 },
+        ..Layout::default()
+    };
+
+    store.set_box_layout(sa.0 as usize, &lay_a);
+    store.set_box_layout(sb.0 as usize, &lay_b);
+    store.set_box_layout(sc.0 as usize, &lay_c);
+    store.clear_box_written();
+    assert!(!store.is_box_written(sa));
+    assert!(!store.is_box_written(sb));
+    assert!(!store.is_box_written(sc));
+
+    // Writing bit-identical layouts must NOT mark any slot written.
+    store.set_box_layout(sa.0 as usize, &lay_a);
+    store.set_box_layout(sb.0 as usize, &lay_b);
+    store.set_box_layout(sc.0 as usize, &lay_c);
+    assert!(!store.is_box_written(sa), "unchanged INSET_ZERO must stay clean");
+    assert!(!store.is_box_written(sb), "unchanged INSET_INLINE_PAD must stay clean");
+    assert!(!store.is_box_written(sc), "unchanged INSET_SIDE must stay clean");
+
+    // Changing a single bit in rect (0.0 -> -0.0 on location.x) marks written.
+    let mut lay_b_neg0 = lay_b;
+    lay_b_neg0.location.x = -0.0;
+    store.set_box_layout(sb.0 as usize, &lay_b_neg0);
+    assert!(store.is_box_written(sb), "sign-bit change on rect must mark written");
+    assert!(!store.is_box_written(sa));
+    assert!(!store.is_box_written(sc));
+
+    // Changing inset value in INSET_SIDE marks written.
+    let mut lay_c_inset = lay_c;
+    lay_c_inset.border.right = 3.0;
+    store.set_box_layout(sc.0 as usize, &lay_c_inset);
+    assert!(store.is_box_written(sc), "inset value change must mark written");
+
+    // Changing inset mode from INSET_SIDE -> INSET_ZERO marks written.
+    store.clear_box_written();
+    let mut lay_c_zero = lay_c_inset;
+    lay_c_zero.padding = Rect { left: 0.0, right: 0.0, top: 0.0, bottom: 0.0 };
+    lay_c_zero.border = Rect { left: 0.0, right: 0.0, top: 0.0, bottom: 0.0 };
+    store.set_box_layout(sc.0 as usize, &lay_c_zero);
+    assert!(store.is_box_written(sc), "INSET_SIDE -> INSET_ZERO must mark written");
+
+    // Changing location.x on INSET_ZERO marks written.
+    store.clear_box_written();
+    let mut lay_a_moved = lay_a;
+    lay_a_moved.location.x = 12.0;
+    store.set_box_layout(sa.0 as usize, &lay_a_moved);
+    assert!(store.is_box_written(sa), "moved rect must mark written");
+
+    // Newly mounted slot with 0x0 box still starts marked written on mount.
+    store.clear_box_written();
+    store.begin_commit();
+    let md = store.begin_children();
+    let (sd, _) = store.sync_node(4, 3, CompactStyle::default(), None, false, md, false);
+    assert!(store.is_box_written(sd), "newly mounted slot must be marked written");
+    store.set_box_layout(sd.0 as usize, &Layout::default());
+    assert!(store.is_box_written(sd), "newly mounted 0x0 slot remains marked written");
+    store.finish_flatten();
+}
