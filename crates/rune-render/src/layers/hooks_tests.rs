@@ -11,7 +11,11 @@ use crate::element_shader::{
 use crate::layers::{Layers, SparePolicy, layer_effects_registered, register_layer_effects};
 
 #[test]
-fn plain_layers_effect_warm_and_worker_lifecycle_never_register_hooks() {
+fn plain_lifecycle_stays_unregistered_until_effect_entrypoints_register_hooks() {
+    // Phase 1: exercise plain `Layers`, `EffectWarm`, and `CompileWorker` lifecycles before any
+    // effect entrypoint runs in this test. Because `OnceLock` hooks are process-global, capture
+    // whether a sibling test already registered a hook before Phase 1 (when run in isolation or
+    // under `layers`, all four start false and must remain false across every plain call).
     let before = (
         layer_effects_registered(),
         backdrop_blur_registered(),
@@ -50,8 +54,6 @@ fn plain_layers_effect_warm_and_worker_lifecycle_never_register_hooks() {
     assert!(worker.prewarm_specs().is_empty());
     drop(worker);
 
-    // None of the plain operations above may trigger registration of any hook that was
-    // unregistered beforehand (when run in isolation, all four stay false).
     if !before.0 {
         assert!(
             !layer_effects_registered(),
@@ -76,10 +78,8 @@ fn plain_layers_effect_warm_and_worker_lifecycle_never_register_hooks() {
             "plain CompileWorker lifecycle must not register ELEMENT_SHADER_RENDER_HOOK"
         );
     }
-}
 
-#[test]
-fn effect_entrypoints_register_hooks_and_dispatch_cleanly() {
+    // Phase 2: effect entrypoints register each hook table and dispatch cleanly.
     let all = PrewarmEffects::from(true);
     assert_eq!(all, PrewarmEffects::ALL);
     assert!(
@@ -112,7 +112,7 @@ fn effect_entrypoints_register_hooks_and_dispatch_cleanly() {
     worker.cancel_pending();
     drop(worker);
 
-    // Explicit registration helpers are idempotent and leave post-registration operations working.
+    // Explicit registration helpers are idempotent and keep post-registration paths working.
     register_layer_effects();
     register_backdrop_blur();
     register_effect_warm();
