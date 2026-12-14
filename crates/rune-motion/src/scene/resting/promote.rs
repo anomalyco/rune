@@ -404,7 +404,9 @@ impl Scene {
         } else {
             live.saturating_mul(2).max(64)
         };
-        let sparse = self.resting.nodes.capacity() > floor || self.resting.free.capacity() > 64;
+        let sparse = self.resting.nodes.capacity() > floor
+            || self.resting.free.capacity() > 64
+            || (!self.resting.free.is_empty() && live.saturating_mul(2) <= self.resting.nodes.len());
         if sparse {
             let old_len = self.resting.nodes.len();
             let mut remap = vec![NONE; old_len];

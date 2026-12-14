@@ -8,7 +8,9 @@ use crate::{
 };
 
 fn focused_key<S: 'static>(rt: &Runtime<S>) -> Option<String> {
-    rt.elements().into_iter().find(|e| e.focused).and_then(|e| e.key)
+    rt.core()
+        .focused_index()
+        .and_then(|i| rt.core().tree.nodes[i].key.as_deref().map(str::to_owned))
 }
 
 fn focused_path<S: 'static>(rt: &Runtime<S>) -> Option<String> {

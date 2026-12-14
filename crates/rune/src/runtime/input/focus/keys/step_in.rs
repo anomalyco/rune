@@ -85,7 +85,7 @@ impl RuntimeCore {
         let scope_path = self.tree.nodes[scope].path.to_string();
         let focused = self.focused_index();
         let focused_strictly_inside = focused
-            .is_some_and(|fi| fi != scope && path_inside(&self.tree.nodes, fi, scope));
+            .is_some_and(|fi| fi != scope && node_in_subtree(&self.tree.nodes, fi, scope));
 
         // Inline links inside a focused text element strictly inside `scope`: step link-by-link
         // before leaving the text element, updating ring modality per `ring`.
@@ -140,7 +140,7 @@ impl RuntimeCore {
             && let Some(fi) = focused
             && self.caret_row_stops_host_of(fi).is_some_and(|h| {
                 h != scope
-                    && path_inside(&self.tree.nodes, h, scope)
+                    && node_in_subtree(&self.tree.nodes, h, scope)
                     && layer_scope.is_none_or(|l| path_inside(&self.tree.nodes, h, l))
             })
         {
@@ -198,12 +198,12 @@ impl RuntimeCore {
             None
         } else {
             focused
-                .filter(|&fi| fi != scope && path_inside(&self.tree.nodes, fi, scope))
+                .filter(|&fi| fi != scope && node_in_subtree(&self.tree.nodes, fi, scope))
                 .or_else(|| {
                     lost_from.as_deref().and_then(|p| {
                         self.tree
                             .find_path(p, |_| true)
-                            .filter(|&k| k != scope && path_inside(&self.tree.nodes, k, scope))
+                            .filter(|&k| k != scope && node_in_subtree(&self.tree.nodes, k, scope))
                     })
                 })
         };
@@ -248,7 +248,7 @@ impl RuntimeCore {
         let target_is_input = self.tree.nodes[target].input.is_some();
         let cb_changed = if let Some(host) = self.caret_row_stops_host_of(target).filter(|&h| {
             h != scope
-                && path_inside(&self.tree.nodes, h, scope)
+                && node_in_subtree(&self.tree.nodes, h, scope)
                 && layer_scope.is_none_or(|l| path_inside(&self.tree.nodes, h, l))
         }) {
             let before_dirty = self.commit.dirty;

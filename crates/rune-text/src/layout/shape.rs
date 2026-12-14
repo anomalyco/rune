@@ -634,7 +634,7 @@ impl TextSystem {
         align: Alignment,
         fit: bool,
         pretty: bool,
-        indented: bool,
+        has_indented_blocks: bool,
         plain_single: bool,
         no_wrap: &[(usize, usize)],
         shape_key: u64,
@@ -666,7 +666,7 @@ impl TextSystem {
             let source = if entry.can_rebreak_in_place(g, max_width, || {
                 // Unlike a second positive width, zero is a min-content probe.
                 // Compare the complete key for simple, unindented layout only.
-                !indented
+                !has_indented_blocks
                     && spec.line_layouts.is_empty()
                     && !fit
                     && spec.text_indent == 0.0

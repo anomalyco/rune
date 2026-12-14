@@ -62,7 +62,9 @@ fn build_bimodal_two_pane_scene(left_dx: f32, right_dx: f32) -> Vec<Instance> {
         let row = (i / 100) as f32;
         let x = 336.0 + col * 9.0 + left_dx;
         let y = 4.0 + row * 20.4;
-        out.push(mk_glyph(x, y, 10_000.0 + i as f32, left_clip));
+        let mut g = mk_glyph(x, y, 10_000.0 + i as f32, left_clip);
+        g.rect[3] = 21.0;
+        out.push(g);
     }
     let right_clip = [1000.0, 0.0, 1920.0, 1040.0];
     for i in 0..5_000usize {
@@ -70,7 +72,9 @@ fn build_bimodal_two_pane_scene(left_dx: f32, right_dx: f32) -> Vec<Instance> {
         let row = (i / 100) as f32;
         let x = 1016.0 + col * 9.0 + right_dx;
         let y = 4.0 + row * 20.4;
-        out.push(mk_glyph(x, y, 20_000.0 + i as f32, right_clip));
+        let mut g = mk_glyph(x, y, 20_000.0 + i as f32, right_clip);
+        g.rect[3] = 21.0;
+        out.push(g);
     }
     assert_eq!(out.len(), 12_000);
     out

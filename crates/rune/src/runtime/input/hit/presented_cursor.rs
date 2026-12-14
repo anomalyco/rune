@@ -12,7 +12,7 @@ use super::grid::{
 };
 use crate::present::{
     FrameId, HitEntry, HitQuery, LayerContentKey, PresentBridge, PresentRect, PresentedFrame,
-    RetainedLayerContent, RetainedLayerId, SceneGeneration, TargetRegistry,
+    RetainedLayerContent, RetainedLayerId, RetainedTargetBinding, SceneGeneration, TargetRegistry,
 };
 use crate::runtime::RuntimeCore;
 
@@ -42,12 +42,30 @@ struct PresentedRunStamp {
     hit_order_ptr: usize,
 }
 
+#[inline]
+fn hash_layer_targets(targets: &[RetainedTargetBinding]) -> u64 {
+    use std::hash::Hasher;
+    let mut h = rustc_hash::FxHasher::default();
+    h.write_usize(targets.len());
+    for t in targets {
+        h.write_u64(t.target.0);
+        h.write_u32(t.generation.0);
+        h.write_u64(t.node_id.0);
+        h.write_u32(t.local_rect.x.to_bits());
+        h.write_u32(t.local_rect.y.to_bits());
+        h.write_u32(t.local_rect.w.to_bits());
+        h.write_u32(t.local_rect.h.to_bits());
+    }
+    h.finish()
+}
+
 /// Cached local-space [`SpatialGrid`] over one [`RetainedLayerContent::targets`] slice, keyed by
 /// [`LayerContentKey`] so 120 Hz `PoseOnly` scroll ticks reuse the same grid without rebuilding.
 struct LayerTargetGrid {
     key: LayerContentKey,
     targets_len: usize,
-    targets_ptr: usize,
+    targets_ptr: std::cell::Cell<usize>,
+    targets_hash: u64,
     origin_x: f32,
     origin_y: f32,
     grid: SpatialGrid,
@@ -105,7 +123,8 @@ impl LayerTargetGrid {
         Some(Self {
             key: content.key,
             targets_len: len,
-            targets_ptr: content.targets.as_ptr().addr(),
+            targets_ptr: std::cell::Cell::new(content.targets.as_ptr().addr()),
+            targets_hash: hash_layer_targets(&content.targets),
             origin_x,
             origin_y,
             grid,
@@ -114,9 +133,19 @@ impl LayerTargetGrid {
 
     #[inline]
     fn matches(&self, content: &RetainedLayerContent) -> bool {
-        self.key == content.key
-            && self.targets_len == content.targets.len()
-            && self.targets_ptr == content.targets.as_ptr().addr()
+        if self.key != content.key || self.targets_len != content.targets.len() {
+            return false;
+        }
+        let ptr = content.targets.as_ptr().addr();
+        if self.targets_ptr.get() == ptr {
+            return true;
+        }
+        if hash_layer_targets(&content.targets) == self.targets_hash {
+            self.targets_ptr.set(ptr);
+            true
+        } else {
+            false
+        }
     }
 
     #[inline]

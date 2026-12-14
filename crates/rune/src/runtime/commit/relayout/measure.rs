@@ -116,7 +116,7 @@ impl Measurement<'_> {
                 "Relayout skipped dirty_text_nodes while a redacted or stale-epoch text node existed"
             );
         }
-        let (layout, mut nodes, above_fit_styles) = self.solve_inner(
+        let (layout, mut nodes, above_fit_styles, carried_non_reused) = self.solve_inner(
             text,
             taffy,
             root,
@@ -167,6 +167,7 @@ impl Measurement<'_> {
             selection: Vec::new(),
             above_fit_styles,
             root_authored_height: prev_root_height,
+            carried_non_reused,
             retained_rebuilt: 0,
             retained_region_reads: Vec::new(),
             eager_scroll_culls: self.eager_scroll_culls.take(),
@@ -286,7 +287,7 @@ impl Measurement<'_> {
     }
 
     /// Lays `nodes` out from `root_id` at the viewport, places them, and lays out their text.
-    pub(in crate::runtime) fn solve(&mut self, text: &mut TextSystem, taffy: LayoutEngine, root_id: SlotId, nodes: Vec<Node>, reused: &[memo_reuse::ReusedSpan]) -> (LayoutEngine, Vec<Node>, Vec<(usize, CompactStyle)>) {
+    pub(in crate::runtime) fn solve(&mut self, text: &mut TextSystem, taffy: LayoutEngine, root_id: SlotId, nodes: Vec<Node>, reused: &[memo_reuse::ReusedSpan]) -> (LayoutEngine, Vec<Node>, Vec<(usize, CompactStyle)>, bool) {
         self.solve_inner(text, taffy, root_id, nodes, reused, true, None, None, None)
     }
 
@@ -302,7 +303,7 @@ impl Measurement<'_> {
         mut has_trailing: Option<bool>,
         has_auto_line_widgets: Option<bool>,
         verified_text_epoch: Option<u64>,
-    ) -> (LayoutEngine, Vec<Node>, Vec<(usize, CompactStyle)>) {
+    ) -> (LayoutEngine, Vec<Node>, Vec<(usize, CompactStyle)>, bool) {
         reset_taffy_visits(&mut taffy);
         let mut placed_nodes = 0usize;
         let mut text_visited_nodes = 0usize;
@@ -501,15 +502,12 @@ impl Measurement<'_> {
         self.eager_scroll_culls = Some(applied_culls);
 
         if self.committing {
-            if carried_non_reused && reused.is_empty() {
-                text.touch_kept_layouts();
-            }
             self.stats.layout_total_nodes = nodes.len();
             self.stats.layout_solver_visits = self.stats.layout_solver_visits.saturating_add(taffy_visits(&taffy));
             self.stats.layout_placed_nodes = self.stats.layout_placed_nodes.saturating_add(placed_nodes);
             self.stats.layout_text_visited_nodes = self.stats.layout_text_visited_nodes.saturating_add(text_visited_nodes);
         }
-        (taffy, nodes, above_fit_styles)
+        (taffy, nodes, above_fit_styles, carried_non_reused)
     }
 }
 

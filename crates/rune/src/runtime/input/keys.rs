@@ -259,7 +259,7 @@ impl RuntimeCore {
         if !ext_mod {
             match self.focus_key(app, ev, shown, layer_scope, one) {
                 focus::FocusKeyOutcome::Local => {
-                    return if !self.commit.dirty && !one.frame_work() {
+                    return if !self.commit.dirty {
                         input::KeyOutcome::Local
                     } else {
                         Handled
