@@ -131,6 +131,24 @@ impl ImageAtlas {
         Some(placed)
     }
 
+    /// Returns `true` if `(page, [u0, v0, uw, vh])` overlaps a dirty, resized, pending-adopt, or
+    /// full-upload region on `page`, failing closed when `page` is missing or `uv` is non-finite.
+    #[doc(hidden)]
+    pub fn rect_is_dirty(&self, page: usize, [u0, v0, uw, vh]: [f32; 4]) -> bool {
+        let Some(p) = self.pages.get(page) else { return true };
+        if p.full_upload || p.resized || p.dirty_overflow || p.pending_adopt { return true; }
+        let Some((dy0, dy1)) = p.dirty else { return false };
+        if !u0.is_finite() || !v0.is_finite() || uw <= 0.0 || vh <= 0.0 { return true; }
+        if !p.dirty_rects.is_empty() {
+            let (u1, v1) = (u0 + uw, v0 + vh);
+            p.dirty_rects.iter().any(|&(r, _)| {
+                u0 < (r[0] + r[2]) as f32 && u1 > r[0] as f32 && v0 < (r[1] + r[3]) as f32 && v1 > r[1] as f32
+            })
+        } else {
+            v0 < dy1 as f32 && (v0 + vh) > dy0 as f32
+        }
+    }
+
     /// Refines `Settled { on_screen }` on every settled slot using `on_screen(page, rect)` before
     /// idle rest eviction runs, so clipped off-screen overscan slots become `Settled { on_screen: false }`.
     #[doc(hidden)]

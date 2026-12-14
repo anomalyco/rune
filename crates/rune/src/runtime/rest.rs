@@ -501,7 +501,7 @@ impl RuntimeCore {
         fill_due
             && !self.has_active_scroll_coast()
             && !self.wheel_gesture_active()
-            && (self.anim_sources().is_empty() || self.anim_sources() == AnimSource::VIRTUAL_FILL)
+            && (self.anim_sources() == 0 || self.anim_sources() == AnimSource::VIRTUAL_FILL)
     }
 
     /// Fast post-`on_rest` image atlas sweep used after unseen `GiveBackAll` (`all == true`).
