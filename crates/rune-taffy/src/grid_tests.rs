@@ -940,7 +940,7 @@ fn css_grid_hook_registers_from_setters_and_matches_baseline_with_oof() {
         assert_eq!(comp.box_layout(ck[i]), base.box_layout(bk[i]), "hooked grid child {i}");
     }
     assert!(
-        comp.last_computed_nodes() >= kids.len() + 1,
+        comp.last_computed_nodes() > kids.len(),
         "CSS_GRID_HOOK must propagate computed_nodes back to LayoutStore (got {})",
         comp.last_computed_nodes()
     );

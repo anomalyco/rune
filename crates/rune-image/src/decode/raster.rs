@@ -18,7 +18,7 @@ use super::DecodedRgba;
 use super::over_budget;
 
 #[cfg(feature = "png")]
-pub use super::png::{png_rgba_bytes, png_rgba8};
+pub use super::png::{png_rgba_bytes, png_rgba_bytes_srgb, png_rgba8};
 
 /// Decoded still raster pixels in straight-alpha RGBA8 together with colour gamut and optional
 /// preserved oriented source `intrinsic` size (populated by `load_resized` / `file_resized`).

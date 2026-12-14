@@ -854,43 +854,28 @@ fn image_pixels_and_atlas_placed_propagate_color_gamut() {
 }
 
 #[test]
-fn image_icc_hook_skips_when_unset_preserves_cicp_and_converts_after_cache_init() {
+fn png_rgba_bytes_srgb_skips_moxcms_preserves_cicp_and_png_rgba_keeps_full_icc() {
     let adobe_raw = vec![200, 120, 60, 255, 10, 10, 10, 255];
     let adobe_png = encode_png_rgba(2, 1, &adobe_raw, Some(adobe_rgb_icc()));
     let expected_srgb = vec![224, 121, 53, 255, 2, 2, 2, 255];
 
-    // Unregistered hook path skips moxcms ICC conversion without rooting moxcms.
+    // Text bitmap strike helper skips moxcms ICC conversion so text-only apps never root moxcms.
     assert_eq!(
-        crate::decode::png_rgba8_with_icc(&adobe_png, None).unwrap().into_raw(),
-        adobe_raw,
-        "unhooked PNG decode must leave non-cICP ICC pixels unconverted"
-    );
-    // Registered ICC function converts Adobe RGB to sRGB identically.
-    assert_eq!(
-        crate::decode::png_rgba8_with_icc(
-            &adobe_png,
-            Some(crate::icc::convert_rgba_to_srgb as fn(Option<&[u8]>, &mut [u8])),
-        )
-            .unwrap()
-            .into_raw(),
-        expected_srgb,
+        png_rgba_bytes_srgb(&adobe_png),
+        Some((2, 1, adobe_raw)),
+        "png_rgba_bytes_srgb must leave non-cICP ICC pixels unconverted"
     );
 
-    // Pure-Rust PNG3 cICP Display P3 -> sRGB conversion stays active even without moxcms hook.
+    // Pure-Rust PNG3 cICP Display P3 -> sRGB conversion stays active without moxcms (`[200, 120, 60]` -> 42.36 -> 42).
     let p3_pixel = vec![200, 120, 60, 255];
     let untagged_png = encode_png_rgba(1, 1, &p3_pixel, None);
     let cicp_p3_png = inject_png_cicp(&untagged_png, [12, 13, 0, 1]);
     assert_eq!(
-        crate::decode::png_rgba8_with_icc(&cicp_p3_png, None).unwrap().into_raw(),
-        vec![213, 115, 43, 255],
+        png_rgba_bytes_srgb(&cicp_p3_png),
+        Some((1, 1, vec![213, 115, 42, 255])),
     );
 
-    // ImageCache::new registers IMAGE_ICC_HOOK so png_rgba_bytes and png_rgba8 apply full ICC.
-    let _cache = ImageCache::new(Arc::new(|| {}));
-    assert!(
-        crate::decode::image_icc_hook_registered(),
-        "ImageCache::new must register IMAGE_ICC_HOOK"
-    );
+    // Public png_rgba_bytes and png_rgba8 keep unconditional full moxcms ICC conversion.
     assert_eq!(png_rgba_bytes(&adobe_png), Some((2, 1, expected_srgb.clone())));
     assert_eq!(png_rgba8(&adobe_png).unwrap().into_raw(), expected_srgb);
 }

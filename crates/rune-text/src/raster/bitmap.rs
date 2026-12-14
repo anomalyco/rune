@@ -134,7 +134,7 @@ pub(crate) fn rasterize_alpha(
 
 #[cfg(feature = "png")]
 fn decode_png(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
-    rune_image::png_rgba_bytes(bytes)
+    rune_image::png_rgba_bytes_srgb(bytes)
 }
 
 #[cfg(not(feature = "png"))]

@@ -608,6 +608,9 @@ impl CompactStyle {
                     unreachable!();
                 };
                 f(b);
+                if b.display == Display::Grid {
+                    crate::register_css_grid_layout();
+                }
                 Self::pack_inline(b)
             };
             if whole {

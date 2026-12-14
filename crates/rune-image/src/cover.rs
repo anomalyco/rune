@@ -49,8 +49,6 @@ pub fn raster_rgba_cover(
     px: u32,
     limits: ImageLimits,
 ) -> Result<Vec<u8>, ImageError> {
-    #[cfg(feature = "png")]
-    crate::decode::register_image_icc();
     if px == 0 {
         return Err(ImageError("invalid raster cover size".into()));
     }

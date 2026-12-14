@@ -22,9 +22,7 @@ mod webp;
 #[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png", feature = "ico"))]
 pub(crate) use png::decode_png_rgba;
 #[cfg(feature = "png")]
-pub(crate) use png::{png_buffer_to_rgba8, register_image_icc};
-#[cfg(all(test, feature = "icc", feature = "png"))]
-pub(crate) use png::{image_icc_hook_registered, png_rgba8_with_icc};
+pub(crate) use png::png_buffer_to_rgba8;
 #[cfg(any(
     feature = "png",
     all(
@@ -48,7 +46,7 @@ pub(crate) use raster::{StillRaster, oriented_intrinsic, swaps_axes};
 pub(crate) use raster::disabled_codec_error;
 pub use raster::{RgbaImage, RgbaPixel};
 #[cfg(feature = "png")]
-pub use raster::{png_rgba_bytes, png_rgba8};
+pub use raster::{png_rgba_bytes, png_rgba_bytes_srgb, png_rgba8};
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 use crate::image::{Image, Input};
