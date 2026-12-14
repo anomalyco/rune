@@ -628,6 +628,44 @@ impl RuntimeCore {
     }
 }
 
+/// True when `i` is owned by an active vertical `GrowTrack` row (either as that in-flow row
+/// itself or as a descendant with no intervening out-of-flow or non-vertical virtual boundary),
+/// matching `apply_growth_stacks`:
+/// - excludes `.growth(...)` stacks backed by horizontal strips or 2D grids (`!v.uses_growth_rows()`);
+/// - excludes out-of-flow direct children of `.growth(...)` (`!nodes[row].in_flow()`);
+/// - excludes anchored overlays (`.above(...)`) and subtrees beneath an intervening out-of-flow
+///   or non-vertical virtual ancestor, while preserving a pinned backdrop leaf (such as Markdown's
+///   `tb` card background) inside an in-flow growth row.
+#[inline]
+pub(in crate::runtime::commit) fn in_vertical_growth_row(
+    nodes: &[Node],
+    virtuals: &HashMap<String, crate::el::virtual_list::VirtualList>,
+    i: usize,
+) -> bool {
+    let mut cur = i;
+    while let Some(p) = nodes[cur].parent() {
+        if nodes[cur].above.is_some() || (cur != i && !nodes[cur].in_flow()) {
+            return false;
+        }
+        if nodes[p].growth.is_some() {
+            let uses_growth = !nodes[p].virtual_list()
+                || virtuals
+                    .get(nodes[p].path.as_str())
+                    .is_none_or(crate::el::virtual_list::VirtualList::uses_growth_rows);
+            return nodes[cur].in_flow() && uses_growth;
+        }
+        if nodes[p].virtual_list()
+            && virtuals
+                .get(nodes[p].path.as_str())
+                .is_some_and(|v| !v.uses_growth_rows())
+        {
+            return false;
+        }
+        cur = p;
+    }
+    false
+}
+
 #[cfg(test)]
 #[path = "apply_scratch_tests.rs"]
 mod tests;
