@@ -8,7 +8,6 @@
 use std::borrow::Cow;
 
 use rune_core::tok::TextStyle;
-use unicode_segmentation::UnicodeSegmentation;
 
 use super::with_text;
 
@@ -202,7 +201,7 @@ fn fit_middle_by(
     let bounds: Vec<usize> = if text.is_ascii() && !text.as_bytes().contains(&b'\r') {
         (0..=text.len()).collect()
     } else {
-        text.grapheme_indices(true)
+        crate::segmenter::grapheme_indices(text)
             .map(|(i, _)| i)
             .chain([text.len()])
             .collect()

@@ -100,66 +100,12 @@ fn hard_break_len_at(bytes: &[u8], i: usize) -> usize {
 
 /// First extended grapheme cluster boundary in `s` at or after `at`.
 pub(in crate::runtime::commit::text_layout) fn ceil_grapheme_boundary(s: &str, at: usize) -> usize {
-    use unicode_segmentation::{GraphemeCursor, GraphemeIncomplete};
-    let at = s.ceil_char_boundary(at.min(s.len()));
-    if at == 0 || at >= s.len() {
-        return at;
-    }
-    let bytes = s.as_bytes();
-    if bytes[at - 1] < 0x80 && bytes[at] < 0x80 {
-        return if bytes[at - 1] == b'\r' && bytes[at] == b'\n' { at + 1 } else { at };
-    }
-    let mut cursor = GraphemeCursor::new(at, s.len(), true);
-    let is_boundary = loop {
-        match cursor.is_boundary(s, 0) {
-            Ok(b) => break b,
-            Err(GraphemeIncomplete::PreContext(n)) => cursor.provide_context(&s[..n], 0),
-            Err(_) => break true,
-        }
-    };
-    if is_boundary {
-        return at;
-    }
-    loop {
-        match cursor.next_boundary(s, 0) {
-            Ok(Some(next)) => return next,
-            Ok(None) => return s.len(),
-            Err(GraphemeIncomplete::PreContext(n)) => cursor.provide_context(&s[..n], 0),
-            Err(_) => return s.len(),
-        }
-    }
+    rune_text::segmenter::ceil_grapheme_boundary(s, at)
 }
 
 /// Last extended grapheme cluster boundary in `s` at or before `at`.
 pub(in crate::runtime::commit::text_layout) fn floor_grapheme_boundary(s: &str, at: usize) -> usize {
-    use unicode_segmentation::{GraphemeCursor, GraphemeIncomplete};
-    let at = s.floor_char_boundary(at.min(s.len()));
-    if at == 0 || at >= s.len() {
-        return at;
-    }
-    let bytes = s.as_bytes();
-    if bytes[at - 1] < 0x80 && bytes[at] < 0x80 {
-        return if bytes[at - 1] == b'\r' && bytes[at] == b'\n' { at - 1 } else { at };
-    }
-    let mut cursor = GraphemeCursor::new(at, s.len(), true);
-    let is_boundary = loop {
-        match cursor.is_boundary(s, 0) {
-            Ok(b) => break b,
-            Err(GraphemeIncomplete::PreContext(n)) => cursor.provide_context(&s[..n], 0),
-            Err(_) => break true,
-        }
-    };
-    if is_boundary {
-        return at;
-    }
-    loop {
-        match cursor.prev_boundary(s, 0) {
-            Ok(Some(prev)) => return prev,
-            Ok(None) => return 0,
-            Err(GraphemeIncomplete::PreContext(n)) => cursor.provide_context(&s[..n], 0),
-            Err(_) => return 0,
-        }
-    }
+    rune_text::segmenter::floor_grapheme_boundary(s, at)
 }
 
 /// If `content[..limit]` contains `lines` hard line breaks before the end of `content`, returns

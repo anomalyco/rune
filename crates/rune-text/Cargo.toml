@@ -59,7 +59,6 @@ skrifa = { workspace = true }
 # by `scripts/vendor-tiny-skia-path.sh <version>`. Renamed to `rune-tiny-skia-path` as a path
 # dependency, not a patch, so resvg keeps crates.io's `tiny-skia-path` without colliding.
 tiny-skia-path = { package = "rune-tiny-skia-path", path = "../../vendor/tiny-skia-path" }
-unicode-segmentation = { workspace = true }
 zeno = { workspace = true }
 zeroize = { workspace = true }
 
@@ -128,6 +127,8 @@ libc = { workspace = true }
 
 [dev-dependencies]
 serde_json = { workspace = true }
+# Differential UAX #29 oracle in unit tests (`segmenter/grapheme_tests.rs`, `fonts/fallback_tests.rs`, `measure/middle_tests.rs`).
+unicode-segmentation = { workspace = true }
 
 [lints]
 workspace = true
