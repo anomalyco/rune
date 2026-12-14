@@ -156,7 +156,7 @@ impl paint_state::PaintState {
 
 impl RuntimeCore {
     #[inline]
-    pub(super) fn clamp_to_scroll_viewport(&self, node_idx: usize, mask: [f32; 4], snap_disabled: bool, s: f32) -> [f32; 4] {
+    pub(in crate::runtime::paint) fn clamp_to_scroll_viewport(&self, node_idx: usize, mask: [f32; 4], snap_disabled: bool, s: f32) -> [f32; 4] {
         if !self.tree.nodes[node_idx].vis.cold.get().is_some_and(|c| c.clip_in_scroll) {
             return mask;
         }

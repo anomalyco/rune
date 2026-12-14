@@ -106,8 +106,15 @@ impl RuntimeCore {
                 continue;
             }
             let d = self.paint.drawn[p];
-            let clip_rect = [d[0] * z, d[1] * z + doc_y, d[2] * z, d[3] * z];
-            if clip_rect[2] <= 0.0 || clip_rect[3] <= 0.0 {
+            let s = self.env.scale;
+            let r_px = [d[0] * s, d[1] * s, (d[0] + d[2]) * s, (d[1] + d[3]) * s];
+            if r_px[2] <= r_px[0] || r_px[3] <= r_px[1] {
+                return;
+            }
+            let snap_off = self.paint.inh_scratch[p].snap_off() || anc.vis_flags.no_pixel_snap();
+            let mask_px = self.clamp_to_scroll_viewport(p, r_px, snap_off, s);
+            let (mw, mh) = ((mask_px[2] - mask_px[0]).max(0.0), (mask_px[3] - mask_px[1]).max(0.0));
+            if mw <= 0.0 || mh <= 0.0 {
                 return;
             }
             let raw_radii = anc.vis.clip_corners.unwrap_or_else(|| {
@@ -117,18 +124,24 @@ impl RuntimeCore {
                     [anc.vis.clip_radius.unwrap_or(0.0); 4]
                 }
             });
-            let half = clip_rect[2].min(clip_rect[3]) * 0.5;
+            let half_px = mw.min(mh) * 0.5;
             let sc_p = self.paint.inh_scratch[p].scale;
-            let clip_radii = raw_radii.map(|v| (v.max(0.0) * sc_p * z).min(half));
-            let border_inset_px = self.node_active_border_inset_px(p, self.env.scale);
-            let (clip_rect, clip_radii) = if border_inset_px != [0.0; 4] {
-                let (inner_rect, inner_radii) =
-                    border::inset_box(clip_rect, clip_radii, border_inset_px.map(|v| v / ws));
-                let inner_half = inner_rect[2].min(inner_rect[3]) * 0.5;
-                (inner_rect, inner_radii.map(|v| v.clamp(0.0, inner_half)))
+            let own_radii_px = raw_radii.map(|v| (v.max(0.0) * sc_p * s).min(half_px));
+            let border_inset_px = self.node_active_border_inset_px(p, s);
+            let (mask_px, radii_px) = if border_inset_px != [0.0; 4] {
+                let (inner_edges, inner_round) =
+                    border::inset_round_mask_for_border(r_px, (mask_px, own_radii_px), border_inset_px);
+                (inner_edges, inner_round.map_or([0.0; 4], |(_, ir)| ir))
             } else {
-                (clip_rect, clip_radii)
+                (mask_px, own_radii_px)
             };
+            let clip_rect = [
+                mask_px[0] / ws,
+                mask_px[1] / ws + doc_y,
+                (mask_px[2] - mask_px[0]) / ws,
+                (mask_px[3] - mask_px[1]) / ws,
+            ];
+            let clip_radii = radii_px.map(|v| v / ws);
             if clip_rect[2] <= 0.0 || clip_rect[3] <= 0.0 {
                 return;
             }

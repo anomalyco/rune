@@ -781,30 +781,33 @@ fn radius_plus_clip_rounded_preserves_borders_continuous_mismatched_and_layers()
 
 #[test]
 fn bordered_rounded_clip_keeps_border_visible_over_children_and_cover_pixels() {
-    use crate::render::cpu_boot::{CpuPainter, Scene, Target};
-
     const RED: Color = Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 };
     const W: u32 = 80;
     const H: u32 = 80;
 
-    fn paint_cpu(rt: &Runtime<impl 'static>) -> Vec<u8> {
+    #[cfg(feature = "cpu-boot")]
+    fn paint_cpu<S: 'static>(rt: &Runtime<S>) -> Vec<u8> {
+        use crate::render::cpu_boot::{CpuPainter, Scene, Target};
         let mut bgra = vec![0u8; (W * H * 4) as usize];
         let scene = Scene::new(&rt.instances, &rt.text.atlas, &rt.images, (W, H), [0.0, 0.0, 0.0, 1.0])
             .srgb_blend(true);
         CpuPainter::new(1).paint(&scene, &mut Target::new(&mut bgra, W, H)).expect("cpu_boot paints");
         bgra
     }
+    #[cfg(feature = "cpu-boot")]
     fn px_bgra(buf: &[u8], x: u32, y: u32) -> [u8; 4] {
         let at = ((y * W + x) * 4) as usize;
         [buf[at], buf[at + 1], buf[at + 2], buf[at + 3]]
     }
+    #[cfg(feature = "cpu-boot")]
     fn assert_red(buf: &[u8], x: u32, y: u32, min_r: u8, label: &str) {
         let [b, g, r, a] = px_bgra(buf, x, y);
-        assert!(r >= min_r && g <= 5 && b <= 5 && a == 255, "{label} ({x},{y}) expected red, got bgra={[b, g, r, a]}");
+        assert!(r >= min_r && g <= 5 && b <= 5 && a == 255, "{label} ({x},{y}) expected red, got bgra={:?}", [b, g, r, a]);
     }
+    #[cfg(feature = "cpu-boot")]
     fn assert_white(buf: &[u8], x: u32, y: u32, min_c: u8, label: &str) {
         let [b, g, r, a] = px_bgra(buf, x, y);
-        assert!(r >= min_c && g >= min_c && b >= min_c && a == 255, "{label} ({x},{y}) expected white, got bgra={[b, g, r, a]}");
+        assert!(r >= min_c && g >= min_c && b >= min_c && a == 255, "{label} ({x},{y}) expected white, got bgra={:?}", [b, g, r, a]);
     }
 
     let white_img = crate::pixels::Pixels::new();
@@ -864,25 +867,28 @@ fn bordered_rounded_clip_keeps_border_visible_over_children_and_cover_pixels() {
             }
             _ => {}
         }
-        let cpu = paint_cpu(&rt);
-        let min_c = if mode == 5 { 180 } else { 250 };
-        let label = format!("mode={mode}");
-        assert_red(&cpu, 40, 0, min_c, &label);
-        assert_red(&cpu, 40, 1, min_c, &label);
-        assert_red(&cpu, 0, 40, min_c, &label);
-        assert_red(&cpu, 40, 78, min_c, &label);
-        if mode == 3 {
-            assert_red(&cpu, 40, 3, min_c, &label);
-            assert_white(&cpu, 79, 40, min_c, &label);
-        } else {
-            assert_red(&cpu, 78, 40, min_c, &label);
-            assert_red(&cpu, 79, 40, min_c, &label);
+        #[cfg(feature = "cpu-boot")]
+        {
+            let cpu = paint_cpu(&rt);
+            let min_c = if mode == 5 { 180 } else { 250 };
+            let label = format!("mode={mode}");
+            assert_red(&cpu, 40, 0, min_c, &label);
+            assert_red(&cpu, 40, 1, min_c, &label);
+            assert_red(&cpu, 0, 40, min_c, &label);
+            assert_red(&cpu, 40, 78, min_c, &label);
+            if mode == 3 {
+                assert_red(&cpu, 40, 3, min_c, &label);
+                assert_white(&cpu, 79, 40, min_c, &label);
+            } else {
+                assert_red(&cpu, 78, 40, min_c, &label);
+                assert_red(&cpu, 79, 40, min_c, &label);
+            }
+            if matches!(mode, 0 | 1 | 5 | 6) {
+                assert_red(&cpu, 4, 4, min_c, &label);
+            }
+            assert_white(&cpu, 40, 40, min_c, &label);
+            assert_eq!(px_bgra(&cpu, 0, 0), [0, 0, 0, 255], "{label} outer corner clipped");
         }
-        if matches!(mode, 0 | 1 | 5 | 6) {
-            assert_red(&cpu, 4, 4, min_c, &label);
-        }
-        assert_white(&cpu, 40, 40, min_c, &label);
-        assert_eq!(px_bgra(&cpu, 0, 0), [0, 0, 0, 255], "{label} outer corner clipped");
     }
 
     // Raised descendant inside a bordered rounded card keeps the inset padding-box clip.

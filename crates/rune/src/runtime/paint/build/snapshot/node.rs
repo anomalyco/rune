@@ -237,7 +237,12 @@ impl RuntimeCore {
         }
 
         // Border (per-side widths `[top, right, bottom, left]`, single resolved colour, optional dash).
-        let bw_px = pixel_snap::line_width(self.tree.nodes[i].vis.border_width() * s) * sc;
+        let stroke_user_sc = if self.tree.nodes[i].vis.resolve_screen_units(pcold.screen_units).non_scaling_strokes && sc > 1e-6 {
+            1.0
+        } else {
+            sc
+        };
+        let bw_px = pixel_snap::line_width(self.tree.nodes[i].vis.border_width() * s) * stroke_user_sc;
         let focus_border = self.tree.nodes[i].focus.border.filter(|_| self.focus_ring_visible(i));
         let n = &self.tree.nodes[i];
         let resolve_border = |rest| {
@@ -276,9 +281,9 @@ impl RuntimeCore {
             .vis
             .border_sides
             .filter(|_| bw_px > 0.0)
-            .map(|ws| ws.map(|v| pixel_snap::line_width(v * s) * sc));
+            .map(|ws| ws.map(|v| pixel_snap::line_width(v * s) * stroke_user_sc));
         let padding_px = sides_px.unwrap_or([bw_px; 4]);
-        let border_dash = n.vis.border_dash.map(|[d, g]| [d * sc, g * sc]);
+        let border_dash = n.vis.border_dash.map(|[d, g]| [d * stroke_user_sc, g * stroke_user_sc]);
         let border_c = scale_color_alpha(resolved_border, o);
         let border_visible = has_area && bw_px > 0.0 && border_c.a > 0.0005;
         let border_inset = if has_area && bw_px > 0.0 && border_c.a.max(border_bot_a) > 0.0005 {
