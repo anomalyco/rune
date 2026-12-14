@@ -170,26 +170,27 @@ fn emit_styled_box(
             (base.max(scale).round().max(1.0), 0.0)
         }
     };
+    let geom_h = custom_h.unwrap_or_else(|| (if raw_size > 0.0 { raw_size } else { scale }).max(scale).max(1.0));
 
     let (quad_h, pattern) = match style {
         DecorationStyle::Solid => (h, None),
         DecorationStyle::Double => (2.0 * h + gap, None),
         DecorationStyle::Dotted => {
-            let period = (h * 2.0).max(2.0);
-            let phase = (period - h) * 0.5;
-            (h, Some(DecoPattern { mode: DecoPattern::DOTTED, thickness: h, period, aux: 0.0, phase }))
+            let period = (geom_h * 2.0).max(2.0);
+            let phase = (period - geom_h) * 0.5;
+            (geom_h, Some(DecoPattern { mode: DecoPattern::DOTTED, thickness: geom_h, period, aux: 0.0, phase }))
         }
         DecorationStyle::Dashed => {
-            let dash = (h * 3.0).max(2.0);
-            let dash_gap = (h * 2.0).max(1.5);
+            let dash = (geom_h * 3.0).max(2.0);
+            let dash_gap = (geom_h * 2.0).max(1.5);
             let period = dash + dash_gap;
             (h, Some(DecoPattern { mode: DecoPattern::DASHED, thickness: h, period, aux: dash, phase: 0.0 }))
         }
         DecorationStyle::Wavy => {
-            let amp = h.max(scale);
+            let amp = geom_h.max(scale);
             let period = (amp * 6.0).max(4.0);
-            let qh = 2.0 * amp + h;
-            (qh, Some(DecoPattern { mode: DecoPattern::WAVY, thickness: h, period, aux: amp, phase: 0.0 }))
+            let qh = 2.0 * amp + geom_h;
+            (qh, Some(DecoPattern { mode: DecoPattern::WAVY, thickness: geom_h, period, aux: amp, phase: 0.0 }))
         }
     };
 
@@ -209,7 +210,8 @@ fn emit_styled_box(
             }
         }
         DecorationLine::Overline => {
-            let lift = (quad_h - h).max(0.0);
+            let stroke_h = pattern.map_or(h, |p| p.thickness);
+            let lift = (quad_h - stroke_h).max(0.0);
             (origin_y + rm.baseline - rm.ascent - lift + extra_off).round()
         }
     };

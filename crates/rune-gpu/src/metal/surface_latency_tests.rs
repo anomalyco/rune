@@ -265,9 +265,9 @@ fn configured_surface_at_latency_two() -> (
     let instance = crate::metal::instance();
     let (layer, surface) = attach_offscreen_layer(&instance);
     let adapter =
-        pollster::block_on(instance.request_adapter(&Default::default())).expect("MetalAdapter");
+        rune_core::task::block_on(instance.request_adapter(&Default::default())).expect("MetalAdapter");
     let (device, queue) =
-        pollster::block_on(adapter.request_device(&Default::default())).expect("MetalDevice");
+        rune_core::task::block_on(adapter.request_device(&Default::default())).expect("MetalDevice");
     surface.configure(&device, &base_config(2));
     (instance, layer, surface, device, queue)
 }

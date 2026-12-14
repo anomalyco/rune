@@ -428,9 +428,9 @@ fn retained_damage_volatile_tracking_skips_resident_promote_and_wires_focus_and_
     }
 
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).ok();
+    let adapter = rune_core::task::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).ok();
     let Some((device, _queue)) = adapter.and_then(|a| {
-        pollster::block_on(a.request_device(&wgpu::DeviceDescriptor::default())).ok()
+        rune_core::task::block_on(a.request_device(&wgpu::DeviceDescriptor::default())).ok()
     }) else {
         return;
     };
