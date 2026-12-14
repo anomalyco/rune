@@ -521,9 +521,10 @@ impl RuntimeCore {
                         if curve.done() || pins {
                             if sp.stick_bottom
                                 && !pins
-                                && !curve.ends_at_end()
-                                && st.offset <= before
-                                && st.offset >= st.max - 0.5
+                                && (curve.was_released()
+                                    || (!curve.ends_at_end()
+                                        && st.offset <= before
+                                        && st.offset >= st.max - 0.5))
                             {
                                 st.land(false);
                                 st.let_down = true;
@@ -566,7 +567,8 @@ impl RuntimeCore {
                     st.let_down = true;
                 }
             }
-            if !matches!(st.mode, ScrollMode::Rest(_)) || st.offset < st.max - 0.5 {
+            let wheel_released = st.mode.wheel().is_some_and(|c| c.was_released());
+            if !wheel_released && (!matches!(st.mode, ScrollMode::Rest(_)) || st.offset < st.max - 0.5) {
                 st.let_down = false;
             }
             // Landed on a shrinking stack's new end: stick once its rows are within half a point

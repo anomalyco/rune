@@ -589,7 +589,7 @@ impl ScrollState {
         } else if let ScrollMode::Glide { to, .. } = &mut self.mode && let GlideTo::Offset(y) = *to {
             *to = GlideTo::OffsetDetached(y);
         } else if let ScrollMode::Wheel { curve, .. } = &mut self.mode {
-            curve.aimed_at_end(false);
+            curve.release_pin();
         }
         self.let_down = true;
     }

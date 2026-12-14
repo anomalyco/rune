@@ -127,6 +127,9 @@ pub(crate) struct WheelEase {
     /// Its target was the viewport's end when a notch set it: a stick-to-bottom viewport whose end
     /// grows under it (a reply streaming) takes its target with the end, and lands pinned.
     to_end: bool,
+    /// Explicitly detached via `Tx::release_stick_bottom` while this ease was running: do not
+    /// follow bottom growth or re-pin upon landing even if the ease finishes at `st.max`.
+    released_pin: bool,
 }
 
 impl WheelEase {
@@ -165,6 +168,7 @@ impl WheelEase {
             fresh: true,
             applied: from,
             to_end: false,
+            released_pin: false,
         }
     }
 
@@ -204,6 +208,7 @@ impl WheelEase {
             fresh: false,
             applied: at,
             to_end: false,
+            released_pin: false,
         }
     }
 
@@ -237,6 +242,21 @@ impl WheelEase {
     /// A notch sent it to the end: the viewport's end when `at_end`.
     pub(crate) fn aimed_at_end(&mut self, at_end: bool) {
         self.to_end = at_end;
+        if at_end {
+            self.released_pin = false;
+        }
+    }
+
+    /// Explicit `Tx::release_stick_bottom` detachment while this ease is in flight: stops chasing
+    /// bottom growth and keeps the viewport detached when the ease lands.
+    pub(in crate::runtime) fn release_pin(&mut self) {
+        self.to_end = false;
+        self.released_pin = true;
+    }
+
+    /// Whether this ease was explicitly detached via [`Self::release_pin`].
+    pub(in crate::runtime) fn was_released(&self) -> bool {
+        self.released_pin
     }
 
     /// The offset now.
@@ -410,14 +430,11 @@ impl WheelEase {
                     let ease = if self.fresh && self.t == 0.0 {
                         base
                     } else {
-                        let slope = (v * dur / delta).clamp(-1000.0, 1000.0) as f32;
+                        let slope = (v * dur / delta).clamp(0.0, 1000.0) as f32;
                         let rx1 = if base.x1 > 1e-3 { base.x1 } else { 0.1 };
-                        CubicBezier::new(
-                            rx1,
-                            (rx1 * slope).clamp(-1000.0, 1000.0),
-                            base.x2,
-                            base.y2,
-                        )
+                        let y2 = base.y2.clamp(0.0, 1.0);
+                        let y1 = (rx1 * slope).clamp(0.0, y2);
+                        CubicBezier::new(rx1, y1, base.x2, y2)
                     };
                     self.from = edge;
                     self.to = to;

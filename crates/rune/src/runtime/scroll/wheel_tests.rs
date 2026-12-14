@@ -565,3 +565,35 @@ fn release_pin_clears_aimed_at_end_on_in_flight_wheel_ease() {
     );
     assert_eq!(rt.scroll_pinned("vp"), Some(false), "released wheel ease must remain detached");
 }
+
+#[test]
+fn clamp_bounds_rebased_bezier_is_strictly_monotonic_without_overshoot() {
+    // Reproduces the 500 -> 380 Chromium ease with 100 ms elapsed, clamped to 420 then grown by
+    // +96 to 516 at 120 Hz: clamping the rebased control point y1 into [0, y2] guarantees zero
+    // late-curve overshoot/reversal near u = 1.
+    let mut ease = WheelEase::new(500.0, 380.0, 1.0, WheelCurve::Chromium);
+    ease.advance(DT_120, false); // consume fresh frame
+    for _ in 0..12 {
+        ease.advance(DT_120, false); // 100 ms elapsed
+    }
+    assert!(ease.value() > 420.0, "expected active value above 420 before clamp");
+    ease.clamp_bounds(0.0, 420.0, 1.0);
+    assert_eq!(ease.value(), 420.0);
+    ease.clamp_bounds(0.0, 516.0, 1.0);
+
+    let mut prev = ease.value();
+    for step in 0..120 {
+        ease.advance(DT_120, false);
+        let cur = ease.value();
+        assert!(
+            cur <= prev,
+            "rebased Chromium ease reversed at 120 Hz step {step}: {prev:.9} -> {cur:.9}"
+        );
+        prev = cur;
+        if ease.done() {
+            break;
+        }
+    }
+    assert!(ease.done(), "rebased ease must settle");
+    assert_eq!(ease.value(), 380.0);
+}
