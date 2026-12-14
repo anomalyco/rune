@@ -7,7 +7,7 @@ use rune::{KeyEvent, LiveRegion, Tx};
 use super::machine::{NodeGraphKeyAction, NodeGraphPhase, decode_node_graph_key_with};
 use super::ports::node_el_key;
 use super::state::NodeGraphState;
-use super::types::{COARSE_NUDGE_MULTIPLIER, GraphNodeId};
+use super::types::{COARSE_NUDGE_MULTIPLIER, GraphEdgeId, GraphNodeId, NodeGraphChange};
 use super::view::SharedCtx;
 use crate::zoom_pan::{ZOOM_STEP, ZoomPanKeyAction};
 
@@ -34,7 +34,7 @@ pub(super) enum KeyTarget<'a> {
     Canvas,
     Node(&'a GraphNodeId),
     Port(&'a GraphNodeId),
-    Edge,
+    Edge(&'a GraphEdgeId),
 }
 
 /// Minimum 1D screen-point shift bringing `[min, max]` inside `[0, viewport]` with `margin`.
@@ -146,8 +146,8 @@ impl NodeGraphState {
         let fy = fr[1] + fr[3] * 0.5;
 
         let mut best: Option<(usize, f32, f32)> = None;
-        for (idx, rect) in rects.iter().enumerate() {
-            if idx == from_idx {
+        for (idx, (node, rect)) in self.nodes.iter().zip(rects.iter()).enumerate() {
+            if idx == from_idx || !node.selectable {
                 continue;
             }
             let cx = rect[0] + rect[2] * 0.5;
@@ -208,7 +208,7 @@ impl<S: 'static> SharedCtx<S> {
         };
         let focused_node = match target {
             KeyTarget::Node(id) | KeyTarget::Port(id) => Some(id),
-            KeyTarget::Canvas | KeyTarget::Edge => None,
+            KeyTarget::Canvas | KeyTarget::Edge(_) => None,
         };
         match action {
             NodeGraphKeyAction::Zoom(ZoomPanKeyAction::ZoomIn) => {
@@ -257,7 +257,34 @@ impl<S: 'static> SharedCtx<S> {
                 if self.read_only {
                     return false;
                 }
-                let changes = (self.lens)(state).delete_selection();
+                let changes = match target {
+                    KeyTarget::Edge(edge_id) => {
+                        let graph = (self.lens)(state);
+                        if graph.is_edge_selected(edge_id) {
+                            let removed = graph.remove_edges(&[edge_id.clone()]);
+                            if removed.is_empty() {
+                                Vec::new()
+                            } else {
+                                vec![
+                                    NodeGraphChange::RemoveEdges { ids: removed },
+                                    graph.selection_change(),
+                                ]
+                            }
+                        } else if graph.edge(edge_id).is_some_and(|e| e.selectable) {
+                            let removed = graph.remove_edges(&[edge_id.clone()]);
+                            if removed.is_empty() {
+                                Vec::new()
+                            } else {
+                                vec![NodeGraphChange::RemoveEdges { ids: removed }]
+                            }
+                        } else {
+                            Vec::new()
+                        }
+                    }
+                    KeyTarget::Canvas | KeyTarget::Node(_) | KeyTarget::Port(_) => {
+                        (self.lens)(state).delete_selection()
+                    }
+                };
                 if changes.is_empty() {
                     return false;
                 }
@@ -270,6 +297,9 @@ impl<S: 'static> SharedCtx<S> {
                 let KeyTarget::Node(nid) = target else {
                     return false;
                 };
+                if !tx.key_on_focused() {
+                    return false;
+                }
                 let Some(cb) = &self.on_node_activate else {
                     return false;
                 };
@@ -313,13 +343,12 @@ impl<S: 'static> SharedCtx<S> {
                     let anchor = focused_node.or_else(|| graph.selected_nodes().iter().next());
                     match anchor {
                         Some(from) => graph.nearest_node_in_direction(from, dx, dy),
-                        None => graph.nodes().first().map(|n| n.id.clone()),
+                        None => graph.nodes().iter().find(|n| n.selectable).map(|n| n.id.clone()),
                     }
                 };
-                let Some(next) = next else {
-                    return false;
-                };
-                self.focus_and_select_node(state, next, tx);
+                if let Some(next) = next {
+                    self.focus_and_select_node(state, next, tx);
+                }
                 true
             }
             NodeGraphKeyAction::CycleNode { forward } => {

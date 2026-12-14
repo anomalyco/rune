@@ -87,8 +87,10 @@ fn wire_edge_select_button<S: 'static>(
     look: NodeGraphLook,
 ) -> El {
     let press_ctx = shared.clone();
+    let press_id = edge_id.clone();
     let press_name = name.clone();
     let key_ctx = shared.clone();
+    let key_id = edge_id;
     let mut btn = base
         .role("button")
         .role_description("connection")
@@ -101,14 +103,14 @@ fn wire_edge_select_button<S: 'static>(
         .on_press(move |s: &mut S, tx: &mut Tx| {
             let change = {
                 let graph = (press_ctx.lens)(s);
-                graph.select_edge(&edge_id, false).then(|| graph.selection_change())
+                graph.select_edge(&press_id, false).then(|| graph.selection_change())
             };
             tx.announce(format!("Selected {press_name}"), LiveRegion::Polite);
             if let Some(ch) = change {
                 press_ctx.emit(s, vec![ch], tx);
             }
         })
-        .on_key(move |s: &mut S, ev, tx| key_ctx.handle_key(s, KeyTarget::Edge, ev, tx));
+        .on_key(move |s: &mut S, ev, tx| key_ctx.handle_key(s, KeyTarget::Edge(&key_id), ev, tx));
     if shared.follow_focus {
         let focus_ctx = shared.clone();
         btn = btn.on_focus_change(move |s: &mut S, focused: bool, tx: &mut Tx| {
@@ -145,8 +147,9 @@ pub(super) fn push_edge_overlays<S: 'static>(
             continue;
         };
         let selected = state.is_edge_selected(&edge.id);
-        if !selected && !rects_intersect([mid[0] - 60.0, mid[1] - 14.0, 120.0, 28.0], visible_world)
-        {
+        let in_view =
+            rects_intersect([mid[0] - 60.0, mid[1] - 14.0, 120.0, 28.0], visible_world);
+        if !selected && !make_edge_stop && !in_view {
             continue;
         }
         if show_labels && let Some(label) = &edge.label {
@@ -163,7 +166,9 @@ pub(super) fn push_edge_overlays<S: 'static>(
             if let Some(cb) = on_press {
                 let cb = cb.clone();
                 let edge_id = edge.id.clone();
+                let press_ctx = shared.clone();
                 let key_ctx = shared.clone();
+                let key_id = edge.id.clone();
                 let accessible_name = edge_accessible_name(state, edge);
                 let mut pill = base
                     .role("button")
@@ -173,9 +178,22 @@ pub(super) fn push_edge_overlays<S: 'static>(
                     .focus_selected(selected)
                     .press_on_return()
                     .cursor(Cursor::Pointer)
-                    .on_press(move |s: &mut S, tx: &mut Tx| cb(s, edge_id.clone(), tx))
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
+                        if make_edge_stop {
+                            let change = {
+                                let graph = (press_ctx.lens)(s);
+                                graph
+                                    .select_edge(&edge_id, false)
+                                    .then(|| graph.selection_change())
+                            };
+                            if let Some(ch) = change {
+                                press_ctx.emit(s, vec![ch], tx);
+                            }
+                        }
+                        cb(s, edge_id.clone(), tx);
+                    })
                     .on_key(move |s: &mut S, ev, tx| {
-                        key_ctx.handle_key(s, KeyTarget::Edge, ev, tx)
+                        key_ctx.handle_key(s, KeyTarget::Edge(&key_id), ev, tx)
                     });
                 if shared.follow_focus {
                     let focus_ctx = shared.clone();

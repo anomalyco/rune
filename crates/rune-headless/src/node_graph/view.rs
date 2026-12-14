@@ -518,7 +518,22 @@ impl<S: 'static> NodeGraph<S> {
                     eff_rect[3] + pad * 2.0,
                 ]
             };
-            if !selected && !dragging && !drop_target && !rects_intersect(cull_rect, visible_world) {
+            let focused = rune::runtime::focus_target_key_matches(|k| {
+                k.strip_prefix(shared.graph_key.as_str()).is_some_and(|rest| {
+                    rest.strip_prefix(":node:").is_some_and(|nid| nid == node.id.as_str())
+                        || rest.strip_prefix(":port:").is_some_and(|port_rest| {
+                            port_rest
+                                .strip_prefix(node.id.as_str())
+                                .is_some_and(|tail| tail.starts_with(':'))
+                        })
+                })
+            });
+            if !selected
+                && !dragging
+                && !drop_target
+                && !focused
+                && !rects_intersect(cull_rect, visible_world)
+            {
                 continue;
             }
             let layout_pos = match state.active_drag_delta_for(&node.id) {

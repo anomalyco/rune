@@ -1,4 +1,4 @@
-use rune::{Cx, El, Env, Key, KeyEvent, Mods, Runtime, Tx, col};
+use rune::{Cx, El, Env, Key, KeyEvent, Mods, Runtime, Tx, col, el};
 
 use super::*;
 
@@ -107,6 +107,19 @@ fn node_activate_fires_on_enter_and_double_click_never_on_drag_port_or_edge_labe
         let mut builder = NodeGraph::new(|a: &mut App| &mut a.graph)
             .key("act")
             .read_only(s.read_only)
+            .node_view(|node, _| {
+                let mut body = el().size(node.size[0], node.size[1]);
+                if node.id.as_str() == "a" {
+                    body = body.child(
+                        el().key("inner-ctrl")
+                            .size(40.0, 20.0)
+                            .role("button")
+                            .label("Inner")
+                            .focusable(true),
+                    );
+                }
+                body
+            })
             .on_edge_label_press(|a, id, _| a.label_presses.push(id));
         if s.with_handler {
             builder = builder.on_node_activate(|a, id, _| a.activated.push(id));
@@ -195,7 +208,17 @@ fn node_activate_fires_on_enter_and_double_click_never_on_drag_port_or_edge_labe
     rt.frame(1.0 / 60.0);
     rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
     rt.frame(1.0 / 60.0);
-    assert_eq!(rt.state.activated.len(), 2, "Enter on a port must not activate node");
+    assert_eq!(rt.state.activated.len(), 2, "Enter on a read-only port must not bubble to activate");
+
+    // 4b. Unhandled Enter on a focusable nested child inside `node_view` must NOT bubble to activate.
+    rt.update(|s, tx| {
+        s.read_only = false;
+        tx.focus("inner-ctrl", true);
+    });
+    rt.frame(1.0 / 60.0);
+    rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.activated.len(), 2, "Enter on nested child must not bubble to activate");
 
     // 5. Double-clicking an edge label triggers label press, NOT node activation.
     rt.frame(1.0);
@@ -285,16 +308,22 @@ fn follow_focus_reveals_offscreen_nodes_on_cycle_and_programmatic_focus() {
     let far_screen = rt.state.graph.world_to_screen([3000.0, 2000.0]);
     assert!(far_screen[0] > 800.0 && far_screen[1] > 600.0);
 
-    // 2. Enabling `follow_focus(true)` and focusing `far` programmatically via `tx.focus(..., true)`
-    // automatically pans `far` into view without changing zoom.
+    // 2. Enabling `follow_focus(true)` and focusing an UNSELECTED, culled off-screen `far` node
+    // programmatically via `tx.focus(..., true)` mounts it, lands focus, and pans it into view
+    // without changing zoom.
     let far_key = node_el_key("ff", &"far".into());
     rt.update(|s, tx| {
         s.follow = true;
+        s.graph.clear_selection();
         tx.focus(near_key.clone(), true);
     });
     rt.frame(1.0 / 60.0);
+    assert!(!rt.state.graph.is_node_selected(&"far".into()));
+    assert!(!rt.elements().iter().any(|e| e.key.as_deref() == Some(far_key.as_str())));
+
     rt.update(|_, tx| tx.focus(far_key.clone(), true));
     rt.frame(1.0 / 60.0);
+    assert_eq!(rt.presented_focus_key(), Some(far_key.as_str()));
     assert!(close(rt.state.graph.scale(), 1.0));
     let tl = rt.state.graph.world_to_screen([3000.0, 2000.0]);
     let br = rt.state.graph.world_to_screen([3160.0, 2080.0]);
@@ -313,10 +342,13 @@ fn follow_focus_reveals_offscreen_nodes_on_cycle_and_programmatic_focus() {
 
 #[test]
 fn spatial_arrow_keys_navigate_nearest_node_and_alt_arrow_nudges() {
-    // Pure spatial search checks: aligned node beats steep diagonal; boundary returns None;
-    // symmetric tie breaks deterministically by insertion order.
+    // Pure spatial search checks: non-selectable nodes are skipped, aligned node beats steep
+    // diagonal, boundary returns None, and symmetric ties break by insertion order.
     let mut pure = NodeGraphState::new();
     pure.add_node(basic_node("origin", "Origin", [0.0, 0.0]));
+    let mut locked = basic_node("locked", "Locked", [110.0, 0.0]);
+    locked.selectable = false;
+    pure.add_node(locked);
     pure.add_node(basic_node("diag", "Diag", [50.0, 220.0]));
     pure.add_node(basic_node("right", "Right", [220.0, 0.0]));
     pure.add_node(basic_node("tie_a", "Tie A", [-200.0, -80.0]));
@@ -366,10 +398,24 @@ fn spatial_arrow_keys_navigate_nearest_node_and_alt_arrow_nudges() {
     rt.frame(1.0 / 60.0);
     assert!(rt.state.graph.is_node_selected(&"tr".into()));
 
-    // Pressing Right again at boundary does nothing.
+    // Pressing Right again at boundary consumes the key and does NOT bubble to the canvas to
+    // retry from a different selected anchor (`tl`).
+    let tr_key = node_el_key("sp", &"tr".into());
+    rt.update(|s, tx| {
+        s.graph.select_node(&"tl".into(), false);
+        tx.focus(tr_key.clone(), true);
+    });
+    rt.frame(1.0 / 60.0);
     rt.key(KeyEvent { key: Key::Right, mods: Mods::default() });
     rt.frame(1.0 / 60.0);
-    assert!(rt.state.graph.is_node_selected(&"tr".into()));
+    assert!(rt.state.graph.is_node_selected(&"tl".into()));
+    assert!(!rt.state.graph.is_node_selected(&"tr".into()));
+
+    // Restore selection to `tr` before walking Down -> br -> Left -> bl -> Up -> tl.
+    rt.update(|s, _| {
+        s.graph.select_node(&"tr".into(), false);
+    });
+    rt.frame(1.0 / 60.0);
 
     rt.key(KeyEvent { key: Key::Down, mods: Mods::default() });
     rt.frame(1.0 / 60.0);
@@ -499,6 +545,7 @@ fn focusable_edges_exposes_accessible_stops_selects_deletes_and_deduplicates_lab
     rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.label_presses, vec![GraphEdgeId::from("e_labeled")]);
+    assert!(rt.state.graph.is_edge_selected(&"e_labeled".into()));
 
     // Turn off `on_edge_label_press`; Enter selects unlabeled edge and Delete removes it.
     rt.update(|s, tx| {
@@ -528,4 +575,85 @@ fn focusable_edges_exposes_accessible_stops_selects_deletes_and_deduplicates_lab
     rt.key(KeyEvent { key: Key::Backspace, mods: Mods::default() });
     rt.frame(1.0 / 60.0);
     assert!(rt.state.graph.edge(&"e_labeled".into()).is_none());
+}
+
+#[test]
+fn focusable_edges_stay_reachable_offscreen_and_delete_never_removes_unrelated_nodes() {
+    struct App {
+        graph: NodeGraphState,
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        col().size(800.0, 600.0).child(
+            NodeGraph::new(|a: &mut App| &mut a.graph)
+                .key("feo")
+                .focusable_edges(true)
+                .build(&s.graph, [800.0, 600.0]),
+        )
+    }
+
+    let mut graph = NodeGraphState::new();
+    graph.add_node(basic_node("near_a", "Near A", [-220.0, -40.0]));
+    graph.add_node(basic_node("near_b", "Near B", [80.0, -40.0]));
+    graph.add_edge(GraphEdge::new(
+        "e_near",
+        PortEndpoint::new("near_a", "out"),
+        PortEndpoint::new("near_b", "in"),
+    ));
+    // Distant off-screen nodes and edge well beyond viewport overscan.
+    graph.add_node(basic_node("far_a", "Far A", [2600.0, 2000.0]));
+    graph.add_node(basic_node("far_b", "Far B", [3000.0, 2000.0]));
+    graph.add_edge(GraphEdge::new(
+        "e_far",
+        PortEndpoint::new("far_a", "out"),
+        PortEndpoint::new("far_b", "in"),
+    ));
+
+    let mut rt = Runtime::new(App { graph }, view, (800.0, 600.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    // 1. Off-screen selectable edge is reachable in `accessibility_json` without panning first.
+    let far_edge_key = edge_el_key("feo", &"e_far".into());
+    let tree = rt.accessibility_json();
+    let far_a11y = find_a11y(&tree, &far_edge_key).expect("off-screen focusable edge stop");
+    assert_eq!(far_a11y["role"], "button");
+    assert_eq!(far_a11y["name"], "From Far A to Far B");
+
+    // 2. Select `near_a`, focus unselected `e_near`, press Delete: removes ONLY `e_near` and
+    // NEVER deletes the unrelated selected node `near_a`!
+    let near_edge_key = edge_el_key("feo", &"e_near".into());
+    rt.update(|s, tx| {
+        s.graph.select_node(&"near_a".into(), false);
+        tx.focus(near_edge_key.clone(), true);
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.graph.is_node_selected(&"near_a".into()));
+    assert!(!rt.state.graph.is_edge_selected(&"e_near".into()));
+
+    rt.key(KeyEvent { key: Key::Delete, mods: Mods::default() });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.graph.edge(&"e_near".into()).is_none(), "focused edge should be deleted");
+    assert!(
+        rt.state.graph.node(&"near_a".into()).is_some(),
+        "unrelated selected node must NOT be deleted when pressing Delete on a focused edge"
+    );
+
+    // 3. Focusing off-screen `e_far` reveals it, Enter selects it, and Delete removes it.
+    rt.update(|_, tx| tx.focus(far_edge_key.clone(), true));
+    rt.frame(1.0 / 60.0);
+    let mid_w = rt
+        .state
+        .graph
+        .resolve_edge_midpoint(rt.state.graph.edge(&"e_far".into()).unwrap())
+        .unwrap();
+    let mid_s = rt.state.graph.world_to_screen(mid_w);
+    assert!(mid_s[0] >= 0.0 && mid_s[0] <= 800.0 && mid_s[1] >= 0.0 && mid_s[1] <= 600.0);
+
+    rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.graph.is_edge_selected(&"e_far".into()));
+
+    rt.key(KeyEvent { key: Key::Delete, mods: Mods::default() });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.graph.edge(&"e_far".into()).is_none());
 }

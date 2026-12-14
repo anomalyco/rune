@@ -430,16 +430,11 @@ fn kit_node_graph_forwards_activate_follow_focus_arrow_keys_and_focusable_edges(
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.activated, vec![GraphNodeId::from("b")]);
 
-    // Pan to midpoint of `e1` so its focusable edge stop is in view and verify a11y + deletion.
-    rt.update(|s, tx| {
-        let edge = s.graph.edge(&"e1".into()).unwrap().clone();
-        let mid = s.graph.resolve_edge_midpoint(&edge).unwrap();
-        s.graph.reveal_rect([mid[0] - 20.0, mid[1] - 20.0, 40.0, 40.0], tx);
-    });
-    rt.frame(1.0 / 60.0);
+    // Off-screen focusable edge `e1` is immediately reachable in `accessibility_json` without
+    // manually panning to its midpoint first.
     let edge_key = edge_el_key("kit-kbd", &"e1".into());
     let tree = rt.accessibility_json();
-    let edge_a11y = find_a11y(&tree, &edge_key).expect("themed focusable edge stop");
+    let edge_a11y = find_a11y(&tree, &edge_key).expect("themed off-screen focusable edge stop");
     assert_eq!(edge_a11y["role"], "button");
     assert_eq!(edge_a11y["name"], "From Start to Finish");
 
