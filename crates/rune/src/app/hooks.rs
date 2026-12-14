@@ -418,7 +418,7 @@ impl<S: 'static> App<S> {
     /// `NSPasteboard.changeCount` poll, Linux Wayland/X11, iOS, Android; no-op on web).
     /// Headless scripts deliver it with `{"clipboard_change": true}`.
     pub fn on_clipboard_change(mut self, f: fn(&mut S, &mut Tx)) -> Self { #[cfg(not(target_arch = "wasm32"))] crate::clipboard::watch::register_clipboard_watch(); self.on_clipboard_change = Some(f); self }
-    app_setters! { @some /// macOS: runs on the main thread with each link the system opens with this app
+    app_setters! { @opt /// macOS: runs on the main thread with each link the system opens with this app
         /// (`myapp://...`, from `open`, a browser or another app), including the one that launched
         /// it, which runs before the window's first frame. Each runs in arrival order as an
         /// `AppHandle::update`, so a window it opens through a handle opens in the same turn. The
