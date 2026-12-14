@@ -263,20 +263,26 @@ impl DriverState {
         }
 
         if rendered == 0 {
-            let (is_draining, is_ended) = {
+            let (is_draining, should_poll) = {
                 let mut g = shared.lock_inner();
-                if g.flush_seq == flush_seq && g.phase.pending_device().is_none() {
-                    g.render.commit(0);
+                #[cfg(not(target_arch = "wasm32"))]
+                if g.stop {
+                    return Work::Exit;
                 }
-                (
-                    matches!(g.phase, Phase::Draining { .. }),
-                    matches!(g.phase, Phase::Ended { .. }),
-                )
+                if g.phase.is_lost() {
+                    return Work::Exit;
+                }
+                if g.flush_seq != flush_seq || g.phase.pending_device().is_some() {
+                    return Work::Again;
+                }
+                if matches!(g.phase, Phase::Paused { .. } | Phase::Ended { .. }) {
+                    return Work::Park;
+                }
+                g.render.commit(0);
+                let is_draining = matches!(g.phase, Phase::Draining { .. });
+                (is_draining, started || is_draining)
             };
-            if is_ended {
-                return Work::Park;
-            }
-            if started || is_draining {
+            if should_poll {
                 let poll = self.poll_empty(shared, is_draining);
                 if matches!(poll, Work::Exit | Work::Again | Work::Park) {
                     return poll;
@@ -471,6 +477,22 @@ impl DriverState {
     }
 
     fn poll_empty(&mut self, shared: &Shared, draining: bool) -> Work {
+        {
+            let g = shared.lock_inner();
+            #[cfg(not(target_arch = "wasm32"))]
+            if g.stop {
+                return Work::Exit;
+            }
+            if g.phase.is_lost() {
+                return Work::Exit;
+            }
+            if g.phase.pending_device().is_some() {
+                return Work::Again;
+            }
+            if matches!(g.phase, Phase::Paused { .. } | Phase::Ended { .. }) {
+                return Work::Park;
+            }
+        }
         let Some(dev) = self.device.as_deref_mut() else {
             return Work::Exit;
         };

@@ -722,7 +722,7 @@ mod macos_ffi {
             spillover.resize(count, 0);
             &mut spillover
         };
-        let mut out_size = (streams.len() * size_of::<u32>()) as u32;
+        let mut out_size = std::mem::size_of_val(streams) as u32;
         // SAFETY: `streams` holds `out_size` writable bytes aligned for `u32` (`AudioStreamID`).
         let status = unsafe {
             AudioObjectGetPropertyData(
@@ -734,7 +734,7 @@ mod macos_ffi {
                 streams.as_mut_ptr().cast::<c_void>(),
             )
         };
-        let written = (out_size as usize).min(streams.len() * size_of::<u32>()) / size_of::<u32>();
+        let written = (out_size as usize).min(std::mem::size_of_val(streams)) / size_of::<u32>();
         if status != 0 || written == 0 || streams[0] == 0 {
             return 0;
         }

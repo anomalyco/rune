@@ -31,7 +31,7 @@ use std::time::Duration;
 
 const K_AUDIO_HARDWARE_BAD_DEVICE_ERROR: i32 = i32::from_be_bytes(*b"!dev");
 const K_AUDIO_HARDWARE_BAD_OBJECT_ERROR: i32 = i32::from_be_bytes(*b"!obj");
-const K_AUDIO_QUEUE_ERR_INVALID_DEVICE: i32 = -66673;
+const K_AUDIO_QUEUE_ERR_INVALID_DEVICE: i32 = -66680;
 
 /// Default total queue buffer duration in push mode (ms; split across 3 buffers).
 const DEFAULT_PUSH_BUFFER_MS: u64 = 36;
@@ -325,7 +325,7 @@ impl CoreAudioSink {
         }
         // SAFETY: Primes queued PCM buffers into AudioToolbox before starting hardware I/O.
         let prime_status = unsafe { AudioQueuePrime(self.queue, 0, std::ptr::null_mut()) };
-        if prime_status != 0 && is_rebind_osstatus(prime_status) {
+        if prime_status != 0 {
             return Err(classify_osstatus(prime_status, "AudioQueuePrime"));
         }
         // SAFETY: Starts playback on the live `AudioQueue`.
