@@ -190,6 +190,7 @@ mod data_control_keep_alive_tests {
     #[derive(Default)]
     struct MockState {
         selection_text: String,
+        primary_supported: bool,
         connects: usize,
         disconnects: usize,
         owned_source: Option<u32>,
@@ -206,9 +207,14 @@ mod data_control_keep_alive_tests {
 
     impl MockCompositor {
         fn new(initial_text: &str) -> Arc<Self> {
+            Self::with_primary(initial_text, true)
+        }
+
+        fn with_primary(initial_text: &str, primary_supported: bool) -> Arc<Self> {
             Arc::new(Self {
                 state: Arc::new(Mutex::new(MockState {
                     selection_text: initial_text.into(),
+                    primary_supported,
                     ..MockState::default()
                 })),
                 changed: Arc::new(Condvar::new()),
@@ -393,6 +399,10 @@ mod data_control_keep_alive_tests {
                                 push_str(&mut mime_p, MIME_TEXT_UTF8);
                                 send_msg(&mut server, offer_id, 0, &mime_p).ok();
                                 send_msg(&mut server, dev_id, 1, &offer_id.to_ne_bytes()).ok();
+                                if state.lock().unwrap().primary_supported {
+                                    // ext_data_control_device_v1.primary_selection(None) (opcode 3)
+                                    send_msg(&mut server, dev_id, 3, &0u32.to_ne_bytes()).ok();
+                                }
                             } else if offers.contains(&sender) && opcode == 0 {
                                 // ext_data_control_offer_v1.receive(mime, fd)
                                 if let Some(fd) = fds.pop_front() {
@@ -562,7 +572,8 @@ mod data_control_keep_alive_tests {
         }
         let mock = MockCompositor::new("clipboard stays intact");
         let conn = mock.connect().expect("connect mock compositor");
-        let mut board = DataControlBoard::open_with_connection(conn).expect("open data control");
+        let mut board =
+            DataControlBoard::open_primary_with_connection(conn).expect("open primary data control");
 
         board
             .write_primary_text("primary selection text".into())
@@ -581,5 +592,18 @@ mod data_control_keep_alive_tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(!board.holds_selection(), "primary selection cancellation should release ownership");
+    }
+
+    #[test]
+    fn open_primary_rejects_compositor_without_primary_selection_event() {
+        if !wayland_available() {
+            return;
+        }
+        let mock = MockCompositor::with_primary("clipboard only", false);
+        let conn = mock.connect().expect("connect mock compositor");
+        assert!(
+            DataControlBoard::open_primary_with_connection(conn).is_none(),
+            "compositor omitting initial primary_selection must fall back instead of silently dropping writes"
+        );
     }
 }

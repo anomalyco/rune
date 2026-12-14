@@ -89,7 +89,7 @@ libraries at runtime. Windowed binaries on musl distributions (such as Alpine) n
 Headless `--snap` runs need no display server. Visible opaque and transparent windows fall back to
 `CpuPainter` when no Vulkan driver is present unless `CpuFirst::Off` or `WGPU_ADAPTER_NAME` is set.
 Wayland-only apps can disable the default `x11` feature (`default-features = false`) so no X11
-libraries are linked (clipboard then uses `wl-clipboard-rs` over Wayland data-control).
+libraries are linked (clipboard then uses Wayland data-control directly).
 
 ## Core model
 

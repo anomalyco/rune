@@ -23,7 +23,7 @@ use super::super::offer::{
 };
 use super::protocol::{
     DataControlDevice, DataControlHandler, DataControlManager, DataControlOffer, DataControlSource,
-    bind_seats, impl_data_control_dispatch, poll_queue,
+    bind_seats, impl_data_control_dispatch, poll_queue, roundtrip_bounded,
 };
 use crate::pipe::unix::{
     CancelToken, DoneFlag, SignalOnDrop, StopSignal, THREAD_JOIN_BOUND, join_bounded, make_pipe,
@@ -168,6 +168,7 @@ impl<O> OfferTable<O> {
 struct SeatEntry {
     seat: WlSeat,
     device: DataControlDevice,
+    primary_supported: bool,
 }
 
 struct OwnedSelection {
@@ -209,7 +210,7 @@ impl WlState {
 
     #[cfg(any(target_os = "linux", test))]
     pub(super) fn supports_primary_selection(&self) -> bool {
-        self.manager.supports_primary_selection()
+        self.seats.values().any(|entry| entry.primary_supported)
     }
 
     fn owned_slot(&self, kind: SelectionKind) -> &Option<OwnedSelection> {
@@ -280,7 +281,7 @@ impl WlState {
             let Some(entry) = self.seats.get(&seat_id) else {
                 continue;
             };
-            if kind == SelectionKind::Primary && !entry.device.supports_primary_selection() {
+            if kind == SelectionKind::Primary && !entry.primary_supported {
                 continue;
             }
             let sid = self.next_source_id;
@@ -359,7 +360,11 @@ impl DataControlHandler for WlState {
             return;
         };
         let device = self.manager.get_device(&seat, qh, seat_id);
-        entry.insert(SeatEntry { seat, device });
+        entry.insert(SeatEntry {
+            seat,
+            device,
+            primary_supported: false,
+        });
         self.table.add_seat(seat_id);
     }
 
@@ -384,6 +389,12 @@ impl DataControlHandler for WlState {
     }
 
     fn on_selection(&mut self, seat_id: u32, kind: SelectionKind, offer: Option<DataControlOffer>) {
+        if kind == SelectionKind::Primary
+            && let Some(seat) = self.seats.get_mut(&seat_id)
+            && seat.device.supports_primary_selection()
+        {
+            seat.primary_supported = true;
+        }
         let entry = offer.map(|o| (o.protocol_id(), o));
         for old in self.table.set_seat_offer(seat_id, kind, entry) {
             old.destroy();
@@ -505,7 +516,11 @@ pub(super) fn connect_data_control_on(
     let manager = DataControlManager::bind(&globals, &qh)?;
     let mut state = WlState::new(manager, ownership, loop_wake);
     bind_seats(&globals, &mut state, &qh);
-    queue.roundtrip(&mut state).ok()?;
+    if !roundtrip_bounded(&conn, &mut queue, &mut state, READ_TIMEOUT) {
+        state.teardown();
+        queue.flush().ok();
+        return None;
+    }
     Some((conn, globals, queue, state))
 }
 
@@ -518,14 +533,15 @@ pub(super) fn read_format_once(
     std::env::var_os("WAYLAND_DISPLAY")?;
     let ownership = Arc::new(SelectionOwnership::default());
     let wake = Arc::new(StopSignal::new()?);
-    let (_conn, _globals, mut queue, mut state) = connect_data_control(ownership, wake)?;
-    let bytes = read_offer_bytes(&mut queue, &mut state, kind, mime, max_bytes);
+    let (conn, _globals, mut queue, mut state) = connect_data_control(ownership, wake)?;
+    let bytes = read_offer_bytes(&conn, &mut queue, &mut state, kind, mime, max_bytes);
     state.teardown();
     queue.flush().ok();
     bytes
 }
 
 fn read_offer_bytes(
+    conn: &Connection,
     queue: &mut EventQueue<WlState>,
     state: &mut WlState,
     kind: SelectionKind,
@@ -535,7 +551,9 @@ fn read_offer_bytes(
     if let Some(owned) = state.owned_slot(kind) {
         return owned.offer.resolve(mime).filter(|b| b.len() <= max_bytes);
     }
-    queue.roundtrip(state).ok();
+    if !roundtrip_bounded(conn, queue, state, READ_TIMEOUT) {
+        return None;
+    }
     let (read_fd, write_fd) = make_pipe()?;
     {
         let (offer, mimes) = state.current_offer(kind)?;
@@ -552,7 +570,7 @@ fn read_offer_bytes(
 }
 
 pub(super) fn run_loop(
-    _conn: Connection,
+    conn: Connection,
     _globals: GlobalList,
     mut queue: EventQueue<WlState>,
     mut state: WlState,
@@ -584,12 +602,13 @@ pub(super) fn run_loop(
                 Cmd::AvailableFormats { reply } => {
                     let formats = if let Some(owned) = &state.owned {
                         owned.offer.format_names()
-                    } else {
-                        queue.roundtrip(&mut state).ok();
+                    } else if roundtrip_bounded(&conn, &mut queue, &mut state, READ_TIMEOUT) {
                         state
                             .current_offer(SelectionKind::Clipboard)
                             .map(|(_, m)| normalize_offered_types(m.iter().cloned()))
                             .unwrap_or_default()
+                    } else {
+                        Vec::new()
                     };
                     reply.send(formats).ok();
                 }
@@ -599,7 +618,8 @@ pub(super) fn run_loop(
                     max_bytes,
                     reply,
                 } => {
-                    let bytes = read_offer_bytes(&mut queue, &mut state, kind, &mime, max_bytes);
+                    let bytes =
+                        read_offer_bytes(&conn, &mut queue, &mut state, kind, &mime, max_bytes);
                     reply.send(bytes).ok();
                 }
                 Cmd::Clear { reply } => {

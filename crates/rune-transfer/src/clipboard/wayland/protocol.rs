@@ -3,10 +3,14 @@
 //! (`wayland::wire`) and the background change watcher (`watch::linux`).
 
 use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use wayland_client::globals::GlobalList;
+use wayland_client::protocol::wl_callback::WlCallback;
 use wayland_client::protocol::wl_seat::WlSeat;
-use wayland_client::{Dispatch, EventQueue, Proxy, QueueHandle};
+use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle};
 use wayland_protocols::ext::data_control::v1::client::{
     ext_data_control_device_v1::ExtDataControlDeviceV1,
     ext_data_control_manager_v1::ExtDataControlManagerV1,
@@ -89,14 +93,6 @@ impl DataControlManager {
         match self {
             Self::Ext(m) => DataControlDevice::Ext(m.get_data_device(seat, qh, seat_id)),
             Self::Zwlr(m) => DataControlDevice::Zwlr(m.get_data_device(seat, qh, seat_id)),
-        }
-    }
-
-    #[cfg(any(target_os = "linux", test))]
-    pub(in crate::clipboard) fn supports_primary_selection(&self) -> bool {
-        match self {
-            Self::Ext(_) => true,
-            Self::Zwlr(m) => m.version() >= 2,
         }
     }
 
@@ -215,6 +211,82 @@ where
     }
 }
 
+/// Performs a `wl_display.sync` roundtrip bounded by `timeout`, returning `false` on timeout,
+/// socket error, or disconnect so an unresponsive compositor cannot wedge the caller.
+#[allow(unsafe_code)]
+pub(in crate::clipboard) fn roundtrip_bounded<D>(
+    conn: &Connection,
+    queue: &mut EventQueue<D>,
+    state: &mut D,
+    timeout: Duration,
+) -> bool
+where
+    D: Dispatch<WlCallback, Arc<AtomicBool>> + 'static,
+{
+    let done = Arc::new(AtomicBool::new(false));
+    let qh = queue.handle();
+    let _cb = conn.display().sync(&qh, Arc::clone(&done));
+    let deadline = rune_core::time::now() + timeout;
+    while !done.load(Ordering::Acquire) {
+        if queue.flush().is_err() {
+            return false;
+        }
+        match queue.dispatch_pending(state) {
+            Ok(n) if n > 0 => continue,
+            Ok(_) => {}
+            Err(_) => return false,
+        }
+        if done.load(Ordering::Acquire) {
+            break;
+        }
+        let Some(guard) = queue.prepare_read() else {
+            continue;
+        };
+        let rem = deadline.saturating_duration_since(rune_core::time::now());
+        if rem.is_zero() {
+            drop(guard);
+            return false;
+        }
+        let timeout_ms = i32::try_from(rem.as_millis().max(1)).unwrap_or(i32::MAX);
+        let mut pfd = libc::pollfd {
+            fd: guard.connection_fd().as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `pfd.fd` is valid for the lifetime of `guard`.
+        let ret = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+        if ret < 0 {
+            drop(guard);
+            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return false;
+        }
+        if ret == 0 {
+            drop(guard);
+            return false;
+        }
+        if pfd.revents & libc::POLLIN != 0 {
+            if let Err(err) = guard.read() {
+                let would_block = matches!(
+                    &err,
+                    wayland_client::backend::WaylandError::Io(io_err)
+                        if io_err.kind() == std::io::ErrorKind::WouldBlock
+                );
+                if !would_block {
+                    return false;
+                }
+            }
+        } else {
+            drop(guard);
+        }
+        if pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+            return false;
+        }
+    }
+    true
+}
+
 /// Waits for readable Wayland events or a `wake` signal and reads incoming bytes into `queue`.
 /// Returns `false` when the Wayland connection closed or errored.
 #[allow(unsafe_code)]
@@ -294,6 +366,28 @@ macro_rules! impl_data_control_dispatch {
                         DataControlHandler::remove_seat(state, name);
                     }
                     _ => {}
+                }
+            }
+        }
+
+        impl ::wayland_client::Dispatch<
+            ::wayland_client::protocol::wl_callback::WlCallback,
+            ::std::sync::Arc<::std::sync::atomic::AtomicBool>,
+        > for $state
+        {
+            fn event(
+                _: &mut Self,
+                _: &::wayland_client::protocol::wl_callback::WlCallback,
+                event: ::wayland_client::protocol::wl_callback::Event,
+                done: &::std::sync::Arc<::std::sync::atomic::AtomicBool>,
+                _: &::wayland_client::Connection,
+                _: &::wayland_client::QueueHandle<Self>,
+            ) {
+                if matches!(
+                    event,
+                    ::wayland_client::protocol::wl_callback::Event::Done { .. }
+                ) {
+                    done.store(true, ::std::sync::atomic::Ordering::Release);
                 }
             }
         }

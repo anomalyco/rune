@@ -46,7 +46,10 @@ pub struct PrimaryBoard {
 enum PrimaryBoardInner {
     Wayland(super::wayland::Clipboard),
     #[cfg(not(wayland_only))]
-    X11(arboard::Clipboard),
+    X11 {
+        board: arboard::Clipboard,
+        owns_selection: bool,
+    },
 }
 
 #[cfg(target_os = "linux")]
@@ -56,8 +59,13 @@ impl PrimaryBoard {
             return Some(Self { inner: PrimaryBoardInner::Wayland(wl) });
         }
         #[cfg(not(wayland_only))]
-        if let Ok(x11) = arboard::Clipboard::new() {
-            return Some(Self { inner: PrimaryBoardInner::X11(x11) });
+        if let Ok(board) = arboard::Clipboard::new() {
+            return Some(Self {
+                inner: PrimaryBoardInner::X11 {
+                    board,
+                    owns_selection: false,
+                },
+            });
         }
         None
     }
@@ -66,9 +74,11 @@ impl PrimaryBoard {
         match &mut self.inner {
             PrimaryBoardInner::Wayland(wl) => wl.write_primary(text),
             #[cfg(not(wayland_only))]
-            PrimaryBoardInner::X11(cb) => {
+            PrimaryBoardInner::X11 { board, owns_selection } => {
                 use arboard::{LinuxClipboardKind, SetExtLinux};
-                cb.set().clipboard(LinuxClipboardKind::Primary).text(text).ok();
+                if board.set().clipboard(LinuxClipboardKind::Primary).text(text).is_ok() {
+                    *owns_selection = true;
+                }
             }
         }
     }
@@ -77,10 +87,34 @@ impl PrimaryBoard {
         match &mut self.inner {
             PrimaryBoardInner::Wayland(wl) => wl.read_primary(),
             #[cfg(not(wayland_only))]
-            PrimaryBoardInner::X11(cb) => {
+            PrimaryBoardInner::X11 { board, .. } => {
                 use arboard::{GetExtLinux, LinuxClipboardKind};
-                cb.get().clipboard(LinuxClipboardKind::Primary).text().ok().filter(|t| !t.is_empty())
+                board.get().clipboard(LinuxClipboardKind::Primary).text().ok().filter(|t| !t.is_empty())
             }
+        }
+    }
+
+    pub fn holds_selection(&self) -> bool {
+        match &self.inner {
+            PrimaryBoardInner::Wayland(wl) => wl.holds_primary(),
+            #[cfg(not(wayland_only))]
+            PrimaryBoardInner::X11 { owns_selection, .. } => *owns_selection,
+        }
+    }
+
+    pub fn set_ownership_wake(&mut self, wake: Arc<dyn Fn() + Send + Sync>) {
+        match &mut self.inner {
+            PrimaryBoardInner::Wayland(wl) => wl.set_ownership_wake(wake),
+            #[cfg(not(wayland_only))]
+            PrimaryBoardInner::X11 { .. } => {}
+        }
+    }
+
+    pub fn is_alive(&self) -> bool {
+        match &self.inner {
+            PrimaryBoardInner::Wayland(wl) => wl.is_alive(),
+            #[cfg(not(wayland_only))]
+            PrimaryBoardInner::X11 { .. } => true,
         }
     }
 }
@@ -162,6 +196,8 @@ pub fn clear_secret_now() {
 #[doc(hidden)]
 pub fn shutdown() {
     if let Some(slot) = WORKER.get() { slot.shutdown(); }
+    #[cfg(x11)]
+    image::shutdown();
     #[cfg(target_os = "linux")]
     if let Some(h) = PRIMARY_HOOKS.get() { (h.shutdown)(); }
 }

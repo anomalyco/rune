@@ -1,7 +1,7 @@
 //! Linux's primary selection on the OS: native `zwp_primary_selection_v1` on Wayland when the
 //! compositor advertises it (GNOME/Mutter, Flatpak, KDE, Sway, Hyprland), falling back to a
-//! dedicated worker (`rune-primary`) over arboard (wl-clipboard-rs without the `x11` feature,
-//! `clipboard::wayland`) on X11 or Wayland compositors without
+//! dedicated worker (`rune-primary`) over Wayland data-control (`clipboard::wayland`) or
+//! `arboard` on X11 when the compositor lacks
 //! `zwp_primary_selection_device_manager_v1` (data-control). Kept separate from the clipboard
 //! worker so primary reads never wait behind clipboard reads and secret holds never see it.
 //! What goes on it and where middle-click pastes live in `runtime/input/primary_selection.rs`.
@@ -100,11 +100,15 @@ fn try_retire(id: u64, requests: &mpsc::Receiver<Request>, idle_since: Instant) 
 
 fn run(id: u64, requests: mpsc::Receiver<Request>) {
     let mut board: Option<Board> = None;
-    #[cfg_attr(wayland_only, allow(unused_mut))]
-    let mut owns_primary = false;
+    let mut was_owning = false;
     let mut idle_since = crate::time::now();
     let mut pending: Option<Request> = None;
     loop {
+        let owns_primary = board.as_ref().is_some_and(Board::holds_selection);
+        if was_owning && !owns_primary {
+            idle_since = crate::time::now();
+        }
+        was_owning = owns_primary;
         let request = if let Some(req) = pending.take() {
             req
         } else {
@@ -130,18 +134,18 @@ fn run(id: u64, requests: mpsc::Receiver<Request>) {
         };
         if matches!(request, Request::Shutdown) { break; }
         if matches!(request, Request::Wake) { continue; }
-        if board.is_none() { board = open(); }
+        if board.as_ref().is_none_or(|b| !b.is_alive()) {
+            board = open();
+            if let Some(cb) = board.as_mut() {
+                cb.set_ownership_wake(std::sync::Arc::new(wake));
+            }
+        }
         let Some(cb) = board.as_mut() else {
             idle_since = crate::time::now();
             continue;
         };
         match request {
-            Request::Write(text) => {
-                write(cb, text);
-                // On X11, `arboard::Clipboard` owns the selection while alive; keep it.
-                #[cfg(not(wayland_only))]
-                { owns_primary = true; }
-            }
+            Request::Write(text) => write(cb, text),
             Request::Read { target, reply, wake } => {
                 let text = read(cb);
                 let answer = Purpose::Paste(Some(target), Forms::Text).reply(text.map(|t| ClipboardContent::from(Zeroizing::new(t))));

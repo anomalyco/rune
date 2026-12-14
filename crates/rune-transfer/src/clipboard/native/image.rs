@@ -18,6 +18,12 @@ use crate::clipboard::{ClipboardImage, MAX_IMAGE_BYTES};
 
 static WAYLAND_PNG_BOARD: Mutex<Option<DataControlBoard>> = Mutex::new(None);
 
+/// Retires the fallback Wayland PNG data-control board and joins its worker thread.
+pub(super) fn shutdown() {
+    let board = rune_core::sync::lock_unpoisoned(&WAYLAND_PNG_BOARD).take();
+    drop(board);
+}
+
 /// Reads an `image/png` image from the Linux/BSD clipboard without `arboard/image-data`.
 pub(super) fn read_linux_clipboard_image() -> Option<ClipboardImage> {
     if let Some(png) = read_wayland_png()

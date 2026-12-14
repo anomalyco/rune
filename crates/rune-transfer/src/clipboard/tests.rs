@@ -340,7 +340,6 @@ fn system_clipboard_revision_matches_platform_support() {
     }
 }
 
-#[cfg(target_arch = "wasm32")]
 #[test]
 fn web_event_files_become_bounded_handles() {
     let many: Vec<_> = (1..=40).map(|id| serde_json::json!({ "id": id, "name": "a.pdf", "type": "application/pdf", "size": 9 })).collect();

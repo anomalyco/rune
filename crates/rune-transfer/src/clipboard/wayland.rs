@@ -281,6 +281,14 @@ impl DataControlBoard {
         Self::open_with(move |ownership, wake| wire::connect_data_control_on(conn, ownership, wake))
     }
 
+    #[cfg(test)]
+    pub(super) fn open_primary_with_connection(conn: wayland_client::Connection) -> Option<Self> {
+        Self::open_with(move |ownership, wake| {
+            wire::connect_data_control_on(conn, ownership, wake)
+                .filter(|(_, _, _, state)| state.supports_primary_selection())
+        })
+    }
+
     fn write_kind(
         &mut self,
         kind: SelectionKind,
@@ -452,11 +460,23 @@ impl Clipboard {
     }
 
     pub(super) fn write_primary(&mut self, text: String) {
-        let _ = self.0.write_primary_text(text);
+        self.0.write_primary_text(text).ok();
     }
 
     pub(super) fn read_primary(&mut self) -> Option<String> {
         self.0.primary_text()
+    }
+
+    pub(super) fn holds_primary(&self) -> bool {
+        self.0.holds_selection()
+    }
+
+    pub(super) fn set_ownership_wake(&mut self, wake: Arc<dyn Fn() + Send + Sync>) {
+        self.0.set_ownership_wake(wake);
+    }
+
+    pub(super) fn is_alive(&self) -> bool {
+        self.0.is_alive()
     }
 }
 
