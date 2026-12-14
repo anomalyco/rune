@@ -53,9 +53,9 @@ pub(in crate::syntax) struct Lexers {
     /// Last observed [`rune_highlights::web_ready_generation`]; a bump drops stale fallback
     /// `Lang::AUTO` streams and single-line caches so dedicated lexers take over immediately.
     web_gen: u64,
-    /// Whether the most recent `highlights_rc` call returned temporary browser `Lang::AUTO`
-    /// fallback tokens while `highlights.wasm` or its off-thread Web Worker job is in flight.
-    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    /// Whether the most recent `highlights_rc` / `lex_uncached` call returned provisional tokens
+    /// (browser `Lang::AUTO` fallback while `highlights.wasm` or a Web Worker job is in flight, or
+    /// an empty result after a Wasm lexer trap).
     last_provisional: bool,
 }
 
@@ -68,14 +68,12 @@ impl Default for Lexers {
             single_line: None,
             gauge: procwatch::Lease::empty(&SYNTAX_GAUGE),
             web_gen: rune_highlights::web_ready_generation(),
-            #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
             last_provisional: false,
         }
     }
 }
 
 impl Lexers {
-    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
     #[inline]
     pub(in crate::syntax) fn last_provisional(&self) -> bool {
         self.last_provisional
@@ -201,10 +199,7 @@ impl Lexers {
 
     pub(in crate::syntax) fn highlights_rc(&mut self, lang: Lang, code: &str) -> Rc<[Highlight]> {
         self.sync_web_generation();
-        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-        {
-            self.last_provisional = false;
-        }
+        self.last_provisional = false;
         // 1. Existing stream that continues `code` (longest settled prefix wins; ties go to MRU).
         if let Some(i) = self.find_stream(lang, code) {
             self.streams[i].update_continuing(code);
@@ -232,10 +227,7 @@ impl Lexers {
         // 3. One-shot snippet: use off-thread Web Worker (or single pooled Wasm buffer) and
         // remember settled sources to spot growth next call.
         let (tokens, provisional) = self.whole.highlight_checked(lang, code);
-        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-        {
-            self.last_provisional = provisional;
-        }
+        self.last_provisional = provisional;
         if !provisional {
             self.remember_last(lang, code);
         }
@@ -437,12 +429,7 @@ pub(crate) fn lex_uncached(lang: Lang, code: &str) -> Vec<(Range<usize>, Token)>
     LEXERS.with_borrow_mut(|l| {
         l.sync_web_generation();
         let (tokens, provisional) = l.whole.highlight_checked(lang, code);
-        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-        {
-            l.last_provisional = provisional;
-        }
-        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-        let _ = provisional;
+        l.last_provisional = provisional;
         l.sync_gauge();
         tokens
     })

@@ -265,9 +265,9 @@ impl Highlighter {
         self.f.is_none()
     }
 
-    /// Whether the most recent built-in lex call on this thread returned temporary browser
-    /// `Lang::AUTO` fallback tokens while `highlights.wasm` or its off-thread Web Worker job is
-    /// still in flight (always `false` on native targets).
+    /// Whether the most recent built-in lex call on this thread returned provisional tokens
+    /// (temporary browser `Lang::AUTO` fallback while `highlights.wasm` or a Web Worker job is in
+    /// flight, or an empty result after a Wasm lexer trap).
     #[inline]
     pub(crate) fn last_builtin_provisional() -> bool {
         last_builtin_provisional()
@@ -310,11 +310,11 @@ fn tidy(mut v: Vec<Highlight>, src: &str) -> Vec<Highlight> {
 
 #[inline]
 fn last_builtin_provisional() -> bool {
-    #[cfg(all(feature = "syntax", target_arch = "wasm32", target_os = "unknown"))]
+    #[cfg(feature = "syntax")]
     {
         LEXERS.with_borrow(|l| l.last_provisional())
     }
-    #[cfg(not(all(feature = "syntax", target_arch = "wasm32", target_os = "unknown")))]
+    #[cfg(not(feature = "syntax"))]
     {
         false
     }

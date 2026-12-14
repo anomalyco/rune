@@ -11,7 +11,7 @@ impl El {
     pub fn spans(mut self, spans: impl Into<Vec<Span>>) -> Self {
         let spans = spans.into();
         if let Some(inp) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
-            inp.decorations = spans;
+            inp.decorations = SharedSpans::from_vec(spans);
             self.sync_input_rich();
         } else if let Some(t) = &mut self.text {
             t.spans = SharedSpans::from_vec(crate::el::pills::with_pill_colors(&spans, &t.cold.pills));
@@ -22,7 +22,7 @@ impl El {
     /// with no inline pills.
     pub fn spans_shared(mut self, spans: Rc<[Span]>) -> Self {
         if let Some(inp) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
-            inp.decorations = spans.to_vec();
+            inp.decorations = SharedSpans::from_shared(spans);
             self.sync_input_rich();
         } else if let Some(t) = &mut self.text {
             if t.cold.pills.is_empty() && spans_already_flat(&spans) {

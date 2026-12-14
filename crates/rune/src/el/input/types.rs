@@ -307,7 +307,7 @@ pub struct InputSpec {
     pub(crate) concealed_override: Option<Vec<std::ops::Range<usize>>>,
     pub(crate) replacements_override: Option<Vec<(std::ops::Range<usize>, String)>>,
     pub(crate) byte_order_override: Option<bool>,
-    pub(crate) decorations: Vec<Span>,
+    pub(crate) decorations: SharedSpans,
     /// [`El::strike`] ranges over `edit.text`, mapped onto the drawn text with the spans.
     pub(crate) decoration_strikes: Vec<(u32, u32, Option<Color>)>,
     /// [`El::double_strike`] ranges over `edit.text`, mapped onto the drawn text with the spans.
@@ -536,7 +536,7 @@ impl InputSpec {
             concealed_override: None,
             replacements_override: None,
             byte_order_override: None,
-            decorations: Vec::new(),
+            decorations: SharedSpans::EMPTY,
             decoration_strikes: Vec::new(),
             decoration_double_strikes: Vec::new(),
             decoration_double_underlines: Vec::new(),
@@ -615,7 +615,7 @@ impl InputSpec {
         self.concealed_override = None;
         self.replacements_override = None;
         self.byte_order_override = None;
-        self.decorations = Vec::new();
+        self.decorations = SharedSpans::EMPTY;
         self.decoration_strikes = Vec::new();
         self.decoration_double_strikes = Vec::new();
         self.decoration_double_underlines = Vec::new();

@@ -678,7 +678,7 @@ impl crate::El {
     /// [`SpanProof`] on static text elements with no inline pills.
     pub fn spans_certified(mut self, spans: CertifiedSpans) -> Self {
         if let Some(inp) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
-            inp.decorations = spans.into_vec();
+            inp.decorations = SharedSpans::from_certified(spans);
             self.sync_input_rich();
         } else if let Some(t) = &mut self.text {
             if t.cold.pills.is_empty() && (spans.is_sorted_disjoint() || spans_already_flat(&spans))
@@ -698,7 +698,7 @@ impl crate::El {
     /// construction.
     pub fn color_spans_shared(mut self, spans: Rc<[ColorSpan]>) -> Self {
         if let Some(inp) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
-            inp.decorations = spans.iter().copied().map(ColorSpan::to_span).collect();
+            inp.decorations = SharedSpans::from_color_shared(spans);
             self.sync_input_rich();
         } else if let Some(t) = &mut self.text {
             if t.cold.pills.is_empty() {

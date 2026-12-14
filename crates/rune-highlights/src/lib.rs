@@ -216,10 +216,10 @@ impl Highlighter {
         self.highlight_checked(lang, src).0
     }
 
-    /// Like [`Self::highlight`], also returning `true` when the tokens are a temporary
-    /// [`Lang::AUTO`] fallback on browser `wasm32` while `highlights.wasm` is downloading or an
-    /// off-thread Web Worker job is still in flight (so host caches can avoid pinning provisional
-    /// tokens as settled). Always returns `false` on native targets.
+    /// Like [`Self::highlight`], also returning `true` when the tokens are provisional: either a
+    /// temporary [`Lang::AUTO`] fallback on browser `wasm32` while `highlights.wasm` is downloading
+    /// or an off-thread Web Worker job is still in flight, or an empty result after a Wasm lexer
+    /// trap (so host caches never permanently pin provisional or faulted results as settled).
     pub fn highlight_checked(&mut self, lang: Lang, src: &str) -> (Vec<(Range<usize>, Token)>, bool) {
         if lang == Lang::PLAIN || src.is_empty() {
             return (Vec::new(), false);
@@ -252,7 +252,7 @@ impl Highlighter {
             drop(wasm);
             return match result {
                 Ok(()) => (out, false),
-                Err(_) => (Vec::new(), false),
+                Err(_) => (Vec::new(), true),
             };
         }
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
@@ -268,10 +268,11 @@ impl Highlighter {
             }
             match result {
                 Ok(()) => (out, false),
-                // A trap is a bug in the lexers; the code draws plain rather than taking the app down.
+                // A trap is a bug in the lexers; the code draws plain rather than taking the app
+                // down, and marks the result provisional so host caches never pin empty highlights.
                 Err(_) => {
                     self.wasm = None;
-                    (Vec::new(), false)
+                    (Vec::new(), true)
                 }
             }
         }
