@@ -126,6 +126,49 @@ fn inline_cap_boundary_and_multibyte_utf8() {
 }
 
 #[test]
+fn from_string_inlines_short_strings_with_zero_heap_allocs_and_wipes_released_buf() {
+    // Exact-cap `String` at `INLINE_CAP` inlines without allocating and wipes the released buffer.
+    let exact_at = "x".repeat(INLINE_CAP);
+    assert_eq!(exact_at.capacity(), INLINE_CAP);
+    let (ptr, cap) = (exact_at.as_ptr(), exact_at.capacity());
+    let before = allocs();
+    let (inlined, check) = watch_release(ptr, cap, || TextStr::from(exact_at));
+    assert_eq!(allocs() - before, 0, "From<String> <= INLINE_CAP must allocate 0 heap bytes");
+    assert_eq!(check, ReleaseCheck::Zeroed, "released short String buffer must be wiped");
+    assert!(inlined.is_inline());
+    assert_eq!(inlined.as_str(), "x".repeat(INLINE_CAP));
+    assert_eq!(inlined.capacity(), 0);
+    assert_eq!(inlined.heap_bytes(), 0);
+
+    // Over-allocated short `String` (e.g. `format!`) inlines with 0 new heap allocations.
+    let mut padded = String::with_capacity(64);
+    padded.push_str("Row 42");
+    let before = allocs();
+    let padded_ts = TextStr::from(padded);
+    assert_eq!(allocs() - before, 0, "over-allocated short String must inline with 0 new allocs");
+    assert!(padded_ts.is_inline());
+    assert_eq!(padded_ts.as_str(), "Row 42");
+    assert_eq!(padded_ts.capacity(), 0);
+
+    // Multibyte UTF-8 `String` right at `INLINE_CAP` stays inline; one char past spills to Owned.
+    let utf8_at = "é".repeat(INLINE_CAP / 2);
+    assert_eq!(utf8_at.len(), INLINE_CAP);
+    let utf8_owned = utf8_at.clone();
+    let before = allocs();
+    let u_in = TextStr::from(utf8_owned);
+    assert_eq!(allocs() - before, 0, "multibyte UTF-8 String at INLINE_CAP must inline with 0 allocs");
+    assert!(u_in.is_inline());
+    assert_eq!(u_in.as_str(), utf8_at);
+
+    let over = "y".repeat(INLINE_CAP + 1);
+    let s_over = TextStr::from(over.clone());
+    assert!(!s_over.is_inline());
+    assert_eq!(s_over.as_str(), over);
+    assert_eq!(s_over.capacity(), INLINE_CAP + 1);
+    assert_eq!(s_over.heap_bytes(), INLINE_CAP + 1);
+}
+
+#[test]
 fn secure_zeroizes_inline_at_cap_and_truncated_string_spare_capacity() {
     // 1. Inline secret of exact length `INLINE_CAP` materializes onto the heap on `.secure()` and
     //    wipes cleanly on `set_content` and `drop`.
@@ -151,13 +194,23 @@ fn secure_zeroizes_inline_at_cap_and_truncated_string_spare_capacity() {
     assert!(inline_val.is_static() && inline_val.is_empty());
 
     // 3. Truncated non-empty `String` spare capacity is zeroed when converted into `TextStr`.
+    //    Short prefixes (`<= INLINE_CAP`) inline with 0 heap allocation; longer ones spill to `Owned`.
     let mut truncated = String::from("prefix-and-secret-spare-capacity-tail");
     truncated.truncate(6);
     let (t_ptr, t_cap) = (truncated.as_ptr(), truncated.capacity());
     let (ts, t_check) = watch_release(t_ptr, t_cap, || TextStr::from(truncated));
     assert_eq!(t_check, ReleaseCheck::Zeroed, "truncated String spare capacity must be zeroed on conversion");
     assert_eq!(ts.as_str(), "prefix");
-    assert_eq!(ts.capacity(), 6);
+    assert!(ts.is_inline());
+    assert_eq!(ts.capacity(), 0);
+
+    let mut long_truncated = format!("{}-secret-spare-capacity-tail", "p".repeat(INLINE_CAP + 2));
+    long_truncated.truncate(INLINE_CAP + 2);
+    let (lt_ptr, lt_cap) = (long_truncated.as_ptr(), long_truncated.capacity());
+    let (lts, lt_check) = watch_release(lt_ptr, lt_cap, || TextStr::from(long_truncated));
+    assert_eq!(lt_check, ReleaseCheck::Zeroed, "long truncated String spare capacity must be zeroed");
+    assert!(!lts.is_inline());
+    assert_eq!(lts.capacity(), INLINE_CAP + 2);
 
     // 4. Cleared empty `String` with non-zero spare capacity is also zeroed on `TextStr::from`.
     let mut cleared = String::from("cleared-secret-remaining-in-spare-buf");
@@ -175,7 +228,7 @@ fn text_str_eq_hash_and_heap_accounting_are_consistent_across_variants() {
     let v_static = TextStr::from_static(raw);
     let v_inline = TextStr::from(raw);
     let v_shared = TextStr::from(Rc::<str>::from(raw));
-    let v_owned = TextStr::from(raw.to_owned());
+    let v_owned = TextStr::owned_from_str(raw);
 
     assert!(v_static.is_static());
     assert!(v_inline.is_inline());

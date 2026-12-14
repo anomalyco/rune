@@ -171,8 +171,9 @@ fn single_pass_seal_shrinks_doubling_slack_and_prekeys_text_shapes() {
         let mut padded_spans = Vec::with_capacity(16);
         padded_spans.push(Span { start: 0, end: 2, ..Span::default() });
         spec.spans = padded_spans.into();
-        // TextStr and SharedSpans freeze exact-fit slices on construction with zero doubling slack.
-        assert_eq!(spec.content.capacity(), spec.content.len());
+        // Short TextStr strings inline with zero heap capacity; SharedSpans freeze exact-fit slices.
+        assert!(spec.content.is_inline());
+        assert_eq!(spec.content.capacity(), 0);
         assert_eq!(spec.spans.capacity(), spec.spans.len());
     }
 
@@ -200,7 +201,7 @@ fn single_pass_seal_shrinks_doubling_slack_and_prekeys_text_shapes() {
     );
 
     let sealed_text = sealed_nested.children[0].text.as_deref().expect("sealed text");
-    assert_eq!(sealed_text.content.capacity(), sealed_text.content.len(), "TextSpec::content slack must shrink");
+    assert_eq!(sealed_text.content.capacity(), 0, "short TextSpec::content stays inline with zero slack");
     assert_eq!(sealed_text.spans.capacity(), sealed_text.spans.len(), "TextSpec::spans slack must shrink");
     assert_eq!(
         sealed_text.shape().map(|s| s.0),

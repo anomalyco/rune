@@ -591,6 +591,7 @@ pub(super) fn evict_shared_slru(
     paragraphs: &mut Cache<std::rc::Rc<crate::ParagraphLayout>>,
     shapes: &mut super::ShapeIndex,
     layout_ids: &mut crate::layout::id::LayoutIds,
+    glyph_cache: &mut crate::atlas::glyph_cache::GlyphCache,
     g: u32,
     budget: usize,
     max_age: Option<u32>,
@@ -661,7 +662,7 @@ pub(super) fn evict_shared_slru(
     };
     let mut evicted_shapes: Vec<u64> = Vec::new();
     let mut l_prob = ProbTracker::default();
-    layouts.retain_evicting(shapes, layout_ids, recycle, |_, e| {
+    layouts.retain_evicting(shapes, layout_ids, glyph_cache, recycle, |_, e| {
         let keep = if e.used == g || e.value.is_pinned() {
             true
         } else {
@@ -681,7 +682,7 @@ pub(super) fn evict_shared_slru(
     l_prob.sync(layouts);
     let mut evicted_para_shapes: Vec<u64> = Vec::new();
     let mut p_prob = ProbTracker::default();
-    paragraphs.retain_evicting(layouts, layout_ids, recycle, |_, e| {
+    paragraphs.retain_evicting(layouts, layout_ids, glyph_cache, recycle, |_, e| {
         let keep = if e.used == g || e.value.is_pinned() {
             true
         } else {

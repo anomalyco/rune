@@ -1,8 +1,10 @@
 //! [`GlyphCache`] retention: per-frame LRU eviction, soft and idle-rest trims, and marking
 //! visible layouts' entries used so a trim keeps them.
+use std::collections::VecDeque;
+
 use super::{
     ACTIVE_SOFT_BYTES, Entry, GlyphCache, IDLE_BYTES, IDLE_ENTRIES, Key, MAX_BYTES, MAX_ENTRIES,
-    MOUNTED_COLD_FRAMES, SOFT_TRIM_STALE_FRAMES, retire, retire_with_ring,
+    MOUNTED_COLD_FRAMES, SOFT_TRIM_STALE_FRAMES, retire_with_ring,
 };
 use crate::*;
 
@@ -24,8 +26,9 @@ impl GlyphCache {
     /// `SOFT_TRIM_STALE_FRAMES` down to `ACTIVE_SOFT_BYTES`.
     pub(crate) fn trim_with(&mut self, idle_rest: bool, mut is_cache_only: impl FnMut(usize) -> bool) {
         self.spare = None;
-        self.spare_ring = Default::default();
-        self.spare_ring_head = 0;
+        self.spare_frame = 0;
+        self.spare_ring = VecDeque::new();
+        self.spare_ring_bytes = 0;
         crate::paragraphs::clear_paragraph_vec_pool();
         crate::paragraphs::clear_paragraph_scratch();
         let frame = self.frame;
@@ -107,12 +110,34 @@ impl GlyphCache {
     /// Drops entries whose layout is gone, then the least recently painted while over budget.
     pub(crate) fn begin_frame(&mut self) {
         self.frame += 1;
-        self.spare = None;
-        self.spare_ring = Default::default();
-        self.spare_ring_head = 0;
+        let frame = self.frame;
+        if self.spare_frame < frame {
+            self.spare = None;
+        }
+        let mut expired_any = false;
+        while self
+            .spare_ring
+            .front()
+            .is_some_and(|s| s.valid_frame < frame)
+        {
+            if let Some(old) = self.spare_ring.pop_front() {
+                self.spare_ring_bytes = self.spare_ring_bytes.saturating_sub(old.entry.size());
+                expired_any = true;
+            }
+        }
+        if expired_any && self.spare_ring.is_empty() {
+            self.spare_ring.shrink_to_fit();
+        }
         let before = self.entries.len();
         for (_, e) in self.entries.extract_if(|_, e| e.layout.strong_count() == 0) {
-            retire(&mut self.spare, e);
+            retire_with_ring(
+                &mut self.spare,
+                &mut self.spare_frame,
+                &mut self.spare_ring,
+                &mut self.spare_ring_bytes,
+                e,
+                frame,
+            );
         }
         if self.entries.len() != before {
             self.bytes = self.entries.values().map(Entry::size).sum();
@@ -126,7 +151,14 @@ impl GlyphCache {
                 }
                 if let Some(e) = self.entries.remove(&key) {
                     self.bytes -= e.size();
-                    retire_with_ring(&mut self.spare, &mut self.spare_ring, &mut self.spare_ring_head, e);
+                    retire_with_ring(
+                        &mut self.spare,
+                        &mut self.spare_frame,
+                        &mut self.spare_ring,
+                        &mut self.spare_ring_bytes,
+                        e,
+                        frame,
+                    );
                 }
             }
         }

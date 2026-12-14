@@ -402,12 +402,12 @@ impl Cache<Rc<Layout<Ink>>> {
         self.recycle.as_ref().map_or(0, |p| p.gauge_bytes())
     }
 
-    pub(super) fn take_recycled(&mut self, text_len: usize) -> (Layout<Ink>, usize) {
+    pub(super) fn take_recycled(&mut self, text_len: usize) -> (Rc<Layout<Ink>>, usize) {
         let want = estimate_layout_bytes(text_len);
         self.recycle
             .as_mut()
             .and_then(|p| p.take(want))
-            .unwrap_or_else(|| (Layout::default(), 0))
+            .unwrap_or_else(|| (Rc::new(Layout::default()), 0))
     }
 
     #[cfg(test)]
