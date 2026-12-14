@@ -318,11 +318,13 @@ PAINT_SHADER_FILES=(
   "backdrop_blur.wgsl"
   "backdrop_composite.wgsl"
 )
-shader_cmp_mode="cmp"
 if python3 -c 'import sys' >/dev/null 2>&1; then
   shader_cmp_mode="python3"
 elif command -v perl >/dev/null 2>&1; then
   shader_cmp_mode="perl"
+else
+  echo "error: python3 or perl is required to verify CRLF-normalized shader parity" >&2
+  exit 1
 fi
 shaders_equal_lf() {
   case "$shader_cmp_mode" in
@@ -334,9 +336,6 @@ shaders_equal_lf() {
         sub rd { open my $fh, "<:raw", $_[0] or exit 2; local $/; my $s = <$fh>; $s =~ s/\r\n/\n/g; $s }
         exit(rd($ARGV[0]) eq rd($ARGV[1]) ? 0 : 1);
       ' "$1" "$2"
-      ;;
-    *)
-      cmp -s "$1" "$2"
       ;;
   esac
 }
