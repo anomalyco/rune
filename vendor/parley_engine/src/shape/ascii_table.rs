@@ -18,7 +18,7 @@ use skrifa::raw::tables::gsub::{self, SingleSubst, SubstitutionSubtables};
 use skrifa::raw::tables::kern::SubtableKind;
 use skrifa::raw::tables::layout::{
     ChainedSequenceContext, ClassDef, CoverageTable, FeatureList, LangSys, LookupFlag, Script,
-    ScriptList, SequenceContext,
+    ScriptList, SequenceContext, SequenceLookupRecord,
 };
 use skrifa::raw::{FontRef, ReadError, TableProvider};
 use skrifa::{GlyphId, GlyphId16, MetadataProvider, Tag};
@@ -305,6 +305,7 @@ struct AuditState {
     fallback_next_mask: [u128; ASCII_COUNT],
     pair_deltas: Option<Vec<i32>>,
     any_skip_non_marks: bool,
+    nested_unsafe: bool,
     max_back: u8,
     max_look: u8,
     max_input_tail: u8,
@@ -379,6 +380,7 @@ fn build_inner(
         fallback_next_mask: [0_u128; ASCII_COUNT],
         pair_deltas: None,
         any_skip_non_marks: false,
+        nested_unsafe: false,
         max_back: 0,
         max_look: 0,
         max_input_tail: 0,
@@ -555,7 +557,7 @@ fn build_inner(
         kern_offsets[ASCII_COUNT] = u16::try_from(kern_right.len()).ok()?;
     }
 
-    let (segment_guard, segment_pad) = if st.any_skip_non_marks {
+    let (segment_guard, segment_pad) = if st.any_skip_non_marks || st.nested_unsafe {
         (0_u8, 0_u8)
     } else {
         let guard = st.max_back.saturating_add(st.max_look).max(1);
@@ -818,6 +820,7 @@ fn audit_seq(
     ctx: &SequenceContext<'_>,
     sets: &[Vec<GlyphId16>],
     skips: bool,
+    audit_nested: &mut impl FnMut(&[SequenceLookupRecord], &mut AuditState) -> Option<()>,
     st: &mut AuditState,
 ) -> Option<()> {
     match ctx {
@@ -826,7 +829,9 @@ fn audit_seq(
             for rs in rule_sets.iter().flatten() {
                 let rs = rs.ok()?;
                 for rule in rs.seq_rules().iter() {
-                    bump_u8(&mut st.max_input_tail, rule.ok()?.input_sequence().len());
+                    let rule = rule.ok()?;
+                    bump_u8(&mut st.max_input_tail, rule.input_sequence().len());
+                    audit_nested(rule.seq_lookup_records(), st)?;
                 }
             }
             let cov = f1.coverage().ok()?;
@@ -877,7 +882,9 @@ fn audit_seq(
             for rs in rule_sets.iter().flatten() {
                 let rs = rs.ok()?;
                 for rule in rs.class_seq_rules().iter() {
-                    bump_u8(&mut st.max_input_tail, rule.ok()?.input_sequence().len());
+                    let rule = rule.ok()?;
+                    bump_u8(&mut st.max_input_tail, rule.input_sequence().len());
+                    audit_nested(rule.seq_lookup_records(), st)?;
                 }
             }
             let cov = f2.coverage().ok()?;
@@ -931,6 +938,7 @@ fn audit_seq(
                 &mut st.max_input_tail,
                 f3.coverages().len().saturating_sub(1),
             );
+            audit_nested(f3.seq_lookup_records(), st)?;
             if f3.seq_lookup_records().is_empty() {
                 return Some(());
             }
@@ -958,6 +966,7 @@ fn audit_chained(
     ctx: &ChainedSequenceContext<'_>,
     sets: &[Vec<GlyphId16>],
     skips: bool,
+    audit_nested: &mut impl FnMut(&[SequenceLookupRecord], &mut AuditState) -> Option<()>,
     st: &mut AuditState,
 ) -> Option<()> {
     match ctx {
@@ -970,6 +979,7 @@ fn audit_chained(
                     bump_u8(&mut st.max_back, rule.backtrack_sequence().len());
                     bump_u8(&mut st.max_input_tail, rule.input_sequence().len());
                     bump_u8(&mut st.max_look, rule.lookahead_sequence().len());
+                    audit_nested(rule.seq_lookup_records(), st)?;
                 }
             }
             let cov = f1.coverage().ok()?;
@@ -1028,6 +1038,7 @@ fn audit_chained(
                     bump_u8(&mut st.max_back, rule.backtrack_sequence().len());
                     bump_u8(&mut st.max_input_tail, rule.input_sequence().len());
                     bump_u8(&mut st.max_look, rule.lookahead_sequence().len());
+                    audit_nested(rule.seq_lookup_records(), st)?;
                 }
             }
             let cov = f2.coverage().ok()?;
@@ -1089,6 +1100,7 @@ fn audit_chained(
                 f3.input_coverages().len().saturating_sub(1),
             );
             bump_u8(&mut st.max_look, f3.lookahead_coverages().len());
+            audit_nested(f3.seq_lookup_records(), st)?;
             if f3.seq_lookup_records().is_empty() {
                 return Some(());
             }
@@ -1166,6 +1178,46 @@ fn audit_gsub(
     active.dedup();
 
     let lookups = ll.lookups();
+    let mut audit_nested_gsub =
+        |records: &[SequenceLookupRecord], st: &mut AuditState| -> Option<()> {
+            for rec in records {
+                let Ok(sub_lookup) = lookups.get(usize::from(rec.lookup_list_index())) else {
+                    st.nested_unsafe = true;
+                    continue;
+                };
+                let sub_flag = sub_lookup.lookup_flag();
+                if sub_flag.contains(LookupFlag::IGNORE_BASE_GLYPHS)
+                    || sub_flag.contains(LookupFlag::IGNORE_LIGATURES)
+                {
+                    st.any_skip_non_marks = true;
+                    continue;
+                }
+                match sub_lookup.subtables().ok()? {
+                    SubstitutionSubtables::EmptyExtension | SubstitutionSubtables::Single(_) => {}
+                    SubstitutionSubtables::Ligature(subs) => {
+                        let seq_idx = usize::from(rec.sequence_index());
+                        for sub in subs.iter() {
+                            let sub = sub.ok()?;
+                            for lset in sub.ligature_sets().iter() {
+                                let lset = lset.ok()?;
+                                for lig in lset.ligatures().iter() {
+                                    let comps = lig.ok()?.component_glyph_ids().len();
+                                    bump_u8(&mut st.max_input_tail, seq_idx.saturating_add(comps));
+                                }
+                            }
+                        }
+                    }
+                    SubstitutionSubtables::Multiple(_)
+                    | SubstitutionSubtables::Alternate(_)
+                    | SubstitutionSubtables::Contextual(_)
+                    | SubstitutionSubtables::ChainContextual(_)
+                    | SubstitutionSubtables::Reverse(_) => {
+                        st.nested_unsafe = true;
+                    }
+                }
+            }
+            Some(())
+        };
     for idx in active {
         let lookup = lookups.get(usize::from(idx)).ok()?;
         let flag = lookup.lookup_flag();
@@ -1272,12 +1324,12 @@ fn audit_gsub(
             }
             SubstitutionSubtables::Contextual(subs) => {
                 for sub in subs.iter() {
-                    audit_seq(&sub.ok()?, reachable, skips, st)?;
+                    audit_seq(&sub.ok()?, reachable, skips, &mut audit_nested_gsub, st)?;
                 }
             }
             SubstitutionSubtables::ChainContextual(subs) => {
                 for sub in subs.iter() {
-                    audit_chained(&sub.ok()?, reachable, skips, st)?;
+                    audit_chained(&sub.ok()?, reachable, skips, &mut audit_nested_gsub, st)?;
                 }
             }
             SubstitutionSubtables::Reverse(subs) => {
@@ -1400,6 +1452,39 @@ fn audit_gpos(
 
     let sets: Vec<Vec<GlyphId16>> = slot_gid.iter().map(|&g| vec![g]).collect();
     let empty_ctx = ValueContext::default();
+    let mut audit_nested_gpos =
+        |records: &[SequenceLookupRecord], st: &mut AuditState| -> Option<()> {
+            for rec in records {
+                let Ok(sub_lookup) = lookups.get(usize::from(rec.lookup_list_index())) else {
+                    st.nested_unsafe = true;
+                    continue;
+                };
+                let sub_flag = sub_lookup.lookup_flag();
+                if sub_flag.contains(LookupFlag::IGNORE_BASE_GLYPHS)
+                    || sub_flag.contains(LookupFlag::IGNORE_LIGATURES)
+                {
+                    st.any_skip_non_marks = true;
+                    continue;
+                }
+                match sub_lookup.subtables().ok()? {
+                    PositionSubtables::EmptyExtension | PositionSubtables::Single(_) => {}
+                    PositionSubtables::Pair(_) => {
+                        let reach = usize::from(rec.sequence_index()).saturating_add(1);
+                        bump_u8(&mut st.max_look, reach);
+                        bump_u8(&mut st.max_input_tail, reach);
+                    }
+                    PositionSubtables::Cursive(_)
+                    | PositionSubtables::MarkToBase(_)
+                    | PositionSubtables::MarkToLig(_)
+                    | PositionSubtables::MarkToMark(_)
+                    | PositionSubtables::Contextual(_)
+                    | PositionSubtables::ChainContextual(_) => {
+                        st.nested_unsafe = true;
+                    }
+                }
+            }
+            Some(())
+        };
 
     for idx in active {
         let lookup = lookups.get(usize::from(idx)).ok()?;
@@ -1463,12 +1548,12 @@ fn audit_gpos(
             }
             PositionSubtables::Contextual(subs) => {
                 for sub in subs.iter() {
-                    audit_seq(&sub.ok()?, &sets, skips, st)?;
+                    audit_seq(&sub.ok()?, &sets, skips, &mut audit_nested_gpos, st)?;
                 }
             }
             PositionSubtables::ChainContextual(subs) => {
                 for sub in subs.iter() {
-                    audit_chained(&sub.ok()?, &sets, skips, st)?;
+                    audit_chained(&sub.ok()?, &sets, skips, &mut audit_nested_gpos, st)?;
                 }
             }
         }

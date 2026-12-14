@@ -10,11 +10,10 @@ fn printable_ascii_mask() -> u128 {
     ((1_u128 << 95) - 1) << 0x20
 }
 
-fn warm_inter_shaper() -> Shaper {
-    let inter = inter_font();
+fn warm_inter_shaper(font: &FontInstance) -> Shaper {
     let mut warm = Shaper::default();
     for _ in 0..8 {
-        let _ = shape_with_options(&mut warm, "warmup prose", &inter, 14.0, &[]);
+        let _ = shape_with_options(&mut warm, "warmup prose", font, 14.0, &[]);
     }
     assert_eq!(
         warm.ascii_table_hits(),
@@ -24,25 +23,32 @@ fn warm_inter_shaper() -> Shaper {
     warm
 }
 
+fn assert_inter_ascii_parity(
+    reference: &mut Shaper,
+    warm: &mut Shaper,
+    font: &FontInstance,
+    sample: &str,
+    expect_hit: bool,
+) {
+    let expected = shape_with_options(reference, sample, font, 14.0, &[]);
+    let hits_pre = warm.ascii_table_hits();
+    let actual = shape_with_options(warm, sample, font, 14.0, &[]);
+    assert_shaped_bit_identical(&expected, &actual, sample);
+    assert_eq!(
+        warm.ascii_table_hits(),
+        hits_pre + usize::from(expect_hit),
+        "{sample:?}"
+    );
+}
+
 #[test]
 fn inter_prose_hits_ascii_table_and_falls_back_on_combining_and_case_context() {
     let prefixed = format!("[000000] {MICRO_PARAGRAPH}");
     let inter = inter_font();
-    let mut warm = warm_inter_shaper();
+    let mut warm = warm_inter_shaper(&inter);
 
     let mut reference = Shaper::default();
     reference.set_ascii_fast_path_enabled(false);
-    let mut check = |sample: &str, expect_hit: bool| {
-        let expected = shape_with_options(&mut reference, sample, &inter, 14.0, &[]);
-        let hits_pre = warm.ascii_table_hits();
-        let actual = shape_with_options(&mut warm, sample, &inter, 14.0, &[]);
-        assert_shaped_bit_identical(&expected, &actual, sample);
-        assert_eq!(
-            warm.ascii_table_hits(),
-            hits_pre + usize::from(expect_hit),
-            "{sample:?}"
-        );
-    };
 
     // Pure-ASCII prose and the `[000000] <prose>` benchmark paragraph hit AsciiShapeTable (0-ULP).
     for s in [
@@ -52,7 +58,7 @@ fn inter_prose_hits_ascii_table_and_falls_back_on_combining_and_case_context() {
         "fi fl ffi",
         "AVATAR Wait To Yo Va We Te Tr Ta Wo Ly Pa",
     ] {
-        check(s, true);
+        assert_inter_ascii_parity(&mut reference, &mut warm, &inter, s, true);
     }
 
     // Verify `[000000]` inside the segmented run retains Inter's `calt` case-shifted brackets.
@@ -84,7 +90,7 @@ fn inter_prose_hits_ascii_table_and_falls_back_on_combining_and_case_context() {
         "Hello [A] world",
         "AVATAR [000000] Wait",
     ] {
-        check(s, false);
+        assert_inter_ascii_parity(&mut reference, &mut warm, &inter, s, false);
     }
 
     // Cross-run ASCII boundary "A" | "(b)" triggers calt pre_context shift and matches HarfRust.
@@ -209,29 +215,18 @@ fn segmented_ascii_fallback_matches_harfrust_across_multi_seam_and_adversarial_c
     };
     let mono = plex_mono_font();
 
-    let segmented_samples = [
+    let prefixed = format!("[000000] {MICRO_PARAGRAPH}");
+    let segmented_samples: [&str; 5] = [
         // Leading dirty span + long clean prose (right boundary guard + dirty->clean seam).
-        format!("[000000] {MICRO_PARAGRAPH}"),
+        prefixed.as_str(),
         // Clean prefix + dirty middle + clean suffix (both left/right guards + both seams).
-        format!(
-            "AVATAR Wait To Yo Va We Te Tr Ta [000000] Amber lantern orchard quiet harbor, \
-             copper meadow signal drift"
-        ),
+        "AVATAR Wait To Yo Va We Te Tr Ta [000000] Amber lantern orchard quiet harbor,          copper meadow signal drift",
         // Two disjoint dirty spans separated by clean prose.
-        format!(
-            "[000000] Amber lantern orchard quiet harbor, copper meadow [111111] \
-             Pebble willow ember tide along the breakwater"
-        ),
+        "[000000] Amber lantern orchard quiet harbor, copper meadow [111111]          Pebble willow ember tide along the breakwater",
         // Arrow ligature span followed by long prose.
-        format!(
-            "a->b Amber lantern orchard quiet harbor, copper meadow signal drift under a \
-             steady coastal breeze"
-        ),
+        "a->b Amber lantern orchard quiet harbor, copper meadow signal drift under a          steady coastal breeze",
         // Parenthesized uppercase followed by long prose.
-        format!(
-            "Hello (A) world and Amber lantern orchard quiet harbor, copper meadow signal \
-             drift under a steady coastal breeze"
-        ),
+        "Hello (A) world and Amber lantern orchard quiet harbor, copper meadow signal          drift under a steady coastal breeze",
     ];
 
     // Adversarial 6-glyph backtrack cascade (`[000] ]`) and multi-line segmented prose with
@@ -260,7 +255,7 @@ fn segmented_ascii_fallback_matches_harfrust_across_multi_seam_and_adversarial_c
         reference.set_ascii_fast_path_enabled(false);
 
         for size in [11.0_f32, 14.0, 24.5] {
-            for sample in &segmented_samples {
+            for sample in segmented_samples {
                 let expected = shape_with_options(&mut reference, sample, font, size, &[]);
                 let hits_pre = warm.ascii_table_hits();
                 let actual = shape_with_options(&mut warm, sample, font, size, &[]);
@@ -315,7 +310,7 @@ fn ascii_font_hint_skips_per_grapheme_select_font_and_respects_coverage_and_styl
 
     let inter = inter_font();
     let mono = plex_mono_font();
-    let mut warm = warm_inter_shaper();
+    let mut warm = warm_inter_shaper(&inter);
     let mut reference = Shaper::default();
     reference.set_ascii_fast_path_enabled(false);
 
