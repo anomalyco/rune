@@ -4,7 +4,7 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use rune::el::TextStr;
-use rune::{Align, Direction, El, TextStyle, text};
+use rune::{Align, Direction, El, MotionIntent, Spring, TextStyle, text};
 
 use super::wrap_rows::{
     CachedLineMetrics, line_metrics_per_logical_line, line_metrics_per_logical_line_uncached,
@@ -240,6 +240,8 @@ pub(super) fn build_aligned_gutter_lines(
                 .color(color)
                 .pin(Some(pad_l), Some(pad_y + line.y), Some(pad_r), None)
                 .h(line.height)
+                .motion(Spring::NONE)
+                .motion_intent(MotionIntent::STEP)
                 .a11y_hidden()
         })
         .collect()

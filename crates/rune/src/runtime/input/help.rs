@@ -531,6 +531,9 @@ impl RuntimeCore {
                 None,
             );
         }
+        if !self.pointer.hovers() {
+            return (OverRef::Away, None);
+        }
         let Some((x, y)) = self.pointer.pos.filter(|&(x, y)| self.in_viewport(x, y)) else {
             return (OverRef::Away, None);
         };

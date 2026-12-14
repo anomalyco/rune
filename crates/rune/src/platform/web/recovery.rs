@@ -113,6 +113,9 @@ impl Browser {
         crate::window::cpu_takes_atlases_back(rt);
         rt.set_renderer_kind(crate::RendererKind::Cpu);
         rt.reset_shader_statuses();
+        if let Some(w) = window.or(self.window.as_ref()) {
+            let _ = r.sync_surface_scale(w);
+        }
         if let Some(c) = &canvas { c.style().set_property("opacity", "0").ok(); }
         if let Some(w) = window { r.request_redraw(w); }
         CpuCanvasFallback::Switched
@@ -427,6 +430,9 @@ impl Browser {
                             rt.set_renderer_kind(crate::RendererKind::Gpu);
                             rt.text.atlas.resident_caches.clear();
                             rt.invalidate();
+                            if let Some(window) = &self.window {
+                                let _ = r.sync_surface_scale(window);
+                            }
                             crate::marks::mark("web.gpu.restored");
                             if let Some(window) = &self.window { r.request_redraw(window); }
                         }

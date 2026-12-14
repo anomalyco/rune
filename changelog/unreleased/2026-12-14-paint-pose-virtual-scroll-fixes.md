@@ -1,0 +1,1 @@
+- Fixed focused renderer trim spare retention, loop-clock synchronization across fast steps and checks, exact-zero glyph translation caching, fold-hold spine tracking, unchanged-stream pose re-arming, Commit-0 unbudgeted nested virtual windows, growth-origin retained coverage offsets, and launch-frame glide reveal refinement.

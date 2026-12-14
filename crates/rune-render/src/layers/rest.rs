@@ -662,6 +662,7 @@ impl Renderer {
         }
         let now = rune_core::time::now();
         let bpp = self.layer_format().block_copy_size(None).map_or(4, u64::from);
+        self.trim_damage_active_at(now);
         if !self.trim_unfocused_resources(now) {
             self.layers.trim_spare_aged(
                 stamp,

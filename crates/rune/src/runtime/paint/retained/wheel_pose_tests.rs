@@ -190,6 +190,11 @@ fn non_virtual_79_7_logical_threshold_o1_far_cut_same_gesture_rearm_and_wheel_ro
     // 3. Active `WheelEase` hitting read-only preflight `OutsidePaintedCoverage` at host gate
     //    records `OutsidePaintedCoverage` once and requests same-gesture re-arm; late
     //    `step_retained_pose_only` failure rolls back exact presenter delta without double-counting.
+    rt.wheel_event(WheelEvent::new(0.0, 0.0).at(100.0, 80.0).phase(GesturePhase::Ended).precise(true));
+    let _ = rt.frame(0.6);
+    if rt.core().paint.present.as_deref().is_some_and(|p| p.armed_pose_layer().is_none()) {
+        let _ = rt.present_arm_pose_headless([240, 190]).unwrap();
+    }
     rt.wheel_event(
         WheelEvent::new(0.0, 24.0)
             .at(100.0, 80.0)

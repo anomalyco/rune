@@ -4,6 +4,17 @@ use std::sync::Arc;
 
 use super::{Image, ImageCache, ImageId, ImageLimits, Input};
 use crate::decode::{hash_limits, icon_pixels, scaled_pixels};
+use crate::mips::ResizeTarget;
+use crate::place::SurfaceFit;
+
+#[inline]
+const fn fit_tag(fit: SurfaceFit) -> u8 {
+    match fit {
+        SurfaceFit::Fit => 0,
+        SurfaceFit::Fill => 1,
+        SurfaceFit::Stretch => 2,
+    }
+}
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(super) fn file_scaled_level_id(
@@ -56,8 +67,16 @@ impl ImageCache {
         self.load_arc(bytes.into())
     }
 
-    /// Non-generic body of [`ImageCache::load`].
+    /// Non-generic body of [`ImageCache::load`], applying [`ImageCache::default_limits`].
     fn load_arc(&self, bytes: Arc<[u8]>) -> Image {
+        if self.default_limits.is_default() {
+            self.load_unbounded_arc(bytes)
+        } else {
+            self.load_limited_arc(bytes, self.default_limits)
+        }
+    }
+
+    fn load_unbounded_arc(&self, bytes: Arc<[u8]>) -> Image {
         let mut hash = blake3::Hasher::new();
         hash.update(b"rune-encoded\0");
         hash.update(&bytes);
@@ -81,7 +100,7 @@ impl ImageCache {
     /// Non-generic body of [`ImageCache::load_with_limits`].
     fn load_limited_arc(&self, bytes: Arc<[u8]>, limits: ImageLimits) -> Image {
         if limits.is_default() {
-            return self.load_arc(bytes);
+            return self.load_unbounded_arc(bytes);
         }
         let mut hash = blake3::Hasher::new();
         hash.update(b"rune-encoded-limited\0");
@@ -134,11 +153,33 @@ impl ImageCache {
     }
 
     pub fn load_keyed(&self, key: ImageId, bytes: impl Into<Arc<[u8]>>) -> Image {
+        if self.default_limits.is_default() {
+            self.load_keyed_unbounded(key, bytes)
+        } else {
+            self.load_keyed_limited(key, bytes, self.default_limits)
+        }
+    }
+
+    fn load_keyed_unbounded(&self, key: ImageId, bytes: impl Into<Arc<[u8]>>) -> Image {
         let mut hash = blake3::Hasher::new();
         hash.update(b"rune-keyed\0");
         hash.update(&key);
         let id = *hash.finalize().as_bytes();
         self.request_lazy(id, || Input::Encoded(bytes.into()))
+    }
+
+    fn load_keyed_limited(
+        &self,
+        key: ImageId,
+        bytes: impl Into<Arc<[u8]>>,
+        limits: ImageLimits,
+    ) -> Image {
+        let mut hash = blake3::Hasher::new();
+        hash.update(b"rune-keyed-limited\0");
+        hash_limits(&mut hash, limits);
+        hash.update(&key);
+        let id = *hash.finalize().as_bytes();
+        self.request_lazy(id, || Input::EncodedLimited(bytes.into(), Box::new(limits)))
     }
 
     /// Like [`ImageCache::load_keyed`], but enforces caller-supplied per-load [`ImageLimits`]
@@ -156,14 +197,9 @@ impl ImageCache {
         limits: ImageLimits,
     ) -> Image {
         if limits.is_default() {
-            return self.load_keyed(key, bytes);
+            return self.load_keyed_unbounded(key, bytes);
         }
-        let mut hash = blake3::Hasher::new();
-        hash.update(b"rune-keyed-limited\0");
-        hash_limits(&mut hash, limits);
-        hash.update(&key);
-        let id = *hash.finalize().as_bytes();
-        self.request_lazy(id, || Input::EncodedLimited(bytes.into(), Box::new(limits)))
+        self.load_keyed_limited(key, bytes, limits)
     }
 
     /// Like [`ImageCache::load`], but downsamples raster images to fit `size_pt` points square at
@@ -199,8 +235,16 @@ impl ImageCache {
         self.load_scaled_arc(bytes.into(), size_pt, scale)
     }
 
-    /// Non-generic body of [`ImageCache::load_scaled`].
+    /// Non-generic body of [`ImageCache::load_scaled`], applying [`ImageCache::default_limits`].
     fn load_scaled_arc(&self, bytes: Arc<[u8]>, size_pt: f32, scale: f32) -> Image {
+        if self.default_limits.is_default() {
+            self.load_scaled_unbounded(bytes, size_pt, scale)
+        } else {
+            self.load_scaled_limited(bytes, size_pt, scale, self.default_limits)
+        }
+    }
+
+    fn load_scaled_unbounded(&self, bytes: Arc<[u8]>, size_pt: f32, scale: f32) -> Image {
         let max_px = scaled_pixels(size_pt, scale);
         let mut hash = blake3::Hasher::new();
         hash.update(b"rune-encoded-scaled\0");
@@ -220,7 +264,7 @@ impl ImageCache {
     ) -> Image {
         let bytes = bytes.into();
         if limits.is_default() {
-            return self.load_scaled_arc(bytes, size_pt, scale);
+            return self.load_scaled_unbounded(bytes, size_pt, scale);
         }
         self.load_scaled_limited(bytes, size_pt, scale, limits)
     }
@@ -236,6 +280,82 @@ impl ImageCache {
         self.request(*hash.finalize().as_bytes(), Input::EncodedScaledLimited(bytes, max_px, Box::new(limits)))
     }
 
+    /// Like [`ImageCache::load_scaled`], but targets a rectangular logical box `size_pt`
+    /// (`[width_pt, height_pt]`) at `scale` device pixels per point using `fit`
+    /// ([`SurfaceFit::Fit`], [`SurfaceFit::Fill`], or [`SurfaceFit::Stretch`]), decoding directly
+    /// to exact Retina physical dimensions while preserving the oriented source dimensions on
+    /// [`Image::intrinsic_size`].
+    ///
+    /// Never upscales rasters whose dimensions are already at or below the target box. Use this
+    /// for non-square shelf cards and media tiles so decoded textures pack cleanly onto shared
+    /// shelf pages (`<= 512 px`) instead of decoding oversized axes. Streaming animations
+    /// (`with_stream_animations_over`) and `wasm32` browser-decoded formats fit within the
+    /// derived aspect-preserving bounding box while preserving [`Image::intrinsic_size`].
+    ///
+    /// # Example
+    /// ```
+    /// # #[cfg(feature = "svg")]
+    /// # {
+    /// use std::sync::Arc;
+    /// use rune_image::{ImageCache, SurfaceFit};
+    ///
+    /// let cache = ImageCache::new(Arc::new(|| {}));
+    /// let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="8"><rect width="16" height="8" fill="#000"/></svg>"##;
+    /// let card = cache.load_resized(&svg[..], [32.0, 12.0], 2.0, SurfaceFit::Fit);
+    /// assert_eq!(card.wait(), Ok([48, 24]));
+    /// assert_eq!(card.intrinsic_size(), Some([16.0, 8.0]));
+    /// # }
+    /// ```
+    #[inline]
+    pub fn load_resized(
+        &self,
+        bytes: impl Into<Arc<[u8]>>,
+        size_pt: [f32; 2],
+        scale: f32,
+        fit: SurfaceFit,
+    ) -> Image {
+        self.load_resized_arc(bytes.into(), size_pt, scale, fit, self.default_limits)
+    }
+
+    /// Like [`ImageCache::load_resized`], enforcing explicit caller-supplied [`ImageLimits`]
+    /// instead of [`ImageCache::default_limits`].
+    #[inline]
+    pub fn load_resized_with_limits(
+        &self,
+        bytes: impl Into<Arc<[u8]>>,
+        size_pt: [f32; 2],
+        scale: f32,
+        fit: SurfaceFit,
+        limits: ImageLimits,
+    ) -> Image {
+        self.load_resized_arc(bytes.into(), size_pt, scale, fit, limits)
+    }
+
+    fn load_resized_arc(
+        &self,
+        bytes: Arc<[u8]>,
+        size_pt: [f32; 2],
+        scale: f32,
+        fit: SurfaceFit,
+        limits: ImageLimits,
+    ) -> Image {
+        let target_w = scaled_pixels(size_pt[0], scale);
+        let target_h = scaled_pixels(size_pt[1], scale);
+        let target = ResizeTarget::exact(target_w, target_h, fit);
+        let mut hash = blake3::Hasher::new();
+        if limits.is_default() {
+            hash.update(b"rune-encoded-resized\0");
+        } else {
+            hash.update(b"rune-encoded-resized-limited\0");
+            hash_limits(&mut hash, limits);
+        }
+        hash.update(&target_w.to_le_bytes());
+        hash.update(&target_h.to_le_bytes());
+        hash.update(&[fit_tag(fit)]);
+        hash.update(&bytes);
+        self.request(*hash.finalize().as_bytes(), Input::EncodedResized(Box::new((bytes, target, limits))))
+    }
+
     /// SVG or SVGZ bytes rasterized to fit `size_pt` points square at `scale` device pixels per
     /// point (pass the window's `Env::scale`), keeping the drawing's aspect ratio.
     /// Rasterize at the largest size the image draws at: smaller draws use its mips, so 16 pt at
@@ -245,14 +365,24 @@ impl ImageCache {
         self.svg_arc(bytes.into(), size_pt, scale)
     }
 
-    /// Non-generic body of [`ImageCache::svg`].
+    /// Non-generic body of [`ImageCache::svg`], applying [`ImageCache::default_limits`].
     fn svg_arc(&self, bytes: Arc<[u8]>, size_pt: f32, scale: f32) -> Image {
         let px = icon_pixels(size_pt, scale);
-        let mut hash = blake3::Hasher::new();
-        hash.update(b"rune-svg\0");
-        hash.update(&px.to_le_bytes());
-        hash.update(&bytes);
-        self.request(*hash.finalize().as_bytes(), Input::Svg(bytes, px))
+        if self.default_limits.is_default() {
+            let mut hash = blake3::Hasher::new();
+            hash.update(b"rune-svg\0");
+            hash.update(&px.to_le_bytes());
+            hash.update(&bytes);
+            self.request(*hash.finalize().as_bytes(), Input::Svg(bytes, px))
+        } else {
+            let limits = self.default_limits;
+            let mut hash = blake3::Hasher::new();
+            hash.update(b"rune-svg-limited\0");
+            hash.update(&px.to_le_bytes());
+            hash_limits(&mut hash, limits);
+            hash.update(&bytes);
+            self.request(*hash.finalize().as_bytes(), Input::SvgLimited(Box::new((bytes, px, limits))))
+        }
     }
 
     /// Bytes with a MIME type, as from a data URL or a `Content-Type` header: `image/svg+xml`
@@ -273,8 +403,16 @@ impl ImageCache {
         self.file_at(path.as_ref(), size_pt, scale)
     }
 
-    /// Non-generic body of [`ImageCache::file`].
+    /// Non-generic body of [`ImageCache::file`], applying [`ImageCache::default_limits`].
     fn file_at(&self, path: &std::path::Path, size_pt: f32, scale: f32) -> Image {
+        if self.default_limits.is_default() {
+            self.file_unbounded(path, size_pt, scale)
+        } else {
+            self.file_limited(path, size_pt, scale, self.default_limits)
+        }
+    }
+
+    fn file_unbounded(&self, path: &std::path::Path, size_pt: f32, scale: f32) -> Image {
         let path = path.to_path_buf();
         let px = icon_pixels(size_pt, scale);
         let mut hash = blake3::Hasher::new();
@@ -304,7 +442,7 @@ impl ImageCache {
         limits: ImageLimits,
     ) -> Image {
         if limits.is_default() {
-            return self.file_at(path.as_ref(), size_pt, scale);
+            return self.file_unbounded(path.as_ref(), size_pt, scale);
         }
         self.file_limited(path.as_ref(), size_pt, scale, limits)
     }
@@ -344,9 +482,10 @@ impl ImageCache {
         self.file_scaled_at(path.as_ref(), size_pt, scale)
     }
 
-    /// Non-generic body of [`ImageCache::file_scaled`].
+    /// Non-generic body of [`ImageCache::file_scaled`], applying [`ImageCache::default_limits`].
     fn file_scaled_at(&self, path: &std::path::Path, size_pt: f32, scale: f32) -> Image {
-        self.file_scaled_dispatch(path, size_pt, scale, None)
+        let custom = (!self.default_limits.is_default()).then_some(self.default_limits);
+        self.file_scaled_dispatch(path, size_pt, scale, custom)
     }
 
     /// Like [`ImageCache::file_scaled`], but enforces caller-supplied per-load [`ImageLimits`]
@@ -365,7 +504,7 @@ impl ImageCache {
         limits: ImageLimits,
     ) -> Image {
         if limits.is_default() {
-            return self.file_scaled_at(path.as_ref(), size_pt, scale);
+            return self.file_scaled_dispatch(path.as_ref(), size_pt, scale, None);
         }
         self.file_scaled_limited(path.as_ref(), size_pt, scale, limits)
     }
@@ -373,6 +512,72 @@ impl ImageCache {
     /// Non-generic body of [`ImageCache::file_scaled_with_limits`] for non-default `limits`.
     fn file_scaled_limited(&self, path: &std::path::Path, size_pt: f32, scale: f32, limits: ImageLimits) -> Image {
         self.file_scaled_dispatch(path, size_pt, scale, Some(limits))
+    }
+
+    /// Like [`ImageCache::file_scaled`], but targets a rectangular logical box `size_pt`
+    /// (`[width_pt, height_pt]`) at `scale` device pixels per point using `fit`
+    /// ([`SurfaceFit::Fit`], [`SurfaceFit::Fill`], or [`SurfaceFit::Stretch`]), decoding directly
+    /// to exact Retina physical dimensions while preserving the oriented source dimensions on
+    /// [`Image::intrinsic_size`].
+    ///
+    /// Applies [`ImageCache::default_limits`] (for example `with_gpu_only(true)` +
+    /// `with_first_frame_only(true)` on media-heavy caches). On `wasm32`, browser-fetched URLs
+    /// scale to fit `max(target_w, target_h)`. Use [`ImageCache::file_resized_with_limits`] to
+    /// override limits per call.
+    #[inline]
+    pub fn file_resized(
+        &self,
+        path: impl AsRef<std::path::Path>,
+        size_pt: [f32; 2],
+        scale: f32,
+        fit: SurfaceFit,
+    ) -> Image {
+        self.file_resized_at(path.as_ref(), size_pt, scale, fit, self.default_limits)
+    }
+
+    /// Like [`ImageCache::file_resized`], enforcing explicit caller-supplied [`ImageLimits`]
+    /// instead of [`ImageCache::default_limits`].
+    #[inline]
+    pub fn file_resized_with_limits(
+        &self,
+        path: impl AsRef<std::path::Path>,
+        size_pt: [f32; 2],
+        scale: f32,
+        fit: SurfaceFit,
+        limits: ImageLimits,
+    ) -> Image {
+        self.file_resized_at(path.as_ref(), size_pt, scale, fit, limits)
+    }
+
+    fn file_resized_at(
+        &self,
+        path: &std::path::Path,
+        size_pt: [f32; 2],
+        scale: f32,
+        fit: SurfaceFit,
+        limits: ImageLimits,
+    ) -> Image {
+        let path = path.to_path_buf();
+        let target_w = scaled_pixels(size_pt[0], scale);
+        let target_h = scaled_pixels(size_pt[1], scale);
+        let target = ResizeTarget::exact(target_w, target_h, fit);
+        let mut hash = blake3::Hasher::new();
+        if limits.is_default() {
+            hash.update(b"rune-file-resized\0");
+        } else {
+            hash.update(b"rune-file-resized-limited\0");
+            hash_limits(&mut hash, limits);
+        }
+        hash.update(path.as_os_str().as_encoded_bytes());
+        hash.update(&[0]);
+        hash.update(&target_w.to_le_bytes());
+        hash.update(&target_h.to_le_bytes());
+        hash.update(&[fit_tag(fit)]);
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        let input = Input::UrlResized(Box::new((path.to_string_lossy().into_owned(), target, limits)));
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        let input = Input::FileResized(Box::new((path, target, limits)));
+        self.request(*hash.finalize().as_bytes(), input)
     }
 
     fn file_scaled_dispatch(
@@ -420,6 +625,7 @@ impl ImageCache {
                     );
                     let level_id = file_scaled_level_id(&path, start_level, custom_limits);
                     if let Some(state) = entries.get(&level_id).and_then(std::sync::Weak::upgrade) {
+                        state.touch_request_seq();
                         return Image::new(state);
                     }
                     Some((hdr, level_id))

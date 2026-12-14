@@ -5,13 +5,15 @@
 use crate::El;
 use crate::Tx;
 
-/// Which asked for focus: [`Tx::focus`], [`Tx::focus_when_shown`], or [`Tx::return_focus`]
-/// handing it back.
+/// Which asked for focus: [`Tx::focus`], [`Tx::focus_when_shown`], [`Tx::focus_next_in`],
+/// [`Tx::focus_previous_in`], or [`Tx::return_focus`] handing it back.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FocusAsk {
     Focus,
     WhenShown,
     Return,
+    NextIn,
+    PreviousIn,
 }
 
 /// Deferred operation on the runtime's saved pre-menubar focus target.
@@ -70,6 +72,30 @@ impl Tx {
     /// [`Tx::focus_in`] and [`Tx::scroll_into_view_in`]).
     pub fn focus_when_shown_in(&mut self, scope: impl Into<String>, key: impl Into<String>, ring: bool) {
         self.cold_mut().focus_to = Some((Some(scope.into()), key.into(), ring, FocusAsk::WhenShown));
+    }
+
+    /// Move keyboard focus to the next Tab stop strictly inside the element keyed `scope` once
+    /// this handler's change is on screen, drawing its focus ring when `ring` (`:focus-visible`)
+    /// and scrolling it into view like Tab.
+    ///
+    /// Respects `tab_index`, roving `El::focus_group`s, `El::disabled`, `El::inert`, active
+    /// modals, key layers, inline `Link`s, `caret_row_stops`, and `Cx::tab_into_view`. When
+    /// focus is outside `scope` (or nowhere), lands on the first stop inside `scope`. Clamps at
+    /// the last stop without wrapping or exiting the host page, and does nothing when `scope` is
+    /// missing or has no reachable stops.
+    pub fn focus_next_in(&mut self, scope: impl Into<String>, ring: bool) {
+        self.cold_mut().focus_to = Some((Some(scope.into()), String::new(), ring, FocusAsk::NextIn));
+    }
+
+    /// Move keyboard focus to the previous Tab stop strictly inside the element keyed `scope`
+    /// once this handler's change is on screen, drawing its focus ring when `ring`
+    /// (`:focus-visible`) and scrolling it into view like Shift+Tab.
+    ///
+    /// Mirror of [`Tx::focus_next_in`]: lands on the last stop inside `scope` when focus is
+    /// outside `scope` (or nowhere), and clamps at the first stop without wrapping or exiting
+    /// the host page.
+    pub fn focus_previous_in(&mut self, scope: impl Into<String>, ring: bool) {
+        self.cold_mut().focus_to = Some((Some(scope.into()), String::new(), ring, FocusAsk::PreviousIn));
     }
 
     /// [`Tx::focus`] for focus a closing menu or popover hands back to its trigger, as a web

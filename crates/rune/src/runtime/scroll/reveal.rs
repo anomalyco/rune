@@ -311,6 +311,7 @@ impl RuntimeCore {
             offset,
             viewport_h,
             gliding: mode.glide().is_some(),
+            frame: self.frame.frame_seq,
         });
         let mut armed = false;
         for effect in effects {
@@ -406,6 +407,7 @@ impl RuntimeCore {
                 let _ = self.scroll.requests.step_glide_reveal(GlideRevealEvent::ClampEstimate { max });
             }
         }
+        let _ = self.scroll.requests.step_glide_reveal(GlideRevealEvent::MarkLaunched { frame: self.frame.frame_seq });
         true
     }
 

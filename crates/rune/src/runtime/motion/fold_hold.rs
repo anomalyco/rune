@@ -229,6 +229,26 @@ impl RuntimeCore {
         None
     }
 
+    /// Whether the shutting fold row for `header_path` or any ancestor up to (excluding)
+    /// `viewport_path` still has an active `prop::FRAME` or `prop::OFFSET` track.
+    #[inline]
+    pub(in crate::runtime) fn fold_hold_spine_moving(
+        &self,
+        header_path: &str,
+        viewport_path: &str,
+    ) -> bool {
+        let Some(hi) = self.live_index(header_path) else { return false };
+        let Some(vi) = self.live_index(viewport_path) else { return false };
+        let Some(fi) = self.fold_row_for_header(header_path, hi, vi) else { return false };
+        let store = self.scene.store();
+        std::iter::successors(Some(fi), |&a| self.tree.nodes[a].parent())
+            .take_while(|&a| a != vi)
+            .any(|a| {
+                let id = self.tree.nodes[a].id;
+                store.is_moving(id, prop::FRAME) || store.is_moving(id, prop::OFFSET)
+            })
+    }
+
     fn fold_row_for_header(&self, header_path: &str, hi: usize, viewport: usize) -> Option<usize> {
         self.motion
             .fold_headers

@@ -734,3 +734,231 @@ printf '\\0asm\\1\\0\\0\\0' > "$out_dir/\${out_name}_bg.wasm"
         }
     }
 });
+
+test('copy_inter_faces locates full web Inter faces from rune-text dep-info and non-path cargo metadata', () => {
+    const faces = ['Inter-Regular.ttf', 'Inter-Medium.ttf', 'Inter-SemiBold.ttf'];
+    const toPosix = (p) => p.replace(/\\/g, '/');
+
+    // 1. Path dependency: .d dep-info references .../crates/rune-text/assets/web/first/Inter-Regular.ttf.
+    {
+        const ws = makeStubWorkspace();
+        try {
+            const webDir = join(ws.dir, 'crates', 'rune-text', 'assets', 'web');
+            mkdirSync(join(webDir, 'first'), { recursive: true });
+            for (const f of faces) {
+                writeFileSync(join(webDir, f), `dep-info-${f}`);
+            }
+            writeFileSync(join(webDir, 'first', 'Inter-Regular.ttf'), 'cut-face');
+
+            const cargoPath = join(ws.dir, 'bin', 'cargo');
+            const origCargo = readFileSync(cargoPath, 'utf8');
+            const cutPath = toPosix(join(webDir, 'first', 'Inter-Regular.ttf'));
+            writeFileSync(
+                cargoPath,
+                origCargo.replace(
+                    ': > "$artifact_dir/demo.d"',
+                    `printf 'demo.wasm: %s\\n' '${cutPath}' > "$artifact_dir/demo.d"`,
+                ),
+            );
+            chmodSync(cargoPath, 0o755);
+
+            execFileSync('bash', [SCRIPT, 'demo', '--no-html', '--out', ws.out], {
+                cwd: ws.dir,
+                env: ws.env,
+            });
+            for (const f of faces) {
+                assert.equal(readFileSync(join(ws.out, f), 'utf8'), `dep-info-${f}`);
+            }
+        } finally {
+            rmSync(ws.dir, { recursive: true, force: true });
+        }
+    }
+
+    // 2. Non-path dependencies: Cargo.lock + cargo metadata on rune-text / rune-ui-text with embedded-fonts.
+    for (const pkgName of ['rune-text', 'rune-ui-text']) {
+        const ws = makeStubWorkspace();
+        try {
+            const vendorPkgDir = join(ws.dir, 'vendor', `${pkgName}-0.1.0`);
+            const webDir = join(vendorPkgDir, 'assets', 'web');
+            mkdirSync(webDir, { recursive: true });
+            for (const f of faces) {
+                writeFileSync(join(webDir, f), `meta-${pkgName}-${f}`);
+            }
+
+            const source = pkgName === 'rune-ui-text'
+                ? 'registry+https://github.com/rust-lang/crates.io-index'
+                : 'git+https://github.com/anomalyco/rune#deadbeef';
+            writeFileSync(
+                join(ws.dir, 'Cargo.lock'),
+                `[[package]]\nname = "wasm-bindgen"\nversion = "0.2.129"\n\n[[package]]\nname = "${pkgName}"\nversion = "0.1.0"\nsource = "${source}"\n`,
+            );
+
+            const demoId = 'path+file:///demo#0.1.0';
+            const textId = `${source}#${pkgName}@0.1.0`;
+            const fullMeta = JSON.stringify({
+                workspace_root: ws.dir,
+                target_directory: join(ws.dir, 'target'),
+                workspace_members: [demoId],
+                packages: [
+                    {
+                        id: demoId,
+                        name: 'demo',
+                        source: null,
+                        manifest_path: join(ws.dir, 'Cargo.toml'),
+                        dependencies: [],
+                        targets: [{ name: 'demo', kind: ['cdylib'], crate_types: ['cdylib'] }],
+                    },
+                    {
+                        id: textId,
+                        name: pkgName,
+                        source,
+                        manifest_path: join(vendorPkgDir, 'Cargo.toml'),
+                        dependencies: [],
+                        targets: [{ name: pkgName.replace(/-/g, '_'), kind: ['lib'], crate_types: ['lib'] }],
+                    },
+                ],
+                resolve: {
+                    nodes: [
+                        {
+                            id: demoId,
+                            features: [],
+                            deps: [{ pkg: textId, dep_kinds: [{ kind: null }] }],
+                        },
+                        {
+                            id: textId,
+                            features: ['embedded-fonts'],
+                            deps: [],
+                        },
+                    ],
+                },
+            });
+
+            const fullMetaPath = join(ws.dir, 'full-meta.json');
+            writeFileSync(fullMetaPath, fullMeta);
+            const cargoPath = join(ws.dir, 'bin', 'cargo');
+            const origCargo = readFileSync(cargoPath, 'utf8');
+            writeFileSync(
+                cargoPath,
+                origCargo.replace(
+                    'if [[ "${1:-}" == "metadata" ]]; then',
+                    `if [[ "\${1:-}" == "metadata" && " $* " == *" --filter-platform "* ]]; then\n    cat "${toPosix(fullMetaPath)}"\n    exit 0\nfi\nif [[ "\${1:-}" == "metadata" ]]; then`,
+                ),
+            );
+            chmodSync(cargoPath, 0o755);
+
+            execFileSync('bash', [SCRIPT, 'demo', '--no-html', '--out', ws.out], {
+                cwd: ws.dir,
+                env: ws.env,
+            });
+            for (const f of faces) {
+                assert.equal(readFileSync(join(ws.out, f), 'utf8'), `meta-${pkgName}-${f}`, pkgName);
+            }
+        } finally {
+            rmSync(ws.dir, { recursive: true, force: true });
+        }
+    }
+
+    // 3. When both rune-ui and rune-ui-text have embedded-fonts, prefer rune-ui-text's assets/web,
+    //    and fall back to rune's assets/web if rune-text lacks assets/web.
+    for (const hasTextWeb of [true, false]) {
+        const ws = makeStubWorkspace();
+        try {
+            const textDir = join(ws.dir, 'vendor', 'rune-ui-text-0.1.0');
+            const runeDir = join(ws.dir, 'vendor', 'rune-ui-0.1.0');
+            mkdirSync(textDir, { recursive: true });
+            mkdirSync(join(runeDir, 'assets', 'web'), { recursive: true });
+            for (const f of faces) {
+                writeFileSync(join(runeDir, 'assets', 'web', f), `from-rune-ui-${f}`);
+            }
+            if (hasTextWeb) {
+                mkdirSync(join(textDir, 'assets', 'web'), { recursive: true });
+                for (const f of faces) {
+                    writeFileSync(join(textDir, 'assets', 'web', f), `from-rune-ui-text-${f}`);
+                }
+            }
+
+            const source = 'registry+https://github.com/rust-lang/crates.io-index';
+            writeFileSync(
+                join(ws.dir, 'Cargo.lock'),
+                `[[package]]\nname = "wasm-bindgen"\nversion = "0.2.129"\n\n[[package]]\nname = "rune-ui"\nversion = "0.1.0"\nsource = "${source}"\n\n[[package]]\nname = "rune-ui-text"\nversion = "0.1.0"\nsource = "${source}"\n`,
+            );
+
+            const demoId = 'path+file:///demo#0.1.0';
+            const runeId = `${source}#rune-ui@0.1.0`;
+            const textId = `${source}#rune-ui-text@0.1.0`;
+            const fullMeta = JSON.stringify({
+                workspace_root: ws.dir,
+                target_directory: join(ws.dir, 'target'),
+                workspace_members: [demoId],
+                packages: [
+                    {
+                        id: demoId,
+                        name: 'demo',
+                        source: null,
+                        manifest_path: join(ws.dir, 'Cargo.toml'),
+                        dependencies: [],
+                        targets: [{ name: 'demo', kind: ['cdylib'], crate_types: ['cdylib'] }],
+                    },
+                    {
+                        id: runeId,
+                        name: 'rune-ui',
+                        source,
+                        manifest_path: join(runeDir, 'Cargo.toml'),
+                        dependencies: [],
+                        targets: [{ name: 'rune', kind: ['lib'], crate_types: ['lib'] }],
+                    },
+                    {
+                        id: textId,
+                        name: 'rune-ui-text',
+                        source,
+                        manifest_path: join(textDir, 'Cargo.toml'),
+                        dependencies: [],
+                        targets: [{ name: 'rune_ui_text', kind: ['lib'], crate_types: ['lib'] }],
+                    },
+                ],
+                resolve: {
+                    nodes: [
+                        { id: demoId, features: [], deps: [{ pkg: runeId, dep_kinds: [{ kind: null }] }] },
+                        { id: runeId, features: ['embedded-fonts'], deps: [{ pkg: textId, dep_kinds: [{ kind: null }] }] },
+                        { id: textId, features: ['embedded-fonts'], deps: [] },
+                    ],
+                },
+            });
+
+            const fullMetaPath = join(ws.dir, 'full-meta.json');
+            writeFileSync(fullMetaPath, fullMeta);
+            const metaArgsLog = join(ws.dir, 'meta-args');
+            const cargoPath = join(ws.dir, 'bin', 'cargo');
+            const origCargo = readFileSync(cargoPath, 'utf8');
+            writeFileSync(
+                cargoPath,
+                origCargo.replace(
+                    'if [[ "${1:-}" == "metadata" ]]; then',
+                    `if [[ "\${1:-}" == "metadata" && " $* " == *" --filter-platform "* ]]; then\n    printf '%s\\n' "$@" > "${toPosix(metaArgsLog)}"\n    cat "${toPosix(fullMetaPath)}"\n    exit 0\nfi\nif [[ "\${1:-}" == "metadata" ]]; then`,
+                ),
+            );
+            chmodSync(cargoPath, 0o755);
+
+            const extraArgs = hasTextWeb
+                ? ['--no-default-features', '--features', 'embedded-fonts']
+                : [];
+            execFileSync('bash', [SCRIPT, 'demo', ...extraArgs, '--no-html', '--out', ws.out], {
+                cwd: ws.dir,
+                env: ws.env,
+            });
+            const prefix = hasTextWeb ? 'from-rune-ui-text' : 'from-rune-ui';
+            for (const f of faces) {
+                assert.equal(readFileSync(join(ws.out, f), 'utf8'), `${prefix}-${f}`);
+            }
+            if (hasTextWeb) {
+                const logged = readFileSync(metaArgsLog, 'utf8').trim().split('\n');
+                assert.ok(logged.includes('--manifest-path'), `expected --manifest-path in ${logged.join(' ')}`);
+                assert.ok(logged.includes('--no-default-features'), `expected --no-default-features in ${logged.join(' ')}`);
+                const featIdx = logged.indexOf('--features');
+                assert.ok(featIdx >= 0 && logged[featIdx + 1] === 'embedded-fonts', `expected --features embedded-fonts in ${logged.join(' ')}`);
+            }
+        } finally {
+            rmSync(ws.dir, { recursive: true, force: true });
+        }
+    }
+});

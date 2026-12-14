@@ -355,3 +355,66 @@ fn live_rect_children_in_growth_row_do_not_slide_on_commit() {
     assert!(body_mid, "in-flow child still slides when its parent's top padding changes");
     assert!((elem(&rt, "body").rect[1] - (body0 + 12.0)).abs() < 1e-2);
 }
+
+#[test]
+fn reorder_pooled_scratch_matches_fresh_across_repeated_reorders_and_rest() {
+    let ids: Vec<NodeId> = (1..=32).map(NodeId).collect();
+    let height = |id: NodeId| (id.0 % 7 != 0).then_some(18.0 + (id.0 % 5) as f32 * 9.0);
+    let old_margin = |id: NodeId| ((id.0 % 3) as f32 * 2.0, (id.0 % 4) as f32 * 1.5);
+    let new_margin = |id: NodeId| (((id.0 + 1) % 3) as f32 * 2.0, ((id.0 + 2) % 4) as f32 * 1.5);
+
+    let sequences: Vec<(bool, Vec<NodeId>, Vec<NodeId>, f32)> = vec![
+        // 1. Reverse all 32 rows
+        (true, ids.clone(), ids.iter().rev().copied().collect(), 4.0),
+        // 2. Same order fast-out (must clear previous jumps)
+        (true, ids.clone(), ids.clone(), 4.0),
+        // 3. Partial subset with inserts/removals and local swaps
+        (
+            true,
+            ids[0..24].to_vec(),
+            [ids[10], ids[2], NodeId(999), ids[18], ids[1], ids[7], ids[14], ids[0]].to_vec(),
+            6.0,
+        ),
+        // 4. Non-animated commit clears jumps
+        (false, ids[0..10].to_vec(), ids[0..10].iter().rev().copied().collect(), 2.0),
+        // 5. Monotonic kept subset with removals/inserts (no reorder)
+        (true, ids[0..16].to_vec(), [ids[1], NodeId(500), ids[5], ids[9], ids[15]].to_vec(), 4.0),
+        // 6. Another full shuffle after rest()
+        (
+            true,
+            ids[0..20].to_vec(),
+            ids[10..20].iter().chain(ids[0..10].iter()).copied().collect(),
+            3.0,
+        ),
+    ];
+
+    let mut reused = Reorder::default();
+    for (step, (animates, old, new, gap)) in sequences.iter().enumerate() {
+        if step == 5 {
+            assert!(reused.estimated_bytes() > 0, "scratch buffers counted before rest()");
+            reused.rest();
+            assert_eq!(reused.old_at.capacity(), 0);
+            assert_eq!(reused.kept.capacity(), 0);
+            assert_eq!(reused.before.capacity(), 0);
+            assert_eq!(reused.was.capacity(), 0);
+        }
+        reused.measure(*animates, old, new, *gap, height, old_margin, new_margin);
+        let mut fresh = Reorder::default();
+        fresh.measure(*animates, old, new, *gap, height, old_margin, new_margin);
+        for &id in ids.iter().chain(&[NodeId(500), NodeId(999)]) {
+            assert_eq!(
+                reused.jump(id),
+                fresh.jump(id),
+                "step {step}: jump mismatch for {id:?}"
+            );
+        }
+    }
+
+    // Final rest clears all transient scratch with zero leaked capacity.
+    reused.jumps.clear();
+    reused.rest();
+    assert_eq!(reused.old_at.capacity(), 0);
+    assert_eq!(reused.kept.capacity(), 0);
+    assert_eq!(reused.before.capacity(), 0);
+    assert_eq!(reused.was.capacity(), 0);
+}

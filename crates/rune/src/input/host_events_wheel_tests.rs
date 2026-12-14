@@ -272,7 +272,7 @@ fn web_firefox_line_delta_notches_ease_on_wheel_curve_and_pixel_deltas_stay_dire
     rt.frame(0.0);
     rt.pointer_move(100.0, 100.0);
     let (redraw, used) = send_web(rt.core_mut(), MouseScrollDelta::LineDelta(0.0, -3.0), false);
-    assert!(redraw && used.is_none());
+    assert!(redraw && used == Some(true));
     assert!(rt.frame(DT), "Firefox 3-line detent must schedule WheelCurve easing");
     assert_eq!(scroll_offset(&rt, "board").0, 0.0, "ease begins from rest on its first frame");
     assert!(rt.frame(DT));
@@ -865,7 +865,7 @@ fn ctrl_option_wheel_scrolls_while_plain_ctrl_wheel_and_trackpad_pinch_magnify()
         WheelOutcome::Scrolled,
     );
     let web_ctrl_alt = web_mouse_wheel_input(MouseScrollDelta::LineDelta(0.0, -1.0), GesturePhase::Moved, 2.0, ctrl_alt, true, 60.0);
-    assert_eq!(web_wheel(rt.core_mut(), web_ctrl_alt, false, false), (true, None));
+    assert_eq!(web_wheel(rt.core_mut(), web_ctrl_alt, false, false), (true, Some(true)));
     rt.frame(DT);
     assert!(rt.state.magnified.is_empty(), "Ctrl+Option+wheel must never fire on_magnify");
     assert_eq!(scroll_offset(&rt, "board"), (312.0, 0.0));

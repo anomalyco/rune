@@ -86,6 +86,7 @@ pub(super) const DIRTY_PLACED_BOXES: u32 = 1 << 4;
 pub(super) const DIRTY_SPAN_AXES: u32 = 1 << 5;
 pub(super) const DIRTY_RESOLVED: u32 = 1 << 6;
 pub(super) const DIRTY_STACKS: u32 = 1 << 7;
+pub(super) const DIRTY_LANG_OVERRIDES: u32 = 1 << 8;
 
 #[derive(Default)]
 pub(super) struct ShapeScratch {
@@ -104,6 +105,7 @@ pub(super) struct ShapeScratch {
     pub(super) routed: Vec<(Range<usize>, usize)>,
     pub(super) mono_ranges: Vec<Range<usize>>,
     pub(super) cuts: Vec<usize>,
+    pub(super) lang_overrides: Vec<(Range<usize>, Option<parley::fontique::Language>)>,
 }
 
 impl ShapeScratch {
@@ -145,6 +147,9 @@ impl ShapeScratch {
                 clear_vec(stack);
             }
             clear_vec(&mut self.routed);
+        }
+        if (d & DIRTY_LANG_OVERRIDES) != 0 {
+            clear_vec(&mut self.lang_overrides);
         }
     }
 
@@ -266,6 +271,7 @@ impl ShapeScratch {
             .saturating_add(vec_bytes(&self.routed))
             .saturating_add(vec_bytes(&self.mono_ranges))
             .saturating_add(vec_bytes(&self.cuts))
+            .saturating_add(vec_bytes(&self.lang_overrides))
     }
 
     #[cfg(test)]
@@ -276,6 +282,7 @@ impl ShapeScratch {
             + self.resolved_styles.total_capacity()
             + self.stacks.iter().map(Vec::capacity).sum::<usize>()
             + self.routed.capacity() + self.mono_ranges.capacity() + self.cuts.capacity()
+            + self.lang_overrides.capacity()
     }
 }
 

@@ -198,8 +198,9 @@ pub(in crate::runtime) struct PaintKeep {
     pub(in crate::runtime::paint) by_id: HashMap<NodeId, u32>,
     cur_max_id: u64,
     prev_max_id: u64,
-    /// Viewport bounds in device pixels for this paint pass.
+    /// Viewport bounds in device pixels for this paint pass, and from the previous pass.
     vp: [f32; 4],
+    prev_vp: [f32; 4],
     /// Debug builds: the last paint's index of a subtree painted to check its copy.
     #[cfg(debug_assertions)] verify: Vec<u32>,
     #[cfg(debug_assertions)] verify_shift: Vec<Option<shift::ShiftPlan>>,
@@ -279,6 +280,11 @@ impl PaintKeep {
     #[inline(always)]
     pub(in crate::runtime::paint) fn scan_flag(&self, i: usize, bit: u8) -> bool {
         self.scan_flags.get(i).is_some_and(|&f| f & bit != 0)
+    }
+
+    #[inline(always)]
+    pub(super) fn vp_changed(&self) -> bool {
+        self.vp.map(f32::to_bits) != self.prev_vp.map(f32::to_bits)
     }
 
     /// Returns `true` when `node_idx`'s subtree is not recorded as shift-safe (`SHIFT_VIS` cleared
@@ -415,6 +421,7 @@ impl RuntimeCore {
         k.cold_remap.resize(k.inh_cold.len(), 0);
         k.sticky_remap.clear();
         k.sticky_remap.resize(k.sticky_frame.frames_len(), 0);
+        k.prev_vp = k.vp;
         k.prev_nodes_gen = k.cur_nodes_gen.take();
         k.prev_max_id = k.cur_max_id;
         k.cur_max_id = 0;
@@ -446,7 +453,6 @@ impl RuntimeCore {
         let key = shareable.then(|| {
             let mut h = rune_motion::Fx::default();
             bits(&mut h, &[self.env.scale]);
-            bits(&mut h, &vp);
             (self.paint.srgb_blend, self.paint.native_dot_cycles, self.time_scale > 0.0, self.track_marks, self.reduced_motion, self.host.system_reduced_transparency, self.host.system_invert_colors, self.env.system_dark, self.text.emit_key_global(), self.tree.has_sticky, tree_order).hash(&mut h);
             let ring = self.default_focus_ring();
             bits(&mut h, &[ring.width, ring.offset, ring.color.r, ring.color.g, ring.color.b, ring.color.a]);
@@ -516,21 +522,21 @@ impl RuntimeCore {
         // else cursor advance + 1-step lookahead + suffix-only `by_id`.
         let nodes_gen = self.tree.nodes_gen();
         let k = &mut self.paint.keep;
-        let same_topo = k.prev_nodes_gen == Some(nodes_gen) && k.prev.len() == n;
-        if same_topo {
+        let same_topo = if k.prev_nodes_gen == Some(nodes_gen) && k.prev.len() == n {
             debug_assert!(k.prev.iter().enumerate().all(|(i, r)| r.id == self.tree.nodes[i].id));
             if k.old_identity_len != Some(n) {
-                k.old.clear();
-                reserve_twin_headroom(&mut k.old, n, 64);
-                k.old.extend(0..n as u32);
+                k.old.clear(); reserve_twin_headroom(&mut k.old, n, 64); k.old.extend(0..n as u32);
                 k.old_identity_len = Some(n);
             }
             k.cur_max_id = k.prev_max_id;
+            true
         } else {
             k.old_identity_len = None;
-            k.end_nodes_gen = None;
-            k.cur_max_id = scan::match_prev_ids(&self.tree.nodes, &k.prev, k.prev_max_id, &mut k.old, &mut k.by_id);
-        }
+            let (cur_max, struct_same) = scan::match_prev_ids(&self.tree.nodes, &k.prev, k.prev_max_id, &mut k.old, &mut k.by_id);
+            k.cur_max_id = cur_max;
+            if struct_same { k.old_identity_len = Some(n); } else { k.end_nodes_gen = None; }
+            struct_same
+        };
         scan::fill_fits(self);
         let k = &mut self.paint.keep;
         if !k.on {
@@ -547,7 +553,7 @@ impl RuntimeCore {
         scan::mark_focus_dirty(&self.tree, k, self.kbd.focus.path(), cur_focus_flags, cur_default_ring);
         scan::mark_links_dirty(&self.tree, k, cur_links);
         // One past each subtree, and whether each node is as it was.
-        let reuse_end = same_topo && k.end_nodes_gen == Some(nodes_gen) && k.end.len() == n;
+        let reuse_end = same_topo && k.end_nodes_gen.is_some() && k.end_nodes_gen == k.prev_nodes_gen && k.end.len() == n;
         if !reuse_end {
             k.end.clear(); reserve_twin_headroom(&mut k.end, n, 64); k.end.resize(n, n as u32);
             k.open.clear();
@@ -597,10 +603,8 @@ impl RuntimeCore {
             if is_clean { k.scan_flags[i] |= SCAN_CLEAN; }
         }
         let k = &mut self.paint.keep;
-        if !reuse_end {
-            k.open.clear();
-            k.end_nodes_gen = Some(nodes_gen);
-        }
+        if !reuse_end { k.open.clear(); }
+        k.end_nodes_gen = Some(nodes_gen);
         if same_topo && reuse_end {
             // Under identical topology (`o == i`, `prev[i].end == end[i]`), every node that stayed
             // `SCAN_CLEAN` after the forward loop already matched `prev[i].up == (i - p)`, so only

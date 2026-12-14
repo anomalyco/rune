@@ -56,3 +56,48 @@ fn shrink_policies_exclude_launchers_fading_overlays_and_released_surfaces() {
     assert!(!HiddenDrawable::should_shrink_overlay(false, true));
     assert!(!HiddenDrawable::should_shrink_overlay(true, true));
 }
+
+#[test]
+fn minimize_and_occlusion_shrink_once_and_restore_before_visible_acquire() {
+    let mut state = HiddenDrawable::Full;
+
+    // Minimized or fully occluded emits Shrink once; repeated Unseen or Hide is idempotent.
+    assert_eq!(
+        effects(&mut state, HiddenDrawableEvent::Unseen),
+        vec![HiddenDrawableEffect::Shrink],
+    );
+    assert_eq!(state, HiddenDrawable::Shrunk);
+    assert!(effects(&mut state, HiddenDrawableEvent::Unseen).is_empty());
+    assert!(effects(&mut state, HiddenDrawableEvent::Hide).is_empty());
+    assert_eq!(state, HiddenDrawable::Shrunk);
+
+    // Next visible acquire wakes and restores configured (width, height) once.
+    assert_eq!(
+        effects(&mut state, HiddenDrawableEvent::Wake),
+        vec![HiddenDrawableEffect::Restore],
+    );
+    assert_eq!(state, HiddenDrawable::Full);
+    assert!(effects(&mut state, HiddenDrawableEvent::Wake).is_empty());
+
+    // Resize while minimized/occluded clears Shrunk via Configured without redundant Restore.
+    assert_eq!(
+        effects(&mut state, HiddenDrawableEvent::Unseen),
+        vec![HiddenDrawableEffect::Shrink],
+    );
+    assert!(effects(&mut state, HiddenDrawableEvent::Configured).is_empty());
+    assert_eq!(state, HiddenDrawable::Full);
+    assert!(effects(&mut state, HiddenDrawableEvent::Wake).is_empty());
+}
+
+#[test]
+fn unseen_window_policy_requires_configured_non_zero_non_launcher_unseen_surface() {
+    assert!(HiddenDrawable::should_shrink_unseen_window(false, true, (1440, 900), true));
+    // Visible window never shrinks.
+    assert!(!HiddenDrawable::should_shrink_unseen_window(false, true, (1440, 900), false));
+    // Launchers keep full-size drawables to reveal cached frames immediately.
+    assert!(!HiddenDrawable::should_shrink_unseen_window(true, true, (1440, 900), true));
+    // Unconfigured or zero-sized surfaces never shrink.
+    assert!(!HiddenDrawable::should_shrink_unseen_window(false, false, (1440, 900), true));
+    assert!(!HiddenDrawable::should_shrink_unseen_window(false, true, (0, 900), true));
+    assert!(!HiddenDrawable::should_shrink_unseen_window(false, true, (1440, 0), true));
+}

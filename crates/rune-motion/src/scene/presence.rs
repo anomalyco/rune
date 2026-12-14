@@ -62,9 +62,9 @@ impl Scene {
                 ride_vertical,
             );
         }
-        let inserted = match self.index.entry(id.0) {
-            std::collections::hash_map::Entry::Occupied(_) => None,
-            std::collections::hash_map::Entry::Vacant(entry) => {
+        let inserted = if self.index.contains_key(&id.0) {
+            None
+        } else {
                 self.mutation_gen = self.mutation_gen.wrapping_add(1);
                 let (transition_id, presence, custom_anchor, custom_reveal) = match transition {
                     None => (
@@ -138,9 +138,8 @@ impl Scene {
                 } else {
                     self.nodes[parent as usize].last_child = i;
                 }
-                entry.insert(i);
+                self.index.insert(id.0, i);
                 Some((i, custom_anchor, custom_reveal))
-            }
         };
         let Some((i, custom_anchor, custom_reveal)) = inserted else {
             return self.insert_resting_fallback(

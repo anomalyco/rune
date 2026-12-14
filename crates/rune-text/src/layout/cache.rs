@@ -295,9 +295,13 @@ fn retain_shapes(shapes: &mut ShapeIndex, layouts: &Cache<Rc<Layout<Ink>>>) {
     shapes.sync_gauge();
 }
 
-/// Keys only: the previous width can be reused once its node lets go.
+/// Keys only: the previous widths can be reused once their nodes let go.
 /// Eviction and ownership stay with the ordinary cache.
-const ALTERNATES: usize = 2048;
+/// Organized as 64 sets × 32 ways (2,048 entries, 32 KiB) so multi-width flex/grid passes on the
+/// same `shape_key` retain up to 32 alternate widths without direct-mapped thrashing.
+const ALTERNATE_SETS: usize = 64;
+const ALTERNATE_WAYS: usize = 32;
+const ALTERNATES: usize = ALTERNATE_SETS * ALTERNATE_WAYS;
 const INTRINSICS: usize = 1024;
 const PROBE_BYTES: usize = 128 << 10;
 
@@ -309,12 +313,24 @@ struct Intrinsic {
     cost: usize,
 }
 
-#[derive(Default)]
 struct LayoutHints {
     alternate: Box<[(u64, u64)]>,
+    alt_cursor: [u8; ALTERNATE_SETS],
     intrinsic: Box<[Intrinsic]>,
     probe_bytes: usize,
     lease: CacheLease,
+}
+
+impl Default for LayoutHints {
+    fn default() -> Self {
+        Self {
+            alternate: Box::default(),
+            alt_cursor: [0; ALTERNATE_SETS],
+            intrinsic: Box::default(),
+            probe_bytes: 0,
+            lease: CacheLease::default(),
+        }
+    }
 }
 
 impl LayoutHints {
@@ -397,21 +413,39 @@ impl Cache<Rc<Layout<Ink>>> {
             hints.alternate = vec![(0, 0); ALTERNATES].into_boxed_slice();
             hints.sync();
         }
-        hints.alternate[shape as usize % ALTERNATES] = (shape, key);
+        let set = (shape as usize) & (ALTERNATE_SETS - 1);
+        let base = set * ALTERNATE_WAYS;
+        let ways = &mut hints.alternate[base..base + ALTERNATE_WAYS];
+        if ways.contains(&(shape, key)) {
+            return;
+        }
+        let cursor = &mut hints.alt_cursor[set];
+        let way = (*cursor as usize) & (ALTERNATE_WAYS - 1);
+        ways[way] = (shape, key);
+        *cursor = cursor.wrapping_add(1) & ((ALTERNATE_WAYS - 1) as u8);
     }
 
     pub(super) fn spare_width(&self, shape: u64, g: u32) -> Option<u64> {
-        let &(tag, key) = self
-            .hints
-            .as_ref()?
-            .alternate
-            .get(shape as usize % ALTERNATES)?;
-        if tag != shape {
-            return None;
+        let hints = self.hints.as_ref()?;
+        let set = (shape as usize) & (ALTERNATE_SETS - 1);
+        let base = set * ALTERNATE_WAYS;
+        let ways = hints.alternate.get(base..base + ALTERNATE_WAYS)?;
+        let start = (hints.alt_cursor[set] as usize) & (ALTERNATE_WAYS - 1);
+        let (before, from_start) = ways.split_at(start);
+        for &(tag, key) in from_start.iter().chain(before.iter()) {
+            if tag != shape {
+                continue;
+            }
+            if let Some(e) = self.get(&key)
+                && e.shape == shape
+                && e.used != g
+                && !e.is_repeat_probe()
+                && Rc::strong_count(&e.value) == 1
+            {
+                return Some(key);
+            }
         }
-        let e = self.get(&key)?;
-        (e.shape == shape && e.used != g && !e.is_repeat_probe() && Rc::strong_count(&e.value) == 1)
-            .then_some(key)
+        None
     }
 
     pub(super) fn intrinsic_widths(&self, key: u64) -> Option<(f32, f32)> {
@@ -748,3 +782,7 @@ mod tests;
 #[cfg(test)]
 #[path = "cache/shape_fallback_tests.rs"]
 mod shape_fallback_tests;
+
+#[cfg(test)]
+#[path = "cache_ring_tests.rs"]
+mod ring_tests;

@@ -339,6 +339,7 @@ impl PopupListCore {
                     .px(8.0)
                     .center_y()
                     .clip_soft(0.0)
+                    .pixel_snap(empty)
                     .opacity(if empty { 1.0 } else { 0.0 })
                     .child(text(self.empty).font(k.ty.ui_compact).color(k.c.text_weak)),
             )

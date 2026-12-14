@@ -1,0 +1,1 @@
+- Suppress hover visuals, hover callbacks, link hover, and pointer tooltips throughout touch pans and touch-origin momentum scrolling while preserving phased trackpad `HoverHold`, keyboard-focused hover groups, and mouse hover recovery.

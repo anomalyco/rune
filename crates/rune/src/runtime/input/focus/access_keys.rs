@@ -193,7 +193,9 @@ impl RuntimeCore {
         });
         let requested = match &self.kbd.focus_request {
             Some(focus_machine::FocusRequest::Focus(_, key, _, _)) => Some(key.clone()),
-            Some(focus_machine::FocusRequest::Blur) => None,
+            Some(focus_machine::FocusRequest::Blur | focus_machine::FocusRequest::StepIn { .. }) => {
+                None
+            }
             None => self.kbd.focus_owed.as_ref().map(|(_, key, _)| key.clone()),
         };
         FocusTargetKeysGuard(FOCUS_TARGET_KEYS.with(|cell| cell.replace((focused, requested))))

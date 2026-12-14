@@ -145,16 +145,17 @@ fn never_draws_half_written_texture_during_upload_pause() {
     let key = gpu.device_key().as_u64();
     let cache = ImageCache::new(Arc::new(|| {}));
 
-    // Top half red, bottom half green (320x200).
-    let mut rgba = Vec::with_capacity(320 * 200 * 4);
+    // Top half red, bottom half green (> STANDALONE_IMAGE_THRESHOLD so it takes the standalone path).
+    let w = rune_image::STANDALONE_IMAGE_THRESHOLD + 64;
+    let mut rgba = Vec::with_capacity((w * 200 * 4) as usize);
     for y in 0..200u32 {
         let px = if y < 100 { [220u8, 40, 40, 255] } else { [40u8, 220, 40, 255] };
-        for _ in 0..320 {
+        for _ in 0..w {
             rgba.extend_from_slice(&px);
         }
     }
-    let img = cache.rgba(320, 200, rgba);
-    assert_eq!(img.wait(), Ok([320, 200]));
+    let img = cache.rgba(w, 200, rgba);
+    assert_eq!(img.wait(), Ok([w, 200]));
 
     let (entered_tx, entered_rx) = mpsc::channel();
     let (release_tx, release_rx) = mpsc::channel();
@@ -252,15 +253,16 @@ fn scroll_fling_and_reshow_perform_zero_ui_thread_image_gpu_work() {
 
     const TOTAL: usize = 16;
     const VISIBLE: usize = 4;
+    let w = rune_image::STANDALONE_IMAGE_THRESHOLD + 64;
     let colors: Vec<[u8; 4]> = (0..TOTAL)
         .map(|i| [((i * 37 + 40) % 240) as u8, ((i * 73 + 60) % 240) as u8, ((i * 113 + 80) % 240) as u8, 255])
         .collect();
     let images: Vec<Image> = colors
         .iter()
-        .map(|&c| cache.rgba(512, 288, c.repeat(512 * 288)))
+        .map(|&c| cache.rgba(w, 288, c.repeat((w * 288) as usize)))
         .collect();
     for img in &images {
-        assert_eq!(img.wait(), Ok([512, 288]));
+        assert_eq!(img.wait(), Ok([w, 288]));
     }
 
     struct State {

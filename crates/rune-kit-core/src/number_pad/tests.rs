@@ -676,9 +676,9 @@ fn runtime_focus_routed_preserves_date_field_focus_and_disabled_digits() {
     assert_eq!(focused_key(&rt).as_deref(), Some("birth-day"));
 
     click(&mut rt, "kp-3");
-    // Mid-typing day "3_": only 0, 1 enabled.
+    // Mid-typing day "3_" in November (30 days): only 0 enabled, 1 disabled.
     let d_mask = date_disabled_digits(&rt.state.date, None, None);
-    assert!(!d_mask[0] && !d_mask[1] && d_mask[2] && d_mask[9]);
+    assert!(!d_mask[0] && d_mask[1] && d_mask[2] && d_mask[9]);
     click(&mut rt, "kp-0");
     assert_eq!(rt.state.date.value(), DateValue::new(1992, 11, 30));
 

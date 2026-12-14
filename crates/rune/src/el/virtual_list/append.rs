@@ -140,9 +140,9 @@ impl VirtualList {
         for key in new {
             let index = self.keys.len();
             self.places.insert(&self.keys, &key, index);
-            self.keys.push(key);
+            self.keys.push_back(key);
             if track_no_anchor { self.row_no_anchor.push(false); }
-            self.born.push(commit);
+            self.born.push_back(commit);
         }
         if partial_grid_row {
             let last_row = prev_rows - 1;

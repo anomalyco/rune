@@ -119,6 +119,19 @@ pub(in crate::platform::ios) struct TextInputHost {
 }
 
 impl TextInputHost {
+    /// Returns a strongly retained handle to the attached `RuneTextInput` subview iff it belongs
+    /// to `session_id`.
+    #[cfg(feature = "accessibility")]
+    pub(in crate::platform::ios) fn current_responder_for(
+        &self,
+        session_id: SessionId,
+    ) -> Option<Retained<AnyObject>> {
+        self.current
+            .as_ref()
+            .filter(|(cur_id, _)| *cur_id == session_id)
+            .map(|(_, responder)| Retained::clone(responder))
+    }
+
     /// Returns `true` when the active `RuneTextInput` subview currently holds UIKit first
     /// responder (so `RuneView` must not steal first responder on touch-down).
     pub(in crate::platform::ios) unsafe fn is_first_responder(&self) -> bool {

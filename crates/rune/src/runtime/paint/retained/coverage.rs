@@ -452,19 +452,22 @@ impl RuntimeCore {
                     let rows = v.row_count();
                     let span_x0 = lx.min(0.0);
                     let span_x1 = (lx + d[2].max(1.0)).max(cap.base_bounds.w.max(1.0));
+                    let growth_origin = self.virtual_growth_origin(j);
+                    let base_ly = f64::from(ly) - growth_origin;
                     if cur.start > 0 && v.before_f64 > 0.0 {
                         let prev_end = v.row_end(cur.start.min(rows));
-                        let start_y = (ly - v.layout_origin.max(0.0) as f32)
+                        let start_y = ((base_ly - v.layout_origin.max(0.0)) as f32)
                             .min(tracker.proven_interval.min_y);
-                        let mounted_y =
-                            ly + v.pad_top + (prev_end - v.layout_origin).max(0.0) as f32;
+                        let mounted_y = (base_ly
+                            + f64::from(v.pad_top)
+                            + (prev_end - v.layout_origin).max(0.0)) as f32;
                         note_spacer(&mut tracker, [span_x0, start_y, span_x1, mounted_y]);
                     }
                     if cur.end < rows && v.after_f64 > 0.0 {
-                        let mounted_end_y = ly
-                            + v.pad_top
-                            + (v.prefix(cur.end.min(rows)) - v.layout_origin).max(0.0) as f32;
-                        let end_y = (ly + (v.extent() - v.layout_origin).max(0.0) as f32)
+                        let mounted_end_y = (base_ly
+                            + f64::from(v.pad_top)
+                            + (v.prefix(cur.end.min(rows)) - v.layout_origin).max(0.0)) as f32;
+                        let end_y = ((base_ly + (v.extent() - v.layout_origin).max(0.0)) as f32)
                             .max(tracker.proven_interval.max_y);
                         note_spacer(&mut tracker, [span_x0, mounted_end_y, span_x1, end_y]);
                     }
