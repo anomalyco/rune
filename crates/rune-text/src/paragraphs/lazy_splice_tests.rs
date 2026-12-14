@@ -201,10 +201,19 @@ fn lazy_splice_600_lines_mixed_script_crlf_spans_matches_cold_build() {
     // 4. Backspace joining the two lines back together.
     step_edit(&mut ts, &mut pl, &mut doc, &mut spans, model, &mut rev, &mut hash, style, scale, max_w, "backspace-join", p3, 2, "", true);
 
-    // 5. Selection replacement crossing Arabic/Hebrew lines (lines 1..2).
+    // 5a. Same-flow mixed-direction replacement crossing Arabic/Hebrew lines (lines 1..2):
+    //     keeps RTL base flow so lazy splice preserves offscreen waiting runs.
     let ar_pos = doc.find("مرحبا").unwrap();
     let he_end = doc.find("שלום").unwrap() + "שלום".len();
-    step_edit(&mut ts, &mut pl, &mut doc, &mut spans, model, &mut rev, &mut hash, style, scale, max_w, "selection-replace-bidi", ar_pos, he_end - ar_pos, "replaced-é-א", true);
+    step_edit(&mut ts, &mut pl, &mut doc, &mut spans, model, &mut rev, &mut hash, style, scale, max_w, "selection-replace-bidi-same-flow", ar_pos, he_end - ar_pos, "أهلاً-é-א", true);
+    assert_eq!(pl.as_ref().unwrap().paragraphs[1].flow(), Flow::Rtl);
+
+    // 5b. Flow-flipping RTL -> LTR replacement legitimately rejects lazy splice and re-keys
+    //     the tail cleanly; verify exact fresh-layout parity and updated LTR flow.
+    let rtl_pos = doc.find("أهلاً-é-א").unwrap();
+    let rtl_len = "أهلاً-é-א".len();
+    step_edit(&mut ts, &mut pl, &mut doc, &mut spans, model, &mut rev, &mut hash, style, scale, max_w, "selection-replace-bidi-flow-flip", rtl_pos, rtl_len, "replaced-é-א", false);
+    assert_eq!(pl.as_ref().unwrap().paragraphs[1].flow(), Flow::Ltr);
 
     // 6. >64 KiB paste (> LAZY_MIN lines) declines fast splice cleanly and matches cold build.
     let big_paste: String = (0..1800)
@@ -479,6 +488,104 @@ fn uncertified_stale_hint_with_deep_suffix_mutation_is_rejected_and_matches_cold
     };
     let filled_cold = finish_fill(&mut cold_ts, cold_raw);
     assert_layouts_bit_exact(&filled_inc, &filled_cold, "uncertified-deep-suffix-rejection");
+
+    // 2. Uncertified hint with an unreported 1-byte same-length mutation inside an ALREADY-SHAPED
+    //    retained paragraph (trailing eager line 398) AND a certified hint with a corrupted
+    //    prefix boundary (line 0) exercising `SpliceOutcome::RejectBounds`: neither may reuse
+    //    stale shaped paragraph metadata from `pl0`!
+    let mut ts2 = local_text_system();
+    let h0_b = keying::fx_hash_bytes(doc0.as_bytes());
+    ParagraphLayout::note_edit_hint(doc0.as_ptr().addr(), doc0.len(), model + 1, 1, h0_b, None);
+    let TextLayout::Paragraphs(pl_base) = ts2.layout_text_owned(
+        &editor_input(&doc0, &[], style),
+        true,
+        scale,
+        max_w,
+        Alignment::Start,
+        None,
+    ) else {
+        panic!("expected ParagraphLayout");
+    };
+    let tail_shaped = pl_base.paragraphs.iter().rev().nth(1).expect("trailing eager line 398");
+    assert!(tail_shaped.is_shaped(), "line 398 must be eagerly shaped");
+    let old_line398_key = tail_shaped.key;
+    let old_line0_key = pl_base.paragraphs[0].key;
+
+    let mut doc_shaped_tamper = doc0.clone();
+    doc_shaped_tamper.insert(edit_at, 'X');
+    let line398_idx = ranges[398].0 + 1 + 10;
+    let b398 = doc_shaped_tamper.as_bytes()[line398_idx];
+    doc_shaped_tamper.replace_range(line398_idx..line398_idx + 1, if b398 == b'Z' { "M" } else { "Z" });
+    let _ = note_splice_edit(&doc_shaped_tamper, model + 1, 1, h0_b, edit_at, 0, 1);
+    let TextLayout::Paragraphs(pl_shaped_fixed) = ts2.layout_text_owned(
+        &editor_input(&doc_shaped_tamper, &[], style),
+        true,
+        scale,
+        max_w,
+        Alignment::Start,
+        Some(TextLayout::Paragraphs(pl_base.clone())),
+    ) else {
+        panic!("expected ParagraphLayout");
+    };
+    let mut v_inc = local_text_system();
+    let filled_shaped_inc = finish_fill(&mut v_inc, pl_shaped_fixed);
+    let mut v_cold = local_text_system();
+    let TextLayout::Paragraphs(cold_shaped_raw) = v_cold.layout_text(
+        &editor_input(&doc_shaped_tamper, &[], style),
+        true,
+        scale,
+        max_w,
+        Alignment::Start,
+        None,
+    ) else {
+        panic!("expected cold ParagraphLayout");
+    };
+    let filled_shaped_cold = finish_fill(&mut v_cold, cold_shaped_raw);
+    assert_layouts_bit_exact(&filled_shaped_inc, &filled_shaped_cold, "uncertified-shaped-retained-rejection");
+    assert_ne!(
+        filled_shaped_inc.paragraphs[398].key, old_line398_key,
+        "stale shaped retained paragraph must not be reused"
+    );
+
+    // 3. Certified hint whose byte 0 was tampered triggers `SpliceOutcome::RejectBounds` inside
+    //    `try_splice_paragraphs`, forcing `bounds = None` so `lay_out_paragraphs` rebuilds line 0.
+    let mut doc_cert_tamper = doc0.clone();
+    doc_cert_tamper.insert(edit_at, 'X');
+    doc_cert_tamper.replace_range(0..1, "Z");
+    let cert_hash = note_splice_edit(&doc_cert_tamper, model + 1, 1, h0_b, edit_at, 0, 1);
+    let forged_sk = 0xfeed_cafe_0000_7192u64;
+    ParagraphLayout::certify_edit_hint_shape(doc_cert_tamper.as_ptr().addr(), doc_cert_tamper.len(), cert_hash, forged_sk);
+    let mut cert_input = editor_input(&doc_cert_tamper, &[], style);
+    cert_input.shape_key = Some(forged_sk);
+    let TextLayout::Paragraphs(pl_cert_fixed) = ts2.layout_text_owned(
+        &cert_input,
+        true,
+        scale,
+        max_w,
+        Alignment::Start,
+        Some(TextLayout::Paragraphs(pl_base)),
+    ) else {
+        panic!("expected ParagraphLayout");
+    };
+    let mut v_cert_inc = local_text_system();
+    let filled_cert_inc = finish_fill(&mut v_cert_inc, pl_cert_fixed);
+    let mut v_cert_cold = local_text_system();
+    let TextLayout::Paragraphs(cold_cert_raw) = v_cert_cold.layout_text(
+        &editor_input(&doc_cert_tamper, &[], style),
+        true,
+        scale,
+        max_w,
+        Alignment::Start,
+        None,
+    ) else {
+        panic!("expected cold ParagraphLayout");
+    };
+    let filled_cert_cold = finish_fill(&mut v_cert_cold, cold_cert_raw);
+    assert_layouts_bit_exact(&filled_cert_inc, &filled_cert_cold, "certified-reject-bounds");
+    assert_ne!(
+        filled_cert_inc.paragraphs[0].key, old_line0_key,
+        "RejectBounds must invalidate ReuseBounds so line 0 is rebuilt fresh"
+    );
 }
 
 // ---------------------------------------------------------------------------------------------

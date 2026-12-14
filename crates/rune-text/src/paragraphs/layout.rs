@@ -222,7 +222,7 @@ impl TextSystem {
         let rebreak_first = prev_rc.as_deref().is_some_and(|p| p.text_indent != spec.text_indent);
         let can_defer = no_pills_or_blocks && spec.line_height_mode == crate::LineHeightMode::Relative && (!spec.by_line || (matches!(style.family, Family::Mono | Family::SystemMono)
             && align == Alignment::Start && start_flow == Flow::Ltr && forced != Some(Flow::Rtl)));
-        let bounds = {
+        let mut bounds = {
             let prev = prev_rc.as_deref();
             let lazy_rebreak_source = prev
                 .filter(|_| input && can_defer && (rebreak || rebreak_first))
@@ -233,13 +233,16 @@ impl TextSystem {
                 .filter(|_| no_pills_or_blocks)
                 .and_then(|p| reuse_bounds(p, content, hint, lazy_rebreak_source, spec.shape_key, &layout_spans, layout_disjoint, style_key, start_flow, &mut self.last_diff))
         };
-        if let Some(bounds) = bounds
+        if let Some(b) = bounds
             && prev_rc.is_some()
             && !rebreak
             && !rebreak_first
-            && let Some(spliced) = self.try_splice_paragraphs(spec, input, scale, max_width, align, (whole, cache_key), &mut prev_rc, take_owned_key, other, bounds, hint, &layout_spans, layout_disjoint, disjoint_spans, span_proof, style_key, forced, start_flow, can_defer)
         {
-            return spliced;
+            match self.try_splice_paragraphs(spec, input, scale, max_width, align, (whole, cache_key), &mut prev_rc, take_owned_key, other, b, hint, &layout_spans, layout_disjoint, disjoint_spans, span_proof, style_key, forced, start_flow, can_defer) {
+                splice::SpliceOutcome::Spliced(spliced) => return spliced,
+                splice::SpliceOutcome::RejectBounds => bounds = None,
+                splice::SpliceOutcome::Fallback => {}
+            }
         }
         let prev = prev_rc.as_deref();
         let bytes = content.as_bytes();

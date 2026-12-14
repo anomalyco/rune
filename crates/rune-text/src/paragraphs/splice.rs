@@ -39,6 +39,17 @@ pub(super) fn clear_dirty_found() {
         .ok();
 }
 
+/// Result of [`TextSystem::try_splice_paragraphs`]: either an incremental splice succeeded,
+/// the edit fell outside the fast splice preconditions (`Fallback`, keeping `ReuseBounds`), or
+/// `LazyContent::splice_checked` detected mismatched retained bytes (`RejectBounds`, requiring
+/// `lay_out_paragraphs` to drop `ReuseBounds` and re-key from scratch).
+#[allow(clippy::large_enum_variant)]
+pub(super) enum SpliceOutcome {
+    Spliced(ParagraphLayout),
+    Fallback,
+    RejectBounds,
+}
+
 impl TextSystem {
     /// Pooled or single-owner in-place splice path for plain-block incremental edits (including
     /// edits to already-shaped paragraphs while offscreen `Lazy` lines are still waiting): keys
@@ -69,8 +80,10 @@ impl TextSystem {
         forced: Option<Flow>,
         start_flow: Flow,
         can_defer: bool,
-    ) -> Option<ParagraphLayout> {
-        let prev_ref = prev.as_deref()?;
+    ) -> SpliceOutcome {
+        let Some(prev_ref) = prev.as_deref() else {
+            return SpliceOutcome::Fallback;
+        };
         let (content, style) = (spec.content, spec.style);
         let (bytes, ps) = (content.as_bytes(), &prev_ref.paragraphs);
         let (head_len, tail_start, delta) = (bounds.head_len, bounds.tail_start, bounds.byte_delta);
@@ -80,7 +93,7 @@ impl TextSystem {
                 || !pl.has_config_parity(spec, scale, style_key, forced, start_flow)
                 || !old_mid.iter().all(Paragraph::is_shaped))
         {
-            return None;
+            return SpliceOutcome::Fallback;
         }
         let at = if head_len == 0 { 0 } else { next_line_start(bytes, ps[head_len - 1].end_byte()) };
         let head_flow = if head_len == 0 { start_flow } else { ps[head_len - 1].flow() };
@@ -91,22 +104,30 @@ impl TextSystem {
         };
         let dirty_end = if tail_start < ps.len() {
             let sep = if t_new >= 2 && bytes.get(t_new - 2) == Some(&b'\r') { 2 } else { 1 };
-            t_new.checked_sub(sep)?
+            let Some(de) = t_new.checked_sub(sep) else {
+                return SpliceOutcome::RejectBounds;
+            };
+            de
         } else {
             content.len()
         };
         if dirty_end < at || (can_defer && dirty_end - at > LAZY_MIN && count_newlines(&bytes[at..dirty_end]) >= LAZY_MIN) {
-            return None;
+            return SpliceOutcome::Fallback;
         }
-        let prev_keyed_ref = prev_ref.keyed.as_ref()?;
+        let Some(prev_keyed_ref) = prev_ref.keyed.as_ref() else {
+            return SpliceOutcome::Fallback;
+        };
         let old_len = prev_keyed_ref.doc_len;
         let t_old = if tail_start < ps.len() { ps[tail_start].start_byte() } else { old_len };
         let mut verified_lazy_content = match prev_ref.lazy.as_deref() {
             Some(pl) => {
                 if at > t_old || at > t_new {
-                    return None;
+                    return SpliceOutcome::RejectBounds;
                 }
-                Some(pl.content.splice_checked(old_len, at, t_old, &content[at..t_new], content, bounds.certified)?)
+                match pl.content.splice_checked(old_len, at, t_old, &content[at..t_new], content, bounds.certified) {
+                    Some(c) => Some(c),
+                    None => return SpliceOutcome::RejectBounds,
+                }
             }
             None => None,
         };
@@ -115,7 +136,7 @@ impl TextSystem {
         key_paragraphs(spec, layout_spans, style_key, layout_disjoint, at, dirty_end, head_flow, forced, None, &mut self.line_scan, &mut dirty_found);
         if tail_start < ps.len() && dirty_found.last().map_or(head_flow, |f| f.2) != bounds.entering {
             return_dirty_found(dirty_found);
-            return None;
+            return SpliceOutcome::Fallback;
         }
 
         // All preconditions verified: this splice is committed to succeed. Capture read-only state
@@ -399,7 +420,7 @@ impl TextSystem {
             lz_mut.cost_stats = (new_id, sb, sc);
             lz
         });
-        Some(ParagraphLayout {
+        SpliceOutcome::Spliced(ParagraphLayout {
             id: new_id,
             paragraphs,
             line_widgets: Vec::new(),
