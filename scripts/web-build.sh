@@ -227,26 +227,42 @@ copy_inter_faces() {
     fi
     if [[ -z $dir && $has_dep == 1 && -f "${root:-}/Cargo.lock" ]]; then
         # Dep-info already covers every path dependency. Only fall back to `cargo metadata` when
-        # the lockfile contains a non-path (git/registry) `rune` crate; otherwise `cargo metadata`
-        # tries to resolve unrelated workspace members whose crates were never fetched.
+        # the lockfile contains a non-path (git/registry) `rune-text`/`rune-ui-text` or
+        # `rune`/`rune-ui` crate; otherwise `cargo metadata` tries to resolve unrelated workspace
+        # members whose crates were never fetched.
         need_meta=$(python3 -c '
 import sys, tomllib
 pkgs = tomllib.load(open(sys.argv[1], "rb")).get("package", [])
-print("1" if any(p.get("name") == "rune" and p.get("source") for p in pkgs) else "0")
+font_pkgs = {"rune-text", "rune-ui-text", "rune", "rune-ui"}
+print("1" if any(p.get("name") in font_pkgs and p.get("source") for p in pkgs) else "0")
 ' "$root/Cargo.lock") || return 1
         need_meta=${need_meta%$'\r'}
     fi
     if [[ -z $dir && $need_meta == 1 ]]; then
-        if ! full_meta=$("$cargo" metadata --format-version 1 --offline --filter-platform wasm32-unknown-unknown 2>/dev/null); then
-            if ! full_meta=$("$cargo" metadata --format-version 1 --filter-platform wasm32-unknown-unknown); then
+        local meta_args=(--format-version 1 --filter-platform wasm32-unknown-unknown)
+        if (( ${#features[@]} )); then
+            local pkg_manifest
+            pkg_manifest=$(python3 -c '
+import json, sys
+m = json.load(sys.stdin)
+p = next((p for p in m["packages"] if p["name"] == sys.argv[1]), None)
+if p is not None and p.get("manifest_path"):
+    sys.stdout.write(p["manifest_path"])
+' "$package" <<< "$meta") || return 1
+            pkg_manifest=${pkg_manifest%$'\r'}
+            [[ -n $pkg_manifest ]] && meta_args+=(--manifest-path "$pkg_manifest")
+            meta_args+=("${features[@]}")
+        fi
+        if ! full_meta=$("$cargo" metadata "${meta_args[@]}" --offline 2>/dev/null); then
+            if ! full_meta=$("$cargo" metadata "${meta_args[@]}"); then
                 echo "failed to locate Rune Inter faces: cargo metadata failed" >&2
                 return 1
             fi
         fi
         dir=$(python3 -c '
-import json, sys
+import json, os, sys
 m = json.load(sys.stdin)
-pkg_name, kind, has_dep = sys.argv[1], sys.argv[2], sys.argv[3] == "1"
+pkg_name, kind, has_dep, root_dir = sys.argv[1], sys.argv[2], sys.argv[3] == "1", sys.argv[4]
 pkgs = {p["id"]: p for p in m["packages"]}
 members = set(m.get("workspace_members", []))
 root = next((p["id"] for p in m["packages"] if p["id"] in members and p["name"] == pkg_name), None)
@@ -258,14 +274,17 @@ resolve = m.get("resolve") or {}
 nodes = {n["id"]: n for n in resolve.get("nodes", [])}
 if root not in nodes:
     sys.exit(f"failed to locate Rune Inter faces: package {pkg_name!r} missing from resolve graph")
-seen, todo, runes = {root}, [root], []
+seen, todo, text_pkgs, rune_pkgs = {root}, [root], [], []
 while todo:
     cur = todo.pop()
     node = nodes.get(cur)
     if node is None:
         continue
-    if pkgs[cur]["name"] == "rune":
-        runes.append((pkgs[cur], node))
+    name = pkgs[cur]["name"]
+    if name in ("rune-text", "rune-ui-text"):
+        text_pkgs.append((pkgs[cur], node))
+    elif name in ("rune", "rune-ui"):
+        rune_pkgs.append((pkgs[cur], node))
     allow_dev = cur == root and kind == "example"
     for dep in node.get("deps", []):
         kinds = dep.get("dep_kinds") or [{"kind": None}]
@@ -275,17 +294,30 @@ while todo:
         if pid not in seen and pid in pkgs:
             seen.add(pid)
             todo.append(pid)
-embedded = [p for p, n in runes if "embedded-fonts" in n.get("features", []) and not (has_dep and p.get("source") is None)]
-if not embedded:
+def web_dir(pkg):
+    parts = pkg["manifest_path"].replace("\\", "/").rsplit("/", 1)
+    return (parts[0] + "/assets/web") if len(parts) == 2 else "assets/web"
+def has_web_dir(d):
+    return os.path.isdir(d) or (bool(root_dir) and os.path.isdir(os.path.join(root_dir, d)))
+def with_embedded(entries):
+    return [p for p, n in entries if "embedded-fonts" in n.get("features", []) and not (has_dep and p.get("source") is None)]
+text_embedded = with_embedded(text_pkgs)
+rune_embedded = with_embedded(rune_pkgs)
+# Prefer rune-text / rune-ui-text with crate-local assets/web (present in git, versioned vendor
+# directories, and crates.io tarballs); fall back to rune / rune-ui if needed.
+text_dirs = {web_dir(p) for p in text_embedded if has_web_dir(web_dir(p))}
+if text_dirs:
+    dirs = text_dirs
+elif text_embedded and not rune_embedded:
+    dirs = {web_dir(p) for p in text_embedded}
+else:
+    dirs = {web_dir(p) for p in rune_embedded}
+if not dirs:
     sys.exit(0)
-dirs = set()
-for p in embedded:
-    parts = p["manifest_path"].replace("\\", "/").rsplit("/", 1)
-    dirs.add((parts[0] + "/assets/web") if len(parts) == 2 else "assets/web")
 if len(dirs) != 1:
     sys.exit("failed to locate Rune Inter faces: multiple rune packages with embedded-fonts found")
 sys.stdout.write(next(iter(dirs)))
-' "$package" "$kind" "$has_dep" <<< "$full_meta") || return 1
+' "$package" "$kind" "$has_dep" "${root:-}" <<< "$full_meta") || return 1
         dir=${dir%$'\r'}
     fi
     if [[ -n $dir ]]; then
