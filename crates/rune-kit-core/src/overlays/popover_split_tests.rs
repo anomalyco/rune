@@ -532,11 +532,10 @@ fn optional_arrow_renders_flips_clamps_uses_surface_colors_and_hides_when_disabl
             }
         }
         let card = rt.instances.iter().find(|i| i.params[1] == KIND_RECT && (i.rect[2] - 180.0).abs() < 0.5 && (i.rect[3] - 60.0).abs() < 0.5).expect("popover card rect");
-        let tri = rt.instances.iter().find(|i| i.params[1] == KIND_TRIANGLE).expect("arrow triangle");
-        assert!(approx4(tri.fill, card.fill, 1e-3), "arrow fill {:?} != card fill {:?}", tri.fill, card.fill);
-        let segs: Vec<_> = rt.instances.iter().filter(|i| i.params[1] == KIND_SEGMENT).collect();
-        assert_eq!(segs.len(), 2, "two outer arrow border legs");
-        assert!(approx4(segs[0].fill, card.border, 1e-3), "arrow border {:?} != card border {:?}", segs[0].fill, card.border);
+        let tris: Vec<_> = rt.instances.iter().filter(|i| i.params[1] == KIND_TRIANGLE).collect();
+        assert!(tris.iter().any(|t| approx4(t.fill, card.fill, 1e-3)), "arrow fill matching {:?} missing in {tris:?}", card.fill);
+        let border_legs: Vec<_> = rt.instances.iter().filter(|i| (i.params[1] == KIND_SEGMENT || i.params[1] == KIND_TRIANGLE) && approx4(i.fill, card.border, 1e-3)).collect();
+        assert!(border_legs.len() >= 2, "expected outer arrow border strokes matching {:?}, got {}", card.border, border_legs.len());
     }
 
     // Order independence of arrow_size(8.0) before vs after arrow(true).

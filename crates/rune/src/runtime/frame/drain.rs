@@ -509,8 +509,7 @@ impl RuntimeCore {
             &mut ctx,
             |c| {
                 !c.rt.commit.panic.caught_in_frame()
-                    && (*c.handler_ran
-                        || c.tx.request_poll
+                    && ((c.app.has_poll() && (*c.handler_ran || c.tx.request_poll))
                         || c.tx.cold().is_some_and(|cold| {
                             !cold.keys.is_empty()
                                 || !cold.dispatch_actions.is_empty()
@@ -520,8 +519,9 @@ impl RuntimeCore {
                         || (c.rt.frame.queue.has_input() && !c.rt.files_held()))
             },
             |c, _| {
-                let need_poll = (std::mem::take(c.handler_ran)
-                    || std::mem::take(&mut c.tx.request_poll))
+                let need_poll = c.app.has_poll()
+                    && (std::mem::take(c.handler_ran)
+                        || std::mem::take(&mut c.tx.request_poll))
                     && !c.rt.is_panicked();
                 if need_poll {
                     let mut one = c.rt.transaction(c.app);

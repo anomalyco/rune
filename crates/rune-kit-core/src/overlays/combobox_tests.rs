@@ -608,6 +608,8 @@ fn multi_select_chips_wrap_preserve_filter_and_remove_by_button_and_backspace() 
     rt.pointer_down(sx, sy);
     rt.pointer_up(sx, sy);
     rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(0.0);
     assert!(rt.state.combo.is_open(), "pointer toggle must keep popover open");
     assert_eq!(rt.state.combo.search().text, "kit");
     assert_eq!(rt.state.selected, vec!["alpha", "gamma", "delta", "sigma"]);

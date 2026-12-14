@@ -714,7 +714,7 @@ fn toast_countdown_same_deadline_rebuilds_with_advancing_now_do_not_double_advan
     // Trigger a same-deadline view rebuild with fresh `now = tx.clock()` across a large 0.5 s step.
     // The bar must land at exact 62.5% (125 pt), NOT 50% (100 pt) from double-counting 0.5 s.
     rt.update(|s, tx| {
-        s.now = tx.clock();
+        s.now = tx.clock() + 0.5;
         s.counter += 1;
     });
     assert!(rt.frame(0.5));
@@ -735,7 +735,7 @@ fn toast_countdown_same_deadline_rebuilds_with_advancing_now_do_not_double_advan
     // Even legacy per-frame rebuilds stay exact without running at 2x speed.
     for step in 0..16 {
         rt.update(|s, tx| {
-            s.now = tx.clock();
+            s.now = tx.clock() + 1.0 / 16.0;
             s.counter += 1;
         });
         assert!(rt.frame(1.0 / 16.0));

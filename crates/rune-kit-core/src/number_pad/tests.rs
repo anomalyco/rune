@@ -497,7 +497,7 @@ fn runtime_disabled_keys_and_whole_pad_ignore_input() {
     assert_eq!(rt.state.hits, vec![PadKey::Digit(2)]);
     assert!(rt.take_haptics().is_empty(), "haptics(false) suppresses all haptics");
 
-    rt.state.all_disabled = true;
+    rt.update(|s, _| s.all_disabled = true);
     rt.frame(1.0 / 60.0);
     click(&mut rt, "pad-2");
     assert_eq!(rt.state.hits, vec![PadKey::Digit(2)]);
@@ -507,25 +507,27 @@ fn runtime_disabled_keys_and_whole_pad_ignore_input() {
 fn runtime_action_placements_and_equal_column_widths() {
     fn view(_: &(), _: &mut Cx<()>) -> El {
         let k = Kit::neutral(true);
-        col()
-            .w(316.0)
-            .gap(16.0)
-            .child(
-                NumberPad::new()
-                    .key("auto")
-                    .gap(8.0)
-                    .decimal(true)
-                    .action(None, "Submit amount")
-                    .build(&k),
-            )
-            .child(
-                NumberPad::new()
-                    .key("br")
-                    .gap(8.0)
-                    .action(None, "OK")
-                    .action_placement(PadActionPlacement::BottomRight)
-                    .build(&k),
-            )
+        col().w_full().h_full().items_start().child(
+            col()
+                .w(316.0)
+                .gap(16.0)
+                .child(
+                    NumberPad::new()
+                        .key("auto")
+                        .gap(8.0)
+                        .decimal(true)
+                        .action(None, "Submit amount")
+                        .build(&k),
+                )
+                .child(
+                    NumberPad::new()
+                        .key("br")
+                        .gap(8.0)
+                        .action(None, "OK")
+                        .action_placement(PadActionPlacement::BottomRight)
+                        .build(&k),
+                ),
+        )
     }
 
     let mut rt = Runtime::new((), view, (340.0, 760.0), Env::new(true, 1.0));

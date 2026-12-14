@@ -56,6 +56,7 @@ pub(super) struct RenderSpec {
     pub show_backspace: bool,
     pub action: Option<ActionSpec>,
     pub labels: KeyLabels,
+    pub focus_routed: bool,
     pub focusable_keys: bool,
     pub press_scale: f32,
     pub hold_config: NumberPadHoldConfig,
@@ -138,6 +139,7 @@ pub(super) fn build_pad(spec: RenderSpec, k: &Kit) -> El {
         .role("group")
         .role_description_static("keypad")
         .label(spec.pad_label.clone())
+        .preserve_focus_on_press(spec.focus_routed)
         .child(main_grid);
 
     if !rows.extra_row.is_empty() {

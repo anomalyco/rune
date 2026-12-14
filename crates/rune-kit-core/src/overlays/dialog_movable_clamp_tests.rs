@@ -251,6 +251,8 @@ fn movable_fit_dialog_clamps_using_measured_height_and_custom_layer_margin() {
     // Growing fit() content while parked at the bottom edge re-clamps inside the viewport.
     rt.update(|s, _| s.body_h = 160.0);
     rt.frame(0.080);
+    rt.settle_all();
+    rt.frame(0.0);
     let (grown_panel, _) = rt.presented("fit-dialog").expect("grown fit panel");
     assert!(grown_panel[3] > ph + 80.0, "fit panel grew with body content");
     assert_rect_within(grown_panel, 600.0, 400.0, 12.0, "grown fit panel");
@@ -263,6 +265,8 @@ fn movable_fit_dialog_clamps_using_measured_height_and_custom_layer_margin() {
         s.at = [0.0, 0.0];
     });
     rt.frame(0.096);
+    rt.settle_all();
+    rt.frame(0.0);
     let [hx0, hy0, _, hh0] = elem(&rt, "header").rect;
     let (gx0, gy0) = (hx0 + 24.0, hy0 + hh0 * 0.5);
     rt.pointer_down(gx0, gy0);

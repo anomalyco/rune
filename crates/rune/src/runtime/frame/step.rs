@@ -321,7 +321,8 @@ impl RuntimeCore {
             );
         }
         input_stage.end();
-        if app.has_poll() {
+        let cold_follow = |t: &Tx| t.cold().is_some_and(|c| !c.keys.is_empty() || !c.dispatch_actions.is_empty() || c.keymap_op.is_some() || c.cancel_pending_key_sequence);
+        if app.has_poll() || cold_follow(&tx) {
             self.poll_follow_ups_staged(
                 app,
                 &mut tx,
@@ -377,8 +378,7 @@ impl RuntimeCore {
                     }
                 }
                 popup_input.end();
-                if app.has_poll() && !self.frame.poll_capped() && (popup_handler_ran || tx.request_poll)
-                {
+                if (app.has_poll() && !self.frame.poll_capped() && (popup_handler_ran || tx.request_poll)) || cold_follow(&tx) {
                     self.poll_follow_ups_staged(
                         app,
                         &mut tx,
@@ -631,8 +631,12 @@ impl RuntimeCore {
         if !self.tree.has_pixel_aspect && !self.text.async_fallbacks_ready() {
             live_woke |= self.take_live_wake();
         }
+        let dt = if self.fit_frame_holds() { 0.0 } else { dt };
+        let t_before = self.t;
+        if dt > 0.0 && self.time_scale > 0.0 { self.scene.set_time(t_before + dt * f64::from(self.time_scale)); }
         let live_pending = live_woke || self.live_pending();
         let live_animating = self.latch_live(live_pending);
+        if dt > 0.0 && self.time_scale > 0.0 { self.scene.set_time(t_before); }
         let live_mutated = self.frame.last_latch_mutated;
         let live_size = {
             let _layout = stage_if(
@@ -653,7 +657,6 @@ impl RuntimeCore {
             }
         }
         self.sync_app_drag_preview(app, self.commit.commits != commits0);
-        let dt = if self.fit_frame_holds() { 0.0 } else { dt };
         let instant_scroll = tx.commit.snaps() || self.settled;
         let frame_no_commit = !ran
             && !handler_ran

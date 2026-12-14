@@ -2,7 +2,7 @@
 
 use std::rc::Rc;
 
-use rune::{Cursor, El, Haptic, Orientation, StateAccess, TextStyle, Tx, TxHandler, el, text};
+use rune::{Cursor, El, Haptic, Orientation, StateAccess, TextStyle, Transition, Tx, TxHandler, el, text};
 
 use super::handlers::{HandlerSpec, HorizontalKeyFn, SharedItems, StateLens, ValueCallback, attach_handlers};
 use super::math::{compute_row_look, edge_enabled_index, snap_nearest_index, wrap_offset};
@@ -379,6 +379,7 @@ impl<'a, T: Clone + PartialEq + 'static> WheelPicker<'a, T> {
                     .center()
                     .scale(look.scale)
                     .layer_opacity(look.opacity)
+                    .transition(Transition::none())
                     .child(content);
 
                 let row_key = key_prefix.as_ref().map(|p| {
@@ -452,7 +453,7 @@ impl<'a, T: Clone + PartialEq + 'static> WheelPicker<'a, T> {
             0.0
         };
 
-        let mut viewport = el().w_full().h(viewport_h).child(indicator_el).children(rows);
+        let mut viewport = el().w_full().h(viewport_h).instant_changes().child(indicator_el).children(rows);
 
         if let Some(surface) = self.chrome.fade_surface
             && fade_h > 0.0
