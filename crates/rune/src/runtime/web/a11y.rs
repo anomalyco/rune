@@ -32,7 +32,9 @@ mod tree;
 pub(crate) use sync::CopyRevision;
 pub(crate) use helpers::{anchor_id, sanitize_font_family, text_transform_name};
 #[cfg(any(feature = "json", target_arch = "wasm32", test))]
-pub(crate) use helpers::{clean_slice, takes_pointer};
+pub(crate) use helpers::clean_slice;
+#[cfg(test)]
+pub(crate) use helpers::takes_pointer;
 
 /// Per-frame scroll/commit snapshot used to detect whether scroll or virtual-window movement
 /// happened on the current frame rather than comparing against the last flushed mirror.

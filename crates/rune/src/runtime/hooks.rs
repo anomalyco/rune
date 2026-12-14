@@ -97,9 +97,9 @@ pub(crate) use shell::{clipboard_registered, native_menu_registered, shortcuts_r
 pub(crate) use shell::{
     clipboard_watch_registered, drag_out_registered, file_dialog_registered, popup_menu_registered,
 };
-pub(crate) use shell::{
-    register_share, register_user_presence, share_registered, user_presence_registered,
-};
+#[cfg(any(not(target_arch = "wasm32"), test))]
+pub(crate) use shell::user_presence_registered;
+pub(crate) use shell::{register_share, register_user_presence, share_registered};
 pub(crate) use virtuals::register_virtual;
 #[cfg(test)]
 pub(in crate::runtime) use virtuals::virtuals;
