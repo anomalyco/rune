@@ -1,0 +1,1 @@
+- **Headless: keep `run_headless_pool` debug stack frames within 2 MiB threads.** Boxed `keycaps::Overlay`'s `Runtime<Scene>` and `HeadlessLoop`'s `HeadlessGpu`/`HeadlessCpu` backends and outlined renderer initialization into an `#[inline(never)]` helper so debug headless runs no longer overflow 2 MiB worker stacks (#7032).

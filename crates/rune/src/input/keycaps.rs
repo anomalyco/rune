@@ -193,7 +193,7 @@ pub(crate) fn parse_theme(s: &str) -> Option<Option<bool>> {
 /// The overlay's own runtime: caps and ripples as keyed elements whose enter and exit run on
 /// the motion system's springs.
 pub(crate) struct Overlay {
-    rt: Runtime<Scene>,
+    rt: Box<Runtime<Scene>>,
     keys: Option<Keycaps>,
     #[allow(clippy::type_complexity)]
     ripples: Option<(Vec<(u64, f32, f32, f64)>, u64)>,
@@ -209,7 +209,9 @@ impl Overlay {
 
     pub(crate) fn try_new(size: (f32, f32), scale: f32, keys: Option<Corner>, theme: Option<bool>, pointer: bool) -> Result<Overlay, String> {
         let scene = Scene { corner: keys.unwrap_or_default(), ..Scene::default() };
-        let rt = Runtime::new(scene, view, size, Env::new(true, scale));
+        let mut text = crate::text::TextSystem::default();
+        text.set_respect_user_font_smoothing(false);
+        let rt = Runtime::boxed(Box::new(scene), view, size, Env::new(true, scale), text);
         Ok(Overlay { rt, keys: keys.map(|_| Keycaps::default()), ripples: pointer.then(|| (Vec::new(), 0)), theme })
     }
 

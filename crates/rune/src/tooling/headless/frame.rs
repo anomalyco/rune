@@ -193,6 +193,7 @@ pub(super) struct HeadlessGpu {
 }
 
 impl HeadlessGpu {
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn try_new_with_policy(
         initial_gpu: Option<Arc<Gpu>>,
@@ -204,7 +205,7 @@ impl HeadlessGpu {
         transparent: bool,
         args: &Args,
         allow_software_gl: bool,
-    ) -> Result<(Self, bool, (u32, u32)), HeadlessGpuInitError> {
+    ) -> Result<(Box<Self>, bool, (u32, u32)), HeadlessGpuInitError> {
         #[cfg(test)]
         super::run_pool::note_headless_gpu_init();
 
@@ -250,7 +251,7 @@ impl HeadlessGpu {
             None
         };
         Ok((
-            Self {
+            Box::new(Self {
                 gpu,
                 target_format,
                 renderer,
@@ -260,7 +261,7 @@ impl HeadlessGpu {
                 in_flight: crate::tooling::record::InFlight::new(crate::tooling::record::DEPTH),
                 alpha,
                 overlay,
-            },
+            }),
             srgb_blend,
             (wp, hp),
         ))
@@ -311,8 +312,8 @@ pub(super) struct HeadlessLoop<'a> {
     pub(super) shutter_accum: super::shutter::ShutterAccumulator,
     pub(super) desktop: &'a crate::desktop::displays::VirtualDesktop,
     pub(super) cpu_first: crate::CpuFirst,
-    pub(super) gpu: Option<HeadlessGpu>,
-    pub(super) cpu: Option<HeadlessCpu>,
+    pub(super) gpu: Option<Box<HeadlessGpu>>,
+    pub(super) cpu: Option<Box<HeadlessCpu>>,
     pub(super) target_rendered_frame: Option<usize>,
     pub(super) gpu_only_frames: usize,
     pub(super) reports: crate::frame::encoded::FrameReports,
@@ -435,7 +436,7 @@ impl HeadlessLoop<'_> {
         self.target_rendered_frame = None;
         self.ensure_gpu_with_policy(app, None, None, true)
             .map_err(HeadlessGpuInitError::into_message)?;
-        if let Some(g) = self.gpu.as_mut() {
+        if let Some(g) = self.gpu.as_deref_mut() {
             g.renderer.disarm_damage();
         }
         {
@@ -461,12 +462,12 @@ impl HeadlessLoop<'_> {
             if self.gpu.is_none() && self.cpu.is_none() {
                 self.ensure_pixel_backend(win.app.as_mut())?;
             }
-            let blocker = self.cpu.as_mut().and_then(|c| c.prepare_and_check_blocker(win.app.rt_mut()));
+            let blocker = self.cpu.as_deref_mut().and_then(|c| c.prepare_and_check_blocker(win.app.rt_mut()));
             if let Some(hard) = blocker {
                 self.promote_cpu_to_gpu(win.app.as_mut())
                     .map_err(|err| format!("CPU renderer cannot draw {} and GPU promotion failed: {err}", hard.name()))?;
             }
-            if let Some(c) = self.cpu.as_mut() {
+            if let Some(c) = self.cpu.as_deref_mut() {
                 c.paint_runtime(win.app.rt_mut())
                     .map_err(|why| format!("headless CPU renderer could not paint final snapshot ({})", why.name()))?;
                 #[cfg(test)]
@@ -476,7 +477,7 @@ impl HeadlessLoop<'_> {
                 return Ok(c.to_srgb_rgba8(win.app.rt(), real_t, 0.0, self.dark, opacity));
             }
             let (wp, hp, dark, has_comp) = (self.wp, self.hp, self.dark, self.has_comp);
-            let g = self.gpu.as_mut().ok_or_else(|| "internal error: --snap requires GPU or CPU resources".to_owned())?;
+            let g = self.gpu.as_deref_mut().ok_or_else(|| "internal error: --snap requires GPU or CPU resources".to_owned())?;
             crate::frame::host_step::prepare_gpu_resources(&mut g.renderer, &g.gpu, win.app.rt_mut(), (wp, hp), false);
             let mut encoder = g.gpu.device.create_command_encoder(&Default::default());
             let out_view = &g.target.view;
@@ -537,11 +538,11 @@ impl HeadlessLoop<'_> {
             g.in_flight.clear();
             return Ok(crate::tooling::record::decode_readback_to_srgb_rgba8(raw, g.target_format, g.alpha.is_none()));
         }
-        if let Some(c) = self.cpu.as_mut() {
+        if let Some(c) = self.cpu.as_deref_mut() {
             let opacity = win.app.overlay_opacity();
             return Ok(c.to_srgb_rgba8(win.app.rt(), real_t, 0.0, self.dark, opacity));
         }
-        let g = self.gpu.as_ref().ok_or_else(|| "internal error: --snap requires GPU or CPU resources".to_owned())?;
+        let g = self.gpu.as_deref().ok_or_else(|| "internal error: --snap requires GPU or CPU resources".to_owned())?;
         let mut encoder = g.gpu.device.create_command_encoder(&Default::default());
         g.target.copy(&mut encoder);
         g.gpu.queue.submit([encoder.finish()]);
