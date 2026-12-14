@@ -132,7 +132,7 @@ pub(in crate::runtime) fn compute_nested_growth_deficit(
 
 /// Marks direct in-flow children of forward-vertical non-growth, non-scroll, non-virtual containers
 /// whose preceding in-flow sibling subtrees carry a non-zero cumulative nested growth deficit
-/// (`cum_deficit.abs() > 1e-3`), matching `place_growth_rows`'s `cum_dy = -deficit` shift so
+/// (`cum_deficit.abs() > 1e-6`), matching `place_growth_rows`'s `cum_dy = -deficit` shift so
 /// `apply` keeps `prop::FRAME.y` instant only when `row_dy` actually drives those siblings.
 pub(in crate::runtime) fn mark_growth_shifted_siblings(
     growth_indices: &[usize],
@@ -183,7 +183,7 @@ pub(in crate::runtime) fn mark_growth_shifted_siblings(
             if nodes[ch].parent() == Some(p) {
                 let cn = &nodes[ch];
                 if cn.in_flow() && !is_exiting(cn.id) {
-                    if cum_deficit.abs() > 1e-3 {
+                    if cum_deficit.abs() > 1e-6 {
                         if shifted.is_empty() {
                             shifted.resize(nodes.len(), false);
                         }
