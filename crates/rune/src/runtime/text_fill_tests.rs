@@ -371,6 +371,7 @@ fn build_by_line_layout(
     let style = TextStyle::new(12.0, 400.0).mono();
     let mut input = crate::text::TextInput::plain(content, &[], style);
     input.by_line = true;
+    input.by_paragraph = true;
     match ts.layout_text(&input, false, scale, max_width, parley::Alignment::Start, None) {
         TextLayout::Paragraphs(p) => p,
         _ => panic!("expected ParagraphLayout for by_line text"),
@@ -514,6 +515,19 @@ fn has_waiting_in_rows_and_reach_match_linear_oracle_across_edges_and_special_fl
         .expect("partial fill dense multi-run layout");
     assert_layout_matches_linear_oracle(&dense, "dense-multi-run");
 
+    // Explicit inverted band (`top > bottom`) strictly inside a tall waiting run: both the legacy
+    // linear oracle and `has_waiting_in_rows` must return `true`.
+    let tall_run = dense
+        .paragraphs
+        .iter()
+        .find(|q| !q.is_shaped() && q.height > 100.0)
+        .expect("dense layout must retain a tall waiting run");
+    let inv_top = tall_run.y + tall_run.height * 0.75;
+    let inv_bottom = tall_run.y + tall_run.height * 0.25;
+    assert!(inv_top > inv_bottom);
+    assert!(linear_rows_oracle(&dense, inv_top, inv_bottom));
+    assert!(has_waiting_in_rows(&dense, inv_top, inv_bottom));
+
     // 3. Wrapped multi-line `by_line` layout at fractional 1.333_333_4x scale, partially filled in
     //    the middle to exercise `y.floor()` vs `y.round()` fractional-phase boundaries.
     let scale = 1.333_333_4_f32;
@@ -564,6 +578,89 @@ fn has_waiting_in_rows_and_reach_match_linear_oracle_across_edges_and_special_fl
     assert!(!has_waiting_in_rows(&filled, f32::NEG_INFINITY, f32::INFINITY));
     assert!(!has_waiting_in_reach(&filled, (0.0, 100.0), f32::INFINITY));
     assert!(!has_waiting_in_rows(&filled, f32::NAN, f32::NAN));
+}
+
+#[test]
+fn has_waiting_in_rows_handles_large_f32_rounding_and_zero_height_neighbors() {
+    let src = (0..=24)
+        .map(|i| format!("line {i:02} ok"))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+
+    // 1. Large `f32` coordinates (`y >= 2^28`) where `q.y + q.height` rounds non-monotonically:
+    //    waiting record `268_439_072.0 + 465.0 -> 268_439_552.0` followed by shaped record
+    //    `268_439_520.0 + 15.0 -> 268_439_520.0`.
+    let mut ts_large = TextSystem::default();
+    let mut large = build_by_line_layout(&mut ts_large, &src, 1.0, Some(360.0));
+    drop(ts_large);
+    let p_large = Rc::get_mut(&mut large).expect("exclusive ParagraphLayout after dropping ts");
+    let w_idx = 22usize;
+    assert!(!p_large.paragraphs[w_idx].is_shaped());
+    assert!(p_large.paragraphs[w_idx + 1].is_shaped());
+    p_large.paragraphs[w_idx].y = 268_439_072.0;
+    p_large.paragraphs[w_idx].height = 465.0;
+    p_large.paragraphs[w_idx + 1].y = 268_439_520.0;
+    p_large.paragraphs[w_idx + 1].height = 15.0;
+    for (k, q) in p_large.paragraphs[w_idx + 2..].iter_mut().enumerate() {
+        q.y = 268_440_000.0 + (k as f32) * 64.0;
+        q.height = 32.0;
+    }
+    assert!(
+        p_large.paragraphs[w_idx].y + p_large.paragraphs[w_idx].height
+            > p_large.paragraphs[w_idx + 1].y + p_large.paragraphs[w_idx + 1].height,
+        "f32 rounding must make q.y + q.height non-monotonic across w_idx..=w_idx+1",
+    );
+    assert!(linear_rows_oracle(p_large, 268_439_536.0, 268_439_552.0));
+    assert!(has_waiting_in_rows(p_large, 268_439_536.0, 268_439_552.0));
+    for (top, bottom) in [
+        (268_439_520.0, 268_439_552.0),
+        (268_439_536.0, 268_439_552.0),
+        (268_439_552.0, 268_439_552.0),
+        (268_439_568.0, 268_439_900.0),
+    ] {
+        assert_eq!(
+            has_waiting_in_rows(p_large, top, bottom),
+            linear_rows_oracle(p_large, top, bottom),
+            "large-f32 band ({top}, {bottom})",
+        );
+    }
+
+    // 2. Small-coordinate synthetic `0.0`-height neighbor after a waiting record: `partition_point`
+    //    lands past the `0.0`-height record and the backup loop must step back onto the waiting
+    //    record so `has_waiting_in_rows` matches `linear_rows_oracle` bit-for-bit.
+    let mut ts_zero = TextSystem::default();
+    let mut zero = build_by_line_layout(&mut ts_zero, &src, 1.0, Some(360.0));
+    drop(ts_zero);
+    let p_zero = Rc::get_mut(&mut zero).expect("exclusive ParagraphLayout after dropping ts");
+    assert!(!p_zero.paragraphs[w_idx].is_shaped());
+    assert!(p_zero.paragraphs[w_idx + 1].is_shaped());
+    for (i, q) in p_zero.paragraphs[..w_idx].iter_mut().enumerate() {
+        q.y = (i as f32) * 16.0;
+        q.height = 16.0;
+    }
+    p_zero.paragraphs[w_idx].y = 400.0;
+    p_zero.paragraphs[w_idx].height = 16.0;
+    p_zero.paragraphs[w_idx + 1].y = 415.0;
+    p_zero.paragraphs[w_idx + 1].height = 0.0;
+    for (k, q) in p_zero.paragraphs[w_idx + 2..].iter_mut().enumerate() {
+        q.y = 440.0 + (k as f32) * 16.0;
+        q.height = 16.0;
+    }
+    assert!(linear_rows_oracle(p_zero, 415.5, 415.75));
+    assert!(has_waiting_in_rows(p_zero, 415.5, 415.75));
+    for (top, bottom) in [
+        (352.25, 399.75),
+        (415.0, 415.5),
+        (415.5, 415.75),
+        (416.0, 416.0),
+        (416.25, 439.75),
+    ] {
+        assert_eq!(
+            has_waiting_in_rows(p_zero, top, bottom),
+            linear_rows_oracle(p_zero, top, bottom),
+            "zero-height neighbor band ({top}, {bottom})",
+        );
+    }
 }
 
 struct SeparatedScrollState {
