@@ -11,6 +11,7 @@
 use std::ptr;
 use std::sync::OnceLock;
 
+use accesskit::NodeId;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, AnyProtocol, Bool, ClassBuilder, Sel};
 use objc2::{msg_send, sel};
@@ -21,6 +22,7 @@ use super::element::{bridge_ptr, rune_a11y_element_class};
 
 struct TextSnapshot {
     view: Option<Retained<AnyObject>>,
+    node_id: NodeId,
     secure_text_entry: bool,
     editable: bool,
     focused: bool,
@@ -93,6 +95,7 @@ unsafe fn text_snapshot(this: *mut AnyObject) -> Option<TextSnapshot> {
     let st = b.state.try_borrow().ok()?;
     Some(TextSnapshot {
         view: b.slot.upgrade(),
+        node_id: b.node_id,
         secure_text_entry: st.secure_text_entry,
         editable: st.editable,
         focused: st.focused,
@@ -108,7 +111,7 @@ unsafe fn live_responder(this: *mut AnyObject) -> Option<Retained<AnyObject>> {
     }
     let view = snap.view?;
     // SAFETY: all `RefCell` borrows have dropped and `view` is a strongly retained live `RuneView`.
-    unsafe { active_first_responder_text_input(&*view) }
+    unsafe { active_first_responder_text_input(&*view, snap.node_id, this.cast_const()) }
 }
 
 extern "C" fn text_elem_is_secure_text_entry(this: *mut AnyObject, _cmd: Sel) -> Bool {
@@ -138,7 +141,8 @@ extern "C" fn text_elem_has_text(this: *mut AnyObject, _cmd: Sel) -> Bool {
         && snap.focused
         && let Some(ref view) = snap.view
         // SAFETY: all `ElementBridge` borrows have dropped and `view` is strongly retained.
-        && let Some(responder) = (unsafe { active_first_responder_text_input(&**view) })
+        && let Some(responder) =
+            (unsafe { active_first_responder_text_input(&**view, snap.node_id, this.cast_const()) })
     {
         // SAFETY: `responder` is a strongly retained live `RuneTextInput` conforming to
         // `UIKeyInput`; all `RefCell` borrows have dropped.

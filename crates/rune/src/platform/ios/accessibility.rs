@@ -193,11 +193,31 @@ impl IosAccessibilityHost {
 
     pub(super) fn deactivate(&mut self) {
         self.adapter.deactivate();
+        for el in self.elements_by_node.values() {
+            // SAFETY: `el` is a live accessibility element being retired on the main thread.
+            unsafe { element::retire_element(el) };
+        }
         self.elements_by_node = HashMap::default();
         self.live_ids = FxHashSet::default();
         self.cached_array = None;
         self.voiceover_focus = None;
         self.magic_tap_declined_by_element = false;
+    }
+
+    pub(super) fn is_live_focused_editable_text(
+        &self,
+        node_id: NodeId,
+        element_ptr: *const AnyObject,
+    ) -> bool {
+        self.adapter.is_active()
+            && self
+                .elements_by_node
+                .get(&node_id.0)
+                .is_some_and(|el| ptr::eq(Retained::as_ptr(el), element_ptr))
+            && self
+                .adapter
+                .element_by_node(node_id)
+                .is_some_and(|el| el.editable && el.focused)
     }
 
     pub(super) fn request_settings_refresh(&self) {
@@ -297,7 +317,10 @@ impl IosAccessibilityHost {
                 // SAFETY: `el` is a live accessibility element owned by `elements_by_node`.
                 Some(el) if unsafe { element::matches_kind(el, desc) } => false,
                 Some(_) => {
-                    self.elements_by_node.remove(&desc.node_id.0);
+                    if let Some(old) = self.elements_by_node.remove(&desc.node_id.0) {
+                        // SAFETY: `old` is a live accessibility element being replaced on the main thread.
+                        unsafe { element::retire_element(&old) };
+                    }
                     true
                 }
                 None => true,
@@ -322,7 +345,14 @@ impl IosAccessibilityHost {
             }
         }
         let live_ids = &self.live_ids;
-        self.elements_by_node.retain(|id, _| live_ids.contains(id));
+        self.elements_by_node.retain(|id, el| {
+            let keep = live_ids.contains(id);
+            if !keep {
+                // SAFETY: `el` is a live accessibility element being retired on the main thread.
+                unsafe { element::retire_element(el) };
+            }
+            keep
+        });
         if self
             .voiceover_focus
             .is_some_and(|id| !live_ids.contains(&id.0))
@@ -366,6 +396,15 @@ impl IosAccessibilityHost {
             }
         }
         out
+    }
+}
+
+impl Drop for IosAccessibilityHost {
+    fn drop(&mut self) {
+        for el in self.elements_by_node.values() {
+            // SAFETY: `el` is a live accessibility element being retired on view teardown.
+            unsafe { element::retire_element(el) };
+        }
     }
 }
 

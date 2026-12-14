@@ -881,6 +881,7 @@ fn runtime_text_inputs_sync_traits_and_editability_to_ios_adapter() {
     for &(key, role, traits, editable, value) in expected {
         let el = adapter.elements().iter().find(|e| e.identifier.as_deref() == Some(key))
             .unwrap_or_else(|| panic!("missing element {key}"));
+        assert_eq!(adapter.element_by_node(el.node_id), Some(el), "lookup for {key}");
         assert_eq!(el.role, role, "role for {key}");
         assert_eq!(el.traits, traits, "traits for {key}");
         assert_eq!(el.editable, editable, "editable for {key}");

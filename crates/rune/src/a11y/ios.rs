@@ -365,6 +365,11 @@ impl IosAdapter {
     }
 
     #[inline]
+    pub(crate) fn element_by_node(&self, id: NodeId) -> Option<&IosElement> {
+        self.tree.element_by_node(id)
+    }
+
+    #[inline]
     pub(crate) fn has_modal(&self) -> bool {
         self.tree.has_modal()
     }

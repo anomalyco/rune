@@ -190,7 +190,7 @@ pub(super) struct ElementBridgeState {
 
 pub(super) struct ElementBridge {
     pub(super) slot: Arc<WakeSlot>,
-    node_id: NodeId,
+    pub(super) node_id: NodeId,
     pub(super) state: RefCell<ElementBridgeState>,
 }
 
@@ -485,6 +485,20 @@ extern "C" fn elem_dealloc(this: *mut AnyObject, _cmd: Sel) {
         if let Some(superclass) = AnyClass::get(c"UIAccessibilityElement") {
             let _: () = msg_send![super(&*this, superclass), dealloc];
         }
+    }
+}
+
+/// Clears cached focus and editability flags when an element is retired from `elements_by_node`
+/// or its host view deactivates/drops so a UIKit-retained stale handle never acts as focused.
+pub(super) unsafe fn retire_element(element: &AnyObject) {
+    // SAFETY: `element` is a live `RuneAccessibilityElement` on the UIKit main thread.
+    let bridge = unsafe { bridge_ptr(element) };
+    if !bridge.is_null()
+        // SAFETY: `bridge` lives until `elem_dealloc`.
+        && let Ok(mut st) = unsafe { (*bridge).state.try_borrow_mut() }
+    {
+        st.focused = false;
+        st.editable = false;
     }
 }
 
