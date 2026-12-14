@@ -1,7 +1,6 @@
 use rune::{Cx, El, Env, Key, KeyEvent, MagnifyEvent, Mods, Path, Runtime, Tx, WheelEvent, col};
 
 use super::*;
-use crate::Kit;
 
 fn close(a: f32, b: f32) -> bool {
     (a - b).abs() < 1e-2
@@ -35,12 +34,11 @@ fn node_graph_wheel_mode_zoom_and_pan_modifiers() {
         graph: NodeGraphState,
     }
     fn view(s: &App, _: &mut Cx<App>) -> El {
-        let kit = Kit::neutral(true);
         col().size(800.0, 600.0).child(
             NodeGraph::new(|a: &mut App| &mut a.graph)
                 .key("ng-wheel")
                 .wheel_mode(WheelMode::Zoom)
-                .build(&s.graph, [800.0, 600.0], &kit),
+                .build(&s.graph, [800.0, 600.0]),
         )
     }
 
@@ -365,7 +363,6 @@ fn drag_to_reparent_innermost_group_and_runtime_live_highlight() {
     }
 
     fn view(s: &App, _: &mut Cx<App>) -> El {
-        let kit = Kit::neutral(true);
         col().size(800.0, 600.0).child(
             NodeGraph::new(|a: &mut App| &mut a.graph)
                 .key("reparent")
@@ -373,7 +370,7 @@ fn drag_to_reparent_innermost_group_and_runtime_live_highlight() {
                     a.allow_drop || parent.is_none() || node.as_str() != "n1"
                 })
                 .on_change(|a, ch, _| a.changes.push(ch))
-                .build(&s.graph, [800.0, 600.0], &kit),
+                .build(&s.graph, [800.0, 600.0]),
         )
     }
 
@@ -445,14 +442,13 @@ fn independent_xy_snap_and_two_axis_grid() {
     assert_eq!(g.snap_grid_xy(), Some([16.0, 16.0]));
 
     // Two-axis GridStyle produces non-empty shapes for both dots and lines (and single-axis lines).
-    let kit = Kit::neutral(true);
     g.measure_viewport([400.0, 300.0], 0.0, 0.25, 8.0);
     for grid in [
         GridStyle::dots_xy([48.0, 18.0]),
         GridStyle::lines_xy([64.0, 20.0]),
         GridStyle::lines_xy([40.0, 0.0]),
     ] {
-        g.prepare_build(&kit, grid, 120.0);
+        g.prepare_build(NodeGraphLook::dark(), grid, 120.0);
         assert!(!g.grid_shape().get().is_empty(), "grid {grid:?} should emit primitives");
     }
     assert_eq!(GridStyle::dots_xy([48.0, 18.0]).spacing_xy(), Some([48.0, 18.0]));
@@ -463,12 +459,11 @@ fn independent_xy_snap_and_two_axis_grid() {
         graph: NodeGraphState,
     }
     fn view(s: &App, _: &mut Cx<App>) -> El {
-        let kit = Kit::neutral(true);
         col().size(400.0, 300.0).child(
             NodeGraph::new(|a: &mut App| &mut a.graph)
                 .key("xy-nudge")
                 .grid(GridStyle::dots_xy([40.0, 12.0]))
-                .build(&s.graph, [400.0, 300.0], &kit),
+                .build(&s.graph, [400.0, 300.0]),
         )
     }
     let mut ng = NodeGraphState::new().with_snap_grid_xy([40.0, 12.0]);
@@ -525,11 +520,10 @@ fn custom_edge_router_drives_draw_hit_test_culling_and_midpoint() {
     assert!(close(back_mid[1], -120.0), "expected midpoint on y=-120 detour, got {back_mid:?}");
 
     // Culling uses custom path bounds: viewport centered around y=-120 still paints the back-edge!
-    let kit = Kit::neutral(true);
     g.measure_viewport([200.0, 100.0], 0.0, 0.25, 8.0);
     let mut tx = Tx::default();
     g.camera_mut().fit_rect([120.0, -150.0, 160.0, 60.0], &mut tx);
-    g.prepare_build(&kit, GridStyle::None, 0.0);
+    g.prepare_build(NodeGraphLook::dark(), GridStyle::None, 0.0);
     assert!(!g.edges_shape().get().is_empty());
 
     // Clearing the router restores built-in hit testing (y = -120 no longer hits).
@@ -546,7 +540,6 @@ fn clickable_edge_labels_are_focusable_buttons_supporting_pointer_and_keyboard()
     }
 
     fn view(s: &App, _: &mut Cx<App>) -> El {
-        let kit = Kit::neutral(true);
         let mut builder = NodeGraph::new(|a: &mut App| &mut a.graph).key("lbl");
         if s.clickable {
             builder = builder.on_edge_label_press(|a, edge_id, _| {
@@ -560,7 +553,7 @@ fn clickable_edge_labels_are_focusable_buttons_supporting_pointer_and_keyboard()
                 }
             });
         }
-        col().size(800.0, 600.0).child(builder.build(&s.graph, [800.0, 600.0], &kit))
+        col().size(800.0, 600.0).child(builder.build(&s.graph, [800.0, 600.0]))
     }
 
     let mut graph = NodeGraphState::new();

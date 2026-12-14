@@ -1,7 +1,6 @@
 use rune::{Color, Cx, El, Env, Key, KeyEvent, LineCap, Mods, Runtime, Shape, Tx, WheelEvent, col, el, text};
 
 use super::*;
-use crate::Kit;
 use crate::zoom_pan::ZoomPanKeyAction;
 
 fn close(a: f32, b: f32) -> bool {
@@ -452,20 +451,19 @@ fn runtime_end_to_end_drag_wire_nudge_delete_and_a11y() {
     }
 
     fn view(s: &App, _: &mut Cx<App>) -> El {
-        let kit = Kit::neutral(true);
         let mut builder = NodeGraph::new(|a: &mut App| &mut a.graph)
             .key("wf")
             .label("Pipeline graph")
             .grid(GridStyle::Lines { spacing: 32.0 })
             .on_change(|a, ch, _| a.changes.push(ch));
         if s.custom {
-            builder = builder.node_view(|node, ctx, k| {
-                el().fill(if ctx.selected { k.c.layer_03 } else { k.c.layer_01 })
-                    .radius(k.radius.sm)
-                    .child(text(node.title.clone()).font(k.ty.small).color(k.c.text_base))
+            builder = builder.node_view(|node, ctx| {
+                el().fill(if ctx.selected { Color::srgb(0x334155) } else { Color::srgb(0x1e293b) })
+                    .radius(4.0)
+                    .child(text(node.title.clone()).color(Color::WHITE))
             });
         }
-        col().size(800.0, 600.0).child(builder.build(&s.graph, [800.0, 600.0], &kit))
+        col().size(800.0, 600.0).child(builder.build(&s.graph, [800.0, 600.0]))
     }
 
     let mut graph = NodeGraphState::new();
