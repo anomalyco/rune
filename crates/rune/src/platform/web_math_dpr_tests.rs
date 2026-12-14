@@ -50,16 +50,23 @@ fn dpr_and_scale_factor_events_coalesce_into_one_microtask_redraw() {
 }
 
 #[test]
-fn visible_web_rest_trims_at_30s_sustained_and_gives_back_at_10s_idle() {
+fn visible_web_rest_trims_at_30s_sustained_and_gives_back_at_rest_after_idle() {
     let t0 = crate::time::now();
     let mut rest = Rest::default();
-    assert_eq!(rest.wake_deadline(false, t0), None);
+    assert_eq!(rest.wake_deadline(false, true, t0), None);
 
-    // First presented frame arms 10 s idle rest and 30 s sustained active trim.
+    // First presented frame arms REST_AFTER (2 s) idle rest and 30 s sustained active trim.
     assert!(step_rest(&mut rest, RestEvent::Drew { now: t0, low: false }).is_empty());
     // While rAF is actively armed (`paced = true`), rest omits its WaitUntil timer.
-    assert_eq!(rest.wake_deadline(true, t0), None);
-    assert_eq!(rest.wake_deadline(false, t0), Some(t0 + REST_AFTER));
+    assert_eq!(rest.wake_deadline(true, false, t0), None);
+    assert_eq!(rest.wake_deadline(false, true, t0), Some(t0 + REST_AFTER));
+
+    // An off-grid follow-up draw stays exact once settled idle (instead of rounding up to +3 s),
+    // while active unpaced drawing still quantizes upward to the whole-second grid.
+    let t_off = t0 + Duration::from_millis(8);
+    assert!(step_rest(&mut rest, RestEvent::Drew { now: t_off, low: false }).is_empty());
+    assert_eq!(rest.wake_deadline(false, true, t_off), Some(t_off + REST_AFTER));
+    assert_eq!(rest.wake_deadline(false, false, t_off), Some(t0 + Duration::from_secs(3)));
 
     // Sustained drawing past 30 s emits TrimUnused once without leaving Drawing.
     for sec in 1..=35 {
@@ -73,14 +80,14 @@ fn visible_web_rest_trims_at_30s_sustained_and_gives_back_at_10s_idle() {
         assert!(step_rest(&mut rest, RestEvent::Drew { now, low: false }).is_empty());
     }
 
-    // 10 s after the last draw with no new frames, Woke emits GiveBackUnused and rests Idle.
+    // REST_AFTER (2 s) after the last draw with no new frames, Woke emits GiveBackUnused and rests Idle.
     let idle_at = t0 + Duration::from_secs(35) + REST_AFTER;
     assert_eq!(
         step_rest(&mut rest, RestEvent::Woke { now: idle_at }),
         Effects::one(RestEffect::GiveBackUnused),
     );
     assert_eq!(rest, Rest::Idle);
-    assert_eq!(rest.wake_deadline(false, idle_at), None);
+    assert_eq!(rest.wake_deadline(false, true, idle_at), None);
 
     // Hiding the tab drops everything once via GiveBackAll.
     assert_eq!(
