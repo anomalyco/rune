@@ -788,7 +788,7 @@ fn plain_same_slot_reuse_matches_fresh_commit_and_rejects_mutations() {
                     cell = cell.opacity(op);
                 }
                 if s.clickable == Some(idx) {
-                    cell = cell.on_click(|st: &mut GridS| st.clicks += 1);
+                    cell = cell.on_press(|st: &mut GridS| st.clicks += 1);
                 }
                 cell
             }))

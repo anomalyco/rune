@@ -725,4 +725,5 @@ where
 }
 
 #[cfg(test)]
+#[path = "uniform_tests.rs"]
 mod uniform_tests;
