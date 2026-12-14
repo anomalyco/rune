@@ -22,6 +22,73 @@ pub(crate) const BUNDLED_INTER_FAMILY: &str = "Inter";
 #[cfg(any(test, feature = "embedded-fonts"))]
 pub(crate) const BUNDLED_INTER_WEIGHTS: [f32; 3] = [400.0, 500.0, 600.0];
 
+/// Explicit bitmask of native bundled Inter weights (`Regular400`, `Medium500`, `SemiBold600`)
+/// registered into a shared default collection.
+#[cfg(all(
+    not(all(target_arch = "wasm32", target_os = "unknown")),
+    any(test, feature = "embedded-fonts"),
+))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct BundledInterMask(u8);
+
+#[cfg(all(
+    not(all(target_arch = "wasm32", target_os = "unknown")),
+    any(test, feature = "embedded-fonts"),
+))]
+impl BundledInterMask {
+    pub(crate) const NONE: Self = Self(0);
+    pub(crate) const REGULAR_400: Self = Self(1 << 0);
+    pub(crate) const MEDIUM_500: Self = Self(1 << 1);
+    pub(crate) const SEMIBOLD_600: Self = Self(1 << 2);
+    pub(crate) const ALL: Self =
+        Self(Self::REGULAR_400.0 | Self::MEDIUM_500.0 | Self::SEMIBOLD_600.0);
+
+    #[inline]
+    pub(crate) const fn bits(self) -> u8 {
+        self.0
+    }
+
+    #[inline]
+    pub(crate) const fn from_bits(bits: u8) -> Self {
+        Self(bits & Self::ALL.0)
+    }
+
+    #[inline]
+    pub(crate) const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    #[inline]
+    pub(crate) const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+
+    #[inline]
+    pub(crate) const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    #[inline]
+    pub(crate) const fn difference(self, other: Self) -> Self {
+        Self(self.0 & !other.0)
+    }
+
+    /// Returns the bundled Inter face mask needed to satisfy CSS weight matching for `weight`
+    /// with zero fallback flash (`<= 425.0` is served by `Regular400` alone).
+    #[inline]
+    pub(crate) const fn for_weight(weight: f32, has_face_weight_overrides: bool) -> Self {
+        if weight <= 425.0 {
+            Self::NONE
+        } else if has_face_weight_overrides {
+            Self(Self::MEDIUM_500.0 | Self::SEMIBOLD_600.0)
+        } else if weight <= 500.0 {
+            Self::MEDIUM_500
+        } else {
+            Self::SEMIBOLD_600
+        }
+    }
+}
+
 /// Number of bundled cut-Inter faces at the start of web's [`DEFAULT_FONTS`] (Regular, Medium,
 /// SemiBold).
 #[cfg(any(
@@ -170,6 +237,49 @@ pub(crate) fn is_embedded_inter_font(font: &parley::FontData) -> bool {
     EMBEDDED_INTER_BLOBS
         .get()
         .is_some_and(|blobs| blobs.iter().any(|b| b.id() == id))
+}
+
+/// Pre-inflates the raw DEFLATE payloads for every native bundled Inter face in `mask` into the
+/// process-wide `OnceLock` cache so callers can decompress outside collection locks.
+#[cfg(all(
+    not(all(target_arch = "wasm32", target_os = "unknown")),
+    any(test, feature = "embedded-fonts"),
+))]
+pub(crate) fn preinflate_bundled_inter_mask(mask: BundledInterMask) {
+    for i in 0..BUNDLED_INTER_WEIGHTS.len() {
+        if (mask.bits() & (1u8 << i)) != 0 {
+            let _ = native_inter_blob(i);
+        }
+    }
+}
+
+/// Registers only the native bundled Inter faces selected by `mask` into `collection`, applying
+/// `faces` weight overrides in O(1) without scanning OpenType `name` records.
+#[cfg(all(
+    not(all(target_arch = "wasm32", target_os = "unknown")),
+    any(test, feature = "embedded-fonts"),
+))]
+pub(crate) fn register_bundled_inter_mask(
+    collection: &mut Collection,
+    mask: BundledInterMask,
+    faces: &[face_weights::FaceWeights],
+) -> Vec<FamilyId> {
+    let mut registered = Vec::with_capacity(mask.bits().count_ones() as usize);
+    for (i, &weight) in BUNDLED_INTER_WEIGHTS.iter().enumerate() {
+        if (mask.bits() & (1u8 << i)) == 0 {
+            continue;
+        }
+        let mut added = face_weights::register_canonical_blob_with(
+            collection,
+            native_inter_blob(i).clone(),
+            BUNDLED_INTER_FAMILY,
+            weight,
+            faces,
+        );
+        added.sort_unstable();
+        registered.extend(added);
+    }
+    registered
 }
 
 /// Registers the bundled default faces into `collection` for isolated `FontConfig` construction.

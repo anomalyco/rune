@@ -82,8 +82,14 @@ impl LaunchConfig {
 #[cfg_attr(any(target_os = "android", target_os = "ios"), allow(dead_code))]
 pub fn run<S: 'static>(app: App<S>, args: Args) -> Result<(), String> {
     let config = LaunchConfig::for_app(&app);
+    let start_prewarm_init = app.prewarm_init_starter();
     let key = app.primary_window_key().to_owned();
-    run_configured(Box::new(move |_| vec![WindowSpec::from_app(key, app).into()]), args, config)
+    run_configured(
+        Box::new(move |_| vec![WindowSpec::from_app(key, app).into()]),
+        args,
+        config,
+        start_prewarm_init,
+    )
 }
 
 pub(crate) fn run_windows(factory: Factory, args: Args, options: crate::RunOptions, cpu_first: crate::CpuFirst) -> Result<(), String> {
@@ -94,7 +100,7 @@ pub(crate) fn run_windows(factory: Factory, args: Args, options: crate::RunOptio
         return crate::platform::android::run_windows(factory, inspect);
     }
     #[cfg(not(target_os = "android"))]
-    run_configured(factory, args, LaunchConfig::for_windows(options, cpu_first))
+    run_configured(factory, args, LaunchConfig::for_windows(options, cpu_first), None)
 }
 
 /// Without a display (no `WAYLAND_DISPLAY` or `DISPLAY`, a refused X11 connection) the event
@@ -149,13 +155,18 @@ impl<F: FnOnce(usize)> Drop for DisplayCloseGuard<F> {
 }
 
 #[cfg(target_arch = "wasm32")]
-fn run_configured(_: Factory, _: Args, _: LaunchConfig) -> Result<(), String> {
+fn run_configured(_: Factory, _: Args, _: LaunchConfig, _: Option<Box<dyn FnOnce()>>) -> Result<(), String> {
     Err("native window factories are unsupported on web; use App::run for one canvas".into())
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 #[allow(unsafe_code)]
-fn run_configured(factory: Factory, args: Args, config: LaunchConfig) -> Result<(), String> {
+fn run_configured(
+    factory: Factory,
+    args: Args,
+    config: LaunchConfig,
+    start_prewarm_init: Option<Box<dyn FnOnce()>>,
+) -> Result<(), String> {
     let _ = (config.accessory, config.open_inactive, config.single_instance_dbus);
     #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
     if args.inspect_socket.is_some() {
@@ -211,6 +222,11 @@ fn run_configured(factory: Factory, args: Args, config: LaunchConfig) -> Result<
     let prewarm = config.prewarm;
     if prewarm {
         crate::render::prewarm_gpu_for(config.cpu_first);
+    }
+    // Overlap any `App::init_send` prewarm stage on `"rune-app-init"` (P-cores on macOS) with
+    // `EventLoop::build()`'s platform initialization.
+    if let Some(start) = start_prewarm_init {
+        start();
     }
     // Warm the app's custom font collection (or the shared default Inter collection when
     // `AppSpec::fonts` is empty) in parallel with `EventLoop::build()` so the first window's

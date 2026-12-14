@@ -513,3 +513,116 @@ fn custom_font_cache_invalidates_when_face_weights_change_after_prewarm() {
     assert!(Arc::ptr_eq(&overridden, &hit_same_val));
     assert_eq!(cache.len(), 2);
 }
+#[cfg(all(
+    not(all(target_arch = "wasm32", target_os = "unknown")),
+    any(test, feature = "embedded-fonts"),
+))]
+#[test]
+fn shared_default_fonts_registers_regular_only_on_boot_and_lazily_loads_medium_and_semibold() {
+    use crate::fonts::default_fonts::{BUNDLED_INTER_FAMILY, BundledInterMask};
+    use rune_core::tok::{Family, TextStyle};
+
+    let shared = SharedDefaultFonts::new();
+    assert_eq!(
+        shared.state.bundled_inter_mask(),
+        BundledInterMask::REGULAR_400,
+        "SharedDefaultFonts::new must register only Regular400 on boot",
+    );
+
+    let mut w1 = TextSystem::new_with_shared_default(&shared, ("Inter", "ui-monospace"));
+    let mut w2 = TextSystem::new_with_shared_default(&shared, ("Inter", "ui-monospace"));
+    // Pure `ui-monospace` mono slot skips eager `load_installed` CSS parse.
+    assert_eq!(w1.installed_list_parses, 1, "pure ui-monospace slot must skip eager load_installed");
+
+    let with_named_mono =
+        TextSystem::new_with_shared_default(&shared, ("Inter", "MissingMono, ui-monospace"));
+    assert_eq!(
+        with_named_mono.installed_list_parses, 2,
+        "comma-separated mono list naming a family alongside ui-monospace must still run load_installed",
+    );
+
+    let inter_id = w1.font_cx.collection.family_id(BUNDLED_INTER_FAMILY).expect("Inter family");
+    let weights_boot: Vec<f32> = w1
+        .font_cx
+        .collection
+        .family(inter_id)
+        .unwrap()
+        .fonts()
+        .iter()
+        .map(|f| f.weight().value())
+        .collect();
+    assert_eq!(weights_boot, vec![400.0], "only Regular 400 registered on boot");
+
+    let first_glyph_blob_id = |layout: &parley::Layout<crate::Ink>| {
+        layout
+            .lines()
+            .flat_map(|line| line.items())
+            .find_map(|item| match item {
+                parley::PositionedLayoutItem::GlyphRun(run) => Some(run.run().font().data.id()),
+                _ => None,
+            })
+            .expect("shaped glyph run")
+    };
+
+    // Shaping weight <= 425.0 must not inflate Medium 500 or SemiBold 600.
+    let l400 = w1.layout_rich("Regular body text", &[], TextStyle::new(14.0, 400.0), 1.0, None);
+    assert_eq!(first_glyph_blob_id(&l400), crate::fonts::default_fonts::native_inter_blob(0).id());
+    assert_eq!(shared.state.bundled_inter_mask(), BundledInterMask::REGULAR_400);
+
+    // First shape at weight 500.0 inflates & registers Medium 500 BEFORE glyph layout (0 flash).
+    let l500 = w1.layout_rich("7300 items", &[], TextStyle::new(11.0, 500.0), 1.0, None);
+    assert_eq!(first_glyph_blob_id(&l500), crate::fonts::default_fonts::native_inter_blob(1).id());
+    assert_eq!(
+        shared.state.bundled_inter_mask(),
+        BundledInterMask::REGULAR_400.union(BundledInterMask::MEDIUM_500),
+    );
+    let f500 = w1.primary_font(Family::Sans, 500.0, false).expect("Medium 500 face");
+    assert_eq!(f500.blob.id(), crate::fonts::default_fonts::native_inter_blob(1).id());
+
+    // Sibling window shaping weight 600.0 inflates & registers SemiBold 600 BEFORE glyph layout.
+    let l600 = w2.layout_rich("Shelf Bench", &[], TextStyle::new(14.5, 600.0), 1.0, None);
+    assert_eq!(first_glyph_blob_id(&l600), crate::fonts::default_fonts::native_inter_blob(2).id());
+    assert_eq!(shared.state.bundled_inter_mask(), BundledInterMask::ALL);
+    let f600 = w2.primary_font(Family::Sans, 600.0, false).expect("SemiBold 600 face");
+    assert_eq!(f600.blob.id(), crate::fonts::default_fonts::native_inter_blob(2).id());
+
+    let mut weights_all: Vec<f32> = w1
+        .font_cx
+        .collection
+        .family(inter_id)
+        .unwrap()
+        .fonts()
+        .iter()
+        .map(|f| f.weight().value())
+        .collect();
+    weights_all.sort_by(f32::total_cmp);
+    assert_eq!(weights_all, vec![400.0, 500.0, 600.0]);
+}
+
+#[cfg(all(
+    not(all(target_arch = "wasm32", target_os = "unknown")),
+    any(test, feature = "embedded-fonts"),
+))]
+#[test]
+fn warm_remaining_bundled_inter_populates_all_weights_after_regular_publishes() {
+    use crate::fonts::default_fonts::{BUNDLED_INTER_FAMILY, BundledInterMask};
+
+    let shared = SharedDefaultFonts::new();
+    assert_eq!(shared.state.bundled_inter_mask(), BundledInterMask::REGULAR_400);
+    shared.warm_remaining_bundled_inter();
+    assert_eq!(shared.state.bundled_inter_mask(), BundledInterMask::ALL);
+
+    let mut ts = TextSystem::new_with_shared_default(&shared, ("Inter", "ui-monospace"));
+    let inter_id = ts.font_cx.collection.family_id(BUNDLED_INTER_FAMILY).expect("Inter family");
+    let mut weights: Vec<f32> = ts
+        .font_cx
+        .collection
+        .family(inter_id)
+        .unwrap()
+        .fonts()
+        .iter()
+        .map(|f| f.weight().value())
+        .collect();
+    weights.sort_by(f32::total_cmp);
+    assert_eq!(weights, vec![400.0, 500.0, 600.0]);
+}

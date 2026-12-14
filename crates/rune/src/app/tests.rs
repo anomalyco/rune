@@ -789,3 +789,151 @@ fn without_init_panics_with_guidance_when_launched_without_initializer() {
     let spec = AppSpec::<u32>::without_init("Missing", (100.0, 100.0), |_: &u32, _: &mut Cx<u32>| el());
     let _ = App::new(spec).into_parts(None);
 }
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn init_send_overlaps_on_worker_thread_and_assembles_non_send_state_on_main_thread() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::sync::mpsc;
+
+    struct NonSendState {
+        prewarmed_len: usize,
+        worker_name: Option<String>,
+        worker_tid: std::thread::ThreadId,
+        finish_tid: std::thread::ThreadId,
+        local_rc: Rc<RefCell<usize>>,
+        bonus: usize,
+    }
+
+    let main_tid = std::thread::current().id();
+    let local_rc = Rc::new(RefCell::new(7usize));
+    let local_rc_finish = Rc::clone(&local_rc);
+    let (started_tx, started_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+
+    let spec = AppSpec::<NonSendState> {
+        scenes: &[("boost", |s| s.bonus += 10)],
+        ..AppSpec::without_init("InitSendOverlap", (200.0, 120.0), |_: &NonSendState, _: &mut Cx<NonSendState>| el())
+    };
+    let mut app = App::new(spec).init_send(
+        move || {
+            let cur = std::thread::current();
+            started_tx.send(()).expect("signal worker started");
+            release_rx.recv().expect("wait for main thread overlap check");
+            (vec![1u8; 64], cur.name().map(str::to_owned), cur.id())
+        },
+        move |(buf, worker_name, worker_tid)| NonSendState {
+            prewarmed_len: buf.len(),
+            worker_name,
+            worker_tid,
+            finish_tid: std::thread::current().id(),
+            local_rc: local_rc_finish,
+            bonus: 5,
+        },
+    );
+
+    assert!(!app.prewarm_init_is_running(), "init_send must start Cold before start_prewarm_init");
+    app.start_prewarm_init();
+    assert!(app.prewarm_init_is_running(), "start_prewarm_init must move state to Running");
+    // Second call is idempotent.
+    app.start_prewarm_init();
+    assert!(app.prewarm_init_is_running());
+
+    // Confirm the worker is actively executing in parallel with the main thread.
+    started_rx.recv().expect("worker ran before try_into_parts");
+    release_tx.send(()).expect("allow worker to finish");
+
+    let (_, state, _, _) = app.try_into_parts(Some("boost")).expect("valid scene resolves");
+    assert_eq!(state.prewarmed_len, 64);
+    assert_eq!(state.worker_name.as_deref(), Some("rune-app-init"));
+    assert_ne!(state.worker_tid, main_tid, "prewarm must execute on worker thread");
+    assert_eq!(state.finish_tid, main_tid, "finish must execute on main thread");
+    assert_eq!(*state.local_rc.borrow(), 7);
+    assert_eq!(state.bonus, 15, "--scene must apply after finish");
+}
+
+#[test]
+fn init_send_cold_stays_lazy_and_discards_before_join_on_invalid_scene() {
+    use std::sync::atomic::AtomicBool;
+
+    let prewarm_ran = Arc::new(AtomicBool::new(false));
+    let finish_ran = Arc::new(AtomicBool::new(false));
+    let p_flag = Arc::clone(&prewarm_ran);
+    let f_flag = Arc::clone(&finish_ran);
+
+    let spec = AppSpec::<u32>::without_init("ColdInvalid", (200.0, 120.0), |_: &u32, _: &mut Cx<u32>| el());
+    let err = App::new(spec)
+        .init_send(
+            move || {
+                p_flag.store(true, Ordering::SeqCst);
+                42u32
+            },
+            move |v| {
+                f_flag.store(true, Ordering::SeqCst);
+                v
+            },
+        )
+        .try_into_parts(Some("missing"));
+    assert!(err.is_err());
+    assert!(!prewarm_ran.load(Ordering::SeqCst), "Cold init_send must not run on invalid --scene");
+    assert!(!finish_ran.load(Ordering::SeqCst), "finish must not run on invalid --scene");
+
+    // Cold init_send with valid scene runs synchronously (headless / wasm32 path).
+    let spec_ok = AppSpec::<u32> {
+        scenes: &[("bump", |n| *n += 1)],
+        ..AppSpec::without_init("ColdValid", (200.0, 120.0), |_: &u32, _: &mut Cx<u32>| el())
+    };
+    let (_, state, _, _) = App::new(spec_ok)
+        .init_send(|| 41u32, |v| v)
+        .try_into_parts(Some("bump"))
+        .expect("cold init_send runs synchronously");
+    assert_eq!(*state, 42);
+
+    // Started (Running) init_send whose prewarm panics must be discarded cleanly on invalid --scene
+    // without joining or unwinding, and without invoking finish.
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let running_finish = Arc::new(AtomicBool::new(false));
+        let rf = Arc::clone(&running_finish);
+        let spec_run = AppSpec::<u32>::without_init("RunningInvalid", (200.0, 120.0), |_: &u32, _: &mut Cx<u32>| el());
+        let mut app = App::new(spec_run).init_send(
+            || -> u32 { panic!("prewarm panic must not be joined on invalid scene") },
+            move |v| {
+                rf.store(true, Ordering::SeqCst);
+                v
+            },
+        );
+        app.start_prewarm_init();
+        assert!(app.prewarm_init_is_running());
+        let err = app.try_into_parts(Some("missing"));
+        assert!(err.is_err());
+        assert!(!running_finish.load(Ordering::SeqCst));
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn init_send_propagates_prewarm_panic_on_join() {
+    use std::sync::atomic::AtomicBool;
+
+    let finish_ran = Arc::new(AtomicBool::new(false));
+    let f_flag = Arc::clone(&finish_ran);
+    let spec = AppSpec::<u32>::without_init("PanicProp", (200.0, 120.0), |_: &u32, _: &mut Cx<u32>| el());
+    let mut app = App::new(spec).init_send(
+        || -> u32 { panic!("prewarm boom") },
+        move |v| {
+            f_flag.store(true, Ordering::SeqCst);
+            v
+        },
+    );
+    app.start_prewarm_init();
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| app.try_into_parts(None)));
+    let payload = caught.expect_err("prewarm panic must propagate via resume_unwind");
+    let msg = payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("");
+    assert!(msg.contains("prewarm boom"), "unexpected panic payload: {msg:?}");
+    assert!(!finish_ran.load(Ordering::SeqCst), "finish must not run when prewarm panics");
+}

@@ -384,12 +384,16 @@ pub(crate) fn register_canonical_blob_with(
 }
 
 /// Initializes the process-wide shared default font collection (`SharedDefaultFonts::global()`)
-/// on the calling thread so the first window's `TextSystem::for_window` hits an already-warmed
-/// `OnceLock`.
+/// on the calling thread, publishing `Regular400` first so `TextSystem::for_window` unblocks
+/// immediately and then inflating `Medium500` / `SemiBold600` off-thread into the shared store.
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[doc(hidden)]
 pub fn warm_default_fonts() {
-    let _ = crate::system::shared_fonts::SharedDefaultFonts::global();
+    let shared = crate::system::shared_fonts::SharedDefaultFonts::global();
+    #[cfg(any(test, feature = "embedded-fonts"))]
+    shared.warm_remaining_bundled_inter();
+    #[cfg(not(any(test, feature = "embedded-fonts")))]
+    let _ = shared;
 }
 
 /// Initializes the process-wide shared font collection for `fonts` (`SharedDefaultFonts::global()`
@@ -400,7 +404,7 @@ pub fn warm_default_fonts() {
 #[doc(hidden)]
 pub fn warm_fonts(fonts: &'static [&'static [u8]]) {
     if fonts.is_empty() {
-        let _ = crate::system::shared_fonts::SharedDefaultFonts::global();
+        warm_default_fonts();
     } else {
         let _ = crate::system::shared_fonts::SharedDefaultFonts::for_custom(fonts);
     }
