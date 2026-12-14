@@ -179,6 +179,7 @@ impl RuntimeCore {
 
     /// Whether layout callbacks, a drawn-rect live write, or a pending commit/relayout are
     /// waiting for another pass. Used by headless `--settle` to stop early once layout settles.
+    #[cfg(any(feature = "tooling", feature = "devtools", debug_assertions, test))]
     pub(crate) fn layout_settle_pending(&self) -> bool {
         self.needs_commit()
             || self.commit.relayout
@@ -207,6 +208,7 @@ impl RuntimeCore {
 
     /// Runs up to `max_passes` zero-dt passes while [`Self::layout_settle_pending`] holds,
     /// returning the passes run and the latest animating flag.
+    #[cfg(any(feature = "tooling", feature = "devtools", debug_assertions, test))]
     pub(crate) fn settle_layout_passes(
         &mut self,
         app: &mut dyn AppDriver,
