@@ -79,7 +79,7 @@ mod core_formats_tests;
 mod derive;
 #[cfg(test)]
 mod depth_msaa_tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "metal-wgsl-compiler"))]
 mod derive_tests;
 mod device;
 mod encode;

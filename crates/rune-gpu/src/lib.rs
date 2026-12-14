@@ -35,7 +35,7 @@ pub mod metal;
 pub mod mipmap;
 #[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
 mod msl_version;
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(all(test, not(target_arch = "wasm32"), any(not(target_vendor = "apple"), feature = "metal-wgsl-compiler")))]
 mod naga_override_tests;
 #[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
 mod pace_state;

@@ -22,6 +22,7 @@ use super::shader::{ShaderStage, WgslCompilerHooks, missing_wgsl_compiler_error,
 use super::shader::ShaderModule;
 
 /// An entry point a layout is derived from.
+#[cfg_attr(not(feature = "metal-wgsl-compiler"), allow(dead_code))]
 pub(super) struct Use<'a> {
     pub(super) module: &'a wgpu::ShaderModule,
     pub(super) entry: Option<&'a str>,

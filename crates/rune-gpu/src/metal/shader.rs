@@ -353,6 +353,7 @@ impl Ir {
         &self.source
     }
 
+    #[cfg(feature = "metal-wgsl-compiler")]
     pub(super) fn try_parsed(&self) -> Result<&ParsedIr, String> {
         self.try_parsed_with(wgsl_compiler_hooks())
     }

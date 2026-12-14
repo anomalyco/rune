@@ -3,6 +3,7 @@ use objc2_metal::{MTLCounterSamplingPoint, MTLCounterSet, MTLDevice};
 use super::bench::{clear, gpu};
 use super::instance;
 
+#[cfg(feature = "wgpu-metal-fallback")]
 fn wgpu_metal() -> (wgpu::Device, wgpu::Queue) {
     let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
     descriptor.backends = wgpu::Backends::METAL;
@@ -57,6 +58,7 @@ fn read(device: &wgpu::Device, buffer: &wgpu::Buffer) -> Vec<u8> {
     out
 }
 
+#[cfg(all(feature = "metal-wgsl-compiler", feature = "wgpu-metal-fallback"))]
 const STEP: &str = r#"
 struct U { scale: vec4<f32> };
 @group(0) @binding(0) var<uniform> u: U;
@@ -79,6 +81,7 @@ const H: u32 = 32;
 
 /// Two dispatches in one pass, the second reading what the first stored, through a dynamic
 /// uniform offset, a runtime-sized storage array, a storage texture and storage atomics.
+#[cfg(all(feature = "metal-wgsl-compiler", feature = "wgpu-metal-fallback"))]
 fn steps(device: &wgpu::Device, queue: &wgpu::Queue) -> (Vec<u8>, Vec<u8>) {
     use wgpu::{BufferUsages as B, ShaderStages as S, TextureUsages as T};
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("step"), source: wgpu::ShaderSource::Wgsl(STEP.into()) });
@@ -139,6 +142,7 @@ fn steps(device: &wgpu::Device, queue: &wgpu::Queue) -> (Vec<u8>, Vec<u8>) {
 }
 
 /// `f32` to IEEE half bits, for values in [0, 1].
+#[cfg(all(feature = "metal-wgsl-compiler", feature = "wgpu-metal-fallback"))]
 fn half_bits(v: f32) -> u16 {
     if v == 0.0 { return 0 }
     let bits = v.to_bits();
@@ -147,6 +151,7 @@ fn half_bits(v: f32) -> u16 {
     if exp <= 0 { 0 } else { ((exp as u32) << 10 | mantissa) as u16 }
 }
 
+#[cfg(all(feature = "metal-wgsl-compiler", feature = "wgpu-metal-fallback"))]
 #[test]
 fn compute_matches_wgpus_bit_for_bit() {
     let (device, queue) = gpu();
@@ -190,6 +195,7 @@ fn new_textures_read_as_zero() {
     assert!(read(&device, &out).iter().all(|&b| b == 0), "a new texture's last layer and mip read as zero");
 }
 
+#[cfg(feature = "metal-wgsl-compiler")]
 #[test]
 #[cfg_attr(target_abi = "sim", ignore = "the iOS simulator samples no GPU counters")]
 fn passes_sample_timestamps_at_their_boundaries() {
@@ -246,6 +252,7 @@ fn passes_sample_timestamps_at_their_boundaries() {
     assert!(ms < 100.0, "a noop dispatch and a clear take well under 100 ms, not {ms} ms");
 }
 
+#[cfg(all(feature = "metal-wgsl-compiler", feature = "wgpu-metal-fallback"))]
 const WORKGROUP: &str = r#"
 @group(0) @binding(0) var<storage, read> input: array<u32>;
 @group(0) @binding(1) var<storage, read_write> output: array<u32>;
@@ -279,6 +286,7 @@ fn gather(@builtin(local_invocation_index) li: u32, @builtin(workgroup_id) wid: 
 
 /// Runs `WORKGROUP` once after switching from a pipeline with no workgroup memory in the same pass,
 /// and once in a fresh compute pass on the same encoder.
+#[cfg(all(feature = "metal-wgsl-compiler", feature = "wgpu-metal-fallback"))]
 fn run_workgroup(device: &wgpu::Device, queue: &wgpu::Queue) -> (Vec<u32>, Vec<u32>) {
     use wgpu::{BufferUsages as B, ShaderStages as S};
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -371,6 +379,7 @@ fn run_workgroup(device: &wgpu::Device, queue: &wgpu::Queue) -> (Vec<u32>, Vec<u
     )
 }
 
+#[cfg(all(feature = "metal-wgsl-compiler", feature = "wgpu-metal-fallback"))]
 #[test]
 fn workgroup_memory_matches_wgpus_bit_for_bit() {
     let (device, queue) = gpu();
@@ -504,18 +513,22 @@ fn run_field(device: &wgpu::Device, queue: &wgpu::Queue) -> Vec<u8> {
 fn precompiled_field_pipeline_binds_workgroup_memory() {
     let (device, queue) = gpu();
     let got = run_field(&device, &queue);
-    let (wgpu_device, wgpu_queue) = wgpu_metal();
-    let want = run_field(&wgpu_device, &wgpu_queue);
     // Texel (23, 19) is device px (47, 39), inside [8..88, 8..72] r=12: exact distance -31.0 (f16 0xCFC0).
     let at = 19 * 512 + 23 * 8;
     let center_x = u16::from_le_bytes([got[at], got[at + 1]]);
     assert_eq!(center_x, 0xCFC0, "centre of occluder must hold -31.0 (0xCFC0), not CLAMP 256.0 (0x5C00)");
-    for y in 0..40usize {
-        let row = y * 512..y * 512 + 48 * 8;
-        assert_eq!(&got[row.clone()], &want[row], "field row {y} differs from wgpu");
+    #[cfg(feature = "wgpu-metal-fallback")]
+    {
+        let (wgpu_device, wgpu_queue) = wgpu_metal();
+        let want = run_field(&wgpu_device, &wgpu_queue);
+        for y in 0..40usize {
+            let row = y * 512..y * 512 + 48 * 8;
+            assert_eq!(&got[row.clone()], &want[row], "field row {y} differs from wgpu");
+        }
     }
 }
 
+#[cfg(all(feature = "metal-wgsl-compiler", feature = "wgpu-metal-fallback"))]
 const INDIRECT_PRODUCER: &str = r#"
 @group(0) @binding(0) var<storage, read_write> args: array<u32>;
 
@@ -532,6 +545,7 @@ fn emit_args() {
 }
 "#;
 
+#[cfg(all(feature = "metal-wgsl-compiler", feature = "wgpu-metal-fallback"))]
 const INDIRECT_CONSUMER: &str = r#"
 @group(0) @binding(0) var<storage, read> weights: array<u32>;
 @group(0) @binding(1) var<storage, read_write> out: array<atomic<u32>>;
@@ -546,6 +560,7 @@ fn consume(@builtin(global_invocation_id) id: vec3<u32>) {
 
 /// Exercises GPU-written indirect dispatch args at a non-zero offset, a zero-workgroup indirect
 /// dispatch, and back-to-back CPU-updated indirect submissions.
+#[cfg(all(feature = "metal-wgsl-compiler", feature = "wgpu-metal-fallback"))]
 fn run_indirect(device: &wgpu::Device, queue: &wgpu::Queue) -> Vec<u32> {
     use wgpu::{BufferUsages as B, ShaderStages as S};
     let prod_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -663,6 +678,7 @@ fn run_indirect(device: &wgpu::Device, queue: &wgpu::Queue) -> Vec<u32> {
     bytemuck::cast_slice(&read(device, &readback)).to_vec()
 }
 
+#[cfg(all(feature = "metal-wgsl-compiler", feature = "wgpu-metal-fallback"))]
 #[test]
 fn indirect_dispatch_matches_wgpus_bit_for_bit() {
     let (device, queue) = gpu();
@@ -680,6 +696,7 @@ fn indirect_dispatch_matches_wgpus_bit_for_bit() {
     assert_eq!(got, want, "indirect dispatch output differs from wgpu");
 }
 
+#[cfg(feature = "metal-wgsl-compiler")]
 #[test]
 fn indirect_dispatch_validation_captures_errors() {
     use wgpu::BufferUsages as B;
@@ -723,6 +740,7 @@ fn indirect_dispatch_validation_captures_errors() {
 
 /// A compute pipeline that fails to build inside an error scope is captured there rather than
 /// panicking, and a pass that sets it dispatches nothing until a valid pipeline is set again.
+#[cfg(feature = "metal-wgsl-compiler")]
 #[test]
 fn error_scope_captures_a_broken_compute_pipeline_and_its_pass_skips_it() {
     use wgpu::{BufferUsages as B, ShaderStages as S};
@@ -768,6 +786,7 @@ fn error_scope_captures_a_broken_compute_pipeline_and_its_pass_skips_it() {
     assert_eq!(read(&device, &back), 2u32.to_ne_bytes(), "two valid dispatches ran, the broken one none");
 }
 
+#[cfg(feature = "wgpu-metal-fallback")]
 #[test]
 fn limits_are_the_devices_own() {
     let ours = pollster::block_on(instance().request_adapter(&Default::default())).unwrap().limits();
