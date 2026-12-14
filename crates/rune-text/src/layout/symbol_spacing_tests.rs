@@ -454,3 +454,447 @@ fn bitmap_keycaps_with_narrow_outline_and_wider_strike_keep_clear_ink_gap() {
         clusters[1].0
     );
 }
+
+/// Reference full-scan `merge_symbol_spacing` evaluating `glyph_x_bounds` on every non-whitespace
+/// cluster on every line, used to verify bit-identical output of the lazy implementation.
+fn reference_merge_symbol_spacing(
+    layout: &parley::Layout<crate::Ink>,
+    text: &str,
+    scale: f32,
+    exact: &mut Vec<(std::ops::Range<usize>, f32)>,
+    base_at: impl Fn(usize) -> f32,
+) {
+    use skrifa::Tag;
+
+    use super::{MIN_SYMBOL_GAP_EM, OVERLAP_EPS_PX, glyph_x_bounds, has_whitespace_between};
+
+    if text.is_ascii()
+        || !scale.is_finite()
+        || scale <= 0.0
+        || !text.chars().any(crate::fonts::fallback::is_collision_guarded_symbol)
+    {
+        return;
+    }
+    let mut clusters: Vec<(std::ops::Range<usize>, f32, f32, f32, bool)> = Vec::new();
+    let mut extras: Vec<(std::ops::Range<usize>, f32)> = Vec::new();
+    for line in layout.lines() {
+        clusters.clear();
+        for item in line.items() {
+            let PositionedLayoutItem::GlyphRun(glyph_run) = item else { continue };
+            let run = glyph_run.run();
+            let font_size = run.font_size();
+            if crate::is_hidden_size(font_size) || font_size <= 0.0 {
+                continue;
+            }
+            let font = run.font();
+            let Ok(font_ref) = FontRef::from_index(font.data.as_ref(), font.index) else {
+                continue;
+            };
+            let coords: Vec<NormalizedCoord> = run
+                .normalized_coords()
+                .iter()
+                .map(|c| NormalizedCoord::from_bits(c.to_bits()))
+                .collect();
+            let outlines = font_ref.outline_glyphs();
+            let has_colr = font_ref.table_data(Tag::new(b"COLR")).is_some();
+            let has_bitmap = font_ref.table_data(Tag::new(b"sbix")).is_some()
+                || font_ref.table_data(Tag::new(b"CBDT")).is_some();
+            let mut pen_x = glyph_run.offset();
+            for cl in run.visual_clusters() {
+                let range = cl.text_range();
+                let adv = cl.advance();
+                let slice = text.get(range.clone()).unwrap_or_default();
+                let is_ws = slice.is_empty() || slice.chars().all(char::is_whitespace);
+                let mut ink_left = f32::INFINITY;
+                let mut ink_right = f32::NEG_INFINITY;
+                let mut gx = pen_x;
+                if !is_ws {
+                    for g in cl.glyphs() {
+                        if let Some((x_min, x_max)) = glyph_x_bounds(
+                            &font_ref,
+                            &outlines,
+                            g.id,
+                            font_size,
+                            &coords,
+                            has_colr,
+                            has_bitmap,
+                        ) {
+                            ink_left = ink_left.min(gx + g.x + x_min);
+                            ink_right = ink_right.max(gx + g.x + x_max);
+                        }
+                        gx += g.advance;
+                    }
+                }
+                pen_x += adv;
+                if !is_ws && ink_left.is_finite() && ink_right.is_finite() && ink_left < ink_right {
+                    clusters.push((
+                        range,
+                        ink_left,
+                        ink_right,
+                        font_size,
+                        slice.chars().any(crate::fonts::fallback::is_collision_guarded_symbol),
+                    ));
+                }
+            }
+        }
+        for pair in clusters.windows(2) {
+            let (a, b) = (&pair[0], &pair[1]);
+            if (!a.4 && !b.4)
+                || a.0.is_empty()
+                || a.0 == b.0
+                || !text.is_char_boundary(a.0.start)
+                || !text.is_char_boundary(a.0.end)
+                || has_whitespace_between(text, &a.0, &b.0)
+            {
+                continue;
+            }
+            let min_gap = (MIN_SYMBOL_GAP_EM * a.3.min(b.3)).max(1.0);
+            let overlap = (a.2 + min_gap) - b.1;
+            if overlap > OVERLAP_EPS_PX {
+                let current = exact
+                    .iter()
+                    .rev()
+                    .find(|(r, _)| r.contains(&a.0.start))
+                    .map_or_else(|| base_at(a.0.start), |(_, v)| *v);
+                extras.push((a.0.clone(), current + overlap / scale));
+            }
+        }
+    }
+    if !extras.is_empty() {
+        exact.extend(extras);
+    }
+}
+
+#[test]
+fn streaming_run_mark_y_matches_reference_across_ltr_rtl_and_emitters() {
+    use super::RunMarkY;
+
+    let mut ts_plex = TextSystem::with_config(
+        crate::FontConfig::new()
+            .fonts(&[PLEX])
+            .families("IBM Plex Mono", "IBM Plex Mono")
+            .system_fonts(false),
+    );
+    let mut ts_arabic = TextSystem::with_config(
+        crate::FontConfig::new()
+            .with_font(make_mkmk_free_arabic_plex())
+            .families("IBM Plex Mono", "IBM Plex Mono")
+            .system_fonts(false),
+    );
+    let style = TextStyle::new(14.0, 400.0).mono();
+    let samples: &[(&str, bool, bool)] = &[
+        ("Hello world — ordinary prose 123", false, false),
+        ("e\u{0301} a\u{0308}", false, false),
+        ("a\u{0308}\u{0304}", false, true),
+        ("\u{00E4}\u{0304}", false, true),
+        ("a\u{0323}\u{0327}", false, false),
+        ("hello\u{200B}world\u{200D}test\u{FE0F}end", false, false),
+        ("line1\r\nline2\rline3", false, false),
+        ("\u{202E}a\u{0308}\u{0304}\u{202C}", false, false),
+        ("\u{202E}\u{00E4}\u{0304}\u{202C}", false, false),
+        ("\u{0628}\u{064E}\u{0651}", true, true),
+    ];
+
+    let mut direct = Vec::new();
+    let mut cached = Vec::new();
+    let mut path_glyphs = Vec::new();
+    for &(sample, use_arabic, check_path_ys) in samples {
+        let ts = if use_arabic { &mut ts_arabic } else { &mut ts_plex };
+        let layout = ts.layout_rich(sample, &[], style, 1.5, None);
+        let mut line0_expected_ys = Vec::new();
+        for (li, line) in layout.lines().enumerate() {
+            for item in line.items() {
+                let PositionedLayoutItem::GlyphRun(gr) = item else { continue };
+                let reference = run_mark_y_offsets(&gr);
+                let mut mark_y = RunMarkY::new(&gr);
+                let mut streamed = Vec::new();
+                let mut expected = Vec::new();
+                for (gi, g) in gr.glyphs().enumerate() {
+                    streamed.push(mark_y.next_y(&gr, g).to_bits());
+                    let exp = reference.as_ref().and_then(|ys| ys.get(gi).copied()).unwrap_or(g.y);
+                    expected.push(exp.to_bits());
+                    if li == 0 {
+                        line0_expected_ys.push(exp);
+                    }
+                }
+                assert_eq!(streamed, expected, "RunMarkY mismatch vs run_mark_y_offsets on {sample:?}");
+            }
+        }
+        direct.clear();
+        cached.clear();
+        ts.glyphs_in_lines(&layout, 0..layout.len(), [0.0, 0.0], 1.0, false, &mut direct);
+        ts.glyphs_in_lines_cached(&layout, 0..layout.len(), [0.0, 0.0], 1.0, false, &mut cached);
+        assert_eq!(direct.len(), cached.len(), "direct vs cached quad count mismatch on {sample:?}");
+        for (d, c) in direct.iter().zip(&cached) {
+            assert_eq!(
+                d.rect.map(f32::to_bits),
+                c.rect.map(f32::to_bits),
+                "direct vs cached quad rect mismatch on {sample:?}"
+            );
+        }
+        ts.path_glyphs_for_layout(&layout, 1.0, &mut path_glyphs);
+        if check_path_ys {
+            assert_eq!(path_glyphs.len(), line0_expected_ys.len(), "path glyph count on {sample:?}");
+            for (pg, exp_y) in path_glyphs.iter().zip(&line0_expected_ys) {
+                assert_eq!(
+                    pg.pen_offset[1].to_bits(),
+                    exp_y.to_bits(),
+                    "path glyph y offset mismatch on {sample:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn run_mark_y_avoids_outline_bounds_on_ordinary_text_and_invisible_controls() {
+    use super::{glyph_bounds_calls, reset_glyph_bounds_calls};
+    use crate::fonts::system_fonts::tests::make_test_font;
+
+    let chars: Vec<char> = ('\u{0001}'..='\u{0003}')
+        .chain(' '..='~')
+        .chain(['é', 'ü', '—', '日', '本', '語', 'の', '直', '骨', '角', '😀', '🎉', '🚀'])
+        .collect();
+    let font = make_test_font("MarkYPerfTest", &chars, false);
+    let mut ts = TextSystem::with_config(
+        crate::FontConfig::new()
+            .with_font(font)
+            .families("MarkYPerfTest", "MarkYPerfTest")
+            .system_fonts(false),
+    );
+    let style = TextStyle::new(14.0, 400.0);
+    let all = f32::NEG_INFINITY..f32::INFINITY;
+    let mut quads = Vec::new();
+
+    for sample in [
+        "The quick brown fox jumps over the lazy dog — café résumé.".repeat(6),
+        "日本語のテスト 直骨角 ".repeat(12),
+        "😀🎉🚀 ".repeat(20),
+        "Hello\r\nworld\r\nordinary lines\r\n".repeat(6),
+        "\u{200B}Leading invisible control followed by ordinary prose".to_string(),
+    ] {
+        let layout = ts.layout_rich(&sample, &[], style, 1.5, None);
+        quads.clear();
+        reset_glyph_bounds_calls();
+        ts.glyphs_in_lines(&layout, 0..layout.len(), [0.0, 0.0], 1.0, false, &mut quads);
+        assert_eq!(glyph_bounds_calls(), 0, "glyphs_in_lines inspected outlines on {sample:?}");
+
+        quads.clear();
+        reset_glyph_bounds_calls();
+        ts.glyphs_in_band_cached(&layout, [0.0, 0.0], 1.0, false, all.clone(), &mut quads);
+        assert_eq!(glyph_bounds_calls(), 0, "glyphs_in_band_cached inspected outlines on {sample:?}");
+    }
+
+    // Mid-run invisible zero-advance controls (`U+200B`, `U+200D`, `U+FE0F`, `\r`) in real
+    // IBM Plex Mono (where the space glyph has an empty outline) must never trigger outline
+    // inspection on the surrounding 250 base glyphs (at most 1 cached empty-gid probe per run,
+    // and 0 on cached replay).
+    let mut ts_plex = TextSystem::with_config(
+        crate::FontConfig::new()
+            .fonts(&[PLEX])
+            .families("IBM Plex Mono", "IBM Plex Mono")
+            .system_fonts(false),
+    );
+    let with_controls = format!(
+        "{}\u{200B}{}\u{200D}{}\u{FE0F}{}\r\n{}",
+        "a".repeat(50),
+        "b".repeat(50),
+        "c".repeat(50),
+        "d".repeat(50),
+        "e".repeat(50),
+    );
+    let layout = ts_plex.layout_rich(&with_controls, &[], style.mono(), 1.5, None);
+    quads.clear();
+    reset_glyph_bounds_calls();
+    ts_plex.glyphs_in_lines(&layout, 0..layout.len(), [0.0, 0.0], 1.0, false, &mut quads);
+    assert!(
+        glyph_bounds_calls() <= 1,
+        "mid-run invisible controls must not evaluate base outlines: got {}",
+        glyph_bounds_calls()
+    );
+    quads.clear();
+    reset_glyph_bounds_calls();
+    ts_plex.glyphs_in_band_cached(&layout, [0.0, 0.0], 1.0, false, all.clone(), &mut quads);
+    assert!(glyph_bounds_calls() <= 1);
+    quads.clear();
+    reset_glyph_bounds_calls();
+    ts_plex.glyphs_in_band_cached(&layout, [0.0, 0.0], 1.0, false, all, &mut quads);
+    assert_eq!(glyph_bounds_calls(), 0, "cached replay must do 0 outline calls");
+}
+
+#[test]
+fn merge_symbol_spacing_skips_prose_and_matches_reference_lazily() {
+    use super::{glyph_bounds_calls, merge_symbol_spacing, reset_glyph_bounds_calls};
+    use crate::fonts::system_fonts::tests::make_test_font;
+
+    let chars: Vec<char> = ('\u{0001}'..='\u{0003}')
+        .chain(' '..='~')
+        .chain(['⌘', '✓', '→', '≥', '✅', '“', '”', '‘', '’', '—', '•', '…', 'é'])
+        .collect();
+    let font = make_test_font("GuardPerfTest", &chars, false);
+    let mut ts = TextSystem::with_config(
+        crate::FontConfig::new()
+            .with_font(font)
+            .families("GuardPerfTest", "GuardPerfTest")
+            .system_fonts(false),
+    );
+    let style = TextStyle::new(14.0, 400.0);
+
+    // 1. 500+ char non-ASCII prose with smart quotes, dashes, and bullets -> 0 glyph_bounds calls.
+    let prose = "“Hello” — ‘world’ • café… ".repeat(24);
+    assert!(prose.chars().count() >= 500);
+    reset_glyph_bounds_calls();
+    let _ = ts.layout_rich(&prose, &[], style, 1.5, Some(220.0));
+    assert_eq!(glyph_bounds_calls(), 0, "non-ASCII prose must not inspect glyph outlines");
+
+    // 2. 500+ char prose with whitespace-isolated `→`, `≥`, `✅` -> 0 glyph_bounds calls.
+    let isolated = "alpha → beta ≥ gamma ✅ delta ".repeat(20);
+    assert!(isolated.chars().count() >= 500);
+    reset_glyph_bounds_calls();
+    let _ = ts.layout_rich(&isolated, &[], style, 1.5, Some(220.0));
+    assert_eq!(glyph_bounds_calls(), 0, "whitespace-isolated symbols must not inspect outlines");
+
+    // 3. 500+ char paragraph with one non-isolated pair -> <= 3 glyph_bounds calls and bit-exact
+    // parity against the naive full-scan reference.
+    let tail = "ordinary prose words without guarded symbols ".repeat(12);
+    for sample in [format!("Press ⌘K {tail}"), format!("[✓] Completed {tail}")] {
+        assert!(sample.chars().count() >= 500);
+        reset_glyph_bounds_calls();
+        let layout = ts.layout_rich(&sample, &[], style, 1.5, Some(220.0));
+        let calls = glyph_bounds_calls();
+        assert!(
+            calls <= 3,
+            "expected <= 3 glyph_bounds calls for single guarded pair in 500+ chars, got {calls}"
+        );
+
+        let mut actual = Vec::new();
+        let mut expected = Vec::new();
+        merge_symbol_spacing(&layout, &sample, 1.5, &mut actual, |_| 0.0);
+        reference_merge_symbol_spacing(&layout, &sample, 1.5, &mut expected, |_| 0.0);
+        assert_eq!(actual.len(), expected.len(), "adjustment count mismatch for {sample:?}");
+        for (a, e) in actual.iter().zip(&expected) {
+            assert_eq!(a.0, e.0);
+            assert_eq!(a.1.to_bits(), e.1.to_bits());
+        }
+    }
+
+    // 4. Multi-symbol adjacent math run in IBM Plex Mono matches reference bit-for-bit.
+    let mut ts_plex = TextSystem::new_local(&[PLEX], ("IBM Plex Mono", "IBM Plex Mono"));
+    let math = "∑∫√∞≠≤≥→";
+    let layout = ts_plex.layout_rich(math, &[], TextStyle::new(13.0, 400.0).mono(), 1.5, None);
+    let mut actual = Vec::new();
+    let mut expected = Vec::new();
+    merge_symbol_spacing(&layout, math, 1.5, &mut actual, |_| 0.0);
+    reference_merge_symbol_spacing(&layout, math, 1.5, &mut expected, |_| 0.0);
+    assert_eq!(actual.len(), expected.len());
+    for (a, e) in actual.iter().zip(&expected) {
+        assert_eq!(a.0, e.0);
+        assert_eq!(a.1.to_bits(), e.1.to_bits());
+    }
+}
+
+#[test]
+fn text_scan_flags_guarded_symbol_has_zero_false_negatives() {
+    let mut buf = [0u8; 4];
+    for cp in 0u32..=0x10_FFFF {
+        let Some(ch) = char::from_u32(cp) else { continue };
+        if crate::fonts::fallback::is_collision_guarded_symbol(ch) {
+            let s = ch.encode_utf8(&mut buf);
+            assert!(
+                crate::layout::shape::prepare::TextScanFlags::scan(s).may_have_guarded_symbol,
+                "TextScanFlags::may_have_guarded_symbol missed U+{cp:04X}"
+            );
+        }
+    }
+    for ch in ['“', '”', '‘', '’', '–', '—', '…', '•', '€', 'é', '日', '😀'] {
+        let s = ch.encode_utf8(&mut buf);
+        assert!(
+            !crate::layout::shape::prepare::TextScanFlags::scan(s).may_have_guarded_symbol,
+            "unexpected guarded-symbol flag for U+{:04X}",
+            ch as u32
+        );
+    }
+}
+
+#[test]
+fn run_mark_y_matches_reference_under_negative_tracking() {
+    use super::{RunMarkY, glyph_bounds_calls, reset_glyph_bounds_calls};
+
+    let mut ts = TextSystem::with_config(
+        crate::FontConfig::new()
+            .fonts(&[PLEX])
+            .families("IBM Plex Mono", "IBM Plex Mono")
+            .system_fonts(false),
+    );
+    let neg_style = TextStyle::new(14.0, 400.0).mono().tracking(-20.0);
+
+    // 1. Ordinary text under negative tracking (`g.advance < 0.0`) must treat every glyph as a
+    // base glyph, matching `run_mark_y_offsets` (`None`) with 0 `glyph_bounds` calls.
+    let layout = ts.layout_rich("abcd", &[], neg_style, 1.5, None);
+    let mut saw_negative_advance = false;
+    reset_glyph_bounds_calls();
+    for line in layout.lines() {
+        for item in line.items() {
+            let PositionedLayoutItem::GlyphRun(gr) = item else { continue };
+            let mut mark_y = RunMarkY::new(&gr);
+            for g in gr.glyphs() {
+                if g.advance < 0.0 {
+                    saw_negative_advance = true;
+                }
+                assert_eq!(mark_y.next_y(&gr, g).to_bits(), g.y.to_bits());
+            }
+            assert!(run_mark_y_offsets(&gr).is_none());
+        }
+    }
+    assert!(saw_negative_advance, "expected negative glyph advance under -20.0 tracking");
+    assert_eq!(glyph_bounds_calls(), 0, "negative-advance base glyphs must not invoke glyph_bounds");
+
+    // 2. Stacked marks following a negatively-tracked base glyph match `run_mark_y_offsets`.
+    let stacked = ts.layout_rich("a\u{0308}\u{0304}b", &[], neg_style, 1.5, None);
+    for line in stacked.lines() {
+        for item in line.items() {
+            let PositionedLayoutItem::GlyphRun(gr) = item else { continue };
+            let reference = run_mark_y_offsets(&gr);
+            let mut mark_y = RunMarkY::new(&gr);
+            let streamed: Vec<u32> = gr.glyphs().map(|g| mark_y.next_y(&gr, g).to_bits()).collect();
+            let expected: Vec<u32> = gr
+                .glyphs()
+                .enumerate()
+                .map(|(gi, g)| reference.as_ref().and_then(|ys| ys.get(gi).copied()).unwrap_or(g.y).to_bits())
+                .collect();
+            assert_eq!(streamed, expected, "RunMarkY mismatch under negative tracking with stacked marks");
+        }
+    }
+}
+
+#[test]
+fn guarded_symbol_followed_by_space_combining_mark_is_not_skipped() {
+    use super::{guarded_symbol_span, merge_symbol_spacing};
+
+    let sample = "\u{2192} \u{0301}";
+    assert_eq!(
+        guarded_symbol_span(sample),
+        Some(0..'\u{2192}'.len_utf8()),
+        "space + combining mark after guarded symbol must not be treated as whitespace-isolated"
+    );
+
+    let mut ts = TextSystem::with_config(
+        crate::FontConfig::new()
+            .fonts(&[PLEX])
+            .families("IBM Plex Mono", "IBM Plex Mono")
+            .system_fonts(false),
+    );
+    let style = TextStyle::new(14.0, 400.0).mono();
+    for text in [sample, " \u{2192} \u{0301} "] {
+        let layout = ts.layout_rich(text, &[], style, 1.5, None);
+        let mut actual = Vec::new();
+        let mut expected = Vec::new();
+        merge_symbol_spacing(&layout, text, 1.5, &mut actual, |_| 0.0);
+        reference_merge_symbol_spacing(&layout, text, 1.5, &mut expected, |_| 0.0);
+        assert_eq!(actual.len(), expected.len(), "count mismatch for {text:?}");
+        for (a, e) in actual.iter().zip(&expected) {
+            assert_eq!(a.0, e.0);
+            assert_eq!(a.1.to_bits(), e.1.to_bits());
+        }
+    }
+}
