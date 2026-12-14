@@ -910,3 +910,48 @@ fn shelf_working_set_stays_resident_without_eviction_and_rest_reclaims_cold_page
     assert!(atlas.active_pages() <= 2, "rest() must shrink active pages to <= 2, got {}", atlas.active_pages());
     assert!(atlas.total_bytes() <= 8 * 1024 * 1024, "rest() must reclaim cold page bytes, got {}", atlas.total_bytes());
 }
+
+#[test]
+fn second_and_subsequent_shelf_pages_start_full_while_page_zero_starts_small() {
+    let mut atlas = ImageAtlas::default();
+    atlas.set_backing(Backing::Gpu);
+
+    // Page 0 starts compact at `IMAGE_PAGE_START_ROWS` (64 rows = 256 KiB) for small apps.
+    let icon = Pixels::new();
+    icon.set(64, 64, [12, 34, 56, 255].repeat(64 * 64));
+    let first = atlas.place(&icon, [64.0; 2]).unwrap();
+    assert_eq!(first.page, 0);
+    assert_eq!(atlas.pages[0].height, IMAGE_PAGE_START_ROWS);
+
+    // On a heavy image atlas where page 0 is full (`4 x 512x512` = 1024x1024), a small 64x64
+    // spill onto page 1 allocates directly at `IMAGE_ATLAS_SIZE` rows (1024), not 64 rows.
+    let mut heavy = ImageAtlas::default();
+    heavy.set_backing(Backing::Gpu);
+    let fillers: Vec<Pixels> = (0..4u8)
+        .map(|i| {
+            let p = Pixels::new();
+            p.set(512, 512, [i, 80, 160, 255].repeat(512 * 512));
+            p
+        })
+        .collect();
+    for p in &fillers {
+        assert_eq!(heavy.place(p, [512.0; 2]).unwrap().page, 0);
+    }
+    let spill = Pixels::new();
+    spill.set(64, 64, [90, 120, 150, 255].repeat(64 * 64));
+    let placed_spill = heavy.place(&spill, [64.0; 2]).unwrap();
+    assert_eq!(placed_spill.page, 1);
+    assert_eq!(
+        heavy.pages[1].height,
+        IMAGE_ATLAS_SIZE,
+        "2nd+ shelf page must start directly at IMAGE_ATLAS_SIZE rows to avoid realloc spikes",
+    );
+
+    // Rest drops unshown trailing pages and shrinks page 0 down to its remaining live rows.
+    heavy.end_frame();
+    let _ = heavy.place(&fillers[0], [512.0; 2]).unwrap();
+    heavy.end_frame();
+    heavy.rest();
+    assert_eq!(heavy.pages.len(), 1);
+    assert_eq!(heavy.pages[0].height, 512);
+}

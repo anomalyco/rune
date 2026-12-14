@@ -28,7 +28,7 @@ fn unfocused_arm_scroll_primes_allocates_and_expires_after_2s_idle() {
 
     // Non-scroll `Arm` stays suppressed while unfocused.
     assert_eq!(
-        st.step_with_clock(RetainedEvent::Arm { spec: s, armed_pixels: 4096 }, policy, || at(3_000)).0,
+        st.step_with_clock(RetainedEvent::Arm { spec: s, armed_pixels: 4096, synthetic_present: false }, policy, || at(3_000)).0,
         RetainedEffect::None
     );
     assert!(matches!(st, RetainedState::ColdUnfocused { .. }));
@@ -169,7 +169,7 @@ fn unfocused_suppression_reports_unfocused_reason_and_skips_surface_forces_whole
         "apple tbdr size",
     );
     assert_eq!(
-        st.step_with_clock(RetainedEvent::Arm { spec: s, armed_pixels: 4096 }, policy, || start + Duration::from_secs(3)).0,
+        st.step_with_clock(RetainedEvent::Arm { spec: s, armed_pixels: 4096, synthetic_present: false }, policy, || start + Duration::from_secs(3)).0,
         RetainedEffect::None,
     );
 

@@ -12,11 +12,11 @@ fn spec(size: (u32, u32), format: wgpu::TextureFormat, needs_blit: bool) -> Reta
 }
 
 fn arm(spec: RetainedSpec) -> RetainedEvent {
-    RetainedEvent::Arm { spec, armed_pixels: 128 }
+    RetainedEvent::Arm { spec, armed_pixels: 128, synthetic_present: false }
 }
 
 fn arm_px(spec: RetainedSpec, armed_pixels: u64) -> RetainedEvent {
-    RetainedEvent::Arm { spec, armed_pixels }
+    RetainedEvent::Arm { spec, armed_pixels, synthetic_present: false }
 }
 
 #[test]
@@ -63,8 +63,8 @@ fn retained_state_machine_requires_two_consecutive_matching_frames_before_alloca
 }
 
 #[test]
-fn apple_tbdr_bypasses_retained_damage_above_8_mib_and_keeps_small_overlays_fast() {
-    assert_eq!(APPLE_TBDR_RETAINED_MAX_BYTES, 8 << 20);
+fn apple_tbdr_bypasses_retained_damage_above_24_mib_and_keeps_small_overlays_fast() {
+    assert_eq!(APPLE_TBDR_RETAINED_MAX_BYTES, 24 << 20);
     assert_eq!(APPLE_TBDR_GATE_MIN_BYTES, 8 << 20);
     assert_eq!(APPLE_TBDR_SMALL_AREA_FRAMES, 8);
     assert_eq!(APPLE_TBDR_BEHIND_RELEASE_FRAMES, 16);
@@ -78,20 +78,19 @@ fn apple_tbdr_bypasses_retained_damage_above_8_mib_and_keeps_small_overlays_fast
     let uhd_4k_hdr = spec((3840, 2160), wgpu::TextureFormat::Rgba16Float, true);
 
     assert_eq!(exact_gate.logical_bytes(), APPLE_TBDR_GATE_MIN_BYTES);
-    assert_eq!(exact_gate.logical_bytes(), APPLE_TBDR_RETAINED_MAX_BYTES);
     assert!(!small_popup.exceeds_apple_tbdr_gate());
     assert!(!exact_gate.exceeds_apple_tbdr_gate());
     assert!(!exact_gate.exceeds_apple_tbdr_cap());
     assert!(macbook_air.exceeds_apple_tbdr_gate());
-    assert!(macbook_air.exceeds_apple_tbdr_cap());
-    assert!(macbook_pro_14.exceeds_apple_tbdr_cap());
+    assert!(!macbook_air.exceeds_apple_tbdr_cap());
+    assert!(!macbook_pro_14.exceeds_apple_tbdr_cap());
     assert!(uhd_4k_sdr.exceeds_apple_tbdr_cap());
     assert!(retina_5k.exceeds_apple_tbdr_cap());
     assert!(uhd_4k_hdr.exceeds_apple_tbdr_cap());
 
-    // Apple Silicon TBDR bypasses retained allocation on > 8 MiB Retina/4K/5K targets.
+    // Apple Silicon TBDR bypasses retained allocation on > 24 MiB 4K/5K/HDR targets.
     let mut st = RetainedState::Cold;
-    for target in [macbook_air, macbook_pro_14, uhd_4k_sdr, retina_5k, uhd_4k_hdr] {
+    for target in [uhd_4k_sdr, retina_5k, uhd_4k_hdr] {
         for _ in 0..3 {
             let (effect, retired) = st.step_with_apple_tbdr(arm(target), true);
             assert_eq!(effect, RetainedEffect::None);
@@ -854,12 +853,15 @@ fn apple_tbdr_large_viewport_gates_on_8_small_area_frames_and_resets_on_large_or
     assert!(!air.is_small_area(over_20_pct));
     assert!(!air.is_small_area(0));
 
-    // AppleTbdr skips 2940×1847 (20.70 MiB > 8 MiB cap) immediately, even on tiny areas.
+    // AppleTbdr skips > 24 MiB 4K targets immediately even on tiny areas, while 2940×1847
+    // (20.70 MiB <= 24 MiB) gates > 1 px small areas via `TbdrDamageGate`.
+    let uhd_4k = spec((3840, 2160), wgpu::TextureFormat::Bgra8Unorm, true);
     let mut apple_st = RetainedState::Cold;
     for _ in 0..=APPLE_TBDR_SMALL_AREA_FRAMES {
-        assert_eq!(apple_st.step_with_apple_tbdr(arm_px(air, 128), true).0, RetainedEffect::None);
+        assert_eq!(apple_st.step_with_apple_tbdr(arm_px(uhd_4k, 128), true).0, RetainedEffect::None);
         assert!(matches!(apple_st, RetainedState::Cold));
     }
+    assert_eq!(apple_st.step_with_apple_tbdr(arm_px(air, 128), true).0, RetainedEffect::PrimeDirect);
 
     // MobileTbdr (> 8 MiB, <= 32 MiB): > 20% dirty / scroll frames stay Cold with zero allocation.
     let mobile = RetainedDamagePolicy::MobileTbdr;

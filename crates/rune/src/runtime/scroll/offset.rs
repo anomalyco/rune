@@ -268,18 +268,10 @@ impl RuntimeCore {
         // part of the viewport uncovered, letting remaining overscan fill over subsequent frames.
         for pass in 0..3 {
             let need = if pass == 0 {
-                let deferred_any = self
-                    .commit
-                    .virtuals
-                    .values()
-                    .any(crate::el::virtual_list::VirtualList::has_deferred_overscan_fill);
+                let deferred_any = self.commit.virtuals.values().any(crate::el::virtual_list::VirtualList::has_deferred_overscan_fill);
                 if deferred_any {
                     self.virtual_viewport_uncovered()
-                        || self
-                            .commit
-                            .virtuals
-                            .iter()
-                            .any(|(path, v)| !v.has_deferred_overscan_fill() && self.wants_window(path, v))
+                        || self.commit.virtuals.iter().any(|(p, v)| !v.has_deferred_overscan_fill() && self.wants_window(p, v))
                 } else {
                     self.virtual_window_changed()
                 }
@@ -288,7 +280,12 @@ impl RuntimeCore {
             };
             if !need { break; }
             // A jump is at once, and so are the rows it mounts: none fades in where it lands.
+            for v in self.commit.virtuals.values_mut() {
+                let jumped = self.tree.id_of_path(&v.scroll_path).is_some_and(|sid| jumps.iter().any(|&(id, ..)| id == sid));
+                v.set_instant_pose_fill(jumped);
+            }
             self.commit_virtual_scroll(app, &Tx { commit: Commit::Instant, ..Tx::default() });
+            for v in self.commit.virtuals.values_mut() { v.set_instant_pose_fill(false); }
             self.step_scroll(0.0);
             for (j, key, at, mode) in &anchors {
                 if let Some((vi, raw_to)) = self.anchor_offset(key, *at, *mode) {

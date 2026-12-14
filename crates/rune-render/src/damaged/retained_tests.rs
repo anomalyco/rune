@@ -16,7 +16,11 @@ fn spec(size: (u32, u32), format: wgpu::TextureFormat, needs_blit: bool) -> Reta
 }
 
 fn arm_px(spec: RetainedSpec, armed_pixels: u64) -> RetainedEvent {
-    RetainedEvent::Arm { spec, armed_pixels }
+    RetainedEvent::Arm { spec, armed_pixels, synthetic_present: false }
+}
+
+fn arm_synthetic(spec: RetainedSpec) -> RetainedEvent {
+    RetainedEvent::Arm { spec, armed_pixels: 1, synthetic_present: true }
 }
 
 #[test]
@@ -43,11 +47,11 @@ fn tbdr_retained_gate_flag_enables_apple_silicon_and_wasm32() {
     assert_eq!(iphone_bgra.logical_bytes(), 1290 * 2796 * 4);
     assert_eq!(iphone_rgba.logical_bytes(), 1290 * 2796 * 4);
     assert_eq!(iphone_hdr.logical_bytes(), 1290 * 2796 * 8);
-    assert_eq!(APPLE_TBDR_RETAINED_MAX_BYTES, 8 << 20);
+    assert_eq!(APPLE_TBDR_RETAINED_MAX_BYTES, 24 << 20);
     assert!(iphone_bgra.exceeds_apple_tbdr_gate());
-    assert!(iphone_bgra.exceeds_apple_tbdr_cap());
+    assert!(!iphone_bgra.exceeds_apple_tbdr_cap());
     assert!(iphone_rgba.exceeds_apple_tbdr_gate());
-    assert!(iphone_rgba.exceeds_apple_tbdr_cap());
+    assert!(!iphone_rgba.exceeds_apple_tbdr_cap());
     assert!(iphone_hdr.exceeds_apple_tbdr_gate());
     assert!(iphone_hdr.exceeds_apple_tbdr_cap());
     assert!(retina_5k_web.exceeds_apple_tbdr_cap());
@@ -99,15 +103,19 @@ fn tbdr_gate_rejects_short_streaks_and_large_areas_on_3x_iphone_and_admits_susta
     assert!(!iphone.is_small_area(scroll_px));
     assert!(!iphone.is_small_area(0));
 
-    // Apple Silicon TBDR skips > 8 MiB viewports (2940×1847 Retina Air, 1290×2796) immediately.
+    // Apple Silicon TBDR skips > 24 MiB viewports (4K SDR, 3x HDR) immediately, while <= 24 MiB
+    // Retina viewports (2940×1847) gate > 1 px partial damage on `TbdrDamageGate`.
+    let uhd_4k_sdr = spec((3840, 2160), wgpu::TextureFormat::Bgra8Unorm, true);
+    let iphone_hdr = spec((1290, 2796), wgpu::TextureFormat::Rgba16Float, true);
     let mut apple_st = RetainedState::Cold;
-    for target in [retina_air, iphone] {
+    for target in [uhd_4k_sdr, iphone_hdr] {
         assert!(target.exceeds_apple_tbdr_cap());
         for _ in 0..=APPLE_TBDR_SMALL_AREA_FRAMES {
             assert_eq!(apple_st.step_with_apple_tbdr(arm_px(target, cursor_px), true).0, RetainedEffect::None);
             assert!(matches!(apple_st, RetainedState::Cold));
         }
     }
+    assert!(!retina_air.exceeds_apple_tbdr_cap() && retina_air.exceeds_apple_tbdr_gate());
 
     // Mobile TBDR (> 8 MiB, <= 32 MiB): any > 20% or zero-area arm stays Cold.
     let mut st = RetainedState::Cold;
@@ -255,7 +263,7 @@ fn tbdr_gate_releases_3x_iphone_retained_texture_after_16_behind_frames() {
     let iphone = spec(size, format, false);
     let mobile = RetainedDamagePolicy::MobileTbdr;
     assert!(iphone.exceeds_apple_tbdr_gate());
-    assert!(iphone.exceeds_apple_tbdr_cap());
+    assert!(!iphone.exceeds_apple_tbdr_cap());
     assert!(!mobile.exceeds_cap_for(iphone.size, iphone.format));
 
     let make_retained = || test_retained(&device, size, "tbdr-iphone-3x-retained-test");
@@ -640,14 +648,18 @@ fn low_fill_rate_uma_primes_in_two_frames_and_splits_behind_release_from_tbdr_ar
         RetainedEffect::Allocate
     );
 
-    // AppleTbdr > 8 MiB bypasses retained allocation immediately; MobileTbdr > 8 MiB retains its
-    // 8-frame <= 20% small-area gate and rejects > 20% partial arms.
+    // AppleTbdr > 24 MiB bypasses retained allocation immediately, while 16.02 MiB Retina windows
+    // admit small-area frames via `TbdrDamageGate`; MobileTbdr > 8 MiB retains its 8-frame gate.
+    let over_24_mib = spec((3072, 2049), wgpu::TextureFormat::Bgra8Unorm, false); // 24.01 MiB
+    let retina_16_mib = spec((2560, 1640), wgpu::TextureFormat::Bgra8Unorm, false); // 16.02 MiB
     let big_viewport = u64::from(over_8_mib.size.0) * u64::from(over_8_mib.size.1);
     let big_over_20 = big_viewport / 5 + 1;
     let big_small = armed_rect_pixels(&[[16, 16, 40, 20]], over_8_mib.size);
     let mut apple_st = RetainedState::Cold;
-    assert_eq!(apple_st.step_with_policy(arm_px(over_8_mib, big_small), tbdr).0, RetainedEffect::None);
+    assert_eq!(apple_st.step_with_policy(arm_px(over_24_mib, big_small), tbdr).0, RetainedEffect::None);
     assert!(matches!(apple_st, RetainedState::Cold));
+    assert_eq!(apple_st.step_with_policy(arm_px(retina_16_mib, big_small), tbdr).0, RetainedEffect::PrimeDirect);
+    assert!(matches!(apple_st, RetainedState::TbdrGate(TbdrDamageGate::Armed { spec: s, streak: 0 }) if s == retina_16_mib));
 
     let mobile = RetainedDamagePolicy::MobileTbdr;
     let mut tbdr_st = RetainedState::Cold;
@@ -909,38 +921,43 @@ fn mobile_tbdr_rejects_large_sheet_damage_and_primes_scroll_blit_in_two_frames()
 
     let apple = RetainedDamagePolicy::AppleTbdr;
     let mut apple_scroll = RetainedState::Cold;
-    assert_eq!(apple_scroll.step_with_policy(RetainedEvent::ArmScroll { spec: phone }, apple).0, RetainedEffect::None);
-    assert_eq!(apple_scroll.step_with_policy(RetainedEvent::ArmScroll { spec: small }, apple).0, RetainedEffect::PrimeDirect);
+    assert_eq!(apple_scroll.step_with_policy(RetainedEvent::ArmScroll { spec: huge }, apple).0, RetainedEffect::None);
+    assert_eq!(apple_scroll.step_with_policy(RetainedEvent::ArmScroll { spec: phone }, apple).0, RetainedEffect::PrimeDirect);
     apple_scroll.step_with_policy(RetainedEvent::FinishDraw { partial: false }, apple);
-    assert_eq!(apple_scroll.step_with_policy(RetainedEvent::ArmScroll { spec: small }, apple).0, RetainedEffect::Allocate);
+    assert_eq!(apple_scroll.step_with_policy(RetainedEvent::ArmScroll { spec: phone }, apple).0, RetainedEffect::Allocate);
 }
 
 #[test]
-fn apple_tbdr_8_mib_cap_admits_small_popovers_and_skips_retina_windows() {
-    assert_eq!(APPLE_TBDR_RETAINED_MAX_BYTES, 8 << 20);
+fn apple_tbdr_24_mib_cap_admits_retina_quiet_blits_and_skips_4k_windows() {
+    assert_eq!(APPLE_TBDR_RETAINED_MAX_BYTES, 24 << 20);
     let popover = spec((800, 600), wgpu::TextureFormat::Bgra8Unorm, true); // 1.83 MiB
-    let exact_8_mib = spec((2048, 1024), wgpu::TextureFormat::Bgra8Unorm, true); // 8.00 MiB
-    let retina_air = spec((2940, 1847), wgpu::TextureFormat::Bgra8Unorm, true); // 20.70 MiB
+    let retina_1280 = spec((2560, 1640), wgpu::TextureFormat::Bgra8Unorm, true); // 16.02 MiB
+    let uhd_4k = spec((3840, 2160), wgpu::TextureFormat::Bgra8Unorm, true); // 31.64 MiB
     let policy = RetainedDamagePolicy::AppleTbdr;
 
     assert!(!policy.exceeds_cap_for(popover.size, popover.format));
-    assert!(!policy.exceeds_cap_for(exact_8_mib.size, exact_8_mib.format));
-    assert!(policy.exceeds_cap_for(retina_air.size, retina_air.format));
+    assert!(!policy.exceeds_cap_for(retina_1280.size, retina_1280.format));
+    assert!(policy.exceeds_cap_for(uhd_4k.size, uhd_4k.format));
 
-    // Small popover & exact 8 MiB window allocate on 2-frame priming.
-    for target in [popover, exact_8_mib] {
-        let mut st = RetainedState::Cold;
-        assert_eq!(st.step_with_policy(arm_px(target, 64), policy).0, RetainedEffect::PrimeDirect);
-        st.step_with_policy(RetainedEvent::FinishDraw { partial: false }, policy);
-        assert_eq!(st.step_with_policy(arm_px(target, 64), policy).0, RetainedEffect::Allocate);
-    }
+    // Retina (`2560x1640`, 16.02 MiB): explicit `synthetic_present` primes in 2 frames and drops on
+    // `IdleTrim`, while genuine 1-px edits (`synthetic_present: false`) still gate on `TbdrGate`.
+    let mut quiet = RetainedState::Cold;
+    assert_eq!(quiet.step_with_policy(arm_synthetic(retina_1280), policy).0, RetainedEffect::PrimeDirect);
+    quiet.step_with_policy(RetainedEvent::FinishDraw { partial: false }, policy);
+    assert_eq!(quiet.step_with_policy(arm_synthetic(retina_1280), policy).0, RetainedEffect::Allocate);
+    assert_eq!(quiet.step_with_policy(RetainedEvent::IdleTrim, policy).0, RetainedEffect::None);
+    assert!(matches!(quiet, RetainedState::Cold));
 
-    // 2940×1847 Retina window never allocates retained texture (nor ScrollBack).
-    let mut st = RetainedState::Cold;
-    for _ in 0..10 {
-        assert_eq!(st.step_with_policy(arm_px(retina_air, 64), policy).0, RetainedEffect::None);
-        assert_eq!(st.step_with_policy(RetainedEvent::ArmScroll { spec: retina_air }, policy).0, RetainedEffect::None);
-        assert!(matches!(st, RetainedState::Cold));
+    let mut gated = RetainedState::Cold;
+    assert_eq!(gated.step_with_policy(arm_px(retina_1280, 1), policy).0, RetainedEffect::PrimeDirect);
+    assert!(matches!(gated, RetainedState::TbdrGate(TbdrDamageGate::Armed { streak: 0, .. })));
+
+    // 4K > 24 MiB target stays Cold (never allocates retained texture or ScrollBack).
+    let mut big = RetainedState::Cold;
+    for _ in 0..3 {
+        assert_eq!(big.step_with_policy(arm_synthetic(uhd_4k), policy).0, RetainedEffect::None);
+        assert_eq!(big.step_with_policy(RetainedEvent::ArmScroll { spec: uhd_4k }, policy).0, RetainedEffect::None);
+        assert!(matches!(big, RetainedState::Cold));
     }
 }
 

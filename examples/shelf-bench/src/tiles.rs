@@ -2,7 +2,6 @@
 
 use std::cell::OnceCell;
 use std::fmt;
-use std::rc::Rc;
 
 use rune::{Color, Pixels, oklch};
 
@@ -207,15 +206,15 @@ pub struct Catalog {
     pub items: Vec<CatalogItem>,
     tiles: Box<[OnceCell<Pixels>]>,
     uniform_keys: KeySlab,
-    masonry_keys: Box<[OnceCell<Rc<str>>]>,
+    masonry_keys: KeySlab,
 }
 
 impl Catalog {
     /// Builds all 7,300 deterministic catalog items without eagerly rasterizing off-screen tiles.
     pub fn build() -> Self {
         let tiles: Box<[OnceCell<Pixels>]> = (0..TILE_POOL_SIZE).map(|_| OnceCell::new()).collect();
-        let masonry_keys: Box<[OnceCell<Rc<str>>]> = (0..ITEM_COUNT).map(|_| OnceCell::new()).collect();
         let uniform_keys = KeySlab::build(b"u-", ITEM_COUNT);
+        let masonry_keys = KeySlab::build(b"m-", ITEM_COUNT);
         let mut items = Vec::with_capacity(ITEM_COUNT);
         let mut state = 0x5EED_7300_A1B2_C3D4_u64;
 
@@ -264,19 +263,23 @@ impl Catalog {
         self.tiles[index].get_or_init(|| generate_tile(index))
     }
 
+    /// Materializes every procedural tile in the 128-tile pool ahead of steady-state measurement.
+    pub fn warm_all_tiles(&self) {
+        for index in 0..self.tiles.len() {
+            let _ = self.tile(index);
+        }
+    }
+
     /// Returns the pre-computed `"u-{id}"` row key for uniform grid items with zero allocation.
     #[inline]
     pub fn uniform_key(&self, id: usize) -> &str {
         self.uniform_keys.get(id)
     }
 
-    /// Returns the lazily cached shared `Rc<str>` `"m-{id}"` key for masonry cards (zero-alloc reuse).
+    /// Returns the pre-computed `"m-{id}"` key for masonry cards with zero allocation.
     #[inline]
-    pub fn masonry_key(&self, id: usize) -> &Rc<str> {
-        self.masonry_keys[id].get_or_init(|| {
-            let mut buf = [0u8; 24];
-            Rc::from(format_prefixed_usize(b"m-", id, &mut buf))
-        })
+    pub fn masonry_key(&self, id: usize) -> &str {
+        self.masonry_keys.get(id)
     }
 
     #[cfg(test)]
@@ -516,8 +519,9 @@ mod tests {
         assert_eq!(a.items[42].palette_seed, b.items[42].palette_seed);
         assert_eq!(a.uniform_key(0), "u-0");
         assert_eq!(a.uniform_key(7_299), "u-7299");
-        assert_eq!(a.masonry_key(0).as_ref(), "m-0");
-        assert_eq!(a.masonry_key(7_299).as_ref(), "m-7299");
+        assert_eq!(a.masonry_key(0), "m-0");
+        assert_eq!(a.masonry_key(7_299), "m-7299");
+        a.warm_all_tiles();
         for idx in 0..TILE_POOL_SIZE {
             assert!(
                 a.tile(idx)

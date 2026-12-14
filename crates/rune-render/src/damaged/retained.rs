@@ -3,10 +3,10 @@
 //! Requiring two consecutive matching eligible partial-damage frames before allocating `"last frame"`
 //! (`Cold -> Priming -> Primed -> Behind -> Current`) keeps sparse boot updates, single post-rest
 //! notifications, and whole-frame resize/scroll bursts from allocating or pinning a full-viewport
-//! GPU texture. On Apple Silicon TBDR and `wasm32`, viewports above `8 MiB` stay `Cold` and draw
-//! whole directly into the AFBC drawable; on mobile Vulkan/GLES TBDR (`<= 32 MiB`), `> 8 MiB`
-//! viewports gate on `8` small-area frames, while `Behind` drops after `16` whole frames and
-//! GPU-idle retained textures may be marked `Volatile` on Metal (invalidating to `Cold` if purged).
+//! GPU texture. On Apple Silicon TBDR and `wasm32`, viewports above `24 MiB` stay `Cold` and draw
+//! whole directly into the AFBC drawable, while `8..=24 MiB` Retina windows gate `> 1 px` partial
+//! updates on `8` small-area frames, admit 2-frame priming for `1 px` synthetic-present empty-damage
+//! blits, release `Behind` after `16` whole frames, and drop on `IdleTrim` (`GiveBackUnused`).
 
 use super::hazards::RetainedHazards;
 use rune_core::time::Instant;
@@ -35,13 +35,13 @@ pub const USE_TBDR_RETAINED_GATE: bool = cfg!(any(
 const _: () = assert!(!IS_APPLE_SILICON_TBDR || USE_TBDR_RETAINED_GATE);
 
 /// Maximum logical byte size (`width * height * bpp`) of the full-window `"last frame"`
-/// partial-damage texture allowed on Apple Silicon TBDR GPUs (`8 MiB`).
+/// partial-damage texture allowed on Apple Silicon TBDR GPUs (`24 MiB`).
 ///
-/// Above `8 MiB` (e.g., a `2940 × 1847` Retina window at `20.70 MiB`, plus `20.70 MiB`
-/// `ScrollBack`), allocating a full-viewport retained texture costs `20.7–41.4 MiB` of
-/// `phys_footprint` and adds a second fullscreen blit pass when TBDR AFBC renders 1 pass in
-/// `~1.2–2.5 ms`. Small `<= 8 MiB` popups/aux windows keep fast 2-frame priming.
-pub const APPLE_TBDR_RETAINED_MAX_BYTES: u64 = 8 << 20;
+/// Covers standard Retina laptop windows (`2560 × 1640` at `16.02 MiB`, `2940 × 1847` at
+/// `20.70 MiB`, `3024 × 1964` at `22.66 MiB`) so quiet unchanged frames hit the fullscreen blit
+/// fast path while capping 4K/5K/HDR viewports (`> 24 MiB`). Visible idle rest (`IdleTrim` /
+/// `GiveBackUnused`) drops the texture back to `Cold` after 2 s so idle footprint adds 0 bytes.
+pub const APPLE_TBDR_RETAINED_MAX_BYTES: u64 = 24 << 20;
 
 /// Maximum logical byte size allowed on mobile Vulkan/GLES TBDR GPUs (`32 MiB`).
 pub const MOBILE_TBDR_RETAINED_MAX_BYTES: u64 = 32 << 20;
@@ -293,9 +293,11 @@ pub enum RetainedState {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RetainedEvent {
     /// A partial-damage frame is being armed for `spec` covering `armed_pixels` target pixels.
+    /// `synthetic_present` is `true` only for empty-damage `[[0, 0, 1, 1]]` synthetic presents.
     Arm {
         spec: RetainedSpec,
         armed_pixels: u64,
+        synthetic_present: bool,
     },
     /// A validated GPU scroll-blit frame is being armed for `spec`, preserving 2-frame priming
     /// on TBDR policies instead of waiting on `TbdrDamageGate`.
@@ -358,9 +360,11 @@ impl RetainedState {
         spec: RetainedSpec,
         armed_pixels: u64,
         scroll_blit: bool,
+        synthetic_present: bool,
         policy: RetainedDamagePolicy,
     ) -> (RetainedEffect, Option<Retained>) {
-        let gated = !scroll_blit && policy.gates_small_area_for(spec.size, spec.format);
+        let synthetic_empty = policy == RetainedDamagePolicy::AppleTbdr && synthetic_present;
+        let gated = !scroll_blit && !synthetic_empty && policy.gates_small_area_for(spec.size, spec.format);
         let eligible = !gated || spec.is_small_area(armed_pixels);
         if policy.exceeds_cap_for(spec.size, spec.format) {
             return (RetainedEffect::None, self.release());
@@ -516,7 +520,7 @@ impl RetainedState {
         now: impl FnOnce() -> Instant,
     ) -> (RetainedEffect, Option<Retained>) {
         match event {
-            RetainedEvent::Arm { spec, armed_pixels } => {
+            RetainedEvent::Arm { spec, armed_pixels, synthetic_present } => {
                 if self.is_suppressed_unfocused() {
                     return (RetainedEffect::None, None);
                 }
@@ -526,7 +530,7 @@ impl RetainedState {
                 {
                     return (RetainedEffect::None, self.release_preserving_focus());
                 }
-                return self.arm(spec, armed_pixels, false, policy);
+                return self.arm(spec, armed_pixels, false, synthetic_present, policy);
             }
             RetainedEvent::ArmScroll { spec } => {
                 if let Some(since) = self.unfocused_since() {
@@ -572,7 +576,7 @@ impl RetainedState {
                         }
                     }
                 }
-                return self.arm(spec, 0, true, policy);
+                return self.arm(spec, 0, true, false, policy);
             }
             RetainedEvent::WindowFocus { focused: true } => match self {
                 Self::ColdUnfocused { .. } => *self = Self::Cold,
