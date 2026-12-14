@@ -3,12 +3,14 @@
 
 use core::cmp::Ordering;
 use std::collections::HashMap;
+#[cfg(feature = "runtime")]
 use std::sync::OnceLock;
 
 use crate::format::PluralCategory;
 
 /// One supported locale: the app's id for it (`zht`), its BCP 47 tag (`zh-Hant`), the name it
 /// shows in a language picker, in its own language (`繁體中文`), and whether it reads right to left.
+#[cfg(feature = "runtime")]
 #[derive(Clone, Copy, Debug)]
 pub struct LocaleInfo {
     id: &'static str,
@@ -17,6 +19,7 @@ pub struct LocaleInfo {
     rtl: bool,
 }
 
+#[cfg(feature = "runtime")]
 impl LocaleInfo {
     pub const fn new(id: &'static str, tag: &'static str, label: &'static str, rtl: bool) -> Self {
         Self { id, tag, label, rtl }
@@ -46,12 +49,14 @@ impl LocaleInfo {
 /// A locale's messages are in the program ([`Messages::new`]) or come at run time
 /// ([`Messages::later`], [`Catalog::load_json`]): a web build keeps only the source locale's in
 /// its module and fetches the one a page shows.
+#[cfg(feature = "runtime")]
 #[derive(Debug)]
 pub struct Messages {
     embedded: Option<(&'static str, &'static [u8])>,
     loaded: OnceLock<(&'static str, &'static [u8])>,
 }
 
+#[cfg(feature = "runtime")]
 impl Messages {
     pub const fn new(text: &'static str, spans: &'static [u8]) -> Self {
         Self { embedded: Some((text, spans)), loaded: OnceLock::new() }
@@ -110,6 +115,7 @@ impl Messages {
 }
 
 /// The error for a locale index the catalog doesn't have (a cold path of the loaders).
+#[cfg(feature = "runtime")]
 #[cold]
 #[inline(never)]
 fn no_locale(locale: usize) -> String {
@@ -117,6 +123,7 @@ fn no_locale(locale: usize) -> String {
 }
 
 /// The error for a run-time span table whose length doesn't match the catalog's key count.
+#[cfg(feature = "runtime")]
 #[cold]
 #[inline(never)]
 fn span_table_mismatch(bytes: usize, keys: usize) -> String {
@@ -337,6 +344,7 @@ fn ancestor_has_any_plural_form<'s>(
 }
 
 /// Everything `codegen::generate` emits, in one static.
+#[cfg(feature = "runtime")]
 #[derive(Debug)]
 pub struct Catalog {
     keys: &'static [&'static str],
@@ -347,6 +355,7 @@ pub struct Catalog {
     parents: OnceLock<Box<[Option<usize>]>>,
 }
 
+#[cfg(feature = "runtime")]
 impl Catalog {
     pub const fn new(
         keys: &'static [&'static str],
@@ -448,9 +457,11 @@ impl Catalog {
 }
 
 /// A message key: an index into the catalog's sorted key list.
+#[cfg(feature = "runtime")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Key(pub(crate) u32);
 
+#[cfg(feature = "runtime")]
 impl Key {
     /// The key called `name` in `keys`, the generated sorted key list. Called in a `const`, a name
     /// missing from the catalog fails the build.
@@ -469,9 +480,11 @@ impl Key {
 
 /// A plural base: `base` names the messages `base.one`, `base.other` and the locale's other
 /// CLDR categories.
+#[cfg(feature = "runtime")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct PluralKey(pub(crate) u32);
 
+#[cfg(feature = "runtime")]
 impl PluralKey {
     /// The plural base `name` in `plurals`, the generated sorted base list. Called in a `const`,
     /// a base without `.one` and `.other` messages fails the build.
@@ -484,7 +497,7 @@ impl PluralKey {
     }
 }
 
-#[cfg(target_pointer_width = "64")]
+#[cfg(all(feature = "runtime", target_pointer_width = "64"))]
 const _: () = {
     assert!(core::mem::size_of::<LocaleInfo>() <= 56);
     assert!(core::mem::size_of::<Key>() == 4);
@@ -525,6 +538,6 @@ const fn compare(a: &[u8], b: &[u8]) -> Ordering {
     Ordering::Equal
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "runtime"))]
 #[path = "catalog_tests.rs"]
 mod tests;
