@@ -1,0 +1,694 @@
+//! Background GStreamer playback worker loop: bus handling, idle 3 s park-to-`Null`,
+//! undrawn suppression, and `pts == 0` first-frame preservation.
+
+use super::super::super::{Kind, Meta, Shared};
+use super::super::abi::{GstApi, GstState, GstStateChange};
+use super::super::caps::NegotiatedCaps;
+use super::super::ffi::BusEvent;
+use super::super::state::{
+    FirstFrameHold, GST_SECOND, ResolvedSource, UNDRAWN_PAUSE, WorkerDrive, WorkerDriveInput,
+    check_first_frame_hold, decide_worker_drive, is_start_seek, normalize_duration_ns,
+    sanitize_time, secs_to_gst_ns, should_wake_on_video_frame,
+};
+use super::{GstPipeline, POLL_NS, SeekCmd, WorkerChannel};
+use crate::lock::lock;
+use rune_core::time::Instant;
+use std::sync::{Arc, Weak};
+use std::time::Duration;
+
+fn wake_owner(weak: &Weak<Shared>, kind: Kind) {
+    let Some(shared) = weak.upgrade() else { return };
+    match kind {
+        Kind::Video => shared.wake_windows(),
+        Kind::Audio => super::super::drive(&shared),
+    }
+}
+
+fn start_pipeline(
+    api: GstApi,
+    source: &ResolvedSource,
+    headers: &[(String, String)],
+    kind: Kind,
+    muted: bool,
+    volume: f32,
+) -> Result<GstPipeline, String> {
+    let pipe = GstPipeline::build(api, source, headers, kind, false)?;
+    pipe.playbin.set_bool_prop(c"mute", muted);
+    pipe.playbin.set_double_prop(c"volume", f64::from(volume.clamp(0.0, 1.0)));
+    if pipe.playbin.set_state(GstState::Paused) == GstStateChange::Failure {
+        let mut msg = "failed to start GStreamer pipeline".to_owned();
+        while let Some(ev) = pipe.bus.pop() {
+            if let BusEvent::Error(err) = ev {
+                msg = err;
+                break;
+            }
+        }
+        return Err(msg);
+    }
+    Ok(pipe)
+}
+
+struct WorkerRun {
+    kind: Kind,
+    ready: bool,
+    applied_gen: u64,
+    applied_playing: bool,
+    applied_rate: f32,
+    applied_muted: bool,
+    applied_volume: f32,
+    seeking: bool,
+    eos: bool,
+    prerolling_unpark: bool,
+    unpark_seek: Option<SeekCmd>,
+    parked_position: f64,
+    paused_since: Option<Instant>,
+    has_audio: bool,
+    stream_has_audio: Option<bool>,
+    video_caps: Option<NegotiatedCaps>,
+    fatal: bool,
+}
+
+impl WorkerRun {
+    fn build_meta(&self, pipe: &GstPipeline) -> Meta {
+        let duration = normalize_duration_ns(pipe.playbin.query_duration_ns());
+        let sound = pipe.detect_has_audio(self.kind, self.stream_has_audio);
+        match self.kind {
+            Kind::Video => {
+                let (size, frame) = self
+                    .video_caps
+                    .map_or((None, None), |c| (Some((c.width, c.height)), c.frame_duration));
+                Meta { duration, size, frame, sound }
+            }
+            Kind::Audio => Meta { duration, size: None, frame: None, sound: true },
+        }
+    }
+
+    fn sync_audio_props(&mut self, pipe: &GstPipeline, want_muted: bool, want_volume: f32) {
+        if want_muted != self.applied_muted {
+            pipe.playbin.set_bool_prop(c"mute", want_muted);
+            self.applied_muted = want_muted;
+        }
+        if (want_volume - self.applied_volume).abs() > 1e-4 {
+            pipe.playbin.set_double_prop(c"volume", f64::from(want_volume.clamp(0.0, 1.0)));
+            self.applied_volume = want_volume;
+        }
+    }
+
+    fn execute_seek(
+        &mut self,
+        pipe: &GstPipeline,
+        ch: &WorkerChannel,
+        seek: SeekCmd,
+        want_playing: bool,
+    ) {
+        self.eos = false;
+        let hold_zero = self.kind == Kind::Video && is_start_seek(seek.at, seek.restart);
+        // Pause before a start-of-clip flushing seek while Playing so GStreamer prerolls the
+        // exact post-flush `pts == 0` sample instead of advancing to frame 1/2 before redraw.
+        if hold_zero && self.applied_playing {
+            let _ret = pipe.playbin.set_state(GstState::Paused);
+            self.applied_playing = false;
+        }
+        let ok = pipe.playbin.seek(f64::from(seek.rate), secs_to_gst_ns(seek.at), seek.exact);
+        if ok {
+            self.applied_rate = seek.rate;
+            self.seeking = true;
+            self.paused_since = None;
+            if hold_zero {
+                let mut s = lock(&ch.state);
+                s.hold_first_frame = true;
+                s.first_frame_held_since = None;
+                s.held_frame_id = None;
+            } else {
+                let play_after = seek.restart || want_playing;
+                if play_after != self.applied_playing {
+                    let target = if play_after { GstState::Playing } else { GstState::Paused };
+                    let _ret = pipe.playbin.set_state(target);
+                    self.applied_playing = play_after;
+                }
+            }
+        } else {
+            let mut s = lock(&ch.state);
+            s.seeking = false;
+            s.hold_first_frame = false;
+            s.first_frame_held_since = None;
+            s.held_frame_id = None;
+            self.seeking = false;
+        }
+    }
+
+    fn handle_bus_event(
+        &mut self,
+        ev: BusEvent,
+        pipe: &GstPipeline,
+        ch: &WorkerChannel,
+        weak: &Weak<Shared>,
+    ) {
+        match ev {
+            BusEvent::Error(msg) => {
+                {
+                    let mut s = lock(&ch.state);
+                    s.error = Some(msg);
+                    s.seeking = false;
+                }
+                self.fatal = true;
+                wake_owner(weak, self.kind);
+            }
+            BusEvent::Eos => {
+                {
+                    let mut s = lock(&ch.state);
+                    s.eos = true;
+                    s.seeking = false;
+                    if let Some(pos_ns) = pipe.playbin.query_position_ns() {
+                        let pos = sanitize_time((pos_ns as f64) / (GST_SECOND as f64));
+                        s.position = pos;
+                        self.parked_position = pos;
+                    }
+                    s.position_at = None;
+                }
+                self.seeking = false;
+                self.eos = true;
+                wake_owner(weak, self.kind);
+            }
+            BusEvent::StreamCollection { has_audio } => {
+                self.stream_has_audio = Some(has_audio);
+                self.has_audio = pipe.detect_has_audio(self.kind, self.stream_has_audio);
+                if self.ready {
+                    let meta = self.build_meta(pipe);
+                    lock(&ch.state).meta = Some(meta);
+                }
+            }
+            BusEvent::DurationChanged => {
+                if self.ready {
+                    let meta = self.build_meta(pipe);
+                    lock(&ch.state).meta = Some(meta);
+                    wake_owner(weak, self.kind);
+                }
+            }
+            BusEvent::AsyncDone => {
+                let now = rune_core::time::now();
+                self.has_audio = pipe.detect_has_audio(self.kind, self.stream_has_audio);
+                if self.prerolling_unpark {
+                    self.prerolling_unpark = false;
+                    let want_playing = {
+                        let mut s = lock(&ch.state);
+                        s.parked = false;
+                        s.want_playing
+                    };
+                    if let Some(seek) = self.unpark_seek.take()
+                        && (seek.at > 0.001 || (seek.rate - 1.0).abs() > 1e-4)
+                    {
+                        if let Some(sink) = &pipe.appsink {
+                            let _ = sink.appsink_try_pull_preroll(0);
+                        }
+                        self.execute_seek(pipe, ch, seek, want_playing);
+                        return;
+                    }
+                }
+                let mut preroll_frame = None;
+                if self.kind == Kind::Video
+                    && let Some(sink) = &pipe.appsink
+                    && let Some(sample) = sink.appsink_try_pull_preroll(0)
+                {
+                    match sample.unpack() {
+                        Ok((frame, caps, pts)) => {
+                            self.video_caps = Some(caps);
+                            let p = pts.unwrap_or_else(|| {
+                                pipe.playbin
+                                    .query_position_ns()
+                                    .map_or(0.0, |ns| (ns as f64) / (GST_SECOND as f64))
+                            });
+                            preroll_frame = Some((frame, sanitize_time(p)));
+                        }
+                        Err(err) => {
+                            lock(&ch.state).error = Some(err);
+                            self.fatal = true;
+                            wake_owner(weak, self.kind);
+                            return;
+                        }
+                    }
+                }
+                self.ready = true;
+                self.seeking = false;
+                if !self.applied_playing {
+                    self.paused_since = Some(now);
+                }
+                let meta = self.build_meta(pipe);
+                let pos_ns = pipe.playbin.query_position_ns();
+                {
+                    let mut s = lock(&ch.state);
+                    let was_ready = s.ready;
+                    s.ready = true;
+                    s.parked = false;
+                    s.meta = Some(meta);
+                    s.seeking = false;
+                    if !was_ready {
+                        s.last_pulled_at = now;
+                    }
+                    if let Some((frame, pts)) = preroll_frame {
+                        s.latest_frame = Some((frame, pts));
+                        s.position = pts;
+                        self.parked_position = pts;
+                        if self.kind == Kind::Video && s.hold_first_frame {
+                            s.first_frame_held_since = Some(now);
+                            s.position_at = None;
+                        } else {
+                            s.position_at = Some(now);
+                        }
+                    } else if let Some(ns) = pos_ns {
+                        let pos = sanitize_time((ns as f64) / (GST_SECOND as f64));
+                        s.position = pos;
+                        self.parked_position = pos;
+                        if !(s.hold_first_frame && s.first_frame_held_since.is_some()) {
+                            s.position_at = Some(now);
+                        }
+                    }
+                }
+                wake_owner(weak, self.kind);
+            }
+            BusEvent::Other => {}
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run_worker(
+    api: GstApi,
+    ch: Arc<WorkerChannel>,
+    weak: Weak<Shared>,
+    source: ResolvedSource,
+    headers: Vec<(String, String)>,
+    kind: Kind,
+    init_muted: bool,
+    init_volume: f32,
+) {
+    let mut pipe = match start_pipeline(api, &source, &headers, kind, init_muted, init_volume) {
+        Ok(pipe) => Some(pipe),
+        Err(err) => {
+            lock(&ch.state).error = Some(err);
+            wake_owner(&weak, kind);
+            return;
+        }
+    };
+
+    let mut run = WorkerRun {
+        kind,
+        ready: false,
+        applied_gen: 0,
+        applied_playing: false,
+        applied_rate: 1.0,
+        applied_muted: init_muted,
+        applied_volume: init_volume,
+        seeking: false,
+        eos: false,
+        prerolling_unpark: false,
+        unpark_seek: None,
+        parked_position: 0.0,
+        paused_since: None,
+        has_audio: true,
+        stream_has_audio: None,
+        video_caps: None,
+        fatal: false,
+    };
+
+    loop {
+        if let Some(p) = &pipe {
+            while let Some(ev) = p.bus.pop() {
+                run.handle_bus_event(ev, p, &ch, &weak);
+                if run.fatal {
+                    return;
+                }
+            }
+        }
+
+        let now = rune_core::time::now();
+        let (
+            stop,
+            cmd_gen,
+            want_playing,
+            want_rate,
+            want_muted,
+            want_volume,
+            pending_seek,
+            last_pulled_at,
+            hold_state,
+        ) = {
+            let mut s = lock(&ch.state);
+            let seek = if run.ready && !run.prerolling_unpark { s.pending_seek.take() } else { None };
+            let hold = if kind == Kind::Video {
+                check_first_frame_hold(
+                    s.hold_first_frame,
+                    s.first_frame_held_since,
+                    s.latest_frame.is_some() || s.held_frame_id.is_some(),
+                    now,
+                )
+            } else {
+                FirstFrameHold::Inactive
+            };
+            if hold == FirstFrameHold::Expired {
+                s.hold_first_frame = false;
+                s.first_frame_held_since = None;
+                s.held_frame_id = None;
+            }
+            (
+                s.stop,
+                s.cmd_gen,
+                s.want_playing,
+                s.want_rate,
+                s.want_muted,
+                s.want_volume,
+                seek,
+                s.last_pulled_at,
+                hold,
+            )
+        };
+        if stop {
+            return;
+        }
+
+        if !run.ready || run.prerolling_unpark {
+            if let Some(p) = &pipe {
+                run.sync_audio_props(p, want_muted, want_volume);
+                if let Some(ev) = p.bus.timed_pop(POLL_NS) {
+                    run.handle_bus_event(ev, p, &ch, &weak);
+                    if run.fatal {
+                        return;
+                    }
+                }
+            }
+            continue;
+        }
+
+        if let FirstFrameHold::Hold(remaining) = hold_state
+            && want_playing
+            && pending_seek.is_none()
+        {
+            if let Some(p) = &pipe {
+                run.sync_audio_props(p, want_muted, want_volume);
+            }
+            run.applied_gen = cmd_gen;
+            let guard = lock(&ch.state);
+            if !guard.stop
+                && guard.hold_first_frame
+                && guard.first_frame_held_since.is_some()
+                && (guard.latest_frame.is_some() || guard.held_frame_id.is_some())
+                && guard.pending_seek.is_none()
+                && guard.cmd_gen == run.applied_gen
+            {
+                let (_guard, _) =
+                    ch.cv.wait_timeout(guard, remaining).unwrap_or_else(|e| e.into_inner());
+            }
+            continue;
+        }
+
+        let drive = decide_worker_drive(WorkerDriveInput {
+            kind,
+            want_playing,
+            has_pending_seek: pending_seek.is_some(),
+            seeking: run.seeking,
+            eos: run.eos,
+            want_muted,
+            has_audio: run.has_audio,
+            is_parked: pipe.is_none(),
+            applied_playing: run.applied_playing,
+            paused_since: run.paused_since,
+            last_pulled_at,
+            now,
+        });
+
+        match drive {
+            WorkerDrive::WaitParkedForever => {
+                run.applied_gen = cmd_gen;
+                run.applied_muted = want_muted;
+                run.applied_volume = want_volume;
+                let mut guard = lock(&ch.state);
+                if kind == Kind::Video && guard.want_playing && !guard.eos {
+                    if now.saturating_duration_since(guard.last_pulled_at) <= UNDRAWN_PAUSE {
+                        guard.undrawn_paused = false;
+                        guard.undrawn_suppressed = false;
+                        continue;
+                    }
+                    guard.undrawn_paused = true;
+                    guard.undrawn_suppressed = true;
+                }
+                while !guard.stop
+                    && guard.cmd_gen == run.applied_gen
+                    && guard.pending_seek.is_none()
+                {
+                    guard = ch.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+                }
+                continue;
+            }
+            WorkerDrive::Unpark => {
+                run.applied_gen = cmd_gen;
+                let fresh = match start_pipeline(api, &source, &headers, kind, want_muted, want_volume) {
+                    Ok(p) => p,
+                    Err(err) => {
+                        lock(&ch.state).error = Some(err);
+                        wake_owner(&weak, kind);
+                        return;
+                    }
+                };
+                run.applied_muted = want_muted;
+                run.applied_volume = want_volume;
+                run.applied_playing = false;
+                run.applied_rate = 1.0;
+                run.eos = false;
+                run.paused_since = None;
+                run.prerolling_unpark = true;
+                run.unpark_seek = pending_seek.or_else(|| {
+                    if run.parked_position > 0.001 || (want_rate - 1.0).abs() > 1e-4 {
+                        Some(SeekCmd {
+                            at: run.parked_position,
+                            exact: true,
+                            rate: want_rate.max(0.01),
+                            restart: false,
+                        })
+                    } else {
+                        None
+                    }
+                });
+                {
+                    let mut s = lock(&ch.state);
+                    s.undrawn_paused = false;
+                    s.undrawn_suppressed = false;
+                    if kind == Kind::Video
+                        && run.unpark_seek.as_ref().is_none_or(|sk| is_start_seek(sk.at, sk.restart))
+                    {
+                        s.hold_first_frame = true;
+                        s.first_frame_held_since = None;
+                        s.held_frame_id = None;
+                    }
+                }
+                pipe = Some(fresh);
+                continue;
+            }
+            WorkerDrive::ParkToNull => {
+                run.applied_gen = cmd_gen;
+                if let Some(p) = pipe.take() {
+                    if let Some(pos_ns) = p.playbin.query_position_ns() {
+                        run.parked_position = sanitize_time((pos_ns as f64) / (GST_SECOND as f64));
+                    } else {
+                        run.parked_position = sanitize_time(lock(&ch.state).position);
+                    }
+                    // Dropping `GstPipeline` transitions synchronously to `GST_STATE_NULL` and
+                    // unrefs `appsink`, `bus`, and `playbin`, releasing all streaming threads.
+                    drop(p);
+                }
+                run.applied_playing = false;
+                run.seeking = false;
+                {
+                    let mut s = lock(&ch.state);
+                    s.parked = true;
+                    s.position = run.parked_position;
+                    s.position_at = None;
+                    if s.want_playing && !s.eos {
+                        s.undrawn_paused = true;
+                        s.undrawn_suppressed = true;
+                    }
+                }
+                continue;
+            }
+            WorkerDrive::PausePipeline { undrawn } => {
+                run.applied_gen = cmd_gen;
+                if let Some(p) = &pipe {
+                    if let Some(pos_ns) = p.playbin.query_position_ns() {
+                        run.parked_position = sanitize_time((pos_ns as f64) / (GST_SECOND as f64));
+                    }
+                    let _ret = p.playbin.set_state(GstState::Paused);
+                }
+                run.applied_playing = false;
+                run.paused_since = Some(now);
+                {
+                    let mut s = lock(&ch.state);
+                    s.position = run.parked_position;
+                    s.position_at = None;
+                    s.undrawn_paused = undrawn;
+                    s.undrawn_suppressed = undrawn;
+                }
+                continue;
+            }
+            WorkerDrive::WaitBeforePark { remaining, undrawn } => {
+                if let Some(p) = &pipe {
+                    run.sync_audio_props(p, want_muted, want_volume);
+                }
+                run.applied_gen = cmd_gen;
+                if run.paused_since.is_none() {
+                    run.paused_since = Some(now);
+                }
+                let mut guard = lock(&ch.state);
+                if undrawn && guard.want_playing && !guard.eos {
+                    // Re-check under the lock so a `pull()` racing with wait entry never stalls.
+                    if now.saturating_duration_since(guard.last_pulled_at) <= UNDRAWN_PAUSE {
+                        guard.undrawn_paused = false;
+                        guard.undrawn_suppressed = false;
+                        continue;
+                    }
+                    guard.undrawn_paused = true;
+                    guard.undrawn_suppressed = true;
+                }
+                if !guard.stop && guard.cmd_gen == run.applied_gen && guard.pending_seek.is_none() {
+                    let (_guard, _) =
+                        ch.cv.wait_timeout(guard, remaining).unwrap_or_else(|e| e.into_inner());
+                }
+                continue;
+            }
+            WorkerDrive::PlayUnpack | WorkerDrive::PlayDropVideo | WorkerDrive::PlayAudio => {}
+        }
+
+        let Some(p) = &pipe else { continue };
+        if cmd_gen != run.applied_gen
+            || pending_seek.is_some()
+            || (want_playing && !run.applied_playing)
+        {
+            run.sync_audio_props(p, want_muted, want_volume);
+            run.applied_gen = cmd_gen;
+            if let Some(seek) = pending_seek {
+                run.execute_seek(p, &ch, seek, want_playing);
+            } else {
+                if want_playing != run.applied_playing {
+                    let target = if want_playing { GstState::Playing } else { GstState::Paused };
+                    let _ret = p.playbin.set_state(target);
+                    run.applied_playing = want_playing;
+                    if want_playing {
+                        run.paused_since = None;
+                        let mut s = lock(&ch.state);
+                        s.undrawn_paused = false;
+                        if drive != WorkerDrive::PlayDropVideo {
+                            s.undrawn_suppressed = false;
+                        }
+                    } else {
+                        run.paused_since = Some(now);
+                    }
+                }
+                if want_playing && (want_rate - run.applied_rate).abs() > 1e-4 {
+                    let pos_ns = p.playbin.query_position_ns().unwrap_or(0);
+                    if p.playbin.seek(f64::from(want_rate), pos_ns, true) {
+                        run.applied_rate = want_rate;
+                    }
+                }
+            }
+        }
+
+        if drive == WorkerDrive::PlayDropVideo {
+            {
+                let mut s = lock(&ch.state);
+                s.undrawn_suppressed = true;
+                s.undrawn_paused = false;
+            }
+            if let Some(sink) = &p.appsink {
+                // Pull and drop raw `GstSampleRef` without calling `sample.unpack()` so audio
+                // keeps playing with zero buffer map / NVDEC download / memcpy / window wakes.
+                drop(sink.appsink_try_pull_sample(POLL_NS));
+            }
+            if let Some(pos_ns) = p.playbin.query_position_ns() {
+                let pos = sanitize_time((pos_ns as f64) / (GST_SECOND as f64));
+                run.parked_position = pos;
+                let mut s = lock(&ch.state);
+                s.position = pos;
+                s.position_at = Some(rune_core::time::now());
+            }
+            continue;
+        }
+
+        if kind == Kind::Video
+            && (run.applied_playing || run.seeking)
+            && let Some(sink) = &p.appsink
+        {
+            let sample = if run.applied_playing {
+                sink.appsink_try_pull_sample(POLL_NS)
+            } else {
+                sink.appsink_try_pull_preroll(POLL_NS)
+            };
+            if let Some(sample) = sample {
+                match sample.unpack() {
+                    Ok((frame, caps, pts)) => {
+                        let caps_changed = run.video_caps != Some(caps);
+                        run.video_caps = Some(caps);
+                        let seek_cleared = run.seeking;
+                        run.seeking = false;
+                        let pos = sanitize_time(pts.unwrap_or_else(|| {
+                            p.playbin
+                                .query_position_ns()
+                                .map_or(0.0, |ns| (ns as f64) / (GST_SECOND as f64))
+                        }));
+                        run.parked_position = pos;
+                        let new_meta = caps_changed.then(|| run.build_meta(p));
+                        let sample_now = rune_core::time::now();
+                        let should_wake = {
+                            let mut s = lock(&ch.state);
+                            let had_queued = s.latest_frame.is_some();
+                            let undrawn = sample_now.saturating_duration_since(s.last_pulled_at)
+                                > UNDRAWN_PAUSE;
+                            s.latest_frame = Some((frame, pos));
+                            s.position = pos;
+                            s.seeking = false;
+                            if s.hold_first_frame && s.first_frame_held_since.is_none() {
+                                s.first_frame_held_since = Some(sample_now);
+                                s.position_at = None;
+                            } else {
+                                s.position_at = Some(sample_now);
+                            }
+                            if let Some(meta) = new_meta {
+                                s.meta = Some(meta);
+                            }
+                            should_wake_on_video_frame(
+                                had_queued,
+                                undrawn,
+                                new_meta.is_some(),
+                                seek_cleared,
+                            )
+                        };
+                        if should_wake {
+                            wake_owner(&weak, kind);
+                        }
+                    }
+                    Err(err) => {
+                        lock(&ch.state).error = Some(err);
+                        wake_owner(&weak, kind);
+                        return;
+                    }
+                }
+            }
+            continue;
+        }
+
+        if run.applied_playing
+            && let Some(pos_ns) = p.playbin.query_position_ns()
+        {
+            let pos = sanitize_time((pos_ns as f64) / (GST_SECOND as f64));
+            run.parked_position = pos;
+            let mut s = lock(&ch.state);
+            s.position = pos;
+            s.position_at = Some(rune_core::time::now());
+        }
+
+        let guard = lock(&ch.state);
+        if !guard.stop && guard.cmd_gen == run.applied_gen && guard.pending_seek.is_none() {
+            let (_guard, _) = ch
+                .cv
+                .wait_timeout(guard, Duration::from_millis(20))
+                .unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}

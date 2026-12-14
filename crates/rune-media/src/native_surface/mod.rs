@@ -50,6 +50,8 @@ mod pipeline;
 mod place_tests;
 mod reference;
 mod release;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod read_worker_tests;
 #[cfg(test)]
 mod release_tests;
 #[cfg(test)]
@@ -630,22 +632,37 @@ impl NativeSurface {
         all(target_arch = "wasm32", target_os = "unknown", feature = "web-video")
     ))]
     fn report(&self, timing: FrameTiming) {
-        let observer = {
+        let (observer, submitted_video) = {
             // Called from wgpu's work-done callbacks, where a panic could abort the process.
             let mut s = self.state();
-            if timing.completed_at.is_some() {
+            let submitted_video = if timing.completed_at.is_some() {
                 s.completed += 1;
+                None
             } else {
                 s.submitted += 1;
-            }
+                #[cfg(target_os = "linux")]
+                {
+                    s.video.clone()
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    None::<Arc<crate::video::Shared>>
+                }
+            };
             if s.timing
                 .as_ref()
                 .is_none_or(|old| old.submitted_at <= timing.submitted_at)
             {
                 s.timing = Some(timing.clone());
             }
-            s.observer.clone()
+            (s.observer.clone(), submitted_video)
         };
+        #[cfg(target_os = "linux")]
+        if let Some(video) = submitted_video {
+            crate::video::note_surface_submitted(&video, timing.frame_id);
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = submitted_video;
         if let Some(f) = observer {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || f(timing))).ok();
         }

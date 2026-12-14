@@ -377,7 +377,7 @@ pub struct SurfaceRenderer {
     #[cfg(not(target_arch = "wasm32"))]
     timing_queue: std::sync::OnceLock<Arc<wgpu::Queue>>,
     #[cfg(not(target_arch = "wasm32"))]
-    pub(super) completion: completion::CompletionWorker,
+    pub(super) completion: completion::CompletionSlot,
     /// Timestamp resolves a completion callback couldn't submit yet (`completion::Parked`).
     #[cfg(not(target_arch = "wasm32"))]
     resolves: Arc<completion::Parked<completion::Resolve>>,
@@ -511,6 +511,13 @@ impl SurfaceRenderer {
             for p in &mut self.draws {
                 p.binds.retain(|(tex, _, _)| !evicted.contains(&tex[0]));
             }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.draws.is_empty()
+            && !self.importer.has_pending_submit()
+            && self.resolves.is_empty()
+        {
+            self.completion.retire_when_idle();
         }
     }
 

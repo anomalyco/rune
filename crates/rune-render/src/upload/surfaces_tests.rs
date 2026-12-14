@@ -511,3 +511,58 @@ fn changed_surface_under_backdrop_blur_clamps_prefix_and_rejects_partial_halo_re
     );
     renderer.submit(&queue, enc);
 }
+
+#[test]
+fn frameless_surface_draws_do_not_build_surface_renderer_until_first_frame_arrives() {
+    let Some((device, queue)) = test_gpu() else {
+        return;
+    };
+    let size = (32u32, 32u32);
+    let mut renderer = Renderer::new(&device, OFFSCREEN_FORMAT);
+    let surface = NativeSurface::new();
+    let draw = SurfaceDraw::new(surface.clone(), [0.0, 0.0, 16.0, 16.0]);
+
+    let done_fired = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let done_flag = done_fired.clone();
+    renderer.build_surfaces(&device, std::slice::from_ref(&draw), move || {
+        done_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+    });
+    assert!(
+        !renderer.surfaces_pending(),
+        "build_surfaces must not start compiling when every draw has latest().is_none()"
+    );
+    assert!(renderer.surfaces.is_none());
+    assert!(renderer.surfaces_building.is_none());
+    assert!(!done_fired.load(std::sync::atomic::Ordering::SeqCst));
+
+    renderer.prepare_surfaces(&device, &queue, std::slice::from_ref(&draw), size);
+    assert!(
+        renderer.surfaces.is_none(),
+        "prepare_surfaces must not eagerly construct SurfaceRenderer for frameless draws"
+    );
+
+    // Once frame 0 arrives, build_surfaces starts async compilation and fires its follow-up wake,
+    // and prepare_surfaces installs SurfaceRenderer once ready.
+    surface
+        .push_bytes(solid_byte_frame(8, 8, [0, 255, 0, 255]), 1)
+        .unwrap();
+    let (built_tx, built_rx) = std::sync::mpsc::sync_channel(1);
+    renderer.build_surfaces(&device, std::slice::from_ref(&draw), move || {
+        built_tx.send(()).ok();
+    });
+    built_rx
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .expect("build_surfaces must fire follow-up wake once frame 0 triggers pipeline build");
+    renderer.prepare_surfaces(&device, &queue, &[draw], size);
+    assert!(
+        renderer.surfaces.is_some(),
+        "prepare_surfaces must construct SurfaceRenderer once a draw has a frame"
+    );
+    assert!(renderer.has_any_surfaces());
+
+    // Clearing draws and trimming idle surfaces leaves zero active draws cleanly.
+    renderer.prepare_surfaces(&device, &queue, &[], size);
+    renderer.trim_unused_surfaces();
+    assert!(!renderer.has_any_surfaces());
+    assert!(!renderer.has_active_surfaces());
+}

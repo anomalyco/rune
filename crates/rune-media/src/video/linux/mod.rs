@@ -12,6 +12,18 @@
 //! [`NativeSurface`](crate::NativeSurface). Audio clips (`Player::audio`) use `fakesink` for video
 //! so no video decoder or window is created, and idle players hold zero worker threads or
 //! GStreamer pipelines until drawn, preloaded, or played.
+//!
+//! All per-player GStreamer objects (`playbin3`/`playbin`, `appsink`, `GstBus`) transition
+//! synchronously to `GST_STATE_NULL` and release their GObject references (`gst_object_unref` plus
+//! pointer clearing, equivalent to `gst_clear_object`) both when a paused or muted-undrawn clip
+//! parks after 3 s and when the `Player` drops, tearing down all demux, multiqueue, decoder, and
+//! sink streaming threads.
+//!
+//! By contrast, the runtime-loaded GLib/GObject/GStreamer shared libraries (`libglib-2.0`,
+//! `libgobject-2.0`, `libgstreamer-1.0`, and loaded plugins) and their process-global `GType`
+//! registry stay process-resident after first load: calling `dlclose` on GObject/GStreamer
+//! libraries or invoking `gst_deinit()` while the process may construct another `Player` later is
+//! unsound in GLib/GObject.
 
 #[cfg(target_os = "linux")]
 mod abi;
@@ -143,8 +155,14 @@ impl LinuxMediaHost for GstHost<'_> {
         self.native.worker.as_ref().is_some_and(WorkerHandle::ended)
     }
 
-    fn take_frame(&mut self) -> Option<(ByteFrame, f64)> {
-        self.native.worker.as_ref().and_then(WorkerHandle::take_frame)
+    fn note_pulled(&mut self, now: Instant) {
+        if let Some(worker) = &self.native.worker {
+            worker.note_pulled(now);
+        }
+    }
+
+    fn take_frame(&mut self, alloc_id: &mut dyn FnMut() -> u64) -> Option<(ByteFrame, f64, u64)> {
+        self.native.worker.as_ref().and_then(|w| w.take_frame(alloc_id))
     }
 
     fn push_frame(&mut self, frame: ByteFrame, frame_id: u64) -> Result<(), String> {
@@ -289,6 +307,13 @@ pub(super) fn pull(shared: &Arc<Shared>, surface: &NativeSurface, _target: Insta
         return false;
     }
     active
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn note_surface_submitted(shared: &Shared, frame_id: u64) {
+    if let Some(worker) = &lock(&shared.native).worker {
+        worker.note_frame_submitted(frame_id);
+    }
 }
 
 #[cfg(target_os = "linux")]

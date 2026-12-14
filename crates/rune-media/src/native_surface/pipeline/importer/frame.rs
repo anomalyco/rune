@@ -15,6 +15,9 @@ impl SurfaceImporter {
         {
             let mut evicted = Vec::new();
             self.trim_unused_with(|_| false, None, &mut evicted);
+            if self.cache.is_empty() && !self.has_pending_submit() {
+                self.completion.retire_when_idle();
+            }
         }
     }
 
@@ -22,7 +25,7 @@ impl SurfaceImporter {
     pub(in crate::native_surface::pipeline) fn trim_unused_with(
         &mut self,
         is_shown: impl Fn(usize) -> bool,
-        completion: Option<&CompletionWorker>,
+        completion: Option<&CompletionSlot>,
         evicted_out: &mut Vec<wgpu::Texture>,
     ) {
         #[cfg(target_os = "windows")]
@@ -244,7 +247,7 @@ impl SurfaceImporter {
         byte_rings: &mut ByteRingPool,
         retired_out: &mut Option<wgpu::Texture>,
         surface: &NativeSurface,
-        #[cfg(not(target_arch = "wasm32"))] completion: Option<&CompletionWorker>,
+        #[cfg(not(target_arch = "wasm32"))] completion: Option<&CompletionSlot>,
     ) -> Result<Option<ImportedSurface>, String> {
         #[cfg(not(target_arch = "wasm32"))]
         self.prune_stale_with(completion);
