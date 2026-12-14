@@ -162,17 +162,32 @@ fn layout_id_lookup_reuses_across_remount_and_piece_shift_without_stale_position
         "fractional origin shift must fail closed without stale glyph positions"
     );
 
-    // 2. Newline insert shifting pieces `0, 1 -> 1, 2` on the same NodeId hits both shifted pieces.
+    // 2. Forward newline insert (`[A, B] -> [X, A, B]`) painted in exact `piece = 0, 1, 2` order:
+    //    inserting `X` at piece 0 preserves displaced donor `A` so piece 1 (`A`) and piece 2 (`B`)
+    //    both hit within the same paint pass without cascading misses.
+    let lid_x: LayoutId = 104;
+    let q_x = build_row_quads(5, 20.0);
+    let m_x = meta_for(104, [10.0, 20.0], &q_x, true);
+    tq.begin_frame();
     tq.insert_glided_with_pages(NodeId(5), 0, GlideKey::REST, lid_a, m_p0, true, &q_p0, &[(0, 6)], &gens);
     tq.insert_glided_with_pages(NodeId(5), 1, GlideKey::REST, lid_b, m_p1, true, &q_p1, &[(0, 6)], &gens);
+    tq.begin_frame();
+    assert!(
+        tq.get_glided_with_pages(NodeId(5), 0, GlideKey::REST, lid_x, 104, [10.0, 20.0], clip, 1.0, 1.0, &gens)
+            .is_none()
+    );
+    tq.insert_glided_with_pages(NodeId(5), 0, GlideKey::REST, lid_x, m_x, true, &q_x, &[(0, 5)], &gens);
     let shift1 = tq
         .get_glided_with_pages(NodeId(5), 1, GlideKey::REST, lid_a, 77, [10.0, 40.0], clip, 1.0, 1.0, &gens)
-        .expect("piece 0 shifted to piece 1 must hit via LayoutId lookup");
+        .expect("piece 0 (`A`) displaced by `X` must hit at piece 1 via displaced donor");
     assert_eq!(shift1.delta, [0.0, 20.0]);
     let shift2 = tq
         .get_glided_with_pages(NodeId(5), 2, GlideKey::REST, lid_b, 88, [10.0, 60.0], clip, 1.0, 1.0, &gens)
-        .expect("piece 1 shifted to piece 2 must hit via LayoutId lookup");
+        .expect("piece 1 (`B`) shifted to piece 2 must hit via LayoutId lookup");
     assert_eq!(shift2.delta, [0.0, 20.0]);
+    // Next `begin_frame()` recycles transient displaced donors back into `spare_pool`.
+    tq.begin_frame();
+    assert!(tq.spare_pool_len() >= 1);
 
     // 3. Exact-slot incomplete entry must NOT fall back to another slot's donor entry.
     tq.insert_glided_with_pages(NodeId(9), 0, GlideKey::REST, lid_a, m_p0, false, &q_p0, &[(0, 6)], &gens);

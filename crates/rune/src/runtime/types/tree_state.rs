@@ -110,9 +110,15 @@ pub(crate) struct TreeState {
     /// Per-tree interned lookup tables for `Node`'s `motion`, `hover_within`, and `inset`
     /// indices (cold tail keeps hot fields inside `disp8`).
     pub(crate) tables: NodeTables,
-    /// Non-parked unmounted `NodePath` keys still pinned in `path_ids` (by reveals, scrolls,
-    /// stacks, or grows), re-checked in O(pinned) during incremental `path_ids` pruning.
-    pub(in crate::runtime) pinned_unmounted_paths: Vec<Rc<str>>,
+    /// Non-parked unmounted path keys still pinned in `path_ids` (by reveals, scrolls, stacks, or
+    /// grows), stored as owned `String`s (zero extra `Rc` strong refs) for O(pinned) re-checks.
+    pub(in crate::runtime) pinned_unmounted_paths: Vec<String>,
+    /// Runtime-scoped path keys retired by `prune_exited`, drained on the next `path_ids` prune.
+    pub(in crate::runtime) retired_paths: Vec<String>,
+    /// `true` while every `ParkedSubtrees::parked_ids` entry is guaranteed resident in `path_ids`;
+    /// cleared when `prune_path_ids()` strips parked entries so `parked_id_count()` never hides
+    /// detached `Picked` paths.
+    pub(in crate::runtime) parked_paths_exact: bool,
     /// `rune.runtime.nodes` heap-breakdown lease (cold tail keeps hot fields inside `disp8`).
     nodes_gauge: procwatch::Lease,
 }
@@ -291,6 +297,8 @@ impl TreeState {
             exit_slots: HashMap::default(),
             tables: NodeTables::default(),
             pinned_unmounted_paths: Vec::new(),
+            retired_paths: Vec::new(),
+            parked_paths_exact: true,
             nodes_gauge: procwatch::Lease::empty(&NODES_GAUGE),
         }
     }

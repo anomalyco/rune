@@ -611,3 +611,34 @@ fn node_extra_pool_recycles_across_rebuilds_and_releases_on_rest() {
     assert_eq!(types::NodeColdSlot::extra_pool_bytes(), 0, "rest() must free extra_pool backing Vec");
     assert_eq!(types::NodeColdSlot::extra_pool_gauge_bytes(), 0, "rest() must zero extra_pool gauge");
 }
+
+#[test]
+fn node_extra_pool_drains_after_parked_memo_drops_on_rest() {
+    types::NodeColdSlot::clear_extra_pool();
+    fn view(show_tab: &bool, _: &mut Cx<bool>) -> El {
+        let tab = show_tab.then(|| {
+            memo("parked-extra-tab", 0u32, || {
+                col()
+                    .w_full()
+                    .children((0..20).map(|i| text(format!("parked line {i}")).key(format!("t{i}"))))
+            })
+        });
+        col().key("root").size(300.0, 200.0).children(tab)
+    }
+
+    let mut rt = Runtime::new(true, view, (300.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.update(|show, tx| {
+        *show = false;
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.commit.memo.parked.parked_id_count() >= 20, "memo tab must park");
+
+    // `rest()` drops `commit.memo.parked` after `TreeState::rest()`; the post-rest hook must drain
+    // boxes recycled by parked `Node` destructors back to 0 B and 0 gauge lease.
+    rt.rest();
+    assert_eq!(types::NodeColdSlot::extra_pool_len(), 0, "rest() must drain post-parked boxes");
+    assert_eq!(types::NodeColdSlot::extra_pool_bytes(), 0);
+    assert_eq!(types::NodeColdSlot::extra_pool_gauge_bytes(), 0);
+}

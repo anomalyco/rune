@@ -230,6 +230,14 @@ impl TreeState {
         .saturating_add(self.node_index.retained_bytes())
         .saturating_add(map_cap_bytes(&self.path_ids))
         .saturating_add(vec_cap_bytes(&self.pinned_unmounted_paths))
+        .saturating_add(
+            self.pinned_unmounted_paths
+                .iter()
+                .map(String::capacity)
+                .sum::<usize>(),
+        )
+        .saturating_add(vec_cap_bytes(&self.retired_paths))
+        .saturating_add(self.retired_paths.iter().map(String::capacity).sum::<usize>())
         .saturating_add(map_cap_bytes(&self.exit_slots))
         .saturating_add(self.tables.retained_bytes())
         .saturating_add(self.key_index.retained_bytes())
@@ -248,8 +256,8 @@ impl TreeState {
     }
 
     /// Compacts saturated `NodeTables` (when `spare_nodes` is empty), trims or clears the
-    /// recycled `Box<NodeExtra>` pool, and syncs `rune.runtime.nodes` on `TreeState::rest` /
-    /// `release_hidden`.
+    /// recycled `Box<NodeExtra>` pool (and arms the post-`memo`/`parked` rest/trim hook), and
+    /// syncs `rune.runtime.nodes` on `TreeState::rest` / `release_hidden`.
     #[inline]
     pub(in crate::runtime) fn sync_nodes_gauge(&mut self, memo: Option<&crate::memo::MemoCache>) {
         self.maybe_compact_tables();
@@ -259,11 +267,16 @@ impl TreeState {
             } else {
                 crate::runtime::rest::shrink_vec(&mut self.pinned_unmounted_paths, 16);
             }
+            self.retired_paths = Vec::new();
+            NodeColdSlot::arm_post_rest_pool_target(0);
             NodePath::clear_retired();
             NodeColdSlot::clear_extra_pool();
         } else {
+            let keep = self.nodes.len().max(64);
             crate::runtime::rest::shrink_vec(&mut self.pinned_unmounted_paths, 16);
-            NodeColdSlot::trim_extra_pool(self.nodes.len().max(64));
+            crate::runtime::rest::shrink_vec(&mut self.retired_paths, 16);
+            NodeColdSlot::arm_post_rest_pool_target(keep);
+            NodeColdSlot::trim_extra_pool(keep);
         }
         self.sync_nodes_gauge_only(memo);
     }

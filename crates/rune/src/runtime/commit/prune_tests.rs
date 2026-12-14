@@ -686,3 +686,74 @@ fn incremental_path_ids_pruning_matches_full_retain_including_parked_and_reveals
     }
     assert!(rt.tree.pinned_unmounted_paths.is_empty());
 }
+
+#[test]
+fn detached_picked_path_never_evades_pruning_after_active_trim_with_parked_tab() {
+    use crate::memo;
+
+    struct S {
+        show_tab: bool,
+        show_picked: bool,
+    }
+
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let tab = s.show_tab.then(|| {
+            memo("trim-park-tab", 0u32, || {
+                col()
+                    .w_full()
+                    .children((0..12).map(|i| el().key(format!("tp{i}")).h(12.0).child(text(format!("tp {i}")))))
+            })
+        });
+        let picked = s.show_picked.then(|| el().key("picked-row").h(16.0));
+        col()
+            .key("root")
+            .size(320.0, 400.0)
+            .children((0..80).map(|i| el().key(format!("st{i}")).h(12.0)))
+            .children(tab)
+            .children(picked)
+    }
+
+    let mut rt = Runtime::new(
+        S { show_tab: true, show_picked: true },
+        view,
+        (320.0, 400.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    // Park the tab, then run active `trim_unused()` so parked `path_ids` entries are stripped
+    // while `parked_id_count()` remains non-zero.
+    rt.update(|s, tx| {
+        s.show_tab = false;
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.commit.memo.parked.parked_id_count() >= 12);
+    rt.core_mut().trim_unused();
+    assert!(!rt.tree.parked_paths_exact, "trim_unused() must mark parked path residency unverified");
+
+    // Hold a live `NodePath` clone (simulating a `Picked` reference keeping `strong_count == 3`)
+    // across unmount so `NodePath::drop` does not hit `2 -> 1`, then verify it still prunes!
+    let picked_path = rt
+        .tree
+        .nodes
+        .iter()
+        .find(|n| n.key.as_deref() == Some("picked-row"))
+        .unwrap()
+        .path
+        .clone();
+    assert_eq!(picked_path.strong_count(), 3);
+
+    rt.update(|s, tx| {
+        s.show_picked = false;
+        tx.instant();
+    });
+    rt.frame(2.0 / 60.0);
+    assert!(
+        !rt.tree.path_ids.contains_key(picked_path.as_str()),
+        "detached Picked path must never evade pruning even when parked_id_count > 0 after trim_unused"
+    );
+    // Zero TLS strong `Rc` retention: dropping `picked_path` leaves no background references.
+    assert_eq!(picked_path.strong_count(), 1);
+    drop(picked_path);
+}

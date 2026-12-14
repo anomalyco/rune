@@ -72,6 +72,55 @@ impl TextQuads {
         self.spare_pool_bytes = 0;
     }
 
+    pub(super) fn stash_displaced(&mut self, phase: u8, old: Entry) {
+        let cost = old.heap_bytes().saturating_sub(size_of::<(Slot, Entry)>());
+        let budget = MAX_DISPLACED_BYTES.min(self.max_bytes);
+        if cost > budget {
+            Self::stash_spare(
+                &mut self.spare_pool,
+                &mut self.spare_pool_bytes,
+                self.max_bytes,
+                old.into_bufs(),
+            );
+            return;
+        }
+        while self.displaced.len() >= MAX_DISPLACED_DONORS
+            || self.displaced_bytes.saturating_add(cost) > budget
+        {
+            let Some((_, evicted)) = (!self.displaced.is_empty()).then(|| self.displaced.remove(0))
+            else {
+                break;
+            };
+            let ev_cost = evicted.heap_bytes().saturating_sub(size_of::<(Slot, Entry)>());
+            self.displaced_bytes = self.displaced_bytes.saturating_sub(ev_cost);
+            Self::stash_spare(
+                &mut self.spare_pool,
+                &mut self.spare_pool_bytes,
+                self.max_bytes,
+                evicted.into_bufs(),
+            );
+        }
+        if self.displaced.len() < MAX_DISPLACED_DONORS
+            && self.displaced_bytes.saturating_add(cost) <= budget
+        {
+            self.displaced_bytes = self.displaced_bytes.saturating_add(cost);
+            self.displaced.push((phase, old));
+        } else {
+            Self::stash_spare(
+                &mut self.spare_pool,
+                &mut self.spare_pool_bytes,
+                self.max_bytes,
+                old.into_bufs(),
+            );
+        }
+    }
+
+    #[inline]
+    pub(super) fn clear_displaced(&mut self) {
+        self.displaced = Vec::new();
+        self.displaced_bytes = 0;
+    }
+
     pub(super) fn retain_entries(&mut self, mut keep: impl FnMut(Slot, &Entry) -> bool) {
         let (bytes, glide_entries, by_layout) =
             (&mut self.bytes, &mut self.glide_entries, &mut self.by_layout);
@@ -133,7 +182,19 @@ impl TextQuads {
     #[inline]
     pub(in crate::runtime::paint) fn begin_frame(&mut self) {
         self.frame += 1;
+        let had_displaced = !self.displaced.is_empty();
+        if had_displaced {
+            let (spare_pool, spare_bytes, max_b) =
+                (&mut self.spare_pool, &mut self.spare_pool_bytes, self.max_bytes);
+            for (_, entry) in self.displaced.drain(..) {
+                Self::stash_spare(spare_pool, spare_bytes, max_b, entry.into_bufs());
+            }
+            self.displaced_bytes = 0;
+        }
         if !self.frame.is_multiple_of(PRUNE_FRAMES) || self.entries.is_empty() {
+            if had_displaced {
+                self.sync_gauge();
+            }
             return;
         }
         let before = self.entries.len();
@@ -165,6 +226,7 @@ impl TextQuads {
     pub(in crate::runtime) fn clear(&mut self) {
         self.entries = HashMap::default();
         self.by_layout = HashMap::default();
+        self.clear_displaced();
         self.clear_spare_pool();
         self.style_map_scratch = HashMap::default();
         self.piece_color_scratch = Vec::new();
@@ -199,6 +261,7 @@ impl TextQuads {
         keep_node: impl Fn(NodeId) -> bool,
         is_seen: impl Fn(NodeId) -> bool,
     ) {
+        self.clear_displaced();
         self.clear_spare_pool();
         self.style_map_scratch.clear();
         self.piece_color_scratch.clear();
@@ -299,6 +362,7 @@ impl TextQuads {
         if self.max_entries == 0 || self.max_bytes == 0 {
             self.entries.clear();
             self.by_layout.clear();
+            self.clear_displaced();
             self.clear_spare_pool();
             self.style_map_scratch.clear();
             self.piece_color_scratch.clear();

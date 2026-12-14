@@ -2,7 +2,6 @@
 //! 4-byte optional parent indices, and boxed per-text-node layout state.
 
 use std::borrow::Borrow;
-use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
 use std::fmt;
 use std::hash::{Hash, Hasher};
@@ -11,122 +10,8 @@ use std::rc::Rc;
 
 use crate::el::TextSpec;
 
-/// Maximum unmounted `NodePath` keys buffered for O(removed) `TreeState::path_ids` pruning
-/// before falling back to a full `retain` sweep on mass teardown.
-const MAX_RETIRED_PATHS: usize = 4096;
-
-/// Maximum empty `Box<NodeExtra>` allocations retained in the thread-local recycle pool
-/// (~2.5 MiB on 64-bit at `40 B` per box, covering 50k-text-node rebuilds with zero `malloc` /
-/// `free` syscalls).
-const MAX_EXTRA_POOL_LEN: usize = 65_536;
-
-struct RetiredPaths {
-    paths: Vec<Rc<str>>,
-    overflowed: bool,
-}
-
-struct NodeExtraPool {
-    #[allow(clippy::vec_box)]
-    boxes: Vec<Box<NodeExtra>>,
-    lease: procwatch::Lease,
-}
-
-impl NodeExtraPool {
-    const fn new() -> Self {
-        Self {
-            boxes: Vec::new(),
-            lease: procwatch::Lease::empty(&super::tree_state::NODES_GAUGE),
-        }
-    }
-
-    #[inline]
-    fn retained_bytes(&self) -> usize {
-        self.boxes
-            .len()
-            .saturating_mul(size_of::<NodeExtra>())
-            .saturating_add(self.boxes.capacity().saturating_mul(size_of::<Box<NodeExtra>>()))
-    }
-
-    #[inline]
-    fn sync_gauge(&mut self) {
-        if procwatch::gauges_enabled() {
-            self.lease.set(self.retained_bytes());
-        }
-    }
-}
-
-thread_local! {
-    static RETIRED_PATHS: RefCell<RetiredPaths> = const {
-        RefCell::new(RetiredPaths { paths: Vec::new(), overflowed: false })
-    };
-    static SUPPRESS_RETIRED_PATHS: Cell<u32> = const { Cell::new(0) };
-    static EXTRA_POOL: RefCell<NodeExtraPool> = const { RefCell::new(NodeExtraPool::new()) };
-    #[cfg(test)]
-    static EXTRA_POOL_HITS: Cell<u64> = const { Cell::new(0) };
-    #[cfg(test)]
-    static EXTRA_POOL_MISSES: Cell<u64> = const { Cell::new(0) };
-}
-
-#[cold]
-#[inline(never)]
-fn record_retired_path(rc: Rc<str>) {
-    if SUPPRESS_RETIRED_PATHS.try_with(Cell::get).unwrap_or(1) != 0 {
-        return;
-    }
-    RETIRED_PATHS
-        .try_with(|cell| {
-            if let Ok(mut state) = cell.try_borrow_mut()
-                && !state.overflowed
-            {
-                if state.paths.len() < MAX_RETIRED_PATHS {
-                    state.paths.push(rc);
-                } else {
-                    state.paths.clear();
-                    state.overflowed = true;
-                }
-            }
-        })
-        .ok();
-}
-
-#[inline]
-fn pop_extra_box() -> Option<Box<NodeExtra>> {
-    EXTRA_POOL
-        .try_with(|cell| cell.try_borrow_mut().ok()?.boxes.pop())
-        .ok()
-        .flatten()
-}
-
-#[inline]
-fn alloc_extra_box(
-    text: Option<NodeText>,
-    cold: crate::cold::Cold<super::NodeCold>,
-) -> Box<NodeExtra> {
-    if let Some(mut boxed) = pop_extra_box() {
-        #[cfg(test)]
-        EXTRA_POOL_HITS.try_with(|c| c.set(c.get().wrapping_add(1))).ok();
-        boxed.text = text;
-        boxed.cold = cold;
-        boxed
-    } else {
-        #[cfg(test)]
-        EXTRA_POOL_MISSES.try_with(|c| c.set(c.get().wrapping_add(1))).ok();
-        Box::new(NodeExtra { text, cold })
-    }
-}
-
-#[inline]
-fn recycle_extra_box(boxed: Box<NodeExtra>) {
-    EXTRA_POOL
-        .try_with(|cell| {
-            if let Ok(mut pool) = cell.try_borrow_mut()
-                && pool.boxes.len() < MAX_EXTRA_POOL_LEN
-            {
-                pool.boxes.push(boxed);
-            }
-        })
-        .ok();
-}
+mod pool;
+use pool::{alloc_extra_box, record_retired_path, recycle_extra_box};
 
 /// Reference-counted immutable node path (`16 B` inline), shared between `Node::path` and
 /// `TreeState::path_ids` so each non-empty path string lives in a single heap allocation.
@@ -167,95 +52,8 @@ impl NodePath {
     }
 
     #[inline(always)]
-    pub(in crate::runtime) fn ptr_eq_rc(&self, rc: &Rc<str>) -> bool {
-        self.0.as_ref().is_some_and(|own| Rc::ptr_eq(own, rc))
-    }
-
-    /// Runs `f` with retired-path recording suppressed so `path_ids` removals never re-enqueue
-    /// keys being pruned.
-    pub(in crate::runtime) fn without_retired_tracking<R>(f: impl FnOnce() -> R) -> R {
-        struct Guard;
-        impl Drop for Guard {
-            #[inline]
-            fn drop(&mut self) {
-                SUPPRESS_RETIRED_PATHS
-                    .try_with(|c| c.set(c.get().saturating_sub(1)))
-                    .ok();
-            }
-        }
-        SUPPRESS_RETIRED_PATHS
-            .try_with(|c| c.set(c.get().saturating_add(1)))
-            .ok();
-        let _guard = Guard;
-        f()
-    }
-
-    /// Drains the thread-local retired-path candidate list, returning `(candidates, overflowed)`.
-    pub(in crate::runtime) fn take_retired() -> (Vec<Rc<str>>, bool) {
-        RETIRED_PATHS
-            .try_with(|cell| {
-                cell.try_borrow_mut().map_or((Vec::new(), true), |mut s| {
-                    let out = std::mem::take(&mut s.paths);
-                    let overflowed = std::mem::take(&mut s.overflowed);
-                    (out, overflowed)
-                })
-            })
-            .unwrap_or((Vec::new(), true))
-    }
-
-    /// Re-enqueues retired candidates belonging to sibling runtimes on the same thread.
-    pub(in crate::runtime) fn push_foreign_retired(foreign: Vec<Rc<str>>) {
-        if foreign.is_empty() {
-            return;
-        }
-        RETIRED_PATHS
-            .try_with(|cell| {
-                if let Ok(mut s) = cell.try_borrow_mut()
-                    && !s.overflowed
-                {
-                    for rc in foreign {
-                        if s.paths.len() < MAX_RETIRED_PATHS {
-                            s.paths.push(rc);
-                        } else {
-                            s.paths.clear();
-                            s.overflowed = true;
-                            break;
-                        }
-                    }
-                }
-            })
-            .ok();
-    }
-
-    /// Filters `candidates` to drop entries belonging to `own_path_ids` (or already freed) while
-    /// preserving any candidate still held by a sibling runtime's `path_ids`.
-    pub(in crate::runtime) fn requeue_foreign_retired(
-        candidates: Vec<Rc<str>>,
-        own_path_ids: &crate::runtime::HashMap<NodePath, crate::runtime::NodeId>,
-    ) {
-        let mut foreign = Vec::new();
-        for rc in candidates {
-            if !own_path_ids
-                .get_key_value(rc.as_ref())
-                .is_some_and(|(existing, _)| existing.ptr_eq_rc(&rc))
-                && Rc::strong_count(&rc) > 1
-            {
-                foreign.push(rc);
-            }
-        }
-        Self::push_foreign_retired(foreign);
-    }
-
-    /// Releases the thread-local retired-path buffer on idle `rest()` / `release_hidden()`.
-    pub(in crate::runtime) fn clear_retired() {
-        RETIRED_PATHS
-            .try_with(|cell| {
-                if let Ok(mut s) = cell.try_borrow_mut() {
-                    s.paths = Vec::new();
-                    s.overflowed = false;
-                }
-            })
-            .ok();
+    pub(in crate::runtime) fn ptr_addr(&self) -> Option<usize> {
+        self.0.as_ref().map(|own| own.as_ptr().addr())
     }
 }
 
@@ -267,8 +65,9 @@ impl Drop for NodePath {
         };
         // Surviving rebuilds hold >= 3 strong refs (`path_ids` + old + new); removals hold 1.
         // Only a drop from 2 -> 1 indicates a node just unmounted while still in `path_ids`.
+        // Copy only bytes + address so `rc` drops immediately to `strong_count == 1`.
         if Rc::strong_count(&rc) == 2 {
-            record_retired_path(rc);
+            record_retired_path(rc.as_ref(), rc.as_ptr().addr());
         }
     }
 }
@@ -503,87 +302,7 @@ impl NodeColdSlot {
         }
     }
 
-    /// Refreshes the thread-local `Box<NodeExtra>` pool's `rune.runtime.nodes` heap lease.
-    #[inline]
-    pub(in crate::runtime) fn sync_extra_pool_gauge() {
-        if !procwatch::gauges_enabled() {
-            return;
-        }
-        EXTRA_POOL
-            .try_with(|cell| {
-                if let Ok(mut pool) = cell.try_borrow_mut() {
-                    pool.sync_gauge();
-                }
-            })
-            .ok();
-    }
 
-    /// Trims excess pooled `Box<NodeExtra>` allocations on active `trim_unused`, keeping at most
-    /// `max_keep` warm boxes and syncing `rune.runtime.nodes`.
-    pub(in crate::runtime) fn trim_extra_pool(max_keep: usize) {
-        let keep = max_keep.min(MAX_EXTRA_POOL_LEN);
-        EXTRA_POOL
-            .try_with(|cell| {
-                if let Ok(mut pool) = cell.try_borrow_mut() {
-                    if pool.boxes.len() > keep {
-                        pool.boxes.truncate(keep);
-                    }
-                    let cap_limit = keep.saturating_mul(2);
-                    if pool.boxes.capacity() > cap_limit {
-                        pool.boxes.shrink_to(keep);
-                    }
-                    pool.sync_gauge();
-                }
-            })
-            .ok();
-    }
-
-    /// Releases every pooled `Box<NodeExtra>` and its backing `Vec` on idle `rest()` /
-    /// `release_hidden()` / zero-commit trim, returning the pool's heap lease to `0`.
-    pub(in crate::runtime) fn clear_extra_pool() {
-        EXTRA_POOL
-            .try_with(|cell| {
-                if let Ok(mut pool) = cell.try_borrow_mut() {
-                    pool.boxes = Vec::new();
-                    pool.sync_gauge();
-                }
-            })
-            .ok();
-    }
-
-    #[cfg(test)]
-    pub(in crate::runtime) fn extra_pool_len() -> usize {
-        EXTRA_POOL
-            .try_with(|cell| cell.try_borrow().map_or(0, |p| p.boxes.len()))
-            .unwrap_or(0)
-    }
-
-    #[cfg(test)]
-    pub(in crate::runtime) fn extra_pool_bytes() -> usize {
-        EXTRA_POOL
-            .try_with(|cell| cell.try_borrow().map_or(0, |p| p.retained_bytes()))
-            .unwrap_or(0)
-    }
-
-    #[cfg(test)]
-    pub(in crate::runtime) fn extra_pool_gauge_bytes() -> usize {
-        EXTRA_POOL
-            .try_with(|cell| cell.try_borrow().map_or(0, |p| p.lease.bytes()))
-            .unwrap_or(0)
-    }
-
-    #[cfg(test)]
-    pub(in crate::runtime) fn extra_pool_stats() -> (u64, u64) {
-        let hits = EXTRA_POOL_HITS.try_with(Cell::get).unwrap_or(0);
-        let misses = EXTRA_POOL_MISSES.try_with(Cell::get).unwrap_or(0);
-        (hits, misses)
-    }
-
-    #[cfg(test)]
-    pub(in crate::runtime) fn reset_extra_pool_stats() {
-        EXTRA_POOL_HITS.try_with(|c| c.set(0)).ok();
-        EXTRA_POOL_MISSES.try_with(|c| c.set(0)).ok();
-    }
 
     #[cfg(any(debug_assertions, test))]
     #[inline(always)]

@@ -32,6 +32,10 @@ const ACTIVE_STALE_PIECE_FRAMES: u64 = 16;
 const MAX_SPARE_SLOTS: usize = 32;
 const MAX_SPARE_ENTRY_BYTES: usize = 32 << 10;
 const MAX_SPARE_POOL_BYTES: usize = 256 << 10;
+/// Transient same-frame donor slots holding entries displaced from multi-paragraph slots so
+/// forward piece shifts (`[A, B] -> [X, A, B]`) reuse `A` and `B` within the same paint pass.
+const MAX_DISPLACED_DONORS: usize = 4;
+const MAX_DISPLACED_BYTES: usize = 64 << 10;
 /// Hashbrown 64-bucket capacity (`7/8 * 64 = 56`), avoiding no-op `shrink_to` churn.
 const MAX_ACTIVE_STYLE_MAP_CAP: usize = 56;
 const MAX_ACTIVE_COLOR_SCRATCH_CAP: usize = 64;
@@ -225,9 +229,16 @@ fn try_match_entry(
 /// Each still text piece's quads as it last drew them, keyed by `(NodeId, piece_index)` so a
 /// changing text drops its superseded quads immediately instead of holding every recent value
 /// until the 64-frame sweep. Bounded in entries and heap bytes with least-recently-used eviction.
+enum HitTarget {
+    Entry(Slot),
+    Displaced(usize),
+}
+
 pub(in crate::runtime) struct TextQuads {
     entries: HashMap<Slot, Entry>,
     by_layout: HashMap<(LayoutId, u8), Slot>,
+    displaced: Vec<(u8, Entry)>,
+    displaced_bytes: usize,
     spare_pool: Vec<SpareBufs>,
     spare_pool_bytes: usize,
     style_map_scratch: StyleMap,
@@ -249,6 +260,8 @@ impl TextQuads {
         Self {
             entries: HashMap::default(),
             by_layout: HashMap::default(),
+            displaced: Vec::new(),
+            displaced_bytes: 0,
             spare_pool: Vec::new(),
             spare_pool_bytes: 0,
             style_map_scratch: HashMap::default(),
@@ -320,6 +333,10 @@ impl TextQuads {
             .by_layout
             .capacity()
             .saturating_mul(size_of::<((LayoutId, u8), Slot)>() + 1);
+        let displaced_vec_bytes = self
+            .displaced
+            .capacity()
+            .saturating_mul(size_of::<(u8, Entry)>());
         let spare_vec_bytes = self
             .spare_pool
             .capacity()
@@ -339,6 +356,8 @@ impl TextQuads {
         self.bytes
             + cap_slack * size_of::<(Slot, Entry)>()
             + by_layout_bytes
+            + self.displaced_bytes
+            + displaced_vec_bytes
             + self.spare_pool_bytes
             + spare_vec_bytes
             + style_map_bytes
@@ -377,7 +396,7 @@ impl TextQuads {
             return None;
         }
         let slot = Slot::new(node, piece, glide.phase)?;
-        let mut matched: Option<(Slot, [f32; 2])> = None;
+        let mut matched: Option<(HitTarget, [f32; 2])> = None;
         let mut allow_layout_fallback = true;
         if let Some(e) = self.entries.get(&slot)
             && e.layout == layout
@@ -396,32 +415,54 @@ impl TextQuads {
                 current_page_gens,
                 true,
             ) {
-                matched = Some((slot, delta));
+                matched = Some((HitTarget::Entry(slot), delta));
             }
         }
-        if matched.is_none()
-            && allow_layout_fallback
-            && layout != 0
-            && let Some(&donor) = self.by_layout.get(&(layout, glide.phase))
-            && donor != slot
-            && let Some(e) = self.entries.get(&donor)
-            && let Some(delta) = try_match_entry(
-                e,
-                layout,
-                key,
-                origin,
-                glide.carry,
-                clip,
-                tk,
-                raster,
-                current_page_gens,
-                false,
-            )
-        {
-            matched = Some((donor, delta));
+        if matched.is_none() && allow_layout_fallback && layout != 0 {
+            if let Some(&donor) = self.by_layout.get(&(layout, glide.phase))
+                && donor != slot
+                && let Some(e) = self.entries.get(&donor)
+                && let Some(delta) = try_match_entry(
+                    e,
+                    layout,
+                    key,
+                    origin,
+                    glide.carry,
+                    clip,
+                    tk,
+                    raster,
+                    current_page_gens,
+                    false,
+                )
+            {
+                matched = Some((HitTarget::Entry(donor), delta));
+            } else {
+                for (idx, (phase, e)) in self.displaced.iter().enumerate() {
+                    if *phase == glide.phase
+                        && let Some(delta) = try_match_entry(
+                            e,
+                            layout,
+                            key,
+                            origin,
+                            glide.carry,
+                            clip,
+                            tk,
+                            raster,
+                            current_page_gens,
+                            false,
+                        )
+                    {
+                        matched = Some((HitTarget::Displaced(idx), delta));
+                        break;
+                    }
+                }
+            }
         }
-        let (hit_slot, delta) = matched?;
-        let e = self.entries.get_mut(&hit_slot)?;
+        let (target, delta) = matched?;
+        let e = match target {
+            HitTarget::Entry(hit_slot) => self.entries.get_mut(&hit_slot)?,
+            HitTarget::Displaced(idx) => &mut self.displaced[idx].1,
+        };
         self.stamp += 1;
         (e.used, e.stamp) = (self.frame, self.stamp);
         Some(CachedQuads {
@@ -500,6 +541,27 @@ impl TextQuads {
                 self.sync_gauge();
             }
             return;
+        }
+        // On a multi-paragraph forward shift (`[A, B] -> [X, A, B]`), preserve the displaced
+        // donor `A` in `self.displaced` for the remainder of this frame instead of overwriting it
+        // in place before `piece + 1` reads `A`. Single-piece edits (`!has_next_piece`) overwrite
+        // in place so their inner `Vec` capacities stay pinned.
+        let preserve_displaced = slot
+            .piece
+            .checked_add(1)
+            .is_some_and(|next_piece| {
+                self.entries.contains_key(&Slot { node: slot.node, piece: next_piece, phase: slot.phase })
+            })
+            && self.entries.get(&slot).is_some_and(|e| {
+                e.complete && !e.instances.is_empty() && e.layout != 0 && e.layout != layout
+            });
+        if preserve_displaced && let Some(old) = self.entries.remove(&slot) {
+            Self::unindex_layout(&mut self.by_layout, slot, old.layout);
+            self.bytes -= old.heap_bytes();
+            if slot.phase != 0 {
+                self.glide_entries -= 1;
+            }
+            self.stash_displaced(slot.phase, old);
         }
         let newest = if let Some(e) = self.entries.get_mut(&slot) {
             let prev_layout = e.layout;
@@ -711,6 +773,7 @@ impl TextQuads {
     }
     pub(in crate::runtime) fn set_limits(&mut self, max_entries: usize, max_bytes: usize) {
         (self.max_entries, self.max_bytes) = (max_entries, max_bytes);
+        self.clear_displaced();
         self.clear_spare_pool();
         if self.entries.len() > self.max_entries || self.bytes > self.max_bytes {
             self.evict(u64::MAX);

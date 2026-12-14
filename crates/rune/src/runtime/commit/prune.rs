@@ -74,9 +74,9 @@ impl RuntimeCore {
                     || motion.stacks.contains_key(id)
                     || motion.grows.contains_key(id)
                     || motion.has_reveal(*id))
-                && let Some(rc) = path.as_rc()
+                && !path.is_empty()
             {
-                tree.pinned_unmounted_paths.push(std::rc::Rc::clone(rc));
+                tree.pinned_unmounted_paths.push(path.as_str().to_owned());
             }
         }
     }
@@ -86,11 +86,13 @@ impl RuntimeCore {
             self.commit.memo.parked.parked_id_count()
         } else {
             self.commit.memo.parked.mark_path_ids_pruned();
+            self.tree.parked_paths_exact = false;
             0
         };
         if !keep_parked {
             types::NodePath::without_retired_tracking(|| {
                 self.tree.pinned_unmounted_paths = Vec::new();
+                self.tree.retired_paths = Vec::new();
                 types::NodePath::clear_retired();
                 if self.tree.path_ids.len() > self.tree.node_index.len() {
                     #[cfg(test)]
@@ -104,26 +106,42 @@ impl RuntimeCore {
             return;
         }
 
-        let (candidates, overflowed) = types::NodePath::take_retired();
-        if self.tree.path_ids.len() <= self.tree.node_index.len().saturating_add(parked_count) {
+        if parked_count == 0 {
+            self.tree.parked_paths_exact = true;
+        }
+        let batch = types::NodePath::take_retired();
+        let mut own_retired = std::mem::take(&mut self.tree.retired_paths);
+
+        // Only treat `parked_count` as an exact resident count when `prune_path_ids(false)` has
+        // not stripped parked entries from `path_ids`. When residency is uncertain, never trust
+        // `parked_count` to skip pruning (which could hide detached `Picked` paths).
+        let verified_parked = if self.tree.parked_paths_exact {
+            parked_count
+        } else {
+            0
+        };
+        if self.tree.parked_paths_exact
+            && self.tree.path_ids.len() <= self.tree.node_index.len().saturating_add(verified_parked)
+        {
             if self.tree.path_ids.len() <= self.tree.node_index.len() {
                 self.tree.pinned_unmounted_paths.clear();
             }
-            if !candidates.is_empty() {
-                types::NodePath::requeue_foreign_retired(candidates, &self.tree.path_ids);
-            }
+            own_retired.clear();
+            self.tree.retired_paths = own_retired;
+            types::NodePath::recycle_retired_batch(batch);
             return;
         }
 
-        let total_candidates = candidates
+        let total_candidates = batch
             .len()
+            .saturating_add(own_retired.len())
             .saturating_add(self.tree.pinned_unmounted_paths.len());
-        let use_incremental = !overflowed
+        let use_incremental = self.tree.parked_paths_exact
+            && !batch.overflowed
             && total_candidates > 0
             && total_candidates.saturating_mul(4) < self.tree.path_ids.len();
 
         if use_incremental {
-            let mut foreign: Vec<std::rc::Rc<str>> = Vec::new();
             let mut still_pinned = std::mem::take(&mut self.tree.pinned_unmounted_paths);
             types::NodePath::without_retired_tracking(|| {
                 let Self {
@@ -141,7 +159,7 @@ impl RuntimeCore {
                 };
 
                 still_pinned.retain(|path| {
-                    let Some(&id) = tree.path_ids.get(path.as_ref()) else {
+                    let Some(&id) = tree.path_ids.get(path.as_str()) else {
                         return false;
                     };
                     if tree.node_index.contains_key(&id)
@@ -152,53 +170,69 @@ impl RuntimeCore {
                     if is_non_parked_pin(id) {
                         return true;
                     }
-                    tree.path_ids.remove(path.as_ref());
+                    tree.path_ids.remove(path.as_str());
                     false
                 });
 
-                for rc in candidates {
-                    let own_id = tree
-                        .path_ids
-                        .get_key_value(rc.as_ref())
-                        .filter(|(existing, _)| existing.ptr_eq_rc(&rc))
-                        .map(|(_, &id)| id);
-                    if let Some(id) = own_id {
+                {
+                    let mut check_path = |path_str: &str, expect_addr: Option<usize>| {
+                        let own_id = tree
+                            .path_ids
+                            .get_key_value(path_str)
+                            .filter(|(existing, _)| {
+                                expect_addr.is_none_or(|addr| existing.ptr_addr() == Some(addr))
+                            })
+                            .map(|(_, &id)| id);
+                        let Some(id) = own_id else {
+                            return;
+                        };
                         if tree.node_index.contains_key(&id)
                             || commit.memo.parked.contains_node_id(id)
                         {
-                            continue;
+                            return;
                         }
                         if is_non_parked_pin(id) {
-                            if !still_pinned.iter().any(|p| std::rc::Rc::ptr_eq(p, &rc)) {
-                                still_pinned.push(rc);
+                            if !still_pinned.iter().any(|p| p == path_str) {
+                                still_pinned.push(path_str.to_owned());
                             }
                         } else {
-                            tree.path_ids.remove(rc.as_ref());
+                            tree.path_ids.remove(path_str);
                         }
-                    } else if std::rc::Rc::strong_count(&rc) > 1 {
-                        foreign.push(rc);
+                    };
+
+                    for path_str in own_retired.drain(..) {
+                        check_path(&path_str, None);
+                    }
+                    for (path_str, addr) in batch.iter() {
+                        check_path(path_str, Some(addr));
                     }
                 }
                 tree.pinned_unmounted_paths = still_pinned;
             });
-            if !foreign.is_empty() {
-                types::NodePath::push_foreign_retired(foreign);
-            }
+            self.tree.retired_paths = own_retired;
+            types::NodePath::recycle_retired_batch(batch);
+
             let max_expected = self
                 .tree
                 .node_index
                 .len()
-                .saturating_add(parked_count)
+                .saturating_add(verified_parked)
                 .saturating_add(self.tree.pinned_unmounted_paths.len());
             if self.tree.path_ids.len() <= max_expected {
                 #[cfg(test)]
                 record_path_prune_incremental();
                 return;
             }
-        } else if !candidates.is_empty() {
-            types::NodePath::requeue_foreign_retired(candidates, &self.tree.path_ids);
+        } else {
+            own_retired.clear();
+            self.tree.retired_paths = own_retired;
+            types::NodePath::recycle_retired_batch(batch);
         }
 
+        if self.tree.path_ids.len() <= self.tree.node_index.len() {
+            self.tree.pinned_unmounted_paths.clear();
+            return;
+        }
         types::NodePath::without_retired_tracking(|| {
             #[cfg(test)]
             record_path_prune_full();
@@ -522,27 +556,32 @@ impl RuntimeCore {
         remap.clear();
         remap.resize(old.len(), None);
         self.tree.node_index.rebuild(old.len());
-        for (old_idx, mut n) in old.drain(..).enumerate() {
-            if !self.scene.contains(n.id) {
-                if old_idx < old_present_len {
+        types::NodePath::without_retired_tracking(|| {
+            for (old_idx, mut n) in old.drain(..).enumerate() {
+                if !self.scene.contains(n.id) {
+                    if old_idx < old_present_len {
+                        present_unchanged = false;
+                    }
+                    if !n.path.is_empty() && self.tree.retired_paths.len() < 2048 {
+                        self.tree.retired_paths.push(n.path.as_str().to_owned());
+                    }
+                    self.hover_pruned(&n);
+                    self.motion.remove_reveal(n.id);
+                    self.motion.retreating_shadows.remove(&n.id);
+                    continue;
+                }
+                let old_parent = n.parent();
+                let new_parent = old_parent.and_then(|p| remap[p]);
+                n.set_parent(new_parent);
+                let idx = self.tree.nodes.len();
+                if old_idx < old_present_len && (idx != old_idx || new_parent != old_parent) {
                     present_unchanged = false;
                 }
-                self.hover_pruned(&n);
-                self.motion.remove_reveal(n.id);
-                self.motion.retreating_shadows.remove(&n.id);
-                continue;
+                remap[old_idx] = Some(idx);
+                self.tree.node_index.insert(n.id, idx);
+                self.tree.nodes.push(n);
             }
-            let old_parent = n.parent();
-            let new_parent = old_parent.and_then(|p| remap[p]);
-            n.set_parent(new_parent);
-            let idx = self.tree.nodes.len();
-            if old_idx < old_present_len && (idx != old_idx || new_parent != old_parent) {
-                present_unchanged = false;
-            }
-            remap[old_idx] = Some(idx);
-            self.tree.node_index.insert(n.id, idx);
-            self.tree.nodes.push(n);
-        }
+        });
         self.tree.spare_nodes = old;
         self.commit.memo.on_prune(&remap);
         remap.clear();
