@@ -359,7 +359,6 @@ fn incremental_cull_cache_reuses_row_spans_across_mutation_focus_swap_and_scroll
             let is_focusable = id == s.focusable_row;
             crate::memo(format!("memo-row-{id}"), (rev, is_focusable), move || {
                 let mut r = row()
-                    .key(format!("row-{id}"))
                     .w_full()
                     .h(ROW_H)
                     .px(12.0)
@@ -456,10 +455,10 @@ fn incremental_cull_cache_reuses_row_spans_across_mutation_focus_swap_and_scroll
         "partial row mutation",
     );
 
-    // 2. Move focus to offscreen row 300 and then back to row 0: dynamic pin updates cleanly and
-    //    still reuses `Rc<[RowSpan]>`.
-    culled.update(|_, tx| tx.focus("row-300", true));
-    reference.update(|_, tx| tx.focus("row-300", true));
+    // 2. Move focus to offscreen row 300 (keyed by `memo("memo-row-300", ..)`): focus lands
+    //    identically to the unculled reference while reusing `Rc<[RowSpan]>`.
+    culled.update(|_, tx| tx.focus("memo-row-300", true));
+    reference.update(|_, tx| tx.focus("memo-row-300", true));
     culled.frame(DT);
     reference.frame(DT);
     assert_eq!(
@@ -467,10 +466,13 @@ fn incremental_cull_cache_reuses_row_spans_across_mutation_focus_swap_and_scroll
         ptr_warm,
         "focus change must reuse cached Rc<[RowSpan]>"
     );
-    assert_eq!(
-        culled.core().kbd.focus.path(),
-        reference.core().kbd.focus.path()
+    let c_focus = culled.core().kbd.focus.path();
+    let r_focus = reference.core().kbd.focus.path();
+    assert!(
+        c_focus.is_some_and(|p| p.ends_with("memo-row-300")),
+        "Tx::focus must land on offscreen focusable memo-row-300, got {c_focus:?}"
     );
+    assert_eq!(c_focus, r_focus);
 
     // 3. Move static pin from row 300 to row 310 via memoized row rebuild.
     culled.update(|s, _| s.focusable_row = 310);

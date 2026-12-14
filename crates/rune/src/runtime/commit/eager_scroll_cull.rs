@@ -163,10 +163,12 @@ struct PlannedList {
     vp_idx: usize,
     list_idx: usize,
     list_end: usize,
+    list_parent: Option<usize>,
     list_id: NodeId,
     list_align: AlignItems,
     web_focus: bool,
     has_external_targets: bool,
+    has_nested_virtual: bool,
     row_ids_hash: u64,
     scroll_y: f32,
     pinned_bottom: bool,
@@ -383,10 +385,12 @@ pub(super) fn prepare_cull_plan(
                 vp_idx: i,
                 list_idx,
                 list_end,
+                list_parent: nodes[list_idx].parent(),
                 list_id,
                 list_align,
                 web_focus: m.defaults.web_focus,
                 has_external_targets: resolved.has_external_targets,
+                has_nested_virtual: resolved.has_nested_virtual,
                 row_ids_hash: resolved.row_ids_hash,
                 scroll_y,
                 pinned_bottom,
@@ -443,11 +447,12 @@ pub(super) fn prepare_cull_plan(
 fn defer_offscreen_row(taffy: &mut LayoutEngine, nodes: &mut [Node], start: usize, end: usize) {
     let already_deferred = !nodes[start].rebuilt()
         && !taffy.has_cached_layout(nodes[start].taffy)
-        && (start + 1 >= end
-            || (nodes[start + 1].deferred_offscreen()
-                && nodes[(start + 1)..end]
-                    .iter()
-                    .all(|n| !n.rebuilt() && n.deferred_offscreen() && n.text_layout().is_none())));
+        && nodes[(start + 1)..end].iter().all(|n| {
+            !n.rebuilt()
+                && n.deferred_offscreen()
+                && !taffy.has_cached_layout(n.taffy)
+                && n.text_layout().is_none()
+        });
     if already_deferred {
         return;
     }
@@ -537,9 +542,11 @@ pub(super) fn mark_deferred_rows(
                     nodes_len: nodes.len(),
                     list_idx: pl.list_idx,
                     list_end: pl.list_end,
+                    list_parent: pl.list_parent,
                     list_align: pl.list_align,
                     web_focus: pl.web_focus,
                     has_external_targets: pl.has_external_targets,
+                    has_nested_virtual: pl.has_nested_virtual,
                     row_ids_hash: pl.row_ids_hash,
                     rows: Rc::clone(&pl.rows),
                     static_pinned: Rc::clone(&pl.static_pinned),
@@ -631,9 +638,11 @@ pub(super) fn mark_deferred_rows(
                     nodes_len: nodes.len(),
                     list_idx: pl.list_idx,
                     list_end: pl.list_end,
+                    list_parent: pl.list_parent,
                     list_align: pl.list_align,
                     web_focus: pl.web_focus,
                     has_external_targets: pl.has_external_targets,
+                    has_nested_virtual: pl.has_nested_virtual,
                     row_ids_hash: pl.row_ids_hash,
                     rows: Rc::clone(&pl.rows),
                     static_pinned: Rc::clone(&pl.static_pinned),

@@ -939,18 +939,28 @@ fn virtual_growth_resize_layout_shift_and_offscreen_overscan_strict_parity() {
         "settled .growth(..) virtual list resize must reuse horizontally shifted badges via LayoutShift"
     );
 
-    // 3. Scroll back to top and trigger an active growth spring on row 2 while checking strict parity.
+    // 3. Scroll back to top and settle first, then trigger an animated growth spring (without
+    //    `tx.instant()`) on row 2 and verify intermediate animated heights under strict parity.
     for r in &mut rts {
-        r.update(|s, tx| {
+        r.update(|_, tx| {
             tx.instant();
             tx.scroll_to_y("vp", 0.0);
-            s.grow_tall = true;
         });
     }
-    for step in 1..=18 {
+    for _ in 0..20 {
+        if !step_triple(&mut rts, 1.0 / 60.0) { break; }
+    }
+    for r in &mut rts {
+        r.update(|s, _| s.grow_tall = true);
+    }
+    let mut saw_intermediate_growth = false;
+    for step in 1..=24 {
         step_triple(&mut rts, 1.0 / 60.0);
         assert_triple_parity(&rts, &format!("virt-active-growth-spring step={step}"));
+        let rh = rts[1].paint.row_h_at(node_idx(&rts[1], "vrow-0002"));
+        if rh > 36.5 && rh < 91.5 { saw_intermediate_growth = true; }
     }
+    assert!(saw_intermediate_growth, "growth spring must animate through intermediate heights");
 
     // 4. Sticky section headers inside scrolled virtual list must fail closed cleanly with zero mismatches.
     let mut sticky_rts = make_triple(

@@ -200,7 +200,7 @@ impl RuntimeCore {
         if end <= i || end > n_nodes {
             return None;
         }
-        let (in_scroll, vis_clip) = (pcold.in_scroll, pinh_clips.1);
+        let vis_clip = pinh_clips.1;
         let (store, nodes, scan_flags, len) =
             (self.scene.store(), &self.tree.nodes, &k.scan_flags, end - i);
         let eff_clip = [
@@ -321,11 +321,7 @@ impl RuntimeCore {
             self.paint.set_drawn_scale(j, 1.0, n_nodes);
             self.paint.seen.set(j, false);
             let cull = [sr[0] - 2.0, sr[1] - 2.0, sr[2] + 2.0, sr[3] + 2.0];
-            let mut bounds = shift::union_bounds(cull, rect_pt.map(|v| v * s));
-            if in_scroll {
-                bounds[1] -= 1.0;
-                bounds[3] += 1.0;
-            }
+            let bounds = shift::union_bounds(cull, rect_pt.map(|v| v * s));
             let has_tf = n
                 .text()
                 .is_some_and(|t| t.truncate_fade || t.cold.live.is_some());

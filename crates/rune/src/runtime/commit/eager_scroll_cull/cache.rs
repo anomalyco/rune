@@ -28,9 +28,11 @@ pub(super) struct CachedRows {
     pub(super) nodes_len: usize,
     pub(super) list_idx: usize,
     pub(super) list_end: usize,
+    pub(super) list_parent: Option<usize>,
     pub(super) list_align: AlignItems,
     pub(super) web_focus: bool,
     pub(super) has_external_targets: bool,
+    pub(super) has_nested_virtual: bool,
     pub(super) row_ids_hash: u64,
     pub(super) rows: Rc<[RowSpan]>,
     /// Row ordinals (`> 0`) pinned solely by node-intrinsic static properties.
@@ -50,12 +52,14 @@ impl CachedRows {
         nodes_len: usize,
         list_idx: usize,
         list_end: usize,
+        list_parent: Option<usize>,
         list_align: AlignItems,
         web_focus: bool,
     ) -> bool {
         self.nodes_len == nodes_len
             && self.list_idx == list_idx
             && self.list_end == list_end
+            && self.list_parent == list_parent
             && self.list_align == list_align
             && self.web_focus == web_focus
             && self.rows.len() >= MIN_SCROLL_CULL_ROWS
@@ -68,6 +72,7 @@ pub(super) struct ResolvedRows {
     pub(super) pinned_children: Vec<u32>,
     pub(super) row_ids_hash: u64,
     pub(super) has_external_targets: bool,
+    pub(super) has_nested_virtual: bool,
 }
 
 #[inline(always)]
@@ -85,30 +90,48 @@ fn node_declares_external_target(n: &Node) -> bool {
         .is_some_and(|r| r.above.is_some() || r.above_boundary.is_some() || r.span_y_of.is_some())
 }
 
+#[inline]
+fn can_skip_external_target_scan(nodes: &[Node], p: &EagerCullViewport) -> bool {
+    let c = &p.cache;
+    if c.has_external_targets
+        || c.has_nested_virtual
+        || p.list_id == NodeId(0)
+        || c.nodes_len != nodes.len()
+        || c.list_idx >= c.list_end
+        || c.list_end > nodes.len()
+    {
+        return false;
+    }
+    let list_node = &nodes[c.list_idx];
+    if list_node.id != p.list_id || list_node.parent() != c.list_parent || list_node.rebuilt() {
+        return false;
+    }
+    let last_in_subtree = c.list_end == c.list_idx + 1
+        || nodes[c.list_end - 1]
+            .parent()
+            .is_some_and(|pr| pr >= c.list_idx);
+    let next_outside =
+        c.list_end == nodes.len() || nodes[c.list_end].parent().is_none_or(|pr| pr < c.list_idx);
+    last_in_subtree && next_outside
+}
+
 /// Collects all external anchor / span targets across `nodes`, skipping unchanged cached lists
-/// that had zero external targets on the previous commit.
+/// whose identity, parent, and subtree boundary match the previous commit and that had neither
+/// external targets nor nested virtual lists.
 pub(super) fn collect_external_targets<'a>(
     nodes: &'a [Node],
     prev_eager_culls: &[EagerCullViewport],
 ) -> Vec<&'a str> {
     let mut external_targets: Vec<&'a str> = Vec::new();
-    let has_skippable = prev_eager_culls.iter().any(|p| {
-        !p.cache.has_external_targets
-            && p.cache.nodes_len == nodes.len()
-            && p.cache.list_end <= nodes.len()
-            && p.cache.list_idx < p.cache.list_end
-            && !nodes[p.cache.list_idx].rebuilt()
-    });
+    let has_skippable = prev_eager_culls
+        .iter()
+        .any(|p| can_skip_external_target_scan(nodes, p));
     let mut i = 0usize;
     while i < nodes.len() {
         if has_skippable
             && let Some(skip_end) = prev_eager_culls.iter().find_map(|p| {
-                (p.cache.list_idx == i
-                    && !p.cache.has_external_targets
-                    && p.cache.nodes_len == nodes.len()
-                    && p.cache.list_end <= nodes.len()
-                    && !nodes[i].rebuilt())
-                .then_some(p.cache.list_end)
+                (p.cache.list_idx == i && can_skip_external_target_scan(nodes, p))
+                    .then_some(p.cache.list_end)
             })
         {
             i = skip_end;
@@ -231,18 +254,21 @@ fn try_incremental_rows(
     pin_ctx: &PinContext<'_>,
     prev: &CachedRows,
 ) -> IncrementalTry {
-    if !prev.matches_frame(
-        nodes.len(),
-        list_idx,
-        list_end,
-        list_align,
-        pin_ctx.web_focus,
-    ) {
+    if prev.has_nested_virtual
+        || !prev.matches_frame(
+            nodes.len(),
+            list_idx,
+            list_end,
+            nodes[list_idx].parent(),
+            list_align,
+            pin_ctx.web_focus,
+        )
+    {
         return IncrementalTry::FallbackFullScan;
     }
 
-    // Fast path 1: list container itself was reused verbatim (`!rebuilt()`), so no descendant was
-    // added, removed, reordered, or rebuilt.
+    // Fast path 1: list container itself was reused verbatim (`!rebuilt()`) and contains no nested
+    // virtual list or virtual items that `remount::emit` could splice inside an unrebuilt ancestor.
     if !nodes[list_idx].rebuilt() {
         let rows = Rc::clone(&prev.rows);
         let static_pinned = Rc::clone(&prev.static_pinned);
@@ -258,6 +284,7 @@ fn try_incremental_rows(
             pinned_children,
             row_ids_hash: prev.row_ids_hash,
             has_external_targets,
+            has_nested_virtual: false,
         });
     }
 
@@ -269,6 +296,7 @@ fn try_incremental_rows(
     let mut cur_hash = 0u64;
     let mut has_zero_id = false;
     let mut all_rows_rebuilt = true;
+    let mut has_nested_virtual = false;
     let mut pin_cursor = 0usize;
     let mut new_static_pinned: Option<Vec<u32>> = None;
 
@@ -283,11 +311,13 @@ fn try_incremental_rows(
             return IncrementalTry::FallbackFullScan;
         }
         let mut row_rebuilt = nodes[start].rebuilt();
+        has_nested_virtual |= nodes[start].virtual_list() || nodes[start].virtual_items();
         for n in &nodes[(start + 1)..end] {
             if !n.parent().is_some_and(|p| p >= start) {
                 return IncrementalTry::FallbackFullScan;
             }
             row_rebuilt |= n.rebuilt();
+            has_nested_virtual |= n.virtual_list() || n.virtual_items();
         }
         expected_start = end;
 
@@ -365,6 +395,7 @@ fn try_incremental_rows(
         pinned_children,
         row_ids_hash: cur_hash,
         has_external_targets,
+        has_nested_virtual,
     })
 }
 
@@ -399,6 +430,7 @@ pub(super) fn resolve_list_rows(
     let mut rows = Vec::new();
     let mut static_pinned = Vec::new();
     let mut cur_hash = 0u64;
+    let mut has_nested_virtual = false;
     let mut cur = list_idx + 1;
     while cur < list_end {
         if nodes[cur].parent() != Some(list_idx) {
@@ -409,6 +441,9 @@ pub(super) fn resolve_list_rows(
             return None;
         }
         cur_hash = mix_row_id(cur_hash, nodes[cur].id.0);
+        has_nested_virtual |= nodes[cur..row_end]
+            .iter()
+            .any(|n| n.virtual_list() || n.virtual_items());
         let row_ord = rows.len() as u32;
         if row_ord != 0 && row_has_static_pin(nodes, cur, row_end, pin_ctx.web_focus) {
             static_pinned.push(row_ord);
@@ -433,5 +468,6 @@ pub(super) fn resolve_list_rows(
         pinned_children,
         row_ids_hash: cur_hash,
         has_external_targets,
+        has_nested_virtual,
     })
 }
