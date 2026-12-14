@@ -51,6 +51,7 @@ fn the_uncaptured_error_handler_hears_unsupported_calls_and_shader_errors() {
     assert!(heard[0].contains("indirect count draws"), "{}", heard[0]);
 }
 
+#[cfg(feature = "metal-wgsl-compiler")]
 #[test]
 fn a_pipeline_past_max_color_targets_is_an_invalid_pipeline_that_draws_nothing() {
     let (device, queue) = gpu();
@@ -101,6 +102,7 @@ fn with_no_scope_or_handler_an_unsupported_call_panics_naming_it() {
 /// Too many colour targets (and too many pass attachments, unsupported vertex formats, and
 /// unmapped texture formats) are validation errors, as wgpu reports them: an Internal scope around
 /// a Validation one doesn't take them.
+#[cfg(feature = "metal-wgsl-compiler")]
 #[test]
 fn too_many_color_targets_go_to_the_validation_scope_not_an_internal_one() {
     let (device, queue) = gpu();
@@ -202,6 +204,7 @@ fn watch_loss(device: &wgpu::Device) -> Arc<Mutex<Vec<String>>> {
     lost
 }
 
+#[cfg(feature = "metal-wgsl-compiler")]
 #[test]
 fn failed_buffer_allocation_reports_oom_and_propagates_invalid_handle() {
     use super::device::fault;
@@ -675,38 +678,41 @@ fn validation_and_unsupported_sites_honor_error_scopes() {
     draw(&device, &queue, &tex, |pass| pass.set_vertex_buffer(8, vb.slice(..)));
     assert!(pollster::block_on(s.pop()).is_some_and(|e| e.to_string().contains("vertex buffer slot 8")));
 
-    // 6a. derive::layout with texture_external without Features::EXTERNAL_TEXTURE reports Validation (not Internal).
-    let ext_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("ext"),
-        source: wgpu::ShaderSource::Wgsl(
-            "@group(0) @binding(0) var ext_tex: texture_external; @compute @workgroup_size(1) fn main() { let _d = textureDimensions(ext_tex); }".into(),
-        ),
-    });
-    let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
-    let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
-    let _ext_pipe = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-        label: Some("ext pipe"), layout: None, module: &ext_mod, entry_point: Some("main"), compilation_options: Default::default(), cache: None,
-    });
-    assert!(pollster::block_on(validation.pop()).is_some_and(|e| e.to_string().contains("external textures")));
-    assert!(pollster::block_on(internal.pop()).is_none());
+    #[cfg(feature = "metal-wgsl-compiler")]
+    {
+        // 6a. derive::layout with texture_external without Features::EXTERNAL_TEXTURE reports Validation (not Internal).
+        let ext_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("ext"),
+            source: wgpu::ShaderSource::Wgsl(
+                "@group(0) @binding(0) var ext_tex: texture_external; @compute @workgroup_size(1) fn main() { let _d = textureDimensions(ext_tex); }".into(),
+            ),
+        });
+        let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
+        let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let _ext_pipe = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("ext pipe"), layout: None, module: &ext_mod, entry_point: Some("main"), compilation_options: Default::default(), cache: None,
+        });
+        assert!(pollster::block_on(validation.pop()).is_some_and(|e| e.to_string().contains("external textures")));
+        assert!(pollster::block_on(internal.pop()).is_none());
 
-    // 6b. derive::layout unsupported precompiled library reports Validation (not Internal).
-    // SAFETY: empty metallib yields an unloaded library module without reading out of bounds.
-    #[allow(unsafe_code)]
-    let pre = unsafe {
-        device.create_shader_module_passthrough(wgpu::ShaderModuleDescriptorPassthrough {
-            label: Some("pre"),
-            metallib: Some(std::borrow::Cow::Borrowed(&[])),
-            ..Default::default()
-        })
-    };
-    let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
-    let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
-    let _p = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-        label: Some("pre pipe"), layout: None, module: &pre, entry_point: Some("main"), compilation_options: Default::default(), cache: None,
-    });
-    assert!(pollster::block_on(validation.pop()).is_some_and(|e| e.to_string().contains("precompiled library")));
-    assert!(pollster::block_on(internal.pop()).is_none());
+        // 6b. derive::layout unsupported precompiled library reports Validation (not Internal).
+        // SAFETY: empty metallib yields an unloaded library module without reading out of bounds.
+        #[allow(unsafe_code)]
+        let pre = unsafe {
+            device.create_shader_module_passthrough(wgpu::ShaderModuleDescriptorPassthrough {
+                label: Some("pre"),
+                metallib: Some(std::borrow::Cow::Borrowed(&[])),
+                ..Default::default()
+            })
+        };
+        let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
+        let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let _p = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("pre pipe"), layout: None, module: &pre, entry_point: Some("main"), compilation_options: Default::default(), cache: None,
+        });
+        assert!(pollster::block_on(validation.pop()).is_some_and(|e| e.to_string().contains("precompiled library")));
+        assert!(pollster::block_on(internal.pop()).is_none());
+    }
 
     // 7. MetalSurface::configure unsupported color space reports Validation.
     let layer = objc2_quartz_core::CAMetalLayer::new();
