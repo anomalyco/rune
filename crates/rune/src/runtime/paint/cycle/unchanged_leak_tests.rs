@@ -286,7 +286,7 @@ fn delayed_loop_wake_behind_earlier_scroll_hold_wake_is_not_masked_or_dropped() 
 /// Suite 1c: A pending animated-image wake (`image_wake`, `0.80 s`) sitting behind an earlier
 /// `scroll_hold_wake` (`0.30 s`) must NOT be masked by `MotionState::loop_wake()`'s min or
 /// dropped when `scroll_hold_wake` expires at `0.30 s`.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "gif"))]
 #[test]
 fn image_wake_behind_earlier_scroll_hold_wake_is_not_masked_or_dropped() {
     // Minimal 1x1 2-frame infinite-loop GIF: frame 0 red (800 ms = 80 centiseconds = 0x0050),
