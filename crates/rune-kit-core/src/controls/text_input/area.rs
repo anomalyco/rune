@@ -37,8 +37,8 @@ enum AreaScrollBar {
 ///     .build(&k)
 /// # ;
 /// ```
-pub struct TextArea {
-    edit: TextEdit,
+pub struct TextArea<'a> {
+    edit: &'a TextEdit,
     label: Option<String>,
     description: Option<String>,
     placeholder: String,
@@ -57,10 +57,10 @@ pub struct TextArea {
     key_preview: Option<Box<dyn FnOnce(El) -> El>>,
 }
 
-impl TextArea {
-    pub fn new(edit: &TextEdit) -> TextArea {
+impl<'a> TextArea<'a> {
+    pub fn new(edit: &'a TextEdit) -> TextArea<'a> {
         TextArea {
-            edit: edit.clone(),
+            edit,
             label: None,
             description: None,
             placeholder: String::new(),
@@ -302,7 +302,7 @@ impl TextArea {
         let red = self.invalid && !disabled && (k.invalid_text || self.plain);
         let ink = if red { c.danger.fg } else { c.text_base };
         let hint = if red { c.danger.fg } else { k.field_placeholder_color() };
-        let raw = editor_input(k, &self.edit, style, ink, self.placeholder.clone(), hint)
+        let raw = editor_input(k, self.edit, style, ink, self.placeholder.clone(), hint)
             .w_full()
             .wrap_anywhere();
         let field = headless::TextField::wrap(raw)

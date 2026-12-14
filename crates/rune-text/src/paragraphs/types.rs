@@ -153,7 +153,85 @@ pub struct ParagraphLayout {
     pub(super) lazy: Option<Rc<Lazy>>,
 }
 
+const PARAGRAPH_POOL_SLOTS: usize = 4;
+const PARAGRAPH_POOL_MIN_CAP: usize = 8;
+const PARAGRAPH_POOL_MAX_CAP: usize = 4096;
+
+thread_local! {
+    static PARAGRAPH_VEC_POOL: std::cell::RefCell<[Vec<Paragraph>; PARAGRAPH_POOL_SLOTS]> =
+        const { std::cell::RefCell::new([Vec::new(), Vec::new(), Vec::new(), Vec::new()]) };
+}
+
+pub(super) fn take_paragraph_vec(min_cap: usize) -> Vec<Paragraph> {
+    let mut recycled = PARAGRAPH_VEC_POOL
+        .try_with(|cell| {
+            let Ok(mut pool) = cell.try_borrow_mut() else {
+                return Vec::new();
+            };
+            let best = pool
+                .iter()
+                .enumerate()
+                .filter(|(_, v)| v.capacity() >= min_cap)
+                .min_by_key(|(_, v)| v.capacity())
+                .or_else(|| {
+                    pool.iter()
+                        .enumerate()
+                        .filter(|(_, v)| v.capacity() > 0)
+                        .max_by_key(|(_, v)| v.capacity())
+                })
+                .map(|(i, _)| i);
+            best.map(|i| std::mem::take(&mut pool[i])).unwrap_or_default()
+        })
+        .unwrap_or_default();
+    if recycled.capacity() < min_cap {
+        recycled.reserve(min_cap);
+    }
+    recycled
+}
+
+fn recycle_paragraph_vec(mut v: Vec<Paragraph>) {
+    v.clear();
+    let cap = v.capacity();
+    if !(PARAGRAPH_POOL_MIN_CAP..=PARAGRAPH_POOL_MAX_CAP).contains(&cap) {
+        return;
+    }
+    let _ = PARAGRAPH_VEC_POOL.try_with(|cell| {
+        let Ok(mut pool) = cell.try_borrow_mut() else {
+            return;
+        };
+        if let Some(slot) = pool.iter_mut().find(|s| s.capacity() == 0) {
+            *slot = v;
+            return;
+        }
+        if let Some(smallest) = pool.iter_mut().min_by_key(|s| s.capacity())
+            && smallest.capacity() < cap
+        {
+            *smallest = v;
+        }
+    });
+}
+
+impl Drop for ParagraphLayout {
+    fn drop(&mut self) {
+        let v = std::mem::take(&mut self.paragraphs);
+        recycle_paragraph_vec(v);
+    }
+}
+
 impl ParagraphLayout {
+    /// Records the most recent `TextEdit` revision and single-range splice bounds for a live
+    /// direct-display buffer `(ptr, len)` so the upcoming layout pass can compute unchanged
+    /// prefix/suffix bounds in O(1) without cloning the document string into `Keyed`.
+    #[doc(hidden)]
+    pub fn note_edit_hint(
+        ptr: usize,
+        len: usize,
+        rev: u64,
+        last_edit: Option<(u64, u64, u32, u32, u32)>,
+    ) {
+        super::keying::note_edit_hint(ptr, len, rev, last_edit);
+    }
+
     /// Process-monotonic non-zero identity of this layout, stamped whenever a layout is built,
     /// filled (`fill_paragraphs`), or updated (`with_span_proof`).
     #[inline]

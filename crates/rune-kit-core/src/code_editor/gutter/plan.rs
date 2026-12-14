@@ -1,7 +1,10 @@
+use std::cell::RefCell;
 use std::fmt::Write as _;
 use std::ops::Range;
+use std::rc::Rc;
 
 use rune::TextStyle;
+use rune::el::TextStr;
 
 use super::{resolve_gutter_digits, resolve_gutter_width_with_folds, visual_rows_per_logical_line};
 use crate::code_editor::fold::{FoldByteMap, FoldMap, FoldMarker, resolve_line_starts};
@@ -19,11 +22,97 @@ pub(in crate::code_editor) struct GutterOptions<'a> {
     pub(in crate::code_editor) format_numbers: bool,
 }
 
-/// Geometry shared between the line-number gutter and the active-line band behind the editor.
+const MAX_PLAN_CACHE_ENTRIES: usize = 4;
+const MAX_PLAN_CACHE_BYTES: usize = 256 * 1024;
+
+fn empty_rows() -> Rc<[usize]> {
+    thread_local! {
+        static EMPTY: Rc<[usize]> = Rc::from([]);
+    }
+    EMPTY.with(Rc::clone)
+}
+
+#[derive(Clone)]
+struct CachedGutterPlan {
+    first_line: usize,
+    vis_count: usize,
+    visual_rows: Option<Rc<[usize]>>,
+    gutter_text: Rc<str>,
+    row_to_source_line: Rc<[usize]>,
+    num_ranges: Rc<[(u32, u32)]>,
+    row_offsets: Rc<[u32]>,
+    bytes: usize,
+}
+
+impl CachedGutterPlan {
+    #[inline]
+    fn matches(&self, first_line: usize, vis_count: usize, visual_rows: Option<&Rc<[usize]>>) -> bool {
+        if self.first_line != first_line || self.vis_count != vis_count {
+            return false;
+        }
+        match (self.visual_rows.as_ref(), visual_rows) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Rc::ptr_eq(a, b) || a.as_ref() == b.as_ref(),
+            _ => false,
+        }
+    }
+}
+
 #[derive(Default)]
+struct GutterPlanCache {
+    entries: Vec<CachedGutterPlan>,
+    bytes: usize,
+}
+
+impl GutterPlanCache {
+    fn clear(&mut self, _commit_gen: u64) {
+        self.entries.clear();
+        self.entries.shrink_to_fit();
+        self.bytes = 0;
+    }
+
+    fn get(&mut self, first_line: usize, vis_count: usize, visual_rows: Option<&Rc<[usize]>>) -> Option<CachedGutterPlan> {
+        let pos = self.entries.iter().position(|e| e.matches(first_line, vis_count, visual_rows))?;
+        let last = self.entries.len() - 1;
+        if pos != last {
+            self.entries.swap(pos, last);
+        }
+        self.entries.last().cloned()
+    }
+
+    fn insert(&mut self, entry: CachedGutterPlan) {
+        if entry.bytes > MAX_PLAN_CACHE_BYTES {
+            return;
+        }
+        if let Some(pos) = self
+            .entries
+            .iter()
+            .position(|e| e.matches(entry.first_line, entry.vis_count, entry.visual_rows.as_ref()))
+        {
+            let old = self.entries.remove(pos);
+            self.bytes = self.bytes.saturating_sub(old.bytes);
+        }
+        self.bytes = self.bytes.saturating_add(entry.bytes);
+        self.entries.push(entry);
+        while self.entries.len() > MAX_PLAN_CACHE_ENTRIES || (self.bytes > MAX_PLAN_CACHE_BYTES && self.entries.len() > 1) {
+            let dropped = self.entries.remove(0);
+            self.bytes = self.bytes.saturating_sub(dropped.bytes);
+        }
+    }
+}
+
+fn plan_cache_slot() -> Rc<RefCell<GutterPlanCache>> {
+    rune::runtime_slot_with_trim(
+        GutterPlanCache::default,
+        Some(GutterPlanCache::clear),
+        Some(GutterPlanCache::clear),
+    )
+}
+
+/// Geometry shared between the line-number gutter and the active-line band behind the editor.
 pub(in crate::code_editor) struct GutterPlan {
     pub(in crate::code_editor) gutter_width: f32,
-    pub(in crate::code_editor) gutter_text: String,
+    pub(in crate::code_editor) gutter_text: TextStr,
     pub(in crate::code_editor) active_num_range: Range<usize>,
     pub(in crate::code_editor) active_y: f32,
     pub(in crate::code_editor) active_h: f32,
@@ -31,8 +120,26 @@ pub(in crate::code_editor) struct GutterPlan {
     pub(in crate::code_editor) fold_markers: Vec<FoldMarker>,
     pub(in crate::code_editor) first_line: usize,
     pub(in crate::code_editor) line_px: f32,
-    pub(in crate::code_editor) row_to_source_line: Vec<usize>,
+    pub(in crate::code_editor) row_to_source_line: Rc<[usize]>,
     pub(in crate::code_editor) collapsed_fold_ends: Vec<(usize, usize)>,
+}
+
+impl Default for GutterPlan {
+    fn default() -> Self {
+        Self {
+            gutter_width: 0.0,
+            gutter_text: TextStr::default(),
+            active_num_range: 0..0,
+            active_y: 0.0,
+            active_h: 0.0,
+            has_folds: false,
+            fold_markers: Vec::new(),
+            first_line: 0,
+            line_px: 0.0,
+            row_to_source_line: empty_rows(),
+            collapsed_fold_ends: Vec::new(),
+        }
+    }
 }
 
 impl GutterPlan {
@@ -183,7 +290,7 @@ impl GutterPlan {
             };
             return GutterPlan {
                 gutter_width: 0.0,
-                gutter_text: String::new(),
+                gutter_text: TextStr::default(),
                 active_num_range: 0..0,
                 active_y,
                 active_h,
@@ -191,7 +298,7 @@ impl GutterPlan {
                 fold_markers: Vec::new(),
                 first_line,
                 line_px,
-                row_to_source_line: Vec::new(),
+                row_to_source_line: empty_rows(),
                 collapsed_fold_ends: Vec::new(),
             };
         }
@@ -205,11 +312,41 @@ impl GutterPlan {
             opts.explicit_width,
             has_folds,
         );
+
+        let plan_cache = (!has_folds).then(plan_cache_slot);
+        if let Some(slot) = &plan_cache
+            && let Some(hit) = slot.borrow_mut().get(first_line, vis_count, visual_rows.as_ref())
+        {
+            let (active_num_range, active_y, active_h) = match active_vis {
+                Some(al) => {
+                    let (s, e) = hit.num_ranges[al];
+                    let rows = visual_rows.as_deref().map_or(1, |v| v[al]).max(1);
+                    (s as usize..e as usize, hit.row_offsets[al] as f32 * line_px, rows as f32 * line_px)
+                }
+                None => (0..0, 0.0, line_px),
+            };
+            return GutterPlan {
+                gutter_width,
+                gutter_text: TextStr::from(hit.gutter_text),
+                active_num_range,
+                active_y,
+                active_h,
+                has_folds: false,
+                fold_markers: Vec::new(),
+                first_line,
+                line_px,
+                row_to_source_line: hit.row_to_source_line,
+                collapsed_fold_ends: Vec::new(),
+            };
+        }
+
         let mut gutter_text = String::with_capacity(vis_count.saturating_mul(digits + 1));
         let mut fold_markers = Vec::with_capacity(folds.map_or(0, |f| f.ranges().len()));
         let total_rows = visual_rows.as_deref().map_or(vis_count, |v| v.iter().copied().sum());
         let mut row_to_source_line = Vec::with_capacity(total_rows);
         let mut collapsed_fold_ends = Vec::new();
+        let mut num_ranges = if plan_cache.is_some() { Vec::with_capacity(vis_count) } else { Vec::new() };
+        let mut row_offsets = if plan_cache.is_some() { Vec::with_capacity(vis_count) } else { Vec::new() };
         let mut active_num_range = 0..0;
         let mut visual_row = 0usize;
         let mut active_y = 0.0f32;
@@ -230,6 +367,13 @@ impl GutterPlan {
             let num_end = gutter_text.len();
             if is_active {
                 active_num_range = num_start..num_end;
+            }
+            if plan_cache.is_some() {
+                num_ranges.push((
+                    u32::try_from(num_start).unwrap_or(u32::MAX),
+                    u32::try_from(num_end).unwrap_or(u32::MAX),
+                ));
+                row_offsets.push(u32::try_from(visual_row).unwrap_or(u32::MAX));
             }
             if let Some(fold) = folds.and_then(|f| f.fold_at(src_line)) {
                 fold_markers.push(FoldMarker {
@@ -261,6 +405,33 @@ impl GutterPlan {
             }
             visual_row += rows;
         }
+
+        let row_to_source_line: Rc<[usize]> = row_to_source_line.into();
+        let gutter_text = if let Some(slot) = plan_cache
+            && u32::try_from(gutter_text.len()).is_ok()
+            && u32::try_from(visual_row).is_ok()
+        {
+            let shared_text: Rc<str> = Rc::from(gutter_text);
+            let bytes = shared_text
+                .len()
+                .saturating_add(row_to_source_line.len().saturating_mul(size_of::<usize>()))
+                .saturating_add(num_ranges.len().saturating_mul(size_of::<(u32, u32)>()))
+                .saturating_add(row_offsets.len().saturating_mul(size_of::<u32>()))
+                .saturating_add(96);
+            slot.borrow_mut().insert(CachedGutterPlan {
+                first_line,
+                vis_count,
+                visual_rows,
+                gutter_text: Rc::clone(&shared_text),
+                row_to_source_line: Rc::clone(&row_to_source_line),
+                num_ranges: num_ranges.into(),
+                row_offsets: row_offsets.into(),
+                bytes,
+            });
+            TextStr::from(shared_text)
+        } else {
+            TextStr::from(gutter_text)
+        };
 
         GutterPlan {
             gutter_width,

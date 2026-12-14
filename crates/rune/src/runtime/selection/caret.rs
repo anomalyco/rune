@@ -3,29 +3,29 @@
 //! is re-measured in the same commit when an edit moves it.
 use super::*;
 
-/// Snapshot of a focused field's text and caret before an `El::on_input_key` handler runs.
+/// Snapshot of a focused field's revision and caret before an `El::on_input_key` handler runs.
 pub(in crate::runtime) struct CaretFollowCheck {
     path: String,
-    text: crate::edit::Wiped,
-    carets: Vec<crate::Caret>,
-    affinity: parley::Affinity,
+    content_rev: u64,
+    text_len: usize,
+    carets: crate::edit::CaretStamp,
 }
 
 impl CaretFollowCheck {
     pub(in crate::runtime) fn new(path: String, edit: &crate::TextEdit) -> Self {
         Self {
             path,
-            text: crate::edit::Wiped(edit.text.clone()),
-            carets: edit.carets(),
-            affinity: edit.affinity,
+            content_rev: edit.content_revision(),
+            text_len: edit.text.len(),
+            carets: edit.caret_stamp(),
         }
     }
 
     pub(in crate::runtime) fn changed(&self, path: &str, edit: &crate::TextEdit) -> bool {
         if self.path != path { return false; }
-        self.carets != edit.carets()
-            || self.affinity != edit.affinity
-            || self.text.as_str() != edit.text.as_str()
+        self.carets != edit.caret_stamp()
+            || self.content_rev != edit.content_revision()
+            || self.text_len != edit.text.len()
     }
 }
 

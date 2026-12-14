@@ -63,7 +63,7 @@ pub(crate) fn field_shell(k: &Kit, e: El, plain: bool, state: State, invalid: bo
     shell(k, e, state, invalid && !disabled, focused && !disabled)
 }
 
-/// Shared inner `text_input` setup for `TextInput`, `TextArea` and `TextField`.
+/// Shared inner `text_input` setup for borrowed `&TextEdit` builders (`TextArea`, `TextField`).
 pub(crate) fn editor_input(
     k: &Kit,
     edit: &TextEdit,
@@ -73,6 +73,24 @@ pub(crate) fn editor_input(
     hint: Color,
 ) -> El {
     text_input(edit, style)
+        .key("input")
+        .color(ink)
+        .rich_style(kit_rich_style(k))
+        .placeholder(placeholder, hint)
+        .caret(ink, k.selection())
+}
+
+/// Owned counterpart of [`editor_input`] for non-lifetime builders (`TextInput`, `CodeEditor`):
+/// moves an already-detached `TextEdit::view_snapshot` into `El` without a second clone or wipe.
+pub(crate) fn editor_input_owned(
+    k: &Kit,
+    edit: TextEdit,
+    style: TextStyle,
+    ink: Color,
+    placeholder: String,
+    hint: Color,
+) -> El {
+    El::text_input_owned(edit, style)
         .key("input")
         .color(ink)
         .rich_style(kit_rich_style(k))

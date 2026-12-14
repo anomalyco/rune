@@ -887,3 +887,94 @@ fn marks_are_canonical_matches_normalize_marks_and_splice_normalizes_blocks() {
     assert_eq!(sb.get(1), Block::Heading(MAX_HEADING_LEVEL));
     assert_eq!(sb.get(2), Block::Heading(MAX_HEADING_LEVEL));
 }
+#[test]
+fn sequential_typing_with_view_snapshots_keeps_history_cow_unshared() {
+    let mut edit = TextEdit::new("hello\nworld");
+    edit.set_caret(5);
+    let rev0 = edit.content_revision();
+    assert_eq!(edit.last_edit(), None);
+
+    // First keystroke starts the typing run and allocates a private History Arc.
+    let key = |s: &str| KeyEvent { key: Key::Text(s.into()), mods: Mods::default() };
+    edit.key(&key("!"), None);
+    assert_eq!(edit.text, "hello!\nworld");
+    let rev1 = edit.content_revision();
+    assert_eq!(rev1, rev0 + 1);
+    assert_eq!(
+        edit.last_edit(),
+        Some(LastEdit { prev_rev: rev0, new_rev: rev1, at: 5, removed: 0, inserted: 1 }),
+    );
+    assert_eq!(Arc::strong_count(&edit.history), 1);
+    let history_ptr = Arc::as_ptr(&edit.history);
+    let inserted_ptr = Arc::as_ptr(&edit.history.undo.back().unwrap().inserted);
+
+    // Interleave view snapshots on every frame while typing sequentially: detached history keeps
+    // `Arc::strong_count(&edit.history) == 1` so `Arc::make_mut` and `append_wiped` mutate in place.
+    for ch in ["a", "b", "c", "d"] {
+        let snap = edit.view_snapshot();
+        assert_eq!(snap.text, edit.text);
+        assert_eq!(snap.content_revision(), edit.content_revision());
+        assert_eq!(snap.last_edit(), edit.last_edit());
+        assert_eq!(Arc::strong_count(&edit.history), 1, "view_snapshot must not share app history Arc");
+
+        let before_rev = edit.content_revision();
+        let before_pos = edit.focus;
+        let before_stamp = edit.caret_stamp();
+        edit.key(&key(ch), None);
+        drop(snap);
+
+        assert_eq!(Arc::strong_count(&edit.history), 1);
+        assert_eq!(Arc::as_ptr(&edit.history), history_ptr, "history Arc must mutate in place with 0 clones");
+        assert_eq!(edit.content_revision(), before_rev + 1);
+        assert_eq!(
+            edit.last_edit(),
+            Some(LastEdit {
+                prev_rev: before_rev,
+                new_rev: before_rev + 1,
+                at: before_pos as u32,
+                removed: 0,
+                inserted: ch.len() as u32,
+            }),
+        );
+        assert!(!before_stamp.same_carets(&edit.caret_stamp()));
+    }
+
+    assert_eq!(edit.text, "hello!abcd\nworld");
+    assert_eq!(edit.history_len(), (1, 0), "sequential typing coalesces into one undo step");
+    assert_eq!(
+        Arc::as_ptr(&edit.history.undo.back().unwrap().inserted),
+        inserted_ptr,
+        "coalesced typing appends to existing inserted Arc<Wiped> in place",
+    );
+
+    // Undo and redo remain exact and keep `content_revision` + `last_edit` accurate.
+    let rev_before_undo = edit.content_revision();
+    edit.undo();
+    assert_eq!(edit.text, "hello\nworld");
+    assert_eq!(edit.content_revision(), rev_before_undo + 1);
+    assert_eq!(
+        edit.last_edit(),
+        Some(LastEdit {
+            prev_rev: rev_before_undo,
+            new_rev: rev_before_undo + 1,
+            at: 5,
+            removed: 5,
+            inserted: 0,
+        }),
+    );
+
+    let rev_before_redo = edit.content_revision();
+    edit.redo();
+    assert_eq!(edit.text, "hello!abcd\nworld");
+    assert_eq!(edit.content_revision(), rev_before_redo + 1);
+    assert_eq!(
+        edit.last_edit(),
+        Some(LastEdit {
+            prev_rev: rev_before_redo,
+            new_rev: rev_before_redo + 1,
+            at: 5,
+            removed: 0,
+            inserted: 5,
+        }),
+    );
+}

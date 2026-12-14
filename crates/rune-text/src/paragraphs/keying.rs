@@ -195,11 +195,87 @@ pub(crate) struct LineScan {
     flags: Vec<u8>,
 }
 
-/// A text's content, layout spans, and key inputs that aren't per paragraph, so an edit keys only
-/// the paragraphs it touched and takes the others' keys as they were.
+/// Byte-level splice bounds recorded by an upstream `TextEdit` edit, matching `LastEdit`.
+#[derive(Clone, Copy)]
+pub(super) struct EditSplice {
+    pub(super) prev_rev: u64,
+    pub(super) new_rev: u64,
+    pub(super) at: u32,
+    pub(super) removed: u32,
+    pub(super) inserted: u32,
+}
+
+/// Revision and optional single-range splice hint registered for a direct-display `TextEdit`
+/// buffer `(ptr, len)` just before layout.
+#[derive(Clone, Copy)]
+pub(super) struct EditHint {
+    ptr: usize,
+    len: usize,
+    pub(super) rev: u64,
+    pub(super) last_edit: Option<EditSplice>,
+}
+
+const EDIT_HINT_SLOTS: usize = 4;
+
+thread_local! {
+    static EDIT_HINTS: std::cell::RefCell<([Option<EditHint>; EDIT_HINT_SLOTS], usize)> =
+        const { std::cell::RefCell::new(([None; EDIT_HINT_SLOTS], 0)) };
+}
+
+pub(super) fn note_edit_hint(
+    ptr: usize,
+    len: usize,
+    rev: u64,
+    last_edit: Option<(u64, u64, u32, u32, u32)>,
+) {
+    let hint = EditHint {
+        ptr,
+        len,
+        rev,
+        last_edit: last_edit.map(|(prev_rev, new_rev, at, removed, inserted)| EditSplice {
+            prev_rev,
+            new_rev,
+            at,
+            removed,
+            inserted,
+        }),
+    };
+    let _ = EDIT_HINTS.try_with(|cell| {
+        let Ok(mut state) = cell.try_borrow_mut() else {
+            return;
+        };
+        if let Some(slot) = state.0.iter_mut().find(|s| s.is_some_and(|h| h.ptr == ptr)) {
+            *slot = Some(hint);
+            return;
+        }
+        let idx = state.1 % EDIT_HINT_SLOTS;
+        state.0[idx] = Some(hint);
+        state.1 = (idx + 1) % EDIT_HINT_SLOTS;
+    });
+}
+
+pub(super) fn lookup_edit_hint(content: &str) -> Option<EditHint> {
+    let ptr = content.as_ptr().addr();
+    let len = content.len();
+    EDIT_HINTS
+        .try_with(|cell| {
+            let Ok(state) = cell.try_borrow() else {
+                return None;
+            };
+            state.0.iter().copied().flatten().find(|h| h.ptr == ptr && h.len == len)
+        })
+        .ok()
+        .flatten()
+}
+
+/// A text's key inputs that aren't per paragraph, so an edit keys only the paragraphs it touched
+/// and takes the others' keys as they were. Interactive `TextEdit` fields carry `rev` without
+/// copying `content` into an `Rc<str>`; non-editor callers retain `content` for fallback diffs.
 #[derive(Clone)]
 pub(crate) struct Keyed {
-    pub(super) content: Rc<str>,
+    pub(super) content: Option<Rc<str>>,
+    pub(super) rev: Option<u64>,
+    pub(super) doc_len: usize,
     pub(super) spans: Option<Rc<[Span]>>,
     pub(super) disjoint_spans: bool,
     pub(super) style_key: u64,
@@ -207,11 +283,29 @@ pub(crate) struct Keyed {
 }
 
 impl Keyed {
-    /// Builds [`Keyed`] for a layout pass, sharing `content` and `spans` with `last` when equal so
-    /// measuring at two widths allocates neither twice.
-    pub(super) fn new(last: Option<&ParagraphLayout>, content: &str, layout_spans: &[Span], disjoint_spans: bool, style_key: u64, start_flow: Flow) -> Self {
+    /// Builds [`Keyed`] for a layout pass, skipping the full-document `Rc<str>` copy whenever a
+    /// `TextEdit` revision `rev` is known, and sharing `content` / `spans` with `last` when equal.
+    pub(super) fn new(
+        last: Option<&ParagraphLayout>,
+        content: &str,
+        rev: Option<u64>,
+        layout_spans: &[Span],
+        disjoint_spans: bool,
+        style_key: u64,
+        start_flow: Flow,
+    ) -> Self {
         let last_keyed = last.and_then(|l| l.keyed.as_ref());
-        let content = last_keyed.map(|k| k.content.clone()).filter(|c| **c == *content).unwrap_or_else(|| Rc::from(content));
+        let content_rc = if rev.is_some() {
+            None
+        } else {
+            Some(
+                last_keyed
+                    .and_then(|k| k.content.as_ref())
+                    .filter(|c| ***c == *content)
+                    .cloned()
+                    .unwrap_or_else(|| Rc::from(content)),
+            )
+        };
         let spans = (!layout_spans.is_empty()).then(|| {
             last_keyed
                 .and_then(|k| k.spans.as_ref())
@@ -219,36 +313,23 @@ impl Keyed {
                 .cloned()
                 .unwrap_or_else(|| Rc::from(layout_spans))
         });
-        Self { content, spans, disjoint_spans, style_key, start_flow }
+        Self { content: content_rc, rev, doc_len: content.len(), spans, disjoint_spans, style_key, start_flow }
     }
 }
 
-/// The paragraphs an edit left whole, with their keys: those before it (`head`) and after it
-/// (`tail`, moved to their new bytes), and the direction the paragraph before the tail had.
-pub(super) struct Reuse {
-    pub(super) head: Vec<Found>,
-    pub(super) tail: Vec<Found>,
+/// Stack-inline splice bounds of `prev.paragraphs` kept whole before (`..head_len`) and after
+/// (`tail_start..`, shifted by `byte_delta`) an edit, with the flow entering the tail.
+#[derive(Clone, Copy)]
+pub(super) struct ReuseBounds {
+    pub(super) head_len: usize,
+    pub(super) tail_start: usize,
+    pub(super) byte_delta: isize,
     pub(super) entering: Flow,
 }
 
-/// `prev`'s paragraphs that `content` keeps byte for byte (newline and layout spans included),
-/// when `prev` had no pills, boxes, indent or non-paragraph blocks in the same style and starting
-/// direction. The edit is what lies between the texts' common start and common end, narrowed to
-/// cover any changed layout spans.
-pub(super) fn reuse_keys(
-    prev: &ParagraphLayout,
-    content: &str,
-    layout_spans: &[Span],
-    layout_disjoint: bool,
-    style_key: u64,
-    start_flow: Flow,
-    last: &mut Option<([usize; 4], usize, usize)>,
-) -> Option<Reuse> {
-    let keyed = prev.keyed.as_ref().filter(|k| k.style_key == style_key && k.start_flow == start_flow)?;
-    let (old, new) = (keyed.content.as_bytes(), content.as_bytes());
-    // The same two texts as the last comparison this commit (both are alive till it ends).
+fn diff_cached(old: &[u8], new: &[u8], last: &mut Option<([usize; 4], usize, usize)>) -> (usize, usize) {
     let texts = [old.as_ptr().addr(), old.len(), new.as_ptr().addr(), new.len()];
-    let (raw_prefix, raw_suffix) = match *last {
+    match *last {
         Some((t, p, s)) if t == texts => (p, s),
         _ => {
             let prefix = common_start(old, new);
@@ -256,18 +337,107 @@ pub(super) fn reuse_keys(
             *last = Some((texts, prefix, suffix));
             (prefix, suffix)
         }
-    };
+    }
+}
+
+/// Computes [`ReuseBounds`] for `prev`'s paragraphs that `content` keeps byte for byte (newline
+/// and layout spans included), using `LastEdit` splice bounds in O(1) when `prev`'s revision
+/// matches and falling back to `common_start`/`common_end` only when no `LastEdit` applies.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn reuse_bounds(
+    prev: &ParagraphLayout,
+    content: &str,
+    whole: u64,
+    hint: Option<EditHint>,
+    layout_spans: &[Span],
+    layout_disjoint: bool,
+    style_key: u64,
+    start_flow: Flow,
+    last: &mut Option<([usize; 4], usize, usize)>,
+) -> Option<ReuseBounds> {
+    let keyed = prev.keyed.as_ref().filter(|k| k.style_key == style_key && k.start_flow == start_flow)?;
+    let old_len = keyed.doc_len;
+    let new_bytes = content.as_bytes();
+    let new_len = new_bytes.len();
     let old_spans = keyed.spans.as_deref().unwrap_or(&[]);
-    let (prefix, suffix) = bound_by_spans(old_spans, keyed.disjoint_spans, old.len(), layout_spans, layout_disjoint, new.len(), raw_prefix, raw_suffix);
-    let suffix = suffix.min(old.len().min(new.len()) - prefix);
+
+    let (raw_prefix, raw_suffix) = if let (Some(prev_rev), Some(h)) = (keyed.rev, hint) {
+        if h.rev == prev_rev && old_len == new_len && (prev.whole == whole || old_spans != layout_spans) {
+            (old_len, old_len)
+        } else if let Some(ed) = h.last_edit
+            && ed.prev_rev == prev_rev
+            && ed.new_rev == h.rev
+        {
+            let (at, removed, inserted) = (ed.at as usize, ed.removed as usize, ed.inserted as usize);
+            let after_removed = at.checked_add(removed)?;
+            let after_inserted = at.checked_add(inserted)?;
+            if after_removed > old_len
+                || after_inserted > new_len
+                || old_len - removed + inserted != new_len
+                || !content.is_char_boundary(at)
+                || !content.is_char_boundary(after_inserted)
+            {
+                return None;
+            }
+            (at, old_len - after_removed)
+        } else if let Some(old_rc) = keyed.content.as_ref() {
+            diff_cached(old_rc.as_bytes(), new_bytes, last)
+        } else {
+            return None;
+        }
+    } else if let Some(old_rc) = keyed.content.as_ref() {
+        diff_cached(old_rc.as_bytes(), new_bytes, last)
+    } else {
+        return None;
+    };
+
+    let (prefix, suffix) = bound_by_spans(
+        old_spans,
+        keyed.disjoint_spans,
+        old_len,
+        layout_spans,
+        layout_disjoint,
+        new_len,
+        raw_prefix,
+        raw_suffix,
+    );
+    let suffix = suffix.min(old_len.min(new_len) - prefix);
     let ps = &prev.paragraphs;
-    // Before the edit: its newline too. After it: the newline before it too.
-    let h = ps.partition_point(|p| next_line_start(old, p.end_byte()) <= prefix);
-    let t = ps.partition_point(|p| p.start_byte() + suffix <= old.len());
-    let moved = |at: usize| at + new.len() - old.len();
-    Some(Reuse {
-        head: ps[..h].iter().map(|p| (p.start_byte(), p.end_byte(), p.flow(), p.key, Box::default(), p.is_run().then_some((p.height, p.widths[0], p.lines)))).collect(),
-        tail: ps[t..].iter().map(|p| (moved(p.start_byte()), moved(p.end_byte()), p.flow(), p.key, Box::default(), p.is_run().then_some((p.height, p.widths[0], p.lines)))).collect(),
+    // Before the edit: paragraph `i` ends before `prefix` iff its following line starts at `<= prefix`.
+    // `ps[i + 1].start_byte()` equals `next_line_start(old, ps[i].end_byte())` without reading `old`.
+    let h = {
+        let mut lo = 0usize;
+        let mut hi = ps.len();
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let after_mid = ps.get(mid + 1).map_or(old_len + 1, |q| q.start_byte());
+            if after_mid <= prefix {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+    };
+    let t = ps.partition_point(|p| p.start_byte() + suffix <= old_len);
+    let byte_delta = isize::try_from(new_len).ok()?.checked_sub(isize::try_from(old_len).ok()?)?;
+    if h > 0 {
+        let prev_end = ps[h - 1].end_byte();
+        let next_start = ps.get(h).map_or(old_len + 1, |q| q.start_byte());
+        if prev_end >= new_len || next_start > new_len || next_line_start(new_bytes, prev_end) != next_start {
+            return None;
+        }
+    }
+    if t < ps.len() {
+        let t_new = (ps[t].start_byte() as isize).checked_add(byte_delta)?;
+        if t_new < 1 || t_new as usize > new_len || new_bytes[t_new as usize - 1] != b'\n' {
+            return None;
+        }
+    }
+    Some(ReuseBounds {
+        head_len: h,
+        tail_start: t,
+        byte_delta,
         entering: t.checked_sub(1).map_or(start_flow, |i| ps[i].flow()),
     })
 }

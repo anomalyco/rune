@@ -71,7 +71,7 @@ impl TextSystem {
                 (o.into_mut(), size)
             }
             std::collections::hash_map::Entry::Vacant(v) => {
-                let mut e = cache.spare.take().unwrap_or_default();
+                let mut e = cache.take_spare().unwrap_or_default();
                 e.layout = Rc::downgrade(layout);
                 e.inks.clear();
                 e.inks.extend_from_slice(inks);
@@ -93,7 +93,8 @@ impl TextSystem {
         }
         if !fits || entry.glyphs.len() * size_of::<Glyph>() > ENTRY_BYTES {
             entry.k = k.to_bits();
-            entry.inks = inks.to_vec();
+            entry.inks.clear();
+            entry.inks.extend_from_slice(inks);
             entry.atlas_clock = self.atlas.clock;
             entry.global_clock = self.atlas.global_clock();
             entry.page_gens = self.atlas.page_gens();

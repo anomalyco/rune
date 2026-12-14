@@ -8,25 +8,61 @@ use super::*;
 #[doc(hidden)]
 pub const MULTILINE_SECURE_MASK: &str = "••••••••••••";
 
+/// Byte-level splice coordinates of the most recent single-range text edit on a [`TextEdit`],
+/// allowing downstream paragraph layout caches to locate the dirty range in O(1) without keeping
+/// a duplicate copy of the document string.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LastEdit {
+    pub prev_rev: u64,
+    pub new_rev: u64,
+    pub at: u32,
+    pub removed: u32,
+    pub inserted: u32,
+}
+
 /// Monotonic counter bumped when text bytes or secure/revealed masking change; excluded from
 /// `PartialEq` so logical equality reflects text and formatting, matching [`EditedTag`].
 #[derive(Clone, Copy, Default)]
-pub(super) struct EditRevision(u64);
+pub(super) struct EditRevision {
+    rev: u64,
+    last_edit: Option<LastEdit>,
+}
 
 impl EditRevision {
     #[inline]
     pub(super) fn get(self) -> u64 {
-        self.0
+        self.rev
+    }
+
+    #[inline]
+    pub(super) fn last_edit(self) -> Option<LastEdit> {
+        self.last_edit
     }
 
     #[inline]
     pub(super) fn bump(&mut self) {
-        self.0 = self.0.saturating_add(1);
+        self.rev = self.rev.saturating_add(1);
+        self.last_edit = None;
+    }
+
+    #[inline]
+    pub(super) fn bump_splice(&mut self, at: usize, removed: usize, inserted: usize) {
+        let prev_rev = self.rev;
+        let new_rev = prev_rev.saturating_add(1);
+        self.rev = new_rev;
+        self.last_edit = match (u32::try_from(at), u32::try_from(removed), u32::try_from(inserted)) {
+            (Ok(at), Ok(removed), Ok(inserted)) if new_rev != prev_rev => {
+                Some(LastEdit { prev_rev, new_rev, at, removed, inserted })
+            }
+            _ => None,
+        };
     }
 
     #[inline]
     pub(super) fn reset(&mut self) {
-        self.0 = 0;
+        self.rev = 0;
+        self.last_edit = None;
     }
 }
 
@@ -61,6 +97,20 @@ pub enum Masking {
 }
 
 impl TextEdit {
+    /// Monotonic revision counter bumped whenever the field's text bytes or secure/revealed
+    /// masking change.
+    #[inline]
+    pub fn content_revision(&self) -> u64 {
+        self.content_rev.get()
+    }
+
+    /// Byte-level splice coordinates of the most recent single-range text edit, when available.
+    #[doc(hidden)]
+    #[inline]
+    pub fn last_edit(&self) -> Option<LastEdit> {
+        self.content_rev.last_edit()
+    }
+
     #[doc(hidden)]
     pub fn masking(&self) -> Masking {
         match (self.secure, self.revealed) {

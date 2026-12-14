@@ -18,8 +18,7 @@ use super::gutter::{
     EditorGutterSelect, GutterCaches, GutterOptions, GutterPlan, active_line_bg, build_gutter, gutter_caches_slot,
 };
 use super::{CodeEditor, CodeSurfaceOpts};
-use crate::controls::text_input::{editor_input, field_shell, name_field};
-use crate::syntax::hash_of;
+use crate::controls::text_input::{editor_input_owned, field_shell, name_field};
 use crate::{Kit, ScrollBar, ScrollBarStyle, State};
 
 /// Chains `$field = $field.$method(v)` for every `Some(v)` option, in order.
@@ -179,10 +178,17 @@ impl CodeEditor {
         }
 
         // Syntax highlighting spans (cached per revision) + user spans.
-        let spans = self.surface.take_merged_spans(k, self.highlighter.as_ref(), self.highlight_key, lang, &edit.text);
+        let spans = self.surface.take_merged_shared_spans(k, self.highlighter.as_ref(), self.highlight_key, lang, &edit.text);
         let min_inner = self.surface.min_inner(line_px, pad_y);
+        let focused = edit.focused;
+        let bracket_pair = (self.highlight_matching_brackets
+            && !disabled
+            && !edit.is_composing()
+            && edit.anchor == edit.focus)
+            .then(|| find_matching_bracket(&edit.text, edit.focus))
+            .flatten();
 
-        let mut field = editor_input(k, &edit, style, ink, self.placeholder.clone(), hint)
+        let mut field = editor_input_owned(k, edit, style, ink, self.placeholder.clone(), hint)
             .dir(Direction::Ltr)
             .w_full()
             .min_h(min_inner)
@@ -207,9 +213,13 @@ impl CodeEditor {
             field = field.wrap_anywhere();
         }
         field = attach_layout_observer(field, self.wrap, gutter_slot, site_key, self.surface.layout_handle.clone());
+        field = match spans {
+            rune::SharedSpans::Empty => field,
+            rune::SharedSpans::Shared(rc) => field.spans_shared(rc),
+            other => field.spans(other.into_vec()),
+        };
         let line_fills = std::mem::take(&mut self.surface.line_fills);
         with_some!(field:
-            (!spans.is_empty()).then_some(spans) => spans,
             (!fold_conceal.is_empty()).then_some(fold_conceal) => conceal,
             (!line_fills.is_empty()).then_some(line_fills) => line_fills,
             self.caret_color => caret_color,
@@ -224,12 +234,7 @@ impl CodeEditor {
 
         // Paint-only caller highlights + matching bracket highlights (zero text reshaping).
         let mut text_highlights = std::mem::take(&mut self.surface.text_highlights);
-        if self.highlight_matching_brackets
-            && !disabled
-            && !edit.is_composing()
-            && edit.anchor == edit.focus
-            && let Some((open, close)) = find_matching_bracket(&edit.text, edit.focus)
-        {
+        if let Some((open, close)) = bracket_pair {
             let bg = c.border_focus.alpha(if k.dark { 0.24 } else { 0.16 });
             let ring = c.border_focus.alpha(if k.dark { 0.55 } else { 0.45 });
             let r = k.radius_xs().min(2.0);
@@ -272,15 +277,15 @@ impl CodeEditor {
                     {
                         return true;
                     }
-                    // `(text length, text hash, selection)` before the key, and whether it was handled.
-                    let Some(((before_len, before_hash, before_sel), true)) = lens.try_call(s.reborrow()).map(|e| {
-                        let before = (e.text.len(), hash_of(&e.text), (e.anchor, e.focus));
+                    // `(content_revision, text length, selection)` before the key, and whether it was handled.
+                    let Some(((before_rev, before_len, before_sel), true)) = lens.try_call(s.reborrow()).map(|e| {
+                        let before = (e.content_revision(), e.text.len(), (e.anchor, e.focus));
                         (before, handle_code_key(e, ev, edit_opts))
                     }) else {
                         return false;
                     };
                     let (text_changed, sel_changed) = lens.try_call(s.reborrow()).map_or((false, false), |e| {
-                        let tc = e.text.len() != before_len || hash_of(&e.text) != before_hash;
+                        let tc = e.content_revision() != before_rev || e.text.len() != before_len;
                         (tc, (e.anchor, e.focus) != before_sel)
                     });
                     if text_changed && let Some(f) = &change_for_key {
@@ -335,7 +340,7 @@ impl CodeEditor {
             Some(w) => root.w(w),
             None => root.w_full(),
         };
-        field_shell(k, root, self.surface.plain, self.state, self.invalid, edit.focused)
+        field_shell(k, root, self.surface.plain, self.state, self.invalid, focused)
     }
 }
 
