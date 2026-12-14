@@ -6,6 +6,7 @@
 //! prefix/suffix matching so single-line edits re-measure only the `1..=2` changed logical lines
 //! instead of re-shaping the entire document.
 
+use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash as _, Hasher as _};
 use std::ops::Range;
@@ -282,17 +283,10 @@ pub(in crate::code_editor) fn line_metrics_per_logical_line(
     let hi = line_count - suffix;
     let changed = measure_changed_range(display_text, &ranges, lo, hi, style, wrap_width, options);
 
-    let default_row_height = if let Some(old) = old_doc {
+    let mut default_row_height = if let Some(old) = old_doc {
         old.default_row_height
     } else {
-        changed
-            .iter()
-            .enumerate()
-            .find(|&(off, _)| !ranges[lo + off].is_empty())
-            .or_else(|| changed.first().map(|m| (0, m)))
-            .map(|(_, m)| m.first_subrow_height)
-            .filter(|&h| h.is_finite() && h > 0.0)
-            .unwrap_or(line_px)
+        modal_row_height(changed.iter().map(|m| m.first_subrow_height), line_px)
     };
 
     let mut new_meta = Vec::with_capacity(line_count);
@@ -335,6 +329,7 @@ pub(in crate::code_editor) fn line_metrics_per_logical_line(
         }
     }
 
+    rebase_overrides_if_dense(&new_meta, &mut default_row_height, &mut new_overrides, line_px);
     let cached = CachedLineMetrics {
         lines: new_meta.into(),
         default_row_height,
@@ -477,6 +472,86 @@ fn logical_line_ranges(
     Some(ranges)
 }
 
+/// Picks the dominant (modal) positive finite row height by `f32::to_bits()` frequency,
+/// falling back to `fallback` when empty.
+fn modal_row_height(heights: impl Iterator<Item = f32>, fallback: f32) -> f32 {
+    let mut counts: HashMap<u32, usize> = HashMap::new();
+    for h in heights {
+        if h.is_finite() && h > 0.0 {
+            *counts.entry(h.to_bits()).or_insert(0) += 1;
+        }
+    }
+    let fallback_bits = fallback.to_bits();
+    counts
+        .into_iter()
+        .max_by(|&(ba, ca), &(bb, cb)| {
+            ca.cmp(&cb)
+                .then_with(|| (ba == fallback_bits).cmp(&(bb == fallback_bits)))
+                .then_with(|| bb.cmp(&ba))
+        })
+        .map_or(fallback, |(bits, _)| f32::from_bits(bits))
+}
+
+/// When sparse `overrides` grow past half the document (e.g. a file that started with a tall CJK
+/// line and later gained thousands of ASCII lines), switches `default_row_height` to the dominant
+/// row height across all lines and rebases `overrides` cleanly.
+fn rebase_overrides_if_dense(
+    lines: &[LineWrapMeta],
+    default_row_height: &mut f32,
+    overrides: &mut Vec<(u32, f32, f32)>,
+    line_px: f32,
+) {
+    if overrides.len() <= lines.len() / 2 {
+        return;
+    }
+    let old_default = *default_row_height;
+    let mut counts: HashMap<u32, usize> = HashMap::new();
+    let non_overridden = lines.len().saturating_sub(overrides.len());
+    if non_overridden > 0 && old_default.is_finite() && old_default > 0.0 {
+        counts.insert(old_default.to_bits(), non_overridden);
+    }
+    for &(_, _, fh) in overrides.iter() {
+        if fh.is_finite() && fh > 0.0 {
+            *counts.entry(fh.to_bits()).or_insert(0) += 1;
+        }
+    }
+    let fallback_bits = line_px.to_bits();
+    let new_default = counts
+        .into_iter()
+        .max_by(|&(ba, ca), &(bb, cb)| {
+            ca.cmp(&cb)
+                .then_with(|| (ba == fallback_bits).cmp(&(bb == fallback_bits)))
+                .then_with(|| bb.cmp(&ba))
+        })
+        .map_or(line_px, |(bits, _)| f32::from_bits(bits));
+    if new_default.to_bits() == old_default.to_bits() {
+        return;
+    }
+    let mut rebased = Vec::new();
+    let mut ov_idx = 0usize;
+    for (idx, meta) in lines.iter().enumerate() {
+        let vis = meta.visual_rows.max(1);
+        let (lh, fh) = if let Some(&(oi, olh, ofh)) = overrides.get(ov_idx)
+            && oi as usize == idx
+        {
+            ov_idx += 1;
+            (olh, ofh)
+        } else {
+            ((f64::from(vis) * f64::from(old_default)) as f32, old_default)
+        };
+        let expected_lh = (f64::from(vis) * f64::from(new_default)) as f32;
+        if ((lh - expected_lh).abs() > 1e-4 || (fh - new_default).abs() > 1e-4)
+            && let Ok(idx_u32) = u32::try_from(idx)
+        {
+            rebased.push((idx_u32, lh, fh));
+        }
+    }
+    if rebased.len() < overrides.len() {
+        *default_row_height = new_default;
+        *overrides = rebased;
+    }
+}
+
 #[inline]
 fn exact_subrow_height(line: &rune::text::MeasuredLineMetrics, line_px: f32) -> f32 {
     if line.line_height.is_finite() && line.line_height > 0.0 {
@@ -615,11 +690,7 @@ fn full_measure_rows(
         }
     }
     let measured: Vec<LineRowMetrics> = per_line.iter().map(|s| metrics_from_subrows(s, line_px)).collect();
-    let default_row_height = measured
-        .first()
-        .map(|m| m.first_subrow_height)
-        .filter(|&h| h.is_finite() && h > 0.0)
-        .unwrap_or(line_px);
+    let default_row_height = modal_row_height(measured.iter().map(|m| m.first_subrow_height), line_px);
     let mut meta = Vec::with_capacity(line_count);
     let mut overrides = Vec::new();
     for (idx, &m) in measured.iter().enumerate() {
