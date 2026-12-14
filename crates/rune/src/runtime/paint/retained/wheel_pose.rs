@@ -214,17 +214,23 @@ impl RuntimeCore {
         {
             return false;
         }
+        let Some(sc) = n.scroll else {
+            return false;
+        };
         let has_retained = n
             .cold
             .get()
             .and_then(|c| c.retained_layer.as_deref())
             .is_some();
-        if !has_retained {
+        let clean_single_axis = !n.vis_flags.cache()
+            && (n.scroll_axes == crate::el::ScrollAxes::Y
+                || n.scroll_axes == crate::el::ScrollAxes::X)
+            && self
+                .structural_virtual_list_for_viewport_at(vi, target_y.map(|y| y as f32))
+                .is_ok();
+        if !has_retained && !clean_single_axis {
             return false;
         }
-        let Some(sc) = n.scroll else {
-            return false;
-        };
         let Some(st) = self.scroll.scrolls.get(&viewport_id) else {
             return false;
         };

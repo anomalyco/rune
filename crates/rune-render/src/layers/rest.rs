@@ -501,6 +501,11 @@ impl Renderer {
                 self.prune_images(images);
             } else {
                 self.clear_images();
+                #[cfg(not(target_arch = "wasm32"))]
+                let _ = crate::upload::worker::evict_unshown_for_device(
+                    self.device_key.as_u64(),
+                    &std::collections::HashSet::new(),
+                );
             }
             #[cfg(not(target_arch = "wasm32"))]
             self.cancel_lcd_build();
@@ -508,6 +513,11 @@ impl Renderer {
             self.uploads.give_back_instances();
         } else {
             self.prune_images(images);
+            #[cfg(not(target_arch = "wasm32"))]
+            if !images.is_gpu_budget_active() {
+                let keep = images.active_gpu_slot_ptrs();
+                let _ = crate::upload::worker::evict_unshown_for_device(self.device_key.as_u64(), &keep);
+            }
             self.uploads.shrink_idle();
             self.layers.blur_atlas.scratch.clear_and_shrink();
             #[cfg(not(target_arch = "wasm32"))]

@@ -309,7 +309,7 @@ fn software_fallback_enforces_max_alloc_for_astc_and_bc7_without_oom() {
 
     let (ktx, _) = build_ktx2(172, 256, 256, &[lv0], false, 1, 2, false, None);
     let cache = ImageCache::new(Arc::new(|| {}));
-    let img = cache.load_with_limits(ktx.clone(), ImageLimits::new().with_max_alloc(32 * 1024));
+    let img = cache.load_with_limits(ktx.clone(), ImageLimits::new().with_max_alloc(32 * 1024).with_gpu_only(false));
     assert_eq!(img.wait(), Ok([256, 256]));
     assert_eq!(img.decoded_bytes(), 16 * 1024);
     assert_eq!(img.to_rgba(), None, "software RGBA fallback must reject when w*h*4 > max_alloc");

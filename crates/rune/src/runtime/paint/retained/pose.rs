@@ -263,17 +263,32 @@ impl RuntimeCore {
         true
     }
 
-    /// Returns `true` when `viewport_id` declares a `.retained_layer(...)` (even if currently
-    /// in pass-through rather than present in `bridge.contents`).
+    /// Returns `true` when `viewport_id` declares a `.retained_layer(...)` or is a clean
+    /// single-axis scrollport eligible for automatic lazy `PoseOnly` pre-arming during active
+    /// wheel/trackpad/coast gestures.
     #[inline]
     pub(super) fn node_declares_retained_layer(&self, viewport_id: NodeId) -> bool {
-        self.tree
-            .node_index
-            .get(&viewport_id)
-            .and_then(|&vi| self.tree.nodes.get(vi))
-            .and_then(|n| n.cold.get())
+        let Some(&vi) = self.tree.node_index.get(&viewport_id) else {
+            return false;
+        };
+        let Some(n) = self.tree.nodes.get(vi) else {
+            return false;
+        };
+        if n.cold
+            .get()
             .and_then(|c| c.retained_layer.as_deref())
             .is_some()
+        {
+            return true;
+        }
+        n.scroll.is_some()
+            && !n.hidden()
+            && !n.inert()
+            && !n.vis_flags.cache()
+            && (n.scroll_axes == crate::el::ScrollAxes::Y
+                || n.scroll_axes == crate::el::ScrollAxes::X)
+            && self.viewport_root_observers_clean(vi, None)
+            && self.structural_virtual_list_for_viewport(vi).is_ok()
     }
 
     /// Returns `true` when viewport `viewport_id` has no unsupported virtual list, stick-bottom,

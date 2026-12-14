@@ -35,12 +35,25 @@ pub(crate) enum ReloadInput {
 impl ReloadInput {
     /// Captures a lightweight re-decode source before `input` moves into the initial decode job.
     pub(crate) fn from_input(input: &Input) -> Option<Self> {
+        let default_limits = ImageLimits::new();
         match input {
+            Input::Encoded(bytes) if default_limits.gpu_only() => Some(Self::Encoded {
+                bytes: Arc::clone(bytes),
+                max_px: None,
+                limits: default_limits,
+            }),
             Input::EncodedLimited(bytes, limits) if limits.gpu_only() => Some(Self::Encoded {
                 bytes: Arc::clone(bytes),
                 max_px: None,
                 limits: **limits,
             }),
+            Input::EncodedScaled(bytes, max_px) if default_limits.gpu_only() => {
+                Some(Self::Encoded {
+                    bytes: Arc::clone(bytes),
+                    max_px: Some(*max_px),
+                    limits: default_limits,
+                })
+            }
             Input::EncodedScaledLimited(bytes, max_px, limits) if limits.gpu_only() => {
                 Some(Self::Encoded {
                     bytes: Arc::clone(bytes),
@@ -48,6 +61,13 @@ impl ReloadInput {
                     limits: **limits,
                 })
             }
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+            Input::File(path, px) if default_limits.gpu_only() => Some(Self::File {
+                path: path.clone(),
+                px: *px,
+                scaled: false,
+                limits: default_limits,
+            }),
             #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
             Input::FileLimited(limited) if limited.2.gpu_only() => Some(Self::File {
                 path: limited.0.clone(),
@@ -61,6 +81,13 @@ impl ReloadInput {
                 px: scaled.1,
                 scaled: true,
                 limits: scaled.2,
+            }),
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+            Input::Url(url, px) if default_limits.gpu_only() => Some(Self::Url {
+                url: url.clone(),
+                px: *px,
+                scaled: false,
+                limits: default_limits,
             }),
             #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
             Input::UrlLimited(limited) if limited.2.gpu_only() => Some(Self::Url {
@@ -180,6 +207,8 @@ struct GpuOnlyState {
 pub(crate) struct GpuOnlyImage {
     pub(crate) meta: GpuOnlyMeta,
     current: Mutex<GpuOnlyState>,
+    #[cfg(test)]
+    test_initial: std::sync::OnceLock<Arc<Decoded>>,
     reload: ReloadSpec,
     state: Weak<State>,
     extra_states: Mutex<Vec<Weak<State>>>,
@@ -188,13 +217,27 @@ pub(crate) struct GpuOnlyImage {
 impl GpuOnlyImage {
     pub(crate) fn new(decoded: Arc<Decoded>, reload: ReloadSpec, state: Weak<State>) -> Arc<Self> {
         let meta = GpuOnlyMeta::from_decoded(&decoded);
+        #[cfg(test)]
+        let test_initial = {
+            let cell = std::sync::OnceLock::new();
+            let _ = cell.set(Arc::clone(&decoded));
+            cell
+        };
         Arc::new(Self {
             meta,
             current: Mutex::new(GpuOnlyState { decoded: Some(decoded), reloading: false }),
+            #[cfg(test)]
+            test_initial,
             reload,
             state,
             extra_states: Mutex::new(Vec::new()),
         })
+    }
+
+    /// Test-only accessor borrowing the initial decoded pixels before release.
+    #[cfg(test)]
+    pub(crate) fn decoded_for_test(&self) -> Option<&Decoded> {
+        self.test_initial.get().map(Arc::as_ref)
     }
 
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]

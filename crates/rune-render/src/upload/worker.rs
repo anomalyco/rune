@@ -207,10 +207,12 @@ pub(crate) struct UploadedImageTexture {
     pub(crate) is_block_native: bool,
 }
 
+#[cfg(all(not(target_arch = "wasm32"), any(target_os = "ios", target_os = "android")))]
+const DEFAULT_MAX_RESIDENT_BYTES: u64 = 32 * 1024 * 1024;
+#[cfg(all(not(target_arch = "wasm32"), not(any(target_os = "ios", target_os = "android"))))]
+const DEFAULT_MAX_RESIDENT_BYTES: u64 = 64 * 1024 * 1024;
 #[cfg(not(target_arch = "wasm32"))]
-const DEFAULT_MAX_RESIDENT_BYTES: u64 = 256 * 1024 * 1024;
-#[cfg(not(target_arch = "wasm32"))]
-const DEFAULT_MAX_RESIDENT_ENTRIES: usize = 512;
+const DEFAULT_MAX_RESIDENT_ENTRIES: usize = 128;
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_UPLOAD_WORKERS: usize = 2;
 #[cfg(not(target_arch = "wasm32"))]
@@ -331,26 +333,36 @@ pub fn set_resident_budget_for_test(device_key: u64, max_entries: usize, max_byt
     }
 }
 
+/// Evicts off-thread standalone GPU textures on `device_key` not present in `keep_slot_ptrs`
+/// (called on idle rest so scrolled-off standalone textures return VRAM promptly).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn evict_unshown_for_device(device_key: u64, keep_slot_ptrs: &std::collections::HashSet<usize>) -> bool {
+    let worker = WORKER_REGISTRY.lock().unwrap_or_else(|e| e.into_inner()).iter()
+        .find_map(|(_, w)| w.upgrade().filter(|u| u.device_key == device_key));
+    let Some(worker) = worker else { return false };
+    let evicted: Vec<Arc<GpuResidentSlot>> = {
+        let mut st = worker.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < st.lru.len() {
+            let keep = st.lru[i].slot.upgrade().filter(|s| keep_slot_ptrs.contains(&(Arc::as_ptr(s) as usize)));
+            if keep.is_some() { i += 1; continue; }
+            if let Some(old) = st.lru.remove(i) {
+                st.resident_bytes = st.resident_bytes.saturating_sub(old.bytes);
+                if let Some(s) = old.slot.upgrade() { out.push(s); }
+            }
+        }
+        out
+    };
+    let dropped = !evicted.is_empty();
+    for slot in evicted { slot.evict_device(device_key); }
+    dropped
+}
+
 /// Test hook: evicts every currently resident off-thread GPU texture on `device_key`.
 #[cfg(all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))]
 pub fn evict_all_resident(device_key: u64) {
-    let worker = {
-        let reg = WORKER_REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
-        reg.iter()
-            .find_map(|(_, w)| w.upgrade().filter(|u| u.device_key == device_key))
-    };
-    if let Some(worker) = worker {
-        let slots: Vec<Weak<GpuResidentSlot>> = {
-            let mut st = worker.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.resident_bytes = 0;
-            st.lru.drain(..).map(|r| r.slot).collect()
-        };
-        for slot in slots {
-            if let Some(slot) = slot.upgrade() {
-                slot.evict_device(device_key);
-            }
-        }
-    }
+    let _ = evict_unshown_for_device(device_key, &std::collections::HashSet::new());
 }
 
 #[cfg(not(target_arch = "wasm32"))]

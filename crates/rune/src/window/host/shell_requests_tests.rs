@@ -288,9 +288,9 @@ fn rest_hook_ran_matches_every_rest_state_machine_transition() {
     check(&mut state, RestEvent::Woke { now: t0 }, None, "rested wake");
     check(&mut state, RestEvent::Unseen, None, "rested unseen");
     check(&mut state, RestEvent::Drew { now: t0, low: false }, None, "first draw");
-    check(&mut state, RestEvent::Woke { now: t0 + Duration::from_secs(5) }, None, "mid-draw wake");
-    check(&mut state, RestEvent::Drew { now: t0 + Duration::from_secs(5), low: false }, None, "repeat draw preserves soft_due");
-    check(&mut state, RestEvent::Woke { now: t0 + Duration::from_secs(5) + REST_AFTER }, Some(RestEffect::GiveBackUnused), "idle rest at REST_AFTER");
+    check(&mut state, RestEvent::Woke { now: t0 + Duration::from_secs(1) }, None, "mid-draw wake");
+    check(&mut state, RestEvent::Drew { now: t0 + Duration::from_secs(1), low: false }, None, "repeat draw preserves soft_due");
+    check(&mut state, RestEvent::Woke { now: t0 + Duration::from_secs(1) + REST_AFTER }, Some(RestEffect::GiveBackUnused), "idle rest at REST_AFTER");
     check(&mut state, RestEvent::Woke { now: t0 + Duration::from_secs(60) }, None, "repeated idle wake");
     check(&mut state, RestEvent::Unseen, Some(RestEffect::GiveBackAll), "idle to unseen");
     check(&mut state, RestEvent::Unseen, None, "repeat unseen");
