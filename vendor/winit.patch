@@ -10152,7 +10152,7 @@ index c7ca5bc..03a9326 100644
 +        self.mouse_motion_inner(event, false);
 +    }
 +
-+    fn mouse_motion_if_changed(&self, event: &NSEvent) {
++    pub(super) fn mouse_motion_if_changed(&self, event: &NSEvent) {
 +        self.mouse_motion_inner(event, true);
 +    }
 +
@@ -10506,20 +10506,22 @@ diff --git a/src/platform_impl/macos/window.rs b/src/platform_impl/macos/window.
 index 04da8b2..b485347 100644
 --- a/src/platform_impl/macos/window.rs
 +++ b/src/platform_impl/macos/window.rs
-@@ -1,9 +1,10 @@
+@@ -1,9 +1,11 @@
  #![allow(clippy::unnecessary_cast)]
  
 +use dispatch2::MainThreadBound;
  use objc2::rc::{autoreleasepool, Retained};
 -use objc2::{declare_class, mutability, ClassType, DeclaredClass};
-+use objc2::{define_class, MainThreadMarker, MainThreadOnly, Message};
- use objc2_app_kit::{NSResponder, NSWindow};
+-use objc2_app_kit::{NSResponder, NSWindow};
 -use objc2_foundation::{MainThreadBound, MainThreadMarker, NSObject};
++use objc2::{define_class, msg_send, MainThreadMarker, MainThreadOnly, Message};
++use objc2_app_kit::{NSEvent, NSEventType, NSResponder, NSWindow};
 +use objc2_foundation::NSObject;
  
  use super::event_loop::ActiveEventLoop;
++use super::view::WinitView;
  use super::window_delegate::WindowDelegate;
-@@ -91,27 +92,21 @@ impl From<u64> for WindowId {
+@@ -91,30 +93,45 @@ impl From<u64> for WindowId {
      }
  }
  
@@ -10554,6 +10556,30 @@ index 04da8b2..b485347 100644
          fn can_become_key_window(&self) -> bool {
              trace_scope!("canBecomeKeyWindow");
              true
++        }
++
++        #[unsafe(method(sendEvent:))]
++        fn send_event(&self, event: &NSEvent) {
++            trace_scope!("sendEvent:");
++            let _: () = unsafe { msg_send![super(self), sendEvent: event] };
++            if event.r#type() == NSEventType::MouseMoved {
++                if let Some(content_view) = self.contentView() {
++                    if let Some(winit_view) = content_view.downcast_ref::<WinitView>() {
++                        let is_first_responder = self.firstResponder().is_some_and(|responder| {
++                            std::ptr::eq(
++                                Retained::as_ptr(&responder),
++                                Retained::as_ptr(&content_view).cast::<NSResponder>(),
++                            )
++                        });
++                        if !is_first_responder {
++                            winit_view.mouse_motion_if_changed(event);
++                        }
++                    }
++                }
++            }
+         }
+     }
+ );
 diff --git a/src/platform_impl/macos/window_delegate.rs b/src/platform_impl/macos/window_delegate.rs
 index e293505..459b061 100644
 --- a/src/platform_impl/macos/window_delegate.rs

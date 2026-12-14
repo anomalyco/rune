@@ -355,13 +355,13 @@ fn vendored_winit_and_patch_preserve_macos_quick_look_support() {
     let patch = std::fs::read_to_string(root.join("vendor/winit.patch"))
         .expect("read vendor/winit.patch");
 
-    assert!(view.contains("#[method(quickLookWithEvent:)]"));
+    assert!(view.contains("#[unsafe(method(quickLookWithEvent:))]"));
     assert!(view.contains("static QUICK_LOOK"));
     assert!(view.contains("pub(crate) fn take_quick_look(window_id: super::WindowId) -> Option<(f64, f64)>"));
     assert!(macos_mod.contains("take_quick_look"));
     assert!(macos.contains("pub fn take_quick_look(window_id: crate::window::WindowId) -> Option<(f64, f64)>"));
     for needle in [
-        "#[method(quickLookWithEvent:)]",
+        "#[unsafe(method(quickLookWithEvent:))]",
         "static QUICK_LOOK",
         "pub fn take_quick_look(window_id: crate::window::WindowId) -> Option<(f64, f64)>",
     ] {

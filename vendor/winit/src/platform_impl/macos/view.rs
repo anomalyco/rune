@@ -1394,7 +1394,7 @@ impl WinitView {
         self.mouse_motion_inner(event, false);
     }
 
-    fn mouse_motion_if_changed(&self, event: &NSEvent) {
+    pub(super) fn mouse_motion_if_changed(&self, event: &NSEvent) {
         self.mouse_motion_inner(event, true);
     }
 

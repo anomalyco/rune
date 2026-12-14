@@ -356,7 +356,7 @@ fn vendored_winit_macos_fullscreen_hide_defers_order_out_and_patch_matches() {
         "self.step_fullscreen_hide(FullscreenHideEvent::DidEnterFullScreen)",
         "self.step_fullscreen_hide(FullscreenHideEvent::DidExitFullScreen)",
         "self.step_fullscreen_hide(FullscreenHideEvent::DidFailToEnterFullScreen)",
-        "#[method(windowDidFailToExitFullScreen:)]",
+        "#[unsafe(method(windowDidFailToExitFullScreen:))]",
         "self.step_fullscreen_hide(FullscreenHideEvent::DidFailToExitFullScreen)",
         "pub fn cancel_pending_hide(&self)",
         "self.window().styleMask().contains(NSWindowStyleMask::FullScreen)",
@@ -381,7 +381,7 @@ fn vendored_winit_macos_fullscreen_hide_defers_order_out_and_patch_matches() {
     for needle in [
         "diff --git a/src/platform_impl/macos/fullscreen_hide.rs b/src/platform_impl/macos/fullscreen_hide.rs",
         "+    fullscreen_hide: Cell<FullscreenHideState>,",
-        "+        #[method(windowDidFailToExitFullScreen:)]",
+        "+        #[unsafe(method(windowDidFailToExitFullScreen:))]",
         "+    pub fn cancel_pending_hide(&self) {",
         "+    fn cancel_pending_hide(&self);",
     ] {

@@ -1,6 +1,7 @@
-//! Live macOS AppKit tests proving `NSTrackingArea(MouseMoved | ActiveAlways | InVisibleRect)`
-//! keeps delivering `mouseMoved:` to the root content view while an embedded child `NSView`
-//! (such as `WKWebView` or `NSTextField`) holds first responder and swallows `mouseMoved:`.
+//! Live macOS AppKit tests proving `WinitWindow::sendEvent:` forwarding (paired with
+//! `NSTrackingArea(MouseMoved | ActiveAlways | InVisibleRect)`) keeps delivering `mouseMoved:`
+//! to the root content view while an embedded child `NSView` (such as `WKWebView` or
+//! `NSTextField`) holds first responder and swallows `mouseMoved:`.
 //!
 //! Runs on the process's real main thread via [`crate::testing::on_main`] against offscreen
 //! `NSWindow`s (`defer: true`) without opening any visible GUI window.
@@ -11,7 +12,7 @@ use std::cell::Cell;
 use std::ptr;
 
 use objc2::rc::Retained;
-use objc2::{AnyThread, ClassType, DefinedClass, MainThreadMarker, msg_send};
+use objc2::{AnyThread, ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, msg_send};
 use objc2_app_kit::{
     NSApplication, NSBackingStoreType, NSEvent, NSEventModifierFlags, NSEventType, NSResponder,
     NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindow, NSWindowStyleMask,
@@ -21,6 +22,7 @@ use objc2_foundation::{NSObject, NSPoint, NSRect, NSSize};
 
 struct HoverRootIvars {
     mouse_moved_calls: Cell<usize>,
+    last_location: Cell<Option<(u64, u64)>>,
 }
 
 objc2::define_class!(
@@ -37,8 +39,55 @@ objc2::define_class!(
         }
 
         #[unsafe(method(mouseMoved:))]
-        fn mouse_moved(&self, _event: &NSEvent) {
+        fn mouse_moved(&self, event: &NSEvent) {
+            let loc = event.locationInWindow();
+            self.ivars().last_location.set(Some((loc.x.to_bits(), loc.y.to_bits())));
             self.ivars().mouse_moved_calls.set(self.ivars().mouse_moved_calls.get() + 1);
+        }
+    }
+);
+
+impl HoverRootView {
+    /// Mirrors `WinitView::mouse_motion_if_changed`: delivers a move only when the window-space
+    /// pointer coordinate actually changed since the last recorded move.
+    fn mouse_motion_if_changed(&self, event: &NSEvent) {
+        let loc = event.locationInWindow();
+        let key = (loc.x.to_bits(), loc.y.to_bits());
+        if self.ivars().last_location.get() == Some(key) {
+            return;
+        }
+        self.ivars().last_location.set(Some(key));
+        self.ivars().mouse_moved_calls.set(self.ivars().mouse_moved_calls.get() + 1);
+    }
+}
+
+objc2::define_class!(
+    /// Offscreen `NSWindow` subclass mirroring `WinitWindow::sendEvent:` subview `MouseMoved`
+    /// forwarding so hover updates still reach the root content view when a child view is first responder.
+    #[unsafe(super(NSWindow, NSResponder, NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "RuneNativeViewHoverWindow"]
+    struct RuneNativeViewHoverWindow;
+
+    impl RuneNativeViewHoverWindow {
+        #[unsafe(method(sendEvent:))]
+        fn send_event(&self, event: &NSEvent) {
+            // SAFETY: `self` is a live main-thread `NSWindow` subclass forwarding `sendEvent:` to super.
+            let _: () = unsafe { msg_send![super(self), sendEvent: event] };
+            if event.r#type() == NSEventType::MouseMoved
+                && let Some(content_view) = self.contentView()
+                && let Some(root_view) = content_view.downcast_ref::<HoverRootView>()
+            {
+                let is_first_responder = self.firstResponder().is_some_and(|responder| {
+                    ptr::eq(
+                        Retained::as_ptr(&responder),
+                        Retained::as_ptr(&content_view).cast::<NSResponder>(),
+                    )
+                });
+                if !is_first_responder {
+                    root_view.mouse_motion_if_changed(event);
+                }
+            }
         }
     }
 );
@@ -74,6 +123,7 @@ fn make_root_view(mtm: MainThreadMarker, frame: CGRect) -> Retained<HoverRootVie
         msg_send![
             super(mtm.alloc::<HoverRootView>().set_ivars(HoverRootIvars {
                 mouse_moved_calls: Cell::new(0),
+                last_location: Cell::new(None),
             })),
             initWithFrame: frame
         ]
@@ -103,14 +153,14 @@ struct HoverWindow {
 }
 
 impl HoverWindow {
-    fn new(mtm: MainThreadMarker, install_tracking_area: bool) -> Self {
+    fn new(mtm: MainThreadMarker, forward_from_send_event: bool) -> Self {
         let _app = NSApplication::sharedApplication(mtm);
         let bounds = CGRect {
             origin: CGPoint { x: 0.0, y: 0.0 },
             size: CGSize { width: 320.0, height: 240.0 },
         };
         let root = make_root_view(mtm, bounds);
-        if install_tracking_area {
+        if forward_from_send_event {
             let options = NSTrackingAreaOptions::MouseMoved
                 | NSTrackingAreaOptions::ActiveAlways
                 | NSTrackingAreaOptions::InVisibleRect;
@@ -139,16 +189,31 @@ impl HoverWindow {
 
         // SAFETY: `defer: true` creates an offscreen window without ordering it front;
         // `setReleasedWhenClosed(false)` prevents double-release when `Retained` drops.
-        let window = unsafe {
-            let win = NSWindow::initWithContentRect_styleMask_backing_defer(
-                mtm.alloc(),
-                bounds,
-                NSWindowStyleMask::Titled | NSWindowStyleMask::Closable,
-                NSBackingStoreType::Buffered,
-                true,
-            );
-            win.setReleasedWhenClosed(false);
-            win
+        let window: Retained<NSWindow> = if forward_from_send_event {
+            unsafe {
+                let win: Option<Retained<RuneNativeViewHoverWindow>> = msg_send![
+                    super(mtm.alloc::<RuneNativeViewHoverWindow>().set_ivars(())),
+                    initWithContentRect: bounds,
+                    styleMask: NSWindowStyleMask::Titled | NSWindowStyleMask::Closable,
+                    backing: NSBackingStoreType::Buffered,
+                    defer: true,
+                ];
+                let win = win.expect("init RuneNativeViewHoverWindow");
+                win.setReleasedWhenClosed(false);
+                Retained::into_super(win)
+            }
+        } else {
+            unsafe {
+                let win = NSWindow::initWithContentRect_styleMask_backing_defer(
+                    mtm.alloc(),
+                    bounds,
+                    NSWindowStyleMask::Titled | NSWindowStyleMask::Closable,
+                    NSBackingStoreType::Buffered,
+                    true,
+                );
+                win.setReleasedWhenClosed(false);
+                win
+            }
         };
         window.setAcceptsMouseMovedEvents(true);
         window.setContentView(Some(root.as_super()));
@@ -195,8 +260,8 @@ fn root_view_receives_mouse_moved_while_swallowing_child_is_first_responder() {
 fn root_view_receives_mouse_moved_while_swallowing_child_is_first_responder_on_main(
     mtm: MainThreadMarker,
 ) {
-    // Control: without an NSTrackingArea on the root view, AppKit routes mouseMoved: only to the
-    // firstResponder (SwallowingChildView), so the root view receives 0 calls.
+    // Control: on a plain NSWindow, AppKit routes mouseMoved: only to the firstResponder
+    // (SwallowingChildView), so the root view receives 0 calls.
     let plain = HoverWindow::new(mtm, false);
     plain.send_mouse_moved(200.0, 180.0);
     assert_eq!(
@@ -207,12 +272,13 @@ fn root_view_receives_mouse_moved_while_swallowing_child_is_first_responder_on_m
     assert_eq!(
         plain.root.ivars().mouse_moved_calls.get(),
         0,
-        "without NSTrackingArea, a swallowing child firstResponder starves the root view of mouseMoved:",
+        "plain NSWindow lets a swallowing child firstResponder starve the root view of mouseMoved:",
     );
     drop(plain);
 
-    // Fix: with NSTrackingArea(MouseMoved | ActiveAlways | InVisibleRect) on the root view,
-    // AppKit delivers mouseMoved: directly to the root view while SwallowingChildView stays firstResponder.
+    // Fix: RuneNativeViewHoverWindow (mirroring WinitWindow::sendEvent:) forwards subview
+    // MouseMoved events to the root view with location deduplication while SwallowingChildView
+    // stays firstResponder on an offscreen defer: true window.
     let tracked = HoverWindow::new(mtm, true);
     let areas = tracked.root.as_super().trackingAreas();
     assert_eq!(areas.count(), 1);
@@ -229,9 +295,34 @@ fn root_view_receives_mouse_moved_while_swallowing_child_is_first_responder_on_m
         Some(ptr::from_ref(tracked.child.as_super().as_super())),
         "SwallowingChildView must remain firstResponder",
     );
-    assert!(
-        tracked.root.ivars().mouse_moved_calls.get() >= 1,
-        "root view with NSTrackingArea must receive mouseMoved: while SwallowingChildView is firstResponder",
+    assert_eq!(tracked.child.ivars().mouse_moved_calls.get(), 1);
+    assert_eq!(
+        tracked.root.ivars().mouse_moved_calls.get(),
+        1,
+        "RuneNativeViewHoverWindow must deliver mouseMoved: to root while SwallowingChildView is firstResponder",
+    );
+
+    // Duplicate MouseMoved at the same window coordinate is deduplicated.
+    tracked.send_mouse_moved(200.0, 180.0);
+    assert_eq!(tracked.child.ivars().mouse_moved_calls.get(), 2);
+    assert_eq!(
+        tracked.root.ivars().mouse_moved_calls.get(),
+        1,
+        "identical MouseMoved location must be deduplicated by mouse_motion_if_changed",
+    );
+
+    // Moving to a new point delivers the next update while keeping SwallowingChildView focused.
+    tracked.send_mouse_moved(215.0, 190.0);
+    assert_eq!(
+        first_responder_ptr(&tracked.window),
+        Some(ptr::from_ref(tracked.child.as_super().as_super())),
+        "SwallowingChildView must still remain firstResponder",
+    );
+    assert_eq!(tracked.child.ivars().mouse_moved_calls.get(), 3);
+    assert_eq!(
+        tracked.root.ivars().mouse_moved_calls.get(),
+        2,
+        "moving to a new location must deliver a second mouseMoved: to root",
     );
 }
 
