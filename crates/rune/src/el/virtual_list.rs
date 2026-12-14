@@ -442,6 +442,7 @@ impl VirtualList {
         if self.overscan_override.is_some() { 0 } else { PINNED_ROWS }
     }
 
+    #[cfg(test)]
     pub fn set_height(&mut self, key: &str, height: f32) {
         let Some(i) = self.index_of(key) else { return };
         self.set_measured_slot(i, Some(height));
@@ -581,13 +582,12 @@ impl Clone for GridStyleCacheSlot {
 }
 
 impl GridStyleCacheSlot {
+    /// Counts only the uniquely owned `Box<GridStyleCache>` wrapper: `resolved`'s shared
+    /// `Rc<ColdStyle>` is already accounted by `LayoutStore::storage_stats` (`rune.runtime.layout`),
+    /// and `base` is either inline or shared with the originating element/memo.
     #[inline]
     pub(super) fn estimated_bytes(&self) -> usize {
-        self.0.as_ref().map_or(0, |cache| {
-            size_of::<GridStyleCache>()
-                .saturating_add(cache.base.heap_bytes())
-                .saturating_add(cache.resolved.heap_bytes())
-        })
+        self.0.as_ref().map_or(0, |_| size_of::<GridStyleCache>())
     }
 }
 

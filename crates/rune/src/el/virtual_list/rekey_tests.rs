@@ -629,11 +629,29 @@ fn vecdeque_splice_churn_duplicate_rollback_and_undo_match_oracle_bit_for_bit() 
         }
     };
 
-    // 1. Sustained front/near-front churn (`remove(3)` + `insert(1)` + prepend + near-tail) that
-    //    wraps the VecDeque ring buffer across both slices while reusing SpliceScratch.
+    // 1. Prepend 16 rows at `0..0` first so `VecDeque::push_front` wraps `head` into the tail of
+    //    the ring buffer (making both `as_slices()` halves non-empty), then run sustained
+    //    front/near-front churn (`remove(3)` + `insert(1)` + 12-item reorder) across the wrapped
+    //    ring while reusing `SpliceScratch`.
     let mut mid_buf = Vec::new();
+    {
+        let pre: Vec<RowKey> = (0..16).map(|i| make_key("pre", i)).collect();
+        let mut full: Vec<RowKey> = oracle.keys.iter().cloned().collect();
+        full.splice(0..0, pre.clone());
+        let (exp_a, _) = oracle.set_keys_deduping(full, 2, Some(480.0), false);
+        mid_buf.extend(pre);
+        let got_a = spliced
+            .try_splice_rekey_with_buf(0..0, &mut mid_buf, 2, Some(480.0), false, |_| {})
+            .expect("prepend-16");
+        assert_eq!(got_a, exp_a);
+        assert_exact(&spliced, &oracle, "prepend-16-wrap");
+        assert!(
+            !spliced.keys.as_slices().0.is_empty() && !spliced.keys.as_slices().1.is_empty(),
+            "prepend must wrap VecDeque across both ring slices"
+        );
+    }
     for step in 0..40usize {
-        let commit = (step + 2) as u64;
+        let commit = (step + 3) as u64;
         // Remove near front (index 3)
         {
             let mut full: Vec<RowKey> = oracle.keys.iter().cloned().collect();

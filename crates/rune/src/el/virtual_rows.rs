@@ -386,7 +386,7 @@ impl RowSource {
         }
     }
 
-    pub(super) fn from_ops(count: usize, ops: Box<dyn ErasedRowSource>) -> Self {
+    fn from_ops(count: usize, ops: Box<dyn ErasedRowSource>) -> Self {
         let id = std::num::NonZeroU64::new(
             NEXT_ROW_SOURCE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         )

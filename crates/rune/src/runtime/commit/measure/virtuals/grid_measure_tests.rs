@@ -47,7 +47,8 @@ fn assert_grid_parity(actual: &VirtualList, expected: &VirtualList, label: &str)
 #[test]
 fn lockstep_grid_measurement_matches_hashmap_reference_for_uniform_ragged_sectioned_and_diverged_orders() {
     // 1. Flat 4-column grid with ragged heights, NaN/negative heights, and selective no_anchor.
-    let mut actual = VirtualList { viewport: 300.0, ..Default::default() };
+    let mut actual = VirtualList::default();
+    actual.viewport = 300.0;
     actual.set_estimate(20.0);
     actual.set_gap(4.0);
     actual.set_grid_layout(4, None);
@@ -93,7 +94,8 @@ fn lockstep_grid_measurement_matches_hashmap_reference_for_uniform_ragged_sectio
         GridFullRow { item: 0, height: Some(36.0) },
         GridFullRow { item: 6, height: Some(36.0) },
     ]);
-    let mut sec_actual = VirtualList { viewport: 300.0, ..Default::default() };
+    let mut sec_actual = VirtualList::default();
+    sec_actual.viewport = 300.0;
     sec_actual.set_estimate(24.0);
     sec_actual.set_gap(2.0);
     sec_actual.set_grid_layout(4, Some(full_rows));
@@ -123,7 +125,8 @@ fn lockstep_grid_measurement_matches_hashmap_reference_for_uniform_ragged_sectio
 
     // 3. Diverged / non-monotonic child order revisiting an already-flushed row (`r1 -> r2 -> r1`)
     //    with both a smaller and a larger cell must fall back cleanly to HashMap parity.
-    let mut div_actual = VirtualList { viewport: 300.0, ..Default::default() };
+    let mut div_actual = VirtualList::default();
+    div_actual.viewport = 300.0;
     div_actual.set_estimate(20.0);
     div_actual.set_gap(4.0);
     div_actual.set_grid_layout(4, None);

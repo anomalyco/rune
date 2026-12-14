@@ -215,6 +215,7 @@ impl VirtualList {
     /// `new_keys`. Returns `None` without mutating `self` when `new_keys` contains duplicates
     /// (against itself or surviving prefix/suffix keys) or when the list is a 2D grid or empty,
     /// letting the caller fall back to [`Self::set_keys_deduping`].
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn try_splice_rekey(
         &mut self,
