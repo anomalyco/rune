@@ -283,6 +283,95 @@ fn delayed_loop_wake_behind_earlier_scroll_hold_wake_is_not_masked_or_dropped() 
     assert_bit_identical(&rt, &reference, "delayed loop started at 0.954 s");
 }
 
+/// Suite 1c: A pending animated-image wake (`image_wake`, `0.80 s`) sitting behind an earlier
+/// `scroll_hold_wake` (`0.30 s`) must NOT be masked by `MotionState::loop_wake()`'s min or
+/// dropped when `scroll_hold_wake` expires at `0.30 s`.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn image_wake_behind_earlier_scroll_hold_wake_is_not_masked_or_dropped() {
+    // Minimal 1x1 2-frame infinite-loop GIF: frame 0 red (800 ms = 80 centiseconds = 0x0050),
+    // frame 1 green (800 ms).
+    const TWO_FRAME_GIF_800MS: &[u8] = &[
+        0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 0x01, 0x00, 0x01, 0x00, 0x91, 0x00, 0x00,
+        0xFF, 0x00, 0x00, 0x00, 0xFF, 0x00, 0x00, 0x00, 0xFF, 0x00, 0x00, 0x00,
+        0x21, 0xFF, 0x0B, b'N', b'E', b'T', b'S', b'C', b'A', b'P', b'E', b'2', b'.', b'0',
+        0x03, 0x01, 0x00, 0x00, 0x00,
+        0x21, 0xF9, 0x04, 0x00, 0x50, 0x00, 0x00, 0x00,
+        0x2C, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x02, 0x02, 0x44, 0x01, 0x00,
+        0x21, 0xF9, 0x04, 0x00, 0x50, 0x00, 0x00, 0x00,
+        0x2C, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x02, 0x02, 0x4C, 0x01, 0x00,
+        0x3B,
+    ];
+    let cache = crate::ImageCache::new(std::sync::Arc::new(|| {}));
+    let gif = cache.load(TWO_FRAME_GIF_800MS.to_vec());
+    assert_eq!(gif.wait(), Ok([1, 1]));
+    assert_eq!(gif.frame_count(), 2);
+
+    struct Scene {
+        driver: Rc<HoldChromeDriver>,
+        img: crate::Pixels,
+    }
+    fn view(s: &Scene, _: &mut Cx<Scene>) -> El {
+        let driver = s.driver.clone();
+        col().size(320.0, 220.0).fill(BG)
+            .child(
+                col().key("feed").size(300.0, 140.0).scroll(ScrollSpec { stick_bottom: false })
+                    .bind_path(move |_, patch| { patch.native_scroll_chrome(driver.clone()); })
+                    .children((0..16usize).map(|i| el().key(format!("row-{i}")).size(280.0, 24.0).fill(CARD))),
+            )
+            .child(el().key("anim-gif").size(16.0, 16.0).pixels(&s.img))
+    }
+
+    let make = || {
+        let driver = HoldChromeDriver::new(0.30);
+        let mut rt = Runtime::new(
+            Scene { driver, img: gif.pixels().clone() },
+            view, (320.0, 220.0), Env::new(true, 1.0),
+        );
+        rt.set_system_reduced_motion(false);
+        rt.set_live_visible(true);
+        assert!(!rt.frame(0.0));
+        rt
+    };
+
+    let (mut rt, mut reference) = (make(), make());
+    assert!((rt.core().motion.scroll_hold_wake().unwrap().0 - 0.30).abs() < 1e-6);
+    assert!((rt.core().motion.image_wake().unwrap().0 - 0.80).abs() < 1e-6);
+    assert!((rt.core().motion.loop_wake().unwrap().0 - 0.30).abs() < 1e-6);
+    assert!(
+        rt.core().paint.fast.idle_stamp.is_none(),
+        "pending image_wake behind scroll_hold_wake must fail closed on idle_paint_eligible"
+    );
+
+    // Also verify the `image_wake_ok` guard directly when an image_wake is armed without
+    // `had_unkeepable_image` (defending against any future image wake source).
+    let prev_unkeepable = rt.core().paint.fast.had_unkeepable_image;
+    rt.core_mut().paint.fast.had_unkeepable_image = false;
+    rt.core_mut().record_idle_paint_stamp(false, false, false);
+    assert!(
+        rt.core().paint.fast.idle_stamp.is_none(),
+        "image_wake alone must still fail closed on idle_paint_eligible behind scroll_hold_wake"
+    );
+    rt.core_mut().paint.fast.had_unkeepable_image = prev_unkeepable;
+
+    // Crossing `0.30 s` must rebuild (0 skips) and preserve the `0.80 s` `image_wake`.
+    assert!(!rt.frame(0.292));
+    assert!(!reference.frame(0.292));
+    assert!(!rt.frame(0.012));
+    assert!(!reference.frame(0.012));
+    assert_eq!(rt.core().idle_skip_counts().0, 0);
+    assert_eq!(rt.core().motion.scroll_hold_wake(), None);
+    let img_due = rt.core().motion.image_wake().expect("image_wake must survive scroll_hold expiry").0;
+    assert!((img_due - 0.80).abs() < 1e-6, "expected 0.80 s image_wake, got {img_due}");
+    assert!((rt.wake_deadline().unwrap() - 0.80).abs() < 1e-6);
+    assert_bit_identical(&rt, &reference, "after scroll_hold expiry with pending image_wake");
+
+    // Advancing past `0.80 s` flips the animated GIF to frame 1 bit-identically.
+    assert!(!rt.frame(0.55));
+    assert!(!reference.frame(0.55));
+    assert_bit_identical(&rt, &reference, "animated GIF advanced past 0.80 s");
+}
+
 /// Suite 2: Dormant `Live<f32>` `Tween::linear` opacity binding + hard caret + 10 fps `DotCycle`
 /// stays on quiet in-place patching across sub-step unchanged polls with `patched.is_empty()`,
 /// unchanged `loop_steps`, quantized `0.20 s` wake cadence (never `0.26 s`), intact
@@ -390,6 +479,63 @@ fn dormant_live_tween_and_10fps_dot_cycle_keep_quiet_polls_zero_patch_and_quanti
     reference.frame(DT_60);
     assert!(fast.core().tree.build_gen > build0);
     assert_bit_identical(&fast, &reference, "real Live::set fail-closed");
+}
+
+/// Suite 2b: A paused `time_scale(0.0)` 10 Hz `DotCycle` beside a focused hard-blink caret
+/// must NOT re-arm a `0.20 s` dot wake during quiet polls (`rearm_loop_wake` respects
+/// `node_time_scale > 0.0` just like `arm_dot_cycle_wake`).
+#[test]
+fn paused_time_scale_zero_dot_cycle_does_not_arm_wake_on_quiet_polls() {
+    struct Scene { edit: TextEdit }
+
+    fn view(s: &Scene, _: &mut Cx<Scene>) -> El {
+        col().size(280.0, 120.0).fill(BG)
+            .child(
+                el().key("paused-spinner").size(16.0, 16.0).pixel_snap(false).time_scale(0.0)
+                    .dot_cycle(DotCycle {
+                        view: 16.0, color: Color::WHITE, fps: 10.0, dots: ten_fps_dots(), essential: false,
+                    }),
+            )
+            .child(
+                text_input(&s.edit, TextStyle::new(14.0, 400.0)).key("composer").size(220.0, 32.0)
+                    .caret(CARET_COLOR, SEL_COLOR).caret_blink(true)
+                    .on_edit(|s: &mut Scene| &mut s.edit),
+            )
+    }
+
+    let make = || {
+        let mut edit = TextEdit::new("paused");
+        edit.focused = true;
+        let mut rt = Runtime::new(Scene { edit }, view, (280.0, 120.0), Env::new(true, 1.0));
+        rt.set_system_reduced_motion(false);
+        rt.set_system_caret_blink(Some((2.0, 2.0)));
+        rt.window_focus(true);
+        rt.set_live_visible(true);
+        assert!(!rt.frame(0.0));
+        rt
+    };
+
+    let (mut fast, mut reference) = (make(), make());
+    assert_eq!(fast.core().paint.keep.cycles.dot_cycle_count, 1);
+    assert_eq!(fast.core().ambient, None, "paused time_scale(0.0) DotCycle sets no ambient period");
+    let wake0 = fast.wake_deadline().expect("focused hard caret wake");
+    assert!((wake0 - 2.0).abs() < 1e-6, "only 2.0 s hard caret wake should be armed, got {wake0}");
+
+    let build0 = fast.core().tree.build_gen;
+    let patches0 = fast.core().paint.fast.quiet_loop_patches;
+    // Quiet poll at `0.16 s`: takes quiet patch without rebuilding AND must NOT arm a `0.20 s`
+    // wake for the paused `time_scale(0.0)` DotCycle!
+    reference.core_mut().clear_idle_stamp_for_test();
+    assert!(!fast.frame(0.16));
+    assert!(!reference.frame(0.16));
+    assert_eq!(fast.core().tree.build_gen, build0, "quiet poll must skip build");
+    assert_eq!(fast.core().paint.fast.quiet_loop_patches, patches0 + 1);
+    let wake1 = fast.wake_deadline().expect("hard caret wake must remain armed");
+    assert!(
+        (wake1 - 2.0).abs() < 1e-6,
+        "paused time_scale(0.0) DotCycle must NOT arm a 0.20 s wake; expected 2.0 s, got {wake1}"
+    );
+    assert_bit_identical(&fast, &reference, "paused time_scale(0.0) dot-cycle quiet poll");
 }
 
 /// Suite 3: Real production `loop_step` -> natural `frame()` settling path (zero manual

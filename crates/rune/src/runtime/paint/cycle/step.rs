@@ -605,8 +605,15 @@ impl RuntimeCore {
         self.motion.clear_loop_wake();
         let c = &self.paint.keep.cycles;
         let has_other_loops = !c.slots.is_empty() || !c.rotations.is_empty() || !c.slides.is_empty();
+        let store = self.scene.store();
         for s in &c.dot_cycles {
-            if !s.spec.held(self.reduced_motion)
+            let node_time_scale = self
+                .tree
+                .nodes
+                .get(s.node)
+                .map_or(0.0, |n| store.node_time_scale(n.id));
+            if node_time_scale > 0.0
+                && !s.spec.held(self.reduced_motion)
                 && s.spec.has_animated_dots()
                 && let Some(dt) = s.spec.frame_interval()
             {
