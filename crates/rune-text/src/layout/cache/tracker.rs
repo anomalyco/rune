@@ -428,12 +428,12 @@ pub(crate) trait CacheValue {
 
     #[inline] fn tracker_acquire(&self, _tracker: &mut LayoutTracker, _entry_cost: u32) {}
     #[inline] fn tracker_release(&self, _tracker: &mut LayoutTracker) {}
-    #[inline] fn tracker_acquire_whole(&self, tracker: &mut LayoutTracker, entry_cost: u32) { self.tracker_acquire(tracker, entry_cost); }
+    #[inline] fn tracker_acquire_whole(&self, tracker: &mut LayoutTracker, entry_cost: u32) -> bool { self.tracker_acquire(tracker, entry_cost); false }
     #[inline] fn tracker_release_whole(&self, tracker: &mut LayoutTracker) { self.tracker_release(tracker); }
 }
 
 impl<T: CacheValue> Entry<T> {
-    #[inline] pub(super) fn acquire_in_tracker(&self, tr: &mut LayoutTracker) { if self.is_tracked_whole() { self.value.tracker_acquire_whole(tr, self.cost); } else { self.value.tracker_acquire(tr, self.cost); } }
+    #[inline] pub(super) fn acquire_in_tracker(&mut self, tr: &mut LayoutTracker) { if self.is_tracked_whole() { if !self.value.tracker_acquire_whole(tr, self.cost) { self.prepared &= !super::TRACKED_WHOLE_BIT; } } else { self.value.tracker_acquire(tr, self.cost); } }
     #[inline] pub(super) fn release_from_tracker(&self, tr: &mut LayoutTracker) { if self.is_tracked_whole() { self.value.tracker_release_whole(tr); } else { self.value.tracker_release(tr); } }
 }
 
@@ -516,10 +516,15 @@ impl CacheValue for Rc<ParagraphLayout> {
         }
         self.set_tracked_bytes(total.min(u32::MAX as u64) as u32);
     }
-    fn tracker_acquire_whole(&self, tracker: &mut LayoutTracker, _entry_cost: u32) {
+    fn tracker_acquire_whole(&self, tracker: &mut LayoutTracker, entry_cost: u32) -> bool {
         let addr = Rc::as_ptr(self).addr();
         let full = match self.tracked_bytes() { 0 => paragraph_meta_bytes(self), b => b };
-        tracker.acquire_ptr(addr, tracker.detached_cost(addr).unwrap_or(full));
+        if tracker.detached_cost(addr).is_some_and(|c| c < full) {
+            self.tracker_acquire(tracker, entry_cost);
+            return false;
+        }
+        tracker.acquire_ptr(addr, full);
+        true
     }
     fn tracker_release_whole(&self, tracker: &mut LayoutTracker) {
         let pinned = Rc::strong_count(self) > 1;
@@ -731,7 +736,7 @@ impl Cache<Rc<ParagraphLayout>> {
         if procwatch::gauges_enabled() {
             let (new_ref, cost) = (&e.value, e.cost);
             self.tracker.with_mut(|tr| {
-                if was_whole { new_ref.tracker_acquire_whole(tr, cost); old.tracker_release_whole(tr); } else {
+                if was_whole { let _ = new_ref.tracker_acquire_whole(tr, cost); old.tracker_release_whole(tr); } else {
                     tr.acquire_ptr(Rc::as_ptr(new_ref).addr(), paragraph_meta_bytes(new_ref));
                     let pinned = Rc::strong_count(&old) > 1;
                     tr.release_ptr(Rc::as_ptr(&old).addr(), || pinned.then(|| DetachedWeak::Paragraph(Rc::downgrade(&old))));
