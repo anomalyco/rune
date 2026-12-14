@@ -59,6 +59,10 @@ pub mod pipelines;
 pub mod pixel_check;
 #[doc(hidden)]
 pub mod pose;
+#[cfg(test)]
+mod precompiled_check;
+#[cfg(test)]
+mod precompiled_check_tests;
 #[doc(hidden)]
 pub mod renderer_kind;
 pub mod residency;
