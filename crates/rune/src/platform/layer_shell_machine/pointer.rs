@@ -2,7 +2,7 @@
 //! Wayland backend (`vendor/winit/src/platform_impl/linux/wayland/seat/pointer/mod.rs`) and
 //! Rune's Linux wheel path (`input/host_events.rs`, `runtime/scroll/x.rs`).
 
-use crate::input::host_events::WheelInput;
+use crate::input::host_events::{CompactOptF32, WheelInput};
 use crate::machine::Effects;
 
 /// Window points per logical wheel detent on Linux (matches `runtime::scroll::x::LINE_POINTS`
@@ -232,8 +232,8 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
     } else {
         (clean(raw_dx), clean(raw_dy), None)
     };
-    let ticks = raw_ticks.map(clean);
-    let ticks_x = raw_ticks_x.map(clean);
+    let ticks = CompactOptF32::from_option(raw_ticks.map(clean));
+    let ticks_x = CompactOptF32::from_option(raw_ticks_x.map(clean));
 
     Effects::one(Effect::Wheel(WheelInput {
         dx,

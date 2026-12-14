@@ -42,8 +42,8 @@ fn send_wheel_for_platform(
     let (dx, dy) = crate::runtime::wheel_delta(delta, scale, false, points);
     let precise = matches!(delta, MouseScrollDelta::PixelDelta(_));
     let (ticks, ticks_x) = match delta {
-        MouseScrollDelta::LineDelta(x, y) => (Some(y), Some(x)),
-        MouseScrollDelta::PixelDelta(_) => (None, None),
+        MouseScrollDelta::LineDelta(x, y) => (CompactOptF32::some(y), CompactOptF32::some(x)),
+        MouseScrollDelta::PixelDelta(_) => (CompactOptF32::NONE, CompactOptF32::NONE),
     };
     let notch = line_delta_is_notch(delta, is_macos, is_win_or_linux);
     let _ = wheel_core(
@@ -261,7 +261,7 @@ fn web_firefox_line_delta_notches_ease_on_wheel_curve_and_pixel_deltas_stay_dire
         let precise = matches!(delta, MouseScrollDelta::PixelDelta(_));
         let notch = line_delta_is_notch(delta, is_mac, !is_mac);
         let input = WheelInput {
-            dx, dy, ticks: None, ticks_x: None, unrouted_dy: None, page: false, mods: crate::Mods::default(),
+            dx, dy, ticks: CompactOptF32::NONE, ticks_x: CompactOptF32::NONE, unrouted_dy: None, page: false, mods: crate::Mods::default(),
             phase: GesturePhase::Moved, cancelled: false, precise, notch, pinch: false,
         };
         web_wheel(rt, input, false, false)
@@ -743,7 +743,7 @@ fn ctrl_wheel_line_delta_uses_chrome_notch_step_and_keeps_pixel_delta_scale() {
     // Horizontal line-delta wheel does not pinch.
     wheel(rt.core_mut(), MouseScrollDelta::LineDelta(1.0, 0.0), GesturePhase::Moved, 1.0, ModifiersState::CONTROL);
     let ctrl = crate::Mods { ctrl: true, ..crate::Mods::default() };
-    let pinch_in = |dx, dy, ticks, page, precise, notch| WheelInput { dx, dy, ticks, ticks_x: None, unrouted_dy: None, page, mods: ctrl, phase: GesturePhase::Moved, cancelled: false, precise, notch, pinch: true };
+    let pinch_in = |dx, dy, ticks, page, precise, notch| WheelInput { dx, dy, ticks: CompactOptF32::from_option(ticks), ticks_x: CompactOptF32::NONE, unrouted_dy: None, page, mods: ctrl, phase: GesturePhase::Moved, cancelled: false, precise, notch, pinch: true };
     if cfg!(target_os = "macos") {
         rt.frame(0.0);
         assert!(rt.state.pinches.is_empty(), "macOS Ctrl+wheel must not synthesize pinch_wheel");
@@ -847,7 +847,7 @@ fn ctrl_option_wheel_scrolls_while_plain_ctrl_wheel_and_trackpad_pinch_magnify()
             WheelInput {
                 dx: 0.0,
                 dy: -60.0,
-                ticks: Some(-1.0), ticks_x: Some(0.0),
+                ticks: CompactOptF32::some(-1.0), ticks_x: CompactOptF32::some(0.0),
                 unrouted_dy: None,
                 page: false,
                 mods: ctrl_alt,
@@ -877,7 +877,7 @@ fn ctrl_option_wheel_scrolls_while_plain_ctrl_wheel_and_trackpad_pinch_magnify()
             WheelInput {
                 dx: 0.0,
                 dy: -60.0,
-                ticks: Some(-1.0), ticks_x: Some(0.0),
+                ticks: CompactOptF32::some(-1.0), ticks_x: CompactOptF32::some(0.0),
                 unrouted_dy: None,
                 page: false,
                 mods: ctrl,
@@ -919,7 +919,7 @@ fn ctrl_option_wheel_scrolls_while_plain_ctrl_wheel_and_trackpad_pinch_magnify()
             WheelInput {
                 dx: 0.0,
                 dy: 60.0,
-                ticks: Some(1.0), ticks_x: Some(0.0),
+                ticks: CompactOptF32::some(1.0), ticks_x: CompactOptF32::some(0.0),
                 unrouted_dy: None,
                 page: false,
                 mods: ctrl,

@@ -1,7 +1,7 @@
 //! Tests and vendored-winit guards for Linux Wayland top-level `wl_pointer::axis_value120`
 //! high-resolution mouse wheel support and v7 fallback (#5055).
 
-use crate::input::host_events::{WheelInput, WheelOutcome, line_delta_is_notch, wheel_core};
+use crate::input::host_events::{CompactOptF32, WheelInput, WheelOutcome, line_delta_is_notch, wheel_core};
 use crate::platform::layer_shell_machine::pointer as ls_pointer;
 use crate::runtime::wheel_delta;
 use crate::{Cx, El, Env, GesturePhase, Mods, Runtime, ScrollSpec, col, el};
@@ -102,8 +102,8 @@ fn wayland_axis_value120_fractional_and_whole_detents_match_layer_shell() {
                 WheelInput {
                     dx,
                     dy,
-                    ticks: Some(lines),
-                    ticks_x: Some(0.0),
+                    ticks: CompactOptF32::some(lines),
+                    ticks_x: CompactOptF32::some(0.0),
                     unrouted_dy: None,
                     page: false,
                     mods: plain,
@@ -134,8 +134,8 @@ fn wayland_axis_value120_fractional_and_whole_detents_match_layer_shell() {
             WheelInput {
                 dx,
                 dy,
-                ticks: Some(lines),
-                ticks_x: Some(0.0),
+                ticks: CompactOptF32::some(lines),
+                ticks_x: CompactOptF32::some(0.0),
                 unrouted_dy: None,
                 page: false,
                 mods: plain,
@@ -184,7 +184,7 @@ fn wayland_v7_discrete_fallback_matches_value120_detent() {
     assert_eq!((dx, dy), (v7_wheel.dx, v7_wheel.dy));
     assert_eq!(line_delta_is_notch(delta, false, true), v7_wheel.notch);
     assert!(v7_wheel.notch && !v7_wheel.precise && v7_wheel.phase == GesturePhase::Moved);
-    assert_eq!((v7_wheel.ticks, v7_wheel.ticks_x), (Some(-1.0), Some(0.0)));
+    assert_eq!((v7_wheel.ticks.get(), v7_wheel.ticks_x.get()), (Some(-1.0), Some(0.0)));
 }
 
 #[test]
@@ -240,7 +240,7 @@ fn wayland_horizontal_axis_value120_and_discrete_populate_ticks_x() {
     .into_iter()
     .next()
     .expect("v7 horizontal wheel effect");
-    assert_eq!((v7_horiz.dx, v7_horiz.dy, v7_horiz.ticks, v7_horiz.ticks_x), (ls_pointer::WHEEL_LINE_POINTS, 0.0, Some(0.0), Some(1.0)));
+    assert_eq!((v7_horiz.dx, v7_horiz.dy, v7_horiz.ticks.get(), v7_horiz.ticks_x.get()), (ls_pointer::WHEEL_LINE_POINTS, 0.0, Some(0.0), Some(1.0)));
     assert!(v7_horiz.notch && !v7_horiz.precise);
 }
 

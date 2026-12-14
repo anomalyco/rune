@@ -467,7 +467,7 @@ fn latched_precise_trackpad_run_never_triggers_scroll_x_wheel() {
     let real_notch = web_px_input(0.0, 100.0, Some(0.0), Some(-120.0), 1.0, Mods::default(), false);
     assert_eq!(web_wheel(rt.core_mut(), real_notch, false, false), (true, Some(true)));
     rt.frame(DT);
-    assert_eq!(rt.state.events.last().copied(), Some((false, true, Some(-1.0))));
+    assert_eq!(rt.state.events.last().copied(), Some((false, true, Some(-1.0), Some(0.0))));
     assert!(settle_frames(&mut rt, 60));
     assert!((scroll_offset(&rt, "strip").1 - 100.0).abs() < 1e-2);
 

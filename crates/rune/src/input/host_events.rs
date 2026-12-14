@@ -34,6 +34,65 @@ pub(crate) struct KeyInput {
     pub consumed_mods: crate::Mods,
 }
 
+/// Compact 4-byte `Option<f32>` storing `None` as `f32::NAN` so [`WheelInput`] stays `<= 36 B`
+/// (keeping popup backend/wire event enums `<= 56 B`). Wheel ticks are always finite when present.
+#[derive(Clone, Copy)]
+pub(crate) struct CompactOptF32(f32);
+
+impl CompactOptF32 {
+    pub(crate) const NONE: Self = Self(f32::NAN);
+
+    #[inline]
+    pub(crate) const fn some(v: f32) -> Self {
+        Self(v)
+    }
+
+    #[inline]
+    pub(crate) const fn from_option(v: Option<f32>) -> Self {
+        match v {
+            Some(x) => Self(x),
+            None => Self::NONE,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn get(self) -> Option<f32> {
+        if self.0.is_nan() { None } else { Some(self.0) }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn is_none(self) -> bool {
+        self.0.is_nan()
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn is_none_or(self, f: impl FnOnce(f32) -> bool) -> bool {
+        self.get().is_none_or(f)
+    }
+}
+
+impl PartialEq for CompactOptF32 {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.get() == other.get()
+    }
+}
+
+impl PartialEq<Option<f32>> for CompactOptF32 {
+    #[inline]
+    fn eq(&self, other: &Option<f32>) -> bool {
+        self.get() == *other
+    }
+}
+
+impl std::fmt::Debug for CompactOptF32 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.get().fmt(f)
+    }
+}
+
 /// Host-neutral wheel input in window points (before dividing by `rt.zoom()`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct WheelInput {
@@ -42,10 +101,10 @@ pub(crate) struct WheelInput {
     /// Raw vertical wheel ticks (notches for line-delta wheels, page counts for browser
     /// `DOM_DELTA_PAGE`), independent of OS scroll-lines scaling and preserved under Shift
     /// re-routing and page-scroll modes; `None` for pixel-precise deltas.
-    pub ticks: Option<f32>,
+    pub ticks: CompactOptF32,
     /// Raw horizontal wheel ticks (notches for line-delta wheels, page counts for browser
     /// `DOM_DELTA_PAGE`), independent of OS scroll-chars scaling; `None` for pixel-precise deltas.
-    pub ticks_x: Option<f32>,
+    pub ticks_x: CompactOptF32,
     /// Pre-shift vertical delta in window points (before dividing by `rt.zoom()`) when Shift
     /// re-routed a vertical wheel delta into `dx`; `None` when no Shift re-routing occurred.
     pub unrouted_dy: Option<f32>,
@@ -62,6 +121,8 @@ pub(crate) struct WheelInput {
     /// Whether Ctrl+wheel (without Alt/Option) tries `pinch_wheel` before scrolling.
     pub pinch: bool,
 }
+
+const _: () = assert!(std::mem::size_of::<WheelInput>() <= 36);
 
 /// How [`wheel_core`] handled a wheel input.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

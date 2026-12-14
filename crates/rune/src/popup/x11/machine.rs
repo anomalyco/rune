@@ -6,7 +6,7 @@
 
 #![cfg_attr(not(x11), allow(dead_code))]
 
-use crate::input::host_events::WheelInput;
+use crate::input::host_events::{CompactOptF32, WheelInput};
 use crate::machine::Effects;
 use crate::popup::{PopupAnchorRect, PopupId};
 use crate::{GesturePhase, Mods, PointerButton};
@@ -354,8 +354,8 @@ pub(crate) fn decode_x11_button(detail: u8, mods: Mods) -> Option<X11ButtonActio
             Some(X11ButtonAction::Wheel(WheelInput {
                 dx: clean_zero(dx),
                 dy: clean_zero(dy),
-                ticks: Some(clean_zero(raw_y)),
-                ticks_x: Some(clean_zero(raw_x)),
+                ticks: CompactOptF32::some(clean_zero(raw_y)),
+                ticks_x: CompactOptF32::some(clean_zero(raw_x)),
                 unrouted_dy,
                 page: false,
                 mods,

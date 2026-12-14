@@ -27,7 +27,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WM_XBUTTONDBLCLK, WM_XBUTTONDOWN, WM_XBUTTONUP,
 };
 
-use crate::input::host_events::WheelInput;
+use crate::input::host_events::{CompactOptF32, WheelInput};
 use crate::popup::{PopupAnchorRect, PopupId, PopupInputKind, sanitize_scale_factor};
 use crate::{GesturePhase, Key, KeyEvent, KeyModifierState, Mods, PhysicalKeyCode, PointerButton};
 
@@ -424,8 +424,8 @@ fn win32_wheel_input(wparam: WPARAM, horizontal: bool) -> WheelInput {
     WheelInput {
         dx: if dx == 0.0 { 0.0 } else { dx },
         dy: if dy == 0.0 { 0.0 } else { dy },
-        ticks: Some(if lines_y == 0.0 { 0.0 } else { lines_y }),
-        ticks_x: Some(if lines_x == 0.0 { 0.0 } else { lines_x }),
+        ticks: CompactOptF32::some(if lines_y == 0.0 { 0.0 } else { lines_y }),
+        ticks_x: CompactOptF32::some(if lines_x == 0.0 { 0.0 } else { lines_x }),
         unrouted_dy,
         page,
         mods,

@@ -30,7 +30,7 @@ pub(crate) fn wheel_core(rt: &mut RuntimeCore, input: WheelInput) -> WheelOutcom
     match rt.pointer() {
         // Off macOS a trackpad pinch is a Ctrl + wheel; exclude Alt/Option so Ctrl+Option+wheel
         // stays an ordinary scroll/pan.
-        Some((x, y)) if input.pinch && is_pinch_wheel_mods(input.mods) && rt.pinch_wheel(x, y, input.dy, input.ticks) => WheelOutcome::Pinched,
+        Some((x, y)) if input.pinch && is_pinch_wheel_mods(input.mods) && rt.pinch_wheel(x, y, input.dy, input.ticks.get()) => WheelOutcome::Pinched,
         Some((x, y)) => {
             let zoom = rt.zoom();
             rt.wheel_event(
@@ -41,8 +41,8 @@ pub(crate) fn wheel_core(rt: &mut RuntimeCore, input: WheelInput) -> WheelOutcom
                     .cancelled(input.cancelled)
                     .precise(input.precise)
                     .notch(input.notch)
-                    .ticks(input.ticks)
-                    .ticks_x(input.ticks_x)
+                    .ticks(input.ticks.get())
+                    .ticks_x(input.ticks_x.get())
                     .unrouted_dy(input.unrouted_dy.map(|dy| dy / zoom))
                     .page(input.page),
             );
@@ -87,8 +87,8 @@ fn wheel_input_from_delta(delta: MouseScrollDelta, phase: crate::GesturePhase, c
         (v != 0.0).then_some(v)
     });
     let (ticks_x, ticks) = match delta {
-        MouseScrollDelta::LineDelta(x, y) => (Some(clean_zero(x)), Some(clean_zero(y))),
-        MouseScrollDelta::PixelDelta(_) => (None, None),
+        MouseScrollDelta::LineDelta(x, y) => (CompactOptF32::some(clean_zero(x)), CompactOptF32::some(clean_zero(y))),
+        MouseScrollDelta::PixelDelta(_) => (CompactOptF32::NONE, CompactOptF32::NONE),
     };
     let notch = line_delta_is_notch(delta, cfg.is_macos, cfg.is_win_or_linux);
     WheelInput {
@@ -143,8 +143,8 @@ pub(crate) fn wheel_page_input(
     WheelInput {
         dx: clean_zero(dx),
         dy: clean_zero(dy),
-        ticks: Some(clean_zero(dy_pages)),
-        ticks_x: Some(clean_zero(dx_pages)),
+        ticks: CompactOptF32::some(clean_zero(dy_pages)),
+        ticks_x: CompactOptF32::some(clean_zero(dx_pages)),
         unrouted_dy,
         page: true,
         mods,
@@ -217,8 +217,8 @@ pub(crate) fn web_mouse_wheel_input_with_meta(
     if let Some(notch) = web_pixel_delta_notch(delta, scale, is_mac, mods, meta) {
         input.precise = false;
         input.notch = true;
-        input.ticks = notch.ticks;
-        input.ticks_x = notch.ticks_x;
+        input.ticks = CompactOptF32::from_option(notch.ticks);
+        input.ticks_x = CompactOptF32::from_option(notch.ticks_x);
     }
     input
 }
@@ -275,7 +275,7 @@ pub(crate) fn web_wheel(
     // A page's pinch is the browser's zoom; elsewhere unclaimed Ctrl+wheel (without Alt/Option)
     // stays with browser zoom instead of falling through to scroll.
     if is_pinch_wheel_mods(input.mods) {
-        let used = !document && rt.pinch_wheel(x, y, input.dy, input.ticks);
+        let used = !document && rt.pinch_wheel(x, y, input.dy, input.ticks.get());
         return (used, Some(used));
     }
     // On a content-sized embedded canvas, vertical wheel belongs to the page unless a
@@ -296,8 +296,8 @@ pub(crate) fn web_wheel(
             .cancelled(input.cancelled)
             .precise(input.precise)
             .notch(input.notch)
-            .ticks(input.ticks)
-            .ticks_x(input.ticks_x)
+            .ticks(input.ticks.get())
+            .ticks_x(input.ticks_x.get())
             .unrouted_dy(input.unrouted_dy.map(|dy| dy / zoom))
             .page(input.page),
     );
