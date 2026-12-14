@@ -390,36 +390,30 @@ fn take_children(min_cap: usize) -> Vec<El> {
             .try_with(|cell| cell.try_borrow_mut().ok()?.pop_large_children(min_cap))
             .ok()
             .flatten();
-        return if let Some(buf) = popped {
-            #[cfg(test)]
-            {
-                CHILDREN_POOL_HITS.try_with(|c| c.set(c.get().wrapping_add(1))).ok();
-                LARGE_CHILDREN_POOL_HITS.try_with(|c| c.set(c.get().wrapping_add(1))).ok();
-            }
-            buf
+        #[cfg(test)]
+        if popped.is_some() {
+            CHILDREN_POOL_HITS.try_with(|c| c.set(c.get().wrapping_add(1))).ok();
+            LARGE_CHILDREN_POOL_HITS.try_with(|c| c.set(c.get().wrapping_add(1))).ok();
         } else {
-            #[cfg(test)]
             LARGE_CHILDREN_POOL_MISSES.try_with(|c| c.set(c.get().wrapping_add(1))).ok();
-            Vec::new()
-        };
+        }
+        return popped.unwrap_or_default();
     }
     let popped = EL_POOL
         .try_with(|cell| cell.try_borrow_mut().ok()?.pop_children(min_cap))
         .ok()
         .flatten();
-    if let Some(buf) = popped {
-        #[cfg(test)]
+    #[cfg(test)]
+    if popped.is_some() {
         CHILDREN_POOL_HITS
             .try_with(|c| c.set(c.get().wrapping_add(1)))
             .ok();
-        buf
     } else {
-        #[cfg(test)]
         CHILDREN_POOL_MISSES
             .try_with(|c| c.set(c.get().wrapping_add(1)))
             .ok();
-        Vec::new()
     }
+    popped.unwrap_or_default()
 }
 
 /// Pushes `child` into `children`, popping a recycled child buffer from `EL_POOL` when

@@ -768,7 +768,7 @@ fn scoped_caret_traversal_preserves_mounted_virtual_row_layout() {
     let caret_key = {
         let core = rt.core();
         core.caret_browse_focus_in(&core.tree.nodes)
-            .and_then(|(fi, _, _)| core.tree.nodes[fi].key.clone())
+            .and_then(|(fi, _, _)| core.tree.nodes[fi].key.as_deref().map(str::to_owned))
     };
     assert_eq!(caret_key.as_deref(), Some("t29"), "backward entry must mount and land on final virtual row");
     assert_eq!(
