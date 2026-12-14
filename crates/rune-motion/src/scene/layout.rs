@@ -38,14 +38,16 @@ impl Scene {
         let i = match self.slot_ref(id) {
             Some(SlotRef::Active(i)) => i,
             Some(SlotRef::Resting(r)) => {
-                if self.resting.nodes[r].frame == frame && !has_store_frame {
+                if self.resting.target_frame(r) == frame && !has_store_frame {
                     return;
                 }
-                if anim == LayoutAnim::INSTANT
-                    && !self.resting.is_presented(&self.resting.nodes[r])
-                    && !has_store_frame
-                {
-                    self.resting.nodes[r].frame = frame;
+                if anim == LayoutAnim::INSTANT && !has_store_frame {
+                    if self.resting.is_presented(&self.resting.nodes[r]) {
+                        self.resting.queue_pending_frame(r, frame);
+                    } else {
+                        self.resting.nodes[r].frame = frame;
+                        self.resting.nodes[r].set_edge_frame(!rect_edges_roundtrip_exact(frame));
+                    }
                     return;
                 }
                 self.promote_resting(r)
@@ -56,7 +58,7 @@ impl Scene {
         let pending_store_diff =
             has_store_frame && self.store.get(id, prop::FRAME).is_some_and(|v| v != frame);
         if old == frame
-            && !pending_store_diff
+            && !has_store_frame
             && !self.nodes[i].has_path()
             && self.node_track(i, prop::FRAME.id).is_none()
         {
@@ -77,13 +79,30 @@ impl Scene {
         if anim == LayoutAnim::INSTANT
             && (had_path || pending_store_diff || self.store.is_animating(id, prop::FRAME))
         {
-            self.end_path(i);
+            if had_path {
+                self.end_path(i);
+            }
             self.nodes[i].frame = frame;
-            self.track_set(i, prop::FRAME, frame);
+            if has_store_frame || self.node_track(i, prop::FRAME.id).is_some() {
+                self.nodes[i].set_edge_frame(false);
+                self.track_set(i, prop::FRAME, frame);
+            } else {
+                self.nodes[i].set_edge_frame(!rect_edges_roundtrip_exact(frame));
+            }
             self.mark_dirty(i);
             return;
         }
         if old == frame && !had_path && !pending_store_diff {
+            return;
+        }
+        if anim == LayoutAnim::INSTANT
+            && !has_store_frame
+            && self.node_track(i, prop::FRAME.id).is_none()
+        {
+            self.intent(id, Intent::POSITION | Intent::SIZE, 0.0);
+            self.nodes[i].frame = frame;
+            self.nodes[i].set_edge_frame(!rect_edges_roundtrip_exact(frame));
+            self.mark_dirty(i);
             return;
         }
         let ms = match anim.x.curve {
@@ -148,6 +167,7 @@ impl Scene {
             }
         }
         self.nodes[i].frame = frame;
+        self.nodes[i].set_edge_frame(false);
         let t = self.node_track(i, prop::FRAME.id).unwrap().index_usize();
         let mut cur = self.store.lane_targets_4(t);
         let e = frame.edges();
@@ -288,3 +308,7 @@ impl Scene {
         })
     }
 }
+
+#[cfg(test)]
+#[path = "layout_tests.rs"]
+mod tests;

@@ -30,7 +30,7 @@ use intern::{TransitionId, TransitionTable, VisualId, VisualTable};
 use layout::D;
 use phase::{Act, Event as PhaseEvent, Presence, sample_fx_split};
 use resting::{PrevActivePose, RestingStore, SlotRef, decode_slot, encode_resting};
-use sparse::{FLAG_ALIVE, is_default_anchor};
+use sparse::{FLAG_ALIVE, is_default_anchor, rect_edges_roundtrip_exact};
 use storage::{HotTrackSlab, LastPose, PresenceSlab, PresenceSlot, PresentedExtra};
 
 const NONE: u32 = u32::MAX;

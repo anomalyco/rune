@@ -212,7 +212,8 @@ impl Scene {
     pub(in crate::scene) fn presented_resting(&self, r: usize) -> Option<Presented> {
         let pose = self.resting_world_pose(r)?;
         let rn = &self.resting.nodes[r];
-        let shown = Rect::new(pose.origin_x64 as f32, pose.origin_y64 as f32, rn.frame.w, rn.frame.h);
+        let disp = rn.display_frame();
+        let shown = Rect::new(pose.origin_x64 as f32, pose.origin_y64 as f32, disp.w, disp.h);
         let (radius, fill) = self.visuals.get(rn.visual, rn.id);
         let parent = match decode_slot(rn.parent) {
             None => None,
@@ -249,7 +250,7 @@ impl Scene {
     #[inline]
     pub(in crate::scene) fn resting_exact_rect(&self, r: usize) -> Option<Rect> {
         let (ox, oy) = self.resting_world_origin_f64(r)?;
-        let f = self.resting.nodes[r].frame;
+        let f = self.resting.nodes[r].display_frame();
         Some(Rect::new(ox as f32, oy as f32, f.w, f.h))
     }
 
@@ -261,7 +262,7 @@ impl Scene {
     #[inline]
     pub(in crate::scene) fn resting_exact_scroll_pose(&self, r: usize) -> Option<(Rect, f64, f32)> {
         let (ox, oy) = self.resting_world_origin_f64(r)?;
-        let f = self.resting.nodes[r].frame;
+        let f = self.resting.nodes[r].display_frame();
         Some((Rect::new(ox as f32, oy as f32, f.w, f.h), oy, 0.5))
     }
 
@@ -271,7 +272,7 @@ impl Scene {
         if !pose.moving {
             return None;
         }
-        let f = self.resting.nodes[r].frame;
+        let f = self.resting.nodes[r].display_frame();
         let shown = Rect::new(pose.origin_x64 as f32, pose.origin_y64 as f32, f.w, f.h);
         let rest_r = Rect::new(pose.rest_x64 as f32, pose.rest_y64 as f32, f.w, f.h);
         let target = snap_rect(rest_r, self.presented_scale);
@@ -284,7 +285,7 @@ impl Scene {
         if !pose.moving {
             return None;
         }
-        let f = self.resting.nodes[r].frame;
+        let f = self.resting.nodes[r].display_frame();
         Some((Rect::new(pose.rest_x64 as f32, pose.rest_y64 as f32, f.w, f.h), pose.rest_y64))
     }
 
@@ -316,7 +317,7 @@ impl Scene {
             x if x == prop::SCALE.id || x == prop::PRESENCE.id || x == prop::PRESENCE_OPACITY.id => {
                 l[0] = 1.0;
             }
-            x if x == prop::FRAME.id => l[..4].copy_from_slice(&rn.frame.edges()),
+            x if x == prop::FRAME.id => l[..4].copy_from_slice(&self.resting.target_frame(r).edges()),
             x if x == prop::RADIUS.id => l[..4].copy_from_slice(&self.visuals.get(rn.visual, rn.id).0.0),
             x if x == prop::FILL.id => l = lanes(&self.visuals.get(rn.visual, rn.id).1),
             x if x == prop::OFFSET.id

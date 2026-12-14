@@ -17,6 +17,7 @@ const FLAG_HAS_REVEAL: u16 = 1 << 7;
 const FLAG_HAS_ANCHOR: u16 = 1 << 8;
 const FLAG_HAS_RIDE_VERTICAL: u16 = 1 << 9;
 const FLAG_HAS_RESTING_CHILDREN: u16 = 1 << 10;
+const FLAG_EDGE_FRAME: u16 = 1 << 11;
 
 /// Default normalized transform anchor `(0.5, 0.5)` matching [`Effect::IDENTITY`].
 const DEFAULT_ANCHOR: Vec2 = Vec2::new(0.5, 0.5);
@@ -24,6 +25,16 @@ const DEFAULT_ANCHOR: Vec2 = Vec2::new(0.5, 0.5);
 #[inline]
 pub(super) fn is_default_anchor(a: Vec2) -> bool {
     a.x.to_bits() == DEFAULT_ANCHOR.x.to_bits() && a.y.to_bits() == DEFAULT_ANCHOR.y.to_bits()
+}
+
+/// True when `r` survives `Rect::edges()` -> `Rect::read_lanes()` without any ULP loss in `w`/`h`.
+#[inline]
+pub(super) fn rect_edges_roundtrip_exact(r: Rect) -> bool {
+    let rt = Rect::read_lanes(&r.edges());
+    rt.x.to_bits() == r.x.to_bits()
+        && rt.y.to_bits() == r.y.to_bits()
+        && rt.w.to_bits() == r.w.to_bits()
+        && rt.h.to_bits() == r.h.to_bits()
 }
 
 impl Node {
@@ -144,6 +155,27 @@ impl Node {
     #[inline]
     pub(super) fn set_has_resting_children(&mut self, on: bool) {
         self.set_flag(FLAG_HAS_RESTING_CHILDREN, on);
+    }
+
+    #[inline]
+    pub(super) const fn edge_frame(&self) -> bool {
+        self.flag(FLAG_EDGE_FRAME)
+    }
+
+    #[inline]
+    pub(super) fn set_edge_frame(&mut self, on: bool) {
+        self.set_flag(FLAG_EDGE_FRAME, on);
+    }
+
+    /// Presented local frame when no `prop::FRAME` track is allocated, matching edge-lane
+    /// reconstruction (`(x + w) - x`, `(y + h) - y`) after instant frame updates.
+    #[inline]
+    pub(super) fn display_frame(&self) -> Rect {
+        if self.edge_frame() {
+            Rect::read_lanes(&self.frame.edges())
+        } else {
+            self.frame
+        }
     }
 
     #[inline]

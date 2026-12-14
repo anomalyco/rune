@@ -173,7 +173,7 @@ impl Scene {
                 }
                 match (decode_slot(rn.parent), parent_id) {
                     (None, _) => {
-                        let f = rn.frame;
+                        let f = rn.display_frame();
                         let ox = 0.0 + f64::from(f.x);
                         let oy = 0.0 + f64::from(f.y);
                         return Some((Rect::new(ox as f32, oy as f32, f.w, f.h), oy, 0.5));
@@ -184,7 +184,7 @@ impl Scene {
                             if !an.last.is_presented() {
                                 return None;
                             }
-                            let f = rn.frame;
+                            let f = rn.display_frame();
                             let ox = parent_world_origin.0 + f64::from(f.x);
                             let oy = parent_world_origin.1 + f64::from(f.y);
                             return Some((Rect::new(ox as f32, oy as f32, f.w, f.h), oy, 0.5));
@@ -196,7 +196,7 @@ impl Scene {
                             if !self.resting.is_presented(prn) {
                                 return None;
                             }
-                            let f = rn.frame;
+                            let f = rn.display_frame();
                             let ox = parent_world_origin.0 + f64::from(f.x);
                             let oy = parent_world_origin.1 + f64::from(f.y);
                             return Some((Rect::new(ox as f32, oy as f32, f.w, f.h), oy, 0.5));
