@@ -16,7 +16,7 @@ pub(crate) enum EditAction {
     Redo,
 }
 
-#[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "ios", target_os = "windows", test)), allow(dead_code))]
 impl RuntimeCore {
     fn focused_is_secure(&self) -> bool {
         self.focused_input().is_some_and(|i| i.edit.is_secure())

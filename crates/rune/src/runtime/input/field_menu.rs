@@ -10,7 +10,7 @@ use crate::popup_menu::{PopupAnchor, Request};
 use crate::{Key, Label, Mods, PopupItem, PopupMenu};
 
 mod edit_action;
-#[cfg(any(target_os = "ios", test))]
+#[cfg(any(target_os = "ios", target_os = "windows", test))]
 pub(crate) use edit_action::EditAction;
 
 /// What a field menu's items act on once one is picked.

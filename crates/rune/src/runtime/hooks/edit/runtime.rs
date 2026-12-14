@@ -175,7 +175,8 @@ impl RuntimeCore {
         }
     }
 
-    #[cfg(any(target_os = "ios", test))]
+    #[cfg(any(target_os = "ios", target_os = "windows", test))]
+    #[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
     #[inline]
     pub(crate) fn can_perform_edit_action(
         &self,
@@ -196,7 +197,7 @@ impl RuntimeCore {
         }
     }
 
-    #[cfg(any(target_os = "ios", test))]
+    #[cfg(any(target_os = "ios", target_os = "windows", test))]
     #[inline]
     pub(crate) fn perform_edit_action(
         &mut self,

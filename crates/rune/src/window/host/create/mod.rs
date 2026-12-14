@@ -132,6 +132,13 @@ impl Host {
         #[cfg(target_os = "windows")]
         crate::platform::win32::touch_input::install(&window);
         #[cfg(target_os = "windows")]
+        {
+            let handle = self.native_handle.clone();
+            crate::platform::win32::wm_paste::install(&window, move || {
+                handle.send(WakeEvent::Paste);
+            });
+        }
+        #[cfg(target_os = "windows")]
         crate::platform::win32::dark_mode::install_theme_refresh(&window);
         // Before it shows, so the title bar never appears.
         #[cfg(target_os = "windows")]

@@ -1,0 +1,1 @@
+- **Windows: handle `WM_PASTE` (`0x0302`) on top-level windows and key-taking overlays (Fixes #7277).** External clipboard managers, password managers, dictation tools, and UI Automation clients that send `WM_PASTE` directly to the focused HWND now trigger Rune's async paste pipeline for focused text inputs and app-level `on_paste` handlers instead of being silently dropped.
