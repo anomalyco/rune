@@ -365,7 +365,7 @@ impl RuntimeCore {
                     if multi {
                         list_path.as_str().hash(&mut hasher);
                     }
-                    v.keys[*r0..=*r1].hash(&mut hasher);
+                    v.hash_key_range(*r0..=*r1, &mut hasher);
                 }
             }
             if let Some(rev) = self.virtual_document_copy_revision_for(first, last) {

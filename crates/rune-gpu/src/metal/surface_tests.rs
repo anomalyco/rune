@@ -208,11 +208,11 @@ fn layer_colorspace_name(layer: &CAMetalLayer) -> Option<String> {
 
 fn attach_offscreen_layer(instance: &wgpu::Instance) -> (Retained<CAMetalLayer>, wgpu::Surface<'static>) {
     let layer = CAMetalLayer::new();
-    let target = wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(
-        Retained::as_ptr(&layer).cast_mut().cast::<std::ffi::c_void>(),
-    );
     // SAFETY: `layer` is returned alongside `surface` and callers drop `surface` first.
-    let surface = unsafe { instance.create_surface_unsafe(target) }.expect("MetalSurface");
+    let surface = unsafe {
+        crate::create_metal_surface_from_layer(instance, Retained::as_ptr(&layer).cast_mut().cast())
+    }
+    .expect("MetalSurface");
     (layer, surface)
 }
 

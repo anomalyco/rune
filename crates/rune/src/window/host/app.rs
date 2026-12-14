@@ -14,8 +14,68 @@ use crate::runtime::{AppDriver, RuntimeCore};
 use crate::window::DriverBridge;
 
 mod typed;
+#[cfg(test)]
+#[path = "app/typed_tests.rs"]
+mod typed_tests;
 
 pub(crate) use typed::TypedWindowApp;
+
+/// Hands the first view's layout reads to `App::layout_seed`'s keeper when they changed since
+/// the last saved seed. Outlined once so `TypedWindowApp<S>` does not duplicate it per `S`.
+#[inline(never)]
+pub(super) fn keep_layout_core(
+    core: &RuntimeCore,
+    keep: Option<&mut Box<dyn FnMut(crate::LayoutSeed)>>,
+    kept: &mut Option<crate::LayoutSeed>,
+) {
+    let Some(keep) = keep else { return };
+    let Some(seed) = core.first_layout_seed() else { return };
+    if kept.as_ref() == Some(seed) {
+        return;
+    }
+    keep(seed.clone());
+    *kept = Some(seed.clone());
+}
+
+/// Drains one startup event queue under `shortcuts.receiving()`, draining native menus after each
+/// dispatched item. Monomorphized once per queue payload type instead of per app state `S`.
+#[inline(never)]
+pub(super) fn drain_startup_queue<T>(
+    shortcuts: &crate::shortcuts::Guard,
+    menus: &mut crate::native_menu::MenuGuard,
+    items: Vec<T>,
+    dispatch: &mut dyn FnMut(T) -> bool,
+) {
+    if items.is_empty() {
+        return;
+    }
+    let _receiving = shortcuts.receiving();
+    for item in items {
+        if dispatch(item) {
+            menus.drain();
+        }
+    }
+}
+
+#[cfg(any(target_os = "windows", all(target_os = "linux", feature = "dbus")))]
+#[inline(never)]
+pub(super) fn sync_native_menubar_startup(
+    core: &mut RuntimeCore,
+    menus: &crate::native_menu::MenuGuard,
+) {
+    core.set_has_native_menubar(menus.has_native_menubar());
+}
+
+#[cfg(any(target_os = "windows", all(target_os = "linux", feature = "dbus")))]
+#[inline(never)]
+pub(super) fn sync_native_menubar_after_drain(
+    core: &mut RuntimeCore,
+    menus: &crate::native_menu::MenuGuard,
+) -> bool {
+    let before = core.needs_commit();
+    core.set_has_native_menubar(menus.has_native_menubar());
+    !before && core.needs_commit()
+}
 
 /// Non-generic arguments passed to [`WindowApp::render_compositor`], which constructs
 /// [`crate::compose::Frame<'_, S>`] in place through [`crate::frame::compositor::render`].

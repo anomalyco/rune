@@ -1,17 +1,9 @@
-use std::hash::{Hash, Hasher};
-
 use super::{
     EndRef, EndpointId, MultiVirtualSpanState, RuntimeCore, SelectionCopyInvalidated,
     SelectionCopyJob, VirtualSpanState,
 };
 
 type ValidEnds = (EndRef, EndRef, EndRef, usize, EndRef, usize);
-
-pub(super) fn hash_keys(keys: &[crate::el::virtual_list::RowKey]) -> u64 {
-    let mut h = rustc_hash::FxHasher::default();
-    keys.hash(&mut h);
-    h.finish()
-}
 
 impl RuntimeCore {
     pub(super) fn endpoint_id(&self, end: EndRef, byte: usize) -> EndpointId {
@@ -44,7 +36,7 @@ impl RuntimeCore {
             || r1 - r0 + 1 != st.total_rows
             || (!first_in_list && r0 != 0)
             || (!last_in_list && r1 + 1 != v.keys.len())
-            || hash_keys(&v.keys[r0..=r1]) != st.keys_hash
+            || v.hash_keys_range(r0..=r1) != st.keys_hash
         {
             return Err(SelectionCopyInvalidated::VirtualKeysChanged);
         }
@@ -96,7 +88,7 @@ impl RuntimeCore {
                 || r1 - r0 + 1 != seg.total_rows
                 || (!seg.first_in_list && r0 != 0)
                 || (!seg.last_in_list && r1 + 1 != v.keys.len())
-                || hash_keys(&v.keys[r0..=r1]) != seg.keys_hash
+                || v.hash_keys_range(r0..=r1) != seg.keys_hash
             {
                 return Err(SelectionCopyInvalidated::VirtualKeysChanged);
             }

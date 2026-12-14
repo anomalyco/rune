@@ -5,10 +5,22 @@
 # variant's crates/rune-render/src/shaders/uber_windfoil{,_native}.metallib and crates/rune-render/src/uber/windfoil_hash.rs, then
 # crates/rune-gpu/src/shaders/builtin_native{,_ios,_ios_sim}.metallib and crates/rune-gpu/src/metal/builtin_table.rs:
 # every other pipeline Rune, rune-fx and rune-light ship, captured from Rune's Metal backend.
+# Pass `--builtin-only` to regenerate only `builtin_native{,_ios,_ios_sim}.metallib` and `builtin_table.rs`.
 # App builds embed the committed libraries and do not run xcrun. Needs a Mac with a GPU.
 set -eu
 
 cd "$(dirname "$0")/.."
+
+builtin_only=0
+for arg in "$@"; do
+    case "$arg" in
+        --builtin-only) builtin_only=1 ;;
+        *)
+            echo "usage: $0 [--builtin-only]" >&2
+            exit 2
+            ;;
+    esac
+done
 
 if ! xcrun -sdk macosx --find metal >/dev/null 2>&1; then
     echo "error: xcrun -sdk macosx metal not found (install Xcode or Metal Toolchain)" >&2
@@ -18,6 +30,7 @@ fi
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/rune-metallib.XXXXXX")"
 trap 'rm -rf "$tmp"' EXIT
 
+if [ "$builtin_only" -eq 0 ]; then
 if ! cargo test --locked -p rune --features metal-backend --lib render::test_suites::metallib_suite::tests::dump_uber_msl -- --ignored --exact --nocapture >"$tmp/dump.txt" 2>&1; then
     cat "$tmp/dump.txt" >&2
     exit 1
@@ -128,6 +141,17 @@ printf '%s\n' \
     "pub const WINDFOIL_ABI_FNV64: u64 = 0x$(cat "$tmp/windfoil_abi.fnv64");" \
     > crates/rune-render/src/uber/windfoil_hash.rs
 echo "wrote crates/rune-render/src/shaders/uber_windfoil.metallib and uber_windfoil_native.metallib"
+else
+native_flags="$(python3 - <<'PY'
+import pathlib, re
+src = pathlib.Path("crates/rune-render/src/metallib.rs").read_text()
+m = re.search(r'pub const NATIVE_METAL_COMPILE_FLAGS:\s*&str\s*=\s*"([^"]+)";', src, re.S)
+if not m:
+    raise SystemExit("missing NATIVE_METAL_COMPILE_FLAGS in crates/rune-render/src/metallib.rs")
+print(m.group(1))
+PY
+)"
+fi
 
 # Every other built-in pipeline (crates/rune-gpu/src/metal/builtin.rs), captured once and compiled
 # for macOS, iOS and the iOS simulator. MSL 3.0 needs macOS 13 and iOS 16. RUNE_DISABLE_METALLIB

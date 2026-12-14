@@ -111,13 +111,11 @@ fn set_view_window(view: &CacheTestView, window: Option<&NSObject>) {
 fn offscreen_metal_surface() -> (Retained<CAMetalLayer>, wgpu::Surface<'static>, wgpu::Device) {
     let instance = crate::metal::instance();
     let layer = CAMetalLayer::new();
-    let target = wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(
-        Retained::as_ptr(&layer)
-            .cast_mut()
-            .cast::<std::ffi::c_void>(),
-    );
     // SAFETY: `layer` is returned alongside `surface` and callers drop `surface` before `layer`.
-    let surface = unsafe { instance.create_surface_unsafe(target) }.expect("MetalSurface");
+    let surface = unsafe {
+        crate::create_metal_surface_from_layer(&instance, Retained::as_ptr(&layer).cast_mut().cast())
+    }
+    .expect("MetalSurface");
     let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
         compatible_surface: Some(&surface),
         ..Default::default()

@@ -301,10 +301,22 @@ impl TextEdit {
     /// Replaces `a..b` with `s`, shifting display transforms and the history group, and puts the
     /// caret after the inserted text.
     fn splice_text(&mut self, (a, b): (usize, usize), s: &str) {
-        let prev_hash = secure::fx_hash_bytes(self.text.as_bytes());
-        self.text.replace_range(a..b, s);
-        let new_hash = secure::fx_hash_bytes(self.text.as_bytes());
-        self.content_rev.bump_splice(prev_hash, new_hash, a, b - a, s.len());
+        if &self.text[a..b] != s {
+            let prefix_aligned = a & !7;
+            let h_prefix = secure::fx_hash_aligned_prefix(&self.text.as_bytes()[..prefix_aligned]);
+            let prev_hash = secure::fx_hash_from_prefix(
+                h_prefix,
+                &self.text.as_bytes()[prefix_aligned..],
+                self.text.len(),
+            );
+            self.text.replace_range(a..b, s);
+            let new_hash = secure::fx_hash_from_prefix(
+                h_prefix,
+                &self.text.as_bytes()[prefix_aligned..],
+                self.text.len(),
+            );
+            self.content_rev.bump_splice(prev_hash, new_hash, a, b - a, s.len(), self.text.len());
+        }
         self.shift_display_transforms_for_replace(a, b, s.len());
         self.record_group_shift(a, b - a, s.len());
         self.anchor = a + s.len();

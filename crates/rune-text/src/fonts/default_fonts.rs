@@ -30,9 +30,9 @@ pub(crate) const EMBEDDED_INTER_COUNT: usize = 3;
 
 #[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), any(test, feature = "embedded-fonts")))]
 pub(crate) const DEFAULT_FONTS: &[&[u8]] = &[
-    include_bytes!("../../../rune/assets/Inter-Regular.ttf"),
-    include_bytes!("../../../rune/assets/Inter-Medium.ttf"),
-    include_bytes!("../../../rune/assets/Inter-SemiBold.ttf"),
+    include_bytes!("../../assets/Inter-Regular.ttf"),
+    include_bytes!("../../assets/Inter-Medium.ttf"),
+    include_bytes!("../../assets/Inter-SemiBold.ttf"),
 ];
 // Inter without TrueType hinting or glyph names (`scripts/web-fonts.sh`): the web rasterizes
 // with Rune's own pipeline, which reads neither. Cut to Latin, Greek and Cyrillic text, under
@@ -43,16 +43,16 @@ pub(crate) const DEFAULT_FONTS: &[&[u8]] = &[
     test,
 ))]
 const EMBEDDED_INTER_BYTES: [&[u8]; 3] = [
-    include_bytes!("../../../rune/assets/web/first/Inter-Regular.ttf"),
-    include_bytes!("../../../rune/assets/web/first/Inter-Medium.ttf"),
-    include_bytes!("../../../rune/assets/web/first/Inter-SemiBold.ttf"),
+    include_bytes!("../../assets/web/first/Inter-Regular.ttf"),
+    include_bytes!("../../assets/web/first/Inter-Medium.ttf"),
+    include_bytes!("../../assets/web/first/Inter-SemiBold.ttf"),
 ];
 #[cfg(all(target_arch = "wasm32", target_os = "unknown", any(test, feature = "embedded-fonts")))]
 pub(crate) const DEFAULT_FONTS: &[&[u8]] = &[
     EMBEDDED_INTER_BYTES[0],
     EMBEDDED_INTER_BYTES[1],
     EMBEDDED_INTER_BYTES[2],
-    include_bytes!("../../../rune/assets/IBMPlexMono-Regular.ttf"),
+    include_bytes!("../../assets/IBMPlexMono-Regular.ttf"),
 ];
 /// Each of [`DEFAULT_FONTS`]' families, in order.
 #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "embedded-fonts"))]

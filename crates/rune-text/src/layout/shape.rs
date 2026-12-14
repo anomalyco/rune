@@ -776,7 +776,7 @@ impl TextSystem {
 }
 
 mod cold;
-mod prepare;
+pub(crate) mod prepare;
 
 #[cfg(test)]
 #[path = "rebreak_tests.rs"]

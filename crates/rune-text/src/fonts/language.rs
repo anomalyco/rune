@@ -141,6 +141,11 @@ pub(crate) fn of_text(text: &str, chosen: Option<Language>) -> Option<Language> 
     if text.is_ascii() {
         return chosen;
     }
+    of_text_non_ascii(text, chosen)
+}
+
+/// Like [`of_text`] for callers that have already confirmed `text` is non-ASCII.
+pub(crate) fn of_text_non_ascii(text: &str, chosen: Option<Language>) -> Option<Language> {
     let mut han = false;
     let tag = text.chars().find_map(|ch| match ch as u32 {
         0x3041..=0x309F | 0x30A0..=0x30FF | 0x31F0..=0x31FF | 0xFF66..=0xFF9F => Some(b"ja" as &[u8]),
@@ -167,28 +172,26 @@ pub(crate) fn of_text(text: &str, chosen: Option<Language>) -> Option<Language> 
     }
 }
 
-/// Per-paragraph language detection for multi-paragraph text.
-///
-/// Returns `(default_language, overrides)` where `default_language` applies to the whole layout
-/// and `overrides` holds coalesced `(byte_range, language)` spans for paragraphs whose detected
-/// script language differs from `default_language`. Single-paragraph and ASCII texts return an
-/// empty `overrides` vector with zero allocations.
+/// Per-paragraph language detection for multi-paragraph text, writing coalesced
+/// `(byte_range, language)` overrides into caller-provided `out` and returning the default
+/// layout language.
 ///
 /// Detecting per paragraph (split on `\n`, `\r`, or `\u{2029}`, keeping `\r\n` as one break)
 /// prevents a single Japanese kana or Korean Hangul character in one paragraph from hijacking Han
 /// glyph selection in separate Simplified or Traditional Chinese paragraphs.
-pub(crate) fn paragraph_languages(
+pub(crate) fn paragraph_languages_into(
     text: &str,
     chosen: Option<Language>,
-) -> (Option<Language>, Vec<(std::ops::Range<usize>, Option<Language>)>) {
+    out: &mut Vec<(std::ops::Range<usize>, Option<Language>)>,
+) -> Option<Language> {
+    out.clear();
     if text.is_ascii() {
-        return (chosen, Vec::new());
+        return chosen;
     }
     if !text.contains(['\n', '\r', '\u{2029}']) {
-        return (of_text(text, chosen), Vec::new());
+        return of_text_non_ascii(text, chosen);
     }
     let mut default: Option<Option<Language>> = None;
-    let mut overrides: Vec<(std::ops::Range<usize>, Option<Language>)> = Vec::new();
     let bytes = text.as_bytes();
     let mut start = 0usize;
     while start < text.len() {
@@ -206,14 +209,24 @@ pub(crate) fn paragraph_languages(
         let lang = of_text(&text[start..end], chosen);
         let base = *default.get_or_insert(lang);
         if lang != base {
-            match overrides.last_mut() {
+            match out.last_mut() {
                 Some((last, prev)) if last.end == start && *prev == lang => last.end = end,
-                _ => overrides.push((start..end, lang)),
+                _ => out.push((start..end, lang)),
             }
         }
         start = end;
     }
-    (default.unwrap_or(chosen), overrides)
+    default.unwrap_or(chosen)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn paragraph_languages(
+    text: &str,
+    chosen: Option<Language>,
+) -> (Option<Language>, Vec<(std::ops::Range<usize>, Option<Language>)>) {
+    let mut overrides = Vec::new();
+    let default = paragraph_languages_into(text, chosen, &mut overrides);
+    (default, overrides)
 }
 impl TextSystem {
     /// The language this text system shapes in.

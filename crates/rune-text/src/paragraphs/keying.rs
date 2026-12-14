@@ -2,6 +2,7 @@
 
 use std::hash::{Hash, Hasher};
 
+use super::types::Top2Width;
 use super::*;
 
 /// A paragraph found in a text: its bytes, direction, key and isolated pills, and for a run of
@@ -40,13 +41,15 @@ pub(super) fn next_line_start(b: &[u8], end: usize) -> usize {
     if b.get(end) == Some(&b'\r') { end + 2 } else { end + 1 }
 }
 
-/// `\n` bytes in `s`, counted eight at a time.
+/// `\n` bytes in `s`, counted eight at a time via carry-free MSB-masked SWAR.
 pub(super) fn count_newlines(s: &[u8]) -> usize {
     let (chunks, rem) = s.as_chunks::<8>();
     let mut n = 0usize;
     for &c in chunks {
-        let w = u64::from_le_bytes(c) ^ 0x0a0a_0a0a_0a0a_0a0a;
-        n += ((w.wrapping_sub(0x0101_0101_0101_0101) & !w & 0x8080_8080_8080_8080).count_ones()) as usize;
+        let xor = u64::from_le_bytes(c) ^ 0x0a0a_0a0a_0a0a_0a0a;
+        let eq_lo = (xor & 0x7f7f_7f7f_7f7f_7f7f).wrapping_add(0x7f7f_7f7f_7f7f_7f7f);
+        let eq = !(eq_lo | xor | 0x7f7f_7f7f_7f7f_7f7f);
+        n += eq.count_ones() as usize;
     }
     n + rem.iter().filter(|&&b| b == b'\n').count()
 }
@@ -200,7 +203,7 @@ pub(crate) struct LineScan {
 #[inline]
 pub(super) fn fx_hash_bytes(bytes: &[u8]) -> u64 {
     const K: u64 = 0x517c_c1b7_2722_0a95;
-    let mut h = (bytes.len() as u64).wrapping_mul(K);
+    let mut h = 0u64;
     let (chunks, rem) = bytes.as_chunks::<8>();
     for &chunk in chunks {
         h = (h.rotate_left(5) ^ u64::from_le_bytes(chunk)).wrapping_mul(K);
@@ -210,7 +213,7 @@ pub(super) fn fx_hash_bytes(bytes: &[u8]) -> u64 {
         tail[..rem.len()].copy_from_slice(rem);
         h = (h.rotate_left(5) ^ u64::from_le_bytes(tail)).wrapping_mul(K);
     }
-    h
+    (h.rotate_left(5) ^ bytes.len() as u64).wrapping_mul(K)
 }
 
 /// Byte-level splice bounds and pre/post content hashes recorded by an upstream `TextEdit` edit.
@@ -234,6 +237,9 @@ pub(super) struct EditHint {
     pub(super) model_id: u64,
     pub(super) rev: u64,
     pub(super) text_hash: u64,
+    /// Optional `TextInput::shape_key` bound to this exact certified `(ptr, len, text_hash)`
+    /// snapshot in the same commit; when matched, `reuse_bounds` skips re-hashing `content`.
+    pub(super) certified_shape_key: Option<u64>,
     pub(super) last_edit: Option<EditSplice>,
 }
 
@@ -258,6 +264,7 @@ pub(super) fn note_edit_hint(
         model_id,
         rev,
         text_hash,
+        certified_shape_key: None,
         last_edit: last_edit.map(|(prev_rev, new_rev, prev_hash, new_hash, at, removed, inserted)| EditSplice {
             prev_rev,
             new_rev,
@@ -284,6 +291,35 @@ pub(super) fn note_edit_hint(
         .ok();
 }
 
+pub(super) fn certify_edit_hint_shape(ptr: usize, len: usize, text_hash: u64, shape_key: u64) {
+    EDIT_HINTS
+        .try_with(|cell| {
+            let Ok(mut state) = cell.try_borrow_mut() else {
+                return;
+            };
+            if let Some(slot) = state
+                .0
+                .iter_mut()
+                .flatten()
+                .find(|h| h.ptr == ptr && h.len == len && h.text_hash == text_hash)
+            {
+                slot.certified_shape_key = Some(shape_key);
+            }
+        })
+        .ok();
+}
+
+pub(super) fn clear_edit_hints() {
+    EDIT_HINTS
+        .try_with(|cell| {
+            if let Ok(mut state) = cell.try_borrow_mut() {
+                state.0 = [None; EDIT_HINT_SLOTS];
+                state.1 = 0;
+            }
+        })
+        .ok();
+}
+
 pub(super) fn lookup_edit_hint(content: &str) -> Option<EditHint> {
     let ptr = content.as_ptr().addr();
     let len = content.len();
@@ -297,6 +333,7 @@ pub(super) fn lookup_edit_hint(content: &str) -> Option<EditHint> {
         .ok()
         .flatten()
 }
+
 
 /// A text's key inputs that aren't per paragraph, so an edit keys only the paragraphs it touched
 /// and takes the others' keys as they were. Interactive `TextEdit` fields carry
@@ -313,12 +350,18 @@ pub(crate) struct Keyed {
     pub(super) disjoint_spans: bool,
     pub(super) style_key: u64,
     pub(super) start_flow: Flow,
+    pub(super) width_top2: Top2Width,
+    pub(super) full_width_top2: Top2Width,
+    /// True when every paragraph boundary `y` is an exact integer below `2^24`, so
+    /// `f64::from(ps[k].y)` matches the cumulative `f64` sum of `ps[..k]` bit-for-bit.
+    pub(super) exact_int_y: bool,
 }
 
 impl Keyed {
     /// Builds [`Keyed`] for a layout pass, skipping the full-document `Rc<str>` copy whenever a
     /// `TextEdit` `(model_id, rev, text_hash)` hint is known, and sharing `content` / `spans`
     /// with `last` when equal.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         last: Option<&ParagraphLayout>,
         content: &str,
@@ -327,6 +370,9 @@ impl Keyed {
         disjoint_spans: bool,
         style_key: u64,
         start_flow: Flow,
+        width_top2: Top2Width,
+        full_width_top2: Top2Width,
+        exact_int_y: bool,
     ) -> Self {
         let last_keyed = last.and_then(|l| l.keyed.as_ref());
         let (model_id, rev, text_hash, content_rc) = match hint {
@@ -361,7 +407,19 @@ impl Keyed {
             disjoint_spans,
             style_key,
             start_flow,
+            width_top2,
+            full_width_top2,
+            exact_int_y,
         }
+    }
+
+    pub(super) fn refresh_metrics(&mut self, paragraphs: &[Paragraph], height: f32, has_widgets: bool) {
+        let (w, fw) = Top2Width::scan_paragraphs(paragraphs);
+        self.width_top2 = w;
+        self.full_width_top2 = fw;
+        self.exact_int_y = !has_widgets
+            && height < 16_777_216.0
+            && paragraphs.iter().all(|p| p.is_shaped() && p.height.fract() == 0.0);
     }
 }
 
@@ -399,6 +457,7 @@ pub(super) fn reuse_bounds(
     content: &str,
     hint: Option<EditHint>,
     lazy_rebreak_content: Option<&str>,
+    incoming_shape_key: Option<u64>,
     layout_spans: &[Span],
     layout_disjoint: bool,
     style_key: u64,
@@ -416,9 +475,14 @@ pub(super) fn reuse_bounds(
         if prev_model != h.model_id {
             return None;
         }
-        // Re-verify live content hash against `h.text_hash` so stale address reuse or out-of-band
-        // mutations to `pub TextEdit.text` can never pass.
-        if fx_hash_bytes(new_bytes) != h.text_hash {
+        // Skip full-document re-hashing when this exact `(ptr, len, text_hash)` snapshot was
+        // already certified with the matching `shape_key` in this commit; otherwise re-verify live
+        // bytes so stale address reuse or out-of-band `pub TextEdit.text` writes never pass.
+        let verified = match (h.certified_shape_key, incoming_shape_key) {
+            (Some(cert), Some(sk)) if cert == sk => true,
+            _ => fx_hash_bytes(new_bytes) == h.text_hash,
+        };
+        if !verified {
             return None;
         }
         if h.rev == prev_rev && keyed.text_hash == h.text_hash && old_len == new_len {
