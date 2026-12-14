@@ -23,7 +23,7 @@ use super::{DialogAnswer, DialogOutcome, FileDialogKind, FileDialogOptions, Save
 pub(super) mod live;
 
 #[cfg(all(feature = "native-file-dialog", target_os = "macos"))]
-pub(super) use live::{show, show_files, show_outcome, show_save, show_standalone_outcome};
+pub(super) use live::{show, show_files, show_folders, show_outcome, show_save, show_standalone_outcome};
 
 #[cfg(test)]
 mod tests;
@@ -84,7 +84,7 @@ impl OpenPanelConfig {
             can_choose_directories: kind == FileDialogKind::Folder
                 || (kind == FileDialogKind::Open && options.allow_directories),
             can_create_directories: kind == FileDialogKind::Folder,
-            allows_multiple_selection: multiple && kind == FileDialogKind::Open,
+            allows_multiple_selection: multiple && matches!(kind, FileDialogKind::Open | FileDialogKind::Folder),
             title: (!options.title.is_empty()).then(|| options.title.clone()),
             directory: options.directory.as_ref().filter(|p| !p.as_os_str().is_empty()).cloned(),
             file_name: if kind == FileDialogKind::Open {

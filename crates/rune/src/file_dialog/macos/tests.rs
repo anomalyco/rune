@@ -41,10 +41,17 @@ fn open_panel_config_sets_both_files_and_directories_when_allowed() {
     assert!(!files_only.can_choose_directories);
     assert!(files_only.allows_multiple_selection);
 
-    let folder_only = OpenPanelConfig::from_options(FileDialogKind::Folder, true, &mixed);
-    assert!(!folder_only.can_choose_files);
-    assert!(folder_only.can_choose_directories);
-    assert!(!folder_only.allows_multiple_selection);
+    let folder_single = OpenPanelConfig::from_options(FileDialogKind::Folder, false, &mixed);
+    assert!(!folder_single.can_choose_files);
+    assert!(folder_single.can_choose_directories);
+    assert!(folder_single.can_create_directories);
+    assert!(!folder_single.allows_multiple_selection);
+
+    let folder_multi = OpenPanelConfig::from_options(FileDialogKind::Folder, true, &mixed);
+    assert!(!folder_multi.can_choose_files);
+    assert!(folder_multi.can_choose_directories);
+    assert!(folder_multi.can_create_directories);
+    assert!(folder_multi.allows_multiple_selection);
 }
 
 #[test]
@@ -585,6 +592,35 @@ fn standalone_open_folder_and_save_configs_work_without_rfd_or_filters() {
     assert!(!folder.can_choose_files);
     assert!(folder.can_choose_directories);
     assert!(folder.can_create_directories);
+    assert!(!folder.allows_multiple_selection);
+
+    let multi_folder = OpenPanelConfig::from_options(
+        FileDialogKind::Folder,
+        true,
+        &FileDialogOptions {
+            title: "Pick Folders".into(),
+            file_name: Some("ignored.txt".into()),
+            ..Default::default()
+        }
+        .filter("Ignored", &["rs"]),
+    );
+    assert!(!multi_folder.can_choose_files);
+    assert!(multi_folder.can_choose_directories);
+    assert!(multi_folder.can_create_directories);
+    assert!(multi_folder.allows_multiple_selection);
+    assert!(multi_folder.file_name.is_none());
+    assert!(multi_folder.allowed_file_types.is_none());
+    assert_eq!(
+        outcome_from_response(
+            true,
+            true,
+            vec![PathBuf::from("/tmp/dir-a"), PathBuf::from("/tmp/dir-b")],
+        )
+        .unwrap()
+        .into_many(),
+        Some(vec![PathBuf::from("/tmp/dir-a"), PathBuf::from("/tmp/dir-b")])
+    );
+    assert_eq!(outcome_from_response(false, true, vec![]).unwrap().into_many(), None);
 
     let plain_save = SavePanelConfig::from_options(&FileDialogOptions {
         title: "Save Note".into(),

@@ -1,6 +1,6 @@
 //! Browser file picker bridge for handle-based dialogs (`Tx::pick_file`, `Tx::pick_files`,
 //! `Tx::pick_save_file`). Path-based dialogs (`Tx::open_file`, `Tx::open_files`, `Tx::save_file`,
-//! `Tx::open_folder`) stay refused on web because browsers expose no local filesystem paths.
+//! `Tx::open_folder`, `Tx::open_folders`) stay refused on web because browsers expose no local filesystem paths.
 
 use wasm_bindgen::prelude::*;
 
