@@ -279,9 +279,11 @@ zeroize = "1.8"
 # line tables keep backtraces and file:line in panics at a fraction of that.
 [profile.dev]
 debug = "line-tables-only"
+codegen-units = 32
 
 [profile.dev.package."*"]
 debug = false
+codegen-units = 16
 
 # Tests keep debug assertions and overflow checks from dev, compile optimised (dependencies
 # included, as exhaustive walks and layout-heavy suites ran 10-20x slower unoptimised), and drop

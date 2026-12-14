@@ -3,10 +3,68 @@
 use std::rc::Rc;
 
 use super::ModalSpec;
-use crate::el::{El, Tx};
+use crate::el::{BackGestureFn, El, InputKeyFn, PressFn, Tx};
 use crate::states::downcast;
 
 impl El {
+    #[inline(never)]
+    fn set_modal_inner(mut self, click_outside: bool, dismiss: Option<PressFn>) -> Self {
+        self.handlers.modal = Some(ModalSpec {
+            outside: click_outside,
+            wheel_outside: false,
+            secondary_repost: None,
+            scope: None,
+            dismiss,
+        });
+        self
+    }
+
+    #[inline(never)]
+    fn set_escape_inner(mut self, handler: PressFn) -> Self {
+        self.handlers.on_escape = Some(handler);
+        self
+    }
+
+    #[inline(never)]
+    fn set_back_gesture_inner(mut self, handler: BackGestureFn) -> Self {
+        self.handlers.on_back_gesture = Some(handler);
+        self
+    }
+
+    #[inline(never)]
+    fn chain_escape_inner(mut self, next: PressFn) -> Self {
+        let h = &mut *self.handlers;
+        h.on_escape = Some(match h.on_escape.take() {
+            Some(prev) => Rc::new(move |mut s, tx| {
+                prev(s.reborrow(), tx);
+                let flags = crate::el::handlers::take_chain_flags(tx);
+                next(s, tx);
+                crate::el::handlers::merge_chain_flags(tx, flags);
+            }),
+            None => next,
+        });
+        self
+    }
+
+    #[inline(never)]
+    fn set_key_layer_inner(mut self, handler: InputKeyFn) -> Self {
+        self.handlers.key_layer = Some(handler);
+        self
+    }
+
+    #[inline(never)]
+    fn set_key_layer_up_inner(mut self, handler: InputKeyFn) -> Self {
+        self.handlers.key_layer_up = Some(handler);
+        self
+    }
+
+    #[inline(never)]
+    fn set_modal_scope_inner(mut self, key: String) -> Self {
+        if let Some(m) = self.modal_mut() {
+            m.scope = (!key.is_empty()).then_some(key);
+        }
+        self
+    }
     /// Trap focus and make the background inert while mounted. Escape requests dismissal.
     ///
     /// Accessibility follows WAI-ARIA 1.2 and Chromium: only `dialog` and `alertdialog` modals
@@ -17,23 +75,18 @@ impl El {
     /// trigger) in the accessibility tree and web mirror—readable with its `expanded`,
     /// `has_popup`, and `controls` states, and inert to assistive actions—while pointer and
     /// keyboard input stay blocked outside the modal.
-    pub fn modal<S: 'static>(mut self, click_outside: bool, dismiss: impl Fn(&mut S) + 'static) -> Self {
-        self.handlers.modal = Some(ModalSpec { outside: click_outside, wheel_outside: false, secondary_repost: None, scope: None,
-            dismiss: Some(Rc::new(move |s, _| dismiss(downcast::<S>(s)))) });
-        self
+    pub fn modal<S: 'static>(self, click_outside: bool, dismiss: impl Fn(&mut S) + 'static) -> Self {
+        self.set_modal_inner(click_outside, Some(Rc::new(move |s, _| dismiss(downcast::<S>(s)))))
     }
     /// [`El::modal`] whose dismissal gets the change's [`Tx`]: a dialog that closes at once
     /// (`tx.instant()`), say.
-    pub fn modal_tx<S: 'static>(mut self, click_outside: bool, dismiss: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
-        self.handlers.modal = Some(ModalSpec { outside: click_outside, wheel_outside: false, secondary_repost: None, scope: None,
-            dismiss: Some(Rc::new(move |s, tx| dismiss(downcast::<S>(s), tx))) });
-        self
+    pub fn modal_tx<S: 'static>(self, click_outside: bool, dismiss: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
+        self.set_modal_inner(click_outside, Some(Rc::new(move |s, tx| dismiss(downcast::<S>(s), tx))))
     }
     /// Trap focus and make the background inert while mounted, with no Escape or outside-click
     /// dismissal (as HTML's `<dialog closedby="none">`): the modal's own controls close it.
-    pub fn modal_trap(mut self) -> Self {
-        self.handlers.modal = Some(ModalSpec { outside: false, wheel_outside: false, secondary_repost: None, scope: None, dismiss: None });
-        self
+    pub fn modal_trap(self) -> Self {
+        self.set_modal_inner(false, None)
     }
     /// Escape closes this open surface, wherever focus is, as a web popover's light dismiss:
     /// `f` runs for an unmodified Escape, once per press, that the focused element's own key
@@ -42,9 +95,8 @@ impl El {
     /// The topmost such surface hears it; one behind an open modal doesn't (the modal's Escape
     /// comes first), one inside it does. Focus inside goes back to the trigger
     /// ([`El::focus_return`]). rune-kit's `Popover` gives its content one from its close callback.
-    pub fn on_escape<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
-        self.handlers.on_escape = Some(Rc::new(move |s, tx| f(downcast::<S>(s), tx)));
-        self
+    pub fn on_escape<S: 'static>(self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
+        self.set_escape_inner(Rc::new(move |s, tx| f(downcast::<S>(s), tx)))
     }
     /// Receives predictive back gesture events (`Started`, `Progressed`, `Cancelled`, `Committed`)
     /// on Android 14+ (`OnBackAnimationCallback`, with `Committed` fallback on older Android
@@ -79,12 +131,10 @@ impl El {
     /// assert_eq!(rt.state, 0.4);
     /// ```
     pub fn on_back_gesture<S: 'static>(
-        mut self,
+        self,
         f: impl Fn(&mut S, crate::BackGestureEvent, &mut Tx) -> bool + 'static,
     ) -> Self {
-        self.handlers.on_back_gesture =
-            Some(Rc::new(move |s, ev, tx| f(downcast::<S>(s), ev, tx)));
-        self
+        self.set_back_gesture_inner(Rc::new(move |s, ev, tx| f(downcast::<S>(s), ev, tx)))
     }
     /// Like [`El::on_escape`], but preserves any previously installed escape handler on this
     /// element instead of overwriting it.
@@ -93,18 +143,8 @@ impl El {
     /// `Rc` indirection. When a handler is already installed, runs the previously installed handler
     /// first and `f` second, reborrowing state across both layers and meeting [`Tx::live_only`] /
     /// [`Tx::local_only`] flags.
-    pub fn chain_on_escape<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
-        let h = &mut *self.handlers;
-        h.on_escape = Some(match h.on_escape.take() {
-            Some(prev) => Rc::new(move |mut s, tx| {
-                prev(s.reborrow(), tx);
-                let flags = crate::el::handlers::take_chain_flags(tx);
-                f(downcast::<S>(s), tx);
-                crate::el::handlers::merge_chain_flags(tx, flags);
-            }),
-            None => Rc::new(move |s, tx| f(downcast::<S>(s), tx)),
-        });
-        self
+    pub fn chain_on_escape<S: 'static>(self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
+        self.chain_escape_inner(Rc::new(move |s, tx| f(downcast::<S>(s), tx)))
     }
     /// Keyboard layer for an open popup while another element keeps focus.
     ///
@@ -115,16 +155,14 @@ impl El {
     /// returning `true` consumes the key, while `false` falls through to normal focused routing.
     /// When focus is inside the layer, normal focused routing runs inside the layer with `f` at
     /// the layer boundary. Does not make this element focusable or a Tab stop.
-    pub fn key_layer<S: 'static>(mut self, f: impl Fn(&mut S, &crate::KeyEvent, &mut Tx) -> bool + 'static) -> Self {
-        self.handlers.key_layer = Some(Rc::new(move |s, key, tx| f(downcast::<S>(s), key, tx)));
-        self
+    pub fn key_layer<S: 'static>(self, f: impl Fn(&mut S, &crate::KeyEvent, &mut Tx) -> bool + 'static) -> Self {
+        self.set_key_layer_inner(Rc::new(move |s, key, tx| f(downcast::<S>(s), key, tx)))
     }
     /// Key-up counterpart to [`El::key_layer`]: receives key releases first when focus is outside
     /// the active key layer, or at the layer boundary after handlers inside the layer when focus
     /// is inside it. Returning `true` consumes the release; `false` falls through.
-    pub fn key_layer_up<S: 'static>(mut self, f: impl Fn(&mut S, &crate::KeyEvent, &mut Tx) -> bool + 'static) -> Self {
-        self.handlers.key_layer_up = Some(Rc::new(move |s, key, tx| f(downcast::<S>(s), key, tx)));
-        self
+    pub fn key_layer_up<S: 'static>(self, f: impl Fn(&mut S, &crate::KeyEvent, &mut Tx) -> bool + 'static) -> Self {
+        self.set_key_layer_up_inner(Rc::new(move |s, key, tx| f(downcast::<S>(s), key, tx)))
     }
     #[inline]
     fn modal_mut(&mut self) -> Option<&mut ModalSpec> {
@@ -198,11 +236,7 @@ impl El {
     /// controls outside `host` stay live, while Tab traps inside the modal once focus is in it.
     /// An enclosing whole-window modal still takes precedence. Empty or unresolved `host` falls
     /// back to whole-window isolation. Ignored on non-modals.
-    pub fn modal_scope(mut self, host: impl Into<String>) -> Self {
-        if let Some(m) = self.modal_mut() {
-            let key = host.into();
-            m.scope = (!key.is_empty()).then_some(key);
-        }
-        self
+    pub fn modal_scope(self, host: impl Into<String>) -> Self {
+        self.set_modal_scope_inner(host.into())
     }
 }

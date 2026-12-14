@@ -10,6 +10,24 @@ mod cleanup;
 /// Otherwise rejects it by closing its returned [`WindowHandle`] (and independent `AppHandle`
 /// queues) with a failure message naming the error.
 #[cfg(not(target_arch = "wasm32"))]
+#[cold]
+#[inline(never)]
+fn reject_empty_window_key(spec: AnyWindowSpec) {
+    let reason = "empty window key".to_owned();
+    eprintln!("rune: {reason}");
+    spec.reject(reason);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[cold]
+#[inline(never)]
+fn reject_duplicate_window_key(spec: AnyWindowSpec) {
+    let reason = format!("a window keyed {:?} is already open", spec.key());
+    eprintln!("rune: {reason}");
+    spec.reject(reason);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) fn admit_open_spec<H: ?Sized>(
     hosts: &[Option<Box<H>>],
     spec: AnyWindowSpec,
@@ -18,15 +36,11 @@ pub(super) fn admit_open_spec<H: ?Sized>(
 ) -> Option<AnyWindowSpec> {
     let key = spec.key();
     if key.is_empty() {
-        let reason = "empty window key".to_owned();
-        eprintln!("rune: {reason}");
-        spec.reject(reason);
+        reject_empty_window_key(spec);
         return None;
     }
     if hosts.iter().flatten().any(|h| !is_finished(h) && key_of(h) == Some(key)) {
-        let reason = format!("a window keyed {key:?} is already open");
-        eprintln!("rune: {reason}");
-        spec.reject(reason);
+        reject_duplicate_window_key(spec);
         return None;
     }
     Some(spec)

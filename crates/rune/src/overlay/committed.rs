@@ -238,7 +238,7 @@ impl AfterCommittedState {
 
     /// Drains all `WaitingCommit` callback IDs for headless frame delivery.
     #[cfg_attr(
-        not(any(feature = "tooling", all(debug_assertions, feature = "json"), test)),
+        not(any(feature = "tooling", feature = "devtools", test)),
         allow(dead_code)
     )]
     pub(super) fn take_waiting_ids(&mut self) -> Vec<u64> {

@@ -343,9 +343,9 @@ fn flags_feature_gating() {
 #[test]
 fn flags_empty_without_dev_tooling() {
     assert!(flags_for(false).is_empty());
-    #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
+    #[cfg(any(feature = "tooling", feature = "devtools", feature = "hot", test))]
     assert_eq!(flags(), flags_for(true));
-    #[cfg(not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)))]
+    #[cfg(not(any(feature = "tooling", feature = "devtools", feature = "hot", test)))]
     assert!(flags().is_empty());
 }
 
@@ -749,7 +749,7 @@ fn non_tooling_release_builds_gate_overlay_vtable_and_live_tooling_hooks() {
     let args = include_str!("args.rs").replace("\r\n", "\n");
     assert!(
         args.contains(
-            "#[cfg(any(feature = \"tooling\", feature = \"hot\", all(debug_assertions, feature = \"json\"), test))]\n        if a.window_script.is_some()"
+            "#[cfg(any(feature = \"tooling\", feature = \"devtools\", feature = \"hot\", test))]\n        if a.window_script.is_some()"
         ),
         "Args::try_parse_split must gate try_read_window_script out of non-tooling release builds"
     );

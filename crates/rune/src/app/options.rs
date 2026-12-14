@@ -498,7 +498,7 @@ impl<S: 'static> App<S> {
     /// along the bottom, or the View menu's Playground item opens it over the app. Shown in debug
     /// builds unless `RUNE_PLAYGROUND=0`; `--playground [NAME]` opens it at launch, headless
     /// too, where it otherwise never appears, so snapshots and goldens don't change.
-    #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
+    #[cfg(any(feature = "devtools", test))]
     pub fn playground(mut self, playground: crate::Playground<S>) -> Self {
         if playground.is_enabled() && crate::playground::offered_by_env() {
             let item = crate::MenuItem::new("Playground", |_: &mut S, tx: &mut Tx| tx.toggle_playground())
@@ -510,6 +510,12 @@ impl<S: 'static> App<S> {
         self.playground = Some(playground);
         self.attach_playground = Some(crate::playground::attach::<S>);
         self
+    }
+
+    #[cfg(all(debug_assertions, feature = "json", not(any(feature = "devtools", test))))]
+    #[doc(hidden)]
+    pub fn playground(self, playground: crate::Playground<S>) -> Self {
+        playground.into_never()
     }
 }
 

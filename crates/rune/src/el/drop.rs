@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use crate::drag_out::{DragOperation, DragOperations};
 use crate::el::{El, PointerEvent, Tx};
-use crate::states::{StatesRef, downcast};
+use crate::states::{StatesRef, downcast, downcast_ref};
 
 /// The icon shown beside a native drop description label (Windows `DROPIMAGETYPE`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,44 +47,67 @@ pub struct DropDescription {
 
 impl DropDescription {
     /// A drop description with `kind` and `message` (no `%1` insert).
+    #[inline]
     pub fn new(kind: DropDescriptionKind, message: impl Into<String>) -> Self {
-        Self { kind, message: message.into(), insert: String::new() }
+        Self::new_inner(kind, message.into())
+    }
+
+    #[inline(never)]
+    fn new_inner(kind: DropDescriptionKind, message: String) -> Self {
+        Self { kind, message, insert: String::new() }
     }
 
     /// Sets the `%1` insert text highlighted by the shell inside `message`.
-    pub fn insert(mut self, insert: impl Into<String>) -> Self {
-        self.insert = insert.into();
+    #[inline]
+    pub fn insert(self, insert: impl Into<String>) -> Self {
+        self.insert_inner(insert.into())
+    }
+
+    #[inline(never)]
+    fn insert_inner(mut self, insert: String) -> Self {
+        self.insert = insert;
         self
     }
 
+    #[inline(never)]
+    fn with_template(kind: DropDescriptionKind, template: &'static str, target: String) -> Self {
+        Self { kind, message: template.into(), insert: target }
+    }
+
     /// `"Copy to %1"` with `target` as the highlighted insert and a copy badge.
+    #[inline]
     pub fn copy_to(target: impl Into<String>) -> Self {
-        Self::new(DropDescriptionKind::Copy, "Copy to %1").insert(target)
+        Self::with_template(DropDescriptionKind::Copy, "Copy to %1", target.into())
     }
 
     /// `"Move to %1"` with `target` as the highlighted insert and a move badge.
+    #[inline]
     pub fn move_to(target: impl Into<String>) -> Self {
-        Self::new(DropDescriptionKind::Move, "Move to %1").insert(target)
+        Self::with_template(DropDescriptionKind::Move, "Move to %1", target.into())
     }
 
     /// `"Create link in %1"` with `target` as the highlighted insert and a link badge.
+    #[inline]
     pub fn link_in(target: impl Into<String>) -> Self {
-        Self::new(DropDescriptionKind::Link, "Create link in %1").insert(target)
+        Self::with_template(DropDescriptionKind::Link, "Create link in %1", target.into())
     }
 
     /// A "cannot drop" description (`DropDescriptionKind::None`).
+    #[inline]
     pub fn none(message: impl Into<String>) -> Self {
-        Self::new(DropDescriptionKind::None, message)
+        Self::new_inner(DropDescriptionKind::None, message.into())
     }
 
     /// A plain text label without an action badge (`DropDescriptionKind::Label`).
+    #[inline]
     pub fn label(message: impl Into<String>) -> Self {
-        Self::new(DropDescriptionKind::Label, message)
+        Self::new_inner(DropDescriptionKind::Label, message.into())
     }
 
     /// A warning description (`DropDescriptionKind::Warning`).
+    #[inline]
     pub fn warning(message: impl Into<String>) -> Self {
-        Self::new(DropDescriptionKind::Warning, message)
+        Self::new_inner(DropDescriptionKind::Warning, message.into())
     }
 
     pub fn kind(&self) -> DropDescriptionKind { self.kind }
@@ -369,9 +392,86 @@ impl El {
     /// macOS, Windows, Wayland and X11; the web build has no paths to give (use
     /// [`El::on_drop_file_handles`] for cross-target desktop and web drop targets). Headless
     /// scripts drop files with `drop_files` events.
-    pub fn on_drop_files<S: 'static>(mut self, f: impl Fn(&mut S, &[std::path::PathBuf], &mut Tx) + 'static) -> Self {
-        self.handlers.drop.get_or_insert_default().on_drop = Some(Rc::new(move |s, files, tx| f(downcast::<S>(s), files, tx)));
+    #[inline(never)]
+    fn set_on_drop_files_inner(mut self, f: DropFilesFn) -> Self {
+        self.handlers.drop.get_or_insert_default().on_drop = Some(f);
         self
+    }
+
+    #[inline(never)]
+    fn set_on_drop_file_handles_inner(mut self, f: DropFileHandlesFn) -> Self {
+        self.handlers.drop.get_or_insert_default().on_drop_handles = Some(f);
+        self
+    }
+
+    #[inline(never)]
+    fn set_on_drop_text_inner(mut self, f: DropTextFn) -> Self {
+        self.handlers.drop.get_or_insert_default().on_drop_text = Some(f);
+        self
+    }
+
+    #[inline(never)]
+    fn set_accepts_files_inner(mut self, f: AcceptsFn) -> Self {
+        self.handlers.drop.get_or_insert_default().accepts = Some(f);
+        self
+    }
+
+    #[inline(never)]
+    fn set_accepts_drag_inner(mut self, f: AcceptsDragFn) -> Self {
+        self.handlers.drop.get_or_insert_default().accepts_drag = Some(f);
+        self
+    }
+
+    #[inline(never)]
+    fn set_on_drop_hover_inner(mut self, f: DropHoverFn) -> Self {
+        self.handlers.drop.get_or_insert_default().on_hover = Some(f);
+        self
+    }
+
+    #[inline(never)]
+    fn set_on_drop_move_inner(mut self, f: DropMoveFn) -> Self {
+        self.handlers.drop.get_or_insert_default().on_move = Some(f);
+        self
+    }
+
+    #[inline(never)]
+    fn set_on_drop_rejected_inner(mut self, f: DropFilesFn) -> Self {
+        self.handlers.drop.get_or_insert_default().on_reject = Some(f);
+        self
+    }
+
+    #[inline(never)]
+    fn set_on_drop_rejected_handles_inner(mut self, f: DropFileHandlesFn) -> Self {
+        self.handlers.drop.get_or_insert_default().on_reject_handles = Some(f);
+        self
+    }
+
+    #[inline(never)]
+    fn set_on_drop_rejected_hover_inner(mut self, f: DropHoverFn) -> Self {
+        self.handlers.drop.get_or_insert_default().on_reject_hover = Some(f);
+        self
+    }
+
+    #[inline(never)]
+    fn set_on_drop_hover_within_inner(mut self, f: DropHoverFn) -> Self {
+        self.handlers.drop.get_or_insert_default().on_hover_within = Some(f);
+        self
+    }
+
+    #[inline(never)]
+    fn set_on_drop_move_within_inner(mut self, f: DropMoveFn) -> Self {
+        self.handlers.drop.get_or_insert_default().on_move_within = Some(f);
+        self
+    }
+
+    #[inline(never)]
+    fn set_drop_feedback_inner(mut self, f: DropFeedbackFn) -> Self {
+        self.handlers.drop.get_or_insert_default().feedback = Some(f);
+        self
+    }
+
+    pub fn on_drop_files<S: 'static>(self, f: impl Fn(&mut S, &[std::path::PathBuf], &mut Tx) + 'static) -> Self {
+        self.set_on_drop_files_inner(Rc::new(move |s, files, tx| f(downcast::<S>(s), files, tx)))
     }
     /// Take files dropped on this element from another app on every target (macOS, Windows,
     /// Wayland, X11, and web) as platform-neutral [`FileHandle`](crate::FileHandle) values.
@@ -402,9 +502,8 @@ impl El {
     ///     .accepts_extensions(&["png", "jpg"])
     ///     .on_drop_hover(|s: &mut App, over, _| s.over = over);
     /// ```
-    pub fn on_drop_file_handles<S: 'static>(mut self, f: impl Fn(&mut S, &[crate::FileHandle], &mut Tx) + 'static) -> Self {
-        self.handlers.drop.get_or_insert_default().on_drop_handles = Some(Rc::new(move |s, files, tx| f(downcast::<S>(s), files, tx)));
-        self
+    pub fn on_drop_file_handles<S: 'static>(self, f: impl Fn(&mut S, &[crate::FileHandle], &mut Tx) + 'static) -> Self {
+        self.set_on_drop_file_handles_inner(Rc::new(move |s, files, tx| f(downcast::<S>(s), files, tx)))
     }
     /// Take plain text dropped on this element from another app (such as a selection dragged out
     /// of a browser or terminal). The innermost target under the pointer with `on_drop_text`
@@ -429,17 +528,14 @@ impl El {
     ///     .on_drop_text(|s: &mut App, text, _| s.notes.push(text.to_owned()))
     ///     .on_drop_hover(|s: &mut App, over, _| s.over = over);
     /// ```
-    pub fn on_drop_text<S: 'static>(mut self, f: impl Fn(&mut S, &str, &mut Tx) + 'static) -> Self {
-        self.handlers.drop.get_or_insert_default().on_drop_text =
-            Some(Rc::new(move |s, text, tx| f(downcast::<S>(s), text, tx)));
-        self
+    pub fn on_drop_text<S: 'static>(self, f: impl Fn(&mut S, &str, &mut Tx) + 'static) -> Self {
+        self.set_on_drop_text_inner(Rc::new(move |s, text, tx| f(downcast::<S>(s), text, tx)))
     }
     /// Only the files `accepts` returns true for reach this element's [`El::on_drop_files`]. A
     /// drag carrying none of them passes this element over: the next accepting ancestor takes
     /// the drop and shows the drop hover.
-    pub fn accepts_files(mut self, accepts: impl Fn(&std::path::Path) -> bool + 'static) -> Self {
-        self.handlers.drop.get_or_insert_default().accepts = Some(Rc::new(accepts));
-        self
+    pub fn accepts_files(self, accepts: impl Fn(&std::path::Path) -> bool + 'static) -> Self {
+        self.set_accepts_files_inner(Rc::new(accepts))
     }
     /// [`El::accepts_files`] for files with one of these extensions, compared without case.
     pub fn accepts_extensions(self, extensions: &[&str]) -> Self {
@@ -468,13 +564,10 @@ impl El {
     ///     .accepts_drag(|s: &App, paths| !s.read_only && !paths.iter().any(|p| p == &s.dir));
     /// ```
     pub fn accepts_drag<S: 'static>(
-        mut self,
+        self,
         accepts: impl Fn(&S, &[std::path::PathBuf]) -> bool + 'static,
     ) -> Self {
-        self.handlers.drop.get_or_insert_default().accepts_drag = Some(Rc::new(move |s, paths| {
-            accepts(s.cast::<S>().expect("handler registered for a different state type than the app's"), paths)
-        }));
-        self
+        self.set_accepts_drag_inner(Rc::new(move |s, paths| accepts(downcast_ref::<S>(s), paths)))
     }
     /// Called with `true` when an external drag over the window makes this element the drop target
     /// (the innermost [`El::on_drop_files`], [`El::on_drop_file_handles`], or
@@ -482,9 +575,8 @@ impl El {
     /// `false` when the drag moves off it, leaves the window, or drops, or when the element goes
     /// away under the drag. Draw a drop highlight from it. With `true`, [`Tx::drop_point`] says
     /// where the drag came in.
-    pub fn on_drop_hover<S: 'static>(mut self, f: impl Fn(&mut S, bool, &mut Tx) + 'static) -> Self {
-        self.handlers.drop.get_or_insert_default().on_hover = Some(Rc::new(move |s, over, tx| f(downcast::<S>(s), over, tx)));
-        self
+    pub fn on_drop_hover<S: 'static>(self, f: impl Fn(&mut S, bool, &mut Tx) + 'static) -> Self {
+        self.set_on_drop_hover_inner(Rc::new(move |s, over, tx| f(downcast::<S>(s), over, tx)))
     }
     /// Follow a file drag this element takes ([`El::on_drop_files`]) while it's over it: `f`
     /// hears the drag's point on the element, in the element's own points as
@@ -494,9 +586,8 @@ impl El {
     /// Only an element with this asks the window for frames as the drag moves over it, and a
     /// drag the platform gives no position for is never heard here. Scripts move a drag with
     /// further `drag_files` events.
-    pub fn on_drop_move<S: 'static>(mut self, f: impl Fn(&mut S, PointerEvent, &mut Tx) + 'static) -> Self {
-        self.handlers.drop.get_or_insert_default().on_move = Some(Rc::new(move |s, p, tx| f(downcast::<S>(s), p, tx)));
-        self
+    pub fn on_drop_move<S: 'static>(self, f: impl Fn(&mut S, PointerEvent, &mut Tx) + 'static) -> Self {
+        self.set_on_drop_move_inner(Rc::new(move |s, p, tx| f(downcast::<S>(s), p, tx)))
     }
     /// Hear the files dropped on this element that it doesn't accept ([`El::accepts_files`]),
     /// to say why ("that isn't an export"). With this, or [`El::on_drop_rejected_hover`], the
@@ -512,25 +603,22 @@ impl El {
     ///     .on_drop_rejected(|s: &mut App, files, _| s.error = Some(format!("{} isn't an export", files[0].display())))
     ///     .on_drop_rejected_hover(|s: &mut App, over, _| s.wrong = over);
     /// ```
-    pub fn on_drop_rejected<S: 'static>(mut self, f: impl Fn(&mut S, &[std::path::PathBuf], &mut Tx) + 'static) -> Self {
-        self.handlers.drop.get_or_insert_default().on_reject = Some(Rc::new(move |s, files, tx| f(downcast::<S>(s), files, tx)));
-        self
+    pub fn on_drop_rejected<S: 'static>(self, f: impl Fn(&mut S, &[std::path::PathBuf], &mut Tx) + 'static) -> Self {
+        self.set_on_drop_rejected_inner(Rc::new(move |s, files, tx| f(downcast::<S>(s), files, tx)))
     }
     /// Cross-target counterpart to [`El::on_drop_rejected`] delivering rejected files as
     /// [`FileHandle`](crate::FileHandle) values on both desktop and web. Stops a drag carrying
     /// none of the files this element accepts instead of passing it to an enclosing target or
     /// focused text field.
-    pub fn on_drop_rejected_file_handles<S: 'static>(mut self, f: impl Fn(&mut S, &[crate::FileHandle], &mut Tx) + 'static) -> Self {
-        self.handlers.drop.get_or_insert_default().on_reject_handles = Some(Rc::new(move |s, files, tx| f(downcast::<S>(s), files, tx)));
-        self
+    pub fn on_drop_rejected_file_handles<S: 'static>(self, f: impl Fn(&mut S, &[crate::FileHandle], &mut Tx) + 'static) -> Self {
+        self.set_on_drop_rejected_handles_inner(Rc::new(move |s, files, tx| f(downcast::<S>(s), files, tx)))
     }
     /// [`El::on_drop_hover`] for a drag this element stops but takes none of (see
     /// [`El::on_drop_rejected`]): `true` when the drag reaches it, `false` when it moves off,
     /// leaves the window or drops, or when the element goes away under it. Draw a "can't drop
     /// here" state from it.
-    pub fn on_drop_rejected_hover<S: 'static>(mut self, f: impl Fn(&mut S, bool, &mut Tx) + 'static) -> Self {
-        self.handlers.drop.get_or_insert_default().on_reject_hover = Some(Rc::new(move |s, over, tx| f(downcast::<S>(s), over, tx)));
-        self
+    pub fn on_drop_rejected_hover<S: 'static>(self, f: impl Fn(&mut S, bool, &mut Tx) + 'static) -> Self {
+        self.set_on_drop_rejected_hover_inner(Rc::new(move |s, over, tx| f(downcast::<S>(s), over, tx)))
     }
     /// Passively observe when a file drag enters (`true`) or leaves (`false`) this element or
     /// any descendant along the hit path, alongside the innermost drop target without stealing
@@ -544,9 +632,8 @@ impl El {
     /// # struct App { strip_over: bool }
     /// el().on_drop_hover_within(|s: &mut App, over, _| s.strip_over = over);
     /// ```
-    pub fn on_drop_hover_within<S: 'static>(mut self, f: impl Fn(&mut S, bool, &mut Tx) + 'static) -> Self {
-        self.handlers.drop.get_or_insert_default().on_hover_within = Some(Rc::new(move |s, over, tx| f(downcast::<S>(s), over, tx)));
-        self
+    pub fn on_drop_hover_within<S: 'static>(self, f: impl Fn(&mut S, bool, &mut Tx) + 'static) -> Self {
+        self.set_on_drop_hover_within_inner(Rc::new(move |s, over, tx| f(downcast::<S>(s), over, tx)))
     }
     /// Passively follow a file drag's position while it moves anywhere over this element or its
     /// descendants, alongside the innermost drop target without stealing the drop. `f` hears the
@@ -560,9 +647,8 @@ impl El {
     /// # struct App { drag_x: Option<f32> }
     /// el().on_drop_move_within(|s: &mut App, p, _| s.drag_x = Some(p.x));
     /// ```
-    pub fn on_drop_move_within<S: 'static>(mut self, f: impl Fn(&mut S, PointerEvent, &mut Tx) + 'static) -> Self {
-        self.handlers.drop.get_or_insert_default().on_move_within = Some(Rc::new(move |s, p, tx| f(downcast::<S>(s), p, tx)));
-        self
+    pub fn on_drop_move_within<S: 'static>(self, f: impl Fn(&mut S, PointerEvent, &mut Tx) + 'static) -> Self {
+        self.set_on_drop_move_within_inner(Rc::new(move |s, p, tx| f(downcast::<S>(s), p, tx)))
     }
     /// Choose the drop operation (`Copy`, `Move`, `Link`, or `None` to refuse) and optional
     /// native [`DropDescription`] while a file drag hovers this element, with read access to app
@@ -590,13 +676,10 @@ impl El {
     ///     });
     /// ```
     pub fn drop_feedback<S: 'static>(
-        mut self,
+        self,
         feedback: impl Fn(&S, &DropInfo<'_>) -> DropFeedback + 'static,
     ) -> Self {
-        self.handlers.drop.get_or_insert_default().feedback = Some(Rc::new(move |s, info| {
-            feedback(s.cast::<S>().expect("handler registered for a different state type than the app's"), info)
-        }));
-        self
+        self.set_drop_feedback_inner(Rc::new(move |s, info| feedback(downcast_ref::<S>(s), info)))
     }
 }
 
