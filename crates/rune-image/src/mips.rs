@@ -39,6 +39,12 @@ impl ResizeTarget {
     }
 
     #[inline]
+    #[allow(dead_code)]
+    pub(crate) const fn contain(width: u32, height: u32) -> Self {
+        Self { width, height, fit: crate::place::SurfaceFit::Fit, preserve_intrinsic: false }
+    }
+
+    #[inline]
     pub(crate) const fn exact(width: u32, height: u32, fit: crate::place::SurfaceFit) -> Self {
         Self { width, height, fit, preserve_intrinsic: true }
     }
@@ -720,6 +726,28 @@ pub(super) fn convert_straight_p3_to_srgb(rgba: &mut [u8]) {
 /// Converts straight-alpha BT.2020 RGBA8 pixels in place to clamped sRGB RGBA8.
 pub(super) fn convert_straight_bt2020_to_srgb(rgba: &mut [u8]) {
     convert_straight_gamut_to_srgb(rgba, rune_core::color::linear_bt2020_to_srgb);
+}
+
+#[cfg(feature = "png")]
+fn convert_rgb_gamut_to_srgb(rgb: &mut [u8], to_srgb: fn([f32; 3]) -> [f32; 3]) {
+    let srgb = &*SRGB;
+    for p in rgb.as_chunks_mut::<3>().0 {
+        let lin = [srgb.decode[p[0] as usize], srgb.decode[p[1] as usize], srgb.decode[p[2] as usize]];
+        let [sr, sg, sb] = to_srgb(lin);
+        p[0] = srgb.encode(sr, 255);
+        p[1] = srgb.encode(sg, 255);
+        p[2] = srgb.encode(sb, 255);
+    }
+}
+
+#[cfg(feature = "png")]
+pub(super) fn convert_rgb_p3_to_srgb(rgb: &mut [u8]) {
+    convert_rgb_gamut_to_srgb(rgb, rune_core::color::linear_p3_to_srgb);
+}
+
+#[cfg(feature = "png")]
+pub(super) fn convert_rgb_bt2020_to_srgb(rgb: &mut [u8]) {
+    convert_rgb_gamut_to_srgb(rgb, rune_core::color::linear_bt2020_to_srgb);
 }
 
 pub(super) fn byte(v: f32) -> u8 { (v.clamp(0.0, 1.0) * 255.0).round() as u8 }
