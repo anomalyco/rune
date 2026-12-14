@@ -550,7 +550,7 @@ pub(crate) fn decode_jpeg_scaled(
 /// `Ok(None)` when the image needs no downscaling or orientation is container-dependent (in which
 /// case JS falls back to decoding within `max_source_side` and scaling on canvas), or `Err` when
 /// the scaled output violates `limits`.
-#[cfg_attr(not(any(test, all(target_arch = "wasm32", target_os = "unknown"))), allow(dead_code))]
+#[cfg_attr(not(any(test, all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))), allow(dead_code))]
 pub(crate) fn web_resize_target(
     bytes: &[u8],
     max_px: u32,

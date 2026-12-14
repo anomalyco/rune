@@ -59,7 +59,7 @@ pub fn choose_emoji_family(family: Option<&str>) {
 /// bundled faces before falling through to browser/system fonts; without `embedded-fonts`, the
 /// caller's family lists pass straight through to browser/system fallback.
 pub(crate) fn slots(sans: &str, mono: &str) -> (String, String) {
-    if cfg!(all(target_arch = "wasm32", target_os = "unknown")) {
+    if cfg!(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser")) {
         super::web_fallback::web_slot_families(sans, mono, cfg!(feature = "embedded-fonts"))
     } else {
         (sans.to_owned(), mono.to_owned())
@@ -368,7 +368,7 @@ impl TextSystem {
                 .chain(family_list(&self.mono, system, &self.sans))
                 .find_map(&mut find),
         };
-        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
         if resolved.is_none() {
             return super::platform_face::FAMILY
                 .iter()

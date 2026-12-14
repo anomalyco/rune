@@ -27,13 +27,19 @@ pub(super) fn hash_layout_spans(layout_spans: &[Span], a: usize, b: usize, isola
     }
 }
 
+/// Key of a waiting run whose text slice is `words` covering document bytes `a..b`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run_key_words(words: &str, a: usize, b: usize, style_key: u64, flow: Flow, lines: u32, layout_spans: &[Span], disjoint: bool) -> u64 {
+    let mut h = hash::KeyHasher::default();
+    (words, style_key, flow == Flow::Rtl, lines, "run").hash(&mut h);
+    hash_layout_spans(layout_spans, a, b, &[], disjoint, &mut h);
+    h.finish()
+}
+
 /// Key of a waiting run covering `a..b` of `content` with `lines` lines.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run_key(content: &str, a: usize, b: usize, style_key: u64, flow: Flow, lines: u32, layout_spans: &[Span], disjoint: bool) -> u64 {
-    let mut h = hash::KeyHasher::default();
-    (&content[a..b], style_key, flow == Flow::Rtl, lines, "run").hash(&mut h);
-    hash_layout_spans(layout_spans, a, b, &[], disjoint, &mut h);
-    h.finish()
+    run_key_words(&content[a..b], a, b, style_key, flow, lines, layout_spans, disjoint)
 }
 
 /// Start byte of the line after one ending at `end` (`\r\n` or `\n`).
@@ -413,13 +419,11 @@ impl Keyed {
         }
     }
 
-    pub(super) fn refresh_metrics(&mut self, paragraphs: &[Paragraph], height: f32, has_widgets: bool) {
-        let (w, fw) = Top2Width::scan_paragraphs(paragraphs);
-        self.width_top2 = w;
-        self.full_width_top2 = fw;
-        self.exact_int_y = !has_widgets
-            && height < 16_777_216.0
-            && paragraphs.iter().all(|p| p.is_shaped() && p.height.fract() == 0.0);
+    #[inline]
+    pub(super) fn set_metrics(&mut self, width_top2: Top2Width, full_width_top2: Top2Width, exact_int_y: bool) {
+        self.width_top2 = width_top2;
+        self.full_width_top2 = full_width_top2;
+        self.exact_int_y = exact_int_y;
     }
 }
 
@@ -431,6 +435,9 @@ pub(super) struct ReuseBounds {
     pub(super) tail_start: usize,
     pub(super) byte_delta: isize,
     pub(super) entering: Flow,
+    /// True only when `EditHint` was certified in this commit via matching
+    /// `certified_shape_key == incoming_shape_key`.
+    pub(super) certified: bool,
 }
 
 fn diff_cached(old: &[u8], new: &[u8], last: &mut Option<([usize; 4], usize, usize)>) -> (usize, usize) {
@@ -456,7 +463,8 @@ pub(super) fn reuse_bounds(
     prev: &ParagraphLayout,
     content: &str,
     hint: Option<EditHint>,
-    lazy_rebreak_content: Option<&str>,
+    lazy_content: Option<&lazy::LazyContent>,
+    rebreak_any: bool,
     incoming_shape_key: Option<u64>,
     layout_spans: &[Span],
     layout_disjoint: bool,
@@ -470,7 +478,8 @@ pub(super) fn reuse_bounds(
     let new_len = new_bytes.len();
     let old_spans = keyed.spans.as_deref().unwrap_or(&[]);
 
-    let hint_diff = (|| -> Option<(usize, usize)> {
+    // Compute `verified_hint` once to avoid repeating `fx_hash_bytes` across fast/fallback paths.
+    let verified_hint = (|| -> Option<(u64, EditHint, bool)> {
         let (prev_model, prev_rev, h) = (keyed.model_id?, keyed.rev?, hint?);
         if prev_model != h.model_id {
             return None;
@@ -478,15 +487,19 @@ pub(super) fn reuse_bounds(
         // Skip full-document re-hashing when this exact `(ptr, len, text_hash)` snapshot was
         // already certified with the matching `shape_key` in this commit; otherwise re-verify live
         // bytes so stale address reuse or out-of-band `pub TextEdit.text` writes never pass.
-        let verified = match (h.certified_shape_key, incoming_shape_key) {
-            (Some(cert), Some(sk)) if cert == sk => true,
-            _ => fx_hash_bytes(new_bytes) == h.text_hash,
-        };
-        if !verified {
+        let certified = matches!(
+            (h.certified_shape_key, incoming_shape_key),
+            (Some(cert), Some(sk)) if cert == sk
+        );
+        if !certified && fx_hash_bytes(new_bytes) != h.text_hash {
             return None;
         }
+        Some((prev_rev, h, certified))
+    })();
+
+    let hint_diff = verified_hint.and_then(|(prev_rev, h, certified)| -> Option<(usize, usize, bool)> {
         if h.rev == prev_rev && keyed.text_hash == h.text_hash && old_len == new_len {
-            return Some((old_len, old_len));
+            return Some((old_len, old_len, certified));
         }
         let ed = h.last_edit?;
         if ed.prev_rev != prev_rev
@@ -507,25 +520,34 @@ pub(super) fn reuse_bounds(
         {
             return None;
         }
-        Some((at, old_len - after_removed))
-    })();
+        Some((at, old_len - after_removed, certified))
+    });
 
-    let (raw_prefix, raw_suffix) = if let Some(pair) = hint_diff {
-        pair
+    let (raw_prefix, raw_suffix, certified) = if let Some((p, s, c)) = hint_diff {
+        (p, s, c)
     } else if let Some(old) = keyed.content.as_deref() {
-        diff_cached(old.as_bytes(), new_bytes, last)
-    } else if let Some(lazy_old) = lazy_rebreak_content
+        let (p, s) = diff_cached(old.as_bytes(), new_bytes, last);
+        (p, s, false)
+    } else if let Some((prev_rev, h, _)) = verified_hint
+        && h.rev != prev_rev
+        && let Some(lazy_old) = lazy_content
+        && lazy_old.len() == old_len
+    {
+        let (p, s) = lazy_old.common_prefix_suffix(new_bytes);
+        (p, s, true)
+    } else if rebreak_any
+        && let Some(lazy_old) = lazy_content
         && lazy_old.len() == old_len
         && old_len == new_len
         && hint.is_none_or(|h| h.text_hash == keyed.text_hash)
-        && lazy_old.as_bytes() == new_bytes
+        && lazy_old.eq_str(content)
     {
-        (old_len, old_len)
+        (old_len, old_len, true)
     } else {
         return None;
     };
 
-    let (prefix, suffix) = bound_by_spans(
+    let (mut prefix, suffix) = bound_by_spans(
         old_spans,
         keyed.disjoint_spans,
         old_len,
@@ -535,9 +557,12 @@ pub(super) fn reuse_bounds(
         raw_prefix,
         raw_suffix,
     );
-    let suffix = suffix.min(old_len.min(new_len) - prefix);
-    if !content.is_char_boundary(prefix) || !content.is_char_boundary(new_len - suffix) {
-        return None;
+    let mut suffix = suffix.min(old_len.min(new_len) - prefix);
+    while prefix > 0 && !content.is_char_boundary(prefix) {
+        prefix -= 1;
+    }
+    while suffix > 0 && !content.is_char_boundary(new_len - suffix) {
+        suffix -= 1;
     }
     let ps = &prev.paragraphs;
     // Before the edit: paragraph `i` ends before `prefix` iff its following line starts at `<= prefix`.
@@ -593,11 +618,24 @@ pub(super) fn reuse_bounds(
     if dirty_end < at || !content.is_char_boundary(at) || !content.is_char_boundary(dirty_end) {
         return None;
     }
+    if let Some(lazy_old) = lazy_content.or_else(|| prev.lazy.as_deref().map(|l| &l.content)) {
+        let ok = if certified {
+            lazy_old.boundary_windows_match(old_len, prefix, old_len - suffix, new_bytes)
+        } else {
+            lazy_old.len() == old_len
+                && lazy_old.bytes_eq(0..prefix, &new_bytes[..prefix])
+                && lazy_old.bytes_eq(old_len - suffix..old_len, &new_bytes[new_len - suffix..new_len])
+        };
+        if !ok {
+            return None;
+        }
+    }
     Some(ReuseBounds {
         head_len: h,
         tail_start: t,
         byte_delta,
         entering: t.checked_sub(1).map_or(start_flow, |i| ps[i].flow()),
+        certified,
     })
 }
 

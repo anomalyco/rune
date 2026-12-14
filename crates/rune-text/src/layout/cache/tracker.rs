@@ -504,48 +504,7 @@ impl CacheValue for Rc<ParagraphLayout> {
         tracker.release_ptr(Rc::as_ptr(self).addr(), || {
             para_pinned.then(|| DetachedWeak::Paragraph(Rc::downgrade(self)))
         });
-        let mut blank_buf = [(0usize, 0usize); 4];
-        let mut blank_len = 0usize;
-        let mut blank_overflow: Option<rustc_hash::FxHashMap<usize, usize>> = None;
-        if !para_pinned && procwatch::gauges_enabled() {
-            for p in &self.paragraphs {
-                if p.is_shaped() && p.start == p.end {
-                    let addr = Rc::as_ptr(&p.layout).addr();
-                    if let Some((_, c)) = blank_buf[..blank_len].iter_mut().find(|(a, _)| *a == addr) {
-                        *c += 1;
-                    } else if blank_len < blank_buf.len() {
-                        blank_buf[blank_len] = (addr, 1);
-                        blank_len += 1;
-                    } else {
-                        *blank_overflow
-                            .get_or_insert_with(rustc_hash::FxHashMap::default)
-                            .entry(addr)
-                            .or_insert(0) += 1;
-                    }
-                }
-            }
-        }
-        for p in &self.paragraphs {
-            if !p.is_shaped() {
-                continue;
-            }
-            let addr = Rc::as_ptr(&p.layout).addr();
-            tracker.release_ptr(addr, || {
-                let line_pinned = if para_pinned {
-                    true
-                } else if p.start < p.end {
-                    Rc::strong_count(&p.layout) > 1
-                } else {
-                    let self_refs = blank_buf[..blank_len]
-                        .iter()
-                        .find_map(|&(a, c)| (a == addr).then_some(c))
-                        .or_else(|| blank_overflow.as_ref().and_then(|m| m.get(&addr).copied()))
-                        .unwrap_or(1);
-                    Rc::strong_count(&p.layout) > self_refs
-                };
-                line_pinned.then(|| DetachedWeak::Layout(Rc::downgrade(&p.layout)))
-            });
-        }
+        release_paragraph_layouts(self, tracker, para_pinned);
     }
 }
 
@@ -750,5 +709,76 @@ impl<T: CacheValue> Cache<T> {
         self.bytes = 0;
         self.direct_bytes = 0;
         self.sync_gauge();
+    }
+}
+
+impl Cache<Rc<ParagraphLayout>> {
+    /// Removes `k` when the caller holds the sole remaining reference outside the cache and is
+    /// about to mutate or unwrap the `ParagraphLayout` in place. Releases `LayoutTracker`
+    /// accounting without creating a `DetachedWeak::Paragraph` (keeping `Rc::weak_count == 0`
+    /// so `Rc::get_mut` succeeds) and without detaching single-owner inner `Layout<Ink>`s.
+    #[inline]
+    pub(crate) fn remove_for_inplace(&mut self, k: &u64) -> Option<Entry<Rc<ParagraphLayout>>> {
+        let prev = self.map.remove(k)?;
+        if let Some(l1) = self.l1.as_deref_mut() {
+            l1.evict_slot(*k);
+        }
+        self.l1_len = self.map.len();
+        self.note_removed_entry(prev.used, prev.cost, prev.is_promoted());
+        self.bytes -= prev.cost as u64;
+        self.direct_bytes -= prev.value.direct_gauge_bytes(prev.cost) as u64;
+        self.sync_gauge();
+        if procwatch::gauges_enabled() {
+            self.tracker.with_mut(|tr| {
+                tr.release_ptr(Rc::as_ptr(&prev.value).addr(), || None);
+                release_paragraph_layouts(&prev.value, tr, false);
+            });
+        }
+        Some(prev)
+    }
+}
+
+fn release_paragraph_layouts(pl: &ParagraphLayout, tracker: &mut LayoutTracker, para_pinned: bool) {
+    let mut blank_buf = [(0usize, 0usize); 4];
+    let mut blank_len = 0usize;
+    let mut blank_overflow: Option<rustc_hash::FxHashMap<usize, usize>> = None;
+    if !para_pinned && procwatch::gauges_enabled() {
+        for p in &pl.paragraphs {
+            if p.is_shaped() && p.start == p.end {
+                let addr = Rc::as_ptr(&p.layout).addr();
+                if let Some((_, c)) = blank_buf[..blank_len].iter_mut().find(|(a, _)| *a == addr) {
+                    *c += 1;
+                } else if blank_len < blank_buf.len() {
+                    blank_buf[blank_len] = (addr, 1);
+                    blank_len += 1;
+                } else {
+                    *blank_overflow
+                        .get_or_insert_with(rustc_hash::FxHashMap::default)
+                        .entry(addr)
+                        .or_insert(0) += 1;
+                }
+            }
+        }
+    }
+    for p in &pl.paragraphs {
+        if !p.is_shaped() {
+            continue;
+        }
+        let addr = Rc::as_ptr(&p.layout).addr();
+        tracker.release_ptr(addr, || {
+            let line_pinned = if para_pinned {
+                true
+            } else if p.start < p.end {
+                Rc::strong_count(&p.layout) > 1
+            } else {
+                let self_refs = blank_buf[..blank_len]
+                    .iter()
+                    .find_map(|&(a, c)| (a == addr).then_some(c))
+                    .or_else(|| blank_overflow.as_ref().and_then(|m| m.get(&addr).copied()))
+                    .unwrap_or(1);
+                Rc::strong_count(&p.layout) > self_refs
+            };
+            line_pinned.then(|| DetachedWeak::Layout(Rc::downgrade(&p.layout)))
+        });
     }
 }

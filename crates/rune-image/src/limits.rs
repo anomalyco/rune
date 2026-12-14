@@ -405,7 +405,7 @@ impl ImageLimits {
     /// Promotes source side and pixel limits for web header preflight on scaled loads, where the
     /// browser resizes during `createImageBitmap` without returning a full-size RGBA buffer to
     /// WASM. Output dimensions are still validated against `self.fits(nw, nh, 4)`.
-    #[cfg_attr(not(any(test, all(target_arch = "wasm32", target_os = "unknown"))), allow(dead_code))]
+    #[cfg_attr(not(any(test, all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))), allow(dead_code))]
     pub(crate) const fn for_web_scaled_preflight(self) -> Self {
         Self {
             max_side: self.max_source_side(),

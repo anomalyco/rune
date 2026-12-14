@@ -65,6 +65,36 @@ pub use memory::GpuMemoryPolicy;
 pub use mipmap::{MipmapError, MipmapGenerator, generate_mipmaps};
 pub use purgeable::{PurgeableState, set_texture_purgeable, supports_purgeable_textures};
 
+/// A precompiled native Metal pipeline entry (`builtin_table.rs` / crate-local `metal_table.rs`):
+/// `(pipeline_key, msl_function, sized_bindings, workgroup_size, workgroup_memory_bytes)`.
+pub type BuiltinMetalFunction = (
+    &'static str,
+    &'static str,
+    &'static [(u32, u32)],
+    [u32; 3],
+    &'static [u32],
+);
+
+/// Registers a crate-local precompiled native Metal shader library (`metallib` bytes, sorted
+/// 32-hex-char BLAKE3 WGSL source hashes, and sorted pipeline entries) with Rune's native Metal
+/// backend.
+///
+/// Called lazily at crate initialization by companion crates (`rune-fx`, `rune-light`,
+/// `rune-media`) so binaries that never link or construct those subsystems dead-strip their
+/// `.metallib` bitcode completely under Thin LTO. Idempotent when called repeatedly with the same
+/// static slices. No-op on non-Apple targets or when `metal-backend` is disabled.
+#[inline]
+pub fn register_builtin_metal_library(
+    metallib: &'static [u8],
+    sources: &'static [&'static str],
+    functions: &'static [BuiltinMetalFunction],
+) {
+    #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+    metal::register_builtin_library(metallib, sources, functions);
+    #[cfg(not(all(target_vendor = "apple", feature = "metal-backend")))]
+    let _ = (metallib, sources, functions);
+}
+
 /// Registers Rune's native Metal runtime WGSL->MSL compiler hook when compiled on Apple with
 /// `metal-backend` and `metal-wgsl-compiler`.
 ///

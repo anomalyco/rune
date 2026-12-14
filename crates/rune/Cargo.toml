@@ -7,7 +7,7 @@ description = "GPU-rendered Rust UI framework (wgpu, winit) with keyed element t
 autotests = false
 
 [features]
-default = ["accessibility", "bmp", "cpu-boot", "dbus", "devtools", "embedded-fonts", "gif", "gles", "hunspell", "icc", "ico", "jpeg", "json", "jspi", "macos-media", "media", "metal-backend", "metal-wgsl-compiler", "pdf-preview", "png", "svg", "svg-raster", "wayland-csd-frame", "wayland-csd-title", "web-video", "webp", "wgpu-metal-fallback", "windows-media", "x11", "rune-core/default", "rune-edit/default", "rune-gpu/default", "rune-image/default", "rune-media?/default", "rune-render/default", "rune-text/default", "rune-transfer/default"]
+default = ["accessibility", "bmp", "cpu-boot", "dbus", "devtools", "embedded-fonts", "gif", "gles", "hunspell", "icc", "ico", "jpeg", "json", "jspi", "macos-media", "media", "metal-backend", "metal-wgsl-compiler", "pdf-preview", "png", "svg", "svg-raster", "wayland-csd-frame", "wayland-csd-title", "web-browser", "web-video", "webp", "wgpu-metal-fallback", "windows-media", "x11", "rune-core/default", "rune-edit/default", "rune-gpu/default", "rune-image/default", "rune-media?/default", "rune-render/default", "rune-text/default", "rune-transfer/default"]
 # JSON serialization and parsing in `rune-core` and `rune-edit` (`prefs::Prefs`, `Theme::from_json` /
 # `Theme::from_value`, `Tracked<T>` serde impls, Bodymovin/dotLottie JSON parsing, and
 # `TextEdit::history_json` / `restore_history_json`). On by default and implied by `devtools`,
@@ -127,6 +127,12 @@ ogg-audio = ["macos-media", "rune-media?/ogg-audio"]
 # native targets so minimal windows omit `brotli-decompressor` (and its 122 KB static dictionary);
 # browser `wasm32` always enables WOFF2 decoding for fetched web fonts.
 woff2 = ["rune-text/woff2"]
+# Web (`wasm32-unknown-unknown`): enable browser JS bindings in `rune-image` (`from_url.js`) and
+# `rune-text` (`platform_text.js`, `fonts/collate/web.js`, `raster/browser_platform.js`,
+# `segmenter/web.js`, and Canvas 2D color SVG icons). Off (for example with
+# `default-features = false`), those companion crates emit no `wasm-bindgen` JS snippets. No
+# effect on native or WASI targets.
+web-browser = ["rune-image/web-browser", "rune-text/web-browser"]
 # Web (`wasm32`): play video and audio (`Player`) through hidden `<video>`/`<audio>` elements
 # and composite decoded video frames in Rune's GPU video pass (WebGPU and WebGL2). Off (for
 # example with `default-features = false`), `SurfaceRenderer`, `video.wgsl` and the web media

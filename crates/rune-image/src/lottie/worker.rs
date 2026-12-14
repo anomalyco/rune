@@ -428,7 +428,7 @@ pub(super) fn spawn_load(
         }
     }
 
-    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
     {
         let _unused = handle;
         wasm_bindgen_futures::spawn_local(async move {
@@ -493,5 +493,27 @@ pub(super) fn spawn_load(
             };
             finish_state(&weak, &cache_weak, &waker, outcome);
         });
+    }
+
+    #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), not(feature = "web-browser")))]
+    {
+        let _unused = handle;
+        let alive = || weak.strong_count() > 0;
+        if !alive() {
+            return;
+        }
+        let outcome = match spec.input {
+            LoadInput::RemoteUrl(url) => Err(LottieError::Io(format!(
+                "{url}: browser URL fetching requires rune-image's `web-browser` feature"
+            ))),
+            other => {
+                let next_spec = LoadSpec { input: other, ..spec };
+                match next_spec.execute(&alive) {
+                    Some(res) => res,
+                    None => return,
+                }
+            }
+        };
+        finish_state(&weak, &cache_weak, &waker, outcome);
     }
 }

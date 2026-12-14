@@ -13,6 +13,7 @@ wgpu = { workspace = true, features = ["std", "parking_lot", "wgsl"] }
 bytemuck = { workspace = true }
 
 [target.'cfg(target_vendor = "apple")'.dependencies]
+rune-gpu = { workspace = true }
 wgpu = { workspace = true, features = ["metal", "custom"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]

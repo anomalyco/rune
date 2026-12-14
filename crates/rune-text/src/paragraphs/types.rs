@@ -384,6 +384,9 @@ impl ParagraphLayout {
         self.id.get()
     }
 
+    /// Wrap width (device px) this layout was broken at, for single-width ownership transfer.
+    #[inline] #[doc(hidden)] pub const fn max_width(&self) -> Option<f32> { self.max_width }
+
     /// Whether some of its paragraphs wait to be shaped.
     pub fn waiting(&self) -> bool {
         self.lazy.is_some()
@@ -443,13 +446,12 @@ impl ParagraphLayout {
         self.line_layouts.get(para_idx).map_or(0.0, |ll| line_break::indent_px(ll.first_line_x, self.scale))
     }
 
-    pub(super) fn with_filled(&self, paragraphs: Vec<Paragraph>, width: f32, full_width: f32, height: f32, shaped_epoch: u64, lazy: Option<Rc<Lazy>>) -> Self {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn with_filled(&self, id: ParagraphLayoutId, paragraphs: Vec<Paragraph>, width_top2: Top2Width, full_width_top2: Top2Width, exact_int_y: bool, height: f32, shaped_epoch: u64, lazy: Option<Rc<Lazy>>) -> Self {
         let Self { id: _, paragraphs: _, line_widgets, width: _, full_width: _, height: _, shaped_epoch: _, lazy: _, max_width, align, text_indent, text_indent_px, hanging_indent, line_layouts, scale, code_block, whole, newline, blank_box, disjoint_spans, span_proof, keyed } = self;
         let mut next_keyed = keyed.clone();
-        if lazy.is_none() && let Some(k) = next_keyed.as_mut() {
-            k.refresh_metrics(&paragraphs, height, !line_widgets.is_empty());
-        }
-        Self { id: ParagraphLayoutId::next(), paragraphs, line_widgets: line_widgets.clone(), width, full_width, height, shaped_epoch, lazy, max_width: *max_width, align: *align, text_indent: *text_indent, text_indent_px: *text_indent_px, hanging_indent: *hanging_indent, line_layouts: line_layouts.clone(), scale: *scale, code_block: *code_block, whole: *whole, newline: *newline, blank_box: *blank_box, disjoint_spans: *disjoint_spans, span_proof: *span_proof, keyed: next_keyed }
+        if let Some(k) = next_keyed.as_mut() { k.set_metrics(width_top2, full_width_top2, exact_int_y); }
+        Self { id, paragraphs, line_widgets: line_widgets.clone(), width: width_top2.max, full_width: full_width_top2.max, height, shaped_epoch, lazy, max_width: *max_width, align: *align, text_indent: *text_indent, text_indent_px: *text_indent_px, hanging_indent: *hanging_indent, line_layouts: line_layouts.clone(), scale: *scale, code_block: *code_block, whole: *whole, newline: *newline, blank_box: *blank_box, disjoint_spans: *disjoint_spans, span_proof: *span_proof, keyed: next_keyed }
     }
 
     pub(super) fn with_span_proof(&self, disjoint_spans: bool, span_proof: SpanProof) -> Self {
@@ -457,30 +459,37 @@ impl ParagraphLayout {
         Self { id: ParagraphLayoutId::next(), paragraphs: paragraphs.clone(), line_widgets: line_widgets.clone(), width: *width, full_width: *full_width, height: *height, max_width: *max_width, align: *align, text_indent: *text_indent, text_indent_px: *text_indent_px, hanging_indent: *hanging_indent, line_layouts: line_layouts.clone(), scale: *scale, code_block: *code_block, whole: *whole, shaped_epoch: *shaped_epoch, newline: *newline, blank_box: *blank_box, disjoint_spans, span_proof, keyed: keyed.clone(), lazy: lazy.clone() }
     }
 
+    #[inline]
+    pub(super) fn cache_cost_from_stats(para_len: usize, shaped_bytes: usize, shaped_count: usize) -> usize {
+        shaped_bytes + shaped_count.saturating_sub(1) * 32 + (para_len * size_of::<Paragraph>()).div_ceil(64)
+    }
+
+    /// O(1) cache cost when `self.lazy` tracks exact `cost_stats` for `self.id`.
+    pub(super) fn cache_cost_fast(&self) -> usize {
+        if let Some(lazy) = self.lazy.as_deref() && lazy.cost_stats.0 == self.id {
+            let cost = Self::cache_cost_from_stats(self.paragraphs.len(), lazy.cost_stats.1, lazy.cost_stats.2);
+            #[cfg(debug_assertions)]
+            if self.paragraphs.len() <= 1024 { debug_assert_eq!(cost, self.cache_cost()); }
+            return cost;
+        }
+        self.cache_cost()
+    }
+
     /// Cache cost in `LAYOUT_PER_BYTE` units: shaped text bytes plus one `LAYOUT_BASE` (`32`)
-    /// per extra shaped paragraph plus the `Paragraph` vec and any boxed `ParagraphExtra` metadata.
+    /// per extra unique shaped paragraph plus the `Paragraph` vec and boxed `ParagraphExtra`.
     pub(super) fn cache_cost(&self) -> usize {
-        let mut seen_buf = [0usize; 4];
-        let mut seen_len = 0usize;
+        let (mut seen_buf, mut seen_len) = ([0usize; 4], 0usize);
         let mut seen_overflow: Option<rustc_hash::FxHashSet<usize>> = None;
         let (mut bytes, mut n, mut extra_bytes) = (0usize, 0usize, 0usize);
         for p in &self.paragraphs {
             extra_bytes += p.extra_bytes();
-            if !p.is_shaped() {
-                continue;
-            }
+            if !p.is_shaped() { continue; }
             bytes += p.end_byte() - p.start_byte();
             if p.start == p.end {
                 let addr = Rc::as_ptr(&p.layout).addr();
-                if seen_buf[..seen_len].contains(&addr) {
-                    continue;
-                }
-                if seen_len < seen_buf.len() {
-                    seen_buf[seen_len] = addr;
-                    seen_len += 1;
-                } else if !seen_overflow.get_or_insert_with(rustc_hash::FxHashSet::default).insert(addr) {
-                    continue;
-                }
+                if seen_buf[..seen_len].contains(&addr) { continue; }
+                if seen_len < seen_buf.len() { seen_buf[seen_len] = addr; seen_len += 1; }
+                else if !seen_overflow.get_or_insert_with(rustc_hash::FxHashSet::default).insert(addr) { continue; }
             }
             n += 1;
         }

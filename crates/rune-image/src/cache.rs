@@ -10,14 +10,14 @@ use std::sync::mpsc;
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 use crate::decode::{INLINE_RGBA_PIXELS, Job, JobTarget, decode_later};
-#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+#[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
 use crate::decode::{browser_decodes, decode_encoded_in_browser, wanted};
 use crate::image::{Image, Input};
 use crate::pixels::Pixels;
-#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+#[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
 use crate::{DecodeFailure, Decoded};
 use crate::{ImageError, ImageId, ImageLimits, ReloadSpec, State, MAX_SIDE};
-#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+#[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
 use crate::from_url;
 
 /// Why [`ImageCache::try_rgba_into`] rejected an RGBA buffer without modifying the target
@@ -438,7 +438,7 @@ impl ImageCache {
                 return Err(RgbaError::WorkerStopped);
             }
         }
-        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
         {
             let weak = target.downgrade();
             let wake = self.waker.clone();
@@ -461,6 +461,27 @@ impl ImageCache {
                     None => {}
                 }
             });
+        }
+        #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), not(feature = "web-browser")))]
+        {
+            let weak = target.downgrade();
+            match Input::Rgba(width, height, bytes).decode(&|| weak.is_current(ticket)) {
+                Some(Ok(decoded)) => {
+                    if weak.store_mips_if_current(ticket, Arc::new(decoded)) {
+                        (self.waker)();
+                    }
+                }
+                Some(Err(err)) => {
+                    rune_core::diagnostic::emit(
+                        rune_core::diagnostic::DiagnosticSubsystem::Image,
+                        rune_core::diagnostic::DiagnosticSeverity::Error,
+                        rune_core::diagnostic::DiagnosticCode::ImagePixelUpdateDropped,
+                        None,
+                        format!("pixel update failed and was dropped: {}", err.error),
+                    );
+                }
+                None => {}
+            }
         }
         Ok(())
     }
@@ -641,7 +662,7 @@ impl ImageCache {
         if !decode_later(Job { target: JobTarget::Image(Arc::downgrade(image.state())), input, waker: self.waker.clone(), ktx2_register }) {
             image.finish(Err(ImageError("image worker stopped".into())));
         }
-        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
         {
             // The task holds the image weakly, so a request dropped before it runs (a view's
             // guess, replaced in the same frame once layout knows the size) fetches nothing,
@@ -658,11 +679,18 @@ impl ImageCache {
                 wake();
             });
         }
+        #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), not(feature = "web-browser")))]
+        {
+            if let Some(decoded) = input.decode(&|| true) {
+                image.finish(decoded);
+                (self.waker)();
+            }
+        }
         image
     }
 }
 
-#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+#[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
 pub(crate) async fn decode_input_web(
     input: Input,
     weak: &Weak<State>,

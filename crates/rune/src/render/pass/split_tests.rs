@@ -3,8 +3,8 @@
 //! binding recovery on reused pooled backdrops.
 
 use super::{
-    ActivePass, BackdropCopyMode, BackdropCopyPath, Gpu, Instance, KIND_BACKDROP_BLUR, NO_CLIP,
-    OFFSCREEN_FORMAT, Renderer, SplitFailure,
+    ActivePass, BackdropCopyMode, BackdropCopyPath, DIAGNOSTIC_TEST_LOCK, EffectPhase, Gpu,
+    Instance, KIND_BACKDROP_BLUR, KIND_EFFECT, NO_CLIP, OFFSCREEN_FORMAT, Renderer, SplitFailure,
 };
 use crate::{BackdropBlur, Color, El, Env, Runtime, el, row};
 
@@ -523,4 +523,154 @@ fn gpu_draw_backdrop_blur_skips_composite_when_encode_batch_misses_first_bind() 
             "{label} must skip compositing stale white pyramid pixels when encode_batch returns false",
         );
     }
+}
+
+#[test]
+fn missing_copy_src_on_effect_backdrop_and_backdrop_blur_emits_single_surface_fallback_diagnostic() {
+    use std::sync::{Arc, Mutex};
+
+    let _diag_lock = DIAGNOSTIC_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tid = std::thread::current().id();
+    let Some(gpu) = Gpu::test_headless_or_noop() else { return };
+    let (device, queue) = (&gpu.device, &gpu.queue);
+    let size = (64u32, 64u32);
+    let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
+    let mut text = crate::text::TextSystem::new(&[], ("Inter", "Inter"));
+
+    // Target lacks both COPY_SRC and TEXTURE_BINDING, so both CopyTexture and Metal PreferBlit
+    // paths hit `SplitFailure::UnsupportedCopyPath`.
+    let no_copy_target = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("missing COPY_SRC diagnostic target"),
+        size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: OFFSCREEN_FORMAT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let no_copy_view = no_copy_target.create_view(&Default::default());
+
+    let effect_slot = Instance {
+        rect: [8.0, 8.0, 48.0, 48.0],
+        radii: [0.0; 4],
+        fill: [0.0, 0.0, 0.0, 1.0],
+        border: [0.0; 4],
+        params: [1.0, KIND_EFFECT, 0.0, 1.0],
+        uv: [0.0; 4],
+        clip: [8.0, 8.0, 56.0, 56.0],
+        fade: [0; 4],
+    };
+
+    // 1. `El::effect_backdrop(true)` via `ActivePass::split` emits once across 2 frames.
+    renderer.prepare(device, queue, &mut text.atlas, &[effect_slot], size);
+    let effect_diags = Arc::new(Mutex::new(Vec::new()));
+    let effect_sink = Arc::clone(&effect_diags);
+    let tap = crate::tap_diagnostics(move |diag| {
+        if std::thread::current().id() != tid {
+            return;
+        }
+        if diag.code() == crate::DiagnosticCode::SurfaceFeatureFallback {
+            effect_sink.lock().unwrap().push(diag.clone());
+        }
+    });
+    let mut draw_calls = 0usize;
+    for _ in 0..2 {
+        let mut enc = device.create_command_encoder(&Default::default());
+        renderer.draw_over_with_backdrop(&mut enc, &no_copy_view, &mut |phase, site| {
+            if let EffectPhase::Draw(_) = phase {
+                draw_calls += 1;
+                assert!(site.backdrop.is_none(), "missing COPY_SRC must yield backdrop = None");
+            }
+        });
+        renderer.submit(queue, enc);
+    }
+    drop(tap);
+    assert_eq!(draw_calls, 2);
+    {
+        let list = effect_diags.lock().unwrap();
+        assert_eq!(list.len(), 1, "ActivePass::split must emit once across 2 frames: {list:?}");
+        assert_eq!(list[0].subsystem(), crate::DiagnosticSubsystem::Surface);
+        assert_eq!(list[0].severity(), crate::DiagnosticSeverity::Degraded);
+        assert!(list[0].message().contains("ActivePass::split"), "msg={}", list[0].message());
+        assert!(list[0].message().contains("COPY_SRC"), "msg={}", list[0].message());
+    }
+
+    // 2. `El::backdrop_blur` via `draw_over` emits once across 2 frames.
+    let blur = Instance {
+        rect: [8.0, 8.0, 48.0, 48.0],
+        radii: [0.0; 4],
+        fill: [0.0, 0.0, 0.0, 1.0],
+        border: [0.0; 4],
+        params: [8.0, KIND_BACKDROP_BLUR, 0.0, 1.0],
+        uv: [0.0; 4],
+        clip: NO_CLIP,
+        fade: [0; 4],
+    };
+    renderer.prepare(device, queue, &mut text.atlas, &[blur], size);
+    let blur_diags = Arc::new(Mutex::new(Vec::new()));
+    let blur_sink = Arc::clone(&blur_diags);
+    let tap = crate::tap_diagnostics(move |diag| {
+        if std::thread::current().id() != tid {
+            return;
+        }
+        if diag.code() == crate::DiagnosticCode::SurfaceFeatureFallback {
+            blur_sink.lock().unwrap().push(diag.clone());
+        }
+    });
+    for _ in 0..2 {
+        let mut enc = device.create_command_encoder(&Default::default());
+        renderer.draw_over(&mut enc, &no_copy_view);
+        renderer.submit(queue, enc);
+    }
+    drop(tap);
+    {
+        let list = blur_diags.lock().unwrap();
+        assert_eq!(list.len(), 1, "backdrop_blur must emit once across 2 frames: {list:?}");
+        assert_eq!(list[0].subsystem(), crate::DiagnosticSubsystem::Surface);
+        assert_eq!(list[0].severity(), crate::DiagnosticSeverity::Degraded);
+        assert!(list[0].message().contains("backdrop_blur"), "msg={}", list[0].message());
+        assert!(list[0].message().contains("COPY_SRC"), "msg={}", list[0].message());
+    }
+
+    // 3. Caller-owned `draw_range_with` (`ActivePass::Borrowed`) emits ZERO diagnostics.
+    renderer.prepare(device, queue, &mut text.atlas, &[effect_slot], size);
+    let borrowed_diags = Arc::new(Mutex::new(Vec::new()));
+    let borrowed_sink = Arc::clone(&borrowed_diags);
+    let tap = crate::tap_diagnostics(move |diag| {
+        if std::thread::current().id() != tid {
+            return;
+        }
+        if diag.code() == crate::DiagnosticCode::SurfaceFeatureFallback {
+            borrowed_sink.lock().unwrap().push(diag.clone());
+        }
+    });
+    let mut borrowed_calls = 0usize;
+    let mut enc = device.create_command_encoder(&Default::default());
+    {
+        let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("caller-owned draw_range_with"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &no_copy_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        renderer.draw_range_with(&mut pass, OFFSCREEN_FORMAT, 0..1, &mut |_pass, site| {
+            borrowed_calls += 1;
+            assert!(site.backdrop.is_none());
+        });
+    }
+    renderer.submit(queue, enc);
+    drop(tap);
+    assert_eq!(borrowed_calls, 1);
+    assert!(
+        borrowed_diags.lock().unwrap().is_empty(),
+        "caller-owned draw_range_with (BorrowedPass) must not emit missing COPY_SRC diagnostics",
+    );
 }

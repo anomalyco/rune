@@ -459,7 +459,7 @@ use atlas::MAX_STEADY_PAGES;
 use atlas::{glyph_cache, glyph_emit};
 use atlas::glyph_emit::Face;
 use fonts::hidden_axes::hidden_axes;
-#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+#[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
 use fonts::platform_face;
 #[cfg(test)]
 use fonts::fallback::{self, Route};
@@ -540,7 +540,7 @@ pub struct TextSystem {
     #[cfg(test)]
     local_embedded_inter: Option<std::sync::Arc<fonts::full_faces::EmbeddedInterDemand>>,
     /// Browser `document.fonts` generation last observed on `wasm32` (`platform_face`).
-    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
     platform_font_gen: u32,
     pub sans: String,
     pub mono: String,
@@ -702,3 +702,6 @@ mod rewrap_tests;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod web_browser_tests;

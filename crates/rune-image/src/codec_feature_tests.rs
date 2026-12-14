@@ -313,3 +313,92 @@ fn svg_rgba_with_options_reports_svg_feature_when_svg_is_disabled() {
         .expect_err("svg_rgba_with_options must fail when `svg` is disabled");
     assert!(err.0.contains("`svg`"), "expected `svg` in error: {err}");
 }
+#[test]
+fn web_browser_feature_gates_manifest_deps_and_js_snippets() {
+    let manifest = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"))
+        .expect("read crates/rune-image/Cargo.toml");
+    let default_line = manifest
+        .lines()
+        .find(|l| l.trim_start().starts_with("default = ["))
+        .expect("default feature line");
+    assert!(
+        default_line.contains(r#""web-browser""#),
+        "feature `web-browser` must be enabled by default in rune-image: {default_line}"
+    );
+    assert!(
+        manifest.lines().any(|l| {
+            l.trim_start()
+                .starts_with(r#"web-browser = ["dep:js-sys", "dep:wasm-bindgen", "dep:wasm-bindgen-futures"]"#)
+        }),
+        "feature `web-browser` must gate optional browser wasm deps in crates/rune-image/Cargo.toml"
+    );
+    let browser_section = manifest
+        .split(r#"[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]"#)
+        .nth(1)
+        .expect("wasm32-unknown-unknown dependencies section")
+        .split("\n[")
+        .next()
+        .unwrap_or("");
+    for dep in ["js-sys = {", "wasm-bindgen = {", "wasm-bindgen-futures = {"] {
+        let line = browser_section
+            .lines()
+            .find(|l| l.trim_start().starts_with(dep))
+            .unwrap_or_else(|| panic!("missing wasm32 dependency `{dep}`"));
+        assert!(
+            line.contains("optional = true"),
+            "wasm32 dependency `{dep}` must be optional: {line}"
+        );
+    }
+
+    fn collect_rs(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).expect("read dir") {
+            let path = entry.expect("dir entry").path();
+            if path.is_dir() {
+                collect_rs(&path, out);
+            } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                if name != "tests.rs" && !name.ends_with("_tests.rs") {
+                    out.push(path);
+                }
+            }
+        }
+    }
+
+    let src_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    collect_rs(&src_root, &mut files);
+    let mut module_sites = Vec::new();
+    for path in files {
+        let src = std::fs::read_to_string(&path).expect("read rs");
+        assert!(
+            !src.contains("inline_js"),
+            "{} must not use wasm-bindgen inline_js",
+            path.display()
+        );
+        let lines: Vec<&str> = src.lines().collect();
+        for (i, line) in lines.iter().enumerate() {
+            if line.contains("wasm_bindgen(module =") {
+                let prev = i.checked_sub(1).and_then(|idx| lines.get(idx)).copied().unwrap_or("");
+                assert!(
+                    prev.contains(r#"feature = "web-browser""#),
+                    "{}:{} must be guarded by `feature = \"web-browser\"`, found: {prev}",
+                    path.display(),
+                    i + 1
+                );
+                let rel = path.strip_prefix(&src_root).unwrap().to_string_lossy().replace('\\', "/");
+                module_sites.push(rel);
+            }
+        }
+    }
+    module_sites.sort();
+    assert_eq!(module_sites, vec!["from_url.rs", "svg/header.rs"]);
+}
+
+#[cfg(not(feature = "web-browser"))]
+#[test]
+fn browser_decodes_is_false_without_web_browser_feature() {
+    assert!(!crate::browser_decodes(&[0xff, 0xd8, 0xff, 0xe0]));
+    assert!(!crate::browser_decodes(b"\x89PNG\r\n\x1a\n"));
+    assert!(!crate::browser_decodes(b"RIFF\x00\x00\x00\x00WEBP"));
+    assert!(!crate::browser_decodes(b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>"));
+}
