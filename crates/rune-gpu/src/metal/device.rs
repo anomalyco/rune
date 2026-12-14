@@ -378,6 +378,20 @@ impl Shared {
         super::builtin::drop_library(self)
     }
 
+    /// O(1) driver-reported total bytes currently allocated by this `MTLDevice`
+    /// (`-[MTLDevice currentAllocatedSize]`), or `0` on OS versions without the selector.
+    #[allow(dead_code)] // Exposed for Metal memory telemetry callers via `MetalDevice`.
+    pub(crate) fn current_allocated_size(&self) -> u64 {
+        let raw: &ProtocolObject<dyn MTLDevice> = &*self.device;
+        if objc2::available!(macos = 10.13, ios = 11.0, tvos = 11.0, visionos = 1.0)
+            && device_class_responds_to(raw, objc2::sel!(currentAllocatedSize))
+        {
+            raw.currentAllocatedSize() as u64
+        } else {
+            0
+        }
+    }
+
     /// Whether sampled textures on this device use `MTLStorageMode::Shared`.
     pub(super) fn shared_textures(&self) -> bool {
         self.shared_textures.load(Ordering::Relaxed)
@@ -547,5 +561,12 @@ impl MetalDevice {
     /// Releases the cached precompiled `builtin_native.metallib` `MTLLibrary` (`Loaded -> Cold`).
     pub(crate) fn drop_builtin_shader_library(&self) -> bool {
         self.shared.drop_builtin_shader_library()
+    }
+
+    /// O(1) driver-reported total bytes currently allocated by this `MTLDevice`
+    /// (`-[MTLDevice currentAllocatedSize]`), or `0` on OS versions without the selector.
+    #[allow(dead_code)] // Exposed for Metal memory telemetry callers.
+    pub(crate) fn current_allocated_size(&self) -> u64 {
+        self.shared.current_allocated_size()
     }
 }

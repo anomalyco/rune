@@ -35,6 +35,9 @@ pub(super) fn write_memory(out: &mut impl Write, exp: &CaptureExport) -> io::Res
     if let Some(res) = exp.residency {
         write_residency(out, res, exp.layer_pools.as_deref())?;
     }
+    if let Some(fp) = exp.macos_footprint.as_deref() {
+        write_macos_footprint(out, fp)?;
+    }
     out.write_all(
         b",\n    \"cols\": [\"atMs\",\"rss\",\"footprint\",\"commit\",\"heapLive\",\"rssPeak\",\"footprintPeak\",\"anonRss\"],\n    \"rows\": [",
     )?;
@@ -123,4 +126,28 @@ fn write_layer_pools(out: &mut impl Write, pools: &LayerSurfacePools) -> io::Res
         write_owner_residency(out, r, None)?;
     }
     out.write_all(if empty { b"}" } else { b"\n      }" })
+}
+
+fn write_macos_footprint(
+    out: &mut impl Write,
+    fp: &procwatch::MacosFootprint,
+) -> io::Result<()> {
+    write!(
+        out,
+        ",\n    \"macosFootprint\": {{ \"iosurfaceBytes\": {}, \"iokitMetalBytes\": {}, \"mallocZonesBytes\": {}, \"mallocInUseBytes\": {}, \"mallocAllocatedBytes\": {}, \"mallocFreeDirtyBytes\": {}, \"stacksBytes\": {}, \"dyldDataDirtyBytes\": {}, \"mappedFilesBytes\": {}, \"otherAnonBytes\": {}",
+        fp.iosurface_bytes,
+        fp.iokit_metal_bytes,
+        fp.malloc_zones_bytes,
+        fp.malloc_in_use_bytes,
+        fp.malloc_allocated_bytes,
+        fp.malloc_free_dirty_bytes,
+        fp.stacks_bytes,
+        fp.dyld_data_dirty_bytes,
+        fp.mapped_files_bytes,
+        fp.other_anon_bytes,
+    )?;
+    if let Some(metal_bytes) = fp.metal_driver_allocated_bytes {
+        write!(out, ", \"metalDriverAllocatedBytes\": {metal_bytes}")?;
+    }
+    out.write_all(b" }")
 }

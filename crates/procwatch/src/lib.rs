@@ -29,6 +29,7 @@
 
 pub mod alloc;
 pub mod gauge;
+mod macos;
 mod os_version;
 mod usage;
 mod watcher;
@@ -40,6 +41,8 @@ pub use gauge::Lease;
 pub use gauge::external_gauges;
 pub use gauge::gauges;
 pub use gauge::gauges_enabled;
+pub use macos::MacosFootprint;
+pub use macos::macos_footprint;
 pub use os_version::OsVersion;
 pub use os_version::os_version;
 pub use usage::Usage;
