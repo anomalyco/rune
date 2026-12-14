@@ -28,6 +28,7 @@ fn embedded_text_system() -> crate::text::TextSystem {
 fn init_without_bg_fill<S: 'static>(rt: &mut Runtime<S>) {
     rt.commit(&Tx::default());
     let _ = rt.core_mut().scene.frame();
+    let _ = rt.core_mut().step_scroll(0.0);
     rt.core_mut().paint.keep.off_once = true;
     rt.build();
 }
@@ -37,7 +38,12 @@ fn init_without_bg_fill<S: 'static>(rt: &mut Runtime<S>) {
 fn jump_and_paint<S: 'static>(rt: &mut Runtime<S>, scroll_key: &str, target: f64) -> f64 {
     let sid = scroll_id(rt, scroll_key);
     let st = rt.core_mut().scroll.scrolls.get_mut(&sid).unwrap();
-    let clamped = target.clamp(0.0, st.max.max(0.0));
+    assert!(
+        st.max > 0.0,
+        "scrollable viewport `{scroll_key}` must have non-zero scrollable extent (max={})",
+        st.max
+    );
+    let clamped = target.clamp(0.0, st.max);
     assert!(
         (clamped - target).abs() <= 1.0,
         "target offset {target} exceeded scrollable max {}",
