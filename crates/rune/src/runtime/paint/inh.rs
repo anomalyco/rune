@@ -27,61 +27,63 @@ const F_SNAP_OFF: u8 = 1 << 5;
 const F_SNAP_STEPS: u8 = 1 << 6;
 const F_SNAP_SHIFTED: u8 = 1 << 7;
 
+/// Non-default inherited paint modifiers interned in `PaintState::inh_mods` /
+/// `PaintKeep::inh_mods` behind 1-based `Inh::mod_id` (`0` = `InhMod::DEFAULT`).
+#[derive(Clone, Copy)]
+pub(in crate::runtime) struct InhMod {
+    pub(in crate::runtime) paint_opacity: f32,
+    pub(in crate::runtime) hit_opacity: f32,
+    pub(in crate::runtime) scale: f32,
+    pub(in crate::runtime) group: f32,
+    pub(in crate::runtime) mark: u32,
+    pub(in crate::runtime) turn: u32,
+}
+
+impl InhMod {
+    pub(in crate::runtime) const DEFAULT: Self = Self {
+        paint_opacity: 1.0, hit_opacity: 1.0, scale: 1.0, group: 0.0, mark: 0, turn: 0,
+    };
+
+    #[inline(always)]
+    pub(in crate::runtime) fn eq_bits(&self, o: &Self) -> bool {
+        self.paint_opacity.to_bits() == o.paint_opacity.to_bits()
+            && self.hit_opacity.to_bits() == o.hit_opacity.to_bits()
+            && self.scale.to_bits() == o.scale.to_bits()
+            && self.group.to_bits() == o.group.to_bits()
+            && self.mark == o.mark
+            && self.turn == o.turn
+    }
+}
+
 /// Hot per-node inherited paint state kept in `PaintState::inh_scratch` and `PaintKeep::inh`.
 #[derive(Clone, Copy)]
 pub(in crate::runtime) struct Inh {
     pub(in crate::runtime) opacity: f32,
-    pub(in crate::runtime) paint_opacity: f32,
-    /// `opacity` without active presence entrance fades and with each `El::group_opacity` at its
-    /// hovered level: newly mounted controls on frame 0 and hover-revealed controls take hits.
-    pub(in crate::runtime) hit_opacity: f32,
-    /// Ancestors' scales, composed: a point `x` (points, with `dx`/`dy` applied) draws at
-    /// `anchor_to + (x - anchor) * scale`.
-    pub(in crate::runtime) scale: f32,
     /// Horizontal offset in points: horizontal scroll or a matched flight centring scaled children.
     pub(in crate::runtime) dx: f32,
     /// Vertical offset in points from scroll viewports and growth rows above.
     pub(in crate::runtime) dy: f32,
-    /// The nearest hover group's hover amount (0-1), for `group_*` styles.
-    pub(in crate::runtime) group: f32,
-    pub(in crate::runtime) mark: u32,
-    /// Ancestors' `El::rotate` layers, composed, as an index into `turn_scratch` plus one
-    /// (0: none): where this subtree's device pixels land.
-    pub(in crate::runtime) turn: u32,
+    /// Rigid translation in points from scrolls, sticky shifts and growth rows above.
+    pub(in crate::runtime) rigid: [f32; 2],
     /// Cold inherited fields as an index into `inh_cold` plus one (0: `InhCold::DEFAULT`).
     pub(in crate::runtime) cold: u32,
-    /// Rigid translation in points from scrolls, sticky shifts and growth rows above, which
-    /// pixel snapping rounds as a whole.
-    pub(in crate::runtime) rigid: [f32; 2],
+    /// Non-default modifiers in `inh_mods` plus one (0: `InhMod::DEFAULT`).
+    pub(in crate::runtime) mod_id: u32,
+    /// Indexed `(clip, paint_clip)` pair in `inh_clips` (0 = `NO_CLIP`, `CLIP_OVERFLOW` = spill).
+    pub(in crate::runtime) clip_id: u16,
     /// How `scale` is changing, which decides how text rasterizes under it.
     pub(in crate::runtime) scale_motion: ScaleMotion,
     /// Packed inherited boolean flags.
     pub(in crate::runtime) flags: u8,
-    /// Indexed `(clip, paint_clip)` pair in `PaintState::inh_clips` / `PaintKeep::inh_clips`:
-    /// `0` = `(NO_CLIP, NO_CLIP)`, `1..CLIP_OVERFLOW` = `inh_clips[clip_id - 1]`,
-    /// `CLIP_OVERFLOW` = spilled in `InhCold::clip_spill`.
-    pub(in crate::runtime) clip_id: u16,
 }
-const _: () = assert!(std::mem::size_of::<Inh>() == 52);
+const _: () = assert!(std::mem::size_of::<Inh>() == 32);
 
 impl Default for Inh {
     #[inline]
     fn default() -> Self {
         Self {
-            opacity: 1.0,
-            paint_opacity: 1.0,
-            hit_opacity: 1.0,
-            scale: 1.0,
-            dx: 0.0,
-            dy: 0.0,
-            group: 0.0,
-            mark: 0,
-            turn: 0,
-            cold: 0,
-            rigid: [0.0; 2],
-            scale_motion: ScaleMotion::Still,
-            flags: 0,
-            clip_id: CLIP_DEFAULT,
+            opacity: 1.0, dx: 0.0, dy: 0.0, rigid: [0.0; 2], cold: 0, mod_id: 0,
+            clip_id: CLIP_DEFAULT, scale_motion: ScaleMotion::Still, flags: 0,
         }
     }
 }
@@ -581,19 +583,42 @@ pub(in crate::runtime) fn store_inh_clips_into(
     }
 }
 
+#[inline(always)]
+pub(in crate::runtime) fn resolve_inh_mod<'a>(h: &Inh, mods: &'a [InhMod]) -> &'a InhMod {
+    match h.mod_id.checked_sub(1).and_then(|k| mods.get(k as usize)) {
+        Some(m) => m,
+        None => &InhMod::DEFAULT,
+    }
+}
+
+#[inline]
+pub(in crate::runtime) fn store_inh_mod_in(mods: &mut Vec<InhMod>, parent_mod_id: u32, m: InhMod) -> u32 {
+    if m.eq_bits(&InhMod::DEFAULT) { return 0; }
+    if parent_mod_id != 0 && mods.get(parent_mod_id as usize - 1).is_some_and(|p| p.eq_bits(&m)) {
+        return parent_mod_id;
+    }
+    let start = mods.len().saturating_sub(8);
+    if let Some(off) = mods[start..].iter().rposition(|e| e.eq_bits(&m)) {
+        return (start + off) as u32 + 1;
+    }
+    mods.push(m);
+    mods.len() as u32
+}
+
 /// The bits of what a node inherits, returning `(full, without_scroll_translation)`.
-/// Hashes `cold` by value (never by handle index) and skips cold hashing when `is_default_cold`.
+/// Hashes `cold` and `m` by value (never by handle index) and skips cold hashing when `is_default_cold`.
 pub(in crate::runtime) fn inh_keys(
     p: &Inh,
+    m: &InhMod,
     c: &InhCold,
     is_default_cold: bool,
     clips: ([f32; 4], [f32; 4]),
 ) -> (u64, u64) {
     use std::hash::Hasher;
     let mut h = rune_motion::Fx::default();
-    hash_f32s(&mut h, &[p.opacity, p.paint_opacity, p.hit_opacity, p.scale, p.group]);
-    h.write_u32(p.mark);
-    h.write_u32(p.turn);
+    hash_f32s(&mut h, &[p.opacity, m.paint_opacity, m.hit_opacity, m.scale, m.group]);
+    h.write_u32(m.mark);
+    h.write_u32(m.turn);
     h.write_u8(p.scale_motion as u8);
     h.write_u8(p.flags);
     let base_default = is_default_cold || {
@@ -694,98 +719,21 @@ pub(in crate::runtime) fn inh_keys(
 #[cfg(debug_assertions)]
 pub(in crate::runtime) fn inh_key(
     p: &Inh,
+    mods_table: &[InhMod],
     clips_table: &[([f32; 4], [f32; 4])],
     cold_table: &[InhCold],
 ) -> u64 {
+    let m = resolve_inh_mod(p, mods_table);
     let clips = resolve_inh_clips(p, clips_table, cold_table);
     match p.cold.checked_sub(1).and_then(|k| cold_table.get(k as usize)) {
-        Some(c) => inh_keys(p, c, c.is_default_sans_clip_spill(), clips).0,
-        None => inh_keys(p, &InhCold::DEFAULT, true, clips).0,
+        Some(c) => inh_keys(p, m, c, c.is_default_sans_clip_spill(), clips).0,
+        None => inh_keys(p, m, &InhCold::DEFAULT, true, clips).0,
     }
 }
 
 pub(in crate::runtime) use super::build::StickyFrameTable;
 
-impl state::PaintState {
-    /// Resolves `h.cold` to its `InhCold` entry, or `&InhCold::DEFAULT` when `0`.
-    #[inline(always)]
-    pub(in crate::runtime) fn inh_cold_of(&self, h: &Inh) -> &InhCold {
-        match h.cold.checked_sub(1).and_then(|k| self.inh_cold.get(k as usize)) {
-            Some(c) => c,
-            None => &InhCold::DEFAULT,
-        }
-    }
 
-    /// Resolves `h.clip_id` to `(clip, paint_clip)` against `self.inh_clips` / `self.inh_cold`.
-    #[inline(always)]
-    pub(in crate::runtime) fn inh_clips_of(&self, h: &Inh) -> ([f32; 4], [f32; 4]) {
-        resolve_inh_clips(h, &self.inh_clips, &self.inh_cold)
-    }
-
-    /// Resolves `h.clip_id` to its logical `clip` rect.
-    #[inline(always)]
-    pub(in crate::runtime) fn inh_clip_of(&self, h: &Inh) -> [f32; 4] {
-        self.inh_clips_of(h).0
-    }
-
-    /// Resolves `h.clip_id` to its `paint_clip` rect.
-    #[inline(always)]
-    pub(in crate::runtime) fn inh_paint_clip_of(&self, h: &Inh) -> [f32; 4] {
-        self.inh_clips_of(h).1
-    }
-
-    /// Interns `(clip, paint_clip)` into `self.inh_clips`, spilling into `cold.clip_spill` on
-    /// overflow (`>= 65,535` distinct clip pairs).
-    #[inline]
-    pub(in crate::runtime) fn store_inh_clips(
-        &mut self,
-        parent_clip_id: u16,
-        clip: [f32; 4],
-        paint_clip: [f32; 4],
-        cold: &mut InhCold,
-    ) -> u16 {
-        store_inh_clips_into(&mut self.inh_clips, parent_clip_id, clip, paint_clip, cold)
-    }
-
-    /// Updates `inh`'s `clip_id` (and `cold` if spilling) to store `(clip, paint_clip)`.
-    #[inline]
-    pub(in crate::runtime) fn set_inh_clips(
-        &mut self,
-        inh: &mut Inh,
-        parent_clip_id: u16,
-        clip: [f32; 4],
-        paint_clip: [f32; 4],
-    ) {
-        if (inh.cold == 0 || self.inh_cold_of(inh).clip_spill.is_none())
-            && let Some(cid) = store_inh_clips_inline(&mut self.inh_clips, parent_clip_id, clip, paint_clip)
-        {
-            inh.clip_id = cid;
-            return;
-        }
-        let mut cold = *self.inh_cold_of(inh);
-        let had_spill = cold.clip_spill.is_some();
-        let cid = self.store_inh_clips(parent_clip_id, clip, paint_clip, &mut cold);
-        inh.clip_id = cid;
-        if had_spill || cid == CLIP_OVERFLOW {
-            inh.cold = self.store_inh_cold(inh.cold, cold);
-        }
-    }
-
-    /// Stores `cold` in `self.inh_cold` (1-based), returning `0` for `DEFAULT` and reusing
-    /// `parent_cold` or a recent matching tail entry.
-    #[inline]
-    pub(in crate::runtime) fn store_inh_cold(&mut self, parent_cold: u32, cold: InhCold) -> u32 {
-        if cold == InhCold::DEFAULT { return 0; }
-        if parent_cold != 0 && self.inh_cold.get(parent_cold as usize - 1) == Some(&cold) { return parent_cold; }
-        let start = self.inh_cold.len().saturating_sub(8);
-        if let Some(off) = self.inh_cold[start..].iter().rposition(|c| *c == cold) {
-            return (start + off) as u32 + 1;
-        }
-        let idx = self.inh_cold.len() as u32 + 1;
-        self.inh_cold.push(cold);
-        idx
-    }
-}
 
 #[cfg(test)]
 #[path = "screen_scale_tests.rs"]

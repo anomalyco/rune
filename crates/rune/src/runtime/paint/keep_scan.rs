@@ -36,8 +36,8 @@ fn fold_layer_snap(base: u64, pixel_snap: &pixel_snap::Glides, snap_layer: u32) 
 /// Inherited state keys for node `i`, folding the enclosing scaled snap layer's `LayerSnap` and
 /// scroll viewport's sticky band so neither a changed layer nor a resized viewport reuses stale paint.
 #[allow(clippy::too_many_arguments)]
-pub(in crate::runtime::paint) fn inh_keys_for(nodes: &[Node], has_sticky: bool, sticky_frame: &inh::StickyFrameTable, pixel_snap: &pixel_snap::Glides, i: usize, p: &Inh, clips: ([f32; 4], [f32; 4]), c: &InhCold, is_default_cold: bool) -> (u64, u64) {
-    let (inh, inh_base) = inh_keys(p, c, is_default_cold, clips);
+pub(in crate::runtime::paint) fn inh_keys_for(nodes: &[Node], has_sticky: bool, sticky_frame: &inh::StickyFrameTable, pixel_snap: &pixel_snap::Glides, i: usize, p: &Inh, m: &inh::InhMod, clips: ([f32; 4], [f32; 4]), c: &InhCold, is_default_cold: bool) -> (u64, u64) {
+    let (inh, inh_base) = inh_keys(p, m, c, is_default_cold, clips);
     if !has_sticky && c.snap_layer == 0 { return (inh, inh_base); }
     let mut base = fold_layer_snap(inh_base, pixel_snap, c.snap_layer);
     if has_sticky {
@@ -59,13 +59,8 @@ pub(in crate::runtime::paint) fn inh_keys_for(nodes: &[Node], has_sticky: bool, 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(in crate::runtime) struct InhBaseKey {
     cold: u32,
+    mod_id: u32,
     opacity: u32,
-    paint_opacity: u32,
-    hit_opacity: u32,
-    scale: u32,
-    group: u32,
-    mark: u32,
-    turn: u32,
     sticky_id: u16,
     scale_motion: u8,
     flags: u8,
@@ -76,13 +71,8 @@ impl InhBaseKey {
     fn of(p: &Inh, cold: u32, sticky_id: u16) -> Self {
         Self {
             cold,
+            mod_id: p.mod_id,
             opacity: p.opacity.to_bits(),
-            paint_opacity: p.paint_opacity.to_bits(),
-            hit_opacity: p.hit_opacity.to_bits(),
-            scale: p.scale.to_bits(),
-            group: p.group.to_bits(),
-            mark: p.mark,
-            turn: p.turn,
             sticky_id,
             scale_motion: p.scale_motion as u8,
             flags: p.flags,
@@ -94,6 +84,7 @@ impl InhBaseKey {
 #[inline]
 pub(super) fn cached_inh_keys(
     cache: &mut Option<(InhBaseKey, u64)>,
+    inh_mods: &[inh::InhMod],
     inh_cold: &[InhCold],
     pixel_snap: &pixel_snap::Glides,
     nodes: &[Node],
@@ -104,6 +95,7 @@ pub(super) fn cached_inh_keys(
     clips: ([f32; 4], [f32; 4]),
     pcold_buf: Option<&InhCold>,
 ) -> (u64, u64) {
+    let pmod = inh::resolve_inh_mod(p, inh_mods);
     let (pcold, from_table, is_default) = match pcold_buf {
         Some(c) => (c, false, c.is_default_sans_clip_spill()),
         None => match p.cold.checked_sub(1).and_then(|k| inh_cold.get(k as usize)) {
@@ -134,7 +126,7 @@ pub(super) fn cached_inh_keys(
         match *cache {
             Some((k, base)) if k == key => base,
             _ => {
-                let (_, base) = inh_keys(p, pcold, is_default, clips);
+                let (_, base) = inh_keys(p, pmod, pcold, is_default, clips);
                 let raw_base = fold_layer_snap(base, pixel_snap, pcold.snap_layer);
                 let base = if has_sticky { fold_sticky(raw_base) } else { raw_base };
                 *cache = Some((key, base));
@@ -142,13 +134,13 @@ pub(super) fn cached_inh_keys(
             }
         }
     } else {
-        let raw_base = fold_layer_snap(inh_keys(p, pcold, is_default, clips).1, pixel_snap, pcold.snap_layer);
+        let raw_base = fold_layer_snap(inh_keys(p, pmod, pcold, is_default, clips).1, pixel_snap, pcold.snap_layer);
         if has_sticky { fold_sticky(raw_base) } else { raw_base }
     };
     let lx = pixel_snap.layer_snap_x(pcold.snap_layer);
     let full = shift::inh_key_from_base(inh_base, [p.dx, p.dy, p.rigid[0], p.rigid[1]], [pcold.scroll_dy_err, pcold.scroll_rigid_err], [pcold.snap_steady[0], pcold.snap_contain[0], lx[0], lx[1]], pcold.group_rect, clips.0, clips.1, pcold.fade_origin, pcold.paint_fade_origin);
     #[cfg(test)]
-    debug_assert_eq!((full, inh_base), inh_keys_for(nodes, has_sticky, sticky_frame, pixel_snap, i, p, clips, pcold, is_default));
+    debug_assert_eq!((full, inh_base), inh_keys_for(nodes, has_sticky, sticky_frame, pixel_snap, i, p, pmod, clips, pcold, is_default));
     (full, inh_base)
 }
 

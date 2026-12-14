@@ -308,7 +308,7 @@ impl RuntimeCore {
         let (prefix_len, mut proof_compared, mut prefix_has_layers) =
             self.certify_prefix_spine(n, tree_order, walk_limit, &self.instances);
         let win_end = if k.has_lifted {
-            k.recs.first().map_or(0, |r| r.inst[1] as usize).min(walk_limit)
+            k.recs.first().map_or(0, |r| r.inst_end(&k.rec_extras) as usize).min(walk_limit)
         } else {
             walk_limit
         };
@@ -554,7 +554,7 @@ impl RuntimeCore {
             && base_len >= MIN_UPLOAD_PREFIX_INSTANCES
             && self.cert_frame_preconditions()
         {
-            let pass0_end = k.recs.first().map_or(0, |r| r.inst[1] as usize);
+            let pass0_end = k.recs.first().map_or(0, |r| r.inst_end(&k.rec_extras) as usize);
             let (mut custom_limit, mut custom_suffix_floor) =
                 self.custom_layer_draw_bounds(cur_len.min(base_len));
             let mut raw_prefix = dirty_min.min(p_cap);
@@ -611,8 +611,9 @@ impl RuntimeCore {
             if let (Some(rec), Some(sr)) = (k.recs.get(idx), k.shift.get(idx))
                 && (sr.flags & shift::SELF_LAYER) != 0
             {
-                lo = lo.min(rec.inst[0] as usize);
-                hi = hi.max(rec.inst[1] as usize);
+                let r_inst = rec.inst(&k.rec_extras);
+                lo = lo.min(r_inst[0] as usize);
+                hi = hi.max(r_inst[1] as usize);
             }
             cur = self.tree.nodes.get(idx).and_then(|n| n.parent());
         }
@@ -746,7 +747,8 @@ impl RuntimeCore {
         let mut cur = self.first_paint_child(tree_order, None, n)?;
         loop {
             let rec = k.recs[cur];
-            if (rec.inst[0] as usize) <= inst_idx && inst_idx < (rec.inst[1] as usize) {
+            let r_inst = rec.inst(&k.rec_extras);
+            if (r_inst[0] as usize) <= inst_idx && inst_idx < (r_inst[1] as usize) {
                 break;
             }
             cur = self.next_paint_sibling(tree_order, cur, rec.end as usize, n)?;
@@ -754,14 +756,16 @@ impl RuntimeCore {
         for _ in 0..n {
             let rec = k.recs[cur];
             if (k.shift[cur].flags & shift::SELF_LAYER) != 0 {
-                return Some((rec.inst[0] as usize, rec.inst[1] as usize));
+                let r_inst = rec.inst(&k.rec_extras);
+                return Some((r_inst[0] as usize, r_inst[1] as usize));
             }
             let parent_end = rec.end as usize;
             let mut child = self.first_paint_child(tree_order, Some(cur), n);
             let mut next_cur = None;
             while let Some(c) = child {
                 let crec = k.recs[c];
-                if (crec.inst[0] as usize) <= inst_idx && inst_idx < (crec.inst[1] as usize) {
+                let c_inst = crec.inst(&k.rec_extras);
+                if (c_inst[0] as usize) <= inst_idx && inst_idx < (c_inst[1] as usize) {
                     next_cur = Some(c);
                     break;
                 }

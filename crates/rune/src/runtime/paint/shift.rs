@@ -21,6 +21,7 @@ mod replay;
 mod verify;
 #[cfg(debug_assertions)]
 pub(super) use verify::check_shifted;
+pub(in crate::runtime::paint) use replay::{intern_shift_origin, resolve_shift_origin};
 pub(super) use replay::{copy_kept_visible, copy_shifted, remap_kept_inh_cold_one, shift_drawn, shift_hit, shift_scroll_y};
 #[cfg(test)]
 use super::reclip::{near_coord, near_rect};
@@ -50,8 +51,8 @@ pub(super) struct ShiftRec {
     /// Hash of `Inh` without `dx`, `dy`, `snap.rigid`, `group_rect`, `clip`, `paint_clip`,
     /// `fade_origin` and `paint_fade_origin`.
     pub(super) inh_base: u64,
-    /// Inherited `[dx, dy, snap.rigid[0], snap.rigid[1]]` entering this node.
-    pub(super) origin: [f32; 4],
+    /// 1-based index into `PaintKeep::shift_origins` / `prev_shift_origins` (`0` = `[0.0; 4]`).
+    pub(super) origin_id: u32,
     /// Conservative device-pixel bounds covering every node, shadow, outline, instance and text
     /// band in this subtree (used to keep a visible subtree strictly inside its clip/fade).
     pub(super) bounds: [f32; 4],
@@ -63,20 +64,15 @@ pub(super) struct ShiftRec {
     pub(super) contain: u8,
 }
 
-const _: () = assert!(std::mem::size_of::<ShiftRec>() == 64);
+const _: () = assert!(std::mem::size_of::<ShiftRec>() == 48);
 
 impl Default for ShiftRec {
     fn default() -> Self {
-        Self {
-            inh_base: 0,
-            origin: [0.0; 4],
-            bounds: EMPTY_BOUNDS,
-            cull: EMPTY_BOUNDS,
-            flags: 0,
-            contain: 0,
-        }
+        Self { inh_base: 0, origin_id: 0, bounds: EMPTY_BOUNDS, cull: EMPTY_BOUNDS, flags: 0, contain: 0 }
     }
 }
+
+
 
 /// Local paint-loop facts for node `i` passed into `keep_painted`.
 #[derive(Clone, Copy)]
@@ -255,7 +251,7 @@ pub(super) fn note_painted(rt: &mut RuntimeCore, i: usize, info: ShiftNode, shap
     // Unboxed `Op::Rect` / `Op::RectGradient` shapes, expanded strokes, gradient meshes, and
     // off-grid local shape coordinates are classified in `push_shape` before adding world origin;
     // clean grid-quantized `Segment`/`Triangle` and grid-aligned view-boxed shapes shift rigidly.
-    let start = rt.paint.keep.recs[i].inst[0] as usize;
+    let start = rt.paint.keep.recs[i].inst_start as usize;
     let unboxed_shape = shape_flags.unshiftable && rt.instances.len() > start;
     for q in &rt.instances[start..] {
         let kind = q.params[1];
@@ -353,12 +349,14 @@ pub(super) fn plan(
     let k = &rt.paint.keep;
     let r = k.prev[o];
     let sr = k.prev_shift[o];
+    let sr_origin = k.prev_origin_of(sr);
     if sr.inh_base != inh_base {
         return None;
     }
-    if pinh.scale != 1.0
+    let pmod = rt.paint.inh_mod_of(pinh);
+    if pmod.scale != 1.0
         || pcold.anchor != pcold.anchor_to
-        || pinh.turn != 0
+        || pmod.turn != 0
         || pinh.in_cache()
         || pinh.skip_paint()
         || pinh.anchor_hidden()
@@ -407,15 +405,15 @@ pub(super) fn plan(
     let deep_scroll_y = pcold.in_scroll
         && !is_pow2_scale(rt.env.scale)
         && (pinh.dy.abs() >= 8192.0
-            || sr.origin[1].abs() >= 8192.0
+            || sr_origin[1].abs() >= 8192.0
             || pinh.rigid[1].abs() >= 8192.0
-            || sr.origin[3].abs() >= 8192.0);
+            || sr_origin[3].abs() >= 8192.0);
     let has_scroll_err = raw_scroll_err || deep_scroll_y;
     if has_scroll_err
         && (!pcold.in_scroll
             || rt.tree.nodes[i].scroll.is_some()
-            || !f32_same(old_h.dy, sr.origin[1])
-            || !f32_same(old_h.rigid[1], sr.origin[3])
+            || !f32_same(old_h.dy, sr_origin[1])
+            || !f32_same(old_h.rigid[1], sr_origin[3])
             || (sr.flags & HAS_NON_UNIFORM_SCROLL_CHILD) != 0)
     {
         return None;
@@ -441,16 +439,16 @@ pub(super) fn plan(
     let fade_edges = super::reclip::fade_origin_changed_edges(old_fade_origin, pcold.fade_origin, old_paint_fade_origin, pcold.paint_fade_origin);
     let fade_origin_changed = fade_edges != 0;
     if (clip_changed || fade_origin_changed) && super::reclip::blocked_by_sticky(rt, i) { return None; }
-    let ddx = pinh.dx - sr.origin[0];
-    let ddy = pinh.dy - sr.origin[1];
-    if !ddx.is_finite() || !ddy.is_finite() || (pinh.rigid[0] - sr.origin[2]) != ddx {
+    let ddx = pinh.dx - sr_origin[0];
+    let ddy = pinh.dy - sr_origin[1];
+    if !ddx.is_finite() || !ddy.is_finite() || (pinh.rigid[0] - sr_origin[2]) != ddx {
         return None;
     }
     let ddy64 = if has_scroll_err {
         let dy64_new = f64::from(pinh.dy) + pcold.scroll_dy_err;
-        let dy64_old = f64::from(sr.origin[1]) + old_cold.scroll_dy_err;
+        let dy64_old = f64::from(sr_origin[1]) + old_cold.scroll_dy_err;
         let r64_new = f64::from(pinh.rigid[1]) + pcold.scroll_rigid_err;
-        let r64_old = f64::from(sr.origin[3]) + old_cold.scroll_rigid_err;
+        let r64_old = f64::from(sr_origin[3]) + old_cold.scroll_rigid_err;
         let ddy64 = dy64_new - dy64_old;
         let dr64 = r64_new - r64_old;
         if !ddy64.is_finite() || !dr64.is_finite() || (ddy64 - dr64).abs() > 1e-11 {
@@ -461,7 +459,7 @@ pub(super) fn plan(
         }
         ddy64
     } else {
-        if (pinh.rigid[1] - sr.origin[3]) != ddy {
+        if (pinh.rigid[1] - sr_origin[3]) != ddy {
             return None;
         }
         f64::from(ddy)
@@ -481,13 +479,13 @@ pub(super) fn plan(
     // (`has_scroll_err`), `scroll_pose::paint_exact_rect` separates `u0` from `rigid_px_y` so
     // integer pixel shifts stay bit-exact via `quantize_rigid_y`, and `recompute_drawn_y`
     // recomputes `drawn` and hit-rect vertical bounds directly from `scene.presented`.
-    if grid(pinh.dx, s) != pinh.dx || grid(sr.origin[0], s) != sr.origin[0] {
+    if grid(pinh.dx, s) != pinh.dx || grid(sr_origin[0], s) != sr_origin[0] {
         return None;
     }
     let recompute_drawn_y = if has_scroll_err {
         ddy != 0.0
     } else {
-        if grid(pinh.dy, s) != pinh.dy || grid(sr.origin[1], s) != sr.origin[1] {
+        if grid(pinh.dy, s) != pinh.dy || grid(sr_origin[1], s) != sr_origin[1] {
             return None;
         }
         false
@@ -499,18 +497,18 @@ pub(super) fn plan(
         8192.0
     };
     if pinh.dx.abs() >= max_mag_x || pinh.dy.abs() >= max_mag_y
-        || sr.origin[0].abs() >= max_mag_x || sr.origin[1].abs() >= max_mag_y
+        || sr_origin[0].abs() >= max_mag_x || sr_origin[1].abs() >= max_mag_y
         || pinh.rigid[0].abs() >= max_mag_x || pinh.rigid[1].abs() >= max_mag_y
-        || sr.origin[2].abs() >= max_mag_x || sr.origin[3].abs() >= max_mag_y
+        || sr_origin[2].abs() >= max_mag_x || sr_origin[3].abs() >= max_mag_y
     {
         return None;
     }
     let ddx_px = ddx * s;
     let ddy_px = if has_scroll_err { (ddy64 * f64::from(s)) as f32 } else { ddy * s };
     let new_rx = pixel_snap::quantize_px(pinh.rigid[0] * s);
-    let old_rx = pixel_snap::quantize_px(sr.origin[2] * s);
+    let old_rx = pixel_snap::quantize_px(sr_origin[2] * s);
     let new_ry = inh::quantize_rigid_y(pinh.rigid[1], pcold.scroll_rigid_err, pcold.snap_phase, pcold.snap_phase_err, s);
-    let old_ry = inh::quantize_rigid_y(sr.origin[3], old_cold.scroll_rigid_err, pcold.snap_phase, pcold.snap_phase_err, s);
+    let old_ry = inh::quantize_rigid_y(sr_origin[3], old_cold.scroll_rigid_err, pcold.snap_phase, pcold.snap_phase_err, s);
     let new_eff_x = if pcold.rigid_gliding[0] { new_rx + pcold.rigid_corr[0] } else { (new_rx + 0.5).floor() };
     let old_eff_x = if old_cold.rigid_gliding[0] { old_rx + old_cold.rigid_corr[0] } else { (old_rx + 0.5).floor() };
     let new_eff_y = if pcold.rigid_gliding[1] { new_ry + pcold.rigid_corr[1] } else { (new_ry + 0.5).floor() };
@@ -540,7 +538,7 @@ pub(super) fn plan(
     }
 
     let contain_plan = contain::verify_shift(
-        rt, sr, pinh, pcold, old_entering_cold, old_h.rigid[0],
+        rt, sr, sr_origin, pinh, pcold, old_entering_cold, old_h.rigid[0],
         (ddx, ddy, ddx_px, ddy_px, shift_x, shift_y),
         has_scroll_err, s, is_pow2_scale(s),
     )?;
@@ -623,9 +621,9 @@ pub(super) fn plan(
         ddy_px,
         shift_x,
         shift_y,
-        old_dy: sr.origin[1],
+        old_dy: sr_origin[1],
         new_dy: pinh.dy,
-        old_rigid_y: sr.origin[3],
+        old_rigid_y: sr_origin[3],
         new_rigid_y: pinh.rigid[1],
         old_scroll_dy_err: old_cold.scroll_dy_err,
         new_scroll_dy_err: pcold.scroll_dy_err,
@@ -682,7 +680,7 @@ fn offscreen_still_hidden(
 ) -> bool {
     if (sr.flags & SHIFT_OFF) == 0
         || (fade_origin_changed && (sr.flags & INNER_CLIP) != 0)
-        || r.inst[0] != r.inst[1]
+        || !r.inst_empty()
         || (r.range_mask & (super::RANGE_IMAGES | super::RANGE_HIT_ANY)) != 0
     {
         return false;
@@ -722,7 +720,7 @@ pub(super) fn vp_change_unshifted_ok(
     let (prev_vp, cur_vp) = (k.prev_vp, k.vp);
     let prev_h = k.inh[o];
     let vp_edges = if pcold.snap_layer == 0
-        && prev_h.turn == 0
+        && k.prev_inh_mod_of(&prev_h).turn == 0
         && !prev_h.in_cache()
         && (sr.flags & HAS_LAYER) == 0
     {

@@ -69,7 +69,7 @@ impl RuntimeCore {
                 (c.group_fill, c.group_border, c.group_radius, c.hover_radius)
             });
         let grp_v = if group_fill.is_some() || group_border.is_some() || group_radius.is_some() {
-            group_paint_lit(&self.scene, self.kbd.focus.keyboard(), self.kbd.focus.path(), n, pinh.group)
+            group_paint_lit(&self.scene, self.kbd.focus.keyboard(), self.kbd.focus.path(), n, self.paint.inh_mod_of(pinh).group)
         } else {
             0.0
         };
@@ -402,7 +402,7 @@ impl RuntimeCore {
             i, r, exact_off, sc, cover, scale_motion, pcold.still.0, moving_to_one, gliding, shown,
         );
 
-        let group = group_lit(&self.scene, &self.tree.nodes[i], pinh.group);
+        let group = group_lit(&self.scene, &self.tree.nodes[i], self.paint.inh_mod_of(pinh).group);
 
         // Vector Shape -> diagnostic.
         if self.tree.nodes[i]

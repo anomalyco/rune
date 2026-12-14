@@ -822,7 +822,20 @@ fn shift_reuses_offscreen_rounded_and_isolated_rows_in_offscreen_mode() {
 
 #[test]
 fn reclip_fade_origin_gate_and_shift_rec_invariants() {
-    assert_eq!(std::mem::size_of::<ShiftRec>(), 64);
+    assert_eq!(std::mem::size_of::<ShiftRec>(), 48);
+    // ShiftRec deduplicated origin side-table preserves bit-exact [f32; 4] including -0.0.
+    let mut origins = Vec::new();
+    assert_eq!(super::intern_shift_origin(&mut origins, [0.0; 4]), 0);
+    assert!(origins.is_empty());
+    let neg_zero = [-0.0f32, 0.0, 0.0, 0.0];
+    let id_nz = super::intern_shift_origin(&mut origins, neg_zero);
+    assert_eq!(id_nz, 1, "-0.0 must not collapse onto +0.0 sentinel 0");
+    assert_eq!(super::resolve_shift_origin(&origins, id_nz).map(f32::to_bits), neg_zero.map(f32::to_bits));
+    let o1 = [12.5, -240.25, 12.5, -240.25];
+    let id1 = super::intern_shift_origin(&mut origins, o1);
+    assert_eq!(id1, 2);
+    assert_eq!(super::intern_shift_origin(&mut origins, o1), id1, "identical origin deduplicates");
+    assert_eq!(super::resolve_shift_origin(&origins, id1).map(f32::to_bits), o1.map(f32::to_bits));
     let existing = ANY_SEEN | SHIFT_VIS | SHIFT_OFF | INNER_CLIP | INNER_HOVER | CLIP_HIT | HAS_HIT
         | HAS_LAYER | INNER_ROUND | HAS_TEXT_FADE | SELF_LAYER;
     assert_eq!(existing & INNER_GROUP_HIDDEN, 0);

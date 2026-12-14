@@ -485,7 +485,8 @@ impl RuntimeCore {
                 flush_open_span(&mut open, &mut best, &mut best_len);
                 continue;
             }
-            let (i0, i1) = (now.inst[0] as usize, now.inst[1] as usize);
+            let now_inst = now.inst(&k.rec_extras);
+            let (i0, i1) = (now_inst[0] as usize, now_inst[1] as usize);
             if i1 < i0 {
                 flush_open_span(&mut open, &mut best, &mut best_len);
                 continue;
@@ -545,8 +546,8 @@ impl RuntimeCore {
             let now_self_layer = (k.shift[i].flags & shift::SELF_LAYER) != 0;
             let was_self_layer = (was_shift.flags & shift::SELF_LAYER) != 0;
             if depth < MAX_SPAN_WALK_DEPTH
-                && now.capture_slot == 0
-                && was.capture_slot == 0
+                && now.capture_slot() == 0
+                && was.capture_slot() == 0
                 && now_self_layer == was_self_layer
                 && exported_inh_exact_eq(self, i, o)
                 && let Some(first_child) = self.first_paint_child(tree_order, Some(i), n)
@@ -560,7 +561,7 @@ impl RuntimeCore {
                         let child_end_limit = frame
                             .layer_end_limit
                             .min(i1.saturating_sub(opened_layers))
-                            .min((was.inst[1] as usize).saturating_sub(opened_layers));
+                            .min((was.inst_end(&k.prev_rec_extras) as usize).saturating_sub(opened_layers));
                         stack[depth] = WalkFrame {
                             node: first_child,
                             parent_end: end,
@@ -576,16 +577,17 @@ impl RuntimeCore {
                     // Compare up to `MAX_ANCESTOR_BOX_INSTANCES` pre-child instances (for example a
                     // 1-quad panel background) directly so clean containers do not fracture
                     // contiguous sibling spans into sub-32 fragments.
-                    let child_inst0 = k.recs[first_child].inst[0] as usize;
+                    let child_inst0 = k.recs[first_child].inst_start as usize;
                     let own_len = child_inst0.saturating_sub(i0);
                     if own_len > 0 {
+                        let was_inst = was.inst(&k.prev_rec_extras);
                         let own_c1 = child_inst0.saturating_add(coord_shift);
                         if own_len <= MAX_ANCESTOR_BOX_INSTANCES
                             && i0 >= last_accepted_end
                             && child_inst0 <= i1
                             && child_inst0 <= frame.layer_end_limit
-                            && (was.inst[0] as usize) == i0
-                            && child_inst0 <= (was.inst[1] as usize)
+                            && (was_inst[0] as usize) == i0
+                            && child_inst0 <= (was_inst[1] as usize)
                             && own_c1 <= u32::MAX as usize
                             && !hits_excluded(c0, own_c1)
                             && let (Some(cur_own), Some(prev_own)) = (
@@ -671,7 +673,7 @@ impl RuntimeCore {
         let k = &self.paint.keep;
         let post_base_start = post_comp_start - inserted;
         let post_base_cap = if k.has_lifted {
-            k.recs.first().map_or(0, |r| r.inst[1] as usize)
+            k.recs.first().map_or(0, |r| r.inst_end(&k.rec_extras) as usize)
         } else {
             base_len
         };

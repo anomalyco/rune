@@ -15,7 +15,7 @@ fn painted_source(tree: &types::TreeState, paint: &paint_state::PaintState, i: u
     };
     let rect = *paint.drawn.get(built(i)?)?;
     let parent = tree.nodes[i].parent().and_then(built);
-    let clip = screen_clip_of(parent, &paint.inh_scratch, &paint.inh_clips, &paint.inh_cold, &paint.turn_scratch);
+    let clip = screen_clip_of(parent, &paint.inh_scratch, &paint.inh_mods, &paint.inh_clips, &paint.inh_cold, &paint.turn_scratch);
     Some((rect, clip.map(|v| v / scale)))
 }
 
@@ -224,7 +224,7 @@ impl tracks::MotionState {
                         .and_then(|&k| paint.inh_scratch.get(k))
                         .map_or((1.0, [0.0; 2], [0.0; 2]), |h| {
                             let c = paint.inh_cold_of(h);
-                            (h.scale, c.anchor, c.anchor_to)
+                            (paint.inh_mod_of(h).scale, c.anchor, c.anchor_to)
                         })
                 };
                 let source = from_parent_inh.map_or([0.0; 2], |h| {

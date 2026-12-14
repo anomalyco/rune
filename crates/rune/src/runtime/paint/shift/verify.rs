@@ -17,7 +17,7 @@ pub(in crate::runtime::paint::keep) fn check_shifted(rt: &mut RuntimeCore, r: us
 
     if plan.mode == ShiftMode::Offscreen {
         for (rg, name) in [
-            (now.inst, "instances"),
+            (now.inst(&k.rec_extras), "instances"),
             (now.hits(&k.rec_extras), "hits"),
             (now.wheel(&k.rec_extras), "wheel hits"),
             (now.overlay(&k.rec_extras), "overlay hits"),
@@ -30,8 +30,8 @@ pub(in crate::runtime::paint::keep) fn check_shifted(rt: &mut RuntimeCore, r: us
         // Each instance against its shifted twin, one at a time: a list of them would be a heap
         // allocation in every scroll frame of a debug build (`tests/alloc.rs`).
         let prev_inst = prev_paint_slices(&rt.paint, was).instances;
-        let was_slice = rt.resampled_was_instances_for_shift(o, k.end[r] as usize - r, was.inst[0], prev_inst);
-        if !layers::instances_match_shifted(&rt.instances[range(now.inst)], was_slice.as_deref().unwrap_or(prev_inst), &plan) { differ.push("instances"); }
+        let was_slice = rt.resampled_was_instances_for_shift(o, k.end[r] as usize - r, was.inst_start, prev_inst);
+        if !layers::instances_match_shifted(&rt.instances[range(now.inst(&k.rec_extras))], was_slice.as_deref().unwrap_or(prev_inst), &plan) { differ.push("instances"); }
         rt.check_kept_hits(now, was, &mut differ, |r1, r2| near_rect(r1, shift_hit(r2, &plan), r2, exact_y));
     }
     let len = k.end[r] as usize - r;

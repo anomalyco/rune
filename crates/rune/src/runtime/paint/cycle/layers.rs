@@ -127,12 +127,13 @@ impl paint_state::PaintState {
                 return;
             }
             let inh = self.inh_scratch[j];
-            if node_blocks_cycle(m) || inh.in_cache() || inh.skip_paint() || inh.turn != 0 || self.inh_cold_of(&inh).blur != 0.0 {
+            let im = self.inh_mod_of(&inh);
+            if node_blocks_cycle(m) || inh.in_cache() || inh.skip_paint() || im.turn != 0 || self.inh_cold_of(&inh).blur != 0.0 {
                 self.keep.cycles.note_missed("a cycle in a layer");
                 return;
             }
             let op_scale = inh.opacity / oc.painted_v;
-            let hit_scale = if inh.hit_opacity == inh.opacity { op_scale } else { inh.hit_opacity / oc.painted_v };
+            let hit_scale = if im.hit_opacity == inh.opacity { op_scale } else { im.hit_opacity / oc.painted_v };
             if !op_scale.is_finite() || !hit_scale.is_finite() { return; }
             if !inh.anchor_hidden() {
                 let shown = inh.opacity > 0.001;
@@ -180,7 +181,8 @@ impl paint_state::PaintState {
             SlotKind::Layer { at: start, end: before, rect: oc.rect }
         };
         let root_inh = self.inh_scratch[oc.node];
-        let hit_scale = if root_inh.hit_opacity == root_inh.opacity { oc.opacity_scale } else { root_inh.hit_opacity / oc.painted_v };
+        let root_hit_op = self.inh_mod_of(&root_inh).hit_opacity;
+        let hit_scale = if root_hit_op == root_inh.opacity { oc.opacity_scale } else { root_hit_op / oc.painted_v };
         if !hit_scale.is_finite() { return; }
         let rewind_exact = !has_rewind_target
             || (oc.opacity_scale == 1.0

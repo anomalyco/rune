@@ -1,0 +1,244 @@
+//! Stationary slack-width text leaf reuse (`ddx == 0.0`, `cur_drawn[2] != old_drawn[2]`):
+//! validates pure transparent LTR `Align::Start` un-elided text leaves and computes bit-exact
+//! snapped `ShiftRec::{bounds, cull}` matching `shift::note_painted`.
+
+use super::*;
+
+#[derive(Clone, Copy)]
+pub(in crate::runtime::paint::keep) struct SlackTextPatch {
+    pub(super) new_drawn_w: f32,
+    pub(super) new_bounds: [f32; 4],
+    pub(super) new_cull: [f32; 4],
+    pub(super) inst_bounds: Option<[f32; 4]>,
+}
+
+/// Validates stationary slack-width reuse for a single pure transparent LTR `Align::Start`
+/// un-elided text leaf, returning bit-exact snapped `ShiftRec::{bounds, cull}` matching
+/// `shift::note_painted` and the actual emitted instance reach bounds.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn check_slack_text_leaf(
+    rt: &RuntimeCore,
+    i: usize,
+    r: PaintRec,
+    sr: shift::ShiftRec,
+    p0: &rune_motion::Presented,
+    rect_pt0: [f32; 4],
+    old_drawn0: [f32; 4],
+    cur_drawn0: [f32; 4],
+    sr0: [f32; 4],
+    pinh: &Inh,
+    pcold: &InhCold,
+    old_ent_sp: Option<pixel_snap::Parent>,
+    s: f32,
+) -> Option<SlackTextPatch> {
+    if (r.range_mask & RANGE_HIT_ANY) != 0
+        || (sr.flags & shift::ANY_SEEN) == 0
+        || !r.layout_vis()
+        || (sr.flags
+            & (shift::HAS_LAYER
+                | shift::SELF_LAYER
+                | shift::INNER_ROUND
+                | shift::HAS_TEXT_FADE
+                | shift::HAS_UNBOXED_SHAPE
+                | shift::HAS_OUTLINE_GLYPH))
+            != 0
+        || cur_drawn0[2] <= 0.0
+        || old_drawn0[2] <= 0.0
+        || r.text_elided()
+    {
+        return None;
+    }
+    let n = &rt.tree.nodes[i];
+    if n.input.is_some()
+        || n.scroll.is_some()
+        || n.material.is_some()
+        || n.native_view.is_some()
+        || n.vis_flags.cache()
+        || n.vis_flags.raise()
+        || n.vis_flags.hover_group()
+        || n.focus.get().is_some()
+        || !n.in_flow()
+        || n.vis.fill.a != 0.0
+        || n.vis.border_width() > 0.0
+        || n.vis.hover().a != 0.0
+        || n.vis.press().a != 0.0
+        || n.vis.cold.get().is_some()
+        || n.elided.is_some()
+        || n.flow() != crate::el::Flow::Ltr
+    {
+        return None;
+    }
+    let (Some(spec), Some(laid)) = (n.text(), n.text_layout()) else {
+        return None;
+    };
+    if spec.wrap
+        || spec.truncate_fade
+        || spec.align != crate::el::Align::Start
+        || !matches!(laid, TextLayout::Single(_) | TextLayout::Custom(_))
+    {
+        return None;
+    }
+    let flow = laid.view();
+    if flow.flow() != crate::el::Flow::Ltr {
+        return None;
+    }
+    if let Some(tc) = spec.cold.get()
+        && (tc.live.is_some()
+            || !tc.line_fills.is_empty()
+            || !tc.line_layouts.is_empty()
+            || tc.text_path.is_some()
+            || tc.text_columns.is_active()
+            || tc.text_indent < 0.0
+            || tc.trailing_last_line.is_some()
+            || tc.positioned.is_some()
+            || !tc.inline_boxes.is_empty()
+            || !tc.inline_anchors.is_empty()
+            || !tc.line_widgets.is_empty()
+            || tc
+                .blocks
+                .iter()
+                .any(|&b| b != crate::edit::Block::Paragraph))
+    {
+        return None;
+    }
+    let raw_ins = rt.tree.tables.node_inset(n);
+    let ins_x = (raw_ins[0] + raw_ins[2]) * s;
+    let full_w = flow.full_width();
+    let laid_out = (n.local.w - raw_ins[0] - raw_ins[2]).max(0.0) * s;
+    let old_box_w = (old_drawn0[2] * s - ins_x).max(0.0);
+    let new_box_w = (cur_drawn0[2] * s - ins_x).max(0.0);
+    if full_w > 0.0 && (laid_out <= 0.0 || full_w > laid_out.min(old_box_w).min(new_box_w)) {
+        return None;
+    }
+    if rt.paint.pixel_snap.node_gliding(n.id)
+        || old_ent_sp.is_some_and(|sp| sp.left_moving())
+        || pcold.snap_parent.is_some_and(|sp| sp.left_moving())
+    {
+        return None;
+    }
+    let rx = pixel_snap::quantize_px(pinh.rigid[0] * s);
+    let ry = inh::quantize_rigid_y(
+        pinh.rigid[1],
+        pcold.scroll_rigid_err,
+        pcold.snap_phase,
+        pcold.snap_phase_err,
+        s,
+    );
+    let eff = [(rx + 0.5).floor(), (ry + 0.5).floor()];
+    let r_paint_exact = if pcold.in_scroll {
+        let mut raw_edges = p0.rect.edges();
+        raw_edges[0] += pinh.dx;
+        raw_edges[2] += pinh.dx;
+        raw_edges[1] += pinh.dy;
+        raw_edges[3] += pinh.dy;
+        let row_h = rt.paint.row_h_at(i);
+        if row_h >= 0.0 {
+            raw_edges[3] = raw_edges[1] + row_h;
+        }
+        let sp = crate::runtime::paint::build::scroll_pose::resolve_scroll_pose_y(
+            &rt.scene,
+            n.id,
+            None,
+            sr0,
+            raw_edges.map(|v| grid(v, s) * s),
+            [pinh.dx, pinh.dy],
+            row_h,
+            n.vis.origin,
+            [None, None],
+            [n.local.w, n.local.h],
+            [0.0; 2],
+            pinh,
+            1.0,
+            pcold,
+            ry,
+            None,
+            1.0,
+            1.0,
+            true,
+            false,
+            false,
+            s,
+        );
+        sp.r_paint_exact
+    } else {
+        sr0
+    };
+    let old_r_paint_exact = [
+        r_paint_exact[0],
+        r_paint_exact[1],
+        grid(old_drawn0[0] + old_drawn0[2], s) * s,
+        r_paint_exact[3],
+    ];
+    let (old_r, _) = pixel_snap::snap_with_shift(
+        old_r_paint_exact,
+        [0.0; 4],
+        [rx, ry],
+        eff,
+        old_ent_sp.map(|sp| sp.rest()),
+        |_, _| 0.0,
+    );
+    let (new_r, _) = pixel_snap::snap_with_shift(
+        r_paint_exact,
+        [0.0; 4],
+        [rx, ry],
+        eff,
+        pcold.snap_parent.map(|sp| sp.rest()),
+        |_, _| 0.0,
+    );
+    if old_r[0].to_bits() != new_r[0].to_bits()
+        || old_r[1].to_bits() != new_r[1].to_bits()
+        || old_r[3].to_bits() != new_r[3].to_bits()
+    {
+        return None;
+    }
+
+    // Recompute ShiftRec::{cull, bounds} bit-identically to `shift::note_painted`.
+    let bleed = spec.paint_bleed_pt() * s;
+    let m = pcold.blur * s * 3.0 + bleed + 2.0;
+    let new_cull = [sr0[0] - m, sr0[1] - m, sr0[2] + m, sr0[3] + m];
+    let mut new_bounds = shift::union_bounds(
+        new_cull,
+        [
+            new_r[0].min(new_r[2]),
+            new_r[1].min(new_r[3]),
+            new_r[0].max(new_r[2]),
+            new_r[1].max(new_r[3]),
+        ],
+    );
+    new_bounds = shift::union_bounds(new_bounds, rect_pt0.map(|v| v * s));
+    let em = spec
+        .spans
+        .iter()
+        .filter_map(|sp| sp.size)
+        .fold(spec.style.size.max(spec.style.line_px()), f32::max);
+    let pad = 2.0 * em * s + 2.0 + bleed;
+    let full_h = text_height(spec, flow, s);
+    let tb = [
+        new_r[0].min(new_r[2] - full_w) - pad,
+        new_r[1].min(new_r[3] - full_h) - pad,
+        new_r[2].max(new_r[0] + full_w) + pad,
+        new_r[3].max(new_r[1] + full_h) + pad,
+    ];
+    new_bounds = shift::union_bounds(new_bounds, tb);
+
+    let k = &rt.paint.keep;
+    let prev_inst = r.inst(&k.prev_rec_extras);
+    let mut inst_bounds: Option<[f32; 4]> = None;
+    for q in &k.instances[prev_inst[0] as usize..prev_inst[1] as usize] {
+        if q.params[1] == crate::render::KIND_LAYER_END {
+            continue;
+        }
+        let rq = shift::reach(q);
+        new_bounds = shift::union_bounds(new_bounds, rq);
+        inst_bounds = Some(match inst_bounds {
+            Some(b) => shift::union_bounds(b, rq),
+            None => rq,
+        });
+    }
+    Some(SlackTextPatch {
+        new_drawn_w: cur_drawn0[2],
+        new_bounds,
+        new_cull,
+        inst_bounds,
+    })
+}

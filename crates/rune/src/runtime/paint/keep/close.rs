@@ -44,7 +44,7 @@ impl RuntimeCore {
                 },
             );
         }
-        let start = self.paint.keep.recs[i].inst[0] as usize;
+        let start = self.paint.keep.recs[i].inst_start as usize;
         let layout_vis = shift_node.is_some_and(|info| compute_layout_vis(self, i, info, node_unquantized_tri, start));
         let missed = self.text.atlas.missed();
         let k = &mut self.paint.keep;
@@ -85,8 +85,12 @@ impl RuntimeCore {
         // inline images) clear `keep`; clipped text lines outside `cull_rect_px` are tracked in
         // `RetainedKeepState` without poisoning ancestor row/stack chains.
         if k.retained.take_node_unpainted() { ok = false; }
-        k.recs[i].keep &= ok;
+        let keep_ok = k.recs[i].keep() && ok;
+        k.recs[i].set_keep(keep_ok);
         k.recs[i].set_layout_vis(layout_vis);
+        if self.tree.nodes[i].elided.is_some() {
+            k.recs[i].set_text_elided(true);
+        }
     }
 
     /// Closes the records of the open subtrees node `next`'s parent isn't inside (all of them
@@ -114,7 +118,7 @@ impl RuntimeCore {
                     scan::unmark_after(&mut self.paint.keep, owner, start, owner_slot, layer_opacity);
                 } else if self.instances.len() != before + 1 {
                     // A cached scope elided or replaced what it drew.
-                    self.paint.keep.recs[owner].keep = false;
+                    self.paint.keep.recs[owner].set_keep(false);
                 }
             }
             self.paint.keep.open.pop();
@@ -122,8 +126,8 @@ impl RuntimeCore {
             let k = &mut self.paint.keep;
             let (pages_end, images_end) = (k.pages.len() as u32, k.images.len() as u32);
             let rec = &mut k.recs[r];
-            rec.inst[1] = self.instances.len() as u32;
-            rec.glyphs = (*glyph_count as u32) - open_start.glyphs;
+            let inst_end = self.instances.len() as u32;
+            let glyphs = (*glyph_count as u32) - open_start.glyphs;
             rec.store_ranges(&mut k.rec_extras, [
                 [open_start.hits, self.hit.hits.len() as u32],
                 [open_start.wheel, self.hit.wheel_hits.len() as u32],
@@ -132,10 +136,10 @@ impl RuntimeCore {
                 [open_start.drop, self.hit.drop_hits.len() as u32],
                 [open_start.pages, pages_end],
                 [open_start.images, images_end],
-            ]);
+            ], glyphs, inst_end);
             let closed = *rec;
             if let Some(p) = self.tree.nodes[r].parent() {
-                k.recs[p].keep &= closed.keep;
+                if !closed.keep() { k.recs[p].set_keep(false); }
                 if !closed.layout_vis() { k.recs[p].set_layout_vis(false); }
                 shift::fold_into_parent(&self.tree.nodes, &mut k.shift, closed, r, p);
             }
@@ -158,6 +162,7 @@ impl RuntimeCore {
             k.commit_pass_telemetry();
             k.recs.clear();
             k.rec_extras.clear();
+            k.shift_origins.clear();
             k.cur_max_id = 0;
             k.cur_nodes_gen = None;
             return;
