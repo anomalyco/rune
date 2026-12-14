@@ -27,6 +27,8 @@ pub mod zip;
 #[cfg(test)]
 mod compact_tests;
 #[cfg(test)]
+mod so_tests;
+#[cfg(test)]
 mod tests;
 
 use std::fmt;
@@ -36,6 +38,7 @@ use crate::args::usage_fmt;
 
 pub use cli::{AndroidBuildArgs, AndroidCommand, AndroidRunArgs};
 pub(crate) use cli::{ANDROID_HELP, parse_android};
+pub use so::StripMode;
 
 /// Supported Android native ABIs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]

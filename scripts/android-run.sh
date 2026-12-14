@@ -9,8 +9,11 @@
 #   --minify                     Shrink/optimize DEX with R8 (falls back to d8 if unavailable)
 #   --proguard-rules <file>      Extra R8/ProGuard keep rules file (repeatable)
 #   --compact                    Shorthand enabling --compress-native-libs and --minify
-#   --keep-debug-symbols         Keep DWARF debug symbols in the packaged .so instead of
-#                                stripping the staged copy with llvm-strip --strip-debug
+#   --strip <none|debuginfo|symbols>
+#                                Native .so strip mode for the packaged APK (default: debuginfo;
+#                                symbols runs llvm-strip --strip-all, none keeps symbols)
+#   --keep-debug-symbols         Shorthand for --strip none; keep DWARF debug symbols in the
+#                                packaged .so instead of stripping the staged copy
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -20,6 +23,7 @@ CARGO_PROFILE_ARGS=()
 ABI="x86_64"
 COMPRESS_NATIVE_LIBS=0
 MINIFY=0
+STRIP_MODE=""
 KEEP_DEBUG_SYMBOLS=0
 USER_PROGUARD_RULES=()
 EXAMPLE_DIR="examples/android-hello"
@@ -43,6 +47,15 @@ while [ "$#" -gt 0 ]; do
       COMPRESS_NATIVE_LIBS=1
       MINIFY=1
       ;;
+    --strip)
+      if [ "$#" -lt 2 ]; then
+        echo "missing value for --strip" >&2
+        exit 2
+      fi
+      shift
+      STRIP_MODE="$1"
+      ;;
+    --strip=*) STRIP_MODE="${1#--strip=}" ;;
     --keep-debug-symbols) KEEP_DEBUG_SYMBOLS=1 ;;
     --proguard-rules)
       if [ "$#" -lt 2 ]; then
@@ -54,7 +67,7 @@ while [ "$#" -gt 0 ]; do
       ;;
     --proguard-rules=*) USER_PROGUARD_RULES+=("${1#--proguard-rules=}") ;;
     --help|-h)
-      sed -n '2,13p' "$0"
+      sed -n '2,16p' "$0"
       exit 0
       ;;
     -*)
@@ -65,6 +78,24 @@ while [ "$#" -gt 0 ]; do
   esac
   shift
 done
+
+if [ -n "$STRIP_MODE" ]; then
+  case "$STRIP_MODE" in
+    none|debuginfo|symbols) ;;
+    *)
+      echo "invalid --strip '$STRIP_MODE' (expected none, debuginfo, or symbols)" >&2
+      exit 2
+      ;;
+  esac
+  if [ "$KEEP_DEBUG_SYMBOLS" -eq 1 ] && [ "$STRIP_MODE" != "none" ]; then
+    echo "--keep-debug-symbols conflicts with --strip $STRIP_MODE" >&2
+    exit 2
+  fi
+elif [ "$KEEP_DEBUG_SYMBOLS" -eq 1 ]; then
+  STRIP_MODE="none"
+else
+  STRIP_MODE="debuginfo"
+fi
 
 case "$ABI" in
   arm64-v8a)
@@ -260,7 +291,7 @@ PKG="$(awk -F'"' '/^name[[:space:]]*=/{print $2; exit}' "$ROOT/$EXAMPLE_DIR/Carg
 LIB_STEM="${PKG//-/_}"
 
 echo "Building $PKG ($TARGET, $PROFILE)..."
-if [ "$PROFILE" = "release" ] && [ "$KEEP_DEBUG_SYMBOLS" -eq 1 ]; then
+if [ "$PROFILE" = "release" ] && [ "$STRIP_MODE" = "none" ]; then
   CARGO_PROFILE_RELEASE_STRIP=none cargo build --manifest-path "$ROOT/Cargo.toml" --target "$TARGET" -p "$PKG" ${CARGO_PROFILE_ARGS[@]+"${CARGO_PROFILE_ARGS[@]}"}
 else
   cargo build --manifest-path "$ROOT/Cargo.toml" --target "$TARGET" -p "$PKG" ${CARGO_PROFILE_ARGS[@]+"${CARGO_PROFILE_ARGS[@]}"}
@@ -361,17 +392,21 @@ cp "$OUT"/dex/classes*.dex "$OUT/apk/"
 STAGED_SO="$OUT/apk/lib/$ABI/lib${LIB_STEM}.so"
 OVERSIZED_UNSTRIPPED_SO_BYTES=$((250 * 1024 * 1024))
 UNSTRIPPED_SO_BYTES="$(wc -c < "$SO_PATH" | tr -d '[:space:]')"
-if [ "$KEEP_DEBUG_SYMBOLS" -eq 1 ]; then
+if [ "$STRIP_MODE" = "none" ]; then
   cp "$SO_PATH" "$STAGED_SO"
 else
+  STRIP_FLAG="--strip-debug"
+  if [ "$STRIP_MODE" = "symbols" ]; then
+    STRIP_FLAG="--strip-all"
+  fi
   WAS_STRIPPED=0
   LLVM_STRIP="$NDK_BIN/llvm-strip"
   if [ -x "$LLVM_STRIP" ]; then
-    if "$LLVM_STRIP" --strip-debug -o "$STAGED_SO" "$SO_PATH" && [ -f "$STAGED_SO" ]; then
+    if "$LLVM_STRIP" "$STRIP_FLAG" -o "$STAGED_SO" "$SO_PATH" && [ -f "$STAGED_SO" ]; then
       WAS_STRIPPED=1
     else
       rm -f "$STAGED_SO"
-      echo "warning: llvm-strip --strip-debug failed for $SO_PATH; packaging unstripped $SO_PATH" >&2
+      echo "warning: llvm-strip $STRIP_FLAG failed for $SO_PATH; packaging unstripped $SO_PATH" >&2
       cp "$SO_PATH" "$STAGED_SO"
     fi
   else
