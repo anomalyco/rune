@@ -21,7 +21,7 @@ use objc2_metal::{
 };
 use rune_core::HashSet;
 #[cfg(feature = "metal-wgsl-compiler")]
-use wgpu::naga::{self, valid::{Capabilities, ValidationFlags, Validator}};
+use naga::valid::{Capabilities, ValidationFlags, Validator};
 
 use crate::ray_query::{
     BlasGeometryShape, BufferInfo, STANDARD_MAX_PRIMITIVES, TriangleBuildCheck, align_scratch_size,

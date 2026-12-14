@@ -51,7 +51,10 @@ angle = [
     "dep:wgpu-hal",
     "dep:smallvec",
 ]
-counters = ["wgpu-core?/counters"]
+counters = [
+    "wgpu-types/counters",
+    "wgpu-core?/counters",
+]
 custom = []
 default = [
     "std",

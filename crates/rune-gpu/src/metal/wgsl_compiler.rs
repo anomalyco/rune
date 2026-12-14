@@ -10,8 +10,7 @@ use std::collections::BTreeMap;
 
 use objc2_foundation::NSString;
 use objc2_metal::{MTLCompileOptions, MTLDevice};
-use wgpu::naga::{
-    self,
+use naga::{
     back::{msl, pipeline_constants::process_overrides},
     proc::{BoundsCheckPolicies, BoundsCheckPolicy},
     valid::{Capabilities, ValidationFlags, Validator},

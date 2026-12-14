@@ -11,9 +11,6 @@ use std::collections::BTreeMap;
 use std::num::NonZeroU32;
 use std::sync::Arc;
 
-#[cfg(feature = "metal-wgsl-compiler")]
-use wgpu::naga;
-
 use super::layout::LayoutRaw;
 #[cfg(feature = "metal-wgsl-compiler")]
 use super::layout::{BindGroupLayout, PipelineLayout};
