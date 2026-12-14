@@ -70,6 +70,11 @@ impl LoopSpec {
     pub const fn scale(period: f64, delay: f64, low: f32, high: f32) -> Self {
         Self { period, delay, kind: LoopKind::Scale { low, high }, essential: false, follow_clock: false }
     }
+    /// Turns any element clockwise by `TAU` radians every `period` seconds on top of
+    /// `El::rotate` (or `El::icon_rotation` on an icon leaf via the glyph fast path).
+    ///
+    /// Holds `0.0` under Reduce Motion unless [`Self::essential`] is set, and supports
+    /// [`Self::fps`].
     pub const fn rotation(period: f64) -> Self {
         Self { period, delay: 0.0, kind: LoopKind::Rotation, essential: false, follow_clock: false }
     }
@@ -671,6 +676,17 @@ impl LoopTrack {
         let LoopKind::Sequence(frames) = self.spec.kind else { return None };
         if !frames.moves() || self.amplitude.target() <= 0.0 { return None; }
         self.pose(now, reduced).map(|p| (p.translate, p.rotate))
+    }
+    /// A `Rotation` or `RotationPaced` loop's clockwise turn (radians) now; `None` for other
+    /// kinds or once the element drops the loop (`amplitude.target() <= 0.0`), so commit can
+    /// spring the element's rotation back home.
+    pub fn rotation(&self, now: f64, reduced: bool) -> Option<f32> {
+        if !matches!(self.spec.kind, LoopKind::Rotation | LoopKind::RotationPaced { .. })
+            || self.amplitude.target() <= 0.0
+        {
+            return None;
+        }
+        Some(self.sample(now, reduced))
     }
     pub fn pose(&self, now: f64, reduced: bool) -> Option<Beat> {
         let LoopKind::Sequence(frames) = self.spec.kind else { return None };

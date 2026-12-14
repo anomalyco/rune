@@ -203,16 +203,18 @@ impl MotionState {
         }
     }
 
-    /// Writes each active slide loop's current offset, and each moving sequence's translate
-    /// and rotate (on top of `El::offset` and `El::rotate`), into `scene` before stepping tracks.
+    /// Writes each active slide loop's current offset, each moving sequence's translate and
+    /// rotate (on top of `El::offset` and `El::rotate`), and each non-icon `Rotation` /
+    /// `RotationPaced` loop's turn (on top of `El::rotate`) into `scene` before stepping tracks.
     ///
+    /// Icon leaves keep their glyph `RotationSlot` fast path and do not touch `prop::ROTATION`.
     /// A moving sequence writes while it plays. When it isn't playing it writes only when the
     /// channel's target isn't the pose it holds: a waiting one-shot holds its first beat (so a
     /// change lands there at once), and a finished one rests on its last beat, which is where
     /// commit aims `El::offset` and `El::rotate` (`Sequence::rest`), so later changes spring. A
     /// repeating sequence that hasn't started holds its first beat, its rest too. A dropped
-    /// sequence writes nothing, and commit springs the element home. A channel a live binding
-    /// owns (`El::live_offset`, `El::live_rotation`) is left alone.
+    /// sequence or rotation loop writes nothing, and commit springs the element home. A channel a
+    /// live binding owns (`El::live_offset`, `El::live_rotation`) is left alone.
     pub(in crate::runtime) fn step_loops_into_scene(
         &self,
         nodes: &[Node],
@@ -242,6 +244,13 @@ impl MotionState {
                     set_sequence_prop(scene, *id, prop::OFFSET, offset, playing);
                 }
                 if !live(crate::live::Property::Rotation) {
+                    set_sequence_prop(scene, *id, prop::ROTATION, n.vis.rotate + turn, playing);
+                }
+            } else if n.vis.icon.is_none()
+                && let Some(turn) = track.rotation(now, reduced_motion)
+            {
+                let playing = track.active(now) && !track.held(reduced_motion);
+                if !n.live.iter().any(|b| b.property == crate::live::Property::Rotation) {
                     set_sequence_prop(scene, *id, prop::ROTATION, n.vis.rotate + turn, playing);
                 }
             }
