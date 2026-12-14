@@ -1,0 +1,1 @@
+- Preserve `IN_WHOLE_ROWS` during plain same-slot reuse, make roving `focus_group` Tab-order resolution single-pass, cache per-line geometry for repeated text/span-box decorations, and skip redundant Metal non-volatile promotion while marking idle/unfocused retained damage volatile.

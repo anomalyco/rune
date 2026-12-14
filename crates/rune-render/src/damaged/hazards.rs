@@ -451,7 +451,7 @@ fn blur_hits_rects(
 
 /// Non-in-place hazard snapshot captured when the retained damage texture was drawn whole (with
 /// `prefix` and blur indices kept current across committed partial frames).
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct RetainedHazards {
     pub blurs: Vec<BlurHazard>,
     pub layers: Vec<LayerHazard>,
@@ -464,6 +464,27 @@ pub struct RetainedHazards {
     /// Smallest instance index mutated by any partial frame since `pyramid_epoch` was captured
     /// (`usize::MAX` while the entire prefix through the last blur has stayed byte-identical).
     pub pyramid_dirty_from: usize,
+    /// Tracks whether the retained texture was explicitly marked `Volatile` so hot-path promotion
+    /// skips redundant Metal FFI while already `NonVolatile`.
+    #[doc(hidden)]
+    pub volatile: std::sync::atomic::AtomicBool,
+}
+
+impl Clone for RetainedHazards {
+    fn clone(&self) -> Self {
+        Self {
+            blurs: self.blurs.clone(),
+            layers: self.layers.clone(),
+            srgb_blend: self.srgb_blend,
+            fade_stops: self.fade_stops,
+            prefix: self.prefix.clone(),
+            pyramid_epoch: self.pyramid_epoch,
+            pyramid_dirty_from: self.pyramid_dirty_from,
+            volatile: std::sync::atomic::AtomicBool::new(
+                self.volatile.load(std::sync::atomic::Ordering::Relaxed),
+            ),
+        }
+    }
 }
 
 impl Default for RetainedHazards {
@@ -476,6 +497,7 @@ impl Default for RetainedHazards {
             prefix: Vec::new(),
             pyramid_epoch: None,
             pyramid_dirty_from: usize::MAX,
+            volatile: std::sync::atomic::AtomicBool::new(false),
         }
     }
 }

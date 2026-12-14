@@ -343,6 +343,7 @@ impl TextSystem {
         let mut span_index: Option<StrikeSpanIndex> = None;
         let mut line_cache: FxHashMap<usize, StrikeLine> = FxHashMap::default();
         let multi = ranges.len() > 1;
+        let mut box_cache = multi.then(super::cursor::RangeBoxCache::default);
         for &(s_start, s_end, sc) in ranges {
             let (a, b) = (s_start as usize, s_end as usize);
             if a >= b {
@@ -362,7 +363,10 @@ impl TextSystem {
                 }
             });
             let color = span_color.unwrap_or(default_color);
-            let boxes = range_boxes(layout, a, b, false);
+            let boxes = match box_cache.as_mut() {
+                Some(bc) => bc.range_boxes(layout, 0, a, b),
+                None => range_boxes(layout, a, b, false),
+            };
             let use_cache = multi || boxes.len() > 1;
             for (bb, line_idx) in boxes {
                 if !lines.contains(&line_idx) {
@@ -429,13 +433,13 @@ fn seek_cursor<T>(slice: &[T], cursor: &mut usize, kind: Visit, before: impl Fn(
 }
 
 /// Sorted interval table with prefix-max right endpoints and a monotonic cursor.
-struct IntervalIndex<T, P> {
+pub(super) struct IntervalIndex<T, P> {
     entries: Vec<(T, P)>,
     cursor: usize,
 }
 
 impl<T, P: Copy> IntervalIndex<T, P> {
-    fn new(
+    pub(super) fn new(
         mut entries: Vec<(T, P)>, sorted: bool, mut cmp: impl FnMut(&T, &T) -> std::cmp::Ordering,
         init_max: P, mut max_p: impl FnMut(P, P) -> P,
     ) -> Self {
@@ -450,12 +454,12 @@ impl<T, P: Copy> IntervalIndex<T, P> {
         Self { entries, cursor: 0 }
     }
 
-    fn seek(&mut self, kind: Visit, before: impl Fn(P) -> bool) -> &[(T, P)] {
+    pub(super) fn seek(&mut self, kind: Visit, before: impl Fn(P) -> bool) -> &[(T, P)] {
         let first = seek_cursor(&self.entries, &mut self.cursor, kind, |(_, p)| before(*p));
         &self.entries[first..]
     }
 
-    fn partition_from(&self, kind: Visit, before: impl Fn(P) -> bool) -> &[(T, P)] {
+    pub(super) fn partition_from(&self, kind: Visit, before: impl Fn(P) -> bool) -> &[(T, P)] {
         let first = self.entries.partition_point(|(_, p)| {
             count_visit(kind);
             before(*p)
@@ -463,7 +467,7 @@ impl<T, P: Copy> IntervalIndex<T, P> {
         &self.entries[first..]
     }
 
-    fn all(&self) -> &[(T, P)] {
+    pub(super) fn all(&self) -> &[(T, P)] {
         &self.entries
     }
 }
@@ -691,22 +695,22 @@ impl StrikeSpanIndex {
 }
 
 #[derive(Clone, Copy)]
-enum Visit { DecoRing, StrikeItem, StrikeSpan, HighlightRun }
+pub(super) enum Visit { DecoRing, StrikeItem, StrikeSpan, HighlightRun, StyledRun, SpanBoxRun }
 
 #[cfg(test)]
 thread_local! {
-    static VISITS: [std::cell::Cell<usize>; 4] = const { [
-        std::cell::Cell::new(0), std::cell::Cell::new(0),
-        std::cell::Cell::new(0), std::cell::Cell::new(0),
+    static VISITS: [std::cell::Cell<usize>; 6] = const { [
+        std::cell::Cell::new(0), std::cell::Cell::new(0), std::cell::Cell::new(0),
+        std::cell::Cell::new(0), std::cell::Cell::new(0), std::cell::Cell::new(0),
     ] };
 }
 
 #[cfg(test)]
 #[inline]
-fn count_visit(kind: Visit) { VISITS.with(|v| { let c = &v[kind as usize]; c.set(c.get() + 1); }); }
+pub(super) fn count_visit(kind: Visit) { VISITS.with(|v| { let c = &v[kind as usize]; c.set(c.get() + 1); }); }
 #[cfg(not(test))]
 #[inline]
-fn count_visit(_: Visit) {}
+pub(super) fn count_visit(_: Visit) {}
 
 #[cfg(test)]
 fn add_deco_ring_visits(n: usize) { VISITS.with(|v| v[0].set(v[0].get() + n)); }
@@ -716,6 +720,10 @@ fn take_deco_ring_visits() -> usize { VISITS.with(|v| v[0].replace(0)) }
 fn take_strike_visits() -> (usize, usize) { VISITS.with(|v| (v[1].replace(0), v[2].replace(0))) }
 #[cfg(test)]
 fn take_highlight_run_visits() -> usize { VISITS.with(|v| v[3].replace(0)) }
+#[cfg(test)]
+pub(super) fn take_styled_run_visits() -> usize { VISITS.with(|v| v[4].replace(0)) }
+#[cfg(test)]
+pub(super) fn take_span_box_run_visits() -> usize { VISITS.with(|v| v[5].replace(0)) }
 
 #[cfg(test)]
 #[path = "decorations_tests.rs"]

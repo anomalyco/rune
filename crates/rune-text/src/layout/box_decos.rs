@@ -1,6 +1,270 @@
 //! Backgrounds, borders and per-corner radii for padded [`SpanBox`] ranges.
 use crate::*;
 
+use super::cursor::RangeBoxCache;
+use super::decorations::{IntervalIndex, Visit, count_visit};
+
+#[cfg(test)]
+thread_local! {
+    static SPAN_BOX_CLUSTER_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+#[cfg(test)]
+#[inline]
+fn count_span_box_cluster_visit() { SPAN_BOX_CLUSTER_VISITS.with(|c| c.set(c.get() + 1)); }
+#[cfg(not(test))]
+#[inline]
+fn count_span_box_cluster_visit() {}
+#[cfg(test)]
+pub(crate) fn take_span_box_cluster_visits() -> usize {
+    SPAN_BOX_CLUSTER_VISITS.with(|c| c.replace(0))
+}
+
+struct SpanBoxCluster {
+    start: usize,
+    end: usize,
+    max_end: usize,
+    cx: f32,
+    adv: f32,
+    order: u32,
+}
+
+struct SpanBoxRunEntry {
+    start: usize,
+    end: usize,
+    x0: f32,
+    adv: f32,
+    ry0: f32,
+    ry1: f32,
+    rtl: bool,
+    clusters: Vec<SpanBoxCluster>,
+}
+
+struct SpanBoxLine {
+    inline_boxes: FxHashMap<u64, parley::PositionedInlineBox>,
+    runs: IntervalIndex<SpanBoxRunEntry, usize>,
+}
+
+struct FragmentScan {
+    lead_box: Option<(f32, f32)>,
+    trail_box: Option<(f32, f32)>,
+    min_y: f32,
+    max_y: f32,
+    any_min_y: f32,
+    any_max_y: f32,
+    frag_start: usize,
+    frag_end: usize,
+    left_cl: Option<(f32, u32, usize, bool)>,
+    right_cl: Option<(f32, u32, usize)>,
+}
+
+impl FragmentScan {
+    fn empty() -> Self {
+        Self {
+            lead_box: None,
+            trail_box: None,
+            min_y: f32::INFINITY,
+            max_y: f32::NEG_INFINITY,
+            any_min_y: f32::INFINITY,
+            any_max_y: f32::NEG_INFINITY,
+            frag_start: usize::MAX,
+            frag_end: 0,
+            left_cl: None,
+            right_cl: None,
+        }
+    }
+
+    #[inline]
+    fn record_cluster(
+        &mut self,
+        range: std::ops::Range<usize>,
+        gx: (f32, f32),
+        cr: std::ops::Range<usize>,
+        pos: (f32, f32),
+        meta: (u32, bool),
+    ) {
+        let (a, b) = (range.start, range.end);
+        let (gx0, gx1) = gx;
+        let (cx, adv) = pos;
+        let (order, run_rtl) = meta;
+        let hit = if adv > 0.0 {
+            cx + adv > gx0 + 1e-3 && cx < gx1 - 1e-3
+        } else {
+            cx >= gx0 - 0.25 && cx <= gx1 + 0.25
+        };
+        if cr.start < b && a < cr.end && hit {
+            let cs = cr.start.max(a);
+            let ce = cr.end.min(b);
+            self.frag_start = self.frag_start.min(cs);
+            self.frag_end = self.frag_end.max(ce);
+            if adv > 0.0 {
+                if self.left_cl.is_none_or(|(lx, lo, _, _)| cx < lx || (cx == lx && order < lo)) {
+                    self.left_cl = Some((cx, order, cs, run_rtl));
+                }
+                let cx1 = cx + adv;
+                if self.right_cl.is_none_or(|(rx, ro, _)| cx1 > rx || (cx1 == rx && order >= ro)) {
+                    self.right_cl = Some((cx1, order, cs));
+                }
+            }
+        }
+    }
+}
+
+impl SpanBoxLine {
+    fn new(line: &parley::Line<'_, Ink>) -> Self {
+        let mut inline_boxes = FxHashMap::default();
+        let mut runs = Vec::new();
+        let (mut sorted, mut prev_start) = (true, 0usize);
+        let mut cl_order = 0u32;
+        for item in line.items() {
+            match item {
+                PositionedLayoutItem::InlineBox(ib) if ib.id & SPAN_BOX != 0 => {
+                    inline_boxes.insert(ib.id, ib);
+                }
+                PositionedLayoutItem::GlyphRun(gr) => {
+                    count_visit(Visit::SpanBoxRun);
+                    let run = gr.run();
+                    let r = run.text_range();
+                    if r.start < prev_start { sorted = false; }
+                    prev_start = r.start;
+                    let fm = run.font_metrics();
+                    let rb = gr.baseline();
+                    let (ry0, ry1) = (rb - fm.ascent, rb + fm.descent.abs());
+                    let rtl = run.is_rtl();
+                    let mut clusters = Vec::new();
+                    if !is_hidden_size(run.font_size()) {
+                        let (mut cl_sorted, mut prev_cs) = (true, 0usize);
+                        let mut cx = gr.offset();
+                        for cl in run.visual_clusters() {
+                            count_span_box_cluster_visit();
+                            let adv = cl.advance();
+                            let cr = cl.text_range();
+                            if cr.start < prev_cs { cl_sorted = false; }
+                            prev_cs = cr.start;
+                            clusters.push(SpanBoxCluster {
+                                start: cr.start,
+                                end: cr.end,
+                                max_end: cr.end,
+                                cx,
+                                adv,
+                                order: cl_order,
+                            });
+                            cl_order = cl_order.wrapping_add(1);
+                            cx += adv;
+                        }
+                        if !cl_sorted {
+                            clusters.sort_unstable_by_key(|c| c.start);
+                        }
+                        let mut max_end = 0usize;
+                        for c in &mut clusters {
+                            max_end = max_end.max(c.end);
+                            c.max_end = max_end;
+                        }
+                    }
+                    runs.push((
+                        SpanBoxRunEntry {
+                            start: r.start,
+                            end: r.end,
+                            x0: gr.offset(),
+                            adv: gr.advance(),
+                            ry0,
+                            ry1,
+                            rtl,
+                            clusters,
+                        },
+                        r.end,
+                    ));
+                }
+                _ => {}
+            }
+        }
+        Self {
+            inline_boxes,
+            runs: IntervalIndex::new(runs, sorted, |a, b| a.start.cmp(&b.start), 0, std::cmp::max),
+        }
+    }
+
+    fn scan(&mut self, ids: (u64, u64), range: std::ops::Range<usize>, gx: (f32, f32)) -> FragmentScan {
+        let (lead_id, trail_id) = ids;
+        let (a, b) = (range.start, range.end);
+        let (gx0, gx1) = gx;
+        let mut s = FragmentScan::empty();
+        s.lead_box = self.inline_boxes.get(&lead_id).map(|ib| (ib.x, ib.width));
+        s.trail_box = self.inline_boxes.get(&trail_id).map(|ib| (ib.x, ib.width));
+        for (run, _) in self.runs.seek(Visit::SpanBoxRun, |max_end| max_end <= a) {
+            if run.start >= b { break; }
+            count_visit(Visit::SpanBoxRun);
+            if a >= run.end { continue; }
+            s.any_min_y = s.any_min_y.min(run.ry0);
+            s.any_max_y = s.any_max_y.max(run.ry1);
+            if run.adv <= 0.0 || (run.x0 + run.adv > gx0 + 1e-3 && run.x0 < gx1 - 1e-3) {
+                s.min_y = s.min_y.min(run.ry0);
+                s.max_y = s.max_y.max(run.ry1);
+                if !run.clusters.is_empty() {
+                    let lo = run.clusters.partition_point(|c| c.max_end <= a);
+                    for cl in &run.clusters[lo..] {
+                        if cl.start >= b { break; }
+                        count_span_box_cluster_visit();
+                        if a >= cl.end { continue; }
+                        s.record_cluster(a..b, gx, cl.start..cl.end, (cl.cx, cl.adv), (cl.order, run.rtl));
+                    }
+                }
+            }
+        }
+        s
+    }
+}
+
+fn scan_span_box_line(
+    line: &parley::Line<'_, Ink>,
+    ids: (u64, u64),
+    range: std::ops::Range<usize>,
+    gx: (f32, f32),
+) -> FragmentScan {
+    let (lead_id, trail_id) = ids;
+    let (a, b) = (range.start, range.end);
+    let (gx0, gx1) = gx;
+    let mut s = FragmentScan::empty();
+    let mut cl_order = 0u32;
+    for item in line.items() {
+        match item {
+            PositionedLayoutItem::InlineBox(ib) if ib.id == lead_id => s.lead_box = Some((ib.x, ib.width)),
+            PositionedLayoutItem::InlineBox(ib) if ib.id == trail_id => s.trail_box = Some((ib.x, ib.width)),
+            PositionedLayoutItem::GlyphRun(gr) => {
+                count_visit(Visit::SpanBoxRun);
+                let run = gr.run();
+                let r = run.text_range();
+                if r.start < b && a < r.end {
+                    let fm = run.font_metrics();
+                    let rb = gr.baseline();
+                    let (ry0, ry1) = (rb - fm.ascent, rb + fm.descent.abs());
+                    s.any_min_y = s.any_min_y.min(ry0);
+                    s.any_max_y = s.any_max_y.max(ry1);
+                    if gr.advance() <= 0.0
+                        || (gr.offset() + gr.advance() > gx0 + 1e-3 && gr.offset() < gx1 - 1e-3)
+                    {
+                        s.min_y = s.min_y.min(ry0);
+                        s.max_y = s.max_y.max(ry1);
+                        if !is_hidden_size(run.font_size()) {
+                            let run_rtl = run.is_rtl();
+                            let mut cx = gr.offset();
+                            for cl in run.visual_clusters() {
+                                count_span_box_cluster_visit();
+                                let adv = cl.advance();
+                                let cr = cl.text_range();
+                                s.record_cluster(a..b, gx, cr, (cx, adv), (cl_order, run_rtl));
+                                cl_order = cl_order.wrapping_add(1);
+                                cx += adv;
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    s
+}
+
 /// Emits one [`PaintedDeco`] per line fragment of each painted [`SpanBoxRun`] in `layout`
 /// (device px, layout top-left at `origin`). Distinct boxes are never merged across adjacent
 /// ranges, and horizontal edges snap cleanly so adjacent chips (such as `from:` + `ada`) meet
@@ -32,6 +296,9 @@ pub fn span_box_decorations_in_lines(
     if span_boxes.is_empty() || lines.is_empty() {
         return;
     }
+    let multi = span_boxes.len() > 1;
+    let mut box_cache = multi.then(RangeBoxCache::default);
+    let mut line_cache: FxHashMap<usize, SpanBoxLine> = FxHashMap::default();
     for (i, sb) in span_boxes.iter().enumerate() {
         if !sb.style.is_painted() {
             continue;
@@ -40,10 +307,14 @@ pub fn span_box_decorations_in_lines(
         if a >= b {
             continue;
         }
-        let boxes = range_boxes(layout, a, b, false);
+        let boxes = match box_cache.as_mut() {
+            Some(bc) => bc.range_boxes(layout, 0, a, b),
+            None => range_boxes(layout, a, b, false),
+        };
         if boxes.is_empty() {
             continue;
         }
+        let use_cache = multi || boxes.len() > 1;
         let lead_id = SPAN_BOX | (i as u64) << 1;
         let trail_id = lead_id | 1;
         let fill = sb.style.bg_color().unwrap_or(Color::TRANSPARENT);
@@ -61,84 +332,32 @@ pub fn span_box_decorations_in_lines(
             let multi_frag_on_line = (bi > 0 && boxes[bi - 1].1 == line_idx)
                 || (bi + 1 < boxes.len() && boxes[bi + 1].1 == line_idx);
             let (mut x0, mut x1) = (gx0, gx1);
-            let mut lead_box = None;
-            let mut trail_box = None;
-            let (mut min_y, mut max_y) = (f32::INFINITY, f32::NEG_INFINITY);
-            let (mut any_min_y, mut any_max_y) = (f32::INFINITY, f32::NEG_INFINITY);
-            let (mut frag_start, mut frag_end) = (usize::MAX, 0usize);
-            let mut left_cl: Option<(f32, usize, bool)> = None;
-            let mut right_cl: Option<(f32, usize)> = None;
-            for item in line.items() {
-                match item {
-                    PositionedLayoutItem::InlineBox(ib) if ib.id == lead_id => lead_box = Some(ib),
-                    PositionedLayoutItem::InlineBox(ib) if ib.id == trail_id => trail_box = Some(ib),
-                    PositionedLayoutItem::GlyphRun(gr) => {
-                        let run = gr.run();
-                        let r = run.text_range();
-                        if r.start < b && a < r.end {
-                            let fm = run.font_metrics();
-                            let rb = gr.baseline();
-                            let (ry0, ry1) = (rb - fm.ascent, rb + fm.descent.abs());
-                            any_min_y = any_min_y.min(ry0);
-                            any_max_y = any_max_y.max(ry1);
-                            if gr.advance() <= 0.0
-                                || (gr.offset() + gr.advance() > gx0 + 1e-3 && gr.offset() < gx1 - 1e-3)
-                            {
-                                min_y = min_y.min(ry0);
-                                max_y = max_y.max(ry1);
-                                if !is_hidden_size(run.font_size()) {
-                                    let run_rtl = run.is_rtl();
-                                    let mut cx = gr.offset();
-                                    for cl in run.visual_clusters() {
-                                        let adv = cl.advance();
-                                        let cr = cl.text_range();
-                                        let hit = if adv > 0.0 {
-                                            cx + adv > gx0 + 1e-3 && cx < gx1 - 1e-3
-                                        } else {
-                                            cx >= gx0 - 0.25 && cx <= gx1 + 0.25
-                                        };
-                                        if cr.start < b && a < cr.end && hit {
-                                            let cs = cr.start.max(a);
-                                            let ce = cr.end.min(b);
-                                            frag_start = frag_start.min(cs);
-                                            frag_end = frag_end.max(ce);
-                                            if adv > 0.0 {
-                                                if left_cl.is_none_or(|(lx, _, _)| cx < lx) {
-                                                    left_cl = Some((cx, cs, run_rtl));
-                                                }
-                                                let cx1 = cx + adv;
-                                                if right_cl.is_none_or(|(rx, _)| cx1 >= rx) {
-                                                    right_cl = Some((cx1, cs));
-                                                }
-                                            }
-                                        }
-                                        cx += adv;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    _ => {}
+            let scan = if use_cache {
+                line_cache
+                    .entry(line_idx)
+                    .or_insert_with(|| SpanBoxLine::new(&line))
+                    .scan((lead_id, trail_id), a..b, (gx0, gx1))
+            } else {
+                scan_span_box_line(&line, (lead_id, trail_id), a..b, (gx0, gx1))
+            };
+            if let Some((lx, lw)) = scan.lead_box {
+                if (lx + lw - gx0).abs() < 1.5 {
+                    x0 = x0.min(lx);
+                } else if (lx - gx1).abs() < 1.5 {
+                    x1 = x1.max(lx + lw);
                 }
             }
-            if let Some(ref lb) = lead_box {
-                if (lb.x + lb.width - gx0).abs() < 1.5 {
-                    x0 = x0.min(lb.x);
-                } else if (lb.x - gx1).abs() < 1.5 {
-                    x1 = x1.max(lb.x + lb.width);
+            if let Some((tx, tw)) = scan.trail_box {
+                if (tx - gx1).abs() < 1.5 {
+                    x1 = x1.max(tx + tw);
+                } else if (tx + tw - gx0).abs() < 1.5 {
+                    x0 = x0.min(tx);
                 }
             }
-            if let Some(tb) = trail_box {
-                if (tb.x - gx1).abs() < 1.5 {
-                    x1 = x1.max(tb.x + tb.width);
-                } else if (tb.x + tb.width - gx0).abs() < 1.5 {
-                    x0 = x0.min(tb.x);
-                }
-            }
-            let (ry0, ry1) = if min_y <= max_y {
-                (min_y, max_y)
-            } else if any_min_y <= any_max_y {
-                (any_min_y, any_max_y)
+            let (ry0, ry1) = if scan.min_y <= scan.max_y {
+                (scan.min_y, scan.max_y)
+            } else if scan.any_min_y <= scan.any_max_y {
+                (scan.any_min_y, scan.any_max_y)
             } else {
                 let m = line.metrics();
                 (m.baseline - size * scale * 0.95, m.baseline + size * scale * 0.25)
@@ -152,15 +371,15 @@ pub fn span_box_decorations_in_lines(
                 continue;
             }
             let lr = line.text_range();
-            let (fs, fe) = if multi_frag_on_line && frag_start < frag_end {
-                (frag_start, frag_end)
+            let (fs, fe) = if multi_frag_on_line && scan.frag_start < scan.frag_end {
+                (scan.frag_start, scan.frag_end)
             } else {
                 (lr.start.max(a), lr.end.min(b))
             };
             let has_start = !sb.style.is_open_start() && fs <= a && a < fe;
             let has_end = !sb.style.is_open_end() && fs < b && b <= fe;
-            let frag_rtl = match (left_cl, right_cl) {
-                (Some((_, lb, l_rtl)), Some((_, rb))) => match lb.cmp(&rb) {
+            let frag_rtl = match (scan.left_cl, scan.right_cl) {
+                (Some((_, _, lb, l_rtl)), Some((_, _, rb))) => match lb.cmp(&rb) {
                     std::cmp::Ordering::Greater => true,
                     std::cmp::Ordering::Less => false,
                     std::cmp::Ordering::Equal => l_rtl,

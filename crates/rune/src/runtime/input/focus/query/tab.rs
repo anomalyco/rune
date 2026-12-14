@@ -38,42 +38,57 @@ impl RuntimeCore {
             .focused_index()
             .filter(|&f| self.tree.nodes[f].focus.order < 0 && self.can_focus(f))
             .and_then(|f| self.focus_group(f).map(|g| (g, f)));
+        struct GroupPick {
+            focused: Option<usize>,
+            selected: Option<usize>,
+            first: usize,
+        }
         let mut order: Vec<(usize, (i32, usize))> = Vec::with_capacity(all.len());
+        let mut group_slots: Option<rustc_hash::FxHashMap<usize, usize>> = None;
+        let mut groups: Vec<(usize, GroupPick)> = Vec::new();
         for &i in &all {
-            let entry = match self.focus_group(i) {
-                None => (i, tab_sort_key(&self.tree.nodes, i)),
+            match self.focus_group(i) {
+                None => order.push((i, tab_sort_key(&self.tree.nodes, i))),
                 Some(g) => {
-                    let chosen = all
-                        .iter()
-                        .copied()
-                        .filter(|&j| self.focus_group(j) == Some(g))
-                        .find(|&j| self.kbd.focus.is(&self.tree.nodes[j].path))
-                        .or_else(|| {
-                            all.iter().copied().find(|&j| {
-                                self.focus_group(j) == Some(g) && self.tree.nodes[j].focus.selected
-                            })
-                        })
-                        .or_else(|| {
-                            all.iter()
-                                .copied()
-                                .find(|&j| self.focus_group(j) == Some(g))
-                        });
-                    if chosen != Some(i) {
-                        continue;
-                    }
-                    if let Some((fg, fi)) = focused_neg_member
-                        && fg == g
-                    {
-                        let key = if self.tree.nodes[i].focus.order > 0 {
-                            (self.tree.nodes[i].focus.order, fi)
-                        } else {
-                            tab_sort_key(&self.tree.nodes, fi)
-                        };
-                        (fi, key)
+                    let is_focused = self.kbd.focus.is(&self.tree.nodes[i].path);
+                    let is_selected = self.tree.nodes[i].focus.selected;
+                    let map = group_slots.get_or_insert_with(rustc_hash::FxHashMap::default);
+                    if let Some(&slot) = map.get(&g) {
+                        let pick = &mut groups[slot].1;
+                        if pick.focused.is_none() && is_focused {
+                            pick.focused = Some(i);
+                        }
+                        if pick.selected.is_none() && is_selected {
+                            pick.selected = Some(i);
+                        }
                     } else {
-                        (i, tab_sort_key(&self.tree.nodes, i))
+                        let slot = groups.len();
+                        map.insert(g, slot);
+                        groups.push((
+                            g,
+                            GroupPick {
+                                focused: is_focused.then_some(i),
+                                selected: is_selected.then_some(i),
+                                first: i,
+                            },
+                        ));
                     }
                 }
+            }
+        }
+        for (g, pick) in groups {
+            let i = pick.focused.or(pick.selected).unwrap_or(pick.first);
+            let entry = if let Some((fg, fi)) = focused_neg_member
+                && fg == g
+            {
+                let key = if self.tree.nodes[i].focus.order > 0 {
+                    (self.tree.nodes[i].focus.order, fi)
+                } else {
+                    tab_sort_key(&self.tree.nodes, fi)
+                };
+                (fi, key)
+            } else {
+                (i, tab_sort_key(&self.tree.nodes, i))
             };
             order.push(entry);
         }

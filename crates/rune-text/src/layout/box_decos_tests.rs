@@ -741,3 +741,74 @@ fn double_underline_and_double_strike_emit_crisp_parallel_pairs_across_scales() 
     assert!(m_ds[0].rect[1] < m_ds[2].rect[1], "32pt double strike sits higher than 14pt run");
     assert!(m_du[0].rect[3] >= m_du[2].rect[3], "32pt double underline stroke >= 14pt stroke");
 }
+
+#[test]
+fn span_box_decorations_linear_visits_and_bit_exact_parity_across_ltr_rtl_and_bidi() {
+    let mut ts = TextSystem::default();
+    let style = TextStyle::new(14.0, 400.0).lh(20.0);
+    let scale = 2.0;
+    let origin = [4.0, 8.0];
+    let chip_style = SpanBox::new().bg(KEY_BG).border(RING, 1.0).corners([4.0; 4]).pad_x(4.0, 4.0);
+
+    // 1. Long single line with 100 chips: strictly linear RangeBoxCache + SpanBoxLine visits.
+    let mut src = String::new();
+    let mut runs = Vec::new();
+    for i in 0..100 {
+        if i > 0 { src.push(' '); }
+        let a = src.len() as u32;
+        src.push_str("chip");
+        let b = src.len() as u32;
+        runs.push(SpanBoxRun { start: a, end: b, style: chip_style });
+    }
+    let layout = layout_with_boxes(&mut ts, &src, &runs, style, scale, None, TextDir::Fixed(Flow::Ltr));
+    let _ = crate::layout::cursor::take_range_box_cluster_visits();
+    let _ = crate::layout::decorations::take_span_box_run_visits();
+    let _ = take_span_box_cluster_visits();
+    let mut got = Vec::new();
+    span_box_decorations(&layout, &runs, style.size, scale, origin, &mut got);
+    let rb_visits = crate::layout::cursor::take_range_box_cluster_visits();
+    let sb_run_visits = crate::layout::decorations::take_span_box_run_visits();
+    let sb_cl_visits = take_span_box_cluster_visits();
+    assert_eq!(got.len(), runs.len());
+    assert!(rb_visits <= src.len() * 3, "expected linear range_box cluster visits, got {rb_visits}");
+    assert!(sb_cl_visits <= src.len() * 3, "expected linear span_box cluster visits, got {sb_cl_visits}");
+    assert!(sb_run_visits <= runs.len() * 12 + 64, "expected linear span_box run visits, got {sb_run_visits}");
+
+    // 2. 0-ULP bit-exact parity of RangeBoxCache & SpanBoxLine vs direct scan across LTR, RTL & mixed bidi.
+    let bidi = "from:ada مرحبا بالعالم tag:beta שלום עולם key:gamma";
+    let mut bidi_runs = Vec::new();
+    for tok in ["from:ada", "مرحبا", "tag:beta", "שלום", "key:gamma"] {
+        let a = bidi.find(tok).unwrap() as u32;
+        bidi_runs.push(SpanBoxRun { start: a, end: a + tok.len() as u32, style: chip_style });
+    }
+    for dir in [TextDir::Fixed(Flow::Ltr), TextDir::Fixed(Flow::Rtl)] {
+        let bl = layout_with_boxes(&mut ts, bidi, &bidi_runs, style, scale, Some(160.0), dir);
+        let mut box_cache = RangeBoxCache::default();
+        let mut line_cache: FxHashMap<usize, SpanBoxLine> = FxHashMap::default();
+        for (i, sb) in bidi_runs.iter().enumerate() {
+            let (a, b) = (sb.start as usize, sb.end as usize);
+            let cached_boxes = box_cache.range_boxes(&bl, 0, a, b);
+            let direct_boxes = range_boxes(&bl, a, b, false);
+            assert_eq!(cached_boxes.len(), direct_boxes.len(), "box count mismatch for {dir:?} chip {i}");
+            let lead_id = SPAN_BOX | (i as u64) << 1;
+            let trail_id = lead_id | 1;
+            for (&(cb, cli), &(db, dli)) in cached_boxes.iter().zip(&direct_boxes) {
+                assert_eq!(cli, dli);
+                assert_eq!([cb.x0.to_bits(), cb.y0.to_bits(), cb.x1.to_bits(), cb.y1.to_bits()],
+                    [db.x0.to_bits(), db.y0.to_bits(), db.x1.to_bits(), db.y1.to_bits()],
+                    "RangeBoxCache must be 0-ULP identical for {dir:?} chip {i}");
+                let line = bl.get(cli).unwrap();
+                let gx = (cb.x0 as f32, cb.x1 as f32);
+                let cs = line_cache.entry(cli).or_insert_with(|| SpanBoxLine::new(&line)).scan((lead_id, trail_id), a..b, gx);
+                let ds = scan_span_box_line(&line, (lead_id, trail_id), a..b, gx);
+                assert_eq!(cs.lead_box.map(|(x, w)| (x.to_bits(), w.to_bits())), ds.lead_box.map(|(x, w)| (x.to_bits(), w.to_bits())));
+                assert_eq!(cs.trail_box.map(|(x, w)| (x.to_bits(), w.to_bits())), ds.trail_box.map(|(x, w)| (x.to_bits(), w.to_bits())));
+                assert_eq!((cs.min_y.to_bits(), cs.max_y.to_bits()), (ds.min_y.to_bits(), ds.max_y.to_bits()));
+                assert_eq!((cs.any_min_y.to_bits(), cs.any_max_y.to_bits()), (ds.any_min_y.to_bits(), ds.any_max_y.to_bits()));
+                assert_eq!((cs.frag_start, cs.frag_end), (ds.frag_start, ds.frag_end));
+                assert_eq!(cs.left_cl.map(|(x, _, b0, r)| (x.to_bits(), b0, r)), ds.left_cl.map(|(x, _, b0, r)| (x.to_bits(), b0, r)));
+                assert_eq!(cs.right_cl.map(|(x, _, b0)| (x.to_bits(), b0)), ds.right_cl.map(|(x, _, b0)| (x.to_bits(), b0)));
+            }
+        }
+    }
+}

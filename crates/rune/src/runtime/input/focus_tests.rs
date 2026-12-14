@@ -828,3 +828,61 @@ fn hover_group_flag_tracks_focus_entry_interaction_and_clears_on_unmount() {
         "focus transitions without any hover_group must skip update_interaction",
     );
 }
+
+#[test]
+fn tab_order_roving_focus_group_walks_ancestors_once_per_member() {
+    struct RovingState {
+        selected: Option<usize>,
+    }
+    const N: usize = 500;
+    fn roving_view(s: &RovingState, _: &mut Cx<RovingState>) -> El {
+        col()
+            .key("root")
+            .size(400.0, 600.0)
+            .child(button("before"))
+            .child(
+                col()
+                    .key("grp")
+                    .focus_group()
+                    .children((0..N).map(|i| {
+                        button(&format!("item-{i}"))
+                            .role("radio")
+                            .focus_selected(s.selected == Some(i))
+                    }))
+                    .child(button("neg-item").role("radio").tab_index(-1)),
+            )
+            .child(button("after"))
+    }
+
+    let mut rt = Runtime::new(RovingState { selected: None }, roving_view, (400.0, 600.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    fn keys<'a>(rt: &'a Runtime<RovingState>, ids: &[usize]) -> Vec<&'a str> {
+        ids.iter().filter_map(|&i| rt.tree.nodes[i].key.as_deref()).collect()
+    }
+
+    // Default (no focused/selected): picks first group member with linear ancestor walks.
+    let (order_first, walks_first) = query::count_focus_group_walks(|| rt.core().tab_order());
+    assert_eq!(keys(&rt, &order_first), vec!["before", "item-0", "after"]);
+    assert!(walks_first <= N + 16, "expected linear ancestor walks for N={N}, got {walks_first}");
+
+    // Selected member wins over first.
+    rt.update(|s, tx| { tx.instant(); s.selected = Some(321); });
+    rt.frame(0.0);
+    let (order_sel, walks_sel) = query::count_focus_group_walks(|| rt.core().tab_order());
+    assert_eq!(keys(&rt, &order_sel), vec!["before", "item-321", "after"]);
+    assert!(walks_sel <= N + 16, "expected linear ancestor walks with selected, got {walks_sel}");
+
+    // Focused member wins over selected.
+    let item42_path = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("item-42")).unwrap().path.to_string();
+    rt.set_focus(Some(item42_path), true);
+    let (order_foc, walks_foc) = query::count_focus_group_walks(|| rt.core().tab_order());
+    assert_eq!(keys(&rt, &order_foc), vec!["before", "item-42", "after"]);
+    assert!(walks_foc <= N + 16, "expected linear ancestor walks with focused, got {walks_foc}");
+
+    // Focused `tab_index(-1)` member substitutes as the group's single Tab stop.
+    let neg_path = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("neg-item")).unwrap().path.to_string();
+    rt.set_focus(Some(neg_path), true);
+    let (order_neg, walks_neg) = query::count_focus_group_walks(|| rt.core().tab_order());
+    assert_eq!(keys(&rt, &order_neg), vec!["before", "neg-item", "after"]);
+    assert!(walks_neg <= N + 16, "expected linear ancestor walks with focused tab_index(-1), got {walks_neg}");
+}

@@ -150,10 +150,7 @@ impl Renderer {
             let Some(quads) = self.clear_quad.get() else { d.scratch.stash_runs(runs); return false };
             Some(quads)
         };
-        if let Some(retired) = d
-            .retained
-            .promote_or_invalidate_with(|tex| rune_gpu::set_texture_purgeable(tex, rune_gpu::PurgeableState::NonVolatile))
-        {
+        if let Some(retired) = d.retained.promote_non_volatile_or_invalidate() {
             d.copy_ring.reset();
             d.scratch.stash_runs(runs);
             d.drawn = Some(Err("purged"));
