@@ -184,18 +184,16 @@ pub(crate) const fn should_poll_on_idle_rest(is_macos: bool, oversized_in_flight
 
 /// Whether `give_back(false)` or `trim_unused` should issue one non-blocking
 /// `Device::poll(Poll)` *after* trimming renderer caches so dropped GPU textures and buffers
-/// enter `wgpu-core`'s `LifetimeTracker::triage_submissions` immediately on Intel DX12 (where
-/// `EncoderPoll::Periodic` leaves drops unpolled between periodic ticks) without adding polls
-/// on Vulkan, non-Intel DX12, or empty rests / no-op trims.
+/// enter `wgpu-core`'s `LifetimeTracker::triage_submissions` (and `gpu-allocator` block release)
+/// immediately on any DX12 or Vulkan adapter (Intel, NVIDIA, AMD, software) without adding polls
+/// on Metal/GL/WebGPU or on empty rests / no-op trims where `dropped_resources == false`.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) const fn should_poll_after_resource_drop(
     backend: wgpu::Backend,
-    vendor: u32,
+    _vendor: u32,
     dropped_resources: bool,
 ) -> bool {
-    matches!(backend, wgpu::Backend::Dx12)
-        && vendor == rune_gpu::present_policy::INTEL_VENDOR_ID
-        && dropped_resources
+    matches!(backend, wgpu::Backend::Dx12 | wgpu::Backend::Vulkan) && dropped_resources
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -471,23 +469,32 @@ mod tests {
     }
 
     #[test]
-    fn should_poll_after_resource_drop_polls_only_when_intel_dx12_dropped_gpu_resources() {
+    fn should_poll_after_resource_drop_polls_on_any_dx12_or_vulkan_vendor_when_resources_dropped() {
         use super::should_poll_after_resource_drop;
         let intel = rune_gpu::present_policy::INTEL_VENDOR_ID;
-        assert!(should_poll_after_resource_drop(wgpu::Backend::Dx12, intel, true));
-        assert!(!should_poll_after_resource_drop(wgpu::Backend::Dx12, intel, false));
-        for vendor in [0x10DE_u32, 0x1002, 0x1414, 0] {
-            assert!(!should_poll_after_resource_drop(wgpu::Backend::Dx12, vendor, true));
+        let nvidia = 0x10DE_u32;
+        let amd = 0x1002_u32;
+        for backend in [wgpu::Backend::Dx12, wgpu::Backend::Vulkan] {
+            for vendor in [intel, nvidia, amd, 0x1414, 0] {
+                assert!(
+                    should_poll_after_resource_drop(backend, vendor, true),
+                    "{backend:?} vendor {vendor:#x} must poll after dropping GPU resources",
+                );
+                assert!(
+                    !should_poll_after_resource_drop(backend, vendor, false),
+                    "{backend:?} vendor {vendor:#x} must skip post-drop poll when nothing dropped",
+                );
+            }
         }
         for backend in [
-            wgpu::Backend::Vulkan,
             wgpu::Backend::Metal,
             wgpu::Backend::Gl,
             wgpu::Backend::BrowserWebGpu,
             wgpu::Backend::Noop,
         ] {
             assert!(!should_poll_after_resource_drop(backend, intel, true));
-            assert!(!should_poll_after_resource_drop(backend, 0x10DE, true));
+            assert!(!should_poll_after_resource_drop(backend, nvidia, true));
+            assert!(!should_poll_after_resource_drop(backend, amd, true));
         }
     }
 }

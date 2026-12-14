@@ -458,11 +458,13 @@ impl Drop for super::CommandEncoder {
         unsafe { self.discard_encoding() }
         self.close_deferred_open();
 
+        let mut retired = super::descriptor::RetiredHeaps::default();
         let mut rtv_pool = self.rtv_pool.lock();
         for handle in self.temp_rtv_handles.drain(..) {
-            rtv_pool.free_handle(handle);
+            rtv_pool.free_handle_into(handle, &mut retired);
         }
         drop(rtv_pool);
+        drop(retired);
 
         self.counters.command_encoders.sub(1);
     }

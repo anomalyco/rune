@@ -721,6 +721,7 @@ fn retry_aborted_remount_never_publishes_clean_scrollport_and_revalidates_cleanl
             let ref_outcome = ref_m.remount_virtuals(
                 ref_text,
                 crate::runtime::commit::remount::RemountBoundaryEnv::default(),
+                false,
             );
             assert!(matches!(
                 ref_outcome,
