@@ -63,7 +63,7 @@ pub fn text(content: impl IntoTextStr) -> El {
 pub(crate) fn text_inner(content: TextStr) -> El {
     let mut e = base(FlexDirection::Row);
     e.role = RoleTag::TEXT;
-    e.text = Some(crate::cold::SharedBox::new(TextSpec::new(content)));
+    e.text = Some(pool::alloc_text_spec(content));
     e
 }
 mod text_spec;
@@ -171,7 +171,7 @@ pub use visuals::{DotCycle, DotCycleDot, Outline, RadialRadius, ScaleMode, Scree
 pub fn positioned_text(text: &crate::text::PositionedText) -> El {
     let mut e = base(FlexDirection::Row);
     e.role = RoleTag::TEXT;
-    e.text = Some(crate::cold::SharedBox::new(TextSpec::new_positioned(text.clone())));
+    e.text = Some(pool::alloc_text_spec_box(TextSpec::new_positioned(text.clone())));
     e
 }
 
@@ -767,7 +767,7 @@ impl El {
     pub fn push_child(&mut self, child: El) -> &mut Self {
         self.flags.set(ElFlags::MEMO_EXTENDED, self.cold.has_memo());
         self.flags.propagate_from(child.flags);
-        self.children.push(child);
+        pool::push_child(&mut self.children, child);
         self
     }
     #[inline]
@@ -780,7 +780,7 @@ impl El {
     pub fn extend_children(&mut self, children: impl IntoIterator<Item = El>) -> &mut Self {
         self.flags.set(ElFlags::MEMO_EXTENDED, self.cold.has_memo());
         let start = self.children.len();
-        self.children.extend(children);
+        pool::extend_children(&mut self.children, children);
         for child in &self.children[start..] {
             self.flags.propagate_from(child.flags);
         }
@@ -788,7 +788,11 @@ impl El {
     }
 }
 
+pub(crate) mod pool;
+
 #[cfg(test)]
 mod chain_tests;
 #[cfg(test)]
 mod key_tests;
+#[cfg(test)]
+mod pool_tests;
