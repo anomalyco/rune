@@ -797,3 +797,27 @@ fn promoting_to_512k_consolidates_stepping_stones_without_alternating_frame_chur
         assert_eq!(alt.lock().free.len(), 2);
     }
 }
+
+#[test]
+fn trim_oversized_drops_final_idle_chunk_when_shared_textures_enabled() {
+    let Some((device, queue)) = crate::tests::gpu() else { return };
+    let st = crate::Staging::new(&device, &queue);
+    let buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("shared_trim_zero_chunk"),
+        size: CHUNK,
+        usage: wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    st.write_buffer(&buf, 0, &vec![7u8; 4096]);
+    crate::tests::flush_and_wait(&device, &queue, &st);
+    assert_eq!(crate::tests::kept_normal_bytes(&st), CHUNK);
+
+    // Non-shared-texture devices keep the warm 128 KiB idle floor.
+    st.trim_oversized_for(false);
+    assert_eq!(crate::tests::kept_normal_bytes(&st), CHUNK);
+
+    // Unified-memory shared-texture devices drop the final 128 KiB idle chunk to 0 B at rest.
+    st.trim_oversized_for(true);
+    assert_eq!(crate::tests::kept_normal_bytes(&st), 0);
+    assert_eq!(st.residency().allocated_bytes, 0);
+}

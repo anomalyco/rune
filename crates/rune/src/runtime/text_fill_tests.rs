@@ -399,7 +399,7 @@ fn assert_layout_matches_linear_oracle(p: &crate::text::ParagraphLayout, label: 
     };
 
     let reaches = [0.0_f32, 0.5, 1.0, f32::INFINITY];
-    for q in &p.paragraphs {
+    for q in p.paragraphs.iter() {
         let y0 = q.y;
         let y1 = q.y + q.height;
         for (top, bottom) in [
@@ -595,15 +595,18 @@ fn has_waiting_in_rows_handles_large_f32_rounding_and_zero_height_neighbors() {
     drop(ts_large);
     let p_large = Rc::get_mut(&mut large).expect("exclusive ParagraphLayout after dropping ts");
     let w_idx = 22usize;
-    assert!(!p_large.paragraphs[w_idx].is_shaped());
-    assert!(p_large.paragraphs[w_idx + 1].is_shaped());
-    p_large.paragraphs[w_idx].y = 268_439_072.0;
-    p_large.paragraphs[w_idx].height = 465.0;
-    p_large.paragraphs[w_idx + 1].y = 268_439_520.0;
-    p_large.paragraphs[w_idx + 1].height = 15.0;
-    for (k, q) in p_large.paragraphs[w_idx + 2..].iter_mut().enumerate() {
-        q.y = 268_440_000.0 + (k as f32) * 64.0;
-        q.height = 32.0;
+    {
+        let paras = Rc::make_mut(&mut p_large.paragraphs);
+        assert!(!paras[w_idx].is_shaped());
+        assert!(paras[w_idx + 1].is_shaped());
+        paras[w_idx].y = 268_439_072.0;
+        paras[w_idx].height = 465.0;
+        paras[w_idx + 1].y = 268_439_520.0;
+        paras[w_idx + 1].height = 15.0;
+        for (k, q) in paras[w_idx + 2..].iter_mut().enumerate() {
+            q.y = 268_440_000.0 + (k as f32) * 64.0;
+            q.height = 32.0;
+        }
     }
     assert!(
         p_large.paragraphs[w_idx].y + p_large.paragraphs[w_idx].height
@@ -632,19 +635,22 @@ fn has_waiting_in_rows_handles_large_f32_rounding_and_zero_height_neighbors() {
     let mut zero = build_by_line_layout(&mut ts_zero, &src, 1.0, Some(360.0));
     drop(ts_zero);
     let p_zero = Rc::get_mut(&mut zero).expect("exclusive ParagraphLayout after dropping ts");
-    assert!(!p_zero.paragraphs[w_idx].is_shaped());
-    assert!(p_zero.paragraphs[w_idx + 1].is_shaped());
-    for (i, q) in p_zero.paragraphs[..w_idx].iter_mut().enumerate() {
-        q.y = (i as f32) * 16.0;
-        q.height = 16.0;
-    }
-    p_zero.paragraphs[w_idx].y = 400.0;
-    p_zero.paragraphs[w_idx].height = 16.0;
-    p_zero.paragraphs[w_idx + 1].y = 415.0;
-    p_zero.paragraphs[w_idx + 1].height = 0.0;
-    for (k, q) in p_zero.paragraphs[w_idx + 2..].iter_mut().enumerate() {
-        q.y = 440.0 + (k as f32) * 16.0;
-        q.height = 16.0;
+    {
+        let paras = Rc::make_mut(&mut p_zero.paragraphs);
+        assert!(!paras[w_idx].is_shaped());
+        assert!(paras[w_idx + 1].is_shaped());
+        for (i, q) in paras[..w_idx].iter_mut().enumerate() {
+            q.y = (i as f32) * 16.0;
+            q.height = 16.0;
+        }
+        paras[w_idx].y = 400.0;
+        paras[w_idx].height = 16.0;
+        paras[w_idx + 1].y = 415.0;
+        paras[w_idx + 1].height = 0.0;
+        for (k, q) in paras[w_idx + 2..].iter_mut().enumerate() {
+            q.y = 440.0 + (k as f32) * 16.0;
+            q.height = 16.0;
+        }
     }
     assert!(linear_rows_oracle(p_zero, 415.5, 415.75));
     assert!(has_waiting_in_rows(p_zero, 415.5, 415.75));

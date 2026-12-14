@@ -234,6 +234,7 @@ impl TextSystem {
             runs: Cache::with_tracker(layout_tracker),
             generation: 0,
             shaped_epoch: 0,
+            fallback_chain: (0, 0),
             has_unresolved_fallback: false,
             layout_ids: LayoutIds::default(),
             families: (String::new(), String::new()),

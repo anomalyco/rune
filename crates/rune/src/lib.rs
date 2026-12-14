@@ -170,9 +170,10 @@ pub use el::{
     VisibleRows,
     VisibleRowsDetailHandler, VisibleRowsHandler, WakeKey, WheelHandler, anchor_rect,
     anchor_rect_in, auto_grow, canvas, canvas_live, canvas_vector, canvas_vector_fit, canvas_with,
-    canvas_with_live, col, edit_access, edit_access_opt, effect, el, grid, hairline, icon, lottie,
-    lottie_fit, lottie_static, positioned_text, rich, rich_shared, row, rule, secret_edit_access,
-    secret_edit_access_opt, secret_input, spacer, text, text_input, text_static,
+    canvas_with_live, col, col_reverse, edit_access, edit_access_opt, effect, el, grid, hairline,
+    icon, lottie, lottie_fit, lottie_static, positioned_text, rich, rich_shared, row, row_reverse,
+    rule, secret_edit_access, secret_edit_access_opt, secret_input, spacer, text, text_input,
+    text_static,
 };
 #[cfg(feature = "test-support")]
 pub use el::{FocusKind, FocusRequest, KeyedWakeKind, KeyedWakeRequest, Requested, RevealRequest};
@@ -258,6 +259,7 @@ pub use image::SvgDiagnosticKind;
 pub use image::SvgLimits;
 pub use image::SvgRasterOptions;
 pub use image::admit_icon_svg;
+pub use image::downsample_rgba;
 pub use image::encode_webp_lossless;
 pub use image::heif_available;
 pub use image::heif_release;
@@ -443,10 +445,11 @@ pub use rune_media::{
 };
 pub use rune_motion::{
     Anim, AnimExt, AnimLoop, AnimPlayback, AnimRate, Beat, Blend, Clock, CubicBezier, Curve, Decay,
-    Easing, Edge, Effect, LayoutAnim, LoopKind, LoopSpec, ManualClock, MotionEvent, NodeId,
-    Phase as PresencePhase, PlaybackClock, PlaybackSample, Presented, PropId, Reveal, Sequence,
-    ShadowBeat, ShadowSequence, Spring, SpringPair, Stagger, StaggerFrom, StepPosition, TrackId,
-    Transition, Travel, Vec2, Velocity,
+    Easing, Edge, Effect, Keyframe, Keyframes, LayoutAnim, LoopKind, LoopSpec, ManualClock,
+    MotionEvent, NodeId, Phase as PresencePhase, PlaybackClock, PlaybackSample, Presented, PropId,
+    Reveal, Sequence, ShadowBeat, ShadowSequence, Spring, SpringPair, Stagger, StaggerFrom,
+    StepPosition, TrackId, Transition, Travel, Vec2, Velocity, VelocityTracker, rubber_band,
+    rubber_band_clamp, rubber_band_with,
 };
 #[cfg(feature = "speech")]
 pub mod speech {

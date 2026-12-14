@@ -25,7 +25,7 @@ use crate::android::sign::{
     build_apksigner_invocation, diagnose_zipalign_failure, keytool_debug_keystore_args,
     zipalign_args,
 };
-use crate::android::so::{stage_packaged_so, verify_so};
+use crate::android::so::{StripMode, stage_packaged_so_mode, verify_so};
 use crate::android::toolchain::{AndroidToolchain, ToolEnv, discover_toolchain};
 use crate::android::zip::{
     ApkZipEntry, StoredEntry, ZipCompression, merge_apk_zip_with_compression, write_stored_zip,
@@ -435,18 +435,19 @@ fn execute_build(
             .join("stripped")
             .join(abi.as_str())
             .join(format!("lib{lib_stem}.so"));
-        let staged = stage_packaged_so(
+        let staged = stage_packaged_so_mode(
             so_path,
             &staged_path,
-            config.keep_debug_symbols,
+            config.strip,
             toolchain.llvm_strip.as_deref(),
         )?;
         if let Some(warning) = &staged.warning {
             eprintln!("{warning}");
         }
         if staged.stripped {
+            let what = if config.strip == StripMode::Symbols { "symbols" } else { "debug symbols" };
             println!(
-                "Stripped debug symbols for {} ({:.1} MiB -> {:.1} MiB; unstripped copy kept at {})",
+                "Stripped {what} for {} ({:.1} MiB -> {:.1} MiB; unstripped copy kept at {})",
                 abi,
                 staged.unstripped_bytes as f64 / (1024.0 * 1024.0),
                 staged.packaged_bytes as f64 / (1024.0 * 1024.0),
@@ -719,11 +720,12 @@ pub(crate) fn format_dry_run_plan(
                 .unwrap_or_else(|| "none".to_string())
         ),
         format!(
-            "  packaging:      keep_debug_symbols={}, compress_native_libs={}, minify={} (proguard_rules: {})",
+            "  packaging:      keep_debug_symbols={}, compress_native_libs={}, minify={} (proguard_rules: {}), strip={}",
             config.keep_debug_symbols,
             config.compress_native_libs,
             config.minify,
-            config.proguard_rules.len()
+            config.proguard_rules.len(),
+            config.strip.as_str()
         ),
         format!("  signing:        {sign_kind}"),
     ];

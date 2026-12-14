@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use crate::animated::clock::AnimClock;
 use crate::pixels::{FrameData, Pixels};
 use crate::place::ImageFilter;
-use crate::slots::{Slot, Slots};
+use crate::slots::{Slot, SlotExposure, Slots};
 
 mod allocate;
 mod blocks;
@@ -70,12 +70,13 @@ pub struct Placed {
     pub opaque: bool,
 }
 
-/// Old and new atlas-texel bounds of a live slot moved when [`ImageAtlas::rest`] compacts a
-/// shelf page so it can shrink to a smaller power-of-two height.
+/// Old and new atlas page and texel bounds of a live slot moved when [`ImageAtlas::rest`]
+/// compacts shelf pages within or across pages.
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RelocatedSlot {
-    pub page: usize,
+    pub old_page: usize,
+    pub new_page: usize,
     pub old: [u32; 4],
     pub new: [u32; 4],
 }
@@ -310,8 +311,7 @@ impl ImageAtlas {
                 && slot.generation != 0
                 && pixels.inner.generation.load(Ordering::Acquire) == slot.generation
             {
-                let was_touched = slot.touched;
-                slot.touched = true;
+                let was_touched = slot.exposure.touch(true);
                 slot.last_frame = self.frame;
                 let page_idx = slot.page;
                 let placed = Placed { rect: [slot.x, slot.y, slot.w, slot.h], page: page_idx, premultiplied: false, gamut: slot.gamut, linear: false, opaque: false };
@@ -606,11 +606,10 @@ impl ImageAtlas {
                     if let Some(slot) = self.slots.get_mut(&key)
                         .filter(|s| s.w == w && s.h == h && s.generation == generation && s.frame == 0)
                     {
-                        if slot.relocate && !slot.touched {
+                        if slot.relocate && !slot.exposure.is_touched() {
                             handle.request_reload();
                         }
-                        let was_touched = slot.touched;
-                        slot.touched = true;
+                        let was_touched = slot.exposure.touch(true);
                         slot.last_frame = self.frame;
                         let page_idx = slot.page;
                         let placed = Placed { rect: [slot.x, slot.y, w, h], page: page_idx, premultiplied: true, gamut, linear: false, opaque };
@@ -636,9 +635,8 @@ impl ImageAtlas {
                     if let Some(slot) = self.slots.get_mut(&key)
                         .filter(|s| s.w == w && s.h == h && s.generation == generation && s.frame == 0)
                     {
-                        let need_relocate = slot.relocate && !slot.touched;
-                        let was_touched = slot.touched;
-                        slot.touched = true;
+                        let need_relocate = slot.relocate && !slot.exposure.is_touched();
+                        let was_touched = slot.exposure.touch(true);
                         slot.last_frame = self.frame;
                         let page_idx = slot.page;
                         let placed = Placed { rect: [slot.x, slot.y, w, h], page: page_idx, premultiplied: false, gamut, linear: false, opaque };
@@ -661,12 +659,12 @@ impl ImageAtlas {
         if self.slots.get(&key).is_some_and(|s| s.w != w || s.h != h)
             && let Some(old) = self.remove_indexed_slot(&key)
         {
-            if old.touched {
+            if old.exposure.is_touched() {
                 self.deferred_this_frame.push((old.page, old.x, old.y, old.w));
             } else {
                 self.pages[old.page].free_rect(old.x, old.y, old.w);
             }
-        } else if let Some((cur_page, cur_y)) = self.slots.get(&key).and_then(|s| (s.relocate && !s.touched).then_some((s.page, s.y))) {
+        } else if let Some((cur_page, cur_y)) = self.slots.get(&key).and_then(|s| (s.relocate && !s.exposure.is_touched()).then_some((s.page, s.y))) {
             let moved = if cur_page >= IMAGE_ATLAS_MAX_PAGES {
                 self.try_allocate_within(w, h, IMAGE_ATLAS_MAX_PAGES, true)
             } else {
@@ -677,7 +675,7 @@ impl ImageAtlas {
             if let Some((page, x, y, disjoint)) = moved {
                 alloc_disjoint = disjoint;
                 if let Some(old) = self.remove_indexed_slot(&key) {
-                    if old.shown {
+                    if old.exposure.is_shown() {
                         self.deferred_prev_frame.push((old.page, old.x, old.y, old.w));
                     } else {
                         self.pages[old.page].free_rect(old.x, old.y, old.w);
@@ -686,7 +684,7 @@ impl ImageAtlas {
                 self.insert_indexed_slot(key, Slot {
                     page, x, y, w, h, generation: 0, gpu_alloc_id: 0, upload_rev: 0, frame: 0,
                     live: Arc::downgrade(&pixels.inner),
-                    shown: false, touched: false, last_frame: self.frame, relocate: false,
+                    exposure: SlotExposure::Cold, last_frame: self.frame, relocate: false,
                     gamut: crate::ColorGamut::Srgb, static_rgba: false,
                 });
             } else if let Some(slot) = self.slots.get_mut(&key) {
@@ -699,7 +697,7 @@ impl ImageAtlas {
             self.insert_indexed_slot(key, Slot {
                 page, x, y, w, h, generation: 0, gpu_alloc_id: 0, upload_rev: 0, frame: 0,
                 live: Arc::downgrade(&pixels.inner),
-                shown: false, touched: false, last_frame: self.frame, relocate: false,
+                exposure: SlotExposure::Cold, last_frame: self.frame, relocate: false,
                 gamut: crate::ColorGamut::Srgb, static_rgba: false,
             });
         }

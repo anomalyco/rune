@@ -151,6 +151,11 @@ impl RuntimeCore {
         self.kbd.key_modifier_state
     }
 
+    #[inline]
+    pub(crate) fn held_mods(&self) -> crate::Mods {
+        self.kbd.held_mods
+    }
+
     fn cancel_drag_key(&mut self, event: &PhysicalInput) -> bool {
         matches!(event, PhysicalInput::Key { key: PhysicalKeyCode::Escape, pressed: true, .. })
             && (self.escape_drag() || self.release_pointer_lock())
@@ -219,6 +224,21 @@ impl RuntimeCore {
             crate::KeyFallback::WindowMenu => Unhandled::WindowMenu,
         };
         self.physical_then(app, event, Some(key), base, Some(unhandled));
+    }
+    /// Queue a physical keyboard event with an optional logical [`KeyEvent`], unmodified layout
+    /// character (`Tx::key_base`), and layout-level logical modifier override (such as
+    /// [`Modifier::AltGraph`](crate::Modifier::AltGraph) when physical `AltRight` is mapped to
+    /// `ISO_Level3_Shift`). Returns whether the host needs to request a frame for this event.
+    pub(crate) fn physical_key_input_with_modifier(
+        &mut self,
+        app: &mut dyn AppDriver,
+        event: PhysicalInput,
+        key: Option<KeyEvent>,
+        base: Option<char>,
+        logical_modifier: Option<crate::Modifier>,
+    ) -> bool {
+        self.observe_mods(&event);
+        self.physical_then_with_modifier(app, event, key, base, None, logical_modifier)
     }
     /// Return whether the native host needs to request a frame for this event.
     #[cfg_attr(any(target_os = "windows", target_os = "ios", target_os = "android", target_arch = "wasm32"), allow(dead_code))]

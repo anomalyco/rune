@@ -444,20 +444,28 @@ impl RuntimeCore {
             let (shift_min, shift_max) = match (self.scroll.scrolls.get(&n.id), n.scroll) {
                 (Some(st), Some(sp)) => {
                     let children = || (i + 1..nodes.len()).take_while(|&j| nodes[j].parent() >= Some(i)).filter(|&j| nodes[j].parent() == Some(i));
+                    let ins = self.tree.tables.node_inset(n);
                     let max_x = match (n.scroll_axes.x(), st.x.flow) {
                         (false, _) => 0.0_f64,
-                        (true, Flow::Ltr) => children().fold(0.0_f64, |m, c| m.max(f64::from(nodes[c].target[2] - n.target[2]))),
-                        (true, Flow::Rtl) => children().fold(0.0_f64, |m, c| m.max(f64::from(n.target[0] - nodes[c].target[0]))),
+                        (true, Flow::Ltr) => {
+                            let end_x = f64::from(ins[2].max(0.0));
+                            children().fold(0.0_f64, |m, c| m.max(f64::from(nodes[c].target[2] - n.target[2]) + end_x))
+                        }
+                        (true, Flow::Rtl) => {
+                            let end_x = f64::from(ins[0].max(0.0));
+                            children().fold(0.0_f64, |m, c| m.max(f64::from(n.target[0] - nodes[c].target[0]) + end_x))
+                        }
                     };
                     let any_corr = any_virtual_extent_correction(&self.commit.virtuals);
                     let max_y = if n.scroll_axes.y() {
+                        let end_y = f64::from(ins[3].max(0.0));
                         children().fold(0.0_f64, |m, c| {
                             let extra = if any_corr {
                                 virtual_omitted_under_in(nodes, &self.commit.virtuals, c, &n.path)
                             } else {
                                 0.0
                             };
-                            m.max(f64::from(nodes[c].target[3] - n.target[3]) + extra)
+                            m.max(f64::from(nodes[c].target[3] - n.target[3]) + extra + end_y)
                         })
                     } else {
                         0.0

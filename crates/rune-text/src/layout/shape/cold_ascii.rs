@@ -223,6 +223,20 @@ thread_local! {
         };
 }
 
+/// Bitmask with every printable ASCII byte (`0x20..=0x7E`, 95 bits) set.
+const PRINTABLE_ASCII_MASK: u128 = ((1_u128 << 95) - 1) << 0x20;
+
+/// Whether `(blob_id, face_index)`'s `charmap` maps every printable ASCII byte (`0x20..=0x7E`)
+/// to a non-zero glyph ID, using the thread-local `ASCII_CMAP_CACHE`.
+pub(crate) fn printable_ascii_fully_covered(
+    blob_id: u64,
+    face_index: u32,
+    charmap: &parley::fontique::Charmap<'_>,
+) -> bool {
+    cached_ascii_cmap_mask(blob_id, face_index, charmap) & PRINTABLE_ASCII_MASK
+        == PRINTABLE_ASCII_MASK
+}
+
 fn cached_ascii_cmap_mask(
     blob_id: u64,
     face_index: u32,

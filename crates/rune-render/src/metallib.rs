@@ -27,9 +27,9 @@
 include!("uber/metallib_hash.rs");
 
 #[cfg(any(any(test, feature = "test-hooks"), all(target_os = "macos", feature = "wgpu-metal-fallback")))]
-pub const UBER_METALLIB: &[u8] = include_bytes!("shaders/uber.metallib");
+pub const UBER_METALLIB: &[u8] = super::uber_wgsl::UBER_METALLIB_BYTES;
 #[cfg(all(target_os = "macos", feature = "metal-backend"))]
-pub const UBER_NATIVE_METALLIB: &[u8] = include_bytes!("shaders/uber_native.metallib");
+pub const UBER_NATIVE_METALLIB: &[u8] = super::uber_wgsl::UBER_NATIVE_METALLIB_BYTES;
 
 pub const UBER_VERTEX_ATTRS: [wgpu::VertexAttribute; 8] = wgpu::vertex_attr_array![
     0 => Float32x4, 1 => Float32x4, 2 => Float32x4, 3 => Float32x4,
@@ -321,6 +321,15 @@ fn uber_metallib(device: &wgpu::Device) -> &'static [u8] {
 /// Whether the libraries were built for this build's uber layout.
 #[cfg(target_os = "macos")]
 const ABI_MATCHES: bool = uber_abi_hash() == UBER_ABI_FNV64;
+#[cfg(all(
+    target_os = "macos",
+    any(feature = "metal-backend", feature = "wgpu-metal-fallback"),
+    rune_require_precompiled_shaders
+))]
+const _: () = assert!(
+    ABI_MATCHES,
+    "RUNE_REQUIRE_PRECOMPILED_SHADERS is set, and uber.metallib was compiled for another pipeline layout: run scripts/precompile-metal-shaders.sh on a Mac"
+);
 
 #[cfg(target_os = "macos")]
 fn emit_metallib_fallback(message: &str) {

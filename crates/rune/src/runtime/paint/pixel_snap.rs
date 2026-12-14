@@ -407,7 +407,7 @@ impl Glides {
         let q = |v: f32| (v * 64.0).round() / 64.0;
         let (ra, rb) = (q(r_x[0] - by_x[0] - rigid_x), q(r_x[1] - by_x[1] - rigid_x));
         if g.rest != m_rest || g.k != 1.0 || g.self_origin != [0.0; 2] || g.off_d != [0.0; 2] || g.parent != parent_rest
-            || g.from[0].to_bits() != g.to[0].to_bits() || g.from[2].to_bits() != g.to[2].to_bits()
+            || (g.span[0] - g.span[2]).abs() > 1.0 / 64.0 || (g.from[0] - g.to[0]).to_bits() != (g.from[2] - g.to[2]).to_bits()
             || [1usize, 3].into_iter().any(|k| g.span[k].abs() <= 1.0 / 64.0 && g.from[k].to_bits() != g.to[k].to_bits() && g.follow[k].to_bits() != follow[k].to_bits())
             || ra.to_bits() != q(prev_r_x[0] - prev_by_x[0] - rigid_x).to_bits() || rb.to_bits() != q(prev_r_x[1] - prev_by_x[1] - rigid_x).to_bits()
         { return None; }
@@ -417,7 +417,11 @@ impl Glides {
                 (lo, if cap_thin && rb - ra <= 1.5 { lo + 1.0 } else { round(rb).max(lo + 1.0) })
             });
             if (lo - ra).to_bits() != g.to[0].to_bits() || (hi - rb).to_bits() != g.to[2].to_bits() { return None; }
-            ([lo + eff_shift_x + by_x[0], hi + eff_shift_x + by_x[1]], [lo + eff_shift_x + prev_by_x[0], hi + eff_shift_x + prev_by_x[1]])
+            let edge = |k: usize, rest: f32, at: f32, by: f32, fol: f32| {
+                let (c, eased) = (at - rest, g.at(k, at - rest, by, fol));
+                (if eased == c { at } else { rest + eased }) + eff_shift_x + by
+            };
+            ([edge(0, ra, lo, by_x[0], follow[0]), edge(2, rb, hi, by_x[1], follow[2])], [edge(0, ra, lo, prev_by_x[0], g.follow[0]), edge(2, rb, hi, prev_by_x[1], g.follow[2])])
         };
         let shift_x = out_x[0] - prev_out_x[0];
         if !shift_x.is_finite() || (prev_out_x[0] + shift_x).to_bits() != out_x[0].to_bits()

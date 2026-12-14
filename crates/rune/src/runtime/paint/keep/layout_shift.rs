@@ -6,6 +6,8 @@ use crate::runtime::paint::build::pose;
 use crate::runtime::rect::intersect;
 
 mod offscreen;
+#[cfg(test)]
+mod sticky_tests;
 
 use super::*;
 use offscreen::{offscreen_node_rect_px, offscreen_still_hidden_x};
@@ -199,20 +201,31 @@ fn plan_layout_shift(
     { return None; }
     let parent = rt.tree.nodes[i].parent();
     if let Some(p) = parent && (rt.paint.self_origin_delta.get(p).is_some_and(|&v| v != ([0.0; 2], [0.0; 2])) || rt.paint.offset_snap_now.get(p).is_some_and(Option::is_some)) { return None; }
+    let sticky_band = |sf: [f32; 8]| {
+        [sf[0], sf[1], f32::NEG_INFINITY, f32::INFINITY, sf[4], sf[5], f32::NEG_INFINITY, f32::INFINITY]
+    };
     let (pinh_clip, vis_clip) = pinh_clips;
-    let (old_outer_clip, old_outer_paint_clip, old_ent) = match parent {
+    let (old_outer_clip, old_outer_paint_clip, old_ent, exp_sticky_band) = match parent {
         Some(p) => {
             let po = k.old[p];
             if po == NONE { return None; }
             let ph = k.inh[po as usize];
             let ocold = ph.cold.checked_sub(1).map_or(&InhCold::DEFAULT, |c| &k.inh_cold[c as usize]);
             if !inh_scalars_eq(pinh, &ph) || ocold.first_fade != 1.0 || !cold_eq_modulo_layout(pcold, ocold) { return None; }
+            // Non-scroll, non-ancestor descendants inherit only the enclosing viewport band
+            // `[up[0], up[1], -inf, +inf, up[4], up[5], -inf, +inf]` (see `set_from_parent_band`).
+            let cur_band = rt.tree.has_sticky.then(|| sticky_band(rt.scroll.sticky_frame[p]));
+            if let Some(cb) = cur_band
+                && sticky_band(k.sticky_frame[po as usize]).map(f32::to_bits) != cb.map(f32::to_bits)
+            {
+                return None;
+            }
             let (oc, opc) = k.prev_inh_clips_of(&ph);
-            (oc, opc, ocold)
+            (oc, opc, ocold, cur_band)
         }
         None => {
             if !inh_scalars_eq(pinh, &rt.root_inh()) || !cold_eq_modulo_layout(pcold, &InhCold::DEFAULT) { return None; }
-            (pinh_clip, vis_clip, &InhCold::DEFAULT)
+            (pinh_clip, vis_clip, &InhCold::DEFAULT, rt.tree.has_sticky.then_some(crate::runtime::scroll::sticky::UNBOUNDED))
         }
     };
     let (s, pow2) = (rt.env.scale, shift::is_pow2_scale(rt.env.scale));
@@ -249,7 +262,12 @@ fn plan_layout_shift(
         if store.is_node_animating(n.id) || store.get(n.id, prop::OFFSET).is_some()
             || pose::size_frac(&rt.scene, n) != [None, None] || rt.paint.row_dy_at(j) != 0.0
             || rt.paint.row_dy_exact_at(j) != 0.0 || rt.paint.row_phase_pt_at(j) != 0.0
-            || n.above.is_some() || n.sticky.is_some() || n.vis_flags.no_pixel_snap()
+            || n.above.is_some() || n.sticky.is_some() || n.scroll.is_some() || n.vis_flags.no_pixel_snap()
+            || (rt.tree.has_sticky
+                && (rt.scroll.sticky_frame.is_ancestor(j)
+                    || exp_sticky_band.is_some_and(|band| {
+                        k.sticky_frame[old_j].map(f32::to_bits) != band.map(f32::to_bits)
+                    })))
             || n.vis.cold.get().is_some_and(|vc| vc.paint_contain.is_some()) || pose::interaction_scale(&rt.scene, n) != 1.0
             || (n.vis.tracks_press() && rt.scene.get(n.id, P_PRESS).unwrap_or(0.0) != 0.0)
             || (non_pow2_hits && n.text().and_then(|t| t.cold.get()).is_some_and(|tc| !tc.links.is_empty() || !tc.helps.is_empty() || !tc.line_layouts.is_empty() || tc.pills.iter().any(|p| p.bare.as_deref().is_some_and(|b| b.help.is_some()))))

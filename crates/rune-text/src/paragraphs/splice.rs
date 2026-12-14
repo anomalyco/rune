@@ -236,11 +236,15 @@ impl TextSystem {
             .take_while(|(f, o)| f.3 == o.key)
             .count();
 
+        let epoch_start = self.shaped_epoch;
         let prev_id = prev_ref.id;
         let prev_height = prev_ref.height;
         let prev_text_indent_px = prev_ref.text_indent_px;
         let prev_newline = prev_ref.newline;
         let prev_blank_box = prev_ref.blank_box;
+        let prev_primary = prev_keyed_ref.primary_face;
+        let prev_unclean = prev_keyed_ref.unclean_shaped;
+        let can_mark_clean = self.script_fallbacks.is_empty() && !self.has_measurer();
         let waiting_line_h = prev_ref.lazy.as_deref().map(|l| l.ascii.height);
         let mut exact_int_y = prev_keyed_ref.exact_int_y;
         let mut y = if head_len == 0 {
@@ -288,12 +292,16 @@ impl TextSystem {
         let (mut old_max_hits_fw, mut old_touched_sec_fw) = (0u32, false);
         let (prev_w_top2, prev_fw_top2) = (prev_keyed_ref.width_top2, prev_keyed_ref.full_width_top2);
         let (mut old_mid_shaped_bytes, mut old_mid_shaped_count, mut mid_has_blank) = (0usize, 0usize, false);
+        let mut old_mid_unclean = 0u32;
         for old_p in old_mid {
             prev_tail_y += f64::from(old_p.height);
             prev_tail_line_offset = prev_tail_line_offset.saturating_add(flow::para_visual_lines(old_p).min(u32::MAX as usize) as u32);
             old_mid_shaped_bytes += old_p.end_byte() - old_p.start_byte();
             old_mid_shaped_count += 1;
             mid_has_blank |= old_p.start == old_p.end;
+            if old_p.is_shaped() && !old_p.is_base_clean() {
+                old_mid_unclean = old_mid_unclean.saturating_add(1);
+            }
             if old_p.widths[0] == prev_w_top2.max {
                 old_max_hits_w = old_max_hits_w.saturating_add(1);
             } else if prev_w_top2.second > 0.0 && old_p.widths[0] == prev_w_top2.second {
@@ -322,6 +330,7 @@ impl TextSystem {
             .or_else(|| ps.get(tail_start).and_then(|p| p.start_byte().checked_add_signed(delta).and_then(|at| seed_blank(p, at))));
         let (mut new_w_top2, mut new_fw_top2) = (types::Top2Width::default(), types::Top2Width::default());
         let (mut new_mid_shaped_bytes, mut new_mid_shaped_count) = (0usize, 0usize);
+        let mut new_mid_unclean = 0u32;
         let mut new_mid = take_dirty_paragraphs(dirty_len);
         for (idx, &(a, b, flow, key, _, _)) in dirty_found.iter().enumerate() {
             let k = head_len + idx;
@@ -384,7 +393,17 @@ impl TextSystem {
             new_mid_shaped_bytes += b - a;
             new_mid_shaped_count += 1;
             mid_has_blank |= a == b;
-            let para = Paragraph { start: Paragraph::sat_u32(a), end: Paragraph::sat_u32(b), y: py, y_frac: want_frac, height, widths, key, extra: None, layout, lines: 1, line_offset, flags: Paragraph::pack_flags(flow, true, false) };
+            let base_clean = if let Some(o) = kept {
+                can_mark_clean && prev_primary.is_some() && o.is_base_clean()
+            } else {
+                let no_para_overrides = can_mark_clean
+                    && (layout_spans.is_empty() || spans_in(layout_spans, a, b, &[], layout_disjoint).next().is_none());
+                prev_primary.is_some_and(|pf| fallback_retain::is_paragraph_base_clean(&layout, words, pf, no_para_overrides))
+            };
+            if !base_clean {
+                new_mid_unclean = new_mid_unclean.saturating_add(1);
+            }
+            let para = Paragraph { start: Paragraph::sat_u32(a), end: Paragraph::sat_u32(b), y: py, y_frac: want_frac, height, widths, key, extra: None, layout, lines: 1, line_offset, flags: Paragraph::pack_flags_clean(flow, true, false, base_clean) };
             line_offset = line_offset.saturating_add(flow::para_visual_lines(&para).min(u32::MAX as usize) as u32);
             new_mid.push(para);
             y += f64::from(height);
@@ -419,12 +438,16 @@ impl TextSystem {
         };
 
         let tail_new_start = head_len + dirty_len;
-        let (mut paragraphs, tail_count, mut prev_lazy_rc) = if let Some(mut pl) = owned_pl {
-            let tail_count = pl.paragraphs.len() - tail_start;
+        let (mut paragraphs, tail_count, mut prev_lazy_rc) = if let Some(pl) = owned_pl {
+            let mut vec = match Rc::try_unwrap(pl.paragraphs) {
+                Ok(v) => v,
+                Err(rc) => (*rc).clone(),
+            };
+            let tail_count = vec.len() - tail_start;
             let sup_end = old_mid_len.saturating_sub(after_mid);
             if dirty_len == old_mid_len {
                 for (idx, new_p) in new_mid.drain(..).enumerate() {
-                    let old_p = std::mem::replace(&mut pl.paragraphs[head_len + idx], new_p);
+                    let old_p = std::mem::replace(&mut vec[head_len + idx], new_p);
                     if idx >= before_mid && idx < sup_end {
                         if old_p.start < old_p.end {
                             self.glyph_cache.retire_superseded(&old_p.layout);
@@ -433,7 +456,7 @@ impl TextSystem {
                     }
                 }
             } else {
-                for (idx, old_p) in pl.paragraphs.splice(head_len..tail_start, new_mid.drain(..)).enumerate() {
+                for (idx, old_p) in vec.splice(head_len..tail_start, new_mid.drain(..)).enumerate() {
                     if idx >= before_mid && idx < sup_end {
                         if old_p.start < old_p.end {
                             self.glyph_cache.retire_superseded(&old_p.layout);
@@ -442,7 +465,7 @@ impl TextSystem {
                     }
                 }
             }
-            (pl.paragraphs, tail_count, pl.lazy)
+            (vec, tail_count, pl.lazy)
         } else {
             let prev_ref = prev.as_deref().expect("prev still present on borrowed path");
             let ps = &prev_ref.paragraphs;
@@ -513,7 +536,24 @@ impl TextSystem {
         }
         let (width, full_width) = (width_top2.max, full_width_top2.max);
         exact_int_y &= total_height < 16_777_216.0;
-        let keyed = Keyed::new(self.last_paragraphs.as_deref(), content, hint, layout_spans, layout_disjoint, style_key, start_flow, width_top2, full_width_top2, exact_int_y);
+        let (stamped_epoch, final_primary) = if self.shaped_epoch == epoch_start {
+            (self.shaped_epoch, prev_primary)
+        } else {
+            let kept = self
+                .is_system_fallback_epoch(epoch_start)
+                .then(|| fallback_retain::resolve_stable_primary_face(self, style.family, style.weight, style.italic))
+                .flatten()
+                .filter(|&now| Some(now) == prev_primary);
+            (epoch_start, kept)
+        };
+        let unclean_shaped = prev_unclean.saturating_sub(old_mid_unclean).saturating_add(new_mid_unclean);
+        #[cfg(debug_assertions)]
+        if paragraphs.len() <= 1024 {
+            let actual = paragraphs.iter().filter(|p| p.is_shaped() && !p.is_base_clean()).count() as u32;
+            debug_assert_eq!(unclean_shaped, actual);
+        }
+        let mut keyed = Keyed::new(self.last_paragraphs.as_deref(), content, hint, layout_spans, layout_disjoint, style_key, start_flow, width_top2, full_width_top2, exact_int_y);
+        keyed.set_fallback_summary(final_primary, unclean_shaped);
         let new_id = types::ParagraphLayoutId::next();
         let next_lazy = prev_lazy_rc.take().map(|mut lz| {
             let next_content = verified_lazy_content
@@ -541,7 +581,7 @@ impl TextSystem {
         });
         SpliceOutcome::Spliced(ParagraphLayout {
             id: new_id,
-            paragraphs,
+            paragraphs: Rc::new(paragraphs),
             line_widgets: Vec::new(),
             width,
             full_width,
@@ -555,7 +595,7 @@ impl TextSystem {
             scale,
             code_block: spec.code_block,
             whole,
-            shaped_epoch: self.shaped_epoch,
+            shaped_epoch: std::cell::Cell::new(stamped_epoch),
             newline: prev_newline,
             blank_box: prev_blank_box,
             disjoint_spans,

@@ -70,7 +70,7 @@ impl ImageAtlas {
             let need_area = u64::from(w) * u64::from(h);
             let max_area = u64::from(IMAGE_ATLAS_SIZE) * u64::from(IMAGE_ATLAS_SIZE);
             let mut evictable: Vec<((u64, usize), bool, u64)> = self.slots.iter()
-                .filter(|(_, s)| s.page < limit && !s.touched && !s.shown && self.pages[s.page].is_shelf())
+                .filter(|(_, s)| s.page < limit && !s.exposure.is_active() && self.pages[s.page].is_shelf())
                 .filter(|(_, s)| pinned[s.page].saturating_add(need_area) <= max_area)
                 .map(|(&k, s)| (k, s.live.strong_count() > 0, s.last_frame))
                 .collect();

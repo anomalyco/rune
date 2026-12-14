@@ -16,6 +16,11 @@ mod accessibility_prefs_tests;
 mod back_gesture_tests;
 #[cfg(target_os = "android")]
 pub(crate) mod bridge;
+#[cfg(all(test, not(target_os = "android")))]
+#[path = "android/bridge/thread_name.rs"]
+mod bridge_thread_name;
+#[cfg(test)]
+mod bridge_tests;
 #[cfg(target_os = "android")]
 pub(crate) mod credentials_jni;
 #[cfg(test)]

@@ -153,9 +153,11 @@ impl MotionState {
 
     /// Reconciles loop tracks after a commit, catching running loops up on the app clock first.
     /// `lands` (an explicit `tx.commit.lands()`) finishes every finite track and snaps every
-    /// track's envelope; `reduced_motion` does both only for the tracks it holds, so an essential
-    /// one plays out and eases in and out as it does without it. Periodic loops keep their phase
-    /// either way (`LoopTrack::finish`).
+    /// track's envelope; `instant` (e.g. `Tx::instant` or `El::instant_changes`) snaps only tracks
+    /// whose enabled state actually toggles on this commit, leaving already-cooling/warming tracks
+    /// and other running finite tracks undisturbed; `reduced_motion` does both only for the tracks
+    /// it holds, so an essential one plays out and eases in and out as it does without it. Periodic
+    /// loops keep their phase either way (`LoopTrack::finish`).
     #[allow(clippy::too_many_arguments)]
     pub(in crate::runtime) fn sync_loops(
         &mut self,
@@ -167,6 +169,7 @@ impl MotionState {
         time_scaled: bool,
         any_loop: bool,
         lands: bool,
+        instant: bool,
         reduced_motion: bool,
     ) {
         self.catch_loops_up(scene, t, clock, time_scale);
@@ -177,6 +180,7 @@ impl MotionState {
                 } else {
                     t
                 };
+                let toggle_snap = instant || n.instant_changes();
                 if !n.hidden()
                     && let Some(&spec) = n.looping.as_deref()
                 {
@@ -186,8 +190,9 @@ impl MotionState {
                         .loops
                         .entry(n.id)
                         .and_modify(|l| {
+                            let toggled = !l.is_enabled();
                             l.retime_with_times_at(spec, times, t, start);
-                            l.set_enabled(true, t, lands || l.held(reduced_motion));
+                            l.set_enabled(true, t, lands || (toggle_snap && toggled) || l.held(reduced_motion));
                         })
                         .or_insert_with(|| match times {
                             Some(count) => rune_motion::LoopTrack::with_times(spec, count, start),
@@ -197,22 +202,25 @@ impl MotionState {
                         track.finish();
                     }
                 } else if let Some(l) = self.loops.get_mut(&n.id) {
-                    l.set_enabled(false, t, lands || l.held(reduced_motion));
+                    let toggled = l.is_enabled();
+                    l.set_enabled(false, t, lands || (toggle_snap && toggled) || l.held(reduced_motion));
                 }
             }
         }
     }
 
-    /// Writes each active slide loop's current offset, and each moving sequence's translate
-    /// and rotate (on top of `El::offset` and `El::rotate`), into `scene` before stepping tracks.
+    /// Writes each active slide loop's current offset, each moving sequence's translate and
+    /// rotate (on top of `El::offset` and `El::rotate`), and each non-icon `Rotation` /
+    /// `RotationPaced` loop's turn (on top of `El::rotate`) into `scene` before stepping tracks.
     ///
+    /// Icon leaves keep their glyph `RotationSlot` fast path and do not touch `prop::ROTATION`.
     /// A moving sequence writes while it plays. When it isn't playing it writes only when the
     /// channel's target isn't the pose it holds: a waiting one-shot holds its first beat (so a
     /// change lands there at once), and a finished one rests on its last beat, which is where
     /// commit aims `El::offset` and `El::rotate` (`Sequence::rest`), so later changes spring. A
     /// repeating sequence that hasn't started holds its first beat, its rest too. A dropped
-    /// sequence writes nothing, and commit springs the element home. A channel a live binding
-    /// owns (`El::live_offset`, `El::live_rotation`) is left alone.
+    /// sequence or rotation loop writes nothing, and commit springs the element home. A channel a
+    /// live binding owns (`El::live_offset`, `El::live_rotation`) is left alone.
     pub(in crate::runtime) fn step_loops_into_scene(
         &self,
         nodes: &[Node],
@@ -242,6 +250,13 @@ impl MotionState {
                     set_sequence_prop(scene, *id, prop::OFFSET, offset, playing);
                 }
                 if !live(crate::live::Property::Rotation) {
+                    set_sequence_prop(scene, *id, prop::ROTATION, n.vis.rotate + turn, playing);
+                }
+            } else if n.vis.icon.is_none()
+                && let Some(turn) = track.rotation(now, reduced_motion)
+            {
+                let playing = track.active(now) && !track.held(reduced_motion);
+                if !n.live.iter().any(|b| b.property == crate::live::Property::Rotation) {
                     set_sequence_prop(scene, *id, prop::ROTATION, n.vis.rotate + turn, playing);
                 }
             }

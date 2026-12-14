@@ -241,6 +241,10 @@ pub(crate) struct Keyed {
     /// True when every paragraph boundary `y` is an exact integer below `2^24`, so
     /// `f64::from(ps[k].y)` matches the cumulative `f64` sum of `ps[..k]` bit-for-bit.
     pub(in crate::paragraphs) exact_int_y: bool,
+    pub(in crate::paragraphs) primary_face: Option<super::super::fallback_retain::PrimaryFace>,
+    pub(in crate::paragraphs) unclean_shaped: u32,
+    pub(in crate::paragraphs) cost_units: std::cell::Cell<u32>,
+    pub(crate) tracked_bytes: std::cell::Cell<u32>,
 }
 
 impl Keyed {
@@ -303,7 +307,49 @@ impl Keyed {
             width_top2,
             full_width_top2,
             exact_int_y,
+            primary_face: None,
+            unclean_shaped: 0,
+            cost_units: std::cell::Cell::new(0),
+            tracked_bytes: std::cell::Cell::new(0),
         }
+    }
+
+    /// Selects the best unchanged layout snapshot matching `whole` for sharing `Rc<str>` /
+    /// `Rc<[Span]>`: prefers `last_paragraphs` when it carries `keyed` or `lazy`, else `prev`.
+    #[inline]
+    pub(in crate::paragraphs) fn snapshot_source<'a>(
+        last_paragraphs: Option<&'a ParagraphLayout>,
+        prev: Option<&'a ParagraphLayout>,
+        whole: u64,
+    ) -> Option<&'a ParagraphLayout> {
+        last_paragraphs
+            .filter(|o| o.whole == whole && (o.keyed.is_some() || o.lazy.is_some()))
+            .or_else(|| prev.filter(|p| p.whole == whole))
+    }
+
+    /// Returns a verified whole-document `Rc<str>` matching `content` from `keyed`,
+    /// `last_paragraphs.lazy`, or `prev.lazy` so pending resizes reuse the buffer directly
+    /// without running `LazyContent::splice_checked`.
+    #[inline]
+    pub(in crate::paragraphs) fn reuse_whole_rc<'a>(
+        keyed: Option<&'a Keyed>,
+        last_paragraphs: Option<&'a ParagraphLayout>,
+        prev: Option<&'a ParagraphLayout>,
+        whole: u64,
+        content: &str,
+    ) -> Option<&'a Rc<str>> {
+        keyed.and_then(|k| k.content.as_ref()).or_else(|| {
+            last_paragraphs
+                .filter(|o| o.whole == whole)
+                .and_then(|o| o.lazy.as_deref())
+                .and_then(|pl| pl.content.as_whole_rc())
+                .or_else(|| {
+                    prev.filter(|p| p.whole == whole)
+                        .and_then(|p| p.lazy.as_deref())
+                        .and_then(|pl| pl.content.as_whole_rc())
+                })
+                .filter(|c| ***c == *content)
+        })
     }
 
     #[inline]
@@ -311,6 +357,12 @@ impl Keyed {
         self.width_top2 = width_top2;
         self.full_width_top2 = full_width_top2;
         self.exact_int_y = exact_int_y;
+    }
+
+    #[inline]
+    pub(in crate::paragraphs) fn set_fallback_summary(&mut self, primary_face: Option<super::super::fallback_retain::PrimaryFace>, unclean_shaped: u32) {
+        self.primary_face = primary_face;
+        self.unclean_shaped = unclean_shaped;
     }
 
     /// Refreshes the tracked `TextEdit` revision watermark when a cache hit serves an unchanged

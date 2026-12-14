@@ -38,6 +38,7 @@ impl Measurement<'_> {
             park_env,
             path_ids: self.path_ids,
             node_index: self.node_index,
+            tables: self.tables,
             splice_undo: &mut self.splice_undo,
             scroll_requests: self.scroll_requests,
             scrolls: self.scrolls,
@@ -499,6 +500,7 @@ struct MeasureVirtualCtx<'a, 'b> {
     park_env: Option<crate::el::virtual_list::VirtualParkEnv>,
     path_ids: &'a HashMap<types::NodePath, NodeId>,
     node_index: &'a NodeIndex,
+    tables: &'a types::NodeTables,
     splice_undo: &'a mut Option<retained::VirtualSpliceCheckpoint>,
     scroll_requests: &'a scroll::requests::Requests,
     scrolls: &'a mut HashMap<NodeId, ScrollState>,
@@ -609,8 +611,15 @@ fn measure_one_virtual(
     } else { 0.0 };
     let raw_off = ctx.scrolls.get(&scroll.id).map_or(0.0, |s| if horizontal { s.x.offset } else { s.offset });
     let can_anchor = !nested || nested_anchor::may_own_anchor(virtuals, path, true, &scroll.path, horizontal, top, true, raw_off);
+    let scroll_ins = ctx.tables.node_inset(scroll);
+    let vp_end_inset = if horizontal {
+        match scroll.flow() { crate::el::Flow::Ltr => scroll_ins[2], crate::el::Flow::Rtl => scroll_ins[0] }
+    } else {
+        scroll_ins[3]
+    }.max(0.0);
     let v = virtuals.get_mut(path).expect("virtual list");
     v.viewport = vp_ext;
+    v.viewport_end_inset = vp_end_inset;
     v.top = top;
     v.tail = tail;
     if !can_anchor { v.anchor = None; v.anchor_offset = None; }

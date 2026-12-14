@@ -418,7 +418,7 @@ impl RuntimeCore {
         }
 
         let (rows, cur, pad, vp, max_list_offset) =
-            (v.row_count(), v.mounted_row_range(), v.pad_start_f64(), f64::from(v.viewport), v.max_offset());
+            (v.row_count(), v.mounted_row_range(), v.pad_start_f64(), f64::from(v.viewport), v.camera_max_offset());
         let has_vis_obs = self.tree.nodes[list_idx].handlers.get().is_some_and(|h| h.on_visible_rows.is_some());
         // `observed_visible_*` compares row indices against `0..total_rows`, whereas `virtual_grid`
         // reports item ranges (`0..keys.len()`); fail closed only when a grid attaches `on_visible_rows`.
@@ -575,7 +575,7 @@ impl RuntimeCore {
             || v.top.to_bits() != cert.list_top_pt.to_bits()
             || f64::from(v.viewport).to_bits() != cert.list_viewport_pt.to_bits()
             || v.pad_start_f64().to_bits() != cert.list_pad_top_pt.to_bits()
-            || v.max_offset().to_bits() != cert.max_list_offset_pt.to_bits()
+            || v.camera_max_offset().to_bits() != cert.max_list_offset_pt.to_bits()
             || (f64::from(v.viewport) * f64::from(v.edge_vp())).to_bits() != cert.edge_pt.to_bits()
             || live_scroll_max != Some(cert.scroll_max_y_pt.to_bits())
         {

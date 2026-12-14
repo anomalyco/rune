@@ -43,7 +43,7 @@ pub mod linux;
 pub mod macos;
 #[cfg(any(
     not(all(target_arch = "wasm32", target_os = "unknown")),
-    feature = "web-video",
+    all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"),
     test
 ))]
 mod metal;

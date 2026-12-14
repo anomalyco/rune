@@ -114,7 +114,7 @@ impl ImageAtlas {
         let mut pending: Vec<(crate::slots::SlotKey, u64, FrameData, Option<Vec<[u32; 4]>>)> = Vec::new();
         for &key @ (id, level) in &self.shown_slots {
             let Some(slot) = self.slots.get(&key) else { continue };
-            if !slot.shown {
+            if !slot.exposure.is_shown() {
                 continue;
             }
             if slot.frame != 0
@@ -308,7 +308,7 @@ impl ImageAtlas {
         for &key in active_slots {
             if let Some(slot) = self.slots.get(&key)
                 && slot.page == index
-                && if mid_frame { slot.touched } else { slot.shown }
+                && if mid_frame { slot.exposure.is_touched() } else { slot.exposure.is_shown() }
             {
                 let rect = [slot.x, slot.y, slot.w, slot.h];
                 if !visible_rects.contains(&rect) {

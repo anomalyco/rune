@@ -62,6 +62,7 @@ impl NodeFlags {
     pub(in crate::runtime) const IN_SECURE: u32 = 1 << 31;
 
     const COMMIT_MARKS: u32 = Self::REBUILT | Self::REPAINTED;
+    const EPOCH_IGNORE: u32 = Self::COMMIT_MARKS | Self::VIRTUAL_MOUNT;
 
     const MOVED_STUB_KEEP: u32 = Self::INSTANT_CHANGES
         | Self::ANIMATED_CHANGES
@@ -100,7 +101,7 @@ impl NodeFlags {
 
     #[inline(always)]
     pub(in crate::runtime) const fn same_for_epoch(self, other: Self) -> bool {
-        (self.0 & !Self::COMMIT_MARKS) == (other.0 & !Self::COMMIT_MARKS)
+        (self.0 & !Self::EPOCH_IGNORE) == (other.0 & !Self::EPOCH_IGNORE)
     }
 
     #[inline(always)]
@@ -206,3 +207,7 @@ impl NodeLayoutFlags {
         self.0 & Self::STACKS_FORWARD_VERTICALLY != 0
     }
 }
+
+#[cfg(test)]
+#[path = "flags_tests.rs"]
+mod tests;

@@ -377,6 +377,7 @@ impl RuntimeCore {
             time_scaled,
             any_loop,
             tx.commit.lands(),
+            instant,
             self.reduced_motion,
         );
         taffy.compact_if_sparse(|me, slot| self.tree.nodes[me as usize].taffy = slot);

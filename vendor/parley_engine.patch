@@ -1664,10 +1664,10 @@ index 0000000..041b9b9
 +}
 diff --git a/src/shape/ascii_table.rs b/src/shape/ascii_table.rs
 new file mode 100644
-index 0000000..80d1b50
+index 0000000..dc02aaa
 --- /dev/null
 +++ b/src/shape/ascii_table.rs
-@@ -0,0 +1,1719 @@
+@@ -0,0 +1,1812 @@
 +// Copyright 2026 the Parley Authors
 +// SPDX-License-Identifier: Apache-2.0 OR MIT
 +
@@ -1705,6 +1705,8 @@ index 0000000..80d1b50
 +const INLINE_DIRTY_SPANS: usize = 8;
 +/// Upper bound on disjoint contextual/ligature dirty spans shaped separately in one run.
 +const MAX_DIRTY_SPANS: usize = 512;
++/// Upper bound on raw disjoint dirty spans collected before coalescing to [`MAX_DIRTY_SPANS`].
++const MAX_RAW_DIRTY_SPANS: usize = 8_192;
 +/// Plain-ASCII bytes required per additional dirty-span slot above [`INLINE_DIRTY_SPANS`].
 +const BYTES_PER_DIRTY_SPAN_BUDGET: usize = 64;
 +/// Minimum clean ASCII bytes required for segmented shaping to beat one full `harfrust` call.
@@ -1776,6 +1778,90 @@ index 0000000..80d1b50
 +    (mask & (1_u128 << byte)) != 0
 +}
 +
++/// Retains the `MAX_DIRTY_SPANS - 1` largest interior clean gaps in `spans`, merging the
++/// remaining spans in place without altering any outer padded boundary.
++///
++/// Returns the exact post-merge dirty byte count, or `None` if coalescing pushes dirty coverage
++/// above `n / 2` or leaves fewer than `MIN_SEGMENT_CLEAN_BYTES` clean bytes.
++#[cold]
++#[inline(never)]
++fn coalesce_dirty_spans(spans: &mut Vec<(u32, u32)>, n: usize) -> Option<usize> {
++    const KEEP_GAPS: usize = MAX_DIRTY_SPANS - 1;
++
++    let len = spans.len();
++    debug_assert!(
++        len > MAX_DIRTY_SPANS,
++        "coalesce_dirty_spans only runs above MAX_DIRTY_SPANS"
++    );
++
++    #[inline]
++    fn sift_down(heap: &mut [u64], mut pos: usize) {
++        let heap_len = heap.len();
++        loop {
++            let left = pos * 2 + 1;
++            if left >= heap_len {
++                break;
++            }
++            let right = left + 1;
++            let smallest = if right < heap_len && heap[right] < heap[left] {
++                right
++            } else {
++                left
++            };
++            if heap[pos] <= heap[smallest] {
++                break;
++            }
++            heap.swap(pos, smallest);
++            pos = smallest;
++        }
++    }
++
++    let mut heap = [0_u64; KEEP_GAPS];
++    for (i, slot) in heap.iter_mut().enumerate() {
++        let gap = spans[i + 1].0 - spans[i].1;
++        *slot = (u64::from(gap) << 32) | (i as u64);
++    }
++    for i in (0..KEEP_GAPS / 2).rev() {
++        sift_down(&mut heap, i);
++    }
++
++    for i in KEEP_GAPS..(len - 1) {
++        let gap = spans[i + 1].0 - spans[i].1;
++        let key = (u64::from(gap) << 32) | (i as u64);
++        if key > heap[0] {
++            heap[0] = key;
++            sift_down(&mut heap, 0);
++        }
++    }
++
++    let mut kept_clean_bytes = 0_usize;
++    for &key in &heap {
++        kept_clean_bytes += u32::try_from(key >> 32).unwrap_or(0) as usize;
++    }
++    let merged_dirty = (spans[len - 1].1 - spans[0].0) as usize - kept_clean_bytes;
++    if merged_dirty > n / 2 || n.saturating_sub(merged_dirty) < MIN_SEGMENT_CLEAN_BYTES {
++        return None;
++    }
++
++    for key in &mut heap {
++        *key &= u64::from(u32::MAX);
++    }
++    heap.sort_unstable();
++
++    let mut write_idx = 0_usize;
++    let mut cur_start = spans[0].0;
++    for key in heap {
++        let split_after = u32::try_from(key).unwrap_or(0) as usize;
++        spans[write_idx] = (cur_start, spans[split_after].1);
++        write_idx += 1;
++        cur_start = spans[split_after + 1].0;
++    }
++    spans[write_idx] = (cur_start, spans[len - 1].1);
++    spans.truncate(MAX_DIRTY_SPANS);
++
++    Some(merged_dirty)
++}
++
 +/// Verified per-`ShapePlan` lookup table for 0-ULP ASCII shaping.
 +pub(crate) struct AsciiShapeTable {
 +    eligible_mask: u128,
@@ -1840,9 +1926,10 @@ index 0000000..80d1b50
 +    /// solely due to contextual/ligature pairs in `fallback_next_mask`.
 +    ///
 +    /// Returns `None` if any byte is outside `allowed`, if active lookups disable segmentation
-+    /// (`segment_pad == 0`), if `bytes.len()` exceeds `u32::MAX`, if disjoint dirty spans exceed
-+    /// `(bytes.len() / BYTES_PER_DIRTY_SPAN_BUDGET).clamp(INLINE_DIRTY_SPANS, MAX_DIRTY_SPANS)`,
-+    /// if a multi-span run exceeding `INLINE_DIRTY_SPANS` has more than half its bytes dirty, or
++    /// (`segment_pad == 0`), if `bytes.len()` exceeds `u32::MAX`, if raw disjoint dirty spans
++    /// exceed `(bytes.len() / BYTES_PER_DIRTY_SPAN_BUDGET).clamp(INLINE_DIRTY_SPANS, MAX_RAW_DIRTY_SPANS)`,
++    /// if a multi-span run exceeding `INLINE_DIRTY_SPANS` has more than half its bytes dirty
++    /// (including after coalescing runs above `MAX_DIRTY_SPANS` down to `MAX_DIRTY_SPANS`), or
 +    /// if fewer than `MIN_SEGMENT_CLEAN_BYTES` clean bytes remain after padding.
 +    pub(crate) fn plan_segments(
 +        &self,
@@ -1874,7 +1961,8 @@ index 0000000..80d1b50
 +            return None;
 +        }
 +
-+        let max_spans = (n / BYTES_PER_DIRTY_SPAN_BUDGET).clamp(INLINE_DIRTY_SPANS, MAX_DIRTY_SPANS);
++        let raw_max_spans =
++            (n / BYTES_PER_DIRTY_SPAN_BUDGET).clamp(INLINE_DIRTY_SPANS, MAX_RAW_DIRTY_SPANS);
 +        let pad = usize::from(self.segment_pad);
 +        let mut inline = [(0_u32, 0_u32); INLINE_DIRTY_SPANS];
 +        let mut overflow = Vec::new();
@@ -1911,7 +1999,7 @@ index 0000000..80d1b50
 +                        continue;
 +                    }
 +                }
-+                if len == max_spans {
++                if len == raw_max_spans {
 +                    return None;
 +                }
 +                let next_dirty_bytes = dirty_bytes + (end - start);
@@ -1932,8 +2020,13 @@ index 0000000..80d1b50
 +            }
 +            i += 1;
 +        }
-+        if len == 0
-+            || n.saturating_sub(dirty_bytes) < MIN_SEGMENT_CLEAN_BYTES
++        if len == 0 {
++            return None;
++        }
++        if len > MAX_DIRTY_SPANS {
++            dirty_bytes = coalesce_dirty_spans(&mut overflow, n)?;
++            len = overflow.len();
++        } else if n.saturating_sub(dirty_bytes) < MIN_SEGMENT_CLEAN_BYTES
 +            || (len > INLINE_DIRTY_SPANS && dirty_bytes > n / 2)
 +        {
 +            return None;
@@ -4555,7 +4648,7 @@ index 63afadd..f08180a 100644
  
      let mut cluster = Cluster {
 diff --git a/src/shape/shaper.rs b/src/shape/shaper.rs
-index f1ad855..d27c403 100644
+index f1ad855..0275143 100644
 --- a/src/shape/shaper.rs
 +++ b/src/shape/shaper.rs
 @@ -5,10 +5,13 @@
@@ -4572,11 +4665,36 @@ index f1ad855..d27c403 100644
  use crate::{
      Analysis, CharInfo, ShapedText,
      itemize::{Item, Segment, TextRange},
-@@ -83,26 +86,101 @@ impl From<FontInstanceRef<'_>> for FontInstance {
+@@ -83,26 +86,128 @@ impl From<FontInstanceRef<'_>> for FontInstance {
      }
  }
  
 +static TOTAL_SHAPER_BYTES: AtomicUsize = AtomicUsize::new(0);
++
++/// Retained-capacity ceiling for segmented ASCII dirty-glyph scratch once oversized work subsides
++/// (Rune: `vendor/parley_engine.patch`).
++const SEG_SCRATCH_SHRINK_CAP: usize = 4_096;
++/// Consecutive `<= SEG_SCRATCH_SHRINK_CAP`-char `shape_text` calls before shrinking oversized
++/// segmented ASCII scratch buffers back to [`SEG_SCRATCH_SHRINK_CAP`].
++const SEG_OVERSIZED_QUIET_LIMIT: u8 = 32;
++
++fn shrink_oversized_seg_scratch(
++    seg_glyph_infos: &mut Vec<harfrust::GlyphInfo>,
++    seg_glyph_positions: &mut Vec<harfrust::GlyphPosition>,
++    seg_oversized_quiet_runs: &mut u8,
++) -> bool {
++    if seg_glyph_infos.capacity() <= SEG_SCRATCH_SHRINK_CAP
++        && seg_glyph_positions.capacity() <= SEG_SCRATCH_SHRINK_CAP
++    {
++        return false;
++    }
++    seg_glyph_infos.clear();
++    seg_glyph_positions.clear();
++    seg_glyph_infos.shrink_to(SEG_SCRATCH_SHRINK_CAP);
++    seg_glyph_positions.shrink_to(SEG_SCRATCH_SHRINK_CAP);
++    *seg_oversized_quiet_runs = 0;
++    true
++}
 +
 +#[cfg(feature = "std")]
 +struct AsciiFontHint {
@@ -4633,6 +4751,7 @@ index f1ad855..d27c403 100644
 +    seg_glyph_infos: Vec<harfrust::GlyphInfo>,
 +    seg_glyph_positions: Vec<harfrust::GlyphPosition>,
 +    seg_span_glyphs: Vec<(u32, u32, u32)>,
++    seg_oversized_quiet_runs: u8,
      features: Vec<harfrust::Feature>,
      char_cluster: CharCluster,
 +    peak_buffer_chars: usize,
@@ -4662,6 +4781,7 @@ index f1ad855..d27c403 100644
 +            seg_glyph_infos: Vec::new(),
 +            seg_glyph_positions: Vec::new(),
 +            seg_span_glyphs: Vec::new(),
++            seg_oversized_quiet_runs: 0,
              features: Vec::new(),
              char_cluster: CharCluster::default(),
 +            peak_buffer_chars: 0,
@@ -4678,7 +4798,7 @@ index f1ad855..d27c403 100644
          }
      }
  }
-@@ -114,6 +192,127 @@ impl core::fmt::Debug for Shaper {
+@@ -114,6 +219,127 @@ impl core::fmt::Debug for Shaper {
  }
  
  impl Shaper {
@@ -4806,7 +4926,7 @@ index f1ad855..d27c403 100644
      /// Shape text into glyphs, overwriting `shaped_text`.
      ///
      /// The `text` passed in must be the same as used for producing `analysis`.
-@@ -124,7 +323,7 @@ impl Shaper {
+@@ -124,7 +350,7 @@ impl Shaper {
      /// language.
      ///
      /// `char_style_indices` holds per-character style indices; these are copied onto
@@ -4815,11 +4935,14 @@ index f1ad855..d27c403 100644
      /// cluster's style index is that of its logically first constituent character.
      ///
      /// Characters that don't have a particular script have their script resolved based on
-@@ -147,16 +346,21 @@ impl Shaper {
+@@ -147,16 +373,24 @@ impl Shaper {
          mut select_font: impl FontSelector,
          shaped_text: &mut ShapedText,
      ) {
 +        let char_count = analysis.char_info().len();
++        if char_count > SEG_SCRATCH_SHRINK_CAP {
++            self.seg_oversized_quiet_runs = 0;
++        }
          shaped_text.clear();
 -        shaped_text.reserve(text.len());
 +        shaped_text.reserve(char_count);
@@ -4839,7 +4962,7 @@ index f1ad855..d27c403 100644
          let mut previous_item_end = 0;
          let mut itemizer = analysis.itemize(text);
  
-@@ -172,29 +376,34 @@ impl Shaper {
+@@ -172,29 +406,34 @@ impl Shaper {
  
              loop {
                  let segment = itemizer
@@ -4879,10 +5002,26 @@ index f1ad855..d27c403 100644
  
                  debug_assert!(
                      segment.range.char_range.end <= item.char_end as usize,
-@@ -208,6 +417,13 @@ impl Shaper {
+@@ -208,6 +447,29 @@ impl Shaper {
              previous_item_end = item.char_end;
          }
  
++        if char_count <= SEG_SCRATCH_SHRINK_CAP
++            && (self.seg_glyph_infos.capacity() > SEG_SCRATCH_SHRINK_CAP
++                || self.seg_glyph_positions.capacity() > SEG_SCRATCH_SHRINK_CAP)
++        {
++            self.seg_oversized_quiet_runs = self.seg_oversized_quiet_runs.saturating_add(1);
++            if self.seg_oversized_quiet_runs >= SEG_OVERSIZED_QUIET_LIMIT
++                && shrink_oversized_seg_scratch(
++                    &mut self.seg_glyph_infos,
++                    &mut self.seg_glyph_positions,
++                    &mut self.seg_oversized_quiet_runs,
++                )
++            {
++                shaper_grew = true;
++            }
++        }
++
 +        if shaper_grew
 +            || self.features.capacity() != features_cap_before
 +            || self.char_cluster.retained_bytes() != cluster_bytes_before
@@ -4893,7 +5032,7 @@ index f1ad855..d27c403 100644
          assert_eq!(
              previous_item_end as usize, char_count,
              "`items` does not cover the entire source text"
-@@ -220,6 +436,593 @@ impl Shaper {
+@@ -220,6 +482,603 @@ impl Shaper {
      }
  }
  
@@ -5188,6 +5327,9 @@ index f1ad855..d27c403 100644
 +        );
 +        if let Some(cache::AsciiTableState::Ready(table)) = scx.ascii_table_cache.get_mut(&plan_key)
 +        {
++            if plan.dirty_bytes() > SEG_SCRATCH_SHRINK_CAP {
++                scx.seg_oversized_quiet_runs = 0;
++            }
 +            let (ok, returned_buf) = try_shape_ascii_segmented(
 +                text,
 +                &range,
@@ -5233,6 +5375,13 @@ index f1ad855..d27c403 100644
 +                scx.ascii_table_hits += 1;
 +                scx.unicode_buffer = Some(buffer);
 +                return;
++            }
++            if shrink_oversized_seg_scratch(
++                &mut scx.seg_glyph_infos,
++                &mut scx.seg_glyph_positions,
++                &mut scx.seg_oversized_quiet_runs,
++            ) {
++                *shaper_grew = true;
 +            }
 +        }
 +    }
@@ -5487,7 +5636,7 @@ index f1ad855..d27c403 100644
  /// Shape one segment.
  ///
  /// Returns `Err(())` if shaping should be aborted, which happens iff [`FontSelector::select_font`]
-@@ -227,12 +1030,14 @@ impl Shaper {
+@@ -227,12 +1086,14 @@ impl Shaper {
  fn shape_segment(
      scx: &mut Shaper,
      text: &str,
@@ -5502,7 +5651,7 @@ index f1ad855..d27c403 100644
  ) -> Result<(), ()> {
      select_font.begin_segment(segment, options);
  
-@@ -249,8 +1054,6 @@ fn shape_segment(
+@@ -249,8 +1110,6 @@ fn shape_segment(
          return Ok(()); // No clusters
      }
  
@@ -5511,7 +5660,7 @@ index f1ad855..d27c403 100644
      // Shaping inputs that are constant over the segment.
      let direction = if segment.bidi_level.is_rtl() {
          harfrust::Direction::RightToLeft
-@@ -271,110 +1074,42 @@ fn shape_segment(
+@@ -271,110 +1130,42 @@ fn shape_segment(
          )
      }));
  
@@ -5520,13 +5669,7 @@ index f1ad855..d27c403 100644
 -        // TODO: How do we want to handle errors like this?
 -        let font_ref =
 -            harfrust::FontRef::from_index(font.font.data.as_ref(), font.font.index).unwrap();
-+    // Pre-scan plain ASCII segments once so single-run shaping avoids rescanning bytes, while
-+    // keeping exact per-grapheme `select_font` calls to preserve font-stack fallback priority and
-+    // custom selector behaviour with zero duplicate callbacks.
-+    let seg_ascii_mask = (segment_text.len() == segment_char_info.len())
-+        .then(|| ascii_table::scan_plain_ascii(segment_text.as_bytes()))
-+        .flatten();
- 
+-
 -        // Create harfrust shaper
 -        let shaper_data = scx.shape_data_cache.entry(
 -            cache::ShapeDataKey::new(font.font.data.id(), font.font.index),
@@ -5546,7 +5689,13 @@ index f1ad855..d27c403 100644
 -                )
 -            },
 -        );
--
++    // Pre-scan plain ASCII segments once so single-run shaping avoids rescanning bytes, while
++    // keeping exact per-grapheme `select_font` calls to preserve font-stack fallback priority and
++    // custom selector behaviour with zero duplicate callbacks.
++    let seg_ascii_mask = (segment_text.len() == segment_char_info.len())
++        .then(|| ascii_table::scan_plain_ascii(segment_text.as_bytes()))
++        .flatten();
+ 
 -        let harf_shaper = shaper_data
 -            .shaper(&font_ref)
 -            .instance(Some(instance))
@@ -5654,7 +5803,7 @@ index f1ad855..d27c403 100644
  
      // This is the run being accumulated, i.e., consecutive graphemes for which `select_font`
      // returns the same font.
-@@ -398,7 +1133,8 @@ fn shape_segment(
+@@ -398,7 +1189,8 @@ fn shape_segment(
  
      for grapheme_length in grapheme_lengths {
          let (byte_start, char_start) = (byte_end, char_end);
@@ -5664,7 +5813,7 @@ index f1ad855..d27c403 100644
          char_end += grapheme_length;
          let grapheme = TextRange {
              byte_range: byte_start..byte_end,
-@@ -406,7 +1142,7 @@ fn shape_segment(
+@@ -406,7 +1198,7 @@ fn shape_segment(
          };
  
          let font = select_font
@@ -5673,7 +5822,7 @@ index f1ad855..d27c403 100644
              .ok_or(())?;
  
          if let Some((run_font, run_range)) = &mut run
-@@ -415,15 +1151,51 @@ fn shape_segment(
+@@ -415,15 +1207,51 @@ fn shape_segment(
              run_range.byte_range.end = byte_end;
              run_range.char_range.end = char_end;
          } else {
@@ -5728,7 +5877,7 @@ index f1ad855..d27c403 100644
      }
  
      Ok(())
-@@ -447,6 +1219,116 @@ fn variations_iter<'a>(
+@@ -447,6 +1275,116 @@ fn variations_iter<'a>(
          }))
  }
  
@@ -5845,7 +5994,7 @@ index f1ad855..d27c403 100644
  pub(crate) fn script_to_harfrust(script: fontique::Script) -> harfrust::Script {
      harfrust::Script::from_iso15924_tag(harfrust::Tag::new(&script.to_bytes()))
          .unwrap_or(harfrust::script::UNKNOWN)
-@@ -473,4 +1355,21 @@ pub trait FontSelector {
+@@ -473,4 +1411,21 @@ pub trait FontSelector {
          options: &ShapeOptions<'_>,
          cluster: &mut CharCluster,
      ) -> Option<FontInstanceRef<'_>>;

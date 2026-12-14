@@ -157,8 +157,22 @@ impl ThumbnailDecoder {
         let (uw, uh, rgba) = nv12::byte_frame_to_rgba(&frame, self.still.picture.orient)?;
         let (nw, nh) = self.still.picture.natural;
         let (tw, th) = rune_image::scaled_dimensions(nw.max(1), nh.max(1), max_size);
-        let (width, height, rgba) = rune_image::downsample_rgba(uw, uh, rgba, tw, th)
-            .map_err(|e| e.to_string())?;
+        let (tw, th) = if uw > 0 && uh > 0 && (tw > uw || th > uh) {
+            let scale = (f64::from(uw) / f64::from(tw)).min(f64::from(uh) / f64::from(th));
+            (
+                (f64::from(tw) * scale).round().clamp(1.0, f64::from(uw)) as u32,
+                (f64::from(th) * scale).round().clamp(1.0, f64::from(uh)) as u32,
+            )
+        } else {
+            (tw, th)
+        };
+        let (width, height, rgba) = if (tw, th) == (uw, uh) {
+            (uw, uh, rgba)
+        } else {
+            let out = rune_image::downsample_rgba(uw, uh, &rgba, tw, th)
+                .map_err(|e| e.to_string())?;
+            (tw, th, out)
+        };
         Ok(DecodedFrame { width, height, rgba, gamut: frame.color.gamut, actual_time: pts.max(0.0) })
     }
 

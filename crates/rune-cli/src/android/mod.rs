@@ -27,6 +27,8 @@ pub mod zip;
 #[cfg(test)]
 mod compact_tests;
 #[cfg(test)]
+mod so_tests;
+#[cfg(test)]
 mod tests;
 
 use std::fmt;
@@ -36,6 +38,7 @@ use crate::args::usage_fmt;
 
 pub use cli::{AndroidBuildArgs, AndroidCommand, AndroidRunArgs};
 pub(crate) use cli::{ANDROID_HELP, parse_android};
+pub use so::StripMode;
 
 /// Supported Android native ABIs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -186,21 +189,27 @@ impl HostOs {
     /// Parses an NDK target clang wrapper filename `<prefix><api>-clang[.cmd|.exe|.bat]` and returns
     /// `(api_level, preference_rank)` where lower rank is preferred on Windows (`.cmd` / `.exe`).
     pub fn parse_ndk_clang_filename(self, file_name: &str, prefix: &str) -> Option<(u32, u8)> {
-        let rest = file_name.strip_prefix(prefix)?;
         let (digits, rank) = match self {
             Self::Windows => {
-                if let Some(d) = rest.strip_suffix("-clang.cmd") {
-                    (d, 0)
+                let lower = file_name.to_ascii_lowercase();
+                let lower_prefix = prefix.to_ascii_lowercase();
+                let rest = lower.strip_prefix(&lower_prefix)?;
+                let (d_len, rank) = if let Some(d) = rest.strip_suffix("-clang.cmd") {
+                    (d.len(), 0)
                 } else if let Some(d) = rest.strip_suffix("-clang.exe") {
-                    (d, 1)
+                    (d.len(), 1)
                 } else if let Some(d) = rest.strip_suffix("-clang.bat") {
-                    (d, 2)
+                    (d.len(), 2)
                 } else {
                     let d = rest.strip_suffix("-clang")?;
-                    (d, 3)
-                }
+                    (d.len(), 3)
+                };
+                (&file_name[prefix.len()..prefix.len() + d_len], rank)
             }
-            Self::Linux | Self::MacOs => (rest.strip_suffix("-clang")?, 0),
+            Self::Linux | Self::MacOs => {
+                let rest = file_name.strip_prefix(prefix)?;
+                (rest.strip_suffix("-clang")?, 0)
+            }
         };
         if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
             return None;

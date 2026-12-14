@@ -654,6 +654,15 @@ impl TextSystem {
         self.run_kept_touch(g, None);
     }
 
+    /// Immediately scans cached layouts, paragraphs, elisions, and runs without deferral,
+    /// refreshing `used` only for entries still held (`Rc::strong_count > 1`) and clearing any
+    /// pending deferred-touch window so dropped exiting layouts are never kept alive by `in_window`.
+    #[doc(hidden)]
+    pub fn touch_kept_layouts_now(&mut self) {
+        let g = self.generation;
+        self.run_kept_touch(g, None);
+    }
+
     #[doc(hidden)]
     pub fn cached_layout_count(&self) -> usize {
         self.layouts.len()

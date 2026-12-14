@@ -14,7 +14,7 @@ use crate::render::Instance;
 use crate::text::outline::Support;
 use crate::{Color, Cx, El, Env, FontSmoothing, Runtime, Spring, TextStyle, col, el, row, text};
 
-fn rgb(r: f32, g: f32, b: f32) -> Color {
+pub(super) fn rgb(r: f32, g: f32, b: f32) -> Color {
     Color { r, g, b, a: 1.0 }
 }
 
@@ -26,7 +26,7 @@ fn node_idx<S: 'static>(rt: &Runtime<S>, key: &str) -> usize {
         .unwrap_or_else(|| panic!("missing node {key:?}"))
 }
 
-fn make_triple<S: Clone + 'static>(
+pub(super) fn make_triple<S: Clone + 'static>(
     state: S,
     view: fn(&S, &mut Cx<S>) -> El,
     vp: (f32, f32),
@@ -48,7 +48,7 @@ fn make_triple<S: Clone + 'static>(
     rts
 }
 
-fn step_triple<S: 'static>(rts: &mut [Runtime<S>; 3], dt: f64) -> bool {
+pub(super) fn step_triple<S: 'static>(rts: &mut [Runtime<S>; 3], dt: f64) -> bool {
     rts[0].frame(dt);
     let moving = rts[1].frame(dt);
     rts[2].paint.keep.off_once = true;
@@ -60,7 +60,7 @@ fn rect_bits_eq(a: [f32; 4], b: [f32; 4]) -> bool {
     a.map(f32::to_bits) == b.map(f32::to_bits)
 }
 
-fn assert_triple_parity<S: 'static>(rts: &[Runtime<S>; 3], label: &str) {
+pub(super) fn assert_triple_parity<S: 'static>(rts: &[Runtime<S>; 3], label: &str) {
     let [strict, copied, fresh] = rts;
     assert_eq!(strict.paint_keep_mismatches(), 0, "{label}: strict PaintKeep mismatch");
     let a = bytemuck::cast_slice::<Instance, u8>(&copied.instances);

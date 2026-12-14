@@ -1,0 +1,1 @@
+- **Motion re-exports (`rune`):** Re-exported `Keyframe`, `Keyframes`, `VelocityTracker`, `rubber_band`, `rubber_band_clamp`, and `rubber_band_with` from `rune_motion` at the `rune` crate root so apps can build multi-step keyframe tracks, track gesture release velocity, and apply rubber-band overscroll damping without adding a direct `rune-motion` dependency (Fixes #7368).

@@ -86,11 +86,24 @@ impl requests::ScrollTables {
 }
 
 impl RuntimeCore {
+    /// End-edge padding + laid-out border inset of horizontal scroll viewport `i` (points),
+    /// clamped at 0 (physical right in LTR, physical left in RTL).
+    #[inline]
+    pub(in crate::runtime) fn scroll_end_inset_x(&self, i: usize) -> f32 {
+        let ins = self.tree.tables.node_inset(&self.tree.nodes[i]);
+        (match self.tree.nodes[i].flow() {
+            crate::el::Flow::Ltr => ins[2],
+            crate::el::Flow::Rtl => ins[0],
+        })
+        .max(0.0)
+    }
+
     /// How far horizontal viewport `i`'s content reaches past its end edge (its right, or its
     /// left right to left), negative while it fits.
     fn scroll_overflow_x(&self, i: usize) -> f64 {
         let view = self.tree.nodes[i].target;
         let flow = self.tree.nodes[i].flow();
+        let end_pad = f64::from(self.scroll_end_inset_x(i));
         let s = self.env.scale;
         let mut content_w = self
             .scroll_children(i)
@@ -104,13 +117,13 @@ impl RuntimeCore {
                     return f64::from(match flow {
                         crate::el::Flow::Ltr => frame.x + frame.w,
                         crate::el::Flow::Rtl => view[2] - view[0] - frame.x,
-                    });
+                    }) + end_pad;
                 }
                 let r = child.target;
                 f64::from(match flow {
                     crate::el::Flow::Ltr => r[2] - view[0],
                     crate::el::Flow::Rtl => view[2] - r[0],
-                })
+                }) + end_pad
             })
             .reduce(f64::max)
             .unwrap_or(0.0);
@@ -144,7 +157,7 @@ impl RuntimeCore {
                     crate::el::Flow::Ltr if full_w > inner_w + 0.5 => {
                         let right =
                             n.target[0] + ins[0] + full_w.ceil() + ins[2].max(caret_pad);
-                        content_w = content_w.max(f64::from(right - view[0]));
+                        content_w = content_w.max(f64::from(right - view[0]) + end_pad);
                     }
                     crate::el::Flow::Rtl => {
                         if let Some((lo, _)) = laid.view().extent() {
@@ -152,7 +165,7 @@ impl RuntimeCore {
                             if lo_pt < -0.5 {
                                 let left = n.target[0] + ins[0] + lo_pt.floor()
                                     - ins[0].max(caret_pad);
-                                content_w = content_w.max(f64::from(view[2] - left));
+                                content_w = content_w.max(f64::from(view[2] - left) + end_pad);
                             }
                         }
                     }
