@@ -189,7 +189,9 @@ impl CodeEditor {
         self
     }
 
-    /// Highlights the active caret line across both the gutter and code pane (`true` by default).
+    /// Highlights the caret line when collapsed or the selection's active `focus` line across both
+    /// the gutter and code pane (`true` by default), keeping full-line forward selections ending at
+    /// `'\n'` on the last selected line.
     pub fn highlight_active_line(mut self, on: bool) -> Self {
         self.highlight_active_line = on;
         self
