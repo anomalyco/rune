@@ -140,9 +140,7 @@ impl TextSystem {
         let glide = self.glide;
         let end = line_range.end.min(layout.len());
         let start = line_range.start.min(end);
-        if start >= end {
-            return;
-        }
+        if start >= end { return; }
         let mut table = std::mem::take(&mut self.cluster_scratch);
         let mut coords = std::mem::take(&mut self.coords_scratch);
         let need_bytes = bytes || offset.is_some() || !self.ink_spans.is_empty();
@@ -164,16 +162,27 @@ impl TextSystem {
                 let baseline = (origin[1] + face.baseline * k).round();
                 let mark_ys = crate::layout::symbol_spacing::run_mark_y_offsets(&glyph_run);
                 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-                if self.glyph_effect.is_none() && crate::fonts::platform_face::is(&face.font) {
+                let platform = crate::fonts::platform_face::is(&face.font);
+                let pen_x = |rel: f32, x: f32| {
+                    if k == 1.0 { origin[0] + rel + (x + shift_x) } else { origin[0] + (rel + (x + shift_x)) * k }
+                };
+                let position = |at: [f32; 2], byte| {
+                    let Some(offset) = offset else { return (at, glide) };
+                    let [dx, dy] = offset(&line, byte).map(|d| d * k);
+                    // Canvas fallback masks take their phase from the pen, not
+                    // TextSystem::glide. Warm the same phase we'll actually draw.
+                    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+                    if platform { return ([at[0] + dx, at[1] + dy], glide); }
+                    (at, [glide[0] + dx, glide[1] + dy])
+                };
+                #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+                if self.glyph_effect.is_none() && platform {
                     let mut pre_rel = glyph_run.offset();
                     let mut pre_reqs: Vec<(u32, f32)> = Vec::new();
-                    for g in glyph_run.glyphs() {
-                        let x = if k == 1.0 {
-                            origin[0] + pre_rel + (g.x + shift_x)
-                        } else {
-                            origin[0] + (pre_rel + (g.x + shift_x)) * k
-                        };
-                        pre_reqs.push((g.id, x));
+                    for (index, g) in glyph_run.glyphs().enumerate() {
+                        let byte = table.get(gi + index).copied().unwrap_or(0);
+                        let (pen, _) = position([pen_x(pre_rel, g.x), baseline], byte);
+                        pre_reqs.push((g.id, pen[0]));
                         pre_rel += g.advance;
                     }
                     self.prewarm_platform_glyphs(&face, k, &pre_reqs);
@@ -184,21 +193,12 @@ impl TextSystem {
                         let b = table.get(gi).copied().unwrap_or(0);
                         gi += 1;
                         b
-                    } else {
-                        0
-                    };
+                    } else { 0 };
                     let ink = if self.ink_spans.is_empty() { 0 } else { self.ink_at(cluster_byte, &mut cursor) };
                     let byte = if bytes { cluster_byte } else { 0 };
                     let gy = mark_ys.as_ref().and_then(|ys| ys.get(run_gi).copied()).unwrap_or(g.y);
-                    let at = if k == 1.0 {
-                        [origin[0] + rel + (g.x + shift_x), baseline + gy]
-                    } else {
-                        [origin[0] + (rel + (g.x + shift_x)) * k, baseline + gy * k]
-                    };
-                    if let Some(offset) = offset {
-                        let [dx, dy] = offset(&line, cluster_byte);
-                        self.glide = [glide[0] + dx * k, glide[1] + dy * k];
-                    }
+                    let (at, motion) = position([pen_x(rel, g.x), baseline + gy * k], cluster_byte);
+                    if offset.is_some() { self.glide = motion; }
                     self.push_glyph(&face, &coords, g.id, at, k, ink, byte, out);
                     rel += g.advance;
                 }
