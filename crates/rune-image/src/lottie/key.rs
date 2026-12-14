@@ -22,7 +22,7 @@ pub(super) fn immediate_error(
         source_url,
         animation_id.map(Arc::from),
     ));
-    state.result.set(Err(err)).ok();
+    state.set_immediate_error(err);
     Lottie::new(state)
 }
 

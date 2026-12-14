@@ -657,3 +657,100 @@ fn gpu_resident_slot_rejects_out_of_order_stale_generation_publish() {
         Some(3)
     );
 }
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[test]
+fn budgeted_end_frame_keeps_mid_frame_resized_slot_urgent_under_zero_budget() {
+    struct ResetGuard {
+        _scope: crate::gpu_upload::test_scope::ScopeGuard,
+    }
+    impl Drop for ResetGuard {
+        fn drop(&mut self) {
+            crate::reset_residency_for_test();
+        }
+    }
+
+    let _guard = ResetGuard { _scope: crate::gpu_upload::test_scope::enter() };
+    crate::reset_residency_for_test();
+    crate::ImageCache::set_gpu_budget(Some(crate::GpuBudget {
+        resident: 64 * 1024 * 1024,
+        volatile: 0,
+    }));
+
+    let mut atlas = ImageAtlas::default();
+    atlas.set_backing(Backing::Gpu);
+    assert!(atlas.gpu_budget_active());
+
+    // Pre-size page 0 to 1024x1024 so subsequent tiles stay on page 0 without full-page resize.
+    let anchor = make_px(1024, 512, [1, 1, 1, 255]);
+    let filler = make_px(1024, 128, [2, 2, 2, 255]);
+    assert_eq!(atlas.place(&anchor, [1024.0, 512.0]).unwrap().page, 0);
+    assert_eq!(atlas.place(&filler, [1024.0, 128.0]).unwrap().page, 0);
+    atlas.drain_page_uploads(0, true, |_, _, _, _, _| {});
+    atlas.end_frame();
+
+    // Frame 1: queue a background tile without uploading it yet.
+    let bg = make_px(256, 256, [10, 20, 30, 255]);
+    let p_bg = atlas.place(&bg, [256.0; 2]).unwrap();
+    assert_eq!(p_bg.page, 0);
+    atlas.place(&anchor, [1024.0, 512.0]).unwrap();
+    atlas.place(&filler, [1024.0, 128.0]).unwrap();
+    atlas.end_frame();
+
+    // Frame 2: scroll away from `bg`, and resize a visible slot `mid` mid-frame so `(mid.id, 0)`
+    // is enqueued twice in `touched_slots` before budgeted `end_frame()`.
+    let mid = make_px(128, 128, [0, 255, 255, 255]);
+    atlas.place(&anchor, [1024.0, 512.0]).unwrap();
+    atlas.place(&filler, [1024.0, 128.0]).unwrap();
+    let p_mid_old = atlas.place(&mid, [128.0; 2]).unwrap();
+    mid.set(64, 64, [255, 0, 255, 255].repeat(64 * 64));
+    let p_mid_new = atlas.place(&mid, [64.0; 2]).unwrap();
+    assert_eq!((p_mid_old.page, p_mid_new.page), (0, 0));
+    assert!(
+        atlas.touched_slots.iter().filter(|&&k| k == (mid.id, 0)).count() >= 2,
+        "mid-frame resize must enqueue the resized key twice in touched_slots"
+    );
+
+    atlas.end_frame();
+    assert!(
+        atlas.slots.get(&(mid.id, 0)).is_some_and(|s| s.shown),
+        "duplicate touched_slots entry must not clobber slot.shown back to false"
+    );
+    assert_eq!(
+        atlas.shown_slots.iter().filter(|&&k| k == (mid.id, 0)).count(),
+        1,
+        "shown_slots must deduplicate promoted keys"
+    );
+
+    // Post-end_frame with 0 remaining background budget and forward-progress slot already spent:
+    // both `mid`'s resized slot and its deferred previous rect stay urgent, while `bg` defers.
+    let plan = atlas.plan_budgeted_pending(0, 0, true);
+    let mut mid_new_decision = None;
+    let mut mid_old_decision = None;
+    let mut bg_decision = None;
+    for (p, &decision) in atlas.pages[0].pending.iter().zip(&plan) {
+        let rect = [p.slot_x, p.slot_y, p.slot_w, p.slot_h];
+        if rect == p_mid_new.rect {
+            mid_new_decision = Some(decision);
+        } else if rect == p_mid_old.rect {
+            mid_old_decision = Some(decision);
+        } else if rect == p_bg.rect {
+            bg_decision = Some(decision);
+        }
+    }
+    assert_eq!(
+        mid_new_decision,
+        Some((true, true)),
+        "resized visible slot must stay urgent after budgeted end_frame()"
+    );
+    assert_eq!(
+        mid_old_decision,
+        Some((true, true)),
+        "mid-frame resized previous rect must stay urgent in deferred_prev_frame"
+    );
+    assert_eq!(
+        bg_decision,
+        Some((false, false)),
+        "unshown background tile must defer under zero remaining budget"
+    );
+}

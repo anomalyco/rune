@@ -393,7 +393,7 @@ fn dropped_pending_handle_cancels_without_waking() {
     let pending = cache.load_gated([77u8; 32], MOVING_RECT_JSON.as_bytes(), gate_rx);
     assert!(pending.is_pending());
     drop(pending);
-    gate_tx.send(()).expect("release worker");
+    drop(gate_tx.send(()));
 
     // Queue a second load to flush the worker pool cleanly, then check wakes == 1 (only second).
     let live = cache.load(MOVING_RECT_JSON.as_bytes());

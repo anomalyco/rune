@@ -154,17 +154,39 @@ fn an_image_shown_again_after_a_while_is_not_copied_again() {
 
 #[test]
 fn a_full_atlas_starts_over_pages_that_show_nothing_before_it_grows() {
+    use crate::atlas::IMAGE_ATLAS_MAX_PAGES;
+
     let mut atlas = ImageAtlas::default();
-    let old: Vec<Pixels> = (0..4).map(|_| { let p = Pixels::new(); p.set(512, 512, vec![1; 512 * 512 * 4]); p }).collect();
+    let make_tile = |fill: u8| {
+        let p = Pixels::new();
+        p.set(512, 512, vec![fill; 512 * 512 * 4]);
+        p
+    };
+    let old: Vec<Pixels> = (0..4).map(|_| make_tile(1)).collect();
     for p in &old { atlas.place(p, [512.0; 2]); }
     atlas.end_frame();
     atlas.end_frame();
     assert_eq!(atlas.pages.len(), 1);
-    let new = Pixels::new();
-    new.set(512, 512, vec![2; 512 * 512 * 4]);
-    assert_eq!(atlas.place(&new, [512.0; 2]).unwrap().rect, [0, 0, 512, 512]);
-    assert_eq!(atlas.pages.len(), 1);
-    assert!(!atlas.slots.contains_key(&(old[0].id, 0)), "the page's old images are forgotten");
+
+    // Under IMAGE_ATLAS_MAX_PAGES, a full unshown page stays warm while the next image grows to page 1.
+    let new = make_tile(2);
+    assert_eq!(atlas.place(&new, [512.0; 2]).unwrap().page, 1);
+    assert_eq!(atlas.pages.len(), 2);
+    assert!(atlas.slots.contains_key(&(old[0].id, 0)), "under the page cap, page 0 stays warm");
+
+    // Once at IMAGE_ATLAS_MAX_PAGES with all pages unshown, the next tile resets idle page 0.
+    let rest: Vec<Pixels> = (0..(IMAGE_ATLAS_MAX_PAGES * 4 - 5)).map(|_| make_tile(3)).collect();
+    for p in &rest { atlas.place(p, [512.0; 2]); }
+    atlas.end_frame();
+    atlas.end_frame();
+    assert_eq!(atlas.pages.len(), IMAGE_ATLAS_MAX_PAGES);
+
+    let extra = make_tile(4);
+    let placed = atlas.place(&extra, [512.0; 2]).unwrap();
+    assert_eq!(placed.page, 0);
+    assert_eq!(placed.rect, [0, 0, 512, 512]);
+    assert_eq!(atlas.pages.len(), IMAGE_ATLAS_MAX_PAGES);
+    assert!(!atlas.slots.contains_key(&(old[0].id, 0)), "the idle page's old images are forgotten");
 }
 
 /// A new image earlier in the tree than a body that fills the first page: the body isn't

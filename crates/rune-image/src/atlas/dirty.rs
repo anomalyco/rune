@@ -299,11 +299,16 @@ impl ImageAtlas {
         mut deferred_uploaded_any: bool,
     ) -> Vec<(bool, bool)> {
         let page = &self.pages[index];
+        let mid_frame = page.touched
+            || !self.touched_slots.is_empty()
+            || !self.deferred_this_frame.is_empty();
+        let active_slots = if mid_frame { &self.touched_slots } else { &self.shown_slots };
+        let active_deferred = if mid_frame { &self.deferred_this_frame } else { &self.deferred_prev_frame };
         let mut visible_rects: Vec<[u32; 4]> = Vec::new();
-        for &key in self.touched_slots.iter().chain(&self.shown_slots) {
+        for &key in active_slots {
             if let Some(slot) = self.slots.get(&key)
                 && slot.page == index
-                && (slot.touched || slot.shown)
+                && if mid_frame { slot.touched } else { slot.shown }
             {
                 let rect = [slot.x, slot.y, slot.w, slot.h];
                 if !visible_rects.contains(&rect) {
@@ -318,8 +323,7 @@ impl ImageAtlas {
         for (i, p) in page.pending.iter().enumerate() {
             let slot_rect = [p.slot_x, p.slot_y, p.slot_w, p.slot_h];
             let urgent = visible_rects.contains(&slot_rect)
-                || self
-                    .deferred_this_frame
+                || active_deferred
                     .iter()
                     .any(|&(dp, dx, dy, dw)| dp == index && p.same_slot(dx, dy, dw));
             if urgent {

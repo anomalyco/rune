@@ -13,6 +13,8 @@ use rune_core::{DotLottieLimits, LottieAnimation, LottieError, LottieImageAsset,
 use crate::{Image, ImageCache, ImageLimits};
 
 use super::cache::CacheInner;
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+use super::handle::NotifyGuard;
 use super::handle::{LoadedLottie, Lottie, State};
 
 type AssetResolver = Box<dyn FnMut(&LottieImageAsset) -> Option<Arc<[u8]>> + Send>;
@@ -273,19 +275,19 @@ fn finish_state(
     waker: &Waker,
     outcome: Result<Arc<LoadedLottie>, LottieError>,
 ) {
-    {
-        let Some(state) = weak.upgrade() else {
-            return;
-        };
-        let retain = outcome.as_ref().ok().map(|l| (l.estimated_bytes, l.anim_bytes));
-        if state.result.set(outcome).is_err() {
-            return;
-        }
-        if let (Some((bytes, gauge_bytes)), Some(cache)) = (retain, cache_weak.upgrade()) {
-            let id = state.id;
-            let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-            guard.retain_in_lru_with_gauge(id, state, bytes, gauge_bytes);
-        }
+    let Some(state) = weak.upgrade() else {
+        return;
+    };
+    let retain = outcome.as_ref().ok().map(|l| (l.estimated_bytes, l.anim_bytes));
+    if state.result.set(outcome).is_err() {
+        return;
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    let _notify = NotifyGuard::enter(&state);
+    if let (Some((bytes, gauge_bytes)), Some(cache)) = (retain, cache_weak.upgrade()) {
+        let id = state.id;
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain_in_lru_with_gauge(id, Arc::clone(&state), bytes, gauge_bytes);
     }
     waker();
 }
@@ -422,9 +424,7 @@ pub(super) fn spawn_load(
         if !enqueue_job(job) {
             handle
                 .state()
-                .result
-                .set(Err(LottieError::Io("lottie background worker stopped".into())))
-                .ok();
+                .set_immediate_error(LottieError::Io("lottie background worker stopped".into()));
         }
     }
 
