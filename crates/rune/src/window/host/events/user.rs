@@ -309,6 +309,26 @@ impl Host {
             WakeEvent::ResizeSync(_) => self.handle_resize_sync_wake(),
             #[cfg(not(target_os = "windows"))]
             WakeEvent::ResizeSync(_) => {}
+            #[cfg(target_os = "windows")]
+            WakeEvent::Paste(_) => {
+                let n = self
+                    .win
+                    .as_ref()
+                    .map_or(0, |w| crate::platform::win32::wm_paste::take(&w.window));
+                if n > 0 && self.life.shown() && !self.native_handle.is_concealed() {
+                    let _ = self.run_immediate_dispatch(event_loop);
+                    if self.life.shown() && !self.native_handle.is_concealed() {
+                        self.app.driver(|rt, app| {
+                            for _ in 0..n {
+                                rt.perform_edit_action(app, crate::runtime::EditAction::Paste);
+                            }
+                        });
+                        self.clipboard.flush_core(self.app.rt_mut());
+                    }
+                }
+            }
+            #[cfg(not(target_os = "windows"))]
+            WakeEvent::Paste(_) => {}
             #[cfg(target_os = "macos")]
             WakeEvent::EdrChanged(_) => self.handle_edr_changed_wake(),
             #[cfg(not(target_os = "macos"))]

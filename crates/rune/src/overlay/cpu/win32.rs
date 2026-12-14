@@ -138,6 +138,14 @@ impl OverlayCore {
                 return false;
             }
         };
+        if self.options.keys.takes_keys() {
+            let paste_wake = wake.clone();
+            crate::platform::win32::wm_paste::install(&window, move || {
+                if let Some(w) = &paste_wake {
+                    w();
+                }
+            });
+        }
         // A new surface must build its first view without the previous adapter's tree.
         app.rt_mut().a11y_deactivate();
         let a11y = wake.and_then(|w| crate::a11y::Adapter::new(&window, w));
