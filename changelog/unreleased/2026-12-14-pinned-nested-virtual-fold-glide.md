@@ -1,0 +1,1 @@
+- Fixed bottom-pinned nested `virtual_rows` snapping inner `El::fold_glide` rows on open and close instead of gliding in sync with their enclosing row, while keeping newly inserted fold rows snapped under detached scrolls. Fixes #7052.
