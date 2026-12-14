@@ -4648,7 +4648,7 @@ index 63afadd..f08180a 100644
  
      let mut cluster = Cluster {
 diff --git a/src/shape/shaper.rs b/src/shape/shaper.rs
-index f1ad855..977e8f0 100644
+index f1ad855..0275143 100644
 --- a/src/shape/shaper.rs
 +++ b/src/shape/shaper.rs
 @@ -5,10 +5,13 @@
@@ -4935,11 +4935,14 @@ index f1ad855..977e8f0 100644
      /// cluster's style index is that of its logically first constituent character.
      ///
      /// Characters that don't have a particular script have their script resolved based on
-@@ -147,16 +373,21 @@ impl Shaper {
+@@ -147,16 +373,24 @@ impl Shaper {
          mut select_font: impl FontSelector,
          shaped_text: &mut ShapedText,
      ) {
 +        let char_count = analysis.char_info().len();
++        if char_count > SEG_SCRATCH_SHRINK_CAP {
++            self.seg_oversized_quiet_runs = 0;
++        }
          shaped_text.clear();
 -        shaped_text.reserve(text.len());
 +        shaped_text.reserve(char_count);
@@ -4959,7 +4962,7 @@ index f1ad855..977e8f0 100644
          let mut previous_item_end = 0;
          let mut itemizer = analysis.itemize(text);
  
-@@ -172,29 +403,34 @@ impl Shaper {
+@@ -172,29 +406,34 @@ impl Shaper {
  
              loop {
                  let segment = itemizer
@@ -4999,14 +5002,13 @@ index f1ad855..977e8f0 100644
  
                  debug_assert!(
                      segment.range.char_range.end <= item.char_end as usize,
-@@ -208,6 +444,30 @@ impl Shaper {
+@@ -208,6 +447,29 @@ impl Shaper {
              previous_item_end = item.char_end;
          }
  
-+        if char_count > SEG_SCRATCH_SHRINK_CAP {
-+            self.seg_oversized_quiet_runs = 0;
-+        } else if self.seg_glyph_infos.capacity() > SEG_SCRATCH_SHRINK_CAP
-+            || self.seg_glyph_positions.capacity() > SEG_SCRATCH_SHRINK_CAP
++        if char_count <= SEG_SCRATCH_SHRINK_CAP
++            && (self.seg_glyph_infos.capacity() > SEG_SCRATCH_SHRINK_CAP
++                || self.seg_glyph_positions.capacity() > SEG_SCRATCH_SHRINK_CAP)
 +        {
 +            self.seg_oversized_quiet_runs = self.seg_oversized_quiet_runs.saturating_add(1);
 +            if self.seg_oversized_quiet_runs >= SEG_OVERSIZED_QUIET_LIMIT
@@ -5030,7 +5032,7 @@ index f1ad855..977e8f0 100644
          assert_eq!(
              previous_item_end as usize, char_count,
              "`items` does not cover the entire source text"
-@@ -220,6 +480,603 @@ impl Shaper {
+@@ -220,6 +482,603 @@ impl Shaper {
      }
  }
  
@@ -5634,7 +5636,7 @@ index f1ad855..977e8f0 100644
  /// Shape one segment.
  ///
  /// Returns `Err(())` if shaping should be aborted, which happens iff [`FontSelector::select_font`]
-@@ -227,12 +1084,14 @@ impl Shaper {
+@@ -227,12 +1086,14 @@ impl Shaper {
  fn shape_segment(
      scx: &mut Shaper,
      text: &str,
@@ -5649,7 +5651,7 @@ index f1ad855..977e8f0 100644
  ) -> Result<(), ()> {
      select_font.begin_segment(segment, options);
  
-@@ -249,8 +1108,6 @@ fn shape_segment(
+@@ -249,8 +1110,6 @@ fn shape_segment(
          return Ok(()); // No clusters
      }
  
@@ -5658,7 +5660,7 @@ index f1ad855..977e8f0 100644
      // Shaping inputs that are constant over the segment.
      let direction = if segment.bidi_level.is_rtl() {
          harfrust::Direction::RightToLeft
-@@ -271,110 +1128,42 @@ fn shape_segment(
+@@ -271,110 +1130,42 @@ fn shape_segment(
          )
      }));
  
@@ -5801,7 +5803,7 @@ index f1ad855..977e8f0 100644
  
      // This is the run being accumulated, i.e., consecutive graphemes for which `select_font`
      // returns the same font.
-@@ -398,7 +1187,8 @@ fn shape_segment(
+@@ -398,7 +1189,8 @@ fn shape_segment(
  
      for grapheme_length in grapheme_lengths {
          let (byte_start, char_start) = (byte_end, char_end);
@@ -5811,7 +5813,7 @@ index f1ad855..977e8f0 100644
          char_end += grapheme_length;
          let grapheme = TextRange {
              byte_range: byte_start..byte_end,
-@@ -406,7 +1196,7 @@ fn shape_segment(
+@@ -406,7 +1198,7 @@ fn shape_segment(
          };
  
          let font = select_font
@@ -5820,7 +5822,7 @@ index f1ad855..977e8f0 100644
              .ok_or(())?;
  
          if let Some((run_font, run_range)) = &mut run
-@@ -415,15 +1205,51 @@ fn shape_segment(
+@@ -415,15 +1207,51 @@ fn shape_segment(
              run_range.byte_range.end = byte_end;
              run_range.char_range.end = char_end;
          } else {
@@ -5875,7 +5877,7 @@ index f1ad855..977e8f0 100644
      }
  
      Ok(())
-@@ -447,6 +1273,116 @@ fn variations_iter<'a>(
+@@ -447,6 +1275,116 @@ fn variations_iter<'a>(
          }))
  }
  
@@ -5992,7 +5994,7 @@ index f1ad855..977e8f0 100644
  pub(crate) fn script_to_harfrust(script: fontique::Script) -> harfrust::Script {
      harfrust::Script::from_iso15924_tag(harfrust::Tag::new(&script.to_bytes()))
          .unwrap_or(harfrust::script::UNKNOWN)
-@@ -473,4 +1409,21 @@ pub trait FontSelector {
+@@ -473,4 +1411,21 @@ pub trait FontSelector {
          options: &ShapeOptions<'_>,
          cluster: &mut CharCluster,
      ) -> Option<FontInstanceRef<'_>>;

@@ -678,7 +678,7 @@ fn segmented_ascii_oversized_scratch_shrinks_after_32_quiet_runs_and_updates_gau
         retained_peak,
         "oversized segmented scratch must stay warm through 31 quiet runs"
     );
-    let large_clean = CLEAN_SEGMENT_GAP.repeat(33);
+    let large_clean = CLEAN_SEGMENT_GAP.repeat(36);
     assert!(large_clean.len() >= 5_000);
     assert_inter_ascii_parity(&mut reference, &mut warm, &inter, &large_clean, true);
     assert_eq!(

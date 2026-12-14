@@ -374,6 +374,9 @@ impl Shaper {
         shaped_text: &mut ShapedText,
     ) {
         let char_count = analysis.char_info().len();
+        if char_count > SEG_SCRATCH_SHRINK_CAP {
+            self.seg_oversized_quiet_runs = 0;
+        }
         shaped_text.clear();
         shaped_text.reserve(char_count);
 
@@ -444,10 +447,9 @@ impl Shaper {
             previous_item_end = item.char_end;
         }
 
-        if char_count > SEG_SCRATCH_SHRINK_CAP {
-            self.seg_oversized_quiet_runs = 0;
-        } else if self.seg_glyph_infos.capacity() > SEG_SCRATCH_SHRINK_CAP
-            || self.seg_glyph_positions.capacity() > SEG_SCRATCH_SHRINK_CAP
+        if char_count <= SEG_SCRATCH_SHRINK_CAP
+            && (self.seg_glyph_infos.capacity() > SEG_SCRATCH_SHRINK_CAP
+                || self.seg_glyph_positions.capacity() > SEG_SCRATCH_SHRINK_CAP)
         {
             self.seg_oversized_quiet_runs = self.seg_oversized_quiet_runs.saturating_add(1);
             if self.seg_oversized_quiet_runs >= SEG_OVERSIZED_QUIET_LIMIT
