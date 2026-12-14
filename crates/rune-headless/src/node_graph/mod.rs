@@ -40,7 +40,12 @@ pub use geometry::snap_point_xy;
 pub use geometry::step_edge_points;
 pub use look::DEFAULT_EDGE_WIDTH;
 pub use look::DEFAULT_PORT_HIT_SIZE;
+pub use look::EdgeStroke;
+pub use look::HitSpace;
 pub use look::NodeGraphLook;
+pub use look::PortRenderCtx;
+pub use look::PortShape;
+pub use look::PortStyle;
 pub use machine::NodeGraphEffect;
 pub use machine::NodeGraphEvent;
 pub use machine::NodeGraphKeyAction;
@@ -92,5 +97,7 @@ pub use view::NodeGraph;
 mod features_tests;
 #[cfg(test)]
 mod look_tests;
+#[cfg(test)]
+mod style_tests;
 #[cfg(test)]
 mod tests;

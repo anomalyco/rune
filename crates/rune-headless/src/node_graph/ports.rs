@@ -3,15 +3,15 @@
 use std::borrow::Cow;
 use std::rc::Rc;
 
-use rune::{Cursor, Drag, El, Key, LiveRegion, Phase, Tx, el, text};
+use rune::{Cursor, Drag, El, Key, LineCap, LiveRegion, Path, Phase, Shape, Tx, canvas, el, text};
 
 use super::geometry::port_local_anchor_for_size;
-use super::look::NodeGraphLook;
+use super::look::{NodeGraphLook, PortRenderCtx, PortShape, PortStyle};
 use super::machine::{NodeGraphEvent, NodeGraphPhase};
 use super::state::NodeGraphState;
 use super::types::{
     GraphNode, GraphNodeId, GraphPortId, NodeGraphChange, NodeRenderCtx, PortDirection,
-    PortEndpoint, PortSpec,
+    PortEndpoint, PortSide, PortSpec,
 };
 use super::view::SharedCtx;
 
@@ -23,6 +23,110 @@ pub fn node_el_key(graph_key: &str, node_id: &GraphNodeId) -> String {
 /// Element key assigned to a mounted port handle inside a [`NodeGraph`](super::NodeGraph).
 pub fn port_el_key(graph_key: &str, node_id: &GraphNodeId, port_id: &GraphPortId) -> String {
     [graph_key, ":port:", node_id.as_str(), ":", port_id.as_str()].concat()
+}
+
+/// Resolves per-port `(shape, radius, hit_size)` using precedence:
+/// `state.port_style` -> builder `port_style_for` -> builder `port_shape` / `NodeGraphLook`.
+pub(super) fn resolve_port_metrics(
+    state: &NodeGraphState,
+    node: &GraphNode,
+    port: &PortSpec,
+    port_style_for: Option<&dyn Fn(&GraphNode, &PortSpec) -> PortStyle>,
+    default_port_shape: PortShape,
+    look: NodeGraphLook,
+) -> (PortShape, f32, f32) {
+    let endpoint = PortEndpoint { node: node.id.clone(), port: port.id.clone() };
+    let state_style = state.port_style(&endpoint);
+    let builder_style = port_style_for.map(|f| f(node, port));
+
+    let shape = state_style
+        .and_then(|s| s.shape())
+        .or_else(|| builder_style.and_then(|s| s.shape()))
+        .unwrap_or(default_port_shape);
+    let radius = state_style
+        .and_then(|s| s.radius())
+        .or_else(|| builder_style.and_then(|s| s.radius()))
+        .filter(|r| r.is_finite() && *r > 0.0)
+        .unwrap_or(look.port_radius);
+    let hit_size = state_style
+        .and_then(|s| s.hit_size())
+        .or_else(|| builder_style.and_then(|s| s.hit_size()))
+        .filter(|h| h.is_finite() && *h > 0.0)
+        .unwrap_or(look.port_hit_size);
+
+    (shape, radius, hit_size)
+}
+
+/// Unit signal-flow direction for a port: outward along `side` for outputs, inward for inputs.
+pub(crate) fn port_flow_direction(side: PortSide, direction: PortDirection) -> [f32; 2] {
+    let [nx, ny] = side.outward_normal();
+    match direction {
+        PortDirection::Output => [nx, ny],
+        PortDirection::Input => [-nx, -ny],
+    }
+}
+
+/// Polygon vertices in `[0, size] x [0, size]` for vector built-in port shapes (`Diamond` /
+/// `Triangle`); returns `None` for box-based shapes (`Circle` / `Square`).
+pub(crate) fn port_shape_polygon(
+    shape: PortShape,
+    size: f32,
+    side: PortSide,
+    direction: PortDirection,
+) -> Option<Vec<[f32; 2]>> {
+    let c = size * 0.5;
+    let r = (c - 0.75).max(0.5);
+    match shape {
+        PortShape::Circle | PortShape::Square => None,
+        PortShape::Diamond => Some(vec![[c, c - r], [c + r, c], [c, c + r], [c - r, c]]),
+        PortShape::Triangle => {
+            let [dx, dy] = port_flow_direction(side, direction);
+            let [px, py] = [-dy, dx];
+            let apex = [c + dx * r, c + dy * r];
+            let back_x = c - dx * (r * 0.75);
+            let back_y = c - dy * (r * 0.75);
+            let wing = r * 0.85;
+            let b1 = [back_x + px * wing, back_y + py * wing];
+            let b2 = [back_x - px * wing, back_y - py * wing];
+            Some(vec![apex, b1, b2])
+        }
+    }
+}
+
+/// Built-in decorative port handle visual painted from [`PortRenderCtx`] and [`NodeGraphLook`].
+pub(super) fn default_port_visual(
+    port: &PortSpec,
+    ctx: PortRenderCtx,
+    look: NodeGraphLook,
+) -> El {
+    let dot_color = if ctx.connecting_source { look.focus_ring } else { look.port_tone(port.tone) };
+    let dot_size = if ctx.connecting_source { ctx.radius * 2.4 } else { ctx.radius * 2.0 };
+    let ring_color = if ctx.connecting_source { look.port_active_ring } else { look.port_ring };
+    match ctx.shape {
+        PortShape::Circle => el()
+            .size(dot_size, dot_size)
+            .radius(dot_size * 0.5)
+            .fill(dot_color)
+            .border(1.5, ring_color)
+            .hover_border(look.focus_ring)
+            .a11y_hidden(),
+        PortShape::Square => el()
+            .size(dot_size, dot_size)
+            .radius((dot_size * 0.2).min(2.0))
+            .fill(dot_color)
+            .border(1.5, ring_color)
+            .hover_border(look.focus_ring)
+            .a11y_hidden(),
+        PortShape::Diamond | PortShape::Triangle => {
+            let pts = port_shape_polygon(ctx.shape, dot_size, port.side, port.direction)
+                .unwrap_or_default();
+            let path = Path::new().polygon(pts.clone());
+            let shape = Shape::new()
+                .fill_path(&path, dot_color)
+                .stroke_with(pts, true, 1.5, LineCap::Round, ring_color);
+            canvas(shape).size(dot_size, dot_size).a11y_hidden()
+        }
+    }
 }
 
 /// Minimal headless fallback node/group body painted solely from [`NodeGraphLook`].
@@ -76,6 +180,9 @@ pub(super) fn build_node_el<S: 'static>(
     drop_target: bool,
     scale: f32,
     render_node: &dyn Fn(&GraphNode, NodeRenderCtx, bool, bool) -> El,
+    default_port_shape: PortShape,
+    port_style_for: Option<&dyn Fn(&GraphNode, &PortSpec) -> PortStyle>,
+    port_renderer: &dyn Fn(&PortSpec, PortRenderCtx) -> El,
     shared: &Rc<SharedCtx<S>>,
     look: NodeGraphLook,
 ) -> El {
@@ -98,7 +205,19 @@ pub(super) fn build_node_el<S: 'static>(
     children.push(body.size(w, h));
     for port in &node.ports {
         if let Some(anchor) = port_local_anchor_for_size(node, eff_size, &port.id) {
-            children.push(build_port_el(state, node, port, anchor, shared, look));
+            children.push(build_port_el(
+                state,
+                node,
+                port,
+                anchor,
+                selected,
+                scale,
+                default_port_shape,
+                port_style_for,
+                port_renderer,
+                shared,
+                look,
+            ));
         }
     }
 
@@ -297,11 +416,17 @@ pub(super) fn build_node_el<S: 'static>(
     wrapper.focus_ring(look.focus_ring_width, 2.0, look.focus_ring)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_port_el<S: 'static>(
     state: &NodeGraphState,
     node: &GraphNode,
     port: &PortSpec,
     anchor: [f32; 2],
+    node_selected: bool,
+    scale: f32,
+    default_port_shape: PortShape,
+    port_style_for: Option<&dyn Fn(&GraphNode, &PortSpec) -> PortStyle>,
+    port_renderer: &dyn Fn(&PortSpec, PortRenderCtx) -> El,
     shared: &Rc<SharedCtx<S>>,
     look: NodeGraphLook,
 ) -> El {
@@ -309,10 +434,18 @@ fn build_port_el<S: 'static>(
     let is_source = state.phase().connecting_from() == Some(&endpoint);
     let is_kbd_target =
         matches!(state.phase(), NodeGraphPhase::KeyboardConnecting { from } if from != &endpoint);
-    let dot_color = if is_source { look.focus_ring } else { look.port_tone(port.tone) };
-    let dot_size = if is_source { look.port_radius * 2.4 } else { look.port_radius * 2.0 };
-    let ring_color = if is_source { look.port_active_ring } else { look.port_ring };
-    let hit_size = look.port_hit_size;
+    let (shape, radius, hit_size) =
+        resolve_port_metrics(state, node, port, port_style_for, default_port_shape, look);
+    let port_ctx = PortRenderCtx {
+        node_selected,
+        connecting_source: is_source,
+        keyboard_target: is_kbd_target,
+        read_only: shared.read_only,
+        scale,
+        shape,
+        radius,
+        hit_size,
+    };
 
     let dir_name = match port.direction {
         PortDirection::Input => "input",
@@ -339,13 +472,7 @@ fn build_port_el<S: 'static>(
     let key_ep = endpoint;
     let port_label = port.label.clone();
 
-    let dot = el()
-        .size(dot_size, dot_size)
-        .radius(dot_size * 0.5)
-        .fill(dot_color)
-        .border(1.5, ring_color)
-        .hover_border(look.focus_ring)
-        .a11y_hidden();
+    let visual = port_renderer(port, port_ctx).inert().a11y_hidden();
 
     el().key(port_el_key(&shared.graph_key, &node.id, &port.id))
         .role("button")
@@ -359,7 +486,7 @@ fn build_port_el<S: 'static>(
         .focusable(true)
         .cursor(if shared.read_only { Cursor::Default } else { Cursor::Crosshair })
         .on_drag(move |s: &mut S, d: &mut Drag, tx: &mut Tx| {
-            handle_port_drag(&drag_ctx, &drag_ep, s, d, tx);
+            handle_port_drag(&drag_ctx, &drag_ep, hit_size, s, d, tx);
         })
         .on_key(move |s: &mut S, ev, tx| {
             let no_mods = !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt;
@@ -371,13 +498,14 @@ fn build_port_el<S: 'static>(
             }
             key_ctx.handle_key(s, Some(&key_ep.node), ev, tx)
         })
-        .child(dot)
+        .child(visual)
         .focus_ring(look.focus_ring_width, 1.0, look.focus_ring)
 }
 
 fn handle_port_drag<S: 'static>(
     ctx: &SharedCtx<S>,
     ep: &PortEndpoint,
+    hit_size: f32,
     s: &mut S,
     d: &mut Drag,
     tx: &mut Tx,
@@ -403,7 +531,7 @@ fn handle_port_drag<S: 'static>(
                 let graph = (ctx.lens)(s);
                 let sc = graph.scale().max(f32::EPSILON);
                 let origin = graph.port_world_position(ep).unwrap_or([0.0, 0.0]);
-                let half = ctx.port_hit_size * 0.5;
+                let half = hit_size * 0.5;
                 let grab_x = (d.start_x - half).clamp(-half, half);
                 let grab_y = (d.start_y - half).clamp(-half, half);
                 let world = [origin[0] + grab_x + d.dx / sc, origin[1] + grab_y + d.dy / sc];

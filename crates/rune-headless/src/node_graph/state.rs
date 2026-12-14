@@ -8,7 +8,7 @@ use rune::{Live, LiveShape, Path, Shape};
 
 use super::geometry::{lookup_endpoint, snap_point_xy};
 use super::groups::refit_groups_in_place;
-use super::look::NodeGraphLook;
+use super::look::{EdgeStroke, HitSpace, NodeGraphLook, PortShape, PortStyle};
 use super::machine::NodeGraphPhase;
 use super::types::{
     ConnectionError, ConnectionRequest, DEFAULT_EDGE_HIT_TOLERANCE, DEFAULT_PORT_SNAP_RADIUS,
@@ -28,6 +28,8 @@ pub struct NodeGraphState {
     pub(super) nodes: Vec<GraphNode>,
     pub(super) edges: Vec<GraphEdge>,
     pub(super) group_layouts: BTreeMap<GraphNodeId, GroupLayout>,
+    pub(super) edge_strokes: BTreeMap<GraphEdgeId, EdgeStroke>,
+    pub(super) port_styles: BTreeMap<PortEndpoint, PortStyle>,
     pub(super) selected_nodes: BTreeSet<GraphNodeId>,
     pub(super) selected_edges: BTreeSet<GraphEdgeId>,
     pub(super) hovered_edge: Option<GraphEdgeId>,
@@ -36,7 +38,9 @@ pub struct NodeGraphState {
     pub(super) snap_grid: Option<[f32; 2]>,
     pub(super) rules: ConnectionRules,
     pub(super) edge_hit_tolerance: f32,
+    pub(super) edge_hit_tolerance_space: HitSpace,
     pub(super) port_snap_radius: f32,
+    pub(super) port_snap_radius_space: HitSpace,
     pub(super) edge_router: Option<EdgeRouter>,
     next_edge_seq: u64,
     pub(super) drag_live_offset: Live<[f32; 2]>,
@@ -60,6 +64,8 @@ impl std::fmt::Debug for NodeGraphState {
             .field("nodes", &self.nodes.len())
             .field("edges", &self.edges.len())
             .field("groups", &self.group_layouts.len())
+            .field("edge_strokes", &self.edge_strokes.len())
+            .field("port_styles", &self.port_styles.len())
             .field("selected_nodes", &self.selected_nodes)
             .field("selected_edges", &self.selected_edges)
             .field("hovered_edge", &self.hovered_edge)
@@ -80,6 +86,8 @@ impl NodeGraphState {
             nodes: Vec::new(),
             edges: Vec::new(),
             group_layouts: BTreeMap::new(),
+            edge_strokes: BTreeMap::new(),
+            port_styles: BTreeMap::new(),
             selected_nodes: BTreeSet::new(),
             selected_edges: BTreeSet::new(),
             hovered_edge: None,
@@ -88,7 +96,9 @@ impl NodeGraphState {
             snap_grid: None,
             rules: ConnectionRules::default(),
             edge_hit_tolerance: DEFAULT_EDGE_HIT_TOLERANCE,
+            edge_hit_tolerance_space: HitSpace::World,
             port_snap_radius: DEFAULT_PORT_SNAP_RADIUS,
+            port_snap_radius_space: HitSpace::World,
             edge_router: None,
             next_edge_seq: 1,
             drag_live_offset: Live::new([0.0, 0.0]),
@@ -204,28 +214,124 @@ impl NodeGraphState {
         self.rules
     }
 
-    /// Sets pointer hit-test tolerance for edges, in world points.
+    /// Sets pointer hit-test tolerance for edges, in world points ([`HitSpace::World`]).
     pub fn set_edge_hit_tolerance(&mut self, tolerance: f32) {
+        self.set_edge_hit_tolerance_in(HitSpace::World, tolerance);
+    }
+
+    /// Sets pointer hit-test tolerance for edges in the given coordinate `space`.
+    pub fn set_edge_hit_tolerance_in(&mut self, space: HitSpace, tolerance: f32) {
         if tolerance.is_finite() && tolerance >= 0.0 {
             self.edge_hit_tolerance = tolerance;
+            self.edge_hit_tolerance_space = space;
         }
     }
 
-    /// Current edge hit-test tolerance in world points.
+    /// Builder-style edge hit-test tolerance configuration in the given coordinate `space`.
+    pub fn with_edge_hit_tolerance_in(mut self, space: HitSpace, tolerance: f32) -> Self {
+        self.set_edge_hit_tolerance_in(space, tolerance);
+        self
+    }
+
+    /// Current raw edge hit-test tolerance in [`Self::edge_hit_tolerance_space`].
     pub fn edge_hit_tolerance(&self) -> f32 {
         self.edge_hit_tolerance
     }
 
-    /// Sets snap radius when dropping a dragged wire near a port, in world points.
-    pub fn set_port_snap_radius(&mut self, radius: f32) {
-        if radius.is_finite() && radius >= 0.0 {
-            self.port_snap_radius = radius;
+    /// Coordinate space in which [`Self::edge_hit_tolerance`] is interpreted.
+    pub fn edge_hit_tolerance_space(&self) -> HitSpace {
+        self.edge_hit_tolerance_space
+    }
+
+    /// Effective world-space edge hit-test tolerance at the current camera zoom scale.
+    pub fn effective_edge_hit_tolerance(&self) -> f32 {
+        match self.edge_hit_tolerance_space {
+            HitSpace::World => self.edge_hit_tolerance,
+            HitSpace::Screen => self.edge_hit_tolerance / self.scale().max(f32::EPSILON),
         }
     }
 
-    /// Current wire drop snap radius in world points.
+    /// Sets snap radius when dropping a dragged wire near a port, in world points
+    /// ([`HitSpace::World`]).
+    pub fn set_port_snap_radius(&mut self, radius: f32) {
+        self.set_port_snap_radius_in(HitSpace::World, radius);
+    }
+
+    /// Sets snap radius when dropping a dragged wire near a port in the given coordinate `space`.
+    pub fn set_port_snap_radius_in(&mut self, space: HitSpace, radius: f32) {
+        if radius.is_finite() && radius >= 0.0 {
+            self.port_snap_radius = radius;
+            self.port_snap_radius_space = space;
+        }
+    }
+
+    /// Builder-style wire drop snap radius configuration in the given coordinate `space`.
+    pub fn with_port_snap_radius_in(mut self, space: HitSpace, radius: f32) -> Self {
+        self.set_port_snap_radius_in(space, radius);
+        self
+    }
+
+    /// Current raw wire drop snap radius in [`Self::port_snap_radius_space`].
     pub fn port_snap_radius(&self) -> f32 {
         self.port_snap_radius
+    }
+
+    /// Coordinate space in which [`Self::port_snap_radius`] is interpreted.
+    pub fn port_snap_radius_space(&self) -> HitSpace {
+        self.port_snap_radius_space
+    }
+
+    /// Effective world-space port snap radius at the current camera zoom scale.
+    pub fn effective_port_snap_radius(&self) -> f32 {
+        match self.port_snap_radius_space {
+            HitSpace::World => self.port_snap_radius,
+            HitSpace::Screen => self.port_snap_radius / self.scale().max(f32::EPSILON),
+        }
+    }
+
+    /// Attaches or replaces a per-edge [`EdgeStroke`] override for `id` and refreshes live edge
+    /// geometry.
+    pub fn set_edge_stroke(&mut self, id: impl Into<GraphEdgeId>, stroke: EdgeStroke) {
+        self.edge_strokes.insert(id.into(), stroke);
+        self.sync_edges_shape();
+    }
+
+    /// Removes any per-edge [`EdgeStroke`] override for `id`, returning it if one was set.
+    pub fn clear_edge_stroke(&mut self, id: &GraphEdgeId) -> Option<EdgeStroke> {
+        let removed = self.edge_strokes.remove(id);
+        if removed.is_some() {
+            self.sync_edges_shape();
+        }
+        removed
+    }
+
+    /// Returns the per-edge [`EdgeStroke`] override for `id`, if any.
+    pub fn edge_stroke(&self, id: &GraphEdgeId) -> Option<&EdgeStroke> {
+        self.edge_strokes.get(id)
+    }
+
+    /// Attaches or replaces a per-port [`PortStyle`] override for `endpoint`.
+    pub fn set_port_style(&mut self, endpoint: PortEndpoint, style: PortStyle) {
+        self.port_styles.insert(endpoint, style);
+    }
+
+    /// Sets the built-in [`PortShape`] for `endpoint`, preserving any existing radius or hit-size
+    /// overrides on that port.
+    pub fn set_port_shape(&mut self, endpoint: PortEndpoint, shape: PortShape) {
+        self.port_styles
+            .entry(endpoint)
+            .and_modify(|style| *style = style.with_shape(shape))
+            .or_insert_with(|| PortStyle::from(shape));
+    }
+
+    /// Removes any per-port [`PortStyle`] override for `endpoint`, returning it if one was set.
+    pub fn clear_port_style(&mut self, endpoint: &PortEndpoint) -> Option<PortStyle> {
+        self.port_styles.remove(endpoint)
+    }
+
+    /// Returns the per-port [`PortStyle`] override for `endpoint`, if any.
+    pub fn port_style(&self, endpoint: &PortEndpoint) -> Option<PortStyle> {
+        self.port_styles.get(endpoint).copied()
     }
 
     /// Ordered slice of all nodes in back-to-front draw order.
@@ -324,12 +430,14 @@ impl NodeGraphState {
         let idx = self.nodes.iter().position(|n| &n.id == id)?;
         let removed = self.nodes.remove(idx);
         self.group_layouts.remove(id);
+        self.port_styles.retain(|ep, _| &ep.node != id);
         self.selected_nodes.remove(id);
         let mut removed_edges = Vec::new();
         self.edges.retain(|e| {
             let incident = &e.from.node == id || &e.to.node == id;
             if incident {
                 removed_edges.push(e.id.clone());
+                self.edge_strokes.remove(&e.id);
                 self.selected_edges.remove(&e.id);
                 if self.hovered_edge.as_ref() == Some(&e.id) {
                     self.hovered_edge = None;
@@ -374,6 +482,13 @@ impl NodeGraphState {
         self.sync_live_shapes();
     }
 
+    /// Inserts `edge` with an associated [`EdgeStroke`] override, replacing any existing edge with
+    /// the same ID.
+    pub fn add_edge_with_stroke(&mut self, edge: GraphEdge, stroke: EdgeStroke) {
+        self.edge_strokes.insert(edge.id.clone(), stroke);
+        self.add_edge(edge);
+    }
+
     /// Checks whether connecting `a` and `b` is valid under this graph's [`ConnectionRules`].
     pub fn validate_connection(
         &self,
@@ -414,6 +529,7 @@ impl NodeGraphState {
     pub fn remove_edge(&mut self, id: &GraphEdgeId) -> Option<GraphEdge> {
         let idx = self.edges.iter().position(|e| &e.id == id)?;
         let removed = self.edges.remove(idx);
+        self.edge_strokes.remove(id);
         self.selected_edges.remove(id);
         if self.hovered_edge.as_ref() == Some(id) {
             self.hovered_edge = None;

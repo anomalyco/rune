@@ -5,7 +5,8 @@
 use rune::{El, Tx};
 use rune_headless::node_graph::{
     ConnectionRequest, GraphEdgeId, GraphNode, GraphNodeId, GridStyle, HeadlessNodeGraph,
-    NodeGraphChange, NodeGraphLook, NodeGraphState, NodeRenderCtx,
+    NodeGraphChange, NodeGraphLook, NodeGraphState, NodeRenderCtx, PortRenderCtx, PortShape,
+    PortSpec, PortStyle,
 };
 
 use super::cards::{
@@ -15,6 +16,7 @@ use crate::Kit;
 use crate::zoom_pan::WheelMode;
 
 type NodeViewFn = Box<dyn Fn(&GraphNode, NodeRenderCtx, &Kit) -> El>;
+type PortViewFn = Box<dyn Fn(&PortSpec, PortRenderCtx, &Kit) -> El>;
 type LookTweakFn = Box<dyn Fn(&mut NodeGraphLook)>;
 
 /// Interactive, themed, infinite-canvas node graph editor backed by [`NodeGraphState`].
@@ -44,6 +46,7 @@ pub struct NodeGraph<S> {
     base_look: Option<NodeGraphLook>,
     look_tweaks: Vec<LookTweakFn>,
     node_view: Option<NodeViewFn>,
+    port_view: Option<PortViewFn>,
 }
 
 impl<S: 'static> NodeGraph<S> {
@@ -56,6 +59,7 @@ impl<S: 'static> NodeGraph<S> {
             base_look: None,
             look_tweaks: Vec::new(),
             node_view: None,
+            port_view: None,
         }
     }
 
@@ -111,6 +115,22 @@ impl<S: 'static> NodeGraph<S> {
         if size.is_finite() && size > 0.0 {
             self.look_tweaks.push(Box::new(move |look| look.port_hit_size = size));
         }
+        self
+    }
+
+    /// Sets the default built-in shape painted for connection port handles.
+    pub fn port_shape(mut self, shape: PortShape) -> Self {
+        self.inner = self.inner.port_shape(shape);
+        self
+    }
+
+    /// Supplies a per-port [`PortStyle`] resolver evaluated after state overrides and before
+    /// [`NodeGraphLook`] defaults.
+    pub fn port_style_for(
+        mut self,
+        f: impl Fn(&GraphNode, &PortSpec) -> PortStyle + 'static,
+    ) -> Self {
+        self.inner = self.inner.port_style_for(f);
         self
     }
 
@@ -175,6 +195,17 @@ impl<S: 'static> NodeGraph<S> {
         self
     }
 
+    /// Supplies a custom [`Kit`]-aware Rune element renderer for the inner decorative visual
+    /// inside each port handle (automatically marked `a11y_hidden`), preserving hit target, ARIA
+    /// semantics, and drag/keyboard connection wiring.
+    pub fn port_view(
+        mut self,
+        render: impl Fn(&PortSpec, PortRenderCtx, &Kit) -> El + 'static,
+    ) -> Self {
+        self.port_view = Some(Box::new(render));
+        self
+    }
+
     /// Supplies an additional application-level connection validation predicate evaluated after
     /// built-in port direction, data type, duplicate, capacity, and cycle checks pass.
     pub fn connection_validator(
@@ -225,17 +256,34 @@ impl<S: 'static> NodeGraph<S> {
             tweak(&mut look);
         }
         let custom_view = self.node_view;
-        self.inner.look(look).build_with(
-            state,
-            viewport,
-            move |node, ctx, is_group, drop_target| match custom_view.as_deref() {
-                Some(render) => render(node, ctx, k),
-                None if is_group => {
-                    default_group_card(node, ctx.selected, ctx.dragging, drop_target, k)
-                }
-                None => default_node_card(node, ctx.selected, ctx.dragging, k),
-            },
-            move |edge, ctx| themed_edge_label_pill(edge, ctx, k),
-        )
+        let custom_port_view = self.port_view;
+        if let Some(port_render) = custom_port_view {
+            self.inner.look(look).build_with_ports(
+                state,
+                viewport,
+                move |node, ctx, is_group, drop_target| match custom_view.as_deref() {
+                    Some(render) => render(node, ctx, k),
+                    None if is_group => {
+                        default_group_card(node, ctx.selected, ctx.dragging, drop_target, k)
+                    }
+                    None => default_node_card(node, ctx.selected, ctx.dragging, k),
+                },
+                move |edge, ctx| themed_edge_label_pill(edge, ctx, k),
+                move |port, ctx| port_render(port, ctx, k),
+            )
+        } else {
+            self.inner.look(look).build_with(
+                state,
+                viewport,
+                move |node, ctx, is_group, drop_target| match custom_view.as_deref() {
+                    Some(render) => render(node, ctx, k),
+                    None if is_group => {
+                        default_group_card(node, ctx.selected, ctx.dragging, drop_target, k)
+                    }
+                    None => default_node_card(node, ctx.selected, ctx.dragging, k),
+                },
+                move |edge, ctx| themed_edge_label_pill(edge, ctx, k),
+            )
+        }
     }
 }

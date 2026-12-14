@@ -30,6 +30,11 @@ fn canonical_type_ids_match_rune_headless() {
     assert_eq!(TypeId::of::<crate::NodeGraphLook>(), TypeId::of::<rune_headless::NodeGraphLook>());
     assert_eq!(TypeId::of::<crate::NodeGraphChange>(), TypeId::of::<rune_headless::NodeGraphChange>());
     assert_eq!(TypeId::of::<crate::NodeGraphPhase>(), TypeId::of::<rune_headless::NodeGraphPhase>());
+    assert_eq!(TypeId::of::<crate::HitSpace>(), TypeId::of::<rune_headless::HitSpace>());
+    assert_eq!(TypeId::of::<crate::EdgeStroke>(), TypeId::of::<rune_headless::EdgeStroke>());
+    assert_eq!(TypeId::of::<crate::PortShape>(), TypeId::of::<rune_headless::PortShape>());
+    assert_eq!(TypeId::of::<crate::PortStyle>(), TypeId::of::<rune_headless::PortStyle>());
+    assert_eq!(TypeId::of::<crate::PortRenderCtx>(), TypeId::of::<rune_headless::PortRenderCtx>());
     assert_eq!(
         TypeId::of::<crate::HeadlessNodeGraph<()>>(),
         TypeId::of::<rune_headless::NodeGraph<()>>()
@@ -73,6 +78,32 @@ fn backwards_compatible_struct_literals_compile() {
         selectable: true,
     };
     let ctx = NodeRenderCtx { selected: true, dragging: false, read_only: false, scale: 1.0 };
+    let base_look = NodeGraphLook::dark();
+    let look = NodeGraphLook {
+        pane_fill: base_look.pane_fill,
+        grid: base_look.grid,
+        edge: base_look.edge,
+        edge_hover: base_look.edge_hover,
+        edge_selected: base_look.edge_selected,
+        accent: base_look.accent,
+        success: base_look.success,
+        warning: base_look.warning,
+        danger: base_look.danger,
+        info: base_look.info,
+        port_neutral: base_look.port_neutral,
+        port_ring: base_look.port_ring,
+        port_active_ring: base_look.port_active_ring,
+        marquee_fill: base_look.marquee_fill,
+        marquee_border: base_look.marquee_border,
+        focus_ring: base_look.focus_ring,
+        focus_ring_width: base_look.focus_ring_width,
+        edge_width: base_look.edge_width,
+        edge_hover_extra: base_look.edge_hover_extra,
+        edge_selected_extra: base_look.edge_selected_extra,
+        port_radius: base_look.port_radius,
+        port_hit_size: base_look.port_hit_size,
+    };
+    assert_eq!(look, base_look);
 
     assert_eq!(node.ports.len(), 1);
     assert_eq!(edge.style, EdgeStyle::Bezier);
@@ -252,4 +283,89 @@ fn themed_node_graph_build_parity_with_default_group_custom_cards_and_edge_label
         rt.state.graph.node(&"dst".into()).unwrap().position,
         [100.0 + DEFAULT_NUDGE_STEP, -40.0]
     ));
+}
+
+#[test]
+fn themed_port_shape_port_style_for_and_kit_aware_port_view() {
+    struct App {
+        graph: NodeGraphState,
+    }
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let kit = Kit::neutral(true);
+        col().size(800.0, 600.0).child(
+            NodeGraph::new(|a: &mut App| &mut a.graph)
+                .key("kit-pv")
+                .port_shape(PortShape::Diamond)
+                .port_style_for(|_node, port| {
+                    if port.id.as_str() == "in" {
+                        PortStyle::new().with_shape(PortShape::Triangle).with_hit_size(26.0)
+                    } else {
+                        PortStyle::new().with_hit_size(22.0)
+                    }
+                })
+                .port_view(|_port, ctx, k| {
+                    let fill = match ctx.shape {
+                        PortShape::Triangle => k.c.success.icon,
+                        PortShape::Diamond => k.c.icon_accent,
+                        _ => k.c.icon_muted,
+                    };
+                    let size = if ctx.connecting_source { ctx.radius * 2.4 } else { ctx.radius * 2.0 };
+                    el().size(size, size).fill(fill)
+                })
+                .build(&s.graph, [800.0, 600.0], &kit),
+        )
+    }
+
+    let mut graph = NodeGraphState::new();
+    graph.add_node(
+        GraphNode::new("a", "Source", [-220.0, -40.0])
+            .size(160.0, 80.0)
+            .port(PortSpec::output("out", "Emit")),
+    );
+    graph.add_node(
+        GraphNode::new("b", "Sink", [80.0, -40.0])
+            .size(160.0, 80.0)
+            .port(PortSpec::input("in", "Take")),
+    );
+
+    let mut rt = Runtime::new(App { graph }, view, (800.0, 600.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    let kit = Kit::neutral(true);
+    let elems = rt.elements();
+    let out_key = port_el_key("kit-pv", &"a".into(), &"out".into());
+    let in_key = port_el_key("kit-pv", &"b".into(), &"in".into());
+    let out_idx = elems
+        .iter()
+        .position(|e| e.key.as_deref() == Some(out_key.as_str()))
+        .expect("out handle");
+    let in_idx = elems
+        .iter()
+        .position(|e| e.key.as_deref() == Some(in_key.as_str()))
+        .expect("in handle");
+    assert!(close2([elems[out_idx].rect[2], elems[out_idx].rect[3]], [22.0, 22.0]));
+    assert!(close2([elems[in_idx].rect[2], elems[in_idx].rect[3]], [26.0, 26.0]));
+    assert_eq!(elems[out_idx + 1].fill, kit.c.icon_accent);
+    assert_eq!(elems[in_idx + 1].fill, kit.c.success.icon);
+
+    let a11y = rt.accessibility_json();
+    assert_eq!(find_a11y(&a11y, &out_key).unwrap()["name"], "Emit output port");
+    assert_eq!(find_a11y(&a11y, &in_key).unwrap()["name"], "Take input port");
+
+    // Drag connect works through themed `port_view` handle.
+    let p_from = rt
+        .state
+        .graph
+        .world_to_screen(rt.state.graph.port_world_position(&PortEndpoint::new("a", "out")).unwrap());
+    let p_to = rt
+        .state
+        .graph
+        .world_to_screen(rt.state.graph.port_world_position(&PortEndpoint::new("b", "in")).unwrap());
+    rt.pointer_down(p_from[0], p_from[1]);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_move(p_to[0], p_to[1]);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_up(p_to[0], p_to[1]);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.graph.edges().len(), 1);
 }
