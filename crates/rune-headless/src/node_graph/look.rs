@@ -206,7 +206,6 @@ pub struct NodeGraphLook {
     pub edge_selected_extra: f32,
     pub port_radius: f32,
     pub port_hit_size: f32,
-    pub port_shape: PortShape,
 }
 
 impl Default for NodeGraphLook {
@@ -242,7 +241,6 @@ impl NodeGraphLook {
             edge_selected_extra: 1.0,
             port_radius: DEFAULT_PORT_RADIUS,
             port_hit_size: DEFAULT_PORT_HIT_SIZE,
-            port_shape: PortShape::Circle,
         }
     }
 
@@ -272,7 +270,6 @@ impl NodeGraphLook {
             edge_selected_extra: 1.0,
             port_radius: DEFAULT_PORT_RADIUS,
             port_hit_size: DEFAULT_PORT_HIT_SIZE,
-            port_shape: PortShape::Circle,
         }
     }
 

@@ -120,7 +120,7 @@ impl<S: 'static> NodeGraph<S> {
 
     /// Sets the default built-in shape painted for connection port handles.
     pub fn port_shape(mut self, shape: PortShape) -> Self {
-        self.look_tweaks.push(Box::new(move |look| look.port_shape = shape));
+        self.inner = self.inner.port_shape(shape);
         self
     }
 

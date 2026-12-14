@@ -78,6 +78,32 @@ fn backwards_compatible_struct_literals_compile() {
         selectable: true,
     };
     let ctx = NodeRenderCtx { selected: true, dragging: false, read_only: false, scale: 1.0 };
+    let base_look = NodeGraphLook::dark();
+    let look = NodeGraphLook {
+        pane_fill: base_look.pane_fill,
+        grid: base_look.grid,
+        edge: base_look.edge,
+        edge_hover: base_look.edge_hover,
+        edge_selected: base_look.edge_selected,
+        accent: base_look.accent,
+        success: base_look.success,
+        warning: base_look.warning,
+        danger: base_look.danger,
+        info: base_look.info,
+        port_neutral: base_look.port_neutral,
+        port_ring: base_look.port_ring,
+        port_active_ring: base_look.port_active_ring,
+        marquee_fill: base_look.marquee_fill,
+        marquee_border: base_look.marquee_border,
+        focus_ring: base_look.focus_ring,
+        focus_ring_width: base_look.focus_ring_width,
+        edge_width: base_look.edge_width,
+        edge_hover_extra: base_look.edge_hover_extra,
+        edge_selected_extra: base_look.edge_selected_extra,
+        port_radius: base_look.port_radius,
+        port_hit_size: base_look.port_hit_size,
+    };
+    assert_eq!(look, base_look);
 
     assert_eq!(node.ports.len(), 1);
     assert_eq!(edge.style, EdgeStyle::Bezier);
@@ -109,7 +135,6 @@ fn look_from_kit_maps_semantic_tokens_and_with_look_applies_after() {
         assert_eq!(look.edge_width, DEFAULT_EDGE_WIDTH);
         assert_eq!(look.port_radius, DEFAULT_PORT_RADIUS);
         assert_eq!(look.port_hit_size, DEFAULT_PORT_HIT_SIZE);
-        assert_eq!(look.port_shape, PortShape::Circle);
     }
 
     // `.with_look`, `.port_radius`, and `.port_hit_size` apply AFTER `look_from_kit(&kit)`.

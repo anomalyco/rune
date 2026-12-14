@@ -48,11 +48,18 @@ fn straight_edge_graph() -> NodeGraphState {
 #[test]
 fn hit_space_screen_vs_world_scales_edge_hit_hover_click_and_port_snap() {
     let mut g = straight_edge_graph();
+    // Add an unconnected compatible target node `c` with input port at [80.0, 160.0] so
+    // `nearest_port_target` validates cleanly without colliding with already-wired `b.in`.
+    g.add_node(
+        GraphNode::new("c", "C", [80.0, 120.0])
+            .size(120.0, 80.0)
+            .port(PortSpec::input("in", "In").side(PortSide::Left).offset(0.5)),
+    );
     let mut tx = Tx::default();
     let edge_id = GraphEdgeId::from("e1");
     let from_ep = PortEndpoint::new("a", "out");
-    let to_ep = PortEndpoint::new("b", "in");
-    // Straight edge lies along y = 0.0 from x = -80.0 to x = 80.0; target port is at [80.0, 0.0].
+    let snap_ep = PortEndpoint::new("c", "in");
+    // Straight edge lies along y = 0.0 from x = -80.0 to x = 80.0; snap target `c.in` sits at [80.0, 160.0].
 
     assert_eq!(g.edge_hit_tolerance_space(), HitSpace::World);
     assert_eq!(g.port_snap_radius_space(), HitSpace::World);
@@ -68,10 +75,10 @@ fn hit_space_screen_vs_world_scales_edge_hit_hover_click_and_port_snap() {
         assert_eq!(g.hit_test_edge([0.0, 7.5]), Some(edge_id.clone()));
         assert_eq!(g.hit_test_edge([0.0, 8.5]), None);
         assert_eq!(
-            g.nearest_port_target(&from_ep, [80.0, 15.5], |_| true),
-            Some((to_ep.clone(), true))
+            g.nearest_port_target(&from_ep, [80.0, 160.0 + 15.5], |_| true),
+            Some((snap_ep.clone(), true))
         );
-        assert_eq!(g.nearest_port_target(&from_ep, [80.0, 16.5], |_| true), None);
+        assert_eq!(g.nearest_port_target(&from_ep, [80.0, 160.0 + 16.5], |_| true), None);
     }
 
     // Screen space keeps constant viewport-pixel thresholds across 0.25x, 1.0x, and 4.0x zoom.
@@ -122,11 +129,11 @@ fn hit_space_screen_vs_world_scales_edge_hit_hover_click_and_port_snap() {
 
         // Nearest port target snaps within 16 screen px (`16.0 / scale` world pts).
         assert_eq!(
-            g.nearest_port_target(&from_ep, [80.0, expected_port_world * 0.9], |_| true),
-            Some((to_ep.clone(), true))
+            g.nearest_port_target(&from_ep, [80.0, 160.0 + expected_port_world * 0.9], |_| true),
+            Some((snap_ep.clone(), true))
         );
         assert_eq!(
-            g.nearest_port_target(&from_ep, [80.0, expected_port_world * 1.1], |_| true),
+            g.nearest_port_target(&from_ep, [80.0, 160.0 + expected_port_world * 1.1], |_| true),
             None
         );
     }
@@ -274,8 +281,7 @@ fn edge_stroke_builders_dashed_vs_solid_fast_path_opacity_width_culling_and_clea
 
 #[test]
 fn port_shape_orientations_source_enlargement_and_style_precedence() {
-    assert_eq!(NodeGraphLook::dark().port_shape, PortShape::Circle);
-    assert_eq!(NodeGraphLook::light().port_shape, PortShape::Circle);
+    assert_eq!(PortShape::default(), PortShape::Circle);
     assert_eq!(PortStyle::from(PortShape::Diamond).shape(), Some(PortShape::Diamond));
 
     // Verify triangle signal-flow direction & apex orientation across all 8 (PortSide x PortDirection).
@@ -449,6 +455,7 @@ fn custom_port_view_preserves_hit_box_aria_and_drag_and_keyboard_connect() {
     struct App {
         graph: NodeGraphState,
         seen: Rc<RefCell<Vec<(String, PortRenderCtx)>>>,
+        stolen_presses: usize,
     }
     fn view(s: &App, _: &mut Cx<App>) -> El {
         let seen = s.seen.clone();
@@ -471,6 +478,8 @@ fn custom_port_view_preserves_hit_box_aria_and_drag_and_keyboard_connect() {
                     };
                     el().size(14.0, 14.0)
                         .fill(fill)
+                        .focusable(true)
+                        .on_press(|a: &mut App| a.stolen_presses += 1)
                         .child(text("x"))
                 })
                 .build(&s.graph, [800.0, 600.0]),
@@ -491,8 +500,12 @@ fn custom_port_view_preserves_hit_box_aria_and_drag_and_keyboard_connect() {
     graph.select_node(&"src".into(), false);
 
     let seen = Rc::new(RefCell::new(Vec::new()));
-    let mut rt =
-        Runtime::new(App { graph, seen: seen.clone() }, view, (800.0, 600.0), Env::new(true, 1.0));
+    let mut rt = Runtime::new(
+        App { graph, seen: seen.clone(), stolen_presses: 0 },
+        view,
+        (800.0, 600.0),
+        Env::new(true, 1.0),
+    );
     rt.frame(0.0);
 
     // Verify `PortRenderCtx` received accurate fields.
@@ -567,4 +580,5 @@ fn custom_port_view_preserves_hit_box_aria_and_drag_and_keyboard_connect() {
     rt.pointer_up(p_to[0], p_to[1]);
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.graph.edges().len(), 1);
+    assert_eq!(rt.state.stolen_presses, 0);
 }

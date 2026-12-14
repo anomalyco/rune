@@ -70,6 +70,7 @@ pub struct NodeGraph<S> {
     label: Option<String>,
     grid: GridStyle,
     look: NodeGraphLook,
+    port_shape: PortShape,
     min_scale: f32,
     max_scale: f32,
     padding: f32,
@@ -243,6 +244,7 @@ impl<S: 'static> NodeGraph<S> {
             label: None,
             grid: GridStyle::default(),
             look: NodeGraphLook::default(),
+            port_shape: PortShape::Circle,
             min_scale: DEFAULT_MIN_SCALE,
             max_scale: DEFAULT_MAX_SCALE,
             padding: 32.0,
@@ -318,7 +320,7 @@ impl<S: 'static> NodeGraph<S> {
 
     /// Sets the default built-in shape painted for connection port handles.
     pub fn port_shape(mut self, shape: PortShape) -> Self {
-        self.look.port_shape = shape;
+        self.port_shape = shape;
         self
     }
 
@@ -527,6 +529,7 @@ impl<S: 'static> NodeGraph<S> {
         state.prepare_build(look, self.grid, self.overscan);
 
         let effective_wheel_mode = self.wheel_mode.unwrap_or_else(|| state.wheel_mode());
+        let default_port_shape = self.port_shape;
         let port_style_for = self.port_style_for.as_deref();
         let shared = Rc::new(SharedCtx {
             graph_key: self.key.clone(),
@@ -560,8 +563,14 @@ impl<S: 'static> NodeGraph<S> {
                 let pad = if has_per_port_styles {
                     let mut max_pad = 0.0_f32;
                     for port in &node.ports {
-                        let (_, radius, hit_size) =
-                            resolve_port_metrics(state, node, port, port_style_for, look);
+                        let (_, radius, hit_size) = resolve_port_metrics(
+                            state,
+                            node,
+                            port,
+                            port_style_for,
+                            default_port_shape,
+                            look,
+                        );
                         max_pad = max_pad.max(radius * 1.2).max(hit_size * 0.5);
                     }
                     max_pad
@@ -598,6 +607,7 @@ impl<S: 'static> NodeGraph<S> {
                 drop_target,
                 scale,
                 &node_renderer,
+                default_port_shape,
                 port_style_for,
                 &port_renderer,
                 &shared,

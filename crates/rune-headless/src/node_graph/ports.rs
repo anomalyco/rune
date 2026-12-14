@@ -26,12 +26,13 @@ pub fn port_el_key(graph_key: &str, node_id: &GraphNodeId, port_id: &GraphPortId
 }
 
 /// Resolves per-port `(shape, radius, hit_size)` using precedence:
-/// `state.port_style` -> builder `port_style_for` -> `NodeGraphLook`.
+/// `state.port_style` -> builder `port_style_for` -> builder `port_shape` / `NodeGraphLook`.
 pub(super) fn resolve_port_metrics(
     state: &NodeGraphState,
     node: &GraphNode,
     port: &PortSpec,
     port_style_for: Option<&dyn Fn(&GraphNode, &PortSpec) -> PortStyle>,
+    default_port_shape: PortShape,
     look: NodeGraphLook,
 ) -> (PortShape, f32, f32) {
     let endpoint = PortEndpoint { node: node.id.clone(), port: port.id.clone() };
@@ -39,17 +40,17 @@ pub(super) fn resolve_port_metrics(
     let builder_style = port_style_for.map(|f| f(node, port));
 
     let shape = state_style
-        .and_then(PortStyle::shape)
-        .or_else(|| builder_style.and_then(PortStyle::shape))
-        .unwrap_or(look.port_shape);
+        .and_then(|s| s.shape())
+        .or_else(|| builder_style.and_then(|s| s.shape()))
+        .unwrap_or(default_port_shape);
     let radius = state_style
-        .and_then(PortStyle::radius)
-        .or_else(|| builder_style.and_then(PortStyle::radius))
+        .and_then(|s| s.radius())
+        .or_else(|| builder_style.and_then(|s| s.radius()))
         .filter(|r| r.is_finite() && *r > 0.0)
         .unwrap_or(look.port_radius);
     let hit_size = state_style
-        .and_then(PortStyle::hit_size)
-        .or_else(|| builder_style.and_then(PortStyle::hit_size))
+        .and_then(|s| s.hit_size())
+        .or_else(|| builder_style.and_then(|s| s.hit_size()))
         .filter(|h| h.is_finite() && *h > 0.0)
         .unwrap_or(look.port_hit_size);
 
@@ -179,6 +180,7 @@ pub(super) fn build_node_el<S: 'static>(
     drop_target: bool,
     scale: f32,
     render_node: &dyn Fn(&GraphNode, NodeRenderCtx, bool, bool) -> El,
+    default_port_shape: PortShape,
     port_style_for: Option<&dyn Fn(&GraphNode, &PortSpec) -> PortStyle>,
     port_renderer: &dyn Fn(&PortSpec, PortRenderCtx) -> El,
     shared: &Rc<SharedCtx<S>>,
@@ -210,6 +212,7 @@ pub(super) fn build_node_el<S: 'static>(
                 anchor,
                 selected,
                 scale,
+                default_port_shape,
                 port_style_for,
                 port_renderer,
                 shared,
@@ -421,6 +424,7 @@ fn build_port_el<S: 'static>(
     anchor: [f32; 2],
     node_selected: bool,
     scale: f32,
+    default_port_shape: PortShape,
     port_style_for: Option<&dyn Fn(&GraphNode, &PortSpec) -> PortStyle>,
     port_renderer: &dyn Fn(&PortSpec, PortRenderCtx) -> El,
     shared: &Rc<SharedCtx<S>>,
@@ -430,7 +434,8 @@ fn build_port_el<S: 'static>(
     let is_source = state.phase().connecting_from() == Some(&endpoint);
     let is_kbd_target =
         matches!(state.phase(), NodeGraphPhase::KeyboardConnecting { from } if from != &endpoint);
-    let (shape, radius, hit_size) = resolve_port_metrics(state, node, port, port_style_for, look);
+    let (shape, radius, hit_size) =
+        resolve_port_metrics(state, node, port, port_style_for, default_port_shape, look);
     let port_ctx = PortRenderCtx {
         node_selected,
         connecting_source: is_source,
@@ -467,7 +472,7 @@ fn build_port_el<S: 'static>(
     let key_ep = endpoint;
     let port_label = port.label.clone();
 
-    let visual = port_renderer(port, port_ctx).a11y_hidden();
+    let visual = port_renderer(port, port_ctx).inert().a11y_hidden();
 
     el().key(port_el_key(&shared.graph_key, &node.id, &port.id))
         .role("button")
