@@ -135,27 +135,6 @@ impl CodeSurfaceOpts {
         }
     }
 
-    pub(super) fn take_merged_spans(
-        &mut self,
-        k: &Kit,
-        highlighter: Option<&HighlightSource>,
-        highlight_key: Option<u64>,
-        language: Option<&str>,
-        text: &str,
-    ) -> Vec<Span> {
-        let extra = std::mem::take(&mut self.extra_spans);
-        if highlighter.is_some() || language.is_some() {
-            let theme = self.syntax_theme.take().unwrap_or_else(|| SyntaxTheme::from_kit(k));
-            let syntax_spans = resolve_spans(highlighter, highlight_key, language, &theme, text);
-            let mut combined = Vec::with_capacity(syntax_spans.len() + extra.len());
-            combined.extend_from_slice(&syntax_spans);
-            combined.extend(extra);
-            combined
-        } else {
-            extra
-        }
-    }
-
     pub(super) fn take_merged_shared_spans(
         &mut self,
         k: &Kit,

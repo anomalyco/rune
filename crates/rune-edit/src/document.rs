@@ -22,7 +22,8 @@ impl TextEdit {
             blocks: BlockStore::default(),
             soft_breaks: SharedSlice::EMPTY,
             typing: Typing::Inherited,
-            history: Arc::default(),
+            history: history::empty_history(),
+            identity: secure::ModelIdentity::default(),
             group: Group::Closed,
             secure: false,
             revealed: false,
@@ -359,7 +360,7 @@ impl TextEdit {
         self.typing = Typing::Inherited;
         self.cancel_composition();
         self.edited_tag = EditedTag(false);
-        self.history = Arc::default();
+        self.history = history::empty_history();
         if self.group.is_open() {
             self.group = self.group_from_here();
         }
@@ -387,17 +388,17 @@ impl TextEdit {
 
     #[doc(hidden)]
     pub fn same_model(&self, other: &TextEdit) -> bool {
-        Arc::ptr_eq(&self.history, &other.history)
+        self.identity.same_model(&other.identity)
     }
 
     #[doc(hidden)]
     pub fn weak_history(&self) -> std::sync::Weak<History> {
-        Arc::downgrade(&self.history)
+        self.identity.weak_anchor()
     }
 
     #[doc(hidden)]
     pub fn matches_history(&self, weak: &std::sync::Weak<History>) -> bool {
-        weak.ptr_eq(&Arc::downgrade(&self.history))
+        self.identity.matches_anchor(weak)
     }
 
     /// Clears the draft and its history after submission, preserving keyboard focus.

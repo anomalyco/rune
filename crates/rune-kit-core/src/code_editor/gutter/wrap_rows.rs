@@ -24,6 +24,46 @@ const MAX_DOCS_PER_CONFIG: usize = 8;
 /// Above this many changed logical lines (cold load, width resize, large paste/unfold), measure
 /// the contiguous changed slice in one batched `measure_lines_with` call instead of per-line calls.
 const BATCH_MEASURE_THRESHOLD: usize = 8;
+const MAX_SCRATCH_CAP: usize = 4096;
+
+#[derive(Default)]
+struct WrapRowsScratch {
+    ranges: Vec<Range<usize>>,
+    keys: Vec<LineKey>,
+    changed: Vec<u32>,
+}
+
+thread_local! {
+    static WRAP_SCRATCH: std::cell::RefCell<WrapRowsScratch> = std::cell::RefCell::new(WrapRowsScratch::default());
+}
+
+fn take_scratch() -> WrapRowsScratch {
+    WRAP_SCRATCH
+        .try_with(|cell| cell.try_borrow_mut().map(|mut s| std::mem::take(&mut *s)).unwrap_or_default())
+        .unwrap_or_default()
+}
+
+fn return_scratch(mut scratch: WrapRowsScratch) {
+    scratch.ranges.clear();
+    scratch.keys.clear();
+    scratch.changed.clear();
+    if scratch.ranges.capacity() > MAX_SCRATCH_CAP {
+        scratch.ranges = Vec::new();
+    }
+    if scratch.keys.capacity() > MAX_SCRATCH_CAP {
+        scratch.keys = Vec::new();
+    }
+    if scratch.changed.capacity() > MAX_SCRATCH_CAP {
+        scratch.changed = Vec::new();
+    }
+    WRAP_SCRATCH
+        .try_with(|cell| {
+            if let Ok(mut s) = cell.try_borrow_mut() {
+                *s = scratch;
+            }
+        })
+        .ok();
+}
 
 #[cfg(test)]
 thread_local! {
@@ -107,6 +147,26 @@ pub(super) struct WrapRowsBucket {
     entries: Vec<WrapRowsDoc>,
 }
 
+/// Uncached counterpart of [`visual_rows_per_logical_line`] for `.secure()` editors: measures
+/// visual rows directly without reading, writing, or retaining plaintext in `GutterCaches` or
+/// thread-local scratch buffers.
+pub(super) fn visual_rows_per_logical_line_uncached(
+    display_text: &str,
+    line_count: usize,
+    style: TextStyle,
+    wrap_width: f32,
+    wrap_anywhere: bool,
+    line_starts: Option<&[usize]>,
+) -> Rc<[usize]> {
+    let line_starts = line_starts.filter(|s| !s.is_empty());
+    let line_count = line_starts.map_or(line_count, <[usize]>::len).max(1);
+    if display_text.is_empty() {
+        return std::iter::repeat_n(1usize, line_count).collect();
+    }
+    let options = if wrap_anywhere { RichLayoutOptions::new().wrap_anywhere() } else { RichLayoutOptions::default() };
+    full_measure_rows(display_text, line_count, style, wrap_width, options, line_starts)
+}
+
 /// Counts visual lines per logical line at `wrap_width` points using Parley's own line breaker,
 /// incrementally reusing unchanged prefix/suffix logical lines from the per-runtime cache keyed by
 /// style, exact width, wrap mode, and font epoch.
@@ -146,13 +206,16 @@ pub(in crate::code_editor) fn visual_rows_per_logical_line(
     };
 
     let options = if wrap_anywhere { RichLayoutOptions::new().wrap_anywhere() } else { RichLayoutOptions::default() };
-    let Some(ranges) = logical_line_ranges(display_text, line_count, line_starts) else {
+    let mut scratch = take_scratch();
+    if !logical_line_ranges_into(display_text, line_count, line_starts, &mut scratch.ranges) {
+        return_scratch(scratch);
         return full_measure_rows(display_text, line_count, style, wrap_width, options, line_starts);
-    };
+    }
 
-    let mut new_keys = Vec::with_capacity(line_count);
-    for r in &ranges {
-        new_keys.push(line_key(&display_text[r.start..r.end]));
+    scratch.keys.clear();
+    scratch.keys.reserve(line_count.saturating_sub(scratch.keys.capacity()));
+    for r in &scratch.ranges {
+        scratch.keys.push(line_key(&display_text[r.start..r.end]));
     }
 
     // Pick the cached document under the same `(style, width_bits, wrap_anywhere, font_epoch)` that shares the
@@ -163,59 +226,93 @@ pub(in crate::code_editor) fn visual_rows_per_logical_line(
         if old.is_empty() {
             continue;
         }
-        if !old[0].matches(new_keys[0]) && !old[old.len() - 1].matches(new_keys[line_count - 1]) {
+        if !old[0].matches(scratch.keys[0]) && !old[old.len() - 1].matches(scratch.keys[line_count - 1]) {
             continue;
         }
-        let (prefix, suffix) = common_prefix_suffix(old, &new_keys);
+        let (prefix, suffix) = common_prefix_suffix(old, &scratch.keys);
         let matched = prefix + suffix;
         if matched > 0 && best.is_none_or(|(_, bp, bs)| matched > bp + bs) {
             best = Some((idx, prefix, suffix));
         }
     }
 
-    let (prefix, suffix, old_ref, replace_id) = match best {
+    let (prefix, suffix, old_cand, replace_id) = match best {
         Some((cand_idx, prefix, suffix)) => {
             let cand = &candidates[cand_idx];
             let max_lines = cand.lines.len().max(line_count);
             let len_delta = cand.lines.len().abs_diff(line_count);
             let replace_id = ((prefix + suffix).saturating_mul(2) >= max_lines && len_delta <= 4)
                 .then(|| cand.identity());
-            (prefix, suffix, Some(cand.lines.as_ref()), replace_id)
+            (prefix, suffix, Some(cand), replace_id)
         }
         None => (0, 0, None, None),
     };
 
     let lo = prefix;
     let hi = line_count - suffix;
-    let changed_rows = measure_changed_range(display_text, &ranges, lo, hi, style, wrap_width, options);
+    measure_changed_range_into(
+        display_text,
+        &scratch.ranges,
+        lo,
+        hi,
+        style,
+        wrap_width,
+        options,
+        &mut scratch.changed,
+    );
+
+    let old_ref = old_cand.map(|c| c.lines.as_ref());
+    let rows_unchanged = old_cand.is_some_and(|c| {
+        c.lines.len() == line_count
+            && scratch
+                .changed
+                .iter()
+                .enumerate()
+                .all(|(offset, &vis)| vis.max(1) == c.lines[lo + offset].visual_rows)
+    });
 
     let mut new_meta = Vec::with_capacity(line_count);
-    let mut counts = Vec::with_capacity(line_count);
-    if let Some(old) = old_ref
-        && prefix > 0
-    {
-        for &m in &old[..prefix] {
-            new_meta.push(m);
-            counts.push(m.visual_rows as usize);
+    let rows: Rc<[usize]> = if let Some(cand) = old_cand.filter(|_| rows_unchanged) {
+        if prefix > 0 {
+            new_meta.extend_from_slice(&cand.lines[..prefix]);
         }
-    }
-    for (offset, &vis) in changed_rows.iter().enumerate() {
-        let key = new_keys[lo + offset];
-        let vis = vis.max(1);
-        new_meta.push(LineWrapMeta { hash: key.hash, byte_len: key.byte_len, visual_rows: vis });
-        counts.push(vis as usize);
-    }
-    if let Some(old) = old_ref
-        && suffix > 0
-    {
-        let tail_start = old.len() - suffix;
-        for &m in &old[tail_start..] {
-            new_meta.push(m);
-            counts.push(m.visual_rows as usize);
+        for (offset, &vis) in scratch.changed.iter().enumerate() {
+            let key = scratch.keys[lo + offset];
+            new_meta.push(LineWrapMeta { hash: key.hash, byte_len: key.byte_len, visual_rows: vis.max(1) });
         }
-    }
-
-    let rows: Rc<[usize]> = counts.into();
+        if suffix > 0 {
+            let tail_start = cand.lines.len() - suffix;
+            new_meta.extend_from_slice(&cand.lines[tail_start..]);
+        }
+        Rc::clone(&cand.rows)
+    } else {
+        let mut counts = Vec::with_capacity(line_count);
+        if let Some(old) = old_ref
+            && prefix > 0
+        {
+            for &m in &old[..prefix] {
+                new_meta.push(m);
+                counts.push(m.visual_rows as usize);
+            }
+        }
+        for (offset, &vis) in scratch.changed.iter().enumerate() {
+            let key = scratch.keys[lo + offset];
+            let vis = vis.max(1);
+            new_meta.push(LineWrapMeta { hash: key.hash, byte_len: key.byte_len, visual_rows: vis });
+            counts.push(vis as usize);
+        }
+        if let Some(old) = old_ref
+            && suffix > 0
+        {
+            let tail_start = old.len() - suffix;
+            for &m in &old[tail_start..] {
+                new_meta.push(m);
+                counts.push(m.visual_rows as usize);
+            }
+        }
+        counts.into()
+    };
+    return_scratch(scratch);
     let doc = WrapRowsDoc {
         doc_hash,
         edges,
@@ -303,17 +400,19 @@ fn common_prefix_suffix(old: &[LineWrapMeta], new: &[LineKey]) -> (usize, usize)
     (prefix, suffix)
 }
 
-/// Computes each logical line's byte range inside `display_text` with a single trailing `\n` or
-/// `\r\n` stripped. Returns `None` only if caller-provided `line_starts` land off a UTF-8 char
-/// boundary.
-fn logical_line_ranges(
+/// Populates `ranges` with each logical line's byte range inside `display_text` with a single
+/// trailing `\n` or `\r\n` stripped. Returns `false` only if caller-provided `line_starts` land
+/// off a UTF-8 char boundary.
+fn logical_line_ranges_into(
     display_text: &str,
     line_count: usize,
     line_starts: Option<&[usize]>,
-) -> Option<Vec<Range<usize>>> {
+    ranges: &mut Vec<Range<usize>>,
+) -> bool {
     let bytes = display_text.as_bytes();
     let len = bytes.len();
-    let mut ranges = Vec::with_capacity(line_count);
+    ranges.clear();
+    ranges.reserve(line_count.saturating_sub(ranges.capacity()));
     if let Some(starts) = line_starts {
         let base = starts[0];
         for i in 0..line_count {
@@ -327,11 +426,11 @@ fn logical_line_ranges(
                 }
             }
             if !display_text.is_char_boundary(s) || !display_text.is_char_boundary(e) {
-                return None;
+                return false;
             }
             ranges.push(s..e);
         }
-        return Some(ranges);
+        return true;
     }
 
     let mut start = 0usize;
@@ -341,7 +440,7 @@ fn logical_line_ranges(
             ranges.push(start..end);
             start = idx + 1;
             if ranges.len() == line_count {
-                return Some(ranges);
+                return true;
             }
         }
     }
@@ -351,10 +450,11 @@ fn logical_line_ranges(
     while ranges.len() < line_count {
         ranges.push(len..len);
     }
-    Some(ranges)
+    true
 }
 
-fn measure_changed_range(
+#[allow(clippy::too_many_arguments)]
+fn measure_changed_range_into(
     display_text: &str,
     ranges: &[Range<usize>],
     lo: usize,
@@ -362,21 +462,24 @@ fn measure_changed_range(
     style: TextStyle,
     wrap_width: f32,
     options: RichLayoutOptions,
-) -> Vec<u32> {
+    out: &mut Vec<u32>,
+) {
+    out.clear();
     let count = hi.saturating_sub(lo);
     if count == 0 {
-        return Vec::new();
+        return;
     }
     if count > BATCH_MEASURE_THRESHOLD && ranges[lo..hi].windows(2).all(|w| w[0].end < w[1].start) {
         let slice_start = ranges[lo].start;
         let slice_end = ranges[hi - 1].end;
         let sub = &display_text[slice_start..slice_end];
         if sub.is_empty() {
-            return vec![1u32; count];
+            out.resize(count, 1);
+            return;
         }
         record_measured_lines(count);
         let lines = rune::text::measure_lines_with(sub, style, Some(wrap_width), options);
-        let mut out = vec![0u32; count];
+        out.resize(count, 0);
         let sub_bytes = sub.as_bytes();
         let trailing_nl = sub_bytes.last() == Some(&b'\n');
         let last_rel = ranges[hi - 1].start - slice_start;
@@ -391,15 +494,15 @@ fn measure_changed_range(
             }
             out[rel_idx] = out[rel_idx].saturating_add(1);
         }
-        for c in &mut out {
+        for c in out.iter_mut() {
             if *c == 0 {
                 *c = 1;
             }
         }
-        return out;
+        return;
     }
 
-    let mut out = Vec::with_capacity(count);
+    out.reserve(count.saturating_sub(out.capacity()));
     for r in &ranges[lo..hi] {
         let slice = &display_text[r.start..r.end];
         if slice.is_empty() {
@@ -410,7 +513,6 @@ fn measure_changed_range(
             out.push(n.min(u32::MAX as usize) as u32);
         }
     }
-    out
 }
 
 /// Full-document fallback used only when caller-provided `line_starts` land mid-UTF-8-codepoint.

@@ -2,7 +2,7 @@ use rune::{Color, El, Icon, RichStyle, Span, TextEdit, TextStyle, Tx, el, icon, 
 
 use crate::{Acts, Kit, State, headless};
 
-use super::{ActionButton, EditActs, action_button, editor_input, field_shell, trailing_slot};
+use super::{ActionButton, EditActs, action_button, editor_input_owned, field_shell, trailing_slot};
 
 enum Leading {
     Icon(&'static Icon),
@@ -44,7 +44,7 @@ pub struct TextInput {
 impl TextInput {
     pub fn new(edit: &TextEdit) -> TextInput {
         TextInput {
-            edit: edit.clone(),
+            edit: edit.view_snapshot(),
             secure: false,
             label: None,
             description: None,
@@ -187,7 +187,8 @@ impl TextInput {
         let m = k.field_metrics();
         let base: f32 = if self.large { m.large_height } else { m.height };
         let height = self.height.map_or_else(|| base.max(style.line_px() + 12.0), |h| h.max(style.line_px()));
-        let raw = editor_input(k, &self.edit, style, ink, self.placeholder.clone(), hint).grow(1.0).shrink().min_w(0.0);
+        let (edit_secure, edit_focused) = (self.edit.is_secure(), self.edit.focused);
+        let raw = editor_input_owned(k, self.edit, style, ink, self.placeholder.clone(), hint).grow(1.0).shrink().min_w(0.0);
         let field = headless::TextField::wrap(raw)
             .single_line()
             .label_opt(self.label)
@@ -233,7 +234,7 @@ impl TextInput {
         if let Some(t) = self.trailing {
             e = e.child(trailing_slot(t));
         }
-        if (self.copy && !(self.secure || self.edit.is_secure())) || self.clear {
+        if (self.copy && !(self.secure || edit_secure)) || self.clear {
             let (label, help, glyph, side, radius) = if self.clear {
                 let (label, help) = match self.clear_label.filter(|l| !l.trim().is_empty()) {
                     Some(label) => (label.clone(), Some(label)),
@@ -257,6 +258,6 @@ impl TextInput {
             }
             e = e.child(b);
         }
-        field_shell(k, e, self.plain, self.state, self.invalid, self.edit.focused)
+        field_shell(k, e, self.plain, self.state, self.invalid, edit_focused)
     }
 }

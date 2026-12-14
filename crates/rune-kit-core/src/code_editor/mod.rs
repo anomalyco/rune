@@ -136,7 +136,7 @@ impl CodeEditor {
     #[track_caller]
     pub fn new(edit: &TextEdit) -> CodeEditor {
         CodeEditor {
-            edit: edit.clone(),
+            edit: edit.view_snapshot(),
             surface: CodeSurfaceOpts::new(Location::caller(), Some(8)),
             language: None,
             highlighter: None,

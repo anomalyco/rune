@@ -589,7 +589,7 @@ impl RuntimeCore {
         tx: &mut Tx,
     ) -> bool {
         if self.focused_input_disabled() { return false; }
-        let Some(path) = self.kbd.focus.owned() else { return false };
+        if self.kbd.focus.path().is_none() { return false; }
         let Some((access, submit, change, selection_change, animate_layout, single_line, secure, revealed_override, line_home_end_override, overrides)) =
             self.focused_input().map(|i| (
                 i.access.clone(),
@@ -607,14 +607,14 @@ impl RuntimeCore {
             return false;
         };
         let Some(access) = access else { return false };
-        let Some((saved_overrides, before, before_sel)) = access(app.states()).map(|edit| {
+        let Some((saved_overrides, before_fp, before_sel)) = access(app.states()).map(|edit| {
             edit.set_single_line(single_line);
             if secure && !edit.is_secure() { edit.set_secure(true); }
             if let Some(rev) = revealed_override { edit.set_revealed(rev); }
             if let Some(line_home_end) = line_home_end_override { edit.set_line_home_end(line_home_end); }
             let saved = crate::runtime::selection::click::SavedEditOverrides::apply(edit, overrides);
-            let before = change.as_ref().map(|_| zeroize::Zeroizing::new(edit.text.clone()));
-            (saved, before, edit.carets())
+            let before_fp = change.as_ref().map(|_| edit.text_fingerprint());
+            (saved, before_fp, edit.caret_stamp())
         }) else { return false };
         let field_local = self.focused_input_local_only();
         self.edit.input_click.clear_last();
@@ -629,13 +629,13 @@ impl RuntimeCore {
         self.edit.caret_follow = true;
         self.edit.caret_blink.activity();
         if let Some(change) = change
-            && access(app.states()).is_some_and(|e| before.as_ref().map(|s| s.as_str()) != Some(e.text.as_str()))
+            && access(app.states()).is_some_and(|e| before_fp != Some(e.text_fingerprint()))
         {
             change(app.states(), tx);
             if let Some(edit) = access(app.states()) { edit.mark_edited(); }
         }
-        let after = access(app.states()).map(|e| (e.carets(), e.has_any_selection()));
-        if let Some((after_sel, _has_sel)) = after && before_sel != after_sel {
+        let after = access(app.states()).map(|e| (e.caret_stamp(), e.has_any_selection()));
+        if let Some((after_sel, _has_sel)) = after && !before_sel.same_carets(&after_sel) {
             if let Some(selection_change) = selection_change {
                 selection_change(app.states(), tx);
             }
@@ -658,7 +658,7 @@ impl RuntimeCore {
         if out.submit
             && let Some(sub) = submit
         {
-            log_event!(self, "submit {path}");
+            log_event!(self, "submit {}", self.kbd.focus.path().unwrap_or_default());
             tx.commit = tx.commit.animated();
             sub(app.states(), tx);
         } else if out.submit {

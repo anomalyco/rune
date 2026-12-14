@@ -69,12 +69,12 @@ pub use model::{
 };
 pub use multi_caret::Caret;
 #[doc(hidden)]
-pub use multi_caret::SavedCaret;
+pub use multi_caret::{CaretStamp, SavedCaret};
 #[doc(hidden)]
 pub use replace::{next_char, prev_backspace, prev_char};
 pub use secret::{SecretInput, SecretString, SecretVisibility};
 #[doc(hidden)]
-pub use secure::{MULTILINE_SECURE_MASK, Masking};
+pub use secure::{LastEdit, MULTILINE_SECURE_MASK, Masking};
 pub use substitutions::{QuoteStyle, TextReplacement, TextSubstitutions};
 
 use blocks::{BlockStore, SharedSlice, SparseBlocks};
@@ -107,6 +107,9 @@ pub struct TextEdit {
     /// The style the next typed text takes: a mark toggled on an empty selection arms it.
     typing: Typing,
     history: Arc<History>,
+    /// Stable per-model identity preserved across `clone()` and `view_snapshot()` without
+    /// coupling focus routing to `Arc<History>`.
+    identity: secure::ModelIdentity,
     /// Set inside [`TextEdit::undo_group`]: edits record nothing until the outermost group ends.
     group: Group,
     secure: bool,
@@ -244,6 +247,9 @@ impl Drop for TextEdit {
 /// of one on every frame a long draft's field was built.
 #[allow(unsafe_code)]
 pub(crate) fn wipe(s: &mut String) {
+    if s.capacity() == 0 {
+        return;
+    }
     // SAFETY: only zeros are written, inside the allocation (`capacity` bytes from its start),
     // each at an address aligned for what's written there; the length is reset to 0 after.
     unsafe {
@@ -293,6 +299,49 @@ pub struct EditOutcome {
 }
 
 impl TextEdit {
+    /// Builds a read-only view snapshot for `InputSpec` / kit builders, cloning display and
+    /// selection state while detaching `history` so `Arc::strong_count(&self.history)` stays `1`
+    /// and subsequent edits mutate undo history in place with zero allocations.
+    #[doc(hidden)]
+    pub fn view_snapshot(&self) -> TextEdit {
+        TextEdit {
+            text: self.text.clone(),
+            anchor: self.anchor,
+            focus: self.focus,
+            secondary: self.secondary.clone(),
+            composition: self.composition.clone(),
+            focused: self.focused,
+            marks: self.marks.clone(),
+            blocks: self.blocks.clone(),
+            soft_breaks: self.soft_breaks.clone(),
+            typing: self.typing.clone(),
+            history: history::empty_history(),
+            identity: self.identity.clone(),
+            group: Group::Closed,
+            secure: self.secure,
+            revealed: self.revealed,
+            line_mode: self.line_mode,
+            input_budget: self.input_budget,
+            line_home_end: self.line_home_end,
+            return_inserts_newline: self.return_inserts_newline,
+            rich: self.rich,
+            allowed_marks: self.allowed_marks,
+            allowed_blocks: self.allowed_blocks,
+            edited_tag: self.edited_tag,
+            content_rev: self.content_rev,
+            column: self.column,
+            affinity: self.affinity,
+            dir: self.dir,
+            concealed: self.concealed.clone(),
+            replacements: self.replacements.clone(),
+            plain_map: self.plain_map.clone(),
+            byte_order: self.byte_order,
+            substitutions: self.substitutions,
+            text_replacements: self.text_replacements.clone(),
+            quote_style: self.quote_style.clone(),
+        }
+    }
+
     /// Whether plain `Home` and `End` (and `Shift+Home` / `Shift+End`) move to the current visual
     /// line's edges on macOS instead of the document's ends. Off (`false`) by default so native
     /// macOS navigation stays unchanged; on Windows and Linux plain `Home` and `End` always move

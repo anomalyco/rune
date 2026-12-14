@@ -24,6 +24,10 @@ impl GlyphCache {
     /// `SOFT_TRIM_STALE_FRAMES` down to `ACTIVE_SOFT_BYTES`.
     pub(crate) fn trim_with(&mut self, idle_rest: bool, mut is_cache_only: impl FnMut(usize) -> bool) {
         self.spare = None;
+        self.spare_ring = Default::default();
+        self.spare_ring_head = 0;
+        crate::paragraphs::clear_paragraph_vec_pool();
+        crate::paragraphs::clear_paragraph_scratch();
         let frame = self.frame;
         self.entries.retain(|k, e| {
             let refs = e.layout.strong_count();
@@ -104,6 +108,8 @@ impl GlyphCache {
     pub(crate) fn begin_frame(&mut self) {
         self.frame += 1;
         self.spare = None;
+        self.spare_ring = Default::default();
+        self.spare_ring_head = 0;
         let before = self.entries.len();
         for (_, e) in self.entries.extract_if(|_, e| e.layout.strong_count() == 0) {
             retire(&mut self.spare, e);
