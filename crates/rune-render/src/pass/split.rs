@@ -94,17 +94,23 @@ fn claim_missing_copy_console_warning(fingerprint: u64) -> bool {
     guard.len() < MAX_WARNED_KEYS && guard.insert(fingerprint)
 }
 
+pub(super) const MAX_THREAD_DEDUP_KEYS: usize = 64;
+
 #[cold]
 #[inline(never)]
 fn should_emit_missing_copy_diagnostic(fingerprint: u64) -> bool {
+    should_emit_missing_copy_diagnostic_at(fingerprint, rune_core::diagnostic::listener_epoch())
+}
+
+#[cold]
+#[inline(never)]
+pub(super) fn should_emit_missing_copy_diagnostic_at(fingerprint: u64, epoch: u64) -> bool {
     use std::cell::RefCell;
 
-    const MAX_TL_ENTRIES: usize = 64;
     thread_local! {
         static SEEN_DIAG: RefCell<Vec<(u64, u64)>> = const { RefCell::new(Vec::new()) };
     }
 
-    let epoch = rune_core::diagnostic::listener_epoch();
     if epoch == 0 {
         return false;
     }
@@ -117,14 +123,13 @@ fn should_emit_missing_copy_diagnostic(fingerprint: u64) -> bool {
             *prev_epoch = epoch;
             return true;
         }
-        if seen.len() < MAX_TL_ENTRIES {
-            seen.push((fingerprint, epoch));
-        } else {
-            seen.retain(|(_, e)| *e == epoch);
-            if seen.len() < MAX_TL_ENTRIES {
-                seen.push((fingerprint, epoch));
+        if seen.len() >= MAX_THREAD_DEDUP_KEYS {
+            seen.retain(|&(_, e)| e == epoch);
+            if seen.len() >= MAX_THREAD_DEDUP_KEYS {
+                return false;
             }
         }
+        seen.push((fingerprint, epoch));
         true
     })
 }

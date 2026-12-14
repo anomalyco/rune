@@ -236,38 +236,91 @@ fn gpu_draw_with_backdrop_load_disarms_retained_damage_instead_of_clobbering_loa
         renderer.submit(queue, enc);
     }
 
-    // Both `draw_with_backdrop_load(..., LoadOp::Load, ...)` and `draw_over` must disarm armed
-    // partial damage so the red retained buffer never clobbers the pre-filled blue target.
+    // All non-clear entry points (`LoadOp::Load`, `LoadOp::DontCare`, `draw_over_with`, and
+    // `draw_over`) must disarm armed partial damage instead of running the retained fast path,
+    // while still claiming active GPU timestamp writes when a timer slot is armed.
+    #[derive(Clone, Copy)]
+    enum DisarmCase {
+        BackdropLoad,
+        BackdropDontCare,
+        DrawOverWith,
+        DrawOver,
+    }
+    let cases = [
+        (DisarmCase::BackdropLoad, "draw_with_backdrop_load(LoadOp::Load)", true),
+        (DisarmCase::BackdropDontCare, "draw_with_backdrop_load(LoadOp::DontCare)", false),
+        (DisarmCase::DrawOverWith, "draw_over_with", true),
+        (DisarmCase::DrawOver, "draw_over", true),
+    ];
     let badge_rect = [[48, 20, 32, 24]];
-    for use_draw_over in [false, true] {
-        let label = if use_draw_over { "draw_over" } else { "draw_with_backdrop_load(LoadOp::Load)" };
+    for (idx, (case, label, preserves_target)) in cases.into_iter().enumerate() {
         renderer.arm_for_compositor(true);
         renderer.arm_damage(device, queue, &badge_rect, red_clear, size, OFFSCREEN_FORMAT, true);
         renderer.effects_unchanged();
         assert!(renderer.armed(), "{label}: precondition requires armed partial damage");
 
+        let timer_armed = renderer.begin_gpu_timer(device, queue, (idx + 1) as u64, true);
+        if timer_armed {
+            assert!(
+                renderer.active_gpu_post_pass_end_writes().is_none(),
+                "{label}: timestamp writes must not be marked before draw",
+            );
+        }
+
         let (target, view) = seeded_target(device, queue, size, &blue_seed, label);
         let readback = rune_staging::Readback::new(device, "disarm readback", size.0, size.1, 4);
         let mut enc = device.create_command_encoder(&Default::default());
-        if use_draw_over {
-            renderer.draw_over(&mut enc, &view);
-        } else {
-            renderer.draw_with_backdrop_load(&mut enc, &view, wgpu::LoadOp::Load, &mut |_, _| {});
+        match case {
+            DisarmCase::BackdropLoad => {
+                renderer.draw_with_backdrop_load(
+                    &mut enc,
+                    &view,
+                    wgpu::LoadOp::Load,
+                    &mut |_, _| {},
+                );
+            }
+            DisarmCase::BackdropDontCare => {
+                #[allow(unsafe_code)]
+                // SAFETY: test exercises `LoadOp::DontCare` on an initialized target texture.
+                let load = wgpu::LoadOp::DontCare(unsafe { wgpu::LoadOpDontCare::enabled() });
+                renderer.draw_with_backdrop_load(&mut enc, &view, load, &mut |_, _| {});
+            }
+            DisarmCase::DrawOverWith => {
+                renderer.draw_over_with(&mut enc, &view, &mut |_, _| {});
+            }
+            DisarmCase::DrawOver => {
+                renderer.draw_over(&mut enc, &view);
+            }
         }
-        assert!(!renderer.armed(), "{label}: LoadOp::Load must disarm pending partial damage");
+        assert!(!renderer.armed(), "{label}: must disarm pending partial damage");
+        if timer_armed {
+            assert!(
+                renderer.active_gpu_post_pass_end_writes().is_some(),
+                "{label}: must claim active GPU timestamp writes",
+            );
+            renderer.abort_gpu_timer();
+        }
         readback.copy_from(&mut enc, &target);
         renderer.submit(queue, enc);
 
         let px = readback.read(device);
-        assert_eq!(
-            pixel_at(&px, size.0, 8, 8),
-            [0, 0, 255, 255],
-            "{label}: pre-existing blue pixels outside badge must survive instead of being clobbered by retained red",
-        );
+        if preserves_target {
+            assert_eq!(
+                pixel_at(&px, size.0, 8, 8),
+                [0, 0, 255, 255],
+                "{label}: pre-existing blue pixels outside badge must survive instead of being clobbered by retained red",
+            );
+        } else {
+            assert_ne!(
+                pixel_at(&px, size.0, 8, 8),
+                [255, 0, 0, 255],
+                "{label}: retained red buffer must not clobber target under LoadOp::DontCare",
+            );
+        }
         assert_eq!(
             pixel_at(&px, size.0, 64, 32),
             [0, 255, 0, 255],
-            "{label}: green badge must still draw over the loaded target",
+            "{label}: green badge must still draw over the target",
         );
     }
 }

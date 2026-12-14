@@ -432,3 +432,98 @@ fn report_missing_backdrop_copy_usage_deduplicates_per_tap_and_delivers_to_new_t
     assert_eq!(list_b.len(), 1, "expected exactly 1 diagnostic on new tap: {list_b:?}");
     assert_eq!(list_b[0].code(), DiagnosticCode::SurfaceFeatureFallback);
 }
+
+#[test]
+fn missing_copy_diagnostic_dedup_suppresses_overflow_and_resets_on_new_tap_epoch() {
+    use std::sync::{Arc, Mutex};
+
+    use rune_core::diagnostic::{DiagnosticCode, listener_epoch, tap_diagnostics};
+
+    use super::SplitFailure;
+    use super::split::{MAX_THREAD_DEDUP_KEYS, should_emit_missing_copy_diagnostic_at};
+
+    const BASE: u64 = 0xDEDE_0000_0000_0000;
+    const OVERFLOW_TAG: &str = "pass_tests::missing_copy_dedup_saturation_overflow";
+
+    // Epoch 0 (no active diagnostic listeners) never emits.
+    assert!(!should_emit_missing_copy_diagnostic_at(BASE, 0));
+
+    let missing = SplitFailure::UnsupportedCopyPath {
+        src_format: wgpu::TextureFormat::Rgba8Unorm,
+        src_usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        prefer_blit: false,
+    };
+
+    // Install tap 1: fill all `MAX_THREAD_DEDUP_KEYS` (64) slots in its epoch.
+    let seen_a = Arc::new(Mutex::new(Vec::new()));
+    let sink_a = Arc::clone(&seen_a);
+    let tap_a = tap_diagnostics(move |diag| {
+        if diag.message().contains(OVERFLOW_TAG) {
+            sink_a.lock().unwrap().push(diag.clone());
+        }
+    });
+    let ep1 = listener_epoch();
+    assert_ne!(ep1, 0, "active tap must yield a non-zero listener epoch");
+
+    for i in 0..MAX_THREAD_DEDUP_KEYS {
+        let fp = BASE + i as u64;
+        assert!(
+            should_emit_missing_copy_diagnostic_at(fp, ep1),
+            "slot {i} within cap must emit once",
+        );
+        assert!(
+            !should_emit_missing_copy_diagnostic_at(fp, ep1),
+            "repeat of slot {i} in same epoch must be deduplicated",
+        );
+    }
+
+    // 65th and 66th distinct fingerprints in the same epoch must be suppressed without allocation.
+    let fp_overflow_1 = BASE + MAX_THREAD_DEDUP_KEYS as u64;
+    let fp_overflow_2 = BASE + MAX_THREAD_DEDUP_KEYS as u64 + 1;
+    assert!(!should_emit_missing_copy_diagnostic_at(fp_overflow_1, ep1));
+    assert!(!should_emit_missing_copy_diagnostic_at(fp_overflow_2, ep1));
+
+    // While still in `ep1`, end-to-end `report_missing_backdrop_copy_usage` must also suppress.
+    if listener_epoch() == ep1 {
+        super::split::report_missing_backdrop_copy_usage(
+            OVERFLOW_TAG,
+            missing,
+            wgpu::TextureFormat::Rgba8Unorm,
+            false,
+            &[],
+        );
+        assert!(
+            seen_a.lock().unwrap().is_empty(),
+            "overflowing fingerprint must be suppressed while current epoch is saturated",
+        );
+    }
+    drop(tap_a);
+
+    // Installing a new tap bumps `listener_epoch()`, pruning stale `ep1` entries and delivering.
+    let seen_b = Arc::new(Mutex::new(Vec::new()));
+    let sink_b = Arc::clone(&seen_b);
+    let tap_b = tap_diagnostics(move |diag| {
+        if diag.message().contains(OVERFLOW_TAG) {
+            sink_b.lock().unwrap().push(diag.clone());
+        }
+    });
+    let ep2 = listener_epoch();
+    assert!(ep2 > ep1, "fresh tap must advance listener_epoch");
+    assert!(
+        should_emit_missing_copy_diagnostic_at(fp_overflow_1, ep2),
+        "new epoch must prune stale entries and admit previously suppressed fingerprint",
+    );
+    assert!(!should_emit_missing_copy_diagnostic_at(fp_overflow_1, ep2));
+
+    super::split::report_missing_backdrop_copy_usage(
+        OVERFLOW_TAG,
+        missing,
+        wgpu::TextureFormat::Rgba8Unorm,
+        false,
+        &[],
+    );
+    drop(tap_b);
+    let list_b = seen_b.lock().unwrap();
+    assert_eq!(list_b.len(), 1, "new tap must receive overflow diagnostic after epoch advance");
+    assert_eq!(list_b[0].code(), DiagnosticCode::SurfaceFeatureFallback);
+}

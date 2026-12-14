@@ -530,6 +530,7 @@ fn missing_copy_src_on_effect_backdrop_and_backdrop_blur_emits_single_surface_fa
     use std::sync::{Arc, Mutex};
 
     let _diag_lock = DIAGNOSTIC_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tid = std::thread::current().id();
     let Some(gpu) = Gpu::test_headless_or_noop() else { return };
     let (device, queue) = (&gpu.device, &gpu.queue);
     let size = (64u32, 64u32);
@@ -566,6 +567,9 @@ fn missing_copy_src_on_effect_backdrop_and_backdrop_blur_emits_single_surface_fa
     let effect_diags = Arc::new(Mutex::new(Vec::new()));
     let effect_sink = Arc::clone(&effect_diags);
     let tap = crate::tap_diagnostics(move |diag| {
+        if std::thread::current().id() != tid {
+            return;
+        }
         if diag.code() == crate::DiagnosticCode::SurfaceFeatureFallback {
             effect_sink.lock().unwrap().push(diag.clone());
         }
@@ -607,6 +611,9 @@ fn missing_copy_src_on_effect_backdrop_and_backdrop_blur_emits_single_surface_fa
     let blur_diags = Arc::new(Mutex::new(Vec::new()));
     let blur_sink = Arc::clone(&blur_diags);
     let tap = crate::tap_diagnostics(move |diag| {
+        if std::thread::current().id() != tid {
+            return;
+        }
         if diag.code() == crate::DiagnosticCode::SurfaceFeatureFallback {
             blur_sink.lock().unwrap().push(diag.clone());
         }
@@ -631,6 +638,9 @@ fn missing_copy_src_on_effect_backdrop_and_backdrop_blur_emits_single_surface_fa
     let borrowed_diags = Arc::new(Mutex::new(Vec::new()));
     let borrowed_sink = Arc::clone(&borrowed_diags);
     let tap = crate::tap_diagnostics(move |diag| {
+        if std::thread::current().id() != tid {
+            return;
+        }
         if diag.code() == crate::DiagnosticCode::SurfaceFeatureFallback {
             borrowed_sink.lock().unwrap().push(diag.clone());
         }
