@@ -550,7 +550,10 @@ pub(super) fn validate_boundary_style_and_spine(
 /// constrained) and `pixels_fit` boxes keep their layout geometry invariant of decoded image
 /// aspect ratio and therefore do not block `LayoutBoundary`.
 #[inline]
-pub(super) fn node_has_blocking_pixel_aspect(n: &Node, st: Option<&CompactStyle>) -> bool {
+pub(in crate::runtime::commit::remount) fn node_has_blocking_pixel_aspect(
+    n: &Node,
+    st: Option<&CompactStyle>,
+) -> bool {
     if !n.cold.get().is_some_and(|c| c.pixel_aspect.is_some()) {
         return false;
     }

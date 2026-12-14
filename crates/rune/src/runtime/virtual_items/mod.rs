@@ -435,12 +435,12 @@ impl VirtualItemsState {
                 {
                     item_end += 1;
                 }
-                if let Some(k) = &nodes[cur].key {
+                if let Some(k) = nodes[cur].key.as_deref() {
                     let shared = entry
                         .mounted_set
-                        .get(k.as_str())
+                        .get(k)
                         .cloned()
-                        .unwrap_or_else(|| ItemKey::new(k.as_str()));
+                        .unwrap_or_else(|| ItemKey::new(k));
                     mounted_items.insert(shared, (cur, item_end));
                 }
                 cur = item_end;
