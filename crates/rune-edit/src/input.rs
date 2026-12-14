@@ -257,6 +257,11 @@ impl TextEdit {
         } else {
             m.cmd && !m.ctrl && !m.logo
         };
+        let paragraph = if macos {
+            m.alt && !m.ctrl && !m.cmd && !m.logo
+        } else {
+            m.ctrl && !m.alt && !m.logo
+        };
         match &ev.key {
             Key::Text(_) | Key::Enter | Key::Tab | Key::Backspace | Key::Delete if read_only => {}
             // A composition's Return and Escape are the input method's.
@@ -412,6 +417,9 @@ impl TextEdit {
                 let mut kept = None;
                 let i = if line || self.is_masked() {
                     if down { n } else { 0 }
+                } else if paragraph {
+                    let j = self.paragraph_jump(self.focus, down, macos);
+                    self.out_of_display_transform(self.out_of_pill(j, down), down)
                 } else if let Some(l) = layout {
                     match l.move_line(self.display_index(self.focus), down, column.goal()) {
                         Some((j, x)) => {

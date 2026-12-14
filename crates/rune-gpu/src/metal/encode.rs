@@ -18,7 +18,7 @@ use objc2_foundation::NSString;
 use objc2_metal::MTLResource;
 use objc2_metal::{MTLBlitCommandEncoder, MTLBlitOption, MTLBuffer, MTLCommandBuffer, MTLCommandEncoder, MTLDevice, MTLEvent, MTLOrigin, MTLResourceOptions, MTLSize, MTLTexture};
 use objc2::runtime::ProtocolObject;
-use parking_lot::Mutex;
+use rune_core::sync::Mutex;
 use wgpu::custom::*;
 
 use crate::lazy_init::{Event, Subresource, SubresourceRange};
@@ -57,6 +57,7 @@ pub(super) struct Rec {
     /// Events set once the buffer's work finished (`super::signal_event_on_finish`).
     signals: Vec<(Obj<dyn MTLEvent>, u64)>,
     /// Deduplicated BLAS allocations referenced indirectly by TLAS builds/passes on macOS 15+.
+    #[cfg(feature = "metal-ray-query")]
     rt_dependencies: Vec<Arc<super::ray_query::BlasRaw>>,
     /// Deferred `WriteFull` lazy-init transitions committed on `Queue::submit` (dropped if unsubmitted).
     pub(super) pending_inits: Vec<(Arc<TextureRaw>, SubresourceRange)>,
@@ -136,6 +137,7 @@ impl Rec {
             drawable: false,
             has_external_wait: false,
             signals: Vec::new(),
+            #[cfg(feature = "metal-ray-query")]
             rt_dependencies: Vec::new(),
             pending_inits: Vec::new(),
             pending_cpu_zeroes: Vec::new(),
@@ -167,6 +169,7 @@ impl Rec {
         self.has_external_wait = false;
         self.dispatch_lost = false;
         trim_scratch_vec(&mut self.signals);
+        #[cfg(feature = "metal-ray-query")]
         trim_scratch_vec(&mut self.rt_dependencies);
         trim_scratch_vec(&mut self.pending_inits);
         trim_scratch_vec(&mut self.pending_cpu_zeroes);
@@ -181,7 +184,16 @@ impl Rec {
         self.shared.is_none()
             && matches!(self.open, Open::Empty)
             && self.signals.is_empty()
-            && self.rt_dependencies.is_empty()
+            && {
+                #[cfg(feature = "metal-ray-query")]
+                {
+                    self.rt_dependencies.is_empty()
+                }
+                #[cfg(not(feature = "metal-ray-query"))]
+                {
+                    true
+                }
+            }
             && self.pending_inits.is_empty()
             && self.pending_cpu_zeroes.is_empty()
             && self.pending_discards.is_empty()
@@ -189,7 +201,16 @@ impl Rec {
 
     pub(super) fn heap_bytes(&self) -> usize {
         self.signals.capacity() * std::mem::size_of::<(Obj<dyn MTLEvent>, u64)>()
-            + self.rt_dependencies.capacity() * std::mem::size_of::<Arc<super::ray_query::BlasRaw>>()
+            + {
+                #[cfg(feature = "metal-ray-query")]
+                {
+                    self.rt_dependencies.capacity() * std::mem::size_of::<Arc<super::ray_query::BlasRaw>>()
+                }
+                #[cfg(not(feature = "metal-ray-query"))]
+                {
+                    0
+                }
+            }
             + self.pending_inits.capacity() * std::mem::size_of::<(Arc<TextureRaw>, SubresourceRange)>()
             + self.pending_cpu_zeroes.capacity() * std::mem::size_of::<(Arc<TextureRaw>, SubresourceRange)>()
             + self.pending_discards.capacity() * std::mem::size_of::<(Arc<TextureRaw>, Subresource)>()
@@ -209,6 +230,7 @@ impl Rec {
         self.drawable = false;
         self.has_external_wait = false;
         self.signals.clear();
+        #[cfg(feature = "metal-ray-query")]
         self.rt_dependencies.clear();
         self.pending_inits.clear();
         self.pending_cpu_zeroes.clear();
@@ -282,6 +304,7 @@ impl Rec {
     fn keep(&mut self, items: impl IntoIterator<Item = Arc<dyn Any + Send + Sync>>) { self.keep.extend(items); }
     fn use_texture(&mut self, tex: &TextureRaw) { if let Some(uses) = &tex.uses { self.keep.use_texture(uses); } }
 
+    #[cfg(feature = "metal-ray-query")]
     pub(super) fn add_rt_dependencies(&mut self, deps: &[Arc<super::ray_query::BlasRaw>]) {
         for dep in deps {
             if !self.rt_dependencies.iter().any(|existing| Arc::ptr_eq(existing, dep)) {
@@ -329,7 +352,7 @@ impl MetalEncoder {
     }
 
     #[inline]
-    fn rec(&self) -> &Arc<Mutex<Rec>> {
+    pub(super) fn rec(&self) -> &Arc<Mutex<Rec>> {
         self.rec.as_ref().expect("MetalEncoder not dropped")
     }
 
@@ -695,10 +718,22 @@ impl CommandEncoderInterface for MetalEncoder {
             if !rec.signals.is_empty() && rec.cb().is_none() {
                 return None;
             }
-            std::mem::take(&mut rec.open).close().map(|cb| {
+            std::mem::take(&mut rec.open).close().and_then(|cb| {
                 let shared = rec.shared_arc();
+                #[cfg(feature = "metal-ray-query")]
                 if !rec.rt_dependencies.is_empty() && shared.use_residency_set() {
-                    super::ray_query::attach_residency_set(&shared, &cb, &mut rec.rt_dependencies, &mut rec.keep);
+                    if !super::ray_query::attach_residency_set(&shared, &cb, &mut rec.rt_dependencies, &mut rec.keep) {
+                        drop(cb);
+                        shared.recording.fetch_sub(1, Ordering::AcqRel);
+                        rec.keep.clear();
+                        rec.drawable = false;
+                        rec.has_external_wait = false;
+                        rec.signals.clear();
+                        rec.pending_inits.clear();
+                        rec.pending_cpu_zeroes.clear();
+                        rec.pending_discards.clear();
+                        return None;
+                    }
                 } else {
                     rec.rt_dependencies.clear();
                 }
@@ -721,7 +756,7 @@ impl CommandEncoderInterface for MetalEncoder {
                 } else {
                     std::mem::replace(&mut rec.pending_discards, shared.pool.take_pending_discards())
                 };
-                Recorded {
+                Some(Recorded {
                     cb,
                     keep: std::mem::take(&mut rec.keep),
                     drawable: rec.drawable,
@@ -730,7 +765,7 @@ impl CommandEncoderInterface for MetalEncoder {
                     pending_cpu_zeroes,
                     pending_discards,
                     shared,
-                }
+                })
             })
         });
         DispatchCommandBuffer::custom(MetalCommandBuffer(Mutex::new(recorded)))
@@ -776,10 +811,34 @@ impl CommandEncoderInterface for MetalEncoder {
         });
     }
     fn mark_acceleration_structures_built<'a>(&self, blas: &mut dyn Iterator<Item = &'a wgpu::Blas>, tlas: &mut dyn Iterator<Item = &'a wgpu::Tlas>) {
-        super::ray_query::mark_built(self, blas, tlas);
+        #[cfg(feature = "metal-ray-query")]
+        {
+            super::ray_query::mark_built(self, blas, tlas);
+        }
+        #[cfg(not(feature = "metal-ray-query"))]
+        {
+            let _ = (blas, tlas);
+            let shared = self.rec().lock().shared_arc();
+            shared.report(
+                wgpu::ErrorFilter::Validation,
+                "mark_acceleration_structures_built: requires Features::EXPERIMENTAL_RAY_QUERY (enable the `metal-ray-query` feature)".into(),
+            );
+        }
     }
     fn build_acceleration_structures<'a>(&self, blas: &mut dyn Iterator<Item = &'a wgpu::BlasBuildEntry<'a>>, tlas: &mut dyn Iterator<Item = &'a wgpu::Tlas>) {
-        super::ray_query::encode_build(self, blas, tlas);
+        #[cfg(feature = "metal-ray-query")]
+        {
+            super::ray_query::encode_build(self, blas, tlas);
+        }
+        #[cfg(not(feature = "metal-ray-query"))]
+        {
+            let _ = (blas, tlas);
+            let shared = self.rec().lock().shared_arc();
+            shared.report(
+                wgpu::ErrorFilter::Validation,
+                "build_acceleration_structures: requires Features::EXPERIMENTAL_RAY_QUERY (enable the `metal-ray-query` feature)".into(),
+            );
+        }
     }
     fn transition_resources<'a>(&mut self, _: &mut dyn Iterator<Item = wgpu::wgt::BufferTransition<&'a DispatchBuffer>>,
         _: &mut dyn Iterator<Item = wgpu::wgt::TextureTransition<&'a DispatchTexture>>) {}

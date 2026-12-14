@@ -46,9 +46,9 @@ fn set_metal_surface_frame_latency_promotes_and_demotes_without_reconfigure() {
     let instance = crate::metal::instance();
     let (layer, surface) = attach_offscreen_layer(&instance);
     let adapter =
-        pollster::block_on(instance.request_adapter(&Default::default())).expect("MetalAdapter");
+        rune_core::task::block_on(instance.request_adapter(&Default::default())).expect("MetalAdapter");
     let (device, _queue) =
-        pollster::block_on(adapter.request_device(&Default::default())).expect("MetalDevice");
+        rune_core::task::block_on(adapter.request_device(&Default::default())).expect("MetalDevice");
 
     // Unconfigured surface refuses latency updates cleanly.
     assert!(!crate::set_metal_surface_frame_latency(&surface, 2));
@@ -93,9 +93,9 @@ fn set_metal_surface_frame_latency_refuses_demote_while_drawable_is_acquired() {
     let instance = crate::metal::instance();
     let (layer, surface) = attach_offscreen_layer(&instance);
     let adapter =
-        pollster::block_on(instance.request_adapter(&Default::default())).expect("MetalAdapter");
+        rune_core::task::block_on(instance.request_adapter(&Default::default())).expect("MetalAdapter");
     let (device, _queue) =
-        pollster::block_on(adapter.request_device(&Default::default())).expect("MetalDevice");
+        rune_core::task::block_on(adapter.request_device(&Default::default())).expect("MetalDevice");
 
     surface.configure(&device, &base_config(2));
     let metal = surface
@@ -136,9 +136,9 @@ fn set_metal_surface_frame_latency_keeps_max_in_flight_and_layer_count_atomic() 
     let instance = crate::metal::instance();
     let (layer, surface) = attach_offscreen_layer(&instance);
     let adapter =
-        pollster::block_on(instance.request_adapter(&Default::default())).expect("MetalAdapter");
+        rune_core::task::block_on(instance.request_adapter(&Default::default())).expect("MetalAdapter");
     let (device, _queue) =
-        pollster::block_on(adapter.request_device(&Default::default())).expect("MetalDevice");
+        rune_core::task::block_on(adapter.request_device(&Default::default())).expect("MetalDevice");
 
     surface.configure(&device, &base_config(1));
     let metal = surface
@@ -181,13 +181,13 @@ fn set_metal_surface_frame_latency_returns_false_for_wgpu_metal_surface() {
     desc.backends = wgpu::Backends::METAL;
     let instance = wgpu::Instance::new(desc);
     let (layer, surface) = attach_offscreen_layer(&instance);
-    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+    let adapter = rune_core::task::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
         compatible_surface: Some(&surface),
         ..Default::default()
     }))
     .expect("wgpu Metal adapter");
     let (device, _queue) =
-        pollster::block_on(adapter.request_device(&Default::default())).expect("wgpu Metal device");
+        rune_core::task::block_on(adapter.request_device(&Default::default())).expect("wgpu Metal device");
     surface.configure(&device, &base_config(1));
     assert_eq!(layer.maximumDrawableCount(), 2);
 

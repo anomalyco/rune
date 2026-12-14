@@ -14,7 +14,7 @@ use objc2::rc::{Retained, autoreleasepool};
 use objc2_core_foundation::{CFRetained, CGSize};
 use objc2_core_graphics::CGColorSpace;
 use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
-use parking_lot::Mutex;
+use rune_core::sync::Mutex;
 use raw_window_metal::Layer;
 use wgpu::custom::*;
 

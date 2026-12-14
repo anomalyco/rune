@@ -167,7 +167,7 @@ fn amd_removed_device_recreation_needs_release_gpu() {
     let _lock = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let instance = Gpu::instance();
     let find_amd = || {
-        pollster::block_on(instance.enumerate_adapters(wgpu::Backends::DX12))
+        rune_core::task::block_on(instance.enumerate_adapters(wgpu::Backends::DX12))
             .into_iter()
             .find(|a| {
                 let info = a.get_info();
@@ -185,7 +185,7 @@ fn amd_removed_device_recreation_needs_release_gpu() {
             | wgpu::Features::PASSTHROUGH_SHADERS;
         let required_features = adapter.features() & optional;
         let limits = adapter.limits();
-        pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        rune_core::task::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("lab-amd-release-test"),
             required_features,
             required_limits: wgpu::Limits::default()
@@ -332,7 +332,7 @@ fn amd_repeated_removals_fall_back_to_warp_then_give_up() {
     let _lock = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let instance = Gpu::instance();
     let find_amd = || {
-        pollster::block_on(instance.enumerate_adapters(wgpu::Backends::DX12))
+        rune_core::task::block_on(instance.enumerate_adapters(wgpu::Backends::DX12))
             .into_iter()
             .find(|a| {
                 let info = a.get_info();
@@ -350,7 +350,7 @@ fn amd_repeated_removals_fall_back_to_warp_then_give_up() {
             | wgpu::Features::PASSTHROUGH_SHADERS;
         let required_features = adapter.features() & optional;
         let limits = adapter.limits();
-        pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        rune_core::task::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("lab-amd-fallback-test"),
             required_features,
             required_limits: wgpu::Limits::default()

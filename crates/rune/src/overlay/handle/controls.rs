@@ -377,10 +377,10 @@ impl<T: 'static> OverlayHandle<T> {
     /// [`WindowBackdrop::Blur`](crate::WindowBackdrop::Blur) attaches a compositor blur region via
     /// `ext_background_effect_v1` (with `org_kde_kwin_blur_manager` fallback). Both report the
     /// OS-confirmed state through [`Cx::window_backdrop`](crate::Cx::window_backdrop). On Windows
-    /// 11, DWM draws Mica, Mica Alt, and Desktop Acrylic only while the overlay is the foreground
-    /// window and shows its own solid neutral fallback when unfocused, so a non-activating overlay
-    /// (`KeyPolicy::None`) never shows the live material even while
-    /// [`Cx::window_backdrop`](crate::Cx::window_backdrop) reports `is_active() == true`. On
+    /// 11, Rune keeps the overlay's non-client frame marked active (`WS_ACTIVECAPTION`) while a
+    /// backdrop is active so DWM draws live Mica, Mica Alt, and Desktop Acrylic on non-activating
+    /// overlays (`KeyPolicy::None`) without stealing focus (system policies such as Battery Saver,
+    /// High Contrast, or disabled Transparency Effects still show Windows' neutral fallback). On
     /// Wayland, neither blur protocol ties blur to focus, so compositors such as KWin blur
     /// non-activating layer-shell overlays subject to compositor policy. Safe to call from any
     /// thread; ignored on unsupported platforms.

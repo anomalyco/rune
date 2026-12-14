@@ -264,7 +264,7 @@ fn run_split_case(
     assert!(split.is_some(), "expected split to succeed");
     drop(active);
     queue.submit([encoder.finish()]);
-    let err = pollster::block_on(scope.pop());
+    let err = rune_core::task::block_on(scope.pop());
     assert!(err.is_none(), "validation error for {tex_format:?}/{view_format:?}: {err:?}");
     let path = last_copy_for(&renderer, view_format);
     (readback.read(device), path)
@@ -469,7 +469,7 @@ fn gpu_backdrop_blit_shares_cached_pipeline_and_handles_restricted_view_usage() 
     }).is_some());
     drop(active);
     queue.submit([encoder.finish()]);
-    let err = pollster::block_on(scope.pop());
+    let err = rune_core::task::block_on(scope.pop());
     assert!(err.is_none(), "restricted RENDER_ATTACHMENT view must blit via transient D2 view: {err:?}");
     assert_eq!(last_copy_for(&renderer, OFFSCREEN_FORMAT), Some(BackdropCopyPath::RenderPassBlit));
     assert_eq!(readback.read(device), src_data);
@@ -546,7 +546,7 @@ fn gpu_backdrop_blur_render_pass_blit_matches_copy_and_falls_back_without_textur
             rb.copy_from(&mut encoder, &target);
         }
         renderer.submit(queue, encoder);
-        let err = pollster::block_on(scope.pop());
+        let err = rune_core::task::block_on(scope.pop());
         assert!(err.is_none(), "validation error (usage={usage:?}, prefer_blit={prefer_blit}): {err:?}");
         let px = readback.map(|rb| rb.read(device));
         (px, last_copy_for(&renderer, OFFSCREEN_FORMAT))

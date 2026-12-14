@@ -76,7 +76,7 @@ fn draw_refusing(feature: Feature, instances: &[Instance]) -> Option<(Renderer, 
         target.copy(&mut encoder);
         renderer.submit(&gpu.queue, encoder);
         out = target.read(&gpu.device);
-        let error = pollster::block_on(scope.pop());
+        let error = rune_core::task::block_on(scope.pop());
         assert!(error.is_none(), "a frame set a pipeline the device refused: {error:?}");
     }
     assert!(!matches!(renderer.breakers.health(feature), Health::Working | Health::Untried));
@@ -196,7 +196,7 @@ fn a_refused_blur_atlas_pipeline_falls_back_to_own_target_blur_and_still_blurs()
         target.copy(&mut encoder);
         renderer.submit(&gpu.queue, encoder);
         out = target.read(&gpu.device);
-        let error = pollster::block_on(scope.pop());
+        let error = rune_core::task::block_on(scope.pop());
         assert!(error.is_none(), "refused blur_atlas must never poison command encoder: {error:?}");
     }
 

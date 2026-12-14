@@ -140,7 +140,7 @@ fn dx12_presentation_system_env_child() {
     #[cfg(target_os = "windows")]
     {
         let instance = Gpu::instance();
-        let adapters = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::DX12));
+        let adapters = rune_core::task::block_on(instance.enumerate_adapters(wgpu::Backends::DX12));
         assert!(!adapters.is_empty(), "DX12 instance ({expected:?}) must enumerate adapters offscreen");
     }
 }
@@ -235,7 +235,7 @@ fn surface_refused_falls_back_across_real_adapters_hardware_before_software() {
 
     if !Gpu::test_adapter_available() { return; }
     let instance = Gpu::instance();
-    let available = pollster::block_on(instance.enumerate_adapters(Gpu::default_backends()));
+    let available = rune_core::task::block_on(instance.enumerate_adapters(Gpu::default_backends()));
     if available.len() < 2 {
         return eprintln!("skipped: machine exposes fewer than two adapters ({})", available.len());
     }
@@ -503,7 +503,7 @@ fn rejected_classic_shader_falls_back_across_real_adapters_hardware_before_softw
 
     if !Gpu::test_adapter_available() { return; }
     let instance = Gpu::instance();
-    let available = pollster::block_on(instance.enumerate_adapters(Gpu::default_backends()));
+    let available = rune_core::task::block_on(instance.enumerate_adapters(Gpu::default_backends()));
     if available.len() < 2 {
         return eprintln!("skipped: machine exposes fewer than two adapters ({})", available.len());
     }
