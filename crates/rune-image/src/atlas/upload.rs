@@ -334,6 +334,9 @@ impl ImageAtlas {
         mut upload: impl FnMut(u32, u32, u32, u32, &[u8]),
     ) {
         let budget_active = self.gpu_budget_active();
+        if budget_active {
+            self.ensure_budget_indices();
+        }
         let Some(page) = self.pages.get_mut(index) else { return };
         if !page.is_active() {
             self.clear_page_uploads(index);
@@ -525,7 +528,7 @@ impl ImageAtlas {
                 }
             }
         };
-        if self.gpu_budget_active() && !page.is_tail_page() && !page.is_standalone_image() {
+        if self.gpu_budget_active() && !self.budget_indices_dirty && !page.is_tail_page() && !page.is_standalone_image() {
             for &key in &self.unmanaged_slots {
                 if let Some(slot) = self.slots.get(&key) { copy_slot(key, slot); }
             }

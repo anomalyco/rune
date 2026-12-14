@@ -16,6 +16,7 @@ impl ImageAtlas {
     /// `IMAGE_ATLAS_MAX_PAGES`, freeing their shelf spans and emptying pages left with zero slots.
     pub fn end_frame(&mut self) {
         if self.gpu_budget_active() {
+            self.ensure_budget_indices();
             self.end_frame_budgeted();
             return;
         }
@@ -27,8 +28,11 @@ impl ImageAtlas {
             }
         }
         let mut reloads = Vec::new();
-        let Self { pages, slots, .. } = self;
-        slots.retain(pages, |_, s, pages| {
+        let mut dropped = Vec::new();
+        self.shown_slots.clear();
+        self.touched_slots.clear();
+        let Self { pages, slots, shown_slots, .. } = self;
+        slots.retain(pages, |&key, s, pages| {
             let keep = s.touched
                 || (s.live.strong_count() > 0
                     && if s.page < IMAGE_ATLAS_MAX_PAGES {
@@ -36,17 +40,24 @@ impl ImageAtlas {
                     } else {
                         pages[s.page].touched
                     });
-            if !keep {
+            if keep {
+                let shown = std::mem::take(&mut s.touched);
+                s.shown = shown;
+                if shown {
+                    shown_slots.push(key);
+                }
+            } else {
                 pages[s.page].free_rect(s.x, s.y, s.w);
                 Self::collect_gpu_only_reload(s, &mut reloads);
+                dropped.push((key, s.page));
             }
             keep
         });
+        for (key, page) in dropped {
+            self.unindex_slot_kind(key, page);
+        }
         self.enforce_bounds(&mut reloads);
         self.retain_starts();
-        for slot in self.slots.values_mut() {
-            slot.shown = std::mem::take(&mut slot.touched);
-        }
         let deferred = self.deferred_pages();
         let held = |i: usize| deferred.get(i).copied().unwrap_or(false);
         for i in 0..self.pages.len() {
@@ -69,7 +80,7 @@ impl ImageAtlas {
             }
         }
         std::mem::swap(&mut self.deferred_prev_frame, &mut self.deferred_this_frame);
-        self.rebuild_budget_indices();
+        self.budget_indices_dirty = true;
         self.sync_gauge();
         #[cfg(test)]
         self.slots.check_live_slots(&self.pages);
@@ -436,14 +447,14 @@ impl ImageAtlas {
         };
         if !over(self.slots.len(), bytes, active) { return; }
         let mut evictable: Vec<((u64, usize), u64)> = self.slots.iter()
-            .filter(|(_, s)| !s.touched)
+            .filter(|(_, s)| !s.shown)
             .map(|(&k, s)| (k, s.last_frame))
             .collect();
         evictable.sort_unstable_by_key(|&(k, last)| (last, k));
         let deferred = self.deferred_pages();
         for (key, _) in evictable {
             if !over(self.slots.len(), bytes, active) { break; }
-            if let Some(s) = self.slots.remove(&mut self.pages, &key) {
+            if let Some(s) = self.remove_indexed_slot(&key) {
                 Self::collect_gpu_only_reload(&s, reloads);
                 let page = &mut self.pages[s.page];
                 page.free_rect(s.x, s.y, s.w);

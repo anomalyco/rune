@@ -48,6 +48,7 @@ impl Default for ImageAtlas {
             unmanaged_slots: HashSet::new(),
             unmanaged_pages: HashSet::new(),
             budget_pages_dirty: false,
+            budget_indices_dirty: false,
             gauge: procwatch::Lease::empty(&crate::IMAGE_CACHES_GAUGE),
             copies: 0,
             #[cfg(test)]
