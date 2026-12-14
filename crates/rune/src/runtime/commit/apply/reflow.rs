@@ -120,7 +120,6 @@ impl RuntimeCore {
         let label = n.in_flow() && n.input.is_none() && n.has_zero_inset();
         let joined = label && reflowing && !self.motion.reflow_widths.contains_key(&n.id);
         let prefix = joined && self.motion.wrap_glides.contains_key(&n.id);
-        if joined && !prefix && (!n.vis.glide_wrap || was.is_some_and(|r| r.w == n.local.w)) { return; }
         let Some(frame) = self.scene.get(n.id, prop::FRAME) else { return };
         // A token arriving with the width change has no departing line.
         // Keep its measured break even when the prefix is already gliding.
@@ -128,6 +127,7 @@ impl RuntimeCore {
             && n.parent().is_some_and(|p| nodes[p].vis.clip.is_some() && compatible(n, &nodes[p]))
             && spec.cold.live.is_none() && spec.cold.links.is_empty() && !text_layout::needs_inline_placement(spec)
             && old.filter(|o| o.input.is_none()).and_then(Node::text_spec).is_some_and(|s| s.content_str() != spec.content_str()));
+        if joined && !incoming && (!n.vis.glide_wrap || was.is_some_and(|r| r.w == n.local.w)) { return; }
         let live = spec.cold.live.is_some() && n.cold.get().is_some_and(|c| c.live_text_seen.is_some());
         let state = tracks::ReflowState { width: n.local.w, live };
         if incoming {

@@ -28,11 +28,6 @@ impl Node {
     /// Keep one eligibility check for saving, starting and retaining a glide.
     /// Decorated and interactive runs need their real line boxes at every width.
     pub(in crate::runtime) fn glide_layout(&self) -> Option<&Rc<Layout<Ink>>> {
-        if !self.vis.glide_wrap || self.text_spec()?.align != Align::Start { return None; }
-        self.plain_layout()
-    }
-
-    fn plain_layout(&self) -> Option<&Rc<Layout<Ink>>> {
         if !self.vis.reflow_motion || !self.has_text()
             || self.input.is_some() || self.run_layout.is_some() || self.elided.is_some()
         {
@@ -51,7 +46,12 @@ impl Node {
         {
             return None;
         }
-        self.text_layout()?.single().filter(|l| !l.is_rtl())
+        let layout = self.text_layout()?.single()?;
+        // The previous line owns the prefix's resting pen. Retain it through
+        // commit for an aligned append, even though it has no wrap arc.
+        let wrap = self.vis.glide_wrap && t.align == Align::Start;
+        let line = t.reveal >= 0.0 && t.align != Align::Start && layout.len() == 1;
+        ((wrap || line) && !layout.is_rtl()).then_some(layout)
     }
 }
 
@@ -82,7 +82,7 @@ impl MotionState {
     pub(in crate::runtime) fn track_wrap(&mut self, n: &Node, old: Option<&Node>, frame: MRect, scale: f32, incoming: bool) {
         let prev = self.wrap_glides.remove(&n.id);
         let Some(old) = old else { return };
-        let (Some(source), Some(target)) = (old.plain_layout(), n.plain_layout()) else { return };
+        let (Some(source), Some(target)) = (old.glide_layout(), n.glide_layout()) else { return };
         let (Some(before), Some(spec)) = (old.text_spec(), n.text_spec()) else { return };
         let (a, b) = (before.content_str(), spec.content_str());
         if before.style != spec.style || before.align != spec.align || (a != b && !(incoming && b.starts_with(a))) { return; }
@@ -166,11 +166,7 @@ impl MotionState {
 
 impl WrapGlide {
     pub(in crate::runtime) fn matches(&self, n: &Node) -> bool {
-        let layout = match self.path {
-            Path::Wrap(_) => n.glide_layout(),
-            Path::Append { .. } => n.plain_layout(),
-        };
-        self.end == [n.local.w, n.local.h] && layout.is_some_and(|l| Rc::ptr_eq(l, &self.target))
+        self.end == [n.local.w, n.local.h] && n.glide_layout().is_some_and(|l| Rc::ptr_eq(l, &self.target))
     }
 
     pub(super) fn retained_bytes(&self) -> usize {
