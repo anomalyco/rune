@@ -81,6 +81,16 @@ pub mod packaging;
 #[cfg(all(target_os = "linux", feature = "in-app"))]
 pub mod linux;
 
+#[cfg(any(
+    all(target_os = "macos", feature = "in-app"),
+    all(
+        test,
+        feature = "runtime",
+        not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))
+    )
+))]
+pub(crate) mod plist_read;
+
 #[cfg(all(target_os = "macos", feature = "in-app"))]
 pub mod macos;
 
