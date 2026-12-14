@@ -11,6 +11,50 @@ pub(in crate::runtime) const AT_BOTTOM: f64 = 1.0;
 /// Slack starts closing once its stack has stopped growing for this long (seconds).
 const SLACK_WAIT: f64 = 0.12;
 
+/// A pinned fold that closes through zero overflow. Interpolate the two *clamped*
+/// scroll ends on the row's spring, rather than clamping the spring each frame:
+/// the latter stops everything above the fold just as everything below starts.
+/// The bound belongs to this fold, not the pin: a hand taking over mid-fold can
+/// scroll back from the very same position, with no change to the row geometry.
+#[derive(Clone, Copy, Debug)]
+pub(in crate::runtime) struct FoldRange {
+    row: NodeId,
+    height: f32,
+    start: f64,
+}
+
+impl ScrollState {
+    pub(in crate::runtime) fn retarget_fold_range(&mut self, row: NodeId, g: &GrowTrack) {
+        let crosses = self.pinned() && self.max > 0.0 && self.slack.height() == 0.0
+            && f64::from(g.h - g.target) > self.max;
+        if crosses || self.fold_range.is_some_and(|range| range.row == row) {
+            self.fold_range = Some(FoldRange { row, height: g.h, start: self.max });
+        }
+    }
+
+    pub(in crate::runtime) fn fold_overflow(
+        &mut self,
+        overflow: f64,
+        grows: &HashMap<NodeId, GrowTrack>,
+    ) -> f64 {
+        let Some(range) = self.fold_range else { return overflow };
+        if let Some(end) = range.sample(overflow, grows) { return end; }
+        self.fold_range = None;
+        overflow
+    }
+}
+
+impl FoldRange {
+    fn sample(self, overflow: f64, grows: &HashMap<NodeId, GrowTrack>) -> Option<f64> {
+        let g = grows.get(&self.row).filter(|g| g.glide().is_some() && g.moving() && g.target != self.height)?;
+        // Project only this row to rest: replies can still grow during a fold.
+        let left = f64::from(g.h - g.target);
+        let end = (overflow - left).max(0.0);
+        let fraction = (left / f64::from(self.height - g.target)).clamp(0.0, 1.0);
+        Some(overflow.max(end + (self.start - end) * fraction))
+    }
+}
+
 /// Room a pinned viewport gains at its bottom (a composer shrinking under it), held under its
 /// growth stack's last row instead of carrying the rows down. Rows growing in fill it first;
 /// once the stack has stopped growing for `SLACK_WAIT`, the rest closes on the growth spring.
@@ -422,6 +466,13 @@ impl RuntimeCore {
         }
         let c = self.scroll_content(i)?;
         let lag = self.stuck_lag(i, c, bottom)?;
+        // Apply the viewport's presentation lag before clamping either end.
+        // A composer resize must not translate a fold already inside the viewport.
+        if let Some(range) = st.fold_range
+            && let Some(end) = range.sample(self.scroll_overflow(i) + lag, &self.motion.grows)
+        {
+            return Some(end);
+        }
         // How far the rows end above the bottom in the layout (negative past it), beside the
         // stack's own bottom padding and border.
         let vp_path = &n.path;

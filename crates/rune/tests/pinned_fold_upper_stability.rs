@@ -690,3 +690,110 @@ fn fractional_viewport_heights_tail_fold_stay_jump_free_at_dt0() {
         assert_exact_eq(&glyph_ys(&rt, is_upper), &rest_closed, 1e-4, "closed rest matches baseline");
     }
 }
+
+fn rect_of<S: 'static>(rt: &Runtime<S>, key: &str) -> [f32; 4] {
+    rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+        .unwrap_or_else(|| panic!("missing element {key:?}")).rect
+}
+
+fn crossover_view(open: bool, height: f32, wrapped: bool) -> El {
+    let mut fold = col().key("fold").w_full().fold_glide(Spring::new(0.20, 0.0))
+        .child(el().key("heading").w_full().h(39.0).fill(UPPER_COLOR));
+    if open {
+        fold = fold.child(el().key("details").w_full().h(288.0));
+    }
+    let stack = col().key("stack").w_full().growth(GrowthSpec::default())
+        .child(el().key("before").w_full().h(230.0))
+        .child(fold)
+        .child(el().key("between").w_full().h(75.0))
+        .child(el().key("reply").w_full().h(54.375).fill(FOOTER_COLOR))
+        .child(el().key("end").w_full().h(99.0));
+    let content = if wrapped { col().key("wrapper").w_full().child(stack) } else { stack };
+    col().size(400.0, 700.0).pt(24.0).child(col().key("vp").size(400.0, height)
+        .scroll(ScrollSpec::stick_bottom()).child(content))
+}
+
+fn crossing_fold() -> Runtime<bool> {
+    let mut rt = make_runtime(true, |open, _| crossover_view(*open, 651.0, false), (400.0, 700.0), 2.0, FontSmoothing::WindfoilChromium);
+    let header = rect_of(&rt, "heading");
+    let reply = rect_of(&rt, "reply");
+    assert_eq!(rt.scroll_offset_f64("vp"), Some((0.0, 134.375)));
+    rt.update(|open, tx| { *open = false; tx.animated(); });
+    rt.frame(0.0);
+    assert_exact_eq(&rect_of(&rt, "heading"), &header, 1e-4, "initial heading");
+    assert_exact_eq(&rect_of(&rt, "reply"), &reply, 1e-4, "initial reply");
+    rt
+}
+
+#[test]
+fn pinned_fold_crosses_zero_overflow_in_one_move() {
+    // Collapse 288 pt, from 134.375 pt of overflow to 153.625 pt of spare room.
+    // The heading and reply should cover the same fraction of their trips every frame.
+    for hz in [60.0, 120.0] {
+        let mut rt = crossing_fold();
+        let mut previous = 0.0;
+        for frame in 0..120 {
+            let header = rect_of(&rt, "heading")[1];
+            let reply = rect_of(&rt, "reply")[1];
+            let down = (header - 119.625) / 134.375;
+            let up = (521.625 - reply) / 153.625;
+            assert!(down >= previous - 0.001 && down <= 1.001);
+            previous = down;
+            assert!((down - up).abs() < 0.001, "{hz}Hz frame {frame}: {header}, {reply}");
+            for (key, y) in [("heading", header), ("reply", reply)] {
+                assert_eq!(rt.element_at(200.0, y + 10.0).unwrap().key(), Some(key));
+            }
+            assert_eq!(rt.paint_keep_mismatches(), 0);
+            assert_eq!(rt.scroll_pinned("vp"), Some(true));
+            if !rt.animating { break; }
+            rt.frame(1.0 / hz);
+        }
+        assert!(!rt.animating);
+        assert_eq!(rt.scroll_max_f64("vp"), Some((0.0, 0.0)));
+        assert_eq!(rect_of(&rt, "reply")[1], 368.0);
+    }
+}
+
+#[test]
+fn pinned_fold_crossover_hands_off_at_the_presented_position() {
+    for frame in [3, 8] {
+        let mut rt = crossing_fold();
+        for _ in 0..frame { rt.frame(1.0 / 120.0); }
+        let header = rect_of(&rt, "heading");
+        let reply = rect_of(&rt, "reply");
+        for open in [true, false] {
+            rt.update(move |s, tx| { *s = open; tx.animated(); });
+            rt.frame(0.0);
+            assert_exact_eq(&rect_of(&rt, "heading"), &header, 0.01, "reverse heading");
+            assert_exact_eq(&rect_of(&rt, "reply"), &reply, 0.01, "reverse reply");
+        }
+        rt.wheel(200.0, 240.0, 12.0);
+        rt.frame(0.0);
+        assert_eq!(rt.scroll_pinned("vp"), Some(false));
+        assert!((rect_of(&rt, "heading")[1] - header[1] - 12.0).abs() < 0.05);
+        assert_eq!(rt.paint_keep_mismatches(), 0);
+    }
+
+    let mut rt = crossing_fold();
+    rt.frame(1.0 / 30.0);
+    rt.set_system_reduced_motion(true);
+    rt.frame(0.0);
+    assert_eq!(rt.scroll_max_f64("vp"), Some((0.0, 0.0)));
+    assert_eq!(rect_of(&rt, "reply")[1], 368.0);
+}
+
+#[test]
+fn pinned_wrapped_fold_keeps_its_place_when_the_composer_grows() {
+    let view = |s: &(bool, f32), _: &mut Cx<(bool, f32)>| crossover_view(s.0, s.1, true);
+    let mut rt = make_runtime((true, 651.0), view, (400.0, 700.0), 2.0, FontSmoothing::WindfoilChromium);
+    let start = rect_of(&rt, "reply");
+    rt.update(|s, tx| { s.0 = false; tx.animated(); });
+    for _ in 0..8 { rt.frame(1.0 / 120.0); }
+    let header = rect_of(&rt, "heading");
+    let reply = rect_of(&rt, "reply");
+    assert!(header[1] < 254.0 && reply[1] < start[1]);
+    rt.update(|s, tx| { s.1 -= 20.0; tx.animated(); });
+    rt.frame(0.0);
+    assert_exact_eq(&rect_of(&rt, "heading"), &header, 0.01, "resize heading");
+    assert_exact_eq(&rect_of(&rt, "reply"), &reply, 0.01, "resize reply");
+}
