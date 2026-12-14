@@ -380,14 +380,25 @@ fn perf(scale: f32, mode: Option<&str>) -> ExitCode {
     );
     for (name, stats) in [("still", still), ("scroll", scroll), ("zoom", zooming)] {
         println!(
-            "METRIC case={name} scale={scale} mode={} median_ms={:.4} p90_ms={:.4} outline_glyphs={}",
+            "METRIC case={name} scale={scale} mode={} median_ms={} p90_ms={} outline_glyphs={}",
             mode.unwrap_or("default"),
-            stats.median_ms,
-            stats.p90_ms,
+            format_ms(stats.median_ms),
+            format_ms(stats.p90_ms),
             stats.outline_glyphs
         );
     }
     ExitCode::SUCCESS
+}
+
+/// Formats a positive millisecond duration without rounding sub-0.1 us values down to `0.0000`.
+fn format_ms(ms: f64) -> String {
+    if ms >= 0.0001 {
+        format!("{ms:.4}")
+    } else if ms >= 0.000_001 {
+        format!("{ms:.6}")
+    } else {
+        format!("{ms:.3e}")
+    }
 }
 
 /// A mode by its name in lower case (`windfoilrgb`, `cleartype`, ...); Windfoil for any other.
