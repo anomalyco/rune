@@ -471,7 +471,7 @@ impl RuntimeCore {
             content_origin: cap.base_bounds.origin(),
             viewport: win_vp,
             dpi_scale: cap.dpi_scale,
-            list_top_pt: f64::from(v.top),
+            list_top_pt: v.top,
             list_pad_top_pt: pad,
             list_viewport_pt: vp,
             scroll_max_y_pt: st.max,
@@ -572,7 +572,7 @@ impl RuntimeCore {
             || v.extents_gen() != cert.extents_gen
             || v.row_count() != cert.total_rows
             || v.mounted_row_range() != (cert.mounted_start..cert.mounted_end)
-            || f64::from(v.top).to_bits() != cert.list_top_pt.to_bits()
+            || v.top.to_bits() != cert.list_top_pt.to_bits()
             || f64::from(v.viewport).to_bits() != cert.list_viewport_pt.to_bits()
             || v.pad_start_f64().to_bits() != cert.list_pad_top_pt.to_bits()
             || v.max_offset().to_bits() != cert.max_list_offset_pt.to_bits()

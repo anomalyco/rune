@@ -532,11 +532,11 @@ impl RuntimeCore {
             self.commit.virtuals.get(list_path).map(|v| {
                 (
                     v.scroll_path.clone(),
-                    f64::from(v.top) + f64::from(v.pad_top) + v.prefix(row_index),
+                    v.top + f64::from(v.pad_top) + v.prefix(row_index),
                     f64::from(v.height(row_key)).max(1.0),
                     f64::from(v.viewport).max(1.0),
                     v.range.contains(&row_index),
-                    f64::from(v.top),
+                    v.top,
                 )
             })
         else {
