@@ -478,6 +478,25 @@ pub(in crate::runtime) fn apply_instances_color_matrix(
     });
 }
 
+/// Applies `brightness` and an optional 5×4 sRGB [`ColorMatrix`](crate::color_matrix::ColorMatrix)
+/// to a single premultiplied colour in active blend space, matching `finish_node_paint`.
+#[inline]
+pub(in crate::runtime) fn apply_color_filters_premul(
+    c: &mut [f32; 4],
+    brightness: f32,
+    matrix: Option<crate::color_matrix::ColorMatrix>,
+    srgb: bool,
+) {
+    if (brightness - 1.0).abs() > 1e-6 {
+        scale_premul_brightness(c, brightness, srgb);
+    }
+    if let Some(m) = matrix
+        && c[3] > 1e-6
+    {
+        *c = m.apply_premul(*c, srgb);
+    }
+}
+
 pub(in crate::runtime) fn flat_base(c: Color, srgb: bool, translucent: bool) -> [f32; 4] {
     let mut rgba = premul(c, 1.0, srgb);
     if srgb && translucent {

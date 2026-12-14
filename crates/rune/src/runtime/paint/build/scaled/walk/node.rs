@@ -346,30 +346,10 @@ impl RuntimeCore {
             (None, None)
         };
 
-        let eff_brightness = self.node_eff_brightness(i, pcold.brightness);
+        let (eff_brightness, smart_invert_exempt, eff_color_matrix) = self.node_eff_color_filters(i, &pcold);
         if (eff_brightness - 1.0).abs() > 1e-6 {
             blend::apply_instances_brightness(&mut self.instances[first_instance..], eff_brightness, self.paint.srgb_blend);
         }
-        let smart_invert_exempt = if self.host.system_invert_colors {
-            self.tree.nodes[i].vis.cold.get().and_then(|c| c.ignores_invert_colors).unwrap_or(pcold.smart_invert_exempt)
-        } else {
-            false
-        };
-        let eff_color_matrix = {
-            let resolved = self.tree.nodes[i].vis.resolve_color_matrix(pcold.color_matrix);
-            if smart_invert_exempt != pcold.smart_invert_exempt {
-                let inv = crate::color_matrix::ColorMatrix::invert(1.0);
-                match resolved {
-                    Some(m) => {
-                        let combined = m.then(inv);
-                        (!combined.is_identity()).then_some(combined)
-                    }
-                    None => Some(inv),
-                }
-            } else {
-                resolved
-            }
-        };
         if let Some(matrix) = eff_color_matrix {
             blend::apply_instances_color_matrix(&mut self.instances[first_instance..], matrix, self.paint.srgb_blend);
         }
