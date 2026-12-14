@@ -128,7 +128,7 @@ pub(in crate::runtime) struct PaintFastState {
     /// Active semantic frame snapshot recorder, populated strictly inside `Runtime::frame_snapshot`.
     pub(in crate::runtime::paint) snapshot: Option<Box<crate::runtime::paint::build::snapshot::SnapshotRecorder>>,
     /// Scale ratio (`target_scale / env.scale`) during isolated `paint_*_at_scale` passes.
-    pub(in crate::runtime::paint) isolated_scale_ratio: Option<f32>,
+    pub(in crate::runtime) isolated_scale_ratio: Option<f32>,
     #[cfg(test)]
     pub(in crate::runtime) last_repaint_spliced: bool,
     #[cfg(test)]
