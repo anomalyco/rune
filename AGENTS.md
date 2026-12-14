@@ -32,7 +32,7 @@ A Rust GPU UI framework (wgpu, winit) for apps that feel like SwiftUI on iOS at 
 - Strict web checks: `cargo lint-wasm` and `cargo lint-webgl` (or `scripts/check-local.sh --strict`) deny warnings in `rune`.
 - Tests that count GPU work or need wgpu's no-op backend are behind features so plain builds don't compile those backends: add `--features rune/test-gpu-counters,rune-gpu/test-gpu-counters` (and `rune/test-gpu-noop` on Linux) to run them. `rune-ref`, `rune-i18n` and `rune-psychoscript` are not default members: test them with `-p`.
 - On a GPU-less Linux host (such as a container without Vulkan), opt into skipping real-GPU tests and running non-pixel GPU tests on wgpu's no-op backend with `RUNE_ALLOW_NO_GPU=1 cargo test -p rune -p rune-mermaid -p rune-kit --features rune-kit/markdown,rune-kit/mermaid,rune/test-gpu-noop --no-fail-fast` (unset by default so missing adapters still fail on hosts with a GPU).
-- Tests run in debug. `--release` is incremental, for looking at an app. Benchmarks use `--profile perf`; the runtime bench scripts refuse other builds.
+- Tests run in debug. `--release` strips symbols and disables incremental compilation. Benchmarks use `--profile perf` (which keeps symbols for profiling); the runtime bench scripts refuse other builds.
 - CI's macOS tests (`.github/workflows/macos-tests.yml`) run on a schedule and on `workflow_dispatch`, not per pull request or push: the owner's decision on 2026-11-12. Don't add those triggers back; run the workflow by hand when a change needs it.
 
 ## Changes

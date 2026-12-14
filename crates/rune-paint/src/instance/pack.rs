@@ -1,104 +1,13 @@
-//! Scalar IEEE-754 binary16, fade-word, signed clip-radius, and 64-bit payload packing codecs for
+//! Fade-word, signed clip-radius, and 64-bit payload packing codecs for
 //! [`Instance`](super::Instance).
 
+use crate::f16::{f16_bits_to_f32, f32_to_f16_bits};
 use crate::shader_consts;
 
 /// Bias added to a fade width in `Inh::fade` / `pack_fade` to tag an edge as using the frame's
 /// piecewise-linear explicit stops (`ScrollFade::stops`) rather than smoothstep or pure linear.
 /// Strictly above `f16::MAX` (`65504.0`) so any normal smoothstep width passes through untouched.
 pub const STOP_FADE_BIAS: f32 = 131_072.0;
-
-/// Pure-integer IEEE-754 binary32 → binary16 conversion (round to nearest, ties to even).
-/// Always compiled so cross-platform unit tests verify it bit-for-bit against `half::f16`;
-/// dispatched at runtime on Android `x86_64`, where QEMU (`-cpu qemu64`) falsely advertises
-/// `F16C` via CPUID and traps with `SIGILL` inside `half`'s `vcvtps2ph` path (Ref #4059).
-#[cfg_attr(not(any(all(target_os = "android", target_arch = "x86_64"), test)), allow(dead_code))]
-#[inline]
-pub(super) fn f32_to_f16_bits_scalar(value: f32) -> u16 {
-    let bits = value.to_bits();
-    let sign = ((bits >> 16) & 0x8000) as u16;
-    let exp = ((bits >> 23) & 0xff) as i32;
-    let mant = bits & 0x007f_ffff;
-    if exp == 0xff {
-        return if mant == 0 {
-            sign | 0x7c00
-        } else {
-            // Set quiet bit (0x0200) so signaling NaNs with payload only in dropped low bits stay NaN.
-            sign | 0x7e00 | ((mant >> 13) as u16)
-        };
-    }
-    let h_exp = exp - 112; // rebias from binary32 (127) to binary16 (15)
-    if h_exp >= 31 {
-        return sign | 0x7c00;
-    }
-    if h_exp <= 0 {
-        if h_exp < -10 {
-            return sign;
-        }
-        let sig = mant | 0x0080_0000;
-        let shift = (14 - h_exp) as u32; // 14..=24
-        let q = sig >> shift;
-        let rem = sig & ((1u32 << shift) - 1);
-        let half = 1u32 << (shift - 1);
-        let rounded = q + u32::from(rem > half || (rem == half && (q & 1) != 0));
-        // Carry out of 0x03ff lands directly on 0x0400 (minimum normal).
-        return sign | (rounded as u16);
-    }
-    let q = mant >> 13;
-    let rem = mant & 0x1fff;
-    let mut rounded_mant = q + u32::from(rem > 0x1000 || (rem == 0x1000 && (q & 1) != 0));
-    let mut out_exp = h_exp as u32;
-    if rounded_mant == 0x0400 {
-        rounded_mant = 0;
-        out_exp += 1;
-        if out_exp >= 31 {
-            return sign | 0x7c00;
-        }
-    }
-    sign | ((out_exp << 10) as u16) | (rounded_mant as u16)
-}
-
-/// Pure-integer IEEE-754 binary16 → binary32 conversion avoiding `F16C` (`vcvtph2ps`) on
-/// Android `x86_64` emulators (Ref #4059).
-#[cfg_attr(not(any(all(target_os = "android", target_arch = "x86_64"), test)), allow(dead_code))]
-#[inline]
-pub(super) fn f16_bits_to_f32_scalar(bits: u16) -> f32 {
-    let h = u32::from(bits);
-    let sign = (h & 0x8000) << 16;
-    let exp = (h >> 10) & 0x1f;
-    let mant = h & 0x03ff;
-    let out = if exp == 0 {
-        if mant == 0 {
-            sign
-        } else {
-            let shift = mant.leading_zeros() - 21; // 1..=10
-            sign | ((113 - shift) << 23) | (((mant << shift) & 0x03ff) << 13)
-        }
-    } else if exp == 31 {
-        if mant == 0 { sign | 0x7f80_0000 } else { sign | 0x7fc0_0000 | (mant << 13) }
-    } else {
-        sign | ((exp + 112) << 23) | (mant << 13)
-    };
-    f32::from_bits(out)
-}
-
-#[inline]
-fn f32_to_f16_bits(value: f32) -> u16 {
-    #[cfg(all(target_os = "android", target_arch = "x86_64"))]
-    { f32_to_f16_bits_scalar(value) }
-    #[cfg(not(all(target_os = "android", target_arch = "x86_64")))]
-    { half::f16::from_f32(value).to_bits() }
-}
-
-/// Decodes IEEE-754 binary16 bits to `f32`, bypassing `half`'s runtime `F16C` dispatch on
-/// Android `x86_64` where emulators falsely advertise `F16C` and trap with `SIGILL`.
-#[inline]
-pub fn f16_bits_to_f32(bits: u16) -> f32 {
-    #[cfg(all(target_os = "android", target_arch = "x86_64"))]
-    { f16_bits_to_f32_scalar(bits) }
-    #[cfg(not(all(target_os = "android", target_arch = "x86_64")))]
-    { half::f16::from_bits(bits).to_f32() }
-}
 
 #[inline]
 pub fn pack_fade(width: [f32; 4], origin: [f32; 4], clip: [f32; 4]) -> [u32; 4] {

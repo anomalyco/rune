@@ -30,8 +30,14 @@ fn rune_build_rev() {
         return;
     }
 
+    println!("cargo::rerun-if-env-changed=RUNE_TRACK_GIT_HEAD");
+    println!("cargo::rerun-if-env-changed=CI");
+    let track_git_head = std::env::var_os("RUNE_TRACK_GIT_HEAD").is_some_and(|v| v == "1")
+        || std::env::var_os("CI").is_some_and(|v| !v.is_empty() && v != "0" && v != "false")
+        || env("PROFILE") == "release";
+
     let manifest_dir = PathBuf::from(env("CARGO_MANIFEST_DIR"));
-    let rev = git_head_rev_with_watches(&manifest_dir)
+    let rev = git_head_rev(&manifest_dir, track_git_head)
         .or_else(|| cargo_git_checkout_rev(&manifest_dir))
         .unwrap_or_default();
     println!("cargo::rustc-env=RUNE_BUILD_REV={rev}");
@@ -56,11 +62,13 @@ fn watch_git_path(dir: &Path, rel: &str) {
     }
 }
 
-fn git_head_rev_with_watches(dir: &Path) -> Option<String> {
+fn git_head_rev(dir: &Path, watch_head: bool) -> Option<String> {
     let rev = git_stdout(dir, &["rev-parse", "HEAD"]).filter(|s| is_valid_git_sha(s))?;
-    watch_git_path(dir, "HEAD");
-    if let Some(symref) = git_stdout(dir, &["symbolic-ref", "-q", "HEAD"]) {
-        watch_git_path(dir, &symref);
+    if watch_head {
+        watch_git_path(dir, "HEAD");
+        if let Some(symref) = git_stdout(dir, &["symbolic-ref", "-q", "HEAD"]) {
+            watch_git_path(dir, &symref);
+        }
     }
     Some(rev)
 }
