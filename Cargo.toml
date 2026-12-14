@@ -198,7 +198,7 @@ license = "MIT"
 procwatch = { path = "crates/procwatch" }
 rune = { path = "crates/rune", default-features = false }
 rune-core = { path = "crates/rune-core", default-features = false }
-rune-edit = { path = "crates/rune-edit" }
+rune-edit = { path = "crates/rune-edit", default-features = false }
 rune-embed = { path = "crates/rune-embed" }
 rune-fx = { path = "crates/rune-fx" }
 rune-gpu = { path = "crates/rune-gpu", default-features = false }

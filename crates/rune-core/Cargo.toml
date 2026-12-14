@@ -6,7 +6,13 @@ license.workspace = true
 description = "Zero-GPU, zero-windowing foundation primitives for Rune: colour, design tokens, themes, vector shapes, state machines, clocks, off-UI tasks, tracked reads, growth curves, live values, latest-wins requests, launch marks, app directories, and preferences."
 
 [features]
-default = ["jspi"]
+default = ["jspi", "json"]
+# JSON serialization and parsing (`serde` + `serde_json`): `prefs::Prefs`, `Theme::from_json` /
+# `Theme::from_value`, `Tracked<T>` serde impls, and Bodymovin/dotLottie JSON parsing.
+# On by default; disable with `default-features = false` so lower-level crates (`rune-gpu`,
+# `rune-image`, `rune-paint`, `rune-present`, `rune-render`, `rune-spell`, `rune-text`) build
+# without `serde` or `serde_json` (`handoff::ReadyReceipt` keeps working either way).
+json = ["dep:serde", "dep:serde_json"]
 # Web (`wasm32`): run `task::start_runners` on JS Promise Integration (JSPI) fibers so `task::wait`
 # and `task::sleep` can suspend task work on a `js_sys::Promise` without blocking the page.
 # Automatically compiled out under `target_feature = "atomics"` (where `js-sys` omits
@@ -19,8 +25,8 @@ jspi = []
 portable-atomic = "1"
 rune-motion = { workspace = true }
 rustc-hash = { workspace = true }
-serde = { workspace = true }
-serde_json = { workspace = true }
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }

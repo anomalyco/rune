@@ -259,6 +259,7 @@ fn tracked_partial_eq_records_reads_on_both_sides() {
     assert!(*cache.get(|| x == y));
 }
 
+#[cfg(feature = "json")]
 #[test]
 fn tracked_serialize_records_read() {
     let mut label = Tracked::new(String::from("alpha"));

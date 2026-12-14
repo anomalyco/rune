@@ -26,6 +26,7 @@ mod display_map;
 mod document;
 mod format;
 mod history;
+#[cfg(feature = "json")]
 mod history_json;
 mod html;
 mod ime;
