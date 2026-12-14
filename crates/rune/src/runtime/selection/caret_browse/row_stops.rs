@@ -258,7 +258,7 @@ impl RuntimeCore {
         tx: &mut Tx,
     ) -> crate::runtime::input::focus::FocusKeyOutcome {
         use crate::runtime::input::focus::FocusKeyOutcome;
-        let Some(host) = self.live(host_path) else { return FocusKeyOutcome::Handled };
+        let Some(host) = self.live(host_path) else { return FocusKeyOutcome::Local };
         let clamped = ctx.clamp_scope_path.is_some();
         let clamp_scope = ctx.clamp_scope_path.as_deref().and_then(|p| self.clamp_scope_node(p));
         let host_allowed = |cand: usize| {
@@ -328,7 +328,7 @@ impl RuntimeCore {
                     self.focus_row_control(app, next, back, ctx.ring, tx);
                 }
                 tx.local_only = true;
-                FocusKeyOutcome::Handled
+                FocusKeyOutcome::Local
             }
             None if clamped => {
                 tx.local_only = true;
@@ -345,7 +345,7 @@ impl RuntimeCore {
             None => {
                 self.enter_caret_row_stops_host(app, host, back, ctx, tx);
                 tx.local_only = true;
-                FocusKeyOutcome::Handled
+                FocusKeyOutcome::Local
             }
         }
     }
@@ -392,20 +392,20 @@ impl RuntimeCore {
         if let Some(nc) = next_ctrl {
             self.focus_control_or_nested(app, host, nc, back, ctx, tx);
             tx.local_only = true;
-            return FocusKeyOutcome::Handled;
+            return FocusKeyOutcome::Local;
         }
         // Shift+Tab before the row's first inner control returns to that row's caret stop (if any).
         if back && let Some(ft) = self.first_row_text(host, row_node) {
             self.focus_host_at_row_start(app, host, ft, ctx.ring);
             tx.local_only = true;
-            return FocusKeyOutcome::Handled;
+            return FocusKeyOutcome::Local;
         }
         let start = self.row_pos_of_node(host, ctrl);
         if !self.scan_caret_rows(app, &host_path, start, false, back, ctx, tx) {
             return self.exit_caret_row_stops_host(app, &host_path, back, ctx, tx);
         }
         tx.local_only = true;
-        FocusKeyOutcome::Handled
+        FocusKeyOutcome::Local
     }
 
     /// Enters `caret_row_stops` host `host` from outside (`!back`: first row's caret stop or
@@ -465,7 +465,7 @@ impl RuntimeCore {
                 return self.exit_caret_row_stops_host(app, &host_path, back, ctx, tx);
             }
             tx.local_only = true;
-            return FocusKeyOutcome::Handled;
+            return FocusKeyOutcome::Local;
         };
 
         // Forward Tab from a row's caret stop visits that row's mounted inner controls first.
@@ -485,7 +485,7 @@ impl RuntimeCore {
                 if let Some(&first_ctrl) = self.row_controls(rn, &order).first() {
                     self.focus_control_or_nested(app, host, first_ctrl, false, ctx, tx);
                     tx.local_only = true;
-                    return FocusKeyOutcome::Handled;
+                    return FocusKeyOutcome::Local;
                 }
             }
         }
@@ -494,6 +494,6 @@ impl RuntimeCore {
             return self.exit_caret_row_stops_host(app, &host_path, back, ctx, tx);
         }
         tx.local_only = true;
-        FocusKeyOutcome::Handled
+        FocusKeyOutcome::Local
     }
 }

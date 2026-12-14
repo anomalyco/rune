@@ -38,10 +38,12 @@ fn layer_core() -> Option<(Retained<AnyObject>, Box<super::LayerHostCore>, (f32,
     Some((layer, core, size, scale, now))
 }
 
-/// Polls Metal work to completion before presenting so tight test loops avoid non-blocking timeout.
+/// Polls Metal work to completion before and after presenting so tight test loops retire frames cleanly.
 fn draw_frame<S: 'static>(host: &mut LayerHost<S>) -> super::EmbedFrame {
     let _ = host.core.gpu.device.poll(wgpu::PollType::wait_indefinitely());
-    host.frame()
+    let frame = host.frame();
+    let _ = host.core.gpu.device.poll(wgpu::PollType::wait_indefinitely());
+    frame
 }
 
 #[test]
