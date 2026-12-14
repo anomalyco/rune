@@ -492,10 +492,19 @@ fn fallback_family_files_with(
     chinese: &mut ChineseStore<'_>,
     resolve_public: impl FnMut(&CTFont) -> Option<String>,
 ) -> Vec<PathBuf> {
-    fallback_family_files_with_lookup(chars, locale, chinese, resolve_public, family_paths)
+    with_autorelease_pool(|| {
+        // SAFETY: queries the system UI font as CoreText's fallback base only.
+        let Some(base) =
+            unsafe { CTFont::new_ui_font_for_language(CTFontUIFontType::System, 0.0, None) }
+        else {
+            return Vec::new();
+        };
+        fallback_family_files_for_base(&base, chars, locale, chinese, resolve_public, family_paths)
+    })
 }
 
-fn fallback_family_files_with_lookup(
+fn fallback_family_files_for_base(
+    base: &CTFont,
     chars: &[char],
     locale: Option<&str>,
     chinese: &mut ChineseStore<'_>,
@@ -510,11 +519,7 @@ fn fallback_family_files_with_lookup(
         let mut seen: Vec<String> = Vec::new();
         // SAFETY: CoreText fonts made for the lookup and read for their names and files only.
         unsafe {
-            let Some(base) = CTFont::new_ui_font_for_language(CTFontUIFontType::System, 0.0, None)
-            else {
-                return out;
-            };
-            let base_name = font_family_name(&base);
+            let base_name = font_family_name(base);
             let base_path = path_of(base.attribute(kCTFontURLAttribute));
             let skip = |family: &Option<String>, path: &Option<PathBuf>, seen: &[String]| {
                 match family.as_deref() {
@@ -531,7 +536,7 @@ fn fallback_family_files_with_lookup(
                 let text = CFString::from_str(ch.encode_utf8(&mut [0; 4]));
                 let range = CFRange { location: 0, length: text.length() };
                 let mut font =
-                    CTFont::for_string_with_language(&base, &text, range, language.as_deref());
+                    CTFont::for_string_with_language(base, &text, range, language.as_deref());
                 let mut family = font_family_name(&font);
                 let mut path = path_of(font.attribute(kCTFontURLAttribute));
                 // The system font itself (`.AppleSystemUIFont`, which is hidden too) already
@@ -568,7 +573,7 @@ fn fallback_family_files_with_lookup(
                     // Chinese characters can fall back to different cascade fonts (or one to none
                     // and the next to a Japanese font).
                     let fonts =
-                        chinese.cascade(locale, || cascade_fonts(&base, language.as_deref()));
+                        chinese.cascade(locale, || cascade_fonts(base, language.as_deref()));
                     let Some(other) = stand_in(&fonts, *ch, &text) else {
                         continue;
                     };

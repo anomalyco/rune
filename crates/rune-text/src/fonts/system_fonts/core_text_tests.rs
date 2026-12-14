@@ -440,15 +440,19 @@ impl Drop for RegisteredTempFont {
     }
 }
 
-/// Finds a BMP codepoint not covered by any font currently installed on this Mac (CoreText resolves
-/// it to `.LastResort`), preferring assigned BMP codepoints before falling back to PUA.
-fn find_uncovered_bmp_char() -> Option<char> {
+/// Finds `count` distinct BMP codepoints not covered by any font currently installed on this Mac
+/// (CoreText resolves each to `.LastResort`), preferring assigned BMP codepoints before PUA.
+fn find_uncovered_bmp_chars(count: usize) -> Vec<char> {
     const ASSIGNED: &[char] = &[
         '\u{A930}', '\u{1C00}', '\u{AA00}', '\u{A800}', '\u{1A00}', '\u{1900}', '\u{1980}',
         '\u{1B05}', '\u{A840}', '\u{A882}', '\u{ABC0}', '\u{2AF9}',
     ];
     // SAFETY: queries CoreText's system UI font for single BMP characters only.
-    let base = unsafe { CTFont::new_ui_font_for_language(CTFontUIFontType::System, 0.0, None)? };
+    let Some(base) =
+        (unsafe { CTFont::new_ui_font_for_language(CTFontUIFontType::System, 0.0, None) })
+    else {
+        return Vec::new();
+    };
     let is_uncovered = |ch: char| {
         let text = CFString::from_str(ch.encode_utf8(&mut [0; 4]));
         let range = CFRange { location: 0, length: text.length() };
@@ -457,10 +461,29 @@ fn find_uncovered_bmp_char() -> Option<char> {
         // SAFETY: `fallback` is a live `CTFont`.
         unsafe { font_family_name(&fallback) }.as_deref().is_some_and(is_last_resort)
     };
-    if let Some(&ch) = ASSIGNED.iter().find(|&&ch| is_uncovered(ch)) {
-        return Some(ch);
+    let mut found = Vec::with_capacity(count);
+    for ch in ASSIGNED.iter().copied().chain((0xE123u32..=0xE8FFu32).filter_map(char::from_u32)) {
+        if is_uncovered(ch) {
+            found.push(ch);
+            if found.len() == count {
+                break;
+            }
+        }
     }
-    (0xE123u32..=0xE8FFu32).filter_map(char::from_u32).find(|&ch| is_uncovered(ch))
+    found
+}
+
+/// Returns the first `CTFontDescriptor` contained in `url`.
+fn descriptor_from_url(url: &CFURL) -> CFRetained<CTFontDescriptor> {
+    // SAFETY: `url` points to a valid `.ttf` file; CoreText documents the returned array as
+    // containing `CTFontDescriptor` items.
+    unsafe {
+        let descs: CFRetained<CFArray<CTFontDescriptor>> = CFRetained::cast_unchecked(
+            CTFontManagerCreateFontDescriptorsFromURL(url)
+                .expect("descriptors from temporary nameless .ttf"),
+        );
+        descs.get(0).expect("descriptor from temporary nameless .ttf")
+    }
 }
 
 /// A fallback font whose `name` table has zero records (`CTFontCopyFamilyName` returns `NULL`)
@@ -485,16 +508,9 @@ fn nameless_font_family_name_and_stand_in_do_not_panic() {
     assert!(covers(&data_font, ch), "nameless in-memory font must cover {ch:?}");
 
     let temp = RegisteredTempFont::create(&bytes, false);
-    // SAFETY: `temp.url` points to a valid `.ttf` file; the returned array holds `CTFontDescriptor`
-    // items per CoreText documentation.
-    let url_font = unsafe {
-        let descs: CFRetained<CFArray<CTFontDescriptor>> = CFRetained::cast_unchecked(
-            CTFontManagerCreateFontDescriptorsFromURL(&temp.url)
-                .expect("descriptors from temporary nameless .ttf"),
-        );
-        let desc = descs.get(0).expect("descriptor from temporary nameless .ttf");
-        CTFont::with_font_descriptor(&desc, 12.0, std::ptr::null())
-    };
+    let url_desc = descriptor_from_url(&temp.url);
+    // SAFETY: `url_desc` is a live `CTFontDescriptor` from `temp.url`.
+    let url_font = unsafe { CTFont::with_font_descriptor(&url_desc, 12.0, std::ptr::null()) };
     // SAFETY: `url_font` is a live `CTFont`.
     assert_eq!(unsafe { font_family_name(&url_font) }, None);
     assert!(covers(&url_font, ch), "nameless URL-backed font must cover {ch:?}");
@@ -510,23 +526,47 @@ fn nameless_font_family_name_and_stand_in_do_not_panic() {
     );
 }
 
-/// Process-registering a nameless `.ttf` and resolving fallback for its covered glyph must not
-/// panic, must return its file path once, and must never query `matching("")` / `family_paths("")`.
+/// Resolving CoreText fallback onto process-registered nameless `.ttf` fonts (attached to a real
+/// system UI base font's `kCTFontCascadeListAttribute`) must not panic, must return each distinct
+/// nameless file path once without falsely deduplicating them through `seen`, and must never call
+/// `resolve_public` or `matching("")` / `family_paths("")`.
 #[test]
 fn fallback_family_files_handles_process_registered_nameless_font() {
-    let Some(ch) = find_uncovered_bmp_char() else {
-        eprintln!("skipping: no uncovered BMP codepoint available");
+    let chars = find_uncovered_bmp_chars(2);
+    if chars.len() < 2 {
+        eprintln!("skipping: fewer than 2 uncovered BMP codepoints available");
         return;
+    }
+    let (ch_a, ch_b) = (chars[0], chars[1]);
+    let temp_a = RegisteredTempFont::create(&nameless_sfnt(ch_a), true);
+    let temp_b = RegisteredTempFont::create(&nameless_sfnt(ch_b), true);
+    assert!(temp_a.registered, "CTFontManagerRegisterFontsForURL must register nameless .ttf A");
+    assert!(temp_b.registered, "CTFontManagerRegisterFontsForURL must register nameless .ttf B");
+
+    let desc_a = descriptor_from_url(&temp_a.url);
+    let desc_b = descriptor_from_url(&temp_b.url);
+    // SAFETY: attaches live `CTFontDescriptor`s to a copy of the system UI base font's
+    // `kCTFontCascadeListAttribute` so `CTFontCreateForStringWithLanguage` deterministically
+    // resolves `ch_a` and `ch_b` onto the nameless fonts.
+    let base = unsafe {
+        let ui = CTFont::new_ui_font_for_language(CTFontUIFontType::System, 0.0, None)
+            .expect("macOS system UI font");
+        let key: &CFString = kCTFontCascadeListAttribute;
+        let cascade = CFArray::from_objects(&[&*desc_a, &*desc_b]);
+        let attrs = CFDictionary::<CFString, CFType>::from_slices(&[key], &[cascade.as_ref()]);
+        ui.copy_with_attributes(
+            0.0,
+            std::ptr::null(),
+            Some(&CTFontDescriptor::with_attributes(attrs.as_opaque())),
+        )
     };
-    let bytes = nameless_sfnt(ch);
-    let temp = RegisteredTempFont::create(&bytes, true);
-    assert!(temp.registered, "CTFontManagerRegisterFontsForURL must register nameless .ttf");
 
     let mut public_scans = 0usize;
     let mut queried_families: Vec<String> = Vec::new();
     let mut chinese = Chinese::default();
-    let files = fallback_family_files_with_lookup(
-        &[ch, ch],
+    let files = fallback_family_files_for_base(
+        &base,
+        &[ch_a, ch_a, ch_b],
         None,
         &mut ChineseStore::Local(&mut chinese),
         |font| {
@@ -547,14 +587,13 @@ fn fallback_family_files_handles_process_registered_nameless_font() {
         queried_families.is_empty(),
         "nameless fallback must load by path without querying family_paths: {queried_families:?}"
     );
-    let expected = temp.canonical_path();
     let canonical_files: Vec<PathBuf> = files
         .iter()
         .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.clone()))
         .collect();
     assert_eq!(
         canonical_files,
-        vec![expected],
-        "fallback must return the process-registered nameless font path exactly once"
+        vec![temp_a.canonical_path(), temp_b.canonical_path()],
+        "fallback must return each distinct nameless font path once without falsely deduplicating them"
     );
 }
