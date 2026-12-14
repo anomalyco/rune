@@ -39,6 +39,7 @@ pub(super) fn recycle_loop_patched_scratch(mut buf: Vec<u32>) {
 ///
 /// Bracketed in [`crate::frame::profile::Phase::Paint`] so `FrameDecision::LoopOnly` instance
 /// patching attributes to `FrameStage::Paint` instead of uninstrumented `FrameStage::Runtime`.
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 pub(in crate::window) fn loop_step(
     clock: &mut FrameClock,
     rt: &mut RuntimeCore,
@@ -49,7 +50,7 @@ pub(in crate::window) fn loop_step(
     Ok((patched, dt))
 }
 
-/// Zero-allocation steady-state variant of [`loop_step`] filling caller-owned `patched`.
+/// Zero-allocation steady-state variant of `loop_step` filling caller-owned `patched`.
 pub(super) fn loop_step_into(
     clock: &mut FrameClock,
     rt: &mut RuntimeCore,

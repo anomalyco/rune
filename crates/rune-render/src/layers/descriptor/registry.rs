@@ -182,12 +182,7 @@ impl Iterator for ParkedGuardsIter {
 
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
-        for slot in &mut self.inline {
-            if let Some(guard) = slot {
-                return Some(guard);
-            }
-        }
-        self.overflow.next()
+        self.inline.by_ref().flatten().next().or_else(|| self.overflow.next())
     }
 }
 

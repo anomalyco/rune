@@ -667,8 +667,7 @@ pub(crate) const fn copy_ring_target_with_count_and_pacing(
 }
 
 /// Pure core of [`copy_ring_target`] given an already-queried swap-chain `buffer_count`.
-#[cfg(not(target_arch = "wasm32"))]
-#[cfg_attr(not(any(test, target_os = "windows")), allow(dead_code))]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 #[inline]
 pub(crate) const fn copy_ring_target_with_count(
     buffer_count: Option<u8>,

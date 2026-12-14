@@ -568,7 +568,7 @@ fn compact_gray_glyph_stream_matches_wide_path_0_lsb_across_dpi_clip_opacity_and
         if !compact_r.compact_glyphs.is_active() {
             assert_eq!(compact_px, wide_px, "scale={scale}: wide fallback on Frame 1 must match 0-LSB");
             if !compact_r.compact_glyphs.is_building() {
-                compact_px = render_pixels(&gpu, &mut compact_r, &mut rt_c.text.atlas, &target_c, &rt_c.instances, true);
+                let _ = render_pixels(&gpu, &mut compact_r, &mut rt_c.text.atlas, &target_c, &rt_c.instances, true);
             }
             if compact_r.compact_glyphs.is_building() {
                 compact_r.wait_compact_glyphs();
@@ -626,7 +626,7 @@ fn compact_nonzero_style_block_patched_layer_and_pose_roundtrip_match_0_lsb() {
     if !compact_r.compact_glyphs.is_active() {
         assert_eq!(compact_mb, wide_mb, "wide fallback on multi-block Frame 1 must match 0-LSB");
         if !compact_r.compact_glyphs.is_building() {
-            compact_mb = render_pixels(&gpu, &mut compact_r, &mut text_c.atlas, &target_c, &multi_block, true);
+            let _ = render_pixels(&gpu, &mut compact_r, &mut text_c.atlas, &target_c, &multi_block, true);
         }
         if compact_r.compact_glyphs.is_building() {
             compact_r.wait_compact_glyphs();

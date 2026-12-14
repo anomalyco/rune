@@ -130,12 +130,6 @@ impl VirtualList {
         self.extents.extents_gen()
     }
 
-    /// Inter-row main-axis gap in logical points.
-    #[inline]
-    pub(crate) fn gap_pt(&self) -> f32 {
-        self.gap
-    }
-
     /// Extends a bottom-pinned list's `full_start` upward toward `full_end.saturating_sub(floor)`
     /// only while the mounted span `start..full_end` stays within
     /// `(viewport * (1.0 + overscan_vp())).max(PINNED_FLOOR_MIN_PX)`.

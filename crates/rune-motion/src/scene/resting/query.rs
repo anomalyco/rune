@@ -89,7 +89,6 @@ impl Scene {
                     rest_x64: fx,
                     rest_y64: fy,
                     moving: false,
-                    anc_flags: 0,
                     anc_parent_intent: 0,
                 })
             }
@@ -116,7 +115,6 @@ impl Scene {
                     rest_x64: rx,
                     rest_y64: ry,
                     moving,
-                    anc_flags: an.last.flags,
                     anc_parent_intent: an.last.parent_intent_bits(),
                 })
             }
@@ -145,26 +143,24 @@ impl Scene {
                 Some(SlotRef::Resting(pr)) => cur = pr as u32,
             }
         };
-        let (mut ox, mut oy, mut rx, mut ry, anc_moving, anc_flags, anc_parent_intent) =
-            match active_anc {
-                None => (0.0, 0.0, 0.0, 0.0, false, 0, 0),
-                Some(ap) => {
-                    let an = &self.nodes[ap];
-                    if !an.last.is_presented() {
-                        return None;
-                    }
-                    let ar = &self.rests[ap];
-                    (
-                        ar.origin_x,
-                        ar.origin_y,
-                        ar.rest_x,
-                        ar.rest_y,
-                        ar.moving,
-                        an.last.flags,
-                        an.last.parent_intent_bits(),
-                    )
+        let (mut ox, mut oy, mut rx, mut ry, anc_moving, anc_parent_intent) = match active_anc {
+            None => (0.0, 0.0, 0.0, 0.0, false, 0),
+            Some(ap) => {
+                let an = &self.nodes[ap];
+                if !an.last.is_presented() {
+                    return None;
                 }
-            };
+                let ar = &self.rests[ap];
+                (
+                    ar.origin_x,
+                    ar.origin_y,
+                    ar.rest_x,
+                    ar.rest_y,
+                    ar.moving,
+                    an.last.parent_intent_bits(),
+                )
+            }
+        };
         if anc_moving {
             if !overflow.is_empty() {
                 for &slot in overflow.iter().rev() {
@@ -209,7 +205,6 @@ impl Scene {
             rest_x64: rx,
             rest_y64: ry,
             moving,
-            anc_flags,
             anc_parent_intent,
         })
     }

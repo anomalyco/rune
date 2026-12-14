@@ -91,6 +91,7 @@ pub(super) trait AndroidPage {
         #[cfg(target_os = "android")] gpu: Option<&crate::render::Gpu>,
         action: super::memory::TrimMemoryAction,
     ) -> bool;
+    #[cfg(target_os = "android")]
     fn notify_clock_change(&mut self, kind: crate::ClockChangeKind);
     #[allow(clippy::too_many_arguments)]
     fn touch(
@@ -377,6 +378,7 @@ impl<S: 'static> AndroidPage for TypedPage<S> {
         )
     }
 
+    #[cfg(target_os = "android")]
     fn notify_clock_change(&mut self, kind: crate::ClockChangeKind) {
         self.notify_clock_change_inner(kind);
     }

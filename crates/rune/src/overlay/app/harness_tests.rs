@@ -160,7 +160,6 @@ impl<T: 'static> Overlay<T> {
         fn wake_due(now: Instant);
         fn hide();
         fn hide_for_suspend();
-        fn take_shell_close() -> bool;
         fn file_dialog_due() -> bool;
         fn open_file_dialog() -> bool;
         fn refuse_hidden_file_dialog() -> bool;
@@ -189,8 +188,6 @@ impl<T: 'static> Overlay<T> {
         fn note_overlay_committed(prewarm: bool, ok: bool);
         fn poll_after_committed();
         fn fail_waiting_after_committed();
-        fn fail_after_committed();
-        fn close_after_committed();
         fn close_host();
         #[cfg(target_os = "macos")]
         fn refresh_for_reveal_at(now: Instant);

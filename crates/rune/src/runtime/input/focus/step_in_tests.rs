@@ -2,7 +2,6 @@
 //! clamped scoped Tab-order stepping across heterogeneous controls, scrolled views,
 //! nearest-scope & portal resolution, burst keys, ring modality, and edge cases.
 
-use super::*;
 use crate::{
     Color, Cx, El, Env, Key, KeyEvent, Link, Mods, OverlayTarget, Runtime, ScrollSpec, TextEdit,
     TextStyle, Tx, col, el, row, text, text_input,

@@ -12,7 +12,7 @@ impl std::fmt::Debug for GpuFrameHandle {
             all(target_arch = "wasm32", target_os = "unknown", feature = "web-video")
         )))]
         {
-            drop(f);
+            let _ = f;
             match *self {}
         }
         #[cfg(any(

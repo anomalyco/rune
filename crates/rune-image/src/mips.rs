@@ -64,6 +64,7 @@ impl ResizeTarget {
     }
 }
 
+#[cfg(any(test, target_os = "macos", target_os = "windows", target_os = "linux"))]
 pub(super) fn mip_chain(width: u32, height: u32, bytes: &[u8]) -> Result<Decoded, ImageError> {
     mip_chain_with_options(width, height, bytes, None, ColorGamut::Srgb, true)
 }
@@ -87,6 +88,7 @@ pub fn take_sub_mip_builds_on_current_thread() -> u64 {
     SUB_MIP_BUILDS.with(|c| c.replace(0))
 }
 
+#[cfg(any(test, target_os = "linux"))]
 pub(super) fn mip_chain_with_intrinsic(
     width: u32,
     height: u32,
@@ -96,6 +98,14 @@ pub(super) fn mip_chain_with_intrinsic(
     mip_chain_with_options(width, height, bytes, intrinsic, ColorGamut::Srgb, true)
 }
 
+#[cfg(any(
+    test,
+    target_os = "macos",
+    target_os = "windows",
+    target_os = "linux",
+    feature = "png",
+    all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "gif", feature = "webp"))
+))]
 pub(crate) fn mip_chain_with_options(
     width: u32,
     height: u32,
@@ -108,7 +118,7 @@ pub(crate) fn mip_chain_with_options(
         .expect("always alive")
 }
 
-/// Like [`mip_chain_with_options`], polling `alive` every 32–64 rows so cancelled decodes abort
+/// Like `mip_chain_with_options`, polling `alive` every 32–64 rows so cancelled decodes abort
 /// mid-build without finishing mip generation.
 pub(crate) fn mip_chain_with_options_alive(
     width: u32,
@@ -728,7 +738,7 @@ pub(crate) fn srgb_encode_straight(v: f32) -> u8 {
 
 /// Encodes a linear-light sample in `[0.0, 1.0]` to its nearest sRGB byte using the precomputed
 /// transfer LUT, clamping finite values and mapping non-finite (`NaN`/`±Inf`) samples to `0`.
-#[cfg_attr(not(any(feature = "png", all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "jpeg", feature = "gif", feature = "webp", feature = "bmp", feature = "ico", feature = "exr")))), allow(dead_code))]
+#[cfg(any(test, all(feature = "exr", not(all(target_arch = "wasm32", target_os = "unknown")))))]
 #[inline]
 pub(crate) fn srgb_encode_linear(v: f32) -> u8 {
     if !v.is_finite() {

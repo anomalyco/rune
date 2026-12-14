@@ -655,13 +655,6 @@ pub(crate) fn place_at_pointer(
     }
 }
 
-/// Clamps an overlay of logical `size` anchored at `pointer` + `offset` inside logical `area`.
-/// Falls back to centering inside `area` when `pointer` is absent or non-finite.
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn clamp_at_pointer(size: (f32, f32), offset: (f32, f32), pointer: Option<(f32, f32)>, area: (f32, f32)) -> (f32, f32) {
-    place_at_pointer(size, offset, pointer, area, PointerEdgePolicy::Clamp)
-}
-
 /// Bounds in logical points, local to a display, using `pointer` (in the same local logical space)
 /// and `policy` for `OverlayPlacement::AtPointer` / `OverlayPlacement::FollowPointer`.
 pub(crate) fn local_rect_with_pointer_policy(

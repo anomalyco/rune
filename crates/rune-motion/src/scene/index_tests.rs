@@ -375,7 +375,7 @@ fn scene_index_interleaved_sparse_even_and_dense_odd_ids_promote_geometrically()
     let expected_total = (LOW + N * 2 + CREEP_N * 2) as usize;
     assert_eq!(idx.len(), expected_total);
     assert_eq!(idx.dense_live + idx.sparse.len(), expected_total);
-    for (&sk, _) in &idx.sparse {
+    for &sk in idx.sparse.keys() {
         assert!(
             sk >= idx.dense.len() as u64,
             "disjointness violated: sparse key {sk} < dense.len() {}",

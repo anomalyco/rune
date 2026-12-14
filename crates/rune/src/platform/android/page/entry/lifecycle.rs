@@ -602,7 +602,7 @@ impl<S: 'static> TypedPage<S> {
         }
     }
 
-    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    #[cfg(target_os = "android")]
     pub(in super::super) fn notify_clock_change_inner(&mut self, kind: crate::ClockChangeKind) {
         if let Some(rt) = &mut self.rt {
             rt.with_driver(&mut |core, app| {

@@ -446,7 +446,7 @@ mod placeholder {
     }
 
     impl CellMeasurer {
-        fn new(cell_w: f32) -> (std::rc::Rc<dyn crate::text::TextMeasurer>, SeenCalls) {
+        fn build(cell_w: f32) -> (std::rc::Rc<dyn crate::text::TextMeasurer>, SeenCalls) {
             let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
             let measurer: std::rc::Rc<dyn crate::text::TextMeasurer> = std::rc::Rc::new(Self {
                 cell_w,
@@ -572,7 +572,7 @@ mod placeholder {
                 .child(col().w(30.0).child(auto_grow(auto_field, 1, 2).key("autogrow")))
         }
 
-        let (measurer, seen) = CellMeasurer::new(10.0);
+        let (measurer, seen) = CellMeasurer::build(10.0);
         let mut rt = Runtime::with_text(
             S { edit: TextEdit::new(""), ph_style: None },
             view,
@@ -637,7 +637,7 @@ mod placeholder {
         );
 
         // Direct guard for internal spec.max_lines clamping and MinContent probes on custom placeholders.
-        let (direct_m, _) = CellMeasurer::new(10.0);
+        let (direct_m, _) = CellMeasurer::build(10.0);
         let mut ts = TextSystem::default().with_measurer(direct_m);
         let mut field = text_input(&TextEdit::new(""), base_style)
             .wrap_anywhere()
@@ -688,7 +688,7 @@ mod placeholder {
                 )
         }
 
-        let (measurer, seen) = CellMeasurer::new(10.0);
+        let (measurer, seen) = CellMeasurer::build(10.0);
         let mut rt = Runtime::with_text(
             (),
             view,

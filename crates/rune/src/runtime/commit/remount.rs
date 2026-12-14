@@ -120,6 +120,7 @@ fn items_plan_unchanged(
 }
 
 impl Measurement<'_> {
+    #[cfg(test)]
     pub(in crate::runtime) fn remount_virtuals(
         self,
         text: &mut TextSystem,

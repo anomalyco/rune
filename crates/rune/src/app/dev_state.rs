@@ -155,23 +155,6 @@ impl<S: 'static> crate::App<S> {
     }
 }
 
-#[cfg(feature = "hot")]
-impl<S> DevState<S> {
-    /// Runs an in-memory `save -> rebuild -> restore` transition for live `cdylib` hot reload
-    /// when a reloaded library changes its state schema hash, keeping the window and GPU device
-    /// alive. Payloads exceeding [`MAX_RAW_BYTES`] are dropped safely without calling `restore`.
-    pub(crate) fn migrate_in_memory(&self, state: &mut S, rebuild: impl FnOnce(&mut S)) -> usize {
-        let bytes = self.save(state);
-        rebuild(state);
-        if bytes.len() > MAX_RAW_BYTES {
-            return 0;
-        }
-        let len = bytes.len();
-        self.restore(state, bytes);
-        len
-    }
-}
-
 /// Encodes one or more keyed window snapshots into the integrity-checked desktop handoff envelope.
 ///
 /// Returns `None` when `entries` is empty, exceeds entry/key limits, or exceeds the 3 MiB raw

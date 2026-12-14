@@ -264,4 +264,12 @@ impl PageStack {
         changed |= self.pump();
         changed
     }
+
+    /// Replaces the stack with the initial windows from `App::run` or `run_windows`.
+    /// The first window becomes the root page (slot `0`); any additional windows from
+    /// `App::window` or the factory are registered behind or above it according to visibility.
+    #[cfg(test)]
+    pub(crate) fn set_initial(&mut self, specs: Vec<AnyWindowSpec>) {
+        self.set_initial_with_saved_state(specs, None);
+    }
 }

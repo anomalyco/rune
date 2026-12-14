@@ -178,7 +178,7 @@ impl PageEntry {
             on_frame_drawn,
             frame_reports,
             observability,
-            #[cfg(any(target_os = "android", test))]
+            #[cfg(target_os = "android")]
             gpu_telemetry: None,
             saved_state,
             saved_state_delivered: false,
@@ -308,7 +308,7 @@ impl PageEntry {
             on_frame_drawn,
             frame_reports,
             observability,
-            #[cfg(any(target_os = "android", test))]
+            #[cfg(target_os = "android")]
             gpu_telemetry: None,
             saved_state: crate::app::SavedStateHooks::default(),
             saved_state_delivered: false,
@@ -400,7 +400,7 @@ pub(super) struct TypedPage<S: 'static> {
     pub(super) on_frame_drawn: Option<crate::frame::encoded::OnFrameDrawn<S>>,
     pub(super) frame_reports: crate::frame::encoded::FrameReports,
     pub(super) observability: crate::frame::stage::HostObservability,
-    #[cfg(any(target_os = "android", test))]
+    #[cfg(target_os = "android")]
     pub(super) gpu_telemetry: Option<Box<crate::platform::android::surface::AndroidGpuTelemetry>>,
     pub(super) saved_state: crate::app::SavedStateHooks<S>,
     pub(super) saved_state_delivered: bool,

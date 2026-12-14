@@ -137,8 +137,6 @@ fn part_a_direct_unmount_prunes_all_sub_node_kinds_and_keeps_kept_boxes() {
 
         let plain_el = super::super::element_id(plain_nid);
         let heading_el = super::super::element_id(heading_nid);
-        let link_el = super::super::element_id(link_nid);
-        let icon_el = super::super::element_id(icon_nid);
         let panel_lbox = super::super::lines_box_id(panel_long_nid);
         let kept_lbox = super::super::lines_box_id(kept_long_nid);
 
@@ -335,7 +333,7 @@ fn part_b1_step1_flags_can_focus_and_scroll_enter_parity() {
                 n.key
             );
             anc_disabled[i] = a_dis || n.focus.disabled;
-            anc_invisible[i] = a_inv || n.inert() || !(n.vis.opacity > 0.0);
+            anc_invisible[i] = a_inv || n.inert() || !matches!(n.vis.opacity.partial_cmp(&0.0), Some(std::cmp::Ordering::Greater));
             anc_exiting[i] = a_ext || is_ex;
         }
     };
