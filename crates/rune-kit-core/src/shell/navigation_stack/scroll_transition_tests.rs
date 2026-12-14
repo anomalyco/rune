@@ -14,11 +14,12 @@ enum Route {
 struct ScrollApp {
     nav: NavigationStackState<Route>,
     direction: Direction,
+    pointer_edge_swipe: bool,
 }
 
 impl ScrollApp {
     fn new(direction: Direction) -> Self {
-        Self { nav: NavigationStackState::new(Route::Home), direction }
+        Self { nav: NavigationStackState::new(Route::Home), direction, pointer_edge_swipe: false }
     }
 }
 
@@ -40,6 +41,7 @@ fn scroll_view(s: &ScrollApp, cx: &mut Cx<ScrollApp>) -> El {
     NavigationStack::new("nav", &s.nav)
         .with_cx(cx)
         .direction(s.direction)
+        .pointer_edge_swipe(s.pointer_edge_swipe)
         .page(|r| match r {
             Route::Home => NavigationPage::new("home", "Home", scrollable_list("home-vp", 40, 40.0)),
             Route::Detail(n) => NavigationPage::new(
@@ -82,7 +84,8 @@ fn push_and_settled_pop_preserve_scroll_and_slide_smoothly_from_first_frame() {
     rt.frame(0.0);
     assert!((scroll_y(&rt, "home-vp") - 260.0).abs() < 1.0);
 
-    // Push Detail(1): frame 1 springs Detail(1) inward from width and Home toward underlay parallax.
+    // Push Detail(1): frame 1 mounts at x = width while underlay glides toward parallax;
+    // frame 2 releases the live-only spring inward with zero extra commits.
     rt.update(|s, tx| drop(s.nav.push_at(Route::Detail(1), tx.clock())));
     rt.frame(1.0 / 60.0);
     assert!(matches!(rt.state.nav.phase(), NavigationPhase::Pushing { .. }));
@@ -92,16 +95,25 @@ fn push_and_settled_pop_preserve_scroll_and_slide_smoothly_from_first_frame() {
         scroll_y(&rt, "home-vp")
     );
     let rest = page_offsets(0.0, 400.0, rt.state.nav.swipe_config(), false);
-    let detail_push_x1 = presented_x(&rt, "nav-page-detail-1");
+    let detail_push_x0 = presented_x(&rt, "nav-page-detail-1");
     let home_push_x1 = presented_x(&rt, "nav-page-home");
     assert!(
-        detail_push_x1 > 20.0 && detail_push_x1 < 399.0,
-        "pushed page must spring inward from width on frame 1, got {detail_push_x1}"
+        (detail_push_x0 - 400.0).abs() < 1.0,
+        "pushed page must mount snapped at incoming edge width (400), got {detail_push_x0}"
     );
     assert!(
         home_push_x1 < -0.5 && home_push_x1 > rest.underlay_x - 1.0,
         "underlay must glide toward parallax ({}) on frame 1, got {home_push_x1}",
         rest.underlay_x
+    );
+
+    let commits_after_push = rt.stats.commits;
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.stats.commits, commits_after_push, "push spring release must stay live_only");
+    let detail_push_x1 = presented_x(&rt, "nav-page-detail-1");
+    assert!(
+        detail_push_x1 > 20.0 && detail_push_x1 < 399.0,
+        "pushed page must spring inward from width on its Live track, got {detail_push_x1}"
     );
 
     // Settle push to Idle: covered Home stays hidden with scroll preserved and excluded from a11y.
@@ -249,11 +261,11 @@ fn rtl_push_and_settled_pop_preserve_scroll_and_mirrored_slide_direction() {
     rt.update(|s, tx| drop(s.nav.push_at(Route::Detail(2), tx.clock())));
     rt.frame(1.0 / 60.0);
     let rest = page_offsets(0.0, 400.0, rt.state.nav.swipe_config(), true);
-    let detail_x1 = presented_x(&rt, "nav-page-detail-2");
+    let detail_x0 = presented_x(&rt, "nav-page-detail-2");
     let home_x1 = presented_x(&rt, "nav-page-home");
     assert!(
-        detail_x1 < -20.0 && detail_x1 > -399.0,
-        "RTL pushed page enters from -width toward 0, got {detail_x1}"
+        (detail_x0 + 400.0).abs() < 1.0,
+        "RTL pushed page starts snapped at -width (-400), got {detail_x0}"
     );
     assert!(
         home_x1 > 0.5 && home_x1 < rest.underlay_x + 1.0,
@@ -261,6 +273,13 @@ fn rtl_push_and_settled_pop_preserve_scroll_and_mirrored_slide_direction() {
         rest.underlay_x
     );
     assert!((scroll_y(&rt, "home-vp") - 200.0).abs() < 1.0);
+
+    rt.frame(1.0 / 60.0);
+    let detail_x1 = presented_x(&rt, "nav-page-detail-2");
+    assert!(
+        detail_x1 < -20.0 && detail_x1 > -399.0,
+        "RTL pushed page springs inward from -width toward 0, got {detail_x1}"
+    );
 
     rt.update(|s, tx| {
         assert!(s.nav.poll(tx.clock() + 10.0));
@@ -348,6 +367,7 @@ fn fit_content_keeps_covered_scroll_and_contributes_zero_hidden_height() {
     // Push taller step and settle: covered Short adds zero height and retains scroll offset.
     rt.update(|s, tx| drop(s.nav.push_at(Step::Tall, tx.clock())));
     rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
     rt.update(|s, tx| {
         assert!(s.nav.poll(tx.clock() + 10.0));
     });
@@ -390,42 +410,48 @@ fn fit_content_keeps_covered_scroll_and_contributes_zero_hidden_height() {
 }
 
 #[test]
-fn mid_push_pop_reversal_preserves_scroll_and_x_continuity() {
+fn mid_push_pop_reversal_uses_single_live_track_with_zero_double_offset_jump() {
     let mut rt = Runtime::new(ScrollApp::new(Direction::Ltr), scroll_view, (400.0, 600.0), Env::new(true, 1.0));
     settle(&mut rt);
 
     rt.update(|_, tx| tx.scroll_to_instant("home-vp", 0.0, 240.0));
     rt.frame(0.0);
 
-    // Push Detail(3) and step partway through the entrance slide.
+    // Push Detail(3): frame 1 mounts at 400; frame 2 springs partway inward on the single Live track.
     rt.update(|s, tx| drop(s.nav.push_at(Route::Detail(3), tx.clock())));
-    rt.frame(0.05);
+    rt.frame(1.0 / 60.0);
+    rt.frame(0.08);
     let detail_mid = presented_x(&rt, "nav-page-detail-3");
     let home_mid = presented_x(&rt, "nav-page-home");
     assert!(detail_mid > 20.0 && detail_mid < 380.0, "mid-push detail x: {detail_mid}");
     assert!(home_mid < -2.0 && home_mid > -118.0, "mid-push home x: {home_mid}");
 
-    // Immediately pop mid-push: both pages continue smoothly from mid-flight without teleporting.
+    // Pop mid-push and inspect at dt = 0: zero double-offset jump on reversal commit.
     rt.update(|s, tx| drop(s.nav.pop_at(tx.clock())));
-    rt.frame(1.0 / 60.0);
+    rt.frame(0.0);
     assert!(matches!(rt.state.nav.phase(), NavigationPhase::Popping { .. }));
-    let detail_rev1 = presented_x(&rt, "nav-page-detail-3");
-    let home_rev1 = presented_x(&rt, "nav-page-home");
+    let detail_at_reversal = presented_x(&rt, "nav-page-detail-3");
+    let home_at_reversal = presented_x(&rt, "nav-page-home");
     assert!(
-        detail_rev1 > 10.0 && detail_rev1 < 390.0 && (detail_rev1 - detail_mid).abs() < 120.0,
-        "mid-push reversal must continue from x={detail_mid} without teleporting, got {detail_rev1}"
+        (detail_at_reversal - detail_mid).abs() < 0.5,
+        "mid-push pop commit must preserve exact x={detail_mid} without double-offset jump, got {detail_at_reversal}"
     );
     assert!(
-        home_rev1 < -0.5 && home_rev1 > -119.5,
-        "mid-push reversal must keep home in-flight from x={home_mid}, got {home_rev1}"
+        (home_at_reversal - home_mid).abs() < 0.5,
+        "mid-push pop commit must preserve exact home x={home_mid}, got {home_at_reversal}"
     );
     assert!((scroll_y(&rt, "home-vp") - 240.0).abs() < 1.0);
 
-    rt.frame(0.12);
+    // Stepping forward turns the single spring smoothly outward toward width and Home back toward 0.
+    rt.frame(1.0 / 60.0);
+    let detail_rev1 = presented_x(&rt, "nav-page-detail-3");
+    let home_rev1 = presented_x(&rt, "nav-page-home");
+    rt.frame(0.15);
     let detail_rev2 = presented_x(&rt, "nav-page-detail-3");
     let home_rev2 = presented_x(&rt, "nav-page-home");
     assert!(detail_rev2 > detail_rev1, "reversed departing page moves rightward: {detail_rev1} -> {detail_rev2}");
     assert!(home_rev2 > home_rev1, "reversed underlay glides back toward 0: {home_rev1} -> {home_rev2}");
+    assert!((scroll_y(&rt, "home-vp") - 240.0).abs() < 1.0);
 
     rt.update(|s, tx| {
         assert!(s.nav.poll(tx.clock() + 10.0));
@@ -438,70 +464,142 @@ fn mid_push_pop_reversal_preserves_scroll_and_x_continuity() {
 }
 
 #[test]
-fn duplicate_page_keys_and_back_button_keep_distinct_slots_and_scroll() {
+fn duplicate_keys_never_collide_with_authored_suffixes_or_renumber_on_multi_pop() {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum DupRoute {
+        DetailFirst,
+        DetailOne,
+        DetailSecond,
+    }
     struct DupApp {
-        nav: NavigationStackState<Route>,
+        nav: NavigationStackState<DupRoute>,
     }
     fn dup_view(s: &DupApp, cx: &mut Cx<DupApp>) -> El {
         let k = Kit::neutral(true);
         NavigationStack::new("dup", &s.nav)
             .with_cx(cx)
             .page(|r| match r {
-                Route::Home => NavigationPage::new("home", "Home", scrollable_list("home-vp", 40, 40.0)),
-                Route::Detail(n) => NavigationPage::new(
-                    format!("detail-{n}"),
-                    format!("Item {n}"),
-                    scrollable_list(&format!("detail-{n}-vp"), 40, 40.0),
-                )
-                .trailing(Button::new("Act").on_press(|_: &mut DupApp| {}).build(&k).key("dup-act")),
+                DupRoute::DetailFirst => NavigationPage::new("detail", "First", scrollable_list("vp-first", 40, 40.0)),
+                DupRoute::DetailOne => NavigationPage::new("detail-1", "One", scrollable_list("vp-one", 40, 40.0))
+                    .trailing(Button::new("Act").on_press(|_: &mut DupApp| {}).build(&k).key("dup-act")),
+                DupRoute::DetailSecond => NavigationPage::new("detail", "Second", scrollable_list("vp-second", 40, 40.0)),
             })
             .bind(|s: &mut DupApp| &mut s.nav)
             .build(&k)
     }
 
     let mut rt = Runtime::new(
-        DupApp { nav: NavigationStackState::new(Route::Home) },
+        DupApp { nav: NavigationStackState::new(DupRoute::DetailFirst) },
         dup_view,
         (400.0, 600.0),
         Env::new(true, 1.0),
     );
     settle(&mut rt);
 
-    rt.update(|_, tx| tx.scroll_to_instant("home-vp", 0.0, 210.0));
+    // 1. Scroll first "detail", push authored "detail-1", scroll it, then push a second "detail".
+    rt.update(|_, tx| tx.scroll_to_instant("vp-first", 0.0, 210.0));
     rt.frame(0.0);
-
-    // Push first Detail(1), settle, and scroll it.
     rt.update(|s, tx| {
-        drop(s.nav.push_at(Route::Detail(1), tx.clock()));
+        drop(s.nav.push_at(DupRoute::DetailOne, tx.clock()));
         s.nav.settle();
     });
     settle(&mut rt);
-    rt.update(|_, tx| tx.scroll_to_instant("detail-1-vp", 0.0, 130.0));
+    rt.update(|_, tx| tx.scroll_to_instant("vp-one", 0.0, 140.0));
     rt.frame(0.0);
 
-    // Push a second simultaneous Detail(1): receives disambiguated slot key `dup-page-detail-1-1`.
     rt.update(|s, tx| {
-        drop(s.nav.push_at(Route::Detail(1), tx.clock()));
+        drop(s.nav.push_at(DupRoute::DetailSecond, tx.clock()));
         s.nav.settle();
     });
     settle(&mut rt);
-    assert!(presented_x(&rt, "dup-page-detail-1-1").abs() < 0.5);
+    rt.update(|_, tx| tx.scroll_to_instant("vp-second", 0.0, 95.0));
+    rt.frame(0.0);
 
-    // Click back button: top duplicate slides out while first Detail(1) glides back with scroll intact.
-    rt.click("dup-back");
+    // All three simultaneous slots have distinct keys (no collision between "detail" #2 and "detail-1").
+    assert!(presented_x(&rt, "dup-page-dup#1-detail").abs() < 0.5);
+    assert_eq!(rt.presented("dup-page-detail").map(|(r, _)| r), Some([0.0; 4]));
+    assert_eq!(rt.presented("dup-page-detail-1").map(|(r, _)| r), Some([0.0; 4]));
+    assert!((scroll_y(&rt, "vp-first") - 210.0).abs() < 1.0);
+    assert!((scroll_y(&rt, "vp-one") - 140.0).abs() < 1.0);
+    assert!((scroll_y(&rt, "vp-second") - 95.0).abs() < 1.0);
+
+    // 2. Multi-page pop_to_root: departing second "detail" keeps its own `dup-page-dup#1-detail`
+    //    slot key (never renumbered to `dup-page-detail`), slides out from 0, and first "detail"
+    //    glides in from parallax with scroll intact.
+    rt.update(|s, tx| drop(s.nav.pop_to_root_at(tx.clock())));
+    rt.frame(1.0 / 60.0);
     assert!(matches!(rt.state.nav.phase(), NavigationPhase::Popping { .. }));
-    let dep_x1 = presented_x(&rt, "dup-page-detail-1-1");
-    let rev_x1 = presented_x(&rt, "dup-page-detail-1");
-    assert!(dep_x1 > 0.5 && dep_x1 < 380.0, "departing duplicate slides out: {dep_x1}");
-    assert!(rev_x1 < -1.0, "lower duplicate glides in from underlay parallax: {rev_x1}");
+    assert!(rt.presented("dup-page-detail-1").is_none(), "intermediate popped page unmounts");
+    let dep_x1 = presented_x(&rt, "dup-page-dup#1-detail");
+    let rev_x1 = presented_x(&rt, "dup-page-detail");
+    assert!(dep_x1 > 0.5 && dep_x1 < 380.0, "departing duplicate slides out from 0: {dep_x1}");
+    assert!(rev_x1 < -1.0, "first detail glides back from parallax: {rev_x1}");
+    assert!((scroll_y(&rt, "vp-first") - 210.0).abs() < 1.0);
+    assert!((scroll_y(&rt, "vp-second") - 95.0).abs() < 1.0);
 
     rt.update(|s, tx| {
         assert!(s.nav.poll(tx.clock() + 10.0));
     });
     rt.settle_all();
     rt.frame(1.0 / 60.0);
-    assert!(rt.presented("dup-page-detail-1-1").is_none());
-    assert!(presented_x(&rt, "dup-page-detail-1").abs() < 0.5);
-    assert!((scroll_y(&rt, "detail-1-vp") - 130.0).abs() < 1.0);
-    assert!((scroll_y(&rt, "home-vp") - 210.0).abs() < 1.0);
+    assert!(rt.presented("dup-page-dup#1-detail").is_none());
+    assert!(presented_x(&rt, "dup-page-detail").abs() < 0.5);
+    assert!((scroll_y(&rt, "vp-first") - 210.0).abs() < 1.0);
+}
+
+#[test]
+fn pointer_edge_swipe_strip_uses_full_stack_width_not_24pt_strip() {
+    let mut app = ScrollApp::new(Direction::Ltr);
+    app.pointer_edge_swipe = true;
+    let mut rt = Runtime::new(app, scroll_view, (390.0, 640.0), Env::new(true, 1.0));
+    settle(&mut rt);
+
+    rt.update(|_, tx| tx.scroll_to_instant("home-vp", 0.0, 175.0));
+    rt.frame(0.0);
+    rt.update(|s, tx| {
+        drop(s.nav.push_at(Route::Detail(1), tx.clock()));
+        s.nav.settle();
+    });
+    settle(&mut rt);
+
+    let (strip_rect, _) = rt.presented("nav-edge-strip").expect("24-pt pointer edge strip");
+    assert!((strip_rect[2] - 24.0).abs() < 0.5, "strip width is 24 pt, got {}", strip_rect[2]);
+
+    // Begin dragging on the 24-pt strip and move 16 pt: progress must divide by 390 pt, not 24 pt.
+    rt.pointer_down(10.0, 320.0);
+    rt.frame(0.0);
+    rt.pointer_move(26.0, 320.0);
+    rt.frame(0.3);
+    assert!(rt.state.nav.is_swiping(), "pointer edge strip drag entered Swiping phase");
+    assert!(
+        rt.state.nav.swipe_progress() < 0.10,
+        "16 pt drag on 390 pt stack must have progress < 0.10 (not 16/24 = 0.67), got {}",
+        rt.state.nav.swipe_progress()
+    );
+
+    // Drag across 200 pt (> 35% of 390 pt) and release to commit dismissal across the full 390 pt.
+    rt.pointer_move(210.0, 320.0);
+    rt.frame(0.3);
+    let mid_drag_x = presented_x(&rt, "nav-page-detail-1");
+    assert!(mid_drag_x > 180.0, "drag tracks full 200 pt travel (not clamped to 24 pt), got {mid_drag_x}");
+    assert!(
+        (rt.state.nav.swipe_progress() - (200.0 / 390.0)).abs() < 0.05,
+        "progress tracks full 390 pt width: {}",
+        rt.state.nav.swipe_progress()
+    );
+
+    rt.pointer_up(210.0, 320.0);
+    rt.frame(1.0 / 60.0);
+    assert!(matches!(rt.state.nav.phase(), NavigationPhase::Popping { .. }));
+
+    // Let the departure spring settle while Popping stays mounted: it must approach 390 pt, not 24 pt.
+    for _ in 0..30 {
+        rt.frame(1.0 / 60.0);
+    }
+    let dismissed_x = presented_x(&rt, "nav-page-detail-1");
+    assert!(
+        dismissed_x > 350.0,
+        "committed pointer edge swipe must dismiss across full 390 pt width (not 24 pt), got {dismissed_x}"
+    );
+    assert!((scroll_y(&rt, "home-vp") - 175.0).abs() < 1.0);
 }
