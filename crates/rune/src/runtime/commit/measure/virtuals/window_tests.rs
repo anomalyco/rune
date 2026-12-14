@@ -387,7 +387,7 @@ fn frame0_prefix_bootstrap_skips_heterogeneous_heights_and_hydrates_lazy_lists_a
             if i == COUNT - 1 {
                 12.0
             } else {
-                20.0 + (i % 5) as f32 * 10.0
+                20.0 + (i % 5) as f64 * 10.0
             }
         })
         .sum();
