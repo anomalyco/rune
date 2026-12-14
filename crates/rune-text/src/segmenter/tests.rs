@@ -1,5 +1,5 @@
 //! Unit tests for platform segmenter helpers and Windows lazy-loader state machine
-//! (cross-platform), macOS `libicucore` delegation (`#[cfg(target_os = "macos")]`), and Windows
+//! (cross-platform), Apple `libicucore` delegation (`#[cfg(target_vendor = "apple")]`), and Windows
 //! `icu.dll` delegation (`#[cfg(target_os = "windows")]`).
 
 use super::*;
@@ -769,7 +769,7 @@ fn manifest_omits_windows_baked_line_dictionaries_by_default() {
     );
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 mod macos_live {
     use super::*;
 

@@ -65,7 +65,7 @@ fn line_breaks_respect_span_and_no_wrap_ranges() {
 #[test]
 fn southeast_asian_line_breaks_match_parley_dictionaries() {
     #[cfg(all(
-        any(target_os = "windows", target_os = "macos"),
+        any(target_os = "windows", target_vendor = "apple", target_os = "linux"),
         not(feature = "segmenter-dictionaries"),
     ))]
     crate::segmenter::install();
@@ -89,7 +89,7 @@ fn southeast_asian_line_breaks_match_parley_dictionaries() {
         let pretty_breaks = line_breaks(sample, 0..sample.len(), &[]);
         let parley_breaks = parley_soft_breaks(sample);
         if cfg!(feature = "segmenter-dictionaries")
-            || cfg!(not(target_os = "windows"))
+            || cfg!(not(any(target_os = "windows", target_os = "linux")))
             || !parley_breaks.is_empty()
         {
             assert!(
