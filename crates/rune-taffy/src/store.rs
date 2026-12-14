@@ -102,6 +102,7 @@ pub struct LayoutStore {
     /// Whether to retain `DetailedGridInfo` for grids without out-of-flow children (inspector opt-in).
     pub(crate) retain_grid_info: bool,
     resolved_insets: KeyMap<[f32; 4]>,
+    pub(crate) scroll_cull_targets: Vec<crate::flex::cull::ScrollCullTarget>,
     pub(crate) scratch: SolverScratch,
     phase: CommitPhase,
     commit_gen: u32,
@@ -140,6 +141,7 @@ impl LayoutStore {
             grid_infos: KeyMap::default(),
             retain_grid_info: false,
             resolved_insets: KeyMap::default(),
+            scroll_cull_targets: Vec::new(),
             scratch: SolverScratch::new(),
             phase: CommitPhase::BetweenCommits,
             commit_gen: 0,
@@ -546,6 +548,47 @@ impl LayoutStore {
                 break;
             }
         }
+    }
+
+    /// Clears `id`'s own layout cache without dirtying ancestors, used when deferring an
+    /// offscreen definite-height row so its next entry into the active window solves cleanly.
+    #[inline]
+    pub fn clear_slot_cache(&mut self, id: SlotId) {
+        let Self {
+            slots,
+            cache_overflows,
+            ..
+        } = self;
+        if let Some(slot) = slots.get_mut(id.0 as usize) {
+            slot.cache.clear(&mut slot.cache_overflow, cache_overflows);
+        }
+    }
+
+    /// Installs active offscreen scroll-cull targets for the upcoming layout solve.
+    #[inline]
+    pub fn set_scroll_cull_targets(
+        &mut self,
+        targets: Vec<crate::flex::cull::ScrollCullTarget>,
+    ) {
+        self.scroll_cull_targets = targets;
+    }
+
+    /// Reads the currently armed scroll-cull targets and their solve outcomes.
+    #[inline]
+    pub fn scroll_cull_targets(&self) -> &[crate::flex::cull::ScrollCullTarget] {
+        &self.scroll_cull_targets
+    }
+
+    /// Takes and clears the armed scroll-cull targets after layout completes.
+    #[inline]
+    pub fn take_scroll_cull_targets(&mut self) -> Vec<crate::flex::cull::ScrollCullTarget> {
+        core::mem::take(&mut self.scroll_cull_targets)
+    }
+
+    /// Clears all armed scroll-cull targets.
+    #[inline]
+    pub fn clear_scroll_cull_targets(&mut self) {
+        self.scroll_cull_targets.clear();
     }
 
     /// Clears every live slot's layout cache (e.g. when switching font families).

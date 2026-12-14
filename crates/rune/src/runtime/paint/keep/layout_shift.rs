@@ -707,7 +707,7 @@ impl RuntimeCore {
             let cull = [sr[0] - 2.0, sr[1] - 2.0, sr[2] + 2.0, sr[3] + 2.0];
             let mut bounds = shift::union_bounds(cull, rect_pt.map(|v| v * s));
             if in_scroll { (bounds[1], bounds[3]) = (bounds[1] - 1.0, bounds[3] + 1.0); }
-            let (has_tf, waiting) = (n.text().is_some_and(|t| t.truncate_fade || t.cold.live.is_some()), matches!(n.text_layout(), Some(TextLayout::Paragraphs(p)) if p.waiting()));
+            let (has_tf, waiting) = (n.text().is_some_and(|t| t.truncate_fade || t.cold.live.is_some()), n.deferred_offscreen() || matches!(n.text_layout(), Some(TextLayout::Paragraphs(p)) if p.waiting()));
             let flags = shift::SHIFT_OFF | if !waiting { shift::SHIFT_VIS } else { 0 } | if has_tf || n.text().is_some_and(|t| t.truncate) { shift::INNER_CLIP } else { 0 } | if has_tf { shift::HAS_TEXT_FADE } else { 0 };
             let lv = !waiting && n.vis.cutouts.is_empty() && n.vis.clip.is_none_or(|f| f == [0.0; 4]) && n.vis.grid.is_none()
                 && n.vis.clip_radius.is_none() && n.vis.clip_corners.is_none() && !n.cold.get().is_some_and(|c| c.help_open)

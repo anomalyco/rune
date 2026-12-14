@@ -468,6 +468,9 @@ pub(in crate::runtime) fn unchanged_node_resting(
         return false;
     }
     let n = &nodes[i];
+    if o.deferred_offscreen() != n.deferred_offscreen() {
+        return false;
+    }
     let plain_cold = |nd: &Node| {
         nd.cold.get().is_none_or(|c| {
             c.transition.is_none()

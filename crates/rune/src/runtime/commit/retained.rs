@@ -684,6 +684,7 @@ impl Measurement<'_> {
             root_authored_height: None,
             retained_rebuilt,
             retained_region_reads,
+            eager_scroll_culls: self.eager_scroll_culls.take(),
             virtual_splice_rollback: self.splice_undo.take().map(Box::new),
             #[cfg(debug_assertions)]
             retained_snapshots,

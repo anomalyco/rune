@@ -72,6 +72,11 @@ mod prepare;
 pub(super) mod apply;
 pub(super) mod apply_scratch;
 mod device;
+pub(super) mod eager_scroll_cull;
+#[cfg(test)]
+mod eager_scroll_cull_edge_tests;
+#[cfg(test)]
+mod eager_scroll_cull_tests;
 mod fired;
 mod measurement;
 pub(super) mod flatten;
@@ -167,6 +172,7 @@ pub(crate) struct CommitState {
     pub(crate) defaults: cx::ViewDefaults,
     pub(in crate::runtime) reuse: relayout::Reuse,
     pub(in crate::runtime) layout: LayoutEngine,
+    pub(in crate::runtime) eager_scroll_cull: eager_scroll_cull::EagerScrollCullState,
     gauges: parked_virtuals::CommitGauges,
     pub(in crate::runtime) memo: crate::memo::MemoCache,
     pub(in crate::runtime) a11y_reused: memo_reuse::A11yReusedTracker,
@@ -223,6 +229,7 @@ impl CommitState {
     pub(in crate::runtime) fn new() -> Self {
         Self {
             layout: LayoutEngine::new(),
+            eager_scroll_cull: eager_scroll_cull::EagerScrollCullState::default(),
             gauges: parked_virtuals::CommitGauges::new(),
             memo: Default::default(),
             a11y_reused: Default::default(),
@@ -385,6 +392,7 @@ impl CommitState {
             .saturating_add(self.apply_scratch.estimated_bytes())
             .saturating_add(self.layout_seen.estimated_bytes())
             .saturating_add(self.a11y_reused.heap_bytes())
+            .saturating_add(self.eager_scroll_cull.estimated_bytes())
     }
 
     /// Estimated retained CPU heap bytes across layout arenas and mounted/parked virtual lists.
@@ -433,6 +441,7 @@ impl CommitState {
     fn shrink_tables(&mut self) {
         use crate::runtime::rest::{shrink_map, shrink_set};
         self.apply_scratch.rest();
+        self.eager_scroll_cull.shrink();
         self.layout_seen.shrink_tables();
         self.layout_fired.rest();
         self.screen_fired.rest();
@@ -575,7 +584,7 @@ impl CommitState {
     }
 }
 
-pub(super) use measure::{Measured, unwrapped_width};
+pub(super) use measure::Measured;
 pub(super) use measurement::Measurement;
 use fired::Fired;
 

@@ -222,6 +222,7 @@ pub(super) fn note_painted(rt: &mut RuntimeCore, i: usize, info: ShiftNode, shap
         && (!has_round || (info.visible && snapped_grid))
         && n.vis.grid.is_none() && !(rt.paint.native_dot_cycles && n.vis.cold.get().is_some_and(|c| c.dot_cycle.is_some()))
         && !n.cold.get().is_some_and(|c| c.help_open)
+        && !n.deferred_offscreen()
         && !matches!(n.text_layout(), Some(TextLayout::Paragraphs(p)) if p.waiting());
     let shift_off = common_ok
         && !info.isolate

@@ -118,6 +118,10 @@ impl RuntimeCore {
         let mut m = measurement!(self, {
             app,
             a11y_active: false,
+            selection_active: false,
+            eager_scroll_cull_disabled: false,
+            prev_eager_culls: &[],
+            eager_scroll_culls: None,
             a11y_view: None,
             view_reads: None,
             viewport: size,

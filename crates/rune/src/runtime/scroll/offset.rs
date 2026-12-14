@@ -154,6 +154,7 @@ impl RuntimeCore {
         for r in requests {
             any_hand |= r.hand;
             if r.anchor != ScrollKeyAnchor::None {
+                self.materialize_deferred_for_reveal(None, &r.key, None);
                 let Some((i, raw_to)) = self.anchor_offset(&r.key, r.y.unwrap_or(0.0), r.anchor) else { continue };
                 let max = self.scroll.scrolls.get(&self.tree.nodes[i].id).map_or(0.0, |st| st.max);
                 let to = self.snap_offset_target(i, false, raw_to, max);
@@ -295,6 +296,7 @@ impl RuntimeCore {
             }
             self.scroll.apply_jumps(&self.tree.nodes, self.clock, &jumps, &mut hand_moved);
         }
+        self.materialize_eager_scroll_culls();
         for &(id, _, _, _, _) in &jumps {
             self.paint.pixel_snap.snap_rigid(id);
         }

@@ -473,6 +473,7 @@ pub(super) fn rect(r: [f32; 4], shift: [f64; 2]) -> AkRect {
 /// On the first activation while the last frame is out of date or unbuilt, record that one
 /// covered wake must build the view once so the initial tree is current.
 pub(crate) fn activate(host: &mut SemanticHost<'_>, name: &str) {
+    host.materialize_eager_scroll_culls();
     let view = host.view();
     let first = view.a11y().is_none();
     let stale = view.needs_commit() || view.commits() == 0;

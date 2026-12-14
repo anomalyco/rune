@@ -369,6 +369,9 @@ impl UntouchedScan {
         if node_has_external_layout_dep(n) {
             self.has_external_dep = true;
         }
+        if n.deferred_offscreen() {
+            return;
+        }
         if let Some(spec) = n.text_spec() {
             if n.text_epoch() != self.text_epoch {
                 self.has_external_dep = true;

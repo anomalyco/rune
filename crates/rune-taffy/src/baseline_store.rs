@@ -454,6 +454,34 @@ impl BaselineLayoutStore {
         drop(self.tree.mark_dirty(tid));
     }
 
+    #[inline]
+    pub fn has_cached_layout(&self, _id: SlotId) -> bool {
+        false
+    }
+
+    #[inline]
+    pub fn clear_slot_cache(&mut self, _id: SlotId) {}
+
+    #[inline]
+    pub fn set_scroll_cull_targets(
+        &mut self,
+        _targets: Vec<crate::flex::cull::ScrollCullTarget>,
+    ) {
+    }
+
+    #[inline]
+    pub fn scroll_cull_targets(&self) -> &[crate::flex::cull::ScrollCullTarget] {
+        &[]
+    }
+
+    #[inline]
+    pub fn take_scroll_cull_targets(&mut self) -> Vec<crate::flex::cull::ScrollCullTarget> {
+        Vec::new()
+    }
+
+    #[inline]
+    pub fn clear_scroll_cull_targets(&mut self) {}
+
     pub fn mark_all_dirty(&mut self) {
         for s in self.slots.iter().flatten() {
             if s.measure.is_some() {

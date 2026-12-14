@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 mod align;
+pub(crate) mod cull;
 mod sizing;
 
 use align::{
@@ -167,6 +168,41 @@ where
     let known_dimensions_are_definite = inputs
         .known_dimensions_are_definite
         .zip_map(known_dimensions, |is_def, known| is_def || known.is_none());
+
+    if !view.store.scroll_cull_targets.is_empty() {
+        if run_mode == RunMode::PerformLayout
+            && let Some(vp_h) = styled_based_known_dimensions.height
+        {
+            cull::note_viewport_height(
+                &mut view.store.scroll_cull_targets,
+                node,
+                vp_h,
+                padding.top + border.top,
+            );
+        }
+        let node_slot = crate::store::SlotId::from_taffy(node);
+        if let Some(target_idx) = view
+            .store
+            .scroll_cull_targets
+            .iter()
+            .position(|t| t.list_slot == node_slot)
+            && let Some(mut output) = cull::try_compute_culled_column_layout(
+                view,
+                node,
+                LayoutInput {
+                    known_dimensions: styled_based_known_dimensions,
+                    known_dimensions_are_definite,
+                    ..inputs
+                },
+                target_idx,
+            )
+        {
+            if contain.suppresses_baseline() {
+                output.baselines = Baselines::NONE;
+            }
+            return output;
+        }
+    }
 
     let item_base = view.store.scratch.flex_items.len();
     let line_base = view.store.scratch.flex_lines.len();

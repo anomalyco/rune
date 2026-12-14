@@ -152,6 +152,7 @@ impl RuntimeCore {
             };
         }
         if self.verify_armed_virtual_window_live(&armed, Some((sx, sim_y))).is_err()
+            || self.commit.eager_scroll_cull.needs_materialize_at(armed.root_node, sim_y as f32)
             || !self.viewport_allows_pose_only_scroll(armed.root_node)
             || !armed.painted_coverage.covers_scroll_offset(
                 rune_motion::Vec2::new(sx as f32, sim_y as f32),

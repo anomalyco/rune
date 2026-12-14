@@ -145,6 +145,7 @@ impl CommitState {
         if new_n.id != old_n.id
             || new_n.local != old_n.local
             || new_n.hidden() != old_n.hidden()
+            || new_n.deferred_offscreen() != old_n.deferred_offscreen()
             || old_n.group_fade()
             || new_n.vis_flags.ride_trailing()
         {

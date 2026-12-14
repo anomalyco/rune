@@ -228,6 +228,8 @@ impl Node {
     #[inline(always)] pub(in crate::runtime) fn clear_commit_marks(&mut self) { self.flags.clear_commit_marks(); }
     #[inline(always)] pub(in crate::runtime) const fn freeze_while_selected(&self) -> bool { self.flags.has(NodeFlags::FREEZE_WHILE_SELECTED) }
     #[inline(always)] pub(in crate::runtime) const fn in_secure(&self) -> bool { self.flags.has(NodeFlags::IN_SECURE) }
+    #[inline(always)] pub(in crate::runtime) const fn deferred_offscreen(&self) -> bool { self.flags.has(NodeFlags::DEFERRED_OFFSCREEN) }
+    #[inline(always)] pub(in crate::runtime) fn set_deferred_offscreen(&mut self, on: bool) { self.flags.set(NodeFlags::DEFERRED_OFFSCREEN, on); }
 
     /// Whether this node is exempt from system Smart Invert ([`Cx::invert_colors`](crate::Cx::invert_colors)):
     /// an explicit [`El::ignores_invert_colors`](crate::El::ignores_invert_colors) wins, else

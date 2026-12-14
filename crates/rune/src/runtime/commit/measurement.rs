@@ -7,6 +7,10 @@ use super::*;
 pub(in crate::runtime) struct Measurement<'a> {
     pub(in crate::runtime) app: &'a dyn ViewDriver,
     pub(in crate::runtime) a11y_active: bool,
+    pub(in crate::runtime) selection_active: bool,
+    pub(in crate::runtime) eager_scroll_cull_disabled: bool,
+    pub(in crate::runtime) prev_eager_culls: &'a [eager_scroll_cull::EagerCullViewport],
+    pub(in crate::runtime) eager_scroll_culls: Option<Vec<eager_scroll_cull::EagerCullViewport>>,
     pub(in crate::runtime) a11y_view: Option<&'a mut Option<bool>>,
     pub(in crate::runtime) view_reads: Option<&'a mut Option<crate::memo::Reads>>,
     pub(in crate::runtime) env: Env,

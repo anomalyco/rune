@@ -347,6 +347,11 @@ impl RuntimeCore {
         };
         self.viewport_root_observers_clean(i, None)
             && self.eligible_virtual_list_for_viewport(i).is_ok()
+            && !self
+                .scroll
+                .scrolls
+                .get(&viewport_id)
+                .is_some_and(|st| self.commit.eager_scroll_cull.needs_materialize_at(viewport_id, st.offset as f32))
     }
 
     /// Checks whether the runtime has zero unrelated pending work so a `PoseOnly` frame may run
