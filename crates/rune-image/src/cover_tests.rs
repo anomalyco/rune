@@ -365,7 +365,7 @@ fn exif_png_jpeg_and_webp_quarter_turn_orientation_applied_before_crop() {
     }
 }
 
-#[cfg(feature = "avif")]
+#[cfg(all(feature = "avif", not(any(target_arch = "arm", all(target_arch = "wasm32", target_os = "unknown")))))]
 #[test]
 fn avif_quarter_turn_orientation_applied_before_crop() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))

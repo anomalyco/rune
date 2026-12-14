@@ -68,7 +68,7 @@ impl AvifOrientation {
     /// Applies this `D4` transform directly to a straight-alpha RGBA8 buffer in pure Rust,
     /// without depending on the optional `image` crate.
     #[cfg_attr(
-        not(any(test, all(feature = "avif", not(all(target_arch = "wasm32", target_os = "unknown"))))),
+        not(any(test, all(feature = "avif", not(any(target_arch = "arm", all(target_arch = "wasm32", target_os = "unknown")))))),
         allow(dead_code)
     )]
     pub(crate) fn apply_rgba(
