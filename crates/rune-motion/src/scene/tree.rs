@@ -174,8 +174,8 @@ impl Scene {
                 match (decode_slot(rn.parent), parent_id) {
                     (None, _) => {
                         let f = rn.frame;
-                        let ox = f64::from(f.x);
-                        let oy = f64::from(f.y);
+                        let ox = 0.0 + f64::from(f.x);
+                        let oy = 0.0 + f64::from(f.y);
                         return Some((Rect::new(ox as f32, oy as f32, f.w, f.h), oy, 0.5));
                     }
                     (Some(SlotRef::Active(ap)), Some(pid)) => {

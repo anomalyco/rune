@@ -351,6 +351,8 @@ pub(super) struct SceneIndex {
     sparse: FxMap<u64, u32>,
     dense_live: usize,
     sparse_min_key: u64,
+    #[cfg(test)]
+    promote_scans: usize,
 }
 
 impl Default for SceneIndex {
@@ -366,6 +368,8 @@ impl SceneIndex {
             sparse: FxMap::default(),
             dense_live: 0,
             sparse_min_key: u64::MAX,
+            #[cfg(test)]
+            promote_scans: 0,
         }
     }
 
@@ -376,7 +380,14 @@ impl SceneIndex {
         } else {
             FxMap::with_capacity_and_hasher(sparse_cap, Default::default())
         };
-        Self { dense, sparse, dense_live: 0, sparse_min_key: u64::MAX }
+        Self {
+            dense,
+            sparse,
+            dense_live: 0,
+            sparse_min_key: u64::MAX,
+            #[cfg(test)]
+            promote_scans: 0,
+        }
     }
 
     #[inline]
@@ -447,20 +458,26 @@ impl SceneIndex {
             }
             let dense_cap = self.dense_cap();
             if idx < dense_cap {
-                if idx == dense_len && (self.sparse.is_empty() || key < self.sparse_min_key) {
-                    self.dense.push(value);
+                if self.sparse.is_empty() || key < self.sparse_min_key {
+                    if idx == dense_len {
+                        self.dense.push(value);
+                    } else {
+                        self.dense.resize(idx + 1, EMPTY);
+                        self.dense[idx] = value;
+                    }
                     self.dense_live += 1;
                     return None;
                 }
-                self.grow_dense_to(idx + 1);
-                let slot = &mut self.dense[idx];
-                let prev = *slot;
-                *slot = value;
-                if prev == EMPTY {
-                    self.dense_live += 1;
-                    return None;
+                if self.grow_dense_geometrically(idx + 1, dense_cap) {
+                    let slot = &mut self.dense[idx];
+                    let prev = *slot;
+                    *slot = value;
+                    if prev == EMPTY {
+                        self.dense_live += 1;
+                        return None;
+                    }
+                    return Some(prev);
                 }
-                return Some(prev);
             }
         }
         let prev = self.sparse.insert(key, value);
@@ -563,17 +580,35 @@ impl SceneIndex {
             .saturating_add(self.sparse.capacity().saturating_mul(core::mem::size_of::<(u64, u32)>() + 1))
     }
 
+    /// Grows `dense` geometrically to cover at least `min_len` (within `dense_cap`) and promotes
+    /// all covered `sparse` keys in one pass. Returns `false` (leaving the key in `sparse`) if
+    /// `dense_cap` cannot accommodate a geometric doubling step, keeping sparse-to-dense promotion
+    /// strictly amortized O(1) even under adversarial interleaved sparse/dense insertions.
     #[inline(never)]
-    fn grow_dense_to(&mut self, new_len: usize) {
-        self.dense.resize(new_len, EMPTY);
-        if !self.sparse.is_empty() && (new_len as u64) > self.sparse_min_key {
-            self.promote_sparse_below(new_len);
+    fn grow_dense_geometrically(&mut self, min_len: usize, dense_cap: usize) -> bool {
+        let doubled = self.dense.len().saturating_mul(2).max(MIN_DENSE_CAP);
+        let target_len = min_len
+            .max(doubled)
+            .checked_next_power_of_two()
+            .unwrap_or(dense_cap)
+            .min(dense_cap);
+        if target_len < doubled {
+            return false;
         }
+        self.dense.resize(target_len, EMPTY);
+        if !self.sparse.is_empty() && (target_len as u64) > self.sparse_min_key {
+            self.promote_sparse_below(target_len);
+        }
+        true
     }
 
     #[cold]
     #[inline(never)]
     fn promote_sparse_below(&mut self, limit: usize) {
+        #[cfg(test)]
+        {
+            self.promote_scans += 1;
+        }
         let mut next_min = u64::MAX;
         let dense = &mut self.dense;
         let dense_live = &mut self.dense_live;

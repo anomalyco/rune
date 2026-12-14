@@ -14,7 +14,7 @@ impl Scene {
             return None;
         }
         match decode_slot(rn.parent) {
-            None => Some((f64::from(rn.frame.x), f64::from(rn.frame.y))),
+            None => Some((0.0 + f64::from(rn.frame.x), 0.0 + f64::from(rn.frame.y))),
             Some(SlotRef::Active(ap)) => {
                 if !self.nodes[ap].last.is_presented() {
                     return None;
@@ -81,8 +81,8 @@ impl Scene {
         }
         match decode_slot(rn.parent) {
             None => {
-                let fx = f64::from(rn.frame.x);
-                let fy = f64::from(rn.frame.y);
+                let fx = 0.0 + f64::from(rn.frame.x);
+                let fy = 0.0 + f64::from(rn.frame.y);
                 Some(RestingPose {
                     origin_x64: fx,
                     origin_y64: fy,

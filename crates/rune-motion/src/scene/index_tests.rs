@@ -313,3 +313,134 @@ fn resting_world_pose_and_child_world_pose_match_eager_across_deep_chains_and_pr
     assert_eq!(lazy.presented(leaf), eager.presented(leaf));
     assert_eq!(lazy.rest(leaf), eager.rest(leaf));
 }
+
+#[test]
+fn scene_index_interleaved_sparse_even_and_dense_odd_ids_promote_geometrically() {
+    const N: u64 = 2_048;
+    const BASE: u64 = 16_384;
+    const LOW: u64 = 4_096;
+    let mut idx = SceneIndex::new();
+
+    // 1. Insert N sparse even IDs well above dense_cap (max 4*N = 8,192 < BASE).
+    for i in 0..N {
+        let k = BASE + i * 2;
+        assert_eq!(idx.insert(k, (k as u32) ^ 0x55AA), None);
+    }
+    assert_eq!(idx.dense.len(), 0);
+    assert_eq!(idx.sparse.len(), N as usize);
+    assert_eq!(idx.promote_scans, 0);
+
+    // 2. Insert LOW sequential IDs (0..LOW) below sparse_min_key (BASE): zero sparse scans.
+    for k in 0..LOW {
+        assert_eq!(idx.insert(k, k as u32), None);
+    }
+    assert_eq!(idx.dense.len(), LOW as usize);
+    assert_eq!(idx.dense_live, LOW as usize);
+    assert_eq!(idx.sparse.len(), N as usize);
+    assert_eq!(idx.promote_scans, 0, "low dense inserts below sparse_min_key must not scan sparse");
+
+    // 3. Insert N intervening odd IDs crossing every sparse even key. Geometric doubling promotes
+    //    covered sparse entries in O(log N) scans rather than O(N^2).
+    for i in 0..N {
+        let k = BASE + i * 2 + 1;
+        assert_eq!(idx.insert(k, (k as u32) ^ 0xAA55), None);
+    }
+    assert!(
+        idx.promote_scans >= 1 && idx.promote_scans <= 16,
+        "expected O(log N) geometric sparse promotions for N={N}, got {}",
+        idx.promote_scans
+    );
+
+    // 4. Adversarial boundary creep: insert sparse even + odd IDs just above current dense_cap
+    //    while dense_cap grows linearly (+4/insert) below 2 * dense.len(). Must not trigger
+    //    repeated O(|sparse|) scans on every insert.
+    const CREEP_BASE: u64 = 33_000;
+    const CREEP_N: u64 = 512;
+    let scans_before_creep = idx.promote_scans;
+    for i in 0..CREEP_N {
+        let even = CREEP_BASE + i * 4;
+        assert_eq!(idx.insert(even, (even as u32) ^ 0x1357), None);
+    }
+    for i in 0..CREEP_N {
+        let odd = CREEP_BASE + i * 4 + 1;
+        assert_eq!(idx.insert(odd, (odd as u32) ^ 0x2468), None);
+    }
+    assert!(
+        idx.promote_scans - scans_before_creep <= 4,
+        "boundary creep must not scan sparse linearly: delta={}",
+        idx.promote_scans - scans_before_creep
+    );
+
+    // Verify exact counts, disjointness, and every lookup across all phases.
+    let expected_total = (LOW + N * 2 + CREEP_N * 2) as usize;
+    assert_eq!(idx.len(), expected_total);
+    assert_eq!(idx.dense_live + idx.sparse.len(), expected_total);
+    for (&sk, _) in &idx.sparse {
+        assert!(
+            sk >= idx.dense.len() as u64,
+            "disjointness violated: sparse key {sk} < dense.len() {}",
+            idx.dense.len()
+        );
+    }
+    for k in 0..LOW {
+        assert_eq!(idx.get(&k).copied(), Some(k as u32));
+    }
+    for i in 0..N {
+        let even = BASE + i * 2;
+        let odd = even + 1;
+        assert_eq!(idx.get(&even).copied(), Some((even as u32) ^ 0x55AA));
+        assert_eq!(idx.get(&odd).copied(), Some((odd as u32) ^ 0xAA55));
+    }
+    for i in 0..CREEP_N {
+        let even = CREEP_BASE + i * 4;
+        let odd = even + 1;
+        assert_eq!(idx.get(&even).copied(), Some((even as u32) ^ 0x1357));
+        assert_eq!(idx.get(&odd).copied(), Some((odd as u32) ^ 0x2468));
+    }
+}
+
+#[test]
+fn resting_root_negative_zero_normalizes_to_positive_zero_bit_identically() {
+    let mut lazy = Scene::new();
+    let mut eager = Scene::new();
+    let id = NodeId(1);
+    let neg_zero_frame = Rect::new(-0.0, -0.0, 40.0, 20.0);
+    lazy.insert_lazy_resting(
+        id,
+        None,
+        None,
+        neg_zero_frame,
+        1.0,
+        Corners::ZERO,
+        Color::TRANSPARENT,
+        None,
+        false,
+        0.0,
+    );
+    eager.insert(id, NodeSpec::new(neg_zero_frame), Mount::Initial);
+    lazy.frame_at(0.0);
+    eager.frame_at(0.0);
+
+    assert_eq!(lazy.exact_x_f64(id).unwrap().to_bits(), eager.exact_x_f64(id).unwrap().to_bits());
+    assert_eq!(lazy.exact_y_f64(id).unwrap().to_bits(), eager.exact_y_f64(id).unwrap().to_bits());
+    assert_eq!(lazy.exact_x_f64(id).unwrap().to_bits(), 0.0f64.to_bits());
+    assert_eq!(lazy.exact_y_f64(id).unwrap().to_bits(), 0.0f64.to_bits());
+
+    let (lr, ly, la) = lazy.exact_scroll_pose(id).unwrap();
+    let (er, ey, ea) = eager.exact_scroll_pose(id).unwrap();
+    assert_eq!(lr.x.to_bits(), er.x.to_bits());
+    assert_eq!(lr.y.to_bits(), er.y.to_bits());
+    assert_eq!(ly.to_bits(), ey.to_bits());
+    assert_eq!(la.to_bits(), ea.to_bits());
+
+    let (cr, cy, ca) = lazy.resting_child_world_pose(id, None, (0.0, 0.0)).unwrap();
+    assert_eq!(cr.x.to_bits(), er.x.to_bits());
+    assert_eq!(cr.y.to_bits(), er.y.to_bits());
+    assert_eq!(cy.to_bits(), ey.to_bits());
+    assert_eq!(ca.to_bits(), ea.to_bits());
+
+    let lp = lazy.presented(id).unwrap();
+    let ep = eager.presented(id).unwrap();
+    assert_eq!(lp.rect.x.to_bits(), ep.rect.x.to_bits());
+    assert_eq!(lp.rect.y.to_bits(), ep.rect.y.to_bits());
+}

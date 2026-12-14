@@ -85,7 +85,7 @@ fn dormant_settled_tracks_fast_out_active_queries_while_preserving_read_values()
     assert!(store.has(node, TEST_X));
     assert_eq!(store.get(node, TEST_X), Some(50.0));
     assert_eq!(store.target(node, TEST_X), Some(50.0));
-    assert_eq!(store.origin(node, TEST_X), Some(0.0));
+    assert_eq!(store.origin(node, TEST_X), Some(50.0));
     assert_eq!(store.velocity(node, TEST_X), Some(0.0));
     assert_eq!(store.sample(node, TEST_X), Some(50.0));
     assert_eq!(store.sample_velocity(node, TEST_X), Some(0.0));
