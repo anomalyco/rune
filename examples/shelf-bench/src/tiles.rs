@@ -10,6 +10,13 @@ pub const ITEM_COUNT: usize = 7_300;
 
 /// Number of distinct procedural RGBA artwork tiles shared across the catalog.
 pub const TILE_POOL_SIZE: usize = 128;
+const _: () = assert!(TILE_POOL_SIZE <= u128::BITS as usize);
+
+/// Bitmask entry for tile `index` in `Catalog::prune_unshown_tiles`.
+#[inline]
+pub const fn tile_mask_bit(index: usize) -> u128 {
+    if index < TILE_POOL_SIZE { 1u128 << index } else { 0 }
+}
 
 /// Category tags assigned deterministically across the 7,300 catalog items.
 pub const TAGS: [&str; 8] = [
@@ -270,13 +277,13 @@ impl Catalog {
         }
     }
 
-    /// Drops cached offscreen/unshown tile handles that still retain un-uploaded CPU RGBA bytes,
-    /// keeping GPU-uploaded visible tiles warm (`with_rgba().is_none()`).
-    pub fn prune_unshown_tiles(&mut self) -> usize {
+    /// Drops cached offscreen/unshown tile handles absent from `visible_mask` via
+    /// `OnceCell::take`, keeping explicitly visible tiles warm even when their CPU RGBA bytes
+    /// remain resident (such as during upload handover or CPU rendering).
+    pub fn prune_unshown_tiles(&mut self, visible_mask: u128) -> usize {
         let mut pruned = 0usize;
-        for cell in &mut self.tiles {
-            if cell.get().is_some_and(|px| px.with_rgba(|_, _, _| ()).is_some()) {
-                let _ = cell.take();
+        for (index, cell) in self.tiles.iter_mut().enumerate() {
+            if (visible_mask & tile_mask_bit(index)) == 0 && cell.take().is_some() {
                 pruned += 1;
             }
         }
@@ -602,35 +609,21 @@ mod tests {
     }
 
     #[test]
-    fn prune_unshown_tiles_drops_unuploaded_cpu_buffers_and_keeps_visible_tiles_warm() {
+    fn prune_unshown_tiles_keeps_explicitly_visible_tiles_even_with_cpu_bytes_and_drops_offscreen() {
         let mut catalog = Catalog::build();
-        let visible = catalog.tile(0).clone();
-        let visible_sig = visible.signature();
-        let (tw, th) = visible.size();
-        let _offscreen = catalog.tile(1);
+        let visible_uploaded_sig = catalog.tile(0).signature();
+        let visible_cpu_sig = catalog.tile(1).signature();
+        let offscreen_sig = catalog.tile(2).signature();
+        assert_eq!(catalog.materialized_tile_count(), 3);
+
+        // Tile 1 still holds CPU RGBA bytes (e.g. CPU renderer or upload handover) yet stays warm
+        // because it is explicitly in `visible_mask`; only offscreen tile 2 is cleared.
+        assert!(catalog.tile(1).with_rgba(|_, _, _| ()).is_some());
+        let visible_mask = tile_mask_bit(0) | tile_mask_bit(1);
+        assert_eq!(catalog.prune_unshown_tiles(visible_mask), 1);
         assert_eq!(catalog.materialized_tile_count(), 2);
-
-        // Upload tile 0 into a real Runtime ImageAtlas and release its CPU RGBA bytes.
-        let mut rt = rune::runtime::Runtime::new(
-            (visible.clone(), tw as f32, th as f32),
-            |(p, w, h), _| rune::el().size(*w, *h).pixels_fit(p, rune::SurfaceFit::Fill),
-            (tw as f32, th as f32),
-            rune::Env::new(true, 1.0),
-        );
-        let _ = rt.frame(0.0);
-        {
-            let paint = rt.paint_buffers_mut();
-            let mut dirty = Vec::new();
-            paint.images.take_dirty_pages(&mut dirty);
-            for page in dirty {
-                paint.images.drain_page_uploads(page, false, |_, _, _, _, _| {});
-            }
-            paint.images.release_cpu_pages();
-        }
-        assert!(visible.with_rgba(|_, _, _| ()).is_none());
-
-        assert_eq!(catalog.prune_unshown_tiles(), 1);
-        assert_eq!(catalog.materialized_tile_count(), 1);
-        assert_eq!(catalog.tile(0).signature(), visible_sig);
+        assert_eq!(catalog.tile(0).signature(), visible_uploaded_sig);
+        assert_eq!(catalog.tile(1).signature(), visible_cpu_sig);
+        assert_ne!(catalog.tile(2).signature(), offscreen_sig);
     }
 }
