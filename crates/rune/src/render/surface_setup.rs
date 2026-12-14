@@ -312,7 +312,52 @@ impl Gpu {
         make_surface: impl FnMut(&wgpu::Instance) -> Result<wgpu::Surface<'w>, String>,
         setup: impl FnMut(&Gpu, &wgpu::Surface<'w>, Option<Renderer>) -> Result<T, SurfaceSetupError>,
     ) -> Result<(Gpu, wgpu::Surface<'w>, T), SurfaceSetupError> {
-        Self::for_surface_setup_software_on(Self::instance_for(wanted), wanted, make_surface, setup)
+        let instance = Self::instance_for(wanted);
+        #[cfg(target_os = "linux")]
+        {
+            use crate::gpu::fallback::{Failure, Policy};
+            let mut make_surface = make_surface;
+            let mut setup = setup;
+            let is_direct = Self::is_direct_driver_instance(&instance);
+            let mut can_switch_gl = crate::gpu::backend::linux_lazy_gl_enabled()
+                && Self::is_cached_vulkan_instance(&instance);
+            let mut first_err = match Self::for_surface_setup_software_on(
+                instance,
+                wanted,
+                &mut make_surface,
+                &mut setup,
+            ) {
+                Ok(ok) => return Ok(ok),
+                Err(err) => err,
+            };
+            let retryable = |kind| {
+                matches!(
+                    kind,
+                    Failure::SurfaceCreate | Failure::DeviceCreate | Failure::SurfaceUnsupported
+                )
+            };
+            if is_direct && Self::env_fallback_policy() == Policy::Automatic && retryable(first_err.kind) {
+                let unlimited = Self::widen_to_unlimited_instance(&first_err.message);
+                can_switch_gl = crate::gpu::backend::linux_lazy_gl_enabled()
+                    && Self::is_cached_vulkan_instance(&unlimited);
+                match Self::for_surface_setup_software_on(
+                    unlimited,
+                    wanted,
+                    &mut make_surface,
+                    &mut setup,
+                ) {
+                    Ok(ok) => return Ok(ok),
+                    Err(err) => first_err = err,
+                }
+            }
+            if can_switch_gl && retryable(first_err.kind) {
+                let gl = Self::wgpu_instance_for(wgpu::Backends::GL);
+                return Self::for_surface_setup_software_on(gl, wanted, make_surface, setup);
+            }
+            Err(first_err)
+        }
+        #[cfg(not(target_os = "linux"))]
+        Self::for_surface_setup_software_on(instance, wanted, make_surface, setup)
     }
 
     /// Like [`Self::for_surface_setup_software`], on a caller-supplied `wgpu::Instance` (such as

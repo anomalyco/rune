@@ -331,9 +331,10 @@ impl Host {
                 } else {
                     #[cfg(target_os = "linux")]
                     let (gpu, surface, configured) = {
+                        let can_open_cpu = crate::window::CpuFirst::linux_can_open_on_cpu(visible, self.wayland);
                         let cpu_fallback_eligible = !self.is_terminal_gpu_policy()
                             && self.effective_cpu_first().transparent_gpu_fallback(
-                                visible,
+                                can_open_cpu,
                                 transparent,
                                 crate::gpu::pick::env_policy(),
                                 crate::gpu::fallback::Failure::DeviceCreate,
@@ -351,12 +352,12 @@ impl Host {
                             Err(err) => {
                                 if !self.is_terminal_gpu_policy()
                                     && self.effective_cpu_first().transparent_gpu_fallback(
-                                        visible,
+                                        can_open_cpu,
                                         transparent,
                                         crate::gpu::pick::env_policy(),
                                         err.kind,
                                     )
-                                    && self.open_on_cpu_fallback(event_loop, window.clone(), a11y.take(), wayland_transient.take(), crate::window::linux::cpu_frame::CpuOpen { built, own_frame }).is_ok()
+                                    && self.open_on_cpu_fallback(event_loop, window.clone(), a11y.take(), wayland_transient.take(), crate::window::linux::cpu_frame::CpuOpen { built, visible, own_frame }).is_ok()
                                 {
                                     crate::marks::mark("cpu_first.transparent_fallback");
                                     return Ok(None);

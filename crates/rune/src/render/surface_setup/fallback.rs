@@ -69,54 +69,93 @@ impl Gpu {
             !gpu.is_lost() && crate::gpu::backend::serves(&gpu.device, wanted)
         });
         let (instance, initial_surface) = match early {
-            Some((early, renderer)) => {
-                let surface = make_surface(&early.instance).map_err(|m| SurfaceSetupError { kind: Failure::SurfaceCreate, message: m })?;
-                if crate::render::translucency::serves(&early, &surface, wanted, translucent) {
-                    early.install_surface_error_policy();
-                    match setup(&early, &surface, Some(renderer)) {
-                        Ok(value) => {
-                            Self::log_surface_gpu(&early);
-                            return Ok((early, surface, value));
+            Some((early, renderer)) => match make_surface(&early.instance) {
+                Ok(surface) => {
+                    if crate::render::translucency::serves(&early, &surface, wanted, translucent) {
+                        early.install_surface_error_policy();
+                        match setup(&early, &surface, Some(renderer)) {
+                            Ok(value) => {
+                                Self::log_surface_gpu(&early);
+                                return Ok((early, surface, value));
+                            }
+                            Err(err) => match if allow_fallback { fallback::decide(crate::gpu::pick::env_policy(), err.kind) } else { Decision::Stop } {
+                                Decision::Stop => {
+                                    drop((surface, early));
+                                    return Err(err);
+                                }
+                                Decision::MoveOn => {
+                                    let first_info = early.adapter.get_info();
+                                    let first_candidate = Self::candidate_info(0, &early.adapter, Some(&surface));
+                                    let instance = Self::current_instance_or(early.instance.clone(), wanted);
+                                    drop((surface, early));
+                                    gpu_events::starting();
+                                    return Self::for_surface_setup_excluding(
+                                        instance,
+                                        first_candidate,
+                                        first_info,
+                                        err.kind,
+                                        err.message,
+                                        wanted,
+                                        translucent,
+                                        make_surface,
+                                        |gpu, surface| setup(gpu, surface, None),
+                                    );
+                                }
+                            },
                         }
-                        Err(err) => match if allow_fallback { fallback::decide(crate::gpu::pick::env_policy(), err.kind) } else { Decision::Stop } {
-                            Decision::Stop => {
-                                drop((surface, early));
-                                return Err(err);
-                            }
-                            Decision::MoveOn => {
-                                let first_info = early.adapter.get_info();
-                                let first_candidate = Self::candidate_info(0, &early.adapter, Some(&surface));
-                                let instance = Self::current_instance_or(early.instance.clone(), wanted);
-                                drop((surface, early));
-                                gpu_events::starting();
-                                return Self::for_surface_setup_excluding(
-                                    instance,
-                                    first_candidate,
-                                    first_info,
-                                    err.kind,
-                                    err.message,
-                                    wanted,
-                                    translucent,
-                                    make_surface,
-                                    |gpu, surface| setup(gpu, surface, None),
-                                );
-                            }
-                        },
+                    } else if crate::gpu::health::instance_is_current(&early.instance) {
+                        let instance = early.instance.clone();
+                        drop((renderer, early));
+                        (instance, surface)
+                    } else {
+                        drop((surface, renderer, early));
+                        let instance = Self::instance_for(wanted);
+                        Self::make_initial_surface_for_setup(
+                            instance,
+                            allow_fallback,
+                            allow_software_gl,
+                            &mut make_surface,
+                        )?
                     }
-                } else if crate::gpu::health::instance_is_current(&early.instance) {
-                    let instance = early.instance.clone();
-                    drop((renderer, early));
-                    (instance, surface)
-                } else {
-                    drop((surface, renderer, early));
-                    let instance = Self::instance_for(wanted);
-                    (instance.clone(), make_surface(&instance).map_err(|m| SurfaceSetupError { kind: Failure::SurfaceCreate, message: m })?)
                 }
-            }
+                Err(first_err) => {
+                    if !allow_fallback {
+                        drop((renderer, early));
+                        return Err(SurfaceSetupError {
+                            kind: Failure::SurfaceCreate,
+                            message: first_err,
+                        });
+                    }
+                    if crate::gpu::health::instance_is_current(&early.instance) {
+                        let instance = early.instance.clone();
+                        drop((renderer, early));
+                        Self::recover_initial_surface_for_setup(
+                            instance,
+                            first_err,
+                            allow_fallback,
+                            allow_software_gl,
+                            &mut make_surface,
+                        )?
+                    } else {
+                        drop((renderer, early));
+                        let instance = Self::instance_for(wanted);
+                        Self::make_initial_surface_for_setup(
+                            instance,
+                            allow_fallback,
+                            allow_software_gl,
+                            &mut make_surface,
+                        )?
+                    }
+                }
+            },
             None => {
                 let instance = Self::instance_for(wanted);
-                let surface = make_surface(&instance).map_err(|m| SurfaceSetupError { kind: Failure::SurfaceCreate, message: m })?;
-                (instance, surface)
+                Self::make_initial_surface_for_setup(
+                    instance,
+                    allow_fallback,
+                    allow_software_gl,
+                    &mut make_surface,
+                )?
             }
         };
         Self::finish_surface_setup_on(
@@ -506,4 +545,184 @@ impl Gpu {
             event = next_event.expect("fallback state machine must emit an effect");
         }
     }
+
+    #[cfg(target_os = "linux")]
+    fn can_switch_linux_gl_surface(instance: &wgpu::Instance) -> bool {
+        crate::gpu::backend::linux_lazy_gl_enabled() && Self::is_cached_vulkan_instance(instance)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn probe_linux_gl_surface() -> GlProbe<wgpu::Instance, Vec<wgpu::Adapter>> {
+        let gl = Self::wgpu_instance_for(wgpu::Backends::GL);
+        let gl_adapters = Self::enumerate_adapters_serialized(&gl);
+        let has_any = !gl_adapters.is_empty();
+        let has_hardware = gl_adapters
+            .iter()
+            .any(|a| !crate::gpu::fallback::is_software_adapter(&a.get_info()));
+        GlProbe { instance: gl, state: gl_adapters, has_any, has_hardware }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn gl_surface_supports_hardware(gl_adapters: &[wgpu::Adapter], gl_surface: &wgpu::Surface<'_>) -> bool {
+        gl_adapters.iter().any(|a| {
+            a.is_surface_supported(gl_surface)
+                && !crate::gpu::fallback::is_software_adapter(&a.get_info())
+        })
+    }
+
+    /// Creates an initial window surface on `instance`, recovering on Linux when a
+    /// `Backends::VULKAN`-only instance fails `make_surface` (direct-driver Vulkan widening under
+    /// automatic policy, then lazy `Backends::GL` fallback gated on `allow_software_gl`).
+    ///
+    /// Fast path: returns immediately on the first `Ok(surface)` with zero extra probes and zero
+    /// `libEGL` loading on healthy Vulkan, macOS, Windows, and Android.
+    fn make_initial_surface_for_setup<'w>(
+        instance: wgpu::Instance,
+        allow_fallback: bool,
+        allow_software_gl: bool,
+        make_surface: &mut impl FnMut(&wgpu::Instance) -> Result<wgpu::Surface<'w>, String>,
+    ) -> Result<(wgpu::Instance, wgpu::Surface<'w>), SurfaceSetupError> {
+        #[cfg(target_os = "linux")]
+        {
+            create_initial_surface_with_fallback(
+                instance,
+                allow_fallback,
+                Self::env_fallback_policy(),
+                allow_software_gl,
+                make_surface,
+                Self::is_direct_driver_instance,
+                Self::widen_to_unlimited_instance,
+                Self::can_switch_linux_gl_surface,
+                Self::probe_linux_gl_surface,
+                |gl_adapters, gl_surface| Self::gl_surface_supports_hardware(gl_adapters, gl_surface),
+            )
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (allow_fallback, allow_software_gl);
+            let surface = make_surface(&instance).map_err(|message| SurfaceSetupError {
+                kind: crate::gpu::fallback::Failure::SurfaceCreate,
+                message,
+            })?;
+            Ok((instance, surface))
+        }
+    }
+
+    fn recover_initial_surface_for_setup<'w>(
+        instance: wgpu::Instance,
+        first_err: String,
+        allow_fallback: bool,
+        allow_software_gl: bool,
+        make_surface: &mut impl FnMut(&wgpu::Instance) -> Result<wgpu::Surface<'w>, String>,
+    ) -> Result<(wgpu::Instance, wgpu::Surface<'w>), SurfaceSetupError> {
+        #[cfg(target_os = "linux")]
+        {
+            recover_initial_surface_with_fallback(
+                instance,
+                first_err,
+                allow_fallback,
+                Self::env_fallback_policy(),
+                allow_software_gl,
+                make_surface,
+                Self::is_direct_driver_instance,
+                Self::widen_to_unlimited_instance,
+                Self::can_switch_linux_gl_surface,
+                Self::probe_linux_gl_surface,
+                |gl_adapters, gl_surface| Self::gl_surface_supports_hardware(gl_adapters, gl_surface),
+            )
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (instance, allow_fallback, allow_software_gl, make_surface);
+            Err(SurfaceSetupError {
+                kind: crate::gpu::fallback::Failure::SurfaceCreate,
+                message: first_err,
+            })
+        }
+    }
+}
+
+/// Result of probing a lazy `Backends::GL` fallback instance for [`create_initial_surface_with_fallback`].
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+pub(super) struct GlProbe<I, G> {
+    pub(super) instance: I,
+    pub(super) state: G,
+    pub(super) has_any: bool,
+    pub(super) has_hardware: bool,
+}
+
+/// Pure cross-platform initial surface creation state machine with direct-driver Vulkan widening
+/// and lazy GL fallback.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn create_initial_surface_with_fallback<I, S, G>(
+    instance: I,
+    allow_fallback: bool,
+    policy: crate::gpu::fallback::Policy,
+    allow_software_gl: bool,
+    make_surface: &mut impl FnMut(&I) -> Result<S, String>,
+    is_direct_driver: impl Fn(&I) -> bool,
+    widen: impl FnOnce(&str) -> I,
+    can_switch_gl: impl Fn(&I) -> bool,
+    probe_gl: impl FnOnce() -> GlProbe<I, G>,
+    gl_surface_supports_hardware: impl FnOnce(&G, &S) -> bool,
+) -> Result<(I, S), SurfaceSetupError> {
+    let first_err = match make_surface(&instance) {
+        Ok(surface) => return Ok((instance, surface)),
+        Err(err) => err,
+    };
+    recover_initial_surface_with_fallback(
+        instance,
+        first_err,
+        allow_fallback,
+        policy,
+        allow_software_gl,
+        make_surface,
+        is_direct_driver,
+        widen,
+        can_switch_gl,
+        probe_gl,
+        gl_surface_supports_hardware,
+    )
+}
+
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+#[allow(clippy::too_many_arguments)]
+fn recover_initial_surface_with_fallback<I, S, G>(
+    mut instance: I,
+    first_err: String,
+    allow_fallback: bool,
+    policy: crate::gpu::fallback::Policy,
+    allow_software_gl: bool,
+    make_surface: &mut impl FnMut(&I) -> Result<S, String>,
+    is_direct_driver: impl Fn(&I) -> bool,
+    widen: impl FnOnce(&str) -> I,
+    can_switch_gl: impl Fn(&I) -> bool,
+    probe_gl: impl FnOnce() -> GlProbe<I, G>,
+    gl_surface_supports_hardware: impl FnOnce(&G, &S) -> bool,
+) -> Result<(I, S), SurfaceSetupError> {
+    use crate::gpu::fallback::{Failure, Policy};
+
+    if allow_fallback && policy == Policy::Automatic && is_direct_driver(&instance) {
+        instance = widen(&first_err);
+        if let Ok(surface) = make_surface(&instance) {
+            return Ok((instance, surface));
+        }
+    }
+
+    if allow_fallback && can_switch_gl(&instance) {
+        let probe = probe_gl();
+        let eligible = if allow_software_gl { probe.has_any } else { probe.has_hardware };
+        if eligible && let Ok(gl_surface) = make_surface(&probe.instance) {
+            if allow_software_gl || gl_surface_supports_hardware(&probe.state, &gl_surface) {
+                return Ok((probe.instance, gl_surface));
+            }
+            drop(gl_surface);
+        }
+    }
+
+    Err(SurfaceSetupError {
+        kind: Failure::SurfaceCreate,
+        message: first_err,
+    })
 }
