@@ -188,8 +188,8 @@ impl Browser {
             canvas_hidden_after,
             quitting,
         );
-        if preserve_siblings && self.embedded && !self.islands.is_empty() {
-            self.retire_primary_or_end(event_loop);
+        if preserve_siblings && (self.embedded || !self.islands.is_empty()) {
+            self.retire_primary_preserving_islands(event_loop);
         } else {
             self.end(event_loop);
         }

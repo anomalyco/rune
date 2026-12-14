@@ -72,13 +72,24 @@ impl ProbeTarget {
             let ih = w.inner_height().ok()?.as_f64()? as f32;
             (iw.is_finite() && ih.is_finite() && iw > 0.0 && ih > 0.0).then_some((iw, ih))
         });
-        let inner = match live_inner_css {
-            Some((iw, ih)) => (
-                (iw * scale).round().max(1.0) as u32,
-                (ih * scale).round().max(1.0) as u32,
-            ),
-            None => self.fallback_inner_size,
+        let css = (canvas.client_width().max(0) as f32, canvas.client_height().max(0) as f32);
+        let inner_w = match live_inner_css {
+            Some((iw, _)) => (iw * scale).round().max(1.0) as u32,
+            None => self.fallback_inner_size.0,
         };
+        let inner_h = if self.fit_height {
+            if css.1 > 0.0 {
+                (css.1 * scale).round().max(1.0) as u32
+            } else {
+                0
+            }
+        } else {
+            match live_inner_css {
+                Some((_, ih)) => (ih * scale).round().max(1.0) as u32,
+                None => self.fallback_inner_size.1,
+            }
+        };
+        let inner = (inner_w, inner_h);
         let document_view_css = self.document.then(|| {
             let reported = large_viewport();
             if reported > 0.0 {
@@ -89,7 +100,6 @@ impl ProbeTarget {
                 inner.1 as f32 / scale
             }
         });
-        let css = (canvas.client_width().max(0) as f32, canvas.client_height().max(0) as f32);
         let hidden_or_detached = super::health::canvas_hidden_or_detached(canvas);
         web_math::startup::resolve_webgpu_probe_size(web_math::startup::WebGpuProbeSizeInput {
             known_physical: self.known_size,

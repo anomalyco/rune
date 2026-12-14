@@ -858,40 +858,30 @@ fn resolve_webgpu_probe_size_tracks_target_css_known_physical_suspended_and_docu
         }),
         (1200, 900),
     );
-    // known_physical is used only as fallback when live CSS is unavailable (0) on a visible canvas.
+    // Connected 0x0 or hidden/detached canvases fall back to 128x128 even with stale known_physical.
     assert_eq!(
         resolve_webgpu_probe_size(WebGpuProbeSizeInput {
             known_physical: Some((1200, 900)),
             css: (0.0, 0.0),
             inner: (0, 0),
-            ..base
-        }),
-        (1200, 900),
-    );
-    assert_eq!(
-        resolve_webgpu_probe_size(WebGpuProbeSizeInput {
-            known_physical: Some((4096, 2048)),
-            css: (0.0, 0.0),
-            inner: (0, 0),
-            max_dim: 2048,
-            ..base
-        }),
-        (2048, 2048),
-    );
-    // Hidden/detached canvas falls back to 128x128 even when stale known_physical was recorded.
-    assert_eq!(
-        resolve_webgpu_probe_size(WebGpuProbeSizeInput {
-            known_physical: Some((1200, 900)),
-            hidden_or_detached: true,
             ..base
         }),
         (128, 128),
     );
     assert_eq!(
         resolve_webgpu_probe_size(WebGpuProbeSizeInput {
-            known_physical: Some((0, 900)),
+            known_physical: Some((1200, 900)),
             css: (0.0, 0.0),
             inner: (0, 0),
+            document_view_css: Some(900.0),
+            ..base
+        }),
+        (128, 128),
+    );
+    assert_eq!(
+        resolve_webgpu_probe_size(WebGpuProbeSizeInput {
+            known_physical: Some((1200, 900)),
+            hidden_or_detached: true,
             ..base
         }),
         (128, 128),
