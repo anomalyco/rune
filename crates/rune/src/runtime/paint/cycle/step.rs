@@ -157,6 +157,13 @@ impl RuntimeCore {
         self.paint.keep.force_copy = on;
     }
 
+    #[cfg(test)]
+    pub(super) fn loop_step_with_check(&mut self, dt: f64, check: bool) -> Result<Vec<u32>, &'static str> {
+        let mut patched = Vec::new();
+        self.loop_step_with_check_into(dt, check, &mut patched)?;
+        Ok(patched)
+    }
+
     pub(super) fn loop_step_with_check_into(
         &mut self,
         dt: f64,

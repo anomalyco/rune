@@ -704,21 +704,44 @@ fn loop_step_into_reuses_caller_buffer_capacity_and_matches_loop_step() {
 
 #[test]
 fn mark_ranges_into_and_painted_selection_ranges_into_reuse_capacity_in_node_order() {
-    use crate::TextMark;
+    use crate::{TextMark, text};
 
-    fn view(_: &(), cx: &mut Cx<()>) -> El {
-        cx.mark_texts([
-            TextMark::new("second", 0..5, "world"),
-            TextMark::new("first", 0..5, "hello"),
-            TextMark::new("first", 6..10, "rune"),
-        ]);
+    fn view(marks: &Vec<TextMark>, cx: &mut Cx<Vec<TextMark>>) -> El {
+        if !marks.is_empty() {
+            cx.mark_texts(marks.iter().cloned());
+        }
         col()
-            .child(el().key("first").text("hello rune").selectable(true))
-            .child(el().key("second").text("world text").selectable(true))
+            .child(text("hello rune").key("first").size(120.0, 20.0).selectable(true))
+            .child(text("world text").key("second").size(120.0, 20.0).selectable(true))
     }
 
-    let mut rt = Runtime::new((), view, (320.0, 120.0), Env::new(true, 1.0));
+    let mut rt = Runtime::new(Vec::new(), view, (320.0, 120.0), Env::new(true, 1.0));
     rt.frame(0.0);
+    let first_path = rt
+        .core()
+        .tree
+        .nodes
+        .iter()
+        .find(|n| n.key.as_deref() == Some("first"))
+        .unwrap()
+        .path
+        .to_string();
+    let second_path = rt
+        .core()
+        .tree
+        .nodes
+        .iter()
+        .find(|n| n.key.as_deref() == Some("second"))
+        .unwrap()
+        .path
+        .to_string();
+    rt.state = vec![
+        TextMark::new(second_path, 0..5, "world"),
+        TextMark::new(first_path.clone(), 0..5, "hello"),
+        TextMark::new(first_path, 6..10, "rune"),
+    ];
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
 
     let expected_marks = rt.core().mark_ranges();
     assert_eq!(expected_marks.len(), 3);
