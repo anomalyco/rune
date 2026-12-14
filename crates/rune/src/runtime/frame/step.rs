@@ -114,8 +114,12 @@ impl RuntimeCore {
                 self.catch_up_motion(catch_up);
             }
             self.step_keyboard_inset(catch_up + dt);
-            self.motion
-                .keep_loops_on_clock(&self.scene, self.t, self.clock, self.time_scale, dt);
+            if check_t.is_some() {
+                self.motion.note_loop_clock_step(self.clock, self.t);
+            } else {
+                self.motion
+                    .keep_loops_on_clock(&self.scene, self.t, self.clock, self.time_scale, dt);
+            }
         }
         let (polled, due) = self.frame.begin_frame_poll(self.clock);
         let due_touch = self

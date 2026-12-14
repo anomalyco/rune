@@ -149,6 +149,20 @@ impl PresentBridge {
         }
     }
 
+    #[inline]
+    fn on_pose_disarmed(&mut self, count_zero_yield: bool) {
+        if count_zero_yield {
+            self.note_zero_yield_arm_disarmed();
+        } else {
+            self.note_transient_wake_arm_disarmed();
+        }
+        if self.pose_state.armed_or_pending().is_none()
+            && self.consecutive_zero_pose_arms() < Self::MAX_ZERO_YIELD_REARMS
+        {
+            self.last_arm_attempted_rev = 0;
+        }
+    }
+
     /// Requests lazy GPU pose arming on the next commit because an actual wheel/trackpad scroll
     /// gesture targeted an eligible unarmed retained viewport.
     #[inline]
@@ -402,7 +416,7 @@ impl PresentBridge {
                     self.pose_telemetry.record_no_armed_subreason(sub);
                 }
                 if was_armed_or_pending {
-                    self.note_zero_yield_arm_disarmed();
+                    self.on_pose_disarmed(true);
                 }
                 if reason == PoseRejectReason::OutsidePaintedCoverage {
                     self.request_same_gesture_rearm();
@@ -413,7 +427,7 @@ impl PresentBridge {
                 encoded_frame_id, ..
             } => {
                 if was_armed_or_pending {
-                    self.note_zero_yield_arm_disarmed();
+                    self.on_pose_disarmed(true);
                 }
                 let _ = self.mark_discarded(encoded_frame_id);
                 self.retire_gpu_frame(encoded_frame_id);
@@ -463,7 +477,7 @@ impl PresentBridge {
                 ..
             } => {
                 if was_armed_or_pending {
-                    self.note_zero_yield_arm_disarmed();
+                    self.on_pose_disarmed(true);
                 }
                 let _ = self.mark_discarded(stale);
                 self.retire_gpu_frame(stale);
@@ -485,7 +499,7 @@ impl PresentBridge {
             &mut self.pose_telemetry,
         );
         if was_armed_or_pending {
-            self.note_zero_yield_arm_disarmed();
+            self.on_pose_disarmed(true);
         }
         let retire_id = match effect {
             PoseFastPathEffect::RetireEncodedPose {
@@ -539,11 +553,7 @@ impl PresentBridge {
             &mut self.pose_telemetry,
         );
         if was_armed_or_pending {
-            if count_zero_yield {
-                self.note_zero_yield_arm_disarmed();
-            } else {
-                self.note_transient_wake_arm_disarmed();
-            }
+            self.on_pose_disarmed(count_zero_yield);
         }
         if let PoseFastPathEffect::RetireEncodedPose {
             encoded_frame_id, ..

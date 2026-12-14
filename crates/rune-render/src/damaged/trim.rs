@@ -409,17 +409,17 @@ impl Renderer {
     }
 
     /// Releases retained partial damage and all spare layer targets once the window has been
-    /// unfocused for at least `UNFOCUSED_RETAINED_RELEASE_AFTER` (`2 s`) or active damage expires.
+    /// unfocused for at least `UNFOCUSED_RETAINED_RELEASE_AFTER` (`2 s`).
     pub fn trim_unfocused_resources(&mut self, now: rune_core::time::Instant) -> bool {
-        let sustained = self.is_damage_sustained_unfocused_at(now);
+        if !self.is_damage_sustained_unfocused_at(now) {
+            return false;
+        }
         let dropped_damage = self.trim_damage_active_at(now);
         let had_spares = !self.layers.spare.is_empty();
-        if sustained || dropped_damage {
-            self.layers.trim_spare(0);
-            self.trim_layer_slabs();
-            self.sync_layers_and_staging_gauges();
-        }
-        dropped_damage || (sustained && had_spares)
+        self.layers.trim_spare(0);
+        self.trim_layer_slabs();
+        self.sync_layers_and_staging_gauges();
+        dropped_damage || had_spares
     }
 
     /// Marks any allocated retained partial-damage texture `Volatile` on Apple Metal backends

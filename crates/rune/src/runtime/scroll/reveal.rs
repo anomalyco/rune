@@ -406,6 +406,7 @@ impl RuntimeCore {
                 let _ = self.scroll.requests.step_glide_reveal(GlideRevealEvent::ClampEstimate { max });
             }
         }
+        let _ = self.scroll.requests.step_glide_reveal(GlideRevealEvent::MarkLaunched);
         true
     }
 

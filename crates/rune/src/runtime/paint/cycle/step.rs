@@ -309,6 +309,7 @@ impl RuntimeCore {
             || !opacity_plan.live_updates.is_empty();
         self.clock = wall;
         self.t = t;
+        self.motion.note_loop_clock_step(wall, t);
         self.scene.set_time(t);
         let _ = self.text.mask_cache_frame(false);
         self.sample_cycle_slots(patched);

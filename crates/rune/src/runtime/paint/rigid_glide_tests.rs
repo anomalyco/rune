@@ -138,6 +138,8 @@ fn growth_track_climb_glides_continuously_with_zero_interline_desync_against_off
 
     let scale = 1.5f32;
     let mut rt = Runtime::new(State { grow_h: 24.0, sib_off: 0.0 }, view, (240.0, 200.0), Env::new(true, scale));
+    rt.set_font_smoothing(FontSmoothing::Windfoil);
+    rt.text.atlas.outlines.set_support(crate::text::outline::Support::Drawn);
     rt.set_system_reduced_motion(false);
     rt.frame(0.0);
 

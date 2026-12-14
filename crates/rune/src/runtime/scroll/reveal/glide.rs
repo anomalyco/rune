@@ -26,6 +26,7 @@ pub(in crate::runtime) enum GlideRevealState {
         detached: bool,
         estimated_end: f64,
         passes_left: u8,
+        just_launched: bool,
     },
     SettlingExact {
         id: NodeId,
@@ -97,6 +98,7 @@ pub(in crate::runtime) enum GlideRevealEvent<'a> {
         detached: bool,
         estimated_end: f64,
     },
+    MarkLaunched,
     ClampEstimate {
         max: f64,
     },
@@ -186,6 +188,12 @@ pub(in crate::runtime) fn step_glide_reveal(
             }
             Effects::none()
         }
+        GlideRevealEvent::MarkLaunched => {
+            if let GlideRevealState::Approaching { just_launched, .. } = state {
+                *just_launched = true;
+            }
+            Effects::none()
+        }
         GlideRevealEvent::ClampEstimate { max } => {
             if let GlideRevealState::Approaching { estimated_end, .. } = state {
                 *estimated_end = estimated_end.clamp(0.0, max.max(0.0));
@@ -201,12 +209,17 @@ pub(in crate::runtime) fn step_glide_reveal(
                 detached,
                 estimated_end,
                 passes_left: GLIDE_SETTLE_PASSES,
+                just_launched: false,
             };
             Effects::one(GlideRevealEffect::Launch { estimated_end, detached })
         }
         GlideRevealEvent::Tick { offset, viewport_h, gliding } => match state {
             GlideRevealState::Idle => Effects::none(),
-            GlideRevealState::Approaching { estimated_end, .. } => {
+            GlideRevealState::Approaching { estimated_end, just_launched, .. } => {
+                if *just_launched {
+                    *just_launched = false;
+                    return Effects::none();
+                }
                 if (offset - *estimated_end).abs() <= viewport_h.max(0.0) || !gliding {
                     if let GlideRevealState::Approaching { id, viewport, reveal, detached, passes_left, .. } =
                         std::mem::take(state)
@@ -277,6 +290,7 @@ pub(in crate::runtime) fn step_glide_reveal(
                                 detached,
                                 estimated_end: target_offset,
                                 passes_left: next_passes,
+                                just_launched: false,
                             };
                         }
                         if !gliding || aim_offset.is_none_or(|aim| (target_offset - aim).abs() >= 0.5) {
