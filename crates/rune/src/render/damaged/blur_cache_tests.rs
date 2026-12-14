@@ -553,6 +553,7 @@ fn gpu_owned_pass_backdrop_blur_invalidates_on_bg_rect_images_page64_shader_and_
     // 3. Page >= 63 (page 64 before blur vs page 65 after blur): zero 63-page bitmask aliasing.
     let mut r_hi = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
     r_hi.attach_gpu(&gpu);
+    r_hi.images.resize_with(66, || None);
     r_hi.layers.resize_image_versions(66);
     let hi_scene = vec![
         rect_inst([0.0, 0.0, size.0 as f32, size.1 as f32], [0.05, 0.05, 0.08, 1.0]),

@@ -551,7 +551,7 @@ impl Renderer {
         }
         Self::release_cpu_outlines(atlas, retain_cpu || self.is_software_adapter);
         glyph_atlas_stage.end();
-        let buffer_reallocated = self.instances.ensure(device, instances.len());
+        let buffer_reallocated = self.instances.ensure_or_recreate(device, instances.len(), unsubmitted_flush);
         if buffer_reallocated {
             self.forget_instances();
             crate::damaged::lock(&self.damage)

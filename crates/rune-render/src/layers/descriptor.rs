@@ -16,6 +16,8 @@
 mod slot;
 
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(any(not(target_arch = "wasm32"), test))]
+use std::sync::Weak;
 use std::sync::{Arc, Mutex};
 
 use super::super::{Instance, LayerSpec, LayerTransform, Renderer};
@@ -248,8 +250,11 @@ impl DescriptorCommit {
     /// - On native, parks the [`BatchGuard`] on the active `TrackedEncoder` so
     ///   `Renderer::submit_tracked` confirms it synchronously after `Queue::submit` (and
     ///   `TrackedEncoder::drop` aborts it if dropped unsubmitted), avoiding per-frame
-    ///   `on_submitted_work_done` callbacks for `clear_quad` and layer slab writes. External
-    ///   raw `wgpu::CommandEncoder`s fall back to `encoder.on_submitted_work_done`.
+    ///   `on_submitted_work_done` callbacks for `clear_quad` and layer slab writes. Unregistered
+    ///   raw `wgpu::CommandEncoder`s record a `Weak` handle alongside their
+    ///   `encoder.on_submitted_work_done` callback so `Renderer::submit` still confirms them
+    ///   synchronously after `Queue::submit`, while dropping the encoder unsubmitted runs
+    ///   `BatchGuard::drop` immediately.
     ///
     /// Steady frames with zero staged descriptor writes return after one atomic load.
     #[inline]
@@ -261,16 +266,20 @@ impl DescriptorCommit {
         }
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(guard) = self.take_pending() {
-            let parked = if let Some(table) = self.tracked.get() {
-                let key = super::encode::EncoderKey::from_encoder(encoder);
+            let key = super::encode::EncoderKey::from_encoder(encoder);
+            let table = self
+                .tracked
+                .get_or_init(|| Arc::new(Mutex::new(TrackedDescriptorRegistry::default())));
+            let shared = {
                 let mut reg = table.lock().unwrap_or_else(|e| e.into_inner());
-                reg.try_park(&key, guard)
-            } else {
-                Err(guard)
+                match reg.try_park(&key, guard) {
+                    Ok(()) => None,
+                    Err(guard) => Some(reg.park_raw(key, guard)),
+                }
             };
-            if let Err(mut guard) = parked {
+            if let Some(arc) = shared {
                 encoder.on_submitted_work_done(move || {
-                    guard.complete();
+                    arc.lock().unwrap_or_else(|e| e.into_inner()).complete();
                 });
             }
         }
@@ -447,13 +456,51 @@ impl Renderer {
     }
 }
 
-/// Per-encoder table parking native [`BatchGuard`]s for live `TrackedEncoder` instances so
-/// `Renderer::submit_tracked` confirms them synchronously after `Queue::submit` (and
-/// `TrackedEncoder::drop` drops them unconfirmed on unwind or abandonment) without spawning
-/// `encoder.on_submitted_work_done` callbacks.
+#[cfg(any(not(target_arch = "wasm32"), test))]
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EntryKind {
+    Tracked,
+    Raw,
+}
+
+#[cfg(any(not(target_arch = "wasm32"), test))]
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) enum ParkedGuard {
+    Owned(BatchGuard),
+    Shared(Weak<Mutex<BatchGuard>>),
+}
+
+#[cfg(any(not(target_arch = "wasm32"), test))]
+impl ParkedGuard {
+    #[inline]
+    pub(crate) fn complete(&mut self) {
+        match self {
+            Self::Owned(guard) => guard.complete(),
+            Self::Shared(weak) => {
+                if let Some(arc) = weak.upgrade() {
+                    arc.lock().unwrap_or_else(|e| e.into_inner()).complete();
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn is_live(&self) -> bool {
+        match self {
+            Self::Owned(_) => true,
+            Self::Shared(weak) => weak.strong_count() > 0,
+        }
+    }
+}
+
+/// Per-encoder table parking native [`BatchGuard`]s for live `TrackedEncoder` instances (and
+/// weak handles for unregistered raw `wgpu::CommandEncoder`s) so `Renderer::submit_tracked` /
+/// `Renderer::submit` confirms them synchronously after `Queue::submit` (and
+/// `TrackedEncoder::drop` or raw encoder drop aborts them unconfirmed on unwind or abandonment).
 #[cfg(any(not(target_arch = "wasm32"), test))]
 pub(crate) struct TrackedDescriptorRegistry<K> {
-    entries: Vec<(K, Vec<BatchGuard>)>,
+    entries: Vec<(K, EntryKind, Vec<ParkedGuard>)>,
 }
 
 #[cfg(any(not(target_arch = "wasm32"), test))]
@@ -466,27 +513,57 @@ impl<K> Default for TrackedDescriptorRegistry<K> {
 
 #[cfg(any(not(target_arch = "wasm32"), test))]
 impl<K: Eq> TrackedDescriptorRegistry<K> {
+    fn prune_dead_raw(&mut self) {
+        self.entries.retain_mut(|(_, kind, guards)| {
+            if *kind == EntryKind::Raw {
+                guards.retain(ParkedGuard::is_live);
+                !guards.is_empty()
+            } else {
+                true
+            }
+        });
+    }
+
     #[inline]
     pub(crate) fn register(&mut self, key: K) {
-        if !self.entries.iter().any(|(k, _)| *k == key) {
-            self.entries.push((key, Vec::new()));
+        self.prune_dead_raw();
+        if let Some((_, kind, _)) = self.entries.iter_mut().find(|(k, _, _)| *k == key) {
+            *kind = EntryKind::Tracked;
+        } else {
+            self.entries.push((key, EntryKind::Tracked, Vec::new()));
         }
     }
 
     #[inline]
     pub(crate) fn try_park(&mut self, key: &K, guard: BatchGuard) -> Result<(), BatchGuard> {
-        if let Some((_, guards)) = self.entries.iter_mut().find(|(k, _)| k == key) {
-            guards.push(guard);
+        if let Some((_, EntryKind::Tracked, guards)) =
+            self.entries.iter_mut().find(|(k, _, _)| k == key)
+        {
+            guards.push(ParkedGuard::Owned(guard));
             Ok(())
         } else {
             Err(guard)
         }
     }
 
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     #[inline]
-    pub(crate) fn take(&mut self, key: &K) -> Vec<BatchGuard> {
-        if let Some(pos) = self.entries.iter().position(|(k, _)| k == key) {
-            self.entries.swap_remove(pos).1
+    pub(crate) fn park_raw(&mut self, key: K, guard: BatchGuard) -> Arc<Mutex<BatchGuard>> {
+        self.prune_dead_raw();
+        let arc = Arc::new(Mutex::new(guard));
+        let weak = Arc::downgrade(&arc);
+        if let Some((_, _, guards)) = self.entries.iter_mut().find(|(k, _, _)| *k == key) {
+            guards.push(ParkedGuard::Shared(weak));
+        } else {
+            self.entries.push((key, EntryKind::Raw, vec![ParkedGuard::Shared(weak)]));
+        }
+        arc
+    }
+
+    #[inline]
+    pub(crate) fn take(&mut self, key: &K) -> Vec<ParkedGuard> {
+        if let Some(pos) = self.entries.iter().position(|(k, _, _)| k == key) {
+            self.entries.swap_remove(pos).2
         } else {
             Vec::new()
         }
