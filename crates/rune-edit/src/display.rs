@@ -541,8 +541,13 @@ impl TextEdit {
             let prefix_end = a & !7;
             let base_bytes = self.text.as_bytes();
             let prefix_hash = secure::fx_hash_aligned_prefix(&base_bytes[..prefix_end]);
-            let base_hash = secure::fx_hash_from_prefix(prefix_hash, &base_bytes[prefix_end..], base_len);
-            let display_hash = secure::fx_hash_from_prefix(prefix_hash, &s.as_bytes()[prefix_end..], display_len);
+            let (base_hash, display_hash) = secure::fx_hash_pair_from_prefix(
+                prefix_hash,
+                &base_bytes[prefix_end..],
+                base_len,
+                &s.as_bytes()[prefix_end..],
+                display_len,
+            );
             (base_len, base_hash, display_hash, at, removed, inserted, s.into_boxed_str())
         };
         self.content_rev.set_certified_hash(base_len, base_hash);

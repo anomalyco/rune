@@ -341,8 +341,7 @@ impl El {
         let (Some(inp), Some(t)) = (&self.cold.input, &mut self.text) else { return };
         t.cold.rich_style = Some(inp.rich_style);
         t.cold.code_block_style = inp.code_block_style;
-        if inp.edit.is_plain()
-            && inp.decorations.is_empty()
+        let only_decorations = inp.edit.is_plain()
             && inp.decoration_strikes.is_empty()
             && inp.decoration_double_strikes.is_empty()
             && inp.decoration_double_underlines.is_empty()
@@ -352,10 +351,24 @@ impl El {
             && inp.line_widgets.is_empty()
             && inp.line_layouts.is_empty()
             && inp.no_wrap_ranges.is_empty()
-            && inp.span_styles.is_empty()
-        {
-            // A plain field lays out and draws exactly as before rich editing existed.
-            t.spans.clear();
+            && inp.span_styles.is_empty();
+        if only_decorations && (inp.decorations.is_empty() || inp.edit.is_direct_display()) {
+            // A plain direct-display field shares compatible spans in O(1) without flattening or
+            // expanding compact `ColorSpan`s; plain masked/transformed fields with no decorations
+            // also clear directly without building a display map.
+            if inp.decorations.is_empty() {
+                t.spans.clear();
+            } else if spans_compatible(&inp.decorations) {
+                t.spans = inp.decorations.clone();
+            } else {
+                let mut flat = crate::text::flatten_spans(&inp.decorations);
+                for s in &mut flat {
+                    if s.underline == Some(Color::TRANSPARENT) {
+                        s.underline = Some(s.color.unwrap_or(t.color));
+                    }
+                }
+                t.spans = SharedSpans::from_vec(flat);
+            }
             t.cold.strikes.clear();
             t.cold.double_strikes.clear();
             t.cold.double_underlines.clear();
@@ -403,13 +416,13 @@ impl El {
         let mut no_wrap_ranges = Vec::new();
         let mut span_styles = Vec::new();
         if has_mapped_ranges && let Some(map) = dmap.as_deref() {
-            for d in &inp.decorations {
+            for d in inp.decorations.iter_spans() {
                 inp.edit.for_each_display_range_in(
                     map,
                     d.start as usize,
                     d.end as usize,
                     |ds, de| {
-                        let mut sp = d.clone();
+                        let mut sp = d.as_ref().clone();
                         sp.start = ds;
                         sp.end = de;
                         base_spans.push(sp);
@@ -583,5 +596,25 @@ impl El {
             }
         }
         t.cold.highlights = highlights;
+    }
+}
+
+/// Whether `spans` can be assigned directly to a plain direct-display field's `TextSpec::spans`
+/// without flattening or resolving `Color::TRANSPARENT` placeholder underlines.
+#[inline]
+fn spans_compatible(spans: &SharedSpans) -> bool {
+    match spans {
+        SharedSpans::Empty | SharedSpans::ColorShared(_, _) => true,
+        SharedSpans::SharedCertified(_, p)
+        | SharedSpans::OwnedCertified(_, p)
+        | SharedSpans::SharedCertifiedVec(_, p) => p.is_direct_compatible(),
+        SharedSpans::Shared(rc) => {
+            crate::el::text_spec::spans_already_flat(rc)
+                && !rc.iter().any(|s| s.underline == Some(Color::TRANSPARENT))
+        }
+        SharedSpans::Owned(b) => {
+            crate::el::text_spec::spans_already_flat(b)
+                && !b.iter().any(|s| s.underline == Some(Color::TRANSPARENT))
+        }
     }
 }

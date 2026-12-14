@@ -622,7 +622,7 @@ fn frac_vp_fold_view(s: &FracVpFoldState, _: &mut Cx<FracVpFoldState>) -> El {
         .w_full()
         .growth(GrowthSpec::default())
         .child(el().key("spacer").w_full().h(400.0));
-    for i in 0..6 {
+    for i in 0..4 {
         stack = stack.child(
             row()
                 .key(format!("u-{i}"))

@@ -1,0 +1,1 @@
+- Fixed fold clip limits for held openings from rest, eliminated double-subtracted vertical frame springs on siblings below nested growth stacks, and preserved sticky section bounds across delegated nested fold closes.

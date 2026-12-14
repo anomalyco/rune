@@ -218,6 +218,7 @@ mod tests {
                 ..Instance::zeroed()
             },
         ];
+        rune_render::backdrop_blur::register_backdrop_blur();
         warm_frame(&gpu, &mut renderer, OFFSCREEN_FORMAT, true, (256, 256), &instances);
         assert!(
             renderer.core.backdrops.is_empty(),

@@ -167,8 +167,8 @@ pub(super) struct ScanCtx {
     has_unresolved_hold: bool,
     has_unresolved_fold_header: bool,
     has_exits: bool,
-    any_per_node_dynamic: bool,
-    plain_own: Option<u64>,
+    pub(super) any_per_node_dynamic: bool,
+    pub(super) plain_own: Option<u64>,
 }
 
 /// Pre-marks sparse per-node dynamic exclusions (`SCAN_DYNAMIC_EXCL`) once in `O(K)` before
@@ -297,6 +297,126 @@ pub(super) fn prepare_scan_ctx(rt: &mut RuntimeCore) -> ScanCtx {
     }
 }
 
+/// Computes `ScanCtx::plain_own` on first-paint frames (`!k.on`) so the next `same_id_topo`
+/// commit knows whether Paint N used uniform `default_own`.
+pub(super) fn compute_plain_own(rt: &RuntimeCore) -> Option<u64> {
+    (!rt.tree.has_dissolve && rt.active_modal().is_none() && !rt.tree.has_cache
+        && !rt.tree.has_versioned_shapes() && rt.paint.row_dy.is_empty()
+        && rt.paint.row_h.is_empty() && rt.paint.row_phase_pt.is_empty()
+        && rt.paint.row_mask.is_empty())
+        .then(|| {
+            let mut h = rune_motion::Fx::default();
+            bits(&mut h, &[0.0, -1.0, -1.0]);
+            h.write_u64(0);
+            h.write_u8(1 << 1);
+            h.finish()
+        })
+}
+
+/// Same-topology commit metadata proven in `finalize_apply` so `keep_begin` reuses `k.old`,
+/// `k.end`, `SCAN_FITS`, and skips `own_and_dynamic` across unchanged-epoch clean spans.
+#[derive(Default)]
+pub(super) struct SameTopoState {
+    base_gen: u64,
+    to_gen: u64,
+    len: usize,
+    valid: bool,
+    clean_from_gen: u64,
+    epoch_after_apply: u32,
+    text_fill_gen_after_apply: u64,
+    pub(super) text_fill_gen_at_paint: u64,
+    pub(super) clean_spans: Vec<(u32, u32)>,
+}
+
+impl SameTopoState {
+    #[inline(always)]
+    pub(super) fn matches(&self, prev_gen: u64, cur_gen: u64, len: usize) -> bool {
+        self.valid
+            && self.len == len
+            && self.to_gen == cur_gen
+            && prev_gen >= self.base_gen
+            && prev_gen <= self.to_gen
+    }
+
+    #[inline(always)]
+    pub(super) fn clean_spans_valid(&self, prev_gen: u64, cur_gen: u64, len: usize, cur_epoch: u32, text_fill_gen: u64) -> bool {
+        self.valid && !self.clean_spans.is_empty() && self.clean_from_gen == prev_gen
+            && self.to_gen == cur_gen && self.len == len
+            && self.epoch_after_apply == cur_epoch && self.text_fill_gen_after_apply == text_fill_gen
+    }
+}
+
+impl PaintKeep {
+    #[inline(always)]
+    pub(in crate::runtime) fn matches_cur_nodes_gen(&self, nodes_gen: u64) -> bool { self.cur_nodes_gen == Some(nodes_gen) }
+
+    #[inline]
+    pub(in crate::runtime) fn clear_same_id_topo(&mut self) { self.same_topo.valid = false; self.same_topo.clean_spans.clear(); }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::runtime) fn note_same_id_topo(
+        &mut self, prev_gen: u64, cur_gen: u64, len: usize, clean_epochs_proven: bool,
+        skip_spans: &[crate::runtime::memo_reuse::CleanApplySpan],
+        reused: &[crate::runtime::memo_reuse::ReusedSpan], virtual_lists: &[usize], text_fill_gen: u64,
+    ) {
+        let prev_painted = self.cur_nodes_gen == Some(prev_gen);
+        let st = &mut self.same_topo;
+        if !prev_painted && st.valid && st.to_gen == prev_gen && st.len == len { st.to_gen = cur_gen; }
+        else { (st.base_gen, st.to_gen, st.len, st.valid) = (prev_gen, cur_gen, len, true); }
+        st.clean_spans.clear();
+        if !clean_epochs_proven || skip_spans.is_empty() || text_fill_gen != st.text_fill_gen_at_paint { return; }
+        let mut ri = 0usize;
+        for cs in skip_spans {
+            let (cs_start, cs_end) = (cs.new_start, cs.new_start + cs.len);
+            if cs.len == 0 || cs.new_start != cs.old_start || cs_end > len { continue; }
+            while ri < reused.len() && reused[ri].new_start + reused[ri].len <= cs_start { ri += 1; }
+            let Some(rs) = reused.get(ri) else { continue };
+            if !rs.same_path || !rs.moved || rs.new_start != rs.old_start || cs_start < rs.new_start || cs_end > rs.new_start + rs.len { continue; }
+            if !virtual_lists.is_empty() {
+                let lo = virtual_lists.partition_point(|&vi| vi < cs_start);
+                if lo < virtual_lists.len() && virtual_lists[lo] < cs_end { continue; }
+            }
+            if let Some(last) = st.clean_spans.last_mut() && last.1 as usize == cs_start { last.1 = cs_end as u32; }
+            else { st.clean_spans.push((cs_start as u32, cs_end as u32)); }
+        }
+        if !st.clean_spans.is_empty() {
+            (st.clean_from_gen, st.epoch_after_apply, st.text_fill_gen_after_apply) = (prev_gen, current_epoch(), text_fill_gen);
+        }
+    }
+}
+
+/// Bulk-fills `own_at` and updates `scan_flags` across a proven unchanged-epoch clean span
+/// `[s..e)` without reading `Node` or `PaintRec` memory.
+pub(super) fn finish_clean_span_fast(rt: &mut RuntimeCore, ctx: &ScanCtx, s: usize, e: usize, default_own: u64) {
+    #[cfg(debug_assertions)]
+    for idx in s..e {
+        let (dbg_own, dbg_fit) = own_and_dynamic(rt, ctx, idx);
+        let r = &rt.paint.keep.prev[idx];
+        let up = rt.tree.nodes[idx].parent().map_or(0, |p| (idx - p) as u32);
+        debug_assert_eq!(dbg_own, default_own, "clean span own mismatch at node {idx}");
+        debug_assert_eq!(r.epoch, rt.tree.nodes[idx].epoch, "clean span epoch mismatch at node {idx}");
+        debug_assert_eq!(r.own, default_own, "clean span prev.own mismatch at node {idx}");
+        debug_assert_eq!(r.up, up, "clean span up mismatch at node {idx}");
+        debug_assert_eq!(dbg_fit, (rt.paint.keep.scan_flags[idx] & (SCAN_FITS | SCAN_DYNAMIC_EXCL)) == SCAN_FITS, "clean span fit mismatch at node {idx}");
+    }
+    #[cfg(not(debug_assertions))]
+    let _ = ctx;
+    let k = &mut rt.paint.keep;
+    k.own_at.resize(e, default_own);
+    for f in &mut k.scan_flags[s..e] {
+        let flags = *f;
+        let mut next = flags & !SCAN_LAYOUT_CAND;
+        if (flags & (SCAN_FITS | SCAN_DYNAMIC_EXCL)) == SCAN_FITS {
+            next |= SCAN_KEEP;
+            if (flags & SCAN_LAYOUT_CAND) == 0 {
+                next |= SCAN_LAYOUT_CAND;
+                if (flags & SCAN_MOVED) == 0 { next |= SCAN_CLEAN; }
+            }
+        }
+        *f = next;
+    }
+}
+
 /// Matches current nodes to previous paint indices via cursor advance, 1-step lookahead, and
 /// suffix-only `by_id`, returning `(cur_max_id, same_topo)` where `same_topo` is true iff
 /// `prev.len() == nodes.len()` and every node `i` matched `o == i` with identical `up`.
@@ -330,23 +450,39 @@ pub(super) fn match_prev_ids(nodes: &[Node], prev: &[PaintRec], prev_max_id: u64
 }
 
 /// Fills `SCAN_FITS` (`static_ok` per node) in `k.scan_flags`, reusing cached bits across
-/// non-committing frames when neither `nodes_gen` nor `EPOCH` moved.
-pub(super) fn fill_fits(rt: &mut RuntimeCore) {
+/// non-committing frames and across proven unchanged-epoch `same_topo.clean_spans`.
+pub(super) fn fill_fits(rt: &mut RuntimeCore, reuse_clean_fits: bool) {
     let n = rt.tree.nodes.len();
     let stamp = (rt.tree.nodes_gen(), current_epoch(), n);
     let k = &mut rt.paint.keep;
-    if k.fits_stamp == Some(stamp) && k.scan_flags.len() == n {
-        return;
-    }
-    for i in 0..n {
+    if k.fits_stamp == Some(stamp) && k.scan_flags.len() == n { return; }
+    let nodes = &rt.tree.nodes;
+    let update_node = |k: &mut PaintKeep, i: usize| {
         let o = k.old[i];
-        let fits = match k.prev.get(o as usize).filter(|r| o != NONE && r.epoch == rt.tree.nodes[i].epoch) {
+        let fits = match k.prev.get(o as usize).filter(|r| o != NONE && r.epoch == nodes[i].epoch) {
             Some(r) => r.fits(),
-            None => static_ok(&rt.tree.nodes[i]),
+            None => static_ok(&nodes[i]),
         };
-        if fits {
-            k.scan_flags[i] |= SCAN_FITS;
+        if fits { k.scan_flags[i] |= SCAN_FITS; } else { k.scan_flags[i] &= !SCAN_FITS; }
+        if nodes[i].vis.screen_box() { k.prev_any_screen_box = true; }
+    };
+    if reuse_clean_fits {
+        let (mut cur, mut si) = (0usize, 0usize);
+        while si < k.same_topo.clean_spans.len() {
+            let (cs, ce) = (k.same_topo.clean_spans[si].0 as usize, k.same_topo.clean_spans[si].1 as usize);
+            si += 1;
+            for i in cur..cs { update_node(k, i); }
+            #[cfg(debug_assertions)]
+            for i in cs..ce {
+                debug_assert_eq!((k.scan_flags[i] & SCAN_FITS) != 0, static_ok(&nodes[i]), "preserved SCAN_FITS mismatch at node {i}");
+                debug_assert!(!nodes[i].vis.screen_box() || k.prev_any_screen_box, "clean span missed screen_box at node {i}");
+            }
+            cur = ce;
         }
+        for i in cur..n { update_node(k, i); }
+    } else {
+        k.prev_any_screen_box = false;
+        for i in 0..n { update_node(k, i); }
     }
     k.fits_stamp = Some(stamp);
 }

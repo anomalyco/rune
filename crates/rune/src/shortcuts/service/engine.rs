@@ -1,10 +1,9 @@
 use std::{collections::HashMap, sync::Mutex};
 
-use super::Connect;
+use super::{Connect, system_owner_via_hook};
 use super::machine::{BindEffect, BindEvent, Bindings, step_bindings};
 use crate::shortcuts::{
     DoublePress, NativeBackend, Shortcut, ShortcutDetails, ShortcutError, ShortcutId, Sink, Trigger,
-    system_owner,
 };
 
 /// Every App's native registrations in this process, with the App's title, so a conflict
@@ -109,7 +108,7 @@ impl Engine {
         let other = NATIVE.lock().unwrap().iter()
             .find(|(_, trigger, _)| matches!(trigger, Trigger::Chord(s) if s == shortcut))
             .map(|(.., title)| (*title).into());
-        other.or_else(|| system_owner(shortcut))
+        other.or_else(|| system_owner_via_hook(shortcut))
     }
 
     pub(super) fn release(&mut self) {

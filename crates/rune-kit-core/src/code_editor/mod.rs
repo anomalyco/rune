@@ -31,6 +31,8 @@ mod gutter;
 #[cfg(test)]
 mod gutter_press_tests;
 mod highlight;
+#[cfg(test)]
+mod highlight_large_tests;
 mod source;
 #[cfg(test)]
 mod parity_and_layout_tests;

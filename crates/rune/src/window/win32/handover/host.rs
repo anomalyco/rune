@@ -312,7 +312,7 @@ impl Host {
         // warm worker, and while the GPU finishes that frame nothing is prepared: a frame it is
         // slow to finish would read to the worker as a window at rest.
         if !matches!(w.native.mode, SurfaceMode::HandingOver { .. }) {
-            renderer.set_prewarm_effects(crate::window::surface::setup::host_prewarm_effects(
+            renderer.core.set_prewarm_effects_if_hooked(crate::window::surface::setup::host_prewarm_effects(
                 self.prewarm_effects,
                 gpu.adapter.get_info().device_type,
             ));
@@ -488,7 +488,7 @@ impl Host {
                 crate::marks::mark("gpu.window.handed");
                 // The window is the GPU's: its effects are named now (`gpu_ready`), and the warm
                 // worker starts its rest from here.
-                renderer.set_prewarm_effects(crate::window::surface::setup::host_prewarm_effects(
+                renderer.core.set_prewarm_effects_if_hooked(crate::window::surface::setup::host_prewarm_effects(
                     self.prewarm_effects,
                     gpu.adapter.get_info().device_type,
                 ));

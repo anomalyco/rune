@@ -74,6 +74,7 @@ impl WarmedBackdropBlur {
         uber_key: crate::pipelines::cache::UberKey,
         format: wgpu::TextureFormat,
     ) -> Self {
+        super::hooks::register_backdrop_blur();
         use crate::pipelines::cache;
         let device_cache = cache::for_device(device);
         let precompiled_flag = cache::pass_precompiled();

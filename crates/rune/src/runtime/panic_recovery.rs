@@ -487,7 +487,7 @@ pub(in crate::runtime) fn default_fallback_view(report: &PanicReport, env: Env) 
                                 .radius(6.0)
                                 .fill(secondary_bg)
                                 .border(1.0, border)
-                                .on_press(TxHandler::any(move |tx| tx.copy(copy_details.clone())))
+                                .on_press(TxHandler::any(move |tx| tx.copy_if_registered(copy_details.clone())))
                                 .child(
                                     text("Copy details")
                                         .font(TextStyle::new(13.0, 500.0))

@@ -26,6 +26,10 @@ pub(crate) use rune_transfer::drag_out::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use snapshot::snapshot;
+#[cfg(target_os = "macos")]
+pub(crate) use start::consume_macos_escape;
+#[cfg(x11)]
+pub(crate) use start::{pump_x11, shutdown_x11};
 #[cfg(not(target_arch = "wasm32"))]
 #[allow(unused_imports)]
 pub(crate) use start::{SnapshotSource, begin_from, capture_and_notify};

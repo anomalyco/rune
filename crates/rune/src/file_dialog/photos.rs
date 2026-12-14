@@ -109,7 +109,7 @@ pub struct PhotoPickerOptions {
 
 impl Default for PhotoPickerOptions {
     fn default() -> Self {
-        Self {
+        super::register_file_dialog(); Self {
             filter: PhotoFilter::Images,
             selection_limit: Some(NonZeroUsize::MIN),
             representation: PhotoRepresentation::Compatible,
@@ -236,6 +236,7 @@ impl Tx {
         options: PhotoPickerOptions,
         on_answer: impl FnOnce(&mut S, PhotoPickerResult, &mut Tx) + 'static,
     ) {
+        super::register_file_dialog();
         let multiple = options.is_multiple();
         let on_answer: AnswerFn = Box::new(move |s, result, tx| {
             // None once the playground has dropped the stage that asked.

@@ -165,6 +165,35 @@ impl RuntimeCore {
             &next_summary.flags.inputs,
             prev_summary_valid,
         );
+        let same_id_topo = !first
+            && !any_gone
+            && old_present_len == present_len
+            && old_nodes.len() == present_len
+            && nodes.len() == present_len
+            && is_same_id_topo(&old_nodes, &nodes, &memo_reused);
+        if same_id_topo {
+            let clean_epochs_proven = self.paint.keep.matches_cur_nodes_gen(prev_nodes_gen)
+                && kind == relayout::CommitKind::Rebuild
+                && !self.tree.node_index.last_solve_bumped_reused_epoch()
+                && prev_summary_valid
+                && scratch.prev_summary.node_lists.live.is_empty()
+                && next_summary.node_lists.live.is_empty()
+                && self.motion.reflow_widths.is_empty()
+                && self.commit.eager_scroll_cull.is_empty()
+                && eager_scroll_culls.as_ref().is_none_or(Vec::is_empty);
+            self.paint.keep.note_same_id_topo(
+                prev_nodes_gen,
+                self.tree.nodes_gen(),
+                present_len,
+                clean_epochs_proven,
+                &skip_spans,
+                &memo_reused,
+                &next_summary.virtual_list,
+                self.tree.text_fill_gen,
+            );
+        } else {
+            self.paint.keep.clear_same_id_topo();
+        }
         if !any_gone {
             self.tree.exit_slots.clear();
             old_nodes =
@@ -223,6 +252,8 @@ impl RuntimeCore {
         scratch.time_scales = time_scales;
         scratch.exit_parents = exit_parents;
         self.tree.nodes = nodes;
+        self.tree.node_index.mark_synced(self.tree.nodes.len());
+        self.tree.node_index.clear_solve_meta();
         if !self.motion.reflow_widths.is_empty() {
             let (tree, scene) = (&self.tree, &self.scene);
             self.motion.reflow_widths.retain(|&id, last| {
@@ -398,6 +429,54 @@ impl RuntimeCore {
         }
         modal_cb || step_cb || follows_cb || self.kbd.focus_request.is_some()
     }
+}
+
+/// Returns `true` when `old_nodes` and `nodes` have identical `(id, parent)` at every index,
+/// skipping interior slots of in-place `same_path` [`memo_reuse::ReusedSpan`]s whose siblings
+/// share the span root's old and new parent.
+fn is_same_id_topo(
+    old_nodes: &[Node],
+    nodes: &[Node],
+    reused: &[memo_reuse::ReusedSpan],
+) -> bool {
+    let n = nodes.len();
+    if old_nodes.len() != n {
+        return false;
+    }
+    let mut cur = 0usize;
+    for span in reused {
+        if !span.same_path
+            || span.len == 0
+            || span.new_start != span.old_start
+            || span.new_start < cur
+            || span.new_start.checked_add(span.len).is_none_or(|e| e > n)
+        {
+            continue;
+        }
+        for i in cur..span.new_start {
+            if old_nodes[i].id != nodes[i].id || old_nodes[i].parent() != nodes[i].parent() {
+                return false;
+            }
+        }
+        let r = span.new_start;
+        if old_nodes[r].id != nodes[r].id || old_nodes[r].parent() != nodes[r].parent() {
+            return false;
+        }
+        cur = r + span.len;
+    }
+    for i in cur..n {
+        if old_nodes[i].id != nodes[i].id || old_nodes[i].parent() != nodes[i].parent() {
+            return false;
+        }
+    }
+    #[cfg(debug_assertions)]
+    for (i, (old_n, new_n)) in old_nodes.iter().zip(nodes).enumerate() {
+        debug_assert!(
+            old_n.id == new_n.id && old_n.parent() == new_n.parent(),
+            "is_same_id_topo mismatch at node {i}"
+        );
+    }
+    true
 }
 
 /// Recycles retired non-secure `Box<InputSpec>` allocations (carrying pre-allocated `String`

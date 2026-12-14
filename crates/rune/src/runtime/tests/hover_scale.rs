@@ -202,13 +202,13 @@ fn hover_scale_lights_on_visible_keyboard_focus_only() {
     tab(&mut rt);
     rt.frame(DT);
     assert!((info(&rt, "a").scale - 1.05).abs() < 1e-4, "keyboard focus grows hover_scale");
-    assert_eq!(rt.stats.commits, commits0 + 1, "Tab focus move commits once without extra hover_scale commits");
+    assert_eq!(rt.stats.commits, commits0, "Tab focus move needs zero commits");
 
     // Tab to `b` releases `a`'s hover_scale back to 1.0.
     tab(&mut rt);
     rt.frame(DT);
     assert!((info(&rt, "a").scale - 1.0).abs() < 1e-4, "blur resets hover_scale");
-    assert_eq!(rt.stats.commits, commits0 + 2, "second Tab focus move commits once");
+    assert_eq!(rt.stats.commits, commits0, "second Tab focus move needs zero commits");
 
     // Pointer click focuses `a` without keyboard-visible modality; moving pointer away returns to 1.0.
     rt.pointer_move(50.0, 30.0);
@@ -237,7 +237,7 @@ fn group_scale_follows_hover_group_focus_shared_alone_and_group_motion() {
                     .hover_motion(Anim::INSTANT, Anim::INSTANT)
                     .child(el().key("photo").size(60.0, 60.0).fill(Color::WHITE).group_scale(1.04))
                     .child(el().key("slow-badge").size(40.0, 40.0).fill(Color::WHITE).group_scale(1.2).group_motion(linear, linear))
-                    .child(el().key("inner-btn").size(40.0, 40.0).focusable(true).on_press(|_: &mut ()| {}))
+                    .child(el().key("inner-btn").label("Inner").size(40.0, 40.0).focusable(true).on_press(|_: &mut ()| {}))
                     .child(el().key("solo").size(40.0, 40.0).hover_alone()),
             )
             .child(
@@ -248,6 +248,7 @@ fn group_scale_follows_hover_group_focus_shared_alone_and_group_motion() {
                     .hover_motion(Anim::INSTANT, Anim::INSTANT)
                     .child(
                         el().key("toggle")
+                            .label("Toggle")
                             .size(60.0, 60.0)
                             .focusable(true)
                             .on_press(|_: &mut ()| {})
@@ -297,7 +298,7 @@ fn group_scale_follows_hover_group_focus_shared_alone_and_group_motion() {
     rt.frame(0.0);
     assert_eq!(rt.focused_key().as_deref(), Some("inner-btn"));
     assert!((info(&rt, "photo").scale - 1.04).abs() < 1e-4, "keyboard focus in hover_group lights group_scale");
-    assert_eq!(rt.stats.commits, commits0 + 1, "first Tab focus move commits once");
+    assert_eq!(rt.stats.commits, commits0, "first Tab focus move needs zero commits");
 
     // Tab into `toggle` inside `hover_group_pointer`: `chev` (group_focus_within) lights, `ptr-img` does not.
     tab(&mut rt);
@@ -306,13 +307,13 @@ fn group_scale_follows_hover_group_focus_shared_alone_and_group_motion() {
     assert!((info(&rt, "photo").scale - 1.0).abs() < 1e-4);
     assert!((info(&rt, "chev").scale - 1.1).abs() < 1e-4, "group_focus_within lights group_scale");
     assert!((info(&rt, "ptr-img").scale - 1.0).abs() < 1e-4, "hover_group_pointer ignores keyboard focus");
-    assert_eq!(rt.stats.commits, commits0 + 2, "second Tab focus move commits once");
+    assert_eq!(rt.stats.commits, commits0, "second Tab focus move needs zero commits");
 
     // Shared hover group: hovering `peer-a` scales `peer-b`'s `peer-child`.
     rt.pointer_move(50.0, 150.0);
     rt.frame(0.0);
     assert!((info(&rt, "peer-child").scale - 1.06).abs() < 1e-4, "hover_group_shared drives group_scale");
-    assert_eq!(rt.stats.commits, commits0 + 2, "hover_group_shared needs zero commits");
+    assert_eq!(rt.stats.commits, commits0, "hover_group_shared needs zero commits");
 }
 
 #[test]

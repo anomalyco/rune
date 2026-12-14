@@ -83,6 +83,7 @@ impl Measurement<'_> {
     /// is the scroll viewport `el` is the content of.
     #[allow(clippy::too_many_arguments)]
     pub(in crate::runtime) fn window_tree_impl(&mut self, el: &mut El, parent: &str, index: usize, scroll: Option<ScrollCtx<'_>>, tx: &Tx, force_all: bool, bounds_xy: (f32, f32), inert: bool, disabled: bool, selection_off: bool, freeze_while_selected: bool, in_secure: bool, group: Option<&str>, parent_sx: bool, keep_windows: bool, in_region: bool) {
+        self.node_index.clear_same_grid();
         let mut ctx = AxisScrollCtx::from_single(scroll);
         ctx.in_whole_rows = !parent.is_empty() && self.committed_node(parent).is_some_and(|p| self.nodes[p].in_whole_rows());
         self.window_tree_axis(el, parent, index, ctx, tx, force_all, bounds_xy, inert, disabled, selection_off, freeze_while_selected, in_secure, group, parent_sx, keep_windows, in_region, crate::el::Flow::Ltr);
@@ -90,6 +91,7 @@ impl Measurement<'_> {
 
     #[allow(clippy::too_many_arguments)]
     pub(in crate::runtime) fn window_tree_inner_impl(&mut self, el: &mut El, parent: &str, index: usize, scroll: Option<ScrollCtx<'_>>, tx: &Tx, force_all: bool, bounds_xy: (f32, f32), inert: bool, disabled: bool, selection_off: bool, freeze_while_selected: bool, in_secure: bool, group: Option<&str>, parent_sx: bool, keep_windows: bool, in_region: bool, parent_flow: crate::el::Flow) {
+        self.node_index.clear_same_grid();
         let mut ctx = AxisScrollCtx::from_single(scroll);
         ctx.in_whole_rows = !parent.is_empty() && self.committed_node(parent).is_some_and(|p| self.nodes[p].in_whole_rows());
         self.window_tree_axis(el, parent, index, ctx, tx, force_all, bounds_xy, inert, disabled, selection_off, freeze_while_selected, in_secure, group, parent_sx, keep_windows, in_region, parent_flow);
@@ -156,6 +158,10 @@ impl Measurement<'_> {
             if let Some((cols, cell_w)) = w.grid_columns {
                 let v = self.virtuals.get_mut(&path).expect("windowed");
                 v.apply_grid_style(&mut el.style, cols, cell_w, w.pad_start, w.pad_end);
+                let same_grid = (w.same && !v.keys.is_empty() && !v.shown.is_empty())
+                    .then(|| self.path_ids.get(path.as_str()).copied())
+                    .flatten();
+                self.node_index.record_same_grid(same_grid);
             } else if w.horizontal {
                 el.style.set_pad_left(w.pad_start);
                 el.style.set_pad_right(w.pad_end);
@@ -342,6 +348,7 @@ impl Measurement<'_> {
                 let full_rows = v.grid_full_rows.clone();
                 let full_row_w = v.grid_full_row_width();
                 let key_diagnostics = &mut *self.key_diagnostics;
+                let splice_undo = &mut self.splice_undo;
                 let mut repair_path = String::new();
                 let mut build = |i: usize, key: &str| {
                     let tag = crate::memo::virtual_row_tag(path, key);
@@ -354,7 +361,13 @@ impl Measurement<'_> {
                     // with the source; the source still wins over any different builder key.
                     if row.key.as_deref() != Some(key) { row.set_key(key); }
                     // The view's key repair ran before these rows existed.
-                    if crate::input::key_diagnostics::clean(&row) { return row; }
+                    let plain_clean = !row.cold.has_memo()
+                        && match row.children.as_slice() {
+                            [] => true,
+                            [only] => only.children.is_empty() && !only.cold.has_memo(),
+                            _ => false,
+                        };
+                    if plain_clean || crate::input::key_diagnostics::clean(&row) { return row; }
                     repair_path.clear();
                     repair_path.reserve(path.len() + 1 + key.len());
                     repair_path.push_str(path);
@@ -408,17 +421,16 @@ impl Measurement<'_> {
                             is_full_row.then_some(full_row_w),
                             quiet,
                         );
+                        let no_anchor = row.cold.get().is_some_and(|c| c.scroll_edges.no_anchor);
+                        if let Some(undo) = splice_undo.as_mut() {
+                            undo.record_no_anchor(path, v, i, no_anchor);
+                        }
+                        v.set_row_no_anchor(i, no_anchor);
                         row
                     }),
                 );
                 el.flags.propagate_from(row_flags);
             });
-            for (i, row) in v.mounted_indices().zip(&el.children) {
-                if let Some(undo) = self.splice_undo.as_mut() {
-                    undo.record_no_anchor(path, v, i, row.cold.scroll_edges.no_anchor);
-                }
-                v.set_row_no_anchor(i, row.cold.scroll_edges.no_anchor);
-            }
             v.reanchor_if_excluded();
             v.row_reads = reads;
             // Rows a pass that doesn't commit built aren't the nodes a memo would keep.
@@ -512,21 +524,27 @@ fn measure_one_virtual(
     let (horizontal, sole_scroll_child, nested, si) = {
         let Some(v) = virtuals.get_mut(path) else { return false };
     if v.is_grid() {
-        let items = children(nodes, ci).map(|c| {
-            let n = &nodes[c];
-            (n.key.as_deref(), n.local.h, n.scroll_edges.no_anchor)
-        });
-        let splice_undo = &mut *ctx.splice_undo;
-        measure_grid_children(v, items, |v, ev| {
-            if let Some(undo) = splice_undo.as_mut() {
-                match ev {
-                    GridMeasureUndo::Row(r) => undo.record_measured_row(path, v, r),
-                    GridMeasureUndo::NoAnchor(idx, no_anchor) => {
-                        undo.record_no_anchor(path, v, idx, no_anchor);
+        let skip_grid_measure = ctx.splice_undo.is_none()
+            && !v.keys.is_empty()
+            && ctx.node_index.last_solve_taffy_visits() == Some(0)
+            && ctx.node_index.is_same_grid(nodes[ci].id);
+        if !skip_grid_measure {
+            let items = children(nodes, ci).map(|c| {
+                let n = &nodes[c];
+                (n.key.as_deref(), n.local.h, n.scroll_edges.no_anchor)
+            });
+            let splice_undo = &mut *ctx.splice_undo;
+            measure_grid_children(v, items, |v, ev| {
+                if let Some(undo) = splice_undo.as_mut() {
+                    match ev {
+                        GridMeasureUndo::Row(r) => undo.record_measured_row(path, v, r),
+                        GridMeasureUndo::NoAnchor(idx, no_anchor) => {
+                            undo.record_no_anchor(path, v, idx, no_anchor);
+                        }
                     }
                 }
-            }
-        });
+            });
+        }
         let actual_w = nodes[ci].local.w;
         let spec = crate::el::virtual_list::VirtualGridSpec {
             cell_w: v.grid_cell_w,

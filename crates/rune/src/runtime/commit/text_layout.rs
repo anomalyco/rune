@@ -583,7 +583,15 @@ pub(in crate::runtime) fn can_keep_reused_text_layout(
         return false;
     }
     if laid_content_width(old, tables, reflow) == w {
-        if !spec.wrap && node.elided.is_none() && (spec.truncate || spec.max_lines > 0) {
+        // When `node` was moved directly from `old` (`old.is_moved_stub()`) with no active
+        // reflow, both `layout` and `elided` were already computed at width `w`, `scale`, and
+        // `text_epoch` (`leaf_measure` never stores un-elided single-line layouts onto reused
+        // nodes), so re-checking `parley::Layout` line widths is unnecessary.
+        if (!old.is_moved_stub() || reflow.is_some())
+            && !spec.wrap
+            && node.elided.is_none()
+            && (spec.truncate || spec.max_lines > 0)
+        {
             return single_line_fits_without_elision(layout, spec, w, scale);
         }
         return true;

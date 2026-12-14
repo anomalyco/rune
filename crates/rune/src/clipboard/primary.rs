@@ -172,7 +172,7 @@ impl Client {
                 // arboard takes the text up front: the host builds it on its next turn.
                 ClaimDispatch::Fallback => {
                     primary.wanted = true;
-                    (self.wake)();
+                    self.fire_wake();
                 }
             }
         }
@@ -184,8 +184,8 @@ impl Client {
             }
         }
         if let Some(target) = primary.paste.take() {
-            let reply_tx = self.sender.clone();
-            let wake_reply = self.wake.clone();
+            let reply_tx = self.inner().sender.clone();
+            let wake_reply = self.wake_clone();
             let deliver = Box::new(move |target: String, text: String, wake_needed: bool| {
                 if text.is_empty() { return; }
                 let answer = Purpose::Paste(Some(target), Forms::Text)
@@ -194,10 +194,10 @@ impl Client {
                     wake_reply();
                 }
             });
-            match crate::platform::wayland::primary_selection::wire::try_read(target, self.wake.clone(), deliver) {
+            match crate::platform::wayland::primary_selection::wire::try_read(target, self.wake_clone(), deliver) {
                 ReadDispatch::Handled => {}
                 ReadDispatch::Fallback(target) => {
-                    send(Request::Read { target, reply: self.sender.clone(), wake: self.wake.clone() });
+                    send(Request::Read { target, reply: self.inner().sender.clone(), wake: self.wake_clone() });
                 }
             }
         }
