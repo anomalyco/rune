@@ -248,8 +248,10 @@ impl RuntimeCore {
     /// Schedules a trailing full-frame hover refresh (and passive HUD shape flush when any
     /// passive versioned shape was deferred across `PoseOnly`) when a pose-only scroll burst ends.
     pub(in crate::runtime) fn finish_retained_pose_wheel_burst(&mut self) {
+        let gesture_done = !self.has_active_pose_scroll_gesture();
         let needs_hover = self.paint.present.as_deref_mut().is_some_and(|b| {
             b.set_pending_pose_wheel(false);
+            if gesture_done { b.clear_lazy_pose_arm(); }
             b.take_pose_burst_hover_refresh()
         });
         if needs_hover {
@@ -548,14 +550,14 @@ impl RuntimeCore {
             None
         };
         if let Some(drv) = app
-            && let Err(reason) = self.try_slide_armed_visible_rows_for_pose(drv)
+            && let Err((reason, ran)) = self.try_slide_armed_visible_rows_for_pose(drv)
         {
-            return Err(self.finish_pose_slide_reject(wheel_step, reason));
+            return Err(self.finish_pose_slide_reject(wheel_step, reason, ran));
         }
         if let Some(armed) = self.paint.present.as_deref().and_then(PresentBridge::armed_pose_layer).cloned()
             && let Err(reason) = self.verify_armed_virtual_window_live(&armed, None)
         {
-            return Err(self.finish_pose_slide_reject(wheel_step, reason));
+            return Err(self.finish_pose_slide_reject(wheel_step, reason, false));
         }
         let vp = PresentRect::new(0.0, 0.0, self.viewport.0, self.viewport.1);
         let scale = self.env.scale;
@@ -587,6 +589,7 @@ impl RuntimeCore {
         self.paint.present = Some(bridge);
         match res {
             Ok(plan) => {
+                self.cancel_timer_frame();
                 self.motion.mark_rewind_needs_resync();
                 if let Some(ws) = wheel_step {
                     if let Some((id, next_clock)) = ws.deferred_hand {
@@ -784,7 +787,7 @@ impl RuntimeCore {
     #[inline]
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn retained_present_animating(&self) -> bool {
-        self.paint.present.as_deref().is_some_and(PresentBridge::is_animating) || self.wheel_ease_pose_active()
+        self.paint.present.as_deref().is_some_and(PresentBridge::is_animating) || self.wheel_ease_pose_active() || self.only_armed_chrome_opacity_tracks_active()
     }
 
     /// Next host wake deadline requested by `InlinePresenter`, or `None` when unused/idle.

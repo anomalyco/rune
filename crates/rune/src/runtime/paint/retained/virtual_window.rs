@@ -417,8 +417,13 @@ impl RuntimeCore {
             block_cert!();
         }
 
-        let (rows, cur, pad, vp, max_list_offset) =
-            (v.row_count(), v.mounted_row_range(), v.pad_start_f64(), f64::from(v.viewport), v.max_offset());
+        let (rows, cur, pad, vp, max_list_offset) = (
+            v.row_count(),
+            v.mounted_row_range(),
+            v.pad_start_f64(),
+            f64::from(v.viewport),
+            v.camera_max_offset(),
+        );
         let has_vis_obs = self.tree.nodes[list_idx].handlers.get().is_some_and(|h| h.on_visible_rows.is_some());
         // `observed_visible_*` compares row indices against `0..total_rows`, whereas `virtual_grid`
         // reports item ranges (`0..keys.len()`); fail closed only when a grid attaches `on_visible_rows`.
@@ -455,26 +460,9 @@ impl RuntimeCore {
         }
         let tb = painted_coverage.threshold_bounds;
 
-        let mounted_row_bounds: std::sync::Arc<[(f32, f32)]> = {
-            let idx = v.extent_index();
-            let gap = idx.gap();
-            let default_ext = idx.default_extent();
-            let mut sum_ext = if cur.start == 0 {
-                0.0
-            } else {
-                v.prefix(cur.start) - (cur.start as f64) * gap
-            };
-            (cur.start..cur.end)
-                .map(|r| {
-                    let ext = idx.extent_of(r).unwrap_or(default_ext);
-                    let gap_before = (r as f64) * gap;
-                    let top = (pad + sum_ext + gap_before) as f32;
-                    sum_ext += ext;
-                    let bot = (pad + sum_ext + gap_before) as f32;
-                    (top, bot)
-                })
-                .collect()
-        };
+        let mounted_row_bounds: std::sync::Arc<[(f64, f64)]> = (cur.start..cur.end)
+            .map(|r| (pad + v.prefix(r), pad + v.row_end(r + 1)))
+            .collect();
         let win_vp = PresentRect::new(0.0, 0.0, self.viewport.0, self.viewport.1);
         let subtree_digest = self.scrollport_scoped_digest(cap.node_index, list_idx);
         let cert = VirtualWindowCertificate {
@@ -617,7 +605,7 @@ impl RuntimeCore {
             || v.top.to_bits() != cert.list_top_pt.to_bits()
             || f64::from(v.viewport).to_bits() != cert.list_viewport_pt.to_bits()
             || v.pad_start_f64().to_bits() != cert.list_pad_top_pt.to_bits()
-            || v.max_offset().to_bits() != cert.max_list_offset_pt.to_bits()
+            || v.camera_max_offset().to_bits() != cert.max_list_offset_pt.to_bits()
             || (f64::from(v.viewport) * f64::from(v.edge_vp())).to_bits() != cert.edge_pt.to_bits()
             || live_scroll_max != Some(cert.scroll_max_y_pt.to_bits())
         {
@@ -656,13 +644,12 @@ impl RuntimeCore {
                     cert.list_offset_at(snapped_y.clamp(0.0, cert.scroll_max_y_pt)),
                 ))
         {
-            let sy32 = sy_cl as f32;
-            let snap32 = snapped_y.clamp(0.0, cert.scroll_max_y_pt) as f32;
-            let Some((s, e)) = cert.visible_range_at(sy32) else {
+            let snap_cl = snapped_y.clamp(0.0, cert.scroll_max_y_pt);
+            let Some((s, e)) = cert.visible_range_at(sy_cl) else {
                 return Err(PoseRejectReason::OutsidePaintedCoverage);
             };
-            if !cert.can_slide_visible_range_at(sy32)
-                || cert.visible_range_at(snap32) != Some((s, e))
+            if !cert.can_slide_visible_range_at(sy_cl)
+                || cert.visible_range_at(snap_cl) != Some((s, e))
                 || v.visible_range(lo, false) != (s..e)
                 || !list_node
                     .handlers

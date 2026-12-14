@@ -377,6 +377,12 @@ impl RuntimeCore {
     /// proceeds without disarming).
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn pre_poll_for_pose(&mut self, app: &mut dyn crate::runtime::AppDriver) -> bool {
+        if !self.any_wheel_ease_active()
+            && let Err((reason, ran)) = self.try_slide_armed_visible_rows_for_pose(app)
+        {
+            let _ = self.finish_pose_slide_reject(None, reason, ran);
+            return true;
+        }
         let saved_clock = self.clock;
         let keep_scroll_clock = self.any_wheel_ease_active() || self.touch_coast_animating();
         let stale = self.poll_alone(app);
@@ -395,7 +401,13 @@ impl RuntimeCore {
             || steps
             || self.commit.virtual_fill.resuming(self.clock)
             || self.commit.virtual_items.fill_resuming(self.clock);
-        self.resting_wake_frame(needs_full);
+        if !needs_full {
+            // Schedule pending wakes immediately while arming `TimerWake::Asked` so any late
+            // `PoseOnly` rejection falling back to `FrameDecision::Full` on this frame never
+            // double-polls in `frame_step`; `step_retained_pose_only_inner` clears it on `Ok`.
+            self.frame.schedule_pending_wakes_from(self.clock);
+        }
+        self.resting_wake_frame(true);
         if !needs_full && keep_scroll_clock {
             self.clock = saved_clock;
         }
@@ -435,7 +447,7 @@ impl RuntimeCore {
     pub(in crate::runtime::paint::retained) fn try_slide_armed_visible_rows_for_pose(
         &mut self,
         app: &mut dyn crate::runtime::AppDriver,
-    ) -> Result<(), PoseRejectReason> {
+    ) -> Result<(), (PoseRejectReason, bool)> {
         let Some(armed) = self
             .paint
             .present
@@ -452,7 +464,7 @@ impl RuntimeCore {
             return Ok(());
         }
         let Some(st) = self.scroll.scrolls.get(&armed.root_node) else {
-            return Err(PoseRejectReason::GenerationMismatch);
+            return Err((PoseRejectReason::GenerationMismatch, false));
         };
         let (sx, sy) = (st.x.offset, st.offset);
         let sy_cl = sy.clamp(0.0, cert.scroll_max_y_pt);
@@ -462,12 +474,13 @@ impl RuntimeCore {
         if cert.preserves_visible_range_at(lo) && cert.preserves_visible_range_at(snapped_lo) {
             return Ok(());
         }
-        self.verify_armed_virtual_window_live_for_slide(&armed, Some((sx, sy)))?;
-        let Some((first_vis, end_vis)) = cert.visible_range_at(sy_cl as f32) else {
-            return Err(PoseRejectReason::OutsidePaintedCoverage);
+        self.verify_armed_virtual_window_live_for_slide(&armed, Some((sx, sy)))
+            .map_err(|r| (r, false))?;
+        let Some((first_vis, end_vis)) = cert.visible_range_at(sy_cl) else {
+            return Err((PoseRejectReason::OutsidePaintedCoverage, false));
         };
         let Some(&list_idx) = self.tree.node_index.get(&cert.list_node) else {
-            return Err(PoseRejectReason::GenerationMismatch);
+            return Err((PoseRejectReason::GenerationMismatch, false));
         };
         let list_path = self.tree.nodes[list_idx].path.to_string();
 
@@ -518,15 +531,15 @@ impl RuntimeCore {
             if tx_mutated {
                 crate::runtime::input::action::merge(&mut self.frame.pending, obs_tx);
             }
-            return Err(PoseRejectReason::UnrelatedDirtyOrCommit);
+            return Err((PoseRejectReason::UnrelatedDirtyOrCommit, true));
         }
         if !self
             .paint
             .present
             .as_deref_mut()
-            .is_some_and(|b| b.slide_armed_visible_rows(first_vis, end_vis))
+            .is_some_and(|b| b.slide_armed_visible_rows_at(first_vis, end_vis, lo, snapped_lo))
         {
-            return Err(PoseRejectReason::OutsidePaintedCoverage);
+            return Err((PoseRejectReason::OutsidePaintedCoverage, true));
         }
         Ok(())
     }
@@ -535,10 +548,18 @@ impl RuntimeCore {
         &mut self,
         wheel_step: Option<super::WheelEasePoseStep>,
         reason: PoseRejectReason,
+        observer_ran: bool,
     ) -> PoseRejectReason {
         if let Some(ws) = wheel_step {
-            self.rollback_wheel_ease_pose(ws.rollback, reason, true, true);
-            return reason;
+            if !observer_ran {
+                self.rollback_wheel_ease_pose(ws.rollback, reason, true, true);
+                return reason;
+            }
+            // Observer already delivered for the stepped candidate offset and updated
+            // `v.reported_visible`: keep `st.offset`/`st.mode` at the candidate offset so
+            // `frame_step`'s `report_visible_rows` never contradicts or double-fires on fallback.
+            self.clock = ws.rollback.clock;
+            self.sync_retained_scroll_hold_wake();
         }
         if let Some(bridge) = self.paint.present.as_deref_mut() {
             if reason == PoseRejectReason::OutsidePaintedCoverage {
@@ -587,14 +608,52 @@ impl RuntimeCore {
         if shared {
             app.notify_state_changed();
         }
+        let mut needs_followup = false;
         if dirty {
-            self.commit.dirty = true;
+            if self.layout_feedback_open() {
+                self.count_layout_echo(true, false);
+                let mut follow_tx = crate::Tx {
+                    commit: if self.settled {
+                        crate::el::Commit::SettleKeepScroll
+                    } else {
+                        crate::el::Commit::Instant
+                    },
+                    preserve_scroll_slack: true,
+                    ..crate::Tx::default()
+                };
+                crate::runtime::input::action::merge(&mut follow_tx, obs_tx);
+                self.commit.dirty = false;
+                self.commit.set_state_unchanged(false);
+                self.commit_for(app, &follow_tx, crate::runtime::CommitWhy::LAYOUT);
+                self.apply_keeps(app);
+                self.scene.present();
+                self.commit.sync_scene_gauge(&self.scene);
+                let running = self.scene.store().running();
+                *waits = running.then(|| self.scene.store().waiting_until()).flatten();
+                if running && waits.is_none() {
+                    *sources |= AnimSource::TRACKS;
+                    *animating = true;
+                }
+            } else {
+                self.commit.dirty = true;
+                crate::runtime::input::action::merge(&mut self.frame.pending, obs_tx);
+                needs_followup = true;
+            }
+        } else {
+            crate::runtime::input::action::merge(&mut self.frame.pending, obs_tx);
         }
-        crate::runtime::input::action::merge(&mut self.frame.pending, obs_tx);
         if self.live_pending() {
             self.sync_scroll_updates(app, completions_queued, sources, waits, animating);
         }
-        dirty
+        needs_followup
+    }
+
+    #[inline]
+    pub(in crate::runtime::paint::retained) fn has_active_pose_scroll_gesture(&self) -> bool {
+        self.wheel_gesture_active()
+            || self.has_active_scroll_coast()
+            || self.scroll.has_active_wheel_ease()
+            || self.touch_coast_animating()
     }
 
     /// Returns `true` when a pass-through `Full` paint should retain `same_gesture_rearm` across
@@ -612,10 +671,7 @@ impl RuntimeCore {
         {
             return true;
         }
-        let active_gesture = self.wheel_gesture_active()
-            || self.any_wheel_ease_active()
-            || self.touch_coast_animating();
-        active_gesture
+        self.has_active_pose_scroll_gesture()
             && !self.has_continuous_pose_blocker()
             && bridge.frame_captures.iter().any(|c| {
                 matches!(
@@ -632,11 +688,8 @@ impl RuntimeCore {
         bridge: &mut PresentBridge,
         had_lazy_rearm: bool,
     ) {
-        let active_gesture = self.wheel_gesture_active()
-            || self.any_wheel_ease_active()
-            || self.touch_coast_animating();
         if had_lazy_rearm
-            && active_gesture
+            && self.has_active_pose_scroll_gesture()
             && bridge.armed_pose_layer().is_none()
             && !self.has_continuous_pose_blocker()
         {

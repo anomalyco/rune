@@ -145,11 +145,7 @@ fn step_pose_driver(
     rt: &mut Runtime<SlideState>,
     target: [u32; 2],
 ) -> Result<crate::present::PosePlan, PoseRejectReason> {
-    let mut out = None;
-    rt.with_driver(&mut |core, drv| {
-        out = Some(core.step_retained_pose_only_with_driver(drv, target, 1, 1));
-    });
-    out.unwrap()
+    rt.with_scoped_driver(|core, drv| core.step_retained_pose_only_with_driver(drv, target, 1, 1))
 }
 
 #[test]
@@ -166,7 +162,7 @@ fn certified_readonly_on_visible_rows_slides_in_pose_only_with_zero_rebuilds() {
     let reports0 = rt.state.reports.len();
 
     // Scroll across multiple 60pt row boundaries inside mounted overscan: stays in PoseOnly!
-    for &(dy, expected) in &[(-20.0f32, 0..3), (-15.0, 0..4), (-30.0, 1..4)] {
+    for (dy, expected) in [(-20.0f32, 0..3), (-15.0, 0..4), (-30.0, 1..4)] {
         rt.wheel_event(
             WheelEvent::new(0.0, dy)
                 .at(80.0, 80.0)
@@ -301,11 +297,12 @@ fn mid_gesture_gate_rejection_and_full_splice_preserve_same_gesture_rearm() {
             .can_take_pose_only_frame()
     );
 
-    // Preemption by a mid-gesture timer tick must disarm AND preserve `same_gesture_rearm`!
+    // Preemption by a quiet mid-gesture tick returning `NoArmedLayer` must disarm AND preserve
+    // `same_gesture_rearm` while `wheel_gesture_active()` is true!
     rt.core_mut().record_pose_gate_rejection(
         false,
         false,
-        Err(PoseRejectReason::UnrelatedDirtyOrCommit),
+        Err(PoseRejectReason::NoArmedLayer),
         false,
         false,
     );
@@ -313,7 +310,7 @@ fn mid_gesture_gate_rejection_and_full_splice_preserve_same_gesture_rearm() {
     assert!(bridge.armed_pose_layer().is_none());
     assert!(
         bridge.wants_lazy_pose_arm(),
-        "mid-gesture gate rejection must preserve same_gesture_rearm while wheel_gesture_active"
+        "mid-gesture NoArmedLayer gate rejection must preserve same_gesture_rearm"
     );
 
     // Subsequent mid-gesture Full frame (e.g. overscan splice) must keep `same_gesture_rearm`
@@ -327,5 +324,266 @@ fn mid_gesture_gate_rejection_and_full_splice_preserve_same_gesture_rearm() {
             .unwrap()
             .wants_lazy_pose_arm(),
         "mid-gesture Full frame must preserve same_gesture_rearm while gesture is active"
+    );
+
+    // Ending the gesture clears `same_gesture_rearm` once no coast or wheel ease remains.
+    rt.wheel_event(
+        WheelEvent::new(0.0, 0.0)
+            .at(80.0, 80.0)
+            .phase(GesturePhase::Ended)
+            .precise(true)
+            .notch(false),
+    );
+    assert!(
+        !rt.core()
+            .paint
+            .present
+            .as_deref()
+            .unwrap()
+            .wants_lazy_pose_arm(),
+        "gesture end must clear same_gesture_rearm when no coast or ease remains"
+    );
+}
+
+#[test]
+fn wheel_ease_mutating_on_visible_rows_rejects_cleanly_and_fires_exactly_once() {
+    let mut rt = Runtime::new(
+        SlideState::new(ObsMode::ReturnTrue),
+        slide_view,
+        (240.0, 190.0),
+        Env::new(true, 1.0),
+    );
+    settle_and_arm(&mut rt, [240, 190]);
+    let views0 = rt.state.views.get();
+    let reports0 = rt.state.reports.len();
+    assert_eq!(rt.state.reports.last(), Some(&(0..3)));
+
+    // Queue a notched wheel ease big enough to cross row 3's boundary on an ease step without
+    // setting `pending_pose_wheel` so `step_retained_pose_only_with_driver` steps `WheelEase`.
+    rt.wheel_event(
+        WheelEvent::new(0.0, -90.0)
+            .at(80.0, 80.0)
+            .precise(false)
+            .notch(true),
+    );
+    let mut rejected = false;
+    for _ in 0..8 {
+        match step_pose_driver(&mut rt, [240, 190]) {
+            Ok(plan) => {
+                rt.core_mut()
+                    .paint
+                    .present
+                    .as_deref_mut()
+                    .unwrap()
+                    .note_pose_submit_succeeded(plan.encoded_frame_id);
+            }
+            Err(PoseRejectReason::UnrelatedDirtyOrCommit) => {
+                rejected = true;
+                break;
+            }
+            Err(other) => panic!("unexpected rejection while stepping WheelEase: {other:?}"),
+        }
+    }
+    assert!(
+        rejected,
+        "WheelEase crossing row boundary with ReturnTrue must reject"
+    );
+    let candidate = rt.state.reports.last().cloned().expect("candidate range");
+    assert_ne!(candidate, 0..3);
+    assert_eq!(rt.state.reports.len(), reports0 + 1);
+
+    // Immediate Full fallback frame must commit the observer's state update without re-reporting
+    // `0..3` or double-firing `candidate`.
+    let _ = rt.frame(1.0 / 120.0);
+    assert!(
+        rt.state.views.get() > views0,
+        "fallback Full frame must rebuild view"
+    );
+    assert!(
+        !rt.state.reports[reports0..].contains(&(0..3)),
+        "fallback Full frame must never revert and re-report old range 0..3: {:?}",
+        &rt.state.reports[reports0..]
+    );
+    let candidate_hits = rt.state.reports[reports0..]
+        .iter()
+        .filter(|r| **r == candidate)
+        .count();
+    assert_eq!(
+        candidate_hits, 1,
+        "candidate range must be delivered exactly once across PoseOnly rejection + Full fallback"
+    );
+}
+
+#[test]
+fn pre_build_scroll_observer_commits_dirty_ui_on_same_frame_without_double_fire() {
+    struct PreBuildState {
+        near_top: bool,
+        calls: usize,
+    }
+    fn view(s: &PreBuildState, _: &mut Cx<PreBuildState>) -> El {
+        el().w_full()
+            .h_full()
+            .child(
+                el().key(if s.near_top {
+                    "top-badge"
+                } else {
+                    "scrolled-badge"
+                })
+                .size(40.0, 12.0),
+            )
+            .child(
+                col()
+                    .key("scroller")
+                    .size(200.0, 150.0)
+                    .scroll(ScrollSpec {
+                        stick_bottom: false,
+                    })
+                    .on_near_top_if(40.0, |st: &mut PreBuildState, near| {
+                        st.calls += 1;
+                        if st.near_top != near {
+                            st.near_top = near;
+                            true
+                        } else {
+                            false
+                        }
+                    })
+                    .child(el().size(180.0, 600.0)),
+            )
+    }
+    let mut rt = Runtime::new(
+        PreBuildState {
+            near_top: true,
+            calls: 0,
+        },
+        view,
+        (240.0, 190.0),
+        Env::new(true, 1.0),
+    );
+    let _ = rt.frame(0.0);
+    let _ = rt.frame(1.0 / 60.0);
+    let calls0 = rt.state.calls;
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| e.key.as_deref() == Some("top-badge"))
+    );
+
+    // Scroll past 40pt threshold: pre-build observer sync must update UI on THIS exact frame!
+    rt.wheel_event(WheelEvent::new(0.0, -80.0).at(80.0, 80.0).precise(true));
+    let _ = rt.frame(1.0 / 60.0);
+    assert!(!rt.state.near_top);
+    assert_eq!(rt.state.calls, calls0 + 1, "on_near_top fires once");
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| e.key.as_deref() == Some("scrolled-badge")),
+        "observer-driven UI change must reach screen on the exact scroll frame, not 1 frame late"
+    );
+    let _ = rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.state.calls,
+        calls0 + 1,
+        "subsequent frame must never double-fire"
+    );
+}
+
+#[test]
+fn retained_present_animating_stays_true_while_armed_chrome_opacity_fades() {
+    use rune_present::{ArmedScrollChrome, VerticalNativeChromeSpec};
+
+    struct FadeState {
+        op: Live<f32>,
+    }
+    fn fade_view(s: &FadeState, _: &mut Cx<FadeState>) -> El {
+        let spec = RetainedLayerSpec::new(RetainedLayerId(55)).with_scroll(ScrollConfig::vertical(
+            PopulatedRange::vertical(0.0, 1000.0),
+            0.0,
+        ));
+        el().w_full().h_full().child(
+            el().key("outer")
+                .size(200.0, 150.0)
+                .child(
+                    col()
+                        .key("vp")
+                        .size(200.0, 150.0)
+                        .scroll(ScrollSpec {
+                            stick_bottom: false,
+                        })
+                        .retained_layer(spec)
+                        .child(el().size(180.0, 1000.0).fill(ROW_A)),
+                )
+                .child(
+                    el().key("scroll-bar")
+                        .absolute(192.0, 0.0)
+                        .size(8.0, 150.0)
+                        .live_opacity(
+                            s.op.smooth_with(crate::Anim::new(crate::Curve::ease_in_out(0.20))),
+                        ),
+                ),
+        )
+    }
+    let mut rt = Runtime::new(
+        FadeState {
+            op: Live::new(0.4f32),
+        },
+        fade_view,
+        (240.0, 190.0),
+        Env::new(true, 1.0),
+    );
+    let _ = rt.frame(0.0);
+    let _ = rt.frame(1.0 / 60.0);
+    let track_node = rt
+        .core()
+        .tree
+        .nodes
+        .iter()
+        .find(|n| n.key.as_deref() == Some("scroll-bar"))
+        .expect("scroll-bar node")
+        .id;
+    rt.state.op.set(1.0);
+    let _ = rt.frame(0.02);
+    let bridge = rt.core_mut().paint.present.as_deref_mut().expect("bridge");
+    let frame = bridge.latest_frame().expect("frame");
+    let (mut armed, _) = bridge
+        .plan_arm_single_layer(&frame, [240, 190], 1, 1)
+        .expect("arm");
+    armed.scroll_chrome = Some(ArmedScrollChrome {
+        spec: VerticalNativeChromeSpec {
+            viewport_size: [200.0, 150.0],
+            max_scroll: [0.0, 850.0],
+            strip_width: 8.0,
+            thumb_width: 6.0,
+            widest_width: 6.0,
+            edge_gap: 2.0,
+            top_offset: 0.0,
+            end_offset: 0.0,
+            inset: 2.0,
+            min_thumb: 24.0,
+            clear_border: 0.0,
+            device_pixels: 0.0,
+            gutter: false,
+            centered: false,
+            thumb_only: true,
+            rtl: false,
+        },
+        outer_origin: [0.0, 0.0],
+        pinh_dxy: [0.0, 0.0],
+        pinh_rigid: [0.0, 0.0],
+        hit_clip_pt: [0.0, 0.0, 200.0, 150.0],
+        dpi_scale: 1.0,
+        arm_logical_scroll_y: 0.0,
+        arm_base_scroll_y: 0.0,
+        overlay: true,
+        track_node,
+        slot_node: track_node,
+        thumb_node: track_node,
+        press_node: track_node,
+        base_thumb_slot: None,
+        thumb_template: None,
+    });
+    bridge.commit_armed_pose(armed);
+    assert!(
+        rt.core().retained_present_animating(),
+        "retained_present_animating() must stay true while armed scrollbar chrome opacity fades"
     );
 }

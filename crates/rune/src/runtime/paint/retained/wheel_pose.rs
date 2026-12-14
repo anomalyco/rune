@@ -24,7 +24,7 @@ pub(super) struct WheelEasePoseRollback {
     layer_id: RetainedLayerId,
     prev_presenter_offset: Vec2,
     sent_delta: Vec2,
-    clock: f64,
+    pub(super) clock: f64,
     offset_y: f64,
     mode: ScrollMode,
     hand: Nudge,
@@ -782,6 +782,7 @@ fn classify_pose_gate_rejection(input: PoseGateRejectInput) -> PoseGateRejectAct
             | PoseRejectReason::PostCompositeOverlay
             | PoseRejectReason::CompositorOrEffectPass
             | PoseRejectReason::AtlasOrBindingChanged
+            | PoseRejectReason::NoArmedLayer
     );
     if input.active_wheel_gesture && transient && !input.continuous_blocker {
         PoseGateRejectAction::DisarmAndRearm

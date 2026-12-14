@@ -24,6 +24,10 @@ const SCROLL_STOP_EPS_PT: f64 = 1e-3;
 /// Tolerance in logical points when checking painted coverage boundaries.
 const COVERAGE_EPS_PT: f32 = 1e-3;
 
+/// Guard margin (`1e-7` pt) keeping `O(1)` `on_visible_rows` boundary predicates fail-closed
+/// against B-tree sum reassociation without rejecting the current resting offset.
+const VISIBLE_BOUND_GUARD_PT: f64 = 1e-7;
+
 /// Exact logical `f64` vertical scroll-offset interval certified at capture/arm time for a
 /// retained scroll viewport's detached `stick_bottom` and declarative threshold observers
 /// (`on_near_top`, `on_far_from_bottom`, `on_at_bottom`) across both virtual and non-virtual
@@ -173,10 +177,11 @@ pub struct VirtualWindowCertificate {
     pub offset_min_inclusive: bool,
     /// Whether `scroll_y == offset_max_pt` is admitted (`<=` vs `<`).
     pub offset_max_inclusive: bool,
-    /// Compact mounted-row `[top_pt, bottom_pt]` boundaries in list-local coordinates (including
-    /// `list_pad_top_pt`) for `mounted_start..mounted_end`, enabling `O(log M)` pre-pose
-    /// `on_visible_rows` range lookup and `O(1)` in-place bound sliding without full rebuilds.
-    pub mounted_row_bounds: Arc<[(f32, f32)]>,
+    /// Exact `f64` mounted-row `[top_pt, bottom_pt]` boundaries in list-local coordinates
+    /// (including `list_pad_top_pt`) for `mounted_start..mounted_end`, enabling `O(log M)`
+    /// pre-pose `on_visible_rows` range lookup and `O(1)` in-place bound sliding without `f32`
+    /// drift or full rebuilds.
+    pub mounted_row_bounds: Arc<[(f64, f64)]>,
 }
 
 impl VirtualWindowCertificate {
@@ -300,10 +305,9 @@ impl VirtualWindowCertificate {
     /// [`Self::viewport_uncovered_at`], or when `mounted_row_bounds` does not match
     /// `mounted_start..mounted_end`.
     #[inline]
-    pub fn visible_range_at(&self, offset_pt: f32) -> Option<(usize, usize)> {
-        let scroll_y = f64::from(offset_pt);
+    pub fn visible_range_at(&self, offset_pt: f64) -> Option<(usize, usize)> {
         let mounted_len = self.mounted_end.saturating_sub(self.mounted_start);
-        if !scroll_y.is_finite()
+        if !offset_pt.is_finite()
             || self.total_rows == 0
             || self.mounted_start >= self.mounted_end
             || self.mounted_end > self.total_rows
@@ -314,13 +318,13 @@ impl VirtualWindowCertificate {
             || self.list_top_pt < 0.0
             || !self.scroll_max_y_pt.is_finite()
             || self.scroll_max_y_pt < 0.0
-            || scroll_y < -SCROLL_STOP_EPS_PT
-            || scroll_y > self.scroll_max_y_pt + SCROLL_STOP_EPS_PT
-            || scroll_y >= POSE_VIRTUAL_REBASE_LIMIT_PT
+            || offset_pt < -SCROLL_STOP_EPS_PT
+            || offset_pt > self.scroll_max_y_pt + SCROLL_STOP_EPS_PT
+            || offset_pt >= POSE_VIRTUAL_REBASE_LIMIT_PT
         {
             return None;
         }
-        let sy = scroll_y.clamp(0.0, self.scroll_max_y_pt);
+        let sy = offset_pt.clamp(0.0, self.scroll_max_y_pt);
         let vh = self.list_viewport_pt as f32;
         let sy32 = sy as f32;
         if !(self.painted_interval.max_y > self.painted_interval.min_y
@@ -337,10 +341,10 @@ impl VirtualWindowCertificate {
         let bottom = clamped + self.list_viewport_pt;
         let rel_start = self
             .mounted_row_bounds
-            .partition_point(|&(_, bot)| f64::from(bot) <= clamped);
+            .partition_point(|&(_, bot)| bot <= clamped);
         let rel_end = self
             .mounted_row_bounds
-            .partition_point(|&(top, _)| f64::from(top) < bottom)
+            .partition_point(|&(top, _)| top < bottom)
             .max(rel_start);
         Some((self.mounted_start + rel_start, self.mounted_start + rel_end))
     }
@@ -349,19 +353,50 @@ impl VirtualWindowCertificate {
     /// scroll-threshold bounds so `on_visible_rows` can be certified and slid in-place without
     /// rebuilding the retained layer.
     #[inline]
-    pub fn can_slide_visible_range_at(&self, offset_pt: f32) -> bool {
+    pub fn can_slide_visible_range_at(&self, offset_pt: f64) -> bool {
         if !self.has_visible_rows_observer || !offset_pt.is_finite() {
             return false;
         }
-        let sy = f64::from(offset_pt).clamp(0.0, self.scroll_max_y_pt);
+        let sy = offset_pt.clamp(0.0, self.scroll_max_y_pt);
         self.preserves_offset_bounds_at(sy) && self.visible_range_at(offset_pt).is_some()
     }
 
     /// Slides `observed_visible_*` and the `O(1)` `visible_*_pt` bounds to `[first_vis, end_vis)`
-    /// in `O(1)` using [`Self::mounted_row_bounds`]. Never widens beyond `[mounted_start,
-    /// mounted_end)` or `painted_interval`.
+    /// in `O(1)` using exact `f64` [`Self::mounted_row_bounds`] and [`VISIBLE_BOUND_GUARD_PT`].
+    /// Never widens beyond `[mounted_start, mounted_end)` or `painted_interval`.
     #[inline]
     pub fn slide_observed_visible(&mut self, first_vis: usize, end_vis: usize) -> bool {
+        self.slide_observed_visible_inner(first_vis, end_vis, None)
+    }
+
+    /// Like [`Self::slide_observed_visible`], validating and anchoring inclusive guards against
+    /// `list_offset_pair` `(raw_list_offset, snapped_list_offset)` just as capture-time
+    /// certificate construction does so exact resting row boundaries remain admitted while
+    /// preserving `VISIBLE_BOUND_GUARD_PT` fail-closed margins.
+    #[inline]
+    pub fn slide_observed_visible_at(
+        &mut self,
+        first_vis: usize,
+        end_vis: usize,
+        raw_list_offset: f64,
+        snapped_list_offset: f64,
+    ) -> bool {
+        if !raw_list_offset.is_finite() || !snapped_list_offset.is_finite() {
+            return false;
+        }
+        self.slide_observed_visible_inner(
+            first_vis,
+            end_vis,
+            Some((raw_list_offset, snapped_list_offset)),
+        )
+    }
+
+    fn slide_observed_visible_inner(
+        &mut self,
+        first_vis: usize,
+        end_vis: usize,
+        anchor: Option<(f64, f64)>,
+    ) -> bool {
         let mounted_len = self.mounted_end.saturating_sub(self.mounted_start);
         if !self.has_visible_rows_observer
             || self.mounted_row_bounds.len() != mounted_len
@@ -372,32 +407,60 @@ impl VirtualWindowCertificate {
         {
             return false;
         }
-        let off_min = if first_vis == 0 {
+        let clamped_anchor = anchor.map(|(a, b)| {
+            let ca = a.clamp(0.0, self.max_list_offset_pt);
+            let cb = b.clamp(0.0, self.max_list_offset_pt);
+            (ca.min(cb), ca.max(cb))
+        });
+        let raw_off_min = if first_vis == 0 {
             f64::NEG_INFINITY
         } else if first_vis == self.mounted_start {
-            self.mounted_start_end_pt
+            self.mounted_start_end_pt + VISIBLE_BOUND_GUARD_PT
         } else {
-            f64::from(self.mounted_row_bounds[first_vis - 1 - self.mounted_start].1)
+            self.mounted_row_bounds[first_vis - 1 - self.mounted_start].1 + VISIBLE_BOUND_GUARD_PT
+        };
+        let off_min = match clamped_anchor {
+            Some((min_cl, _)) if first_vis > 0 => raw_off_min.min(min_cl),
+            _ => raw_off_min,
         };
         let off_max_excl = if first_vis == self.total_rows {
             f64::INFINITY
         } else if first_vis < self.mounted_end {
-            f64::from(self.mounted_row_bounds[first_vis - self.mounted_start].1)
+            let lim = self.mounted_row_bounds[first_vis - self.mounted_start].1
+                - VISIBLE_BOUND_GUARD_PT;
+            if clamped_anchor.is_some_and(|(_, max_cl)| max_cl >= lim) {
+                return false;
+            }
+            lim
         } else {
             return false;
         };
         let bot_min_excl = if end_vis > first_vis {
-            f64::from(self.mounted_row_bounds[end_vis - 1 - self.mounted_start].0)
+            let lim = self.mounted_row_bounds[end_vis - 1 - self.mounted_start].0
+                + VISIBLE_BOUND_GUARD_PT;
+            if clamped_anchor.is_some_and(|(min_cl, _)| min_cl + self.list_viewport_pt <= lim) {
+                return false;
+            }
+            lim
         } else {
             f64::NEG_INFINITY
         };
-        let bot_max_incl = if end_vis == self.total_rows {
+        let raw_bot_max = if end_vis == self.total_rows {
             f64::INFINITY
         } else if end_vis == self.mounted_end {
-            self.mounted_end_start_pt
+            self.mounted_end_start_pt - VISIBLE_BOUND_GUARD_PT
         } else {
-            f64::from(self.mounted_row_bounds[end_vis - self.mounted_start].0)
+            self.mounted_row_bounds[end_vis - self.mounted_start].0 - VISIBLE_BOUND_GUARD_PT
         };
+        let bot_max_incl = match clamped_anchor {
+            Some((_, max_cl)) if end_vis < self.total_rows => {
+                raw_bot_max.max(max_cl + self.list_viewport_pt)
+            }
+            _ => raw_bot_max,
+        };
+        if off_min >= off_max_excl || bot_min_excl >= bot_max_incl {
+            return false;
+        }
         self.observed_visible_start = first_vis;
         self.observed_visible_end = end_vis;
         self.visible_offset_min_pt = off_min;
@@ -470,7 +533,7 @@ impl VirtualWindowCertificate {
             return false;
         }
         self.preserves_visible_range_at(list_offset)
-            || (allow_visible_slide && self.visible_range_at(sy32).is_some())
+            || (allow_visible_slide && self.visible_range_at(sy).is_some())
     }
 
     /// `O(1)` per-sample admission predicate verifying visual coverage/remount/visible-rows bounds

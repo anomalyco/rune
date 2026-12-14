@@ -60,8 +60,8 @@ fn sample_cert() -> VirtualWindowCertificate {
         offset_min_inclusive: true,
         offset_max_inclusive: true,
         mounted_row_bounds: (90..115)
-            .map(|r| ((r as f32) * 30.0, ((r + 1) as f32) * 30.0))
-            .collect::<Arc<[(f32, f32)]>>(),
+            .map(|r| ((r as f64) * 30.0, ((r + 1) as f64) * 30.0))
+            .collect::<Arc<[(f64, f64)]>>(),
     }
 }
 
@@ -105,8 +105,8 @@ fn certificate_with_header_offset_and_visible_rows_observer_stops_at_row_boundar
     cert.mounted_start = 0;
     cert.mounted_end = 10;
     cert.mounted_row_bounds = (0..10)
-        .map(|r| ((r as f32) * 80.0, ((r + 1) as f32) * 80.0))
-        .collect::<Arc<[(f32, f32)]>>();
+        .map(|r| ((r as f64) * 80.0, ((r + 1) as f64) * 80.0))
+        .collect::<Arc<[(f64, f64)]>>();
     cert.list_top_pt = 50.0;
     cert.mounted_start_end_pt = 0.0;
     cert.mounted_end_start_pt = 800.0;
@@ -639,7 +639,7 @@ fn visible_range_at_and_slide_observed_visible_cover_overscan_and_fail_closed() 
     assert_eq!(cert.visible_range_at(2_962.0), None);
     assert_eq!(cert.visible_range_at(3_038.0), None);
     assert_eq!(cert.visible_range_at(2_650.0), None);
-    assert_eq!(cert.visible_range_at(POSE_VIRTUAL_REBASE_LIMIT_PT as f32), None);
+    assert_eq!(cert.visible_range_at(POSE_VIRTUAL_REBASE_LIMIT_PT), None);
     assert!(!cert.can_slide_visible_range_at(2_962.0));
     assert!(!cert.can_slide_visible_range_at(3_038.0));
 
@@ -665,12 +665,43 @@ fn visible_range_at_and_slide_observed_visible_cover_overscan_and_fail_closed() 
     assert_eq!(no_bounds.visible_range_at(3_035.0), None);
     assert!(!no_bounds.can_slide_visible_range_at(3_035.0));
     assert!(!no_bounds.slide_observed_visible(100, 105));
+
+    // Exact f64 precision regression: ten 20.1f32 rows sum to 201.00000381469727 in f64 (whereas
+    // f32 truncates to 201.0). Row 9 must remain visible at exact offset 201.0 without f32 drift!
+    let row_h = f64::from(20.1f32);
+    let mut sum = 0.0_f64;
+    let exact_bounds: Arc<[(f64, f64)]> = (0..30)
+        .map(|_| {
+            let top = sum;
+            sum += row_h;
+            (top, sum)
+        })
+        .collect();
+    let mut f64_cert = sample_cert();
+    f64_cert.total_rows = 30;
+    f64_cert.mounted_start = 0;
+    f64_cert.mounted_end = 30;
+    f64_cert.list_viewport_pt = 100.0;
+    f64_cert.scroll_max_y_pt = sum - 100.0;
+    f64_cert.max_list_offset_pt = sum - 100.0;
+    f64_cert.mounted_start_end_pt = 0.0;
+    f64_cert.mounted_end_start_pt = sum;
+    f64_cert.painted_interval = PopulatedRange::vertical(0.0, sum as f32);
+    f64_cert.has_visible_rows_observer = true;
+    f64_cert.mounted_row_bounds = exact_bounds;
+    assert!(
+        f64_cert.mounted_row_bounds[9].1 > 201.0,
+        "10 * f64::from(20.1f32) must exceed 201.0 in exact f64"
+    );
+    assert_eq!(f64_cert.visible_range_at(201.0), Some((9, 15)));
+    assert_eq!(f64_cert.visible_range_at(f64_cert.mounted_row_bounds[9].1), Some((10, 15)));
+    assert!(f64_cert.slide_observed_visible_at(10, 15, f64_cert.mounted_row_bounds[9].1, f64_cert.mounted_row_bounds[9].1));
+    assert!(f64_cert.preserves_visible_range_at(f64_cert.mounted_row_bounds[9].1));
 }
 
 #[test]
 fn arm_attempt_state_machine_deferred_allows_same_rev_while_failed_suppresses_until_advance() {
     use crate::bridge::{ArmAttemptEvent, ArmAttemptState, PresentBridge, step_arm_attempt};
-    use rune_core::time::Instant;
 
     // 1. Pure state machine transitions.
     let mut st = ArmAttemptState::default();
@@ -689,7 +720,7 @@ fn arm_attempt_state_machine_deferred_allows_same_rev_while_failed_suppresses_un
     // 2. PresentBridge integration: Deferred never blocks same base_stream_rev, while Failed
     //    suppresses retries until base_stream_rev advances.
     let vp = PresentRect::new(0.0, 0.0, 320.0, 240.0);
-    let mut bridge = PresentBridge::new(vp, 1.0, true, false, Instant::now());
+    let mut bridge = PresentBridge::new(vp, 1.0, true, false, rune_core::time::now());
     let content = RetainedLayerContent {
         key: LayerContentKey(1),
         layer_id: RetainedLayerId(7),

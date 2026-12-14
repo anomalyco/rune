@@ -179,6 +179,7 @@ fn certificate_matches_virtual_list_predicates_and_hands_off_across_refills_and_
         .present_layer_content(RetainedLayerId(1))
         .expect("captured")
         .virtual_window
+        .clone()
         .expect("virtual window certificate");
     assert_eq!(c0.total_rows, 300);
     assert_eq!(c0.mounted_start, 0);
@@ -275,6 +276,7 @@ fn certificate_matches_virtual_list_predicates_and_hands_off_across_refills_and_
         .present_layer_content(RetainedLayerId(1))
         .unwrap()
         .virtual_window
+        .clone()
         .expect("refilled virtual window certificate");
     assert!(
         c1.mounted_end > c0.mounted_end,
@@ -476,6 +478,7 @@ fn visible_rows_observer_admits_intra_band_pose_and_falls_back_on_band_crossing(
         .present_layer_content(RetainedLayerId(2))
         .unwrap()
         .virtual_window
+        .clone()
         .unwrap();
     assert_eq!(
         (cert.observed_visible_start, cert.observed_visible_end),

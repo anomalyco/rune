@@ -159,6 +159,29 @@ impl PresentBridge {
             .is_some_and(|cert| cert.slide_observed_visible(first_vis, end_vis))
     }
 
+    /// Like [`Self::slide_armed_visible_rows`], anchoring guard bounds against the live raw and
+    /// snapped list offsets.
+    #[inline]
+    pub fn slide_armed_visible_rows_at(
+        &mut self,
+        first_vis: usize,
+        end_vis: usize,
+        raw_list_offset: f64,
+        snapped_list_offset: f64,
+    ) -> bool {
+        self.pose_state
+            .armed_mut()
+            .and_then(|armed| armed.virtual_window.as_mut())
+            .is_some_and(|cert| {
+                cert.slide_observed_visible_at(
+                    first_vis,
+                    end_vis,
+                    raw_list_offset,
+                    snapped_list_offset,
+                )
+            })
+    }
+
     /// Consecutive arm-then-reject cycles in the current gesture that delivered zero `PoseOnly`
     /// frames. Resets to `0` on any successful `PoseOnly` frame or new lazy-arm gesture.
     #[inline]
