@@ -395,6 +395,11 @@ impl Tx {
         self.set_copy(crate::ClipboardWrite::offer(offer), Some(cb));
     }
 
+    fn push_clipboard_read(&mut self, read: PendingClipboardRead) {
+        super::register_clipboard();
+        self.cold_mut().clipboard_reads.push(read);
+    }
+
     /// Read the clipboard off the event thread and hand what it holds to `f`, as an update,
     /// once it arrives: an empty [`ClipboardContent`](crate::ClipboardContent) when it holds
     /// nothing readable. HTML is sanitised, and on macOS made from RTF when that's all there
@@ -407,11 +412,6 @@ impl Tx {
     /// tx.read_clipboard(|s: &mut Composer, content, _| s.preview = content.html().map(Into::into));
     /// # }
     /// ```
-    fn push_clipboard_read(&mut self, read: PendingClipboardRead) {
-        super::register_clipboard();
-        self.cold_mut().clipboard_reads.push(read);
-    }
-
     pub fn read_clipboard<S: 'static>(&mut self, f: impl FnOnce(&mut S, &crate::ClipboardContent, &mut Tx) + 'static) {
         let f: ReadFn = Box::new(move |s, content, tx| {
             if let Some(s) = s.cast::<S>() { f(s, content, tx); }

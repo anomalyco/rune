@@ -104,7 +104,7 @@ fn begin_from_impl(
     source: Option<SnapshotSource<'_>>,
     wake: std::sync::Arc<dyn Fn() + Send + Sync>,
 ) {
-    let mut image = capture_and_notify_impl(&start.item, rt.clear_color(), start.rect, source);
+    let mut image = capture_and_notify(&start.item, rt.clear_color(), start.rect, source);
     if let Some(img) = image.as_mut() {
         img.align_snapshot_to_bounds(start.rect, start.bounds, start.press);
     }

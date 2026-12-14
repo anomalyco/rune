@@ -37,7 +37,7 @@ static NATIVE_VIEW_PAINT_HOOK: crate::runtime::hooks::HookSlot<NativeViewPaintHo
     crate::runtime::hooks::HookSlot::new();
 
 #[inline]
-pub(in crate::runtime) fn register_native_view_paint() {
+pub(crate) fn register_native_view_paint() {
     if NATIVE_VIEW_PAINT_HOOK.get().is_some() {
         return;
     }
@@ -54,7 +54,7 @@ fn register_native_view_paint_cold() {
 }
 
 #[cfg(test)]
-pub(in crate::runtime) fn native_view_paint_hook_registered() -> bool {
+pub(crate) fn native_view_paint_hook_registered() -> bool {
     NATIVE_VIEW_PAINT_HOOK.get().is_some()
 }
 

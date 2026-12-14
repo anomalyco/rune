@@ -81,7 +81,6 @@ pub fn popup_menu_supported() -> bool { host::SUPPORTED }
 struct PopupMenuHooks {
     show: fn(&Arc<Window>, Show, bool, Rc<Session>, Option<Waker>) -> bool,
     stop: fn(host::Tracking),
-    start: fn(Waker),
     #[cfg(target_os = "macos")]
     will_suppress_left_mouse_down: fn(&objc2_app_kit::NSEvent) -> bool,
 }
@@ -89,9 +88,6 @@ struct PopupMenuHooks {
 #[cfg(not(target_arch = "wasm32"))]
 static POPUP_MENU_HOOK: crate::runtime::hooks::HookSlot<PopupMenuHooks> =
     crate::runtime::hooks::HookSlot::new();
-
-#[cfg(not(target_arch = "wasm32"))]
-static START_WAKER: std::sync::OnceLock<Waker> = std::sync::OnceLock::new();
 
 /// Registers the native pop-up menu host hooks on first `PopupMenu` or `Tx::popup_menu*` use.
 #[inline]
@@ -112,13 +108,9 @@ fn register_popup_menu_cold() {
     POPUP_MENU_HOOK.register(PopupMenuHooks {
         show: host::show,
         stop: host::stop,
-        start: host::start,
         #[cfg(target_os = "macos")]
         will_suppress_left_mouse_down: macos::will_suppress_left_mouse_down,
     });
-    if let Some(turn) = START_WAKER.get() {
-        host::start(turn.clone());
-    }
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -127,15 +119,11 @@ pub(crate) fn popup_menu_hook_registered() -> bool {
 }
 
 /// The event loop starts. `turn` runs its idle turn (due timers, overlays), for a platform whose
-/// menus hold the event loop in a modal loop of their own while they track.
+/// menus hold the event loop in a modal loop of their own while they track (including Win32
+/// system titlebar menus and native menu bars).
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn start(turn: Waker) {
-    #[cfg(target_os = "windows")]
-    crate::platform::win32::dark_mode::follow_system();
-    START_WAKER.set(turn.clone()).ok();
-    if let Some(h) = POPUP_MENU_HOOK.get() {
-        (h.start)(turn);
-    }
+    host::start(turn);
 }
 
 /// Where a menu opens: over an element (by key, or a key path like `row-3/more`), or at a
