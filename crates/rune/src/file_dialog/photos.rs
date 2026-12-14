@@ -39,6 +39,7 @@ pub enum PhotoFilter {
     ImagesAndVideos,
 }
 
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 impl PhotoFilter {
     pub(crate) fn name(self) -> &'static str {
         match self {
@@ -66,6 +67,7 @@ pub enum PhotoRepresentation {
     Current,
 }
 
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 impl PhotoRepresentation {
     pub(crate) fn name(self) -> &'static str {
         match self {

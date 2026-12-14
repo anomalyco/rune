@@ -262,6 +262,36 @@ pub(crate) trait PendingOverlay: AnyHost {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+impl OverlayHost {
+    /// This overlay's key (`OverlaySpec::name`).
+    #[inline]
+    #[cfg_attr(
+        not(any(feature = "tooling", all(debug_assertions, feature = "json"), test)),
+        allow(dead_code)
+    )]
+    pub(crate) fn name(&self) -> &'static str {
+        self.core.name
+    }
+
+    /// Permanently rejects an unstarted headless overlay (for example on a duplicate key).
+    #[cfg_attr(
+        not(any(feature = "tooling", all(debug_assertions, feature = "json"), test)),
+        allow(dead_code)
+    )]
+    pub(crate) fn reject_headless(mut self, reason: String) {
+        *crate::sync::lock_unpoisoned(&self.core.shared.failure) = Some(reason);
+        self.core.set_availability(Availability::Unavailable);
+        self.core.closed = true;
+        self.core.close_tokens();
+        self.core.drop_injected_pointers();
+        self.app.close_updates();
+        self.app.close_after_hidden();
+        let _closed = self.app.close_after_presented();
+        self.core.close_after_committed(&mut *self.app);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 enum Backing {
     Window(Arc<Window>),
     #[cfg(all(

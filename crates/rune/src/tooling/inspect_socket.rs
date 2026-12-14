@@ -104,7 +104,7 @@ pub(crate) const MAX_PACED_INPUT_SPAN_S: f64 = 60.0;
 
 /// Error returned when `--inspect-socket` is requested without dev tooling enabled.
 pub(crate) const TOOLING_DISABLED_ERROR: &str =
-    "--inspect-socket requires a debug build or the rune/tooling feature (run with --features rune/tooling)";
+    "--inspect-socket requires a debug build with the default rune/json feature or the rune/tooling feature (run with --features rune/tooling)";
 
 /// Error returned on targets lacking both Unix domain sockets and Windows named pipes.
 #[cfg_attr(any(unix, windows), allow(dead_code))]

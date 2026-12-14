@@ -505,6 +505,7 @@ impl<'a> JsonScan<'a> {
     }
 
     fn skip_number(&mut self) -> Option<()> {
+        let start = self.pos;
         self.eat(b'-');
         match self.peek()? {
             b'0' => {
@@ -538,7 +539,8 @@ impl<'a> JsonScan<'a> {
                 self.pos += 1;
             }
         }
-        Some(())
+        let num_str = std::str::from_utf8(&self.bytes[start..self.pos]).ok()?;
+        num_str.parse::<f64>().ok().is_some_and(f64::is_finite).then_some(())
     }
 }
 

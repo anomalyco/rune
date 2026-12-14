@@ -442,10 +442,10 @@ pub fn try_run_windows_with_args_report<I: IntoIterator<Item: Into<crate::AnyWin
     finish_try_start_report(run_window_factory_args(options, crate::CpuFirst::Auto, Some(args.into_iter().collect()), RunScope::Scoped, erase(factory)))
 }
 
-/// What `run` says to a release build without the `tooling` feature asked for a headless run.
-#[cfg(not(any(feature = "tooling", all(debug_assertions, feature = "json"))))]
+/// What `run` says to a build without agent tooling asked for a headless run.
+#[cfg(not(any(feature = "tooling", all(debug_assertions, feature = "json"), test)))]
 pub(crate) const WITHOUT_TOOLING: &str = "this build has no agent tooling (--snap, --tree, --script, --trace, --strip, --video, ...): \
-    a release build has it with Rune's `tooling` feature (rune = { ..., features = [\"tooling\"] }); debug builds always do";
+    enable Rune's `tooling` feature (rune = { ..., features = [\"tooling\"] }); debug builds include it when the default `json` feature is enabled";
 
 /// Distinguishes window startup errors (CLI exit 1), CLI/scene/headless tooling errors (CLI exit
 /// 2), failed post-run checks (CLI exit 3), and `--help` (CLI exit 0) so fallible `try_run*` paths
@@ -560,7 +560,7 @@ fn run_window_factory_args(options: crate::RunOptions, cpu_first: crate::CpuFirs
 
 fn run_window_factory(options: crate::RunOptions, cpu_first: crate::CpuFirst, args: Args, scope: RunScope, factory: Factory) -> Result<Option<&'static HeadlessRun>, StartError> {
     if args.headless() {
-        #[cfg(any(feature = "tooling", all(debug_assertions, feature = "json")))]
+        #[cfg(any(feature = "tooling", all(debug_assertions, feature = "json"), test))]
         {
             let headless = enter_headless_scope(scope);
             crate::render::discard_prewarm();
@@ -574,7 +574,7 @@ fn run_window_factory(options: crate::RunOptions, cpu_first: crate::CpuFirst, ar
             signal_process_headless_ready();
             Ok(headless.as_ref().and_then(HeadlessScopeGuard::report))
         }
-        #[cfg(not(any(feature = "tooling", all(debug_assertions, feature = "json"))))]
+        #[cfg(not(any(feature = "tooling", all(debug_assertions, feature = "json"), test)))]
         {
             let _ = scope;
             Err(StartError::Window(WITHOUT_TOOLING.into()))

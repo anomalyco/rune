@@ -8,10 +8,14 @@
 //! `present_ms`, with `present_dt_ms` from the previous presented frame. Other platforms
 //! have no reliable source and write neither.
 
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 use std::collections::VecDeque;
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 use std::fmt::Write as _;
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 use std::sync::Arc;
 use std::time::Duration;
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 use crate::machine::Effects;
 use crate::time::Instant;
 
@@ -26,10 +30,12 @@ pub(crate) trait Source: Send + Sync {
 
 /// A frame whose present time hasn't arrived after this many later frames is written
 /// without one. Presentation runs two or three frames behind submission.
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 const WAIT_FRAMES: u32 = 32;
 
 /// Trace lines held until their frame's present time is known, so each frame's line carries
 /// it. Lines stay in submission order.
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 pub(crate) struct Presents {
     source: Arc<dyn Source>,
     start: Instant,
@@ -38,6 +44,7 @@ pub(crate) struct Presents {
     scratch: Vec<Presented>,
 }
 
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 struct Pending {
     /// The line without its closing brace.
     line: String,
@@ -49,6 +56,7 @@ struct Pending {
 }
 
 /// Where a queued frame stands with its present time.
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Present {
     /// The frame presented no drawable the source tracks.
@@ -61,6 +69,7 @@ enum Present {
     Skipped { seq: u64 },
 }
 
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 impl Present {
     fn new(seq: Option<u64>) -> Present {
         seq.map_or(Present::NoDrawable, |seq| Present::Waiting { seq })
@@ -75,6 +84,7 @@ impl Present {
 }
 
 /// Whether the next written line's present starts an interval.
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Cadence {
     /// The last written frame didn't reach the screen, or none was written.
@@ -85,6 +95,7 @@ enum Cadence {
 
 /// A line leaves the queue: its frame's present, and whether it was drawn right after the frame
 /// before.
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 #[derive(Clone, Copy, Debug)]
 struct Written {
     present: Present,
@@ -92,6 +103,7 @@ struct Written {
 }
 
 /// What a written line carries.
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Field {
     /// `present_ms`, and `present_dt_ms` when the frame before was presented back to back.
@@ -101,6 +113,7 @@ enum Field {
 }
 
 /// An interval spans only frames drawn back to back that both reached the screen.
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 fn step(cadence: &mut Cadence, event: Written) -> Effects<Field> {
     let last = match *cadence {
         Cadence::After(last) if event.continuous => Some(last),
@@ -123,6 +136,7 @@ fn step(cadence: &mut Cadence, event: Written) -> Effects<Field> {
 }
 
 /// Milliseconds from `start`, rounded like the trace's `t`, negative before it.
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 pub(crate) fn ms_since(start: Instant, at: Instant) -> f64 {
     let ms = match at.checked_duration_since(start) {
         Some(d) => d.as_secs_f64() * 1000.0,
@@ -131,10 +145,12 @@ pub(crate) fn ms_since(start: Instant, at: Instant) -> f64 {
     r3(ms)
 }
 
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 fn r3(v: f64) -> f64 {
     (v * 1000.0).round() / 1000.0
 }
 
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 impl Presents {
     pub(crate) fn new(source: Arc<dyn Source>, start: Instant) -> Self {
         Self { source, start, pending: VecDeque::new(), cadence: Cadence::Broken, scratch: Vec::new() }
@@ -299,6 +315,10 @@ impl std::fmt::Display for Summary {
 }
 
 /// How long a finished trace waits for its last frames' present times.
+#[cfg_attr(
+    not(any(target_os = "windows", feature = "json", target_arch = "wasm32", test)),
+    allow(dead_code)
+)]
 pub(crate) const SETTLE: Duration = Duration::from_millis(150);
 
 /// The instant of host time `media` (`CACurrentMediaTime` seconds), given both clocks now.

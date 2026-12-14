@@ -216,6 +216,7 @@ impl FileDialogOptions {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FileDialogKind { Open, Save, Folder }
 
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 impl FileDialogKind {
     fn name(self) -> &'static str { match self { Self::Open => "open", Self::Save => "save", Self::Folder => "folder" } }
 }

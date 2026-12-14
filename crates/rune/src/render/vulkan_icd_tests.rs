@@ -435,6 +435,22 @@ fn manifest_parsing_handles_escapes_nested_fields_and_strict_rfc8259_errors() {
         ),
         ParsedManifest::Invalid
     );
+    assert_eq!(
+        parse_manifest_json(
+            br#"{"overflow": 1e400, "ICD":{"library_path":"/usr/lib64/liba.so"}}"#,
+            dir,
+            "64"
+        ),
+        ParsedManifest::Invalid
+    );
+    assert_eq!(
+        parse_manifest_json(
+            br#"{"overflow": -1e400, "ICD":{"library_path":"/usr/lib64/liba.so"}}"#,
+            dir,
+            "64"
+        ),
+        ParsedManifest::Invalid
+    );
 }
 
 #[test]

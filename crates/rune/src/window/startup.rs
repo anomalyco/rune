@@ -423,9 +423,9 @@ impl Start<'_> {
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn start<S: 'static>(mut spec: WindowSpec<S>, handle: Option<WindowHandle>, keeps_loop: bool, inherited: Args, cx: Start<'_>) -> Option<Box<dyn AnyHost>> {
     let args = spec.app.resolve_args(cx.inherit_args(inherited));
-    #[cfg(not(any(feature = "tooling", all(debug_assertions, feature = "json"))))]
+    #[cfg(not(any(feature = "tooling", all(debug_assertions, feature = "json"), test)))]
     if args.headless() { crate::tooling::die(crate::tooling::WITHOUT_TOOLING); }
-    #[cfg(any(feature = "tooling", all(debug_assertions, feature = "json")))]
+    #[cfg(any(feature = "tooling", all(debug_assertions, feature = "json"), test))]
     if args.headless() {
         let scale = args.scale.unwrap_or(2.0);
         crate::tooling::finish_start(crate::tooling::headless_window_spec_keyed(spec.key, spec.app, spec.options, handle, !keeps_loop, args, scale));
