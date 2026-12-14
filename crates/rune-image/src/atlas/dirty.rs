@@ -214,6 +214,178 @@ impl ImageAtlas {
         }
         Some(updated)
     }
+
+    /// Whether active page `index` still needs a follow-up GPU upload on the next frame (either a
+    /// missing `with_gpu_only(true)` reload retry or non-visible shelf writes deferred by the
+    /// per-frame upload budget).
+    #[doc(hidden)]
+    pub fn page_needs_upload_retry(&self, index: usize) -> bool {
+        self.pages
+            .get(index)
+            .is_some_and(|p| p.is_active() && (p.needs_upload_retry() || !p.pending.is_empty()))
+    }
+
+    /// Like [`Self::drain_page_uploads`], but applies a per-frame byte budget to non-visible
+    /// (neither `touched` nor `shown`) incremental pending shelf writes.
+    ///
+    /// - Visible / current-frame writes always upload immediately (zero blank flicker).
+    /// - CPU-backed, full-page, or `force_full` uploads always drain completely.
+    /// - Non-visible incremental pending writes respect `budget_remaining`, while always
+    ///   uploading at least one write when `*any_uploaded == false` so large single tiles never
+    ///   starve.
+    /// - Returns `true` when excess non-visible writes were deferred to the next frame.
+    #[doc(hidden)]
+    pub fn drain_page_uploads_budgeted(
+        &mut self,
+        index: usize,
+        force_full: bool,
+        budget_remaining: &mut usize,
+        any_uploaded: &mut bool,
+        mut upload: impl FnMut(u32, u32, u32, u32, &[u8]),
+    ) -> bool {
+        let can_budget = self.pages.get(index).is_some_and(|p| {
+            p.is_active()
+                && p.is_shelf()
+                && p.data().is_empty()
+                && !force_full
+                && !p.full_upload
+                && !p.resized
+                && !p.pending.is_empty()
+        });
+        if !can_budget {
+            self.drain_page_uploads(index, force_full, |x, y, w, h, bytes| {
+                *budget_remaining = budget_remaining.saturating_sub(bytes.len());
+                *any_uploaded = true;
+                upload(x, y, w, h, bytes);
+            });
+            return false;
+        }
+
+        let (page_w, page_h, total_bytes, pending_len) = {
+            let page = &self.pages[index];
+            let total = page
+                .pending
+                .iter()
+                .fold(0usize, |acc, p| acc.saturating_add(p.byte_len()));
+            (page.width, page.height, total, page.pending.len())
+        };
+        if total_bytes <= *budget_remaining || (pending_len <= 1 && !*any_uploaded) {
+            self.drain_page_uploads(index, false, |x, y, w, h, bytes| {
+                *budget_remaining = budget_remaining.saturating_sub(bytes.len());
+                *any_uploaded = true;
+                upload(x, y, w, h, bytes);
+            });
+            return false;
+        }
+
+        let mut visible_rects: Vec<[u32; 4]> = Vec::new();
+        for &key in self.touched_slots.iter().chain(&self.shown_slots) {
+            if let Some(slot) = self.slots.get(&key)
+                && slot.page == index
+                && (slot.touched || slot.shown)
+            {
+                let rect = [slot.x, slot.y, slot.w, slot.h];
+                if !visible_rects.contains(&rect) {
+                    visible_rects.push(rect);
+                }
+            }
+        }
+
+        let pending = std::mem::take(&mut self.pages[index].pending);
+        let mut urgent = Vec::new();
+        let mut non_urgent = Vec::new();
+        for p in pending {
+            let slot_rect = [p.slot_x, p.slot_y, p.slot_w, p.slot_h];
+            if visible_rects.contains(&slot_rect) {
+                urgent.push(p);
+            } else {
+                non_urgent.push(p);
+            }
+        }
+
+        let mut decoded_releases: Vec<(
+            std::sync::Arc<crate::GpuOnlyImage>,
+            std::sync::Arc<crate::Decoded>,
+        )> = Vec::new();
+        let mut pixel_releases: Vec<std::sync::Arc<crate::pixels::GpuOnlyRgbaBytes>> = Vec::new();
+        let mut upload_one = |p: &crate::shelf::PendingWrite| {
+            if p.x + p.w <= page_w
+                && p.y + p.h <= page_h
+                && let Some(bytes) = p.data.slice(p.level, p.frame, p.w, p.h)
+            {
+                upload(p.x, p.y, p.w, p.h, bytes);
+                *budget_remaining = budget_remaining.saturating_sub(bytes.len());
+                *any_uploaded = true;
+                match &p.data {
+                    crate::shelf::PendingData::Frame(FrameData::GpuOnly {
+                        handle,
+                        decoded: Some(decoded),
+                    }) => {
+                        decoded_releases.push((
+                            std::sync::Arc::clone(handle),
+                            std::sync::Arc::clone(decoded),
+                        ));
+                    }
+                    crate::shelf::PendingData::Frame(FrameData::RgbaGpuOnly {
+                        bytes: Some(rgba),
+                        ..
+                    }) => {
+                        pixel_releases.push(std::sync::Arc::clone(rgba));
+                    }
+                    _ => {}
+                }
+            }
+        };
+
+        for p in &urgent {
+            upload_one(p);
+        }
+
+        let mut deferred: Vec<crate::shelf::PendingWrite> = Vec::new();
+        for p in non_urgent {
+            let slot_already_deferred = deferred
+                .iter()
+                .any(|d| d.same_slot(p.slot_x, p.slot_y, p.slot_w));
+            let write_bytes = p.byte_len();
+            if !slot_already_deferred && (write_bytes <= *budget_remaining || !*any_uploaded) {
+                upload_one(&p);
+            } else {
+                deferred.push(p);
+            }
+        }
+
+        let any_deferred = !deferred.is_empty();
+        {
+            let page = &mut self.pages[index];
+            page.pending_adopt = false;
+            page.dirty = None;
+            page.dirty_rects.clear();
+            page.dirty_overflow = false;
+            if any_deferred {
+                for p in &deferred {
+                    page.record_dirty_rect(
+                        [p.x, p.y, p.w, p.h],
+                        [p.slot_x, p.slot_y, p.slot_w, p.slot_h],
+                    );
+                    page.mark_dirty_rows(p.y, p.y + p.h);
+                }
+                page.pending = deferred;
+            } else {
+                page.gpu_uploaded = true;
+            }
+        }
+        if any_deferred {
+            self.mark_page_dirty(index);
+        }
+        for (handle, decoded) in decoded_releases {
+            handle.release_cpu(&decoded);
+        }
+        for rgba in pixel_releases {
+            rgba.release();
+        }
+        self.sync_gauge();
+        any_deferred
+    }
 }
 
 #[cfg(test)]
