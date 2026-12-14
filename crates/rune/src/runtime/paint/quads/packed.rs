@@ -719,13 +719,12 @@ pub(super) fn translation_delta(
             }
         }
     };
-    let safe_y_fast = |dy: f32| {
-        let lead = meta.origin[1] >= meta.lead[1] && origin[1] >= meta.lead[1];
-        lead || (meta.bounds[1] > m && meta.bounds[1] + dy > m)
-            || (meta.bounds[3] < -m && meta.bounds[3] + dy < -m)
+    let clear_of_zero_y = |dy: f32| {
+        (meta.bounds[1] > 0.0 && meta.bounds[1] + dy > 0.0)
+            || (meta.bounds[3] < 0.0 && meta.bounds[3] + dy < 0.0)
     };
     let hits_visible_zero_y = |dy: f32| {
-        !safe_y_fast(dy)
+        !clear_of_zero_y(dy)
             && instances.iter().any(|q| {
                 let y0 = q.rect[1] + dy;
                 let y1 = y0 + q.rect[3];
@@ -755,15 +754,21 @@ pub(super) fn translation_delta(
             }
             AxisDelta::Dyadic(d) => {
                 let dy = d + dc[1];
-                if !safe_y_fast(dy)
-                    && instances.iter().any(|q| {
+                let lead = meta.origin[1] >= meta.lead[1] && origin[1] >= meta.lead[1];
+                let safe_fast = lead
+                    || (meta.bounds[1] > m && meta.bounds[1] + dy > m)
+                    || (meta.bounds[3] < -m && meta.bounds[3] + dy < -m);
+                if !safe_fast {
+                    if instances.iter().any(|q| {
                         let (y0, y1) = (q.rect[1], q.rect[1] + q.rect[3]);
                         y0.min(y0 + dy) <= m
                             && y1.max(y1 + dy) >= -m
                             && y1 + dy + 1.0 >= clip[1]
                             && y0 + dy - 1.0 <= clip[3]
-                    })
-                {
+                    }) {
+                        return None;
+                    }
+                } else if hits_visible_zero_y(dy) {
                     return None;
                 }
                 dy

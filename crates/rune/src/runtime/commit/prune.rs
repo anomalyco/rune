@@ -587,7 +587,7 @@ impl RuntimeCore {
         });
         self.tree.spare_nodes = old;
         if pruned_text_layout {
-            self.text.touch_kept_layouts();
+            self.text.touch_kept_layouts_now();
             self.text.end_commit();
         }
         self.commit.memo.on_prune(&remap);
