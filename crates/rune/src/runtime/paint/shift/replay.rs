@@ -456,6 +456,7 @@ fn recompute_shifted_hit_y(
             (rect[1], rect[3]) = (y0, y1);
         }
     }
+    rt.hit.sync_recorded_packed_hit_rects_from(bases[1]);
     for (id, rect) in &mut rt.hit.wheel_hits[bases[2]..] {
         if let Some([y0, y1]) = node_y(*id, false) {
             (rect[1], rect[3]) = (y0, y1);
