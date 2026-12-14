@@ -249,7 +249,7 @@ pub use rune_render::{
     KIND_GRADIENT, KIND_IMAGE, KIND_INSET, KIND_LAYER, KIND_LAYER_END, KIND_RADIAL, KIND_RECT,
     KIND_SEGMENT, KIND_SHADOW, KIND_TRIANGLE, Kind, LayerSpec, LedgerSummary, LogicalGlyphStats,
     MIN_COMPACT_GLYPH_RUN, MemoryDomain, NO_CLIP, OwnerResidency, ResidencyLedger, ResourceOwner,
-    SharedAllocation, SharedHandleKey, UploadPrefixRejectReasons, UploadPrefixStats,
+    SharedAllocation, SharedHandleKey, SplitFailure, UploadPrefixRejectReasons, UploadPrefixStats,
     WIDE_INSTANCE_BYTES, WindowResidency, classify_logical_instances, mip_chain_bytes,
     pack_clip_radii, pack_fade, residency_ledger_snapshot, residency_tracking_enabled,
     set_residency_tracking, texture_logical_bytes, unpack_clip_radii, unpack_fade,
