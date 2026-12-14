@@ -247,7 +247,7 @@ fn rune_image_manifest_keeps_default_codecs_on_and_optional() {
             .find(|l| l.trim_start().starts_with(&format!("{feat} = [")))
             .unwrap_or_else(|| panic!("missing feature `{feat}`"));
         assert!(
-            !line.contains("dep:image"),
+            !line.contains(r#""dep:image""#),
             "default codec feature `{feat}` must not pull `dep:image`: {line}"
         );
     }

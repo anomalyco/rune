@@ -18,7 +18,7 @@ use super::{
     WIN_FORMAT_URL_A, WIN_FORMAT_URL_W, WinFormatKind, decode_url_a, decode_url_w,
     decode_utf16_nul, dib_allows_fallback, encode_cf_html, encode_url_a, encode_url_w,
     encode_utf16_nul, mime_to_win_format, pack_dibv5, pack_hdrop, unpack_dib, unpack_hdrop,
-    win_format_name_to_mime,
+    unpack_legacy_dib, win_format_name_to_mime,
 };
 use crate::clipboard::{ClipboardImage, MAX_IMAGE_BYTES};
 use crate::clipboard::html;
@@ -400,7 +400,7 @@ pub(in crate::clipboard) fn write_image(
 }
 
 /// Outcome of a direct Windows clipboard image read (`PNG`, `CF_DIBV5`, then `CF_DIB`).
-pub(in crate::clipboard) enum ImageRead { Image(ClipboardImage), Unsupported, None }
+pub(in crate::clipboard) enum ImageRead { Image(ClipboardImage), None }
 
 /// 64 MP of 32-bit pixels (256 MiB) plus 4 MiB headroom for DIB header, palette, and ICC profile.
 const MAX_DIB_BYTES: usize = 8 * MAX_IMAGE_BYTES + 4 * 1024 * 1024;

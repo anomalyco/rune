@@ -410,9 +410,15 @@ fn decode_dib_pixels(
         }
     }
 
-    // Legacy 32bpp BMPs inside ICO sometimes set every alpha byte to 0 and rely solely on the
-    // 1-bpp AND mask; promote alpha to 255 in that case so the AND mask controls transparency.
-    if ico_embedded && hdr.bpp == 32 && hdr.has_alpha && !any_nonzero_alpha {
+    // Standard 32bpp BI_RGB BMPs (including V4/V5 BGRX bitmaps and legacy ICO 32bpp DIBs)
+    // often store 0 in every reserved/alpha byte when opaque; promote alpha to 255 whenever
+    // every pixel has alpha == 0 under BI_RGB so BGRX bitmaps render opaque (and ICO AND masks
+    // control transparency) while genuine BGRA bitmaps with non-zero alpha stay intact.
+    if hdr.bpp == 32
+        && hdr.has_alpha
+        && !any_nonzero_alpha
+        && (ico_embedded || hdr.compression == BI_RGB)
+    {
         for px in out.as_chunks_mut::<4>().0 {
             px[3] = 255;
         }

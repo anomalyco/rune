@@ -145,3 +145,27 @@ fn bmp_rejects_malformed_truncated_and_over_budget_inputs() {
     assert!(decode_bmp(&tight_bmp, ImageLimits::new().with_max_side(4)).is_err());
     assert!(decode_bmp(&tight_bmp, ImageLimits::new().with_max_alloc(128)).is_err());
 }
+
+#[test]
+fn bmp_32bit_v4_v5_bi_rgb_promotes_all_zero_bgrx_to_opaque_and_preserves_bgra_alpha() {
+    // 32-bit V4 BI_RGB with all-zero alpha bytes (standard BGRX opaque bitmap) must render opaque.
+    for header_size in [108usize, 124] {
+        let dib = make_dib_header(header_size, 2, -1, 32, 0, 0);
+        let bgrx = [10u8, 20, 30, 0, 40, 50, 60, 0];
+        let bmp = make_bmp(&dib, (14 + header_size) as u32, &bgrx);
+        assert_eq!(
+            decode_bmp(&bmp, ImageLimits::new()).unwrap(),
+            (2, 1, vec![30, 20, 10, 255, 60, 50, 40, 255]),
+            "32-bit V{header_size} BI_RGB BGRX must promote all-zero alpha to opaque 255",
+        );
+
+        // Genuine 32-bit V4/V5 BI_RGB BGRA with any non-zero alpha preserves per-pixel transparency.
+        let bgra = [10u8, 20, 30, 0, 40, 50, 60, 128];
+        let bmp_a = make_bmp(&dib, (14 + header_size) as u32, &bgra);
+        assert_eq!(
+            decode_bmp(&bmp_a, ImageLimits::new()).unwrap(),
+            (2, 1, vec![30, 20, 10, 0, 60, 50, 40, 128]),
+            "32-bit V{header_size} BI_RGB BGRA must preserve transparency when non-zero alpha exists",
+        );
+    }
+}

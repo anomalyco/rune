@@ -34,10 +34,10 @@ webp = ["dep:image-webp"]
 # bytes resolve to an `ImageError` naming `bmp`. No effect on browser `wasm32`, where the browser
 # decodes BMP.
 bmp = []
-# Native ICO/CUR decoding (pure Rust BMP-in-ICO plus PNG-in-ICO when `png` is enabled, zero
-# `image` crate dependency). Off on native targets, ICO/CUR bytes resolve to an `ImageError`
-# naming `ico`. No effect on browser `wasm32`, where the browser decodes ICO/CUR.
-ico = []
+# Native ICO/CUR decoding (pure Rust BMP-in-ICO plus PNG-in-ICO via `png`, zero `image` crate
+# dependency). Off on native targets, ICO/CUR bytes resolve to an `ImageError` naming `ico`. No
+# effect on browser `wasm32`, where the browser decodes ICO/CUR.
+ico = ["png"]
 # Embedded RGB ICC colour-profile classification and conversion to sRGB via `moxcms` (with
 # `default-features = false` and minimal LUT + target shaper paths). Pure-Rust PNG3 `cICP` and
 # HEIF `nclx` gamut tagging stay enabled even when `icc` is off; disabling `icc` skips

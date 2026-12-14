@@ -4,6 +4,8 @@
 use super::*;
 
 mod direct;
+#[cfg(x11)]
+mod image;
 #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
 mod linux;
 
@@ -180,9 +182,9 @@ impl Backend for arboard::Clipboard {
         general_pasteboard().and_then(|pb| macos::read(&pb, all))
     }
     /// Text, HTML, and with `all` an image, files, and (on Windows) advertised MIME formats; RTF
-    /// isn't read here. Windows reads `PNG` verbatim or decodes `CF_DIBV5`/`CF_DIB` directly;
-    /// Linux Wayland and native X11 backends handle `image/png` directly, leaving the final
-    /// `arboard` fallback text/HTML/files-only without pulling `arboard/image-data`.
+    /// isn't read here. Windows reads `PNG` verbatim or decodes `CF_DIBV5`/`CF_DIB` directly
+    /// (including legacy 1/4/8bpp, RLE8/RLE4, and OS/2 core DIBs); Linux reads `image/png` via
+    /// Wayland (`wl-clipboard-rs`) or native X11 (`x11rb`) without `arboard/image-data`.
     #[cfg(not(target_os = "macos"))]
     fn content(&mut self, all: bool) -> Option<ClipboardContent> {
         let text = self.text();
@@ -194,13 +196,14 @@ impl Backend for arboard::Clipboard {
         let image = if all {
             match super::windows::win32::read_image() {
                 super::windows::win32::ImageRead::Image(img) => Some(img),
-                super::windows::win32::ImageRead::Unsupported
-                | super::windows::win32::ImageRead::None => None,
+                super::windows::win32::ImageRead::None => None,
             }
         } else {
             None
         };
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(x11)]
+        let image = if all { image::read_linux_clipboard_image() } else { None };
+        #[cfg(not(any(target_os = "windows", x11)))]
         let image: Option<ClipboardImage> = None;
         let files = if all { self.get().file_list().unwrap_or_default() } else { Vec::new() };
         #[cfg(target_os = "windows")]
@@ -325,10 +328,15 @@ fn write_one_form(cb: &mut arboard::Clipboard, copy: &ClipboardWrite) -> Result<
                 let _ = cb;
                 super::windows::win32::write_image(png, width, height, &rgba)
             }
-            #[cfg(not(target_os = "windows"))]
+            #[cfg(x11)]
+            {
+                let _ = (cb, width, height, rgba);
+                image::write_linux_clipboard_image(png)
+            }
+            #[cfg(not(any(target_os = "windows", x11)))]
             {
                 let _ = (cb, png, width, height, rgba);
-                Err("clipboard image writing requires a native Wayland or X11 clipboard backend".into())
+                Err("clipboard image writing is not supported on this backend".into())
             }
         }
         OneForm::Html(html, text) => cb.set().html(html, Some(text)).map_err(error),

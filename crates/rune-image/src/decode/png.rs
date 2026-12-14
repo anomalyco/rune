@@ -1,7 +1,8 @@
 #![forbid(unsafe_code)]
 //! Direct PNG decoding via the `png` crate (`0.18`), handling 1/2/4/8/16-bit grayscale,
-//! grayscale-alpha, indexed (`PLTE` + `tRNS`), RGB, and RGBA PNGs plus `iCCP`, `cICP`, and
-//! pre-/post-`IDAT` `eXIf` orientation without pulling `dep:image`.
+//! grayscale-alpha, indexed (`PLTE` + `tRNS`), RGB, and RGBA PNGs (with rounded 16→8-bit
+//! down-conversion matching `image`) plus `iCCP`, `cICP`, and pre-/post-`IDAT` `eXIf` orientation
+//! without pulling `dep:image`.
 
 use std::io::Cursor;
 
@@ -9,6 +10,14 @@ use crate::{ColorGamut, ImageError, ImageLimits, icc, mips};
 
 use super::orient::Orientation;
 use super::{DecodedRgba, RgbaImage, over_budget};
+
+/// Rounds a big-endian 16-bit PNG channel sample to 8 bits, matching `image::color::FromPrimitive`
+/// (`round(c * 255 / 65535) == (c + 128) / 257`).
+#[inline]
+fn round_u16_to_u8(hi: u8, lo: u8) -> u8 {
+    let v = u32::from(u16::from_be_bytes([hi, lo]));
+    ((v + 128) / 257) as u8
+}
 
 /// Decodes a still PNG directly via `png::Decoder`, applying ICC/cICP color management,
 /// optional downsampling in sensor coordinates (skipping RGBA8 expansion for opaque RGB8
@@ -23,7 +32,8 @@ pub(crate) fn decode_png(
     let png_limit = usize::try_from(source_alloc).unwrap_or(usize::MAX);
     let mut decoder = png::Decoder::new_with_limits(Cursor::new(bytes), png::Limits { bytes: png_limit });
     decoder.set_ignore_text_chunk(true);
-    decoder.set_transformations(png::Transformations::normalize_to_color8());
+    // Use EXPAND (not STRIP_16) so 16-bit PNGs retain all 16 bits for rounded 16->8 conversion.
+    decoder.set_transformations(png::Transformations::EXPAND);
 
     let info = decoder.read_header_info().map_err(|e| ImageError(e.to_string()))?;
     let (dw, dh) = (info.width, info.height);
@@ -38,11 +48,12 @@ pub(crate) fn decode_png(
 
     let mut reader = decoder.read_info().map_err(|e| ImageError(e.to_string()))?;
     let (color_type, bit_depth) = reader.output_color_type();
-    if bit_depth != png::BitDepth::Eight {
-        return Err(ImageError(format!("unsupported normalized PNG bit depth {bit_depth:?}")));
+    if !matches!(bit_depth, png::BitDepth::Eight | png::BitDepth::Sixteen) {
+        return Err(ImageError(format!("unsupported expanded PNG bit depth {bit_depth:?}")));
     }
     let raw_size = reader.output_buffer_size().ok_or_else(over_budget)?;
-    let is_rgb8_downscale = color_type == png::ColorType::Rgb && (tw, th) != (dw, dh);
+    let is_rgb8_downscale =
+        color_type == png::ColorType::Rgb && bit_depth == png::BitDepth::Eight && (tw, th) != (dw, dh);
     let check_bpp = if is_rgb8_downscale { 3 } else { 4 };
     if max_px.is_some() {
         if !budget.source_fits_alloc(dw, dh, check_bpp) || (raw_size as u64) > source_alloc {
@@ -94,7 +105,7 @@ pub(crate) fn decode_png(
         return Ok((ow, oh, rgba, gamut));
     }
 
-    let mut rgba = png_buffer_to_rgba8(dw, dh, color_type, raw)?;
+    let mut rgba = png_buffer_to_rgba8_depth(dw, dh, color_type, bit_depth, raw)?;
     let gamut = icc::apply_rgba(icc_profile.as_deref(), cicp, &mut rgba);
     if (tw, th) != (dw, dh) {
         let (sw, sh, rgba) =
@@ -130,19 +141,31 @@ pub(crate) fn png_buffer_to_rgba8(
     color_type: png::ColorType,
     raw: Vec<u8>,
 ) -> Result<Vec<u8>, ImageError> {
+    png_buffer_to_rgba8_depth(w, h, color_type, png::BitDepth::Eight, raw)
+}
+
+/// Converts an expanded 8-bit or 16-bit `png` output buffer into packed straight-alpha RGBA8,
+/// rounding 16-bit channels rather than truncating.
+fn png_buffer_to_rgba8_depth(
+    w: u32,
+    h: u32,
+    color_type: png::ColorType,
+    bit_depth: png::BitDepth,
+    raw: Vec<u8>,
+) -> Result<Vec<u8>, ImageError> {
     let pixels = (w as usize).checked_mul(h as usize).ok_or_else(over_budget)?;
-    match color_type {
-        png::ColorType::Rgba => {
-            if raw.len() != pixels.checked_mul(4).ok_or_else(over_budget)? {
+    let out_len = pixels.checked_mul(4).ok_or_else(over_budget)?;
+    match (color_type, bit_depth) {
+        (png::ColorType::Rgba, png::BitDepth::Eight) => {
+            if raw.len() != out_len {
                 return Err(ImageError("PNG RGBA buffer length mismatch".into()));
             }
             Ok(raw)
         }
-        png::ColorType::Rgb => {
+        (png::ColorType::Rgb, png::BitDepth::Eight) => {
             if raw.len() != pixels.checked_mul(3).ok_or_else(over_budget)? {
                 return Err(ImageError("PNG RGB buffer length mismatch".into()));
             }
-            let out_len = pixels.checked_mul(4).ok_or_else(over_budget)?;
             let mut out = Vec::new();
             out.try_reserve_exact(out_len).map_err(|_| over_budget())?;
             for p in raw.as_chunks::<3>().0 {
@@ -150,11 +173,10 @@ pub(crate) fn png_buffer_to_rgba8(
             }
             Ok(out)
         }
-        png::ColorType::Grayscale => {
+        (png::ColorType::Grayscale, png::BitDepth::Eight) => {
             if raw.len() != pixels {
                 return Err(ImageError("PNG grayscale buffer length mismatch".into()));
             }
-            let out_len = pixels.checked_mul(4).ok_or_else(over_budget)?;
             let mut out = Vec::new();
             out.try_reserve_exact(out_len).map_err(|_| over_budget())?;
             for &g in &raw {
@@ -162,11 +184,10 @@ pub(crate) fn png_buffer_to_rgba8(
             }
             Ok(out)
         }
-        png::ColorType::GrayscaleAlpha => {
+        (png::ColorType::GrayscaleAlpha, png::BitDepth::Eight) => {
             if raw.len() != pixels.checked_mul(2).ok_or_else(over_budget)? {
                 return Err(ImageError("PNG grayscale-alpha buffer length mismatch".into()));
             }
-            let out_len = pixels.checked_mul(4).ok_or_else(over_budget)?;
             let mut out = Vec::new();
             out.try_reserve_exact(out_len).map_err(|_| over_budget())?;
             for &[g, a] in raw.as_chunks::<2>().0 {
@@ -174,7 +195,65 @@ pub(crate) fn png_buffer_to_rgba8(
             }
             Ok(out)
         }
-        png::ColorType::Indexed => Err(ImageError("unexpected unexpanded indexed PNG".into())),
+        (png::ColorType::Rgba, png::BitDepth::Sixteen) => {
+            if raw.len() != pixels.checked_mul(8).ok_or_else(over_budget)? {
+                return Err(ImageError("PNG RGBA16 buffer length mismatch".into()));
+            }
+            let mut out = Vec::new();
+            out.try_reserve_exact(out_len).map_err(|_| over_budget())?;
+            for p in raw.as_chunks::<8>().0 {
+                out.extend_from_slice(&[
+                    round_u16_to_u8(p[0], p[1]),
+                    round_u16_to_u8(p[2], p[3]),
+                    round_u16_to_u8(p[4], p[5]),
+                    round_u16_to_u8(p[6], p[7]),
+                ]);
+            }
+            Ok(out)
+        }
+        (png::ColorType::Rgb, png::BitDepth::Sixteen) => {
+            if raw.len() != pixels.checked_mul(6).ok_or_else(over_budget)? {
+                return Err(ImageError("PNG RGB16 buffer length mismatch".into()));
+            }
+            let mut out = Vec::new();
+            out.try_reserve_exact(out_len).map_err(|_| over_budget())?;
+            for p in raw.as_chunks::<6>().0 {
+                out.extend_from_slice(&[
+                    round_u16_to_u8(p[0], p[1]),
+                    round_u16_to_u8(p[2], p[3]),
+                    round_u16_to_u8(p[4], p[5]),
+                    255,
+                ]);
+            }
+            Ok(out)
+        }
+        (png::ColorType::Grayscale, png::BitDepth::Sixteen) => {
+            if raw.len() != pixels.checked_mul(2).ok_or_else(over_budget)? {
+                return Err(ImageError("PNG L16 buffer length mismatch".into()));
+            }
+            let mut out = Vec::new();
+            out.try_reserve_exact(out_len).map_err(|_| over_budget())?;
+            for p in raw.as_chunks::<2>().0 {
+                let g = round_u16_to_u8(p[0], p[1]);
+                out.extend_from_slice(&[g, g, g, 255]);
+            }
+            Ok(out)
+        }
+        (png::ColorType::GrayscaleAlpha, png::BitDepth::Sixteen) => {
+            if raw.len() != pixels.checked_mul(4).ok_or_else(over_budget)? {
+                return Err(ImageError("PNG LA16 buffer length mismatch".into()));
+            }
+            let mut out = Vec::new();
+            out.try_reserve_exact(out_len).map_err(|_| over_budget())?;
+            for p in raw.as_chunks::<4>().0 {
+                let g = round_u16_to_u8(p[0], p[1]);
+                let a = round_u16_to_u8(p[2], p[3]);
+                out.extend_from_slice(&[g, g, g, a]);
+            }
+            Ok(out)
+        }
+        (png::ColorType::Indexed, _) => Err(ImageError("unexpected unexpanded indexed PNG".into())),
+        (_, other) => Err(ImageError(format!("unsupported PNG bit depth {other:?}"))),
     }
 }
 
@@ -186,7 +265,7 @@ pub fn png_rgba8(bytes: &[u8]) -> Result<RgbaImage, ImageError> {
         png::Limits { bytes: crate::MAX_ALLOC as usize },
     );
     decoder.set_ignore_text_chunk(true);
-    decoder.set_transformations(png::Transformations::normalize_to_color8());
+    decoder.set_transformations(png::Transformations::EXPAND);
 
     let info = decoder.read_header_info().map_err(|e| ImageError(e.to_string()))?;
     let (w, h) = (info.width, info.height);
@@ -202,8 +281,8 @@ pub fn png_rgba8(bytes: &[u8]) -> Result<RgbaImage, ImageError> {
     }
     let mut reader = decoder.read_info().map_err(|e| ImageError(e.to_string()))?;
     let (color_type, bit_depth) = reader.output_color_type();
-    if bit_depth != png::BitDepth::Eight {
-        return Err(ImageError(format!("unsupported normalized PNG bit depth {bit_depth:?}")));
+    if !matches!(bit_depth, png::BitDepth::Eight | png::BitDepth::Sixteen) {
+        return Err(ImageError(format!("unsupported expanded PNG bit depth {bit_depth:?}")));
     }
     let raw_size = reader.output_buffer_size().ok_or_else(over_budget)?;
     if (raw_size as u64) > max_bytes {
@@ -229,7 +308,7 @@ pub fn png_rgba8(bytes: &[u8]) -> Result<RgbaImage, ImageError> {
         })
         .or_else(|| icc::png_cicp_gamut(bytes));
 
-    let mut rgba = png_buffer_to_rgba8(w, h, color_type, raw)?;
+    let mut rgba = png_buffer_to_rgba8_depth(w, h, color_type, bit_depth, raw)?;
     match cicp {
         Some(ColorGamut::DisplayP3) => mips::convert_straight_p3_to_srgb(&mut rgba),
         Some(ColorGamut::Bt2020) => mips::convert_straight_bt2020_to_srgb(&mut rgba),

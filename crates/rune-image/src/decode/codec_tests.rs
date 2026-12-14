@@ -131,3 +131,140 @@ fn direct_codecs_reject_malformed_truncated_inputs_safely() {
         assert!(decode(bad).is_err(), "malformed input must error cleanly");
     }
 }
+
+/// Builds a minimal valid baseline 1x1 4-component Adobe CMYK JPEG (APP14 transform=0 -> CMYK)
+/// with constant DC value per channel `(c, m, y, k)` in 0..=255.
+fn build_minimal_cmyk_jpeg(c: u8, m: u8, y: u8, k: u8) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&[0xff, 0xd8]); // SOI
+    // APP14 Adobe segment (transform = 0 => CMYK)
+    out.extend_from_slice(&[
+        0xff, 0xee, 0x00, 0x0e, b'A', b'd', b'o', b'b', b'e', 0x00, 0x64, 0x00, 0x00, 0x00, 0x00,
+        0x00,
+    ]);
+    // DQT: table 0, all quant values = 1 (exact DC reconstruction)
+    out.extend_from_slice(&[0xff, 0xdb, 0x00, 0x43, 0x00]);
+    out.extend_from_slice(&[1u8; 64]);
+    // SOF0: 8-bit, 1x1, 4 components (id 1..=4, 1x1 sampling, qtable 0)
+    out.extend_from_slice(&[
+        0xff, 0xc0, 0x00, 0x14, 0x08, 0x00, 0x01, 0x00, 0x01, 0x04,
+        1, 0x11, 0, 2, 0x11, 0, 3, 0x11, 0, 4, 0x11, 0,
+    ]);
+    // DHT DC table 0: symbols 0..=11 using 4-bit fixed codes (counts[3] = 12)
+    out.extend_from_slice(&[0xff, 0xc4, 0x00, 0x1f, 0x00]);
+    out.extend_from_slice(&[0, 0, 0, 12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    out.extend_from_slice(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+    // DHT AC table 0: symbol 0x00 (EOB) with 1-bit code `0`
+    out.extend_from_slice(&[0xff, 0xc4, 0x00, 0x14, 0x10]);
+    out.extend_from_slice(&[1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    out.push(0x00);
+    // SOS: 4 components, DC=0, AC=0
+    out.extend_from_slice(&[
+        0xff, 0xda, 0x00, 0x0e, 0x04, 1, 0x00, 2, 0x00, 3, 0x00, 4, 0x00, 0x00, 0x3f, 0x00,
+    ]);
+
+    // Encode 4 blocks (C, M, Y, K): each has DC = (val - 128) * 8 and AC = EOB (bit 0).
+    let mut bits: Vec<u8> = Vec::new();
+    let push_bits = |bits: &mut Vec<u8>, val: u32, len: u8| {
+        for shift in (0..len).rev() {
+            bits.push(((val >> shift) & 1) as u8);
+        }
+    };
+    for val in [c, m, y, k] {
+        let dc = (i32::from(val) - 128) * 8;
+        if dc == 0 {
+            push_bits(&mut bits, 0, 4); // DC cat 0 -> code 0b0000
+        } else {
+            let mag = dc.unsigned_abs();
+            let cat = (32 - mag.leading_zeros()) as u8;
+            push_bits(&mut bits, u32::from(cat), 4);
+            let encoded = if dc > 0 { mag } else { ((1u32 << cat) - 1) ^ mag };
+            push_bits(&mut bits, encoded, cat);
+        }
+        push_bits(&mut bits, 0, 1); // AC EOB
+    }
+    while bits.len() % 8 != 0 {
+        bits.push(1); // JPEG pad bits = 1
+    }
+    for byte_bits in bits.chunks_exact(8) {
+        let mut b = 0u8;
+        for &bit in byte_bits {
+            b = (b << 1) | bit;
+        }
+        out.push(b);
+        if b == 0xff {
+            out.push(0x00); // byte stuffing
+        }
+    }
+    out.extend_from_slice(&[0xff, 0xd9]); // EOI
+    out
+}
+
+#[test]
+fn direct_jpeg_decodes_rgb_grayscale_and_cmyk_with_exact_opaque_rgba() {
+    // 1. Solid RGB JPEG (YCbCr 3-component -> RGB -> opaque RGBA)
+    let rgb_src = [220u8, 60, 30].repeat(8 * 8);
+    let mut rgb_jpg = Vec::new();
+    ::image::codecs::jpeg::JpegEncoder::new_with_quality(&mut rgb_jpg, 100)
+        .encode(&rgb_src, 8, 8, ::image::ExtendedColorType::Rgb8)
+        .unwrap();
+    let (w, h, rgba, _) = super::super::jpeg::decode_jpeg(&rgb_jpg, ImageLimits::new(), None).unwrap();
+    assert_eq!((w, h), (8, 8));
+    for px in rgba.as_chunks::<4>().0 {
+        assert!(px[0].abs_diff(220) <= 3 && px[1].abs_diff(60) <= 3 && px[2].abs_diff(30) <= 3, "RGB JPEG pixel drift: {px:?}");
+        assert_eq!(px[3], 255);
+    }
+
+    // 2. Grayscale (1-component Luma) JPEG -> opaque neutral RGBA
+    let luma_src = vec![140u8; 8 * 8];
+    let mut luma_jpg = Vec::new();
+    ::image::codecs::jpeg::JpegEncoder::new_with_quality(&mut luma_jpg, 100)
+        .encode(&luma_src, 8, 8, ::image::ExtendedColorType::L8)
+        .unwrap();
+    let (w, h, rgba, _) = super::super::jpeg::decode_jpeg(&luma_jpg, ImageLimits::new(), None).unwrap();
+    assert_eq!((w, h), (8, 8));
+    for px in rgba.as_chunks::<4>().0 {
+        assert!(px[0].abs_diff(140) <= 2 && px[0] == px[1] && px[1] == px[2], "Grayscale JPEG pixel drift: {px:?}");
+        assert_eq!(px[3], 255);
+    }
+
+    // 3. Adobe CMYK (4-component inverted CMYK) JPEG -> exact RGB with opaque alpha
+    // Adobe CMYK convention: R = C*K/255, G = M*K/255, B = Y*K/255.
+    // With C=255, M=128, Y=0, K=255 => expected RGB = (255, 128, 0, 255).
+    let cmyk_jpg = build_minimal_cmyk_jpeg(255, 128, 0, 255);
+    let (w, h, rgba, _) = super::super::jpeg::decode_jpeg(&cmyk_jpg, ImageLimits::new(), None).unwrap();
+    assert_eq!((w, h), (1, 1));
+    assert!(
+        rgba[0].abs_diff(255) <= 2 && rgba[1].abs_diff(128) <= 2 && rgba[2] <= 2 && rgba[3] == 255,
+        "CMYK JPEG pixel mismatch: {rgba:?}",
+    );
+}
+
+#[test]
+fn direct_png_16bit_rounds_channels_accurately_instead_of_truncating() {
+    // 16-bit RGBA PNG with samples testing rounding vs truncation:
+    // 0x0080 (128) -> (128+128)/257 = 0
+    // 0x0081 (129) -> (129+128)/257 = 1   (truncation would give 0!)
+    // 0x80FF (33023) -> (33023+128)/257 = 128.99 -> 128? Wait: (33023+128)/257 = 33151/257 = 128;
+    // 0x8100 (33024) -> (33024+128)/257 = 33152/257 = 128; 0x8101 (33025) -> 129.
+    // 0x7FFF (32767) -> (32767+128)/257 = 127.99 -> 127; 0x8080 (32896) -> 128; 0xFEFF (65279) -> 254;
+    // 0xFF80 (65408) -> (65408+128)/257 = 255 (truncation would give 254!).
+    let samples_be: Vec<u8> = [0x0081u16, 0x8080, 0xFF80, 0xFFFF]
+        .into_iter()
+        .flat_map(u16::to_be_bytes)
+        .collect();
+    let mut png16 = Vec::new();
+    {
+        let mut enc = png::Encoder::new(&mut png16, 1, 1);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Sixteen);
+        let mut w = enc.write_header().unwrap();
+        w.write_image_data(&samples_be).unwrap();
+    }
+    let img = crate::png_rgba8(&png16).expect("decode 16-bit PNG");
+    assert_eq!(img.dimensions(), (1, 1));
+    assert_eq!(img.into_raw(), vec![1, 128, 255, 255]);
+
+    let (w, h, rgba, _) = super::super::png::decode_png(&png16, ImageLimits::new(), None).unwrap();
+    assert_eq!((w, h, rgba), (1, 1, vec![1, 128, 255, 255]));
+}
