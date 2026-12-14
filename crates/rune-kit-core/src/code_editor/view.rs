@@ -116,7 +116,7 @@ impl CodeEditor {
                         None => Cow::Borrowed(edit.text.as_str()),
                     }
                 } else {
-                    let mut tmp = edit.clone();
+                    let mut tmp = edit.view_snapshot();
                     if !fold_conceal.is_empty() {
                         tmp.set_concealed(fold_conceal.iter().cloned());
                     }

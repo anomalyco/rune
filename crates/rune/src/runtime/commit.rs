@@ -73,6 +73,7 @@ pub(super) mod apply;
 pub(super) mod apply_scratch;
 mod device;
 mod fired;
+pub(in crate::runtime) mod focused;
 mod measurement;
 pub(super) mod flatten;
 pub(in crate::runtime) mod inline;
@@ -166,6 +167,7 @@ pub(crate) struct CommitState {
     /// rings painted until the next.
     pub(crate) defaults: cx::ViewDefaults,
     pub(in crate::runtime) reuse: relayout::Reuse,
+    pub(in crate::runtime) focused: focused::FocusedCommitState,
     pub(in crate::runtime) layout: LayoutEngine,
     gauges: parked_virtuals::CommitGauges,
     pub(in crate::runtime) memo: crate::memo::MemoCache,
@@ -237,6 +239,7 @@ impl CommitState {
             settle: PendingSettle::None,
             state_unchanged: false,
             reuse: Default::default(),
+            focused: Default::default(),
             commit_why: 0,
             a11y_commit_why: 0,
             last_commit_kind: None,
@@ -584,6 +587,10 @@ impl RuntimeCore {
         self.host.companion.note_commit(global_commit);
         #[cfg(debug_assertions)]
         { self.commit.last_commit_clock = self.clock; }
+        if self.try_commit_focused_input(app, tx) {
+            budget.end(self.commit.watch.cause);
+            return;
+        }
         self.commit.memo_since = self.commit.memo.next_pass();
         if let Some(cold) = tx.cold().filter(|c| !c.scroll_releases.is_empty()) {
             self.release_stick_bottoms(&cold.scroll_releases);
@@ -616,7 +623,7 @@ impl RuntimeCore {
         } else {
             tx
         };
-        self.kbd.focus_before_commit = self.kbd.focus.owned();
+        self.reuse_focus_before_commit();
         // Settle layout reads first so a field that mounts once a rect is known is in `nodes`.
         measured = self.settle_reads_and_focus(app, measured, tx);
         if measured.caret_read && self.caret_moved(Some(&measured.nodes)) {
@@ -625,6 +632,7 @@ impl RuntimeCore {
             measured = self.settle_layout_reads(app, measured, tx);
         }
         self.finish_resize_proportions();
+        self.finish_focused_purity_probe(&measured);
         let mut focus_follow_up = self.apply(app, measured, tx) | self.sync_keymap_after_commit();
         let mut pruned = false;
         for _ in 0..2 {

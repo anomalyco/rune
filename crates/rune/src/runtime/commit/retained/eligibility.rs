@@ -78,7 +78,7 @@ pub(super) fn node_input_eligible(n: &Node) -> bool {
         && !n.inert()
         && !n.hidden()
         && n.input.as_deref().is_some_and(|inp| {
-            inp.edit.focused && !inp.edit.is_secure() && !inp.edit.is_composing()
+            inp.edit.focused && !inp.edit.is_secure()
         })
 }
 
@@ -151,7 +151,6 @@ fn el_splice_blocker_inner(
                     || c.focus.opt_out
                     || !inp.edit.focused
                     || inp.edit.is_secure()
-                    || inp.edit.is_composing()
                     || *matched_expected
                     || path_buf.as_str() != exp_path
                 {
