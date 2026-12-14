@@ -716,15 +716,33 @@ pub(crate) async fn decode_input_web(
         }
         Input::EncodedResized(resized) if browser_decodes(&resized.0) => {
             let (bytes, target, limits) = *resized;
-            let max_px = target.max_px();
+            let orig = crate::probe::web_upright_dimensions(&bytes);
+            let max_px = orig.map_or_else(|| target.max_px(), |[w, h]| {
+                let (tw, th) = target.dimensions(w, h);
+                tw.max(th)
+            });
             let allow_anim = crate::animated::web::allow_browser_animation(Some(max_px), limits);
             decode_encoded_in_browser(&bytes, limits, Some(max_px), allow_anim, alive)
                 .await
-                .map(|res| res.map_err(DecodeFailure::from))
+                .map(|mut res| {
+                    if let (Ok(decoded), Some([w, h])) = (&mut res, orig)
+                        && decoded.intrinsic.is_none()
+                    {
+                        decoded.intrinsic = Some([w as f32, h as f32]);
+                    }
+                    res.map_err(DecodeFailure::from)
+                })
         }
         #[cfg(not(feature = "svg"))]
         Input::Svg(bytes, px) => {
             from_url::decode_svg_in_browser("svg", &bytes, px, ImageLimits::new(), alive)
+                .await
+                .map(|res| res.map_err(DecodeFailure::from))
+        }
+        #[cfg(not(feature = "svg"))]
+        Input::SvgLimited(svg) => {
+            let (bytes, px, limits) = *svg;
+            from_url::decode_svg_in_browser("svg", &bytes, px, limits, alive)
                 .await
                 .map(|res| res.map_err(DecodeFailure::from))
         }

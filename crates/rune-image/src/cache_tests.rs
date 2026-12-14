@@ -723,3 +723,27 @@ fn with_default_limits_applies_to_cache_loads_without_affecting_default_caches()
 
     std::fs::remove_file(&path).ok();
 }
+
+#[cfg(feature = "svg")]
+#[test]
+fn svg_load_resized_stretch_and_load_mime_honor_default_limits() {
+    use crate::SurfaceFit;
+
+    let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="8"><rect width="16" height="8" fill="#123456"/></svg>"##;
+
+    // SurfaceFit::Stretch on SVG must produce exact rectangular target dimensions while keeping
+    // the SVG document's intrinsic size.
+    let cache = ImageCache::new(Arc::new(|| {}));
+    let stretched = cache.load_resized(&svg[..], [30.0, 20.0], 2.0, SurfaceFit::Stretch);
+    assert_eq!(stretched.wait(), Ok([60, 40]));
+    assert_eq!(stretched.intrinsic_size(), Some([16.0, 8.0]));
+
+    // `load_mime("image/svg+xml")` must honor `ImageCache::with_default_limits`.
+    let gpu_limits = ImageLimits::new().with_gpu_only(true).with_mips(false);
+    let gpu_cache = ImageCache::new(Arc::new(|| {})).with_default_limits(gpu_limits);
+    let mime_svg = gpu_cache.load_mime(&svg[..], "image/svg+xml; charset=utf-8", 16.0, 2.0);
+    assert_eq!(mime_svg.wait(), Ok([32, 16]));
+    assert_eq!(mime_svg.intrinsic_size(), Some([16.0, 8.0]));
+    assert!(matches!(mime_svg.decoded_slot(), Some(Ok(crate::DecodedSlot::GpuOnly(_)))));
+    assert_eq!(mime_svg.mip_count(), 1);
+}

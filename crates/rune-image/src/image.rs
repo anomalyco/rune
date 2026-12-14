@@ -11,15 +11,13 @@ use crate::decode::{
     decode_resized_with_limits_alive, decode_scaled_with_limits_alive, decode_with_limits_alive,
 };
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-use crate::decode::{has_svg_extension, is_svg, svg_target_px};
+use crate::decode::{has_svg_extension, is_svg};
 use crate::freedesktop;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 use crate::from_url;
 use crate::mips::{ResizeTarget, mip_chain_with_options_alive};
 use crate::pixels::Pixels;
-use crate::svg::svg_rgba_with_size;
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-use crate::svg::svg_rgba_with_size_and_limits;
+use crate::svg::{svg_rgba_with_size, svg_rgba_with_size_and_limits};
 use crate::ColorGamut;
 use crate::{DecodeFailure, Decoded, DecodedSlot, ImageError, ImageId, ImageLimits, State};
 
@@ -511,6 +509,7 @@ pub(crate) enum Input {
     ),
     ThemedIcon(Box<freedesktop::ThemedIconRequest>),
     Svg(Arc<[u8]>, u32),
+    SvgLimited(Box<(Arc<[u8]>, u32, ImageLimits)>),
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     File(std::path::PathBuf, u32),
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
@@ -588,6 +587,14 @@ impl Input {
                 };
                 mip_chain_with_options_alive(w, h, &rgba, Some(intrinsic), ColorGamut::Srgb, true, alive).map(|r| r.map_err(DecodeFailure::from))
             }
+            Input::SvgLimited(svg) => {
+                let (bytes, px, limits) = *svg;
+                let (w, h, intrinsic, rgba) = match svg_rgba_with_size_and_limits(&bytes, px, limits) {
+                    Ok(v) => v,
+                    Err(e) => return Some(Err(DecodeFailure::from(e))),
+                };
+                mip_chain_with_options_alive(w, h, &rgba, Some(intrinsic), ColorGamut::Srgb, limits.mips(), alive).map(|r| r.map_err(DecodeFailure::from))
+            }
             Input::Icon(_) => Some(Err(DecodeFailure::from(ImageError("filesystem images are unsupported on web".into())))),
             Input::ThemedIcon(req) => Some(freedesktop::decode_themed_request(*req)),
             Input::Url(url, _) => Some(Err(DecodeFailure::from(ImageError(format!("{url}: fetched, not decoded"))))),
@@ -626,6 +633,14 @@ impl Input {
                     Err(e) => return Some(DecodeOutcome::Decoded(Err(DecodeFailure::from(e)))),
                 };
                 mip_chain_with_options_alive(w, h, &rgba, Some(intrinsic), ColorGamut::Srgb, true, alive).map(wrap)
+            }
+            Input::SvgLimited(svg) => {
+                let (bytes, px, limits) = *svg;
+                let (w, h, intrinsic, rgba) = match svg_rgba_with_size_and_limits(&bytes, px, limits) {
+                    Ok(v) => v,
+                    Err(e) => return Some(DecodeOutcome::Decoded(Err(DecodeFailure::from(e)))),
+                };
+                mip_chain_with_options_alive(w, h, &rgba, Some(intrinsic), ColorGamut::Srgb, limits.mips(), alive).map(wrap)
             }
             Input::Icon(icon) => {
                 let (path, nominal_px, scale, raster_px) = *icon;
@@ -692,20 +707,27 @@ impl Input {
             Input::FileResized(resized) => {
                 let (path, target, limits) = *resized;
                 let max_file_bytes = crate::MAX_ALLOC.max(limits.max_source_alloc());
-                let bytes = match crate::ktx2::read_file_or_ktx2_with_hook(&path, max_file_bytes, Some(target.max_px()), limits, alive, on_ktx2)? {
-                    Ok(crate::ktx2::FileOrKtx2::Ktx2 { decoded }) => return Some(DecodeOutcome::Decoded(Ok(decoded))),
+                let ktx2_orig = std::cell::Cell::new(None::<[f32; 2]>);
+                let capture_ktx2 = |hdr: crate::ktx2::Ktx2FileHeader, lv: usize| {
+                    if hdr.width > 0 && hdr.height > 0 {
+                        ktx2_orig.set(Some([hdr.width as f32, hdr.height as f32]));
+                    }
+                    on_ktx2(hdr, lv)
+                };
+                let bytes = match crate::ktx2::read_file_or_ktx2_with_hook(&path, max_file_bytes, Some(target.max_px()), limits, alive, &capture_ktx2)? {
+                    Ok(crate::ktx2::FileOrKtx2::Ktx2 { mut decoded }) => {
+                        if decoded.intrinsic.is_none() {
+                            decoded.intrinsic = ktx2_orig.get();
+                        }
+                        return Some(DecodeOutcome::Decoded(Ok(decoded)));
+                    }
                     Ok(crate::ktx2::FileOrKtx2::Followed(c)) => return Some(DecodeOutcome::Followed(c)),
                     Ok(crate::ktx2::FileOrKtx2::Bytes(b)) => b,
                     Err(e) => return Some(DecodeOutcome::Decoded(Err(e))),
                 };
                 if !alive() { return None; }
                 if has_svg_extension(&path) || is_svg(&bytes) {
-                    let svg_px = svg_target_px(&bytes, target, limits);
-                    let (w, h, intrinsic, rgba) = match svg_rgba_with_size_and_limits(&bytes, svg_px, limits) {
-                        Ok(v) => v,
-                        Err(e) => return Some(DecodeOutcome::Decoded(Err(DecodeFailure::from(e)))),
-                    };
-                    mip_chain_with_options_alive(w, h, &rgba, Some(intrinsic), ColorGamut::Srgb, limits.mips(), alive).map(wrap)
+                    crate::scaled::decode_svg_resized_alive(&bytes, target, limits, alive).map(wrap)
                 } else {
                     decode_resized_with_limits_alive(Arc::from(bytes), target, limits, alive).map(wrap)
                 }

@@ -372,8 +372,9 @@ impl State {
     #[inline]
     pub(crate) fn touch_request_seq(&self) -> u64 {
         let seq = next_request_seq();
-        self.last_requested_seq.store(seq, std::sync::atomic::Ordering::Relaxed);
-        seq
+        self.last_requested_seq
+            .fetch_max(seq, std::sync::atomic::Ordering::Relaxed)
+            .max(seq)
     }
 
     /// Returns this image's most recent draw/request epoch sequence number.

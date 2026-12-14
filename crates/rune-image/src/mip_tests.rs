@@ -872,3 +872,60 @@ fn mid_decode_alive_cancellation_aborts_downsample_area_and_mip_chain() {
     assert!(mip_aborted.is_none(), "mip_chain_with_options_alive must abort mid-build");
     assert!(mip_polls.load(Ordering::SeqCst) <= 5);
 }
+
+#[test]
+fn fixed_point_high_ratio_and_dyadic_linear_u16_avoid_periodic_and_srgb_rounding_bias() {
+    // 1. High-ratio 6144x1 repeating [0, 255, 0] -> 1x1: exact linear mean is 1/3 -> sRGB 156.
+    // Lower-precision 15-bit weights beat with period 3 (producing 165); 24-bit weights stay exact.
+    let mut wide_rgba = Vec::with_capacity(6144 * 4);
+    let mut wide_rgb = Vec::with_capacity(6144 * 3);
+    let mut wide_trans = Vec::with_capacity(6144 * 4);
+    for x in 0..6144u32 {
+        let v = if x % 3 == 1 { 255 } else { 0 };
+        let a = if x % 3 == 1 { 1 } else { 255 };
+        wide_rgba.extend_from_slice(&[v, v, v, 255]);
+        wide_rgb.extend_from_slice(&[v, v, v]);
+        wide_trans.extend_from_slice(&[v, v, v, a]);
+    }
+    let ref_wide = reference_f64_area_downsample(6144, 1, &wide_rgba, 1, 1, true);
+    assert_eq!(ref_wide, vec![156, 156, 156, 255]);
+    let (_, _, got_wide_rgba) = mips::downsample_rgba_to(6144, 1, wide_rgba, 1, 1).unwrap();
+    let (_, _, got_wide_rgb) = mips::downsample_rgb_to_rgba(6144, 1, &wide_rgb, 1, 1).unwrap();
+    assert_eq!(got_wide_rgba, got_wide_rgb);
+    assert!(
+        got_wide_rgba.iter().zip(&ref_wide).all(|(a, b)| a.abs_diff(*b) <= 1),
+        "6144x1 repeating [0,255,0] -> 1x1 drifted: got {got_wide_rgba:?}, ref {ref_wide:?}",
+    );
+    let mut row_wide = crate::scaled::RowDownsampler::new(6144, 1, 1, 1, true).unwrap();
+    row_wide.push_rgb_row(&wide_rgb).unwrap();
+    let (_, _, got_row_wide) = row_wide.finish().unwrap();
+    assert_eq!(got_row_wide, got_wide_rgb);
+
+    let ref_wide_tr = reference_f64_area_downsample(6144, 1, &wide_trans, 1, 1, false);
+    let (_, _, got_wide_tr) = mips::downsample_rgba_to(6144, 1, wide_trans, 1, 1).unwrap();
+    assert!(
+        got_wide_tr.iter().zip(&ref_wide_tr).all(|(a, b)| a.abs_diff(*b) <= 1),
+        "6144x1 translucent -> 1x1 drifted: got {got_wide_tr:?}, ref {ref_wide_tr:?}",
+    );
+
+    // 2. 16x16 dark popcount(x) -> 1x1 (4 dyadic halving steps): exact linear mean -> sRGB 2.
+    // Re-encoding intermediate dyadic levels to sRGB8 compounds rounding to 4; linear u16 stays exact.
+    let mut pop_rgba = Vec::with_capacity(16 * 16 * 4);
+    let mut pop_rgb = Vec::with_capacity(16 * 16 * 3);
+    for _y in 0..16u32 {
+        for x in 0..16u32 {
+            let v = x.count_ones() as u8;
+            pop_rgba.extend_from_slice(&[v, v, v, 255]);
+            pop_rgb.extend_from_slice(&[v, v, v]);
+        }
+    }
+    let ref_pop = reference_f64_area_downsample(16, 16, &pop_rgba, 1, 1, true);
+    assert_eq!(ref_pop, vec![2, 2, 2, 255]);
+    let (_, _, got_pop_rgba) = mips::downsample_rgba_to(16, 16, pop_rgba, 1, 1).unwrap();
+    let (_, _, got_pop_rgb) = mips::downsample_rgb_to_rgba(16, 16, &pop_rgb, 1, 1).unwrap();
+    assert_eq!(got_pop_rgba, got_pop_rgb);
+    assert!(
+        got_pop_rgba.iter().zip(&ref_pop).all(|(a, b)| a.abs_diff(*b) <= 1),
+        "16x16 popcount(x) -> 1x1 drifted: got {got_pop_rgba:?}, ref {ref_pop:?}",
+    );
+}

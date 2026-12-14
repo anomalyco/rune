@@ -16,6 +16,11 @@ pub(crate) enum ReloadInput {
         resize: Option<crate::mips::ResizeTarget>,
         limits: ImageLimits,
     },
+    Svg {
+        bytes: Arc<[u8]>,
+        px: u32,
+        limits: ImageLimits,
+    },
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     File {
         path: std::path::PathBuf,
@@ -52,6 +57,11 @@ impl ReloadInput {
                 bytes: Arc::clone(&resized.0),
                 resize: Some(resized.1),
                 limits: resized.2,
+            }),
+            Input::SvgLimited(svg) if svg.2.gpu_only() => Some(Self::Svg {
+                bytes: Arc::clone(&svg.0),
+                px: svg.1,
+                limits: svg.2,
             }),
             #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
             Input::FileLimited(limited) if limited.2.gpu_only() => Some(Self::File {
@@ -109,6 +119,9 @@ impl ReloadInput {
             }
             Self::Encoded { bytes, resize: Some(target), limits } => {
                 Input::EncodedScaledLimited(bytes, target.max_px(), Box::new(limits))
+            }
+            Self::Svg { bytes, px, limits } => {
+                Input::SvgLimited(Box::new((bytes, px, limits)))
             }
             #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
             Self::File { path, px, resize: None, limits } => {
@@ -261,12 +274,19 @@ impl GpuOnlyImage {
         !extras.is_empty()
     }
 
+    /// Reads the maximum recency epoch across primary and follower states, pushing any upgraded
+    /// `Arc<State>` into `retired` so callers drop strong references outside mutex locks.
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-    pub(crate) fn request_seq(&self) -> u64 {
-        let mut seq = self.state.upgrade().map_or(0, |s| s.request_seq());
+    pub(crate) fn request_seq_keeping(&self, retired: &mut Vec<Arc<State>>) -> u64 {
+        let mut seq = 0u64;
+        if let Some(state) = self.state.upgrade() {
+            seq = state.request_seq();
+            retired.push(state);
+        }
         let extras = self.extra_states.lock().unwrap_or_else(|e| e.into_inner());
         for extra in extras.iter().filter_map(Weak::upgrade) {
             seq = seq.max(extra.request_seq());
+            retired.push(extra);
         }
         seq
     }

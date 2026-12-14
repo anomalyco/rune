@@ -128,7 +128,11 @@ pub(crate) fn decode_png_alive(
     let intrinsic = oriented_intrinsic(dw, dh, orientation, resize);
 
     if is_rgb8_downscale {
-        let (sw, sh, mut rgba) = match mips::downsample_rgb_to_rgba_with_max_source_alive(
+        let gamut = icc::apply_rgb(icc_profile.as_deref(), cicp, &mut raw);
+        if !alive() {
+            return None;
+        }
+        let (sw, sh, rgba) = match mips::downsample_rgb_to_rgba_with_max_source_alive(
             dw,
             dh,
             &raw,
@@ -144,7 +148,6 @@ pub(crate) fn decode_png_alive(
         if !alive() {
             return None;
         }
-        let gamut = icc::apply_rgba(icc_profile.as_deref(), cicp, &mut rgba);
         let (ow, oh, rgba) = match orientation.apply_rgba(sw, sh, rgba) {
             Ok(v) => v,
             Err(e) => return Some(Err(e)),
@@ -162,8 +165,12 @@ pub(crate) fn decode_png_alive(
     if !alive() {
         return None;
     }
+    let gamut = icc::apply_rgba(icc_profile.as_deref(), cicp, &mut rgba);
+    if !alive() {
+        return None;
+    }
     if downscaling {
-        let (sw, sh, mut rgba) = match mips::downsample_rgba_to_with_max_source_alive(
+        let (sw, sh, rgba) = match mips::downsample_rgba_to_with_max_source_alive(
             dw,
             dh,
             rgba,
@@ -178,7 +185,6 @@ pub(crate) fn decode_png_alive(
         if !alive() {
             return None;
         }
-        let gamut = icc::apply_rgba(icc_profile.as_deref(), cicp, &mut rgba);
         let (ow, oh, rgba) = match orientation.apply_rgba(sw, sh, rgba) {
             Ok(v) => v,
             Err(e) => return Some(Err(e)),
@@ -188,7 +194,6 @@ pub(crate) fn decode_png_alive(
         }
         Some(Ok(StillRaster { width: ow, height: oh, rgba, gamut, intrinsic }))
     } else {
-        let gamut = icc::apply_rgba(icc_profile.as_deref(), cicp, &mut rgba);
         let (ow, oh, rgba) = match orientation.apply_rgba(dw, dh, rgba) {
             Ok(v) => v,
             Err(e) => return Some(Err(e)),

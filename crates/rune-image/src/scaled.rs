@@ -87,7 +87,7 @@ pub(crate) enum ResizedDecodeOutcome {
 enum RowAccum {
     Opaque {
         horiz: Vec<[u32; 3]>,
-        vert: Vec<[u32; 3]>,
+        vert: Vec<[u64; 3]>,
     },
     Rgba {
         horiz: Vec<[u32; 4]>,
@@ -392,6 +392,21 @@ pub(crate) fn decode_png_scaled(
             )
         })
         .or_else(|| icc::png_cicp_gamut(bytes));
+    // Classify ICC before resampling: untagged, sRGB, and Display P3 profiles keep pixels
+    // untouched (`None` transform); `Convert` profiles (such as Linear RGB or Adobe RGB) convert
+    // to sRGB before linear-light downsampling so the resampler never applies sRGB decoding to a
+    // non-sRGB transfer curve.
+    let (gamut, rgb_icc, rgba_icc) = if opaque {
+        match icc::classify_rgb(reader.info().icc_profile.as_deref(), cicp) {
+            icc::RgbColorAction::Keep(gamut) => (gamut, None, None),
+            icc::RgbColorAction::Convert(t) => (ColorGamut::Srgb, Some(t), None),
+        }
+    } else {
+        match icc::classify_rgba(reader.info().icc_profile.as_deref(), cicp) {
+            icc::RgbaColorAction::Keep(gamut) => (gamut, None, None),
+            icc::RgbaColorAction::Convert(t) => (ColorGamut::Srgb, None, Some(t)),
+        }
+    };
 
     let mut downsampler = match RowDownsampler::new(dw, dh, target_w, target_h, opaque) {
         Ok(d) => d,
@@ -437,17 +452,33 @@ pub(crate) fn decode_png_scaled(
             Err(e) => return ResizedDecodeOutcome::Decoded(Err(ImageError(e.to_string()))),
         }
         let push_res = match color_type {
-            png::ColorType::Rgb => downsampler.push_rgb_row(&row_buf),
-            png::ColorType::Rgba => downsampler.push_rgba_row(&row_buf),
+            png::ColorType::Rgb => {
+                if let Some(t) = &rgb_icc {
+                    t.apply_rgb(&mut row_buf);
+                }
+                downsampler.push_rgb_row(&row_buf)
+            }
+            png::ColorType::Rgba => {
+                if let Some(t) = &rgba_icc {
+                    t.apply_rgba(&mut row_buf);
+                }
+                downsampler.push_rgba_row(&row_buf)
+            }
             png::ColorType::Grayscale => {
                 for (&g, dst) in row_buf.iter().zip(scratch.as_chunks_mut::<3>().0) {
                     *dst = [g, g, g];
+                }
+                if let Some(t) = &rgb_icc {
+                    t.apply_rgb(&mut scratch);
                 }
                 downsampler.push_rgb_row(&scratch)
             }
             png::ColorType::GrayscaleAlpha => {
                 for (&[g, a], dst) in row_buf.as_chunks::<2>().0.iter().zip(scratch.as_chunks_mut::<4>().0) {
                     *dst = [g, g, g, a];
+                }
+                if let Some(t) = &rgba_icc {
+                    t.apply_rgba(&mut scratch);
                 }
                 downsampler.push_rgba_row(&scratch)
             }
@@ -474,11 +505,10 @@ pub(crate) fn decode_png_scaled(
             .unwrap_or(crate::decode::orient::Orientation::NoTransforms)
     };
 
-    let (w, h, mut rgba) = match downsampler.finish() {
+    let (w, h, rgba) = match downsampler.finish() {
         Ok(v) => v,
         Err(e) => return ResizedDecodeOutcome::Decoded(Err(e)),
     };
-    let gamut = icc::apply_rgba(reader.info().icc_profile.as_deref(), cicp, &mut rgba);
     let (w, h, rgba) = match apply_orientation_rgba(w, h, rgba, orientation) {
         Ok(v) => v,
         Err(e) => return ResizedDecodeOutcome::Decoded(Err(e)),
@@ -534,4 +564,75 @@ pub(crate) fn web_resize_target(
         return Err(ImageError(format!("{nw}×{nh} exceeds maximum decoded size")));
     }
     Ok(((nw, nh) != (w, h)).then_some((nw, nh)))
+}
+
+/// Computes the SVG rasterization longest-side target for `resize`, covering both axes on
+/// `SurfaceFit::Fill` / `SurfaceFit::Stretch` and fitting inside the target box on
+/// `SurfaceFit::Fit`.
+fn svg_target_px(bytes: &[u8], target: crate::mips::ResizeTarget, limits: ImageLimits) -> u32 {
+    if !target.preserve_intrinsic {
+        return target.max_px();
+    }
+    let Ok((iw, ih)) = crate::svg::svg_preflight_dimensions(bytes, limits) else {
+        return target.max_px();
+    };
+    if iw == 0 || ih == 0 {
+        return target.max_px();
+    }
+    let (iwf, ihf) = (f64::from(iw), f64::from(ih));
+    let (twf, thf) = (f64::from(target.width), f64::from(target.height));
+    let scale = match target.fit {
+        crate::place::SurfaceFit::Fit => (twf / iwf).min(thf / ihf),
+        crate::place::SurfaceFit::Fill | crate::place::SurfaceFit::Stretch => {
+            (twf / iwf).max(thf / ihf)
+        }
+    };
+    (iwf.max(ihf) * scale).round().clamp(1.0, f64::from(crate::MAX_SIDE)) as u32
+}
+
+/// Rasterizes an SVG/SVGZ for `target` (`Fit`/`Fill`/`Stretch`), preserving document
+/// `intrinsic_size` and stretching to exact `[target.width, target.height]` for
+/// `SurfaceFit::Stretch`.
+pub(crate) fn decode_svg_resized_alive(
+    bytes: &[u8],
+    target: crate::mips::ResizeTarget,
+    limits: ImageLimits,
+    alive: &dyn Fn() -> bool,
+) -> Option<Result<crate::Decoded, ImageError>> {
+    let svg_px = svg_target_px(bytes, target, limits);
+    let (mut w, mut h, intrinsic, mut rgba) =
+        match crate::svg::svg_rgba_with_size_and_limits(bytes, svg_px, limits) {
+            Ok(v) => v,
+            Err(e) => return Some(Err(e)),
+        };
+    if !alive() {
+        return None;
+    }
+    if target.preserve_intrinsic && target.fit == crate::place::SurfaceFit::Stretch {
+        let (tw, th) = (target.width, target.height);
+        if !limits.fits(tw, th, 4) {
+            return Some(Err(ImageError("image exceeds pixel budget".into())));
+        }
+        if (w, h) != (tw, th) {
+            let max_src = limits.max_source_side().max(w).max(h);
+            let (rw, rh, stretched) = match crate::mips::downsample_rgba_to_with_max_source_alive(
+                w, h, rgba, tw, th, max_src, alive,
+            )? {
+                Ok(v) => v,
+                Err(e) => return Some(Err(e)),
+            };
+            w = rw;
+            h = rh;
+            rgba = stretched;
+        }
+    }
+    crate::mips::mip_chain_with_options_alive(
+        w,
+        h,
+        &rgba,
+        Some(intrinsic),
+        crate::ColorGamut::Srgb,
+        limits.mips(),
+        alive,
+    )
 }

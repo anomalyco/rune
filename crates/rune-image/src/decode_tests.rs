@@ -450,7 +450,7 @@ fn animation_decode_stops_between_frames_when_handle_drops() {
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[test]
-fn decode_queue_pops_highest_recency_lifo_promotes_touched_and_skips_dead() {
+fn decode_queue_pops_highest_recency_lifo_promotes_touched_skips_dead_and_ages() {
     use crate::decode::{DecodeQueue, DecodeWork, Job, JobTarget};
 
     let make_job = |state: &Arc<State>| -> DecodeWork {
@@ -474,10 +474,14 @@ fn decode_queue_pops_highest_recency_lifo_promotes_touched_and_skips_dead() {
     queue.push(make_job(&state_c));
     drop(state_dead);
 
-    // Without touching A, LIFO pops C first, pruning the dead job into `dead`.
+    // Without touching A, LIFO pops C first, pruning the dead job into `dead` and deferring
+    // temporary strong `State` refs into `retired` for lock-free drop.
     let mut dead = Vec::new();
-    let first = queue.pop_next(&mut dead).expect("pop C");
+    let mut retired = Vec::new();
+    let first = queue.pop_next(&mut dead, &mut retired).expect("pop C");
     assert_eq!(dead.len(), 1, "dead job must be pruned into caller-owned drop list");
+    assert!(!retired.is_empty(), "temporary upgraded Arc<State> must defer drop to retired");
+    retired.clear();
     match first {
         DecodeWork::Job(Job { target: JobTarget::Image(w), .. }) => {
             assert!(Arc::ptr_eq(&w.upgrade().unwrap(), &state_c), "newest job C must pop first");
@@ -491,22 +495,47 @@ fn decode_queue_pops_highest_recency_lifo_promotes_touched_and_skips_dead() {
     queue.push(DecodeWork::PublishTail(Arc::downgrade(&tail_state)));
 
     // PublishTail takes priority over pending CPU decodes so finished images appear immediately.
-    assert!(matches!(queue.pop_next(&mut dead), Some(DecodeWork::PublishTail(_))));
+    assert!(matches!(queue.pop_next(&mut dead, &mut retired), Some(DecodeWork::PublishTail(_))));
+    retired.clear();
 
     // Next pop must be promoted A, followed by B.
-    match queue.pop_next(&mut dead).expect("pop promoted A") {
+    match queue.pop_next(&mut dead, &mut retired).expect("pop promoted A") {
         DecodeWork::Job(Job { target: JobTarget::Image(w), .. }) => {
             assert!(Arc::ptr_eq(&w.upgrade().unwrap(), &state_a), "touched job A must jump ahead of B");
         }
         _ => panic!("expected promoted Image job A"),
     }
-    match queue.pop_next(&mut dead).expect("pop B") {
+    match queue.pop_next(&mut dead, &mut retired).expect("pop B") {
         DecodeWork::Job(Job { target: JobTarget::Image(w), .. }) => {
             assert!(Arc::ptr_eq(&w.upgrade().unwrap(), &state_b));
         }
         _ => panic!("expected Image job B"),
     }
-    assert!(queue.pop_next(&mut dead).is_none());
+    retired.clear();
+    assert!(queue.pop_next(&mut dead, &mut retired).is_none());
+
+    // Anti-starvation aging: on a fresh queue with 10 jobs (0..10), pops 1..=7 take LIFO newest
+    // (9, 8, 7, 6, 5, 4, 3) and pop 8 takes the oldest live job (0).
+    let mut aged_q = DecodeQueue::new();
+    let states: Vec<Arc<State>> = (0u8..10)
+        .map(|i| Arc::new(State::new([i; 32], Pixels::new())))
+        .collect();
+    for s in &states {
+        aged_q.push(make_job(s));
+    }
+    let mut order = Vec::new();
+    for _ in 0..8 {
+        match aged_q.pop_next(&mut dead, &mut retired).expect("pop") {
+            DecodeWork::Job(Job { target: JobTarget::Image(w), .. }) => {
+                let s = w.upgrade().unwrap();
+                let idx = states.iter().position(|x| Arc::ptr_eq(x, &s)).unwrap();
+                order.push(idx);
+            }
+            _ => panic!("expected Image job"),
+        }
+        retired.clear();
+    }
+    assert_eq!(order, vec![9, 8, 7, 6, 5, 4, 3, 0], "every 8th pop must serve the oldest live job");
 }
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]

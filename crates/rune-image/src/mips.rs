@@ -16,7 +16,7 @@ use halve::downsample_mip_rows;
 use srgb::SRGB;
 
 /// Target physical pixel box and fit mode for scaled or resized image decoding.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ResizeTarget {
     pub(crate) width: u32,
     pub(crate) height: u32,
@@ -434,6 +434,16 @@ pub(super) fn maybe_downsample_rgba_with_max_source(
 
 /// Builds mip level 0 (linear-premultiplied sRGB RGBA8) from straight-alpha `bytes`, returning
 /// `(mip0, has_alpha)` where `has_alpha` is true if any pixel had `alpha < 255`.
+#[cfg_attr(
+    not(any(
+        test,
+        all(target_arch = "wasm32", target_os = "unknown"),
+        feature = "gif",
+        feature = "webp",
+        feature = "png"
+    )),
+    allow(dead_code)
+)]
 pub(crate) fn build_mip0(width: u32, height: u32, bytes: &[u8]) -> Result<(Mip, bool), ImageError> {
     build_mip0_alive(width, height, bytes, &|| true).expect("always alive")
 }

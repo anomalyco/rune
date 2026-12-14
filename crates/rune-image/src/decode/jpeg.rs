@@ -99,8 +99,16 @@ pub(crate) fn decode_jpeg_alive(
         return None;
     }
 
+    // Untagged, sRGB, and Display P3 profiles keep pixels untouched; `Convert` profiles
+    // (such as Linear RGB or Adobe RGB) convert to sRGB before linear-light downsampling so
+    // the resampler never applies sRGB decoding to a non-sRGB transfer curve.
+    let gamut = icc::apply_rgb(icc_profile.as_deref(), None, &mut rgb);
+    if !alive() {
+        return None;
+    }
+
     if downscaling {
-        let (sw, sh, mut rgba) = match mips::downsample_rgb_to_rgba_with_max_source_alive(
+        let (sw, sh, rgba) = match mips::downsample_rgb_to_rgba_with_max_source_alive(
             dw,
             dh,
             &rgb,
@@ -116,8 +124,6 @@ pub(crate) fn decode_jpeg_alive(
         if !alive() {
             return None;
         }
-        // Defer ICC conversion onto the smaller downscaled target buffer (4-64x less work).
-        let gamut = icc::apply_rgba(icc_profile.as_deref(), None, &mut rgba);
         let (ow, oh, rgba) = match orientation.apply_rgba(sw, sh, rgba) {
             Ok(v) => v,
             Err(e) => return Some(Err(e)),
@@ -127,10 +133,6 @@ pub(crate) fn decode_jpeg_alive(
         }
         Some(Ok(StillRaster { width: ow, height: oh, rgba, gamut, intrinsic }))
     } else {
-        let gamut = icc::apply_rgb(icc_profile.as_deref(), None, &mut rgb);
-        if !alive() {
-            return None;
-        }
         let Some(rgba_len) = (dw as usize).checked_mul(dh as usize).and_then(|n| n.checked_mul(4)) else {
             return Some(Err(over_budget()));
         };

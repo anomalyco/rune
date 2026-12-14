@@ -87,7 +87,13 @@ pub(crate) fn decode_webp_alive(
     }
 
     if is_rgb8_downscale {
-        let (sw, sh, mut rgba) = match mips::downsample_rgb_to_rgba_with_max_source_alive(
+        // Keep Display P3 / sRGB untouched; convert non-sRGB ICC profiles before linear-light
+        // downsampling so non-sRGB transfer curves never run through SRGB.decode_u16.
+        let gamut = icc::apply_rgb(icc_profile.as_deref(), None, &mut raw);
+        if !alive() {
+            return None;
+        }
+        let (sw, sh, rgba) = match mips::downsample_rgb_to_rgba_with_max_source_alive(
             dw,
             dh,
             &raw,
@@ -103,8 +109,6 @@ pub(crate) fn decode_webp_alive(
         if !alive() {
             return None;
         }
-        // Defer ICC conversion onto the smaller downscaled target buffer.
-        let gamut = icc::apply_rgba(icc_profile.as_deref(), None, &mut rgba);
         let (ow, oh, rgba) = match orientation.apply_rgba(sw, sh, rgba) {
             Ok(v) => v,
             Err(e) => return Some(Err(e)),
@@ -140,8 +144,12 @@ pub(crate) fn decode_webp_alive(
         return None;
     }
 
+    let gamut = icc::apply_rgba(icc_profile.as_deref(), None, &mut rgba);
+    if !alive() {
+        return None;
+    }
     if downscaling {
-        let (sw, sh, mut rgba) = match mips::downsample_rgba_to_with_max_source_alive(
+        let (sw, sh, rgba) = match mips::downsample_rgba_to_with_max_source_alive(
             dw,
             dh,
             rgba,
@@ -156,7 +164,6 @@ pub(crate) fn decode_webp_alive(
         if !alive() {
             return None;
         }
-        let gamut = icc::apply_rgba(icc_profile.as_deref(), None, &mut rgba);
         let (ow, oh, rgba) = match orientation.apply_rgba(sw, sh, rgba) {
             Ok(v) => v,
             Err(e) => return Some(Err(e)),
@@ -166,7 +173,6 @@ pub(crate) fn decode_webp_alive(
         }
         Some(Ok(StillRaster { width: ow, height: oh, rgba, gamut, intrinsic }))
     } else {
-        let gamut = icc::apply_rgba(icc_profile.as_deref(), None, &mut rgba);
         let (ow, oh, rgba) = match orientation.apply_rgba(dw, dh, rgba) {
             Ok(v) => v,
             Err(e) => return Some(Err(e)),

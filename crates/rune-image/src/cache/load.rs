@@ -288,7 +288,9 @@ impl ImageCache {
     ///
     /// Never upscales rasters whose dimensions are already at or below the target box. Use this
     /// for non-square shelf cards and media tiles so decoded textures pack cleanly onto shared
-    /// shelf pages (`<= 512 px`) instead of decoding oversized axes.
+    /// shelf pages (`<= 512 px`) instead of decoding oversized axes. Streaming animations
+    /// (`with_stream_animations_over`) and `wasm32` browser-decoded formats fit within the
+    /// derived aspect-preserving bounding box while preserving [`Image::intrinsic_size`].
     ///
     /// # Example
     /// ```
@@ -363,14 +365,24 @@ impl ImageCache {
         self.svg_arc(bytes.into(), size_pt, scale)
     }
 
-    /// Non-generic body of [`ImageCache::svg`].
+    /// Non-generic body of [`ImageCache::svg`], applying [`ImageCache::default_limits`].
     fn svg_arc(&self, bytes: Arc<[u8]>, size_pt: f32, scale: f32) -> Image {
         let px = icon_pixels(size_pt, scale);
-        let mut hash = blake3::Hasher::new();
-        hash.update(b"rune-svg\0");
-        hash.update(&px.to_le_bytes());
-        hash.update(&bytes);
-        self.request(*hash.finalize().as_bytes(), Input::Svg(bytes, px))
+        if self.default_limits.is_default() {
+            let mut hash = blake3::Hasher::new();
+            hash.update(b"rune-svg\0");
+            hash.update(&px.to_le_bytes());
+            hash.update(&bytes);
+            self.request(*hash.finalize().as_bytes(), Input::Svg(bytes, px))
+        } else {
+            let limits = self.default_limits;
+            let mut hash = blake3::Hasher::new();
+            hash.update(b"rune-svg-limited\0");
+            hash.update(&px.to_le_bytes());
+            hash_limits(&mut hash, limits);
+            hash.update(&bytes);
+            self.request(*hash.finalize().as_bytes(), Input::SvgLimited(Box::new((bytes, px, limits))))
+        }
     }
 
     /// Bytes with a MIME type, as from a data URL or a `Content-Type` header: `image/svg+xml`
@@ -509,8 +521,9 @@ impl ImageCache {
     /// [`Image::intrinsic_size`].
     ///
     /// Applies [`ImageCache::default_limits`] (for example `with_gpu_only(true)` +
-    /// `with_first_frame_only(true)` on media-heavy caches). Use
-    /// [`ImageCache::file_resized_with_limits`] to override limits per call.
+    /// `with_first_frame_only(true)` on media-heavy caches). On `wasm32`, browser-fetched URLs
+    /// scale to fit `max(target_w, target_h)`. Use [`ImageCache::file_resized_with_limits`] to
+    /// override limits per call.
     #[inline]
     pub fn file_resized(
         &self,
