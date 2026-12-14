@@ -33,6 +33,7 @@ impl RuntimeCore {
     }
 
     fn flush_held_arena(&mut self, mut active: Box<ActiveArena>) {
+        active.standby = None;
         let out = if let Some(deadline) = active.arena.next_deadline() {
             active.arena.advance_clock(deadline)
         } else {
@@ -40,6 +41,72 @@ impl RuntimeCore {
         };
         let force_cancelled = active.arena.winners().is_empty();
         self.queue_arena_outputs(&mut active, out, force_cancelled);
+    }
+
+    fn sweep_unheld_active(&mut self, active: &mut ActiveArena) {
+        if active.arena.winners().is_empty() && !active.arena.is_held() {
+            let out = active.arena.sweep();
+            self.queue_arena_outputs(active, out, false);
+        }
+    }
+
+    fn finish_rejected_held_active(&mut self, active: &mut ActiveArena) {
+        for idx in 0..active.held_contenders.len() {
+            let id = active.held_contenders[idx];
+            if active.arena.member_status(id) == Some(ArenaMemberStatus::Pending) {
+                let out = active.arena.resolve(id, ArenaDecision::Reject);
+                self.queue_arena_outputs(active, out, false);
+            }
+        }
+        self.sweep_unheld_active(active);
+    }
+
+    fn promote_standby(
+        &mut self,
+        app: &dyn ViewDriver,
+        mut standby: Box<ActiveArena>,
+        force_cancelled: bool,
+        cancel_when_contacts_empty: bool,
+    ) -> bool {
+        let outputs = std::mem::take(&mut standby.deferred_outputs);
+        self.queue_arena_outputs(&mut standby, outputs, force_cancelled);
+        if !force_cancelled
+            && !standby.arena.winners().is_empty()
+            && (cancel_when_contacts_empty || !standby.arena.contacts().is_empty())
+        {
+            standby.legacy_suppressed = true;
+            self.cancel_legacy_for_arena(app);
+        }
+        let suppress = standby.legacy_suppressed;
+        if !standby.is_finished() {
+            self.pointer.gesture_arena.active = Some(standby);
+        }
+        suppress
+    }
+
+    fn sync_arena_participants(&self, active: &mut ActiveArena) -> (bool, bool, Vec<ArenaMemberId>) {
+        let mut cancel_all = false;
+        let mut any_live_active = false;
+        let mut dead_pending: Vec<ArenaMemberId> = Vec::new();
+        for p in &mut active.participants {
+            let p_active = p.is_active(&active.arena);
+            if let Some((_, fresh)) = self.live_gesture_arena_handler(&p.path) {
+                p.handler = fresh;
+                if p_active {
+                    any_live_active = true;
+                }
+            } else if p.has_status(&active.arena, ArenaMemberStatus::Accepted) {
+                cancel_all = true;
+            } else if p.has_status(&active.arena, ArenaMemberStatus::Pending) {
+                for raw in p.members.start..p.members.end {
+                    let id = ArenaMemberId(raw);
+                    if active.arena.member_status(id) == Some(ArenaMemberStatus::Pending) {
+                        dead_pending.push(id);
+                    }
+                }
+            }
+        }
+        (cancel_all, any_live_active, dead_pending)
     }
 
     fn build_active_arena(
@@ -82,6 +149,8 @@ impl RuntimeCore {
             touch_time_offset: None,
             held_contenders: Vec::new(),
             activation,
+            standby: None,
+            deferred_outputs: Vec::new(),
         }))
     }
 
@@ -105,14 +174,20 @@ impl RuntimeCore {
                     // Recover cleanly if a lost release left the same contact id down.
                     if active.arena.contacts().get(contact_id).is_some() {
                         if !touch {
+                            active.standby = None;
                             let out = active.arena.cancel();
                             self.queue_arena_outputs(&mut active, out, true);
                         } else {
                             let ev_time = active.map_time(time, true, now_clock);
-                            let out = active.arena.dispatch(ArenaEvent::Pointer(
-                                ArenaPointerEvent::cancel(contact_id, pos, ev_time).with_touch(true),
-                            ));
+                            let cancel_ev = ArenaPointerEvent::cancel(contact_id, pos, ev_time).with_touch(true);
+                            let out = active.arena.dispatch(ArenaEvent::Pointer(cancel_ev));
                             self.queue_arena_outputs(&mut active, out, true);
+                            if let Some(standby) = active.standby.as_deref_mut() {
+                                let _ = standby.arena.dispatch(ArenaEvent::Pointer(cancel_ev));
+                            }
+                            if active.arena.contacts().is_empty() {
+                                active.standby = None;
+                            }
                             if !active.is_finished() {
                                 return self.step_existing_arena_event(
                                     app,
@@ -132,6 +207,7 @@ impl RuntimeCore {
                     }
                 } else {
                     // Input modality switched while a stale contact was active: cancel the old arena.
+                    active.standby = None;
                     let out = active.arena.cancel();
                     self.queue_arena_outputs(&mut active, out, true);
                 }
@@ -148,14 +224,10 @@ impl RuntimeCore {
                     active.held_contenders = holders;
                     active.activation = activation;
                     let ev_time = active.map_time(time, touch, now_clock);
-                    let out = active.arena.dispatch(ArenaEvent::Pointer(
-                        ArenaPointerEvent::down(contact_id, pos, ev_time).with_touch(touch),
-                    ));
+                    let down_ev = ArenaPointerEvent::down(contact_id, pos, ev_time).with_touch(touch);
+                    let out = active.arena.dispatch(ArenaEvent::Pointer(down_ev));
                     self.queue_arena_outputs(&mut active, out, false);
-                    let holder_won = active
-                        .held_contenders
-                        .iter()
-                        .any(|id| active.arena.winners().contains(id));
+                    let holder_won = active.any_held_contender_won();
                     if active.arena.state() == ArenaState::Resolved {
                         if holder_won {
                             // E.g. DoubleTapRecognizer::with_accept_on_second_down(true) won on Down.
@@ -178,6 +250,26 @@ impl RuntimeCore {
                             activation,
                             now_clock,
                         );
+                    }
+                    if !active.held_contenders.is_empty()
+                        && let Some(mut standby) = self.build_active_arena(chain, pos, touch, activation)
+                    {
+                        standby.touch_time_offset = active.touch_time_offset;
+                        let s_out = standby.arena.dispatch(ArenaEvent::Pointer(down_ev));
+                        standby.deferred_outputs.extend(s_out);
+                        let standby_won = !standby.arena.winners().is_empty();
+                        let held_pending = active.has_pending_held_contender();
+                        if !held_pending || standby_won {
+                            if standby_won {
+                                self.finish_rejected_held_active(&mut active);
+                            } else {
+                                self.sweep_unheld_active(&mut active);
+                            }
+                            return self.promote_standby(app, standby, false, true);
+                        }
+                        if !standby.is_finished() {
+                            active.standby = Some(standby);
+                        }
                     }
                     self.pointer.gesture_arena.active = Some(active);
                     return false;
@@ -285,11 +377,34 @@ impl RuntimeCore {
         let force_cancelled = ev.kind == ArenaPointerKind::Cancel;
         self.queue_arena_outputs(&mut active, out, force_cancelled);
 
+        let holder_won = active.any_held_contender_won();
+        if holder_won {
+            active.standby = None;
+        } else if let Some(mut standby) = active.standby.take() {
+            if force_cancelled && active.arena.contacts().is_empty() {
+                // Whole press cancelled: drop standby silently so no ghost outputs emit.
+            } else {
+                let s_out = standby.arena.dispatch(ArenaEvent::Pointer(ev));
+                standby.deferred_outputs.extend(s_out);
+                let standby_won = !standby.arena.winners().is_empty();
+                let held_pending = active.has_pending_held_contender();
+                if !held_pending || standby_won {
+                    if standby_won {
+                        self.finish_rejected_held_active(&mut active);
+                    } else {
+                        self.sweep_unheld_active(&mut active);
+                    }
+                    return self.promote_standby(app, standby, force_cancelled, true);
+                }
+                if !standby.is_finished() {
+                    active.standby = Some(standby);
+                }
+            }
+        }
+
         let newly_accepted = !had_winners && !active.arena.winners().is_empty();
         if newly_accepted {
-            if !active.held_contenders.is_empty()
-                && !active.held_contenders.iter().any(|id| active.arena.winners().contains(id))
-            {
+            if !active.held_contenders.is_empty() && !holder_won {
                 // A held contender (e.g. DoubleTapRecognizer) rejected a second press that turned
                 // into a drag, promoting the prior tap; keep legacy dispatch alive for this drag.
                 if active.arena.state() == ArenaState::Resolved {
@@ -321,13 +436,42 @@ impl RuntimeCore {
         let had_winners = !active.arena.winners().is_empty();
         let out = active.arena.advance_clock(self.clock);
         self.queue_arena_outputs(&mut active, out, false);
+
+        let holder_won = active.any_held_contender_won();
+        if holder_won {
+            active.standby = None;
+        } else if let Some(mut standby) = active.standby.take() {
+            let s_out = standby.arena.advance_clock(self.clock);
+            standby.deferred_outputs.extend(s_out);
+            let standby_won = !standby.arena.winners().is_empty();
+            let held_pending = active.has_pending_held_contender();
+            if !held_pending || standby_won {
+                if standby_won {
+                    self.finish_rejected_held_active(&mut active);
+                } else {
+                    self.sweep_unheld_active(&mut active);
+                }
+                let _ = self.promote_standby(app, standby, false, false);
+                return;
+            }
+            if !standby.is_finished() {
+                active.standby = Some(standby);
+            }
+        }
+
         let newly_accepted = !had_winners && !active.arena.winners().is_empty();
         if newly_accepted {
             // Only suppress live legacy state if contacts are still down (e.g. LongPress fired
             // while holding a finger/button); a Held double-tap expiry has no active contacts.
             if !active.arena.contacts().is_empty() {
-                active.legacy_suppressed = true;
-                self.cancel_legacy_for_arena(app);
+                if !active.held_contenders.is_empty() && !holder_won {
+                    if active.arena.state() == ArenaState::Resolved {
+                        return;
+                    }
+                } else {
+                    active.legacy_suppressed = true;
+                    self.cancel_legacy_for_arena(app);
+                }
             }
         }
         if !active.is_finished() {
@@ -341,6 +485,7 @@ impl RuntimeCore {
         let Some(mut active) = self.pointer.gesture_arena.active.take() else {
             return;
         };
+        active.standby = None;
         let out = active.arena.blur(self.now_clock());
         self.queue_arena_outputs(&mut active, out, true);
     }
@@ -352,32 +497,21 @@ impl RuntimeCore {
         let Some(mut active) = self.pointer.gesture_arena.active.take() else {
             return;
         };
-        let mut cancel_all = false;
-        let mut any_live_active = false;
-        let mut dead_pending: Vec<ArenaMemberId> = Vec::new();
-
-        for p in &mut active.participants {
-            let p_active = p.is_active(&active.arena);
-            if let Some((_, fresh)) = self.live_gesture_arena_handler(&p.path) {
-                p.handler = fresh;
-                if p_active {
-                    any_live_active = true;
-                }
-            } else if p.has_status(&active.arena, ArenaMemberStatus::Accepted) {
-                cancel_all = true;
-            } else if p.has_status(&active.arena, ArenaMemberStatus::Pending) {
-                for raw in p.members.start..p.members.end {
-                    let id = ArenaMemberId(raw);
-                    if active.arena.member_status(id) == Some(ArenaMemberStatus::Pending) {
-                        dead_pending.push(id);
-                    }
-                }
-            }
-        }
+        let (cancel_all, any_live_active, dead_pending) = self.sync_arena_participants(&mut active);
 
         if cancel_all || !any_live_active {
+            let standby = active.standby.take();
             let out = active.arena.cancel();
             self.queue_arena_outputs(&mut active, out, true);
+            if let Some(mut standby) = standby {
+                let (s_cancel, s_live, s_dead) = self.sync_arena_participants(&mut standby);
+                if !s_cancel && s_live {
+                    for id in s_dead {
+                        standby.deferred_outputs.extend(standby.arena.resolve(id, ArenaDecision::Reject));
+                    }
+                    let _ = self.promote_standby(app, standby, false, false);
+                }
+            }
             return;
         }
 
@@ -387,11 +521,35 @@ impl RuntimeCore {
             self.queue_arena_outputs(&mut active, out, false);
         }
 
+        let holder_won = active.any_held_contender_won();
+        if holder_won {
+            active.standby = None;
+        } else if let Some(mut standby) = active.standby.take() {
+            let (s_cancel, s_live, s_dead) = self.sync_arena_participants(&mut standby);
+            if !s_cancel && s_live {
+                for id in s_dead {
+                    standby.deferred_outputs.extend(standby.arena.resolve(id, ArenaDecision::Reject));
+                }
+                let standby_won = !standby.arena.winners().is_empty();
+                let held_pending = active.has_pending_held_contender();
+                if !held_pending || standby_won {
+                    if standby_won {
+                        self.finish_rejected_held_active(&mut active);
+                    } else {
+                        self.sweep_unheld_active(&mut active);
+                    }
+                    let _ = self.promote_standby(app, standby, false, false);
+                    return;
+                }
+                if !standby.is_finished() {
+                    active.standby = Some(standby);
+                }
+            }
+        }
+
         let newly_accepted = !had_winners && !active.arena.winners().is_empty();
         if newly_accepted && !active.arena.contacts().is_empty() {
-            if !active.held_contenders.is_empty()
-                && !active.held_contenders.iter().any(|id| active.arena.winners().contains(id))
-            {
+            if !active.held_contenders.is_empty() && !holder_won {
                 // Rejecting a dead held contender promoted a prior non-holder (e.g. an earlier
                 // tap); keep legacy dispatch alive for the live contact and deliberately drop the
                 // resolved arena so it does not linger over this press.

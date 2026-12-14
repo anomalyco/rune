@@ -307,6 +307,7 @@ enum DoubleTapPhase {
     FirstDown {
         contact_id: u64,
         origin: (f32, f32),
+        deadline: Option<f64>,
     },
     AwaitingSecondTap {
         first_origin: (f32, f32),
@@ -315,6 +316,7 @@ enum DoubleTapPhase {
     SecondDown {
         contact_id: u64,
         origin: (f32, f32),
+        deadline: Option<f64>,
     },
     Ready {
         pos: (f32, f32),
@@ -331,6 +333,10 @@ pub struct DoubleTapRecognizer {
     slop: f32,
     multi_tap_slop: f32,
     interval: f64,
+    /// Optional per-tap maximum press duration in seconds:
+    /// `None` tracks `self.interval`; `Some(0.0)` is unconstrained; `Some(s)` with `s > 0.0`
+    /// enforces an explicit per-tap hold limit.
+    max_duration: Option<f64>,
     accept_on_second_down: bool,
     priority: i32,
     arena_won: bool,
@@ -351,6 +357,7 @@ impl DoubleTapRecognizer {
             slop: DEFAULT_TAP_SLOP,
             multi_tap_slop: DEFAULT_MULTI_TAP_SLOP,
             interval: DEFAULT_DOUBLE_TAP_INTERVAL,
+            max_duration: None,
             accept_on_second_down: false,
             priority: 1,
             arena_won: false,
@@ -376,6 +383,15 @@ impl DoubleTapRecognizer {
         self
     }
 
+    /// Sets an optional maximum hold duration (seconds) for each tap in the double-tap sequence.
+    ///
+    /// By default each tap's hold duration is bounded by `interval`. Passing `None` (or a
+    /// non-positive / non-finite value) disables the hold-duration limit.
+    pub fn with_max_duration(mut self, seconds: Option<f64>) -> Self {
+        self.max_duration = Some(seconds.filter(|s| s.is_finite() && *s > 0.0).unwrap_or(0.0));
+        self
+    }
+
     /// When `true`, accepts immediately on the second tap's `Down` instead of waiting for `Up`.
     pub fn with_accept_on_second_down(mut self, enabled: bool) -> Self {
         self.accept_on_second_down = enabled;
@@ -386,6 +402,15 @@ impl DoubleTapRecognizer {
     pub fn with_priority(mut self, priority: i32) -> Self {
         self.priority = priority;
         self
+    }
+
+    #[inline]
+    fn hold_limit(&self) -> Option<f64> {
+        match self.max_duration {
+            None => Some(self.interval),
+            Some(s) if s > 0.0 => Some(s),
+            Some(_) => None,
+        }
     }
 
     fn commit(
@@ -422,13 +447,20 @@ impl ArenaMember for DoubleTapRecognizer {
 
     fn next_deadline(&self) -> Option<f64> {
         match self.phase {
+            DoubleTapPhase::FirstDown { deadline, .. }
+            | DoubleTapPhase::SecondDown { deadline, .. } => deadline,
             DoubleTapPhase::AwaitingSecondTap { deadline, .. } => Some(deadline),
             _ => None,
         }
     }
 
     fn wants_hold(&self) -> bool {
-        matches!(self.phase, DoubleTapPhase::AwaitingSecondTap { .. })
+        matches!(
+            self.phase,
+            DoubleTapPhase::FirstDown { .. }
+                | DoubleTapPhase::AwaitingSecondTap { .. }
+                | DoubleTapPhase::SecondDown { .. }
+        )
     }
 
     fn on_event(
@@ -452,12 +484,13 @@ impl ArenaMember for DoubleTapRecognizer {
                         self.phase = DoubleTapPhase::FirstDown {
                             contact_id: ev.contact_id,
                             origin: ev.pos,
+                            deadline: self.hold_limit().map(|limit| ev.time + limit),
                         };
                     }
                     ArenaDecision::Pending
                 }
-                DoubleTapPhase::FirstDown { contact_id, origin }
-                | DoubleTapPhase::SecondDown { contact_id, origin } => {
+                DoubleTapPhase::FirstDown { contact_id, origin, deadline }
+                | DoubleTapPhase::SecondDown { contact_id, origin, deadline } => {
                     if contacts.len() > 1 {
                         return self.reject();
                     }
@@ -465,9 +498,10 @@ impl ArenaMember for DoubleTapRecognizer {
                         return ArenaDecision::Pending;
                     }
                     let second = matches!(self.phase, DoubleTapPhase::SecondDown { .. });
+                    let too_slow = deadline.is_some_and(|d| ev.time >= d);
                     match ev.kind {
                         ArenaPointerKind::Move | ArenaPointerKind::Up
-                            if out_of_slop(origin, ev.pos, self.slop) =>
+                            if out_of_slop(origin, ev.pos, self.slop) || too_slow =>
                         {
                             self.reject()
                         }
@@ -502,6 +536,7 @@ impl ArenaMember for DoubleTapRecognizer {
                         self.phase = DoubleTapPhase::SecondDown {
                             contact_id: ev.contact_id,
                             origin: ev.pos,
+                            deadline: self.hold_limit().map(|limit| ev.time + limit),
                         };
                     }
                     ArenaDecision::Pending
