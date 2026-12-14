@@ -42,9 +42,12 @@ pub use linker::{
     host_target_platform, host_target_triple, select_linux_linker_flag, sysroot_rust_lld_dir,
 };
 pub use staging::{
-    CDYLIB_CONTROL_ENV, CDYLIB_DIR_ENV, CdylibControl, KEEP_GENERATIONS, cleanup_stale_generations,
+    CDYLIB_CONTROL_ENV, CDYLIB_DIR_ENV, CdylibControl, DYLIB_RUSTC_TAG_ENV, KEEP_GENERATIONS,
+    SHARED_DYLIB_ENV, apply_shared_dylib_runtime_env, cleanup_stale_generations,
     copy_and_rename_shadow, finalize_staged_metadata, next_generation_in_dir,
-    parse_shadow_generation, shadow_filename, stage_shadow_copy, stage_shadow_copy_and_notify,
+    parse_restart_required_line, parse_shadow_generation, parse_shared_dylib_env, shadow_filename,
+    shared_dylib_rustc_args, shared_dylib_search_dirs, stage_shadow_copy,
+    stage_shadow_copy_and_notify,
 };
 
 const FAST_DEV_CONFIG_FLAGS: &[&str] = &[
@@ -146,6 +149,28 @@ pub fn has_cdylib_opt_in_in_manifest_str(toml_text: &str) -> bool {
         == Some("cdylib")
 }
 
+/// Returns `true` when a `Cargo.toml` string opts into shared `rune-dylib` linking via
+/// `[package.metadata.rune] shared-dylib = true` (or `shared_dylib = true`).
+pub fn has_shared_dylib_opt_in_in_manifest_str(toml_text: &str) -> bool {
+    let Ok(doc) = toml_text.parse::<DocumentMut>() else {
+        return false;
+    };
+    let Some(rune) = doc
+        .get("package")
+        .and_then(Item::as_table_like)
+        .and_then(|pkg| pkg.get("metadata"))
+        .and_then(Item::as_table_like)
+        .and_then(|meta| meta.get("rune"))
+        .and_then(Item::as_table_like)
+    else {
+        return false;
+    };
+    rune.get("shared-dylib")
+        .or_else(|| rune.get("shared_dylib"))
+        .and_then(Item::as_bool)
+        == Some(true)
+}
+
 fn read_package_manifest_text(manifest_path: &Path, package: &str) -> Option<String> {
     let text = fs::read_to_string(manifest_path).ok()?;
     let doc = text.parse::<DocumentMut>().ok()?;
@@ -201,6 +226,20 @@ pub fn has_cdylib_opt_in(manifest_path: &Path, package: &str) -> bool {
         .is_some_and(|text| has_cdylib_opt_in_in_manifest_str(&text))
 }
 
+/// Returns `true` when `package` opts into shared `rune-dylib` linking via `RUNE_DEV_SHARED_DYLIB`
+/// or `[package.metadata.rune] shared-dylib = true`.
+pub fn shared_dylib_enabled(manifest_path: &Path, package: &str) -> bool {
+    if let Some(override_val) = parse_shared_dylib_env(
+        std::env::var_os(SHARED_DYLIB_ENV)
+            .and_then(|v| v.into_string().ok())
+            .as_deref(),
+    ) {
+        return override_val;
+    }
+    read_package_manifest_text(manifest_path, package)
+        .is_some_and(|text| has_shared_dylib_opt_in_in_manifest_str(&text))
+}
+
 fn collected_features(cfg: &ResolvedDevConfig) -> Vec<&str> {
     let mut features: Vec<&str> = Vec::with_capacity(cfg.features.len() + 1);
     if cfg.meta.has_hot_feature {
@@ -219,13 +258,16 @@ fn collected_features(cfg: &ResolvedDevConfig) -> Vec<&str> {
 /// archiving an unused `.rlib` on every edit.
 ///
 /// When `warm` is `true` (after the initial startup build succeeds), adds `--offline`. When
-/// `linker_rustc_args` is non-empty, forwards them after `--` without touching global `RUSTFLAGS`.
-pub fn build_cdylib_cargo_args_with(
+/// `linker_rustc_args` is non-empty or `shared_dylib` is `true`, forwards per-crate `rustc` flags
+/// after `--` without touching global `RUSTFLAGS`.
+pub fn build_cdylib_cargo_args_with_options(
     cfg: &ResolvedDevConfig,
     warm: bool,
     linker_rustc_args: &[String],
+    shared_dylib: bool,
 ) -> Vec<String> {
-    let mut args = Vec::with_capacity(28 + linker_rustc_args.len());
+    let dylib_args = shared_dylib_rustc_args(shared_dylib);
+    let mut args = Vec::with_capacity(28 + linker_rustc_args.len() + dylib_args.len());
     args.extend([
         "rustc".to_string(),
         "--manifest-path".to_string(),
@@ -257,11 +299,22 @@ pub fn build_cdylib_cargo_args_with(
     if warm {
         args.push("--offline".to_string());
     }
-    if !linker_rustc_args.is_empty() {
+    if !dylib_args.is_empty() || !linker_rustc_args.is_empty() {
         args.push("--".to_string());
+        args.extend(dylib_args);
         args.extend(linker_rustc_args.iter().cloned());
     }
     args
+}
+
+/// Builds fast incremental `cargo rustc --lib --crate-type cdylib` arguments without shared
+/// `rune-dylib` linking.
+pub fn build_cdylib_cargo_args_with(
+    cfg: &ResolvedDevConfig,
+    warm: bool,
+    linker_rustc_args: &[String],
+) -> Vec<String> {
+    build_cdylib_cargo_args_with_options(cfg, warm, linker_rustc_args, false)
 }
 
 /// Builds initial `cargo rustc --lib --crate-type cdylib` arguments (online, no linker args).
@@ -319,6 +372,7 @@ pub fn build_host_run_args(cfg: &ResolvedDevConfig) -> Vec<String> {
     args
 }
 
+#[allow(clippy::too_many_arguments)]
 fn rebuild_and_stage<F>(
     cfg: &ResolvedDevConfig,
     target_dir: &Path,
@@ -327,17 +381,23 @@ fn rebuild_and_stage<F>(
     generation: u64,
     warm: bool,
     linker: &DetectedFastLinker,
+    shared_dylib: bool,
+    rustc_abi_tag: Option<&str>,
     on_staged: F,
 ) -> Result<PathBuf, CliError>
 where
     F: FnOnce(&Path),
 {
     let cargo = crate::cargo_program();
-    let cargo_args = build_cdylib_cargo_args_with(cfg, warm, &linker.rustc_args);
+    let cargo_args =
+        build_cdylib_cargo_args_with_options(cfg, warm, &linker.rustc_args, shared_dylib);
     let mut build_cmd = Command::new(&cargo);
     build_cmd.args(&cargo_args).current_dir(&cfg.meta.crate_dir);
     for (key, val) in cdylib_build_env_overrides(cfg, target_dir, warm) {
         build_cmd.env(key, val);
+    }
+    if let Some(tag) = rustc_abi_tag {
+        build_cmd.env(DYLIB_RUSTC_TAG_ENV, tag);
     }
     linker::apply_extra_path(&mut build_cmd, linker.extra_path_dir.as_deref());
     let status = build_cmd
@@ -440,6 +500,8 @@ where
         ))
     })?;
     let handoff = DevStateHandoff::from_env().ok();
+    let rustc_abi_tag = staging::detect_rustc_abi_tag();
+    let sysroot_libdir = staging::detect_rustc_target_libdir();
     let mut cache = FileCache::default();
     let mut next_generation = next_generation_in_dir(control.staging_dir());
     let mut first_run = true;
@@ -463,6 +525,7 @@ where
             .clone()
             .unwrap_or_else(|| default_target_dir_for(&cfg.meta.manifest_path));
         let fast_linker = detect_fast_linker(&cfg.meta.crate_dir);
+        let shared_dylib = shared_dylib_enabled(&cfg.meta.manifest_path, &cfg.package);
         let layout = discover_layout(&cfg.meta.manifest_path)?;
         // Register the OS file watcher BEFORE capturing the baseline snapshot so edits made
         // during initial scanning, building, or host startup are never lost.
@@ -484,6 +547,8 @@ where
             generation,
             false,
             &fast_linker,
+            shared_dylib,
+            rustc_abi_tag.as_deref(),
             |_| {},
         ) {
             Ok(_) => initial_build_succeeded = true,
@@ -498,10 +563,22 @@ where
             .env("CARGO_INCREMENTAL", "1")
             .env("CARGO_BUILD_JOBS", cfg.jobs.to_string())
             .env("CARGO_TARGET_DIR", &target_dir);
+        if let Some(tag) = rustc_abi_tag.as_deref() {
+            cmd.env(DYLIB_RUSTC_TAG_ENV, tag);
+        }
+        if shared_dylib {
+            apply_shared_dylib_runtime_env(
+                &mut cmd,
+                &target_dir,
+                "debug",
+                sysroot_libdir.as_deref(),
+            );
+        }
         control.apply_env(&mut cmd);
         if let Some(h) = &handoff {
             h.apply_env(&mut cmd);
         }
+        let _ = control.take_restart_required();
 
         let mut child = ChildGuard::spawn(&mut cmd)
             .map_err(|err| error_fmt(format_args!("failed to invoke cargo run: {err}")))?;
@@ -510,6 +587,16 @@ where
         let mut pending_scan = PendingScan::None;
 
         loop {
+            if let Some(restart_gen) = control.take_restart_required() {
+                println!(
+                    "rune dev: host requested restart after state schema change (gen-{restart_gen}); saving state and relaunching..."
+                );
+                if let Some(h) = &handoff {
+                    h.request_save();
+                }
+                child.stop();
+                break;
+            }
             if !waiting_after_error
                 && let Some(status) = child
                     .try_wait()
@@ -591,6 +678,8 @@ where
                 generation,
                 initial_build_succeeded,
                 &fast_linker,
+                shared_dylib,
+                rustc_abi_tag.as_deref(),
                 |staged| {
                     clients = control.notify_reload(generation, staged);
                 },

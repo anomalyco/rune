@@ -1,6 +1,6 @@
 use std::ffi::OsString;
 use std::fs;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -14,13 +14,15 @@ use crate::watch::{FileCache, scan_sources_arc};
 
 use super::{
     CdylibControl, FastLinkerProbe, KEEP_GENERATIONS, TargetPlatform, build_cdylib_cargo_args,
-    build_cdylib_cargo_args_with, build_host_run_args, built_cdylib_path,
-    cdylib_build_env_overrides, cleanup_stale_generations, detect_cdylib_in_manifest_str,
-    detect_cdylib_target, dylib_prefix_and_ext, fast_linker_rustc_args,
-    has_cdylib_opt_in_in_manifest_str, has_explicit_linker_in_cargo_config,
-    has_explicit_linker_in_env, next_generation_in_dir, parse_shadow_generation,
-    scan_cdylib_changes, select_linux_linker_flag, shadow_filename, stage_shadow_copy,
-    stage_shadow_copy_and_notify, sysroot_rust_lld_dir,
+    build_cdylib_cargo_args_with, build_cdylib_cargo_args_with_options, build_host_run_args,
+    built_cdylib_path, cdylib_build_env_overrides, cleanup_stale_generations,
+    detect_cdylib_in_manifest_str, detect_cdylib_target, dylib_prefix_and_ext,
+    fast_linker_rustc_args, has_cdylib_opt_in_in_manifest_str, has_explicit_linker_in_cargo_config,
+    has_explicit_linker_in_env, has_shared_dylib_opt_in_in_manifest_str, next_generation_in_dir,
+    parse_restart_required_line, parse_shadow_generation, parse_shared_dylib_env,
+    scan_cdylib_changes, select_linux_linker_flag, shadow_filename, shared_dylib_rustc_args,
+    shared_dylib_search_dirs, stage_shadow_copy, stage_shadow_copy_and_notify,
+    sysroot_rust_lld_dir,
 };
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -660,4 +662,140 @@ crate-type = ["cdylib", "rlib"]
     assert!(!staging.join("gen-4.dll").exists());
     assert!(staging.join("gen-5.dll").exists());
     assert!(staging.join("gen-6.dll").exists());
+}
+
+#[test]
+fn cdylib_control_round_trips_bidirectional_restart_required_over_loopback() {
+    assert_eq!(parse_restart_required_line("RESTART_REQUIRED 7\n"), Some(7));
+    assert_eq!(
+        parse_restart_required_line("RESTART_REQUIRED 42\r\n"),
+        Some(42)
+    );
+    assert_eq!(parse_restart_required_line("RELOAD 7 /tmp/a.so"), None);
+    assert_eq!(parse_restart_required_line("RESTART_REQUIRED nope"), None);
+    assert_eq!(parse_restart_required_line("RESTART_REQUIRED "), None);
+
+    let control = CdylibControl::new(None).unwrap();
+    let addr = control.control_addr();
+    assert_eq!(control.take_restart_required(), None);
+
+    let mut client = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    client
+        .set_write_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+
+    for _ in 0..200 {
+        if !control.inner.state.lock().unwrap().clients.is_empty() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    // Server -> host RELOAD over loopback.
+    let staged_v5 = control.staging_dir().join("gen-5.dll");
+    assert_eq!(control.notify_reload(5, &staged_v5), 1);
+    let mut reader = BufReader::new(client.try_clone().unwrap());
+    let mut reload_line = String::new();
+    reader.read_line(&mut reload_line).unwrap();
+    assert_eq!(reload_line, format!("RELOAD 5 {}\n", staged_v5.display()));
+
+    // Host -> server RESTART_REQUIRED over the same bidirectional TCP connection.
+    client.write_all(b"RESTART_REQUIRED 5\n").unwrap();
+    client.flush().unwrap();
+
+    let mut received = None;
+    for _ in 0..200 {
+        if let Some(generation) = control.take_restart_required() {
+            received = Some(generation);
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(received, Some(5));
+    assert_eq!(
+        control.take_restart_required(),
+        None,
+        "take_restart_required consumes once"
+    );
+}
+
+#[test]
+fn shared_dylib_opt_in_manifest_env_and_cargo_args() {
+    let hyphen = r#"
+[package]
+name = "demo"
+
+[package.metadata.rune]
+hot = "cdylib"
+shared-dylib = true
+"#;
+    assert!(has_shared_dylib_opt_in_in_manifest_str(hyphen));
+
+    let underscore = r#"
+[package]
+name = "demo"
+
+[package.metadata.rune]
+shared_dylib = true
+"#;
+    assert!(has_shared_dylib_opt_in_in_manifest_str(underscore));
+
+    let disabled = r#"
+[package]
+name = "demo"
+
+[package.metadata.rune]
+hot = "cdylib"
+shared-dylib = false
+"#;
+    assert!(!has_shared_dylib_opt_in_in_manifest_str(disabled));
+    assert!(!has_shared_dylib_opt_in_in_manifest_str(
+        "[package]\nname = \"demo\"\n"
+    ));
+
+    assert_eq!(parse_shared_dylib_env(Some("1")), Some(true));
+    assert_eq!(parse_shared_dylib_env(Some("TRUE")), Some(true));
+    assert_eq!(parse_shared_dylib_env(Some("0")), Some(false));
+    assert_eq!(parse_shared_dylib_env(Some("false")), Some(false));
+    assert_eq!(parse_shared_dylib_env(Some("maybe")), None);
+    assert_eq!(parse_shared_dylib_env(None), None);
+
+    assert!(shared_dylib_rustc_args(false).is_empty());
+    assert_eq!(
+        shared_dylib_rustc_args(true),
+        vec!["-C".to_string(), "prefer-dynamic".to_string()]
+    );
+
+    let cfg = sample_config(true);
+    let linker_args = vec!["-C".to_string(), "link-arg=-fuse-ld=lld".to_string()];
+    let default_args = build_cdylib_cargo_args_with_options(&cfg, true, &linker_args, false);
+    assert!(!default_args.iter().any(|a| a == "prefer-dynamic"));
+
+    let shared_args = build_cdylib_cargo_args_with_options(&cfg, true, &linker_args, true);
+    let sep = shared_args
+        .iter()
+        .position(|a| a == "--")
+        .expect("separator before rustc args");
+    assert_eq!(
+        &shared_args[sep + 1..],
+        &[
+            "-C".to_string(),
+            "prefer-dynamic".to_string(),
+            "-C".to_string(),
+            "link-arg=-fuse-ld=lld".to_string(),
+        ]
+    );
+
+    let dirs = shared_dylib_search_dirs(Path::new("/t"), "debug", Some(Path::new("/sysroot/lib")));
+    assert_eq!(
+        dirs,
+        vec![
+            PathBuf::from("/t/debug"),
+            PathBuf::from("/t/debug/deps"),
+            PathBuf::from("/sysroot/lib"),
+        ]
+    );
 }

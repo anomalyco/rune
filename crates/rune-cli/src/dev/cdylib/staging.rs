@@ -1,8 +1,8 @@
 //! Shadow-copy staging and loopback reload notification for `rune dev --cdylib`.
 
 use std::fs;
-use std::io::{self, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::io::{self, BufRead, BufReader, Write};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -25,9 +25,120 @@ pub const CDYLIB_CONTROL_ENV: &str = "RUNE_HOT_CDYLIB_CONTROL";
 /// Number of most recent shadow-copied generations retained in the staging directory.
 pub const KEEP_GENERATIONS: usize = 2;
 
+/// Environment variable that explicitly enables or disables shared `rune-dylib` dynamic linking
+/// (`1`/`true` or `0`/`false`), overriding `[package.metadata.rune] shared-dylib`.
+pub const SHARED_DYLIB_ENV: &str = "RUNE_DEV_SHARED_DYLIB";
+
+/// Environment variable stamping the host `rustc -Vv` fingerprint into `rune::hot::RUNE_DYLIB_ABI_HASH`.
+pub const DYLIB_RUSTC_TAG_ENV: &str = "RUNE_DYLIB_RUSTC_TAG";
+
+/// Parses an explicit boolean value from `RUNE_DEV_SHARED_DYLIB`.
+pub fn parse_shared_dylib_env(value: Option<&str>) -> Option<bool> {
+    let v = value?.trim();
+    if v.eq_ignore_ascii_case("1")
+        || v.eq_ignore_ascii_case("true")
+        || v.eq_ignore_ascii_case("yes")
+        || v.eq_ignore_ascii_case("on")
+    {
+        Some(true)
+    } else if v.eq_ignore_ascii_case("0")
+        || v.eq_ignore_ascii_case("false")
+        || v.eq_ignore_ascii_case("no")
+        || v.eq_ignore_ascii_case("off")
+    {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// Extra `rustc` args enabling dynamic linking against opt-in shared `rune-dylib` /
+/// `rune-engine-dylib` dev libraries when `shared_dylib` is `true`.
+pub fn shared_dylib_rustc_args(shared_dylib: bool) -> Vec<String> {
+    if shared_dylib {
+        vec!["-C".to_string(), "prefer-dynamic".to_string()]
+    } else {
+        Vec::new()
+    }
+}
+
+/// Runtime library search directories prepended when launching a host binary linked against
+/// shared `rune-dylib` / `rune-engine-dylib`.
+pub fn shared_dylib_search_dirs(
+    target_dir: &Path,
+    profile_dir: &str,
+    sysroot_libdir: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut dirs = Vec::with_capacity(3);
+    dirs.push(target_dir.join(profile_dir));
+    dirs.push(target_dir.join(profile_dir).join("deps"));
+    if let Some(libdir) = sysroot_libdir {
+        dirs.push(libdir.to_path_buf());
+    }
+    dirs
+}
+
+/// Prepends shared `dylib` search directories onto the platform dynamic loader path for `cmd`.
+pub fn apply_shared_dylib_runtime_env(
+    cmd: &mut Command,
+    target_dir: &Path,
+    profile_dir: &str,
+    sysroot_libdir: Option<&Path>,
+) {
+    let var = if cfg!(windows) {
+        "PATH"
+    } else if cfg!(target_os = "macos") {
+        "DYLD_LIBRARY_PATH"
+    } else {
+        "LD_LIBRARY_PATH"
+    };
+    let mut paths = shared_dylib_search_dirs(target_dir, profile_dir, sysroot_libdir);
+    if let Some(existing) = std::env::var_os(var) {
+        paths.extend(std::env::split_paths(&existing));
+    }
+    if let Ok(joined) = std::env::join_paths(paths) {
+        cmd.env(var, joined);
+    }
+    cmd.env(SHARED_DYLIB_ENV, "1");
+}
+
+pub(super) fn detect_rustc_abi_tag() -> Option<String> {
+    if let Some(existing) = std::env::var_os(DYLIB_RUSTC_TAG_ENV).and_then(|v| v.into_string().ok())
+        && !existing.trim().is_empty()
+    {
+        return Some(existing);
+    }
+    let out = Command::new("rustc").arg("-Vv").output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8(out.stdout).ok()?;
+    let trimmed = text.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+pub(super) fn detect_rustc_target_libdir() -> Option<PathBuf> {
+    let out = Command::new("rustc")
+        .args(["--print", "target-libdir"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let path = String::from_utf8(out.stdout).ok()?.trim().to_owned();
+    (!path.is_empty()).then(|| PathBuf::from(path))
+}
+
 /// Formats a shadow-copied library filename (`gen-<N>.{dll,dylib,so}`).
 pub fn shadow_filename(generation: u64, ext: &str) -> String {
     format!("gen-{generation}.{ext}")
+}
+
+/// Parses a `RESTART_REQUIRED <generation>` line sent back by a connected host over
+/// `RUNE_HOT_CDYLIB_CONTROL`.
+pub fn parse_restart_required_line(line: &str) -> Option<u64> {
+    let rest = line.trim().strip_prefix("RESTART_REQUIRED ")?;
+    rest.trim().parse::<u64>().ok()
 }
 
 /// Parses the generation number from a shadow-copied filename (`gen-<N>.{dll,dylib,so}`).
@@ -182,11 +293,13 @@ struct StagedReload {
 pub(super) struct ControlState {
     pub(super) clients: Vec<(u64, TcpStream)>,
     latest: Option<StagedReload>,
+    restart_required: Option<u64>,
 }
 
 pub(super) struct ControlInner {
     pub(super) state: Mutex<ControlState>,
     next_id: AtomicU64,
+    has_restart_required: AtomicBool,
     closed: AtomicBool,
 }
 
@@ -230,8 +343,10 @@ impl CdylibControl {
             state: Mutex::new(ControlState {
                 clients: Vec::new(),
                 latest: None,
+                restart_required: None,
             }),
             next_id: AtomicU64::new(1),
+            has_restart_required: AtomicBool::new(false),
             closed: AtomicBool::new(false),
         });
         let accept_inner = Arc::clone(&inner);
@@ -246,6 +361,7 @@ impl CdylibControl {
                         break;
                     };
                     stream.set_nodelay(true).ok();
+                    let rx_stream = stream.try_clone().ok();
                     let id = accept_inner.next_id.fetch_add(1, Ordering::Relaxed);
                     let (replay_payload, replay_stream, rejected) = {
                         let Ok(mut guard) = accept_inner.state.lock() else {
@@ -264,15 +380,55 @@ impl CdylibControl {
                     if rejected.is_some() {
                         break;
                     }
+                    let mut client_ok = true;
                     if let (Some(payload), Some(mut stream)) = (replay_payload, replay_stream) {
                         stream
                             .set_write_timeout(Some(Duration::from_millis(250)))
                             .ok();
-                        let ok =
+                        client_ok =
                             stream.write_all(payload.as_bytes()).is_ok() && stream.flush().is_ok();
-                        if !ok && let Ok(mut guard) = accept_inner.state.lock() {
+                        if !client_ok && let Ok(mut guard) = accept_inner.state.lock() {
                             guard.clients.retain(|(cid, _)| *cid != id);
                         }
+                    }
+                    if client_ok && let Some(rx_stream) = rx_stream {
+                        let rx_inner = Arc::clone(&accept_inner);
+                        thread::Builder::new()
+                            .name("rune-cli-cdylib-rx".into())
+                            .spawn(move || {
+                                let mut reader = BufReader::new(rx_stream);
+                                let mut line = String::new();
+                                loop {
+                                    line.clear();
+                                    match reader.read_line(&mut line) {
+                                        Ok(0) | Err(_) => break,
+                                        Ok(_) => {
+                                            if rx_inner.closed.load(Ordering::Acquire) {
+                                                break;
+                                            }
+                                            if let Some(generation) =
+                                                parse_restart_required_line(&line)
+                                                && let Ok(mut guard) = rx_inner.state.lock()
+                                            {
+                                                guard.restart_required = Some(
+                                                    guard
+                                                        .restart_required
+                                                        .map_or(generation, |prev| {
+                                                            prev.max(generation)
+                                                        }),
+                                                );
+                                                rx_inner
+                                                    .has_restart_required
+                                                    .store(true, Ordering::Release);
+                                            }
+                                        }
+                                    }
+                                }
+                                if let Ok(mut guard) = rx_inner.state.lock() {
+                                    guard.clients.retain(|(cid, _)| *cid != id);
+                                }
+                            })
+                            .ok();
                     }
                 }
             })
@@ -292,6 +448,22 @@ impl CdylibControl {
 
     pub fn control_addr(&self) -> SocketAddr {
         self.control_addr
+    }
+
+    /// Returns and clears the generation from any pending `RESTART_REQUIRED <generation>`
+    /// notification sent back by a connected host.
+    pub fn take_restart_required(&self) -> Option<u64> {
+        if !self
+            .inner
+            .has_restart_required
+            .swap(false, Ordering::AcqRel)
+        {
+            return None;
+        }
+        let Ok(mut guard) = self.inner.state.lock() else {
+            return None;
+        };
+        guard.restart_required.take()
     }
 
     /// Exports `RUNE_HOT_CDYLIB_DIR`, `RUNE_HOT_CDYLIB_CONTROL`, `RUNE_DEV_GUARDED=1`, and
@@ -359,8 +531,16 @@ impl CdylibControl {
 impl Drop for CdylibControl {
     fn drop(&mut self) {
         self.inner.closed.store(true, Ordering::Release);
-        if let Ok(mut guard) = self.inner.state.lock() {
-            guard.clients.clear();
+        let clients = self
+            .inner
+            .state
+            .lock()
+            .ok()
+            .map(|mut guard| std::mem::take(&mut guard.clients));
+        if let Some(clients) = clients {
+            for (_, stream) in clients {
+                stream.shutdown(Shutdown::Both).ok();
+            }
         }
         TcpStream::connect_timeout(&self.control_addr, Duration::from_millis(50)).ok();
         if let Some(dir) = self.owned_dir.take() {

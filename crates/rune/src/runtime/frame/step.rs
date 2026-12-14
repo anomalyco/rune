@@ -37,6 +37,8 @@ impl RuntimeCore {
             .begin_frame_telemetry(crate::frame::stage::obs_active());
         #[cfg(feature = "hot")]
         if self.frame.hot_changed() {
+            #[cfg(not(target_arch = "wasm32"))]
+            app.poll_hot_slot_in_frame();
             if app.has_hot_setup() {
                 // Re-run `setup` through the patch table so theme, font, and state setup
                 // edits take effect before the patched view commits.
