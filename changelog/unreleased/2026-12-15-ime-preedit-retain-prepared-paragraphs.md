@@ -1,0 +1,1 @@
+- Fixed starting, updating, accepting, or canceling IME composition in long multiline editors discarding already-prepared paragraphs, by falling back to direct `LazyContent` prefix/suffix diffing when `EditHint` transitions across unhinted display text (`#7244`).

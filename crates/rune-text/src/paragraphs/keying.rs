@@ -435,8 +435,9 @@ pub(super) struct ReuseBounds {
     pub(super) tail_start: usize,
     pub(super) byte_delta: isize,
     pub(super) entering: Flow,
-    /// True only when `EditHint` was certified in this commit via matching
-    /// `certified_shape_key == incoming_shape_key`.
+    /// True when the retained prefix and suffix bytes were already proven equal to `prev`'s
+    /// content, either via a same-commit `certified_shape_key == incoming_shape_key` match or via
+    /// direct byte comparison against `LazyContent` (`common_prefix_suffix` / `eq_str`).
     pub(super) certified: bool,
 }
 
@@ -456,8 +457,9 @@ fn diff_cached(old: &[u8], new: &[u8], last: &mut Option<([usize; 4], usize, usi
 /// Computes [`ReuseBounds`] for `prev`'s paragraphs that `content` keeps byte for byte (newline
 /// and layout spans included), requiring verified `(model_id, prev_rev, prev_hash, new_hash)` and
 /// UTF-8 char-boundary checks before trusting `LastEdit` splice bounds, and falling back to
-/// `common_start`/`common_end`, exact `lazy_rebreak_content` byte equality for unfinished direct
-/// editors, or full re-key on any mismatch.
+/// direct `LazyContent` byte comparison (for unhinted display/IME transitions, revision jumps, or
+/// exact rebreaks), `common_start`/`common_end` against `keyed.content`, or full re-key on any
+/// mismatch.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn reuse_bounds(
     prev: &ParagraphLayout,
@@ -478,12 +480,9 @@ pub(super) fn reuse_bounds(
     let new_len = new_bytes.len();
     let old_spans = keyed.spans.as_deref().unwrap_or(&[]);
 
-    // Compute `verified_hint` once to avoid repeating `fx_hash_bytes` across fast/fallback paths.
-    let verified_hint = (|| -> Option<(u64, EditHint, bool)> {
-        let (prev_model, prev_rev, h) = (keyed.model_id?, keyed.rev?, hint?);
-        if prev_model != h.model_id {
-            return None;
-        }
+    // Validate any incoming `EditHint` once so fast/fallback paths never hash `new_bytes` twice.
+    let valid_hint = (|| -> Option<(EditHint, bool)> {
+        let h = hint?;
         // Skip full-document re-hashing when this exact `(ptr, len, text_hash)` snapshot was
         // already certified with the matching `shape_key` in this commit; otherwise re-verify live
         // bytes so stale address reuse or out-of-band `pub TextEdit.text` writes never pass.
@@ -494,8 +493,13 @@ pub(super) fn reuse_bounds(
         if !certified && fx_hash_bytes(new_bytes) != h.text_hash {
             return None;
         }
-        Some((prev_rev, h, certified))
+        Some((h, certified))
     })();
+
+    let verified_hint = valid_hint.and_then(|(h, certified)| {
+        let (prev_model, prev_rev) = (keyed.model_id?, keyed.rev?);
+        (prev_model == h.model_id).then_some((prev_rev, h, certified))
+    });
 
     let hint_diff = verified_hint.and_then(|(prev_rev, h, certified)| -> Option<(usize, usize, bool)> {
         if h.rev == prev_rev && keyed.text_hash == h.text_hash && old_len == new_len {
@@ -523,18 +527,25 @@ pub(super) fn reuse_bounds(
         Some((at, old_len - after_removed, certified))
     });
 
+    let can_diff_lazy = match hint {
+        None => true,
+        Some(_) => {
+            verified_hint.is_some_and(|(prev_rev, h, _)| h.rev != prev_rev)
+                || (keyed.model_id.is_none() && valid_hint.is_some())
+        }
+    };
+
     let (raw_prefix, raw_suffix, certified) = if let Some((p, s, c)) = hint_diff {
         (p, s, c)
-    } else if let Some(old) = keyed.content.as_deref() {
-        let (p, s) = diff_cached(old.as_bytes(), new_bytes, last);
-        (p, s, false)
-    } else if let Some((prev_rev, h, _)) = verified_hint
-        && h.rev != prev_rev
+    } else if can_diff_lazy
         && let Some(lazy_old) = lazy_content
         && lazy_old.len() == old_len
     {
         let (p, s) = lazy_old.common_prefix_suffix(new_bytes);
         (p, s, true)
+    } else if let Some(old) = keyed.content.as_deref() {
+        let (p, s) = diff_cached(old.as_bytes(), new_bytes, last);
+        (p, s, false)
     } else if rebreak_any
         && let Some(lazy_old) = lazy_content
         && lazy_old.len() == old_len
