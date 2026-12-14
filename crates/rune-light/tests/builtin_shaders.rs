@@ -75,6 +75,12 @@ fn every_builtin_shader_source_matches_precompiled_table() {
         ("rune/layer_blur.wgsl", include_str!("../../rune-render/src/shaders/layer_blur.wgsl").to_owned()),
         ("rune/blur_atlas.wgsl", include_str!("../../rune-render/src/shaders/blur_atlas.wgsl").to_owned()),
         ("rune/blur_atlas_composite.wgsl", format!("{clip}\n{}", include_str!("../../rune-render/src/shaders/blur_atlas_composite.wgsl"))),
+        // Compact gray-glyph shaders (also covering `fs_glyph_compact_lcd_gray` in `glyph_compact.wgsl`).
+        // Dual-source LCD shaders (`glyph_compact_lcd*.wgsl`, `glyph_lcd_atlas.wgsl`) require
+        // `DUAL_SOURCE_BLENDING`, which Rune's native Metal backend does not advertise, and inline
+        // Rust-string layer/filter shaders are not standalone `.wgsl` assets in `rune-render/src/shaders/`.
+        ("rune/glyph_compact.wgsl", format!("{clip}\n{}", include_str!("../../rune-render/src/shaders/glyph_compact.wgsl"))),
+        ("rune/glyph_compact_unfaded.wgsl", include_str!("../../rune-render/src/shaders/glyph_compact_unfaded.wgsl").to_owned()),
         ("rune-media/video.wgsl", include_str!("../../rune-media/src/native_surface/video.wgsl").to_owned()),
         ("rune/surface_alpha.wgsl", include_str!("../../rune-render/src/shaders/surface_alpha.wgsl").to_owned()),
         // rune-fx

@@ -361,7 +361,14 @@ impl Drop for Handle {
 }
 
 /// Decoded RGBA8 still frame returned by a platform backend or test decoder.
-#[cfg_attr(not(any(all(target_os = "macos", feature = "macos-media"), target_os = "windows", test)), allow(dead_code))]
+#[cfg_attr(
+    not(any(
+        all(target_os = "macos", feature = "macos-media"),
+        all(target_os = "windows", feature = "windows-media"),
+        test
+    )),
+    allow(dead_code)
+)]
 pub(crate) struct DecodedFrame {
     pub(crate) width: u32,
     pub(crate) height: u32,

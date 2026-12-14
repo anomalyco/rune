@@ -378,5 +378,5 @@ pub(super) fn step(phase: &mut Phase, event: Event) -> Effects<Effect> {
 #[path = "mf_tests.rs"]
 mod mf_tests;
 #[cfg(test)]
-#[cfg_attr(not(target_os = "windows"), path = "machine/tests.rs")]
+#[cfg_attr(not(all(target_os = "windows", feature = "windows-media")), path = "machine/tests.rs")]
 mod tests;

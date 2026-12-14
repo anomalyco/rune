@@ -88,7 +88,7 @@ fn stopping_reads_as_the_phase_it_left() {
 }
 
 /// An input that opens for an attempt that's gone is cancelled rather than left recording.
-#[cfg(any(all(target_os = "macos", feature = "macos-media"), target_os = "windows", target_os = "linux"))]
+#[cfg(any(all(target_os = "macos", feature = "macos-media"), all(target_os = "windows", feature = "windows-media"), target_os = "linux"))]
 #[test]
 fn an_input_opened_for_a_gone_attempt_is_cancelled() {
     let mut c = control();
@@ -100,7 +100,7 @@ fn an_input_opened_for_a_gone_attempt_is_cancelled() {
     assert_eq!(c.status(), RecorderState::Idle);
 }
 
-#[cfg(any(all(target_os = "macos", feature = "macos-media"), target_os = "windows", target_os = "linux"))]
+#[cfg(any(all(target_os = "macos", feature = "macos-media"), all(target_os = "windows", feature = "windows-media"), target_os = "linux"))]
 #[test]
 fn a_device_recording_pauses_resumes_and_hands_its_session_to_stop() {
     let mut c = control();

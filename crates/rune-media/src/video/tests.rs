@@ -100,7 +100,7 @@ fn extensions_come_from_the_last_path_segment() {
 }
 
 /// Windows and Linux read WebM and Ogg when codecs are installed, so they find out on open.
-#[cfg(not(any(target_os = "windows", target_os = "linux")))]
+#[cfg(not(any(all(target_os = "windows", feature = "windows-media"), target_os = "linux")))]
 #[test]
 fn webm_video_fails_at_once() {
     let a = Player::url("https://example.com/clips/tap.webm?v=2");
@@ -175,7 +175,7 @@ fn the_waker_hears_each_state_change_once() {
 
 /// An unsupported format fails inside the constructor, before any waker can be set: setting
 /// one afterwards still delivers that failure, once.
-#[cfg(not(any(target_os = "windows", target_os = "linux")))]
+#[cfg(not(any(all(target_os = "windows", feature = "windows-media"), target_os = "linux")))]
 #[test]
 fn a_waker_set_after_a_failure_hears_it_once() {
     let a = Player::url("tap.ogv");
@@ -248,7 +248,7 @@ fn seek_fast_records_keyframe_seek_clamps_inputs_and_preserves_state() {
 
 /// On platforms without a video backend, `seek_fast`, `seek`, and `step` do not panic, keep
 /// the clip in `PlayerState::Failed`, and never report a pending seek or presented frame.
-#[cfg(not(any(all(target_os = "macos", feature = "macos-media"), target_os = "windows", target_os = "linux")))]
+#[cfg(not(any(all(target_os = "macos", feature = "macos-media"), all(target_os = "windows", feature = "windows-media"), target_os = "linux")))]
 #[test]
 fn unsupported_backend_handles_seek_fast_and_step_without_panicking() {
     let v = Video::file("missing.mp4");
@@ -267,6 +267,21 @@ fn unsupported_backend_handles_seek_fast_and_step_without_panicking() {
     assert!(!v.is_seeking());
     assert_eq!(v.frame_duration(), None);
     assert_eq!(v.presented_time(), None);
+}
+
+#[cfg(all(target_os = "windows", not(feature = "windows-media")))]
+#[test]
+fn windows_without_windows_media_thumbnails_settle_unsupported() {
+    let strip = Thumbnails::request("clip.mp4").times([0.0, 1.0]).start();
+    strip.wait();
+    assert!(strip.is_done());
+    assert_eq!(strip.completed(), 2);
+    for f in strip.frames() {
+        assert!(!f.is_ready());
+        assert_eq!(f.error(), Some("video thumbnails aren't supported on this platform yet"));
+        assert_eq!(f.size(), None);
+        assert_eq!(f.pixels().size(), (0, 0));
+    }
 }
 
 #[test]
@@ -300,7 +315,7 @@ fn frame_duration_and_presented_time_handle_unopened_unknown_audio_and_failure()
 
 /// Runs a synchronous headless decode test behind a hard deadline so a backend deadlock fails
 /// with a message instead of hanging the test suite.
-#[cfg(any(all(target_os = "macos", feature = "macos-media"), target_os = "windows"))]
+#[cfg(any(all(target_os = "macos", feature = "macos-media"), all(target_os = "windows", feature = "windows-media")))]
 fn run_with_timeout(name: &str, limit: std::time::Duration, body: impl FnOnce() + Send + 'static) {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -320,7 +335,7 @@ fn run_with_timeout(name: &str, limit: std::time::Duration, body: impl FnOnce() 
     }
 }
 
-#[cfg(any(all(target_os = "macos", feature = "macos-media"), target_os = "windows"))]
+#[cfg(any(all(target_os = "macos", feature = "macos-media"), all(target_os = "windows", feature = "windows-media")))]
 #[test]
 fn headless_step_and_presented_time_walk_every_frame_of_real_mp4_and_clamp() {
     run_with_timeout("headless_step_and_presented_time_walk_every_frame_of_real_mp4_and_clamp", std::time::Duration::from_secs(20), || {
@@ -879,7 +894,7 @@ fn preload_decodes_the_first_frame_before_anything_draws_it() {
 /// spanning the full width of each frame followed by `Player::step`. Display playback paths
 /// (`Clock::Display`) are verified separately in `tests/step_after_seek_macos.rs` and
 /// `tests/step_after_seek_windows.rs`.
-#[cfg(any(all(target_os = "macos", feature = "macos-media"), target_os = "windows"))]
+#[cfg(any(all(target_os = "macos", feature = "macos-media"), all(target_os = "windows", feature = "windows-media")))]
 #[test]
 fn headless_step_after_exact_seek_uses_presented_frame_across_whole_frame_width() {
     run_with_timeout("headless_step_after_exact_seek_uses_presented_frame_across_whole_frame_width", std::time::Duration::from_secs(20), || {

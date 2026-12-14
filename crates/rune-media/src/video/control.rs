@@ -275,7 +275,7 @@ impl Meta {
         ((i as f64 + 0.5) * self.frame_step()).min(self.duration)
     }
     /// The start timestamp of frame `i`, centred in Windows `Landing::keeps`'s window.
-    #[cfg(target_os = "windows")]
+    #[cfg(all(target_os = "windows", feature = "windows-media"))]
     pub(crate) fn frame_start(&self, i: i64) -> f64 {
         (i as f64 * self.frame_step()).min(self.duration)
     }

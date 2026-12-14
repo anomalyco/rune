@@ -507,6 +507,7 @@ impl NativeSurface {
     /// Shows a decoded NV12 picture (`video::windows`), sampled in place once its fence reaches
     /// `value`.
     #[cfg(target_os = "windows")]
+    #[cfg_attr(not(feature = "windows-media"), allow(dead_code))]
     pub(crate) fn push_decoded(
         &self,
         planes: Arc<windows::DecodedPlanes>,

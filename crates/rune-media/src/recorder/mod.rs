@@ -23,7 +23,7 @@ mod control;
 mod fake;
 mod format;
 mod meter;
-#[cfg(any(target_os = "windows", target_os = "linux", test))]
+#[cfg(any(all(target_os = "windows", feature = "windows-media"), target_os = "linux", test))]
 mod pcm;
 mod shared;
 
@@ -32,9 +32,9 @@ mod macos;
 #[cfg(all(target_os = "macos", feature = "macos-media"))]
 use macos as backend;
 
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", feature = "windows-media"))]
 mod windows;
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", feature = "windows-media"))]
 use self::windows as backend;
 
 #[cfg(target_os = "linux")]
@@ -48,9 +48,19 @@ mod web;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
 use self::web as backend;
 
-#[cfg(not(any(all(target_os = "macos", feature = "macos-media"), target_os = "windows", target_os = "linux", all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))))]
+#[cfg(not(any(
+    all(target_os = "macos", feature = "macos-media"),
+    all(target_os = "windows", feature = "windows-media"),
+    target_os = "linux",
+    all(target_arch = "wasm32", target_os = "unknown", feature = "web-video")
+)))]
 mod unsupported;
-#[cfg(not(any(all(target_os = "macos", feature = "macos-media"), target_os = "windows", target_os = "linux", all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))))]
+#[cfg(not(any(
+    all(target_os = "macos", feature = "macos-media"),
+    all(target_os = "windows", feature = "windows-media"),
+    target_os = "linux",
+    all(target_arch = "wasm32", target_os = "unknown", feature = "web-video")
+)))]
 use unsupported as backend;
 
 pub use fake::FakeMicrophone;
