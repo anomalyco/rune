@@ -31,6 +31,48 @@ const NONE_DETAIL: DetailedLayoutInfo = DetailedLayoutInfo::None;
 type LeafMeasure<'m> =
     &'m mut (dyn FnMut(LayoutInput, Option<usize>, &CompactStyle) -> LayoutOutput + 'm);
 
+type BlockLayoutFn = fn(
+    &mut LayoutStoreView<'_, LeafMeasure<'_>>,
+    NodeId,
+    LayoutInput,
+    Option<&mut BlockContext<'_>>,
+) -> LayoutOutput;
+
+static BLOCK_LAYOUT_HOOK: std::sync::OnceLock<BlockLayoutFn> = std::sync::OnceLock::new();
+
+/// Registers the CSS Block / FlowRoot solver (`taffy::compute_block_layout`) on first
+/// `Display::Block` / `Display::FlowRoot` style construction so Flex-only apps never root
+/// block-layout codegen.
+#[inline]
+pub fn register_block_layout() {
+    if BLOCK_LAYOUT_HOOK.get().is_some() {
+        return;
+    }
+    register_block_layout_cold();
+}
+
+#[cold]
+#[inline(never)]
+fn register_block_layout_cold() {
+    BLOCK_LAYOUT_HOOK
+        .set(compute_block_layout_hook as BlockLayoutFn)
+        .ok();
+}
+
+#[cfg(test)]
+pub(crate) fn block_layout_hook_registered() -> bool {
+    BLOCK_LAYOUT_HOOK.get().is_some()
+}
+
+fn compute_block_layout_hook(
+    view: &mut LayoutStoreView<'_, LeafMeasure<'_>>,
+    node_id: NodeId,
+    inputs: LayoutInput,
+    block_ctx: Option<&mut BlockContext<'_>>,
+) -> LayoutOutput {
+    compute_block_layout(view, node_id, inputs, block_ctx)
+}
+
 type GridLayoutFn =
     fn(&mut LayoutStoreView<'_, LeafMeasure<'_>>, NodeId, LayoutInput) -> LayoutOutput;
 
@@ -252,10 +294,38 @@ where
                     crate::stack::maybe_grow(|| {
                         view.container_ctx = Some(ContainerCtx::new(node_id, &inputs));
                         let mut output = match display_mode {
-                            Display::Block => {
-                                compute_block_layout(view, node_id, inputs, block_ctx)
+                            Display::Block | Display::FlowRoot => {
+                                let ctx = if display_mode == Display::Block {
+                                    block_ctx
+                                } else {
+                                    None
+                                };
+                                if let Some(block_fn) = BLOCK_LAYOUT_HOOK.get().copied() {
+                                    let mut block_view = LayoutStoreView {
+                                        store: &mut *view.store,
+                                        measure_leaf: &mut view.measure_leaf as LeafMeasure<'_>,
+                                        leaf_parent_independent: view.leaf_parent_independent,
+                                        in_whole_rows_col: view.in_whole_rows_col,
+                                        keep_grid_info: view.keep_grid_info,
+                                        container_ctx: view.container_ctx,
+                                        computed_nodes: view.computed_nodes,
+                                    };
+                                    let out = block_fn(&mut block_view, node_id, inputs, ctx);
+                                    view.keep_grid_info = block_view.keep_grid_info;
+                                    view.container_ctx = block_view.container_ctx;
+                                    view.computed_nodes = block_view.computed_nodes;
+                                    out
+                                } else {
+                                    debug_assert!(
+                                        false,
+                                        "Display::Block / Display::FlowRoot container laid out without rune_taffy::register_block_layout()"
+                                    );
+                                    LayoutOutput::from_outer_size(Size {
+                                        width: 0.0,
+                                        height: 0.0,
+                                    })
+                                }
                             }
-                            Display::FlowRoot => compute_block_layout(view, node_id, inputs, None),
                             Display::Flex => {
                                 view.in_whole_rows_col = whole_col;
                                 let mut r = crate::flex::compute_flexbox_layout(view, node_id, inputs);

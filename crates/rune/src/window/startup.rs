@@ -326,7 +326,9 @@ impl Windows {
 
     /// Builds and connects any overlays queued through `AppHandle::overlay`.
     fn connect_requested_overlays(&mut self, event_loop: &ActiveEventLoop) {
-        if self.factory.is_some() { return; }
+        if self.factory.is_some() || !crate::runtime::hooks::overlay_registered() {
+            return;
+        }
         drain_overlay_batches(
             self,
             Self::take_requested_overlays,
@@ -335,51 +337,38 @@ impl Windows {
         );
     }
 
-    pub(super) fn connect_overlays(&mut self, overlays: Vec<Box<dyn crate::overlay::PendingOverlay>>, event_loop: &ActiveEventLoop) {
-        if overlays.is_empty() { return; }
+    pub(super) fn connect_overlays(
+        &mut self,
+        overlays: Vec<Box<dyn crate::overlay::PendingOverlay>>,
+        event_loop: &ActiveEventLoop,
+    ) {
+        if overlays.is_empty() || !crate::runtime::hooks::overlay_registered() {
+            return;
+        }
         self.session_lock.poll(event_loop);
         self.connect_overlay_batch(overlays, event_loop);
     }
 
-    fn connect_overlay_batch(&mut self, overlays: Vec<Box<dyn crate::overlay::PendingOverlay>>, event_loop: &ActiveEventLoop) {
-        for mut overlay in overlays {
-            let reused = self.free_overlay_slots.pop();
-            let slot = reused.unwrap_or(self.hosts.len());
-            let proxy = self.proxy.clone();
-            let frame_proxy = proxy.clone();
-            #[cfg(target_os = "windows")]
-            let ticket_proxy = proxy.clone();
-            let app_woken = WakeGate::new();
-            let wake = app_woken.waker(move || proxy.send_event(WakeEvent::App(slot)).is_ok());
-            #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
-            let inspect_active = self.inspect.is_some() || self.args.inspect_socket.is_some();
-            #[cfg(not(any(feature = "tooling", feature = "hot", debug_assertions, test)))]
-            let inspect_active = false;
-            overlay.set_virtual_file_dialogs(crate::file_dialog::Presenter::virtual_dialogs_for(
-                crate::tooling::dev_tooling_enabled(),
-                inspect_active,
-            ));
-            overlay.set_app_wake_gate(app_woken);
-            #[cfg(target_os = "windows")]
-            overlay.set_slot_wake_ticketed(Arc::new(move |ticket| {
-                ticket_proxy.send_event(WakeEvent::FrameSlot(slot, ticket)).ok();
-            }));
-            overlay.connect(wake,
-                Arc::new(move || { frame_proxy.send_event(WakeEvent::DisplayTick(slot)).ok(); }),
-                Arc::new(|| {}), self.gpu.clone());
-            if self.hosts.iter().flatten().any(|host| host.has_active_file_dialog()) {
-                overlay.sync_file_dialog_suspension(event_loop, true);
-            }
-            if overlay.prepare_session_lock_app_wake() {
-                self.session_lock.poll(event_loop);
-            }
-            overlay.resumed(event_loop);
-            if let Some(slot) = reused {
-                self.hosts[slot] = Some(overlay);
-            } else {
-                self.hosts.push(Some(overlay));
-            }
-        }
+    fn connect_overlay_batch(
+        &mut self,
+        overlays: Vec<Box<dyn crate::overlay::PendingOverlay>>,
+        event_loop: &ActiveEventLoop,
+    ) {
+        #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+        let inspect_active = self.inspect.is_some() || self.args.inspect_socket.is_some();
+        #[cfg(not(any(feature = "tooling", feature = "hot", debug_assertions, test)))]
+        let inspect_active = false;
+        let session_lock = &mut self.session_lock;
+        crate::runtime::hooks::connect_overlay_batch(
+            overlays,
+            &mut self.hosts,
+            &mut self.free_overlay_slots,
+            &self.proxy,
+            &self.gpu,
+            &mut |el| session_lock.poll(el),
+            inspect_active,
+            event_loop,
+        );
     }
 
     /// Drains any `Tx::focus_window(key)` requests queued this turn and activates the latest

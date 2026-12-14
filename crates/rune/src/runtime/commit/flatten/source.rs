@@ -16,7 +16,7 @@ pub(in crate::runtime) fn fit_room(own: &CompactStyle, parent_row: bool) -> Comp
     } else {
         Size { width: auto(), height: main_max.into() }
     };
-    CompactStyle::from_style(Style {
+    own.from_style_preserving_display(Style {
         size,
         min_size: Size { width: zero(raw.min_size.width), height: zero(raw.min_size.height) },
         flex_grow: 1.0,
@@ -32,7 +32,7 @@ pub(in crate::runtime) fn fit_room(own: &CompactStyle, parent_row: bool) -> Comp
 /// out at once its room is known.
 pub(in crate::runtime) fn fitted(ratio: f32, own: &CompactStyle, room: Size<f32>) -> CompactStyle {
     let w = room.width.min(room.height * ratio).max(0.0);
-    CompactStyle::from_style(Style {
+    own.from_style_preserving_display(Style {
         size: Size { width: length(w), height: length(w / ratio) },
         flex_grow: 0.0,
         flex_shrink: 0.0,

@@ -596,48 +596,6 @@ impl CompactStyle {
         }
     }
 
-    #[cold]
-    #[inline(never)]
-    pub fn modify_cold(&mut self, f: impl FnOnce(&mut Style)) {
-        let whole = self.whole_rows();
-        if let Some(rc) = &mut self.extra
-            && matches!(rc.as_ref(), ColdStyle::Full(_))
-        {
-            let (mut next, tier) = {
-                let ColdStyle::Full(b) = Rc::make_mut(rc) else {
-                    unreachable!();
-                };
-                f(b);
-                if b.display == Display::Grid {
-                    crate::register_css_grid_layout();
-                }
-                Self::pack_inline(b)
-            };
-            if whole {
-                next.justify_content_u8 |= JUSTIFY_WHOLE_ROWS;
-            }
-            match tier {
-                ColdTier::Full => {
-                    // Reuse the uniquely owned `Rc<ColdStyle::Full(Box<Style>)>` in place.
-                    next.extra = self.extra.take();
-                }
-                ColdTier::BoxModel(bm) => {
-                    next.extra = Some(Rc::new(ColdStyle::BoxModel(bm)));
-                }
-                ColdTier::Inline => {}
-            }
-            *self = next;
-            return;
-        }
-        let mut s = self.to_style();
-        f(&mut s);
-        let mut next = Self::from_style(s);
-        if whole {
-            next.justify_content_u8 |= JUSTIFY_WHOLE_ROWS;
-        }
-        *self = next;
-    }
-
     #[inline(always)]
     pub fn display(&self) -> Display {
         decode_display(self.mode_flags)

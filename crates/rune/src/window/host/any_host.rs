@@ -75,9 +75,11 @@ impl AnyHost for Host {
     fn save_dev_state(&mut self) -> Option<Vec<u8>> { self.in_turn(|h| h.app.save_dev_state()) }
     fn as_inspect_host(&mut self) -> Option<&mut Host> { Some(self) }
     fn as_inspect_host_ref(&self) -> Option<&Host> { Some(self) }
-    fn has_pending_overlays(&self) -> bool { self.shared.has_overlays() }
+    fn has_pending_overlays(&self) -> bool {
+        crate::runtime::hooks::has_pending_overlays(&self.shared)
+    }
     fn take_pending_overlays(&mut self) -> Vec<Box<dyn crate::overlay::PendingOverlay>> {
-        self.shared.take_overlays().into_iter().filter_map(|build| build(&self.overlay_defaults)).collect()
+        crate::runtime::hooks::take_pending_overlays(&self.shared, &self.overlay_defaults)
     }
     fn has_pending_shared_windows(&self) -> bool { self.app.has_pending_shared_windows() }
     fn take_pending_shared_windows(&mut self) -> Vec<crate::AnyWindowSpec> { self.app.take_pending_shared_windows() }

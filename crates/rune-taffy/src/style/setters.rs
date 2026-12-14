@@ -63,7 +63,7 @@ macro_rules! compact_setters {
                         bm.set_padding_side($side_idx, p);
                     });
                 } else {
-                    self.modify_cold(|s| s.padding.$side = LengthPercentage::length(p));
+                    self.modify_cold_preserve_display(|s| s.padding.$side = LengthPercentage::length(p));
                 }
             }
         )*
@@ -81,7 +81,7 @@ macro_rules! compact_setters {
                 if !self.is_full() {
                     self.modify_box_model(|bm| bm.$cold = v);
                 } else {
-                    self.modify_cold(|s| s.$cold = v);
+                    self.modify_cold_preserve_display(|s| s.$cold = v);
                 }
             }
         )*
@@ -106,7 +106,7 @@ macro_rules! compact_setters {
                 if !self.is_full() {
                     self.modify_box_model(|$bm| $bm_set);
                 } else {
-                    self.modify_cold(|s| s.$field = $v);
+                    self.modify_cold_preserve_display(|s| s.$field = $v);
                 }
             }
         )*
@@ -122,7 +122,7 @@ macro_rules! compact_setters {
                     self.modify_box_model(|bm| { $( bm.set_margin_side($idx, m); )+ });
                 } else {
                     let v = LengthPercentageAuto::length(m);
-                    self.modify_cold(|s| { $( s.margin.$side = v; )+ });
+                    self.modify_cold_preserve_display(|s| { $( s.margin.$side = v; )+ });
                 }
             }
         )*
@@ -142,7 +142,7 @@ macro_rules! compact_setters {
             #[inline(always)]
             pub fn $tracks(&mut self, tracks: &[TrackSizingFunction]) {
                 crate::register_css_grid_layout();
-                self.modify_cold(|s| {
+                self.modify_cold_preserve_display(|s| {
                     s.display = Display::Grid;
                     s.$field = tracks.iter().copied().map(GridTemplateComponent::Single).collect();
                 });
@@ -171,7 +171,7 @@ impl CompactStyle {
                 return;
             }
         }
-        self.modify_cold(cold_set);
+        self.modify_cold_preserve_display(cold_set);
     }
 
     #[inline(always)]
@@ -196,13 +196,13 @@ impl CompactStyle {
                 }
             }
         }
-        self.modify_cold(cold_set);
+        self.modify_cold_preserve_display(cold_set);
     }
 
     #[inline(always)]
     fn modify_grid_preserve_hidden(&mut self, f: impl FnOnce(&mut Style)) {
         crate::register_css_grid_layout();
-        self.modify_cold(|s| {
+        self.modify_cold_preserve_display(|s| {
             if s.display != Display::None {
                 s.display = Display::Grid;
             }
@@ -264,7 +264,7 @@ impl CompactStyle {
             self.modify_box_model(|bm| bm.set_padding_all_lengths(p));
         } else {
             let lp = LengthPercentage::length(p);
-            self.modify_cold(|s| {
+            self.modify_cold_preserve_display(|s| {
                 s.padding = Rect {
                     left: lp,
                     right: lp,
@@ -288,7 +288,7 @@ impl CompactStyle {
         if !self.is_full() {
             self.modify_box_model(|bm| bm.set_gap_lengths(column, row));
         } else {
-            self.modify_cold(|s| {
+            self.modify_cold_preserve_display(|s| {
                 s.gap = Size {
                     width: LengthPercentage::length(column),
                     height: LengthPercentage::length(row),
@@ -314,7 +314,7 @@ impl CompactStyle {
                 bm.set_flex_basis_raw(0, 0);
             });
         } else {
-            self.modify_cold(|s| {
+            self.modify_cold_preserve_display(|s| {
                 s.flex_grow = g;
                 s.flex_shrink = 1.0;
                 s.flex_basis = Dimension::ZERO;
@@ -347,7 +347,29 @@ impl CompactStyle {
             self.modify_box_model(|bm| bm.set_flex_basis_raw(bits, code));
             return;
         }
-        self.modify_cold(|s| s.flex_basis = basis);
+        self.modify_cold_preserve_display(|s| s.flex_basis = basis);
+    }
+
+    /// Sets CSS `display`, lazily registering the CSS Grid or Block solver when
+    /// `Display::Grid`, `Display::Block`, or `Display::FlowRoot` is selected.
+    #[inline(always)]
+    pub fn set_display(&mut self, display: Display) {
+        match display {
+            Display::Grid => {
+                crate::register_css_grid_layout();
+                self.modify_cold_preserve_display(|s| s.display = Display::Grid);
+                return;
+            }
+            Display::Block | Display::FlowRoot => {
+                crate::register_block_layout();
+            }
+            Display::Flex | Display::None => {}
+        }
+        if !self.is_full() {
+            self.mode_flags = (self.mode_flags & !MODE_DISPLAY_MASK) | encode_display(display);
+        } else {
+            self.modify_cold_preserve_display(|s| s.display = display);
+        }
     }
 
     #[inline(always)]
@@ -357,7 +379,7 @@ impl CompactStyle {
             self.sync_full(|s| s.flex_wrap = wrap);
             return;
         }
-        self.modify_cold(|s| s.flex_wrap = wrap);
+        self.modify_cold_preserve_display(|s| s.flex_wrap = wrap);
     }
 
     #[inline(always)]
@@ -409,7 +431,7 @@ impl CompactStyle {
             return;
         }
         let l = LengthPercentage::length;
-        self.modify_cold(|s| {
+        self.modify_cold_preserve_display(|s| {
             s.border = Rect {
                 left: l(left),
                 right: l(right),

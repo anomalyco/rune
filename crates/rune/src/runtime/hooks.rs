@@ -22,6 +22,8 @@ use super::*;
 mod edit;
 mod grid;
 mod icon;
+#[cfg(not(target_arch = "wasm32"))]
+mod overlay;
 mod selection;
 mod shader;
 mod virtuals;
@@ -59,6 +61,13 @@ pub(in crate::runtime) use icon::icon;
 pub(in crate::runtime) use icon::{
     draw_tip_icon, icon_kind, icon_kind_source, icon_slots_ready, node_has_live_animated_icon,
     paint_inline_icon, paint_leaf_icon, predict_icon_slots, sample_icon_slots,
+};
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) use overlay::overlay;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use overlay::{
+    connect_overlay_batch, has_pending_overlays, overlay_registered, register_overlay,
+    take_pending_overlays,
 };
 #[cfg(test)]
 pub(crate) use paint::native_view::native_view_paint_hook_registered;

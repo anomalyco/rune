@@ -99,7 +99,7 @@ fn pinned_subtree_style(orig: &CompactStyle, bl: BoxLayout) -> CompactStyle {
     pinned.set_margin_x(0.0);
     pinned.set_margin_y(0.0);
     if pinned.position().is_out_of_flow() {
-        pinned.modify_cold(|s| {
+        pinned.modify_cold_preserve_display(|s| {
             s.position = Position::Relative;
             s.inset = Rect::auto();
         });
