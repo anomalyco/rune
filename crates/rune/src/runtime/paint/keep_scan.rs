@@ -167,8 +167,8 @@ pub(super) struct ScanCtx {
     has_unresolved_hold: bool,
     has_unresolved_fold_header: bool,
     has_exits: bool,
-    any_per_node_dynamic: bool,
-    plain_own: Option<u64>,
+    pub(super) any_per_node_dynamic: bool,
+    pub(super) plain_own: Option<u64>,
 }
 
 /// Pre-marks sparse per-node dynamic exclusions (`SCAN_DYNAMIC_EXCL`) once in `O(K)` before
