@@ -258,6 +258,7 @@ pub use image::SvgDiagnosticKind;
 pub use image::SvgLimits;
 pub use image::SvgRasterOptions;
 pub use image::admit_icon_svg;
+pub use image::downsample_rgba;
 pub use image::encode_webp_lossless;
 pub use image::heif_available;
 pub use image::heif_release;
