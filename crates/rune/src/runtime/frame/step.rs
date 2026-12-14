@@ -255,11 +255,6 @@ impl RuntimeCore {
             }
         }
         let mut pointer_hover = false;
-        let focused_cand = self.begin_focused_input_frame(
-            app,
-            &queue,
-            ran || self.commit.dirty || self.commit.relayout || self.commit.is_settling() || deferred_touch_hold || drag_cancelled,
-        );
         self.run_action_queue(
             app,
             queue,
@@ -457,9 +452,6 @@ impl RuntimeCore {
             self.commit.set_state_unchanged(
                 !ran && !self.commit.dirty && !ran_layout && !settling && self.commit.commits > 0,
             );
-            self.resolve_focused_input_frame(app, focused_cand, &tx, commit::focused::FocusedFrameFlags {
-                ran, ran_layout, read_moved, settling, retained_dirty, shifted, why,
-            });
             #[cfg(debug_assertions)]
             if ran_other || besides || ran_layout || read_moved {
                 self.frame.clear_live_check();

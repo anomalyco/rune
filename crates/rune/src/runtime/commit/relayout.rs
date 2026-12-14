@@ -161,7 +161,7 @@ impl RuntimeCore {
     /// commit fell back to `Rebuild` because a wanted list was ineligible for remounting).
     fn commit_kind_with_blocker(&self, tx: &Tx) -> (CommitKind, Option<(String, commit::remount::eligibility::RemountBlocker)>) {
         if self.commit.retained.has_pending_live() {
-            if (self.commit.state_unchanged || self.commit.focused.is_retained_allowed())
+            if self.commit.state_unchanged
                 && !self.commit.relayout
                 && (self.commit.watch.cause & CommitWhy::VIRTUAL == 0
                     || !self.has_exterior_virtual_demand())
@@ -466,7 +466,7 @@ impl RuntimeCore {
                     || self.a11y_view_changed();
                 if env_changed {
                     self.commit.retained.note_fallback(Reason::EnvironmentChanged);
-                } else if self.commit.state_unchanged || self.commit.focused.is_retained_allowed() {
+                } else if self.commit.state_unchanged {
                     let reason = if self.commit.watch.cause & CommitWhy::VIRTUAL != 0
                         && self.has_exterior_virtual_demand()
                     {

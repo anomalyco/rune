@@ -498,3 +498,7 @@ impl RuntimeCore {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "ime_splice_tests.rs"]
+mod ime_splice_tests;
