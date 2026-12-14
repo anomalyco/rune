@@ -28,20 +28,30 @@ struct SpanBoxCluster {
     order: u32,
 }
 
-struct SpanBoxRunEntry {
+struct SpanBoxShapedRun {
     start: usize,
     end: usize,
-    x0: f32,
-    adv: f32,
-    ry0: f32,
-    ry1: f32,
+    any_ry0: f32,
+    any_ry1: f32,
     rtl: bool,
     clusters: Vec<SpanBoxCluster>,
 }
 
+struct SpanBoxGlyphRun {
+    start: usize,
+    end: usize,
+    x0: f32,
+    x1: f32,
+    ry0: f32,
+    ry1: f32,
+    run_slot: u32,
+}
+
 struct SpanBoxLine {
     inline_boxes: FxHashMap<u64, parley::PositionedInlineBox>,
-    runs: IntervalIndex<SpanBoxRunEntry, usize>,
+    shaped_runs: Vec<SpanBoxShapedRun>,
+    glyph_runs: IntervalIndex<SpanBoxGlyphRun, f32>,
+    zero_adv_runs: Vec<SpanBoxGlyphRun>,
 }
 
 struct FragmentScan {
@@ -112,8 +122,11 @@ impl FragmentScan {
 impl SpanBoxLine {
     fn new(line: &parley::Line<'_, Ink>) -> Self {
         let mut inline_boxes = FxHashMap::default();
-        let mut runs = Vec::new();
-        let (mut sorted, mut prev_start) = (true, 0usize);
+        let mut shaped_runs: Vec<SpanBoxShapedRun> = Vec::new();
+        let mut glyph_runs = Vec::new();
+        let mut zero_adv_runs = Vec::new();
+        let (mut x_sorted, mut prev_x0) = (true, f32::NEG_INFINITY);
+        let mut last_run: Option<(usize, u32)> = None;
         let mut cl_order = 0u32;
         for item in line.items() {
             match item {
@@ -123,90 +136,142 @@ impl SpanBoxLine {
                 PositionedLayoutItem::GlyphRun(gr) => {
                     count_visit(Visit::SpanBoxRun);
                     let run = gr.run();
+                    let run_idx = run.index();
                     let r = run.text_range();
-                    if r.start < prev_start { sorted = false; }
-                    prev_start = r.start;
                     let fm = run.font_metrics();
                     let rb = gr.baseline();
                     let (ry0, ry1) = (rb - fm.ascent, rb + fm.descent.abs());
-                    let rtl = run.is_rtl();
-                    let mut clusters = Vec::new();
-                    if !is_hidden_size(run.font_size()) {
-                        let (mut cl_sorted, mut prev_cs) = (true, 0usize);
-                        let mut cx = gr.offset();
-                        for cl in run.visual_clusters() {
-                            count_span_box_cluster_visit();
-                            let adv = cl.advance();
-                            let cr = cl.text_range();
-                            if cr.start < prev_cs { cl_sorted = false; }
-                            prev_cs = cr.start;
-                            clusters.push(SpanBoxCluster {
-                                start: cr.start,
-                                end: cr.end,
-                                max_end: cr.end,
-                                cx,
-                                adv,
-                                order: cl_order,
-                            });
-                            cl_order = cl_order.wrapping_add(1);
-                            cx += adv;
+                    let run_slot = if let Some((prev_idx, slot)) = last_run
+                        && prev_idx == run_idx
+                    {
+                        let sr = &mut shaped_runs[slot as usize];
+                        sr.any_ry0 = sr.any_ry0.min(ry0);
+                        sr.any_ry1 = sr.any_ry1.max(ry1);
+                        slot
+                    } else {
+                        let rtl = run.is_rtl();
+                        let mut clusters = Vec::new();
+                        if !is_hidden_size(run.font_size()) {
+                            let (mut cl_sorted, mut prev_cs) = (true, 0usize);
+                            let mut cx = gr.offset();
+                            for cl in run.visual_clusters() {
+                                count_span_box_cluster_visit();
+                                let adv = cl.advance();
+                                let cr = cl.text_range();
+                                if cr.start < prev_cs { cl_sorted = false; }
+                                prev_cs = cr.start;
+                                clusters.push(SpanBoxCluster {
+                                    start: cr.start,
+                                    end: cr.end,
+                                    max_end: cr.end,
+                                    cx,
+                                    adv,
+                                    order: cl_order,
+                                });
+                                cl_order = cl_order.wrapping_add(1);
+                                cx += adv;
+                            }
+                            if !cl_sorted {
+                                clusters.sort_unstable_by_key(|c| c.start);
+                            }
+                            let mut max_end = 0usize;
+                            for c in &mut clusters {
+                                max_end = max_end.max(c.end);
+                                c.max_end = max_end;
+                            }
                         }
-                        if !cl_sorted {
-                            clusters.sort_unstable_by_key(|c| c.start);
-                        }
-                        let mut max_end = 0usize;
-                        for c in &mut clusters {
-                            max_end = max_end.max(c.end);
-                            c.max_end = max_end;
-                        }
-                    }
-                    runs.push((
-                        SpanBoxRunEntry {
+                        let slot = shaped_runs.len() as u32;
+                        shaped_runs.push(SpanBoxShapedRun {
                             start: r.start,
                             end: r.end,
-                            x0: gr.offset(),
-                            adv: gr.advance(),
-                            ry0,
-                            ry1,
+                            any_ry0: ry0,
+                            any_ry1: ry1,
                             rtl,
                             clusters,
-                        },
-                        r.end,
-                    ));
+                        });
+                        last_run = Some((run_idx, slot));
+                        slot
+                    };
+                    let x0 = gr.offset();
+                    let adv = gr.advance();
+                    let x1 = x0 + adv;
+                    let entry = SpanBoxGlyphRun { start: r.start, end: r.end, x0, x1, ry0, ry1, run_slot };
+                    if adv <= 0.0 {
+                        zero_adv_runs.push(entry);
+                    } else {
+                        if x0 < prev_x0 { x_sorted = false; }
+                        prev_x0 = x0;
+                        glyph_runs.push((entry, x1));
+                    }
                 }
                 _ => {}
             }
         }
         Self {
             inline_boxes,
-            runs: IntervalIndex::new(runs, sorted, |a, b| a.start.cmp(&b.start), 0, std::cmp::max),
+            shaped_runs,
+            glyph_runs: IntervalIndex::new(
+                glyph_runs,
+                x_sorted,
+                |a, b| a.x0.total_cmp(&b.x0),
+                f32::NEG_INFINITY,
+                f32::max,
+            ),
+            zero_adv_runs,
         }
     }
 
     fn scan(&mut self, ids: (u64, u64), range: std::ops::Range<usize>, gx: (f32, f32)) -> FragmentScan {
+        let Self { inline_boxes, shaped_runs, glyph_runs, zero_adv_runs } = self;
         let (lead_id, trail_id) = ids;
         let (a, b) = (range.start, range.end);
         let (gx0, gx1) = gx;
         let mut s = FragmentScan::empty();
-        s.lead_box = self.inline_boxes.get(&lead_id).map(|ib| (ib.x, ib.width));
-        s.trail_box = self.inline_boxes.get(&trail_id).map(|ib| (ib.x, ib.width));
-        for (run, _) in self.runs.seek(Visit::SpanBoxRun, |max_end| max_end <= a) {
-            if run.start >= b { break; }
+        s.lead_box = inline_boxes.get(&lead_id).map(|ib| (ib.x, ib.width));
+        s.trail_box = inline_boxes.get(&trail_id).map(|ib| (ib.x, ib.width));
+        let mut scanned_inline = [u32::MAX; 4];
+        let mut scanned_len = 0usize;
+        let mut scanned_overflow: Vec<u32> = Vec::new();
+        let mut scan_run_clusters = |s: &mut FragmentScan, slot: u32| {
+            if scanned_inline[..scanned_len].contains(&slot) || scanned_overflow.contains(&slot) {
+                return;
+            }
+            if scanned_len < scanned_inline.len() {
+                scanned_inline[scanned_len] = slot;
+                scanned_len += 1;
+            } else {
+                scanned_overflow.push(slot);
+            }
+            let sr = &shaped_runs[slot as usize];
+            if sr.clusters.is_empty() { return; }
+            let lo = sr.clusters.partition_point(|c| c.max_end <= a);
+            for cl in &sr.clusters[lo..] {
+                if cl.start >= b { break; }
+                count_span_box_cluster_visit();
+                if a >= cl.end { continue; }
+                s.record_cluster(a..b, gx, cl.start..cl.end, (cl.cx, cl.adv), (cl.order, sr.rtl));
+            }
+        };
+        for (gr, _) in glyph_runs.seek(Visit::SpanBoxRun, |max_x1| max_x1 <= gx0 + 1e-3) {
+            if gr.x0 >= gx1 - 1e-3 { break; }
             count_visit(Visit::SpanBoxRun);
-            if a >= run.end { continue; }
-            s.any_min_y = s.any_min_y.min(run.ry0);
-            s.any_max_y = s.any_max_y.max(run.ry1);
-            if run.adv <= 0.0 || (run.x0 + run.adv > gx0 + 1e-3 && run.x0 < gx1 - 1e-3) {
-                s.min_y = s.min_y.min(run.ry0);
-                s.max_y = s.max_y.max(run.ry1);
-                if !run.clusters.is_empty() {
-                    let lo = run.clusters.partition_point(|c| c.max_end <= a);
-                    for cl in &run.clusters[lo..] {
-                        if cl.start >= b { break; }
-                        count_span_box_cluster_visit();
-                        if a >= cl.end { continue; }
-                        s.record_cluster(a..b, gx, cl.start..cl.end, (cl.cx, cl.adv), (cl.order, run.rtl));
-                    }
+            if gr.start >= b || a >= gr.end || gr.x1 <= gx0 + 1e-3 { continue; }
+            s.min_y = s.min_y.min(gr.ry0);
+            s.max_y = s.max_y.max(gr.ry1);
+            scan_run_clusters(&mut s, gr.run_slot);
+        }
+        for gr in zero_adv_runs.iter() {
+            count_visit(Visit::SpanBoxRun);
+            if gr.start >= b || a >= gr.end { continue; }
+            s.min_y = s.min_y.min(gr.ry0);
+            s.max_y = s.max_y.max(gr.ry1);
+            scan_run_clusters(&mut s, gr.run_slot);
+        }
+        if s.min_y > s.max_y {
+            for sr in shaped_runs.iter() {
+                if sr.start < b && a < sr.end {
+                    s.any_min_y = s.any_min_y.min(sr.any_ry0);
+                    s.any_max_y = s.any_max_y.max(sr.any_ry1);
                 }
             }
         }
@@ -225,6 +290,7 @@ fn scan_span_box_line(
     let (gx0, gx1) = gx;
     let mut s = FragmentScan::empty();
     let mut cl_order = 0u32;
+    let mut last_run: Option<(usize, f32, bool)> = None;
     for item in line.items() {
         match item {
             PositionedLayoutItem::InlineBox(ib) if ib.id == lead_id => s.lead_box = Some((ib.x, ib.width)),
@@ -232,6 +298,10 @@ fn scan_span_box_line(
             PositionedLayoutItem::GlyphRun(gr) => {
                 count_visit(Visit::SpanBoxRun);
                 let run = gr.run();
+                let run_idx = run.index();
+                if last_run.is_none_or(|(prev_idx, _, _)| prev_idx != run_idx) {
+                    last_run = Some((run_idx, gr.offset(), false));
+                }
                 let r = run.text_range();
                 if r.start < b && a < r.end {
                     let fm = run.font_metrics();
@@ -244,9 +314,13 @@ fn scan_span_box_line(
                     {
                         s.min_y = s.min_y.min(ry0);
                         s.max_y = s.max_y.max(ry1);
-                        if !is_hidden_size(run.font_size()) {
+                        if !is_hidden_size(run.font_size())
+                            && let Some((_, run_x0, scanned)) = last_run.as_mut()
+                            && !*scanned
+                        {
+                            *scanned = true;
                             let run_rtl = run.is_rtl();
-                            let mut cx = gr.offset();
+                            let mut cx = *run_x0;
                             for cl in run.visual_clusters() {
                                 count_span_box_cluster_visit();
                                 let adv = cl.advance();

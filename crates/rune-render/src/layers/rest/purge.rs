@@ -39,7 +39,7 @@ impl Renderer {
                             timeout: Some(std::time::Duration::ZERO),
                         },
                     ),
-                    Ok(wgpu::PollStatus::QueueEmpty | wgpu::PollStatus::WaitSucceeded)
+                    Ok(wgpu::PollStatus::QueueEmpty)
                 )
             });
             let _ = self.mark_damage_retained_volatile_if_confirmed_idle(gpu_idle);

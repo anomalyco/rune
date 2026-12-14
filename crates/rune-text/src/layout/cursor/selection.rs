@@ -4,7 +4,7 @@ use crate::*;
 
 use super::{
     font_newline_width, line_clusters, line_for_cursor, line_stops, line_vertical_bounds,
-    primary_x_on_line, replaced_inline_cluster, run_start_x, snap_to_cluster, trailing_affinity,
+    primary_x_on_line, replaced_inline_cluster, snap_to_cluster, trailing_affinity,
 };
 
 #[cfg(test)]
@@ -166,6 +166,41 @@ fn first_line_after(layout: &Layout<Ink>, a: usize) -> usize {
     lo
 }
 
+/// Visits every `Run` on `line` in item order together with its exact `run_start_x` (`f32`),
+/// tracking running `offset` in a single `O(R + I)` pass instead of calling Parley's `O(R)`
+/// `Cluster::visual_offset()` per run.
+fn for_each_line_run_with_x<'a>(
+    line: &parley::Line<'a, Ink>,
+    plain: bool,
+    mut f: impl FnMut(parley::Run<'a, Ink>, f32),
+) {
+    let m = line.metrics();
+    let mut offset = m.offset;
+    if plain {
+        for run in line.runs() {
+            let adv = run.advance();
+            f(run, m.inline_min_coord + offset);
+            offset += adv;
+        }
+        return;
+    }
+    let mut ib_widths = line.items().filter_map(|it| match it {
+        PositionedLayoutItem::InlineBox(ib) => Some(ib.width),
+        _ => None,
+    });
+    let mut runs = line.runs().peekable();
+    for item_idx in 0..line.len() {
+        if runs.peek().is_some_and(|r| r.index() == item_idx) {
+            let run = runs.next().unwrap();
+            let adv = run.advance();
+            f(run, m.inline_min_coord + offset);
+            offset += adv;
+        } else if let Some(w) = ib_widths.next() {
+            offset += w;
+        }
+    }
+}
+
 #[inline]
 fn finish_line_intervals(
     intervals: &mut Vec<(f64, f64, f64, f64)>,
@@ -221,18 +256,18 @@ pub(crate) fn range_boxes_unclamped(layout: &Layout<Ink>, a: usize, b: usize, pi
         if plain && a <= lr.start && lr.end <= b {
             intervals.push((start, end, line_min, line_max));
         } else {
-            for run in line.runs() {
-                if is_hidden_size(run.font_size()) { continue; }
+            for_each_line_run_with_x(&line, plain, |run, run_x| {
+                if is_hidden_size(run.font_size()) { return; }
                 let rr = run.text_range();
-                if (rr.start < rr.end && rr.end <= a) || b <= rr.start { continue; }
-                let mut cx = run_start_x(m, &run) as f64;
+                if (rr.start < rr.end && rr.end <= a) || b <= rr.start { return; }
+                let mut cx = run_x as f64;
                 for cl in run.visual_clusters() {
                     count_range_box_cluster_visit();
                     let adv = cl.advance() as f64;
                     if range.contains(&cl.text_range().start) && adv > 0.0 { intervals.push((cx, cx + adv, line_min, line_max)); }
                     cx += adv;
                 }
-            }
+            });
             for_each_pill_box_with_lookup(layout, &line, !pill_boxes, &mut pill_lookup, |ib, index, replaced_end| {
                 if let Some(end_idx) = replaced_end {
                     if index < b && a < end_idx {
@@ -308,9 +343,9 @@ impl CachedBoxLine {
         };
         let mut clusters: Vec<(usize, f64, f64)> = Vec::new();
         let (mut sorted, mut prev_bs) = (true, 0usize);
-        for run in line.runs() {
-            if is_hidden_size(run.font_size()) { continue; }
-            let mut cx = run_start_x(m, &run) as f64;
+        for_each_line_run_with_x(line, plain, |run, run_x| {
+            if is_hidden_size(run.font_size()) { return; }
+            let mut cx = run_x as f64;
             for cl in run.visual_clusters() {
                 count_range_box_cluster_visit();
                 let adv = cl.advance() as f64;
@@ -322,7 +357,7 @@ impl CachedBoxLine {
                 }
                 cx += adv;
             }
-        }
+        });
         if !sorted {
             clusters.sort_unstable_by_key(|&(bs, _, _)| bs);
         }

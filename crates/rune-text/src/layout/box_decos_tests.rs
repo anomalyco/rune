@@ -803,12 +803,41 @@ fn span_box_decorations_linear_visits_and_bit_exact_parity_across_ltr_rtl_and_bi
                 let ds = scan_span_box_line(&line, (lead_id, trail_id), a..b, gx);
                 assert_eq!(cs.lead_box.map(|(x, w)| (x.to_bits(), w.to_bits())), ds.lead_box.map(|(x, w)| (x.to_bits(), w.to_bits())));
                 assert_eq!(cs.trail_box.map(|(x, w)| (x.to_bits(), w.to_bits())), ds.trail_box.map(|(x, w)| (x.to_bits(), w.to_bits())));
-                assert_eq!((cs.min_y.to_bits(), cs.max_y.to_bits()), (ds.min_y.to_bits(), ds.max_y.to_bits()));
-                assert_eq!((cs.any_min_y.to_bits(), cs.any_max_y.to_bits()), (ds.any_min_y.to_bits(), ds.any_max_y.to_bits()));
+                let eff = |sc: &FragmentScan| if sc.min_y <= sc.max_y { (sc.min_y, sc.max_y) } else { (sc.any_min_y, sc.any_max_y) };
+                let (cy0, cy1) = eff(&cs);
+                let (dy0, dy1) = eff(&ds);
+                assert_eq!((cy0.to_bits(), cy1.to_bits()), (dy0.to_bits(), dy1.to_bits()));
                 assert_eq!((cs.frag_start, cs.frag_end), (ds.frag_start, ds.frag_end));
                 assert_eq!(cs.left_cl.map(|(x, _, b0, r)| (x.to_bits(), b0, r)), ds.left_cl.map(|(x, _, b0, r)| (x.to_bits(), b0, r)));
                 assert_eq!(cs.right_cl.map(|(x, _, b0)| (x.to_bits(), b0)), ds.right_cl.map(|(x, _, b0)| (x.to_bits(), b0)));
             }
         }
     }
+
+    // 3. One underlying shaped Run split across 100 colored spans: cluster visits stay linear (no O(S * G) duplication).
+    let color_spans: Vec<Span> = runs
+        .iter()
+        .enumerate()
+        .map(|(i, r)| Span::new(r.start as usize, r.end as usize).color(if i % 2 == 0 { OVER_C } else { UNDER_C }))
+        .collect();
+    let split_input = TextInput {
+        content: &src, spans: &color_spans, blocks: &[], code_block: crate::CodeBlockLayout::DEFAULT,
+        pills: &[], span_boxes: &runs, inline_boxes: &[], line_widgets: &[], no_wrap_ranges: &[],
+        span_styles: &[], element_features: &[], mono_tab_columns: crate::DEFAULT_MONO_TAB_COLUMNS,
+        line_height_mode: crate::LineHeightMode::Relative, text_indent: 0.0,
+        hanging_indent: crate::HangingIndent::None, line_layouts: &[], style, shape_key: None,
+        wrap_anywhere: false, pretty: false, total_fit: false, redacted: false, masked_display: false,
+        by_line: false, by_paragraph: false, dir: TextDir::Fixed(Flow::Ltr),
+    };
+    let split_layout = ts.layout_for_spec(&split_input, scale, None, Alignment::Start);
+    let _ = crate::layout::cursor::take_range_box_cluster_visits();
+    let _ = crate::layout::decorations::take_span_box_run_visits();
+    let _ = take_span_box_cluster_visits();
+    let mut split_got = Vec::new();
+    span_box_decorations(&split_layout, &runs, style.size, scale, origin, &mut split_got);
+    let split_cl = take_span_box_cluster_visits();
+    let split_runs = crate::layout::decorations::take_span_box_run_visits();
+    assert_eq!(split_got.len(), runs.len());
+    assert!(split_cl <= src.len() * 3, "split GlyphRuns must not duplicate cluster indexing, got {split_cl}");
+    assert!(split_runs <= runs.len() * 12 + 64, "split GlyphRuns must stay linear, got {split_runs}");
 }

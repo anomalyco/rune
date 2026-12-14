@@ -453,7 +453,7 @@ impl Renderer {
                         timeout: Some(std::time::Duration::ZERO),
                     },
                 ),
-                Ok(wgpu::PollStatus::QueueEmpty | wgpu::PollStatus::WaitSucceeded)
+                Ok(wgpu::PollStatus::QueueEmpty)
             )
         });
         #[cfg(target_arch = "wasm32")]

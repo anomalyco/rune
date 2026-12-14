@@ -98,10 +98,19 @@ fn plain_same_slot_reuse_tracks_whole_rows_inheritance_toggles_and_mixed_sibling
     let c1 = srt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("c1")).unwrap();
     assert!(c0.in_whole_rows() && !c1.in_whole_rows(), "child 1 must not inherit child 0's IN_WHOLE_ROWS flag");
 
+    let pair_steady = srt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("pair")).unwrap();
+    assert!(!pair_steady.rebuilt(), "steady-state pair must not rebuild");
+
     reset_plain_slot_reuse_hits();
     srt.update(|s, tx| { tx.instant(); s.second_whole = true; });
     srt.frame(2.0 / 60.0);
-    assert_eq!(plain_slot_reuse_hits(), 0, "toggling child 1's whole_rows must miss reuse");
+    let pair_after = srt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("pair")).unwrap();
+    let c0_after = srt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("c0")).unwrap();
     let c1_after = srt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("c1")).unwrap();
-    assert!(c1_after.in_whole_rows(), "child 1 must rebuild with IN_WHOLE_ROWS = true");
+    let tick_after = srt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("tick")).unwrap();
+    assert!(pair_after.rebuilt(), "toggling child 1's whole_rows must invalidate wrapper plain reuse");
+    assert!(c1_after.rebuilt() && c1_after.in_whole_rows(), "child 1 must rebuild with IN_WHOLE_ROWS = true");
+    assert!(!c0_after.rebuilt() && c0_after.in_whole_rows(), "unchanged keyed c0 reuses independently");
+    assert!(!tick_after.rebuilt(), "unchanged keyed tick reuses independently");
+    assert_eq!(plain_slot_reuse_hits(), 2, "c0 and tick must independently reuse after pair misses");
 }
