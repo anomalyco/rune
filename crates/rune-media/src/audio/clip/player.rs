@@ -1,7 +1,8 @@
 //! [`AudioClipPlayer`]: gapless, sample-accurate decoded-clip player layered on [`AudioOutput`].
 
-use super::bounds::{MAX_RATE, MIN_RATE, PlaybackCursor};
+use super::bounds::PlaybackCursor;
 use super::gain::DEFAULT_DECLICK_RAMP;
+use super::rate::{MAX_RATE, MIN_RATE};
 use super::{AudioClip, AudioClipError, AudioLoopBounds};
 use crate::audio::{
     AudioBackend, AudioEvent, AudioOutput, AudioOutputError, AudioOutputSpec, AudioOutputState,

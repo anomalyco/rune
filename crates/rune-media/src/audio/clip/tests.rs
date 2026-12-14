@@ -742,4 +742,45 @@ mod native {
         assert_eq!(cap2[479], 0.0);
         assert!(cap2[480..].iter().all(|&s| s == 0.0));
     }
+
+    #[test]
+    fn paused_zero_snap_followed_by_play_and_immediate_fade_in_ramps_from_zero() {
+        let clip = AudioClip::from_pcm_f32(48_000, 1, vec![1.0; 2_000]).unwrap();
+        let clock = TestClock::new();
+        let (mock, sink) = MockHandle::new(4);
+        // Keep the sink paused on accept-0 until both play() and set_volume_ramped() have run.
+        let spec = AudioOutputSpec::new(SampleFormat::F32, 48_000, 1);
+        let player = AudioClipPlayer::from_device(clip, spec, sink, clock.clock_fn()).unwrap();
+        player.set_looping(true);
+
+        // Paused snap to 0.0 applies synchronously, then play() + set_volume_ramped(1.0, 20ms)
+        // before the first callback must ramp cleanly from 0.0 -> 1.0 over 960 frames (not jump
+        // straight to 1.0).
+        player.set_volume(0.0);
+        player.play();
+        player.set_volume_ramped(1.0, Duration::from_millis(20));
+
+        // Park and discard any callback that might have raced between play() and set_volume_ramped
+        // (remember accepted_frames() is still 0 because default_accept_zero is true!).
+        mock.apply_live(|| {});
+        mock.accept_total(1_000, 200);
+        wait_until("1000 fade-in frames accepted", || player.position().accepted_frames() == 1_000);
+
+        let cap = mock.captured_f32();
+        assert_eq!(cap.len(), 1_000);
+        assert!(
+            cap[0] > 0.0 && cap[0] <= 1.0 / 960.0 + 1e-5,
+            "fade-in did not start from 0.0: cap[0]={}",
+            cap[0]
+        );
+        let mut prev = 0.0f32;
+        for (i, &s) in cap[..960].iter().enumerate() {
+            assert!(s >= prev, "fade-in dropped at {i}: {s} < {prev}");
+            assert!(s - prev <= 1.0 / 960.0 + 1e-5, "step too large at {i}: {}", s - prev);
+            prev = s;
+        }
+        assert!((cap[479] - 0.5).abs() < 1e-4);
+        assert!((cap[959] - 1.0).abs() < 1e-6);
+        assert!(cap[960..].iter().all(|&s| (s - 1.0).abs() < 1e-6));
+    }
 }

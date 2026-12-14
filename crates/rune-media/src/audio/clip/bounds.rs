@@ -2,46 +2,11 @@
 //! cursor ([`PlaybackCursor`]).
 
 use super::gain::GainEnvelope;
+use super::rate::{RationalPhase, compute_step_rational, gcd_u128};
 use super::{AudioClip, AudioClipError};
 use crate::audio::AudioRenderInfo;
 use std::ops::Range;
 use std::time::Duration;
-
-/// Minimum supported playback speed multiplier (matching [`Player::set_rate`](crate::Player::set_rate)).
-pub(super) const MIN_RATE: f32 = 0.01;
-/// Maximum supported playback speed multiplier (matching [`Player::set_rate`](crate::Player::set_rate)).
-pub(super) const MAX_RATE: f32 = 64.0;
-
-fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
-    while b != 0 {
-        let t = a % b;
-        a = b;
-        b = t;
-    }
-    a.max(1)
-}
-
-/// Converts any finite playback speed in `MIN_RATE..=MAX_RATE` to an exact reduced integer
-/// rational `(num, den)`. Every IEEE-754 `f32` in `0.01..=64.0` has binary exponent `>= -7`,
-/// so `rate * 2^30` is an exact integer (<= 37 bits).
-fn rate_to_rational(rate: f32) -> (u64, u64) {
-    let clamped = rate.clamp(MIN_RATE, MAX_RATE);
-    let scaled = (f64::from(clamped) * ((1u64 << 30) as f64)).round() as u64;
-    let shift = scaled.trailing_zeros().min(30);
-    ((scaled >> shift).max(1), 1u64 << (30 - shift))
-}
-
-/// Computes the exact reduced rational `(step_num, step_den)` source frames per output frame for
-/// `(clip_rate / out_sample_rate) * rate` with zero rounding error (e.g. `44_100 / 48_000` at
-/// `1.0x` reduces cleanly to `147 / 160`).
-fn compute_step_rational(clip_rate: u32, out_sample_rate: u32, rate: f32) -> (u64, u64) {
-    let out_rate = u64::from(out_sample_rate.max(1));
-    let (r_num, r_den) = rate_to_rational(rate);
-    let num = u64::from(clip_rate) * r_num;
-    let den = out_rate * r_den;
-    let g = gcd_u64(num, den);
-    ((num / g).max(1), (den / g).max(1))
-}
 
 /// Frame-accurate playable window and optional loop sub-range for an [`AudioClip`], measured in
 /// **decoded PCM frames** (`Range<u64>`).
@@ -185,7 +150,7 @@ impl ResolvedBounds {
 struct Segment {
     stream_start: u64,
     clip_start: u64,
-    clip_frac_q32: u32,
+    clip_frac: RationalPhase,
     out_sample_rate: u32,
     rate: f32,
     step_num: u64,
@@ -223,71 +188,64 @@ impl Segment {
         }
     }
 
-    /// Evaluates exact rational `(src_step, frac_q32, frac_f32)` from `self.clip_start` (including
-    /// any initial `self.clip_frac_q32`) at output `stream_frame >= self.stream_start`.
-    fn src_pos(self, stream_frame: u64) -> (u64, u32, f32) {
+    /// Evaluates exact rational `(src_step, frac_rem, frac_den)` from `self.clip_start`
+    /// (including `self.clip_frac`) at output `stream_frame >= self.stream_start`.
+    fn src_pos_raw(self, stream_frame: u64) -> (u64, u128, u128) {
         let delta = stream_frame.saturating_sub(self.stream_start);
-        if self.step_num == 1 && self.step_den == 1 && self.clip_frac_q32 == 0 {
-            return (delta, 0, 0.0);
+        if self.step_num == 1 && self.step_den == 1 && self.clip_frac.num == 0 {
+            return (delta, 0, 1);
         }
         let num = u128::from(delta).saturating_mul(u128::from(self.step_num));
         let den = u128::from(self.step_den);
-        let whole_step = num / den;
-        let rem = num % den;
-        if self.clip_frac_q32 == 0 {
-            let whole = whole_step.min(u128::from(u64::MAX)) as u64;
-            let frac_q32 = ((rem << 32) / den) as u32;
-            let frac = (rem as f64 / den as f64) as f32;
-            (whole, frac_q32, frac)
+        let (whole_step, rem) = (num / den, num % den);
+        if self.clip_frac.num == 0 {
+            (whole_step.min(u128::from(u64::MAX)) as u64, rem, den)
         } else {
-            let common_den = den << 32;
-            let frac_sum = (rem << 32) + u128::from(self.clip_frac_q32) * den;
-            let (whole_u128, frac_rem) = if frac_sum >= common_den {
-                (whole_step.saturating_add(1), frac_sum - common_den)
+            let f_den = u128::from(self.clip_frac.den);
+            let g = gcd_u128(f_den, den);
+            let lcm_den = (f_den / g) * den;
+            let frac_sum = u128::from(self.clip_frac.num) * (den / g) + rem * (f_den / g);
+            let (whole_u128, frac_rem) = if frac_sum >= lcm_den {
+                (whole_step.saturating_add(1), frac_sum - lcm_den)
             } else {
                 (whole_step, frac_sum)
             };
-            let whole = whole_u128.min(u128::from(u64::MAX)) as u64;
-            let frac_q32 = (frac_rem / den) as u32;
-            let frac = (frac_rem as f64 / common_den as f64) as f32;
-            (whole, frac_q32, frac)
+            (whole_u128.min(u128::from(u64::MAX)) as u64, frac_rem, lcm_den)
         }
     }
 
-    /// Evaluates the anchor `(clip_pos, clip_frac_q32, base_loops)` at `stream_frame`.
-    fn anchor_at(self, stream_frame: u64) -> (u64, u32, u64) {
-        let (src_step, frac_q32, _) = self.src_pos(stream_frame);
+    /// Evaluates the exact rational anchor `(clip_pos, clip_frac, base_loops)` at `stream_frame`.
+    fn anchor_at(self, stream_frame: u64) -> (u64, RationalPhase, u64) {
+        let (src_step, frac_rem, frac_den) = self.src_pos_raw(stream_frame);
         match self.map_src_step(src_step) {
-            Some((frame, loops)) => (frame, frac_q32, loops),
-            None => (self.bounds.playable_end, 0, self.base_loops),
+            Some((frame, loops)) => (frame, RationalPhase::reduced(frac_rem, frac_den), loops),
+            None => (self.bounds.playable_end, RationalPhase::ZERO, self.base_loops),
         }
     }
 
     /// Maps an output `stream_frame >= self.stream_start` to `Some((clip_frame, total_loops))`.
     fn map_stream_frame(self, stream_frame: u64) -> Option<(u64, u64)> {
-        let (src_step, _, _) = self.src_pos(stream_frame);
+        let (src_step, _, _) = self.src_pos_raw(stream_frame);
         self.map_src_step(src_step)
     }
 }
 
 fn fold_pos_for_bounds(
     mut clip_pos: u64,
-    mut clip_frac_q32: u32,
+    mut clip_frac: RationalPhase,
     old_bounds: ResolvedBounds,
     new_bounds: ResolvedBounds,
     looping: bool,
-) -> (u64, u32) {
+) -> (u64, RationalPhase) {
     let was_before_old_loop_end = clip_pos < old_bounds.loop_end;
     if clip_pos < new_bounds.playable_start || clip_pos >= new_bounds.playable_end {
         clip_pos = new_bounds.playable_start;
-        clip_frac_q32 = 0;
+        clip_frac = RationalPhase::ZERO;
     } else if looping && was_before_old_loop_end && clip_pos >= new_bounds.loop_end {
-        // Active loop was tightened below the playhead: fold immediately into the new loop
-        // body so a looping track does not unexpectedly fall through into the outro and stop.
         clip_pos = new_bounds.loop_start;
-        clip_frac_q32 = 0;
+        clip_frac = RationalPhase::ZERO;
     }
-    (clip_pos, clip_frac_q32)
+    (clip_pos, clip_frac)
 }
 
 /// Pure, steady-state zero-allocation playback cursor shared between
@@ -320,7 +278,7 @@ impl PlaybackCursor {
         let initial = Segment {
             stream_start: 0,
             clip_start: 0,
-            clip_frac_q32: 0,
+            clip_frac: RationalPhase::ZERO,
             out_sample_rate,
             rate: 1.0,
             step_num,
@@ -420,7 +378,7 @@ impl PlaybackCursor {
         self.segments.push(Segment {
             stream_start: 0,
             clip_start: clamped,
-            clip_frac_q32: 0,
+            clip_frac: RationalPhase::ZERO,
             out_sample_rate,
             rate,
             step_num,
@@ -446,7 +404,7 @@ impl PlaybackCursor {
         self.pending_rate = None;
         let stream_frame = if self.awaiting_flush { 0 } else { heard };
         let seg = self.segments[self.segment_index_for(stream_frame)];
-        let (src_step, frac_q32, _) = seg.src_pos(stream_frame);
+        let (src_step, frac_rem, frac_den) = seg.src_pos_raw(stream_frame);
         if let Some((clip_pos, base_loops)) = seg.map_src_step(src_step) {
             let cur = self.latest();
             let (step_num, step_den) =
@@ -455,7 +413,7 @@ impl PlaybackCursor {
             self.segments.push(Segment {
                 stream_start: 0,
                 clip_start: clip_pos,
-                clip_frac_q32: frac_q32,
+                clip_frac: RationalPhase::reduced(frac_rem, frac_den),
                 out_sample_rate,
                 rate,
                 step_num,
@@ -483,11 +441,11 @@ impl PlaybackCursor {
             return;
         }
         let anchor = accepted.max(latest.stream_start);
-        let (clip_start, clip_frac_q32, base_loops) = latest.anchor_at(anchor);
+        let (clip_start, clip_frac, base_loops) = latest.anchor_at(anchor);
         let (step_num, step_den) =
             compute_step_rational(self.clip_rate, latest.out_sample_rate, rate);
         self.push_segment(
-            Segment { stream_start: anchor, clip_start, clip_frac_q32, rate, step_num, step_den, base_loops, ..latest },
+            Segment { stream_start: anchor, clip_start, clip_frac, rate, step_num, step_den, base_loops, ..latest },
             heard,
         );
     }
@@ -500,7 +458,7 @@ impl PlaybackCursor {
             return;
         }
         let (raw_pos, raw_frac, base_loops) = old.anchor_at(stream_start);
-        let (clip_start, clip_frac_q32) = if latest.bounds != old.bounds {
+        let (clip_start, clip_frac) = if latest.bounds != old.bounds {
             fold_pos_for_bounds(raw_pos, raw_frac, old.bounds, latest.bounds, latest.looping)
         } else {
             (raw_pos, raw_frac)
@@ -510,7 +468,7 @@ impl PlaybackCursor {
         let next = Segment {
             stream_start,
             clip_start,
-            clip_frac_q32,
+            clip_frac,
             out_sample_rate: out_rate,
             rate,
             step_num,
@@ -535,9 +493,9 @@ impl PlaybackCursor {
             return;
         }
         let anchor = accepted.max(latest.stream_start);
-        let (clip_start, clip_frac_q32, base_loops) = latest.anchor_at(anchor);
+        let (clip_start, clip_frac, base_loops) = latest.anchor_at(anchor);
         self.push_segment(
-            Segment { stream_start: anchor, clip_start, clip_frac_q32, looping, base_loops, ..latest },
+            Segment { stream_start: anchor, clip_start, clip_frac, looping, base_loops, ..latest },
             heard,
         );
     }
@@ -554,14 +512,14 @@ impl PlaybackCursor {
         let latest = self.latest();
         let anchor = accepted.max(latest.stream_start);
         let (raw_pos, raw_frac, base_loops) = latest.anchor_at(anchor);
-        let (clip_start, clip_frac_q32) =
+        let (clip_start, clip_frac) =
             fold_pos_for_bounds(raw_pos, raw_frac, latest.bounds, resolved, latest.looping);
         self.configured = bounds;
         self.push_segment(
             Segment {
                 stream_start: anchor,
                 clip_start,
-                clip_frac_q32,
+                clip_frac,
                 bounds: resolved,
                 base_loops,
                 ..latest
@@ -669,7 +627,7 @@ impl PlaybackCursor {
         // the rolled-back `stream_start` frame so playback continues from the exact clip frame.
         let cur_idx = self.segment_index_for(stream_start);
         if self.segments[cur_idx].out_sample_rate != out_rate {
-            let (clip_start, clip_frac_q32, base_loops) =
+            let (clip_start, clip_frac, base_loops) =
                 self.segments[cur_idx].anchor_at(stream_start);
             let latest = self.latest();
             let (step_num, step_den) =
@@ -678,7 +636,7 @@ impl PlaybackCursor {
             self.segments.push(Segment {
                 stream_start,
                 clip_start,
-                clip_frac_q32,
+                clip_frac,
                 out_sample_rate: out_rate,
                 step_num,
                 step_den,
@@ -708,7 +666,7 @@ impl PlaybackCursor {
                 break;
             }
 
-            if seg.step_num == 1 && seg.step_den == 1 && seg.clip_frac_q32 == 0 {
+            if seg.step_num == 1 && seg.step_den == 1 && seg.clip_frac.num == 0 {
                 let src_step = cur_stream.saturating_sub(seg.stream_start);
                 let Some((clip_frame, _)) = seg.map_src_step(src_step) else {
                     break;
@@ -737,16 +695,17 @@ impl PlaybackCursor {
                 }
                 written += avail;
             } else {
-                let (src_step, _, frac) = seg.src_pos(cur_stream);
+                let (src_step, frac_rem, frac_den) = seg.src_pos_raw(cur_stream);
                 let Some((frame_a, _)) = seg.map_src_step(src_step) else {
                     break;
                 };
                 let dst_off = written * out_ch;
                 let a_off = (frame_a as usize) * clip_ch;
                 let a_slice = &samples[a_off..a_off + clip_ch];
-                if frac > 0.0
+                if frac_rem != 0
                     && let Some((fb, _)) = seg.map_src_step(src_step.saturating_add(1))
                 {
+                    let frac = (frac_rem as f64 / frac_den as f64) as f32;
                     let b_off = (fb as usize) * clip_ch;
                     let b_slice = &samples[b_off..b_off + clip_ch];
                     let mut interp = [0.0f32; 8];

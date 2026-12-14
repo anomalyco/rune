@@ -75,12 +75,6 @@ impl GainSegment {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct PendingGain {
-    duration: Duration,
-    immediate: bool,
-}
-
 /// Deterministic per-sample linear gain envelope indexed by monotonic output stream frame.
 ///
 /// Retains unheard gain segments strictly ahead of `heard_frames()` so pause/underrun rollbacks
@@ -92,7 +86,7 @@ pub(super) struct GainEnvelope {
     volume: f32,
     muted: bool,
     segments: Vec<GainSegment>,
-    pending: Option<PendingGain>,
+    pending: Option<Duration>,
 }
 
 impl GainEnvelope {
@@ -159,15 +153,9 @@ impl GainEnvelope {
     /// rate change during `Draining` flushes unheard device audio and restarts from the heard
     /// frame), preserving any active or queued fade seamlessly without clicking.
     pub(super) fn rebase_to_zero_from(&mut self, old_stream_frame: u64, sample_rate: u32) {
-        if let Some(pending) = self.pending.take() {
+        if let Some(duration) = self.pending.take() {
             let target = self.effective_target();
-            self.retarget_at(
-                target,
-                old_stream_frame,
-                pending.duration,
-                sample_rate,
-                pending.immediate,
-            );
+            self.retarget_at(target, old_stream_frame, duration, sample_rate);
         }
         let idx = self.segment_index_for(old_stream_frame);
         let seg = self.segments[idx];
@@ -213,9 +201,13 @@ impl GainEnvelope {
         }
     }
 
-    /// Queues a linear volume change in `0.0..=1.0` to anchor at the next render quantum's
-    /// `stream_start` (ignoring non-finite values). Pre-reserves segment capacity on the caller
-    /// thread so the render callback performs zero heap allocations.
+    /// Updates linear volume gain in `0.0..=1.0` (ignoring non-finite values).
+    ///
+    /// When `immediate` is `true` (paused / ended), applies synchronously to the active gain
+    /// envelope so a subsequent `play(); set_volume_ramped(...)` before the first callback ramps
+    /// from the snapped level rather than overwriting it. Otherwise queues the transition to
+    /// anchor at the next render quantum's `stream_start` with capacity pre-reserved on the caller
+    /// thread.
     pub(super) fn queue_volume(
         &mut self,
         volume: f32,
@@ -230,12 +222,17 @@ impl GainEnvelope {
         if self.muted {
             return;
         }
+        if immediate {
+            self.snap_to_target();
+            return;
+        }
         self.prune_before(heard);
         self.segments.reserve(1);
-        self.pending = Some(PendingGain { duration, immediate });
+        self.pending = Some(duration);
     }
 
-    /// Queues a mute/unmute transition to anchor at the next render quantum's `stream_start`.
+    /// Updates mute state, snapping synchronously when `immediate` is `true` (paused / ended) or
+    /// queueing a live transition to anchor at the next render quantum's `stream_start`.
     pub(super) fn queue_muted(
         &mut self,
         muted: bool,
@@ -247,37 +244,30 @@ impl GainEnvelope {
             return;
         }
         self.muted = muted;
+        if immediate {
+            self.snap_to_target();
+            return;
+        }
         self.prune_before(heard);
         self.segments.reserve(1);
-        self.pending = Some(PendingGain { duration, immediate });
+        self.pending = Some(duration);
     }
 
     /// Commits any queued volume/mute transition at the exact `stream_start` of the current render
     /// quantum.
     pub(super) fn apply_pending(&mut self, stream_start: u64, sample_rate: u32) {
-        let Some(pending) = self.pending.take() else {
+        let Some(duration) = self.pending.take() else {
             return;
         };
         let target = self.effective_target();
-        self.retarget_at(target, stream_start, pending.duration, sample_rate, pending.immediate);
+        self.retarget_at(target, stream_start, duration, sample_rate);
     }
 
-    fn retarget_at(
-        &mut self,
-        target: f32,
-        anchor: u64,
-        duration: Duration,
-        sample_rate: u32,
-        immediate: bool,
-    ) {
+    fn retarget_at(&mut self, target: f32, anchor: u64, duration: Duration, sample_rate: u32) {
         let idx = self.segment_index_for(anchor);
         self.segments.truncate(idx + 1);
 
-        let ramp_frames = if immediate {
-            0
-        } else {
-            duration_to_frames(duration, sample_rate)
-        };
+        let ramp_frames = duration_to_frames(duration, sample_rate);
         let next = if ramp_frames == 0 {
             GainSegment {
                 start_frame: anchor,

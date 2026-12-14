@@ -538,6 +538,17 @@ fn rational_resampling_44100_to_48000_emits_exact_160_frames_without_slip() {
     let mut out_half = [0.0f32; 400];
     assert_eq!(half.render(&clip, &mut out_half, render_info(0, 48_000, 1)), (320, false));
     assert_eq!(half.render(&clip, &mut out_half, render_info(320, 48_000, 1)), (0, true));
+
+    // Mid-clip 1x -> 2x rebase after 2 accepted frames (exact phase 1 + 67/80) must emit exact
+    // 2 + 79 = 81 frames total without Q32.32 remainder truncation to 82.
+    let mut rebased = PlaybackCursor::new(147, 44_100, 48_000);
+    let mut head = [0.0f32; 2];
+    assert_eq!(rebased.render(&clip, &mut head, render_info(0, 48_000, 1)), (2, false));
+    rebased.queue_rate(2.0, 0);
+    let mut tail = [0.0f32; 100];
+    assert_eq!(rebased.render(&clip, &mut tail, render_info(2, 48_000, 1)), (79, false));
+    assert_eq!(rebased.render(&clip, &mut tail, render_info(81, 48_000, 1)), (0, true));
+    assert_eq!(rebased.frame_position(81), 147);
 }
 
 #[test]
