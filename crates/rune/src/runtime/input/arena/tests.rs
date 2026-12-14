@@ -802,6 +802,33 @@ fn double_tap_max_duration_enforces_first_and_second_down_hold_limits() {
         out4,
         vec![ArenaOutput { member: dbl4, output: RecognizerOutput::DoubleTap { pos: (12.0, 10.0), time: 2.1 } }]
     );
+
+    // 6. Exact deadline boundary (t == deadline) rejects identically on Tick-then-Up and direct Up.
+    let mut a5_tick = GestureArena::new();
+    let d5_tick = a5_tick.add(DoubleTapRecognizer::new().with_max_duration(Some(0.20)));
+    assert!(a5_tick.dispatch(down(1, (10.0, 10.0), 0.0)).is_empty());
+    assert!(a5_tick.advance_clock(0.20).is_empty());
+    assert_eq!(a5_tick.member_status(d5_tick), Some(ArenaMemberStatus::Rejected));
+    assert!(a5_tick.dispatch(up(1, (10.0, 10.0), 0.20)).is_empty());
+
+    let mut a5_up = GestureArena::new();
+    let d5_up = a5_up.add(DoubleTapRecognizer::new().with_max_duration(Some(0.20)));
+    assert!(a5_up.dispatch(down(1, (10.0, 10.0), 0.0)).is_empty());
+    assert!(a5_up.dispatch(up(1, (10.0, 10.0), 0.20)).is_empty());
+    assert_eq!(a5_up.member_status(d5_up), Some(ArenaMemberStatus::Rejected));
+
+    let mut a6_up = GestureArena::new();
+    let tap6 = a6_up.add(TapRecognizer::exclusive());
+    let d6_up = a6_up.add(DoubleTapRecognizer::new().with_max_duration(Some(0.20)));
+    assert!(a6_up.dispatch(down(1, (10.0, 10.0), 0.0)).is_empty());
+    assert!(a6_up.dispatch(up(1, (10.0, 10.0), 0.05)).is_empty());
+    assert!(a6_up.dispatch(down(2, (10.0, 10.0), 0.15)).is_empty());
+    let exact_out = a6_up.dispatch(up(2, (10.0, 10.0), 0.35));
+    assert_eq!(
+        exact_out,
+        vec![ArenaOutput { member: tap6, output: RecognizerOutput::Tap { pos: (10.0, 10.0), time: 0.05 } }]
+    );
+    assert_eq!(a6_up.member_status(d6_up), Some(ArenaMemberStatus::Rejected));
 }
 
 #[test]

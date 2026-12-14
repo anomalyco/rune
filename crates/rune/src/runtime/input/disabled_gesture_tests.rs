@@ -123,7 +123,7 @@ fn disabled_direct_ancestor_and_aria_gate_gestures_and_bubble_to_outer() {
         );
         rt.frame(0.0);
         assert!(rt.hears_wheel(), "enabled outer still hears wheel ({mode:?})");
-        assert!(rt.has_magnify_or_rotate(100.0, 100.0), "enabled outer still claims magnify/rotate ({mode:?})");
+        assert!(rt.core().has_magnify_or_rotate(100.0, 100.0), "enabled outer still claims magnify/rotate ({mode:?})");
 
         rt.wheel_event(WheelEvent::new(0.0, -24.0).at(100.0, 100.0));
         rt.magnify_event(MagnifyEvent::new(0.25).at(100.0, 100.0));
@@ -175,7 +175,7 @@ fn disabled_direct_ancestor_and_aria_gate_gestures_and_bubble_to_outer() {
     let mut only = Runtime::new((), disabled_only, (200.0, 200.0), Env::new(true, 1.0));
     only.frame(0.0);
     assert!(!only.hears_wheel());
-    assert!(!only.has_magnify_or_rotate(100.0, 100.0));
+    assert!(!only.core().has_magnify_or_rotate(100.0, 100.0));
 }
 
 #[test]

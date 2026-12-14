@@ -455,7 +455,12 @@ impl ArenaMember for DoubleTapRecognizer {
     }
 
     fn wants_hold(&self) -> bool {
-        matches!(self.phase, DoubleTapPhase::AwaitingSecondTap { .. })
+        matches!(
+            self.phase,
+            DoubleTapPhase::FirstDown { .. }
+                | DoubleTapPhase::AwaitingSecondTap { .. }
+                | DoubleTapPhase::SecondDown { .. }
+        )
     }
 
     fn on_event(
@@ -493,7 +498,7 @@ impl ArenaMember for DoubleTapRecognizer {
                         return ArenaDecision::Pending;
                     }
                     let second = matches!(self.phase, DoubleTapPhase::SecondDown { .. });
-                    let too_slow = deadline.is_some_and(|d| ev.time > d);
+                    let too_slow = deadline.is_some_and(|d| ev.time >= d);
                     match ev.kind {
                         ArenaPointerKind::Move | ArenaPointerKind::Up
                             if out_of_slop(origin, ev.pos, self.slop) || too_slow =>
