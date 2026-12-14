@@ -58,7 +58,9 @@ impl ImageAtlas {
             && !page.touched
         {
             page.touched = true;
-            self.touched_pages.push(page_idx);
+            if self.gpu_budget_active() {
+                self.touched_pages.push(page_idx);
+            }
         }
     }
 
@@ -91,7 +93,7 @@ impl ImageAtlas {
             if !list.contains(&key.1) {
                 list.push(key.1);
             }
-        } else {
+        } else if self.gpu_budget_active() {
             self.unmanaged_slots.insert(key);
             self.unmanaged_pages.insert(page_idx);
             self.budget_pages_dirty = true;
@@ -114,7 +116,7 @@ impl ImageAtlas {
                     self.tail_slots_by_source.remove(&key.0);
                 }
             }
-        } else {
+        } else if !self.unmanaged_slots.is_empty() {
             self.unmanaged_slots.remove(&key);
             self.budget_pages_dirty = true;
         }
@@ -174,37 +176,22 @@ impl ImageAtlas {
         self.mark_page_dirty(index);
     }
 
-    /// Rebuilds only page-level O(1) indices (`free_pages`, `shown_pages`, `touched_pages`,
-    /// `shared_tail_pages`, `unmanaged_pages`, `has_cpu_page_data`) without scanning `self.slots`.
-    pub(super) fn rebuild_page_indices(&mut self) {
-        self.shared_tail_pages.clear();
-        self.free_pages.clear();
+    /// Clears budget-only page/slot indices in O(1) when GPU residency budgeting is inactive,
+    /// returning immediately when already empty without scanning `self.pages` or `self.slots`.
+    pub(super) fn clear_inactive_budget_indices(&mut self) {
+        if self.shown_pages.is_empty()
+            && self.touched_pages.is_empty()
+            && self.unmanaged_slots.is_empty()
+            && self.unmanaged_pages.is_empty()
+            && !self.budget_pages_dirty
+        {
+            return;
+        }
         self.shown_pages.clear();
         self.touched_pages.clear();
+        self.unmanaged_slots.clear();
         self.unmanaged_pages.clear();
-        self.has_cpu_page_data = false;
-        for (idx, page) in self.pages.iter().enumerate() {
-            if !page.is_active() {
-                self.free_pages.push(idx);
-                continue;
-            }
-            if !page.data().is_empty() || !page.deferred_gpu_only_releases.is_empty() {
-                self.has_cpu_page_data = true;
-            }
-            if let Some(shared) = page.shared_tail_ref() {
-                self.shared_tail_pages
-                    .insert((shared.device_key, shared.tail_page_id), idx);
-            } else if !page.is_standalone_image() && !page.is_tail_page() {
-                self.unmanaged_pages.insert(idx);
-            }
-            if page.shown {
-                self.shown_pages.push(idx);
-            }
-            if page.touched {
-                self.touched_pages.push(idx);
-            }
-        }
-        self.budget_pages_dirty = true;
+        self.budget_pages_dirty = false;
     }
 
     /// Rebuilds the O(1) source/free/shown/unmanaged indices after a full-retain maintenance pass

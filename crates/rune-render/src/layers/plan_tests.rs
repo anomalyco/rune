@@ -227,11 +227,13 @@ impl Old {
         }
     }
 
-    fn take_spare(&mut self, width: u32, height: u32, fits_budget: impl Fn(&OldHeld) -> bool, exact_fallback: impl Fn(&OldHeld) -> bool) -> Option<OldHeld> {
-        let fits = |t: &OldHeld| {
-            let size = (t.size[0], t.size[1]);
-            size.0 >= width && size.1 >= height && u64::from(size.0) * u64::from(size.1) <= 2 * u64::from(width.max(64)) * u64::from(height.max(64)) && fits_budget(t)
-        };
+    fn size_fits(size: [u32; 2], width: u32, height: u32, bucket: [u32; 2]) -> bool {
+        size[0] >= width && size[1] >= height && (size == bucket
+            || u64::from(size[0]) * u64::from(size[1]) <= 2 * u64::from(width.max(64)) * u64::from(height.max(64)))
+    }
+
+    fn take_spare(&mut self, width: u32, height: u32, bucket: [u32; 2], fits_budget: impl Fn(&OldHeld) -> bool, exact_fallback: impl Fn(&OldHeld) -> bool) -> Option<OldHeld> {
+        let fits = |t: &OldHeld| Self::size_fits(t.size, width, height, bucket) && fits_budget(t);
         let at = self.spare.iter().position(fits).or_else(|| self.spare.iter().position(exact_fallback))?;
         Some(self.spare.swap_remove(at))
     }
@@ -277,79 +279,80 @@ impl Old {
                 (show, _) => show,
             };
         }
+        // Pass 2: reserve all cache budgets and settle dispositions before slot/spare allocation.
         for index in 0..plan.len() {
-            match plan[index].show {
-                OldShow::Inline => {}
-                OldShow::Cached | OldShow::Render => continue,
-                OldShow::Hidden | OldShow::Covered => { self.release(index); continue; }
-            }
+            if !isolate || plan[index].show != OldShow::Inline { continue; }
             let additive_parent = plan[index].parent.is_some_and(|p| plan[p].blend == Blend::PlusLighter);
             let l = &mut plan[index];
-            if !isolate { self.release(index); continue; }
-            let mut bounds = l.rect;
-            let (mut width, mut height) = (bounds[2] as u32, bounds[3] as u32);
-            let mut bucket = (width.div_ceil(64) * 64, height.div_ceil(64) * 64);
+            let (width, height) = (l.rect[2] as u32, l.rect[3] as u32);
+            let bucket = [width.div_ceil(64) * 64, height.div_ceil(64) * 64];
             let mut cache_target = None;
             if let Some((node_id, sig)) = l.cache {
                 let previous = self.retained.iter().position(|t| t.cache.is_some_and(|(n, _)| n == node_id));
                 let has_contents = l.begin + 1 < l.end;
-                let needed_bytes = u64::from(bucket.0) * u64::from(bucket.1) * bpp;
-                if has_contents && bucket.0 <= max_dim && bucket.1 <= max_dim && active_cache_bytes + needed_bytes <= budget {
+                let needed_bytes = u64::from(bucket[0]) * u64::from(bucket[1]) * bpp;
+                if has_contents && bucket[0] <= max_dim && bucket[1] <= max_dim && active_cache_bytes + needed_bytes <= budget {
                     active_cache_bytes += needed_bytes;
                     active_caches += 1;
                     cache_target = Some((node_id, sig));
                     if let Some(pos) = previous {
-                        self.release(index);
-                        self.slots[index] = Some(self.retained.swap_remove(pos));
+                        let prev = &self.retained[pos];
+                        let prev_kept = if l.blur == 0.0 { u64::from(prev.size[0]) * u64::from(prev.size[1]) * bpp } else { prev.bytes() };
+                        let prev_fits = Self::size_fits(prev.size, width, height, bucket)
+                            && (prev.size == bucket || prev_kept <= needed_bytes.saturating_add(budget.saturating_sub(active_cache_bytes)));
+                        if prev_fits || self.slots[index].is_none() {
+                            self.release(index);
+                            self.slots[index] = Some(self.retained.swap_remove(pos));
+                        } else {
+                            self.retained.swap_remove(pos);
+                        }
                     } else {
                         self.trim_retained(active_cache_bytes, budget);
                     }
                 } else {
-                    if let Some(pos) = previous {
-                        self.retained.swap_remove(pos);
-                    }
+                    if let Some(pos) = previous { self.retained.swap_remove(pos); }
                     let v = l.vis;
-                    bounds = [v[0], v[1], (v[2] - v[0]).max(0.0), (v[3] - v[1]).max(0.0)];
-                    l.rect = bounds;
-                    (width, height) = (bounds[2] as u32, bounds[3] as u32);
-                    bucket = (width.div_ceil(64) * 64, height.div_ceil(64) * 64);
+                    l.rect = [v[0], v[1], (v[2] - v[0]).max(0.0), (v[3] - v[1]).max(0.0)];
                 }
             }
             let l = &mut plan[index];
             if cache_target.is_none() && l.opacity == 1.0 && l.blend == Blend::SourceOver && !additive_parent
                 && l.blur == 0.0 && l.fade[3] == 0 && l.turn.is_none() && l.hole[3] == 0.0
                 && (l.clip == NO_CLIP || (l.fade == [0; 4] && l.clip.iter().all(|v| (v - v.round()).abs() < 1e-3))) {
-                self.release(index);
                 continue;
             }
             l.show = OldShow::Render;
             l.cache_target = cache_target;
-            let (is_cached, blur) = (cache_target.is_some(), l.blur);
-            let reserved = if is_cached { u64::from(bucket.0) * u64::from(bucket.1) * bpp } else { 0 };
+        }
+        self.trim_retained(active_cache_bytes, budget);
+        // Pass 3: reconcile slots and spares against full reserved cache budget.
+        for index in 0..plan.len() {
+            match plan[index].show {
+                OldShow::Cached => continue,
+                OldShow::Hidden | OldShow::Covered | OldShow::Inline => { self.release(index); continue; }
+                OldShow::Render => {}
+            }
+            let bounds = plan[index].rect;
+            let (width, height) = (bounds[2] as u32, bounds[3] as u32);
+            let bucket = [width.div_ceil(64) * 64, height.div_ceil(64) * 64];
+            let (mut cache_target, blur) = (plan[index].cache_target, plan[index].blur);
+            let is_cached = cache_target.is_some();
+            let reserved = if is_cached { u64::from(bucket[0]) * u64::from(bucket[1]) * bpp } else { 0 };
             let max_bytes = if is_cached { reserved.saturating_add(budget.saturating_sub(active_cache_bytes)) } else { u64::MAX };
             let kept_bytes = |t: &OldHeld| if blur == 0.0 { u64::from(t.size[0]) * u64::from(t.size[1]) * bpp } else { t.bytes() };
             let fits_budget = |t: &OldHeld| !is_cached || kept_bytes(t) <= max_bytes;
-            let exact_fallback = |t: &OldHeld| is_cached && t.size == [bucket.0, bucket.1] && kept_bytes(t) > max_bytes;
-            let reused = if self.slots[index].as_ref().is_none_or(|t| {
-                let size = (t.size[0], t.size[1]);
-                size.0 < width || size.1 < height
-                    || (size != bucket && u64::from(size.0) * u64::from(size.1) > 2 * u64::from(width) * u64::from(height))
-                    || !(fits_budget(t) || exact_fallback(t))
-            }) {
+            let exact_fallback = |t: &OldHeld| is_cached && t.size == bucket && kept_bytes(t) > max_bytes;
+            let reused = if self.slots[index].as_ref().is_none_or(|t| !Self::size_fits(t.size, width, height, bucket) || !(fits_budget(t) || exact_fallback(t))) {
                 self.release(index);
-                if let Some(spare) = self.take_spare(width, height, fits_budget, exact_fallback) {
+                if let Some(spare) = self.take_spare(width, height, bucket, fits_budget, exact_fallback) {
                     self.slots[index] = Some(spare);
                     true
                 } else {
-                    self.slots[index] = Some(OldHeld::new([bucket.0, bucket.1]));
+                    self.slots[index] = Some(OldHeld::new(bucket));
                     false
                 }
-            } else {
-                true
-            };
-            let extra = if reused && is_cached {
-                self.slots[index].as_ref().map_or(0, |t| kept_bytes(t).saturating_sub(reserved))
-            } else { 0 };
+            } else { true };
+            let extra = if reused && is_cached { self.slots[index].as_ref().map_or(0, |t| kept_bytes(t).saturating_sub(reserved)) } else { 0 };
             if extra > budget.saturating_sub(active_cache_bytes) && active_caches > 1 {
                 cache_target = None;
                 plan[index].cache_target = None;
@@ -359,18 +362,12 @@ impl Old {
                 active_cache_bytes += extra;
                 self.trim_retained(active_cache_bytes, budget);
             }
-            let sigma = plan[index].blur;
-            let bounds = plan[index].rect;
             let t = self.slots[index].as_mut().unwrap();
             t.cache = cache_target;
             t.last_used = stamp;
             t.content = [bounds[2], bounds[3]];
             t.quad = plan[index].turn;
-            if sigma > 0.0 {
-                t.blur(sigma, [bounds[2], bounds[3]]);
-            } else {
-                t.blur = None;
-            }
+            if blur > 0.0 { t.blur(blur, [bounds[2], bounds[3]]); } else { t.blur = None; }
         }
         self.trim_retained(active_cache_bytes, budget);
     }
@@ -559,8 +556,7 @@ fn a_pool_view_moves_its_targets_as_a_vec_does() {
     }
 }
 
-/// A cached leaf that draws something can't be made again cheaply, so over budget dev let its kept
-/// texture go rather than borrow it; a leaf that draws nothing borrows it. Neither has a child layer.
+/// Over budget, a leaf with draws drops its cache while an empty leaf borrows its texture.
 #[test]
 fn a_cached_leaf_with_a_draw_keeps_its_place_under_the_budget() {
     let scenes = scenes();
@@ -602,9 +598,7 @@ fn isolated(w: f32, h: f32) -> Spec {
     Spec { opacity: 0.5, ..Spec::plain([0.0, 0.0, w, h], [0.0, 0.0, w, h]) }
 }
 
-/// Growing or shrinking a layer parks the replaced target in the bounded spare pool before
-/// acquiring the replacement, so returning to a previous bucket reuses it; flattening or closing
-/// still parks and reclaims its target.
+/// Resizing, flattening, or closing parks targets in the spare pool for bucket reuse.
 #[test]
 fn outgrown_and_shrunk_targets_park_before_create_within_spare_cap() {
     let (mut planner, mut pools) = (Planner::default(), Old::default());
@@ -645,8 +639,7 @@ fn outgrown_and_shrunk_targets_park_before_create_within_spare_cap() {
     assert!(pools.spare.iter().any(|t| t.size == [64, 64]));
 }
 
-/// Swapping or shifting layers in the same frame hands displaced targets directly to the later
-/// layers that need them, with no drops, no spare churn, and no unnecessary allocations.
+/// Swapping or shifting layers hands displaced targets directly to later layers without churn.
 #[test]
 fn displaced_targets_hand_off_across_swaps_and_chains() {
     let (mut planner, mut pools) = (Planner::default(), Old::default());
@@ -700,8 +693,7 @@ fn a_growing_cached_layer_parks_its_outgrown_retained_target() {
     assert!(pools.retained.is_empty());
 }
 
-/// Handing a blurred target to a later unblurred layer drops its blur scratch before the earlier
-/// slot allocates a new target.
+/// Handing a blurred target to an unblurred layer drops its blur scratch before reallocation.
 #[test]
 fn handed_off_blurred_target_unblurs_before_earlier_slot_creates() {
     let (mut planner, mut pools) = (Planner::default(), Old::default());
@@ -726,9 +718,7 @@ fn decided(scene: &[Spec], max_target: u32) -> (Vec<Disposition>, Vec<Move>) {
     (planner.dispositions.clone(), planner.moves.clone())
 }
 
-/// A layer that needs a target of its own wider or taller than the device's textures can be draws
-/// straight into its parent instead, so no texture past the limit is asked for; one up to the limit,
-/// even past what a cache may hold, still gets its target.
+/// Layers past `max_target` draw inline; layers up to `max_target` still allocate targets.
 #[test]
 fn a_target_past_the_device_limit_draws_inline() {
     let blurred = |width: f32| Spec { blur: 4.0, ..isolated(width, 64.0) };
@@ -749,8 +739,7 @@ fn a_target_past_the_device_limit_draws_inline() {
     assert!(moves.contains(&Move::Create { slot: 0, size: [4096, 64] }), "at the limit: {moves:?}");
 }
 
-/// Reopening a layer whose 64-pixel bucket is more than twice its drawn area must still reclaim
-/// its own parked target instead of refusing it and creating another.
+/// Reopening a small layer reclaims its own 64-pixel parked bucket instead of recreating it.
 #[test]
 fn reopened_layer_reclaims_exact_bucket_even_over_double_area() {
     for (w, h, bucket) in [
@@ -775,8 +764,7 @@ fn reopened_layer_reclaims_exact_bucket_even_over_double_area() {
     }
 }
 
-/// Any spare accepted by the planner must also satisfy the slot fit check on the following frame,
-/// while an oversized spare past the floored 2x area cap is still refused.
+/// Accepted spares satisfy next-frame slot fit while oversized spares past 2x cap are refused.
 #[test]
 fn claimed_spare_passes_slot_fit_on_following_frame() {
     let (mut planner, mut pools) = (Planner::default(), Old::default());
@@ -800,8 +788,7 @@ fn claimed_spare_passes_slot_fit_on_following_frame() {
     assert_eq!(pools.spare.len(), 1);
 }
 
-/// A thin layer shrinking in width keeps its target until area exceeds twice the 64-floored bounds,
-/// instead of dropping and recreating on every 64-pixel step.
+/// Shrinking a thin layer keeps its target until area exceeds twice the 64-floored bounds.
 #[test]
 fn thin_shrinking_layer_keeps_target_within_floored_area_limit() {
     let (mut planner, mut pools) = (Planner::default(), Old::default());
@@ -818,9 +805,7 @@ fn thin_shrinking_layer_keeps_target_within_floored_area_limit() {
     assert_eq!(pools.spare.len(), 3, "replaced halving targets stay parked within spare cap");
 }
 
-/// Cyclic bucket oscillation reuses parked targets with zero recreations after warm-up (including
-/// when the active and parked buckets together exceed `spare_cap`, while each fits individually),
-/// oversized resized targets drop directly, and tight cache budgets skip oversized spares.
+/// Cyclic bucket oscillation reuses spares, oversized targets drop directly, tight budgets skip oversized spares.
 #[test]
 fn cyclic_oscillation_reclaims_before_trim_and_cache_budget_guards_spares() {
     let (mut planner, mut pools) = (Planner::default(), Old::default());
@@ -847,8 +832,7 @@ fn cyclic_oscillation_reclaims_before_trim_and_cache_budget_guards_spares() {
     assert!(drop_at < create_at && !moves.iter().any(|m| matches!(m, Move::Park(_) | Move::Drop(_))));
     assert_eq!(pools.spare.len(), 2);
 
-    // SDR two-bucket oscillation: 1536x1024 <-> 1024x1536 @ 4 B/px (6 MiB + 6 MiB > 8 MiB cap).
-    // Claiming the fitting spare before LRU-trimming `parked` avoids evicting it every frame.
+    // SDR two-bucket oscillation (6 MiB + 6 MiB > 8 MiB cap) claims its spare before LRU trim.
     #[derive(Clone, Copy)] struct Sdr(Held);
     impl Describe for Sdr { fn held(&self) -> Held { self.0 } }
     let (mut slots, mut spare) = (vec![None], Vec::<Sdr>::new());
@@ -880,8 +864,7 @@ fn cyclic_oscillation_reclaims_before_trim_and_cache_budget_guards_spares() {
     assert!(planner.moves.contains(&Move::Set { slot: 0, from: Kept::Spare(0) }) && planner.moves.contains(&Move::Drop(Kept::Retained(0))), "{:?}", planner.moves);
 }
 
-/// Closing a layer target larger than `SPARE_BYTES` drops it directly instead of pushing it into
-/// the spare pool and evicting smaller warm spares.
+/// Closing a target larger than `SPARE_BYTES` drops it directly without evicting smaller spares.
 #[test]
 fn oversized_target_drops_without_evicting_smaller_spares() {
     let (mut planner, mut pools) = (Planner::default(), Old::default());

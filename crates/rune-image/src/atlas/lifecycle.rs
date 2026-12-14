@@ -79,11 +79,7 @@ impl ImageAtlas {
             }
         }
         std::mem::swap(&mut self.deferred_prev_frame, &mut self.deferred_this_frame);
-        if self.gpu_budget_active() {
-            self.rebuild_budget_indices();
-        } else {
-            self.rebuild_page_indices();
-        }
+        self.clear_inactive_budget_indices();
         self.sync_gauge();
         #[cfg(test)]
         self.slots.check_live_slots(&self.pages);
