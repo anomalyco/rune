@@ -109,13 +109,46 @@ impl RuntimeCore {
                 .any(|a| self.tree.nodes[a].growth.is_some());
             if nested || enclosing { return f32::INFINITY; }
             // `ride_from_end` already bounds pinned opening sweeps via `Stage::RideTo`; shutting or
-            // reversing a bottom-pinned fold must never cut `g.h` at `dt = 0`.
+            // reversing a bottom-pinned fold must never cut `g.h` at `dt = 0`. When an active `Keep`
+            // at or above this fold will unpin `ride_from_end` on an opening from rest, keep the
+            // viewport clip limit so the fold stops once its bottom passes the viewport edge.
             let pinned_scroll = std::iter::successors(self.tree.nodes[i].parent(), |&a| self.tree.nodes[a].parent())
                 .find(|&a| self.tree.nodes[a].scroll.is_some() && self.tree.nodes[a].scroll_axes.y())
                 .is_some_and(|a| {
-                    self.tree.nodes[a].scroll.is_some_and(|sp| sp.stick_bottom)
+                    let pinned = self.tree.nodes[a].scroll.is_some_and(|sp| sp.stick_bottom)
                         && self.scroll.scrolls.get(&self.tree.nodes[a].id)
-                            .is_some_and(|st| st.pinned() && st.slack.height() == 0.0)
+                            .is_some_and(|st| st.pinned() && st.slack.height() == 0.0);
+                    if !pinned {
+                        return false;
+                    }
+                    let opening_from_rest = self.motion.grows.get(&id)
+                        .is_none_or(|g| !g.shut() && g.lift() <= 1.0 / 64.0 && g.give.is_none());
+                    if !opening_from_rest {
+                        return true;
+                    }
+                    let viewport = &self.tree.nodes[a].path;
+                    let mut end = i + 1;
+                    while end < self.tree.nodes.len() && self.tree.nodes[end].parent().is_some_and(|p| p >= i) {
+                        end += 1;
+                    }
+                    let stack_idx = self.tree.nodes[i].parent();
+                    let held_above = self.scroll.requests.keeps().any(|k| {
+                        k.viewport == *viewport
+                            && (self.tree.nodes.iter().position(|n| n.path == k.path).is_some_and(|ki| ki < end)
+                                || k.virtual_row.as_ref().is_some_and(|(vp, key, _)| {
+                                    stack_idx.is_some_and(|c| *vp == self.tree.nodes[c].path)
+                                        && self.commit.virtuals.get(vp).is_some_and(|v| {
+                                            match (
+                                                v.index_of(key),
+                                                self.tree.nodes[i].key.as_deref().and_then(|rk| v.index_of(rk)),
+                                            ) {
+                                                (Some(ki), Some(ji)) => ki <= ji,
+                                                _ => false,
+                                            }
+                                        })
+                                }))
+                    });
+                    !held_above
                 });
             if pinned_scroll { return f32::INFINITY; }
         }

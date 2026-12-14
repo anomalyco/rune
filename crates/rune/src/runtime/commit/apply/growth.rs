@@ -441,7 +441,8 @@ impl RuntimeCore {
                     let lifted = g.lift() > 0.0;
                     if rides_from_end(g) && t > g.target + 1e-4 { reopened.push((j, g.give.is_some(), lifted)); }
                     let before = g.h;
-                    let prev_remaining = if g.shutting_fold() { (g.h - g.target).max(0.0) } else { 0.0 };
+                    let prev_delegated = (-prev_d).max(0.0) as f32;
+                    let prev_remaining = if g.shutting_fold() { (g.h - g.target).max(0.0) } else { 0.0 } + prev_delegated;
                     if (t - g.target).abs() > 1e-4
                         && !g.moving()
                         && g.paced()
@@ -461,7 +462,9 @@ impl RuntimeCore {
                         None
                     };
                     g.was_moving |= g.moving();
-                    if g.shutting_fold() { self.scroll.capture_fold_sections(nodes, j, prev_remaining, &self.scene); }
+                    if g.shutting_fold() || (nodes[j].glide.is_some() && cur_d < -0.5 && delta_d < -1e-4) {
+                        self.scroll.capture_fold_sections(nodes, j, prev_remaining, &self.scene);
+                    }
                     if let Some(header) = fold_hdr {
                         self.motion.insert_fold_header(id, header);
                     }

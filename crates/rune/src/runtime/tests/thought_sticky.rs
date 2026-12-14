@@ -154,13 +154,21 @@ fn nested_thought_follows_one_spring() {
             rt.frame(1.0 / 120.0);
             let elements = rt.elements();
             let id = |key| rt.node(&elements.iter().find(|e| e.key.as_deref() == Some(key)).unwrap().path).unwrap().id;
-            let outer = &rt.motion.grows[&id("group-row")];
+            let group_id = id("group-row");
+            let stack_id = id("stack");
+            let outer = &rt.motion.grows[&group_id];
+            let nested_deficit = rt.motion.stacks[&stack_id]
+                .nested_deficits
+                .get(&group_id)
+                .copied()
+                .unwrap_or(0.0);
+            let outer_presented_h = (f64::from(outer.h) - nested_deficit) as f32;
             let inner = &rt.motion.grows[&id("thought-row")];
-            max_nested_error = max_nested_error.max((outer.h - inner.h - 128.0).abs());
+            max_nested_error = max_nested_error.max((outer_presented_h - inner.h - 128.0).abs());
             let (h, _) = rune_motion::Spring::new(0.18, 0.0).sample(from, 0.0, to, (f + 1) as f32 / 120.0);
-            max_analytic_error = max_analytic_error.max((outer.h - h).abs());
-            max_step = max_step.max((outer.h - previous).abs());
-            previous = outer.h;
+            max_analytic_error = max_analytic_error.max((outer_presented_h - h).abs());
+            max_step = max_step.max((outer_presented_h - previous).abs());
+            previous = outer_presented_h;
         }
     }
     println!("nested-error={max_nested_error:.6} analytic-error={max_analytic_error:.6} max-step={max_step:.3}");
@@ -246,7 +254,12 @@ fn check_section_collapse(shape: CollapseShape) {
         let p = rt.tree.nodes[i].parent().unwrap();
         let outer = els.iter().find(|e| e.key.as_deref() == Some("outer-row")).unwrap();
         let a = rt.core().node_index(&outer.path).unwrap();
-        if rt.motion.grows[&rt.tree.nodes[a].id].shutting_fold() { closing_frames += 1; }
+        let outer_target_h = rt.tree.nodes[a].target[3] - rt.tree.nodes[a].target[1];
+        if rt.motion.grows[&rt.tree.nodes[a].id].shutting_fold()
+            || rt.paint.row_h_at(a) > outer_target_h + 0.5
+        {
+            closing_frames += 1;
+        }
         let section_bottom = if matches!(shape, CollapseShape::VirtualSections) {
             let v = &rt.commit.virtuals[rt.tree.nodes[p].path.as_str()];
             (f64::from(rt.scroll.sticky_frame[p][2]) - f64::from(v.taffy_before()) + (v.section_end(0).unwrap() - v.scene_origin())) as f32
