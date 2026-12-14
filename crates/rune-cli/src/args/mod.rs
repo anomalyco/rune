@@ -35,6 +35,7 @@ pub(crate) fn error_fmt(args: fmt::Arguments<'_>) -> CliError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DevMode {
     Auto,
+    Cdylib,
     Hot,
     Restart,
 }
@@ -43,10 +44,11 @@ impl DevMode {
     pub fn parse(value: &str) -> Result<Self, CliError> {
         match value {
             "auto" => Ok(Self::Auto),
+            "cdylib" => Ok(Self::Cdylib),
             "hot" => Ok(Self::Hot),
             "restart" => Ok(Self::Restart),
             other => Err(usage_fmt(format_args!(
-                "invalid --mode '{other}'; expected one of: auto, hot, restart"
+                "invalid --mode '{other}'; expected one of: auto, cdylib, hot, restart"
             ))),
         }
     }
@@ -54,6 +56,7 @@ impl DevMode {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Auto => "auto",
+            Self::Cdylib => "cdylib",
             Self::Hot => "hot",
             Self::Restart => "restart",
         }

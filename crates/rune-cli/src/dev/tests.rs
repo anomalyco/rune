@@ -55,3 +55,95 @@ fn restart_mode_takes_any_argument() {
         }
     }
 }
+
+#[test]
+fn cdylib_mode_is_preferred_on_windows_macos_and_linux_without_dx() {
+    let ready = DxStatus::Ready {
+        path: PathBuf::from("/usr/local/bin/dx"),
+        version: "dioxus 0.7.10".to_string(),
+    };
+
+    // Auto selects Cdylib on Windows, macOS, and Linux whenever a cdylib target exists — even
+    // when dx is missing and even if `hot` feature is absent.
+    for is_windows in [true, false] {
+        for has_hot in [true, false] {
+            for dx in [&DxStatus::Missing, &ready] {
+                assert_eq!(
+                    select_mode_with_cdylib(
+                        DevMode::Auto,
+                        is_windows,
+                        has_hot,
+                        Some("my_views"),
+                        dx,
+                    )
+                    .unwrap(),
+                    SelectedMode::Cdylib {
+                        lib_name: "my_views".to_string(),
+                    }
+                );
+            }
+        }
+    }
+
+    // Explicit --mode cdylib / --cdylib succeeds with a cdylib target and errors cleanly without.
+    assert_eq!(
+        select_mode_with_cdylib(
+            DevMode::Cdylib,
+            true,
+            false,
+            Some("my_views"),
+            &DxStatus::Missing,
+        )
+        .unwrap(),
+        SelectedMode::Cdylib {
+            lib_name: "my_views".to_string(),
+        }
+    );
+    let err = select_mode_with_cdylib(DevMode::Cdylib, false, true, None, &ready).unwrap_err();
+    assert!(err.message.contains("cdylib"), "{}", err.message);
+
+    // Without a cdylib target, Auto falls back cleanly to Hot (macOS/Linux + dx) or Restart.
+    assert_eq!(
+        select_mode_with_cdylib(DevMode::Auto, false, true, None, &ready).unwrap(),
+        SelectedMode::Hot {
+            dx_path: PathBuf::from("/usr/local/bin/dx"),
+            windows_opt_in_notice: false,
+        }
+    );
+    assert!(matches!(
+        select_mode_with_cdylib(DevMode::Auto, false, true, None, &DxStatus::Missing).unwrap(),
+        SelectedMode::Restart { reason: Some(_) }
+    ));
+    assert!(matches!(
+        select_mode_with_cdylib(DevMode::Auto, true, true, None, &ready).unwrap(),
+        SelectedMode::Restart { reason: Some(_) }
+    ));
+}
+
+#[test]
+fn cdylib_mode_preserves_arbitrary_app_args_and_cli_flags_parse() {
+    let cdylib = SelectedMode::Cdylib {
+        lib_name: "my_views".to_string(),
+    };
+    let args = svec(&["--title", "two words", ""]);
+    for requested in [DevMode::Auto, DevMode::Cdylib] {
+        assert_eq!(
+            fit_app_args(cdylib.clone(), requested, &args),
+            Ok(cdylib.clone())
+        );
+    }
+
+    let parsed_flag = crate::args::parse(&svec(&["rune", "dev", "--cdylib"])).unwrap();
+    match parsed_flag {
+        crate::args::Command::Dev(dev) => assert_eq!(dev.mode, Some(DevMode::Cdylib)),
+        other => panic!("expected Dev, got {other:?}"),
+    }
+
+    let parsed_mode = crate::args::parse(&svec(&["rune", "dev", "--mode", "cdylib"])).unwrap();
+    match parsed_mode {
+        crate::args::Command::Dev(dev) => assert_eq!(dev.mode, Some(DevMode::Cdylib)),
+        other => panic!("expected Dev, got {other:?}"),
+    }
+
+    assert!(crate::args::parse(&svec(&["rune", "dev", "--cdylib=true"])).is_err());
+}

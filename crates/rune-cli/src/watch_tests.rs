@@ -2,7 +2,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use super::{FileCache, is_ignored_file, scan_sources, walk_files};
+use super::{
+    FileCache, dedup_watch_roots, is_ignored_event_path, is_ignored_file, scan_sources,
+    walk_files,
+};
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -123,5 +126,85 @@ fn scan_sources_skips_direct_git_pointer_file_entries() {
     assert_eq!(
         snap.keys().cloned().collect::<Vec<_>>(),
         vec!["external/src/main.rs"]
+    );
+}
+
+#[test]
+fn is_ignored_event_path_skips_build_and_vcs_dirs_relative_to_roots() {
+    let root = PathBuf::from("/tmp/target/my-app");
+    let roots = vec![root.clone()];
+
+    // A root that happens to sit under a `target` parent directory is NOT ignored.
+    assert!(!is_ignored_event_path(&root.join("src/view.rs"), &roots));
+    assert!(!is_ignored_event_path(&root.join("Cargo.toml"), &roots));
+
+    // Nested skipped directories inside the root ARE ignored.
+    assert!(is_ignored_event_path(
+        &root.join("target/debug/my_app.dll"),
+        &roots
+    ));
+    assert!(is_ignored_event_path(&root.join(".git/index"), &roots));
+    assert!(is_ignored_event_path(
+        &root.join("node_modules/pkg/index.js"),
+        &roots
+    ));
+    assert!(is_ignored_event_path(&root.join(".env.local"), &roots));
+    assert!(is_ignored_event_path(&root.join("certs/dev.key"), &roots));
+}
+
+#[test]
+fn dedup_watch_roots_drops_nested_duplicates() {
+    let roots = vec![
+        PathBuf::from("/ws/crates/app"),
+        PathBuf::from("/ws"),
+        PathBuf::from("/ws/crates/app"),
+        PathBuf::from("/other/dep"),
+    ];
+    let deduped = dedup_watch_roots(&roots);
+    assert_eq!(
+        deduped,
+        vec![PathBuf::from("/ws"), PathBuf::from("/other/dep")]
+    );
+}
+
+#[test]
+fn file_watcher_coalesces_writes_without_120ms_poll_delay() {
+    use std::time::Duration;
+
+    use super::{FileWatcher, SETTLE_WINDOW, WatchWait};
+
+    assert!(SETTLE_WINDOW >= Duration::from_millis(5));
+    assert!(SETTLE_WINDOW <= Duration::from_millis(10));
+
+    let tmp = TempDir::new("event-watch");
+    let root = tmp.path().to_path_buf();
+    fs::create_dir_all(root.join("src")).unwrap();
+    let target_file = root.join("src/view.rs");
+    fs::write(&target_file, "pub fn view() -> u32 { 1 }\n").unwrap();
+
+    let watcher = FileWatcher::from_roots(&[root.clone()], &[]);
+    // Drain any initial FSEvents startup burst on macOS before checking idle timeout.
+    if watcher.is_event_driven() {
+        let _ = watcher.wait_for_change(Duration::from_millis(20));
+        assert_eq!(
+            watcher.wait_for_change(Duration::from_millis(25)),
+            WatchWait::Timeout
+        );
+    }
+
+    let writer_path = target_file.clone();
+    let handle = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(15));
+        fs::write(&writer_path, "pub fn view() -> u32 { 2 }\n").unwrap();
+        // Rapid second write within the settle window should coalesce.
+        fs::write(&writer_path, "pub fn view() -> u32 { 3 }\n").unwrap();
+    });
+
+    let wait = watcher.wait_for_change(Duration::from_secs(2));
+    handle.join().unwrap();
+    assert_eq!(wait, WatchWait::Changed);
+    assert_eq!(
+        fs::read_to_string(&target_file).unwrap(),
+        "pub fn view() -> u32 { 3 }\n"
     );
 }

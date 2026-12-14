@@ -4,7 +4,10 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::time::{Duration, Instant, SystemTime};
+
+use notify::{RecursiveMode, Watcher};
 
 const SKIP_DIRS: &[&str] = &["target", ".git", "__pycache__", "node_modules"];
 
@@ -210,6 +213,203 @@ pub fn scan_sources(
         .collect();
     cache.entries = next_entries;
     Ok(snapshot)
+}
+
+
+/// Quiet write-settle window after the first filesystem event before scanning, coalescing
+/// editor temp-file + rename bursts into a single reload.
+pub const SETTLE_WINDOW: Duration = Duration::from_millis(8);
+
+/// Maximum time a continuous burst of filesystem events may defer a reload.
+pub const MAX_COALESCE: Duration = Duration::from_millis(60);
+
+/// Fast adaptive poll interval used only when an OS file watcher cannot be registered
+/// (for example when Linux inotify watch limits are exhausted).
+pub const FALLBACK_POLL_INTERVAL: Duration = Duration::from_millis(15);
+
+/// Blocking wait slice used while idle so dev loops can check child process liveness without
+/// walking directories or statting files.
+pub const IDLE_LIVENESS_INTERVAL: Duration = Duration::from_millis(50);
+
+/// Host-only monotonic clock helper (`rune-cli` does not depend on `rune-core`).
+#[allow(clippy::disallowed_methods)]
+fn monotonic_now() -> Instant {
+    Instant::now()
+}
+
+/// Outcome of waiting for filesystem changes via [`FileWatcher::wait_for_change`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WatchWait {
+    /// At least one relevant filesystem event arrived (or the polling fallback slice elapsed).
+    Changed,
+    /// No relevant filesystem event arrived before the wait deadline expired.
+    Timeout,
+}
+
+/// Returns `true` when an OS filesystem event path points inside a skipped build/VCS directory
+/// (`target`, `.git`, `__pycache__`, `node_modules`) relative to `roots`, or matches
+/// [`is_ignored_file`].
+pub fn is_ignored_event_path(path: &Path, roots: &[PathBuf]) -> bool {
+    if is_ignored_file(path) {
+        return true;
+    }
+    let rel = roots
+        .iter()
+        .find_map(|root| path.strip_prefix(root).ok())
+        .unwrap_or(path);
+    rel.components().any(|comp| {
+        matches!(
+            comp,
+            std::path::Component::Normal(name)
+                if name.to_str().is_some_and(|s| SKIP_DIRS.contains(&s))
+        )
+    })
+}
+
+/// Deduplicates recursive watch roots by dropping paths already covered by an ancestor root.
+pub fn dedup_watch_roots(roots: &[PathBuf]) -> Vec<PathBuf> {
+    let mut unique: Vec<PathBuf> = Vec::with_capacity(roots.len());
+    for root in roots {
+        if !unique.contains(root) {
+            unique.push(root.clone());
+        }
+    }
+    unique.sort_by_key(|p| p.components().count());
+    let mut kept: Vec<PathBuf> = Vec::with_capacity(unique.len());
+    for root in unique {
+        if !kept.iter().any(|ancestor| root.starts_with(ancestor)) {
+            kept.push(root);
+        }
+    }
+    kept
+}
+
+enum WatchBackend {
+    Notify {
+        _watcher: notify::RecommendedWatcher,
+        rx: Receiver<()>,
+    },
+    Polling,
+}
+
+/// Event-driven filesystem watcher with an 8 ms write-settle coalesce window and an automatic
+/// 15 ms adaptive polling fallback when OS watch registration fails.
+pub struct FileWatcher {
+    backend: WatchBackend,
+}
+
+impl FileWatcher {
+    /// Starts watching `recursive_roots` recursively and `non_recursive_roots` at top level.
+    ///
+    /// Falls back cleanly to [`FALLBACK_POLL_INTERVAL`] polling if the OS watcher cannot be
+    /// initialized or cannot watch all requested roots.
+    pub fn from_roots(recursive_roots: &[PathBuf], non_recursive_roots: &[PathBuf]) -> Self {
+        let recursive = dedup_watch_roots(recursive_roots);
+        let non_recursive: Vec<PathBuf> = non_recursive_roots
+            .iter()
+            .filter(|dir| !recursive.iter().any(|r| dir.starts_with(r)))
+            .cloned()
+            .collect();
+
+        if recursive.is_empty() && non_recursive.is_empty() {
+            return Self {
+                backend: WatchBackend::Polling,
+            };
+        }
+
+        let mut all_roots = Vec::with_capacity(recursive.len() + non_recursive.len());
+        all_roots.extend(recursive.iter().cloned());
+        all_roots.extend(non_recursive.iter().cloned());
+
+        let (tx, rx) = mpsc::channel::<()>();
+        let filter_roots = all_roots;
+        let watcher_res =
+            notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+                let Ok(event) = event else { return };
+                if !event.kind.is_modify() && !event.kind.is_create() && !event.kind.is_remove() {
+                    return;
+                }
+                if !event.paths.is_empty()
+                    && event
+                        .paths
+                        .iter()
+                        .all(|p| is_ignored_event_path(p, &filter_roots))
+                {
+                    return;
+                }
+                tx.send(()).ok();
+            });
+
+        let Ok(mut watcher) = watcher_res else {
+            return Self {
+                backend: WatchBackend::Polling,
+            };
+        };
+
+        let mut watched_any = false;
+        for dir in &recursive {
+            if dir.is_dir() && watcher.watch(dir, RecursiveMode::Recursive).is_ok() {
+                watched_any = true;
+            }
+        }
+        for dir in &non_recursive {
+            if dir.is_dir() && watcher.watch(dir, RecursiveMode::NonRecursive).is_ok() {
+                watched_any = true;
+            }
+        }
+
+        if !watched_any {
+            return Self {
+                backend: WatchBackend::Polling,
+            };
+        }
+
+        Self {
+            backend: WatchBackend::Notify {
+                _watcher: watcher,
+                rx,
+            },
+        }
+    }
+
+    /// Returns `true` when backed by an OS event watcher rather than the polling fallback.
+    pub fn is_event_driven(&self) -> bool {
+        matches!(self.backend, WatchBackend::Notify { .. })
+    }
+
+    /// Waits up to `max_wait` for a filesystem event. When an event arrives, drains subsequent
+    /// burst events until [`SETTLE_WINDOW`] of quiet elapses (capped at [`MAX_COALESCE`]).
+    pub fn wait_for_change(&self, max_wait: Duration) -> WatchWait {
+        match &self.backend {
+            WatchBackend::Notify { rx, .. } => match rx.recv_timeout(max_wait) {
+                Ok(()) => {
+                    let burst_start = monotonic_now();
+                    loop {
+                        let remaining = MAX_COALESCE.saturating_sub(burst_start.elapsed());
+                        if remaining.is_zero() {
+                            break;
+                        }
+                        match rx.recv_timeout(SETTLE_WINDOW.min(remaining)) {
+                            Ok(()) => continue,
+                            Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => {
+                                break;
+                            }
+                        }
+                    }
+                    WatchWait::Changed
+                }
+                Err(RecvTimeoutError::Timeout) => WatchWait::Timeout,
+                Err(RecvTimeoutError::Disconnected) => {
+                    std::thread::sleep(max_wait.min(FALLBACK_POLL_INTERVAL));
+                    WatchWait::Changed
+                }
+            },
+            WatchBackend::Polling => {
+                std::thread::sleep(max_wait.min(FALLBACK_POLL_INTERVAL));
+                WatchWait::Changed
+            }
+        }
+    }
 }
 
 #[cfg(test)]
