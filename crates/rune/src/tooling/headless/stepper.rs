@@ -8,9 +8,9 @@ use crate::render::Gpu;
 
 use super::rgba::HeadlessStepperConfig;
 
-#[cfg(any(feature = "tooling", feature = "devtools", debug_assertions, test))]
+#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
 use std::{cell::RefCell, rc::Rc, time::Duration};
-#[cfg(any(feature = "tooling", feature = "devtools", debug_assertions, test))]
+#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
 use crate::{
     compose::Compositor,
     el::Tx,
@@ -21,14 +21,14 @@ use crate::{
     runtime::{Env, Runtime},
     tooling::{CaptureEncode, FrameSink},
 };
-#[cfg(any(feature = "tooling", feature = "devtools", debug_assertions, test))]
+#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
 use super::{
     HeadlessWake,
     gpu_sink::{CapturePlan, GpuSinkDriver, resolve_capture_plan},
     rgba::{HeadlessPixelFormat, LinearRgbaFrame, RgbaFrame},
     timings::{PassTimings, StageAccumulator},
 };
-#[cfg(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "devtools", debug_assertions, test)))]
+#[cfg(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test)))]
 use super::timings::GpuTimer;
 
 /// Pull-based deterministic headless frame stepper with synchronous raw RGBA readback and
@@ -39,7 +39,7 @@ use super::timings::GpuTimer;
 /// harnesses, and deterministic performance benchmarks can step frames explicitly, settle pending
 /// layout and async work, read uncompressed RGBA pixels without PNG/JPEG compression, and inspect
 /// or export [`PassTimings`] as JSON.
-#[cfg(any(feature = "tooling", feature = "devtools", debug_assertions, test))]
+#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
 pub struct HeadlessStepper<S: 'static> {
     rt: Box<Runtime<S>>,
     shared: Arc<crate::app::Shared<S>>,
@@ -83,7 +83,7 @@ pub struct HeadlessStepper<S: 'static> {
     pub(super) record_history: bool,
 }
 
-#[cfg(any(feature = "tooling", feature = "devtools", debug_assertions, test))]
+#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
 impl<S: 'static> Drop for HeadlessStepper<S> {
     fn drop(&mut self) {
         core::drop_sinks_core(
@@ -118,25 +118,25 @@ impl<S: 'static> App<S> {
     }
 }
 
-#[cfg(any(feature = "tooling", feature = "devtools", debug_assertions, test))]
+#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
 #[path = "stepper/core.rs"]
 mod core;
-#[cfg(any(feature = "tooling", feature = "devtools", debug_assertions, test))]
+#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
 #[path = "stepper/frame.rs"]
 mod frame;
-#[cfg(any(feature = "tooling", feature = "devtools", debug_assertions, test))]
+#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
 #[path = "stepper/render.rs"]
 mod render;
 #[cfg(test)]
 #[path = "stepper/sinks_tests.rs"]
 mod sinks_tests;
-#[cfg(not(any(feature = "tooling", feature = "devtools", debug_assertions, test)))]
+#[cfg(not(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test)))]
 #[path = "stepper/stub.rs"]
 mod stub;
-#[cfg(not(any(feature = "tooling", feature = "devtools", debug_assertions, test)))]
+#[cfg(not(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test)))]
 pub use stub::HeadlessStepper;
 
-#[cfg(any(feature = "tooling", feature = "devtools", debug_assertions, test))]
+#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
 impl<S: 'static> HeadlessStepper<S> {
     /// Creates a new deterministic headless stepper, using the app's [`App::with_gpu`] device if
     /// installed or creating a fresh headless [`Gpu`] device.
@@ -540,7 +540,7 @@ impl<S: 'static> HeadlessStepper<S> {
     }
 }
 
-#[cfg(any(feature = "tooling", feature = "devtools", debug_assertions, test))]
+#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
 pub(super) fn resolve_stepper_capture_plan(
     driver: Option<&GpuSinkDriver>,
     pixel_format: HeadlessPixelFormat,
@@ -573,37 +573,37 @@ pub(super) fn resolve_stepper_capture_plan(
 }
 
 // Error text for the per-frame entry points, outlined so their hot paths stay small.
-#[cfg(any(feature = "tooling", feature = "devtools", debug_assertions, test))]
+#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
 #[cold]
 #[inline(never)]
 pub(super) fn bad_viewport(size: (f32, f32)) -> String {
     format!("headless stepper viewport size must be finite and positive, got ({}, {})", size.0, size.1)
 }
-#[cfg(any(feature = "tooling", feature = "devtools", debug_assertions, test))]
+#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
 #[cold]
 #[inline(never)]
 fn bad_step_dt(dt: f64) -> String {
     format!("step_by dt must be finite and non-negative, got {dt}")
 }
-#[cfg(any(feature = "tooling", feature = "devtools", debug_assertions, test))]
+#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
 #[cold]
 #[inline(never)]
 fn seek_back_frame(from: u64, to: u64) -> String {
     format!("cannot seek backward from frame {from} to frame {to}")
 }
-#[cfg(any(feature = "tooling", feature = "devtools", debug_assertions, test))]
+#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
 #[cold]
 #[inline(never)]
 fn bad_seek_time(t: f64) -> String {
     format!("seek_to_time target must be finite and non-negative, got {t}")
 }
-#[cfg(any(feature = "tooling", feature = "devtools", debug_assertions, test))]
+#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
 #[cold]
 #[inline(never)]
 fn seek_back_time(from: f64, to: f64) -> String {
     format!("cannot seek backward from {from:.6}s to {to:.6}s")
 }
-#[cfg(any(feature = "tooling", feature = "devtools", debug_assertions, test))]
+#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
 #[cold]
 #[inline(never)]
 pub(super) fn bad_resize(size: (f32, f32), scale: f32) -> String {

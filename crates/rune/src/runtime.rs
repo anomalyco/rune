@@ -107,7 +107,7 @@ pub(crate) use paint::build::drag_preview::PreparedDragPreview;
 pub(crate) use paint::HostDotCycleDraw;
 pub use paint::ScaledPaint;
 pub use paint::{CaretKind, FrameSnapshot, PaintCluster, PaintCommand, PaintTextRun, RoundedBox, SnapshotFrame, UnsupportedPaint};
-#[cfg(any(feature = "devtools", debug_assertions, test))]
+#[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
 mod paint_probe;
 pub(crate) mod panic_recovery;
 mod pick;
@@ -597,7 +597,7 @@ impl<S: 'static> Runtime<S> {
     }
 
     /// Attaches a live playground to this runtime and keeps `has_playground` in sync.
-    #[cfg_attr(not(any(feature = "devtools", debug_assertions, test)), allow(dead_code))]
+    #[cfg_attr(not(any(feature = "devtools", all(debug_assertions, feature = "json"), test)), allow(dead_code))]
     pub(crate) fn attach_playground(&mut self, live: crate::playground::Live<S>) {
         self.hooks.playground = Some(Box::new(live));
         self.tree.attach_playground();

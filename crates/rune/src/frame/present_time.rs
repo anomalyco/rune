@@ -200,6 +200,7 @@ impl Presents {
 }
 
 /// Percentiles of a sample, nearest rank, selected in O(n) without a full sort.
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Spread {
     pub p50: f64,
@@ -207,6 +208,7 @@ pub(crate) struct Spread {
     pub max: f64,
 }
 
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 impl Spread {
     fn of(mut values: Vec<f64>) -> Option<Spread> {
         let n = values.len();
@@ -219,6 +221,7 @@ impl Spread {
 }
 
 /// Present cadence over a trace.
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Summary {
     pub hz: f64,
@@ -237,8 +240,10 @@ pub(crate) struct Summary {
     pub lag: Option<Spread>,
 }
 
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 pub(crate) const BUNCHED_MS: f64 = 2.0;
 
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 impl Summary {
     /// Summarizes a trace's text. `None` for traces without present times, including every
     /// trace written before they existed.
@@ -272,6 +277,7 @@ impl Summary {
     }
 }
 
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 impl std::fmt::Display for Summary {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         struct OptSpread(Option<Spread>);

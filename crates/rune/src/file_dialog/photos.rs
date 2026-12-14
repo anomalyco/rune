@@ -155,6 +155,7 @@ impl PhotoPickerOptions {
         self.selection_limit.is_none_or(|n| n.get() > 1)
     }
 
+    #[cfg(any(feature = "json", target_arch = "wasm32", test))]
     pub(crate) fn to_json(&self) -> serde_json::Value {
         let mut v = serde_json::json!({
             "kind": "photos",

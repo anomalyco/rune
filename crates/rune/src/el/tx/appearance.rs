@@ -54,7 +54,7 @@ impl Tx {
 
     /// Record this window's presented frames into `rewind` from the next frame, or stop with
     /// `None` (see [`crate::rewind`]). Nothing records until a handler asks.
-    #[cfg(any(feature = "devtools", debug_assertions, test))]
+    #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
     pub fn record_rewind(&mut self, rewind: Option<&crate::rewind::Rewind>) {
         self.cold_mut().rewind = Some(rewind.cloned());
     }

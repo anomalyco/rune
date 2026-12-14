@@ -48,7 +48,7 @@ impl QuitDecisionCallback {
         self.0.take()
     }
 
-    #[cfg_attr(not(any(target_arch = "wasm32", feature = "tooling", debug_assertions, test)), allow(dead_code))]
+    #[cfg_attr(not(any(target_arch = "wasm32", feature = "tooling", all(debug_assertions, feature = "json"), test)), allow(dead_code))]
     pub(crate) fn resolve(mut self, allow: bool) {
         if let Some(f) = self.0.take() {
             f(allow);

@@ -99,9 +99,18 @@ mod geometry;
 #[path = "overlay/gpu_loss.rs"]
 mod gpu_loss;
 mod handle;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    any(
+        feature = "tooling",
+        feature = "devtools",
+        feature = "hot",
+        all(debug_assertions, feature = "json"),
+        test
+    )
+))]
 #[cfg_attr(
-    not(any(feature = "tooling", debug_assertions)),
+    not(any(feature = "tooling", all(debug_assertions, feature = "json"))),
     allow(dead_code, unused_imports)
 )]
 #[path = "overlay/headless.rs"]
@@ -232,7 +241,7 @@ pub(crate) trait PendingOverlay: AnyHost {
     fn set_gpu_loss_latch(&mut self, latch: Option<Arc<crate::render::loss_latch::GpuLossLatch>>);
     #[cfg_attr(any(target_os = "android", target_os = "ios"), allow(dead_code))]
     fn opens_at_launch(&self) -> bool;
-    #[cfg_attr(not(any(feature = "tooling", debug_assertions)), allow(dead_code))]
+    #[cfg_attr(not(any(feature = "tooling", all(debug_assertions, feature = "json"))), allow(dead_code))]
     fn into_overlay_host(self: Box<Self>) -> OverlayHost;
     #[cfg(test)]
     fn font_smoothing(&self) -> crate::FontSmoothing;

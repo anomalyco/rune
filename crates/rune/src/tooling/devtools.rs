@@ -145,14 +145,6 @@ pub(crate) mod playground {
         None
     }
 
-    #[inline(always)]
-    pub(crate) fn manifest<S: 'static>(
-        pg: Playground<S>,
-        _: &crate::AppSpec<S>,
-    ) -> serde_json::Value {
-        match pg.0 {}
-    }
-
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn arg(argv: &[String], i: &mut usize) -> Option<String> {
         let name = argv.get(*i + 1).filter(|v| !v.starts_with("--")).cloned();

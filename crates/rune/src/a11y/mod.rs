@@ -36,6 +36,7 @@ mod covered_tests;
 mod current_tests;
 #[cfg(test)]
 mod custom_actions_tests;
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 pub(crate) mod dump;
 #[cfg(test)]
 mod dump_tests;
