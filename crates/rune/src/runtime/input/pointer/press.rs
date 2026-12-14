@@ -271,8 +271,11 @@ impl RuntimeCore {
             self.pointer.clear_press_clicks();
             self.host.titlebar.other_press();
             if !touch {
-                let focus_ti = self.textbox_input(ti).unwrap_or(ti);
-                self.apply_press_focus(focus_ti, x, y, false);
+                if let Some(tb) = self.textbox_input(ti) {
+                    self.frame.queue.push(Action::FocusControl(self.tree.nodes[tb].path.to_string()));
+                } else {
+                    self.apply_press_focus(ti, x, y, false);
+                }
                 if prev_pos.is_some_and(|p| p != (x, y)) { self.refresh_hover(x, y); }
             }
             return true;
