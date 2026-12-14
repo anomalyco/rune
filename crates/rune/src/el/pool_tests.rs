@@ -198,18 +198,23 @@ fn shared_text_spec_and_handlers_are_never_mutated_or_recycled_while_shared() {
     let original = text("shared-content")
         .color(accent)
         .wrap()
-        .truncate()
         .on_press(TxHandler::any(|_| {}))
         .cursor(Cursor::Pointer)
         .press_scale(0.95);
     let cloned = original.clone();
 
+    // Test `truncate()` separately since `El::truncate` intentionally clears `wrap`.
+    let truncated = text("shared-truncated").truncate();
+    let truncated_clone = truncated.clone();
+
     assert_eq!(original.text.as_ref().unwrap().strong_count(), 2);
     assert_eq!(original.handlers.strong_count(), 2);
+    assert_eq!(truncated.text.as_ref().unwrap().strong_count(), 2);
 
     // Dropping one shared handle must NOT mutate or park either `SharedBox<TextSpec>` or
     // `Cold<Handlers>`.
     drop(original);
+    drop(truncated);
     assert_eq!(pool::text_spec_pool_len(), 0, "shared TextSpec must not be recycled");
     assert_eq!(pool::handlers_pool_len(), 0, "shared Handlers must not be recycled");
 
@@ -217,32 +222,50 @@ fn shared_text_spec_and_handlers_are_never_mutated_or_recycled_while_shared() {
     assert_eq!(spec.content, "shared-content");
     assert_eq!(spec.color, accent);
     assert!(spec.wrap);
-    assert!(spec.truncate);
+    assert!(!spec.truncate);
     assert_eq!(cloned.text.as_ref().unwrap().strong_count(), 1);
     assert!(cloned.handlers.on_press.is_some());
     assert_eq!(cloned.handlers.cursor, Some(Cursor::Pointer));
     assert_eq!(cloned.handlers.press_scale, Some(0.95));
     assert_eq!(cloned.handlers.strong_count(), 1);
 
-    // Dropping the final unique owner recycles both allocations cleanly.
+    let trunc_spec = truncated_clone.text.as_deref().unwrap();
+    assert_eq!(trunc_spec.content, "shared-truncated");
+    assert!(trunc_spec.truncate);
+    assert!(!trunc_spec.wrap);
+    assert_eq!(truncated_clone.text.as_ref().unwrap().strong_count(), 1);
+
+    // Dropping the final unique owners recycles the allocations cleanly.
     drop(cloned);
-    assert_eq!(pool::text_spec_pool_len(), 1);
+    drop(truncated_clone);
+    assert_eq!(pool::text_spec_pool_len(), 2);
     assert_eq!(pool::handlers_pool_len(), 1);
 
-    // Reusing the recycled slots must expose pristine default fields with zero leaked state.
+    // Reusing both recycled TextSpec slots and the recycled Handlers slot must expose pristine
+    // default fields with zero leaked state.
     let fresh = text("clean").on_hover(|_: &mut ()| {});
-    let fresh_spec = fresh.text.as_deref().unwrap();
-    assert_eq!(fresh_spec.content, "clean");
-    assert_eq!(fresh_spec.color, Color::WHITE);
-    assert!(!fresh_spec.wrap);
-    assert!(!fresh_spec.truncate);
-    assert!(fresh_spec.exact_lines);
-    assert_eq!(fresh_spec.reveal, -1.0);
+    let fresh2 = text("clean2");
+    for (el, expected) in [(&fresh, "clean"), (&fresh2, "clean2")] {
+        let fresh_spec = el.text.as_deref().unwrap();
+        assert_eq!(fresh_spec.content, expected);
+        assert_eq!(fresh_spec.color, Color::WHITE);
+        assert!(!fresh_spec.wrap);
+        assert!(!fresh_spec.truncate);
+        assert!(fresh_spec.exact_lines);
+        assert_eq!(fresh_spec.reveal, -1.0);
+    }
     assert!(fresh.handlers.on_press.is_none());
     assert!(fresh.handlers.cursor.is_none());
     assert!(fresh.handlers.press_scale.is_none());
     assert!(fresh.handlers.on_hover.is_some());
-    drop(fresh);
+    drop((fresh, fresh2));
+
+    // Generic `SharedBox<T: Clone>` remains backward-compatible and extracts uniquely-owned values
+    // via zero-copy `into_inner`.
+    let owned_str = String::from("zero-copy-shared-box-payload-exceeding-sso");
+    let raw_ptr = owned_str.as_ptr();
+    let extracted = SharedBox::new(owned_str).into_inner();
+    assert_eq!(extracted.as_ptr(), raw_ptr, "unique SharedBox::into_inner must move without cloning");
 
     // Shared `MemoCache` subtree keeps its `SharedBox<TextSpec>` and `Cold<Handlers>` intact across
     // repeated commits and idle rest.

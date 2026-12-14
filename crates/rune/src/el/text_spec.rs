@@ -479,18 +479,6 @@ impl TextSpec {
     }
 }
 
-impl crate::cold::SharedPool for TextSpec {
-    #[inline]
-    fn alloc_shared_rc(value: Self) -> std::rc::Rc<Self> {
-        crate::el::pool::alloc_text_spec_rc(value)
-    }
-
-    #[inline]
-    fn recycle_shared_rc(rc: &mut std::rc::Rc<Self>) {
-        crate::el::pool::recycle_text_spec_rc(rc);
-    }
-}
-
 impl std::fmt::Debug for TextSpec {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let shown = if self.redacted { "[redacted]" } else if self.is_input_plain_content() { "[input]" } else { self.content_str() };

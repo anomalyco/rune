@@ -120,41 +120,14 @@ impl<T: Empty> DerefMut for Cold<T> {
     }
 }
 
-/// Optional thread-local allocation recycling for [`SharedBox`].
-///
-/// Types implementing `SharedPool` may recycle uniquely-owned `Rc<Self>` allocations on drop by
-/// resetting inner payloads strictly outside any TLS borrow and swapping `rc` with a thread-local
-/// sentinel (preserving `Rc`'s `NonNull` niche so `Option<SharedBox<T>>` stays 8 bytes).
-pub trait SharedPool: Clone + 'static {
-    /// Allocates (or pops from a thread-local pool) an `Rc<Self>` initialized to `value`.
-    #[inline]
-    fn alloc_shared_rc(value: Self) -> Rc<Self> {
-        Rc::new(value)
-    }
-
-    /// Invoked by [`SharedBox::drop`] only when `rc` is uniquely owned (`strong_count == 1 &&
-    /// weak_count == 0`).
-    #[inline]
-    fn recycle_shared_rc(_rc: &mut Rc<Self>) {}
-}
-
 /// A heap-allocated value shared across `MemoCache`, `El` and `Node`, copied only when mutated.
 #[derive(Clone, Debug)]
-pub struct SharedBox<T: SharedPool>(Rc<T>);
+pub struct SharedBox<T: Clone>(Rc<T>);
 
-impl<T: SharedPool> Drop for SharedBox<T> {
-    #[inline]
-    fn drop(&mut self) {
-        if Rc::strong_count(&self.0) == 1 && Rc::weak_count(&self.0) == 0 {
-            T::recycle_shared_rc(&mut self.0);
-        }
-    }
-}
-
-impl<T: SharedPool> SharedBox<T> {
+impl<T: Clone> SharedBox<T> {
     #[inline]
     pub fn new(value: T) -> Self {
-        Self(T::alloc_shared_rc(value))
+        Self(Rc::new(value))
     }
 
     /// Wraps an already-allocated `Rc<T>` directly (for pooled constructors that populate a
@@ -164,9 +137,15 @@ impl<T: SharedPool> SharedBox<T> {
         Self(rc)
     }
 
-    /// The value, cloned out while preserving `SharedBox`'s drop recycling path.
+    /// Unwraps the inner `Rc<T>` without cloning or altering reference counts.
+    #[inline]
+    pub fn into_rc(self) -> Rc<T> {
+        self.0
+    }
+
+    /// The value, copied only when something else shares it.
     pub fn into_inner(self) -> T {
-        (*self.0).clone()
+        Rc::unwrap_or_clone(self.0)
     }
 
     pub fn ptr_eq(a: &Self, b: &Self) -> bool {
@@ -184,7 +163,7 @@ impl<T: SharedPool> SharedBox<T> {
     }
 }
 
-impl<T: SharedPool> Deref for SharedBox<T> {
+impl<T: Clone> Deref for SharedBox<T> {
     type Target = T;
     #[inline(always)]
     fn deref(&self) -> &T {
@@ -192,7 +171,7 @@ impl<T: SharedPool> Deref for SharedBox<T> {
     }
 }
 
-impl<T: SharedPool> DerefMut for SharedBox<T> {
+impl<T: Clone> DerefMut for SharedBox<T> {
     #[inline(always)]
     fn deref_mut(&mut self) -> &mut T {
         Rc::make_mut(&mut self.0)

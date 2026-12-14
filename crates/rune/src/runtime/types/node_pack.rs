@@ -283,7 +283,10 @@ impl Drop for NodeColdSlot {
     fn drop(&mut self) {
         if let Some(mut extra) = self.0.take() {
             // Drop payload fields before touching TLS so nested drops cannot re-enter `EXTRA_POOL`.
-            extra.text = None;
+            if let Some(nt) = extra.text.take() {
+                drop(nt.layout);
+                crate::el::pool::recycle_text_spec_rc(nt.spec.into_rc());
+            }
             extra.cold = crate::cold::Cold::NONE;
             recycle_extra_box(extra);
         }

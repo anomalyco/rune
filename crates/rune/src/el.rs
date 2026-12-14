@@ -171,7 +171,7 @@ pub use visuals::{DotCycle, DotCycleDot, Outline, RadialRadius, ScaleMode, Scree
 pub fn positioned_text(text: &crate::text::PositionedText) -> El {
     let mut e = base(FlexDirection::Row);
     e.role = RoleTag::TEXT;
-    e.text = Some(crate::cold::SharedBox::new(TextSpec::new_positioned(text.clone())));
+    e.text = Some(pool::alloc_text_spec_box(TextSpec::new_positioned(text.clone())));
     e
 }
 
