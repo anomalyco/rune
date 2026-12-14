@@ -744,4 +744,44 @@ fn mixed_bidi_positioned_text_splits_a11y_runs_and_preserves_ltr_digit_geometry(
     assert_eq!(pt.hit(18.0, 27.0), (6, Some(5)));
     assert_eq!(pt.hit(2.0, 10.0), (4, Some(4)));
     assert_eq!(pt.hit(8.0, 10.0), (5, Some(4)));
+
+    // Outer edge hits resolve from the visually leftmost ('1' LTR -> byte 4) and visually
+    // rightmost ('א' RTL -> byte 0) character's own run direction.
+    assert_eq!(pt.hit(-10.0, 27.0), (4, None));
+    assert_eq!(pt.hit(60.0, 27.0), (0, None));
+}
+
+#[test]
+fn mixed_bidi_positioned_text_splits_monotonic_a11y_chunks_across_zero_area_space() {
+    // "אב12 34": RTL "אב" at [60, 50], LTR "12" at [30, 40], zero-area space, LTR "34" at [0, 10].
+    let pt = PositionedText::new(
+        "אב12 34",
+        vec![
+            [60.0, 20.0, 10.0, 14.0], // א (0..2)
+            [50.0, 20.0, 10.0, 14.0], // ב (2..4)
+            [30.0, 20.0, 10.0, 14.0], // 1 (4..5)
+            [40.0, 20.0, 10.0, 14.0], // 2 (5..6)
+            [0.0; 4],                 // ' ' (6..7)
+            [0.0, 20.0, 10.0, 14.0],  // 3 (7..8)
+            [10.0, 20.0, 10.0, 14.0], // 4 (8..9)
+        ],
+    );
+
+    let chunks: Vec<PositionedA11yChunk> = pt.a11y_lines().collect();
+    assert_eq!(chunks.len(), 3);
+    assert_eq!((chunks[0].range.clone(), chunks[0].rtl, chunks[0].continues_line), (0..4, true, false));
+    assert_eq!(chunks[0].positions, vec![0.0, 10.0]);
+    assert_eq!((chunks[1].range.clone(), chunks[1].rtl, chunks[1].continues_line), (4..7, false, true));
+    assert_eq!(chunks[1].positions, vec![0.0, 10.0, 20.0]);
+    assert_eq!((chunks[2].range.clone(), chunks[2].rtl, chunks[2].continues_line), (7..9, false, true));
+    assert_eq!(chunks[2].positions, vec![0.0, 10.0]);
+
+    for chunk in &chunks {
+        assert!(
+            chunk.positions.windows(2).all(|w| w[0] <= w[1]),
+            "chunk {:?} positions must be non-decreasing: {:?}",
+            chunk.range,
+            chunk.positions,
+        );
+    }
 }

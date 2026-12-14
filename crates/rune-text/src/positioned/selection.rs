@@ -342,12 +342,29 @@ impl PositionedText {
         if l.visual_count == 0 { return (l.byte_start as usize, None); }
         let (rects, char_bytes) = (&self.inner.rects, &self.inner.char_bytes);
         let (first, last) = (l.first_visual as usize, l.last_visual as usize);
-        if l.rtl {
-            if x >= l.x1 { return (l.byte_start as usize, None); }
-            if x <= l.x0 { return (l.vis_byte_end as usize, Some(char_bytes[last] as usize)); }
-        } else {
-            if x <= l.x0 { return (l.byte_start as usize, None); }
-            if x >= l.x1 { return (l.vis_byte_end as usize, Some(char_bytes[last] as usize)); }
+        if x <= l.x0 || x >= l.x1 {
+            let left_side = x <= l.x0;
+            let mut edge_ci = first;
+            let mut edge_x = if left_side { rects[first][0] } else { rects[first][0] + rects[first][2] };
+            for ci in (first + 1)..=last {
+                let r = rects[ci];
+                if !is_visual(r) { continue; }
+                if left_side {
+                    if r[0] < edge_x { edge_x = r[0]; edge_ci = ci; }
+                } else {
+                    let rx1 = r[0] + r[2];
+                    if rx1 > edge_x { edge_x = rx1; edge_ci = ci; }
+                }
+            }
+            let rtl = self.char_is_rtl(line_idx, edge_ci);
+            let leading = if left_side { !rtl } else { rtl };
+            let (start, end) = (char_bytes[edge_ci] as usize, char_bytes[edge_ci + 1] as usize);
+            if leading {
+                let byte = if edge_ci == first { l.byte_start as usize } else { start };
+                return (byte, None);
+            }
+            let byte = if edge_ci == last { l.vis_byte_end as usize } else { end };
+            return (byte, Some(start));
         }
 
         let mut best: Option<(f32, f32, f32, usize)> = None;

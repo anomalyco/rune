@@ -528,14 +528,28 @@ impl Iterator for PositionedA11yLines<'_> {
 
         let scan_limit = (self.char_cursor + A11Y_MAX_CHARS + 1).min(vis_end);
         let mut chunk_rtl: Option<bool> = None;
+        let mut prev_ltr_end = f32::NEG_INFINITY;
+        let mut prev_rtl_start = f32::INFINITY;
         let mut run_end = self.char_cursor;
         while run_end < scan_limit {
-            if is_visual(inner.rects[run_end]) {
+            let r = inner.rects[run_end];
+            if is_visual(r) {
                 let c_rtl = self.text.char_is_rtl(li, run_end);
                 match chunk_rtl {
-                    None => chunk_rtl = Some(c_rtl),
+                    None => {
+                        chunk_rtl = Some(c_rtl);
+                        prev_ltr_end = r[0] + r[2];
+                        prev_rtl_start = r[0];
+                    }
                     Some(dir) if dir != c_rtl => break,
-                    Some(_) => {}
+                    Some(false) => {
+                        if r[0] + 1e-3 < prev_ltr_end { break; }
+                        prev_ltr_end = prev_ltr_end.max(r[0] + r[2]);
+                    }
+                    Some(true) => {
+                        if r[0] + r[2] - 1e-3 > prev_rtl_start { break; }
+                        prev_rtl_start = prev_rtl_start.min(r[0]);
+                    }
                 }
             }
             run_end += 1;
@@ -575,11 +589,12 @@ impl Iterator for PositionedA11yLines<'_> {
             lengths.push((inner.char_bytes[ci + 1] - inner.char_bytes[ci]) as u8);
             let r = inner.rects[ci];
             if is_visual(r) {
-                let pos = if chunk_rtl {
+                let raw = if chunk_rtl {
                     (rect[0] + rect[2] - (r[0] + r[2])).max(0.0)
                 } else {
                     (r[0] - rect[0]).max(0.0)
                 };
+                let pos = raw.max(positions.last().copied().unwrap_or(0.0));
                 positions.push(pos); widths.push(r[2]);
                 last_end = last_end.max(pos + r[2]);
             } else {
@@ -588,7 +603,7 @@ impl Iterator for PositionedA11yLines<'_> {
         }
         if include_break {
             lengths.push(break_bytes as u8);
-            positions.push(rect[2]);
+            positions.push(rect[2].max(last_end));
             widths.push(0.0);
         }
 
