@@ -885,4 +885,39 @@ fn web_key_reports_consumed_for_editing_and_app_handled_chords_but_not_unhandled
     rt.web_key(&primary("r", "KeyR", false, false));
     rt.frame(0.0);
     assert!(!rt.core_mut().take_key_consumed(), "declined Cmd/Ctrl+R must remain unconsumed");
+
+    // Outside a text input (blurred focus), unhandled browser chords and function/nav keys stay
+    // unconsumed while an explicitly handled chord still reports consumed = true.
+    rt.set_focus(None, false);
+    rt.frame(0.0);
+    for ev in [
+        primary("1", "Digit1", false, false),
+        primary("p", "KeyP", false, false),
+        primary("s", "KeyS", false, false),
+        primary("d", "KeyD", false, false),
+        primary("[", "BracketLeft", false, false),
+        primary("]", "BracketRight", false, false),
+        primary("ArrowLeft", "ArrowLeft", false, false),
+        json!({"kind":"key", "key":"ArrowLeft", "code":"ArrowLeft", "alt":true}),
+        json!({"kind":"key", "key":"Tab", "code":"Tab", "ctrl":true}),
+        json!({"kind":"key", "key":"PageDown", "code":"PageDown", "ctrl":true}),
+        json!({"kind":"key", "key":"F11", "code":"F11"}),
+        json!({"kind":"key", "key":"BrowserBack", "code":"BrowserBack"}),
+        json!({"kind":"key", "key":"BrowserRefresh", "code":"BrowserRefresh"}),
+    ] {
+        rt.core_mut().take_key_consumed();
+        rt.web_key(&ev);
+        rt.frame(0.0);
+        assert!(
+            !rt.core_mut().take_key_consumed(),
+            "unhandled unfocused browser shortcut {ev} must report consumed = false",
+        );
+    }
+    rt.core_mut().take_key_consumed();
+    rt.web_key(&primary("f", "KeyF", false, false));
+    rt.frame(0.0);
+    assert!(
+        rt.core_mut().take_key_consumed(),
+        "app-consumed Cmd/Ctrl+F outside a text field must report consumed = true",
+    );
 }
