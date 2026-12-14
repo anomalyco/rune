@@ -97,10 +97,7 @@ pub(crate) fn draw_default_ui(
     }
     renderer.core.disarm_damage_if_target_differs(size, clear);
     let ui_paint = rt.upload_baseline_paint(true);
-    let shadow_matches = renderer
-        .core
-        .held_instances(ui_paint, rt.instances.len())
-        .is_some();
+    let len = rt.instances.len();
     match rt.frame.take_default_ui_prepared(
         renderer.core.prepare_seq(),
         size,
@@ -108,8 +105,8 @@ pub(crate) fn draw_default_ui(
         renderer.fade_stops(),
         renderer.srgb_blend(),
         ui_paint,
-        rt.instances.len(),
-        shadow_matches,
+        len,
+        |baseline_paint| renderer.core.matches_prepared_ui_baseline(baseline_paint, len),
     ) {
         PreparedUiConsume::Ready => {
             renderer.draw(encoder, target, clear);

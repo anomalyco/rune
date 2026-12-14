@@ -335,3 +335,131 @@ fn retire_trim_unused_syncs_atlas_used_rows_and_clears_empty_page_epoch() {
         );
     }
 }
+
+#[test]
+fn delegating_empty_effect_registry_hash_only_wake_runs_prepare_ui_once() {
+    use super::app::CompositorFrame;
+    use super::render::{is_compositor_active, prepare_default_ui_for_upload};
+    use crate::compose::{EffectRegistry, StatelessCompositor};
+    use crate::pixels::ImageAtlas;
+
+    let Some(gpu) = Gpu::test_headless_or_noop() else {
+        return;
+    };
+    let size = (240u32, 120u32);
+    let target = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("empty-effect-registry-hash-only-test"),
+        size: wgpu::Extent3d {
+            width: size.0,
+            height: size.1,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: OFFSCREEN_FORMAT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let view = target.create_view(&Default::default());
+
+    let app_spec = App::new(AppSpec::new(
+        "EmptyEffectRegistryHashWake",
+        (240.0, 120.0),
+        || (),
+        |_, _| el().size(240.0, 120.0).child(text("hash-only wake")),
+    ))
+    .compositor(StatelessCompositor::new(EffectRegistry::new()));
+    let mut app = TypedWindowApp::from_app(app_spec, noop_waker());
+    assert!(app.has_compositor());
+    assert!(
+        !is_compositor_active(&app),
+        "empty EffectRegistry must be treated as an inactive delegating compositor",
+    );
+
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    render_until_settled(&mut app);
+
+    // Frame 1: establish Baseline::Shadow and submit.
+    {
+        let rt = app.rt_mut();
+        let proof = rt.upload_prefix_proof(false);
+        let upload_paint = rt.upload_baseline_paint(false);
+        rt.note_upload_prefix_submitted(upload_paint, proof, rt.instances.len());
+        renderer.next_instances_with_prefix(upload_paint, None, proof, &rt.instances);
+        let _ = prepare_default_ui_for_upload(&gpu, &mut renderer, rt, size, upload_paint);
+    }
+    let mut encoder = gpu.device.create_command_encoder(&Default::default());
+    let _ = app.render_compositor(CompositorFrame {
+        device: &gpu.device,
+        queue: &gpu.queue,
+        encoder: &mut encoder,
+        target: &view,
+        format: OFFSCREEN_FORMAT,
+        size,
+        dt: 0.0,
+        update_ms: 0.0,
+        ui: &mut renderer,
+    });
+    app.rt_mut().frame.clear_default_ui_prepared();
+    renderer.submit(&gpu.queue, encoder);
+    assert!(renderer.core.last_instances().is_some());
+
+    // Idle give-back demotes Baseline::Shadow -> Baseline::Hashes (`0 B` CPU shadow).
+    let images = ImageAtlas::default();
+    let _ = renderer.give_back(false, &mut app.rt_mut().text.atlas.resident_caches, &images);
+    assert!(
+        renderer.core.last_instances().is_none(),
+        "visible give_back must demote Shadow to compact hash-only baseline",
+    );
+
+    // Frame 2 (hash-only wake redraw): `prepare_default_ui_for_upload` runs `prepare_ui` once,
+    // stays in `Baseline::Hashes` (no shadow), latches `default_ui_prepared`, and the attached
+    // empty `EffectRegistry` delegates to `draw_default_ui` without running a second `prepare_ui`.
+    let prepares_before = renderer.core.uploads.prefix_stats.frames_total;
+    let seq_before = renderer.core.prepare_seq();
+    let upload_paint = {
+        let rt = app.rt_mut();
+        let proof = rt.upload_prefix_proof(false);
+        let upload_paint = rt.upload_baseline_paint(false);
+        rt.note_upload_prefix_submitted(upload_paint, proof, rt.instances.len());
+        renderer.next_instances_with_prefix(upload_paint, None, proof, &rt.instances);
+        let _ = prepare_default_ui_for_upload(&gpu, &mut renderer, rt, size, upload_paint);
+        upload_paint
+    };
+    assert!(
+        renderer
+            .core
+            .held_instances(upload_paint, app.rt().instances.len())
+            .is_none(),
+        "first identical wake redraw must stay on hash-only baseline without restoring Shadow",
+    );
+    assert!(
+        app.rt().frame.default_ui_prepared(),
+        "hash-only wake baseline must still latch default_ui_prepared for delegating compositors",
+    );
+
+    let mut encoder = gpu.device.create_command_encoder(&Default::default());
+    let _ = app.render_compositor(CompositorFrame {
+        device: &gpu.device,
+        queue: &gpu.queue,
+        encoder: &mut encoder,
+        target: &view,
+        format: OFFSCREEN_FORMAT,
+        size,
+        dt: 0.0,
+        update_ms: 0.0,
+        ui: &mut renderer,
+    });
+    app.rt_mut().frame.clear_default_ui_prepared();
+    renderer.submit(&gpu.queue, encoder);
+
+    assert_eq!(
+        renderer.core.uploads.prefix_stats.frames_total - prepares_before,
+        1,
+        "empty EffectRegistry on hash-only wake must execute prepare_ui at most once",
+    );
+    assert_eq!(renderer.core.prepare_seq(), seq_before + 1);
+    assert!(renderer.core.last_instances().is_none());
+    assert!(!app.rt().frame.default_ui_prepared());
+}

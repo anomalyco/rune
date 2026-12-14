@@ -282,6 +282,8 @@ impl FrameProfile {
 mod prepare;
 #[cfg(test)]
 pub(super) use self::prepare::is_compositor_active;
+#[cfg(test)]
+pub(super) use self::prepare::prepare_default_ui_for_upload;
 pub(super) use self::prepare::prepare_window_render;
 
 /// Outcome of encoding one window frame, separating compositor animation from actual GPU loss.

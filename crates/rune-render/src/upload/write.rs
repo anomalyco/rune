@@ -617,6 +617,21 @@ impl Renderer {
             _ => None,
         }
     }
+    /// Whether the renderer's current upload baseline matches a just-prepared UI pass for
+    /// `(paint, len)` — either `Baseline::Shadow` holding `paint` with `len` instances, or a
+    /// compact `Baseline::Hashes` wake baseline with `gpu_len == len`.
+    #[doc(hidden)]
+    pub fn matches_prepared_ui_baseline(&self, paint: u64, len: usize) -> bool {
+        match &self.uploads.baseline {
+            Baseline::Shadow {
+                instances,
+                held_paint,
+                ..
+            } => *held_paint == Some(paint) && instances.len() == len,
+            Baseline::Hashes { gpu_len, .. } => *gpu_len == len,
+            Baseline::Empty => false,
+        }
+    }
     /// Tags the next `prepare` matching `instances`'s `(ptr, len)` as live UI `paint` (with optional `patched` slots).
     pub fn next_instances(
         &mut self,
