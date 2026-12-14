@@ -168,6 +168,7 @@ impl Measurement<'_> {
         v.no_anchor = el.cold.scroll_edges.no_anchor || scroll_no_anchor;
         v.selection.skip_eager_selection = el.cold.virtual_selection_skip_eager;
         let overscan_changed = v.set_overscan(el.cold.virtual_overscan);
+        let fill_changed = v.set_fill_mode(el.cold.virtual_fill);
         let sticky_changed = v.set_sticky_headers(el.cold.virtual_sticky_headers.clone());
         v.set_visible_inset(el.cold.virtual_visible_inset);
         // The viewport's own pin moves its offset; the list windows where that leaves it.
@@ -375,15 +376,19 @@ impl Measurement<'_> {
         // Keep early retries on fresh windows viewport-first so viewport-height discovery or modest
         // row-height overestimates do not dump full overscan on Frame 1; later retries widen before Forced.
         let full_virtual_window = tx.cold.as_deref().is_some_and(|c| c.full_virtual_window);
-        let spreads = self.pass.spreads_rows() && !full_virtual_window;
-        let budgets_fresh_retry = matches!(self.pass, Pass::Retry { n: ..=4 }) && !full_virtual_window;
+        let eager_fill = full_virtual_window || v.fill_mode() == crate::el::VirtualFill::Eager;
+        let self_covered_retry = matches!(self.pass, Pass::Retry { .. })
+            && !v.range.is_empty()
+            && !v.viewport_uncovered(offset, pinned);
+        let spreads = (self.pass.spreads_rows() || self_covered_retry) && !eager_fill;
+        let budgets_fresh_retry = (matches!(self.pass, Pass::Retry { n: ..=4 }) || self_covered_retry) && !eager_fill;
         let fresh_window = (shown.is_empty() || restored || v.replaced_view())
-            && (!pinned || tx.commit.lands() || self.commits > 0);
-        let budget = crate::el::virtual_list::SelectBudget::for_window(v.indexed, spreads, budgets_fresh_retry, rescaled, pinned, v.no_anchor || held, tx.commit.lands(), self.committing, force_all, fresh_window, v.has_deferred_overscan_fill(), &shown);
+            && (!pinned || v.fill_mode() == crate::el::VirtualFill::Lazy || tx.commit.lands() || self.commits > 0);
+        let budget = crate::el::virtual_list::SelectBudget::for_window(v.indexed, spreads, budgets_fresh_retry, rescaled, pinned, v.no_anchor || held, tx.commit.lands(), self.committing, force_all, fresh_window, v.has_deferred_overscan_fill(), v.fill_mode(), &shown);
         // A live-only check's commit keeps the rows mounted now while they still cover the
         // viewport, as skipping the commit would: re-picking the overscan for a viewport that
         // changed since would build rows the handler had nothing to do with.
-        if self.hold_windows && !restored && same && !sole_changed && !overscan_changed && !sticky_changed && !grid_cols_changed && !heights_changed && !estimates_changed && self.pass.spreads_rows() && !force_all && !v.needs_window(offset, pinned) {
+        if self.hold_windows && !restored && same && !sole_changed && !overscan_changed && !fill_changed && !sticky_changed && !grid_cols_changed && !heights_changed && !estimates_changed && self.pass.spreads_rows() && !force_all && !v.needs_window(offset, pinned) {
             v.hold(offset, pinned);
         } else {
             v.select_with(offset, pinned, budget, self.committing);

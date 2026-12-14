@@ -299,7 +299,7 @@ pub(super) fn verify_nested_lists(
         );
         let shown = std::mem::take(&mut v.shown);
         let full_virtual_window = tx.cold.as_deref().is_some_and(|c| c.full_virtual_window);
-        let budget = if v.indexed && m.pass.spreads_rows() && !tx.commit.lands() && !full_virtual_window {
+        let budget = if v.indexed && m.pass.spreads_rows() && !tx.commit.lands() && !full_virtual_window && v.fill_mode() != crate::el::VirtualFill::Eager {
             crate::el::virtual_list::SelectBudget::Scroll(&shown)
         } else {
             crate::el::virtual_list::SelectBudget::None

@@ -56,16 +56,17 @@ impl<'a> SelectBudget<'a> {
         force_all: bool,
         fresh_window: bool,
         deferred_overscan_fill: bool,
+        fill_mode: VirtualFill,
         shown: &'a HashSet<String>,
     ) -> Self {
-        if !indexed || rescaled || force_all {
+        if !indexed || rescaled || force_all || fill_mode == VirtualFill::Eager {
             return Self::None;
         }
         if (spreads || budgets_fresh_retry) && committing && fresh_window {
             if pinned {
                 return Self::PinnedFirst(shown);
             }
-            if !no_anchor {
+            if !no_anchor || fill_mode == VirtualFill::Lazy {
                 return Self::UnpinnedFirst(shown);
             }
         }
@@ -238,7 +239,7 @@ impl VirtualList {
                 }
             }
             _ => {
-                if self.mounted.is_none() {
+                if self.mounted.is_none() || self.fill_mode == VirtualFill::Eager {
                     self.expand_for_undershoot(offset, pinned, pad, gap, vp, est, (full_start, full_end))
                 } else {
                     (full_start, full_end)
@@ -310,7 +311,7 @@ impl VirtualList {
                 let first_k = self.first_item_of_row(r);
                 first_k < self.keys.len() && shown.contains(self.keys[first_k].as_str())
             });
-        if any_visible {
+        if any_visible && self.fill_mode != VirtualFill::Lazy {
             (full_start, full_end)
         } else {
             let budget_px = vp * f64::from(PINNED_FIRST_GUARD.min(self.overscan_vp()));
@@ -364,25 +365,67 @@ impl VirtualList {
         }
         let avg_measured = measured_sum / measured_count as f64;
         let remaining_vp = (vp - covered_vp).max(0.0);
-        if remaining_vp <= 0.5 || avg_measured >= est {
-            return (from, to);
+        if remaining_vp > 0.5 && avg_measured < est {
+            let avg_stride = (avg_measured + gap).max(4.0);
+            let safety = if self.overscan_vp() > 0.0 { 2 } else { 0 };
+            let need = ((remaining_vp / avg_stride).ceil() as usize + safety).min(256);
+            let (Some(first_m), Some(last_m)) = (first_measured, last_measured) else {
+                return (from, to);
+            };
+            if pinned {
+                from = from.min(first_m.saturating_sub(need));
+            } else {
+                let next_to = (last_m + 1).saturating_add(need).min(rows);
+                to = to.max(next_to);
+                if to == rows && first_m > 0 {
+                    let added_below = to.saturating_sub(last_m + 1);
+                    let rem_above = need.saturating_sub(added_below);
+                    if rem_above > 0 {
+                        from = from.min(first_m.saturating_sub(rem_above));
+                    }
+                }
+            }
         }
-        let avg_stride = (avg_measured + gap).max(4.0);
-        let safety = if self.overscan_vp() > 0.0 { 2 } else { 0 };
-        let need = ((remaining_vp / avg_stride).ceil() as usize + safety).min(256);
-        let (Some(first_m), Some(last_m)) = (first_measured, last_measured) else {
-            return (from, to);
-        };
-        if pinned {
-            from = from.min(first_m.saturating_sub(need));
-        } else {
-            let next_to = (last_m + 1).saturating_add(need).min(rows);
-            to = to.max(next_to);
-            if to == rows && first_m > 0 {
-                let added_below = to.saturating_sub(last_m + 1);
-                let rem_above = need.saturating_sub(added_below);
-                if rem_above > 0 {
-                    from = from.min(first_m.saturating_sub(rem_above));
+        // For VirtualFill::Eager, also project remaining offscreen overscan using measured row
+        // heights so overestimated lists converge to their target window in ~2 passes instead of
+        // creeping row-by-row into the measurement retry ceiling.
+        if self.fill_mode == VirtualFill::Eager && self.overscan_vp() > 0.0 {
+            let overscan_px = vp * f64::from(self.overscan_vp());
+            let mut win_first_m = first_measured;
+            let mut win_last_m = last_measured;
+            let mut win_count = 0usize;
+            let mut win_sum = 0.0_f64;
+            for r in from.min(rows)..to.min(rows) {
+                if let Some(h) = self.measured.get(r).and_then(|m| m.to_option()) {
+                    win_count += 1;
+                    win_sum += f64::from(h);
+                    win_first_m = Some(win_first_m.map_or(r, |x| x.min(r)));
+                    win_last_m = Some(win_last_m.map_or(r, |x| x.max(r)));
+                }
+            }
+            let eager_avg = if win_count > 0 { win_sum / win_count as f64 } else { avg_measured };
+            if eager_avg < est {
+                let eager_stride = (eager_avg + gap).max(4.0);
+                if let Some(first_m) = win_first_m
+                    && first_m > 0
+                {
+                    let target_lo = (offset - overscan_px).max(pad);
+                    let rem_above = (pad + self.prefix(first_m) - target_lo).max(0.0);
+                    if rem_above > 0.5 {
+                        let need = ((rem_above / eager_stride).ceil() as usize + 1).min(256);
+                        from = from.min(first_m.saturating_sub(need));
+                    }
+                }
+                if !pinned
+                    && let Some(last_m) = win_last_m
+                    && last_m + 1 < rows
+                {
+                    let target_hi = offset + vp + overscan_px;
+                    let rem_below = (target_hi - (pad + self.row_end(last_m + 1))).max(0.0);
+                    if rem_below > 0.5 {
+                        let need = ((rem_below / eager_stride).ceil() as usize + 1).min(256);
+                        to = to.max((last_m + 1).saturating_add(need).min(rows));
+                    }
                 }
             }
         }

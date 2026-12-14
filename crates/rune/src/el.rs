@@ -137,7 +137,7 @@ pub(crate) use tx::{Commit, FocusAsk, GpuResourcesRead, MenuReturnFocusOp, FullS
 pub use tx::{PressActivation, ScrollFling, ScrollGlide, Shell, Tx, WakeKey};
 #[cfg(feature = "test-support")]
 pub use tx::{FocusKind, FocusRequest, KeyedWakeKind, KeyedWakeRequest, Requested, RevealRequest};
-pub use virtual_list::ScrollAnchor;
+pub use virtual_list::{ScrollAnchor, VirtualFill};
 pub use virtual_rows::{GridSection, GridSectionItem};
 pub(crate) use visual::{ClipAxes, DEFAULT_PERSPECTIVE_PT, PaintContain, PassiveShapeMode, ShapeBuilder, SubtreeTransform, Transform3d, VisualColdSlot, VisualFlags, shape_has_unquantized_op, shape_has_unshiftable_ops};
 pub use visual::{Visual, VisualCold, VisualRare};

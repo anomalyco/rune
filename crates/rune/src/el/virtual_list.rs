@@ -36,6 +36,24 @@ pub(crate) use reconcile::{ExactNeed, SyncContext};
 pub(crate) use row_key::RowKey;
 pub(crate) use undo::VirtualListUndo;
 
+/// How an index-built virtual list ([`El::virtual_rows`](crate::El::virtual_rows),
+/// [`El::virtual_cols`](crate::El::virtual_cols), or [`El::virtual_grid`](crate::El::virtual_grid))
+/// fills its offscreen overscan window after mounting the visible viewport.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum VirtualFill {
+    /// Mount the full target window (viewport plus overscan) in one commit with no follow-up
+    /// fill frames. Best for short or inexpensive lists that should settle in a single frame.
+    Eager,
+    /// Mount the visible viewport plus a small guard on the first frame, then progressively fill
+    /// offscreen overscan over follow-up frames until the target window is populated (default).
+    #[default]
+    Budgeted,
+    /// Mount the visible viewport plus a small guard on the first frame and stop, scheduling zero
+    /// idle fill frames. Offscreen overscan tops up within budget on subsequent scroll, input, or
+    /// animation frames and commits whenever scrolling reaches the overscan edge.
+    Lazy,
+}
+
 /// Logical offset / spacer threshold (points, `2^17`) beyond which non-nested vertical
 /// growth-row virtual lists rebase Taffy padding to window-local coordinates and cancel wide
 /// `f64` scroll origins before casting paint/hit coordinates to `f32`.
@@ -116,6 +134,8 @@ pub(crate) struct VirtualList {
     /// Opt-in `(overscan, edge)` in viewports (`El::virtual_overscan`), already clamped;
     /// `None` keeps `OVERSCAN` and `INDEXED_EDGE` (or `EAGER_EDGE` for `virtualize`).
     overscan_override: Option<(f32, f32)>,
+    /// Offscreen overscan fill policy (`El::virtual_fill`); defaults to [`VirtualFill::Budgeted`].
+    fill_mode: VirtualFill,
     /// App-supplied accessibility set position callback (`El::virtual_row_set_pos`), invoked
     /// only for mounted rows during a11y passes.
     pub(crate) set_pos: Option<crate::el::virtual_rows::RowSetPos>,
@@ -358,6 +378,18 @@ impl VirtualList {
         self.overscan_override = override_vp;
         if changed { self.layout_gen = self.layout_gen.wrapping_add(1); }
         changed
+    }
+
+    pub(crate) fn set_fill_mode(&mut self, mode: VirtualFill) -> bool {
+        let changed = self.fill_mode != mode;
+        self.fill_mode = mode;
+        if changed { self.layout_gen = self.layout_gen.wrapping_add(1); }
+        changed
+    }
+
+    #[inline]
+    pub(crate) fn fill_mode(&self) -> VirtualFill {
+        self.fill_mode
     }
 
     pub(crate) fn set_visible_inset(&mut self, inset: Option<(f32, f32)>) {
