@@ -287,12 +287,13 @@ fn nameless_sfnt(ch: char) -> Vec<u8> {
         hmtx.extend_from_slice(&v.to_be_bytes());
     }
 
-    // `maxp` (32 bytes, version 1.0): 2 glyphs, 3 points, 1 contour.
+    // `maxp` (32 bytes, version 1.0): 2 glyphs, 3 points, 1 contour, maxZones = 1.
     let mut maxp = vec![0u8; 32];
     maxp[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
     maxp[4..6].copy_from_slice(&2u16.to_be_bytes());
     maxp[6..8].copy_from_slice(&3u16.to_be_bytes());
     maxp[8..10].copy_from_slice(&1u16.to_be_bytes());
+    maxp[14..16].copy_from_slice(&1u16.to_be_bytes());
 
     // `OS/2` (96 bytes, version 4).
     let mut os2 = vec![0u8; 96];
@@ -521,18 +522,23 @@ fn fallback_family_files_handles_process_registered_nameless_font() {
     let temp = RegisteredTempFont::create(&bytes, true);
     assert!(temp.registered, "CTFontManagerRegisterFontsForURL must register nameless .ttf");
 
+    let mut public_scans = 0usize;
     let mut queried_families: Vec<String> = Vec::new();
     let mut chinese = Chinese::default();
     let files = fallback_family_files_with_lookup(
         &[ch, ch],
         None,
         &mut ChineseStore::Local(&mut chinese),
-        public_family,
+        |font| {
+            public_scans += 1;
+            public_family(font)
+        },
         |name| {
             queried_families.push(name.to_owned());
             family_paths(name)
         },
     );
+    assert_eq!(public_scans, 0, "nameless fallback must load by path without calling resolve_public");
     assert!(
         queried_families.iter().all(|name| !name.is_empty()),
         "nameless fallback must never query matching(\"\"): {queried_families:?}"

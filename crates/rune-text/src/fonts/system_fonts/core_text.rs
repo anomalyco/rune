@@ -579,38 +579,36 @@ fn fallback_family_files_with_lookup(
                         continue;
                     }
                 }
-                if let Some(fam) = &family {
-                    seen.push(fam.clone());
-                }
+                // A nameless fallback font has no family to deduplicate or match by name: load its
+                // file directly without calling `resolve_public` (which could pick a sibling face's
+                // family in a font collection) or `matching("")`.
+                let Some(family) = family else {
+                    if let Some(file) = path
+                        && !out.contains(&file)
+                    {
+                        out.push(file);
+                    }
+                    continue;
+                };
+                seen.push(family.clone());
                 // A hidden family (`.Hiragino Kaku Gothic Interface`, CoreText's Japanese
                 // fallback) can't be asked for by name, so its weights would never load: take the
                 // family of its file's first public face instead (Hiragino Sans, W0-W9). A file
-                // with no public face (`.SF Arabic`'s, or a nameless font) is loaded from its own
-                // file only without querying `matching("")`.
-                let resolved = match family {
-                    Some(fam) if !is_hidden(&fam) => Some(fam),
-                    other => resolve_public(&font).filter(|s| !s.is_empty()).or(other),
+                // with no public face (`.SF Arabic`'s) is loaded from its own file only.
+                let family = if is_hidden(&family) {
+                    resolve_public(&font).filter(|s| !s.is_empty()).unwrap_or(family)
+                } else {
+                    family
                 };
-                match resolved {
-                    Some(fam) => {
-                        if base_name.as_deref() == Some(fam.as_str()) || families.contains(&fam) {
-                            continue;
-                        }
-                        for file in fallback_files(path, &fam, &mut resolve_family) {
-                            if !out.contains(&file) {
-                                out.push(file);
-                            }
-                        }
-                        families.push(fam);
-                    }
-                    None => {
-                        if let Some(file) = path
-                            && !out.contains(&file)
-                        {
-                            out.push(file);
-                        }
+                if base_name.as_deref() == Some(family.as_str()) || families.contains(&family) {
+                    continue;
+                }
+                for file in fallback_files(path, &family, &mut resolve_family) {
+                    if !out.contains(&file) {
+                        out.push(file);
                     }
                 }
+                families.push(family);
             }
         }
         out
