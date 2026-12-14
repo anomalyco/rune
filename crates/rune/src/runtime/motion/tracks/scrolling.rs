@@ -330,7 +330,6 @@ impl RuntimeCore {
             }
             let stack_growing = laid.is_some() && self.viewport_growing(i);
             let allow_rubber_y = self.allows_rubber_band(id, false);
-            let instant_y = self.reduced_motion || self.settled;
             let Some(st) = self.scroll.scrolls.get_mut(&id) else {
                 continue;
             };
@@ -341,9 +340,11 @@ impl RuntimeCore {
             if !elastic_y {
                 st.coast_elastic[1] = false;
                 st.coast_decel[1] = 0.0;
+                st.coast_keep_reduced[1] = false;
             }
             if elastic_y {
                 st.frame_scroll_motion = true;
+                let instant_y = (self.reduced_motion && !st.coast_keep_reduced[1]) || self.settled;
                 let vel = st.coast();
                 let (next_v, elastic_moving, source, moved) =
                     crate::runtime::scroll_fling::step_elastic_coast(
@@ -372,6 +373,9 @@ impl RuntimeCore {
                 } else {
                     st.coast_elastic[1] = false;
                     st.coast_decel[1] = 0.0;
+                    if !st.snap.was_coasting(false) {
+                        st.coast_keep_reduced[1] = false;
+                    }
                     st.land(sp.stick_bottom);
                 }
                 if track_hand && dt > 0.0 && moved {

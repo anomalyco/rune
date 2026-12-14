@@ -235,9 +235,23 @@ pub(crate) struct ScrollState {
     /// (`0.0` = touch-parity exponential `SCROLL_DECAY`, `> 0.0` = constant linear deceleration
     /// until exact rest `v == 0.0`).
     pub(super) coast_decel: [f32; 2],
+    /// Whether an in-flight `Tx::fling_with` coast (or its pending same-frame post-coast snap
+    /// settle) on `[x, y]` keeps gliding under reduced motion.
+    pub(super) coast_keep_reduced: [bool; 2],
     /// Whether an in-flight CSS Scroll Snap glide on `[x, y]` was launched by `Tx::fling` so a
     /// new mouse press (`interrupt_scroll_coast(None)`) halts it cleanly.
     pub(super) fling_snap: [bool; 2],
+}
+
+impl ScrollState {
+    /// Clears all per-axis `Tx::fling` / `Tx::fling_with` runtime flags on `axis` (`0 = x`, `1 = y`).
+    #[inline]
+    pub(in crate::runtime) fn clear_fling_axis(&mut self, axis: usize) {
+        self.coast_elastic[axis] = false;
+        self.coast_decel[axis] = 0.0;
+        self.coast_keep_reduced[axis] = false;
+        self.fling_snap[axis] = false;
+    }
 }
 
 /// What moves a viewport's horizontal offset, one motion at a time.
