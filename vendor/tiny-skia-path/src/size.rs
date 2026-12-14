@@ -3,7 +3,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use strict_num::NonZeroPositiveF32;
+use crate::NonZeroPositiveF32;
 
 use crate::{IntRect, LengthU32, NonZeroRect, Rect};
 

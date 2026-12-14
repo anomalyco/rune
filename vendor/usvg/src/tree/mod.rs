@@ -8,7 +8,7 @@ mod text;
 use std::fmt::Display;
 use std::sync::{Arc, OnceLock};
 
-pub use strict_num::{self, ApproxEqUlps, NonZeroPositiveF32, NormalizedF32, PositiveF32};
+pub use strict_num::{self, NonZeroPositiveF32, NormalizedF32, PositiveF32};
 
 pub use tiny_skia_path;
 

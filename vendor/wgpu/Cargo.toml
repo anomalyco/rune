@@ -191,10 +191,6 @@ optional = true
 version = "0.12.3"
 optional = true
 
-[dependencies.profiling]
-version = "1.0.1"
-default-features = false
-
 [dependencies.raw-window-handle]
 version = "0.6.2"
 features = ["alloc"]
@@ -213,9 +209,6 @@ features = [
     "extern_crate_alloc",
     "min_const_generics",
 ]
-
-[build-dependencies.cfg_aliases]
-version = "0.2.2"
 
 [target.'cfg(all(target_arch = "wasm32", not(target_os = "emscripten")))'.dependencies.js-sys]
 version = "0.3.104"
