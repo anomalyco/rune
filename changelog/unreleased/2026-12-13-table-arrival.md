@@ -1,1 +1,1 @@
-- In streaming Markdown tables, new rows follow widening columns and the body card stays aligned with the viewport. Appending a word or line keeps the earlier text visible.
+- In streaming Markdown tables, new rows follow widening columns and the body card stays aligned with the viewport. Appending a word or line keeps earlier text and its formatting visible.

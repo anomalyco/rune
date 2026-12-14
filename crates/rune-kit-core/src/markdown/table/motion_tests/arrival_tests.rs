@@ -280,3 +280,75 @@ fn an_overwide_open_word_starts_at_its_normal_edge_before_settle() {
         assert!((top.rect[2] - end - 12.0).abs() < 2.5, "end drift at {tick}");
     }
 }
+
+#[test]
+fn overflowing_outline_pens_and_strikes_follow_the_same_edge() {
+    use rune::render::{KIND_GLYPH, KIND_RECT};
+    let mut rt = card("| A | B |\n|---|---:|\n");
+    rt.set_font_smoothing(rune::FontSmoothing::WindfoilChromium);
+    rt.paint_buffers_mut().atlas.outlines.set_support(rune::text::outline::Support::Drawn);
+    rt.set_outline_gliding(true);
+    append(&mut rt, "| 11111111111111 | 2222222222 |\n| 1 | ~~88888888888888888888~~ |");
+    let mut outlines = 0;
+    for tick in 0..55 {
+        rt.frame(1.0 / 120.0);
+        let cell = by_suffix(&rt, "/r1/c1");
+        let [x, y, w, h] = cell.rect;
+        let row = || rt.instances.iter().filter(|g| {
+            let [_, top, _, height] = g.rect.map(|v| v / 2.0);
+            top > y + 4.0 && top + height < y + h - 4.0 && g.fill[3] > 0.0
+        });
+        let first = row().find(|g| g.params[1] == KIND_GLYPH && g.rect[0] / 2.0 >= x)
+            .expect("open value must paint from the first frame");
+        if first.radii[3] > 0.0 && cell.target[2] - w > 15.0 {
+            // The outline shader reads its pen from radii, independently of the quad.
+            let pen = first.radii[0] / 2.0;
+            assert!((pen - x - 12.0).abs() < 1.0 && (pen - first.rect[0] / 2.0).abs() < 3.0,
+                "detached outline at {tick}: pen {pen}, quad {:?}, cell {:?}", first.rect, cell.rect);
+            outlines += 1;
+        }
+        let strike = row().find(|g| g.params[1] == KIND_RECT && g.rect[3] <= 5.0 && g.rect[2] > 100.0)
+            .expect("missing strike on the overwide line");
+        assert!((strike.rect[0] / 2.0 - x - 12.0).abs() < 1.0, "strike slid off the value at {tick}");
+    }
+    assert!(outlines >= 3, "must exercise actual moving outlines: {outlines}");
+}
+
+#[test]
+fn moving_decorations_reveal_with_their_words_including_a_partial_span() {
+    let mut rt = card("| A | B | C |\n|---|:---:|---:|\n");
+    append(&mut rt, "| 1111111111111111 | 2222222222222222 | 3333333333333333 |\n| ~~1 55555555~~ | `88888888` | [66666666 1](https://example.org) |");
+    let mut partial = [false; 3];
+    for tick in 0..50 {
+        rt.frame(1.0 / 120.0);
+        for (j, full) in [9, 8, 9].into_iter().enumerate() {
+            let cell = by_suffix(&rt, &format!("/r1/c{j}"));
+            let [x, y, w, h] = cell.rect;
+            let glyphs = ink(&rt, &cell, tick);
+            let mut marks = Vec::new();
+            for g in &rt.instances {
+                if g.params[1] != rune::render::KIND_RECT || g.fill[3] <= 0.0 { continue; }
+                let [l, t, width, height] = g.rect.map(|v| v / 2.0);
+                if width < 2.0 || t < y + 5.0 || t + height > y + h - 5.0 || !(x..x + w).contains(&(l + width * 0.5)) {
+                    continue;
+                }
+                assert!(l >= x - 0.5 && l + width <= x + w + 0.5,
+                    "sliced decoration at {tick}, column {j}: {:?} vs {:?}", g.rect, cell.rect);
+                marks.push((l - x, l + width - x));
+            }
+            if glyphs.len() != full {
+                assert_eq!(glyphs.len(), usize::from(j != 1), "prefix at {tick}, column {j}: {glyphs:?}");
+                partial[j] = true;
+            }
+            if tick > 30 { assert_eq!(glyphs.len(), full); }
+            assert_eq!(marks.is_empty(), glyphs.is_empty(), "orphaned ink at {tick} in {j}: {marks:?} / {glyphs:?}");
+            if let (Some(first), Some(last)) = (glyphs.first(), glyphs.last()) {
+                let l = marks.iter().map(|m| m.0).fold(f32::INFINITY, f32::min);
+                let r = marks.iter().map(|m| m.1).fold(f32::NEG_INFINITY, f32::max);
+                assert!((first[0] - l).abs() < 5.5 && (last[0] + last[2] - r).abs() < 5.5,
+                    "decoration left the visible words at {tick} in {j}: {marks:?} / {glyphs:?}");
+            }
+        }
+    }
+    assert_eq!(partial, [true; 3]);
+}

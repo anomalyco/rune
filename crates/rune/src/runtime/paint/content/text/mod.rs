@@ -5,11 +5,13 @@ mod effects;
 mod field;
 mod glyphs;
 mod gradient;
+mod opening;
 mod path;
 
 pub(in crate::runtime) use gradient::GradientGlyphCache;
 
 use super::{icon::IconPaint, *};
+use opening::Opening;
 
 /// Shared per-leaf geometry and paint state across text setup, field overlays, decorations and
 /// glyph emission.
@@ -141,8 +143,8 @@ impl RuntimeCore {
             let mut dx = 0.0;
             if spec.wrap && n.in_flow() && n.input.is_none() && n.has_zero_inset() && cover.is_none()
                 && b.raw_size != [n.local.w, n.local.h]
-                && let Some(p) = n.parent().map(|p| &self.tree.nodes[p])
-                && p.vis.clip.is_some() && self.scene.store().is_reflowing(node_id, prop::FRAME)
+                && let Some(p) = n.parent()
+                && self.tree.nodes[p].vis.clip.is_some() && self.scene.store().is_reflowing(node_id, prop::FRAME)
                 && !self.motion.reflow_widths.contains_key(&node_id)
             {
                 // Parley aligned the lines at the target width. Translate
@@ -159,7 +161,9 @@ impl RuntimeCore {
                 if dw != 0.0 || h < n.local.h {
                     // Left, right and bottom clearance gained by landing,
                     // relative to the translated ink, in layout pixels.
-                    opening = Some([-dx, dw + dx, (n.local.h - h) * s]);
+                    // A rounded mask can carry the rectangular cut on a layer.
+                    let clip = self.paint.inh_clip_of(&self.paint.inh_scratch[p]);
+                    opening = Some(Opening { gain: [-dx, dw + dx, (n.local.h - h) * s], clip, first: 0 });
                 }
             }
             let origin = [
@@ -245,9 +249,9 @@ impl RuntimeCore {
                     self.paint.text_rows.insert(n.id, (leaf.rows.start, leaf.rows.end));
                 }
             }
-            self.paint_text_decorations(&mut leaf, &link_fx);
+            self.paint_text_decorations(&mut leaf, &link_fx, opening.as_mut());
             self.paint_selectable_text(&mut leaf, sel_ranges, mark_ranges);
-            self.paint_text_glyphs(&leaf, &link_fx, opening, glyph_count);
+            self.paint_text_glyphs(&leaf, &link_fx, opening.as_ref(), glyph_count);
             self.paint_text_carets(&leaf);
         }
         if self.paint.is_capturing_retained() {

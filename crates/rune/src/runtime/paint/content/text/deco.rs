@@ -71,6 +71,29 @@ fn place_inline_image(
     }
 }
 
+pub(super) fn instance(leaf: &TextLeaf, d: &PaintedDeco, rect: [f32; 4], alpha: f32) -> Instance {
+    let opacity = leaf.o * alpha;
+    let c = premul(d.color, opacity, leaf.srgb);
+    if let Some(pat) = d.pattern {
+        return deco_line_inst(rect, c, pat, leaf.clip, leaf.fade);
+    }
+    let mut inst = rect_inst(rect, c, d.radius, leaf.clip, leaf.fade);
+    if let Some(corners) = d.corners {
+        let half = rect[2].min(rect[3]) * 0.5;
+        inst.radii = corners.map(|r| r.min(half));
+    }
+    if let Some((rc, rw)) = d.ring {
+        inst.border = premul(rc, opacity, leaf.srgb);
+        inst.params[0] = rw;
+        // The ring hides the chip's fill by its own alpha.
+        inst.params[3] = opacity;
+        if let Some(sides) = d.ring_sides {
+            inst.uv = sides;
+        }
+    }
+    inst
+}
+
 impl RuntimeCore {
     #[inline]
     pub(in crate::runtime::paint) fn deco_needs_sort(spec: &crate::el::TextSpec) -> bool {
@@ -395,7 +418,7 @@ impl RuntimeCore {
         }
     }
 
-    pub(super) fn paint_text_decorations(&mut self, leaf: &mut TextLeaf, link_fx: &links::LinkFx) {
+    pub(super) fn paint_text_decorations(&mut self, leaf: &mut TextLeaf, link_fx: &links::LinkFx, opening: Option<&mut Opening>) {
         let TextLeaf {
             i, s, srgb, now, o, color, tk, raster, scale_motion, resting_image, rest_origin: base_rest, glide, clip, fade, shown, shown_x, ..
         } = *leaf;
@@ -422,7 +445,9 @@ impl RuntimeCore {
         let n = &self.tree.nodes[i];
         let Some(spec) = n.text() else { return };
         let reveal = if spec.cold.advance_in.is_none() { self.motion.reveal_fade(n.id) } else { None };
-        if Self::deco_needs_sort(spec) {
+        if opening.is_some() {
+            self.paint.deco_scratch.sort_by_key(|d| (d.line_index, Self::deco_sort_key(d)));
+        } else if Self::deco_needs_sort(spec) {
             // Adjacent backgrounds overlap by bg_pad. Paint ringed chips after
             // plain fills so a neighboring fill cannot erase an inset edge;
             // keep underlines/strikes/overlines above both. No sorting on the ringless path.
@@ -450,28 +475,17 @@ impl RuntimeCore {
             }
         }
         let deco_time = self.scene.store().node_time(n.id);
-        for d in &self.paint.deco_scratch {
-            let alpha = reveal.map_or(1.0, |fade_rev| fade_rev.alpha(d.byte, deco_time));
-            let c = premul(d.color, o * alpha, srgb);
-            if let Some(pat) = d.pattern {
-                self.instances.push(deco_line_inst(d.rect, c, pat, clip, fade));
-                continue;
+        if let Some(open) = opening {
+            // Reserve the usual slots under selections and glyphs. The glyph
+            // pass fills them once it knows the exact bounds of each word.
+            open.first = self.instances.len();
+            let blank = rect_inst([0.0; 4], [0.0; 4], 0.0, clip, fade);
+            self.instances.resize(open.first + self.paint.deco_scratch.len(), blank);
+        } else {
+            for d in &self.paint.deco_scratch {
+                let alpha = reveal.map_or(1.0, |f| f.alpha(d.byte, deco_time));
+                self.instances.push(instance(leaf, d, d.rect, alpha));
             }
-            let mut inst = rect_inst(d.rect, c, d.radius, clip, fade);
-            if let Some(corners) = d.corners {
-                let half = d.rect[2].min(d.rect[3]) * 0.5;
-                inst.radii = corners.map(|r| r.min(half));
-            }
-            if let Some((rc, rw)) = d.ring {
-                inst.border = premul(rc, o * alpha, srgb);
-                inst.params[0] = rw;
-                // The opacity the colours carry, so the ring hides the chip's fill by its own alpha.
-                inst.params[3] = o * alpha;
-                if let Some(sides) = d.ring_sides {
-                    inst.uv = sides;
-                }
-            }
-            self.instances.push(inst);
         }
         let pill_fg_default = spec.cold.pill_colors.and_then(|(_, fg)| fg).unwrap_or(color);
         let el_icon_anim_rate = n.vis.icon_anim_rate;

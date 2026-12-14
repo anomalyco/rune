@@ -11,7 +11,7 @@ const WHOLE_PIECE_MAX_LINES: usize = 64;
 const WHOLE_PIECE_MAX_BYTES: usize = 4096;
 
 impl RuntimeCore {
-    pub(super) fn paint_text_glyphs(&mut self, leaf: &TextLeaf, link_fx: &links::LinkFx, opening: Option<[f32; 3]>, glyph_count: &mut usize) {
+    pub(super) fn paint_text_glyphs(&mut self, leaf: &TextLeaf, link_fx: &links::LinkFx, opening: Option<&Opening>, glyph_count: &mut usize) {
         let &TextLeaf {
             i, s, srgb, o, color, tk, raster, scale_motion, place_masks, direct, rest_origin, glide, clip, fade, shown, selected_ink, ..
         } = leaf;
@@ -20,11 +20,6 @@ impl RuntimeCore {
         let text_str = spec.display_str(n.input.as_deref());
         let flow = laid.view();
         let wrap = self.motion.wrap_glides.get(&n.id);
-        // A rectangular cut through a rounded corner can move the cell's
-        // clip to an outer layer. Its logical clip still bounds the ink.
-        let ink_clip = if opening.is_some() && let Some(p) = n.parent() {
-            intersect(clip, self.paint.inh_clip_of(&self.paint.inh_scratch[p]))
-        } else { clip };
         // Only a streaming growth edge uncovers whole lines. A nearer scroll
         // viewport clips normally, even when it contains a growing table.
         let ink_bottom = wrap.map_or(leaf.y1, |g| leaf.y0 + g.ink_size()[1] * s * tk);
@@ -393,23 +388,21 @@ impl RuntimeCore {
             let base_exp = if cacheable { self.text.coverage_exponent(base) } else { 1.0 };
             let mut cached_ink: (u32, [f32; 4], f32) = (0, base, base_exp);
             let glyphs = if lands { &mut [][..] } else { &mut self.paint.glyph_scratch[..] };
-            let mut lines = layout.lines();
+            let mut lines = layout.lines().enumerate();
             let (mut line_end, mut next, mut clearance) = (0, 0, 1.0);
-            let mut shift = 0.0;
+            let (mut line_index, mut shift, mut cut) = (0, 0.0, f32::NEG_INFINITY);
             for index in 0..glyphs.len() {
                 if (growing || opening.is_some()) && index == next {
                     // One fade per moving line fragment, including its deepest
                     // descender. Never reveal individual letters at different times.
                     let byte = glyphs[index].byte;
                     while line_end <= byte as usize {
-                        let Some(line) = lines.next() else { line_end = usize::MAX; break; };
+                        let Some((li, line)) = lines.next() else { line_end = usize::MAX; break; };
                         line_end = line.text_range().end;
-                        // Parley falls back to Start only on an overflowing
-                        // line. Its neighbours keep their own alignment.
-                        if let Some([l, r, _]) = opening {
-                            let m = line.metrics();
-                            shift = if m.advance - m.hanging_advance <= n.local.w * s { 0.0 }
-                                else if layout.is_rtl() { -r } else { l };
+                        if let Some(open) = opening {
+                            line_index = (li + flow.piece_line_offset(&piece)) as u32;
+                            shift = open.shift(&line, layout.is_rtl());
+                            cut = f32::NEG_INFINITY;
                         }
                     }
                     let dy = |at: u32| wrap.map_or(0.0, |w| w.offset(at as usize)[1]);
@@ -425,7 +418,7 @@ impl RuntimeCore {
                             let b = piece.content(prev.max(g.byte) as usize);
                             if text_str.get(a..b).is_some_and(|s| s.contains(char::is_whitespace)) { break; }
                             prev = g.byte;
-                            g.rect[0] += shift * raster;
+                            Opening::place(g, shift * raster);
                             left = left.min(g.rect[0]);
                             right = right.max(g.rect[0] + g.rect[2]);
                         }
@@ -435,18 +428,18 @@ impl RuntimeCore {
                     let edge = origin[1] + (bottom - r_origin[1]) * zoom;
                     let fade_px = s * tk * 4.0;
                     clearance = if growing { ((clip[3] - edge) / fade_px).clamp(0.0, 1.0) } else { 1.0 };
-                    if let Some([l, r, b]) = opening {
-                        let left = origin[0] + (left - r_origin[0]) * zoom;
-                        let right = origin[0] + (right - r_origin[0]) * zoom;
-                        let room = [left - ink_clip[0], ink_clip[2] - right, ink_clip[3] - edge];
-                        for (now, more) in room.into_iter().zip([l - shift, r + shift, b]) {
-                            // A word too wide even at rest keeps its ordinary
-                            // clip, rather than popping in when the spring ends.
-                            let rest = now + more * tk;
-                            if more > 0.0 && rest > 0.0 {
-                                clearance = clearance.min((now / rest.min(fade_px)).max(0.0));
-                            }
-                        }
+                    if let Some(open) = opening {
+                        let x = |p: f32| origin[0] + (p - r_origin[0]) * zoom;
+                        let hi = glyphs.get(next).filter(|g| (g.byte as usize) < line_end)
+                            .map_or(f32::INFINITY, |g| ((x(right) + x(g.rect[0] + shift * raster)) * 0.5).round());
+                        let reveal = |at: u32| piece_reveal.map_or(1.0, |f| {
+                            let a = piece.content(byte.min(prev) as usize) as u32;
+                            let b = piece.content(byte.max(prev) as usize) as u32;
+                            f.alpha(at.clamp(a, b), self.scene.store().node_time(n.id))
+                        });
+                        clearance = open.word(leaf, line_index, shift, [cut, hi], [x(left), x(right), edge],
+                            clearance, reveal, &self.paint.deco_scratch, &mut self.instances);
+                        cut = hi;
                     }
                 }
                 let q = &glyphs[index];
