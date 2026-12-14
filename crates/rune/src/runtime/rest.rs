@@ -252,6 +252,7 @@ impl RuntimeCore {
         self.commit.dirty = true;
         self.commit.relayout = true;
         self.tree.sync_nodes_gauge(None);
+        self.tree.clear_seen_scratch();
         self.commit.sync_scene_gauge(&self.scene);
         self.sync_interaction_gauge();
         rune_core::shrink_tracked_slab();

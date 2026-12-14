@@ -109,62 +109,41 @@ impl TreeState {
     /// entries, so neither named nor digest-backed memos are double-counted across
     /// `rune.runtime.nodes` and `rune.runtime.memo.{live,cold}` while non-memo shared `Rc`s
     /// (such as `FrozenMap`, `ParkedKey::List`, or sibling clones) are counted once.
-    fn has_shared_rcs(&self) -> bool {
-        self.nodes.iter().any(|n| {
-            n.key.as_ref().is_some_and(|k| Rc::strong_count(k) > 1)
-                || n.handlers.get().is_some()
-                || n.vis.cold.extra_get().is_some_and(|ex| {
-                    n.vis.cold.extra_strong_count() > 1
-                        || ex.cold.get().is_some_and(|vc| {
-                            ex.cold.strong_count() > 1 || vc.rare.strong_count() > 1
-                        })
-                })
-                || n.cold.extra().is_some_and(|ex| {
-                    ex.text.as_ref().is_some_and(|tn| {
-                        tn.spec.strong_count() > 1
-                            || matches!(&tn.spec.content, crate::el::TextStr::Shared(rc) if Rc::strong_count(rc) > 1)
-                            || matches!(
-                                &tn.spec.spans,
-                                crate::el::SharedSpans::Shared(rc)
-                                    | crate::el::SharedSpans::SharedCertified(rc, _)
-                                    if Rc::strong_count(rc) > 1
-                            )
-                            || matches!(
-                                &tn.spec.spans,
-                                crate::el::SharedSpans::ColorShared(rc, _)
-                                    if Rc::strong_count(rc) > 1
-                            )
-                            || !tn.spec.cold.is_empty()
-                    }) || ex.cold.get().is_some_and(|c| {
-                        ex.cold.strong_count() > 1
-                            || c.focus.strong_count() > 1
-                            || c.rare.strong_count() > 1
-                            || c.memo.as_ref().is_some_and(|(p, _)| Rc::strong_count(p) > 1)
-                    })
-                })
-        })
-    }
-
     pub(in crate::runtime) fn retained_bytes_with_memo(
         &self,
         memo: Option<&crate::memo::MemoCache>,
     ) -> usize {
-        let mut seen: HashSet<usize> = HashSet::default();
+        let mut seen = self.seen_scratch.borrow_mut();
+        seen.clear();
         if let Some(cache) = memo
             && !cache.is_empty()
-            && self.has_shared_rcs()
         {
             cache.seed_owned_rc_addrs(&mut seen);
         }
-        self.retained_bytes_inner(false, &mut seen)
+        let bytes = self.retained_bytes_inner(false, &mut seen);
+        let cap = seen.len().saturating_mul(2).max(64);
+        seen.clear();
+        if seen.capacity() > cap.saturating_mul(2).saturating_add(16) {
+            seen.shrink_to(cap);
+        }
+        bytes
+    }
+
+    /// Releases `seen_scratch` heap storage when the window hides (`release_hidden`).
+    #[inline]
+    pub(in crate::runtime) fn clear_seen_scratch(&mut self) {
+        *self.seen_scratch.get_mut() = HashSet::default();
     }
 
     /// Retained heap bytes with a boolean fallback (`memo_active`) for callers without a
     /// `MemoCache` reference; skips shared `Rc`s when `memo_active` is true.
     #[cfg(test)]
     pub(in crate::runtime) fn retained_bytes(&self, memo_active: bool) -> usize {
-        let mut seen: HashSet<usize> = HashSet::default();
-        self.retained_bytes_inner(memo_active, &mut seen)
+        let mut seen = self.seen_scratch.borrow_mut();
+        seen.clear();
+        let bytes = self.retained_bytes_inner(memo_active, &mut seen);
+        seen.clear();
+        bytes
     }
 
     fn retained_bytes_inner(&self, skip_shared: bool, seen: &mut HashSet<usize>) -> usize {

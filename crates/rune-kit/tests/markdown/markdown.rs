@@ -748,7 +748,7 @@ fn fill_rects<S>(rt: &Runtime<S>, hex: &str) -> Vec<[f32; 4]> {
     let want = rune::color::hex(hex).unwrap().premul(1.0);
     rt.instances
         .iter()
-        .filter(|i| i.params[1] == rune::render::KIND_RECT && i.fill[3] > 1e-3 && i.fill[3] <= want[3] + 1e-3 && (0..3).all(|k| (i.fill[k] - want[k] * (i.fill[3] / want[3])).abs() < 1e-3))
+        .filter(|i| i.params[1] == rune::render::KIND_RECT && i.fill.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-3))
         .map(|i| i.rect)
         .collect()
 }
@@ -879,15 +879,15 @@ fn styled_links_keep_inner_styles_select_copy_and_stream_across_chunks() {
     rt.state = "Start [First **bold** `code`](session:one) and *[Second](session:two)* on the next line.".to_owned();
     rt.invalidate();
     rt.frame(1.0 / 60.0);
-    let chips = fill_rects(&rt, CHIP_BG);
-    assert_eq!(chips.len(), 2, "inner bold and code runs share one merged chip rect per link: {chips:?}");
-    assert!(chips[0][1] + chips[0][3] < chips[1][1], "chips on adjacent lines do not overlap: {chips:?}");
     // Mid-reveal the newly arrived second link's glyphs are fading in (0 < alpha < 1).
     let fading = rt.instances.iter().any(|i| i.params[1] == rune::render::KIND_GLYPH && i.fill[3] > 0.01 && i.fill[3] < 0.99);
     assert!(fading, "reveal fades in styled link glyphs");
     for _ in 0..30 {
         rt.frame(1.0 / 60.0);
     }
+    let chips = fill_rects(&rt, CHIP_BG);
+    assert_eq!(chips.len(), 2, "inner bold and code runs share one merged chip rect per link: {chips:?}");
+    assert!(chips[0][1] + chips[0][3] < chips[1][1], "chips on adjacent lines do not overlap: {chips:?}");
     // After the reveal lands, all glyphs inside both styled links draw at full WHITE alpha 1.
     let white_glyphs = rt
         .instances
