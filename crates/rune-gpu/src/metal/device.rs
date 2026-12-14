@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU16, AtomicU64, AtomicUsi
 use std::sync::atomic::AtomicU32;
 
 use objc2::runtime::{AnyObject, ProtocolObject, Sel};
+use objc2_foundation::NSString;
 use objc2_metal::{MTLArgumentBuffersTier, MTLCommandQueue, MTLDepthStencilDescriptor, MTLDepthStencilState, MTLDevice, MTLGPUFamily, MTLLanguageVersion, MTLLibrary, MTLSharedEvent};
 use rune_core::sync::Mutex;
 use wgpu::custom::*;
@@ -483,15 +484,13 @@ pub(super) fn probe_bc_texture_compression(raw: &ProtocolObject<dyn MTLDevice>) 
         .then(|| raw.supportsBCTextureCompression())
 }
 
-/// Probes whether `obj` (an `MTLDevice` Objective-C object) can safely create an
-/// `MTLBinaryArchive`.
+/// Probes whether `obj` (an `MTLDevice` Objective-C object) exposes `MTLBinaryArchive` and, on
+/// macOS 13+ / iOS 16+ / tvOS 16+ / visionOS 1+, a valid non-empty `-[MTLDevice architecture].name`.
 ///
-/// Returns `Some(false)` when `newBinaryArchiveWithDescriptor:error:` is unavailable or when
-/// `-[MTLDevice architecture]` is exposed and returns `nil` (some Intel and paravirtualized macOS
-/// devices return a `nil` architecture, which aborts inside Metal's
-/// `+[MTLLoader sliceIDForDevice:legacyDriverVersion:airntDriverVersion:]`). Returns `Some(true)`
-/// when both checks pass, and `None` when binary archives are supported on an OS or proxy class
-/// without the `architecture` selector (pre-macOS 13 / iOS 16).
+/// Fails closed (`Some(false)`) whenever `newBinaryArchiveWithDescriptor:error:` is unavailable or,
+/// on macOS 13+ / iOS 16+ / tvOS 16+ / visionOS 1+, when `-[MTLDevice architecture]` is absent,
+/// returns `nil`, or reports a `nil`/empty `name` (some Intel and paravirtualized macOS devices
+/// otherwise abort inside `+[MTLLoader sliceIDForDevice:legacyDriverVersion:airntDriverVersion:]`).
 pub(super) fn probe_binary_archive_obj(obj: &AnyObject) -> Option<bool> {
     let cls = AnyObject::class(obj);
     if !(objc2::available!(macos = 11.0, ios = 14.0, tvos = 14.0, visionos = 1.0)
@@ -499,30 +498,57 @@ pub(super) fn probe_binary_archive_obj(obj: &AnyObject) -> Option<bool> {
     {
         return Some(false);
     }
-    if !(objc2::available!(macos = 13.0, ios = 16.0, tvos = 16.0, visionos = 1.0)
-        && cls.responds_to(objc2::sel!(architecture)))
-    {
-        return None;
+    if objc2::available!(macos = 13.0, ios = 16.0, tvos = 16.0, visionos = 1.0) {
+        if !cls.responds_to(objc2::sel!(architecture)) {
+            return Some(false);
+        }
+        let has_valid_architecture = objc2::rc::autoreleasepool(|_| {
+            // SAFETY: `cls.responds_to(sel!(architecture))` verified the selector exists on
+            // `obj`'s class; `-[MTLDevice architecture]` takes no arguments and returns an
+            // autoreleased `MTLArchitecture *` that may be `nil` at runtime despite SDK nonnull
+            // annotations.
+            let arch: Option<objc2::rc::Retained<AnyObject>> =
+                unsafe { objc2::msg_send![obj, architecture] };
+            let Some(arch) = arch else {
+                return false;
+            };
+            if !AnyObject::class(&arch).responds_to(objc2::sel!(name)) {
+                return false;
+            }
+            // SAFETY: `AnyObject::class(&arch).responds_to(sel!(name))` verified `name` exists on
+            // `arch`; `-[MTLArchitecture name]` takes no arguments and returns an autoreleased
+            // `NSString *` that may be `nil` or empty on unsupported devices.
+            let name: Option<objc2::rc::Retained<NSString>> =
+                unsafe { objc2::msg_send![&*arch, name] };
+            name.is_some_and(|n| !n.is_empty())
+        });
+        return Some(has_valid_architecture);
     }
-    let has_architecture = objc2::rc::autoreleasepool(|_| {
-        // SAFETY: `cls.responds_to(sel!(architecture))` verified the selector exists on `obj`'s
-        // class; `-[MTLDevice architecture]` takes no arguments and returns an autoreleased
-        // `MTLArchitecture *` that may be `nil` at runtime despite SDK nonnull annotations.
-        let arch: Option<objc2::rc::Retained<AnyObject>> =
-            unsafe { objc2::msg_send![obj, architecture] };
-        arch.is_some()
-    });
-    Some(has_architecture)
+    Some(true)
 }
 
 /// Probes whether `raw` can safely create an `MTLBinaryArchive` (`Features::PIPELINE_CACHE`).
+///
+/// Requires an Apple-family GPU (`MTLGPUFamily::Apple1`, excluding Intel/AMD Macs and Intel macOS
+/// VMs), rejects paravirtualized GPUs (`Apple Paravirtual device` on both Intel and Apple Silicon
+/// VMs), and validates the Objective-C binary-archive and architecture selectors via
+/// [`probe_binary_archive_obj`].
 pub(super) fn probe_binary_archive(raw: &ProtocolObject<dyn MTLDevice>) -> Option<bool> {
+    if !raw.supportsFamily(MTLGPUFamily::Apple1) {
+        return Some(false);
+    }
+    let is_paravirtual = objc2::rc::autoreleasepool(|_| {
+        crate::features::is_paravirtual_metal_device_name(&raw.name().to_string())
+    });
+    if is_paravirtual {
+        return Some(false);
+    }
     probe_binary_archive_obj(raw.as_ref())
 }
 
 /// Whether `raw` can safely back a `PipelineCache` with an `MTLBinaryArchive`.
 pub(super) fn supports_binary_archive(raw: &ProtocolObject<dyn MTLDevice>) -> bool {
-    probe_binary_archive(raw).unwrap_or(true)
+    raw.supportsFamily(MTLGPUFamily::Apple1) && matches!(probe_binary_archive(raw), Some(true))
 }
 
 /// Queries whether `-[MTLDevice argumentBuffersSupport]` reports Tier 2 or higher.
