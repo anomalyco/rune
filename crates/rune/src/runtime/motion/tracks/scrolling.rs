@@ -395,7 +395,12 @@ impl RuntimeCore {
                         st.frame_scroll_motion = true;
                         let snap_hand = !direct && matches!(to, GlideTo::Snap(_)) && st.hand_at(now);
                         let before = st.offset;
-                        moving |= scroll_bottom::glide(st, dt);
+                        if self.settled && let GlideTo::Snap(aim) = to {
+                            st.offset = aim.clamp(0.0, st.max);
+                            st.land(sp.stick_bottom);
+                        } else {
+                            moving |= scroll_bottom::glide(st, dt);
+                        }
                         if direct {
                             st.moved();
                         }

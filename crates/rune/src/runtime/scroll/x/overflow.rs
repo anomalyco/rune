@@ -18,6 +18,7 @@ impl requests::ScrollTables {
         track_hand: bool,
         allow_rubber: bool,
         instant: bool,
+        settled: bool,
         shared_t_stop: Option<f64>,
     ) -> (bool, bool) {
         let Some(st) = self.scrolls.get_mut(&id) else {
@@ -47,6 +48,7 @@ impl requests::ScrollTables {
                 catch_up,
                 scale,
                 land_wheel,
+                settled,
             };
             st.x.motion.step(&mut st.x.offset, max, frame)
         };
@@ -191,7 +193,7 @@ impl RuntimeCore {
         let instant = (self.reduced_motion && !keep_reduced) || self.settled;
         let (moving, hand_stepped) = self.scroll.step_x_state(
             id, overflow, dt, catch_up, scale, land_wheel, self.clock, track_hand, allow_rubber,
-            instant, shared_t_stop,
+            instant, self.settled, shared_t_stop,
         );
         if hand_stepped {
             self.note_hand_scroll_frame(id, self.clock);

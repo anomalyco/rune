@@ -165,6 +165,9 @@ impl RuntimeCore {
             });
             let settle_instant = (self.reduced_motion && !keep_reduced) || self.settled;
             let (a, m) = self.apply_snap_settle(i, id, h, cur, max, SnapStrategy::Nearest { intended: cur }, prev_target, cross, settle_instant, sp.stick_bottom);
+            if a && let Some(st) = self.scroll.scrolls.get_mut(&id) {
+                st.fling_snap[usize::from(!h)] = true;
+            }
             return (a, m, false);
         }
         if layout_changed && !pinned {

@@ -507,7 +507,7 @@ impl RuntimeCore {
             if axes_x && self.plain_scroll_overflow_x(v).max(0.0).to_bits() != st.x.max.to_bits() { return Err("motion: a scroll"); }
             let (mut next_x, mut x_moving, mut moved_hand, mut source_x) = (st.x, false, false, None);
             if axes_x && !matches!(next_x.motion, XMotion::Rest) {
-                let frame = scroll_mode::XFrame { spring: st.spring, dt: step_dt, catch_up: false, scale: scale_f64, land_wheel: land_wheels };
+                let frame = scroll_mode::XFrame { spring: st.spring, dt: step_dt, catch_up: false, scale: scale_f64, land_wheel: land_wheels, settled: self.settled };
                 let stepped = next_x.motion.step(&mut next_x.offset, next_x.max, frame);
                 if !stepped.moving || next_x.offset <= 0.0 || next_x.offset >= next_x.max { return Err("motion: a scroll"); }
                 moved_hand |= stepped.by_hand;
