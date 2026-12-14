@@ -802,18 +802,14 @@ fn stick_bottom_pinned_and_unpinned_virtual_remount_preserves_clamp_and_notifica
 fn virtual_grid_and_definite_sized_images_admit_remount_layout_boundary() {
     use crate::pixels::Pixels;
 
-    let thumb = Pixels::new();
-    thumb.set(320, 320, vec![128u8; 320 * 320 * 4]);
-
-    let view = move |_: &(), _: &mut Cx<()>| {
-        let thumb_inner = thumb.clone();
+    fn view(_: &Pixels, _: &mut Cx<Pixels>) -> El {
         let grid = el().key("shelf").w_full().virtual_grid(
             240,
             (96.0, 96.0),
-            |_: &(), i| Cow::Owned(format!("card-{i}")),
-            move |_: &(), i| {
+            |_: &Pixels, i| Cow::Owned(format!("card-{i}")),
+            |thumb: &Pixels, i| {
                 el().size(96.0, 96.0)
-                    .pixels_fit(&thumb_inner, crate::SurfaceFit::Fill)
+                    .pixels_fit(thumb, crate::SurfaceFit::Fill)
                     .child(text(format!("{i}")).font(TextStyle::new(11.0, 400.0)))
             },
         );
@@ -829,10 +825,12 @@ fn virtual_grid_and_definite_sized_images_admit_remount_layout_boundary() {
                     })
                     .child(grid),
             )
-    };
+    }
 
-    let mut rt_cand = Runtime::new((), view.clone(), (400.0, 300.0), Env::new(true, 1.0));
-    let mut rt_ref = Runtime::new((), view, (400.0, 300.0), Env::new(true, 1.0));
+    let thumb = Pixels::new();
+    thumb.set(320, 320, vec![128u8; 320 * 320 * 4]);
+    let mut rt_cand = Runtime::new(thumb.clone(), view, (400.0, 300.0), Env::new(true, 1.0));
+    let mut rt_ref = Runtime::new(thumb, view, (400.0, 300.0), Env::new(true, 1.0));
     rt_ref.set_remount_layout_boundary(false);
     rt_cand.set_wheel_glide(false);
     rt_ref.set_wheel_glide(false);
