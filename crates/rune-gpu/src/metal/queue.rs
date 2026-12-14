@@ -216,7 +216,11 @@ impl QueueInterface for MetalQueue {
             }
             let wait_cb = output.transaction.then(|| cb.clone());
             self.0.commit_pending(&mut st, Pending { value, cb, keep, drawable: Some(drawable.clone()), has_external_wait });
-            st.frames.push_back(FrameEntry { surface_id: output.surface_id, value });
+            st.frames.push_back(FrameEntry {
+                surface_id: output.surface_id,
+                value,
+                transaction: output.transaction,
+            });
             wait_cb
         };
         if let Some(cb) = wait_cb {

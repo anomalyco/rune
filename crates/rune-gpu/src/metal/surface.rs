@@ -520,9 +520,14 @@ impl SurfaceInterface for MetalSurface {
             shared.reap();
             if transaction {
                 // Synchronous Core Animation transaction (`presentsWithTransaction = YES`: live
-                // resize, native materials, first frame, DotCycle handoff): wait for an in-flight
-                // frame to retire so the transaction acquires its drawable in order.
-                shared.pace_surface(surface_id, max_in_flight);
+                // resize, native materials, first frame, DotCycle handoff): drain any unretired
+                // non-transactional frames so an older async present cannot overtake this
+                // transaction, and pace in-flight transactional frames in order.
+                if !shared.pace_transactional_surface(surface_id, max_in_flight) {
+                    drop(layer_guard);
+                    self.last_timeout.store(TIMEOUT_SLOT_BUSY, Ordering::Release);
+                    return none(wgpu::SurfaceStatus::Timeout, Some(shared.clone()));
+                }
             } else if let Err(target) = shared.try_pace_surface(surface_id, max_in_flight) {
                 // Non-transactional frame: yield immediately as `Timeout` instead of stalling the
                 // AppKit main thread, while retiring the oldest in-flight frame and waking off-thread.

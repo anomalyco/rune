@@ -1,8 +1,10 @@
-//! Pure-Rust unit tests for [`Keep`] recent-pointer coalescing and usage balance.
+//! Pure-Rust unit tests for [`Keep`] coalescing, usage balance, and transactional pace targeting.
 
 use std::any::Any;
+use std::collections::VecDeque;
 use std::sync::Arc;
-use super::{KEEP_RECENT, Keep, TextureUses};
+use super::pace::transactional_pace_target;
+use super::{FrameEntry, KEEP_RECENT, Keep, TextureUses};
 
 #[test]
 fn keep_coalesces_repeated_objects_and_resets_on_clear() {
@@ -243,4 +245,59 @@ fn texture_uses_fence_tracks_submission_serials_without_waiting_for_idle() {
     f2.clear();
     assert_eq!(uses.active(), 0);
     assert_eq!(uses.capture_fence(), SharedTextureFence::Idle);
+}
+
+#[test]
+fn transactional_pace_target_drains_async_frames_and_pipelines_transactions() {
+    let entry = |surface_id, value, transaction| FrameEntry {
+        surface_id,
+        value,
+        transaction,
+    };
+
+    // Empty queue needs no wait.
+    let empty: VecDeque<FrameEntry> = VecDeque::new();
+    assert_eq!(transactional_pace_target(&empty, 1, 2), (None, None));
+
+    // Single async frame under max_in_flight = 2 must still drain before transactional acquire.
+    let one_async = VecDeque::from([entry(1, 1, false)]);
+    assert_eq!(transactional_pace_target(&one_async, 1, 2), (Some(1), Some(1)));
+
+    // Two async frames under max_in_flight = 2 must drain through the newest async frame (2).
+    let two_async = VecDeque::from([entry(1, 1, false), entry(1, 2, false)]);
+    assert_eq!(transactional_pace_target(&two_async, 1, 2), (Some(2), Some(2)));
+
+    // Single transactional frame under max_in_flight = 2 pipelines without blocking.
+    let one_tx = VecDeque::from([entry(1, 1, true)]);
+    assert_eq!(transactional_pace_target(&one_tx, 1, 2), (None, None));
+
+    // Two transactional frames under max_in_flight = 2 pace only on the oldest frame (1).
+    let two_tx = VecDeque::from([entry(1, 1, true), entry(1, 2, true)]);
+    assert_eq!(transactional_pace_target(&two_tx, 1, 2), (Some(1), None));
+
+    // Mixed [Async(1), Tx(2)] waits on 1 (covers both newest_async and pace_target).
+    let async_then_tx = VecDeque::from([entry(1, 1, false), entry(1, 2, true)]);
+    assert_eq!(transactional_pace_target(&async_then_tx, 1, 2), (Some(1), Some(1)));
+
+    // Mixed [Tx(1), Async(2)] drains through newest async frame (2), not just pace_target (1).
+    let tx_then_async = VecDeque::from([entry(1, 1, true), entry(1, 2, false)]);
+    assert_eq!(transactional_pace_target(&tx_then_async, 1, 2), (Some(2), Some(2)));
+
+    // Excess transactional frames [Tx(1), Tx(2), Tx(3)] under max_in_flight = 2 wait through 2.
+    let three_tx = VecDeque::from([entry(1, 1, true), entry(1, 2, true), entry(1, 3, true)]);
+    assert_eq!(transactional_pace_target(&three_tx, 1, 2), (Some(2), None));
+
+    // max_in_flight = 0 clamps to 1.
+    assert_eq!(transactional_pace_target(&one_tx, 1, 0), (Some(1), None));
+
+    // Sibling surface async and transactional frames never affect surface 1.
+    let mixed_surfaces = VecDeque::from([
+        entry(2, 10, false),
+        entry(2, 11, false),
+        entry(1, 12, true),
+        entry(3, 13, false),
+    ]);
+    assert_eq!(transactional_pace_target(&mixed_surfaces, 1, 2), (None, None));
+    assert_eq!(transactional_pace_target(&mixed_surfaces, 2, 2), (Some(11), Some(11)));
+    assert_eq!(transactional_pace_target(&mixed_surfaces, 3, 2), (Some(13), Some(13)));
 }
