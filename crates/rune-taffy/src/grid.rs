@@ -93,50 +93,40 @@ fn expand_explicit_axis<F>(
 where
     F: FnMut(LayoutInput, Option<usize>, &CompactStyle) -> LayoutOutput,
 {
-    {
-        let style = view.get_grid_container_style(node);
-        let auto_ok = if is_col {
-            style.grid_auto_columns().all(|t| track_is_fast(t, definite_axis))
-        } else {
-            style.grid_auto_rows().all(|t| track_is_fast(t, definite_axis))
-        };
-        if !auto_ok {
-            return None;
-        }
+    let store = &mut *view.store;
+    let style = &store.slots[u64::from(node) as usize].style;
+    let auto_ok = if is_col {
+        style.grid_auto_columns().all(|t| track_is_fast(t, definite_axis))
+    } else {
+        style.grid_auto_rows().all(|t| track_is_fast(t, definite_axis))
+    };
+    if !auto_ok {
+        return None;
     }
     let tracks_vec = if is_col {
-        &mut view.store.scratch.grid_cols
+        &mut store.scratch.grid_cols
     } else {
-        &mut view.store.scratch.grid_rows
+        &mut store.scratch.grid_rows
     };
     tracks_vec.push(FastTrack::gutter(LengthPercentage::ZERO));
-    let comp_count = {
-        let style = view.get_grid_container_style(node);
-        let list = if is_col {
-            style.grid_template_columns()
-        } else {
-            style.grid_template_rows()
-        };
-        list.map_or(0, |it| it.len())
+    let list = if is_col {
+        style.grid_template_columns()
+    } else {
+        style.grid_template_rows()
     };
     let mut explicit = 0usize;
-    for comp_i in 0..comp_count {
-        let mut single_track: Option<TrackSizingFunction> = None;
-        let mut rep_count = 0usize;
-        let mut rep_len = 0usize;
-        {
-            let style = view.get_grid_container_style(node);
-            let comp = if is_col {
-                style.grid_template_columns().unwrap().nth(comp_i).unwrap()
-            } else {
-                style.grid_template_rows().unwrap().nth(comp_i).unwrap()
-            };
+    if let Some(list) = list {
+        for comp in list {
             match comp {
                 GenericGridTemplateComponent::Single(t) => {
-                    if !track_is_fast(t, definite_axis) {
+                    if !track_is_fast(t, definite_axis) || explicit >= MAX_FAST_GRID_TRACKS {
                         return None;
                     }
-                    single_track = Some(t);
+                    if explicit > 0 {
+                        tracks_vec.push(FastTrack::gutter(gap));
+                    }
+                    tracks_vec.push(FastTrack::track(t.min, t.max));
+                    explicit += 1;
                 }
                 GenericGridTemplateComponent::Repeat(rep) => {
                     let RepetitionCount::Count(n) = rep.count() else {
@@ -147,53 +137,22 @@ where
                     {
                         return None;
                     }
-                    rep_count = n as usize;
-                    rep_len = rep.tracks().len();
-                }
-            }
-        }
-        if let Some(t) = single_track {
-            if explicit >= MAX_FAST_GRID_TRACKS {
-                return None;
-            }
-            let tracks_vec = if is_col {
-                &mut view.store.scratch.grid_cols
-            } else {
-                &mut view.store.scratch.grid_rows
-            };
-            if explicit > 0 {
-                tracks_vec.push(FastTrack::gutter(gap));
-            }
-            tracks_vec.push(FastTrack::track(t.min, t.max));
-            explicit += 1;
-        } else {
-            if explicit.saturating_add(rep_count.saturating_mul(rep_len)) > MAX_FAST_GRID_TRACKS {
-                return None;
-            }
-            for _ in 0..rep_count {
-                for ti in 0..rep_len {
-                    let t = {
-                        let style = view.get_grid_container_style(node);
-                        let comp = if is_col {
-                            style.grid_template_columns().unwrap().nth(comp_i).unwrap()
-                        } else {
-                            style.grid_template_rows().unwrap().nth(comp_i).unwrap()
-                        };
-                        let GenericGridTemplateComponent::Repeat(rep) = comp else {
-                            unreachable!()
-                        };
-                        rep.tracks().nth(ti).unwrap()
-                    };
-                    let tracks_vec = if is_col {
-                        &mut view.store.scratch.grid_cols
-                    } else {
-                        &mut view.store.scratch.grid_rows
-                    };
-                    if explicit > 0 {
-                        tracks_vec.push(FastTrack::gutter(gap));
+                    let rep_count = n as usize;
+                    let rep_len = rep.tracks().len();
+                    if explicit.saturating_add(rep_count.saturating_mul(rep_len))
+                        > MAX_FAST_GRID_TRACKS
+                    {
+                        return None;
                     }
-                    tracks_vec.push(FastTrack::track(t.min, t.max));
-                    explicit += 1;
+                    for _ in 0..rep_count {
+                        for t in rep.tracks() {
+                            if explicit > 0 {
+                                tracks_vec.push(FastTrack::gutter(gap));
+                            }
+                            tracks_vec.push(FastTrack::track(t.min, t.max));
+                            explicit += 1;
+                        }
+                    }
                 }
             }
         }

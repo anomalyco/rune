@@ -553,6 +553,404 @@ fn reduced_motion_tx_instant_and_invalid_deceleration_fallbacks() {
 }
 
 #[test]
+fn keep_under_reduced_motion_constant_decel_glides_under_system_and_cx_reduced_motion() {
+    let opts = ScrollFling::deceleration(1500.0).keep_under_reduced_motion(true);
+    let mut rt = Runtime::new(
+        ListState { rows: 100, ..Default::default() },
+        vertical_view,
+        (200.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt.set_system_reduced_motion(true);
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.fling_with("list", [0.0, -600.0], opts));
+    assert!(rt.frame(0.0), "keep_under_reduced_motion(true) must animate under OS reduced motion");
+    assert_eq!(scroll_state(&rt, "list").coast_elastic, [false, true]);
+    assert_eq!(scroll_state(&rt, "list").coast_decel, [0.0, 1500.0]);
+    assert_eq!(scroll_state(&rt, "list").coast_keep_reduced, [false, true]);
+
+    let frames = settle(&mut rt, 120);
+    assert_eq!(frames, 24, "600 pt/s at 1500 pt/s^2 stops in 24 frames (0.4 s)");
+    let st = scroll_state(&rt, "list");
+    assert!((st.offset - 120.0).abs() < 1e-2, "expected exact v^2/(2a)=120.0, got {:.4}", st.offset);
+    assert_eq!(st.coast(), 0.0);
+    assert_eq!(st.coast_elastic, [false, false]);
+    assert_eq!(st.coast_decel, [0.0, 0.0]);
+    assert_eq!(st.coast_keep_reduced, [false, false]);
+    assert!(!rt.frame(DT));
+
+    // App-side Cx::reduced_motion(true) + !cx.system_reduced_motion() pattern.
+    fn cx_reduced_list(s: &ListState, cx: &mut Cx<ListState>) -> El {
+        cx.reduced_motion(true);
+        vertical_view(s, cx)
+    }
+    let mut rt_cx = Runtime::new(ListState { rows: 100, ..Default::default() }, cx_reduced_list, (200.0, 200.0), Env::new(true, 1.0));
+    rt_cx.frame(0.0);
+    assert!(rt_cx.reduced_motion() && !rt_cx.system_reduced_motion());
+    let keep_os = !rt_cx.system_reduced_motion();
+    rt_cx.update(|_, tx| tx.fling_with("list", [0.0, -600.0], ScrollFling::deceleration(1500.0).keep_under_reduced_motion(keep_os)));
+    assert!(rt_cx.frame(0.0));
+    settle(&mut rt_cx, 120);
+    assert!((scroll_state(&rt_cx, "list").offset - 120.0).abs() < 1e-2);
+    assert_eq!(scroll_state(&rt_cx, "list").coast_keep_reduced, [false, false]);
+
+    rt_cx.set_system_reduced_motion(true);
+    rt_cx.frame(0.0);
+    let keep_os_now = !rt_cx.system_reduced_motion();
+    assert!(!keep_os_now);
+    rt_cx.update(|_, tx| tx.fling_with("list", [0.0, -600.0], ScrollFling::deceleration(1500.0).keep_under_reduced_motion(keep_os_now)));
+    assert!(!rt_cx.frame(DT), "passing !system_reduced_motion() must skip fling when OS Reduce Motion is on");
+    assert!((scroll_state(&rt_cx, "list").offset - 120.0).abs() < 1e-2);
+    assert_eq!(scroll_state(&rt_cx, "list").coast_keep_reduced, [false, false]);
+}
+
+#[test]
+fn keep_under_reduced_motion_touch_curve_2d_scroll_xy_and_rtl_horizontal() {
+    // 1. Default touch-parity exponential curve under reduced motion.
+    let mut rt = Runtime::new(ListState { rows: 100, ..Default::default() }, vertical_view, (200.0, 200.0), Env::new(true, 1.0));
+    rt.set_system_reduced_motion(true);
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.fling_with("list", [0.0, -900.0], ScrollFling::new().keep_under_reduced_motion(true)));
+    assert!(rt.frame(0.0));
+    assert_eq!((scroll_state(&rt, "list").coast_decel, scroll_state(&rt, "list").coast_keep_reduced), ([0.0, 0.0], [false, true]));
+    settle(&mut rt, 300);
+    let expected = f64::from(900.0 - TOUCH_END_COAST_VEL) / f64::from(SCROLL_DECAY);
+    let st = scroll_state(&rt, "list");
+    assert!((st.offset - expected).abs() < 5.0);
+    assert_eq!((st.coast_elastic, st.coast_keep_reduced), ([false, false], [false, false]));
+
+    // 2. 2D scroll_xy diagonal fling under reduced motion.
+    let decel_keep = ScrollFling::deceleration(1500.0).keep_under_reduced_motion(true);
+    let mut rt_xy = Runtime::new(BoardState::default(), board_view, (200.0, 200.0), Env::new(true, 1.0));
+    rt_xy.set_system_reduced_motion(true);
+    rt_xy.frame(0.0);
+    rt_xy.update(|_, tx| tx.fling_with("board", [-600.0, -800.0], decel_keep));
+    assert!(rt_xy.frame(0.0));
+    assert_eq!(scroll_state(&rt_xy, "board").coast_keep_reduced, [true, true]);
+    settle(&mut rt_xy, 120);
+    let st_xy = scroll_state(&rt_xy, "board");
+    assert!((st_xy.x.offset - 200.0).abs() < 1e-2 && (st_xy.offset - 800.0 / 3.0).abs() < 1e-2);
+    assert_eq!((st_xy.coast_elastic, st_xy.coast_decel, st_xy.coast_keep_reduced), ([false, false], [0.0, 0.0], [false, false]));
+
+    // 3. RTL horizontal fling under reduced motion.
+    let mut rt_rtl = Runtime::new(Direction::Rtl, strip_view, (200.0, 100.0), Env::new(true, 1.0));
+    rt_rtl.set_system_reduced_motion(true);
+    rt_rtl.frame(0.0);
+    rt_rtl.update(|_, tx| tx.fling_with("strip", [600.0, 0.0], decel_keep));
+    assert!(rt_rtl.frame(0.0));
+    assert_eq!(scroll_state(&rt_rtl, "strip").coast_keep_reduced, [true, false]);
+    settle(&mut rt_rtl, 120);
+    let st_rtl = scroll_state(&rt_rtl, "strip");
+    assert!((st_rtl.x.offset - 120.0).abs() < 1e-2);
+    assert_eq!((st_rtl.coast_elastic, st_rtl.coast_decel, st_rtl.coast_keep_reduced), ([false, false], [0.0, 0.0], [false, false]));
+}
+
+#[test]
+fn keep_under_reduced_motion_mid_coast_toggle_and_followup_default_fling() {
+    let mut rt = Runtime::new(
+        ListState { rows: 100, ..Default::default() },
+        vertical_view,
+        (200.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    // 1. Mid-coast reduced-motion toggle lets an exempt fling finish its exact travel.
+    rt.update(|_, tx| {
+        tx.fling_with(
+            "list",
+            [0.0, -600.0],
+            ScrollFling::deceleration(1500.0).keep_under_reduced_motion(true),
+        );
+    });
+    for _ in 0..4 {
+        assert!(rt.frame(DT));
+    }
+    let mid = scroll_state(&rt, "list").offset;
+    assert!(mid > 20.0 && mid < 120.0);
+    rt.set_system_reduced_motion(true);
+    settle(&mut rt, 120);
+    let st = scroll_state(&rt, "list");
+    assert!((st.offset - 120.0).abs() < 1e-2, "exempt fling must finish after mid-coast toggle, got {:.4}", st.offset);
+    assert_eq!(st.coast_keep_reduced, [false, false]);
+
+    // 2. Mid-coast reduced-motion toggle halts a default (non-exempt) fling immediately.
+    rt.set_system_reduced_motion(false);
+    rt.update(|_, tx| tx.scroll_to_instant("list", 0.0, 0.0));
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.fling_with("list", [0.0, -600.0], ScrollFling::deceleration(1500.0)));
+    for _ in 0..4 {
+        assert!(rt.frame(DT));
+    }
+    let mid_def = scroll_state(&rt, "list").offset;
+    rt.set_system_reduced_motion(true);
+    assert!(!rt.frame(DT), "non-exempt fling must halt when reduced motion turns on mid-coast");
+    assert_eq!(scroll_state(&rt, "list").offset, mid_def);
+    assert_eq!(scroll_state(&rt, "list").coast_elastic, [false, false]);
+    assert_eq!(scroll_state(&rt, "list").coast_keep_reduced, [false, false]);
+
+    // 3. Follow-up default fling clears an in-flight exemption and halts under reduced motion.
+    rt.update(|_, tx| {
+        tx.fling_with(
+            "list",
+            [0.0, -1500.0],
+            ScrollFling::deceleration(1500.0).keep_under_reduced_motion(true),
+        );
+    });
+    for _ in 0..5 {
+        assert!(rt.frame(DT));
+    }
+    assert_eq!(scroll_state(&rt, "list").coast_keep_reduced, [false, true]);
+    let mid_exempt = scroll_state(&rt, "list").offset;
+    rt.update(|_, tx| tx.fling("list", [0.0, -900.0]));
+    assert!(!rt.frame(DT), "follow-up default fling must clear exemption and halt");
+    let st_after = scroll_state(&rt, "list");
+    assert_eq!(st_after.offset, mid_exempt);
+    assert_eq!(st_after.coast(), 0.0);
+    assert_eq!(st_after.coast_elastic, [false, false]);
+    assert_eq!(st_after.coast_decel, [0.0, 0.0]);
+    assert_eq!(st_after.coast_keep_reduced, [false, false]);
+}
+
+#[test]
+fn keep_under_reduced_motion_yields_to_instant_settle_stop_scroll_and_pointer_down() {
+    let opts = ScrollFling::deceleration(1500.0).keep_under_reduced_motion(true);
+    let mut rt = Runtime::new(
+        ListState { rows: 100, ..Default::default() },
+        vertical_view,
+        (200.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt.set_system_reduced_motion(true);
+    rt.frame(0.0);
+
+    // 1. Explicit Tx::instant() wins over keep_under_reduced_motion(true).
+    rt.update(|_, tx| {
+        tx.instant();
+        tx.fling_with("list", [0.0, -1500.0], opts);
+    });
+    assert!(!rt.frame(DT));
+    assert_eq!(scroll_state(&rt, "list").offset, 0.0);
+    assert_eq!(scroll_state(&rt, "list").coast_keep_reduced, [false, false]);
+
+    // 2. Explicit Tx::settle() wins over keep_under_reduced_motion(true).
+    rt.update(|_, tx| {
+        tx.settle();
+        tx.fling_with("list", [0.0, -1500.0], opts);
+    });
+    assert!(!rt.frame(DT));
+    assert_eq!(scroll_state(&rt, "list").offset, 0.0);
+    assert_eq!(scroll_state(&rt, "list").coast_keep_reduced, [false, false]);
+
+    // 3. Runtime::settle_all() lands an in-flight exempt fling immediately.
+    rt.update(|_, tx| tx.fling_with("list", [0.0, -1500.0], opts));
+    for _ in 0..4 {
+        assert!(rt.frame(DT));
+    }
+    let mid = scroll_state(&rt, "list").offset;
+    assert!(mid > 50.0);
+    rt.settle_all();
+    assert!(!rt.frame(DT));
+    let st_settled = scroll_state(&rt, "list");
+    assert_eq!(st_settled.offset, mid);
+    assert_eq!(st_settled.coast(), 0.0);
+    assert_eq!(st_settled.coast_elastic, [false, false]);
+    assert_eq!(st_settled.coast_decel, [0.0, 0.0]);
+    assert_eq!(st_settled.coast_keep_reduced, [false, false]);
+
+    // 4. Tx::stop_scroll() halts an in-flight exempt fling immediately.
+    rt.update(|_, tx| tx.fling_with("list", [0.0, -1500.0], opts));
+    for _ in 0..4 {
+        assert!(rt.frame(DT));
+    }
+    let mid_stop = scroll_state(&rt, "list").offset;
+    rt.update(|_, tx| tx.stop_scroll("list"));
+    assert!(!rt.frame(DT));
+    assert_eq!(scroll_state(&rt, "list").offset, mid_stop);
+    assert_eq!(scroll_state(&rt, "list").coast_elastic, [false, false]);
+    assert_eq!(scroll_state(&rt, "list").coast_keep_reduced, [false, false]);
+
+    // 5. Pointer down halts an in-bounds exempt fling and clears coast_keep_reduced.
+    rt.update(|_, tx| tx.fling_with("list", [0.0, -1500.0], opts));
+    for _ in 0..4 {
+        assert!(rt.frame(DT));
+    }
+    let mid_press = scroll_state(&rt, "list").offset;
+    rt.pointer_down(100.0, 100.0);
+    assert!(!rt.frame(DT));
+    assert_eq!(scroll_state(&rt, "list").offset, mid_press);
+    assert_eq!(scroll_state(&rt, "list").coast_elastic, [false, false]);
+    assert_eq!(scroll_state(&rt, "list").coast_keep_reduced, [false, false]);
+    rt.pointer_up(100.0, 100.0);
+    rt.frame(DT);
+
+    // 6. Pointer down while overscrolled preserves rebound under reduced motion and clears on rest.
+    rt.update(|_, tx| tx.scroll_to_instant("list", 0.0, 0.0));
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.fling_with("list", [0.0, 1500.0], opts));
+    for _ in 0..3 {
+        assert!(rt.frame(DT));
+    }
+    assert!(scroll_state(&rt, "list").offset < -5.0);
+    rt.pointer_down(100.0, 100.0);
+    assert_eq!(scroll_state(&rt, "list").coast(), 0.0);
+    assert_eq!(scroll_state(&rt, "list").coast_decel, [0.0, 0.0]);
+    assert_eq!(scroll_state(&rt, "list").coast_elastic, [false, true]);
+    assert_eq!(scroll_state(&rt, "list").coast_keep_reduced, [false, true]);
+    settle(&mut rt, 300);
+    assert_eq!(scroll_state(&rt, "list").offset, 0.0);
+    assert_eq!(scroll_state(&rt, "list").coast_elastic, [false, false]);
+    assert_eq!(scroll_state(&rt, "list").coast_keep_reduced, [false, false]);
+}
+
+#[test]
+fn keep_under_reduced_motion_scroll_snap_elastic_rebound_and_flush_wall_clamp() {
+    fn padded_snap_view(_: &(), _: &mut Cx<()>) -> El {
+        let items = col().w_full().child(el().key("lead").w_full().h(80.0)).children(
+            (0..8).map(|k| el().key(format!("s{k}")).w_full().h(200.0).scroll_snap_align(ScrollSnapAlign::Start)),
+        );
+        col().size(200.0, 200.0).child(
+            col().key("snap").size(200.0, 200.0).scroll(ScrollSpec::default())
+                .overscroll_behavior(OverscrollBehavior::Auto)
+                .scroll_snap_type(ScrollSnapType::y_mandatory()).child(items),
+        )
+    }
+    fn snap_x_view(_: &(), _: &mut Cx<()>) -> El {
+        let items = row().children(
+            (0..10).map(|k| el().key(format!("x{k}")).size(200.0, 100.0).scroll_snap_align(ScrollSnapAlign::Start)),
+        );
+        col().size(200.0, 100.0).child(
+            col().key("snap_x").size(200.0, 100.0).scroll_x()
+                .scroll_snap_type(ScrollSnapType::x_mandatory()).child(items),
+        )
+    }
+    let opts = ScrollFling::deceleration(1500.0).keep_under_reduced_motion(true);
+
+    // 1. CSS Scroll Snap glides under reduced motion and lands immediately on settle_all/tx.settle.
+    let mut rt_snap = Runtime::new((), snap_view, (200.0, 200.0), Env::new(true, 1.0));
+    rt_snap.set_system_reduced_motion(true);
+    rt_snap.frame(0.0);
+    rt_snap.update(|_, tx| tx.fling_with("snap", [0.0, -2000.0], opts));
+    assert!(rt_snap.frame(0.0));
+    assert_eq!(scroll_state(&rt_snap, "snap").fling_snap, [false, true]);
+    assert!(settle(&mut rt_snap, 300) > 1);
+    assert!((scroll_state(&rt_snap, "snap").offset - 1400.0).abs() < 0.5);
+    assert_eq!(scroll_state(&rt_snap, "snap").fling_snap, [false, false]);
+
+    // Mid-snap-glide rt.settle_all() and tx.settle() land active snap glides immediately.
+    rt_snap.update(|_, tx| tx.fling_with("snap", [0.0, 2000.0], opts));
+    assert!(rt_snap.frame(DT) && rt_snap.frame(DT));
+    assert!(scroll_state(&rt_snap, "snap").offset > 1.0 && scroll_state(&rt_snap, "snap").offset < 1399.0);
+    rt_snap.settle_all();
+    assert!(!rt_snap.frame(DT), "settle_all must land active vertical snap glide immediately");
+    assert!(scroll_state(&rt_snap, "snap").offset.abs() < 0.5);
+    assert_eq!(scroll_state(&rt_snap, "snap").fling_snap, [false, false]);
+
+    rt_snap.update(|_, tx| tx.fling_with("snap", [0.0, -2000.0], opts));
+    assert!(rt_snap.frame(DT) && rt_snap.frame(DT));
+    assert!(scroll_state(&rt_snap, "snap").offset > 1.0 && scroll_state(&rt_snap, "snap").offset < 1399.0);
+    rt_snap.update(|_, tx| tx.settle());
+    assert!(!rt_snap.frame(DT), "tx.settle() must land active vertical snap glide immediately");
+    assert!((scroll_state(&rt_snap, "snap").offset - 1400.0).abs() < 0.5);
+    assert_eq!(scroll_state(&rt_snap, "snap").fling_snap, [false, false]);
+
+    let mut rt_sx = Runtime::new((), snap_x_view, (200.0, 100.0), Env::new(true, 1.0));
+    rt_sx.set_system_reduced_motion(true);
+    rt_sx.frame(0.0);
+    rt_sx.update(|_, tx| tx.fling_with("snap_x", [-2000.0, 0.0], opts));
+    assert!(rt_sx.frame(DT) && rt_sx.frame(DT));
+    assert!(scroll_state(&rt_sx, "snap_x").x.offset > 1.0 && scroll_state(&rt_sx, "snap_x").x.offset < 1399.0);
+    rt_sx.settle_all();
+    assert!(!rt_sx.frame(DT), "settle_all must land active horizontal snap glide immediately");
+    assert!((scroll_state(&rt_sx, "snap_x").x.offset - 1400.0).abs() < 0.5);
+    assert_eq!(scroll_state(&rt_sx, "snap_x").fling_snap, [false, false]);
+
+    // 2. Genuine touch-drag overscroll rebounds under reduced motion into an animated post-rebound
+    // snap glide (toward s0 at 80.0) that pointer_down halts cleanly via fling_snap.
+    let start_post_rebound_snap = || -> Runtime<()> {
+        let mut rt = Runtime::new((), padded_snap_view, (200.0, 200.0), Env::new(true, 1.0));
+        rt.set_system_reduced_motion(true);
+        rt.frame(0.0);
+        assert!((scroll_state(&rt, "snap").offset - 80.0).abs() < 0.5);
+        rt.touch(1, crate::TouchPhase::Started, 100.0, 20.0, 0.0);
+        for k in 1..=16 {
+            rt.touch(1, crate::TouchPhase::Moved, 100.0, 20.0 + 10.0 * k as f32, 0.02 * k as f64);
+            rt.frame(DT);
+        }
+        assert!(scroll_state(&rt, "snap").offset < -5.0, "expected genuine elastic overscroll");
+        rt.update(|_, tx| tx.fling_with("snap", [0.0, 0.0], ScrollFling::new().keep_under_reduced_motion(true)));
+        assert!(rt.frame(0.0));
+        assert!(scroll_state(&rt, "snap").offset < -5.0);
+        assert_eq!(scroll_state(&rt, "snap").coast_keep_reduced, [false, true]);
+        for _ in 0..120 {
+            assert!(rt.frame(DT));
+            if !scroll_state(&rt, "snap").coast_elastic[1] { break; }
+        }
+        assert_eq!(scroll_state(&rt, "snap").coast_keep_reduced, [false, false]);
+        assert_eq!(scroll_state(&rt, "snap").fling_snap, [false, true]);
+        rt
+    };
+    let mut rt_pad1 = start_post_rebound_snap();
+    assert!(rt_pad1.frame(DT) && rt_pad1.frame(DT));
+    let mid_post = scroll_state(&rt_pad1, "snap").offset;
+    assert!(mid_post > 1.0 && mid_post < 79.0, "expected animated post-rebound snap glide, got {mid_post:.2}");
+    rt_pad1.pointer_down(100.0, 100.0);
+    assert!(!rt_pad1.frame(DT), "pointer_down must halt post-rebound snap glide");
+    assert_eq!(scroll_state(&rt_pad1, "snap").offset, mid_post);
+    assert_eq!(scroll_state(&rt_pad1, "snap").fling_snap, [false, false]);
+
+    // Uninterrupted post-rebound snap glide finishes smoothly at 80.0 and clears flags.
+    let mut rt_pad2 = start_post_rebound_snap();
+    settle(&mut rt_pad2, 300);
+    assert!((scroll_state(&rt_pad2, "snap").offset - 80.0).abs() < 0.5);
+    assert_eq!(scroll_state(&rt_pad2, "snap").coast_elastic, [false, false]);
+    assert_eq!(scroll_state(&rt_pad2, "snap").coast_keep_reduced, [false, false]);
+    assert_eq!(scroll_state(&rt_pad2, "snap").fling_snap, [false, false]);
+
+    // 3. Elastic overscroll rebounds smoothly under reduced motion and clears state.
+    let mut rt_eb = Runtime::new(BoardState::default(), board_view, (200.0, 200.0), Env::new(true, 1.0));
+    rt_eb.set_system_reduced_motion(true);
+    rt_eb.frame(0.0);
+    rt_eb.state.sources.borrow_mut().clear();
+    rt_eb.update(|_, tx| tx.fling_with("board", [1200.0, 1200.0], opts));
+    let (mut min_x, mut min_y) = (0.0_f64, 0.0_f64);
+    for _ in 0..300 {
+        let active = rt_eb.frame(DT);
+        let st = scroll_state(&rt_eb, "board");
+        min_x = min_x.min(st.x.offset);
+        min_y = min_y.min(st.offset);
+        if !active { break; }
+    }
+    assert!(min_x < -1.0 && min_y < -1.0 && rt_eb.state.sources.borrow().contains(&ScrollSource::EdgeReturn));
+    let st_eb = scroll_state(&rt_eb, "board");
+    assert_eq!((st_eb.x.offset, st_eb.offset), (0.0, 0.0));
+    assert_eq!((st_eb.coast_elastic, st_eb.coast_decel, st_eb.coast_keep_reduced), ([false, false], [0.0, 0.0], [false, false]));
+
+    // 4. OverscrollBehavior::None clamps flush at the wall under reduced motion.
+    let mut rt_none = Runtime::new(
+        BoardState { overscroll: OverscrollBehavior::None, ..Default::default() },
+        board_view, (200.0, 200.0), Env::new(true, 1.0),
+    );
+    rt_none.set_system_reduced_motion(true);
+    rt_none.frame(0.0);
+    rt_none.update(|_, tx| tx.scroll_to_instant("board", 25.0, 25.0));
+    rt_none.frame(0.0);
+    rt_none.update(|_, tx| tx.fling_with("board", [1200.0, 1200.0], opts));
+    for _ in 0..120 {
+        let active = rt_none.frame(DT);
+        let st = scroll_state(&rt_none, "board");
+        assert!(st.x.offset >= 0.0 && st.offset >= 0.0);
+        if !active { break; }
+    }
+    let st_none = scroll_state(&rt_none, "board");
+    assert_eq!((st_none.x.offset, st_none.offset), (0.0, 0.0));
+    assert_eq!((st_none.coast_elastic, st_none.coast_decel, st_none.coast_keep_reduced), ([false, false], [0.0, 0.0], [false, false]));
+    rt_none.update(|_, tx| tx.fling_with("board", [1200.0, 1200.0], opts));
+    assert!(!rt_none.frame(DT));
+    assert_eq!(scroll_state(&rt_none, "board").coast_keep_reduced, [false, false]);
+}
+
+#[test]
 fn scroll_fling_preserves_el_and_tx_size_budgets() {
     #[cfg(target_pointer_width = "64")]
     assert_eq!(std::mem::size_of::<El>(), 160, "El must remain 160 bytes");

@@ -7,7 +7,7 @@ description = "GPU-rendered Rust UI framework (wgpu, winit) with keyed element t
 autotests = false
 
 [features]
-default = ["accessibility", "bmp", "dbus", "devtools", "embedded-fonts", "gif", "hunspell", "icc", "ico", "jpeg", "jspi", "macos-media", "media", "metal-backend", "pdf-preview", "png", "svg", "svg-raster", "wayland-csd-frame", "wayland-csd-title", "web-video", "webp", "x11", "rune-core/default", "rune-gpu/default", "rune-image/default", "rune-media?/default", "rune-render/default", "rune-text/default", "rune-transfer/default"]
+default = ["accessibility", "bmp", "dbus", "devtools", "embedded-fonts", "gif", "hunspell", "icc", "ico", "jpeg", "jspi", "macos-media", "media", "metal-backend", "pdf-preview", "png", "svg", "svg-raster", "wayland-csd-frame", "wayland-csd-title", "web-video", "webp", "windows-media", "x11", "rune-core/default", "rune-gpu/default", "rune-image/default", "rune-media?/default", "rune-render/default", "rune-text/default", "rune-transfer/default"]
 # Bundle Inter (Regular, Medium, SemiBold; on web also IBM Plex Mono) as the fonts text falls back
 # to when the app registers none. Disable when AppSpec::fonts supplies the app's own fonts to omit
 # the bytes (about 1.25 MB native).
@@ -94,6 +94,13 @@ audio-decode = ["media", "rune-media?/audio-decode"]
 # (for example with `default-features = false`), AVFoundation and CoreMedia are not linked,
 # saving dirty `__DATA` footprint on apps that do not play or record media. No effect elsewhere.
 macos-media = ["media", "rune-media?/macos-media"]
+# Windows: video/audio playback (`Player`), media probing (`probe_media`), thumbnail extraction
+# (`Thumbnails`), WASAPI audio output/input (`AudioOutput`, `AudioInputStream`), and microphone
+# recording (`Recorder`) via Media Foundation and WASAPI. Off (for example with
+# `default-features = false` plus `media` for `NativeSurface`-only D3D11/D3D12 apps), Media
+# Foundation and WASAPI bindings are omitted and those operations report unsupported. No effect
+# off Windows.
+windows-media = ["media", "rune-media?/windows-media"]
 # Opt-in macOS support for playing Ogg (Vorbis, Opus) and WebM/Matroska audio, which AVFoundation
 # can't read, by decoding it in Rust (symphonia, opuscule) and handing AVPlayer the PCM. Off by
 # default so minimal builds avoid compiling symphonia and opuscule; those clips fail at once with
@@ -109,13 +116,13 @@ woff2 = ["rune-text/woff2"]
 # example with `default-features = false`), `SurfaceRenderer`, `video.wgsl` and the web media
 # backend are omitted so size-constrained web builds pay zero bytes. No effect on native targets.
 web-video = ["media", "rune-media?/web-video"]
-# PNG, APNG, and ICNS PNG decoding/encoding (`image/png`, `png`), plus PNG-backed desktop
-# helpers (`TrayIcon::from_png`, `Cursor::Image`, `set_app_icon`, `rune-text` bitmap strikes,
+# PNG, APNG, and ICNS PNG decoding/encoding (`png`), plus PNG-backed desktop helpers
+# (`TrayIcon::from_png`, `Cursor::Image`, `set_app_icon`, `rune-text` bitmap strikes,
 # and desktop `arboard/image-data` / `ClipboardImage::to_rgba`). Off (for example with
 # `default-features = false`), `ClipboardImage::from_rgba`, `DragImage::from_rgba`, and 8-bit
 # `write_png` keep working via the dependency-free stored-block PNG writer, browser `wasm32`
 # decodes PNG/ICNS through `createImageBitmap`, and native PNG decode paths return unsupported.
-png = ["rune-image/png", "rune-text/png", "rune-transfer/png", "dep:image", "dep:png"]
+png = ["rune-image/png", "rune-text/png", "rune-transfer/png", "dep:png"]
 # Native JPEG decoding (`image/jpeg`, `jpeg-decoder`). Off on native targets, JPEG bytes resolve
 # to `Image::error` naming `jpeg`. No effect on web, where the browser decodes JPEG.
 jpeg = ["rune-image/jpeg"]
@@ -135,9 +142,8 @@ bmp = ["rune-image/bmp"]
 ico = ["rune-image/ico"]
 # Embedded RGB ICC colour-profile classification and conversion to sRGB via `moxcms`. Pure-Rust
 # PNG3 `cICP` and HEIF `nclx` gamut tagging stay enabled even when `icc` is off; disabling `icc`
-# skips `rune-image`'s own ICC transforms and drops its direct `moxcms` dependency (`moxcms`/`pxfm`
-# leave the dependency graph completely when `image`-backed raster codecs and `jxl` are also off;
-# `image 0.25` itself depends on `moxcms` unconditionally when enabled).
+# skips `rune-image`'s own ICC transforms and drops `moxcms`/`pxfm` from the dependency graph
+# completely (unless opt-in `jxl` or `exr` is enabled).
 icc = ["rune-image/icc"]
 # macOS: bounded off-UI-thread PDF page rasterization (`PdfPreview`) backed by system CoreGraphics
 # (`CGPDFDocument` / `CGBitmapContext`). Off or on non-macOS targets, `PdfPreview` returns
@@ -277,7 +283,6 @@ serde_json = { workspace = true }
 blake3 = { workspace = true }
 rustc-hash = { workspace = true }
 zeroize = { workspace = true }
-image = { workspace = true, features = ["png"], optional = true }
 png = { workspace = true, optional = true }
 unicode-segmentation = { workspace = true }
 

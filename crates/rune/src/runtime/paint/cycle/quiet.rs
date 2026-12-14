@@ -27,6 +27,17 @@ impl RuntimeCore {
             && self.paint.keep.moved.iter().copied().all(only_slides)
     }
 
+    /// Whether the last completed paint pass recorded an in-place hard-blinking caret slot.
+    #[inline]
+    pub(in crate::runtime) fn has_hard_caret_slot(&self) -> bool {
+        self.paint
+            .keep
+            .cycles
+            .caret_pulse
+            .as_ref()
+            .is_some_and(CaretPulseSlot::is_hard)
+    }
+
     /// Whether `self.paint.keep.moved` contains no nodes outside the currently recorded
     /// `CyclePaint::slides` subtrees (always true when empty).
     #[inline]
@@ -100,10 +111,13 @@ impl RuntimeCore {
     }
 
     /// Whether the last completed paint pass recorded only `loop_step`-patchable loops, animated
-    /// SVG icons, and/or a pulsing caret slot, with zero mixed deadlines, zero retained-layer
-    /// conflicts, no hard-blink caret toggle due at `self.clock`, and every active slot intact and
-    /// ready for in-place patching.
+    /// SVG icons, and/or a pulsing or hard-blinking caret slot, with zero mixed deadlines, zero
+    /// retained-layer conflicts, no unrecorded hard-blink caret toggle due at `self.clock`, and
+    /// every active slot intact and ready for in-place patching.
     pub(in crate::runtime) fn quiet_loop_slots_eligible(&self) -> bool {
+        let keep = &self.paint.keep.cycles;
+        let has_caret_pulse_slot = keep.caret_pulse.as_ref().is_some_and(CaretPulseSlot::is_pulse);
+        let has_caret_hard_slot = keep.caret_pulse.as_ref().is_some_and(CaretPulseSlot::is_hard);
         if self.paint.is_snapshot()
             || self.loop_check_on()
             || !self.live_visible()
@@ -113,15 +127,15 @@ impl RuntimeCore {
                 .motion
                 .scroll_hold_wake()
                 .is_some_and(|(due, _)| self.clock >= due)
-            || self
-                .edit
-                .caret_blink
-                .due()
-                .is_some_and(|(_, due)| self.clock + CARET_BLINK_EPS >= due)
+            || (!has_caret_hard_slot
+                && self
+                    .edit
+                    .caret_blink
+                    .due()
+                    .is_some_and(|(_, due)| self.clock + CARET_BLINK_EPS >= due))
         {
             return false;
         }
-        let keep = &self.paint.keep.cycles;
         if keep.mixed
             || keep.retained_conflict
             || keep.generation != self.commit.commits
@@ -130,7 +144,6 @@ impl RuntimeCore {
         {
             return false;
         }
-        let has_caret_pulse_slot = keep.caret_pulse.is_some();
         let has_caret_pulse = self.edit.caret_blink.is_pulsing();
         if has_caret_pulse
             && (!has_caret_pulse_slot
@@ -139,6 +152,9 @@ impl RuntimeCore {
         {
             return false;
         }
+        let has_caret_hard = has_caret_hard_slot
+            && self.caret_blink_eligible()
+            && self.host.system_caret_blink.is_some();
         let loops = keep.slots.len()
             + keep.rotations.len()
             + keep
@@ -150,7 +166,7 @@ impl RuntimeCore {
         let has_icons = !keep.icons.is_empty();
         let has_dot_cycles = keep.dot_cycle_count > 0;
         let has_running_loops = loops > 0 || has_dot_cycles;
-        let has_caret = has_caret_pulse && has_caret_pulse_slot;
+        let has_caret = (has_caret_pulse && has_caret_pulse_slot) || has_caret_hard;
         if !has_running_loops && !has_icons && !has_caret {
             return false;
         }

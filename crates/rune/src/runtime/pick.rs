@@ -242,6 +242,9 @@ impl RuntimeCore {
                     .then_some(i)
             };
             match (pick.interactive, pick.drop_targets) {
+                (true, false) if !self.paint.has_active_retained_layers() => {
+                    self.find_packed_interactive_hit_at(x, y, scope)
+                }
                 (true, false) => self.find_hit_at(x, y, |id, r| {
                     self.hit_contains(id, r, x, y).then(|| resolve(id)).flatten()
                 }),
@@ -363,7 +366,9 @@ impl RuntimeCore {
 
     fn picked(&self, i: usize, x: f32, y: f32) -> Picked {
         let rect = self.offset_xywh_for_presented(i, self.paint.drawn.get(i).copied().unwrap_or_else(|| self.target_rect_in_window(i)));
-        let data = if self.hit.pick_grid_knows_no_data(self.tree.nodes_gen()) {
+        let data = if (i < self.commit.memo.present_len && self.knows_no_el_data())
+            || self.hit.pick_grid_knows_no_data(self.tree.nodes_gen())
+        {
             Vec::new()
         } else {
             self.data_path(i)
@@ -396,7 +401,7 @@ impl RuntimeCore {
     /// Snapshot of what the pointer hovers for [`Tx::hovered`] and [`Tx::is_hovered`], cached
     /// until pointer, capture, modal, layout or commit state changes.
     pub(in crate::runtime) fn hover_snapshot(&self) -> Option<Rc<crate::el::HoverSnapshot>> {
-        if self.pointer.left() || self.pointer.is_touch_input() { return None; }
+        if !self.pointer.hovers() { return None; }
         let (x, y) = self.pointer.pos.filter(|&(x, y)| self.in_viewport(x, y))?;
         let held = self.pointer.hover_held() && !self.pointer.captured();
         let pos = Some((x.to_bits(), y.to_bits()));

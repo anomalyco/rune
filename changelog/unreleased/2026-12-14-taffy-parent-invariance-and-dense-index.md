@@ -1,0 +1,1 @@
+- Add parent-width layout cache invariance for leaves and containers in `rune-taffy`, replace `LayoutStore`'s key hash table with a hybrid dense-vector/sparse-map lookup, skip redundant `box_written_slots` marks when resolved box rect and insets are bit-identical, and make `expand_explicit_axis` linear in the explicit grid track count.

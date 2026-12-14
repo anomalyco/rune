@@ -373,20 +373,29 @@ impl RuntimeCore {
         if let Some(matrix) = eff_color_matrix {
             blend::apply_instances_color_matrix(&mut self.instances[first_instance..], matrix, self.paint.srgb_blend);
         }
-        let packed_fade = crate::render::pack_fade(fade, fade_origin, clip);
-        for instance in &mut self.instances[first_instance..] {
-            instance.fade = if instance.clip == clip {
-                packed_fade
-            } else {
-                crate::render::pack_fade(fade, fade_origin, instance.clip)
-            };
+        if first_instance < self.instances.len() && fade.map(f32::to_bits) != [0u32; 4] {
+            let packed_fade = crate::render::pack_fade(fade, fade_origin, clip);
+            for instance in &mut self.instances[first_instance..] {
+                instance.fade = if instance.clip == clip {
+                    packed_fade
+                } else {
+                    crate::render::pack_fade(fade, fade_origin, instance.clip)
+                };
+            }
         }
-        let text_clip = if self.tree.nodes[i].collapsing() && !self.tree.nodes[i].clips_both_axes() {
-            intersect(clip, r)
-        } else {
-            clip
-        };
-        self.clip_text_instances(i, text_start, (r, r_exact), sc, text_clip, fade, fade_origin);
+        if let Some(ts) = text_start
+            && self.tree.nodes[i].input.is_none()
+            && self.tree.nodes[i]
+                .text()
+                .is_some_and(|spec| spec.truncate_fade || spec.cold.live.is_some())
+        {
+            let text_clip = if self.tree.nodes[i].collapsing() && !self.tree.nodes[i].clips_both_axes() {
+                intersect(clip, r)
+            } else {
+                clip
+            };
+            self.clip_text_instances(i, Some(ts), (r, r_exact), sc, text_clip, fade, fade_origin);
+        }
         paint_content::clip::apply_node_rounded_clip(
             &mut self.instances[primitive_start..],
             &mut self.surfaces[surface_start..],

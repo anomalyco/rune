@@ -550,3 +550,102 @@ fn windows_drag_hit_at_matches_drag_hits_with_retained_controls_and_grid() {
         }
     }
 }
+
+#[test]
+fn presented_local_space_grid_matches_linear_scan_across_scroll_offsets_without_rebuilding() {
+    use crate::present::{PopulatedRange, ScrollConfig};
+    use crate::{ScrollSpec, col};
+
+    const ROW_COUNT: usize = GRID_THRESHOLD + 48;
+    const LAYER_ID: RetainedLayerId = RetainedLayerId(305);
+
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let total_h = (ROW_COUNT as f32) * 24.0;
+        let spec = RetainedLayerSpec::new(LAYER_ID)
+            .with_scroll(ScrollConfig::vertical(PopulatedRange::vertical(0.0, total_h), 0.0));
+        let mut sc = col()
+            .key("scroll-host")
+            .absolute(20.0, 40.0)
+            .size(300.0, 240.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .retained_layer(spec);
+        for idx in 0..ROW_COUNT {
+            sc = sc.child(
+                el().key(format!("ret-row-{idx}"))
+                    .size(300.0, 24.0)
+                    .fill(CARD)
+                    .on_press(|_: &mut ()| {}),
+            );
+        }
+        el().key("root").size(360.0, 320.0).fill(BG).child(sc)
+    }
+
+    let snapped_scroll_y = |core: &RuntimeCore| -> f32 {
+        let bridge = core.paint.present.as_deref().expect("present bridge active");
+        let (frame, _, _) = bridge
+            .select_frame_for_query(&HitQuery::hover(
+                Vec2::new(120.0, 140.0),
+                core.present_event_time_s(),
+            ))
+            .expect("presented frame selected");
+        frame
+            .layer(LAYER_ID)
+            .expect("retained scroll layer sampled")
+            .snapped_scroll_offset
+            .y
+    };
+
+    let check_probes = |core: &RuntimeCore, label: &str| {
+        for iy in 0..16 {
+            for ix in 0..8 {
+                let x = 10.0 + ix as f32 * 44.0;
+                let y = 20.0 + iy as f32 * 18.0;
+                let expected = brute_presented_hits_rev(core, x, y);
+                let mut rev = Vec::new();
+                let _ = core.find_hit_with_presented(x, y, |k, id, r| {
+                    rev.push((k, id, r));
+                    None::<()>
+                });
+                assert_eq!(rev, expected, "{label}: rev mismatch at ({x}, {y})");
+
+                let mut fwd = Vec::new();
+                core.for_each_hit_with_presented(x, y, |id, r| fwd.push((id, r)));
+                let expected_fwd: Vec<(NodeId, [f32; 4])> =
+                    expected.iter().rev().map(|&(_, id, r)| (id, r)).collect();
+                assert_eq!(fwd, expected_fwd, "{label}: fwd mismatch at ({x}, {y})");
+            }
+        }
+    };
+
+    let mut rt = Runtime::new((), view, (360.0, 320.0), Env::new(true, 1.0));
+    let _ = rt.frame(0.0);
+
+    let scroll_y_0 = snapped_scroll_y(rt.core());
+    check_probes(rt.core(), "scroll-0");
+    assert_eq!(
+        rt.core().presented_layer_grid_rebuilds(),
+        1,
+        "initial query must build the local-space retained target grid exactly once"
+    );
+
+    // Advance scroll via wheel ticks without changing retained content: local-space grid must
+    // match the linear oracle at every scroll offset with zero additional layer-grid rebuilds.
+    let mut saw_scroll_change = false;
+    for step in 1..=6 {
+        rt.wheel(120.0, 140.0, -72.0);
+        let _ = rt.frame((step as f64) * (1.0 / 60.0));
+        if (snapped_scroll_y(rt.core()) - scroll_y_0).abs() > 1.0 {
+            saw_scroll_change = true;
+        }
+        check_probes(rt.core(), &format!("scroll-{step}"));
+    }
+    assert!(
+        saw_scroll_change,
+        "wheel ticks must advance the retained layer's snapped_scroll_offset (stayed at {scroll_y_0})"
+    );
+    assert_eq!(
+        rt.core().presented_layer_grid_rebuilds(),
+        1,
+        "local-space retained target grid must stay at 1 build across PoseOnly scroll ticks"
+    );
+}

@@ -1,0 +1,1 @@
+- Added `ScrollFling::keep_under_reduced_motion(bool)` so `Tx::fling_with` callers can opt into keeping fling momentum, elastic edge rebound, and CSS Scroll Snap glides running when reduced motion is active, while explicit `Tx::instant()`, `Tx::settle()`, settled frames, `Tx::stop_scroll()`, and pointer interruption still land or halt immediately. Fixes #7115.

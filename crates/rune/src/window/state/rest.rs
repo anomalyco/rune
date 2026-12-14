@@ -201,6 +201,8 @@ pub(crate) use super::heap_trim::{
     maybe_trim_heap, maybe_trim_heap_post_compile, set_trim_c_heap as set_c_heap_trim_enabled,
     set_trim_enabled as set_heap_trim_enabled,
 };
+#[cfg(target_os = "macos")]
+pub(crate) use super::heap_trim::note_active_frame_at;
 
 #[cfg(test)]
 mod tests {

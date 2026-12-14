@@ -86,7 +86,7 @@ impl SnapState {
     }
 
     #[inline]
-    pub(super) fn was_coasting(&self, h: bool) -> bool { self.was_coasting[usize::from(h)] }
+    pub(in crate::runtime) fn was_coasting(&self, h: bool) -> bool { self.was_coasting[usize::from(h)] }
 
     #[inline]
     pub(super) fn set_was_coasting(&mut self, h: bool, v: bool) { self.was_coasting[usize::from(h)] = v; }

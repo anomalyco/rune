@@ -370,9 +370,9 @@ impl Scene {
             }
             Some(SlotRef::Resting(pr)) => !self.resting.is_presented(&self.resting.nodes[pr]),
         };
-        let inserted = match self.index.entry(id.0) {
-            std::collections::hash_map::Entry::Occupied(_) => None,
-            std::collections::hash_map::Entry::Vacant(entry) => {
+        let inserted = if self.index.contains_key(&id.0) {
+            None
+        } else {
                 self.mutation_gen = self.mutation_gen.wrapping_add(1);
                 let (transition_id, landed_identity) = match transition {
                     None => (self.transitions.intern_default_fresh(id), false),
@@ -415,9 +415,8 @@ impl Scene {
                 self.resting.live += 1;
                 self.resting.has_unpresented = true;
                 let encoded = encode_resting(r as usize);
-                entry.insert(encoded);
+                self.index.insert(id.0, encoded);
                 Some((r, encoded))
-            }
         };
         let Some((r, encoded)) = inserted else {
             return self.insert_resting_child(

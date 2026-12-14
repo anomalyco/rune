@@ -343,48 +343,27 @@ impl Slot {
     }
 }
 
-/// Recorded smooth-pulsing caret slot (`CaretStyle::pulse`, `AnimSource::CARET_PULSE`) so
-/// `loop_step` patches only the emitted caret `KIND_RECT` instance(s) in place.
+/// Blink mode tracked by [`CaretPulseSlot`]: continuous cosine pulse (`CaretStyle::pulse`) or
+/// discrete on/off hard blink (`BlinkMode::Hard`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(in crate::runtime::paint) enum CaretSlotMode {
+    Pulse { started: f64, period: f64 },
+    Hard { started: f64, timing: crate::platform::caret_blink::CaretBlinkTiming },
+}
+
+/// Recorded animated or hard-blinking caret slot so `loop_step` and `try_patch_quiet_loops`
+/// patch only the emitted caret `KIND_RECT` instance(s) in place with constant `instances.len()`.
 pub(in crate::runtime::paint) struct CaretPulseSlot {
     pub(in crate::runtime::paint) node: usize,
     pub(in crate::runtime::paint) node_id: NodeId,
     pub(in crate::runtime::paint) target: crate::runtime::selection::blink::CaretFingerprint,
-    pub(in crate::runtime::paint) started: f64,
-    pub(in crate::runtime::paint) period: f64,
+    pub(in crate::runtime::paint) mode: CaretSlotMode,
     pub(in crate::runtime::paint) ink: Color,
     pub(in crate::runtime::paint) opacity: f32,
     pub(in crate::runtime::paint) srgb: bool,
     pub(in crate::runtime::paint) fold_scale: f32,
     pub(in crate::runtime::paint) rects: Vec<(usize, [f32; 4])>,
     pub(in crate::runtime::paint) invalidated_keep: bool,
-}
-
-impl CaretPulseSlot {
-    #[inline]
-    pub(super) fn holds(&self, instances: &[Instance]) -> bool {
-        !self.rects.is_empty()
-            && self.rects.iter().all(|&(at, rect)| {
-                instances.get(at).is_some_and(|q| q.rect == rect && q.params[1] == KIND_RECT)
-            })
-    }
-
-    #[inline]
-    pub(super) fn fill_for(&self, alpha: f32) -> [f32; 4] {
-        let cc = blend::premul(self.ink, self.opacity * alpha, self.srgb);
-        if self.fold_scale == 1.0 { cc } else { cc.map(|c| c * self.fold_scale) }
-    }
-
-    #[inline]
-    pub(super) fn apply_fill(&self, fill: [f32; 4], instances: &mut [Instance]) {
-        for &(at, _) in &self.rects {
-            instances[at].fill = fill;
-        }
-    }
-
-    #[inline]
-    pub(super) fn push_indices(&self, out: &mut Vec<u32>) {
-        out.extend(self.rects.iter().map(|&(at, _)| at as u32));
-    }
 }
 
 struct RotationSlot {

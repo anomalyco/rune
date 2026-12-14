@@ -201,7 +201,6 @@ impl RuntimeCore {
             }
         };
         let blink_alpha = self.caret_blink_alpha(target, allow_blink, style.and_then(|st| st.pulse));
-        if blink_alpha <= 0.0 { self.paint.extra_carets_scratch.clear(); return None; }
         Some((c, blink_alpha, style))
     }
 
@@ -471,7 +470,15 @@ impl RuntimeCore {
         let Some((c, blink_alpha, style)) = self.resolve_caret_paint(i, color, clip, caret) else {
             return;
         };
-        let cc = premul(c, o * blink_alpha, srgb);
+        if blink_alpha <= 0.0 && !loop_vis {
+            self.paint.extra_carets_scratch.clear();
+            return;
+        }
+        let cc = if blink_alpha <= 0.0 {
+            [0.0; 4]
+        } else {
+            premul(c, o * blink_alpha, srgb)
+        };
         let emitted_start = self.instances.len();
         let push = |instances: &mut Vec<Instance>, rect: [f32; 4]| {
             if Self::caret_rect_in_clip(rect, clip) {
@@ -487,20 +494,33 @@ impl RuntimeCore {
         }
         self.paint.extra_carets_scratch.clear();
         let emitted_end = self.instances.len();
-        if loop_vis
-            && emitted_end > emitted_start
-            && let Some((target, started, period)) = self.edit.caret_blink.pulsing_state()
-        {
-            self.maybe_record_caret_pulse_slot(
-                i,
-                emitted_start..emitted_end,
-                target,
-                started,
-                period,
-                c,
-                o,
-                srgb,
-            );
+        if loop_vis && emitted_end > emitted_start {
+            let slot = if let Some((target, started, period)) = self.edit.caret_blink.pulsing_state() {
+                Some((
+                    target,
+                    crate::runtime::paint::keep::cycle::CaretSlotMode::Pulse { started, period },
+                ))
+            } else if let (Some((target, started)), Some(timing)) =
+                (self.edit.caret_blink.hard_state(), self.host.system_caret_blink)
+            {
+                Some((
+                    target,
+                    crate::runtime::paint::keep::cycle::CaretSlotMode::Hard { started, timing },
+                ))
+            } else {
+                None
+            };
+            if let Some((target, mode)) = slot {
+                self.maybe_record_caret_pulse_slot(
+                    i,
+                    emitted_start..emitted_end,
+                    target,
+                    mode,
+                    c,
+                    o,
+                    srgb,
+                );
+            }
         }
     }
 
@@ -510,8 +530,7 @@ impl RuntimeCore {
         i: usize,
         inst_range: std::ops::Range<usize>,
         target: crate::runtime::selection::blink::CaretFingerprint,
-        started: f64,
-        period: f64,
+        mode: crate::runtime::paint::keep::cycle::CaretSlotMode,
         ink: Color,
         opacity: f32,
         srgb: bool,
@@ -555,8 +574,7 @@ impl RuntimeCore {
             node: i,
             node_id: n.id,
             target,
-            started,
-            period,
+            mode,
             ink,
             opacity,
             srgb,

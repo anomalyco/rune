@@ -234,22 +234,6 @@ pub(super) fn resolve_scroll_pose_y(
     let non_scroll_dy = dy64 - scroll_pt;
     let (y0, y1) = apply_size_frac_y64(y0_raw, y0_raw + h_raw, origin, size_frac[1]);
     let off_y = if snap_disabled { 0.0 } else { f64::from(off_d_rest[1]) };
-    let mut r_pe = if unscaled && !snap_disabled {
-        paint_exact_rect(
-            exact, y0_raw, Some([r_exact[0], r_exact[2]]), dxy, row_h, origin, size_frac,
-            local_size, off_d_rest, pinh.rigid[1], pcold.scroll_dy_err, pcold.scroll_rigid_err,
-            rigid_px_y, true, pcold.snap_phase_exact, scale,
-        )
-    } else if !snap_disabled && off_d_rest[0] != 0.0 {
-        let mut e = exact.edges();
-        if row_h >= 0.0 { e[3] = e[1] + row_h; }
-        e = pose::apply_size_frac(e, origin, size_frac);
-        let shifted = [e[0] + dxy[0], e[1] + dxy[1], e[2] + dxy[0], e[3] + dxy[1]];
-        let opx = pixel_snap::offset_snap_rect(shifted, off_d_rest, local_size, scale);
-        [opx[0], r_exact[1], opx[2], r_exact[3]]
-    } else {
-        r_exact
-    };
     let unscaled_y = if snap_disabled {
         [
             ((y0 + non_scroll_dy) * s64 - pcold.snap_phase_exact + scroll_px) as f32,
@@ -261,6 +245,26 @@ pub(super) fn resolve_scroll_pose_y(
         let target_px = quantize_px_f64(f64::from(local_size[1]) * s64);
         let u1 = if ((u1 - u0) - target_px).abs() < 1.0 / 32.0 { u0 + target_px } else { u1 };
         [u0 + rigid_px_y, u1 + rigid_px_y]
+    };
+    let mut r_pe = if unscaled && !snap_disabled {
+        if off_d_rest == [0.0; 2] && y0.is_finite() && y1.is_finite() {
+            [r_exact[0], unscaled_y[0], r_exact[2], unscaled_y[1]]
+        } else {
+            paint_exact_rect(
+                exact, y0_raw, Some([r_exact[0], r_exact[2]]), dxy, row_h, origin, size_frac,
+                local_size, off_d_rest, pinh.rigid[1], pcold.scroll_dy_err, pcold.scroll_rigid_err,
+                rigid_px_y, true, pcold.snap_phase_exact, scale,
+            )
+        }
+    } else if !snap_disabled && off_d_rest[0] != 0.0 {
+        let mut e = exact.edges();
+        if row_h >= 0.0 { e[3] = e[1] + row_h; }
+        e = pose::apply_size_frac(e, origin, size_frac);
+        let shifted = [e[0] + dxy[0], e[1] + dxy[1], e[2] + dxy[0], e[3] + dxy[1]];
+        let opx = pixel_snap::offset_snap_rect(shifted, off_d_rest, local_size, scale);
+        [opx[0], r_exact[1], opx[2], r_exact[3]]
+    } else {
+        r_exact
     };
     let unscaled_px = [raw_edges_px[0], unscaled_y[0], raw_edges_px[2], unscaled_y[1]];
     let oy = f64::from(origin.map_or_else(
@@ -331,11 +335,6 @@ pub(super) fn paint_exact_rect(
     snap_phase_exact: f64,
     scale: f32,
 ) -> [f32; 4] {
-    let mut edges = exact.edges();
-    if row_h >= 0.0 {
-        edges[3] = edges[1] + row_h;
-    }
-    edges = pose::apply_size_frac(edges, origin, size_frac);
     let h64 = if row_h >= 0.0 { f64::from(row_h) } else { f64::from(exact.h) };
     let (y0, y1) = apply_size_frac_y64(exact_y64, exact_y64 + h64, origin, size_frac[1]);
     let apply_scroll =
@@ -343,6 +342,11 @@ pub(super) fn paint_exact_rect(
     let mut px = if off_d_rest == [0.0; 2] && apply_scroll && let Some(fx) = fallback_x {
         [fx[0], 0.0, fx[1], 0.0]
     } else {
+        let mut edges = exact.edges();
+        if row_h >= 0.0 {
+            edges[3] = edges[1] + row_h;
+        }
+        edges = pose::apply_size_frac(edges, origin, size_frac);
         let shifted = [edges[0] + dxy[0], edges[1] + dxy[1], edges[2] + dxy[0], edges[3] + dxy[1]];
         pixel_snap::offset_snap_rect(shifted, off_d_rest, local_size, scale)
     };
@@ -416,7 +420,7 @@ pub(super) fn growth_row_snapped_bottom(
                 .map_or_else(|| f64::from(rr.y), |(_, y64)| y64),
             None => match exact_override {
                 Some(r) => f64::from(r.y),
-                None => scene.exact_scroll_pose(id)?.1,
+                None => scene.exact_y_f64(id)?,
             },
         };
         let s64 = f64::from(scale);

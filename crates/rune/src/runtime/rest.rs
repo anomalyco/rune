@@ -215,6 +215,7 @@ impl RuntimeCore {
         self.motion.clear_flights();
         self.text.release_masks();
         self.paint.text_quads.clear();
+        self.paint.clear_isolated_caches();
         self.paint.gradient_glyphs.clear();
     }
 

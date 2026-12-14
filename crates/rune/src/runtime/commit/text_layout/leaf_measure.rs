@@ -398,9 +398,9 @@ fn compute_layout_inner(
         out
     };
     if subtree {
-        taffy.compute_subtree_layout(root, room, measure);
+        taffy.compute_subtree_layout_with_parent_independent_measure(root, room, measure);
     } else {
-        taffy.compute_layout(root, room, measure);
+        taffy.compute_layout_with_parent_independent_measure(root, room, measure);
     }
 }
 

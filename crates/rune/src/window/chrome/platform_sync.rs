@@ -602,9 +602,9 @@ mod tests {
 
         assert!(
             view.contains("fn mouse_moved_tracking_options() -> NSTrackingAreaOptions")
-                && view.contains("NSTrackingAreaOptions::NSTrackingMouseMoved")
-                && view.contains("NSTrackingAreaOptions::NSTrackingActiveAlways")
-                && view.contains("NSTrackingAreaOptions::NSTrackingInVisibleRect"),
+                && view.contains("NSTrackingAreaOptions::MouseMoved")
+                && view.contains("NSTrackingAreaOptions::ActiveAlways")
+                && view.contains("NSTrackingAreaOptions::InVisibleRect"),
             "mouse_moved_tracking_options must combine MouseMoved | ActiveAlways | InVisibleRect",
         );
 
@@ -613,11 +613,11 @@ mod tests {
             "+    NSTextInputContext, NSTrackingArea, NSTrackingAreaOptions, NSTrackingRectTag, NSView,",
             "+            NSTrackingArea::initWithRect_options_owner_userInfo(",
             "+                mouse_moved_tracking_options(),",
-            "+        unsafe { this.addTrackingArea(&tracking_area) };",
+            "+        this.addTrackingArea(&tracking_area);",
             "+fn mouse_moved_tracking_options() -> NSTrackingAreaOptions {",
-            "+    NSTrackingAreaOptions::NSTrackingMouseMoved",
-            "+        | NSTrackingAreaOptions::NSTrackingActiveAlways",
-            "+        | NSTrackingAreaOptions::NSTrackingInVisibleRect",
+            "+    NSTrackingAreaOptions::MouseMoved",
+            "+        | NSTrackingAreaOptions::ActiveAlways",
+            "+        | NSTrackingAreaOptions::InVisibleRect",
         ] {
             assert!(
                 patch.contains(needle),

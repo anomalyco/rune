@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! The shaped-layout caches' keys. A text is hashed once per commit into its shape key (see
 //! [`crate::el::TextSpec`]), and each width it breaks at only mixes that key with the width, so
 //! measuring and re-breaking a long paragraph doesn't rehash its bytes.
@@ -6,9 +7,10 @@ use std::hash::{Hash, Hasher};
 use crate::{CertifiedSpans, InlineBoxRun, LineHeightMode, PillChip, Span, SpanBoxRun, SpanProof, SpanStyle};
 use rune_core::tok::{OpticalSize, TextStyle};
 
-/// A fast, non-cryptographic hasher: bytes go through `rustc_hash`'s string hash and each word
-/// through a folded multiply, as foldhash and wyhash mix. Keys are 64 bits and never leave the
-/// process, so it needs to avoid accidental collisions, not adversarial ones.
+/// A fast, non-cryptographic hasher: byte slices run through a 4-lane parallel folded-multiply
+/// loop (two independent 128-bit widening multiplies per 32-byte chunk) and scalar words mix
+/// through SplitMix64. Keys are 64 bits and never leave the process, so it needs to avoid
+/// accidental collisions, not adversarial ones.
 #[derive(Default)]
 pub(crate) struct KeyHasher(u64);
 
@@ -16,6 +18,10 @@ const SEED: u64 = 0x243f_6a88_85a3_08d3;
 const STYLE_K0: u64 = 0x9e37_79b9_7f4a_7c15;
 const STYLE_K1: u64 = 0xbf58_476d_1ce4_e5b9;
 const STYLE_K2: u64 = 0x94d0_49bb_1331_11eb;
+const HASH_K0: u64 = 0xa076_1d64_78bd_642f;
+const HASH_K1: u64 = 0xe703_7ed1_a0b4_28db;
+const HASH_K2: u64 = 0x8ebc_6af0_9c88_c6e3;
+const HASH_K3: u64 = 0x5899_65cc_7537_4cc3;
 
 /// Bijective 64-bit SplitMix64 (Stafford Mix13) avalanche permutation: strictly invertible so
 /// single-word differences never fold-collide and carry-based additions break XOR linearity.
@@ -28,12 +34,80 @@ fn mix64(mut x: u64) -> u64 {
     x ^ (x >> 31)
 }
 
+/// 64×64 -> 128-bit widening multiply folded by XORing low and high halves.
+#[inline(always)]
+fn folded_mul(a: u64, b: u64) -> u64 {
+    let prod = (a as u128).wrapping_mul(b as u128);
+    (prod as u64) ^ ((prod >> 64) as u64)
+}
+
+#[inline(always)]
+fn read_u64_le(bytes: &[u8], offset: usize) -> u64 {
+    u64::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap())
+}
+
+#[inline(always)]
+fn read_u32_le(bytes: &[u8], offset: usize) -> u32 {
+    u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
+}
+
 impl Hasher for KeyHasher {
-    #[inline(always)]
+    #[inline]
     fn write(&mut self, bytes: &[u8]) {
-        let mut fx = rustc_hash::FxHasher::default();
-        fx.write(bytes);
-        self.write_u64(fx.finish() ^ bytes.len() as u64);
+        let mut s0 = self.0 ^ HASH_K0;
+        let mut s1 = self.0.wrapping_add(HASH_K1);
+        let mut chunks = bytes.chunks_exact(32);
+        for chunk in &mut chunks {
+            let w0 = read_u64_le(chunk, 0);
+            let w1 = read_u64_le(chunk, 8);
+            let w2 = read_u64_le(chunk, 16);
+            let w3 = read_u64_le(chunk, 24);
+            let f0 = folded_mul(s0 ^ w0, w1.wrapping_add(HASH_K2));
+            let f1 = folded_mul(s1 ^ w2, w3.wrapping_add(HASH_K3));
+            s0 = s0
+                .rotate_left(27)
+                .wrapping_add(w0.wrapping_add(w1.rotate_left(13)))
+                ^ f0;
+            s1 = s1
+                .rotate_left(31)
+                .wrapping_add(w2.wrapping_add(w3.rotate_left(17)))
+                ^ f1;
+        }
+        let rem = chunks.remainder();
+        let rlen = rem.len();
+        if rlen >= 17 {
+            let w0 = read_u64_le(rem, 0);
+            let w1 = read_u64_le(rem, 8);
+            let w2 = read_u64_le(rem, rlen - 16);
+            let w3 = read_u64_le(rem, rlen - 8);
+            let f0 = folded_mul(s0 ^ w0, w1.wrapping_add(HASH_K2));
+            let f1 = folded_mul(s1 ^ w2, w3.wrapping_add(HASH_K3));
+            s0 = s0
+                .rotate_left(27)
+                .wrapping_add(w0.wrapping_add(w1.rotate_left(13)))
+                ^ f0;
+            s1 = s1
+                .rotate_left(31)
+                .wrapping_add(w2.wrapping_add(w3.rotate_left(17)))
+                ^ f1;
+        } else if rlen >= 8 {
+            let t0 = read_u64_le(rem, 0);
+            let t1 = read_u64_le(rem, rlen - 8);
+            s0 = s0.rotate_left(27).wrapping_add(t0) ^ folded_mul(s0 ^ t0, HASH_K2);
+            s1 = s1.rotate_left(31).wrapping_add(t1) ^ folded_mul(s1 ^ t1, HASH_K3);
+        } else if rlen >= 4 {
+            let t0 = (read_u32_le(rem, 0) as u64) | ((read_u32_le(rem, rlen - 4) as u64) << 32);
+            s0 = s0.rotate_left(27).wrapping_add(t0) ^ folded_mul(s0 ^ t0, HASH_K2);
+        } else if !rem.is_empty() {
+            let t0 = (rem[0] as u64)
+                | ((rem[rlen >> 1] as u64) << 8)
+                | ((rem[rlen - 1] as u64) << 16);
+            s0 = s0.rotate_left(27).wrapping_add(t0) ^ folded_mul(s0 ^ t0, HASH_K2);
+        }
+        let len = bytes.len() as u64;
+        self.0 = mix64(
+            folded_mul(s0 ^ len, s1.wrapping_add(SEED)) ^ s0.rotate_left(19).wrapping_add(s1),
+        );
     }
     #[inline(always)]
     fn write_u8(&mut self, i: u8) { self.write_u64(i as u64) }
@@ -478,3 +552,7 @@ pub(super) fn run_key(run: u64, style: TextStyle, scale: f32) -> u64 {
     (run, text_hash("", &[], style, scale, None)).hash(&mut h);
     h.finish()
 }
+
+#[cfg(test)]
+#[path = "hash_tests.rs"]
+mod tests;

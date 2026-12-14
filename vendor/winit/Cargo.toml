@@ -314,14 +314,36 @@ default-features = false
 version = "0.4.2"
 
 [target.'cfg(any(target_os = "ios", target_os = "macos"))'.dependencies.block2]
-version = "0.5.1"
+version = "0.6"
 
-[target.'cfg(any(target_os = "ios", target_os = "macos"))'.dependencies.core-foundation]
-version = "0.9.3"
+[target.'cfg(any(target_os = "ios", target_os = "macos"))'.dependencies.dispatch2]
+version = "0.3"
+default-features = false
+features = [
+    "std",
+    "objc2",
+]
 
 [target.'cfg(any(target_os = "ios", target_os = "macos"))'.dependencies.objc2]
-version = "0.5.2"
+version = "0.6"
 features = ["relax-sign-encoding"]
+
+[target.'cfg(any(target_os = "ios", target_os = "macos"))'.dependencies.objc2-core-foundation]
+version = "0.3"
+default-features = false
+features = [
+    "std",
+    "block2",
+    "CFArray",
+    "CFBase",
+    "CFCGTypes",
+    "CFData",
+    "CFDate",
+    "CFDictionary",
+    "CFRunLoop",
+    "CFString",
+    "CFUUID",
+]
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dev-dependencies.softbuffer]
 version = "0.4.0"
@@ -417,24 +439,30 @@ version = "0.9.0"
 default-features = false
 
 [target.'cfg(target_os = "ios")'.dependencies.objc2-foundation]
-version = "0.2.2"
+version = "0.3"
+default-features = false
 features = [
+    "std",
     "block2",
-    "dispatch",
+    "objc2-core-foundation",
     "NSArray",
     "NSEnumerator",
     "NSGeometry",
+    "NSNotification",
     "NSObjCRuntime",
+    "NSObject",
     "NSOperation",
-    "NSString",
     "NSProcessInfo",
-    "NSThread",
     "NSSet",
+    "NSString",
 ]
 
 [target.'cfg(target_os = "ios")'.dependencies.objc2-ui-kit]
-version = "0.2.2"
+version = "0.3"
+default-features = false
 features = [
+    "std",
+    "objc2-core-foundation",
     "UIApplication",
     "UIDevice",
     "UIEvent",
@@ -457,12 +485,12 @@ features = [
     "UIWindow",
 ]
 
-[target.'cfg(target_os = "macos")'.dependencies.core-graphics]
-version = "0.23.1"
-
 [target.'cfg(target_os = "macos")'.dependencies.objc2-app-kit]
-version = "0.2.2"
+version = "0.3"
+default-features = false
 features = [
+    "std",
+    "objc2-core-foundation",
     "NSAppearance",
     "NSApplication",
     "NSBitmapImageRep",
@@ -492,25 +520,41 @@ features = [
     "NSWindowTabGroup",
 ]
 
-[target.'cfg(target_os = "macos")'.dependencies.objc2-foundation]
-version = "0.2.2"
+[target.'cfg(target_os = "macos")'.dependencies.objc2-core-graphics]
+version = "0.3"
+default-features = false
 features = [
-    "block2",
-    "dispatch",
+    "std",
+    "libc",
+    "CGDirectDisplay",
+    "CGDisplayConfiguration",
+    "CGDisplayFade",
+    "CGError",
+    "CGRemoteOperation",
+    "CGWindowLevel",
+]
+
+[target.'cfg(target_os = "macos")'.dependencies.objc2-foundation]
+version = "0.3"
+default-features = false
+features = [
+    "std",
+    "objc2-core-foundation",
     "NSArray",
     "NSAttributedString",
     "NSData",
     "NSDictionary",
-    "NSDistributedNotificationCenter",
     "NSEnumerator",
+    "NSGeometry",
     "NSKeyValueObserving",
     "NSNotification",
     "NSObjCRuntime",
+    "NSObject",
     "NSPathUtilities",
     "NSProcessInfo",
+    "NSRange",
     "NSRunLoop",
     "NSString",
-    "NSThread",
     "NSValue",
 ]
 

@@ -72,16 +72,8 @@ pub(crate) fn decode(image: CursorImage, scale: f32) -> Result<Decoded, String> 
         let (width, height) = (((w as f32 * k).round() as u32).max(1), ((h as f32 * k).round() as u32).max(1));
         let rgba = match ((width, height) == (w, h), image.crisp()) {
             (true, _) => src.into_raw(),
-            (false, true) => {
-                let img = ::image::RgbaImage::from_raw(w, h, src.into_raw())
-                    .ok_or_else(|| "invalid cursor RGBA buffer".to_string())?;
-                ::image::imageops::resize(&img, width, height, ::image::imageops::FilterType::Nearest).into_raw()
-            }
-            (false, false) => {
-                let img = ::image::RgbaImage::from_raw(w, h, src.into_raw())
-                    .ok_or_else(|| "invalid cursor RGBA buffer".to_string())?;
-                resample(img, width, height)
-            }
+            (false, true) => resize_nearest(src.as_raw(), w, h, width, height),
+            (false, false) => resample_triangle_premul(src.as_raw(), w, h, width, height),
         };
         let hot = [(image.hot()[0], width), (image.hot()[1], height)].map(|(p, side)| ((p * scale).floor().max(0.0) as u32).min(side - 1));
         Ok(Decoded { rgba, width, height, hot, scale })
@@ -93,19 +85,167 @@ pub(crate) fn decode(image: CursorImage, scale: f32) -> Result<Decoded, String> 
     }
 }
 
-/// Resizes in premultiplied alpha, so transparent pixels' colour doesn't bleed into edges.
-#[cfg(all(not(target_arch = "wasm32"), feature = "png"))]
-fn resample(mut src: ::image::RgbaImage, width: u32, height: u32) -> Vec<u8> {
-    for p in src.pixels_mut() {
-        let a = p[3] as u32;
-        for c in &mut p.0[..3] { *c = ((*c as u32 * a + 127) / 255) as u8; }
+/// Nearest-neighbour RGBA8 resizer for crisp pixel-art cursors, mapping destination pixel centres
+/// back to source pixels with exact integer arithmetic.
+#[cfg(all(not(target_arch = "wasm32"), any(feature = "png", test)))]
+fn resize_nearest(src: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Vec<u8> {
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
+        return Vec::new();
     }
-    let mut out = ::image::imageops::resize(&src, width, height, ::image::imageops::FilterType::Triangle);
-    for p in out.pixels_mut() {
-        let a = p[3] as u32;
-        for c in &mut p.0[..3] { *c = ((*c as u32 * 255 + a / 2).checked_div(a).unwrap_or(0)).min(255) as u8; }
+    let sw = src_w as usize;
+    let dw = dst_w as usize;
+    let dh = dst_h as usize;
+    let src_px = src.as_chunks::<4>().0;
+    let x_map: Vec<usize> = (0..dst_w)
+        .map(|dx| (((2 * u64::from(dx) + 1) * u64::from(src_w)) / (2 * u64::from(dst_w))).min(u64::from(src_w - 1)) as usize)
+        .collect();
+    let mut out = vec![0u8; dw * dh * 4];
+    for (dy, dst_row) in out.chunks_exact_mut(dw * 4).enumerate() {
+        let sy = (((2 * dy as u64 + 1) * u64::from(src_h)) / (2 * u64::from(dst_h))).min(u64::from(src_h - 1)) as usize;
+        let src_row = &src_px[sy * sw..(sy + 1) * sw];
+        for (&sx, dst_px) in x_map.iter().zip(dst_row.as_chunks_mut::<4>().0) {
+            *dst_px = src_row[sx];
+        }
     }
-    out.into_raw()
+    out
+}
+
+/// 1D triangle (tent) filter taps for one destination axis of length `dst_len` sampling from
+/// `src_len`, matching `image::imageops::FilterType::Triangle` (support radius `1.0` when
+/// upscaling, stretched to `src_len / dst_len` when downscaling so shrinking avoids aliasing).
+#[cfg(all(not(target_arch = "wasm32"), any(feature = "png", test)))]
+fn triangle_taps(src_len: u32, dst_len: u32) -> (Vec<(usize, usize, usize)>, Vec<f32>) {
+    let ratio = src_len as f32 / dst_len as f32;
+    let scale = ratio.max(1.0);
+    let max_idx = (src_len - 1) as f32;
+    let mut spans = Vec::with_capacity(dst_len as usize);
+    let mut weights = Vec::with_capacity(dst_len as usize * (scale.ceil() as usize * 2 + 2));
+    for i in 0..dst_len {
+        let center = (i as f32 + 0.5) * ratio - 0.5;
+        let left = (center - scale).floor().max(0.0) as usize;
+        let right = (center + scale).ceil().min(max_idx) as usize;
+        let start = weights.len();
+        let mut sum = 0.0f32;
+        for s in left..=right {
+            let d = ((s as f32 - center) / scale).abs();
+            let w = (1.0 - d).max(0.0);
+            weights.push(w);
+            sum += w;
+        }
+        if sum > 0.0 {
+            let inv = 1.0 / sum;
+            for w in &mut weights[start..] {
+                *w *= inv;
+            }
+            spans.push((left, right - left + 1, start));
+        } else {
+            weights.truncate(start);
+            let nearest = center.round().clamp(0.0, max_idx) as usize;
+            weights.push(1.0);
+            spans.push((nearest, 1, start));
+        }
+    }
+    (spans, weights)
+}
+
+/// Resizes in premultiplied alpha with a separable triangle filter, matching
+/// `image::imageops::FilterType::Triangle` with u8 premul/pass rounding so transparent pixels'
+/// colour never bleeds into edges.
+#[cfg(all(not(target_arch = "wasm32"), any(feature = "png", test)))]
+fn resample_triangle_premul(src: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Vec<u8> {
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
+        return Vec::new();
+    }
+    let sw = src_w as usize;
+    let sh = src_h as usize;
+    let dw = dst_w as usize;
+    let dh = dst_h as usize;
+    let premul: Vec<[u8; 4]> = src
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|p| {
+            let a = u32::from(p[3]);
+            [
+                ((u32::from(p[0]) * a + 127) / 255) as u8,
+                ((u32::from(p[1]) * a + 127) / 255) as u8,
+                ((u32::from(p[2]) * a + 127) / 255) as u8,
+                p[3],
+            ]
+        })
+        .collect();
+
+    // Horizontal pass: `sw × sh` -> `dw × sh` (rounded to u8 per pass to match `image`).
+    let horiz = if sw == dw {
+        premul
+    } else {
+        let (x_spans, x_weights) = triangle_taps(src_w, dst_w);
+        let mut tmp = vec![[0u8; 4]; dw * sh];
+        for (src_row, dst_row) in premul.chunks_exact(sw).zip(tmp.chunks_exact_mut(dw)) {
+            for (&(left, count, w_off), dst) in x_spans.iter().zip(dst_row.iter_mut()) {
+                let mut acc = [0.0f32; 4];
+                for (p, &w) in src_row[left..left + count].iter().zip(&x_weights[w_off..w_off + count]) {
+                    acc[0] += f32::from(p[0]) * w;
+                    acc[1] += f32::from(p[1]) * w;
+                    acc[2] += f32::from(p[2]) * w;
+                    acc[3] += f32::from(p[3]) * w;
+                }
+                *dst = [
+                    acc[0].clamp(0.0, 255.0).round() as u8,
+                    acc[1].clamp(0.0, 255.0).round() as u8,
+                    acc[2].clamp(0.0, 255.0).round() as u8,
+                    acc[3].clamp(0.0, 255.0).round() as u8,
+                ];
+            }
+        }
+        tmp
+    };
+
+    // Vertical pass: `dw × sh` -> `dw × dh`.
+    let vert = if sh == dh {
+        horiz
+    } else {
+        let (y_spans, y_weights) = triangle_taps(src_h, dst_h);
+        let mut tmp = vec![[0u8; 4]; dw * dh];
+        let mut row_acc = vec![[0.0f32; 4]; dw];
+        for (&(top, count, w_off), dst_row) in y_spans.iter().zip(tmp.chunks_exact_mut(dw)) {
+            row_acc.fill([0.0; 4]);
+            for (dy_off, &w) in y_weights[w_off..w_off + count].iter().enumerate() {
+                if w == 0.0 {
+                    continue;
+                }
+                let src_row = &horiz[(top + dy_off) * dw..(top + dy_off + 1) * dw];
+                for (acc, p) in row_acc.iter_mut().zip(src_row) {
+                    acc[0] += f32::from(p[0]) * w;
+                    acc[1] += f32::from(p[1]) * w;
+                    acc[2] += f32::from(p[2]) * w;
+                    acc[3] += f32::from(p[3]) * w;
+                }
+            }
+            for (acc, dst) in row_acc.iter().zip(dst_row.iter_mut()) {
+                *dst = [
+                    acc[0].clamp(0.0, 255.0).round() as u8,
+                    acc[1].clamp(0.0, 255.0).round() as u8,
+                    acc[2].clamp(0.0, 255.0).round() as u8,
+                    acc[3].clamp(0.0, 255.0).round() as u8,
+                ];
+            }
+        }
+        tmp
+    };
+
+    // Unpremultiply back to straight-alpha RGBA8.
+    let mut out = vec![0u8; dw * dh * 4];
+    for (p, dst) in vert.iter().zip(out.as_chunks_mut::<4>().0) {
+        let a = u32::from(p[3]);
+        *dst = [
+            ((u32::from(p[0]) * 255 + a / 2).checked_div(a).unwrap_or(0)).min(255) as u8,
+            ((u32::from(p[1]) * 255 + a / 2).checked_div(a).unwrap_or(0)).min(255) as u8,
+            ((u32::from(p[2]) * 255 + a / 2).checked_div(a).unwrap_or(0)).min(255) as u8,
+            p[3],
+        ];
+    }
+    out
 }
 
 #[cfg(not(target_arch = "wasm32"))]

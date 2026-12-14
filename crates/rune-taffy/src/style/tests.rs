@@ -787,3 +787,166 @@ fn take_box_placement_preserves_basis_zero_for_definite_main_axis_and_auto_for_c
     let _ = grid_auto.take_box_placement();
     assert_eq!(grid_auto.flex_basis(), Dimension::auto());
 }
+#[test]
+fn ignores_parent_width_and_height_across_inline_box_model_and_full_tiers() {
+    // 1. Default / fixed / auto inline styles ignore both parent axes.
+    let base = CompactStyle::rune_base(FlexDirection::Row);
+    assert!(base.ignores_parent_width());
+    assert!(base.ignores_parent_height());
+
+    let mut fixed = CompactStyle::rune_base(FlexDirection::Column);
+    fixed.set_width(length(120.0));
+    fixed.set_height(length(40.0));
+    fixed.set_min_width(length(32.0));
+    fixed.set_max_height(length(200.0));
+    fixed.set_padding_all(8.0);
+    assert!(fixed.ignores_parent_width());
+    assert!(fixed.ignores_parent_height());
+
+    // 2. Inline percentage size / min_size / max_size disable only their own axis.
+    for mut s in [
+        {
+            let mut x = CompactStyle::default();
+            x.set_width(percent(0.5));
+            x
+        },
+        {
+            let mut x = CompactStyle::default();
+            x.set_min_width(percent(0.25));
+            x
+        },
+        {
+            let mut x = CompactStyle::default();
+            x.set_max_width(percent(0.75));
+            x
+        },
+    ] {
+        assert!(!s.ignores_parent_width());
+        assert!(s.ignores_parent_height());
+        s.set_width(length(50.0));
+        s.set_min_width(auto());
+        s.set_max_width(auto());
+        assert!(s.ignores_parent_width());
+    }
+
+    for mut s in [
+        {
+            let mut x = CompactStyle::default();
+            x.set_height(percent(0.5));
+            x
+        },
+        {
+            let mut x = CompactStyle::default();
+            x.set_min_height(percent(0.25));
+            x
+        },
+        {
+            let mut x = CompactStyle::default();
+            x.set_max_height(percent(0.75));
+            x
+        },
+    ] {
+        assert!(s.ignores_parent_width());
+        assert!(!s.ignores_parent_height());
+        s.set_height(length(50.0));
+        s.set_min_height(auto());
+        s.set_max_height(auto());
+        assert!(s.ignores_parent_height());
+    }
+
+    // 3. Percentage padding on ANY side (including top/bottom!) disables ignores_parent_width
+    //    in both inline f16-exact and BoxModel cold f32 tiers.
+    let pad_pcts = [
+        Rect { left: percent(0.5), right: length(0.0), top: length(0.0), bottom: length(0.0) },
+        Rect { left: length(0.0), right: percent(0.5), top: length(0.0), bottom: length(0.0) },
+        Rect { left: length(0.0), right: length(0.0), top: percent(0.5), bottom: length(0.0) },
+        Rect { left: length(0.0), right: length(0.0), top: length(0.0), bottom: percent(0.5) },
+    ];
+    for p in pad_pcts {
+        let cs = CompactStyle::from_style(Style { padding: p, ..Style::DEFAULT });
+        assert!(cs.extra.is_none());
+        assert!(!cs.ignores_parent_width(), "inline pct padding {p:?}");
+        assert!(cs.ignores_parent_height());
+    }
+    let cold_pad_pct = CompactStyle::from_style(Style {
+        padding: Rect {
+            left: length(1.2345),
+            right: length(0.0),
+            top: percent(0.1),
+            bottom: length(0.0),
+        },
+        ..Style::DEFAULT
+    });
+    assert_is_box_model(&cold_pad_pct, "cold pct padding");
+    assert!(!cold_pad_pct.ignores_parent_width());
+    assert!(cold_pad_pct.ignores_parent_height());
+
+    // 4. BoxModel tier: length-only margin/border/padding ignore both axes; pct border, pct margin,
+    //    and aspect_ratio disable accordingly.
+    let mut bm_len = CompactStyle::rune_base(FlexDirection::Row);
+    bm_len.set_margin_x(8.0);
+    bm_len.set_margin_y(8.0);
+    bm_len.set_border([1.0, 2.0, 3.0, 4.0]);
+    bm_len.set_padding_all(1.2345);
+    assert_is_box_model(&bm_len, "length-only BoxModel");
+    assert!(bm_len.ignores_parent_width());
+    assert!(bm_len.ignores_parent_height());
+
+    let bm_border_pct = CompactStyle::from_style(Style {
+        border: Rect { left: length(0.0), right: length(0.0), top: percent(0.05), bottom: length(0.0) },
+        ..Style::DEFAULT
+    });
+    assert_is_box_model(&bm_border_pct, "pct border");
+    assert!(!bm_border_pct.ignores_parent_width());
+    assert!(bm_border_pct.ignores_parent_height());
+
+    let bm_margin_pct = CompactStyle::from_style(Style {
+        margin: Rect { left: length(0.0), right: length(0.0), top: length(0.0), bottom: percent(0.1) },
+        ..Style::DEFAULT
+    });
+    assert_is_box_model(&bm_margin_pct, "pct margin");
+    assert!(!bm_margin_pct.ignores_parent_width());
+    assert!(bm_margin_pct.ignores_parent_height());
+
+    let mut bm_aspect = CompactStyle::rune_base(FlexDirection::Row);
+    bm_aspect.set_aspect_ratio(Some(16.0 / 9.0));
+    assert_is_box_model(&bm_aspect, "aspect_ratio");
+    assert!(!bm_aspect.ignores_parent_width());
+    assert!(!bm_aspect.ignores_parent_height());
+
+    // 5. Full tier: length-only Grid/ContentBox ignores both axes; pct width/pad/border/margin/height
+    //    or aspect_ratio disables accordingly.
+    let mut full_grid = CompactStyle::rune_base(FlexDirection::Row);
+    full_grid.set_equal_columns(3);
+    full_grid.set_width(length(300.0));
+    assert_is_full(&full_grid, "full grid");
+    assert!(full_grid.ignores_parent_width());
+    assert!(full_grid.ignores_parent_height());
+
+    let full_pct_pad = CompactStyle::from_style(Style {
+        box_sizing: BoxSizing::ContentBox,
+        padding: Rect { left: length(0.0), right: length(0.0), top: percent(0.1), bottom: length(0.0) },
+        ..Style::DEFAULT
+    });
+    assert_is_full(&full_pct_pad, "full pct pad");
+    assert!(!full_pct_pad.ignores_parent_width());
+    assert!(full_pct_pad.ignores_parent_height());
+
+    let full_pct_h = CompactStyle::from_style(Style {
+        box_sizing: BoxSizing::ContentBox,
+        size: Size { width: length(100.0), height: percent(0.5) },
+        ..Style::DEFAULT
+    });
+    assert_is_full(&full_pct_h, "full pct height");
+    assert!(full_pct_h.ignores_parent_width());
+    assert!(!full_pct_h.ignores_parent_height());
+
+    let full_aspect = CompactStyle::from_style(Style {
+        box_sizing: BoxSizing::ContentBox,
+        aspect_ratio: Some(1.5),
+        ..Style::DEFAULT
+    });
+    assert_is_full(&full_aspect, "full aspect");
+    assert!(!full_aspect.ignores_parent_width());
+    assert!(!full_aspect.ignores_parent_height());
+}

@@ -9,16 +9,14 @@ use std::rc::{Rc, Weak};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use core_foundation::base::{CFIndex, CFRelease};
-use core_foundation::runloop::{
-    kCFRunLoopCommonModes, CFRunLoopAddSource, CFRunLoopGetMain, CFRunLoopSourceContext,
-    CFRunLoopSourceCreate, CFRunLoopSourceRef, CFRunLoopSourceSignal, CFRunLoopWakeUp,
-};
 use objc2::rc::{autoreleasepool, Retained};
 use objc2::runtime::ProtocolObject;
-use objc2::sel;
+use objc2::{sel, MainThreadMarker};
 use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy, NSWindow};
-use objc2_foundation::{MainThreadMarker, NSObjectProtocol};
+use objc2_core_foundation::{
+    kCFRunLoopCommonModes, CFIndex, CFRetained, CFRunLoop, CFRunLoopSource, CFRunLoopSourceContext,
+};
+use objc2_foundation::NSObjectProtocol;
 
 use super::app::override_send_event;
 use super::app_state::{ApplicationDelegate, HandlePendingUserEvents};
@@ -304,8 +302,7 @@ impl<T> EventLoop<T> {
                     self.delegate.dispatch_init_events();
                 }
 
-                // SAFETY: We do not run the application re-entrantly
-                unsafe { self.app.run() };
+                self.app.run();
 
                 // While the app is running it's possible that we catch a panic
                 // to avoid unwinding across an objective-c ffi boundary, which
@@ -337,8 +334,7 @@ impl<T> EventLoop<T> {
                     debug_assert!(!self.delegate.is_running());
 
                     self.delegate.set_stop_on_launch();
-                    // SAFETY: We do not run the application re-entrantly
-                    unsafe { self.app.run() };
+                    self.app.run();
 
                     // Note: we dispatch `NewEvents(Init)` + `Resumed` events after the application
                     // has launched
@@ -370,8 +366,7 @@ impl<T> EventLoop<T> {
                         },
                     }
                     self.delegate.set_stop_on_redraw(true);
-                    // SAFETY: We do not run the application re-entrantly
-                    unsafe { self.app.run() };
+                    self.app.run();
                 }
 
                 // While the app is running it's possible that we catch a panic
@@ -470,7 +465,7 @@ pub fn stop_app_on_panic<F: FnOnce() -> R + UnwindSafe, R>(
 
 pub struct EventLoopProxy<T> {
     sender: mpsc::Sender<T>,
-    source: CFRunLoopSourceRef,
+    source: CFRetained<CFRunLoopSource>,
 }
 
 unsafe impl<T: Send> Send for EventLoopProxy<T> {}
@@ -478,9 +473,7 @@ unsafe impl<T: Send> Sync for EventLoopProxy<T> {}
 
 impl<T> Drop for EventLoopProxy<T> {
     fn drop(&mut self) {
-        unsafe {
-            CFRelease(self.source as _);
-        }
+        self.source.invalidate();
     }
 }
 
@@ -492,40 +485,38 @@ impl<T> Clone for EventLoopProxy<T> {
 
 impl<T> EventLoopProxy<T> {
     fn new(sender: mpsc::Sender<T>) -> Self {
-        unsafe {
-            // just wake up the eventloop
-            extern "C" fn event_loop_proxy_handler(_: *const c_void) {}
+        // just wake up the eventloop
+        unsafe extern "C-unwind" fn event_loop_proxy_handler(_: *mut c_void) {}
 
-            // adding a Source to the main CFRunLoop lets us wake it up and
-            // process user events through the normal OS EventLoop mechanisms.
-            let rl = CFRunLoopGetMain();
-            let mut context = CFRunLoopSourceContext {
-                version: 0,
-                info: ptr::null_mut(),
-                retain: None,
-                release: None,
-                copyDescription: None,
-                equal: None,
-                hash: None,
-                schedule: None,
-                cancel: None,
-                perform: event_loop_proxy_handler,
-            };
-            let source = CFRunLoopSourceCreate(ptr::null_mut(), CFIndex::MAX - 1, &mut context);
-            CFRunLoopAddSource(rl, source, kCFRunLoopCommonModes);
-            CFRunLoopWakeUp(rl);
+        // adding a Source to the main CFRunLoop lets us wake it up and
+        // process user events through the normal OS EventLoop mechanisms.
+        let rl = CFRunLoop::main().expect("main run loop must exist");
+        let mut context = CFRunLoopSourceContext {
+            version: 0,
+            info: ptr::null_mut(),
+            retain: None,
+            release: None,
+            copyDescription: None,
+            equal: None,
+            hash: None,
+            schedule: None,
+            cancel: None,
+            perform: Some(event_loop_proxy_handler),
+        };
+        let source = unsafe { CFRunLoopSource::new(None, CFIndex::MAX - 1, &mut context) }
+            .expect("failed to create CFRunLoopSource");
+        rl.add_source(Some(&source), unsafe { kCFRunLoopCommonModes });
+        rl.wake_up();
 
-            EventLoopProxy { sender, source }
-        }
+        EventLoopProxy { sender, source }
     }
 
     pub fn send_event(&self, event: T) -> Result<(), EventLoopClosed<T>> {
         self.sender.send(event).map_err(|mpsc::SendError(x)| EventLoopClosed(x))?;
-        unsafe {
-            // let the main thread know there's a new event
-            CFRunLoopSourceSignal(self.source);
-            let rl = CFRunLoopGetMain();
-            CFRunLoopWakeUp(rl);
+        // let the main thread know there's a new event
+        self.source.signal();
+        if let Some(rl) = CFRunLoop::main() {
+            rl.wake_up();
         }
         Ok(())
     }

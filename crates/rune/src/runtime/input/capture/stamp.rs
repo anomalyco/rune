@@ -111,7 +111,7 @@ impl crate::runtime::RuntimeCore {
         if self.pointer.left() {
             bits |= FLAG_LEFT;
         }
-        if self.pointer.is_touch_input() {
+        if self.pointer.is_touch_input() || self.pointer.is_touch_coasting() {
             bits |= FLAG_TOUCH_INPUT;
         }
         if self.pointer.any_button_down() {

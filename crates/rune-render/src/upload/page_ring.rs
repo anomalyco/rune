@@ -37,6 +37,8 @@ pub(crate) struct PageTextureRing {
     spares: Vec<RingSpare>,
     write_log: Vec<(u64, [u32; 4])>,
     log_base_seq: u64,
+    /// Per-page free serials paired with the real GPU submission fence captured when sealed.
+    free_fences: Vec<(u64, rune_gpu::SharedTextureFence)>,
 }
 
 impl PageTextureRing {
@@ -48,6 +50,7 @@ impl PageTextureRing {
             spares: Vec::new(),
             write_log: Vec::new(),
             log_base_seq: 1,
+            free_fences: Vec::new(),
         }
     }
 
@@ -58,7 +61,7 @@ impl PageTextureRing {
 
     #[inline]
     pub(crate) fn is_empty(&self) -> bool {
-        self.spares.is_empty()
+        self.spares.is_empty() && self.free_fences.is_empty()
     }
 
     pub(crate) fn spares(&self) -> impl Iterator<Item = &wgpu::Texture> {
@@ -261,6 +264,72 @@ impl Renderer {
     /// Non-blocking Shared Metal shelf-page upload: writes freshly allocated disjoint slots
     /// directly via `replaceRegion`, and rotates through a lazily grown `PageTextureRing`
     /// (`<= 4` slots) whenever an in-place `Pixels` or animation write targets an in-flight page.
+    /// Whether any shelf page ring currently tracks uncompleted GPU free-retirement fences.
+    pub(super) fn has_pending_shelf_free_fences(&self) -> bool {
+        self.uploads
+            .block_images
+            .page_rings
+            .iter()
+            .flatten()
+            .any(|r| !r.free_fences.is_empty())
+    }
+
+    /// Seals newly freed shelf spans against each active texture's current GPU submission fence
+    /// and advances `ImageAtlas` retirement serials strictly when hardware fences complete.
+    pub(super) fn poll_shared_shelf_fences(&mut self, device: &wgpu::Device, images: &mut ImageAtlas) {
+        rune_gpu::reap_shared_device(device);
+        let len = self.images.len().min(images.pages.len());
+        for index in 0..len {
+            let Some((tex, _)) = self.images[index].as_ref() else { continue };
+            if images.page_has_unsealed_frees(index)
+                && let Some(serial) = images.seal_page_free_serial(index)
+            {
+                let mut fence = rune_gpu::shared_texture_fence(tex);
+                if rune_gpu::is_shared_texture_fence_complete(tex, &mut fence) {
+                    images.advance_page_retired_serial(index, serial);
+                } else {
+                    let (w, h) = (tex.width(), tex.height());
+                    if index < self.uploads.block_images.page_rings.len() {
+                        if !self.uploads.block_images.page_rings[index]
+                            .as_ref()
+                            .is_some_and(|r| r.matches(w, h))
+                        {
+                            self.uploads.block_images.page_rings[index] =
+                                Some(PageTextureRing::new(w, h));
+                        }
+                        if let Some(ring) = self.uploads.block_images.page_rings[index].as_mut() {
+                            ring.free_fences.push((serial, fence));
+                        }
+                    }
+                }
+            }
+            if let Some(ring) = self
+                .uploads
+                .block_images
+                .page_rings
+                .get_mut(index)
+                .and_then(Option::as_mut)
+                && !ring.free_fences.is_empty()
+            {
+                let mut max_completed = 0u64;
+                ring.free_fences.retain_mut(|(serial, fence)| {
+                    if rune_gpu::is_shared_texture_fence_complete(tex, fence) {
+                        max_completed = max_completed.max(*serial);
+                        false
+                    } else {
+                        true
+                    }
+                });
+                if max_completed > 0 {
+                    images.advance_page_retired_serial(index, max_completed);
+                }
+                if ring.is_empty() {
+                    self.uploads.block_images.page_rings[index] = None;
+                }
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn upload_shared_shelf_page(
         &mut self,
@@ -272,6 +341,9 @@ impl Renderer {
         height: u32,
         recreated: bool,
         force_full: bool,
+        budget_remaining: &mut usize,
+        deferred_uploaded_any: &mut bool,
+        deferred_budgeted: &mut bool,
         dropped_or_replaced: &mut bool,
     ) -> bool {
         if !recreated && !force_full && !images.page_needs_upload(index) {
@@ -282,33 +354,51 @@ impl Renderer {
         if recreated {
             let texture = &self.images[index].as_ref().unwrap().0;
             let mut uploaded = false;
-            images.drain_page_uploads(index, force_full, |x, y, w, h, bytes| {
-                uploaded = true;
-                #[cfg(any(test, feature = "test-hooks"))]
-                crate::upload::worker::note_texture_write();
-                write_shared_rgba_rect(staging, texture, x, y, w, h, bytes);
-            });
+            *deferred_budgeted |= images.drain_page_uploads_budgeted(
+                index,
+                force_full,
+                budget_remaining,
+                deferred_uploaded_any,
+                |x, y, w, h, bytes| {
+                    uploaded = true;
+                    #[cfg(any(test, feature = "test-hooks"))]
+                    crate::upload::worker::note_texture_write();
+                    write_shared_rgba_rect(staging, texture, x, y, w, h, bytes);
+                },
+            );
             return uploaded;
         }
 
-        // Disjoint freshly allocated shelf writes: direct `replaceRegion` with 0 waits & 0 rotations.
+        // Disjoint freshly allocated or fence-retired shelf writes: direct `replaceRegion` with 0 waits & 0 rotations.
         if !force_full && images.page_writes_all_disjoint(index) {
             let texture = &self.images[index].as_ref().unwrap().0;
             let track_ring = self.uploads.block_images.page_rings[index].is_some();
             let mut uploaded = false;
             let mut written_rects: Vec<[u32; 4]> = Vec::new();
-            images.drain_page_uploads(index, false, |x, y, w, h, bytes| {
-                uploaded = true;
-                #[cfg(any(test, feature = "test-hooks"))]
-                crate::upload::worker::note_texture_write();
-                write_shared_rgba_rect(staging, texture, x, y, w, h, bytes);
-                if track_ring {
-                    written_rects.push([x, y, w, h]);
+            *deferred_budgeted |= images.drain_page_uploads_budgeted(
+                index,
+                false,
+                budget_remaining,
+                deferred_uploaded_any,
+                |x, y, w, h, bytes| {
+                    uploaded = true;
+                    #[cfg(any(test, feature = "test-hooks"))]
+                    crate::upload::worker::note_texture_write();
+                    write_shared_rgba_rect(staging, texture, x, y, w, h, bytes);
+                    if track_ring {
+                        written_rects.push([x, y, w, h]);
+                    }
+                },
+            );
+            if track_ring {
+                if let Some(ring) = self.uploads.block_images.page_rings[index].as_mut() {
+                    for r in written_rects {
+                        ring.record_write(r);
+                    }
                 }
-            });
-            if let Some(ring) = self.uploads.block_images.page_rings[index].as_mut() {
-                for r in written_rects {
-                    ring.record_write(r);
+                rune_gpu::reap_shared_device(device);
+                if rune_gpu::is_shared_texture_idle(&self.images[index].as_ref().unwrap().0) {
+                    self.trim_idle_ring_spares(index);
                 }
             }
             return uploaded;
@@ -322,15 +412,21 @@ impl Renderer {
             let mut uploaded = false;
             let mut written_rects: Vec<[u32; 4]> = Vec::new();
             let track_ring = self.uploads.block_images.page_rings[index].is_some();
-            images.drain_page_uploads(index, force_full, |x, y, w, h, bytes| {
-                uploaded = true;
-                #[cfg(any(test, feature = "test-hooks"))]
-                crate::upload::worker::note_texture_write();
-                write_shared_rgba_rect(staging, texture, x, y, w, h, bytes);
-                if track_ring && !force_full {
-                    written_rects.push([x, y, w, h]);
-                }
-            });
+            *deferred_budgeted |= images.drain_page_uploads_budgeted(
+                index,
+                force_full,
+                budget_remaining,
+                deferred_uploaded_any,
+                |x, y, w, h, bytes| {
+                    uploaded = true;
+                    #[cfg(any(test, feature = "test-hooks"))]
+                    crate::upload::worker::note_texture_write();
+                    write_shared_rgba_rect(staging, texture, x, y, w, h, bytes);
+                    if track_ring && !force_full {
+                        written_rects.push([x, y, w, h]);
+                    }
+                },
+            );
             if uploaded
                 && let Some(ring) = self.uploads.block_images.page_rings[index].as_mut()
             {
@@ -342,13 +438,27 @@ impl Renderer {
                     }
                 }
             }
+            if track_ring {
+                self.trim_idle_ring_spares(index);
+            }
             return uploaded;
         }
 
-        // Active texture is in flight on the GPU: rotate to an idle ring slot (lazily growing up
-        // to `MAX_RING_SLOTS = 4`) so we never call `wait_idle`.
+        // Active texture is in flight on the GPU: budget incoming writes FIRST so we subtract only
+        // writes that will actually land this frame (and skip rotating entirely if all pending
+        // writes on this page defer past this frame's budget).
         let mut incoming_rects = Vec::new();
-        let has_incremental = !force_full && images.peek_pending_write_rects(index, &mut incoming_rects);
+        let has_incremental = !force_full
+            && images.peek_budgeted_pending_write_rects(
+                index,
+                *budget_remaining,
+                *deferred_uploaded_any,
+                &mut incoming_rects,
+            );
+        if has_incremental && incoming_rects.is_empty() {
+            *deferred_budgeted = true;
+            return false;
+        }
         if !self.uploads.block_images.page_rings[index]
             .as_ref()
             .is_some_and(|r| r.matches(width, height))
@@ -429,6 +539,7 @@ impl Renderer {
         {
             let ring = self.uploads.block_images.page_rings[index].as_mut().unwrap();
             let prev_seq = ring.active_seq;
+            ring.free_fences.clear();
             ring.spares.push(RingSpare {
                 texture: prev_tex,
                 bind: prev_bind,
@@ -437,24 +548,31 @@ impl Renderer {
             });
             ring.trim_excess_idle_spares();
         }
+        images.retire_all_page_frees(index);
         #[cfg(any(test, feature = "test-hooks"))]
         crate::upload::worker::note_ring_rotation();
         self.layers.bump_image_version_preserving_uvs(index);
         *dropped_or_replaced = true;
 
-        // Write this frame's rectangles directly into the now-active idle texture.
+        // Write this frame's budgeted rectangles directly into the now-active idle texture.
         let texture = &self.images[index].as_ref().unwrap().0;
         let mut uploaded = false;
         let mut written_rects = Vec::new();
-        images.drain_page_uploads(index, effective_force_full, |x, y, w, h, bytes| {
-            uploaded = true;
-            #[cfg(any(test, feature = "test-hooks"))]
-            crate::upload::worker::note_texture_write();
-            write_shared_rgba_rect(staging, texture, x, y, w, h, bytes);
-            if !effective_force_full {
-                written_rects.push([x, y, w, h]);
-            }
-        });
+        *deferred_budgeted |= images.drain_page_uploads_budgeted(
+            index,
+            effective_force_full,
+            budget_remaining,
+            deferred_uploaded_any,
+            |x, y, w, h, bytes| {
+                uploaded = true;
+                #[cfg(any(test, feature = "test-hooks"))]
+                crate::upload::worker::note_texture_write();
+                write_shared_rgba_rect(staging, texture, x, y, w, h, bytes);
+                if !effective_force_full {
+                    written_rects.push([x, y, w, h]);
+                }
+            },
+        );
         if uploaded
             && let Some(ring) = self.uploads.block_images.page_rings[index].as_mut()
         {
@@ -467,6 +585,20 @@ impl Renderer {
             }
         }
         uploaded
+    }
+
+    /// Proactively trims idle temporary ring spares for shelf page `index` once the active
+    /// texture is idle again, clearing the ring slot when no spares remain.
+    fn trim_idle_ring_spares(&mut self, index: usize) {
+        let empty = if let Some(ring) = self.uploads.block_images.page_rings[index].as_mut() {
+            ring.trim_idle_spares();
+            ring.is_empty()
+        } else {
+            false
+        };
+        if empty {
+            self.uploads.block_images.page_rings[index] = None;
+        }
     }
 }
 

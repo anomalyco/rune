@@ -585,9 +585,7 @@ impl RuntimeCore {
         };
         self.interrupt_scroll_coast(Some((id, true)));
         if let Some(st) = self.scroll.scrolls.get_mut(&id) {
-            st.coast_elastic[0] = false;
-            st.coast_decel[0] = 0.0;
-            st.fling_snap[0] = false;
+            st.clear_fling_axis(0);
         }
         if let Some(v) = self
             .scroll

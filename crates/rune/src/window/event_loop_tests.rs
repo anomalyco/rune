@@ -385,3 +385,24 @@ fn launch_config_for_windows_honors_cpu_first_and_env_override() {
         assert!(!super::super::macos::skip_prewarm(off_cfg.cpu_first));
     }
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn launch_config_forwards_custom_app_fonts_and_defaults_to_empty() {
+    static CUSTOM_BYTES: &[u8] = b"custom-font-bytes";
+    static CUSTOM_FONTS: [&[u8]; 1] = [CUSTOM_BYTES];
+
+    let default_app = App::new(crate::AppSpec::new("default", (200.0, 100.0), || (), |_, _| crate::el()));
+    let default_cfg = LaunchConfig::for_app(&default_app);
+    assert!(default_cfg.fonts.is_empty());
+
+    let mut custom_spec = crate::AppSpec::new("custom", (200.0, 100.0), || (), |_, _| crate::el());
+    custom_spec.fonts = &CUSTOM_FONTS;
+    let custom_cfg = LaunchConfig::for_app(&App::new(custom_spec));
+    assert_eq!(custom_cfg.fonts.len(), 1);
+    assert!(std::ptr::eq(custom_cfg.fonts.as_ptr(), CUSTOM_FONTS.as_ptr()));
+    assert!(std::ptr::eq(custom_cfg.fonts[0].as_ptr(), CUSTOM_BYTES.as_ptr()));
+
+    let windows_cfg = LaunchConfig::for_windows(crate::RunOptions::default(), crate::CpuFirst::Auto);
+    assert!(windows_cfg.fonts.is_empty());
+}

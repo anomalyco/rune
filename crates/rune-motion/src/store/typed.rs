@@ -15,7 +15,9 @@ impl AnimationStore {
     pub(crate) fn set_changed<T: Animatable>(&mut self, node: NodeId, prop: Prop<T>, value: T) -> (TrackId, bool) {
         let v = lanes(&value);
         let v = &v[..T::LANES];
-        if let Some(&t) = self.index.get(&(node.0, prop.id.0)) {
+        if !self.index.is_empty()
+            && let Some(&t) = self.index.get(&(node.0, prop.id.0))
+        {
             self.check_lanes(t as usize, T::LANES);
             if self.at_rest_on(t as usize, v) {
                 return (self.id_of(t as usize), false);
@@ -86,6 +88,9 @@ impl AnimationStore {
 
     /// [`animate`](Self::animate), and whether it changed anything (an unchanged target doesn't).
     pub(crate) fn animate_changed<T: Animatable>(&mut self, node: NodeId, prop: Prop<T>, target: T, anim: Anim) -> (TrackId, bool) {
+        if self.index.is_empty() {
+            return self.set_changed(node, prop, target);
+        }
         match self.index.get(&(node.0, prop.id.0)).copied() {
             None => self.set_changed(node, prop, target),
             Some(t) => {
@@ -174,14 +179,22 @@ impl AnimationStore {
     }
 
     /// The value presented at the last `tick` (what's on screen).
+    #[inline]
     pub fn get<T: Animatable>(&self, node: NodeId, prop: Prop<T>) -> Option<T> {
+        if self.index.is_empty() {
+            return None;
+        }
         let t = *self.index.get(&(node.0, prop.id.0))? as usize;
         let l0 = self.t_lane0[t] as usize;
         Some(T::read_lanes(&self.l_value[l0..l0 + T::LANES]))
     }
 
     /// The velocity at the last `tick`, in units per second.
+    #[inline]
     pub fn velocity<T: Animatable>(&self, node: NodeId, prop: Prop<T>) -> Option<T> {
+        if self.index.is_empty() {
+            return None;
+        }
         let t = *self.index.get(&(node.0, prop.id.0))? as usize;
         let l0 = self.t_lane0[t] as usize;
         Some(T::read_lanes(&self.l_vel[l0..l0 + T::LANES]))
@@ -192,6 +205,9 @@ impl AnimationStore {
     /// delayed segment, due for a delayed segment at or before `next_now`, or settling at or
     /// before `next_now`. Matches `tick`'s exact lane-summation order bit-for-bit.
     pub fn sample_if_moving_at<T: Animatable>(&self, node: NodeId, prop: Prop<T>, store_now: f64) -> Option<T> {
+        if self.active.is_empty() {
+            return None;
+        }
         let t = *self.index.get(&(node.0, prop.id.0))? as usize;
         if self.t_slot[t] == NONE || self.frozen(t) { return None; }
         let c = self.t_clock[t];
@@ -239,6 +255,9 @@ impl AnimationStore {
 
     /// The exact value at the current `now()` (may be between ticks).
     pub fn sample<T: Animatable>(&self, node: NodeId, prop: Prop<T>) -> Option<T> {
+        if self.index.is_empty() {
+            return None;
+        }
         let t = *self.index.get(&(node.0, prop.id.0))? as usize;
         let mut out = [0.0; MAX_LANES];
         let l0 = self.t_lane0[t] as usize;
@@ -251,6 +270,9 @@ impl AnimationStore {
 
     /// The exact velocity at the current `now()`.
     pub fn sample_velocity<T: Animatable>(&self, node: NodeId, prop: Prop<T>) -> Option<T> {
+        if self.index.is_empty() {
+            return None;
+        }
         let t = *self.index.get(&(node.0, prop.id.0))? as usize;
         let mut out = [0.0; MAX_LANES];
         let l0 = self.t_lane0[t] as usize;
@@ -262,14 +284,22 @@ impl AnimationStore {
     }
 
     /// Where the property's current segment started (`l_origin`).
+    #[inline]
     pub fn origin<T: Animatable>(&self, node: NodeId, prop: Prop<T>) -> Option<T> {
+        if self.index.is_empty() {
+            return None;
+        }
         let t = *self.index.get(&(node.0, prop.id.0))? as usize;
         let l0 = self.t_lane0[t] as usize;
         Some(T::read_lanes(&self.l_origin[l0..l0 + T::LANES]))
     }
 
     /// Where the property is going (the latest target, including delayed ones).
+    #[inline]
     pub fn target<T: Animatable>(&self, node: NodeId, prop: Prop<T>) -> Option<T> {
+        if self.index.is_empty() {
+            return None;
+        }
         let t = *self.index.get(&(node.0, prop.id.0))? as usize;
         let l0 = self.t_lane0[t] as usize;
         let mut out = [0.0; MAX_LANES];
@@ -279,26 +309,34 @@ impl AnimationStore {
         Some(T::read_lanes(&out[..T::LANES]))
     }
 
+    #[inline]
     pub fn has<T>(&self, node: NodeId, prop: Prop<T>) -> bool {
-        self.index.contains_key(&(node.0, prop.id.0))
+        !self.index.is_empty() && self.index.contains_key(&(node.0, prop.id.0))
     }
 
+    #[inline]
     pub fn is_animating<T>(&self, node: NodeId, prop: Prop<T>) -> bool {
-        self.index.get(&(node.0, prop.id.0)).is_some_and(|&t| self.t_slot[t as usize] != NONE)
+        !self.active.is_empty()
+            && self.index.get(&(node.0, prop.id.0)).is_some_and(|&t| self.t_slot[t as usize] != NONE)
     }
 
     /// True when `prop` on `node` is actively moving now (not settled, frozen on a stopped clock,
     /// or waiting on a delayed start).
+    #[inline]
     pub fn is_moving<T>(&self, node: NodeId, prop: Prop<T>) -> bool {
-        self.index.get(&(node.0, prop.id.0)).is_some_and(|&t| {
-            let t = t as usize;
-            self.t_slot[t] != NONE && matches!(self.mode(t), tracks::Mode::Moving | tracks::Mode::Due)
-        })
+        !self.active.is_empty()
+            && self.index.get(&(node.0, prop.id.0)).is_some_and(|&t| {
+                let t = t as usize;
+                self.t_slot[t] != NONE && matches!(self.mode(t), tracks::Mode::Moving | tracks::Mode::Due)
+            })
     }
 
     /// True when lane `lane` of `prop` on `node` is currently animating (running, stacked or
     /// waiting on a delayed start). Out-of-range lanes return `false`.
     pub fn is_lane_animating<T>(&self, node: NodeId, prop: Prop<T>, lane: usize) -> bool {
+        if self.active.is_empty() {
+            return false;
+        }
         let Some(&t) = self.index.get(&(node.0, prop.id.0)) else { return false };
         let t = t as usize;
         if self.t_slot[t] == NONE || lane >= self.t_n[t] as usize {
@@ -323,7 +361,11 @@ impl AnimationStore {
     }
 
     /// True when any property track on `node` is currently active.
+    #[inline]
     pub fn is_node_animating(&self, node: NodeId) -> bool {
+        if self.active.is_empty() {
+            return false;
+        }
         let mut t = self.node_head.get(&node.0).copied().unwrap_or(NONE);
         while t != NONE {
             if self.t_slot[t as usize] != NONE {
@@ -334,7 +376,11 @@ impl AnimationStore {
         false
     }
 
+    #[inline]
     pub fn track_id<T>(&self, node: NodeId, prop: Prop<T>) -> Option<TrackId> {
+        if self.index.is_empty() {
+            return None;
+        }
         self.index.get(&(node.0, prop.id.0)).map(|&t| self.id_of(t as usize))
     }
 
@@ -380,6 +426,9 @@ impl AnimationStore {
 
     /// Removes one property's track.
     pub fn remove<T>(&mut self, node: NodeId, prop: Prop<T>) {
+        if self.index.is_empty() {
+            return;
+        }
         if let Some(t) = self.index.get(&(node.0, prop.id.0)).copied() {
             self.unlink_node(node, t);
             self.free_track(t as usize);
@@ -388,8 +437,13 @@ impl AnimationStore {
 
     /// Removes every track of a node.
     pub fn remove_node(&mut self, node: NodeId) {
-        if let Some(c) = self.node_clock.remove(&node.0) {
+        if !self.node_clock.is_empty()
+            && let Some(c) = self.node_clock.remove(&node.0)
+        {
             self.release_clock(c);
+        }
+        if self.node_head.is_empty() {
+            return;
         }
         let mut t = self.node_head.remove(&node.0).unwrap_or(NONE);
         while t != NONE {
@@ -434,3 +488,7 @@ fn decay_reaches(x: f32, v: f32, b: f32, k: f32, eps: f32) -> f64 {
     let tau = reaches.min(settles);
     if tau.is_finite() { tau.max(0.0) } else { 0.0 }
 }
+
+#[cfg(test)]
+#[path = "typed_tests.rs"]
+mod tests;

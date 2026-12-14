@@ -69,6 +69,9 @@ static TRIM_ENABLED: AtomicBool = AtomicBool::new(true);
 static TRIM_C_HEAP: AtomicBool = AtomicBool::new(false);
 
 /// One-shot state machine for the startup post-compile background heap trim.
+///
+/// Intentionally independent of [`TrimState`]'s [`TRIM_MIN_GAP`] (30 s) rest cooldown so a
+/// post-compile pass never blocks the first idle rest trim at `REST_AFTER`.
 #[cfg(any(test, all(target_os = "linux", target_env = "gnu"), target_os = "macos"))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum PostCompileTrim {
@@ -133,6 +136,47 @@ pub(crate) enum TrimEvent {
 pub(crate) enum TrimEffect {
     /// Spawn one background heap-trim task on the shared task pool.
     Trim,
+}
+
+/// Single-mutex admission and in-flight state for macOS pressure relief: cooldown rejection never
+/// sets `in_flight`, post-compile relief shares `in_flight` mutual exclusion without touching
+/// `TrimState`'s 30 s cooldown, and `finish` always clears `in_flight` before `Condvar::notify_all`.
+#[cfg(any(test, target_os = "macos"))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct MacosCoordinatorState {
+    pub(super) trim: TrimState,
+    pub(super) in_flight: bool,
+}
+
+#[cfg(any(test, target_os = "macos"))]
+impl MacosCoordinatorState {
+    pub(super) fn try_admit(&mut self, post_compile: bool, now: Instant) -> bool {
+        if self.in_flight {
+            return false;
+        }
+        if !post_compile {
+            let ok = step(&mut self.trim, TrimEvent::Rested { now })
+                .into_iter()
+                .any(|e| matches!(e, TrimEffect::Trim));
+            if !ok {
+                return false;
+            }
+        }
+        self.in_flight = true;
+        true
+    }
+
+    pub(super) fn finish(&mut self, post_compile: bool, now: Instant) {
+        if !post_compile {
+            let _ = step(&mut self.trim, TrimEvent::Finished { now });
+        }
+        self.in_flight = false;
+    }
+
+    #[inline]
+    pub(super) fn is_busy(&self) -> bool {
+        self.in_flight || matches!(self.trim, TrimState::Running)
+    }
 }
 
 /// Pure transition for [`TrimState`]:
@@ -223,9 +267,13 @@ pub(crate) fn maybe_trim_heap() {
 /// Notes active-frame rendering at `now` so process-wide macOS pressure relief waits for
 /// all windows to go quiet before running.
 #[cfg(target_os = "macos")]
-#[allow(dead_code)]
 pub(crate) fn note_active_frame_at(now: Instant) {
     macos::note_active_frame(now);
+}
+
+#[cfg(all(test, target_os = "macos"))]
+pub(super) fn reset_macos_post_compile_for_test() {
+    macos::reset_post_compile_for_test();
 }
 
 /// Triggers guarded background `malloc_zone_pressure_relief(NULL, 0)` on macOS at idle rest.
