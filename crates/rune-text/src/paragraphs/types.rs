@@ -218,10 +218,11 @@ impl ParagraphLayoutId {
 }
 
 /// A by-paragraph field's paragraphs, top to bottom, in device px.
+#[derive(Clone)]
 pub struct ParagraphLayout {
     /// Process-monotonic non-zero identity stamped on every built, filled, or re-proven layout.
     pub(super) id: ParagraphLayoutId,
-    pub paragraphs: Vec<Paragraph>,
+    pub paragraphs: Rc<Vec<Paragraph>>,
     /// Placed full-width block widgets (`El::line_widget`), empty when none are attached.
     pub line_widgets: Vec<PlacedLineWidget>,
     pub(crate) width: f32,
@@ -244,7 +245,7 @@ pub struct ParagraphLayout {
     /// Its text's shape key, which its layouts at other widths are cached under.
     pub(super) whole: u64,
     /// The [`TextSystem::shaped_epoch`] that built this layout; older epochs are not reused.
-    pub(super) shaped_epoch: u64,
+    pub(super) shaped_epoch: std::cell::Cell<u64>,
     /// The width a selected line break highlights, as a selection across a newline shows.
     pub(crate) newline: f32,
     /// `[baseline, ascent, descent]` of one line in the base font (device px), for blank lines.
@@ -388,17 +389,22 @@ impl ParagraphLayout {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn with_filled(&self, id: ParagraphLayoutId, paragraphs: Vec<Paragraph>, width_top2: Top2Width, full_width_top2: Top2Width, exact_int_y: bool, height: f32, shaped_epoch: u64, lazy: Option<Rc<Lazy>>) -> Self {
+    pub(super) fn with_filled(&self, id: ParagraphLayoutId, paragraphs: Vec<Paragraph>, width_top2: Top2Width, full_width_top2: Top2Width, exact_int_y: bool, height: f32, shaped_epoch: u64, lazy: Option<Rc<Lazy>>, unclean_added: u32) -> Self {
         let Self { id: _, paragraphs: _, line_widgets, width: _, full_width: _, height: _, shaped_epoch: _, lazy: _, max_width, align, text_indent, text_indent_px, hanging_indent, line_layouts, scale, code_block, whole, newline, blank_box, disjoint_spans, span_proof, keyed } = self;
         let mut next_keyed = keyed.clone();
-        if let Some(k) = next_keyed.as_mut() { k.set_metrics(width_top2, full_width_top2, exact_int_y); }
-        Self { id, paragraphs, line_widgets: line_widgets.clone(), width: width_top2.max, full_width: full_width_top2.max, height, shaped_epoch, lazy, max_width: *max_width, align: *align, text_indent: *text_indent, text_indent_px: *text_indent_px, hanging_indent: *hanging_indent, line_layouts: line_layouts.clone(), scale: *scale, code_block: *code_block, whole: *whole, newline: *newline, blank_box: *blank_box, disjoint_spans: *disjoint_spans, span_proof: *span_proof, keyed: next_keyed }
+        if let Some(k) = next_keyed.as_mut() { k.set_metrics(width_top2, full_width_top2, exact_int_y); k.unclean_shaped = k.unclean_shaped.saturating_add(unclean_added); }
+        Self { id, paragraphs: Rc::new(paragraphs), line_widgets: line_widgets.clone(), width: width_top2.max, full_width: full_width_top2.max, height, shaped_epoch: std::cell::Cell::new(shaped_epoch), lazy, max_width: *max_width, align: *align, text_indent: *text_indent, text_indent_px: *text_indent_px, hanging_indent: *hanging_indent, line_layouts: line_layouts.clone(), scale: *scale, code_block: *code_block, whole: *whole, newline: *newline, blank_box: *blank_box, disjoint_spans: *disjoint_spans, span_proof: *span_proof, keyed: next_keyed }
     }
 
+    /// O(1) header clone updating `disjoint_spans` / `span_proof` with a fresh id while sharing
+    /// `paragraphs` via `Rc::clone` so existing snapshots stay immutable.
     pub(super) fn with_span_proof(&self, disjoint_spans: bool, span_proof: SpanProof) -> Self {
         let Self { id: _, paragraphs, line_widgets, width, full_width, height, max_width, align, text_indent, text_indent_px, hanging_indent, line_layouts, scale, code_block, whole, shaped_epoch, newline, blank_box, disjoint_spans: _, span_proof: _, keyed, lazy } = self;
-        Self { id: ParagraphLayoutId::next(), paragraphs: paragraphs.clone(), line_widgets: line_widgets.clone(), width: *width, full_width: *full_width, height: *height, max_width: *max_width, align: *align, text_indent: *text_indent, text_indent_px: *text_indent_px, hanging_indent: *hanging_indent, line_layouts: line_layouts.clone(), scale: *scale, code_block: *code_block, whole: *whole, shaped_epoch: *shaped_epoch, newline: *newline, blank_box: *blank_box, disjoint_spans, span_proof, keyed: keyed.clone(), lazy: lazy.clone() }
+        Self { id: ParagraphLayoutId::next(), paragraphs: Rc::clone(paragraphs), line_widgets: line_widgets.clone(), width: *width, full_width: *full_width, height: *height, max_width: *max_width, align: *align, text_indent: *text_indent, text_indent_px: *text_indent_px, hanging_indent: *hanging_indent, line_layouts: line_layouts.clone(), scale: *scale, code_block: *code_block, whole: *whole, shaped_epoch: shaped_epoch.clone(), newline: *newline, blank_box: *blank_box, disjoint_spans, span_proof, keyed: keyed.clone(), lazy: lazy.clone() }
     }
+
+    #[inline] pub(crate) fn tracked_bytes(&self) -> u32 { self.keyed.as_ref().map_or(0, |k| k.tracked_bytes.get()) }
+    #[inline] pub(crate) fn set_tracked_bytes(&self, bytes: u32) { if let Some(k) = self.keyed.as_ref() { k.tracked_bytes.set(bytes); } }
 
     #[inline]
     pub(super) fn cache_cost_from_stats(para_len: usize, shaped_bytes: usize, shaped_count: usize) -> usize {
@@ -422,7 +428,7 @@ impl ParagraphLayout {
         let (mut seen_buf, mut seen_len) = ([0usize; 4], 0usize);
         let mut seen_overflow: Option<rustc_hash::FxHashSet<usize>> = None;
         let (mut bytes, mut n, mut extra_bytes) = (0usize, 0usize, 0usize);
-        for p in &self.paragraphs {
+        for p in self.paragraphs.iter() {
             extra_bytes += p.extra_bytes();
             if !p.is_shaped() { continue; }
             bytes += p.end_byte() - p.start_byte();
@@ -471,7 +477,7 @@ pub struct Paragraph {
     pub lines: u32,
     /// Cumulative 0-based visual line index where this paragraph begins.
     pub(super) line_offset: u32,
-    /// Packed `(flow, shaped, run)` flags (`FLAG_RTL | FLAG_SHAPED | FLAG_RUN`).
+    /// Packed `(flow, shaped, run, base_clean)` flags.
     pub(super) flags: u8,
 }
 
@@ -485,18 +491,21 @@ impl Paragraph {
     const FLAG_RTL: u8 = 1 << 0;
     const FLAG_SHAPED: u8 = 1 << 1;
     const FLAG_RUN: u8 = 1 << 2;
+    const FLAG_BASE_CLEAN: u8 = 1 << 3;
 
-    #[inline]
-    pub(super) fn sat_u32(n: usize) -> u32 {
-        u32::try_from(n).unwrap_or(u32::MAX)
-    }
-
+    #[inline] pub(super) fn sat_u32(n: usize) -> u32 { u32::try_from(n).unwrap_or(u32::MAX) }
     #[inline]
     pub(super) const fn pack_flags(flow: Flow, shaped: bool, run: bool) -> u8 {
         (if matches!(flow, Flow::Rtl) { Self::FLAG_RTL } else { 0 })
             | (if shaped { Self::FLAG_SHAPED } else { 0 })
             | (if run { Self::FLAG_RUN } else { 0 })
     }
+    #[inline]
+    pub(super) const fn pack_flags_clean(flow: Flow, shaped: bool, run: bool, base_clean: bool) -> u8 {
+        Self::pack_flags(flow, shaped, run) | if base_clean { Self::FLAG_BASE_CLEAN } else { 0 }
+    }
+    #[inline] pub(super) const fn is_base_clean(&self) -> bool { self.flags & Self::FLAG_BASE_CLEAN != 0 }
+    #[inline] pub(super) fn set_base_clean(&mut self, clean: bool) { if clean { self.flags |= Self::FLAG_BASE_CLEAN; } else { self.flags &= !Self::FLAG_BASE_CLEAN; } }
 
     #[inline]
     pub(super) fn pack_extra(isolates: Box<[(u32, u32)]>, pad: [f32; 2]) -> Option<Box<ParagraphExtra>> {

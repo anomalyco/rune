@@ -115,7 +115,7 @@ fn assert_layouts_identical(inc: &ParagraphLayout, cold: &ParagraphLayout) {
     assert_eq!(inc.height.to_bits(), cold.height.to_bits());
     assert_eq!(inc.width.to_bits(), cold.width.to_bits());
     assert_eq!(inc.full_width.to_bits(), cold.full_width.to_bits());
-    for (i, (a, b)) in inc.paragraphs.iter().zip(&cold.paragraphs).enumerate() {
+    for (i, (a, b)) in inc.paragraphs.iter().zip(cold.paragraphs.iter()).enumerate() {
         assert_eq!((a.start, a.end), (b.start, b.end), "para {i} byte range");
         assert_eq!(a.y.to_bits(), b.y.to_bits(), "para {i} y");
         assert_eq!(a.y_frac.to_bits(), b.y_frac.to_bits(), "para {i} y_frac");

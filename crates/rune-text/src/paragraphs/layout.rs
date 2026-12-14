@@ -57,7 +57,7 @@ pub(super) fn take_match_key_cmps() -> usize {
     MATCH_KEY_CMPS.with(|c| c.replace(0))
 }
 
-enum PrevLayout<'a> {
+pub(super) enum PrevLayout<'a> {
     None,
     Borrowed(&'a TextLayout),
     Owned(TextLayout),
@@ -185,28 +185,35 @@ impl TextSystem {
         let pretty_bit = if pretty { 0x7072_6574_7479_0001 } else { 0 };
         let key = hash::mix_line_layouts(hash::mix_code_block(hash::break_key(whole ^ PARAGRAPHS, max_width, align, indented, spec.text_indent, spec.hanging_indent), spec.code_block, indented), trimmed_ll) ^ pretty_bit;
         let g = self.generation;
+        let mut prev = prev;
         if let Some(e) = self.paragraphs.get_mut_touch(&key, g) {
-            let cached = &e.value;
-            if let Some(k) = cached.keyed.as_ref()
-                && k.model_id.is_some()
-                && let Some(h) = lookup_edit_hint(spec.content)
-            {
-                k.refresh_hint_rev(spec.content, spec.shape_key, h);
+            if e.value.shaped_epoch.get() == self.shaped_epoch {
+                let cached = &e.value;
+                if let Some(k) = cached.keyed.as_ref()
+                    && k.model_id.is_some()
+                    && let Some(h) = lookup_edit_hint(spec.content)
+                {
+                    k.refresh_hint_rev(spec.content, spec.shape_key, h);
+                }
+                let want_disjoint = if effective_proof.is_sorted_disjoint() {
+                    true
+                } else if effective_proof != SpanProof::UNCERTIFIED {
+                    false
+                } else {
+                    span::is_slice_sorted_disjoint(spec.spans)
+                };
+                let want_proof = SpanProof::from_resolved(cached.span_proof.is_paint_only(), want_disjoint);
+                if cached.disjoint_spans == want_disjoint && cached.span_proof == want_proof {
+                    return TextLayout::Paragraphs(cached.clone());
+                }
+                let updated = Rc::new(cached.with_span_proof(want_disjoint, want_proof));
+                self.paragraphs.replace_value_shared_paragraphs(&key, updated.clone());
+                return TextLayout::Paragraphs(updated);
             }
-            let want_disjoint = if effective_proof.is_sorted_disjoint() {
-                true
-            } else if effective_proof != SpanProof::UNCERTIFIED {
-                false
-            } else {
-                span::is_slice_sorted_disjoint(spec.spans)
-            };
-            let want_proof = SpanProof::from_resolved(cached.span_proof.is_paint_only(), want_disjoint);
-            if cached.disjoint_spans == want_disjoint && cached.span_proof == want_proof {
-                return TextLayout::Paragraphs(cached.clone());
+            if let Some(refreshed) = self.try_refresh_cached_hit_across_fallback(key, &mut prev, spec, effective_proof, input, scale, max_width, align, trimmed_ll, whole, g) {
+                return TextLayout::Paragraphs(refreshed);
             }
-            let updated = Rc::new(cached.with_span_proof(want_disjoint, want_proof));
-            self.paragraphs.replace_value(&key, updated.clone());
-            return TextLayout::Paragraphs(updated);
+            let _ = self.paragraphs.remove(&key);
         }
         let same_ll = |p: &ParagraphLayout| crate::layout::indent::same_line_layouts(&p.line_layouts, trimmed_ll);
         let same_params = |p: &ParagraphLayout| {
@@ -217,41 +224,55 @@ impl TextSystem {
                 && p.code_block == spec.code_block
                 && same_ll(p)
         };
+        let key_for_whole = |w: u64| {
+            hash::mix_line_layouts(hash::mix_code_block(hash::break_key(w ^ PARAGRAPHS, max_width, align, indented, spec.text_indent, spec.hanging_indent), spec.code_block, indented), trimmed_ll) ^ pretty_bit
+        };
+        if matches!(&prev, PrevLayout::Owned(TextLayout::Paragraphs(p)) | PrevLayout::Borrowed(TextLayout::Paragraphs(p)) if self.is_system_fallback_epoch(p.shaped_epoch.get()) && p.whole == whole && same_params(p))
+            && let Some(refreshed) = self.try_refresh_same_key_across_fallback(key, None, &mut prev, spec, effective_proof, input, scale, max_width, align, trimmed_ll, whole, g)
+        {
+            return TextLayout::Paragraphs(refreshed);
+        }
         // Measuring asks at more than one width: the last text's layout at this one, when it
         // was laid out there too, keeps its paragraphs without breaking them again.
-        let (prev, take_owned_key) = match prev {
-            PrevLayout::Owned(TextLayout::Paragraphs(p)) if p.shaped_epoch != self.shaped_epoch => (None, None),
+        let (prev, take_owned_key, prev_poisoned) = match prev {
+            PrevLayout::Owned(TextLayout::Paragraphs(p)) if p.shaped_epoch.get() != self.shaped_epoch => {
+                self.prepare_prev_across_fallback(p, true, &same_params, &key_for_whole, whole, input, spec, scale)
+            }
             PrevLayout::Owned(TextLayout::Paragraphs(p)) if same_params(&p) => {
                 let prev_key = (input
                     && p.whole != whole
                     && (p.waiting() || p.paragraphs.len() >= INPLACE_SPLICE_MIN_PARAS))
-                    .then(|| {
-                        hash::mix_line_layouts(hash::mix_code_block(hash::break_key(p.whole ^ PARAGRAPHS, max_width, align, indented, spec.text_indent, spec.hanging_indent), spec.code_block, indented), trimmed_ll) ^ pretty_bit
-                    });
-                (Some(p), prev_key)
+                    .then(|| key_for_whole(p.whole));
+                (Some(p), prev_key, false)
             }
             PrevLayout::Owned(TextLayout::Paragraphs(p)) => {
-                let there = hash::mix_line_layouts(hash::mix_code_block(hash::break_key(p.whole ^ PARAGRAPHS, max_width, align, indented, spec.text_indent, spec.hanging_indent), spec.code_block, indented), trimmed_ll) ^ pretty_bit;
-                (Some(self.paragraphs.get(&there).map_or_else(|| p, |e| e.value.clone())), None)
+                let there = key_for_whole(p.whole);
+                (Some(self.paragraphs.get(&there).filter(|e| e.value.shaped_epoch.get() == self.shaped_epoch).map_or_else(|| p, |e| e.value.clone())), None, false)
             }
-            PrevLayout::Borrowed(TextLayout::Paragraphs(p)) if p.shaped_epoch != self.shaped_epoch => (None, None),
-            PrevLayout::Borrowed(TextLayout::Paragraphs(p)) if same_params(p) => (Some(p.clone()), None),
+            PrevLayout::Borrowed(TextLayout::Paragraphs(p)) if p.shaped_epoch.get() != self.shaped_epoch => {
+                self.prepare_prev_across_fallback(p.clone(), false, &same_params, &key_for_whole, whole, input, spec, scale)
+            }
+            PrevLayout::Borrowed(TextLayout::Paragraphs(p)) if same_params(p) => (Some(p.clone()), None, false),
             PrevLayout::Borrowed(TextLayout::Paragraphs(p)) => {
-                let there = hash::mix_line_layouts(hash::mix_code_block(hash::break_key(p.whole ^ PARAGRAPHS, max_width, align, indented, spec.text_indent, spec.hanging_indent), spec.code_block, indented), trimmed_ll) ^ pretty_bit;
-                (Some(self.paragraphs.get(&there).map_or_else(|| p.clone(), |e| e.value.clone())), None)
+                let there = key_for_whole(p.whole);
+                (Some(self.paragraphs.get(&there).filter(|e| e.value.shaped_epoch.get() == self.shaped_epoch).map_or_else(|| p.clone(), |e| e.value.clone())), None, false)
             }
-            _ => (None, None),
+            _ => (None, None, false),
         };
         // This text laid out at another width measuring asked for this commit: a paragraph
         // neither keeps is broken again from it rather than shaped twice.
-        let other = self.last_paragraphs.clone().filter(|o| o.whole == whole && o.code_block == spec.code_block && (o.max_width != max_width || o.align != align || o.text_indent != spec.text_indent || o.hanging_indent != spec.hanging_indent || !same_ll(o)));
-        let built = Rc::new(self.lay_out_paragraphs(spec, effective_proof, input, scale, max_width, align, (whole, key), prev, take_owned_key, other.as_deref()));
+        let other = self.last_paragraphs.clone().filter(|o| o.shaped_epoch.get() == self.shaped_epoch && o.whole == whole && o.code_block == spec.code_block && (o.max_width != max_width || o.align != align || o.text_indent != spec.text_indent || o.hanging_indent != spec.hanging_indent || !same_ll(o)));
+        let built = Rc::new(self.lay_out_paragraphs(spec, effective_proof, input, scale, max_width, align, (whole, key), prev, take_owned_key, prev_poisoned, other.as_deref()));
         if let Some(old_last) = self.last_paragraphs.replace(built.clone())
             && let Ok(old_pl) = Rc::try_unwrap(old_last)
+            && let Ok(v) = Rc::try_unwrap(old_pl.paragraphs)
         {
-            types::recycle_paragraph_vec(old_pl.paragraphs);
+            types::recycle_paragraph_vec(v);
         }
         let cost = built.cache_cost_fast();
+        if let Some(k) = built.keyed.as_ref() {
+            k.cost_units.set(cost.min(u32::MAX as usize) as u32);
+        }
         self.paragraphs.insert(key, Entry::new(built.clone(), g, cost, whole));
         TextLayout::Paragraphs(built)
     }
@@ -260,7 +281,7 @@ impl TextSystem {
     /// before an edit and after it. A paragraph is the same when its words, the spans and pills
     /// over them that shape them, its block and its direction are.
     #[allow(clippy::too_many_arguments)]
-    fn lay_out_paragraphs(&mut self, spec: &TextInput<'_>, proof: SpanProof, input: bool, scale: f32, max_width: Option<f32>, align: Alignment, (whole, cache_key): (u64, u64), mut prev_rc: Option<Rc<ParagraphLayout>>, take_owned_key: Option<u64>, other: Option<&ParagraphLayout>) -> ParagraphLayout {
+    fn lay_out_paragraphs(&mut self, spec: &TextInput<'_>, proof: SpanProof, input: bool, scale: f32, max_width: Option<f32>, align: Alignment, (whole, cache_key): (u64, u64), mut prev_rc: Option<Rc<ParagraphLayout>>, take_owned_key: Option<u64>, prev_poisoned: bool, other: Option<&ParagraphLayout>) -> ParagraphLayout {
         let (content, style) = (spec.content, spec.style);
         let style_key = {
             let mut h = hash::KeyHasher::default();
@@ -370,30 +391,19 @@ impl TextSystem {
         let n = head.len() + mid.len() + tail.len();
         let old_tail_start = old.len() - tail.len();
         let old_mid = &old[head.len()..old_tail_start];
-        let mid_before = mid
-            .iter()
-            .zip(old_mid)
-            .take_while(|(f, o)| {
-                note_match_key_cmp();
-                f.3 == o.key
-            })
-            .count();
-        let mid_after = mid[mid_before..]
-            .iter()
-            .rev()
-            .zip(old_mid[mid_before..].iter().rev())
-            .take_while(|(f, o)| {
-                note_match_key_cmp();
-                f.3 == o.key
-            })
-            .count();
+        let mid_before = mid.iter().zip(old_mid).take_while(|(f, o)| { note_match_key_cmp(); f.3 == o.key }).count();
+        let mid_after = mid[mid_before..].iter().rev().zip(old_mid[mid_before..].iter().rev()).take_while(|(f, o)| { note_match_key_cmp(); f.3 == o.key }).count();
         let before = head.len() + mid_before;
         let after = tail.len() + mid_after;
-        for superseded in &old[before..old.len() - after] {
-            if superseded.start < superseded.end {
-                self.glyph_cache.retire_superseded(&superseded.layout);
+        let old_mid_end = old.len().saturating_sub(after);
+        let mid_kept = if prev_poisoned && before < n.saturating_sub(after) && before < old_mid_end {
+            self.match_poisoned_mid_and_retire(&mid, old, before, after)
+        } else {
+            for superseded in &old[before..old_mid_end] {
+                if superseded.start < superseded.end { self.glyph_cache.retire_superseded(&superseded.layout); }
             }
-        }
+            Vec::new()
+        };
         let line = style.line_px() * scale;
         let can_keep_waiting_runs = rebreak
             && !rebreak_first
@@ -402,7 +412,7 @@ impl TextSystem {
             && layout_spans.is_empty()
             && line.fract() == 0.0
             && prev.is_some_and(|p| {
-                p.shaped_epoch == self.shaped_epoch
+                p.shaped_epoch.get() == self.shaped_epoch
                     && p.text_indent == 0.0
                     && p.hanging_indent == spec.hanging_indent
                     && p.line_layouts.is_empty()
@@ -414,6 +424,7 @@ impl TextSystem {
                             && l.ascii.height.fract() == 0.0
                     })
             });
+
         let pretty = spec.by_line && spec.pretty && !input;
         let pretty_active = pretty && max_width.is_some() && !matches!(style.family, Family::Mono | Family::SystemMono);
         let mut waiting = 0;
@@ -433,6 +444,10 @@ impl TextSystem {
         let (mut width_top2, mut full_width_top2) = (types::Top2Width::default(), types::Top2Width::default());
         let mut exact_int_y = code_vgap == 0.0 && sorted_widgets.is_empty();
         let can_share_blank = !spec.is_byte_order() && spec.hanging_indent.is_none() && spec.pills.is_empty() && spec.inline_boxes.is_empty();
+        let primary_face = fallback_retain::resolve_layout_primary_face(self, no_pills_or_blocks, style);
+        let epoch_start = self.shaped_epoch;
+        let prev_primary_matches = prev_poisoned || prev.and_then(|p| p.keyed.as_ref()).and_then(|k| k.primary_face) == primary_face;
+        let mut unclean_shaped = 0u32;
         let (mut shaped_bytes, mut shaped_count, mut has_shaped_blank) = (0usize, 0usize, false);
         {
             let mut w_cursor = 0usize;
@@ -640,7 +655,15 @@ impl TextSystem {
                 shaped_bytes += b - a;
                 shaped_count += 1;
                 has_shaped_blank |= a == b;
-                let para = Paragraph { start: Paragraph::sat_u32(a), end: Paragraph::sat_u32(b), y: py, y_frac: want_frac, height, widths, key, extra: Paragraph::pack_extra(isolates, pad), layout, lines: 1, line_offset, flags: Paragraph::pack_flags(flow, true, false) };
+                let base_clean = if let Some(o) = kept && primary_face.is_some() && prev_primary_matches {
+                    o.is_base_clean()
+                } else {
+                    let no_para_overrides = no_pills_or_blocks && ts.script_fallbacks.is_empty() && isolates.is_empty()
+                        && (layout_spans.is_empty() || spans_in(&layout_spans, a, b, &[], layout_disjoint).next().is_none());
+                    primary_face.is_some_and(|pf| fallback_retain::is_paragraph_base_clean(&layout, words, pf, no_para_overrides))
+                };
+                if !base_clean { unclean_shaped = unclean_shaped.saturating_add(1); }
+                let para = Paragraph { start: Paragraph::sat_u32(a), end: Paragraph::sat_u32(b), y: py, y_frac: want_frac, height, widths, key, extra: Paragraph::pack_extra(isolates, pad), layout, lines: 1, line_offset, flags: Paragraph::pack_flags_clean(flow, true, false, base_clean) };
                 line_offset = line_offset.saturating_add(flow::para_visual_lines(&para).min(u32::MAX as usize) as u32);
                 paragraphs.push(para);
                 y += f64::from(height);
@@ -660,13 +683,7 @@ impl TextSystem {
             // Stream each retained or newly keyed record directly into placement. A waiting run
             // whose widest line still fits at `max_width` stays as-is; otherwise it is keyed again.
             let mut process_record = |ts: &mut TextSystem, ascii: &mut Option<Option<Rc<AsciiLine>>>, idx: usize, f: Found, in_bounds: bool| {
-                let kept_idx = if idx < before {
-                    Some(idx)
-                } else if idx >= n - after {
-                    Some(old.len() - (n - idx))
-                } else {
-                    None
-                };
+                let kept_idx = if idx < before { Some(idx) } else if idx >= n - after { Some(old.len() - (n - idx)) } else if !mid_kept.is_empty() { mid_kept[idx - before] } else { None };
                 match kept_idx.map(|oi| (oi, &old[oi])) {
                     Some((oi, o)) if !o.is_shaped() && rebreak => {
                         let from = last_placed_flow;
@@ -725,15 +742,20 @@ impl TextSystem {
             }
         }
         debug_assert!(!active_blocks.contains(&Block::Code) || paragraphs.len() == n);
-        let (asc, desc) = self.primary_extents(style.family, style.weight, style.italic).unwrap_or((0.8, 0.2));
-        let (asc_px, desc_px) = (asc * style.size * scale, desc.abs() * style.size * scale);
-        let newline = 0.25 * (asc_px + desc_px);
-        let (qa, qd) = (asc_px.round(), desc_px.round());
-        let blank_box = [qa + ((line - (qa + qd)) * 0.5).floor(), asc_px, desc_px];
+        let (newline, blank_box) = fallback_retain::expected_blank_metrics(self, style, scale);
+        let (stamped_epoch, final_primary_face) = fallback_retain::finish_build_epoch(self, epoch_start, primary_face, style);
         let (width, full_width) = (width_top2.max, full_width_top2.max);
         exact_int_y &= y < 16_777_216.0;
         // Share layout spans across widths; omit full-doc `Rc<str>` copy when `TextEdit` rev hint is present.
-        let keyed = no_pills_or_blocks.then(|| Keyed::new(self.last_paragraphs.as_deref(), content, keyed_hint, &layout_spans, layout_disjoint, style_key, start_flow, width_top2, full_width_top2, exact_int_y));
+        let mut keyed = no_pills_or_blocks.then(|| Keyed::new(self.last_paragraphs.as_deref(), content, keyed_hint, &layout_spans, layout_disjoint, style_key, start_flow, width_top2, full_width_top2, exact_int_y));
+        if let Some(k) = keyed.as_mut() {
+            k.set_fallback_summary(final_primary_face, unclean_shaped);
+            #[cfg(debug_assertions)]
+            if paragraphs.len() <= 1024 {
+                let actual = paragraphs.iter().filter(|p| p.is_shaped() && !p.is_base_clean()).count() as u32;
+                debug_assert_eq!(unclean_shaped, actual);
+            }
+        }
         let id = types::ParagraphLayoutId::next();
         let lazy = (waiting > 0)
             .then(|| {
@@ -769,7 +791,7 @@ impl TextSystem {
         });
         let text_indent_px = line_break::indent_px(spec.text_indent, scale);
         let stored_ll: Box<[LineLayout]> = if trimmed_ll.is_empty() { Box::default() } else { trimmed_ll.iter().map(|ll| ll.normalized()).collect() };
-        ParagraphLayout { id, paragraphs, line_widgets: placed_widgets, width, full_width, height: y as f32, max_width, align, text_indent: spec.text_indent, text_indent_px, hanging_indent: spec.hanging_indent, line_layouts: stored_ll, scale, code_block: spec.code_block, whole, shaped_epoch: self.shaped_epoch, newline, blank_box, disjoint_spans, span_proof, keyed, lazy }
+        ParagraphLayout { id, paragraphs: Rc::new(paragraphs), line_widgets: placed_widgets, width, full_width, height: y as f32, max_width, align, text_indent: spec.text_indent, text_indent_px, hanging_indent: spec.hanging_indent, line_layouts: stored_ll, scale, code_block: spec.code_block, whole, shaped_epoch: std::cell::Cell::new(stamped_epoch), newline, blank_box, disjoint_spans, span_proof, keyed, lazy }
     }
 
 }

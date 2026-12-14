@@ -34,7 +34,7 @@ fn assert_geometry_equal(actual: &ParagraphLayout, expected: &ParagraphLayout) {
     assert_eq!(actual.height.to_bits(), expected.height.to_bits());
     assert_eq!(actual.width.to_bits(), expected.width.to_bits());
     assert_eq!(actual.full_width.to_bits(), expected.full_width.to_bits());
-    for (i, (a, b)) in actual.paragraphs.iter().zip(&expected.paragraphs).enumerate() {
+    for (i, (a, b)) in actual.paragraphs.iter().zip(expected.paragraphs.iter()).enumerate() {
         assert_eq!((a.start, a.end), (b.start, b.end), "para {i} byte range");
         assert_eq!(a.y.to_bits(), b.y.to_bits(), "para {i} y");
         assert_eq!(a.y_frac.to_bits(), b.y_frac.to_bits(), "para {i} y_frac");

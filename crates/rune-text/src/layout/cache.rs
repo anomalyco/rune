@@ -559,8 +559,10 @@ const UNCONSTRAINED_BIT: u32 = 1 << 31;
 const REPEAT_PROBE_BIT: u32 = 1 << 30;
 /// Bit 29 of `Entry::prepared`: marks an entry re-hit across commits (SLRU protected segment).
 const PROMOTED_BIT: u32 = 1 << 29;
+/// Bit 28 of `Entry::prepared`: tracked as a single container pointer in `LayoutTracker` (O(1)).
+const TRACKED_WHOLE_BIT: u32 = 1 << 28;
 /// Flag bits preserved across `keep_prepared` pass updates.
-const ENTRY_FLAGS_MASK: u32 = UNCONSTRAINED_BIT | REPEAT_PROBE_BIT | PROMOTED_BIT;
+const ENTRY_FLAGS_MASK: u32 = UNCONSTRAINED_BIT | REPEAT_PROBE_BIT | PROMOTED_BIT | TRACKED_WHOLE_BIT;
 /// Low 29 bits of `Entry::prepared`: the `Tx::prepare_text` pass counter (`1..=PREPARED_MASK`).
 const PREPARED_MASK: u32 = !ENTRY_FLAGS_MASK;
 
@@ -583,6 +585,8 @@ impl<T: CacheValue> Entry<T> {
 }
 
 impl<T> Entry<T> {
+    #[inline] pub(crate) fn with_tracked_whole(mut self) -> Self { self.prepared |= TRACKED_WHOLE_BIT; self }
+    #[inline] pub(crate) fn is_tracked_whole(&self) -> bool { self.prepared & TRACKED_WHOLE_BIT != 0 }
     #[inline]
     pub(crate) fn with_min_cost(mut self, min_cost: usize) -> Self {
         let min_u32 = min_cost.min(u32::MAX as usize) as u32;
