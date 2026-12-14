@@ -148,7 +148,7 @@ impl ImageAtlas {
         for level in levels {
             let key = (source_id, level);
             if let Some(s) = self.slots.remove(&mut self.pages, &key) {
-                if s.touched {
+                if s.exposure.is_touched() {
                     self.deferred_this_frame.push((s.page, s.x, s.y, s.w));
                 } else {
                     self.pages[s.page].free_rect(s.x, s.y, s.w);

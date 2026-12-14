@@ -136,7 +136,7 @@ impl ImageAtlas {
             let Some(s) = self.slots.get(&key) else {
                 return true;
             };
-            !s.shown
+            !s.exposure.is_shown()
                 || (s.frame == 0
                     && !s.relocate
                     && !self.starts.contains_key(&id)

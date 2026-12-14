@@ -580,11 +580,11 @@ fn held_confirms_unchanged_still_and_rejects_updates_eviction_relocate_and_anima
 
     // hold_all is atomic: when b fails, a must not be marked touched.
     assert!(!atlas.hold_all(&[held_a, held_b]));
-    assert!(!atlas.slots.get(&(a.id, 0)).unwrap().touched, "failed hold_all must not touch earlier slots");
+    assert!(!atlas.slots.get(&(a.id, 0)).unwrap().exposure.is_touched(), "failed hold_all must not touch earlier slots");
     let (_, _, held_b2) = atlas.place_at_filtered_held(&b, [16.0; 2], Some(0.0), ImageFilter::Linear).unwrap();
     let held_b2 = held_b2.unwrap();
     assert!(atlas.hold_all(&[held_a, held_b2]));
-    assert!(atlas.slots.get(&(a.id, 0)).unwrap().touched);
+    assert!(atlas.slots.get(&(a.id, 0)).unwrap().exposure.is_touched());
     atlas.end_frame();
 
     // Same-size pixel update, resize, clear, drop and atlas.clear all invalidate Held.
