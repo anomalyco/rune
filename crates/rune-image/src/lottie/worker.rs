@@ -13,6 +13,8 @@ use rune_core::{DotLottieLimits, LottieAnimation, LottieError, LottieImageAsset,
 use crate::{Image, ImageCache, ImageLimits};
 
 use super::cache::CacheInner;
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+use super::handle::NotifyGuard;
 use super::handle::{LoadedLottie, Lottie, State};
 
 type AssetResolver = Box<dyn FnMut(&LottieImageAsset) -> Option<Arc<[u8]>> + Send>;
@@ -273,15 +275,6 @@ fn finish_state(
     waker: &Waker,
     outcome: Result<Arc<LoadedLottie>, LottieError>,
 ) {
-    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-    struct NotifyGuard<'a>(&'a State);
-    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-    impl Drop for NotifyGuard<'_> {
-        fn drop(&mut self) {
-            self.0.notified.set(()).ok();
-        }
-    }
-
     let Some(state) = weak.upgrade() else {
         return;
     };
@@ -290,7 +283,7 @@ fn finish_state(
         return;
     }
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-    let _notify = NotifyGuard(&state);
+    let _notify = NotifyGuard::enter(&state);
     if let (Some((bytes, gauge_bytes)), Some(cache)) = (retain, cache_weak.upgrade()) {
         let id = state.id;
         let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());

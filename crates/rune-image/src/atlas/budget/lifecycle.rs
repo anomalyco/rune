@@ -76,11 +76,11 @@ impl ImageAtlas {
         }
         let touched_slots = std::mem::take(&mut self.touched_slots);
         for key in touched_slots {
-            if let Some(slot) = self.slots.get_mut(&key) {
-                slot.shown = std::mem::take(&mut slot.touched);
-                if slot.shown {
-                    self.shown_slots.push(key);
-                }
+            if let Some(slot) = self.slots.get_mut(&key)
+                && std::mem::take(&mut slot.touched)
+            {
+                slot.shown = true;
+                self.shown_slots.push(key);
             }
         }
 
@@ -92,11 +92,11 @@ impl ImageAtlas {
         }
         let touched_pages = std::mem::take(&mut self.touched_pages);
         for idx in touched_pages {
-            if let Some(page) = self.pages.get_mut(idx) {
-                page.shown = std::mem::take(&mut page.touched);
-                if page.shown {
-                    self.shown_pages.push(idx);
-                }
+            if let Some(page) = self.pages.get_mut(idx)
+                && std::mem::take(&mut page.touched)
+            {
+                page.shown = true;
+                self.shown_pages.push(idx);
             }
         }
 
