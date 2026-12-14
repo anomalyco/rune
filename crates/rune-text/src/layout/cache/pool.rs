@@ -222,7 +222,7 @@ impl Cache<Rc<Layout<Ink>>> {
         let map = &mut self.map;
         let bytes = &mut self.bytes;
         let pool = &mut self.recycle;
-        let mut release = |tr: Option<&mut LayoutTracker>| {
+        let mut release = |mut tr: Option<&mut LayoutTracker>| {
             for (k, e) in map.extract_if(|k, e| !keep(k, e)) {
                 *bytes -= e.cost as u64;
                 evicted = true;
@@ -265,7 +265,7 @@ impl Cache<Rc<ParagraphLayout>> {
         let tracker = &self.tracker;
         let map = &mut self.map;
         let bytes = &mut self.bytes;
-        let mut release = |tr: Option<&mut LayoutTracker>| {
+        let mut release = |mut tr: Option<&mut LayoutTracker>| {
             for (_, e) in map.extract_if(|k, e| !keep(k, e)) {
                 *bytes -= e.cost as u64;
                 if let Some(tr) = tr.as_deref_mut() {
