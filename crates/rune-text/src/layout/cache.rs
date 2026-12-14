@@ -54,6 +54,7 @@ pub(crate) struct Cache<T> {
     ghost: Option<Box<evict::ShapeGhostRing>>,
     l1: Option<Box<L1Cache>>,
     l1_len: usize,
+    has_probationary: bool,
 }
 
 impl<T> Cache<T> {
@@ -64,6 +65,7 @@ impl<T> Cache<T> {
             ghost: None,
             l1: None,
             l1_len: 0,
+            has_probationary: false,
             map: KeyMap::default(),
             bytes: 0,
             direct_bytes: 0,
@@ -137,6 +139,16 @@ impl<T> Cache<T> {
     pub(super) fn clear_l1(&mut self) {
         self.l1 = None;
         self.l1_len = self.map.len();
+    }
+
+    #[inline]
+    pub(super) fn has_probationary(&self) -> bool {
+        self.has_probationary
+    }
+
+    #[inline]
+    pub(super) fn set_probationary(&mut self, has_probationary: bool) {
+        self.has_probationary = has_probationary;
     }
 
     #[inline]

@@ -3,8 +3,12 @@
 
 use std::rc::Rc;
 
-use super::super::{Cache, Entry, ShapeIndex};
-use super::{SHAPE_GHOST_CAP, STALE_BYTES, ShapeGhostRing, evict_shared_slru};
+use super::super::pool::{RECYCLE_POOL_MAX_BYTES, RECYCLE_POOL_MAX_SLOTS};
+use super::super::{Cache, CachedElision, Entry, LAYOUTS_GAUGE, ShapeIndex};
+use super::{
+    PROB_MAX_AGE_COMMITS, PROB_STALE_BYTES, SHAPE_GHOST_CAP, STALE_BYTES, ShapeGhostRing,
+    evict_shared_slru,
+};
 use crate::{Ink, Layout, ParagraphLayout, TextStyle, TextSystem};
 
 #[test]
@@ -144,4 +148,306 @@ fn text_system_rest_and_cold_trim_clear_ghost_ring_and_preserve_target_budgets()
         "ColdTrim enforces 512 KiB floor (got {})",
         text.layouts.heap_bytes(),
     );
+}
+
+#[test]
+fn probationary_single_hit_churn_stays_bounded_and_recycles_into_layout_pool() {
+    let mut text = TextSystem::default();
+    let style = TextStyle::new(14.0, 400.0);
+    let body = "dynamic list row payload with realistic text content ".repeat(4);
+
+    // Continuously churn 500 single-hit unreferenced layouts (5 per commit * 100 commits).
+    // Probationary age-out past PROB_MAX_AGE_COMMITS (2 commits) keeps steady-state RAM strictly
+    // below 1 MiB (and <= PROB_STALE_BYTES on every target) while recycling evicted Rc<Layout>
+    // buffers straight into LayoutPool.
+    for commit in 0..100usize {
+        for j in 0..5usize {
+            let row = format!("row-{commit:03}-{j:02}: {body}");
+            drop(text.layout_rich(&row, &[], style, 1.0, Some(360.0)));
+        }
+        text.end_commit();
+        let heap = text.layouts.heap_bytes();
+        assert!(
+            heap <= (1 << 20) && heap <= PROB_STALE_BYTES,
+            "commit {commit}: continuous single-hit churn exceeded probationary cap ({heap} B, cap={PROB_STALE_BYTES})",
+        );
+        if commit > PROB_MAX_AGE_COMMITS as usize {
+            assert!(
+                text.cached_layout_count() <= 15,
+                "commit {commit}: entries older than {PROB_MAX_AGE_COMMITS} commits must age out (got {})",
+                text.cached_layout_count(),
+            );
+            assert!(
+                text.layouts.recycled_count() > 0
+                    && text.layouts.recycled_count() <= RECYCLE_POOL_MAX_SLOTS,
+                "commit {commit}: evicted single-hit layouts must recycle into LayoutPool (count={})",
+                text.layouts.recycled_count(),
+            );
+            assert!(
+                text.layouts.recycled_gauge_bytes() > 0
+                    && text.layouts.recycled_gauge_bytes() <= RECYCLE_POOL_MAX_BYTES,
+                "commit {commit}: recycled pool gauge out of bounds ({})",
+                text.layouts.recycled_gauge_bytes(),
+            );
+        }
+        assert!(
+            text.shapes.values().all(|k| text.layouts.contains_key(k)),
+            "commit {commit}: ShapeIndex must contain zero dangling keys after probationary eviction",
+        );
+    }
+
+    // Shaping a newly entering list row consumes a recycled Layout<Ink> buffer and matches cold.
+    let pooled_before = text.layouts.recycled_count();
+    assert!(pooled_before > 0);
+    let incoming = format!("incoming-dynamic-row: {body}");
+    let reused = text.layout_rich(&incoming, &[], style, 1.0, Some(360.0));
+    assert_eq!(
+        text.layouts.recycled_count(),
+        pooled_before - 1,
+        "incoming dynamic list row must consume a recycled Layout<Ink> from LayoutPool",
+    );
+    let mut cold = TextSystem::default();
+    let reference = cold.layout_rich(&incoming, &[], style, 1.0, Some(360.0));
+    assert_eq!(reused.len(), reference.len());
+    assert_eq!(reused.width().to_bits(), reference.width().to_bits());
+    assert_eq!(reused.height().to_bits(), reference.height().to_bits());
+    drop(reused);
+
+    // A single-commit burst exceeding PROB_STALE_BYTES trims to <= PROB_STALE_BYTES on age == 1
+    // and ages out completely to 0 entries once age > PROB_MAX_AGE_COMMITS.
+    let mut burst = TextSystem::default();
+    let g = burst.generation;
+    let unit = Entry::new(Rc::new(Layout::<Ink>::default()), g, 500, 1).cost as usize;
+    let burst_count = (PROB_STALE_BYTES / unit + 32) as u64;
+    for i in 0..burst_count {
+        burst.layouts.insert(
+            0x50_0000 + i,
+            Entry::new(Rc::new(Layout::default()), g, 500, 0x60_0000 + i),
+        );
+    }
+    burst.end_commit();
+    assert_eq!(burst.layouts.len(), burst_count as usize, "current commit stays intact");
+    burst.end_commit();
+    assert!(
+        burst.layouts.heap_bytes() <= PROB_STALE_BYTES,
+        "age-1 single-hit burst must clamp to PROB_STALE_BYTES ({} > {PROB_STALE_BYTES})",
+        burst.layouts.heap_bytes(),
+    );
+    for _ in 0..PROB_MAX_AGE_COMMITS {
+        burst.end_commit();
+    }
+    assert_eq!(
+        burst.layouts.len(),
+        0,
+        "unreferenced single-hit burst must age out completely after PROB_MAX_AGE_COMMITS commits",
+    );
+    assert_eq!(burst.layouts.total_bytes(), 0);
+}
+
+#[test]
+fn protected_multi_hit_and_ghost_promoted_working_set_survives_single_hit_churn() {
+    let mut text = TextSystem::default();
+    let style = TextStyle::new(14.0, 400.0);
+
+    // 1. Create a ghost-promoted real layout: shape once, age it out past PROB_MAX_AGE_COMMITS
+    //    into ShapeGhostRing, then re-shape so it inserts directly with PROMOTED_BIT = 1.
+    let ghost_line = "Ghost-promoted cyclic tab heading that returns after brief churn";
+    let ghost_key = crate::layout::hash::text_hash(ghost_line, &[], style, 1.0, Some(400.0));
+    drop(text.layout_rich(ghost_line, &[], style, 1.0, Some(400.0)));
+    text.end_commit();
+    for _ in 0..=PROB_MAX_AGE_COMMITS {
+        text.end_commit();
+    }
+    assert!(
+        !text.layouts.contains_key(&ghost_key),
+        "single-hit tab line ages out into ghost ring after PROB_MAX_AGE_COMMITS commits",
+    );
+    assert!(text.layouts.ghost_len() > 0);
+    drop(text.layout_rich(ghost_line, &[], style, 1.0, Some(400.0)));
+    assert!(
+        text.layouts
+            .get(&ghost_key)
+            .expect("ghost-promoted line cached")
+            .is_promoted(),
+        "re-shaping ghost-ring key must promote straight into protected SLRU",
+    );
+
+    // 2. Create a multi-hit (hits >= 2) real layout promoted across two commits.
+    let warm_line = "Warm multi-hit document heading preserved across list churn";
+    let warm_key = crate::layout::hash::text_hash(warm_line, &[], style, 1.0, Some(400.0));
+    drop(text.layout_rich(warm_line, &[], style, 1.0, Some(400.0)));
+    text.end_commit();
+    drop(text.layout_rich(warm_line, &[], style, 1.0, Some(400.0)));
+    assert!(
+        text.layouts
+            .get(&warm_key)
+            .expect("warm line cached")
+            .is_promoted(),
+        "second-commit hit must promote entry into protected SLRU",
+    );
+
+    // 3. Seed a promoted working set larger than PROB_STALE_BYTES while inside STALE_BYTES.
+    let g = text.generation;
+    let unit = Entry::new(Rc::new(Layout::<Ink>::default()), g, 500, 1).cost as usize;
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+    let warm_target_bytes = PROB_STALE_BYTES + (1 << 20);
+    #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
+    let warm_target_bytes = PROB_STALE_BYTES + (32 << 10);
+    let warm_count = (warm_target_bytes / unit) as u64;
+    for i in 0..warm_count {
+        text.layouts.insert(
+            0x80_0000 + i,
+            Entry::new(Rc::new(Layout::default()), g, 500, 0x70_0000 + i).with_promoted(true),
+        );
+    }
+    text.end_commit();
+    assert!(
+        text.layouts.heap_bytes() > PROB_STALE_BYTES && text.layouts.heap_bytes() < STALE_BYTES,
+        "promoted working set must exceed PROB_STALE_BYTES while fitting inside STALE_BYTES ({})",
+        text.layouts.heap_bytes(),
+    );
+
+    // 4. Churn 500 single-hit unreferenced rows across 100 commits.
+    for commit in 0..100usize {
+        for j in 0..5usize {
+            let row = format!("churn-row-{commit:03}-{j:02} transient dynamic list item");
+            drop(text.layout_rich(&row, &[], style, 1.0, Some(320.0)));
+        }
+        text.end_commit();
+        assert!(text.layouts.heap_bytes() <= STALE_BYTES);
+    }
+
+    // 5. Every promoted and ghost-promoted working-set entry must survive with zero reshapes.
+    assert!(text.layouts.contains_key(&warm_key));
+    assert!(text.layouts.contains_key(&ghost_key));
+    for i in 0..warm_count {
+        let entry = text
+            .layouts
+            .get(&(0x80_0000 + i))
+            .expect("promoted working-set entry must survive single-hit churn");
+        assert!(entry.is_promoted());
+    }
+    let shaped_before = text.shaped;
+    drop(text.layout_rich(warm_line, &[], style, 1.0, Some(400.0)));
+    drop(text.layout_rich(ghost_line, &[], style, 1.0, Some(400.0)));
+    assert_eq!(
+        text.shaped, shaped_before,
+        "revisiting protected multi-hit and ghost-promoted entries must reshape zero layouts",
+    );
+}
+
+#[test]
+fn probationary_eviction_keeps_l1_cache_shape_index_and_layouts_gauge_exact() {
+    let mut text = TextSystem::default();
+    let style = TextStyle::new(14.0, 400.0);
+
+    // Commit 0: pin one single-hit layout externally, share one across layouts + elisions
+    // (cross-cache LayoutTracker dedup), and populate 12 unreferenced single-hit layouts that
+    // also hit L1Cache in the same commit (must NOT promote!).
+    let pinned_text = "Externally pinned single-hit layout";
+    let pinned = text.layout_rich(pinned_text, &[], style, 1.0, Some(300.0));
+    let pinned_key = crate::layout::hash::text_hash(pinned_text, &[], style, 1.0, Some(300.0));
+
+    let shared_text = "Shared layout across layouts and elisions";
+    let shared = text.layout_rich(shared_text, &[], style, 1.0, Some(300.0));
+    let shared_key = crate::layout::hash::text_hash(shared_text, &[], style, 1.0, Some(300.0));
+    let shared_shape = crate::shape_key(shared_text, &[], style, 1.0, false, &[]);
+    text.insert_elision(
+        0xBEEF,
+        shared_shape,
+        shared_text.len(),
+        CachedElision {
+            layout: Rc::clone(&shared),
+            head: 12,
+            tail: 0,
+        },
+    );
+    drop(shared);
+
+    let mut evict_texts = Vec::with_capacity(12);
+    let mut evict_keys = Vec::with_capacity(12);
+    for i in 0..12usize {
+        let s = format!("l1-evict-row-{i:02} single-hit transient list row");
+        let a = text.layout_rich(&s, &[], style, 1.0, Some(300.0));
+        let b = text.layout_rich(&s, &[], style, 1.0, Some(300.0));
+        assert!(Rc::ptr_eq(&a, &b), "same-commit repeat hits L1Cache");
+        let k = crate::layout::hash::text_hash(&s, &[], style, 1.0, Some(300.0));
+        assert!(
+            !text.layouts.get(&k).expect("cached").is_promoted(),
+            "same-commit L1 hit must not promote a single-hit entry",
+        );
+        drop((a, b));
+        evict_texts.push(s);
+        evict_keys.push(k);
+    }
+    let g0 = text.generation;
+    assert!(
+        text.layouts.get_hit_rc(evict_keys[0], g0).is_some(),
+        "L1Cache serves warm same-commit hit before eviction",
+    );
+    text.end_commit();
+
+    // Advance past PROB_MAX_AGE_COMMITS so the 12 unreferenced single-hit layouts age out.
+    for step in 0..=PROB_MAX_AGE_COMMITS {
+        let tick = format!("active-header-tick-{step}");
+        drop(text.layout_rich(&tick, &[], style, 1.0, Some(300.0)));
+        text.end_commit();
+    }
+
+    for &k in &evict_keys {
+        assert!(!text.layouts.contains_key(&k), "aged-out single-hit entry must evict");
+        assert!(
+            text.layouts.get_hit_rc(k, g0).is_none(),
+            "L1Cache must be invalidated for probationary-evicted keys",
+        );
+    }
+    assert!(
+        text.layouts.contains_key(&pinned_key),
+        "externally pinned single-hit layout must never evict",
+    );
+    assert!(
+        text.layouts.contains_key(&shared_key),
+        "layout shared with elisions (strong_count > 1) must stay pinned",
+    );
+    assert!(text.shapes.values().all(|k| text.layouts.contains_key(k)));
+    assert!(text.layouts.recycled_count() > 0);
+
+    // Verify exact running bytes, cross-cache LayoutTracker dedup, and LAYOUTS_GAUGE.
+    let expected_bytes: u64 = text.layouts.values().map(|e| e.cost as u64).sum();
+    assert_eq!(text.layouts.total_bytes(), expected_bytes);
+    if procwatch::gauges_enabled() {
+        assert_eq!(text.layouts.tracked_active_bytes(), expected_bytes as usize);
+        assert_eq!(text.layouts.gauge_bytes(), text.layouts.heap_bytes());
+        assert!(
+            LAYOUTS_GAUGE.get()
+                >= (text.layouts.gauge_bytes() + text.layouts.recycled_gauge_bytes()) as i64,
+            "LAYOUTS_GAUGE must cover both active layouts and recycled LayoutPool without undercount",
+        );
+    }
+    assert_eq!(text.layouts.detached_count(), 0);
+    assert_eq!(text.layouts.detached_gauge_bytes(), 0);
+
+    // Re-requesting an evicted key cleanly reshapes (never hits stale L1) and ghost-promotes.
+    let shaped_before = text.shaped;
+    let reshaped = text.layout_rich(&evict_texts[0], &[], style, 1.0, Some(300.0));
+    assert_eq!(text.shaped, shaped_before + 1);
+    assert!(
+        text.layouts
+            .get(&evict_keys[0])
+            .expect("reshaped entry cached")
+            .is_promoted(),
+    );
+    drop(reshaped);
+
+    // Dropping the external pin lets `pinned` age out cleanly on subsequent commits.
+    drop(pinned);
+    for _ in 0..=PROB_MAX_AGE_COMMITS {
+        text.end_commit();
+    }
+    assert!(!text.layouts.contains_key(&pinned_key));
+    if procwatch::gauges_enabled() {
+        assert_eq!(text.layouts.gauge_bytes(), text.layouts.heap_bytes());
+    }
+    assert_eq!(text.layouts.detached_count(), 0);
+    assert!(text.shapes.values().all(|k| text.layouts.contains_key(k)));
 }
