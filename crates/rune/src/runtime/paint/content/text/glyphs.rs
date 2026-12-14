@@ -11,7 +11,7 @@ const WHOLE_PIECE_MAX_LINES: usize = 64;
 const WHOLE_PIECE_MAX_BYTES: usize = 4096;
 
 impl RuntimeCore {
-    pub(super) fn paint_text_glyphs(&mut self, leaf: &TextLeaf, link_fx: &links::LinkFx, opening: Option<&Opening>, glyph_count: &mut usize) {
+    pub(super) fn paint_text_glyphs(&mut self, leaf: &TextLeaf, link_fx: &links::LinkFx, mut opening: Option<&mut Opening>, glyph_count: &mut usize) {
         let &TextLeaf {
             i, s, srgb, o, color, tk, raster, scale_motion, place_masks, direct, rest_origin, glide, clip, fade, shown, selected_ink, ..
         } = leaf;
@@ -311,6 +311,14 @@ impl RuntimeCore {
                 }
                 if let Some(tab) = tabular {
                     self.text.glyphs_for_tabular(tab, r_origin, raster, bytes, band.clone(), &mut self.paint.glyph_scratch);
+                } else if let Some(wrap) = wrap && !direct {
+                    // The atlas samples whole texels. Include the wrap arc in
+                    // the mask phase, along with any translation of the leaf.
+                    self.text.glyphs_in_lines_with_offsets(layout, emit_lines.clone(), r_origin, raster, true,
+                        &mut self.paint.glyph_scratch, Some(&|_, byte| wrap.offset(byte as usize)));
+                } else if let Some(open) = &opening && (open.gain[0] != 0.0 || layout.is_rtl()) {
+                    self.text.glyphs_in_lines_with_offsets(layout, emit_lines.clone(), r_origin, raster, true,
+                        &mut self.paint.glyph_scratch, Some(&|line, _| [open.shift(line, layout.is_rtl()), 0.0]));
                 } else {
                     match shared.filter(|_| !direct && !secret) {
                         Some(l) => self.text.glyphs_in_lines_cached(l, emit_lines.clone(), r_origin, raster, bytes, &mut self.paint.glyph_scratch),
@@ -335,7 +343,8 @@ impl RuntimeCore {
                 tk / raster
             };
             self.text.set_glide([0.0; 2]);
-            if let Some(wrap) = wrap {
+            // Analytic coverage reads the exact pen, with no atlas sampling.
+            if direct && let Some(wrap) = wrap {
                 wrap.place(&mut self.paint.glyph_scratch, raster);
             }
             let grad_sampler = text_grad.zip(grad_screen_box).and_then(|(grad, sb)| {
@@ -387,7 +396,7 @@ impl RuntimeCore {
             let outer_culled = counter_cull.is_some();
             let base_exp = if cacheable { self.text.coverage_exponent(base) } else { 1.0 };
             let mut cached_ink: (u32, [f32; 4], f32) = (0, base, base_exp);
-            let glyphs = if lands { &mut [][..] } else { &mut self.paint.glyph_scratch[..] };
+            let glyphs = if lands { &[][..] } else { &self.paint.glyph_scratch[..] };
             let mut lines = layout.lines().enumerate();
             let (mut line_end, mut next, mut clearance) = (0, 0, 1.0);
             let (mut line_index, mut shift, mut cut) = (0, 0.0, f32::NEG_INFINITY);
@@ -399,7 +408,7 @@ impl RuntimeCore {
                     while line_end <= byte as usize {
                         let Some((li, line)) = lines.next() else { line_end = usize::MAX; break; };
                         line_end = line.text_range().end;
-                        if let Some(open) = opening {
+                        if let Some(open) = &opening {
                             line_index = (li + flow.piece_line_offset(&piece)) as u32;
                             shift = open.shift(&line, layout.is_rtl());
                             cut = f32::NEG_INFINITY;
@@ -408,7 +417,7 @@ impl RuntimeCore {
                     let dy = |at: u32| wrap.map_or(0.0, |w| w.offset(at as usize)[1]);
                     let (mut left, mut right, mut bottom) = (f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
                     let mut prev = byte;
-                    for g in &mut glyphs[index..] {
+                    for g in &glyphs[index..] {
                         if g.byte as usize >= line_end || dy(g.byte) != dy(byte) { break; }
                         if opening.is_some() {
                             // Masks omit spaces. Check between adjacent cluster
@@ -416,9 +425,8 @@ impl RuntimeCore {
                             // word cannot hide an already visible prefix.
                             let a = piece.content(prev.min(g.byte) as usize);
                             let b = piece.content(prev.max(g.byte) as usize);
-                            if text_str.get(a..b).is_some_and(|s| s.contains(char::is_whitespace)) { break; }
+                            if text_str.get(a..b).is_some_and(|s| s.contains(opening::breakable_space)) { break; }
                             prev = g.byte;
-                            Opening::place(g, shift * raster);
                             left = left.min(g.rect[0]);
                             right = right.max(g.rect[0] + g.rect[2]);
                         }
@@ -428,17 +436,14 @@ impl RuntimeCore {
                     let edge = origin[1] + (bottom - r_origin[1]) * zoom;
                     let fade_px = s * tk * 4.0;
                     clearance = if growing { ((clip[3] - edge) / fade_px).clamp(0.0, 1.0) } else { 1.0 };
-                    if let Some(open) = opening {
+                    if let Some(open) = &mut opening {
                         let x = |p: f32| origin[0] + (p - r_origin[0]) * zoom;
                         let hi = glyphs.get(next).filter(|g| (g.byte as usize) < line_end)
-                            .map_or(f32::INFINITY, |g| ((x(right) + x(g.rect[0] + shift * raster)) * 0.5).round());
-                        let reveal = |at: u32| piece_reveal.map_or(1.0, |f| {
-                            let a = piece.content(byte.min(prev) as usize) as u32;
-                            let b = piece.content(byte.max(prev) as usize) as u32;
-                            f.alpha(at.clamp(a, b), self.scene.store().node_time(n.id))
-                        });
+                            .map_or(f32::INFINITY, |g| ((x(right) + x(g.rect[0])) * 0.5).round());
+                        let bytes = [byte.min(prev), byte.max(prev)].map(|at| piece.content(at as usize) as u32);
+                        let rich = !self.paint.deco_scratch.is_empty() || !spec.cold.pills.is_empty();
                         clearance = open.word(leaf, line_index, shift, [cut, hi], [x(left), x(right), edge],
-                            clearance, reveal, &self.paint.deco_scratch, &mut self.instances);
+                            clearance, bytes, &self.paint.deco_scratch, rich);
                         cut = hi;
                     }
                 }

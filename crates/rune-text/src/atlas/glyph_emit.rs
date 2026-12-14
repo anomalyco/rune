@@ -122,14 +122,22 @@ impl TextSystem {
     #[allow(clippy::too_many_arguments)]
     #[doc(hidden)]
     pub fn glyphs_in_lines(
-        &mut self,
-        layout: &Layout<Ink>,
-        line_range: std::ops::Range<usize>,
-        origin: [f32; 2],
-        k: f32,
-        bytes: bool,
-        out: &mut Vec<GlyphQuad>,
+        &mut self, layout: &Layout<Ink>, line_range: std::ops::Range<usize>, origin: [f32; 2],
+        k: f32, bytes: bool, out: &mut Vec<GlyphQuad>,
     ) {
+        self.glyphs_in_lines_with_offsets(layout, line_range, origin, k, bytes, out, None);
+    }
+
+    /// Translate each cluster by `offset(line, byte)` layout px after positioning
+    /// its resting pen. `place` splits the combined motion into pixels and mask
+    /// phases; translating a finished mask would lose the fraction.
+    #[allow(clippy::too_many_arguments)]
+    #[doc(hidden)]
+    pub fn glyphs_in_lines_with_offsets(
+        &mut self, layout: &Layout<Ink>, line_range: std::ops::Range<usize>, origin: [f32; 2], k: f32,
+        bytes: bool, out: &mut Vec<GlyphQuad>, offset: Option<&dyn Fn(&parley::Line<'_, Ink>, u32) -> [f32; 2]>,
+    ) {
+        let glide = self.glide;
         let end = line_range.end.min(layout.len());
         let start = line_range.start.min(end);
         if start >= end {
@@ -137,7 +145,7 @@ impl TextSystem {
         }
         let mut table = std::mem::take(&mut self.cluster_scratch);
         let mut coords = std::mem::take(&mut self.coords_scratch);
-        let need_bytes = bytes || !self.ink_spans.is_empty();
+        let need_bytes = bytes || offset.is_some() || !self.ink_spans.is_empty();
         let mut cursor = 0usize;
         for li in start..end {
             let Some(line) = layout.get(li) else { break };
@@ -187,12 +195,17 @@ impl TextSystem {
                     } else {
                         [origin[0] + (rel + (g.x + shift_x)) * k, baseline + gy * k]
                     };
+                    if let Some(offset) = offset {
+                        let [dx, dy] = offset(&line, cluster_byte);
+                        self.glide = [glide[0] + dx * k, glide[1] + dy * k];
+                    }
                     self.push_glyph(&face, &coords, g.id, at, k, ink, byte, out);
                     rel += g.advance;
                 }
             }
             debug_assert!(!need_bytes || gi == table.len());
         }
+        self.glide = glide;
         self.cluster_scratch = table;
         self.coords_scratch = coords;
     }

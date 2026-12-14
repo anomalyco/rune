@@ -71,7 +71,19 @@ fn card(src: &str) -> Card {
     let mut rt = Runtime::new(
         (src.to_owned(), style),
         |(src, style): &(String, MarkdownStyle), _| {
-            col().w(680.0).child(Markdown::new(src.as_str()).streaming(true).streaming_motion(true).scroll_wide(true).render(style))
+            let doc = Markdown::new(src.as_str()).streaming(true).streaming_motion(true).scroll_wide(true);
+            let doc = doc.link_pill(|url| (url == "plugin:chip").then(|| {
+                let logo = rune::Pixels::new();
+                logo.set(8, 8, vec![255; 8 * 8 * 4]);
+                (rune::PillStyle::new().bg(rune::Color::WHITE).ring(rune::Color::BLACK, 1.0).radius(999.0), Some(logo))
+            }));
+            let doc = doc.inline_math_renderer(|raw, _| {
+                let w = if raw == "$wide$" { 240 } else { 60 };
+                let pixels = rune::Pixels::new();
+                pixels.set(w, 12, vec![255; w as usize * 12 * 4]);
+                Some(rune::InlineImage::new(pixels, w as f32, 9.0, 3.0))
+            });
+            col().w(680.0).child(doc.render(style))
         },
         (720.0, 400.0),
         Env::new(true, 2.0),
@@ -351,4 +363,222 @@ fn moving_decorations_reveal_with_their_words_including_a_partial_span() {
         }
     }
     assert_eq!(partial, [true; 3]);
+}
+
+#[test]
+fn aligned_overflow_uses_the_real_pen_phase_in_stationary_and_moving_columns() {
+    for outline in [true, false] {
+        let mut rt = card("| A | B |\n|---:|:---:|\n");
+        rt.set_font_smoothing(rune::FontSmoothing::WindfoilChromium);
+        rt.paint_buffers_mut().atlas.outlines.set_support(rune::text::outline::Support::Drawn);
+        rt.set_outline_gliding(outline);
+        append(&mut rt, "| 111111111111 | 222222222222 |\n| 88888888888888888888 | 88888888888888888888 |");
+        let mut seen = [0; 2];
+        for tick in 0..70 {
+            rt.frame(1.0 / 240.0);
+            for (j, count) in seen.iter_mut().enumerate() {
+                let cell = by_suffix(&rt, &format!("/r1/c{j}"));
+                let [x, y, w, h] = cell.rect;
+                let g = rt.instances.iter().rev().find(|g| {
+                    g.params[1] == rune::render::KIND_GLYPH && g.fill[3] > 0.0
+                        && (y..y + h).contains(&(g.rect[1] / 2.0))
+                        && (x + 7.0..x + 17.0).contains(&(g.rect[0] / 2.0))
+                }).expect("missing leading digit");
+                if g.radii[3] > 0.0 {
+                    assert!(outline);
+                    // Test active translation against the exact cell edge. At
+                    // rest a warming outline uses the atlas's quantized pen.
+                    if (cell.target[2] - w).abs() > 0.05 {
+                        let delta = g.radii[0] - 2.0 * (x + 12.0);
+                        assert!(delta.abs() < 0.025,
+                            "pen error {delta}px in {j} at {tick}: {:?}, cell {x} {w}", g.radii);
+                        if cell.target[2] - w > 10.0 { *count += 1; }
+                    }
+                } else {
+                    assert_eq!(g.rect[0].fract(), 0.0, "fractional atlas origin in {j} at {tick}: {:?}", g.rect);
+                }
+            }
+        }
+        if outline { assert!(seen.iter().all(|&n| n >= 5), "missed a fractional glide: {seen:?}"); }
+    }
+}
+
+#[test]
+fn code_padding_does_not_split_the_word_or_erase_an_overwide_partial_strike() {
+    let mut rt = card("| A | B |\n|---|---|\n");
+    append(&mut rt, "| 111111111111 | 2222222222 |\n| (`foo`) | ~~88888~~888888888888888 |");
+    let mut hidden = false;
+    for tick in 0..70 {
+        rt.frame(1.0 / 240.0);
+        let code = by_suffix(&rt, "/r1/c0");
+        let digits = by_suffix(&rt, "/r1/c1");
+        let n = ink(&rt, &code, tick).len();
+        assert!(matches!(n, 0 | 5), "code glue split at {tick}: {n} glyphs");
+        hidden |= n == 0;
+        if tick > 50 { assert_eq!(n, 5); }
+        assert!(masks(&rt, &digits).next().is_some(), "partial strike erased the word at {tick}");
+    }
+    assert!(hidden);
+}
+
+#[test]
+fn fading_pill_keeps_its_logo_outline_and_background_behind_its_ink() {
+    use rune::render::{KIND_GLYPH, KIND_IMAGE, KIND_RECT};
+    let mut rt = card("| A | B |\n|---|---|\n");
+    append(&mut rt, "| 11111111111111111111 | 2222222222 |\n| [cargo test](plugin:chip) | 1 |");
+    let mut fading = false;
+    for tick in 0..140 {
+        rt.frame(1.0 / 480.0);
+        let cell = by_suffix(&rt, "/r1/c0");
+        let [x, y, w, h] = cell.rect.map(|v| 2.0 * v);
+        let row = || rt.instances.iter().enumerate().filter(|(_, g)| {
+            let [gx, gy, gw, gh] = g.rect;
+            (y..y + h).contains(&(gy + gh * 0.5)) && (x..x + w).contains(&(gx + gw * 0.5))
+                && gw > 0.0 && gh > 0.0
+        });
+        let shapes: Vec<_> = row().filter(|(_, g)| g.params[1] == KIND_RECT && g.params[0] > 0.0 && g.border[3] > 0.0).collect();
+        let first = row().find(|(_, g)| g.params[1] == KIND_GLYPH && g.fill[3] > 0.0);
+        let logo = row().find(|(_, g)| g.params[1] == KIND_IMAGE && g.fill[3] > 0.0);
+        assert_eq!(first.is_some(), logo.is_some(), "detached logo at {tick}");
+        assert_eq!(first.is_none(), shapes.is_empty(), "detached background at {tick}");
+        if let Some((i, _)) = first {
+            let (index, image) = logo.unwrap();
+            assert!(shapes.iter().all(|(j, _)| *j < i && *j < index), "foreground overpainted at {tick}");
+            assert_eq!(image.fill[3], shapes[0].1.border[3], "logo faded separately at {tick}");
+        }
+        if let [(_, left), (_, right)] = &shapes[..] {
+            fading = true;
+            // These are two opacity windows on *one* capsule. An independently
+            // rounded or bordered half would put a notch or a bar at the join.
+            assert_eq!(left.rect, right.rect, "two shapes at {tick}");
+            assert_eq!(left.clip[2], right.clip[0], "gap or overlap at {tick}");
+            assert!((left.rect[0]..left.rect[0] + left.rect[2]).contains(&left.clip[2]));
+            assert_eq!(left.radii, right.radii);
+            assert!(left.radii.iter().all(|r| *r > 0.0));
+            assert!(left.border[3] > right.border[3]);
+        }
+        if tick > 100 { assert_eq!(shapes.len(), 1); }
+    }
+    assert!(fading, "second word never faded alongside the first");
+}
+
+#[test]
+fn inline_math_without_glyphs_obeys_the_same_clearance_and_start_fallback() {
+    let mut rt = card("| A | B |\n|---|---:|\n");
+    append(&mut rt, "| 1111111111111111 | 2222222222 |\n| $x$ | $wide$ |");
+    let mut hidden = false;
+    for tick in 0..70 {
+        rt.frame(1.0 / 240.0);
+        let a = by_suffix(&rt, "/r1/c0");
+        let b = by_suffix(&rt, "/r1/c1");
+        let image = |width: f32| rt.instances.iter().find(|g| {
+            g.params[1] == rune::render::KIND_IMAGE && g.fill[3] > 0.0
+                && (g.rect[2] / 2.0 - width).abs() < 0.1
+                && (a.rect[1]..a.rect[1] + a.rect[3]).contains(&(g.rect[1] / 2.0))
+        });
+        if let Some(g) = image(60.0) {
+            assert!((g.rect[0] + g.rect[2]) / 2.0 <= a.rect[0] + a.rect[2] + 0.2, "sliced math at {tick}");
+        } else {
+            hidden = true;
+            assert!(tick < 50, "missing formula at {tick}");
+        }
+        let wide = image(240.0).unwrap_or_else(|| {
+            let images: Vec<_> = rt.instances.iter().filter(|g| g.params[1] == rune::render::KIND_IMAGE).map(|g| g.rect).collect();
+            panic!("missing overwide formula at {tick}: {images:?} in {:?}", b.rect);
+        });
+        assert!((wide.rect[0] / 2.0 - b.rect[0] - 12.0).abs() < 0.2,
+            "formula moved off Start at {tick}: {:?} in {:?}", wide.rect, b.rect);
+    }
+    assert!(hidden);
+}
+
+#[test]
+fn undo_the_undo_wrap_moves_ink_at_subpixel_speed_on_both_axes() {
+    use rune::{FontSmoothing, text::outline::Support};
+    let promoted = |direct, smoothing| {
+        let k = Kit::neutral(true);
+        let mut rt = new_rt(StreamDoc {
+            src: "| Name | Qty |\n|---|---:|\n| Box | 3 |\n| Undo the undo | 2 |".into(),
+            style: MarkdownStyle::from_kit(&k).table_card(&k).table_full_width(false)
+                .table_cell_padding(12.0, 9.0).text_width(600.0),
+            width: 600.0, streaming: true, streaming_motion: true, scroll_wide: true,
+        }, 2.0);
+        rt.set_font_smoothing(smoothing);
+        rt.paint_buffers_mut().atlas.outlines.set_support(if direct { Support::Drawn } else { Support::Unavailable });
+        rt.set_outline_gliding(direct);
+        rt.set_paint_keep_strict(true);
+        rt.frame(0.0);
+        push_chunk(&mut rt, "\n| New | 4 |");
+        rt
+    };
+    // The same 'n' in the first and last words cancels its bearings and
+    // any scrolling. A fractional atlas quad alone does not move the ink:
+    // the shader fetches the texel at floor(pixel centre - rect origin).
+    let relative = |rt: &Runtime<StreamDoc>, direct: bool| {
+        let [x, y, w, h] = by_suffix(rt, "/r1/c0").rect.map(|v| 2.0 * v);
+        let letters: Vec<_> = rt.instances.iter().filter(|g| {
+            let [l, t, w0, h0] = g.rect;
+            g.params[1] == rune::render::KIND_GLYPH && g.fill[3] > 0.0
+                && (x..x + w).contains(&(l + w0 * 0.5)) && (y..y + h).contains(&(t + h0 * 0.5))
+        }).collect();
+        assert_eq!(letters.len(), 11, "lost a letter during wrap");
+        if direct && letters[1].radii[3] == 0.0 { return None; }
+        let ink = |i: usize| {
+            let g = letters[i];
+            if direct {
+                assert!(g.radii[3] > 0.0);
+                return [g.radii[0], g.radii[1]];
+            }
+            assert!(g.radii[3] == 0.0 && !g.is_lcd_glyph());
+            let page = rt.text.atlas.page_data(g.params[2] as usize).unwrap();
+            let mut moment = [0.0; 2];
+            let mut mass = 0.0;
+            for y in 0..g.rect[3] as usize {
+                let start = (g.uv[1] as usize + y) * rune::text::ATLAS_SIZE as usize + g.uv[0] as usize;
+                for x in 0..g.rect[2] as usize {
+                    let a = page[start + x] as f32;
+                    mass += a;
+                    moment[0] += a * x as f32;
+                    moment[1] += a * y as f32;
+                }
+            }
+            assert!(mass > 0.0);
+            std::array::from_fn(|k| (g.rect[k] - 0.5).ceil() + moment[k] / mass)
+        };
+        let (a, b) = (ink(1), ink(8));
+        Some([b[0] - a[0], b[1] - a[1]])
+    };
+    let mut direct = promoted(true, FontSmoothing::WindfoilChromium);
+    let mut off = promoted(false, FontSmoothing::Off);
+    let mut windfoil = promoted(false, FontSmoothing::WindfoilChromium);
+    let mut samples = Vec::new();
+    for _ in 0..180 {
+        direct.frame(1.0 / 480.0);
+        off.frame(1.0 / 480.0);
+        windfoil.frame(1.0 / 480.0);
+        if let Some(pen) = relative(&direct, true) {
+            samples.push((pen, [relative(&off, false).unwrap(), relative(&windfoil, false).unwrap()]));
+        }
+    }
+    // Each rasterizer quantizes resting pens its own way. Compare travel
+    // from that resting position, not the absolute bearing of the letter.
+    let &(rest, landed) = samples.last().expect("no moving outline pens");
+    for (mode, end) in landed.iter().enumerate() {
+        let mut peak = [0.0f32; 2];
+        let mut fractional = [0; 2];
+        let mut tail = Vec::new();
+        for (pen, masks) in &samples {
+            for k in 0..2 {
+                let expected = pen[k] - rest[k];
+                let measured = masks[mode][k] - end[k];
+                peak[k] = peak[k].max((expected - measured).abs());
+                if (measured - measured.round()).abs() > 0.15 { fractional[k] += 1; }
+                if k == 1 && (0.25..2.5).contains(&expected) { tail.push((expected, measured)); }
+            }
+        }
+        let mode = ["Off", "Windfoil"][mode];
+        eprintln!("{mode}: fractional samples {fractional:?}, peak error {peak:?}px, slow tail (pen, ink): {tail:?}");
+        assert!(tail.len() >= 5 && fractional.iter().all(|&n| n >= 20) && peak.iter().all(|&e| e < 0.3),
+            "{mode} lost subpixel motion");
+    }
 }
