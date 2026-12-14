@@ -1,24 +1,51 @@
 //! CLDR formatting for one locale from ICU4X's compiled data on native targets and the browser's
 //! `Intl.*` APIs on `wasm32-unknown-unknown`, each formatter built on first use.
 
-#[cfg(all(feature = "runtime", not(all(target_arch = "wasm32", target_os = "unknown"))))]
+#[cfg(all(
+    feature = "runtime",
+    not(all(target_arch = "wasm32", target_os = "unknown"))
+))]
 use std::sync::OnceLock;
 
-#[cfg(all(feature = "runtime", not(all(target_arch = "wasm32", target_os = "unknown"))))]
+#[cfg(all(
+    feature = "runtime",
+    not(all(target_arch = "wasm32", target_os = "unknown"))
+))]
 use fixed_decimal::{Decimal, FloatPrecision, SignedRoundingMode, UnsignedRoundingMode};
-#[cfg(all(feature = "runtime", not(all(target_arch = "wasm32", target_os = "unknown"))))]
+#[cfg(all(
+    feature = "runtime",
+    not(all(target_arch = "wasm32", target_os = "unknown"))
+))]
 use icu_decimal::DecimalFormatter;
-#[cfg(all(feature = "runtime", not(all(target_arch = "wasm32", target_os = "unknown"))))]
+#[cfg(all(
+    feature = "runtime",
+    not(all(target_arch = "wasm32", target_os = "unknown"))
+))]
 use icu_decimal::options::DecimalFormatterOptions;
-#[cfg(all(feature = "runtime", not(all(target_arch = "wasm32", target_os = "unknown"))))]
+#[cfg(all(
+    feature = "runtime",
+    not(all(target_arch = "wasm32", target_os = "unknown"))
+))]
 use icu_list::ListFormatter;
-#[cfg(all(feature = "runtime", not(all(target_arch = "wasm32", target_os = "unknown"))))]
+#[cfg(all(
+    feature = "runtime",
+    not(all(target_arch = "wasm32", target_os = "unknown"))
+))]
 use icu_list::options::{ListFormatterOptions, ListLength};
-#[cfg(all(feature = "runtime", not(all(target_arch = "wasm32", target_os = "unknown"))))]
+#[cfg(all(
+    feature = "runtime",
+    not(all(target_arch = "wasm32", target_os = "unknown"))
+))]
 use icu_locale::Locale;
-#[cfg(all(feature = "runtime", not(all(target_arch = "wasm32", target_os = "unknown"))))]
+#[cfg(all(
+    feature = "runtime",
+    not(all(target_arch = "wasm32", target_os = "unknown"))
+))]
 use icu_plurals::{PluralOperands, PluralRules};
-#[cfg(all(feature = "runtime", not(all(target_arch = "wasm32", target_os = "unknown"))))]
+#[cfg(all(
+    feature = "runtime",
+    not(all(target_arch = "wasm32", target_os = "unknown"))
+))]
 use writeable::Writeable;
 
 #[cfg(all(feature = "runtime", target_arch = "wasm32", target_os = "unknown"))]
@@ -36,7 +63,14 @@ pub enum PluralCategory {
 }
 
 impl PluralCategory {
-    pub const ALL: [PluralCategory; 6] = [Self::Zero, Self::One, Self::Two, Self::Few, Self::Many, Self::Other];
+    pub const ALL: [PluralCategory; 6] = [
+        Self::Zero,
+        Self::One,
+        Self::Two,
+        Self::Few,
+        Self::Many,
+        Self::Other,
+    ];
 
     /// The suffix a catalog key carries for this category (`one` in `files.one`).
     pub const fn suffix(self) -> &'static str {
@@ -55,7 +89,10 @@ impl PluralCategory {
         self as usize
     }
 
-    #[cfg(all(feature = "runtime", not(all(target_arch = "wasm32", target_os = "unknown"))))]
+    #[cfg(all(
+        feature = "runtime",
+        not(all(target_arch = "wasm32", target_os = "unknown"))
+    ))]
     fn from_icu(category: icu_plurals::PluralCategory) -> Self {
         match category {
             icu_plurals::PluralCategory::Zero => Self::Zero,
@@ -71,7 +108,10 @@ impl PluralCategory {
 /// One locale's formatters. A formatter whose data is missing for the locale falls back to the
 /// root locale's; without either, plurals read `other`, numbers show ASCII digits and lists join
 /// with commas.
-#[cfg(all(feature = "runtime", not(all(target_arch = "wasm32", target_os = "unknown"))))]
+#[cfg(all(
+    feature = "runtime",
+    not(all(target_arch = "wasm32", target_os = "unknown"))
+))]
 pub(crate) struct Formats {
     locale: Locale,
     plurals: OnceLock<Option<PluralRules>>,
@@ -80,7 +120,10 @@ pub(crate) struct Formats {
     list_or: OnceLock<Option<ListFormatter>>,
 }
 
-#[cfg(all(feature = "runtime", not(all(target_arch = "wasm32", target_os = "unknown"))))]
+#[cfg(all(
+    feature = "runtime",
+    not(all(target_arch = "wasm32", target_os = "unknown"))
+))]
 impl Formats {
     pub(crate) fn new(tag: &str) -> Self {
         Self {
@@ -120,7 +163,9 @@ impl Formats {
                 .or_else(|_| PluralRules::try_new_cardinal(Locale::UNKNOWN.into()))
                 .ok()
         });
-        rules.as_ref().map_or(PluralCategory::Other, |rules| PluralCategory::from_icu(rules.category_for(operands)))
+        rules.as_ref().map_or(PluralCategory::Other, |rules| {
+            PluralCategory::from_icu(rules.category_for(operands))
+        })
     }
 
     /// `n` with the locale's digits and grouping, as `Intl.NumberFormat(locale)` shows an integer.
@@ -134,7 +179,10 @@ impl Formats {
         let Ok(mut value) = Decimal::try_from_f64(n, FloatPrecision::RoundTrip) else {
             return format!("{n}");
         };
-        value.round_with_mode(-i16::from(max_fraction), SignedRoundingMode::Unsigned(UnsignedRoundingMode::HalfExpand));
+        value.round_with_mode(
+            -i16::from(max_fraction),
+            SignedRoundingMode::Unsigned(UnsignedRoundingMode::HalfExpand),
+        );
         value.absolute.trim_end();
         self.format(&value)
     }
@@ -174,7 +222,12 @@ impl Formats {
     fn format(&self, value: &Decimal) -> String {
         let formatter = self.decimal.get_or_init(|| {
             DecimalFormatter::try_new((&self.locale).into(), DecimalFormatterOptions::default())
-                .or_else(|_| DecimalFormatter::try_new(Locale::UNKNOWN.into(), DecimalFormatterOptions::default()))
+                .or_else(|_| {
+                    DecimalFormatter::try_new(
+                        Locale::UNKNOWN.into(),
+                        DecimalFormatterOptions::default(),
+                    )
+                })
                 .ok()
         });
         match formatter {
@@ -195,11 +248,15 @@ pub(crate) struct Formats {
 #[cfg(all(feature = "runtime", target_arch = "wasm32", target_os = "unknown"))]
 impl Formats {
     pub(crate) fn new(tag: &str) -> Self {
-        Self { locale: crate::web_intl::canonical_tag(tag) }
+        Self {
+            locale: crate::web_intl::canonical_tag(tag),
+        }
     }
 
     pub(crate) fn root() -> Self {
-        Self { locale: Box::from("und") }
+        Self {
+            locale: Box::from("und"),
+        }
     }
 
     pub(crate) fn plural(&self, count: u64) -> PluralCategory {
@@ -267,7 +324,9 @@ pub struct LocaleFormats(Formats);
 #[cfg(feature = "runtime")]
 impl core::fmt::Debug for LocaleFormats {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("LocaleFormats").field("locale", &self.0.locale).finish()
+        f.debug_struct("LocaleFormats")
+            .field("locale", &self.0.locale)
+            .finish()
     }
 }
 

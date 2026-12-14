@@ -53,7 +53,10 @@ pub use catalog::Messages;
 pub use catalog::PluralKey;
 #[cfg(feature = "runtime")]
 pub use catalog::find;
-#[cfg(all(feature = "runtime", not(all(target_arch = "wasm32", target_os = "unknown"))))]
+#[cfg(all(
+    feature = "runtime",
+    not(all(target_arch = "wasm32", target_os = "unknown"))
+))]
 pub use fixed_decimal::Decimal;
 #[cfg(feature = "runtime")]
 pub use format::LocaleFormats;

@@ -22,7 +22,12 @@ pub struct LocaleInfo {
 #[cfg(feature = "runtime")]
 impl LocaleInfo {
     pub const fn new(id: &'static str, tag: &'static str, label: &'static str, rtl: bool) -> Self {
-        Self { id, tag, label, rtl }
+        Self {
+            id,
+            tag,
+            label,
+            rtl,
+        }
     }
 
     pub const fn id(&self) -> &'static str {
@@ -59,13 +64,19 @@ pub struct Messages {
 #[cfg(feature = "runtime")]
 impl Messages {
     pub const fn new(text: &'static str, spans: &'static [u8]) -> Self {
-        Self { embedded: Some((text, spans)), loaded: OnceLock::new() }
+        Self {
+            embedded: Some((text, spans)),
+            loaded: OnceLock::new(),
+        }
     }
 
     /// A locale whose messages come at run time: until then it has none, so every lookup falls
     /// back to the source locale.
     pub const fn later() -> Self {
-        Self { embedded: None, loaded: OnceLock::new() }
+        Self {
+            embedded: None,
+            loaded: OnceLock::new(),
+        }
     }
 
     /// Whether the messages are here: in the program, or loaded.
@@ -168,7 +179,9 @@ fn parent_tag(tag: &str) -> Option<&str> {
 ///
 /// Because every matched parent has a strictly shorter normalized BCP 47 tag than its child and
 /// locale `0` has no parent, the resulting links are strictly acyclic.
-pub(crate) fn fallback_parents<'a>(tags: impl IntoIterator<Item = &'a str>) -> Box<[Option<usize>]> {
+pub(crate) fn fallback_parents<'a>(
+    tags: impl IntoIterator<Item = &'a str>,
+) -> Box<[Option<usize>]> {
     let normalized: Vec<String> = tags.into_iter().map(normalize_tag).collect();
     let mut first_index: HashMap<&str, usize> = HashMap::with_capacity(normalized.len());
     for (idx, tag) in normalized.iter().enumerate() {
@@ -213,7 +226,11 @@ impl<'a> FallbackChain<'a> {
         } else {
             Some(0)
         };
-        Self { parents, next, remaining: parents.len() }
+        Self {
+            parents,
+            next,
+            remaining: parents.len(),
+        }
     }
 }
 
@@ -302,7 +319,9 @@ pub(crate) fn resolve_rtl_fallback<'m, 's>(
         }
         for anc in ancestors {
             if is_rtl(anc) {
-                if ancestor_message(anc, key).is_some() || ancestor_has_any_plural_form(anc, base, &ancestor_message) {
+                if ancestor_message(anc, key).is_some()
+                    || ancestor_has_any_plural_form(anc, base, &ancestor_message)
+                {
                     return None;
                 }
             } else if let Some(msg) = ancestor_message(anc, key) {
@@ -322,7 +341,10 @@ pub(crate) fn resolve_rtl_fallback<'m, 's>(
 
 fn plural_key<'a>(key: &'a str, plurals: &[&str]) -> Option<(&'a str, PluralCategory)> {
     let (base, suffix) = key.rsplit_once('.')?;
-    let category = PluralCategory::ALL.iter().copied().find(|c| c.suffix() == suffix)?;
+    let category = PluralCategory::ALL
+        .iter()
+        .copied()
+        .find(|c| c.suffix() == suffix)?;
     find(plurals, base)?;
     Some((base, category))
 }
@@ -364,7 +386,14 @@ impl Catalog {
         locales: &'static [LocaleInfo],
         messages: &'static [Messages],
     ) -> Self {
-        Self { keys, plurals, plural_forms, locales, messages, parents: OnceLock::new() }
+        Self {
+            keys,
+            plurals,
+            plural_forms,
+            locales,
+            messages,
+            parents: OnceLock::new(),
+        }
     }
 
     pub const fn keys(&self) -> &'static [&'static str] {
@@ -380,7 +409,8 @@ impl Catalog {
     }
 
     fn parents(&self) -> &[Option<usize>] {
-        self.parents.get_or_init(|| fallback_parents(self.locales.iter().map(LocaleInfo::tag)))
+        self.parents
+            .get_or_init(|| fallback_parents(self.locales.iter().map(LocaleInfo::tag)))
     }
 
     /// Walks `locale` followed by its BCP 47 parent chain in this catalog, ending at source
@@ -399,15 +429,21 @@ impl Catalog {
     /// the program doesn't have are skipped, and a key the object lacks falls back through its
     /// BCP 47 parent locales to the source locale. A locale that's here already is left as it is.
     pub fn load_json(&self, locale: usize, json: &str) -> Result<(), String> {
-        let Some(messages) = self.messages.get(locale) else { return Err(no_locale(locale)) };
-        if messages.present() { return Ok(()); }
+        let Some(messages) = self.messages.get(locale) else {
+            return Err(no_locale(locale));
+        };
+        if messages.present() {
+            return Ok(());
+        }
         let (text, spans) = self.parse_json(locale, json)?;
         messages.publish_owned(text, spans);
         Ok(())
     }
 
     fn parse_json(&self, locale: usize, json: &str) -> Result<(Box<str>, Box<[u8]>), String> {
-        let serde_json::Value::Object(map) = serde_json::from_str(json).map_err(|e| e.to_string())? else {
+        let serde_json::Value::Object(map) =
+            serde_json::from_str(json).map_err(|e| e.to_string())?
+        else {
             return Err("not a JSON object".into());
         };
         // As the build makes a right-to-left locale's blob: only isolate a missing key's fallback
@@ -435,9 +471,18 @@ impl Catalog {
     /// parse. The blob must come from the same build as the program: its span table has one
     /// entry per key, and one of another length is refused. A locale that's here already is left
     /// as it is.
-    pub fn load_blob(&self, locale: usize, text: &'static str, spans: &'static [u8]) -> Result<(), String> {
-        let Some(messages) = self.messages.get(locale) else { return Err(no_locale(locale)) };
-        if messages.present() { return Ok(()); }
+    pub fn load_blob(
+        &self,
+        locale: usize,
+        text: &'static str,
+        spans: &'static [u8],
+    ) -> Result<(), String> {
+        let Some(messages) = self.messages.get(locale) else {
+            return Err(no_locale(locale));
+        };
+        if messages.present() {
+            return Ok(());
+        }
         if spans.len() != self.keys.len() * 8 {
             return Err(span_table_mismatch(spans.len(), self.keys.len()));
         }
@@ -447,7 +492,11 @@ impl Catalog {
 
     /// The key index for each CLDR category of a plural base, in [`crate::PluralCategory`] order.
     pub(crate) fn plural_forms(&self, key: PluralKey) -> [Option<usize>; 6] {
-        let forms = self.plural_forms.get(key.0 as usize).copied().unwrap_or([u32::MAX; 6]);
+        let forms = self
+            .plural_forms
+            .get(key.0 as usize)
+            .copied()
+            .unwrap_or([u32::MAX; 6]);
         forms.map(|k| (k != u32::MAX).then_some(k as usize))
     }
 
