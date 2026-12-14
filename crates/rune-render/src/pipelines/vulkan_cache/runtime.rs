@@ -1,11 +1,13 @@
 //! Live `wgpu::PipelineCache` handle management and background save thread for Android, Linux
 //! desktop (Vulkan), and macOS (`MTLBinaryArchive`).
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 use std::fs::{self, OpenOptions};
+#[cfg(any(target_os = "macos", test))]
+use std::io::Read;
 #[cfg(target_os = "macos")]
-use std::io::{self, Read, Write};
-#[cfg(target_os = "macos")]
+use std::io::{self, Write};
+#[cfg(any(target_os = "macos", test))]
 use std::path::Path;
 use std::path::PathBuf;
 #[cfg(target_os = "macos")]
@@ -23,11 +25,11 @@ use super::{
 
 #[cfg(target_os = "macos")]
 const METAL_BYTES_MAGIC: &[u8; 8] = b"RUNEMPC1";
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 const METAL_DIRECT_MAGIC: &[u8; 8] = b"RUNEMPF1";
 #[cfg(target_os = "macos")]
 const METAL_EPOCH_PROBE_MAGIC: &[u8; 8] = b"RUNEMPE1";
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 const METAL_SIDECAR_LEN: usize = 8 + 32 + 8 + 32;
 #[cfg(target_os = "macos")]
 static NEXT_METAL_CACHE_ID: AtomicU64 = AtomicU64::new(1);
@@ -166,8 +168,12 @@ fn backend_device_props(_adapter: &wgpu::Adapter) -> (u32, u32, [u8; 16]) {
 
 #[allow(unsafe_code)]
 fn create_wgpu_pipeline_cache(device: &wgpu::Device, data: Option<&[u8]>) -> wgpu::PipelineCache {
-    // SAFETY: `Features::PIPELINE_CACHE` was verified in `DeviceDiskCache::open`; `data` passed
-    // regular-file/`O_NOFOLLOW`/magic/key/BLAKE3 checks and `fallback: true` recovers on rejection.
+    // SAFETY: `Features::PIPELINE_CACHE` was verified in `DeviceDiskCache::open`. On Vulkan
+    // `data` passed `RUNEVPC1` regular-file/`O_NOFOLLOW`/magic/key/length/BLAKE3 checks; on macOS
+    // the 80-byte `RUNEMPF1` sidecar passed those checks while the `.metalar` target passed O(1)
+    // `symlink_metadata`/`O_NOFOLLOW | O_NONBLOCK`/`fstat` regular-file + exact-length + 4-byte
+    // `MTLB`/`MTLA` header checks and `MTLBinaryArchive` validates full binary integrity on open.
+    // `fallback: true` recovers cleanly to an empty cache on any driver/archive rejection.
     unsafe {
         device.create_pipeline_cache(&wgpu::PipelineCacheDescriptor { label: Some(platform_cache_label()), data, fallback: true })
     }
@@ -222,46 +228,61 @@ fn metal_archive_path(dir: &Path, key: &[u8; 32]) -> PathBuf {
     dir.join(format!("{}{}.metalar", super::METAL_FILE_PREFIX, super::KeyHexPrefix(key)))
 }
 
-#[cfg(target_os = "macos")]
-fn verify_direct_metalar(
-    path: &Path,
-    metal_key: &[u8; 32],
-    expected_len: u64,
-    expected_raw_hash: &[u8; 32],
-) -> Option<[u8; 32]> {
+/// Parses an 80-byte `RUNEMPF1` sidecar payload into `(metal_key, raw_len)`.
+///
+/// Rejects malformed length, bad magic, an all-zero `metal_key`, or an out-of-bounds `raw_len`.
+#[cfg(any(target_os = "macos", test))]
+fn parse_metal_direct_sidecar(payload: &[u8]) -> Option<(&[u8; 32], u64)> {
+    if payload.len() != METAL_SIDECAR_LEN || !payload.starts_with(METAL_DIRECT_MAGIC) {
+        return None;
+    }
+    let metal_key: &[u8; 32] = payload[8..40].try_into().ok()?;
+    if metal_key.iter().all(|&b| b == 0) {
+        return None;
+    }
+    let raw_len = u64::from_le_bytes(payload[40..48].try_into().ok()?);
+    if raw_len == 0 || raw_len > super::MAX_CACHE_BYTES as u64 {
+        return None;
+    }
+    Some((metal_key, raw_len))
+}
+
+/// Validates a persisted `.metalar` file in O(1) (`symlink_metadata`, `O_NOFOLLOW | O_NONBLOCK`
+/// open, `fstat` regular-file + exact-length check, and a 4-byte `MTLB`/`MTLA` header magic read)
+/// without synchronously reading or BLAKE3-hashing the rest of the archive payload.
+///
+/// `MTLBinaryArchive` validates full binary integrity when opening the URL, and `fallback: true`
+/// recovers cleanly to an empty archive if on-disk bytes were corrupted.
+#[cfg(any(target_os = "macos", test))]
+fn verify_direct_metalar(path: &Path, metal_key: &[u8; 32], expected_len: u64) -> bool {
     use std::os::unix::fs::OpenOptionsExt;
-    if expected_len == 0 || expected_len > super::MAX_CACHE_BYTES as u64 {
-        return None;
+    if metal_key.iter().all(|&b| b == 0)
+        || expected_len < 4
+        || expected_len > super::MAX_CACHE_BYTES as u64
+    {
+        return false;
     }
-    if !fs::symlink_metadata(path).ok()?.file_type().is_file() {
-        return None;
+    let Ok(link_meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !link_meta.file_type().is_file() {
+        return false;
     }
-    let mut file = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(path).ok()?;
-    let meta = file.metadata().ok()?;
+    let Ok(mut file) = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    else {
+        return false;
+    };
+    let Ok(meta) = file.metadata() else {
+        return false;
+    };
     if !meta.file_type().is_file() || meta.len() != expected_len {
-        return None;
+        return false;
     }
-    let (mut raw_hasher, mut full_hasher) = (blake3::Hasher::new(), blake3::Hasher::new());
-    full_hasher.update(METAL_BYTES_MAGIC);
-    full_hasher.update(metal_key);
-    let mut buf = [0u8; 32 * 1024];
-    let mut total = 0u64;
-    loop {
-        let n = file.read(&mut buf).ok()?;
-        if n == 0 {
-            break;
-        }
-        total = total.checked_add(n as u64)?;
-        if total > expected_len {
-            return None;
-        }
-        raw_hasher.update(&buf[..n]);
-        full_hasher.update(&buf[..n]);
-    }
-    if total != expected_len || raw_hasher.finalize().as_bytes() != expected_raw_hash {
-        return None;
-    }
-    Some(*full_hasher.finalize().as_bytes())
+    let mut header = [0u8; 4];
+    file.read_exact(&mut header).is_ok() && matches!(&header, b"MTLB" | b"MTLA")
 }
 
 #[cfg(target_os = "macos")]
@@ -496,20 +517,22 @@ impl DeviceDiskCache {
                     key,
                 )
             {
-                if payload.len() == METAL_SIDECAR_LEN && payload.starts_with(METAL_DIRECT_MAGIC) {
-                    let metal_key: &[u8; 32] = payload[8..40].try_into().unwrap();
-                    let raw_len = u64::from_le_bytes(payload[40..48].try_into().unwrap());
-                    let raw_hash: &[u8; 32] = payload[48..80].try_into().unwrap();
+                if payload.starts_with(METAL_DIRECT_MAGIC) {
                     let archive_path = metal_archive_path(&dir, key);
-                    let (target, loaded_hash) = match verify_direct_metalar(&archive_path, metal_key, raw_len, raw_hash)
-                    {
-                        Some(full_hash) => (Some((metal_key, archive_path.as_path())), Some(full_hash)),
-                        None => (None, None),
-                    };
+                    let target = parse_metal_direct_sidecar(&payload)
+                        .filter(|&(metal_key, raw_len)| {
+                            verify_direct_metalar(&archive_path, metal_key, raw_len)
+                        })
+                        .map(|(metal_key, _)| (metal_key, archive_path.as_path()));
                     let desc = encode_metal_direct_desc(cache_id, target);
                     let cache = create_wgpu_pipeline_cache(device, Some(&desc));
                     let metal_epoch_probe = create_metal_epoch_probe(device, cache_id);
-                    return ReopenedHandle { cache, loaded_hash, metal_epoch_probe, metal_legacy_migrate: false };
+                    return ReopenedHandle {
+                        cache,
+                        loaded_hash: None,
+                        metal_epoch_probe,
+                        metal_legacy_migrate: false,
+                    };
                 }
                 // Legacy `RUNEMPC1` `.bin`: leave `loaded_hash: None` and trigger one-time migration
                 // to the direct `.metalar` + 160 B sidecar format so later launches avoid `/tmp`.
@@ -762,3 +785,7 @@ impl DeviceDiskCache {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "runtime_tests.rs"]
+mod tests;

@@ -152,6 +152,9 @@ pub(crate) struct Host {
     /// What the window still owes after its first frame (`post_frame`).
     #[cfg(target_os = "windows")]
     pub(in crate::window) chores: super::win32::post_frame::Chores,
+    /// What a macOS window still owes after its first launch frame flushes (`mac_post_frame`).
+    #[cfg(target_os = "macos")]
+    pub(in crate::window) mac_chores: create::MacPostFrameChores,
     /// Its close ends the app (`Windows::window_event`): the last window of a fast-exiting app.
     pub(in crate::window) ends_app: bool,
     /// `on_close` already ran for a non-`keep_running` close (including a last-main-window close
