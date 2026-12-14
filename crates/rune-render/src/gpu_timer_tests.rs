@@ -1,8 +1,9 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::gpu_timer::{
-    CompletedTimestamps, FrameDrawCounters, FrameDrawStats, GPU_TIMER_SLOTS, GpuTimestampSample,
-    SlotEffect, SlotEvent, SlotPhase, advance_generation, pack_signal, read_signal, step_slot,
+    BenchmarkTimestampError, CompletedTimestamps, FrameDrawCounters, FrameDrawStats,
+    GPU_TIMER_SLOTS, GpuTimestampSample, SlotEffect, SlotEvent, SlotPhase, advance_generation,
+    pack_signal, read_signal, step_slot, strict_ticks_to_gpu_ms, summarize_strict_gpu_series_ms,
     ticks_to_gpu_us,
 };
 
@@ -257,4 +258,187 @@ fn frame_draw_counters_accumulate_saturate_and_reset() {
         frame_seq: 1,
         gpu_us: 10,
     };
+}
+
+#[test]
+fn strict_ticks_to_gpu_ms_accepts_ordered_pairs_including_near_u64_max() {
+    let ms = strict_ticks_to_gpu_ms(1_000, 1_501_000, 1.0).expect("1.5 ms at 1 ns/tick");
+    assert!((ms - 1.5).abs() < 1e-12, "got {ms}");
+
+    // Apple Silicon ~83.333 ns/tick period (12 MHz / 24 MHz-derived counter ticks).
+    let apple_ms =
+        strict_ticks_to_gpu_ms(1_000, 13_000, 83.333_336).expect("1.0 ms at ~83.333 ns/tick");
+    assert!((apple_ms - 1.0).abs() < 1e-6, "got {apple_ms}");
+
+    let scaled = strict_ticks_to_gpu_ms(50, 250_050, 10.0).expect("2.5 ms at 10 ns/tick");
+    assert!((scaled - 2.5).abs() < 1e-12, "got {scaled}");
+
+    // Ordered pair near u64::MAX must preserve exact delta without f64 cancellation.
+    let near_max = strict_ticks_to_gpu_ms(u64::MAX - 2_000_000, u64::MAX - 1_000_000, 1.0)
+        .expect("1.0 ms near u64::MAX");
+    assert!((near_max - 1.0).abs() < 1e-12, "got {near_max}");
+
+    let min_step_near_max =
+        strict_ticks_to_gpu_ms(u64::MAX - 2, u64::MAX - 1, 1.0).expect("1 tick near u64::MAX");
+    assert!((min_step_near_max - 1e-6).abs() < 1e-18, "got {min_step_near_max}");
+
+    let wide = strict_ticks_to_gpu_ms(1, u64::MAX - 1, 1.0).expect("wide span below u64::MAX");
+    assert!(wide.is_finite() && wide > 0.0, "got {wide}");
+}
+
+#[test]
+fn strict_ticks_to_gpu_ms_rejects_reversed_equal_zero_sentinel_and_invalid_periods() {
+    // Exact reversed Apple Silicon Metal timestamp pair reported in #7196.
+    let reversed_begin = 396_378_170_741_583;
+    let reversed_end = 396_378_170_315_583;
+    let err = strict_ticks_to_gpu_ms(reversed_begin, reversed_end, 1.0)
+        .expect_err("reversed pair must fail");
+    assert_eq!(
+        err,
+        BenchmarkTimestampError::Reversed {
+            begin: reversed_begin,
+            end: reversed_end,
+        }
+    );
+    assert!(err.to_string().contains("reversed"));
+
+    // Equal timestamps fail strictly for benchmarks while ticks_to_gpu_us stays unchanged.
+    assert_eq!(
+        strict_ticks_to_gpu_ms(42, 42, 1.0),
+        Err(BenchmarkTimestampError::Equal { ticks: 42 })
+    );
+    assert_eq!(ticks_to_gpu_us(42, 42, 1.0), Some(0));
+
+    // Zero ticks indicate unwritten slots.
+    assert_eq!(
+        strict_ticks_to_gpu_ms(0, 0, 1.0),
+        Err(BenchmarkTimestampError::Unwritten { begin: 0, end: 0 })
+    );
+    assert_eq!(
+        strict_ticks_to_gpu_ms(0, 500, 1.0),
+        Err(BenchmarkTimestampError::Unwritten { begin: 0, end: 500 })
+    );
+    assert_eq!(
+        strict_ticks_to_gpu_ms(500, 0, 1.0),
+        Err(BenchmarkTimestampError::Unwritten { begin: 500, end: 0 })
+    );
+
+    // u64::MAX indicates driver/Metal counter error sentinel.
+    assert_eq!(
+        strict_ticks_to_gpu_ms(u64::MAX, 100, 1.0),
+        Err(BenchmarkTimestampError::ErrorSentinel {
+            begin: u64::MAX,
+            end: 100,
+        })
+    );
+    assert_eq!(
+        strict_ticks_to_gpu_ms(100, u64::MAX, 1.0),
+        Err(BenchmarkTimestampError::ErrorSentinel {
+            begin: 100,
+            end: u64::MAX,
+        })
+    );
+    assert_eq!(
+        strict_ticks_to_gpu_ms(u64::MAX, u64::MAX, 1.0),
+        Err(BenchmarkTimestampError::ErrorSentinel {
+            begin: u64::MAX,
+            end: u64::MAX,
+        })
+    );
+
+    // Invalid timestamp periods.
+    assert_eq!(
+        strict_ticks_to_gpu_ms(10, 1_000, 0.0),
+        Err(BenchmarkTimestampError::InvalidPeriod { period_ns: 0.0 })
+    );
+    assert_eq!(
+        strict_ticks_to_gpu_ms(10, 1_000, -1.0),
+        Err(BenchmarkTimestampError::InvalidPeriod { period_ns: -1.0 })
+    );
+    assert_eq!(
+        strict_ticks_to_gpu_ms(10, 1_000, f32::INFINITY),
+        Err(BenchmarkTimestampError::InvalidPeriod {
+            period_ns: f32::INFINITY,
+        })
+    );
+    assert_eq!(
+        strict_ticks_to_gpu_ms(10, 1_000, f32::NEG_INFINITY),
+        Err(BenchmarkTimestampError::InvalidPeriod {
+            period_ns: f32::NEG_INFINITY,
+        })
+    );
+    assert!(matches!(
+        strict_ticks_to_gpu_ms(10, 1_000, f32::NAN),
+        Err(BenchmarkTimestampError::InvalidPeriod { period_ns }) if period_ns.is_nan()
+    ));
+}
+
+#[test]
+fn summarize_strict_gpu_series_ms_fails_closed_on_single_bad_sample_and_computes_exact_quantiles() {
+    let mut scratch = vec![999.0];
+
+    // Empty series fails closed.
+    assert_eq!(
+        summarize_strict_gpu_series_ms(&[], 1.0, &mut scratch),
+        Err((0, BenchmarkTimestampError::Unwritten { begin: 0, end: 0 }))
+    );
+
+    // Invalid period fails closed.
+    assert_eq!(
+        summarize_strict_gpu_series_ms(&[[10, 20]], 0.0, &mut scratch),
+        Err((0, BenchmarkTimestampError::InvalidPeriod { period_ns: 0.0 }))
+    );
+
+    // Unsorted 10-sample series (1.0 ms ..= 10.0 ms at 1 ns/tick):
+    // sorted[len / 2] = sorted[5] = 6.0 ms, sorted[len * 9 / 10] = sorted[9] = 10.0 ms.
+    let unsorted_ms = [7u64, 2, 10, 4, 1, 9, 3, 8, 5, 6];
+    let pairs: Vec<[u64; 2]> = unsorted_ms
+        .iter()
+        .enumerate()
+        .map(|(i, &ms)| {
+            let begin = 10_000 + (i as u64) * 100_000;
+            [begin, begin + ms * 1_000_000]
+        })
+        .collect();
+    scratch.push(1234.5);
+    let (median, p90) =
+        summarize_strict_gpu_series_ms(&pairs, 1.0, &mut scratch).expect("valid series");
+    assert!((median - 6.0).abs() < 1e-12, "median={median}");
+    assert!((p90 - 10.0).abs() < 1e-12, "p90={p90}");
+
+    // Single reversed sample in an otherwise valid series fails closed with exact sample index.
+    let mut with_reversed = pairs.clone();
+    with_reversed[3] = [396_378_170_741_583, 396_378_170_315_583];
+    assert_eq!(
+        summarize_strict_gpu_series_ms(&with_reversed, 1.0, &mut scratch),
+        Err((
+            3,
+            BenchmarkTimestampError::Reversed {
+                begin: 396_378_170_741_583,
+                end: 396_378_170_315_583,
+            }
+        ))
+    );
+
+    // Single equal sample fails closed.
+    let mut with_equal = pairs.clone();
+    with_equal[2] = [500, 500];
+    assert_eq!(
+        summarize_strict_gpu_series_ms(&with_equal, 1.0, &mut scratch),
+        Err((2, BenchmarkTimestampError::Equal { ticks: 500 }))
+    );
+
+    // Single sentinel sample fails closed.
+    let mut with_sentinel = pairs;
+    with_sentinel[1] = [100, u64::MAX];
+    assert_eq!(
+        summarize_strict_gpu_series_ms(&with_sentinel, 1.0, &mut scratch),
+        Err((
+            1,
+            BenchmarkTimestampError::ErrorSentinel {
+                begin: 100,
+                end: u64::MAX,
+            }
+        ))
+    );
 }

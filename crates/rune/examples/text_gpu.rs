@@ -6,9 +6,18 @@
 //! the frame pass (timestamp queries, median of 200 frames) for a full screen of text at rest,
 //! scrolling and zooming. `WGPU_ADAPTER_NAME` picks the adapter.
 
+use std::process::ExitCode;
+use std::sync::{Arc, Mutex};
+
 use rune::render::{Gpu, KIND_GLYPH, OFFSCREEN_FORMAT, Offscreen, Renderer};
 use rune::text::TextSystem;
 use rune::{Color, Cx, El, Env, Live, Runtime, TextStyle, col, el, text};
+use rune_render::gpu_timer::summarize_strict_gpu_series_ms;
+
+const WARMUP_FRAMES: usize = 20;
+const MEASURED_FRAMES: usize = 200;
+const QUERY_COUNT: u32 = (MEASURED_FRAMES * 2) as u32;
+const TIMESTAMP_BUFFER_BYTES: u64 = (QUERY_COUNT as u64) * std::mem::size_of::<u64>() as u64;
 
 const PARAGRAPH: &str = "Windfoil integrates each glyph's outline over the pixel box in closed form, so text that \
 zooms, scrolls or turns stays as sharp as text at rest. Quick zephyrs blow, vexing daft Jim; \
@@ -43,17 +52,23 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
     )
 }
 
-fn frame(gpu: &Gpu, renderer: &mut Renderer, rt: &mut Runtime<State>, out: &Offscreen, timestamps: Option<&wgpu::QuerySet>) {
+fn frame(
+    gpu: &Gpu,
+    renderer: &mut Renderer,
+    rt: &mut Runtime<State>,
+    out: &Offscreen,
+    writes: Option<wgpu::RenderPassTimestampWrites<'_>>,
+    copy_out: bool,
+) {
     renderer.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, (out.width, out.height));
     let mut enc = gpu.device.create_command_encoder(&Default::default());
-    let writes = timestamps.map(|q| wgpu::RenderPassTimestampWrites { query_set: q, beginning_of_pass_write_index: Some(0), end_of_pass_write_index: Some(1) });
     renderer.draw_timed(&mut enc, &out.view, rt.clear_color(), writes);
-    if timestamps.is_none() { out.copy(&mut enc); }
+    if copy_out { out.copy(&mut enc); }
     renderer.submit(&gpu.queue, enc);
 }
 
 fn snap(gpu: &Gpu, renderer: &mut Renderer, rt: &mut Runtime<State>, out: &Offscreen, path: &std::path::Path) {
-    frame(gpu, renderer, rt, out, None);
+    frame(gpu, renderer, rt, out, None, true);
     let rgba = out.read(&gpu.device);
     rune::render::write_png(path, out.width, out.height, &rgba).expect("write png");
 }
@@ -68,7 +83,7 @@ fn outlined(rt: &Runtime<State>) -> usize {
     rt.instances.iter().filter(|i| i.params[1] == KIND_GLYPH && i.radii[3] > 0.0).count()
 }
 
-fn main() {
+fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("snap") => {
@@ -104,21 +119,190 @@ fn main() {
                     println!("zoom {k}: {moving} outline glyphs moving, {resting} at rest, shader {}", renderer.uber_shader());
                 }
             }
+            ExitCode::SUCCESS
         }
         Some("perf") => perf(args.get(1).and_then(|s| s.parse().ok()).unwrap_or(1.5), args.get(2).map(String::as_str)),
-        _ => eprintln!("usage: text_gpu snap <dir> [scale] | perf [scale]"),
+        _ => {
+            eprintln!("usage: text_gpu snap <dir> [scale] | perf [scale]");
+            ExitCode::FAILURE
+        }
     }
 }
 
-fn perf(scale: f32, mode: Option<&str>) {
-    let gpu = Gpu::try_with_features(Gpu::instance(), None, wgpu::Features::TIMESTAMP_QUERY).expect("a GPU with timestamp queries");
+struct WorkloadStats {
+    median_ms: f64,
+    p90_ms: f64,
+    outline_glyphs: usize,
+}
+
+fn measure_workload(
+    gpu: &Gpu,
+    info: &wgpu::AdapterInfo,
+    period_ns: f32,
+    out: &Offscreen,
+    renderer: &mut Renderer,
+    rt: &mut Runtime<State>,
+    workload: &str,
+    scratch: &mut Vec<f64>,
+    step: &mut dyn FnMut(&mut Runtime<State>, usize),
+) -> Result<WorkloadStats, String> {
+    let queries = gpu.device.create_query_set(&wgpu::QuerySetDescriptor {
+        label: Some("text-gpu-timestamps"),
+        ty: wgpu::QueryType::Timestamp,
+        count: QUERY_COUNT,
+    });
+    let resolve = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("text-gpu-timestamp-resolve"),
+        size: TIMESTAMP_BUFFER_BYTES,
+        usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
+        mapped_at_creation: false,
+    });
+    let read = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("text-gpu-timestamp-read"),
+        size: TIMESTAMP_BUFFER_BYTES,
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+
+    for f in 0..(WARMUP_FRAMES + MEASURED_FRAMES) {
+        step(rt, f);
+        rt.frame(1.0 / 120.0);
+        let writes = f.checked_sub(WARMUP_FRAMES).map(|sample_idx| {
+            let first = (sample_idx * 2) as u32;
+            wgpu::RenderPassTimestampWrites {
+                query_set: &queries,
+                beginning_of_pass_write_index: Some(first),
+                end_of_pass_write_index: Some(first + 1),
+            }
+        });
+        frame(gpu, renderer, rt, out, writes, false);
+        // Wait for each render command buffer to finish on the GPU before continuing and before
+        // resolving queries so Metal counter resolves never race the pass's final fragment sample.
+        if let Err(err) = rune_gpu::health::poll(&gpu.device, wgpu::PollType::wait_indefinitely()) {
+            return Err(format!(
+                "text_gpu perf failed: GPU poll failed after render submission \
+                 (adapter={} backend={:?} workload={workload} frame={f} period_ns={period_ns}): {err}",
+                info.name, info.backend
+            ));
+        }
+    }
+
+    let mut enc = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("text-gpu-timestamp-resolve"),
+    });
+    enc.resolve_query_set(&queries, 0..QUERY_COUNT, &resolve, 0);
+    enc.copy_buffer_to_buffer(&resolve, 0, &read, 0, TIMESTAMP_BUFFER_BYTES);
+    gpu.queue.submit([enc.finish()]);
+
+    let map_result = Arc::new(Mutex::new(None));
+    let map_slot = Arc::clone(&map_result);
+    read.slice(..).map_async(wgpu::MapMode::Read, move |res| {
+        *map_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
+    });
+    if let Err(err) = rune_gpu::health::poll(&gpu.device, wgpu::PollType::wait_indefinitely()) {
+        return Err(format!(
+            "text_gpu perf failed: GPU poll failed during timestamp readback \
+             (adapter={} backend={:?} workload={workload} period_ns={period_ns}): {err}",
+            info.name, info.backend
+        ));
+    }
+    match map_result.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        Some(Ok(())) => {}
+        Some(Err(err)) => {
+            return Err(format!(
+                "text_gpu perf failed: timestamp buffer map_async failed \
+                 (adapter={} backend={:?} workload={workload} period_ns={period_ns}): {err:?}",
+                info.name, info.backend
+            ));
+        }
+        None => {
+            return Err(format!(
+                "text_gpu perf failed: timestamp buffer map_async did not complete \
+                 (adapter={} backend={:?} workload={workload} period_ns={period_ns})",
+                info.name, info.backend
+            ));
+        }
+    }
+
+    let mut pairs = Vec::with_capacity(MEASURED_FRAMES);
+    {
+        let mapped = match read.slice(..).get_mapped_range() {
+            Ok(range) => range,
+            Err(err) => {
+                read.unmap();
+                return Err(format!(
+                    "text_gpu perf failed: get_mapped_range failed \
+                     (adapter={} backend={:?} workload={workload} period_ns={period_ns}): {err:?}",
+                    info.name, info.backend
+                ));
+            }
+        };
+        if mapped.len() != TIMESTAMP_BUFFER_BYTES as usize {
+            let len = mapped.len();
+            drop(mapped);
+            read.unmap();
+            return Err(format!(
+                "text_gpu perf failed: unexpected timestamp readback size {len} B \
+                 (expected {TIMESTAMP_BUFFER_BYTES} B; adapter={} backend={:?} workload={workload} period_ns={period_ns})",
+                info.name, info.backend
+            ));
+        }
+        for chunk in mapped.chunks_exact(16) {
+            let begin = u64::from_le_bytes(chunk[0..8].try_into().unwrap());
+            let end = u64::from_le_bytes(chunk[8..16].try_into().unwrap());
+            pairs.push([begin, end]);
+        }
+    }
+    read.unmap();
+
+    let (median_ms, p90_ms) =
+        summarize_strict_gpu_series_ms(&pairs, period_ns, scratch).map_err(|(sample_idx, err)| {
+            let raw = pairs.get(sample_idx).copied().unwrap_or([0, 0]);
+            let frame = WARMUP_FRAMES + sample_idx;
+            format!(
+                "text_gpu perf failed: invalid GPU timestamp sample \
+                 (adapter={} backend={:?} workload={workload} frame={frame} \
+                 ticks=[{}, {}] period_ns={period_ns}): {err}",
+                info.name, info.backend, raw[0], raw[1]
+            )
+        })?;
+
+    Ok(WorkloadStats {
+        median_ms,
+        p90_ms,
+        outline_glyphs: outlined(rt),
+    })
+}
+
+fn perf(scale: f32, mode: Option<&str>) -> ExitCode {
+    let gpu = match Gpu::try_with_features(Gpu::instance(), None, wgpu::Features::TIMESTAMP_QUERY) {
+        Ok(gpu) => gpu,
+        Err(err) => {
+            eprintln!("text_gpu perf failed: could not acquire GPU with TIMESTAMP_QUERY: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
     let info = gpu.adapter.get_info();
+    let period_ns = gpu.queue.get_timestamp_period();
+    if !gpu.device.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
+        eprintln!(
+            "text_gpu perf failed: adapter lacks wgpu::Features::TIMESTAMP_QUERY \
+             (adapter={} backend={:?} period_ns={period_ns})",
+            info.name, info.backend
+        );
+        return ExitCode::FAILURE;
+    }
+    if !period_ns.is_finite() || period_ns <= 0.0 {
+        eprintln!(
+            "text_gpu perf failed: invalid GPU timestamp period \
+             (adapter={} backend={:?} period_ns={period_ns}; expected finite > 0.0)",
+            info.name, info.backend
+        );
+        return ExitCode::FAILURE;
+    }
+
     let size = (2560.0 / scale, 1440.0 / scale);
     let out = Offscreen::new(&gpu.device, 2560, 1440);
-    let queries = gpu.device.create_query_set(&wgpu::QuerySetDescriptor { label: None, ty: wgpu::QueryType::Timestamp, count: 2 });
-    let resolve = gpu.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: 16, usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false });
-    let read = gpu.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: 16, usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
-    let period = gpu.queue.get_timestamp_period() as f64;
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
     // `empty`: the same frame without its text, so the text's own cost is the difference.
     let mut rt = runtime(scale, size, if mode == Some("empty") { 0 } else { 48 }, false);
@@ -127,33 +311,93 @@ fn perf(scale: f32, mode: Option<&str>) {
     rt.frame(0.0);
     for _ in 0..10 { rt.frame(1.0 / 120.0); }
     let glyphs = rt.instances.iter().filter(|i| i.params[1] == KIND_GLYPH).count();
-    let measure = |rt: &mut Runtime<State>, renderer: &mut Renderer, step: &mut dyn FnMut(&mut Runtime<State>, usize)| {
-        let mut ms = Vec::with_capacity(200);
-        for f in 0..220 {
-            step(rt, f);
-            rt.frame(1.0 / 120.0);
-            frame(&gpu, renderer, rt, &out, Some(&queries));
-            let mut enc = gpu.device.create_command_encoder(&Default::default());
-            enc.resolve_query_set(&queries, 0..2, &resolve, 0);
-            enc.copy_buffer_to_buffer(&resolve, 0, &read, 0, 16);
-            gpu.queue.submit([enc.finish()]);
-            read.slice(..).map_async(wgpu::MapMode::Read, |_| {});
-            gpu.device.poll(wgpu::PollType::wait_indefinitely()).ok();
-            let t: [u64; 2] = bytemuck::cast_slice::<u8, u64>(&read.slice(..).get_mapped_range().expect("mapped")).try_into().unwrap();
-            read.unmap();
-            if f >= 20 { ms.push((t[1].saturating_sub(t[0])) as f64 * period / 1e6); }
+    let mut scratch = Vec::with_capacity(MEASURED_FRAMES);
+
+    let still = match measure_workload(
+        &gpu,
+        &info,
+        period_ns,
+        &out,
+        &mut renderer,
+        &mut rt,
+        "still",
+        &mut scratch,
+        &mut |_, _| {},
+    ) {
+        Ok(stats) => stats,
+        Err(msg) => {
+            eprintln!("{msg}");
+            return ExitCode::FAILURE;
         }
-        ms.sort_unstable_by(f64::total_cmp);
-        (ms[ms.len() / 2], ms[ms.len() * 9 / 10], outlined(rt))
     };
-    let still = measure(&mut rt, &mut renderer, &mut |_, _| {});
-    let scroll = measure(&mut rt, &mut renderer, &mut |rt, f| { rt.state.scroll = (f % 60) as f32 * 3.0; rt.invalidate(); });
+    let scroll = match measure_workload(
+        &gpu,
+        &info,
+        period_ns,
+        &out,
+        &mut renderer,
+        &mut rt,
+        "scroll",
+        &mut scratch,
+        &mut |rt, f| {
+            rt.state.scroll = (f % 60) as f32 * 3.0;
+            rt.invalidate();
+        },
+    ) {
+        Ok(stats) => stats,
+        Err(msg) => {
+            eprintln!("{msg}");
+            return ExitCode::FAILURE;
+        }
+    };
     rt.state.scroll = 0.0;
     rt.invalidate();
-    let zooming = measure(&mut rt, &mut renderer, &mut |_, f| { zoom.set(1.0 + 0.25 * ((f as f32) * 0.05).sin().abs()); });
-    println!("adapter={} backend={:?} scale={scale} mode={mode:?} glyphs={glyphs} shader={}", info.name, info.backend, renderer.uber_shader());
-    for (name, (median, p90, outlines)) in [("still", still), ("scroll", scroll), ("zoom", zooming)] {
-        println!("METRIC case={name} scale={scale} mode={} median_ms={median:.4} p90_ms={p90:.4} outline_glyphs={outlines}", mode.unwrap_or("default"));
+    let zooming = match measure_workload(
+        &gpu,
+        &info,
+        period_ns,
+        &out,
+        &mut renderer,
+        &mut rt,
+        "zoom",
+        &mut scratch,
+        &mut |_, f| {
+            zoom.set(1.0 + 0.25 * ((f as f32) * 0.05).sin().abs());
+        },
+    ) {
+        Ok(stats) => stats,
+        Err(msg) => {
+            eprintln!("{msg}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    println!(
+        "adapter={} backend={:?} scale={scale} mode={mode:?} glyphs={glyphs} shader={}",
+        info.name,
+        info.backend,
+        renderer.uber_shader()
+    );
+    for (name, stats) in [("still", still), ("scroll", scroll), ("zoom", zooming)] {
+        println!(
+            "METRIC case={name} scale={scale} mode={} median_ms={} p90_ms={} outline_glyphs={}",
+            mode.unwrap_or("default"),
+            format_ms(stats.median_ms),
+            format_ms(stats.p90_ms),
+            stats.outline_glyphs
+        );
+    }
+    ExitCode::SUCCESS
+}
+
+/// Formats a positive millisecond duration without rounding sub-0.1 us values down to `0.0000`.
+fn format_ms(ms: f64) -> String {
+    if ms >= 0.0001 {
+        format!("{ms:.4}")
+    } else if ms >= 0.000_001 {
+        format!("{ms:.6}")
+    } else {
+        format!("{ms:.3e}")
     }
 }
 
