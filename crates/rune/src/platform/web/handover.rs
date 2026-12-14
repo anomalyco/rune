@@ -87,6 +87,9 @@ impl Browser {
                             rt.set_renderer_kind(crate::RendererKind::Gpu);
                             rt.text.atlas.resident_caches.clear();
                             rt.invalidate();
+                            if let Some(window) = &self.window {
+                                let _ = r.sync_surface_scale(window);
+                            }
                             crate::marks::mark("web.gpu.restored");
                             reset_loss = true;
                             if let Some(window) = &self.window { r.request_redraw(window); }
@@ -311,6 +314,9 @@ impl Browser {
                     }
                 });
             }
+            if let Some(window) = &self.window {
+                let _ = r.sync_surface_scale(window);
+            }
             r.app.rt_mut().invalidate();
             crate::marks::mark("web.handover.done");
             true
@@ -403,7 +409,7 @@ impl Browser {
         let (spec_size, fit_height) = match &self.app {
             Some(app) => (app.size, app.fit_height),
             None => self.running.borrow().as_ref().map_or(((0.0, 0.0), false), |r| {
-                let scale = window.scale_factor().max(1e-3) as f32;
+                let scale = r.app.rt().window_scale().max(1e-3);
                 ((r.size.0 as f32 / scale, r.size.1 as f32 / scale), r.input.fit_height)
             }),
         };
@@ -411,6 +417,7 @@ impl Browser {
             window,
             known_size,
             spec_size,
+            self.embedded,
             fit_height,
             self.document,
             srgb_blend,
