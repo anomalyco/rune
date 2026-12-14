@@ -8,8 +8,8 @@ use rune_core::HashMap;
 use super::{Cache, CacheValue, Entry, LAYOUTS_GAUGE, LayoutTracker, ShapeIndex, layout_heap_bytes};
 use crate::{Ink, Layout, ParagraphLayout};
 
-/// Maximum single-owner `parley::Layout<Ink>` buffers held in the recycle pool.
-pub(super) const RECYCLE_POOL_MAX_SLOTS: usize = 64;
+/// Maximum single-owner `Rc<parley::Layout<Ink>>` boxes held in the recycle pool.
+pub(super) const RECYCLE_POOL_MAX_SLOTS: usize = 256;
 /// Total retained capacity byte ceiling for `LayoutPool`, accounted to `LAYOUTS_GAUGE`.
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(super) const RECYCLE_POOL_MAX_BYTES: usize = 512 << 10;
@@ -24,7 +24,7 @@ const OWNED_CAPS_MAX: usize = 512;
 /// superseded/evicted layouts and paragraphs, accounted to `LAYOUTS_GAUGE` and cleared on
 /// `ColdTrim` / `IdleRest`.
 pub(super) struct LayoutPool {
-    slots: VecDeque<(Layout<Ink>, usize)>,
+    slots: VecDeque<(Rc<Layout<Ink>>, usize)>,
     bytes: usize,
     gauge: procwatch::Lease,
     /// Retained capacity overrides for `Keep::Owned` layouts (e.g. `ParagraphLayout` lines) that
@@ -65,35 +65,39 @@ impl LayoutPool {
             .unwrap_or(0)
     }
 
-    /// Unwraps a single-owner `Rc<Layout<Ink>>`, clears its font references via `Layout::clear()`
-    /// while preserving backing `Vec` capacities, and admits it into the byte-bounded pool without
-    /// bumping `gauge` yet so the caller can release active-cache gauge bytes first (zero
-    /// double-counting). Returns `true` when the layout was admitted.
+    /// Clears a uniquely-owned `Rc<Layout<Ink>>` (`strong_count == 1 && weak_count == 0`) via
+    /// `Rc::get_mut` + `Layout::clear()` while preserving both the `RcBox` allocation and backing
+    /// `Vec` capacities, admitting it into the byte-bounded pool without bumping `gauge` yet so
+    /// the caller can release active-cache gauge bytes first (zero double-counting).
+    ///
+    /// Callers MUST forget `layout_ids` and `glyph_cache` entries for `rc` BEFORE calling this so
+    /// reusing the same `Rc` pointer address can never hit stale pointer-keyed cache entries.
     pub(super) fn push_rc_deferred(
         pool: &mut Option<Box<Self>>,
-        rc: Rc<Layout<Ink>>,
+        mut rc: Rc<Layout<Ink>>,
         cost: usize,
     ) -> bool {
         if cost == 0 || cost > RECYCLE_POOL_MAX_BYTES {
             return false;
         }
-        let Ok(mut layout) = Rc::try_unwrap(rc) else {
+        let Some(layout) = Rc::get_mut(&mut rc) else {
             return false;
         };
         layout.clear();
         pool.get_or_insert_with(|| Box::new(Self::new()))
-            .push_deferred(layout, cost);
+            .push_deferred(rc, cost);
         true
     }
 
     /// Unwraps an evicted single-owner `Rc<ParagraphLayout>`, forgets each exclusively owned
-    /// shaped paragraph's `LayoutId`, and recycles up to `RECYCLE_POOL_MAX_SLOTS` /
-    /// `RECYCLE_POOL_MAX_BYTES` of its single-owner inner `Layout<Ink>` buffers without bumping
-    /// `gauge` yet.
+    /// shaped paragraph's `LayoutId` and `GlyphCache` entries, and recycles up to
+    /// `RECYCLE_POOL_MAX_SLOTS` / `RECYCLE_POOL_MAX_BYTES` of its single-owner inner
+    /// `Rc<Layout<Ink>>` boxes without bumping `gauge` yet.
     pub(super) fn push_paragraph_deferred(
         pool: &mut Option<Box<Self>>,
         para: Rc<ParagraphLayout>,
         layout_ids: &mut crate::layout::id::LayoutIds,
+        glyph_cache: &mut crate::atlas::glyph_cache::GlyphCache,
     ) {
         let Ok(para_layout) = Rc::try_unwrap(para) else {
             return;
@@ -106,6 +110,7 @@ impl LayoutPool {
             }
             let retained = Self::take_owned_cap(pool, &p.layout);
             layout_ids.forget(&p.layout);
+            glyph_cache.forget_deferred(&p.layout);
             if count >= RECYCLE_POOL_MAX_SLOTS || budget == 0 {
                 continue;
             }
@@ -117,7 +122,7 @@ impl LayoutPool {
         }
     }
 
-    fn push_deferred(&mut self, layout: Layout<Ink>, cost: usize) {
+    fn push_deferred(&mut self, rc: Rc<Layout<Ink>>, cost: usize) {
         while self.slots.len() >= RECYCLE_POOL_MAX_SLOTS
             || self.bytes.saturating_add(cost) > RECYCLE_POOL_MAX_BYTES
         {
@@ -126,7 +131,7 @@ impl LayoutPool {
             };
             self.bytes = self.bytes.saturating_sub(dropped_cost);
         }
-        self.slots.push_back((layout, cost));
+        self.slots.push_back((rc, cost));
         self.bytes = self.bytes.saturating_add(cost);
     }
 
@@ -135,10 +140,10 @@ impl LayoutPool {
         self.gauge.set(self.bytes);
     }
 
-    /// Takes a pooled layout whose retained capacity estimate fits within
+    /// Takes a pooled `Rc<Layout<Ink>>` whose retained capacity estimate fits within
     /// `4 * want.max(RECYCLE_MIN_EST_BYTES)` so tiny labels never hijack oversized buffers,
-    /// returning `(layout, retained_capacity_bytes)`.
-    pub(super) fn take(&mut self, want: usize) -> Option<(Layout<Ink>, usize)> {
+    /// returning `(rc, retained_capacity_bytes)`.
+    pub(super) fn take(&mut self, want: usize) -> Option<(Rc<Layout<Ink>>, usize)> {
         if self.slots.is_empty() {
             return None;
         }
@@ -157,10 +162,10 @@ impl LayoutPool {
                     .max_by_key(|&(_, (_, c))| *c)
             })
             .map(|(i, _)| i)?;
-        let (layout, cap) = self.slots.swap_remove_front(idx)?;
+        let (rc, cap) = self.slots.swap_remove_front(idx)?;
         self.bytes = self.bytes.saturating_sub(cap);
         self.gauge.set(self.bytes);
-        Some((layout, cap))
+        Some((rc, cap))
     }
 
     #[inline]
@@ -203,6 +208,7 @@ impl Cache<Rc<Layout<Ink>>> {
         k: &u64,
         shapes: &mut ShapeIndex,
         layout_ids: &mut crate::layout::id::LayoutIds,
+        glyph_cache: &mut crate::atlas::glyph_cache::GlyphCache,
     ) -> bool {
         let Some(e) = self.map.remove(k) else {
             return false;
@@ -215,16 +221,23 @@ impl Cache<Rc<Layout<Ink>>> {
         self.bytes -= e.cost as u64;
         shapes.note_evicted(e.shape, *k);
         layout_ids.forget(&e.value);
+        if Rc::strong_count(&e.value) == 1 {
+            glyph_cache.forget_deferred(&e.value);
+        }
         self.tracker.with_mut(|tr| e.value.tracker_release(tr));
         LayoutPool::push_rc_deferred(&mut self.recycle, e.value, e.cost as usize);
         true
     }
 
     #[inline]
-    pub(super) fn finish_recycling_batch(&mut self) {
+    pub(super) fn finish_recycling_batch(
+        &mut self,
+        glyph_cache: &mut crate::atlas::glyph_cache::GlyphCache,
+    ) {
         self.prune_detached();
         self.sync_gauge();
         self.sync_recycled_gauge();
+        glyph_cache.sync_gauge();
     }
 
     pub(super) fn remove_recycling(
@@ -232,10 +245,12 @@ impl Cache<Rc<Layout<Ink>>> {
         k: &u64,
         shapes: &mut ShapeIndex,
         layout_ids: &mut crate::layout::id::LayoutIds,
+        glyph_cache: &mut crate::atlas::glyph_cache::GlyphCache,
     ) {
-        if self.remove_recycling_deferred(k, shapes, layout_ids) {
+        if self.remove_recycling_deferred(k, shapes, layout_ids, glyph_cache) {
             self.sync_gauge();
             self.sync_recycled_gauge();
+            glyph_cache.sync_gauge();
         }
     }
 
@@ -243,6 +258,7 @@ impl Cache<Rc<Layout<Ink>>> {
         &mut self,
         shapes: &mut ShapeIndex,
         layout_ids: &mut crate::layout::id::LayoutIds,
+        glyph_cache: &mut crate::atlas::glyph_cache::GlyphCache,
         recycle: bool,
         mut keep: impl FnMut(&u64, &mut Entry<Rc<Layout<Ink>>>) -> bool,
     ) {
@@ -270,6 +286,9 @@ impl Cache<Rc<Layout<Ink>>> {
                 }
                 shapes.note_evicted(e.shape, k);
                 layout_ids.forget(&e.value);
+                if Rc::strong_count(&e.value) == 1 {
+                    glyph_cache.forget_deferred(&e.value);
+                }
                 if let Some(tr) = tr.as_deref_mut() {
                     e.value.tracker_release(tr);
                 }
@@ -291,6 +310,7 @@ impl Cache<Rc<Layout<Ink>>> {
             if recycle {
                 self.sync_recycled_gauge();
             }
+            glyph_cache.sync_gauge();
         }
     }
 }
@@ -300,6 +320,7 @@ impl Cache<Rc<ParagraphLayout>> {
         &mut self,
         layouts: &mut Cache<Rc<Layout<Ink>>>,
         layout_ids: &mut crate::layout::id::LayoutIds,
+        glyph_cache: &mut crate::atlas::glyph_cache::GlyphCache,
         recycle: bool,
         mut keep: impl FnMut(&u64, &mut Entry<Rc<ParagraphLayout>>) -> bool,
     ) {
@@ -337,11 +358,16 @@ impl Cache<Rc<ParagraphLayout>> {
             return;
         }
         // Active paragraph gauge bytes are already released above before admitting recycled inner
-        // `Layout<Ink>` buffers into `LayoutPool` so `LAYOUTS_GAUGE` never double-counts.
+        // `Rc<Layout<Ink>>` boxes into `LayoutPool` so `LAYOUTS_GAUGE` never double-counts.
         self.sync_gauge();
         if recycle {
             for para in evicted {
-                LayoutPool::push_paragraph_deferred(&mut layouts.recycle, para, layout_ids);
+                LayoutPool::push_paragraph_deferred(
+                    &mut layouts.recycle,
+                    para,
+                    layout_ids,
+                    glyph_cache,
+                );
             }
             layouts.sync_recycled_gauge();
         } else {
@@ -351,11 +377,13 @@ impl Cache<Rc<ParagraphLayout>> {
                         if p.is_shaped() && Rc::strong_count(&p.layout) == 1 {
                             let _ = LayoutPool::take_owned_cap(&mut layouts.recycle, &p.layout);
                             layout_ids.forget(&p.layout);
+                            glyph_cache.forget_deferred(&p.layout);
                         }
                     }
                 }
             }
         }
+        glyph_cache.sync_gauge();
         self.prune_detached();
     }
 }

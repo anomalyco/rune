@@ -370,6 +370,12 @@ impl From<String> for TextStr {
                 drop(crate::edit::Wiped(s));
             }
             Self::EMPTY
+        } else if s.len() <= INLINE_CAP {
+            let inline = Self::Inline(InlineTextStr::from_short(s.as_str()));
+            if s.capacity() > 0 {
+                drop(crate::edit::Wiped(s));
+            }
+            inline
         } else if s.capacity() > s.len() {
             let boxed = crate::el::pool::alloc_exact_boxed_str(s.as_str());
             drop(crate::edit::Wiped(s));
@@ -419,7 +425,7 @@ impl From<TextStr> for String {
 /// Types that convert into [`TextStr`] for [`text`](crate::text()), [`rich`](crate::rich),
 /// [`rich_shared`](crate::rich_shared), and [`El::set_content`](crate::El::set_content).
 ///
-/// Short `&str` slices (`<= 22` UTF-8 bytes on 64-bit, `<= 10` on 32-bit), `Rc<str>`, `&Rc<str>`,
+/// Short `&str` slices and `String`s (`<= 22` UTF-8 bytes on 64-bit, `<= 10` on 32-bit), `Rc<str>`, `&Rc<str>`,
 /// `TextStr::Static`, and `char` convert without allocating on the heap.
 pub trait IntoTextStr {
     /// Converts `self` into a compact [`TextStr`].

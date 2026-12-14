@@ -94,6 +94,7 @@ impl TextSystem {
                                         &key,
                                         &mut self.shapes,
                                         &mut self.layout_ids,
+                                        &mut self.glyph_cache,
                                     )
                                 {
                                     evicted = true;
@@ -106,7 +107,7 @@ impl TextSystem {
                         }
                     }
                     if evicted {
-                        self.layouts.finish_recycling_batch();
+                        self.layouts.finish_recycling_batch(&mut self.glyph_cache);
                     }
                     used_direct = !desynced;
                 }
@@ -114,6 +115,7 @@ impl TextSystem {
                     self.layouts.retain_evicting(
                         &mut self.shapes,
                         &mut self.layout_ids,
+                        &mut self.glyph_cache,
                         true,
                         |_, e| e.used == g || !gone.contains(&e.shape),
                     );
@@ -133,6 +135,7 @@ impl TextSystem {
                 self.paragraphs.retain_evicting(
                     &mut self.layouts,
                     &mut self.layout_ids,
+                    &mut self.glyph_cache,
                     true,
                     |_, e| e.used == g || !gone.contains(&e.shape),
                 );
@@ -144,6 +147,7 @@ impl TextSystem {
             &mut self.paragraphs,
             &mut self.shapes,
             &mut self.layout_ids,
+            &mut self.glyph_cache,
             g,
             STALE_BYTES,
             None,
@@ -310,6 +314,7 @@ impl TextSystem {
                         &mut self.paragraphs,
                         &mut self.shapes,
                         &mut self.layout_ids,
+                        &mut self.glyph_cache,
                         g,
                         shared_budget,
                         Some(TRIM_MAX_AGE_COMMITS),
@@ -527,8 +532,12 @@ impl TextSystem {
             if total <= budget {
                 break;
             }
-            self.layouts
-                .remove_recycling(&k, &mut self.shapes, &mut self.layout_ids);
+            self.layouts.remove_recycling(
+                &k,
+                &mut self.shapes,
+                &mut self.layout_ids,
+                &mut self.glyph_cache,
+            );
             total -= cost;
         }
         if self.shapes.evict_debt() >= SHAPES_RETAIN_DEBT {

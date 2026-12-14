@@ -64,6 +64,8 @@ impl TextSystem {
             }),
             apple,
         };
+        cache.last_inks = key.inks;
+        cache.last_apple = key.apple;
         let frame = cache.frame;
         let (entry, before) = match cache.entries.entry(key) {
             std::collections::hash_map::Entry::Occupied(o) => {
@@ -71,7 +73,12 @@ impl TextSystem {
                 (o.into_mut(), size)
             }
             std::collections::hash_map::Entry::Vacant(v) => {
-                let mut e = take_spare(&mut cache.spare, &mut cache.spare_ring).unwrap_or_default();
+                let mut e = take_spare(
+                    &mut cache.spare,
+                    &mut cache.spare_ring,
+                    &mut cache.spare_ring_bytes,
+                )
+                .unwrap_or_default();
                 e.layout = Rc::downgrade(layout);
                 e.inks.clear();
                 e.inks.extend_from_slice(inks);
