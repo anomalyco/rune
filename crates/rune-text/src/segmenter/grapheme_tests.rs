@@ -5,7 +5,10 @@ use super::*;
 #[test]
 fn grapheme_indices_and_graphemes_match_uax29_edge_cases() {
     assert_eq!(graphemes("").collect::<Vec<_>>(), Vec::<&str>::new());
-    assert_eq!(grapheme_indices("").collect::<Vec<_>>(), Vec::<(usize, &str)>::new());
+    assert_eq!(
+        grapheme_indices("").collect::<Vec<_>>(),
+        Vec::<(usize, &str)>::new()
+    );
 
     let cases: &[(&str, &[&str])] = &[
         ("hello", &["h", "e", "l", "l", "o"]),
@@ -20,9 +23,13 @@ fn grapheme_indices_and_graphemes_match_uax29_edge_cases() {
         ("👍🏽1\u{FE0F}\u{20E3}", &["👍🏽", "1\u{FE0F}\u{20E3}"]),
         ("日本語テスト", &["日", "本", "語", "テ", "ス", "ト"]),
         ("한글", &["한", "글"]),
-        ("नमस्ते", &["न", "म", "स्", "ते"]),
+        // Under Unicode 15.1+ UAX #29 GB9c (Indic_Conjunct_Break), `स्` + `ते` joins via virama.
+        ("नमस्ते", &["न", "म", "स्ते"]),
         ("🏴󠁧󠁢󠁥󠁮󠁧󠁿a", &["🏴󠁧󠁢󠁥󠁮󠁧󠁿", "a"]),
-        ("ab\u{0600} cd \u{0301}ef", &["a", "b", "\u{0600} ", "c", "d", " \u{0301}", "e", "f"]),
+        (
+            "ab\u{0600} cd \u{0301}ef",
+            &["a", "b", "\u{0600} ", "c", "d", " \u{0301}", "e", "f"],
+        ),
     ];
 
     for &(input, expected) in cases {
@@ -31,7 +38,10 @@ fn grapheme_indices_and_graphemes_match_uax29_edge_cases() {
 
         let got_indices: Vec<(usize, &str)> = grapheme_indices(input).collect();
         let ref_indices: Vec<(usize, &str)> = input.grapheme_indices(true).collect();
-        assert_eq!(got_indices, ref_indices, "grapheme_indices mismatch vs reference for {input:?}");
+        assert_eq!(
+            got_indices, ref_indices,
+            "grapheme_indices mismatch vs reference for {input:?}"
+        );
     }
 }
 
@@ -52,6 +62,9 @@ fn prev_and_next_grapheme_boundary_round_trip() {
         "\r\n\u{0301}a",
         "\u{0600}\r\n\u{0301}",
         "日\r\n本\r\n語",
+        "👍🏽👍🏽👍🏽",
+        "👨‍👩‍👧‍👦👨‍👩‍👧‍👦",
+        "한글테스트",
     ];
 
     for sample in samples {
@@ -66,11 +79,17 @@ fn prev_and_next_grapheme_boundary_round_trip() {
         let mut cur = 0;
         while cur < sample.len() {
             let next = next_grapheme_boundary(sample, cur);
-            assert!(next > cur, "next_grapheme_boundary stalled at {cur} in {sample:?}");
+            assert!(
+                next > cur,
+                "next_grapheme_boundary stalled at {cur} in {sample:?}"
+            );
             forward.push(next);
             cur = next;
         }
-        assert_eq!(forward, expected_bounds, "forward walk mismatch for {sample:?}");
+        assert_eq!(
+            forward, expected_bounds,
+            "forward walk mismatch for {sample:?}"
+        );
         assert_eq!(next_grapheme_boundary(sample, sample.len()), sample.len());
 
         // Backward walk via prev_grapheme_boundary.
@@ -78,12 +97,18 @@ fn prev_and_next_grapheme_boundary_round_trip() {
         let mut cur = sample.len();
         while cur > 0 {
             let prev = prev_grapheme_boundary(sample, cur);
-            assert!(prev < cur, "prev_grapheme_boundary stalled at {cur} in {sample:?}");
+            assert!(
+                prev < cur,
+                "prev_grapheme_boundary stalled at {cur} in {sample:?}"
+            );
             backward.push(prev);
             cur = prev;
         }
         backward.reverse();
-        assert_eq!(backward, expected_bounds, "backward walk mismatch for {sample:?}");
+        assert_eq!(
+            backward, expected_bounds,
+            "backward walk mismatch for {sample:?}"
+        );
         assert_eq!(prev_grapheme_boundary(sample, 0), 0);
     }
 }
@@ -153,6 +178,10 @@ fn ceil_and_floor_grapheme_boundary_match_reference_at_every_byte() {
         "xx1\u{FE0F}\u{20E3}yy",
         "नमस्ते!",
         "🏴󠁧󠁢󠁥󠁮󠁧󠁿!",
+        "日本語テスト",
+        "👍🏽👍🏽👍🏽",
+        "👨‍👩‍👧‍👦👨‍👩‍👧‍👦",
+        "한글테스트",
     ];
 
     for sample in samples {
@@ -172,7 +201,19 @@ fn ceil_and_floor_grapheme_boundary_match_reference_at_every_byte() {
 }
 
 #[test]
-fn prev_grapheme_boundary_handles_mid_cluster_and_regional_indicator_runs() {
+fn next_and_prev_grapheme_boundary_match_whole_string_at_mid_cluster_offsets() {
+    // Mid-cluster flag pair: "🇺🇸🇯🇵" has whole-string boundaries [0, 8, 16].
+    // At byte 4 (between 🇺 and 🇸), next must advance to 8 (not 12 by re-pairing 🇸🇯).
+    let pair = "🇺🇸🇯🇵";
+    assert_eq!(next_grapheme_boundary(pair, 0), 8);
+    assert_eq!(next_grapheme_boundary(pair, 4), 8);
+    assert_eq!(next_grapheme_boundary(pair, 8), 16);
+    assert_eq!(next_grapheme_boundary(pair, 12), 16);
+    assert_eq!(prev_grapheme_boundary(pair, 4), 0);
+    assert_eq!(prev_grapheme_boundary(pair, 8), 0);
+    assert_eq!(prev_grapheme_boundary(pair, 12), 8);
+    assert_eq!(prev_grapheme_boundary(pair, 16), 8);
+
     // 5 consecutive regional indicators pair from the left: [🇺🇸][🇺🇸][🇺].
     let flags = "🇺🇸🇺🇸🇺";
     let ri_len = '🇺'.len_utf8();
@@ -180,18 +221,78 @@ fn prev_grapheme_boundary_handles_mid_cluster_and_regional_indicator_runs() {
     assert_eq!(prev_grapheme_boundary(flags, 4 * ri_len), 2 * ri_len);
     assert_eq!(prev_grapheme_boundary(flags, 2 * ri_len), 0);
 
-    // Mid-cluster offset (after base 'e' before combining acute '\u{0301}'):
-    let accented = "cafe\u{0301}";
-    let after_e = "cafe".len();
-    assert_eq!(floor_grapheme_boundary(accented, after_e), 3);
-    assert_eq!(ceil_grapheme_boundary(accented, after_e), accented.len());
-    // prev_grapheme_boundary at `after_e` returns the start of 'e' (matching `s[..at].grapheme_indices(true).next_back()`).
-    assert_eq!(prev_grapheme_boundary(accented, after_e), 3);
+    // Mid-cluster ZWJ family, Indic conjunct, and combining accent offsets match whole-string cuts.
+    for sample in ["🇺🇸🇯🇵", "👨‍👩‍👧‍👦!", "नमस्ते!", "cafe\u{0301}!", "a\r\nb"]
+    {
+        let bounds: Vec<usize> = sample
+            .grapheme_indices(true)
+            .map(|(i, _)| i)
+            .chain([sample.len()])
+            .collect();
+        for byte in 0..=sample.len() {
+            let expected_next = bounds
+                .iter()
+                .copied()
+                .find(|&b| b > byte)
+                .unwrap_or(sample.len());
+            assert_eq!(
+                next_grapheme_boundary(sample, byte),
+                expected_next,
+                "next_grapheme_boundary mismatch at byte {byte} in {sample:?}"
+            );
+            let expected_prev = bounds
+                .iter()
+                .copied()
+                .rev()
+                .find(|&b| b < byte.min(sample.len()))
+                .unwrap_or(0);
+            if sample.is_char_boundary(byte) {
+                assert_eq!(
+                    prev_grapheme_boundary(sample, byte),
+                    expected_prev,
+                    "prev_grapheme_boundary mismatch at byte {byte} in {sample:?}"
+                );
+            }
+        }
+    }
 }
 
 #[test]
-fn split_word_bound_indices_matches_uax29_non_complex() {
-    assert_eq!(split_word_bound_indices("").collect::<Vec<_>>(), Vec::<(usize, &str)>::new());
+fn unicode_safe_anchors_stay_o1_on_cjk_hangul_and_emoji_runs() {
+    let cjk = "日本語".repeat(1000);
+    let mid = cjk.len() / 2;
+    let mid = cjk.floor_char_boundary(mid);
+    // Anchor must land within 1 character of `mid`, never scanning back to 0 or forward to len.
+    let start = local_grapheme_context_start(&cjk, mid);
+    let end = local_grapheme_context_end(&cjk, mid);
+    assert!(
+        mid - start <= 4,
+        "CJK backward anchor scanned {} bytes",
+        mid - start
+    );
+    assert!(
+        end - mid <= 4,
+        "CJK forward anchor scanned {} bytes",
+        end - mid
+    );
+
+    let hangul = "한글".repeat(1000);
+    let h_mid = hangul.floor_char_boundary(hangul.len() / 2);
+    assert!(h_mid - local_grapheme_context_start(&hangul, h_mid) <= 4);
+    assert!(local_grapheme_context_end(&hangul, h_mid) - h_mid <= 4);
+
+    let skin_emoji = "👍🏽".repeat(1000);
+    let e_mid = skin_emoji.floor_char_boundary(skin_emoji.len() / 2);
+    assert!(e_mid - local_grapheme_context_start(&skin_emoji, e_mid) <= 12);
+    assert!(local_grapheme_context_end(&skin_emoji, e_mid) - e_mid <= 12);
+}
+
+#[test]
+fn split_word_bound_indices_matches_uax29_including_cjk() {
+    assert_eq!(
+        split_word_bound_indices("").collect::<Vec<_>>(),
+        Vec::<(usize, &str)>::new()
+    );
 
     let samples = [
         "hello world",
@@ -199,12 +300,31 @@ fn split_word_bound_indices_matches_uax29_non_complex() {
         "foo_bar 1,000.50 baz",
         "café résumé naïve",
         "🚀 hello world",
+        "👨‍👩‍👧‍👦 🇺🇸🇯🇵!",
         "  leading and trailing  ",
         "alpha\r\nbeta\ngamma",
+        // CJK ideographs segment per ideograph under pure UAX #29 WB999, matching unicode-segmentation.
+        "日本語",
+        "hello 世界 test",
+        "日本語、カタカナとひらがな！123円",
+        "שלום עולם \"בדיקה\" 'א'",
+        "a\u{0301}b\u{0301} c\u{200D}d",
+        "foo.bar:baz 1.5 1,000",
     ];
     for sample in samples {
         let got: Vec<(usize, &str)> = split_word_bound_indices(sample).collect();
         let expected: Vec<(usize, &str)> = sample.split_word_bound_indices().collect();
-        assert_eq!(got, expected, "split_word_bound_indices mismatch for {sample:?}");
+        assert_eq!(
+            got, expected,
+            "split_word_bound_indices mismatch for {sample:?}"
+        );
     }
+
+    // Explicit per-ideograph assertion for "日本語" and "hello 世界 test".
+    let jp: Vec<&str> = split_word_bound_indices("日本語").map(|(_, w)| w).collect();
+    assert_eq!(jp, vec!["日", "本", "語"]);
+    let mixed: Vec<&str> = split_word_bound_indices("hello 世界 test")
+        .map(|(_, w)| w)
+        .collect();
+    assert_eq!(mixed, vec!["hello", " ", "世", "界", " ", "test"]);
 }
