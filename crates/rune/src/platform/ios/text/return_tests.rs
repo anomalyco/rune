@@ -317,7 +317,11 @@ fn runtime_multiline_return_submits_by_default_and_honors_all_override_combinati
     let fx = h.step();
     assert_eq!(h.rt.state.edit.text, "Hi\n");
     assert_eq!(h.rt.state.submits, 1);
-    assert!(fx.is_empty(), "shadow doc matched speculative newline: {fx:?}");
+    // `rune-edit`'s paragraph-local `ime_text` window advances past the inserted '\n'
+    // (base_start = 3, text = ""), so reconcile shifts the shadow doc and notifies UIKit.
+    assert_eq!(fx, vec![SessionEffect::NotifyDocumentChanged { id }]);
+    assert_eq!(h.sessions.active().unwrap().doc.base_start(), 3);
+    assert_eq!(h.sessions.active().unwrap().doc.text(), "");
 
     // Combo 2: model=true, view=None -> Return inserts newline via model flag.
     h.rt.update(|s, _| {
@@ -330,7 +334,9 @@ fn runtime_multiline_return_submits_by_default_and_honors_all_override_combinati
     let fx = h.step();
     assert_eq!(h.rt.state.edit.text, "Hi\n\n");
     assert_eq!(h.rt.state.submits, 1);
-    assert!(fx.is_empty());
+    assert_eq!(fx, vec![SessionEffect::NotifyDocumentChanged { id }]);
+    assert_eq!(h.sessions.active().unwrap().doc.base_start(), 4);
+    assert_eq!(h.sessions.active().unwrap().doc.text(), "");
 
     // Combo 3: model=true, view=Some(false) -> view override forces submit without mutating model.
     h.rt.update(|s, _| s.view_nl_override = Some(false));
@@ -394,4 +400,57 @@ fn runtime_dynamic_enter_key_hint_composition_deferral_and_key_preview_intercept
         fx.contains(&SessionEffect::NotifyDocumentChanged { id }),
         "reconcile must notify UIKit when preview intercepted Return: {fx:?}"
     );
+}
+
+#[test]
+fn runtime_composition_a_b_a_trait_toggle_clears_stale_pending_reload() {
+    let mut h = Harness::new(ReturnState::default());
+    let id = h.focus();
+    assert_eq!(
+        h.sessions.active().unwrap().traits.return_key_type,
+        UI_RETURN_KEY_SEND
+    );
+    assert!(!h.sessions.active().unwrap().traits.return_inserts_newline);
+
+    // Start composing, toggle traits A -> B -> A before unmarking:
+    // both EnterKeyHint and return_inserts_newline change and revert to A.
+    h.send(id, |d| d.set_marked_text("か", (1, 0)));
+    h.step();
+
+    // A -> B while composing (deferred).
+    h.rt.update(|s, _| {
+        s.hint = Some(EnterKeyHint::Done);
+        s.view_nl_override = Some(true);
+    });
+    let fx_b = h.step();
+    assert!(
+        !fx_b.iter().any(|e| matches!(e, SessionEffect::ReloadTraits { .. })),
+        "A -> B during composition must defer ReloadTraits: {fx_b:?}"
+    );
+
+    // B -> A while still composing: must cancel pending B instead of leaving it queued.
+    h.rt.update(|s, _| {
+        s.hint = None;
+        s.view_nl_override = None;
+    });
+    let fx_a = h.step();
+    assert!(
+        !fx_a.iter().any(|e| matches!(e, SessionEffect::ReloadTraits { .. })),
+        "B -> A during composition must not reload: {fx_a:?}"
+    );
+
+    // Unmarking must NOT reload stale B traits!
+    let outcome = h.send(id, |d| d.unmark_text());
+    assert_eq!(
+        outcome.reload_traits, None,
+        "A -> B -> A revert during composition must not emit stale reload for B"
+    );
+    let fx_done = h.step();
+    assert!(
+        !fx_done.iter().any(|e| matches!(e, SessionEffect::ReloadTraits { .. })),
+        "post-unmark frame must not emit stale ReloadTraits: {fx_done:?}"
+    );
+    let traits = h.sessions.active().unwrap().traits;
+    assert_eq!(traits.return_key_type, UI_RETURN_KEY_SEND);
+    assert!(!traits.return_inserts_newline);
 }

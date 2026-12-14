@@ -308,15 +308,8 @@ impl SessionManager {
                     traits: next_traits,
                 });
             }
-        } else if !cur.doc.is_composing()
-            && let Some(pending) = cur.pending_traits.take()
-            && pending != cur.traits
-        {
-            cur.traits = pending;
-            out.effects.push(SessionEffect::ReloadTraits {
-                id: cur.id,
-                traits: pending,
-            });
+        } else {
+            cur.pending_traits = None;
         }
 
         if cur.dismissed && snapshot.field_tap {
