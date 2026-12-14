@@ -247,6 +247,7 @@ fn stack_unsettled_outside_row(
         || stack.width_hold != types::WidthHold::Off
         || stack.handoff.row().is_some()
         || !stack.runs.is_empty()
+        || stack.slides.has_other_row(rid)
     {
         return true;
     }
@@ -340,6 +341,7 @@ pub(in crate::runtime) fn project_in_tree(
                         let r_nested_d = stack.nested_deficits.get(&node_r.id).copied().unwrap_or(0.0);
                         if (f64::from(g.h) - f64::from(layout_h)).abs() > 0.5
                             || g.moving()
+                            || stack.slides.has_row(node_r.id)
                             || stack_unsettled_outside_row(nodes, c, node_r.id, stack, motion)
                             || (r_nested_d - list_own_d).abs() > 0.5
                             || stack.row_margin_unsettled(&node_r.id, g.h)
@@ -636,7 +638,7 @@ pub(in crate::runtime) fn project_prelayout(input: PrelayoutInput<'_>) -> Option
             ) || (r_nested_d - list_own_d).abs() > 0.5
                 || stack.row_margin_unsettled(&rid, g.h);
             if !(snap_change || snap_resized_fold) {
-                if g.moving() || outer_other_unsettled {
+                if g.moving() || stack.slides.has_row(rid) || outer_other_unsettled {
                     unsettled = true;
                     non_height_diff_unsettled = true;
                 } else if row_height_diff {

@@ -279,14 +279,17 @@ impl RuntimeCore {
                         break;
                     }
                     if !pn.virtual_list() {
-                        let style = self.commit.layout.style(pn.taffy);
-                        let vertical = match style.display() {
-                            taffy::style::Display::Flex => {
-                                style.flex_direction() == taffy::style::FlexDirection::Column
-                            }
-                            taffy::style::Display::Block => true,
-                            _ => false,
-                        };
+                        let vertical = self
+                            .commit
+                            .layout
+                            .mounted_style(pn.id.0, pn.taffy)
+                            .is_some_and(|style| match style.display() {
+                                taffy::style::Display::Flex => {
+                                    style.flex_direction() == taffy::style::FlexDirection::Column
+                                }
+                                taffy::style::Display::Block => true,
+                                _ => false,
+                            });
                         if vertical
                             && !stack_order[stack_count..].iter().any(|&(existing, _)| existing == p)
                         {
@@ -393,9 +396,30 @@ impl RuntimeCore {
                     if any_row_unsettled
                         && let Some(&frozen) = self.motion.ride_dy.get(&id)
                     {
-                        self.paint.row_dy[i] += frozen;
-                        if !self.paint.row_dy_exact.is_empty() {
-                            self.paint.row_dy_exact[i] += f64::from(frozen);
+                        let mut anc_dy = 0.0f64;
+                        let mut cur = self.tree.nodes[i].parent();
+                        while let Some(anc) = cur {
+                            if self.tree.nodes[anc].scroll.is_some()
+                                || (self.paint.row_h[anc] >= 0.0
+                                    && self.tree.nodes[anc].growth.is_none()
+                                    && !self.tree.nodes[anc].cold.get().is_some_and(|c| c.ride_bottom == Some(RowBottom::Stretch)))
+                            {
+                                break;
+                            }
+                            anc_dy += if !self.paint.row_dy_exact.is_empty() {
+                                self.paint.row_dy_exact_at(anc)
+                            } else {
+                                f64::from(self.paint.row_dy_at(anc))
+                            };
+                            cur = self.tree.nodes[anc].parent();
+                        }
+                        let rem64 = f64::from(frozen) - anc_dy;
+                        let rem = rem64 as f32;
+                        if rem.abs() > 1e-4 {
+                            self.paint.row_dy[i] += rem;
+                            if !self.paint.row_dy_exact.is_empty() {
+                                self.paint.row_dy_exact[i] += rem64;
+                            }
                         }
                     }
                     continue;
@@ -438,9 +462,9 @@ impl RuntimeCore {
                             } else {
                                 (layout_h - deficit).max(0.0)
                             };
-                            let shift64 = (f64::from(self.paint.row_h[anc]) - f64::from(effective_layout_h))
-                                .max(f64::from((min_top - local_y).min(0.0)))
-                                - carried_dy;
+                            let total_shift64 = (f64::from(self.paint.row_h[anc]) - f64::from(effective_layout_h))
+                                .max(f64::from((min_top - local_y).min(0.0)));
+                            let shift64 = total_shift64 - carried_dy;
                             let shift = shift64 as f32;
                             if shift.abs() > 1e-4 {
                                 self.paint.row_dy[i] += shift;
@@ -448,7 +472,9 @@ impl RuntimeCore {
                                     self.paint.ensure_row_phases(n_nodes);
                                     self.paint.row_dy_exact[i] += shift64;
                                 }
-                                applied = shift;
+                            }
+                            if total_shift64.abs() > 1e-4 {
+                                applied = total_shift64 as f32;
                             }
                         }
                         break;
@@ -520,26 +546,34 @@ impl RuntimeCore {
 
     /// Aggregate causal pinned-growth phase (`pinned_lead + sum(pinned_after)`) across top-most
     /// live in-flow vertical growth stacks at or under `root`, stopping at nested scrollports,
-    /// non-growth virtual lists, and exiting subtrees.
+    /// non-growth virtual lists, and exiting subtrees. Vertical containers sum child phases while
+    /// horizontal/parallel containers pick the tallest live in-flow child's phase (breaking ties
+    /// by larger magnitude) so side-by-side stacks never double-count.
     fn subtree_pinned_after_delta(&self, root: usize) -> f64 {
-        fn skip_subtree(nodes: &[Node], idx: usize) -> usize {
+        fn skip_subtree(nodes: &[Node], idx: usize, limit: usize) -> usize {
             let mut end = idx + 1;
-            while end < nodes.len() && nodes[end].parent().is_some_and(|p| p >= idx) {
+            while end < limit && nodes[end].parent().is_some_and(|p| p >= idx) {
                 end += 1;
             }
             end
         }
-        let nodes = &self.tree.nodes;
-        if self.motion.stacks.is_empty() || root >= nodes.len() {
-            return 0.0;
+        fn stacks_vertically(taffy: &LayoutEngine, node: &Node) -> bool {
+            taffy
+                .mounted_style(node.id.0, node.taffy)
+                .is_some_and(|style| match style.display() {
+                    taffy::style::Display::Flex => matches!(
+                        style.flex_direction(),
+                        taffy::style::FlexDirection::Column | taffy::style::FlexDirection::ColumnReverse
+                    ),
+                    taffy::style::Display::Block => true,
+                    _ => false,
+                })
         }
-        let mut sum = 0.0f64;
-        let mut k = root;
-        let limit = skip_subtree(nodes, root);
-        while k < limit {
-            let node = &nodes[k];
+        fn visit(core: &RuntimeCore, idx: usize, limit: usize) -> (f64, usize) {
+            let nodes = &core.tree.nodes;
+            let node = &nodes[idx];
             let non_growth_virtual = node.virtual_list()
-                && !self
+                && !core
                     .commit
                     .virtuals
                     .get(node.path.as_str())
@@ -547,21 +581,49 @@ impl RuntimeCore {
             if !node.in_flow()
                 || node.scroll.is_some()
                 || non_growth_virtual
-                || self.is_exiting(node.id)
+                || core.is_exiting(node.id)
             {
-                k = skip_subtree(nodes, k);
-                continue;
+                return (0.0, skip_subtree(nodes, idx, limit));
             }
             if node.growth.is_some()
-                && let Some(stack) = self.motion.stacks.get(&node.id)
+                && let Some(stack) = core.motion.stacks.get(&node.id)
             {
-                sum += stack.pinned_lead + stack.pinned_after.values().copied().sum::<f64>();
-                k = skip_subtree(nodes, k);
-                continue;
+                let phase = stack.pinned_lead + stack.pinned_after.values().copied().sum::<f64>();
+                return (phase, skip_subtree(nodes, idx, limit));
             }
-            k += 1;
+            let vertical = stacks_vertically(&core.commit.layout, node);
+            let mut sum = 0.0f64;
+            let mut best_h = -1.0f64;
+            let mut best_phase = 0.0f64;
+            let mut k = idx + 1;
+            while k < limit && nodes[k].parent().is_some_and(|p| p >= idx) {
+                let child = &nodes[k];
+                let in_flow_live = child.in_flow() && !core.is_exiting(child.id);
+                let child_h = if !vertical && in_flow_live {
+                    f64::from((child.target[3] - child.target[1]).max(0.0))
+                } else {
+                    0.0
+                };
+                let (phase, next_k) = visit(core, k, limit);
+                if vertical {
+                    sum += phase;
+                } else if in_flow_live
+                    && (child_h > best_h + 1e-4
+                        || ((child_h - best_h).abs() <= 1e-4 && phase.abs() > best_phase.abs()))
+                {
+                    best_h = child_h;
+                    best_phase = phase;
+                }
+                k = next_k;
+            }
+            (if vertical { sum } else { best_phase }, k)
         }
-        sum
+        let nodes = &self.tree.nodes;
+        if self.motion.stacks.is_empty() || root >= nodes.len() {
+            return 0.0;
+        }
+        let limit = skip_subtree(nodes, root, nodes.len());
+        visit(self, root, limit).0
     }
 
     /// Something inside row `ri` is leaving. Leaving nodes follow the ones that stay, so they
