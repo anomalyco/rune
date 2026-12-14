@@ -472,8 +472,9 @@ impl FileWatcher {
         let mut next_non_rec = Vec::with_capacity(desired_non_rec.len());
         let mut failed = false;
 
-        if let Some(watcher) = guard.watcher.as_mut() {
-            for old in &guard.watched_recursive {
+        let inner = &mut *guard;
+        if let Some(watcher) = inner.watcher.as_mut() {
+            for old in &inner.watched_recursive {
                 if !old.is_dir() || !desired_rec.contains(old) {
                     watcher.unwatch(old).ok();
                 }
@@ -496,7 +497,7 @@ impl FileWatcher {
                     if !dir.is_dir() {
                         continue;
                     }
-                    if !guard.watched_non_recursive.contains(dir)
+                    if !inner.watched_non_recursive.contains(dir)
                         && watcher.watch(dir, RecursiveMode::NonRecursive).is_err()
                         && dir.is_dir()
                     {
