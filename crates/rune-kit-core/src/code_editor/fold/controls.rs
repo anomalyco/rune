@@ -4,7 +4,7 @@
 
 use std::rc::Rc;
 
-use rune::{Cursor, El, StateAccess, TextStyle, Tx, TxHandler, el, icon};
+use rune::{Cursor, El, MotionIntent, Spring, StateAccess, TextStyle, Tx, TxHandler, el, icon};
 
 use crate::Kit;
 
@@ -104,6 +104,8 @@ pub(in crate::code_editor) fn build_fold_controls(
             .size(FOLD_LANE_WIDTH, m.height)
             .center()
             .radius(k.radius_xs().min(2.0))
+            .motion(Spring::NONE)
+            .motion_intent(MotionIntent::STEP)
             .child(icon(glyph, glyph_size).color(tint).a11y_hidden());
         if !disabled && let Some(cb) = on_toggle {
             let cb = cb.clone();

@@ -378,7 +378,9 @@ pub(super) fn attach_layout_observer(
             if let Some(handle) = &layout_handle {
                 handle.record_text_rect(rect, !changed);
             }
-            if !changed {
+            if changed {
+                tx.instant();
+            } else {
                 tx.live_only();
             }
         })

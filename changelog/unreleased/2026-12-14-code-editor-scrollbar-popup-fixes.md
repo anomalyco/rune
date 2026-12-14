@@ -1,0 +1,1 @@
+- Fix `code_editor` wrap-width refinement and pinned fold/gutter motion stepping, skip pixel-snapping hidden zero-height `popup_list` empty rows during fractional shifts, and avoid jumping scroll offset when grabbing a scroll bar thumb.

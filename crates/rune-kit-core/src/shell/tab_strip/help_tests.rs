@@ -378,7 +378,7 @@ fn explicit_help_overrides_without_shadowing_and_empty_suppresses() {
     assert_eq!(hover_tip(&mut rt, cmx, cmy), None);
 
     // Vertical two-line explicit help skips both title and subtitle automatic help.
-    let vc_title = child_by_suffix(&rt, "t-v-custom", "/hovered/label");
+    let vc_title = child_by_suffix(&rt, "t-v-custom", "/label");
     let vc_sub = child_by_suffix(&rt, "t-v-custom", "/subtitle");
     assert!(vc_title.text_cut && vc_sub.text_cut);
     assert_eq!(vc_title.help, None);
@@ -386,7 +386,7 @@ fn explicit_help_overrides_without_shadowing_and_empty_suppresses() {
     assert_eq!(hover_tip(&mut rt, center(vc_title.rect).0, center(vc_title.rect).1).as_deref(), Some("/abs/file.rs"));
     assert_eq!(hover_tip(&mut rt, center(vc_sub.rect).0, center(vc_sub.rect).1).as_deref(), Some("/abs/file.rs"));
 
-    let vm_title = child_by_suffix(&rt, "t-v-muted", "/hovered/label");
+    let vm_title = child_by_suffix(&rt, "t-v-muted", "/label");
     let vm_sub = child_by_suffix(&rt, "t-v-muted", "/subtitle");
     assert_eq!(hover_tip(&mut rt, center(vm_title.rect).0, center(vm_title.rect).1), None);
     assert_eq!(hover_tip(&mut rt, center(vm_sub.rect).0, center(vm_sub.rect).1), None);
@@ -477,11 +477,11 @@ fn strip_toggle_and_inline_editor_suppress_auto_help_and_lazy_tabs_match() {
     // `help_when_truncated(false)` suppresses automatic tooltips across densities while preserving explicit `.help(...)`.
     let (opx, opy) = center(elem_by_key(&rt, "t-off-pin").rect);
     assert_eq!(hover_tip(&mut rt, opx, opy), None);
-    let off_lbl = child_by_suffix(&rt, "t-off-long", "/hovered/label");
+    let off_lbl = child_by_suffix(&rt, "t-off-long", "/label");
     assert_eq!(hover_tip(&mut rt, center(off_lbl.rect).0, center(off_lbl.rect).1), None);
     let (ocx, ocy) = center(elem_by_key(&rt, "t-off-compact").rect);
     assert_eq!(hover_tip(&mut rt, ocx, ocy), None);
-    let exp_lbl = child_by_suffix(&rt, "t-off-explicit", "/hovered/label");
+    let exp_lbl = child_by_suffix(&rt, "t-off-explicit", "/label");
     assert_eq!(hover_tip(&mut rt, center(exp_lbl.rect).0, center(exp_lbl.rect).1).as_deref(), Some("Still shown"));
 
     // Inline editor suppresses automatic tooltips on Compact slot and vertical subtitle.
