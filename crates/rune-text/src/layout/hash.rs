@@ -62,8 +62,16 @@ impl Hasher for KeyHasher {
             let w1 = read_u64_le(chunk, 8);
             let w2 = read_u64_le(chunk, 16);
             let w3 = read_u64_le(chunk, 24);
-            s0 = folded_mul(s0 ^ w0, HASH_K2 ^ w1).wrapping_add(w0 ^ w1);
-            s1 = folded_mul(s1 ^ w2, HASH_K3 ^ w3).wrapping_add(w2 ^ w3);
+            let f0 = folded_mul(s0 ^ w0, w1.wrapping_add(HASH_K2));
+            let f1 = folded_mul(s1 ^ w2, w3.wrapping_add(HASH_K3));
+            s0 = s0
+                .rotate_left(27)
+                .wrapping_add(w0.wrapping_add(w1.rotate_left(13)))
+                ^ f0;
+            s1 = s1
+                .rotate_left(31)
+                .wrapping_add(w2.wrapping_add(w3.rotate_left(17)))
+                ^ f1;
         }
         let rem = chunks.remainder();
         let rlen = rem.len();
@@ -72,24 +80,34 @@ impl Hasher for KeyHasher {
             let w1 = read_u64_le(rem, 8);
             let w2 = read_u64_le(rem, rlen - 16);
             let w3 = read_u64_le(rem, rlen - 8);
-            s0 = folded_mul(s0 ^ w0, HASH_K2 ^ w1).wrapping_add(w0 ^ w1);
-            s1 = folded_mul(s1 ^ w2, HASH_K3 ^ w3).wrapping_add(w2 ^ w3);
+            let f0 = folded_mul(s0 ^ w0, w1.wrapping_add(HASH_K2));
+            let f1 = folded_mul(s1 ^ w2, w3.wrapping_add(HASH_K3));
+            s0 = s0
+                .rotate_left(27)
+                .wrapping_add(w0.wrapping_add(w1.rotate_left(13)))
+                ^ f0;
+            s1 = s1
+                .rotate_left(31)
+                .wrapping_add(w2.wrapping_add(w3.rotate_left(17)))
+                ^ f1;
         } else if rlen >= 8 {
             let t0 = read_u64_le(rem, 0);
             let t1 = read_u64_le(rem, rlen - 8);
-            s0 = folded_mul(s0 ^ t0, HASH_K2).wrapping_add(t0);
-            s1 = folded_mul(s1 ^ t1, HASH_K3).wrapping_add(t1);
+            s0 = s0.rotate_left(27).wrapping_add(t0) ^ folded_mul(s0 ^ t0, HASH_K2);
+            s1 = s1.rotate_left(31).wrapping_add(t1) ^ folded_mul(s1 ^ t1, HASH_K3);
         } else if rlen >= 4 {
             let t0 = (read_u32_le(rem, 0) as u64) | ((read_u32_le(rem, rlen - 4) as u64) << 32);
-            s0 = folded_mul(s0 ^ t0, HASH_K2).wrapping_add(t0);
+            s0 = s0.rotate_left(27).wrapping_add(t0) ^ folded_mul(s0 ^ t0, HASH_K2);
         } else if !rem.is_empty() {
             let t0 = (rem[0] as u64)
                 | ((rem[rlen >> 1] as u64) << 8)
                 | ((rem[rlen - 1] as u64) << 16);
-            s0 = folded_mul(s0 ^ t0, HASH_K2).wrapping_add(t0);
+            s0 = s0.rotate_left(27).wrapping_add(t0) ^ folded_mul(s0 ^ t0, HASH_K2);
         }
         let len = bytes.len() as u64;
-        self.0 = mix64(folded_mul(s0 ^ len, s1 ^ SEED) ^ s0.wrapping_add(s1));
+        self.0 = mix64(
+            folded_mul(s0 ^ len, s1.wrapping_add(SEED)) ^ s0.rotate_left(19).wrapping_add(s1),
+        );
     }
     #[inline(always)]
     fn write_u8(&mut self, i: u8) { self.write_u64(i as u64) }

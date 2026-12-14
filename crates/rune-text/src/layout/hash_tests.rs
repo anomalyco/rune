@@ -3,7 +3,7 @@ use std::hash::Hasher;
 
 use rune_core::tok::TextStyle;
 
-use super::{KeyHasher, text_hash};
+use super::{HASH_K0, HASH_K1, HASH_K2, HASH_K3, KeyHasher, text_hash};
 
 fn hash_slice(bytes: &[u8]) -> u64 {
     let mut h = KeyHasher::default();
@@ -88,5 +88,95 @@ fn key_hasher_distinguishes_zero_lengths_write_boundaries_and_text_hashes() {
             bytes[pos] = b'a';
             assert_ne!(alt, base, "text_hash missed edit at pos={pos} in len={len} string");
         }
+    }
+}
+#[test]
+fn key_hasher_resists_operand_swap_lane_swap_and_zero_trap_collisions() {
+    // Regression check for the symmetric operand-swap ASCII counterexample.
+    let mut padded_a = [b' '; 48];
+    padded_a[..9].copy_from_slice(b"Line 244:");
+    padded_a[32..48].copy_from_slice(b"dAPdAaPpdAPdAaPp");
+    let mut padded_b = [b' '; 48];
+    padded_b[..9].copy_from_slice(b"Line 244:");
+    padded_b[32..48].copy_from_slice(b"X5596463X5596463");
+    let direct_b = b"X5596463X55964630123456789abcdef";
+    let direct_a = b"dAPdAaPpdAPdAaPp0123456789abcdef";
+    let sample_hashes: HashSet<u64> = [
+        hash_slice(&padded_a),
+        hash_slice(&padded_b),
+        hash_slice(direct_a),
+        hash_slice(direct_b),
+    ]
+    .into_iter()
+    .collect();
+    assert_eq!(sample_hashes.len(), 4, "symmetric ASCII counterexamples must produce distinct hashes");
+
+    // Algebraic attacks on 32-byte chunks: swapping multiplication factors, swapping the two
+    // 16-byte halves, and forcing zero-product operands must never collide.
+    let init_s0 = HASH_K0;
+    let init_s1 = HASH_K1;
+    for i in 0..64u64 {
+        let w0 = i.wrapping_mul(0x9e37_79b9_7f4a_7c15).wrapping_add(7);
+        let w1 = i.wrapping_mul(0xbf58_476d_1ce4_e5b9).wrapping_add(11);
+        let w2 = i.wrapping_mul(0x94d0_49bb_1331_11eb).wrapping_add(13);
+        let w3 = i.wrapping_mul(0xa076_1d64_78bd_642f).wrapping_add(17);
+
+        let pack = |a: u64, b: u64, c: u64, d: u64| {
+            let mut out = [0u8; 32];
+            out[0..8].copy_from_slice(&a.to_le_bytes());
+            out[8..16].copy_from_slice(&b.to_le_bytes());
+            out[16..24].copy_from_slice(&c.to_le_bytes());
+            out[24..32].copy_from_slice(&d.to_le_bytes());
+            out
+        };
+
+        let base = hash_slice(&pack(w0, w1, w2, w3));
+
+        // Swap the two factors of lane 0's folded_mul so the 128-bit product is identical.
+        let w0_swap = init_s0 ^ w1.wrapping_add(HASH_K2);
+        let w1_swap = (init_s0 ^ w0).wrapping_sub(HASH_K2);
+        if (w0_swap, w1_swap) != (w0, w1) {
+            assert_ne!(
+                hash_slice(&pack(w0_swap, w1_swap, w2, w3)),
+                base,
+                "lane-0 factor swap collided at i={i}"
+            );
+        }
+
+        // Swap the two factors of lane 1's folded_mul.
+        let w2_swap = init_s1 ^ w3.wrapping_add(HASH_K3);
+        let w3_swap = (init_s1 ^ w2).wrapping_sub(HASH_K3);
+        if (w2_swap, w3_swap) != (w2, w3) {
+            assert_ne!(
+                hash_slice(&pack(w0, w1, w2_swap, w3_swap)),
+                base,
+                "lane-1 factor swap collided at i={i}"
+            );
+        }
+
+        // Swap old XOR-salted factors and swap 16-byte halves.
+        assert_ne!(
+            hash_slice(&pack(w1 ^ init_s0 ^ HASH_K2, w0 ^ init_s0 ^ HASH_K2, w2, w3)),
+            base,
+            "XOR-salted swap collided at i={i}"
+        );
+        assert_ne!(
+            hash_slice(&pack(w2, w3, w0, w1)),
+            base,
+            "16-byte half swap collided at i={i}"
+        );
+
+        // Zero-trap: force f0 == 0 via w0 == init_s0 or w1 == -HASH_K2 and verify the other lane still changes hash.
+        assert_ne!(
+            hash_slice(&pack(init_s0, w1, w2, w3)),
+            hash_slice(&pack(init_s0, w1 ^ 1, w2, w3)),
+            "zero-trap on w0 masked w1 change at i={i}"
+        );
+        let neg_k2 = 0u64.wrapping_sub(HASH_K2);
+        assert_ne!(
+            hash_slice(&pack(w0, neg_k2, w2, w3)),
+            hash_slice(&pack(w0 ^ 1, neg_k2, w2, w3)),
+            "zero-trap on w1 masked w0 change at i={i}"
+        );
     }
 }

@@ -758,29 +758,28 @@ fn direct_move_line_and_hit_line_middle_match_reference_across_ltr_rtl_wrapped_a
     //    indented, and mixed-bidi lines.
     let ltr_multi = "alpha beta\n\ngamma delta\n";
     let wrapped = "one two three four five six seven eight nine ten eleven twelve";
-    let mixed = "Hello مرحبا 123\nو123 world\nend line";
-    let quoted_text = "Quoted first line\nQuoted second line\nQuoted third line";
+    let mixed = "Hello مرحبا 123\nو123 world\nend line\n";
+    let quoted_text = "Quoted first line\nQuoted second line\nQuoted third line\n";
     let cases = [
-        ("ltr_multi", layout(&mut ts, ltr_multi, Some(600.0)), ltr_multi.len()),
-        ("wrapped", layout(&mut ts, wrapped, Some(160.0)), wrapped.len()),
-        ("mixed", layout(&mut ts, mixed, Some(600.0)), mixed.len()),
+        ("ltr_multi", layout(&mut ts, ltr_multi, Some(600.0))),
+        ("wrapped", layout(&mut ts, wrapped, Some(160.0))),
+        ("mixed", layout(&mut ts, mixed, Some(600.0))),
         (
             "quoted",
             ts.layout_blocks(
                 quoted_text,
                 &[],
-                &[Block::Quote, Block::Quote, Block::Quote],
+                &[Block::Quote, Block::Quote, Block::Quote, Block::Quote],
                 &[],
                 style,
                 2.0,
                 Some(600.0),
                 Alignment::Start,
             ),
-            quoted_text.len(),
         ),
     ];
 
-    for (label, l, text_len) in &cases {
+    for (label, l) in &cases {
         assert!(l.len() >= 2, "{label} must span multiple lines");
         let max_x = l.full_width().max(l.width()) + 40.0;
         for idx in 0..l.len() {
@@ -791,20 +790,18 @@ fn direct_move_line_and_hit_line_middle_match_reference_across_ltr_rtl_wrapped_a
                 let direct = hit_line_middle(l, idx, x).expect("valid line index");
                 let reference = cursor_from_point(l, x, mid_y);
                 assert_eq!(
-                    direct.index(),
-                    reference.index(),
-                    "{label} line={idx} x={x:.2}: index mismatch direct={direct:?} ref={reference:?}"
+                    (direct.index(), direct.affinity()),
+                    (reference.index(), reference.affinity()),
+                    "{label} line={idx} x={x:.2}: cursor mismatch direct={direct:?} ref={reference:?}"
                 );
-                if direct.index() < *text_len {
-                    assert_eq!(
-                        direct.affinity(),
-                        reference.affinity(),
-                        "{label} line={idx} x={x:.2}: affinity mismatch direct={direct:?} ref={reference:?}"
-                    );
-                }
             }
         }
     }
+
+    // Trailing empty line strictly preserves Parley's EOF Downstream affinity via move_line_strict.
+    let (eof_b, eof_aff, _) =
+        move_line_strict(&cases[0].1, 13, Affinity::Downstream, true, None).expect("move to trailing empty line");
+    assert_eq!((eof_b, eof_aff), (ltr_multi.len(), Affinity::Downstream));
 
     // 2. move_line walks every explicit-newline line (including blank and trailing empty line)
     //    down and back up while preserving goal_x bit-for-bit, clamping to byte 0 at line 0.
@@ -905,4 +902,51 @@ fn direct_move_line_and_hit_line_middle_match_reference_across_ltr_rtl_wrapped_a
         move_line_strict(&rwl, r_dn_b, r_dn_aff, false, Some(r_gx)).expect("RTL wrapped up");
     assert_eq!(r_gx2.to_bits(), r_gx.to_bits());
     assert_eq!(line_for_cursor(&rwl, r_up_b, r_up_aff).unwrap().0, 0);
+}
+#[test]
+fn midpoint_rounding_and_pill_caret_width_match_original_arithmetic() {
+    // Pin the exact `x - cx <= adv * 0.5` rounding boundary where `x <= cx + adv * 0.5` differs.
+    assert!(
+        !cluster_leading_half(102.550003f32, 100.0f32, 5.1f32),
+        "x - cx (= 2.550003) > adv * 0.5 (= 2.55) must pick the trailing half"
+    );
+    assert!(
+        cluster_leading_half(102.549995f32, 100.0f32, 5.1f32),
+        "strictly left of midpoint must pick the leading half"
+    );
+
+    // Pin exact pill-caret width preservation: `w = (x + size) as f64 - x as f64`, `x1 = px as f64 + w`.
+    let mut ts = TextSystem::default();
+    let style = TextStyle::new(14.0, 400.0);
+    let body = "ask @reviewer now";
+    let pills = [PillChip {
+        start: 4,
+        end: 13,
+        icon: None,
+        icon_anim_rate: None,
+        icon_playback: None,
+        image: None,
+        bg: None,
+        fg: None,
+        ring: None,
+        radius: None,
+        pad_x: None,
+        margin_x: None,
+        bare: None,
+    }];
+    let l = ts.layout_blocks_inner(body, &[], &[], &pills, style, 1.5, None, Alignment::Start, false, false);
+    let size = 1.7f32;
+    for (byte, aff) in [(4usize, Affinity::Downstream), (13usize, Affinity::Upstream)] {
+        let cur = Cursor::from_byte_index(&l, byte, aff);
+        let (_, line) = line_for_cursor(&l, cur.index(), cur.affinity()).unwrap();
+        let clusters = line_clusters(&line);
+        let orig_x = primary_x_on_line(&clusters, l.is_rtl(), &line, cur.index());
+        let px = pill_edge(&l, &line, cur.index()).expect("pill edge present");
+        let w = (orig_x + size) as f64 - orig_x as f64;
+        let expected_x0 = px as f64;
+        let expected_x1 = expected_x0 + w;
+        let got = cursor_geometry(&cur, &l, size);
+        assert_eq!(got.x0.to_bits(), expected_x0.to_bits(), "pill caret x0 mismatch at byte {byte}");
+        assert_eq!(got.x1.to_bits(), expected_x1.to_bits(), "pill caret x1 width rounding mismatch at byte {byte}");
+    }
 }

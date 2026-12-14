@@ -200,18 +200,21 @@ fn primary_x_unidirectional(line: &parley::Line<'_, Ink>, base_rtl: bool, at: us
     })
 }
 
-/// Caret x on `line` at byte `at`, using the zero-allocation unidirectional scan when every run
-/// matches `layout.is_rtl()` and moving carets outside pill chips when inline boxes exist.
+/// Primary caret x on `line` at byte `at`, using the zero-allocation unidirectional scan when
+/// every run matches `layout.is_rtl()`.
 #[inline]
-fn caret_x_on_line(layout: &Layout<Ink>, line: &parley::Line<'_, Ink>, at: usize) -> f32 {
-    if let Some(px) = pill_edge(layout, line, at) {
-        return px;
-    }
+fn primary_x(layout: &Layout<Ink>, line: &parley::Line<'_, Ink>, at: usize) -> f32 {
     let base_rtl = layout.is_rtl();
     primary_x_unidirectional(line, base_rtl, at).unwrap_or_else(|| {
         let clusters = line_clusters(line);
         primary_x_on_line(&clusters, base_rtl, line, at)
     })
+}
+
+/// Caret x on `line` at byte `at`, moving carets outside pill chips when inline boxes exist.
+#[inline]
+fn caret_x_on_line(layout: &Layout<Ink>, line: &parley::Line<'_, Ink>, at: usize) -> f32 {
+    pill_edge(layout, line, at).unwrap_or_else(|| primary_x(layout, line, at))
 }
 
 pub(super) fn line_stops(clusters: &[VisCluster], base_rtl: bool, line: &parley::Line<'_, Ink>) -> Vec<(usize, f32)> {
@@ -253,8 +256,15 @@ pub fn cursor_geometry(cursor: &parley::editing::Cursor, layout: &Layout<Ink>, s
     let at = cursor.index();
     let Some((_, line)) = line_for_cursor(layout, at, cursor.affinity()) else { return parley::BoundingBox::default(); };
     let (y0, y1) = line_vertical_bounds(line.metrics());
-    let x = caret_x_on_line(layout, &line, at);
-    parley::BoundingBox::new(x as f64, y0, (x + size) as f64, y1)
+    let x = primary_x(layout, &line, at);
+    let mut bb = parley::BoundingBox::new(x as f64, y0, (x + size) as f64, y1);
+    // Parley puts a caret at a pill's edge against its label, inside the chip: move it outside.
+    if let Some(px) = pill_edge(layout, &line, at) {
+        let w = bb.x1 - bb.x0;
+        bb.x0 = px as f64;
+        bb.x1 = bb.x0 + w;
+    }
+    bb
 }
 
 /// The x just outside the pill chip whose label starts or ends at byte `at`, on `line`: after
@@ -359,12 +369,24 @@ pub(crate) fn cursor_from_point_in_lines(layout: &Layout<Ink>, lines: std::ops::
     cursor_from_point_on_line(layout, line_ix, line, x)
 }
 
+/// True when `x` falls in the leading (left) half of a cluster spanning `[cx, cx + adv]`.
+/// Uses `x - cx <= adv * 0.5` to preserve exact `f32` midpoint rounding.
+#[inline]
+fn cluster_leading_half(x: f32, cx: f32, adv: f32) -> bool {
+    x - cx <= adv * 0.5
+}
+
 /// Hit-tests horizontal coordinate `x` (layout device px) directly on visual line `line_ix`
 /// without scanning unrelated lines in `layout`.
 fn cursor_from_point_on_line(layout: &Layout<Ink>, line_ix: usize, line: parley::Line<'_, Ink>, x: f32) -> parley::editing::Cursor {
     use parley::{editing::Cursor, layout::Affinity};
     let rtl = layout.is_rtl();
     let (m, r) = (line.metrics(), line.text_range());
+    // Trailing empty line (e.g. after a final `\n`, or an empty layout): match Parley's
+    // `Cursor::from_point` EOF `Affinity::Downstream` rather than `from_byte_index`'s `Upstream`.
+    if r.start == r.end && line.is_empty() && line_ix + 1 == layout.len() {
+        return Cursor::from_point(layout, 0.0, f32::INFINITY);
+    }
     if layout.inline_boxes().next().is_some() {
         for item in line.items() {
             if let PositionedLayoutItem::InlineBox(b) = item
@@ -437,7 +459,7 @@ fn cursor_from_point_on_line(layout: &Layout<Ink>, line_ix: usize, line: parley:
         for cl in run.visual_clusters() {
             let adv = cl.advance();
             if x <= cx + adv {
-                let leading = x <= cx + adv * 0.5;
+                let leading = cluster_leading_half(x, cx, adv);
                 let (idx, aff) = if cl.is_rtl() {
                     if cl.is_hard_line_break() {
                         (cl.text_range().start, Affinity::Downstream)
