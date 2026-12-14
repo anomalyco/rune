@@ -287,7 +287,7 @@ impl LayoutTracker {
     /// Charges `addr` once across all caches sharing this tracker, moving it out of `detached` if
     /// it was previously evicted while externally pinned.
     pub(super) fn acquire_ptr(&mut self, addr: usize, cost: u32) {
-        if cost == 0 {
+        if !procwatch::gauges_enabled() || cost == 0 {
             return;
         }
         if let Some(prev_detached) = self.detached.remove(&addr) {
@@ -319,6 +319,9 @@ impl LayoutTracker {
     /// active gauge charge and, if `detach()` yields a live weak handle, transfer once into
     /// `detached`.
     pub(super) fn release_ptr(&mut self, addr: usize, detach: impl FnOnce() -> Option<DetachedWeak>) {
+        if !procwatch::gauges_enabled() {
+            return;
+        }
         let cost = match self.active.entry(addr) {
             std::collections::hash_map::Entry::Occupied(mut occ) => {
                 let e = occ.get_mut();
@@ -357,7 +360,7 @@ impl LayoutTracker {
     }
 
     pub(crate) fn prune_detached(&mut self) {
-        if self.detached.is_empty() {
+        if !procwatch::gauges_enabled() || self.detached.is_empty() {
             return;
         }
         let bytes = &mut self.detached_bytes;
@@ -572,12 +575,20 @@ impl<T: CacheValue> Cache<T> {
         }
         let added = v.cost as u64;
         let added_direct = v.value.direct_gauge_bytes(v.cost) as u64;
-        self.tracker.with_mut(|tr| v.value.tracker_acquire(tr, v.cost));
+        if procwatch::gauges_enabled() {
+            self.tracker.with_mut(|tr| v.value.tracker_acquire(tr, v.cost));
+        }
         let prev = self.map.insert(k, v);
+        if let Some(l1) = self.l1.as_deref_mut() {
+            l1.evict_slot(k);
+        }
+        self.l1_len = self.map.len();
         if let Some(old) = &prev {
             self.bytes -= old.cost as u64;
             self.direct_bytes -= old.value.direct_gauge_bytes(old.cost) as u64;
-            self.tracker.with_mut(|tr| old.value.tracker_release(tr));
+            if procwatch::gauges_enabled() {
+                self.tracker.with_mut(|tr| old.value.tracker_release(tr));
+            }
         }
         self.bytes += added;
         self.direct_bytes += added_direct;
@@ -595,24 +606,37 @@ impl<T: CacheValue> Cache<T> {
         };
         let cost = e.cost;
         let new_direct = new_value.direct_gauge_bytes(cost) as u64;
-        self.tracker.with_mut(|tr| new_value.tracker_acquire(tr, cost));
+        if procwatch::gauges_enabled() {
+            self.tracker.with_mut(|tr| new_value.tracker_acquire(tr, cost));
+        }
         let old = std::mem::replace(&mut e.value, new_value);
+        if let Some(l1) = self.l1.as_deref_mut() {
+            l1.evict_slot(*k);
+        }
         let old_direct = old.direct_gauge_bytes(cost) as u64;
         self.direct_bytes = self
             .direct_bytes
             .saturating_sub(old_direct)
             .saturating_add(new_direct);
-        self.tracker.with_mut(|tr| old.tracker_release(tr));
+        if procwatch::gauges_enabled() {
+            self.tracker.with_mut(|tr| old.tracker_release(tr));
+        }
         self.sync_gauge();
     }
 
     #[inline]
     pub(crate) fn remove(&mut self, k: &u64) -> Option<Entry<T>> {
         let prev = self.map.remove(k)?;
+        if let Some(l1) = self.l1.as_deref_mut() {
+            l1.evict_slot(*k);
+        }
+        self.l1_len = self.map.len();
         self.bytes -= prev.cost as u64;
         self.direct_bytes -= prev.value.direct_gauge_bytes(prev.cost) as u64;
         self.sync_gauge();
-        self.tracker.with_mut(|tr| prev.value.tracker_release(tr));
+        if procwatch::gauges_enabled() {
+            self.tracker.with_mut(|tr| prev.value.tracker_release(tr));
+        }
         Some(prev)
     }
 
@@ -622,7 +646,7 @@ impl<T: CacheValue> Cache<T> {
         let bytes = &mut self.bytes;
         let direct_bytes = &mut self.direct_bytes;
         let map = &mut self.map;
-        if tracker.0.is_some() {
+        if procwatch::gauges_enabled() && tracker.0.is_some() {
             tracker.with_mut(|tr| {
                 for (_, e) in map.extract_if(|k, e| !f(k, e)) {
                     *bytes -= e.cost as u64;
@@ -637,6 +661,10 @@ impl<T: CacheValue> Cache<T> {
                 *direct_bytes -= e.value.direct_gauge_bytes(e.cost) as u64;
             }
         }
+        if let Some(l1) = self.l1.as_deref_mut() {
+            l1.invalidate_all();
+        }
+        self.l1_len = self.map.len();
         self.sync_gauge();
     }
 
@@ -645,7 +673,9 @@ impl<T: CacheValue> Cache<T> {
         self.hints = None;
         self.recycle = None;
         self.ghost = None;
-        if self.tracker.0.is_some() {
+        self.l1 = None;
+        self.l1_len = 0;
+        if procwatch::gauges_enabled() && self.tracker.0.is_some() {
             let map = &mut self.map;
             self.tracker.with_mut(|tr| {
                 for (_, e) in map.drain() {

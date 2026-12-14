@@ -1,5 +1,5 @@
-//! Live Vulkan `wgpu::PipelineCache` handle management and background save thread for Android and
-//! Linux desktop.
+//! Live `wgpu::PipelineCache` handle management and background save thread for Android, Linux
+//! desktop (Vulkan), and macOS (`MTLBinaryArchive`).
 
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
@@ -7,8 +7,8 @@ use std::sync::{Arc, OnceLock};
 use super::{
     BeginSpawn, CacheHandleEffect, CacheHandleEvent, CacheHandleState, CacheKeyInput, EnvOverride,
     FinishSpawnAction, FinishStep, PrunePolicy, ReleaseDecision, SaveCoordinator, SyncOutcome,
-    cache_file_path_in_dir, compute_cache_key, parse_env_override, read_cache_file,
-    should_open_disk_cache, step_cache_handle, sync_cache_payload,
+    cache_file_path_in_dir_with_prefix, compute_cache_key, parse_env_override, read_cache_file,
+    should_open_disk_cache, step_cache_handle, sync_cache_payload_with_prefix,
 };
 
 fn pipeline_cache_env_override() -> EnvOverride {
@@ -25,7 +25,7 @@ fn nvidia_gl_cache_env() -> Option<&'static str> {
         .as_deref()
 }
 
-#[cfg(target_os = "android")]
+#[cfg(not(target_os = "linux"))]
 fn nvidia_gl_cache_env() -> Option<&'static str> {
     None
 }
@@ -35,7 +35,7 @@ fn current_app_identity() -> Option<&'static str> {
     None
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn current_app_identity() -> Option<&'static str> {
     static APP_ID: OnceLock<Option<Box<str>>> = OnceLock::new();
     APP_ID
@@ -64,6 +64,17 @@ pub fn platform_cache_dir() -> Option<PathBuf> {
         .clone()
 }
 
+#[cfg(target_os = "macos")]
+pub fn platform_cache_dir() -> Option<PathBuf> {
+    static CACHE_DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
+    CACHE_DIR
+        .get_or_init(|| {
+            let home = rune_core::env::var("HOME");
+            super::resolve_macos_cache_dir(home.as_deref())
+        })
+        .clone()
+}
+
 #[cfg(target_os = "android")]
 const fn platform_prune_policy() -> PrunePolicy {
     PrunePolicy::Private
@@ -76,6 +87,46 @@ const fn platform_prune_policy() -> PrunePolicy {
     }
 }
 
+#[cfg(target_os = "macos")]
+const fn platform_prune_policy() -> PrunePolicy {
+    PrunePolicy::Shared {
+        max_bins: super::MACOS_MAX_CACHE_FILES,
+    }
+}
+
+const fn platform_file_prefix() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        super::METAL_FILE_PREFIX
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        super::VULKAN_FILE_PREFIX
+    }
+}
+
+const fn platform_cache_label() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        "rune-mtl-pipeline-cache"
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        "rune-vk-pipeline-cache"
+    }
+}
+
+const fn platform_save_thread_name() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        "rune-mtl-cache-save"
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        "rune-vk-cache-save"
+    }
+}
+
 fn current_shader_fingerprint() -> &'static str {
     static FINGERPRINT: OnceLock<Box<str>> = OnceLock::new();
     FINGERPRINT
@@ -83,14 +134,38 @@ fn current_shader_fingerprint() -> &'static str {
             let mut h = blake3::Hasher::new();
             h.update(env!("CARGO_PKG_VERSION").as_bytes());
             h.update(&[0]);
+            #[cfg(any(target_os = "android", target_os = "linux"))]
             h.update(crate::vulkan_shader_fingerprint().as_bytes());
+            #[cfg(target_os = "macos")]
+            {
+                use crate::uber_wgsl;
+                for part in [
+                    uber_wgsl::WINDFOIL_BLAKE3,
+                    uber_wgsl::CLASSIC_BLAKE3,
+                    uber_wgsl::GLYPH_COMPACT,
+                    uber_wgsl::GLYPH_COMPACT_UNFADED,
+                    uber_wgsl::GLYPH_COMPACT_LCD,
+                    uber_wgsl::GLYPH_COMPACT_LCD_UNFADED,
+                    uber_wgsl::GLYPH_LCD_ATLAS,
+                    uber_wgsl::LAYER_BLUR,
+                    uber_wgsl::BLUR_ATLAS,
+                    uber_wgsl::BLUR_ATLAS_COMPOSITE,
+                    uber_wgsl::BACKDROP_BLUR,
+                    uber_wgsl::BACKDROP_COMPOSITE,
+                    uber_wgsl::SURFACE_ALPHA,
+                ] {
+                    h.update(&(part.len() as u64).to_le_bytes());
+                    h.update(part.as_bytes());
+                }
+            }
             Box::from(h.finalize().to_hex().as_str())
         })
         .as_ref()
 }
 
+#[cfg(any(target_os = "android", target_os = "linux"))]
 #[allow(unsafe_code)]
-fn vulkan_device_props(adapter: &wgpu::Adapter) -> (u32, u32, [u8; 16]) {
+fn backend_device_props(adapter: &wgpu::Adapter) -> (u32, u32, [u8; 16]) {
     // SAFETY: borrows the Vulkan HAL adapter only to copy its immutable
     // `VkPhysicalDeviceProperties` value (API version, driver version, pipeline cache UUID).
     if let Some(hal) = unsafe { adapter.as_hal::<wgpu::hal::api::Vulkan>() } {
@@ -104,6 +179,13 @@ fn vulkan_device_props(adapter: &wgpu::Adapter) -> (u32, u32, [u8; 16]) {
     (0, 0, [0u8; 16])
 }
 
+#[cfg(target_os = "macos")]
+fn backend_device_props(_adapter: &wgpu::Adapter) -> (u32, u32, [u8; 16]) {
+    // Rune's native Metal cache header (`RUNEMPC1`) additionally keys the `MTLBinaryArchive`
+    // payload on `MTLDevice::name` and `NSProcessInfo::operatingSystemVersionString`.
+    (0, 0, [0u8; 16])
+}
+
 #[allow(unsafe_code)]
 fn create_wgpu_pipeline_cache(
     device: &wgpu::Device,
@@ -113,11 +195,11 @@ fn create_wgpu_pipeline_cache(
     // When `initial_data` is `Some`, the bytes were loaded from the user's/app's cache directory
     // without following symlinks, passed bounded regular-file size checks, matched `MAGIC`,
     // matched the BLAKE3 adapter/driver/UUID/shader key, and matched their BLAKE3 payload
-    // checksum. `fallback: true` instructs wgpu to initialize an empty cache cleanly if the driver
-    // or wgpu header rejects it.
+    // checksum. `fallback: true` instructs wgpu/Metal to initialize an empty cache cleanly if the
+    // driver or archive header rejects it.
     unsafe {
         device.create_pipeline_cache(&wgpu::PipelineCacheDescriptor {
-            label: Some("rune-vk-pipeline-cache"),
+            label: Some(platform_cache_label()),
             data: initial_data,
             fallback: true,
         })
@@ -198,7 +280,12 @@ impl DeviceDiskCache {
             return None;
         }
         let info = adapter.get_info();
-        if info.backend != wgpu::Backend::Vulkan
+        let expected_backend = if cfg!(target_os = "macos") {
+            wgpu::Backend::Metal
+        } else {
+            wgpu::Backend::Vulkan
+        };
+        if info.backend != expected_backend
             || !device.features().contains(wgpu::Features::PIPELINE_CACHE)
         {
             return None;
@@ -215,7 +302,7 @@ impl DeviceDiskCache {
         ) {
             return None;
         }
-        let (api_version, driver_version, pipeline_cache_uuid) = vulkan_device_props(adapter);
+        let (api_version, driver_version, pipeline_cache_uuid) = backend_device_props(adapter);
         let key = compute_cache_key(&CacheKeyInput {
             vendor: info.vendor,
             device: info.device,
@@ -242,8 +329,10 @@ impl DeviceDiskCache {
         device: &wgpu::Device,
         key: &[u8; 32],
     ) -> (wgpu::PipelineCache, Option<[u8; 32]>) {
-        let loaded = platform_cache_dir()
-            .and_then(|dir| read_cache_file(&cache_file_path_in_dir(&dir, key), key));
+        let prefix = platform_file_prefix();
+        let loaded = platform_cache_dir().and_then(|dir| {
+            read_cache_file(&cache_file_path_in_dir_with_prefix(&dir, prefix, key), key)
+        });
         let (initial_data, initial_hash) = match loaded {
             Some((bytes, hash)) => (Some(bytes), Some(hash)),
             None => (None, None),
@@ -443,7 +532,7 @@ impl DeviceDiskCache {
             let thread_snap = Arc::clone(&snapshot);
             let thread_rel = Arc::clone(&on_release);
             let spawn = std::thread::Builder::new()
-                .name("rune-vk-cache-save".into())
+                .name(platform_save_thread_name().into())
                 .spawn(move || {
                     let coordinator = thread_coord;
                     let mut guard = FlushGuard {
@@ -460,7 +549,14 @@ impl DeviceDiskCache {
                                 if coordinator.is_shutdown() {
                                     return;
                                 }
-                                sync_cache_payload(&thread_dir, &key, &bytes, policy, &coordinator)
+                                sync_cache_payload_with_prefix(
+                                    &thread_dir,
+                                    platform_file_prefix(),
+                                    &key,
+                                    &bytes,
+                                    policy,
+                                    &coordinator,
+                                )
                             }
                             None => SyncOutcome::Failed,
                         };

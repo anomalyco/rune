@@ -127,6 +127,39 @@ pub(super) fn try_cached_fallback_family_files(chars: &[char], _: Option<&str>) 
     chars.is_empty().then(Vec::new)
 }
 
+/// Single primary upright font file for the first installed family in `names` (used by
+/// `ui-monospace` so Frame 1 maps one primary monospace face instead of up to 12 fallback files).
+pub(super) fn primary_mono_file(names: &[&str]) -> Option<PathBuf> {
+    for &name in names {
+        if let Some(face) = system_family(name) {
+            // SAFETY: queries the system UI font's URL only; no font file is opened.
+            let ui_file = unsafe {
+                let ui = CTFont::new_ui_font_for_language(CTFontUIFontType::System, 0.0, None)?;
+                path_of(ui.attribute(kCTFontURLAttribute))?
+            };
+            let Some(suffix) = face.suffix() else {
+                return Some(ui_file);
+            };
+            let stem = ui_file.file_stem().and_then(|s| s.to_str())?;
+            let primary = ui_file.with_file_name(sibling_file(stem, &suffix));
+            if primary.exists() {
+                return Some(primary);
+            }
+            continue;
+        }
+        if is_hidden(name) {
+            continue;
+        }
+        for descriptor in matching(name) {
+            // SAFETY: reads CoreText descriptor URL attribute only.
+            if let Some(path) = path_of(unsafe { descriptor.attribute(kCTFontURLAttribute) }) {
+                return Some(path);
+            }
+        }
+    }
+    None
+}
+
 /// The files of the installed families `names`, in order, each file once.
 pub(super) fn family_files(names: &[&str]) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = Vec::with_capacity(names.len());

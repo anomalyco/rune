@@ -198,3 +198,75 @@ pub(crate) fn register_blob_with(
     aliases.record_faces(collection, blob.as_ref(), &added);
     unique_family_ids(added)
 }
+
+/// Registers a bundled canonical SFNT face whose family name (`canonical_family`), native weight
+/// (`native_weight`), and absence of localized `name`-table aliases are known at compile time.
+/// Resolves any declared [`FaceWeights`] override in O(1) without constructing a probe
+/// `Collection` and skips scanning OpenType `name` records on startup.
+#[cfg(any(test, feature = "embedded-fonts"))]
+pub(crate) fn register_canonical_blob(
+    collection: &mut Collection,
+    blob: Blob<u8>,
+    canonical_family: &str,
+    native_weight: f32,
+) -> Vec<FamilyId> {
+    register_canonical_blob_with(collection, blob, canonical_family, native_weight, declared_snapshot())
+}
+
+/// Testable form of [`register_canonical_blob`] taking an explicit `faces` slice.
+#[cfg(any(test, feature = "embedded-fonts"))]
+pub(crate) fn register_canonical_blob_with(
+    collection: &mut Collection,
+    blob: Blob<u8>,
+    canonical_family: &str,
+    native_weight: f32,
+    faces: &[FaceWeights],
+) -> Vec<FamilyId> {
+    let info = range_in(faces, canonical_family, native_weight).map(|range| FontInfoOverride {
+        weight: Some(FontWeight::new(range.1)),
+        ..Default::default()
+    });
+    let added = collection.register_fonts(blob, info);
+    unique_family_ids(added)
+}
+
+/// Initializes the process-wide shared default font collection (`SharedDefaultFonts::global()`)
+/// on the calling thread so the first window's `TextSystem::for_window` hits an already-warmed
+/// `OnceLock`.
+#[cfg(not(target_arch = "wasm32"))]
+#[doc(hidden)]
+pub fn warm_default_fonts() {
+    let _ = crate::system::shared_fonts::SharedDefaultFonts::global();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+thread_local! {
+    static BOOT_ASYNC_WAKER: std::cell::RefCell<Option<Arc<dyn Fn() + Send + Sync>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `f` with a thread-local async system-fallback waker active so `TextSystem::for_window`
+/// enables non-blocking background system fallbacks before running `load_installed` /
+/// `load_slot_fallbacks`. Restores the previous slot on return or unwind.
+#[cfg(not(target_arch = "wasm32"))]
+#[doc(hidden)]
+pub fn with_boot_async_system_fallbacks<R>(
+    waker: Arc<dyn Fn() + Send + Sync>,
+    f: impl FnOnce() -> R,
+) -> R {
+    struct Guard(Option<Arc<dyn Fn() + Send + Sync>>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            BOOT_ASYNC_WAKER.with(|slot| *slot.borrow_mut() = self.0.take());
+        }
+    }
+    let prev = BOOT_ASYNC_WAKER.with(|slot| slot.borrow_mut().replace(waker));
+    let _guard = Guard(prev);
+    f()
+}
+
+/// Returns a clone of the active thread-local boot async fallback waker, if any.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn boot_async_fallback_waker() -> Option<Arc<dyn Fn() + Send + Sync>> {
+    BOOT_ASYNC_WAKER.with(|slot| slot.borrow().clone())
+}

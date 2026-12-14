@@ -74,30 +74,23 @@ impl TextSystem {
         rune_core::marks::add("text.shaped", 1);
         let _shape_ns = rune_core::marks::Timed::start("text.shape_ns", true);
         let _shape_time = crate::profile::TextScope::enter();
-        self.ensure_lazy_pua_fonts(text);
+        let scan = prepare::TextScanFlags::scan(text);
+        if !scan.is_ascii {
+            self.ensure_lazy_pua_fonts(text);
+        }
         let mono_style = matches!(style.family, Family::Mono | Family::SystemMono);
         let flat_styles = crate::layout::span::flatten_span_styles(span_styles);
-        let first_tab = text.as_bytes().iter().position(|&b| b == b'\t');
-        let tabs = if spec.mono_tab_columns.get() <= 1 || first_tab.is_none() {
-            Vec::new()
-        } else if flat_styles.is_empty() {
-            mono_tab_stops(text, spans, mono_style, spec.mono_tab_columns)
-        } else {
-            crate::layout::rich::mono_tab_stops_with_styles(
-                text,
-                spans,
-                &flat_styles,
-                mono_style,
-                spec.mono_tab_columns,
-            )
-        };
-        let widen = if tabs.is_empty() {
-            Vec::new()
-        } else if flat_styles.is_empty() {
-            self.mono_tab_widening(&tabs, spans, style, scale)
-        } else {
-            self.mono_tab_widening_with_styles(&tabs, spans, &flat_styles, style, scale)
-        };
+        let first_tab = scan.first_tab;
+        let widen = self.resolve_tab_widening(
+            text,
+            spans,
+            &flat_styles,
+            mono_style,
+            spec.mono_tab_columns,
+            first_tab,
+            style,
+            scale,
+        );
         // Parley has no tab stops and fonts draw a tab as a missing glyph (or nothing): shape it
         // as a space, one byte like the tab, so every byte range still holds. Monospace tabs
         // then widen to the next `mono_tab_columns`-column stop through word spacing.
@@ -110,8 +103,17 @@ impl TextSystem {
         } else {
             text
         };
-        zero_spacing_ranges_into(text, &mut scratch.zero_spacing);
-        let script_runs = crate::fonts::script_fonts::script_runs(text, &self.script_fallbacks);
+        if !scan.is_ascii {
+            zero_spacing_ranges_into(text, &mut scratch.zero_spacing);
+            if !scratch.zero_spacing.is_empty() {
+                scratch.dirty |= crate::layout::shape_styles::DIRTY_ZERO_SPACING;
+            }
+        }
+        let script_runs = if scan.is_ascii && !self.script_fallbacks.contains_key(b"Latn") {
+            Vec::new()
+        } else {
+            crate::fonts::script_fonts::script_runs(text, &self.script_fallbacks)
+        };
         let has_mono_span = spans.iter().any(|s| s.mono);
         if self.needs_system_mono(style.family, has_mono_span) {
             self.system_mono();
@@ -119,30 +121,25 @@ impl TextSystem {
         if let Family::Named(list) = style.family {
             self.load_installed(list);
         }
-        self.load_span_and_script_families(&flat_styles, &script_runs);
-        fallback::routes_into(text, &mut scratch.routes);
-        if !allow_keyboard_route
-            || matches!(
-                style.family,
-                Family::Mono | Family::SystemMono | Family::Named(_)
-            )
-        {
-            scratch.routes.retain(|(_, r)| *r != Route::Keyboard);
-        } else if !flat_styles.is_empty()
-            && scratch.routes.iter().any(|(_, r)| *r == Route::Keyboard)
-        {
-            scratch.named_excluded.clear();
-            scratch.named_excluded.extend(
-                flat_styles
-                    .iter()
-                    .filter(|s| matches!(s.span_family(), Some(crate::SpanFamily::Named(_))))
-                    .map(crate::SpanStyle::range),
-            );
-            fallback::strip_keyboard_routes(&mut scratch.routes, &scratch.named_excluded);
+        if !flat_styles.is_empty() || !script_runs.is_empty() {
+            self.load_span_and_script_families(&flat_styles, &script_runs);
         }
-        let (language, lang_overrides) = language::paragraph_languages(text, self.language);
+        if !scan.is_ascii {
+            Self::populate_non_ascii_routes(
+                text,
+                style.family,
+                allow_keyboard_route,
+                &flat_styles,
+                scratch,
+            );
+        }
+        let (language, lang_overrides) = if scan.is_ascii {
+            (self.language, Vec::new())
+        } else {
+            language::paragraph_languages(text, self.language)
+        };
         let mono_spans = if has_mono_span
-            && (!text.is_ascii() || !flat_styles.is_empty() || !self.family_features.is_empty())
+            && (!scan.is_ascii || !flat_styles.is_empty() || !self.family_features.is_empty())
         {
             SpanMap::new(
                 spans
@@ -153,16 +150,18 @@ impl TextSystem {
         } else {
             SpanMap::empty()
         };
-        self.load_fallbacks(
-            text,
-            style,
-            spans,
-            &mono_spans,
-            &flat_styles,
-            &scratch.routes,
-            language,
-        );
-        self.load_cjk_overrides(text, style, &lang_overrides);
+        if !scan.is_ascii {
+            self.load_fallbacks(
+                text,
+                style,
+                spans,
+                &mono_spans,
+                &flat_styles,
+                &scratch.routes,
+                language,
+            );
+            self.load_cjk_overrides(text, style, &lang_overrides);
+        }
         // `trak` tracking at the point size (see `trak.rs`), on top of `style.tracking`. An
         // explicit optical size `o` picks the entry instead, as Core Text tracks `o`-point text
         // scaled to the set size; spans scale the lookup with their size. Each style range gets
@@ -211,27 +210,8 @@ impl TextSystem {
             .then(|| self.primary_extents(style.family, style.weight, style.italic))
             .flatten();
         self.prepare_inline(spec, scale, strut, scratch);
-        let has_emoji_route = scratch.routes.iter().any(|(_, r)| *r == Route::Emoji);
-        let preferred_emoji = if has_emoji_route {
-            self.preferred_emoji_family_names()
-        } else {
-            Vec::new()
-        };
-        let selected_emoji_sans = if has_emoji_route {
-            self.selected_color_family_names(style.family, false)
-        } else {
-            Vec::new()
-        };
-        let selected_emoji_mono = if has_emoji_route && has_mono_span {
-            self.selected_color_family_names(style.family, true)
-        } else {
-            Vec::new()
-        };
-        let keyboard_families = if scratch.routes.iter().any(|(_, r)| *r == Route::Keyboard) {
-            self.keyboard_family_names()
-        } else {
-            Vec::new()
-        };
+        let (preferred_emoji, selected_emoji_sans, selected_emoji_mono, keyboard_families) =
+            self.resolve_route_families(scratch, style.family, has_mono_span);
         // Code never takes ligatures (`->` stays two characters); later features override earlier.
         // Monospace spans inside prose (`!mono_style`) isolate from prose OpenType features while
         // whole-element monospace styles (`mono_style`) keep their own features.
@@ -251,6 +231,7 @@ impl TextSystem {
                 std::borrow::Cow::Borrowed(&crate::layout::span::LIGATURES_OFF[..])
             };
         if has_resolved {
+            scratch.dirty |= crate::layout::shape_styles::DIRTY_RESOLVED;
             self.resolve_span_and_script_styles_into(
                 text,
                 spans,
@@ -282,7 +263,11 @@ impl TextSystem {
             &selected_emoji_sans,
             &keyboard_families,
         );
-        let (pua_ranges, pua_families) = self.lazy_pua_families_for(text);
+        let (pua_ranges, pua_families) = if scan.is_ascii {
+            (Vec::new(), Vec::new())
+        } else {
+            self.lazy_pua_families_for(text)
+        };
         let (pua_stacks, pua_routed) = crate::fonts::lazy_pua::build_pua_stacks(
             &pua_ranges,
             &pua_families,
@@ -673,31 +658,42 @@ impl TextSystem {
             );
         }
         // The spacing each run got, against the spacing its own font needs.
-        let mut exact = span_ls.exact_spacings(
-            &layout,
-            &scratch.zero_spacing,
-            style.tracking,
-            scale,
-            |at| given_map.get(at).map_or(base_spacing, |v| v.0),
-            |font, sz| {
-                let Some(trak) = font_trak(&mut self.traks, &font.data, font.index) else {
-                    return 0.0;
-                };
-                let run_feats = self.face_family_features(&font.data, font.index);
-                let on = crate::fonts::family_features::resolve_tracked(
-                    run_feats.as_deref(),
-                    explicit_trak,
-                );
-                trak_spacing(Some(trak), sz, on)
-            },
-        );
-        crate::layout::symbol_spacing::merge_symbol_spacing(
-            &layout,
-            text,
-            scale,
-            &mut exact,
-            |at| span_ls.given_at(at, given_map.get(at).map_or(base_spacing, |v| v.0)),
-        );
+        let can_skip_exact = span_ls.is_empty()
+            && given_map.is_empty()
+            && base_trak == 0.0
+            && scratch.zero_spacing.is_empty()
+            && style.size > 0.0;
+        let mut exact = if can_skip_exact && !self.runs_need_exact_spacing(&layout, base_spacing) {
+            Vec::new()
+        } else {
+            span_ls.exact_spacings(
+                &layout,
+                &scratch.zero_spacing,
+                style.tracking,
+                scale,
+                |at| given_map.get(at).map_or(base_spacing, |v| v.0),
+                |font, sz| {
+                    let Some(trak) = font_trak(&mut self.traks, &font.data, font.index) else {
+                        return 0.0;
+                    };
+                    let run_feats = self.face_family_features(&font.data, font.index);
+                    let on = crate::fonts::family_features::resolve_tracked(
+                        run_feats.as_deref(),
+                        explicit_trak,
+                    );
+                    trak_spacing(Some(trak), sz, on)
+                },
+            )
+        };
+        if !scan.is_ascii {
+            crate::layout::symbol_spacing::merge_symbol_spacing(
+                &layout,
+                text,
+                scale,
+                &mut exact,
+                |at| span_ls.given_at(at, given_map.get(at).map_or(base_spacing, |v| v.0)),
+            );
+        }
         if !exact.is_empty() {
             build_into(
                 &mut layout,
@@ -718,7 +714,7 @@ impl TextSystem {
             || flat_styles
                 .iter()
                 .any(|s| s.span_family().is_some_and(crate::SpanFamily::is_mono));
-        if has_mono_range && !text.is_ascii() {
+        if has_mono_range && !scan.is_ascii {
             let mono_quant = self.mono_cell_quantization(
                 &layout,
                 text,
@@ -775,7 +771,8 @@ impl TextSystem {
             self.layout_ids.forget(&l);
         }
         if cache {
-            let adv = crate::layout::cache::single_line_advance(&l, text, plain_single);
+            let adv =
+                crate::layout::cache::single_line_advance(&l, text, plain_single && !scan.has_newline);
             self.layouts.insert(
                 key,
                 Entry::new(l.clone(), g, text.len(), shape_key)
@@ -783,6 +780,7 @@ impl TextSystem {
                     .with_single_line_adv(adv)
                     .with_unconstrained(max_width.is_none()),
             );
+            self.layouts.prime_l1(key, g, &l);
             self.shapes.insert(shape_key, key);
         } else if keep == Keep::Owned && recycled_cap > 0 {
             self.layouts.remember_owned_cap(&l, text.len(), recycled_cap);

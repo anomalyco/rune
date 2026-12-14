@@ -5239,6 +5239,7 @@ dependencies = [
 name = "rune-taffy"
 version = "0.0.1"
 dependencies = [
+ "procwatch",
  "stacker",
  "taffy",
 ]
@@ -5694,6 +5695,14 @@ dependencies = [
 name = "shapes"
 version = "0.0.1"
 dependencies = [
+ "rune",
+]
+
+[[package]]
+name = "shelf-bench"
+version = "0.0.1"
+dependencies = [
+ "procwatch",
  "rune",
 ]
 

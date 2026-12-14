@@ -123,7 +123,7 @@ impl Measurement<'_> {
         if can_skip_solve {
             for (i, n) in self.nodes.iter().enumerate() {
                 if n.is_secure()
-                    || n.cold.get().is_some_and(|c| c.pixel_aspect.is_some())
+                    || boundary::node_has_blocking_pixel_aspect(n, Some(self.layout.style(n.taffy)))
                 {
                     can_skip_solve = false;
                     break;

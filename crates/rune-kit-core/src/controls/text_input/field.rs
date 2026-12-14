@@ -2,7 +2,7 @@ use rune::{Color, El, Icon, RichStyle, Span, TextEdit, TextStyle, Tx, col, row, 
 
 use crate::{Acts, Kit, State, headless};
 
-use super::{ActionButton, EditActs, action_button, editor_input, trailing_slot};
+use super::{ActionButton, EditActs, action_button, editor_input_owned, trailing_slot};
 
 /// The older labelled field (`components/text-field`): label over a bordered 32 point input.
 ///
@@ -35,7 +35,7 @@ impl TextField {
         TextField {
             label,
             description: None,
-            edit: edit.clone(),
+            edit: edit.view_snapshot(),
             placeholder: String::new(),
             hide_label: false,
             ghost: false,
@@ -109,7 +109,7 @@ impl TextField {
         let disabled = self.state == State::Disabled;
         let body = k.text(TextStyle::new(14.0, 400.0).lh(21.0));
         let raw =
-            editor_input(k, &self.edit, body, c.text_strong, self.placeholder.clone(), c.text_weak).grow(1.0).shrink();
+            editor_input_owned(k, self.edit, body, c.text_strong, self.placeholder.clone(), c.text_weak).grow(1.0).shrink();
         // Description and error describe the editor; the label above names it.
         let field = headless::TextField::wrap(raw)
             .multiline(self.multiline)

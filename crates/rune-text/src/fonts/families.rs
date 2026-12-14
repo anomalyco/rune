@@ -238,6 +238,35 @@ impl TextSystem {
         self.follow_family_features();
     }
 
+    /// Composite single-branch check across all global font/language/feature/fallback epochs,
+    /// collapsing five per-call `follow_*` checks into one predicted-not-taken branch on the warm
+    /// layout path.
+    #[inline(always)]
+    pub(crate) fn follow_global_epochs(&mut self) {
+        if self.isolated {
+            return;
+        }
+        let diff = (super::language::epoch() ^ self.language_epoch)
+            | (super::script_fonts::chosen_epoch() ^ self.script_fonts_epoch)
+            | (super::family_features::chosen_epoch() ^ self.family_features_epoch)
+            | (super::lazy_pua::reg_epoch() ^ self.lazy_pua_reg_epoch)
+            | (super::on_demand::reg_epoch() ^ self.on_demand_reg_epoch)
+            | (super::on_demand::fallback_epoch() ^ self.on_demand_fallback_epoch);
+        if diff != 0 {
+            self.follow_global_epochs_cold();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn follow_global_epochs_cold(&mut self) {
+        self.follow_language();
+        self.follow_script_fonts();
+        self.follow_family_features();
+        self.follow_lazy_pua_registration();
+        self.follow_on_demand();
+    }
+
     /// Drops every layout, run and measurement shaped so far, for new families or a new
     /// language. Glyphs stay in the atlas under their own font's key until they age out.
     pub(crate) fn drop_shaped(&mut self) {

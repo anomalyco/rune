@@ -13,22 +13,41 @@ use rune_core::tok::{OpticalSize, TextStyle};
 pub(crate) struct KeyHasher(u64);
 
 const SEED: u64 = 0x243f_6a88_85a3_08d3;
-const MUL: u64 = 0x9e37_79b9_7f4a_7c15;
+const STYLE_K0: u64 = 0x9e37_79b9_7f4a_7c15;
+const STYLE_K1: u64 = 0xbf58_476d_1ce4_e5b9;
+const STYLE_K2: u64 = 0x94d0_49bb_1331_11eb;
+
+/// Bijective 64-bit SplitMix64 (Stafford Mix13) avalanche permutation: strictly invertible so
+/// single-word differences never fold-collide and carry-based additions break XOR linearity.
+#[inline(always)]
+fn mix64(mut x: u64) -> u64 {
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
 
 impl Hasher for KeyHasher {
+    #[inline(always)]
     fn write(&mut self, bytes: &[u8]) {
         let mut fx = rustc_hash::FxHasher::default();
         fx.write(bytes);
         self.write_u64(fx.finish() ^ bytes.len() as u64);
     }
+    #[inline(always)]
     fn write_u8(&mut self, i: u8) { self.write_u64(i as u64) }
+    #[inline(always)]
     fn write_u16(&mut self, i: u16) { self.write_u64(i as u64) }
+    #[inline(always)]
     fn write_u32(&mut self, i: u32) { self.write_u64(i as u64) }
+    #[inline(always)]
     fn write_usize(&mut self, i: usize) { self.write_u64(i as u64) }
+    #[inline(always)]
     fn write_u64(&mut self, i: u64) {
-        let full = ((self.0 ^ i ^ SEED) as u128).wrapping_mul(MUL as u128);
-        self.0 = (full as u64) ^ ((full >> 64) as u64);
+        self.0 = mix64(self.0.wrapping_add(SEED) ^ i);
     }
+    #[inline(always)]
     fn finish(&self) -> u64 { self.0 }
 }
 
@@ -50,6 +69,7 @@ pub fn text_hash_certified(
     text_hash_with_proof(text, spans.as_slice(), spans.proof(), style, scale, width)
 }
 
+#[inline]
 pub(crate) fn text_hash_with_proof(
     text: &str,
     spans: &[Span],
@@ -59,21 +79,88 @@ pub(crate) fn text_hash_with_proof(
     width: Option<f32>,
 ) -> u64 {
     let mut h = KeyHasher::default();
-    text.hash(&mut h);
+    h.write(text.as_bytes());
     if !spans.is_empty() && !proof.is_paint_only() {
         super::span::record_spans_scanned(spans.len());
+        let mut any = false;
         for s in super::span::layout_spans(spans) {
+            if !any {
+                h.write_u64(0x7370_616e_7300_0001);
+                any = true;
+            }
             s.hash_layout(&mut h);
         }
     }
-    (style.size.to_bits(), style.weight.to_bits(), style.family, style.line_height.to_bits(), style.tracking.to_bits())
-        .hash(&mut h);
-    (scale.to_bits(), width.map(f32::to_bits)).hash(&mut h);
-    let optical = match style.optical_size {
-        OpticalSize::Auto => (0, 0), OpticalSize::FontDefault => (1, 0), OpticalSize::Fixed(size) => (2, size.to_bits()),
+    // Pack common TextStyle + scale + presence flags into 3 u64 words (3 folded multiplies),
+    // skipping empty variations/features strings and cold optional fields.
+    let w0 = (style.size.to_bits() as u64) | ((style.weight.to_bits() as u64) << 32);
+    let w1 = (style.line_height.to_bits() as u64) | ((style.tracking.to_bits() as u64) << 32);
+    let family_tag: u64 = match style.family {
+        rune_core::tok::Family::Sans => 0,
+        rune_core::tok::Family::Mono => 1,
+        rune_core::tok::Family::SystemMono => 2,
+        rune_core::tok::Family::Named(_) => 3,
     };
-    (style.variations, style.features, optical, style.italic).hash(&mut h);
+    let (opt_tag, opt_bits): (u64, u32) = match style.optical_size {
+        OpticalSize::Auto => (0, 0),
+        OpticalSize::FontDefault => (1, 0),
+        OpticalSize::Fixed(size) => (2, size.to_bits()),
+    };
+    let has_var = !style.variations.is_empty();
+    let has_feat = !style.features.is_empty();
+    let w2 = (scale.to_bits() as u64)
+        | ((width.is_some() as u64) << 32)
+        | (family_tag << 33)
+        | ((style.italic as u64) << 35)
+        | (opt_tag << 36)
+        | ((has_var as u64) << 38)
+        | ((has_feat as u64) << 39);
+    // Independent odd lane multipliers + bijective SplitMix64 rounds prevent algebraic
+    // cancellation between packed float bit-lanes (size/weight vs line_height/tracking).
+    let mut acc = h.0;
+    acc = mix64(acc.wrapping_add(STYLE_K0) ^ w0.wrapping_mul(STYLE_K0));
+    acc = mix64(acc.wrapping_add(STYLE_K1) ^ w1.wrapping_mul(STYLE_K1));
+    acc = mix64(acc.wrapping_add(STYLE_K2) ^ w2.wrapping_mul(STYLE_K2));
+    h.0 = acc;
+    if let Some(w) = width {
+        h.write_u64(w.to_bits() as u64);
+    }
+    if let rune_core::tok::Family::Named(name) = style.family {
+        h.write(name.as_bytes());
+    }
+    if opt_tag == 2 {
+        h.write_u64(opt_bits as u64);
+    }
+    if has_var {
+        h.write(style.variations.as_bytes());
+    }
+    if has_feat {
+        h.write(style.features.as_bytes());
+    }
     h.finish()
+}
+
+/// Computes `(raw_shape_key, shape_key, break_key)` for a plain (`spans.is_empty()`,
+/// `Alignment::Start`, `BaseDirection::Auto`) `layout_rich` call without constructing `TextInput`.
+#[inline]
+pub(crate) fn plain_layout_keys(
+    text: &str,
+    style: TextStyle,
+    scale: f32,
+    max_width: Option<f32>,
+    family_features_hash: u64,
+) -> (u64, u64, u64) {
+    let raw_sk = text_hash_with_proof(text, &[], SpanProof::UNCERTIFIED, style, scale, None);
+    let sk = mix_family_features_hash(raw_sk, family_features_hash);
+    let key = break_key(
+        sk,
+        max_width,
+        parley::Alignment::Start,
+        None,
+        0.0,
+        crate::HangingIndent::None,
+    );
+    (raw_sk, sk, key)
 }
 
 /// What shaping depends on: the text, its spans, style and scale, overflow-wrap and pills.
@@ -298,6 +385,7 @@ pub fn byte_ordered(key: u64, byte_order: bool) -> u64 {
 
 /// A shaping broken at `max_width`, aligned and block-, first-line-, or hanging-indented: the
 /// shape key itself when the layout is unwrapped, start-aligned and unindented.
+#[inline]
 pub(crate) fn break_key(
     shape: u64,
     max_width: Option<f32>,
@@ -307,12 +395,30 @@ pub(crate) fn break_key(
     hanging_indent: crate::HangingIndent,
 ) -> u64 {
     let hang_bits = hanging_indent.hash_bits();
-    if max_width.is_none() && align == parley::Alignment::Start && blocks.is_none() && text_indent == 0.0 && hang_bits == (0, 0) {
+    if max_width.is_none()
+        && align == parley::Alignment::Start
+        && blocks.is_none()
+        && text_indent == 0.0
+        && hang_bits == (0, 0)
+    {
         return shape;
     }
-    let indent_bits = if text_indent == 0.0 { 0u32 } else { text_indent.to_bits() };
-    let mut h = KeyHasher::default();
-    (shape, max_width.map(f32::to_bits), align as u8, blocks, indent_bits, hang_bits).hash(&mut h);
+    let mut h = KeyHasher(shape);
+    let mw_bits = max_width.map_or(0u64, |w| (w.to_bits() as u64) | (1u64 << 32));
+    let flags = ((align as u8) as u64) << 33
+        | ((blocks.is_some() as u64) << 37)
+        | (((text_indent != 0.0) as u64) << 38)
+        | (((hang_bits != (0, 0)) as u64) << 39);
+    h.write_u64(mw_bits | flags);
+    if let Some(blocks) = blocks {
+        blocks.hash(&mut h);
+    }
+    if text_indent != 0.0 {
+        h.write_u64(text_indent.to_bits() as u64);
+    }
+    if hang_bits != (0, 0) {
+        h.write_u64((hang_bits.0 as u64) | ((hang_bits.1 as u64) << 8));
+    }
     h.finish()
 }
 

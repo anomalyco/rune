@@ -76,6 +76,25 @@ impl ImageAtlas {
         Self::notify_gpu_only_reloads(reloads);
     }
 
+    /// Returns the pointer addresses of every [`crate::GpuResidentSlot`] currently bound to an
+    /// active standalone or block page in this atlas, so `ImageUploadWorker` can retain shown
+    /// textures while evicting unshown off-thread textures at rest.
+    #[doc(hidden)]
+    pub fn active_gpu_slot_ptrs(&self) -> HashSet<usize> {
+        let mut live = HashSet::new();
+        for page in &self.pages {
+            if !page.is_active() {
+                continue;
+            }
+            if let Some(inner) = page.source_live.as_ref().and_then(std::sync::Weak::upgrade)
+                && let Some(slot) = inner.gpu_slot()
+            {
+                live.insert(Arc::as_ptr(slot) as usize);
+            }
+        }
+        live
+    }
+
     /// A window at rest (`window::rest`): forgets the images no element showed in the last
     /// frame (or whose handles were dropped), the first page's included, compacts sparse shelf
     /// pages when doing so reduces their power-of-two row height, shrinks shelf pages to their

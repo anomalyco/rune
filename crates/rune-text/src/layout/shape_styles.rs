@@ -76,8 +76,18 @@ pub(super) struct ShapedPill {
 /// Reusable scratch buffers for [`TextSystem::layout_input_mode`], kept behind `Option<Box<_>>`
 /// on [`FamilyStackCache`] so `TextSystem` stays compact and `trim_unused()` / `rest()` drop all
 /// idle scratch capacity back to 0 B.
+pub(super) const DIRTY_INLINE_EXTRAS: u32 = 1 << 0;
+pub(super) const DIRTY_ZERO_SPACING: u32 = 1 << 1;
+pub(super) const DIRTY_ROUTES: u32 = 1 << 2;
+pub(super) const DIRTY_SPAN_SPACING: u32 = 1 << 3;
+pub(super) const DIRTY_PLACED_BOXES: u32 = 1 << 4;
+pub(super) const DIRTY_SPAN_AXES: u32 = 1 << 5;
+pub(super) const DIRTY_RESOLVED: u32 = 1 << 6;
+pub(super) const DIRTY_STACKS: u32 = 1 << 7;
+
 #[derive(Default)]
 pub(super) struct ShapeScratch {
+    pub(super) dirty: u32,
     pub(super) pills: Vec<ShapedPill>,
     pub(super) padded_boxes: Vec<(usize, Range<usize>, u32, u32)>,
     pub(super) no_wrap: Vec<(usize, usize)>,
@@ -95,21 +105,45 @@ pub(super) struct ShapeScratch {
 }
 
 impl ShapeScratch {
+    #[inline]
     pub(super) fn clear_for_reuse(&mut self) {
-        clear_vec(&mut self.pills);
-        clear_vec(&mut self.padded_boxes);
-        clear_vec(&mut self.no_wrap);
-        clear_vec(&mut self.zero_spacing);
-        clear_vec(&mut self.routes);
-        clear_vec(&mut self.named_excluded);
-        clear_vec(&mut self.span_spacing);
-        clear_vec(&mut self.placed_boxes);
-        clear_vec(&mut self.span_axes);
-        self.resolved_styles.clear();
-        for stack in &mut self.stacks { clear_vec(stack); }
-        clear_vec(&mut self.routed);
-        clear_vec(&mut self.mono_ranges);
-        clear_vec(&mut self.cuts);
+        let d = self.dirty;
+        if d == 0 {
+            return;
+        }
+        self.dirty = 0;
+        if (d & DIRTY_INLINE_EXTRAS) != 0 {
+            clear_vec(&mut self.pills);
+            clear_vec(&mut self.padded_boxes);
+            clear_vec(&mut self.no_wrap);
+        }
+        if (d & DIRTY_ZERO_SPACING) != 0 {
+            clear_vec(&mut self.zero_spacing);
+        }
+        if (d & DIRTY_ROUTES) != 0 {
+            clear_vec(&mut self.routes);
+            clear_vec(&mut self.named_excluded);
+        }
+        if (d & DIRTY_SPAN_SPACING) != 0 {
+            clear_vec(&mut self.span_spacing);
+        }
+        if (d & DIRTY_PLACED_BOXES) != 0 {
+            clear_vec(&mut self.placed_boxes);
+        }
+        if (d & DIRTY_SPAN_AXES) != 0 {
+            clear_vec(&mut self.span_axes);
+        }
+        if (d & DIRTY_RESOLVED) != 0 {
+            self.resolved_styles.clear();
+            clear_vec(&mut self.mono_ranges);
+            clear_vec(&mut self.cuts);
+        }
+        if (d & DIRTY_STACKS) != 0 {
+            for stack in &mut self.stacks {
+                clear_vec(stack);
+            }
+            clear_vec(&mut self.routed);
+        }
     }
 
     pub(super) fn populate_inline_extras(
@@ -121,6 +155,10 @@ impl ShapeScratch {
         style_size: f32,
         scale: f32,
     ) {
+        if pills.is_empty() && span_boxes.is_empty() && no_wrap_ranges.is_empty() {
+            return;
+        }
+        self.dirty |= DIRTY_INLINE_EXTRAS;
         self.pills.clear();
         if !pills.is_empty() {
             let pm = PillMetrics::new(style_size);
@@ -316,7 +354,9 @@ impl FamilyStackCache {
 
     #[inline]
     fn sync_gauge(&mut self) {
-        self.lease.set(self.heap_bytes());
+        if procwatch::gauges_enabled() {
+            self.lease.set(self.heap_bytes());
+        }
     }
 
     #[cfg(test)]

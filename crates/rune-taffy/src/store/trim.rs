@@ -3,76 +3,10 @@
 #![forbid(unsafe_code)]
 
 use std::collections::HashSet;
+use std::hash::BuildHasherDefault;
 
+use super::tables::{FxU64, detailed_grid_info_bytes, key_map_bytes, remap_key_map, shrink_key_map};
 use super::*;
-
-#[inline]
-fn key_map_bytes<V>(map: &KeyMap<V>) -> usize {
-    let cap = map.capacity();
-    if cap == 0 {
-        0
-    } else {
-        // hashbrown allocates power-of-two bucket tables with a 7/8 max load factor.
-        let buckets = cap.saturating_mul(8).div_ceil(7).next_power_of_two().max(4);
-        buckets * (core::mem::size_of::<(u64, V)>() + 1)
-    }
-}
-
-#[inline]
-fn detailed_grid_info_bytes(info: &DetailedGridInfo) -> usize {
-    let tracks_bytes = |t: &taffy::DetailedGridTracksInfo| {
-        t.positions.capacity() * core::mem::size_of::<taffy::geometry::Line<f32>>()
-            + t.collapsed_tracks.capacity() * core::mem::size_of::<core::ops::Range<usize>>()
-    };
-    core::mem::size_of::<DetailedGridInfo>()
-        + tracks_bytes(&info.rows)
-        + tracks_bytes(&info.columns)
-        + info.items.capacity() * core::mem::size_of::<taffy::DetailedGridItemsInfo>()
-}
-
-#[inline]
-fn shrink_key_map<V>(map: &mut KeyMap<V>, idle_rest: bool, active_floor: usize) {
-    if map.is_empty() {
-        if idle_rest || map.capacity() > active_floor {
-            *map = KeyMap::default();
-        }
-        return;
-    }
-    if idle_rest {
-        if map.capacity() > map.len() {
-            map.shrink_to(map.len());
-        }
-    } else {
-        let cap = map.len().saturating_mul(2).max(active_floor);
-        if map.capacity() > cap {
-            map.shrink_to(cap);
-        }
-    }
-}
-
-#[inline]
-fn remap_key_map<V>(map: &mut KeyMap<V>, remap_table: &[u32], idle_rest: bool, active_floor: usize) {
-    if map.is_empty() {
-        if map.capacity() > 0 {
-            *map = KeyMap::default();
-        }
-        return;
-    }
-    let cap = if idle_rest {
-        map.len()
-    } else {
-        map.len().saturating_mul(2).max(active_floor)
-    };
-    let mut next = KeyMap::with_capacity_and_hasher(cap, Default::default());
-    for (old_s, val) in map.drain() {
-        if let Some(&new_s) = remap_table.get(old_s as usize)
-            && new_s != UNMOUNTED
-        {
-            next.insert(new_s as u64, val);
-        }
-    }
-    *map = next;
-}
 
 impl LayoutStore {
     fn drain_mutated_slots(&mut self) {
@@ -90,7 +24,12 @@ impl LayoutStore {
     /// (excluding any trailing `UNMOUNTED` suffix, with at least `256` interior dead slots).
     #[inline]
     fn has_interior_holes(&self, live: usize) -> bool {
-        let trailing_dead = self.node_idx.iter().rev().take_while(|&&n| n == UNMOUNTED).count();
+        let trailing_dead = self
+            .node_idx
+            .iter()
+            .rev()
+            .take_while(|&&n| n == UNMOUNTED)
+            .count();
         let effective_len = self.slots.len().saturating_sub(trailing_dead);
         let interior_dead = effective_len.saturating_sub(live);
         interior_dead >= Self::INTERIOR_COMPACT_MIN_DEAD
@@ -125,11 +64,12 @@ impl LayoutStore {
             free,
             curr_children,
             mutated_slots,
+            curr_live_slots,
+            prev_live_slots,
             box_written_slots,
             boxes_clean_since_apply,
             cache_overflows,
             grid_infos,
-            measures,
             resolved_insets,
             ..
         } = self;
@@ -137,6 +77,7 @@ impl LayoutStore {
         let mut new_slots = Vec::with_capacity(cap);
         let mut new_node_idx = Vec::with_capacity(cap);
         let mut new_slot_keys = Vec::with_capacity(cap);
+        let mut new_live_slots = Vec::with_capacity(cap);
         let mut new_zero_key_slot = None;
         for (&key, s_mut) in by_key.iter_mut() {
             let old_s = *s_mut as usize;
@@ -144,7 +85,8 @@ impl LayoutStore {
             remap_table[old_s] = new_s;
             let mut slot = core::mem::replace(&mut slots[old_s], RetainedSlot::empty());
             if idle_rest {
-                slot.cache.strip_overflow_measures(&mut slot.cache_overflow, cache_overflows);
+                slot.cache
+                    .strip_overflow_measures(&mut slot.cache_overflow, cache_overflows);
             }
             let me = node_idx[old_s];
             remap(me, SlotId(new_s));
@@ -152,6 +94,7 @@ impl LayoutStore {
             new_slots.push(slot);
             new_node_idx.push(me);
             new_slot_keys.push(key);
+            new_live_slots.push(new_s);
             if key == 0 {
                 new_zero_key_slot = Some(new_s);
             }
@@ -176,7 +119,6 @@ impl LayoutStore {
             }
         });
         remap_key_map(grid_infos, &remap_table, idle_rest, 8);
-        remap_key_map(measures, &remap_table, idle_rest, 16);
         remap_key_map(resolved_insets, &remap_table, idle_rest, 8);
         for slot in &mut new_slots {
             if slot.cache_overflow != NO_OVERFLOW {
@@ -188,10 +130,13 @@ impl LayoutStore {
                 );
             }
         }
-        cache_overflows.compact_handles(idle_rest, new_slots.iter_mut().map(|s| &mut s.cache_overflow));
+        cache_overflows
+            .compact_handles(idle_rest, new_slots.iter_mut().map(|s| &mut s.cache_overflow));
         *slots = new_slots;
         *node_idx = new_node_idx;
         *slot_keys = new_slot_keys;
+        *curr_live_slots = new_live_slots;
+        prev_live_slots.clear();
         *zero_key_slot = new_zero_key_slot;
         box_written_slots.clear();
         *boxes_clean_since_apply = false;
@@ -202,7 +147,6 @@ impl LayoutStore {
         shrink_key_map(&mut self.by_key, idle_rest, 64);
         if !already_remapped_aux {
             shrink_key_map(&mut self.grid_infos, idle_rest, 8);
-            shrink_key_map(&mut self.measures, idle_rest, 16);
             shrink_key_map(&mut self.resolved_insets, idle_rest, 8);
             let Self {
                 slots,
@@ -213,15 +157,23 @@ impl LayoutStore {
             if idle_rest {
                 for &s in by_key.values() {
                     let slot = &mut slots[s as usize];
-                    slot.cache.strip_overflow_measures(&mut slot.cache_overflow, cache_overflows);
+                    slot.cache
+                        .strip_overflow_measures(&mut slot.cache_overflow, cache_overflows);
                 }
             }
-            cache_overflows.compact_handles(idle_rest, slots.iter_mut().map(|s| &mut s.cache_overflow));
+            cache_overflows
+                .compact_handles(idle_rest, slots.iter_mut().map(|s| &mut s.cache_overflow));
         }
         self.child_scratch.clear();
         if idle_rest {
             self.prev_children = Vec::new();
+            self.prev_live_slots = Vec::new();
             self.child_scratch = Vec::new();
+            if self.curr_live_slots.is_empty() {
+                self.curr_live_slots = Vec::new();
+            } else if self.curr_live_slots.capacity() > self.curr_live_slots.len() {
+                self.curr_live_slots.shrink_to_fit();
+            }
             if self.mutated_slots.is_empty() {
                 self.mutated_slots = Vec::new();
             } else if self.mutated_slots.capacity() > self.mutated_slots.len() {
@@ -244,6 +196,14 @@ impl LayoutStore {
             let prev_cap = self.curr_children.len().max(64);
             if self.prev_children.capacity() > prev_cap.saturating_mul(2) {
                 self.prev_children.shrink_to(prev_cap);
+            }
+            self.prev_live_slots.clear();
+            let live_cap = self.curr_live_slots.len().saturating_mul(2).max(64);
+            if self.prev_live_slots.capacity() > live_cap {
+                self.prev_live_slots.shrink_to(live_cap);
+            }
+            if self.curr_live_slots.capacity() > live_cap {
+                self.curr_live_slots.shrink_to(live_cap);
             }
             let curr_cap = self.curr_children.len().saturating_mul(2).max(64);
             if self.curr_children.capacity() > curr_cap {
@@ -269,6 +229,7 @@ impl LayoutStore {
                 self.box_written_slots.shrink_to(bits_cap);
             }
         }
+        self.scratch.trim(idle_rest);
     }
 
     /// Shrinks storage when live occupancy drops below 25% of capacity.
@@ -289,18 +250,12 @@ impl LayoutStore {
         self.by_key.shrink_to(cap);
         self.curr_children.shrink_to(cap);
         self.prev_children = Vec::with_capacity(cap);
+        self.prev_live_slots = Vec::with_capacity(cap);
         self.child_scratch.shrink_to(64);
     }
 
-    /// Trims oversized slot, hash-table, child-arena, and overflow-slab capacity between commits.
-    ///
-    /// Compacts slots whenever `slots.capacity() > (live * 2).max(64)` or interior dead holes
-    /// exceed 25% of `slots.len()` (with at least `256` dead slots), remapping every live
-    /// `SlotId` across `by_key`, `curr_children`, `mutated_slots`, `grid_infos`, `measures`,
-    /// `resolved_insets`, `cache_overflows` (including cached `OofCandidates`), `root`, and `remap`.
-    /// When `!idle_rest`, warm `CompactCache` entries are preserved; when `idle_rest`,
-    /// measure-only overflow slots (`1..9`), `prev_children`, and scratch buffers are released
-    /// while preserving `cold_final` entries so ancestor dirty propagation remains sound.
+    /// Trims oversized slot, hash-table, child-arena, solver-scratch, and overflow-slab capacity
+    /// between commits.
     pub fn trim(
         &mut self,
         idle_rest: bool,
@@ -318,6 +273,8 @@ impl LayoutStore {
         let live = self.by_key.len();
         if live == 0 {
             self.mutated_slots.clear();
+            self.curr_live_slots.clear();
+            self.prev_live_slots.clear();
             self.zero_key_slot = None;
             if idle_rest {
                 self.slots = Vec::new();
@@ -361,10 +318,16 @@ impl LayoutStore {
 
     fn trim_slots_in_place(&mut self, idle_rest: bool) {
         let prev_len = self.slots.len();
-        let dead = self.node_idx.iter().rev().take_while(|&&n| n == UNMOUNTED).count();
+        let dead = self
+            .node_idx
+            .iter()
+            .rev()
+            .take_while(|&&n| n == UNMOUNTED)
+            .count();
         if dead > 0 {
             self.node_idx.truncate(self.node_idx.len() - dead);
-            self.slot_keys.truncate(self.slot_keys.len().saturating_sub(dead));
+            self.slot_keys
+                .truncate(self.slot_keys.len().saturating_sub(dead));
             self.slots.truncate(prev_len.saturating_sub(dead));
         }
         let new_len = self.slots.len();
@@ -396,9 +359,9 @@ impl LayoutStore {
         }
     }
 
-    /// Trims auxiliary tables, trailing dead slots, and (when `idle_rest`) measure-only overflow
-    /// entries and double-buffered child arenas between commits without renumbering any live
-    /// `SlotId` or clearing live `MUTATED_BIT` flags.
+    /// Trims auxiliary tables, trailing dead slots, solver scratch arenas, and (when `idle_rest`)
+    /// measure-only overflow entries and double-buffered child arenas between commits without
+    /// renumbering any live `SlotId` or clearing live `MUTATED_BIT` flags.
     pub fn trim_in_place(&mut self, idle_rest: bool) {
         debug_assert_eq!(
             self.phase,
@@ -429,6 +392,8 @@ impl LayoutStore {
                 + self.curr_children.capacity()
                 + self.child_scratch.capacity()
                 + self.mutated_slots.capacity()
+                + self.curr_live_slots.capacity()
+                + self.prev_live_slots.capacity()
                 + self.free.capacity())
                 * core::mem::size_of::<u32>()
             + key_map_bytes(&self.by_key);
@@ -449,7 +414,6 @@ impl LayoutStore {
             .sum();
         let cold_aux_bytes = key_map_bytes(&self.grid_infos)
             + grid_payload_bytes
-            + key_map_bytes(&self.measures)
             + key_map_bytes(&self.resolved_insets);
         StorageStats {
             live_nodes: self.by_key.len(),
@@ -461,7 +425,10 @@ impl LayoutStore {
             cold_style_bytes,
             cold_cache_bytes,
             cold_aux_bytes,
-            total_retained_bytes: inline_buffer_bytes + cold_style_bytes + cold_cache_bytes + cold_aux_bytes,
+            total_retained_bytes: inline_buffer_bytes
+                + cold_style_bytes
+                + cold_cache_bytes
+                + cold_aux_bytes,
         }
     }
 }

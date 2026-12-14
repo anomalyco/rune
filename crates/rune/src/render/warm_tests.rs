@@ -928,4 +928,50 @@ mod shutdown_machine {
         assert_eq!(slot.take(), Some(55));
         assert_eq!(slot.wait_until_zero_workers(Duration::from_secs(10)), 0);
     }
+
+    /// A worker panic inside `make()` must transition `Running -> NotStarted` and wake `take()`
+    /// cleanly without deadlocking, and `start_warm_outcome` preserves `NoHardwareAdapter`.
+    #[test]
+    fn worker_panic_unwinds_cleanly_and_start_warm_outcome_preserves_no_hardware_adapter() {
+        let t0 = crate::time::now();
+        let (_clock, slot) = watched_slot::<u32>(t0);
+        let started = Signal::new();
+        let started_w = Arc::clone(&started);
+        WarmSlot::start_warm_outcome(Arc::clone(&slot), Duration::from_secs(30), true, move || {
+            started_w.fire();
+            panic!("simulated driver panic during prewarm");
+        });
+        started.wait();
+        assert_eq!(slot.take(), None, "take() must wake and return None after worker panic");
+        assert_eq!(slot.wait_until_zero_workers(Duration::from_secs(10)), 0);
+        assert!(matches!(slot.state(), State::NotStarted { draining: 0 }));
+
+        // Hardware-only prewarm reporting NoHardwareAdapter leaves slot clean for software retry.
+        let (_clock2, slot2) = watched_slot::<u32>(t0);
+        let done_hw = Signal::new();
+        let done_hw_w = Arc::clone(&done_hw);
+        let hw_outcome = Arc::new(std::sync::Mutex::new(None));
+        let hw_outcome_w = Arc::clone(&hw_outcome);
+        WarmSlot::start_warm_outcome(Arc::clone(&slot2), Duration::from_secs(30), true, || {
+            crate::render::warm_machine::BuildOutcome::NoHardwareAdapter
+        });
+        WarmSlot::warm_then_checked(
+            Arc::clone(&slot2),
+            Duration::from_secs(30),
+            true,
+            || crate::render::warm_machine::BuildOutcome::NoHardwareAdapter,
+            Some,
+            move |outcome| {
+                *hw_outcome_w.lock().unwrap() = Some(outcome);
+                done_hw_w.fire();
+            },
+        )
+        .expect("spawn hardware_only warm_then_checked");
+        done_hw.wait();
+        assert_eq!(
+            *hw_outcome.lock().unwrap(),
+            Some(crate::render::warm_machine::WarmOutcome::NoHardwareAdapter),
+        );
+        assert_eq!(slot2.wait_until_zero_workers(Duration::from_secs(10)), 0);
+    }
 }

@@ -93,10 +93,10 @@ pub enum ImePurpose {
 pub fn text_input(edit: &TextEdit, style: TextStyle) -> El {
     let model_flags = InputModelFlags::of(edit);
     // An app may have assigned `edit.text` directly: clamp stale marks, blocks and caret to it.
-    let mut edit = edit.clone();
+    let mut edit = edit.view_snapshot();
     edit.set_single_line(false);
     edit.sync_invariants();
-    let direct = edit.is_direct_display();
+    let direct = register_direct_hint(&edit);
     let mut e = text(if direct {
         String::new()
     } else {
@@ -620,5 +620,51 @@ impl El {
             });
         }
         self
+    }
+}
+
+fn register_direct_hint(edit: &TextEdit) -> bool {
+    let direct = edit.is_direct_display();
+    if direct && !edit.text.is_empty() && !edit.is_secure() {
+        let last = edit
+            .last_edit()
+            .map(|le| (le.prev_rev, le.new_rev, le.prev_hash, le.new_hash, le.at, le.removed, le.inserted));
+        crate::text::ParagraphLayout::note_edit_hint(
+            edit.text.as_ptr().addr(),
+            edit.text.len(),
+            edit.model_id(),
+            edit.content_revision(),
+            edit.text_fingerprint().1,
+            last,
+        );
+    }
+    direct
+}
+
+impl El {
+    /// Owned counterpart of [`text_input`]: moves an already-detached [`TextEdit`] view snapshot
+    /// into the element without cloning `edit.text` a second time.
+    #[doc(hidden)]
+    pub fn text_input_owned(mut edit: TextEdit, style: TextStyle) -> El {
+        let model_flags = InputModelFlags::of(&edit);
+        edit.set_single_line(false);
+        edit.sync_invariants();
+        let direct = register_direct_hint(&edit);
+        let mut e = text(if direct { String::new() } else { edit.display().0 }).font(style);
+        e.role = RoleTag::TEXTBOX;
+        e.cold_mut().a11y.secure = edit.is_secure();
+        if let Some(t) = &mut e.text {
+            t.wrap = true;
+            t.set_wrap_anywhere(edit.is_secure());
+            t.redacted = edit.is_secure();
+            t.set_input_plain_content(direct);
+            if edit.is_byte_order() {
+                t.set_dir(TextDir::ByteOrder);
+            }
+        }
+        e.cold_mut().input = Some(Box::new(InputSpec::new(edit, model_flags)));
+        e.sync_input_pills();
+        e.sync_input_rich();
+        e
     }
 }

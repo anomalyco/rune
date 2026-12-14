@@ -64,7 +64,7 @@ fn append_view(s: &AppendScene, _: &mut Cx<AppendScene>) -> El {
 }
 
 #[test]
-fn desktop_gpu_page0_starts_at_1024_rows_and_secondary_page_starts_at_256_rows() {
+fn desktop_gpu_page0_starts_at_256_rows_and_grows_smoothly_on_demand() {
     let _image_lock = crate::render::image_upload_offthread_tests::lock_gpu_image_test_shared();
     let Some(gpu) = Gpu::test_headless_or_noop() else {
         return;
@@ -72,18 +72,11 @@ fn desktop_gpu_page0_starts_at_1024_rows_and_secondary_page_starts_at_256_rows()
     let (device, queue) = (&gpu.device, &gpu.queue);
     let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
     renderer.attach_gpu(&gpu);
-    assert_eq!(renderer.atlas.height(), ATLAS_PAGE0_START_ROWS);
-    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
-    assert_eq!(
-        renderer.atlas.height(),
-        1024,
-        "desktop GPU page 0 must pre-size to 1024 rows (2 MiB R8Unorm)",
-    );
-    #[cfg(any(target_os = "ios", target_os = "android"))]
+    assert_eq!(ATLAS_PAGE0_START_ROWS, 256);
     assert_eq!(
         renderer.atlas.height(),
         256,
-        "mobile GPU page 0 must keep 256 rows (512 KiB)",
+        "page 0 must start at 256 rows (512 KiB R8Unorm) and grow on demand",
     );
 
     let mut text_sys = crate::text::TextSystem::default();

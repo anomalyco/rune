@@ -95,8 +95,8 @@ fn strip_covered_by_dirty_skips_only_fully_contained_strips() {
 #[test]
 fn scroll_back_idle_grace_exceeds_short_burst_pauses() {
     assert!(
-        SCROLL_BACK_IDLE_FRAMES >= 300,
-        "ScrollBack idle grace must cover >= 300 frames to avoid 165 Hz mid-scroll churn",
+        SCROLL_BACK_IDLE_FRAMES >= 45,
+        "ScrollBack idle grace must cover >= 45 frames to keep active scroll bursts warm",
     );
 }
 

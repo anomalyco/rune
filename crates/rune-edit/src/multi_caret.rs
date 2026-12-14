@@ -60,6 +60,27 @@ impl Caret {
     }
 }
 
+/// Stack-inline snapshot of a [`TextEdit`]'s carets and bidi affinity for O(1),
+/// zero-allocation selection-change detection in single-caret mode.
+#[doc(hidden)]
+#[derive(Clone, Debug, PartialEq)]
+pub enum CaretStamp {
+    Single(usize, usize, parley::Affinity),
+    Multi(Vec<Caret>, parley::Affinity),
+}
+
+impl CaretStamp {
+    /// Whether the caret byte offsets (ignoring bidi affinity) are equal.
+    #[inline]
+    pub fn same_carets(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Single(a1, f1, _), Self::Single(a2, f2, _)) => a1 == a2 && f1 == f2,
+            (Self::Multi(c1, _), Self::Multi(c2, _)) => c1 == c2,
+            _ => false,
+        }
+    }
+}
+
 /// Internal snapshot of one caret's full state (`anchor`, `focus`, vertical `column`, and bidi
 /// `affinity`), used to preserve existing carets across an additive pointer drag.
 #[doc(hidden)]
@@ -128,6 +149,20 @@ impl TextEdit {
             out.push(Caret::selection(ca, cf));
         }
         out
+    }
+
+    /// Stack-inline caret/selection stamp for O(1), zero-allocation change detection in
+    /// single-caret mode.
+    #[doc(hidden)]
+    #[inline]
+    pub fn caret_stamp(&self) -> CaretStamp {
+        if self.secondary.is_empty() {
+            let (a, b) = self.range();
+            let (anchor, focus) = if self.anchor <= self.focus { (a, b) } else { (b, a) };
+            CaretStamp::Single(anchor, focus, self.affinity)
+        } else {
+            CaretStamp::Multi(self.carets(), self.affinity)
+        }
     }
 
     /// Secondary carets (excluding primary) as `(anchor, focus, affinity)`, for painting and

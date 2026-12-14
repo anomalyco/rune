@@ -31,7 +31,7 @@ use crate::machine::Effects;
 use crate::time::Instant;
 
 /// How long a window or overlay draws nothing before it gives back what its screen doesn't use.
-pub(crate) const REST_AFTER: Duration = Duration::from_secs(10);
+pub(crate) const REST_AFTER: Duration = Duration::from_secs(2);
 /// The same while the system says memory is low.
 pub(crate) const PRESSED_AFTER: Duration = Duration::from_secs(1);
 /// How long continuous drawing may keep pushing [`REST_AFTER`] out before issuing one periodic
@@ -214,9 +214,9 @@ mod tests {
         let mut state = Rest::default();
         assert!(step(&mut state, RestEvent::Drew { now: t0, low: false }).is_empty());
 
-        // Continuous drawing every 5 s keeps resetting the 10 s idle timer, never going Idle.
+        // Continuous drawing every 1 s keeps resetting the 2 s idle timer, never going Idle.
         let mut trims = Vec::new();
-        for sec in (5..=95).step_by(5) {
+        for sec in 1..=95 {
             let now = t0 + Duration::from_secs(sec);
             let eff: Vec<_> = step(&mut state, RestEvent::Woke { now }).into_iter().collect();
             if !eff.is_empty() {
@@ -251,7 +251,7 @@ mod tests {
             step(&mut state, RestEvent::Unseen).into_iter().collect::<Vec<_>>(),
             vec![RestEffect::GiveBackAll],
         );
-        let resume = t0 + Duration::from_secs(25);
+        let resume = t0 + Duration::from_secs(29);
         assert!(step(&mut state, RestEvent::Drew { now: resume, low: false }).is_empty());
         assert!(step(&mut state, RestEvent::Woke { now: t0 + SUSTAINED_TRIM_AFTER }).is_empty());
 
@@ -308,7 +308,7 @@ mod tests {
         // Resuming starts a fresh SUSTAINED_TRIM_AFTER window while drawing keeps due sliding.
         let resume = idle_at + Duration::from_secs(10);
         assert!(step(&mut state, RestEvent::Drew { now: resume, low: false }).is_empty());
-        for sec in [8, 16, 24] {
+        for sec in 1..30 {
             let t = resume + Duration::from_secs(sec);
             assert!(step(&mut state, RestEvent::Woke { now: t }).is_empty());
             assert!(step(&mut state, RestEvent::Drew { now: t, low: false }).is_empty());
@@ -437,8 +437,8 @@ mod tests {
             "all frames within one second must share one WaitUntil deadline",
         );
 
-        // Also exercise the due > soft_due branch (22 s of drawing pushes due past 30 s anchor).
-        let late = t0 + Duration::from_secs(22);
+        // Also exercise the due > soft_due branch (29 s of drawing pushes due past 30 s anchor).
+        let late = t0 + Duration::from_secs(29);
         let mut late_distinct = Vec::new();
         for frame in 1..=60u64 {
             let now = late + Duration::from_millis(frame * 16);

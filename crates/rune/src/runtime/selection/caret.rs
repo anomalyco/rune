@@ -3,29 +3,25 @@
 //! is re-measured in the same commit when an edit moves it.
 use super::*;
 
-/// Snapshot of a focused field's text and caret before an `El::on_input_key` handler runs.
+/// Snapshot of a focused field's text fingerprint and caret before an `El::on_input_key` handler runs.
 pub(in crate::runtime) struct CaretFollowCheck {
     path: String,
-    text: crate::edit::Wiped,
-    carets: Vec<crate::Caret>,
-    affinity: parley::Affinity,
+    text_fp: (usize, u64),
+    carets: crate::edit::CaretStamp,
 }
 
 impl CaretFollowCheck {
     pub(in crate::runtime) fn new(path: String, edit: &crate::TextEdit) -> Self {
         Self {
             path,
-            text: crate::edit::Wiped(edit.text.clone()),
-            carets: edit.carets(),
-            affinity: edit.affinity,
+            text_fp: edit.text_fingerprint(),
+            carets: edit.caret_stamp(),
         }
     }
 
     pub(in crate::runtime) fn changed(&self, path: &str, edit: &crate::TextEdit) -> bool {
         if self.path != path { return false; }
-        self.carets != edit.carets()
-            || self.affinity != edit.affinity
-            || self.text.as_str() != edit.text.as_str()
+        self.carets != edit.caret_stamp() || self.text_fp != edit.text_fingerprint()
     }
 }
 

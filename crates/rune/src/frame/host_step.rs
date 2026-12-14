@@ -414,26 +414,6 @@ pub(crate) const fn encoder_poll_order(backend: wgpu::Backend, vendor: u32, lost
     }
 }
 
-/// Caches the PCI vendor ID for a D3D12 adapter by its boot-unique `LUID` (no per-frame alloc).
-#[cfg(target_os = "windows")]
-#[allow(unsafe_code)]
-fn cached_adapter_vendor(gpu: &Gpu) -> u32 {
-    thread_local! {
-        static LAST: std::cell::Cell<Option<(i32, u32, u32)>> = const { std::cell::Cell::new(None) };
-    }
-    // SAFETY: `as_hal` borrows the live D3D12 device; `GetAdapterLuid` reads its immutable LUID.
-    let luid = unsafe { gpu.device.as_hal::<wgpu::hal::api::Dx12>().map(|h| h.raw_device().GetAdapterLuid()) };
-    if let Some(l) = luid && let Some((hi, lo, v)) = LAST.get() && hi == l.HighPart && lo == l.LowPart {
-        return v;
-    }
-    let vendor = gpu.adapter.get_info().vendor;
-    if let Some(l) = luid { LAST.set(Some((l.HighPart, l.LowPart, vendor))); }
-    vendor
-}
-
-#[cfg(all(not(target_arch = "wasm32"), not(target_os = "windows")))]
-fn cached_adapter_vendor(gpu: &Gpu) -> u32 { gpu.adapter.get_info().vendor }
-
 #[cfg(not(target_arch = "wasm32"))]
 #[inline]
 fn create_frame_encoder_with<E>(
@@ -479,7 +459,7 @@ fn create_frame_encoder_with<E>(
 #[inline]
 pub(crate) fn create_frame_encoder(gpu: &Gpu) -> wgpu::CommandEncoder {
     let (backend, lost) = (gpu.backend(), gpu.is_lost());
-    let vendor = if !lost && matches!(backend, wgpu::Backend::Dx12) { cached_adapter_vendor(gpu) } else { 0 };
+    let vendor = gpu.vendor();
     create_frame_encoder_with(
         backend,
         vendor,

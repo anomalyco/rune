@@ -185,7 +185,10 @@ impl TextSystem {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn begin_async(&mut self, slot: Option<FallbackSlot>) -> Option<bool> {
-        if !self.fallbacks.async_load.is_enabled() { return None; }
+        if !self.fallbacks.async_load.is_enabled() {
+            let waker = crate::fonts::face_weights::boot_async_fallback_waker()?;
+            self.set_async_fallback_waker(Some(waker));
+        }
         self.has_unresolved_fallback = true;
         Some(slot.is_none_or(|s| self.fallbacks.async_load.mark_pending(s)))
     }
@@ -674,6 +677,26 @@ impl TextSystem {
                 }
             },
         ) {
+            // While `FallbackJob::SystemMono` loads bold/italic/fallback monospace faces off-thread,
+            // map only the 1 primary upright face on Apple/Windows so Frame 1 renders real monospace
+            // immediately; `finish_system_mono_preloaded` merges the full stack once it arrives.
+            #[cfg(any(target_vendor = "apple", windows))]
+            if let Some(primary) = super::platform::primary_mono_file(SYSTEM_MONO_FAMILIES) {
+                let _fb = crate::profile::TextStageScope::enter(crate::profile::TextStage::SystemFallback);
+                let added = self.load_font_files(vec![primary]);
+                let mut names: Vec<String> = SYSTEM_MONO_FAMILIES
+                    .iter()
+                    .filter(|n| self.family_aliases.resolve_id(&mut self.font_cx.collection, n).is_some())
+                    .map(|n| (*n).to_owned())
+                    .collect();
+                if names.is_empty() {
+                    names.extend(added.into_iter().filter_map(|id| self.font_cx.collection.family_name(id).map(str::to_owned)));
+                }
+                if !names.is_empty() {
+                    self.system_mono = Some(names);
+                    return self.system_mono.as_deref().unwrap_or_default();
+                }
+            }
             return &[];
         }
         self.system_mono.as_deref().unwrap_or_default()

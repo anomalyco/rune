@@ -843,22 +843,22 @@ fn active_trim_expires_sparse_damage_at_4s_and_unfocus_at_2s() {
     let trim = RetainedEvent::ActiveTrim;
     let s64 = spec((64, 64), wgpu::TextureFormat::Rgba8Unorm, false);
 
-    // Behind expires at 4 s (ACTIVE_TRIM_BEHIND_MAX_AGE / ACTIVE_TRIM_CURRENT_MAX_AGE).
+    // Behind expires at 2 s (ACTIVE_TRIM_BEHIND_MAX_AGE / ACTIVE_TRIM_CURRENT_MAX_AGE).
     st.install(test_retained(&device, (64, 64), "sparse behind"));
     step(&mut st, partial, 0);
-    step(&mut st, RetainedEvent::DrawFailedOrUnarmed, 1_000);
-    step(&mut st, RetainedEvent::DrawFailedOrUnarmed, 3_000);
-    assert!(step(&mut st, trim, 3_999).is_none());
-    assert!(step(&mut st, trim, 4_000).is_some());
+    step(&mut st, RetainedEvent::DrawFailedOrUnarmed, 500);
+    step(&mut st, RetainedEvent::DrawFailedOrUnarmed, 1_500);
+    assert!(step(&mut st, trim, 1_999).is_none());
+    assert!(step(&mut st, trim, 2_000).is_some());
     assert!(matches!(st, RetainedState::Cold));
 
-    // Current expires at 4 s without a partial draw (whole catch-up does not refresh last_partial_at).
+    // Current expires at 2 s without a partial draw (whole catch-up does not refresh last_partial_at).
     st.install(test_retained(&device, (64, 64), "sparse current"));
     step(&mut st, partial, 10_000);
-    step(&mut st, RetainedEvent::DrawFailedOrUnarmed, 11_000);
-    step(&mut st, whole, 12_000);
-    assert!(step(&mut st, trim, 13_999).is_none());
-    assert!(step(&mut st, trim, 14_000).is_some());
+    step(&mut st, RetainedEvent::DrawFailedOrUnarmed, 10_500);
+    step(&mut st, whole, 11_000);
+    assert!(step(&mut st, trim, 11_999).is_none());
+    assert!(step(&mut st, trim, 12_000).is_some());
     assert!(matches!(st, RetainedState::Cold));
 
     // Sustained window unfocus (> 2 s) releases Current, suppresses reallocation, and resumes on focus.

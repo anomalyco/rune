@@ -46,9 +46,9 @@ impl RuntimeCore {
     }
 
     pub(in crate::runtime) fn focused_layout(&mut self) -> Option<TextLayout> {
-        let path = self.kbd.focus.owned()?;
+        let path = self.kbd.focus.path()?;
         let s = self.env.scale;
-        let n = self.node(&path)?;
+        let n = self.node(path)?;
         // The field shows its edit's display text: the layout it drew is that text's. A secret
         // draws its mask, so the keys move through a layout of what it holds.
         if let Some(l) = n.text_layout().cloned().filter(|_| n.text().is_some_and(|t| !t.redacted)) {

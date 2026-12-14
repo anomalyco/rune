@@ -271,7 +271,6 @@ impl RuntimeCore {
             || !list_node.virtual_list()
             || list_node.virtual_items()
             || list_node.scroll.is_some()
-            || list_node.growth.is_none()
             || list_node.flow() != crate::el::Flow::Ltr
         {
             return Err(());
@@ -288,8 +287,6 @@ impl RuntimeCore {
         if v.scroll_path != scroll_node.path.as_str()
             || !v.indexed
             || v.horizontal
-            || v.is_grid()
-            || !v.uses_growth_rows()
             || v.nested
             || v.passed()
             || v.is_rebased()
@@ -467,6 +464,13 @@ impl RuntimeCore {
             .handlers
             .get()
             .is_some_and(|h| h.on_visible_rows.is_some());
+        if has_vis_obs && v.is_grid() {
+            // `VirtualWindowCertificate::observed_visible_*` compares row indices directly against
+            // `0..total_rows`, whereas `virtual_grid` reports item ranges (`0..keys.len()`); fail
+            // closed only when a grid attaches `on_visible_rows`.
+            painted_coverage.has_pose_blocking_descendants = true;
+            return None;
+        }
 
         let (obs_start, obs_end, vis_off_min, vis_off_max_excl, vis_bot_min_excl, vis_bot_max_incl) =
             if has_vis_obs {

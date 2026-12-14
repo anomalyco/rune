@@ -45,6 +45,17 @@ pub(super) fn try_cached_fallback_family_files(chars: &[char], _: Option<&str>) 
     chars.is_empty().then(Vec::new)
 }
 
+/// Single primary regular upright font file for the first installed family in `names` (used by
+/// `ui-monospace` so Frame 1 maps one primary monospace face instead of up to 12 fallback files).
+pub(super) fn primary_mono_file(names: &[&str]) -> Option<PathBuf> {
+    for &name in names {
+        if let Some((path, _)) = default_face_path_and_index(name) {
+            return Some(path);
+        }
+    }
+    None
+}
+
 /// The files of the installed families `names` (any of their names, case aside), in order, each
 /// file once. Nothing is opened: the paths come from the font cache.
 pub(super) fn family_files(names: &[&str]) -> Vec<PathBuf> {
@@ -72,9 +83,7 @@ pub(super) fn family_files(names: &[&str]) -> Vec<PathBuf> {
     })
 }
 
-/// The default (regular upright, or first available) local face `(path, index)` of `name` in
-/// DirectWrite's system font collection, read from Windows' font cache without opening font files.
-pub(super) fn default_face(name: &str) -> Option<super::installed::FamilyFace> {
+fn default_face_path_and_index(name: &str) -> Option<(PathBuf, u32)> {
     DW.with(|dw| {
         let dw = dw.as_ref()?;
         let (mut index, mut exists) = (0u32, BOOL(0));
@@ -90,9 +99,16 @@ pub(super) fn default_face(name: &str) -> Option<super::installed::FamilyFace> {
             let font = pick_default_font(&family)?;
             let face_ref = font.GetFontFaceReference().ok()?;
             let path = path_of(&face_ref)?;
-            Some(super::installed::FamilyFace::from_path(path, face_ref.GetFontFaceIndex()))
+            Some((path, face_ref.GetFontFaceIndex()))
         }
     })
+}
+
+/// The default (regular upright, or first available) local face `(path, index)` of `name` in
+/// DirectWrite's system font collection, read from Windows' font cache without opening font files.
+pub(super) fn default_face(name: &str) -> Option<super::installed::FamilyFace> {
+    let (path, index) = default_face_path_and_index(name)?;
+    Some(super::installed::FamilyFace::from_path(path, index))
 }
 
 /// Picks the family's regular upright normal-stretch face, preferring non-simulated faces over

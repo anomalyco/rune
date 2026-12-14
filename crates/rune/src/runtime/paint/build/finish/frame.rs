@@ -146,8 +146,10 @@ impl RuntimeCore {
         } else {
             self.scroll.sticky_frame.clear();
         }
-        let sel_ranges = self.painted_selection_ranges();
-        let mark_ranges = self.mark_ranges();
+        let mut sel_ranges = paint_state::PooledRanges::take();
+        self.painted_selection_ranges_into(sel_ranges.as_mut_vec());
+        let mut mark_ranges = paint_state::PooledRanges::take();
+        self.mark_ranges_into(mark_ranges.as_mut_vec());
         self.ime_area = None;
         self.edit.ime_option_as_alt = crate::OptionAsAlt::None;
         self.edit.ime_purpose = crate::ImePurpose::Normal;

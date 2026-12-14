@@ -469,9 +469,11 @@ impl TextEdit {
         self.sync_invariants();
         for effect in ime::step(&mut self.composition, ime::Event::Ime(ev)) {
             match effect {
-                ime::Effect::Commit(mut s) => {
+                ime::Effect::Commit(s) => {
                     self.commit_composed(&s);
-                    s.zeroize();
+                    if let std::borrow::Cow::Owned(mut owned) = s {
+                        owned.zeroize();
+                    }
                 }
                 // Reconversion: the composition that follows replaces the selection.
                 ime::Effect::Select(range) => {
@@ -488,7 +490,7 @@ impl TextEdit {
     /// as each Hangul syllable or kana phrase a person commits is part of what they type, the
     /// way a browser's field groups them.
     pub(super) fn commit_composed(&mut self, s: &str) {
-        let clean = self.sanitize(s);
+        let clean = self.sanitize_borrowed(s);
         if clean.is_empty() { return; }
         let prev_rev = self.content_rev.get();
         let kind = if clean.contains(['\r', '\n']) { EditKind::LineBreak } else { EditKind::Text };

@@ -52,6 +52,13 @@ impl Host {
         self.wake_input_pane_if_pending();
         if !self.post_frame_owed() { return false; }
         if input_waiting() { return true; }
+        // Start background GPU handover promptly on the very first idle turn after CPU Frame 1
+        // instead of waiting behind `Ready -> Hooks -> Ime` turns, and run `rune-gpu-window` at
+        // NORMAL priority so handover finishes in parallel with startup chores.
+        if self.gpu_owed() {
+            self.timed_cpu_idle();
+            return self.post_frame_owed();
+        }
         match self.chores {
             Chores::Ready => {
                 self.chores = Chores::Hooks;
@@ -77,7 +84,6 @@ impl Host {
                     self.note_hooks_ran();
                 }
             }
-            Chores::Ime if self.gpu_owed() => self.timed_cpu_idle(),
             Chores::Ime => {
                 self.chores = Chores::Done;
                 if let Some(w) = &self.win {
@@ -88,7 +94,6 @@ impl Host {
                     );
                 }
             }
-            Chores::Done if self.gpu_owed() => self.timed_cpu_idle(),
             Chores::Done if self.a11y_owed() => self.a11y_after_frame(),
             Chores::Done => { let _stages = self.observability.scope_stages(None); self.app.text_idle_turn(); }
         }
