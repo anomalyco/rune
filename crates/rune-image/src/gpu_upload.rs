@@ -97,8 +97,10 @@ pub mod test_scope {
 /// Decoded still images with `width > STANDALONE_IMAGE_THRESHOLD || height > STANDALONE_IMAGE_THRESHOLD`,
 /// images explicitly warmed with [`crate::Image::warm`], and all block-compressed images receive a
 /// dedicated per-image multi-mip GPU texture uploaded off the UI thread so they never share a
-/// growing shelf page and never re-upload on page growth.
-pub const STANDALONE_IMAGE_THRESHOLD: u32 = 256;
+/// growing shelf page and never re-upload on page growth. Keeping `<= 512 px` thumbnails (such as
+/// Retina `320 × 320 px` image cards) on shared shelf pages batches them into a handful of
+/// instanced draw calls instead of hundreds of standalone textures and bind groups.
+pub const STANDALONE_IMAGE_THRESHOLD: u32 = 512;
 
 /// Whether a decoded still image of `w × h` pixels exceeds the small-image shelf threshold and
 /// should use a standalone per-image multi-mip texture.

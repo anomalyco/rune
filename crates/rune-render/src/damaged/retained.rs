@@ -227,10 +227,10 @@ pub const ACTIVE_TRIM_RELEASE_FRAMES: u32 = BEHIND_RELEASE_FRAMES;
 const _: () = assert!(ACTIVE_TRIM_RELEASE_FRAMES >= 2);
 
 /// Maximum monotonic age without a `KeptDraw::Partial` draw before active soft trim releases
-/// `RetainedState::Current` (shortened from `15 s` -> `4 s`).
-pub const ACTIVE_TRIM_CURRENT_MAX_AGE: Duration = Duration::from_secs(4);
+/// `RetainedState::Current` (shortened from `4 s` -> `2 s` to align with idle rest).
+pub const ACTIVE_TRIM_CURRENT_MAX_AGE: Duration = Duration::from_secs(2);
 /// Maximum monotonic age in `RetainedState::Behind` before active soft trim releases it.
-pub const ACTIVE_TRIM_BEHIND_MAX_AGE: Duration = Duration::from_secs(4);
+pub const ACTIVE_TRIM_BEHIND_MAX_AGE: Duration = Duration::from_secs(2);
 /// Sustained window unfocus duration after which `retained_damage` is released and suppressed
 /// until focus returns (`2 s`).
 pub const UNFOCUSED_RETAINED_RELEASE_AFTER: Duration = Duration::from_secs(2);

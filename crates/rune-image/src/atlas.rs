@@ -26,23 +26,11 @@ pub use dirty::{DirtyAtlasRect, DirtyImages};
 pub use standalone::StandaloneUpload;
 
 pub const IMAGE_ATLAS_SIZE: u32 = 1024;
-/// Maximum retained atlas pages when evicting unshown slots across frames.
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-pub const IMAGE_ATLAS_MAX_PAGES: usize = 10;
-/// Maximum retained atlas pages when evicting unshown slots across frames (tightened on browser `wasm32`).
-#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+/// Maximum retained atlas pages when evicting unshown slots across frames (4 full 1024×1024 pages = 16 MiB).
 pub const IMAGE_ATLAS_MAX_PAGES: usize = 4;
-/// Maximum retained decoded pixel bytes across atlas pages (40 MiB: 10 full 1024×1024 pages).
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-pub const IMAGE_ATLAS_MAX_BYTES: usize = 40 * 1024 * 1024;
-/// Maximum retained decoded pixel bytes across atlas pages (16 MiB on browser `wasm32`: exact 4 × 4 MiB match).
-#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+/// Maximum retained decoded pixel bytes across atlas pages (16 MiB: exact 4 × 4 MiB match).
 pub const IMAGE_ATLAS_MAX_BYTES: usize = 16 * 1024 * 1024;
-/// Maximum retained slot entries in the atlas.
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-pub const IMAGE_ATLAS_MAX_SLOTS: usize = 2560;
-/// Maximum retained slot entries in the atlas (tightened on browser `wasm32`).
-#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+/// Maximum retained slot entries in the atlas (256 64×64 slots per page × 4 pages).
 pub const IMAGE_ATLAS_MAX_SLOTS: usize = 1024;
 
 /// The largest texture side of any GPU that draws images in this process (`limit_side`).
@@ -62,11 +50,11 @@ pub fn max_side() -> u32 {
 #[doc(hidden)]
 pub const IMAGE_PAGE_START_ROWS: u32 = 64;
 /// Unshown frames a live (`strong_count > 0`) slot on pages `0..IMAGE_ATLAS_MAX_PAGES` stays
-/// resident before [`ImageAtlas::end_frame`] evicts it (scales with frame rate: ~3.6 s at 165 Hz,
-/// ~10 s at 60 Hz), keeping brief tab switches and flickers warm across pages without letting
-/// offscreen assets fragment pages indefinitely (still bounded by page/byte/slot caps and released
+/// resident before [`ImageAtlas::end_frame`] evicts it (~0.75 s at 120 Hz, ~1.5 s at 60 Hz),
+/// keeping brief tab switches and flickers warm across pages without letting offscreen assets
+/// fragment shelf pages indefinitely (still bounded by page/byte/slot caps and released
 /// immediately on [`ImageAtlas::rest`]).
-pub(crate) const UNSHOWN_GRACE_FRAMES: u64 = 600;
+pub(crate) const UNSHOWN_GRACE_FRAMES: u64 = 90;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Placed {
@@ -450,7 +438,7 @@ impl ImageAtlas {
             };
         }
         // Standalone per-image multi-mip RGBA8 placement for decoded still images above the
-        // small-image threshold (> 256 px) or explicitly warmed with `Image::warm()`.
+        // small-image threshold (> 512 px) or explicitly warmed with `Image::warm()`.
         enum StandaloneDispatch {
             Retained(Arc<crate::Decoded>),
             GpuOnly(Arc<crate::GpuOnlyImage>, Option<Arc<crate::Decoded>>),

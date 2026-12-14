@@ -797,3 +797,71 @@ fn stick_bottom_pinned_and_unpinned_virtual_remount_preserves_clamp_and_notifica
         assert_eq!(rt_b.stats.remount_boundary_blocked_total(), 0);
     }
 }
+
+#[test]
+fn virtual_grid_and_definite_sized_images_admit_remount_layout_boundary() {
+    use crate::pixels::Pixels;
+
+    fn view(_: &Pixels, _: &mut Cx<Pixels>) -> El {
+        let grid = el().key("shelf").w_full().virtual_grid(
+            240,
+            (96.0, 96.0),
+            |_: &Pixels, i| Cow::Owned(format!("card-{i}")),
+            |thumb: &Pixels, i| {
+                el().size(96.0, 96.0)
+                    .pixels_fit(thumb, crate::SurfaceFit::Fill)
+                    .child(text(format!("{i}")).font(TextStyle::new(11.0, 400.0)))
+            },
+        );
+        col()
+            .size(400.0, 300.0)
+            .child(row().key("hdr").size(400.0, 40.0).child(text("Shelf")))
+            .child(
+                col()
+                    .key("vp")
+                    .size(400.0, 260.0)
+                    .scroll(ScrollSpec {
+                        stick_bottom: false,
+                    })
+                    .child(grid),
+            )
+    }
+
+    let thumb = Pixels::new();
+    thumb.set(320, 320, vec![128u8; 320 * 320 * 4]);
+    let mut rt_cand = Runtime::new(thumb.clone(), view, (400.0, 300.0), Env::new(true, 1.0));
+    let mut rt_ref = Runtime::new(thumb, view, (400.0, 300.0), Env::new(true, 1.0));
+    rt_ref.set_remount_layout_boundary(false);
+    rt_cand.set_wheel_glide(false);
+    rt_ref.set_wheel_glide(false);
+
+    rt_cand.frame(0.0);
+    rt_ref.frame(0.0);
+    while rt_cand.frame(DT) | rt_ref.frame(DT) {}
+
+    rt_cand.stats.bounded_remounts = 0;
+    let remounts0 = rt_cand.stats.remounts;
+
+    for step in 0..10 {
+        rt_cand.wheel(200.0, 180.0, -140.0);
+        rt_ref.wheel(200.0, 180.0, -140.0);
+        rt_cand.frame(DT);
+        rt_ref.frame(DT);
+        assert_bit_exact_parity(
+            &rt_cand,
+            &rt_ref,
+            (400.0, 300.0),
+            1.0,
+            &format!("virtual-grid boundary step {step}"),
+        );
+    }
+
+    assert!(rt_cand.stats.remounts > remounts0, "virtual_grid must remount");
+    if rt_cand.core().commit.layout.supports_subtree_layout() {
+        assert!(
+            rt_cand.stats.bounded_remounts > 0,
+            "uniform virtual_grid + definite pixels_fit cards must admit LayoutBoundary: {:?}",
+            rt_cand.stats
+        );
+    }
+}

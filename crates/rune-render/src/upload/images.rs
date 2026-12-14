@@ -689,4 +689,82 @@ mod tests {
         let _ = renderer.give_back(true, &mut resident, &images);
         assert!(!renderer.has_images());
     }
+
+    #[test]
+    fn worker_evict_unshown_for_device_drops_only_unshown_slots() {
+        let _lock = BUDGET_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((device, queue)) = test_device_and_queue() else {
+            return;
+        };
+        let key = crate::DeviceKey::next();
+        let lost = Arc::new(AtomicBool::new(false));
+        let _guard = crate::upload::worker::ImageUploadGuard::register(&device, &queue, key, lost);
+        let dev_key = key.as_u64();
+
+        let cache = rune_image::ImageCache::new(Arc::new(|| {}));
+        let w = rune_image::STANDALONE_IMAGE_THRESHOLD + 64;
+        let shown = cache.rgba(w, 64, vec![200u8; w as usize * 64 * 4]);
+        let offscreen = cache.rgba(w, 64, vec![50u8; w as usize * 64 * 4]);
+        assert_eq!(shown.wait(), Ok([w, 64]));
+        assert_eq!(offscreen.wait(), Ok([w, 64]));
+        shown.warm();
+        offscreen.warm();
+
+        let deadline = rune_core::time::now() + std::time::Duration::from_secs(5);
+        while !(shown.is_resident_on(dev_key) && offscreen.is_resident_on(dev_key)) {
+            assert!(
+                rune_core::time::now() < deadline,
+                "warmed standalone images must become resident"
+            );
+            std::thread::yield_now();
+        }
+
+        let mut atlas = ImageAtlas::default();
+        atlas.set_backing(rune_image::pixels::Backing::Gpu);
+        atlas.set_gpu_device_key(Some(dev_key));
+        assert!(atlas.place(shown.pixels(), [w as f32, 64.0]).is_some());
+        atlas.end_frame();
+
+        let keep = atlas.active_gpu_slot_ptrs();
+        let now = rune_core::time::now();
+        // Recently uploaded/touched texture in another window (< REST_EVICT_STALE_AGE) is preserved.
+        assert!(!crate::upload::worker::evict_stale_for_device(
+            dev_key,
+            &keep,
+            now,
+            crate::upload::worker::REST_EVICT_STALE_AGE,
+        ));
+        assert!(offscreen.is_resident_on(dev_key), "fresh sibling-window texture must stay warm");
+
+        // Once strictly stale (>= REST_EVICT_STALE_AGE), unshown texture evicts while shown stays.
+        let later = now + crate::upload::worker::REST_EVICT_STALE_AGE + std::time::Duration::from_secs(1);
+        assert!(crate::upload::worker::evict_stale_for_device(
+            dev_key,
+            &keep,
+            later,
+            crate::upload::worker::REST_EVICT_STALE_AGE,
+        ));
+        assert!(
+            shown.is_resident_on(dev_key),
+            "shown standalone texture must stay resident across rest"
+        );
+        assert!(
+            !offscreen.is_resident_on(dev_key),
+            "stale unshown standalone texture must evict on rest"
+        );
+
+        // A single oversized texture exceeding max_bytes must never self-evict on publish.
+        crate::upload::worker::set_resident_budget_for_test(dev_key, 8, 1);
+        let huge = cache.rgba(w, 64, vec![99u8; w as usize * 64 * 4]);
+        assert_eq!(huge.wait(), Ok([w, 64]));
+        huge.warm();
+        let huge_deadline = rune_core::time::now() + std::time::Duration::from_secs(5);
+        while !huge.is_resident_on(dev_key) {
+            assert!(
+                rune_core::time::now() < huge_deadline,
+                "single oversized texture must stay resident and never self-evict"
+            );
+            std::thread::yield_now();
+        }
+    }
 }
