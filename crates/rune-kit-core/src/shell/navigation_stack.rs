@@ -27,8 +27,7 @@ use crate::{Button, ButtonVariant, ControlSize, Kit, glyphs, nonblank};
 mod live;
 use live::{
     FocusSync, LiveSlide, UnmanagedSwipe, apply_swipe_end_effects, build_scrim,
-    consume_nav_effects, drag_travel, live_slot, resolve_drag_width, set_x_offset,
-    update_unmanaged,
+    consume_nav_effects, drag_travel, live_slot, resolve_drag_width, update_unmanaged,
 };
 
 #[cfg(test)]
@@ -36,6 +35,8 @@ use live::{
 mod tests;
 #[cfg(test)]
 mod fit_content_tests;
+#[cfg(test)]
+mod scroll_transition_tests;
 
 /// Default height of the navigation bar content row in logical points (excluding top safe area).
 pub const NAV_BAR_HEIGHT: f32 = 44.0;
@@ -230,7 +231,6 @@ impl<'a, Id: Clone + PartialEq + 'static> NavigationStack<'a, Id> {
     /// Builds the themed navigation stack [`El`].
     pub fn build(self, k: &Kit) -> El {
         let rtl = self.direction == Direction::Rtl;
-        let dir_sign = if rtl { -1.0 } else { 1.0 };
         let reduced = self.reduced_motion || self.state.reduced_motion();
         let cfg = self.state.swipe_config();
         let slide_anim: Anim = if reduced { Anim::INSTANT } else { self.motion.unwrap_or(k.motion.disclosure).into() };
@@ -238,77 +238,114 @@ impl<'a, Id: Clone + PartialEq + 'static> NavigationStack<'a, Id> {
         let slot = live_slot(&self.key);
         let measured_w = slot.width.get();
 
-        self.sync_live(&slot, measured_w, cfg, rtl, reduced);
+        let entries = self.state.entries();
+        let len = entries.len();
+        let entry_pages: Vec<NavigationPage> = entries.iter().map(|id| self.render_or_empty(id)).collect();
+        let departing_page = match self.state.phase() {
+            NavigationPhase::Popping { removed, .. } if !reduced => Some(self.render_or_empty(removed)),
+            _ => None,
+        };
+        let (entry_slot_keys, dep_slot_key) = {
+            let entry_page_keys: Vec<&str> = entry_pages.iter().map(|p| p.key.as_str()).collect();
+            slot.resolve_slots(&self.key, &entry_page_keys, departing_page.as_ref().map(|p| p.key.as_str()))
+        };
+        let mut rendered: Vec<(String, NavigationPage)> = entry_slot_keys.into_iter().zip(entry_pages).collect();
+        let departing = dep_slot_key.zip(departing_page);
 
-        let back_handler = self.make_back_handler(&slot, rtl, reduced);
+        let has_visible_underlay = len >= 2
+            && match self.state.phase() {
+                NavigationPhase::Pushing { .. } | NavigationPhase::CancellingSwipe { .. } => !reduced,
+                NavigationPhase::Swiping { .. } => true,
+                NavigationPhase::Idle | NavigationPhase::Popping { .. } => false,
+            };
+        let covered_end = if has_visible_underlay { len - 2 } else { len - 1 };
+        let active_key = rendered[len - 1].0.as_str();
+        let prev_key = (len >= 2).then(|| rendered[len - 2].0.as_str());
+        let covered_keys: Vec<String> = rendered[..covered_end].iter().map(|(key, _)| key.clone()).collect();
+        let mut mounted_keys: Vec<String> = rendered.iter().map(|(key, _)| key.clone()).collect();
+        if let Some((dep_key, _)) = &departing {
+            mounted_keys.push(dep_key.clone());
+        }
+        let active_is_new = slot.prepare_pages(&mounted_keys, active_key, prev_key, &covered_keys);
+
+        let targets = LiveTargets {
+            active: active_key,
+            underlay: if has_visible_underlay { prev_key } else { None },
+            departing: departing.as_ref().map(|(key, _)| key.as_str()),
+            covered: &covered_keys,
+            active_is_new,
+        };
+        self.sync_live(&slot, &targets, measured_w, cfg, rtl, reduced);
+
+        let back_handler = self.make_back_handler(&slot, reduced);
         let drag_handler = (can_pop && (self.edge_swipe || self.pointer_edge_swipe))
             .then(|| self.make_drag_handler(&slot, cfg))
             .flatten();
 
         let fit_content = self.sizing == NavigationSizing::FitContent;
-        let active_page = self.render_or_empty(self.state.top());
-        let active_bg = active_page.background.unwrap_or(k.c.page);
-        let focus_sync = self.plan_focus_sync(&slot, &active_page);
+        let active_bg = rendered[len - 1].1.background.unwrap_or(k.c.page);
+        let focus_sync = self.plan_focus_sync(&slot, &rendered[len - 1].0, &rendered[len - 1].1);
 
-        let mut layers = Vec::with_capacity(4);
-        match self.state.phase() {
-            NavigationPhase::Idle => {
-                let mut front = self.build_page_layer(k, active_page, LayerKind::Active, can_pop, rtl, back_handler.clone());
-                if reduced { front = front.transition(Transition::none()); }
-                layers.push(front.live_offset(&slot.top_offset));
-            }
-            NavigationPhase::Pushing { .. }
-            | NavigationPhase::Popping { .. }
-            | NavigationPhase::CancellingSwipe { .. }
-                if reduced =>
-            {
-                let front = self
-                    .build_page_layer(k, active_page, LayerKind::Active, can_pop, rtl, back_handler.clone())
-                    .transition(Transition::none());
-                layers.push(front.live_offset(&slot.top_offset));
-            }
-            NavigationPhase::Pushing { from, .. } => {
-                let under = self.build_page_layer(k, self.render_or_empty(from), LayerKind::Underlay, false, rtl, None)
-                    .inert().a11y_hidden().live_offset(slot.underlay_offset.smooth_with(slide_anim));
-                layers.push(under);
-                layers.push(build_scrim(&self.key, k, &slot, slide_anim));
-                let mut front = crate::shadows(
-                    k,
-                    self.build_page_layer(k, active_page, LayerKind::Active, can_pop, rtl, back_handler.clone()),
-                    &k.elevation.floating,
-                );
-                if measured_w > 0.0 {
-                    front = front
-                        .transition(Transition::asymmetric(Transition::offset(dir_sign * measured_w, 0.0), Transition::identity()))
-                        .transition_motion(slide_anim, slide_anim);
-                }
-                layers.push(front.live_offset(slot.top_offset.smooth_with(slide_anim)));
-            }
-            NavigationPhase::Popping { removed, .. } => {
-                let dest = self.build_page_layer(k, active_page, LayerKind::Active, can_pop, rtl, back_handler.clone());
-                layers.push(dest.live_offset(slot.underlay_offset.smooth_with(slide_anim)));
-                layers.push(build_scrim(&self.key, k, &slot, slide_anim));
-                let departing = crate::shadows(
-                    k,
-                    self.build_page_layer(k, self.render_or_empty(removed), LayerKind::Departing, true, rtl, None),
-                    &k.elevation.floating,
-                ).inert().a11y_hidden().live_offset(slot.top_offset.smooth_with(slide_anim));
-                layers.push(departing);
-            }
-            NavigationPhase::Swiping { .. } | NavigationPhase::CancellingSwipe { .. } => {
-                if let Some(prev_id) = self.state.previous() {
-                    let under = self.build_page_layer(k, self.render_or_empty(prev_id), LayerKind::Underlay, self.state.depth() > 2, rtl, None)
-                        .inert().a11y_hidden().live_offset(slot.underlay_offset.smooth_with(slide_anim));
-                    layers.push(under);
-                    layers.push(build_scrim(&self.key, k, &slot, slide_anim));
-                }
-                let front = crate::shadows(
-                    k,
-                    self.build_page_layer(k, active_page, LayerKind::Active, can_pop, rtl, back_handler.clone()),
-                    &k.elevation.floating,
-                ).live_offset(slot.top_offset.smooth_with(slide_anim));
-                layers.push(front);
-            }
+        let bind_offset = |el: El, slot_key: &str| -> El {
+            let live = slot.page_live(slot_key);
+            if reduced { el.live_offset(&live) } else { el.live_offset(live.smooth_with(slide_anim)) }
+        };
+
+        let (active_slot_key, active_page) = rendered.pop().expect("non-empty navigation stack");
+        let underlay_entry = has_visible_underlay.then(|| rendered.pop().expect("underlay entry"));
+
+        let mut layers = Vec::with_capacity(len + 4);
+        for (slot_key, page) in rendered {
+            let covered = self
+                .build_page_layer(k, &slot_key, page, LayerKind::Covered, false, rtl, None)
+                .hidden(true)
+                .inert()
+                .a11y_hidden()
+                .transition(Transition::none());
+            layers.push(bind_offset(covered, &slot_key));
+        }
+
+        if let Some((underlay_key, underlay_page)) = underlay_entry {
+            let under = self
+                .build_page_layer(k, &underlay_key, underlay_page, LayerKind::Underlay, len > 2, rtl, None)
+                .inert()
+                .a11y_hidden()
+                .transition(Transition::none());
+            layers.push(bind_offset(under, &underlay_key));
+            layers.push(build_scrim(&self.key, k, &slot, slide_anim));
+        }
+
+        let mut front = self
+            .build_page_layer(k, &active_slot_key, active_page, LayerKind::Active, can_pop, rtl, back_handler.clone())
+            .transition(Transition::none());
+        if has_visible_underlay {
+            front = crate::shadows(k, front, &k.elevation.floating);
+        }
+        if !reduced
+            && let NavigationPhase::Pushing { attempt, .. } = self.state.phase()
+            && slot.has_pending_push(&active_slot_key, *attempt)
+        {
+            let push_slot = Rc::clone(&slot);
+            let push_key = active_slot_key.clone();
+            let push_attempt = *attempt;
+            front = front.on_layout_any(move |_, tx| {
+                push_slot.release_pending_push(&push_key, push_attempt);
+                tx.live_only();
+            });
+        }
+        layers.push(bind_offset(front, &active_slot_key));
+
+        if let Some((departing_key, departing_page)) = departing {
+            layers.push(build_scrim(&self.key, k, &slot, slide_anim));
+            let departing_el = crate::shadows(
+                k,
+                self.build_page_layer(k, &departing_key, departing_page, LayerKind::Departing, true, rtl, None),
+                &k.elevation.floating,
+            )
+            .inert()
+            .a11y_hidden()
+            .transition(Transition::none());
+            layers.push(bind_offset(departing_el, &departing_key));
         }
         if let Some(sentinel) = focus_sync { layers.push(sentinel); }
 
@@ -340,7 +377,13 @@ impl<'a, Id: Clone + PartialEq + 'static> NavigationStack<'a, Id> {
                 .w_full().h_full().min_w(0.0).min_h(0.0).clip_soft(0.0)
         }
         .on_layout_any(move |rect, tx| {
-            if rect[2].is_finite() && rect[2] > 0.0 { width_slot.width.set(rect[2]); }
+            if rect[2].is_finite() && rect[2] > 0.0 {
+                let prev = width_slot.width.replace(rect[2]);
+                if (prev - rect[2]).abs() > 0.5 && !reduced && !width_slot.drag_active.get() {
+                    let park_x = page_offsets(0.0, rect[2], cfg, rtl).underlay_x;
+                    width_slot.snap_covered_pages(park_x);
+                }
+            }
             tx.live_only();
         })
         .children(layers);
@@ -368,7 +411,7 @@ impl<'a, Id: Clone + PartialEq + 'static> NavigationStack<'a, Id> {
         match &self.render_page { Some(render) => render(id), None => NavigationPage::new("empty", "", el()) }
     }
 
-    fn plan_focus_sync(&self, slot: &Rc<LiveSlide>, active_page: &NavigationPage) -> Option<El> {
+    fn plan_focus_sync(&self, slot: &Rc<LiveSlide>, active_slot_key: &str, active_page: &NavigationPage) -> Option<El> {
         let focus_gen = self.state.focus_generation();
         let depth = self.state.depth();
         let is_pop = self.state.last_direction() == Some(NavigationDirection::Pop);
@@ -389,7 +432,7 @@ impl<'a, Id: Clone + PartialEq + 'static> NavigationStack<'a, Id> {
         if !needs_sync { slot.focus_sync.set(None); return None; }
 
         let active_title = nonblank(active_page.title.as_str());
-        let active_scope = format!("{}-page-{}", self.key, active_page.key);
+        let active_scope = active_slot_key.to_owned();
         let mut candidates = Vec::with_capacity(4);
         let mut push_unique = |key: String| { if !candidates.contains(&key) { candidates.push(key); } };
         if is_pop && let Some(key) = popped_return { push_unique(key); }
@@ -430,12 +473,29 @@ impl<'a, Id: Clone + PartialEq + 'static> NavigationStack<'a, Id> {
         )
     }
 
-    fn sync_live(&self, slot: &LiveSlide, measured_w: f32, cfg: NavigationSwipeConfig, rtl: bool, reduced: bool) {
+    fn sync_live(
+        &self,
+        slot: &LiveSlide,
+        targets: &LiveTargets<'_>,
+        measured_w: f32,
+        cfg: NavigationSwipeConfig,
+        rtl: bool,
+        reduced: bool,
+    ) {
         let dir_sign = if rtl { -1.0 } else { 1.0 };
+        let rest = page_offsets(0.0, measured_w, cfg, rtl);
+        let park_x = if reduced || measured_w <= 0.0 { 0.0 } else { rest.underlay_x };
         match self.state.phase() {
             NavigationPhase::Idle => {
                 slot.last_attempt.set(None);
-                if !slot.drag_active.get() { slot.snap_rest(); }
+                slot.clear_pending_push();
+                if !slot.drag_active.get() {
+                    slot.snap_page(targets.active, 0.0);
+                    for key in targets.covered {
+                        slot.snap_page(key, park_x);
+                    }
+                    slot.scrim_opacity.snap(0.0);
+                }
             }
             NavigationPhase::Pushing { .. }
             | NavigationPhase::Popping { .. }
@@ -443,44 +503,79 @@ impl<'a, Id: Clone + PartialEq + 'static> NavigationStack<'a, Id> {
                 if reduced =>
             {
                 slot.last_attempt.set(None);
-                slot.snap_rest();
+                slot.clear_pending_push();
+                slot.snap_page(targets.active, 0.0);
+                for key in targets.covered {
+                    slot.snap_page(key, 0.0);
+                }
+                slot.scrim_opacity.snap(0.0);
             }
             NavigationPhase::Pushing { attempt, .. } if slot.last_attempt.get() != Some(*attempt) => {
                 slot.last_attempt.set(Some(*attempt));
+                slot.clear_pending_push();
+                for key in targets.covered {
+                    slot.snap_page(key, park_x);
+                }
                 if measured_w <= 0.0 {
-                    slot.snap_rest();
+                    slot.snap_page(targets.active, 0.0);
+                    if let Some(u) = targets.underlay { slot.snap_page(u, 0.0); }
+                    slot.scrim_opacity.snap(0.0);
                 } else {
-                    let rest = page_offsets(0.0, measured_w, cfg, rtl);
-                    slot.top_offset.snap([0.0, 0.0]);
-                    slot.underlay_offset.set([rest.underlay_x, 0.0]);
+                    if targets.active_is_new {
+                        slot.snap_page(targets.active, dir_sign * measured_w);
+                        slot.arm_pending_push(targets.active, *attempt);
+                    } else {
+                        slot.set_page(targets.active, 0.0);
+                    }
+                    if let Some(u) = targets.underlay { slot.set_page(u, rest.underlay_x); }
                     slot.scrim_opacity.set(rest.scrim_opacity);
                 }
             }
             NavigationPhase::Popping { velocity, attempt, .. } if slot.last_attempt.get() != Some(*attempt) => {
                 slot.last_attempt.set(Some(*attempt));
+                slot.clear_pending_push();
+                for key in targets.covered {
+                    slot.snap_page(key, park_x);
+                }
                 if measured_w <= 0.0 {
-                    slot.snap_rest();
+                    slot.snap_page(targets.active, 0.0);
+                    if let Some(d) = targets.departing { slot.snap_page(d, 0.0); }
+                    slot.scrim_opacity.snap(0.0);
                 } else {
-                    set_x_offset(&slot.top_offset, dir_sign * measured_w, dir_sign * *velocity);
-                    slot.underlay_offset.set([0.0, 0.0]);
+                    if let Some(d) = targets.departing {
+                        slot.set_page_with_velocity(d, dir_sign * measured_w, dir_sign * *velocity);
+                    }
+                    slot.set_page(targets.active, 0.0);
                     slot.scrim_opacity.set(0.0);
                 }
             }
             NavigationPhase::Swiping { progress, width, .. } => {
                 slot.last_attempt.set(None);
+                slot.clear_pending_push();
+                for key in targets.covered {
+                    slot.snap_page(key, park_x);
+                }
                 if !slot.drag_active.get() {
                     let w = if measured_w > 0.0 { measured_w } else { *width };
-                    slot.snap_offsets(page_offsets(*progress, w, cfg, rtl));
+                    let o = page_offsets(*progress, w, cfg, rtl);
+                    slot.snap_page(targets.active, o.top_x);
+                    if let Some(u) = targets.underlay { slot.snap_page(u, o.underlay_x); }
+                    slot.scrim_opacity.snap(o.scrim_opacity);
                 }
             }
             NavigationPhase::CancellingSwipe { velocity, attempt, .. } if slot.last_attempt.get() != Some(*attempt) => {
                 slot.last_attempt.set(Some(*attempt));
+                slot.clear_pending_push();
+                for key in targets.covered {
+                    slot.snap_page(key, park_x);
+                }
                 if measured_w <= 0.0 {
-                    slot.snap_rest();
+                    slot.snap_page(targets.active, 0.0);
+                    if let Some(u) = targets.underlay { slot.snap_page(u, 0.0); }
+                    slot.scrim_opacity.snap(0.0);
                 } else {
-                    let rest = page_offsets(0.0, measured_w, cfg, rtl);
-                    set_x_offset(&slot.top_offset, 0.0, dir_sign * *velocity);
-                    slot.underlay_offset.set([rest.underlay_x, 0.0]);
+                    slot.set_page_with_velocity(targets.active, 0.0, dir_sign * *velocity);
+                    if let Some(u) = targets.underlay { slot.set_page(u, rest.underlay_x); }
                     slot.scrim_opacity.set(rest.scrim_opacity);
                 }
             }
@@ -488,29 +583,19 @@ impl<'a, Id: Clone + PartialEq + 'static> NavigationStack<'a, Id> {
         }
     }
 
-    fn make_back_handler(&self, slot: &Rc<LiveSlide>, rtl: bool, explicit_reduced: bool) -> Option<TxHandler> {
+    fn make_back_handler(&self, slot: &Rc<LiveSlide>, explicit_reduced: bool) -> Option<TxHandler> {
         let Some(lens) = &self.lens else { return self.on_back.clone() };
         let (lens, on_pop, slot) = (Rc::clone(lens), self.on_pop.clone(), Rc::clone(slot));
         Some(TxHandler::from_erased(move |mut state: StateAccess<'_>, tx: &mut Tx| {
-            let (popped, reduced, width, attempt) = {
+            let popped = {
                 let Some(nav) = lens(state.reborrow()) else { return };
                 if !nav.can_pop() { return; }
-                let reduced = explicit_reduced || nav.reduced_motion();
                 if explicit_reduced && !nav.reduced_motion() { drop(nav.set_reduced_motion(true)); }
-                let popped = consume_nav_effects(nav.pop_at(tx.clock()), Some(&slot), tx);
-                (popped, reduced, slot.width.get(), nav.due().map(|(a, _)| a))
+                consume_nav_effects(nav.pop_at(tx.clock()), Some(&slot), tx)
             };
             if popped.is_some() {
                 slot.drag_active.set(false);
-                if let Some(att) = attempt { slot.last_attempt.set(Some(att)); }
-                if reduced || width <= 0.0 {
-                    slot.snap_rest();
-                } else {
-                    let dir_sign = if rtl { -1.0 } else { 1.0 };
-                    slot.top_offset.set([dir_sign * width, 0.0]);
-                    slot.underlay_offset.set([0.0, 0.0]);
-                    slot.scrim_opacity.set(0.0);
-                }
+                slot.clear_pending_push();
             }
             if let (Some(cb), Some(removed)) = (&on_pop, popped.as_ref()) {
                 cb(state, removed, tx);
@@ -524,7 +609,7 @@ impl<'a, Id: Clone + PartialEq + 'static> NavigationStack<'a, Id> {
             let (lens, on_pop, slot) = (Rc::clone(lens), self.on_pop.clone(), Rc::clone(slot));
             return Some(DragHandler::from_erased(move |mut state: StateAccess<'_>, d: &mut Drag, tx: &mut Tx| {
                 let rtl = d.direction() == Direction::Rtl || stack_dir == Direction::Rtl;
-                let width = resolve_drag_width(&slot, d.w);
+                let width = resolve_drag_width(&slot, d);
                 let travel = drag_travel(d, rtl);
                 let now = tx.clock();
                 let dir_sign = if rtl { -1.0 } else { 1.0 };
@@ -537,7 +622,8 @@ impl<'a, Id: Clone + PartialEq + 'static> NavigationStack<'a, Id> {
                         drop(consume_nav_effects(nav.begin_swipe(width, now), Some(&slot), tx));
                         slot.drag_active.set(true);
                         slot.last_attempt.set(None);
-                        slot.snap_offsets(page_offsets(0.0, width, cfg, rtl));
+                        slot.clear_pending_push();
+                        slot.snap_active_pair(page_offsets(0.0, width, cfg, rtl));
                     }
                     Phase::Move => {
                         let Some(nav) = lens(state) else { return };
@@ -545,7 +631,7 @@ impl<'a, Id: Clone + PartialEq + 'static> NavigationStack<'a, Id> {
                         let cfg = nav.swipe_config();
                         for eff in nav.update_swipe(travel, width, now) {
                             if let NavigationEffect::SwipeLiveChanged { progress, .. } = eff {
-                                slot.snap_offsets(page_offsets(progress, width, cfg, rtl));
+                                slot.snap_active_pair(page_offsets(progress, width, cfg, rtl));
                             }
                         }
                         tx.live_only();
@@ -574,7 +660,7 @@ impl<'a, Id: Clone + PartialEq + 'static> NavigationStack<'a, Id> {
         let slot = Rc::clone(slot);
         Some(DragHandler::from_erased(move |state: StateAccess<'_>, d: &mut Drag, tx: &mut Tx| {
             let rtl = d.direction() == Direction::Rtl || stack_dir == Direction::Rtl;
-            let width = resolve_drag_width(&slot, d.w);
+            let width = resolve_drag_width(&slot, d);
             let travel = drag_travel(d, rtl).clamp(0.0, width);
             let now = tx.clock();
             let cfg = fallback_cfg.sanitized();
@@ -584,14 +670,14 @@ impl<'a, Id: Clone + PartialEq + 'static> NavigationStack<'a, Id> {
                     *slot.unmanaged_swipe.borrow_mut() = Some(UnmanagedSwipe {
                         offset: 0.0, width, velocity: 0.0, last_move_time: now, last_time: now, has_velocity: false,
                     });
-                    slot.snap_offsets(page_offsets(0.0, width, cfg, rtl));
+                    slot.snap_active_pair(page_offsets(0.0, width, cfg, rtl));
                     tx.live_only();
                 }
                 Phase::Move => {
                     let mut guard = slot.unmanaged_swipe.borrow_mut();
                     let Some(sw) = guard.as_mut() else { tx.live_only(); return };
                     update_unmanaged(sw, travel, width, now);
-                    slot.snap_offsets(page_offsets((sw.offset / sw.width).clamp(0.0, 1.0), sw.width, cfg, rtl));
+                    slot.snap_active_pair(page_offsets((sw.offset / sw.width).clamp(0.0, 1.0), sw.width, cfg, rtl));
                     tx.live_only();
                 }
                 Phase::Up => {
@@ -600,33 +686,35 @@ impl<'a, Id: Clone + PartialEq + 'static> NavigationStack<'a, Id> {
                     if !d.cancelled() { update_unmanaged(&mut sw, travel, width, now); }
                     let progress = (sw.offset / sw.width).clamp(0.0, 1.0);
                     let vel = if now - sw.last_move_time > 0.12 { 0.0 } else { sw.velocity };
-                    slot.snap_rest();
+                    slot.snap_active_to_rest();
                     if !d.cancelled() && cfg.should_commit(progress, vel) { on_back.call(state, tx); } else { tx.live_only(); }
                 }
             }
         }))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build_page_layer(
-        &self, k: &Kit, page: NavigationPage, kind: LayerKind,
+        &self, k: &Kit, slot_key: &str, page: NavigationPage, kind: LayerKind,
         show_back: bool, rtl: bool, back_handler: Option<TxHandler>,
     ) -> El {
-        let prefix = match kind {
-            LayerKind::Active => self.key.clone(),
-            LayerKind::Underlay => [self.key.as_str(), "-underlay"].concat(),
-            LayerKind::Departing => [self.key.as_str(), "-departing"].concat(),
+        let is_active = kind == LayerKind::Active;
+        let chrome_prefix = if is_active {
+            self.key.clone()
+        } else {
+            format!("{slot_key}-inactive")
         };
         let [safe_top, safe_right, safe_bottom, safe_left] = self.safe_area;
         let has_title = !page.title.trim().is_empty();
-        let in_flow = self.sizing == NavigationSizing::FitContent && matches!(kind, LayerKind::Active);
-        let mut layer = col().key(format!("{prefix}-page-{}", page.key));
+        let in_flow = self.sizing == NavigationSizing::FitContent && is_active;
+        let mut layer = col().key(slot_key);
         layer = if in_flow {
             layer.w_full().shrink().min_w(0.0).min_h(0.0)
         } else {
             layer.pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         }
         .fill(page.background.unwrap_or(k.c.page));
-        if matches!(kind, LayerKind::Active) {
+        if is_active {
             layer = layer.focusable(true).tab_index(-1).keyboard_focus_only();
         }
 
@@ -637,39 +725,47 @@ impl<'a, Id: Clone + PartialEq + 'static> NavigationStack<'a, Id> {
                 let chevron = if rtl { &glyphs::CHEVRON_RIGHT } else { &glyphs::CHEVRON_LEFT };
                 let mut btn = Button::new(back_text).variant(ButtonVariant::Ghost).control_size(ControlSize::Large).icon(chevron);
                 if let Some(h) = back_handler { btn = btn.on_press(h); }
-                leading.push(btn.build(k).key([prefix.as_str(), "-back"].concat()));
+                leading.push(btn.build(k).key([chrome_prefix.as_str(), "-back"].concat()));
             }
             leading.extend(page.leading);
 
-            let mut title_el = text(page.title.clone()).key([prefix.as_str(), "-title"].concat()).font(k.ty.ui_medium).color(k.c.text_base).truncate();
-            if matches!(kind, LayerKind::Active) {
+            let mut title_el = text(page.title.clone()).key([chrome_prefix.as_str(), "-title"].concat()).font(k.ty.ui_medium).color(k.c.text_base).truncate();
+            if is_active {
                 title_el = title_el.role("heading");
                 if has_title { title_el = title_el.focusable(true).tab_index(-1).keyboard_focus_only(); }
             }
 
-            let center = row().key([prefix.as_str(), "-bar-center"].concat()).pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            let center = row().key([chrome_prefix.as_str(), "-bar-center"].concat()).pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
                 .center().px(TITLE_CLEARANCE_X).child(title_el);
             let bar_h = self.bar_height.unwrap_or_else(|| NAV_BAR_HEIGHT + k.text_size(28.0) - 28.0);
-            let mut band = row().key([prefix.as_str(), "-bar-row"].concat()).w_full().h(bar_h)
+            let mut band = row().key([chrome_prefix.as_str(), "-bar-row"].concat()).w_full().h(bar_h)
                 .pl(BAR_PAD_X + safe_left).pr(BAR_PAD_X + safe_right).gap(8.0).center_y()
                 .child(center)
-                .child(row().key([prefix.as_str(), "-bar-leading"].concat()).gap(4.0).center_y().shrink().min_w(0.0).children(leading))
-                .child(row().key([prefix.as_str(), "-bar-spacer"].concat()).grow(1.0).a11y_hidden())
-                .child(row().key([prefix.as_str(), "-bar-trailing"].concat()).gap(4.0).center_y().children(page.trailing));
-            if matches!(kind, LayerKind::Active) {
+                .child(row().key([chrome_prefix.as_str(), "-bar-leading"].concat()).gap(4.0).center_y().shrink().min_w(0.0).children(leading))
+                .child(row().key([chrome_prefix.as_str(), "-bar-spacer"].concat()).grow(1.0).a11y_hidden())
+                .child(row().key([chrome_prefix.as_str(), "-bar-trailing"].concat()).gap(4.0).center_y().children(page.trailing));
+            if is_active {
                 band = band.role("toolbar");
                 if let Some(lbl) = nonblank(page.title) { band = band.label(lbl); }
             }
-            let hairline = el().key([prefix.as_str(), "-bar-divider"].concat()).w_full().h(k.divider_thickness()).fill(k.c.border_muted).a11y_hidden();
-            layer = layer.child(col().key([prefix.as_str(), "-bar"].concat()).w_full().pt(safe_top).fill(page.bar_fill.unwrap_or(k.c.bg_base)).child(band).child(hairline));
+            let hairline = el().key([chrome_prefix.as_str(), "-bar-divider"].concat()).w_full().h(k.divider_thickness()).fill(k.c.border_muted).a11y_hidden();
+            layer = layer.child(col().key([chrome_prefix.as_str(), "-bar"].concat()).w_full().pt(safe_top).fill(page.bar_fill.unwrap_or(k.c.bg_base)).child(band).child(hairline));
         }
 
-        let mut body = col().key([prefix.as_str(), "-body"].concat()).w_full().min_h(0.0).pl(safe_left).pr(safe_right);
+        let mut body = col().key([slot_key, "-body"].concat()).w_full().min_h(0.0).pl(safe_left).pr(safe_right);
         body = if in_flow { body.shrink() } else { body.grow(1.0) };
         if self.pad_bottom_safe_area && safe_bottom > 0.0 { body = body.pb(safe_bottom); }
         layer.child(body.child(page.content))
     }
 }
 
-#[derive(Clone, Copy)]
-enum LayerKind { Active, Underlay, Departing }
+struct LiveTargets<'a> {
+    active: &'a str,
+    underlay: Option<&'a str>,
+    departing: Option<&'a str>,
+    covered: &'a [String],
+    active_is_new: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LayerKind { Covered, Underlay, Active, Departing }

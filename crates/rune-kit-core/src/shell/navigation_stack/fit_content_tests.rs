@@ -122,7 +122,7 @@ fn fit_content_sizes_to_active_page_and_animates_between_steps() {
         "expected animated height between {expected_step1} and {expected_step2}, got {}",
         mid_grow[3]
     );
-    assert!(rt.presented("fit-nav-underlay-page-confirm").is_some(), "underlay pinned during push");
+    assert!(rt.presented("fit-nav-page-confirm").is_some(), "underlay pinned during push");
     assert!(rt.presented("fit-nav-scrim").is_some(), "scrim pinned during push");
 
     rt.update(|s, tx| {
@@ -152,7 +152,7 @@ fn fit_content_sizes_to_active_page_and_animates_between_steps() {
         "expected animated shrink height between {expected_step1} and {expected_step2}, got {}",
         mid_shrink[3]
     );
-    let (departing_rect, _) = rt.presented("fit-nav-departing-page-form").expect("departing step 2");
+    let (departing_rect, _) = rt.presented("fit-nav-page-form").expect("departing step 2");
     assert!(
         departing_rect[0] > mid_shrink[0] + 1.0,
         "departing layer slides horizontally while pinned: {departing_rect:?} vs {mid_shrink:?}"
@@ -230,9 +230,10 @@ fn fit_content_reduced_motion_updates_height_in_one_commit() {
             "system={system_reduced} stack={stack_reduced}: push lands in 1 commit: expected {h_tall}, got {}",
             after_push[3]
         );
-        assert!(
-            rt.presented("rm-nav-underlay-page-short").is_none(),
-            "system={system_reduced} stack={stack_reduced}: reduced-motion push must not mount underlay"
+        assert_eq!(
+            rt.presented("rm-nav-page-short").map(|(r, _)| r),
+            Some([0.0; 4]),
+            "system={system_reduced} stack={stack_reduced}: reduced-motion push hides covered page with zero rect"
         );
         assert!(
             rt.presented("rm-nav-scrim").is_none(),
@@ -255,7 +256,7 @@ fn fit_content_reduced_motion_updates_height_in_one_commit() {
             "system={system_reduced} stack={stack_reduced}: destination page must be mounted"
         );
         assert!(
-            rt.presented("rm-nav-departing-page-tall").is_none(),
+            rt.presented("rm-nav-page-tall").is_none(),
             "system={system_reduced} stack={stack_reduced}: departing page must not mount over destination during reduced-motion pop"
         );
         assert!(
@@ -280,7 +281,11 @@ fn reduced_motion_app_driven_pop_omits_departing_overlay_and_scrim() {
         rt.frame(1.0 / 60.0);
         assert!(matches!(rt.state.nav.phase(), NavigationPhase::Pushing { .. }));
         assert!(rt.presented("nav-page-detail-7").is_some());
-        assert!(rt.presented("nav-underlay-page-home").is_none());
+        assert_eq!(
+            rt.presented("nav-page-home").map(|(r, _)| r),
+            Some([0.0; 4]),
+            "system={system_reduced} override={reduced_override}: reduced-motion push hides covered page with zero rect"
+        );
         assert!(rt.presented("nav-scrim").is_none());
 
         rt.update(|s, tx| {
@@ -291,12 +296,8 @@ fn reduced_motion_app_driven_pop_omits_departing_overlay_and_scrim() {
         let (nav_rect, _) = rt.presented("nav").expect("nav root");
         let (dest_rect, _) = rt.presented("nav-page-home").expect("destination page visible");
         assert!(
-            (dest_rect[0] - nav_rect[0]).abs() < 0.5,
-            "system={system_reduced} override={reduced_override}: destination page at zero offset: {dest_rect:?}"
-        );
-        assert!(
-            rt.presented("nav-departing-page-detail-7").is_none(),
-            "system={system_reduced} override={reduced_override}: departing page must not mount over destination"
+            dest_rect[2] > 0.0 && dest_rect[3] > 0.0 && (dest_rect[0] - nav_rect[0]).abs() < 0.5,
+            "system={system_reduced} override={reduced_override}: destination page visible at zero offset: {dest_rect:?}"
         );
         assert!(
             rt.presented("nav-scrim").is_none(),
@@ -304,7 +305,7 @@ fn reduced_motion_app_driven_pop_omits_departing_overlay_and_scrim() {
         );
         assert!(
             rt.presented("nav-page-detail-7").is_none(),
-            "system={system_reduced} override={reduced_override}: previous active page unmounts immediately"
+            "system={system_reduced} override={reduced_override}: departing page unmounts immediately under reduced motion"
         );
     }
 }

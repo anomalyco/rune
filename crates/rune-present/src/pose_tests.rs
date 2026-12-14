@@ -109,7 +109,7 @@ fn state_machine_full_armed_pending_submit_and_coverage_reconcile() {
     let armed = armed_layer(painted);
 
     assert_eq!(
-        step_pose_fast_path(&mut state, PoseFastPathEvent::Arm(armed), &mut tel),
+        step_pose_fast_path(&mut state, PoseFastPathEvent::Arm(armed.clone()), &mut tel),
         PoseFastPathEffect::None
     );
     assert!(matches!(state, PoseFastPathState::Armed(_)));
@@ -235,7 +235,7 @@ fn submit_failure_and_mismatched_pose_id_retire_encoded_id_never_settling_wrong_
     let mut tel = PoseTelemetry::default();
     let painted = PopulatedRange::vertical(0.0, 480.0);
     let armed = armed_layer(painted);
-    let _ = step_pose_fast_path(&mut state, PoseFastPathEvent::Arm(armed), &mut tel);
+    let _ = step_pose_fast_path(&mut state, PoseFastPathEvent::Arm(armed.clone()), &mut tel);
 
     let sample = sample_for(
         RetainedLayerId(1),
@@ -283,7 +283,7 @@ fn submit_failure_and_mismatched_pose_id_retire_encoded_id_never_settling_wrong_
     assert_eq!(tel.rejection_count(PoseRejectReason::SubmitFailed), 1);
 
     // Re-arm and test explicit SubmitFailed retirement.
-    let _ = step_pose_fast_path(&mut state, PoseFastPathEvent::Arm(armed), &mut tel);
+    let _ = step_pose_fast_path(&mut state, PoseFastPathEvent::Arm(armed.clone()), &mut tel);
     let _ = step_pose_fast_path(
         &mut state,
         PoseFastPathEvent::BeginPose(PoseFrameInput {
@@ -804,7 +804,7 @@ fn armed_scroll_chrome_evaluates_thumb_quads_hit_rects_and_separate_telemetry() 
         let mut state = PoseFastPathState::Full;
         let mut tel = PoseTelemetry::default();
         assert_eq!(
-            step_pose_fast_path(&mut state, PoseFastPathEvent::Arm(armed), &mut tel),
+            step_pose_fast_path(&mut state, PoseFastPathEvent::Arm(armed.clone()), &mut tel),
             PoseFastPathEffect::None
         );
 

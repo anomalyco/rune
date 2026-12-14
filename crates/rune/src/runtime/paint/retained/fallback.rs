@@ -47,9 +47,8 @@ impl RuntimeCore {
         let Some(mut bridge) = self.paint.present.take() else {
             return;
         };
-        let keep_rearm = bridge.wants_lazy_pose_arm()
-            && (self.passthrough_scrollport_virtual_filling(&bridge)
-                || self.passthrough_scrollport_sticky_clamped(&bridge));
+        let had_lazy_rearm = bridge.wants_lazy_pose_arm();
+        let keep_rearm = self.should_preserve_gesture_rearm_on_empty(&bridge, had_lazy_rearm);
         let preserve_scroll = std::mem::take(&mut self.paint.keep.retained.preserve_scroll_on_next_commit);
         let frame = bridge.commit_captures(vp, scale, now_s);
         if bridge.contents.is_empty() {
@@ -99,6 +98,7 @@ impl RuntimeCore {
             for bf in &mut self.paint.backdrop_filters {
                 bf.instance = bridge.shifts.offset_for(bf.instance);
             }
+            self.preserve_gesture_rearm_after_splice(&mut bridge, had_lazy_rearm);
             self.record_active_retained_upload_sig(&bridge, &frame);
             self.apply_retained_cycle_shifts(&bridge, &frame);
         } else {
