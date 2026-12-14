@@ -35,6 +35,20 @@ pub(super) fn taffy_visits(taffy: &LayoutEngine) -> usize {
     taffy.last_computed_nodes()
 }
 
+/// Cached tree-wide layout scan presence bits for consecutive `CommitKind::Relayout` passes,
+/// promoted only when a `Relayout` commit applies and stamped with private
+/// `(commit, nodes_gen, node_count)` so any rebuild, remount, retained splice, or mid-commit
+/// fallback invalidates it automatically without consulting publicly mutable `FrameStats`.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct RelayoutScanCache {
+    pub(super) commit: u64,
+    pub(super) nodes_gen: u64,
+    pub(super) node_count: usize,
+    pub(super) has_aspect_fit: bool,
+    pub(super) has_trailing: bool,
+    pub(super) has_auto_line_widgets: bool,
+}
+
 /// What tells a resize whether the last commit's tree still holds.
 #[derive(Default)]
 pub(in crate::runtime) struct Reuse {
@@ -56,6 +70,11 @@ pub(in crate::runtime) struct Reuse {
     /// Root element's authored `size.height` before `apply_root_sizing` clamped it to the viewport,
     /// preserved for static web export and subsequent `Relayout` passes.
     pub(in crate::runtime) root_authored_height: Option<Dimension>,
+    /// Cached presence of `aspect_fit`, `trailing_last_line`, and auto `line_widgets` across
+    /// consecutive `Relayout` commits on the same tree.
+    pub(super) layout_scan: Option<RelayoutScanCache>,
+    /// In-flight `Relayout` scan staged in `measure_commit` and promoted by `Reuse::built`.
+    pending_relayout_scan: Option<RelayoutScanCache>,
     #[cfg(test)]
     pub(in crate::runtime) force_full_remount_solve: bool,
     #[cfg(test)]
@@ -90,6 +109,7 @@ impl Reuse {
         if root_authored_height.is_some() {
             self.root_authored_height = root_authored_height;
         }
+        self.layout_scan = self.pending_relayout_scan.take();
     }
 }
 
@@ -369,12 +389,44 @@ impl RuntimeCore {
             let selection = self.selection_by_path();
             let prev_above_fit = self.commit.reuse.above_fit_styles.clone();
             let prev_root_height = self.commit.reuse.root_authored_height;
+            let committed_text_epoch = self.commit.text_epoch;
+            let has_secure_nodes = self.tree.has_secure_nodes;
+            let (commit, nodes_gen_before, node_count) =
+                (self.commit.commits, self.tree.nodes_gen(), self.tree.nodes.len());
+            let prev_scan = self.commit.reuse.layout_scan.filter(|c| {
+                c.commit == commit && c.nodes_gen == nodes_gen_before && c.node_count == node_count
+            });
             let (m, text) = self.reused_measurement(app, false);
-            return match m.relayout(text, &prev_above_fit, prev_root_height, tx) {
-                Some(measured) => Measured { selection, ..measured },
-                None => { self.refresh_layout_seen(); self.measure(app, tx) }
+            let relayout_out = m.relayout(
+                text,
+                &prev_above_fit,
+                prev_root_height,
+                committed_text_epoch,
+                has_secure_nodes,
+                prev_scan,
+                tx,
+            );
+            let nodes_gen_after_measure = self.tree.nodes_gen();
+            return match relayout_out {
+                Some((measured, scan)) => {
+                    self.commit.reuse.pending_relayout_scan = Some(RelayoutScanCache {
+                        commit: commit.wrapping_add(1),
+                        nodes_gen: nodes_gen_after_measure.wrapping_add(1),
+                        node_count,
+                        ..scan
+                    });
+                    Measured { selection, ..measured }
+                }
+                None => {
+                    self.commit.reuse.pending_relayout_scan = None;
+                    self.commit.reuse.layout_scan = None;
+                    self.refresh_layout_seen();
+                    self.measure(app, tx)
+                }
             };
         }
+        self.commit.reuse.pending_relayout_scan = None;
+        self.commit.reuse.layout_scan = None;
         if kind == CommitKind::Remount {
             return self.with_view_scopes(|this| {
                 let selection = this.selection_by_path();
