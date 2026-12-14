@@ -4,6 +4,8 @@ use super::*;
 
 #[cfg(not(target_arch = "wasm32"))]
 mod continuity;
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) use continuity::ScrollContinuity;
 
 /// Resolves [`images::collect_image_damage`] at most once per `plan_inline_inner` call.
 #[inline]
@@ -475,14 +477,12 @@ impl Damage {
         most_pct: u32,
     ) -> InlineImagePlan {
         #[cfg(not(target_arch = "wasm32"))]
-        let damage_addr = std::ptr::from_ref(self).addr();
-        #[cfg(not(target_arch = "wasm32"))]
         {
             self.synthetic_present = false;
         }
         if size.0 == 0 || size.1 == 0 {
             #[cfg(not(target_arch = "wasm32"))]
-            continuity::clear(damage_addr);
+            self.scroll_continuity.clear();
             self.shape = None;
             return InlineImagePlan {
                 plan: InlinePlan::All("empty"),
@@ -510,7 +510,7 @@ impl Damage {
         let same_surface = prev_shape.is_some_and(|s| s.size == size && s.clear == clear && s.swap == swap);
         #[cfg(not(target_arch = "wasm32"))]
         if prev.is_none() || !same_surface {
-            continuity::clear(damage_addr);
+            self.scroll_continuity.clear();
         }
         let (now, why) = match (
             in_place && !whole_frames,
@@ -538,7 +538,7 @@ impl Damage {
             (_, _, Some(last), _, _, _, _) => {
                 let mut image_damage_cache: Option<images::ImageDamage> = None;
                 #[cfg(not(target_arch = "wasm32"))]
-                let active_scroll = continuity::peek(damage_addr, swap, size);
+                let active_scroll = self.scroll_continuity.peek(swap, size);
                 #[cfg(not(target_arch = "wasm32"))]
                 let effective_scrolling_hint = scrolling_hint || active_scroll.is_some();
                 #[cfg(not(target_arch = "wasm32"))]
@@ -567,7 +567,7 @@ impl Damage {
                             if img_first_idx.is_some() {
                                 first_dirty_image = img_first_idx;
                             }
-                            continuity::note_scroll(damage_addr, swap, size, sp.blit.delta());
+                            self.scroll_continuity.note_scroll(swap, size, sp.blit.delta());
                             self.seen = Some([
                                 sp.blit.dst_x,
                                 sp.blit.dst_y,
@@ -687,17 +687,27 @@ impl Damage {
         #[cfg(not(target_arch = "wasm32"))]
         if scroll_plan.is_none() {
             self.scroll.note_unused();
-            if scrolling_hint {
-                continuity::note_scroll(damage_addr, swap, size, (0, 0));
-            } else {
-                continuity::note_non_scroll(damage_addr, swap, size);
+            match now {
+                // Whole-frame redraws (tab/content switch, whole-image invalidation, full reset)
+                // invalidate prior scroll continuity immediately.
+                InlineArea::All | InlineArea::Many => self.scroll_continuity.clear(),
+                // Settled stationary frame with no active scroll hint clears continuity immediately.
+                InlineArea::Rects(r) if r.is_empty() && !scrolling_hint => {
+                    self.scroll_continuity.clear();
+                }
+                InlineArea::Rects(_) if scrolling_hint => {
+                    self.scroll_continuity.note_scroll(swap, size, (0, 0));
+                }
+                InlineArea::Rects(_) => {
+                    self.scroll_continuity.note_non_scroll(swap, size);
+                }
             }
         }
         self.shape = Some(shape);
         self.atlas_rasterized = atlas.rasterized;
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(sp) = scroll_plan {
-            continuity::note_scroll(damage_addr, swap, size, sp.blit.delta());
+            self.scroll_continuity.note_scroll(swap, size, sp.blit.delta());
             return InlineImagePlan {
                 plan: InlinePlan::ScrollBlit {
                     blit: sp.blit,
@@ -745,7 +755,7 @@ impl Damage {
     ) {
         #[cfg(not(target_arch = "wasm32"))]
         {
-            continuity::clear(std::ptr::from_ref(self).addr());
+            self.scroll_continuity.clear();
             self.synthetic_present = false;
             self.scroll.note_unused();
         }
@@ -764,7 +774,7 @@ impl Damage {
     pub(crate) fn reset(&mut self) {
         #[cfg(not(target_arch = "wasm32"))]
         {
-            continuity::clear(std::ptr::from_ref(self).addr());
+            self.scroll_continuity.clear();
             self.synthetic_present = false;
         }
         self.shape = None;

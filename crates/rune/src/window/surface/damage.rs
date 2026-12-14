@@ -149,6 +149,9 @@ pub(crate) struct Damage {
     scratch: Scratch,
     #[cfg(not(target_arch = "wasm32"))]
     scroll: scroll::ScrollScratch,
+    /// Per-instance scroll-hint continuity preserved across coasting ticks.
+    #[cfg(not(target_arch = "wasm32"))]
+    scroll_continuity: plan::ScrollContinuity,
     /// The last change seen, however much was drawn (frame-profile).
     #[cfg_attr(not(feature = "frame-profile"), allow(dead_code))]
     pub(crate) seen: Option<[u32; 4]>,

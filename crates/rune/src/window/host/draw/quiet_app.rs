@@ -19,6 +19,19 @@ pub(in crate::window) const fn allows_quiet_app_platform(is_x11: bool) -> bool {
     !is_x11
 }
 
+/// Runtime-side pre-acquire guard shared by `WindowFrame::quiet_gate_eligible` (`QuietOrigin::Timer`
+/// and `QuietOrigin::App`): declines `Gate::QuietTimer` while scroll coasting is active so timer
+/// wakes route straight to `Gate::Draw` instead of paying quiet-step + digest overhead.
+#[inline]
+pub(super) fn quiet_gate_runtime_eligible(rt: &crate::runtime::RuntimeCore) -> bool {
+    !rt.has_active_scroll_coast()
+        && !rt.paint.has_compositor_markers()
+        && rt.live_visible()
+        && !rt.has_pending_frame_captures()
+        && !rt.has_pending_subtree_captures()
+        && !rt.has_pending_after_presented()
+}
+
 /// Snapshots the live surface identity and pixel-affecting surface state owned by `win`.
 #[inline]
 pub(super) fn presented_surface(win: &Win, corners: f32) -> PresentedSurface {
@@ -227,14 +240,10 @@ impl WindowFrame<'_> {
             && Presented::is_valid(&l.presented)
             && !self.host.app.compositor_animating()
             && !self.host.app.compositor_draws_own()
-            && !rt.paint.has_compositor_markers()
             && !tracing
-            && rt.live_visible()
             && !window_frame_pending
             && !frame_moving
-            && !rt.has_pending_frame_captures()
-            && !rt.has_pending_subtree_captures()
-            && !rt.has_pending_after_presented()
+            && quiet_gate_runtime_eligible(rt)
             && renderer.srgb_blend() == rt.srgb_blend()
             && !(self.host.wide_color_depth != rt.wide_color_depth()
                 && crate::window::is_wide_color_config(&l.config))

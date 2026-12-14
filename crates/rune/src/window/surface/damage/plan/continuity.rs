@@ -1,38 +1,13 @@
-//! Short-lived per-[`Damage`] scroll-hint continuity and pre/post-diff scroll planning helpers so
-//! `Damage::plan_inline_inner` preserves hinted `ScrollBlit` fast acceptance and previous-frame
+//! Per-[`Damage`] scroll-hint continuity state machine and pre/post-diff scroll planning helpers
+//! so `Damage::plan_inline_inner` preserves hinted `ScrollBlit` fast acceptance and previous-frame
 //! delta seeding when `st.scrolling()` transiently clears mid-glide.
-
-use std::cell::RefCell;
 
 use super::super::{
     DirtyAtlasRect, InlineArea, Instance, area_u64, images, occlude, scroll, trim,
 };
 
-/// Consecutive non-scroll frames before scroll-hint continuity expires.
+/// Consecutive localized non-scroll partial frames before scroll-hint continuity expires.
 const CONTINUITY_TTL: u8 = 3;
-/// Number of tracked `Damage` instances in the thread-local ring (zero heap allocations).
-const SLOTS: usize = 4;
-
-#[derive(Clone, Copy, Default)]
-struct Slot {
-    damage_addr: usize,
-    swap: u64,
-    size: (u32, u32),
-    last_delta: (i32, i32),
-    remaining: u8,
-}
-
-thread_local! {
-    static RING: RefCell<[Slot; SLOTS]> = const {
-        RefCell::new([Slot {
-            damage_addr: 0,
-            swap: 0,
-            size: (0, 0),
-            last_delta: (0, 0),
-            remaining: 0,
-        }; SLOTS])
-    };
-}
 
 /// Active scroll continuity snapshot for one `Damage` instance on `(swap, size)`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,86 +15,81 @@ pub(super) struct ActiveScrollHint {
     pub(super) last_delta: Option<(i32, i32)>,
 }
 
-/// Returns active scroll continuity for `(damage_addr, swap, size)`, if still live.
-#[inline]
-pub(super) fn peek(damage_addr: usize, swap: u64, size: (u32, u32)) -> Option<ActiveScrollHint> {
-    RING.with(|ring| {
-        let slots = ring.borrow();
-        slots.iter().find_map(|s| {
-            (s.remaining > 0 && s.damage_addr == damage_addr && s.swap == swap && s.size == size)
-                .then_some(ActiveScrollHint {
-                    last_delta: (s.last_delta != (0, 0)).then_some(s.last_delta),
-                })
-        })
-    })
+/// Explicit per-[`Damage`] scroll-hint continuity state machine stored directly on `Damage`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in super::super) enum ScrollContinuity {
+    #[default]
+    Idle,
+    Active {
+        swap: u64,
+        size: (u32, u32),
+        last_delta: (i32, i32),
+        remaining: u8,
+    },
 }
 
-/// Records an active scroll frame (`ScrollBlit` or `scrolling_hint == true`) for `damage_addr`.
-#[inline]
-pub(super) fn note_scroll(
-    damage_addr: usize,
-    swap: u64,
-    size: (u32, u32),
-    delta: (i32, i32),
-) {
-    RING.with(|ring| {
-        let mut slots = ring.borrow_mut();
-        if let Some(s) = slots.iter_mut().find(|s| s.damage_addr == damage_addr) {
-            let same_surface = s.swap == swap && s.size == size;
-            s.swap = swap;
-            s.size = size;
-            if delta != (0, 0) {
-                s.last_delta = delta;
-            } else if !same_surface {
-                s.last_delta = (0, 0);
-            }
-            s.remaining = CONTINUITY_TTL;
-            return;
+impl ScrollContinuity {
+    /// Returns active scroll continuity for `(swap, size)`, if still live.
+    #[inline]
+    pub(super) fn peek(self, swap: u64, size: (u32, u32)) -> Option<ActiveScrollHint> {
+        match self {
+            Self::Active {
+                swap: s,
+                size: sz,
+                last_delta,
+                remaining,
+            } if remaining > 0 && s == swap && sz == size => Some(ActiveScrollHint {
+                last_delta: (last_delta != (0, 0)).then_some(last_delta),
+            }),
+            _ => None,
         }
-        let next = Slot {
-            damage_addr,
+    }
+
+    /// Records an active scroll frame (`ScrollBlit` or `scrolling_hint == true`).
+    #[inline]
+    pub(super) fn note_scroll(&mut self, swap: u64, size: (u32, u32), delta: (i32, i32)) {
+        let next_delta = if delta != (0, 0) {
+            delta
+        } else {
+            match *self {
+                Self::Active {
+                    swap: s,
+                    size: sz,
+                    last_delta,
+                    ..
+                } if s == swap && sz == size => last_delta,
+                _ => (0, 0),
+            }
+        };
+        *self = Self::Active {
             swap,
             size,
-            last_delta: delta,
+            last_delta: next_delta,
             remaining: CONTINUITY_TTL,
         };
-        if let Some(empty) = slots.iter_mut().find(|s| s.remaining == 0) {
-            *empty = next;
-        } else {
-            slots.rotate_right(1);
-            slots[0] = next;
-        }
-    });
-}
+    }
 
-/// Decays scroll continuity after a non-scroll frame without `scrolling_hint`.
-#[inline]
-pub(super) fn note_non_scroll(damage_addr: usize, swap: u64, size: (u32, u32)) {
-    RING.with(|ring| {
-        let mut slots = ring.borrow_mut();
-        for s in slots.iter_mut() {
-            if s.damage_addr == damage_addr {
-                if s.swap != swap || s.size != size || s.remaining <= 1 {
-                    *s = Slot::default();
-                } else {
-                    s.remaining -= 1;
-                }
+    /// Decays scroll continuity after a localized non-scroll partial frame without `scrolling_hint`.
+    #[inline]
+    pub(super) fn note_non_scroll(&mut self, swap: u64, size: (u32, u32)) {
+        match self {
+            Self::Active {
+                swap: s,
+                size: sz,
+                remaining,
+                ..
+            } if *s == swap && *sz == size && *remaining > 1 => {
+                *remaining -= 1;
             }
+            _ => *self = Self::Idle,
         }
-    });
-}
+    }
 
-/// Clears any continuity state associated with `damage_addr` (new swapchain, resize, or reset).
-#[inline]
-pub(super) fn clear(damage_addr: usize) {
-    RING.with(|ring| {
-        let mut slots = ring.borrow_mut();
-        for s in slots.iter_mut() {
-            if s.damage_addr == damage_addr {
-                *s = Slot::default();
-            }
-        }
-    });
+    /// Immediately clears scroll continuity (reset, whole-frame redraw/content switch, or settled scroll).
+    #[inline]
+    pub(super) fn clear(&mut self) {
+        *self = Self::Idle;
+    }
 }
 
 /// Rejects a `ScrollBlit` whose redraw strip area is not strictly smaller than `InlineArea::Rects`

@@ -459,10 +459,74 @@ fn scroll_hint_continuity_and_coalesced_dirty_image_pages_preserve_scroll_blit()
         "scroll-hint continuity must fast-accept ScrollBlit without running multiset diff"
     );
 
-    // `reset()` clears scroll continuity cleanly.
-    dmg.reset();
-    assert_eq!(
-        super::continuity::peek(std::ptr::from_ref(&dmg).addr(), 1, size),
-        None
+    // Frame 3: visible high-page (`page = 72 >= 64`) thumbnail landing exercises `DirtyPageMask::has_high`
+    // while preserving `ScrollBlit` across unaffected pages.
+    let mut f3 = build(144.0);
+    // Retarget row 3 col 0's image instance (`idx = 1 + (3 * 4) * 2 + 1 = 26`) to atlas page 72.
+    let high_page_img_idx = 1 + (3 * 4) * 2 + 1;
+    f3[high_page_img_idx].params[0] = 72.0;
+    let mut f2_high = f2.clone();
+    f2_high[high_page_img_idx].params[0] = 72.0;
+    let high_dirty = [
+        DirtyAtlasRect { page: 72, rect: [0, 0, 128, 128], slot: [0, 0, 128, 128] },
+        DirtyAtlasRect { page: 120, rect: [0, 0, 512, 512], slot: [0, 0, 512, 512] },
+    ];
+    let p3 = dmg.plan_with_images_surfaces_and_scroll_hint_inline(
+        Some(&f2_high), &f3, size, clear, 1, atlas, [0.0; 2], true, &high_dirty, &[], 0, true, false,
     );
+    let InlinePlan::ScrollBlit { blit: b3, draw: draw3, .. } = p3.plan else {
+        panic!("visible high-page (>= 64) dirty image must preserve ScrollBlit, got {:?}", p3.plan);
+    };
+    assert_eq!(b3.delta(), (0, -48));
+    assert_eq!(p3.first_dirty_image, Some(high_page_img_idx));
+    // Row 3 col 0 at `scroll_y = 144.0`: `y = 660 - 144 = 516`, image `x = 28..252`, `y = 524..664`.
+    let high_covered = draw3
+        .iter()
+        .any(|&[x, y, w, h]| x <= 28 && x + w >= 252 && y <= 524 && y + h >= 664);
+    assert!(high_covered, "page-72 dirty thumbnail must be covered in draw={draw3:?}");
+    assert!(
+        dmg.scroll_continuity.peek(1, size).is_some(),
+        "active ScrollBlit must keep Damage-owned scroll_continuity live"
+    );
+
+    // Settled stationary frame (`f3 -> f3`, `scrolling_hint = false`) clears continuity immediately.
+    let p_still = dmg.plan_with_images_surfaces_and_scroll_hint_inline(
+        Some(&f3), &f3, size, clear, 1, atlas, [0.0; 2], true, &[], &[], 0, true, false,
+    );
+    assert!(matches!(p_still.plan, InlinePlan::Part { .. }));
+    assert_eq!(
+        dmg.scroll_continuity.peek(1, size),
+        None,
+        "settled stationary frame without scrolling_hint must clear scroll_continuity immediately"
+    );
+
+    // Re-arm continuity with a scroll, then verify whole-frame invalidation (`in_place = false`,
+    // matching `DirtyImages::Whole` or a full tab/content switch) clears continuity immediately.
+    let _ = dmg.plan_with_images_surfaces_and_scroll_hint_inline(
+        Some(&f0), &f1, size, clear, 1, atlas, [0.0; 2], true, &[], &[], 0, true, true,
+    );
+    assert!(dmg.scroll_continuity.peek(1, size).is_some());
+    let p_whole = dmg.plan_with_images_surfaces_and_scroll_hint_inline(
+        Some(&f1), &f2, size, clear, 1, atlas, [0.0; 2], false, &[], &[], 0, true, true,
+    );
+    assert!(matches!(p_whole.plan, InlinePlan::All(_)));
+    assert_eq!(
+        dmg.scroll_continuity.peek(1, size),
+        None,
+        "whole-frame invalidation / content switch must clear scroll_continuity immediately"
+    );
+
+    // Re-arm and verify `note_whole` and `reset()` both clear Damage-owned scroll continuity.
+    let _ = dmg.plan_with_images_surfaces_and_scroll_hint_inline(
+        Some(&f0), &f1, size, clear, 1, atlas, [0.0; 2], true, &[], &[], 0, true, true,
+    );
+    assert!(dmg.scroll_continuity.peek(1, size).is_some());
+    dmg.note_whole(size, clear, 1, atlas, [0.0; 2]);
+    assert_eq!(dmg.scroll_continuity.peek(1, size), None);
+    let _ = dmg.plan_with_images_surfaces_and_scroll_hint_inline(
+        Some(&f0), &f1, size, clear, 1, atlas, [0.0; 2], true, &[], &[], 0, true, true,
+    );
+    assert!(dmg.scroll_continuity.peek(1, size).is_some());
+    dmg.reset();
+    assert_eq!(dmg.scroll_continuity.peek(1, size), None);
 }

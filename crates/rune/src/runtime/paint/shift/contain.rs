@@ -380,7 +380,13 @@ pub(super) fn edge_clip_flat_rect_ok(
             return false;
         }
         let n = &rt.tree.nodes[idx];
-        if n.text().is_some() || n.vis.cold.get().is_some_and(|c| c.dot_cycle.is_some()) {
+        // Outer shadow bands (`bands::push_shadow_rel`) clamp their skipped hole against
+        // `inst.clip`, so shadow-bearing subtrees must repaint when straddling a clip edge.
+        if n.text().is_some()
+            || !n.vis.shadows.is_empty()
+            || rt.motion.has_retreating_shadows(n.id)
+            || n.vis.cold.get().is_some_and(|c| c.dot_cycle.is_some())
+        {
             return false;
         }
         let dr = k.drawn[old_idx];
