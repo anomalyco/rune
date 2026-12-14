@@ -643,7 +643,8 @@ mod win32_live {
     }
 
     #[test]
-    fn southeast_asian_line_bounds_via_icu_dll() {
+    fn southeast_asian_dictionary_bounds_preserve_burmese_word_navigation() {
+        super::super::install();
         let samples = [
             (ComplexLang::Th, "th", "ภาษาไทยเป็นภาษาประจำชาติของประเทศไทย"),
             (ComplexLang::Lo, "lo", "ພາສາລາວເປັນພາສາທາງການຂອງປະເທດລາວ"),
@@ -664,31 +665,45 @@ mod win32_live {
             }
             assert!(
                 !dict_out.is_empty(),
-                "{code}: expected interior UBRK_LINE dictionary breaks in {text:?}",
+                "{code}: expected interior UBRK_WORD dictionary breaks in {text:?}",
             );
             for &b in &dict_out {
                 assert!(b > 0 && b < text.len() && text.is_char_boundary(b));
             }
 
-            let cached = super::super::win32::line_bounds_for_test(text, lang)
-                .expect("cached UBRK_LINE should succeed when icu.dll is ready");
-            let uncached = super::super::win32::line_bounds_uncached_for_test(text, lang)
-                .expect("uncached UBRK_LINE should succeed when icu.dll is ready");
-            assert_eq!(cached, uncached, "{code}: cached and uncached UBRK_LINE must match");
-            assert_eq!(cached.last(), Some(&text.len()));
-            assert!(
-                cached.len() > 1,
-                "{code}: expected multi-segment UBRK_LINE breaks, got {cached:?}",
+            let uncached = super::super::win32::word_bounds_uncached_for_test(text, lang)
+                .expect("uncached UBRK_WORD should succeed when icu.dll is ready");
+            let expected_filtered: Vec<usize> = uncached
+                .into_iter()
+                .filter(|&b| super::super::is_valid_dictionary_boundary(text, b))
+                .collect();
+            assert_eq!(
+                dict_out, expected_filtered,
+                "{code}: cached dictionary_words must match filtered uncached UBRK_WORD",
             );
 
-            // Alternate between UBRK_WORD and UBRK_LINE iterators on the same thread across lengths.
-            let repeated = text.repeat(4);
-            let long_line = super::super::win32::line_bounds_for_test(&repeated, lang)
-                .expect("repeated UBRK_LINE should succeed");
-            assert_eq!(long_line.last(), Some(&repeated.len()));
-            assert_eq!(slices(&repeated, &long_line).concat(), repeated);
-            let word_ends_after = words(text);
-            assert_eq!(word_ends_after.last(), Some(&text.len()));
+            // Burmese `၏` (UTF-16 offsets 30 and 31, bytes 90 and 93) must remain distinct word
+            // boundaries in both `dictionary_words` and Parley's `Analyzer` (UBRK_LINE omits them).
+            if lang == ComplexLang::My {
+                let genitive_start = text.find('၏').expect("Burmese sample contains U+104F");
+                let genitive_end = genitive_start + '၏'.len_utf8();
+                assert!(
+                    dict_out.contains(&genitive_start) && dict_out.contains(&genitive_end),
+                    "Burmese dictionary_words must preserve word boundaries around U+104F ({genitive_start}, {genitive_end}): {dict_out:?}",
+                );
+                let mut analyzer = parley_engine::Analyzer::new();
+                let mut analysis = parley_engine::Analysis::new();
+                analyzer.analyze(text, &parley_engine::AnalysisOptions::default(), &mut analysis);
+                let parley_words: Vec<usize> = text
+                    .char_indices()
+                    .zip(analysis.char_info())
+                    .filter_map(|((byte, _), info)| info.is_word_boundary().then_some(byte))
+                    .collect();
+                assert!(
+                    parley_words.contains(&genitive_start) && parley_words.contains(&genitive_end),
+                    "Parley word navigation must preserve Burmese boundaries around U+104F ({genitive_start}, {genitive_end}): {parley_words:?}",
+                );
+            }
         }
     }
 
@@ -726,7 +741,7 @@ mod win32_live {
             if state == LangLoadState::Ready {
                 assert!(
                     layout.len() >= 2,
-                    "{label}: expected Parley to wrap spaceless text at 60px via icu.dll UBRK_LINE, got {} line(s)",
+                    "{label}: expected Parley to wrap spaceless text at 60px via icu.dll, got {} line(s)",
                     layout.len(),
                 );
             }
