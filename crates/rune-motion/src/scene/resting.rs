@@ -5,7 +5,7 @@
 //! Resting nodes answer read-only queries (`contains`, `phase`, `presented`, `exact_rect`,
 //! `exact_x_f64`, `exact_y_f64`, `exact_scroll_pose`, `rest`, `world`, `anchor_frac`, `get`,
 //! `is_resting_at`) directly without allocating full 128-byte [`Node`] + 48-byte [`Rest`] slots or
-//! emitting 112-byte [`Presented`] records into `Scene::out` on initial mount. Any animation,
+//! emitting 160-byte [`Presented`] records into `Scene::out` on initial mount. Any animation,
 //! presence transition, track mutation, child materialization, cascading parent move, or motion
 //! trace lazily promotes the affected node (and its ancestor chain, maintaining the closed active
 //! prefix invariant) into `Scene::nodes` from its exact resting pose.
@@ -22,6 +22,7 @@ pub(super) const RESTING_MASK: u32 = !RESTING_BIT;
 
 const REST_ALIVE: u16 = 1 << 0;
 const REST_LANDED_IDENTITY: u16 = 1 << 1;
+const REST_ANCESTOR_PRESENTED: u16 = 1 << 2;
 
 /// Decoded handle stored in [`Scene::index`] or [`RestingNode::parent`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -84,11 +85,16 @@ impl RestingNode {
     }
 
     #[inline]
-    pub(super) fn set_landed_identity(&mut self, on: bool) {
+    pub(super) const fn ancestor_presented(&self) -> bool {
+        (self.flags & REST_ANCESTOR_PRESENTED) != 0
+    }
+
+    #[inline]
+    pub(super) fn set_ancestor_presented(&mut self, on: bool) {
         if on {
-            self.flags |= REST_LANDED_IDENTITY;
+            self.flags |= REST_ANCESTOR_PRESENTED;
         } else {
-            self.flags &= !REST_LANDED_IDENTITY;
+            self.flags &= !REST_ANCESTOR_PRESENTED;
         }
     }
 }
@@ -102,10 +108,6 @@ pub(super) struct RestingStore {
     /// For each active node carrying `FLAG_HAS_RESTING_CHILDREN`, its `(first_child, last_child)`
     /// doubly-linked list head/tail in `nodes`.
     pub(super) active_children: FxMap<u32, (u32, u32)>,
-    /// Resting node IDs whose `frame` was updated in place since the last `frame()` / `present()`,
-    /// drained into `Scene::paint_changed` on the next presentation pass so `PaintKeep` repaints
-    /// relocated nodes even when their `epoch` is unchanged (relayout).
-    pub(super) pending_paint_changed: Vec<NodeId>,
     pub(super) live: usize,
     /// Non-zero epoch stamped on newly inserted resting nodes; bumped in O(1) on `frame()` /
     /// `present()` whenever `has_unpresented` is set.
@@ -121,7 +123,6 @@ impl RestingStore {
             root_head: NONE,
             root_tail: NONE,
             active_children: FxMap::default(),
-            pending_paint_changed: Vec::new(),
             live: 0,
             current_epoch: 1,
             has_unpresented: false,
@@ -155,13 +156,6 @@ impl RestingStore {
         }
     }
 
-    #[inline]
-    pub(super) fn drain_pending_paint_changed(&mut self, paint_changed: &mut Vec<NodeId>) {
-        if !self.pending_paint_changed.is_empty() {
-            paint_changed.extend(self.pending_paint_changed.drain(..));
-        }
-    }
-
     pub(super) fn estimated_bytes(&self) -> usize {
         self.nodes
             .capacity()
@@ -171,11 +165,6 @@ impl RestingStore {
                 self.active_children
                     .capacity()
                     .saturating_mul(size_of::<(u32, (u32, u32))>() + 1),
-            )
-            .saturating_add(
-                self.pending_paint_changed
-                    .capacity()
-                    .saturating_mul(size_of::<NodeId>()),
             )
     }
 }
@@ -373,6 +362,14 @@ impl Scene {
             }
         }
         let parent_handle = self.resolve_any_parent(parent, parent_slot);
+        let parent_cascades = match decode_slot(parent_handle) {
+            None => false,
+            Some(SlotRef::Active(ap)) => {
+                let an = &self.nodes[ap];
+                an.is_dirty() || an.cascades() || !an.last.is_presented()
+            }
+            Some(SlotRef::Resting(pr)) => !self.resting.is_presented(&self.resting.nodes[pr]),
+        };
         let inserted = match self.index.entry(id.0) {
             std::collections::hash_map::Entry::Occupied(_) => None,
             std::collections::hash_map::Entry::Vacant(entry) => {
@@ -387,7 +384,9 @@ impl Scene {
                     }
                 };
                 let visual = self.visuals.intern_fresh(id, radius, fill);
-                let flags = REST_ALIVE | if landed_identity { REST_LANDED_IDENTITY } else { 0 };
+                let flags = REST_ALIVE
+                    | if landed_identity { REST_LANDED_IDENTITY } else { 0 }
+                    | if parent_cascades { REST_ANCESTOR_PRESENTED } else { 0 };
                 let rn = RestingNode {
                     id,
                     frame,
@@ -587,54 +586,79 @@ impl Scene {
         }
     }
 
-    /// Updates a resting node's `frame` in place on an instant frame change (`LayoutAnim::INSTANT`
-    /// or `land_frame`), recording `paint_changed` for any already-presented affected nodes.
-    pub(super) fn update_resting_frame_instant(&mut self, r: usize, frame: Rect) {
-        let old = self.resting.nodes[r].frame;
-        if old == frame {
+    /// Updates a resting node's transition, preserving its prior insertion look identically to
+    /// [`Scene::set_node_transition`]. Stays resting when the node has `LandedIdentity` or when
+    /// the new transition shares the same insertion effect; promotes to active when a
+    /// `LandedTransition` node replaces its insertion look with a different one.
+    pub(super) fn set_resting_transition(&mut self, r: usize, transition: Transition) {
+        let rn = self.resting.nodes[r];
+        let id = rn.id;
+        let old_tid = rn.transition;
+        let old_trans = self.transitions.get(old_tid, id);
+        if old_trans == transition {
             return;
         }
-        let origin_moved = old.x != frame.x || old.y != frame.y;
-        self.resting.nodes[r].frame = frame;
-        let rn = &self.resting.nodes[r];
-        if !self.resting.is_presented(rn) {
-            return;
-        }
-        self.resting.pending_paint_changed.push(rn.id);
-        if origin_moved && rn.first_child != NONE {
-            let mut stack = vec![rn.first_child];
-            while let Some(mut c) = stack.pop() {
-                while c != NONE {
-                    let cn = &self.resting.nodes[c as usize];
-                    if self.resting.is_presented(cn) {
-                        self.resting.pending_paint_changed.push(cn.id);
-                    }
-                    if cn.first_child != NONE {
-                        stack.push(cn.first_child);
-                    }
-                    c = cn.next_sibling;
-                }
+        if !rn.landed_identity() {
+            let old_fx = phase::fx_of(&old_trans.insertion.kit_rules(false));
+            let new_fx = phase::fx_of(&transition.insertion.kit_rules(false));
+            if !storage::fx_bits_eq(&old_fx, &new_fx) {
+                let i = self.promote_resting(r);
+                self.set_node_transition(i, transition);
+                return;
             }
         }
-    }
-
-    /// Updates a resting node's interned transition in place without promoting it.
-    pub(super) fn set_resting_transition(&mut self, r: usize, transition: Transition) {
-        let rn = &self.resting.nodes[r];
-        let id = rn.id;
-        let cur = self.transitions.get(rn.transition, id);
-        if cur == transition {
-            return;
-        }
-        let old_tid = rn.transition;
         let new_tid = self.transitions.intern(id, transition);
         if old_tid != new_tid {
             self.transitions.release(old_tid, id);
             self.resting.nodes[r].transition = new_tid;
         }
-        let ins = transition.insertion.kit_rules(false);
-        let is_id = storage::fx_bits_eq(&phase::fx_of(&ins), &phase::FX_ID);
-        self.resting.nodes[r].set_landed_identity(is_id);
+    }
+
+    /// Emits every previously-presented resting node in parent-before-child order into
+    /// `self.out` (`changed`) and `self.paint_changed` when `pixel_scale` changes, matching eager
+    /// `Scene::mark_all_dirty()` without promoting resting nodes to active storage.
+    pub(super) fn emit_resting_on_scale_change(&mut self) {
+        if self.resting.live_len() == 0 {
+            return;
+        }
+        // BFS traversal matching `Scene::rebuild_order` so parents always precede children and
+        // sibling order matches an eagerly materialized tree.
+        let mut queue = Vec::with_capacity(self.resting.live_len());
+        let mut r = self.resting.root_head;
+        while r != NONE {
+            queue.push(r);
+            r = self.resting.nodes[r as usize].next_sibling;
+        }
+        if !self.resting.active_children.is_empty() {
+            for &slot in &self.order {
+                if let Some(&(first, _)) = self.resting.active_children.get(&slot) {
+                    let mut ch = first;
+                    while ch != NONE {
+                        queue.push(ch);
+                        ch = self.resting.nodes[ch as usize].next_sibling;
+                    }
+                }
+            }
+        }
+        let mut k = 0usize;
+        while k < queue.len() {
+            let rs = queue[k];
+            k += 1;
+            let rn = self.resting.nodes[rs as usize];
+            let mut ch = rn.first_child;
+            while ch != NONE {
+                queue.push(ch);
+                ch = self.resting.nodes[ch as usize].next_sibling;
+            }
+            if !self.resting.is_presented(&rn) {
+                continue;
+            }
+            self.resting.nodes[rs as usize].set_ancestor_presented(rn.parent != NONE);
+            if let Some(p) = self.presented_resting(rs as usize) {
+                self.paint_changed.push(p.node);
+                self.out.push(p);
+            }
+        }
     }
 }
 

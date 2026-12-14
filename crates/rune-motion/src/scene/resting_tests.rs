@@ -42,6 +42,7 @@ fn assert_presented_eq(a: Presented, b: Presented, label: &str) {
     assert_eq!(a.mask, b.mask, "{label}: mask");
     assert_eq!(a.phase, b.phase, "{label}: phase");
     assert_eq!(a.in_flow, b.in_flow, "{label}: in_flow");
+    assert_eq!(a.flags, b.flags, "{label}: flags");
     assert_eq!(a.draw.to_bits(), b.draw.to_bits(), "{label}: draw bits");
 }
 
@@ -478,4 +479,212 @@ fn resting_epoch_wraparound_preserves_presented_state() {
     scene.frame_at(1.0 / 60.0);
     assert!(scene.presented(a).is_some());
     assert!(scene.presented(b).is_some());
+}
+#[test]
+fn instant_frame_and_land_frame_preserve_pre_present_pose_and_emit_changed() {
+    let mut lazy = Scene::new();
+    let mut eager = Scene::new();
+
+    let (root, a, a_child, b) = (NodeId(1), NodeId(2), NodeId(3), NodeId(4));
+    let root_r = Rect::new(0.0, 0.0, 400.0, 300.0);
+    let a0 = Rect::new(10.0, 20.0, 100.0, 40.0);
+    let ac0 = Rect::new(5.0, 6.0, 30.0, 12.0);
+    let b0 = Rect::new(10.0, 80.0, 90.0, 30.0);
+
+    let rs = lazy.insert_lazy_resting(
+        root, None, None, root_r, 1.0, Corners::ZERO, Color::TRANSPARENT, None, false, 0.0,
+    );
+    let aslot = lazy.insert_lazy_resting(
+        a, Some(root), Some(rs), a0, 1.0, Corners::ZERO, Color::TRANSPARENT, None, false, 0.0,
+    );
+    lazy.insert_lazy_resting(
+        a_child, Some(a), Some(aslot), ac0, 1.0, Corners::ZERO, Color::TRANSPARENT, None, false, 0.0,
+    );
+    lazy.insert_lazy_resting(
+        b, Some(root), Some(rs), b0, 1.0, Corners::ZERO, Color::TRANSPARENT, None, false, 0.0,
+    );
+
+    eager.insert(root, NodeSpec::new(root_r), Mount::Initial);
+    eager.insert(a, NodeSpec::new(a0).parent(root), Mount::Initial);
+    eager.insert(a_child, NodeSpec::new(ac0).parent(a), Mount::Initial);
+    eager.insert(b, NodeSpec::new(b0).parent(root), Mount::Initial);
+
+    lazy.frame_at(0.0);
+    eager.frame_at(0.0);
+    assert_eq!(lazy.materialized_len(), 0);
+
+    let a1 = Rect::new(60.0, 20.0, 120.0, 40.0);
+    let b1 = Rect::new(30.0, 100.0, 90.0, 30.0);
+    lazy.set_frame(a, a1, LayoutAnim::INSTANT);
+    eager.set_frame(a, a1, LayoutAnim::INSTANT);
+    lazy.land_frame(b, b1);
+    eager.land_frame(b, b1);
+
+    // Before `frame()` / `present()`, `presented` and `exact_rect` still report the frame-0 pose.
+    for id in [root, a, a_child, b] {
+        assert_presented_eq(lazy.presented(id).unwrap(), eager.presented(id).unwrap(), "pre-present");
+        assert_eq!(lazy.exact_rect(id), eager.exact_rect(id), "pre-present exact_rect {id:?}");
+    }
+
+    // Promoting `a_child` in the same commit before `frame()` must still see the frame-0 pose.
+    lazy.animate(a_child, prop::OPACITY, 0.5, Spring::SMOOTH);
+    eager.animate(a_child, prop::OPACITY, 0.5, Spring::SMOOTH);
+    assert_presented_eq(
+        lazy.presented(a_child).unwrap(),
+        eager.presented(a_child).unwrap(),
+        "pre-present-after-same-commit-promote",
+    );
+
+    lazy.frame_at(1.0 / 60.0);
+    eager.frame_at(1.0 / 60.0);
+    assert_eq!(lazy.changed(), eager.changed(), "changed parity on instant/land frame");
+    assert_eq!(lazy.paint_changed(), eager.paint_changed(), "paint_changed parity");
+    for id in [root, a, a_child, b] {
+        assert_presented_eq(lazy.presented(id).unwrap(), eager.presented(id).unwrap(), "post-present");
+    }
+}
+
+#[test]
+fn pending_store_mut_frame_is_overridden_by_land_frame_and_instant_set_frame() {
+    let mut lazy = Scene::new();
+    let mut eager = Scene::new();
+
+    let (root, n1, n2, n3) = (NodeId(1), NodeId(2), NodeId(3), NodeId(4));
+    let root_r = Rect::new(0.0, 0.0, 400.0, 300.0);
+    let r_a = Rect::new(10.0, 10.0, 50.0, 20.0);
+    let r_b = Rect::new(90.0, 90.0, 80.0, 40.0);
+    let r_c = Rect::new(200.0, 40.0, 60.0, 24.0);
+
+    let rs = lazy.insert_lazy_resting(
+        root, None, None, root_r, 1.0, Corners::ZERO, Color::TRANSPARENT, None, false, 0.0,
+    );
+    for id in [n1, n2, n3] {
+        lazy.insert_lazy_resting(
+            id, Some(root), Some(rs), r_a, 1.0, Corners::ZERO, Color::TRANSPARENT, None, false, 0.0,
+        );
+    }
+    eager.insert(root, NodeSpec::new(root_r), Mount::Initial);
+    for id in [n1, n2, n3] {
+        eager.insert(id, NodeSpec::new(r_a).parent(root), Mount::Initial);
+    }
+    lazy.frame_at(0.0);
+    eager.frame_at(0.0);
+
+    // 1. `store_mut().set(n1, FRAME, B)` -> `land_frame(n1, C)` => C wins.
+    lazy.store_mut().set(n1, prop::FRAME, r_b);
+    eager.store_mut().set(n1, prop::FRAME, r_b);
+    lazy.land_frame(n1, r_c);
+    eager.land_frame(n1, r_c);
+
+    // 2. `store_mut().set(n2, FRAME, B)` -> `land_frame(n2, A)` (same as initial frame) => A wins.
+    lazy.store_mut().set(n2, prop::FRAME, r_b);
+    eager.store_mut().set(n2, prop::FRAME, r_b);
+    lazy.land_frame(n2, r_a);
+    eager.land_frame(n2, r_a);
+
+    // 3. `store_mut().set(n3, FRAME, B)` -> `set_frame(n3, C, INSTANT)` => C wins.
+    lazy.store_mut().set(n3, prop::FRAME, r_b);
+    eager.store_mut().set(n3, prop::FRAME, r_b);
+    lazy.set_frame(n3, r_c, LayoutAnim::INSTANT);
+    eager.set_frame(n3, r_c, LayoutAnim::INSTANT);
+
+    lazy.frame_at(1.0 / 60.0);
+    eager.frame_at(1.0 / 60.0);
+
+    assert_eq!(lazy.presented(n1).unwrap().rect, r_c);
+    assert_eq!(lazy.presented(n2).unwrap().rect, r_a);
+    assert_eq!(lazy.presented(n3).unwrap().rect, r_c);
+    for id in [root, n1, n2, n3] {
+        assert_presented_eq(lazy.presented(id).unwrap(), eager.presented(id).unwrap(), "store-override");
+    }
+}
+
+#[test]
+fn pixel_scale_change_emits_changed_and_paint_changed_for_resting_nodes() {
+    let mut lazy = Scene::new();
+    let mut eager = Scene::new();
+    lazy.set_pixel_scale(1.5);
+    eager.set_pixel_scale(1.5);
+
+    let (root, child, grand) = (NodeId(1), NodeId(2), NodeId(3));
+    let root_r = Rect::new(0.3, 0.7, 300.3, 200.7);
+    let child_r = Rect::new(10.33, 12.66, 120.1, 30.2);
+    let grand_r = Rect::new(4.17, 5.29, 40.3, 14.7);
+
+    let rs = lazy.insert_lazy_resting(
+        root, None, None, root_r, 1.0, Corners::ZERO, Color::TRANSPARENT, None, false, 0.0,
+    );
+    let cs = lazy.insert_lazy_resting(
+        child, Some(root), Some(rs), child_r, 1.0, Corners::all(3.0), Color::TRANSPARENT, None, false, 0.0,
+    );
+    lazy.insert_lazy_resting(
+        grand, Some(child), Some(cs), grand_r, 0.9, Corners::ZERO, Color::TRANSPARENT, None, false, 0.0,
+    );
+
+    eager.insert(root, NodeSpec::new(root_r), Mount::Initial);
+    eager.insert(child, NodeSpec::new(child_r).parent(root).radius(3.0), Mount::Initial);
+    eager.insert(grand, NodeSpec::new(grand_r).parent(child).opacity(0.9), Mount::Initial);
+
+    lazy.frame_at(0.0);
+    eager.frame_at(0.0);
+    assert_eq!(lazy.materialized_len(), 0);
+
+    // Change pixel scale from 1.5 -> 1.25: every presented resting node must emit in `changed`
+    // and `paint_changed` identically to eager `Scene`, while remaining unmaterialized.
+    lazy.set_pixel_scale(1.25);
+    eager.set_pixel_scale(1.25);
+    lazy.frame_at(1.0 / 60.0);
+    eager.frame_at(1.0 / 60.0);
+
+    assert_eq!(lazy.materialized_len(), 0, "scale change must not promote resting nodes");
+    assert_eq!(lazy.changed().len(), eager.changed().len());
+    assert_eq!(lazy.paint_changed(), eager.paint_changed());
+    for (lp, ep) in lazy.changed().iter().zip(eager.changed()) {
+        assert_presented_eq(*lp, *ep, "scale-change-changed");
+    }
+    for id in [root, child, grand] {
+        assert_presented_eq(lazy.presented(id).unwrap(), eager.presented(id).unwrap(), "scale-change");
+    }
+}
+
+#[test]
+fn set_transition_preserves_prior_insertion_effect_on_resting_node() {
+    let mut lazy = Scene::new();
+    let mut eager = Scene::new();
+
+    let (a, b) = (NodeId(1), NodeId(2));
+    let rect = Rect::new(0.0, 0.0, 80.0, 30.0);
+    let scale_tr = Transition::scale(0.9);
+    let blur_tr = Transition::blur(8.0);
+    let id_tr = Transition::identity();
+
+    lazy.insert_lazy_resting(
+        a, None, None, rect, 1.0, Corners::ZERO, Color::TRANSPARENT, Some(scale_tr), false, 0.0,
+    );
+    lazy.insert_lazy_resting(
+        b, None, None, rect, 1.0, Corners::ZERO, Color::TRANSPARENT, Some(id_tr), false, 0.0,
+    );
+    eager.insert(a, NodeSpec::new(rect).transition(scale_tr), Mount::Initial);
+    eager.insert(b, NodeSpec::new(rect).transition(id_tr), Mount::Initial);
+
+    lazy.frame_at(0.0);
+    eager.frame_at(0.0);
+    assert_eq!(lazy.materialized_len(), 0);
+    assert!(lazy.presence_scales(a));
+    assert!(eager.presence_scales(a));
+    assert!(!lazy.presence_scales(b));
+
+    // Replacing a scale transition with a blur transition preserves the prior insertion effect
+    // (`presence_scales()` stays true), matching eager `set_node_transition`.
+    lazy.set_transition(a, blur_tr);
+    eager.set_transition(a, blur_tr);
+    assert_eq!(lazy.presence_scales(a), eager.presence_scales(a));
+    assert!(lazy.presence_scales(a));
+
+    // Replacing a `LandedIdentity` node's transition keeps `LandedIdentity` without promoting.
+    lazy.set_transition(b, scale_tr);
+    eager.set_transition(b, scale_tr);
+    assert_eq!(lazy.presence_scales(b), eager.presence_scales(b));
+    assert!(!lazy.presence_scales(b));
+    assert_eq!(lazy.resting_len(), 1, "LandedIdentity node stays resting on transition swap");
 }

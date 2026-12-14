@@ -90,14 +90,14 @@ impl LastPose {
     };
 
     #[inline]
-    pub(super) const fn from_presented_resting(opacity: f32) -> Self {
+    pub(super) const fn from_presented_resting(opacity: f32, flags: u32) -> Self {
         Self {
             opacity,
             scale: 1.0,
             rotate: 0.0,
             blur: 0.0,
             draw: 1.0,
-            flags: 0,
+            flags,
             bits: LAST_PHASE_PRESENT | LAST_IN_FLOW,
         }
     }

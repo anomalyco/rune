@@ -61,15 +61,30 @@ impl Scene {
     /// drives, set after this frame stepped, still draws in it.
     pub fn land_frame(&mut self, id: NodeId, frame: Rect) {
         let Some(slot) = self.slot_ref(id) else { return };
+        let has_store_frame = self.store.track_len() > 0 && self.store.has(id, prop::FRAME);
         let i = match slot {
             SlotRef::Active(i) => i,
             SlotRef::Resting(r) => {
-                self.update_resting_frame_instant(r, frame);
-                return;
+                if self.resting.nodes[r].frame == frame && !has_store_frame {
+                    return;
+                }
+                if !self.resting.is_presented(&self.resting.nodes[r]) && !has_store_frame {
+                    self.resting.nodes[r].frame = frame;
+                    return;
+                }
+                self.promote_resting(r)
             }
         };
         let old = self.nodes[i].frame;
-        if old == frame && !self.nodes[i].has_path() && !self.store.is_animating(id, prop::FRAME) { return; }
+        let pending_store_diff =
+            has_store_frame && self.store.get(id, prop::FRAME).is_some_and(|v| v != frame);
+        if old == frame
+            && !pending_store_diff
+            && !self.nodes[i].has_path()
+            && !self.store.is_animating(id, prop::FRAME)
+        {
+            return;
+        }
         if frame.w != old.w { self.rebase_trailing(i, frame.w - old.w); }
         if frame.h != old.h { self.rebase_vertical(i, frame.h - old.h); }
         self.end_path(i);

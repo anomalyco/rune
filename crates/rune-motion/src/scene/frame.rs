@@ -207,21 +207,21 @@ impl Scene {
     /// (`order` puts each parent before its children). A node `dirty` presents its subtree
     /// again; one only `paint_dirty` presents alone.
     fn present_dirty(&mut self) {
-        self.resting.mark_all_presented();
-        self.resting.drain_pending_paint_changed(&mut self.paint_changed);
         let scale = self.store.pixel_scale();
-        if scale != self.presented_scale {
+        let scale_changed = scale != self.presented_scale;
+        if scale_changed {
             self.mark_all_dirty();
-            if !self.dirty_all {
-                self.presented_scale = scale;
-                return;
-            }
         }
         #[cfg(test)]
         let force_full = self.force_full_present;
         #[cfg(not(test))]
         let force_full = false;
         if !force_full && !self.dirty_all && self.dirty_slots.is_empty() {
+            self.presented_scale = scale;
+            if scale_changed && self.resting.live_len() > 0 {
+                self.emit_resting_on_scale_change();
+            }
+            self.resting.mark_all_presented();
             return;
         }
         let reduced = self.store.reduced_motion();
@@ -280,6 +280,10 @@ impl Scene {
             }
             self.dirty_slots.clear();
             self.presented_scale = scale;
+            if scale_changed && self.resting.live_len() > 0 {
+                self.emit_resting_on_scale_change();
+            }
+            self.resting.mark_all_presented();
             return;
         }
         self.dirty_all = false;
@@ -307,6 +311,10 @@ impl Scene {
             self.nodes[slot as usize].set_cascades(false);
         }
         self.presented_scale = scale;
+        if scale_changed && self.resting.live_len() > 0 {
+            self.emit_resting_on_scale_change();
+        }
+        self.resting.mark_all_presented();
     }
 
     #[inline]

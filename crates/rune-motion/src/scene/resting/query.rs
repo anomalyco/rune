@@ -77,12 +77,11 @@ impl Scene {
             Some(SlotRef::Active(ap)) => Some(self.nodes[ap].id),
             Some(SlotRef::Resting(pr)) => Some(self.resting.nodes[pr].id),
         };
-        let mut fl = 0u32;
-        if (pose.anc_flags & (flags::ANIMATED | flags::ANCESTOR_ANIMATED)) != 0
-            && pose.anc_parent_intent != 0
-        {
-            fl |= flags::ANCESTOR_ANIMATED | (pose.anc_parent_intent << 16);
-        }
+        let fl = if rn.ancestor_presented() || pose.anc_parent_intent != 0 {
+            flags::ANCESTOR_ANIMATED | (pose.anc_parent_intent << 16)
+        } else {
+            flags::ANIMATED
+        };
         Some(Presented {
             node: rn.id,
             parent,

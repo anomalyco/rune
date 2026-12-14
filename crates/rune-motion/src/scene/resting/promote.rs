@@ -81,7 +81,19 @@ impl Scene {
                     h: rn.frame.h,
                     moving: rest_rect != shown,
                 },
-                LastPose::from_presented_resting(rn.opacity.clamp(0.0, 1.0)),
+                {
+                    let anc_intent = if active_parent == NONE {
+                        0
+                    } else {
+                        self.nodes[active_parent as usize].last.parent_intent_bits()
+                    };
+                    let fl = if rn.ancestor_presented() || anc_intent != 0 {
+                        flags::ANCESTOR_ANIMATED | (anc_intent << 16)
+                    } else {
+                        flags::ANIMATED
+                    };
+                    LastPose::from_presented_resting(rn.opacity.clamp(0.0, 1.0), fl)
+                },
                 false,
             )
         } else {
@@ -323,9 +335,6 @@ impl Scene {
             if self.resting.active_children.capacity() > 0 {
                 self.resting.active_children = FxMap::default();
             }
-            if self.resting.pending_paint_changed.capacity() > 16 {
-                self.resting.pending_paint_changed.shrink_to(16);
-            }
             self.resting.root_head = NONE;
             self.resting.root_tail = NONE;
             return;
@@ -380,10 +389,6 @@ impl Scene {
             if self.resting.active_children.capacity() > ac_target.saturating_mul(2) {
                 self.resting.active_children.shrink_to(ac_target);
             }
-        }
-        let pending_cap = (self.resting.pending_paint_changed.len().saturating_mul(2)).max(16);
-        if self.resting.pending_paint_changed.capacity() > pending_cap {
-            self.resting.pending_paint_changed.shrink_to(pending_cap);
         }
     }
 }
