@@ -44,12 +44,20 @@ mod warm_renderer {
             let mut renderer = std::thread::spawn(move || Renderer::from_warm(warm)).join().expect("attach thread");
             #[cfg(feature = "media")]
             {
-                use crate::native_surface::{ImageFilter, NativeSurface, SurfaceDraw, SurfaceFit, SurfacePlace};
+                use crate::native_surface::{ByteFrame, ColorInfo, Format, ImageFilter, NativeSurface, SurfaceDraw, SurfaceFit, SurfacePlace};
+                let surface = NativeSurface::new();
                 let draw = SurfaceDraw {
-                    surface: NativeSurface::new(), fit: SurfaceFit::Fill, place: SurfacePlace::CENTRED,
+                    surface: surface.clone(), fit: SurfaceFit::Fill, place: SurfacePlace::CENTRED,
                     filter: ImageFilter::Linear, before_instance: 0, rect: [0.0, 0.0, 16.0, 16.0],
                     radii: [0.0; 4], clip: crate::render::NO_CLIP, fade: [0; 4], opacity: 1.0,
                 };
+                renderer.prepare_surfaces(&gpu.device, &gpu.queue, std::slice::from_ref(&draw), (16, 16));
+                surface
+                    .push_bytes(
+                        ByteFrame::new(1, 1, Format::Bgra, ColorInfo::default(), [vec![255; 4], Vec::new()]),
+                        1,
+                    )
+                    .unwrap();
                 renderer.prepare_surfaces(&gpu.device, &gpu.queue, &[draw], (16, 16));
                 assert!(renderer.into_warm().is_none(), "renderer with native surfaces must not convert to WarmRenderer");
                 let mut direct = Renderer::new(&gpu.device, wgpu::TextureFormat::Bgra8Unorm);

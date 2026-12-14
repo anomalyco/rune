@@ -197,7 +197,7 @@ impl SurfaceRenderer {
         #[cfg(not(target_arch = "wasm32"))]
         let resolves = Arc::new(completion::Parked::default());
         #[cfg(not(target_arch = "wasm32"))]
-        let completion = completion::CompletionWorker::spawn(device.clone(), resolves.clone());
+        let completion = completion::CompletionSlot::new(device.clone(), resolves.clone());
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("video linear"),
             mag_filter: wgpu::FilterMode::Linear,

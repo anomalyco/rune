@@ -205,7 +205,10 @@ impl Renderer {
         draws: &[rune_media::native_surface::SurfaceDraw],
         done: impl FnOnce() + Send + 'static,
     ) {
-        if draws.is_empty() || self.surfaces.is_some() || self.surfaces_building.is_some() {
+        if !draws.iter().any(|d| d.surface.latest().is_some())
+            || self.surfaces.is_some()
+            || self.surfaces_building.is_some()
+        {
             return;
         }
         let mut extra = Vec::new();
@@ -314,7 +317,8 @@ impl Renderer {
         if self.surfaces.is_none() && self.surfaces_building.is_some() {
             return;
         }
-        if (!draws.is_empty() || built.is_some()) && self.surfaces.is_none() {
+        let any_frame = draws.iter().any(|d| d.surface.latest().is_some());
+        if (any_frame || built.is_some()) && self.surfaces.is_none() {
             let mut surfaces = built.unwrap_or_else(|| {
                 rune_media::native_surface::SurfaceRenderer::new(device, self.format)
             });

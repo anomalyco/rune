@@ -51,6 +51,8 @@ mod place_tests;
 mod reference;
 mod release;
 #[cfg(test)]
+mod read_worker_tests;
+#[cfg(test)]
 mod release_tests;
 #[cfg(test)]
 mod surface_tests;
