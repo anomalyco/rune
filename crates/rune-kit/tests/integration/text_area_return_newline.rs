@@ -3,8 +3,10 @@
 
 use std::mem::size_of;
 
-use rune::{Cx, El, Env, Ime, Key, KeyEvent, Mods, Runtime, TextEdit, TextStyle, Tx, col};
-use rune_kit::{Button, Kit, TextArea, headless};
+use rune::{
+    Cx, El, EnterKeyHint, Env, Ime, Key, KeyEvent, Mods, Runtime, TextEdit, TextStyle, Tx, col,
+};
+use rune_kit::{Button, Kit, TextArea, TextInput, headless};
 
 struct ComposeApp {
     body: TextEdit,
@@ -294,4 +296,62 @@ fn text_area_default_mode_dynamic_override_model_opt_in_and_guards() {
     rt.frame(0.0);
     assert_eq!(rt.state.disabled_area.text, "Disabled");
     assert_eq!(rt.state.disabled_submits, 0);
+}
+
+#[test]
+fn text_area_and_text_input_expose_enter_key_hint() {
+    struct HintApp {
+        input: TextEdit,
+        area: TextEdit,
+        input_submits: usize,
+        area_submits: usize,
+    }
+
+    fn hint_view(s: &HintApp, _: &mut Cx<HintApp>) -> El {
+        let k = Kit::neutral(true);
+        col()
+            .size(320.0, 240.0)
+            .gap(8.0)
+            .child(
+                TextInput::new(&s.input)
+                    .label("Query")
+                    .enter_key_hint(EnterKeyHint::Search)
+                    .on_edit(|s: &mut HintApp| &mut s.input)
+                    .on_submit(|s: &mut HintApp, _| s.input_submits += 1)
+                    .build(&k)
+                    .key("query"),
+            )
+            .child(
+                TextArea::new(&s.area)
+                    .label("Reply")
+                    .enter_key_hint(EnterKeyHint::Send)
+                    .on_edit(|s: &mut HintApp| &mut s.area)
+                    .on_submit(|s: &mut HintApp, _| s.area_submits += 1)
+                    .build(&k)
+                    .key("reply"),
+            )
+    }
+
+    let mut app = HintApp {
+        input: TextEdit::new("rust"),
+        area: TextEdit::new("hi"),
+        input_submits: 0,
+        area_submits: 0,
+    };
+    app.input.focused = true;
+    let mut rt = Runtime::new(app, hint_view, (320.0, 240.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.key(KeyEvent::from(Key::Enter));
+    rt.frame(0.0);
+    assert_eq!(rt.state.input_submits, 1);
+
+    rt.update(|s, _| {
+        s.input.focused = false;
+        s.area.focused = true;
+    });
+    rt.frame(0.0);
+    rt.key(KeyEvent::from(Key::Enter));
+    rt.frame(0.0);
+    assert_eq!(rt.state.area_submits, 1);
+    assert_eq!(rt.state.area.text, "hi");
 }
