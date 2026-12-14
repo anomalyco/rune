@@ -492,6 +492,42 @@ fn crlf_widening_edits_and_pending_theme_switch_keep_exact_parity() {
             "settled spans after mid-pending theme switch and early convergence must match cold session"
         );
 
+        // 3. Unshared equal-span-count localized edits mutate the backing `Rc<[ColorSpan]>` and
+        //    `Rc<[Span]>` directly in place (zero reallocation, same pointer), while shared handles
+        //    CoW-clone without mutating the retained snapshot.
+        let mut ip_color = TextEdit::new("\\section{HelloWorld}\n\\textbf{Body}\n% trailing comment\n");
+        let (c0, _) = resolve_until_settled(&ip_color, "tex", &dark, 0);
+        let c0_ptr = Rc::as_ptr(c0.as_color_shared().expect("ColorShared")) as *const ColorSpan as usize;
+        drop(c0);
+        let pos_w = ip_color.text.find("World").unwrap();
+        ip_color.set_caret(pos_w);
+        ip_color.insert("X");
+        let (c1, _) = resolve_until_settled(&ip_color, "tex", &dark, 0);
+        let c1_ptr = Rc::as_ptr(c1.as_color_shared().expect("ColorShared")) as *const ColorSpan as usize;
+        assert_eq!(c0_ptr, c1_ptr, "unshared equal-span-count ColorSpan edit must mutate in place with zero reallocation");
+        assert_eq!(c1.as_color_spans().unwrap_or(&[]), cold_session_color_spans("tex", &ip_color.text, &dark).as_slice());
+
+        // Keep `c1` alive so it is shared (`strong_count >= 2`): next edit must CoW without mutating `c1`.
+        let c1_snap = c1.as_color_spans().unwrap().to_vec();
+        ip_color.set_caret(pos_w);
+        ip_color.insert("Y");
+        let (c2, _) = resolve_until_settled(&ip_color, "tex", &dark, 0);
+        assert!(!c2.ptr_eq(&c1), "shared ColorShared edit must CoW-allocate rather than mutating held handle");
+        assert_eq!(c1.as_color_spans().unwrap(), c1_snap.as_slice(), "held ColorShared snapshot must stay immutable");
+        assert_eq!(c2.as_color_spans().unwrap_or(&[]), cold_session_color_spans("tex", &ip_color.text, &dark).as_slice());
+
+        let mut ip_weighted = TextEdit::new("\\section{HelloWorld}\n\\textbf{Body}\n% trailing comment\n");
+        let (w0, _) = resolve_until_settled(&ip_weighted, "tex", &weighted, 0);
+        let w0_ptr = Rc::as_ptr(w0.as_shared().expect("SharedCertified")) as *const Span as usize;
+        drop(w0);
+        let wpos = ip_weighted.text.find("World").unwrap();
+        ip_weighted.set_caret(wpos);
+        ip_weighted.insert("X");
+        let (w1, _) = resolve_until_settled(&ip_weighted, "tex", &weighted, 0);
+        let w1_ptr = Rc::as_ptr(w1.as_shared().expect("SharedCertified")) as *const Span as usize;
+        assert_eq!(w0_ptr, w1_ptr, "unshared equal-span-count weighted Span edit must mutate in place with zero reallocation");
+        assert_eq!(w1.as_slice(), cold_session_weighted_spans("tex", &ip_weighted.text, &weighted).as_slice());
+
         rest_editor_syntax_cache();
     })
     .join()

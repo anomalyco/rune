@@ -414,8 +414,8 @@ impl EditorSyntaxCache {
         let doc_len = session.byte_len();
         let pending = session.is_pending();
         let next_pending = pending_cursor(session);
-        let old = self.meta[mi].1.current.as_ref().map_or(SharedSpans::EMPTY, |c| c.spans.clone());
-        let (spans, next_byte) = if let Some(settled) = step_res.settled_lines {
+        let mut old = self.meta[mi].1.current.as_mut().map_or(SharedSpans::EMPTY, |c| std::mem::take(&mut c.spans));
+        let (spans, next_byte, keep_buf) = if let Some(settled) = step_res.settled_lines {
             // Decode the full settled range (never truncating to `lines_processed`) so early
             // convergence after a theme switch or pending edit never drops valid suffix highlights.
             let dirty_start = settled.start.min(lc);
@@ -426,14 +426,17 @@ impl EditorSyntaxCache {
                 line_byte_offset_in_str(src, dirty_start)
             };
             let buf = &mut self.meta[mi].1.splice_buf;
-            let (s, end_b) =
-                splice_session_lines(session, &old, buf, dirty_start..dirty_end, start_byte, 0, doc_len, theme);
-            let nb = if dirty_end == next_pending { end_b } else { line_byte_offset_in_str(src, next_pending) };
-            (s, nb)
+            let out =
+                splice_session_lines(session, &mut old, buf, dirty_start..dirty_end, start_byte, 0, doc_len, theme);
+            let nb = if dirty_end == next_pending { out.end_byte } else { line_byte_offset_in_str(src, next_pending) };
+            (out.spans, nb, out.keep_buf)
         } else {
-            (old, hint_byte)
+            (old, hint_byte, true)
         };
         let m = &mut self.meta[mi].1;
+        if !keep_buf {
+            m.splice_buf.clear_and_shrink();
+        }
         m.pending_line = next_pending;
         m.pending_byte = next_byte;
         if let Some(cur) = m.current.as_mut() {
@@ -482,7 +485,6 @@ impl EditorSyntaxCache {
         let old_len = self.meta[mi].1.session_len;
         let (hint_line, hint_byte) = (self.meta[mi].1.pending_line, self.meta[mi].1.pending_byte);
         let prev_settled = self.meta[mi].1.current.as_ref().is_some_and(|c| c.settled);
-        let old_spans = self.meta[mi].1.current.as_ref().map_or(SharedSpans::EMPTY, |c| c.spans.clone());
         let session = self.pool.get_mut(&key)?;
         let report = session.apply_byte_edit(byte_range, inserted).ok()?;
         if session.is_faulted() {
@@ -494,10 +496,11 @@ impl EditorSyntaxCache {
             let pending = session.is_pending();
             let m = &mut self.meta[mi].1;
             m.session_rev = ctx.rev;
-            if let Some(cur) = m.current.as_mut() {
+            let spans = m.current.as_mut().map_or(SharedSpans::EMPTY, |cur| {
                 cur.content_rev = ctx.rev;
-            }
-            return Some((old_spans, m.next_tick(ctx.rev, pending)));
+                cur.spans.clone()
+            });
+            return Some((spans, m.next_tick(ctx.rev, pending)));
         }
         let edit_start = report.line_changes.first().map_or(0, |c| c.new_lines.start);
         let edit_new_end = report.line_changes.last().map_or(report.line_count, |c| c.new_lines.end);
@@ -515,7 +518,7 @@ impl EditorSyntaxCache {
         let pending = session.is_pending();
         let new_lc = session.line_count();
         let next_pending = pending_cursor(session);
-        let (spans, next_byte, keep_buf) = if !whole_doc {
+        let (spans, next_byte, rotate_prev, keep_buf) = if !whole_doc {
             let dirty_start = edit_start.min(before);
             let dirty_end = if prev_settled {
                 let tok_end = step_res
@@ -537,16 +540,33 @@ impl EditorSyntaxCache {
                 line_byte_offset_in_str(src, dirty_start)
             };
             let delta = ctx.text_len as isize - old_len as isize;
+            // Move `current.spans` out without cloning so unshared equal-span-count edits mutate
+            // the backing `Rc<[T]>` directly in place with zero reallocation.
+            let mut old_spans =
+                self.meta[mi].1.current.as_mut().map_or(SharedSpans::EMPTY, |c| std::mem::take(&mut c.spans));
             let buf = &mut self.meta[mi].1.splice_buf;
-            let (s, end_b) =
-                splice_session_lines(session, &old_spans, buf, dirty_start..dirty_end, start_byte, delta, old_len, ctx.theme);
-            let nb = if dirty_end == next_pending { end_b } else { line_byte_offset_in_str(src, next_pending) };
-            (s, nb, true)
+            let out = splice_session_lines(
+                session,
+                &mut old_spans,
+                buf,
+                dirty_start..dirty_end,
+                start_byte,
+                delta,
+                old_len,
+                ctx.theme,
+            );
+            let nb = if dirty_end == next_pending { out.end_byte } else { line_byte_offset_in_str(src, next_pending) };
+            if !out.mutated_in_place
+                && let Some(cur) = self.meta[mi].1.current.as_mut()
+            {
+                cur.spans = old_spans;
+            }
+            (out.spans, nb, !out.mutated_in_place, out.keep_buf)
         } else {
             let (s, end_b) = collect_range_spans(session, 0..next_pending, 0, false, ctx.theme);
-            (s, end_b, false)
+            (s, end_b, true, false)
         };
-        Some(self.meta[mi].1.commit(ctx, spans, pending, (next_pending, next_byte), true, keep_buf))
+        Some(self.meta[mi].1.commit(ctx, spans, pending, (next_pending, next_byte), rotate_prev, keep_buf))
     }
 
     fn reset_and_step(
