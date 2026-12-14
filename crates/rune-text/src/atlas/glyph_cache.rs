@@ -434,7 +434,11 @@ impl GlyphCache {
 
     /// Immediately retires cached glyph entries for a superseded paragraph layout into the spare
     /// pool so the replacement paragraph flattens into existing buffers with zero allocs.
+    /// Shared layouts (`Rc::strong_count > 1`) are skipped so surviving siblings keep their quads.
     pub(crate) fn retire_superseded(&mut self, layout: &Rc<Layout<Ink>>) {
+        if Rc::strong_count(layout) > 1 {
+            return;
+        }
         self.forget(layout);
     }
 

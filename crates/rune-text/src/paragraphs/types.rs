@@ -437,7 +437,7 @@ impl ParagraphLayout {
     /// O(1) cache cost when `self.lazy` already tracks exact `cost_stats` for `self.id`; otherwise
     /// computes exact parts once and seeds `self.lazy.cost_stats` when `extra_bytes == 0`.
     pub(super) fn resolve_and_seed_cache_cost(&mut self) -> usize {
-        if let Some(lazy) = self.lazy.as_deref() && lazy.cost_stats.0 == self.id {
+        if self.keyed.as_ref().is_some_and(|k| k.cost_units.get() != 0) && let Some(lazy) = self.lazy.as_deref() && lazy.cost_stats.0 == self.id {
             let cost = Self::cache_cost_from_stats(self.paragraphs.len(), lazy.cost_stats.1, lazy.cost_stats.2);
             #[cfg(debug_assertions)]
             if self.paragraphs.len() <= 1024 { debug_assert_eq!(cost, self.cache_cost_parts_uncounted().0); }
@@ -457,13 +457,13 @@ impl ParagraphLayout {
         for p in self.paragraphs.iter() {
             extra_bytes += p.extra_bytes();
             if !p.is_shaped() { continue; }
-            bytes += p.end_byte() - p.start_byte();
-            if p.start == p.end {
+            if Rc::strong_count(&p.layout) > 1 {
                 let addr = Rc::as_ptr(&p.layout).addr();
                 if seen_buf[..seen_len].contains(&addr) { continue; }
                 if seen_len < seen_buf.len() { seen_buf[seen_len] = addr; seen_len += 1; }
                 else if !seen_overflow.get_or_insert_with(rustc_hash::FxHashSet::default).insert(addr) { continue; }
             }
+            bytes += p.end_byte() - p.start_byte();
             n += 1;
         }
         let meta_bytes = self.paragraphs.len() * size_of::<Paragraph>() + extra_bytes;
