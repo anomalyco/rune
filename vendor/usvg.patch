@@ -1068,10 +1068,10 @@ index 61cd686..5b44a80 100644
              let info = infos[i];
              let idx = run.start + info.cluster as usize;
 diff --git a/src/tree/geom.rs b/src/tree/geom.rs
-index c291370..457e9ac 100644
+index c291370..d0a9b66 100644
 --- a/src/tree/geom.rs
 +++ b/src/tree/geom.rs
-@@ -1,25 +1,100 @@
+@@ -1,23 +1,98 @@
  // Copyright 2018 the Resvg Authors
  // SPDX-License-Identifier: Apache-2.0 OR MIT
  
@@ -1163,19 +1163,15 @@ index c291370..457e9ac 100644
  impl ApproxZeroUlps for f32 {
 +    #[inline]
      fn approx_zero_ulps(&self, ulps: i32) -> bool {
--        self.approx_eq_ulps(&0.0, ulps)
-+        ulps >= 0 && self.is_finite() && (self.to_bits() & 0x7FFF_FFFF) <= ulps as u32
+         self.approx_eq_ulps(&0.0, ulps)
      }
  }
  
  impl ApproxZeroUlps for f64 {
 +    #[inline]
      fn approx_zero_ulps(&self, ulps: i64) -> bool {
--        self.approx_eq_ulps(&0.0, ulps)
-+        ulps >= 0 && self.is_finite() && (self.to_bits() & 0x7FFF_FFFF_FFFF_FFFF) <= ulps as u64
+         self.approx_eq_ulps(&0.0, ulps)
      }
- }
- 
 diff --git a/src/tree/mod.rs b/src/tree/mod.rs
 index fd0a806..bd5750e 100644
 --- a/src/tree/mod.rs

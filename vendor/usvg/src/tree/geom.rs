@@ -87,14 +87,14 @@ pub trait ApproxZeroUlps: ApproxEqUlps {
 impl ApproxZeroUlps for f32 {
     #[inline]
     fn approx_zero_ulps(&self, ulps: i32) -> bool {
-        ulps >= 0 && self.is_finite() && (self.to_bits() & 0x7FFF_FFFF) <= ulps as u32
+        self.approx_eq_ulps(&0.0, ulps)
     }
 }
 
 impl ApproxZeroUlps for f64 {
     #[inline]
     fn approx_zero_ulps(&self, ulps: i64) -> bool {
-        ulps >= 0 && self.is_finite() && (self.to_bits() & 0x7FFF_FFFF_FFFF_FFFF) <= ulps as u64
+        self.approx_eq_ulps(&0.0, ulps)
     }
 }
 

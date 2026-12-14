@@ -1,26 +1,29 @@
 //! Win32 clipboard access (`OpenClipboard` / `GetClipboardData` / `SetClipboardData`) for the
 //! native Windows backend.
 
+use std::ffi::OsString;
+use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
 use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{GlobalFree, HGLOBAL};
 use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData,
-    GetClipboardFormatNameW, IsClipboardFormatAvailable,
-    OpenClipboard as Win32OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
+    GetClipboardFormatNameW, IsClipboardFormatAvailable, OpenClipboard as Win32OpenClipboard,
+    RegisterClipboardFormatW, SetClipboardData,
 };
 use windows_sys::Win32::System::Memory::{
     GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
 };
+use windows_sys::Win32::UI::Shell::{DragQueryFileW, HDROP};
 use zeroize::Zeroizing;
 
 use super::{
     CF_DIB, CF_DIBV5, CF_HDROP, CF_UNICODETEXT, WIN_FORMAT_HTML, WIN_FORMAT_PNG, WIN_FORMAT_RTF,
     WIN_FORMAT_URL_A, WIN_FORMAT_URL_W, WinFormatKind, decode_url_a, decode_url_w,
     decode_utf16_nul, dib_allows_fallback, encode_cf_html, encode_url_a, encode_url_w,
-    encode_utf16_nul, mime_to_win_format, pack_dibv5, pack_hdrop, unpack_dib, unpack_hdrop,
-    unpack_legacy_dib, win_format_name_to_mime,
+    encode_utf16_nul, mime_to_win_format, pack_dibv5, pack_hdrop, unpack_dib, unpack_legacy_dib,
+    win_format_name_to_mime,
 };
 use crate::clipboard::{ClipboardImage, MAX_IMAGE_BYTES};
 use crate::clipboard::html;
@@ -53,7 +56,7 @@ struct OpenClipboard;
 impl OpenClipboard {
     /// Opens the clipboard, retrying while another process holds it.
     fn acquire() -> Option<Self> {
-        open_clipboard_retry().then_some(Self)
+        open_clipboard_retry().then(|| Self)
     }
 }
 
@@ -72,6 +75,10 @@ struct Handles(Vec<(u32, HGLOBAL)>);
 impl Handles {
     fn new() -> Self {
         Self(Vec::new())
+    }
+
+    fn len(&self) -> usize {
+        self.0.len()
     }
 
     /// Allocates `bytes` for clipboard format `fmt`, freeing earlier handles if it fails.
@@ -171,24 +178,46 @@ fn push_monitoring_exclusions(handles: &mut Handles) -> Result<(), String> {
         "CanIncludeInClipboardHistory",
     ] {
         let fmt = register_format(hint);
-        if fmt != 0 {
-            handles.push(fmt, &0u32.to_le_bytes())?;
+        if fmt == 0 {
+            return Err(format!("RegisterClipboardFormatW failed for {hint}"));
         }
+        handles.push(fmt, &0u32.to_le_bytes())?;
     }
     Ok(())
 }
 
-fn commit_handles(handles: Handles, empty_err: &str) -> Result<(), String> {
+/// Validates and encodes UTF-16 text for a secret clipboard write so `read_text()` can always
+/// read back the exact same string for secret auto-wipe verification.
+fn encode_secret_utf16(text: &str) -> Result<Vec<u8>, String> {
+    if text.contains('\0') {
+        return Err("secret clipboard text cannot contain NUL".into());
+    }
+    let encoded = encode_utf16_nul(text);
+    if encoded.len() > MAX_FORMAT_BYTES {
+        return Err("secret clipboard text exceeds maximum clipboard size".into());
+    }
+    Ok(encoded)
+}
+
+fn commit_handles(handles: Handles, require_all: bool, empty_err: &str) -> Result<(), String> {
+    let expected = handles.len();
     let Some(_clipboard) = OpenClipboard::acquire() else {
         return Err("OpenClipboard failed".into());
     };
     // SAFETY: clipboard is open; `EmptyClipboard` clears it and `hand_over` gives each handle
-    // to `SetClipboardData`, which owns the ones it accepts.
+    // to `SetClipboardData`, which owns the ones it accepts. When `require_all` is set (secret
+    // writes), any partial failure empties the clipboard before returning so an unprotected
+    // secret or marker-only clipboard is never left behind.
     let written = unsafe {
         if EmptyClipboard() == 0 {
             return Err("EmptyClipboard failed".into());
         }
-        handles.hand_over()
+        let accepted = handles.hand_over();
+        if require_all && accepted != expected {
+            let _ = EmptyClipboard();
+            return Err(empty_err.into());
+        }
+        accepted
     };
     if written > 0 {
         Ok(())
@@ -199,18 +228,24 @@ fn commit_handles(handles: Handles, empty_err: &str) -> Result<(), String> {
 
 /// Replaces the clipboard with plain UTF-16 text (`CF_UNICODETEXT`), optionally attaching
 /// Windows clipboard-monitor and clipboard-history exclusion markers (`DWORD 0`) when
-/// `exclude_from_monitoring` is true. Allocates all handles before emptying the clipboard so
-/// allocation failures leave existing clipboard contents untouched.
+/// `exclude_from_monitoring` is true. Fails closed on secret writes: requires valid UTF-16
+/// round-trip bounds, successful marker registration, and every format accepted by
+/// `SetClipboardData`, emptying the clipboard if any handle is rejected.
 pub(in crate::clipboard) fn write_text(
     text: &str,
     exclude_from_monitoring: bool,
 ) -> Result<(), String> {
+    let encoded = if exclude_from_monitoring {
+        encode_secret_utf16(text)?
+    } else {
+        encode_utf16_nul(text)
+    };
     let mut handles = Handles::new();
-    handles.push(CF_UNICODETEXT, &encode_utf16_nul(text))?;
+    handles.push(CF_UNICODETEXT, &encoded)?;
     if exclude_from_monitoring {
         push_monitoring_exclusions(&mut handles)?;
     }
-    commit_handles(handles, "SetClipboardData failed for text")
+    commit_handles(handles, exclude_from_monitoring, "SetClipboardData failed for text")
 }
 
 /// Writes Windows `CF_HTML` (`HTML Format`) alongside `CF_UNICODETEXT` in one atomic clipboard
@@ -224,7 +259,7 @@ pub(in crate::clipboard) fn write_html(html: &str, text: &str) -> Result<(), Str
         }
     }
     handles.push(CF_UNICODETEXT, &encode_utf16_nul(text))?;
-    commit_handles(handles, "SetClipboardData failed for HTML")
+    commit_handles(handles, false, "SetClipboardData failed for HTML")
 }
 
 /// Writes a `CF_HDROP` file list in one atomic clipboard transaction.
@@ -233,7 +268,7 @@ pub(in crate::clipboard) fn write_files(files: &[PathBuf]) -> Result<(), String>
         pack_hdrop(files).ok_or_else(|| "clipboard file list is empty or invalid".to_string())?;
     let mut handles = Handles::new();
     handles.push(CF_HDROP, &hdrop)?;
-    commit_handles(handles, "SetClipboardData failed for file list")
+    commit_handles(handles, false, "SetClipboardData failed for file list")
 }
 
 /// Empties the Windows clipboard via `EmptyClipboard`.
@@ -260,7 +295,47 @@ pub(in crate::clipboard) fn read_text() -> Option<Zeroizing<String>> {
     decode_utf16_nul(&raw).map(Zeroizing::new)
 }
 
-/// Reads a `CF_HDROP` file list from the Windows clipboard.
+/// Reads `CF_HDROP` paths via `DragQueryFileW` while the caller holds the clipboard open,
+/// preserving exact Windows UTF-16 filenames (including unpaired surrogates) and delegating
+/// legacy ANSI `DROPFILES` code-page decoding to Win32.
+unsafe fn read_files_locked() -> Vec<PathBuf> {
+    const MAX_FILES: u32 = 65_536;
+    const MAX_PATH_CHARS: u32 = 32_768;
+    // SAFETY: caller holds the clipboard open; `GetClipboardData(CF_HDROP)` returns a
+    // clipboard-owned `HDROP` handle valid until `CloseClipboard` (never passed to `DragFinish`).
+    unsafe {
+        if IsClipboardFormatAvailable(CF_HDROP) == 0 {
+            return Vec::new();
+        }
+        let handle: HDROP = GetClipboardData(CF_HDROP);
+        if handle.is_null() {
+            return Vec::new();
+        }
+        let count = DragQueryFileW(handle, u32::MAX, core::ptr::null_mut(), 0);
+        if count == 0 {
+            return Vec::new();
+        }
+        let count = count.min(MAX_FILES);
+        let mut out = Vec::with_capacity(count as usize);
+        let mut buf = Vec::<u16>::new();
+        for idx in 0..count {
+            let chars = DragQueryFileW(handle, idx, core::ptr::null_mut(), 0);
+            if chars == 0 || chars > MAX_PATH_CHARS {
+                continue;
+            }
+            let cap = chars.saturating_add(1);
+            buf.resize(cap as usize, 0);
+            let written = DragQueryFileW(handle, idx, buf.as_mut_ptr(), cap);
+            if written > 0 {
+                let used = (written as usize).min(buf.len());
+                out.push(PathBuf::from(OsString::from_wide(&buf[..used])));
+            }
+        }
+        out
+    }
+}
+
+/// Reads a `CF_HDROP` file list from the Windows clipboard via `DragQueryFileW`.
 pub(in crate::clipboard) fn read_files() -> Vec<PathBuf> {
     // SAFETY: `IsClipboardFormatAvailable` takes only a format integer and needs no open clipboard.
     if unsafe { IsClipboardFormatAvailable(CF_HDROP) } == 0 {
@@ -269,9 +344,8 @@ pub(in crate::clipboard) fn read_files() -> Vec<PathBuf> {
     let Some(_clipboard) = OpenClipboard::acquire() else {
         return Vec::new();
     };
-    read_format_bytes(CF_HDROP, MAX_FORMAT_BYTES)
-        .map(|raw| unpack_hdrop(&raw))
-        .unwrap_or_default()
+    // SAFETY: `_clipboard` holds the clipboard open for the duration of this call.
+    unsafe { read_files_locked() }
 }
 
 /// Writes every MIME format in `offer` in one atomic Windows clipboard transaction.
@@ -296,7 +370,12 @@ pub(in crate::clipboard) fn write_offer(
         match mime_to_win_format(mime) {
             WinFormatKind::UnicodeText => {
                 if !has_text && let Ok(text) = std::str::from_utf8(&bytes) {
-                    prepared.push((CF_UNICODETEXT, encode_utf16_nul(text)));
+                    let encoded = if exclude_from_monitoring {
+                        encode_secret_utf16(text)?
+                    } else {
+                        encode_utf16_nul(text)
+                    };
+                    prepared.push((CF_UNICODETEXT, encoded));
                     has_text = true;
                 }
             }
@@ -370,7 +449,12 @@ pub(in crate::clipboard) fn write_offer(
     }
 
     if !has_text && let Some(url) = &fallback_url {
-        prepared.push((CF_UNICODETEXT, encode_utf16_nul(url)));
+        let encoded = if exclude_from_monitoring {
+            encode_secret_utf16(url)?
+        } else {
+            encode_utf16_nul(url)
+        };
+        prepared.push((CF_UNICODETEXT, encoded));
     }
 
     if prepared.is_empty() {
@@ -384,7 +468,7 @@ pub(in crate::clipboard) fn write_offer(
     if exclude_from_monitoring {
         push_monitoring_exclusions(&mut handles)?;
     }
-    commit_handles(handles, "SetClipboardData failed for every format")
+    commit_handles(handles, exclude_from_monitoring, "SetClipboardData failed for every format")
 }
 
 /// Enumerates all clipboard formats currently offered on Windows, mapped to MIME names.
@@ -437,8 +521,9 @@ pub(in crate::clipboard) fn read_format(mime: &str) -> Option<Vec<u8>> {
             .or_else(|| read_format_bytes(register_format(mime), MAX_FORMAT_BYTES)),
         WinFormatKind::HDrop => read_format_bytes(register_format(MIME_URI_LIST), MAX_FORMAT_BYTES)
             .or_else(|| {
-                read_format_bytes(CF_HDROP, MAX_FORMAT_BYTES)
-                    .map(|b| uri_list_from_paths(&unpack_hdrop(&b)))
+                // SAFETY: `_clipboard` holds the clipboard open in `read_format`.
+                let paths = unsafe { read_files_locked() };
+                (!paths.is_empty()).then(|| uri_list_from_paths(&paths))
             })
             .or_else(|| {
                 read_format_bytes(register_format(WIN_FORMAT_URL_W), MAX_FORMAT_BYTES)
@@ -469,7 +554,7 @@ pub(in crate::clipboard) fn write_image(
     handles.push(png_fmt, png)?;
     handles.push(CF_DIBV5, &dib)?;
 
-    commit_handles(handles, "SetClipboardData failed for clipboard image")
+    commit_handles(handles, false, "SetClipboardData failed for clipboard image")
 }
 
 /// Outcome of a direct Windows clipboard image read (`PNG`, `CF_DIBV5`, then `CF_DIB`).
