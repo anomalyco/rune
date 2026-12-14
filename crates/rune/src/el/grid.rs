@@ -145,10 +145,14 @@ impl GridRow {
     }
 
     fn push_cell_inner(&mut self, col: u16, width: u16, content: super::TextStr, style: TextStyle, color: Color) {
-        let style_ref = match self.cells.last() {
-            Some(last) if last.style_ref.matches(style) => last.style_ref.clone(),
-            _ => self.line.style_ref.reuse_or_intern(style),
-        };
+        let style_ref = self
+            .cells
+            .iter()
+            .rev()
+            .take(2)
+            .find(|c| c.style_ref.matches(style))
+            .map(|c| c.style_ref.clone())
+            .unwrap_or_else(|| self.line.style_ref.reuse_or_intern(style));
         self.cells.push(GridCell { col, width: width.max(1), content, style_ref, color });
     }
 
