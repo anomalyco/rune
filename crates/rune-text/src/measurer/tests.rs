@@ -866,3 +866,66 @@ fn styled_decorations_custom_preserves_metrics_clamps_max_lines_and_clips_rows()
     );
     assert!(skipped.is_empty());
 }
+
+#[test]
+fn custom_text_layout_leases_real_vec_capacity_on_layouts_gauge_and_releases_on_drop() {
+    use std::rc::Rc;
+
+    let mut lines = Vec::with_capacity(8);
+    for row in 0..3usize {
+        let mut clusters = Vec::with_capacity(16);
+        let mut carets = Vec::with_capacity(17);
+        for col in 0..4usize {
+            let start = row * 5 + col;
+            clusters.push(VisualCluster { bytes: start..start + 1, x: (col as f32 * 8.0)..((col + 1) as f32 * 8.0) });
+            carets.push(CaretStop { byte: start, side: CaretSide::Downstream, x: col as f32 * 8.0 });
+        }
+        carets.push(CaretStop { byte: row * 5 + 4, side: CaretSide::Upstream, x: 32.0 });
+        lines.push(MeasuredLine {
+            bytes: (row * 5)..(row * 5 + 4),
+            end: if row < 2 { LineEnd::HardBreak } else { LineEnd::EndOfText },
+            top: row as f32 * 16.0,
+            height: 16.0,
+            baseline: row as f32 * 16.0 + 12.0,
+            advance: 32.0,
+            full_advance: 32.0,
+            clusters,
+            carets,
+        });
+    }
+    let expected = std::mem::size_of::<CustomTextLayout>()
+        + lines.capacity() * std::mem::size_of::<MeasuredLine>()
+        + lines
+            .iter()
+            .map(|l| {
+                l.clusters.capacity() * std::mem::size_of::<VisualCluster>()
+                    + l.carets.capacity() * std::mem::size_of::<CaretStop>()
+            })
+            .sum::<usize>();
+
+    let custom = Rc::new(CustomTextLayout::new(MeasuredText { lines }, 2.0));
+    assert_eq!(
+        custom.heap_bytes(),
+        expected,
+        "CustomTextLayout must measure real Vec capacities of lines, clusters, and carets",
+    );
+    if procwatch::gauges_enabled() {
+        assert!(
+            crate::layout::cache::LAYOUTS_GAUGE.get() >= expected as i64,
+            "CustomTextLayout must lease its heap bytes on rune.text.layouts",
+        );
+    }
+
+    // Cloning the `Rc` shares the single lease; cloning by value leases the compacted clone's real capacity.
+    let shared = Rc::clone(&custom);
+    assert_eq!(shared.heap_bytes(), expected);
+    let deep_clone = (*custom).clone();
+    assert!(deep_clone.heap_bytes() > 0 && deep_clone.heap_bytes() <= expected);
+    drop(deep_clone);
+    drop(shared);
+    drop(custom);
+    assert!(
+        crate::layout::cache::LAYOUTS_GAUGE.get() >= 0,
+        "dropping CustomTextLayout leases must never underflow LAYOUTS_GAUGE",
+    );
+}

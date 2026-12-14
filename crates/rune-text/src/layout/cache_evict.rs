@@ -2,7 +2,7 @@
 //! Shaped-layout cache stale SLRU eviction budgets and oversized `parley::LayoutContext` scratch
 //! reset state machine.
 
-use super::{Cache, Entry};
+use super::{Cache, CacheValue, Entry};
 
 /// Text byte length above which shaping in the shared `parley::LayoutContext` can leave
 /// multi-MiB scratch vectors behind.
@@ -388,7 +388,8 @@ impl SlruPlan {
 /// Drops what `cache` hasn't used in the current commit (`age >= 1`) once stale entries plus
 /// hashbrown `map_bytes()` outgrow `budget` bytes, using 2-segment scan-resistant SLRU while
 /// preserving entries pinned live by mounted nodes (`CachePinned::is_pinned`).
-pub(super) fn evict_to<T: CachePinned>(cache: &mut Cache<T>, g: u32, budget: usize) {
+pub(super) fn evict_to<T: CachePinned + CacheValue>(cache: &mut Cache<T>, g: u32, budget: usize) {
+    cache.prune_detached();
     if cache.heap_bytes() <= budget {
         return;
     }
@@ -442,6 +443,8 @@ pub(super) fn evict_shared_slru(
     max_age: Option<u32>,
     recycle: bool,
 ) {
+    layouts.prune_detached();
+    paragraphs.prune_detached();
     if !recycle {
         layouts.clear_ghost();
     }
@@ -557,13 +560,14 @@ pub(super) fn evict_shared_slru(
 /// allocations when non-pinned entries already satisfy `(budget, max_age)`, keeping repeated
 /// `trim_unused()` calls allocation-free.
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
-pub(super) fn evict_stale_to<T>(
+pub(super) fn evict_stale_to<T: CacheValue>(
     cache: &mut Cache<T>,
     g: u32,
     budget: usize,
     max_age: u32,
     mut keep_always: impl FnMut(&Entry<T>) -> bool,
 ) {
+    cache.prune_detached();
     shrink_oversized_map(cache, budget);
     let entry_budget = budget.saturating_sub(cache.map_bytes());
     let mut has_over_age = false;

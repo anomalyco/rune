@@ -2,7 +2,8 @@
 
 mod maintenance;
 mod pool;
-use pool::LayoutPool;
+use pool::{DetachedPool, LayoutPool};
+pub(crate) use pool::{CacheValue, layout_heap_bytes};
 
 use std::rc::Rc;
 
@@ -10,7 +11,7 @@ use rune_core::HashMap;
 
 use crate::{Ink, Layout};
 
-static LAYOUTS_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.text.layouts");
+pub(crate) static LAYOUTS_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.text.layouts");
 pub(crate) static CACHES_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.text.caches");
 
 /// Per-cache lease feeding `rune.text.caches`, defaulting to zero bytes so owners can keep
@@ -47,6 +48,7 @@ pub(crate) struct Cache<T> {
     gauge: procwatch::Lease,
     hints: Option<Box<LayoutHints>>,
     recycle: Option<Box<LayoutPool>>,
+    detached: Option<Box<DetachedPool>>,
     ghost: Option<Box<evict::ShapeGhostRing>>,
 }
 
@@ -55,6 +57,7 @@ impl<T> Default for Cache<T> {
         Self {
             hints: None,
             recycle: None,
+            detached: None,
             ghost: None,
             map: HashMap::default(),
             bytes: 0,
@@ -241,60 +244,37 @@ impl<T> Cache<T> {
         self.map.get_mut(k)
     }
 
+    /// Evicted-but-externally-pinned `Rc` layout bytes still accounted to `LAYOUTS_GAUGE`.
+    #[cfg(test)]
     #[inline]
-    pub(crate) fn insert(&mut self, k: u64, mut v: Entry<T>) -> Option<Entry<T>> {
-        if !v.is_promoted()
-            && v.shape != 0
-            && self.ghost.as_deref().is_some_and(|g| g.contains(v.shape))
-        {
-            v.prepared |= PROMOTED_BIT;
-        }
-        let added = v.cost as u64;
-        let prev = self.map.insert(k, v);
-        if let Some(old) = &prev {
-            self.bytes -= old.cost as u64;
-        }
-        self.bytes += added;
-        self.sync_gauge();
-        prev
+    pub(crate) fn detached_bytes(&self) -> usize {
+        self.detached.as_ref().map_or(0, |d| d.bytes())
     }
 
+    /// Prunes evicted `Weak` layout handles whose last external `Rc` has dropped, releasing their
+    /// `LAYOUTS_GAUGE` bytes promptly.
     #[inline]
-    pub(crate) fn remove(&mut self, k: &u64) -> Option<Entry<T>> {
-        let prev = self.map.remove(k)?;
-        self.bytes -= prev.cost as u64;
-        self.sync_gauge();
-        Some(prev)
+    pub(crate) fn prune_detached(&mut self) {
+        DetachedPool::prune(&mut self.detached);
     }
 
+    #[cfg(test)]
     #[inline]
-    pub(crate) fn retain(&mut self, mut f: impl FnMut(&u64, &mut Entry<T>) -> bool) {
-        let bytes = &mut self.bytes;
-        self.map.retain(|k, e| {
-            if f(k, e) {
-                true
-            } else {
-                *bytes -= e.cost as u64;
-                false
-            }
-        });
-        self.sync_gauge();
+    pub(crate) fn detached_count(&self) -> usize {
+        self.detached.as_ref().map_or(0, |d| d.len())
     }
 
+    #[cfg(test)]
     #[inline]
-    pub(crate) fn clear(&mut self) {
-        self.hints = None;
-        self.recycle = None;
-        self.ghost = None;
-        self.map.clear();
-        self.bytes = 0;
-        self.sync_gauge();
+    pub(crate) fn detached_gauge_bytes(&self) -> usize {
+        self.detached.as_ref().map_or(0, |d| d.gauge_bytes())
     }
 
     #[inline]
     pub(crate) fn shrink_to(&mut self, min_capacity: usize) {
         self.map.shrink_to(min_capacity);
         self.sync_gauge();
+        self.prune_detached();
     }
 
     #[inline]
@@ -416,7 +396,7 @@ impl Cache<Rc<Layout<Ink>>> {
     }
 
     pub(super) fn take_recycled(&mut self, text_len: usize) -> (Layout<Ink>, usize) {
-        let want = text_len.saturating_mul(LAYOUT_PER_BYTE).saturating_add(LAYOUT_BASE);
+        let want = estimate_layout_bytes(text_len);
         self.recycle
             .as_mut()
             .and_then(|p| p.take(want))
@@ -468,7 +448,7 @@ impl Cache<Rc<Layout<Ink>>> {
         key: u64,
         widths: (f32, f32),
         probe: Rc<Layout<Ink>>,
-        len: usize,
+        _len: usize,
     ) {
         let hints = self.hints.get_or_insert_with(Box::default);
         if hints.intrinsic.is_empty() {
@@ -478,9 +458,7 @@ impl Cache<Rc<Layout<Ink>>> {
         }
         let slot = &mut hints.intrinsic[key as usize % INTRINSICS];
         hints.probe_bytes -= slot.cost;
-        let cost = len
-            .saturating_mul(LAYOUT_PER_BYTE)
-            .saturating_add(LAYOUT_BASE);
+        let cost = layout_heap_bytes(&probe);
         let keep = cost <= PROBE_BYTES - hints.probe_bytes;
         *slot = Intrinsic {
             key,
@@ -565,12 +543,9 @@ const PREPARED_MASK: u32 = !ENTRY_FLAGS_MASK;
 /// so boundary widths within 1/64 px still run Parley's exact line breaker.
 const SINGLE_LINE_MARGIN: f32 = 1.0 / 64.0;
 
-impl<T> Entry<T> {
+impl<T: CacheValue> Entry<T> {
     pub(crate) fn new(value: T, used: u32, text_len: usize, shape: u64) -> Self {
-        let cost = text_len
-            .saturating_mul(LAYOUT_PER_BYTE)
-            .saturating_add(LAYOUT_BASE)
-            .min(u32::MAX as usize) as u32;
+        let cost = value.layout_cost(text_len).min(u32::MAX as usize) as u32;
         Entry {
             value,
             used,
@@ -580,7 +555,9 @@ impl<T> Entry<T> {
             single_line_adv: f32::NAN,
         }
     }
+}
 
+impl<T> Entry<T> {
     #[inline]
     pub(crate) fn with_min_cost(mut self, min_cost: usize) -> Self {
         let min_u32 = min_cost.min(u32::MAX as usize) as u32;
@@ -755,11 +732,17 @@ pub(crate) fn single_line_advance(layout: &Layout<Ink>, text: &str, eligible: bo
     }
 }
 
-/// Heap bytes a layout holds per byte of its text, and on top of that. With exact
-/// character/cluster sizing, zero out-of-line glyph reservation on single-glyph runs, and
-/// single-run `runs`/`fonts` allocation, a freshly shaped layout holds ~40 B/byte plus ~1.25 KiB.
+/// Fallback byte estimate for unshaped capacity targets (`take_recycled`), `ParagraphLayout`
+/// unit accounting, and synthetic unit tests when no shaped `parley::Layout<Ink>` is available.
 const LAYOUT_PER_BYTE: usize = 40;
 const LAYOUT_BASE: usize = 1280;
+
+#[inline]
+pub(super) fn estimate_layout_bytes(text_len: usize) -> usize {
+    text_len
+        .saturating_mul(LAYOUT_PER_BYTE)
+        .saturating_add(LAYOUT_BASE)
+}
 
 #[path = "cache_evict.rs"]
 mod evict;
