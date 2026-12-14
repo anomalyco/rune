@@ -15,10 +15,18 @@ default = ["embedded-fonts", "png", "svg", "web-browser", "rune-image/default"]
 # non-complex ICU4X word segmentation, and app/embedded fonts. No effect on native or WASI targets.
 web-browser = ["rune-image/web-browser", "dep:js-sys", "dep:wasm-bindgen", "dep:web-sys"]
 # Bundle Inter (Regular, Medium, SemiBold; on web also IBM Plex Mono) as the fonts text falls back
-# to when the app registers none. Native Inter faces are pre-packed as raw RFC 1951 DEFLATE streams
-# (~0.57 MiB compressed vs ~1.19 MiB raw) and inflated lazily on first use. Disable when
-# AppSpec::fonts supplies the app's own fonts to omit the bytes completely.
-embedded-fonts = []
+# to when the app registers none. Enables both `embedded-sans` and `embedded-mono`. Disable when
+# `AppSpec::fonts` supplies the app's own fonts, or opt into only `embedded-sans` / `embedded-mono`
+# with `default-features = false`.
+embedded-fonts = ["embedded-sans", "embedded-mono"]
+# Bundle Inter (Regular, Medium, SemiBold). On native and WASI targets, Inter faces are pre-packed
+# as raw RFC 1951 DEFLATE streams (~0.57 MiB compressed vs ~1.19 MiB raw) and inflated lazily on
+# first use; on browser `wasm32`, cut-Inter faces are embedded and full Inter faces are fetched on
+# demand.
+embedded-sans = []
+# Bundle IBM Plex Mono Regular (~152 KiB) as the default monospace font on browser `wasm32`.
+# No effect on native or WASI targets (which discover installed monospace fonts on demand).
+embedded-mono = []
 # Windows, Apple (macOS/iOS), and Linux: link ICU4X's complex-script word and line dictionaries
 # (~3.8 MB: ~2.0 MB CJK word data plus ~1.8 MB Thai/Lao/Khmer/Burmese word and line data) instead
 # of delegating to the OS (`icu.dll` on Windows 10 1903+, `/usr/lib/libicucore.A.dylib` on macOS

@@ -627,7 +627,7 @@ mod crate_local_assets {
 
     #[cfg(all(
         not(all(target_arch = "wasm32", target_os = "unknown")),
-        feature = "embedded-fonts",
+        feature = "embedded-sans",
     ))]
     #[test]
     fn packed_native_inter_inflates_byte_for_byte_and_shrinks_binary_payload() {
@@ -766,5 +766,147 @@ const MISSING: &[u8] = include_bytes!("../../assets/DoesNotExist.ttf");
         let err = scan_non_test_includes_in_source(manifest_dir, &fake_file, missing)
             .expect_err("missing crate-local file must be rejected");
         assert!(err.contains("missing crate-local file"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn embedded_fonts_feature_split_gates_manifests_and_sources() {
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let text_cargo = fs::read_to_string(manifest_dir.join("Cargo.toml")).expect("read rune-text Cargo.toml");
+        assert!(
+            text_cargo.contains(r#"embedded-fonts = ["embedded-sans", "embedded-mono"]"#),
+            "rune-text embedded-fonts must enable both embedded-sans and embedded-mono",
+        );
+        assert!(
+            text_cargo.contains("embedded-sans = []"),
+            "rune-text must declare embedded-sans = []",
+        );
+        assert!(
+            text_cargo.contains("embedded-mono = []"),
+            "rune-text must declare embedded-mono = []",
+        );
+        assert!(
+            text_cargo.lines().any(|l| l.starts_with("default = ") && l.contains(r#""embedded-fonts""#)),
+            "rune-text default features must keep embedded-fonts for backwards compatibility",
+        );
+
+        let plex_on_disk = fs::read(manifest_dir.join("assets/IBMPlexMono-Regular.ttf"))
+            .expect("read local IBMPlexMono-Regular.ttf");
+        assert_eq!(super::super::EMBEDDED_MONO_BYTES, plex_on_disk.as_slice());
+
+        let mut files = Vec::new();
+        collect_non_test_rs_files(&manifest_dir.join("src"), &mut files);
+
+        let rune_dir = manifest_dir.join("../rune");
+        if rune_dir.join("Cargo.toml").is_file() {
+            let rune_cargo = fs::read_to_string(rune_dir.join("Cargo.toml")).expect("read rune Cargo.toml");
+            assert!(
+                rune_cargo.contains(r#"embedded-fonts = ["embedded-sans", "embedded-mono", "rune-text/embedded-fonts"]"#),
+                "rune embedded-fonts must forward embedded-sans, embedded-mono, and rune-text/embedded-fonts",
+            );
+            assert!(
+                rune_cargo.contains(r#"embedded-sans = ["rune-text/embedded-sans"]"#),
+                "rune embedded-sans must forward rune-text/embedded-sans",
+            );
+            assert!(
+                rune_cargo.contains(r#"embedded-mono = ["rune-text/embedded-mono"]"#),
+                "rune embedded-mono must forward rune-text/embedded-mono",
+            );
+            assert!(
+                rune_cargo.lines().any(|l| l.starts_with("default = ") && l.contains(r#""embedded-fonts""#)),
+                "rune default features must keep embedded-fonts for backwards compatibility",
+            );
+            collect_non_test_rs_files(&rune_dir.join("src"), &mut files);
+        }
+        for file in files {
+            let src = fs::read_to_string(&file)
+                .unwrap_or_else(|e| panic!("read {}: {e}", file.display()));
+            for (idx, line) in src.lines().enumerate() {
+                let trimmed = line.trim();
+                if trimmed.starts_with("//") {
+                    continue;
+                }
+                assert!(
+                    !trimmed.contains(r#"feature = "embedded-fonts""#),
+                    "{}:{} still gates on feature = \"embedded-fonts\" instead of embedded-sans/embedded-mono: {trimmed}",
+                    file.display(),
+                    idx + 1,
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn web_boot_registration_honors_all_four_embedded_family_combinations() {
+    use parley::fontique::{Collection, CollectionOptions};
+
+    let run = |fonts: &[&'static [u8]], embed_inter: bool, embed_mono: bool| {
+        let mut collection = Collection::new(CollectionOptions { shared: false, system_fonts: false });
+        let mut aliases = crate::fonts::aliases::FamilyAliases::default();
+        let (registered, has_embedded_inter) = super::register_web_boot_fonts_with(
+            &mut collection,
+            &mut aliases,
+            fonts,
+            &[],
+            embed_inter,
+            embed_mono,
+        );
+        let inter_id = collection.family_id("Inter");
+        let inter_count = inter_id
+            .and_then(|id| collection.family(id))
+            .map_or(0, |f| f.fonts().len());
+        let mono_id = collection.family_id("IBM Plex Mono");
+        let mono_count = mono_id
+            .and_then(|id| collection.family(id))
+            .map_or(0, |f| f.fonts().len());
+        (registered, has_embedded_inter, inter_count, mono_count)
+    };
+
+    // Empty AppSpec::fonts — all 4 (embed_inter, embed_mono) combinations.
+    for (embed_inter, embed_mono, exp_inter, exp_mono) in [
+        (true, true, 3, 1),
+        (true, false, 3, 0),
+        (false, true, 0, 1),
+        (false, false, 0, 0),
+    ] {
+        let (registered, has_inter, inter_count, mono_count) = run(&[], embed_inter, embed_mono);
+        assert_eq!(has_inter, embed_inter, "empty fonts ({embed_inter}, {embed_mono})");
+        assert_eq!(inter_count, exp_inter, "Inter count ({embed_inter}, {embed_mono})");
+        assert_eq!(mono_count, exp_mono, "Mono count ({embed_inter}, {embed_mono})");
+        assert_eq!(
+            registered.is_empty(),
+            !embed_inter && !embed_mono,
+            "registered emptiness ({embed_inter}, {embed_mono})",
+        );
+    }
+
+    // Non-empty AppSpec::fonts supplying IBM Plex Mono: bundled Inter fills in only when
+    // embed_inter is true, and IBM Plex Mono is never duplicated.
+    for (embed_inter, embed_mono, exp_inter) in [
+        (true, true, 3),
+        (true, false, 3),
+        (false, true, 0),
+        (false, false, 0),
+    ] {
+        let (registered, has_inter, inter_count, mono_count) = run(&[PLEX], embed_inter, embed_mono);
+        assert_eq!(registered.len(), 1);
+        assert_eq!(has_inter, embed_inter, "custom mono ({embed_inter}, {embed_mono})");
+        assert_eq!(inter_count, exp_inter);
+        assert_eq!(mono_count, 1);
+    }
+
+    // Non-empty AppSpec::fonts supplying Inter: bundled Inter is never registered, and bundled
+    // IBM Plex Mono fills in only when embed_mono is true.
+    for (embed_inter, embed_mono, exp_mono) in [
+        (true, true, 1),
+        (true, false, 0),
+        (false, true, 1),
+        (false, false, 0),
+    ] {
+        let (registered, has_inter, inter_count, mono_count) = run(&[NATIVE[0]], embed_inter, embed_mono);
+        assert_eq!(registered.len(), 1);
+        assert!(!has_inter, "app-supplied Inter must not latch bundled Inter");
+        assert_eq!(inter_count, 1);
+        assert_eq!(mono_count, exp_mono, "custom Inter ({embed_inter}, {embed_mono})");
     }
 }

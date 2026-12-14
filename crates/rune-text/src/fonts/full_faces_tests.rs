@@ -323,13 +323,15 @@ fn swap_faces_preserves_face_weights_ranges_and_populates_own_families() {
     );
 }
 
-/// Builds an isolated native `TextSystem` wired like a web build with `embedded-fonts`: app
-/// `fonts` registered first, bundled cut-Inter blobs registered via `embedded_inter_blob` whenever
-/// the app did not supply `"Inter"`, web slot fallback suffixes (`web_slot_families`), OS system
-/// fonts disabled for determinism, and a per-test `EmbeddedInterDemand` latch.
-fn web_like_text_system(
+/// Builds an isolated native `TextSystem` wired like a web build with `embedded-sans` (and
+/// optionally `embedded-mono`): app `fonts` registered first, bundled cut-Inter blobs registered
+/// via `embedded_inter_blob` whenever the app did not supply `"Inter"`, web slot fallback suffixes
+/// (`web_slot_families`), OS system fonts disabled for determinism, and a per-test
+/// `EmbeddedInterDemand` latch.
+fn web_like_text_system_with(
     fonts: &[&'static [u8]],
     families: (&str, &str),
+    embed_mono: bool,
 ) -> (TextSystem, Arc<super::EmbeddedInterDemand>) {
     let mut ts = TextSystem::with_config(
         FontConfig::new()
@@ -352,13 +354,21 @@ fn web_like_text_system(
         }
         ts.has_embedded_inter = true;
     }
-    let (sans, mono) = crate::fonts::web_fallback::web_slot_families(families.0, families.1, true);
+    let (sans, mono) =
+        crate::fonts::web_fallback::web_slot_families(families.0, families.1, true, embed_mono);
     ts.sans = sans;
     ts.mono = mono;
     ts.drop_shaped();
     let demand = Arc::new(super::EmbeddedInterDemand::new());
     ts.local_embedded_inter = Some(Arc::clone(&demand));
     (ts, demand)
+}
+
+fn web_like_text_system(
+    fonts: &[&'static [u8]],
+    families: (&str, &str),
+) -> (TextSystem, Arc<super::EmbeddedInterDemand>) {
+    web_like_text_system_with(fonts, families, true)
 }
 
 #[test]
@@ -637,4 +647,41 @@ fn decode_owned_face_to_blob_matches_decoded_woff2_fixture() {
     assert_eq!(woff2_hash, sfnt_hash);
     assert_eq!(woff2_blob.data(), expected.as_slice());
     assert_eq!(woff2_blob.data(), sfnt_blob.data());
+}
+
+#[test]
+fn embedded_sans_only_with_custom_mono_omits_plex_and_latches_inter_demand() {
+    let (mut ts, demand) = web_like_text_system_with(&[GEIST], ("Inter", "Geist"), false);
+    assert!(ts.has_embedded_inter);
+    assert!(!demand.is_requested());
+    assert!(
+        ts.family_aliases
+            .resolve_id(&mut ts.font_cx.collection, "IBM Plex Mono")
+            .is_none(),
+        "embedded-sans-only build must not register bundled IBM Plex Mono",
+    );
+    assert_eq!(ts.sans, "Inter, Inter");
+    assert_eq!(ts.mono, "Geist", "embedded-sans-only mono slot must omit IBM Plex Mono fallback");
+
+    // Shaping mono text covered by the custom mono family must not latch Inter demand.
+    let mono = TextStyle::new(13.0, 400.0).family(Family::Mono);
+    let _ = ts.layout_rich("fn main() { let x = 42; }", &[], mono, 2.0, None);
+    assert!(
+        !demand.is_requested(),
+        "custom mono run must not spuriously demand full Inter",
+    );
+
+    // Shaping sans text hits bundled cut-Inter and latches full-Inter demand.
+    let sans = TextStyle::new(14.0, 400.0).family(Family::Sans);
+    let layout = ts.layout_rich("Hello Inter", &[], sans, 2.0, None);
+    let used_cut_inter = layout.lines().any(|line| {
+        line.items().any(|item| match item {
+            PositionedLayoutItem::GlyphRun(gr) => {
+                crate::fonts::default_fonts::is_embedded_inter_font(gr.run().font())
+            }
+            _ => false,
+        })
+    });
+    assert!(used_cut_inter, "sans text must shape with bundled cut-Inter");
+    assert!(demand.is_requested(), "cut-Inter usage must latch full-Inter demand");
 }
