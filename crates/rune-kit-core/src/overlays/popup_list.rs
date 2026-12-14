@@ -172,10 +172,13 @@ impl<S: 'static> PopupBind for PopupHandlers<S> {
     fn bind_disabled_item(&self, mut item: El) -> El {
         if let Some(on_hover_change) = &self.on_hover_change {
             let (on_hover_change, gate) = (on_hover_change.clone(), self.gate.clone());
-            item = item.on_hover_handler(TxHandler::new(move |s: &mut S, tx: &mut Tx| {
-                if !gate.take() { tx.live_only(); return; }
+            // Use `on_hover_change` rather than `on_hover_handler` so disabled rows do not
+            // claim `primary_target` and blur outside inputs on press while still reporting
+            // `None` when the pointer enters them.
+            item = item.on_hover_change(move |s: &mut S, inside: bool, tx: &mut Tx| {
+                if !inside || !gate.take() { tx.live_only(); return; }
                 on_hover_change(s, None, tx);
-            }));
+            });
         }
         item
     }

@@ -148,9 +148,9 @@ fn triangle_taps(src_len: u32, dst_len: u32) -> (Vec<(usize, usize, usize)>, Vec
     (spans, weights)
 }
 
-/// Resizes in premultiplied alpha with a separable triangle filter, matching
-/// `image::imageops::FilterType::Triangle` with u8 premul/pass rounding so transparent pixels'
-/// colour never bleeds into edges.
+/// Resizes in premultiplied alpha with a separable triangle filter, keeping `[f32; 4]`
+/// between passes (matching `image::imageops::FilterType::Triangle`'s `Rgba32FImage`
+/// intermediate) so transparent pixels' colour never bleeds or quantizes prematurely.
 #[cfg(all(not(target_arch = "wasm32"), any(feature = "png", test)))]
 fn resample_triangle_premul(src: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Vec<u8> {
     if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
@@ -175,42 +175,42 @@ fn resample_triangle_premul(src: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_
         })
         .collect();
 
-    // Vertical pass: `sw × sh` -> `sw × dh` (rounded to u8 per pass to match `image`).
-    let vert = if sh == dh {
+    // Vertical pass: `sw × sh` -> `sw × dh` in f32 (no intermediate u8 quantization, matching `image`).
+    let vert: Vec<[f32; 4]> = if sh == dh {
         premul
+            .into_iter()
+            .map(|p| [f32::from(p[0]), f32::from(p[1]), f32::from(p[2]), f32::from(p[3])])
+            .collect()
     } else {
         let (y_spans, y_weights) = triangle_taps(src_h, dst_h);
-        let mut tmp = vec![[0u8; 4]; sw * dh];
-        let mut row_acc = vec![[0.0f32; 4]; sw];
+        let mut tmp = vec![[0.0f32; 4]; sw * dh];
         for (&(top, count, w_off), dst_row) in y_spans.iter().zip(tmp.chunks_exact_mut(sw)) {
-            row_acc.fill([0.0; 4]);
             for (dy_off, &w) in y_weights[w_off..w_off + count].iter().enumerate() {
                 if w == 0.0 {
                     continue;
                 }
                 let src_row = &premul[(top + dy_off) * sw..(top + dy_off + 1) * sw];
-                for (acc, p) in row_acc.iter_mut().zip(src_row) {
+                for (acc, p) in dst_row.iter_mut().zip(src_row) {
                     acc[0] += f32::from(p[0]) * w;
                     acc[1] += f32::from(p[1]) * w;
                     acc[2] += f32::from(p[2]) * w;
                     acc[3] += f32::from(p[3]) * w;
                 }
             }
-            for (acc, dst) in row_acc.iter().zip(dst_row.iter_mut()) {
-                *dst = [
-                    acc[0].clamp(0.0, 255.0).round() as u8,
-                    acc[1].clamp(0.0, 255.0).round() as u8,
-                    acc[2].clamp(0.0, 255.0).round() as u8,
-                    acc[3].clamp(0.0, 255.0).round() as u8,
-                ];
-            }
         }
         tmp
     };
 
-    // Horizontal pass: `sw × dh` -> `dw × dh`.
-    let horiz = if sw == dw {
-        vert
+    // Horizontal pass: `sw × dh` -> `dw × dh`, rounding to u8 once at the end.
+    let horiz: Vec<[u8; 4]> = if sw == dw {
+        vert.into_iter()
+            .map(|acc| [
+                acc[0].clamp(0.0, 255.0).round() as u8,
+                acc[1].clamp(0.0, 255.0).round() as u8,
+                acc[2].clamp(0.0, 255.0).round() as u8,
+                acc[3].clamp(0.0, 255.0).round() as u8,
+            ])
+            .collect()
     } else {
         let (x_spans, x_weights) = triangle_taps(src_w, dst_w);
         let mut tmp = vec![[0u8; 4]; dw * dh];
@@ -218,10 +218,10 @@ fn resample_triangle_premul(src: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_
             for (&(left, count, w_off), dst) in x_spans.iter().zip(dst_row.iter_mut()) {
                 let mut acc = [0.0f32; 4];
                 for (p, &w) in src_row[left..left + count].iter().zip(&x_weights[w_off..w_off + count]) {
-                    acc[0] += f32::from(p[0]) * w;
-                    acc[1] += f32::from(p[1]) * w;
-                    acc[2] += f32::from(p[2]) * w;
-                    acc[3] += f32::from(p[3]) * w;
+                    acc[0] += p[0] * w;
+                    acc[1] += p[1] * w;
+                    acc[2] += p[2] * w;
+                    acc[3] += p[3] * w;
                 }
                 *dst = [
                     acc[0].clamp(0.0, 255.0).round() as u8,
