@@ -396,6 +396,12 @@ impl SurfaceInterface for MetalSurface {
         };
         if let Some(prev) = prev_configured {
             prev.shared.cancel_pace_wake(self.id);
+            while let Some(oldest) = prev.shared.oldest_in_flight_surface(self.id) {
+                prev.shared.pace_surface(self.id, 0);
+                if prev.shared.oldest_in_flight_surface(self.id) == Some(oldest) {
+                    break;
+                }
+            }
             drop(prev);
         }
     }

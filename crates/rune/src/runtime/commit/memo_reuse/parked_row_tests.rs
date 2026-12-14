@@ -174,7 +174,7 @@ fn compact_four_to_eight_node_row_memos_park_and_splice_cleanly() {
 fn parked_flat_core_deduplicates_memo_closures_and_charges_unmemoized_list_closures() {
     use std::borrow::Cow;
 
-    use crate::ScrollSpec;
+    use crate::{GrowthSpec, ScrollSpec};
 
     struct ClosureTab {
         active: usize,
@@ -251,7 +251,7 @@ fn parked_flat_core_deduplicates_memo_closures_and_charges_unmemoized_list_closu
                 .w_full()
                 .h(200.0)
                 .scroll(ScrollSpec { stick_bottom: false })
-                .child(col().key("rows").w_full().virtual_rows(
+                .child(col().key("rows").w_full().growth(GrowthSpec::default()).virtual_rows(
                     6,
                     20.0,
                     |_: &ClosureTab, i| Cow::Owned(format!("vr-{i}")),
@@ -320,7 +320,6 @@ fn live_virtual_list_skips_individual_row_parking_while_unmounted_tab_and_list_s
         let body = if s.tab == 0 {
             crate::memo::region("list-tab", || {
                 col()
-                    .key("scroll-host")
                     .w_full()
                     .h(200.0)
                     .scroll(ScrollSpec { stick_bottom: false })
@@ -382,6 +381,8 @@ fn live_virtual_list_skips_individual_row_parking_while_unmounted_tab_and_list_s
     );
     assert_eq!(rt.commit.memo.parked.entry_index_len(), 0);
 
+    let saved_y = rt.scroll_offset_f64("list-tab").expect("scrolled list-tab").1;
+
     // Switch to Tab 1 (unmounting the whole virtual list): `FlatTarget::List` must still park.
     rt.update(|s, tx| {
         tx.instant();
@@ -395,10 +396,11 @@ fn live_virtual_list_skips_individual_row_parking_while_unmounted_tab_and_list_s
     );
     assert_eq!(rt.commit.memo.parked.entry_index_len(), 1);
 
-    // Switch back to Tab 0: warm splice hits via O(1) entry_index and clears the parked entry.
+    // Switch back to Tab 0: restore scroll position so parked window matches meta.mounted and splices cleanly.
     let splices_before = rt.commit.memo.parked.splice_count();
     rt.update(|s, tx| {
         tx.instant();
+        tx.scroll_to_y_f64("list-tab", saved_y);
         s.tab = 0;
     });
     rt.frame(1.0 / 60.0);

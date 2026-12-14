@@ -99,7 +99,12 @@ impl NodesRef<'_> {
         }
         if let Some(released) = released.as_deref_mut() {
             let stale = n.text_epoch() != text.text_epoch();
-            let width_moved = wrap && matches!(avail_w, AvailableSpace::Definite(w) if w.max(0.0) != content_width(n, tables));
+            let width_moved = wrap
+                && match avail_w {
+                    AvailableSpace::Definite(w) => w.max(0.0) != content_width(n, tables),
+                    AvailableSpace::MinContent => content_width(n, tables) != 0.0,
+                    AvailableSpace::MaxContent => false,
+                };
             if !stale && !width_moved {
                 return;
             }

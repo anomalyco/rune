@@ -768,7 +768,7 @@ impl TextSystem {
         };
         self.layouts.insert(key, entry);
         self.layouts.prime_l1(key, g, &l);
-        if max_width.is_some() || !matches!(source, Source::Shared(_)) {
+        if max_width.is_some_and(|w| w > 0.0) || !matches!(source, Source::Shared(_)) {
             self.shapes.insert(shape_key, key);
         }
         Some(l)

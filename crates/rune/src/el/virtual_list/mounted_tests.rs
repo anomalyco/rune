@@ -533,7 +533,8 @@ fn virtual_fill_modes_match_repro_lazy_rests_and_eager_fills_in_one_frame() {
     );
     assert!(!rt_filter.frame(1.0 / 60.0));
     assert_eq!(rt_filter.commit.virtuals()[path].range, 0..15);
-    rt_filter.update(|s, _| {
+    rt_filter.update(|s, tx| {
+        tx.instant();
         let mut filtered = Vec::with_capacity(40);
         filtered.push("r14".to_owned());
         for i in 1..40 {
@@ -542,6 +543,7 @@ fn virtual_fill_modes_match_repro_lazy_rests_and_eager_fills_in_one_frame() {
         s.keys = filtered;
     });
     assert!(!rt_filter.frame(1.0 / 60.0));
+    assert_eq!(rt_filter.core().anim_sources() & AnimSource::VIRTUAL_FILL, 0);
     assert_eq!(
         rt_filter.commit.virtuals()[path].range,
         0..15,
@@ -743,22 +745,23 @@ fn virtual_fill_dynamic_transitions_work_plain_and_inside_memo_and_region() {
         assert_eq!(rt.commit.virtuals()[path].range, 0..40);
 
         // Fresh Budgeted list mid-fill -> switch to Lazy: stops scheduling fill frames immediately.
-        rt.update(|s, _| *s.generation += 1);
+        rt.update(|s, tx| { tx.instant(); *s.generation += 1; });
         assert!(rt.frame(1.0 / 60.0));
         assert_eq!(rt.commit.virtuals()[path].range, 0..15);
-        rt.update(|s, _| *s.fill = VirtualFill::Lazy);
+        rt.update(|s, tx| { tx.instant(); *s.fill = VirtualFill::Lazy; });
         assert!(!rt.frame(1.0 / 60.0));
         assert_eq!(rt.core().anim_sources() & AnimSource::VIRTUAL_FILL, 0);
         assert!(rt.commit.virtuals()[path].range.end < 40);
 
         // Lazy -> Eager: fills all 40 rows in one commit and rests.
-        rt.update(|s, _| *s.fill = VirtualFill::Eager);
+        rt.update(|s, tx| { tx.instant(); *s.fill = VirtualFill::Eager; });
         assert!(!rt.frame(1.0 / 60.0));
         assert_eq!(rt.core().anim_sources() & AnimSource::VIRTUAL_FILL, 0);
         assert_eq!(rt.commit.virtuals()[path].range, 0..40);
 
         // Eager -> Lazy + replaced keys: mounts viewport + guard (0..15) and rests.
-        rt.update(|s, _| {
+        rt.update(|s, tx| {
+            tx.instant();
             *s.fill = VirtualFill::Lazy;
             *s.generation += 1;
         });

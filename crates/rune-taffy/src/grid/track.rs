@@ -35,6 +35,36 @@ pub(super) fn definite_equal_track_size(track: &FastTrack, parent_size: Option<f
     (min_sz == max_sz).then_some(track.base_size)
 }
 
+/// Whether a placed fast-path grid item's inline `min-content` contribution could change once its
+/// row track `base_size` is resolved. Plain style-driven leaves without `aspect_ratio` (such as
+/// wrapped text cells) cannot change inline `min-content` width when only `area.height` becomes
+/// known; skipping their post-row re-probe avoids redundant `MinContent` measurements after
+/// definite-width row layout.
+#[inline]
+pub(super) fn inline_min_may_depend_on_row_size<F>(
+    view: &LayoutStoreView<'_, F>,
+    item: &FastGridItem,
+    col_est: Option<f32>,
+) -> bool
+where
+    F: FnMut(LayoutInput, Option<usize>, &CompactStyle) -> LayoutOutput,
+{
+    let slot = &view.store.slots[u64::from(item.node) as usize];
+    if slot.style.aspect_ratio().is_some() {
+        return true;
+    }
+    let w_raw = item.size.width.into_raw();
+    if w_raw.tag() == CompactLength::LENGTH_TAG
+        || (w_raw.tag() == CompactLength::PERCENT_TAG && col_est.is_some())
+    {
+        return false;
+    }
+    if slot.child_len() != 0 {
+        return true;
+    }
+    !view.leaf_parent_independent
+}
+
 #[inline(always)]
 fn track_limit_for_axis(track: &FastTrack, parent_size: Option<f32>, use_base: bool) -> Option<f32> {
     if use_base {

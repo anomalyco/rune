@@ -273,7 +273,13 @@ impl RuntimeCore {
         }
         if !ext_mod {
             match self.focus_key(app, ev, shown, layer_scope, one) {
-                focus::FocusKeyOutcome::Handled => return Handled,
+                focus::FocusKeyOutcome::Handled => {
+                    return if one.stays_local() && !self.commit.dirty && !one.frame_work() {
+                        input::KeyOutcome::Local
+                    } else {
+                        Handled
+                    };
+                }
                 focus::FocusKeyOutcome::FocusExited => return input::KeyOutcome::FocusExited,
                 focus::FocusKeyOutcome::Ignored => {}
             }
