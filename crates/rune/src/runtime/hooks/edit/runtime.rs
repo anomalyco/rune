@@ -175,7 +175,8 @@ impl RuntimeCore {
         }
     }
 
-    #[cfg(any(target_os = "ios", test))]
+    #[cfg(any(target_os = "ios", target_os = "windows", test))]
+    #[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
     #[inline]
     pub(crate) fn can_perform_edit_action(
         &self,
@@ -196,13 +197,18 @@ impl RuntimeCore {
         }
     }
 
-    #[cfg(any(target_os = "ios", test))]
+    #[cfg(any(target_os = "ios", target_os = "windows", test))]
     #[inline]
     pub(crate) fn perform_edit_action(
         &mut self,
         app: &mut dyn AppDriver,
         action: field_menu::EditAction,
     ) -> bool {
+        if action == field_menu::EditAction::Paste && self.has_input_waiting() {
+            self.hidden_timer_frame(app);
+            let wake_clock = self.polled_at();
+            self.drain_hidden_input(app, wake_clock);
+        }
         if let Some(h) = edit() {
             return (h.perform_edit_action)(self, app, action);
         }

@@ -12,7 +12,7 @@ rune-kit = { workspace = true, default-features = true }
 rune-theme-opencode = { workspace = true }
 rune-fx = { workspace = true }
 rune-light = { workspace = true }
-wgpu = { workspace = true, features = ["std", "parking_lot", "wgsl"] }
+wgpu = { workspace = true, features = ["std", "wgsl"] }
 bytemuck = { workspace = true }
 
 [target.'cfg(target_vendor = "apple")'.dependencies]

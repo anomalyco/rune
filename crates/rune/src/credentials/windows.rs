@@ -28,7 +28,7 @@ pub(super) const WIN32_ERROR_NOT_FOUND: u32 = 1168;
 /// lowercase BLAKE3 tag keeps distinct casings (such as `"Alice"` vs `"alice"`) on separate
 /// targets despite Windows matching `TargetName` case-insensitively.
 pub(super) fn account_target_name(service: &str, account: &str) -> String {
-    let mut hasher = blake3::Hasher::new();
+    let mut hasher = rune_core::blake3::Hasher::new();
     hasher.update(b"rune:credentials:account:v1\0");
     hasher.update(&(service.len() as u64).to_le_bytes());
     hasher.update(service.as_bytes());

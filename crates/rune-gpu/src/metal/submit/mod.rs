@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use objc2::runtime::ProtocolObject;
 use objc2_metal::{MTLBlitCommandEncoder, MTLCommandBuffer, MTLCommandBufferStatus};
 use objc2_quartz_core::CAMetalDrawable;
-use parking_lot::MutexGuard;
+use rune_core::sync::MutexGuard;
 use wgpu::custom::*;
 
 use self::pace::PaceWaiter;
@@ -87,7 +87,7 @@ pub(crate) struct TextureUses {
     /// Highest queue submission serial stamped on any `Keep` referencing this texture.
     last_submit: AtomicU64,
     /// Open (unsubmitted) encoder submission cells currently referencing this texture.
-    open_slots: parking_lot::Mutex<Vec<crate::SubmitSlot>>,
+    open_slots: rune_core::sync::Mutex<Vec<crate::SubmitSlot>>,
 }
 
 impl TextureUses {
@@ -95,7 +95,7 @@ impl TextureUses {
         Self {
             active: AtomicUsize::new(0),
             last_submit: AtomicU64::new(0),
-            open_slots: parking_lot::Mutex::new(Vec::new()),
+            open_slots: rune_core::sync::Mutex::new(Vec::new()),
         }
     }
 
@@ -457,6 +457,7 @@ impl Drop for Keep {
 pub(super) enum Callback {
     Map(BufferMapCallback),
     Done(BoxSubmittedWorkDoneCallback),
+    #[cfg(feature = "metal-ray-query")]
     BlasCompact(Arc<super::ray_query::BlasRaw>, u64, BlasCompactCallback),
     /// The device's loss, heard before the callbacks of what failed.
     Lost(BoxDeviceLostCallback, wgpu::DeviceLostReason, String),
