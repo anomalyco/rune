@@ -196,7 +196,7 @@ impl PortSide {
     }
 }
 
-/// Semantic colour role resolved against [`Kit`](crate::Kit) tokens for ports, nodes, and edges.
+/// Semantic colour role resolved against [`NodeGraphLook`](super::NodeGraphLook) for ports, nodes, and edges.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum PortTone {
     #[default]
@@ -689,7 +689,7 @@ pub enum NodeGraphChange {
     SelectionChanged { nodes: Vec<GraphNodeId>, edges: Vec<GraphEdgeId> },
 }
 
-/// Snapshot passed to custom `.node_view(|node, ctx, kit| ...)` builders.
+/// Snapshot passed to custom `.node_view(...)` builders.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct NodeRenderCtx {
     pub selected: bool,

@@ -1,80 +1,15 @@
-//! Semantic theme snapshots and live vector [`Shape`] builders for grid, edge, and overlay layers.
+//! Live vector [`Shape`] builders and state sync for grid, edge, and overlay layers.
 
-use rune::{Color, LineCap, Path, Shape};
+use rune::{Color, LineCap, Live, LiveShape, Path, Shape};
 
 use super::geometry::{
-    edge_bounds, extract_path_subpaths, normalize_rect, projected_edge_path, rects_intersect,
+    edge_bounds, extract_path_subpaths, lookup_endpoint, normalize_rect, opposite_side,
+    projected_edge_path, rects_intersect,
 };
-use super::types::{
-    DEFAULT_PORT_RADIUS, EdgeStyle, GraphEdge, GridStyle, PortSide, PortTone,
-};
-use crate::Kit;
-
-/// Semantic palette snapshot extracted from [`Kit`] so live-only event handlers can repaint
-/// vector layers (`grid_shape`, `edges_shape`, `overlay_shape`) without holding `&Kit`.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct NodeGraphTheme {
-    pub grid: Color,
-    pub edge_default: Color,
-    pub edge_hover: Color,
-    pub edge_selected: Color,
-    pub accent: Color,
-    pub success: Color,
-    pub warning: Color,
-    pub danger: Color,
-    pub info: Color,
-    pub marquee_fill: Color,
-    pub marquee_border: Color,
-}
-
-impl Default for NodeGraphTheme {
-    fn default() -> Self {
-        Self::from_kit(&Kit::neutral(true))
-    }
-}
-
-impl NodeGraphTheme {
-    /// Captures the active semantic colours from `kit`.
-    pub(crate) fn from_kit(kit: &Kit) -> Self {
-        Self {
-            grid: kit.alpha(kit.c.border_muted, 0.75),
-            edge_default: kit.c.border_strong,
-            edge_hover: kit.c.text_muted,
-            edge_selected: kit.c.border_focus,
-            accent: kit.c.icon_accent,
-            success: kit.c.success.icon,
-            warning: kit.c.warning.icon,
-            danger: kit.c.danger.icon,
-            info: kit.c.info.icon,
-            marquee_fill: kit.alpha(kit.c.border_focus, 0.14),
-            marquee_border: kit.c.border_focus,
-        }
-    }
-
-    /// Maps a [`PortTone`] to its semantic foreground/stroke colour.
-    pub(crate) fn tone(&self, tone: PortTone) -> Color {
-        match tone {
-            PortTone::Neutral => self.edge_default,
-            PortTone::Accent => self.accent,
-            PortTone::Success => self.success,
-            PortTone::Warning => self.warning,
-            PortTone::Danger => self.danger,
-            PortTone::Info => self.info,
-        }
-    }
-}
-
-/// Resolves a [`PortTone`] against a [`Kit`] for node chrome and port dots.
-pub(crate) fn kit_tone_color(kit: &Kit, tone: PortTone) -> Color {
-    match tone {
-        PortTone::Neutral => kit.c.icon_muted,
-        PortTone::Accent => kit.c.icon_accent,
-        PortTone::Success => kit.c.success.icon,
-        PortTone::Warning => kit.c.warning.icon,
-        PortTone::Danger => kit.c.danger.icon,
-        PortTone::Info => kit.c.info.icon,
-    }
-}
+use super::look::NodeGraphLook;
+use super::machine::NodeGraphPhase;
+use super::state::NodeGraphState;
+use super::types::{EdgeStyle, GraphEdge, GridStyle, PortSide};
 
 /// Builds the viewport-space repeating dot or line background grid into `buf`.
 pub(crate) fn build_grid_shape(
@@ -213,9 +148,11 @@ pub(crate) fn build_edges_shape<'a>(
     visible_world: [f32; 4],
     scale: f32,
     world_to_screen: impl Fn([f32; 2]) -> [f32; 2],
-    theme: NodeGraphTheme,
+    look: NodeGraphLook,
 ) -> Shape {
-    let base_width = (1.75 * scale).clamp(1.25, 4.0);
+    let w = look.edge_width;
+    let base_w = (w * scale).clamp(1.25_f32.min(w), 4.0_f32.max(w * 2.0));
+    let safe_scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
     // Paint resting edges first, then hovered, then selected so highlights read cleanly.
     for pass in 0..3u8 {
         for item in edges {
@@ -230,18 +167,25 @@ pub(crate) fn build_edges_shape<'a>(
                 continue;
             }
             let (color, width) = if item.selected {
-                (theme.edge_selected, base_width + 1.0)
+                (look.edge_selected, base_w + look.edge_selected_extra)
             } else if item.hovered {
-                (theme.edge_hover, base_width + 0.6)
+                (look.edge_hover, base_w + look.edge_hover_extra)
             } else {
-                let c = item.edge.color.unwrap_or_else(|| theme.tone(item.edge.tone));
-                (c, base_width)
+                let c = item.edge.color.unwrap_or_else(|| look.edge_tone(item.edge.tone));
+                (c, base_w)
             };
+            let max_stroke_px = if item.selected { width + 3.0 } else { width };
+            let edge_pad = 24.0_f32.max(max_stroke_px * 0.5 / safe_scale);
             if let Some(custom) = &item.custom_path {
                 let Some(raw) = custom.bounds() else {
                     continue;
                 };
-                let bounds = [raw[0] - 24.0, raw[1] - 24.0, raw[2] + 48.0, raw[3] + 48.0];
+                let bounds = [
+                    raw[0] - edge_pad,
+                    raw[1] - edge_pad,
+                    raw[2] + edge_pad * 2.0,
+                    raw[3] + edge_pad * 2.0,
+                ];
                 if !rects_intersect(bounds, visible_world) {
                     continue;
                 }
@@ -270,7 +214,7 @@ pub(crate) fn build_edges_shape<'a>(
                     item.from_side,
                     item.to_world,
                     item.to_side,
-                    24.0,
+                    edge_pad,
                 );
                 if !rects_intersect(bounds, visible_world) {
                     continue;
@@ -293,7 +237,8 @@ pub(crate) fn build_edges_shape<'a>(
     buf
 }
 
-/// Transient interactive overlay data painted above nodes (draft connection wire or marquee box).
+/// Transient interactive overlay data painted above nodes (draft connection wire, marquee box,
+/// or live group drop-target highlight).
 pub(crate) enum OverlayPreview {
     None,
     DraftWire {
@@ -318,7 +263,7 @@ pub(crate) fn build_overlay_shape(
     preview: OverlayPreview,
     scale: f32,
     world_to_screen: impl Fn([f32; 2]) -> [f32; 2],
-    theme: NodeGraphTheme,
+    look: NodeGraphLook,
 ) -> Shape {
     match preview {
         OverlayPreview::None => buf,
@@ -331,11 +276,13 @@ pub(crate) fn build_overlay_shape(
             snapped,
         } => {
             let color = if snapped {
-                if valid { theme.success } else { theme.danger }
+                if valid { look.success } else { look.danger }
             } else {
-                theme.accent
+                look.accent
             };
-            let width = (2.0 * scale).clamp(1.5, 4.0);
+            let draft_w = look.edge_width + 0.25;
+            let width =
+                (draft_w * scale).clamp(1.5_f32.min(draft_w), 4.0_f32.max(draft_w * 2.0));
             let path = projected_edge_path(
                 EdgeStyle::Bezier,
                 from_world,
@@ -347,8 +294,9 @@ pub(crate) fn build_overlay_shape(
             let to_s = world_to_screen(to_world);
             buf = buf.stroke_path(&path, width + 3.0, LineCap::Round, color.alpha(0.22));
             buf = buf.stroke_path(&path, width, LineCap::Round, color);
-            let r = ((DEFAULT_PORT_RADIUS + if snapped { 3.5 } else { 1.0 }) * scale)
-                .clamp(4.0, 12.0);
+            let pr = look.port_radius;
+            let r = ((pr + if snapped { 3.5 } else { 1.0 }) * scale)
+                .clamp(4.0_f32.min(pr), 12.0_f32.max(pr * 2.4));
             buf = buf.rounded_rect(
                 [to_s[0] - r, to_s[1] - r, r * 2.0, r * 2.0],
                 r,
@@ -371,14 +319,14 @@ pub(crate) fn build_overlay_shape(
             if rect[2] < 0.5 && rect[3] < 0.5 {
                 return buf;
             }
-            buf = buf.rounded_rect(rect, 3.0, theme.marquee_fill);
+            buf = buf.rounded_rect(rect, 3.0, look.marquee_fill);
             let [x, y, w, h] = rect;
             buf.stroke_with(
                 vec![[x, y], [x + w, y], [x + w, y + h], [x, y + h]],
                 true,
                 1.25,
                 LineCap::Butt,
-                theme.marquee_border,
+                look.marquee_border,
             )
         }
         OverlayPreview::DropTarget { world_rect } => {
@@ -391,15 +339,161 @@ pub(crate) fn build_overlay_shape(
             if rect[2] < 0.5 && rect[3] < 0.5 {
                 return buf;
             }
-            buf = buf.rounded_rect(rect, 6.0, theme.marquee_fill);
+            buf = buf.rounded_rect(rect, 6.0, look.marquee_fill);
             let [x, y, w, h] = rect;
             buf.stroke_with(
                 vec![[x, y], [x + w, y], [x + w, y + h], [x, y + h]],
                 true,
                 2.0,
                 LineCap::Round,
-                theme.marquee_border,
+                look.marquee_border,
             )
         }
+    }
+}
+
+impl NodeGraphState {
+    pub(crate) fn drag_live_offset(&self) -> &Live<[f32; 2]> {
+        &self.drag_live_offset
+    }
+
+    pub(crate) fn grid_shape(&self) -> &LiveShape {
+        &self.grid_shape
+    }
+
+    pub(crate) fn edges_shape(&self) -> &LiveShape {
+        &self.edges_shape
+    }
+
+    pub(crate) fn overlay_shape(&self) -> &LiveShape {
+        &self.overlay_shape
+    }
+
+    pub(crate) fn prepare_build(&self, look: NodeGraphLook, grid: GridStyle, overscan: f32) {
+        self.cached_look.set(look.sanitized());
+        self.cached_grid.set(grid);
+        self.cached_overscan.set(overscan.max(0.0));
+        self.sync_live_shapes();
+    }
+
+    /// Rebuilds the cached live vector layers (`grid`, `edges`, `overlay`) from the current state.
+    pub fn sync_live_shapes(&self) {
+        self.sync_grid_shape();
+        self.sync_edges_shape();
+        self.sync_overlay_shape();
+    }
+
+    pub(super) fn sync_grid_shape(&self) {
+        let geom = self.camera.geom();
+        let (scale, pan) = self.camera.resolved();
+        let origin_s = geom.world_to_screen(scale, pan, [0.0, 0.0]);
+        let grid = self.cached_grid.get();
+        let color = self.cached_look.get().grid;
+        self.grid_shape.update(|buf| {
+            build_grid_shape(buf, grid, geom.viewport, scale, origin_s, color)
+        });
+    }
+
+    pub(super) fn sync_edges_shape(&self) {
+        let geom = self.camera.geom();
+        let (scale, pan) = self.camera.resolved();
+        let vis = self.visible_world_rect(geom.viewport, self.cached_overscan.get());
+        let look = self.cached_look.get();
+        let rects = self.compute_effective_rects();
+        let index = self.node_index_map();
+        let resolved: Vec<ResolvedEdge<'_>> = self
+            .edges
+            .iter()
+            .filter_map(|edge| {
+                let (from_world, from_side) =
+                    self.port_world_pos_with_rects(&index, &rects, &edge.from)?;
+                let (to_world, to_side) =
+                    self.port_world_pos_with_rects(&index, &rects, &edge.to)?;
+                let custom_path =
+                    self.custom_edge_path(edge, from_world, from_side, to_world, to_side);
+                Some(ResolvedEdge {
+                    edge,
+                    from_world,
+                    from_side,
+                    to_world,
+                    to_side,
+                    custom_path,
+                    selected: self.selected_edges.contains(&edge.id),
+                    hovered: self.hovered_edge.as_ref() == Some(&edge.id),
+                })
+            })
+            .collect();
+        self.edges_shape.update(|buf| {
+            build_edges_shape(
+                buf,
+                &resolved,
+                vis,
+                scale,
+                |p| geom.world_to_screen(scale, pan, p),
+                look,
+            )
+        });
+    }
+
+    pub(super) fn sync_overlay_shape(&self) {
+        let geom = self.camera.geom();
+        let (scale, pan) = self.camera.resolved();
+        let look = self.cached_look.get();
+        let preview = match &self.phase {
+            NodeGraphPhase::Connecting { from, cursor_world, target, valid } => {
+                if let (Some(from_world), Some((_, fp))) =
+                    (self.port_world_position(from), lookup_endpoint(&self.nodes, from))
+                {
+                    if let Some(target_ep) = target
+                        && let (Some(to_world), Some((_, tp))) = (
+                            self.port_world_position(target_ep),
+                            lookup_endpoint(&self.nodes, target_ep),
+                        )
+                    {
+                        OverlayPreview::DraftWire {
+                            from_world,
+                            from_side: fp.side,
+                            to_world,
+                            to_side: tp.side,
+                            valid: *valid,
+                            snapped: true,
+                        }
+                    } else {
+                        OverlayPreview::DraftWire {
+                            from_world,
+                            from_side: fp.side,
+                            to_world: *cursor_world,
+                            to_side: opposite_side(fp.side),
+                            valid: false,
+                            snapped: false,
+                        }
+                    }
+                } else {
+                    OverlayPreview::None
+                }
+            }
+            NodeGraphPhase::Marquee { start_world, current_world, .. } => {
+                OverlayPreview::Marquee {
+                    world_rect: normalize_rect(*start_world, *current_world),
+                }
+            }
+            NodeGraphPhase::DraggingNodes { moved: true, drop_target: Some(gid), .. } => {
+                if let Some(world_rect) = self.effective_node_rect(gid) {
+                    OverlayPreview::DropTarget { world_rect }
+                } else {
+                    OverlayPreview::None
+                }
+            }
+            _ => OverlayPreview::None,
+        };
+        self.overlay_shape.update(|buf| {
+            build_overlay_shape(
+                buf,
+                preview,
+                scale,
+                |p| geom.world_to_screen(scale, pan, p),
+                look,
+            )
+        });
     }
 }
