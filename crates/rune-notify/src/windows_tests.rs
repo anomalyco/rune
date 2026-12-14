@@ -656,3 +656,207 @@ fn windows_expiration_universal_time_computes_and_saturates() {
         Some(i64::MAX)
     );
 }
+
+#[cfg(target_os = "windows")]
+#[test]
+fn windows_unregistered_permission_and_delivered_invoke_callback_synchronously() {
+    use std::sync::{Arc, Mutex};
+
+    let caller_tid = std::thread::current().id();
+    let perm_result = Arc::new(Mutex::new(None));
+    let perm_slot = Arc::clone(&perm_result);
+    crate::windows::permission(move |perm| {
+        *perm_slot.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some((perm, std::thread::current().id()));
+    });
+    assert_eq!(
+        *perm_result.lock().unwrap_or_else(|e| e.into_inner()),
+        Some((Permission::Unavailable, caller_tid)),
+        "unregistered permission(cb) must invoke cb(Unavailable) synchronously on caller thread"
+    );
+
+    let delivered_result = Arc::new(Mutex::new(None));
+    let delivered_slot = Arc::clone(&delivered_result);
+    crate::windows::delivered(move |list| {
+        *delivered_slot.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some((list.len(), std::thread::current().id()));
+    });
+    assert_eq!(
+        *delivered_result.lock().unwrap_or_else(|e| e.into_inner()),
+        Some((0, caller_tid)),
+        "unregistered delivered(cb) must invoke cb(empty) synchronously on caller thread"
+    );
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn windows_permission_and_delivered_do_not_block_caller_when_mta_is_occupied() {
+    use std::sync::{Arc, Condvar, Mutex, mpsc};
+    use std::time::Duration;
+
+    const CALL_TIMEOUT: Duration = Duration::from_secs(2);
+    const TIMEOUT: Duration = Duration::from_secs(10);
+
+    // Release guard so a panicking assertion never leaves the shared `WINRT_MTA` worker parked.
+    struct ReleaseOnDrop(Arc<(Mutex<bool>, Condvar)>);
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            let (lock, cvar) = &*self.0;
+            *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            cvar.notify_all();
+        }
+    }
+
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let release_guard = ReleaseOnDrop(Arc::clone(&gate));
+    let (entered_tx, entered_rx) = mpsc::sync_channel::<()>(1);
+    let (blocker_done_tx, blocker_done_rx) = mpsc::sync_channel::<()>(1);
+    let worker_gate = Arc::clone(&gate);
+
+    let blocker = std::thread::spawn(move || {
+        crate::windows::run_in_winrt_mta(move || {
+            entered_tx.send(()).ok();
+            let (lock, cvar) = &*worker_gate;
+            let mut released = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while !*released {
+                let (guard, wait) = cvar
+                    .wait_timeout(released, TIMEOUT)
+                    .unwrap_or_else(|e| e.into_inner());
+                released = guard;
+                if wait.timed_out() {
+                    break;
+                }
+            }
+        });
+        blocker_done_tx.send(()).ok();
+    });
+
+    entered_rx
+        .recv_timeout(TIMEOUT)
+        .expect("WINRT_MTA worker must enter barrier within timeout");
+
+    let test_tid = std::thread::current().id();
+    let (caller_done_tx, caller_done_rx) = mpsc::sync_channel::<std::thread::ThreadId>(1);
+    let (perm_tx, perm_rx) = mpsc::sync_channel(1);
+    let (delivered_tx, delivered_rx) = mpsc::sync_channel(1);
+
+    let caller = std::thread::spawn(move || {
+        let caller_tid = std::thread::current().id();
+        crate::windows::permission_for_app("rune.test.async.queries".into(), move |perm| {
+            let current = std::thread::current();
+            perm_tx
+                .send((perm, current.id(), current.name().map(str::to_owned)))
+                .ok();
+        });
+        crate::windows::delivered_for_app("rune.test.async.queries".into(), move |list| {
+            let current = std::thread::current();
+            delivered_tx
+                .send((list.len(), current.id(), current.name().map(str::to_owned)))
+                .ok();
+        });
+        caller_done_tx.send(caller_tid).ok();
+    });
+
+    // Both calls must return promptly BEFORE the MTA barrier is released.
+    let caller_tid = caller_done_rx
+        .recv_timeout(CALL_TIMEOUT)
+        .expect("permission and delivered must return immediately while WINRT_MTA is occupied");
+    caller.join().expect("caller helper thread panicked");
+
+    assert!(
+        matches!(perm_rx.try_recv(), Err(mpsc::TryRecvError::Empty)),
+        "permission callback must stay queued while WINRT_MTA is occupied"
+    );
+    assert!(
+        matches!(delivered_rx.try_recv(), Err(mpsc::TryRecvError::Empty)),
+        "delivered callback must stay queued while WINRT_MTA is occupied"
+    );
+
+    drop(release_guard);
+    blocker_done_rx
+        .recv_timeout(TIMEOUT)
+        .expect("MTA barrier helper thread must exit within timeout after barrier release");
+    blocker.join().expect("MTA barrier helper thread panicked");
+
+    let (_perm, perm_tid, perm_thread_name) = perm_rx
+        .recv_timeout(TIMEOUT)
+        .expect("permission callback must fire once WINRT_MTA unblocks");
+    assert_ne!(perm_tid, caller_tid);
+    assert_ne!(perm_tid, test_tid);
+    assert_eq!(
+        perm_thread_name.as_deref(),
+        Some(crate::windows::WINRT_MTA_THREAD_NAME)
+    );
+
+    let (_count, delivered_tid, delivered_thread_name) = delivered_rx
+        .recv_timeout(TIMEOUT)
+        .expect("delivered callback must fire once WINRT_MTA unblocks");
+    assert_ne!(delivered_tid, caller_tid);
+    assert_ne!(delivered_tid, test_tid);
+    assert_eq!(
+        delivered_thread_name.as_deref(),
+        Some(crate::windows::WINRT_MTA_THREAD_NAME)
+    );
+    assert_eq!(perm_tid, delivered_tid);
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn windows_callback_guard_invokes_once_on_deliver_or_drop_fallback() {
+    use std::sync::{Arc, Mutex};
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&seen);
+    let guard = crate::windows::CallbackGuard::new(
+        move |perm: Permission| sink.lock().unwrap_or_else(|e| e.into_inner()).push(perm),
+        Permission::Unavailable,
+    );
+    assert!(seen.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
+    drop(guard);
+    assert_eq!(
+        *seen.lock().unwrap_or_else(|e| e.into_inner()),
+        vec![Permission::Unavailable]
+    );
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&seen);
+    let guard = crate::windows::CallbackGuard::new(
+        move |perm: Permission| sink.lock().unwrap_or_else(|e| e.into_inner()).push(perm),
+        Permission::Unavailable,
+    );
+    guard.deliver(Permission::Allowed);
+    assert_eq!(
+        *seen.lock().unwrap_or_else(|e| e.into_inner()),
+        vec![Permission::Allowed]
+    );
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&seen);
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let _guard = crate::windows::CallbackGuard::new(
+            move |list: Vec<crate::DeliveredNotification>| {
+                sink.lock().unwrap_or_else(|e| e.into_inner()).push(list.len());
+            },
+            Vec::new(),
+        );
+        panic!("simulated WinRT query panic before deliver");
+    }));
+    assert!(unwound.is_err());
+    assert_eq!(*seen.lock().unwrap_or_else(|e| e.into_inner()), vec![0]);
+
+    // A panicking fallback callback during an outer unwind must be caught rather than aborting.
+    let fallback_ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let fallback_flag = Arc::clone(&fallback_ran);
+    let double_unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let _guard = crate::windows::CallbackGuard::new(
+            move |_perm: Permission| {
+                fallback_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                panic!("simulated panicking fallback callback during unwind");
+            },
+            Permission::Unavailable,
+        );
+        panic!("simulated outer WinRT query panic");
+    }));
+    assert!(double_unwind.is_err());
+    assert!(fallback_ran.load(std::sync::atomic::Ordering::SeqCst));
+}

@@ -17,6 +17,8 @@ mod toast;
 #[cfg(test)]
 pub(super) use payload::xml;
 pub(super) use payload::{click_from_url, decode, xml_with_images};
+#[cfg(test)]
+pub(super) use toast::delivered_for_app;
 pub(super) use toast::{delivered, post, remove, remove_group, set_click_retention};
 
 use std::sync::Mutex;
@@ -84,7 +86,7 @@ pub(super) fn enter_winrt_apartment() -> Option<ApartmentGuard<fn()>> {
 }
 
 static WINRT_MTA: MtaDispatcher = MtaDispatcher::new();
-const WINRT_MTA_THREAD_NAME: &str = "rune-toast-winrt";
+pub(super) const WINRT_MTA_THREAD_NAME: &str = "rune-toast-winrt";
 
 /// Runs `f` synchronously on the dedicated persistent WinRT MTA worker thread so the caller's
 /// thread (such as an STA/OLE UI thread) never enters or tears down a WinRT MTA apartment and
@@ -107,18 +109,48 @@ pub(super) fn try_run_in_winrt_mta_sync(task: MtaTask) -> Result<(), MtaTask> {
     WINRT_MTA.try_run_sync_unit(WINRT_MTA_THREAD_NAME, enter_winrt_apartment, task)
 }
 
-pub(super) fn permission() -> Permission {
+/// Invokes an async query callback exactly once: [`Self::deliver`] passes the query result,
+/// and [`Drop`] passes the fallback value if the queued MTA task is dropped before delivery
+/// (when the worker is unavailable, the channel disconnects, or the WinRT query panics).
+pub(super) struct CallbackGuard<F: FnOnce(T), T>(Option<(F, T)>);
+
+impl<F: FnOnce(T), T> CallbackGuard<F, T> {
+    pub(super) fn new(cb: F, fallback: T) -> Self {
+        Self(Some((cb, fallback)))
+    }
+
+    pub(super) fn deliver(mut self, value: T) {
+        if let Some((cb, _fallback)) = self.0.take() {
+            cb(value);
+        }
+    }
+}
+
+impl<F: FnOnce(T), T> Drop for CallbackGuard<F, T> {
+    fn drop(&mut self) {
+        if let Some((cb, fallback)) = self.0.take() {
+            // Catch panics in the fallback callback so an unwind during a WinRT query panic
+            // cannot trigger a double-panic process abort.
+            crate::caught("a Windows notification query fallback", (), || cb(fallback));
+        }
+    }
+}
+
+pub(super) fn permission(cb: impl FnOnce(Permission) + Send + 'static) {
     let Some(app) = app_id() else {
-        return Permission::Unavailable;
+        cb(Permission::Unavailable);
+        return;
     };
-    run_in_winrt_mta(move || {
-        let Ok(notifier) = ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(&app))
-        else {
-            return Permission::Unavailable;
-        };
-        notifier_permission(&notifier)
-    })
-    .unwrap_or(Permission::Unavailable)
+    permission_for_app(app, cb);
+}
+
+pub(super) fn permission_for_app(app: String, cb: impl FnOnce(Permission) + Send + 'static) {
+    let guard = CallbackGuard::new(cb, Permission::Unavailable);
+    let _ = try_run_in_winrt_mta_async(Box::new(move || {
+        let perm = ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(&app))
+            .map_or(Permission::Unavailable, |notifier| notifier_permission(&notifier));
+        guard.deliver(perm);
+    }));
 }
 
 fn notifier_permission(notifier: &ToastNotifier) -> Permission {
