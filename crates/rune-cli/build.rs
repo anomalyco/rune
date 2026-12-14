@@ -47,8 +47,8 @@ fn main() {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
-    let (build_rev, default_rev) = if let Some(rev) = env_rev {
-        (rev.clone(), rev)
+    let (build_rev, default_rev, local_manifest_dir) = if let Some(rev) = env_rev {
+        (rev.clone(), rev, String::new())
     } else {
         println!("cargo:rerun-if-env-changed=RUNE_TRACK_GIT_HEAD");
         println!("cargo:rerun-if-env-changed=CI");
@@ -64,17 +64,23 @@ fn main() {
             for path in &upstream.watch_paths {
                 println!("cargo:rerun-if-changed={}", path.display());
             }
-            (head, upstream.rev.unwrap_or_default())
+            (head, upstream.rev.unwrap_or_default(), String::new())
         } else {
-            // Omit untracked git HEAD/upstream revisions in local dev builds so commits and
-            // branch switches neither invalidate `rune-cli` nor bake in stale SHAs.
+            // Omit untracked git HEAD/upstream watches and baked SHAs in local dev builds so
+            // commits and branch switches never invalidate `rune-cli`; `rune new` resolves the
+            // verified local upstream revision on demand when `RUNE_DEFAULT_REV` is empty.
             let checkout_rev = git_rev::cargo_git_checkout_rev(&manifest_dir).unwrap_or_default();
-            (checkout_rev, String::new())
+            (
+                checkout_rev,
+                String::new(),
+                manifest_dir.display().to_string(),
+            )
         }
     };
 
     println!("cargo:rustc-env=RUNE_BUILD_REV={build_rev}");
     println!("cargo:rustc-env=RUNE_DEFAULT_REV={default_rev}");
+    println!("cargo:rustc-env=RUNE_LOCAL_MANIFEST_DIR={local_manifest_dir}");
 }
 
 fn parse_patch_keys(toml_text: &str) -> Vec<String> {

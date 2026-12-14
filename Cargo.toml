@@ -278,7 +278,8 @@ debug = false
 
 # Tests keep debug assertions and overflow checks from dev, compile optimised (dependencies
 # included, as exhaustive walks and layout-heavy suites ran 10-20x slower unoptimised), and drop
-# debuginfo with 16 codegen units to avoid 16-22 GB rustc/rust-lld spikes on large test binaries.
+# debuginfo with 16 codegen units (matching CI's CARGO_PROFILE_TEST_DEBUG=0 / STRIP=debuginfo
+# overrides) to keep rustc/rust-lld memory and target disk usage lower on large test binaries.
 # opt-level 2, not 1: rustc 1.99.1 on aarch64 miscompiles a safe `#[derive(PartialEq)]` comparison
 # at opt-level 1 (rune-media's `video::phases::tests` fail on identical values; 0 and 2 pass).
 [profile.test]

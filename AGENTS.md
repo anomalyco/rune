@@ -25,7 +25,7 @@ A Rust GPU UI framework (wgpu, winit) for apps that feel like SwiftUI on iOS at 
 
 - `cargo test -p rune -p rune-mermaid -p rune-kit --features rune-kit/markdown,rune-kit/mermaid`
 - `cargo check --workspace --all-targets`
-- `bash scripts/check-local.sh` runs opt-in local checks (file sizes, folder shape, public-repo hygiene, `cargo check`, `cargo clippy --lib --bins`; supports `--wasm`, `--hot`, `--features`, `--all`, `--tests`).
+- `bash scripts/check-local.sh` runs opt-in local checks (file sizes, folder shape, public-repo hygiene, `cargo clippy --lib --bins`; supports `--wasm`, `--hot`, `--features`, `--all`, `--tests`).
 - Cargo aliases in `.cargo/config.toml`: `cargo lint`, `cargo lint-all`, `cargo check-wasm`, `cargo check-webgl`, `cargo check-hot`, `cargo check-gpu-tests`, `cargo check-win-material`, `cargo check-linux-noop`, `cargo test-fast`, and `cargo test-quick` (the `test-quick` profile).
 - Workspace-wide commands (`cargo check --workspace --all-targets`, `cargo test --workspace`, `cargo lint-all`, `scripts/check-local.sh --all`) also build `crates/rune-psychoscript` and `examples/psychoscript-panel` (pure Rust, no C++ compiler or WASI SDK required); default-member commands (`cargo check`, `cargo test`, `cargo lint`, `scripts/check-local.sh`) and per-package commands (`-p rune ...`, `cargo test-fast`) check only the core default members.
 - Web checks: `cargo check-wasm` and `cargo check-webgl` (or `scripts/check-local.sh --wasm`) treat warnings as warnings for everyday development.
