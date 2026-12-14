@@ -12,12 +12,12 @@ use super::cache::PipelineCache;
 use super::instance;
 
 fn device() -> Option<(wgpu::Device, wgpu::Queue)> {
-    let adapter = pollster::block_on(instance().request_adapter(&Default::default())).unwrap();
+    let adapter = rune_core::task::block_on(instance().request_adapter(&Default::default())).unwrap();
     if !adapter.features().contains(wgpu::Features::PIPELINE_CACHE) {
         return None;
     }
     let desc = wgpu::DeviceDescriptor { required_features: wgpu::Features::PIPELINE_CACHE, ..Default::default() };
-    Some(pollster::block_on(adapter.request_device(&desc)).unwrap())
+    Some(rune_core::task::block_on(adapter.request_device(&desc)).unwrap())
 }
 
 fn cache(device: &wgpu::Device, data: Option<&[u8]>) -> wgpu::PipelineCache {
@@ -166,9 +166,9 @@ fn threads_share_one_cache() {
 fn wgpus_metal_backend_has_no_pipeline_cache() {
     let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
     descriptor.backends = wgpu::Backends::METAL;
-    let adapter = pollster::block_on(wgpu::Instance::new(descriptor).request_adapter(&Default::default())).unwrap();
+    let adapter = rune_core::task::block_on(wgpu::Instance::new(descriptor).request_adapter(&Default::default())).unwrap();
     assert!(!adapter.features().contains(wgpu::Features::PIPELINE_CACHE), "apps check the feature, so this backend runs without one");
-    let (device, queue) = pollster::block_on(adapter.request_device(&Default::default())).unwrap();
+    let (device, queue) = rune_core::task::block_on(adapter.request_device(&Default::default())).unwrap();
     assert_eq!(run(&device, &queue, None).0, WANT.0);
 }
 
@@ -180,10 +180,10 @@ fn unusable_data_without_a_fallback_is_a_validation_error() {
     let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
     // SAFETY: the backend checks the data's header and Metal checks the archive.
     let _cache = unsafe { device.create_pipeline_cache(&wgpu::PipelineCacheDescriptor { label: Some("stale"), data: Some(b"not a cache"), fallback: false }) };
-    assert!(matches!(pollster::block_on(scope.pop()), Some(wgpu::Error::Validation { .. })), "refused without a fallback");
+    assert!(matches!(rune_core::task::block_on(scope.pop()), Some(wgpu::Error::Validation { .. })), "refused without a fallback");
     let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
     let _cache = cache(&device, Some(b"not a cache"));
-    assert!(pollster::block_on(scope.pop()).is_none(), "quietly empty with one");
+    assert!(rune_core::task::block_on(scope.pop()).is_none(), "quietly empty with one");
 }
 
 define_class!(

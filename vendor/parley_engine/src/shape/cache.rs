@@ -250,6 +250,13 @@ impl<'a> From<ShapePlanKey<'a>> for ShapePlanId {
 /// repeated prose.
 pub(crate) const ASCII_TABLE_WARMUP_RUNS: u8 = 8;
 
+/// Plain-ASCII run byte length at or above which an [`AsciiShapeTable`] is built immediately on
+/// the first run instead of waiting for [`ASCII_TABLE_WARMUP_RUNS`].
+///
+/// Building the 95-glyph table once is strictly cheaper than full-run `harfrust` shaping on
+/// multi-kilobyte paragraphs and avoids losing the fast path after a `LayoutContext` reset.
+pub(crate) const ASCII_TABLE_WARMUP_BYTES: usize = 2_048;
+
 /// Explicit lazy state machine for per-`ShapePlan` ASCII fast-path eligibility
 /// (Rune: `vendor/parley_engine.patch`).
 pub(crate) enum AsciiTableState {

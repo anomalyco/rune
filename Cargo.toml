@@ -233,7 +233,6 @@ rune-update = { path = "crates/rune-update", default-features = false }
 rune-theme-opencode = { path = "themes/opencode" }
 
 # Shared external crates.
-blake3 = "1"
 block2 = "0.6"
 brotli-decompressor = { version = "5", default-features = false, features = ["std"] }
 bytemuck = { version = "1.25", features = ["derive"] }
@@ -254,7 +253,6 @@ objc2-metal = { version = "0.3", default-features = false }
 parley = { version = "0.12", default-features = false }
 parley_engine = { version = "0.12", default-features = false }
 png = "0.18"
-pollster = "1"
 psychoscript = { git = "https://github.com/anomalyco/psychoscript", rev = "4afd35dcbc47fad83a18cbe259e9de957f16a6f7", default-features = false }
 resvg = { package = "rune-resvg", path = "vendor/resvg", default-features = false }
 rustc-hash = "2"
@@ -317,7 +315,10 @@ lto = "thin"
 codegen-units = 1
 strip = "symbols"
 
-# Parallelize LLVM backend codegen on the three largest workspace crates while keeping
+[profile.release.build-override]
+opt-level = 2
+
+# Parallelize LLVM backend codegen on critical-path workspace and dependency crates while keeping
 # `opt-level = "s"` and `lto = "thin"` so ThinLTO's cross-module summary preserves dead-code
 # stripping and binary size without serializing the tail onto one core.
 [profile.release.package.rune]
@@ -328,6 +329,42 @@ codegen-units = 8
 
 [profile.release.package.rune-render]
 codegen-units = 8
+
+[profile.release.package.rune-image]
+codegen-units = 8
+
+[profile.release.package.rune-core]
+codegen-units = 8
+
+[profile.release.package.rune-gpu]
+codegen-units = 8
+
+[profile.release.package.winit]
+codegen-units = 8
+
+[profile.release.package.wgpu]
+codegen-units = 8
+
+[profile.release.package.naga]
+codegen-units = 8
+
+[profile.release.package.wgpu-core]
+codegen-units = 8
+
+[profile.release.package.wgpu-hal]
+codegen-units = 8
+
+[profile.release.package.rune-present]
+codegen-units = 4
+
+[profile.release.package.harfrust]
+codegen-units = 4
+
+[profile.release.package.skrifa]
+codegen-units = 4
+
+[profile.release.package.read-fonts]
+codegen-units = 4
 
 # Keep the optional `math` sandbox interpreter compact (saves ~558 KiB in FAT-LTO release builds
 # with zero effect on the UI thread since math typesets on a background worker and caches results).
@@ -343,8 +380,8 @@ opt-level = "z"
 opt-level = "z"
 
 # Keep small, compute-dense inner-loop leaf crates at -O3 so motion springs, instance packing,
-# layout, glyph/path rasterization, and content hashing stay fast while the workspace builds at -Os
-# (and so `[profile.perf]`, which inherits `release`, keeps all six crates at `opt-level = 3`).
+# layout, and glyph/path rasterization stay fast while the workspace builds at -Os
+# (and so `[profile.perf]`, which inherits `release`, keeps all five crates at `opt-level = 3`).
 [profile.release.package.rune-motion]
 opt-level = 3
 [profile.release.package.rune-paint]
@@ -352,8 +389,6 @@ opt-level = 3
 [profile.release.package.rune-taffy]
 opt-level = 3
 [profile.release.package.zeno]
-opt-level = 3
-[profile.release.package.blake3]
 opt-level = 3
 [profile.release.package.rune-tiny-skia-path]
 opt-level = 3

@@ -211,7 +211,7 @@ pub struct ScopeErrors<E = wgpu::Error> {
 /// unconditionally popping all three in strict reverse (LIFO) order on both native and `wasm32`
 /// (`wgpu-core` / WebGL2).
 ///
-/// Only the future resolver differs between targets (`pollster::block_on` on native, immediate
+/// Only the future resolver differs between targets (`rune_core::task::block_on` on native, immediate
 /// poll on `wasm32`); push and pop order are shared in one function so native tests cover the
 /// exact order executed on WebGL2.
 pub fn with_error_scopes<T>(device: &wgpu::Device, op: impl FnOnce() -> T) -> (T, ScopeErrors) {
@@ -244,7 +244,7 @@ pub(crate) fn with_error_scopes_using<G, E, T>(
 
 #[cfg(not(target_arch = "wasm32"))]
 fn resolve_scope<F: std::future::Future<Output = Option<wgpu::Error>>>(fut: F) -> Option<wgpu::Error> {
-    pollster::block_on(fut)
+    rune_core::task::block_on(fut)
 }
 
 #[cfg(target_arch = "wasm32")]

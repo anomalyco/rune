@@ -378,9 +378,9 @@ fn filtered_patched_scratch_is_accounted_trimmed_and_cleared() {
 fn give_back_drains_cached_layer_pools_and_damage_volatile_requires_confirmed_idle_device() {
     use rune_gpu::PurgeableState;
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).ok();
+    let adapter = rune_core::task::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).ok();
     let Some((device, queue)) = adapter.and_then(|a| {
-        pollster::block_on(a.request_device(&wgpu::DeviceDescriptor::default())).ok()
+        rune_core::task::block_on(a.request_device(&wgpu::DeviceDescriptor::default())).ok()
     }) else {
         return;
     };
@@ -428,9 +428,9 @@ fn retained_damage_volatile_tracking_skips_resident_promote_and_wires_focus_and_
     }
 
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).ok();
+    let adapter = rune_core::task::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).ok();
     let Some((device, _queue)) = adapter.and_then(|a| {
-        pollster::block_on(a.request_device(&wgpu::DeviceDescriptor::default())).ok()
+        rune_core::task::block_on(a.request_device(&wgpu::DeviceDescriptor::default())).ok()
     }) else {
         return;
     };

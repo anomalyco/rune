@@ -310,7 +310,7 @@ impl Atlas {
         self.clear_page_gpu_only(page);
         if !outline_fills {
             self.gpu_only_counts = [0; MAX_OVERFLOW_PAGES];
-            self.outline_fills = false;
+            self.set_outline_fills(false);
         }
         if let Some(queue) = self.fills.get_mut(page) {
             queue.clear();

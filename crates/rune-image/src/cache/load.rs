@@ -22,7 +22,7 @@ pub(super) fn file_scaled_level_id(
     start_level: usize,
     limits: Option<ImageLimits>,
 ) -> ImageId {
-    let mut hash = blake3::Hasher::new();
+    let mut hash = rune_core::blake3::Hasher::new();
     match limits {
         None => {
             hash.update(b"rune-file-scaled-level\0");
@@ -77,7 +77,7 @@ impl ImageCache {
     }
 
     fn load_unbounded_arc(&self, bytes: Arc<[u8]>) -> Image {
-        let mut hash = blake3::Hasher::new();
+        let mut hash = rune_core::blake3::Hasher::new();
         hash.update(b"rune-encoded\0");
         hash.update(&bytes);
         let id = *hash.finalize().as_bytes();
@@ -102,7 +102,7 @@ impl ImageCache {
         if limits.is_default() {
             return self.load_unbounded_arc(bytes);
         }
-        let mut hash = blake3::Hasher::new();
+        let mut hash = rune_core::blake3::Hasher::new();
         hash.update(b"rune-encoded-limited\0");
         hash_limits(&mut hash, limits);
         hash.update(&bytes);
@@ -145,7 +145,7 @@ impl ImageCache {
     /// Validation completes synchronously without spawning a decoder worker, and a live cache hit
     /// for `key` returns immediately in O(1).
     pub fn blocks(&self, key: ImageId, blocks: crate::Blocks) -> Image {
-        let mut hash = blake3::Hasher::new();
+        let mut hash = rune_core::blake3::Hasher::new();
         hash.update(b"rune-blocks\0");
         hash.update(&key);
         let id = *hash.finalize().as_bytes();
@@ -161,7 +161,7 @@ impl ImageCache {
     }
 
     fn load_keyed_unbounded(&self, key: ImageId, bytes: impl Into<Arc<[u8]>>) -> Image {
-        let mut hash = blake3::Hasher::new();
+        let mut hash = rune_core::blake3::Hasher::new();
         hash.update(b"rune-keyed\0");
         hash.update(&key);
         let id = *hash.finalize().as_bytes();
@@ -174,7 +174,7 @@ impl ImageCache {
         bytes: impl Into<Arc<[u8]>>,
         limits: ImageLimits,
     ) -> Image {
-        let mut hash = blake3::Hasher::new();
+        let mut hash = rune_core::blake3::Hasher::new();
         hash.update(b"rune-keyed-limited\0");
         hash_limits(&mut hash, limits);
         hash.update(&key);
@@ -246,7 +246,7 @@ impl ImageCache {
 
     fn load_scaled_unbounded(&self, bytes: Arc<[u8]>, size_pt: f32, scale: f32) -> Image {
         let max_px = scaled_pixels(size_pt, scale);
-        let mut hash = blake3::Hasher::new();
+        let mut hash = rune_core::blake3::Hasher::new();
         hash.update(b"rune-encoded-scaled\0");
         hash.update(&max_px.to_le_bytes());
         hash.update(&bytes);
@@ -272,7 +272,7 @@ impl ImageCache {
     /// Non-generic body of [`ImageCache::load_scaled_with_limits`] for non-default `limits`.
     fn load_scaled_limited(&self, bytes: Arc<[u8]>, size_pt: f32, scale: f32, limits: ImageLimits) -> Image {
         let max_px = scaled_pixels(size_pt, scale);
-        let mut hash = blake3::Hasher::new();
+        let mut hash = rune_core::blake3::Hasher::new();
         hash.update(b"rune-encoded-scaled-limited\0");
         hash.update(&max_px.to_le_bytes());
         hash_limits(&mut hash, limits);
@@ -342,7 +342,7 @@ impl ImageCache {
         let target_w = scaled_pixels(size_pt[0], scale);
         let target_h = scaled_pixels(size_pt[1], scale);
         let target = ResizeTarget::exact(target_w, target_h, fit);
-        let mut hash = blake3::Hasher::new();
+        let mut hash = rune_core::blake3::Hasher::new();
         if limits.is_default() {
             hash.update(b"rune-encoded-resized\0");
         } else {
@@ -369,14 +369,14 @@ impl ImageCache {
     fn svg_arc(&self, bytes: Arc<[u8]>, size_pt: f32, scale: f32) -> Image {
         let px = icon_pixels(size_pt, scale);
         if self.default_limits.is_default() {
-            let mut hash = blake3::Hasher::new();
+            let mut hash = rune_core::blake3::Hasher::new();
             hash.update(b"rune-svg\0");
             hash.update(&px.to_le_bytes());
             hash.update(&bytes);
             self.request(*hash.finalize().as_bytes(), Input::Svg(bytes, px))
         } else {
             let limits = self.default_limits;
-            let mut hash = blake3::Hasher::new();
+            let mut hash = rune_core::blake3::Hasher::new();
             hash.update(b"rune-svg-limited\0");
             hash.update(&px.to_le_bytes());
             hash_limits(&mut hash, limits);
@@ -415,7 +415,7 @@ impl ImageCache {
     fn file_unbounded(&self, path: &std::path::Path, size_pt: f32, scale: f32) -> Image {
         let path = path.to_path_buf();
         let px = icon_pixels(size_pt, scale);
-        let mut hash = blake3::Hasher::new();
+        let mut hash = rune_core::blake3::Hasher::new();
         hash.update(b"rune-file\0");
         hash.update(path.as_os_str().as_encoded_bytes());
         hash.update(&[0]);
@@ -451,7 +451,7 @@ impl ImageCache {
     fn file_limited(&self, path: &std::path::Path, size_pt: f32, scale: f32, limits: ImageLimits) -> Image {
         let path = path.to_path_buf();
         let px = icon_pixels(size_pt, scale);
-        let mut hash = blake3::Hasher::new();
+        let mut hash = rune_core::blake3::Hasher::new();
         hash.update(b"rune-file-limited\0");
         hash.update(path.as_os_str().as_encoded_bytes());
         hash.update(&[0]);
@@ -561,7 +561,7 @@ impl ImageCache {
         let target_w = scaled_pixels(size_pt[0], scale);
         let target_h = scaled_pixels(size_pt[1], scale);
         let target = ResizeTarget::exact(target_w, target_h, fit);
-        let mut hash = blake3::Hasher::new();
+        let mut hash = rune_core::blake3::Hasher::new();
         if limits.is_default() {
             hash.update(b"rune-file-resized\0");
         } else {
@@ -592,7 +592,7 @@ impl ImageCache {
         let eff_limits = custom_limits.unwrap_or_default();
         #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
         {
-            let mut hash = blake3::Hasher::new();
+            let mut hash = rune_core::blake3::Hasher::new();
             match custom_limits {
                 None => {
                     hash.update(b"rune-file-scaled\0");
@@ -646,7 +646,7 @@ impl ImageCache {
             // 2. Cold miss: zero filesystem I/O on the UI thread; hash (path, max_px, limits)
             //    and enqueue onto `DECODING`. Concurrent cold widths resolving to the same KTX2
             //    start level coalesce pre-body on the decode worker before reading/decompressing.
-            let mut hash = blake3::Hasher::new();
+            let mut hash = rune_core::blake3::Hasher::new();
             match custom_limits {
                 None => {
                     hash.update(b"rune-file-scaled\0");

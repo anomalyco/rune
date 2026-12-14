@@ -322,7 +322,7 @@ impl ImageCache {
 
     /// Non-generic body of [`ImageCache::rgba`].
     fn rgba_arc(&self, width: u32, height: u32, bytes: Arc<[u8]>) -> Image {
-        let mut hash = blake3::Hasher::new();
+        let mut hash = rune_core::blake3::Hasher::new();
         hash.update(b"rune-rgba8\0");
         hash.update(&width.to_le_bytes());
         hash.update(&height.to_le_bytes());

@@ -101,12 +101,19 @@ impl OverlayCore {
             #[cfg(target_os = "windows")]
             {
                 let wake = crate::sync::lock_unpoisoned(&self.shared.wake).clone();
-                match crate::platform::win32::OverlayWindow::new(&window, self.interactive, &self.options, wake) {
+                match crate::platform::win32::OverlayWindow::new(&window, self.interactive, &self.options, wake.clone()) {
                     Ok(native) => self.native = Some(native),
                     Err(error) => {
                         self.fail(app, error);
                         return None;
                     }
+                }
+                if self.options.keys.takes_keys() {
+                    crate::platform::win32::wm_paste::install(&window, move || {
+                        if let Some(w) = &wake {
+                            w();
+                        }
+                    });
                 }
                 crate::sync::lock_unpoisoned(&self.shared.native).1 = crate::OverlayCapabilities::placed(
                     self.native.as_ref().unwrap().capture_exclusion(), keys::keys_support(self.options.keys, true), OverlaySupport::Supported,

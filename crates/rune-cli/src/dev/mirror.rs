@@ -278,7 +278,7 @@ pub fn cache_root() -> PathBuf {
 
 /// Computes a stable short hash directory name for `manifest_path`.
 pub fn mirror_dir_for(manifest_path: &Path) -> PathBuf {
-    let hash = blake3::hash(manifest_path.to_string_lossy().as_bytes());
+    let hash = rune_core::blake3::hash(manifest_path.to_string_lossy().as_bytes());
     let short = &hash.to_hex()[..12];
     cache_root().join(format!("mirror-{short}"))
 }

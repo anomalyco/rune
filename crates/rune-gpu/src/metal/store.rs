@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 #[cfg(debug_assertions)]
 use objc2_metal::MTLResource;
-use parking_lot::Mutex;
+use rune_core::sync::Mutex;
 
 use super::Shared;
 use super::resource::BufferRaw;
