@@ -18,6 +18,13 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use crate::Renderer;
 
+mod ticks;
+
+pub use ticks::{
+    BenchmarkTimestampError, strict_ticks_to_gpu_ms, summarize_strict_gpu_series_ms,
+    ticks_to_gpu_us,
+};
+
 /// Number of pipelined timestamp query slots in [`GpuTimestampRing`].
 pub const GPU_TIMER_SLOTS: usize = 4;
 
@@ -149,28 +156,6 @@ pub fn step_slot(phase: &mut SlotPhase, event: SlotEvent) -> Option<SlotEffect> 
         }
         _ => None,
     }
-}
-
-/// Converts a resolved `[begin, end]` hardware GPU timestamp tick pair and `period_ns`
-/// (`wgpu::Queue::get_timestamp_period()`, nanoseconds per tick) into rounded microseconds.
-///
-/// Returns `None` when `period_ns` is non-finite or `<= 0.0`, `end < begin`, or both ticks are
-/// `0` (unwritten query slots). Saturates at `u32::MAX` for extreme durations.
-#[inline]
-pub fn ticks_to_gpu_us(begin: u64, end: u64, period_ns: f32) -> Option<u32> {
-    if !period_ns.is_finite() || period_ns <= 0.0 || end < begin || (begin == 0 && end == 0) {
-        return None;
-    }
-    let us = ((end - begin) as f64) * f64::from(period_ns) / 1_000.0;
-    if !us.is_finite() || us < 0.0 {
-        return None;
-    }
-    let rounded = (us + 0.5).floor();
-    Some(if rounded >= f64::from(u32::MAX) {
-        u32::MAX
-    } else {
-        rounded as u32
-    })
 }
 
 /// One completed asynchronous GPU timestamp sample.
@@ -794,5 +779,5 @@ impl Renderer {
 }
 
 #[cfg(test)]
-#[path = "gpu_timer_poll_mode_tests.rs"]
+#[path = "../gpu_timer_poll_mode_tests.rs"]
 mod poll_mode_tests;
