@@ -3,7 +3,7 @@ use std::ops::Range;
 
 use rune::{Align, Direction, El, TextStyle, text};
 
-use super::wrap_rows::{LineRowMetrics, line_metrics_per_logical_line};
+use super::wrap_rows::line_metrics_per_logical_line;
 use super::{resolve_gutter_digits, resolve_gutter_width_with_folds};
 use crate::Kit;
 use crate::code_editor::fold::{FoldByteMap, FoldMap, FoldMarker, resolve_line_starts};
@@ -49,30 +49,37 @@ pub(in crate::code_editor) struct GutterPlan {
     pub(in crate::code_editor) collapsed_fold_ends: Vec<(usize, usize)>,
 }
 
-fn push_line_row_ys(m: LineRowMetrics, line_px: f32, cursor_y: &mut f32, mut row_ys: Option<&mut Vec<f32>>) -> (usize, f32, f32, f32) {
-    let rows = (m.visual_rows as usize).max(1);
-    let row_y = *cursor_y;
-    let line_h = if m.line_height.is_finite() && m.line_height > 0.0 {
-        m.line_height
+fn push_line_row_ys(
+    rows: usize,
+    raw_line_h: f32,
+    raw_first_h: f32,
+    line_px: f32,
+    cursor_y: &mut f64,
+    mut row_ys: Option<&mut Vec<f32>>,
+) -> (f32, f32, f32) {
+    let rows = rows.max(1);
+    let row_y = *cursor_y as f32;
+    let line_h = if raw_line_h.is_finite() && raw_line_h > 0.0 {
+        raw_line_h
     } else {
-        rows as f32 * line_px
+        (rows as f64 * f64::from(line_px)) as f32
     };
-    let first_h = if m.first_subrow_height.is_finite() && m.first_subrow_height > 0.0 {
-        m.first_subrow_height.min(line_h)
+    let first_h = if raw_first_h.is_finite() && raw_first_h > 0.0 {
+        raw_first_h.min(line_h)
     } else {
         line_px.min(line_h)
     };
     if let Some(ys) = row_ys.as_deref_mut() {
         ys.push(row_y);
         if rows > 1 {
-            let rem_step = (line_h - first_h).max(0.0) / (rows - 1) as f32;
+            let rem_step = (f64::from(line_h) - f64::from(first_h)).max(0.0) / (rows - 1) as f64;
             for sub in 1..rows {
-                ys.push(row_y + first_h + (sub - 1) as f32 * rem_step);
+                ys.push((*cursor_y + f64::from(first_h) + (sub - 1) as f64 * rem_step) as f32);
             }
         }
     }
-    *cursor_y += line_h;
-    (rows, row_y, line_h, first_h)
+    *cursor_y += f64::from(line_h);
+    (row_y, line_h, first_h)
 }
 
 /// Builds pinned right-aligned line-number elements at each visible line's measured `y` coordinate
@@ -244,13 +251,25 @@ impl GutterPlan {
         let wrap_width = opts.wrap_width.filter(|&w| w > 0.0 && w.is_finite());
         let line_metrics =
             line_metrics_per_logical_line(display_text, vis_count, style, wrap_width, opts.wrap_anywhere, measure_starts);
+        let default_h = line_metrics.default_row_height();
+        let overrides = line_metrics.height_overrides();
 
         if !opts.format_numbers {
-            let mut cursor_y = 0.0f32;
+            let mut cursor_y = 0.0f64;
             let mut active_y = 0.0f32;
             let mut active_h = 0.0f32;
-            for (vis_idx, &m) in line_metrics.iter().enumerate() {
-                let (_, row_y, line_h, _) = push_line_row_ys(m, line_px, &mut cursor_y, None);
+            let mut ov_idx = 0usize;
+            for vis_idx in 0..line_metrics.line_count() {
+                let rows = line_metrics.visual_rows(vis_idx);
+                let (raw_lh, raw_fh) = if let Some(&(oi, lh, fh)) = overrides.get(ov_idx)
+                    && oi as usize == vis_idx
+                {
+                    ov_idx += 1;
+                    (lh, fh)
+                } else {
+                    ((rows as f64 * f64::from(default_h)) as f32, default_h)
+                };
+                let (row_y, line_h, _) = push_line_row_ys(rows, raw_lh, raw_fh, line_px, &mut cursor_y, None);
                 if active_vis == Some(vis_idx) {
                     active_y = row_y;
                     active_h = line_h;
@@ -268,7 +287,7 @@ impl GutterPlan {
                 line_px,
                 row_to_source_line: Vec::new(),
                 row_ys: Vec::new(),
-                total_height: cursor_y,
+                total_height: cursor_y as f32,
                 aligned_lines: Vec::new(),
                 collapsed_fold_ends: Vec::new(),
             };
@@ -285,25 +304,31 @@ impl GutterPlan {
         );
         let mut gutter_text = String::with_capacity(vis_count.saturating_mul(digits + 1));
         let mut fold_markers = Vec::with_capacity(folds.map_or(0, |f| f.ranges().len()));
-        let total_rows: usize = line_metrics.iter().map(|m| (m.visual_rows as usize).max(1)).sum();
-        let has_inflated = line_px.is_finite()
-            && line_px > 0.0
-            && line_metrics.iter().any(|m| {
-                let r = (m.visual_rows as usize).max(1);
-                m.line_height > r as f32 * line_px + 0.25 || m.first_subrow_height > line_px + 0.25
-            });
+        let total_rows = line_metrics.total_rows();
+        let has_inflated = line_metrics.has_inflated(line_px);
         let mut row_to_source_line = Vec::with_capacity(total_rows);
         let mut row_ys = Vec::with_capacity(total_rows);
         let mut aligned_lines = if has_inflated { Vec::with_capacity(vis_count) } else { Vec::new() };
         let mut collapsed_fold_ends = Vec::new();
         let mut active_num_range = 0..0;
-        let mut cursor_y = 0.0f32;
+        let mut cursor_y = 0.0f64;
         let mut active_y = 0.0f32;
         let mut active_h = line_px;
+        let mut ov_idx = 0usize;
 
-        for (vis_idx, &m) in line_metrics.iter().enumerate() {
+        for vis_idx in 0..line_metrics.line_count() {
             let src_line = vis_sources.as_ref().and_then(|v| v.get(vis_idx).copied()).unwrap_or(vis_idx);
-            let (rows, row_y, line_h, first_subrow_h) = push_line_row_ys(m, line_px, &mut cursor_y, Some(&mut row_ys));
+            let rows = line_metrics.visual_rows(vis_idx);
+            let (raw_lh, raw_fh) = if let Some(&(oi, lh, fh)) = overrides.get(ov_idx)
+                && oi as usize == vis_idx
+            {
+                ov_idx += 1;
+                (lh, fh)
+            } else {
+                ((rows as f64 * f64::from(default_h)) as f32, default_h)
+            };
+            let (row_y, line_h, first_subrow_h) =
+                push_line_row_ys(rows, raw_lh, raw_fh, line_px, &mut cursor_y, Some(&mut row_ys));
             let is_active = active_vis == Some(vis_idx);
             if is_active {
                 active_y = row_y;
@@ -367,7 +392,7 @@ impl GutterPlan {
             line_px,
             row_to_source_line,
             row_ys,
-            total_height: cursor_y,
+            total_height: cursor_y as f32,
             aligned_lines,
             collapsed_fold_ends,
         }

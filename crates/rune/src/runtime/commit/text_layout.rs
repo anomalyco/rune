@@ -125,12 +125,11 @@ pub(in crate::runtime) fn text_extent(inset: [f32; 4], spec: &TextSpec, layout: 
 fn layout_wrap_width(flow: TextFlow<'_>) -> Option<f32> {
     let valid = |w: f32| w.is_finite() && w > 0.0 && w < 1e6;
     match flow {
-        TextFlow::Single(l) => l.get(0).map(|ln| ln.metrics().inline_max_coord).filter(|&w| valid(w)),
+        TextFlow::Single(l) => Some(l.layout_max_advance()).filter(|&w| valid(w)),
         TextFlow::Paragraphs(p) => p
             .paragraphs
             .iter()
-            .find_map(|q| q.layout.get(0).map(|ln| ln.metrics().inline_max_coord))
-            .filter(|&w| valid(w)),
+            .find_map(|q| Some(q.layout.layout_max_advance()).filter(|&w| valid(w))),
         TextFlow::Columns(_) | TextFlow::Custom(_) => None,
     }
 }
