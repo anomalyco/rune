@@ -3906,36 +3906,37 @@ index 7be2e59..c9d87e0 100644
 +            // Rune (vendor/accesskit_macos.patch): never touch non-Send Rc/Weak/RefCell ivars
 +            // if AppKit dispatches this Objective-C selector off the main thread.
 +            if !self.on_main_thread() {
-+                return false;
++                false
++            } else {
++                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
++                    let ivars = self.ivars();
++                    let Some(context) = ivars.context.upgrade() else {
++                        return false;
++                    };
++                    // Rune (vendor/accesskit_macos.patch): record external custom-action activity.
++                    crate::subclass::note_ax_query(&context.last_ax_query_ms);
++                    let tree = context.tree.borrow();
++                    let state = tree.state();
++                    let Some(node) = state.node_by_id(ivars.node_id) else {
++                        return false;
++                    };
++                    if !node.supports_action(Action::CustomAction, &filter) {
++                        return false;
++                    }
++                    let Some((target_node, target_tree)) = state.locate_node(node.id()) else {
++                        return false;
++                    };
++                    drop(tree);
++                    context.do_action(ActionRequest {
++                        action: Action::CustomAction,
++                        target_tree,
++                        target_node,
++                        data: Some(ActionData::CustomAction(ivars.action_id)),
++                    });
++                    true
++                }))
++                .unwrap_or(false)
 +            }
-+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-+                let ivars = self.ivars();
-+                let Some(context) = ivars.context.upgrade() else {
-+                    return false;
-+                };
-+                // Rune (vendor/accesskit_macos.patch): record external custom-action activity.
-+                crate::subclass::note_ax_query(&context.last_ax_query_ms);
-+                let tree = context.tree.borrow();
-+                let state = tree.state();
-+                let Some(node) = state.node_by_id(ivars.node_id) else {
-+                    return false;
-+                };
-+                if !node.supports_action(Action::CustomAction, &filter) {
-+                    return false;
-+                }
-+                let Some((target_node, target_tree)) = state.locate_node(node.id()) else {
-+                    return false;
-+                };
-+                drop(tree);
-+                context.do_action(ActionRequest {
-+                    action: Action::CustomAction,
-+                    target_tree,
-+                    target_node,
-+                    data: Some(ActionData::CustomAction(ivars.action_id)),
-+                });
-+                true
-+            }))
-+            .unwrap_or(false)
 +        }
 +    }
 +);
