@@ -128,7 +128,7 @@ impl FrameHost for WindowFrame<'_> {
             let vendor = self.host.gpu.as_ref().map_or(0, |(g, _)| g.adapter.get_info().vendor);
             let transparent = self.host.options.transparent;
             let restore_opaque = self.host.win.as_mut().is_some_and(|w| {
-                let inputs = crate::window::win32::under_alpha::UnderAlphaInputs {
+                let inputs = crate::window::win32::alpha::UnderAlphaInputs {
                     has_under: false,
                     has_handover: w.native.mode.handover().is_some(),
                     rebinding: matches!(
@@ -494,7 +494,7 @@ impl FrameHost for WindowFrame<'_> {
         }
         #[cfg(target_os = "windows")]
         {
-            let suppress = crate::window::win32::under_alpha::should_suppress_under_punch(
+            let suppress = crate::window::win32::alpha::should_suppress_under_punch(
                 l.native.mode.handover().is_some(),
                 l.config.alpha_mode == wgpu::CompositeAlphaMode::PreMultiplied,
                 l.native.under_alpha.is_refused(),

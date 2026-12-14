@@ -2,16 +2,7 @@
 //! layout helpers shared across platform hosts.
 
 use std::fmt;
-use std::rc::Weak;
-#[cfg(any(
-    target_os = "macos",
-    target_os = "ios",
-    target_os = "windows",
-    target_arch = "wasm32",
-    all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")),
-    test,
-))]
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
 use rune_motion::NodeId;
 
@@ -70,16 +61,7 @@ pub struct NativeViewDraw {
     pub occluders: Vec<Occluder>,
     /// Weak handle to the slot so the frame draw list never extends a dropped
     /// [`NativeView`](super::NativeView)'s lifetime.
-    #[cfg_attr(
-        not(any(
-            target_os = "macos",
-            target_os = "ios",
-            target_os = "windows",
-            target_arch = "wasm32",
-            all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")),
-        )),
-        allow(dead_code)
-    )]
+    #[allow(dead_code)]
     pub(crate) weak: Weak<NativeViewInner>,
     /// Start index in `RuntimeCore::instances` of the 3-instance `BlendMode::DstOut` hole punch
     /// emitted for a root-pass [`NativeViewPlacement::Under`] draw, used to neutralize earlier
@@ -116,7 +98,7 @@ impl NativeViewDraw {
 
     /// Compact fingerprint for idle-frame comparison (`window::surface::Presented`) without
     /// retaining any reference to the [`NativeView`](super::NativeView) allocation.
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[allow(dead_code)]
     #[inline]
     pub(crate) fn stamp(&self) -> NativeViewStamp {
         NativeViewStamp {
@@ -136,14 +118,6 @@ impl NativeViewDraw {
 
     /// Upgrades the slot if at least one strong [`NativeView`](super::NativeView) clone is still
     /// alive.
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "windows",
-        target_arch = "wasm32",
-        all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")),
-        test,
-    ))]
     #[allow(dead_code)]
     #[inline]
     pub(crate) fn upgrade_inner(&self) -> Option<Rc<NativeViewInner>> {
@@ -187,7 +161,7 @@ impl fmt::Debug for NativeViewDraw {
 
 /// Snapshot of a [`NativeViewDraw`] stored by `window::surface::Presented` so resting frames
 /// never pin `NativeView` allocations and still detect every geometry, occlusion, or state change.
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct NativeViewStamp {
     pub(crate) id: NodeId,
@@ -208,16 +182,7 @@ pub(crate) struct NativeViewStamp {
 /// `NativeViewDraw` rects, clips, and radii are in physical device pixels while `NSView`/`UIView`
 /// frames live in window points, so this uses `window_scale()` rather than `env.scale`
 /// (`window_scale * zoom`).
-#[cfg_attr(
-    not(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "windows",
-        target_arch = "wasm32",
-        all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")),
-    )),
-    allow(dead_code)
-)]
+#[allow(dead_code)]
 #[inline]
 pub(crate) fn present_draws(rt: &crate::runtime::RuntimeCore) -> (&[NativeViewDraw], f32) {
     (rt.native_views(), rt.window_scale())
@@ -227,10 +192,7 @@ pub(crate) fn present_draws(rt: &crate::runtime::RuntimeCore) -> (&[NativeViewDr
 /// - `clip_frame`: outer clipping container frame in the host view's top-left point coordinates;
 /// - `inner_frame`: inner container frame relative to `clip_frame`, preserving the full unclipped
 ///   width/height so scrolled subviews are clipped rather than resized.
-#[cfg_attr(
-    not(any(target_os = "macos", target_os = "ios", target_arch = "wasm32", test)),
-    allow(dead_code)
-)]
+#[allow(dead_code)]
 #[inline]
 pub(crate) fn clip_and_inner_frames(rect: [f64; 4], clip: Option<[f64; 4]>) -> ([f64; 4], [f64; 4]) {
     match clip {
@@ -287,17 +249,7 @@ impl AppliedState {
 
 /// Deduplicates `draws` by [`NativeViewId`] in painter's order (last draw wins if the same slot
 /// appears twice in one frame), preserving relative z-order of each winner.
-#[cfg_attr(
-    not(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "windows",
-        target_arch = "wasm32",
-        all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")),
-        test,
-    )),
-    allow(dead_code)
-)]
+#[allow(dead_code)]
 pub(crate) fn dedup_last_indices(draws: &[NativeViewDraw]) -> Vec<usize> {
     let mut out = Vec::with_capacity(draws.len());
     for (idx, draw) in draws.iter().enumerate() {

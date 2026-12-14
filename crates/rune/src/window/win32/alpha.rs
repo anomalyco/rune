@@ -40,7 +40,8 @@ pub(crate) const fn should_suppress_under_punch(
     !has_handover || !is_premultiplied || refused
 }
 
-/// Snapshot of window surface and draw state passed to [`WinUnderAlpha::observe`].
+/// Snapshot of window surface and draw state passed to [`WinUnderAlpha::observe`] and
+/// [`WinUnderAlpha::poll_opaque_restore`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct UnderAlphaInputs {
     /// Whether the latest frame contains at least one [`NativeViewPlacement::Under`] draw.
@@ -71,8 +72,9 @@ pub(crate) enum UnderAlphaAction {
     DeferUntilHanded,
     /// Upgrade the swap chain to `CompositeAlphaMode::PreMultiplied` via `Host::rebind_alpha(true)`.
     UpgradeToPremultiplied,
-    /// Cooldown elapsed with no active under-host or external holder; restore
-    /// `CompositeAlphaMode::Opaque` via `Host::rebind_alpha(false)`.
+    /// Cooldown elapsed with no active under-host or external holder; keep `Cooldown` latched and
+    /// request a redraw so `WindowFrame::gate` restores `CompositeAlphaMode::Opaque` before
+    /// acquiring the next drawable.
     RestoreOpaque,
 }
 
@@ -127,6 +129,11 @@ impl WinUnderAlpha {
     }
 
     /// Advances the state machine after stepping a GPU frame on Windows.
+    ///
+    /// When `Cooldown` elapses during post-step observation, this keeps `Cooldown` latched and
+    /// returns [`UnderAlphaAction::RestoreOpaque`] (requesting a follow-up redraw) so
+    /// [`Self::poll_opaque_restore`] in `WindowFrame::gate` executes `rebind_alpha(false)` before
+    /// acquiring the next drawable instead of losing the restore transition.
     pub(crate) fn observe(&mut self, inputs: UnderAlphaInputs) -> UnderAlphaAction {
         if !inputs.has_handover {
             if !matches!(*self, Self::Refused) {
@@ -174,8 +181,8 @@ impl WinUnderAlpha {
                 if inputs.rebinding {
                     return UnderAlphaAction::DeferUntilHanded;
                 }
-                *self = Self::Opaque;
                 if inputs.external_premultiplied {
+                    *self = Self::Opaque;
                     UnderAlphaAction::None
                 } else {
                     UnderAlphaAction::RestoreOpaque
@@ -215,5 +222,5 @@ impl WinUnderAlpha {
 }
 
 #[cfg(test)]
-#[path = "under_alpha_tests.rs"]
+#[path = "alpha_tests.rs"]
 mod tests;

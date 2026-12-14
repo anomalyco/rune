@@ -263,6 +263,8 @@ pub(in crate::window::host) fn submit_and_present_window(
         }
     }
     #[cfg(target_os = "windows")]
+    let mut under_dcomp_dirty = false;
+    #[cfg(target_os = "windows")]
     {
         let (nv_draws, _) = crate::native_view::present_draws(host.app.rt());
         let nv_key = (l.window.id(), l.swap_generation());
@@ -271,9 +273,12 @@ pub(in crate::window::host) fn submit_and_present_window(
             && let Some(hwnd) = crate::platform::win32::hwnd(&l.window)
         {
             let native = &mut l.native;
-            native
-                .native_views
-                .sync_with_handover(hwnd, nv_draws, native.mode.handover());
+            under_dcomp_dirty = native.native_views.sync_with_handover(
+                hwnd,
+                nv_draws,
+                native.mode.handover(),
+                true,
+            );
             let empty_after =
                 nv_draws.is_empty() && !native.native_views.has_active_under_visuals();
             record_native_views_synced(nv_key, empty_after);
@@ -345,6 +350,7 @@ pub(in crate::window::host) fn submit_and_present_window(
         )
         && let handover::SurfaceMode::Rebinding { handover } = std::mem::take(&mut l.native.mode)
     {
+        under_dcomp_dirty = false;
         if let Err(error) = handover.commit() {
             let msg = format!("the window's new swap chain couldn't take over: {error}");
             terminal_commit_error = crate::window::host::create::handle_rebind_commit_failure(
@@ -363,6 +369,13 @@ pub(in crate::window::host) fn submit_and_present_window(
         } else {
             l.native.mode = handover::SurfaceMode::Handed { handover };
         }
+    }
+    #[cfg(target_os = "windows")]
+    if under_dcomp_dirty
+        && !matches!(l.native.mode, handover::SurfaceMode::Rebinding { .. })
+        && let Some(handover) = l.native.mode.handover()
+    {
+        handover.commit().ok();
     }
     // Synchronized drag resize exit (`RUNE_RESIZE_SYNC=1`): once this normal flip-model frame
     // finishes on the GPU, re-attach DirectComposition and free drag resources.

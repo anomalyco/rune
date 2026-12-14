@@ -211,42 +211,47 @@ mod host {
         /// Synchronizes hosted Win32 child `HWND`s inside `parent` without a DirectComposition
         /// handover (CPU-boot frames, plain HWND swap chains, and tests).
         pub(crate) fn sync(&mut self, parent: HWND, draws: &[NativeViewDraw]) {
-            self.sync_with_handover(parent, draws, None);
+            let _ = self.sync_with_handover(parent, draws, None, false);
         }
 
         /// Synchronizes both DirectComposition `Under` visuals (when `handover` is present) and
         /// hosted Win32 child `HWND`s (`Above`) inside `parent` to match `draws` in physical
         /// pixels, batching clip placement, show, and Z-order updates via `DeferWindowPos`.
+        ///
+        /// When `defer_dcomp_commit` is `true`, leaves DirectComposition changes uncommitted and
+        /// returns `true` if `handover.commit()` is owed after `queue.present()` (so replacement
+        /// swap chains in `SurfaceMode::Rebinding` commit once post-present with zero flash).
         pub(crate) fn sync_with_handover(
             &mut self,
             parent: HWND,
             draws: &[NativeViewDraw],
             handover: Option<&Handover>,
-        ) {
+            defer_dcomp_commit: bool,
+        ) -> bool {
             if !is_live_hwnd(parent) {
                 self.under.clear(handover);
                 self.detach_all();
-                return;
+                return false;
             }
             if self.parent.is_some_and(|p| p != parent) {
                 self.under.clear(handover);
                 self.detach_all();
             }
-            self.under.sync(draws, handover);
+            let dcomp_dirty = self.under.sync(draws, handover, defer_dcomp_commit);
             self.tracked.retain(|t| t.weak.strong_count() > 0);
             let winners = dedup_last_indices(draws);
             let has_above = winners
                 .iter()
                 .any(|&idx| draws[idx].placement == NativeViewPlacement::Above);
             if !has_above && self.shown.is_empty() {
-                return;
+                return dcomp_dirty;
             }
             if self.parent == Some(parent)
                 && shown_matches_win_draws(&self.shown, draws)
                 && !self.needs_reparent_or_prune(parent, draws)
                 && !self.has_pending_clip_region()
             {
-                return;
+                return dcomp_dirty;
             }
 
             let mut needs_reclaim = false;
@@ -264,7 +269,7 @@ mod host {
                     self.dispatch.schedule_reclaim_if_idle(None);
                 }
                 self.shown.clear();
-                return;
+                return dcomp_dirty;
             }
 
             self.ensure_hooks(parent);
@@ -393,6 +398,7 @@ mod host {
                 self.dispatch.schedule_reclaim_if_idle(None);
             }
             self.shown = next_shown;
+            dcomp_dirty
         }
 
         /// Detaches every tracked clip wrapper back to its hidden parking window (without

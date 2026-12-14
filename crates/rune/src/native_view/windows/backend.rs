@@ -249,6 +249,14 @@ impl Backend {
         self.dcomp_gen.set(0);
     }
 
+    /// Clears the DirectComposition binding only if its current generation equals `expected_gen`,
+    /// so tearing down an old window's host never wipes a newer binding after reparenting.
+    pub(super) fn clear_dcomp_binding_if_gen(&self, expected_gen: u64) {
+        if expected_gen != 0 && self.dcomp_gen.get() == expected_gen {
+            self.clear_dcomp_binding();
+        }
+    }
+
     pub(crate) fn has_subviews(&self) -> bool {
         if !self.is_backed() {
             return false;

@@ -211,7 +211,7 @@ pub(in crate::window) struct Native {
     pub(in crate::window) native_views: crate::native_view::windows::NativeViews,
     /// Dynamic `CompositeAlphaMode::PreMultiplied` state for `El::native_view_under` on opaque
     /// DirectComposition windows.
-    pub(in crate::window) under_alpha: crate::window::win32::under_alpha::WinUnderAlpha,
+    pub(in crate::window) under_alpha: crate::window::win32::alpha::WinUnderAlpha,
     /// Playing clips shown on their own layer under the UI (`video_layer`). Declared before
     /// `mode` so child `IDCompositionVisual` handles drop before `Handover` drops.
     #[cfg(feature = "media")]

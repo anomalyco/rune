@@ -285,13 +285,13 @@ impl CpuFrameBackend for Win32CpuFrame {
             },
             |_, _, _| {},
         );
-        let has_under = crate::window::win32::under_alpha::draws_need_under_alpha(rt.native_views());
+        let has_under = crate::window::win32::alpha::draws_need_under_alpha(rt.native_views());
         match outcome {
             CpuPaintOutcome::Exact(plan) => {
                 cpu.last_frame = CpuLastFrame::Exact;
                 cpu.presenter
                     .note_back_painted(!plan.present_rects.is_empty() || plan.blit.is_some());
-                if !handing_over && !matches!(mode, CpuFirst::Only) && has_under {
+                if !handing_over && !matches!(mode, crate::window::CpuFirst::Only) && has_under {
                     host.start_gpu_probe_hardware_only(first_frame_ready);
                 }
                 RenderPrep::Ready(Some(plan))

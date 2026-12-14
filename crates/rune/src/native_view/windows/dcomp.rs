@@ -13,14 +13,16 @@
 //!   [`NativeView::dcomp_visual`](super::super::NativeView::dcomp_visual).
 //!
 //! Unmounted slots are detached from `Handover`'s root (parked) while retaining their
-//! `container_visual` and [`NativeView::dcomp_generation`](super::super::NativeView::dcomp_generation)
+//! `container_visual` and monotonic per-visual [`NativeView::dcomp_generation`](super::super::NativeView::dcomp_generation)
 //! so embedders such as WebView2 survive conditional unmounts and modal overlays without recreating
 //! their composition tree. Device loss, `Handover` generation change, `handover == None`, or window
-//! close clears every visual and resets every slot's binding to `None` / `0`.
+//! close clears every visual and resets only bindings matching that visual's generation so
+//! reparenting across windows never clobbers a newer host's binding.
 
 #![allow(unsafe_code)]
 
 use std::rc::Weak;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use windows::Win32::Graphics::DirectComposition::{
     DCOMPOSITION_BORDER_MODE_SOFT, IDCompositionDevice, IDCompositionEffectGroup,
@@ -33,9 +35,18 @@ use crate::platform::win32::dcomp_handover::Handover;
 use super::super::{NativeViewDraw, NativeViewId, NativeViewInner};
 use super::plan::{DcompUnderState, dcomp_needs_opacity_effect, dcomp_under_plan_from_draws};
 
+static NEXT_DCOMP_GEN: AtomicU64 = AtomicU64::new(1);
+
+#[inline]
+fn next_dcomp_gen() -> u64 {
+    NEXT_DCOMP_GEN.fetch_add(1, Ordering::Relaxed)
+}
+
 struct UnderSlot {
     id: NativeViewId,
     weak: Weak<NativeViewInner>,
+    /// Monotonic process-unique generation allocated when `container_visual` was created.
+    bound_gen: u64,
     clip_visual: IDCompositionVisual,
     outer_clip: IDCompositionRectangleClip,
     container_visual: IDCompositionVisual,
@@ -49,7 +60,7 @@ struct UnderSlot {
 /// slots attached beneath [`Handover`]'s UI swap-chain visual.
 #[derive(Default)]
 pub(crate) struct UnderVisualHost {
-    generation: u64,
+    handover_generation: u64,
     slots: Vec<UnderSlot>,
     shown_order: Vec<NativeViewId>,
 }
@@ -61,10 +72,11 @@ impl UnderVisualHost {
         !self.shown_order.is_empty()
     }
 
-    /// Removes all attached under-visuals from `handover` (when supplied and valid), clears every
-    /// tracked slot's DirectComposition binding, and releases all COM objects owned by this host.
+    /// Removes all attached under-visuals from `handover` (when supplied and valid), clears each
+    /// tracked slot's DirectComposition binding only if its generation still matches this host's
+    /// slot, and releases all COM objects owned by this host.
     pub(crate) fn clear(&mut self, handover: Option<&Handover>) {
-        if self.slots.is_empty() && self.shown_order.is_empty() && self.generation == 0 {
+        if self.slots.is_empty() && self.shown_order.is_empty() && self.handover_generation == 0 {
             return;
         }
         let valid_handover = handover.filter(|h| h.is_device_valid());
@@ -81,11 +93,11 @@ impl UnderVisualHost {
                 slot.clip_visual.RemoveAllVisuals().ok();
             }
             if let Some(inner) = slot.weak.upgrade() {
-                inner.backend.clear_dcomp_binding();
+                inner.backend.clear_dcomp_binding_if_gen(slot.bound_gen);
             }
         }
         self.shown_order.clear();
-        self.generation = 0;
+        self.handover_generation = 0;
         if removed_any
             && let Some(h) = valid_handover
         {
@@ -94,18 +106,29 @@ impl UnderVisualHost {
     }
 
     /// Synchronizes DirectComposition under-visuals to match the `Under` entries in `draws`,
-    /// preserving back-to-front painter's Z-order beneath `handover`'s UI visual in a single commit.
-    pub(crate) fn sync(&mut self, draws: &[NativeViewDraw], handover: Option<&Handover>) {
+    /// preserving back-to-front painter's Z-order beneath `handover`'s UI visual.
+    ///
+    /// When `defer_commit` is `true`, leaves uncommitted DirectComposition mutations batched on
+    /// `handover` and returns `true` if any change was made so the caller can commit after
+    /// `queue.present()` (merging cleanly with `SurfaceMode::Rebinding`'s commit to avoid
+    /// pre-present flashes). When `defer_commit` is `false`, commits immediately and returns
+    /// `false`.
+    pub(crate) fn sync(
+        &mut self,
+        draws: &[NativeViewDraw],
+        handover: Option<&Handover>,
+        defer_commit: bool,
+    ) -> bool {
         let Some(handover) = handover else {
             self.clear(None);
-            return;
+            return false;
         };
         if !handover.is_device_valid() {
             self.clear(None);
-            return;
+            return false;
         }
-        let generation = handover.generation();
-        if self.generation != 0 && self.generation != generation {
+        let handover_gen = handover.generation();
+        if self.handover_generation != 0 && self.handover_generation != handover_gen {
             self.clear(None);
         }
 
@@ -113,17 +136,14 @@ impl UnderVisualHost {
         let plan = dcomp_under_plan_from_draws(draws);
 
         if plan.is_empty() && self.shown_order.is_empty() {
-            if dirty {
-                handover.commit().ok();
-            }
-            return;
+            return finish_commit(handover, dirty, defer_commit);
         }
 
-        if !dirty && self.matches_plan(&plan, generation) {
-            return;
+        if !dirty && self.matches_plan(&plan, handover_gen) {
+            return false;
         }
 
-        self.generation = generation;
+        self.handover_generation = handover_gen;
         let device = handover.device();
         let device_raw = handover.device_raw();
         let mut next_order = Vec::with_capacity(plan.len());
@@ -144,7 +164,7 @@ impl UnderVisualHost {
                 if !inner.backend.set_dcomp_binding(
                     slot.container_visual.as_raw(),
                     device_raw,
-                    generation,
+                    slot.bound_gen,
                 ) {
                     continue;
                 }
@@ -153,11 +173,11 @@ impl UnderVisualHost {
             };
 
             let slot = &mut self.slots[slot_idx];
-            if inner.backend.dcomp_generation() != generation
+            if inner.backend.dcomp_generation() != slot.bound_gen
                 && !inner.backend.set_dcomp_binding(
                     slot.container_visual.as_raw(),
                     device_raw,
-                    generation,
+                    slot.bound_gen,
                 )
             {
                 continue;
@@ -174,7 +194,7 @@ impl UnderVisualHost {
         }
 
         // Park previously attached slots absent from this frame's `Under` plan while keeping their
-        // `container_visual` and `dcomp_generation` alive across conditional unmounts and modals.
+        // `container_visual` and `bound_gen` alive across conditional unmounts and modals.
         for slot in &mut self.slots {
             if slot.attached && !next_order.contains(&slot.id) {
                 handover.remove(&slot.clip_visual);
@@ -217,9 +237,7 @@ impl UnderVisualHost {
             dirty = true;
         }
 
-        if dirty {
-            handover.commit().ok();
-        }
+        finish_commit(handover, dirty, defer_commit)
     }
 
     fn prune_dead_slots(&mut self, handover: &Handover) -> bool {
@@ -244,8 +262,8 @@ impl UnderVisualHost {
         removed
     }
 
-    fn matches_plan(&self, plan: &[DcompUnderState], generation: u64) -> bool {
-        if self.generation != generation || self.shown_order.len() != plan.len() {
+    fn matches_plan(&self, plan: &[DcompUnderState], handover_gen: u64) -> bool {
+        if self.handover_generation != handover_gen || self.shown_order.len() != plan.len() {
             return false;
         }
         plan.iter().zip(&self.shown_order).all(|(state, shown_id)| {
@@ -256,7 +274,7 @@ impl UnderVisualHost {
                         && slot
                             .weak
                             .upgrade()
-                            .is_some_and(|inner| inner.backend.dcomp_generation() == generation)
+                            .is_some_and(|inner| inner.backend.dcomp_generation() == slot.bound_gen)
                 })
         })
     }
@@ -266,6 +284,18 @@ impl Drop for UnderVisualHost {
     fn drop(&mut self) {
         self.clear(None);
     }
+}
+
+#[inline]
+fn finish_commit(handover: &Handover, dirty: bool, defer_commit: bool) -> bool {
+    if !dirty {
+        return false;
+    }
+    if defer_commit {
+        return true;
+    }
+    handover.commit().ok();
+    false
 }
 
 fn create_slot(
@@ -287,6 +317,7 @@ fn create_slot(
         Ok(UnderSlot {
             id,
             weak,
+            bound_gen: next_dcomp_gen(),
             clip_visual,
             outer_clip,
             container_visual,

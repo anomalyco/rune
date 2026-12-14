@@ -101,14 +101,14 @@ impl WindowFrame<'_> {
         #[cfg(target_os = "windows")]
         if !self.state.under_alpha_checked {
             self.state.under_alpha_checked = true;
-            let has_under = crate::window::win32::under_alpha::draws_need_under_alpha(
+            let has_under = crate::window::win32::alpha::draws_need_under_alpha(
                 self.host.app.rt().native_views(),
             );
             let vendor = self.host.gpu.as_ref().map_or(0, |(g, _)| g.adapter.get_info().vendor);
             let transparent = self.host.options.transparent;
             let now = self.state.now.unwrap_or_else(crate::time::now);
             if let Some(l) = self.host.win.as_mut() {
-                let inputs = crate::window::win32::under_alpha::UnderAlphaInputs {
+                let inputs = crate::window::win32::alpha::UnderAlphaInputs {
                     has_under,
                     has_handover: l.native.mode.handover().is_some(),
                     rebinding: matches!(
@@ -133,14 +133,14 @@ impl WindowFrame<'_> {
                     inputs.fixed_premultiplied || l.native.under_alpha.is_holding_premultiplied(),
                 );
                 match action {
-                    crate::window::win32::under_alpha::UnderAlphaAction::UpgradeToPremultiplied => {
+                    crate::window::win32::alpha::UnderAlphaAction::UpgradeToPremultiplied => {
                         return PostStepCheck::Reacquire(ReacquireReason::NativeMaterials);
                     }
-                    crate::window::win32::under_alpha::UnderAlphaAction::DeferUntilHanded => {
+                    crate::window::win32::alpha::UnderAlphaAction::DeferUntilHanded
+                    | crate::window::win32::alpha::UnderAlphaAction::RestoreOpaque => {
                         l.request_redraw();
                     }
-                    crate::window::win32::under_alpha::UnderAlphaAction::None
-                    | crate::window::win32::under_alpha::UnderAlphaAction::RestoreOpaque => {}
+                    crate::window::win32::alpha::UnderAlphaAction::None => {}
                 }
             }
         }
@@ -206,7 +206,7 @@ impl WindowFrame<'_> {
                     let needs_upgrade = self.host.win.as_ref().is_some_and(|l| {
                         matches!(
                             l.native.under_alpha,
-                            crate::window::win32::under_alpha::WinUnderAlpha::Active
+                            crate::window::win32::alpha::WinUnderAlpha::Active
                         ) && l.config.alpha_mode != wgpu::CompositeAlphaMode::PreMultiplied
                             && l.native.mode.handover().is_some()
                     });
@@ -239,7 +239,7 @@ impl WindowFrame<'_> {
                                 base || l.native.under_alpha.is_holding_premultiplied(),
                             );
                         }
-                        let suppress = crate::window::win32::under_alpha::should_suppress_under_punch(
+                        let suppress = crate::window::win32::alpha::should_suppress_under_punch(
                             l.native.mode.handover().is_some(),
                             l.config.alpha_mode == wgpu::CompositeAlphaMode::PreMultiplied,
                             l.native.under_alpha.is_refused(),

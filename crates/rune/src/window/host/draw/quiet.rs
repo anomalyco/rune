@@ -341,7 +341,7 @@ impl WindowFrame<'_> {
             }
             #[cfg(target_os = "windows")]
             {
-                let suppress = crate::window::win32::under_alpha::should_suppress_under_punch(
+                let suppress = crate::window::win32::alpha::should_suppress_under_punch(
                     l.native.mode.handover().is_some(),
                     l.config.alpha_mode == wgpu::CompositeAlphaMode::PreMultiplied,
                     l.native.under_alpha.is_refused(),

@@ -173,3 +173,22 @@ fn external_video_layer_arbitration_and_refusal_recovery() {
     assert_eq!(state.observe(inp), UnderAlphaAction::None);
     assert_eq!(state, WinUnderAlpha::Opaque);
 }
+
+#[test]
+fn observe_after_cooldown_preserves_pending_restore_for_gate() {
+    let t0 = crate::time::now();
+    let mut state = WinUnderAlpha::Cooldown { since: t0 };
+    let mut inp = inputs_at(t0 + OPAQUE_AFTER);
+    inp.is_premultiplied = true;
+
+    // Post-step observe detects the expired cooldown and requests a redraw WITHOUT discarding
+    // the latched Cooldown state before WindowFrame::gate runs rebind_alpha(false).
+    assert_eq!(state.observe(inp), UnderAlphaAction::RestoreOpaque);
+    assert_eq!(state, WinUnderAlpha::Cooldown { since: t0 });
+    assert!(state.opaque_due(t0 + OPAQUE_AFTER));
+    assert_eq!(state.opaque_deadline(), Some(t0 + OPAQUE_AFTER));
+
+    // Next frame's gate consumes the latched Cooldown and triggers rebind_alpha(false).
+    assert!(state.poll_opaque_restore(inp));
+    assert_eq!(state, WinUnderAlpha::Opaque);
+}

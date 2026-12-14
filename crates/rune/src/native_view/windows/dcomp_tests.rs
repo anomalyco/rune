@@ -121,28 +121,31 @@ fn dcomp_under_visual_lifecycle_parking_generation_rotation_and_switch() {
     assert_eq!(rt.native_views().len(), 1);
     assert_eq!(rt.native_views()[0].placement, NativeViewPlacement::Under);
 
-    host.sync_with_handover(parent.hwnd(), rt.native_views(), Some(&handover1));
+    assert!(!host.sync_with_handover(parent.hwnd(), rt.native_views(), Some(&handover1), false));
     let vis1 = slot.dcomp_visual().expect("dcomp_visual bound on first sync");
+    let gen1 = slot.dcomp_generation();
+    assert_ne!(gen1, 0);
     assert_eq!(slot.dcomp_device(), Some(handover1.device_raw()));
-    assert_eq!(slot.dcomp_generation(), handover1.generation());
     assert!(slot.in_window());
     assert!(host.has_active_under_visuals());
 
-    // Applying translucent opacity exercises the lazy IDCompositionEffectGroup path.
+    // Applying translucent opacity with defer_commit=true reports dirty without committing early.
     rt.state.opacity = 0.5;
     rt.invalidate();
     rt.frame(0.0);
-    host.sync_with_handover(parent.hwnd(), rt.native_views(), Some(&handover1));
+    assert!(host.sync_with_handover(parent.hwnd(), rt.native_views(), Some(&handover1), true));
+    handover1.commit().ok();
     assert_eq!(slot.dcomp_visual(), Some(vis1));
+    assert_eq!(slot.dcomp_generation(), gen1);
 
     // Unmounting parks the clip visual while keeping container_visual and dcomp_generation alive.
     rt.state.mounted = false;
     rt.invalidate();
     rt.frame(0.0);
-    host.sync_with_handover(parent.hwnd(), rt.native_views(), Some(&handover1));
+    assert!(!host.sync_with_handover(parent.hwnd(), rt.native_views(), Some(&handover1), false));
     assert!(!host.has_active_under_visuals());
     assert_eq!(slot.dcomp_visual(), Some(vis1));
-    assert_eq!(slot.dcomp_generation(), handover1.generation());
+    assert_eq!(slot.dcomp_generation(), gen1);
     assert!(slot.in_window());
 
     // Re-mounting reuses the same container_visual and generation.
@@ -150,17 +153,17 @@ fn dcomp_under_visual_lifecycle_parking_generation_rotation_and_switch() {
     rt.state.opacity = 1.0;
     rt.invalidate();
     rt.frame(0.0);
-    host.sync_with_handover(parent.hwnd(), rt.native_views(), Some(&handover1));
+    assert!(!host.sync_with_handover(parent.hwnd(), rt.native_views(), Some(&handover1), false));
     assert!(host.has_active_under_visuals());
     assert_eq!(slot.dcomp_visual(), Some(vis1));
-    assert_eq!(slot.dcomp_generation(), handover1.generation());
+    assert_eq!(slot.dcomp_generation(), gen1);
 
     // Switching Under -> Above parks the under-visual and shows the HWND container.
     let clip_hwnd = slot.downgrade().upgrade().unwrap().backend.clip_hwnd();
     rt.state.under = false;
     rt.invalidate();
     rt.frame(0.0);
-    host.sync_with_handover(parent.hwnd(), rt.native_views(), Some(&handover1));
+    assert!(!host.sync_with_handover(parent.hwnd(), rt.native_views(), Some(&handover1), false));
     assert!(!host.has_active_under_visuals());
     // SAFETY: read-only style query on live `clip_hwnd` owned by this thread.
     assert_ne!(unsafe { get_window_long_ptr(clip_hwnd, GWL_STYLE) as u32 & WS_VISIBLE }, 0);
@@ -169,29 +172,43 @@ fn dcomp_under_visual_lifecycle_parking_generation_rotation_and_switch() {
     rt.state.under = true;
     rt.invalidate();
     rt.frame(0.0);
-    host.sync_with_handover(parent.hwnd(), rt.native_views(), Some(&handover1));
+    assert!(!host.sync_with_handover(parent.hwnd(), rt.native_views(), Some(&handover1), false));
     assert!(host.has_active_under_visuals());
     // SAFETY: read-only style query on live `clip_hwnd` owned by this thread.
     assert_eq!(unsafe { get_window_long_ptr(clip_hwnd, GWL_STYLE) as u32 & WS_VISIBLE }, 0);
 
-    // Replacing Handover rotates generation and replaces the container visual cleanly.
+    // Clearing and re-syncing on the SAME Handover creates a new visual with a strictly higher gen.
     host.clear_under_visuals(Some(&handover1));
     assert_eq!(slot.dcomp_visual(), None);
     assert_eq!(slot.dcomp_device(), None);
     assert_eq!(slot.dcomp_generation(), 0);
-    drop(handover1);
+    assert!(!host.sync_with_handover(parent.hwnd(), rt.native_views(), Some(&handover1), false));
+    let gen2 = slot.dcomp_generation();
+    assert!(gen2 > gen1, "recreated visual on same handover must advance dcomp_generation");
 
-    let Ok(handover2) = Handover::new(parent.hwnd() as isize) else {
-        return;
-    };
-    host.sync_with_handover(parent.hwnd(), rt.native_views(), Some(&handover2));
-    assert!(slot.dcomp_visual().is_some());
-    assert_eq!(slot.dcomp_generation(), handover2.generation());
+    // Reparenting to a second host and then clearing the old host must never clobber the new binding.
+    let parent2 = TestParent::new();
+    if let Ok(handover2) = Handover::new(parent2.hwnd() as isize) {
+        let mut host2 = NativeViews::default();
+        assert!(!host2.sync_with_handover(parent2.hwnd(), rt.native_views(), Some(&handover2), false));
+        let vis3 = slot.dcomp_visual().expect("reparented visual bound");
+        let gen3 = slot.dcomp_generation();
+        assert!(gen3 > gen2);
 
-    host.detach_all();
-    assert_eq!(slot.dcomp_visual(), None);
-    assert_eq!(slot.dcomp_device(), None);
-    assert_eq!(slot.dcomp_generation(), 0);
+        host.clear_under_visuals(Some(&handover1));
+        assert_eq!(slot.dcomp_visual(), Some(vis3), "clearing old host must not wipe newer binding");
+        assert_eq!(slot.dcomp_generation(), gen3);
+
+        host2.detach_all();
+        assert_eq!(slot.dcomp_visual(), None);
+        assert_eq!(slot.dcomp_device(), None);
+        assert_eq!(slot.dcomp_generation(), 0);
+    } else {
+        host.detach_all();
+        assert_eq!(slot.dcomp_visual(), None);
+        assert_eq!(slot.dcomp_device(), None);
+        assert_eq!(slot.dcomp_generation(), 0);
+    }
 }
 
 #[test]
