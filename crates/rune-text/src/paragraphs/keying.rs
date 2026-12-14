@@ -361,6 +361,8 @@ pub(crate) struct Keyed {
     /// True when every paragraph boundary `y` is an exact integer below `2^24`, so
     /// `f64::from(ps[k].y)` matches the cumulative `f64` sum of `ps[..k]` bit-for-bit.
     pub(super) exact_int_y: bool,
+    pub(super) primary_face: Option<fallback_retain::PrimaryFace>,
+    pub(super) unclean_shaped: u32,
 }
 
 impl Keyed {
@@ -416,6 +418,8 @@ impl Keyed {
             width_top2,
             full_width_top2,
             exact_int_y,
+            primary_face: None,
+            unclean_shaped: 0,
         }
     }
 
@@ -424,6 +428,12 @@ impl Keyed {
         self.width_top2 = width_top2;
         self.full_width_top2 = full_width_top2;
         self.exact_int_y = exact_int_y;
+    }
+
+    #[inline]
+    pub(super) fn set_fallback_summary(&mut self, primary_face: Option<fallback_retain::PrimaryFace>, unclean_shaped: u32) {
+        self.primary_face = primary_face;
+        self.unclean_shaped = unclean_shaped;
     }
 
     /// Refreshes the tracked `TextEdit` revision watermark when a cache hit serves an unchanged

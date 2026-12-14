@@ -400,7 +400,7 @@ impl TextSystem {
         attributes: Attributes,
     ) {
         if self.register_msyh_entries(entries, weights) {
-            self.drop_shaped();
+            self.invalidate_for_system_fallback();
         }
         self.filter_covered_system_cjk(chars, attributes);
     }
@@ -450,7 +450,7 @@ impl TextSystem {
     ) {
         let (changed, added) = self.register_segoe_entries(entries, styles, false);
         if changed {
-            self.drop_shaped();
+            self.invalidate_for_system_fallback();
         }
         if !missing.is_empty() && !added.is_empty() {
             let mut cov = FamilyCoverage::from_ids(added, attributes);
@@ -506,7 +506,7 @@ impl TextSystem {
         };
         if let Some(entries) = try_cached_msyh_entries_in(&fonts_dir, needed) {
             if self.register_msyh_entries(entries, needed) {
-                self.drop_shaped();
+                self.invalidate_for_system_fallback();
             }
             return;
         }
@@ -522,7 +522,7 @@ impl TextSystem {
         }
         let entries = load_msyh_entries_in(&fonts_dir, needed);
         if self.register_msyh_entries(entries, needed) {
-            self.drop_shaped();
+            self.invalidate_for_system_fallback();
         }
     }
 
@@ -545,7 +545,7 @@ impl TextSystem {
         };
         if let Some(entries) = try_cached_segoe_entries_in(&fonts_dir, needed) {
             if self.register_segoe_entries(entries, needed, false).0 {
-                self.drop_shaped();
+                self.invalidate_for_system_fallback();
             }
             return;
         }
@@ -565,7 +565,7 @@ impl TextSystem {
         }
         let entries = load_segoe_entries_in(&fonts_dir, needed);
         if self.register_segoe_entries(entries, needed, false).0 {
-            self.drop_shaped();
+            self.invalidate_for_system_fallback();
         }
     }
 

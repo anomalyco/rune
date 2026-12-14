@@ -114,6 +114,7 @@ impl TextSystem {
     pub fn release_hidden(&mut self) {
         self.release_masks();
         self.shaped_epoch = self.shaped_epoch.wrapping_add(1);
+        self.fallback_chain = (self.shaped_epoch, self.shaped_epoch);
         self.has_unresolved_fallback = false;
         let layout_tracker = layout::cache::LayoutTracker::shared();
         self.layouts = Cache::with_tracker(layout_tracker.clone());

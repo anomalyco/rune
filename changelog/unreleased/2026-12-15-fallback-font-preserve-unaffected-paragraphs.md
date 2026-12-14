@@ -1,0 +1,1 @@
+- **Text fallback layout retention:** Preserve unaffected multiline `ParagraphLayout` paragraphs across additive system fallback font arrivals via a validated fallback-epoch chain, O(1) whole-layout promotion for base-clean documents, and selective in-place refresh of only unclean paragraphs (`#7270`).

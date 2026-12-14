@@ -783,6 +783,7 @@ impl TextSystem {
 }
 
 mod cold;
+pub(crate) use cold::printable_ascii_fully_covered;
 pub(crate) mod prepare;
 
 #[cfg(test)]

@@ -671,7 +671,7 @@ impl TextSystem {
             changed |= self.apply_async_fallback(result);
         }
         if changed {
-            self.drop_shaped();
+            self.invalidate_for_system_fallback();
             self.sync_fonts_gauge();
         }
         changed
