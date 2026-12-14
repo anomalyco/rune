@@ -51,12 +51,52 @@ impl Renderer {
     /// `draw_with_backdrop_load`, or `draw_target_range_with` when slots request a backdrop copy.
     pub fn draw_range_with(&self, pass: &mut wgpu::RenderPass<'_>, format: wgpu::TextureFormat, range: std::ops::Range<u32>, hook: &mut EffectHook<'_>) {
         if range.is_empty() && range.end != self.count { return; }
+        if !self.layers.plan.is_empty() {
+            layers::register_layer_effects();
+        }
         self.submit_uploads();
         self.validate_layer_range(&range);
         let mut active = ActivePass::borrowed(pass);
         self.draw_layer_range(&mut active, format, range, None, &mut |phase, site| {
             if let EffectPhase::Draw(pass) = phase { hook(pass, site); }
         });
+    }
+
+    /// Draws a layer-free range of instances (plus interleaved native surfaces when `media` is
+    /// enabled), stopping at any effect/backdrop-blur slot in `range`.
+    pub(crate) fn draw_plain(
+        &self,
+        pass: &mut ActivePass<'_, '_>,
+        format: wgpu::TextureFormat,
+        range: std::ops::Range<u32>,
+        target: Option<usize>,
+        include_end: bool,
+        hook: &mut EffectBackdropHook<'_>,
+    ) {
+        #[cfg(feature = "media")]
+        {
+            let mut cursor = range.start;
+            if let Some(s) = &self.surfaces {
+                for index in 0..s.len() {
+                    let before = s.before_instance(index);
+                    if before < range.start || before > range.end || (before == range.end && !include_end) {
+                        continue;
+                    }
+                    self.draw_with_effects(pass, format, cursor..before, target, hook);
+                    match target {
+                        None => s.draw_main(pass, index, format, self.layer_blend(target)),
+                        Some(_) => s.draw_isolated(pass, index, format, self.layer_blend(target)),
+                    }
+                    cursor = before;
+                }
+            }
+            self.draw_with_effects(pass, format, cursor..range.end, target, hook);
+        }
+        #[cfg(not(feature = "media"))]
+        {
+            let _ = include_end;
+            self.draw_with_effects(pass, format, range, target, hook);
+        }
     }
 
     /// `draw_instances`, split after each effect slot in `range` so `hook` runs at its place.

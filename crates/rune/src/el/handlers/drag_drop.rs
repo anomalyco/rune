@@ -159,6 +159,7 @@ impl El {
     /// Alias for [`El::on_drag_payload_handler`], matching [`El::draggable`].
     #[inline]
     pub fn draggable_handler(self, handler: DragPayloadHandler) -> Self {
+        rune_render::layers::register_layer_effects();
         self.on_drag_payload_handler(handler)
     }
 }

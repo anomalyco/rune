@@ -26,6 +26,7 @@ mod icon;
 mod overlay;
 mod selection;
 mod shader;
+mod shell;
 mod virtuals;
 
 #[cfg(target_os = "windows")]
@@ -86,6 +87,19 @@ pub(in crate::runtime) use shader::shader;
 #[cfg(test)]
 pub(in crate::runtime) use selection::selection;
 pub(in crate::runtime) use selection::{apply_frozen_in_flatten, apply_frozen_offscreen};
+#[cfg(target_os = "macos")]
+pub(crate) use shell::share_forget_native;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use shell::share_show_in_window;
+#[cfg(test)]
+pub(crate) use shell::{clipboard_registered, native_menu_registered, shortcuts_registered};
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) use shell::{
+    clipboard_watch_registered, drag_out_registered, file_dialog_registered, popup_menu_registered,
+};
+#[cfg(any(not(target_arch = "wasm32"), test))]
+pub(crate) use shell::user_presence_registered;
+pub(crate) use shell::{register_share, register_user_presence, share_registered};
 pub(crate) use virtuals::register_virtual;
 #[cfg(test)]
 pub(in crate::runtime) use virtuals::virtuals;

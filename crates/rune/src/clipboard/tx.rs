@@ -576,4 +576,21 @@ impl Tx {
                 cb: ClipboardFormatRead(Rc::new(std::cell::Cell::new(Some(f)))),
             });
     }
+
+    /// Queues a plain-text clipboard write only when `CLIPBOARD_HOOK` is already registered,
+    /// avoiding statically rooting `rune-transfer` from built-in fallback UI (such as panic recovery).
+    pub(crate) fn copy_if_registered(&mut self, text: impl Into<String>) {
+        if !super::clipboard_hook_registered() {
+            return;
+        }
+        let cold = self.cold_mut();
+        if let Some(old_copy) = cold.copy.take() {
+            old_copy.fire_lost();
+        }
+        if let Some(old) = cold.copy_image_callback.take() {
+            cold.superseded_copy_images.push(old);
+        }
+        cold.copy = Some(crate::ClipboardWrite::new(crate::ClipboardContent::new(text)));
+        cold.copy_image_callback = None;
+    }
 }

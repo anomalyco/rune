@@ -11,7 +11,7 @@ use core::{
 };
 use num_traits::real::Real as _;
 
-use half::f16;
+use crate::f16::f16;
 
 use super::{
     ray::RT_NAMESPACE, sampler as sm, Error, LocationMode, Options, PipelineOptions,

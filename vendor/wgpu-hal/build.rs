@@ -1,36 +1,73 @@
-fn main() {
-    cfg_aliases::cfg_aliases! {
-        native: { not(target_arch = "wasm32") },
-        send_sync: { any(
-            not(target_arch = "wasm32"),
-            all(feature = "fragile-send-sync-non-atomic-wasm", not(target_feature = "atomics"))
-        ) },
-        webgl: { all(target_arch = "wasm32", not(target_os = "emscripten"), gles) },
-        Emscripten: { all(target_os = "emscripten", gles) },
-        dx12: { all(target_os = "windows", feature = "dx12") },
-        gles: { all(feature = "gles") },
-        // Within the GL ES backend, use `std` and be Send + Sync only if we are using a target
-        // that, among the ones where the GL ES backend is supported, has `std`.
-        gles_with_std: { all(
-            feature = "gles",
-            any(
-                not(target_arch = "wasm32"),
-                // Accept wasm32-unknown-unknown, which uniquely has a stub `std`
-                all(target_vendor = "unknown", target_os = "unknown"),
-                // Accept wasm32-unknown-emscripten and similar, which has a real `std`
-                target_os = "emscripten"
-            )
-        ) },
-        metal: { all(target_vendor = "apple", feature = "metal") },
-        vulkan: { all(not(target_arch = "wasm32"), feature = "vulkan") },
-        drm: { all(
-            feature = "drm",
-            any(target_os = "linux", target_os = "freebsd", target_os = "netbsd", target_os = "openbsd")
-        ) },
-        any_backend: { any(dx12, metal, vulkan, gles) },
-        // ⚠️ Keep in sync with target.cfg() definition in Cargo.toml and cfg_alias in `wgpu` crate ⚠️
-        static_dxc: { all(target_os = "windows", feature = "static-dxc", not(target_arch = "aarch64"), target_env = "msvc") },
-        supports_64bit_atomics: { target_has_atomic = "64" },
-        supports_ptr_atomics: { target_has_atomic = "ptr" }
+use std::env;
+
+fn cfg_list_has(var: &str, expected: &str) -> bool {
+    match env::var(var) {
+        Ok(list) => list.split(',').any(|item| item == expected),
+        Err(_) => false,
     }
+}
+
+fn feature(name: &str) -> bool {
+    env::var(name).as_deref() == Ok("1")
+}
+
+fn emit(alias: &str, enabled: bool) {
+    println!("cargo:rustc-check-cfg=cfg({alias})");
+    if enabled {
+        println!("cargo:rustc-cfg={alias}");
+    }
+}
+
+fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
+
+    let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+    let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    let target_vendor = env::var("CARGO_CFG_TARGET_VENDOR").unwrap_or_default();
+    let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
+
+    let native = target_arch != "wasm32";
+    let send_sync = native
+        || (feature("CARGO_FEATURE_FRAGILE_SEND_SYNC_NON_ATOMIC_WASM")
+            && !cfg_list_has("CARGO_CFG_TARGET_FEATURE", "atomics"));
+    let gles = feature("CARGO_FEATURE_GLES");
+    let webgl = target_arch == "wasm32" && target_os != "emscripten" && gles;
+    let emscripten = target_os == "emscripten" && gles;
+    let dx12 = target_os == "windows" && feature("CARGO_FEATURE_DX12");
+    // Within the GL ES backend, use `std` and be Send + Sync only if we are using a target
+    // that, among the ones where the GL ES backend is supported, has `std`.
+    let gles_with_std = gles
+        && (native
+            || (target_vendor == "unknown" && target_os == "unknown")
+            || target_os == "emscripten");
+    let metal = target_vendor == "apple" && feature("CARGO_FEATURE_METAL");
+    let vulkan = native && feature("CARGO_FEATURE_VULKAN");
+    let drm = feature("CARGO_FEATURE_DRM")
+        && matches!(
+            target_os.as_str(),
+            "linux" | "freebsd" | "netbsd" | "openbsd"
+        );
+    let any_backend = dx12 || metal || vulkan || gles;
+    // Keep in sync with target.cfg() definition in Cargo.toml and cfg_alias in `wgpu` crate
+    let static_dxc = target_os == "windows"
+        && feature("CARGO_FEATURE_STATIC_DXC")
+        && target_arch != "aarch64"
+        && target_env == "msvc";
+    let supports_64bit_atomics = cfg_list_has("CARGO_CFG_TARGET_HAS_ATOMIC", "64");
+    let supports_ptr_atomics = cfg_list_has("CARGO_CFG_TARGET_HAS_ATOMIC", "ptr");
+
+    emit("native", native);
+    emit("send_sync", send_sync);
+    emit("webgl", webgl);
+    emit("Emscripten", emscripten);
+    emit("dx12", dx12);
+    emit("gles", gles);
+    emit("gles_with_std", gles_with_std);
+    emit("metal", metal);
+    emit("vulkan", vulkan);
+    emit("drm", drm);
+    emit("any_backend", any_backend);
+    emit("static_dxc", static_dxc);
+    emit("supports_64bit_atomics", supports_64bit_atomics);
+    emit("supports_ptr_atomics", supports_ptr_atomics);
 }

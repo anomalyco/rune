@@ -175,7 +175,7 @@ unsafe extern "system" fn turn(_: HWND, _: u32, _: usize, _: u32) {
     }
     let _guard = TurnGuard;
     // Clone before invoking so the `RefCell` borrow is released before user code runs.
-    let waker = TURN.with(|t| t.borrow().clone());
+    let waker = TURN.with(|t| t.borrow().clone()).or_else(super::pending_turn);
     if let Some(waker) = waker {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| waker())).ok();
     }

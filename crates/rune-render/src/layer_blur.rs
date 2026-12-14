@@ -318,6 +318,7 @@ impl Pipeline {
 
     /// Builds fresh layer-blur pipelines for `format` without consulting or updating the cache.
     pub fn new_uncached(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
+        super::layers::register_layer_effects();
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("gaussian inputs"), entries: &[
                 wgpu::BindGroupLayoutEntry { binding: 0, visibility: wgpu::ShaderStages::FRAGMENT,
