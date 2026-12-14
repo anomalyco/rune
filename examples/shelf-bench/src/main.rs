@@ -53,6 +53,7 @@ struct AppState {
     filter_version: u64,
     selected_id: Option<usize>,
     masonry: RefCell<MasonryPlan>,
+    status_cache: RefCell<Option<((LayoutMode, usize, Option<usize>), Rc<str>)>>,
     handle: AppHandle<AppState>,
     probe: ProbeState,
     recorder: Rc<RefCell<ProbeRecorder>>,
@@ -77,7 +78,8 @@ impl AppState {
         Self {
             catalog, mode, search: TextEdit::new(""), last_query: String::new(), tag_filter: None,
             visible, filter_version: 1, selected_id: None, masonry: RefCell::new(masonry),
-            handle, probe: ProbeState::from_kind(probe), recorder, exit_code, boot_instant, boot_age,
+            status_cache: RefCell::new(None), handle, probe: ProbeState::from_kind(probe),
+            recorder, exit_code, boot_instant, boot_age,
         }
     }
 
@@ -113,6 +115,31 @@ impl AppState {
         self.tag_filter = None;
         self.rebuild_filter();
         tx.scroll_to_y(SHELF_SCROLL_KEY, 0.0);
+    }
+
+    fn status_text(&self, cols: usize) -> Rc<str> {
+        let key = (self.mode, cols, self.selected_id);
+        let mut cache = self.status_cache.borrow_mut();
+        if let Some((cached_key, cached_text)) = cache.as_ref()
+            && *cached_key == key
+        {
+            return Rc::clone(cached_text);
+        }
+        let text: Rc<str> = match self.selected_id.and_then(|id| self.catalog.items.get(id)) {
+            Some(item) => format!(
+                "Selected: {} · {} · #{:06x}",
+                item.title_display(),
+                item.tag,
+                item.palette_seed & 0xFF_FFFF,
+            )
+            .into(),
+            None => {
+                format!("Mode: {} · {cols} cols · Click any card to inspect", self.mode.as_str())
+                    .into()
+            }
+        };
+        *cache = Some((key, Rc::clone(&text)));
+        text
     }
 }
 
@@ -266,6 +293,7 @@ fn poll(s: &mut AppState, _clock: f64, tx: &mut Tx) -> bool {
         }
         ProbeState::ScrollBench(machine) => {
             if machine.begin() {
+                s.catalog.warm_all_tiles();
                 s.recorder.borrow_mut().current_kind = FrameKind::Ignore;
                 tx.live_only();
                 tx.after_presented(on_scroll_presented);
@@ -368,14 +396,10 @@ fn filter_bar(s: &AppState, cols: usize, p: Palette) -> El {
         let tag = Some(idx as u8);
         chips = chips.child(tag_chip(TAG_KEYS[idx], label, tag, s.tag_filter == tag, p));
     }
-    let status = match s.selected_id.and_then(|id| s.catalog.items.get(id)) {
-        Some(item) => format!("Selected: {} · {} · #{:06x}", item.title_display(), item.tag, item.palette_seed & 0xFF_FFFF),
-        None => format!("Mode: {} · {cols} cols · Click any card to inspect", s.mode.as_str()),
-    };
     row().key("filter-bar").w_full().h(FILTER_BAR_H).px(SHELF_PAD).gap(12.0)
         .items_center().justify_between().fill(p.bg)
         .child(chips)
-        .child(text(status).font(TextStyle::new(11.5, 400.0)).color(p.text_muted).truncate())
+        .child(text(s.status_text(cols)).font(TextStyle::new(11.5, 400.0)).color(p.text_muted).truncate())
 }
 
 fn tag_chip(key: &'static str, label: &'static str, tag: Option<u8>, active: bool, p: Palette) -> El {
@@ -431,7 +455,7 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             .virtual_row_heights(|s: &AppState, i| s.masonry.borrow().strips.get(i).map_or(STRIP_H, |st| st.h))
             .virtual_row_heights_version(plan_version)
             .virtual_rows_version(plan_version)
-            .virtual_overscan(1.0, 0.5)
+            .virtual_overscan(2.0, 0.5)
     } else {
         let version = (s.filter_version, uniform_cols, uniform_col_w.round() as u32);
         col().key("uniform-shelf").w_full().px(SHELF_PAD).py(SHELF_PAD).gap(CARD_GAP)
@@ -450,7 +474,7 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             )
             .virtual_grid_cols(uniform_cols)
             .virtual_rows_version(version)
-            .virtual_overscan(1.0, 0.5)
+            .virtual_overscan(2.0, 0.5)
     };
 
     col().w_full().h_full().fill(p.bg)

@@ -15,7 +15,8 @@ impl ImageAtlas {
         let limit = max_pages.min(self.pages.len());
         for i in 0..limit {
             if !self.pages[i].is_active() {
-                self.pages[i] = ImagePage::new(w, h, retain_cpu);
+                let full_shelf = i > 0 && self.has_active_shelf_page(None);
+                self.pages[i] = ImagePage::new_with_shelf_rows(w, h, retain_cpu, full_shelf);
                 if retain_cpu { self.has_cpu_page_data = true; }
                 self.budget_pages_dirty = true;
             }
@@ -54,7 +55,8 @@ impl ImageAtlas {
             let mut reloads = Vec::new();
             self.collect_page_gpu_only_reloads(i, false, &mut reloads);
             self.slots.drop_page(&mut self.pages, i);
-            self.pages[i] = ImagePage::new(w, h, retain_cpu);
+            let full_shelf = i > 0 && self.has_active_shelf_page(Some(i));
+            self.pages[i] = ImagePage::new_with_shelf_rows(w, h, retain_cpu, full_shelf);
             let (x, y, disjoint) = self.pages[i].allocate(w, h).unwrap();
             self.rebuild_budget_indices();
             self.dirty_whole = true;
@@ -90,15 +92,25 @@ impl ImageAtlas {
         None
     }
 
+    #[inline]
+    fn has_active_shelf_page(&self, skip: Option<usize>) -> bool {
+        self.pages
+            .iter()
+            .enumerate()
+            .any(|(idx, page)| skip != Some(idx) && page.is_shelf())
+    }
+
     pub(super) fn allocate(&mut self, w: u32, h: u32) -> (usize, u32, u32, bool) {
-        let need_bytes = ImagePage::initial_bytes(w, h);
+        let full_shelf = self.has_active_shelf_page(None);
+        let need_bytes = ImagePage::initial_bytes_for(w, h, full_shelf);
         let reclaim = self.pages.len() >= IMAGE_ATLAS_MAX_PAGES
             || self.total_bytes().saturating_add(need_bytes) > IMAGE_ATLAS_MAX_BYTES;
         if let Some(placed) = self.try_allocate_within(w, h, self.pages.len(), reclaim) {
             return placed;
         }
         let retain_cpu = self.backing == Backing::Cpu;
-        let mut page = ImagePage::new(w, h, retain_cpu);
+        let full_shelf = self.has_active_shelf_page(None);
+        let mut page = ImagePage::new_with_shelf_rows(w, h, retain_cpu, full_shelf);
         let (x, y, disjoint) = page.allocate(w, h).unwrap();
         if retain_cpu {
             self.has_cpu_page_data = true;

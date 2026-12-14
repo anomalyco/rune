@@ -116,13 +116,14 @@ pub struct ImagePage {
 }
 
 impl ImagePage {
-    fn initial_size(w: u32, h: u32) -> (u32, u32) {
+    fn initial_size_for(w: u32, h: u32, full_shelf: bool) -> (u32, u32) {
         if w > IMAGE_ATLAS_SIZE || h > IMAGE_ATLAS_SIZE { (w, h) }
+        else if full_shelf { (IMAGE_ATLAS_SIZE, IMAGE_ATLAS_SIZE) }
         else { (IMAGE_ATLAS_SIZE, h.next_power_of_two().max(IMAGE_PAGE_START_ROWS)) }
     }
 
-    pub(crate) fn initial_bytes(w: u32, h: u32) -> usize {
-        let (pw, ph) = Self::initial_size(w, h);
+    pub(crate) fn initial_bytes_for(w: u32, h: u32, full_shelf: bool) -> usize {
+        let (pw, ph) = Self::initial_size_for(w, h, full_shelf);
         (pw as usize).saturating_mul(ph as usize).saturating_mul(4)
     }
 
@@ -300,8 +301,15 @@ impl ImagePage {
     /// `IMAGE_ATLAS_SIZE`: a window that shows a few icons holds 256 KiB of it, not 4 MiB.
     /// In GPU-backed mode (`retain_cpu == false`), `data` stays empty (0 bytes) and dirty
     /// rectangles upload directly from `Pixels`.
+    #[cfg(test)]
     pub(crate) fn new(w: u32, h: u32, retain_cpu: bool) -> Self {
-        let (width, height) = Self::initial_size(w, h);
+        Self::new_with_shelf_rows(w, h, retain_cpu, false)
+    }
+
+    /// Creates a shelf or oversized page; when `full_shelf` is true (2nd+ shelf page once page 0
+    /// has already filled), allocates all `IMAGE_ATLAS_SIZE` rows upfront to avoid growth spikes.
+    pub(crate) fn new_with_shelf_rows(w: u32, h: u32, retain_cpu: bool, full_shelf: bool) -> Self {
+        let (width, height) = Self::initial_size_for(w, h, full_shelf);
         let page_id = next_page_id();
         Self {
             width,

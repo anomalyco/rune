@@ -268,18 +268,10 @@ impl RuntimeCore {
         // part of the viewport uncovered, letting remaining overscan fill over subsequent frames.
         for pass in 0..3 {
             let need = if pass == 0 {
-                let deferred_any = self
-                    .commit
-                    .virtuals
-                    .values()
-                    .any(crate::el::virtual_list::VirtualList::has_deferred_overscan_fill);
+                let deferred_any = self.commit.virtuals.values().any(crate::el::virtual_list::VirtualList::has_deferred_overscan_fill);
                 if deferred_any {
                     self.virtual_viewport_uncovered()
-                        || self
-                            .commit
-                            .virtuals
-                            .iter()
-                            .any(|(path, v)| !v.has_deferred_overscan_fill() && self.wants_window(path, v))
+                        || self.commit.virtuals.iter().any(|(p, v)| !v.has_deferred_overscan_fill() && self.wants_window(p, v))
                 } else {
                     self.virtual_window_changed()
                 }
@@ -288,7 +280,16 @@ impl RuntimeCore {
             };
             if !need { break; }
             // A jump is at once, and so are the rows it mounts: none fades in where it lands.
-            self.commit_virtual_scroll(app, &Tx { commit: Commit::Instant, ..Tx::default() });
+            let mut vtx = Tx { commit: Commit::Instant, ..Tx::default() };
+            let mut fit_any = false;
+            let fit_all = self.commit.virtuals.iter().all(|(p, v)| {
+                if !self.wants_window(p, v) { return true; }
+                let (off, pin) = self.tree.virtual_window_offset(&self.scroll.scrolls, &self.motion, p, v);
+                fit_any = true;
+                v.fits_instant_pose_overscan(off, pin)
+            });
+            if fit_any && fit_all { vtx.cold_mut().full_virtual_window = true; }
+            self.commit_virtual_scroll(app, &vtx);
             self.step_scroll(0.0);
             for (j, key, at, mode) in &anchors {
                 if let Some((vi, raw_to)) = self.anchor_offset(key, *at, *mode) {

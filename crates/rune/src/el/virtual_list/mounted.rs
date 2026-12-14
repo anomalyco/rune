@@ -1,6 +1,11 @@
 //! Applied-window membership, row-selection budgeting and parking cleanup.
 use super::*;
 
+/// Maximum unmounted rows in a target overscan window that an indexed virtual list mounts in
+/// one pass so [`OverscanFill::Settled`] unlocks `VirtualWindowCertificate` (`PoseOnly`) on
+/// the remount frame instead of deferring offscreen overscan across multiple follow-up commits.
+pub(crate) const MAX_INSTANT_POSE_ROWS: usize = 12;
+
 /// Incremental fill phase for deferred offscreen overscan rows on pinned and unpinned lists.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum OverscanFill {
@@ -111,6 +116,30 @@ impl VirtualList {
         self.overscan_fill = fill;
     }
 
+    /// Number of rows in `full_start..full_end` not currently present in `shown`.
+    #[inline]
+    fn unmounted_rows_in(&self, full_start: usize, full_end: usize, shown: &HashSet<RowKey>) -> usize {
+        (full_start..full_end)
+            .filter(|&r| {
+                let first_k = self.first_item_of_row(r);
+                first_k >= self.keys.len() || !shown.contains(self.keys[first_k].as_str())
+            })
+            .count()
+    }
+
+    /// Whether this indexed, unpinned list can fill its full target overscan at `offset` in one
+    /// remount pass (`<= MAX_INSTANT_POSE_ROWS` unmounted rows), allowing immediate
+    /// [`OverscanFill::Settled`] and `VirtualWindowCertificate` arming.
+    #[inline]
+    pub(crate) fn fits_instant_pose_overscan(&self, offset: f64, pinned: bool) -> bool {
+        self.indexed
+            && !pinned
+            && self.fill_mode != VirtualFill::Lazy
+            && self.viewport > 0.0
+            && !self.keys.is_empty()
+            && self.unfilled(offset, false) <= MAX_INSTANT_POSE_ROWS
+    }
+
     /// Monotonic counter incremented whenever row keys change, append, splice, or park.
     #[inline]
     pub(crate) fn keys_gen(&self) -> u64 {
@@ -205,7 +234,11 @@ impl VirtualList {
                             && ((pad + self.prefix(cur.end.min(rows))) - (offset + vp)) < buffer_floor));
                 let burst = uncovered || low_buffer;
                 let cap = if burst || continuing_fill { fill_cap } else { INDEXED_PACED_BUDGET };
-                let picked = if cap >= overscan_vp {
+                let exact_stride_pose_fit = self.indexed
+                    && self.fill_mode != VirtualFill::Lazy
+                    && (!self.known.is_empty() || self.grid_cols > 0)
+                    && self.unmounted_rows_in(full_start, full_end, shown) <= MAX_INSTANT_POSE_ROWS;
+                let picked = if cap >= overscan_vp || exact_stride_pose_fit {
                     scroll_fill = false;
                     (full_start, full_end)
                 } else {

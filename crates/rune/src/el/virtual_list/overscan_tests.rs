@@ -638,3 +638,62 @@ fn large_custom_overscan_covered_jump_burst_recovers_within_fill_budget() {
     assert!(!v.has_deferred_overscan_fill());
     assert!(!v.needs_window(jump, false));
 }
+
+#[test]
+fn exact_stride_scroll_settles_small_overscan_in_one_pass_and_keeps_large_jumps_budgeted() {
+    // Known-height indexed list (`virtual_row_heights`): 80 strips * 480 pt in a 720 pt viewport
+    // with `(2.0, 0.5)` overscan -> target window is <= 8 strips (`<= MAX_INSTANT_POSE_ROWS`),
+    // so `SelectBudget::Scroll` settles `OverscanFill::Settled` in one pass to unlock `PoseOnly`.
+    let mut v = VirtualList { viewport: 720.0, indexed: true, ..Default::default() };
+    v.set_estimate(480.0);
+    v.set_overscan(Some((2.0, 0.5)));
+    v.set_keys((0..80).map(|i| format!("ms-{i}")).collect(), 0, None);
+    v.set_known_heights(false, |_| Some(480.0));
+    v.select(0.0, false, None);
+    v.commit_mounted();
+    assert_eq!(v.overscan_fill(), OverscanFill::Settled);
+
+    let step_offset = 1_800.0;
+    assert!(v.fits_instant_pose_overscan(step_offset, false));
+    assert!(!v.fits_instant_pose_overscan(step_offset, true), "pinned lists stay excluded");
+    let shown = std::mem::take(&mut v.shown);
+    v.select_with(step_offset, false, SelectBudget::Scroll(&shown), true);
+    v.shown = shown;
+    v.commit_mounted();
+    assert_eq!(v.overscan_fill(), OverscanFill::Settled);
+    assert!(!v.has_deferred_overscan_fill());
+    assert!(!v.needs_window(step_offset, false));
+
+    // Virtual grid (`grid_cols > 0`) with <= 12 unmounted rows also settles in one scroll pass.
+    let mut grid = VirtualList { viewport: 720.0, indexed: true, ..Default::default() };
+    grid.set_estimate(262.0);
+    grid.set_grid_cols(5);
+    grid.set_overscan(Some((2.0, 0.5)));
+    grid.set_keys((0..1_000).map(|i| format!("u-{i}")).collect(), 0, None);
+    grid.select(0.0, false, None);
+    grid.commit_mounted();
+    let grid_step = 1_440.0;
+    assert!(grid.fits_instant_pose_overscan(grid_step, false));
+    let shown = std::mem::take(&mut grid.shown);
+    grid.select_with(grid_step, false, SelectBudget::Scroll(&shown), true);
+    grid.shown = shown;
+    grid.commit_mounted();
+    assert_eq!(grid.overscan_fill(), OverscanFill::Settled);
+    assert!(!grid.has_deferred_overscan_fill());
+
+    // Dense known-height jump requiring > MAX_INSTANT_POSE_ROWS (12) unmounted rows stays budgeted.
+    let mut dense = VirtualList { viewport: 600.0, indexed: true, ..Default::default() };
+    dense.set_estimate(30.0);
+    dense.set_overscan(Some((2.0, 0.5)));
+    dense.set_keys((0..500).map(|i| format!("d-{i}")).collect(), 0, None);
+    dense.set_known_heights(false, |_| Some(30.0));
+    dense.select(0.0, false, None);
+    dense.commit_mounted();
+    let big_jump = 6_000.0;
+    assert!(!dense.fits_instant_pose_overscan(big_jump, false));
+    let shown = std::mem::take(&mut dense.shown);
+    dense.select_with(big_jump, false, SelectBudget::Scroll(&shown), true);
+    dense.shown = shown;
+    dense.commit_mounted();
+    assert_eq!(dense.overscan_fill(), OverscanFill::Deferred { pinned: false });
+}

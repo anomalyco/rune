@@ -747,3 +747,53 @@ fn collapse_tail_end_preserves_hold_on_shrinking_pending_rewrap() {
         "growing pending rewrap must report viewport_growing",
     );
 }
+
+#[test]
+fn scroll_to_y_remount_settles_indexed_small_overscan_for_immediate_pose_certificate() {
+    use std::borrow::Cow;
+
+    fn strip_view(_: &(), _: &mut Cx<()>) -> El {
+        let list = col()
+            .key("rows")
+            .w_full()
+            .virtual_rows(
+                80,
+                480.0,
+                |_: &(), i| Cow::Owned(format!("ms-{i}")),
+                |_: &(), _| el().w_full().h(480.0),
+            )
+            .virtual_row_heights(|_: &(), _| 480.0)
+            .virtual_overscan(2.0, 0.5);
+        col().key("scroll").size(320.0, 720.0).scroll(ScrollSpec::default()).child(list)
+    }
+
+    let mut rt = Runtime::new((), strip_view, (320.0, 720.0), Env::new(true, 1.0));
+    for _ in 0..8 {
+        if !rt.frame(DT) {
+            break;
+        }
+    }
+    let path = "scroll/rows";
+    assert!(!rt.core().commit.virtuals[path].has_deferred_overscan_fill());
+
+    // Instant programmatic scroll crossing the overscan edge remounts full 2.0 vp overscan in one
+    // pass (`<= MAX_INSTANT_POSE_ROWS`), leaving `OverscanFill::Settled` so `VirtualWindowCertificate`
+    // can arm on the same frame without follow-up deferred-fill commits.
+    rt.update_if(|_, tx| {
+        tx.live_only();
+        tx.scroll_to_y("scroll", 1_800.0);
+        false
+    });
+    let _ = rt.frame(DT);
+    let v = &rt.core().commit.virtuals[path];
+    assert!(
+        !v.has_deferred_overscan_fill(),
+        "indexed remount within MAX_INSTANT_POSE_ROWS must settle overscan immediately (range={:?})",
+        v.range,
+    );
+    assert!(
+        !v.needs_window(1_800.0, false),
+        "remounted window must fully cover 2.0 vp overscan around 1800 pt (range={:?})",
+        v.range,
+    );
+}
