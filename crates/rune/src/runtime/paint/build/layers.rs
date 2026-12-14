@@ -645,6 +645,12 @@ impl RuntimeCore {
                     (hit_clip[2] + m).min(vp[2] + m).ceil(),
                     (hit_clip[3] + m).min(vp[3] + m).ceil(),
                 ];
+                let in_scroll_fade_blur = layers.iter().any(|&(_, idx, _)| {
+                    self.instances
+                        .get(idx)
+                        .is_some_and(|inst| inst.params[3] == crate::render::LAYER_SCROLL_FADE_BLUR_PARAM)
+                });
+                let allow_tiled = !self.host.renderer_kind.is_cpu() && !in_scroll_fade_blur;
                 let (scale, pass, frame) =
                     if let Some(entry) = self.paint.node_caches.get(&node_id) {
                         let est_edges = [
@@ -657,8 +663,8 @@ impl RuntimeCore {
                             || (est_edges[3] - est_edges[1]) > crate::render::MAX_CACHE_DIM as f32;
                         let is_tiled = oversized || self.text.atlas.resident_cache_tiles.contains_key(&node_id.0);
                         let is_resident = self.text.atlas.resident_caches.get(&node_id.0) == Some(&entry.signature)
-                            && (!is_tiled || crate::render::tiled_cache_resident(
-                                &self.text.atlas.resident_cache_tiles, node_id.0, entry.signature, est_edges, outer_vis));
+                            && (!is_tiled || (allow_tiled && crate::render::tiled_cache_resident(
+                                &self.text.atlas.resident_cache_tiles, node_id.0, entry.signature, est_edges, outer_vis)));
                         let allow_scale_elide = !is_tiled && !entry.has_screen_units && !has_screen_units;
                         entry.open(eff_scale, s, self.settled, now, self.commit.commit_gen(), is_resident,
                             scale_motion, allow_scale_elide, paint_hash, || self.paint.cache_check_scratch[i], glyph_count)
@@ -677,7 +683,7 @@ impl RuntimeCore {
                     size: [w, h],
                     outer_clip: hit_clip,
                     outer_vis,
-                    allow_tiled: !self.host.renderer_kind.is_cpu(),
+                    allow_tiled,
                     vp,
                     outer_turn: node_turn.copied(),
                     cur_scale: eff_scale,
