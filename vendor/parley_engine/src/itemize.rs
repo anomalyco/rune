@@ -3,12 +3,15 @@
 
 //! Itemization breaks text into individually-shapeable items.
 
-use core::{ops::Range, str::CharIndices};
+use core::ops::Range;
 
 use icu_properties::props::Script as IcuScript;
 use parlance::{BidiLevel, Script};
 
 use crate::{Analysis, CharInfo, ShapeOptions};
+
+/// Precomputed `Latn` script tag used by the O(1) ASCII LTR itemization fast path.
+const LATN_SCRIPT: Script = Script::from_bytes(*b"Latn");
 
 /// A range of text.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -80,11 +83,11 @@ pub struct Item<'a> {
 /// Produces the items in a text via [`Self::next`]; created by [`Analysis::itemize`].
 #[derive(Debug)]
 pub(crate) struct Itemizer<'a> {
-    /// Our underlying iterator over the input text.
-    char_indices: CharIndices<'a>,
-    /// The per-char info, parallel to [`Self::char_indices`].
+    /// The full input text slice.
+    text: &'a str,
+    /// The per-char info remaining to be itemized.
     char_info: &'a [CharInfo],
-    /// The per-char bidi level, parallel to [`Self::char_indices`].
+    /// The per-char bidi level remaining to be itemized, parallel to [`Self::char_info`].
     bidi_levels: &'a [BidiLevel],
 
     /// The paragraph's base bidi level.
@@ -93,10 +96,14 @@ pub(crate) struct Itemizer<'a> {
     /// character.
     paragraph_bidi_level: BidiLevel,
 
+    /// The running UTF-8 byte offset of the next unprocessed character.
+    current_byte_offset: usize,
     /// The running character offset of the last-processed item.
     current_char_offset: usize,
     /// The running script of the last-processed item.
     current_script: IcuScript,
+    /// True when the entire paragraph is LTR with empty `bidi_levels` and pure ASCII bytes.
+    all_ascii_ltr: bool,
 }
 
 impl Analysis {
@@ -110,26 +117,83 @@ impl Analysis {
     /// Characters that don't have a particular script have their script resolved based on
     /// surrounding context (see [`Segment::script`]).
     pub(crate) fn itemize<'a>(&'a self, text: &'a str) -> Itemizer<'a> {
-        let first_real_script = self
-            .char_info()
-            .iter()
-            .map(|x| x.script)
-            .find(|&script| real_script(script))
-            .unwrap_or(IcuScript::Latin);
+        let all_ascii_ltr =
+            self.bidi_levels().is_empty() && self.paragraph_level().is_ltr() && text.is_ascii();
+        // Every ASCII code point has Unicode script `Latin` (`A-Z`, `a-z`) or `Common`, so an
+        // all-ASCII paragraph always resolves `first_real_script` to `IcuScript::Latin` in O(1).
+        let first_real_script = if all_ascii_ltr {
+            IcuScript::Latin
+        } else {
+            self.char_info()
+                .iter()
+                .map(|x| x.script)
+                .find(|&script| real_script(script))
+                .unwrap_or(IcuScript::Latin)
+        };
 
         Itemizer {
-            char_indices: text.char_indices(),
+            text,
             char_info: self.char_info(),
             bidi_levels: self.bidi_levels(),
             paragraph_bidi_level: self.paragraph_level(),
 
+            current_byte_offset: 0,
             current_char_offset: 0,
             current_script: first_real_script,
+            all_ascii_ltr,
         }
     }
 }
 
 impl Itemizer<'_> {
+    /// Produce the next segment ending no later than `item_char_end`, using an O(1) fast path when
+    /// the paragraph is LTR without bidi level transitions and the item slice is pure ASCII
+    /// (`0x20..=0x7E` plus `\r`/`\n`, or an all-ASCII paragraph).
+    #[inline]
+    pub(crate) fn next_up_to(&mut self, item_char_end: usize) -> Option<Segment> {
+        if self.char_info.is_empty() {
+            debug_assert!(
+                self.current_byte_offset == self.text.len() && self.bidi_levels.is_empty(),
+                "`char_info`, `bidi_levels`, and `text` should now all be consumed \
+                (though note `bidi_levels` may already have been empty as a special-case)"
+            );
+            return None;
+        }
+
+        if self.bidi_levels.is_empty()
+            && self.paragraph_bidi_level.is_ltr()
+            && self.current_script == IcuScript::Latin
+        {
+            let item_len = item_char_end
+                .saturating_sub(self.current_char_offset)
+                .min(self.char_info.len());
+            if item_len > 0
+                && let Some(end_byte) = self.current_byte_offset.checked_add(item_len)
+                && let Some(slice) = self.text.as_bytes().get(self.current_byte_offset..end_byte)
+                && (self.all_ascii_ltr || is_plain_ascii_slice(slice))
+            {
+                let start_byte = self.current_byte_offset;
+                let start_char = self.current_char_offset;
+                self.current_byte_offset = end_byte;
+                self.current_char_offset = start_char + item_len;
+                self.char_info = &self.char_info[item_len..];
+                return Some(Segment {
+                    range: TextRange {
+                        byte_range: start_byte..end_byte,
+                        char_range: start_char..self.current_char_offset,
+                    },
+                    script: LATN_SCRIPT,
+                    bidi_level: self.paragraph_bidi_level,
+                });
+            }
+        }
+
+        self.next(
+            #[inline(always)]
+            |text_range| text_range.char_range.end == item_char_end,
+        )
+    }
+
     /// Produce the next segment, if any.
     ///
     /// For consecutive characters where the bidi level and script are unchanging, the `split_after`
@@ -154,8 +218,8 @@ impl Itemizer<'_> {
         if self.char_info.is_empty() {
             // We're already finished.
             debug_assert!(
-                self.char_indices.next().is_none() && self.bidi_levels.is_empty(),
-                "`char_info`, `bidi_levels`, and `char_indices` should now all be empty \
+                self.current_byte_offset == self.text.len() && self.bidi_levels.is_empty(),
+                "`char_info`, `bidi_levels`, and `text` should now all be consumed \
                 (though note `bidi_levels` may already have been empty as a special-case)"
             );
             return None;
@@ -163,10 +227,11 @@ impl Itemizer<'_> {
 
         let mut item_bidi_level = BidiLevel::new(0); // Initialized in the loop.
 
-        let start_byte_offset = self.char_indices.offset();
+        let start_byte_offset = self.current_byte_offset;
+        let mut char_indices = self.text[start_byte_offset..].char_indices();
         let mut item_char_len = 0;
         loop {
-            let byte_offset = self.char_indices.offset();
+            let byte_offset = start_byte_offset + char_indices.offset();
 
             let bidi_level = if self.bidi_levels.is_empty() {
                 self.paragraph_bidi_level
@@ -204,7 +269,7 @@ impl Itemizer<'_> {
                 break;
             }
 
-            self.char_indices.next().expect("The passed in `text` was not of the same length as the text used to generate `Analysis`");
+            char_indices.next().expect("The passed in `text` was not of the same length as the text used to generate `Analysis`");
             self.char_info = &self.char_info[1..];
             if !self.bidi_levels.is_empty() {
                 self.bidi_levels = &self.bidi_levels[1..];
@@ -219,17 +284,25 @@ impl Itemizer<'_> {
         }
 
         let start_char_offset = self.current_char_offset;
+        self.current_byte_offset = start_byte_offset + char_indices.offset();
         self.current_char_offset += item_char_len;
 
         Some(Segment {
             range: TextRange {
-                byte_range: start_byte_offset..self.char_indices.offset(),
+                byte_range: start_byte_offset..self.current_byte_offset,
                 char_range: start_char_offset..self.current_char_offset,
             },
             script: icu_script_to_parlance_script(self.current_script),
             bidi_level: item_bidi_level,
         })
     }
+}
+
+#[inline]
+fn is_plain_ascii_slice(bytes: &[u8]) -> bool {
+    bytes
+        .iter()
+        .all(|&b| matches!(b, 0x20..=0x7E | b'\r' | b'\n'))
 }
 
 fn real_script(script: IcuScript) -> bool {

@@ -15,8 +15,8 @@ use crate::{
 };
 
 use super::{
-    Character, CharacterFlags, ShapedCluster, ShapedClusterFlags, Whitespace, atom::ShapedSlice,
-    shaper::ShapeOptions,
+    Character, CharacterFlags, ShapedCluster, ShapedClusterFlags, Whitespace,
+    ascii_table::AsciiShapeTable, atom::ShapedSlice, shaper::ShapeOptions,
 };
 
 /// Metrics that apply to the glyphs of a font.
@@ -496,6 +496,130 @@ impl ShapedText {
             font_index,
             characters_range: characters_start as u32..self.characters.len() as u32,
             shaped_clusters_range,
+            glyphs_range: glyphs_start..self.glyphs.len(),
+            normalized_coords_range,
+            bidi_level: segment.bidi_level,
+            advance: run_advance,
+            font_metrics,
+        });
+    }
+
+    /// Fast single-pass run builder for HarfRust-verified plain-ASCII LTR runs
+    /// (Rune: `vendor/parley_engine.patch`), producing bit-for-bit identical [`ShapedText`]
+    /// output to [`Self::push_run`] without touching `UnicodeBuffer` or out-of-line `glyphs`.
+    #[expect(clippy::cast_possible_truncation, reason = "Deferred")]
+    pub(crate) fn push_ascii_run(
+        &mut self,
+        text: &str,
+        range: TextRange,
+        segment: &Segment,
+        options: &ShapeOptions<'_>,
+        char_info: &[CharInfo],
+        char_style_indices: &[u16],
+        font: &FontInstance,
+        table: &AsciiShapeTable,
+        (font_metrics, units_per_em): (FontMetrics, f32),
+    ) {
+        let run_bytes = &text.as_bytes()[range.byte_range.clone()];
+        debug_assert_eq!(
+            range.char_range.len(),
+            run_bytes.len(),
+            "ASCII run byte length must equal character count"
+        );
+
+        let normalized_coords_range = {
+            let start = self.normalized_coords.len();
+            self.normalized_coords.extend(
+                table
+                    .normalized_coords()
+                    .iter()
+                    .map(|c| NormalizedCoord::from_bits(c.to_bits())),
+            );
+            start..self.normalized_coords.len()
+        };
+
+        let font_index = self
+            .fonts
+            .iter()
+            .position(|f| f == font)
+            .unwrap_or_else(|| {
+                let index = self.fonts.len();
+                if self.fonts.is_empty() {
+                    self.fonts.reserve_exact(1);
+                }
+                self.fonts.push(font.clone());
+                index
+            });
+
+        let scale_factor = options.font_size / units_per_em;
+        let characters_start = self.characters.len();
+        let shaped_clusters_start = self.shaped_clusters.len();
+        let glyphs_start = self.glyphs.len();
+        let byte_base = range.byte_range.start;
+        let run_char_info = &char_info[range.char_range.clone()];
+        let run_styles = &char_style_indices[range.char_range.clone()];
+
+        let mut run_advance = 0.0_f32;
+        for i in 0..run_bytes.len() {
+            let b = run_bytes[i];
+            let ch = char::from(b);
+            let info = run_char_info[i];
+            let style_index = run_styles[i];
+            let whitespace = Whitespace::from_char(ch);
+            let soft_wrap = info.is_soft_wrap_opportunity();
+            let grapheme_start = i == 0 || info.is_grapheme_start();
+
+            self.characters.push(Character {
+                text_byte_start: (byte_base + i) as u32,
+                style_index,
+                whitespace,
+                flags: CharacterFlags::new(ch, info.is_word_boundary(), soft_wrap),
+                grapheme_start,
+            });
+
+            let (glyph_offset, glyph_len, inline_glyph, advance) =
+                if whitespace == Whitespace::Newline {
+                    (glyphs_start as u32, 0_u8, false, 0.0_f32)
+                } else {
+                    let idx = usize::from(b - 0x20);
+                    let mut adv_units = table.base_x_advance(idx);
+                    if i + 1 < run_bytes.len() {
+                        let next_b = run_bytes[i + 1];
+                        if next_b >= 0x20 {
+                            adv_units = adv_units.saturating_add(table.pair_delta(b, next_b));
+                        }
+                    }
+                    // Add `0.0` to match `process_shaped_clusters`'s accumulator for `-0.0`.
+                    let adv = 0.0_f32 + (adv_units as f32) * scale_factor;
+                    run_advance += adv;
+                    (u32::from(table.glyph_id(idx)), 1_u8, true, adv)
+                };
+
+            let flags = ShapedClusterFlags::new(glyph_len)
+                .with_grapheme_start(grapheme_start)
+                .with_safe_to_break_before(false)
+                .with_inline_glyph(inline_glyph)
+                .with_first_char(soft_wrap, whitespace);
+            let packed_start = u32::try_from(characters_start + i).unwrap_or(u32::MAX);
+            self.shaped_clusters.push(ShapedCluster::new(
+                packed_start,
+                1,
+                style_index,
+                glyph_offset,
+                flags,
+                advance,
+            ));
+        }
+
+        if self.runs.is_empty() {
+            self.runs.reserve_exact(1);
+        }
+        self.runs.push(ShapedRun {
+            range,
+            font_size: options.font_size,
+            font_index,
+            characters_range: characters_start as u32..self.characters.len() as u32,
+            shaped_clusters_range: shaped_clusters_start as u32..self.shaped_clusters.len() as u32,
             glyphs_range: glyphs_start..self.glyphs.len(),
             normalized_coords_range,
             bidi_level: segment.bidi_level,

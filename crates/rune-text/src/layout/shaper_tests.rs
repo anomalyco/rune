@@ -311,3 +311,353 @@ fn shape_scratch_reuses_buffers_skips_plain_rebreak_and_drops_to_zero_on_trim_an
     );
     assert_eq!(text.family_stacks.shape_scratch_total_capacity(), 0);
 }
+
+const IBM_PLEX_MONO: &[u8] = include_bytes!("../../../rune/assets/IBMPlexMono-Regular.ttf");
+
+fn plex_mono_font() -> FontInstance {
+    FontInstance {
+        font: FontData::new(Blob::new(Arc::new(IBM_PLEX_MONO)), 0),
+        synthesis: Synthesis::default(),
+    }
+}
+
+fn shape_with_options(
+    shaper: &mut Shaper,
+    text: &str,
+    font: &FontInstance,
+    font_size: f32,
+    features: &[parley::FontFeature],
+) -> ShapedText {
+    let mut analyzer = Analyzer::new();
+    let mut analysis = Analysis::new();
+    analyzer.analyze(text, &AnalysisOptions::default(), &mut analysis);
+    let char_count = analysis.char_info().len();
+    let styles = vec![0u16; char_count];
+    let mut shaped = ShapedText::new();
+    if char_count == 0 {
+        return shaped;
+    }
+    let items = [Item {
+        char_end: u32::try_from(char_count).expect("test text fits in u32"),
+        options: ShapeOptions {
+            font_size,
+            language: None,
+            features,
+            variations: &[],
+        },
+    }];
+    shaper.shape_text(
+        text,
+        &analysis,
+        &styles,
+        items,
+        SingleFont(font.clone()),
+        &mut shaped,
+    );
+    shaped
+}
+
+fn assert_shaped_bit_identical(expected: &ShapedText, actual: &ShapedText, label: &str) {
+    assert_eq!(expected.runs().len(), actual.runs().len(), "{label}: run count");
+    for (i, (er, ar)) in expected.runs().iter().zip(actual.runs()).enumerate() {
+        assert_eq!(er.range, ar.range, "{label}: run[{i}].range");
+        assert_eq!(er.font_size.to_bits(), ar.font_size.to_bits(), "{label}: run[{i}].font_size");
+        assert_eq!(er.font_index, ar.font_index, "{label}: run[{i}].font_index");
+        assert_eq!(er.characters_range, ar.characters_range, "{label}: run[{i}].characters_range");
+        assert_eq!(
+            er.shaped_clusters_range, ar.shaped_clusters_range,
+            "{label}: run[{i}].shaped_clusters_range"
+        );
+        assert_eq!(er.glyphs_range, ar.glyphs_range, "{label}: run[{i}].glyphs_range");
+        assert_eq!(
+            er.normalized_coords_range, ar.normalized_coords_range,
+            "{label}: run[{i}].normalized_coords_range"
+        );
+        assert_eq!(er.bidi_level, ar.bidi_level, "{label}: run[{i}].bidi_level");
+        assert_eq!(er.advance.to_bits(), ar.advance.to_bits(), "{label}: run[{i}].advance");
+        assert_eq!(er.font_metrics, ar.font_metrics, "{label}: run[{i}].font_metrics");
+    }
+    assert_eq!(expected.characters(), actual.characters(), "{label}: characters");
+    assert_eq!(
+        expected.shaped_clusters().len(),
+        actual.shaped_clusters().len(),
+        "{label}: cluster count"
+    );
+    for (i, (ec, ac)) in expected
+        .shaped_clusters()
+        .iter()
+        .zip(actual.shaped_clusters())
+        .enumerate()
+    {
+        assert_eq!(ec.chars_range(), ac.chars_range(), "{label}: cluster[{i}].chars_range");
+        assert_eq!(ec.style_index, ac.style_index, "{label}: cluster[{i}].style_index");
+        assert_eq!(ec.glyph_offset, ac.glyph_offset, "{label}: cluster[{i}].glyph_offset");
+        assert_eq!(ec.glyph_len(), ac.glyph_len(), "{label}: cluster[{i}].glyph_len");
+        assert_eq!(
+            ec.has_inline_glyph(),
+            ac.has_inline_glyph(),
+            "{label}: cluster[{i}].has_inline_glyph"
+        );
+        assert_eq!(
+            ec.is_grapheme_start(),
+            ac.is_grapheme_start(),
+            "{label}: cluster[{i}].is_grapheme_start"
+        );
+        assert_eq!(
+            ec.is_soft_wrap_opportunity_before(),
+            ac.is_soft_wrap_opportunity_before(),
+            "{label}: cluster[{i}].is_soft_wrap_opportunity_before"
+        );
+        assert_eq!(ec.whitespace(), ac.whitespace(), "{label}: cluster[{i}].whitespace");
+        assert_eq!(ec.advance.to_bits(), ac.advance.to_bits(), "{label}: cluster[{i}].advance");
+    }
+    assert_eq!(expected.glyphs().len(), actual.glyphs().len(), "{label}: glyph count");
+    for (i, (eg, ag)) in expected.glyphs().iter().zip(actual.glyphs()).enumerate() {
+        assert_eq!(eg.id, ag.id, "{label}: glyph[{i}].id");
+        assert_eq!(eg.x.to_bits(), ag.x.to_bits(), "{label}: glyph[{i}].x");
+        assert_eq!(eg.y.to_bits(), ag.y.to_bits(), "{label}: glyph[{i}].y");
+        assert_eq!(eg.advance.to_bits(), ag.advance.to_bits(), "{label}: glyph[{i}].advance");
+    }
+    assert_eq!(
+        expected.normalized_coords(),
+        actual.normalized_coords(),
+        "{label}: normalized_coords"
+    );
+}
+
+#[test]
+fn ascii_shape_table_matches_harfrust_bit_for_bit_across_fonts_features_and_edge_cases() {
+    let fonts = [
+        ("Inter-Regular", inter_font()),
+        (
+            "Inter-SemiBold",
+            FontInstance {
+                font: FontData::new(Blob::new(Arc::new(DEFAULT_FONTS[2])), 0),
+                synthesis: Synthesis::default(),
+            },
+        ),
+        ("IBMPlexMono", plex_mono_font()),
+    ];
+    let samples = [
+        "AVATAR Wait To Yo Va We Te Tr Ta Wo Ly Pa",
+        "The quick brown fox jumps over the lazy dog. 0123456789!?,.",
+        "fi fl ffi ffl office waffle efficient",
+        "12:34 A-B (ABC) 2x3 a->b != === <= >=",
+        "line one\nline two\r\nline three\rline four\n\r\n",
+        " ",
+        "   ",
+        "\n",
+        "\r\n",
+        "VVVVAAAA",
+        "Hello AVATAR \u{4E16}\u{754C} \u{0645}\u{0631}\u{062D}\u{0628}\u{0627} Wait To!",
+    ];
+    let kern_off = [parley::FontFeature::new(parley::setting::Tag::new(b"kern"), 0)];
+    let tnum_zero = [
+        parley::FontFeature::new(parley::setting::Tag::new(b"tnum"), 1),
+        parley::FontFeature::new(parley::setting::Tag::new(b"zero"), 1),
+    ];
+    let lig_off = [
+        parley::FontFeature::new(parley::setting::Tag::new(b"liga"), 0),
+        parley::FontFeature::new(parley::setting::Tag::new(b"clig"), 0),
+        parley::FontFeature::new(parley::setting::Tag::new(b"calt"), 0),
+        parley::FontFeature::new(parley::setting::Tag::new(b"dlig"), 0),
+    ];
+    let feature_sets: [(&str, &[parley::FontFeature]); 4] = [
+        ("default", &[]),
+        ("kern=0", &kern_off),
+        ("tnum+zero", &tnum_zero),
+        ("lig_off", &lig_off),
+    ];
+
+    for (font_name, font) in &fonts {
+        for (feat_name, feats) in feature_sets {
+            let mut warm = Shaper::default();
+            // Warm the shape plan past Cold (1st run) -> Ready (2nd run builds AsciiShapeTable).
+            let _ = shape_with_options(&mut warm, "warmup one", font, 16.0, feats);
+            let _ = shape_with_options(&mut warm, "warmup two", font, 16.0, feats);
+            let hits_before = warm.ascii_table_hits();
+            assert!(
+                hits_before >= 1,
+                "{font_name}/{feat_name}: second ASCII run must build and hit AsciiShapeTable"
+            );
+
+            // Forced HarfRust reference shaper with the ASCII fast path explicitly disabled.
+            let mut reference = Shaper::default();
+            reference.set_ascii_fast_path_enabled(false);
+
+            for &sample in &samples {
+                for size in [11.0_f32, 16.0, 24.5] {
+                    let expected = shape_with_options(&mut reference, sample, font, size, feats);
+                    let hits_pre = warm.ascii_table_hits();
+                    let actual = shape_with_options(&mut warm, sample, font, size, feats);
+                    let label = format!("{font_name}/{feat_name}@{size} {sample:?}");
+                    assert_shaped_bit_identical(&expected, &actual, &label);
+                    if sample == "AVATAR Wait To Yo Va We Te Tr Ta Wo Ly Pa" {
+                        assert_eq!(
+                            warm.ascii_table_hits(),
+                            hits_pre + 1,
+                            "{label}: kerned ASCII sample must execute through AsciiShapeTable"
+                        );
+                    }
+                }
+            }
+            assert_eq!(
+                reference.ascii_table_hits(),
+                0,
+                "{font_name}/{feat_name}: reference shaper must bypass AsciiShapeTable"
+            );
+            assert!(
+                warm.ascii_table_hits() > hits_before,
+                "{font_name}/{feat_name}: warmed shaper must serve runs via AsciiShapeTable"
+            );
+        }
+    }
+}
+
+#[test]
+fn ascii_font_selection_preserves_primary_preference_and_style_splits() {
+    // Primary font covers 'A' (not '!'); fallback font covers both '!' and 'A'.
+    // Shaping "!A" must pick fallback for '!' and still prefer primary for 'A', with exact
+    // per-grapheme callbacks and zero duplicate probes.
+    struct FallbackPrioritySelector {
+        primary: FontInstance,
+        fallback: FontInstance,
+        calls: usize,
+    }
+    impl FontSelector for &mut FallbackPrioritySelector {
+        fn select_font(
+            &mut self,
+            _segment: &Segment,
+            _options: &ShapeOptions<'_>,
+            cluster: &mut CharCluster,
+        ) -> Option<FontInstanceRef<'_>> {
+            self.calls += 1;
+            if cluster.chars()[0].ch == '!' {
+                Some(self.fallback.as_ref())
+            } else {
+                Some(self.primary.as_ref())
+            }
+        }
+    }
+
+    struct StyleSelector {
+        fonts: [FontInstance; 2],
+        calls: usize,
+    }
+    impl FontSelector for &mut StyleSelector {
+        fn select_font(
+            &mut self,
+            _segment: &Segment,
+            _options: &ShapeOptions<'_>,
+            cluster: &mut CharCluster,
+        ) -> Option<FontInstanceRef<'_>> {
+            self.calls += 1;
+            let idx = usize::from(cluster.style_index()).min(1);
+            Some(self.fonts[idx].as_ref())
+        }
+    }
+
+    let inter = inter_font();
+    let mono = plex_mono_font();
+    let mut analyzer = Analyzer::new();
+    let mut analysis = Analysis::new();
+    let mut shaper = Shaper::default();
+    let mut shaped = ShapedText::new();
+
+    let fallback_text = "!A";
+    analyzer.analyze(fallback_text, &AnalysisOptions::default(), &mut analysis);
+    let styles = vec![0u16; fallback_text.len()];
+    let mut fb = FallbackPrioritySelector {
+        primary: inter.clone(),
+        fallback: mono.clone(),
+        calls: 0,
+    };
+    shaper.shape_text(
+        fallback_text,
+        &analysis,
+        &styles,
+        [Item {
+            char_end: 2,
+            options: ShapeOptions {
+                font_size: 16.0,
+                language: None,
+                features: &[],
+                variations: &[],
+            },
+        }],
+        &mut fb,
+        &mut shaped,
+    );
+    assert_eq!(fb.calls, 2, "must invoke select_font once per grapheme without duplicates");
+    assert_eq!(shaped.runs().len(), 2, "fallback '!' must not steal primary 'A'");
+    assert_eq!(shaped.runs()[0].range.byte_range, 0..1);
+    assert_eq!(shaped.runs()[1].range.byte_range, 1..2);
+    assert_eq!(shaped.fonts()[shaped.runs()[0].font_index], mono);
+    assert_eq!(shaped.fonts()[shaped.runs()[1].font_index], inter);
+
+    // Changing style_index mid-segment must split into two font runs.
+    let mixed = "Hello world code";
+    analyzer.analyze(mixed, &AnalysisOptions::default(), &mut analysis);
+    let mut mixed_styles = vec![0u16; mixed.len()];
+    mixed_styles[12..].fill(1);
+    let mut style_sel = StyleSelector {
+        fonts: [inter.clone(), mono.clone()],
+        calls: 0,
+    };
+    shaper.shape_text(
+        mixed,
+        &analysis,
+        &mixed_styles,
+        [Item {
+            char_end: u32::try_from(mixed.len()).unwrap(),
+            options: ShapeOptions {
+                font_size: 16.0,
+                language: None,
+                features: &[],
+                variations: &[],
+            },
+        }],
+        &mut style_sel,
+        &mut shaped,
+    );
+    assert_eq!(style_sel.calls, mixed.len());
+    assert_eq!(shaped.runs().len(), 2, "style change must split into two font runs");
+    assert_eq!(shaped.runs()[0].range.byte_range, 0..12);
+    assert_eq!(shaped.runs()[1].range.byte_range, 12..16);
+    assert_eq!(shaped.fonts()[shaped.runs()[0].font_index], inter);
+    assert_eq!(shaped.fonts()[shaped.runs()[1].font_index], mono);
+}
+
+#[test]
+fn plain_ascii_cold_layout_fastpath_handles_empty_kerning_ligatures_crlf_and_wrapping() {
+    let mut text = TextSystem::default();
+    let style = TextStyle::new(14.0, 400.0);
+
+    // Empty string still produces a valid single cursor-height line.
+    let empty = text.layout_rich("", &[], style, 1.0, None);
+    assert_eq!(empty.lines().count(), 1);
+
+    // Warm the ASCII shape table and exercise the cold single-face ASCII post-pass short-circuit
+    // across kerning, ligature triggers, CRLF newlines, and narrow wrapping.
+    for sample in [
+        "First warmup label",
+        "Second warmup label",
+        "AVATAR Wait To Yo Va We",
+        "office waffle fi fl ffi",
+        "alpha\r\nbeta\ngamma",
+    ] {
+        let layout = text.layout_rich(sample, &[], style, 1.0, None);
+        assert!(layout.lines().count() >= 1);
+        assert!(layout.width() > 0.0);
+        assert!(!text.has_unresolved_fallback, "plain ASCII should never mark unresolved fallback");
+    }
+
+    let wrapped = text.layout_rich(
+        "The quick brown fox jumps over the lazy dog while testing AVATAR Wait To wrapping",
+        &[],
+        style,
+        1.0,
+        Some(120.0),
+    );
+    assert!(wrapped.lines().count() >= 3, "narrow max_width must wrap plain ASCII cleanly");
+}

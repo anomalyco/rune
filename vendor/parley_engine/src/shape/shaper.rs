@@ -3,6 +3,7 @@
 
 //! Shaping of text.
 
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::mem;
 use core::sync::atomic::{AtomicUsize, Ordering};
@@ -10,6 +11,7 @@ use harfrust::ShapeOptions as HarfShapeOptions;
 use linebender_resource_handle::{Blob, FontData};
 use parlance::{FontFeature, FontVariation, Language};
 
+use crate::shape::ascii_table;
 use crate::shape::shaped_text::FontMetrics;
 use crate::{
     Analysis, CharInfo, ShapedText,
@@ -94,6 +96,11 @@ pub struct Shaper {
     shape_plan_cache: LruCache<cache::ShapePlanId, harfrust::ShapePlan>,
     /// Each run's font metrics and units per em (Rune: `vendor/parley_engine.patch`).
     run_metrics_cache: LruCache<cache::RunMetricsId, (FontMetrics, f32)>,
+    /// Lazily verified per-`ShapePlan` ASCII shaping fast-path tables
+    /// (Rune: `vendor/parley_engine.patch`).
+    ascii_table_cache: cache::AsciiTableCache,
+    ascii_fast_path_enabled: bool,
+    ascii_table_hits: usize,
     unicode_buffer: Option<harfrust::UnicodeBuffer>,
     features: Vec<harfrust::Feature>,
     char_cluster: CharCluster,
@@ -107,11 +114,15 @@ impl Default for Shaper {
         const MAX_SHAPE_INSTANCE_ENTRIES: usize = 12;
         const MAX_SHAPE_PLAN_ENTRIES: usize = 12;
         const MAX_RUN_METRICS_ENTRIES: usize = 16;
+        const MAX_ASCII_TABLE_ENTRIES: usize = 12;
         Self {
             shape_data_cache: LruCache::new(MAX_SHAPE_DATA_ENTRIES),
             shape_instance_cache: LruCache::new(MAX_SHAPE_INSTANCE_ENTRIES),
             shape_plan_cache: LruCache::new(MAX_SHAPE_PLAN_ENTRIES),
             run_metrics_cache: LruCache::new(MAX_RUN_METRICS_ENTRIES),
+            ascii_table_cache: cache::AsciiTableCache::new(MAX_ASCII_TABLE_ENTRIES),
+            ascii_fast_path_enabled: true,
+            ascii_table_hits: 0,
             unicode_buffer: Some(harfrust::UnicodeBuffer::new()),
             features: Vec::new(),
             char_cluster: CharCluster::default(),
@@ -169,6 +180,7 @@ impl Shaper {
                 .iter()
                 .map(|e| e.id.heap_bytes())
                 .sum::<usize>();
+        let ascii_caches = self.ascii_table_cache.retained_bytes();
         let features = self.features.capacity() * size_of::<harfrust::Feature>();
         let char_cluster = self.char_cluster.retained_bytes();
         let unicode_buffer = self.peak_buffer_chars
@@ -178,6 +190,7 @@ impl Shaper {
             + shape_instances
             + shape_plans
             + run_metrics
+            + ascii_caches
             + features
             + char_cluster
             + unicode_buffer
@@ -188,6 +201,22 @@ impl Shaper {
     #[inline]
     pub fn total_retained_bytes() -> usize {
         TOTAL_SHAPER_BYTES.load(Ordering::Relaxed)
+    }
+
+    /// Enables or disables the verified `AsciiShapeTable` fast path for differential testing
+    /// against full HarfRust shaping (Rune: `vendor/parley_engine.patch`).
+    #[doc(hidden)]
+    #[inline]
+    pub fn set_ascii_fast_path_enabled(&mut self, enabled: bool) {
+        self.ascii_fast_path_enabled = enabled;
+    }
+
+    /// Number of shaped runs served by `AsciiShapeTable` on this shaper instance
+    /// (Rune: `vendor/parley_engine.patch`).
+    #[doc(hidden)]
+    #[inline]
+    pub fn ascii_table_hits(&self) -> usize {
+        self.ascii_table_hits
     }
 
     fn sync_retained_bytes(&mut self) {
@@ -210,7 +239,7 @@ impl Shaper {
     /// language.
     ///
     /// `char_style_indices` holds per-character style indices; these are copied onto
-    /// [`Character`][super::Character`] and [`ShapedCluster`][super::ShapedCluster]. A shaped
+    /// [`Character`][super::Character] and [`ShapedCluster`][super::ShapedCluster]. A shaped
     /// cluster's style index is that of its logically first constituent character.
     ///
     /// Characters that don't have a particular script have their script resolved based on
@@ -246,6 +275,7 @@ impl Shaper {
         let features_cap_before = self.features.capacity();
         let cluster_bytes_before = self.char_cluster.retained_bytes();
         let mut shaper_grew = false;
+        let text_is_ascii = text.is_ascii();
 
         let mut previous_item_end = 0;
         let mut itemizer = analysis.itemize(text);
@@ -262,15 +292,13 @@ impl Shaper {
 
             loop {
                 let segment = itemizer
-                    .next(
-                        #[inline(always)]
-                        |text_range| text_range.char_range.end == item.char_end as usize,
-                    )
+                    .next_up_to(item.char_end as usize)
                     .expect("A segment must be yielded, given items tile the full text exactly");
 
                 if shape_segment(
                     self,
                     text,
+                    text_is_ascii,
                     &segment,
                     &item.options,
                     &mut select_font,
@@ -324,6 +352,318 @@ impl Shaper {
     }
 }
 
+/// Resolves cached run font metrics and units-per-em for `(font, options, coords)`.
+fn resolve_run_metrics(
+    run_metrics_cache: &mut LruCache<cache::RunMetricsId, (FontMetrics, f32)>,
+    font: &FontInstance,
+    options: &ShapeOptions<'_>,
+    coords: &[harfrust::NormalizedCoord],
+    shaper_grew: &mut bool,
+) -> (FontMetrics, f32) {
+    *run_metrics_cache.entry(
+        cache::RunMetricsKey::new(
+            cache::ShapeInstanceKey::new(
+                font.font.data.id(),
+                font.font.index,
+                &font.synthesis,
+                Some(options.variations),
+            ),
+            options.font_size,
+        ),
+        || {
+            *shaper_grew = true;
+            let font_ref =
+                skrifa::FontRef::from_index(font.font.data.as_ref(), font.font.index).unwrap();
+            let metrics = skrifa::metrics::Metrics::new(
+                &font_ref,
+                skrifa::prelude::Size::new(options.font_size),
+                coords,
+            );
+            (
+                FontMetrics::from_skrifa_metrics(&metrics, options.font_size),
+                metrics.units_per_em as f32,
+            )
+        },
+    )
+}
+
+/// Shape a single run of `segment` with `font`, appending it to `shaped_text`.
+fn shape_run(
+    scx: &mut Shaper,
+    text: &str,
+    text_is_ascii: bool,
+    segment: &Segment,
+    options: &ShapeOptions<'_>,
+    direction: harfrust::Direction,
+    hb_script: harfrust::Script,
+    language: Option<&harfrust::Language>,
+    char_info: &[CharInfo],
+    char_style_indices: &[u16],
+    font: &FontInstance,
+    range: TextRange,
+    known_ascii_mask: Option<u128>,
+    shaped_text: &mut ShapedText,
+    shaper_grew: &mut bool,
+) {
+    // The platform's face: its host measures the run and draws it (`platform`).
+    if let Some(platform) = crate::platform::shaper(font.font.data.id()) {
+        shape_platform_run(
+            platform,
+            text,
+            range,
+            segment,
+            options,
+            char_info,
+            char_style_indices,
+            font,
+            shaped_text,
+        );
+        return;
+    }
+
+    let run_text = &text[range.byte_range.clone()];
+    let run_ascii_mask = if scx.ascii_fast_path_enabled
+        && direction == harfrust::Direction::LeftToRight
+        && hb_script == harfrust::script::LATIN
+    {
+        known_ascii_mask.or_else(|| {
+            (range.byte_range.len() == range.char_range.len())
+                .then(|| ascii_table::scan_plain_ascii(run_text.as_bytes()))
+                .flatten()
+        })
+    } else {
+        None
+    };
+
+    let mut build_ascii_table = false;
+    if let Some(used_mask) = run_ascii_mask {
+        let plan_key = cache::ShapePlanKey::new(
+            font.font.data.id(),
+            font.font.index,
+            &font.synthesis,
+            direction,
+            hb_script,
+            language.cloned(),
+            &scx.features,
+            Some(options.variations),
+        );
+        let mut need_insert_cold = false;
+        match scx.ascii_table_cache.get_mut(&plan_key) {
+            Some(cache::AsciiTableState::Ready(table)) => {
+                if table.can_shape(run_text.as_bytes(), used_mask, text_is_ascii) {
+                    let metrics = resolve_run_metrics(
+                        &mut scx.run_metrics_cache,
+                        font,
+                        options,
+                        table.normalized_coords(),
+                        shaper_grew,
+                    );
+                    shaped_text.push_ascii_run(
+                        text,
+                        range,
+                        segment,
+                        options,
+                        char_info,
+                        char_style_indices,
+                        font,
+                        table,
+                        metrics,
+                    );
+                    scx.ascii_table_hits += 1;
+                    return;
+                }
+            }
+            Some(cache::AsciiTableState::Cold) => {
+                build_ascii_table = true;
+            }
+            Some(cache::AsciiTableState::Ineligible) => {}
+            None => {
+                need_insert_cold = true;
+            }
+        }
+        if need_insert_cold {
+            scx.ascii_table_cache.insert_cold(plan_key);
+            *shaper_grew = true;
+        }
+    }
+
+    // TODO: How do we want to handle errors like this?
+    let font_ref =
+        harfrust::FontRef::from_index(font.font.data.as_ref(), font.font.index).unwrap();
+
+    // Create harfrust shaper
+    let shaper_data = scx.shape_data_cache.entry(
+        cache::ShapeDataKey::new(font.font.data.id(), font.font.index),
+        || {
+            *shaper_grew = true;
+            harfrust::ShaperData::new(&font_ref)
+        },
+    );
+    let instance = scx.shape_instance_cache.entry(
+        cache::ShapeInstanceKey::new(
+            font.font.data.id(),
+            font.font.index,
+            &font.synthesis,
+            Some(options.variations),
+        ),
+        || {
+            *shaper_grew = true;
+            harfrust::ShaperInstance::from_variations(
+                &font_ref,
+                variations_iter(&font.synthesis, options.variations),
+            )
+        },
+    );
+
+    let harf_shaper = shaper_data
+        .shaper(&font_ref)
+        .instance(Some(instance))
+        .build();
+    let shaper_plan = scx.shape_plan_cache.entry(
+        cache::ShapePlanKey::new(
+            font.font.data.id(),
+            font.font.index,
+            &font.synthesis,
+            direction,
+            hb_script,
+            language.cloned(),
+            &scx.features,
+            Some(options.variations),
+        ),
+        || {
+            *shaper_grew = true;
+            harfrust::ShapePlan::new(
+                &harf_shaper,
+                direction,
+                Some(hb_script),
+                language,
+                &scx.features,
+            )
+        },
+    );
+
+    let mut buffer = mem::take(&mut scx.unicode_buffer).unwrap();
+    if build_ascii_table {
+        let (built, returned_buf) = ascii_table::AsciiShapeTable::build(
+            font.font.data.as_ref(),
+            font.font.index,
+            &harf_shaper,
+            shaper_plan,
+            language,
+            &scx.features,
+            buffer,
+        );
+        buffer = returned_buf;
+        let plan_key = cache::ShapePlanKey::new(
+            font.font.data.id(),
+            font.font.index,
+            &font.synthesis,
+            direction,
+            hb_script,
+            language.cloned(),
+            &scx.features,
+            Some(options.variations),
+        );
+        if let Some(slot) = scx.ascii_table_cache.get_mut(&plan_key) {
+            *slot = match built {
+                Some(table) => cache::AsciiTableState::Ready(Box::new(table)),
+                None => cache::AsciiTableState::Ineligible,
+            };
+            *shaper_grew = true;
+            if let Some(used_mask) = run_ascii_mask
+                && let cache::AsciiTableState::Ready(table) = &*slot
+                && table.can_shape(run_text.as_bytes(), used_mask, text_is_ascii)
+            {
+                let metrics = resolve_run_metrics(
+                    &mut scx.run_metrics_cache,
+                    font,
+                    options,
+                    table.normalized_coords(),
+                    shaper_grew,
+                );
+                shaped_text.push_ascii_run(
+                    text,
+                    range,
+                    segment,
+                    options,
+                    char_info,
+                    char_style_indices,
+                    font,
+                    table,
+                    metrics,
+                );
+                scx.ascii_table_hits += 1;
+                scx.unicode_buffer = Some(buffer);
+                return;
+            }
+        }
+    }
+
+    // Prepare harfrust buffer
+    buffer.clear();
+    buffer.set_cluster_level(harfrust::BufferClusterLevel::MonotoneCharacters);
+
+    // Use the entire run text including newlines.
+    let run_chars = range.char_range.len();
+    buffer.reserve(run_chars);
+    if run_chars > scx.peak_buffer_chars {
+        scx.peak_buffer_chars = run_chars;
+        *shaper_grew = true;
+    }
+    #[expect(clippy::cast_possible_truncation, reason = "Deferred")]
+    for (i, ch) in run_text.chars().enumerate() {
+        // Ensure that each cluster's index matches the index into `infos`. This is required
+        // for efficient cluster lookup within `data.rs`.
+        //
+        // In other words, instead of using `buffer.push_str`, which iterates `run_text`
+        // with `char_indices`, push each char individually via `.chars` with a cluster index
+        // that matches its `infos` counterpart. This allows us to lookup `infos` via cluster
+        // index in `data.rs`.
+        buffer.add(ch, i as u32);
+    }
+
+    buffer.set_pre_context(&text[..range.byte_range.start]);
+    buffer.set_post_context(&text[range.byte_range.end..]);
+    buffer.set_direction(direction);
+    buffer.set_script(hb_script);
+
+    if let Some(lang) = language {
+        buffer.set_language(lang.clone());
+    }
+
+    let glyph_buffer = harf_shaper.shape(
+        buffer,
+        HarfShapeOptions::new()
+            .plan(Some(shaper_plan))
+            .features(&scx.features)
+            .point_size(Some(options.font_size)),
+    );
+
+    let metrics = resolve_run_metrics(
+        &mut scx.run_metrics_cache,
+        font,
+        options,
+        harf_shaper.coords(),
+        shaper_grew,
+    );
+    shaped_text.push_run(
+        text,
+        range,
+        segment,
+        options,
+        char_info,
+        char_style_indices,
+        font,
+        glyph_buffer.glyph_infos(),
+        glyph_buffer.glyph_positions(),
+        harf_shaper.coords(),
+        metrics,
+    );
+
+    // Replace buffer to reuse allocation in the next run.
+    scx.unicode_buffer = Some(glyph_buffer.clear());
+}
+
 /// Shape one segment.
 ///
 /// Returns `Err(())` if shaping should be aborted, which happens iff [`FontSelector::select_font`]
@@ -331,6 +671,7 @@ impl Shaper {
 fn shape_segment(
     scx: &mut Shaper,
     text: &str,
+    text_is_ascii: bool,
     segment: &Segment,
     options: &ShapeOptions<'_>,
     select_font: &mut impl FontSelector,
@@ -354,8 +695,6 @@ fn shape_segment(
         return Ok(()); // No clusters
     }
 
-    let char_cluster = &mut scx.char_cluster;
-
     // Shaping inputs that are constant over the segment.
     let direction = if segment.bidi_level.is_rtl() {
         harfrust::Direction::RightToLeft
@@ -376,153 +715,12 @@ fn shape_segment(
         )
     }));
 
-    // Shape a run of the segment with a single font, appending it to `shaped_text`.
-    let mut shape_run = |font: &FontInstance, range: TextRange| {
-        // The platform's face: its host measures the run and draws it (`platform`).
-        if let Some(platform) = crate::platform::shaper(font.font.data.id()) {
-            shape_platform_run(platform, text, range, segment, options, char_info, char_style_indices, font, shaped_text);
-            return;
-        }
-        // TODO: How do we want to handle errors like this?
-        let font_ref =
-            harfrust::FontRef::from_index(font.font.data.as_ref(), font.font.index).unwrap();
-
-        // Create harfrust shaper
-        let shaper_data = scx.shape_data_cache.entry(
-            cache::ShapeDataKey::new(font.font.data.id(), font.font.index),
-            || {
-                *shaper_grew = true;
-                harfrust::ShaperData::new(&font_ref)
-            },
-        );
-        let instance = scx.shape_instance_cache.entry(
-            cache::ShapeInstanceKey::new(
-                font.font.data.id(),
-                font.font.index,
-                &font.synthesis,
-                Some(options.variations),
-            ),
-            || {
-                *shaper_grew = true;
-                harfrust::ShaperInstance::from_variations(
-                    &font_ref,
-                    variations_iter(&font.synthesis, options.variations),
-                )
-            },
-        );
-
-        let harf_shaper = shaper_data
-            .shaper(&font_ref)
-            .instance(Some(instance))
-            .build();
-        let shaper_plan = scx.shape_plan_cache.entry(
-            cache::ShapePlanKey::new(
-                font.font.data.id(),
-                font.font.index,
-                &font.synthesis,
-                direction,
-                hb_script,
-                language.clone(),
-                &scx.features,
-                Some(options.variations),
-            ),
-            || {
-                *shaper_grew = true;
-                harfrust::ShapePlan::new(
-                    &harf_shaper,
-                    direction,
-                    Some(hb_script),
-                    language.as_ref(),
-                    &scx.features,
-                )
-            },
-        );
-
-        // Prepare harfrust buffer
-        let mut buffer = mem::take(&mut scx.unicode_buffer).unwrap();
-        buffer.clear();
-        buffer.set_cluster_level(harfrust::BufferClusterLevel::MonotoneCharacters);
-
-        // Use the entire run text including newlines.
-        let run_text = &text[range.byte_range.clone()];
-        let run_chars = range.char_range.len();
-        buffer.reserve(run_chars);
-        if run_chars > scx.peak_buffer_chars {
-            scx.peak_buffer_chars = run_chars;
-            *shaper_grew = true;
-        }
-        #[expect(clippy::cast_possible_truncation, reason = "Deferred")]
-        for (i, ch) in run_text.chars().enumerate() {
-            // Ensure that each cluster's index matches the index into `infos`. This is required
-            // for efficient cluster lookup within `data.rs`.
-            //
-            // In other words, instead of using `buffer.push_str`, which iterates `run_text`
-            // with `char_indices`, push each char individually via `.chars` with a cluster index
-            // that matches its `infos` counterpart. This allows us to lookup `infos` via cluster
-            // index in `data.rs`.
-            buffer.add(ch, i as u32);
-        }
-
-        buffer.set_pre_context(&text[..range.byte_range.start]);
-        buffer.set_post_context(&text[range.byte_range.end..]);
-        buffer.set_direction(direction);
-        buffer.set_script(hb_script);
-
-        if let Some(lang) = &language {
-            buffer.set_language(lang.clone());
-        }
-
-        let glyph_buffer = harf_shaper.shape(
-            buffer,
-            HarfShapeOptions::new()
-                .plan(Some(shaper_plan))
-                .features(&scx.features)
-                .point_size(Some(options.font_size)),
-        );
-
-        // A run's metrics depend on its font instance and size alone: made once for each.
-        let metrics = *scx.run_metrics_cache.entry(
-            cache::RunMetricsKey::new(
-                cache::ShapeInstanceKey::new(
-                    font.font.data.id(),
-                    font.font.index,
-                    &font.synthesis,
-                    Some(options.variations),
-                ),
-                options.font_size,
-            ),
-            || {
-                *shaper_grew = true;
-                let font_ref =
-                    skrifa::FontRef::from_index(font.font.data.as_ref(), font.font.index).unwrap();
-                let metrics = skrifa::metrics::Metrics::new(
-                    &font_ref,
-                    skrifa::prelude::Size::new(options.font_size),
-                    harf_shaper.coords(),
-                );
-                (
-                    FontMetrics::from_skrifa_metrics(&metrics, options.font_size),
-                    metrics.units_per_em as f32,
-                )
-            },
-        );
-        shaped_text.push_run(
-            text,
-            range,
-            segment,
-            options,
-            char_info,
-            char_style_indices,
-            font,
-            glyph_buffer.glyph_infos(),
-            glyph_buffer.glyph_positions(),
-            harf_shaper.coords(),
-            metrics,
-        );
-
-        // Replace buffer to reuse allocation in the next run.
-        scx.unicode_buffer = Some(glyph_buffer.clear());
-    };
+    // Pre-scan plain ASCII segments once so single-run shaping avoids rescanning bytes, while
+    // keeping exact per-grapheme `select_font` calls to preserve font-stack fallback priority and
+    // custom selector behaviour with zero duplicate callbacks.
+    let seg_ascii_mask = (segment_text.len() == segment_char_info.len())
+        .then(|| ascii_table::scan_plain_ascii(segment_text.as_bytes()))
+        .flatten();
 
     // This is the run being accumulated, i.e., consecutive graphemes for which `select_font`
     // returns the same font.
@@ -546,7 +744,8 @@ fn shape_segment(
 
     for grapheme_length in grapheme_lengths {
         let (byte_start, char_start) = (byte_end, char_end);
-        char_cluster.fill(chars.by_ref().take(grapheme_length), &mut byte_end);
+        scx.char_cluster
+            .fill(chars.by_ref().take(grapheme_length), &mut byte_end);
         char_end += grapheme_length;
         let grapheme = TextRange {
             byte_range: byte_start..byte_end,
@@ -554,7 +753,7 @@ fn shape_segment(
         };
 
         let font = select_font
-            .select_font(segment, options, char_cluster)
+            .select_font(segment, options, &mut scx.char_cluster)
             .ok_or(())?;
 
         if let Some((run_font, run_range)) = &mut run
@@ -563,15 +762,49 @@ fn shape_segment(
             run_range.byte_range.end = byte_end;
             run_range.char_range.end = char_end;
         } else {
+            let next_font: FontInstance = font.into();
             if let Some((run_font, run_range)) = run.take() {
                 // The font changed: shape the previous run.
-                shape_run(&run_font, run_range);
+                shape_run(
+                    scx,
+                    text,
+                    text_is_ascii,
+                    segment,
+                    options,
+                    direction,
+                    hb_script,
+                    language.as_ref(),
+                    char_info,
+                    char_style_indices,
+                    &run_font,
+                    run_range,
+                    None,
+                    shaped_text,
+                    shaper_grew,
+                );
             }
-            run = Some((font.into(), grapheme));
+            run = Some((next_font, grapheme));
         }
     }
     if let Some((run_font, run_range)) = run {
-        shape_run(&run_font, run_range);
+        let known_mask = (run_range == segment.range).then_some(seg_ascii_mask).flatten();
+        shape_run(
+            scx,
+            text,
+            text_is_ascii,
+            segment,
+            options,
+            direction,
+            hb_script,
+            language.as_ref(),
+            char_info,
+            char_style_indices,
+            &run_font,
+            run_range,
+            known_mask,
+            shaped_text,
+            shaper_grew,
+        );
     }
 
     Ok(())
@@ -597,7 +830,7 @@ fn variations_iter<'a>(
 
 /// A run in the platform's face (`platform`), appended to `shaped_text`: its host gives a glyph
 /// per grapheme, with units it draws whole between the run's break opportunities.
-#[expect(clippy::too_many_arguments, reason = "the shape_run closure's inputs")]
+#[expect(clippy::too_many_arguments, reason = "the shape_run inputs")]
 fn shape_platform_run(
     shaper: crate::platform::PlatformShaper,
     text: &str,
@@ -612,8 +845,15 @@ fn shape_platform_run(
     let run_text = &text[range.byte_range.clone()];
     let (mut graphemes, mut units, mut clusters) = (Vec::new(), Vec::new(), Vec::new());
     let mut after_newline = false;
-    for (i, ((at, ch), info)) in run_text.char_indices().zip(&char_info[range.char_range.clone()]).enumerate() {
-        let newline = matches!(ch, '\n' | '\r' | '\u{0B}' | '\u{0C}' | '\u{85}' | '\u{2028}' | '\u{2029}');
+    for (i, ((at, ch), info)) in run_text
+        .char_indices()
+        .zip(&char_info[range.char_range.clone()])
+        .enumerate()
+    {
+        let newline = matches!(
+            ch,
+            '\n' | '\r' | '\u{0B}' | '\u{0C}' | '\u{85}' | '\u{2028}' | '\u{2029}'
+        );
         let grapheme = i == 0 || info.is_grapheme_start() || newline || after_newline;
         if grapheme {
             #[expect(clippy::cast_possible_truncation, reason = "a run is under 4 GiB")]
@@ -684,7 +924,10 @@ fn shape_platform_run(
         &infos,
         &positions,
         &[],
-        (FontMetrics::from_skrifa_metrics(&metrics, options.font_size), upem),
+        (
+            FontMetrics::from_skrifa_metrics(&metrics, options.font_size),
+            upem,
+        ),
     );
 }
 

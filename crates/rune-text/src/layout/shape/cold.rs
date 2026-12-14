@@ -555,180 +555,140 @@ impl TextSystem {
         };
         let no_quant = crate::layout::mono_cells::MonoQuant::EMPTY;
         build_into(
-            &mut layout,
-            &mut self.layout_cx,
-            &mut self.font_cx,
-            &[],
-            &widen,
-            &weights,
-            &pre_fits,
-            &[],
-            &pre_bold,
-            &[],
-            &no_quant,
+            &mut layout, &mut self.layout_cx, &mut self.font_cx,
+            &[], &widen, &weights, &pre_fits, &[], &pre_bold, &[], &no_quant,
         );
-        // On Windows, verify system faces match DirectWrite's pick and optical scales after Pass 1.
-        let font_scales = self.optical_scale_corrections(
-            &layout,
-            text,
-            scale,
-            style.family,
-            &flat_styles,
-            &mono_spans,
-            &script_runs,
-        );
-        let family_overrides = self.family_feature_overrides(
-            &layout,
-            text,
-            mono_style,
-            &mono_spans,
-            &flat_styles,
-            features,
-            explicit_trak,
-            &scratch.resolved_styles.features,
-            predicted_family_feats.as_deref(),
-        );
-        let weight_corr = self.verify_weights(system, &weights, &weight_map, style, &layout);
-        if !weight_corr.is_empty() || !font_scales.is_empty() || !family_overrides.is_empty() {
-            weights.extend(weight_corr);
-            build_into(
-                &mut layout,
-                &mut self.layout_cx,
-                &mut self.font_cx,
-                &[],
-                &widen,
-                &weights,
-                &pre_fits,
-                &font_scales,
-                &pre_bold,
-                &family_overrides,
-                &no_quant,
-            );
-        }
-        // Verify inline-code padding fits and synthetic bold against the shaped runs; re-shape
-        // only when a dynamic fallback or optical scale produced a different result than Pass 1.
-        let mut fits = if line_height_mode == LineHeightMode::Relative {
-            strut.map_or_else(Vec::new, |strut| {
-                inline_fit::mono_fits(&layout, text, spans, style, scale, strut)
-            })
-        } else {
-            Vec::new()
-        };
-        fits.retain(|(r, _)| {
-            !flat_styles.iter().any(|s| {
-                s.span_line_height_mode()
-                    .is_some_and(|m| m != LineHeightMode::Relative)
-                    && (s.start() as usize) < r.end
-                    && r.start < (s.end() as usize)
-            })
-        });
-        // Bold asked of a system face with no bold draws synthetic bold, as Chromium's does.
-        let bolds = system
-            && (style.weight >= 600.0
-                || spans.iter().any(|s| s.weight.is_some_and(|w| w >= 600.0)));
-        let bold = if bolds {
-            synthetic_bold::inks(
-                &system_weight::synthetic_bold(
-                    &mut self.system_faces,
-                    &mut self.font_cx,
-                    &self.font_files,
-                    &layout,
-                    wanted,
-                ),
-                spans,
-            )
-        } else {
-            Vec::new()
-        };
-        if fits != pre_fits || bold != pre_bold {
-            build_into(
-                &mut layout,
-                &mut self.layout_cx,
-                &mut self.font_cx,
-                &[],
-                &widen,
-                &weights,
-                &fits,
-                &font_scales,
-                &bold,
-                &family_overrides,
-                &no_quant,
-            );
-        }
-        // The spacing each run got, against the spacing its own font needs.
-        let can_skip_exact = span_ls.is_empty()
-            && given_map.is_empty()
-            && base_trak == 0.0
-            && scratch.zero_spacing.is_empty()
-            && style.size > 0.0;
-        let mut exact = if can_skip_exact && !self.runs_need_exact_spacing(&layout, base_spacing) {
-            Vec::new()
-        } else {
-            span_ls.exact_spacings(
-                &layout,
-                &scratch.zero_spacing,
-                style.tracking,
-                scale,
-                |at| given_map.get(at).map_or(base_spacing, |v| v.0),
-                |font, sz| {
-                    let Some(trak) = font_trak(&mut self.traks, &font.data, font.index) else {
-                        return 0.0;
-                    };
-                    let run_feats = self.face_family_features(&font.data, font.index);
-                    let on = crate::fonts::family_features::resolve_tracked(
-                        run_feats.as_deref(),
-                        explicit_trak,
-                    );
-                    trak_spacing(Some(trak), sz, on)
-                },
-            )
-        };
-        if scan.may_have_guarded_symbol {
-            crate::layout::symbol_spacing::merge_symbol_spacing(
+        let plain_ascii_clean = scan.is_ascii
+            && spans.is_empty() && flat_styles.is_empty() && no_inline_extras
+            && script_runs.is_empty() && !system && base_trak == 0.0 && style.size > 0.0
+            && self.plain_ascii_single_face_clean(&layout, predicted_family_feats.as_deref(), scan.has_ctrl);
+        if !plain_ascii_clean {
+            // On Windows, verify system faces match DirectWrite's pick and optical scales after Pass 1.
+            let font_scales = self.optical_scale_corrections(
                 &layout,
                 text,
                 scale,
-                &mut exact,
-                |at| span_ls.given_at(at, given_map.get(at).map_or(base_spacing, |v| v.0)),
-            );
-        }
-        if !exact.is_empty() {
-            build_into(
-                &mut layout,
-                &mut self.layout_cx,
-                &mut self.font_cx,
-                &exact,
-                &widen,
-                &weights,
-                &fits,
-                &font_scales,
-                &bold,
-                &family_overrides,
-                &no_quant,
-            );
-        }
-        let has_mono_range = mono_style
-            || has_mono_span
-            || flat_styles
-                .iter()
-                .any(|s| s.span_family().is_some_and(crate::SpanFamily::is_mono));
-        if has_mono_range && !scan.is_ascii {
-            let mono_quant = self.mono_cell_quantization(
-                &layout,
-                text,
-                spans,
+                style.family,
                 &flat_styles,
-                style,
-                scale,
+                &mono_spans,
+                &script_runs,
+            );
+            let family_overrides = self.family_feature_overrides(
+                &layout,
+                text,
                 mono_style,
                 &mono_spans,
-                base_spacing,
-                &given_map,
-                &span_ls,
-                &exact,
-                &bold,
+                &flat_styles,
+                features,
+                explicit_trak,
+                &scratch.resolved_styles.features,
+                predicted_family_feats.as_deref(),
             );
-            if !mono_quant.is_empty() {
+            let weight_corr = self.verify_weights(system, &weights, &weight_map, style, &layout);
+            if !weight_corr.is_empty() || !font_scales.is_empty() || !family_overrides.is_empty() {
+                weights.extend(weight_corr);
+                build_into(
+                    &mut layout,
+                    &mut self.layout_cx,
+                    &mut self.font_cx,
+                    &[],
+                    &widen,
+                    &weights,
+                    &pre_fits,
+                    &font_scales,
+                    &pre_bold,
+                    &family_overrides,
+                    &no_quant,
+                );
+            }
+            // Verify inline-code padding fits and synthetic bold against the shaped runs; re-shape
+            // only when a dynamic fallback or optical scale produced a different result than Pass 1.
+            let mut fits = if line_height_mode == LineHeightMode::Relative {
+                strut.map_or_else(Vec::new, |strut| {
+                    inline_fit::mono_fits(&layout, text, spans, style, scale, strut)
+                })
+            } else {
+                Vec::new()
+            };
+            fits.retain(|(r, _)| {
+                !flat_styles.iter().any(|s| {
+                    s.span_line_height_mode()
+                        .is_some_and(|m| m != LineHeightMode::Relative)
+                        && (s.start() as usize) < r.end
+                        && r.start < (s.end() as usize)
+                })
+            });
+            // Bold asked of a system face with no bold draws synthetic bold, as Chromium's does.
+            let bolds = system
+                && (style.weight >= 600.0
+                    || spans.iter().any(|s| s.weight.is_some_and(|w| w >= 600.0)));
+            let bold = if bolds {
+                synthetic_bold::inks(
+                    &system_weight::synthetic_bold(
+                        &mut self.system_faces,
+                        &mut self.font_cx,
+                        &self.font_files,
+                        &layout,
+                        wanted,
+                    ),
+                    spans,
+                )
+            } else {
+                Vec::new()
+            };
+            if fits != pre_fits || bold != pre_bold {
+                build_into(
+                    &mut layout,
+                    &mut self.layout_cx,
+                    &mut self.font_cx,
+                    &[],
+                    &widen,
+                    &weights,
+                    &fits,
+                    &font_scales,
+                    &bold,
+                    &family_overrides,
+                    &no_quant,
+                );
+            }
+            // The spacing each run got, against the spacing its own font needs.
+            let can_skip_exact = span_ls.is_empty()
+                && given_map.is_empty()
+                && base_trak == 0.0
+                && scratch.zero_spacing.is_empty()
+                && style.size > 0.0;
+            let mut exact = if can_skip_exact && !self.runs_need_exact_spacing(&layout, base_spacing) {
+                Vec::new()
+            } else {
+                span_ls.exact_spacings(
+                    &layout,
+                    &scratch.zero_spacing,
+                    style.tracking,
+                    scale,
+                    |at| given_map.get(at).map_or(base_spacing, |v| v.0),
+                    |font, sz| {
+                        let Some(trak) = font_trak(&mut self.traks, &font.data, font.index) else {
+                            return 0.0;
+                        };
+                        let run_feats = self.face_family_features(&font.data, font.index);
+                        let on = crate::fonts::family_features::resolve_tracked(
+                            run_feats.as_deref(),
+                            explicit_trak,
+                        );
+                        trak_spacing(Some(trak), sz, on)
+                    },
+                )
+            };
+            if scan.may_have_guarded_symbol {
+                crate::layout::symbol_spacing::merge_symbol_spacing(
+                    &layout,
+                    text,
+                    scale,
+                    &mut exact,
+                    |at| span_ls.given_at(at, given_map.get(at).map_or(base_spacing, |v| v.0)),
+                );
+            }
+            if !exact.is_empty() {
                 build_into(
                     &mut layout,
                     &mut self.layout_cx,
@@ -740,8 +700,45 @@ impl TextSystem {
                     &font_scales,
                     &bold,
                     &family_overrides,
-                    &mono_quant,
+                    &no_quant,
                 );
+            }
+            let has_mono_range = mono_style
+                || has_mono_span
+                || flat_styles
+                    .iter()
+                    .any(|s| s.span_family().is_some_and(crate::SpanFamily::is_mono));
+            if has_mono_range && !scan.is_ascii {
+                let mono_quant = self.mono_cell_quantization(
+                    &layout,
+                    text,
+                    spans,
+                    &flat_styles,
+                    style,
+                    scale,
+                    mono_style,
+                    &mono_spans,
+                    base_spacing,
+                    &given_map,
+                    &span_ls,
+                    &exact,
+                    &bold,
+                );
+                if !mono_quant.is_empty() {
+                    build_into(
+                        &mut layout,
+                        &mut self.layout_cx,
+                        &mut self.font_cx,
+                        &exact,
+                        &widen,
+                        &weights,
+                        &fits,
+                        &font_scales,
+                        &bold,
+                        &family_overrides,
+                        &mono_quant,
+                    );
+                }
             }
         }
         layout.align(align, justify::alignment(fit));
