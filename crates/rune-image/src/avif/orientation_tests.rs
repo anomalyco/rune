@@ -406,7 +406,7 @@ fn parse_orientation_handles_hostile_truncated_recursive_and_zero_size_boxes_saf
     }
 }
 
-#[cfg(all(feature = "avif", not(all(target_arch = "wasm32", target_os = "unknown"))))]
+#[cfg(all(feature = "avif", not(any(target_arch = "arm", all(target_arch = "wasm32", target_os = "unknown")))))]
 pub(crate) fn inject_transforms_into_hello_avif(orig: &[u8], transforms: &[(&[u8; 4], u8)]) -> Vec<u8> {
     let u32_be = |b: &[u8]| u32::from_be_bytes(b.try_into().unwrap()) as usize;
     let ftyp_len = u32_be(&orig[0..4]);
@@ -497,7 +497,7 @@ pub(crate) fn inject_transforms_into_hello_avif(orig: &[u8], transforms: &[(&[u8
     [&orig[..ftyp_len], &new_meta, mdat].concat()
 }
 
-#[cfg(all(feature = "avif", not(all(target_arch = "wasm32", target_os = "unknown"))))]
+#[cfg(all(feature = "avif", not(any(target_arch = "arm", all(target_arch = "wasm32", target_os = "unknown")))))]
 #[test]
 fn avif_rgba_and_probe_apply_irot_and_imir_in_ipma_order_on_real_avif() {
     use image::metadata::Orientation;

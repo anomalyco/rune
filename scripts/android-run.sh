@@ -3,7 +3,7 @@
 # Usage: scripts/android-run.sh [options] [example-dir]
 #   --build-only                 Build and sign the APK without installing or launching
 #   --release                    Build native libraries with Cargo release profile
-#   --abi arm64-v8a|x86_64       Target Android ABI (default: x86_64)
+#   --abi arm64-v8a|armeabi-v7a|x86_64|x86  Target Android ABI (default: x86_64)
 #   --compress-native-libs       Deflate lib/<abi>/*.so and classes*.dex (-9) and set
 #                                android:extractNativeLibs="true" if omitted (opt-in)
 #   --minify                     Shrink/optimize DEX with R8 (falls back to d8 if unavailable)
@@ -67,9 +67,26 @@ while [ "$#" -gt 0 ]; do
 done
 
 case "$ABI" in
-  arm64-v8a) TARGET="aarch64-linux-android" ;;
-  x86_64) TARGET="x86_64-linux-android" ;;
-  *) echo "unsupported ABI: $ABI (expected arm64-v8a or x86_64)" >&2; exit 2 ;;
+  arm64-v8a)
+    TARGET="aarch64-linux-android"
+    NDK_CLANG_PREFIX="aarch64-linux-android"
+    ;;
+  armeabi-v7a)
+    TARGET="armv7-linux-androideabi"
+    NDK_CLANG_PREFIX="armv7a-linux-androideabi"
+    ;;
+  x86_64)
+    TARGET="x86_64-linux-android"
+    NDK_CLANG_PREFIX="x86_64-linux-android"
+    ;;
+  x86)
+    TARGET="i686-linux-android"
+    NDK_CLANG_PREFIX="i686-linux-android"
+    ;;
+  *)
+    echo "unsupported ABI: $ABI (expected arm64-v8a, armeabi-v7a, x86_64, or x86)" >&2
+    exit 2
+    ;;
 esac
 
 for rule in ${USER_PROGUARD_RULES[@]+"${USER_PROGUARD_RULES[@]}"}; do
@@ -175,16 +192,61 @@ fi
 
 HOST_OS="$(uname -s)"
 case "$HOST_OS" in
-  Linux) PREBUILT="linux-x86_64" ;;
-  Darwin) PREBUILT="darwin-x86_64" ;;
+  Linux) PREBUILT_CANDIDATES=("linux-x86_64") ;;
+  Darwin) PREBUILT_CANDIDATES=("darwin-x86_64" "darwin-aarch64") ;;
   *) echo "unsupported host OS for scripts/android-run.sh: $HOST_OS" >&2; exit 1 ;;
 esac
 
-NDK_BIN="$NDK/toolchains/llvm/prebuilt/$PREBUILT/bin"
-CC_PATH="$(ls -1 "$NDK_BIN/$TARGET"*-clang 2>/dev/null | sort -V | tail -n 1)"
+NDK_BIN=""
+for candidate in "${PREBUILT_CANDIDATES[@]}"; do
+  if [ -d "$NDK/toolchains/llvm/prebuilt/$candidate/bin" ]; then
+    NDK_BIN="$NDK/toolchains/llvm/prebuilt/$candidate/bin"
+    break
+  fi
+done
+if [ -z "$NDK_BIN" ]; then
+  echo "Android NDK LLVM prebuilt bin directory not found under $NDK/toolchains/llvm/prebuilt" >&2
+  exit 1
+fi
+
+MIN_API=26
+CC_PATH=""
+if [ -x "$NDK_BIN/${NDK_CLANG_PREFIX}${MIN_API}-clang" ]; then
+  CC_PATH="$NDK_BIN/${NDK_CLANG_PREFIX}${MIN_API}-clang"
+else
+  BEST_ABOVE_API=""
+  BEST_ABOVE_PATH=""
+  BEST_BELOW_API=""
+  BEST_BELOW_PATH=""
+  for candidate in "$NDK_BIN/${NDK_CLANG_PREFIX}"*-clang; do
+    [ -x "$candidate" ] || continue
+    base="$(basename "$candidate")"
+    api="${base#"$NDK_CLANG_PREFIX"}"
+    api="${api%-clang}"
+    case "$api" in
+      ''|*[!0-9]*) continue ;;
+    esac
+    if [ "$api" -gt "$MIN_API" ]; then
+      if [ -z "$BEST_ABOVE_API" ] || [ "$api" -lt "$BEST_ABOVE_API" ]; then
+        BEST_ABOVE_API="$api"
+        BEST_ABOVE_PATH="$candidate"
+      fi
+    elif [ "$api" -lt "$MIN_API" ]; then
+      if [ -z "$BEST_BELOW_API" ] || [ "$api" -gt "$BEST_BELOW_API" ]; then
+        BEST_BELOW_API="$api"
+        BEST_BELOW_PATH="$candidate"
+      fi
+    fi
+  done
+  if [ -n "$BEST_BELOW_PATH" ]; then
+    CC_PATH="$BEST_BELOW_PATH"
+  elif [ -n "$BEST_ABOVE_PATH" ]; then
+    CC_PATH="$BEST_ABOVE_PATH"
+  fi
+fi
 AR_PATH="$NDK_BIN/llvm-ar"
 if [ -z "$CC_PATH" ] || [ ! -x "$CC_PATH" ]; then
-  echo "Android NDK clang not found for $TARGET in $NDK_BIN" >&2
+  echo "Android NDK clang not found for $ABI (${NDK_CLANG_PREFIX}*-clang) in $NDK_BIN" >&2
   exit 1
 fi
 
