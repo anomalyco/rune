@@ -273,10 +273,10 @@ fn windows_ndk_clang_discovery_matches_uppercase_cmd_and_bat() {
         },
     )
     .unwrap();
-    let armv7 = tc.ndk_tools_for_abi(AndroidAbi::ArmeabiV7a, 26).unwrap();
+    let armv7 = tc.resolve_ndk_abi_tools(AndroidAbi::ArmeabiV7a, 26).unwrap();
     assert_eq!(armv7.clang, armv7_upper_cmd);
     assert_eq!(armv7.clang_api, 26);
-    let x86_64 = tc.ndk_tools_for_abi(AndroidAbi::X86_64, 26).unwrap();
+    let x86_64 = tc.resolve_ndk_abi_tools(AndroidAbi::X86_64, 26).unwrap();
     assert_eq!(x86_64.clang, x86_64_upper_bat);
     assert_eq!(x86_64.clang_api, 26);
 }
