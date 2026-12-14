@@ -196,6 +196,14 @@ fn degenerate_or_non_finite_geometry_returns_away() {
         evaluate_aim_move([80.0, 72.0], [f32::INFINITY, 90.0], [180.0, 60.0, 160.0, 120.0], Side::Top, &cfg),
         AimMoveIntent::Away,
     );
+    assert_eq!(
+        evaluate_aim_move([80.0, 72.0], [100.0, 90.0], [f32::NAN, 60.0, 160.0, 120.0], Side::Right, &cfg),
+        AimMoveIntent::Away,
+    );
+    assert_eq!(
+        evaluate_aim_move([80.0, 72.0], [100.0, 90.0], [180.0, 60.0, f32::INFINITY, 120.0], Side::Right, &cfg),
+        AimMoveIntent::Away,
+    );
 }
 
 #[test]
@@ -272,14 +280,17 @@ fn tracker_jitter_cannot_reset_max_stall_until_submenu_entered_or_changed() {
     // By step 19, t = 2.25 > 2.05 -> original 1 s cap is exhausted.
     assert_eq!(tracker.remaining_grace("file", "export-sub", t), None);
 
-    // Entering the child submenu refreshes parent's `last_pos` and clears `lock_started`.
+    // Entering the child submenu refreshes parent's `last_pos` (from x = 90 to x = 200) and
+    // clears `lock_started`.
     tracker.record_pointer_move("export-sub", Some("file"), [200.0, 95.0], 3.0);
     assert_eq!(tracker.remaining_grace("file", "export-sub", 3.0), None);
-    // Returning leftward onto a parent sibling registers as Away (no spurious grace).
-    tracker.record_pointer_move("file", None, [80.0, 95.0], 3.05);
+    // Returning to x = 110 would look TowardTarget from stale x = 90, but registers as Away from
+    // the refreshed x = 200 (no spurious grace).
+    tracker.record_pointer_move("file", None, [110.0, 95.0], 3.05);
     assert_eq!(tracker.remaining_grace("file", "export-sub", 3.06), None);
-    // A subsequent diagonal move toward the submenu arms a fresh grace sequence.
-    tracker.record_pointer_move("file", None, [100.0, 95.0], 3.10);
+    // Advancing from x = 110 to x = 130 (still left of x = 200) proves `last_pos` updated on the
+    // return and arms a fresh grace sequence toward the submenu.
+    tracker.record_pointer_move("file", None, [130.0, 95.0], 3.10);
     assert!(tracker.remaining_grace("file", "export-sub", 3.12).is_some());
 }
 
