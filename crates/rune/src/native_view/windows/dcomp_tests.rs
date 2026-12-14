@@ -195,9 +195,26 @@ fn dcomp_under_visual_lifecycle_parking_generation_rotation_and_switch() {
         let gen3 = slot.dcomp_generation();
         assert!(gen3 > gen2);
 
+        // Round-trip A -> B -> A while host A still has its parked slot must advance
+        // dcomp_generation() strictly monotonically (gen_a1 < gen_b < gen_a2) without rolling back.
+        assert!(!host.sync_with_handover(parent.hwnd(), rt.native_views(), Some(&handover1), false));
+        let vis4 = slot.dcomp_visual().expect("round-trip visual bound");
+        let gen4 = slot.dcomp_generation();
+        assert!(gen4 > gen3, "A -> B -> A reparenting must advance dcomp_generation monotonically");
+
+        // Clearing host2 (which still holds gen3) must not wipe host1's newer gen4 binding.
+        host2.clear_under_visuals(Some(&handover2));
+        assert_eq!(slot.dcomp_visual(), Some(vis4), "clearing old host must not wipe newer binding");
+        assert_eq!(slot.dcomp_generation(), gen4);
+
+        // Move back to host2 so both clear paths are verified cleanly.
+        assert!(!host2.sync_with_handover(parent2.hwnd(), rt.native_views(), Some(&handover2), false));
+        let vis5 = slot.dcomp_visual().expect("second reparent visual bound");
+        let gen5 = slot.dcomp_generation();
+        assert!(gen5 > gen4);
         host.clear_under_visuals(Some(&handover1));
-        assert_eq!(slot.dcomp_visual(), Some(vis3), "clearing old host must not wipe newer binding");
-        assert_eq!(slot.dcomp_generation(), gen3);
+        assert_eq!(slot.dcomp_visual(), Some(vis5), "clearing host1 must not wipe host2 binding");
+        assert_eq!(slot.dcomp_generation(), gen5);
 
         host2.detach_all();
         assert_eq!(slot.dcomp_visual(), None);

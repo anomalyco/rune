@@ -173,14 +173,19 @@ impl UnderVisualHost {
             };
 
             let slot = &mut self.slots[slot_idx];
-            if inner.backend.dcomp_generation() != slot.bound_gen
-                && !inner.backend.set_dcomp_binding(
+            if inner.backend.dcomp_generation() != slot.bound_gen {
+                // Reclaiming a parked slot after the view was bound to another window (e.g.
+                // A -> B -> A) must advance `dcomp_generation()` monotonically rather than
+                // rolling back to an older generation.
+                let next_gen = next_dcomp_gen();
+                if !inner.backend.set_dcomp_binding(
                     slot.container_visual.as_raw(),
                     device_raw,
-                    slot.bound_gen,
-                )
-            {
-                continue;
+                    next_gen,
+                ) {
+                    continue;
+                }
+                slot.bound_gen = next_gen;
             }
             if slot.applied.as_ref() != Some(state) {
                 if apply_slot_state(slot, device, *state).is_ok() {
