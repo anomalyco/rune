@@ -20,25 +20,40 @@ fn the_first_streamed_row_does_not_unwrap_from_header_widths() {
         },
         2.0,
     );
-    // The header and first row arrive together. The newline comes with the next row.
+    // The label grows across packets before the next row supplies its newline.
     rt.update(|d, _| d.src.push_str(concat!(
         "| Regime | Batch | Work ms | Feather | Smoothness |\n",
         "| --- | --- | --- | --- | --- |\n",
-        "| Slow (18 tok/s) | 100 ms | 2.1 ms | Steady 24 pt | Zero word jumps |",
+        "| Slow",
     )));
+    let first_cell = |rt: &Runtime<StreamDoc>| by_suffix(rt, "/r0/c0/#0");
+    rt.frame(1.0 / 120.0);
+    let short_width = first_cell(&rt).target[2];
+    push_chunk(&mut rt, " (18");
+    rt.frame(1.0 / 120.0);
+    assert_eq!(first_cell(&rt).text_size.unwrap()[1], 18.0);
+    push_chunk(&mut rt, " tok/s) | 100 ms | 2.1 ms | Steady 24 pt | Zero word jumps |");
     for tick in 0..80 {
         if tick == 17 {
             push_chunk(&mut rt, "\n| Medium (65 tok/s) | 100 ms | 2.4 ms | Steady 24 pt | Continuous climb |");
         }
         if tick == 33 { push_chunk(&mut rt, "\n"); }
         rt.frame(1.0 / 120.0);
-        let first = by_suffix(&rt, "/r0/c0/#0");
+        let first = first_cell(&rt);
         assert!(first.text.as_deref().unwrap().contains("tok/s"), "missing value at {tick}");
+        assert!(first.target[2] > short_width);
         for j in 0..5 {
             let text = by_suffix(&rt, &format!("/r0/c{j}/#0"));
             assert_eq!(text.text_size.unwrap()[1], 18.0, "tick {tick}: {:?} in {:?}", text.text, text.rect);
         }
     }
+    rt.update(|d, tx| {
+        tx.instant();
+        let end = d.src.find("| Slow").unwrap() + "| Slow".len();
+        d.src.truncate(end);
+    });
+    rt.frame(1.0 / 120.0);
+    assert_eq!(first_cell(&rt).target[2], short_width, "retained the longer prefix");
 }
 
 #[test]

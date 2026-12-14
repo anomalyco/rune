@@ -229,7 +229,11 @@ impl Renderer<'_> {
         let (head, body) = (self.head_font(), self.body_font());
         // Hold the columns steady for earlier rows. With no earlier row, use the text
         // already here instead of wrapping it to the headers until the first newline.
-        let hold_tail = self.streaming && t.open && t.rows.len() > 1;
+        let open = self.streaming && t.open;
+        let hold_tail = open && t.rows.len() > 1;
+        // Replace the prefix entry as the first row grows. Don't also keep every
+        // partial value in the content-keyed row and table caches.
+        let open_first = open && t.rows.len() == 1;
         let rows = if hold_tail { &t.rows[..t.rows.len() - 1] } else { t.rows.as_slice() };
         let sampled = !self.streaming && rows.len() > SAMPLE_ROW_THRESHOLD;
         let cap = self.s.table_min_column;
@@ -249,7 +253,7 @@ impl Renderer<'_> {
             );
             // Check the O(1) pre-digest width cache BEFORE scanning tail rows so repeat lookups
             // avoid O(rows * cols) byte-length scans and per-row hashing.
-            let fast_key = (!hold_tail)
+            let fast_key = (!open)
                 .then_some(pre_block)
                 .flatten()
                 .filter(|pb| pb.table().is_some_and(|pt| pt.rows.len() == rows.len()))
@@ -365,7 +369,7 @@ impl Renderer<'_> {
                 fit[j] = min + pad + 0.01;
             }
             let rw = Rc::new(RowWidths { natural: natural.into_boxed_slice(), fit: fit.into_boxed_slice() });
-            if can_cache {
+            if can_cache && (!open_first || kind == InlineBlockKind::TableHeader) {
                 caches.borrow_mut().row_widths.insert(rkey, rw.clone(), 8 * n + 48);
             }
             rw
@@ -585,7 +589,7 @@ impl Renderer<'_> {
             min: padded(&head_min, &body_min),
             fit: padded(&head_fit, &body_fit),
         });
-        if can_cache {
+        if can_cache && !open_first {
             caches.borrow_mut().widths.insert(key, cols.clone(), 12 * n + 64);
         }
         cols
