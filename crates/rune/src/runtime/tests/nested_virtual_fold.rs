@@ -2,7 +2,7 @@ use super::*;
 use std::borrow::Cow;
 
 const VIEWPORT: (f32, f32) = (400.0, 320.0);
-const DT: f32 = 1.0 / 120.0;
+const DT: f64 = 1.0 / 120.0;
 const TOL: f32 = 1.0 / 16.0;
 const FOLD_SPRING: Spring = Spring::new(0.18, 0.0);
 const CLOSED_INNER_H: f32 = 96.0 * 28.0;
@@ -458,7 +458,7 @@ fn detached_scroll_snaps_new_fold_row_even_inside_moving_outer_fold() {
     for _ in 0..3 {
         rt.frame(DT);
     }
-    let group_id = rt.node("group").expect("group node").id;
+    let group_id = rt.node("scroll/outer/group").expect("group node").id;
     assert!(rt.motion.grows[&group_id].moving(), "outer fold must be mid-flight");
     assert_eq!(rt.scroll_pinned("scroll"), Some(false), "scroll must stay detached");
 
@@ -469,7 +469,7 @@ fn detached_scroll_snaps_new_fold_row_even_inside_moving_outer_fold() {
     });
     rt.frame(0.0);
 
-    let inserted_id = rt.node("inserted").expect("inserted node").id;
+    let inserted_id = rt.node("scroll/outer/group/inner/inserted").expect("inserted node").id;
     let track = rt.motion.grows[&inserted_id];
     assert!(
         (track.h - 72.0).abs() <= 1e-3 && !track.moving(),
