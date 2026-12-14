@@ -21,14 +21,6 @@ impl Renderer {
         atlas_changed: bool,
         bindings_before: u64,
     ) {
-        #[cfg(any(test, feature = "test-hooks"))]
-        if super::hooks::get().is_none()
-            && (self.uploads.has_layers
-                || !self.layers.plan.is_empty()
-                || !self.layers.blur_atlas.cohort.is_empty())
-        {
-            super::hooks::register_layer_effects();
-        }
         if let Some(h) = super::hooks::get() {
             (h.prepare_frame_layers)(
                 self,
@@ -45,6 +37,12 @@ impl Renderer {
                 bindings_before,
             );
         } else {
+            debug_assert!(
+                !self.uploads.has_layers
+                    && self.layers.plan.is_empty()
+                    && self.layers.blur_atlas.cohort.is_empty(),
+                "Kind::Layer instances prepared without LAYER_EFFECTS_HOOK registered"
+            );
             self.layers.viewport = viewport;
         }
     }
@@ -635,14 +633,13 @@ impl Renderer {
     #[cfg(any(target_arch = "wasm32", any(test, feature = "test-hooks")))]
     #[inline]
     pub fn precheck_layer_features(&mut self, device: &wgpu::Device, instances: &[Instance]) {
-        #[cfg(any(test, feature = "test-hooks"))]
-        if super::hooks::get().is_none()
-            && instances.iter().any(|i| i.kind() == Some(Kind::Layer))
-        {
-            super::hooks::register_layer_effects();
-        }
         if let Some(h) = super::hooks::get() {
             (h.precheck_layer_features)(self, device, instances);
+        } else {
+            debug_assert!(
+                !instances.iter().any(|i| i.kind() == Some(Kind::Layer)),
+                "precheck_layer_features called with Kind::Layer without LAYER_EFFECTS_HOOK registered"
+            );
         }
     }
 
@@ -663,16 +660,13 @@ impl Renderer {
     fn check_layer_features(&mut self, device: &wgpu::Device) -> (bool, bool) {
         // Validate/compile any custom element shaders first: broken shaders fall back unshaded,
         // while pending shaders either fall back unshaded (default) or hide the layer until ready.
-        #[cfg(any(test, feature = "test-hooks"))]
-        if element_shader::hooks::get().is_none()
-            && !self.layers.pending_shaders.is_empty()
-            && self.layers.plan.iter().any(|l| l.planned != Planned::Hidden && l.shader.is_some())
-        {
-            element_shader::register_element_shader_render();
-        }
         if let Some(sh) = element_shader::hooks::get() {
             (sh.check_layer_shaders)(self, device);
         } else {
+            debug_assert!(
+                !self.layers.plan.iter().any(|l| l.planned != Planned::Hidden && l.shader.is_some()),
+                "ElementShader layer prepared without ELEMENT_SHADER_RENDER_HOOK registered"
+            );
             for l in &mut self.layers.plan {
                 l.shader = None;
             }

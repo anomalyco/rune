@@ -106,6 +106,9 @@ impl Renderer {
     /// `draw`/`draw_timed` do this automatically. Contents are redrawn each presentation so newly
     /// latched native surfaces stay live; textures, not content, are pooled.
     pub fn encode_layers(&self, encoder: &mut wgpu::CommandEncoder) {
+        if !self.layers.plan.is_empty() {
+            super::hooks::register_layer_effects();
+        }
         self.encode_layers_timed(encoder, None, &mut |_, _| {});
     }
 
@@ -197,6 +200,10 @@ impl Renderer {
         if let Some(h) = super::hooks::get() {
             (h.encode_layers_timed_for_rects)(self, encoder, timestamps, hook, damage_rects)
         } else {
+            debug_assert!(
+                self.layers.plan.is_empty(),
+                "non-empty layer plan encoded without LAYER_EFFECTS_HOOK registered"
+            );
             self.flush_uploads(encoder);
             false
         }
@@ -401,6 +408,10 @@ impl Renderer {
         if let Some(h) = super::hooks::get() {
             (h.draw_layer_range)(self, pass, format, range, target, hook);
         } else {
+            debug_assert!(
+                false,
+                "non-empty layer plan drawn without LAYER_EFFECTS_HOOK registered"
+            );
             let include_end = range.end == self.count;
             self.draw_plain(pass, format, range, target, include_end, hook);
         }
@@ -672,6 +683,10 @@ impl Renderer {
         if let Some(h) = super::hooks::get() {
             (h.draw_culled_layer_runs)(self, pass, format, runs, hook, open);
         } else {
+            debug_assert!(
+                false,
+                "non-empty layer plan culled-drawn without LAYER_EFFECTS_HOOK registered"
+            );
             for run in runs {
                 self.draw_plain(pass, format, run.clone(), None, run.end == self.count, hook);
             }

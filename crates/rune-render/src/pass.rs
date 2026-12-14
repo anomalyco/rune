@@ -661,14 +661,15 @@ impl Renderer {
     /// Whether this frame contains at least one active, non-occluded `Kind::BackdropBlur`.
     #[inline]
     pub(crate) fn has_active_backdrop_blur(&self, viewport: (u32, u32), cull_root_blurs: bool) -> bool {
-        #[cfg(any(test, feature = "test-hooks"))]
-        if backdrop_blur::hooks::get().is_none()
-            && self.effects.iter().any(|(_, i)| i.kind() == Some(Kind::BackdropBlur))
-        {
-            backdrop_blur::hooks::register_backdrop_blur();
+        if let Some(h) = backdrop_blur::hooks::get() {
+            (h.has_active_backdrop_blur)(self, viewport, cull_root_blurs)
+        } else {
+            debug_assert!(
+                !self.effects.iter().any(|(_, i)| i.kind() == Some(Kind::BackdropBlur)),
+                "Kind::BackdropBlur queried without BACKDROP_BLUR_HOOK registered"
+            );
+            false
         }
-        backdrop_blur::hooks::get()
-            .is_some_and(|h| (h.has_active_backdrop_blur)(self, viewport, cull_root_blurs))
     }
 
     pub(crate) fn has_active_backdrop_blur_impl(&self, (vw, vh): (u32, u32), cull_root_blurs: bool) -> bool {

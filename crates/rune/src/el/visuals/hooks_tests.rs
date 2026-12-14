@@ -27,6 +27,9 @@ fn el_effect_modifiers_register_rune_render_lazy_hooks() {
     let _bm = el().blend_mode(BlendMode::Multiply);
     let _dis = el().dissolve();
     let _c = el().cache();
+    let _ce = el().child_exit(crate::Transition::opacity());
+    let _ed = el().enter_delay(0.05);
+    let _ef = el().effect(1);
     assert!(
         rune_render::layers::layer_effects_registered(),
         "layer effect modifiers must register LAYER_EFFECTS_HOOK"

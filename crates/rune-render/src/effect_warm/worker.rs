@@ -494,12 +494,12 @@ impl Renderer {
     fn built_effects(&self) -> PrewarmEffects {
         let mut built = PrewarmEffects::NONE;
         for feature in [breaker::Feature::Isolation, breaker::Feature::PlusLighter, breaker::Feature::LayerBlur] {
-            if !matches!(self.breakers.health(feature), breaker::Health::Untried) { built |= effect_of(feature); }
+            if !matches!(self.breakers.health(feature), breaker::Health::Untried) { built = built.with(effect_of(feature)); }
         }
-        if self.backdrop_blur.is_some() { built |= PrewarmEffects::BACKDROP_BLUR; }
-        if self.layers.affine.is_some() { built |= PrewarmEffects::AFFINE; }
-        if self.layers.mask.is_some() { built |= PrewarmEffects::MASK; }
-        if self.layers.scroll_fade_blur.pipelines.is_some() { built |= PrewarmEffects::SCROLL_FADE_BLUR; }
+        if self.backdrop_blur.is_some() { built = built.with(PrewarmEffects::BACKDROP_BLUR); }
+        if self.layers.affine.is_some() { built = built.with(PrewarmEffects::AFFINE); }
+        if self.layers.mask.is_some() { built = built.with(PrewarmEffects::MASK); }
+        if self.layers.scroll_fade_blur.pipelines.is_some() { built = built.with(PrewarmEffects::SCROLL_FADE_BLUR); }
         built
     }
 
@@ -746,12 +746,13 @@ impl Renderer {
     /// ```
     pub fn set_prewarm_effects(&mut self, effects: impl Into<PrewarmEffects>) {
         let effects = effects.into();
-        #[cfg(any(test, feature = "test-hooks"))]
         if !effects.is_empty() {
             super::hooks::register_for_effects(effects);
         }
         self.effect_warm.set_wanted(effects);
     }
+
+
 
     /// The effects this renderer compiles ahead of their first use
     /// ([`Self::set_prewarm_effects`]); none by default.

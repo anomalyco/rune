@@ -519,6 +519,7 @@ impl crate::El {
     /// ```
     pub fn native_view(mut self, view: &NativeView) -> Self {
         register_native_view();
+        rune_render::layers::register_layer_effects();
         self.cold_mut().native_view = Some(view.with_placement(NativeViewPlacement::Above));
         self
     }
@@ -544,6 +545,7 @@ impl crate::El {
     /// [`NativeViewPlacement::Above`] gracefully.
     pub fn native_view_under(mut self, view: &NativeView) -> Self {
         register_native_view();
+        rune_render::layers::register_layer_effects();
         let placement = if NativeView::under_supported() {
             NativeViewPlacement::Under
         } else {

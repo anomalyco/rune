@@ -678,15 +678,17 @@ impl Renderer {
                 self.shader = shader;
             }
         }
-        if effects.contains(PrewarmEffects::BACKDROP_BLUR)
-            && let Some(h) = backdrop_blur::hooks::get()
-        {
-            (h.prewarm_backdrop_blur_for_cache)(self, device);
+        if effects.contains(PrewarmEffects::BACKDROP_BLUR) {
+            backdrop_blur::register_backdrop_blur();
+            if let Some(h) = backdrop_blur::hooks::get() {
+                (h.prewarm_backdrop_blur_for_cache)(self, device);
+            }
         }
-        if effects.contains(PrewarmEffects::LAYER_BLUR)
-            && let Some(h) = layers::hooks::get()
-        {
-            (h.prewarm_layer_blur_for_cache)(self, device);
+        if effects.contains(PrewarmEffects::LAYER_BLUR) {
+            layers::register_layer_effects();
+            if let Some(h) = layers::hooks::get() {
+                (h.prewarm_layer_blur_for_cache)(self, device);
+            }
         }
     }
 
@@ -716,6 +718,7 @@ impl Renderer {
     #[doc(hidden)]
     #[inline]
     pub fn prewarm_blur_atlas_for_cache(&mut self, device: &wgpu::Device, install: bool) {
+        layers::register_layer_effects();
         if let Some(h) = layers::hooks::get() {
             (h.prewarm_blur_atlas_for_cache)(self, device, install);
         }
@@ -741,10 +744,13 @@ impl Renderer {
     #[doc(hidden)]
     #[inline]
     pub fn warm_backdrop_blur_pipelines(&mut self, device: &wgpu::Device, include_filter: bool) {
-        #[cfg(any(test, feature = "test-hooks"))]
-        backdrop_blur::register_backdrop_blur();
         if let Some(h) = backdrop_blur::hooks::get() {
             (h.warm_backdrop_blur_pipelines)(self, device, include_filter);
+        } else {
+            debug_assert!(
+                false,
+                "warm_backdrop_blur_pipelines called without BACKDROP_BLUR_HOOK registered"
+            );
         }
     }
 

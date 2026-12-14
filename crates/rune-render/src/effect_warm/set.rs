@@ -73,7 +73,7 @@ impl PrewarmEffects {
 impl From<bool> for PrewarmEffects {
     fn from(all: bool) -> Self {
         if all {
-            super::hooks::register_for_effects(Self::ALL);
+            super::hooks::register_effect_warm();
             Self::ALL
         } else {
             Self::NONE
@@ -84,20 +84,12 @@ impl From<bool> for PrewarmEffects {
 impl std::ops::BitOr for PrewarmEffects {
     type Output = Self;
     fn bitor(self, other: Self) -> Self {
-        let out = self.with(other);
-        if !out.is_empty() {
-            super::hooks::register_for_effects(out);
-        }
-        out
+        self.with(other)
     }
 }
 
 impl std::ops::BitOrAssign for PrewarmEffects {
     fn bitor_assign(&mut self, other: Self) {
-        let out = self.with(other);
-        if !out.is_empty() {
-            super::hooks::register_for_effects(out);
-        }
-        *self = out;
+        *self = self.with(other);
     }
 }

@@ -56,9 +56,7 @@ pub type CompileStartHook = Arc<dyn Fn(ElementShaderPipelineKey, &AtomicBool) + 
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]
 pub struct CompileWorker {
-    core: Option<Box<WorkerCore<CompileJob, wgpu::RenderPipeline>>>,
-    #[cfg(any(test, feature = "test-hooks"))]
-    pending_idle_timeout: Option<std::time::Duration>,
+    pub core: WorkerCore<CompileJob, wgpu::RenderPipeline>,
     pub prewarm_specs: Vec<ShaderSpec>,
     pub prewarm_dispatched_format: Option<wgpu::TextureFormat>,
     pub watched_hashes: Vec<u64>,
@@ -176,16 +174,6 @@ impl CompileWorker {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl CompileWorker {
-    #[inline]
-    fn core_mut(&mut self) -> &mut WorkerCore<CompileJob, wgpu::RenderPipeline> {
-        #[cfg(any(test, feature = "test-hooks"))]
-        let timeout = self.pending_idle_timeout.unwrap_or(DEFAULT_IDLE_TIMEOUT);
-        #[cfg(not(any(test, feature = "test-hooks")))]
-        let timeout = DEFAULT_IDLE_TIMEOUT;
-        self.core
-            .get_or_insert_with(|| Box::new(WorkerCore::with_idle_timeout(timeout)))
-    }
-
     pub fn enqueue_demand(
         &mut self,
         key: ElementShaderPipelineKey,
@@ -225,9 +213,7 @@ impl CompileWorker {
         }
         self.watched_hashes.clear();
         self.watched_hashes.extend_from_slice(hashes);
-        if let Some(core) = &mut self.core {
-            core.detach_unwatched_prewarm_wakes(hashes);
-        }
+        self.core.detach_unwatched_prewarm_wakes(hashes);
     }
 
     #[inline]
@@ -240,7 +226,7 @@ impl CompileWorker {
         key: ElementShaderPipelineKey,
         wake: &Arc<rune_core::live::Wake>,
     ) -> bool {
-        self.core.as_ref().is_some_and(|core| core.attach_wake(key, wake))
+        self.core.attach_wake(key, wake)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -263,7 +249,7 @@ impl CompileWorker {
         super::hooks::register_element_shader_render();
         #[cfg(any(test, feature = "test-hooks"))]
         let on_start = Arc::clone(&self.on_compile_start);
-        self.core_mut().enqueue(key, priority, wake, payload, move |job_key, job, cancel| {
+        self.core.enqueue(key, priority, wake, payload, move |job_key, job, cancel| {
             #[cfg(any(test, feature = "test-hooks"))]
             let hook = on_start.lock().unwrap_or_else(|e| e.into_inner()).clone();
             #[cfg(any(test, feature = "test-hooks"))]
@@ -300,15 +286,11 @@ impl CompileWorker {
     }
 
     pub fn wait_for(&mut self, key: ElementShaderPipelineKey) -> WaitOutcome {
-        self.core
-            .as_mut()
-            .map_or(WaitOutcome::NotTracked, |core| core.wait_for(key))
+        self.core.wait_for(key)
     }
 
     pub fn drain_completed(&mut self) -> Vec<CompletedJob<wgpu::RenderPipeline>> {
-        self.core
-            .as_mut()
-            .map_or_else(Vec::new, |core| core.drain_completed())
+        self.core.drain_completed()
     }
 
     /// Drops queued jobs and stale completed entries without blocking the UI thread (for example
@@ -323,9 +305,7 @@ impl CompileWorker {
 
     pub(crate) fn cancel_pending_impl(&mut self) {
         self.detach_shared_watchers_impl();
-        if let Some(core) = &mut self.core {
-            core.cancel_pending();
-        }
+        self.core.cancel_pending();
         self.prewarm_dispatched_format = None;
     }
 
@@ -339,9 +319,7 @@ impl CompileWorker {
         }
         self.prewarm_specs = deduped;
         self.prewarm_dispatched_format = None;
-        if let Some(core) = &mut self.core {
-            core.cancel_prewarm_only();
-        }
+        self.core.cancel_prewarm_only();
     }
 
     #[cfg(any(test, feature = "test-hooks"))]
@@ -351,22 +329,17 @@ impl CompileWorker {
 
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn wait_all(&mut self) {
-        if let Some(core) = &mut self.core {
-            core.wait_all();
-        }
+        self.core.wait_all();
     }
 
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn has_live_thread(&self) -> bool {
-        self.core.as_ref().is_some_and(|core| core.has_live_thread())
+        self.core.has_live_thread()
     }
 
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn set_idle_timeout(&mut self, idle_timeout: std::time::Duration) {
-        self.pending_idle_timeout = Some(idle_timeout);
-        if let Some(core) = &mut self.core {
-            core.idle_timeout = idle_timeout;
-        }
+        self.core.idle_timeout = idle_timeout;
     }
 }
 

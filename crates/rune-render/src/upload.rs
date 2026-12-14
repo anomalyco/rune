@@ -297,6 +297,37 @@ impl Renderer {
     /// Uploads instances, globals and any new glyphs. They land ahead of the renderer's next draw:
     /// recorded into the encoder it draws into, which must then be submitted, or submitted ahead
     /// of a `draw_range` and of `submit`.
+    /// Registers lazy render hooks on demand for direct `rune-render` callers (`prepare`,
+    /// `prepare_lists`, `prepare_with_precision`) when `instances` or pending shader slices
+    /// actually contain those effects. Never called on the `prepare_ui` path used by plain Rune apps.
+    fn register_direct_prepare_hooks(&self, instances: &[Instance]) {
+        let need_layers = layers::hooks::get().is_none();
+        let need_bb = backdrop_blur::hooks::get().is_none();
+        if need_layers || need_bb {
+            let mut has_layer = false;
+            let mut has_bb = false;
+            for inst in instances {
+                match inst.kind() {
+                    Some(Kind::Layer) => has_layer = true,
+                    Some(Kind::BackdropBlur) => has_bb = true,
+                    _ => {}
+                }
+                if (!need_layers || has_layer) && (!need_bb || has_bb) {
+                    break;
+                }
+            }
+            if need_layers && (has_layer || !self.layers.blur_atlas.cohort.is_empty()) {
+                layers::register_layer_effects();
+            }
+            if need_bb && has_bb {
+                backdrop_blur::register_backdrop_blur();
+            }
+        }
+        if !self.layers.pending_shaders.is_empty() && element_shader::hooks::get().is_none() {
+            element_shader::register_element_shader_render();
+        }
+    }
+
     pub fn prepare(
         &mut self,
         device: &wgpu::Device,
@@ -305,6 +336,7 @@ impl Renderer {
         instances: &[Instance],
         viewport: (u32, u32),
     ) {
+        self.register_direct_prepare_hooks(instances);
         // Preserve UI baseline when a Compositor::partial_frames() passes the exact expected UI slice.
         let _ = self.prepare_inner(
             device, queue, atlas, instances, viewport, false, false, false,
@@ -366,6 +398,7 @@ impl Renderer {
         viewport: (u32, u32),
         byte_source: bool,
     ) -> bool {
+        self.register_direct_prepare_hooks(instances);
         self.prepare_inner(
             device,
             queue,

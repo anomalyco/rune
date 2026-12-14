@@ -88,11 +88,30 @@ pub(crate) fn get() -> Option<&'static EffectWarmHooks> {
     EFFECT_WARM_HOOK.get()
 }
 
+#[inline]
+pub(crate) fn is_registered() -> bool {
+    EFFECT_WARM_HOOK.get().is_some()
+}
+
+impl crate::Renderer {
+    /// Internal host setter used by window/surface setup after `App::prewarm_effects` /
+    /// `WindowSpec::prewarm_effects` already registered any non-empty requested hooks, avoiding
+    /// statically rooting `effect_warm` in plain apps that keep `PrewarmEffects::NONE`.
+    #[doc(hidden)]
+    pub fn set_prewarm_effects_if_hooked(&mut self, effects: PrewarmEffects) {
+        debug_assert!(
+            effects.is_empty() || is_registered(),
+            "non-empty PrewarmEffects passed to set_prewarm_effects_if_hooked without EFFECT_WARM_HOOK registered"
+        );
+        self.effect_warm.set_wanted(effects);
+    }
+}
+
 /// Test-only inspection of whether `EFFECT_WARM_HOOK` has been registered.
 #[cfg(any(test, feature = "test-hooks"))]
 #[inline]
 pub fn effect_warm_registered() -> bool {
-    EFFECT_WARM_HOOK.get().is_some()
+    is_registered()
 }
 
 #[cfg(not(target_arch = "wasm32"))]

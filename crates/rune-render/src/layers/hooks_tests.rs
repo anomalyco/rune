@@ -79,25 +79,27 @@ fn plain_lifecycle_stays_unregistered_until_effect_entrypoints_register_hooks() 
         );
     }
 
-    // Phase 2: effect entrypoints register each hook table and dispatch cleanly.
+    // Phase 2: effect entrypoints register each hook table cleanly without cross-registering
+    // unrelated families on pure bitset operations.
+    let combined = PrewarmEffects::BACKDROP_BLUR | PrewarmEffects::ISOLATION;
+    assert!(combined.contains(PrewarmEffects::BACKDROP_BLUR));
+    assert!(combined.contains(PrewarmEffects::ISOLATION));
+
     let all = PrewarmEffects::from(true);
     assert_eq!(all, PrewarmEffects::ALL);
     assert!(
         effect_warm_registered(),
         "PrewarmEffects::from(true) must register EFFECT_WARM_HOOK"
     );
+    crate::effect_warm::register_for_effects(combined);
     assert!(
         backdrop_blur_registered(),
-        "PrewarmEffects::ALL must register BACKDROP_BLUR_HOOK"
+        "register_for_effects(BACKDROP_BLUR) must register BACKDROP_BLUR_HOOK"
     );
     assert!(
         layer_effects_registered(),
-        "PrewarmEffects::ALL must register LAYER_EFFECTS_HOOK"
+        "register_for_effects(ISOLATION) must register LAYER_EFFECTS_HOOK"
     );
-
-    let combined = PrewarmEffects::BACKDROP_BLUR | PrewarmEffects::ISOLATION;
-    assert!(combined.contains(PrewarmEffects::BACKDROP_BLUR));
-    assert!(combined.contains(PrewarmEffects::ISOLATION));
 
     let mut worker = CompileWorker::default();
     let spec = ShaderSpec::new(

@@ -3,9 +3,6 @@ use super::*;
 impl Renderer {
     #[doc(hidden)]
     pub fn set_backdrop_filters(&mut self, filters: &[BackdropFilterDraw]) {
-        if !filters.is_empty() {
-            super::hooks::register_backdrop_blur();
-        }
         self.layers.pending_backdrop_filters.clear();
         self.layers.pending_backdrop_filters.extend_from_slice(filters);
         if !self.layers.pending_backdrop_filters.is_sorted_by_key(|f| f.instance) {
@@ -64,12 +61,6 @@ impl Renderer {
         unsubmitted_flush: bool,
         cull_root_blurs: bool,
     ) {
-        #[cfg(any(test, feature = "test-hooks"))]
-        if super::hooks::get().is_none()
-            && self.effects.iter().any(|(_, i)| i.kind() == Some(Kind::BackdropBlur))
-        {
-            super::hooks::register_backdrop_blur();
-        }
         if let Some(h) = super::hooks::get() {
             (h.prepare_backdrop_blur)(
                 self,
@@ -80,6 +71,11 @@ impl Renderer {
                 byte_source,
                 unsubmitted_flush,
                 cull_root_blurs,
+            );
+        } else {
+            debug_assert!(
+                !self.effects.iter().any(|(_, i)| i.kind() == Some(Kind::BackdropBlur)),
+                "Kind::BackdropBlur prepared without BACKDROP_BLUR_HOOK registered"
             );
         }
     }
@@ -345,6 +341,11 @@ impl Renderer {
     ) {
         if let Some(h) = super::hooks::get() {
             (h.draw_backdrop_blur)(self, pass, format, at, instance, target, cull_end);
+        } else {
+            debug_assert!(
+                false,
+                "Kind::BackdropBlur drawn without BACKDROP_BLUR_HOOK registered"
+            );
         }
     }
 

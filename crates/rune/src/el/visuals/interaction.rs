@@ -142,7 +142,10 @@ impl El {
     /// ```
     pub fn hover_scale(mut self, scale: f32) -> Self {
         let s = (scale.is_finite() && scale > 0.0 && scale != 1.0).then_some(scale);
-        if s.is_some() { rune_render::layers::register_layer_effects(); } if s.is_some() || self.vis.cold.hover_scale.is_some() {
+        if s.is_some() {
+            rune_render::layers::register_layer_effects();
+        }
+        if s.is_some() || self.vis.cold.hover_scale.is_some() {
             self.vis.cold_mut().hover_scale = s;
         }
         self
@@ -155,7 +158,10 @@ impl El {
     /// Reduce Motion turns it off. `1.0` (or anything not positive) removes it.
     pub fn press_scale(mut self, scale: f32) -> Self {
         let s = (scale.is_finite() && scale > 0.0 && scale != 1.0).then_some(scale);
-        if s.is_some() { rune_render::layers::register_layer_effects(); } if s.is_some() || !self.handlers.is_empty() {
+        if s.is_some() {
+            rune_render::layers::register_layer_effects();
+        }
+        if s.is_some() || !self.handlers.is_empty() {
             self.handlers.press_scale = s;
         }
         self
@@ -296,7 +302,10 @@ impl El {
     /// ```
     pub fn group_scale(mut self, scale: f32) -> Self {
         let s = (scale.is_finite() && scale > 0.0 && scale != 1.0).then_some(scale);
-        if s.is_some() { rune_render::layers::register_layer_effects(); } if s.is_some() || self.vis.cold.group_scale.is_some() {
+        if s.is_some() {
+            rune_render::layers::register_layer_effects();
+        }
+        if s.is_some() || self.vis.cold.group_scale.is_some() {
             self.vis.cold_mut().group_scale = s;
         }
         self

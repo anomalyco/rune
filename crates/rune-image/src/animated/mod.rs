@@ -11,10 +11,13 @@
 //!
 //! When every animated codec feature is disabled (`gif`, `webp`, and `png` on native; `png` and
 //! `web-browser` on `wasm32-unknown-unknown`), the internal multi-frame streaming, timing, and
-//! transport submodules are compiled out and replaced with lightweight uninhabited/no-op stubs.
+//! transport submodules are compiled out and replaced with lightweight uninhabited/stateful stubs.
 
 use std::sync::Arc;
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(all(
+    not(all(target_arch = "wasm32", target_os = "unknown")),
+    any(feature = "gif", feature = "webp", feature = "png", test)
+))]
 use std::sync::Weak;
 
 use super::{Decoded, ImageError, ImageLimits, Mip, MipChain};
@@ -59,6 +62,15 @@ pub(crate) mod scan;
     any(feature = "gif", feature = "webp", feature = "png", test)
 ))]
 pub(crate) mod stream;
+#[cfg(any(
+    test,
+    not(any(
+        feature = "png",
+        all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "gif", feature = "webp")),
+        all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"),
+    ))
+))]
+mod stub;
 #[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png", feature = "gif"))]
 mod tests;
 #[cfg(any(
@@ -73,6 +85,19 @@ pub(crate) mod web;
     any(feature = "gif", feature = "webp", feature = "png", test)
 ))]
 mod worker;
+
+#[cfg(not(any(
+    feature = "png",
+    all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "gif", feature = "webp")),
+    all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"),
+    test
+)))]
+pub(crate) use stub::{Motion, clock, control, web};
+#[cfg(all(
+    not(all(target_arch = "wasm32", target_os = "unknown")),
+    not(any(feature = "gif", feature = "webp", feature = "png", test))
+))]
+pub(crate) use stub::StreamMotion;
 
 pub use control::AnimationControl;
 #[cfg(any(
@@ -444,320 +469,6 @@ impl Motion {
             #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
             Motion::Stream(_) => None,
         }
-    }
-}
-
-#[cfg(not(any(
-    feature = "png",
-    all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "gif", feature = "webp")),
-    all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"),
-    test
-)))]
-pub(crate) mod clock {
-    #[derive(Clone, Copy)]
-    pub(crate) struct ClockSample {
-        pub(crate) eff: f64,
-        pub(crate) paused: bool,
-    }
-
-    impl ClockSample {
-        #[inline]
-        pub(crate) fn to_raw(self, eff_deadline: f64) -> f64 {
-            eff_deadline
-        }
-    }
-
-    #[derive(Clone, Debug)]
-    pub(crate) struct ClockStamp;
-
-    #[derive(Debug, Default)]
-    pub(crate) struct AnimClock {
-        paused: bool,
-    }
-
-    impl AnimClock {
-        #[inline]
-        pub(crate) fn is_paused(&self) -> bool {
-            self.paused
-        }
-
-        #[inline]
-        pub(crate) fn is_frozen(&self) -> bool {
-            self.paused
-        }
-
-        #[inline]
-        pub(crate) fn stamp(&mut self) -> ClockStamp {
-            ClockStamp
-        }
-
-        #[inline]
-        pub(crate) fn set_paused(&mut self, paused: bool) -> bool {
-            let changed = self.paused != paused;
-            self.paused = paused;
-            changed
-        }
-
-        #[inline]
-        pub(crate) fn sample(&mut self, now: f64) -> ClockSample {
-            ClockSample { eff: if now.is_finite() { now } else { 0.0 }, paused: self.paused }
-        }
-    }
-}
-
-#[cfg(not(any(
-    feature = "png",
-    all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "gif", feature = "webp")),
-    all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"),
-    test
-)))]
-pub(crate) mod control {
-    use std::sync::Arc;
-
-    use super::Motion;
-    use super::clock::ClockStamp;
-    use crate::Mip;
-    use crate::pixels::FrameInner;
-
-    #[derive(Default)]
-    pub(crate) struct DerivedSources {
-        _priv: (),
-    }
-
-    impl DerivedSources {
-        #[inline]
-        pub(crate) fn add(&self, _source: &Arc<rune_core::live::Source>) {}
-
-        #[inline]
-        pub(crate) fn notify(&self) {}
-
-        #[inline]
-        pub(crate) fn attach_to_motion(&self, motion: &Motion) {
-            match *motion {}
-        }
-    }
-
-    /// Lightweight no-op transport handle compiled when all animated image codecs are disabled.
-    #[derive(Clone, Debug, Default)]
-    pub struct AnimationControl {
-        _priv: (),
-    }
-
-    impl AnimationControl {
-        /// Creates a new transport handle (no-op when animated image codecs are disabled).
-        #[inline]
-        pub fn new() -> Self {
-            Self { _priv: () }
-        }
-
-        #[inline]
-        pub(crate) fn attach(
-            &self,
-            _frame_inner: &Arc<FrameInner>,
-            _source: &Arc<rune_core::live::Source>,
-        ) {
-        }
-
-        #[inline]
-        pub fn play(&self) {}
-
-        #[inline]
-        pub fn pause(&self) {}
-
-        #[inline]
-        pub fn is_playing(&self) -> bool {
-            false
-        }
-
-        #[inline]
-        pub fn set_rate(&self, _rate: f32) {}
-
-        #[inline]
-        pub fn rate(&self) -> f32 {
-            1.0
-        }
-
-        #[inline]
-        pub fn set_looping(&self, _looping: bool) {}
-
-        #[inline]
-        pub fn looping(&self) -> bool {
-            true
-        }
-
-        #[inline]
-        pub fn seek(&self, _secs: f64) {}
-
-        #[inline]
-        pub fn seek_frame(&self, _index: usize) {}
-
-        #[inline]
-        pub fn step(&self, _delta: isize) {}
-
-        #[inline]
-        pub fn time(&self) -> f64 {
-            0.0
-        }
-
-        #[inline]
-        pub fn current_frame(&self) -> usize {
-            0
-        }
-
-        #[inline]
-        pub(crate) fn select_for_atlas(
-            &self,
-            motion: &Motion,
-            _now: Option<f64>,
-            _existing_frame: Option<usize>,
-            _wake_source: &Arc<rune_core::live::Source>,
-            _paused: bool,
-            _stamp: Option<ClockStamp>,
-        ) -> (usize, Option<f64>, Option<Arc<[Mip]>>) {
-            match *motion {}
-        }
-    }
-}
-
-#[cfg(not(any(
-    feature = "png",
-    all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "gif", feature = "webp")),
-    all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"),
-    test
-)))]
-pub(crate) mod web {
-    #[allow(dead_code)]
-    #[inline]
-    pub(crate) const fn allow_browser_animation(
-        _max_raster_px: Option<u32>,
-        _limits: crate::ImageLimits,
-    ) -> bool {
-        false
-    }
-}
-
-#[cfg(all(
-    not(all(target_arch = "wasm32", target_os = "unknown")),
-    not(any(feature = "gif", feature = "webp", feature = "png", test))
-))]
-pub(crate) enum StreamMotion {}
-
-#[cfg(all(
-    not(all(target_arch = "wasm32", target_os = "unknown")),
-    not(any(feature = "gif", feature = "webp", feature = "png", test))
-))]
-impl StreamMotion {
-    #[inline]
-    pub(crate) fn trim(&self) {
-        match *self {}
-    }
-}
-
-/// Uninhabited stub when every animated codec feature is disabled so LLVM eliminates all
-/// multi-frame playback and reconstruction branches automatically.
-#[cfg(not(any(
-    feature = "png",
-    all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "gif", feature = "webp")),
-    all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"),
-    test
-)))]
-pub(crate) enum Motion {}
-
-#[cfg(not(any(
-    feature = "png",
-    all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "gif", feature = "webp")),
-    all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"),
-    test
-)))]
-impl Motion {
-    #[inline]
-    pub(crate) fn decoded_bytes(&self) -> usize {
-        match *self {}
-    }
-
-    #[inline]
-    pub(crate) fn select(&self, _t: f64) -> (usize, Option<f64>, Option<Arc<[Mip]>>) {
-        match *self {}
-    }
-
-    #[inline]
-    pub(crate) fn select_paused(
-        &self,
-        _t: f64,
-        _existing_frame: Option<usize>,
-        _wake_source: &Arc<rune_core::live::Source>,
-    ) -> (usize, Option<Arc<[Mip]>>) {
-        match *self {}
-    }
-
-    #[inline]
-    pub(crate) fn eager_frame<'a>(&'a self, _first: &'a MipChain, _i: usize) -> &'a MipChain {
-        match *self {}
-    }
-
-    #[inline]
-    pub(crate) fn frame_checked<'a>(
-        &'a self,
-        _first: &'a MipChain,
-        _i: usize,
-    ) -> Option<&'a MipChain> {
-        match *self {}
-    }
-
-    #[inline]
-    pub(crate) fn reconstruct_frame<'a>(
-        &'a self,
-        _first: &'a MipChain,
-        _i: usize,
-    ) -> Option<ReconstructedFrame<'a>> {
-        match *self {}
-    }
-
-    #[inline]
-    pub(crate) fn effective_ends(&self) -> &[f64] {
-        match *self {}
-    }
-
-    #[inline]
-    pub(crate) fn is_stream_backed(&self) -> bool {
-        match *self {}
-    }
-
-    #[inline]
-    pub(crate) fn frame_rgba(
-        &self,
-        _first: &MipChain,
-        _index: usize,
-    ) -> Option<(u32, u32, Vec<u8>)> {
-        match *self {}
-    }
-
-    #[inline]
-    pub(crate) fn attach_source(&self, _source: &Arc<rune_core::live::Source>) {
-        match *self {}
-    }
-
-    #[inline]
-    pub(crate) fn attach_extra_source(&self, _source: &Arc<rune_core::live::Source>) {
-        match *self {}
-    }
-
-    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-    #[inline]
-    pub(crate) fn notify_stream(&self) {
-        match *self {}
-    }
-
-    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-    #[inline]
-    pub(crate) fn stream_id(&self) -> Option<u64> {
-        match *self {}
-    }
-
-    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-    #[inline]
-    pub(crate) fn stream_weak(&self) -> Option<Weak<StreamMotion>> {
-        match *self {}
     }
 }
 

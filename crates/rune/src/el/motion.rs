@@ -399,7 +399,10 @@ impl El {
         /// fade in children it gains while the row is in place. A row's contents otherwise snap
         /// while the row's height carries the motion, so a label that changes width in place jumps
         /// its neighbours. Vertical place stays with the row's growth.
-        [el_flag(ANIMATE_LAYOUT)] animate_layout();
+        [el(e)] animate_layout() => {
+            rune_render::layers::register_layer_effects();
+            e.flags.set(ElFlags::ANIMATE_LAYOUT, true);
+        };
         /// Land every change inside this element at once, as a [`Tx::instant`] commit would, even
         /// in a commit that animates the rest of the window: its own and its subtree's layout,
         /// opacity and transforms, the elements it gains or loses, and growth rows. Its own entrance
@@ -409,7 +412,10 @@ impl El {
         /// Stop an ancestor's [`Self::instant_changes`] at this element: it and what it holds enter,
         /// exit and change on their own motion again. A favicon that fades in as it loads, inside a
         /// panel whose contents land at once.
-        [cold(animated_changes)] animated_changes() => true;
+        [cold(animated_changes)] animated_changes() => {
+            rune_render::layers::register_layer_effects();
+            true
+        };
         /// Mount what this element and its subtree gain whole, as on a first frame, in any commit:
         /// no entrance effect, whatever their transitions. Exits keep their transition (a closing
         /// popover still fades), and layout, matched flights and colours keep their motion, unlike
@@ -461,8 +467,10 @@ impl El {
         ///     );
         /// # let _ = menu;
         /// ```
-        [cold(transition_motion)] transition_motion(enter: impl Into<Anim>, exit: impl Into<Anim>) =>
-            Some(Box::new((enter.into(), exit.into())));
+        [cold(transition_motion)] transition_motion(enter: impl Into<Anim>, exit: impl Into<Anim>) => {
+            rune_render::layers::register_layer_effects();
+            Some(Box::new((enter.into(), exit.into())))
+        };
         /// Override the enter and exit curves for the non-spatial effects lanes of this element's
         /// presence [`transition`](Self::transition) — `opacity` (including
         /// [`Effect::opacity_window`](rune_motion::Effect::opacity_window) /
@@ -494,8 +502,10 @@ impl El {
         ///     );
         /// # drop(dialog);
         /// ```
-        [cold(transition_opacity_motion)] transition_opacity_motion(enter: impl Into<Anim>, exit: impl Into<Anim>) =>
-            Some(Box::new((enter.into(), exit.into())));
+        [cold(transition_opacity_motion)] transition_opacity_motion(enter: impl Into<Anim>, exit: impl Into<Anim>) => {
+            rune_render::layers::register_layer_effects();
+            Some(Box::new((enter.into(), exit.into())))
+        };
         /// Play this element's entrance [`transition`](Self::transition) even in a
         /// [`Tx::instant`](crate::Tx::instant) commit, while its layout still snaps immediately and
         /// removals in an instant commit still unmount at once.
@@ -513,7 +523,10 @@ impl El {
         ///     .enter_in_instant();
         /// # let _ = dialog;
         /// ```
-        [cold(enter_in_instant)] enter_in_instant() => true;
+        [cold(enter_in_instant)] enter_in_instant() => {
+            rune_render::layers::register_layer_effects();
+            true
+        };
         /// Shared-element motion (SwiftUI `matchedGeometryEffect`, Motion `layoutId`). When an
         /// element with `id` leaves the tree in the same commit that another with `id` mounts
         /// somewhere else, the new one starts exactly where the old one was seen, with its
@@ -602,7 +615,10 @@ impl El {
         /// A renderer-owned periodic or finite presentation track, on the shared clock. Reduced
         /// motion holds it at its calm pose unless the spec is
         /// [`LoopSpec::essential`](rune_motion::LoopSpec::essential).
-        [cold(looping)] looping(spec: rune_motion::LoopSpec) => Some(Box::new(spec));
+        [cold(looping)] looping(spec: rune_motion::LoopSpec) => {
+            rune_render::layers::register_layer_effects();
+            Some(Box::new(spec))
+        };
         /// Play a slide ([`LoopSpec::slide`](rune_motion::LoopSpec::slide)), conic-angle
         /// ([`LoopSpec::conic_angle`](rune_motion::LoopSpec::conic_angle)), or dash-phase
         /// ([`LoopSpec::dash_phase`](rune_motion::LoopSpec::dash_phase)) loop `times` periods and
