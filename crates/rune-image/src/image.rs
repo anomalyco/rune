@@ -568,6 +568,11 @@ impl Input {
         self,
         alive: &dyn Fn() -> bool,
     ) -> Option<Result<Decoded, DecodeFailure>> {
+        const URL_MSG: &str = if cfg!(feature = "web-browser") {
+            "fetched, not decoded"
+        } else {
+            "browser URL fetching requires rune-image's `web-browser` feature"
+        };
         if !alive() { return None; }
         match self {
             Input::Encoded(bytes) => decode_with_limits_alive(bytes, ImageLimits::new(), alive).map(|r| r.map_err(DecodeFailure::from)),
@@ -597,10 +602,10 @@ impl Input {
             }
             Input::Icon(_) => Some(Err(DecodeFailure::from(ImageError("filesystem images are unsupported on web".into())))),
             Input::ThemedIcon(req) => Some(freedesktop::decode_themed_request(*req)),
-            Input::Url(url, _) => Some(Err(DecodeFailure::from(ImageError(format!("{url}: fetched, not decoded"))))),
-            Input::UrlLimited(limited) => Some(Err(DecodeFailure::from(ImageError(format!("{}: fetched, not decoded", limited.0))))),
-            Input::UrlScaled(scaled) => Some(Err(DecodeFailure::from(ImageError(format!("{}: fetched, not decoded", scaled.0))))),
-            Input::UrlResized(resized) => Some(Err(DecodeFailure::from(ImageError(format!("{}: fetched, not decoded", resized.0))))),
+            Input::Url(url, _) => Some(Err(DecodeFailure::from(ImageError(format!("{url}: {URL_MSG}"))))),
+            Input::UrlLimited(limited) => Some(Err(DecodeFailure::from(ImageError(format!("{}: {URL_MSG}", limited.0))))),
+            Input::UrlScaled(scaled) => Some(Err(DecodeFailure::from(ImageError(format!("{}: {URL_MSG}", scaled.0))))),
+            Input::UrlResized(resized) => Some(Err(DecodeFailure::from(ImageError(format!("{}: {URL_MSG}", resized.0))))),
             #[cfg(test)]
             Input::Panic => panic!("decoder bug"),
         }

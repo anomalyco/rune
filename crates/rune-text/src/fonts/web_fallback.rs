@@ -10,20 +10,20 @@ use parley::{FontFamilyName, GenericFamily};
 
 /// Internal synthetic family appended to every web stack so runs no loaded SFNT face covers
 /// delegate cleanly to the browser's font stack (`platform_face`).
-#[cfg_attr(not(any(all(target_arch = "wasm32", target_os = "unknown"), test)), allow(dead_code))]
+#[cfg_attr(not(any(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"), test)), allow(dead_code))]
 pub(crate) const PLATFORM_FAMILY_NAME: &str = "Rune Platform";
 
 /// Default browser/system sans-serif fallback stack used on web when bundled fonts are omitted.
-#[cfg_attr(not(any(all(target_arch = "wasm32", target_os = "unknown"), test)), allow(dead_code))]
+#[cfg_attr(not(any(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"), test)), allow(dead_code))]
 pub(crate) const DEFAULT_WEB_SANS: &str = "system-ui, sans-serif";
 
 /// Default browser/system monospace fallback stack used on web when bundled fonts are omitted.
-#[cfg_attr(not(any(all(target_arch = "wasm32", target_os = "unknown"), test)), allow(dead_code))]
+#[cfg_attr(not(any(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"), test)), allow(dead_code))]
 pub(crate) const DEFAULT_WEB_MONO: &str = "ui-monospace, monospace";
 
 /// Default `(sans, mono)` slot families on web: bundled Inter / IBM Plex Mono when `embedded-fonts`
 /// is enabled, or browser/system generic stacks when omitted.
-#[cfg_attr(not(any(all(target_arch = "wasm32", target_os = "unknown"), test)), allow(dead_code))]
+#[cfg_attr(not(any(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"), test)), allow(dead_code))]
 pub(crate) const fn web_default_families(embedded_fonts: bool) -> (&'static str, &'static str) {
     if embedded_fonts {
         ("Inter", "IBM Plex Mono")
@@ -35,7 +35,7 @@ pub(crate) const fn web_default_families(embedded_fonts: bool) -> (&'static str,
 /// Builds web `(sans, mono)` slot CSS lists. When `embedded-fonts` is enabled, appends the
 /// bundled faces so custom/missing families fall back to them before the browser's own fonts;
 /// when omitted, preserves the caller's stacks cleanly without injecting absent bundled names.
-#[cfg_attr(not(any(all(target_arch = "wasm32", target_os = "unknown"), test)), allow(dead_code))]
+#[cfg_attr(not(any(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"), test)), allow(dead_code))]
 pub(crate) fn web_slot_families(sans: &str, mono: &str, embedded_fonts: bool) -> (String, String) {
     if embedded_fonts {
         ([sans, ", Inter"].concat(), [mono, ", IBM Plex Mono"].concat())
@@ -50,7 +50,7 @@ pub(crate) fn web_slot_families(sans: &str, mono: &str, embedded_fonts: bool) ->
 /// quoting non-keyword family names, deduplicating case-insensitively, and ensuring a generic
 /// browser/system fallback tail (`ui-monospace, monospace` for mono, `system-ui, sans-serif`
 /// otherwise).
-#[cfg_attr(not(any(all(target_arch = "wasm32", target_os = "unknown"), test)), allow(dead_code))]
+#[cfg_attr(not(any(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"), test)), allow(dead_code))]
 pub(crate) fn format_css_family_stack(families: &[FontFamilyName<'_>], is_mono: bool) -> String {
     use std::borrow::Cow;
 
@@ -124,7 +124,7 @@ pub(crate) fn format_css_family_stack(families: &[FontFamilyName<'_>], is_mono: 
 }
 
 /// Formats a CSS `font` shorthand string for Canvas 2D (`OffscreenCanvas` / `HTMLCanvasElement`).
-#[cfg_attr(not(any(all(target_arch = "wasm32", target_os = "unknown"), test)), allow(dead_code))]
+#[cfg_attr(not(any(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"), test)), allow(dead_code))]
 pub(crate) fn format_canvas_font(size_px: f32, weight: u16, italic: bool, css_family: &str) -> String {
     let weight = weight.clamp(1, 1000);
     let size = if size_px.is_finite() && size_px > 0.0 { size_px } else { 14.0 };
@@ -132,7 +132,7 @@ pub(crate) fn format_canvas_font(size_px: f32, weight: u16, italic: bool, css_fa
     format!("{}{weight} {size}px {family}", if italic { "italic " } else { "" })
 }
 
-#[cfg_attr(not(any(all(target_arch = "wasm32", target_os = "unknown"), test)), allow(dead_code))]
+#[cfg_attr(not(any(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"), test)), allow(dead_code))]
 fn generic_css_keyword(g: GenericFamily) -> &'static str {
     match g {
         GenericFamily::Serif => "serif",
@@ -151,7 +151,7 @@ fn generic_css_keyword(g: GenericFamily) -> &'static str {
     }
 }
 
-#[cfg_attr(not(any(all(target_arch = "wasm32", target_os = "unknown"), test)), allow(dead_code))]
+#[cfg_attr(not(any(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"), test)), allow(dead_code))]
 fn css_keyword_name(name: &str) -> Option<&'static str> {
     if name.eq_ignore_ascii_case("serif") {
         Some("serif")
@@ -190,7 +190,7 @@ fn css_keyword_name(name: &str) -> Option<&'static str> {
 
 /// Active text-layout family context mapping subslice byte offsets of the layout's source string
 /// to their resolved browser CSS `font-family` stack.
-#[cfg_attr(not(any(all(target_arch = "wasm32", target_os = "unknown"), test)), allow(dead_code))]
+#[cfg_attr(not(any(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"), test)), allow(dead_code))]
 pub(crate) struct PlatformFamilyScope {
     text_ptr: usize,
     text_len: usize,
@@ -199,7 +199,7 @@ pub(crate) struct PlatformFamilyScope {
 }
 
 impl PlatformFamilyScope {
-    #[cfg_attr(not(any(all(target_arch = "wasm32", target_os = "unknown"), test)), allow(dead_code))]
+    #[cfg_attr(not(any(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"), test)), allow(dead_code))]
     pub(crate) fn new(
         text: &str,
         default_css: String,
@@ -215,7 +215,7 @@ impl PlatformFamilyScope {
 
     /// Resolves the CSS `font-family` stack for `run_text`, which may be a subslice of the
     /// layout's source string. Falls back to `default_css` when outside any span override.
-    #[cfg_attr(not(any(all(target_arch = "wasm32", target_os = "unknown"), test)), allow(dead_code))]
+    #[cfg_attr(not(any(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"), test)), allow(dead_code))]
     pub(crate) fn resolve(&self, run_text: &str) -> &str {
         if self.overrides.is_empty() || self.text_len == 0 {
             return &self.default_css;
@@ -244,7 +244,7 @@ impl PlatformFamilyScope {
 /// on `wasm32` so runs delegated to `platform_face` inherit the exact requested sans, mono, or
 /// named browser/system font families.
 #[allow(clippy::too_many_arguments)]
-#[cfg_attr(not(all(target_arch = "wasm32", target_os = "unknown")), allow(unused_variables))]
+#[cfg_attr(not(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser")), allow(unused_variables))]
 pub(crate) fn build_layout_into(
     builder: parley::RangedBuilder<'_, crate::Ink>,
     layout: &mut parley::Layout<crate::Ink>,
@@ -257,7 +257,7 @@ pub(crate) fn build_layout_into(
     spans: &[crate::Span],
     span_families: &[(Range<usize>, Vec<FontFamilyName<'static>>)],
 ) {
-    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
     {
         let default_css = format_css_family_stack(sans, mono_style);
         let mut overrides: Vec<(Range<usize>, String)> = Vec::new();
@@ -293,7 +293,7 @@ pub(crate) fn build_layout_into(
             });
         });
     }
-    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    #[cfg(not(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser")))]
     {
         parley_engine::with_byte_order_ltr(byte_order, || {
             parley_engine::with_no_wrap_analysis(no_wrap_analysis, || {

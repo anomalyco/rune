@@ -5,7 +5,7 @@ use crate::{ImageError, ImageLimits};
 
 #[cfg(all(feature = "avif", not(any(target_arch = "arm", all(target_arch = "wasm32", target_os = "unknown")))))]
 mod codec;
-#[cfg_attr(not(any(test, all(target_arch = "wasm32", target_os = "unknown"), feature = "avif")), allow(dead_code))]
+#[cfg_attr(not(any(test, all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"), feature = "avif")), allow(dead_code))]
 mod limits;
 pub(crate) mod orientation;
 
@@ -115,7 +115,7 @@ pub(super) fn checked_rgba_bytes(w: usize, h: usize) -> Result<(u32, u32, usize)
 }
 
 /// Validates an AVIF container and returns its declared primary `(width, height)`.
-#[cfg_attr(not(any(test, all(target_arch = "wasm32", target_os = "unknown"), feature = "avif")), allow(dead_code))]
+#[cfg_attr(not(any(test, all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"), feature = "avif")), allow(dead_code))]
 pub(super) fn dimensions_with_limits(bytes: &[u8], limits: ImageLimits) -> Result<(u32, u32), ImageError> {
     limits::dimensions_with(bytes, limits)
 }

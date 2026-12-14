@@ -1,0 +1,141 @@
+//! Regression checks ensuring `rune-text`'s browser-only `wasm-bindgen` JS snippets and `web-sys`
+//! dependencies stay gated behind the default-on `web-browser` feature.
+
+use std::path::{Path, PathBuf};
+
+fn collect_prod_rs(dir: &Path, out: &mut Vec<PathBuf>) {
+    for entry in std::fs::read_dir(dir).expect("read dir") {
+        let path = entry.expect("dir entry").path();
+        if path.is_dir() {
+            collect_prod_rs(&path, out);
+        } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if name != "tests.rs" && !name.ends_with("_tests.rs") {
+                out.push(path);
+            }
+        }
+    }
+}
+
+#[test]
+fn web_browser_feature_gates_rune_text_and_rune_manifests() {
+    let text_manifest = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"))
+        .expect("read crates/rune-text/Cargo.toml");
+    let text_default = text_manifest
+        .lines()
+        .find(|l| l.trim_start().starts_with("default = ["))
+        .expect("rune-text default feature line");
+    assert!(
+        text_default.contains(r#""web-browser""#),
+        "feature `web-browser` must be enabled by default in rune-text: {text_default}"
+    );
+    assert!(
+        text_manifest.lines().any(|l| {
+            l.trim_start().starts_with(
+                r#"web-browser = ["rune-image/web-browser", "dep:js-sys", "dep:wasm-bindgen", "dep:web-sys"]"#,
+            )
+        }),
+        "feature `web-browser` must gate optional browser deps in crates/rune-text/Cargo.toml"
+    );
+
+    let browser_section = text_manifest
+        .split(r#"[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]"#)
+        .nth(1)
+        .expect("wasm32-unknown-unknown dependencies section")
+        .split("\n[")
+        .next()
+        .unwrap_or("");
+    for dep in ["js-sys = {", "wasm-bindgen = {", "web-sys = {"] {
+        let line = browser_section
+            .lines()
+            .find(|l| l.trim_start().starts_with(dep))
+            .unwrap_or_else(|| panic!("missing wasm32 dependency `{dep}`"));
+        assert!(
+            line.contains("optional = true"),
+            "wasm32 dependency `{dep}` must be optional: {line}"
+        );
+    }
+    for non_optional in ["brotli-decompressor = {", "parley_engine = {"] {
+        let line = browser_section
+            .lines()
+            .find(|l| l.trim_start().starts_with(non_optional))
+            .unwrap_or_else(|| panic!("missing non-optional wasm32 dependency `{non_optional}`"));
+        assert!(
+            !line.contains("optional = true"),
+            "wasm32 dependency `{non_optional}` must remain non-optional: {line}"
+        );
+    }
+
+    let rune_manifest =
+        std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../rune/Cargo.toml"))
+            .expect("read crates/rune/Cargo.toml");
+    let rune_default = rune_manifest
+        .lines()
+        .find(|l| l.trim_start().starts_with("default = ["))
+        .expect("rune default feature line");
+    assert!(
+        rune_default.contains(r#""web-browser""#),
+        "feature `web-browser` must be enabled by default in rune: {rune_default}"
+    );
+    assert!(
+        rune_manifest
+            .lines()
+            .any(|l| l.trim_start().starts_with(r#"web-browser = ["rune-image/web-browser", "rune-text/web-browser"]"#)),
+        "feature `web-browser` must forward to rune-image and rune-text in crates/rune/Cargo.toml"
+    );
+}
+
+#[test]
+fn all_wasm_bindgen_js_snippets_are_gated_by_web_browser() {
+    let src_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    collect_prod_rs(&src_root, &mut files);
+
+    let mut module_sites = Vec::new();
+    for path in files {
+        let src = std::fs::read_to_string(&path).expect("read rs");
+        assert!(
+            !src.contains("inline_js"),
+            "{} must not use wasm-bindgen inline_js",
+            path.display()
+        );
+        if src.contains("wasm_bindgen(module =") {
+            let rel = path.strip_prefix(&src_root).unwrap().to_string_lossy().replace('\\', "/");
+            module_sites.push(rel);
+        }
+    }
+    module_sites.sort();
+    assert_eq!(
+        module_sites,
+        vec![
+            "fonts/collate/web.rs",
+            "fonts/platform_face.rs",
+            "raster/coretext_match.rs",
+            "segmenter/web.rs",
+        ]
+    );
+
+    let gates = [
+        ("fonts/collate.rs", "mod web;"),
+        ("fonts.rs", "pub mod platform_face;"),
+        ("raster/coretext_match.rs", "mod web_platform {"),
+        ("segmenter.rs", "mod web;"),
+    ];
+    for (rel, decl) in gates {
+        let src = std::fs::read_to_string(src_root.join(rel)).expect("read gating module");
+        let lines: Vec<&str> = src.lines().collect();
+        let idx = lines
+            .iter()
+            .position(|l| l.trim() == decl)
+            .unwrap_or_else(|| panic!("missing `{decl}` in {rel}"));
+        let window_start = idx.saturating_sub(2);
+        let guarded = lines[window_start..idx]
+            .iter()
+            .any(|l| l.contains(r#"feature = "web-browser""#));
+        assert!(
+            guarded,
+            "{rel}:{} (`{decl}`) must be guarded by `feature = \"web-browser\"`",
+            idx + 1
+        );
+    }
+}
