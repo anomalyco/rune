@@ -121,8 +121,7 @@ impl TextSystem {
         let pretty_bit = if pretty { 0x7072_6574_7479_0001 } else { 0 };
         let key = hash::mix_line_layouts(hash::mix_code_block(hash::break_key(whole ^ PARAGRAPHS, max_width, align, indented, spec.text_indent, spec.hanging_indent), spec.code_block, indented), trimmed_ll) ^ pretty_bit;
         let g = self.generation;
-        if let Some(e) = self.paragraphs.get_mut(&key) {
-            e.touch(g);
+        if let Some(e) = self.paragraphs.get_mut_touch(&key, g) {
             let cached = &e.value;
             let want_disjoint = if effective_proof.is_sorted_disjoint() {
                 true

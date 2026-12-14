@@ -352,28 +352,31 @@ thread_local! {
 
 fn unique_with(shared: &[El], own: &[El], seen: Option<&mut SeenHashes>) -> bool {
     let mut small: [&str; 8] = [""; 8];
-    let mut n = 0usize;
     let mut iter = shared.iter().chain(own).filter_map(|c| c.key.as_deref());
-    for k in iter.by_ref() {
+    let mut spilled = None;
+    for (n, k) in iter.by_ref().enumerate() {
         if small[..n].contains(&k) {
             return false;
         }
         if n == 8 {
-            return match seen {
-                Some(table) => table.unique_spilled(&small, k, iter),
-                None => SEEN_HASHES.with(|cell| {
-                    if let Ok(mut table) = cell.try_borrow_mut() {
-                        table.unique_spilled(&small, k, iter)
-                    } else {
-                        SeenHashes::default().unique_spilled(&small, k, iter)
-                    }
-                }),
-            };
+            spilled = Some(k);
+            break;
         }
         small[n] = k;
-        n += 1;
     }
-    true
+    let Some(ninth) = spilled else {
+        return true;
+    };
+    match seen {
+        Some(table) => table.unique_spilled(&small, ninth, iter),
+        None => SEEN_HASHES.with(|cell| {
+            if let Ok(mut table) = cell.try_borrow_mut() {
+                table.unique_spilled(&small, ninth, iter)
+            } else {
+                SeenHashes::default().unique_spilled(&small, ninth, iter)
+            }
+        }),
+    }
 }
 
 /// Whether no two of these siblings share a key. A hash collision can say false for unique

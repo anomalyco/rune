@@ -210,9 +210,10 @@ fn same_node(
         _ => {
             let old_layout_id = released_layout.or_else(|| {
                 old.text_layout().and_then(|layout| match layout {
-                    TextLayout::Single(l) => {
-                        text.layout_id(l).map(apply_scratch::ReleasedLayoutId::Single)
-                    }
+                    TextLayout::Single(l) => Some(apply_scratch::ReleasedLayoutId::Single {
+                        id: text.layout_id(l).and_then(std::num::NonZeroU64::new),
+                        addr: std::ptr::from_ref(&**l).addr(),
+                    }),
                     TextLayout::Paragraphs(p) if !p.waiting() => {
                         Some(apply_scratch::ReleasedLayoutId::Paragraphs(p.id()))
                     }
@@ -224,10 +225,18 @@ fn same_node(
             match new_layout {
                 None => old_layout_id.is_none() && old.text_layout().is_none(),
                 Some(TextLayout::Columns(_) | TextLayout::Custom(_)) => false,
-                Some(TextLayout::Single(l)) => matches!(
-                    old_layout_id,
-                    Some(apply_scratch::ReleasedLayoutId::Single(old_id)) if text.layout_id(l) == Some(old_id)
-                ),
+                Some(TextLayout::Single(l)) => match old_layout_id {
+                    Some(apply_scratch::ReleasedLayoutId::Single { id: Some(old_id), addr }) => {
+                        std::ptr::from_ref(&**l).addr() == addr
+                            && text.layout_id(l) == Some(old_id.get())
+                    }
+                    Some(apply_scratch::ReleasedLayoutId::Single { id: None, addr }) => {
+                        !cold.text_ref().is_some_and(|t| t.spec.redacted)
+                            && std::ptr::from_ref(&**l).addr() == addr
+                            && text.layout_id(l).is_none()
+                    }
+                    _ => false,
+                },
                 Some(TextLayout::Paragraphs(p)) => {
                     !p.waiting()
                         && old_layout_id == Some(apply_scratch::ReleasedLayoutId::Paragraphs(p.id()))

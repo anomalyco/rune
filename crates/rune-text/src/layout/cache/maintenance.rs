@@ -78,7 +78,8 @@ impl TextSystem {
             let gone = &self.superseded;
             if self.layouts.len() > 0 {
                 let mut used_direct = false;
-                if gone.len() <= SUPERSEDED_DIRECT_LIMIT && self.shapes.len() == self.layouts.len()
+                if gone.len() <= SUPERSEDED_DIRECT_LIMIT
+                    && self.shapes.is_exact(self.layouts.len())
                 {
                     let mut desynced = false;
                     let mut evicted = false;
@@ -262,6 +263,9 @@ impl TextSystem {
                 TrimMode::IdleRest => {
                     self.layouts
                         .retain(|_, e| e.used == g || Rc::strong_count(&e.value) > 1);
+                    if self.layouts.len() < layouts_before {
+                        self.shapes.mark_untracked();
+                    }
                     self.paragraphs
                         .retain(|_, e| e.used == g || Rc::strong_count(&e.value) > 1);
                     self.elisions
@@ -272,6 +276,9 @@ impl TextSystem {
                 TrimMode::LocalMeasurer => {
                     self.layouts
                         .retain(|_, e| e.used == g || Rc::strong_count(&e.value) > 1);
+                    if self.layouts.len() < layouts_before {
+                        self.shapes.mark_untracked();
+                    }
                     self.paragraphs
                         .retain(|_, e| e.used == g || Rc::strong_count(&e.value) > 1);
                     self.elisions
@@ -327,6 +334,9 @@ impl TextSystem {
                 TrimMode::ActiveSoft | TrimMode::ColdTrim => {
                     self.layouts
                         .retain(|_, e| e.used == g || Rc::strong_count(&e.value) > 1);
+                    if self.layouts.len() < layouts_before {
+                        self.shapes.mark_untracked();
+                    }
                     self.paragraphs
                         .retain(|_, e| e.used == g || Rc::strong_count(&e.value) > 1);
                     self.elisions
@@ -347,7 +357,10 @@ impl TextSystem {
                 c.shrink_to(cap);
             }
         }
-        if self.layouts.len() < layouts_before || self.shapes.evict_debt() > 0 {
+        if self.layouts.len() < layouts_before
+            || self.shapes.evict_debt() > 0
+            || self.shapes.is_untracked()
+        {
             retain_shapes(&mut self.shapes, &self.layouts);
         }
         self.superseded.clear();
@@ -528,8 +541,7 @@ impl TextSystem {
     #[doc(hidden)]
     pub fn get_elision(&mut self, key: u64) -> Option<CachedElision> {
         let g = self.generation;
-        let e = self.elisions.get_mut(&key)?;
-        e.touch(g);
+        let e = self.elisions.get_mut_touch(&key, g)?;
         Some(e.value.clone())
     }
 

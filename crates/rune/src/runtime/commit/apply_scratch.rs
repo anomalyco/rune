@@ -125,7 +125,10 @@ pub(in crate::runtime::commit) fn mount_resting_child(
 /// can preserve paint epochs for rebuilt text nodes that kept the exact same cached layout.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::runtime) enum ReleasedLayoutId {
-    Single(crate::text::LayoutId),
+    Single {
+        id: Option<std::num::NonZeroU64>,
+        addr: usize,
+    },
     Paragraphs(std::num::NonZeroU64),
 }
 

@@ -266,9 +266,9 @@ pub(in crate::runtime) fn release_kept_layouts(
         let Some(was) = o.text_spec() else { continue };
         match laid {
             Some(TextLayout::Single(ref l)) => {
-                if let Some(lid) = text.layout_id(l) {
-                    released_layouts[idx] = Some((o.id, apply_scratch::ReleasedLayoutId::Single(lid)));
-                }
+                let id = text.layout_id(l).and_then(std::num::NonZeroU64::new);
+                let addr = std::ptr::from_ref(&**l).addr();
+                released_layouts[idx] = Some((o.id, apply_scratch::ReleasedLayoutId::Single { id, addr }));
             }
             Some(TextLayout::Paragraphs(ref p)) if !p.waiting() => {
                 released_layouts[idx] = Some((o.id, apply_scratch::ReleasedLayoutId::Paragraphs(p.id())));

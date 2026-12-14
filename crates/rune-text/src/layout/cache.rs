@@ -267,17 +267,18 @@ pub(super) fn take_layout_cx_resets() -> usize {
 fn retain_shapes(shapes: &mut ShapeIndex, layouts: &Cache<Rc<Layout<Ink>>>) {
     #[cfg(test)]
     SHAPES_RETAINS.with(|c| c.set(c.get() + 1));
-    if shapes.map.len() == layouts.len() {
+    if shapes.is_exact(layouts.len()) {
         debug_assert!(shapes.map.values().all(|key| layouts.contains_key(key)));
         shapes.evict_debt = 0;
         shapes.sync_gauge();
         return;
     }
     let before = shapes.map.len();
+    let untracked = shapes.untracked;
     shapes.map.retain(|_, key| layouts.contains_key(key));
     // Repoint any evicted `shapes[shape]` to a surviving layout (preferring definite over repeat probe),
     // including entries already removed in O(1) via `ShapeIndex::note_evicted` (`evict_debt > 0`).
-    if (shapes.map.len() < before || shapes.evict_debt > 0) && layouts.len() > 0 {
+    if (untracked || shapes.map.len() < before || shapes.evict_debt > 0) && layouts.len() > 0 {
         for (&key, entry) in layouts.iter() {
             match shapes.map.entry(entry.shape) {
                 std::collections::hash_map::Entry::Vacant(slot) => {
@@ -294,6 +295,7 @@ fn retain_shapes(shapes: &mut ShapeIndex, layouts: &Cache<Rc<Layout<Ink>>>) {
         }
     }
     shapes.evict_debt = 0;
+    shapes.untracked = false;
     shapes.sync_gauge();
 }
 

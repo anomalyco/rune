@@ -142,6 +142,10 @@ pub(crate) struct ShapeIndex {
     pub(super) map: KeyMap<u64>,
     lease: super::CacheLease,
     pub(super) evict_debt: usize,
+    /// Set whenever `layouts` drops entries without notifying `ShapeIndex` (such as generic
+    /// `layouts.retain(...)` during `rest()`), forcing the next `retain_shapes` or superseded pass
+    /// to run a full retain+repoint sweep even if `map.len() == layouts.len()`.
+    pub(super) untracked: bool,
 }
 
 pub(crate) struct ShapeEntry<'a> {
@@ -217,9 +221,28 @@ impl ShapeIndex {
     }
 
     #[inline]
+    pub(super) fn mark_untracked(&mut self) {
+        self.untracked = true;
+    }
+
+    #[inline]
+    pub(super) fn is_untracked(&self) -> bool {
+        self.untracked
+    }
+
+    /// True when every entry in `self.map` is known live in `layouts` (no untracked `retain`) and
+    /// `self.map.len() == layouts_len`, establishing an exact 1-to-1 bijection between `shapes`
+    /// and `layouts`.
+    #[inline]
+    pub(super) fn is_exact(&self, layouts_len: usize) -> bool {
+        !self.untracked && self.map.len() == layouts_len
+    }
+
+    #[inline]
     pub(crate) fn clear(&mut self) {
         self.map.clear();
         self.evict_debt = 0;
+        self.untracked = false;
         self.sync_gauge();
     }
 
@@ -292,7 +315,7 @@ impl<T> super::Cache<T> {
     }
 
     #[inline]
-    pub(super) fn note_used_touch(&mut self, g: u32, cost: u32, was_promoted: bool) {
+    pub(crate) fn note_used_touch(&mut self, g: u32, cost: u32, was_promoted: bool) {
         if self.used_gen == g {
             self.used_gen_bytes = self.used_gen_bytes.saturating_add(cost as u64);
         } else if g.wrapping_sub(self.used_gen) < (1u32 << 31) {
@@ -302,6 +325,27 @@ impl<T> super::Cache<T> {
         if !was_promoted {
             self.prob_bytes = self.prob_bytes.saturating_sub(cost as u64);
         }
+    }
+
+    /// Touches the cached entry at `key` for commit `g`, updating `used_gen_bytes` and
+    /// `prob_bytes` accounting, and returns a mutable reference to it.
+    #[inline]
+    pub(crate) fn get_mut_touch(&mut self, key: &u64, g: u32) -> Option<&mut super::Entry<T>> {
+        let entry = self.map.get_mut(key)?;
+        let (was_used, was_promoted, cost) = (entry.used, entry.is_promoted(), entry.cost);
+        entry.touch(g);
+        if was_used != g {
+            if self.used_gen == g {
+                self.used_gen_bytes = self.used_gen_bytes.saturating_add(cost as u64);
+            } else if g.wrapping_sub(self.used_gen) < (1u32 << 31) {
+                self.used_gen = g;
+                self.used_gen_bytes = cost as u64;
+            }
+            if !was_promoted {
+                self.prob_bytes = self.prob_bytes.saturating_sub(cost as u64);
+            }
+        }
+        Some(entry)
     }
 
     #[inline]
@@ -338,7 +382,7 @@ impl<T> super::Cache<T> {
         let mut has_prob = false;
         let mut oldest_prob = 0u32;
         let mut prob_bytes = 0u64;
-        for (_, e) in self.map.iter_mut() {
+        for e in self.map.values_mut() {
             if pred(&e.value) {
                 e.touch(g);
             }

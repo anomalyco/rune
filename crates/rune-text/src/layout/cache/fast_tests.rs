@@ -265,3 +265,31 @@ fn direct_superseded_eviction_matches_full_retain_evicting_and_preserves_live_en
     assert!(direct.layouts.recycled_count() > 0, "evicted direct entries must recycle into LayoutPool");
     drop((extra_w1, extra_w2));
 }
+
+#[test]
+fn rest_after_repeat_probe_repairs_shapes_even_when_counts_match() {
+    let style = TextStyle::new(14.0, 400.0);
+    let sample = "Repeat probe surviving rest() must repoint ShapeIndex even when shapes.len() == layouts.len().";
+    let mut ts = TextSystem::default();
+    let spec = TextInput::plain(sample, &[], style);
+    let sk = crate::shape_key(sample, &[], style, 1.0, false, &[]);
+
+    // Commit 0: definite width (`shapes[sk] = def_key`, `layouts.len() == 1`).
+    drop(ts.layout_for_spec(&spec, 1.0, Some(240.0), Alignment::Start));
+    ts.end_commit();
+    // Commit 1: repeat probe (`shapes[sk]` still points to `def_key`, `layouts.len() == 2`).
+    drop(ts.layout_for_spec(&spec, 1.0, None, Alignment::Start));
+    ts.end_commit();
+    // `rest()` drops `def_key` and keeps `probe_key`: both maps now have len 1, yet `shapes[sk]`
+    // was dangling until `mark_untracked()` forces `retain_shapes` to repair it.
+    ts.rest();
+    assert_eq!((ts.cached_layout_count(), ts.shapes.len()), (1, 1));
+    assert!(ts.shapes.values().all(|k| ts.layouts.contains_key(k)));
+    assert!(ts.shapes.contains_key(&sk));
+
+    // A subsequent supersede + end_commit cleanly evicts the repaired probe entry.
+    ts.supersede(sk);
+    ts.end_commit();
+    assert_eq!(ts.cached_layout_count(), 0);
+    assert_eq!(ts.shapes.len(), 0);
+}

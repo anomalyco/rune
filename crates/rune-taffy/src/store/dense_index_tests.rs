@@ -312,19 +312,19 @@ fn sync_node_hinted_handles_valid_stale_reused_oob_zero_and_sparse_hints_identic
     // that recycles `slots_h[1]`.
     hinted.begin_commit();
     plain.begin_commit();
-    for (idx, &(k, hint, style)) in [
+    for (idx, (k, hint, style)) in [
         (0u64, Some(slots_h[0]), st_a.clone()),
         (2u64, Some(slots_h[2]), st_b.clone()),
         (99_999u64, Some(slots_h[3]), st_a.clone()),
         (3u64, Some(SlotId(9999)), st_a.clone()),
     ]
-    .iter()
+    .into_iter()
     .enumerate()
     {
         let mh = hinted.begin_children();
-        let (sh, dh) = hinted.sync_node_hinted(k, *hint, idx as u32, style.clone(), Some(k + 10), false, mh, false);
+        let (sh, dh) = hinted.sync_node_hinted(k, hint, idx as u32, style.clone(), Some(k + 10), false, mh, false);
         let mp = plain.begin_children();
-        let (sp, dp) = plain.sync_node(k, idx as u32, style.clone(), Some(k + 10), false, mp, false);
+        let (sp, dp) = plain.sync_node(k, idx as u32, style, Some(k + 10), false, mp, false);
         assert_eq!((sh, dh), (sp, dp));
     }
     hinted.finish_flatten();
@@ -335,18 +335,18 @@ fn sync_node_hinted_handles_valid_stale_reused_oob_zero_and_sparse_hints_identic
     // stale hint `Some(slots_h[2])` for key 0 must fall back to key_get with exact parity.
     hinted.begin_commit();
     plain.begin_commit();
-    for (idx, &(k, hint)) in [
+    for (idx, (k, hint)) in [
         (0u64, Some(slots_h[2])),
         (2u64, Some(slots_h[1])),
         (3u64, Some(slots_h[1])),
         (99_999u64, Some(slots_h[0])),
         (1u64, Some(slots_h[1])), // remounted key 1 whose old slot now belongs to key 3
     ]
-    .iter()
+    .into_iter()
     .enumerate()
     {
         let mh = hinted.begin_children();
-        let (sh, dh) = hinted.sync_node_hinted(k, *hint, idx as u32, st_a.clone(), Some(k + 20), false, mh, false);
+        let (sh, dh) = hinted.sync_node_hinted(k, hint, idx as u32, st_a.clone(), Some(k + 20), false, mh, false);
         let mp = plain.begin_children();
         let (sp, dp) = plain.sync_node(k, idx as u32, st_a.clone(), Some(k + 20), false, mp, false);
         assert_eq!((sh, dh), (sp, dp));
