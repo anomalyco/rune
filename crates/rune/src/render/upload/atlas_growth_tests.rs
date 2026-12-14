@@ -24,6 +24,45 @@ fn staged_rect_bytes(w: u64, h: u64, direct: bool) -> u64 {
     row * h
 }
 
+/// Exact staged byte total for a full sparse resend of bordered icons `sizes` placed in order on
+/// an empty page, matching `Shelf::alloc`'s shared 1 px gutter and `SPARSE_BATCH_MAX_BYTES`
+/// same-shelf coalescing.
+fn full_resend_bordered_bytes(sizes: &[u32], direct: bool) -> u64 {
+    const MAX_BATCH: usize = 256 * 1024;
+    let (mut sx, mut sy, mut sh) = (1u32, 1u32, 0u32);
+    let mut rects = Vec::with_capacity(sizes.len());
+    for &px in sizes {
+        let slot = px + 2;
+        if sx + slot + 1 > ATLAS_SIZE {
+            sy += sh + 1;
+            sx = 1;
+            sh = 0;
+        }
+        let (x0, y0) = (sx - 1, sy - 1);
+        rects.push((x0, y0, x0 + px + 4, y0 + px + 4));
+        sx += slot + 1;
+        sh = sh.max(slot);
+    }
+    let mut total = 0u64;
+    let mut i = 0;
+    while i < rects.len() {
+        let mut b = rects[i];
+        i += 1;
+        while i < rects.len() {
+            let n = rects[i];
+            let area = ((b.2.max(n.2) - b.0) as usize).saturating_mul((b.3.max(n.3) - b.1) as usize);
+            if n.1 != b.1 || n.0 > b.2 || area > MAX_BATCH {
+                break;
+            }
+            b.2 = b.2.max(n.2);
+            b.3 = b.3.max(n.3);
+            i += 1;
+        }
+        total += staged_rect_bytes(u64::from(b.2 - b.0), u64::from(b.3 - b.1), direct);
+    }
+    total
+}
+
 fn read_page(device: &wgpu::Device, queue: &wgpu::Queue, texture: &wgpu::Texture) -> Vec<u8> {
     let rows = texture.height();
     let buffer = device.create_buffer(&wgpu::BufferDescriptor {
@@ -102,7 +141,7 @@ fn sparse_atlas_page_zero_growth_copies_gpu_rows_without_resending_prior_masks()
 
     let direct = now.direct > before.direct;
     let new_only = staged_rect_bytes(u64::from(grow_icon) + 4, u64::from(grow_icon) + 4, direct);
-    let full_resend = staged_rect_bytes((96 + 4) + (84 + 4), 96 + 4, direct) + new_only;
+    let full_resend = full_resend_bordered_bytes(&[96, 84, grow_icon], direct);
     if renderer.atlas.usage().contains(wgpu::TextureUsages::COPY_SRC) {
         assert_eq!(
             now.bytes - before.bytes,
@@ -166,8 +205,7 @@ fn second_renderer_resends_prior_masks_on_growth_when_first_renderer_drained_the
     assert_eq!(renderer_b.atlas.height(), ATLAS_PAGE0_START_ROWS * 2);
 
     let direct = after_b.direct > before_b.direct;
-    let full_resend = staged_rect_bytes((96 + 4) + (84 + 4), 96 + 4, direct)
-        + staged_rect_bytes(u64::from(step1_icon) + 4, u64::from(step1_icon) + 4, direct);
+    let full_resend = full_resend_bordered_bytes(&[96, 84, step1_icon], direct);
     assert_eq!(
         after_b.bytes - before_b.bytes,
         full_resend,

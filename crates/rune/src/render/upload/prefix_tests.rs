@@ -76,12 +76,6 @@ fn build_stream_view(s: &StreamScene, _: &mut Cx<StreamScene>) -> El {
     if let Some(px) = &s.badge {
         header = header.child(el().key("hdr_badge").size(12.0, 12.0).pixels(px));
     }
-    if s.extra_rows > 0 {
-        let pips = (0..s.extra_rows).fold(row().key("extra_pips").w(200.0).flex_wrap(), |p, idx| {
-            p.child(el().key(format!("x-{idx}")).size(1.0, 1.0).fill(rgb(0.3, 0.5, 0.7)))
-        });
-        header = header.child(pips);
-    }
     let mut list = col().key("list").w_full().gap(1.0);
     for idx in 0..s.row_count {
         let (c0, c1) = (((idx * 37) % 200) as f32 / 255.0, ((idx * 73) % 200) as f32 / 255.0);
@@ -130,7 +124,12 @@ fn build_stream_view(s: &StreamScene, _: &mut Cx<StreamScene>) -> El {
         .child(header)
         .child(viewport)
         .child(tail_card);
-
+    if s.extra_rows > 0 {
+        let pips = (0..s.extra_rows).fold(row().key("extra_pips").w(300.0).flex_wrap(), |p, idx| {
+            p.child(el().key(format!("x-{idx}")).size(1.0, 1.0).fill(rgb(0.3, 0.5, 0.7)))
+        });
+        root = root.child(pips);
+    }
     if s.show_raised {
         root = root.child(
             el().key("raised_toast")

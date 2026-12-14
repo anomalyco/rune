@@ -418,33 +418,42 @@ fn disjoint_fade_fold_matches_isolated_layer_render_parity() {
 
     let px_folded = render_stream(&folded);
     let px_isolated = render_stream(&isolated);
+    let rrect_sdf = |px: f32, py: f32, rect: [f32; 4], r: f32| -> f32 {
+        let (cx, cy) = (rect[0] + rect[2] * 0.5, rect[1] + rect[3] * 0.5);
+        let (qx, qy) = ((px - cx).abs() - (rect[2] * 0.5 - r), (py - cy).abs() - (rect[3] * 0.5 - r));
+        qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r
+    };
     let mut max_lsb = 0u8;
     let mut interior_max_lsb = 0u8;
     let mut opaque_interior_max_lsb = 0u8;
+    let mut opaque_interior_pixels = 0usize;
     for y in 0..size.1 as usize {
         for x in 0..size.0 as usize {
             let base = (y * size.0 as usize + x) * 4;
-            for c in 0..4 {
-                let d = px_folded[base + c].abs_diff(px_isolated[base + c]);
-                max_lsb = max_lsb.max(d);
-                // Strictly inside the non-fade interior ([8 + 20 .. 152 - 20]), clip_alpha == 1.0.
-                if (29..131).contains(&x) && (9..55).contains(&y) {
-                    interior_max_lsb = interior_max_lsb.max(d);
-                }
-                // Opaque, non-AA, non-fade interior of child 0 ([14..38] x [16..48], r=6).
-                if (29..32).contains(&x) && (23..41).contains(&y) {
-                    opaque_interior_max_lsb = opaque_interior_max_lsb.max(d);
+            let px_max = (0..4).fold(0u8, |m, c| m.max(px_folded[base + c].abs_diff(px_isolated[base + c])));
+            max_lsb = max_lsb.max(px_max);
+            // Strictly inside the non-fade interior ([8 + 20 .. 152 - 20]), clip_alpha == 1.0.
+            if (29..131).contains(&x) && (9..55).contains(&y) {
+                interior_max_lsb = interior_max_lsb.max(px_max);
+                let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+                let in_translucent = (51..89).contains(&x) && (17..47).contains(&y);
+                let on_aa_edge = rrect_sdf(px, py, children[0].rect, 6.0).abs() <= 1.5
+                    || rrect_sdf(px, py, children[2].rect, 16.0).abs() <= 1.5;
+                if !in_translucent && !on_aa_edge {
+                    opaque_interior_max_lsb = opaque_interior_max_lsb.max(px_max);
+                    opaque_interior_pixels += 1;
                 }
             }
         }
     }
+    assert!(opaque_interior_pixels > 0);
     assert_eq!(
         opaque_interior_max_lsb, 0,
-        "opaque non-fade interior pixels must match isolated layer render at exact 0 LSB",
+        "all opaque non-fade interior pixels (children[0], children[2], bg) must match at exact 0 LSB",
     );
     assert!(
         interior_max_lsb <= 1,
-        "translucent/AA non-fade interior must stay within <= 1 LSB on Rgba8Unorm, got {interior_max_lsb}",
+        "translucent child and 1 px AA edges must stay within <= 1 LSB on Rgba8Unorm, got {interior_max_lsb}",
     );
     // Soft-fade ramp edges match single-primitive fade folding: eliminating the intermediate
     // `Rgba8Unorm` offscreen texture removes the extra `round(ch * 255) / 255` step (<= 1 LSB on `Rgba8Unorm`).

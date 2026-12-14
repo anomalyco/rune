@@ -367,6 +367,7 @@ impl ImageAtlas {
                 if let Some(dev_key) = self.gpu_device_key
                     && let Some(gpu) = pixels.gpu_slot()
                     && !pre_uploaded
+                    && !gpu.is_resident_or_in_flight(dev_key, generation)
                 {
                     gpu.evict_device(dev_key);
                 }
@@ -584,6 +585,7 @@ impl ImageAtlas {
                 if let Some(dev_key) = self.gpu_device_key
                     && let Some(gpu) = pixels.gpu_slot()
                     && !pre_uploaded
+                    && !gpu.is_resident_or_in_flight(dev_key, generation)
                 {
                     gpu.evict_device(dev_key);
                 }
