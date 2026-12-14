@@ -326,7 +326,7 @@ impl Atlas {
         self.page0_drained_rev = 0;
         self.map = GlyphMap::default();
         self.gpu_only_counts = [0; super::MAX_OVERFLOW_PAGES];
-        self.outline_fills = false;
+        self.set_outline_fills(false);
         self.step_outline_epoch(super::fill::OutlineEpochEvent::Cleared);
         self.fills = Vec::new();
         self.icons = HashMap::new();
