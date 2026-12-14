@@ -28,7 +28,13 @@ webgl = ["wgpu/webgl", "rune-render/webgl"]
 # (every argument goes to `extra_args`), and ignores `OTEL_EXPORTER_OTLP_ENDPOINT` unless
 # `RUNE_PERF=1` is set; an explicit `App::args` headless run still fails saying so, and
 # `rune::tooling::headless_run` and the test helpers work either way.
-tooling = []
+# Development diagnostics, storybooks, rewind recording/viewer, motion-lint checks, and static
+# story preview bundles (`playground`, `rewind`, `motion_gate`, `tooling::preview` / `rune-preview`).
+# Implied by `tooling` and `hot`; debug and test builds always compile `playground`, `rewind`,
+# and `motion_gate`. Off in release builds without `devtools`/`tooling`/`hot`, lean binaries drop
+# `rune-preview` from the dependency graph and compile out `playground`, `rewind`, and `motion_gate`.
+devtools = ["dep:rune-preview"]
+tooling = ["devtools"]
 # `--keys` and `--pointer` (keycaps and click ripples over headless frames and videos).
 # They draw with a second `Runtime`, about 1.46 MB of an app's exe and extra generic codegen on
 # every build, so `tooling` leaves them out unless `keys-overlay` is explicitly enabled.
@@ -45,7 +51,7 @@ frame-profile = ["tooling", "rune-render/frame-profile"]
 alloc-sites = ["procwatch/alloc-sites", "wgpu/counters", "rune-render/alloc-sites"]
 # Native Open, Save and folder dialogs: rfd / AppKit NSOpenPanel on macOS, Win32 IFileDialog on Windows, the XDG desktop portal over zbus on Linux.
 native-file-dialog = ["dep:rfd", "dbus"]
-hot = ["dep:subsecond", "dep:dioxus-devtools"]
+hot = ["dep:subsecond", "dep:dioxus-devtools", "devtools"]
 # macOS: let an overlay set its element's cursor while its app isn't frontmost. macOS ignores
 # `[NSCursor set]` from a background app; this sets WindowServer's private per-connection
 # `SetsCursorInBackground` property, looked up at run time. Private API: App Store review may
@@ -248,7 +254,7 @@ rune-media = { workspace = true, optional = true }
 rune-motion = { workspace = true }
 rune-paint = { workspace = true }
 rune-present = { workspace = true }
-rune-preview = { workspace = true }
+rune-preview = { workspace = true, optional = true }
 rune-render = { workspace = true }
 rune-speech = { workspace = true, optional = true }
 rune-spell = { workspace = true, default-features = false }
@@ -262,7 +268,7 @@ wgpu = { workspace = true, features = ["std", "parking_lot", "wgsl"] }
 # `wayland-csd-title` features so custom-chrome Linux builds with `default-features = false`
 # omit `sctk-adwaita`.
 winit = { workspace = true, features = ["rwh_06", "wayland", "wayland-dlopen"] }
-taffy = { workspace = true, features = ["std", "taffy_tree", "flexbox", "grid", "block_layout", "content_size"] }
+taffy = { workspace = true, features = ["std", "flexbox", "grid", "block_layout", "content_size"] }
 parley = { workspace = true, features = ["std"] }
 bytemuck = { workspace = true }
 serde_json = { workspace = true }
@@ -454,7 +460,7 @@ required-features = ["frame-profile"]
 
 [[example]]
 name = "taffy_adapter_bench"
-required-features = ["frame-profile"]
+required-features = ["frame-profile", "baseline-taffy"]
 
 [[example]]
 name = "scroll_commits"

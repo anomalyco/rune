@@ -11,6 +11,7 @@
 mod aspect;
 #[cfg(test)]
 mod aspect_tests;
+#[cfg(any(test, feature = "baseline-taffy"))]
 mod baseline_store;
 mod cache;
 #[cfg(test)]
@@ -33,7 +34,9 @@ mod tests;
 mod view;
 
 pub use aspect::compute_leaf_layout;
+#[cfg(any(test, feature = "baseline-taffy"))]
 pub use baseline_store::BaselineLayoutStore;
+#[cfg(any(test, feature = "baseline-taffy"))]
 pub use baseline_store::baseline_storage_stats;
 pub use cache::CacheOverflowPool;
 pub use cache::CompactCache;
@@ -51,6 +54,7 @@ pub use style::CompactStyle;
 pub use taffy::DetailedGridInfo;
 pub use taffy::DetailedGridItemsInfo;
 pub use taffy::DetailedGridTracksInfo;
+#[cfg(any(test, feature = "baseline-taffy"))]
 pub use taffy::TaffyTree as BaselineTaffyTree;
 
 #[cfg(not(feature = "baseline-taffy"))]

@@ -39,6 +39,7 @@ pub(crate) mod config;
 pub(crate) mod dev_state;
 mod frame_sink;
 mod handle;
+mod headless;
 mod hooks;
 mod keymap;
 mod observability;

@@ -503,9 +503,7 @@ impl RuntimeCore {
         self.paint.present = Some(bridge);
         match res {
             Ok(plan) => {
-                if let Some(rewind) = self.motion.rewind() {
-                    rewind.mark_needs_resync();
-                }
+                self.motion.mark_rewind_needs_resync();
                 if let Some(ws) = wheel_step {
                     if let Some((id, next_clock)) = ws.deferred_hand {
                         self.note_hand_scroll_frame(id, next_clock);

@@ -13,7 +13,7 @@ use super::*;
 #[path = "headless/frame.rs"] mod frame;
 #[path = "headless/gpu_sink.rs"] mod gpu_sink;
 #[path = "headless/hdr_encode.rs"] pub(super) mod hdr_encode;
-#[cfg(not(target_arch = "wasm32"))] #[path = "headless/inspect.rs"] mod inspect;
+#[cfg(all(not(target_arch = "wasm32"), any(feature = "devtools", debug_assertions, test)))] #[path = "headless/inspect.rs"] mod inspect;
 #[cfg(not(target_arch = "wasm32"))] #[path = "headless/overlay.rs"] mod overlay;
 #[path = "headless/plan.rs"] mod plan;
 #[path = "headless/rgba.rs"] mod rgba;

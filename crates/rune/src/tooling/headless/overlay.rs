@@ -55,12 +55,15 @@ impl HeadlessApp for OverlayHeadlessApp {
     fn compositor_summary(&mut self, device: &wgpu::Device) -> Option<String> {
         self.overlay.compositor_summary(device)
     }
+    #[cfg(any(feature = "devtools", debug_assertions, test))]
     fn new_gate(&mut self, hz: f64) -> crate::motion_gate::Sampler {
         self.overlay.new_gate(hz)
     }
+    #[cfg(any(feature = "devtools", debug_assertions, test))]
     fn gate_before(&mut self, gate: &mut crate::motion_gate::Sampler) {
         self.overlay.gate_before(gate);
     }
+    #[cfg(any(feature = "devtools", debug_assertions, test))]
     fn gate_frame(&mut self, gate: &mut crate::motion_gate::Sampler, awake: bool) {
         self.overlay.gate_frame(gate, awake);
     }

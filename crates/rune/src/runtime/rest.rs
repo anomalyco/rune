@@ -448,9 +448,7 @@ impl RuntimeCore {
             }
         }
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some(rewind) = self.motion.rewind() {
-            rewind.rest();
-        }
+        self.motion.rest_rewind();
         self.motion.rest(&self.tree.node_index);
         self.shrink_frame_tables(true);
         self.host.companion.rest(self.commit.commits);

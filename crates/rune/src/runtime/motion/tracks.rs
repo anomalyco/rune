@@ -110,10 +110,13 @@ pub(crate) struct MotionState {
     /// `motion_elements`' per-node scratch, kept so a frame doesn't allocate.
     pub(in crate::runtime) motion_scratch: std::cell::RefCell<Vec<(u32, u16, bool)>>,
     /// The recorder `Tx::record_rewind` attached (`runtime/motion/rewind.rs`).
+    #[cfg(any(feature = "devtools", debug_assertions, test))]
     pub(super) rewind: Option<crate::rewind::Rewind>,
     /// Monotonic per-window writer ID for shared `Rewind` resync tracking.
+    #[cfg(any(feature = "devtools", debug_assertions, test))]
     rewind_writer_id: u64,
     /// Per-commit sparse `(StableKey, tape_slot)` cache for `record_rewind`.
+    #[cfg(any(feature = "devtools", debug_assertions, test))]
     pub(super) rewind_cache: std::cell::RefCell<rewind::RewindTargetCache>,
     /// One-shot `Tx::on_anim_complete` callbacks and drained `MotionEvent::Completed` events.
     pub(in crate::runtime) completions: completion::CompletionState,
@@ -129,10 +132,12 @@ impl MotionState {
     // codegen unit instead of shifting partitioning and dropping inlining in the paint walk.
     #[inline]
     pub(in crate::runtime) fn new() -> Self {
-        static NEXT_REWIND_WRITER_ID: std::sync::atomic::AtomicU64 =
-            std::sync::atomic::AtomicU64::new(1);
-        let rewind_writer_id =
-            NEXT_REWIND_WRITER_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        #[cfg(any(feature = "devtools", debug_assertions, test))]
+        let rewind_writer_id = {
+            static NEXT_REWIND_WRITER_ID: std::sync::atomic::AtomicU64 =
+                std::sync::atomic::AtomicU64::new(1);
+            NEXT_REWIND_WRITER_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        };
         Self {
             flying: Vec::new(),
             flights: Vec::new(),
@@ -166,8 +171,11 @@ impl MotionState {
             handovers: Vec::new(),
             loop_clock: Default::default(),
             motion_scratch: Default::default(),
+            #[cfg(any(feature = "devtools", debug_assertions, test))]
             rewind: None,
+            #[cfg(any(feature = "devtools", debug_assertions, test))]
             rewind_writer_id,
+            #[cfg(any(feature = "devtools", debug_assertions, test))]
             rewind_cache: Default::default(),
             completions: Default::default(),
             #[cfg(debug_assertions)]
@@ -214,6 +222,7 @@ impl MotionState {
         if let Ok(mut scratch) = self.motion_scratch.try_borrow_mut() {
             shrink_clear(&mut scratch, 32);
         }
+        #[cfg(any(feature = "devtools", debug_assertions, test))]
         if let Ok(mut cache) = self.rewind_cache.try_borrow_mut() {
             cache.rest();
         }
@@ -224,11 +233,13 @@ impl MotionState {
     /// Active soft trim: O(1) 2× hysteresis slack shrink for the attached `Rewind` tape.
     #[cfg(not(target_arch = "wasm32"))]
     pub(in crate::runtime) fn trim_unused(&mut self) {
+        #[cfg(any(feature = "devtools", debug_assertions, test))]
         if let Some(rewind) = &self.rewind {
             rewind.trim_unused();
         }
     }
 
+    #[cfg(any(feature = "devtools", debug_assertions, test))]
     #[inline]
     pub(crate) fn rewind_writer_id(&self) -> u64 {
         self.rewind_writer_id
@@ -275,11 +286,18 @@ impl MotionState {
             .saturating_add(vb(&self.matched))
             .saturating_add(vb(&self.handovers))
             .saturating_add(self.motion_scratch.try_borrow().map_or(0, |v| vb(&v)))
-            .saturating_add(
-                self.rewind_cache
-                    .try_borrow()
-                    .map_or(0, |c| c.retained_bytes()),
-            )
+            .saturating_add({
+                #[cfg(any(feature = "devtools", debug_assertions, test))]
+                {
+                    self.rewind_cache
+                        .try_borrow()
+                        .map_or(0, |c| c.retained_bytes())
+                }
+                #[cfg(not(any(feature = "devtools", debug_assertions, test)))]
+                {
+                    0
+                }
+            })
             .saturating_add(dbg);
         for list in self.retreating_shadows.values() {
             bytes = bytes.saturating_add(vb(list));
@@ -496,6 +514,7 @@ impl MotionState {
         self.handovers.push(h);
     }
 
+    #[cfg(any(feature = "devtools", debug_assertions, test))]
     #[inline]
     pub(in crate::runtime) fn set_rewind(&mut self, rewind: Option<crate::rewind::Rewind>) {
         let changed = match (&self.rewind, &rewind) {
