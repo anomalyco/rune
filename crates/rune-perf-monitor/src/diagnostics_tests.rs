@@ -974,18 +974,22 @@ fn macos_footprint_json_omits_none_and_serializes_some() {
     let omitted = JsonParser::parse(&base.clone().with_macos_footprint(None).to_json_string()).unwrap();
     assert!(!omitted.get("memory").as_obj().contains_key("macosFootprint"));
     let fp = procwatch::MacosFootprint {
+        phys_footprint_bytes: Some(42_000), complete: true, truncated: false,
         iosurface_bytes: 1_000, iokit_metal_bytes: 2_000, malloc_zones_bytes: 3_000,
-        malloc_in_use_bytes: 4_000, malloc_allocated_bytes: 6_500, malloc_free_dirty_bytes: 2_500,
+        malloc_in_use_bytes: 4_000, malloc_allocated_bytes: 6_500, malloc_reserved_slack_bytes: 2_500,
         stacks_bytes: 5_000, dyld_data_dirty_bytes: 6_000, mapped_files_bytes: 7_000,
         other_anon_bytes: 8_000, metal_driver_allocated_bytes: None,
     };
     let parsed = JsonParser::parse(&base.clone().with_macos_footprint(Some(fp)).to_json_string()).unwrap();
     let m = parsed.get("memory").get("macosFootprint");
+    assert_eq!(m.get("complete"), &Json::Bool(true));
+    assert_eq!(m.get("truncated"), &Json::Bool(false));
+    assert_eq!(m.get("vmRegionEstimate"), &Json::Bool(true));
     for (k, v) in [
-        ("iosurfaceBytes", 1_000.0), ("iokitMetalBytes", 2_000.0), ("mallocZonesBytes", 3_000.0),
-        ("mallocInUseBytes", 4_000.0), ("mallocAllocatedBytes", 6_500.0), ("mallocFreeDirtyBytes", 2_500.0),
-        ("stacksBytes", 5_000.0), ("dyldDataDirtyBytes", 6_000.0), ("mappedFilesBytes", 7_000.0),
-        ("otherAnonBytes", 8_000.0),
+        ("physFootprintBytes", 42_000.0), ("iosurfaceBytes", 1_000.0), ("iokitMetalBytes", 2_000.0),
+        ("mallocZonesBytes", 3_000.0), ("mallocInUseBytes", 4_000.0), ("mallocAllocatedBytes", 6_500.0),
+        ("mallocReservedSlackBytes", 2_500.0), ("stacksBytes", 5_000.0), ("dyldDataDirtyBytes", 6_000.0),
+        ("mappedFilesBytes", 7_000.0), ("otherAnonBytes", 8_000.0),
     ] {
         assert_eq!(m.get(k).as_f64(), v, "key {k}");
     }

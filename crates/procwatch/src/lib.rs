@@ -260,7 +260,7 @@ pub(crate) fn macos_usage() -> Usage {
 
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
-fn rusage(pid: i32) -> Option<libc::rusage_info_v4> {
+pub(crate) fn rusage(pid: i32) -> Option<libc::rusage_info_v4> {
     let mut usage = std::mem::MaybeUninit::<libc::rusage_info_v4>::zeroed();
     // SAFETY: a zeroed buffer of the size RUSAGE_INFO_V4 fills; read only on success.
     unsafe {

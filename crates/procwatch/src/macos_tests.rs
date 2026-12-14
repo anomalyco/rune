@@ -152,18 +152,26 @@ fn accumulate_region_accounts_dirty_swapped_and_gpu_resident_pages() {
 }
 
 #[test]
-fn apply_malloc_stats_computes_free_dirty_and_saturates() {
+fn apply_malloc_stats_computes_reserved_slack_and_saturates() {
     let mut fp = MacosFootprint::default();
     apply_malloc_stats(&mut fp, 12_000, 20_000);
     assert_eq!(fp.malloc_in_use_bytes, 12_000);
     assert_eq!(fp.malloc_allocated_bytes, 20_000);
-    assert_eq!(fp.malloc_free_dirty_bytes, 8_000);
+    assert_eq!(fp.malloc_reserved_slack_bytes, 8_000);
 
     apply_malloc_stats(&mut fp, 30_000, 20_000);
-    assert_eq!(fp.malloc_free_dirty_bytes, 0);
+    assert_eq!(fp.malloc_reserved_slack_bytes, 0);
 
     let with_metal = fp.with_metal_driver_allocated_bytes(65_536);
     assert_eq!(with_metal.metal_driver_allocated_bytes, Some(65_536));
+}
+
+#[test]
+fn finalize_walk_flags_reports_clean_and_truncated_walks() {
+    assert_eq!(finalize_walk_flags(true, false), (true, false));
+    assert_eq!(finalize_walk_flags(true, true), (false, true));
+    assert_eq!(finalize_walk_flags(false, false), (false, true));
+    assert_eq!(finalize_walk_flags(false, true), (false, true));
 }
 
 #[test]
@@ -172,6 +180,8 @@ fn macos_footprint_matches_platform_contract() {
     #[cfg(target_os = "macos")]
     {
         let fp = sample.expect("macOS footprint sampler returns Some on macOS");
+        assert!(fp.phys_footprint_bytes.is_some_and(|b| b > 0));
+        assert!(fp.complete != fp.truncated);
         assert!(fp.malloc_in_use_bytes > 0);
         assert!(fp.malloc_allocated_bytes >= fp.malloc_in_use_bytes);
         assert!(fp.vm_total_bytes() > 0);

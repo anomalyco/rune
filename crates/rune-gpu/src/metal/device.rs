@@ -379,17 +379,12 @@ impl Shared {
     }
 
     /// O(1) driver-reported total bytes currently allocated by this `MTLDevice`
-    /// (`-[MTLDevice currentAllocatedSize]`), or `0` on OS versions without the selector.
-    #[allow(dead_code)] // Exposed for Metal memory telemetry callers via `MetalDevice`.
-    pub(crate) fn current_allocated_size(&self) -> u64 {
+    /// (`-[MTLDevice currentAllocatedSize]`), or `None` on OS versions without the selector.
+    pub(crate) fn current_allocated_size(&self) -> Option<u64> {
         let raw: &ProtocolObject<dyn MTLDevice> = &*self.device;
-        if objc2::available!(macos = 10.13, ios = 11.0, tvos = 11.0, visionos = 1.0)
-            && device_class_responds_to(raw, objc2::sel!(currentAllocatedSize))
-        {
-            raw.currentAllocatedSize() as u64
-        } else {
-            0
-        }
+        (objc2::available!(macos = 10.13, ios = 11.0, tvos = 11.0, visionos = 1.0)
+            && device_class_responds_to(raw, objc2::sel!(currentAllocatedSize)))
+        .then(|| raw.currentAllocatedSize() as u64)
     }
 
     /// Whether sampled textures on this device use `MTLStorageMode::Shared`.
@@ -564,9 +559,8 @@ impl MetalDevice {
     }
 
     /// O(1) driver-reported total bytes currently allocated by this `MTLDevice`
-    /// (`-[MTLDevice currentAllocatedSize]`), or `0` on OS versions without the selector.
-    #[allow(dead_code)] // Exposed for Metal memory telemetry callers.
-    pub(crate) fn current_allocated_size(&self) -> u64 {
+    /// (`-[MTLDevice currentAllocatedSize]`), or `None` on OS versions without the selector.
+    pub(crate) fn current_allocated_size(&self) -> Option<u64> {
         self.shared.current_allocated_size()
     }
 }

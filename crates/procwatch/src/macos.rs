@@ -1,37 +1,56 @@
-//! Export-time macOS physical footprint breakdown via XNU `mach_vm_region_recurse` and
-//! `malloc_zone_statistics(NULL, &stats)`.
+//! Export-time macOS physical footprint breakdown via `proc_pid_rusage`, XNU
+//! `mach_vm_region_recurse`, and `malloc_zone_statistics(NULL, &stats)`.
 //!
 //! Designed strictly for on-demand capture export (zero steady-state frame overhead). All buckets
 //! are static privacy-safe byte totals with no addresses, file paths, symbols, or object IDs.
+//!
+//! Because XNU disables `task_region_footprint` by default, `mach_vm_region_recurse` returns
+//! VM-object page estimates rather than exact kernel ledger charges. [`MacosFootprint`] therefore
+//! exports the authoritative `phys_footprint_bytes` (`ri_phys_footprint`) alongside the VM-region
+//! estimate buckets and explicit `complete` / `truncated` scan flags.
 
-/// Export-time breakdown of macOS process physical footprint (`phys_footprint`) from a single
-/// bounded XNU `mach_vm_region_recurse` walk plus `malloc_zone_statistics(NULL, &stats)`.
+/// Export-time snapshot of macOS process physical footprint (`phys_footprint`) combining
+/// authoritative `proc_pid_rusage` (`ri_phys_footprint`), a bounded XNU `mach_vm_region_recurse`
+/// VM-region estimate walk, and `malloc_zone_statistics(NULL, &stats)`.
+///
+/// The seven VM-region buckets (`iosurface_bytes`, `iokit_metal_bytes`, `malloc_zones_bytes`,
+/// `stacks_bytes`, `dyld_data_dirty_bytes`, `mapped_files_bytes`, `other_anon_bytes`) are
+/// VM-object estimates rather than exact additive ledger shares of `phys_footprint_bytes`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MacosFootprint {
-    /// `VM_MEMORY_IOSURFACE` (88) non-reusable resident/dirty + compressed bytes.
+    /// Authoritative kernel physical footprint (`proc_pid_rusage` / `RUSAGE_INFO_V4`
+    /// `ri_phys_footprint`, matching Activity Monitor and jetsam).
+    pub phys_footprint_bytes: Option<u64>,
+    /// `true` when the `mach_vm_region_recurse` walk reached the end of the address space cleanly
+    /// without hitting the region cap, submap depth cap, or an unexpected Mach error.
+    pub complete: bool,
+    /// `true` when the VM walk stopped early (region cap, submap depth cap, non-advancing range,
+    /// or mid-walk Mach error), so VM-region estimate buckets are partial.
+    pub truncated: bool,
+    /// `VM_MEMORY_IOSURFACE` (88) non-reusable resident/dirty + compressed VM-region estimate.
     pub iosurface_bytes: u64,
     /// `VM_MEMORY_IOKIT` (21) and `VM_MEMORY_IOACCELERATOR` (100) non-reusable resident/dirty +
-    /// compressed bytes (Metal and GPU driver allocations).
+    /// compressed VM-region estimate (Metal and GPU driver allocations).
     pub iokit_metal_bytes: u64,
-    /// `VM_MEMORY_MALLOC*` VM regions dirty + compressed bytes.
+    /// `VM_MEMORY_MALLOC*` VM-region dirty + compressed estimate.
     pub malloc_zones_bytes: u64,
     /// `malloc_zone_statistics(NULL, &stats).size_in_use`: live bytes handed out by libmalloc.
     pub malloc_in_use_bytes: u64,
     /// `malloc_zone_statistics(NULL, &stats).size_allocated`: total bytes allocated across all
     /// libmalloc zones in the process.
     pub malloc_allocated_bytes: u64,
-    /// `size_allocated.saturating_sub(size_in_use)`: free dirty/cached bytes retained inside
-    /// libmalloc zones.
-    pub malloc_free_dirty_bytes: u64,
-    /// `VM_MEMORY_STACK` (30) dirty + compressed thread stack bytes.
+    /// `size_allocated.saturating_sub(size_in_use)`: reserved allocator slack retained inside
+    /// libmalloc zones (not necessarily dirty physical pages).
+    pub malloc_reserved_slack_bytes: u64,
+    /// `VM_MEMORY_STACK` (30) dirty + compressed thread stack VM-region estimate.
     pub stacks_bytes: u64,
-    /// Dirty + compressed bytes in dyld, Objective-C/Swift runtime, AppKit, Foundation, LayerKit,
-    /// CoreGraphics, CoreUI, and libdispatch VM regions.
+    /// Dirty + compressed VM-region estimate in dyld, Objective-C/Swift runtime, AppKit,
+    /// Foundation, LayerKit, CoreGraphics, CoreUI, and libdispatch regions.
     pub dyld_data_dirty_bytes: u64,
-    /// Remaining file-backed (`external_pager != 0`) dirty + compressed bytes.
+    /// Remaining file-backed (`external_pager != 0`) dirty + compressed VM-region estimate.
     pub mapped_files_bytes: u64,
-    /// Remaining private anonymous dirty + compressed bytes (including any XNU synthetic
-    /// non-volatile purgeable ledger region).
+    /// Remaining private anonymous dirty + compressed VM-region estimate (including any XNU
+    /// synthetic non-volatile purgeable ledger region).
     pub other_anon_bytes: u64,
     /// Optional O(1) Metal driver allocation counter (`-[MTLDevice currentAllocatedSize]`),
     /// populated by callers with a live `MTLDevice`.
@@ -46,7 +65,8 @@ impl MacosFootprint {
         self
     }
 
-    /// Saturating sum of all seven VM region buckets.
+    /// Saturating sum of all seven VM-region estimate buckets (distinct from authoritative
+    /// [`Self::phys_footprint_bytes`]).
     #[inline]
     pub const fn vm_total_bytes(&self) -> u64 {
         self.iosurface_bytes
@@ -59,11 +79,11 @@ impl MacosFootprint {
     }
 }
 
-/// Samples a privacy-safe breakdown of macOS `phys_footprint` via a single bounded
-/// `mach_vm_region_recurse` walk and `malloc_zone_statistics(NULL, &stats)`.
+/// Samples a privacy-safe breakdown of macOS `phys_footprint` via `proc_pid_rusage`, a single
+/// bounded `mach_vm_region_recurse` walk, and `malloc_zone_statistics(NULL, &stats)`.
 ///
-/// Returns `None` on non-macOS targets (Windows, Linux, iOS, Android, `wasm32`) so callers need no
-/// target `#[cfg]` boilerplate.
+/// Returns `None` on non-macOS targets (Windows, Linux, iOS, Android, `wasm32`) or if the initial
+/// Mach VM walk fails with an unexpected kernel error before scanning any regions.
 pub fn macos_footprint() -> Option<MacosFootprint> {
     #[cfg(target_os = "macos")]
     {
@@ -161,6 +181,11 @@ pub(crate) const VM_MEMORY_IOSURFACE: u32 = 88;
 #[cfg(any(target_os = "macos", test))]
 pub(crate) const VM_MEMORY_IOACCELERATOR: u32 = 100;
 
+#[cfg(target_os = "macos")]
+pub(crate) type MachBoolean = libc::boolean_t;
+#[cfg(all(not(target_os = "macos"), test))]
+pub(crate) type MachBoolean = i32;
+
 /// Mirrors XNU `struct vm_region_submap_info_64` under `#pragma pack(push, 4)`
 /// (`osfmk/mach/vm_region.h`, v2 layout, 76 bytes = 19 `natural_t` words).
 #[cfg(any(target_os = "macos", test))]
@@ -181,7 +206,7 @@ pub(crate) struct VmRegionSubmapInfo64 {
     pub(crate) shadow_depth: u16,
     pub(crate) external_pager: u8,
     pub(crate) share_mode: u8,
-    pub(crate) is_submap: i32,
+    pub(crate) is_submap: MachBoolean,
     pub(crate) behavior: i32,
     pub(crate) object_id: u32,
     pub(crate) user_wired_count: u16,
@@ -358,7 +383,13 @@ pub(crate) fn accumulate_region(
 pub(crate) fn apply_malloc_stats(out: &mut MacosFootprint, size_in_use: u64, size_allocated: u64) {
     out.malloc_in_use_bytes = size_in_use;
     out.malloc_allocated_bytes = size_allocated;
-    out.malloc_free_dirty_bytes = size_allocated.saturating_sub(size_in_use);
+    out.malloc_reserved_slack_bytes = size_allocated.saturating_sub(size_in_use);
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) const fn finalize_walk_flags(ended_cleanly: bool, hit_submap_cap: bool) -> (bool, bool) {
+    let complete = ended_cleanly && !hit_submap_cap;
+    (complete, !complete)
 }
 
 #[cfg(target_os = "macos")]
@@ -366,8 +397,13 @@ pub(crate) fn apply_malloc_stats(out: &mut MacosFootprint, size_in_use: u64, siz
 fn sample_macos_footprint() -> Option<MacosFootprint> {
     const MAX_REGIONS: usize = 16_384;
     const MAX_SUBMAP_DEPTH: u32 = 16;
+    #[cfg(target_arch = "aarch64")]
+    const FALLBACK_PAGE_SIZE: u64 = 16_384;
+    #[cfg(not(target_arch = "aarch64"))]
+    const FALLBACK_PAGE_SIZE: u64 = 4_096;
 
     unsafe extern "C" {
+        static mach_task_self_: libc::mach_port_t;
         fn mach_vm_region_recurse(
             target_task: libc::mach_port_t,
             address: *mut libc::mach_vm_address_t,
@@ -386,15 +422,23 @@ fn sample_macos_footprint() -> Option<MacosFootprint> {
             ps
         } else {
             let sc = libc::sysconf(libc::_SC_PAGESIZE);
-            if sc > 0 { sc as u64 } else { 16_384 }
+            if sc > 0 { sc as u64 } else { FALLBACK_PAGE_SIZE }
         }
     };
 
-    // SAFETY: `mach_task_self()` returns the current task's Mach port.
-    let task = unsafe { libc::mach_task_self() };
-    let mut out = MacosFootprint::default();
+    // SAFETY: `mach_task_self_` is initialized by libSystem before `main` and holds the current
+    // task's Mach port (matching `<mach/mach_init.h>`'s `mach_task_self()` macro without calling
+    // `libc`'s deprecated wrapper).
+    let task = unsafe { mach_task_self_ };
+    let mut out = MacosFootprint {
+        phys_footprint_bytes: crate::rusage(std::process::id() as i32)
+            .map(|u| u.ri_phys_footprint),
+        ..MacosFootprint::default()
+    };
     let mut address: libc::mach_vm_address_t = 0;
     let mut saw_region = false;
+    let mut ended_cleanly = false;
+    let mut hit_submap_cap = false;
 
     for _ in 0..MAX_REGIONS {
         let mut size: libc::mach_vm_size_t = 0;
@@ -414,17 +458,29 @@ fn sample_macos_footprint() -> Option<MacosFootprint> {
                 &mut count,
             )
         };
+        if kr == libc::KERN_INVALID_ADDRESS {
+            ended_cleanly = true;
+            break;
+        }
         if kr != libc::KERN_SUCCESS {
+            if !saw_region {
+                return None;
+            }
             break;
         }
         saw_region = true;
 
-        accumulate_region(&mut out, &info, page_size);
+        if info.is_submap != 0 {
+            hit_submap_cap = true;
+        } else {
+            accumulate_region(&mut out, &info, page_size);
+        }
 
         if size == 0 {
             break;
         }
         let Some(next) = address.checked_add(size) else {
+            ended_cleanly = true;
             break;
         };
         if next <= prev_address {
@@ -432,6 +488,10 @@ fn sample_macos_footprint() -> Option<MacosFootprint> {
         }
         address = next;
     }
+
+    let (complete, truncated) = finalize_walk_flags(ended_cleanly, hit_submap_cap);
+    out.complete = complete;
+    out.truncated = truncated;
 
     let mut stats = std::mem::MaybeUninit::<libc::malloc_statistics_t>::zeroed();
     // SAFETY: `stats` is a zeroed `malloc_statistics_t`; passing NULL sums across all process
@@ -442,7 +502,7 @@ fn sample_macos_footprint() -> Option<MacosFootprint> {
         apply_malloc_stats(&mut out, stats.size_in_use as u64, stats.size_allocated as u64);
     }
 
-    if !saw_region && out.malloc_allocated_bytes == 0 {
+    if !saw_region && out.malloc_allocated_bytes == 0 && out.phys_footprint_bytes.is_none() {
         return None;
     }
     Some(out)
