@@ -6,7 +6,6 @@
 //! everywhere with zero per-text heap allocation for repeated or default (`BODY`) styles.
 
 use std::cell::RefCell;
-use std::hash::{Hash, Hasher};
 use std::rc::{Rc, Weak};
 
 use crate::tok::{Family, OpticalSize, TextStyle};
@@ -22,41 +21,60 @@ static BODY_BOX: StyleBox = StyleBox { style: crate::tok::type_::BODY };
 
 const CACHE_SLOTS: usize = 128;
 const PROBE_LEN: usize = 4;
-const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
-const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+const FX_K: u64 = 0x517c_c1b7_2722_0a95;
 
-thread_local! {
+struct StyleCache {
+    /// 2-slot weak MRU front-cache: hits on alternating row styles (e.g. title + detail) skip
+    /// hashing and table probing completely while keeping zero strong refs / zero stale state.
+    mru: [Option<Weak<StyleBox>>; 2],
     /// Bounded 4-way linear-probing weak interner: drops transient styles (e.g. animated font
     /// sizes) as soon as their last `TextSpec` drops, capping per-thread overhead to 128 weak
     /// pointers while avoiding direct-mapped pair collisions (e.g. 14pt regular vs semibold).
-    static STYLE_CACHE: RefCell<[Option<Weak<StyleBox>>; CACHE_SLOTS]> =
-        const { RefCell::new([const { None }; CACHE_SLOTS]) };
+    slots: [Option<Weak<StyleBox>>; CACHE_SLOTS],
 }
 
-struct BitHasher(u64);
-
-impl BitHasher {
-    #[inline]
+impl StyleCache {
     const fn new() -> Self {
-        Self(FNV_OFFSET_BASIS)
+        Self {
+            mru: [const { None }; 2],
+            slots: [const { None }; CACHE_SLOTS],
+        }
+    }
+
+    #[inline]
+    fn record_mru(&mut self, rc: &Rc<StyleBox>) {
+        self.mru[1] = self.mru[0].take();
+        self.mru[0] = Some(Rc::downgrade(rc));
     }
 }
 
-impl Hasher for BitHasher {
-    #[inline]
-    fn write(&mut self, bytes: &[u8]) {
-        let mut h = self.0;
-        for &b in bytes {
-            h ^= u64::from(b);
-            h = h.wrapping_mul(FNV_PRIME);
-        }
-        self.0 = h;
-    }
+thread_local! {
+    static STYLE_CACHE: RefCell<StyleCache> = const { RefCell::new(StyleCache::new()) };
+}
 
-    #[inline]
-    fn finish(&self) -> u64 {
-        self.0
+#[inline(always)]
+const fn fx_word(h: u64, word: u64) -> u64 {
+    (h.rotate_left(5) ^ word).wrapping_mul(FX_K)
+}
+
+#[inline]
+fn fx_bytes(mut h: u64, bytes: &[u8]) -> u64 {
+    let mut chunks = bytes.chunks_exact(8);
+    for chunk in &mut chunks {
+        let word = u64::from_ne_bytes([
+            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+        ]);
+        h = fx_word(h, word);
     }
+    let rem = chunks.remainder();
+    if !rem.is_empty() {
+        let mut tail = 0u64;
+        for (i, &b) in rem.iter().enumerate() {
+            tail |= u64::from(b) << (i * 8);
+        }
+        h = fx_word(h, tail);
+    }
+    fx_word(h, bytes.len() as u64)
 }
 
 #[inline]
@@ -121,6 +139,7 @@ pub(super) fn style_bits_eq(a: TextStyle, b: TextStyle) -> bool {
         && str_eq_fast(a_features, b_features)
 }
 
+#[inline]
 fn hash_style_bits(s: TextStyle) -> usize {
     let TextStyle {
         size,
@@ -133,33 +152,36 @@ fn hash_style_bits(s: TextStyle) -> usize {
         optical_size,
         italic,
     } = s;
-    let mut h = BitHasher::new();
-    size.to_bits().hash(&mut h);
-    weight.to_bits().hash(&mut h);
-    line_height.to_bits().hash(&mut h);
-    tracking.to_bits().hash(&mut h);
-    italic.hash(&mut h);
-    match optical_size {
-        OpticalSize::Auto => 0u8.hash(&mut h),
-        OpticalSize::FontDefault => 1u8.hash(&mut h),
-        OpticalSize::Fixed(v) => {
-            2u8.hash(&mut h);
-            v.to_bits().hash(&mut h);
-        }
+    let (opt_tag, opt_bits) = match optical_size {
+        OpticalSize::Auto => (0u64, 0u32),
+        OpticalSize::FontDefault => (1u64, 0u32),
+        OpticalSize::Fixed(v) => (2u64, v.to_bits()),
+    };
+    let (fam_tag, fam_name) = match family {
+        Family::Sans => (0u64, None),
+        Family::Mono => (1u64, None),
+        Family::SystemMono => (2u64, None),
+        Family::Named(name) => (3u64, Some(name)),
+    };
+    let w0 = u64::from(size.to_bits()) | (u64::from(weight.to_bits()) << 32);
+    let w1 = u64::from(line_height.to_bits()) | (u64::from(tracking.to_bits()) << 32);
+    let w2 = u64::from(italic)
+        | (opt_tag << 1)
+        | (fam_tag << 3)
+        | (u64::from(!variations.is_empty()) << 5)
+        | (u64::from(!features.is_empty()) << 6)
+        | (u64::from(opt_bits) << 32);
+    let mut h = fx_word(fx_word(fx_word(0, w0), w1), w2);
+    if let Some(name) = fam_name {
+        h = fx_bytes(h, name.as_bytes());
     }
-    match family {
-        Family::Sans => 0u8.hash(&mut h),
-        Family::Mono => 1u8.hash(&mut h),
-        Family::SystemMono => 2u8.hash(&mut h),
-        Family::Named(name) => {
-            3u8.hash(&mut h);
-            name.hash(&mut h);
-        }
+    if !variations.is_empty() {
+        h = fx_bytes(h, variations.as_bytes());
     }
-    variations.hash(&mut h);
-    features.hash(&mut h);
-    let x = h.finish();
-    ((x ^ (x >> 32)) as usize) & (CACHE_SLOTS - 1)
+    if !features.is_empty() {
+        h = fx_bytes(h, features.as_bytes());
+    }
+    ((h ^ (h >> 32)) as usize) & (CACHE_SLOTS - 1)
 }
 
 /// Compact 8-byte reference to a [`StyleBox`]; `None` represents [`crate::tok::type_::BODY`].
@@ -207,17 +229,39 @@ impl StyleRef {
 
     #[inline(never)]
     fn intern_slow(style: TextStyle) -> Self {
-        let base = hash_style_bits(style);
         let rc = STYLE_CACHE
-            .try_with(|cache| {
-                let mut slots = cache.borrow_mut();
+            .try_with(|cell| {
+                let mut cache = cell.borrow_mut();
+                // 2-slot weak MRU fast path: bit-exact comparison, zero hashing/probing on hit.
+                if let Some(w0) = cache.mru[0].as_ref() {
+                    match w0.upgrade() {
+                        Some(existing) if style_bits_eq(existing.style, style) => return existing,
+                        Some(_) => {}
+                        None => cache.mru[0] = None,
+                    }
+                }
+                if let Some(w1) = cache.mru[1].as_ref() {
+                    match w1.upgrade() {
+                        Some(existing) if style_bits_eq(existing.style, style) => {
+                            cache.mru.swap(0, 1);
+                            return existing;
+                        }
+                        Some(_) => {}
+                        None => cache.mru[1] = None,
+                    }
+                }
+                let base = hash_style_bits(style);
                 let mut free_slot = None;
                 for step in 0..PROBE_LEN {
                     let idx = (base + step) & (CACHE_SLOTS - 1);
-                    match slots[idx].as_ref().and_then(Weak::upgrade) {
-                        Some(existing) if style_bits_eq(existing.style, style) => return existing,
+                    match cache.slots[idx].as_ref().and_then(Weak::upgrade) {
+                        Some(existing) if style_bits_eq(existing.style, style) => {
+                            cache.record_mru(&existing);
+                            return existing;
+                        }
                         Some(_) => {}
                         None => {
+                            cache.slots[idx] = None;
                             if free_slot.is_none() {
                                 free_slot = Some(idx);
                             }
@@ -226,7 +270,8 @@ impl StyleRef {
                 }
                 let fresh = Rc::new(StyleBox { style });
                 let dst = free_slot.unwrap_or(base);
-                slots[dst] = Some(Rc::downgrade(&fresh));
+                cache.slots[dst] = Some(Rc::downgrade(&fresh));
+                cache.record_mru(&fresh);
                 fresh
             })
             .unwrap_or_else(|_| Rc::new(StyleBox { style }));
@@ -257,5 +302,56 @@ mod tests {
         let weak = Rc::downgrade(u.0.as_ref().unwrap());
         drop(u);
         assert!(weak.upgrade().is_none(), "transient style drops when last StyleRef drops");
+    }
+
+    #[test]
+    fn two_slot_mru_is_bit_exact_and_never_retains_stale_styles() {
+        let title = TextStyle::new(15.0, 600.0).lh(20.0);
+        let detail = TextStyle::new(12.0, 400.0).lh(16.0);
+        let mono = TextStyle::new(12.0, 400.0).lh(16.0).mono();
+        let named = TextStyle::new(13.0, 500.0).family(Family::Named("Inter Display"));
+        let neg_zero = TextStyle { tracking: -0.0, ..detail };
+        let italic = TextStyle { italic: true, ..detail };
+        let opt_fixed = TextStyle { optical_size: OpticalSize::Fixed(12.0), ..detail };
+        let with_var = TextStyle { variations: "wght=550,opsz=14", ..detail };
+        let with_feat = TextStyle { features: "tnum=1,ss01=1", ..detail };
+
+        let t1 = StyleRef::from_style(title);
+        let d1 = StyleRef::from_style(detail);
+        // Alternating between two styles hits the 2-slot MRU with zero allocation.
+        let before = crate::tooling::test_alloc::allocs();
+        for _ in 0..32 {
+            let t = StyleRef::from_style(title);
+            let d = StyleRef::from_style(detail);
+            assert!(StyleRef::ptr_eq(&t, &t1));
+            assert!(StyleRef::ptr_eq(&d, &d1));
+        }
+        assert_eq!(crate::tooling::test_alloc::allocs() - before, 0);
+
+        // Distinct bit-level styles never alias an MRU entry.
+        let distinct = [
+            StyleRef::from_style(mono),
+            StyleRef::from_style(named),
+            StyleRef::from_style(neg_zero),
+            StyleRef::from_style(italic),
+            StyleRef::from_style(opt_fixed),
+            StyleRef::from_style(with_var),
+            StyleRef::from_style(with_feat),
+        ];
+        for s in &distinct {
+            assert!(!StyleRef::ptr_eq(s, &d1));
+            assert!(!StyleRef::ptr_eq(s, &t1));
+        }
+        assert!(StyleRef::ptr_eq(&StyleRef::from_style(with_var), &distinct[5]));
+        assert!(StyleRef::ptr_eq(&StyleRef::from_style(with_feat), &distinct[6]));
+
+        // Dropping the last strong owner immediately invalidates the MRU weak ref.
+        let transient = TextStyle::new(41.5, 475.0);
+        let tr = StyleRef::from_style(transient);
+        let weak = Rc::downgrade(tr.0.as_ref().unwrap());
+        drop(tr);
+        assert!(weak.upgrade().is_none(), "MRU must hold Weak so transient style drops immediately");
+        let tr2 = StyleRef::from_style(transient);
+        assert!(tr2.matches(transient));
     }
 }

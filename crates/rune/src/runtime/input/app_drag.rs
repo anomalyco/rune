@@ -309,8 +309,9 @@ impl RuntimeCore {
         let hovered = self.pointer.app_drag.hovered.as_ref()?;
         Some(
             self.node(&hovered.path)
-                .and_then(|n| n.key.clone())
-                .as_deref().unwrap_or(hovered.path.as_str()).to_owned(),
+                .and_then(|n| n.key.as_deref())
+                .unwrap_or(hovered.path.as_str())
+                .to_owned(),
         )
     }
 

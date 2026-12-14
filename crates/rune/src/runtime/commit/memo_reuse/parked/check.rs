@@ -233,8 +233,8 @@ pub(super) fn estimate_nodes_backing_bytes(
                 bytes = bytes.saturating_add(rc_hdr).saturating_add(p.len());
             }
         }
-        if let Some(k) = n.key.as_ref() {
-            let addr = std::ptr::from_ref(k.as_ref()).cast::<u8>().addr();
+        if let Some((_, k)) = n.key.shared_heap_info() {
+            let addr = std::ptr::from_ref(k).cast::<u8>().addr();
             if !memo_owned.contains(&addr) && local_seen.insert(addr) {
                 bytes = bytes.saturating_add(rc_hdr).saturating_add(k.len());
             }

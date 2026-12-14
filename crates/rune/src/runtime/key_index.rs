@@ -117,7 +117,7 @@ impl KeyIndex {
         self.marks.clear();
         self.mark_chain.clear();
         for (i, n) in nodes.iter().enumerate().rev() {
-            if let Some(key) = &n.key {
+            if let Some(key) = n.key.as_deref() {
                 self.next_key[i] = self.keys.insert(hash(key), i as u32).unwrap_or(NONE);
             }
             let Some(text) = n.text() else { continue };

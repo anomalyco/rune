@@ -746,7 +746,7 @@ impl El {
     #[cfg_attr(debug_assertions, track_caller)]
     #[inline]
     pub fn set_key(&mut self, key: impl crate::memo::IntoMemoKey) -> &mut Self {
-        self.key.set_rc(key.into_rc_str());
+        self.key.set_from_memo_key(key);
         self
     }
     /// The explicit key set by [`El::key`] or [`El::set_key`], or `None` if none was set.
