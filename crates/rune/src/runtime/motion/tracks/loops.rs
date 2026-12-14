@@ -112,6 +112,16 @@ impl MotionState {
     }
 
     #[inline]
+    pub(in crate::runtime) fn raw_loop_wake(&self) -> Option<(f64, f64)> {
+        self.loop_wake
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn image_wake(&self) -> Option<(f64, f64)> {
+        self.image_wake
+    }
+
+    #[inline]
     pub(in crate::runtime) fn scroll_hold_wake(&self) -> Option<(f64, f64)> {
         self.scroll_hold_wake
     }

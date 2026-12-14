@@ -613,6 +613,7 @@ impl super::Renderer {
     /// (waking `uber_check_wake` on settlement) or compiles synchronously on WebGL2. No-op when
     /// already cached, broken, in-flight, or lost.
     pub fn prewarm_shader(&mut self, device: &wgpu::Device, spec: &ShaderSpec) {
+        rune_gpu::register_metal_wgsl_compiler();
         if self.is_element_shader_host_lost() {
             return;
         }

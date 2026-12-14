@@ -1,30 +1,32 @@
-//! Shader modules stay naga IR until a pipeline names an entry point; then naga translates it
-//! to MSL with the pipeline layout's slots and Metal compiles it, as wgpu-hal does. A pipeline
-//! of Rune's own (`builtin`) takes that function precompiled instead, and a module whose every
-//! pipeline is one of those is never parsed. A module from a precompiled `.metallib`
+//! Shader modules stay lazily parsed WGSL until a pipeline names an entry point; then the
+//! registered WGSL compiler hook (`wgsl_compiler`) translates it to MSL with the pipeline
+//! layout's slots and Metal compiles it, as wgpu-hal does. A pipeline of Rune's own (`builtin`)
+//! takes that function precompiled from `builtin_native*.metallib` instead, and a module whose
+//! every pipeline is one of those is never parsed. A module from a precompiled `.metallib`
 //! (`create_shader_module_passthrough`) skips both: its functions are looked up by name, and
 //! must read no sizes buffer.
+//!
+//! Routing runtime WGSL compilation through a [`OnceLock`] hook (`WGSL_COMPILER_HOOK`) keeps
+//! `naga` completely out of the call graph for built-in shaders so Thin LTO strips `naga` when
+//! an app uses only Rune's 46 precompiled shaders (and builds without `metal-wgsl-compiler`
+//! omit `naga/msl-out` and `wgpu-naga-bridge` from `rune-gpu` entirely).
 
 #![allow(unsafe_code)]
 
+use std::any::Any;
+use std::collections::BTreeMap;
 use std::ffi::{c_int, c_ulong, c_void};
 use std::future::ready;
 use std::pin::Pin;
 use std::ptr::NonNull;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
-use objc2_foundation::{NSError, NSString};
-use objc2_metal::{MTLCompileOptions, MTLDevice, MTLFunction, MTLLibrary};
 use objc2::msg_send;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
+use objc2_foundation::{NSError, NSString};
+use objc2_metal::{MTLFunction, MTLLibrary};
 use wgpu::custom::*;
-use wgpu::naga::{
-    self,
-    back::{msl, pipeline_constants::process_overrides},
-    proc::{BoundsCheckPolicies, BoundsCheckPolicy},
-    valid::{Capabilities, ValidationFlags, Validator},
-};
 
 use super::layout::LayoutRaw;
 use super::{Obj, Shared, builtin, send_sync};
@@ -45,6 +47,137 @@ macro_rules! debug_stub {
 }
 pub(super) use debug_stub;
 
+/// Metal binding slot index (matches `naga::back::msl::Slot`).
+pub(super) type Slot = u8;
+
+/// `@group(g) @binding(b)` resource coordinate.
+///
+/// Field names, order, and `Debug` output match `naga::ResourceBinding` byte-for-byte so
+/// [`builtin::key`] produces identical hashes with or without `naga`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(super) struct ResourceBinding {
+    pub(super) group: u32,
+    pub(super) binding: u32,
+}
+
+/// Shader pipeline stage.
+///
+/// Variant names and `Debug` output match `naga::ShaderStage` byte-for-byte so [`builtin::key`]
+/// produces identical hashes with or without `naga`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ShaderStage {
+    Vertex,
+    Fragment,
+    Compute,
+}
+
+/// Metal sampler binding target (matches `naga::back::msl::BindSamplerTarget` `Debug` output).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum BindSamplerTarget {
+    Resource(Slot),
+}
+
+/// Metal external-texture slot tuple (matches `naga::back::msl::BindExternalTextureTarget`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) struct BindExternalTextureTarget {
+    pub(super) planes: [Slot; 3],
+    pub(super) params: Slot,
+}
+
+/// Per-binding Metal slot assignment.
+///
+/// Field names, order, and `Debug` output match `naga::back::msl::BindTarget` byte-for-byte.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub(super) struct BindTarget {
+    pub(super) buffer: Option<Slot>,
+    pub(super) texture: Option<Slot>,
+    pub(super) sampler: Option<BindSamplerTarget>,
+    pub(super) external_texture: Option<BindExternalTextureTarget>,
+    pub(super) mutable: bool,
+}
+
+/// Per-entry-point Metal binding table.
+///
+/// Field names, order, and `Debug` output match `naga::back::msl::EntryPointResources`
+/// byte-for-byte so [`builtin::key`] matches `builtin_table.rs` without referencing `naga`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub(super) struct EntryPointResources {
+    pub(super) resources: BTreeMap<ResourceBinding, BindTarget>,
+    pub(super) immediates_buffer: Option<Slot>,
+    pub(super) sizes_buffer: Option<Slot>,
+}
+
+/// Type-erased parsed shader IR so `ShaderModule` / `Ir` drop glue never references `naga` types
+/// when no runtime WGSL compiler hook is registered.
+pub(super) type ParsedIr = Box<dyn Any + Send + Sync>;
+
+/// Function-pointer dispatch table for runtime WGSL parsing, validation, pipeline-layout
+/// derivation, and MSL compilation on Rune's native Metal backend.
+#[allow(clippy::type_complexity)]
+pub(super) struct WgslCompilerHooks {
+    pub(super) parse: fn(label: &str, source: &str) -> Result<ParsedIr, String>,
+    pub(super) compile_stage: fn(
+        shared: &Shared,
+        ir: &Ir,
+        parsed: &ParsedIr,
+        point: &Point<'_>,
+        layout: &LayoutRaw,
+        stage_index: usize,
+        points: bool,
+    ) -> Result<Compiled, CompileError>,
+    pub(super) translate_raw: fn(
+        parsed: &ParsedIr,
+        checks: &wgpu::ShaderRuntimeChecks,
+        point: &Point<'_>,
+        resources: &EntryPointResources,
+        binding_array_lengths: &BTreeMap<ResourceBinding, u32>,
+        points: bool,
+        lang: (u8, u8),
+    ) -> Result<Msl, String>,
+    pub(super) derive_layout: fn(
+        uses: &[super::derive::Use<'_>],
+        device_features: wgpu::Features,
+        device_limits: crate::binding_array::BindingArrayLimits,
+        ray_query_limits: crate::ray_query::RayQueryLimits,
+    ) -> Result<Arc<LayoutRaw>, String>,
+}
+
+static WGSL_COMPILER_HOOK: OnceLock<WgslCompilerHooks> = OnceLock::new();
+
+/// Registers the runtime WGSL->MSL compiler hook table once; concurrent or duplicate calls are
+/// no-ops.
+#[cfg(feature = "metal-wgsl-compiler")]
+#[inline]
+pub(super) fn register_wgsl_compiler_hooks(hooks: WgslCompilerHooks) {
+    WGSL_COMPILER_HOOK.set(hooks).ok();
+}
+
+/// Returns the registered WGSL compiler hook table, or `None` when unregistered (or when the
+/// `metal-wgsl-compiler` feature is disabled).
+#[inline(always)]
+pub(super) fn wgsl_compiler_hooks() -> Option<&'static WgslCompilerHooks> {
+    WGSL_COMPILER_HOOK.get()
+}
+
+/// Formats an actionable error when a non-builtin WGSL shader requires runtime compilation without
+/// a registered WGSL compiler hook.
+#[cold]
+#[inline(never)]
+pub(super) fn missing_wgsl_compiler_error(label: &str) -> String {
+    #[cfg(feature = "metal-wgsl-compiler")]
+    {
+        format!(
+            "{label}: runtime WGSL compilation on Rune's native Metal backend requires registering the WGSL compiler hook (call `rune_gpu::register_metal_wgsl_compiler()` or enable `wgpu-metal-fallback`)"
+        )
+    }
+    #[cfg(not(feature = "metal-wgsl-compiler"))]
+    {
+        format!(
+            "{label}: runtime WGSL compilation on Rune's native Metal backend requires Rune's `metal-wgsl-compiler` feature"
+        )
+    }
+}
+
 pub(crate) enum ShaderModule {
     Naga(Box<Ir>),
     /// A precompiled library, or why Metal refused it, and its entry points' workgroup sizes.
@@ -57,7 +190,7 @@ pub(crate) struct Ir {
     label: String,
     source: String,
     pub(super) hash: blake3::Hash,
-    parsed: OnceLock<Result<(naga::Module, naga::valid::ModuleInfo), String>>,
+    parsed: OnceLock<Result<ParsedIr, String>>,
     pub(super) checks: wgpu::ShaderRuntimeChecks,
 }
 debug_stub!(ShaderModule, Ir);
@@ -99,7 +232,7 @@ const _: () = {
 /// whose byte sizes it reads from the sizes buffer, in the order it reads them.
 pub(super) struct Compiled {
     pub(super) function: Obj<dyn MTLFunction>,
-    pub(super) sized: Vec<(naga::ResourceBinding, u32)>,
+    pub(super) sized: Vec<(ResourceBinding, u32)>,
     /// Threads per workgroup, for a compute entry point.
     pub(super) workgroup: [u32; 3],
     /// Byte size of each `var<workgroup>` global used by a compute entry point, in Naga's MSL parameter order.
@@ -113,12 +246,12 @@ pub(super) struct Stage<'a> {
     pub(super) module: &'a wgpu::ShaderModule,
     pub(super) entry: Option<&'a str>,
     pub(super) constants: &'a [(&'a str, f64)],
-    pub(super) kind: naga::ShaderStage,
+    pub(super) kind: ShaderStage,
 }
 
 /// The entry point a stage runs, named or the module's only one of its kind.
 pub(super) struct Point<'a> {
-    pub(super) kind: naga::ShaderStage,
+    pub(super) kind: ShaderStage,
     pub(super) entry: Option<&'a str>,
     pub(super) constants: &'a [(&'a str, f64)],
 }
@@ -127,7 +260,7 @@ pub(super) struct Point<'a> {
 pub(super) struct Msl {
     pub(super) source: String,
     pub(super) function: String,
-    pub(super) sized: Vec<(naga::ResourceBinding, u32)>,
+    pub(super) sized: Vec<(ResourceBinding, u32)>,
     pub(super) workgroup: [u32; 3],
     pub(super) workgroup_memory: Vec<u32>,
 }
@@ -189,47 +322,73 @@ impl Ir {
     /// Parses and validates `source` now, unless it is a built-in shader, which parses only if a
     /// pipeline needs a function the precompiled library lacks.
     pub(super) fn new(shared: &Shared, label: &str, source: &str, checks: wgpu::ShaderRuntimeChecks) -> Self {
+        Self::new_with_hooks(shared, label, source, checks, wgsl_compiler_hooks())
+    }
+
+    pub(super) fn new_with_hooks(
+        shared: &Shared,
+        label: &str,
+        source: &str,
+        checks: wgpu::ShaderRuntimeChecks,
+        hooks: Option<&WgslCompilerHooks>,
+    ) -> Self {
         let hash = source_hash(source);
         let ir = Ir { label: label.into(), source: source.into(), hash, parsed: OnceLock::new(), checks };
-        if !builtin::known(&hash) && let Err(error) = ir.try_parsed() {
+        if !builtin::known(&hash) && let Err(error) = ir.try_parsed_with(hooks) {
             shared.report(wgpu::ErrorFilter::Validation, error.clone());
         }
         ir
     }
 
+    #[cfg(feature = "metal-wgsl-compiler")]
     pub(super) fn parse(label: &str, source: &str, checks: wgpu::ShaderRuntimeChecks) -> Self {
+        super::wgsl_compiler::register();
         let ir = Ir { label: label.into(), source: source.into(), hash: source_hash(source), parsed: OnceLock::new(), checks };
         ir.parsed();
         ir
     }
 
-    pub(super) fn try_parsed(&self) -> Result<&(naga::Module, naga::valid::ModuleInfo), String> {
+    #[cfg_attr(not(feature = "metal-wgsl-compiler"), allow(dead_code))]
+    pub(super) fn source(&self) -> &str {
+        &self.source
+    }
+
+    #[cfg(feature = "metal-wgsl-compiler")]
+    pub(super) fn try_parsed(&self) -> Result<&ParsedIr, String> {
+        self.try_parsed_with(wgsl_compiler_hooks())
+    }
+
+    pub(super) fn try_parsed_with(&self, hooks: Option<&WgslCompilerHooks>) -> Result<&ParsedIr, String> {
         self.parsed
             .get_or_init(|| {
-                let (label, source) = (&self.label, &self.source);
-                let module = naga::front::wgsl::parse_str(source)
-                    .map_err(|e| format!("{label}: {}", e.emit_to_string(source)))?;
-                let info = Validator::new(ValidationFlags::all(), Capabilities::all())
-                    .validate(&module)
-                    .map_err(|e| format!("{label}: {}", e.emit_to_string(source)))?;
-                Ok((module, info))
+                let Some(hooks) = hooks else {
+                    return Err(missing_wgsl_compiler_error(&self.label));
+                };
+                (hooks.parse)(&self.label, &self.source)
             })
             .as_ref()
             .map_err(Clone::clone)
     }
 
-    fn parsed(&self) -> &(naga::Module, naga::valid::ModuleInfo) {
+    #[cfg(feature = "metal-wgsl-compiler")]
+    fn parsed(&self) -> &ParsedIr {
         self.try_parsed().unwrap_or_else(|error| panic!("{error}"))
     }
 
     #[cfg(test)]
-    pub(super) fn was_parsed(&self) -> bool { self.parsed.get().is_some() }
+    pub(super) fn was_parsed(&self) -> bool {
+        self.parsed.get().is_some()
+    }
+
+    pub(super) fn ready(&self) -> bool {
+        self.parsed.get().is_none_or(Result::is_ok)
+    }
 }
 
 /// BLAKE3 of `source` with each `\r\n` read as `\n`: a built-in shader's WGSL from a checkout
 /// with CRLF line endings (one made before `.gitattributes`, or an archive) keys the same
 /// precompiled function as an LF one. LF text, the usual case, costs one scan for `\r`.
-fn source_hash(source: &str) -> blake3::Hash {
+pub(super) fn source_hash(source: &str) -> blake3::Hash {
     if !source.as_bytes().contains(&b'\r') {
         return blake3::hash(source.as_bytes());
     }
@@ -257,7 +416,7 @@ impl ShaderModule {
     /// them all. A module from WGSL already passed validation.
     pub(crate) fn ready(&self) -> bool {
         match self {
-            ShaderModule::Naga(ir) => ir.parsed.get().is_none_or(Result::is_ok),
+            ShaderModule::Naga(ir) => ir.ready(),
             ShaderModule::Library { library: Ok(library), entries } => {
                 let names = library.functionNames();
                 entries.iter().all(|(name, _)| names.iter().any(|n| n.to_string() == *name))
@@ -280,6 +439,17 @@ pub(super) fn compile(
     stage_index: usize,
     points: bool,
 ) -> Result<Compiled, CompileError> {
+    compile_with_hooks(shared, stage, layout, stage_index, points, wgsl_compiler_hooks())
+}
+
+pub(super) fn compile_with_hooks(
+    shared: &Shared,
+    stage: &Stage<'_>,
+    layout: &LayoutRaw,
+    stage_index: usize,
+    points: bool,
+    hooks: Option<&WgslCompilerHooks>,
+) -> Result<Compiled, CompileError> {
     let resources = &layout.stages[stage_index];
     let Some(shader) = stage.module.as_custom::<ShaderModule>() else {
         return Err(CompileError::validation("shader module does not belong to Rune's Metal backend"));
@@ -294,72 +464,11 @@ pub(super) fn compile(
                 }
                 builtin::capture(ir, &point, resources, points, &key);
             }
-            let (module, info) = ir.try_parsed().map_err(CompileError::internal)?;
-            let name = resolve_entry_point_name(module, &point).map_err(CompileError::internal)?;
-            let constants: naga::back::PipelineConstants =
-                point.constants.iter().map(|&(k, v)| (k.to_string(), v)).collect();
-            let (module, info) = process_overrides(module, info, Some((point.kind, &name)), &constants)
-                .map_err(|e| CompileError::internal(format!("{name}: overrides: {e:?}")))?;
-            if let Some(ep_index) = module.entry_points.iter().position(|e| e.stage == point.kind && e.name == name) {
-                super::arg_buffer::validate_stage_binding_arrays(
-                    &module,
-                    &info,
-                    &ir.source,
-                    &name,
-                    ep_index,
-                    layout,
-                    shared.device_features,
-                )
-                .map_err(CompileError::validation)?;
-                super::ray_query::validate_stage_ray_query(
-                    &module,
-                    &info,
-                    &ir.source,
-                    &name,
-                    ep_index,
-                    layout,
-                    shared.device_features,
-                )
-                .map_err(CompileError::validation)?;
-            }
-            let start = shared.msl_lang();
-            let ((library, msl), used) = crate::msl_version::compile_with_fallback(start, |lang| {
-                let msl = write_msl(
-                    &module,
-                    &info,
-                    &ir.checks,
-                    point.kind,
-                    &name,
-                    resources,
-                    &layout.binding_array_lengths,
-                    points,
-                    lang,
-                )
-                .map_err(crate::msl_version::AttemptError::translate)?;
-                let compile = MTLCompileOptions::new();
-                compile.setLanguageVersion(super::device::metal_language_version(lang));
-                compile.setPreserveInvariance(true);
-                let library = shared.device
-                    .newLibraryWithSource_options_error(&NSString::from_str(&msl.source), Some(&compile))
-                    .map_err(|e| {
-                        let raw = e.localizedDescription().to_string();
-                        let formatted = format!("{}: Metal: {raw}", msl.function);
-                        crate::msl_version::AttemptError::compile(raw, formatted)
-                    })?;
-                Ok((library, msl))
-            })
-            .map_err(CompileError::internal)?;
-            if used < start {
-                shared.lower_msl_lang(used);
-            }
-            let function = function(&library, &msl.function).map_err(CompileError::internal)?;
-            Ok(Compiled {
-                function,
-                sized: msl.sized,
-                workgroup: msl.workgroup,
-                workgroup_memory: msl.workgroup_memory,
-                from_builtin: false,
-            })
+            let parsed = ir.try_parsed_with(hooks).map_err(CompileError::internal)?;
+            let Some(hooks) = hooks else {
+                return Err(CompileError::internal(missing_wgsl_compiler_error(&ir.label)));
+            };
+            (hooks.compile_stage)(shared, ir, parsed, &point, layout, stage_index, points)
         }
         ShaderModule::Library { library, entries } => {
             let library = library.as_ref().map_err(|e| CompileError::internal(format!("metallib: {e}")))?;
@@ -421,124 +530,41 @@ pub(super) fn function(library: &ProtocolObject<dyn MTLLibrary>, name: &str) -> 
     library.newFunctionWithName(&NSString::from_str(name)).ok_or_else(|| format!("no function {name}"))
 }
 
-fn resolve_entry_point_name(module: &naga::Module, point: &Point<'_>) -> Result<String, String> {
-    match point.entry {
-        Some(name) => Ok(name.to_string()),
-        None => {
-            let mut eps = module.entry_points.iter().filter(|e| e.stage == point.kind);
-            match (eps.next(), eps.next()) {
-                (Some(ep), None) => Ok(ep.name.clone()),
-                _ => Err(format!("no single {:?} entry point", point.kind)),
-            }
-        }
-    }
-}
-
 /// Translates `point` to MSL `lang`, binding `resources` (without storage binding-array lengths).
 pub(super) fn translate(
     ir: &Ir,
     point: &Point<'_>,
-    resources: &msl::EntryPointResources,
+    resources: &EntryPointResources,
     points: bool,
     lang: (u8, u8),
 ) -> Result<Msl, String> {
-    translate_with_lengths(ir, point, resources, &Default::default(), points, lang)
+    translate_with_lengths(ir, point, resources, &BTreeMap::new(), points, lang)
 }
 
 /// Translates `point` to MSL `lang`, binding `resources` and storage `binding_array_lengths`.
 pub(super) fn translate_with_lengths(
     ir: &Ir,
     point: &Point<'_>,
-    resources: &msl::EntryPointResources,
-    binding_array_lengths: &naga::FastHashMap<naga::ResourceBinding, u32>,
+    resources: &EntryPointResources,
+    binding_array_lengths: &BTreeMap<ResourceBinding, u32>,
     points: bool,
     lang: (u8, u8),
 ) -> Result<Msl, String> {
-    let (module, info) = ir.try_parsed()?;
-    let name = resolve_entry_point_name(module, point)?;
-    let constants: naga::back::PipelineConstants =
-        point.constants.iter().map(|&(k, v)| (k.to_string(), v)).collect();
-    let (module, info) = process_overrides(module, info, Some((point.kind, &name)), &constants)
-        .map_err(|e| format!("{name}: overrides: {e:?}"))?;
-    write_msl(&module, &info, &ir.checks, point.kind, &name, resources, binding_array_lengths, points, lang)
+    translate_with_hooks(ir, point, resources, binding_array_lengths, points, lang, wgsl_compiler_hooks())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn write_msl(
-    module: &naga::Module,
-    info: &naga::valid::ModuleInfo,
-    checks: &wgpu::ShaderRuntimeChecks,
-    kind: naga::ShaderStage,
-    name: &str,
-    resources: &msl::EntryPointResources,
-    binding_array_lengths: &naga::FastHashMap<naga::ResourceBinding, u32>,
+pub(super) fn translate_with_hooks(
+    ir: &Ir,
+    point: &Point<'_>,
+    resources: &EntryPointResources,
+    binding_array_lengths: &BTreeMap<ResourceBinding, u32>,
     points: bool,
     lang: (u8, u8),
+    hooks: Option<&WgslCompilerHooks>,
 ) -> Result<Msl, String> {
-    let policy = if checks.bounds_checks { BoundsCheckPolicy::Restrict } else { BoundsCheckPolicy::Unchecked };
-    let options = msl::Options {
-        lang_version: lang,
-        inline_samplers: Default::default(),
-        spirv_cross_compatibility: false,
-        fake_missing_bindings: false,
-        per_entry_point_map: msl::EntryPointResourceMap::from([(name.to_string(), resources.clone())]),
-        bounds_check_policies: BoundsCheckPolicies { index: policy, buffer: policy, image_load: policy, binding_array: BoundsCheckPolicy::Unchecked },
-        zero_initialize_workgroup_memory: true,
-        force_loop_bounding: checks.force_loop_bounding,
-        task_dispatch_limits: None,
-        mesh_shader_primitive_indices_clamp: checks.mesh_shader_primitive_indices_clamp,
-        emit_int_div_checks: checks.int_div_checks,
-        ray_query_initialization_tracking: checks.ray_query_initialization_tracking,
+    let parsed = ir.try_parsed_with(hooks)?;
+    let Some(hooks) = hooks else {
+        return Err(missing_wgsl_compiler_error(&ir.label));
     };
-    let pipeline = msl::PipelineOptions {
-        entry_point: Some((kind, name.to_string())),
-        allow_and_force_point_size: points,
-        vertex_pulling_transform: false,
-        vertex_buffer_mappings: Vec::new(),
-        binding_array_length_map: binding_array_lengths.clone(),
-    };
-    let (source, translated) = msl::write_string(module, info, &options, &pipeline).map_err(|e| format!("{name}: MSL: {e:?}"))?;
-    let function = translated.entry_point_names.first()
-        .ok_or_else(|| format!("{name}: no translated entry point"))?
-        .as_ref().map_err(|e| format!("{name}: {e}"))?.clone();
-    // The sizes buffer holds one length per scalar storage global, or `n` consecutive lengths for
-    // a storage `binding_array`, in `module.global_variables` order, matching Naga's `_mslBufferSizes`.
-    let mut sized = Vec::new();
-    for (_, g) in module.global_variables.iter() {
-        if !matches!(g.space, naga::AddressSpace::Uniform | naga::AddressSpace::Storage { .. }) {
-            continue;
-        }
-        if !module.types[g.ty].inner.needs_host_buffer_byte_size(&module.types) {
-            continue;
-        }
-        let Some(br) = g.binding else { continue };
-        let n = match module.types[g.ty].inner {
-            naga::TypeInner::BindingArray { size, .. } => {
-                let from_shader = match size {
-                    naga::ArraySize::Constant(c) => c.get(),
-                    naga::ArraySize::Pending(_) | naga::ArraySize::Dynamic => 0,
-                };
-                let from_layout = binding_array_lengths.get(&br).copied().unwrap_or(0);
-                crate::binding_array::binding_array_naga_count(from_shader, from_layout)
-            }
-            _ => 1,
-        };
-        sized.extend((0..n).map(|idx| (br, idx)));
-    }
-    let ep_index = module.entry_points.iter().position(|e| e.stage == kind && e.name == name);
-    let workgroup = ep_index.map_or([1; 3], |i| module.entry_points[i].workgroup_size);
-    // Naga emits each used `var<workgroup>` global as a `threadgroup` kernel parameter in
-    // `module.global_variables` order (`naga` MSL writer), matching `wgpu-hal`'s `wg_memory_sizes`.
-    let workgroup_memory = if kind == naga::ShaderStage::Compute
-        && let Some(ep_index) = ep_index
-    {
-        let ep_info = info.get_entry_point(ep_index);
-        module.global_variables.iter()
-            .filter(|&(handle, var)| var.space == naga::AddressSpace::WorkGroup && !ep_info[handle].is_empty())
-            .map(|(_, var)| module.types[var.ty].inner.size(module.to_ctx()))
-            .collect()
-    } else {
-        Vec::new()
-    };
-    Ok(Msl { source, function, sized, workgroup, workgroup_memory })
+    (hooks.translate_raw)(parsed, &ir.checks, point, resources, binding_array_lengths, points, lang)
 }

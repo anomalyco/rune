@@ -84,12 +84,17 @@ struct Vertex {
                         }
                         shader
                     });
+                let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("rounded corners"),
+                    bind_group_layouts: &[],
+                    immediate_size: 0,
+                });
                 let pipeline_cache = super::pipelines::cache::borrow_pipeline_cache(device);
                 let pipeline = shader.create_render_pipeline(
                     device,
                     &crate::dxbc::RenderPipelineSpec {
                         label: Some("rounded corners"),
-                        layout: None,
+                        layout: Some(&pipeline_layout),
                         vertex_entry: Some("vs"),
                         vertex_buffers: &[Some(wgpu::VertexBufferLayout {
                             array_stride: stride,

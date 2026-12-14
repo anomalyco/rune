@@ -55,8 +55,8 @@ pub struct RunLayout {
 
 impl RunLayout {
     pub(crate) fn new(layout: Rc<Layout<Ink>>, text: &str) -> RunLayout {
-        use unicode_segmentation::UnicodeSegmentation;
-        let starts: Vec<u32> = text.grapheme_indices(true).map(|(i, _)| i as u32).collect();
+        let starts: Vec<u32> =
+            crate::segmenter::grapheme_indices(text).map(|(i, _)| i as u32).collect();
         let grapheme_of = |byte: u32| starts.partition_point(|&s| s <= byte).saturating_sub(1);
         let mut xs = vec![f32::INFINITY; starts.len()];
         let mut faces = Vec::new();

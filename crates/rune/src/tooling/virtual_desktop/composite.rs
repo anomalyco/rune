@@ -208,6 +208,7 @@ pub(super) struct Composite {
 
 impl Composite {
     pub(super) fn try_new(gpu: &Gpu, backdrop: &Path, size: (u32, u32)) -> Result<Composite, String> {
+        crate::gpu::register_metal_wgsl_compiler();
         let device = &gpu.device;
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("desktop"), source: wgpu::ShaderSource::Wgsl(SHADER.into()),

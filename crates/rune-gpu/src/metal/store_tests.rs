@@ -1,4 +1,6 @@
-use super::bench::{clear, gpu};
+#[cfg(feature = "metal-wgsl-compiler")]
+use super::bench::clear;
+use super::bench::gpu;
 use super::resource::MetalBuffer;
 use super::*;
 
@@ -102,6 +104,7 @@ fn a_partial_write_after_a_whole_one_reads_the_right_bytes() {
     }
 }
 
+#[cfg(feature = "metal-wgsl-compiler")]
 const FILL: &str = "
 @group(0) @binding(0) var<uniform> color: vec4<f32>;
 @vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
@@ -112,6 +115,7 @@ const FILL: &str = "
 
 /// A write that swaps a buffer a pass has bound reaches the pass's later draws, though the
 /// group isn't set again: the draw before it reads the old color, the one after the new.
+#[cfg(feature = "metal-wgsl-compiler")]
 #[test]
 fn a_pass_rebinds_a_buffer_swapped_under_it() {
     let (device, queue) = gpu();

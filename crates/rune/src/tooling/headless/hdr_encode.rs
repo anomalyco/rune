@@ -243,6 +243,7 @@ impl HdrEncodePass {
             bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
+        crate::gpu::register_metal_wgsl_compiler();
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("hdr capture encode"),
             source: wgpu::ShaderSource::Wgsl(WGSL.into()),

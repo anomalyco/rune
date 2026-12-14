@@ -568,6 +568,7 @@ pub fn icon(i: impl Into<IconSource>, size: f32) -> El {
 }
 
 fn icon_inner(source: IconSource, size: f32) -> El {
+    crate::runtime::hooks::register_icon();
     let size = match &source {
         IconSource::Static(ic) => crate::text::icon::swapped_size(ic, size),
         IconSource::Dynamic(_) => size,

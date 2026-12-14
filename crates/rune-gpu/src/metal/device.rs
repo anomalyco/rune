@@ -338,6 +338,7 @@ impl Shared {
 
     /// Monotonically lowers the cached MSL `(major, minor)` version after the compiler accepts
     /// `lang` following a higher-version rejection.
+    #[cfg_attr(not(feature = "metal-wgsl-compiler"), allow(dead_code))]
     pub(super) fn lower_msl_lang(&self, lang: (u8, u8)) {
         let encoded = crate::msl_version::encode_msl_version(lang);
         let prev = self.msl.fetch_min(encoded, Ordering::Relaxed);

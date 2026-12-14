@@ -21,12 +21,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use objc2::rc::autoreleasepool;
 use objc2_metal::MTLLibrary;
-use wgpu::naga::{self, back::msl};
 
 use crate::builtin_lib::{self, BuiltinLibEvent, BuiltinLibPhase};
 
 use super::{Obj, Shared};
-use super::shader::{Compiled, Ir, Point, function, library_static, translate};
+use super::shader::{
+    Compiled, EntryPointResources, Ir, Point, ResourceBinding, function, library_static, translate,
+};
 
 include!("builtin_table.rs");
 
@@ -64,7 +65,17 @@ pub(super) fn known(source: &blake3::Hash) -> bool {
     enabled() && SOURCES.binary_search(&short(source).as_str()).is_ok()
 }
 
-pub(super) fn key(ir: &Ir, point: &Point<'_>, resources: &msl::EntryPointResources, points: bool) -> String {
+#[cfg(test)]
+pub(super) fn source_hashes() -> &'static [&'static str] {
+    SOURCES
+}
+
+#[cfg(test)]
+pub(super) fn short_hash(hash: &blake3::Hash) -> String {
+    short(hash)
+}
+
+pub(super) fn key(ir: &Ir, point: &Point<'_>, resources: &EntryPointResources, points: bool) -> String {
     let mut hasher = blake3::Hasher::new();
     hasher.update(ir.hash.as_bytes());
     let Point { kind, entry, constants } = point;
@@ -132,7 +143,7 @@ pub(super) fn find(shared: &Shared, key: &str) -> Option<Compiled> {
     let (_, name, sized, workgroup, workgroup_memory) = FUNCTIONS[at];
     let library = load_or_get(shared)?;
     let function = function(&library, name).ok()?;
-    let sized = sized.iter().map(|&(group, binding)| (naga::ResourceBinding { group, binding }, 0)).collect();
+    let sized = sized.iter().map(|&(group, binding)| (ResourceBinding { group, binding }, 0)).collect();
     Some(Compiled { function, sized, workgroup, workgroup_memory: workgroup_memory.to_vec(), from_builtin: true })
 }
 
@@ -143,7 +154,7 @@ pub(crate) fn misses() -> usize {
 
 /// Under `RUNE_METAL_CAPTURE`, writes the pipeline's MSL 3.0 into the directory it names, in a
 /// namespace named for its hash, with its table row and its source's hash beside it.
-pub(super) fn capture(ir: &Ir, point: &Point<'_>, resources: &msl::EntryPointResources, points: bool, key: &str) {
+pub(super) fn capture(ir: &Ir, point: &Point<'_>, resources: &EntryPointResources, points: bool, key: &str) {
     let Some(dir) = capture_dir() else { return };
     let msl = translate(ir, point, resources, points, (3, 0)).unwrap_or_else(|e| panic!("{e}"));
     let split = msl.source.rfind("#include").and_then(|at| msl.source[at..].find('\n').map(|n| at + n + 1)).unwrap_or(0);

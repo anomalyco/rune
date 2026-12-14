@@ -187,10 +187,13 @@ impl<S: 'static> App<S> {
         media_keys => runtime.media_keys;
     }
 
-    app_setters! { @box
-        /// Draw every frame of the app's window (and headless renders) through `compositor`
-        /// instead of Rune's default pass (see `compose`).
-        compositor(compositor: impl crate::compose::Compositor<S>) => compositor;
+    /// Draw every frame of the app's window (and headless renders) through `compositor`
+    /// instead of Rune's default pass (see `compose`).
+    #[inline]
+    pub fn compositor(mut self, compositor: impl crate::compose::Compositor<S>) -> Self {
+        crate::gpu::register_metal_wgsl_compiler();
+        self.compositor = Some(Box::new(compositor));
+        self
     }
 
     /// Draw every frame of the app's window (and headless renders) through a state-free

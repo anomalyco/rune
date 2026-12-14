@@ -315,19 +315,24 @@ impl<S: 'static> SharedWindowSpec<S> {
         /// (`Runtime::window_key` identifies this window), like
         /// [`App::on_frame_drawn`](crate::App::on_frame_drawn).
         on_frame_drawn(f: impl FnMut(&crate::Runtime<S>) + Send + 'static) => on_frame_drawn;
-        /// Draws every frame of this shared window (and headless / virtual-desktop renders) through
-        /// `compositor` instead of Rune's default pass, sharing the app's `wgpu` device when its
-        /// requested [`Compositor::features`](crate::Compositor::features) and surface alpha mode are
-        /// satisfied (see [`compose`](crate::compose)).
-        ///
-        /// Closing an ephemeral shared window (without [`Self::keep_running`]) calls
-        /// [`Compositor::release_gpu`](crate::Compositor::release_gpu) on this window's compositor and
-        /// drops it without affecting the primary window's compositor or shared GPU device.
-        ///
-        /// Requires `Send` so [`SharedWindowSpec`] stays `Send` for
-        /// [`AppHandle::open_shared_window`](crate::AppHandle::open_shared_window). On `wasm32`,
-        /// shared native windows are unsupported.
-        compositor(compositor: impl crate::compose::Compositor<S> + Send) => compositor;
+    }
+
+    /// Draws every frame of this shared window (and headless / virtual-desktop renders) through
+    /// `compositor` instead of Rune's default pass, sharing the app's `wgpu` device when its
+    /// requested [`Compositor::features`](crate::Compositor::features) and surface alpha mode are
+    /// satisfied (see [`compose`](crate::compose)).
+    ///
+    /// Closing an ephemeral shared window (without [`Self::keep_running`]) calls
+    /// [`Compositor::release_gpu`](crate::Compositor::release_gpu) on this window's compositor and
+    /// drops it without affecting the primary window's compositor or shared GPU device.
+    ///
+    /// Requires `Send` so [`SharedWindowSpec`] stays `Send` for
+    /// [`AppHandle::open_shared_window`](crate::AppHandle::open_shared_window). On `wasm32`,
+    /// shared native windows are unsupported.
+    pub fn compositor(mut self, compositor: impl crate::compose::Compositor<S> + Send) -> Self {
+        crate::gpu::register_metal_wgsl_compiler();
+        self.compositor = Some(Box::new(compositor));
+        self
     }
 
     spec_setters! { @map

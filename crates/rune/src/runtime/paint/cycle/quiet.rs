@@ -38,6 +38,54 @@ impl RuntimeCore {
             .is_some_and(CaretPulseSlot::is_hard)
     }
 
+    /// Whether any painted loop or GPU dot cycle on the last completed paint pass is still
+    /// actively running (excluding finished finite `El::loop_times` tracks and `reduced_motion`
+    /// held-still loops).
+    #[inline]
+    pub(in crate::runtime) fn has_running_painted_loop(&self) -> bool {
+        if !self.paint.fast.had_painted_loop {
+            return false;
+        }
+        let keep = &self.paint.keep.cycles;
+        if self.motion.loops_active() || keep.dot_cycle_count > 0 {
+            return true;
+        }
+        let store = self.scene.store();
+        keep.drawn_loops.iter().any(|&i| {
+            self.tree.nodes.get(i).is_some_and(|n| {
+                let node_t = store.node_time(n.id);
+                self.motion.loop_runs(n.id, node_t, self.reduced_motion)
+                    || self.motion.loop_track(n.id).is_some_and(|tr| {
+                        !tr.held(self.reduced_motion) && tr.pending_start(node_t).is_some()
+                    })
+            })
+        })
+    }
+
+    /// Whether any recorded `track_slots` entry currently conflicts with quiet loop patching.
+    ///
+    /// Dormant `OpacitySource::LiveTween` entries (e.g. a settled `Tween::linear` or overlay
+    /// scrollbar opacity binding left recorded in `track_slots` after settling) are permitted when
+    /// no scene track, `AnimSource::TRACKS | AnimSource::LIVE`, dirty live lane, or external live
+    /// wake is pending; any real `Live::set` / active track immediately fails closed.
+    #[inline]
+    fn has_active_quiet_track_conflict(&self) -> bool {
+        let track_slots = &self.paint.keep.cycles.track_slots;
+        if track_slots.is_empty() {
+            return false;
+        }
+        let live_quiet = !self.scene.store().running()
+            && (self.motion.anim_sources() & (AnimSource::TRACKS | AnimSource::LIVE)) == 0
+            && !self.frame.live.dirty()
+            && !self.live_pending();
+        if !live_quiet {
+            return true;
+        }
+        track_slots
+            .iter()
+            .any(|s| s.source != fast::OpacitySource::LiveTween)
+    }
+
     /// Whether `self.paint.keep.moved` contains no nodes outside the currently recorded
     /// `CyclePaint::slides` subtrees (always true when empty).
     #[inline]
@@ -139,8 +187,10 @@ impl RuntimeCore {
         if keep.mixed
             || keep.retained_conflict
             || keep.generation != self.commit.commits
-            || !keep.track_slots.is_empty()
-            || !keep.scrolls.is_empty()
+            || self.has_active_quiet_track_conflict()
+            || (!keep.scrolls.is_empty()
+                && ((self.motion.anim_sources() & AnimSource::SCROLL) != 0
+                    || self.has_active_scroll_coast()))
         {
             return false;
         }
@@ -183,7 +233,7 @@ impl RuntimeCore {
         {
             return false;
         }
-        if (self.motion.loops_active() || self.paint.fast.had_painted_loop) && !has_running_loops {
+        if (self.motion.loops_active() || self.has_running_painted_loop()) && !has_running_loops {
             return false;
         }
         if !self.slots_hold() || (has_icons && !self.icon_slots_ready()) {
@@ -251,8 +301,8 @@ impl RuntimeCore {
         }
         let mut patched = std::mem::take(&mut self.paint.keep.cycles.quiet_patched);
         patched.clear();
-        self.sample_cycle_slots(&mut patched);
-        self.apply_rotations(&turns, &mut patched);
+        self.sample_cycle_slots_with(&mut patched, false);
+        self.apply_rotations_with(&turns, &mut patched, false);
         self.paint.apply_slides(
             &self.tree.nodes,
             &self.scene,
@@ -329,3 +379,6 @@ impl RuntimeCore {
 #[cfg(test)]
 #[path = "../cycle_quiet_tests.rs"]
 mod quiet_tests;
+#[cfg(test)]
+#[path = "unchanged_leak_tests.rs"]
+mod unchanged_leak_tests;
