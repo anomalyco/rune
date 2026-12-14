@@ -115,7 +115,7 @@ pub use input::{Autofill, EnterKeyHint, ImePurpose, InputMode, InputSpec, MultiC
 pub use text::{InputPress, edit_access_opt, rich_shared, secret_edit_access, secret_edit_access_opt, secret_input, text_static};
 pub(crate) use input::InputModelFlags;
 pub use items::VirtualItems;
-pub use layout::{AlignContent, GridAutoFlow, GridTrack, JustifyItems, JustifySelf};
+pub use layout::{AlignContent, GridAutoFlow, GridTrack, JustifyItems, JustifySelf, col_reverse, row_reverse};
 #[doc(hidden)]
 pub use layout::PathBind;
 pub use pills::{InlineIcon, InlineImage};
@@ -485,7 +485,7 @@ const _: () = assert!(std::mem::size_of::<Option<El>>() == 160);
 const _: () = assert!(std::mem::size_of::<Visual>() == 32);
 
 #[inline]
-fn base(dir: FlexDirection) -> El {
+pub(in crate::el) fn base(dir: FlexDirection) -> El {
     El {
         // Relative makes every element the containing block for its absolute children, so they
         // size and pin against their parent's padding box. Taffy's default (static) hands them

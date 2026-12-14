@@ -170,9 +170,10 @@ pub use el::{
     VisibleRows,
     VisibleRowsDetailHandler, VisibleRowsHandler, WakeKey, WheelHandler, anchor_rect,
     anchor_rect_in, auto_grow, canvas, canvas_live, canvas_vector, canvas_vector_fit, canvas_with,
-    canvas_with_live, col, edit_access, edit_access_opt, effect, el, grid, hairline, icon, lottie,
-    lottie_fit, lottie_static, positioned_text, rich, rich_shared, row, rule, secret_edit_access,
-    secret_edit_access_opt, secret_input, spacer, text, text_input, text_static,
+    canvas_with_live, col, col_reverse, edit_access, edit_access_opt, effect, el, grid, hairline,
+    icon, lottie, lottie_fit, lottie_static, positioned_text, rich, rich_shared, row, row_reverse,
+    rule, secret_edit_access, secret_edit_access_opt, secret_input, spacer, text, text_input,
+    text_static,
 };
 #[cfg(feature = "test-support")]
 pub use el::{FocusKind, FocusRequest, KeyedWakeKind, KeyedWakeRequest, Requested, RevealRequest};
