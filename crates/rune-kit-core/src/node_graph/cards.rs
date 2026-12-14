@@ -3,7 +3,7 @@
 use rune::{Color, El, col, el, row, text};
 use rune_headless::node_graph::{
     DEFAULT_EDGE_WIDTH, DEFAULT_PORT_HIT_SIZE, DEFAULT_PORT_RADIUS, EdgeLabelCtx, GraphEdge,
-    GraphNode, NodeGraphLook, PortSide, PortTone, port_local_anchor,
+    GraphNode, NodeGraphLook, PortShape, PortSide, PortTone, port_local_anchor,
 };
 
 use crate::Kit;
@@ -33,6 +33,7 @@ pub fn look_from_kit(kit: &Kit) -> NodeGraphLook {
         edge_selected_extra: 1.0,
         port_radius: DEFAULT_PORT_RADIUS,
         port_hit_size: DEFAULT_PORT_HIT_SIZE,
+        port_shape: PortShape::Circle,
     }
 }
 

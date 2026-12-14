@@ -9,15 +9,18 @@ use super::edges::{
     EDGE_LABEL_MIN_SCALE, EdgeLabelCtx, default_headless_edge_label, push_edge_labels,
 };
 use super::geometry::{ancestor_depth, rects_intersect};
-use super::look::NodeGraphLook;
+use super::look::{NodeGraphLook, PortRenderCtx, PortShape, PortStyle};
 use super::machine::{
     NodeGraphEvent, NodeGraphKeyAction, NodeGraphPhase, decode_node_graph_key,
 };
-use super::ports::{build_node_el, default_headless_node_view, node_el_key};
+use super::ports::{
+    build_node_el, default_headless_node_view, default_port_visual, node_el_key,
+    resolve_port_metrics,
+};
 use super::state::NodeGraphState;
 use super::types::{
     COARSE_NUDGE_MULTIPLIER, ConnectionRequest, DEFAULT_NUDGE_STEP, GraphEdge, GraphEdgeId,
-    GraphNode, GraphNodeId, GridStyle, NodeGraphChange, NodeRenderCtx,
+    GraphNode, GraphNodeId, GridStyle, NodeGraphChange, NodeRenderCtx, PortSpec,
 };
 use crate::zoom_pan::{
     DEFAULT_MAX_SCALE, DEFAULT_MIN_SCALE, WheelMode, ZOOM_STEP, ZoomPanKeyAction,
@@ -31,6 +34,8 @@ pub(super) type ReparentValidatorFn<S> =
 pub(super) type EdgeLabelPressCallback<S> = Rc<dyn Fn(&mut S, GraphEdgeId, &mut Tx)>;
 type NodeViewFn = Box<dyn Fn(&GraphNode, NodeRenderCtx) -> El>;
 type EdgeLabelViewFn = Box<dyn Fn(&GraphEdge, EdgeLabelCtx) -> El>;
+type PortStyleFn = Box<dyn Fn(&GraphNode, &PortSpec) -> PortStyle>;
+type PortViewFn = Box<dyn Fn(&PortSpec, PortRenderCtx) -> El>;
 
 /// Alias for the design-system-agnostic headless [`NodeGraph`] builder, convenient when importing
 /// alongside a themed wrapper such as `rune_kit_core::NodeGraph`.
@@ -75,6 +80,8 @@ pub struct NodeGraph<S> {
     wheel_mode: Option<WheelMode>,
     node_view: Option<NodeViewFn>,
     edge_label_view: Option<EdgeLabelViewFn>,
+    port_style_for: Option<PortStyleFn>,
+    port_view: Option<PortViewFn>,
     validator: Option<ValidatorFn<S>>,
     reparent_validator: Option<ReparentValidatorFn<S>>,
     on_change: Option<ChangeCallback<S>>,
@@ -90,7 +97,6 @@ pub(super) struct SharedCtx<S: 'static> {
     pub on_change: Option<ChangeCallback<S>>,
     pub read_only: bool,
     pub nudge_step: f32,
-    pub port_hit_size: f32,
 }
 
 impl<S: 'static> SharedCtx<S> {
@@ -247,6 +253,8 @@ impl<S: 'static> NodeGraph<S> {
             wheel_mode: None,
             node_view: None,
             edge_label_view: None,
+            port_style_for: None,
+            port_view: None,
             validator: None,
             reparent_validator: None,
             on_change: None,
@@ -305,6 +313,22 @@ impl<S: 'static> NodeGraph<S> {
         if size.is_finite() && size > 0.0 {
             self.look.port_hit_size = size;
         }
+        self
+    }
+
+    /// Sets the default built-in shape painted for connection port handles.
+    pub fn port_shape(mut self, shape: PortShape) -> Self {
+        self.look.port_shape = shape;
+        self
+    }
+
+    /// Supplies a per-port [`PortStyle`] resolver evaluated after state overrides and before
+    /// [`NodeGraphLook`] defaults.
+    pub fn port_style_for(
+        mut self,
+        f: impl Fn(&GraphNode, &PortSpec) -> PortStyle + 'static,
+    ) -> Self {
+        self.port_style_for = Some(Box::new(f));
         self
     }
 
@@ -389,6 +413,14 @@ impl<S: 'static> NodeGraph<S> {
         self
     }
 
+    /// Supplies a custom Rune element renderer for the inner decorative visual inside each port
+    /// handle (automatically marked `a11y_hidden`), preserving hit target, ARIA semantics, and
+    /// drag/keyboard connection wiring.
+    pub fn port_view(mut self, render: impl Fn(&PortSpec, PortRenderCtx) -> El + 'static) -> Self {
+        self.port_view = Some(Box::new(render));
+        self
+    }
+
     /// Supplies an additional application-level connection validation predicate evaluated after
     /// built-in port direction, data type, duplicate, capacity, and cycle checks pass.
     pub fn connection_validator(
@@ -455,11 +487,35 @@ impl<S: 'static> NodeGraph<S> {
     /// `edge_label_renderer` closures (used by themed wrappers such as `rune-kit-core` to supply
     /// `&Kit`-styled cards and edge label pills without cloning theme state).
     pub fn build_with(
+        mut self,
+        state: &NodeGraphState,
+        viewport: [f32; 2],
+        node_renderer: impl Fn(&GraphNode, NodeRenderCtx, bool, bool) -> El,
+        edge_label_renderer: impl Fn(&GraphEdge, EdgeLabelCtx) -> El,
+    ) -> El {
+        let look = self.look.sanitized();
+        let port_view = self.port_view.take();
+        self.build_with_ports(
+            state,
+            viewport,
+            node_renderer,
+            edge_label_renderer,
+            move |port, ctx| match port_view.as_deref() {
+                Some(render) => render(port, ctx),
+                None => default_port_visual(port, ctx, look),
+            },
+        )
+    }
+
+    /// Like [`Self::build_with`], also supplying a borrowed synchronous `port_renderer` for the
+    /// inner decorative visual inside each port handle.
+    pub fn build_with_ports(
         self,
         state: &NodeGraphState,
         viewport: [f32; 2],
         node_renderer: impl Fn(&GraphNode, NodeRenderCtx, bool, bool) -> El,
         edge_label_renderer: impl Fn(&GraphEdge, EdgeLabelCtx) -> El,
+        port_renderer: impl Fn(&PortSpec, PortRenderCtx) -> El,
     ) -> El {
         let vw = if viewport[0].is_finite() { viewport[0].max(1.0) } else { 1.0 };
         let vh = if viewport[1].is_finite() { viewport[1].max(1.0) } else { 1.0 };
@@ -471,6 +527,7 @@ impl<S: 'static> NodeGraph<S> {
         state.prepare_build(look, self.grid, self.overscan);
 
         let effective_wheel_mode = self.wheel_mode.unwrap_or_else(|| state.wheel_mode());
+        let port_style_for = self.port_style_for.as_deref();
         let shared = Rc::new(SharedCtx {
             graph_key: self.key.clone(),
             lens: self.lens,
@@ -480,7 +537,6 @@ impl<S: 'static> NodeGraph<S> {
             on_change: self.on_change,
             read_only: self.read_only,
             nudge_step: self.nudge_step,
-            port_hit_size: look.port_hit_size,
         });
 
         let visible_world = state.visible_world_rect(viewport, self.overscan);
@@ -488,8 +544,9 @@ impl<S: 'static> NodeGraph<S> {
         let eff_rects = state.compute_effective_rects();
 
         // Ports are laid out in world units centered on node edges (active dot radius
-        // `1.2 * port_radius`, pointer hit target half-extent `0.5 * port_hit_size`).
-        let port_cull_pad = (look.port_radius * 1.2).max(look.port_hit_size * 0.5);
+        // `1.2 * radius`, pointer hit target half-extent `0.5 * hit_size`).
+        let default_port_pad = (look.port_radius * 1.2).max(look.port_hit_size * 0.5);
+        let has_per_port_styles = port_style_for.is_some() || !state.port_styles.is_empty();
 
         let mut world_children: Vec<El> = Vec::with_capacity(node_count.min(64));
         for (idx, node) in state.nodes().iter().enumerate() {
@@ -500,11 +557,22 @@ impl<S: 'static> NodeGraph<S> {
             let cull_rect = if node.ports.is_empty() {
                 eff_rect
             } else {
+                let pad = if has_per_port_styles {
+                    let mut max_pad = 0.0_f32;
+                    for port in &node.ports {
+                        let (_, radius, hit_size) =
+                            resolve_port_metrics(state, node, port, port_style_for, look);
+                        max_pad = max_pad.max(radius * 1.2).max(hit_size * 0.5);
+                    }
+                    max_pad
+                } else {
+                    default_port_pad
+                };
                 [
-                    eff_rect[0] - port_cull_pad,
-                    eff_rect[1] - port_cull_pad,
-                    eff_rect[2] + port_cull_pad * 2.0,
-                    eff_rect[3] + port_cull_pad * 2.0,
+                    eff_rect[0] - pad,
+                    eff_rect[1] - pad,
+                    eff_rect[2] + pad * 2.0,
+                    eff_rect[3] + pad * 2.0,
                 ]
             };
             if !selected && !dragging && !drop_target && !rects_intersect(cull_rect, visible_world) {
@@ -530,6 +598,8 @@ impl<S: 'static> NodeGraph<S> {
                 drop_target,
                 scale,
                 &node_renderer,
+                port_style_for,
+                &port_renderer,
                 &shared,
                 look,
             ));

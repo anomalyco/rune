@@ -194,12 +194,13 @@ impl NodeGraphState {
         }
     }
 
-    /// Returns the closest selectable edge within `self.edge_hit_tolerance` world points of
-    /// `world_point`, preferring edges drawn later on ties.
+    /// Returns the closest selectable edge within [`Self::effective_edge_hit_tolerance`] world
+    /// points of `world_point`, preferring edges drawn later on ties.
     pub fn hit_test_edge(&self, world_point: [f32; 2]) -> Option<GraphEdgeId> {
         if self.edges.is_empty() {
             return None;
         }
+        let tolerance = self.effective_edge_hit_tolerance();
         let rects = self.compute_effective_rects();
         let index = self.node_index_map();
         let mut best: Option<(GraphEdgeId, f32)> = None;
@@ -223,21 +224,22 @@ impl NodeGraphState {
             } else {
                 distance_to_edge(world_point, edge.style, from_w, from_side, to_w, to_side)
             };
-            if d <= self.edge_hit_tolerance && best.as_ref().is_none_or(|(_, bd)| d <= *bd) {
+            if d <= tolerance && best.as_ref().is_none_or(|(_, bd)| d <= *bd) {
                 best = Some((edge.id.clone(), d));
             }
         }
         best.map(|(id, _)| id)
     }
 
-    /// Finds the nearest port within `self.port_snap_radius` world points of `world_point`,
-    /// returning `(endpoint, is_valid)`.
+    /// Finds the nearest port within [`Self::effective_port_snap_radius`] world points of
+    /// `world_point`, returning `(endpoint, is_valid)`.
     pub fn nearest_port_target(
         &self,
         from: &PortEndpoint,
         world_point: [f32; 2],
         extra_validator: impl Fn(&ConnectionRequest) -> bool,
     ) -> Option<(PortEndpoint, bool)> {
+        let snap_radius = self.effective_port_snap_radius();
         let rects = self.compute_effective_rects();
         let mut best: Option<(PortEndpoint, bool, f32)> = None;
         for (node, rect) in self.nodes.iter().zip(rects) {
@@ -252,7 +254,7 @@ impl NodeGraphState {
                 };
                 let p = [rect[0] + local[0], rect[1] + local[1]];
                 let d = (world_point[0] - p[0]).hypot(world_point[1] - p[1]);
-                if d <= self.port_snap_radius && best.as_ref().is_none_or(|(_, _, bd)| d < *bd) {
+                if d <= snap_radius && best.as_ref().is_none_or(|(_, _, bd)| d < *bd) {
                     let valid = self
                         .validate_connection(from, &ep)
                         .is_ok_and(|req| extra_validator(&req));

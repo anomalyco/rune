@@ -1,12 +1,12 @@
 //! Live vector [`Shape`] builders and state sync for grid, edge, and overlay layers.
 
-use rune::{Color, LineCap, Live, LiveShape, Path, Shape};
+use rune::{Color, LineCap, LineJoin, Live, LiveShape, Path, Shape, StrokeStyle};
 
 use super::geometry::{
     edge_bounds, extract_path_subpaths, lookup_endpoint, normalize_rect, opposite_side,
     projected_edge_path, rects_intersect,
 };
-use super::look::NodeGraphLook;
+use super::look::{EdgeStroke, NodeGraphLook};
 use super::machine::NodeGraphPhase;
 use super::state::NodeGraphState;
 use super::types::{EdgeStyle, GraphEdge, GridStyle, PortSide};
@@ -132,6 +132,7 @@ fn adaptive_grid_step(spacing: f32, scale: f32, min_screen_px: f32) -> f32 {
 /// Resolved endpoint anchors (and optional custom world-space path) for rendering an edge.
 pub(crate) struct ResolvedEdge<'a> {
     pub edge: &'a GraphEdge,
+    pub stroke: Option<&'a EdgeStroke>,
     pub from_world: [f32; 2],
     pub from_side: PortSide,
     pub to_world: [f32; 2],
@@ -139,6 +140,30 @@ pub(crate) struct ResolvedEdge<'a> {
     pub custom_path: Option<Path>,
     pub selected: bool,
     pub hovered: bool,
+}
+
+fn resolved_dash_style(stroke: Option<&EdgeStroke>, scale: f32) -> Option<StrokeStyle> {
+    let dash = stroke?.dash();
+    if dash.is_empty() || !scale.is_finite() || scale <= 0.0 {
+        return None;
+    }
+    let mut scaled = Vec::with_capacity(dash.len());
+    for &len in dash {
+        let v = len * scale;
+        if !v.is_finite() || v <= 0.0 {
+            return None;
+        }
+        scaled.push(v);
+    }
+    let style = StrokeStyle::new()
+        .with_cap(LineCap::Round)
+        .with_join(LineJoin::Round)
+        .with_dash_array(&scaled);
+    if !style.is_dashed() {
+        return None;
+    }
+    let period: f32 = style.dash_array().iter().copied().sum();
+    (period.is_finite() && period >= 1.0).then_some(style)
 }
 
 /// Builds all visible committed edges in viewport space into `buf`.
@@ -150,8 +175,6 @@ pub(crate) fn build_edges_shape<'a>(
     world_to_screen: impl Fn([f32; 2]) -> [f32; 2],
     look: NodeGraphLook,
 ) -> Shape {
-    let w = look.edge_width;
-    let base_w = (w * scale).clamp(1.25_f32.min(w), 4.0_f32.max(w * 2.0));
     let safe_scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
     // Paint resting edges first, then hovered, then selected so highlights read cleanly.
     for pass in 0..3u8 {
@@ -166,6 +189,8 @@ pub(crate) fn build_edges_shape<'a>(
             if bucket != pass {
                 continue;
             }
+            let edge_w = item.stroke.and_then(EdgeStroke::width).unwrap_or(look.edge_width);
+            let base_w = (edge_w * scale).clamp(1.25_f32.min(edge_w), 4.0_f32.max(edge_w * 2.0));
             let (color, width) = if item.selected {
                 (look.edge_selected, base_w + look.edge_selected_extra)
             } else if item.hovered {
@@ -174,6 +199,10 @@ pub(crate) fn build_edges_shape<'a>(
                 let c = item.edge.color.unwrap_or_else(|| look.edge_tone(item.edge.tone));
                 (c, base_w)
             };
+            let opacity = item.stroke.map_or(1.0, EdgeStroke::opacity);
+            let stroke_color = color.alpha((color.a * opacity).clamp(0.0, 1.0));
+            let halo_color = color.alpha((color.a * 0.22 * opacity).clamp(0.0, 1.0));
+            let dash_style = resolved_dash_style(item.stroke, safe_scale);
             let max_stroke_px = if item.selected { width + 3.0 } else { width };
             let edge_pad = 24.0_f32.max(max_stroke_px * 0.5 / safe_scale);
             if let Some(custom) = &item.custom_path {
@@ -193,19 +222,36 @@ pub(crate) fn build_edges_shape<'a>(
                     .into_iter()
                     .map(|(pts, closed)| (pts.into_iter().map(&world_to_screen).collect(), closed))
                     .collect();
-                if item.selected {
-                    for (pts, closed) in &projected {
-                        buf = buf.stroke_with(
-                            pts.clone(),
-                            *closed,
-                            width + 3.0,
-                            LineCap::Round,
-                            color.alpha(0.22),
-                        );
+                if let Some(style) = &dash_style {
+                    if item.selected {
+                        for (pts, closed) in &projected {
+                            buf = buf.stroke_styled(
+                                pts.clone(),
+                                *closed,
+                                width + 3.0,
+                                style.clone(),
+                                halo_color,
+                            );
+                        }
                     }
-                }
-                for (pts, closed) in projected {
-                    buf = buf.stroke_with(pts, closed, width, LineCap::Round, color);
+                    for (pts, closed) in projected {
+                        buf = buf.stroke_styled(pts, closed, width, style.clone(), stroke_color);
+                    }
+                } else {
+                    if item.selected {
+                        for (pts, closed) in &projected {
+                            buf = buf.stroke_with(
+                                pts.clone(),
+                                *closed,
+                                width + 3.0,
+                                LineCap::Round,
+                                halo_color,
+                            );
+                        }
+                    }
+                    for (pts, closed) in projected {
+                        buf = buf.stroke_with(pts, closed, width, LineCap::Round, stroke_color);
+                    }
                 }
             } else {
                 let bounds = edge_bounds(
@@ -227,10 +273,17 @@ pub(crate) fn build_edges_shape<'a>(
                     item.to_side,
                     &world_to_screen,
                 );
-                if item.selected {
-                    buf = buf.stroke_path(&path, width + 3.0, LineCap::Round, color.alpha(0.22));
+                if let Some(style) = &dash_style {
+                    if item.selected {
+                        buf = buf.stroke_path_styled(&path, width + 3.0, style, halo_color);
+                    }
+                    buf = buf.stroke_path_styled(&path, width, style, stroke_color);
+                } else {
+                    if item.selected {
+                        buf = buf.stroke_path(&path, width + 3.0, LineCap::Round, halo_color);
+                    }
+                    buf = buf.stroke_path(&path, width, LineCap::Round, stroke_color);
                 }
-                buf = buf.stroke_path(&path, width, LineCap::Round, color);
             }
         }
     }
@@ -413,6 +466,7 @@ impl NodeGraphState {
                     self.custom_edge_path(edge, from_world, from_side, to_world, to_side);
                 Some(ResolvedEdge {
                     edge,
+                    stroke: self.edge_strokes.get(&edge.id),
                     from_world,
                     from_side,
                     to_world,
