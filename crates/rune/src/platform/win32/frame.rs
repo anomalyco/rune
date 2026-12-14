@@ -62,9 +62,47 @@ struct State {
     /// Windows' rect for the new scale while `WM_DPICHANGED` runs: winit's own `SetWindowPos`
     /// lands on it (`WM_WINDOWPOSCHANGING`), so the window moves and resizes once.
     dpi_rect: Cell<Option<RECT>>,
-    /// Committed bare `.window_drag()` hit-test region (top-to-bottom, window points), updated on
-    /// layout commit so `WM_NCHITTEST` answers `HTCAPTION` for native touch and mouse dragging.
+    /// Committed bare `.window_drag()` / `.window_drag_only()` hit-test region (top-to-bottom,
+    /// window points), updated on layout commit so `WM_NCHITTEST` answers `HTCAPTION` for native
+    /// touch and mouse dragging.
     drag_hits: RefCell<Vec<DragHit>>,
+    /// Tracks whether the previous `HTCAPTION` press allowed double-click zoom so cross-region
+    /// `window_drag_only()` -> `window_drag()` double-clicks never maximize.
+    caption_dblclk: CaptionDoubleClickGuard,
+}
+
+/// Tracks whether the previous `WM_NCLBUTTONDOWN` on `HTCAPTION` allowed double-click zoom, so
+/// a fast cross-region `window_drag_only()` -> `window_drag()` double-click within Windows'
+/// native slop never maximizes or restores the window.
+struct CaptionDoubleClickGuard {
+    last_allows: Cell<bool>,
+}
+
+impl CaptionDoubleClickGuard {
+    fn new() -> Self {
+        Self { last_allows: Cell::new(true) }
+    }
+
+    fn note_nc_down(&self, wparam: WPARAM, dpi: u32, point: POINT, drag_hits: &[DragHit]) {
+        let allows = if wparam == HTCAPTION as WPARAM {
+            !suppress_caption_double_click(dpi, point, drag_hits)
+        } else {
+            true
+        };
+        self.last_allows.set(allows);
+    }
+
+    fn note_client_down(&self) {
+        self.last_allows.set(true);
+    }
+
+    fn should_suppress_dblclk(&self, wparam: WPARAM, dpi: u32, point: POINT, drag_hits: &[DragHit]) -> bool {
+        if wparam != HTCAPTION as WPARAM {
+            return false;
+        }
+        let first_allowed = self.last_allows.replace(true);
+        !first_allowed || suppress_caption_double_click(dpi, point, drag_hits)
+    }
 }
 
 impl CustomFrame {
@@ -77,6 +115,7 @@ impl CustomFrame {
             caption: Cell::new(CaptionState::Idle),
             dpi_rect: Cell::new(None),
             drag_hits: RefCell::new(Vec::new()),
+            caption_dblclk: CaptionDoubleClickGuard::new(),
         });
         // SAFETY: `hwnd` is a live window this thread owns, and `subclass` reclaims its data as an `Rc<State>` at `WM_NCDESTROY`.
         unsafe { SubclassRef::<State>::install(hwnd, Some(subclass), SUBCLASS, &state) }?;
@@ -145,26 +184,34 @@ impl DragHitSync {
     }
 }
 
+struct DragRegionsState {
+    hits: RefCell<Vec<DragHit>>,
+    caption_dblclk: CaptionDoubleClickGuard,
+}
+
 /// Lightweight `WM_NCHITTEST` subclass for windows without [`CustomFrame`] (such as borderless
-/// windows) that contain `.window_drag()` regions. Installed lazily on the first non-empty drag
-/// region and removed automatically on `WM_NCDESTROY`.
+/// windows) that contain `.window_drag()` / `.window_drag_only()` regions. Installed lazily on
+/// the first non-empty drag region and removed automatically on `WM_NCDESTROY`.
 pub(crate) struct DragRegions {
-    hits: Rc<RefCell<Vec<DragHit>>>,
+    state: Rc<DragRegionsState>,
 }
 
 impl DragRegions {
     /// Installs the hit-test subclass on `window` with `hits`.
     pub(crate) fn install(window: &winit::window::Window, hits: Vec<DragHit>) -> Option<Self> {
         let hwnd = super::hwnd(window)?;
-        let hits = Rc::new(RefCell::new(hits));
-        // SAFETY: `hwnd` is a live window this thread owns, and `drag_subclass` reclaims its data as an `Rc<RefCell<Vec<DragHit>>>` at `WM_NCDESTROY`.
-        unsafe { SubclassRef::<RefCell<Vec<DragHit>>>::install(hwnd, Some(drag_subclass), DRAG_SUBCLASS, &hits) }?;
-        Some(Self { hits })
+        let state = Rc::new(DragRegionsState {
+            hits: RefCell::new(hits),
+            caption_dblclk: CaptionDoubleClickGuard::new(),
+        });
+        // SAFETY: `hwnd` is a live window this thread owns, and `drag_subclass` reclaims its data as an `Rc<DragRegionsState>` at `WM_NCDESTROY`.
+        unsafe { SubclassRef::<DragRegionsState>::install(hwnd, Some(drag_subclass), DRAG_SUBCLASS, &state) }?;
+        Some(Self { state })
     }
 
-    /// Updates the committed bare `.window_drag()` hit-test region (window points).
+    /// Updates the committed bare `.window_drag()` / `.window_drag_only()` hit-test region (window points).
     pub(crate) fn set(&self, hits: Vec<DragHit>) {
-        let mut slot = self.hits.borrow_mut();
+        let mut slot = self.state.hits.borrow_mut();
         if *slot != hits { *slot = hits; }
     }
 }
@@ -224,7 +271,7 @@ unsafe fn hit_code(hwnd: HWND, wparam: WPARAM, lparam: LPARAM, client: impl FnOn
 
 unsafe extern "system" fn drag_subclass(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM, _: usize, data: usize) -> LRESULT {
     // SAFETY: `data` is this subclass's data, installed by `install`.
-    let subclass_ref = unsafe { SubclassRef::<RefCell<Vec<DragHit>>>::from_data(data) };
+    let subclass_ref = unsafe { SubclassRef::<DragRegionsState>::from_data(data) };
     if message == WM_NCDESTROY {
         // SAFETY: removes this subclass; if it was still installed, reclaims the ref `install` gave it.
         unsafe {
@@ -232,16 +279,26 @@ unsafe extern "system" fn drag_subclass(hwnd: HWND, message: u32, wparam: WPARAM
             return DefSubclassProc(hwnd, message, wparam, lparam);
         }
     }
-    let hits = subclass_ref.value();
+    let state = subclass_ref.value();
     // SAFETY: reads the message's documented parameters on a live window this thread owns.
     unsafe {
         match message {
-            WM_NCHITTEST => return hit_code(hwnd, wparam, lparam, |point| drag_hit_code(GetDpiForWindow(hwnd), point, &hits.borrow())),
+            WM_NCHITTEST => return hit_code(hwnd, wparam, lparam, |point| drag_hit_code(GetDpiForWindow(hwnd), point, &state.hits.borrow())),
+            WM_NCLBUTTONDOWN => {
+                state.caption_dblclk.note_nc_down(wparam, GetDpiForWindow(hwnd), screen_to_client(hwnd, lparam), &state.hits.borrow());
+            }
             WM_NCLBUTTONDBLCLK
-                if wparam == HTCAPTION as WPARAM
-                    && suppress_caption_double_click(GetDpiForWindow(hwnd), screen_to_client(hwnd, lparam), &hits.borrow()) =>
+                if state.caption_dblclk.should_suppress_dblclk(
+                    wparam,
+                    GetDpiForWindow(hwnd),
+                    screen_to_client(hwnd, lparam),
+                    &state.hits.borrow(),
+                ) =>
             {
                 return 0;
+            }
+            WM_LBUTTONDOWN => {
+                state.caption_dblclk.note_client_down();
             }
             // Borderless windows do not open a blocking system menu from `DefWindowProc`.
             WM_NCRBUTTONUP if wparam == HTCAPTION as WPARAM => return 0,

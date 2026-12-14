@@ -9,9 +9,9 @@ use crate::titlebar::{Caption, CaptionButton, CaptionState};
 use crate::runtime::{DragHit, DragHitKind};
 
 use super::{
-    DragHitSync, HitWindow, UnframedAction, adjust_track_height, client_hit, custom_borders,
-    dpi_scaled_outer_size, drag_hit_code, nccalcsize_restored, outer_size, owned_button,
-    suppress_caption_double_click, unframed_action,
+    CaptionDoubleClickGuard, DragHitSync, HitWindow, UnframedAction, adjust_track_height,
+    client_hit, custom_borders, dpi_scaled_outer_size, drag_hit_code, nccalcsize_restored,
+    outer_size, owned_button, suppress_caption_double_click, unframed_action,
 };
 
 fn caption() -> Caption {
@@ -443,4 +443,63 @@ fn window_drag_only_answers_htcaption_and_suppresses_caption_double_click() {
     let hits2 = rt.core().window_drag_hits();
     assert_eq!(crate::runtime::drag_hit_at(&hits2, 200.0, 18.0), DragHitKind::Caption { double_click: true });
     assert!(!suppress_caption_double_click(96, POINT { x: 200, y: 18 }, &hits2));
+}
+
+#[test]
+fn caption_double_click_guard_suppresses_cross_region_drag_only_to_drag() {
+    let hits = [
+        DragHit { rect: [0.0, 0.0, 300.0, 36.0], drag: true, double_click: false },
+        DragHit { rect: [300.0, 0.0, 800.0, 36.0], drag: true, double_click: true },
+    ];
+    let guard = CaptionDoubleClickGuard::new();
+    let only_pt = POINT { x: 299, y: 18 };
+    let drag_pt = POINT { x: 301, y: 18 };
+
+    // 1. Cross-region DragOnly -> Drag within Windows' native slop: first press disarms zoom,
+    //    so WM_NCLBUTTONDBLCLK on Drag is still suppressed.
+    guard.note_nc_down(HTCAPTION as WPARAM, 96, only_pt, &hits);
+    assert!(
+        guard.should_suppress_dblclk(HTCAPTION as WPARAM, 96, drag_pt, &hits),
+        "DragOnly -> Drag must suppress WM_NCLBUTTONDBLCLK",
+    );
+
+    // 2. Subsequent Drag -> Drag double-click works normally once guard reset.
+    guard.note_nc_down(HTCAPTION as WPARAM, 96, drag_pt, &hits);
+    assert!(
+        !guard.should_suppress_dblclk(HTCAPTION as WPARAM, 96, drag_pt, &hits),
+        "Drag -> Drag must keep native WM_NCLBUTTONDBLCLK",
+    );
+
+    // 3. Cross-region Drag -> DragOnly suppresses on the second click.
+    guard.note_nc_down(HTCAPTION as WPARAM, 96, drag_pt, &hits);
+    assert!(
+        guard.should_suppress_dblclk(HTCAPTION as WPARAM, 96, only_pt, &hits),
+        "Drag -> DragOnly must suppress WM_NCLBUTTONDBLCLK",
+    );
+
+    // 4. Client click (WM_LBUTTONDOWN) or non-caption NC click resets a prior DragOnly click.
+    guard.note_nc_down(HTCAPTION as WPARAM, 96, only_pt, &hits);
+    guard.note_client_down();
+    assert!(
+        !guard.should_suppress_dblclk(HTCAPTION as WPARAM, 96, drag_pt, &hits),
+        "client click must clear prior DragOnly suppression",
+    );
+    guard.note_nc_down(HTCAPTION as WPARAM, 96, only_pt, &hits);
+    guard.note_nc_down(HTTOP as WPARAM, 96, POINT { x: 299, y: 2 }, &hits);
+    assert!(
+        !guard.should_suppress_dblclk(HTCAPTION as WPARAM, 96, drag_pt, &hits),
+        "non-caption NC click must clear prior DragOnly suppression",
+    );
+
+    // 5. Non-HTCAPTION WM_NCLBUTTONDBLCLK is never suppressed (and does not touch guard).
+    guard.note_nc_down(HTCAPTION as WPARAM, 96, only_pt, &hits);
+    assert!(!guard.should_suppress_dblclk(HTTOP as WPARAM, 96, POINT { x: 299, y: 2 }, &hits));
+    assert!(guard.should_suppress_dblclk(HTCAPTION as WPARAM, 96, drag_pt, &hits));
+
+    // 6. Scaled DPI (144 DPI / 150%) cross-region DragOnly -> Drag suppression.
+    guard.note_nc_down(HTCAPTION as WPARAM, 144, POINT { x: 448, y: 27 }, &hits);
+    assert!(
+        guard.should_suppress_dblclk(HTCAPTION as WPARAM, 144, POINT { x: 452, y: 27 }, &hits),
+        "144 DPI DragOnly -> Drag must suppress WM_NCLBUTTONDBLCLK",
+    );
 }
