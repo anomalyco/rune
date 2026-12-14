@@ -631,7 +631,10 @@ fn horizontal_inner_scroller_admits_vertical_pose_preserves_upload_prefix_loop_s
     );
 
     // 2. Stationary Direct retained layer preserves `upload_prefix_proof` over the unshifted prefix.
-    rt.update(|t, _| *t += 1);
+    rt.update(|t, tx| {
+        *t += 1;
+        tx.instant();
+    });
     let _ = rt.frame(1.0 / 60.0);
     let proof = rt
         .core()
@@ -763,11 +766,11 @@ fn notch1_up_from_stick_bottom_requests_lazy_pose_arm_immediately() {
     settle(&mut rt);
     assert_eq!(rt.scroll_pinned("chat-scroll"), Some(true));
     assert!(
-        rt.present_layer_content(RetainedLayerId(51)).is_some(),
-        "active retained layer must be captured while pinned at stick_bottom",
+        rt.present_layer_content(RetainedLayerId(51)).is_none(),
+        "stationary pinned stick_bottom viewport must route to pass-through",
     );
     let b = rt.core().paint.present.as_deref().unwrap();
-    assert!(b.has_active_layers() && b.armed_pose_layer().is_none() && !b.wants_lazy_pose_arm());
+    assert!(!b.has_active_layers() && b.armed_pose_layer().is_none() && !b.wants_lazy_pose_arm());
 
     rt.wheel_event(
         WheelEvent::new(0.0, 120.0)

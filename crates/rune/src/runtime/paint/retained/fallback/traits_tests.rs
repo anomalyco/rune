@@ -691,7 +691,7 @@ fn rounded_clip_inner_layer_scrollport_routes_to_passthrough_and_preserves_paint
         let rows = (0..120usize).map(|i| {
             if i == 0 {
                 el().key("cut-wrapper")
-                    .size(180.0, 20.0)
+                    .size(180.0, 32.0)
                     .clip_fade(0.0, 0.0, 0.0, 0.0)
                     .child(
                         el().size(180.0, 36.0)

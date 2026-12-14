@@ -11,32 +11,6 @@ use crate::present::{
 use crate::runtime::RuntimeCore;
 
 impl RuntimeCore {
-    /// Returns the baked scroll offset at capture time for node `root_node`: if `root_node` is a
-    /// real scroll viewport, uses its live `ScrollState` offset baked into `drained`; otherwise
-    /// uses `spec.scroll.initial_offset` (or `Vec2::ZERO`).
-    #[inline]
-    pub(super) fn baked_scroll_offset_for_capture(
-        &self,
-        root_node: NodeId,
-        spec: &crate::present::RetainedLayerSpec,
-    ) -> Vec2 {
-        if let Some(st) = self.scroll.scrolls.get(&root_node) {
-            // Match the exact drawn scroll pose baked into child instances in `finish.rs:358-389`.
-            let y = match st.drawn {
-                crate::runtime::PixelHold::Unseen => st.offset as f32,
-                _ => st.drawn.y() as f32,
-            };
-            let x = if st.drawn_x != 0.0 || st.x.offset == 0.0 {
-                st.drawn_x
-            } else {
-                st.x.offset as f32
-            };
-            Vec2::new(x, y)
-        } else {
-            spec.scroll.map_or(Vec2::ZERO, |sc| sc.initial_offset)
-        }
-    }
-
     /// Routes a resolved wheel scroll on viewport `viewport_id` into the armed retained pose fast
     /// path strictly AFTER owner, axis, phase, modifier, cancellation, and scroll-chain resolution.
     ///

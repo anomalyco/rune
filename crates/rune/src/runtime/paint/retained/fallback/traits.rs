@@ -383,7 +383,8 @@ impl RuntimeCore {
         let Some(v) = self.commit.virtuals.get(list_path) else {
             return true;
         };
-        if (self.commit.virtual_fill.is_active() && self.virtual_window_changed())
+        if (self.commit.virtual_fill.is_active()
+            && ((!v.indexed && self.virtual_window_changed()) || self.wants_window(list_path, v)))
             || v.has_deferred_overscan_fill()
             || v.has_stale_extents()
             || v.is_restored_pending()
