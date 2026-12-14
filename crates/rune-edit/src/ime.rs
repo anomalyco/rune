@@ -142,6 +142,17 @@ pub(super) enum Effect<'a> {
 }
 
 impl Composition {
+    /// Wipes any active preedit buffer in place and returns to `Idle` without routing through
+    /// `ime::step`, so `TextEdit::drop` never pulls the full IME state machine into binaries that
+    /// never construct editable fields.
+    #[inline]
+    pub(super) fn clear_for_drop(&mut self) {
+        if let Self::Composing(state) = self {
+            crate::wipe(&mut state.text);
+            *self = Self::Idle;
+        }
+    }
+
     pub(super) fn preedit(&self) -> Option<(&str, Option<(usize, usize)>)> {
         match self {
             Composition::Idle => None,

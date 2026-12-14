@@ -379,7 +379,9 @@ impl Session {
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]
 pub(crate) struct Presenter {
-    session: Option<Rc<Session>>,
+    /// Type-erased `Rc<Session>` so dropping an unused `Presenter` never generates drop glue
+    /// referencing `Session`, `Phase`, or platform tracking handles (`popup_menu::macos::Tracking`).
+    session: Option<Box<dyn std::any::Any>>,
     wake: Option<Waker>,
 }
 
@@ -408,7 +410,14 @@ impl Presenter {
     }
 
     fn answer_core_impl(&mut self, rt: &mut crate::runtime::RuntimeCore, app: &mut dyn crate::runtime::AppDriver) -> bool {
-        let Some((picked, pointer)) = self.session.as_ref().and_then(|s| s.take_answer()) else { return false };
+        let Some((picked, pointer)) = self
+            .session
+            .as_ref()
+            .and_then(|s| s.downcast_ref::<Rc<Session>>())
+            .and_then(|s| s.take_answer())
+        else {
+            return false;
+        };
         self.session = None;
         if let Err(error) = rt.resolve_popup(app, picked.as_deref()) {
             eprintln!("rune: {error}");
@@ -466,7 +475,7 @@ impl Presenter {
                 let dark = rt.surface_dark();
                 let session = Rc::new(Session::default());
                 if host::show(window, show, dark, session.clone(), self.wake.clone()) {
-                    self.session = Some(session);
+                    self.session = Some(Box::new(session));
                     return true;
                 }
             }
@@ -514,7 +523,9 @@ impl Presenter {
     }
 
     fn stop_impl(&mut self) {
-        let Some(session) = self.session.take() else { return };
+        let Some(session) = self.session.take().and_then(|s| s.downcast::<Rc<Session>>().ok()) else {
+            return;
+        };
         if let Some(menu) = session.cancel() {
             host::stop(menu);
         }

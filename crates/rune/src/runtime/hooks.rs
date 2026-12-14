@@ -35,8 +35,12 @@ pub(crate) use edit::spell_refresh_user_replacements;
 pub(crate) use edit::edit;
 pub(crate) use edit::{
     a11y_edit_replace, a11y_edit_select, a11y_edit_set_value, a11y_field_display_misspelled,
-    a11y_field_display_misspelled_in_bands, a11y_split_lines_for_spelling,
-    a11y_split_lines_for_spelling_with, register_edit, spell_revision,
+    a11y_field_display_misspelled_in_bands, a11y_field_display_selection, a11y_field_select_bytes,
+    a11y_field_selection, a11y_focused_input_hash, a11y_hash_input_line_cache,
+    a11y_hash_input_node_print, a11y_hash_input_text, a11y_input_drawn_len, a11y_input_drawn_text,
+    a11y_input_focus_hash, a11y_input_props, a11y_long_field_build_lines_box,
+    a11y_long_field_lines_box_print, a11y_split_lines_for_spelling,
+    a11y_split_lines_for_spelling_with, a11y_uses_long_field, register_edit, spell_revision,
 };
 #[cfg_attr(
     any(target_arch = "wasm32", target_os = "ios", target_os = "android"),
@@ -47,8 +51,8 @@ pub(crate) use edit::{
     key_commands_from_macos_selectors, sync_ime,
 };
 pub(in crate::runtime) use edit::{
-    single_line_scroll, spell_misspelled_at, spell_pause_state_sig, spell_pause_tick,
-    spell_pause_waiting_for,
+    input_prep_flags, placeholder_measure_key, prepare_secure_input_text, single_line_scroll,
+    spell_misspelled_at, spell_pause_state_sig, spell_pause_tick, spell_pause_waiting_for,
 };
 #[cfg(test)]
 pub(crate) use grid::grid;

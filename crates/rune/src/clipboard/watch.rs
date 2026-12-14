@@ -16,17 +16,17 @@ pub(crate) use rune_transfer::clipboard::watch::{
 pub(crate) type OnClipboardChange<S> = fn(&mut S, &mut crate::Tx);
 
 #[cfg(not(target_arch = "wasm32"))]
-type WatchSubscribeFn = fn(Box<dyn Fn() + Send + Sync>) -> ClipboardSubscription;
+type WatchSubscribeFn = fn(Box<dyn Fn() + Send + Sync>) -> Box<dyn std::any::Any + Send>;
 
 #[cfg(not(target_arch = "wasm32"))]
 static CLIPBOARD_WATCH_HOOK: crate::runtime::hooks::HookSlot<WatchSubscribeFn> =
     crate::runtime::hooks::HookSlot::new();
 
 #[cfg(not(target_arch = "wasm32"))]
-fn subscribe_boxed(cb: Box<dyn Fn() + Send + Sync>) -> ClipboardSubscription {
+fn subscribe_boxed(cb: Box<dyn Fn() + Send + Sync>) -> Box<dyn std::any::Any + Send> {
     super::register_clipboard();
     super::ensure_host_hooks();
-    rune_transfer::clipboard::on_changed(cb)
+    Box::new(rune_transfer::clipboard::on_changed(cb))
 }
 
 /// Registers the OS clipboard-change watcher hook on first `on_changed` or
@@ -67,7 +67,9 @@ pub fn on_changed(callback: impl Fn() + Send + Sync + 'static) -> ClipboardSubsc
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]
 pub(crate) struct ClipboardWatch {
-    subscription: Option<ClipboardSubscription>,
+    /// Type-erased `ClipboardSubscription` so dropping an unused `ClipboardWatch` in binaries
+    /// without clipboard watchers never roots `ClipboardSubscription::drop` in `rune-transfer`.
+    subscription: Option<Box<dyn std::any::Any + Send>>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]

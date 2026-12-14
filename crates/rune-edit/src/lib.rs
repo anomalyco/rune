@@ -242,7 +242,7 @@ impl std::hash::Hash for TextEdit {
 impl Drop for TextEdit {
     fn drop(&mut self) {
         wipe(&mut self.text);
-        self.cancel_composition();
+        self.composition.clear_for_drop();
     }
 }
 

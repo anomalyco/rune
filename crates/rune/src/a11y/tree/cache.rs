@@ -19,7 +19,7 @@ mod skip;
 
 pub(super) use buf::SpokenCache;
 use buf::{CachedNode, WalkBuf, remap_slot};
-pub(super) use hash::{A11yGauge, target_cap};
+pub(super) use hash::{A11yGauge, input_focus_hash_impl, target_cap};
 use hash::{InhState, clear_cap, input_focus_hash, live_geom_hash, shrink_vec, vec_bytes};
 
 /// Minimum node/slot floor before 2x hysteresis or transient scratch release trims buffers.

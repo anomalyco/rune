@@ -355,14 +355,9 @@ pub(crate) fn action_fenced(
                 && split_id(sel.anchor.node) == (id, 0)
                 && split_id(sel.focus.node) == (id, 0)
             {
-                let (a, b) = if input.edit.has_display_transforms() {
-                    let disp = input.edit.display_plain();
-                    let at = |b: usize| disp.floor_char_boundary(b.min(disp.len()));
-                    (at(sel.anchor.character_index), at(sel.focus.character_index))
-                } else {
-                    let at = |b: usize| input.edit.display_index(input.edit.text.floor_char_boundary(b.min(input.edit.text.len())));
-                    (at(sel.anchor.character_index), at(sel.focus.character_index))
-                };
+                let Some((a, b)) = crate::runtime::hooks::a11y_field_select_bytes(
+                    input, sel.anchor.character_index, sel.focus.character_index,
+                ) else { return Err(SemanticActionRejection::Unsupported); };
                 host.queue_a11y(path.to_string(), A11yAct::Select(a, b), queued_fence);
                 return Ok(());
             }
@@ -749,6 +744,17 @@ pub(crate) fn edit_replace(
         return false;
     }
     edit(host, app, path, tx, move |e| e.paste(&value))
+}
+
+pub(crate) fn field_select_bytes_impl(input: &crate::el::InputSpec, anchor: usize, focus: usize) -> (usize, usize) {
+    if input.edit.has_display_transforms() {
+        let disp = input.edit.display_plain();
+        let at = |b: usize| disp.floor_char_boundary(b.min(disp.len()));
+        (at(anchor), at(focus))
+    } else {
+        let at = |b: usize| input.edit.display_index(input.edit.text.floor_char_boundary(b.min(input.edit.text.len())));
+        (at(anchor), at(focus))
+    }
 }
 
 pub(crate) fn edit_select(

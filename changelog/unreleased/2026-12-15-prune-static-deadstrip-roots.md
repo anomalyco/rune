@@ -1,0 +1,1 @@
+- Pruned remaining static dead-strip roots across `rune-render`, `rune-edit`, and `rune` so minimal apps without offscreen layers/blurs, global shortcuts, text inputs, file drops, clipboard watchers, or pop-up menus can dead-strip those subsystems under Thin LTO without changing behavior or public APIs.

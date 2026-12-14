@@ -30,10 +30,13 @@ mod spelling_tests;
 mod tests;
 mod uncopied;
 
-pub(crate) use line_cache::grid_sub_print;
+pub(crate) use line_cache::{grid_sub_print, hash_input_line_cache_impl};
 pub(in crate::a11y) use line_cache::{LineCache, text_sub_print};
 pub(in crate::a11y) use long_field::build_lines_box;
-pub(crate) use long_field::{lines_box_print, uses_long_field};
+pub(crate) use long_field::{
+    build_lines_box_impl, lines_box_print, lines_box_print_impl, uses_long_field,
+    uses_long_field_impl,
+};
 pub(super) use runs::{Line, byte_at, lines};
 pub(crate) use spelling::{
     field_display_misspelled, field_display_misspelled_in_bands, split_lines_for_spelling,
@@ -211,7 +214,7 @@ pub(super) fn text_nodes(view: SemanticView<'_>, i: usize, w: &Walk, out: &mut V
     let long_field = uses_long_field(view, i);
     let found = (!long_field && runs).then(|| node_lines_local(view, i)).flatten();
     if let Some((content, lines)) = found {
-        let sel = selection(view, i, &content, &lines);
+        let sel = crate::runtime::hooks::a11y_field_selection(view, i, &content, &lines);
         out.reserve(lines.len());
         let dr = view.drawn()[i];
         let base = [round(f64::from(dr[0]) + w.shift[0]), round(f64::from(dr[1]) + w.shift[1])];
@@ -308,16 +311,16 @@ pub(super) fn text_nodes(view: SemanticView<'_>, i: usize, w: &Walk, out: &mut V
         // selection in its value's bytes on the field itself, and one stable child container
         // (`lines_box_id`) holding its drawn visual lines so scrolling updates only that
         // container without rebuilding or copying the field's value.
-        if FIELD_SELECTION {
+        if FIELD_SELECTION && let Some((a, f)) = crate::runtime::hooks::a11y_field_display_selection(input, false) {
             let at = |character_index| TextPosition { node: element_id(n.id), character_index };
-            let (a, f) = (input.edit.display_index(input.edit.anchor), input.edit.display_index(input.edit.focus));
             out[me].1.set_text_selection(TextSelection { anchor: at(a), focus: at(f) });
         }
         out[me].1.push_child(lines_box_id(n.id));
-    } else if FIELD_SELECTION && let Some(input) = n.input.as_deref() && !input.edit.is_secure() {
-        let at = |character_index| TextPosition { node: element_id(n.id), character_index };
-        let (a, f) = (input.edit.display_index(input.edit.anchor), input.edit.display_index(input.edit.focus));
-        out[me].1.set_text_selection(TextSelection { anchor: at(a), focus: at(f) });
+    } else if FIELD_SELECTION && let Some(input) = n.input.as_deref() {
+        if let Some((a, f)) = crate::runtime::hooks::a11y_field_display_selection(input, true) {
+            let at = |character_index| TextPosition { node: element_id(n.id), character_index };
+            out[me].1.set_text_selection(TextSelection { anchor: at(a), focus: at(f) });
+        }
     }
     if spec.redacted { return; }
     let db = view.drawn_box(i);
@@ -503,9 +506,16 @@ fn drawn_text<'a>(view: SemanticView<'a>, i: usize) -> Option<Cow<'a, str>> {
     let n = &view.nodes()[i];
     if n.is_secure() { return None; }
     match n.input.as_deref() {
-        Some(input) if input.edit.preedit().is_none() && !input.edit.has_display_transforms() => Some(Cow::Borrowed(input.edit.text.as_str())),
-        Some(input) => Some(Cow::Owned(input.edit.display().0)),
+        Some(input) => crate::runtime::hooks::a11y_input_drawn_text(input),
         None => n.text_spec().map(|t| Cow::Borrowed(t.content_str())),
+    }
+}
+
+pub(crate) fn input_drawn_text_impl<'a>(input: &'a crate::el::InputSpec) -> Cow<'a, str> {
+    if input.edit.preedit().is_none() && !input.edit.has_display_transforms() {
+        Cow::Borrowed(input.edit.text.as_str())
+    } else {
+        Cow::Owned(input.edit.display().0)
     }
 }
 
@@ -513,17 +523,22 @@ fn drawn_len(view: SemanticView<'_>, i: usize) -> Option<usize> {
     let n = &view.nodes()[i];
     if n.is_secure() { return None; }
     match n.input.as_deref() {
-        Some(input) if input.edit.has_display_transforms() => {
-            n.text_spec().map(|t| t.display_str(Some(input)).len()).or_else(|| Some(input.edit.display().0.len()))
-        }
-        Some(input) => match input.edit.preedit() {
+        Some(input) => crate::runtime::hooks::a11y_input_drawn_len(n.text_spec(), input),
+        None => n.text_spec().map(|t| t.content_str().len()),
+    }
+}
+
+pub(crate) fn input_drawn_len_impl(spec: Option<&TextSpec>, input: &crate::el::InputSpec) -> Option<usize> {
+    if input.edit.has_display_transforms() {
+        spec.map(|t| t.display_str(Some(input)).len()).or_else(|| Some(input.edit.display().0.len()))
+    } else {
+        match input.edit.preedit() {
             None => Some(input.edit.text.len()),
             Some((pre, _)) => {
                 let (a, b) = input.edit.range();
                 Some(input.edit.text.len().saturating_sub(b.saturating_sub(a)) + pre.len())
             }
-        },
-        None => n.text_spec().map(|t| t.content_str().len()),
+        }
     }
 }
 
@@ -699,8 +714,18 @@ fn node_lines_with<'a>(view: SemanticView<'a>, i: usize, local: bool) -> Option<
     Some((content, lines))
 }
 
+pub(crate) fn field_display_selection_impl(
+    input: &crate::el::InputSpec,
+    check_secure: bool,
+) -> Option<(usize, usize)> {
+    if check_secure && input.edit.is_secure() {
+        return None;
+    }
+    Some((input.edit.display_index(input.edit.anchor), input.edit.display_index(input.edit.focus)))
+}
+
 /// A field's caret or selection, in its lines.
-fn selection(view: SemanticView<'_>, i: usize, content: &str, lines: &[Line]) -> Option<TextSelection> {
+pub(crate) fn field_selection_impl(view: SemanticView<'_>, i: usize, content: &str, lines: &[Line]) -> Option<TextSelection> {
     let n = &view.nodes()[i];
     if n.is_secure() { return None; }
     let input = n.input.as_deref()?;
@@ -750,7 +775,12 @@ pub(crate) fn caret_active_descendant(view: SemanticView<'_>, host: usize) -> Op
 }
 
 /// The value and state a text field adds to its node.
+#[inline]
 pub(super) fn input_props(view: SemanticView<'_>, i: usize, input: &crate::el::InputSpec, node: &mut AkNode) {
+    crate::runtime::hooks::a11y_input_props(view, i, input, node);
+}
+
+pub(crate) fn input_props_impl(view: SemanticView<'_>, i: usize, input: &crate::el::InputSpec, node: &mut AkNode) {
     let n = &view.nodes()[i];
     if !input.placeholder.is_empty() { node.set_placeholder(input.placeholder.as_str()); }
     if !n.is_secure() {
