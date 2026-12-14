@@ -800,8 +800,8 @@ fn promoting_to_512k_consolidates_stepping_stones_without_alternating_frame_chur
 
 #[test]
 fn trim_oversized_drops_final_idle_chunk_when_shared_textures_enabled() {
-    let Some((device, queue)) = crate::tests::device() else { return };
-    let st = Staging::new(device.clone(), queue.clone());
+    let Some((device, queue)) = crate::tests::gpu() else { return };
+    let st = crate::Staging::new(&device, &queue);
     let buf = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("shared_trim_zero_chunk"),
         size: CHUNK,
