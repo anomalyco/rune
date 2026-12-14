@@ -122,7 +122,18 @@ impl tracks::MotionState {
         let old = std::mem::replace(&mut self.matched, current);
         // Under Reduce Motion the old one exits and the new one enters, each by its own
         // transition (a crossfade in place) and with the parents it leaves or enters with.
-        if instant || tx.commit.lands() || reduced_motion { return; }
+        if instant || tx.commit.lands() { return; }
+        if reduced_motion {
+            for (key, from) in old.into_iter().rev() {
+                if let Some(i) = matched_arrival_index(&by_id, &key, from, nodes, tree, scene) {
+                    let token = matched_flight_anim(&nodes[i], tx).token;
+                    if token != 0 {
+                        scene.bind_reduced_match_completion(nodes[i].id, token);
+                    }
+                }
+            }
+            return;
+        }
         // While both trees are available, a pending input launch whose source left with a paired
         // element moves its placeholder receiver to the arriving input (committing at takeoff), and
         // an already-airborne launch whose bubble stays live carries its guard across card re-matches.
@@ -179,13 +190,7 @@ impl tracks::MotionState {
                 None
             };
             let row = built.get(&from).and_then(|&k| paint.row_dy.get(k)).copied().unwrap_or(0.0);
-            let flight_anim: Anim = nodes[i]
-                .matched_motion
-                .as_deref()
-                .copied()
-                .or_else(|| tx.motion.map(MotionSource::anim))
-                .or_else(|| nodes[i].matched.as_ref().and_then(|m| m.1).map(Anim::from))
-                .unwrap_or_else(|| Anim::from(crate::tok::motion::REFLOW));
+            let flight_anim = matched_flight_anim(&nodes[i], tx);
             let rest_fill = tree.nodes[from_i].vis.fill;
             let fill = if scene.store().is_animating(from, P_FILL) { scene.get(from, P_FILL).unwrap_or(rest_fill) } else { rest_fill };
             let opacity = scene.get(from, prop::OPACITY);
@@ -255,11 +260,11 @@ impl tracks::MotionState {
             let live = |p: crate::live::Property| nodes[i].live.iter().any(|b| b.property == p);
             if fill != nodes[i].vis.fill && !live(crate::live::Property::Fill) {
                 scene.set(to, P_FILL, fill);
-                scene.animate(to, P_FILL, nodes[i].vis.fill, flight_anim);
+                scene.animate(to, P_FILL, nodes[i].vis.fill, Anim { token: 0, ..flight_anim });
             }
             if let Some(o) = opacity.filter(|&o| o != nodes[i].vis.opacity) && !live(crate::live::Property::Opacity) {
                 scene.set(to, prop::OPACITY, o);
-                scene.animate(to, prop::OPACITY, nodes[i].vis.opacity, flight_anim);
+                scene.animate(to, prop::OPACITY, nodes[i].vis.opacity, Anim { token: 0, ..flight_anim });
             }
             // Its content mounted with it and flies as part of what was seen, so none of it fades
             // in on its own (each fresh level under a present parent otherwise would).
@@ -757,6 +762,15 @@ fn keyed_path(nodes: &[Node], ancestor: usize, node: usize) -> Vec<Option<&str>>
     }
     keys.reverse();
     keys
+}
+
+fn matched_flight_anim(node: &Node, tx: &Tx) -> Anim {
+    node.matched_motion
+        .as_deref()
+        .copied()
+        .or_else(|| tx.motion.map(MotionSource::anim))
+        .or_else(|| node.matched.as_ref().and_then(|m| m.1).map(Anim::from))
+        .unwrap_or_else(|| Anim::from(crate::tok::motion::REFLOW))
 }
 
 #[cfg(test)]

@@ -244,6 +244,11 @@ impl Renderer {
             &self, device: &wgpu::Device, queue: &wgpu::Queue, atlas: &Atlas
         ) -> FillDrift;
         #[doc(hidden)]
+        #[cfg(not(target_arch = "wasm32"))]
+        core pub fn fill_drift_with_text(
+            &self, device: &wgpu::Device, queue: &wgpu::Queue, text: &crate::text::TextSystem
+        ) -> FillDrift;
+        #[doc(hidden)]
         core pub fn make_backdrop_blur(&self, device: &wgpu::Device);
         #[doc(hidden)]
         core pub fn make_blur_atlas(&self, device: &wgpu::Device);

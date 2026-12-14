@@ -26,7 +26,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use objc2::rc::autoreleasepool;
 use objc2_metal::MTLLibrary;
-use parking_lot::RwLock;
+use rune_core::sync::RwLock;
 
 use crate::BuiltinMetalFunction;
 use crate::builtin_lib::{self, BuiltinLibEvent, BuiltinLibPhase};
@@ -103,13 +103,13 @@ fn enabled() -> bool {
     })
 }
 
-fn short(hash: &blake3::Hash) -> String {
+fn short(hash: &rune_core::blake3::Hash) -> String {
     hash.to_hex()[..32].to_string()
 }
 
 /// Whether `source` is a built-in shader's WGSL in the core table or any registered crate-local
 /// precompiled library.
-pub(super) fn known(source: &blake3::Hash) -> bool {
+pub(super) fn known(source: &rune_core::blake3::Hash) -> bool {
     if !enabled() {
         return false;
     }
@@ -167,7 +167,7 @@ pub(super) fn lookup_key(key: &str) -> Option<(usize, &'static [u8], BuiltinMeta
 }
 
 #[cfg(test)]
-pub(super) fn short_hash(hash: &blake3::Hash) -> String {
+pub(super) fn short_hash(hash: &rune_core::blake3::Hash) -> String {
     short(hash)
 }
 
@@ -177,7 +177,7 @@ pub(super) fn key(
     resources: &EntryPointResources,
     points: bool,
 ) -> String {
-    let mut hasher = blake3::Hasher::new();
+    let mut hasher = rune_core::blake3::Hasher::new();
     hasher.update(ir.hash.as_bytes());
     let Point {
         kind,
@@ -345,7 +345,7 @@ pub(super) fn capture(
         msl.workgroup_memory.iter().map(|n| n.to_string()).collect();
     let [x, y, z] = msl.workgroup;
     // Pipelines whose MSL is the same share one function.
-    let space = format!("m{}", short(&blake3::hash(body.as_bytes())));
+    let space = format!("m{}", short(&rune_core::blake3::hash(body.as_bytes())));
     let source = short(&ir.hash);
     let write = |name: String, text: String| {
         std::fs::write(dir.join(name), text).expect("RUNE_METAL_CAPTURE: write")

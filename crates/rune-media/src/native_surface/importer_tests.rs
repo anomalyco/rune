@@ -602,7 +602,7 @@ pub(super) fn headless_wgpu_with_16bit_norm() -> Option<(wgpu::Device, wgpu::Que
             .using_resolution(adapter_limits.clone())
             .using_alignment(adapter_limits)
     };
-    pollster::block_on(pick.adapter.request_device(&wgpu::DeviceDescriptor {
+    rune_core::task::block_on(pick.adapter.request_device(&wgpu::DeviceDescriptor {
         label: Some("rune-media-p010-test"),
         required_features,
         required_limits,

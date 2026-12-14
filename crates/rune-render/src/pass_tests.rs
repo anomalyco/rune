@@ -159,7 +159,7 @@ fn owned_pass_tracks_render_state_resets_on_deref_mut_and_seeds_on_split() {
     let limits = wgpu::Limits::downlevel_defaults()
         .using_resolution(pick.adapter.limits())
         .using_alignment(pick.adapter.limits());
-    let Ok((device, _queue)) = pollster::block_on(pick.adapter.request_device(&wgpu::DeviceDescriptor {
+    let Ok((device, _queue)) = rune_core::task::block_on(pick.adapter.request_device(&wgpu::DeviceDescriptor {
         label: Some("rune-render-pass-tests"),
         required_features: rune_gpu::backend::free_features(&pick.adapter),
         required_limits: limits,

@@ -318,9 +318,9 @@ fn pooled_render_pass_descriptor_resets_all_objc_attachments_and_releases_target
     use super::device::MetalDevice;
     use super::resource::{MetalTexture, MetalView};
 
-    let adapter = pollster::block_on(super::instance().request_adapter(&Default::default())).unwrap();
+    let adapter = rune_core::task::block_on(super::instance().request_adapter(&Default::default())).unwrap();
     let ts_feature = adapter.features() & wgpu::Features::TIMESTAMP_QUERY;
-    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+    let (device, queue) = rune_core::task::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         required_features: ts_feature,
         ..Default::default()
     }))
