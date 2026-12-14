@@ -280,3 +280,271 @@ fn empty_and_single_line_columns_do_not_panic() {
     assert_eq!(squeezed.col_width, 0.0);
     assert!(TextFlow::Columns(&squeezed).height().is_finite());
 }
+
+#[test]
+fn text_columns_normalizes_orphans_widows_and_hash_bits() {
+    assert_eq!(TextColumns::SINGLE.orphan_lines(), 1);
+    assert_eq!(TextColumns::SINGLE.widow_lines(), 1);
+    assert_eq!(TextColumns::SINGLE.hash_bits(), (1, 0, 0, 1, 1));
+
+    // Single-column configs ignore orphans/widows and stay normalized to SINGLE.
+    assert_eq!(TextColumns::new(0, 24.0).orphans(3).widows(4), TextColumns::SINGLE);
+    assert_eq!(TextColumns::new(1, 24.0).orphans(3).widows(4), TextColumns::SINGLE);
+    assert_eq!(TextColumns::SINGLE.orphans(2).widows(2), TextColumns::SINGLE);
+
+    // Zero clamps to 1 on active configs.
+    let base = TextColumns::new(2, 16.0);
+    assert_eq!(base.orphan_lines(), 1);
+    assert_eq!(base.widow_lines(), 1);
+    assert_eq!(base.orphans(0).orphan_lines(), 1);
+    assert_eq!(base.widows(0).widow_lines(), 1);
+    assert_eq!(base.orphans(0).widows(0), base);
+    assert_eq!(base.orphans(0).widows(0).hash_bits(), base.hash_bits());
+
+    // Distinct orphans/widows values produce distinct hash_bits.
+    let with_o = base.orphans(2);
+    let with_w = base.widows(2);
+    let with_both = base.orphans(2).widows(3);
+    assert_eq!(with_o.orphan_lines(), 2);
+    assert_eq!(with_o.widow_lines(), 1);
+    assert_eq!(with_w.orphan_lines(), 1);
+    assert_eq!(with_w.widow_lines(), 2);
+    assert_eq!(with_both.orphan_lines(), 2);
+    assert_eq!(with_both.widow_lines(), 3);
+    assert_ne!(with_o.hash_bits(), base.hash_bits());
+    assert_ne!(with_w.hash_bits(), base.hash_bits());
+    assert_ne!(with_o.hash_bits(), with_w.hash_bits());
+    assert_ne!(with_both.hash_bits(), with_o.hash_bits());
+    assert_ne!(with_both.hash_bits(), with_w.hash_bits());
+}
+
+#[test]
+fn orphans_and_widows_one_match_default_partitions_bit_for_bit() {
+    let bounds: Vec<(f32, f32)> = (0..11).map(|i| (i as f32 * 20.0, (i + 1) as f32 * 20.0)).collect();
+    let para = vec![
+        (0, 3), (0, 3), (0, 3),
+        (3, 7), (3, 7), (3, 7), (3, 7),
+        (7, 11), (7, 11), (7, 11), (7, 11),
+    ];
+    for count in 1..=4 {
+        assert_eq!(
+            partition_balanced(&bounds, count),
+            partition_balanced_constrained(&bounds, &para, count, 1, 1),
+            "balanced parity for {count} columns"
+        );
+        for cap in [None, Some(40.0), Some(60.0), Some(100.0)] {
+            assert_eq!(
+                partition_sequential(&bounds, count, cap),
+                partition_sequential_constrained(&bounds, &para, count, cap, 1, 1),
+                "sequential parity for {count} columns at cap={cap:?}"
+            );
+        }
+    }
+
+    let mut ts = TextSystem::default();
+    let text = format!("{PROSE}\n{PROSE}");
+    for count in 1..=4 {
+        for policy in [ColumnPolicy::Balanced, ColumnPolicy::Sequential] {
+            let cap = (policy == ColumnPolicy::Sequential).then_some(80.0);
+            let default_cfg = TextColumns::new(count, 16.0).policy(policy);
+            let explicit_cfg = default_cfg.orphans(1).widows(1);
+            let a = ts.layout_columns(&text, &[], body(), 1.0, Some(640.0), cap, default_cfg, RichLayoutOptions::new());
+            let b = ts.layout_columns(&text, &[], body(), 1.0, Some(640.0), cap, explicit_cfg, RichLayoutOptions::new());
+            assert_eq!(a.columns, b.columns, "layout parity for {count} cols ({policy:?})");
+        }
+    }
+}
+
+#[test]
+fn constrained_partitions_enforce_orphans_widows_and_degrade_gracefully() {
+    let lines = |n: usize| -> Vec<(f32, f32)> {
+        (0..n).map(|i| (i as f32 * 20.0, (i + 1) as f32 * 20.0)).collect()
+    };
+
+    // Two paragraphs: [0..2] (2 lines) + [2..5] (3 lines).
+    let two_para = vec![(0, 2), (0, 2), (2, 5), (2, 5), (2, 5)];
+    let b5 = lines(5);
+    // Unconstrained balanced front-loads 3 + 2, stranding 1 line of para 1 at bottom of col 0.
+    assert_eq!(partition_balanced(&b5, 2), vec![0..3, 3..5]);
+    // orphans(2) pushes para 1's first line to col 1 so para 1 starts cleanly in col 1.
+    assert_eq!(partition_balanced_constrained(&b5, &two_para, 2, 2, 1), vec![0..2, 2..5]);
+    // Sequential at 60px (3 lines) would take 0..3; orphans(2) pushes line 2 to col 1.
+    assert_eq!(partition_sequential(&b5, 2, Some(60.0)), vec![0..3, 3..5]);
+    assert_eq!(
+        partition_sequential_constrained(&b5, &two_para, 2, Some(60.0), 2, 1),
+        vec![0..2, 2..5]
+    );
+
+    // Single 5-line paragraph: widows(2) in Sequential at 80px (4 lines) pulls line 3 into col 1.
+    let one_para5 = vec![(0, 5); 5];
+    assert_eq!(partition_sequential(&b5, 2, Some(80.0)), vec![0..4, 4..5]);
+    assert_eq!(
+        partition_sequential_constrained(&b5, &one_para5, 2, Some(80.0), 1, 2),
+        vec![0..3, 3..5]
+    );
+    // Balanced with widows(3) pulls line 2 into col 1 so col 1 starts with 3 lines.
+    assert_eq!(
+        partition_balanced_constrained(&b5, &one_para5, 2, 1, 3),
+        vec![0..2, 2..5]
+    );
+
+    // Single 3-line paragraph under orphans(2) + widows(2):
+    // Balanced keeps the 3-line paragraph whole when room permits.
+    let b3 = lines(3);
+    let one_para3 = vec![(0, 3); 3];
+    assert_eq!(
+        partition_balanced_constrained(&b3, &one_para3, 2, 2, 2),
+        vec![0..3]
+    );
+    // Sequential under tight 40px (2 lines) falls back to orphans-first (0..2, 2..3), never empty.
+    assert_eq!(
+        partition_sequential_constrained(&b3, &one_para3, 2, Some(40.0), 2, 2),
+        vec![0..2, 2..3]
+    );
+    // Sequential under ultra-tight 20px (1 line) falls back to max_end (0..1, 1..3), never empty.
+    assert_eq!(
+        partition_sequential_constrained(&b3, &one_para3, 2, Some(20.0), 2, 2),
+        vec![0..1, 1..3]
+    );
+}
+
+#[test]
+fn layout_columns_orphans_widows_and_hit_testing_across_adjusted_breaks() {
+    use parley::layout::Affinity;
+
+    let mut ts = TextSystem::default();
+    let p0 = "Alpha beta gamma delta epsilon zeta eta theta.";
+    let multi = format!("{p0}\n{PROSE} {PROSE}");
+
+    // Shape once at col_w = 150px (max_width = 320, gap = 20, count = 2) to read exact paragraph bounds.
+    let base_cfg = TextColumns::new(2, 20.0);
+    let base = ts.layout_columns(&multi, &[], body(), 1.0, Some(320.0), None, base_cfg, RichLayoutOptions::new());
+    let para = paragraph_bounds(&base.layout, base.layout.len());
+    let n0 = para[0].1;
+    assert!(n0 >= 2, "expected first paragraph to wrap to >= 2 lines, got {n0}");
+    let clamped = 2 * n0 + 1;
+    assert!(base.layout.len() >= clamped, "expected enough lines for clamped test");
+
+    // 1. Balanced orphans(2): clamped to 2*n0 + 1 lines, unconstrained splits at n0 + 1 (1 orphan
+    //    line of para 1 in col 0); orphans(2) moves the break to the paragraph boundary n0.
+    let bal_default = ColumnLayout::build_clamped(base.layout.clone(), base_cfg, 1.0, Some(320.0), None, clamped);
+    assert_eq!(bal_default.columns[0].lines, 0..(n0 + 1));
+    assert_eq!(bal_default.columns[1].lines, (n0 + 1)..clamped);
+
+    let bal_orphans = ColumnLayout::build_clamped(
+        base.layout.clone(),
+        base_cfg.orphans(2),
+        1.0,
+        Some(320.0),
+        None,
+        clamped,
+    );
+    assert_eq!(bal_orphans.column_count(), 2);
+    assert_eq!(bal_orphans.columns[0].lines, 0..n0);
+    assert_eq!(bal_orphans.columns[1].lines, n0..clamped);
+
+    // 2. Sequential orphans(2): cap exactly fits n0 + 1 lines; orphans(2) pushes line n0 to col 1.
+    let top0 = base.layout.get(0).unwrap().metrics().block_min_coord;
+    let bot_n0 = base.layout.get(n0).unwrap().metrics().block_max_coord;
+    let orphan_cap = bot_n0 - top0;
+    let seq_cfg = base_cfg.policy(ColumnPolicy::Sequential);
+    let seq_default = ColumnLayout::build_clamped(base.layout.clone(), seq_cfg, 1.0, Some(320.0), Some(orphan_cap), clamped);
+    assert_eq!(seq_default.columns[0].lines, 0..(n0 + 1));
+
+    let seq_orphans = ColumnLayout::build_clamped(
+        base.layout.clone(),
+        seq_cfg.orphans(2),
+        1.0,
+        Some(320.0),
+        Some(orphan_cap),
+        clamped,
+    );
+    assert_eq!(seq_orphans.column_count(), 2);
+    assert_eq!(seq_orphans.columns[0].lines, 0..n0);
+    assert_eq!(seq_orphans.columns[1].lines, n0..clamped);
+
+    // 3. Sequential widows(2) on a single wrapped paragraph: cap leaving 1 widow line pulls a line
+    //    into col 1 so col 1 starts with 2 lines.
+    let single = ts.layout_columns(PROSE, &[], body(), 1.0, Some(320.0), None, base_cfg, RichLayoutOptions::new());
+    let total = single.layout.len();
+    assert!(total >= 4, "expected PROSE to wrap to >= 4 lines, got {total}");
+    let s_top = single.layout.get(0).unwrap().metrics().block_min_coord;
+    let s_bot = single.layout.get(total - 2).unwrap().metrics().block_max_coord;
+    let widow_cap = s_bot - s_top;
+    let seq_widow_default = ColumnLayout::build(single.layout.clone(), seq_cfg, 1.0, Some(320.0), Some(widow_cap));
+    assert_eq!(seq_widow_default.columns[0].lines, 0..(total - 1));
+    assert_eq!(seq_widow_default.columns[1].lines, (total - 1)..total);
+
+    let seq_widow = ColumnLayout::build(single.layout.clone(), seq_cfg.widows(2), 1.0, Some(320.0), Some(widow_cap));
+    assert_eq!(seq_widow.column_count(), 2);
+    assert_eq!(seq_widow.columns[0].lines, 0..(total - 2));
+    assert_eq!(seq_widow.columns[1].lines, (total - 2)..total);
+
+    // 4. 3-line paragraph under orphans(2).widows(2): stays whole in Balanced and degrades cleanly
+    //    without empty columns under tight Sequential max_height.
+    let keep3_bal = ColumnLayout::build_clamped(
+        single.layout.clone(),
+        base_cfg.orphans(2).widows(2),
+        1.0,
+        Some(320.0),
+        None,
+        3,
+    );
+    assert_eq!(keep3_bal.column_count(), 1);
+    assert_eq!(keep3_bal.columns[0].lines, 0..3);
+
+    let tight_cap = single.layout.get(1).unwrap().metrics().block_max_coord - s_top;
+    let keep3_seq = ColumnLayout::build_clamped(
+        single.layout.clone(),
+        seq_cfg.orphans(2).widows(2),
+        1.0,
+        Some(320.0),
+        Some(tight_cap),
+        3,
+    );
+    assert_eq!(keep3_seq.column_count(), 2);
+    assert_eq!(keep3_seq.columns[0].lines, 0..2);
+    assert_eq!(keep3_seq.columns[1].lines, 2..3);
+
+    // 5. column_for_byte, hit-testing, and range_boxes remain continuous across adjusted breaks.
+    for (label, cl, src) in [
+        ("orphans-adjusted", &bal_orphans, multi.as_str()),
+        ("widows-adjusted", &seq_widow, PROSE),
+    ] {
+        let c0 = &cl.columns[0];
+        let c1 = &cl.columns[1];
+        assert_eq!(c0.lines.end, c1.lines.start, "{label}: contiguous lines");
+        assert_eq!(c0.byte_range.end, c1.byte_range.start, "{label}: contiguous bytes");
+        let break_byte = c1.byte_range.start;
+
+        for b in c0.byte_range.start..c0.byte_range.end {
+            if src.is_char_boundary(b) {
+                let col = cl.column_for_byte(b, Affinity::Downstream).expect("col 0 byte");
+                assert_eq!(col.lines, c0.lines, "{label}: byte {b} should resolve to col 0");
+            }
+        }
+        for b in c1.byte_range.start..c1.byte_range.end {
+            if src.is_char_boundary(b) {
+                let col = cl.column_for_byte(b, Affinity::Downstream).expect("col 1 byte");
+                assert_eq!(col.lines, c1.lines, "{label}: byte {b} should resolve to col 1");
+            }
+        }
+
+        let flow = TextFlow::Columns(cl);
+        assert!(flow.hit(c0.x + 12.0, 10.0).index < break_byte, "{label}: col 0 hit");
+        assert!(flow.hit(c1.x + 12.0, 10.0).index >= break_byte, "{label}: col 1 hit");
+
+        let a = break_byte.saturating_sub(8);
+        let b = (break_byte + 8).min(c1.byte_range.end);
+        let boxes = flow.range_boxes(a, b, false);
+        let gutter_lo = c0.x + c0.col_width;
+        let gutter_hi = c1.x;
+        let in_c0 = boxes.iter().filter(|(bb, _)| (bb.x1 as f32) <= gutter_lo + 0.5).count();
+        let in_c1 = boxes.iter().filter(|(bb, _)| (bb.x0 as f32) >= gutter_hi - 0.5).count();
+        assert!(in_c0 >= 1 && in_c1 >= 1, "{label}: expected boxes in both columns: {boxes:?}");
+        for (bb, _) in &boxes {
+            let bridges = (bb.x0 as f32) < gutter_lo - 0.5 && (bb.x1 as f32) > gutter_hi + 0.5;
+            assert!(!bridges, "{label}: range box bridged gutter: {bb:?}");
+        }
+    }
+}

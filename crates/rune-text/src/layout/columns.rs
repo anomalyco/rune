@@ -33,13 +33,16 @@ pub enum ColumnPolicy {
     Sequential,
 }
 
-/// Multi-column text flow configuration: column count, horizontal gutter in logical points, and
-/// breaking [`ColumnPolicy`]. A `count <= 1` disables multi-column flow (single-column).
+/// Multi-column text flow configuration: column count, horizontal gutter in logical points,
+/// breaking [`ColumnPolicy`], and minimum [`orphans`](Self::orphans) / [`widows`](Self::widows)
+/// line constraints. A `count <= 1` disables multi-column flow (single-column).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TextColumns {
     count: u16,
     gap: f32,
     policy: ColumnPolicy,
+    orphans: u16,
+    widows: u16,
 }
 
 impl Default for TextColumns {
@@ -52,16 +55,19 @@ impl Default for TextColumns {
 impl Eq for TextColumns {}
 
 impl TextColumns {
-    /// Single-column default (`count = 1`, `gap = 0.0`, [`ColumnPolicy::Balanced`]).
+    /// Single-column default (`count = 1`, `gap = 0.0`, [`ColumnPolicy::Balanced`],
+    /// `orphans = 1`, `widows = 1`).
     pub const SINGLE: Self = Self {
         count: 1,
         gap: 0.0,
         policy: ColumnPolicy::Balanced,
+        orphans: 1,
+        widows: 1,
     };
 
     /// Creates a balanced multi-column configuration with `count` columns separated by `gap`
     /// logical points. `count <= 1` produces single-column flow; non-finite or negative `gap`
-    /// clamps to `0.0`.
+    /// clamps to `0.0`. Both `orphans` and `widows` default to `1` (unconstrained).
     #[inline]
     pub fn new(count: usize, gap: f32) -> Self {
         let count = count.clamp(1, u16::MAX as usize) as u16;
@@ -74,6 +80,8 @@ impl TextColumns {
             count,
             gap,
             policy: ColumnPolicy::Balanced,
+            orphans: 1,
+            widows: 1,
         }
     }
 
@@ -82,6 +90,28 @@ impl TextColumns {
     pub fn policy(mut self, policy: ColumnPolicy) -> Self {
         if self.count > 1 {
             self.policy = policy;
+        }
+        self
+    }
+
+    /// Sets the minimum number of lines of a paragraph that must remain at the bottom of a column
+    /// before a column break (CSS `orphans`). Values of `0` clamp to `1`; ignored when
+    /// `count <= 1` so single-column flow stays normalized to [`Self::SINGLE`].
+    #[inline]
+    pub fn orphans(mut self, min_lines: u16) -> Self {
+        if self.count > 1 {
+            self.orphans = min_lines.max(1);
+        }
+        self
+    }
+
+    /// Sets the minimum number of lines of a paragraph that must appear at the top of the next
+    /// column after a column break (CSS `widows`). Values of `0` clamp to `1`; ignored when
+    /// `count <= 1` so single-column flow stays normalized to [`Self::SINGLE`].
+    #[inline]
+    pub fn widows(mut self, min_lines: u16) -> Self {
+        if self.count > 1 {
+            self.widows = min_lines.max(1);
         }
         self
     }
@@ -104,25 +134,38 @@ impl TextColumns {
         self.policy
     }
 
+    /// Minimum lines of a paragraph kept at the bottom of a column before a break (`>= 1`).
+    #[inline]
+    pub const fn orphan_lines(self) -> u16 {
+        self.orphans
+    }
+
+    /// Minimum lines of a paragraph kept at the top of a column after a break (`>= 1`).
+    #[inline]
+    pub const fn widow_lines(self) -> u16 {
+        self.widows
+    }
+
     /// Whether multi-column flow is enabled (`count > 1`).
     #[inline]
     pub const fn is_active(self) -> bool {
         self.count > 1
     }
 
-    /// Canonical `(count, gap_bits, policy_tag)` tuple for deterministic hashing and comparison.
+    /// Canonical `(count, gap_bits, policy_tag, orphans, widows)` tuple for deterministic hashing
+    /// and comparison.
     #[doc(hidden)]
     #[inline]
-    pub fn hash_bits(self) -> (u16, u32, u8) {
+    pub fn hash_bits(self) -> (u16, u32, u8, u16, u16) {
         if !self.is_active() {
-            return (1, 0, 0);
+            return (1, 0, 0, 1, 1);
         }
         let gap_bits = if self.gap == 0.0 { 0 } else { self.gap.to_bits() };
         let tag = match self.policy {
             ColumnPolicy::Balanced => 0,
             ColumnPolicy::Sequential => 1,
         };
-        (self.count, gap_bits, tag)
+        (self.count, gap_bits, tag, self.orphans, self.widows)
     }
 }
 
@@ -223,14 +266,26 @@ impl ColumnLayout {
                 bounds.push((m.block_min_coord, m.block_max_coord.max(m.block_min_coord)));
             }
         }
+        let orphans = usize::from(config.orphan_lines());
+        let widows = usize::from(config.widow_lines());
         let ranges = if bounds.is_empty() {
             Vec::new()
         } else if count <= 1 || bounds.len() <= 1 {
             Vec::from([0..bounds.len()])
-        } else {
+        } else if orphans <= 1 && widows <= 1 {
             match config.column_policy() {
                 ColumnPolicy::Balanced => partition_balanced(&bounds, count),
                 ColumnPolicy::Sequential => partition_sequential(&bounds, count, max_height),
+            }
+        } else {
+            let para = paragraph_bounds(&layout, line_count);
+            match config.column_policy() {
+                ColumnPolicy::Balanced => {
+                    partition_balanced_constrained(&bounds, &para, count, orphans, widows)
+                }
+                ColumnPolicy::Sequential => partition_sequential_constrained(
+                    &bounds, &para, count, max_height, orphans, widows,
+                ),
             }
         };
         let rtl = layout.is_rtl();
@@ -448,6 +503,187 @@ fn partition_balanced(bounds: &[(f32, f32)], count: usize) -> Vec<Range<usize>> 
         while end < len && span_height(bounds, start, end + 1) <= best {
             end += 1;
         }
+        out.push(start..end);
+        start = end;
+    }
+    out
+}
+
+/// Maps each visual line in `0..line_count` to its enclosing paragraph range `(p_start, p_end)`
+/// using [`parley::BreakReason::Explicit`] to identify paragraph ends.
+fn paragraph_bounds(layout: &Layout<Ink>, line_count: usize) -> Vec<(usize, usize)> {
+    let mut explicit = Vec::with_capacity(line_count);
+    for li in 0..line_count {
+        if let Some(line) = layout.get(li) {
+            explicit.push(line.break_reason() == parley::BreakReason::Explicit);
+        }
+    }
+    let len = explicit.len();
+    let mut para = vec![(0usize, 0usize); len];
+    let mut p_start = 0usize;
+    while p_start < len {
+        let mut p_end = p_start + 1;
+        while p_end < len && !explicit[p_end - 1] {
+            p_end += 1;
+        }
+        para[p_start..p_end].fill((p_start, p_end));
+        p_start = p_end;
+    }
+    para
+}
+
+#[inline]
+fn break_satisfies_orphans(para: &[(usize, usize)], start: usize, k: usize, orphans: usize) -> bool {
+    let (p_start, _) = para[k];
+    k == p_start || k - p_start.max(start) >= orphans
+}
+
+#[inline]
+fn break_is_valid(
+    para: &[(usize, usize)],
+    start: usize,
+    k: usize,
+    orphans: usize,
+    widows: usize,
+) -> bool {
+    let (p_start, p_end) = para[k];
+    k == p_start || (k - p_start.max(start) >= orphans && p_end - k >= widows)
+}
+
+fn find_valid_break(
+    para: &[(usize, usize)],
+    start: usize,
+    max_end: usize,
+    orphans: usize,
+    widows: usize,
+) -> Option<usize> {
+    (start + 1..=max_end)
+        .rev()
+        .find(|&k| break_is_valid(para, start, k, orphans, widows))
+}
+
+fn fallback_break(
+    para: &[(usize, usize)],
+    start: usize,
+    max_end: usize,
+    orphans: usize,
+) -> usize {
+    (start + 1..=max_end)
+        .rev()
+        .find(|&k| break_satisfies_orphans(para, start, k, orphans))
+        .unwrap_or(max_end)
+}
+
+fn partition_sequential_constrained(
+    bounds: &[(f32, f32)],
+    para: &[(usize, usize)],
+    count: usize,
+    max_height: Option<f32>,
+    orphans: usize,
+    widows: usize,
+) -> Vec<Range<usize>> {
+    let len = bounds.len();
+    let Some(cap) = max_height.filter(|h| h.is_finite()) else {
+        return Vec::from([0..len]);
+    };
+    let limit = f64::from(cap.max(0.0)) + SEQUENTIAL_SLACK_PX;
+    let mut start = 0usize;
+    let mut out = Vec::with_capacity(count.min(len));
+    for col in 0..count {
+        if start >= len {
+            break;
+        }
+        if col + 1 == count {
+            out.push(start..len);
+            break;
+        }
+        let mut max_end = start + 1;
+        while max_end < len && span_height(bounds, start, max_end + 1) <= limit {
+            max_end += 1;
+        }
+        let end = if max_end >= len {
+            len
+        } else {
+            find_valid_break(para, start, max_end, orphans, widows)
+                .unwrap_or_else(|| fallback_break(para, start, max_end, orphans))
+        };
+        out.push(start..end);
+        start = end;
+    }
+    out
+}
+
+fn partition_balanced_constrained(
+    bounds: &[(f32, f32)],
+    para: &[(usize, usize)],
+    count: usize,
+    orphans: usize,
+    widows: usize,
+) -> Vec<Range<usize>> {
+    let len = bounds.len();
+    let mut lo = (0..len)
+        .map(|i| span_height(bounds, i, i + 1))
+        .fold(0.0f64, f64::max);
+    let total = span_height(bounds, 0, len);
+    let mut hi = total;
+    let fits = |cap: f64| -> bool {
+        let mut cols = 0usize;
+        let mut start = 0usize;
+        while start < len {
+            cols += 1;
+            if cols > count {
+                return false;
+            }
+            let mut max_end = start + 1;
+            while max_end < len && span_height(bounds, start, max_end + 1) <= cap {
+                max_end += 1;
+            }
+            if max_end >= len {
+                return true;
+            }
+            if cols == count {
+                return false;
+            }
+            let Some(end) = find_valid_break(para, start, max_end, orphans, widows) else {
+                if cap >= total {
+                    start = fallback_break(para, start, max_end, orphans);
+                    continue;
+                }
+                return false;
+            };
+            start = end;
+        }
+        true
+    };
+    for _ in 0..48 {
+        let mid = lo + (hi - lo) * 0.5;
+        if fits(mid) {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    let best = hi + 1e-5 * hi.max(1.0);
+    let mut start = 0usize;
+    let mut out = Vec::with_capacity(count.min(len));
+    for col in 0..count {
+        if start >= len {
+            break;
+        }
+        if col + 1 == count {
+            out.push(start..len);
+            break;
+        }
+        let mut max_end = start + 1;
+        while max_end < len && span_height(bounds, start, max_end + 1) <= best {
+            max_end += 1;
+        }
+        let end = if max_end >= len {
+            len
+        } else {
+            find_valid_break(para, start, max_end, orphans, widows)
+                .unwrap_or_else(|| fallback_break(para, start, max_end, orphans))
+        };
         out.push(start..end);
         start = end;
     }
