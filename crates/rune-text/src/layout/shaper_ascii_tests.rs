@@ -453,7 +453,7 @@ fn segmented_paragraph(spans: usize, gap: &str) -> String {
     use std::fmt::Write as _;
     let mut out = String::with_capacity(spans * (9 + gap.len()));
     for i in 0..spans {
-        let _ = write!(&mut out, "[{i:06}] {gap}");
+        write!(&mut out, "[{i:06}] {gap}").expect("writing to String cannot fail");
     }
     out
 }
