@@ -41,6 +41,7 @@ impl<S> Clone for TurnScope<S> {
 impl<S> Copy for TurnScope<S> {}
 
 impl<S> TurnScope<S> {
+    #[inline]
     pub(crate) fn enter(self, state: &mut S, key: Option<&str>) {
         match self {
             Self::Simple { enter, .. } => {
@@ -58,6 +59,7 @@ impl<S> TurnScope<S> {
         }
     }
 
+    #[inline]
     pub(crate) fn leave(self, state: &mut S, key: Option<&str>) {
         match self {
             Self::Simple { leave, .. } => {
@@ -769,6 +771,7 @@ impl<S: 'static> App<S> {
     /// [`Runtime::with_window`](crate::Runtime::with_window)). Use [`Self::turn_scope_with_key`]
     /// to also receive the active window's key. Replaces any earlier `turn_scope` or
     /// `turn_scope_with_key` on this app.
+    #[inline]
     pub fn turn_scope(mut self, enter: fn(&mut S), leave: fn(&mut S)) -> Self {
         self.runtime.turn_scope = Some(TurnScope::Simple { enter, leave });
         self
@@ -810,6 +813,7 @@ impl<S: 'static> App<S> {
     /// let _app = App::new(AppSpec::new("Main", (480.0, 320.0), State::default, |_, _| el()))
     ///     .turn_scope_with_key(enter, leave);
     /// ```
+    #[inline]
     pub fn turn_scope_with_key(mut self, enter: fn(&mut S, Option<&str>), leave: fn(&mut S, Option<&str>)) -> Self {
         self.runtime.turn_scope = Some(TurnScope::WithKey { enter, leave });
         self
