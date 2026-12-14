@@ -551,7 +551,7 @@ pub(crate) fn migrate_scope(old_scope: u64, new_scope: u64) {
                         actions.push(DeferredAction::Release(ctrl));
                     }
                     if cur_state == HeadState::Volatile && old_active {
-                        to_promote.push((new_key, ex.generation, ex.control.clone(), protect_shown));
+                        to_promote.push((new_key, ex.generation, ex.alloc_id, ex.control.clone(), protect_shown));
                     }
                 }
             } else {
@@ -568,21 +568,31 @@ pub(crate) fn migrate_scope(old_scope: u64, new_scope: u64) {
     if !to_promote.is_empty() {
         let checked: Vec<_> = to_promote
             .into_iter()
-            .map(|(k, g, ctrl, prot)| (k, g, ctrl.as_ref().is_none_or(|h| h.make_non_volatile()), ctrl, prot))
+            .map(|(k, g, a, ctrl, prot)| (k, g, a, ctrl.as_ref().is_none_or(|h| h.make_non_volatile()), ctrl, prot))
             .collect();
         let mut c = coordinator().lock().unwrap_or_else(|e| e.into_inner());
         let mut protected = Vec::new();
-        for (key, generation, intact, ctrl, protect_shown) in checked {
+        for (key, generation, alloc_id, intact, ctrl, protect_shown) in checked {
+            let matches = c.heads.get(&key).is_some_and(|r| {
+                r.generation == generation
+                    && r.alloc_id == alloc_id
+                    && match (&r.control, &ctrl) {
+                        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                        (None, None) => true,
+                        _ => false,
+                    }
+            });
+            if !matches { continue; }
             if intact {
-                if c.heads.get(&key).is_some_and(|r| r.generation == generation && r.state == HeadState::Volatile) {
+                if c.heads.get(&key).is_some_and(|r| r.state == HeadState::Volatile) {
                     let touch = c.next_clock();
                     c.set_head_state(key, HeadState::Resident, Some(touch));
                     if protect_shown { protected.push(key); }
                 }
-            } else if let Some(rec) = c.remove_head_rec(&key, true) && let Some(old_ctrl) = rec.control {
+            } else if let Some(rec) = c.remove_head_rec(&key, true)
+                && let Some(old_ctrl) = rec.control.or(ctrl)
+            {
                 actions.push(DeferredAction::Release(old_ctrl));
-            } else if let Some(ctrl) = ctrl {
-                actions.push(DeferredAction::Release(ctrl));
             }
         }
         for &k in &protected { if let Some(r) = c.heads.get_mut(&k) { r.drawn_this_frame.insert(u64::MAX); } }

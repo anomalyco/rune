@@ -224,10 +224,21 @@ fn gpu_residency_metal_volatile_purge_and_reload() {
     rt.images.set_backing(crate::pixels::Backing::Gpu);
     rt.images.set_gpu_device_key(Some(dev_key));
 
-    // Frame 1: draw all images synchronously (frame 0) -> all resident during frame 1.
+    // Wait for off-thread head uploads kicked off by decode to publish on `dev_key` before Frame 1.
+    let expected_bytes = (COUNT as u64) * HEAD_BYTES;
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            let stats = ImageCache::gpu_stats();
+            stats.resident_bytes + stats.volatile_bytes == expected_bytes
+                && imgs.iter().all(|img| img.is_resident_on(dev_key))
+        }),
+        "all {COUNT} gpu_only heads must publish before Frame 1 residency assertion"
+    );
+
+    // Frame 1: draw all images -> all resident during frame 1.
     rt.frame(0.0);
     renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt);
-    assert_eq!(ImageCache::gpu_stats().resident_bytes, (COUNT as u64) * HEAD_BYTES);
+    assert_eq!(ImageCache::gpu_stats().resident_bytes, expected_bytes);
 
     // Frame 2: draw nothing (instant unmount so no default opacity exit fade keeps heads painted
     // at dt = 0.0) -> all transition to Volatile (`MTLPurgeableState.volatile`).

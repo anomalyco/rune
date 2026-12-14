@@ -50,25 +50,57 @@ pub fn set_allowed_gpu_uploaders_for_test(devices: Option<&[u64]>) {
     flush_pending_pre_device_tails();
 }
 
+#[cfg(any(test, feature = "test-hooks"))]
+enum UploaderFilter {
+    Any,
+    Only(Vec<u64>),
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    Exclude(Vec<u64>),
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+impl UploaderFilter {
+    #[inline]
+    fn allows(&self, device_key: u64) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Only(keys) => keys.contains(&device_key),
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+            Self::Exclude(keys) => !keys.contains(&device_key),
+        }
+    }
+}
+
 #[cfg(all(any(test, feature = "test-hooks"), not(all(target_arch = "wasm32", target_os = "unknown"))))]
-fn allowed_uploaders_for_epoch(epoch: u64) -> Option<Vec<u64>> {
+fn uploader_filter_for_epoch(epoch: u64) -> UploaderFilter {
     let ae = super::test_scope::active_epoch();
-    if ae != 0 && epoch == ae {
-        ALLOWED_UPLOADER_DEVICES
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+    if ae == 0 {
+        return UploaderFilter::Any;
+    }
+    let Some(keys) = ALLOWED_UPLOADER_DEVICES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+    else {
+        return UploaderFilter::Any;
+    };
+    if epoch == ae {
+        UploaderFilter::Only(keys)
     } else {
-        None
+        UploaderFilter::Exclude(keys)
     }
 }
 
 #[cfg(all(any(test, feature = "test-hooks"), all(target_arch = "wasm32", target_os = "unknown")))]
-fn allowed_uploaders_for_epoch(_epoch: u64) -> Option<Vec<u64>> {
-    ALLOWED_UPLOADER_DEVICES
+fn uploader_filter_for_epoch(_epoch: u64) -> UploaderFilter {
+    match ALLOWED_UPLOADER_DEVICES
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone()
+    {
+        Some(keys) => UploaderFilter::Only(keys),
+        None => UploaderFilter::Any,
+    }
 }
 
 #[inline]
@@ -126,7 +158,7 @@ pub fn unregister_gpu_uploader(device_key: u64) {
 /// Returns live registered uploaders (optionally filtered to `only_device`).
 pub(crate) fn live_uploaders(only_device: Option<u64>, epoch: u64) -> Vec<Arc<dyn GpuImageUploader>> {
     #[cfg(any(test, feature = "test-hooks"))]
-    let allowed = allowed_uploaders_for_epoch(epoch);
+    let filter = uploader_filter_for_epoch(epoch);
     #[cfg(not(any(test, feature = "test-hooks")))]
     let _ = epoch;
     let mut list = UPLOADERS.lock().unwrap_or_else(|e| e.into_inner());
@@ -134,7 +166,7 @@ pub(crate) fn live_uploaders(only_device: Option<u64>, epoch: u64) -> Vec<Arc<dy
     list.retain(|w| {
         if let Some(u) = w.upgrade() && u.is_live() {
             #[cfg(any(test, feature = "test-hooks"))]
-            let ok = allowed.as_ref().is_none_or(|keys| keys.contains(&u.device_key()));
+            let ok = filter.allows(u.device_key());
             #[cfg(not(any(test, feature = "test-hooks")))]
             let ok = true;
             if ok && only_device.is_none_or(|k| u.device_key() == k) {
@@ -152,7 +184,7 @@ pub(crate) fn live_uploaders(only_device: Option<u64>, epoch: u64) -> Vec<Arc<dy
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) fn has_any_live_uploader_for_epoch(epoch: u64) -> bool {
     #[cfg(any(test, feature = "test-hooks"))]
-    let allowed = allowed_uploaders_for_epoch(epoch);
+    let filter = uploader_filter_for_epoch(epoch);
     #[cfg(not(any(test, feature = "test-hooks")))]
     let _ = epoch;
     let mut list = UPLOADERS.lock().unwrap_or_else(|e| e.into_inner());
@@ -160,7 +192,7 @@ pub(crate) fn has_any_live_uploader_for_epoch(epoch: u64) -> bool {
     list.retain(|w| {
         if let Some(u) = w.upgrade() && u.is_live() {
             #[cfg(any(test, feature = "test-hooks"))]
-            let ok = allowed.as_ref().is_none_or(|keys| keys.contains(&u.device_key()));
+            let ok = filter.allows(u.device_key());
             #[cfg(not(any(test, feature = "test-hooks")))]
             let ok = true;
             if ok {
@@ -200,14 +232,15 @@ fn park_pending_tail_no_flush(state: Weak<State>) {
 /// immediately if an uploader registered concurrently after a pre-device miss or budget cleared.
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) fn defer_pre_device_tail(state: Weak<State>) {
-    let (epoch, budget_on) = state
-        .upgrade()
-        .map_or((0, crate::residency::gpu_budget_active()), |s| {
-            (state_epoch(&s), s.gpu_budget_active())
-        });
+    let epoch = state.upgrade().map_or(0, |s| state_epoch(&s));
     let had_uploader = has_any_live_uploader_for_epoch(epoch);
-    park_pending_tail_no_flush(state);
-    if !budget_on || (!had_uploader && has_any_live_uploader_for_epoch(epoch)) {
+    park_pending_tail_no_flush(state.clone());
+    // Recheck strictly AFTER parking so a concurrent budget clear or uploader registration
+    // during parking can never leave `state` stranded without a wake-up.
+    let budget_still_on = state
+        .upgrade()
+        .map_or(crate::residency::gpu_budget_active(), |s| s.gpu_budget_active());
+    if !budget_still_on || (!had_uploader && has_any_live_uploader_for_epoch(epoch)) {
         flush_pending_pre_device_tails();
     }
 }
@@ -244,7 +277,7 @@ pub(crate) fn schedule_tail_publish_or_defer(state: Weak<State>) {
 
 fn flush_pending_pre_device_tails() {
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-    {
+    loop {
         let batch = {
             let mut pending = PENDING_PRE_DEVICE_TAILS.lock().unwrap_or_else(|e| e.into_inner());
             if pending.is_empty() {
@@ -269,13 +302,25 @@ fn flush_pending_pre_device_tails() {
                 finalize_ready_without_tail(&state);
             }
         }
-        if !requeue.is_empty() {
+        if requeue.is_empty() {
+            return;
+        }
+        {
             let mut pending = PENDING_PRE_DEVICE_TAILS.lock().unwrap_or_else(|e| e.into_inner());
-            for weak in requeue {
-                if weak.strong_count() > 0 && !pending.iter().any(|w| Weak::ptr_eq(w, &weak)) {
-                    pending.push(weak);
+            for weak in &requeue {
+                if weak.strong_count() > 0 && !pending.iter().any(|w| Weak::ptr_eq(w, weak)) {
+                    pending.push(weak.clone());
                 }
             }
+        }
+        // Recheck strictly AFTER republishing `requeue` so a budget clear or uploader change
+        // racing with the requeue window triggers an immediate follow-up flush.
+        let retry = requeue.into_iter().any(|weak| {
+            weak.upgrade()
+                .is_some_and(|s| !s.gpu_budget_active() || s.has_any_live_uploader())
+        });
+        if !retry {
+            return;
         }
     }
 }
@@ -352,13 +397,13 @@ pub(crate) fn run_publish_tail_job(state: Arc<State>) {
 /// Returns `true` when `device_key` currently has a live registered off-thread GPU uploader.
 pub(crate) fn has_live_uploader(device_key: u64) -> bool {
     #[cfg(any(test, feature = "test-hooks"))]
-    let allowed = allowed_uploaders_for_epoch(current_epoch());
+    let filter = uploader_filter_for_epoch(current_epoch());
     let mut list = UPLOADERS.lock().unwrap_or_else(|e| e.into_inner());
     let mut found = false;
     list.retain(|w| {
         if let Some(u) = w.upgrade() && u.is_live() {
             #[cfg(any(test, feature = "test-hooks"))]
-            let ok = allowed.as_ref().is_none_or(|keys| keys.contains(&u.device_key()));
+            let ok = filter.allows(u.device_key());
             #[cfg(not(any(test, feature = "test-hooks")))]
             let ok = true;
             if ok && u.device_key() == device_key {
