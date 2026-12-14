@@ -391,7 +391,7 @@ define_class!(
 
             self.queue_event(WindowEvent::Ime(Ime::Preedit(String::new(), None)));
             if !self.with_ime(MacosIme::unmark_text) {
-                tracing::warn!("Expected to have IME enabled when receiving unmarkText");
+                crate::tracing::warn!("Expected to have IME enabled when receiving unmarkText");
             }
         }
 

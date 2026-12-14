@@ -1,4 +1,4 @@
-use tracing::trace;
+use crate::tracing::trace;
 
 macro_rules! trace_scope {
     ($s:literal) => {

@@ -165,7 +165,7 @@ impl WinitState {
         ) {
             Ok(c) => Some(c),
             Err(e) => {
-                tracing::warn!("Subcompositor protocol not available, ignoring CSD: {e:?}");
+                crate::tracing::warn!("Subcompositor protocol not available, ignoring CSD: {e:?}");
                 None
             },
         };

@@ -16,7 +16,7 @@ use objc2_core_foundation::{
     CFRetained, CFRunLoop, CFRunLoopActivity, CFRunLoopObserver, CFRunLoopObserverCallBack,
     CFRunLoopObserverContext, CFRunLoopTimer,
 };
-use tracing::error;
+use crate::tracing::error;
 
 use super::app_state::ApplicationDelegate;
 use super::event_loop::{stop_app_on_panic, PanicInfo};

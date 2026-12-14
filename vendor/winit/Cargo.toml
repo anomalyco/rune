@@ -195,12 +195,11 @@ version = "1"
 features = ["serde_derive"]
 optional = true
 
+[dependencies.log]
+version = "0.4"
+
 [dependencies.smol_str]
 version = "0.2.0"
-
-[dependencies.tracing]
-version = "0.1.40"
-default-features = false
 
 [dev-dependencies.image]
 version = "0.25.0"
@@ -557,13 +556,6 @@ features = [
     "NSString",
     "NSValue",
 ]
-
-[target.'cfg(target_os = "redox")'.dependencies.orbclient]
-version = "0.3.47"
-default-features = false
-
-[target.'cfg(target_os = "redox")'.dependencies.redox_syscall]
-version = "0.4.1"
 
 [target.'cfg(target_os = "windows")'.dependencies.unicode-segmentation]
 version = "1.7.1"

@@ -92,6 +92,14 @@ impl DataControlManager {
         }
     }
 
+    #[cfg(any(target_os = "linux", test))]
+    pub(in crate::clipboard) fn supports_primary_selection(&self) -> bool {
+        match self {
+            Self::Ext(_) => true,
+            Self::Zwlr(m) => m.version() >= 2,
+        }
+    }
+
     pub(in crate::clipboard) fn create_source<D>(
         &self,
         qh: &QueueHandle<D>,
@@ -108,6 +116,13 @@ impl DataControlManager {
 }
 
 impl DataControlDevice {
+    pub(in crate::clipboard) fn supports_primary_selection(&self) -> bool {
+        match self {
+            Self::Ext(_) => true,
+            Self::Zwlr(d) => d.version() >= 2,
+        }
+    }
+
     pub(in crate::clipboard) fn set_selection(&self, source: Option<&DataControlSource>) {
         match (self, source) {
             (Self::Ext(d), Some(DataControlSource::Ext(s))) => d.set_selection(Some(s)),
@@ -115,6 +130,31 @@ impl DataControlDevice {
             (Self::Zwlr(d), Some(DataControlSource::Zwlr(s))) => d.set_selection(Some(s)),
             (Self::Zwlr(d), None) => d.set_selection(None),
             _ => {}
+        }
+    }
+
+    pub(in crate::clipboard) fn set_primary_selection(
+        &self,
+        source: Option<&DataControlSource>,
+    ) -> bool {
+        match (self, source) {
+            (Self::Ext(d), Some(DataControlSource::Ext(s))) => {
+                d.set_primary_selection(Some(s));
+                true
+            }
+            (Self::Ext(d), None) => {
+                d.set_primary_selection(None);
+                true
+            }
+            (Self::Zwlr(d), Some(DataControlSource::Zwlr(s))) if d.version() >= 2 => {
+                d.set_primary_selection(Some(s));
+                true
+            }
+            (Self::Zwlr(d), None) if d.version() >= 2 => {
+                d.set_primary_selection(None);
+                true
+            }
+            _ => false,
         }
     }
 }

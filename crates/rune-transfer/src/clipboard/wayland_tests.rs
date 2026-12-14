@@ -98,7 +98,7 @@ mod data_control_keep_alive_tests {
     use super::super::DataControlBoard;
     use super::super::super::native::WorkerSlot;
     use super::super::super::offer::{ClipboardOffer, MIME_TEXT_UTF8};
-    use super::super::super::{Purpose, Reply, Request};
+    use super::super::super::{Backend, Purpose, Reply, Request};
     use crate::pipe::unix::StopSignal;
 
     fn push_u32(buf: &mut Vec<u8>, v: u32) {
@@ -193,6 +193,7 @@ mod data_control_keep_alive_tests {
         connects: usize,
         disconnects: usize,
         owned_source: Option<u32>,
+        owned_primary_source: Option<u32>,
         cancel_requested: bool,
         cancel_wake: Option<Arc<StopSignal>>,
     }
@@ -253,6 +254,19 @@ mod data_control_keep_alive_tests {
             true
         }
 
+        fn wait_owned_primary(&self, timeout: Duration) -> bool {
+            let deadline = rune_core::time::now() + timeout;
+            let mut s = self.state.lock().unwrap();
+            while s.owned_primary_source.is_none() {
+                let rem = deadline.saturating_duration_since(rune_core::time::now());
+                if rem.is_zero() {
+                    return false;
+                }
+                s = self.changed.wait_timeout(s, rem).unwrap().0;
+            }
+            true
+        }
+
         fn cancel_owned(&self) {
             let mut s = self.state.lock().unwrap();
             s.cancel_requested = true;
@@ -270,6 +284,7 @@ mod data_control_keep_alive_tests {
                 let mut s = self.state.lock().unwrap();
                 s.connects += 1;
                 s.owned_source = None;
+                s.owned_primary_source = None;
                 s.cancel_requested = false;
                 s.cancel_wake = Some(Arc::clone(&wake));
                 self.changed.notify_all();
@@ -307,7 +322,7 @@ mod data_control_keep_alive_tests {
                             let mut s = state.lock().unwrap();
                             if s.cancel_requested {
                                 s.cancel_requested = false;
-                                s.owned_source.take()
+                                s.owned_source.take().or_else(|| s.owned_primary_source.take())
                             } else {
                                 None
                             }
@@ -394,6 +409,15 @@ mod data_control_keep_alive_tests {
                                 let source_id = u32_at(payload, 0);
                                 let mut s = state.lock().unwrap();
                                 s.owned_source = (source_id != 0).then_some(source_id);
+                                changed.notify_all();
+                            } else if devices.contains(&sender)
+                                && opcode == 2
+                                && payload.len() >= 4
+                            {
+                                // ext_data_control_device_v1.set_primary_selection(source)
+                                let source_id = u32_at(payload, 0);
+                                let mut s = state.lock().unwrap();
+                                s.owned_primary_source = (source_id != 0).then_some(source_id);
                                 changed.notify_all();
                             }
                         }
@@ -529,5 +553,33 @@ mod data_control_keep_alive_tests {
 
         slot.shutdown();
         assert!(mock.wait_disconnects(1, Duration::from_secs(3)), "shutdown should disconnect");
+    }
+
+    #[test]
+    fn data_control_writes_and_reads_primary_selection_without_touching_clipboard() {
+        if !wayland_available() {
+            return;
+        }
+        let mock = MockCompositor::new("clipboard stays intact");
+        let conn = mock.connect().expect("connect mock compositor");
+        let mut board = DataControlBoard::open_with_connection(conn).expect("open data control");
+
+        board
+            .write_primary_text("primary selection text".into())
+            .expect("write primary selection");
+        assert!(
+            mock.wait_owned_primary(Duration::from_secs(3)),
+            "mock should receive set_primary_selection"
+        );
+        assert_eq!(board.primary_text().as_deref(), Some("primary selection text"));
+        assert_eq!(board.text().as_deref().map(String::as_str), Some("clipboard stays intact"));
+        assert!(board.holds_selection());
+
+        mock.cancel_owned();
+        let deadline = rune_core::time::now() + Duration::from_secs(3);
+        while board.holds_selection() && rune_core::time::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!board.holds_selection(), "primary selection cancellation should release ownership");
     }
 }

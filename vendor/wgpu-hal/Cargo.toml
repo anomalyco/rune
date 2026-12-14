@@ -327,7 +327,7 @@ optional = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies.gpu-allocator]
 version = "0.28"
-features = ["hashbrown"]
+features = ["std"]
 optional = true
 default-features = false
 

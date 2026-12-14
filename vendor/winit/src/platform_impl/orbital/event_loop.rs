@@ -492,7 +492,7 @@ impl<T: 'static> EventLoop<T> {
                 }
             },
             other => {
-                tracing::warn!("unhandled event: {:?}", other);
+                crate::tracing::warn!("unhandled event: {:?}", other);
             },
         }
     }

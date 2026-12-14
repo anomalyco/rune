@@ -25,7 +25,7 @@ pub fn get_modifierless_char(scancode: u16) -> Key {
     let mut string = [0; 16];
     let Some(input_source) = NonNull::new(unsafe { ffi::TISCopyCurrentKeyboardLayoutInputSource() })
     else {
-        tracing::error!("`TISCopyCurrentKeyboardLayoutInputSource` returned null ptr");
+        crate::tracing::error!("`TISCopyCurrentKeyboardLayoutInputSource` returned null ptr");
         return Key::Unidentified(NativeKey::MacOS(scancode));
     };
     // SAFETY: `TISCopyCurrentKeyboardLayoutInputSource` returns a +1 owned CoreFoundation object.
@@ -35,7 +35,7 @@ pub fn get_modifierless_char(scancode: u16) -> Key {
         ffi::TISGetInputSourceProperty(input_source.as_ptr(), ffi::kTISPropertyUnicodeKeyLayoutData)
     };
     let Some(layout_data) = NonNull::new(layout_data.cast::<CFData>()) else {
-        tracing::error!("`TISGetInputSourceProperty` returned null ptr");
+        crate::tracing::error!("`TISGetInputSourceProperty` returned null ptr");
         return Key::Unidentified(NativeKey::MacOS(scancode));
     };
     // SAFETY: `layout_data` is a `CFData` owned by `input_source`, kept alive by `_input_source_guard`.
@@ -60,7 +60,7 @@ pub fn get_modifierless_char(scancode: u16) -> Key {
         )
     };
     if translate_result != 0 {
-        tracing::error!("`UCKeyTranslate` returned with the non-zero value: {}", translate_result);
+        crate::tracing::error!("`UCKeyTranslate` returned with the non-zero value: {}", translate_result);
         return Key::Unidentified(NativeKey::MacOS(scancode));
     }
     if result_len == 0 {

@@ -181,6 +181,7 @@ pub(super) struct WlState {
     seats: FxHashMap<u32, SeatEntry>,
     table: OfferTable<DataControlOffer>,
     owned: Option<OwnedSelection>,
+    owned_primary: Option<OwnedSelection>,
     next_source_id: u64,
     writers: Vec<ActiveWriter>,
     ownership: Arc<SelectionOwnership>,
@@ -198,6 +199,7 @@ impl WlState {
             seats: FxHashMap::default(),
             table: OfferTable::new(),
             owned: None,
+            owned_primary: None,
             next_source_id: 1,
             writers: Vec::new(),
             ownership,
@@ -205,9 +207,29 @@ impl WlState {
         }
     }
 
+    #[cfg(any(target_os = "linux", test))]
+    pub(super) fn supports_primary_selection(&self) -> bool {
+        self.manager.supports_primary_selection()
+    }
+
+    fn owned_slot(&self, kind: SelectionKind) -> &Option<OwnedSelection> {
+        match kind {
+            SelectionKind::Clipboard => &self.owned,
+            SelectionKind::Primary => &self.owned_primary,
+        }
+    }
+
+    fn owned_slot_mut(&mut self, kind: SelectionKind) -> &mut Option<OwnedSelection> {
+        match kind {
+            SelectionKind::Clipboard => &mut self.owned,
+            SelectionKind::Primary => &mut self.owned_primary,
+        }
+    }
+
     fn sync_ownership(&self) {
-        self.ownership
-            .set_active(self.owned.is_some() || !self.writers.is_empty());
+        self.ownership.set_active(
+            self.owned.is_some() || self.owned_primary.is_some() || !self.writers.is_empty(),
+        );
     }
 
     fn reap_writers(&mut self) {
@@ -224,8 +246,8 @@ impl WlState {
         self.sync_ownership();
     }
 
-    fn drop_owned(&mut self, fire_lost: bool) {
-        if let Some(owned) = self.owned.take() {
+    fn drop_owned(&mut self, kind: SelectionKind, fire_lost: bool) {
+        if let Some(owned) = self.owned_slot_mut(kind).take() {
             for (_, src) in owned.sources {
                 src.destroy();
             }
@@ -238,12 +260,13 @@ impl WlState {
 
     fn write_offer(
         &mut self,
+        kind: SelectionKind,
         offer: ClipboardOffer,
         secret: bool,
         qh: &QueueHandle<Self>,
     ) -> Result<(), String> {
         self.reap_writers();
-        self.drop_owned(true);
+        self.drop_owned(kind, true);
         if self.table.seat_order.is_empty() {
             offer.fire_lost();
             return Err("no Wayland seats available".into());
@@ -257,6 +280,9 @@ impl WlState {
             let Some(entry) = self.seats.get(&seat_id) else {
                 continue;
             };
+            if kind == SelectionKind::Primary && !entry.device.supports_primary_selection() {
+                continue;
+            }
             let sid = self.next_source_id;
             self.next_source_id = self.next_source_id.wrapping_add(1).max(1);
             let source = self.manager.create_source(qh, sid);
@@ -266,14 +292,27 @@ impl WlState {
             if add_hint {
                 source.offer(MIME_PASSWORD_HINT.to_owned());
             }
-            entry.device.set_selection(Some(&source));
+            match kind {
+                SelectionKind::Clipboard => entry.device.set_selection(Some(&source)),
+                SelectionKind::Primary => {
+                    if !entry.device.set_primary_selection(Some(&source)) {
+                        source.destroy();
+                        continue;
+                    }
+                }
+            }
             sources.insert(sid, source);
         }
         if sources.is_empty() {
             offer.fire_lost();
-            return Err("no Wayland data-control devices available".into());
+            return Err(match kind {
+                SelectionKind::Clipboard => "no Wayland data-control devices available".into(),
+                SelectionKind::Primary => {
+                    "Wayland primary selection is not supported by data-control".into()
+                }
+            });
         }
-        self.owned = Some(OwnedSelection {
+        *self.owned_slot_mut(kind) = Some(OwnedSelection {
             offer,
             secret,
             sources,
@@ -283,7 +322,7 @@ impl WlState {
     }
 
     fn clear(&mut self) {
-        self.drop_owned(true);
+        self.drop_owned(SelectionKind::Clipboard, true);
         for &seat_id in &self.table.seat_order {
             if let Some(entry) = self.seats.get(&seat_id) {
                 entry.device.set_selection(None);
@@ -299,7 +338,8 @@ impl WlState {
         for writer in self.writers.drain(..) {
             writer.cancel_and_join();
         }
-        self.drop_owned(false);
+        self.drop_owned(SelectionKind::Clipboard, false);
+        self.drop_owned(SelectionKind::Primary, false);
         for offer in self.table.drain_offers() {
             offer.destroy();
         }
@@ -357,12 +397,13 @@ impl DataControlHandler for WlState {
     fn on_source_send(&mut self, source_id: u64, mime_type: String, fd: OwnedFd) {
         self.reap_writers();
         let bytes = {
-            let Some(owned) = &self.owned else {
+            let Some(owned) = [&self.owned, &self.owned_primary]
+                .into_iter()
+                .flatten()
+                .find(|owned| owned.sources.contains_key(&source_id))
+            else {
                 return;
             };
-            if !owned.sources.contains_key(&source_id) {
-                return;
-            }
             if mime_type == MIME_PASSWORD_HINT && owned.secret {
                 Some(b"secret".to_vec())
             } else {
@@ -403,16 +444,20 @@ impl DataControlHandler for WlState {
     }
 
     fn on_source_cancelled(&mut self, source_id: u64) {
-        let lost_all = if let Some(owned) = &mut self.owned {
-            if let Some(src) = owned.sources.remove(&source_id) {
-                src.destroy();
+        for kind in [SelectionKind::Clipboard, SelectionKind::Primary] {
+            let lost_all = if let Some(owned) = self.owned_slot_mut(kind) {
+                if let Some(src) = owned.sources.remove(&source_id) {
+                    src.destroy();
+                    owned.sources.is_empty()
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if lost_all {
+                self.drop_owned(kind, true);
             }
-            owned.sources.is_empty()
-        } else {
-            false
-        };
-        if lost_all {
-            self.drop_owned(true);
         }
     }
 }
@@ -421,6 +466,7 @@ impl_data_control_dispatch!(WlState);
 
 pub(super) enum Cmd {
     WriteOffer {
+        kind: SelectionKind,
         offer: ClipboardOffer,
         secret: bool,
         cancelled: Arc<AtomicBool>,
@@ -463,6 +509,22 @@ pub(super) fn connect_data_control_on(
     Some((conn, globals, queue, state))
 }
 
+#[cfg(x11)]
+pub(super) fn read_format_once(
+    kind: SelectionKind,
+    mime: &str,
+    max_bytes: usize,
+) -> Option<Vec<u8>> {
+    std::env::var_os("WAYLAND_DISPLAY")?;
+    let ownership = Arc::new(SelectionOwnership::default());
+    let wake = Arc::new(StopSignal::new()?);
+    let (_conn, _globals, mut queue, mut state) = connect_data_control(ownership, wake)?;
+    let bytes = read_offer_bytes(&mut queue, &mut state, kind, mime, max_bytes);
+    state.teardown();
+    queue.flush().ok();
+    bytes
+}
+
 fn read_offer_bytes(
     queue: &mut EventQueue<WlState>,
     state: &mut WlState,
@@ -470,9 +532,7 @@ fn read_offer_bytes(
     mime: &str,
     max_bytes: usize,
 ) -> Option<Vec<u8>> {
-    if kind == SelectionKind::Clipboard
-        && let Some(owned) = &state.owned
-    {
+    if let Some(owned) = state.owned_slot(kind) {
         return owned.offer.resolve(mime).filter(|b| b.len() <= max_bytes);
     }
     queue.roundtrip(state).ok();
@@ -508,6 +568,7 @@ pub(super) fn run_loop(
         while let Ok(cmd) = rx.try_recv() {
             match cmd {
                 Cmd::WriteOffer {
+                    kind,
                     offer,
                     secret,
                     cancelled,
@@ -516,7 +577,7 @@ pub(super) fn run_loop(
                     if cancelled.swap(true, Ordering::AcqRel) {
                         continue;
                     }
-                    let res = state.write_offer(offer, secret, &qh);
+                    let res = state.write_offer(kind, offer, secret, &qh);
                     queue.flush().ok();
                     reply.send(res).ok();
                 }

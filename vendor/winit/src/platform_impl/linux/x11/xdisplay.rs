@@ -130,12 +130,12 @@ impl XConnection {
                 .and_then(|cookie| cookie.reply().ok())
                 .is_some_and(|reply| reply.major_version >= 3);
         if !sync_supported {
-            tracing::debug!("XSync >= 3.0 unavailable; disabling _NET_WM_SYNC_REQUEST resize sync");
+            crate::tracing::debug!("XSync >= 3.0 unavailable; disabling _NET_WM_SYNC_REQUEST resize sync");
         }
 
         let xsettings_screen = Self::new_xsettings_screen(&xcb, default_screen);
         if xsettings_screen.is_none() {
-            tracing::warn!("error setting XSETTINGS; Xft options won't reload automatically")
+            crate::tracing::warn!("error setting XSETTINGS; Xft options won't reload automatically")
         }
 
         // Fetch atoms.

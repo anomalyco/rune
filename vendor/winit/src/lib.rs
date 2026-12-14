@@ -211,6 +211,72 @@ mod icon;
 pub mod keyboard;
 pub mod monitor;
 mod platform_impl;
+#[allow(dead_code, unused_macros, unused_imports)]
+pub(crate) mod tracing {
+    pub(crate) struct Span;
+    pub(crate) struct EnteredSpan;
+
+    impl Span {
+        #[inline(always)]
+        pub(crate) fn entered(self) -> EnteredSpan {
+            EnteredSpan
+        }
+    }
+
+    macro_rules! __emit {
+        ($level:ident; [$($acc:tt)*]; $k:ident = ?$v:expr, $($rest:tt)+) => {
+            $crate::tracing::__emit!($level; [$($acc)* ($k, "{:?}", &$v)]; $($rest)+)
+        };
+        ($level:ident; [$($acc:tt)*]; $k:ident = %$v:expr, $($rest:tt)+) => {
+            $crate::tracing::__emit!($level; [$($acc)* ($k, "{}", &$v)]; $($rest)+)
+        };
+        ($level:ident; [$($acc:tt)*]; $k:ident = $v:expr, $($rest:tt)+) => {
+            $crate::tracing::__emit!($level; [$($acc)* ($k, "{:?}", &$v)]; $($rest)+)
+        };
+        ($level:ident; [$($acc:tt)*]; ?$v:ident, $($rest:tt)+) => {
+            $crate::tracing::__emit!($level; [$($acc)* ($v, "{:?}", &$v)]; $($rest)+)
+        };
+        ($level:ident; [$($acc:tt)*]; %$v:ident, $($rest:tt)+) => {
+            $crate::tracing::__emit!($level; [$($acc)* ($v, "{}", &$v)]; $($rest)+)
+        };
+        ($level:ident; [$($acc:tt)*]; $v:ident, $($rest:tt)+) => {
+            $crate::tracing::__emit!($level; [$($acc)* ($v, "{:?}", &$v)]; $($rest)+)
+        };
+        ($level:ident; []; $($msg:tt)+) => {{
+            #[allow(clippy::uninlined_format_args)]
+            ::log::$level!($($msg)+);
+        }};
+        ($level:ident; [$(($k:ident, $spec:literal, $val:expr))+]; $($msg:tt)+) => {{
+            #[allow(clippy::uninlined_format_args)]
+            ::log::$level!(
+                concat!("{}" $(, " ", stringify!($k), "=", $spec)+),
+                ::core::format_args!($($msg)+),
+                $($val),+
+            );
+        }};
+    }
+
+    macro_rules! trace {
+        ($($tt:tt)*) => { $crate::tracing::__emit!(trace; []; $($tt)*) };
+    }
+    macro_rules! debug {
+        ($($tt:tt)*) => { $crate::tracing::__emit!(debug; []; $($tt)*) };
+    }
+    macro_rules! info {
+        ($($tt:tt)*) => { $crate::tracing::__emit!(info; []; $($tt)*) };
+    }
+    macro_rules! warn {
+        ($($tt:tt)*) => { $crate::tracing::__emit!(warn; []; $($tt)*) };
+    }
+    macro_rules! error {
+        ($($tt:tt)*) => { $crate::tracing::__emit!(error; []; $($tt)*) };
+    }
+    macro_rules! debug_span {
+        ($($tt:tt)*) => { $crate::tracing::Span };
+    }
+
+    pub(crate) use {__emit, debug, debug_span, error, info, trace, warn};
+}
 mod utils;
 pub mod window;
 

@@ -141,7 +141,7 @@ unsafe fn replace_im(inner: *mut ImeInner) -> Result<(), ReplaceImError> {
         };
         if is_allowed && unsafe { (*inner).focused_windows.contains(window) } {
             if let Err(err) = new_context.focus(xconn) {
-                tracing::warn!("failed to focus rebuilt X11 input context: {err:?}");
+                crate::tracing::warn!("failed to focus rebuilt X11 input context: {err:?}");
             }
         }
         new_contexts.insert(*window, Some(new_context));
@@ -157,7 +157,7 @@ unsafe fn replace_im(inner: *mut ImeInner) -> Result<(), ReplaceImError> {
         (*inner).is_fallback = is_fallback;
     }
     if let Err(err) = xconn.flush_requests() {
-        tracing::warn!("failed to flush rebuilt X11 input contexts: {err:?}");
+        crate::tracing::warn!("failed to flush rebuilt X11 input contexts: {err:?}");
     }
     Ok(())
 }
