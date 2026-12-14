@@ -2,6 +2,9 @@
 //! `pixel-jitter`, `pinned-tail-jitter`, and scale-aware `fold-header-overlap`). Runs in a
 //! lightweight integration test target so `motion-check` stays well inside `ubuntu-latest` RAM.
 
+#[path = "motion_gate_ci/ownership.rs"]
+mod ownership;
+
 use std::sync::Arc;
 
 use rune::motion_gate::check::paint::{C_FILL, Paint};

@@ -153,12 +153,13 @@ impl AlphaWitness {
     }
 }
 
-/// Content-ownership invariant checked by `exclusive-ink`.
+/// Content-ownership invariant checked by `exclusive-ink`. See [`Self::continuous()`] for handoffs.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ExclusiveInkSpec {
     pub token: String,
     pub owners: Vec<String>,
     pub allow_coincident_crossfade: bool,
+    pub continuous: bool,
     pub legible_alpha: f32,
     pub promised_destination: Option<(usize, String)>,
     pub frames: Option<(usize, usize)>,
@@ -174,6 +175,7 @@ impl ExclusiveInkSpec {
             token: token.into(),
             owners: owners.into_iter().map(Into::into).collect(),
             allow_coincident_crossfade: false,
+            continuous: false,
             legible_alpha: 0.05,
             promised_destination: None,
             frames: None,
@@ -181,6 +183,16 @@ impl ExclusiveInkSpec {
     }
     pub fn allow_coincident_crossfade(mut self, allow: bool) -> Self {
         self.allow_coincident_crossfade = allow;
+        self
+    }
+    /// Follow one visible anchor across owner changes. Reports frames without
+    /// visible ink between owners (`ink-gap`) and jumps at the swap (`handoff-jump`).
+    /// Scope the selectors to one logical item, e.g.
+    /// `ExclusiveInkSpec::new("row 7", ["row-7/title"]).continuous().during(10, 30)`.
+    /// A suffix can match both branches; list both selectors if the suffix changes.
+    /// The token labels findings; matching never searches for equal text elsewhere.
+    pub fn continuous(mut self) -> Self {
+        self.continuous = true;
         self
     }
     pub fn legible_alpha(mut self, alpha: f32) -> Self {
@@ -430,6 +442,7 @@ pub(super) fn enc_witnesses(w: &WitnessSet) -> Value {
         })).collect::<Vec<_>>(),
         "exclusive_ink": w.exclusive_ink.iter().map(|x| json!({
             "token": x.token, "owners": x.owners, "allow_coincident_crossfade": x.allow_coincident_crossfade,
+            "continuous": x.continuous,
             "legible_alpha": enc_f32(x.legible_alpha),
             "promised_destination": x.promised_destination.as_ref().map(|(k, s)| json!([k, s])),
             "frames": enc_range(x.frames),
@@ -544,6 +557,7 @@ pub(super) fn dec_witnesses(v: &Value) -> Result<WitnessSet, String> {
                 token: req_str(x, "token")?,
                 owners,
                 allow_coincident_crossfade: x["allow_coincident_crossfade"].as_bool().unwrap_or(false),
+                continuous: x["continuous"].as_bool().unwrap_or(false),
                 legible_alpha: dec_f32(&x["legible_alpha"])?,
                 promised_destination,
                 frames: dec_range(&x["frames"])?,

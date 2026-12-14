@@ -193,7 +193,7 @@ fn overlaps(a: &[f32; 4], b: &[f32; 4]) -> bool {
 fn explained(rec: &Recording, found: &[Finding], kind: &str, k: usize, rect: &[f32; 4]) -> bool {
     let kinds: &[&str] = match kind {
         "flash" => &["flash", "flicker", "ink-gap", "exit-resurrection"],
-        "snap" => &["snap", "fade-snap", "alpha-kick", "ink-gap", "raster-seam", "anchor-break", "lost-visible-anchor", "pop-in", "pop-out", "cut-exit", "jump", "step-snap", "offset-jump", "appear-then-jump", "text-swap"],
+        "snap" => &["snap", "fade-snap", "alpha-kick", "ink-gap", "raster-seam", "anchor-break", "lost-visible-anchor", "pop-in", "pop-out", "cut-exit", "jump", "step-snap", "offset-jump", "appear-then-jump", "handoff-jump", "text-swap"],
         _ => &["changes-twice", "stop-start"],
     };
     found.iter().filter(|f| kinds.contains(&f.kind) && f.frame + 1 >= k && f.frame <= k + 1).any(|f| {

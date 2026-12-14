@@ -1,0 +1,1 @@
+- **`rune::motion_gate` follows visible content across remounts.** Opt in with `ExclusiveInkSpec::continuous()` to catch a jump, a gap or two visible copies as one owner replaces another, including in offline JSON replay.
