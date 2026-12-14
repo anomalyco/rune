@@ -155,7 +155,7 @@ impl RuntimeCore {
         if any_gone || any_replaced { self.drew_nothing_into(&mut drew_nothing); }
         let mut unseen_ids = std::mem::take(&mut scratch.unseen_ids);
         unseen_ids.clear();
-        if !self.commit.virtuals.is_empty() && !drew_nothing.is_empty() {
+        if any_replaced && !drew_nothing.is_empty() {
             unseen_ids.extend(self.tree.nodes.iter().zip(&drew_nothing).filter(|&(_, &u)| u).map(|(n, _)| n.id));
         }
 
@@ -164,7 +164,7 @@ impl RuntimeCore {
         // Growth stacks: rows of a stack that existed before grow; a new stack mounts settled.
         if !next_summary.growth.is_empty() {
             self.apply_growth_stacks(
-                &next_summary.growth, &nodes, &taffy, tx, &mut scratch, &held, &unseen_ids,
+                &next_summary.growth, &nodes, &taffy, tx, &mut scratch, &held, &drew_nothing,
                 first, concealing, instant, cut, now, scale, &mut live_by_id, &mut exit_parents,
             );
         }
@@ -182,12 +182,12 @@ impl RuntimeCore {
         if !scratch.entering_ids.is_empty() {
             scratch.entering_ids.retain(|&id| matches!(self.scene.phase(id), Some(p) if p != PresencePhase::Present));
         }
-        // Every node in `0..old_present_len` was inserted by the previous `apply`, and matching
+        // Every node in `0..old_present_len` was inserted by the previous `apply` (exiting nodes
+        // live strictly at `old_present_len..self.tree.nodes.len()`), and matching
         // `last_apply_scene_gen` proves no presence-mutating `Scene` call (including external
         // mutations through `Runtime::scene`) occurred since then.
         let assume_old_present = prev_summary_valid
             && !culled_any
-            && self.scene.exiting().is_empty()
             && scratch.last_apply_scene_gen == Some(self.scene.mutation_gen());
         let mut skip_spans = std::mem::take(&mut self.commit.memo.skip_scratch);
         self.commit.clean_apply_spans_with_summary(

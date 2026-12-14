@@ -70,7 +70,6 @@ fn flatten_node<E: FlattenEl>(
         && t.memo_ctx.committing
         && el_ref.cold.is_empty()
         && !el_ref.cold.has_memo()
-        && el_ref.key.as_deref().is_some()
         && let Some(reused) = try_reuse_plain_same_slot(el_ref, at, t)
     {
         return reused;
