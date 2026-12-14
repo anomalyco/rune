@@ -430,7 +430,7 @@ impl ClipboardImage {
     }
     /// Decodes the PNG to 8-bit RGBA, for clipboards that take pixels.
     #[cfg(all(any(target_os = "windows", x11), feature = "png"))]
-    pub fn to_rgba(&self) -> Option<image::RgbaImage> {
+    pub fn to_rgba(&self) -> Option<rune_image::RgbaImage> {
         rune_image::png_rgba8(&self.png).ok()
     }
     /// The PNG file's bytes, ready to save, upload or decode.

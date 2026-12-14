@@ -22,6 +22,11 @@ mod control_tests;
     all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "gif", feature = "webp"))
 ))]
 mod decode;
+#[cfg(any(
+    feature = "png",
+    all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "gif", feature = "webp"))
+))]
+mod frames;
 #[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown")), feature = "gif"))]
 mod pause_tests;
 pub(crate) mod scan;
@@ -43,7 +48,12 @@ pub(super) use decode::{AnimatedFirstFrame, decode_first_frame_rgba, decode_with
     not(all(target_arch = "wasm32", target_os = "unknown")),
     any(feature = "gif", feature = "webp", feature = "png")
 ))]
-pub(super) use decode::{CodecFrames, decode_frame_mips, open_frames};
+pub(super) use decode::{decode_frame_mips, open_frames};
+#[cfg(all(
+    not(all(target_arch = "wasm32", target_os = "unknown")),
+    any(feature = "gif", feature = "webp", feature = "png")
+))]
+pub(super) use frames::{CodecFrames, RawAnimFrame};
 
 /// Which animated format `bytes` sniff as for Rust decoding. A web build hands GIF and WebP to
 /// the browser (WebCodecs `ImageDecoder` when available, falling back to `createImageBitmap`).

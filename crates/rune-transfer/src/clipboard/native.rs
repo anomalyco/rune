@@ -4,6 +4,8 @@
 use super::*;
 
 mod direct;
+#[cfg(x11)]
+mod image;
 #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
 mod linux;
 
@@ -181,8 +183,8 @@ impl Backend for arboard::Clipboard {
     }
     /// Text, HTML, and with `all` an image, files, and (on Windows) advertised MIME formats; RTF
     /// isn't read here. Windows reads `PNG` verbatim or decodes `CF_DIBV5`/`CF_DIB` directly
-    /// (falling back to arboard only for size-validated legacy bit depths/RLE); Linux reads
-    /// pixels through arboard (`image/png`), encoded as PNG again.
+    /// (including legacy 1/4/8bpp, RLE8/RLE4, and OS/2 core DIBs); Linux reads `image/png` via
+    /// Wayland (`wl-clipboard-rs`) or native X11 (`x11rb`) without `arboard/image-data`.
     #[cfg(not(target_os = "macos"))]
     fn content(&mut self, all: bool) -> Option<ClipboardContent> {
         let text = self.text();
@@ -194,30 +196,14 @@ impl Backend for arboard::Clipboard {
         let image = if all {
             match super::windows::win32::read_image() {
                 super::windows::win32::ImageRead::Image(img) => Some(img),
-                super::windows::win32::ImageRead::Unsupported => {
-                    #[cfg(feature = "png")]
-                    {
-                        self.get_image().ok().and_then(|i| {
-                            u32::try_from(i.width)
-                                .ok()
-                                .zip(u32::try_from(i.height).ok())
-                                .and_then(|(w, h)| ClipboardImage::from_rgba(w, h, &i.bytes))
-                        })
-                    }
-                    #[cfg(not(feature = "png"))]
-                    {
-                        None
-                    }
-                }
                 super::windows::win32::ImageRead::None => None,
             }
         } else {
             None
         };
-        #[cfg(all(unix, not(any(target_os = "ios", target_os = "android")), feature = "png"))]
-        let image = all.then(|| self.get_image().ok()).flatten()
-            .and_then(|i| u32::try_from(i.width).ok().zip(u32::try_from(i.height).ok()).and_then(|(w, h)| ClipboardImage::from_rgba(w, h, &i.bytes)));
-        #[cfg(not(any(target_os = "windows", all(unix, not(any(target_os = "ios", target_os = "android")), feature = "png"))))]
+        #[cfg(x11)]
+        let image = if all { image::read_linux_clipboard_image() } else { None };
+        #[cfg(not(any(target_os = "windows", x11)))]
         let image: Option<ClipboardImage> = None;
         let files = if all { self.get().file_list().unwrap_or_default() } else { Vec::new() };
         #[cfg(target_os = "windows")]
@@ -342,15 +328,15 @@ fn write_one_form(cb: &mut arboard::Clipboard, copy: &ClipboardWrite) -> Result<
                 let _ = cb;
                 super::windows::win32::write_image(png, width, height, &rgba)
             }
-            #[cfg(all(not(target_os = "windows"), feature = "png"))]
+            #[cfg(x11)]
             {
-                let _ = png;
-                cb.set_image(arboard::ImageData { width: width as usize, height: height as usize, bytes: rgba }).map_err(error)
+                let _ = (cb, width, height, rgba);
+                image::write_linux_clipboard_image(png)
             }
-            #[cfg(all(not(target_os = "windows"), not(feature = "png")))]
+            #[cfg(not(any(target_os = "windows", x11)))]
             {
                 let _ = (cb, png, width, height, rgba);
-                Err("clipboard image writing on X11 requires rune's `png` feature".into())
+                Err("clipboard image writing is not supported on this backend".into())
             }
         }
         OneForm::Html(html, text) => cb.set().html(html, Some(text)).map_err(error),

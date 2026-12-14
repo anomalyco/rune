@@ -7,17 +7,17 @@ description = "Cross-platform clipboard, drag-and-drop payload codecs, and bound
 
 [features]
 default = ["png", "x11"]
-# Rust PNG decoding/encoding codecs (`image/png`, `png`) and `arboard/image-data` on desktop.
-# Off, `ClipboardImage::from_rgba` and `DragImage::from_rgba` encode with the dependency-free
-# stored-block PNG writer while PNG decode paths and `ClipboardImage::to_rgba` are omitted.
-png = ["rune-image/png", "dep:image", "dep:png", "arboard?/image-data"]
+# Rust PNG decoding/encoding codecs directly via `png` and `rune-image/png` (zero `image` crate
+# or arboard image/macOS `tiff` codec dependency). Off, `ClipboardImage::from_rgba` and
+# `DragImage::from_rgba` encode with the dependency-free stored-block PNG writer while PNG decode
+# paths and `ClipboardImage::to_rgba` are omitted.
+png = ["rune-image/png", "dep:png"]
 # Linux and the BSDs: X11 clipboard (`x11rb` and `arboard`). Off, the clipboard and primary
 # selection fallback go through Wayland (`ext_data_control_v1` / `zwlr_data_control_v1` /
 # `wl-clipboard-rs`) without linking any X library. No effect on other platforms.
 x11 = ["dep:x11rb", "dep:arboard"]
 
 [dependencies]
-image = { workspace = true, features = ["png"], optional = true }
 png = { workspace = true, optional = true }
 rune-core = { workspace = true }
 rune-edit = { workspace = true }

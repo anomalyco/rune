@@ -1,15 +1,15 @@
 //! Memory-bounded scaled decoding for large rasters:
 //! - Row-streamed linear-light area resampling for non-interlaced PNGs (avoids allocating a
 //!   full-size source RGBA buffer, so 50–200 MP PNGs decode within the default 256 MiB cap).
-//! - DCT-scaled JPEG decoding (1/2, 1/4, 1/8) via `jpeg-decoder` when downscaling, cutting both
-//!   working memory and decode time on large photos and panoramas.
+//! - Direct RGB8 JPEG decoding via `zune-jpeg` when downscaling, avoiding a full-size RGBA8
+//!   intermediate buffer while applying APP2 ICC and EXIF orientation on the small output.
 //! - Web preflight resize-target computation so `createImageBitmap` can decode directly to the
 //!   target box on `wasm32`.
 
-#[cfg(any(feature = "png", all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "jpeg")))]
+#[cfg(feature = "png")]
 use std::io::Cursor;
 
-#[cfg(any(feature = "png", all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "jpeg")))]
+#[cfg(feature = "png")]
 use crate::icc;
 #[cfg(any(
     test,
@@ -261,8 +261,8 @@ impl RowDownsampler {
         any(feature = "jpeg", feature = "gif", feature = "webp", feature = "bmp", feature = "ico", feature = "exr")
     )
 ))]
-pub(crate) fn png_exif_orientation(bytes: &[u8]) -> crate::image_crate::metadata::Orientation {
-    use crate::image_crate::metadata::Orientation;
+pub(crate) fn png_exif_orientation(bytes: &[u8]) -> crate::decode::orient::Orientation {
+    use crate::decode::orient::Orientation;
     if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         return Orientation::NoTransforms;
     }
@@ -291,8 +291,8 @@ pub(crate) fn png_exif_orientation(bytes: &[u8]) -> crate::image_crate::metadata
 /// Scans a RIFF WebP container (bounded to 4096 chunks) for an `EXIF` chunk and returns its EXIF
 /// orientation, or `NoTransforms` when absent or malformed.
 #[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "webp"))]
-pub(crate) fn webp_exif_orientation(bytes: &[u8]) -> crate::image_crate::metadata::Orientation {
-    use crate::image_crate::metadata::Orientation;
+pub(crate) fn webp_exif_orientation(bytes: &[u8]) -> crate::decode::orient::Orientation {
+    use crate::decode::orient::Orientation;
     if bytes.len() < 12 || &bytes[..4] != b"RIFF" || &bytes[8..12] != b"WEBP" {
         return Orientation::NoTransforms;
     }
@@ -310,8 +310,9 @@ pub(crate) fn webp_exif_orientation(bytes: &[u8]) -> crate::image_crate::metadat
     Orientation::NoTransforms
 }
 
-/// Applies an EXIF [`crate::image_crate::metadata::Orientation`] to a straight-alpha RGBA8 buffer.
+/// Applies an EXIF [`crate::decode::orient::Orientation`] to a straight-alpha RGBA8 buffer.
 #[cfg(any(
+    test,
     feature = "png",
     all(
         not(all(target_arch = "wasm32", target_os = "unknown")),
@@ -322,18 +323,9 @@ pub(crate) fn apply_orientation_rgba(
     w: u32,
     h: u32,
     rgba: Vec<u8>,
-    orientation: crate::image_crate::metadata::Orientation,
+    orientation: crate::decode::orient::Orientation,
 ) -> Result<(u32, u32, Vec<u8>), ImageError> {
-    use crate::image_crate as image;
-    if orientation == image::metadata::Orientation::NoTransforms {
-        return Ok((w, h, rgba));
-    }
-    let img = image::RgbaImage::from_raw(w, h, rgba)
-        .ok_or_else(|| ImageError("RGBA image dimensions or byte length are invalid".into()))?;
-    let mut dyn_img = image::DynamicImage::ImageRgba8(img);
-    dyn_img.apply_orientation(orientation);
-    let out = dyn_img.into_rgba8();
-    Ok((out.width(), out.height(), out.into_raw()))
+    orientation.apply_rgba(w, h, rgba)
 }
 
 /// Row-streamed non-interlaced PNG decode directly into [`RowDownsampler`].
@@ -485,8 +477,8 @@ pub(crate) fn decode_png_scaled(
         .info()
         .exif_metadata
         .as_deref()
-        .and_then(crate::image_crate::metadata::Orientation::from_exif_chunk)
-        .unwrap_or(crate::image_crate::metadata::Orientation::NoTransforms);
+        .and_then(crate::decode::orient::Orientation::from_exif_chunk)
+        .unwrap_or(crate::decode::orient::Orientation::NoTransforms);
 
     let (w, h, rgba) = match downsampler.finish() {
         Ok(v) => v,
@@ -502,137 +494,17 @@ pub(crate) fn decode_png_scaled(
     ScaledDecodeOutcome::Decoded(Ok((w, h, rgba, gamut)))
 }
 
-#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "jpeg"))]
-pub(crate) fn dct_scaled_side(full: u32, scale_eighths: u32) -> u32 {
-    (full * scale_eighths).div_ceil(8)
-}
-
-/// DCT-scaled JPEG decode (1/8, 1/4, or 1/2) via `jpeg-decoder`, followed by linear-light
-/// resampling to the exact target box and EXIF orientation on the small output.
+/// Direct RGB8 scaled JPEG decode via `zune-jpeg`, applying APP2 ICC in place on the 3-byte RGB
+/// buffer, resampling directly to RGBA8 at `(target_w, target_h)`, and applying EXIF orientation
+/// on the small output buffer.
 #[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "jpeg"))]
 pub(crate) fn decode_jpeg_scaled(
     bytes: &[u8],
     budget: ImageLimits,
     max_px: u32,
 ) -> ScaledDecodeOutcome {
-    let mut decoder = jpeg_decoder::Decoder::new(Cursor::new(bytes));
-    if decoder.read_info().is_err() {
-        return ScaledDecodeOutcome::Fallback;
-    }
-    let Some(info) = decoder.info() else {
-        return ScaledDecodeOutcome::Fallback;
-    };
-    let (src_w, src_h) = (u32::from(info.width), u32::from(info.height));
-    if !budget.source_fits_dimensions(src_w, src_h) {
-        return ScaledDecodeOutcome::Decoded(Err(over_budget()));
-    }
-    let (target_w, target_h) = scaled_dimensions(src_w, src_h, max_px);
-    if !budget.fits(target_w, target_h, 4) {
-        return ScaledDecodeOutcome::Decoded(Err(over_budget()));
-    }
-    if info.coding_process == jpeg_decoder::CodingProcess::Lossless
-        || !matches!(info.pixel_format, jpeg_decoder::PixelFormat::RGB24 | jpeg_decoder::PixelFormat::L8)
-    {
-        return ScaledDecodeOutcome::Fallback;
-    }
-    let Some(scale_eighths) = [1u32, 2, 4].into_iter().find(|&s| {
-        dct_scaled_side(src_w, s) >= target_w && dct_scaled_side(src_h, s) >= target_h
-    }) else {
-        return ScaledDecodeOutcome::Fallback;
-    };
-
-    let req_w = dct_scaled_side(src_w, scale_eighths).min(u32::from(u16::MAX)) as u16;
-    let req_h = dct_scaled_side(src_h, scale_eighths).min(u32::from(u16::MAX)) as u16;
-    let (dw, dh) = match decoder.scale(req_w, req_h) {
-        Ok(dims) => (u32::from(dims.0), u32::from(dims.1)),
-        Err(_) => return ScaledDecodeOutcome::Fallback,
-    };
-    if dw < target_w || dh < target_h {
-        return ScaledDecodeOutcome::Fallback;
-    }
-
-    // Check working memory before `decode()`: DCT-scaled output buffer for sequential JPEGs, plus
-    // full-frame DCT coefficient buffers for progressive JPEGs.
-    let bpp = info.pixel_format.pixel_bytes() as u64;
-    let Some(dct_bytes) = u64::from(dw).checked_mul(u64::from(dh)).and_then(|n| n.checked_mul(bpp)) else {
-        return ScaledDecodeOutcome::Decoded(Err(over_budget()));
-    };
-    if dct_bytes > budget.max_source_alloc() {
-        return ScaledDecodeOutcome::Decoded(Err(over_budget()));
-    }
-    if info.coding_process == jpeg_decoder::CodingProcess::DctProgressive {
-        let coeff_bytes = u64::from(src_w)
-            .checked_mul(u64::from(src_h))
-            .and_then(|n| n.checked_mul(bpp))
-            .and_then(|n| n.checked_mul(2));
-        if coeff_bytes.is_none_or(|b| b > budget.max_source_alloc()) {
-            return ScaledDecodeOutcome::Decoded(Err(over_budget()));
-        }
-    }
-
-    let mut raw = match decoder.decode() {
-        Ok(raw) => raw,
-        Err(e) => return ScaledDecodeOutcome::Decoded(Err(ImageError(e.to_string()))),
-    };
-    let orientation = decoder
-        .exif_data()
-        .and_then(crate::image_crate::metadata::Orientation::from_exif_chunk)
-        .unwrap_or(crate::image_crate::metadata::Orientation::NoTransforms);
-    let icc = decoder.icc_profile();
-
-    let (w, h, rgba, gamut) = match info.pixel_format {
-        jpeg_decoder::PixelFormat::RGB24 => {
-            let gamut = icc::apply_rgb(icc.as_deref(), None, &mut raw);
-            match crate::mips::downsample_rgb_to_rgba_with_max_source(
-                dw,
-                dh,
-                &raw,
-                target_w,
-                target_h,
-                budget.max_source_side(),
-            ) {
-                Ok((rw, rh, rgba)) => (rw, rh, rgba, gamut),
-                Err(e) => return ScaledDecodeOutcome::Decoded(Err(e)),
-            }
-        }
-        jpeg_decoder::PixelFormat::L8 => {
-            let mut rgb = Vec::new();
-            let Some(rgb_len) = (dw as usize).checked_mul(dh as usize).and_then(|n| n.checked_mul(3)) else {
-                return ScaledDecodeOutcome::Decoded(Err(over_budget()));
-            };
-            if rgb.try_reserve_exact(rgb_len).is_err() {
-                return ScaledDecodeOutcome::Decoded(Err(over_budget()));
-            }
-            for &g in &raw {
-                rgb.extend_from_slice(&[g, g, g]);
-            }
-            drop(raw);
-            let gamut = icc::apply_rgb(icc.as_deref(), None, &mut rgb);
-            match crate::mips::downsample_rgb_to_rgba_with_max_source(
-                dw,
-                dh,
-                &rgb,
-                target_w,
-                target_h,
-                budget.max_source_side(),
-            ) {
-                Ok((rw, rh, rgba)) => (rw, rh, rgba, gamut),
-                Err(e) => return ScaledDecodeOutcome::Decoded(Err(e)),
-            }
-        }
-        jpeg_decoder::PixelFormat::L16 | jpeg_decoder::PixelFormat::CMYK32 => unreachable!(),
-    };
-
-    let (w, h, rgba) = match apply_orientation_rgba(w, h, rgba, orientation) {
-        Ok(v) => v,
-        Err(e) => return ScaledDecodeOutcome::Decoded(Err(e)),
-    };
-    if !budget.fits(w, h, 4) {
-        return ScaledDecodeOutcome::Decoded(Err(over_budget()));
-    }
-    ScaledDecodeOutcome::Decoded(Ok((w, h, rgba, gamut)))
+    ScaledDecodeOutcome::Decoded(crate::decode::decode_still_raster(bytes, budget, Some(max_px)))
 }
-
 /// Computes the exact upright `createImageBitmap` resize target `(resize_w, resize_h)` for web
 /// scaled loads when the container header gives unambiguous upright dimensions, and verifies that
 /// the scaled output fits `limits.fits(nw, nh, 4)` before browser decoding starts.

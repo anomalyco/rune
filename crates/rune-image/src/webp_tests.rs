@@ -7,7 +7,6 @@ use super::{MAX_WEBP_LOSSLESS_INPUT_BYTES, validate_webp_lossless_dims};
 
 #[cfg(feature = "webp")]
 fn assert_roundtrip(w: u32, h: u32, rgba: &[u8]) {
-    use ::image::ImageDecoder;
     use crate::{ImageLimits, RasterFormat, probe_raster_with_format};
 
     let encoded = encode_webp_lossless(w, h, rgba).expect("encode lossless WebP");
@@ -22,10 +21,10 @@ fn assert_roundtrip(w: u32, h: u32, rgba: &[u8]) {
     assert_eq!(info.encoded_size, [w, h]);
     assert_eq!(info.upright_size, Some([w, h]));
 
-    let decoder = ::image::codecs::webp::WebPDecoder::new(std::io::Cursor::new(encoded.as_slice()))
+    let mut decoder = image_webp::WebPDecoder::new(std::io::Cursor::new(encoded.as_slice()))
         .expect("WebPDecoder::new");
     assert_eq!(decoder.dimensions(), (w, h));
-    assert_eq!(decoder.color_type(), ::image::ColorType::Rgba8);
+    assert!(decoder.has_alpha());
     let mut decoded = vec![0u8; rgba.len()];
     decoder.read_image(&mut decoded).expect("WebPDecoder::read_image");
     assert_eq!(decoded, rgba, "WebPDecoder must round-trip straight-alpha RGBA bit-exactly ({w}x{h})");
