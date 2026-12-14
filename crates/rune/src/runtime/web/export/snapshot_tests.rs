@@ -466,6 +466,14 @@ fn tx_snapshot_static_html_runs_synchronously_and_respects_live_only() {
     });
     assert!(!stale_erased);
     assert_eq!(rt.state.erased_len, captured_len);
+    assert!(
+        crate::runtime::web_export::static_html_snapshot_hook_registered(),
+        "Tx::snapshot_static_html must register STATIC_HTML_SNAPSHOT_HOOK"
+    );
+    let direct = rt
+        .snapshot_static_html(StaticHtmlOptions::default())
+        .expect("direct Runtime::snapshot_static_html must match Tx snapshot");
+    assert_eq!(direct.byte_len(), captured_len);
 
     rt.frame(0.0);
     assert_eq!(VIEW_CALLS.with(Cell::get), builds_before, "live_only captures must not rebuild view");

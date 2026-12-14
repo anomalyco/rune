@@ -249,6 +249,8 @@ pub struct ImageCache {
 }
 impl ImageCache {
     pub fn new(waker: rune_core::Waker) -> Self {
+        #[cfg(feature = "png")]
+        crate::decode::register_image_icc();
         Self {
             entries: Arc::new(Mutex::new(CacheEntries::new())),
             waker,

@@ -22,7 +22,9 @@ mod webp;
 #[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png", feature = "ico"))]
 pub(crate) use png::decode_png_rgba;
 #[cfg(feature = "png")]
-pub(crate) use png::png_buffer_to_rgba8;
+pub(crate) use png::{png_buffer_to_rgba8, register_image_icc};
+#[cfg(all(test, feature = "icc", feature = "png"))]
+pub(crate) use png::{image_icc_hook_registered, png_rgba8_with_icc};
 #[cfg(any(
     feature = "png",
     all(

@@ -56,6 +56,7 @@ pub use taffy::DetailedGridItemsInfo;
 pub use taffy::DetailedGridTracksInfo;
 #[cfg(any(test, feature = "baseline-taffy"))]
 pub use taffy::TaffyTree as BaselineTaffyTree;
+pub use view::register_css_grid_layout;
 
 #[cfg(not(feature = "baseline-taffy"))]
 pub type LayoutEngine = LayoutStore;

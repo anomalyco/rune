@@ -28,6 +28,68 @@ use crate::style::CompactStyle;
 
 const NONE_DETAIL: DetailedLayoutInfo = DetailedLayoutInfo::None;
 
+type LeafMeasure<'m> =
+    &'m mut (dyn FnMut(LayoutInput, Option<usize>, &CompactStyle) -> LayoutOutput + 'm);
+
+type GridLayoutFn =
+    fn(&mut LayoutStoreView<'_, LeafMeasure<'_>>, NodeId, LayoutInput) -> LayoutOutput;
+
+static CSS_GRID_HOOK: std::sync::OnceLock<GridLayoutFn> = std::sync::OnceLock::new();
+
+/// Registers the CSS Grid solver (`rune_taffy::grid` fast path + `taffy::compute_grid_layout`)
+/// on first CSS Grid style construction so Flex-only apps never root CSS Grid codegen.
+#[inline]
+pub fn register_css_grid_layout() {
+    if CSS_GRID_HOOK.get().is_some() {
+        return;
+    }
+    register_css_grid_layout_cold();
+}
+
+#[cold]
+#[inline(never)]
+fn register_css_grid_layout_cold() {
+    CSS_GRID_HOOK.set(compute_css_grid_layout as GridLayoutFn).ok();
+}
+
+#[cfg(test)]
+pub(crate) fn css_grid_hook_registered() -> bool {
+    CSS_GRID_HOOK.get().is_some()
+}
+
+fn compute_css_grid_layout(
+    view: &mut LayoutStoreView<'_, LeafMeasure<'_>>,
+    node_id: NodeId,
+    inputs: LayoutInput,
+) -> LayoutOutput {
+    let has_oof = view.grid_has_oof_children(node_id);
+    let want_detail = view.store.retain_grid_info || has_oof;
+    if !want_detail
+        && let Some(out) = crate::grid::try_compute_grid_layout(view, node_id, inputs)
+    {
+        if out.oof_candidates.is_empty() {
+            out
+        } else {
+            let prev_keep = core::mem::replace(&mut view.keep_grid_info, true);
+            let out = compute_grid_layout(view, node_id, inputs);
+            view.keep_grid_info = prev_keep;
+            out
+        }
+    } else {
+        let prev_keep = core::mem::replace(&mut view.keep_grid_info, want_detail);
+        let out = compute_grid_layout(view, node_id, inputs);
+        view.keep_grid_info = prev_keep;
+        if !want_detail && !out.oof_candidates.is_empty() {
+            let prev_keep = core::mem::replace(&mut view.keep_grid_info, true);
+            let out = compute_grid_layout(view, node_id, inputs);
+            view.keep_grid_info = prev_keep;
+            out
+        } else {
+            out
+        }
+    }
+}
+
 /// Available border-box width to clamp an auto-width flex row against under CSS fit-content sizing.
 ///
 /// Upstream Taffy 0.15's `determine_container_main_size` returns a single line's sum of flex bases
@@ -255,35 +317,30 @@ where
                                 r
                             }
                             Display::Grid => {
-                                let has_oof = view.grid_has_oof_children(node_id);
-                                let want_detail = view.store.retain_grid_info || has_oof;
-                                if !want_detail
-                                    && let Some(out) =
-                                        crate::grid::try_compute_grid_layout(view, node_id, inputs)
-                                {
-                                    if out.oof_candidates.is_empty() {
-                                        out
-                                    } else {
-                                        let prev_keep =
-                                            core::mem::replace(&mut view.keep_grid_info, true);
-                                        let out = compute_grid_layout(view, node_id, inputs);
-                                        view.keep_grid_info = prev_keep;
-                                        out
-                                    }
+                                if let Some(grid_fn) = CSS_GRID_HOOK.get().copied() {
+                                    let mut grid_view = LayoutStoreView {
+                                        store: &mut *view.store,
+                                        measure_leaf: &mut view.measure_leaf as LeafMeasure<'_>,
+                                        leaf_parent_independent: view.leaf_parent_independent,
+                                        in_whole_rows_col: view.in_whole_rows_col,
+                                        keep_grid_info: view.keep_grid_info,
+                                        container_ctx: view.container_ctx,
+                                        computed_nodes: view.computed_nodes,
+                                    };
+                                    let out = grid_fn(&mut grid_view, node_id, inputs);
+                                    view.keep_grid_info = grid_view.keep_grid_info;
+                                    view.container_ctx = grid_view.container_ctx;
+                                    view.computed_nodes = grid_view.computed_nodes;
+                                    out
                                 } else {
-                                    let prev_keep =
-                                        core::mem::replace(&mut view.keep_grid_info, want_detail);
-                                    let out = compute_grid_layout(view, node_id, inputs);
-                                    view.keep_grid_info = prev_keep;
-                                    if !want_detail && !out.oof_candidates.is_empty() {
-                                        let prev_keep =
-                                            core::mem::replace(&mut view.keep_grid_info, true);
-                                        let out = compute_grid_layout(view, node_id, inputs);
-                                        view.keep_grid_info = prev_keep;
-                                        out
-                                    } else {
-                                        out
-                                    }
+                                    debug_assert!(
+                                        false,
+                                        "Display::Grid container laid out without rune_taffy::register_css_grid_layout()"
+                                    );
+                                    LayoutOutput::from_outer_size(Size {
+                                        width: 0.0,
+                                        height: 0.0,
+                                    })
                                 }
                             }
                             Display::None => unreachable!(),

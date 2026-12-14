@@ -9,10 +9,14 @@ use serde_json::Value;
 use super::*;
 use crate::a11y::roles;
 
+#[cfg(any(test, target_arch = "wasm32"))]
 mod actions;
+#[cfg(any(test, target_arch = "wasm32"))]
 mod focus;
 pub(crate) mod patch;
+#[cfg(any(test, target_arch = "wasm32"))]
 pub(crate) mod schedule;
+#[cfg(any(test, target_arch = "wasm32"))]
 mod sync;
 mod text;
 mod tree;
@@ -23,6 +27,7 @@ pub(crate) use text::clean_slice;
 
 /// Per-frame scroll/commit snapshot used to detect whether scroll or virtual-window movement
 /// happened on the current frame rather than comparing against the last flushed mirror.
+#[cfg(any(test, target_arch = "wasm32"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct FrameStamp {
     commits: u64,
@@ -30,6 +35,7 @@ struct FrameStamp {
     scroll_digest: u64,
 }
 
+#[cfg(any(test, target_arch = "wasm32"))]
 #[derive(Default)]
 pub(crate) struct A11yMirror {
     commits: u64,
