@@ -114,14 +114,17 @@ impl AnyWindowSpec {
         }
     }
 
+    #[cfg(any(feature = "tooling", feature = "devtools", debug_assertions, test))]
     pub(crate) fn try_resolve_args(&mut self, inherited: crate::tooling::Args) -> Result<crate::tooling::Args, crate::tooling::StartError> {
         self.0.try_resolve_args(inherited)
     }
 
     /// Render this window headless; `scale` converts a physical size option to points.
+    #[cfg(any(feature = "tooling", feature = "devtools", debug_assertions, test))]
     pub(crate) fn headless(self, args: crate::tooling::Args, scale: f32) -> Result<(), crate::tooling::StartError> { self.0.headless(args, scale) }
 
     /// Build this window as a hosted window inside a non-`--desktop` headless run.
+    #[cfg(any(feature = "tooling", feature = "devtools", debug_assertions, test))]
     pub(crate) fn into_headless(
         self,
         args: &crate::tooling::Args,
@@ -135,6 +138,7 @@ impl AnyWindowSpec {
     }
 
     /// This window as one member of a `--desktop` composite; `selected` takes `--scene`.
+    #[cfg(any(feature = "tooling", feature = "devtools", debug_assertions, test))]
     pub(crate) fn desktop(self, args: &crate::tooling::Args, selected: bool, scale: f32) -> Result<Box<dyn crate::desktop::Member>, crate::tooling::StartError> {
         self.0.desktop(args, selected, scale)
     }
@@ -195,8 +199,11 @@ trait ErasedWindow {
     fn take_windows(&mut self) -> Vec<AnyWindowSpec>;
     #[cfg_attr(not(any(feature = "tooling", debug_assertions)), allow(dead_code))]
     fn take_overlays(&mut self) -> Vec<AnyWindowSpec> { Vec::new() }
+    #[cfg_attr(not(any(feature = "tooling", feature = "devtools", debug_assertions, test)), allow(dead_code))]
     fn try_resolve_args(&mut self, inherited: crate::tooling::Args) -> Result<crate::tooling::Args, crate::tooling::StartError>;
+    #[cfg_attr(not(any(feature = "tooling", feature = "devtools", debug_assertions, test)), allow(dead_code))]
     fn headless(self: Box<Self>, args: crate::tooling::Args, scale: f32) -> Result<(), crate::tooling::StartError>;
+    #[cfg_attr(not(any(feature = "tooling", feature = "devtools", debug_assertions, test)), allow(dead_code))]
     fn into_headless(
         self: Box<Self>,
         args: &crate::tooling::Args,
@@ -206,6 +213,7 @@ trait ErasedWindow {
         dark: bool,
         wake: crate::tooling::HeadlessWake,
     ) -> Result<crate::tooling::HostedWindow, crate::tooling::StartError>;
+    #[cfg_attr(not(any(feature = "tooling", feature = "devtools", debug_assertions, test)), allow(dead_code))]
     fn desktop(self: Box<Self>, args: &crate::tooling::Args, selected: bool, scale: f32) -> Result<Box<dyn crate::desktop::Member>, crate::tooling::StartError>;
     #[cfg(all(debug_assertions, not(target_arch = "wasm32"), not(target_os = "android")))]
     fn has_dev_state(&self) -> bool;

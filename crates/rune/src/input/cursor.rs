@@ -200,6 +200,7 @@ pub enum Cursor {
 impl Cursor {
     /// The CSS name of this shape (`default`, `pointer`, `col-resize`, ...), which the tree dump
     /// (`--tree`) writes: `none` for [`Cursor::Hidden`] and `image` for an app's own picture.
+    #[cfg(any(feature = "tooling", feature = "devtools", debug_assertions, test))]
     pub(crate) fn css_name(self) -> &'static str {
         match self {
             Cursor::Default => "default",

@@ -153,8 +153,22 @@ pub(crate) mod interaction {
     }
 
     #[inline(always)]
-    pub(crate) const fn on() -> bool {
-        false
+    pub(crate) fn on() -> bool {
+        #[cfg(target_arch = "wasm32")]
+        {
+            false
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *ON.get_or_init(|| {
+                std::env::var_os("RUNE_PERF")
+                    .as_deref()
+                    .and_then(std::ffi::OsStr::to_str)
+                    .map(str::trim)
+                    == Some("1")
+            })
+        }
     }
 
     #[inline(always)]
