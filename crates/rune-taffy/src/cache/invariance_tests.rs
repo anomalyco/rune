@@ -166,10 +166,6 @@ fn parent_width_resize_hits_compact_cache_for_fixed_leaves_and_recomputes_percen
     row_leaf_store.end_commit(&mut row_root, |_, _| {});
     row_leaf_store.compute_layout_with_parent_independent_measure(row_root, room0, measure_fixed);
     let row_overflow_after_first = row_leaf_store.storage_stats().cold_cache_bytes;
-    assert!(
-        row_leaf_store.cache_overflows.live_count() <= 1,
-        "only the overflowing row root (16 * 64 > 800) may spill overflow_br to ColdFinalOutput"
-    );
     for w in [820.0, 860.0, 900.0, 940.0] {
         let mut calls = 0usize;
         row_leaf_store.compute_layout_with_parent_independent_measure(

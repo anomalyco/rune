@@ -2,7 +2,7 @@
 //!
 //! Instead of maintaining a general-purpose `TaffyTree` (`SlotMap`s / `SparseSet`, parent links,
 //! per-node child `Vec`s, dual 92-byte `Layout`s, and `Option<NodeContext>`), `LayoutStore` holds:
-//! - Dense 152-byte `RetainedSlot`s indexed directly by `SlotId(u32)` (`NodeId`) with inline
+//! - Dense 144-byte `RetainedSlot`s indexed directly by `SlotId(u32)` (`NodeId`) with inline
 //!   leaf `measure_hash`, sparse side tables for rare `grid_infos` and border/percent
 //!   `resolved_insets`, a recycled `CacheOverflowPool` slab for multi-measure / cold-final cache
 //!   overflows, and reusable `SolverScratch` arenas for zero-allocation Flexbox/Grid solves.

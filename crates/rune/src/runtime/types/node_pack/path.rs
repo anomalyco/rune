@@ -162,6 +162,7 @@ impl Clone for NodePath {
         if strong == usize::MAX {
             std::process::abort();
         }
+        // SAFETY: `ptr` is a live `PathHeader` allocation owned by `&self` and `strong < usize::MAX`.
         unsafe {
             (*ptr.as_ptr()).strong.set(strong + 1);
         }
@@ -179,6 +180,7 @@ impl Drop for NodePath {
         // SAFETY: `ptr` is a live `PathHeader` allocation owned by this `NodePath`.
         let strong = unsafe { (*ptr.as_ptr()).strong.get() };
         if strong == 1 {
+            // SAFETY: `ptr` is a live `PathHeader` allocation whose `len` is immutable after init.
             let len = unsafe { (*ptr.as_ptr()).len as usize };
             let layout = path_layout(len).expect("NodePath deallocation layout");
             // SAFETY: `strong == 1` means this was the final strong owner, and `layout` matches
@@ -188,6 +190,7 @@ impl Drop for NodePath {
             }
             return;
         }
+        // SAFETY: `ptr` is a live `PathHeader` allocation owned by this `NodePath` and `strong > 1`.
         unsafe {
             (*ptr.as_ptr()).strong.set(strong - 1);
         }
