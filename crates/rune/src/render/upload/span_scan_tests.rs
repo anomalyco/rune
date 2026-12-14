@@ -726,10 +726,10 @@ fn renderer_upload_paths_preserve_batch_counts_promotion_and_loss_recovery() {
     renderer.prepare_ui(device, queue, &mut atlas, &geom, viewport);
     let sr1 = renderer.uploads.stats();
     let globals_delta = renderer.uploads.globals_writes - globals_before;
-    assert_eq!(globals_delta, 2, "resend_uploads rewrites viewport (8 B) and flags (16 B)");
+    assert_eq!(globals_delta, 2, "resend_uploads rewrites viewport (8 B) and tail (24 B)");
     assert_eq!(
         sr1.bytes - sr0.bytes,
-        (geom.len() * size_of::<Instance>() + 24) as u64,
+        (geom.len() * size_of::<Instance>() + std::mem::size_of::<crate::render::Globals>()) as u64,
         "full recovery re-upload writes all instances plus reset globals",
     );
     assert_eq!(

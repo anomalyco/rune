@@ -76,35 +76,14 @@ fn build_stream_view(s: &StreamScene, _: &mut Cx<StreamScene>) -> El {
     if let Some(px) = &s.badge {
         header = header.child(el().key("hdr_badge").size(12.0, 12.0).pixels(px));
     }
-
-    let mut list = col().key("list").w_full().gap(2.0);
-    for idx in 0..(s.row_count + s.extra_rows) {
-        let c0 = ((idx * 37) % 200) as f32 / 255.0;
-        let c1 = ((idx * 73) % 200) as f32 / 255.0;
-        list = list.child(
-            row()
-                .key(format!("r-{idx}"))
-                .w_full()
-                .h(10.0)
-                .px(4.0)
-                .gap(4.0)
-                .fill(rgb(0.10 + c0 * 0.2, 0.12 + c1 * 0.2, 0.18))
-                .child(
-                    el().key(format!("a-{idx}"))
-                        .size(6.0, 6.0)
-                        .fill(rgb(0.85, c0, 0.3)),
-                )
-                .child(
-                    el().key(format!("b-{idx}"))
-                        .size(10.0, 6.0)
-                        .fill(rgb(0.25, 0.7, c1)),
-                )
-                .child(
-                    el().key(format!("c-{idx}"))
-                        .size(8.0, 6.0)
-                        .fill(rgb(c1, 0.4, 0.9)),
-                ),
+    let mut list = col().key("list").w_full().gap(1.0);
+    for idx in 0..s.row_count {
+        let (c0, c1) = (((idx * 37) % 200) as f32 / 255.0, ((idx * 73) % 200) as f32 / 255.0);
+        let r = (0..6).fold(
+            row().key(format!("r-{idx}")).w_full().h(2.0).px(4.0).gap(4.0).fill(rgb(0.10 + c0 * 0.2, 0.12 + c1 * 0.2, 0.18)),
+            |r, j| r.child(el().key(format!("c-{idx}-{j}")).size(6.0, 2.0).fill(rgb(0.2 + j as f32 * 0.15, c0, c1))),
         );
+        list = list.child(r);
     }
 
     let viewport = col()
@@ -145,7 +124,12 @@ fn build_stream_view(s: &StreamScene, _: &mut Cx<StreamScene>) -> El {
         .child(header)
         .child(viewport)
         .child(tail_card);
-
+    if s.extra_rows > 0 {
+        let pips = (0..s.extra_rows).fold(row().key("extra_pips").w(300.0).flex_wrap(), |p, idx| {
+            p.child(el().key(format!("x-{idx}")).size(1.0, 1.0).fill(rgb(0.3, 0.5, 0.7)))
+        });
+        root = root.child(pips);
+    }
     if s.show_raised {
         root = root.child(
             el().key("raised_toast")

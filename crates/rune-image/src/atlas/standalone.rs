@@ -79,25 +79,29 @@ impl ImageAtlas {
 
     /// Defers a non-resident standalone image upload to a live off-UI-thread worker when possible.
     pub(super) fn defer_standalone_upload(
-        &self,
+        &mut self,
         pixels: &Pixels,
         generation: u64,
         pre_uploaded: &mut bool,
     ) -> bool {
-        if *pre_uploaded
-            || self.backing != Backing::Gpu
-            || self.has_uploaded_standalone_sibling(pixels.id, generation)
-        {
+        if *pre_uploaded || self.backing != Backing::Gpu {
             return false;
         }
         let Some(device_key) = self.gpu_device_key else {
             return false;
         };
-        if !crate::gpu_upload::has_live_uploader(device_key)
-            || !crate::gpu_upload::dispatch_gpu_upload_for_pixels(pixels, device_key)
+        if !crate::gpu_upload::has_live_uploader(device_key) {
+            return false;
+        }
+        if pixels.image_state().is_none()
+            && self.has_uploaded_standalone_sibling(pixels.id, generation)
         {
             return false;
         }
+        if !crate::gpu_upload::dispatch_gpu_upload_for_pixels(pixels, device_key) {
+            return false;
+        }
+        self.drop_head_slots_for_source(pixels.id);
         if pixels
             .gpu_slot()
             .is_some_and(|g| g.get_handle(device_key, generation).is_some())

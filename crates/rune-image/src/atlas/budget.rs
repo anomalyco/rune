@@ -368,7 +368,7 @@ impl ImageAtlas {
                     && let Some(gpu) = pixels.gpu_slot()
                     && !pre_uploaded
                 {
-                    gpu.evict_device(dev_key);
+                    gpu.evict_device_if_idle(dev_key, generation);
                 }
             }
         }
@@ -585,7 +585,7 @@ impl ImageAtlas {
                     && let Some(gpu) = pixels.gpu_slot()
                     && !pre_uploaded
                 {
-                    gpu.evict_device(dev_key);
+                    gpu.evict_device_if_idle(dev_key, generation);
                 }
             }
         }
