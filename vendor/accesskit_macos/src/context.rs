@@ -7,9 +7,11 @@ use crate::node::PlatformNode;
 use accesskit::{ActionHandler, ActionRequest};
 use accesskit_consumer::{FullNodeId, Tree};
 use hashbrown::HashMap;
-use objc2::rc::{Id, WeakId};
+use objc2::{
+    MainThreadMarker,
+    rc::{Retained, Weak},
+};
 use objc2_app_kit::*;
-use objc2_foundation::MainThreadMarker;
 use std::fmt::Debug;
 use std::sync::{Arc, atomic::AtomicU64};
 use std::{cell::RefCell, rc::Rc};
@@ -33,10 +35,10 @@ impl<H: ActionHandler> ActionHandlerNoMut for ActionHandlerWrapper<H> {
 }
 
 pub(crate) struct Context {
-    pub(crate) view: WeakId<NSView>,
+    pub(crate) view: Weak<NSView>,
     pub(crate) tree: RefCell<Tree>,
     pub(crate) action_handler: Rc<dyn ActionHandlerNoMut>,
-    platform_nodes: RefCell<HashMap<FullNodeId, Id<PlatformNode>>>,
+    platform_nodes: RefCell<HashMap<FullNodeId, Retained<PlatformNode>>>,
     pub(crate) mtm: MainThreadMarker,
     // Rune (vendor/accesskit_macos.patch): per-adapter monotonic timestamp (milliseconds since
     // `AX_QUERY_EPOCH`, biased by `+1` so `0` means unobserved) updated by external `NSView`,
@@ -60,7 +62,7 @@ impl Debug for Context {
 impl Context {
     #[allow(dead_code)]
     pub(crate) fn new(
-        view: WeakId<NSView>,
+        view: Weak<NSView>,
         tree: Tree,
         action_handler: Rc<dyn ActionHandlerNoMut>,
         mtm: MainThreadMarker,
@@ -78,7 +80,7 @@ impl Context {
     // per-window AX query timestamp so `PlatformNode` and `CustomActionTarget` reads renew only
     // that window's idle lease.
     pub(crate) fn with_ax_query_tracker(
-        view: WeakId<NSView>,
+        view: Weak<NSView>,
         tree: Tree,
         action_handler: Rc<dyn ActionHandlerNoMut>,
         mtm: MainThreadMarker,
@@ -94,7 +96,10 @@ impl Context {
         })
     }
 
-    pub(crate) fn get_or_create_platform_node(self: &Rc<Self>, id: FullNodeId) -> Id<PlatformNode> {
+    pub(crate) fn get_or_create_platform_node(
+        self: &Rc<Self>,
+        id: FullNodeId,
+    ) -> Retained<PlatformNode> {
         let mut platform_nodes = self.platform_nodes.borrow_mut();
         if let Some(result) = platform_nodes.get(&id) {
             return result.clone();
@@ -105,7 +110,7 @@ impl Context {
         result
     }
 
-    pub(crate) fn remove_platform_node(&self, id: FullNodeId) -> Option<Id<PlatformNode>> {
+    pub(crate) fn remove_platform_node(&self, id: FullNodeId) -> Option<Retained<PlatformNode>> {
         let mut platform_nodes = self.platform_nodes.borrow_mut();
         platform_nodes.remove(&id)
     }
