@@ -39,13 +39,14 @@ pub(crate) mod playground {
         }
     }
 
-    /// Uninhabited zero-sized placeholder for `RuntimeHooks::playground` when `devtools` is off.
-    /// Because `never` is uninhabited, `Option<Box<Live<S>>>` is zero-sized and every `Some` arm
-    /// in `AppDriver` optimizes away without instantiating any playground vtable or UI code.
+    /// Uninhabited placeholder for `RuntimeHooks::playground` when `devtools` is off.
+    /// `Option<Box<Live<S>>>` stays pointer-sized (8 B on 64-bit) and always `None` (never
+    /// allocated), while `TxCold::playground` retains an empty `Vec<Request>` of zero-sized
+    /// uninhabited elements (zero heap allocation); every `Some` arm in `AppDriver` optimizes
+    /// away without instantiating any playground vtable or UI code.
     pub(crate) struct Live<S> {
         never: Infallible,
         _s: PhantomData<fn(S)>,
-        pub(crate) played: u64,
     }
 
     impl<S: 'static> Live<S> {
