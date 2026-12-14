@@ -41,6 +41,7 @@ impl NodeIndex {
         self.len = 0;
         self.synced_len = None;
         self.committed_scan_flags = 0;
+        self.clear_solve_meta();
     }
 
     pub(in crate::runtime) fn insert(&mut self, id: NodeId, i: usize) {
@@ -112,6 +113,15 @@ impl NodeIndex {
     #[inline(always)]
     pub(in crate::runtime) fn last_solve_bumped_reused_epoch(&self) -> bool {
         self.last_solve_bumped_reused_epoch
+    }
+
+    /// Invalidates per-solve Taffy visit and virtual-grid identity tokens so post-commit
+    /// solves (such as `live_size`) never reuse a prior commit's `measure_grid_children` skip.
+    #[inline(always)]
+    pub(in crate::runtime) fn clear_solve_meta(&mut self) {
+        self.last_solve_taffy_visits = None;
+        self.same_grid_id = None;
+        self.same_grid_multi = false;
     }
 
     #[inline(always)]

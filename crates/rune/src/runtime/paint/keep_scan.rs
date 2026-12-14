@@ -331,7 +331,11 @@ pub(super) struct SameTopoState {
 impl SameTopoState {
     #[inline(always)]
     pub(super) fn matches(&self, prev_gen: u64, cur_gen: u64, len: usize) -> bool {
-        self.valid && self.base_gen == prev_gen && self.to_gen == cur_gen && self.len == len
+        self.valid
+            && self.len == len
+            && self.to_gen == cur_gen
+            && prev_gen >= self.base_gen
+            && prev_gen <= self.to_gen
     }
 
     #[inline(always)]
@@ -355,8 +359,9 @@ impl PaintKeep {
         skip_spans: &[crate::runtime::memo_reuse::CleanApplySpan],
         reused: &[crate::runtime::memo_reuse::ReusedSpan], virtual_lists: &[usize], text_fill_gen: u64,
     ) {
+        let prev_painted = self.cur_nodes_gen == Some(prev_gen);
         let st = &mut self.same_topo;
-        if st.valid && st.to_gen == prev_gen && st.len == len { st.to_gen = cur_gen; }
+        if !prev_painted && st.valid && st.to_gen == prev_gen && st.len == len { st.to_gen = cur_gen; }
         else { (st.base_gen, st.to_gen, st.len, st.valid) = (prev_gen, cur_gen, len, true); }
         st.clean_spans.clear();
         if !clean_epochs_proven || skip_spans.is_empty() || text_fill_gen != st.text_fill_gen_at_paint { return; }

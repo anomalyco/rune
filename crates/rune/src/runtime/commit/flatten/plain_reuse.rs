@@ -416,4 +416,5 @@ pub(super) fn try_reuse_plain_same_slot(
 }
 
 #[cfg(test)]
+#[path = "plain_reuse_tests.rs"]
 mod plain_reuse_tests;

@@ -217,6 +217,11 @@ pub(in crate::runtime) struct PaintKeep {
     /// Tests: nodes copied (or verified as copyable) in the last paint.
     #[cfg(test)]
     pub(in crate::runtime) last_kept: usize,
+    /// Tests: whether the last `keep_begin` hit `same_topo_known` and `fast_clean_own`.
+    #[cfg(test)]
+    pub(in crate::runtime) last_same_topo_fast: bool,
+    #[cfg(test)]
+    pub(in crate::runtime) last_clean_span_fast: bool,
     /// Tests: suppress strict-mode panic in `record_mismatch` when intentionally probing a mismatch.
     #[cfg(test)]
     pub(in crate::runtime) allow_check_mismatch: bool,
@@ -701,6 +706,11 @@ impl RuntimeCore {
         k.prev_plain_own = (!has_lifted).then_some(scan_ctx.plain_own).flatten();
         k.same_topo.text_fill_gen_at_paint = text_fill_gen;
         layout_shift::propagate_scan_flags(same_topo && reuse_end, &self.tree.nodes, &k.prev, &k.old, &k.end, &mut k.scan_flags);
+        #[cfg(test)]
+        {
+            k.last_same_topo_fast = same_topo_known;
+            k.last_clean_span_fast = fast_clean_own.is_some();
+        }
         k.global_miss_reason = None;
         k.last_same_topo = same_topo;
         k.last_evicted_pages = evicted_pages;

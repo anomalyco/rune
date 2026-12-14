@@ -253,6 +253,7 @@ impl RuntimeCore {
         scratch.exit_parents = exit_parents;
         self.tree.nodes = nodes;
         self.tree.node_index.mark_synced(self.tree.nodes.len());
+        self.tree.node_index.clear_solve_meta();
         if !self.motion.reflow_widths.is_empty() {
             let (tree, scene) = (&self.tree, &self.scene);
             self.motion.reflow_widths.retain(|&id, last| {

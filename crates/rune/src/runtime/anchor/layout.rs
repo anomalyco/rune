@@ -277,13 +277,8 @@ impl Measurement<'_> {
     }
 
     /// Places every node from `taffy`'s layout, skipping `taffy.box_layout` and
-    /// `tables.set_node_inset` on unchanged `same_path` [`ReusedSpan`] interiors whose root
-    /// geometry/inset is bit-identical and whose interior Taffy slots were not written this solve.
-    pub(in crate::runtime) fn place_with_reused(&mut self, taffy: &LayoutEngine, nodes: &mut [Node], reused: &[ReusedSpan]) {
-        let _ = self.place_with_reused_inner(taffy, nodes, reused, None);
-    }
-
-    /// Like [`Self::place_with_reused`], also reporting `above.fit` presence and clean text spans.
+    /// `tables.set_node_inset` on unchanged `same_path` [`ReusedSpan`] interiors/siblings whose
+    /// geometry/inset is bit-identical, and reporting `above.fit` presence and clean text spans.
     pub(in crate::runtime) fn place_with_reused_for_solve(&mut self, taffy: &LayoutEngine, nodes: &mut [Node], reused: &[ReusedSpan], text_epoch: u64, scale_bits: u32) -> PlaceSummary {
         self.place_with_reused_inner(taffy, nodes, reused, Some((text_epoch, scale_bits)))
     }
@@ -299,6 +294,7 @@ impl Measurement<'_> {
                 id
             })
         };
+        if text_check.is_none() { self.node_index.clear_solve_meta(); }
         if !reuse_index { self.node_index.rebuild(nodes.len()); }
         let mut has_above_fit = false;
         let mut clean_text_spans = Vec::new();

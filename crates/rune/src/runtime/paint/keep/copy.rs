@@ -792,4 +792,5 @@ pub(in crate::runtime) fn sibling_bulk_copy_stats() -> (usize, usize) {
 }
 
 #[cfg(test)]
+#[path = "copy_tests.rs"]
 mod copy_tests;

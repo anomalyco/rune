@@ -442,3 +442,139 @@ fn non_virtual_padded_siblings_coalesce_and_preserve_inset_across_resize() {
     fresh_narrow.frame(0.0);
     assert_full_parity(&rt, &fresh_narrow, "non-virtual-narrow-elide");
 }
+
+#[test]
+fn clean_apply_spans_checks_resting_and_replaced_view_on_later_coalesced_siblings() {
+    #[derive(Clone)]
+    struct State {
+        active: usize,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let font = TextStyle::new(12.0, 400.0);
+        col()
+            .key("list")
+            .w_full()
+            .gap(2.0)
+            .children((0..6).map(|i| {
+                let fill = if i == s.active {
+                    Color {
+                        r: 0.85,
+                        g: 0.25,
+                        b: 0.2,
+                        a: 1.0,
+                    }
+                } else {
+                    Color {
+                        r: 0.14,
+                        g: 0.16,
+                        b: 0.2,
+                        a: 1.0,
+                    }
+                };
+                row()
+                    .key(format!("s-{i}"))
+                    .w_full()
+                    .h(24.0)
+                    .fill(fill)
+                    .child(text(format!("S{i}")).font(font).color(Color::WHITE))
+            }))
+    }
+
+    let env = Env::new(true, 1.0);
+    let mut rt = Runtime::new(State { active: 0 }, view, (300.0, 240.0), env);
+    rt.frame(0.0);
+
+    // Locate siblings s-1..=s-5 and construct a coalesced multi-sibling ReusedSpan covering them.
+    let core = rt.core_mut();
+    let s1 = core
+        .tree
+        .nodes
+        .iter()
+        .position(|n| n.key.as_deref() == Some("s-1"))
+        .unwrap();
+    let s3 = core
+        .tree
+        .nodes
+        .iter()
+        .position(|n| n.key.as_deref() == Some("s-3"))
+        .unwrap();
+    let span_len = core.tree.nodes.len() - s1;
+    let coalesced = [memo_reuse::ReusedSpan {
+        new_start: s1,
+        old_start: s1,
+        len: span_len,
+        same_path: true,
+        moved: true,
+    }];
+    let nodes: Vec<Node> = core.tree.nodes.clone();
+    let empty_live = crate::runtime::HashMap::default();
+
+    // Perturb later coalesced sibling `s-3`'s resting Scene frame without changing `local`:
+    // `clean_apply_spans` must NOT skip `s-3` even though `s-1` (span root) is resting.
+    let s3_id = core.tree.nodes[s3].id;
+    let shifted = crate::runtime::MRect::new(
+        core.tree.nodes[s3].local.x + 12.0,
+        core.tree.nodes[s3].local.y,
+        core.tree.nodes[s3].local.w,
+        core.tree.nodes[s3].local.h,
+    );
+    core.scene.set(s3_id, rune_motion::prop::FRAME, shifted);
+
+    let mut out = Vec::new();
+    core.commit.clean_apply_spans(
+        &core.tree,
+        &core.scene,
+        &core.motion,
+        &empty_live,
+        &nodes,
+        &coalesced,
+        true,
+        |_| 0.0,
+        &mut out,
+    );
+    assert!(
+        !memo_reuse::is_in_clean_spans(&out, s3),
+        "later coalesced sibling with non-resting Scene frame must NOT be skipped"
+    );
+    assert!(
+        memo_reuse::is_in_clean_spans(&out, s1),
+        "resting first sibling in coalesced span must remain clean"
+    );
+
+    // Also verify `VirtualList::replaced_view()` blocks EVERY coalesced sibling root (not only `s-1`).
+    core.scene
+        .set(s3_id, rune_motion::prop::FRAME, core.tree.nodes[s3].local);
+    let list_idx = core
+        .tree
+        .nodes
+        .iter()
+        .position(|n| n.key.as_deref() == Some("list"))
+        .unwrap();
+    let list_path = core.tree.nodes[list_idx].path.as_str().to_owned();
+    let mut nodes_v = nodes;
+    nodes_v[list_idx]
+        .flags
+        .set(types::NodeFlags::VIRTUAL_LIST, true);
+    let mut vl = crate::el::virtual_list::VirtualList::default();
+    vl.keys_fresh = true;
+    vl.held = false;
+    assert!(vl.replaced_view());
+    core.commit.virtuals.insert(list_path, vl);
+    out.clear();
+    core.commit.clean_apply_spans(
+        &core.tree,
+        &core.scene,
+        &core.motion,
+        &empty_live,
+        &nodes_v,
+        &coalesced,
+        true,
+        |_| 0.0,
+        &mut out,
+    );
+    assert!(
+        !memo_reuse::is_in_clean_spans(&out, s1) && !memo_reuse::is_in_clean_spans(&out, s3),
+        "replaced_view() must prevent skipping both first and later coalesced sibling roots"
+    );
+}

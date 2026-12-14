@@ -198,29 +198,44 @@ fn bulk_sibling_keep_copy_on_virtual_grid_matches_fresh_strict_and_force_copy() 
     }
     assert_eq!(rt_verify.core().paint.keep.check_mismatches, 0);
 
-    // Frame 2: mid-grid color mutation must coalesce clean siblings into bulk copies.
-    reset_sibling_bulk_copy_stats();
-    rt_copy.update(|s, tx| {
-        tx.instant();
-        s.active = 61;
-    });
-    rt_copy.frame(2.0 / 60.0);
-    let (bulk_copies, absorbed) = sibling_bulk_copy_stats();
-    assert_eq!(
-        bulk_copies, 2,
-        "expected 2 bulk sibling copies around mutated cells [60, 61], got {bulk_copies}"
-    );
-    assert!(
-        absorbed >= 100,
-        "expected >= 100 clean grid cells absorbed by bulk sibling copies, got {absorbed}"
-    );
+    // Frames 2, 3, 4: steady-state mutations must keep `same_topo_known`, `fast_clean_own`,
+    // and bulk sibling copies active across consecutive painted commits (not just Frame 2!).
+    for (step, next_active) in [(2u32, 61usize), (3, 62), (4, 63)] {
+        reset_sibling_bulk_copy_stats();
+        rt_copy.update(|s, tx| {
+            tx.instant();
+            s.active = next_active;
+        });
+        rt_copy.frame(f64::from(step) / 60.0);
+        let (bulk_copies, absorbed) = sibling_bulk_copy_stats();
+        assert_eq!(
+            bulk_copies, 2,
+            "frame {step}: expected 2 bulk sibling copies around mutated cells, got {bulk_copies}"
+        );
+        assert!(
+            absorbed >= 100,
+            "frame {step}: expected >= 100 clean grid cells absorbed, got {absorbed}"
+        );
+        assert!(
+            rt_copy.core().paint.keep.last_same_topo_fast,
+            "frame {step}: same_topo_known fast path must stay active after prior paint"
+        );
+        assert!(
+            rt_copy.core().paint.keep.last_clean_span_fast,
+            "frame {step}: fast_clean_own span path must stay active after prior paint"
+        );
 
-    rt_verify.update(|s, tx| {
-        tx.instant();
-        s.active = 61;
-    });
-    rt_verify.frame(2.0 / 60.0);
-    assert_eq!(rt_verify.core().paint.keep.check_mismatches, 0);
+        rt_verify.update(|s, tx| {
+            tx.instant();
+            s.active = next_active;
+        });
+        rt_verify.frame(f64::from(step) / 60.0);
+        assert_eq!(rt_verify.core().paint.keep.check_mismatches, 0);
+        assert!(
+            rt_verify.core().paint.keep.last_same_topo_fast,
+            "frame {step}: verify runtime must keep same_topo_known active"
+        );
+    }
 
     let mut fresh = Runtime::new(rt_copy.state.clone(), view, (640.0, 800.0), env);
     fresh.frame(0.0);
@@ -333,7 +348,7 @@ fn bulk_sibling_keep_copy_rebases_mixed_hits_accurately() {
                 // Deliberately leave sibling 0 without a hit handler and attach handlers to odd
                 // siblings so `merged_ranges[0]` starts at a non-zero sibling inside the bulk run.
                 if i % 2 == 1 {
-                    item = item.on_click(|st: &mut State, _| st.clicks += 1);
+                    item = item.on_press(|st: &mut State, _| st.clicks += 1);
                 }
                 item
             }))
