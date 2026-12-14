@@ -72,8 +72,8 @@ pub struct Uploads {
     /// `Atlas::resets` as last seen by `prepare`, so page resets invalidate layer render reuse
     /// even when zero new glyphs upload on the same frame.
     pub atlas_resets: u64,
-    /// `Atlas::clock` as last seen by `prepare`, so per-page evictions or overflow additions
-    /// advance `atlas_structural_gen` and fail closed on prefix proofs.
+    /// `Atlas::global_clock` as last seen by `prepare`, so real atlas evictions/resets
+    /// advance `atlas_structural_gen` while pure overflow-page appends stay non-evicting.
     pub atlas_clock: u64,
     /// `(paint, patched, (ptr, len))` of the next live UI frame (`Renderer::next_instances`).
     pub next: Option<(u64, Option<Vec<u32>>, (usize, usize))>,

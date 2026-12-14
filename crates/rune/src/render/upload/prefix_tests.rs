@@ -586,16 +586,24 @@ fn verified_prefix_skip_preserves_shadow_telemetry_batches_damage_and_gpu_pixels
             assert!(stats.compared_instances < (rig.rt_fast.instances.len() as u64) / 2);
         }
 
-        // Suffix-only edit (root fill at instance 0 changes -> prefix_len == 0, suffix_len >= 4 * BLOCK)
-        // must still validate and hit through `Renderer::prepare_ui` with byte-identical GPU pixels.
+        // Root fill edit at instance 0: with `extra_rows == 0`, clean interior spans skip unchanged blocks;
+        // with trailing `extra_rows = 4 * BLOCK`, a true suffix skip (`suffix_len >= 4 * BLOCK`) also hits.
         rig.mutate_instant(dt, |s| s.root_fill = rgb(0.14, 0.11, 0.20));
+        let (sp, sstats) = rig.render_and_check(&format!("copies={copies_mode} interior-spans"));
+        let sp = sp.expect("interior-spans proof");
+        assert_eq!((sp.prefix_len, sp.suffix_len), (0, 0));
+        assert!(sp.span_count >= 1 && sp.total_clean_instances() >= 4 * BLOCK, "sp={sp:?}");
+        assert_eq!((sstats.prefix_hits, sstats.prefix_fallbacks), (1, 0));
+        assert_eq!(sstats.skipped_prefix_instances, sp.total_clean_instances() as u64);
+        assert_eq!(sstats.scanned_instances, (rig.rt_fast.instances.len() - sp.total_clean_instances()) as u64);
+        rig.mutate_instant(dt, |s| s.extra_rows = 4 * BLOCK);
+        rig.render_and_check("seed trailing pips");
+        rig.mutate_instant(dt, |s| s.root_fill = rgb(0.10, 0.15, 0.22));
         let (sp, sstats) = rig.render_and_check(&format!("copies={copies_mode} suffix-only"));
         let sp = sp.expect("suffix-only proof");
         assert_eq!(sp.prefix_len, 0);
         assert!(sp.suffix_len >= 4 * BLOCK, "got suffix_len={}", sp.suffix_len);
         assert_eq!((sstats.prefix_hits, sstats.prefix_fallbacks), (1, 0));
-        assert_eq!(sstats.skipped_prefix_instances, sp.total_clean_instances() as u64);
-        assert_eq!(sstats.scanned_instances, (rig.rt_fast.instances.len() - sp.total_clean_instances()) as u64);
     }
 }
 

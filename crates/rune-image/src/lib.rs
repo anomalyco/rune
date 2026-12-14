@@ -105,6 +105,14 @@ pub use gpu_upload::{
     PublishedTail, STANDALONE_IMAGE_THRESHOLD, StandalonePageMeta, register_gpu_uploader,
     unregister_gpu_uploader,
 };
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
+pub use gpu_upload::set_allowed_gpu_uploaders_for_test;
+#[cfg(all(any(test, feature = "test-hooks"), not(all(target_arch = "wasm32", target_os = "unknown"))))]
+#[doc(hidden)]
+pub use gpu_upload::test_scope::{
+    ScopeGuard as GpuBudgetTestScopeGuard, enter as enter_gpu_budget_test_scope,
+};
 pub use heif::HeifError;
 pub use heif::heif_available;
 pub use heif::heif_release;
@@ -263,8 +271,8 @@ pub(crate) struct State {
     followers: std::sync::Mutex<Followers>,
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     following: std::sync::Mutex<Option<Arc<State>>>,
-    #[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
-    test_gpu_epoch: u64,
+    #[cfg(all(any(test, feature = "test-hooks"), not(all(target_arch = "wasm32", target_os = "unknown"))))]
+    pub(crate) test_gpu_epoch: u64,
     #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
     pub(crate) fetch_cancel: std::sync::atomic::AtomicU32,
 }
@@ -296,14 +304,14 @@ impl State {
             followers: std::sync::Mutex::new(Followers::Decoding(Vec::new())),
             #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
             following: std::sync::Mutex::new(None),
-            #[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
+            #[cfg(all(any(test, feature = "test-hooks"), not(all(target_arch = "wasm32", target_os = "unknown"))))]
             test_gpu_epoch: 0,
             #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
             fetch_cancel: std::sync::atomic::AtomicU32::new(0),
         }
     }
 
-    #[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
+    #[cfg(all(any(test, feature = "test-hooks"), not(all(target_arch = "wasm32", target_os = "unknown"))))]
     #[allow(dead_code)]
     pub(crate) fn with_test_gpu_epoch(mut self, epoch: u64) -> Self {
         self.test_gpu_epoch = epoch;
@@ -312,12 +320,12 @@ impl State {
 
     #[inline]
     pub(crate) fn gpu_budget_active(&self) -> bool {
-        #[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
+        #[cfg(all(any(test, feature = "test-hooks"), not(all(target_arch = "wasm32", target_os = "unknown"))))]
         {
-            crate::residency::gpu_budget_active()
-                && gpu_upload::test_scope::is_epoch_active(self.test_gpu_epoch)
+            let ae = gpu_upload::test_scope::active_epoch();
+            crate::residency::gpu_budget_active() && (ae == 0 || self.test_gpu_epoch == ae)
         }
-        #[cfg(not(all(test, not(all(target_arch = "wasm32", target_os = "unknown")))))]
+        #[cfg(not(all(any(test, feature = "test-hooks"), not(all(target_arch = "wasm32", target_os = "unknown")))))]
         {
             crate::residency::gpu_budget_active()
         }
@@ -331,7 +339,13 @@ impl State {
             gpu_upload::test_scope::is_epoch_active(self.test_gpu_epoch)
                 && gpu_upload::has_any_live_uploader()
         }
-        #[cfg(not(test))]
+        #[cfg(all(not(test), feature = "test-hooks"))]
+        {
+            let ae = gpu_upload::test_scope::active_epoch();
+            (ae == 0 || self.test_gpu_epoch == ae)
+                && gpu_upload::has_any_live_uploader_for_epoch(self.test_gpu_epoch)
+        }
+        #[cfg(not(any(test, feature = "test-hooks")))]
         {
             gpu_upload::has_any_live_uploader()
         }
