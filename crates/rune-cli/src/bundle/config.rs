@@ -1,5 +1,5 @@
-//! Configuration loading, precedence merging, secret-key rejection, and input validation
-//! for `rune bundle`:
+//! Configuration loading, precedence merging, virtual workspace `-p` resolution, secret-key
+//! rejection, and input validation for `rune bundle`:
 //! defaults < `Cargo.toml` `[package.metadata.rune.bundle]` < `rune.toml` `[bundle]` < env < CLI.
 
 use std::collections::BTreeMap;
@@ -13,6 +13,7 @@ use toml_edit::{Item, TableLike};
 use crate::CliError;
 use crate::args::{error_fmt, usage_fmt};
 use crate::bundle::{BundleArch, BundleArgs, BundleFormat, BundleTargetOs};
+use crate::bundle::workspace::resolve_workspace_member_manifest;
 use crate::config::{find_manifest, load_crate_meta, parse_toml};
 
 pub const DEFAULT_MIN_MACOS: &str = "13.0";
@@ -249,11 +250,7 @@ pub fn resolve_bundle_config_with_env(
         });
 
     let name = args.name.clone().or(merged.name).unwrap_or_else(|| package.clone());
-    let app_id = args
-        .id
-        .clone()
-        .or(merged.id)
-        .unwrap_or_else(|| default_bundle_id(&package));
+    let app_id = args.id.clone().or(merged.id).unwrap_or_else(|| default_bundle_id(&package));
     let version = args
         .version
         .clone()
@@ -270,7 +267,6 @@ pub fn resolve_bundle_config_with_env(
     for raw in &args.resources {
         resources.push(parse_resource_spec(raw, cwd)?);
     }
-
     let mut schemes = merged.schemes.unwrap_or_default();
     for scheme in &args.schemes {
         let lower = scheme.trim().to_ascii_lowercase();
@@ -278,7 +274,6 @@ pub fn resolve_bundle_config_with_env(
             schemes.push(lower);
         }
     }
-
     let mut file_types = merged.file_types.unwrap_or_default();
     for raw in &args.file_types {
         file_types.push(parse_file_type_spec(raw)?);
@@ -367,23 +362,26 @@ fn load_project_context(
         Err(_) if args.manifest_path.is_none() && args.bin_path.is_some() => None,
         Err(err) => return Err(err),
     };
-    let Some(manifest_path) = manifest_opt else {
+    let Some(initial_manifest) = manifest_opt else {
         return Ok((None, cwd.to_path_buf(), cwd.to_path_buf(), None, None));
     };
-    match load_crate_meta(&manifest_path) {
-        Ok(meta) => Ok((
-            Some(meta.manifest_path),
-            meta.crate_dir,
-            meta.workspace_root,
-            Some(meta.package_name),
-            meta.package_version,
-        )),
-        Err(_) if args.bin_path.is_some() && args.manifest_path.is_none() => {
-            let dir = manifest_path.parent().unwrap_or(cwd).to_path_buf();
-            Ok((None, dir.clone(), dir, None, None))
-        }
-        Err(err) => Err(err),
-    }
+
+    let allow_standalone = args.bin_path.is_some() && args.manifest_path.is_none();
+    let Some(member_manifest) =
+        resolve_workspace_member_manifest(&initial_manifest, args.package.as_deref(), allow_standalone)?
+    else {
+        let dir = initial_manifest.parent().unwrap_or(cwd).to_path_buf();
+        return Ok((None, dir.clone(), dir, None, None));
+    };
+
+    let meta = load_crate_meta(&member_manifest)?;
+    Ok((
+        Some(meta.manifest_path),
+        meta.crate_dir,
+        meta.workspace_root,
+        Some(meta.package_name),
+        meta.package_version,
+    ))
 }
 
 fn validate_resolved_config(cfg: &ResolvedBundleConfig) -> Result<(), CliError> {
@@ -521,7 +519,8 @@ pub fn validate_relative_resource_path(raw: &str) -> Result<String, CliError> {
     crate::bundle::archive::normalize_archive_path(raw)
 }
 
-/// Parses `--resource <src[:dst]>`, handling Windows drive letters (`C:\...`) safely.
+/// Parses `--resource <src[:dst]>`, handling Windows drive letters (`C:\...`) and UNC paths
+/// (`\\server\...`) identically across Windows, macOS, and Linux hosts.
 pub fn parse_resource_spec(raw: &str, base_dir: &Path) -> Result<ResourceEntry, CliError> {
     if raw.is_empty() {
         return Err(CliError::usage("--resource must not be empty"));
@@ -539,9 +538,9 @@ pub fn parse_resource_spec(raw: &str, base_dir: &Path) -> Result<ResourceEntry, 
     let dst = match dst_raw {
         Some(explicit) => validate_relative_resource_path(explicit)?,
         None => {
-            let name = Path::new(src_raw)
-                .file_name()
-                .and_then(|s| s.to_str())
+            let name = src_raw
+                .rsplit(['/', '\\'])
+                .find(|s| !s.is_empty())
                 .ok_or_else(|| usage_fmt(format_args!("invalid --resource '{raw}': cannot infer destination name")))?;
             validate_relative_resource_path(name)?
         }
@@ -560,8 +559,8 @@ pub fn parse_file_type_spec(raw: &str) -> Result<FileTypeAssoc, CliError> {
     let ft = FileTypeAssoc {
         ext: parts[0].trim().trim_start_matches('.').to_ascii_lowercase(),
         mime: parts[1].trim().to_ascii_lowercase(),
-        uti: parts.get(2).map(|s| s.trim()).filter(|s| !s.is_empty()).map(ToString::to_string),
-        role: parts.get(3).map(|s| s.trim()).filter(|s| !s.is_empty()).unwrap_or("Viewer").to_string(),
+        uti: parts.get(2).copied().map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string),
+        role: parts.get(3).copied().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("Viewer").to_string(),
     };
     validate_file_type(&ft)?;
     Ok(ft)
@@ -626,23 +625,19 @@ fn load_cargo_bundle_metadata(manifest_path: &Path, crate_dir: &Path) -> Result<
     parse_bundle_table(table, manifest_path, crate_dir)
 }
 
-fn load_rune_toml_bundle(crate_dir: &Path, workspace_root: &Path) -> Result<Option<FileBundleConfig>, CliError> {
+pub(crate) fn load_rune_toml_bundle(crate_dir: &Path, workspace_root: &Path) -> Result<Option<FileBundleConfig>, CliError> {
     let crate_cfg = crate_dir.join("rune.toml");
     let (path, base_dir, text) = if let Some(text) = read_optional_file(&crate_cfg)? {
         (crate_cfg, crate_dir, text)
     } else if workspace_root != crate_dir {
         let ws_cfg = workspace_root.join("rune.toml");
-        let Some(text) = read_optional_file(&ws_cfg)? else {
-            return Ok(None);
-        };
+        let Some(text) = read_optional_file(&ws_cfg)? else { return Ok(None); };
         (ws_cfg, workspace_root, text)
     } else {
         return Ok(None);
     };
     let doc = parse_toml(&text, &path)?;
-    let Some(table) = doc.get("bundle").and_then(Item::as_table_like) else {
-        return Ok(None);
-    };
+    let Some(table) = doc.get("bundle").and_then(Item::as_table_like) else { return Ok(None); };
     parse_bundle_table(table, &path, base_dir).map(Some)
 }
 
@@ -725,13 +720,22 @@ fn apply_overlay(base: &mut FileBundleConfig, o: FileBundleConfig) {
     ov!(resources); ov!(schemes); ov!(file_types); ov!(category); ov!(copyright); ov!(min_macos);
     ov!(entitlements); ov!(mic); ov!(camera); ov!(formats); ov!(sign_identity); ov!(notarize);
     ov!(sign); ov!(publisher);
-    for (k, v) in o.usage_descriptions {
-        base.usage_descriptions.insert(k, v);
+    for (k, v) in o.usage_descriptions { base.usage_descriptions.insert(k, v); }
+}
+
+/// Detects Unix absolute paths as well as Windows drive-letter (`C:\...`, `C:/...`) and UNC (`\\...`)
+/// paths regardless of the host OS.
+fn is_absolute_cross_platform(path: &Path) -> bool {
+    if path.is_absolute() {
+        return true;
     }
+    let Some(s) = path.to_str() else { return false };
+    let b = s.as_bytes();
+    (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':') || s.starts_with("\\\\")
 }
 
 fn resolve_relative(base_dir: &Path, path: &Path) -> PathBuf {
-    if path.is_absolute() { path.to_path_buf() } else { base_dir.join(path) }
+    if is_absolute_cross_platform(path) { path.to_path_buf() } else { base_dir.join(path) }
 }
 
 fn read_optional_file(path: &Path) -> Result<Option<String>, CliError> {
@@ -762,7 +766,7 @@ fn expect_bool(item: &Item, key: &str, path: &Path) -> Result<bool, CliError> {
     item.as_bool().ok_or_else(|| invalid_field(path, key, "must be a boolean"))
 }
 
-fn expect_string_array(item: &Item, key: &str, path: &Path) -> Result<Vec<String>, CliError> {
+pub(crate) fn expect_string_array(item: &Item, key: &str, path: &Path) -> Result<Vec<String>, CliError> {
     let arr = item.as_array().ok_or_else(|| invalid_field(path, key, "must be an array of strings"))?;
     let mut values = Vec::with_capacity(arr.len());
     for elem in arr.iter() {

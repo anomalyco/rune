@@ -23,8 +23,9 @@ use crate::bundle::macos::{
 };
 use crate::bundle::pipeline::{execute_bundle_for_host, receipt_path};
 use crate::bundle::windows::{
-    WindowsSignMethod, build_makeappx_command, build_signtool_command, render_appx_manifest,
-    resolve_windows_sign_method, semver_to_msix_version,
+    DEFAULT_MSIX_ICON_PNG, WindowsSignMethod, assemble_win_dir, build_makeappx_command,
+    build_signtool_command, render_appx_manifest, resolve_msix_version,
+    resolve_windows_sign_method, semver_to_msix_version, stage_msix_dir,
 };
 use crate::bundle::{BundleArgs, BundleFormat, BundleTargetOs};
 use crate::external::is_builtin_command;
@@ -239,10 +240,14 @@ fn strict_input_validation_rejects_malformed_ids_schemes_xml_and_traversal() {
     assert!(validate_xml_text("field", "bad\u{0000}nul").is_err());
 
     let base = Path::new("project");
-    // Windows drive prefix in src must not break src:dst splitting.
+    // Windows drive and UNC prefixes in src must stay absolute on every host OS.
     let win_res = parse_resource_spec("C:\\assets\\logo.png:icons/logo.png", base).unwrap();
     assert_eq!(win_res.src, PathBuf::from("C:\\assets\\logo.png"));
     assert_eq!(win_res.dst, "icons/logo.png");
+    let win_slash = parse_resource_spec("C:/assets/logo.png:icons/logo.png", base).unwrap();
+    assert_eq!(win_slash.src, PathBuf::from("C:/assets/logo.png"));
+    let win_unc = parse_resource_spec("\\\\fileserver\\share\\logo.png:icons/logo.png", base).unwrap();
+    assert_eq!(win_unc.src, PathBuf::from("\\\\fileserver\\share\\logo.png"));
     assert!(parse_resource_spec("assets/a.txt:../escape.txt", base).is_err());
     assert!(parse_resource_spec("assets/a.txt:/etc/passwd", base).is_err());
 
@@ -289,14 +294,26 @@ fn renders_info_plist_appx_manifest_and_desktop_safely() {
     let mic_pos = plist.find(MIC_USAGE_KEY).unwrap();
     assert!(cam_pos < net_pos && net_pos < mic_pos);
 
-    // AppxManifest.xml & SemVer->MSIX checks
-    assert_eq!(semver_to_msix_version("1.2.3").unwrap(), "1.2.3.0");
+    // AppxManifest.xml & SemVer->MSIX ordering checks (pre-release < stable)
+    assert_eq!(semver_to_msix_version("1.2.3").unwrap(), "1.2.3.65535");
+    assert_eq!(semver_to_msix_version("2.1.0-alpha").unwrap(), "2.1.0.0");
     assert_eq!(semver_to_msix_version("2.1.0-rc.3").unwrap(), "2.1.0.3");
+    assert_eq!(semver_to_msix_version("2.1.0-rc.65535").unwrap(), "2.1.0.65534");
     assert_eq!(semver_to_msix_version("2.1.0-beta.12+meta").unwrap(), "2.1.0.12");
     assert!(semver_to_msix_version("1.2").is_err());
 
+    let parse_tuple = |v: &str| -> (u16, u16, u16, u16) {
+        let p: Vec<u16> = v.split('.').map(|s| s.parse().unwrap()).collect();
+        (p[0], p[1], p[2], p[3])
+    };
+    let v_alpha = parse_tuple(&semver_to_msix_version("2.1.0-alpha").unwrap());
+    let v_rc3 = parse_tuple(&semver_to_msix_version("2.1.0-rc.3").unwrap());
+    let v_stable = parse_tuple(&semver_to_msix_version("2.1.0").unwrap());
+    assert!(v_alpha < v_rc3 && v_rc3 < v_stable);
+
+    // Explicit --build-version "210" overrides the 4th MSIX component cleanly.
     let appx = render_appx_manifest(&cfg).unwrap();
-    assert!(appx.contains("Version=\"2.1.0.3\""));
+    assert!(appx.contains("Version=\"2.1.0.210\""));
     assert!(appx.contains("ProcessorArchitecture=\"arm64\""));
     assert!(appx.contains("DisplayName=\"Notes &amp; Docs &lt;Pro&gt;\""));
     assert!(appx.contains("<uap:Protocol Name=\"notes\" />"));
@@ -562,4 +579,119 @@ fn end_to_end_bin_path_packaging_across_macos_windows_and_linux_with_receipts() 
     let dry_receipt = execute_bundle_for_host(&dry_cfg, BundleTargetOs::Linux).unwrap();
     assert_eq!(dry_receipt.artifacts.len(), 3);
     assert!(!dry_out.exists(), "--dry-run must not write output directory");
+}
+
+#[test]
+fn iconless_msix_staging_writes_valid_default_png_and_honors_four_part_build_version() {
+    let td = TempDir::new("msix-stage");
+    write_test_project(td.path(), "[package]\nname = \"pulse\"\nversion = \"1.2.3\"\n", None);
+    let fake_bin = td.path().join("pulse.exe");
+    fs::write(&fake_bin, b"MZ-FAKE").unwrap();
+
+    let cfg = resolve_bundle_config_with_env(
+        &BundleArgs {
+            target: Some("x86_64-pc-windows-msvc".to_string()),
+            bin_path: Some(fake_bin.clone()),
+            out_dir: Some(td.path().join("out")),
+            build_version: Some("1.2.3.42".to_string()),
+            formats: vec![BundleFormat::Msix],
+            ..BundleArgs::default()
+        },
+        td.path(),
+        &BundleEnv::default(),
+    )
+    .unwrap();
+    assert_eq!(resolve_msix_version(&cfg).unwrap(), "1.2.3.42");
+
+    let win_dir = assemble_win_dir(&cfg, &fake_bin).unwrap();
+    let staging = td.path().join("msix-stage");
+    stage_msix_dir(&cfg, &win_dir, &staging).unwrap();
+
+    let icon_path = staging.join("Assets").join("AppIcon.png");
+    assert!(icon_path.is_file(), "iconless MSIX staging must create Assets/AppIcon.png");
+    let icon_bytes = fs::read(&icon_path).unwrap();
+    assert_eq!(icon_bytes, DEFAULT_MSIX_ICON_PNG);
+    assert_eq!(&icon_bytes[..8], b"\x89PNG\r\n\x1a\n");
+
+    let manifest = fs::read_to_string(staging.join("AppxManifest.xml")).unwrap();
+    assert!(manifest.contains("Version=\"1.2.3.42\""));
+    assert!(manifest.contains("<Logo>Assets\\AppIcon.png</Logo>"));
+}
+
+#[test]
+fn virtual_workspace_resolves_package_flag_across_glob_members() {
+    let td = TempDir::new("vws");
+    fs::write(
+        td.path().join("Cargo.toml"),
+        "[workspace]\nresolver = \"2\"\nmembers = [\"crates/*\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        td.path().join("rune.toml"),
+        "[bundle]\ncopyright = \"Copyright 2026 Workspace\"\n",
+    )
+    .unwrap();
+
+    let app_dir = td.path().join("crates/my-app");
+    write_test_project(
+        &app_dir,
+        r#"[package]
+name = "my-app"
+version = "0.9.0"
+
+[package.metadata.rune.bundle]
+name = "My Virtual App"
+id = "com.example.myapp"
+"#,
+        None,
+    );
+    let lib_dir = td.path().join("crates/shared-lib");
+    write_test_project(
+        &lib_dir,
+        "[package]\nname = \"shared-lib\"\nversion = \"0.9.0\"\n",
+        None,
+    );
+
+    let cfg = resolve_bundle_config_with_env(
+        &BundleArgs {
+            package: Some("my-app".to_string()),
+            target: Some("x86_64-unknown-linux-gnu".to_string()),
+            ..BundleArgs::default()
+        },
+        td.path(),
+        &BundleEnv::default(),
+    )
+    .unwrap();
+    assert_eq!(cfg.package, "my-app");
+    assert_eq!(cfg.name, "My Virtual App");
+    assert_eq!(cfg.app_id, "com.example.myapp");
+    assert_eq!(cfg.version, "0.9.0");
+    assert_eq!(cfg.copyright.as_deref(), Some("Copyright 2026 Workspace"));
+
+    // Omitting -p in a multi-member virtual workspace fails with available member names.
+    let err = resolve_bundle_config_with_env(
+        &BundleArgs {
+            target: Some("x86_64-unknown-linux-gnu".to_string()),
+            ..BundleArgs::default()
+        },
+        td.path(),
+        &BundleEnv::default(),
+    )
+    .expect_err("multi-member virtual workspace without -p must fail");
+    assert!(err.message.contains("my-app"));
+    assert!(err.message.contains("shared-lib"));
+
+    // Unknown -p fails cleanly.
+    assert!(
+        resolve_bundle_config_with_env(
+            &BundleArgs {
+                package: Some("does-not-exist".to_string()),
+                target: Some("x86_64-unknown-linux-gnu".to_string()),
+                ..BundleArgs::default()
+            },
+            td.path(),
+            &BundleEnv::default(),
+        )
+        .is_err()
+    );
 }

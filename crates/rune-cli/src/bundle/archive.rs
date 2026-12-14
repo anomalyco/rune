@@ -14,6 +14,7 @@ const ZIP_LFH_SIG: u32 = 0x0403_4b50;
 const ZIP_CDH_SIG: u32 = 0x0201_4b50;
 const ZIP_EOCD_SIG: u32 = 0x0605_4b50;
 const ZIP_METHOD_DEFLATED: u16 = 8;
+const ZIP_FLAG_UTF8: u16 = 0x0800;
 const ZIP_VERSION_MADE_BY_UNIX: u16 = 0x0314;
 const ZIP_VERSION_NEEDED: u16 = 20;
 /// Deterministic DOS timestamp: 1980-01-01 00:00:00.
@@ -273,7 +274,7 @@ pub fn write_bundle_zip(entries: &[ArchiveEntry]) -> Result<Vec<u8>, CliError> {
 
         push_u32(&mut out, ZIP_LFH_SIG);
         push_u16(&mut out, ZIP_VERSION_NEEDED);
-        push_u16(&mut out, 0); // flags
+        push_u16(&mut out, ZIP_FLAG_UTF8); // UTF-8 filename encoding
         push_u16(&mut out, ZIP_METHOD_DEFLATED);
         push_u16(&mut out, DETERMINISTIC_DOS_TIME);
         push_u16(&mut out, DETERMINISTIC_DOS_DATE);
@@ -308,7 +309,7 @@ pub fn write_bundle_zip(entries: &[ArchiveEntry]) -> Result<Vec<u8>, CliError> {
         push_u32(&mut out, ZIP_CDH_SIG);
         push_u16(&mut out, ZIP_VERSION_MADE_BY_UNIX);
         push_u16(&mut out, ZIP_VERSION_NEEDED);
-        push_u16(&mut out, 0); // flags
+        push_u16(&mut out, ZIP_FLAG_UTF8); // UTF-8 filename encoding
         push_u16(&mut out, ZIP_METHOD_DEFLATED);
         push_u16(&mut out, DETERMINISTIC_DOS_TIME);
         push_u16(&mut out, DETERMINISTIC_DOS_DATE);

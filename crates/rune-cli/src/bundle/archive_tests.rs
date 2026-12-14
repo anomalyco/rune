@@ -15,9 +15,9 @@ fn read_u32_le(bytes: &[u8], off: usize) -> u32 {
     u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
 }
 
-/// Parses Central Directory records from a ZIP slice and returns
-/// `(name, version_made_by, mod_time, mod_date, external_attrs)`.
-fn parse_zip_cd_metadata(zip: &[u8]) -> Vec<(String, u16, u16, u16, u32)> {
+/// Parses Central Directory & Local File Header metadata from a ZIP slice and returns
+/// `(name, version_made_by, lfh_flags, cd_flags, mod_time, mod_date, external_attrs)`.
+fn parse_zip_cd_metadata(zip: &[u8]) -> Vec<(String, u16, u16, u16, u16, u16, u32)> {
     let eocd = zip.len() - 22;
     assert_eq!(read_u32_le(zip, eocd), 0x0605_4b50);
     let count = read_u16_le(zip, eocd + 10) as usize;
@@ -26,14 +26,18 @@ fn parse_zip_cd_metadata(zip: &[u8]) -> Vec<(String, u16, u16, u16, u32)> {
     for _ in 0..count {
         assert_eq!(read_u32_le(zip, pos), 0x0201_4b50);
         let version_made_by = read_u16_le(zip, pos + 4);
+        let cd_flags = read_u16_le(zip, pos + 8);
         let mod_time = read_u16_le(zip, pos + 12);
         let mod_date = read_u16_le(zip, pos + 14);
         let name_len = read_u16_le(zip, pos + 28) as usize;
         let extra_len = read_u16_le(zip, pos + 30) as usize;
         let comment_len = read_u16_le(zip, pos + 32) as usize;
         let external_attrs = read_u32_le(zip, pos + 38);
+        let lfh_off = read_u32_le(zip, pos + 42) as usize;
+        assert_eq!(read_u32_le(zip, lfh_off), 0x0403_4b50);
+        let lfh_flags = read_u16_le(zip, lfh_off + 6);
         let name = String::from_utf8(zip[pos + 46..pos + 46 + name_len].to_vec()).unwrap();
-        out.push((name, version_made_by, mod_time, mod_date, external_attrs));
+        out.push((name, version_made_by, lfh_flags, cd_flags, mod_time, mod_date, external_attrs));
         pos += 46 + name_len + extra_len + comment_len;
     }
     out
@@ -177,11 +181,15 @@ fn bundle_zip_is_deterministic_sets_unix_permissions_and_rejects_traversal() {
 
     let cd = parse_zip_cd_metadata(&zip_a);
     assert_eq!(cd[0].1, 0x0314);
-    assert_eq!(cd[0].2, 0x0000);
-    assert_eq!(cd[0].3, 0x0021);
-    assert_eq!(cd[0].4, 0o100644 << 16);
+    assert_eq!(cd[0].2, 0x0800); // LFH UTF-8 flag
+    assert_eq!(cd[0].3, 0x0800); // CDH UTF-8 flag
+    assert_eq!(cd[0].4, 0x0000);
+    assert_eq!(cd[0].5, 0x0021);
+    assert_eq!(cd[0].6, 0o100644 << 16);
     assert_eq!(cd[1].1, 0x0314);
-    assert_eq!(cd[1].4, 0o100755 << 16);
+    assert_eq!(cd[1].2, 0x0800);
+    assert_eq!(cd[1].3, 0x0800);
+    assert_eq!(cd[1].6, 0o100755 << 16);
 
     for bad in [
         "../escape.txt",

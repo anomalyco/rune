@@ -14,6 +14,7 @@ pub mod linux;
 pub mod macos;
 pub mod pipeline;
 pub mod windows;
+mod workspace;
 
 #[cfg(test)]
 mod archive_tests;

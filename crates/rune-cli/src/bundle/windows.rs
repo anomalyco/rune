@@ -42,8 +42,16 @@ pub struct WindowsOutcome {
     pub signed: bool,
 }
 
-/// Converts SemVer `X.Y.Z[-pre.N][+build]` into MSIX 4-part version `X.Y.Z.N`.
-pub fn semver_to_msix_version(version: &str) -> Result<String, CliError> {
+/// Minimal valid 1×1 transparent RGBA PNG staged as `Assets/AppIcon.png` when `--icon` is omitted.
+pub const DEFAULT_MSIX_ICON_PNG: &[u8] = &[
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4,
+    0x89, 0x00, 0x00, 0x00, 0x0b, 0x49, 0x44, 0x41, 0x54, 0x78, 0xda, 0x63, 0x60, 0x00, 0x02, 0x00,
+    0x00, 0x05, 0x00, 0x01, 0xe9, 0xfa, 0xdc, 0xd8, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44,
+    0xae, 0x42, 0x60, 0x82,
+];
+
+fn parse_semver_core(version: &str) -> Result<(u16, u16, u16, Option<&str>), CliError> {
     let no_build = version.split('+').next().unwrap_or(version).trim();
     let (core, pre) = match no_build.split_once('-') {
         Some((c, p)) => (c, Some(p)),
@@ -62,22 +70,65 @@ pub fn semver_to_msix_version(version: &str) -> Result<String, CliError> {
             ))
         })
     };
-    let major = parse_u16(parts[0], "major")?;
-    let minor = parse_u16(parts[1], "minor")?;
-    let patch = parse_u16(parts[2], "patch")?;
+    Ok((
+        parse_u16(parts[0], "major")?,
+        parse_u16(parts[1], "minor")?,
+        parse_u16(parts[2], "patch")?,
+        pre,
+    ))
+}
+
+fn parse_four_part_msix(value: &str) -> Option<String> {
+    let parts: Vec<&str> = value.trim().split('.').collect();
+    if parts.len() != 4 {
+        return None;
+    }
+    let a = parts[0].parse::<u16>().ok()?;
+    let b = parts[1].parse::<u16>().ok()?;
+    let c = parts[2].parse::<u16>().ok()?;
+    let d = parts[3].parse::<u16>().ok()?;
+    Some(format!("{a}.{b}.{c}.{d}"))
+}
+
+/// Converts SemVer `X.Y.Z[-pre.N][+build]` into MSIX 4-part version `X.Y.Z.R` such that
+/// pre-releases (`0..=65534`) always sort strictly below the corresponding stable release (`65535`).
+pub fn semver_to_msix_version(version: &str) -> Result<String, CliError> {
+    let (major, minor, patch, pre) = parse_semver_core(version)?;
     let rev = match pre {
-        None => 0u16,
+        None => u16::MAX,
         Some(pre_str) => {
             let numeric = pre_str
                 .rsplit('.')
                 .find(|seg| !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_digit()));
             match numeric {
-                Some(digits) => parse_u16(digits, "prerelease revision")?,
+                Some(digits) => digits
+                    .parse::<u16>()
+                    .map_err(|_| {
+                        usage_fmt(format_args!(
+                            "invalid MSIX prerelease revision '{digits}' in '{version}': expected 0..=65534"
+                        ))
+                    })?
+                    .min(u16::MAX - 1),
                 None => 0u16,
             }
         }
     };
     Ok(format!("{major}.{minor}.{patch}.{rev}"))
+}
+
+/// Resolves the 4-part MSIX version for `cfg`, honoring explicit `--build-version` overrides.
+pub fn resolve_msix_version(cfg: &ResolvedBundleConfig) -> Result<String, CliError> {
+    if cfg.build_version != cfg.version {
+        if let Some(explicit) = parse_four_part_msix(&cfg.build_version) {
+            return Ok(explicit);
+        }
+        if let Ok(rev) = cfg.build_version.trim().parse::<u16>() {
+            let (major, minor, patch, _) = parse_semver_core(&cfg.version)?;
+            return Ok(format!("{major}.{minor}.{patch}.{rev}"));
+        }
+        return semver_to_msix_version(&cfg.build_version);
+    }
+    semver_to_msix_version(&cfg.version)
 }
 
 fn windows_exe_name(bin: &str) -> String {
@@ -98,7 +149,7 @@ fn sanitize_msix_identity_name(app_id: &str) -> String {
 
 /// Renders a strict XML 1.0 `AppxManifest.xml` for Windows MSIX packaging.
 pub fn render_appx_manifest(cfg: &ResolvedBundleConfig) -> Result<String, CliError> {
-    let msix_ver = semver_to_msix_version(&cfg.version)?;
+    let msix_ver = resolve_msix_version(cfg)?;
     let identity_name = sanitize_msix_identity_name(&cfg.app_id);
     let exe = windows_exe_name(&cfg.bin);
     validate_xml_text("name", &cfg.name)?;
@@ -390,6 +441,37 @@ pub fn build_win_zip(cfg: &ResolvedBundleConfig, win_dir: &Path) -> Result<PathB
     Ok(zip_path)
 }
 
+/// Stages an MSIX directory with `AppxManifest.xml` and a default `Assets/AppIcon.png`
+/// when `--icon` is omitted so `makeappx` succeeds out of the box.
+pub fn stage_msix_dir(
+    cfg: &ResolvedBundleConfig,
+    win_dir: &Path,
+    staging: &Path,
+) -> Result<(), CliError> {
+    if staging.exists() {
+        fs::remove_dir_all(staging).ok();
+    }
+    copy_path_recursive(win_dir, staging)?;
+    if cfg.icon.is_none() {
+        let default_icon = staging.join("Assets").join("AppIcon.png");
+        if !default_icon.is_file() {
+            fs::create_dir_all(staging.join("Assets")).map_err(|err| {
+                error_fmt(format_args!("failed to create MSIX Assets directory: {err}"))
+            })?;
+            fs::write(&default_icon, DEFAULT_MSIX_ICON_PNG).map_err(|err| {
+                error_fmt(format_args!(
+                    "failed to write default MSIX icon {}: {err}",
+                    default_icon.display()
+                ))
+            })?;
+        }
+    }
+    let manifest = render_appx_manifest(cfg)?;
+    fs::write(staging.join("AppxManifest.xml"), manifest.as_bytes())
+        .map_err(|err| error_fmt(format_args!("failed to write AppxManifest.xml: {err}")))?;
+    Ok(())
+}
+
 /// Executes Windows packaging (portable dir, deterministic zip, optional MSIX + Authenticode signing).
 pub fn package_windows(
     cfg: &ResolvedBundleConfig,
@@ -430,13 +512,7 @@ pub fn package_windows(
             ));
         }
         let staging = cfg.out_dir.join(format!("{}-msix-staging", cfg.artifact_stem()));
-        if staging.exists() {
-            fs::remove_dir_all(&staging).ok();
-        }
-        copy_path_recursive(&win_dir, &staging)?;
-        let manifest = render_appx_manifest(cfg)?;
-        fs::write(staging.join("AppxManifest.xml"), manifest.as_bytes())
-            .map_err(|err| error_fmt(format_args!("failed to write AppxManifest.xml: {err}")))?;
+        stage_msix_dir(cfg, &win_dir, &staging)?;
         let msix_path = planned_output_path(cfg, BundleFormat::Msix);
         run_command_spec(&build_makeappx_command(&staging, &msix_path), "makeappx")?;
         if let Some(method) = &sign_method {
