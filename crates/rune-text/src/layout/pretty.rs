@@ -27,9 +27,10 @@ static SEGMENTER_INITS: AtomicUsize = AtomicUsize::new(0);
 /// Returns the process-wide cached `LineSegmenterBorrowed<'static>` used by pretty wrapping.
 ///
 /// Mirrors `parley_engine`'s `line_segmenter_impl`: uses ICU4X's compiled Thai/Lao/Khmer/Burmese
-/// line dictionaries on every target where `rune-text` enables `parley/complex-scripts` (Linux,
-/// iOS, Android, non-browser wasm32, or `feature = "segmenter-dictionaries"`), and the rule-based
-/// non-complex segmenter on Windows, macOS, and browser wasm32 without `segmenter-dictionaries`.
+/// line dictionaries on every target where `rune-text` enables `parley/complex-scripts` (Android,
+/// non-browser wasm32, other non-delegated targets, or `feature = "segmenter-dictionaries"`), and
+/// the rule-based non-complex segmenter on Windows, Apple (macOS/iOS), Linux, and browser wasm32
+/// without `segmenter-dictionaries`.
 fn line_segmenter() -> LineSegmenterBorrowed<'static> {
     *LINE_SEGMENTER.get_or_init(|| {
         #[cfg(test)]
@@ -42,8 +43,9 @@ fn line_segmenter() -> LineSegmenterBorrowed<'static> {
     feature = "segmenter-dictionaries",
     not(any(
         all(target_arch = "wasm32", target_os = "unknown"),
-        target_os = "macos",
+        target_vendor = "apple",
         target_os = "windows",
+        target_os = "linux",
     )),
 ))]
 fn build_line_segmenter() -> LineSegmenterBorrowed<'static> {
@@ -53,8 +55,9 @@ fn build_line_segmenter() -> LineSegmenterBorrowed<'static> {
 #[cfg(all(
     any(
         all(target_arch = "wasm32", target_os = "unknown"),
-        target_os = "macos",
+        target_vendor = "apple",
         target_os = "windows",
+        target_os = "linux",
     ),
     not(feature = "segmenter-dictionaries"),
 ))]
@@ -63,10 +66,11 @@ fn build_line_segmenter() -> LineSegmenterBorrowed<'static> {
 }
 
 /// Merges OS-delegated Southeast Asian (`th`, `lo`, `km`, `my`) dictionary break opportunities
-/// into `breaks` on Windows (`icu.dll`) and macOS (`libicucore.A.dylib`) without linking ICU4X's
-/// compiled line dictionaries. ASCII and non-SEA spans return immediately with zero allocations.
+/// into `breaks` on Windows (`icu.dll`), Apple (`libicucore.A.dylib`), and Linux (`libicuuc.so`)
+/// without linking ICU4X's compiled line dictionaries. ASCII and non-SEA spans return immediately
+/// with zero allocations.
 #[cfg(all(
-    any(target_os = "windows", target_os = "macos"),
+    any(target_os = "windows", target_vendor = "apple", target_os = "linux"),
     not(feature = "segmenter-dictionaries"),
 ))]
 fn merge_os_sea_line_breaks(
@@ -117,10 +121,10 @@ fn merge_os_sea_line_breaks(
 
 /// Interior soft-break byte offsets in `text[span]`, excluding any inside `no_wrap_ranges`.
 ///
-/// On Windows and macOS without `segmenter-dictionaries`, merges OS-delegated Southeast Asian
-/// (`th`, `lo`, `km`, `my`) dictionary break opportunities into the rule-based break list so
-/// pretty wrapping retains full Thai/Lao/Khmer/Burmese parity with Parley without linking ICU4X's
-/// compiled line dictionaries.
+/// On Windows, Apple (macOS/iOS), and Linux without `segmenter-dictionaries`, merges OS-delegated
+/// Southeast Asian (`th`, `lo`, `km`, `my`) dictionary break opportunities into the rule-based
+/// break list so pretty wrapping retains full Thai/Lao/Khmer/Burmese parity with Parley without
+/// linking ICU4X's compiled line dictionaries.
 fn line_breaks(text: &str, span: Range<usize>, no_wrap_ranges: &[(usize, usize)]) -> Vec<usize> {
     let slice = &text[span.clone()];
     let breaks: Vec<usize> = line_segmenter()
@@ -129,7 +133,7 @@ fn line_breaks(text: &str, span: Range<usize>, no_wrap_ranges: &[(usize, usize)]
         .filter(|&b| b > span.start && b < span.end && !no_wrap_ranges.iter().any(|&(s, e)| s < b && b < e))
         .collect();
     #[cfg(all(
-        any(target_os = "windows", target_os = "macos"),
+        any(target_os = "windows", target_vendor = "apple", target_os = "linux"),
         not(feature = "segmenter-dictionaries"),
     ))]
     {
@@ -138,7 +142,7 @@ fn line_breaks(text: &str, span: Range<usize>, no_wrap_ranges: &[(usize, usize)]
         breaks
     }
     #[cfg(not(all(
-        any(target_os = "windows", target_os = "macos"),
+        any(target_os = "windows", target_vendor = "apple", target_os = "linux"),
         not(feature = "segmenter-dictionaries"),
     )))]
     breaks
