@@ -848,11 +848,22 @@ fn resolve_webgpu_probe_size_tracks_target_css_known_physical_suspended_and_docu
         (1800, 1350),
     );
 
-    // Known physical size wins and clamps to max_dim; 0-sided known_physical falls through.
+    // Live CSS wins over stale known_physical (e.g. live resize during async request_device).
+    assert_eq!(
+        resolve_webgpu_probe_size(WebGpuProbeSizeInput {
+            known_physical: Some((1600, 1000)),
+            css: (1200.0, 900.0),
+            inner: (1200, 900),
+            ..base
+        }),
+        (1200, 900),
+    );
+    // known_physical is used only as fallback when live CSS is unavailable (0) on a visible canvas.
     assert_eq!(
         resolve_webgpu_probe_size(WebGpuProbeSizeInput {
             known_physical: Some((1200, 900)),
-            hidden_or_detached: true,
+            css: (0.0, 0.0),
+            inner: (0, 0),
             ..base
         }),
         (1200, 900),
@@ -860,17 +871,30 @@ fn resolve_webgpu_probe_size_tracks_target_css_known_physical_suspended_and_docu
     assert_eq!(
         resolve_webgpu_probe_size(WebGpuProbeSizeInput {
             known_physical: Some((4096, 2048)),
+            css: (0.0, 0.0),
+            inner: (0, 0),
             max_dim: 2048,
             ..base
         }),
         (2048, 2048),
     );
+    // Hidden/detached canvas falls back to 128x128 even when stale known_physical was recorded.
+    assert_eq!(
+        resolve_webgpu_probe_size(WebGpuProbeSizeInput {
+            known_physical: Some((1200, 900)),
+            hidden_or_detached: true,
+            ..base
+        }),
+        (128, 128),
+    );
     assert_eq!(
         resolve_webgpu_probe_size(WebGpuProbeSizeInput {
             known_physical: Some((0, 900)),
+            css: (0.0, 0.0),
+            inner: (0, 0),
             ..base
         }),
-        (1600, 1000),
+        (128, 128),
     );
 
     // Hidden / detached / 0x0 startup canvases fall back to GOB-aligned 128x128 (clamped to limit).
@@ -925,6 +949,16 @@ fn resolve_webgpu_probe_size_tracks_target_css_known_physical_suspended_and_docu
             ..base
         }),
         (2048, 2048),
+    );
+    // 0x0 or hidden document canvases fall back to 128x128 before document band sizing.
+    assert_eq!(
+        resolve_webgpu_probe_size(WebGpuProbeSizeInput {
+            css: (0.0, 0.0),
+            inner: (0, 0),
+            document_view_css: Some(900.0),
+            ..base
+        }),
+        (128, 128),
     );
     assert_eq!(
         resolve_webgpu_probe_size(WebGpuProbeSizeInput {

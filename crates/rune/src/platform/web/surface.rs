@@ -17,18 +17,22 @@ pub(super) const CPU_MAX_DIM: u32 = 8192;
 /// host `<canvas>` to `"webgpu"`.
 #[derive(Clone, Copy)]
 pub(super) struct ProbeTarget {
+    /// Fallback physical size used only if live CSS geometry is unavailable (`0`) after
+    /// `adapter.request_device(...)` resolves.
     pub(super) known_size: Option<(u32, u32)>,
     pub(super) spec_size: (f32, f32),
-    pub(super) scale: f32,
-    pub(super) inner_size: (u32, u32),
+    pub(super) fallback_scale: f32,
+    pub(super) fallback_inner_size: (u32, u32),
     pub(super) fit_height: bool,
-    pub(super) document_view_css: Option<f32>,
+    pub(super) document: bool,
     pub(super) srgb_blend: bool,
     pub(super) transparent: bool,
 }
 
 impl ProbeTarget {
-    /// Captures window sizing parameters before spawning an async WebGPU probe or recovery task.
+    /// Captures static probe options and fallback window metrics before spawning an async WebGPU
+    /// setup or recovery task; live DPR, viewport, CSS box, and document view height are sampled
+    /// freshly inside [`Self::resolve_size`] after `adapter.request_device(...)` resolves.
     pub(super) fn from_window(
         window: &Window,
         known_size: Option<(u32, u32)>,
@@ -38,34 +42,64 @@ impl ProbeTarget {
         srgb_blend: bool,
         transparent: bool,
     ) -> Self {
-        let scale = window.scale_factor() as f32;
+        let fallback_scale = window.scale_factor() as f32;
         let inner = window.inner_size();
-        let document_view_css = document.then(|| document_view_css(window, scale));
         Self {
             known_size,
             spec_size,
-            scale,
-            inner_size: (inner.width, inner.height),
+            fallback_scale,
+            fallback_inner_size: (inner.width, inner.height),
             fit_height,
-            document_view_css,
+            document,
             srgb_blend,
             transparent,
         }
     }
 
-    /// Resolves the live physical `(width, height)` to probe on `canvas` once `max_dim` is known.
+    /// Samples fresh live DPR, viewport, CSS box, hidden/detached state, and document view height
+    /// once `max_dim` is known so any resize or DPR change during async device init probes the
+    /// current target size.
     pub(super) fn resolve_size(self, canvas: &web_sys::HtmlCanvasElement, max_dim: u32) -> (u32, u32) {
+        let win = web_sys::window();
+        let scale = win
+            .as_ref()
+            .map(|w| w.device_pixel_ratio() as f32)
+            .filter(|s| s.is_finite() && *s > 0.0)
+            .unwrap_or(self.fallback_scale)
+            .max(1e-3);
+        let live_inner_css = win.as_ref().and_then(|w| {
+            let iw = w.inner_width().ok()?.as_f64()? as f32;
+            let ih = w.inner_height().ok()?.as_f64()? as f32;
+            (iw.is_finite() && ih.is_finite() && iw > 0.0 && ih > 0.0).then_some((iw, ih))
+        });
+        let inner = match live_inner_css {
+            Some((iw, ih)) => (
+                (iw * scale).round().max(1.0) as u32,
+                (ih * scale).round().max(1.0) as u32,
+            ),
+            None => self.fallback_inner_size,
+        };
+        let document_view_css = self.document.then(|| {
+            let reported = large_viewport();
+            if reported > 0.0 {
+                reported
+            } else if let Some((_, ih)) = live_inner_css {
+                ih
+            } else {
+                inner.1 as f32 / scale
+            }
+        });
         let css = (canvas.client_width().max(0) as f32, canvas.client_height().max(0) as f32);
         let hidden_or_detached = super::health::canvas_hidden_or_detached(canvas);
         web_math::startup::resolve_webgpu_probe_size(web_math::startup::WebGpuProbeSizeInput {
             known_physical: self.known_size,
             hidden_or_detached,
             css,
-            inner: self.inner_size,
+            inner,
             spec: self.spec_size,
-            scale: self.scale,
+            scale,
             fit_height: self.fit_height,
-            document_view_css: self.document_view_css,
+            document_view_css,
             document_skirt: SKIRT,
             max_dim,
         })

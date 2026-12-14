@@ -246,9 +246,11 @@ pub(in crate::platform::web) fn acquire_texture(
             let proxy = side.proxy.clone();
             scopes.pop(move |err| {
                 let Some(err) = err else { return };
+                if configure_gen.get() != cur_gen {
+                    return;
+                }
                 error_gen.fetch_add(1, std::sync::atomic::Ordering::Release);
                 if !gpu_lost.load(std::sync::atomic::Ordering::Acquire)
-                    && configure_gen.get() == cur_gen
                     && lost.borrow().is_none()
                 {
                     *lost.borrow_mut() = Some(super::Loss::SwapchainError(err));

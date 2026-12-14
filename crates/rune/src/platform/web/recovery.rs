@@ -146,6 +146,31 @@ impl Browser {
         reason: &str,
         message: &str,
     ) {
+        self.fail_gpu_fatal_inner(event_loop, stage, reason, message, false);
+    }
+
+    /// Fatal handler for per-canvas `Loss::SwapchainError`: when an inline primary canvas shares
+    /// its WebGPU device with live independent sibling islands, retires only the failed primary
+    /// surface (unconfiguring/dropping it without destroying `shared_webgpu`) instead of tearing
+    /// down the entire event loop.
+    pub(super) fn fail_swapchain_fatal(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        stage: crate::GpuFallbackStage,
+        reason: &str,
+        message: &str,
+    ) {
+        self.fail_gpu_fatal_inner(event_loop, stage, reason, message, true);
+    }
+
+    fn fail_gpu_fatal_inner(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        stage: crate::GpuFallbackStage,
+        reason: &str,
+        message: &str,
+        preserve_siblings: bool,
+    ) {
         let canvas = self.window.as_ref().and_then(|w| w.canvas());
         self.borrowed.give_back_styles();
         let canvas_hidden_before = canvas.as_ref().is_some_and(health::canvas_hidden_or_detached);
@@ -163,7 +188,11 @@ impl Browser {
             canvas_hidden_after,
             quitting,
         );
-        self.end(event_loop);
+        if preserve_siblings && self.embedded && !self.islands.is_empty() {
+            self.retire_primary_or_end(event_loop);
+        } else {
+            self.end(event_loop);
+        }
     }
 
     /// Cancels any in-flight or scheduled WebGPU device-loss recovery and discards any pending

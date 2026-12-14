@@ -196,7 +196,7 @@ impl Browser {
         self.cancel_webgpu_recovery();
         if self.gpu_loss_policy == crate::GpuLossPolicy::Terminal {
             let message = format!("The WebGPU canvas swapchain failed ({why}).");
-            self.enter_terminal_gpu_loss(message);
+            self.enter_terminal_gpu_loss_with_device_policy(message, false);
             let _ = self.notify_gpu_fallback(crate::GpuFallbackStage::Init, why);
             return false;
         }
@@ -211,8 +211,8 @@ impl Browser {
         }
         if self.start == Start::GpuFirst || self.embedded || self.document {
             let message = format!("The WebGPU canvas swapchain failed ({why}).");
-            self.fail_gpu_fatal(event_loop, crate::GpuFallbackStage::Init, why, &message);
-            return true;
+            self.fail_swapchain_fatal(event_loop, crate::GpuFallbackStage::Init, why, &message);
+            return event_loop.exiting() || self.window.is_none();
         }
         let warn = format!(
             "rune: the WebGPU canvas swapchain failed ({why}); the page draws on the CPU"
@@ -243,8 +243,8 @@ impl Browser {
             }
             CpuCanvasFallback::NoCpuCanvas => {
                 let message = format!("The WebGPU canvas swapchain failed ({why}).");
-                self.fail_gpu_fatal(event_loop, crate::GpuFallbackStage::Init, why, &message);
-                true
+                self.fail_swapchain_fatal(event_loop, crate::GpuFallbackStage::Init, why, &message);
+                event_loop.exiting() || self.window.is_none()
             }
             CpuCanvasFallback::UpdatedReason | CpuCanvasFallback::Unchanged => false,
         }
@@ -308,6 +308,14 @@ impl Browser {
     /// `release_compositor_gpu()`, refuses CPU fallback and WebGL2 restore, records the first
     /// reason in `SharedCore::window_error`, and wakes `AppSpec::poll` once.
     pub(in crate::platform::web) fn enter_terminal_gpu_loss(&mut self, reason: String) {
+        self.enter_terminal_gpu_loss_with_device_policy(reason, true);
+    }
+
+    fn enter_terminal_gpu_loss_with_device_policy(
+        &mut self,
+        reason: String,
+        destroy_shared_device: bool,
+    ) {
         // Its one effect, `Latch`, is the rest of this function; a page already latched does none of it.
         if self
             .terminal
@@ -330,7 +338,8 @@ impl Browser {
             r.last_presented = None;
             r.shutdown_retained_present();
             let lost_epoch = r.draw.gpu().map(|s| s.gpu.device_key().as_u64());
-            r.draw.enter_terminal_failed();
+            let destroy_device = destroy_shared_device || r.owns_gpu_device;
+            r.draw.enter_terminal_failed(destroy_device);
             r.mark_gpu_device_lost(lost_epoch);
             r.app.release_compositor_gpu();
             r.in_canvas.release_gpu();

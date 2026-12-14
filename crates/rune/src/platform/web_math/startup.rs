@@ -215,40 +215,46 @@ pub(crate) struct WebGpuProbeSizeInput {
 
 /// Resolves the physical canvas dimensions to probe on a detached WebGPU `<canvas>` before locking
 /// the host `<canvas>` to `"webgpu"`, mirroring `setup::start_app` without mutating DOM styles.
+///
+/// Always prefers fresh live CSS geometry (when visible and non-zero) so any resize or DPR change
+/// during async `request_device` probes the current target size, checks suspended / `0x0` / hidden
+/// state before document band sizing, and falls back to `known_physical` only when live CSS is
+/// unavailable (`0`) on a connected canvas (otherwise returning GOB-aligned `128x128`).
 pub(crate) fn resolve_webgpu_probe_size(input: WebGpuProbeSizeInput) -> (u32, u32) {
     let limit = input.max_dim.max(1);
+    let fallback = WEBGPU_PROBE_FALLBACK_DIM.min(limit);
+    if input.hidden_or_detached {
+        return (fallback, fallback);
+    }
+    if let Some(view) = input.document_view_css {
+        if input.css.0 > 0.0 {
+            let (_, band) = band_css_for_view(view, input.scale, input.document_skirt, limit);
+            let (w, h) = super::fix_canvas_size(
+                (input.css.0, band),
+                (input.inner.0, 0),
+                (input.spec.0, band),
+                input.scale,
+                false,
+            );
+            return (w.clamp(1, limit), h.clamp(1, limit));
+        }
+    } else if !initial_web_suspended(false, input.css, input.fit_height) {
+        let (w, h) = super::fix_canvas_size(
+            input.css,
+            input.inner,
+            input.spec,
+            input.scale,
+            input.fit_height,
+        );
+        return (w.clamp(1, limit), h.clamp(1, limit));
+    }
     if let Some((w, h)) = input.known_physical
         && w > 0
         && h > 0
     {
         return (w.min(limit), h.min(limit));
     }
-    let fallback = WEBGPU_PROBE_FALLBACK_DIM.min(limit);
-    if let Some(view) = input.document_view_css {
-        if input.hidden_or_detached {
-            return (fallback, fallback);
-        }
-        let (_, band) = band_css_for_view(view, input.scale, input.document_skirt, limit);
-        let (w, h) = super::fix_canvas_size(
-            (input.css.0, band),
-            (input.inner.0, 0),
-            (input.spec.0, band),
-            input.scale,
-            false,
-        );
-        return (w.clamp(1, limit), h.clamp(1, limit));
-    }
-    if initial_web_suspended(input.hidden_or_detached, input.css, input.fit_height) {
-        return (fallback, fallback);
-    }
-    let (w, h) = super::fix_canvas_size(
-        input.css,
-        input.inner,
-        input.spec,
-        input.scale,
-        input.fit_height,
-    );
-    (w.clamp(1, limit), h.clamp(1, limit))
+    (fallback, fallback)
 }
 
 /// Whether a web canvas starts suspended (`display: none`, detached, or `0x0` CSS layout box)
