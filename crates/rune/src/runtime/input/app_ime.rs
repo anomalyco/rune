@@ -562,9 +562,18 @@ impl RuntimeCore {
         if !self.edit.app_ime_composing() {
             self.edit.app_ime_owner = None;
         }
-        let took = app.on_ime(ev, one);
-        crate::runtime::fold_live(&mut live, took, one);
-        crate::runtime::fold_local(&mut local, took, one);
+        let mut ev_tx = self.transaction(app);
+        let took = app.on_ime(ev, &mut ev_tx);
+        crate::runtime::fold_live(&mut live, took, &ev_tx);
+        crate::runtime::fold_local(&mut local, took, &ev_tx);
+        if took && ev_tx.live_only {
+            ev_tx.commit = Commit::Animate;
+            ev_tx.asked_motion = false;
+            ev_tx.motion = None;
+            ev_tx.follow_edge = false;
+            ev_tx.color_motion = None;
+        }
+        merge(one, ev_tx);
         let ran = cleared | took;
         one.live_only = ran && live == Some(true);
         one.local_only = ran && !one.live_only && local == Some(true);

@@ -443,6 +443,7 @@ impl RuntimeCore {
         if live_only && live_label.is_some() {
             // A handler that asks for no commit cannot change another handler's animation.
             one.commit = Commit::Animate;
+            one.asked_motion = false;
             one.motion = None;
             one.follow_edge = false;
             one.color_motion = None;

@@ -4,24 +4,29 @@
 use std::time::Duration;
 
 use super::*;
-use crate::{Cx, El, Env, Live, TextEdit, TextStyle, TouchPhase, col, el, text, text_input};
+use crate::{Cx, El, Env, Live, Spring, TextEdit, TextStyle, TouchPhase, col, el, text, text_input};
 
 struct AppImeState {
     log: Vec<String>,
     field: TextEdit,
     field_changes: u32,
+    field_selections: u32,
     caret: bool,
     caret_pos: Live<[f32; 2]>,
     view_count: u32,
+    shifted: bool,
     // Controls for `App::on_ime` behavior (hooks are plain `fn` pointers).
     take: bool,
     live_only: bool,
     bump_view: bool,
     arm_wake: bool,
+    ask_animated: bool,
     nudge_caret: bool,
     // Optional per-event overrides for mid-composition `Ime::Disabled` (`ClearPreedit` + `Disabled`).
-    clear_override: Option<(bool, bool, bool, bool)>, // (take, live_only, arm_wake, ask_instant)
-    disabled_override: Option<(bool, bool)>,          // (take, live_only)
+    // (take, live_only, arm_wake, ask_instant, shift_box)
+    clear_override: Option<(bool, bool, bool, bool, bool)>,
+    // (take, live_only, ask_animated)
+    disabled_override: Option<(bool, bool, bool)>,
 }
 
 impl Default for AppImeState {
@@ -30,13 +35,16 @@ impl Default for AppImeState {
             log: Vec::new(),
             field: TextEdit::default(),
             field_changes: 0,
+            field_selections: 0,
             caret: true,
             caret_pos: Live::new([0.0, 0.0]),
             view_count: 0,
+            shifted: false,
             take: true,
             live_only: true,
             bump_view: false,
             arm_wake: false,
+            ask_animated: false,
             nudge_caret: true,
             clear_override: None,
             disabled_override: None,
@@ -45,7 +53,7 @@ impl Default for AppImeState {
 }
 
 fn app_ime_view(s: &AppImeState, _: &mut Cx<AppImeState>) -> El {
-    col().size(300.0, 200.0).children([
+    col().size(300.0, 240.0).children([
         text_input(&s.field, TextStyle::new(14.0, 400.0))
             .key("field")
             .size(200.0, 30.0)
@@ -53,8 +61,16 @@ fn app_ime_view(s: &AppImeState, _: &mut Cx<AppImeState>) -> El {
             .on_input_change(|s: &mut AppImeState, tx| {
                 s.field_changes += 1;
                 tx.live_only();
+            })
+            .on_input_selection(|s: &mut AppImeState, tx| {
+                s.field_selections += 1;
+                tx.live_only();
             }),
         text(format!("count={}", s.view_count)).key("count"),
+        el().key("spring_box")
+            .mt(if s.shifted { 60.0 } else { 0.0 })
+            .size(40.0, 20.0)
+            .motion(Spring::new(0.4, 0.0)),
         el().key("page").size(300.0, 100.0).children(s.caret.then(|| {
             el().key("caret")
                 .absolute(40.0, 20.0)
@@ -68,8 +84,11 @@ fn app_ime_view(s: &AppImeState, _: &mut Cx<AppImeState>) -> El {
 fn app_ime_handler(s: &mut AppImeState, ev: &Ime, tx: &mut Tx) -> bool {
     s.log.push(format!("{ev:?}"));
     if matches!(ev, Ime::Preedit(text, ..) if text.is_empty())
-        && let Some((take, live, wake, instant)) = s.clear_override
+        && let Some((take, live, wake, instant, shift_box)) = s.clear_override
     {
+        if shift_box {
+            s.shifted = true;
+        }
         if wake {
             tx.wake_after(Duration::from_millis(50));
         }
@@ -82,8 +101,11 @@ fn app_ime_handler(s: &mut AppImeState, ev: &Ime, tx: &mut Tx) -> bool {
         return take;
     }
     if matches!(ev, Ime::Disabled)
-        && let Some((take, live)) = s.disabled_override
+        && let Some((take, live, animated)) = s.disabled_override
     {
+        if animated {
+            tx.animated();
+        }
         if live {
             tx.live_only();
         }
@@ -99,6 +121,9 @@ fn app_ime_handler(s: &mut AppImeState, ev: &Ime, tx: &mut Tx) -> bool {
     if s.arm_wake {
         tx.wake_after(Duration::from_millis(50));
     }
+    if s.ask_animated {
+        tx.animated();
+    }
     if s.live_only {
         tx.live_only();
     }
@@ -106,7 +131,7 @@ fn app_ime_handler(s: &mut AppImeState, ev: &Ime, tx: &mut Tx) -> bool {
 }
 
 fn app_ime_rt(state: AppImeState) -> Runtime<AppImeState> {
-    let mut rt = Runtime::new(state, app_ime_view, (300.0, 200.0), Env::new(true, 1.0));
+    let mut rt = Runtime::new(state, app_ime_view, (300.0, 240.0), Env::new(true, 1.0));
     rt.hooks.on_ime = Some(app_ime_handler);
     rt.frame(0.0);
     rt
@@ -305,13 +330,30 @@ fn focused_text_input_ime_and_finish_ime_always_commit_even_if_change_calls_live
     assert_eq!(rt.live_only_events(), skips0);
     assert_eq!(rt.state.field.preedit().map(|(s, _)| s), Some("か"));
 
-    // 2. Commit into focused text_input must commit even though `on_input_change` calls `live_only`.
+    // 2. Commit into focused text_input must commit even though `on_input_change` and
+    //    `on_input_selection` call `live_only`.
     rt.ime(Ime::Commit("家".into()));
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.stats.commits, commits0 + 2, "focused field Commit must commit");
     assert_eq!(rt.live_only_events(), skips0);
     assert_eq!(rt.state.field.text, "家");
     assert!(rt.state.field_changes >= 1, "on_input_change ran");
+    assert!(rt.state.field_selections >= 1, "on_input_selection ran");
+
+    // 2b. Reconversion `Ime::Select` into focused text_input fires `on_input_selection` alone
+    //     (which calls `tx.live_only()`) and must still commit.
+    let sel_before = rt.state.field_selections;
+    let commits_before_sel = rt.stats.commits;
+    rt.ime(Ime::Select(0..3));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.stats.commits, commits_before_sel + 1, "focused field Select must commit");
+    assert_eq!(rt.live_only_events(), skips0);
+    assert_eq!(rt.state.field.range(), (0, 3));
+    assert!(rt.state.field_selections > sel_before, "on_input_selection ran on Select");
+
+    // Clear selection back to caret at end before testing finish_composition.
+    rt.update(|s, _| s.field.set_caret(3));
+    rt.frame(0.0);
 
     // 3. `finish_composition` on focused text_input must commit too.
     rt.ime(Ime::Preedit("ね".into(), Some((0, 3)), Vec::new()));
@@ -339,8 +381,8 @@ fn mid_composition_disabled_folds_clear_preedit_and_disabled_live_only() {
         let mut rt = app_ime_rt(AppImeState {
             live_only: true,
             nudge_caret: false,
-            clear_override: Some((true, clear_live, true, true)),
-            disabled_override: Some((true, disabled_live)),
+            clear_override: Some((true, clear_live, true, true, false)),
+            disabled_override: Some((true, disabled_live, false)),
             ..AppImeState::default()
         });
         rt.check_live_only(false);
@@ -373,6 +415,77 @@ fn mid_composition_disabled_folds_clear_preedit_and_disabled_live_only() {
             "case ({clear_live}, {disabled_live}) keeps clear_tx wake_after"
         );
     }
+
+    // Declined Disabled: ClearPreedit takes with live_only, Disabled returns false -> skips commit.
+    let mut rt = app_ime_rt(AppImeState {
+        live_only: true,
+        nudge_caret: false,
+        clear_override: Some((true, true, false, false, false)),
+        disabled_override: Some((false, false, false)),
+        ..AppImeState::default()
+    });
+    rt.check_live_only(false);
+    rt.ime(Ime::Preedit("か".into(), Some((0, 3)), Vec::new()));
+    rt.frame(1.0 / 60.0);
+    let commits0 = rt.stats.commits;
+    let skips0 = rt.live_only_events();
+    rt.ime(Ime::Disabled);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        (rt.stats.commits - commits0, rt.live_only_events() - skips0),
+        (0, 1),
+        "declined Disabled after live_only ClearPreedit must still skip commit"
+    );
+
+    // Mixed motion: non-live ClearPreedit requests `tx.instant()` while live_only Disabled
+    // requests `tx.animated()`. Isolating both onto separate transactions preserves ClearPreedit's
+    // `Commit::Instant` snap instead of letting the live_only callback overwrite it.
+    let mut rt = app_ime_rt(AppImeState {
+        live_only: true,
+        nudge_caret: false,
+        clear_override: Some((true, false, false, true, true)),
+        disabled_override: Some((true, true, true)),
+        ..AppImeState::default()
+    });
+    rt.check_live_only(false);
+    let spring_y = |rt: &Runtime<AppImeState>| {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("spring_box"))
+            .expect("spring_box")
+            .rect[1]
+    };
+    let y0 = spring_y(&rt);
+    rt.ime(Ime::Preedit("か".into(), Some((0, 3)), Vec::new()));
+    rt.frame(1.0 / 60.0);
+    let commits0 = rt.stats.commits;
+    rt.ime(Ime::Disabled);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.stats.commits, commits0 + 1, "non-live ClearPreedit must commit");
+    assert!(
+        (spring_y(&rt) - (y0 + 60.0)).abs() < 1e-3,
+        "ClearPreedit tx.instant() snap must survive live_only Disabled tx.animated(): got {}, want {}",
+        spring_y(&rt),
+        y0 + 60.0
+    );
+
+    // Live-only action strip clears `asked_motion` so a live_only `App::on_ime` calling
+    // `tx.animated()` cannot leak motion intent onto an unrelated commit in the same frame.
+    let mut rt = app_ime_rt(AppImeState {
+        live_only: true,
+        ask_animated: true,
+        nudge_caret: false,
+        ..AppImeState::default()
+    });
+    rt.check_live_only(false);
+    let mut frame_tx = Tx::default();
+    let res = {
+        let (core, mut app) = rt.split_mut();
+        core.run_action(&mut app, Action::Ime(Ime::Enabled), None, None, &mut frame_tx)
+    };
+    assert!(!res.ran, "live_only Action::Ime skips view commit");
+    assert!(!frame_tx.asked_motion, "live_only strip must clear asked_motion");
+    assert_eq!(frame_tx.commit, Commit::Animate);
 }
 
 #[test]
@@ -462,4 +575,57 @@ fn ios_keyboard_target_app_and_touch_press_into_field_preserve_live_only_isolati
     assert_eq!(rt.state.field.text, "あ");
     assert!(rt.stats.commits >= field_commits + 2, "field KeyboardEdit must always commit");
     assert_eq!(rt.live_only_events(), field_skips);
+
+    // 4. Text-drag drop into a focused field mid-app-composition exercises `finish_ime_before_edit`:
+    //    commits the open app composition without letting `App::on_ime`'s `live_only` suppress the
+    //    drop commit, while still preserving `wake_after` from `App::on_ime`.
+    let mut drag_rt = app_ime_rt(AppImeState {
+        field: TextEdit::new("hello world"),
+        live_only: true,
+        arm_wake: false,
+        nudge_caret: false,
+        ..AppImeState::default()
+    });
+    drag_rt.check_live_only(false);
+    drag_rt.ime(Ime::Preedit("ま".into(), Some((0, 3)), Vec::new()));
+    drag_rt.frame(1.0 / 60.0);
+    assert_eq!(drag_rt.wake_deadline(), None);
+    drag_rt.update(|s, _| {
+        s.field.focused = true;
+        s.field.anchor = 0;
+        s.field.focus = 5;
+    });
+    drag_rt.frame(0.0);
+    let field_path = drag_rt
+        .tree
+        .nodes
+        .iter()
+        .find(|n| n.key.as_deref() == Some("field"))
+        .expect("field node")
+        .path
+        .to_string();
+    drag_rt.state.log.clear();
+    drag_rt.state.arm_wake = true;
+    let commits_before_drag = drag_rt.stats.commits;
+    let skips_before_drag = drag_rt.live_only_events();
+    drag_rt.frame.queue.push(Action::TextDrag(Box::new(
+        crate::runtime::selection::drag::TextDragDrop {
+            source_path: field_path.clone(),
+            target_path: field_path,
+            source_range: (0, 5),
+            drop_offset: 11,
+            copy: false,
+            source_read_only: false,
+        },
+    )));
+    drag_rt.frame(1.0 / 60.0);
+    assert!(
+        drag_rt.state.log.iter().any(|entry| entry == r#"Commit("ま")"#),
+        "text drag drop must commit open app composition: {:?}",
+        drag_rt.state.log
+    );
+    assert_eq!(drag_rt.state.field.text, " worldhello");
+    assert_eq!(drag_rt.stats.commits, commits_before_drag + 1, "text drag drop must commit");
+    assert_eq!(drag_rt.live_only_events(), skips_before_drag);
+    assert!(drag_rt.wake_deadline().is_some(), "wake_after from finish_ime_before_edit merges");
 }
