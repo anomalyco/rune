@@ -206,7 +206,7 @@ fn inh_cold_eq_sans_clip_spill_matches_inh_keys_and_handles_signed_zero_nan_and_
     use crate::color_matrix::ColorMatrix;
     use crate::el::ScreenScale;
     use crate::render::NO_CLIP;
-    use crate::runtime::paint::inh::{Inh, InhCold, inh_keys};
+    use crate::runtime::paint::inh::{Inh, InhCold, InhMod, inh_keys};
 
     let base_inh = Inh::default();
     let rich = InhCold {
@@ -262,8 +262,8 @@ fn inh_cold_eq_sans_clip_spill_matches_inh_keys_and_handles_signed_zero_nan_and_
     assert!(rich.eq_sans_clip_spill(&with_spill));
     assert!(with_spill.eq_sans_clip_spill(&rich));
     assert_eq!(
-        inh_keys(&base_inh, &rich, false, (NO_CLIP, NO_CLIP)),
-        inh_keys(&base_inh, &with_spill, false, (NO_CLIP, NO_CLIP)),
+        inh_keys(&base_inh, &InhMod::DEFAULT, &rich, false, (NO_CLIP, NO_CLIP)),
+        inh_keys(&base_inh, &InhMod::DEFAULT, &with_spill, false, (NO_CLIP, NO_CLIP)),
     );
 
     // 2. `-0.0` vs `+0.0` must return `false` so `exported_inh_exact_eq` never disagrees with

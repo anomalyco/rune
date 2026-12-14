@@ -429,7 +429,8 @@ impl RuntimeCore {
             return None;
         }
         let sc = self.paint.drawn_scale_at(i).max(0.0);
-        let turned = h.turn != 0;
+        let h_turn = self.paint.inh_mod_of(&h).turn;
+        let turned = h_turn != 0;
         let unclipped = [d[0], d[1], d[0] + d[2], d[1] + d[3]];
         let is_lifted_flight = self.motion.flying.iter().any(|f| f.0 == n.id)
             && !(n.vis.flight_in_place && !self.motion.launches().launched(n.id));
@@ -468,12 +469,12 @@ impl RuntimeCore {
 
         let mut raw_edges = unclipped;
         if turned
-            && let Some(&t) = h.turn.checked_sub(1).and_then(|k| self.paint.turn_scratch.get(k as usize))
+            && let Some(&t) = h_turn.checked_sub(1).and_then(|k| self.paint.turn_scratch.get(k as usize))
         {
             if let Some(&(b, _)) = self.paint.unturned_drawn.get(i) {
                 let lc = n
                     .parent()
-                    .filter(|&pi| self.paint.inh_scratch.get(pi).is_some_and(|ph| ph.turn == h.turn))
+                    .filter(|&pi| self.paint.inh_scratch.get(pi).is_some_and(|ph| self.paint.inh_mod_of(ph).turn == h_turn))
                     .and_then(|pi| self.paint.unturned_drawn.get(pi))
                     .map_or(NO_CLIP, |u| u.1)
                     .map(|v| v / s);
@@ -578,7 +579,7 @@ impl RuntimeCore {
         let parent_group = n
             .parent()
             .and_then(|pi| self.paint.inh_scratch.get(pi))
-            .map_or(0.0, |ph| ph.group);
+            .map_or(0.0, |ph| self.paint.inh_mod_of(ph).group);
         let grp_v = if group_fill.is_some() || group_radius.is_some() {
             group_paint_lit(&self.scene, self.kbd.focus.keyboard(), self.kbd.focus.path(), n, parent_group)
         } else {

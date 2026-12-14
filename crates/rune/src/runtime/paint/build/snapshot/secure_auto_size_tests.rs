@@ -511,17 +511,18 @@ fn growth_row_revealed_secure_field_masks_row_height_and_restores_live_paint_sta
             .inh_scratch
             .iter()
             .map(|h| {
+                let m = rt.core().paint.inh_mod_of(h);
                 (
                     h.opacity,
-                    h.paint_opacity,
-                    h.hit_opacity,
-                    h.scale,
+                    m.paint_opacity,
+                    m.hit_opacity,
+                    m.scale,
                     h.dx,
                     h.dy,
                     rt.core().paint.inh_clip_of(h),
                     rt.core().paint.inh_paint_clip_of(h),
                     h.cold,
-                    h.turn,
+                    m.turn,
                     h.rigid,
                     h.flags,
                 )

@@ -33,13 +33,14 @@ impl RuntimeCore {
             if let Some(pinh) = self.paint.inh_scratch.get(p_idx) {
                 let (clip, pclip) = self.paint.inh_clips_of(pinh);
                 let cold = self.paint.inh_cold_of(pinh);
+                let pmod = self.paint.inh_mod_of(pinh);
                 for v in [
                     pinh.opacity.to_bits(),
-                    pinh.paint_opacity.to_bits(),
-                    pinh.scale.to_bits(),
+                    pmod.paint_opacity.to_bits(),
+                    pmod.scale.to_bits(),
                     pinh.dx.to_bits(),
                     pinh.dy.to_bits(),
-                    pinh.turn,
+                    pmod.turn,
                     pinh.rigid[0].to_bits(),
                     pinh.rigid[1].to_bits(),
                     u32::from(pinh.flags),

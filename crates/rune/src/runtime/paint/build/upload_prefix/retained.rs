@@ -440,7 +440,7 @@ impl RuntimeCore {
         let base_interior_cap = if k.has_lifted {
             k.recs
                 .first()
-                .map_or(0, |r| r.inst[1] as usize)
+                .map_or(0, |r| r.inst_end(&k.rec_extras) as usize)
                 .min(walk_limit)
         } else {
             walk_limit
@@ -583,10 +583,10 @@ impl RuntimeCore {
                 break;
             };
             let (now, now_shift) = (k.recs[i], k.shift[i]);
-            if now.capture_slot != 0
-                || was.capture_slot != 0
-                || now.inst[0] as usize != frontier
-                || was.inst[0] as usize != frontier
+            if now.capture_slot() != 0
+                || was.capture_slot() != 0
+                || now.inst_start as usize != frontier
+                || was.inst_start as usize != frontier
             {
                 break;
             }
@@ -608,7 +608,7 @@ impl RuntimeCore {
                 if (now_shift.flags & shift::HAS_LAYER) != 0 {
                     pending_has_layers = true;
                 }
-                frontier = now.inst[1] as usize;
+                frontier = now.inst_end(&k.rec_extras) as usize;
                 if open_depth == 0 {
                     depth0_frontier = frontier;
                     depth0_has_layers |= pending_has_layers;
@@ -644,10 +644,10 @@ impl RuntimeCore {
                         } else {
                             let po = k.old[parent];
                             if po == NONE
-                                || k.recs[parent].inst[1] as usize != frontier
+                                || k.recs[parent].inst_end(&k.rec_extras) as usize != frontier
                                 || k.prev
                                     .get(po as usize)
-                                    .is_none_or(|pr| pr.inst[1] as usize != frontier)
+                                    .is_none_or(|pr| pr.inst_end(&k.prev_rec_extras) as usize != frontier)
                             {
                                 break None;
                             }
@@ -702,14 +702,14 @@ impl RuntimeCore {
                 || co < was_child.up as usize
                 || co - was_child.up as usize != o
                 || k.recs[fc].end as usize <= fc
-                || k.recs[fc].capture_slot != 0
-                || was_child.capture_slot != 0
+                || k.recs[fc].capture_slot() != 0
+                || was_child.capture_slot() != 0
                 || !certify::exported_inh_exact_eq(self, i, o)
             {
                 break;
             }
             let (child_inst0, was_child_inst0) =
-                (k.recs[fc].inst[0] as usize, was_child.inst[0] as usize);
+                (k.recs[fc].inst_start as usize, was_child.inst_start as usize);
             if child_inst0 != was_child_inst0 || child_inst0 < frontier || child_inst0 > walk_limit
             {
                 break;
@@ -720,8 +720,8 @@ impl RuntimeCore {
                 if !now_self_layer
                     || !was_self_layer
                     || open_depth >= MAX_SPINE_SELF_LAYERS
-                    || now.inst[1] != was.inst[1]
-                    || (now.inst[1] as usize) > walk_limit
+                    || now.inst_end(&k.rec_extras) != was.inst_end(&k.prev_rec_extras)
+                    || (now.inst_end(&k.rec_extras) as usize) > walk_limit
                 {
                     break;
                 }
@@ -733,8 +733,8 @@ impl RuntimeCore {
                     node: i,
                     node_end: end,
                     opened_layers,
-                    now_end_inst: now.inst[1] as usize,
-                    was_end_inst: was.inst[1] as usize,
+                    now_end_inst: now.inst_end(&k.rec_extras) as usize,
+                    was_end_inst: was.inst_end(&k.prev_rec_extras) as usize,
                 };
                 open_depth += 1;
                 proof_compared += cmp;

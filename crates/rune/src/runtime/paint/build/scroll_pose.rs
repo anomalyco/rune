@@ -99,7 +99,7 @@ fn apply_row_dy_exact(
     let total32 = total64 as f32;
     let wide = total64 != f64::from(total32)
         || virtual_origin.abs() >= crate::el::virtual_list::VIRTUAL_REBASE_THRESHOLD;
-    if virtual_origin != 0.0 && (pinh.scale - 1.0).abs() > 1e-5 {
+    if virtual_origin != 0.0 && (paint.inh_mod_of(pinh).scale - 1.0).abs() > 1e-5 {
         // Inside an already-scaled ancestor layer, keep `virtual_origin` non-rigid so its
         // integer device-pixel part does not scale by `pinh.scale` into a fractional rigid shift.
         if wide {
@@ -198,7 +198,7 @@ impl RuntimeCore {
             return;
         }
         let cur_cold = pcold_buf.unwrap_or_else(|| *self.paint.inh_cold_of(pinh));
-        if !cur_cold.in_scroll || (pinh.scale - 1.0).abs() > 1e-5 {
+        if !cur_cold.in_scroll || (self.paint.inh_mod_of(pinh).scale - 1.0).abs() > 1e-5 {
             return;
         }
         let Some((scroll_idx, anc_had_phase, anc_had_dy, cum_row_dy)) = self.enclosing_scroll_row_ctx(i, rdy_exact) else {
@@ -413,8 +413,8 @@ fn apply_size_frac_y64(y0: f64, y1: f64, origin: Option<[f32; 2]>, frac: Option<
 }
 
 /// Phase-compensated high-precision vertical paint geometry for a node inside scroll.
-pub(super) struct ScrollPoseY {
-    pub(super) r_paint_exact: [f32; 4],
+pub(in crate::runtime::paint) struct ScrollPoseY {
+    pub(in crate::runtime::paint) r_paint_exact: [f32; 4],
     pub(super) unscaled_px: [f32; 4],
     pub(super) pivot_y_px: Option<f32>,
     pub(super) exact_anchor_y: f64,
@@ -426,7 +426,7 @@ pub(super) struct ScrollPoseY {
 /// pivot Y in `f64` independent of box-edge snapping (`El::pixel_snap(false)` and rotated
 /// subtrees keep unquantized edges while still cancelling vertical scroll-reflow phase).
 #[allow(clippy::too_many_arguments)]
-pub(super) fn resolve_scroll_pose_y(
+pub(in crate::runtime::paint) fn resolve_scroll_pose_y(
     scene: &rune_motion::Scene,
     id: rune_motion::NodeId,
     exact_override: Option<rune_motion::Rect>,
@@ -439,6 +439,7 @@ pub(super) fn resolve_scroll_pose_y(
     local_size: [f32; 2],
     off_d_rest: [f32; 2],
     pinh: &Inh,
+    pinh_scale: f32,
     pcold: &InhCold,
     rigid_px_y: f32,
     layer_rigid_y: Option<f32>,
@@ -547,7 +548,7 @@ pub(super) fn resolve_scroll_pose_y(
     let centre_y_px = (pivot_raw + non_scroll_dy) * s64 - pcold.snap_phase_exact + scroll_px;
     let prev_a = if pcold.has_exact_anchor { pcold.exact_anchor_y } else { f64::from(pcold.anchor[1]) * s64 };
     let prev_at = if pcold.has_exact_anchor { pcold.exact_anchor_to_y } else { f64::from(pcold.anchor_to[1]) * s64 };
-    let centre_to_y_px = prev_at + (centre_y_px - prev_a) * f64::from(pinh.scale);
+    let centre_to_y_px = prev_at + (centre_y_px - prev_a) * f64::from(pinh_scale);
     let own_scaled = (own_sc - 1.0).abs() > 1e-5;
     let (a_px, at_px, has_a) = if own_scaled {
         (centre_y_px, centre_to_y_px, true)

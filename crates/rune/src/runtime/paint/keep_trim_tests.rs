@@ -57,14 +57,16 @@ fn paint_rec_fits_in_one_cache_line_and_round_trips_sparse_ranges() {
         "PaintRec must fit in one 64-byte cache line, got {} B",
         std::mem::size_of::<PaintRec>()
     );
-    assert_eq!(std::mem::size_of::<PaintRec>(), 56);
+    assert_eq!(std::mem::size_of::<PaintRec>(), 48);
 
-    // 1. All-empty ranges allocate zero side-table slots.
+    // 1. All-empty ranges with zero glyphs and inline inst_len allocate zero side-table slots.
     let mut extras = Vec::new();
     let mut empty = PaintRec::default();
-    empty.store_ranges(&mut extras, [[5, 5], [2, 2], [1, 1], [3, 3], [0, 0], [4, 4], [7, 7]]);
+    empty.store_ranges(&mut extras, [[5, 5], [2, 2], [1, 1], [3, 3], [0, 0], [4, 4], [7, 7]], 0, 0);
     assert!(extras.is_empty(), "empty secondary ranges must not push into rec_extras");
     assert_eq!(empty.range_mask, 0);
+    assert_eq!(empty.glyphs(&extras), 0);
+    assert_eq!(empty.inst(&extras), [0, 0]);
     assert_eq!(empty.hits(&extras), [0, 0]);
     assert_eq!(empty.wheel(&extras), [0, 0]);
     assert_eq!(empty.overlay(&extras), [0, 0]);
@@ -73,24 +75,28 @@ fn paint_rec_fits_in_one_cache_line_and_round_trips_sparse_ranges() {
     assert_eq!(empty.pages(&extras), [0, 0]);
     assert_eq!(empty.images(&extras), [0, 0]);
 
-    // 2. Non-empty `help` with empty `hits` still records `hits[0]` for sequence rebasing.
+    // 2. Non-empty `help` with empty `hits` still records `hits[0]`; non-zero glyphs uses RANGE_GLYPHS.
     let mut help_only = PaintRec {
         id: NodeId(7),
-        inst: [10, 14],
+        inst_start: 10,
         end: 3,
-        glyphs: 12,
-        keep: true,
         ..PaintRec::default()
     };
+    help_only.set_keep(true);
     help_only.set_fits(true);
     help_only.set_own_hit(true);
     help_only.store_ranges(
         &mut extras,
         [[42, 42], [0, 0], [0, 0], [3, 4], [0, 0], [8, 10], [0, 0]],
+        12,
+        14,
     );
-    assert_eq!(extras.len(), 3, "only hits (for help seq), help, and pages are stored");
+    assert_eq!(extras.len(), 4, "hits (for help seq), help, pages, and RANGE_GLYPHS are stored");
+    assert!(help_only.keep());
     assert!(help_only.fits());
     assert!(help_only.own_hit());
+    assert_eq!(help_only.inst(&extras), [10, 14]);
+    assert_eq!(help_only.glyphs(&extras), 12);
     assert_eq!(help_only.hits(&extras), [42, 42]);
     assert_eq!(help_only.help(&extras), [3, 4]);
     assert_eq!(help_only.pages(&extras), [8, 10]);
@@ -102,7 +108,7 @@ fn paint_rec_fits_in_one_cache_line_and_round_trips_sparse_ranges() {
     let root_starts = help_only.extra_starts(&extras);
     let mut cur_extras = Vec::new();
     let rebased = help_only.rebase(
-        help_only.inst[0],
+        help_only.inst_start,
         root_starts,
         bases,
         &extras,
@@ -112,21 +118,43 @@ fn paint_rec_fits_in_one_cache_line_and_round_trips_sparse_ranges() {
         2,
         0xCAFE,
     );
-    assert_eq!(rebased.inst, [100, 104]);
+    assert_eq!(rebased.inst(&cur_extras), [100, 104]);
     assert_eq!(rebased.end, 7);
-    assert_eq!(rebased.glyphs, 12);
+    assert_eq!(rebased.glyphs(&cur_extras), 12);
+    assert!(rebased.keep());
     assert!(rebased.fits());
     assert!(rebased.own_hit());
     assert_eq!(rebased.hits(&cur_extras), [200, 200]);
     assert_eq!(rebased.help(&cur_extras), [500, 501]);
     assert_eq!(rebased.pages(&cur_extras), [700, 702]);
 
-    // 4. Retained capture hit rebasing leaves `pages` and `images` untouched.
+    // 3b. Overflowing inst_len >= u16::MAX spills inst_end into RANGE_GLYPHS and rebases accurately.
+    let mut big_extras = Vec::new();
+    let mut big = PaintRec { id: NodeId(9), inst_start: 100, end: 20, ..PaintRec::default() };
+    big.set_keep(true);
+    big.set_capture_slot(7);
+    let big_end = 100 + u32::from(u16::MAX) + 500;
+    big.store_ranges(&mut big_extras, [[0, 0]; 7], 4321, big_end);
+    assert_eq!(big.inst_len, INST_LEN_OVERFLOW);
+    assert_eq!(big.capture_slot(), 7);
+    assert_eq!(big.inst(&big_extras), [100, big_end]);
+    assert_eq!(big.glyphs(&big_extras), 4321);
+    let mut big_cur = Vec::new();
+    let big_rebased = big.rebase(
+        big.inst_start, [0; 7], [250, 0, 0, 0, 0, 0, 0, 0], &big_extras, &mut big_cur, 0, 0, 0, 0xBEEF,
+    );
+    assert_eq!(big_rebased.inst(&big_cur), [250, big_end + 150]);
+    assert_eq!(big_rebased.glyphs(&big_cur), 4321);
+    assert_eq!(big_rebased.capture_slot(), super::retained::keep::ACTIVE_CAPTURE_SLOT);
+
+    // 4. Retained capture hit rebasing leaves `pages`, `images`, and `glyphs` untouched.
     let mut ret_extras = Vec::new();
     let mut ret_rec = PaintRec::default();
     ret_rec.store_ranges(
         &mut ret_extras,
         [[10, 14], [4, 6], [2, 3], [5, 7], [0, 0], [9, 11], [1, 2]],
+        0,
+        0,
     );
     ret_rec.rebase_retained_hit_ranges(&mut ret_extras, [10, 4, 2, 5, 0]);
     assert_eq!(ret_rec.hits(&ret_extras), [0, 4]);
@@ -848,10 +876,13 @@ fn large_instance_twins_settle_in_one_power_of_two_bucket_during_pan_and_trim() 
     //    and strictly obey Vec's isize::MAX byte cap without overflowing on 32-bit or huge inputs.
     assert_eq!(headroom_for::<Instance>(500, 64), headroom_1_125(500, 64));
     assert_eq!(headroom_for::<u32>(4_500, 64), headroom_1_125(4_500, 64));
-    assert_eq!(headroom_for::<Instance>(1_024, 64), 2_048);
-    for len in [140_000usize, 170_000, 195_000, 198_848] {
-        assert_eq!(headroom_for::<Instance>(len, 64), 262_144);
-    }
+    assert_eq!(headroom_for::<Instance>(1_024, 64), 1_280);
+    // 1.25x quarter-octave buckets: 131,072 -> 163,840 -> 196,608 -> 229,376 -> 262,144.
+    assert_eq!(headroom_for::<Instance>(150_003, 64), 163_840);
+    assert_eq!(headroom_for::<PaintRec>(150_003, 64), 163_840);
+    assert_eq!(headroom_for::<Instance>(170_000, 64), 196_608);
+    assert_eq!(headroom_for::<Instance>(195_000, 64), 229_376);
+    assert_eq!(headroom_for::<Instance>(225_000, 64), 262_144);
     let mut prev_target = 0usize;
     for len in 800..=1_200usize {
         let target = headroom_for::<Instance>(len, 64);
@@ -859,6 +890,15 @@ fn large_instance_twins_settle_in_one_power_of_two_bucket_during_pan_and_trim() 
         assert!(target >= prev_target, "headroom_for dipped at len={len}: {target} < {prev_target}");
         assert!(target >= low_water, "headroom_for({len})={target} fell below low_water={low_water}");
         prev_target = target;
+    }
+    let mut prev_rec_target = 0usize;
+    for len in 2_200..=2_800usize {
+        let target = headroom_for::<PaintRec>(len, 64);
+        assert!(target >= prev_rec_target, "PaintRec headroom_for dipped at len={len}: {target} < {prev_rec_target}");
+        if headroom_1_125(len, 64) * std::mem::size_of::<PaintRec>() >= LARGE_ALLOC_BYTES {
+            assert_eq!((target * std::mem::size_of::<PaintRec>()) % 4096, 0, "large PaintRec bucket must be 4 KiB page-aligned");
+        }
+        prev_rec_target = target;
     }
     let max_inst = (isize::MAX as usize) / std::mem::size_of::<Instance>();
     let near_max = (max_inst / 2) + 1;
@@ -886,11 +926,11 @@ fn large_instance_twins_settle_in_one_power_of_two_bucket_during_pan_and_trim() 
     let mut post_warmup_reallocs = 0usize;
     for frame in 1..=120usize {
         let frame_len = if frame < 60 {
-            140_000 + (58_848 * frame) / 59
+            140_000 + (14_000 * frame) / 59
         } else {
             let phase = (frame - 60) % 20;
             let tri = if phase <= 10 { phase } else { 20 - phase };
-            145_000 + tri * 5_000
+            144_000 + tri * 1_000
         };
         let hit_len = 180 + (frame % 21);
 
@@ -912,11 +952,11 @@ fn large_instance_twins_settle_in_one_power_of_two_bucket_during_pan_and_trim() 
         if frame % 30 == 0 {
             shrink_live_vec(&mut cur_inst, 64, false);
             let live_hits = [0, 0, cur_overlay.len(), cur_help.len(), cur_drop.len()];
-            k.rest_with_side_tables(64, cur_inst.len(), live_hits, 0, (0, 0, 0), false);
+            k.rest_with_side_tables(64, cur_inst.len(), live_hits, 0, (0, 0, 0, 0), false);
         }
 
         if frame >= 2 {
-            assert_eq!((cur_inst.capacity(), k.instances.capacity()), (262_144, 262_144));
+            assert_eq!((cur_inst.capacity(), k.instances.capacity()), (163_840, 163_840));
             assert_eq!((cur_overlay.capacity(), k.overlay.capacity()), (256, 256));
             assert_eq!((cur_help.capacity(), k.help.capacity()), (256, 256));
             assert_eq!((cur_drop.capacity(), k.drop.capacity()), (256, 256));
@@ -945,11 +985,11 @@ fn large_instance_twins_settle_in_one_power_of_two_bucket_during_pan_and_trim() 
     cur_inst.reserve_exact(524_288 - live_len);
     k.instances.reserve_exact(524_288);
     shrink_live_vec(&mut cur_inst, 64, false);
-    k.rest_with_side_tables(64, live_len, live_hits, 0, (0, 0, 0), false);
-    assert_eq!((cur_inst.capacity(), k.instances.capacity()), (262_144, 262_144));
+    k.rest_with_side_tables(64, live_len, live_hits, 0, (0, 0, 0, 0), false);
+    assert_eq!((cur_inst.capacity(), k.instances.capacity()), (163_840, 163_840));
 
     shrink_live_vec(&mut cur_inst, 64, true);
-    k.rest_with_side_tables(64, live_len, live_hits, 0, (0, 0, 0), true);
+    k.rest_with_side_tables(64, live_len, live_hits, 0, (0, 0, 0, 0), true);
     assert_eq!(cur_inst.capacity(), live_len);
     assert!(k.instances.capacity() <= 64);
     assert!(k.overlay.capacity() <= 32 && k.help.capacity() <= 32 && k.drop.capacity() <= 32);

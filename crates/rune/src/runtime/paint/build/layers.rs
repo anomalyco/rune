@@ -174,10 +174,13 @@ impl RuntimeCore {
         for index in 0..if self.tree.has_dissolve { n_nodes } else { 0 } {
             let i = self.paint.layer_paint_order.get(index).map_or(index, |&idx| idx as usize);
             let n = &self.tree.nodes[i];
-            let inherited_group = n.parent().map_or(0.0, |p| self.paint.inh_scratch[p].group);
-            self.paint.inh_scratch[i].group = if n.vis.tracks_hover_paint() || n.vis_flags.hover_group() {
+            let inherited_group = n.parent().map_or(0.0, |p| self.paint.inh_mod_of(&self.paint.inh_scratch[p]).group);
+            let next_group = if n.vis.tracks_hover_paint() || n.vis_flags.hover_group() {
                 self.scene.get(n.id, P_HOVER).unwrap_or(0.0).clamp(0.0, 1.0)
             } else { inherited_group };
+            if next_group != 0.0 || self.paint.inh_scratch[i].mod_id != 0 {
+                self.paint.update_inh_mod_at(i, |m| m.group = next_group);
+            }
             let Some(parent) = n.parent().filter(|&p| self.tree.nodes[p].vis_flags.blend() == crate::render::Blend::PlusLighter) else { continue };
             let Some(p) = self.scene.presented(n.id) else { continue };
             let mut opacity = p.opacity * n.vis.layer_opacity;
@@ -341,12 +344,13 @@ impl RuntimeCore {
         // A backdrop blur samples what is drawn before it, so it goes ahead of any layer this
         // element opens (a fade still blurs the window) and of its shadows, which skip it.
         // Under Reduce Transparency, skip the blur record so the element draws only its fill.
+        let pmod = *self.paint.inh_mod_of(pinh);
         let mut blur_hole = (n.vis.backdrop_blur > 0.0 && !self.host.system_reduced_transparency
             && !skip_paint && visible && clip[2] > clip[0] && clip[3] > clip[1]
-            && effective_opacity > 0.001 && paint_own * pinh.paint_opacity * n.vis.paint_alpha > 0.001)
+            && effective_opacity > 0.001 && paint_own * pmod.paint_opacity * n.vis.paint_alpha > 0.001)
             .then(|| paint_slots::push_backdrop_blur(&mut self.instances, &mut self.paint.backdrop_filters, n.vis.backdrop_blur, n.vis.backdrop_color_matrix.as_deref().copied(), ([r[0], r[1], w, h], radii, n.vis_flags.continuous_corners()),
-                (*clip, *fade, *fade_origin), *rounded, sc * s, (paint_own * pinh.paint_opacity * n.vis.paint_alpha).clamp(0.0, 1.0)));
-        let paint_visible_alpha = (paint_own * pinh.paint_opacity) > 0.001;
+                (*clip, *fade, *fade_origin), *rounded, sc * s, (paint_own * pmod.paint_opacity * n.vis.paint_alpha).clamp(0.0, 1.0)));
+        let paint_visible_alpha = (paint_own * pmod.paint_opacity) > 0.001;
         if mixed_mask_fade.is_some() || is_flight {
             let frame_stops = if is_flight { self.fade_stops() } else { [0.0; 2] };
             scroll_fade_blur::isolate_mixed_and_flight_fade(
@@ -504,7 +508,7 @@ impl RuntimeCore {
         let soft_fade_isolate = visible && effective_opacity > 0.001 && fade.iter().any(|&f| f != 0.0)
             && in_fade([r[0], r[1], r[0] + w, r[1] + h], *clip, *fade, *fade_origin)
             && {
-                let paints = self.live_own_paints(i, pinh.group) + usize::from(n.vis.shadows.is_empty() && self.motion.has_retreating_shadows(n.id));
+                let paints = self.live_own_paints(i, pmod.group) + usize::from(n.vis.shadows.is_empty() && self.motion.has_retreating_shadows(n.id));
                 let parent = next.is_some_and(|j| self.tree.nodes[j].parent() == Some(i));
                 paints >= 2 || (paints == 1 && parent)
             };
@@ -525,7 +529,7 @@ impl RuntimeCore {
             && effect.applies_opacity
         {
             effect_emitted = true;
-            let slot_o = (paint_own * pinh.paint_opacity * n.vis.paint_alpha * hairline_alpha).clamp(0.0, 1.0);
+            let slot_o = (paint_own * pmod.paint_opacity * n.vis.paint_alpha * hairline_alpha).clamp(0.0, 1.0);
             if !skip_paint && visible && clip_non_empty && effective_opacity > 0.001 && slot_o > 0.001 {
                 let hole = paint_slots::push_backdrop_effect(
                     &mut self.instances,
@@ -542,17 +546,17 @@ impl RuntimeCore {
             }
         }
         if !paint_visible_alpha || !clip_non_empty { *isolate = false; open_cache = false; }
-        let mut o = if *isolate { 1.0 } else { (paint_own * pinh.paint_opacity).clamp(0.0, 1.0) };
+        let mut o = if *isolate { 1.0 } else { (paint_own * pmod.paint_opacity).clamp(0.0, 1.0) };
         let non_opacity_except_blur = dissolve || additive_parent || open_cache || rounded_isolate || soft_fade_isolate || text_fade_isolate || shader_isolate || blend_mode_isolate;
         let folded_turn = presence_blur::try_fold_turn_layer(
             &mut self.instances, layers, i, skip_paint, *isolate, gpu_presence_k, p.blur, p.blur * sc * s,
-            paint_own * pinh.paint_opacity, non_opacity_except_blur, effect_emitted, blur_hole,
+            paint_own * pmod.paint_opacity, non_opacity_except_blur, effect_emitted, blur_hole,
             rounded.is_some(), *fade != [0.0; 4], turned_layer_idx,
         );
         let ds_absorbs_opacity = !folded_turn && !skip_paint && paint_visible_alpha && clip_non_empty
             && !effect_emitted && drop_shadow_layer_idx.is_some();
         if ds_absorbs_opacity && let Some(ds_idx) = drop_shadow_layer_idx {
-            self.instances[ds_idx].fill[3] = (paint_own * pinh.paint_opacity).clamp(0.0, 1.0);
+            self.instances[ds_idx].fill[3] = (paint_own * pmod.paint_opacity).clamp(0.0, 1.0);
             *isolate = true;
             o = 1.0;
         }
@@ -560,7 +564,7 @@ impl RuntimeCore {
             let start_idx = self.instances.len();
             layers.push((i, start_idx, self.surfaces.len()));
             let mut marker = Instance::begin_layer([r[0], r[1], w, h], *clip,
-                crate::render::LayerSpec { opacity: if ds_absorbs_opacity { 1.0 } else { paint_own * pinh.paint_opacity },
+                crate::render::LayerSpec { opacity: if ds_absorbs_opacity { 1.0 } else { paint_own * pmod.paint_opacity },
                     blend: if dissolve { crate::render::Blend::PlusLighter } else { crate::render::Blend::SourceOver },
                     blur: p.blur * sc * s, clip_radius: 0.0, clip_curve: crate::render::ClipCurve::Circular });
             if blend_mode_isolate { marker = marker.with_blend_mode(own_blend_mode); }
@@ -604,12 +608,12 @@ impl RuntimeCore {
                 base_own,
                 base_opacity,
                 pinh_opacity: pinh.opacity,
-                pinh_paint_opacity: pinh.paint_opacity,
+                pinh_paint_opacity: pmod.paint_opacity,
                 loop_value,
                 visible,
                 loop_vis,
                 blocked_layer: open_cache || in_cache || pinh.in_cache() || pinh.skip_paint()
-                    || pinh.turn != 0 || own_turn.is_some() || p.blur > 0.0 || dissolve
+                    || pmod.turn != 0 || own_turn.is_some() || p.blur > 0.0 || dissolve
                     || additive_parent || shader_isolate || blend_mode_isolate || is_flight || ds_absorbs_opacity,
             });
             // Clip the completed layer, never its inputs (including off-wall blur taps).
@@ -623,7 +627,7 @@ impl RuntimeCore {
                     let mut h = rune_motion::Fx::default();
                     h.write_u64(paint_state_hash);
                     h.write_u64(self.paint.cache_paint_scratch[i]);
-                    h.write_u32(pinh.group.to_bits());
+                    h.write_u32(pmod.group.to_bits());
                     h.write_u32(pcold.brightness.to_bits());
                     match pcold.color_matrix {
                         Some(cm) => { h.write_u8(1); std::hash::Hash::hash(&cm, &mut h); }
