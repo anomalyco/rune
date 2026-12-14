@@ -48,7 +48,7 @@ Six public companion crates ship alongside `rune-ui` in the same 30-crate snapsh
 |---|---|---|
 | `rune-ui-headless` | `rune_headless` | Design-system-agnostic WAI-ARIA controls, roving focus, floating placement, and overlay dismissal |
 | `rune-ui-kit-core` | `rune_kit_core` | Canonical `Kit` token schema, `KitExt`, core components, and opt-in `studio` / `markdown` / `mermaid` / `math` features |
-| `rune-ui-kit` | `rune_kit` | Re-export facade over `rune-kit-core` with `studio` always enabled |
+| `rune-ui-kit` | `rune_kit` | Re-export facade over `rune-kit-core` with `syntax` and `studio` enabled by default (opt out via `default-features = false`) |
 | `rune-ui-highlights` | `rune_highlights` | 80-language syntax highlighting lexers |
 | `rune-ui-mermaid` | `rune_mermaid` | Native Mermaid diagrams (17 diagram types) |
 | `rune-ui-register` | `rune_register` | Distributed self-registration slices for stories, scenes, and knob groups |
