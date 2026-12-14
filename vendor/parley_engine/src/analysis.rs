@@ -277,7 +277,7 @@ impl CharInfo {
     const EMOJI_MODIFIER_MASK: u16 = 1 << Self::EMOJI_MODIFIER_SHIFT;
     const EMOJI_MODIFIER_BASE_MASK: u16 = 1 << Self::EMOJI_MODIFIER_BASE_SHIFT;
 
-    fn new(
+    const fn new(
         script: Script,
         is_variation_selector: bool,
         is_region_indicator: bool,
@@ -421,15 +421,45 @@ pub(crate) fn analyze_text(
     options: &AnalysisOptions<'_>,
     analysis: &mut Analysis,
 ) {
-    /// Turns the sparse, sorted, non-overlapping `options.line_break` into a contiguous sequence of
-    /// `(range, segmenter key)` segments covering all of `text`.
-    ///
-    /// Any region not covered by an override takes the default configuration.
+    if text.is_empty() {
+        if crate::is_byte_order_ltr() {
+            analysis.paragraph_level = BidiLevel::new(0);
+            return;
+        }
+        analyzer
+            .bidi
+            .resolve(core::iter::empty(), options.base_direction);
+        analysis.paragraph_level = analyzer.bidi.base_level();
+        return;
+    }
+
+    // Single-line non-wrapping display fast path (Rune: vendor/parley_engine.patch): skips ICU4X
+    // LineSegmenter, dictionary::Words, WordSegmenter, and line_break_override while keeping exact
+    // Unicode properties, grapheme cluster starts, and bidi resolution.
+    if crate::is_no_wrap_analysis() {
+        analyze_no_wrap(analyzer, text, options, analysis);
+        return;
+    }
+
+    // Byte-exact ASCII fast path (Rune: vendor/parley_engine.patch): matches UAX #14 +
+    // `line_break_override` (e.g. `CHROMIUM_LINE_BREAK_OVERRIDE`) + UAX #29 grapheme & word
+    // boundaries bit-for-bit without invoking ICU4X segmenters or allocating.
+    if analyze_ascii_fast(analyzer, text, options, analysis) {
+        return;
+    }
+
+    analyze_text_icu(analyzer, text, options, analysis);
+}
+
+fn analyze_text_icu(
+    analyzer: &mut Analyzer,
+    text: &str,
+    options: &AnalysisOptions<'_>,
+    analysis: &mut Analysis,
+) {
     struct DenseLineBreaks<'a> {
         line_break: &'a [(Range<usize>, LineBreakConfig)],
-        /// Index of the next word break to emit.
         next: usize,
-        /// Start of the next segment to emit.
         cursor: usize,
         text_len: usize,
     }
@@ -452,8 +482,6 @@ pub(crate) fn analyze_text(
             if self.cursor >= self.text_len {
                 return None;
             }
-
-            // Ignore empty ranges.
             while self
                 .line_break
                 .get(self.next)
@@ -461,21 +489,17 @@ pub(crate) fn analyze_text(
             {
                 self.next += 1;
             }
-
             match self.line_break.get(self.next) {
-                // A gap before the next override: fill it with the default up to its start.
                 Some((range, _)) if self.cursor < range.start => {
                     let segment = self.cursor..range.start;
                     self.cursor = range.start;
                     Some((segment, SegmenterKey::DEFAULT))
                 }
-                // At the next override: emit it.
                 Some((range, config)) => {
                     self.cursor = range.end;
                     self.next += 1;
                     Some((range.start..range.end, SegmenterKey::new(config)))
                 }
-                // No overrides remain: fill the default to the end.
                 None => {
                     let segment = self.cursor..self.text_len;
                     self.cursor = self.text_len;
@@ -525,62 +549,30 @@ pub(crate) fn analyze_text(
             if self.done {
                 return None;
             }
-
             for (range, key) in self.segments.by_ref() {
                 assert!(range.start < range.end, "Segments must not be empty");
-
                 let style_start_index = range.start;
                 let mut prev_char_index = self.current_char;
-
-                // Find the character at the style boundary.
                 while self.current_char.0 < style_start_index {
                     prev_char_index = self.current_char;
                     self.current_char = self.char_indices.next().unwrap();
                 }
-
                 let current_key = key;
                 if self.previous_key == current_key {
                     continue;
                 }
-
-                // Produce one substring for each different segmenter key run
                 let prev_size = prev_char_index.1.len_utf8();
                 let size = self.current_char.1.len_utf8();
-
                 let substring = &self.text[self.building_range_start..style_start_index + size];
                 let result_style = self.previous_key;
-
                 self.building_range_start = style_start_index - prev_size;
                 self.previous_key = current_key;
-
                 return Some((substring, result_style, false));
             }
-
-            // Final segment
             self.done = true;
             let last_substring = &self.text[self.building_range_start..self.text.len()];
             Some((last_substring, self.previous_key, true))
         }
-    }
-
-    if text.is_empty() {
-        if crate::is_byte_order_ltr() {
-            analysis.paragraph_level = BidiLevel::new(0);
-            return;
-        }
-        analyzer
-            .bidi
-            .resolve(core::iter::empty(), options.base_direction);
-        analysis.paragraph_level = analyzer.bidi.base_level();
-        return;
-    }
-
-    // Single-line non-wrapping display fast path (Rune: vendor/parley_engine.patch): skips ICU4X
-    // LineSegmenter, dictionary::Words, WordSegmenter, and line_break_override while keeping exact
-    // Unicode properties, grapheme cluster starts, and bidi resolution.
-    if crate::is_no_wrap_analysis() {
-        analyze_no_wrap(analyzer, text, options, analysis);
-        return;
     }
 
     // Line boundaries (word break naming refers to the line boundary determination config).
@@ -593,7 +585,8 @@ pub(crate) fn analyze_text(
     let contiguous_substrings = LineBreakSegmentIter::new(text, segments, first_segment);
 
     let mut global_offset = 0;
-    let mut line_boundary_positions: Vec<usize> = Vec::new();
+    let mut line_boundary_positions = core::mem::take(&mut analyzer.line_boundary_positions);
+    line_boundary_positions.clear();
 
     let data_sources = AnalysisDataSources::new();
 
@@ -834,7 +827,219 @@ pub(crate) fn analyze_text(
         );
     }
 
+    analyzer.line_boundary_positions = line_boundary_positions;
+
     resolve_bidi_if_needed(analyzer, text, options, &data_sources, needs_bidi_resolution, analysis);
+}
+
+const fn ascii_base_info(b: u8) -> CharInfo {
+    let script = if b.is_ascii_alphabetic() {
+        Script::Latin
+    } else {
+        Script::Common
+    };
+    let is_control = b < 0x20 || b == 0x7F;
+    let is_emoji = b.is_ascii_digit() || b == b'#' || b == b'*';
+    CharInfo::new(
+        script,
+        false,
+        false,
+        is_control,
+        is_emoji,
+        !is_control,
+        false,
+        false,
+        false,
+        false,
+        is_emoji,
+        false,
+        false,
+        false,
+    )
+}
+
+const ASCII_BASE_INFO: [CharInfo; 128] = {
+    let mut table = [ascii_base_info(0); 128];
+    let mut i: u8 = 0;
+    while i < 128 {
+        table[i as usize] = ascii_base_info(i);
+        i += 1;
+    }
+    table
+};
+
+const WB_OTHER: u8 = 0;
+const WB_CR: u8 = 1;
+const WB_LF: u8 = 2;
+const WB_SPACE: u8 = 3;
+const WB_ALETTER: u8 = 4;
+const WB_NUMERIC: u8 = 5;
+const WB_EXTEND_NUM_LET: u8 = 6;
+const WB_MID_LETTER: u8 = 7;
+const WB_MID_NUM: u8 = 8;
+const WB_MID_NUM_LET_Q: u8 = 9;
+
+const fn ascii_wb_class(b: u8) -> u8 {
+    match b {
+        b'\r' => WB_CR,
+        b'\n' => WB_LF,
+        b' ' => WB_SPACE,
+        b'A'..=b'Z' | b'a'..=b'z' => WB_ALETTER,
+        b'0'..=b'9' => WB_NUMERIC,
+        b'_' => WB_EXTEND_NUM_LET,
+        b':' => WB_MID_LETTER,
+        b',' | b';' => WB_MID_NUM,
+        b'.' | b'\'' => WB_MID_NUM_LET_Q,
+        _ => WB_OTHER,
+    }
+}
+
+const ASCII_WB: [u8; 128] = {
+    let mut table = [WB_OTHER; 128];
+    let mut i: u8 = 0;
+    while i < 128 {
+        table[i as usize] = ascii_wb_class(i);
+        i += 1;
+    }
+    table
+};
+
+#[inline(always)]
+fn ascii_is_word_boundary(pp: u8, p: u8, c: u8, n: u8) -> bool {
+    if p == WB_CR && c == WB_LF {
+        return false;
+    }
+    if p == WB_CR || p == WB_LF || c == WB_CR || c == WB_LF {
+        return true;
+    }
+    if p == WB_SPACE && c == WB_SPACE {
+        return false;
+    }
+    let p_alnum = p == WB_ALETTER || p == WB_NUMERIC;
+    let c_alnum = c == WB_ALETTER || c == WB_NUMERIC;
+    if p_alnum && c_alnum {
+        return false;
+    }
+    if (p_alnum || p == WB_EXTEND_NUM_LET) && c == WB_EXTEND_NUM_LET {
+        return false;
+    }
+    if p == WB_EXTEND_NUM_LET && c_alnum {
+        return false;
+    }
+    if p == WB_ALETTER && (c == WB_MID_LETTER || c == WB_MID_NUM_LET_Q) && n == WB_ALETTER {
+        return false;
+    }
+    if pp == WB_ALETTER && (p == WB_MID_LETTER || p == WB_MID_NUM_LET_Q) && c == WB_ALETTER {
+        return false;
+    }
+    if p == WB_NUMERIC && (c == WB_MID_NUM || c == WB_MID_NUM_LET_Q) && n == WB_NUMERIC {
+        return false;
+    }
+    if pp == WB_NUMERIC && (p == WB_MID_NUM || p == WB_MID_NUM_LET_Q) && c == WB_NUMERIC {
+        return false;
+    }
+    true
+}
+
+/// Byte-exact ASCII fast path matching UAX #14 + `line_break_override` (such as
+/// `CHROMIUM_LINE_BREAK_OVERRIDE`) + UAX #29 grapheme and word boundaries bit-for-bit without
+/// invoking ICU4X segmenters or allocating (Rune: vendor/parley_engine.patch).
+fn analyze_ascii_fast(
+    analyzer: &mut Analyzer,
+    text: &str,
+    options: &AnalysisOptions<'_>,
+    analysis: &mut Analysis,
+) -> bool {
+    // Only enter the fast path for the known stateless `CHROMIUM_LINE_BREAK_OVERRIDE` so a custom
+    // (potentially stateful) `line_break_override` callback is never invoked twice via fallback.
+    let Some(lb_override) = options.line_break_override else {
+        return false;
+    };
+    if !core::ptr::addr_eq(
+        core::ptr::from_ref(lb_override),
+        core::ptr::from_ref(crate::break_overrides::CHROMIUM_LINE_BREAK_OVERRIDE),
+    ) {
+        return false;
+    }
+    if !options.break_spaces.iter().all(Range::is_empty) {
+        return false;
+    }
+    if !options.line_break.iter().all(|(r, c)| {
+        r.is_empty()
+            || (c.line_break != LineBreak::Anywhere && c.word_break == WordBreak::Normal)
+    }) {
+        return false;
+    }
+    let bytes = text.as_bytes();
+    if !bytes
+        .iter()
+        .all(|&b| (0x20..=0x7E).contains(&b) || b == b'\n' || b == b'\r')
+    {
+        return false;
+    }
+
+    let len = bytes.len();
+    analysis.info.reserve(len);
+    let mut prev_prev_ch: Option<char> = None;
+    let mut prev_ch: Option<char> = None;
+    let mut prev_prev_wb = WB_OTHER;
+    let mut prev_wb = WB_OTHER;
+    let mut prev_cr = false;
+    let mut prev_mandatory = false;
+
+    for (i, &b) in bytes.iter().enumerate() {
+        let ch = char::from(b);
+        let cur_wb = ASCII_WB[usize::from(b)];
+        let cur_mandatory = b == b'\n' || b == b'\r';
+        let is_grapheme_start = !(prev_cr && b == b'\n');
+        let is_word = if i == 0 {
+            true
+        } else {
+            let next_wb = if i + 1 < len {
+                ASCII_WB[usize::from(bytes[i + 1])]
+            } else {
+                WB_OTHER
+            };
+            ascii_is_word_boundary(prev_prev_wb, prev_wb, cur_wb, next_wb)
+        };
+        let is_soft_wrap = if cur_mandatory || prev_mandatory {
+            false
+        } else if let Some(prev) = prev_ch {
+            let forced = lb_override(LineBreakContext {
+                before_before: prev_prev_ch,
+                before: prev,
+                after: ch,
+            });
+            match forced {
+                Some(v) => v,
+                // UAX #14 LB7 (`× SP`): spaces never begin a soft wrap opportunity.
+                None if b == b' ' => false,
+                None => {
+                    analysis.clear();
+                    return false;
+                }
+            }
+        } else {
+            false
+        };
+        let mut info = ASCII_BASE_INFO[usize::from(b)];
+        info.flags |= (u16::from(is_grapheme_start) << CharInfo::GRAPHEME_START_SHIFT)
+            | (u16::from(is_word) << CharInfo::WORD_BOUNDARY_SHIFT)
+            | (u16::from(is_soft_wrap) << CharInfo::SOFT_WRAP_OPPORTUNITY_SHIFT);
+        analysis.info.push(info);
+        prev_prev_ch = prev_ch;
+        prev_ch = Some(ch);
+        prev_prev_wb = prev_wb;
+        prev_wb = cur_wb;
+        prev_cr = b == b'\r';
+        prev_mandatory = cur_mandatory;
+    }
+
+    if !crate::is_byte_order_ltr() && options.base_direction == BaseDirection::Rtl {
+        let data_sources = AnalysisDataSources::new();
+        resolve_bidi_if_needed(analyzer, text, options, &data_sources, false, analysis);
+    }
+    true
 }
 
 #[inline(always)]
@@ -928,13 +1133,12 @@ fn analyze_no_wrap(
     if text.is_ascii() {
         let mut prev_cr = false;
         for &b in text.as_bytes() {
-            let ch = char::from(b);
             // UAX #29 GB3: in ASCII (0x00..=0x7F), only LF immediately after CR joins a cluster.
             let is_grapheme_start = !(prev_cr && b == b'\n');
             prev_cr = b == b'\r';
-            let properties = data_sources.properties(ch);
-            needs_bidi_resolution |=
-                push_char_info(&mut analysis.info, ch, properties, is_grapheme_start, false, false);
+            let mut info = ASCII_BASE_INFO[usize::from(b)];
+            info.flags |= u16::from(is_grapheme_start) << CharInfo::GRAPHEME_START_SHIFT;
+            analysis.info.push(info);
         }
     } else {
         let mut gb_iter = data_sources
@@ -1021,5 +1225,126 @@ mod test {
             WordSegmenter::new_for_non_complex_scripts(WordBreakInvariantOptions::default());
         let breaks: Vec<_> = segmenter.segment_str("中文文本测试").collect();
         assert_eq!(breaks, &[0, 18]);
+    }
+
+    #[test]
+    fn ascii_base_info_matches_unicode_properties_for_all_ascii_bytes() {
+        let data_sources = super::AnalysisDataSources::new();
+        for b in 0_u8..=127_u8 {
+            let ch = char::from(b);
+            let props = data_sources.properties(ch);
+            let mut expected = Vec::new();
+            let needs_bidi =
+                super::push_char_info(&mut expected, ch, props, false, false, false);
+            assert!(!needs_bidi, "ASCII byte {b:#04x} must not trigger bidi");
+            assert_eq!(
+                super::ASCII_BASE_INFO[usize::from(b)],
+                expected[0],
+                "ASCII_BASE_INFO mismatch at byte {b:#04x} ({ch:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn ascii_fast_analysis_matches_full_icu_bit_for_bit() {
+        use crate::break_overrides::CHROMIUM_LINE_BREAK_OVERRIDE;
+        use crate::{Analysis, AnalysisOptions, Analyzer, BaseDirection};
+
+        let samples: &[&str] = &[
+            "Hello, world!",
+            "The quick brown fox jumps over the lazy dog 0123456789.",
+            "Subtract -5 from X, or wrap AAAA-2222 and foo-123-bar.",
+            "https://example.com/path/to/resource?foo=1&bar=2#anchor",
+            "don't can't it's 'quoted' \"double\" 1,234.56 1'000 a:b:c a::b 1.a",
+            "foo_bar_123 __init__ a/b c\\d (a)[b]{c}<d> !?.,;:+=-*/@#$%^&|~`",
+            "line one\nline two\r\nline three\rline four\r\n\r\n  leading   spaces  ",
+            "a\tb\tc\t123\t-5",
+            "123 / 456 - 789",
+            "--- --- --1 a--b ?\" ?' -$",
+        ];
+
+        let mut all_pairs = alloc::string::String::with_capacity(95 * 95 * 2);
+        for a in 0x20_u8..=0x7E_u8 {
+            for b in 0x20_u8..=0x7E_u8 {
+                all_pairs.push(char::from(a));
+                all_pairs.push(char::from(b));
+            }
+        }
+
+        let mut fast_analyzer = Analyzer::new();
+        let mut icu_analyzer = Analyzer::new();
+        let mut fast = Analysis::new();
+        let mut icu = Analysis::new();
+
+        for base_direction in [BaseDirection::Auto, BaseDirection::Ltr, BaseDirection::Rtl] {
+            let options = AnalysisOptions {
+                base_direction,
+                line_break_override: Some(CHROMIUM_LINE_BREAK_OVERRIDE),
+                ..AnalysisOptions::default()
+            };
+            for sample in samples
+                .iter()
+                .copied()
+                .chain(core::iter::once(all_pairs.as_str()))
+            {
+                fast.clear();
+                icu.clear();
+                if !sample.contains('\t') {
+                    assert!(
+                        super::analyze_ascii_fast(&mut fast_analyzer, sample, &options, &mut fast),
+                        "expected ASCII fast path for sample len={}",
+                        sample.len()
+                    );
+                } else {
+                    fast_analyzer.analyze(sample, &options, &mut fast);
+                }
+                super::analyze_text_icu(&mut icu_analyzer, sample, &options, &mut icu);
+                assert_eq!(
+                    fast.paragraph_level(),
+                    icu.paragraph_level(),
+                    "paragraph_level mismatch for {base_direction:?} on len={}",
+                    sample.len()
+                );
+                assert_eq!(
+                    fast.bidi_levels(),
+                    icu.bidi_levels(),
+                    "bidi_levels mismatch for {base_direction:?} on len={}",
+                    sample.len()
+                );
+                assert_eq!(
+                    fast.char_info(),
+                    icu.char_info(),
+                    "char_info mismatch for {base_direction:?} on len={}",
+                    sample.len()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn custom_stateful_line_break_override_is_invoked_exactly_once_per_pair() {
+        use core::sync::atomic::{AtomicUsize, Ordering};
+
+        use crate::break_overrides::LineBreakContext;
+        use crate::{Analysis, AnalysisOptions, Analyzer};
+
+        let calls = AtomicUsize::new(0);
+        let cb = |cx: LineBreakContext| -> Option<bool> {
+            calls.fetch_add(1, Ordering::Relaxed);
+            (cx.before == '/').then_some(true)
+        };
+        let mut analyzer = Analyzer::new();
+        let mut analysis = Analysis::new();
+        let text = "alpha/beta gamma";
+        let options = AnalysisOptions {
+            line_break_override: Some(&cb),
+            ..AnalysisOptions::default()
+        };
+        analyzer.analyze(text, &options, &mut analysis);
+        assert_eq!(
+            calls.load(Ordering::Relaxed),
+            text.len() - 1,
+            "custom override must run exactly once per adjacent pair (never replayed via fallback)"
+        );
     }
 }

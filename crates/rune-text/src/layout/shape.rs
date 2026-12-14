@@ -473,11 +473,7 @@ impl TextSystem {
             spec.pretty,
             spec.base(),
         );
-        self.follow_language();
-        self.follow_script_fonts();
-        self.follow_family_features();
-        self.follow_lazy_pua_registration();
-        self.follow_on_demand();
+        self.follow_global_epochs();
         let cache = keep == Keep::Cached;
         let shared = (keep == Keep::Secret)
             .then(|| std::mem::replace(&mut *self.layout_cx, LayoutContext::new()));
@@ -524,11 +520,11 @@ impl TextSystem {
             (0, 0)
         };
         let g = self.generation;
-        if cache && let Some(entry) = self.layouts.get_mut(&key) {
-            entry.touch(g);
-            let l = entry.value.clone();
-            // A width change re-breaks the newest layout, not one measured since at another.
-            self.shapes.entry(shape_key).or_insert(key);
+        if cache && let Some(l) = self.layouts.get_hit_rc(key, g) {
+            if self.shapes.evict_debt() > 0 {
+                // A width change re-breaks the newest layout, not one measured since at another.
+                self.shapes.entry(shape_key).or_insert(key);
+            }
             return l;
         }
         // Check the cached re-break fast path before allocating or borrowing scratch when the
@@ -744,6 +740,7 @@ impl TextSystem {
             ),
         };
         self.layouts.insert(key, entry);
+        self.layouts.prime_l1(key, g, &l);
         if max_width.is_some() || !matches!(source, Source::Shared(_)) {
             self.shapes.insert(shape_key, key);
         }
