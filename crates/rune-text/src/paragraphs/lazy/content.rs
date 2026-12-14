@@ -245,9 +245,10 @@ impl LazyContent {
 
     /// Produces the updated [`LazyContent`] after replacing `at..t_old` with `mid` inside
     /// `full_new`, returning `None` on ANY structural, boundary, or retained-region mismatch.
-    /// When `certified` is `true` (same-commit `certified_shape_key` match), verifies the four
-    /// O(1) 64-byte prefix/suffix boundary windows; when `!certified`, verifies every retained
-    /// byte (`0..at` and `t_old..old_len`). On valid input, coalesces adjacent small pieces
+    /// When `certified` is `true` (a same-commit `certified_shape_key` match or a direct
+    /// `LazyContent` byte comparison in `reuse_bounds`), verifies the four O(1) 64-byte
+    /// prefix/suffix boundary windows; when `!certified`, verifies every retained byte (`0..at`
+    /// and `t_old..old_len`). On valid input, coalesces adjacent small pieces
     /// (`<= 4096` bytes) and compacts to `Some(Self::whole(Rc::from(full_new)))` when inserts
     /// exceed 64 KiB, pieces exceed 32, or retained bytes fall below 50% of backing capacity.
     pub(in crate::paragraphs) fn splice_checked(
