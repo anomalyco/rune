@@ -37,6 +37,12 @@ impl RuntimeCore {
     /// draws none. A change re-runs the view.
     pub(crate) fn set_caption(&mut self, caption: Option<crate::titlebar::Caption>) {
         if caption == self.host.titlebar.caption { return; }
+        if matches!(
+            (self.host.titlebar.caption, caption),
+            (Some(before), Some(after)) if before.state != after.state
+        ) {
+            self.frame.pending.asked_motion = true;
+        }
         self.host.titlebar.caption = caption;
         self.commit.dirty = true;
     }
