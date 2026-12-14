@@ -298,6 +298,7 @@ impl RuntimeCore {
             }
             self.scroll.apply_jumps(&self.tree.nodes, self.clock, &jumps, &mut hand_moved);
         }
+        self.materialize_eager_scroll_culls();
         for &(id, _, _, _, _) in &jumps {
             self.paint.pixel_snap.snap_rigid(id);
         }

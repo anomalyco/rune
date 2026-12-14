@@ -23,7 +23,7 @@ impl RuntimeCore {
     /// state (or latched a follow-up focus request), so `commit` can reflect it in the same frame.
     pub(in crate::runtime) fn apply(&mut self, app: &mut dyn AppDriver, measured: Measured, tx: &Tx) -> bool {
         let _apply_time = crate::frame::profile::Scope::new(crate::frame::profile::Phase::Apply);
-        let Measured { kind, layout: taffy, mut nodes, reduced_motion, time_scale, defaults, titlebar, caret_read, window_size_read, wm_state_read, primary_pointer_read, edr_headroom_read, shader_status_reads, network_status_read, clock_generation_read, view_wall_wake, app_drag_read, memo_flattened, memo_reused, above_fit_styles, root_authored_height, retained_rebuilt, retained_region_reads, #[cfg(debug_assertions)] retained_snapshots, .. } = measured;
+        let Measured { kind, layout: taffy, mut nodes, reduced_motion, time_scale, defaults, titlebar, caret_read, window_size_read, wm_state_read, primary_pointer_read, edr_headroom_read, shader_status_reads, network_status_read, clock_generation_read, view_wall_wake, app_drag_read, memo_flattened, memo_reused, above_fit_styles, root_authored_height, retained_rebuilt, retained_region_reads, eager_scroll_culls, #[cfg(debug_assertions)] retained_snapshots, .. } = measured;
         let rebound_press = self.rebound_press_path(&nodes);
         let unfroze_ids = std::mem::take(&mut self.edit.selectable.unfroze_ids);
         self.commit.defaults = defaults;
@@ -310,6 +310,7 @@ impl RuntimeCore {
             }).copied();
             let lands = instant || nodes[i].instant_changes() || hidden_snap;
             let layout_instant = lands || row_like || tx.relayout || is_virtual
+                || old.is_some_and(|o| self.tree.nodes[o].deferred_offscreen())
                 || (!self.tree.aspect_snap.is_empty() && self.tree.aspect_snap.contains(&id));
 
             let existing_slot = self.scene.slot_of(id);
@@ -711,6 +712,7 @@ impl RuntimeCore {
                 root_authored_height,
                 retained_rebuilt,
                 retained_region_reads,
+                eager_scroll_culls,
                 #[cfg(debug_assertions)]
                 retained_snapshots,
                 rebound_press,

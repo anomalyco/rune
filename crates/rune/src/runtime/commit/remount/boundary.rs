@@ -238,6 +238,9 @@ impl EmitBoundary {
             self.set_blocker(RemountBoundaryBlocker::SizingOrEpoch);
             return;
         }
+        if n.deferred_offscreen() {
+            return;
+        }
         if let Some(spec) = n.text_spec() {
             if text_layout::needs_inline_placement(spec) {
                 self.set_blocker(RemountBoundaryBlocker::CrossBoundary(

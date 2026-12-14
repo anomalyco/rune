@@ -17,6 +17,7 @@ pub(super) struct FinalizeApply {
     pub(super) root_authored_height: Option<Dimension>,
     pub(super) retained_rebuilt: u64,
     pub(super) retained_region_reads: Vec<(u64, crate::memo::RetainedRegionReads)>,
+    pub(super) eager_scroll_culls: Option<Vec<eager_scroll_cull::EagerCullViewport>>,
     #[cfg(debug_assertions)]
     pub(super) retained_snapshots: Vec<(u64, Vec<String>)>,
     pub(super) rebound_press: Option<String>,
@@ -53,6 +54,7 @@ impl RuntimeCore {
             root_authored_height,
             retained_rebuilt,
             retained_region_reads,
+            eager_scroll_culls,
             #[cfg(debug_assertions)]
             retained_snapshots,
             rebound_press,
@@ -301,6 +303,13 @@ impl RuntimeCore {
         self.commit.memo.skip_scratch = skip_spans;
         self.find_app_root();
         self.commit.commit_gen = self.commit.commit_gen.wrapping_add(1);
+        match eager_scroll_culls {
+            Some(culls) => self.commit.eager_scroll_cull.set(culls),
+            None => self
+                .commit
+                .eager_scroll_cull
+                .prune_for_nodes(&self.tree.node_index, present_len),
+        }
         self.sync_virtual_scroll_owners(present_len);
         let scroll_indices = std::mem::take(&mut self.commit.apply_scratch.prev_summary.scroll);
         for &si in &scroll_indices {

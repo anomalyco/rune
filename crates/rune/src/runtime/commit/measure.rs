@@ -151,8 +151,23 @@ impl RuntimeCore {
                 None, None, empty_layout_rects(), false, true,
             ),
         };
+        let selection_active =
+            full && !matches!(self.edit.selectable.phase, selectable::phase::Phase::Empty);
+        let eager_scroll_cull_disabled = {
+            #[cfg(test)]
+            {
+                self.commit.eager_scroll_cull.disable_for_test
+            }
+            #[cfg(not(test))]
+            {
+                false
+            }
+        };
         let mut m = measurement!(self, {
             app, viewport: self.viewport, window_size, viewport_metrics, content_sizing, content_limits,
+            selection_active, eager_scroll_cull_disabled,
+            prev_eager_culls: self.commit.eager_scroll_cull.viewports(),
+            eager_scroll_culls: None,
             caret, caret_read: false, window_size_read: cx::WindowSizeRead::NONE,
             wm_state: self.host.wm_state, wm_state_read: false,
             primary_pointer: self.host.primary_pointer, primary_pointer_read: false,
@@ -535,6 +550,7 @@ impl Measurement<'_> {
             root_authored_height,
             retained_rebuilt: 0,
             retained_region_reads: Vec::new(),
+            eager_scroll_culls: self.eager_scroll_culls.take(),
             virtual_splice_rollback: None,
             #[cfg(debug_assertions)]
             retained_snapshots: Vec::new(),
@@ -774,6 +790,7 @@ pub(in crate::runtime) struct Measured {
     /// Dirty [`RetainedRegion`](crate::RetainedRegion) builders executed when `kind == CommitKind::Retained`.
     pub(in crate::runtime) retained_rebuilt: u64,
     pub(in crate::runtime) retained_region_reads: Vec<(u64, crate::memo::RetainedRegionReads)>,
+    pub(in crate::runtime) eager_scroll_culls: Option<Vec<eager_scroll_cull::EagerCullViewport>>,
     pub(in crate::runtime) virtual_splice_rollback: Option<Box<retained::VirtualSpliceCheckpoint>>,
     #[cfg(debug_assertions)]
     pub(in crate::runtime) retained_snapshots: Vec<(u64, Vec<String>)>,

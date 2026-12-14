@@ -283,6 +283,16 @@ impl Measurement<'_> {
             };
             nodes[i].id = id;
             self.node_index.insert(id, i);
+            if nodes[i].deferred_offscreen() {
+                nodes[i].local = MRect::new(0.0, 0.0, 0.0, 0.0);
+                let (px, py) = nodes[i]
+                    .parent()
+                    .map_or((0.0, 0.0), |p| (nodes[p].target[0], nodes[p].target[1]));
+                nodes[i].target = [px, py, px, py];
+                nodes[i].clear_inset();
+                i += 1;
+                continue;
+            }
             let mut l = taffy.box_layout(nodes[i].taffy);
             // Right to left: laid out left to right, then mirrored inside the parent (`El::dir`).
             if let Some(p) = nodes[i].parent().filter(|&p| nodes[p].flow() == Flow::Rtl && nodes[i].pin() == Pin::Flowing) {
@@ -377,6 +387,8 @@ impl Measurement<'_> {
                     // text node with detached inline/trailing/line-widget children (whose
                     // geometry is overwritten after `place()` by `place_inline_children`).
                     let can_copy = n.id != NodeId(0)
+                        && !n.deferred_offscreen()
+                        && !old.deferred_offscreen()
                         && n.id == old.id
                         && n.taffy == old.taffy
                         && !is_box_written(taffy, n.taffy)

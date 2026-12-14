@@ -733,7 +733,8 @@ impl RuntimeCore {
             }
             let has_text_fade = n.text().is_some_and(|t| t.truncate_fade || t.cold.live.is_some());
             let inner_clip = has_text_fade || n.text().is_some_and(|t| t.truncate);
-            let waiting = matches!(n.text_layout(), Some(TextLayout::Paragraphs(p)) if p.waiting());
+            let waiting = n.deferred_offscreen()
+                || matches!(n.text_layout(), Some(TextLayout::Paragraphs(p)) if p.waiting());
             let mut flags = shift::SHIFT_OFF;
             if !waiting { flags |= shift::SHIFT_VIS; }
             if inner_clip { flags |= shift::INNER_CLIP; }

@@ -365,6 +365,7 @@ impl RuntimeCore {
                 &mut animating,
             );
         }
+        let materialized_scroll = self.materialize_eager_scroll_culls();
         let wrapped_text = self.wrap_presented_text();
         self.paint
             .record_moved(self.scene.paint_changed().iter().copied());
@@ -395,6 +396,7 @@ impl RuntimeCore {
             && hold_wake.is_none()
             && !reveals
             && !told_scroll
+            && !materialized_scroll
             && !filled_text
             && !wrapped_text
             && shadow_landed.is_empty();

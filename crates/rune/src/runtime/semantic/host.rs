@@ -36,6 +36,11 @@ impl<'a> SemanticHost<'a> {
     }
 
     #[inline(always)]
+    pub(crate) fn materialize_eager_scroll_culls(&mut self) {
+        self.core.materialize_all_eager_scroll_culls();
+    }
+
+    #[inline(always)]
     pub(crate) fn next_semantic_revision(&mut self) -> SemanticRevision {
         self.core.host.next_a11y_revision()
     }

@@ -104,13 +104,15 @@ impl Measurement<'_> {
         let text_epoch = text.text_epoch();
         if has_secure_nodes || text_epoch != committed_text_epoch {
             dirty_text_nodes(&mut taffy, &nodes, |n| {
-                n.text().is_some_and(|t| t.redacted || n.text_epoch() != text_epoch)
+                !n.deferred_offscreen()
+                    && n.text().is_some_and(|t| t.redacted || n.text_epoch() != text_epoch)
             });
         } else {
             debug_assert!(
-                nodes
-                    .iter()
-                    .all(|n| n.text().is_none_or(|t| !t.redacted && n.text_epoch() == text_epoch)),
+                nodes.iter().all(|n| {
+                    n.deferred_offscreen()
+                        || n.text().is_none_or(|t| !t.redacted && n.text_epoch() == text_epoch)
+                }),
                 "Relayout skipped dirty_text_nodes while a redacted or stale-epoch text node existed"
             );
         }
@@ -167,6 +169,7 @@ impl Measurement<'_> {
             root_authored_height: prev_root_height,
             retained_rebuilt: 0,
             retained_region_reads: Vec::new(),
+            eager_scroll_culls: self.eager_scroll_culls.take(),
             virtual_splice_rollback: None,
             #[cfg(debug_assertions)]
             retained_snapshots: Vec::new(),
@@ -312,16 +315,20 @@ impl Measurement<'_> {
         let mut text_epoch = text.text_epoch();
         if verified_text_epoch != Some(text_epoch) {
             if text_epoch != self.text_epoch {
-                dirty_text_nodes(&mut taffy, &nodes, |n| n.text().is_some());
+                dirty_text_nodes(&mut taffy, &nodes, |n| !n.deferred_offscreen() && n.text().is_some());
             }
             for span in reused {
                 for n in &nodes[span.new_start..span.new_start + span.len] {
-                    if n.cold.text_ref().is_some_and(|t| t.epoch != text_epoch) {
+                    if !n.deferred_offscreen()
+                        && n.cold.text_ref().is_some_and(|t| t.epoch != text_epoch)
+                    {
                         taffy.mark_dirty_and_ancestors(n.taffy, taffy_ancestors(&nodes, n.parent()));
                     }
                 }
             }
         }
+        let cull_plan = eager_scroll_cull::prepare_cull_plan(self, &mut taffy, &mut nodes);
+        let mut applied_culls = Vec::new();
         let orig_root_style = self.content_sizing.fits_width().then(|| taffy.style(root_id).clone());
         let mut above_fit_styles = Vec::new();
         let mut carried_non_reused = false;
@@ -397,6 +404,9 @@ impl Measurement<'_> {
             #[cfg(debug_assertions)]
             layout_diagnostics::collapsed_scrolls(&taffy, &nodes);
 
+            applied_culls = eager_scroll_cull::mark_deferred_rows(
+                self, &mut taffy, &mut nodes, text, scale, &cull_plan,
+            );
             self.place_with_reused(&taffy, &mut nodes, if attempt == 0 { reused } else { &[] });
             placed_nodes = placed_nodes.saturating_add(nodes.len());
             above_fit_styles.clear();
@@ -410,12 +420,18 @@ impl Measurement<'_> {
                         text_layout::compute_layout_with_trailing_for_solve(&mut taffy, root_id, room, &mut nodes, self.tables, text, scale, &trailing_sizes, reused);
                     }
                 }
+                applied_culls = eager_scroll_cull::mark_deferred_rows(
+                    self, &mut taffy, &mut nodes, text, scale, &cull_plan,
+                );
                 self.place(&taffy, &mut nodes);
                 placed_nodes = placed_nodes.saturating_add(nodes.len());
             }
             debug_assert!(reused.windows(2).all(|w| w[0].new_start + w[0].len <= w[1].new_start));
             let mut span_idx = 0usize;
             for i in 0..nodes.len() {
+                if nodes[i].deferred_offscreen() {
+                    continue;
+                }
                 let Some(spec) = nodes[i].text_spec() else { continue };
                 text_visited_nodes = text_visited_nodes.saturating_add(1);
                 let ins = self.tables.node_inset(&nodes[i]);
@@ -479,8 +495,10 @@ impl Measurement<'_> {
                 taffy.set_style_and_mark_ancestors(root_id, orig.clone(), std::iter::empty());
             }
             restore_fit_styles(&mut taffy, &nodes, above_fit_styles.drain(..), has_aspect_fit);
-            dirty_text_nodes(&mut taffy, &nodes, |n| n.text().is_some());
+            dirty_text_nodes(&mut taffy, &nodes, |n| !n.deferred_offscreen() && n.text().is_some());
         }
+        taffy.clear_scroll_cull_targets();
+        self.eager_scroll_culls = Some(applied_culls);
 
         if self.committing {
             if carried_non_reused && reused.is_empty() {

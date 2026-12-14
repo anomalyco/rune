@@ -144,6 +144,9 @@ impl Measurement<'_> {
                         break;
                     }
                 }
+                if n.deferred_offscreen() {
+                    continue;
+                }
                 if let Some(spec) = n.text_spec() {
                     if text_layout::needs_inline_placement(spec)
                         || n.text_epoch() != start_text_epoch
@@ -314,6 +317,7 @@ impl Measurement<'_> {
             root_authored_height: None,
             retained_rebuilt: 0,
             retained_region_reads: Vec::new(),
+            eager_scroll_culls: self.eager_scroll_culls.take(),
             virtual_splice_rollback: None,
             #[cfg(debug_assertions)]
             retained_snapshots: Vec::new(),
@@ -764,6 +768,7 @@ impl Measurement<'_> {
             root_authored_height: None,
             retained_rebuilt: 0,
             retained_region_reads: Vec::new(),
+            eager_scroll_culls: self.eager_scroll_culls.take(),
             virtual_splice_rollback: None,
             #[cfg(debug_assertions)]
             retained_snapshots: Vec::new(),
