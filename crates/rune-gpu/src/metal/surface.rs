@@ -345,12 +345,12 @@ impl SurfaceInterface for MetalSurface {
         let (prev_shared, prev_configured) = 'configure: {
             let _layer_guard = self.layer_lock.lock();
             if device.shared.is_lost() {
-                let prev = self.configured.lock().take();
-                if let Some(p) = &prev {
-                    p.shared.cancel_pace_wake(self.id);
+                let prev_shared = self.configured.lock().as_ref().map(|c| c.shared.clone());
+                if let Some(p) = &prev_shared {
+                    p.cancel_pace_wake(self.id);
                 }
                 self.needs_reconfigure.store(true, Ordering::Release);
-                break 'configure (None, prev);
+                break 'configure (prev_shared, None);
             }
             let prev_shared = self.configured.lock().as_ref().map(|c| c.shared.clone());
             if let Some(prev) = &prev_shared {
