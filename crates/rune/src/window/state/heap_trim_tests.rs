@@ -3,10 +3,10 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use super::heap_trim::{
-    HeapSample, PROBE_SIZE, PostCompileTrim, ProbeCache, ProbeOutcome, ProbeSizes, TRIM_MIN_GAP,
-    TrimEffect, TrimEvent, TrimState, env_allows_trim, maybe_trim_heap,
-    maybe_trim_heap_post_compile, probe_glibc_samples,
-    probe_glibc_tiers, probe_glibc_used, set_trim_c_heap, set_trim_enabled, step, test_support,
+    HeapSample, MACOS_QUIET_MIN_GAP, PROBE_SIZE, PostCompileTrim, ProbeCache, ProbeOutcome,
+    ProbeSizes, TRIM_MIN_GAP, TrimEffect, TrimEvent, TrimState, env_allows_trim, maybe_trim_heap,
+    maybe_trim_heap_post_compile, probe_glibc_samples, probe_glibc_tiers, probe_glibc_used,
+    quiet_window_elapsed, set_trim_c_heap, set_trim_enabled, step, test_support,
     trim_c_heap_enabled, trim_enabled, uses_glibc_allocator,
 };
 use super::rest::{self, REST_AFTER, Rest, RestEffect, RestEvent};
@@ -541,6 +541,71 @@ fn post_compile_trim_state_is_one_shot_and_retries_only_on_spawn_failure() {
         let _guard = OPT_OUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         set_trim_enabled(false);
         maybe_trim_heap_post_compile();
+        set_trim_enabled(true);
+    }
+}
+
+#[test]
+fn macos_pressure_relief_coalesces_respects_cooldown_quiet_window_and_opt_out() {
+    let t0 = crate::time::now();
+    assert!(quiet_window_elapsed(t0, None, MACOS_QUIET_MIN_GAP));
+    assert!(!quiet_window_elapsed(
+        t0 + MACOS_QUIET_MIN_GAP - Duration::from_millis(1),
+        Some(t0),
+        MACOS_QUIET_MIN_GAP,
+    ));
+    assert!(quiet_window_elapsed(
+        t0 + MACOS_QUIET_MIN_GAP,
+        Some(t0),
+        MACOS_QUIET_MIN_GAP,
+    ));
+
+    let _guard = OPT_OUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    set_trim_enabled(true);
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        assert_eq!(test_support::macos_relief_calls(), 0);
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        assert!(!uses_glibc_allocator());
+        assert_eq!(test_support::trim_calls(), 0, "glibc trim_calls must stay 0 on macOS");
+        test_support::wait_idle();
+        test_support::reset_cooldown();
+        let before = test_support::macos_relief_calls();
+
+        // Active rendering on another window suppresses process-wide pressure relief.
+        super::heap_trim::note_active_frame_at(crate::time::now());
+        maybe_trim_heap();
+        test_support::wait_idle();
+        assert_eq!(
+            test_support::macos_relief_calls(),
+            before,
+            "active frame inside quiet window must suppress pressure relief",
+        );
+
+        // Once quiet, concurrent rests coalesce into a single background relief pass.
+        test_support::reset_cooldown();
+        for _ in 0..4 {
+            maybe_trim_heap();
+        }
+        test_support::wait_idle();
+        let after_first = test_support::macos_relief_calls();
+        assert_eq!(after_first, before + 1, "single-flight guard must coalesce concurrent rests");
+
+        // Repeat rest inside the 30 s TRIM_MIN_GAP cooldown skips.
+        maybe_trim_heap();
+        test_support::wait_idle();
+        assert_eq!(test_support::macos_relief_calls(), after_first, "30 s cooldown must skip repeat");
+
+        // Opting out via trim_heap_at_rest(false) suppresses macOS pressure relief even after reset.
+        set_trim_enabled(false);
+        test_support::reset_cooldown();
+        maybe_trim_heap();
+        test_support::wait_idle();
+        assert_eq!(test_support::macos_relief_calls(), after_first);
         set_trim_enabled(true);
     }
 }

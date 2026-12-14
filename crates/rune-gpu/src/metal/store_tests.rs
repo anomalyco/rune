@@ -620,7 +620,7 @@ fn idle_spares_trim_after_cooldown_and_reclaim_metal_buffers() {
     assert!(write_in_place(&source, 0, &updated));
     assert_eq!(swaps(&source).0, 1, "one spare retained after swap");
 
-    // Waiting on a specific submission and polling within the 2 s cooldown keeps the spare warm.
+    // Waiting on a specific submission and polling within SPARE_IDLE_COOLDOWN keeps the spare warm.
     let idx = queue.submit([cb]);
     device.poll(wgpu::PollType::Wait { submission_index: Some(idx), timeout: None }).unwrap();
     for _ in 0..8 {
@@ -653,4 +653,39 @@ fn idle_spares_trim_after_cooldown_and_reclaim_metal_buffers() {
     enc3.copy_buffer_to_buffer(&source, 0, &out, 0, 4096);
     queue.submit([enc3.finish()]);
     assert_eq!(read(&device, &out), latest);
+}
+
+/// `Shared::trim_spare_stores` eagerly drops completed idle spare `MTLBuffer`s at rest without
+/// waiting for `SPARE_IDLE_COOLDOWN`, while preserving any spare still referenced by an in-flight
+/// command buffer until that work completes.
+#[test]
+fn trim_spare_stores_drops_idle_spares_immediately_and_preserves_in_flight() {
+    use wgpu::BufferUsages as B;
+    let (device, queue) = gpu();
+    let shared = device.as_custom::<MetalDevice>().unwrap().shared.clone();
+    let source = buffer(&device, 4096, B::COPY_SRC | B::COPY_DST);
+    let out = buffer(&device, 4096, B::COPY_DST | B::MAP_READ);
+    assert!(write_in_place(&source, 0, &vec![0x11u8; 4096]));
+
+    // Hold `current` in an unsubmitted command buffer so a swap pushes one in-flight spare.
+    let mut enc = device.create_command_encoder(&Default::default());
+    enc.copy_buffer_to_buffer(&source, 0, &out, 0, 4096);
+    let cb = enc.finish();
+    let updated = vec![0x22u8; 4096];
+    assert!(write_in_place(&source, 0, &updated));
+    assert_eq!(swaps(&source).0, 1);
+
+    // While the spare is still held by `cb`, eager rest trim must keep it alive.
+    shared.trim_spare_stores();
+    assert_eq!(swaps(&source).0, 1, "in-flight spare must stay alive");
+
+    // Once `cb` completes, `trim_spare_stores` drops the idle spare immediately without waiting
+    // for `SPARE_IDLE_COOLDOWN`.
+    let idx = queue.submit([cb]);
+    device
+        .poll(wgpu::PollType::Wait { submission_index: Some(idx), timeout: None })
+        .unwrap();
+    assert_eq!(swaps(&source).0, 1, "completed spare still warm before rest trim");
+    shared.trim_spare_stores();
+    assert_eq!(swaps(&source).0, 0, "trim_spare_stores must drop completed spare immediately");
 }

@@ -150,6 +150,18 @@ impl Renderer {
             let Some(quads) = self.clear_quad.get() else { d.scratch.stash_runs(runs); return false };
             Some(quads)
         };
+        if let Some(retired) = d
+            .retained
+            .promote_or_invalidate_with(|tex| rune_gpu::set_texture_purgeable(tex, rune_gpu::PurgeableState::NonVolatile))
+        {
+            d.copy_ring.reset();
+            d.scratch.stash_runs(runs);
+            d.drawn = Some(Err("purged"));
+            d.sync_gauge();
+            drop(guard);
+            drop(retired);
+            return false;
+        }
         let Some(kept) = d.retained.as_allocated() else { d.scratch.stash_runs(runs); return false };
         if (dst.width(), dst.height()) != (kept.texture.width(), kept.texture.height()) {
             d.scratch.stash_runs(runs);

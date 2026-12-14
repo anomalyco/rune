@@ -372,3 +372,42 @@ fn filtered_patched_scratch_is_accounted_trimmed_and_cleared() {
     let _ = d.clear_retained();
     assert_eq!(d.filtered_patched.capacity(), 0);
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn give_back_drains_cached_layer_pools_and_damage_volatile_requires_confirmed_idle_device() {
+    use rune_gpu::PurgeableState;
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).ok();
+    let Some((device, queue)) = adapter.and_then(|a| {
+        pollster::block_on(a.request_device(&wgpu::DeviceDescriptor::default())).ok()
+    }) else {
+        return;
+    };
+
+    let format = wgpu::TextureFormat::Rgba8Unorm;
+    let mut renderer = crate::Renderer::new(&device, format);
+    // Real cached-layer instance encoding (matching `crates/rune/src/render/layers/scan_tests.rs`).
+    let mut cached_begin = Instance::begin_layer([0.0, 0.0, 64.0, 64.0], NO_CLIP, LayerSpec::default());
+    cached_begin.params[3] = 1.0;
+    cached_begin.radii = crate::pack_u64_f32(42);
+    cached_begin.uv = crate::pack_u64_f32(1);
+    let cached = [cached_begin, rect_inst(0.0, 0.0, 64.0, 64.0, 1.0), Instance::end_layer()];
+    let plain = [rect_inst(0.0, 0.0, 64.0, 64.0, 1.0)];
+    renderer.prepare_layers(&device, &queue, &cached, (128, 128));
+    renderer.prepare_layers(&device, &queue, &plain, (128, 128));
+    assert!(!renderer.layers.retained.is_empty());
+
+    // `give_back(false)` drains retained & spare pools completely (no unpromoted volatile leftovers).
+    let mut resident = std::collections::HashMap::from([(42u64, 1u64)]);
+    let images = rune_image::pixels::ImageAtlas::default();
+    renderer.give_back(false, &mut resident, &images);
+    assert!(renderer.layers.retained.is_empty());
+    assert!(renderer.layers.spare.is_empty());
+    assert!(!resident.contains_key(&42));
+
+    // Detached renderer has no confirmed-idle device lease, so `mark_damage_retained_volatile`
+    // fails closed (`false`) rather than risking mid-flight Metal purgeability mutation.
+    assert!(!renderer.mark_damage_retained_volatile());
+    assert!(!renderer.promote_damage_retained_with(|_| Some(PurgeableState::Empty)));
+}

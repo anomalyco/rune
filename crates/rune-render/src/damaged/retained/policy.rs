@@ -1,8 +1,8 @@
 //! Adapter-aware retained-damage gating policy for the full-window `"last frame"` texture.
 //!
-//! - **Apple Silicon TBDR and `wasm32`** (`RetainedDamagePolicy::AppleTbdr`): skips `> 32 MiB`
-//!   targets, gates `> 8 MiB` targets behind `8` consecutive small-area (`<= 20%`) frames, and
-//!   releases `Behind` textures after `16` whole frames.
+//! - **Apple Silicon TBDR and `wasm32`** (`RetainedDamagePolicy::AppleTbdr`): skips `> 8 MiB`
+//!   targets (saving `20.7–41.4 MiB` on full Retina windows while keeping `<= 8 MiB` popups/aux
+//!   windows on 2-frame priming) and releases `Behind` textures after `16` whole frames.
 //! - **Mobile Vulkan / GLES TBDR GPUs** (`RetainedDamagePolicy::MobileTbdr`, e.g. Android and
 //!   Qualcomm Adreno / ARM Mali / Immortalis / PowerVR / Samsung Xclipse): skips `> 32 MiB`
 //!   targets, gates `> 8 MiB` non-scroll partial frames behind `8` consecutive small-area
@@ -18,7 +18,9 @@
 
 #![forbid(unsafe_code)]
 
-use super::{APPLE_TBDR_GATE_MIN_BYTES, RetainedSpec, USE_TBDR_RETAINED_GATE};
+use super::{
+    APPLE_TBDR_GATE_MIN_BYTES, MOBILE_TBDR_RETAINED_MAX_BYTES, RetainedSpec, USE_TBDR_RETAINED_GATE,
+};
 
 /// Logical byte size floor (`4 MiB`) at or above which low-fill-rate UMA GPUs select
 /// [`super::APPLE_TBDR_BEHIND_RELEASE_FRAMES`] (`16` frames) via
@@ -127,9 +129,9 @@ pub enum RetainedDamagePolicy {
     /// Standard desktop/discrete/modern-integrated policy: 2-frame priming and `16`-frame `Behind`
     /// release with no viewport-size small-area gate.
     Standard,
-    /// Apple Silicon TBDR and `wasm32` policy: skips `> 32 MiB` targets, gates `> 8 MiB` targets
-    /// behind `8` consecutive small-area (`<= 20%`) frames, and releases `Behind` textures
-    /// after `16` whole frames.
+    /// Apple Silicon TBDR and `wasm32` policy: skips `> 8 MiB` targets (keeping `<= 8 MiB`
+    /// popups/aux windows on 2-frame priming) and releases `Behind` textures after `16` whole
+    /// frames.
     AppleTbdr,
     /// Mobile Vulkan / GLES TBDR policy (Android and Qualcomm Adreno / ARM Mali / Immortalis /
     /// Imagination PowerVR / Samsung Xclipse): skips `> 32 MiB` targets, gates `> 8 MiB`
@@ -214,8 +216,13 @@ impl RetainedDamagePolicy {
     /// Whether this policy skips retained-damage allocation completely for `(size, format)`.
     #[inline]
     pub fn exceeds_cap_for(self, size: (u32, u32), format: wgpu::TextureFormat) -> bool {
-        matches!(self, Self::AppleTbdr | Self::MobileTbdr)
-            && RetainedSpec::exceeds_apple_tbdr_cap_for(size, format)
+        match self {
+            Self::AppleTbdr => RetainedSpec::exceeds_apple_tbdr_cap_for(size, format),
+            Self::MobileTbdr => {
+                RetainedSpec::logical_bytes_for(size, format) > MOBILE_TBDR_RETAINED_MAX_BYTES
+            }
+            Self::LowFillRateUma | Self::Standard => false,
+        }
     }
 
     /// Whether this policy gates `(size, format)` behind [`super::TbdrDamageGate`] (`8` consecutive

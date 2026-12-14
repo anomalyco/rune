@@ -422,8 +422,58 @@ impl Renderer {
         dropped_damage || (sustained && had_spares)
     }
 
+    /// Marks any allocated retained partial-damage texture `Volatile` on Apple Metal backends
+    /// **only** after a non-blocking zero-timeout device poll confirms the GPU queue is completely
+    /// idle (zero in-flight command buffers referencing the texture). Returns `true` if marked.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub fn mark_damage_retained_volatile(&mut self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        let gpu_idle = self.live_device_for_trim().is_some_and(|device| {
+            matches!(
+                rune_gpu::health::poll(
+                    &device,
+                    wgpu::PollType::Wait {
+                        submission_index: None,
+                        timeout: Some(std::time::Duration::ZERO),
+                    },
+                ),
+                Ok(wgpu::PollStatus::QueueEmpty | wgpu::PollStatus::WaitSucceeded)
+            )
+        });
+        #[cfg(target_arch = "wasm32")]
+        let gpu_idle = false;
+        if !gpu_idle {
+            return false;
+        }
+        let d = self.damage.get_mut().unwrap_or_else(|e| e.into_inner());
+        if let Some(r) = d.retained.as_allocated() {
+            super::retained::purge::mark_volatile(r);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Re-promotes any allocated retained partial-damage texture back to `NonVolatile` via
+    /// `promote`; if the OS reclaimed its pages (`PurgeableState::Empty`), drops it and resets
+    /// retained damage to `Cold` (returning `true` when invalidated so callers never draw garbage).
+    pub fn promote_damage_retained_with(
+        &mut self,
+        promote: impl FnMut(&wgpu::Texture) -> Option<rune_gpu::PurgeableState>,
+    ) -> bool {
+        let d = self.damage.get_mut().unwrap_or_else(|e| e.into_inner());
+        let retired = d.retained.promote_or_invalidate_with(promote);
+        let invalidated = retired.is_some();
+        if invalidated {
+            d.copy_ring.reset();
+            d.sync_gauge();
+        }
+        drop(retired);
+        invalidated
+    }
+
     /// Releases stale damage and resets the copy ring after `16` non-partial draws,
-    /// `4 s` behind or current without a partial draw, or `2 s` of window unfocus.
+    /// `2 s` behind or current without a partial draw, or `2 s` of window unfocus.
     /// Blit/clear pipelines stay warm.
     pub fn trim_damage_active(&mut self) -> bool {
         self.trim_damage_active_at(rune_core::time::now())
