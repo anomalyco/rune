@@ -667,7 +667,7 @@ fn edit_action_paste_orders_keystrokes_routes_unfocused_and_rejects_non_editable
 
     locked.update(|_, tx| tx.focus("disabled", false));
     locked.frame(0.0);
-    locked.state.disable_first = true;
+    locked.update(|s, _| s.disable_first = true);
     locked.frame(0.0);
     assert!(!locked.perform_edit_action(EditAction::Paste));
     assert_eq!(locked.edit.paste_queue.outbound_len(), 0);
@@ -678,4 +678,28 @@ fn edit_action_paste_orders_keystrokes_routes_unfocused_and_rejects_non_editable
     assert!(!locked.perform_edit_action(EditAction::Paste));
     assert_eq!(locked.edit.paste_queue.outbound_len(), 0);
     assert_eq!(locked.edit.paste_queue.pending_len(), 0);
+}
+
+#[test]
+fn edit_action_paste_flushes_earlier_queued_keys_before_arming_barrier() {
+    let mut rt = focused_first();
+    // Queue 'a' without running a frame first, then trigger EditAction::Paste (as WM_PASTE does)
+    // followed by 'b' before the next frame. 'a' must commit ahead of the paste while 'b' waits
+    // behind the paste barrier so the final text is "a[WM]b" rather than "[WM]ab".
+    rt.key(text_key("a"));
+    assert!(rt.perform_edit_action(EditAction::Paste));
+    rt.key(text_key("b"));
+    rt.frame(0.0);
+
+    assert_eq!(rt.state.first.text, "a", "key queued before EditAction::Paste must commit first");
+    assert_eq!(rt.edit.paste_queue.pending_len(), 1);
+    assert_eq!(rt.edit.paste_queue.buffered_len(), 1, "key queued after EditAction::Paste must buffer");
+    let req = rt.edit.paste_queue.pop_outbound().expect("EditAction::Paste queued request");
+    assert!(req.target.is_some());
+
+    assert!(rt.paste_result_queued(req.id, Some(ClipboardContent::new("[WM]"))));
+    rt.frame(0.0);
+    assert_eq!(rt.state.first.text, "a[WM]b");
+    assert_eq!(rt.edit.paste_queue.pending_len(), 0);
+    assert_eq!(rt.edit.paste_queue.buffered_len(), 0);
 }

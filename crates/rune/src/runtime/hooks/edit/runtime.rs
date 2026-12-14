@@ -204,6 +204,11 @@ impl RuntimeCore {
         app: &mut dyn AppDriver,
         action: field_menu::EditAction,
     ) -> bool {
+        if action == field_menu::EditAction::Paste && self.has_input_waiting() {
+            self.hidden_timer_frame(app);
+            let wake_clock = self.polled_at();
+            self.drain_hidden_input(app, wake_clock);
+        }
         if let Some(h) = edit() {
             return (h.perform_edit_action)(self, app, action);
         }

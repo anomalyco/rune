@@ -143,12 +143,17 @@ impl OverlayCore {
                 .live_window()
                 .map_or(0, |w| crate::platform::win32::wm_paste::take(w));
             if pastes > 0 && self.presence.shown() && !self.closed {
-                app.driver(|rt, drv| {
-                    for _ in 0..pastes {
-                        rt.perform_edit_action(drv, crate::runtime::EditAction::Paste);
-                    }
-                });
-                true
+                let _ = self.run_immediate_dispatch(app);
+                if self.presence.shown() && !self.closed {
+                    app.driver(|rt, drv| {
+                        for _ in 0..pastes {
+                            rt.perform_edit_action(drv, crate::runtime::EditAction::Paste);
+                        }
+                    });
+                    true
+                } else {
+                    false
+                }
             } else {
                 false
             }
