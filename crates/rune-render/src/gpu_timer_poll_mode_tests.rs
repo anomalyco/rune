@@ -5,9 +5,9 @@ use super::*;
 fn test_timestamp_device_and_queue() -> Option<(wgpu::Device, wgpu::Queue)> {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
     if let Ok(adapter) =
-        pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+        rune_core::task::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
         && adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY)
-        && let Ok(pair) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        && let Ok(pair) = rune_core::task::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             required_features: wgpu::Features::TIMESTAMP_QUERY,
             ..Default::default()
         }))
@@ -20,11 +20,11 @@ fn test_timestamp_device_and_queue() -> Option<(wgpu::Device, wgpu::Queue)> {
         descriptor.backends = wgpu::Backends::NOOP;
         descriptor.backend_options.noop.enable = true;
         let instance = wgpu::Instance::new(descriptor);
-        let adapter = pollster::block_on(
+        let adapter = rune_core::task::block_on(
             instance.request_adapter(&wgpu::RequestAdapterOptions::default()),
         )
         .ok()?;
-        pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        rune_core::task::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             required_features: wgpu::Features::TIMESTAMP_QUERY,
             ..Default::default()
         }))

@@ -185,7 +185,7 @@ pub fn pinned_classic_wgsl(kind: u32) -> Option<String> {
 pub fn pinned_spec_wgsl_blake3(spec: DxbcPinnedSpec) -> Option<String> {
     let wgsl = if spec.classic { pinned_classic_wgsl(spec.kind) } else { pinned_wgsl(spec.kind) }?;
     let lf = if wgsl.contains('\r') { wgsl.replace("\r\n", "\n") } else { wgsl };
-    Some(blake3::hash(lf.as_bytes()).to_hex().to_string())
+    Some(rune_core::blake3::hash(lf.as_bytes()).to_hex().to_string())
 }
 
 /// outline.wgsl's switch for subpixel outline glyphs, off but in the subpixel variant.

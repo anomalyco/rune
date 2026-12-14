@@ -391,7 +391,7 @@ fn decoder_rejects_malformed_and_oversized_headers_before_allocating() {
     // 9. Re-signed header with mismatched count rejected after decode.
     let mut bad_count = valid.clone();
     bad_count[16..20].copy_from_slice(&0u32.to_le_bytes());
-    let mut h = blake3::Hasher::new();
+    let mut h = rune_core::blake3::Hasher::new();
     h.update(&bad_count[0..36]);
     h.update(&bad_count[RUNECAP_HEADER_LEN..]);
     bad_count[36..68].copy_from_slice(h.finalize().as_bytes());
@@ -508,7 +508,7 @@ fn unified_capture_ids_strict_window_label_flag_crosscheck_and_idle_gap_filterin
     let mut forged = allow_bytes.clone();
     let bad_flags = allow_hdr.flags | HEADER_FLAG_PRIVACY_STRICT;
     forged[10..12].copy_from_slice(&bad_flags.to_le_bytes());
-    let mut h = blake3::Hasher::new();
+    let mut h = rune_core::blake3::Hasher::new();
     h.update(&forged[0..36]);
     h.update(&forged[RUNECAP_HEADER_LEN..]);
     forged[36..68].copy_from_slice(h.finalize().as_bytes());
