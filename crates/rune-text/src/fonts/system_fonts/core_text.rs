@@ -495,7 +495,7 @@ fn fallback_family_files_with(
     with_autorelease_pool(|| {
         // SAFETY: queries the system UI font as CoreText's fallback base only.
         let Some(base) =
-            unsafe { CTFont::new_ui_font_for_language(CTFontUIFontType::System, 0.0, None) }
+            (unsafe { CTFont::new_ui_font_for_language(CTFontUIFontType::System, 0.0, None) })
         else {
             return Vec::new();
         };
