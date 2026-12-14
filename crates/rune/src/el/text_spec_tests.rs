@@ -594,3 +594,34 @@ fn as_text_input_unkeyed_skips_shape_key_check_for_placeholder_text() {
     assert!(!sec_pl.masked_display);
     assert_eq!(sec_pl.style, pl_style);
 }
+
+#[test]
+fn multiline_direct_input_key_shape_uses_certified_hash_and_survives_plain_content_handoff() {
+    use crate::{TextEdit, TextStyle, text_input};
+
+    let style = TextStyle::new(14.0, 400.0);
+    let edit = TextEdit::new("first line\nsecond line\nthird line");
+    let el = text_input(&edit, style);
+    let inp = el.cold.input.as_deref().expect("input spec");
+    assert!(inp.edit.certified_text_hash().is_some(), "text_input must certify direct-display hash");
+
+    let mut spec = el.text.as_deref().expect("text spec").clone();
+    spec.key_shape_with(Some(inp), 2.0);
+    let keyed = spec.shape();
+    assert!(keyed.is_some());
+    assert_eq!(spec.as_text_input_with(Some(inp), 2.0).shape_key, keyed.map(|(_, k)| k));
+
+    // Simulate focus-sync preserving pre-sync bytes into `spec.content` and clearing
+    // `INPUT_PLAIN_CONTENT` without clearing `shape_key`: debug verification must still pass.
+    spec.content = TextStr::from(inp.edit.text.as_str());
+    spec.set_input_plain_content(false);
+    assert_eq!(spec.as_text_input_with(Some(inp), 2.0).shape_key, keyed.map(|(_, k)| k));
+
+    // Editing a single character changes the certified hash and therefore the shape key.
+    let edit2 = TextEdit::new("first line\nsecondXline\nthird line");
+    let el2 = text_input(&edit2, style);
+    let inp2 = el2.cold.input.as_deref().expect("input spec");
+    let mut spec2 = el2.text.as_deref().expect("text spec").clone();
+    spec2.key_shape_with(Some(inp2), 2.0);
+    assert_ne!(spec2.shape(), keyed);
+}
