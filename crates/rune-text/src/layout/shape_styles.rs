@@ -296,7 +296,7 @@ fn family_name_heap_bytes(f: &FontFamilyName<'static>) -> usize {
 
 const MAX_NAMED_STACKS: usize = 32;
 
-fn family_slice_bytes(slice: Option<&[FontFamilyName<'static>]>) -> usize {
+pub(super) fn family_slice_bytes(slice: Option<&[FontFamilyName<'static>]>) -> usize {
     let Some(slice) = slice else {
         return 0;
     };
@@ -322,6 +322,7 @@ fn named_map_bytes<V>(map: &FxHashMap<Box<str>, V>, value_bytes: impl Fn(&V) -> 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) struct PlainAsciiPlanKey {
     pub(super) shaped_epoch: u64,
+    pub(super) shared_epoch: u64,
     pub(super) collection_families: usize,
     pub(super) font_files_len: usize,
     pub(super) family_features_hash: u64,
@@ -382,6 +383,7 @@ pub(crate) struct FamilyStackCache {
     mono_scripts_key: Vec<&'static str>,
     alias_len: usize,
     shaped_epoch: u64,
+    pub(super) shared_epoch: u64,
     font_files_len: usize,
     pub(super) collection_families: usize,
     full_faces_count: usize,
@@ -435,8 +437,20 @@ impl FamilyStackCache {
             .saturating_add(id_slice_bytes(self.mono_ids.as_deref()))
             .saturating_add(id_slice_bytes(self.system_mono_ids.as_deref()))
             .saturating_add(named_map_bytes(&self.named_ids, |v| id_slice_bytes(Some(v))))
-            .saturating_add(self.plain_ascii_plan.heap_bytes())
+            .saturating_add(self.plain_ascii_plan_bytes())
             .saturating_add(self.shape_scratch.as_deref().map_or(0, ShapeScratch::heap_bytes))
+    }
+
+    #[inline]
+    pub(super) fn has_counted_stack(&self, ptr: usize) -> bool {
+        self.sans.as_ref().is_some_and(|rc| Rc::as_ptr(rc).cast::<()>().addr() == ptr)
+            || self.mono.as_ref().is_some_and(|rc| Rc::as_ptr(rc).cast::<()>().addr() == ptr)
+            || self.system_mono.as_ref().is_some_and(|rc| Rc::as_ptr(rc).cast::<()>().addr() == ptr)
+            || self.named.values().any(|rc| Rc::as_ptr(rc).cast::<()>().addr() == ptr)
+    }
+
+    pub(super) fn plain_ascii_plan_bytes(&self) -> usize {
+        self.plain_ascii_plan.heap_bytes_with(|ptr| self.has_counted_stack(ptr))
     }
 
     #[inline]
@@ -536,6 +550,7 @@ impl FamilyStackCache {
         mono_scripts: &[&'static str],
         alias_len: usize,
         shaped_epoch: u64,
+        shared_epoch: u64,
         font_files_len: usize,
         collection_families: usize,
         full_faces_count: usize,
@@ -545,6 +560,7 @@ impl FamilyStackCache {
         if self.valid
             && self.alias_len == alias_len
             && self.shaped_epoch == shaped_epoch
+            && self.shared_epoch == shared_epoch
             && self.font_files_len == font_files_len
             && self.collection_families == collection_families
             && self.full_faces_count == full_faces_count
@@ -574,6 +590,7 @@ impl FamilyStackCache {
         self.mono_scripts_key.extend_from_slice(mono_scripts);
         self.alias_len = alias_len;
         self.shaped_epoch = shaped_epoch;
+        self.shared_epoch = shared_epoch;
         self.font_files_len = font_files_len;
         self.collection_families = collection_families;
         self.full_faces_count = full_faces_count;
@@ -670,6 +687,12 @@ impl TextSystem {
                 crate::fonts::lazy_pua::materialized_epoch()
             },
         );
+        let shared_epoch = self.shared_fonts.as_deref().map_or(0, |s| s.mutation_epoch());
+        if self.family_stacks.shared_epoch != shared_epoch {
+            self.primary_traks.clear();
+            self.primary_axes.clear();
+            self.primary_family_features.clear();
+        }
         self.family_stacks.sync(
             self.sans.as_str(),
             self.mono.as_str(),
@@ -679,6 +702,7 @@ impl TextSystem {
             mono_scripts,
             self.family_aliases.len(),
             self.shaped_epoch,
+            shared_epoch,
             self.font_files.len(),
             collection_families,
             full_faces_count,

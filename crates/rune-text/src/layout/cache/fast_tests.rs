@@ -324,7 +324,7 @@ fn touch_where_skips_entries_already_at_or_newer_than_target_gen() {
     cache.insert(3, Entry::new(30, 6, 16, 3));
 
     let mut inspected = Vec::new();
-    cache.touch_where(5, |&v| {
+    cache.touch_where(5, |&v, _| {
         inspected.push(v);
         true
     });
@@ -346,7 +346,8 @@ fn touch_kept_layouts_defers_in_steady_state_and_flushes_before_trim_and_evictio
 
     // Commit 0: insert 2 held layouts (probationary).
     let kept = ts.layout_rich("Held steady-state layout A", &[], style, 1.0, Some(240.0));
-    let dropped_later = ts.layout_rich("Held steady-state layout B", &[], style, 1.0, Some(240.0));
+    let dropped_before_full =
+        ts.layout_rich("Held steady-state layout B", &[], style, 1.0, Some(240.0));
     ts.end_commit();
 
     // Commit 1: entries are probationary, so `touch_kept_layouts` runs a full scan and promotes
@@ -368,14 +369,15 @@ fn touch_kept_layouts_defers_in_steady_state_and_flushes_before_trim_and_evictio
         "steady-state commits within 16-commit window must defer touch_kept_layouts scans",
     );
 
-    // Commit 17 (age 16): full scan runs and refreshes `last_gen`.
+    // Commit 17 (age 16): drop `dropped_before_full` before the full scan so only `kept` refreshes
+    // to `last_gen = 17` while `dropped_before_full` remains stale at `used = 1`.
+    drop(dropped_before_full);
     ts.touch_kept_layouts();
     assert_eq!(take_kept_touch_scans(), 1);
     ts.end_commit();
 
-    // Commit 18: drop `dropped_later`, defer `touch_kept_layouts`, then call `rest()`:
-    // `trim_caches` must flush the pending touch so `kept` survives and `dropped_later` evicts.
-    drop(dropped_later);
+    // Commit 18: defer `touch_kept_layouts`, then call `rest()`: `trim_caches` flushes the
+    // pending touch so `kept` survives and stale `dropped_before_full` is evicted.
     ts.touch_kept_layouts();
     assert_eq!(take_kept_touch_scans(), 0);
     ts.end_commit();
@@ -388,15 +390,25 @@ fn touch_kept_layouts_defers_in_steady_state_and_flushes_before_trim_and_evictio
     assert_eq!(ts.cached_layout_count(), 1);
     assert!(ts.layouts.values().any(|e| Rc::ptr_eq(&e.value, &kept)));
 
-    // Commit 19: defer `touch_kept_layouts`, then commit 20 introduces a new probationary layout
-    // without calling `touch_kept_layouts`: `end_commit` must flush the deferred touch before
-    // `evict_shared_slru` without clobbering commit 20's newer layout generation.
+    // Commit 19 (post-trim reset): full scan re-establishes `Fresh`, then commit 20 defers, then
+    // commit 21 introduces a new probationary layout without calling `touch_kept_layouts`:
+    // `end_commit` must flush the deferred touch before `evict_shared_slru` without clobbering
+    // commit 21's newer layout generation.
+    ts.touch_kept_layouts();
+    assert_eq!(take_kept_touch_scans(), 1);
+    ts.end_commit();
+
     ts.touch_kept_layouts();
     assert_eq!(take_kept_touch_scans(), 0);
     ts.end_commit();
 
-    let fresh_key_text = "Fresh commit 20 probationary layout";
-    let fresh = ts.layout_rich(fresh_key_text, &[], style, 1.0, Some(240.0));
+    let fresh = ts.layout_rich(
+        "Fresh commit 21 probationary layout",
+        &[],
+        style,
+        1.0,
+        Some(240.0),
+    );
     drop(fresh);
     ts.end_commit();
     assert_eq!(
@@ -404,10 +416,97 @@ fn touch_kept_layouts_defers_in_steady_state_and_flushes_before_trim_and_evictio
         1,
         "end_commit() with probationary entries must flush pending kept touch before SLRU",
     );
-    // Calling `rest()` immediately after commit 20 must preserve BOTH `kept` (held) and `fresh`
-    // (used in commit 20, proving flushing pending gen 19 did not clobber gen 20).
+    // Calling `rest()` immediately after commit 21 must preserve BOTH `kept` (held) and `fresh`
+    // (used in commit 21, proving flushing pending gen 20 did not clobber gen 21).
     ts.rest();
     assert_eq!(ts.cached_layout_count(), 2);
     assert!(ts.layouts.values().any(|e| Rc::ptr_eq(&e.value, &kept)));
     drop(kept);
+}
+
+#[test]
+fn deferred_touch_kept_layouts_preserves_entry_released_after_end_commit_before_rest() {
+    use super::super::maintenance::take_kept_touch_scans;
+
+    let style = TextStyle::new(14.0, 400.0);
+    let kept_text = "Mounted paragraph released after end_commit before rest";
+    let stale_text = "Stale promoted sibling that must still evict on rest";
+
+    // Helper running identical commits up to a deferred commit `g`, dropping `kept` AFTER
+    // `end_commit(g)` and BEFORE calling `trim_op`.
+    let run_scenario = |trim_op: fn(&mut TextSystem)| -> (usize, usize, bool) {
+        let mut ts = TextSystem::default();
+        // Commit 0: insert `kept` and `stale` (both held so both promote on commit 1).
+        let kept = ts.layout_rich(kept_text, &[], style, 1.0, Some(300.0));
+        let kept_ptr = Rc::as_ptr(&kept);
+        let stale = ts.layout_rich(stale_text, &[], style, 1.0, Some(300.0));
+        ts.end_commit();
+
+        // Commit 1: full scan promotes both (`!has_probationary()`).
+        ts.touch_kept_layouts();
+        ts.end_commit();
+
+        // Drop `stale` and advance to commit 17 so the next full scan refreshes ONLY `kept`
+        // (`last_gen = 17`), leaving `stale` at `used = 1`.
+        drop(stale);
+        for _ in 0..15 {
+            ts.touch_kept_layouts();
+            ts.end_commit();
+        }
+        take_kept_touch_scans();
+        ts.touch_kept_layouts();
+        assert_eq!(take_kept_touch_scans(), 1);
+        ts.end_commit();
+
+        // Commit 18: `kept` is STILL held during `touch_kept_layouts()` and `end_commit()`;
+        // steady-state `touch_kept_layouts()` defers in O(1).
+        ts.touch_kept_layouts();
+        assert_eq!(take_kept_touch_scans(), 0, "commit 18 must defer in O(1)");
+        ts.end_commit();
+
+        // Release `kept` AFTER `end_commit(18)` and BEFORE trim/rest!
+        drop(kept);
+        trim_op(&mut ts);
+
+        let count_after = ts.cached_layout_count();
+        let shaped_before = ts.shaped;
+        let resized = ts.layout_rich(kept_text, &[], style, 1.0, Some(120.0));
+        let reused_in_place = ts.shaped == shaped_before && Rc::as_ptr(&resized) == kept_ptr;
+        (count_after, resized.len(), reused_in_place)
+    };
+
+    // 1. `IdleRest` (`rest()`): keeps `kept` (last-commit protection) and evicts `stale`,
+    // allowing post-rest resize to re-break in place with 0 reshapes.
+    let (rest_count, rest_lines, rest_reused) = run_scenario(|ts| {
+        ts.rest();
+    });
+    assert_eq!(
+        rest_count, 1,
+        "rest() must retain deferred last-commit layout and evict stale"
+    );
+    assert!(rest_lines > 1);
+    assert!(
+        rest_reused,
+        "post-rest resize must re-break preserved layout in place"
+    );
+
+    // 2. `ColdTrim` (`trim_after_view_close()`): preserves `kept` with last-commit protection.
+    let (_, cold_lines, cold_reused) = run_scenario(|ts| {
+        ts.trim_after_view_close();
+    });
+    assert!(cold_lines > 1);
+    assert!(
+        cold_reused,
+        "ColdTrim must retain deferred last-commit layout in place"
+    );
+
+    // 3. `ActiveSoft` (`trim_unused()`): preserves `kept` at `age == 0` with identical SLRU recency.
+    let (_, soft_lines, soft_reused) = run_scenario(|ts| {
+        ts.trim_unused();
+    });
+    assert!(soft_lines > 1);
+    assert!(
+        soft_reused,
+        "ActiveSoft must retain deferred last-commit layout in place"
+    );
 }

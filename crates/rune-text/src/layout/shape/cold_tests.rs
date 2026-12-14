@@ -246,13 +246,13 @@ fn plain_ascii_plan_cache_reuses_matches_cold_invalidates_and_tracks_heap_bytes(
 
     // Cold shape builds 1 plan; subsequent distinct texts hit the 1-slot front cache.
     assert_eq!(ts.family_stacks.plain_ascii_plan.len(), 0);
-    assert_eq!(ts.family_stacks.plain_ascii_plan.heap_bytes(), 0);
+    assert_eq!(ts.family_stacks.plain_ascii_plan_bytes(), 0);
 
     let l1 = ts.layout_rich("Cached ASCII plan label 001", &[], sans, 1.0, None);
     assert_eq!(ts.family_stacks.plain_ascii_plan.builds, 1);
     assert_eq!(ts.family_stacks.plain_ascii_plan.hits, 0);
     assert_eq!(ts.family_stacks.plain_ascii_plan.len(), 1);
-    assert!(ts.family_stacks.plain_ascii_plan.heap_bytes() > 0);
+    assert!(ts.family_stacks.plain_ascii_plan_bytes() > 0);
     if procwatch::gauges_enabled() {
         assert_eq!(
             ts.family_stacks.gauge_bytes(),
@@ -353,19 +353,19 @@ fn plain_ascii_plan_cache_reuses_matches_cold_invalidates_and_tracks_heap_bytes(
     // `trim_unused()`, `rest()`, and `release_hidden()` clear plan cache back to 0 B.
     ts.trim_unused();
     assert_eq!(ts.family_stacks.plain_ascii_plan.len(), 0);
-    assert_eq!(ts.family_stacks.plain_ascii_plan.heap_bytes(), 0);
+    assert_eq!(ts.family_stacks.plain_ascii_plan_bytes(), 0);
     assert_eq!(ts.family_stacks.heap_bytes(), 0);
     assert_eq!(ts.family_stacks.gauge_bytes(), 0);
 
     drop(ts.layout_rich("before rest", &[], sans, 1.0, None));
-    assert!(ts.family_stacks.plain_ascii_plan.heap_bytes() > 0);
+    assert!(ts.family_stacks.plain_ascii_plan_bytes() > 0);
     ts.rest();
     assert_eq!(ts.family_stacks.plain_ascii_plan.len(), 0);
     assert_eq!(ts.family_stacks.heap_bytes(), 0);
     assert_eq!(ts.family_stacks.gauge_bytes(), 0);
 
     drop(ts.layout_rich("before release hidden", &[], sans, 1.0, None));
-    assert!(ts.family_stacks.plain_ascii_plan.heap_bytes() > 0);
+    assert!(ts.family_stacks.plain_ascii_plan_bytes() > 0);
     ts.release_hidden();
     assert_eq!(ts.family_stacks.plain_ascii_plan.len(), 0);
     assert_eq!(ts.family_stacks.heap_bytes(), 0);
@@ -515,4 +515,187 @@ fn plain_ascii_plan_cache_marks_trak_font_ineligible_and_preserves_parity() {
         normalize_blob(layout_sig(&l2)),
         normalize_blob(layout_sig(&r2))
     );
+}
+
+#[test]
+fn plain_ascii_plan_cache_invalidates_across_sibling_shared_collection_weight_registration() {
+    const INTER_REGULAR: &[u8] = include_bytes!("../../../../rune/assets/Inter-Regular.ttf");
+    const INTER_SEMIBOLD: &[u8] = include_bytes!("../../../../rune/assets/Inter-SemiBold.ttf");
+
+    let shared = crate::system::shared_fonts::SharedDefaultFonts::with_fonts(&[INTER_REGULAR]);
+    let mut ts_a = TextSystem::new_with_shared_custom(&shared, ("Inter", "Inter"));
+    let mut ts_b = TextSystem::new_with_shared_custom(&shared, ("Inter", "Inter"));
+    let semi_style = TextStyle::new(14.0, 600.0);
+
+    // Sibling B shapes with only Inter-Regular registered and caches the weight-600 plan.
+    let before = ts_b.layout_rich("Sibling weight label 1", &[], semi_style, 1.0, None);
+    let before_blob = layout_sig(&before).runs[0].0;
+    assert_eq!(ts_b.family_stacks.plain_ascii_plan.builds, 1);
+
+    let families_before = ts_b.font_cx.collection.family_ids().count();
+    let epoch_before = ts_b.shaped_epoch;
+
+    // Sibling A registers Inter-SemiBold into the EXISTING shared "Inter" family.
+    let added = ts_a.add_static_font_bytes(INTER_SEMIBOLD);
+    assert!(added.iter().any(|n| n.eq_ignore_ascii_case("Inter")));
+    assert_eq!(
+        ts_b.font_cx.collection.family_ids().count(),
+        families_before,
+        "adding a new weight to an existing family must not change family count",
+    );
+    assert_eq!(
+        ts_b.shaped_epoch, epoch_before,
+        "sibling A registration does not bump sibling B's local shaped_epoch",
+    );
+
+    // Sibling B must detect the shared collection mutation epoch, invalidate its cached plan +
+    // primary caches, rebuild with Inter-SemiBold, and match a fresh dual-weight TextSystem 0-ULP.
+    let after = ts_b.layout_rich("Sibling weight label 2", &[], semi_style, 1.0, None);
+    let after_sig = layout_sig(&after);
+    assert_eq!(ts_b.family_stacks.plain_ascii_plan.builds, 2);
+    assert_ne!(
+        after_sig.runs[0].0, before_blob,
+        "sibling B must resolve the newly registered Inter-SemiBold face instead of stale Inter-Regular",
+    );
+
+    let mut fresh = TextSystem::with_config(
+        crate::FontConfig::new()
+            .families("Inter", "Inter")
+            .system_fonts(false)
+            .fonts(&[INTER_REGULAR, INTER_SEMIBOLD]),
+    );
+    let expected = fresh.layout_rich(
+        "Sibling weight label 2",
+        &[Span::new(0, 22)],
+        semi_style,
+        1.0,
+        None,
+    );
+    let normalize_blob = |mut sig: LayoutSig| {
+        for run in &mut sig.runs {
+            run.0 = 0;
+        }
+        sig
+    };
+    assert_eq!(
+        normalize_blob(after_sig),
+        normalize_blob(layout_sig(&expected))
+    );
+}
+
+#[test]
+fn plain_ascii_plan_cache_accounts_evicted_named_stacks_and_caps_element_features() {
+    use parley::Alignment;
+    use rune_core::tok::Family;
+
+    let mut ts = TextSystem::with_config(
+        crate::FontConfig::new()
+            .families("Inter", "IBM Plex Mono")
+            .system_fonts(false),
+    );
+    let mut reference = TextSystem::with_config(
+        crate::FontConfig::new()
+            .families("Inter", "IBM Plex Mono")
+            .system_fonts(false),
+    );
+
+    // 1. Oversized element_features (> 16 entries) must bypass plan caching while matching 0-ULP.
+    let huge_features: Vec<([u8; 4], u16)> = (0..20u8)
+        .map(|i| ([b's', b's', b'0' + (i / 10), b'0' + (i % 10)], 1))
+        .collect();
+    let style = TextStyle::new(14.0, 400.0);
+    let sample = "Oversized element features bypass cache 0123456789";
+    let mut input = crate::TextInput::plain(sample, &[], style);
+    input.element_features = &huge_features;
+    let fast = ts.layout_input(&input, 1.0, None, Alignment::Start, crate::Keep::Cached);
+    assert_eq!(
+        ts.family_stacks.plain_ascii_plan.len(),
+        0,
+        "oversized element_features must not be cached in PlainAsciiPlanCache",
+    );
+
+    let noop_span = [Span::new(0, sample.len())];
+    let mut ref_input = crate::TextInput::plain(sample, &noop_span, style);
+    ref_input.element_features = &huge_features;
+    let full = reference.layout_input(&ref_input, 1.0, None, Alignment::Start, crate::Keep::Cached);
+    assert_eq!(layout_sig(&fast), layout_sig(&full));
+
+    // 2. When `FamilyStackCache::named` evicts at its 32-entry cap while `PlainAsciiPlanCache`
+    // still retains an `Rc` to the evicted named stack, `plain_ascii_plan_bytes()` must account
+    // for that `Rc` slice without under-counting or double-counting.
+    let named_first = TextStyle {
+        family: Family::Named("Inter"),
+        ..style
+    };
+    drop(ts.layout_rich("named stack retention probe", &[], named_first, 1.0, None));
+    let plan_bytes_shared = ts.family_stacks.plain_ascii_plan_bytes();
+    assert!(plan_bytes_shared > 0);
+    if procwatch::gauges_enabled() {
+        assert_eq!(
+            ts.family_stacks.gauge_bytes(),
+            ts.family_stacks.heap_bytes()
+        );
+    }
+
+    // Fill `family_stacks.named` with 32 other named stacks via the span-bearing path (bypassing
+    // `plain_ascii_plan`) so `named` clears `"Inter"` while `plain_ascii_plan` still holds its Rc.
+    const EVICT_NAMES: [&str; 33] = [
+        "EvictNamed00",
+        "EvictNamed01",
+        "EvictNamed02",
+        "EvictNamed03",
+        "EvictNamed04",
+        "EvictNamed05",
+        "EvictNamed06",
+        "EvictNamed07",
+        "EvictNamed08",
+        "EvictNamed09",
+        "EvictNamed10",
+        "EvictNamed11",
+        "EvictNamed12",
+        "EvictNamed13",
+        "EvictNamed14",
+        "EvictNamed15",
+        "EvictNamed16",
+        "EvictNamed17",
+        "EvictNamed18",
+        "EvictNamed19",
+        "EvictNamed20",
+        "EvictNamed21",
+        "EvictNamed22",
+        "EvictNamed23",
+        "EvictNamed24",
+        "EvictNamed25",
+        "EvictNamed26",
+        "EvictNamed27",
+        "EvictNamed28",
+        "EvictNamed29",
+        "EvictNamed30",
+        "EvictNamed31",
+        "EvictNamed32",
+    ];
+    let span = [Span::new(0, 5)];
+    for &name in &EVICT_NAMES {
+        let s = TextStyle {
+            family: Family::Named(name),
+            ..style
+        };
+        drop(ts.layout_rich("hello", &span, s, 1.0, None));
+    }
+    let plan_bytes_after_evict = ts.family_stacks.plain_ascii_plan_bytes();
+    assert!(
+        plan_bytes_after_evict > plan_bytes_shared,
+        "evicting the named stack from FamilyStackCache::named must transfer its Rc byte accounting to plain_ascii_plan ({plan_bytes_shared} -> {plan_bytes_after_evict})",
+    );
+    if procwatch::gauges_enabled() {
+        assert_eq!(
+            ts.family_stacks.gauge_bytes(),
+            ts.family_stacks.heap_bytes()
+        );
+    }
+
+    ts.rest();
+    assert_eq!(ts.family_stacks.plain_ascii_plan_bytes(), 0);
+    assert_eq!(ts.family_stacks.heap_bytes(), 0);
+    assert_eq!(ts.family_stacks.gauge_bytes(), 0);
 }

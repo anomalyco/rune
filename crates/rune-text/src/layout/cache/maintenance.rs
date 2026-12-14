@@ -497,6 +497,7 @@ impl TextSystem {
             crate::fonts::system_fonts::blobs::trim_idle();
         }
         self.sync_fonts_gauge();
+        self.shapes.reset_kept_touch();
         if trim_measurer {
             crate::measure::rest();
         }
@@ -603,20 +604,28 @@ impl TextSystem {
         layout
     }
 
-    fn run_kept_touch(&mut self, g: u32) {
+    fn run_kept_touch(&mut self, g: u32, deferred_since: Option<u32>) {
         #[cfg(test)]
         KEPT_TOUCH_SCANS.with(|c| c.set(c.get() + 1));
-        self.layouts.touch_where(g, |v| Rc::strong_count(v) > 1);
-        self.paragraphs.touch_where(g, |v| Rc::strong_count(v) > 1);
-        self.elisions
-            .touch_where(g, |v| Rc::strong_count(&v.layout) > 1);
-        self.runs.touch_where(g, |v| Rc::strong_count(v) > 1);
+        let in_window = |used: u32| -> bool {
+            deferred_since
+                .is_some_and(|last_gen| used.wrapping_sub(last_gen) < g.wrapping_sub(last_gen))
+        };
+        self.layouts
+            .touch_where(g, |v, used| in_window(used) || Rc::strong_count(v) > 1);
+        self.paragraphs
+            .touch_where(g, |v, used| in_window(used) || Rc::strong_count(v) > 1);
+        self.elisions.touch_where(g, |v, used| {
+            in_window(used) || Rc::strong_count(&v.layout) > 1
+        });
+        self.runs
+            .touch_where(g, |v, used| in_window(used) || Rc::strong_count(v) > 1);
         self.shapes.mark_kept_touch_fresh(g);
     }
 
     fn flush_pending_kept_touch(&mut self) {
-        if let Some(pending_g) = self.shapes.take_pending_kept_touch() {
-            self.run_kept_touch(pending_g);
+        if let Some((last_gen, pending_g)) = self.shapes.take_pending_kept_touch() {
+            self.run_kept_touch(pending_g, Some(last_gen));
         }
     }
 
@@ -642,7 +651,7 @@ impl TextSystem {
         {
             return;
         }
-        self.run_kept_touch(g);
+        self.run_kept_touch(g, None);
     }
 
     #[doc(hidden)]

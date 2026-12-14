@@ -3,7 +3,7 @@
 use super::super::*;
 use crate::layout::shape_styles::{
     FamilyStack, PlainAsciiLigated, PlainAsciiPlan, PlainAsciiPlanCache, PlainAsciiPlanEntry,
-    PlainAsciiPlanKey, PlainAsciiReadyPlan,
+    PlainAsciiPlanKey, PlainAsciiReadyPlan, family_slice_bytes,
 };
 
 #[cfg(test)]
@@ -18,7 +18,8 @@ pub(super) fn take_plain_ascii_fast_hits() -> usize {
 
 const ASCII_CMAP_CACHE_SLOTS: usize = 16;
 const MAX_PLAIN_ASCII_PLANS: usize = 32;
-const ALL_PRINTABLE_ASCII_MASK: u128 = ((1_u128 << 95) - 1) << 0x20;
+const MAX_CACHED_PLAN_FEATURES: usize = 16;
+const MAX_PLAN_CACHE_BYTES: usize = 32 << 10;
 
 #[inline]
 fn hash_element_features(features: &[([u8; 4], u16)]) -> u64 {
@@ -39,6 +40,7 @@ impl PlainAsciiPlanKey {
             && self.italic == other.italic
             && self.elem_features_hash == other.elem_features_hash
             && self.shaped_epoch == other.shaped_epoch
+            && self.shared_epoch == other.shared_epoch
             && self.collection_families == other.collection_families
             && self.font_files_len == other.font_files_len
             && self.family_features_hash == other.family_features_hash
@@ -88,26 +90,43 @@ impl PlainAsciiReadyPlan {
 }
 
 impl PlainAsciiPlanCache {
-    pub(crate) fn heap_bytes(&self) -> usize {
+    /// Rust-heap bytes uniquely owned by cached plans, including any `Rc<[FontFamilyName<'static>]>`
+    /// stacks not already accounted by `FamilyStackCache` (alias-resolved `FamilyStack::Owned`
+    /// stacks or named stacks evicted from `FamilyStackCache::named`), deduplicated by allocation
+    /// address without heap allocation.
+    pub(crate) fn heap_bytes_with(&self, already_counted_stack: impl Fn(usize) -> bool) -> usize {
         let table = crate::layout::cache::hashbrown_map_bytes(
             self.map.capacity(),
             std::mem::size_of::<(PlainAsciiPlanKey, PlainAsciiPlanEntry)>(),
         );
         let rc_hdr = 2 * std::mem::size_of::<usize>();
-        let entries: usize = self
-            .map
-            .values()
-            .map(|entry| {
-                let ef = entry.elem_features.as_deref().map_or(0, |slice| {
-                    rc_hdr.saturating_add(std::mem::size_of_val(slice))
-                });
-                let plan = match &entry.plan {
-                    PlainAsciiPlan::Ineligible => 0,
-                    PlainAsciiPlan::Ready(ready) => ready.heap_bytes(),
-                };
-                ef.saturating_add(plan)
-            })
-            .sum();
+        let mut seen_stacks = [0usize; MAX_PLAIN_ASCII_PLANS];
+        let mut seen_len = 0usize;
+        let mut entries = 0usize;
+        for entry in self.map.values() {
+            let ef = entry.elem_features.as_deref().map_or(0, |slice| {
+                rc_hdr.saturating_add(std::mem::size_of_val(slice))
+            });
+            let plan = match &entry.plan {
+                PlainAsciiPlan::Ineligible => 0,
+                PlainAsciiPlan::Ready(ready) => {
+                    let stack_ptr = Rc::as_ptr(&ready.sans).cast::<()>().addr();
+                    let extra_stack = if !already_counted_stack(stack_ptr)
+                        && !seen_stacks[..seen_len].contains(&stack_ptr)
+                    {
+                        if seen_len < seen_stacks.len() {
+                            seen_stacks[seen_len] = stack_ptr;
+                            seen_len += 1;
+                        }
+                        family_slice_bytes(Some(ready.sans.as_ref()))
+                    } else {
+                        0
+                    };
+                    ready.heap_bytes().saturating_add(extra_stack)
+                }
+            };
+            entries = entries.saturating_add(ef).saturating_add(plan);
+        }
         table.saturating_add(entries)
     }
 
@@ -151,8 +170,15 @@ impl PlainAsciiPlanCache {
         key: PlainAsciiPlanKey,
         element_features: &[([u8; 4], u16)],
         plan: PlainAsciiPlan,
+        current_bytes: usize,
+        entry_bytes: usize,
     ) {
-        if self.map.len() >= MAX_PLAIN_ASCII_PLANS && !self.map.contains_key(&key) {
+        if entry_bytes > MAX_PLAN_CACHE_BYTES {
+            return;
+        }
+        if (self.map.len() >= MAX_PLAIN_ASCII_PLANS && !self.map.contains_key(&key))
+            || current_bytes.saturating_add(entry_bytes) > MAX_PLAN_CACHE_BYTES
+        {
             self.map.clear();
             self.last = None;
         }
@@ -290,8 +316,10 @@ impl TextSystem {
         mono_style: bool,
     ) -> Option<Rc<PlainAsciiReadyPlan>> {
         self.sync_family_stacks();
+        let cacheable_elem_features = element_features.len() <= MAX_CACHED_PLAN_FEATURES;
         let key = PlainAsciiPlanKey {
             shaped_epoch: self.shaped_epoch,
+            shared_epoch: self.family_stacks.shared_epoch,
             collection_families: self.family_stacks.collection_families,
             font_files_len: self.font_files.len(),
             family_features_hash: self.family_features_hash,
@@ -301,10 +329,11 @@ impl TextSystem {
             style_features: style.features,
             elem_features_hash: hash_element_features(element_features),
         };
-        if let Some(cached) = self
-            .family_stacks
-            .plain_ascii_plan
-            .get(&key, element_features)
+        if cacheable_elem_features
+            && let Some(cached) = self
+                .family_stacks
+                .plain_ascii_plan
+                .get(&key, element_features)
         {
             return match cached {
                 PlainAsciiPlan::Ineligible => None,
@@ -316,12 +345,23 @@ impl TextSystem {
                 .primary_trak(style.family, style.weight, style.italic)
                 .is_some()
         {
-            self.family_stacks.plain_ascii_plan.insert(
-                key,
-                element_features,
-                PlainAsciiPlan::Ineligible,
-            );
-            self.family_stacks.sync_gauge();
+            if cacheable_elem_features {
+                let current_bytes = self.family_stacks.plain_ascii_plan_bytes();
+                let ef_bytes = if element_features.is_empty() {
+                    0
+                } else {
+                    (2 * std::mem::size_of::<usize>())
+                        .saturating_add(std::mem::size_of_val(element_features))
+                };
+                self.family_stacks.plain_ascii_plan.insert(
+                    key,
+                    element_features,
+                    PlainAsciiPlan::Ineligible,
+                    current_bytes,
+                    ef_bytes,
+                );
+                self.family_stacks.sync_gauge();
+            }
             return None;
         }
         let resolved_features = self.feature_cache.resolve(style.features, element_features);
@@ -366,12 +406,33 @@ impl TextSystem {
             predicted_family_feats,
             base_axes,
         });
-        self.family_stacks.plain_ascii_plan.insert(
-            key,
-            element_features,
-            PlainAsciiPlan::Ready(Rc::clone(&ready)),
-        );
-        self.family_stacks.sync_gauge();
+        if cacheable_elem_features && ready.features.len() <= MAX_CACHED_PLAN_FEATURES {
+            let current_bytes = self.family_stacks.plain_ascii_plan_bytes();
+            let stack_ptr = Rc::as_ptr(&ready.sans).cast::<()>().addr();
+            let extra_stack = if self.family_stacks.has_counted_stack(stack_ptr) {
+                0
+            } else {
+                family_slice_bytes(Some(ready.sans.as_ref()))
+            };
+            let ef_bytes = if element_features.is_empty() {
+                0
+            } else {
+                (2 * std::mem::size_of::<usize>())
+                    .saturating_add(std::mem::size_of_val(element_features))
+            };
+            let entry_bytes = ready
+                .heap_bytes()
+                .saturating_add(extra_stack)
+                .saturating_add(ef_bytes);
+            self.family_stacks.plain_ascii_plan.insert(
+                key,
+                element_features,
+                PlainAsciiPlan::Ready(Rc::clone(&ready)),
+                current_bytes,
+                entry_bytes,
+            );
+            self.family_stacks.sync_gauge();
+        }
         Some(ready)
     }
 
@@ -499,9 +560,6 @@ impl TextSystem {
         #[cfg(test)]
         PLAIN_ASCII_FAST_HITS.with(|c| c.set(c.get() + 1));
         layout.align(align, justify::alignment(false));
-        let hint_covered_all = plan.hint.as_ref().is_some_and(|(_, mask)| {
-            *mask == ALL_PRINTABLE_ASCII_MASK || text.bytes().all(|b| (*mask & (1_u128 << b)) != 0)
-        });
         let may_have_on_demand = {
             #[cfg(test)]
             {
@@ -513,16 +571,13 @@ impl TextSystem {
                 !self.isolated && crate::fonts::on_demand::has_idle()
             }
         };
-        if may_have_on_demand || !hint_covered_all || self.has_embedded_inter {
+        if may_have_on_demand {
             self.request_on_demand_fonts(layout, text, style, &[], sans, &[], &[], &[], &[]);
         }
         if self.has_embedded_inter {
             self.check_embedded_inter_demand(layout, text, style, &[], &[]);
         }
-        if !self.has_unresolved_fallback
-            && (!hint_covered_all || self.has_embedded_inter)
-            && crate::layout::shape_styles::layout_has_notdef(layout)
-        {
+        if !self.has_unresolved_fallback && crate::layout::shape_styles::layout_has_notdef(layout) {
             self.has_unresolved_fallback = true;
         }
         Some(self.finish_cold_layout(

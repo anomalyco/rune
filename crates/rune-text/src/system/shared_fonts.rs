@@ -7,6 +7,7 @@
 //! `TextSystem::with_config`, overflow custom font sets, and isolated unit-test instances keep
 //! private collections so independent apps and parallel tests never interfere with each other.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use parley::fontique::{Collection, CollectionOptions, FamilyId, SourceCache};
@@ -71,6 +72,10 @@ pub(crate) struct SharedCollectionState {
     /// Shared `rune.text.fonts` lease for this shared `Collection`'s metadata (counted once across
     /// all windows sharing the collection).
     collection_gauge: Mutex<procwatch::Lease>,
+    /// Monotonic counter bumped whenever any `TextSystem` sharing this collection registers new
+    /// font faces, weights, or aliases into it, so sibling `TextSystem`s invalidate cached
+    /// plain-ASCII plans and primary face lookups even when family/file counts are unchanged.
+    mutation_epoch: AtomicU64,
 }
 
 impl Default for SharedCollectionState {
@@ -80,6 +85,7 @@ impl Default for SharedCollectionState {
             cjk_fallbacks: Mutex::new(Vec::new()),
             script_fallbacks: Mutex::new(()),
             collection_gauge: Mutex::new(procwatch::Lease::empty(&crate::fonts::FONTS_GAUGE)),
+            mutation_epoch: AtomicU64::new(0),
         }
     }
 }
@@ -89,6 +95,16 @@ impl SharedCollectionState {
         if procwatch::gauges_enabled() {
             self.collection_gauge.lock().unwrap_or_else(|e| e.into_inner()).set(bytes);
         }
+    }
+
+    #[inline]
+    pub(crate) fn mutation_epoch(&self) -> u64 {
+        self.mutation_epoch.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn bump_mutation_epoch(&self) {
+        self.mutation_epoch.fetch_add(1, Ordering::Release);
     }
 }
 

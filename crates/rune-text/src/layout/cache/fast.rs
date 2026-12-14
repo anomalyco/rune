@@ -290,16 +290,24 @@ impl ShapeIndex {
     }
 
     #[inline]
-    pub(super) fn take_pending_kept_touch(&mut self) -> Option<u32> {
+    pub(super) fn take_pending_kept_touch(&mut self) -> Option<(u32, u32)> {
         match self.kept_touch {
-            KeptTouchState::Deferred { pending_gen, .. } => {
+            KeptTouchState::Deferred {
+                last_gen,
+                pending_gen,
+            } => {
                 self.kept_touch = KeptTouchState::Fresh {
                     last_gen: pending_gen,
                 };
-                Some(pending_gen)
+                Some((last_gen, pending_gen))
             }
             _ => None,
         }
+    }
+
+    #[inline]
+    pub(super) fn reset_kept_touch(&mut self) {
+        self.kept_touch = KeptTouchState::Untouched;
     }
 
     #[inline]
@@ -430,7 +438,7 @@ impl<T> super::Cache<T> {
     }
 
     #[inline]
-    pub(super) fn touch_where(&mut self, g: u32, mut pred: impl FnMut(&T) -> bool) {
+    pub(super) fn touch_where(&mut self, g: u32, mut pred: impl FnMut(&T, u32) -> bool) {
         if self.map.is_empty() {
             return;
         }
@@ -445,7 +453,7 @@ impl<T> super::Cache<T> {
         let mut prob_bytes = 0u64;
         for e in self.map.values_mut() {
             let advance = g.wrapping_sub(e.used);
-            if advance != 0 && advance < (1u32 << 31) && pred(&e.value) {
+            if advance != 0 && advance < (1u32 << 31) && pred(&e.value, e.used) {
                 e.touch(g);
             }
             if e.used == target_gen {
