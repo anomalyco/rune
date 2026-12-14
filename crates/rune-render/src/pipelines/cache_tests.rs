@@ -220,7 +220,7 @@ fn shader_release_drops_cached_uber_shader_immediately_and_keeps_layouts() {
     });
     let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some("uber_release_pl"),
-        bind_group_layouts: &[&bind_layout],
+        bind_group_layouts: &[Some(&bind_layout)],
         immediate_size: 0,
     });
     let cache = DevicePipelineCache::new(Some(test_device_id(0xC4)));
@@ -231,7 +231,7 @@ fn shader_release_drops_cached_uber_shader_immediately_and_keeps_layouts() {
             bind_layout,
             layout,
             shader: Some(dxbc::Shaders::one(uber_mod)),
-            source: variant::Source::Wgsl,
+            source: variant::Source::Precompiled,
         },
     );
     assert!(cache.get_uber(key).unwrap().shader.is_some());
