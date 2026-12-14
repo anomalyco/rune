@@ -97,6 +97,9 @@ struct MaskedSnapshotGuard<'a> {
     saved_row_dy: Vec<f32>,
     saved_row_h: Vec<f32>,
     saved_row_mask: Vec<f32>,
+    saved_row_phase_pt: Vec<f64>,
+    saved_row_after_phase_pt: Vec<f64>,
+    saved_row_dy_exact: Vec<f64>,
     saved_row_lifts: Vec<(usize, f32)>,
     saved_scale_frame: Option<AnotherFrame>,
     saved_drawn: Vec<[f32; 4]>,
@@ -145,6 +148,9 @@ impl Drop for MaskedSnapshotGuard<'_> {
         self.core.paint.row_dy = std::mem::take(&mut self.saved_row_dy);
         self.core.paint.row_h = std::mem::take(&mut self.saved_row_h);
         self.core.paint.row_mask = std::mem::take(&mut self.saved_row_mask);
+        self.core.paint.row_phase_pt = std::mem::take(&mut self.saved_row_phase_pt);
+        self.core.paint.row_after_phase_pt = std::mem::take(&mut self.saved_row_after_phase_pt);
+        self.core.paint.row_dy_exact = std::mem::take(&mut self.saved_row_dy_exact);
         self.core.paint.row_lifts = std::mem::take(&mut self.saved_row_lifts);
         self.core.paint.scale_frame = self.saved_scale_frame;
         self.core.paint.drawn = std::mem::take(&mut self.saved_drawn);
@@ -341,6 +347,9 @@ impl RuntimeCore {
         let saved_row_dy = std::mem::take(&mut self.paint.row_dy);
         let saved_row_h = std::mem::take(&mut self.paint.row_h);
         let saved_row_mask = std::mem::take(&mut self.paint.row_mask);
+        let saved_row_phase_pt = std::mem::take(&mut self.paint.row_phase_pt);
+        let saved_row_after_phase_pt = std::mem::take(&mut self.paint.row_after_phase_pt);
+        let saved_row_dy_exact = std::mem::take(&mut self.paint.row_dy_exact);
         let saved_row_lifts = std::mem::take(&mut self.paint.row_lifts);
         let saved_scale_frame = self.paint.scale_frame.take();
         let saved_drawn = std::mem::take(&mut self.paint.drawn);
@@ -371,6 +380,9 @@ impl RuntimeCore {
             saved_row_dy,
             saved_row_h,
             saved_row_mask,
+            saved_row_phase_pt,
+            saved_row_after_phase_pt,
+            saved_row_dy_exact,
             saved_row_lifts,
             saved_scale_frame,
             saved_drawn,

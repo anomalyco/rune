@@ -556,6 +556,9 @@ impl RuntimeCore {
         let saved_row_dy = std::mem::take(&mut self.paint.row_dy);
         let saved_row_h = std::mem::take(&mut self.paint.row_h);
         let saved_row_mask = std::mem::take(&mut self.paint.row_mask);
+        let saved_row_phase_pt = std::mem::take(&mut self.paint.row_phase_pt);
+        let saved_row_after_phase_pt = std::mem::take(&mut self.paint.row_after_phase_pt);
+        let saved_row_dy_exact = std::mem::take(&mut self.paint.row_dy_exact);
 
         let (outer_start, outer_surfaces, wrap_layer) = (self.instances.len(), self.surfaces.len(), prepared.opacity < 1.0);
         if wrap_layer {
@@ -589,6 +592,8 @@ impl RuntimeCore {
         }
 
         (self.paint.row_mask, self.paint.row_h, self.paint.row_dy) = (saved_row_mask, saved_row_h, saved_row_dy);
+        (self.paint.row_phase_pt, self.paint.row_after_phase_pt, self.paint.row_dy_exact) =
+            (saved_row_phase_pt, saved_row_after_phase_pt, saved_row_dy_exact);
         (self.paint.seen, self.paint.drawn_scale, self.paint.drawn) = (saved_seen, saved_drawn_scale, saved_drawn);
         self.paint.inh_scratch = saved_inh;
         (self.tree.has_dissolve, self.tree.has_sticky) = (saved_has_dissolve, saved_has_sticky);

@@ -302,6 +302,19 @@ impl RuntimeCore {
         self.find_app_root();
         self.commit.commit_gen = self.commit.commit_gen.wrapping_add(1);
         self.sync_virtual_scroll_owners(present_len);
+        let scroll_indices = std::mem::take(&mut self.commit.apply_scratch.prev_summary.scroll);
+        for &si in &scroll_indices {
+            if si < present_len
+                && self.tree.nodes[si].scroll_axes.y()
+                && !self.tree.nodes[si].hidden()
+            {
+                let ov = self.scroll_layout_overflow(si);
+                if let Some(st) = self.scroll.scrolls.get_mut(&self.tree.nodes[si].id) {
+                    st.prev_layout_overflow = Some(ov);
+                }
+            }
+        }
+        self.commit.apply_scratch.prev_summary.scroll = scroll_indices;
         let any_loop = self.prune_detached_tables_from_summary(true, present_len);
         self.sync_layer_paint_order(present_len, landed, layer_order_structurally_same);
         self.refresh_modal_index();

@@ -262,10 +262,12 @@ pub(super) fn prepare_scan_ctx(rt: &mut RuntimeCore) -> ScanCtx {
         && !has_versioned_shape
         && rt.paint.row_dy.is_empty()
         && rt.paint.row_h.is_empty()
+        && rt.paint.row_phase_pt.is_empty()
         && !has_row_mask)
         .then(|| {
             let mut h = rune_motion::Fx::default();
             bits(&mut h, &[0.0, -1.0, -1.0]);
+            h.write_u64(0);
             h.write_u8(1 << 1);
             h.finish()
         });
@@ -361,6 +363,8 @@ fn own_key_with(
 ) -> u64 {
     let mut h = rune_motion::Fx::default();
     bits(&mut h, &[rt.paint.row_dy_at(i), rt.paint.row_h_at(i), rt.paint.row_mask_at(i)]);
+    let row_phase_pt = rt.paint.row_phase_pt_at(i);
+    h.write_u64(if row_phase_pt == 0.0 { 0 } else { row_phase_pt.to_bits() });
     if rt.tree.nodes[i].virtual_list() {
         h.write_u64(rt.virtual_growth_origin(i).to_bits());
     }

@@ -189,6 +189,28 @@ impl RuntimeCore {
         Some(self.motion.stack_extent(&self.tree.nodes, c)? + self.virtual_omitted_extent(c))
     }
 
+    /// Layout overflow of scroll viewport `i` using Taffy `target` extents rather than presented
+    /// `GrowTrack` heights (negative while content fits).
+    pub(in crate::runtime) fn scroll_layout_overflow(&self, i: usize) -> f64 {
+        let view = self.tree.nodes[i].target;
+        let vp_path = &self.tree.nodes[i].path;
+        let any_corr = any_virtual_extent_correction(&self.commit.virtuals);
+        let content_h = self
+            .scroll_children(i)
+            .map(|c| {
+                let n = &self.tree.nodes[c];
+                let extra = if any_corr {
+                    virtual_omitted_under_in(&self.tree.nodes, &self.commit.virtuals, c, vp_path)
+                } else {
+                    0.0
+                };
+                f64::from(n.target[3] - view[1]) + extra
+            })
+            .reduce(f64::max)
+            .unwrap_or(0.0);
+        content_h - f64::from(view[3] - view[1])
+    }
+
     /// How far scroll viewport `i`'s content reaches past its bottom, negative while it fits.
     pub(in crate::runtime) fn scroll_overflow(&self, i: usize) -> f64 {
         let view = self.tree.nodes[i].target;

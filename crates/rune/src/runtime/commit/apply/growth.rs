@@ -123,6 +123,29 @@ impl RuntimeCore {
         let rows = &scratch.rows;
         let existed = self.motion.stacks.contains_key(&cid) && !tx.commit.lands();
         let mut stack = self.motion.stacks.remove(&cid).unwrap_or_default();
+        let scale_changed = stack.pinned_scale != scale;
+        if first || !existed || concealing || scale_changed {
+            stack.pinned_lead = 0.0;
+            stack.pinned_after.clear();
+            stack.layout_slots.clear();
+            stack.prev_gap = 0.0;
+            stack.pinned_scale = scale;
+        }
+        let pinned_budget = std::iter::successors(nodes[c].parent(), |&p| nodes[p].parent())
+            .find(|&p| nodes[p].scroll.is_some() && nodes[p].scroll_axes.y())
+            .filter(|&p| nodes[p].scroll.is_some_and(|sp| sp.stick_bottom))
+            .and_then(|p| self.scroll.scrolls.get(&nodes[p].id))
+            .filter(|st| st.pinned())
+            .and_then(|st| st.prev_layout_overflow);
+        let track_pinned_causal = pinned_budget.is_some()
+            && existed && !first && !concealing && !scale_changed && !self.reduced_motion;
+        let (mut local_spare, mut local_avail) = match pinned_budget {
+            Some(ov) if track_pinned_causal => ((-ov).max(0.0), ov.max(0.0)),
+            _ => (0.0, 0.0),
+        };
+        let prev_gap = stack.prev_gap;
+        let mut live_slot_count = stack.layout_slots.len();
+        let mut causal_deltas: Vec<(NodeId, f64)> = Vec::new();
         scratch.new_ids.clear();
         scratch.new_ids.extend(rows.iter().map(|&j| nodes[j].id));
         let new_ids = &scratch.new_ids;
@@ -164,7 +187,7 @@ impl RuntimeCore {
         let ink = live_rows.is_some() && tx.growth_asked().iter().any(|(k, i)| *i && nodes[c].named(k));
         let mut order = std::mem::take(&mut scratch.order);
         let mut order_seen = std::mem::take(&mut scratch.order_seen);
-        merge_growth_order(&stack.order, new_ids, new_set, &mut order, &mut order_seen, |old| {
+        merge_growth_order(&stack.order, new_ids, new_set, &mut order, &mut order_seen, |old, prev_surviving| {
             // A refresh may cut new removals, but an exit already owns its space through
             // the last closing sample, even when the remaining ink has faded out.
             if existed && !replaced && !concealing && !self.reduced_motion && !is_mounted_out_of_flow(old)
@@ -183,12 +206,21 @@ impl RuntimeCore {
                 let newly_closing = !stack.closing.contains_key(&old);
                 if g.glide().is_some() && newly_closing { shut.push(old); }
                 stack.closing.entry(old).or_insert(now + hold);
-                if newly_closing && !stack.margins.is_empty() && let Some(prev) = stack.margins.get(&old).copied() {
-                    let (eff_top, eff_bottom) = prev.effective(g.h);
-                    if eff_top != 0.0 || eff_bottom != 0.0 {
-                        stack.margins.insert(old, RowMargin::scaling(eff_top, eff_bottom, 0.0, 0.0, 0.0, g.h));
-                    } else {
-                        stack.margins.remove(&old);
+                if newly_closing {
+                    if let Some(prev_slot) = stack.layout_slots.remove(&old) {
+                        let gap_term = if live_slot_count > 1 { f64::from(prev_gap) } else { 0.0 };
+                        live_slot_count = live_slot_count.saturating_sub(1);
+                        if track_pinned_causal {
+                            causal_deltas.push((old, -(prev_slot + gap_term)));
+                        }
+                    }
+                    if !stack.margins.is_empty() && let Some(prev) = stack.margins.get(&old).copied() {
+                        let (eff_top, eff_bottom) = prev.effective(g.h);
+                        if eff_top != 0.0 || eff_bottom != 0.0 {
+                            stack.margins.insert(old, RowMargin::scaling(eff_top, eff_bottom, 0.0, 0.0, 0.0, g.h));
+                        } else {
+                            stack.margins.remove(&old);
+                        }
                     }
                 }
                 true
@@ -199,9 +231,13 @@ impl RuntimeCore {
                     stack.shut_exits.push(old);
                 }
                 stack.closing.remove(&old);
+                if stack.layout_slots.remove(&old).is_some() {
+                    live_slot_count = live_slot_count.saturating_sub(1);
+                }
                 if !stack.margins.is_empty() {
                     stack.margins.remove(&old);
                 }
+                Stack::fold_retired_pinned_after(&mut stack.pinned_after, &mut stack.pinned_lead, old, prev_surviving);
                 false
             }
         });
@@ -365,6 +401,24 @@ impl RuntimeCore {
                 }
             }
             let (resolved_mt, resolved_mb) = resolved_margins.get(k).copied().unwrap_or((0.0, 0.0));
+            let new_slot = f64::from(layout_h) + f64::from(resolved_mt) + f64::from(resolved_mb);
+            let prev_slot = stack.layout_slots.insert(id, new_slot);
+            if prev_slot.is_none() {
+                live_slot_count += 1;
+            }
+            if track_pinned_causal && !snapped {
+                let animated_new = is_new && !nodes[j].virtual_mount() && (!cut || live || grow_new_in_fold);
+                let dh = match prev_slot {
+                    Some(ps) => new_slot - ps,
+                    None if was_closing || animated_new => {
+                        new_slot + if live_slot_count > 1 { f64::from(stack.gap) } else { 0.0 }
+                    }
+                    None => 0.0,
+                };
+                if dh.abs() > 1e-6 {
+                    causal_deltas.push((id, dh));
+                }
+            }
             if resolved_mt == 0.0 && resolved_mb == 0.0 {
                 if !stack.margins.is_empty() {
                     stack.margins.remove(&id);
@@ -463,6 +517,11 @@ impl RuntimeCore {
             || order.iter().any(|r| self.motion.grows.get(r).is_some_and(|g| g.moving()));
         // Order holds the rows this commit brought and the ones still closing; no others.
         stack.tops.retain(|id, _| new_set.contains(id) || stack.closing.contains_key(id));
+        if !causal_deltas.is_empty() {
+            apply_causal_pinned_deltas(&order, &causal_deltas, &mut stack.pinned_after, &mut local_spare, &mut local_avail);
+        }
+        stack.layout_slots.retain(|id, _| new_set.contains(id));
+        stack.prev_gap = stack.gap;
         if !stack.margins.is_empty() {
             stack.margins.retain(|id, _| new_set.contains(id) || stack.closing.contains_key(id));
         }
@@ -645,7 +704,7 @@ fn merge_growth_order(
     new_set: &HashSet<NodeId>,
     order: &mut Vec<NodeId>,
     order_seen: &mut HashSet<NodeId>,
-    mut on_removed: impl FnMut(NodeId) -> bool,
+    mut on_removed: impl FnMut(NodeId, Option<NodeId>) -> bool,
 ) {
     order.clear();
     order.reserve(new_ids.len() + 4);
@@ -665,7 +724,7 @@ fn merge_growth_order(
             }
             push_unique_order(order, &mut seen, old);
             ni += 1;
-        } else if on_removed(old) {
+        } else if on_removed(old, order.last().copied()) {
             if let Some(set) = seen.as_deref_mut() {
                 set.insert(old);
             }
@@ -687,88 +746,54 @@ fn rides_from_end(g: &GrowTrack) -> bool {
     !g.streaming && !g.paced() && (g.lift() > 0.0 || (g.glide().is_some() && g.target > 1e-4))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::growth::{FoldGlide, GrowTrack};
-    use rune_motion::Spring;
-
-    fn naive_merge(old_order: &[NodeId], new_ids: &[NodeId], keep_removed: &HashSet<NodeId>) -> Vec<NodeId> {
-        let new_set: HashSet<NodeId> = new_ids.iter().copied().collect();
-        let mut order = Vec::new();
-        let mut ni = 0;
-        for &old in old_order {
-            if new_set.contains(&old) {
-                while ni < new_ids.len() && new_ids[ni] != old {
-                    if !order.contains(&new_ids[ni]) {
-                        order.push(new_ids[ni]);
-                    }
-                    ni += 1;
-                }
-                if !order.contains(&old) {
-                    order.push(old);
-                }
-                ni += 1;
-            } else if keep_removed.contains(&old) {
-                order.push(old);
+/// Applies surviving and newly closing row slot deltas in strict top-to-bottom `order` so
+/// upper growth increases `avail` before lower closing rows consume it.
+fn apply_causal_pinned_deltas(
+    order: &[NodeId],
+    deltas: &[(NodeId, f64)],
+    pinned_after: &mut HashMap<NodeId, f64>,
+    spare: &mut f64,
+    avail: &mut f64,
+) {
+    if deltas.len() == 1 {
+        let (id, dh) = deltas[0];
+        record_pinned_delta(pinned_after, id, dh, spare, avail);
+        return;
+    }
+    for &id in order {
+        let mut sum = 0.0;
+        for &(did, dh) in deltas {
+            if did == id {
+                sum += dh;
             }
         }
-        for &id in &new_ids[ni.min(new_ids.len())..] {
-            if !order.contains(&id) {
-                order.push(id);
-            }
-        }
-        order
-    }
-
-    #[test]
-    fn a_streaming_or_paced_row_never_rides_the_end() {
-        let fold = Some((FoldGlide { spring: Spring::new(0.18, 0.0), feather: None }, 900.0));
-        let mut g = GrowTrack::settled(640.0);
-        g.set_kind(false, true, fold);
-        g.retarget(120.0);
-        g.hide_above(12.0);
-        assert!(g.lift() > 0.0 && rides_from_end(&g), "a lifted fold does ride the end");
-        g.set_kind(true, false, fold);
-        assert!(g.lift() > 0.0 && !rides_from_end(&g), "a streaming row keeps its lift but never rides the end: {g:?}");
-        g.set_kind(false, true, fold);
-        assert!(g.paced() && !rides_from_end(&g), "a row still climbing off its stream never rides the end");
-    }
-
-    #[test]
-    fn merge_growth_order_matches_linear_dedupe_across_threshold() {
-        let ids = |xs: &[u64]| xs.iter().copied().map(NodeId).collect::<Vec<_>>();
-        let cases: Vec<(Vec<NodeId>, Vec<NodeId>, Vec<NodeId>)> = vec![
-            // Empty / small (<= ORDER_SET_THRESHOLD)
-            (ids(&[]), ids(&[1, 2, 1, 3]), ids(&[])),
-            (ids(&[1, 2, 3, 4]), ids(&[4, 2, 5, 1]), ids(&[3])),
-            // Boundary (old + new == 8 vs 9)
-            (ids(&[1, 2, 3, 4]), ids(&[3, 1, 5, 4]), ids(&[2])),
-            (ids(&[1, 2, 3, 4, 5]), ids(&[4, 2, 6, 1]), ids(&[3, 5])),
-            // Duplicate leaving rows, duplicate new rows, and interleaved reorders (> threshold)
-            (
-                ids(&[10, 20, 30, 30, 40, 50, 60, 70]),
-                ids(&[99, 60, 20, 20, 88, 10, 40, 77, 10]),
-                ids(&[30, 70]),
-            ),
-            // Large reversed & interleaved stack with partial removals
-            (
-                (0u64..120).map(NodeId).collect(),
-                (0u64..120).rev().filter(|x| x % 3 != 0).chain(200..240).map(NodeId).collect(),
-                (0u64..120).filter(|x| x % 6 == 0).map(NodeId).collect(),
-            ),
-        ];
-        let mut order = Vec::new();
-        let mut order_seen = HashSet::default();
-        for (old_order, new_ids, kept) in cases {
-            let new_set: HashSet<NodeId> = new_ids.iter().copied().collect();
-            let keep_set: HashSet<NodeId> = kept.iter().copied().collect();
-            let expected = naive_merge(&old_order, &new_ids, &keep_set);
-            merge_growth_order(&old_order, &new_ids, &new_set, &mut order, &mut order_seen, |id| {
-                keep_set.contains(&id)
-            });
-            assert_eq!(order, expected, "mismatch for old={} new={}", old_order.len(), new_ids.len());
-            assert!(order_seen.is_empty(), "scratch set cleared after merge");
+        if sum != 0.0 {
+            record_pinned_delta(pinned_after, id, sum, spare, avail);
         }
     }
 }
+
+/// Records the scroll-absorbed portion of animated row slot delta `dh` against viewport `spare`/`avail`.
+#[inline]
+fn record_pinned_delta(pinned_after: &mut HashMap<NodeId, f64>, id: NodeId, dh: f64, spare: &mut f64, avail: &mut f64) {
+    let absorbed = if dh > 0.0 {
+        let a = (dh - *spare).max(0.0);
+        (*spare, *avail) = (*spare - (dh - a), *avail + a);
+        a
+    } else if dh < 0.0 {
+        let mag = (-dh).min(*avail);
+        (*avail, *spare) = (*avail - mag, *spare + (-dh - mag));
+        -mag
+    } else {
+        0.0
+    };
+    if absorbed != 0.0 {
+        let e = pinned_after.entry(id).or_insert(0.0);
+        *e += absorbed;
+        if e.abs() < 1e-9 { pinned_after.remove(&id); }
+    }
+}
+
+#[cfg(test)]
+#[path = "growth_tests.rs"]
+mod tests;

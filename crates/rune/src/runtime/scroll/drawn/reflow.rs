@@ -54,6 +54,7 @@ pub(super) fn match_pinned_reflow(
     tail_row_dy: f64,
     cur_rows: &[RowSample],
     transient: bool,
+    settled_from_motion: bool,
     tracks_row_dy: bool,
     ctx: ReflowContext,
     matched: &mut Vec<Option<(usize, bool)>>,
@@ -64,7 +65,7 @@ pub(super) fn match_pinned_reflow(
         // (`tracks_row_dy`: overflowing with `drawn > 0`, zero slack, and this stack driving max).
         let use_dy = transient && tracks_row_dy;
         let (drawn, exact) = if use_dy { (ctx.drawn - row_dy, ctx.exact - row_dy) } else { (ctx.drawn, ctx.exact) };
-        let r = pinned_reflow_absorbed(prev_e, cur_e, ctx.prev_drawn, drawn, ctx.prev_exact, exact, ctx.scale, transient);
+        let r = pinned_reflow_absorbed(prev_e, cur_e, ctx.prev_drawn, drawn, ctx.prev_exact, exact, ctx.scale, transient, settled_from_motion);
         (!matches!(r, PinnedReflow::None) || row_decisive(prev_e, cur_e, ctx.prev_exact, exact, ctx.scale))
             .then_some((r, if use_dy { row_dy } else { 0.0 }))
     };
@@ -131,6 +132,7 @@ fn pinned_reflow_absorbed(
     exact: f64,
     scale: f64,
     transient: bool,
+    settled_from_motion: bool,
 ) -> PinnedReflow {
     let (d_top, d_bottom) = (cur_tail.top - prev_tail.top, cur_tail.bottom - prev_tail.bottom);
     let (dd, de) = (drawn - prev_drawn, exact - prev_exact);
@@ -139,7 +141,10 @@ fn pinned_reflow_absorbed(
     let drawn_tracks_exact = (dd - de).abs() * scale <= 1.0 / 32.0 + 1e-3;
     if cancels(d_top) && drawn_tracks_exact {
         PinnedReflow::Pure { exact: d_top, quant: dd - d_top }
-    } else if cancels(d_bottom) && drawn_tracks_exact {
+    } else if cancels(d_bottom)
+        && drawn_tracks_exact
+        && !(settled_from_motion && (d_top - d_bottom).abs() * scale > edge_tol_px)
+    {
         PinnedReflow::Pure { exact: d_bottom, quant: dd - d_bottom }
     } else if (d_top - d_bottom).abs() * scale <= edge_tol_px {
         if de.abs() * scale <= edge_tol_px && d_top.abs() * scale <= edge_tol_px {

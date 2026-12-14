@@ -294,6 +294,7 @@ impl PaintState {
         vb(&self.inh_scratch) + vb(&self.inh_clips) + vb(&self.inh_cold) + vb(&self.drawn)
             + vb(&self.drawn_scale) + self.seen.heap_bytes()
             + vb(&self.row_dy) + vb(&self.row_h) + vb(&self.row_mask)
+            + vb(&self.row_phase_pt) + vb(&self.row_after_phase_pt) + vb(&self.row_dy_exact)
             + vb(&self.element_shaders) + vb(&self.layer_masks) + vb(&self.layer_motion_blurs)
             + vb(&self.layer_scroll_fade_blurs) + vb(&self.layer_drop_shadows) + vb(&self.backdrop_filters) + vb(&self.presence_blur_cohort) + vb(&self.open_sfb_exempt)
             + vb(&self.turn_scratch) + vb(&self.unturned_drawn) + vb(&self.self_origin_delta)
@@ -350,6 +351,9 @@ impl PaintState {
         self.row_dy = Vec::new();
         self.row_h = Vec::new();
         self.row_mask = Vec::new();
+        self.row_phase_pt = Vec::new();
+        self.row_after_phase_pt = Vec::new();
+        self.row_dy_exact = Vec::new();
         self.drawn_scale = Vec::new();
         self.seen = BitVec::new();
         self.turn_scratch = Vec::new();
@@ -435,6 +439,9 @@ pub(in crate::runtime::paint) fn rest_paint_state(
     shrink_live_vec(&mut ps.presence_blur_cohort, 16, idle_rest);
     shrink_live_vec(&mut ps.open_sfb_exempt, 8, idle_rest);
     for v in [&mut ps.row_dy, &mut ps.row_h, &mut ps.row_mask, &mut ps.drawn_scale] {
+        shrink_live_vec(v, 64, idle_rest);
+    }
+    for v in [&mut ps.row_phase_pt, &mut ps.row_after_phase_pt, &mut ps.row_dy_exact] {
         shrink_live_vec(v, 64, idle_rest);
     }
     ps.edge_top.retain(|id, _| tree.node_index.contains_key(id));
