@@ -293,11 +293,11 @@ pub(crate) fn prepare_gpu_resources_with(
     renderer.upload_images(&gpu.device, &gpu.queue, &mut rt.images);
     #[cfg(feature = "media")]
     if async_surfaces {
-        crate::runtime::hooks::build_gpu_surfaces(renderer, gpu, rt);
+        crate::runtime::hooks::build_gpu_surfaces(renderer, &gpu.device, rt);
     }
     before_surfaces(renderer, rt);
     #[cfg(feature = "media")]
-    crate::runtime::hooks::prepare_gpu_surfaces(renderer, gpu, rt, size);
+    crate::runtime::hooks::prepare_gpu_surfaces(renderer, &gpu.device, &gpu.queue, rt, size);
     #[cfg(not(feature = "media"))]
     let _ = size;
     sync_effect_slices(renderer, rt);

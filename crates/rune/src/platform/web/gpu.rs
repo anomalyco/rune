@@ -397,7 +397,13 @@ pub(super) fn prepare_gpu_frame(
     let images_changed = rt.images.pages.iter().any(|p| p.dirty.is_some());
     side.renderer.upload_images(&side.gpu.device, &side.gpu.queue, &mut rt.images);
     #[cfg(feature = "web-video")]
-    side.renderer.prepare_surfaces(&side.gpu.device, &side.gpu.queue, &rt.surfaces, size);
+    crate::runtime::hooks::prepare_gpu_surfaces(
+        &mut side.renderer,
+        &side.gpu.device,
+        &side.gpu.queue,
+        rt,
+        size,
+    );
     side.renderer.set_frame_wake(rt.live_wake());
     crate::frame::host_step::watch_element_shaders(&mut side.renderer, &side.gpu, rt);
     // Register the pending instance slice and upload prefix proof BEFORE `arm_loop` so

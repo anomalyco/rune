@@ -286,4 +286,15 @@ fn video_and_native_surface_register_video_hook_and_emit_surface_draw() {
     );
     assert!(rt_vid.core().has_pull_video_surface());
     assert_eq!(rt_vid.core().videos().len(), 1);
+
+    // Direct Runtime::surfaces / surfaces_mut access also registers VideoHooks.
+    let mut rt_direct = Runtime::new(
+        (),
+        |_: &(), _: &mut Cx<()>| el().size(16.0, 16.0),
+        (16.0, 16.0),
+        Env::new(true, 1.0),
+    );
+    assert!(rt_direct.surfaces().is_empty());
+    assert!(rt_direct.surfaces_mut().is_empty());
+    assert!(video().is_some());
 }

@@ -405,11 +405,24 @@ impl RuntimeCore {
                 }
             }
             #[cfg(feature = "media")]
-            if n.vis.has_surface() {
+            if let Some((surface, fit)) = &n.vis.surface {
+                let invert_surface = self.host.system_invert_colors && n.ignores_invert_colors();
                 crate::runtime::hooks::paint_surface_leaf(
-                    self,
-                    i,
+                    crate::runtime::paint::content::video::SurfacePaintCtx {
+                        surfaces: &mut self.surfaces,
+                        paint: &mut self.paint,
+                        motion: &mut self.motion,
+                        waker: self.frame.live.waker(),
+                        clock: self.clock,
+                        time_scale: self.time_scale,
+                    },
+                    surface,
                     crate::runtime::paint::content::video::SurfaceLeafArgs {
+                        fit: *fit,
+                        place: n.vis.surface_place,
+                        filter: n.vis.image_filter,
+                        before_instance: self.instances.len() as u32,
+                        invert_surface,
                         rect: [r[0], r[1], w, h],
                         radii,
                         clip,

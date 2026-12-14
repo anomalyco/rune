@@ -298,7 +298,7 @@ fn flatten_node<E: FlattenEl>(
         let (text_m, vis_m) = el.text_and_vis_mut(&mut s);
         take_foreground(text_m, input.as_deref_mut(), vis_m, t.memo_ctx.foreground);
     }
-    if let Some(link) = el.vis(&s).cold.get().and_then(|v| v.shape_builder.as_ref()).and_then(crate::runtime::hooks::mount_shape_link) {
+    if let Some(link) = el.vis(&s).cold.get().and_then(|v| v.shape_builder.as_deref()).and_then(crate::runtime::hooks::mount_shape_link) {
         el.vis_mut(&mut s).cold_mut().shape_builder = Some(link);
     }
     if el.vis(&s).border_layout {

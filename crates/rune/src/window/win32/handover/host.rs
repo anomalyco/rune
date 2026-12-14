@@ -373,8 +373,8 @@ impl Host {
                 renderer.upload_images_retaining_cpu(&gpu.device, &gpu.queue, &mut rt.images);
                 #[cfg(feature = "media")]
                 {
-                    crate::runtime::hooks::build_gpu_surfaces(&mut *renderer, &**gpu, rt);
-                    crate::runtime::hooks::prepare_gpu_surfaces(&mut *renderer, &**gpu, rt, size);
+                    crate::runtime::hooks::build_gpu_surfaces(&mut *renderer, &gpu.device, rt);
+                    crate::runtime::hooks::prepare_gpu_surfaces(&mut *renderer, &gpu.device, &gpu.queue, rt, size);
                 }
                 renderer.set_frame_wake(rt.live_wake());
             }

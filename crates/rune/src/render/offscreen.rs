@@ -28,7 +28,7 @@ impl super::Renderer {
         let core = rt.core_mut();
         self.upload_images(device, queue, &mut core.images);
         #[cfg(feature = "media")]
-        self.prepare_surfaces(device, queue, &core.surfaces, size);
+        crate::runtime::hooks::prepare_gpu_surfaces(self, device, queue, core, size);
         let (atlas_epoch, binding_epoch) = self.pose_epochs();
         let (plan, base_stream_rev) = {
             let bridge = core
@@ -136,7 +136,7 @@ impl super::Renderer {
         let size = (target.width, target.height);
         self.upload_images(device, queue, &mut rt.images);
         #[cfg(feature = "media")]
-        self.prepare_surfaces(device, queue, &rt.surfaces, size);
+        crate::runtime::hooks::prepare_gpu_surfaces(self, device, queue, rt, size);
         self.set_fade_stops(rt.fade_stops());
         self.set_element_shaders(rt.element_shaders());
         self.set_layer_masks(rt.layer_masks());

@@ -57,7 +57,16 @@ impl RuntimeCore {
     #[cfg(feature = "media")]
     #[inline(always)]
     pub(crate) fn surfaces(&self) -> &[crate::native_surface::SurfaceDraw] {
+        crate::runtime::hooks::register_video();
         &self.surfaces
+    }
+
+    /// Mutable access to native surface placements for the current frame.
+    #[cfg(feature = "media")]
+    #[inline(always)]
+    pub(crate) fn surfaces_mut(&mut self) -> &mut Vec<crate::native_surface::SurfaceDraw> {
+        crate::runtime::hooks::register_video();
+        &mut self.surfaces
     }
 
     /// Returns disjoint borrows of this core's render buffers and atlases in one call.
@@ -100,6 +109,15 @@ impl<S: 'static> Runtime<S> {
     #[inline(always)]
     pub fn surfaces(&self) -> &[crate::native_surface::SurfaceDraw] {
         self.core().surfaces()
+    }
+
+    /// Mutable access to native surface placements for the current frame, registering the video
+    /// dispatch hook so directly inserted [`SurfaceDraw`](crate::native_surface::SurfaceDraw)
+    /// entries prepare and render identically to `El::native_surface` / `El::video`.
+    #[cfg(feature = "media")]
+    #[inline(always)]
+    pub fn surfaces_mut(&mut self) -> &mut Vec<crate::native_surface::SurfaceDraw> {
+        self.core_mut().surfaces_mut()
     }
 
     /// Certified same-offset unchanged instance-prefix proof for the latest completed paint pass.
