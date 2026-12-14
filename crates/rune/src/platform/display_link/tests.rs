@@ -495,6 +495,7 @@ fn on_ca_tick_records_actual_period_separately_and_drives_promotion_watchdog() {
             hw,
             Some(actual),
             Some(cpu_fast),
+            false,
         );
         assert_eq!(should_rebuild, i + 1 == u32::from(WATCHDOG_WEDGED_TICKS));
     }
@@ -515,6 +516,7 @@ fn on_ca_tick_records_actual_period_separately_and_drives_promotion_watchdog() {
         hw,
         Some(actual),
         Some(cpu_fast),
+        false,
     ));
     assert_eq!(wd.backoff_step(), 0);
     assert_eq!(wd.cooldown_until(), None);
@@ -529,11 +531,20 @@ fn on_ca_tick_records_actual_period_separately_and_drives_promotion_watchdog() {
         hw,
         Some(actual),
         Some(cpu_fast),
+        false,
     ));
     assert_eq!(wd.slow_streak(), 1);
     on_ca_tick(&cb, 203.0, 203.0, p120);
     assert_eq!(cb.take_actual_period_ns(), None);
-    assert!(!wd.observe(t0 + Duration::from_millis(156), true, Some(r120), hw, None, Some(cpu_fast)));
+    assert!(!wd.observe(
+        t0 + Duration::from_millis(156),
+        true,
+        Some(r120),
+        hw,
+        None,
+        Some(cpu_fast),
+        false,
+    ));
     assert_eq!(wd.slow_streak(), 0);
 }
 
@@ -551,4 +562,229 @@ fn failed_watchdog_rebuild_promotes_wait_to_now_fallback() {
         resolve_watchdog_rebuild_opportunity(Opportunity::UrgentNow, false),
         Opportunity::UrgentNow,
     );
+}
+
+#[test]
+fn on_ca_tick_sets_and_drains_target_lagged_and_clears_on_reset() {
+    use crate::platform::promotion::current_media_time;
+
+    let cb = Callback::new(Arc::new(|| {}), host_clock_frequency());
+    let p120 = 1.0 / 120.0;
+    cb.arm_active();
+
+    let now = current_media_time();
+    // Lagged `targetTimestamp <= media_now` arms `target_lagged` once and drains cleanly.
+    on_ca_tick(&cb, now - p120 - 0.001, now - 0.001, p120);
+    assert!(cb.take_target_lagged());
+    assert!(!cb.take_target_lagged(), "second drain must not double-count tick");
+
+    // Future `targetTimestamp > media_now` clears `target_lagged`.
+    on_ca_tick(&cb, now - 0.001, now + 0.050, p120);
+    assert!(!cb.take_target_lagged());
+
+    // Hard reset clears any pending `target_lagged` flag.
+    on_ca_tick(&cb, now - p120 - 0.001, now - 0.001, p120);
+    cb.reset();
+    assert!(!cb.take_target_lagged());
+}
+
+#[test]
+fn watchdog_cpu_work_preserved_across_wait_and_restored_with_phase_shift_on_unclaim() {
+    use super::Opportunity;
+    use super::slots::{restore_unclaimed_pacing_state, take_watchdog_cpu_work};
+    use crate::platform::promotion::{FrameRateRange, ProMotionWatchdog, WATCHDOG_WEDGED_TICKS};
+
+    let t0 = crate::time::now();
+    let hw = Duration::from_nanos(1_000_000_000 / 120);
+    let p60 = Duration::from_nanos(1_000_000_000 / 60);
+    let r120 = FrameRateRange { minimum: 80.0, maximum: 120.0, preferred: 120.0 };
+    let mut wd = ProMotionWatchdog::new();
+
+    // Seed CPU work (as `Win::note_frame_submitted` does even after `Opportunity::Now`).
+    let mut last_cpu_work = Some(Duration::from_millis(2));
+
+    // Repeated `Opportunity::Wait` skipped ticks pass CPU work by copy without wiping it,
+    // allowing the watchdog to accumulate all 6 consecutive wedged ticks and fire.
+    for i in 0..u32::from(WATCHDOG_WEDGED_TICKS) {
+        let (observed, taken) = take_watchdog_cpu_work(&mut last_cpu_work, Opportunity::Wait);
+        assert_eq!(observed, Some(Duration::from_millis(2)));
+        assert_eq!(taken, None);
+        assert_eq!(last_cpu_work, Some(Duration::from_millis(2)));
+        let should_rebuild = wd.observe(
+            t0 + p60 * i,
+            true,
+            Some(r120),
+            hw,
+            Some(p60),
+            observed,
+            false,
+        );
+        assert_eq!(should_rebuild, i + 1 == u32::from(WATCHDOG_WEDGED_TICKS));
+    }
+
+    // Admitted opportunities (`Tick`, `Now`, `UrgentNow`) consume `last_cpu_work` and capture
+    // `taken` for `unclaim()` restoration alongside `ca_phase_shift`.
+    let mut ca_phase_shift = false;
+    let prev_phase_shift = ca_phase_shift;
+    ca_phase_shift = true;
+    let (observed, taken) = take_watchdog_cpu_work(&mut last_cpu_work, Opportunity::Tick(t0));
+    assert_eq!(observed, Some(Duration::from_millis(2)));
+    assert_eq!(taken, Some(Duration::from_millis(2)));
+    assert_eq!(last_cpu_work, None);
+
+    restore_unclaimed_pacing_state(&mut ca_phase_shift, &mut last_cpu_work, prev_phase_shift, taken);
+    assert!(!ca_phase_shift, "unclaim must restore pre-claim ca_phase_shift");
+    assert_eq!(last_cpu_work, Some(Duration::from_millis(2)), "unclaim must restore last_cpu_work");
+
+    // If a newer frame already recorded `last_cpu_work`, `unclaim()` does not overwrite it.
+    let mut newer_cpu = Some(Duration::from_millis(4));
+    restore_unclaimed_pacing_state(&mut ca_phase_shift, &mut newer_cpu, true, taken);
+    assert!(ca_phase_shift);
+    assert_eq!(newer_cpu, Some(Duration::from_millis(4)));
+}
+
+#[test]
+fn display_link_stats_records_watchdog_rebuilds_phase_shifts_and_signed_lead_gauges() {
+    use super::DisplayLinkStats;
+
+    let mut base = DisplayLinkStats::default();
+    base.record_watchdog_rebuild();
+    base.record_tick_sample(true, 350, 1_500, Some(8_333));
+
+    let mut latest = DisplayLinkStats::default();
+    latest.record_watchdog_rebuild();
+    latest.record_watchdog_rebuild();
+    latest.record_tick_sample(true, 220, -700, Some(8_334));
+    latest.record_tick_sample(false, 180, 7_800, None);
+
+    let combined = base.saturating_add(latest);
+    let snap = combined.to_snapshot(9, Duration::from_micros(8_333), Duration::from_micros(8_333));
+    assert_eq!(snap.watchdog_rebuilds, 3);
+    assert_eq!(snap.ca_target_phase_shifts, 2);
+    assert_eq!(snap.last_tick_age_us, 180);
+    assert_eq!(snap.last_raw_lead_us, 7_800);
+    assert_eq!(snap.last_tick_interval_us, 8_334);
+}
+
+#[test]
+fn legacy_watchdog_blocks_cpu_overrun_and_shares_promotion_cooldown() {
+    use super::slots::admit_legacy_watchdog_rebuild;
+    use crate::platform::promotion::{FrameRateRange, ProMotionWatchdog, WATCHDOG_COOLDOWNS, WATCHDOG_WEDGED_TICKS};
+
+    let t0 = crate::time::now();
+    let hw = Duration::from_nanos(1_000_000_000 / 120); // 8.333 ms
+    let p60 = Duration::from_nanos(1_000_000_000 / 60);
+    let r120 = FrameRateRange { minimum: 80.0, maximum: 120.0, preferred: 120.0 };
+    let mut wd = ProMotionWatchdog::new();
+
+    // CPU overrun (`work >= hw_period`) and missing CPU work (`None`) suppress legacy 12-tick
+    // watchdog rebuilds without advancing backoff, matching `ProMotionWatchdog::observe`.
+    let cpu_fast = Some(Duration::from_millis(2));
+    assert!(!admit_legacy_watchdog_rebuild(&mut wd, t0, hw, None, true));
+    assert!(!admit_legacy_watchdog_rebuild(&mut wd, t0, hw, Some(hw), true));
+    assert!(!admit_legacy_watchdog_rebuild(&mut wd, t0, hw, Some(Duration::from_millis(12)), true));
+    assert_eq!(wd.backoff_step(), 0);
+    assert!(!wd.in_cooldown(t0));
+
+    // With a confirmed `< hw_period` CPU sample, an admitted legacy rebuild advances the shared
+    // cooldown clock so neither watchdog can fire again before `WATCHDOG_COOLDOWNS[0]` (1 s).
+    assert!(admit_legacy_watchdog_rebuild(&mut wd, t0, hw, cpu_fast, true));
+    assert_eq!(wd.backoff_step(), 1);
+    assert!(wd.in_cooldown(t0 + WATCHDOG_COOLDOWNS[0] - Duration::from_millis(1)));
+
+    let mid_cooldown = t0 + Duration::from_millis(500);
+    assert!(!admit_legacy_watchdog_rebuild(&mut wd, mid_cooldown, hw, cpu_fast, true));
+    assert!(!admit_legacy_watchdog_rebuild(&mut wd, mid_cooldown, hw, None, true));
+    for _ in 0..WATCHDOG_WEDGED_TICKS {
+        assert!(!wd.observe(mid_cooldown, true, Some(r120), hw, Some(p60), cpu_fast, false));
+    }
+
+    // Once cooldown expires, a `ProMotionWatchdog` rebuild arms the 2 s tier, which also blocks
+    // the legacy watchdog until 2 s elapses; missing CPU work still cannot trigger it afterward.
+    let t1 = t0 + WATCHDOG_COOLDOWNS[0];
+    assert!(wd.observe(t1, true, Some(r120), hw, Some(p60), cpu_fast, false));
+    assert_eq!(wd.backoff_step(), 2);
+    assert!(!admit_legacy_watchdog_rebuild(
+        &mut wd,
+        t1 + WATCHDOG_COOLDOWNS[1] - Duration::from_millis(1),
+        hw,
+        cpu_fast,
+        true,
+    ));
+    assert!(!admit_legacy_watchdog_rebuild(&mut wd, t1 + WATCHDOG_COOLDOWNS[1], hw, None, true));
+    assert!(admit_legacy_watchdog_rebuild(&mut wd, t1 + WATCHDOG_COOLDOWNS[1], hw, cpu_fast, true));
+    assert_eq!(wd.backoff_step(), 3);
+}
+
+#[test]
+fn resolve_ca_tick_exact_16_period_boundary_and_ancient_phase_alignment() {
+    use crate::platform::promotion::resolve_ca_tick;
+
+    // Use exact binary-representable period `1/128 s` (`7_812_500 ns`, `min_lead = 1_953_125 ns`,
+    // `16 * hw = 0.125 s`) so exact 16-period boundary has zero IEEE-754 rounding ambiguity.
+    let hw = Duration::from_nanos(7_812_500);
+    let hw_secs = hw.as_secs_f64();
+    let min_lead = hw / 4;
+    let min_lead_secs = min_lead.as_secs_f64();
+    let t0 = crate::time::now();
+    let media_now = 512.0_f64;
+    let raw_fired = (media_now - 0.000_2).to_bits();
+
+    // Exact `deficit == 16 * hw_secs` advances 16 periods (not 17), landing on `min_lead`.
+    let raw_16 = media_now + min_lead_secs - 16.0 * hw_secs;
+    let mut phase_shift = false;
+    let res_16 = resolve_ca_tick(t0, media_now, raw_16.to_bits(), raw_fired, hw, false, false, &mut phase_shift);
+    assert!(res_16.phase_shifted && !res_16.stale);
+    assert_eq!(res_16.target.unwrap().saturating_duration_since(t0), min_lead);
+
+    // Just past 16 periods (`deficit = 16 * hw + 1 ms`) stays VSync-phase-aligned (17 periods from
+    // `raw_16_plus`, landing on `min_lead + hw - 1 ms`).
+    let raw_16_plus = raw_16 - 0.001;
+    let res_17 = resolve_ca_tick(t0, media_now, raw_16_plus.to_bits(), raw_fired, hw, false, false, &mut phase_shift);
+    assert!(res_17.phase_shifted && !res_17.stale);
+    let expected_17 = min_lead + hw - Duration::from_millis(1);
+    assert!(res_17.target.unwrap().saturating_duration_since(t0).abs_diff(expected_17) <= Duration::from_micros(1));
+
+    // Ancient finite timestamp (> 1,280 periods behind) preserves VSync phase alignment across ticks.
+    let raw_anc_0 = media_now - 10.0 - 0.003;
+    let raw_anc_1 = (media_now + hw_secs) - 10.0 - 0.003;
+    let anc_0 = resolve_ca_tick(t0, media_now, raw_anc_0.to_bits(), raw_fired, hw, false, false, &mut phase_shift);
+    let anc_1 = resolve_ca_tick(
+        t0 + hw,
+        media_now + hw_secs,
+        raw_anc_1.to_bits(),
+        (media_now + hw_secs - 0.000_2).to_bits(),
+        hw,
+        false,
+        false,
+        &mut phase_shift,
+    );
+    assert!(anc_0.phase_shifted && !anc_0.stale && anc_1.phase_shifted && !anc_1.stale);
+    let lead_0 = anc_0.target.unwrap().saturating_duration_since(t0);
+    assert!(lead_0 >= min_lead && lead_0 <= min_lead + hw);
+    let step_dt = anc_1.target.unwrap().saturating_duration_since(anc_0.target.unwrap());
+    assert!(step_dt.abs_diff(hw) <= Duration::from_micros(1));
+
+    // Real 120 Hz period at both short (`1000.0 s`) and 28-day (`2_419_200.0 s`) macOS uptimes:
+    // exact 16-period deficit advances 16 periods (not 17) while `deficit == 0.0` still advances 1.
+    let hw120 = Duration::from_nanos(1_000_000_000 / 120);
+    let hw120_secs = hw120.as_secs_f64();
+    let min120 = hw120 / 4;
+    let min120_secs = min120.as_secs_f64();
+    for m_now in [1_000.0_f64, 2_419_200.0_f64] {
+        let fired = (m_now - 0.000_2).to_bits();
+        let raw120_16 = m_now + min120_secs - 16.0 * hw120_secs;
+        let mut ps120 = false;
+        let r120_16 = resolve_ca_tick(t0, m_now, raw120_16.to_bits(), fired, hw120, false, false, &mut ps120);
+        assert!(r120_16.phase_shifted && !r120_16.stale);
+        assert!(r120_16.target.unwrap().saturating_duration_since(t0).abs_diff(min120) <= Duration::from_micros(1));
+
+        let raw120_zero = m_now + min120_secs;
+        let r120_0 = resolve_ca_tick(t0, m_now, raw120_zero.to_bits(), fired, hw120, false, false, &mut ps120);
+        assert!(r120_0.phase_shifted && !r120_0.stale);
+        assert!(
+            r120_0.target.unwrap().saturating_duration_since(t0).abs_diff(min120 + hw120)
+                <= Duration::from_micros(1)
+        );
+    }
 }

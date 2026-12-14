@@ -148,6 +148,11 @@ impl WindowGpuTelemetry {
             snap.display_link_skips_target_gap = dl.display_link_skips_target_gap;
             snap.display_link_skips_drain = dl.display_link_skips_drain;
             snap.transactional_presents = dl.transactional_presents;
+            snap.watchdog_rebuilds = dl.watchdog_rebuilds;
+            snap.ca_target_phase_shifts = dl.ca_target_phase_shifts;
+            snap.last_tick_age_us = dl.last_tick_age_us;
+            snap.last_raw_lead_us = dl.last_raw_lead_us;
+            snap.last_tick_interval_us = dl.last_tick_interval_us;
             snap.drain_floor_us = dl.drain.drain_floor_us;
             snap.drain_plateau_us = dl.drain.drain_plateau_us;
             snap.drain_last_pre_skip_lag_us = dl.drain.drain_last_pre_skip_lag_us;

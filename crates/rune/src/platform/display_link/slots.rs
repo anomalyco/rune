@@ -6,13 +6,14 @@ use std::time::Duration;
 use winit::window::Window;
 
 use super::backend::{NativeBackend, resolve_tick};
-use super::{DisplayLink, Opportunity};
+use super::stats::duration_us_u32;
+use super::{DisplayLink, LastClaim, Opportunity};
 use crate::platform::display_link_machine::{
     LinkEffect, PROMOTION_WATCHDOG_DEGRADED_PERIOD_NS, PROMOTION_WATCHDOG_DEGRADED_TICKS,
     PromotionWatchdog, PromotionWatchdogEffect, PromotionWatchdogEvent, power_poll_due,
-    step_promotion_watchdog, tick_is_fresh_for_scroll,
+    step_promotion_watchdog,
 };
-use crate::platform::promotion::ca_actual_period_ns;
+use crate::platform::promotion::{ProMotionWatchdog, ca_actual_period_ns};
 use crate::time::Instant;
 
 impl DisplayLink {
@@ -95,6 +96,7 @@ impl DisplayLink {
             return Opportunity::Now;
         }
         if rebuild_link {
+            pacing.stats.record_watchdog_rebuild();
             let rebuild_ok = pacing.rebuild_inner(window, false);
             if !rebuild_ok {
                 let _ = pacing.core.take_urgent();
@@ -138,44 +140,47 @@ impl DisplayLink {
         self.sync_period();
         for effect in self.core.start() {
             match effect {
-                LinkEffect::StartLink => match self.backend.as_ref().map(NativeBackend::is_ca) {
-                    Some(true) => {
-                        self.callback.arm_active();
-                        // Refresh power/thermal (when due) and sync CAFrameRateRange BEFORE
-                        // unpausing so the very first tick fires at the right cadence.
-                        let now = crate::time::now();
-                        if power_poll_due(self.last_power_check, now) {
-                            self.refresh_power_state(now);
-                        } else {
-                            self.sync_promotion(now);
+                LinkEffect::StartLink => {
+                    self.ca_phase_shift = false;
+                    match self.backend.as_ref().map(NativeBackend::is_ca) {
+                        Some(true) => {
+                            self.callback.arm_active();
+                            // Refresh power/thermal (when due) and sync CAFrameRateRange BEFORE
+                            // unpausing so the very first tick fires at the right cadence.
+                            let now = crate::time::now();
+                            if power_poll_due(self.last_power_check, now) {
+                                self.refresh_power_state(now);
+                            } else {
+                                self.sync_promotion(now);
+                            }
+                            self.prev_watchdog_tick = None;
+                            if let Some(backend) = &mut self.backend {
+                                backend.unpause_ca();
+                            }
+                            self.wake_signal.set_hw_running(true);
+                            self.wake_signal.set_active(true);
                         }
-                        self.prev_watchdog_tick = None;
-                        if let Some(backend) = &mut self.backend {
-                            backend.unpause_ca();
+                        Some(false) => {
+                            self.callback.arm_active();
+                            let status = self
+                                .backend
+                                .as_ref()
+                                .and_then(NativeBackend::start_cv)
+                                .unwrap_or(-1);
+                            if status != 0 {
+                                self.record_attachment_failure("start", status);
+                                return false;
+                            }
+                            self.wake_signal.set_hw_running(true);
+                            self.wake_signal.set_active(true);
+                            self.refresh_power_state(crate::time::now());
                         }
-                        self.wake_signal.set_hw_running(true);
-                        self.wake_signal.set_active(true);
-                    }
-                    Some(false) => {
-                        self.callback.arm_active();
-                        let status = self
-                            .backend
-                            .as_ref()
-                            .and_then(NativeBackend::start_cv)
-                            .unwrap_or(-1);
-                        if status != 0 {
-                            self.record_attachment_failure("start", status);
+                        None => {
+                            self.record_attachment_failure("start", -1);
                             return false;
                         }
-                        self.wake_signal.set_hw_running(true);
-                        self.wake_signal.set_active(true);
-                        self.refresh_power_state(crate::time::now());
                     }
-                    None => {
-                        self.record_attachment_failure("start", -1);
-                        return false;
-                    }
-                },
+                }
                 LinkEffect::ResumeActive => {
                     self.callback.arm_active();
                     self.wake_signal.set_active(true);
@@ -298,6 +303,7 @@ impl DisplayLink {
             .is_some()
             .then(|| self.callback.take_actual_period_ns())
             .flatten();
+        let target_lagged = consumed.is_some() && self.callback.take_target_lagged();
         let reclaimed_interval = self.unclaimed_tick_interval.take();
         let claimed_interval = if let Some((seq, _)) = consumed {
             actual_period_ns
@@ -314,23 +320,38 @@ impl DisplayLink {
         self.sync_period();
         let precise_scroll = self.core.is_precise_scrolling(now);
         let hw_period = self.core.hw_period();
-        let (tick, stale_tick) = resolve_tick(
+        let prev_phase_shift = self.ca_phase_shift;
+        let resolved = resolve_tick(
             self.backend.as_ref(),
             now,
             raw_target,
             raw_fired,
             self.callback.host_frequency,
-            |age, lead| {
-                tick_is_fresh_for_scroll(age, lead, hw_period, was_coasting, precise_scroll)
-            },
+            hw_period,
+            was_coasting,
+            precise_scroll,
+            &mut self.ca_phase_shift,
         );
+        if raw_target != 0 {
+            self.stats.record_tick_sample(
+                resolved.phase_shifted,
+                resolved.tick_age_us,
+                resolved.raw_lead_us,
+                claimed_interval.map(duration_us_u32),
+            );
+        }
         let rollback = self.core.rollback_snapshot();
         let (opportunity, skip) = match slot_retry {
-            Some((retry_target, retry_urgent)) => {
-                self.core
-                    .claim_slot_retry(tick, stale_tick, now, retry_target, retry_urgent)
-            }
-            None => self.core.claim_with_skip(tick, stale_tick, now),
+            Some((retry_target, retry_urgent)) => self.core.claim_slot_retry(
+                resolved.target,
+                resolved.stale,
+                now,
+                retry_target,
+                retry_urgent,
+            ),
+            None => self
+                .core
+                .claim_with_skip(resolved.target, resolved.stale, now),
         };
         self.stats.record_claim(
             opportunity,
@@ -338,8 +359,19 @@ impl DisplayLink {
             had_slot_retry,
             crate::frame::stage::obs_active(),
         );
+        let (watchdog_cpu_work, consumed_cpu_work) = if consumed.is_some() {
+            take_watchdog_cpu_work(&mut self.last_cpu_work, opportunity)
+        } else {
+            (None, None)
+        };
         if let Some(claimed_target) = opportunity.target() {
-            self.last_claim = Some((rollback, consumed, claimed_interval));
+            self.last_claim = Some(LastClaim {
+                rollback,
+                consumed,
+                claimed_interval,
+                ca_phase_shift: prev_phase_shift,
+                consumed_cpu_work,
+            });
             if claimed_target.is_some() {
                 if consumed.is_some() {
                     self.last_tick_interval = claimed_interval;
@@ -357,21 +389,26 @@ impl DisplayLink {
             crate::frame::live_log::pacing_skip(reason);
         }
         let desired = self.sync_promotion(now);
-        let mut rebuild_link =
+        let legacy_rebuild =
             self.observe_promotion_watchdog(now, raw_target, raw_fired, consumed);
-        if consumed.is_some() {
-            let last_cpu_work = self.last_cpu_work.take();
-            if self.cadence_watchdog.observe(
+        let cadence_rebuild = consumed.is_some()
+            && self.cadence_watchdog.observe(
                 now,
                 self.backend.as_ref().is_some_and(NativeBackend::is_ca) && self.core.paced(),
                 desired,
                 hw_period,
                 actual_period_ns.map(Duration::from_nanos),
-                last_cpu_work,
-            ) {
-                rebuild_link = true;
-            }
-        }
+                watchdog_cpu_work,
+                target_lagged,
+            );
+        let rebuild_link = cadence_rebuild
+            || admit_legacy_watchdog_rebuild(
+                &mut self.cadence_watchdog,
+                now,
+                hw_period,
+                watchdog_cpu_work,
+                legacy_rebuild,
+            );
         (opportunity, rebuild_link)
     }
 
@@ -379,11 +416,17 @@ impl DisplayLink {
     /// no visual change and skipped acquiring/presenting a drawable.
     pub(crate) fn unclaim(&mut self) {
         self.last_tick_interval = None;
-        if let Some((rollback, consumed, claimed_interval)) = self.last_claim.take() {
-            self.core.unclaim(rollback);
-            if let Some((seq, prev)) = consumed {
+        if let Some(claim) = self.last_claim.take() {
+            self.core.unclaim(claim.rollback);
+            restore_unclaimed_pacing_state(
+                &mut self.ca_phase_shift,
+                &mut self.last_cpu_work,
+                claim.ca_phase_shift,
+                claim.consumed_cpu_work,
+            );
+            if let Some((seq, prev)) = claim.consumed {
                 self.callback.unconsume(seq, prev);
-                self.unclaimed_tick_interval = claimed_interval.map(|d| (seq, d));
+                self.unclaimed_tick_interval = claim.claimed_interval.map(|d| (seq, d));
             }
             self.stats.record_unclaim();
         }
@@ -399,6 +442,7 @@ impl DisplayLink {
     pub(crate) fn coast(&mut self) {
         self.last_claim = None;
         self.last_cpu_work = None;
+        self.ca_phase_shift = false;
         self.last_tick_interval = None;
         self.cadence_watchdog.reset_streak();
         self.sync_period();
@@ -448,6 +492,7 @@ impl DisplayLink {
         self.last_claim = None;
         self.prev_watchdog_tick = None;
         self.last_cpu_work = None;
+        self.ca_phase_shift = false;
         self.last_tick_interval = None;
         self.unclaimed_tick_interval = None;
         self.cadence_watchdog.reset_streak();
@@ -462,6 +507,55 @@ impl DisplayLink {
             backend.clear_cv_promotion();
         }
     }
+}
+
+/// Selects the prior-frame CPU work passed to `ProMotionWatchdog::observe` on a consumed tick.
+/// Consumes `last_cpu_work` only when `opportunity` admits a frame (`target().is_some()`), and
+/// passes it by copy on `Opportunity::Wait` so skipped ticks never wipe the prior CPU sample.
+pub(super) fn take_watchdog_cpu_work(
+    last_cpu_work: &mut Option<Duration>,
+    opportunity: Opportunity,
+) -> (Option<Duration>, Option<Duration>) {
+    if opportunity.target().is_some() {
+        let taken = last_cpu_work.take();
+        (taken, taken)
+    } else {
+        (*last_cpu_work, None)
+    }
+}
+
+/// Restores `ca_phase_shift` and any consumed `last_cpu_work` sample when `unclaim()` rolls back
+/// an unchanged quiet display tick.
+pub(super) fn restore_unclaimed_pacing_state(
+    ca_phase_shift: &mut bool,
+    last_cpu_work: &mut Option<Duration>,
+    saved_phase_shift: bool,
+    consumed_cpu_work: Option<Duration>,
+) {
+    *ca_phase_shift = saved_phase_shift;
+    if last_cpu_work.is_none() {
+        *last_cpu_work = consumed_cpu_work;
+    }
+}
+
+/// Gates a legacy 12-tick `PromotionWatchdog` rebuild against CPU overrun and the shared
+/// `ProMotionWatchdog` exponential cooldown, feeding any admitted rebuild back into the shared
+/// backoff clock so neither watchdog can bypass cooldown.
+pub(super) fn admit_legacy_watchdog_rebuild(
+    cadence_watchdog: &mut ProMotionWatchdog,
+    now: Instant,
+    hw_period: Duration,
+    cpu_work: Option<Duration>,
+    legacy_requested: bool,
+) -> bool {
+    if !legacy_requested {
+        return false;
+    }
+    if !cpu_work.is_some_and(|work| work < hw_period) || cadence_watchdog.in_cooldown(now) {
+        return false;
+    }
+    cadence_watchdog.note_rebuild(now);
+    true
 }
 
 /// Resolves the admitted frame opportunity after a watchdog-triggered `DisplayLink::rebuild`.

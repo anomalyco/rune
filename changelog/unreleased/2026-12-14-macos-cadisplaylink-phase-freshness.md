@@ -1,0 +1,1 @@
+- Fix macOS 120 Hz ProMotion trackpad scrolling dropping to 40–60 fps by making `CADisplayLink` freshness phase-invariant with hysteretic VSync-grid target projection, preserving `ProMotionWatchdog` CPU measurements across skipped/unpaced frames with lagged-target self-healing, and adding pacing diagnostics telemetry.

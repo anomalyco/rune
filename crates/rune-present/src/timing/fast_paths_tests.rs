@@ -78,3 +78,42 @@ fn pacing_snapshot_monotonicity_and_delta_preserve_drain_gauges_and_diff_counter
         assert!(bad.checked_delta_since(&before).is_none());
     }
 }
+
+#[test]
+fn pacing_snapshot_tracks_watchdog_phase_shifts_and_signed_tick_gauges() {
+    let mut before = PacingFastPathSnapshot::new().with_producer(11);
+    before.watchdog_rebuilds = 1;
+    before.ca_target_phase_shifts = 4;
+    before.last_tick_age_us = 950;
+    before.last_raw_lead_us = 1_500;
+    before.last_tick_interval_us = 16_667;
+
+    // Decreasing gauges (including negative `last_raw_lead_us`) preserves monotonicity while
+    // cumulative counters diff cleanly.
+    let mut after = before;
+    after.watchdog_rebuilds += 2;
+    after.ca_target_phase_shifts += 5;
+    after.last_tick_age_us = 210;
+    after.last_raw_lead_us = -700;
+    after.last_tick_interval_us = 8_333;
+
+    assert!(after.is_monotonic_from(&before));
+    let delta = after.checked_delta_since(&before).unwrap();
+    assert_eq!(delta.watchdog_rebuilds, 2);
+    assert_eq!(delta.ca_target_phase_shifts, 5);
+    assert_eq!(delta.last_tick_age_us, 210);
+    assert_eq!(delta.last_raw_lead_us, -700);
+    assert_eq!(delta.last_tick_interval_us, 8_333);
+
+    // Regressing either monotonic counter invalidates continuity.
+    let regressions: [fn(&mut PacingFastPathSnapshot); 2] = [
+        |s| s.watchdog_rebuilds -= 3,
+        |s| s.ca_target_phase_shifts -= 6,
+    ];
+    for regress in regressions {
+        let mut bad = after;
+        regress(&mut bad);
+        assert!(!bad.is_monotonic_from(&before));
+        assert!(bad.checked_delta_since(&before).is_none());
+    }
+}
