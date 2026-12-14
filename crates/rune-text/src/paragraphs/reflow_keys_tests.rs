@@ -632,3 +632,47 @@ fn code_blocks_line_widgets_indents_and_alignment_reflow_without_next_starts_vec
         }
     }
 }
+
+#[test]
+fn prepending_crlf_to_blank_note_during_resize_matches_keys_in_o_mid() {
+    const BLANK_LINES: usize = 10_000;
+    let style = TextStyle::new(14.0, 400.0).lh(20.0);
+    let scale = 1.0;
+    let doc0 = "\n".repeat(BLANK_LINES);
+    let doc1 = format!("\r\n{doc0}");
+    let spec0 = editor_input(&doc0, &[], style);
+    let spec1 = editor_input(&doc1, &[], style);
+    let cold1 = cold_raw(&spec1, true, scale, Some(260.0), Alignment::Start);
+    let cold2 = cold_raw(&spec0, true, scale, Some(320.0), Alignment::Start);
+
+    for use_owned in [false, true] {
+        let mode = if use_owned { "owned" } else { "borrowed" };
+        let mut ts = local_text_system();
+        let TextLayout::Paragraphs(pl0) = ts.layout_text(&spec0, true, scale, Some(420.0), Alignment::Start, None) else {
+            panic!("{mode}: expected initial blank ParagraphLayout");
+        };
+        assert_eq!(pl0.paragraphs.len(), BLANK_LINES + 1);
+
+        // Prepend `\r\n` during resize (`n > old.len()`, 10,000 identical retained tail records).
+        let _ = layout::take_staged_found_stats();
+        let _ = layout::take_match_key_cmps();
+        let pl1 = relayout(&mut ts, &spec1, true, scale, Some(260.0), Alignment::Start, pl0, use_owned, &format!("{mode}/prepend-crlf"));
+        let (staged_len, staged_cap) = layout::take_staged_found_stats();
+        let key_cmps = layout::take_match_key_cmps();
+        assert!(staged_len <= 16, "{mode}/prepend-crlf: staged_len ({staged_len}) must stay O(|mid|) <= 16");
+        assert!(staged_cap <= 16, "{mode}/prepend-crlf: staged_cap ({staged_cap}) must stay <= 16");
+        assert!(key_cmps <= 16, "{mode}/prepend-crlf: key_cmps ({key_cmps}) must stay O(|mid|) <= 16, not O(N)");
+        assert_prefill_parity(&pl1, &cold1, &format!("{mode}/prepend-crlf"));
+
+        // Delete leading `\r\n` during follow-up resize (`n < old.len()`, 10,000 retained tail records).
+        let _ = layout::take_staged_found_stats();
+        let _ = layout::take_match_key_cmps();
+        let pl2 = relayout(&mut ts, &spec0, true, scale, Some(320.0), Alignment::Start, pl1, use_owned, &format!("{mode}/delete-crlf"));
+        let (staged_len, staged_cap) = layout::take_staged_found_stats();
+        let key_cmps = layout::take_match_key_cmps();
+        assert!(staged_len <= 16, "{mode}/delete-crlf: staged_len ({staged_len}) must stay O(|mid|) <= 16");
+        assert!(staged_cap <= 16, "{mode}/delete-crlf: staged_cap ({staged_cap}) must stay <= 16");
+        assert!(key_cmps <= 16, "{mode}/delete-crlf: key_cmps ({key_cmps}) must stay O(|mid|) <= 16, not O(N)");
+        assert_prefill_parity(&pl2, &cold2, &format!("{mode}/delete-crlf"));
+    }
+}

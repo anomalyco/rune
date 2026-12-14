@@ -18,6 +18,7 @@ pub(crate) fn clear_paragraph_scratch() {
 thread_local! {
     static REBREAK_RUN_RESCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static STAGED_FOUND_STATS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+    static MATCH_KEY_CMPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[inline]
@@ -43,6 +44,17 @@ fn note_staged_found(_len: usize, _cap: usize) {
 #[cfg(test)]
 pub(super) fn take_staged_found_stats() -> (usize, usize) {
     STAGED_FOUND_STATS.with(|c| c.replace((0, 0)))
+}
+
+#[inline]
+fn note_match_key_cmp() {
+    #[cfg(test)]
+    MATCH_KEY_CMPS.with(|c| c.set(c.get().saturating_add(1)));
+}
+
+#[cfg(test)]
+pub(super) fn take_match_key_cmps() -> usize {
+    MATCH_KEY_CMPS.with(|c| c.replace(0))
 }
 
 enum PrevLayout<'a> {
@@ -351,33 +363,31 @@ impl TextSystem {
             }
         };
         note_staged_found(mid.len(), mid.capacity());
-        // What the edit left alone: the paragraphs before it, and those after it.
+        // What the edit left alone: `head` and `tail` are retained directly from `old`, so only
+        // `mid` is matched against the replaced `old_mid` slice in O(min(|mid|, |old_mid|)).
         let n = head.len() + mid.len() + tail.len();
-        let mid_before = mid.iter().zip(&old[head.len()..]).take_while(|(f, o)| f.3 == o.key).count();
-        let tail_before = if mid_before == mid.len() {
-            let old_after_mid = &old[head.len() + mid_before..];
-            if tail.len() == old_after_mid.len() {
-                tail.len()
-            } else {
-                tail.iter().zip(old_after_mid).take_while(|(t, o)| t.key == o.key).count()
-            }
-        } else {
-            0
-        };
-        let before = head.len() + mid_before + tail_before;
-        let tail_after = tail.len().min(n - before).min(old.len() - before);
-        let mid_after = if tail_after == tail.len() && before < head.len() + mid.len() {
-            mid[mid_before..]
-                .iter()
-                .rev()
-                .zip(old[before..old.len() - tail_after].iter().rev())
-                .take_while(|(f, o)| f.3 == o.key)
-                .count()
-        } else {
-            0
-        };
-        let after = tail_after + mid_after;
-        for superseded in &old[before..old.len().saturating_sub(after)] {
+        let old_tail_start = old.len() - tail.len();
+        let old_mid = &old[head.len()..old_tail_start];
+        let mid_before = mid
+            .iter()
+            .zip(old_mid)
+            .take_while(|(f, o)| {
+                note_match_key_cmp();
+                f.3 == o.key
+            })
+            .count();
+        let mid_after = mid[mid_before..]
+            .iter()
+            .rev()
+            .zip(old_mid[mid_before..].iter().rev())
+            .take_while(|(f, o)| {
+                note_match_key_cmp();
+                f.3 == o.key
+            })
+            .count();
+        let before = head.len() + mid_before;
+        let after = tail.len() + mid_after;
+        for superseded in &old[before..old.len() - after] {
             if superseded.start < superseded.end {
                 self.glyph_cache.retire_superseded(&superseded.layout);
             }
