@@ -23,6 +23,7 @@ use wgpu::custom::*;
 
 use crate::lazy_init::{LazyInit, SubresourceRange};
 use super::format::{compact_pixel_format, try_pixel_format, try_view_pixel_format};
+use super::shader::debug_stub;
 use super::store::Store;
 use super::submit::TextureUses;
 use super::{Obj, Owner, Shared, send_sync};
@@ -36,14 +37,12 @@ pub(crate) struct BufferRaw {
     live: Arc<AtomicIsize>,
 }
 
-#[derive(Debug)]
 pub(crate) struct MetalBuffer {
     pub(super) store: Arc<Store>,
     pub(super) shared: Arc<Shared>,
     pub(super) usage: wgpu::BufferUsages,
 }
 
-#[derive(Debug)]
 pub(crate) enum MappedRange {
     Live {
         at: NonNull<u8>,
@@ -90,7 +89,6 @@ pub(crate) struct TextureRaw {
     pub(super) live: Option<Live>,
 }
 
-#[derive(Debug)]
 pub(crate) struct MetalTexture {
     pub(super) raw: Arc<TextureRaw>,
     pub(super) shared: Option<Arc<Shared>>,
@@ -120,7 +118,6 @@ pub(crate) struct ViewRaw {
     pub(super) owner: Option<Owner>,
 }
 
-#[derive(Debug)]
 pub(crate) struct MetalView {
     pub(super) raw: Arc<ViewRaw>,
     shared: Option<Arc<Shared>>,
@@ -134,12 +131,12 @@ pub(crate) struct SamplerRaw {
     pub(super) supports_argument_buffers: bool,
 }
 
-#[derive(Debug)]
 pub(crate) struct MetalSampler {
     pub(super) raw: Arc<SamplerRaw>,
 }
 
 send_sync!(BufferRaw, MappedRange, TextureRaw, ViewRaw, SamplerRaw);
+debug_stub!(MetalBuffer, MappedRange, MetalTexture, MetalView, MetalSampler);
 
 /// Counts one live resource of a kind, for `Device::get_internal_counters`, until dropped.
 #[derive(Debug)]

@@ -472,9 +472,7 @@ fn metal_layer_hook_attaches_to_offscreen_metal_surface_and_tracks_acquired_draw
 
     // SAFETY: layer is a live CAMetalLayer retained for the surface's lifetime.
     let surface = unsafe {
-        gpu.instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(
-            Retained::as_ptr(&layer) as *mut std::ffi::c_void,
-        ))
+        crate::gpu::create_metal_surface_from_layer(&gpu.instance, Retained::as_ptr(&layer).cast_mut().cast())
     }
     .expect("create off-screen CAMetalLayer surface");
 

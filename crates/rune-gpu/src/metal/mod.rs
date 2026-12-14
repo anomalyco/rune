@@ -122,7 +122,7 @@ mod store;
 #[cfg(test)]
 mod store_tests;
 mod submit;
-mod surface;
+pub(crate) mod surface;
 #[cfg(all(test, target_os = "macos"))]
 mod surface_tests;
 #[cfg(test)]

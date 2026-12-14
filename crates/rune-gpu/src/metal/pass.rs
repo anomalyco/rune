@@ -150,7 +150,6 @@ impl PassBindState {
     }
 }
 
-#[derive(Debug)]
 pub(crate) struct MetalPass {
     rec: Arc<Mutex<Rec>>,
     /// `None` when any attachment/query set was invalid or Metal returned `nil` for the encoder.
@@ -174,6 +173,7 @@ pub(crate) struct MetalPass {
     occlusion: Option<Box<OcclusionTracker>>,
 }
 send_sync!(MetalPass);
+super::shader::debug_stub!(MetalPass);
 
 #[inline]
 pub(super) fn note_vertex_slot_clobber(metal_slot: usize, vertex_clobbered: &mut u8) {

@@ -48,7 +48,6 @@ pub(super) mod fault {
 
 /// The device, its one queue, the event every command buffer signals on completion, and the
 /// submission state behind it.
-#[derive(Debug)]
 pub(crate) struct Shared {
     pub(super) device: Obj<dyn MTLDevice>,
     pub(super) queue: Obj<dyn MTLCommandQueue>,
@@ -452,12 +451,12 @@ impl Shared {
     }
 }
 
-#[derive(Debug)]
 pub(crate) struct MetalDevice {
     pub(crate) shared: Arc<Shared>,
     features: wgpu::Features,
     limits: wgpu::Limits,
 }
+super::shader::debug_stub!(Shared, MetalDevice);
 
 fn device_class_responds_to(device: &ProtocolObject<dyn MTLDevice>, sel: Sel) -> bool {
     AnyObject::class(device.as_ref()).responds_to(sel)

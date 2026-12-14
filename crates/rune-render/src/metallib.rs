@@ -26,7 +26,7 @@
 
 include!("uber/metallib_hash.rs");
 
-#[cfg(any(any(test, feature = "test-hooks"), target_os = "macos"))]
+#[cfg(any(any(test, feature = "test-hooks"), all(target_os = "macos", feature = "wgpu-metal-fallback")))]
 pub const UBER_METALLIB: &[u8] = include_bytes!("shaders/uber.metallib");
 #[cfg(all(target_os = "macos", feature = "metal-backend"))]
 pub const UBER_NATIVE_METALLIB: &[u8] = include_bytes!("shaders/uber_native.metallib");
@@ -312,7 +312,10 @@ fn uber_metallib(device: &wgpu::Device) -> &'static [u8] {
     if native(device) { return UBER_NATIVE_METALLIB; }
     #[cfg(not(feature = "metal-backend"))]
     let _ = device;
-    UBER_METALLIB
+    #[cfg(any(any(test, feature = "test-hooks"), feature = "wgpu-metal-fallback"))]
+    { UBER_METALLIB }
+    #[cfg(not(any(any(test, feature = "test-hooks"), feature = "wgpu-metal-fallback")))]
+    { &[] }
 }
 
 /// Whether the libraries were built for this build's uber layout.
@@ -342,7 +345,7 @@ pub fn try_uber_metallib<T>(
     if !native(device) && !device.features().contains(wgpu::Features::PASSTHROUGH_SHADERS) {
         return None;
     }
-    if metallib != uber_metallib(device) || !ABI_MATCHES {
+    if metallib.is_empty() || metallib != uber_metallib(device) || !ABI_MATCHES {
         emit_metallib_fallback("uber.metallib does not match this build's layout; compiling uber shader from WGSL");
         return None;
     }

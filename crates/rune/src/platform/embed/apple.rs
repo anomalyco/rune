@@ -16,7 +16,18 @@ static SHARED_GPU: OnceLock<Result<Arc<Gpu>, String>> = OnceLock::new();
 
 fn shared_gpu() -> Result<Arc<Gpu>, String> {
     SHARED_GPU
-        .get_or_init(|| Gpu::try_for_display(Gpu::instance(), wgpu::Features::empty()).map(Arc::new))
+        .get_or_init(|| {
+            #[cfg(all(target_vendor = "apple", not(feature = "metal-backend"), not(feature = "wgpu-metal-fallback")))]
+            {
+                return Err("no Apple GPU backend is enabled (enable Rune's `metal-backend` or `wgpu-metal-fallback` feature)".into());
+            }
+            #[cfg(all(target_vendor = "apple", feature = "metal-backend", not(feature = "wgpu-metal-fallback")))]
+            if !crate::gpu::metal::enabled() {
+                return Err("GpuBackend::Wgpu requires Rune's `wgpu-metal-fallback` feature on Apple targets".into());
+            }
+            #[cfg(any(not(target_vendor = "apple"), feature = "metal-backend", feature = "wgpu-metal-fallback"))]
+            Gpu::try_for_display(Gpu::instance(), wgpu::Features::empty()).map(Arc::new)
+        })
         .clone()
 }
 
@@ -76,11 +87,8 @@ impl LayerHostCore {
         }
         let gpu = shared_gpu().map_err(EmbedError::Surface)?;
         // SAFETY: caller guarantees non-null `layer` is a valid `CAMetalLayer` outliving this surface on an allowed thread.
-        let surface = unsafe {
-            gpu.instance
-                .create_surface_unsafe(wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(layer))
-                .map_err(|e| EmbedError::Surface(format!("create_surface_unsafe: {e}")))?
-        };
+        let surface = unsafe { crate::gpu::create_metal_surface_from_layer(&gpu.instance, layer) }
+            .map_err(EmbedError::Surface)?;
         Self::from_gpu_and_surface(
             gpu, surface, viewport, scale, wide_color, wide_color_blend, wide_color_depth, transparent, frame_latency,
         )
@@ -99,12 +107,7 @@ impl LayerHostCore {
         // Drop any previous swapchain before creating a new surface.
         self.detach_surface();
         // SAFETY: caller guarantees non-null `layer` is a valid `CAMetalLayer` outliving this surface.
-        let surface = unsafe {
-            self.gpu
-                .instance
-                .create_surface_unsafe(wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(layer))
-                .map_err(|e| format!("create_surface_unsafe: {e}"))?
-        };
+        let surface = unsafe { crate::gpu::create_metal_surface_from_layer(&self.gpu.instance, layer) }?;
         self.attach_surface(rt, surface, viewport, scale, "CAMetalLayer has no supported wgpu surface configuration")
     }
 }
