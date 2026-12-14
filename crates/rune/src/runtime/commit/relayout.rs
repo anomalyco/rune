@@ -35,6 +35,19 @@ pub(super) fn taffy_visits(taffy: &LayoutEngine) -> usize {
     taffy.last_computed_nodes()
 }
 
+/// Cached tree-wide layout scan presence bits for consecutive `CommitKind::Relayout` passes,
+/// stamped with `(stats.rebuilds, stats.remounts, nodes.len())` so any rebuild, remount, or
+/// retained splice invalidates it automatically.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct RelayoutScanCache {
+    pub(super) rebuilds: u64,
+    pub(super) remounts: u64,
+    pub(super) node_count: usize,
+    pub(super) has_aspect_fit: bool,
+    pub(super) has_trailing: bool,
+    pub(super) has_auto_line_widgets: bool,
+}
+
 /// What tells a resize whether the last commit's tree still holds.
 #[derive(Default)]
 pub(in crate::runtime) struct Reuse {
@@ -56,6 +69,9 @@ pub(in crate::runtime) struct Reuse {
     /// Root element's authored `size.height` before `apply_root_sizing` clamped it to the viewport,
     /// preserved for static web export and subsequent `Relayout` passes.
     pub(in crate::runtime) root_authored_height: Option<Dimension>,
+    /// Cached presence of `aspect_fit`, `trailing_last_line`, and auto `line_widgets` across
+    /// consecutive `Relayout` commits on the same tree.
+    pub(super) layout_scan: Option<RelayoutScanCache>,
     #[cfg(test)]
     pub(in crate::runtime) force_full_remount_solve: bool,
     #[cfg(test)]
@@ -369,10 +385,23 @@ impl RuntimeCore {
             let selection = self.selection_by_path();
             let prev_above_fit = self.commit.reuse.above_fit_styles.clone();
             let prev_root_height = self.commit.reuse.root_authored_height;
+            let committed_text_epoch = self.commit.text_epoch;
+            let has_secure_nodes = self.tree.has_secure_nodes;
+            let (rebuilds, remounts, node_count) = (self.stats.rebuilds, self.stats.remounts, self.tree.nodes.len());
+            let prev_scan = self.commit.reuse.layout_scan.filter(|c| {
+                c.rebuilds == rebuilds && c.remounts == remounts && c.node_count == node_count
+            });
             let (m, text) = self.reused_measurement(app, false);
-            return match m.relayout(text, &prev_above_fit, prev_root_height, tx) {
-                Some(measured) => Measured { selection, ..measured },
-                None => { self.refresh_layout_seen(); self.measure(app, tx) }
+            return match m.relayout(text, &prev_above_fit, prev_root_height, committed_text_epoch, has_secure_nodes, prev_scan, tx) {
+                Some((measured, scan)) => {
+                    self.commit.reuse.layout_scan = Some(RelayoutScanCache { rebuilds, remounts, node_count, ..scan });
+                    Measured { selection, ..measured }
+                }
+                None => {
+                    self.commit.reuse.layout_scan = None;
+                    self.refresh_layout_seen();
+                    self.measure(app, tx)
+                }
             };
         }
         if kind == CommitKind::Remount {

@@ -10,7 +10,10 @@ use crate::runtime::commit::text_layout;
 /// Whether `spec` has at least one auto-height line widget.
 #[inline]
 pub(in crate::runtime) fn has_auto_line_widgets(spec: &TextSpec) -> bool {
-    spec.cold.line_widgets.iter().any(|w| w.auto)
+    spec.cold
+        .get()
+        .and_then(|c| c.rare.get())
+        .is_some_and(|r| r.line_widgets.iter().any(|w| w.auto))
 }
 
 /// Whether `idx` sits inside a detached inline/trailing/line-widget child subtree rooted at or
@@ -195,6 +198,9 @@ fn measure_auto_line_widgets_in_range(
     mut released: Option<&mut text_layout::ReleasedTextMap>,
     range: Range<usize>,
 ) -> bool {
+    if range.is_empty() {
+        return false;
+    }
     let mut parents: Vec<usize> = Vec::new();
     for i in range.clone() {
         if nodes[i].text_spec().is_some_and(has_auto_line_widgets)

@@ -197,8 +197,16 @@ fn nth_direct_child(nodes: &[Node], parent_idx: usize, ord: usize) -> Option<(us
 /// (zero-alloc when empty), avoiding a separate temporary parent-index `Vec`.
 fn collect_trailing_parents(nodes: &[Node]) -> Vec<(usize, [f32; 2])> {
     let mut sizes = Vec::new();
+    if nodes.is_empty() {
+        return sizes;
+    }
     for (i, n) in nodes.iter().enumerate() {
-        if n.text_spec().is_some_and(|t| t.cold.trailing_last_line.is_some()) {
+        if n.text_spec().is_some_and(|t| {
+            t.cold
+                .get()
+                .and_then(|c| c.rare.get())
+                .is_some_and(|r| r.trailing_last_line.is_some())
+        }) {
             sizes.push((i, [0.0, 0.0]));
         }
     }
