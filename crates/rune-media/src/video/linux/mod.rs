@@ -8,11 +8,13 @@
 //! or headless decode; missing runtime libraries or plugins fail cleanly with
 //! [`PlayerState::Failed`](super::PlayerState::Failed) and an actionable install hint.
 //!
-//! Live video synchronizes GStreamer decoder ranks to prefer hardware decoders on Rune's active
-//! Vulkan render GPU and negotiates zero-copy `memory:DMABuf` (`DMA_DRM` explicit modifiers +
-//! legacy linear) into [`NativeSurface::push_dmabuf`](crate::NativeSurface::push_dmabuf), retaining
-//! each `GstSample` until GPU read completion and falling back seamlessly to system-memory `NV12` /
-//! `BGRA` / `RGBA` whenever dmabuf import is unavailable. Audio clips (`Player::audio`) use
+//! Live video hooks per-pipeline `autoplug-sort` to prefer hardware decoders on Rune's active
+//! Vulkan render GPU without mutating process-global `GstRegistry` ranks, and negotiates zero-copy
+//! `memory:DMABuf` (`DMA_DRM` explicit modifiers + legacy linear) into
+//! [`NativeSurface::push_dmabuf`](crate::NativeSurface::push_dmabuf), retaining each `GstSample`
+//! until provable GPU read completion (quarantining timed-out reads until `GST_STATE_NULL`) and
+//! downgrading `appsink` to system-memory `NV12` / `BGRA` / `RGBA` via `GST_EVENT_RECONFIGURE`
+//! whenever dmabuf negotiation or import fails. Audio clips (`Player::audio`) use
 //! `fakesink` for video so no video decoder or window is created, and idle players hold zero
 //! worker threads or GStreamer pipelines until drawn, preloaded, or played.
 //!

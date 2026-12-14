@@ -30,17 +30,38 @@ pub(super) fn finish_wait_semaphores(
     if wait_sems.is_empty() && callbacks.is_empty() {
         return;
     }
+    struct PendingCallbacks {
+        callbacks: Vec<OnRead>,
+    }
+    impl PendingCallbacks {
+        fn notify(&mut self, result: &Result<(), String>) {
+            for f in self.callbacks.drain(..) {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(result.clone()))).ok();
+            }
+        }
+    }
+    impl Drop for PendingCallbacks {
+        fn drop(&mut self) {
+            if !self.callbacks.is_empty() {
+                // `ReadWorker::stop()` discarded this queued submission while GPU work may still be
+                // in flight: notify producers with a copy-wait error instead of silently dropping
+                // their callbacks as if the frame had never been submitted.
+                let err = Err("wait for the dmabuf copy: the dmabuf read thread stopped".into());
+                self.notify(&err);
+            }
+        }
+    }
+
     let dev_present = !wait_sems.is_empty();
     let dev = dev_present.then(|| device.clone());
+    let mut pending = PendingCallbacks { callbacks };
     let on_read: OnRead = Box::new(move |result| {
         if let Some(dev) = &dev
             && result.is_ok()
         {
             destroy_semaphores(dev, wait_sems);
         }
-        for f in callbacks {
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(result.clone()))).ok();
-        }
+        pending.notify(&result);
     });
     let has_sems = dev_present;
     if let Err((submission, f)) = reads.send((submission, on_read)) {

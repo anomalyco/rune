@@ -149,3 +149,42 @@ pub(super) fn score_decoder_factory(
         _ => None,
     }
 }
+
+/// Neutral sort score assigned to factories not overridden by [`score_decoder_factory`] (such as
+/// software decoders `avdec_h264` / `dav1ddec`, matching `GST_RANK_PRIMARY = 256`), placing them
+/// strictly between matching-GPU hardware decoders and demoted mismatched-GPU hardware decoders.
+pub(super) const RANK_NEUTRAL: i32 = 256;
+
+/// Whether `gpu` is a recognized NVIDIA, Intel, or AMD render GPU that benefits from per-pipeline
+/// `autoplug-sort` decoder ordering.
+pub(super) fn prefers_custom_decoder_order(gpu: Option<&RenderGpuInfo>) -> bool {
+    matches!(
+        gpu.map(|g| g.vendor_id),
+        Some(PCI_VENDOR_NVIDIA | PCI_VENDOR_INTEL | PCI_VENDOR_AMD)
+    )
+}
+
+/// Computes a stable index permutation ordering `factory_names` from highest to lowest preference
+/// for `gpu`, preserving GStreamer's original rank order among equal-score factories.
+///
+/// Returns `None` when no reordering is needed (unknown/software GPU, fewer than 2 factories, or
+/// already in non-increasing preference order) so `autoplug-sort` can return `NULL` with zero
+/// allocation.
+pub(super) fn sort_decoder_factory_indices(
+    factory_names: &[Option<&str>],
+    gpu: Option<&RenderGpuInfo>,
+) -> Option<Vec<usize>> {
+    if !prefers_custom_decoder_order(gpu) || factory_names.len() < 2 {
+        return None;
+    }
+    let scores: Vec<i32> = factory_names
+        .iter()
+        .map(|name| name.and_then(|n| score_decoder_factory(n, gpu)).unwrap_or(RANK_NEUTRAL))
+        .collect();
+    if scores.windows(2).all(|w| w[0] >= w[1]) {
+        return None;
+    }
+    let mut indices: Vec<usize> = (0..factory_names.len()).collect();
+    indices.sort_by(|&a, &b| scores[b].cmp(&scores[a]));
+    Some(indices)
+}

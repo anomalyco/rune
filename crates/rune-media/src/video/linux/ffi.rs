@@ -9,7 +9,6 @@
 mod dmabuf;
 mod element;
 
-pub(super) use dmabuf::sync_decoder_ranks;
 pub(super) use element::GstElementRef;
 
 use super::abi::{
@@ -18,13 +17,15 @@ use super::abi::{
     take_gerror,
 };
 use super::caps::{
-    DrmFormatCaps, GstPixelFormat, NegotiatedCaps, PlaneLayout, default_plane_layouts,
-    parse_colorimetry, parse_drm_format_caps, parse_framerate, unpack_video_frame,
+    DmabufFallbackAction, DrmFormatCaps, GstPixelFormat, NegotiatedCaps, PlaneLayout,
+    classify_dmabuf_fallback, default_plane_layouts, parse_colorimetry, parse_drm_format_caps,
+    parse_framerate, unpack_video_frame,
 };
-use super::state::{DecodedFrame, format_gst_error, gst_ns_to_secs};
+use super::state::{DecodedFrame, DmabufLifecycle, format_gst_error, gst_ns_to_secs};
 use crate::native_surface::ByteFrame;
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::ptr;
+use std::sync::Arc;
 
 /// High-level bus event parsed from a popped `GstMessage`.
 #[derive(Debug)]
@@ -200,19 +201,46 @@ impl Drop for GstSampleRef {
     }
 }
 
+/// Result of unpacking a live `appsink` `GstSampleRef`.
+pub(super) enum SampleUnpack {
+    /// Successfully unpacked a zero-copy `Dmabuf` or CPU `ByteFrame`.
+    Frame { frame: DecodedFrame, caps: NegotiatedCaps, pts: Option<f64> },
+    /// The sample carried invalid/unsupported `DMA_DRM` caps or a non-linear (tiled/compressed)
+    /// dmabuf whose extraction failed. The caller must downgrade `appsink` to system-memory
+    /// `VIDEO_APPSINK_CAPS`, trigger upstream `GST_EVENT_RECONFIGURE`, and skip this frame without
+    /// failing playback.
+    DowngradeDmabufAndSkip,
+}
+
+enum ParsedSampleCaps {
+    Ready {
+        caps: NegotiatedCaps,
+        drm: Option<DrmFormatCaps>,
+        has_dmabuf: bool,
+        format_name: String,
+    },
+    DowngradeDmabufAndSkip,
+}
+
 impl GstSampleRef {
     /// Extracts the decoded video frame as a zero-copy `Dmabuf` when the sample carries valid
-    /// dmabuf planes matching `allowed_formats`, retaining `self` inside `Dmabuf::on_read` until
-    /// Vulkan finishes reading so the decoder's `GstBufferPool` cannot overwrite the surface.
+    /// dmabuf planes matching `allowed_formats`, retaining `self` inside `Dmabuf::on_read` via
+    /// `lifecycle` so GPU read timeouts/shutdowns quarantine the sample until `GST_STATE_NULL` and
+    /// deferred Vulkan import failures trigger seamless system-memory downgrade.
     ///
-    /// Falls back seamlessly to `gst_buffer_map` CPU `ByteFrame` unpacking whenever dmabuf
-    /// extraction is unavailable or rejects the buffer.
+    /// Never maps tiled/compressed dmabufs linearly on CPU and never fails fatally on invalid or
+    /// unsupported `DMA_DRM` caps: both return [`SampleUnpack::DowngradeDmabufAndSkip`].
     pub(super) fn unpack_frame(
         self,
         allowed_formats: &[(u32, u64)],
-    ) -> Result<(DecodedFrame, NegotiatedCaps, Option<f64>), String> {
+        lifecycle: &Arc<DmabufLifecycle<Self>>,
+    ) -> Result<SampleUnpack, String> {
         let (caps_ptr, buf_ptr) = self.caps_and_buffer()?;
-        let (caps, drm) = parse_caps(self.api, caps_ptr)?;
+        let ParsedSampleCaps::Ready { caps, drm, has_dmabuf, format_name } =
+            parse_caps(self.api, caps_ptr)?
+        else {
+            return Ok(SampleUnpack::DowngradeDmabufAndSkip);
+        };
         // SAFETY: `buf_ptr` is a live `GstBuffer*` matching GStreamer 1.0's public struct layout.
         let pts = gst_ns_to_secs(unsafe { (*buf_ptr.cast::<GstBuffer>()).pts });
 
@@ -221,19 +249,28 @@ impl GstSampleRef {
             && let Some(dmabuf) =
                 dmabuf::try_extract_dmabuf(self.api, buf_ptr, &caps, drm, allowed_formats)
         {
-            let dmabuf = dmabuf.on_read(move |_| drop(self));
-            return Ok((DecodedFrame::Dmabuf(dmabuf), caps, pts));
+            let lc = Arc::clone(lifecycle);
+            let dmabuf = dmabuf.on_read(move |result| lc.handle_read_result(self, &result));
+            return Ok(SampleUnpack::Frame { frame: DecodedFrame::Dmabuf(dmabuf), caps, pts });
+        }
+
+        if classify_dmabuf_fallback(has_dmabuf, &format_name, drm)
+            == DmabufFallbackAction::DowngradeAndSkip
+        {
+            return Ok(SampleUnpack::DowngradeDmabufAndSkip);
         }
 
         let frame = unpack_mapped_bytes(self.api, buf_ptr, &caps)?;
-        Ok((DecodedFrame::Bytes(frame), caps, pts))
+        Ok(SampleUnpack::Frame { frame: DecodedFrame::Bytes(frame), caps, pts })
     }
 
     /// Extracts the decoded video frame into CPU system memory (`ByteFrame`), used by headless
     /// `StillDecoder`.
     pub(super) fn unpack(&self) -> Result<(ByteFrame, NegotiatedCaps, Option<f64>), String> {
         let (caps_ptr, buf_ptr) = self.caps_and_buffer()?;
-        let (caps, _drm) = parse_caps(self.api, caps_ptr)?;
+        let ParsedSampleCaps::Ready { caps, .. } = parse_caps(self.api, caps_ptr)? else {
+            return Err("unexpected DMA_DRM caps on headless CPU decoder".into());
+        };
         // SAFETY: `buf_ptr` is a live `GstBuffer*` matching GStreamer 1.0's public struct layout.
         let pts = gst_ns_to_secs(unsafe { (*buf_ptr.cast::<GstBuffer>()).pts });
         let frame = unpack_mapped_bytes(self.api, buf_ptr, &caps)?;
@@ -307,10 +344,7 @@ fn caps_has_dmabuf_feature(api: GstApi, caps_ptr: *const c_void) -> bool {
     unsafe { contains(features, c"memory:DMABuf".as_ptr()) != 0 }
 }
 
-fn parse_caps(
-    api: GstApi,
-    caps_ptr: *const c_void,
-) -> Result<(NegotiatedCaps, Option<DrmFormatCaps>), String> {
+fn parse_caps(api: GstApi, caps_ptr: *const c_void) -> Result<ParsedSampleCaps, String> {
     // SAFETY: `caps_ptr` is a live `GstCaps*`.
     if unsafe { (api.gst_caps_get_size)(caps_ptr) } == 0 {
         return Err("GStreamer video caps are empty".into());
@@ -337,7 +371,7 @@ fn parse_caps(
         return Err("GStreamer video caps missing pixel format".into());
     }
     // SAFETY: `fmt_ptr` is non-null and NUL-terminated.
-    let fmt_name = unsafe { CStr::from_ptr(fmt_ptr) }.to_string_lossy();
+    let fmt_name = unsafe { CStr::from_ptr(fmt_ptr) }.to_string_lossy().into_owned();
 
     let has_dmabuf = caps_has_dmabuf_feature(api, caps_ptr);
     // SAFETY: `st` is a live `GstStructure*`; returned `drm-format` string is borrowed if non-null.
@@ -349,9 +383,16 @@ fn parse_caps(
         Some(unsafe { CStr::from_ptr(drm_ptr) }.to_string_lossy())
     };
     let drm = if has_dmabuf { parse_drm_format_caps(&fmt_name, drm_name.as_deref()) } else { None };
+    if has_dmabuf && fmt_name.trim() == "DMA_DRM" && drm.is_none() {
+        // Invalid modifier (e.g. `DRM_FORMAT_MOD_INVALID`) or unsupported DRM fourcc: downgrade
+        // `appsink` to system-memory caps cleanly instead of failing the player fatally.
+        return Ok(ParsedSampleCaps::DowngradeDmabufAndSkip);
+    }
     let format = match drm {
-        Some(d) => GstPixelFormat::from_drm_fourcc(d.fourcc)
-            .ok_or_else(|| format!("unsupported DRM video format '{fmt_name}'"))?,
+        Some(d) => match GstPixelFormat::from_drm_fourcc(d.fourcc) {
+            Some(fmt) => fmt,
+            None => return Ok(ParsedSampleCaps::DowngradeDmabufAndSkip),
+        },
         None => GstPixelFormat::parse(&fmt_name)
             .ok_or_else(|| format!("unsupported GStreamer video format '{fmt_name}'"))?,
     };
@@ -373,8 +414,8 @@ fn parse_caps(
     };
     let (full_range, color) = parse_colorimetry(colorimetry.as_deref(), format);
 
-    Ok((
-        NegotiatedCaps {
+    Ok(ParsedSampleCaps::Ready {
+        caps: NegotiatedCaps {
             width: w as u32,
             height: h as u32,
             format,
@@ -383,7 +424,9 @@ fn parse_caps(
             frame_duration,
         },
         drm,
-    ))
+        has_dmabuf,
+        format_name: fmt_name,
+    })
 }
 
 fn read_plane_layouts(

@@ -180,6 +180,43 @@ pub(super) fn parse_drm_format_caps(
     Some(DrmFormatCaps { fourcc, modifier: DRM_FORMAT_MOD_LINEAR })
 }
 
+/// Policy when a pulled video sample cannot be wrapped as a zero-copy `Dmabuf`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DmabufFallbackAction {
+    /// Sample is system memory or explicit `DRM_FORMAT_MOD_LINEAR`: safe to map and unpack on CPU
+    /// via `gst_buffer_map`.
+    CpuMapCurrentSample,
+    /// Sample is invalid/unsupported `DMA_DRM` or carries a non-linear (tiled/compressed) DRM
+    /// modifier: NEVER CPU-map tiled memory linearly; instead downgrade `appsink` to
+    /// [`VIDEO_APPSINK_CAPS`], push upstream `GST_EVENT_RECONFIGURE`, and skip this sample.
+    DowngradeAndSkip,
+}
+
+/// Decides whether a sample whose dmabuf extraction was skipped or failed may fall back to
+/// same-buffer linear `gst_buffer_map` unpacking, or must downgrade `appsink` to system-memory
+/// caps and skip the frame.
+pub(super) fn classify_dmabuf_fallback(
+    has_dmabuf_feature: bool,
+    format_name: &str,
+    drm: Option<DrmFormatCaps>,
+) -> DmabufFallbackAction {
+    if !has_dmabuf_feature {
+        return DmabufFallbackAction::CpuMapCurrentSample;
+    }
+    if format_name.trim() == "DMA_DRM" {
+        return match drm {
+            Some(d) if d.modifier == DRM_FORMAT_MOD_LINEAR => {
+                DmabufFallbackAction::CpuMapCurrentSample
+            }
+            _ => DmabufFallbackAction::DowngradeAndSkip,
+        };
+    }
+    match drm {
+        Some(d) if d.modifier != DRM_FORMAT_MOD_LINEAR => DmabufFallbackAction::DowngradeAndSkip,
+        _ => DmabufFallbackAction::CpuMapCurrentSample,
+    }
+}
+
 /// Maximum accepted frame side when unpacking untrusted decoder caps, guarding against huge
 /// allocations from malformed streams.
 const MAX_VIDEO_DIM: u32 = 16_384;

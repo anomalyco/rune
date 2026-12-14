@@ -2,15 +2,20 @@ use super::super::phases::{Event, Item, step};
 use super::super::{Control, Kind, MediaSource, Meta, PlayerState};
 use super::caps::{
     DRM_FORMAT_ABGR8888, DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_INVALID, DRM_FORMAT_MOD_LINEAR,
-    DRM_FORMAT_NV12, DRM_FORMAT_P010, DRM_FORMAT_XBGR8888, DRM_FORMAT_XRGB8888, DrmFormatCaps,
-    GstPixelFormat, NegotiatedCaps, PlaneLayout, VIDEO_APPSINK_CAPS, build_appsink_caps,
-    default_plane_layouts, parse_drm_format_caps, unpack_video_frame,
+    DRM_FORMAT_NV12, DRM_FORMAT_P010, DRM_FORMAT_XBGR8888, DRM_FORMAT_XRGB8888,
+    DmabufFallbackAction, DrmFormatCaps, GstPixelFormat, NegotiatedCaps, PlaneLayout,
+    VIDEO_APPSINK_CAPS, build_appsink_caps, classify_dmabuf_fallback, default_plane_layouts,
+    parse_drm_format_caps, unpack_video_frame,
 };
 use super::gpu::{
     PCI_VENDOR_AMD, PCI_VENDOR_INTEL, PCI_VENDOR_NVIDIA, RANK_DEMOTED, RANK_PREFERRED_PRIMARY,
-    RANK_PREFERRED_SECONDARY, RenderGpuInfo, score_decoder_factory,
+    RANK_PREFERRED_SECONDARY, RenderGpuInfo, prefers_custom_decoder_order, score_decoder_factory,
+    sort_decoder_factory_indices,
 };
-use super::state::{DecodedFrame, LinuxMediaHost, ResolvedSource, run_linux_turn};
+use super::state::{
+    DecodedFrame, DmabufLifecycle, LinuxMediaHost, QUARANTINE_DOWNGRADE_CAP, ReadCompletionKind,
+    ResolvedSource, classify_read_result, run_linux_turn,
+};
 use crate::native_surface::{ByteFrame, ColorGamut, ColorInfo, Format, Matrix, Transfer};
 use std::time::Duration;
 
@@ -473,5 +478,189 @@ fn linux_media_host_delivers_dmabuf_and_bytes_tracks_presented_time_and_handles_
     assert!(!host.running);
     assert_eq!(host.stops, 1);
     assert_eq!(ctl.state(), PlayerState::Failed("dmabuf import failed on render GPU".into()));
-    assert_eq!(ctl.presented, Some(1.0), "failed push must not advance presented time");
+    assert_eq!(ctl.presented, None, "failed push clears presented time");
+}
+
+#[test]
+fn dmabuf_fallback_downgrades_invalid_dma_drm_and_nonlinear_buffers_without_cpu_mapping() {
+    let tiled_nv12 = DrmFormatCaps { fourcc: DRM_FORMAT_NV12, modifier: 0x0100_0000_0000_0002 };
+    let linear_nv12 = DrmFormatCaps { fourcc: DRM_FORMAT_NV12, modifier: DRM_FORMAT_MOD_LINEAR };
+
+    // Invalid/unsupported DMA_DRM (invalid modifier or unknown fourcc -> drm = None) downgrades
+    // cleanly to system memory and skips the sample instead of failing playback fatally.
+    assert_eq!(
+        classify_dmabuf_fallback(true, "DMA_DRM", None),
+        DmabufFallbackAction::DowngradeAndSkip
+    );
+
+    // Non-linear (tiled/compressed) dmabuf whose extraction failed MUST NEVER be CPU-mapped
+    // linearly; it must downgrade appsink caps and skip the sample.
+    assert_eq!(
+        classify_dmabuf_fallback(true, "DMA_DRM", Some(tiled_nv12)),
+        DmabufFallbackAction::DowngradeAndSkip
+    );
+    assert_eq!(
+        classify_dmabuf_fallback(true, "NV12", Some(tiled_nv12)),
+        DmabufFallbackAction::DowngradeAndSkip
+    );
+
+    // Explicit linear dmabuf and plain system memory may safely fall back to linear CPU unpack.
+    assert_eq!(
+        classify_dmabuf_fallback(true, "DMA_DRM", Some(linear_nv12)),
+        DmabufFallbackAction::CpuMapCurrentSample
+    );
+    assert_eq!(
+        classify_dmabuf_fallback(true, "NV12", Some(linear_nv12)),
+        DmabufFallbackAction::CpuMapCurrentSample
+    );
+    assert_eq!(
+        classify_dmabuf_fallback(false, "NV12", None),
+        DmabufFallbackAction::CpuMapCurrentSample
+    );
+}
+
+#[test]
+fn dmabuf_lifecycle_quarantines_incomplete_gpu_reads_and_downgrades_on_import_error_or_pressure() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct DropCounter(Arc<AtomicUsize>);
+    impl Drop for DropCounter {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    assert_eq!(classify_read_result(&Ok(())), ReadCompletionKind::Completed);
+    assert_eq!(
+        classify_read_result(&Err("wait for the dmabuf copy: timed out".into())),
+        ReadCompletionKind::IncompleteGpuRead
+    );
+    assert_eq!(
+        classify_read_result(&Err(
+            "wait for the dmabuf copy: the dmabuf read thread stopped".into()
+        )),
+        ReadCompletionKind::IncompleteGpuRead
+    );
+    assert_eq!(
+        classify_read_result(&Err("dmabuf modifier 0x1 isn't supported on this GPU device".into())),
+        ReadCompletionKind::ImportFailed
+    );
+
+    let drops = Arc::new(AtomicUsize::new(0));
+    let lc: DmabufLifecycle<DropCounter> = DmabufLifecycle::new();
+
+    // 1. Provably completed GPU read (`Ok(())`) returns the sample immediately without downgrade.
+    lc.handle_read_result(DropCounter(Arc::clone(&drops)), &Ok(()));
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+    assert_eq!(lc.quarantined_len(), 0);
+    assert!(!lc.is_downgrade_requested());
+
+    // 2. Timed-out / abandoned GPU reads quarantine the sample instead of returning it to a live
+    //    decoder pool, and trigger dmabuf downgrade once QUARANTINE_DOWNGRADE_CAP is reached.
+    for i in 0..QUARANTINE_DOWNGRADE_CAP {
+        lc.handle_read_result(
+            DropCounter(Arc::clone(&drops)),
+            &Err("wait for the dmabuf copy: timed out".into()),
+        );
+        assert_eq!(drops.load(Ordering::SeqCst), 1, "quarantined sample {i} must stay alive");
+        assert_eq!(lc.quarantined_len(), i + 1);
+        assert_eq!(lc.is_downgrade_requested(), i + 1 >= QUARANTINE_DOWNGRADE_CAP);
+    }
+
+    // 3. Stopping the pipeline (`GST_STATE_NULL`) releases all quarantined samples cleanly, and any
+    //    late timeout callback arriving afterward releases immediately.
+    lc.mark_pipeline_stopped();
+    assert_eq!(lc.quarantined_len(), 0);
+    assert_eq!(drops.load(Ordering::SeqCst), 1 + QUARANTINE_DOWNGRADE_CAP);
+
+    lc.handle_read_result(
+        DropCounter(Arc::clone(&drops)),
+        &Err("wait for the dmabuf copy: the dmabuf read thread stopped".into()),
+    );
+    assert_eq!(lc.quarantined_len(), 0);
+    assert_eq!(drops.load(Ordering::SeqCst), 2 + QUARANTINE_DOWNGRADE_CAP);
+
+    // 4. Deferred Vulkan import failure before GPU submit triggers immediate downgrade and drops
+    //    the sample immediately.
+    let lc2: DmabufLifecycle<DropCounter> = DmabufLifecycle::new();
+    let import_drops = Arc::new(AtomicUsize::new(0));
+    lc2.handle_read_result(
+        DropCounter(Arc::clone(&import_drops)),
+        &Err("import dmabuf memory: ERROR_INVALID_EXTERNAL_HANDLE".into()),
+    );
+    assert!(lc2.is_downgrade_requested());
+    assert_eq!(lc2.quarantined_len(), 0);
+    assert_eq!(import_drops.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn autoplug_sort_orders_candidate_decoders_per_pipeline_preserving_software_fallback_and_stability() {
+    let apply = |names: &[&str], gpu: Option<&RenderGpuInfo>| -> Option<Vec<&str>> {
+        let opts: Vec<Option<&str>> = names.iter().copied().map(Some).collect();
+        sort_decoder_factory_indices(&opts, gpu)
+            .map(|order| order.into_iter().map(|i| names[i]).collect())
+    };
+
+    // 1. Hybrid NVIDIA dGPU (renderD129): matching nv*dec > matching varenderD129* > software >
+    //    mismatched Intel iGPU va*dec, preserving relative order among equal-score factories.
+    let nvidia = RenderGpuInfo {
+        vendor_id: PCI_VENDOR_NVIDIA,
+        render_node: Some("/dev/dri/renderD129".into()),
+    };
+    assert!(prefers_custom_decoder_order(Some(&nvidia)));
+    assert_eq!(
+        apply(
+            &[
+                "vah264dec",
+                "avdec_h264",
+                "openh264dec",
+                "varenderD129h264dec",
+                "nvh264dec",
+                "nvh264sldec",
+            ],
+            Some(&nvidia),
+        ),
+        Some(vec![
+            "nvh264dec",
+            "nvh264sldec",
+            "varenderD129h264dec",
+            "avdec_h264",
+            "openh264dec",
+            "vah264dec",
+        ])
+    );
+
+    // Already optimally ordered list returns None (zero-allocation no-op in autoplug-sort).
+    assert_eq!(apply(&["nvh264dec", "avdec_h264", "vah264dec"], Some(&nvidia)), None);
+
+    // Non-video / audio-only candidate list returns None (untouched).
+    assert_eq!(apply(&["opusdec", "avdec_opus"], Some(&nvidia)), None);
+
+    // 2. Hybrid Intel iGPU (renderD128): va*dec > vaapi* > software > nvh264dec / varenderD129*.
+    let intel = RenderGpuInfo {
+        vendor_id: PCI_VENDOR_INTEL,
+        render_node: Some("/dev/dri/renderD128".into()),
+    };
+    assert_eq!(
+        apply(&["nvh264dec", "varenderD129h264dec", "avdec_h264", "vaapih264dec", "vah264dec"], Some(&intel)),
+        Some(vec!["vah264dec", "vaapih264dec", "avdec_h264", "nvh264dec", "varenderD129h264dec"])
+    );
+
+    // 3. Hybrid AMD dGPU (renderD129): varenderD129* > software > default renderD128 va* & nv*.
+    let amd = RenderGpuInfo {
+        vendor_id: PCI_VENDOR_AMD,
+        render_node: Some("/dev/dri/renderD129".into()),
+    };
+    assert_eq!(
+        apply(&["vaav1dec", "nvav1dec", "dav1ddec", "varenderD129av1dec"], Some(&amd)),
+        Some(vec!["varenderD129av1dec", "dav1ddec", "vaav1dec", "nvav1dec"])
+    );
+
+    // 4. Unknown / software GPU: never reorders anything.
+    let sw = RenderGpuInfo { vendor_id: 0x10005, render_node: None };
+    assert!(!prefers_custom_decoder_order(None));
+    assert!(!prefers_custom_decoder_order(Some(&sw)));
+    assert_eq!(apply(&["vah264dec", "nvh264dec", "avdec_h264"], None), None);
+    assert_eq!(apply(&["vah264dec", "nvh264dec", "avdec_h264"], Some(&sw)), None);
 }

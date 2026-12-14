@@ -4,7 +4,7 @@
 use super::super::super::{Kind, Meta, Shared};
 use super::super::abi::{GstApi, GstState, GstStateChange};
 use super::super::caps::NegotiatedCaps;
-use super::super::ffi::BusEvent;
+use super::super::ffi::{BusEvent, SampleUnpack};
 use super::super::state::{
     FirstFrameHold, GST_SECOND, ResolvedSource, UNDRAWN_PAUSE, WorkerDrive, WorkerDriveInput,
     check_first_frame_hold, decide_worker_drive, is_start_seek, normalize_duration_ns,
@@ -31,8 +31,9 @@ fn start_pipeline(
     kind: Kind,
     muted: bool,
     volume: f32,
+    allow_dmabuf: bool,
 ) -> Result<GstPipeline, String> {
-    let pipe = GstPipeline::build(api, source, headers, kind, false)?;
+    let pipe = GstPipeline::build_with_dmabuf(api, source, headers, kind, false, allow_dmabuf)?;
     pipe.playbin.set_bool_prop(c"mute", muted);
     pipe.playbin.set_double_prop(c"volume", f64::from(volume.clamp(0.0, 1.0)));
     if pipe.playbin.set_state(GstState::Paused) == GstStateChange::Failure {
@@ -65,6 +66,7 @@ struct WorkerRun {
     has_audio: bool,
     stream_has_audio: Option<bool>,
     video_caps: Option<NegotiatedCaps>,
+    dmabuf_disabled: bool,
     fatal: bool,
 }
 
@@ -140,7 +142,7 @@ impl WorkerRun {
     fn handle_bus_event(
         &mut self,
         ev: BusEvent,
-        pipe: &GstPipeline,
+        pipe: &mut GstPipeline,
         ch: &WorkerChannel,
         weak: &Weak<Shared>,
     ) {
@@ -206,12 +208,14 @@ impl WorkerRun {
                     }
                 }
                 let mut preroll_frame = None;
-                if self.kind == Kind::Video
-                    && let Some(sink) = &pipe.appsink
-                    && let Some(sample) = sink.appsink_try_pull_preroll(0)
-                {
-                    match sample.unpack_frame(&pipe.import_formats) {
-                        Ok((frame, caps, pts)) => {
+                let preroll_sample = if self.kind == Kind::Video {
+                    pipe.appsink.as_ref().and_then(|sink| sink.appsink_try_pull_preroll(0))
+                } else {
+                    None
+                };
+                if let Some(sample) = preroll_sample {
+                    match sample.unpack_frame(&pipe.import_formats, &pipe.dmabuf_lifecycle) {
+                        Ok(SampleUnpack::Frame { frame, caps, pts }) => {
                             self.video_caps = Some(caps);
                             let p = pts.unwrap_or_else(|| {
                                 pipe.playbin
@@ -219,6 +223,10 @@ impl WorkerRun {
                                     .map_or(0.0, |ns| (ns as f64) / (GST_SECOND as f64))
                             });
                             preroll_frame = Some((frame, sanitize_time(p)));
+                        }
+                        Ok(SampleUnpack::DowngradeDmabufAndSkip) => {
+                            pipe.downgrade_dmabuf();
+                            self.dmabuf_disabled = true;
                         }
                         Err(err) => {
                             lock(&ch.state).error = Some(err);
@@ -282,7 +290,8 @@ pub(super) fn run_worker(
     init_muted: bool,
     init_volume: f32,
 ) {
-    let mut pipe = match start_pipeline(api, &source, &headers, kind, init_muted, init_volume) {
+    let mut pipe = match start_pipeline(api, &source, &headers, kind, init_muted, init_volume, true)
+    {
         Ok(pipe) => Some(pipe),
         Err(err) => {
             lock(&ch.state).error = Some(err);
@@ -308,11 +317,15 @@ pub(super) fn run_worker(
         has_audio: true,
         stream_has_audio: None,
         video_caps: None,
+        dmabuf_disabled: pipe.as_ref().is_some_and(|p| p.dmabuf_disabled),
         fatal: false,
     };
 
     loop {
-        if let Some(p) = &pipe {
+        if let Some(p) = pipe.as_mut() {
+            if p.sync_dmabuf_downgrade() {
+                run.dmabuf_disabled = true;
+            }
             while let Some(ev) = p.bus.pop() {
                 run.handle_bus_event(ev, p, &ch, &weak);
                 if run.fatal {
@@ -367,7 +380,7 @@ pub(super) fn run_worker(
         }
 
         if !run.ready || run.prerolling_unpark {
-            if let Some(p) = &pipe {
+            if let Some(p) = pipe.as_mut() {
                 run.sync_audio_props(p, want_muted, want_volume);
                 if let Some(ev) = p.bus.timed_pop(POLL_NS) {
                     run.handle_bus_event(ev, p, &ch, &weak);
@@ -441,7 +454,15 @@ pub(super) fn run_worker(
             }
             WorkerDrive::Unpark => {
                 run.applied_gen = cmd_gen;
-                let fresh = match start_pipeline(api, &source, &headers, kind, want_muted, want_volume) {
+                let fresh = match start_pipeline(
+                    api,
+                    &source,
+                    &headers,
+                    kind,
+                    want_muted,
+                    want_volume,
+                    !run.dmabuf_disabled,
+                ) {
                     Ok(p) => p,
                     Err(err) => {
                         lock(&ch.state).error = Some(err);
@@ -556,7 +577,10 @@ pub(super) fn run_worker(
             WorkerDrive::PlayUnpack | WorkerDrive::PlayDropVideo | WorkerDrive::PlayAudio => {}
         }
 
-        let Some(p) = &pipe else { continue };
+        let Some(p) = pipe.as_mut() else { continue };
+        if p.sync_dmabuf_downgrade() {
+            run.dmabuf_disabled = true;
+        }
         if cmd_gen != run.applied_gen
             || pending_seek.is_some()
             || (want_playing && !run.applied_playing)
@@ -613,16 +637,18 @@ pub(super) fn run_worker(
 
         if kind == Kind::Video
             && (run.applied_playing || run.seeking)
-            && let Some(sink) = &p.appsink
+            && p.appsink.is_some()
         {
-            let sample = if run.applied_playing {
-                sink.appsink_try_pull_sample(POLL_NS)
-            } else {
-                sink.appsink_try_pull_preroll(POLL_NS)
-            };
+            let sample = p.appsink.as_ref().and_then(|sink| {
+                if run.applied_playing {
+                    sink.appsink_try_pull_sample(POLL_NS)
+                } else {
+                    sink.appsink_try_pull_preroll(POLL_NS)
+                }
+            });
             if let Some(sample) = sample {
-                match sample.unpack_frame(&p.import_formats) {
-                    Ok((frame, caps, pts)) => {
+                match sample.unpack_frame(&p.import_formats, &p.dmabuf_lifecycle) {
+                    Ok(SampleUnpack::Frame { frame, caps, pts }) => {
                         let caps_changed = run.video_caps != Some(caps);
                         run.video_caps = Some(caps);
                         let seek_cleared = run.seeking;
@@ -662,6 +688,10 @@ pub(super) fn run_worker(
                         if should_wake {
                             wake_owner(&weak, kind);
                         }
+                    }
+                    Ok(SampleUnpack::DowngradeDmabufAndSkip) => {
+                        p.downgrade_dmabuf();
+                        run.dmabuf_disabled = true;
                     }
                     Err(err) => {
                         lock(&ch.state).error = Some(err);

@@ -84,14 +84,6 @@ pub(super) struct GError {
 
 #[repr(C)]
 #[allow(dead_code)]
-pub(super) struct GList {
-    pub(super) data: *mut c_void,
-    pub(super) next: *mut GList,
-    pub(super) prev: *mut GList,
-}
-
-#[repr(C)]
-#[allow(dead_code)]
 pub(super) struct GValue {
     pub(super) g_type: usize,
     pub(super) data: [u64; 2],
@@ -101,6 +93,20 @@ impl GValue {
     pub(super) const fn zeroed() -> Self {
         Self { g_type: 0, data: [0, 0] }
     }
+}
+
+/// Stable GLib 2.0 `GValueArray` C ABI layout passed to and returned from `autoplug-sort`.
+#[repr(C)]
+#[allow(dead_code)]
+pub(super) struct GValueArray {
+    pub(super) n_values: c_uint,
+    pub(super) values: *mut GValue,
+    pub(super) n_prealloced: c_uint,
+}
+
+#[repr(C)]
+pub(super) struct GTypeClass {
+    pub(super) g_type: usize,
 }
 
 #[repr(C)]
@@ -208,10 +214,17 @@ pub(super) struct GstApi {
     pub(super) g_value_set_object: unsafe extern "C" fn(*mut GValue, *mut c_void),
     pub(super) g_value_set_boxed: unsafe extern "C" fn(*mut GValue, *const c_void),
     pub(super) g_value_get_int: unsafe extern "C" fn(*const GValue) -> c_int,
+    pub(super) g_value_get_object: Option<unsafe extern "C" fn(*const GValue) -> *mut c_void>,
+    pub(super) g_value_array_new: Option<unsafe extern "C" fn(c_uint) -> *mut GValueArray>,
+    pub(super) g_value_array_get_nth:
+        Option<unsafe extern "C" fn(*mut GValueArray, c_uint) -> *mut GValue>,
+    pub(super) g_value_array_append:
+        Option<unsafe extern "C" fn(*mut GValueArray, *const GValue) -> *mut GValueArray>,
     pub(super) g_object_set_property: unsafe extern "C" fn(*mut c_void, *const c_char, *const GValue),
     pub(super) g_object_get_property: unsafe extern "C" fn(*mut c_void, *const c_char, *mut GValue),
     pub(super) g_object_class_find_property:
         unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_void,
+    pub(super) g_signal_lookup: Option<unsafe extern "C" fn(*const c_char, usize) -> c_uint>,
     pub(super) g_signal_connect_data: unsafe extern "C" fn(
         *mut c_void,
         *const c_char,
@@ -293,14 +306,12 @@ pub(super) struct GstApi {
     >,
     pub(super) gst_memory_get_sizes:
         Option<unsafe extern "C" fn(*mut c_void, *mut usize, *mut usize) -> usize>,
-    pub(super) gst_registry_get: Option<unsafe extern "C" fn() -> *mut c_void>,
-    pub(super) gst_element_factory_get_type: Option<unsafe extern "C" fn() -> usize>,
-    pub(super) gst_registry_get_feature_list:
-        Option<unsafe extern "C" fn(*mut c_void, usize) -> *mut GList>,
     pub(super) gst_object_get_name: Option<unsafe extern "C" fn(*mut c_void) -> *mut c_char>,
-    pub(super) gst_plugin_feature_get_rank: Option<unsafe extern "C" fn(*mut c_void) -> c_uint>,
-    pub(super) gst_plugin_feature_set_rank: Option<unsafe extern "C" fn(*mut c_void, c_uint)>,
-    pub(super) gst_plugin_feature_list_free: Option<unsafe extern "C" fn(*mut GList)>,
+    pub(super) gst_element_get_static_pad:
+        Option<unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_void>,
+    pub(super) gst_event_new_reconfigure: Option<unsafe extern "C" fn() -> *mut c_void>,
+    pub(super) gst_pad_push_event:
+        Option<unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int>,
 
     // libgstapp-1.0.so.0
     pub(super) gst_app_sink_set_caps: unsafe extern "C" fn(*mut c_void, *const c_void),
@@ -425,9 +436,14 @@ fn load_and_init_api() -> Result<GstApi, String> {
             g_value_set_object: dlsym_fn(gobj, c"g_value_set_object")?,
             g_value_set_boxed: dlsym_fn(gobj, c"g_value_set_boxed")?,
             g_value_get_int: dlsym_fn(gobj, c"g_value_get_int")?,
+            g_value_get_object: dlsym_opt(gobj, c"g_value_get_object"),
+            g_value_array_new: dlsym_opt(gobj, c"g_value_array_new"),
+            g_value_array_get_nth: dlsym_opt(gobj, c"g_value_array_get_nth"),
+            g_value_array_append: dlsym_opt(gobj, c"g_value_array_append"),
             g_object_set_property: dlsym_fn(gobj, c"g_object_set_property")?,
             g_object_get_property: dlsym_fn(gobj, c"g_object_get_property")?,
             g_object_class_find_property: dlsym_fn(gobj, c"g_object_class_find_property")?,
+            g_signal_lookup: dlsym_opt(gobj, c"g_signal_lookup"),
             g_signal_connect_data: dlsym_fn(gobj, c"g_signal_connect_data")?,
 
             gst_init_check: dlsym_fn(gst, c"gst_init_check")?,
@@ -473,13 +489,10 @@ fn load_and_init_api() -> Result<GstApi, String> {
             gst_buffer_peek_memory: dlsym_opt(gst, c"gst_buffer_peek_memory"),
             gst_buffer_find_memory: dlsym_opt(gst, c"gst_buffer_find_memory"),
             gst_memory_get_sizes: dlsym_opt(gst, c"gst_memory_get_sizes"),
-            gst_registry_get: dlsym_opt(gst, c"gst_registry_get"),
-            gst_element_factory_get_type: dlsym_opt(gst, c"gst_element_factory_get_type"),
-            gst_registry_get_feature_list: dlsym_opt(gst, c"gst_registry_get_feature_list"),
             gst_object_get_name: dlsym_opt(gst, c"gst_object_get_name"),
-            gst_plugin_feature_get_rank: dlsym_opt(gst, c"gst_plugin_feature_get_rank"),
-            gst_plugin_feature_set_rank: dlsym_opt(gst, c"gst_plugin_feature_set_rank"),
-            gst_plugin_feature_list_free: dlsym_opt(gst, c"gst_plugin_feature_list_free"),
+            gst_element_get_static_pad: dlsym_opt(gst, c"gst_element_get_static_pad"),
+            gst_event_new_reconfigure: dlsym_opt(gst, c"gst_event_new_reconfigure"),
+            gst_pad_push_event: dlsym_opt(gst, c"gst_pad_push_event"),
 
             gst_app_sink_set_caps: dlsym_fn(gstapp, c"gst_app_sink_set_caps")?,
             gst_app_sink_set_drop: dlsym_fn(gstapp, c"gst_app_sink_set_drop")?,
