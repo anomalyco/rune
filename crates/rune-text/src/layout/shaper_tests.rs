@@ -493,16 +493,16 @@ fn shape_with_options(
 fn assert_shaped_bit_identical(expected: &ShapedText, actual: &ShapedText, label: &str) {
     let run_key = |r: &parley_engine::ShapedRun| {
         (
-            &r.range,
+            r.range.clone(),
             r.font_size.to_bits(),
             r.font_index,
-            &r.characters_range,
-            &r.shaped_clusters_range,
-            &r.glyphs_range,
-            &r.normalized_coords_range,
+            r.characters_range.clone(),
+            r.shaped_clusters_range.clone(),
+            r.glyphs_range.clone(),
+            r.normalized_coords_range.clone(),
             r.bidi_level,
             r.advance.to_bits(),
-            &r.font_metrics,
+            r.font_metrics.clone(),
         )
     };
     let cluster_key = |c: &parley_engine::shape::ShapedCluster| {
