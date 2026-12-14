@@ -1,0 +1,67 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index 2bf73af..b342278 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -12,7 +12,7 @@
+ [package]
+ edition = "2024"
+ rust-version = "1.85.0"
+-name = "resvg"
++name = "rune-resvg"
+ version = "0.50.0"
+ build = false
+ exclude = ["tests"]
+@@ -45,6 +45,8 @@ raster-images = [
+     "gif",
+     "image-webp",
+     "dep:zune-jpeg",
++    "tiny-skia/png-format",
++    "usvg/raster-images",
+ ]
+ svgz = ["usvg/svgz"]
+ system-fonts = ["usvg/system-fonts"]
+@@ -54,16 +56,6 @@ text = ["usvg/text"]
+ name = "resvg"
+ path = "src/lib.rs"
+ 
+-[[bin]]
+-name = "resvg"
+-path = "src/main.rs"
+-required-features = [
+-    "svgz",
+-    "text",
+-    "system-fonts",
+-    "memmap-fonts",
+-]
+-
+ [[example]]
+ name = "custom_href_resolver"
+ path = "examples/custom_href_resolver.rs"
+@@ -90,10 +82,6 @@ optional = true
+ [dependencies.log]
+ version = "0.4"
+ 
+-[dependencies.pico-args]
+-version = "0.5"
+-features = ["eq-separator"]
+-
+ [dependencies.rgb]
+ version = "0.8"
+ 
+@@ -102,9 +90,16 @@ version = "0.16.2"
+ 
+ [dependencies.tiny-skia]
+ version = "0.12.0"
++features = [
++    "std",
++    "simd",
++]
++default-features = false
+ 
+ [dependencies.usvg]
++package = "rune-usvg"
+ version = "0.50.0"
++path = "../usvg"
+ default-features = false
+ 
+ [dependencies.zune-jpeg]
