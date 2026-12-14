@@ -532,11 +532,15 @@ impl TextSystem {
         }
         let (width, full_width) = (width_top2.max, full_width_top2.max);
         exact_int_y &= total_height < 16_777_216.0;
-        let final_primary = if self.shaped_epoch == epoch_start {
-            prev_primary
+        let (stamped_epoch, final_primary) = if self.shaped_epoch == epoch_start {
+            (self.shaped_epoch, prev_primary)
         } else {
-            fallback_retain::resolve_stable_primary_face(self, style.family, style.weight, style.italic)
-                .filter(|&now| Some(now) == prev_primary)
+            let kept = self
+                .is_system_fallback_epoch(epoch_start)
+                .then(|| fallback_retain::resolve_stable_primary_face(self, style.family, style.weight, style.italic))
+                .flatten()
+                .filter(|&now| Some(now) == prev_primary);
+            (epoch_start, kept)
         };
         let unclean_shaped = prev_unclean.saturating_sub(old_mid_unclean).saturating_add(new_mid_unclean);
         #[cfg(debug_assertions)]
@@ -587,7 +591,7 @@ impl TextSystem {
             scale,
             code_block: spec.code_block,
             whole,
-            shaped_epoch: self.shaped_epoch,
+            shaped_epoch: std::cell::Cell::new(stamped_epoch),
             newline: prev_newline,
             blank_box: prev_blank_box,
             disjoint_spans,

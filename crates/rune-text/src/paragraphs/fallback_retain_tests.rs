@@ -182,7 +182,7 @@ fn unaffected_settled_and_waiting_notes_preserve_paragraphs_across_fallback_arri
     let pl_s1 = as_paragraphs(&settled1);
     assert!(!pl_s1.waiting());
     assert_eq!(layout_ptrs(pl_s1), settled_ptrs0);
-    assert_eq!(pl_s1.shaped_epoch, ts.text_epoch());
+    assert_eq!(pl_s1.shaped_epoch.get(), ts.text_epoch());
 
     // Waiting note verifies `AsciiLine` (at most 2 probe shapes once for the style) and shapes 0
     // paragraphs, preserving waiting state and every paragraph's `Rc<Layout>` pointer.
@@ -207,7 +207,7 @@ fn unaffected_settled_and_waiting_notes_preserve_paragraphs_across_fallback_arri
         pl_w1.paragraphs.iter().map(Paragraph::is_shaped).collect::<Vec<_>>(),
         waiting_shaped0
     );
-    assert_eq!(pl_w1.shaped_epoch, ts.text_epoch());
+    assert_eq!(pl_w1.shaped_epoch.get(), ts.text_epoch());
 }
 
 /// Suite 2: A mixed note containing clean Latin paragraphs plus `.notdef` CJK and emoji lines
@@ -329,6 +329,12 @@ fn mixed_note_reshapes_only_unclean_lines_matching_cold_layout_bit_for_bit() {
     let mut edited_lines = lines.clone();
     edited_lines[25] = "Clean paragraph 25: edited text on the exact same frame as fallback arrival".to_owned();
     let edited_doc = edited_lines.join("\n");
+    // Poisoned edit+arrival clears `keyed`, triggering full keying of the 60-line doc (> LAZY_MIN),
+    // which probes `AsciiLine` once (2 shapes) when `self.ascii` is cold. Warm it explicitly so
+    // the paragraph reshape count below isolates exact paragraph work.
+    let before_probe = ts2.shaped;
+    assert!(ts2.ascii_line_with(style, scale, false, &[]).is_some());
+    assert_eq!(ts2.shaped - before_probe, 2, "cold AsciiLine probe shapes sample + empty");
     let shaped_before_edit = ts2.shaped;
     let edited_tl = ts2.layout_text_owned(
         &editor_input(&edited_doc, &[], style),
@@ -592,6 +598,8 @@ fn layout_tracker_stays_zero_balanced_across_promotion_refresh_and_rest() {
         Alignment::Start,
         None,
     );
+    let active_after_build = ts.paragraphs.tracked_active_bytes();
+    assert!(active_after_build > 0);
     register_synthetic_cjk(&mut ts);
     let clean1 = ts.layout_text_owned(
         &editor_input(&clean_doc, &[], style),
@@ -601,7 +609,13 @@ fn layout_tracker_stays_zero_balanced_across_promotion_refresh_and_rest() {
         Alignment::Start,
         Some(clean0),
     );
-    // Hold an external snapshot across a second arrival so Tier 1 takes the copy-on-write path.
+    assert_eq!(
+        ts.paragraphs.tracked_active_bytes(),
+        active_after_build,
+        "Tier 1 promotion must preserve Entry::cost without double-scaling"
+    );
+    // Hold an external snapshot across a second arrival: Cell<u64> epoch promotion must stay O(1)
+    // with identical Rc pointer (zero Vec<Paragraph> clone) and invariant tracked bytes.
     let snapshot = clean1.clone();
     register_synthetic_arabic(&mut ts);
     let clean2 = ts.layout_text_owned(
@@ -611,6 +625,15 @@ fn layout_tracker_stays_zero_balanced_across_promotion_refresh_and_rest() {
         max_w,
         Alignment::Start,
         Some(clean1),
+    );
+    assert!(
+        Rc::ptr_eq(as_paragraphs(&clean2), as_paragraphs(&snapshot)),
+        "shared-snapshot Tier 1 promotion must bump epoch via Cell<u64> with zero Vec<Paragraph> clone"
+    );
+    assert_eq!(
+        ts.paragraphs.tracked_active_bytes(),
+        active_after_build,
+        "repeated Tier 1 promotions must keep tracked_active_bytes invariant"
     );
     drop(snapshot);
     drop(clean2);

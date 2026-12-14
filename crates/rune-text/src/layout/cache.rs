@@ -584,6 +584,8 @@ impl<T: CacheValue> Entry<T> {
 
 impl<T> Entry<T> {
     #[inline]
+    pub(crate) fn with_raw_cost(value: T, used: u32, cost: u32, shape: u64) -> Self { Entry { value, used, cost, shape, prepared: 0, single_line_adv: f32::NAN } }
+    #[inline]
     pub(crate) fn with_min_cost(mut self, min_cost: usize) -> Self {
         let min_u32 = min_cost.min(u32::MAX as usize) as u32;
         if min_u32 > self.cost {

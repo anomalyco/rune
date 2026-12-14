@@ -160,7 +160,7 @@ impl TextSystem {
         let g = self.generation;
         let mut prev = prev;
         if let Some(e) = self.paragraphs.get_mut_touch(&key, g) {
-            if e.value.shaped_epoch == self.shaped_epoch {
+            if e.value.shaped_epoch.get() == self.shaped_epoch {
                 let cached = &e.value;
                 if let Some(k) = cached.keyed.as_ref()
                     && k.model_id.is_some()
@@ -208,7 +208,7 @@ impl TextSystem {
         let key_for_whole = |w: u64| {
             hash::mix_line_layouts(hash::mix_code_block(hash::break_key(w ^ PARAGRAPHS, max_width, align, indented, spec.text_indent, spec.hanging_indent), spec.code_block, indented), trimmed_ll) ^ pretty_bit
         };
-        if matches!(&prev, PrevLayout::Owned(TextLayout::Paragraphs(p)) | PrevLayout::Borrowed(TextLayout::Paragraphs(p)) if self.is_system_fallback_epoch(p.shaped_epoch) && p.whole == whole && same_params(p))
+        if matches!(&prev, PrevLayout::Owned(TextLayout::Paragraphs(p)) | PrevLayout::Borrowed(TextLayout::Paragraphs(p)) if self.is_system_fallback_epoch(p.shaped_epoch.get()) && p.whole == whole && same_params(p))
             && let Some(refreshed) = self.try_refresh_same_key_across_fallback(key, None, &mut prev, spec, effective_proof, input, scale, max_width, align, trimmed_ll, whole, g)
         {
             return TextLayout::Paragraphs(refreshed);
@@ -216,7 +216,7 @@ impl TextSystem {
         // Measuring asks at more than one width: the last text's layout at this one, when it
         // was laid out there too, keeps its paragraphs without breaking them again.
         let (prev, take_owned_key, prev_poisoned) = match prev {
-            PrevLayout::Owned(TextLayout::Paragraphs(p)) if p.shaped_epoch != self.shaped_epoch => {
+            PrevLayout::Owned(TextLayout::Paragraphs(p)) if p.shaped_epoch.get() != self.shaped_epoch => {
                 self.prepare_prev_across_fallback(p, true, &same_params, &key_for_whole, whole, input, spec, scale)
             }
             PrevLayout::Owned(TextLayout::Paragraphs(p)) if same_params(&p) => {
@@ -228,21 +228,21 @@ impl TextSystem {
             }
             PrevLayout::Owned(TextLayout::Paragraphs(p)) => {
                 let there = key_for_whole(p.whole);
-                (Some(self.paragraphs.get(&there).filter(|e| e.value.shaped_epoch == self.shaped_epoch).map_or_else(|| p, |e| e.value.clone())), None, false)
+                (Some(self.paragraphs.get(&there).filter(|e| e.value.shaped_epoch.get() == self.shaped_epoch).map_or_else(|| p, |e| e.value.clone())), None, false)
             }
-            PrevLayout::Borrowed(TextLayout::Paragraphs(p)) if p.shaped_epoch != self.shaped_epoch => {
+            PrevLayout::Borrowed(TextLayout::Paragraphs(p)) if p.shaped_epoch.get() != self.shaped_epoch => {
                 self.prepare_prev_across_fallback(p.clone(), false, &same_params, &key_for_whole, whole, input, spec, scale)
             }
             PrevLayout::Borrowed(TextLayout::Paragraphs(p)) if same_params(p) => (Some(p.clone()), None, false),
             PrevLayout::Borrowed(TextLayout::Paragraphs(p)) => {
                 let there = key_for_whole(p.whole);
-                (Some(self.paragraphs.get(&there).filter(|e| e.value.shaped_epoch == self.shaped_epoch).map_or_else(|| p.clone(), |e| e.value.clone())), None, false)
+                (Some(self.paragraphs.get(&there).filter(|e| e.value.shaped_epoch.get() == self.shaped_epoch).map_or_else(|| p.clone(), |e| e.value.clone())), None, false)
             }
             _ => (None, None, false),
         };
         // This text laid out at another width measuring asked for this commit: a paragraph
         // neither keeps is broken again from it rather than shaped twice.
-        let other = self.last_paragraphs.clone().filter(|o| o.shaped_epoch == self.shaped_epoch && o.whole == whole && o.code_block == spec.code_block && (o.max_width != max_width || o.align != align || o.text_indent != spec.text_indent || o.hanging_indent != spec.hanging_indent || !same_ll(o)));
+        let other = self.last_paragraphs.clone().filter(|o| o.shaped_epoch.get() == self.shaped_epoch && o.whole == whole && o.code_block == spec.code_block && (o.max_width != max_width || o.align != align || o.text_indent != spec.text_indent || o.hanging_indent != spec.hanging_indent || !same_ll(o)));
         let built = Rc::new(self.lay_out_paragraphs(spec, effective_proof, input, scale, max_width, align, (whole, key), prev, take_owned_key, prev_poisoned, other.as_deref()));
         if let Some(old_last) = self.last_paragraphs.replace(built.clone())
             && let Ok(old_pl) = Rc::try_unwrap(old_last)
@@ -250,6 +250,9 @@ impl TextSystem {
             types::recycle_paragraph_vec(old_pl.paragraphs);
         }
         let cost = built.cache_cost_fast();
+        if let Some(k) = built.keyed.as_ref() {
+            k.cost_units.set(cost.min(u32::MAX as usize) as u32);
+        }
         self.paragraphs.insert(key, Entry::new(built.clone(), g, cost, whole));
         TextLayout::Paragraphs(built)
     }
@@ -394,7 +397,7 @@ impl TextSystem {
             && layout_spans.is_empty()
             && line.fract() == 0.0
             && prev.is_some_and(|p| {
-                p.shaped_epoch == self.shaped_epoch
+                p.shaped_epoch.get() == self.shaped_epoch
                     && p.text_indent == 0.0
                     && p.hanging_indent == spec.hanging_indent
                     && p.line_layouts.is_empty()
@@ -725,11 +728,15 @@ impl TextSystem {
             }
         }
         let (newline, blank_box) = fallback_retain::expected_blank_metrics(self, style, scale);
-        let final_primary_face = if self.shaped_epoch == epoch_start {
-            primary_face
+        let (stamped_epoch, final_primary_face) = if self.shaped_epoch == epoch_start {
+            (self.shaped_epoch, primary_face)
         } else {
-            fallback_retain::resolve_stable_primary_face(self, style.family, style.weight, style.italic)
-                .filter(|&now| Some(now) == primary_face)
+            let kept = self
+                .is_system_fallback_epoch(epoch_start)
+                .then(|| fallback_retain::resolve_stable_primary_face(self, style.family, style.weight, style.italic))
+                .flatten()
+                .filter(|&now| Some(now) == primary_face);
+            (epoch_start, kept)
         };
         let (width, full_width) = (width_top2.max, full_width_top2.max);
         exact_int_y &= y < 16_777_216.0;
@@ -778,7 +785,7 @@ impl TextSystem {
         });
         let text_indent_px = line_break::indent_px(spec.text_indent, scale);
         let stored_ll: Box<[LineLayout]> = if trimmed_ll.is_empty() { Box::default() } else { trimmed_ll.iter().map(|ll| ll.normalized()).collect() };
-        ParagraphLayout { id, paragraphs, line_widgets: placed_widgets, width, full_width, height: y as f32, max_width, align, text_indent: spec.text_indent, text_indent_px, hanging_indent: spec.hanging_indent, line_layouts: stored_ll, scale, code_block: spec.code_block, whole, shaped_epoch: self.shaped_epoch, newline, blank_box, disjoint_spans, span_proof, keyed, lazy }
+        ParagraphLayout { id, paragraphs, line_widgets: placed_widgets, width, full_width, height: y as f32, max_width, align, text_indent: spec.text_indent, text_indent_px, hanging_indent: spec.hanging_indent, line_layouts: stored_ll, scale, code_block: spec.code_block, whole, shaped_epoch: std::cell::Cell::new(stamped_epoch), newline, blank_box, disjoint_spans, span_proof, keyed, lazy }
     }
 
 }

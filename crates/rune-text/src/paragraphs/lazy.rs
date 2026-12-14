@@ -326,7 +326,7 @@ impl TextSystem {
         self.follow_language();
         self.follow_script_fonts();
         self.follow_family_features();
-        if laid.shaped_epoch != self.shaped_epoch {
+        if laid.shaped_epoch.get() != self.shaped_epoch {
             return None;
         }
         let mut lazy = laid.lazy.clone()?;
@@ -375,6 +375,7 @@ impl TextSystem {
             }
             None => built.cache_cost(),
         };
+        if let Some(k) = built.keyed.as_ref() { k.cost_units.set(cost.min(u32::MAX as usize) as u32); }
         let promoted = self.paragraphs.get(&cache_key).is_some_and(Entry::is_promoted);
         self.paragraphs.insert(cache_key, Entry::new(built.clone(), g, cost, built.whole).with_promoted(promoted));
         if self.last_paragraphs.as_ref().is_some_and(|l| std::ptr::eq(&**l, laid)) {
@@ -396,7 +397,7 @@ impl TextSystem {
         self.follow_language();
         self.follow_script_fonts();
         self.follow_family_features();
-        if laid.shaped_epoch != self.shaped_epoch {
+        if laid.shaped_epoch.get() != self.shaped_epoch {
             return None;
         }
         let cache_key = laid.lazy.as_ref()?.cache_key;
@@ -442,7 +443,7 @@ impl TextSystem {
         pl.width = out.width_top2.max;
         pl.full_width = out.full_width_top2.max;
         pl.height = out.height;
-        pl.shaped_epoch = self.shaped_epoch;
+        pl.shaped_epoch.set(self.shaped_epoch);
         if let Some(k) = pl.keyed.as_mut() {
             k.set_metrics(out.width_top2, out.full_width_top2, out.exact_int_y);
             k.unclean_shaped = k.unclean_shaped.saturating_add(out.unclean_added);
@@ -469,6 +470,7 @@ impl TextSystem {
             }
             None => pl.cache_cost(),
         };
+        if let Some(k) = pl.keyed.as_ref() { k.cost_units.set(cost.min(u32::MAX as usize) as u32); }
         let whole = pl.whole;
         let g = self.generation;
         self.paragraphs.insert(

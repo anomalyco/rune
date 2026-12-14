@@ -186,8 +186,11 @@ fn fallback_font_arrival_for_label_preserves_settled_multiline_text_input() {
             .families("Inter", "ui-monospace")
             .system_fonts(true),
     );
+    // Include PUA U+E000 in the initial label: `needs_no_font` skips any OS lookup on Frame 0
+    // while shaping a `.notdef` glyph so `has_unresolved_fallback` is deterministically armed
+    // even on hosts where a prewarmed synchronous CJK fallback hit fires immediately on Frame 1.
     let mut rt = Runtime::with_text(
-        State { label: "A".to_owned(), edit: TextEdit::new(&doc) },
+        State { label: "A\u{E000}".to_owned(), edit: TextEdit::new(&doc) },
         view,
         (320.0, 420.0),
         Env::new(true, 1.0),
@@ -212,7 +215,7 @@ fn fallback_font_arrival_for_label_preserves_settled_multiline_text_input() {
     let shaped_before_label = rt.text.shaped;
     drop(pl0);
 
-    // Update only the separate label from "A" to "に" to trigger CJK fallback arrival.
+    // Update only the separate label to "に" to trigger CJK fallback arrival.
     rt.update(|s, _| s.label = "に".to_owned());
     rt.frame(1.0 / 60.0);
 
@@ -236,7 +239,9 @@ fn fallback_font_arrival_for_label_preserves_settled_multiline_text_input() {
             "fallback arrival frame must shape only the 1 label and 0 editor paragraphs"
         );
     } else {
-        // Synchronous prewarmed cache-hit registration on Frame 1: only the label shapes.
+        // Prewarmed synchronous cache hit armed by Frame 0's unresolved glyph: run a follow-up
+        // frame so any `text_epoch_behind` relayout completes and verify only the label shaped.
+        rt.frame(2.0 / 60.0);
         assert!(
             rt.text.shaped - shaped_before_label <= 2,
             "sync fallback arrival must not rebuild the 600-line editor; shaped {}",

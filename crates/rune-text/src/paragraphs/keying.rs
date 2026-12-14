@@ -363,6 +363,7 @@ pub(crate) struct Keyed {
     pub(super) exact_int_y: bool,
     pub(super) primary_face: Option<fallback_retain::PrimaryFace>,
     pub(super) unclean_shaped: u32,
+    pub(super) cost_units: std::cell::Cell<u32>,
 }
 
 impl Keyed {
@@ -420,6 +421,7 @@ impl Keyed {
             exact_int_y,
             primary_face: None,
             unclean_shaped: 0,
+            cost_units: std::cell::Cell::new(0),
         }
     }
 

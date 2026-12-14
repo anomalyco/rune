@@ -761,7 +761,7 @@ fn fill_paragraphs_preserves_text_indent_and_applies_to_first_paragraph() {
         scale,
         code_block: crate::CodeBlockLayout::DEFAULT,
         whole: pl0.whole,
-        shaped_epoch: pl0.shaped_epoch,
+        shaped_epoch: pl0.shaped_epoch.clone(),
         newline: pl0.newline,
         blank_box: pl0.blank_box,
         disjoint_spans: pl0.disjoint_spans,
