@@ -219,17 +219,19 @@ pub(super) fn extension(uti: &str) -> Option<&'static str> {
 /// source (for example `screencaptureui`, Preview, or Mail) may unlink immediately once
 /// `-performDragOperation:` returns.
 pub(super) fn is_ephemeral_drop_path(path: &Path) -> bool {
-    let comps: Vec<&str> = path
-        .components()
+    let parent_comps: Vec<&str> = path
+        .parent()
+        .into_iter()
+        .flat_map(Path::components)
         .filter_map(|c| match c {
             Component::Normal(s) => s.to_str(),
             _ => None,
         })
         .collect();
-    if comps.iter().any(|&c| c == "rune-drops") {
+    if parent_comps.iter().any(|&c| c == "rune-drops") {
         return false;
     }
-    if comps.iter().any(|&c| {
+    if parent_comps.iter().any(|&c| {
         c == "TemporaryItems"
             || c == ".TemporaryItems"
             || c == "Mail Downloads"
@@ -248,7 +250,7 @@ pub(super) fn is_ephemeral_drop_path(path: &Path) -> bool {
     {
         return true;
     }
-    comps.windows(5).any(|w| {
+    parent_comps.windows(5).any(|w| {
         w[0] == "Library" && w[1] == "Containers" && !w[2].is_empty() && w[3] == "Data" && w[4] == "tmp"
     })
 }

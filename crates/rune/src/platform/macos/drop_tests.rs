@@ -497,6 +497,8 @@ fn ephemeral_drop_path_detection() {
 
     assert!(!is_ephemeral_drop_path(Path::new("/var/folders/ab/cd/T/rune-drops/123-456-0/Image.png")));
     assert!(!is_ephemeral_drop_path(Path::new("/Users/alice/Desktop/photo.png")));
+    assert!(!is_ephemeral_drop_path(Path::new("/Users/alice/Desktop/NSIRD_notes.txt")));
+    assert!(!is_ephemeral_drop_path(Path::new("/Users/alice/Desktop/TemporaryItems.txt")));
     assert!(!is_ephemeral_drop_path(Path::new("/Volumes/Work/clip.mov")));
     assert!(!is_ephemeral_drop_path(Path::new("/Applications/Safari.app")));
     assert!(!is_ephemeral_drop_path(Path::new("/tmp/notes.txt")));
