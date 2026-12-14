@@ -1,9 +1,10 @@
-//! Unit tests for lazy auto-armed `PoseOnly` scrollports, `after_presented` decoupling on
-//! `PoseOnly` submits, in-certificate programmatic `Tx::scroll_to_y` routing, and disjoint
-//! offscreen image shelf uploads vs fail-closed bound-page/visible-slot writes.
+//! Unit tests for lazy auto-armed `PoseOnly` scrollports, stationary release + multi-viewport
+//! switching, `after_presented` decoupling and completion/abort draining, in-certificate
+//! programmatic `Tx::scroll_to_y` end-to-end routing, and disjoint offscreen image shelf uploads.
 
 use std::cell::Cell;
 use std::rc::Rc;
+use std::time::Duration;
 
 use crate::frame::after_presented::{AfterPresentedTracker, WaitKind};
 use crate::pixels::{Backing, DirtyImages};
@@ -11,7 +12,7 @@ use crate::present::{PoseFastPathState, PoseRejectReason};
 use crate::runtime::scroll::offset::ScrollRequest;
 use crate::{
     Color, Cx, El, Env, GesturePhase, GrowthSpec, Pixels, PresentedOutcome, Runtime, ScrollSpec,
-    SurfaceFit, TextStyle, WheelEvent, col, el, text,
+    SurfaceFit, TextStyle, WheelEvent, col, el, row, text,
 };
 
 const WIN_BG: Color = Color { r: 0.06, g: 0.08, b: 0.11, a: 1.0 };
@@ -23,6 +24,7 @@ struct AutoScrollState {
     views: Rc<Cell<u64>>,
     rows: usize,
     backdrop_blur: bool,
+    header_rev: u32,
     outcomes: Vec<PresentedOutcome>,
     tile: Option<Pixels>,
 }
@@ -33,6 +35,7 @@ impl AutoScrollState {
             views: Rc::new(Cell::new(0)),
             rows,
             backdrop_blur: false,
+            header_rev: 0,
             outcomes: Vec::new(),
             tile: None,
         }
@@ -72,17 +75,52 @@ fn auto_scroll_view(s: &AutoScrollState, _: &mut Cx<AutoScrollState>) -> El {
                 )
             },
         );
-    // Deliberately NO `.retained_layer(...)` — must stay passthrough while stationary and
-    // lazily auto-arm on scroll!
-    el().w_full().h_full().fill(WIN_BG).child(
+    el().w_full()
+        .h_full()
+        .fill(WIN_BG)
+        .child(
+            text(format!("hdr-{}", s.header_rev))
+                .font(TextStyle::new(10.0, 400.0))
+                .color(Color::WHITE),
+        )
+        .child(
+            col()
+                .key("auto-scroller")
+                .absolute(20.0, 20.0)
+                .size(200.0, 160.0)
+                .fill(SCROLLER_BG)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .child(list),
+        )
+}
+
+fn dual_scroll_view(_: &(), _: &mut Cx<()>) -> El {
+    let make_pane = |sc_key: &'static str, list_key: &'static str| {
+        let list = col()
+            .key(list_key)
+            .w_full()
+            .gap(4.0)
+            .growth(GrowthSpec::default())
+            .virtual_rows(
+                200,
+                32.0,
+                move |_: &(), i| format!("{list_key}-{i}").into(),
+                |_: &(), i| el().size(110.0, 28.0).fill(if i % 2 == 0 { BAND_A } else { BAND_B }),
+            );
         col()
-            .key("auto-scroller")
-            .absolute(20.0, 20.0)
-            .size(200.0, 160.0)
+            .key(sc_key)
+            .size(120.0, 160.0)
             .fill(SCROLLER_BG)
             .scroll(ScrollSpec { stick_bottom: false })
-            .child(list),
-    )
+            .child(list)
+    };
+    row()
+        .w_full()
+        .h_full()
+        .gap(10.0)
+        .fill(WIN_BG)
+        .child(make_pane("pane-a", "rows-a"))
+        .child(make_pane("pane-b", "rows-b"))
 }
 
 fn settle_initial<S: 'static>(rt: &mut Runtime<S>) {
@@ -130,7 +168,7 @@ fn drain_all_atlas_uploads<S: 'static>(rt: &mut Runtime<S>) {
 }
 
 #[test]
-fn scroll_virtual_rows_without_retained_layer_lazily_auto_arms_and_stays_passthrough_stationary() {
+fn scroll_virtual_rows_without_retained_layer_lazily_auto_arms_and_releases_when_stationary() {
     let mut rt = Runtime::new(
         AutoScrollState::new(300),
         auto_scroll_view,
@@ -157,7 +195,7 @@ fn scroll_virtual_rows_without_retained_layer_lazily_auto_arms_and_stays_passthr
     let bridge = rt.core().paint.present.as_deref().expect("present bridge created on scroll");
     assert!(bridge.wants_lazy_pose_arm(), "lazy auto-arm must request GPU pose arm");
     assert_eq!(bridge.contents.len(), 1);
-    assert!(bridge.contents[0].virtual_window.is_some(), "auto-armed layer must carry VirtualWindowCertificate");
+    assert!(bridge.contents[0].virtual_window.is_some());
 
     // 3. Once armed, subsequent wheel deltas execute via PoseOnly with 0 view rebuilds.
     arm_bridge_direct(&mut rt, [260, 220]);
@@ -184,7 +222,57 @@ fn scroll_virtual_rows_without_retained_layer_lazily_auto_arms_and_stays_passthr
     assert_eq!(rt.state.views.get(), views0, "0 view rebuilds on auto-armed PoseOnly frames");
     assert_eq!(rt.present_pose_telemetry().pose_only_frames, 3);
 
-    // 4. Inner ineligible effect (backdrop_blur) fails closed identically to explicit retained layers.
+    // 4. After gesture ends and a stationary rebuild runs (without motion-gate instrumentation),
+    //    auto-pose releases cleanly instead of staying perpetually active.
+    rt.wheel_event(
+        WheelEvent::new(0.0, 0.0)
+            .at(100.0, 100.0)
+            .phase(GesturePhase::Ended)
+            .precise(true),
+    );
+    rt.core_mut()
+        .paint
+        .present
+        .as_deref_mut()
+        .unwrap()
+        .clear_lazy_pose_arm();
+    rt.update(|s, _| s.header_rev += 1);
+    let _ = rt.frame(1.0 / 60.0);
+    rt.update(|s, _| s.header_rev += 1);
+    let _ = rt.frame(1.0 / 60.0);
+    assert!(
+        !rt.core().has_active_retained_layers(),
+        "settled stationary scrollport must release auto-pose capture",
+    );
+
+    // 5. With two virtual viewports, scrolling pane A then settling lets pane B auto-arm later.
+    let mut dual = Runtime::new((), dual_scroll_view, (260.0, 200.0), Env::new(true, 1.0));
+    settle_initial(&mut dual);
+    dual.wheel_event(WheelEvent::new(0.0, -10.0).at(60.0, 80.0).precise(true));
+    let _ = dual.frame(1.0 / 60.0);
+    assert!(dual.core().has_active_retained_layers());
+    dual.core_mut().paint.present.as_deref_mut().unwrap().clear_lazy_pose_arm();
+    let _ = dual.frame(1.0 / 60.0);
+    dual.wheel_event(WheelEvent::new(0.0, -10.0).at(190.0, 80.0).precise(true));
+    let _ = dual.frame(1.0 / 60.0);
+    let pane_b_id = dual
+        .core()
+        .tree
+        .nodes
+        .iter()
+        .find(|n| n.key.as_deref() == Some("pane-b"))
+        .expect("pane-b node")
+        .id;
+    assert!(
+        dual.core()
+            .paint
+            .present
+            .as_deref()
+            .is_some_and(|b| b.contents.len() == 1 && b.contents[0].root_node == pane_b_id),
+        "second virtual viewport must auto-arm once first viewport settles",
+    );
+
+    // 6. Inner ineligible effect (backdrop_blur) fails closed identically to explicit retained layers.
     let mut bad = Runtime::new(
         AutoScrollState { backdrop_blur: true, ..AutoScrollState::new(300) },
         auto_scroll_view,
@@ -206,7 +294,7 @@ fn scroll_virtual_rows_without_retained_layer_lazily_auto_arms_and_stays_passthr
 }
 
 #[test]
-fn programmatic_scroll_to_y_routes_in_certificate_via_pose_only_and_fails_closed_outside_overscan() {
+fn programmatic_scroll_to_y_routes_end_to_end_via_pose_only_and_fails_closed_on_mutations_or_empty() {
     let mut rt = Runtime::new(
         AutoScrollState::new(300),
         auto_scroll_view,
@@ -216,6 +304,12 @@ fn programmatic_scroll_to_y_routes_in_certificate_via_pose_only_and_fails_closed
     rt.set_paint_keep_strict(true);
     settle_initial(&mut rt);
     assert!(!rt.core().paint.has_presenter());
+
+    // Empty-jumps programmatic request (unknown key / glide-only) must never panic.
+    {
+        let (core, mut app) = rt.split_mut();
+        core.scroll_to_offsets(&mut app, vec![ScrollRequest::to("missing-key", None, Some(10.0))]);
+    }
 
     // First Tx::scroll_to_y lazily triggers auto-arm on the virtual scrollport.
     rt.update(|_, tx| {
@@ -231,18 +325,28 @@ fn programmatic_scroll_to_y_routes_in_certificate_via_pose_only_and_fails_closed
             .present
             .as_deref()
             .is_some_and(|b| b.wants_lazy_pose_arm()),
-        "programmatic scroll_to_y must request lazy auto-arm",
     );
 
     arm_bridge_direct(&mut rt, [260, 220]);
     let views0 = rt.state.views.get();
 
-    // In-certificate programmatic scroll routes through PropertyUpdate::ScrollDelta -> PoseOnly!
-    rt.with_driver(&mut |core, app| {
-        core.scroll_to_offsets(app, vec![ScrollRequest::to("auto-scroller", None, Some(28.0))]);
+    // End-to-end live-only Tx::scroll_to_y + after_presented + wake_after(ZERO) routes through
+    // try_route_pending_pose_scroll -> PoseOnly with 0 view rebuilds!
+    rt.update(|_, tx| {
+        tx.live_only();
+        tx.scroll_to_y("auto-scroller", 28.0);
+        tx.after_presented(|s: &mut AutoScrollState, outcome, _| s.outcomes.push(outcome));
+        tx.wake_after(Duration::ZERO);
     });
+    rt.core_mut().schedule_pending_wakes();
+    let routed = {
+        let (core, mut app) = rt.split_mut();
+        core.try_route_pending_pose_scroll(&mut app)
+    };
+    assert!(routed, "pure in-certificate Tx::scroll_to_y must route without forcing Full frame");
     assert!((scroll_y_of(&rt, "auto-scroller") - 28.0).abs() < 1e-5);
-    assert_eq!(rt.core().can_pose_only_frame(), Ok(()));
+    assert!(!rt.core().needs_commit(), "routed scroll must clear pending commit work");
+    assert!(rt.core().can_pose_only_frame_ignoring_poll());
     let plan = rt
         .core_mut()
         .step_retained_pose_only([260, 220], 1, 1)
@@ -256,33 +360,43 @@ fn programmatic_scroll_to_y_routes_in_certificate_via_pose_only_and_fails_closed
     assert_eq!(rt.state.views.get(), views0, "0 view rebuilds on in-certificate scroll_to_y");
     assert_eq!(rt.present_pose_telemetry().pose_only_frames, 1);
 
-    // Out-of-certificate programmatic jump crosses overscan -> fails closed cleanly with rearm.
-    rt.with_driver(&mut |core, app| {
-        core.scroll_to_offsets(app, vec![ScrollRequest::to("auto-scroller", None, Some(2_400.0))]);
+    // Same-frame state/view mutation alongside Tx::scroll_to_y MUST fail closed (never PoseOnly)!
+    rt.update(|s, tx| {
+        s.header_rev += 1;
+        tx.scroll_to_y("auto-scroller", 36.0);
     });
-    assert!(
-        matches!(
-            rt.present_pose_state(),
-            PoseFastPathState::Reconcile {
-                reason: PoseRejectReason::OutsidePaintedCoverage,
-                ..
-            }
-        ),
-        "out-of-certificate scroll_to_y must fail closed to Reconcile, got {:?}",
+    let routed_dirty = {
+        let (core, mut app) = rt.split_mut();
+        core.try_route_pending_pose_scroll(&mut app)
+    };
+    assert!(!routed_dirty, "view mutation alongside scroll_to_y must fail closed");
+    let _ = rt.frame(0.0);
+    assert!(rt.state.views.get() > views0, "mutated frame must run view rebuild");
+
+    // Re-arm and verify out-of-certificate programmatic jump crosses overscan -> Reconcile + rearm.
+    arm_bridge_direct(&mut rt, [260, 220]);
+    {
+        let (core, mut app) = rt.split_mut();
+        core.scroll_to_offsets(&mut app, vec![ScrollRequest::to("auto-scroller", None, Some(2_400.0))]);
+    }
+    assert!(matches!(
         rt.present_pose_state(),
-    );
+        PoseFastPathState::Reconcile {
+            reason: PoseRejectReason::OutsidePaintedCoverage,
+            ..
+        }
+    ));
     assert!(
         rt.core()
             .paint
             .present
             .as_deref()
             .is_some_and(|b| b.wants_lazy_pose_arm()),
-        "out-of-certificate scroll_to_y must preserve same-gesture rearm",
     );
 }
 
 #[test]
-fn after_presented_does_not_veto_pose_only_and_delivers_on_drawable_confirmation() {
+fn after_presented_delivers_on_window_drawable_and_headless_pose_completion_and_abort() {
     let mut rt = Runtime::new(
         AutoScrollState::new(300),
         auto_scroll_view,
@@ -291,7 +405,6 @@ fn after_presented_does_not_veto_pose_only_and_delivers_on_drawable_confirmation
     );
     settle_initial(&mut rt);
 
-    // Trigger lazy auto-arm via scroll and arm the bridge.
     rt.wheel_event(
         WheelEvent::new(0.0, -8.0)
             .at(100.0, 100.0)
@@ -301,58 +414,73 @@ fn after_presented_does_not_veto_pose_only_and_delivers_on_drawable_confirmation
     let _ = rt.frame(1.0 / 120.0);
     arm_bridge_direct(&mut rt, [260, 220]);
 
-    // Queue a live-only Tx::after_presented callback alongside an in-certificate wheel scroll.
+    // 1. Windowed drawable confirmation path: pending after_presented must not veto PoseOnly.
     rt.update(|_, tx| {
         tx.live_only();
         tx.after_presented(|s: &mut AutoScrollState, outcome, _| s.outcomes.push(outcome));
     });
     assert!(rt.core().has_pending_after_presented());
-
     rt.wheel_event(
         WheelEvent::new(0.0, -6.0)
             .at(100.0, 100.0)
             .phase(GesturePhase::Moved)
             .precise(true),
     );
-    assert_eq!(
-        rt.core().can_pose_only_frame(),
-        Ok(()),
-        "pending after_presented must not veto PoseOnly",
-    );
-    let plan = rt
-        .core_mut()
-        .step_retained_pose_only([260, 220], 1, 1)
-        .expect("PoseOnly step succeeds with pending after_presented");
+    assert_eq!(rt.core().can_pose_only_frame(), Ok(()));
+    let plan = rt.core_mut().step_retained_pose_only([260, 220], 1, 1).expect("PoseOnly step");
     let drawable_seq = 77u64;
     if let Some(bridge) = rt.core_mut().paint.present.as_deref_mut() {
         bridge.note_pose_submit_succeeded(plan.encoded_frame_id);
         bridge.note_host_frame_encoded_for_id(plan.encoded_frame_id, Some(1), Some(drawable_seq), None);
     }
-
-    // Host settles the PoseOnly submit: claims after_presented IDs and confirms on drawable present.
     let ids = rt.core_mut().take_after_presented();
     assert_eq!(ids.len(), 1);
-    assert!(!rt.core().has_pending_after_presented());
     let mut tracker = AfterPresentedTracker::default();
     assert!(tracker.push(WaitKind::Drawable(drawable_seq), ids).is_empty());
-
     let ts = crate::time::now();
     let outcome = PresentedOutcome::Presented(Some(ts));
-    let _ = rt
-        .core_mut()
-        .paint
-        .present
-        .as_deref_mut()
-        .unwrap()
-        .apply_drawable_outcome(drawable_seq, outcome);
+    let _ = rt.core_mut().paint.present.as_deref_mut().unwrap().apply_drawable_outcome(drawable_seq, outcome);
     let mut completed = Vec::new();
     tracker.complete_drawable(drawable_seq, outcome, &mut completed);
-    assert_eq!(completed.len(), 1);
-    for (id, delivered_outcome) in completed {
-        rt.core_mut().answer_after_presented(id, delivered_outcome);
+    for (id, o) in completed {
+        rt.core_mut().answer_after_presented(id, o);
     }
     let _ = rt.frame(0.0);
     assert_eq!(rt.state.outcomes, vec![outcome]);
+
+    // 2. Headless PoseOnly completion drains queued after_presented with Presented(None).
+    arm_bridge_direct(&mut rt, [260, 220]);
+    rt.update(|_, tx| {
+        tx.live_only();
+        tx.after_presented(|s: &mut AutoScrollState, outcome, _| s.outcomes.push(outcome));
+    });
+    rt.wheel_event(
+        WheelEvent::new(0.0, -6.0)
+            .at(100.0, 100.0)
+            .phase(GesturePhase::Moved)
+            .precise(true),
+    );
+    let _ = rt.present_step_pose_headless([260, 220]).expect("headless PoseOnly completion");
+    assert!(!rt.core().has_pending_after_presented());
+    let _ = rt.frame(0.0);
+    assert_eq!(rt.state.outcomes.last(), Some(&PresentedOutcome::Presented(None)));
+
+    // 3. Headless PoseOnly post-admission abort (mismatched target size) drains with Discarded.
+    arm_bridge_direct(&mut rt, [260, 220]);
+    rt.update(|_, tx| {
+        tx.live_only();
+        tx.after_presented(|s: &mut AutoScrollState, outcome, _| s.outcomes.push(outcome));
+    });
+    rt.wheel_event(
+        WheelEvent::new(0.0, -6.0)
+            .at(100.0, 100.0)
+            .phase(GesturePhase::Moved)
+            .precise(true),
+    );
+    assert!(rt.present_step_pose_headless([512, 512]).is_err());
+    assert!(!rt.core().has_pending_after_presented());
+    let _ = rt.frame(0.0);
+    assert_eq!(rt.state.outcomes.last(), Some(&PresentedOutcome::Discarded));
 }
 
 #[test]
@@ -366,7 +494,6 @@ fn disjoint_offscreen_image_upload_preserves_pose_only_while_recreate_or_visible
     drain_all_atlas_uploads(&mut rt);
     assert_eq!(rt.core().images.dirty_images(), DirtyImages::None);
 
-    // Lazily auto-arm on scroll and arm bridge with page 0 bound to `visible_tile`.
     rt.wheel_event(
         WheelEvent::new(0.0, -8.0)
             .at(100.0, 100.0)
@@ -377,7 +504,6 @@ fn disjoint_offscreen_image_upload_preserves_pose_only_while_recreate_or_visible
     drain_all_atlas_uploads(&mut rt);
     arm_bridge_direct(&mut rt, [260, 220]);
 
-    // Queue an in-certificate wheel step so PoseOnly is ready.
     rt.wheel_event(
         WheelEvent::new(0.0, -5.0)
             .at(100.0, 100.0)
@@ -386,7 +512,7 @@ fn disjoint_offscreen_image_upload_preserves_pose_only_while_recreate_or_visible
     );
     assert_eq!(rt.core().can_pose_only_frame(), Ok(()));
 
-    // 1. Disjoint offscreen shelf upload on page 0 (non-overlapping slot, no texture growth):
+    // 1. Disjoint offscreen shelf upload on page 0 (fresh virgin slot, page_writes_all_disjoint == true):
     //    must preserve PoseOnly!
     let offscreen_tile = Pixels::from_rgba_gpu_only(32, 32, [220, 90, 40, 255].repeat(32 * 32));
     let placed = rt
@@ -395,6 +521,7 @@ fn disjoint_offscreen_image_upload_preserves_pose_only_while_recreate_or_visible
         .place(&offscreen_tile, [32.0, 32.0])
         .expect("place offscreen tile on same shelf page");
     assert_eq!(placed.page, 0);
+    assert!(rt.core().images.page_writes_all_disjoint(0));
     assert!(matches!(rt.core().images.dirty_images(), DirtyImages::Rects(_)));
     assert!(rt.core().dirty_images_safe_for_pose_only());
     assert_eq!(
@@ -423,7 +550,6 @@ fn disjoint_offscreen_image_upload_preserves_pose_only_while_recreate_or_visible
     assert_eq!(
         rt.core().can_pose_only_frame(),
         Err(PoseRejectReason::CompositorOrEffectPass),
-        "bound page texture growth/recreation must fail closed out of PoseOnly",
     );
     drain_all_atlas_uploads(&mut rt);
     assert_eq!(rt.core().can_pose_only_frame(), Ok(()));
@@ -441,14 +567,8 @@ fn disjoint_offscreen_image_upload_preserves_pose_only_while_recreate_or_visible
 
     // 4. Visible-slot in-place rewrite overlaps an armed instance's sampled slot -> fail closed!
     visible_tile.set_gpu_only(32, 32, [90, 230, 110, 255].repeat(32 * 32));
-    assert!(
-        rt.core_mut().images.try_refresh_shown_in_place().is_some(),
-        "visible tile refresh in place",
-    );
+    assert!(rt.core_mut().images.try_refresh_shown_in_place().is_some());
     assert!(matches!(rt.core().images.dirty_images(), DirtyImages::Rects(_)));
     assert!(!rt.core().dirty_images_safe_for_pose_only());
-    assert!(
-        rt.core().can_pose_only_frame().is_err(),
-        "visible-slot rewrite must fail closed out of PoseOnly",
-    );
+    assert!(rt.core().can_pose_only_frame().is_err());
 }

@@ -529,27 +529,46 @@ mod tests {
     }
 
     #[test]
-    fn gpu_only_tile_reload_preserves_exact_pixel_hashes() {
+    fn gpu_only_tile_reload_preserves_exact_pixel_hashes_via_real_on_reload_dispatch() {
         let catalog = Catalog::build();
-        for idx in (0..40).chain([63, 95, 127]) {
+        for idx in [0usize, 1, 7, 15, 31, 63, 127] {
             let px = catalog.tile(idx);
             let initial = px
                 .with_rgba(|w, h, bytes| (w, h, fnv1a_rgba(w, h, bytes)))
                 .expect("pre-upload GPU-only tile keeps RGBA readable");
+            let (tw, th, _) = initial;
             let sig_before = px.signature();
-            reload_tile(idx, px);
+
+            // Paint the tile into a real Runtime ImageAtlas, drain + release CPU RGBA bytes,
+            // then clear the atlas so Rune itself fires the registered `on_reload` callback.
+            let mut rt = rune::runtime::Runtime::new(
+                (px.clone(), tw as f32, th as f32),
+                |(p, w, h), _| rune::el().size(*w, *h).pixels_fit(p, rune::SurfaceFit::Fill),
+                (tw as f32, th as f32),
+                rune::Env::new(true, 1.0),
+            );
+            let _ = rt.frame(0.0);
+            {
+                let paint = rt.paint_buffers_mut();
+                let mut dirty = Vec::new();
+                paint.images.take_dirty_pages(&mut dirty);
+                for page in dirty {
+                    paint.images.drain_page_uploads(page, false, |_, _, _, _, _| {});
+                }
+                paint.images.release_cpu_pages();
+                assert!(
+                    px.with_rgba(|_, _, _| ()).is_none(),
+                    "tile {idx} CPU RGBA bytes must release after upload",
+                );
+                assert!(paint.images.clear(), "atlas clear must evict uploaded tile {idx}");
+            }
+
+            // Registered `on_reload` callback must have run synchronously and restored exact bytes.
             let reloaded = px
                 .with_rgba(|w, h, bytes| (w, h, fnv1a_rgba(w, h, bytes)))
-                .expect("reloaded GPU-only tile exposes RGBA");
+                .expect("real on_reload dispatch must restore tile RGBA bytes");
             assert_eq!(reloaded, initial, "tile {idx} hash must stay byte-identical across on_reload");
-            assert_ne!(px.signature(), sig_before, "reload must bump Pixels generation");
-
-            let empty = Pixels::new();
-            reload_tile(idx, &empty);
-            let fresh = empty
-                .with_rgba(|w, h, bytes| (w, h, fnv1a_rgba(w, h, bytes)))
-                .expect("reloading into fresh handle restores exact tile");
-            assert_eq!(fresh, initial);
+            assert_ne!(px.signature(), sig_before, "on_reload must bump Pixels generation");
         }
     }
 

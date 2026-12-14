@@ -260,7 +260,7 @@ impl RuntimeCore {
                 if !hand_moved.contains(&id) { hand_moved.push(id); }
             }
         }
-        let pose_vp = (anchors.is_empty() && !any_glide && !jumps.is_empty() && jumps.iter().all(|&(id, h, ..)| !h && id == jumps[0].0)).then_some(jumps[0].0);
+        let pose_vp = jumps.first().map(|j| j.0).filter(|&vp| anchors.is_empty() && !any_glide && jumps.iter().all(|&(id, h, ..)| !h && id == vp));
         let prev_pose_y = pose_vp.and_then(|id| self.scroll.scrolls.get(&id).map(|st| st.offset));
         self.scroll.apply_jumps(&self.tree.nodes, self.clock, &jumps, &mut hand_moved);
         // Landing mounts the virtual rows there, which measure and can move the end it clamped to.
@@ -305,7 +305,7 @@ impl RuntimeCore {
             let st = self.scroll.scrolls.get(&id)?;
             Some((id, prev_pose_y.is_some_and(|y0| (st.offset - y0).abs() > 1e-6), rune_motion::Vec2::new(st.x.offset as f32, st.offset as f32)))
         }) {
-            let clean = self.commit.commits == commits_before && !self.needs_commit();
+            let clean = self.commit.commits == commits_before && !self.needs_commit() && !self.commit.relayout;
             self.route_programmatic_scroll_to_retained_pose(id, new_off, moved, clean);
         } else if any_glide || !jumps.is_empty() {
             self.invalidate_pose_for_programmatic_scroll();

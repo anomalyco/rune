@@ -205,9 +205,15 @@ impl RuntimeCore {
                 self.invalidate_pose_on_route(reason, Some(new_offset), Vec2::ZERO, rearm);
                 return false;
             }
-            if armed.root_node == viewport_id && armed.virtual_window.is_none() {
-                self.invalidate_pose_on_route(PoseRejectReason::UnsupportedSubtree, Some(new_offset), Vec2::ZERO, false);
-                return false;
+            if armed.root_node == viewport_id {
+                let Some(cert) = armed.virtual_window else {
+                    self.invalidate_pose_on_route(PoseRejectReason::UnsupportedSubtree, Some(new_offset), Vec2::ZERO, false);
+                    return false;
+                };
+                if cert.commit_gen != self.commit.commit_gen() {
+                    self.invalidate_pose_on_route(PoseRejectReason::UnrelatedDirtyOrCommit, Some(new_offset), Vec2::ZERO, false);
+                    return false;
+                }
             }
             return self.route_wheel_to_retained_pose(viewport_id, new_offset, Vec2::ZERO, moved);
         }
@@ -335,7 +341,7 @@ impl RuntimeCore {
 
     /// Returns `true` when viewport `viewport_id` has no unsupported virtual list, stick-bottom,
     /// scroll-snap, or scroll-observer callbacks requiring a full UI pass.
-    pub(super) fn viewport_allows_pose_only_scroll(&self, viewport_id: NodeId) -> bool {
+    pub(in crate::runtime) fn viewport_allows_pose_only_scroll(&self, viewport_id: NodeId) -> bool {
         let Some(&i) = self.tree.node_index.get(&viewport_id) else {
             return false;
         };
@@ -348,6 +354,12 @@ impl RuntimeCore {
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn can_pose_only_frame(&self) -> Result<(), PoseRejectReason> {
         self.can_pose_only_frame_with_options(false, false)
+    }
+
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[inline]
+    pub(crate) fn can_pose_only_frame_ignoring_poll(&self) -> bool {
+        self.can_pose_only_frame_with_options(false, true).is_ok()
     }
 
     /// Like [`Self::can_pose_only_frame`], also admitting a single armed touch-coasting fling

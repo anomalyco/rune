@@ -103,12 +103,18 @@ impl super::Renderer {
                 plan.encoded_frame_id,
                 crate::present::PoseRejectReason::SubmitFailed,
             );
+            for id in rt.core_mut().take_after_presented() {
+                rt.core_mut().answer_after_presented(id, crate::PresentedOutcome::Discarded);
+            }
             return Err(crate::present::PoseRejectReason::SubmitFailed);
         };
         target.copy(&mut encoder);
         let _ = self.submit(queue, encoder);
         if let Some(bridge) = rt.core_mut().paint.present.as_deref_mut() {
             bridge.note_pose_submit_succeeded_with_stats(plan.encoded_frame_id, submit);
+        }
+        for id in rt.core_mut().take_after_presented() {
+            rt.core_mut().answer_after_presented(id, crate::PresentedOutcome::Presented(None));
         }
         Ok((plan, submit))
     }

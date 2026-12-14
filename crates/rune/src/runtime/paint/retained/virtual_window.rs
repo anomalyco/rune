@@ -511,7 +511,7 @@ impl RuntimeCore {
     /// arm-time logical `f64` [`crate::present::ScrollThresholdBounds`] against current runtime
     /// generations, observer report states, virtual-list state, and candidate `f64` + snapped
     /// scroll offsets.
-    pub(super) fn verify_armed_virtual_window_live(
+    pub(in crate::runtime) fn verify_armed_virtual_window_live(
         &self,
         armed: &ArmedPoseLayer,
         candidate_scroll: Option<(f64, f64)>,
@@ -695,7 +695,7 @@ impl RuntimeCore {
                 continue;
             }
             let st_active = self.scroll.scrolls.get(&vp_id).is_some_and(|st| {
-                st.frame_scroll_motion || st.moving() || st.user_hand_moving() || self.scroll.wheel_phased_carries(vp_id, now)
+                st.moving() || st.user_hand_moving() || self.scroll.wheel_phased_carries(vp_id, now)
             });
             let keep = h.auto_pose_viewport == Some(vp_id)
                 && (st_active
@@ -749,17 +749,19 @@ impl RuntimeCore {
                 || page.height == 0
                 || page.block_meta().is_some()
                 || page.standalone_meta().is_some()
-                || self.images.page_needs_upload_retry(d.page)
+                || page.needs_upload_retry()
             {
                 return false;
             }
             let full_page = d.rect == [0, 0, page.width, page.height] && d.slot == [0, 0, page.width, page.height];
             if full_page && page.is_shown() { return false; }
-            for inst in bridge.base_instances.iter().chain(&content.instances) {
+            let mut page_sampled = false;
+            for inst in bridge.base_instances.iter().chain(content.instances.iter()) {
                 if inst.kind() != Some(Kind::Image) { continue; }
                 let p = inst.params[0];
                 if !p.is_finite() || p < 0.0 || p.fract() != 0.0 { return false; }
                 if p as usize != d.page { continue; }
+                page_sampled = true;
                 if full_page { return false; }
                 let [u0, v0, uw, vh] = inst.uv;
                 if !inst.uv.iter().all(|v| v.is_finite()) || uw < 0.0 || vh < 0.0 { return false; }
@@ -774,6 +776,9 @@ impl RuntimeCore {
                 if u0.max(du0) < (u0 + uw).min(du1) && v0.max(dv0) < (v0 + vh).min(dv1) {
                     return false;
                 }
+            }
+            if !full_page && (page_sampled || page.is_shown()) && !self.images.page_writes_all_disjoint(d.page) {
+                return false;
             }
         }
         true

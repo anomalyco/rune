@@ -133,9 +133,11 @@ impl Host {
             return;
         };
         let epochs_before = renderer.pose_epochs();
+        let img_binds_before = renderer.armed_pose_image_binding_hash();
         let rt = self.app.rt_mut();
         renderer.upload_images(&gpu.device, &gpu.queue, &mut rt.images);
         let still_valid = renderer.pose_epochs() == epochs_before
+            && renderer.armed_pose_image_binding_hash() == img_binds_before
             && rt.dirty_images_safe_for_pose_only()
             && pose_plan
                 .as_ref()
