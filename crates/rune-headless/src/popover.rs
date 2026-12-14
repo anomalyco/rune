@@ -2,7 +2,7 @@
 //! caller-supplied floating surface [`El`], ARIA popup attributes, floating placement, focus
 //! return, and optional outside-press / Escape dismissal without any default visual chrome.
 
-use rune::{El, HasPopup, TxHandler, row};
+use rune::{El, HasPopup, Transition, TxHandler, row};
 
 use super::dismiss::Dismiss;
 use super::floating::FloatingPlacement;
@@ -52,9 +52,14 @@ pub(crate) use builder_setters;
 /// Generates shared floating anchor, placement, and surface setters across overlay builders.
 macro_rules! floating_builder_setters {
     (placement: $($field:ident).+) => {
-        /// Preferred placement relative to the trigger (preserves the configured gap and boundary).
+        /// Preferred placement relative to the trigger (preserves the configured gap, margin, and boundary).
         pub fn placement(mut self, placement: $crate::Placement) -> Self {
             self.$($field).+ = self.$($field).+.set_placement(placement);
+            self
+        }
+        /// Minimum inset in points from viewport/boundary edges (default `8.0`).
+        pub fn margin(mut self, margin: f32) -> Self {
+            self.$($field).+ = self.$($field).+.margin(margin);
             self
         }
         /// Confines the floating surface to the element keyed `key` (intersected with the window)
@@ -188,6 +193,8 @@ pub struct Popover {
     focus_return: bool,
     dismiss: Option<Dismiss>,
     on_close: Option<TxHandler>,
+    transition: Option<Transition>,
+    wrap_anchored: Option<Box<dyn FnOnce(El) -> El>>,
 }
 
 impl Popover {
@@ -215,6 +222,8 @@ impl Popover {
             focus_return: true,
             dismiss: None,
             on_close: None,
+            transition: None,
+            wrap_anchored: None,
         }
     }
 
@@ -244,6 +253,25 @@ impl Popover {
     pub fn on_close_handler(mut self, handler: TxHandler) -> Self {
         self.dismiss = None;
         self.on_close = Some(handler);
+        self
+    }
+
+    /// Sets an enter/exit [`Transition`] on the anchored floating surface (applied before
+    /// [`Self::wrap_anchored`]).
+    pub fn transition(mut self, transition: Transition) -> Self {
+        self.transition = Some(transition);
+        self
+    }
+
+    /// Transforms the anchored floating surface after [`FloatingPlacement::apply`] and
+    /// [`Self::transition`] before pushing it into `layer`.
+    pub fn wrap_anchored(mut self, wrap: impl FnOnce(El) -> El + 'static) -> Self {
+        self.wrap_anchored = Some(Box::new(wrap));
+        self
+    }
+
+    pub(crate) fn wrap_anchored_boxed(mut self, wrap: Box<dyn FnOnce(El) -> El>) -> Self {
+        self.wrap_anchored = Some(wrap);
         self
     }
 
@@ -297,7 +325,12 @@ impl Popover {
             surface = d.mount_anchored(surface, &anchor_key, layer);
         }
 
-        layer.push(self.floating.apply(surface, &anchor_key));
+        let mut anchored = self.floating.apply(surface, &anchor_key);
+        apply_opt!(anchored; self.transition => transition);
+        if let Some(wrap) = self.wrap_anchored {
+            anchored = wrap(anchored);
+        }
+        layer.push(anchored);
         anchor
     }
 }
