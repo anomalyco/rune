@@ -10,7 +10,7 @@ use parking_lot::{Condvar, Mutex};
 use crate::pace_state::{self, PaceThreadEvent};
 
 use super::super::{Obj, Shared};
-use super::value_retired;
+use super::{completed, value_retired};
 
 /// Frames the CPU may run ahead of the GPU by default (3-drawable triple buffering).
 pub(in super::super) const IN_FLIGHT: usize = 2;
@@ -346,31 +346,48 @@ impl Shared {
 
     /// Drains every unretired submission on `surface_id` before reconfiguring its `CAMetalLayer`.
     ///
-    /// Waits for Metal to mark each pending command buffer through the surface's newest in-flight
-    /// submission completed (which terminates cleanly even on GPU fault), then retires them so
-    /// every `CAMetalDrawable` returns before layer properties change.
-    pub(in super::super) fn drain_surface(&self, surface_id: u64) {
+    /// Returns `true` once no tracked in-flight work remains for `surface_id`, or `false` when
+    /// device loss left unretired command buffers outstanding or a pending submission waits on an
+    /// external `MTLEvent` (refusing to block or mutate `CAMetalLayer` under either condition).
+    pub(in super::super) fn drain_surface(&self, surface_id: u64) -> bool {
         let target = {
             let signaled = self.event.signaledValue();
             let mut st = self.lock();
             if self.lost.lock().message.is_some() {
                 st.frames.clear();
-                return;
+                return st.retire.is_empty();
             }
             st.prune_retired_frames(signaled);
-            st.frames
+            let Some(value) = st
+                .frames
                 .iter()
                 .filter(|f| f.surface_id == surface_id)
                 .map(|f| f.value)
                 .max()
-        };
-        let Some(target) = target else {
-            return;
+            else {
+                return true;
+            };
+            // Mirror `wait_texture_idle`: refuse to block when any pending buffer up to `value`
+            // waits on an external `MTLEvent`, whose signaler may live on this thread or another API.
+            if st
+                .retire
+                .iter()
+                .any(|p| p.value <= value && p.has_external_wait && !completed(&p.cb))
+            {
+                return false;
+            }
+            value
         };
         self.wait_cbs_through(target);
         self.retire_inner(true, false);
         let signaled = self.event.signaledValue();
-        self.lock().prune_retired_frames(signaled);
+        let mut st = self.lock();
+        st.prune_retired_frames(signaled);
+        if self.lost.lock().message.is_some() {
+            st.frames.clear();
+            return st.retire.is_empty();
+        }
+        !st.frames.iter().any(|f| f.surface_id == surface_id)
     }
 
     /// Non-blocking per-surface in-flight gate: returns `Ok(())` when `surface_id` has room for

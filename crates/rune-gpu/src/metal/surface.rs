@@ -333,8 +333,15 @@ impl SurfaceInterface for MetalSurface {
         // When explicitly tagging the layer (`Srgb`, `DisplayP3`, `Extended*`, `Bt2100*`), save
         // the pre-override `colorspace` so returning to `Auto` restores it cleanly.
         let max_in_flight = config.desired_maximum_frame_latency.clamp(1, 2) as usize;
-        let prev_configured = {
+        let (prev_shared, prev_configured) = 'configure: {
             let _layer_guard = self.layer_lock.lock();
+            let prev_shared = self.configured.lock().as_ref().map(|c| c.shared.clone());
+            if let Some(prev) = &prev_shared {
+                prev.cancel_pace_wake(self.id);
+                if !prev.drain_surface(self.id) {
+                    break 'configure (prev_shared, None);
+                }
+            }
             let current_colorspace = layer.colorspace();
             let (target_space, wants_edr, prev_configured) = {
                 let mut guard = self.configured.lock();
@@ -366,10 +373,6 @@ impl SurfaceInterface for MetalSurface {
             }
             self.last_timeout.store(TIMEOUT_NONE, Ordering::Relaxed);
             self.wake_armed.store(false, Ordering::Release);
-            if let Some(prev) = &prev_configured {
-                prev.shared.cancel_pace_wake(self.id);
-                prev.shared.drain_surface(self.id);
-            }
 
             layer.setDevice(Some(&device.shared.device));
             layer.setPixelFormat(mtl_format);
@@ -396,9 +399,10 @@ impl SurfaceInterface for MetalSurface {
                 layer.setAllowsNextDrawableTimeout(true);
                 layer.setDisplaySyncEnabled(!matches!(config.present_mode, wgpu::PresentMode::Immediate | wgpu::PresentMode::AutoNoVsync));
             }
-            prev_configured
+            (prev_shared, prev_configured)
         };
         drop(prev_configured);
+        drop(prev_shared);
     }
 
     fn get_current_texture(&self) -> (Option<DispatchTexture>, wgpu::SurfaceStatus, DispatchSurfaceOutputDetail) {
