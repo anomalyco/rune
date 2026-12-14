@@ -720,7 +720,11 @@ pub(super) fn vp_change_unshifted_ok(
     let (r, sr) = (k.prev[o], k.prev_shift[o]);
     let (prev_vp, cur_vp) = (k.prev_vp, k.vp);
     let prev_h = k.inh[o];
-    let vp_edges = if pcold.snap_layer == 0 && prev_h.turn == 0 && !prev_h.in_cache() {
+    let vp_edges = if pcold.snap_layer == 0
+        && prev_h.turn == 0
+        && !prev_h.in_cache()
+        && (sr.flags & HAS_LAYER) == 0
+    {
         k.effective_vp_changed_edges(pinh_clip, vis_clip)
     } else {
         super::reclip::changed_edges(prev_vp, cur_vp, prev_vp, cur_vp)

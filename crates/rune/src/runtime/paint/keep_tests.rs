@@ -952,16 +952,16 @@ fn effective_vp_changed_edges_reuses_fixed_clip_sidebar_across_viewport_resize()
     assert_eq!(k.effective_vp_changed_edges([0.0, 0.0, 120.0, 200.0], [0.0, 0.0, 120.0, 200.0]), 0);
     assert_eq!(k.effective_vp_changed_edges([0.0, 0.0, 420.0, 200.0], [0.0, 0.0, 420.0, 200.0]), 1 << 2);
     assert_eq!(k.effective_vp_changed_edges([0.0, 0.0, f32::NAN, 200.0], [0.0, 0.0, 120.0, 200.0]), 1 << 2);
+    assert_eq!(k.effective_vp_changed_edges([0.0, 0.0, 120.0, f32::INFINITY], [0.0, 0.0, 120.0, 200.0]), 1 << 2);
 
     fn view(_: &(), _: &mut Cx<()>) -> El {
-        let card = Color { r: 0.2, g: 0.4, b: 0.7, a: 1.0 };
-        let accent = Color { r: 0.7, g: 0.3, b: 0.2, a: 1.0 };
-        let sidebar = col()
-            .key("sidebar")
-            .size(120.0, 200.0)
-            .clip_soft(0.0)
+        let (card, accent) = (Color { r: 0.2, g: 0.4, b: 0.7, a: 1.0 }, Color { r: 0.7, g: 0.3, b: 0.2, a: 1.0 });
+        let iso = col().key("iso_layer").size(120.0, 24.0).opacity(0.6).blur(4.0)
+            .child(el().key("layer_overflow").absolute(430.0, 0.0).size(40.0, 20.0).fill(accent));
+        let sidebar = col().key("sidebar").size(120.0, 200.0).clip_soft(0.0)
             .child(el().key("flush").size(120.0, 32.0).fill(card))
-            .child(el().key("unsnapped").size(120.0, 24.0).pixel_snap(false).fill(accent));
+            .child(el().key("unsnapped").size(120.0, 24.0).pixel_snap(false).fill(accent))
+            .child(iso);
         row().key("root").w_full().h_full().child(sidebar).child(el().key("main").grow(1.0).h_full().fill(Color::BLACK))
     }
     let make = || Runtime::new((), view, (400.0, 200.0), Env::new(true, 1.0));

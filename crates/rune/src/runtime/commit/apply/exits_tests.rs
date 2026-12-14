@@ -501,7 +501,7 @@ fn scratch_exit_slots_preserves_chaining_across_sequential_and_multi_parent_dele
     assert!(rt.commit.apply_scratch.estimated_bytes() > 0);
 
     // Step 3: settle all exits and verify rest() trims scratch cleanly.
-    rt.update(|_, tx| tx.instant());
+    rt.update(|_, tx| tx.settle());
     rt.frame(1.0 / 60.0);
     rt.rest();
     assert!(rt.tree.exit_slots.is_empty());

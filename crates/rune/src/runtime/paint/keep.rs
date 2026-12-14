@@ -299,6 +299,12 @@ impl PaintKeep {
         let (prev_vp, cur_vp) = (self.prev_vp, self.vp);
         let raw = reclip::changed_edges(prev_vp, cur_vp, prev_vp, cur_vp);
         if raw == 0
+            || !prev_vp
+                .iter()
+                .chain(&cur_vp)
+                .chain(&clip)
+                .chain(&paint_clip)
+                .all(|v| v.is_finite())
             || !(prev_vp[2] > prev_vp[0]
                 && prev_vp[3] > prev_vp[1]
                 && cur_vp[2] > cur_vp[0]
