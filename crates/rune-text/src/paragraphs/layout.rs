@@ -732,8 +732,15 @@ impl TextSystem {
         let blank_box = [qa + ((line - (qa + qd)) * 0.5).floor(), asc_px, desc_px];
         let (width, full_width) = (width_top2.max, full_width_top2.max);
         exact_int_y &= y < 16_777_216.0;
-        // Share layout spans across widths; omit full-doc `Rc<str>` copy when `TextEdit` rev hint is present.
-        let keyed = no_pills_or_blocks.then(|| Keyed::new(self.last_paragraphs.as_deref(), content, keyed_hint, &layout_spans, layout_disjoint, style_key, start_flow, width_top2, full_width_top2, exact_int_y));
+        // Share unchanged content/spans across widths and commits; omit full-doc `Rc<str>` copy when `TextEdit` rev hint is present.
+        let keyed = no_pills_or_blocks.then(|| {
+            let source = self
+                .last_paragraphs
+                .as_deref()
+                .filter(|o| o.whole == whole && (o.keyed.is_some() || o.lazy.is_some()))
+                .or_else(|| prev.filter(|p| p.whole == whole));
+            Keyed::new(source, content, keyed_hint, &layout_spans, layout_disjoint, style_key, start_flow, width_top2, full_width_top2, exact_int_y)
+        });
         let id = types::ParagraphLayoutId::next();
         let lazy = (waiting > 0)
             .then(|| {

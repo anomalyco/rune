@@ -271,6 +271,10 @@ impl Keyed {
                 Some(
                     last_keyed
                         .and_then(|k| k.content.as_ref())
+                        .or_else(|| {
+                            last.and_then(|l| l.lazy.as_deref())
+                                .and_then(|lz| lz.content.as_whole_rc())
+                        })
                         .filter(|c| ***c == *content)
                         .cloned()
                         .unwrap_or_else(|| Rc::from(content)),
@@ -280,6 +284,7 @@ impl Keyed {
         let spans = (!layout_spans.is_empty()).then(|| {
             last_keyed
                 .and_then(|k| k.spans.as_ref())
+                .or_else(|| last.and_then(|l| l.lazy.as_deref()).map(|lz| &lz.spans))
                 .filter(|s| s.as_ref() == layout_spans)
                 .cloned()
                 .unwrap_or_else(|| Rc::from(layout_spans))
