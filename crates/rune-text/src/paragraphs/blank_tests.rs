@@ -132,7 +132,7 @@ fn blank_separators_share_rc_per_width_and_isolate_retained_snapshots() {
 fn blank_alignment_parity_against_independent_single_blank_layouts() {
     let style = TextStyle::new(14.0, 400.0);
     let doc = "alpha\n\nbeta\n\n\ngamma\n";
-    for align in [Alignment::Start, Alignment::Middle, Alignment::End] {
+    for align in [Alignment::Start, Alignment::Center, Alignment::End] {
         for max_width in [Some(320.0), None] {
             for scale in [1.0f32, 2.0] {
                 let mut ts = local_text_system();
@@ -384,4 +384,135 @@ fn resize_with_controlled_fill_budget_matches_fresh_layout_geometry() {
     }
     assert!(!fresh.waiting());
     assert_geometry_equal(&resized, &fresh);
+}
+
+#[test]
+fn multi_blank_splice_cache_cost_deduplicates_all_distinct_blank_pointers() {
+    let mut ts = local_text_system();
+    let style = TextStyle::new(14.0, 400.0);
+    let doc1 = "head\n\nleft\nmid\nright\n\ntail\n";
+    let pl1 = expect_paragraphs(ts.layout_text(
+        &note_input(doc1, style, false),
+        true,
+        1.0,
+        Some(300.0),
+        Alignment::Start,
+        None,
+    ));
+    assert!(!pl1.waiting());
+    let blank_a = Rc::clone(&pl1.paragraphs[1].layout);
+    assert!(Rc::ptr_eq(&blank_a, &pl1.paragraphs[5].layout));
+    assert!(Rc::ptr_eq(&blank_a, &pl1.paragraphs[7].layout));
+
+    // Splice 6 new blank lines between nonblank `left` and `right` (< LAZY_MIN newlines so
+    // `try_splice_paragraphs` runs with no adjacent blank seed and allocates a second shared blank).
+    let doc2 = "head\n\nleft\nmid1\n\n\n\n\n\n\nmid2\nright\n\ntail\n";
+    let pl2 = expect_paragraphs(ts.layout_text(
+        &note_input(doc2, style, false),
+        true,
+        1.0,
+        Some(300.0),
+        Alignment::Start,
+        Some(&TextLayout::Paragraphs(Rc::clone(&pl1))),
+    ));
+    assert_eq!(pl2.paragraphs.len(), 15);
+    let blank_b = Rc::clone(&pl2.paragraphs[4].layout);
+    assert!(
+        !Rc::ptr_eq(&blank_a, &blank_b),
+        "middle splice bounded by nonblank lines must produce a second distinct shared blank Rc",
+    );
+    for idx in [1, 12, 14] {
+        assert!(Rc::ptr_eq(&blank_a, &pl2.paragraphs[idx].layout));
+    }
+    for idx in 4..10 {
+        assert!(Rc::ptr_eq(&blank_b, &pl2.paragraphs[idx].layout));
+    }
+
+    // `cache_cost` must charge 6 nonblank paragraphs + 2 distinct blank pointers (8 total, not 15).
+    let bytes: usize = pl2.paragraphs.iter().map(|p| p.end_byte() - p.start_byte()).sum();
+    let meta_bytes = pl2.paragraphs.len() * std::mem::size_of::<Paragraph>();
+    let expected_cost = bytes + (8usize - 1) * 32 + meta_bytes.div_ceil(64);
+    assert_eq!(
+        pl2.cache_cost(),
+        expected_cost,
+        "multi-blank splice must deduplicate every distinct shared blank Rc in cache_cost",
+    );
+}
+
+#[test]
+fn deleting_first_paragraph_under_text_indent_reindents_promoted_blank() {
+    let mut ts = local_text_system();
+    let style = TextStyle::new(14.0, 400.0);
+    let scale = 2.0f32;
+    let max_w = 320.0f32;
+    let caret_w = 1.5 * scale;
+    let indent_pt = 24.0f32;
+
+    let pl1 = expect_paragraphs(ts.layout_text(
+        &TextInput { text_indent: indent_pt, ..note_input("hello\n\nworld\n\n", style, true) },
+        false,
+        scale,
+        Some(max_w),
+        Alignment::Start,
+        None,
+    ));
+    let unindented_rc = Rc::clone(&pl1.paragraphs[1].layout);
+    assert!(Rc::ptr_eq(&unindented_rc, &pl1.paragraphs[3].layout));
+    assert!(Rc::ptr_eq(&unindented_rc, &pl1.paragraphs[4].layout));
+
+    // Delete paragraph 0 (`hello\n`), promoting the former unindented blank at index 1 to index 0.
+    let pl2 = expect_paragraphs(ts.layout_text(
+        &TextInput { text_indent: indent_pt, ..note_input("\nworld\n\n", style, true) },
+        false,
+        scale,
+        Some(max_w),
+        Alignment::Start,
+        Some(&TextLayout::Paragraphs(Rc::clone(&pl1))),
+    ));
+    assert_eq!(pl2.paragraphs.len(), 4);
+    assert!(!Rc::ptr_eq(&pl2.paragraphs[0].layout, &unindented_rc));
+    assert!(!Rc::ptr_eq(&pl2.paragraphs[0].layout, &pl2.paragraphs[2].layout));
+    assert!(Rc::ptr_eq(&pl2.paragraphs[2].layout, &pl2.paragraphs[3].layout));
+    assert_eq!(
+        TextFlow::Paragraphs(&pl2).caret(0, Affinity::Downstream, caret_w).x0 as f32,
+        (indent_pt * scale).round(),
+    );
+
+    let mut fresh_ts = local_text_system();
+    let fresh = expect_paragraphs(fresh_ts.layout_text(
+        &TextInput { text_indent: indent_pt, ..note_input("\nworld\n\n", style, true) },
+        false,
+        scale,
+        Some(max_w),
+        Alignment::Start,
+        None,
+    ));
+    assert_geometry_equal(&pl2, &fresh);
+
+    // Inserting a new paragraph 0 demotes the indented blank to index 1, dropping first-line indent.
+    let pl3 = expect_paragraphs(ts.layout_text(
+        &TextInput { text_indent: indent_pt, ..note_input("inserted\n\nworld\n\n", style, true) },
+        false,
+        scale,
+        Some(max_w),
+        Alignment::Start,
+        Some(&TextLayout::Paragraphs(Rc::clone(&pl2))),
+    ));
+    assert!(!Rc::ptr_eq(&pl3.paragraphs[1].layout, &pl2.paragraphs[0].layout));
+    assert!(Rc::ptr_eq(&pl3.paragraphs[3].layout, &pl3.paragraphs[4].layout));
+    assert_eq!(
+        TextFlow::Paragraphs(&pl3)
+            .caret(pl3.paragraphs[1].start_byte(), Affinity::Downstream, caret_w)
+            .x0 as f32,
+        0.0,
+    );
+    let fresh3 = expect_paragraphs(fresh_ts.layout_text(
+        &TextInput { text_indent: indent_pt, ..note_input("inserted\n\nworld\n\n", style, true) },
+        false,
+        scale,
+        Some(max_w),
+        Alignment::Start,
+        None,
+    ));
+    assert_geometry_equal(&pl3, &fresh3);
 }

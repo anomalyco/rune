@@ -375,6 +375,7 @@ fn shared_blank_paragraphs_charge_layouts_gauge_once_and_leave_zero_detached_on_
     text.end_commit();
 
     text.supersede(shape);
+    text.end_commit();
     assert_eq!(text.paragraphs.len(), 0);
     assert_eq!(text.paragraphs.tracked_active_bytes(), 0);
     assert_eq!(text.paragraphs.detached_count(), 0);

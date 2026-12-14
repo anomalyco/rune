@@ -356,7 +356,10 @@ impl TextSystem {
             let ll_changed = prev.zip(kept_idx).is_some_and(|(p, oi)| {
                 crate::layout::indent::line_layout_at(&p.line_layouts, oi).hash_bits() != new_ll.hash_bits()
             });
-            let para_rebreak = rebreak || (k == 0 && rebreak_first) || ll_changed;
+            let indent_changed = prev.zip(kept_idx).is_some_and(|(p, oi)| {
+                (if oi == 0 { p.text_indent } else { 0.0 }) != para_indent
+            });
+            let para_rebreak = rebreak || (k == 0 && rebreak_first) || indent_changed || ll_changed;
             // The same paragraph at the other width (the same text, so the same index).
             let twin = other.and_then(|o| o.paragraphs.get(k)).filter(|o| !pretty_active && o.key == key && o.is_shaped());
             let kept = kept.filter(|_| !(para_rebreak && pretty_active));
@@ -629,7 +632,7 @@ impl TextSystem {
         let line = style.line_px() * scale;
         let pretty = spec.by_line && spec.pretty && !input;
         let pretty_active = pretty && max_width.is_some() && !matches!(style.family, Family::Mono | Family::SystemMono);
-        let can_share_blank = !spec.is_byte_order() && spec.hanging_indent.is_none();
+        let can_share_blank = !spec.is_byte_order() && spec.hanging_indent.is_none() && spec.text_indent == 0.0;
         let seed_blank = |p: &Paragraph, byte_at: usize| {
             (can_share_blank && p.is_shaped() && p.start == p.end && p.flow() == Flow::Ltr && p.y_frac == 0.0
                 && (layout_spans.is_empty() || spans_in(layout_spans, byte_at, byte_at, &[], layout_disjoint).next().is_none()))
