@@ -112,10 +112,18 @@ impl RuntimeCore {
         }
         let Some(v) = view else { return target };
         let rect = |i: usize| {
-            (self.paint.drawn.len() == nodes.len())
-                .then(|| self.paint.drawn[i])
-                .filter(|r| r[2] > 0.0 || r[3] > 0.0)
-                .map(|r| self.offset_xywh_for_presented(i, r))
+            if self.tree.built && self.paint.drawn.len() == nodes.len() {
+                return Some(self.paint.drawn[i])
+                    .filter(|r| r[2] > 0.0 || r[3] > 0.0)
+                    .map(|r| self.offset_xywh_for_presented(i, r));
+            }
+            let t = self.target_box_in_window(i);
+            let (w, h) = (t[2] - t[0], t[3] - t[1]);
+            if !(w > 0.0 || h > 0.0) {
+                return None;
+            }
+            let [sx, sy] = scrolled_delta_f64(nodes, &self.scroll.scrolls, &self.commit.virtuals, i);
+            Some([(f64::from(t[0]) + sx) as f32, (f64::from(t[1]) + sy) as f32, w, h])
         };
         // Not above (Shift+Tab: not below) each scrolled view from `j` out to `v`.
         let in_view = |j: usize| {
@@ -163,6 +171,7 @@ impl RuntimeCore {
         };
         let trap_modal = ctx.trap_modal_path.as_deref().and_then(|p| self.live(p));
         let layer_scope = ctx.layer_scope_path.as_deref().and_then(|p| self.live(p));
+        let clamp_scope = ctx.clamp_scope_path.as_deref().map(|p| self.clamp_scope_node(p));
         let group_member_in_view = |g: usize| {
             let end = (g + 1..nodes.len())
                 .find(|&m| nodes[m].parent() < Some(g))
@@ -175,6 +184,7 @@ impl RuntimeCore {
                     && self.can_focus(m)
                     && trap_modal.is_none_or(|modal| self.modal_own_member(modal, m))
                     && layer_scope.is_none_or(|layer| path_inside(nodes, m, layer))
+                    && clamp_scope.is_none_or(|opt| opt.is_some_and(|scope| m != scope && path_inside(nodes, m, scope)))
                     && self.tab_mode_admits(m, ctx.option_tab)
             };
             if back {
