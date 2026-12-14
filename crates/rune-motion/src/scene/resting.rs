@@ -10,6 +10,7 @@
 //! trace lazily promotes the affected node (and its ancestor chain, maintaining the closed active
 //! prefix invariant) into `Scene::nodes` from its exact resting pose.
 
+mod present;
 mod promote;
 mod query;
 
@@ -23,6 +24,8 @@ pub(super) const RESTING_MASK: u32 = !RESTING_BIT;
 const REST_ALIVE: u16 = 1 << 0;
 const REST_LANDED_IDENTITY: u16 = 1 << 1;
 const REST_ANCESTOR_PRESENTED: u16 = 1 << 2;
+const REST_PENDING_FRAME: u16 = 1 << 3;
+const REST_SUBTREE_PENDING: u16 = 1 << 4;
 
 /// Decoded handle stored in [`Scene::index`] or [`RestingNode::parent`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -97,6 +100,34 @@ impl RestingNode {
             self.flags &= !REST_ANCESTOR_PRESENTED;
         }
     }
+
+    #[inline]
+    pub(super) const fn has_pending_frame(&self) -> bool {
+        (self.flags & REST_PENDING_FRAME) != 0
+    }
+
+    #[inline]
+    pub(super) fn set_pending_frame(&mut self, on: bool) {
+        if on {
+            self.flags |= REST_PENDING_FRAME;
+        } else {
+            self.flags &= !REST_PENDING_FRAME;
+        }
+    }
+
+    #[inline]
+    pub(super) const fn has_subtree_pending(&self) -> bool {
+        (self.flags & REST_SUBTREE_PENDING) != 0
+    }
+
+    #[inline]
+    pub(super) fn set_subtree_pending(&mut self, on: bool) {
+        if on {
+            self.flags |= REST_SUBTREE_PENDING;
+        } else {
+            self.flags &= !REST_SUBTREE_PENDING;
+        }
+    }
 }
 
 /// Side store owned by [`Scene`] holding all lazy resting nodes and their parent links.
@@ -108,6 +139,10 @@ pub(super) struct RestingStore {
     /// For each active node carrying `FLAG_HAS_RESTING_CHILDREN`, its `(first_child, last_child)`
     /// doubly-linked list head/tail in `nodes`.
     pub(super) active_children: FxMap<u32, (u32, u32)>,
+    /// Queued `LayoutAnim::INSTANT` / `land_frame` target rects for already-presented resting
+    /// nodes, kept separate from `RestingNode::frame` until `frame()` / `present()` so pre-present
+    /// pose queries and same-commit promotions still observe the last presented pose.
+    pub(super) pending_frames: FxMap<u32, Rect>,
     pub(super) live: usize,
     /// Non-zero epoch stamped on newly inserted resting nodes; bumped in O(1) on `frame()` /
     /// `present()` whenever `has_unpresented` is set.
@@ -123,6 +158,7 @@ impl RestingStore {
             root_head: NONE,
             root_tail: NONE,
             active_children: FxMap::default(),
+            pending_frames: FxMap::default(),
             live: 0,
             current_epoch: 1,
             has_unpresented: false,
@@ -137,6 +173,31 @@ impl RestingStore {
     #[inline]
     pub(super) const fn is_presented(&self, rn: &RestingNode) -> bool {
         rn.unpresented_epoch != self.current_epoch
+    }
+
+    #[inline]
+    pub(super) fn has_pending_frames(&self) -> bool {
+        !self.pending_frames.is_empty()
+    }
+
+    /// Returns the resting node's current target frame (queued pending frame if any, else its
+    /// last presented `frame`).
+    #[inline]
+    pub(super) fn target_frame(&self, r: usize) -> Rect {
+        let rn = &self.nodes[r];
+        if rn.has_pending_frame() {
+            self.pending_frames.get(&(r as u32)).copied().unwrap_or(rn.frame)
+        } else {
+            rn.frame
+        }
+    }
+
+    /// Queues an in-place instant frame update on an already-presented resting node without
+    /// promoting it to active storage.
+    #[inline]
+    pub(super) fn queue_pending_frame(&mut self, r: usize, frame: Rect) {
+        self.nodes[r].set_pending_frame(true);
+        self.pending_frames.insert(r as u32, frame);
     }
 
     /// Marks every unpresented resting node as presented in O(1) (with a rare `u16::MAX` wrap sweep).
@@ -165,6 +226,11 @@ impl RestingStore {
                 self.active_children
                     .capacity()
                     .saturating_mul(size_of::<(u32, (u32, u32))>() + 1),
+            )
+            .saturating_add(
+                self.pending_frames
+                    .capacity()
+                    .saturating_mul(size_of::<(u32, Rect)>() + 1),
             )
     }
 }
@@ -559,6 +625,9 @@ impl Scene {
             self.bump_mutation_gen();
             let rn = self.resting.nodes[idx as usize];
             let id = rn.id;
+            if rn.has_pending_frame() {
+                self.resting.pending_frames.remove(&idx);
+            }
             self.transitions.release(rn.transition, id);
             self.visuals.release(rn.visual, id);
             self.store.remove_node(id);

@@ -321,7 +321,7 @@ impl Scene {
             x if x == prop::SCALE.id || x == prop::PRESENCE.id || x == prop::PRESENCE_OPACITY.id => {
                 l[0] = 1.0;
             }
-            x if x == prop::FRAME.id => l[..4].copy_from_slice(&rn.frame.edges()),
+            x if x == prop::FRAME.id => l[..4].copy_from_slice(&self.resting.target_frame(r).edges()),
             x if x == prop::RADIUS.id => l[..4].copy_from_slice(&self.visuals.get(rn.visual, rn.id).0.0),
             x if x == prop::FILL.id => l = lanes(&self.visuals.get(rn.visual, rn.id).1),
             x if x == prop::OFFSET.id

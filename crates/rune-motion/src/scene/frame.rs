@@ -219,7 +219,10 @@ impl Scene {
         if !force_full && !self.dirty_all && self.dirty_slots.is_empty() {
             self.presented_scale = scale;
             if scale_changed && self.resting.live_len() > 0 {
+                self.apply_pending_resting_frames_only();
                 self.emit_resting_on_scale_change();
+            } else if self.resting.has_pending_frames() {
+                self.present_pending_resting(scale);
             }
             self.resting.mark_all_presented();
             return;
@@ -268,19 +271,24 @@ impl Scene {
             self.dirty_slots.sort_unstable_by_key(|&s| self.order_pos[s as usize]);
             self.dirty_slots.dedup();
             self.out.reserve(self.dirty_slots.len());
-            for k in 0..self.dirty_slots.len() {
-                let i = self.dirty_slots[k] as usize;
-                let n = &mut self.nodes[i];
-                let parent_dirty = n.cascades();
-                let own = n.is_dirty() || n.is_paint_dirty();
-                n.clear_present_dirty();
-                if own || parent_dirty {
-                    self.present_node(i, scale, reduced, own, parent_dirty);
+            if !scale_changed && self.resting.has_pending_frames() {
+                self.present_mixed_sparse(scale, reduced);
+            } else {
+                for k in 0..self.dirty_slots.len() {
+                    let i = self.dirty_slots[k] as usize;
+                    let n = &mut self.nodes[i];
+                    let parent_dirty = n.cascades();
+                    let own = n.is_dirty() || n.is_paint_dirty();
+                    n.clear_present_dirty();
+                    if own || parent_dirty {
+                        self.present_node(i, scale, reduced, own, parent_dirty);
+                    }
                 }
+                self.dirty_slots.clear();
             }
-            self.dirty_slots.clear();
             self.presented_scale = scale;
             if scale_changed && self.resting.live_len() > 0 {
+                self.apply_pending_resting_frames_only();
                 self.emit_resting_on_scale_change();
             }
             self.resting.mark_all_presented();
@@ -293,18 +301,22 @@ impl Scene {
             }
         }
         self.dirty_slots.clear();
-        for k in 0..self.order.len() {
-            let i = self.order[k] as usize;
-            let parent = self.nodes[i].parent;
-            let parent_dirty = parent != NONE && self.nodes[parent as usize].cascades();
-            let n = &mut self.nodes[i];
-            let own = n.is_dirty() || n.is_paint_dirty();
-            let cascades = n.is_dirty() || parent_dirty;
-            n.set_cascades(cascades);
-            n.set_dirty(false);
-            n.set_paint_dirty(false);
-            if own || parent_dirty {
-                self.present_node(i, scale, reduced, own, parent_dirty);
+        if !scale_changed && self.resting.has_pending_frames() {
+            self.present_mixed_all(scale, reduced);
+        } else {
+            for k in 0..self.order.len() {
+                let i = self.order[k] as usize;
+                let parent = self.nodes[i].parent;
+                let parent_dirty = parent != NONE && self.nodes[parent as usize].cascades();
+                let n = &mut self.nodes[i];
+                let own = n.is_dirty() || n.is_paint_dirty();
+                let cascades = n.is_dirty() || parent_dirty;
+                n.set_cascades(cascades);
+                n.set_dirty(false);
+                n.set_paint_dirty(false);
+                if own || parent_dirty {
+                    self.present_node(i, scale, reduced, own, parent_dirty);
+                }
             }
         }
         for &slot in &self.order {
@@ -312,6 +324,7 @@ impl Scene {
         }
         self.presented_scale = scale;
         if scale_changed && self.resting.live_len() > 0 {
+            self.apply_pending_resting_frames_only();
             self.emit_resting_on_scale_change();
         }
         self.resting.mark_all_presented();

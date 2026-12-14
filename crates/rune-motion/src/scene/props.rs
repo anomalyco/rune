@@ -65,11 +65,15 @@ impl Scene {
         let i = match slot {
             SlotRef::Active(i) => i,
             SlotRef::Resting(r) => {
-                if self.resting.nodes[r].frame == frame && !has_store_frame {
+                if self.resting.target_frame(r) == frame && !has_store_frame {
                     return;
                 }
-                if !self.resting.is_presented(&self.resting.nodes[r]) && !has_store_frame {
-                    self.resting.nodes[r].frame = frame;
+                if !has_store_frame {
+                    if self.resting.is_presented(&self.resting.nodes[r]) {
+                        self.resting.queue_pending_frame(r, frame);
+                    } else {
+                        self.resting.nodes[r].frame = frame;
+                    }
                     return;
                 }
                 self.promote_resting(r)
@@ -87,9 +91,13 @@ impl Scene {
         }
         if frame.w != old.w { self.rebase_trailing(i, frame.w - old.w); }
         if frame.h != old.h { self.rebase_vertical(i, frame.h - old.h); }
-        self.end_path(i);
+        if self.nodes[i].has_path() {
+            self.end_path(i);
+        }
         self.nodes[i].frame = frame;
-        self.track_set(i, prop::FRAME, frame);
+        if has_store_frame || self.node_track(i, prop::FRAME.id).is_some() {
+            self.track_set(i, prop::FRAME, frame);
+        }
         self.mark_dirty(i);
     }
 
@@ -154,7 +162,7 @@ impl Scene {
                     && (self.store.active_len() == 0 || !self.store.is_node_animating(id))
             }
             Some(SlotRef::Resting(r)) => {
-                self.resting.nodes[r].frame == frame
+                self.resting.target_frame(r) == frame
                     && (self.store.active_len() == 0 || !self.store.is_node_animating(id))
             }
             None => false,

@@ -99,6 +99,12 @@ impl Scene {
         } else {
             (Rect::ZERO, Vec2::ZERO, REST_ZERO, LastPose::NONE, true)
         };
+        let pending_frame = if rn.has_pending_frame() {
+            self.resting.pending_frames.remove(&rs)
+        } else {
+            None
+        };
+        let needs_dirty = needs_dirty || pending_frame.is_some();
         let presence = if rn.landed_identity() {
             PresenceSlot::LandedIdentity
         } else {
@@ -111,7 +117,7 @@ impl Scene {
             last_child: NONE,
             next_sibling: NONE,
             prev_sibling: NONE,
-            frame: rn.frame,
+            frame: pending_frame.unwrap_or(rn.frame),
             opacity: rn.opacity,
             transition: rn.transition,
             visual: rn.visual,
@@ -218,6 +224,7 @@ impl Scene {
         while let Some((rs, ap, pox, poy, prx, pry, p_pres)) = work.pop() {
             let rn = self.resting.nodes[rs as usize];
             let was_presented = self.resting.is_presented(&rn);
+            let had_pending = rn.has_pending_frame();
             let child_last = rn.last_child;
             self.resting.nodes[rs as usize].first_child = NONE;
             self.resting.nodes[rs as usize].last_child = NONE;
@@ -235,11 +242,11 @@ impl Scene {
                 work.push((ch, new_slot, cox, coy, crx, cry, child_pres));
                 ch = prev_sib;
             }
-            promoted.push(new_slot as usize);
+            promoted.push((new_slot as usize, had_pending));
         }
-        for slot in promoted {
+        for (slot, had_pending) in promoted {
             self.nodes[slot].clear_present_dirty();
-            self.present_node_inner(slot, scale, reduced, false, true, false);
+            self.present_node_inner(slot, scale, reduced, had_pending, true, false);
         }
     }
 
@@ -296,6 +303,7 @@ impl Scene {
             }
         }
         debug_assert_eq!(self.resting.live_len(), 0);
+        debug_assert!(self.resting.pending_frames.is_empty());
     }
 
     /// Remaps active parent indices stored in `resting.active_children` and direct resting
@@ -334,6 +342,9 @@ impl Scene {
             }
             if self.resting.active_children.capacity() > 0 {
                 self.resting.active_children = FxMap::default();
+            }
+            if self.resting.pending_frames.capacity() > 0 {
+                self.resting.pending_frames = FxMap::default();
             }
             self.resting.root_head = NONE;
             self.resting.root_tail = NONE;
@@ -377,6 +388,19 @@ impl Scene {
                 pair.0 = map_rest(pair.0);
                 pair.1 = map_rest(pair.1);
             }
+            if !self.resting.pending_frames.is_empty() {
+                let mut next_pending = FxMap::with_capacity_and_hasher(
+                    self.resting.pending_frames.len(),
+                    Default::default(),
+                );
+                for (old_r, rect) in self.resting.pending_frames.drain() {
+                    let mapped = remap[old_r as usize];
+                    if mapped != NONE {
+                        next_pending.insert(mapped, rect);
+                    }
+                }
+                self.resting.pending_frames = next_pending;
+            }
             self.resting.nodes = new_nodes;
             self.resting.free = Vec::new();
         }
@@ -388,6 +412,16 @@ impl Scene {
             let ac_target = (self.resting.active_children.len().saturating_mul(2)).max(16);
             if self.resting.active_children.capacity() > ac_target.saturating_mul(2) {
                 self.resting.active_children.shrink_to(ac_target);
+            }
+        }
+        if self.resting.pending_frames.is_empty() {
+            if self.resting.pending_frames.capacity() > 0 {
+                self.resting.pending_frames = FxMap::default();
+            }
+        } else {
+            let pf_target = (self.resting.pending_frames.len().saturating_mul(2)).max(16);
+            if self.resting.pending_frames.capacity() > pf_target.saturating_mul(2) {
+                self.resting.pending_frames.shrink_to(pf_target);
             }
         }
     }

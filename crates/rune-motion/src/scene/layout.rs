@@ -38,14 +38,15 @@ impl Scene {
         let i = match self.slot_ref(id) {
             Some(SlotRef::Active(i)) => i,
             Some(SlotRef::Resting(r)) => {
-                if self.resting.nodes[r].frame == frame && !has_store_frame {
+                if self.resting.target_frame(r) == frame && !has_store_frame {
                     return;
                 }
-                if anim == LayoutAnim::INSTANT
-                    && !self.resting.is_presented(&self.resting.nodes[r])
-                    && !has_store_frame
-                {
-                    self.resting.nodes[r].frame = frame;
+                if anim == LayoutAnim::INSTANT && !has_store_frame {
+                    if self.resting.is_presented(&self.resting.nodes[r]) {
+                        self.resting.queue_pending_frame(r, frame);
+                    } else {
+                        self.resting.nodes[r].frame = frame;
+                    }
                     return;
                 }
                 self.promote_resting(r)
@@ -77,13 +78,26 @@ impl Scene {
         if anim == LayoutAnim::INSTANT
             && (had_path || pending_store_diff || self.store.is_animating(id, prop::FRAME))
         {
-            self.end_path(i);
+            if had_path {
+                self.end_path(i);
+            }
             self.nodes[i].frame = frame;
-            self.track_set(i, prop::FRAME, frame);
+            if has_store_frame || self.node_track(i, prop::FRAME.id).is_some() {
+                self.track_set(i, prop::FRAME, frame);
+            }
             self.mark_dirty(i);
             return;
         }
         if old == frame && !had_path && !pending_store_diff {
+            return;
+        }
+        if anim == LayoutAnim::INSTANT
+            && !has_store_frame
+            && self.node_track(i, prop::FRAME.id).is_none()
+        {
+            self.intent(id, Intent::POSITION | Intent::SIZE, 0.0);
+            self.nodes[i].frame = frame;
+            self.mark_dirty(i);
             return;
         }
         let ms = match anim.x.curve {
@@ -288,3 +302,7 @@ impl Scene {
         })
     }
 }
+
+#[cfg(test)]
+#[path = "layout_tests.rs"]
+mod tests;
