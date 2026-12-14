@@ -37,6 +37,7 @@ impl RuntimeCore {
         let keep_rearm = bridge.wants_lazy_pose_arm()
             && (self.passthrough_scrollport_virtual_filling(&bridge)
                 || self.passthrough_scrollport_sticky_clamped(&bridge));
+        let preserve_scroll = std::mem::take(&mut self.paint.keep.retained.preserve_scroll_on_next_commit);
         let frame = bridge.commit_captures(vp, scale, now_s);
         if bridge.contents.is_empty() {
             bridge.clear_base_stream();
@@ -45,7 +46,9 @@ impl RuntimeCore {
             }
             self.clear_active_retained_upload_sig();
         } else if let Some(mut frame) = frame {
-            self.sync_viewport_scroll_offsets_after_commit(&mut bridge, &mut frame, now_s);
+            if !preserve_scroll {
+                self.sync_viewport_scroll_offsets_after_commit(&mut bridge, &mut frame, now_s);
+            }
             bridge.save_base_and_composite(
                 &frame,
                 &mut self.instances,

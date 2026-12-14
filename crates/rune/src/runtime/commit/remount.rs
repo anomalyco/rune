@@ -112,6 +112,7 @@ impl Measurement<'_> {
         self,
         text: &mut TextSystem,
         boundary_env: RemountBoundaryEnv,
+        full_virtual_window: bool,
     ) -> RemountOutcome {
         self.virtual_culled.clear();
         self.key_diagnostics.begin_commit();
@@ -175,7 +176,9 @@ impl Measurement<'_> {
                 scroll_offset::shift_scroll_anchor(self.scrolls, self.touch_scroll, scroll_id, horizontal, delta, overscroll);
             }
             let shown = std::mem::take(&mut v.shown);
-            let budget = if pinned {
+            let budget = if full_virtual_window {
+                crate::el::virtual_list::SelectBudget::None
+            } else if pinned {
                 if v.has_deferred_overscan_fill() {
                     crate::el::virtual_list::SelectBudget::PinnedFill(&shown)
                 } else {
@@ -501,7 +504,7 @@ impl<S: 'static> Runtime<S> {
         let (core, app) = self.split_mut();
         let (m, text) = core.measurement(&app, true);
         matches!(
-            m.remount_virtuals(text, RemountBoundaryEnv::default()),
+            m.remount_virtuals(text, RemountBoundaryEnv::default(), false),
             RemountOutcome::Fallback | RemountOutcome::FallbackBlocked(..)
         )
     }

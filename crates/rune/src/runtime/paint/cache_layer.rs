@@ -111,6 +111,9 @@ pub(in crate::runtime) struct NodeCache {
     pub(in crate::runtime) glyphs: usize,
     pub(in crate::runtime) commit_gen: u64,
     pub(in crate::runtime) has_screen_units: bool,
+    /// True when the last paint emitted an elision-eligible, non-surface cache unelided solely
+    /// because its raster signature was not yet resident; cleared once `RasterPass::Elide` runs.
+    pub(in crate::runtime) awaiting_elision: bool,
     /// `El::system_material` draws recorded while painting this cached layer; empty (zero heap
     /// allocation) for cached subtrees with no material elements.
     pub(in crate::runtime) materials: Vec<CachedMaterial>,

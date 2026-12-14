@@ -495,6 +495,7 @@ impl RuntimeCore {
                     && st.max < prev_max - 1e-6
                     && st.offset < prev_max - 0.5
                     && st.offset >= st.max - 0.5
+                    && (st.shrink_cut() || !laid.is_some_and(|end| (st.offset - end).abs() <= 0.5))
                 {
                     // Content shrank down to meet a detached reader already at or below the new end
                     // (e.g. wheeled upward to offset 0 mid-collapse before `max` reached 0): stay

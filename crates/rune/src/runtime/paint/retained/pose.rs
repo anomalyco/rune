@@ -681,6 +681,7 @@ impl RuntimeCore {
                 && self.tree.built
                 && self.tree.built_matches()
             {
+                self.paint.keep.retained.preserve_scroll_on_next_commit = true;
                 self.paint.present = Some(bridge);
                 self.build();
                 return true;
@@ -691,6 +692,7 @@ impl RuntimeCore {
                 return true;
             }
             if self.tree.built && self.tree.built_matches() {
+                self.paint.keep.retained.preserve_scroll_on_next_commit = true;
                 self.paint.present = Some(bridge);
                 self.paint.keep.off_once = true;
                 self.build();

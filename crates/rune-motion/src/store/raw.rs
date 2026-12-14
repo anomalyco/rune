@@ -247,6 +247,11 @@ impl AnimationStore {
             if self.reduced_motion {
                 anim.curve = anim.reduce_for(class);
             }
+            let vel = match anim.velocity {
+                Velocity::Inherit => vel,
+                Velocity::Zero => 0.0,
+                Velocity::Uniform(u) => u,
+            };
             let rest_within = anim.sanitized_rest_within();
             let eps = anim.eps_for(class, self.pixel_scale);
             let blend = anim.resolved_blend();

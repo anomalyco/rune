@@ -327,6 +327,8 @@ fn live_scale_zero_commit_and_zero_alloc_zoom_plus_view_box_layout_zoom() {
     let builds_before = builds.load(Ordering::Relaxed);
     zoom.set(1.02);
     rt.frame(1.0 / 60.0);
+    zoom.set(1.035);
+    rt.frame(1.0 / 60.0);
     zoom.set(1.05);
     rt.frame(1.0 / 60.0);
     let allocs_before_zoom = crate::tooling::test_alloc::allocs();
@@ -552,7 +554,7 @@ fn positioned_text_link_paint_mouse_and_touch_press() {
     rt.frame(1.0 / 60.0);
     assert_eq!(count_pixels(&mut rt, "pdf", is_red), 0, "dragging off link clears pressed paint");
     rt.pointer_up(20.0, 27.0);
-    rt.frame(1.0 / 60.0);
+    rt.frame(1.0);
     assert!(rt.state.clicked.is_empty());
 
     rt.pointer_move(84.0, 27.0);

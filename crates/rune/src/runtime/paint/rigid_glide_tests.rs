@@ -43,6 +43,8 @@ fn continuous_subpixel_scroll_glides_every_frame_and_lands_snapped() {
     let scale = 1.5f32;
     let mut rt = Runtime::new((), view, (200.0, 200.0), Env::new(true, scale));
     rt.set_system_reduced_motion(false);
+    rt.set_font_smoothing(FontSmoothing::Windfoil);
+    rt.text.atlas.outlines.set_support(crate::text::outline::Support::Drawn);
     rt.frame(0.0);
 
     let y0 = fill_y_by_alpha(&rt, 0.85);
@@ -356,6 +358,8 @@ fn wheel_scroll_stays_continuous_mid_curve_and_lands_snapped() {
     let scale = 1.5f32;
     let mut rt = Runtime::new((), view, (200.0, 200.0), Env::new(true, scale));
     rt.set_system_reduced_motion(false);
+    rt.set_font_smoothing(FontSmoothing::Windfoil);
+    rt.text.atlas.outlines.set_support(crate::text::outline::Support::Drawn);
     rt.set_wheel_glide(true);
     rt.set_wheel_curve(WheelCurve::FastStart);
     rt.frame(0.0);
@@ -585,6 +589,8 @@ fn interrupting_in_bounds_coast_eases_subpixel_residual_without_snapping() {
 
     let mut rt = Runtime::new((), view, (200.0, 200.0), Env::new(true, 1.0));
     rt.set_system_reduced_motion(false);
+    rt.set_font_smoothing(FontSmoothing::Windfoil);
+    rt.text.atlas.outlines.set_support(crate::text::outline::Support::Drawn);
     rt.set_trackpad_momentum(true);
     rt.frame(0.0);
     rt.pointer_move(100.0, 100.0);
@@ -836,6 +842,8 @@ fn cpu_renderer_scroll_emits_integer_shifts_zero_subpy_and_hits_cpu_scroll_blitt
     // 1. GPU keeps full continuous 1/64-px subpixel RigidGlide during wheel scroll.
     let mut rt_gpu = Runtime::new((), view, (320.0, 256.0), Env::new(true, scale));
     rt_gpu.set_system_reduced_motion(false);
+    rt_gpu.set_font_smoothing(FontSmoothing::Windfoil);
+    rt_gpu.text.atlas.outlines.set_support(crate::text::outline::Support::Drawn);
     rt_gpu.set_wheel_glide(true);
     rt_gpu.set_wheel_curve(WheelCurve::FastStart);
     rt_gpu.frame(0.0);

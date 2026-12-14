@@ -263,13 +263,14 @@ fn live_conic_angle_and_live_dash_phase_update_immediately_without_view_rebuilds
     assert!((conic_angle_of(&rt) - 1.25).abs() < 1e-4);
     assert!((dash_phase_of(&rt) - 9.0).abs() < 1e-4);
 
-    // Non-finite values sanitize to 0.0 without view rebuilds.
-    rt.state.angle.set(f32::NAN);
-    rt.state.phase.set(f32::INFINITY);
+    // Non-finite values never propagate NaN/inf or trigger view rebuilds: `Live<f32>::set(NaN)`
+    // rejects and preserves the last valid angle, while `+inf` clamps to finite `f32::MAX`.
+    assert!(!rt.state.angle.set(f32::NAN));
+    assert!(rt.state.phase.set(f32::INFINITY));
     rt.frame(1.0 / 120.0);
     assert_eq!((rt.state.views.get(), rt.stats.commits), (views, commits));
-    assert_eq!(conic_angle_of(&rt), 0.0);
-    assert_eq!(dash_phase_of(&rt), 0.0);
+    assert!((conic_angle_of(&rt) - 1.25).abs() < 1e-4);
+    assert_eq!(dash_phase_of(&rt), f32::MAX);
 
     // Unrelated rebuild keeps the last latched live values.
     rt.state.angle.set(2.1);

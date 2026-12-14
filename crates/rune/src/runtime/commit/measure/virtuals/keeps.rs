@@ -298,7 +298,8 @@ pub(super) fn verify_nested_lists(
             m.nodes, inner_idx, scroll_idx, m.motion, v, raw_offset, held, eg::TreeGrowthMode::Applied,
         );
         let shown = std::mem::take(&mut v.shown);
-        let budget = if v.indexed && m.pass.spreads_rows() && !tx.commit.lands() {
+        let full_virtual_window = tx.cold.as_deref().is_some_and(|c| c.full_virtual_window);
+        let budget = if v.indexed && m.pass.spreads_rows() && !tx.commit.lands() && !full_virtual_window {
             crate::el::virtual_list::SelectBudget::Scroll(&shown)
         } else {
             crate::el::virtual_list::SelectBudget::None

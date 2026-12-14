@@ -114,8 +114,15 @@ impl<S: 'static> Runtime<S> {
         let frame = core
             .ensure_present_bridge(false)
             .send_property(update, now_s);
+        if !core.paint.host_dot_cycles().is_empty() {
+            core.paint.keep.off_once = true;
+        }
         let _ = core.sync_retained_present_for_upload();
-        frame
+        core.paint
+            .present
+            .as_deref()
+            .and_then(|b| b.latest_frame())
+            .or(frame)
     }
 
     /// Submits a caller-authored [`ScenePatch`] directly to the lazy presenter.
@@ -129,6 +136,9 @@ impl<S: 'static> Runtime<S> {
             .ensure_present_bridge(false)
             .apply_external_patch(patch, now_s);
         if res.is_ok() {
+            if !core.paint.host_dot_cycles().is_empty() {
+                core.paint.keep.off_once = true;
+            }
             let _ = core.sync_retained_present_for_upload();
         }
         res

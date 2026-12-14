@@ -93,6 +93,7 @@ pub(in crate::runtime::paint) struct RetainedKeepState {
     drawn_rect_entries: Vec<([f32; 4], crate::Live<[f32; 4]>)>,
     pub(super) close_ineligible: [Option<CloseIneligibleMemo>; 4],
     node_unpainted: bool,
+    pub(super) preserve_scroll_on_next_commit: bool,
 }
 
 impl RetainedKeepState {

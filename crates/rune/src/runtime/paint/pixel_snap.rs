@@ -592,7 +592,7 @@ impl Glides {
             out[k] += (at[k] - r[k]) * to_w;
             left = left.max((at[k] - r[k]).abs() * (1.0 - l.to) * (1.0 - weight));
         }
-        self.easing |= left > 1.0 / 128.0;
+        self.easing |= left > 1.0 / 128.0 || (l.to < 1.0 && left > 0.0);
         (out, rest)
     }
 

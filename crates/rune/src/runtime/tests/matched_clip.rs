@@ -1,7 +1,7 @@
 use super::*;
 use crate::render::{Instance, KIND_RECT};
 use crate::{Color, MotionElement, ScrollSpec};
-use rune_motion::{Curve, Easing};
+use rune_motion::{AnimExt, Curve, Easing, Velocity};
 
 const PIC_COLOR: Color = Color { r: 0.9, g: 0.2, b: 0.4, a: 1.0 };
 
@@ -22,7 +22,7 @@ fn gallery_view(s: &GalleryApp, _: &mut Cx<GalleryApp>) -> El {
     let make_pic = |key: &'static str, w: f32, h: f32| {
         let mut e = el().key(key).matched("pic").size(w, h).fill(PIC_COLOR);
         if s.linear_tween {
-            e = e.matched_motion(Curve::tween(0.24, Easing::LINEAR));
+            e = e.matched_motion(Curve::tween(0.24, Easing::LINEAR).velocity(Velocity::Zero));
         }
         if s.in_place {
             e = e.matched_in_place();

@@ -295,6 +295,7 @@ impl RuntimeCore {
             // (`row_reading`), while explicit `Commit::Instant`, `Commit::Settle`, window resizes
             // (even at unchanged target height), concealing, and `reduced_motion` snap immediately.
             let active_fold = g.glide().is_some() && g.moving();
+            let nested_fold = g.glide().is_some() && in_active_fold;
             let preserve_unprompted = active_fold
                 || grow_new_in_fold
                 || (in_active_fold && g.moving())
@@ -302,7 +303,7 @@ impl RuntimeCore {
             let row_instant = if preserve_unprompted { explicit_instant } else { instant };
             let snap_change = ((row_instant && !live) || resized) && !streaming && (h - g.target).abs() > 1e-4;
             let snap_resized_fold = resized && active_fold;
-            let snapped = tx.commit.lands() || !existed || first || self.reduced_motion || snap_change || snap_resized_fold || (row_reading && !active_fold);
+            let snapped = tx.commit.lands() || !existed || first || self.reduced_motion || snap_change || snap_resized_fold || (row_reading && !active_fold && !nested_fold);
             if snapped {
                 *g = g.restarted(h);
                 g.rested_at = (!g.moving() && g.paced()).then_some(self.clock);
