@@ -455,7 +455,7 @@ impl TextSystem {
             let tail_count = ps.len() - tail_start;
             let mut paragraphs = types::take_paragraph_vec(head_len + dirty_len + tail_count);
             paragraphs.extend_from_slice(&ps[..head_len]);
-            paragraphs.extend(new_mid.drain(..));
+            paragraphs.append(&mut new_mid);
             paragraphs.extend_from_slice(&ps[tail_start..]);
             (paragraphs, tail_count, prev_ref.lazy.clone())
         };

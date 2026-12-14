@@ -349,7 +349,7 @@ pub(super) fn lookup_edit_hint(content: &str) -> Option<EditHint> {
 pub(crate) struct Keyed {
     pub(super) content: Option<Rc<str>>,
     pub(super) model_id: Option<u64>,
-    pub(super) rev: Option<u64>,
+    pub(super) rev: std::cell::Cell<Option<u64>>,
     pub(super) text_hash: u64,
     pub(super) doc_len: usize,
     pub(super) spans: Option<Rc<[Span]>>,
@@ -406,7 +406,7 @@ impl Keyed {
         Self {
             content: content_rc,
             model_id,
-            rev,
+            rev: std::cell::Cell::new(rev),
             text_hash,
             doc_len: content.len(),
             spans,
@@ -424,6 +424,26 @@ impl Keyed {
         self.width_top2 = width_top2;
         self.full_width_top2 = full_width_top2;
         self.exact_int_y = exact_int_y;
+    }
+
+    /// Refreshes the tracked `TextEdit` revision watermark when a cache hit serves an unchanged
+    /// layout at a newer revision of the same `(model_id, doc_len, text_hash)` (e.g. after
+    /// `D0 -> D1 -> D0` Backspace/Undo), so a follow-up `D0 -> D2` edit still splices in O(1).
+    pub(super) fn refresh_hint_rev(&self, content: &str, incoming_shape_key: Option<u64>, hint: EditHint) {
+        if self.model_id != Some(hint.model_id)
+            || self.doc_len != content.len()
+            || self.text_hash != hint.text_hash
+            || self.rev.get() == Some(hint.rev)
+        {
+            return;
+        }
+        let certified = matches!(
+            (hint.certified_shape_key, incoming_shape_key),
+            (Some(cert), Some(sk)) if cert == sk
+        );
+        if certified || fx_hash_bytes(content.as_bytes()) == hint.text_hash {
+            self.rev.set(Some(hint.rev));
+        }
     }
 }
 
@@ -497,7 +517,7 @@ pub(super) fn reuse_bounds(
     })();
 
     let verified_hint = valid_hint.and_then(|(h, certified)| {
-        let (prev_model, prev_rev) = (keyed.model_id?, keyed.rev?);
+        let (prev_model, prev_rev) = (keyed.model_id?, keyed.rev.get()?);
         (prev_model == h.model_id).then_some((prev_rev, h, certified))
     });
 

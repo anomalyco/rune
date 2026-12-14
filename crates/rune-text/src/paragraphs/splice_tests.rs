@@ -71,7 +71,7 @@ fn build_partially_filled_direct_editor(
     };
     assert!(pl0.waiting(), "initial large direct editor layout must leave interior lines waiting");
     assert!(
-        pl0.keyed.as_ref().is_some_and(|k| k.content.is_none() && k.rev == Some(1) && k.model_id == Some(model)),
+        pl0.keyed.as_ref().is_some_and(|k| k.content.is_none() && k.rev.get() == Some(1) && k.model_id == Some(model)),
         "direct editor layout should omit Keyed::content and carry edit hint metadata"
     );
     assert!(pl0.lazy.is_some());
@@ -138,7 +138,7 @@ fn splice_single_char_edit_matches_cold_build_and_skips_tail_shift() {
     ParagraphLayout::note_edit_hint(doc0.as_ptr().addr(), doc0.len(), model, 1, h0, None);
     let tl0 = ts.layout_text(&plain_para_input(&doc0, style), true, scale, max_w, Alignment::Start, None);
     let TextLayout::Paragraphs(pl0) = tl0 else { panic!("expected ParagraphLayout") };
-    assert!(pl0.keyed.as_ref().is_some_and(|k| k.content.is_none() && k.rev == Some(1) && k.model_id == Some(model)));
+    assert!(pl0.keyed.as_ref().is_some_and(|k| k.content.is_none() && k.rev.get() == Some(1) && k.model_id == Some(model)));
 
     // Single-char edit inside paragraph 2 (`"para two"` -> `"para tXwo"`): height and lines unchanged.
     let mut doc1 = doc0.clone();
@@ -164,7 +164,7 @@ fn splice_single_char_edit_matches_cold_build_and_skips_tail_shift() {
     );
     let TextLayout::Paragraphs(pl1) = tl1 else { panic!("expected ParagraphLayout") };
     assert_eq!(ts.shaped - shaped_before, 1, "only the edited paragraph should be reshaped");
-    assert!(pl1.keyed.as_ref().is_some_and(|k| k.content.is_none() && k.rev == Some(2)));
+    assert!(pl1.keyed.as_ref().is_some_and(|k| k.content.is_none() && k.rev.get() == Some(2)));
     for i in [0usize, 1, 3, 4, 5] {
         assert!(Rc::ptr_eq(&pl0.paragraphs[i].layout, &pl1.paragraphs[i].layout), "para {i} layout reused");
         assert_eq!(pl0.paragraphs[i].y.to_bits(), pl1.paragraphs[i].y.to_bits(), "para {i} y unchanged");
@@ -817,7 +817,8 @@ fn settled_small_doc_preserves_cache_on_backspace_while_waiting_and_large_docs_s
     let mut ts = local_text_system();
     let h0 = keying::fx_hash_bytes(doc0.as_bytes());
     ParagraphLayout::note_edit_hint(doc0.as_ptr().addr(), doc0.len(), model, 1, h0, None);
-    let pl0 = finish_fill(&mut ts, layout_owned_para(&mut ts, &doc0, style, scale, max_w, None));
+    let pl0_raw = layout_owned_para(&mut ts, &doc0, style, scale, max_w, None);
+    let pl0 = finish_fill(&mut ts, pl0_raw);
     assert!(!pl0.waiting(), "48-paragraph prose doc should be settled");
     assert_eq!(pl0.paragraphs.len(), 95);
     assert!(pl0.paragraphs.len() < layout::INPLACE_SPLICE_MIN_PARAS);
@@ -846,12 +847,34 @@ fn settled_small_doc_preserves_cache_on_backspace_while_waiting_and_large_docs_s
     assert_eq!(pl0_back.id(), pl0_id);
     assert_eq!(Rc::as_ptr(&pl0_back.paragraphs[edited_rec].layout), pl0_edited_ptr);
     assert_eq!(ts.layout_id(&pl0_back.paragraphs[edited_rec].layout), Some(pl0_edited_lid));
+    assert_eq!(pl0_back.keyed.as_ref().expect("keyed").rev.get(), Some(3), "cache hit must refresh rev watermark");
 
-    // Repeating `insert("a")` (`D0 -> D1`) also hits the cached `D1` layout.
-    ParagraphLayout::note_edit_hint(doc1.as_ptr().addr(), doc1.len(), model, 4, h1, Some((3, 4, h0, h1, edit_at as u32, 0, 1)));
-    let pl1_back = layout_owned_para(&mut ts, &doc1, style, scale, max_w, Some(pl0_back));
-    assert_eq!((Rc::as_ptr(&pl1_back), pl1_back.id()), (pl1_rc_ptr, pl1_id));
-    drop(pl1_back);
+    // Divergent edit `D0 -> D2` (typing `'b'` after Backspace) must still hit O(1) `reuse_bounds`
+    // using the refreshed rev watermark instead of falling back to full-document re-keying.
+    let mut doc2 = doc0.clone();
+    doc2.insert(edit_at, 'b');
+    let h2 = keying::fx_hash_bytes(doc2.as_bytes());
+    ParagraphLayout::note_edit_hint(doc2.as_ptr().addr(), doc2.len(), model, 4, h2, Some((3, 4, h0, h2, edit_at as u32, 0, 1)));
+    let k0 = pl0_back.keyed.as_ref().expect("keyed");
+    let mut last_diff = None;
+    let b2 = reuse_bounds(&pl0_back, &doc2, lookup_edit_hint(&doc2), None, false, None, &[], true, k0.style_key, k0.start_flow, &mut last_diff)
+        .expect("D0 -> D2 after Backspace cache hit must still compute O(1) ReuseBounds");
+    assert_eq!((b2.head_len, b2.tail_start, b2.byte_delta), (edited_rec, edited_rec + 1, 1));
+    let pl2 = layout_owned_para(&mut ts, &doc2, style, scale, max_w, Some(pl0_back));
+    assert_eq!(Rc::as_ptr(&pl2.paragraphs[0].layout), pl0_first_ptr, "D0 -> D2 shares unchanged paragraphs");
+    assert_eq!(pl2.keyed.as_ref().expect("keyed").rev.get(), Some(4));
+    let mut cold_ts = local_text_system();
+    let cold_pl2_raw = layout_owned_para(&mut cold_ts, &doc2, style, scale, max_w, None);
+    let cold_pl2 = finish_fill(&mut cold_ts, cold_pl2_raw);
+    assert_layouts_identical(&pl2, &cold_pl2);
+
+    // Repeating `insert("a")` (`D2 -> D1`) still hits the cached `D1` layout, while a tampered
+    // `text_hash` hint must never advance the cached revision watermark.
+    ParagraphLayout::note_edit_hint(doc1.as_ptr().addr(), doc1.len(), model, 99, h1 ^ 1, None);
+    let pl1_tamper = layout_owned_para(&mut ts, &doc1, style, scale, max_w, Some(pl2));
+    assert_eq!((Rc::as_ptr(&pl1_tamper), pl1_tamper.id()), (pl1_rc_ptr, pl1_id));
+    assert_eq!(pl1_tamper.keyed.as_ref().expect("keyed").rev.get(), Some(2), "mismatched hash must not advance rev");
+    drop(pl1_tamper);
 
     // 2. Waiting (`lazy`) document below `INPLACE_SPLICE_MIN_PARAS` still splices in place.
     let s14 = TextStyle::new(14.0, 400.0);
@@ -873,7 +896,8 @@ fn settled_small_doc_preserves_cache_on_backspace_while_waiting_and_large_docs_s
     let (mut big_doc, big_ranges) = build_lines_doc(260, |i| format!("settled line {i:03} ok"));
     let hb0 = keying::fx_hash_bytes(big_doc.as_bytes());
     ParagraphLayout::note_edit_hint(big_doc.as_ptr().addr(), big_doc.len(), model + 2, 1, hb0, None);
-    let pl_b0 = finish_fill(&mut ts, layout_owned_para(&mut ts, &big_doc, s14, 1.0, Some(360.0), None));
+    let pl_b0_raw = layout_owned_para(&mut ts, &big_doc, s14, 1.0, Some(360.0), None);
+    let pl_b0 = finish_fill(&mut ts, pl_b0_raw);
     assert!(!pl_b0.waiting() && pl_b0.paragraphs.len() >= layout::INPLACE_SPLICE_MIN_PARAS);
     let (big_vec_ptr, b_at) = (pl_b0.paragraphs.as_ptr(), big_ranges[1].0 + 4);
     big_doc.replace_range(b_at..b_at + 1, "Q");

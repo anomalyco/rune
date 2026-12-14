@@ -144,6 +144,12 @@ impl TextSystem {
         let g = self.generation;
         if let Some(e) = self.paragraphs.get_mut_touch(&key, g) {
             let cached = &e.value;
+            if let Some(k) = cached.keyed.as_ref()
+                && k.model_id.is_some()
+                && let Some(h) = lookup_edit_hint(spec.content)
+            {
+                k.refresh_hint_rev(spec.content, spec.shape_key, h);
+            }
             let want_disjoint = if effective_proof.is_sorted_disjoint() {
                 true
             } else if effective_proof != SpanProof::UNCERTIFIED {
