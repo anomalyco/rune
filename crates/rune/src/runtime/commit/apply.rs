@@ -196,10 +196,13 @@ impl RuntimeCore {
         let unseen = self.unseen_before_and_after(&nodes, &skip_spans, unseen_needed, &mut scratch.unseen, &mut scratch.old_finder);
         let mut unkeyed_snap = apply_scratch::take_cleared(&mut scratch.unkeyed_snap);
         if !first && !matches!(kind, relayout::CommitKind::Relayout) {
-            unkeyed::check_unkeyed_shifts_into(
+            let has_unkeyed_abs = cfg!(debug_assertions)
+                || self.commit.key_diagnostics.warnings.is_some()
+                || unkeyed::has_unkeyed_abs(&next_summary, &nodes, &taffy);
+            unkeyed::check_unkeyed_shifts_with_abs(
                 &self.tree.nodes[..old_present_len], &nodes, &memo_reused, &self.tree.node_index, &taffy,
                 &mut self.commit.key_diagnostics.warnings, &mut scratch.old_unkeyed, &mut scratch.new_unkeyed,
-                &mut scratch.unkeyed_touched, &mut unkeyed_snap,
+                &mut scratch.unkeyed_touched, &mut unkeyed_snap, has_unkeyed_abs,
             );
         }
         // `El::matched` elements of this tree: (id, index, newly mounted).

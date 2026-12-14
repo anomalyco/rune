@@ -642,3 +642,73 @@ fn node_extra_pool_drains_after_parked_memo_drops_on_rest() {
     assert_eq!(types::NodeColdSlot::extra_pool_bytes(), 0);
     assert_eq!(types::NodeColdSlot::extra_pool_gauge_bytes(), 0);
 }
+
+#[test]
+fn prepare_text_carries_shape_key_from_old_node_and_rekeys_on_any_change() {
+    #[derive(Clone)]
+    struct State {
+        tick: u32,
+        label: &'static str,
+        size: f32,
+        rtl: bool,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let mut t = text(s.label).key("lbl").font(TextStyle::new(s.size, 400.0));
+        if s.rtl {
+            t = t.dir(crate::Direction::Rtl);
+        }
+        col()
+            .key("root")
+            .size(200.0, 80.0)
+            .child(el().key(format!("tick:{}", s.tick)).size(10.0, 10.0))
+            .child(t)
+    }
+
+    let mut rt = Runtime::new(
+        State { tick: 0, label: "unchanged label", size: 14.0, rtl: false },
+        view,
+        (200.0, 80.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let shape0 = rt
+        .tree
+        .nodes
+        .iter()
+        .find(|n| n.key.as_deref() == Some("lbl"))
+        .unwrap()
+        .text_spec()
+        .unwrap()
+        .shape()
+        .unwrap();
+
+    // Sibling changes while `"lbl"` is rebuilt identically: carries `shape0` directly.
+    rt.update(|s, _| s.tick = 1);
+    rt.frame(1.0 / 60.0);
+    let lbl1 = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("lbl")).unwrap().text_spec().unwrap();
+    assert_eq!(lbl1.shape(), Some(shape0));
+    assert_eq!(lbl1.shape_key(1.0), Some(shape0.1));
+
+    // Content change recomputes shape key.
+    rt.update(|s, _| s.label = "updated label");
+    rt.frame(2.0 / 60.0);
+    let lbl2 = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("lbl")).unwrap().text_spec().unwrap();
+    assert_ne!(lbl2.shape().unwrap().1, shape0.1);
+    assert_eq!(lbl2.shape_key(1.0), Some(lbl2.shape().unwrap().1));
+
+    // Style change recomputes shape key.
+    let shape2 = lbl2.shape().unwrap().1;
+    rt.update(|s, _| s.size = 18.0);
+    rt.frame(3.0 / 60.0);
+    let lbl3 = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("lbl")).unwrap().text_spec().unwrap();
+    assert_ne!(lbl3.shape().unwrap().1, shape2);
+    assert_eq!(lbl3.shape_key(1.0), Some(lbl3.shape().unwrap().1));
+
+    // Direction change recomputes shape key.
+    let shape3 = lbl3.shape().unwrap().1;
+    rt.update(|s, _| s.rtl = true);
+    rt.frame(4.0 / 60.0);
+    let lbl4 = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("lbl")).unwrap().text_spec().unwrap();
+    assert_ne!(lbl4.shape().unwrap().1, shape3);
+    assert_eq!(lbl4.shape_key(1.0), Some(lbl4.shape().unwrap().1));
+}

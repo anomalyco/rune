@@ -241,29 +241,149 @@ impl KeyDiagnostics {
     }
 }
 
-/// Whether no two of these siblings share a key. A hash collision can say false for unique
-/// keys, which only sends the caller to the exact check. Allocates nothing once `hashes` has
-/// grown to the widest parent.
-pub(crate) fn unique(shared: &[El], own: &[El], hashes: &mut Vec<u64>) -> bool {
-    let keys = shared.iter().chain(own).filter_map(|c| c.key.as_deref());
-    let n = keys.clone().count();
-    if n < 2 {
-        return true;
-    }
-    if n <= 8 {
-        return keys
-            .clone()
-            .enumerate()
-            .all(|(i, a)| keys.clone().skip(i + 1).all(|b| a != b));
-    }
-    hashes.clear();
-    hashes.extend(keys.map(|k| {
+/// Generation-stamped open-addressed hash table for single-pass sibling key uniqueness checks.
+/// Clearing between sibling lists costs O(1) (incrementing `stamp`), and allocations stop once
+/// `slots` has grown past `2 * widest_parent`.
+#[derive(Default)]
+struct SeenHashes {
+    slots: Vec<(u32, u64)>,
+    stamp: u32,
+}
+
+impl SeenHashes {
+    #[inline]
+    fn hash_key(key: &str) -> u64 {
         let mut h = rustc_hash::FxHasher::default();
-        k.hash(&mut h);
+        key.hash(&mut h);
         h.finish()
-    }));
-    hashes.sort_unstable();
-    hashes.windows(2).all(|w| w[0] != w[1])
+    }
+
+    #[inline]
+    fn slot_index(h: u64, mask: usize) -> usize {
+        ((h ^ (h >> 32)) as usize) & mask
+    }
+
+    #[inline]
+    fn begin(&mut self) -> u32 {
+        let next = self.stamp.wrapping_add(1);
+        if next == 0 {
+            self.slots.fill((0, 0));
+            self.stamp = 1;
+            1
+        } else {
+            self.stamp = next;
+            next
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn grow(&mut self, stamp: u32) {
+        let new_len = (self.slots.len() * 2).max(32);
+        let mask = new_len - 1;
+        let mut next = vec![(0u32, 0u64); new_len];
+        for &(s, h) in &self.slots {
+            if s != stamp {
+                continue;
+            }
+            let mut idx = Self::slot_index(h, mask);
+            while next[idx].0 == stamp {
+                idx = (idx + 1) & mask;
+            }
+            next[idx] = (stamp, h);
+        }
+        self.slots = next;
+    }
+
+    #[inline]
+    fn insert(&mut self, stamp: u32, h: u64, count: &mut usize) -> bool {
+        if self.slots.is_empty() || (*count + 1) * 2 > self.slots.len() {
+            self.grow(stamp);
+        }
+        let mask = self.slots.len() - 1;
+        let mut idx = Self::slot_index(h, mask);
+        loop {
+            let slot = &mut self.slots[idx];
+            if slot.0 != stamp {
+                *slot = (stamp, h);
+                *count += 1;
+                return true;
+            }
+            if slot.1 == h {
+                return false;
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    fn unique_spilled<'a>(
+        &mut self,
+        prefix: &[&str; 8],
+        ninth: &str,
+        rest: impl Iterator<Item = &'a str>,
+    ) -> bool {
+        let stamp = self.begin();
+        let mut count = 0usize;
+        for &k in prefix {
+            if !self.insert(stamp, Self::hash_key(k), &mut count) {
+                return false;
+            }
+        }
+        if !self.insert(stamp, Self::hash_key(ninth), &mut count) {
+            return false;
+        }
+        for k in rest {
+            if !self.insert(stamp, Self::hash_key(k), &mut count) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+thread_local! {
+    static SEEN_HASHES: RefCell<SeenHashes> = const {
+        RefCell::new(SeenHashes {
+            slots: Vec::new(),
+            stamp: 0,
+        })
+    };
+}
+
+fn unique_with(shared: &[El], own: &[El], seen: Option<&mut SeenHashes>) -> bool {
+    let mut small: [&str; 8] = [""; 8];
+    let mut iter = shared.iter().chain(own).filter_map(|c| c.key.as_deref());
+    let mut spilled = None;
+    for (n, k) in iter.by_ref().enumerate() {
+        if small[..n].contains(&k) {
+            return false;
+        }
+        if n == 8 {
+            spilled = Some(k);
+            break;
+        }
+        small[n] = k;
+    }
+    let Some(ninth) = spilled else {
+        return true;
+    };
+    match seen {
+        Some(table) => table.unique_spilled(&small, ninth, iter),
+        None => SEEN_HASHES.with(|cell| {
+            if let Ok(mut table) = cell.try_borrow_mut() {
+                table.unique_spilled(&small, ninth, iter)
+            } else {
+                SeenHashes::default().unique_spilled(&small, ninth, iter)
+            }
+        }),
+    }
+}
+
+/// Whether no two of these siblings share a key. A hash collision can say false for unique
+/// keys, which only sends the caller to the exact check. Runs in a single pass and allocates
+/// nothing once the thread-local table has grown to the widest parent.
+pub(crate) fn unique(shared: &[El], own: &[El], _hashes: &mut Vec<u64>) -> bool {
+    unique_with(shared, own, None)
 }
 
 /// The sibling sets under `el` that need checking: a memo's shared children were checked when
@@ -276,35 +396,55 @@ fn shared_children(el: &El) -> &[El] {
     el.memo_children().map_or(&[], |m| &m.children)
 }
 
-fn clean_with(el: &El, hashes: &mut Vec<u64>) -> bool {
+fn clean_with(el: &El, seen: &mut SeenHashes) -> bool {
     if el.memo_children().is_some_and(|m| m.duplicate_keys) {
         return false;
     }
-    if checks_siblings(el) && !unique(shared_children(el), &el.children, hashes) {
-        return false;
+    if checks_siblings(el) {
+        let shared = shared_children(el);
+        if shared.len() + el.children.len() >= 2 && !unique_with(shared, &el.children, Some(seen)) {
+            return false;
+        }
     }
-    el.children.iter().all(|c| clean_with(c, hashes))
+    el.children.iter().all(|c| {
+        if c.children.is_empty() {
+            !c.memo_children().is_some_and(|m| m.duplicate_keys)
+        } else {
+            clean_with(c, seen)
+        }
+    })
 }
 
 /// Whether no parent in `root` has two children with one key: the per-commit check, which
 /// allocates nothing and skips the subtrees of memos (checked once, when they build).
 pub(crate) fn clean(root: &El) -> bool {
-    thread_local! { static HASHES: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) }; }
-    HASHES.with_borrow_mut(|hashes| clean_with(root, hashes))
+    if root.memo_children().is_some_and(|m| m.duplicate_keys) {
+        return false;
+    }
+    if root.children.is_empty() {
+        return true;
+    }
+    if root.children.len() == 1 && root.memo_children().is_none() {
+        let only = &root.children[0];
+        if only.children.is_empty() {
+            return !only.memo_children().is_some_and(|m| m.duplicate_keys);
+        }
+    }
+    SEEN_HASHES.with_borrow_mut(|seen| clean_with(root, seen))
 }
 
 /// Whether a memo's children, as built, hold duplicate keys anywhere below the memo's root.
 #[cfg(test)]
 pub(crate) fn memo_children_have_duplicates(root: &El, children: &[El]) -> bool {
-    let mut hashes = Vec::new();
-    (root.cold.virtual_estimate.is_none() && !unique(children, &[], &mut hashes))
-        || !children.iter().all(|c| clean_with(c, &mut hashes))
+    let mut seen = SeenHashes::default();
+    (root.cold.virtual_estimate.is_none() && !unique_with(children, &[], Some(&mut seen)))
+        || !children.iter().all(|c| clean_with(c, &mut seen))
 }
 
 /// The duplicates under `root`, with messages naming both call sites. Only for trees [`clean`]
 /// rejected: paths are built only down to the duplicates.
 fn find(root: &El, path: &str) -> Vec<DuplicateKey> {
-    fn walk(el: &El, path: &str, hashes: &mut Vec<u64>, out: &mut Vec<DuplicateKey>) {
+    fn walk(el: &El, path: &str, seen_table: &mut SeenHashes, out: &mut Vec<DuplicateKey>) {
         let shared = el.memo_children().is_some_and(|m| m.duplicate_keys);
         if checks_siblings(el) || (shared && el.cold.virtual_estimate.is_none()) {
             let mut seen: HashMap<&str, &El> = HashMap::default();
@@ -338,18 +478,18 @@ fn find(root: &El, path: &str) -> Vec<DuplicateKey> {
             }
         }
         for (index, child) in el.all_children().enumerate() {
-            if clean_with(child, hashes) {
+            if clean_with(child, seen_table) {
                 continue;
             }
             let segment = child
                 .key
                 .as_deref()
                 .map_or_else(|| format!("#{index}"), str::to_owned);
-            walk(child, &format!("{path}/{segment}"), hashes, out);
+            walk(child, &format!("{path}/{segment}"), seen_table, out);
         }
     }
     let mut out = Vec::new();
-    walk(root, path, &mut Vec::new(), &mut out);
+    walk(root, path, &mut SeenHashes::default(), &mut out);
     out
 }
 
@@ -422,9 +562,10 @@ pub(crate) fn repair_at(root: &mut El, path: &str) -> Vec<DuplicateKey> {
         return found;
     }
     // Only memos on the way to a duplicate are copied out of the cache.
-    fn walk(el: &mut El, hashes: &mut Vec<u64>) {
+    fn walk(el: &mut El, seen: &mut SeenHashes) {
         let shared = el.memo_children().is_some_and(|m| m.duplicate_keys);
-        let siblings = checks_siblings(el) && !unique(shared_children(el), &el.children, hashes);
+        let siblings =
+            checks_siblings(el) && !unique_with(shared_children(el), &el.children, Some(seen));
         if shared || siblings {
             el.expand_memo();
         }
@@ -441,12 +582,12 @@ pub(crate) fn repair_at(root: &mut El, path: &str) -> Vec<DuplicateKey> {
             }
         }
         for child in &mut el.children {
-            if !clean_with(child, hashes) {
-                walk(child, hashes);
+            if !clean_with(child, seen) {
+                walk(child, seen);
             }
         }
     }
-    walk(root, &mut Vec::new());
+    walk(root, &mut SeenHashes::default());
     found
 }
 
