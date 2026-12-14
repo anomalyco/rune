@@ -1,0 +1,268 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index 521e41f1a9..22db60cbd9 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -46,8 +46,17 @@ targets = [
+ ignored = ["cfg_aliases"]
+ 
+ [features]
+-angle = ["wgpu-core?/angle"]
+-counters = ["wgpu-core?/counters"]
++angle = [
++    "wgpu-core?/angle",
++    "dep:wgpu-core-apple",
++    "wgpu-core-apple?/angle",
++    "dep:wgpu-hal-apple",
++    "dep:smallvec-apple",
++]
++counters = [
++    "wgpu-core?/counters",
++    "wgpu-core-apple?/counters",
++]
+ custom = []
+ default = [
+     "std",
+@@ -70,28 +79,42 @@ gles = ["wgpu-core?/gles"]
+ glsl = [
+     "naga/glsl-in",
+     "wgpu-core?/glsl",
++    "wgpu-core-apple?/glsl",
++]
++metal = [
++    "wgpu-core?/metal",
++    "dep:wgpu-core-apple",
++    "wgpu-core-apple?/metal",
++    "dep:wgpu-hal-apple",
++    "dep:smallvec-apple",
+ ]
+-metal = ["wgpu-core?/metal"]
+ naga-ir = ["dep:naga"]
+ noop = [
+     "wgpu-core/noop",
+     "dep:wgpu-hal",
+     "dep:smallvec",
++    "dep:wgpu-core-apple",
++    "wgpu-core-apple?/noop",
++    "dep:wgpu-hal-apple",
++    "dep:smallvec-apple",
+ ]
+ parking_lot = ["dep:parking_lot"]
+ serde = [
+     "wgpu-core?/serde",
++    "wgpu-core-apple?/serde",
+     "wgpu-types/serde",
+ ]
+ spirv = [
+     "naga/spv-in",
+     "wgpu-core?/spirv",
++    "wgpu-core-apple?/spirv",
+ ]
+ static-dxc = ["wgpu-core?/static-dxc"]
+ std = [
+     "raw-window-handle/std",
+     "wgpu-types/std",
+     "wgpu-core?/std",
++    "wgpu-core-apple?/std",
+     "js-sys?/std",
+     "web-sys?/std",
+     "wasm-bindgen?/std",
+@@ -99,15 +122,23 @@ std = [
+ ]
+ strict_asserts = [
+     "wgpu-core?/strict_asserts",
++    "wgpu-core-apple?/strict_asserts",
+     "wgpu-types/strict_asserts",
+ ]
+ trace = [
+     "serde",
+     "wgpu-core?/trace",
++    "wgpu-core-apple?/trace",
+     "wgpu-types/trace",
+ ]
+ vulkan = ["wgpu-core?/vulkan"]
+-vulkan-portability = ["wgpu-core?/vulkan-portability"]
++vulkan-portability = [
++    "wgpu-core?/vulkan-portability",
++    "dep:wgpu-core-apple",
++    "wgpu-core-apple?/vulkan-portability",
++    "dep:wgpu-hal-apple",
++    "dep:smallvec-apple",
++]
+ web = [
+     "dep:wasm-bindgen",
+     "dep:js-sys",
+@@ -133,7 +164,10 @@ webgpu = [
+     "web-sys/WorkerGlobalScope",
+     "web-sys/WorkerNavigator",
+ ]
+-wgsl = ["wgpu-core?/wgsl"]
++wgsl = [
++    "wgpu-core?/wgsl",
++    "wgpu-core-apple?/wgsl",
++]
+ 
+ [lib]
+ name = "wgpu"
+@@ -191,10 +225,6 @@ default-features = false
+ [dependencies.static_assertions]
+ version = "1.1"
+ 
+-[dependencies.wgpu-core]
+-version = "30.0.0"
+-optional = true
+-
+ [dependencies.wgpu-types]
+ version = "30.0.0"
+ default-features = false
+@@ -245,19 +275,39 @@ optional = true
+ version = "30.0.0"
+ optional = true
+ 
+-[target.'cfg(not(target_arch = "wasm32"))'.dependencies.smallvec]
++[target.'cfg(all(not(target_arch = "wasm32"), not(target_vendor = "apple")))'.dependencies.smallvec]
++version = "1.14"
++
++[target.'cfg(all(not(target_arch = "wasm32"), not(target_vendor = "apple")))'.dependencies.wgpu-core]
++version = "30.0.0"
++features = [
++    "renderdoc",
++    "wgsl",
++    "portable-atomic",
++]
++
++[target.'cfg(all(not(target_arch = "wasm32"), not(target_vendor = "apple")))'.dependencies.wgpu-hal]
++version = "30.0.0"
++
++[target.'cfg(target_vendor = "apple")'.dependencies.smallvec-apple]
+ version = "1.14"
++package = "smallvec"
++optional = true
+ 
+-[target.'cfg(not(target_arch = "wasm32"))'.dependencies.wgpu-core]
++[target.'cfg(target_vendor = "apple")'.dependencies.wgpu-core-apple]
+ version = "30.0.0"
++package = "wgpu-core"
+ features = [
+     "renderdoc",
+     "wgsl",
+     "portable-atomic",
+ ]
++optional = true
+ 
+-[target.'cfg(not(target_arch = "wasm32"))'.dependencies.wgpu-hal]
++[target.'cfg(target_vendor = "apple")'.dependencies.wgpu-hal-apple]
+ version = "30.0.0"
++package = "wgpu-hal"
++optional = true
+ 
+ [target.'cfg(not(target_has_atomic = "64"))'.dependencies.portable-atomic]
+ version = "1.10"
+diff --git a/build.rs b/build.rs
+index 72d2b0be33..78a23da106 100644
+--- a/build.rs
++++ b/build.rs
+@@ -37,10 +37,12 @@ fn main() {
+ 
+         wgpu_core: {
+             any(
+-                // On native, wgpu_core is currently always enabled, even if there's no backend enabled at all.
+-                native,
++                // On non-Apple native targets (and Emscripten), wgpu_core is always enabled.
++                // On Apple targets, wgpu_core is only enabled when a wgpu-core backend is enabled,
++                // so `custom`-only Apple Metal builds can omit wgpu-core, wgpu-hal, and naga.
++                all(native, not(target_vendor = "apple")),
++                Emscripten,
+                 // `wgpu_core` is implied if any backend other than WebGPU is enabled.
+-                // (this is redundant except for `gles` and `noop`)
+                 webgl, dx12, metal, vulkan, gles, noop
+             )
+         },
+diff --git a/src/api/device.rs b/src/api/device.rs
+index 276b1c01bd..b1989e1088 100644
+--- a/src/api/device.rs
++++ b/src/api/device.rs
+@@ -832,7 +832,7 @@ impl fmt::Display for RequestDeviceError {
+             }
+             #[cfg(custom)]
+             RequestDeviceErrorKind::Custom(msg) => write!(_f, "{msg}"),
+-            #[cfg(not(any(webgpu, wgpu_core)))]
++            #[cfg(not(any(webgpu, wgpu_core, custom)))]
+             _ => unimplemented!("unknown `RequestDeviceErrorKind`"),
+         }
+     }
+@@ -847,7 +847,7 @@ impl error::Error for RequestDeviceError {
+             RequestDeviceErrorKind::WebGpu(_) => None,
+             #[cfg(custom)]
+             RequestDeviceErrorKind::Custom(_) => None,
+-            #[cfg(not(any(webgpu, wgpu_core)))]
++            #[cfg(not(any(webgpu, wgpu_core, custom)))]
+             _ => unimplemented!("unknown `RequestDeviceErrorKind`"),
+         }
+     }
+diff --git a/src/backend/wgpu_core.rs b/src/backend/wgpu_core.rs
+index 0494b96acb..c0a115caf7 100644
+--- a/src/backend/wgpu_core.rs
++++ b/src/backend/wgpu_core.rs
+@@ -19,7 +19,10 @@ use core::{
+ use hashbrown::HashMap;
+ 
+ use arrayvec::ArrayVec;
++#[cfg(not(target_vendor = "apple"))]
+ use smallvec::SmallVec;
++#[cfg(target_vendor = "apple")]
++use smallvec_apple::SmallVec;
+ use wgc::{
+     error::ContextErrorSource, pipeline::CreateShaderModuleError,
+     resource::BlasPrepareCompactResult,
+diff --git a/src/dispatch.rs b/src/dispatch.rs
+index c16675ce11..fc6c296011 100644
+--- a/src/dispatch.rs
++++ b/src/dispatch.rs
+@@ -821,7 +821,7 @@ macro_rules! dispatch_types {
+                     Self::WebGPU(value) => value,
+                     #[cfg(custom)]
+                     Self::Custom(value) => value.deref(),
+-                    #[cfg(not(any(wgpu_core, webgpu)))]
++                    #[cfg(not(any(wgpu_core, webgpu, custom)))]
+                     _ => panic!("No context available. You need to enable one of wgpu's backend feature build flags."),
+                 }
+             }
+@@ -971,7 +971,7 @@ macro_rules! dispatch_types {
+                     Self::WebGPU(value) => value,
+                     #[cfg(custom)]
+                     Self::Custom(value) => value.deref(),
+-                    #[cfg(not(any(wgpu_core, webgpu)))]
++                    #[cfg(not(any(wgpu_core, webgpu, custom)))]
+                     _ => panic!("No context available. You need to enable one of wgpu's backend feature build flags."),
+                 }
+             }
+@@ -987,7 +987,7 @@ macro_rules! dispatch_types {
+                     Self::WebGPU(value) => value,
+                     #[cfg(custom)]
+                     Self::Custom(value) => value.deref_mut(),
+-                    #[cfg(not(any(wgpu_core, webgpu)))]
++                    #[cfg(not(any(wgpu_core, webgpu, custom)))]
+                     _ => panic!("No context available. You need to enable one of wgpu's backend feature build flags."),
+                 }
+             }
+diff --git a/src/lib.rs b/src/lib.rs
+index d0df7ef658..e49cde1054 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -243,10 +243,14 @@
+ extern crate alloc;
+ #[cfg(any(std, test))]
+ extern crate std;
+-#[cfg(wgpu_core)]
++#[cfg(all(wgpu_core, not(target_vendor = "apple")))]
+ pub extern crate wgpu_core as wgc;
+-#[cfg(wgpu_core)]
++#[cfg(all(wgpu_core, target_vendor = "apple"))]
++pub extern crate wgpu_core_apple as wgc;
++#[cfg(all(wgpu_core, not(target_vendor = "apple")))]
+ pub extern crate wgpu_hal as hal;
++#[cfg(all(wgpu_core, target_vendor = "apple"))]
++pub extern crate wgpu_hal_apple as hal;
+ pub extern crate wgpu_types as wgt;
+ 
+ //

@@ -6,7 +6,7 @@
 mod shared;
 
 use std::any::Any;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static NEXT_ENCODER_ID: AtomicU64 = AtomicU64::new(1);
@@ -485,6 +485,16 @@ fn layers(t: &TextureRaw, at: wgpu::Origin3d, size: wgpu::Extent3d) -> impl Iter
 
 /// Bytes of zeros a texture's first clear copies from: the widest row, 16384 texels of 16 bytes.
 pub(super) const ZEROS: usize = 256 << 10;
+
+/// Lazily allocated `ZEROS`-byte slice of zeros for CPU `replaceRegion` clears.
+///
+/// Kept off `static [u8; ZEROS] = [0; ZEROS]` so Mach-O/PE/ELF do not emit 256 KiB of literal
+/// zero bytes per call site into file-backed `__TEXT,__const`, and so apps pay zero RAM until
+/// their first shared-texture zero fill.
+pub(super) fn zero_page() -> &'static [u8] {
+    static ZERO_BYTES: OnceLock<Box<[u8]>> = OnceLock::new();
+    ZERO_BYTES.get_or_init(|| vec![0u8; ZEROS].into_boxed_slice())
+}
 
 /// A buffer of `ZEROS` zeroed bytes, outside the live buffer count.
 #[derive(Debug)]

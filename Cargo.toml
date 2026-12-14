@@ -123,7 +123,7 @@ default-members = [
     "crates/rune-taffy",
     "themes/opencode",
 ]
-exclude = ["tools/rune-dev-guard", "tools/mermaid-wasm", "tools/mermaid-wasm/rune-shim", "tools/spell-wasm", "tools/ratex-math-wasm", "tools/ratex-math-wasm/pack", "vendor/accesskit_atspi_common", "vendor/accesskit_macos", "vendor/accesskit_unix", "vendor/accesskit_windows", "vendor/naga", "vendor/parley_engine", "vendor/sctk-adwaita", "vendor/tiny-skia-path", "vendor/wgpu-hal", "vendor/winit"]
+exclude = ["tools/rune-dev-guard", "tools/mermaid-wasm", "tools/mermaid-wasm/rune-shim", "tools/spell-wasm", "tools/ratex-math-wasm", "tools/ratex-math-wasm/pack", "vendor/accesskit_atspi_common", "vendor/accesskit_macos", "vendor/accesskit_unix", "vendor/accesskit_windows", "vendor/naga", "vendor/parley_engine", "vendor/sctk-adwaita", "vendor/tiny-skia-path", "vendor/wgpu", "vendor/wgpu-hal", "vendor/winit"]
 
 # wgpu-hal as published plus `vendor/wgpu-hal.patch`: `dx12::Instance::expose_adapter` (validated via `EnumAdapterByLuid`, a `wgpu::Adapter` for the
 # one adapter Rune picks through DXGI, with no device made on the others, `crates/rune-gpu/src/pick.rs`), pre-`CreateSwapChainFor*` `EnumAdapterByLuid` guard in `dx12::Surface::configure` (preventing Windows 11 `dxgi!InternalGetAdapterDesc` null-deref), FXC loaded on
@@ -141,6 +141,14 @@ exclude = ["tools/rune-dev-guard", "tools/mermaid-wasm", "tools/mermaid-wasm/run
 # `scripts/vendor-wgpu-hal.sh <version>` when wgpu is bumped. An app that builds Rune patches it too:
 # a dependency's `[patch]` doesn't apply to the workspace that depends on it.
 [patch.crates-io]
+# wgpu as published plus `vendor/wgpu.patch`: on Apple targets (`target_vendor = "apple"`),
+# `wgpu-core`, `wgpu-hal`, and `smallvec` are optional and activated only by `metal`, `angle`,
+# `vulkan-portability`, or `noop`, so `custom`-only Apple native-Metal builds (`metal-backend`
+# without `wgpu-metal-fallback`) collapse `Dispatch*` to `Custom(...)` and omit `wgpu-core`,
+# `wgpu-hal`, `wgpu-naga-bridge`, and `naga` from the dependency graph while keeping non-Apple
+# native, WebGPU-only wasm32, WebGL, and Apple `wgpu-metal-fallback` builds unchanged. Apps that
+# build Rune patch it too.
+wgpu = { path = "vendor/wgpu" }
 wgpu-hal = { path = "vendor/wgpu-hal" }
 # naga as published plus `vendor/naga.patch`: `back::pipeline_constants::process_function` remaps
 # `Statement::Emit` ranges from the per-expression index spans newly appended to
