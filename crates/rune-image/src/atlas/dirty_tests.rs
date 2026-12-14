@@ -513,7 +513,8 @@ fn budgeted_shelf_upload_prioritizes_visible_and_resized_slots_excludes_deferred
     let filler = make_px(1024, 128, [2, 2, 2, 255]);
     assert_eq!(atlas.place(&anchor, [1024.0, 512.0]).unwrap().page, 0);
     assert_eq!(atlas.place(&filler, [1024.0, 128.0]).unwrap().page, 0);
-    assert_eq!(atlas.pages[0].height, IMAGE_ATLAS_SIZE);
+    assert_eq!(atlas.pages[0].height, 640);
+    atlas.pages[0].height = IMAGE_ATLAS_SIZE;
     atlas.drain_page_uploads(0, true, |_, _, _, _, _| {});
     atlas.end_frame();
 

@@ -177,3 +177,71 @@ fn tx_request_cold_trim_reclaims_sub_4mib_stale_layouts_and_cold_memos_without_d
     );
     assert_eq!(rt.core().commit.memo_len(), 1);
 }
+
+#[test]
+fn idle_rest_defers_eager_scroll_overscan_text_layouts_and_rematerializes_on_scroll() {
+    use crate::ScrollSpec;
+
+    fn list_view(_: &(), _: &mut Cx<()>) -> El {
+        col()
+            .key("scroll")
+            .size(320.0, 200.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .children((0..80).map(|i| {
+                el().key(format!("row-{i}"))
+                    .h(40.0)
+                    .w_full()
+                    .child(text(format!("Eager scroll row {i:02} body text")).key(format!("t-{i}")))
+            }))
+    }
+
+    let mut rt = Runtime::new((), list_view, (320.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert!(!rt.core().commit.eager_scroll_cull.is_empty());
+
+    let cached_before = rt.core().text.cached_layout_count();
+    let held_before = rt
+        .core()
+        .tree
+        .nodes
+        .iter()
+        .filter(|n| n.text_layout().is_some())
+        .count();
+    assert!(held_before >= 8, "initial frame materializes visible + overscan rows: {held_before}");
+
+    rt.rest();
+    assert!(!rt.stale(), "idle rest must not mark the runtime stale");
+    let held_after = rt
+        .core()
+        .tree
+        .nodes
+        .iter()
+        .filter(|n| n.text_layout().is_some())
+        .count();
+    assert!(
+        held_after < held_before,
+        "idle rest must drop unseen overscan TextLayouts (before={held_before}, after={held_after})",
+    );
+    assert!(
+        rt.core().text.cached_layout_count() < cached_before,
+        "idle rest must evict dropped overscan layouts from TextSystem cache (before={cached_before}, after={})",
+        rt.core().text.cached_layout_count(),
+    );
+
+    // Scrolling into the deferred overscan band immediately re-materializes rows before paint.
+    rt.wheel(160.0, 100.0, -6.0);
+    rt.frame(1.0 / 60.0);
+    let visible_without_layout = rt
+        .core()
+        .tree
+        .nodes
+        .iter()
+        .enumerate()
+        .filter(|&(i, n)| {
+            rt.core().paint.seen().get(i).copied().unwrap_or(false)
+                && n.text().is_some()
+                && n.text_layout().is_none()
+        })
+        .count();
+    assert_eq!(visible_without_layout, 0, "re-entering scrolled rows must paint with zero blank text");
+}

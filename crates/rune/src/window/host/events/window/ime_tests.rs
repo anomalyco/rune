@@ -374,3 +374,18 @@ fn direct_runtime_preedit_cancelled_through_host_still_redraws() {
     rt.frame(0.0);
     assert_eq!(rt.state.field.preedit(), None);
 }
+
+#[test]
+fn should_reread_dark_on_focus_skips_blur_cli_theme_and_pinned_color_scheme() {
+    use crate::ColorScheme;
+    use crate::window::host::Host;
+
+    // Only focused windows without --theme whose effective scheme is System re-sample OS dark mode.
+    assert!(Host::should_reread_dark_on_focus(true, false, ColorScheme::System, ColorScheme::System));
+    assert!(!Host::should_reread_dark_on_focus(false, false, ColorScheme::System, ColorScheme::System));
+    assert!(!Host::should_reread_dark_on_focus(true, true, ColorScheme::System, ColorScheme::System));
+    assert!(!Host::should_reread_dark_on_focus(true, false, ColorScheme::Dark, ColorScheme::System));
+    assert!(!Host::should_reread_dark_on_focus(true, false, ColorScheme::Light, ColorScheme::System));
+    assert!(!Host::should_reread_dark_on_focus(true, false, ColorScheme::System, ColorScheme::Dark));
+    assert!(!Host::should_reread_dark_on_focus(true, false, ColorScheme::System, ColorScheme::Light));
+}
