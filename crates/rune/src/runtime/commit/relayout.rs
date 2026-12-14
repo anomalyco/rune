@@ -377,8 +377,9 @@ impl RuntimeCore {
                     #[cfg(test)]
                     inject_mid_pass_epoch_bump: std::mem::take(&mut this.commit.reuse.inject_mid_pass_epoch_bump),
                 };
+                let full_virtual_window = tx.cold.as_deref().is_some_and(|c| c.full_virtual_window);
                 let (m, text) = this.reused_measurement(app, true);
-                match m.remount_virtuals(text, boundary_env) {
+                match m.remount_virtuals(text, boundary_env, full_virtual_window) {
                     commit::remount::RemountOutcome::Measured(measured) => Measured { selection, ..measured },
                     commit::remount::RemountOutcome::Retry => { this.refresh_layout_seen(); this.measure_retry(app, tx) }
                     commit::remount::RemountOutcome::Fallback => { this.refresh_layout_seen(); this.measure(app, tx) }

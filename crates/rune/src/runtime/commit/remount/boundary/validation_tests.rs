@@ -700,6 +700,7 @@ fn retry_aborted_remount_never_publishes_clean_scrollport_and_revalidates_cleanl
         let outcome = m.remount_virtuals(
             text,
             crate::runtime::commit::remount::RemountBoundaryEnv::default(),
+            false,
         );
         if matches!(outcome, crate::runtime::commit::remount::RemountOutcome::Retry) {
             saw_retry = true;
