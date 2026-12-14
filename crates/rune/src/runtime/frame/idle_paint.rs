@@ -190,11 +190,21 @@ impl RuntimeCore {
     /// externally-polled paint inputs, so a subsequent quiet frame with an identical
     /// [`IdlePaintStamp`] is guaranteed to emit bit-identical instances and hit tables.
     fn idle_paint_eligible(&self) -> bool {
-        // A future hard-blink caret wake (`BlinkEffect::WakeAt`) lives in `motion.loop_wake`.
-        // Permit skipping while `self.clock < due` and the sole armed wake matches `caret_blink.due()`,
-        // keeping the armed wake intact across skipped quiet frames.
+        // Future hard-blink caret (`BlinkEffect::WakeAt`), slack-hold (`slack_hold_wake_at`), and
+        // scroll/chrome hold (`scroll_hold_wake`) wakes share `motion.loop_wake()`. Permit
+        // zero-patch skipping while every armed hold/blink deadline is strictly in the future and
+        // the earliest armed wake belongs to one of those three resting holds.
+        let scroll_hold_ok = self
+            .motion
+            .scroll_hold_wake()
+            .is_none_or(|(due, _)| self.clock < due);
+        let caret_blink_ok = self
+            .edit
+            .caret_blink
+            .due()
+            .is_none_or(|(_, blink_due)| self.clock + 1e-9 < blink_due);
         let loop_wake_ok = match self.motion.loop_wake() {
-            None => self.edit.caret_blink.due().is_none(),
+            None => caret_blink_ok,
             Some((due, at)) => {
                 self.clock < due
                     && (self
@@ -204,13 +214,18 @@ impl RuntimeCore {
                         .is_some_and(|(_, blink_due)| (due - blink_due).abs() < 1e-6)
                         || self
                             .slack_hold_wake_at()
-                            .is_some_and(|slack_at| (at - slack_at).abs() < 1e-6))
+                            .is_some_and(|slack_at| (at - slack_at).abs() < 1e-6)
+                        || self.motion.scroll_hold_wake().is_some_and(|(sd, sa)| {
+                            (due - sd).abs() < 1e-6 && (at - sa).abs() < 1e-6
+                        }))
             }
         };
         self.idle_paint_base_eligible(false, false, false)
             && !self.motion.loops_active()
+            && scroll_hold_ok
+            && caret_blink_ok
             && loop_wake_ok
-            && !self.paint.fast.had_painted_loop
+            && !self.has_running_painted_loop()
             && !self.paint.animated_icons()
             && !self.paint.animated_icons_shown()
             && self.paint.icon_anim_wake().is_none()
@@ -229,7 +244,7 @@ impl RuntimeCore {
             && end == self.instances.len()
             && self.idle_paint_base_eligible(false, false, true)
             && !self.motion.loops_active()
-            && !self.paint.fast.had_painted_loop
+            && !self.has_running_painted_loop()
             && !self.paint.animated_icons()
             && !self.paint.animated_icons_shown()
             && self.paint.icon_anim_wake().is_none()
@@ -350,6 +365,11 @@ impl RuntimeCore {
                 self.paint.fast.pixels_build_skips += 1;
             }
             return IdleBuildSkip::Skipped { animating: false };
+        }
+        if let Some((_, blink_due)) = self.edit.caret_blink.due()
+            && blink_due > self.clock
+        {
+            self.wake_for_caret_blink(blink_due);
         }
         if let Some(after) = self.text.mask_cache_frame(false) {
             self.schedule_wakes([after]);

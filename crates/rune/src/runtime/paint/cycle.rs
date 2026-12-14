@@ -19,8 +19,12 @@ pub(in crate::runtime) struct CyclePaint {
     /// which `loop_step` must account for; loops culled out of view are omitted.
     drawn_loops: Vec<usize>,
     slots: Vec<Slot>,
+    slots_dirty: u64,
+    slots_dirty_overflow: bool,
     pub(in crate::runtime::paint) dot_cycles: Vec<dot_cycle::DotCycleSlot>,
     pub(in crate::runtime::paint) dot_cycle_count: usize,
+    dot_cycles_dirty: u64,
+    dot_cycles_dirty_overflow: bool,
     rotations: Vec<RotationSlot>,
     pub(super) slides: Vec<super::slide::Slide>,
     pub(super) slide_shown: Vec<([f32; 4], bool)>,
@@ -269,34 +273,62 @@ impl SavedInst {
     }
 
     #[inline]
-    fn apply(&self, q: &mut Instance, a: f32) {
-        let Some(kind) = crate::render::Kind::from_f32(self.kind) else { return };
+    fn apply_changed(&self, q: &mut Instance, a: f32) -> bool {
+        let Some(kind) = crate::render::Kind::from_f32(self.kind) else { return false };
         let f = kind.opacity_fields();
-        if f.fill { q.fill = self.fill.map(|c| c * a); }
-        if f.border { q.border = self.border.map(|c| c * a); }
-        if f.uv { q.uv = self.uv.map(|c| c * a); }
-        if f.params_w { q.params[3] = if self.scale_params_w { self.params_w * a } else { self.params_w }; }
+        let mut changed = false;
+        if f.fill {
+            let next = self.fill.map(|c| c * a);
+            if q.fill.map(f32::to_bits) != next.map(f32::to_bits) { q.fill = next; changed = true; }
+        }
+        if f.border {
+            let next = self.border.map(|c| c * a);
+            if q.border.map(f32::to_bits) != next.map(f32::to_bits) { q.border = next; changed = true; }
+        }
+        if f.uv {
+            let next = self.uv.map(|c| c * a);
+            if q.uv.map(f32::to_bits) != next.map(f32::to_bits) { q.uv = next; changed = true; }
+        }
+        if f.params_w {
+            let next = if self.scale_params_w { self.params_w * a } else { self.params_w };
+            if q.params[3].to_bits() != next.to_bits() { q.params[3] = next; changed = true; }
+        }
+        changed
     }
 }
 
 impl Slot {
     #[inline]
     fn apply(&self, v: f32, instances: &mut [Instance]) {
+        let _ = self.apply_changed(v, instances);
+    }
+
+    #[inline]
+    fn apply_changed(&self, v: f32, instances: &mut [Instance]) -> bool {
         let a = v * self.scale;
         match &self.kind {
             SlotKind::Rect { at, ink, ink_opaque, .. } => {
                 let q = &mut instances[*at];
                 let base = if ink[3] * a < 1.0 { ink } else { ink_opaque };
-                q.fill = base.map(|c| c * a);
-                q.params[3] = a;
+                let fill = base.map(|c| c * a);
+                let changed = q.fill.map(f32::to_bits) != fill.map(f32::to_bits)
+                    || q.params[3].to_bits() != a.to_bits();
+                if changed { q.fill = fill; q.params[3] = a; }
+                changed
             }
             SlotKind::Layer { at, .. } => {
-                instances[*at].fill[3] = a.clamp(0.0, 1.0);
+                let next = a.clamp(0.0, 1.0);
+                let dst = &mut instances[*at].fill[3];
+                let changed = dst.to_bits() != next.to_bits();
+                if changed { *dst = next; }
+                changed
             }
             SlotKind::Instances(items) => {
+                let mut changed = false;
                 for item in items {
-                    item.apply(&mut instances[item.at], a);
+                    changed |= item.apply_changed(&mut instances[item.at], a);
                 }
+                changed
             }
         }
     }
@@ -374,6 +406,7 @@ struct RotationSlot {
     base_turn: f32,
     rect: [f32; 4],
     uv: [f32; 4],
+    dirty_since_build: bool,
 }
 
 #[derive(Clone)]
@@ -449,8 +482,12 @@ impl CyclePaint {
         self.generation = generation;
         self.drawn_loops.clear();
         self.slots.clear();
+        self.slots_dirty = 0;
+        self.slots_dirty_overflow = false;
         self.dot_cycles.clear();
         self.dot_cycle_count = 0;
+        self.dot_cycles_dirty = 0;
+        self.dot_cycles_dirty_overflow = false;
         self.rotations.clear();
         self.slides.clear();
         self.slide_shown.clear();
@@ -565,7 +602,7 @@ impl CyclePaint {
     }
 
     pub(in crate::runtime) fn record_rotation(&mut self, node: usize, node_id: NodeId, at: usize, base_turn: f32, rect: [f32; 4], uv: [f32; 4]) {
-        self.rotations.push(RotationSlot { node, node_id, at, base_turn, rect, uv });
+        self.rotations.push(RotationSlot { node, node_id, at, base_turn, rect, uv, dirty_since_build: false });
     }
 
     /// Excludes geometry-changing loop/scroll slots (`rotations`, `icons`, `slides`, `scrolls`)
