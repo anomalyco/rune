@@ -111,7 +111,7 @@ impl RuntimeCore {
 
     /// Executes a queued [`Action::TextDrag`] drop (same-field move/copy or cross-field
     /// move/copy).
-    pub(in crate::runtime) fn run_text_drag_drop(
+    pub(in crate::runtime) fn run_text_drag_drop_impl(
         &mut self,
         app: &mut dyn AppDriver,
         drop: TextDragDrop,
@@ -246,7 +246,7 @@ impl RuntimeCore {
 
     /// Finishes an OS `drag_out` session that started from a text field: deletes the source
     /// selection when the external drop target completed a [`DragOutcome::Moved`].
-    pub(in crate::runtime) fn run_text_drag_os_end(
+    pub(in crate::runtime) fn run_text_drag_os_end_impl(
         &mut self,
         app: &mut dyn AppDriver,
         path: &str,

@@ -156,7 +156,7 @@ impl RuntimeCore {
                 let res = collect_virtual_row_selection_with_state(
                     &row, list_path, key, r, group_path, inert, off, state, max_nested_rows, texts, providers,
                 );
-                crate::runtime::selectable::freeze::apply_frozen_offscreen(&row, list_path, key, freeze, in_secure, &self.edit.selectable.frozen_texts, &mut texts[before..]);
+                crate::runtime::hooks::apply_frozen_offscreen(&row, list_path, key, freeze, in_secure, &self.edit.selectable.frozen_texts, &mut texts[before..]);
                 res
             }
             Some(Source::Stored) => {
@@ -164,7 +164,7 @@ impl RuntimeCore {
                     let res = collect_virtual_row_selection_with_state(
                         row, list_path, key, r, group_path, inert, off, state, max_nested_rows, texts, providers,
                     );
-                    crate::runtime::selectable::freeze::apply_frozen_offscreen(row, list_path, key, freeze, in_secure, &self.edit.selectable.frozen_texts, &mut texts[before..]);
+                    crate::runtime::hooks::apply_frozen_offscreen(row, list_path, key, freeze, in_secure, &self.edit.selectable.frozen_texts, &mut texts[before..]);
                     res
                 } else {
                     (0, false)

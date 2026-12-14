@@ -302,8 +302,18 @@ impl<S: 'static> Runtime<S> {
 
         core_mut pub fn key(&mut self, ev: KeyEvent);
         core_mut pub fn repeat_key(&mut self, ev: KeyEvent);
-        core_mut pub fn ime(&mut self, ev: Ime);
-        core_mut pub fn finish_composition(&mut self);
+    }
+
+    #[inline]
+    pub fn ime(&mut self, ev: Ime) {
+        crate::runtime::hooks::register_edit();
+        self.core_mut().ime(ev);
+    }
+
+    #[inline]
+    pub fn finish_composition(&mut self) {
+        crate::runtime::hooks::register_edit();
+        self.core_mut().finish_composition();
     }
 
     #[inline(always)]

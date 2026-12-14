@@ -7,14 +7,14 @@ pub(in crate::runtime) mod resize_proportion;
 mod scroll_ctx;
 mod window;
 
-pub(in crate::runtime::commit) use scroll_ctx::ScrollCtx;
+pub(in crate::runtime) use scroll_ctx::ScrollCtx;
 pub(in crate::runtime) use scroll_ctx::collect_virtual_inputs;
 use scroll_ctx::{AxisScrollCtx, OwnedAxisScrollCtx, WindowedList, windowed_lists};
 
 impl Measurement<'_> {
     /// Finishes all row measurements before scene/growth mutation. Newly measured estimates
     /// above the viewport adjust the scroll offset by exactly the same amount.
-    pub(in crate::runtime) fn measure_virtuals(&mut self, nodes: &[Node], pin_bottom: bool, tx: Option<&Tx>) -> bool {
+    pub(in crate::runtime) fn measure_virtuals_impl(&mut self, nodes: &[Node], pin_bottom: bool, tx: Option<&Tx>) -> bool {
         self.measure_virtuals_matching(nodes, pin_bottom, tx, |_| true)
     }
 
@@ -141,12 +141,12 @@ impl Measurement<'_> {
     /// `bounds_xy` is the most `el` can be `(wide, tall)` before layout; `scroll`
     /// is the scroll viewport `el` is the content of.
     #[allow(clippy::too_many_arguments)]
-    pub(in crate::runtime::commit) fn window_tree(&mut self, el: &mut El, parent: &str, index: usize, scroll: Option<ScrollCtx<'_>>, tx: &Tx, force_all: bool, bounds_xy: (f32, f32), inert: bool, disabled: bool, selection_off: bool, freeze_while_selected: bool, in_secure: bool, group: Option<&str>, parent_sx: bool, keep_windows: bool, in_region: bool) {
+    pub(in crate::runtime) fn window_tree_impl(&mut self, el: &mut El, parent: &str, index: usize, scroll: Option<ScrollCtx<'_>>, tx: &Tx, force_all: bool, bounds_xy: (f32, f32), inert: bool, disabled: bool, selection_off: bool, freeze_while_selected: bool, in_secure: bool, group: Option<&str>, parent_sx: bool, keep_windows: bool, in_region: bool) {
         self.window_tree_axis(el, parent, index, AxisScrollCtx::from_single(scroll), tx, force_all, bounds_xy, inert, disabled, selection_off, freeze_while_selected, in_secure, group, parent_sx, keep_windows, in_region, crate::el::Flow::Ltr);
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(in crate::runtime::commit) fn window_tree_inner(&mut self, el: &mut El, parent: &str, index: usize, scroll: Option<ScrollCtx<'_>>, tx: &Tx, force_all: bool, bounds_xy: (f32, f32), inert: bool, disabled: bool, selection_off: bool, freeze_while_selected: bool, in_secure: bool, group: Option<&str>, parent_sx: bool, keep_windows: bool, in_region: bool, parent_flow: crate::el::Flow) {
+    pub(in crate::runtime) fn window_tree_inner_impl(&mut self, el: &mut El, parent: &str, index: usize, scroll: Option<ScrollCtx<'_>>, tx: &Tx, force_all: bool, bounds_xy: (f32, f32), inert: bool, disabled: bool, selection_off: bool, freeze_while_selected: bool, in_secure: bool, group: Option<&str>, parent_sx: bool, keep_windows: bool, in_region: bool, parent_flow: crate::el::Flow) {
         self.window_tree_axis(el, parent, index, AxisScrollCtx::from_single(scroll), tx, force_all, bounds_xy, inert, disabled, selection_off, freeze_while_selected, in_secure, group, parent_sx, keep_windows, in_region, parent_flow);
     }
 
@@ -538,7 +538,7 @@ fn collect_offscreen_pin(
     let before = pins.texts().len();
     selectable::virtual_selection::collect_row_into_pins_with_state(pins, row, path, key, index, list_group, inert, selection_off, state);
     if let Some(fm) = frozen_texts && let Some((texts, _)) = pins.text_buffers() {
-        selectable::freeze::apply_frozen_offscreen(row, path, key, freeze_while_selected, in_secure, fm, &mut texts[before..]);
+        crate::runtime::hooks::apply_frozen_offscreen(row, path, key, freeze_while_selected, in_secure, fm, &mut texts[before..]);
     }
 }
 

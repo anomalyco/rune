@@ -430,6 +430,12 @@ pub(in crate::runtime) fn default_fallback_view(report: &PanicReport, env: Env) 
     };
     let details = report.details();
     let copy_details = details.clone();
+    let mut details_el = text(details)
+        .key("rune-panic-details")
+        .font(TextStyle::new(13.0, 400.0).mono())
+        .color(muted)
+        .wrap();
+    details_el.set_selectable_if_hooked();
 
     col()
         .key("rune-panic-fallback")
@@ -454,14 +460,7 @@ pub(in crate::runtime) fn default_fallback_view(report: &PanicReport, env: Env) 
                         .color(fg)
                         .wrap(),
                 )
-                .child(
-                    text(details)
-                        .key("rune-panic-details")
-                        .font(TextStyle::new(13.0, 400.0).mono())
-                        .color(muted)
-                        .wrap()
-                        .selectable(true),
-                )
+                .child(details_el)
                 .child(
                     row()
                         .key("rune-panic-actions")

@@ -2,25 +2,25 @@
 //!
 //! Activated explicitly via `rune dev --cdylib`, `rune dev --mode cdylib`, or
 //! `[package.metadata.rune] hot = "cdylib"` in `Cargo.toml`. Compiles the app crate's `cdylib`
-//! library target directly from the workspace with fast incremental flags (`--profile dev`,
-//! `debug = 0`, `codegen-units = 16`) — no private mirror copy, no full-crate `syn` re-parsing,
-//! and no `dx` (`dioxus-cli`) prerequisite on Windows, macOS, or Linux.
+//! library target directly from the workspace with fast incremental flags (`cargo rustc --lib
+//! --crate-type cdylib --profile dev`, `debug = 0`, `strip = "none"`, leaf `opt-level = 0`,
+//! `codegen-units = 64`, and auto-detected fast linkers) — no private mirror copy, no full-crate
+//! `syn` re-parsing, and no `dx` (`dioxus-cli`) prerequisite on Windows, macOS, or Linux.
 //!
 //! Each rebuild is shadow-copied into a staging directory as monotonically numbered
 //! `gen-<N>.{dll,dylib,so}` (keeping the latest 2 generations on disk) so Windows never
 //! encounters DLL/PDB file locks during rebuilds, and a lightweight loopback notification wakes
-//! connected host processes without holding the client-list mutex during socket I/O.
+//! connected host processes immediately after the atomic rename before metadata cleanup.
 
+mod linker;
+mod staging;
+
+use std::ffi::OsString;
 use std::fmt;
 use std::fs;
-use std::io::{self, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-use std::thread;
-use std::time::Duration;
 
 use toml_edit::{DocumentMut, Item};
 
@@ -28,27 +28,28 @@ use crate::CliError;
 use crate::args::error_fmt;
 use crate::config::ResolvedDevConfig;
 use crate::dev::fingerprint::is_manifest_change;
-use crate::dev::mirror::{atomic_write, default_target_dir_for, discover_layout};
+use crate::dev::mirror::{ProjectLayout, default_target_dir_for, discover_layout};
 use crate::dev::proc::ChildGuard;
 use crate::dev::state::DevStateHandoff;
 use crate::watch::{
-    FileCache, FileWatcher, IDLE_LIVENESS_INTERVAL, SETTLE_WINDOW, WatchWait, diff_snapshots,
-    scan_sources,
+    ArcSnapshot, FileCache, FileWatcher, IDLE_LIVENESS_INTERVAL, SETTLE_WINDOW, SnapshotDiff,
+    WatchEvent, diff_arc_snapshots, scan_incremental_paths, scan_sources_arc,
 };
 
-/// Environment variable naming the staging directory where shadow-copied `cdylib` generations
-/// (`gen-<N>.{dll,dylib,so}` and `current.json`) are published.
-pub const CDYLIB_DIR_ENV: &str = "RUNE_HOT_CDYLIB_DIR";
-
-/// Environment variable naming the loopback `127.0.0.1:<port>` notification listener that pushes
-/// `RELOAD <generation> <path>\n` lines to connected host processes.
-pub const CDYLIB_CONTROL_ENV: &str = "RUNE_HOT_CDYLIB_CONTROL";
-
-/// Number of most recent shadow-copied generations retained in the staging directory.
-pub const KEEP_GENERATIONS: usize = 2;
+pub use linker::{
+    DetectedFastLinker, FastLinkerProbe, TargetPlatform, detect_fast_linker,
+    fast_linker_rustc_args, has_explicit_linker_in_cargo_config, has_explicit_linker_in_env,
+    host_target_platform, host_target_triple, select_linux_linker_flag, sysroot_rust_lld_dir,
+};
+pub use staging::{
+    CDYLIB_CONTROL_ENV, CDYLIB_DIR_ENV, CdylibControl, KEEP_GENERATIONS, cleanup_stale_generations,
+    copy_and_rename_shadow, finalize_staged_metadata, next_generation_in_dir,
+    parse_shadow_generation, shadow_filename, stage_shadow_copy, stage_shadow_copy_and_notify,
+};
 
 const FAST_DEV_CONFIG_FLAGS: &[&str] = &[
     "profile.dev.debug=0",
+    "profile.dev.strip=\"none\"",
     "profile.dev.codegen-units=16",
     "profile.dev.incremental=true",
 ];
@@ -72,7 +73,10 @@ impl fmt::Display for ChangedPreview<'_> {
 }
 
 /// Returns the `(prefix, extension)` pair for a platform's `cdylib` artifacts.
-pub const fn dylib_prefix_and_ext(is_windows: bool, is_macos: bool) -> (&'static str, &'static str) {
+pub const fn dylib_prefix_and_ext(
+    is_windows: bool,
+    is_macos: bool,
+) -> (&'static str, &'static str) {
     if is_windows {
         ("", "dll")
     } else if is_macos {
@@ -85,40 +89,6 @@ pub const fn dylib_prefix_and_ext(is_windows: bool, is_macos: bool) -> (&'static
 /// Returns `(prefix, extension)` for the current host OS.
 pub const fn host_dylib_prefix_and_ext() -> (&'static str, &'static str) {
     dylib_prefix_and_ext(cfg!(windows), cfg!(target_os = "macos"))
-}
-
-/// Formats a shadow-copied library filename (`gen-<N>.{dll,dylib,so}`).
-pub fn shadow_filename(generation: u64, ext: &str) -> String {
-    format!("gen-{generation}.{ext}")
-}
-
-/// Parses the generation number from a shadow-copied filename (`gen-<N>.{dll,dylib,so}`).
-pub fn parse_shadow_generation(name: &str) -> Option<u64> {
-    let rest = name.strip_prefix("gen-")?;
-    let (digits, ext) = rest.split_once('.')?;
-    if !matches!(ext, "dll" | "dylib" | "so") || digits.is_empty() {
-        return None;
-    }
-    digits.parse::<u64>().ok()
-}
-
-/// Scans `staging_dir` for any existing `gen-<N>.{dll,dylib,so}` files and returns
-/// `max_existing + 1` (or `1` when none exist), preventing reused staging directories from
-/// colliding with or pruning freshly staged libraries.
-pub fn next_generation_in_dir(staging_dir: &Path) -> u64 {
-    let Ok(entries) = fs::read_dir(staging_dir) else {
-        return 1;
-    };
-    let mut max_existing = 0u64;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if let Some(name) = path.file_name().and_then(|n| n.to_str())
-            && let Some(generation) = parse_shadow_generation(name)
-        {
-            max_existing = max_existing.max(generation);
-        }
-    }
-    max_existing.saturating_add(1)
 }
 
 /// Returns the path where Cargo writes a `cdylib` build output for `lib_name`.
@@ -145,21 +115,16 @@ pub fn detect_cdylib_in_manifest_str(toml_text: &str) -> Option<String> {
         .get("crate-type")
         .or_else(|| lib.get("crate_type"))
         .and_then(Item::as_array)?;
-    let has_cdylib = crate_types
-        .iter()
-        .any(|val| val.as_str() == Some("cdylib"));
+    let has_cdylib = crate_types.iter().any(|val| val.as_str() == Some("cdylib"));
     if !has_cdylib {
         return None;
     }
-    let raw_name = lib
-        .get("name")
-        .and_then(Item::as_str)
-        .or_else(|| {
-            doc.get("package")
-                .and_then(Item::as_table_like)
-                .and_then(|pkg| pkg.get("name"))
-                .and_then(Item::as_str)
-        })?;
+    let raw_name = lib.get("name").and_then(Item::as_str).or_else(|| {
+        doc.get("package")
+            .and_then(Item::as_table_like)
+            .and_then(|pkg| pkg.get("name"))
+            .and_then(Item::as_str)
+    })?;
     let normalized = raw_name.replace('-', "_");
     (!normalized.is_empty()).then_some(normalized)
 }
@@ -236,80 +201,6 @@ pub fn has_cdylib_opt_in(manifest_path: &Path, package: &str) -> bool {
         .is_some_and(|text| has_cdylib_opt_in_in_manifest_str(&text))
 }
 
-/// Removes stale `gen-<N>.{dll,dylib,so}` shadow copies in `staging_dir`, keeping the newest
-/// `keep_latest` generations. Locked or already-deleted files are skipped safely.
-pub fn cleanup_stale_generations(staging_dir: &Path, keep_latest: usize) -> usize {
-    let Ok(entries) = fs::read_dir(staging_dir) else {
-        return 0;
-    };
-    let mut gens: Vec<(u64, PathBuf)> = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if let Some(name) = path.file_name().and_then(|n| n.to_str())
-            && let Some(generation) = parse_shadow_generation(name)
-        {
-            gens.push((generation, path));
-        }
-    }
-    if gens.len() <= keep_latest {
-        return 0;
-    }
-    gens.sort_by_key(|(generation, _)| *generation);
-    let remove_count = gens.len() - keep_latest;
-    let mut removed = 0usize;
-    for (_, path) in gens.into_iter().take(remove_count) {
-        if fs::remove_file(&path).is_ok() {
-            removed += 1;
-        }
-    }
-    removed
-}
-
-/// Shadow-copies `built_lib` into `staging_dir/gen-<generation>.<ext>` via a temporary file
-/// rename, updates `staging_dir/current.json` atomically, and prunes stale generations keeping
-/// the last [`KEEP_GENERATIONS`].
-pub fn stage_shadow_copy(
-    built_lib: &Path,
-    staging_dir: &Path,
-    generation: u64,
-    ext: &str,
-) -> Result<PathBuf, CliError> {
-    fs::create_dir_all(staging_dir).map_err(|err| {
-        error_fmt(format_args!(
-            "failed to create cdylib staging dir {}: {err}",
-            staging_dir.display()
-        ))
-    })?;
-    let dest = staging_dir.join(shadow_filename(generation, ext));
-    let temp = staging_dir.join(format!(".gen-{generation}.tmp"));
-    fs::copy(built_lib, &temp).map_err(|err| {
-        error_fmt(format_args!(
-            "failed to shadow-copy {} to {}: {err}",
-            built_lib.display(),
-            temp.display()
-        ))
-    })?;
-    if let Err(err) = fs::rename(&temp, &dest) {
-        fs::remove_file(&dest).ok();
-        fs::rename(&temp, &dest).map_err(|err2| {
-            fs::remove_file(&temp).ok();
-            error_fmt(format_args!(
-                "failed to finalize shadow copy {} ({err}; retry: {err2})",
-                dest.display()
-            ))
-        })?;
-    }
-    let manifest = serde_json::json!({
-        "generation": generation,
-        "path": dest.to_string_lossy(),
-    });
-    let manifest_bytes = serde_json::to_vec(&manifest)
-        .map_err(|err| error_fmt(format_args!("failed to serialize cdylib manifest: {err}")))?;
-    atomic_write(&staging_dir.join("current.json"), &manifest_bytes)?;
-    let _ = cleanup_stale_generations(staging_dir, KEEP_GENERATIONS);
-    Ok(dest)
-}
-
 fn collected_features(cfg: &ResolvedDevConfig) -> Vec<&str> {
     let mut features: Vec<&str> = Vec::with_capacity(cfg.features.len() + 1);
     if cfg.meta.has_hot_feature {
@@ -324,16 +215,26 @@ fn collected_features(cfg: &ResolvedDevConfig) -> Vec<&str> {
     features
 }
 
-/// Builds fast incremental `cargo build --lib` arguments for rebuilding the `cdylib` target.
-pub fn build_cdylib_cargo_args(cfg: &ResolvedDevConfig) -> Vec<String> {
-    let mut args = Vec::with_capacity(16);
+/// Builds fast incremental `cargo rustc --lib --crate-type cdylib` arguments so `llvm-ar` skips
+/// archiving an unused `.rlib` on every edit.
+///
+/// When `warm` is `true` (after the initial startup build succeeds), adds `--offline`. When
+/// `linker_rustc_args` is non-empty, forwards them after `--` without touching global `RUSTFLAGS`.
+pub fn build_cdylib_cargo_args_with(
+    cfg: &ResolvedDevConfig,
+    warm: bool,
+    linker_rustc_args: &[String],
+) -> Vec<String> {
+    let mut args = Vec::with_capacity(28 + linker_rustc_args.len());
     args.extend([
-        "build".to_string(),
+        "rustc".to_string(),
         "--manifest-path".to_string(),
         cfg.meta.manifest_path.to_string_lossy().into_owned(),
         "--package".to_string(),
         cfg.package.clone(),
         "--lib".to_string(),
+        "--crate-type".to_string(),
+        "cdylib".to_string(),
         "--profile".to_string(),
         "dev".to_string(),
     ]);
@@ -341,17 +242,54 @@ pub fn build_cdylib_cargo_args(cfg: &ResolvedDevConfig) -> Vec<String> {
         args.push("--config".to_string());
         args.push((*flag).to_string());
     }
+    args.push("--config".to_string());
+    args.push(format!("profile.dev.package.{}.opt-level=0", cfg.package));
+    args.push("--config".to_string());
+    args.push(format!(
+        "profile.dev.package.{}.codegen-units=64",
+        cfg.package
+    ));
     let features = collected_features(cfg);
     if !features.is_empty() {
         args.push("--features".to_string());
         args.push(features.join(","));
     }
+    if warm {
+        args.push("--offline".to_string());
+    }
+    if !linker_rustc_args.is_empty() {
+        args.push("--".to_string());
+        args.extend(linker_rustc_args.iter().cloned());
+    }
     args
+}
+
+/// Builds initial `cargo rustc --lib --crate-type cdylib` arguments (online, no linker args).
+pub fn build_cdylib_cargo_args(cfg: &ResolvedDevConfig) -> Vec<String> {
+    build_cdylib_cargo_args_with(cfg, false, &[])
+}
+
+/// Returns environment variable overrides for a `cdylib` build invocation.
+///
+/// Warm rebuilds clear `RUSTC_WRAPPER` to avoid `sccache` IPC overhead on uncacheable leaf edits.
+pub fn cdylib_build_env_overrides(
+    cfg: &ResolvedDevConfig,
+    target_dir: &Path,
+    warm: bool,
+) -> Vec<(&'static str, OsString)> {
+    let mut envs = Vec::with_capacity(4);
+    envs.push(("CARGO_INCREMENTAL", OsString::from("1")));
+    envs.push(("CARGO_BUILD_JOBS", OsString::from(cfg.jobs.to_string())));
+    envs.push(("CARGO_TARGET_DIR", target_dir.as_os_str().to_os_string()));
+    if warm {
+        envs.push(("RUSTC_WRAPPER", OsString::new()));
+    }
+    envs
 }
 
 /// Builds `cargo run` arguments for launching the host process in `cdylib` hot-reload mode.
 pub fn build_host_run_args(cfg: &ResolvedDevConfig) -> Vec<String> {
-    let mut args = Vec::with_capacity(18 + cfg.app_args.len());
+    let mut args = Vec::with_capacity(20 + cfg.app_args.len());
     args.extend([
         "run".to_string(),
         "--manifest-path".to_string(),
@@ -381,196 +319,30 @@ pub fn build_host_run_args(cfg: &ResolvedDevConfig) -> Vec<String> {
     args
 }
 
-struct ControlInner {
-    clients: Mutex<Vec<(u64, TcpStream)>>,
-    next_id: AtomicU64,
-    closed: AtomicBool,
-}
-
-/// Manages a per-session `cdylib` staging directory and loopback notification server.
-pub struct CdylibControl {
-    staging_dir: PathBuf,
-    owned_dir: Option<PathBuf>,
-    control_addr: SocketAddr,
-    inner: Arc<ControlInner>,
-}
-
-impl CdylibControl {
-    /// Creates a new staging session, honoring an existing `RUNE_HOT_CDYLIB_DIR` when set.
-    pub fn from_env() -> io::Result<Self> {
-        let preset = std::env::var_os(CDYLIB_DIR_ENV)
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from);
-        Self::new(preset)
-    }
-
-    /// Creates a staging session backed by `preset` (if `Some`) or a fresh owned temp directory.
-    pub fn new(preset: Option<PathBuf>) -> io::Result<Self> {
-        let (staging_dir, owned_dir) = match preset {
-            Some(dir) => {
-                fs::create_dir_all(&dir)?;
-                (dir, None)
-            }
-            None => {
-                let dir = create_staging_dir()?;
-                (dir.clone(), Some(dir))
-            }
-        };
-
-        let listener = TcpListener::bind("127.0.0.1:0")?;
-        let control_addr = listener.local_addr()?;
-        let inner = Arc::new(ControlInner {
-            clients: Mutex::new(Vec::new()),
-            next_id: AtomicU64::new(1),
-            closed: AtomicBool::new(false),
-        });
-        let accept_inner = Arc::clone(&inner);
-        thread::Builder::new()
-            .name("rune-cli-cdylib-control".into())
-            .spawn(move || {
-                for incoming in listener.incoming() {
-                    if accept_inner.closed.load(Ordering::Acquire) {
-                        break;
-                    }
-                    let Ok(stream) = incoming else {
-                        break;
-                    };
-                    stream.set_nodelay(true).ok();
-                    let id = accept_inner.next_id.fetch_add(1, Ordering::Relaxed);
-                    let rejected = {
-                        let Ok(mut guard) = accept_inner.clients.lock() else {
-                            continue;
-                        };
-                        if accept_inner.closed.load(Ordering::Acquire) {
-                            Some(stream)
-                        } else {
-                            guard.push((id, stream));
-                            None
-                        }
-                    };
-                    if rejected.is_some() {
-                        break;
-                    }
-                }
-            })
-            .ok();
-
-        Ok(Self {
-            staging_dir,
-            owned_dir,
-            control_addr,
-            inner,
-        })
-    }
-
-    pub fn staging_dir(&self) -> &Path {
-        &self.staging_dir
-    }
-
-    pub fn control_addr(&self) -> SocketAddr {
-        self.control_addr
-    }
-
-    /// Exports `RUNE_HOT_CDYLIB_DIR`, `RUNE_HOT_CDYLIB_CONTROL`, `RUNE_DEV_GUARDED=1`, and
-    /// `RUNE_HOT=1` onto `cmd`.
-    pub fn apply_env(&self, cmd: &mut Command) {
-        cmd.env(CDYLIB_DIR_ENV, &self.staging_dir)
-            .env(CDYLIB_CONTROL_ENV, self.control_addr.to_string())
-            .env("RUNE_DEV_GUARDED", "1")
-            .env("RUNE_HOT", "1");
-    }
-
-    /// Snapshots connected client sockets out of the mutex before performing blocking TCP writes,
-    /// pushes `RELOAD <generation> <path>\n` to each client, and prunes disconnected clients.
-    pub fn notify_reload(&self, generation: u64, staged_path: &Path) -> usize {
-        let payload = format!("RELOAD {generation} {}\n", staged_path.display());
-        let snapshot: Vec<(u64, Option<TcpStream>)> = {
-            let Ok(guard) = self.inner.clients.lock() else {
-                return 0;
-            };
-            guard
-                .iter()
-                .map(|(id, stream)| (*id, stream.try_clone().ok()))
-                .collect()
-        };
-
-        let mut notified = 0usize;
-        let mut dead_ids: Vec<u64> = Vec::new();
-        for (id, maybe_stream) in snapshot {
-            let Some(mut stream) = maybe_stream else {
-                dead_ids.push(id);
-                continue;
-            };
-            stream
-                .set_write_timeout(Some(Duration::from_millis(250)))
-                .ok();
-            let ok = stream.write_all(payload.as_bytes()).is_ok() && stream.flush().is_ok();
-            if ok {
-                notified += 1;
-            } else {
-                dead_ids.push(id);
-            }
-        }
-
-        if !dead_ids.is_empty()
-            && let Ok(mut guard) = self.inner.clients.lock()
-        {
-            guard.retain(|(id, _)| !dead_ids.contains(id));
-        }
-        notified
-    }
-}
-
-impl Drop for CdylibControl {
-    fn drop(&mut self) {
-        self.inner.closed.store(true, Ordering::Release);
-        if let Ok(mut guard) = self.inner.clients.lock() {
-            guard.clear();
-        }
-        TcpStream::connect_timeout(&self.control_addr, Duration::from_millis(50)).ok();
-        if let Some(dir) = self.owned_dir.take() {
-            fs::remove_dir_all(dir).ok();
-        }
-    }
-}
-
-fn create_staging_dir() -> io::Result<PathBuf> {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let base = std::env::temp_dir();
-    for _ in 0..32 {
-        let seq = NEXT.fetch_add(1, Ordering::Relaxed);
-        let dir = base.join(format!("rune-hot-cdylib-{}-{seq}", std::process::id()));
-        match fs::create_dir(&dir) {
-            Ok(()) => return Ok(dir),
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(err) => return Err(err),
-        }
-    }
-    Err(io::Error::new(
-        io::ErrorKind::AlreadyExists,
-        "could not create unique rune-hot-cdylib directory",
-    ))
-}
-
-fn rebuild_and_stage(
+fn rebuild_and_stage<F>(
     cfg: &ResolvedDevConfig,
     target_dir: &Path,
     lib_name: &str,
     control: &CdylibControl,
     generation: u64,
-) -> Result<PathBuf, CliError> {
+    warm: bool,
+    linker: &DetectedFastLinker,
+    on_staged: F,
+) -> Result<PathBuf, CliError>
+where
+    F: FnOnce(&Path),
+{
     let cargo = crate::cargo_program();
-    let cargo_args = build_cdylib_cargo_args(cfg);
+    let cargo_args = build_cdylib_cargo_args_with(cfg, warm, &linker.rustc_args);
     let mut build_cmd = Command::new(&cargo);
-    build_cmd
-        .args(&cargo_args)
-        .current_dir(&cfg.meta.crate_dir)
-        .env("CARGO_INCREMENTAL", "1")
-        .env("CARGO_BUILD_JOBS", cfg.jobs.to_string())
-        .env("CARGO_TARGET_DIR", target_dir);
+    build_cmd.args(&cargo_args).current_dir(&cfg.meta.crate_dir);
+    for (key, val) in cdylib_build_env_overrides(cfg, target_dir, warm) {
+        build_cmd.env(key, val);
+    }
+    linker::apply_extra_path(&mut build_cmd, linker.extra_path_dir.as_deref());
     let status = build_cmd
         .status()
-        .map_err(|err| error_fmt(format_args!("failed to invoke cargo build --lib: {err}")))?;
+        .map_err(|err| error_fmt(format_args!("failed to invoke cargo rustc --lib: {err}")))?;
     if !status.success() {
         let code = status.code().unwrap_or(1);
         return Err(CliError::with_code(
@@ -587,7 +359,58 @@ fn rebuild_and_stage(
         cfg!(windows),
         cfg!(target_os = "macos"),
     );
-    stage_shadow_copy(&built, control.staging_dir(), generation, ext)
+    stage_shadow_copy_and_notify(&built, control.staging_dir(), generation, ext, on_staged)
+}
+
+enum PendingScan {
+    None,
+    Paths(Vec<PathBuf>),
+    Full,
+}
+
+fn scan_cdylib_changes(
+    layout: &ProjectLayout,
+    cache: &mut FileCache,
+    baseline: &mut ArcSnapshot,
+    paths: Option<&[PathBuf]>,
+) -> io::Result<SnapshotDiff> {
+    if let Some(changed_paths) = paths {
+        let mut candidates: Vec<(String, PathBuf)> = Vec::with_capacity(changed_paths.len());
+        let mut needs_full = false;
+        for path in changed_paths {
+            if path.is_dir() {
+                needs_full = true;
+                break;
+            }
+            let Some(key) = layout.key_for_path(path) else {
+                continue;
+            };
+            let dir_prefix = [key.as_str(), "/"].concat();
+            if !path.exists() && baseline.keys().any(|k| k.starts_with(dir_prefix.as_str())) {
+                needs_full = true;
+                break;
+            }
+            candidates.push((key, path.clone()));
+        }
+        if !needs_full {
+            if candidates.is_empty() {
+                return Ok(SnapshotDiff {
+                    added: Vec::new(),
+                    removed: Vec::new(),
+                    modified: Vec::new(),
+                });
+            }
+            return scan_incremental_paths(cache, baseline, &candidates);
+        }
+    }
+
+    let current_sources = layout.source_entries();
+    let current = scan_sources_arc(cache, &current_sources)?;
+    let diff = diff_arc_snapshots(baseline, &current);
+    if !diff.is_empty() {
+        *baseline = current;
+    }
+    Ok(diff)
 }
 
 /// Runs native `cdylib` hot reload with a fixed config.
@@ -639,6 +462,7 @@ where
             .target_dir
             .clone()
             .unwrap_or_else(|| default_target_dir_for(&cfg.meta.manifest_path));
+        let fast_linker = detect_fast_linker(&cfg.meta.crate_dir);
         let layout = discover_layout(&cfg.meta.manifest_path)?;
         // Register the OS file watcher BEFORE capturing the baseline snapshot so edits made
         // during initial scanning, building, or host startup are never lost.
@@ -646,13 +470,24 @@ where
         let watcher = FileWatcher::from_roots(&rec_roots, &top_roots);
 
         let sources = layout.source_entries();
-        let mut baseline = scan_sources(&mut cache, &sources)
+        let mut baseline = scan_sources_arc(&mut cache, &sources)
             .map_err(|err| error_fmt(format_args!("failed to scan project files: {err}")))?;
 
+        let mut initial_build_succeeded = false;
         let generation = next_generation;
         next_generation = next_generation.saturating_add(1);
-        if let Err(err) = rebuild_and_stage(&cfg, &target_dir, lib_name, &control, generation) {
-            eprintln!("rune dev: initial cdylib build failed: {}", err.message);
+        match rebuild_and_stage(
+            &cfg,
+            &target_dir,
+            lib_name,
+            &control,
+            generation,
+            false,
+            &fast_linker,
+            |_| {},
+        ) {
+            Ok(_) => initial_build_succeeded = true,
+            Err(err) => eprintln!("rune dev: initial cdylib build failed: {}", err.message),
         }
 
         let cargo = crate::cargo_program();
@@ -672,7 +507,7 @@ where
             .map_err(|err| error_fmt(format_args!("failed to invoke cargo run: {err}")))?;
 
         let mut waiting_after_error = false;
-        let mut retry_scan = false;
+        let mut pending_scan = PendingScan::None;
 
         loop {
             if !waiting_after_error
@@ -690,19 +525,40 @@ where
                 waiting_after_error = true;
             }
 
-            if retry_scan {
-                thread::sleep(SETTLE_WINDOW);
-                retry_scan = false;
-            } else if watcher.wait_for_change(IDLE_LIVENESS_INTERVAL) == WatchWait::Timeout {
-                continue;
-            }
+            let scan_paths: Option<Vec<PathBuf>> =
+                match std::mem::replace(&mut pending_scan, PendingScan::None) {
+                    PendingScan::None => match watcher.wait_for_events(IDLE_LIVENESS_INTERVAL) {
+                        WatchEvent::Timeout => continue,
+                        WatchEvent::Paths(paths) => Some(paths),
+                        WatchEvent::FullRescan => None,
+                    },
+                    PendingScan::Paths(mut paths) => match watcher.wait_for_events(SETTLE_WINDOW) {
+                        WatchEvent::Timeout => Some(paths),
+                        WatchEvent::Paths(more) => {
+                            for p in more {
+                                if !paths.contains(&p) {
+                                    paths.push(p);
+                                }
+                            }
+                            Some(paths)
+                        }
+                        WatchEvent::FullRescan => None,
+                    },
+                    PendingScan::Full => {
+                        drop(watcher.wait_for_events(SETTLE_WINDOW));
+                        None
+                    }
+                };
 
-            let current_sources = layout.source_entries();
-            let Ok(current) = scan_sources(&mut cache, &current_sources) else {
-                retry_scan = true;
+            let Ok(diff) =
+                scan_cdylib_changes(&layout, &mut cache, &mut baseline, scan_paths.as_deref())
+            else {
+                pending_scan = match scan_paths {
+                    Some(paths) => PendingScan::Paths(paths),
+                    None => PendingScan::Full,
+                };
                 continue;
             };
-            let diff = diff_snapshots(&baseline, &current);
             if diff.is_empty() {
                 continue;
             }
@@ -720,16 +576,27 @@ where
                 break;
             }
 
-            baseline = current;
             let generation = next_generation;
             next_generation = next_generation.saturating_add(1);
             println!(
                 "rune dev: changed {}; rebuilding cdylib gen-{generation}...",
                 ChangedPreview(&changed)
             );
-            match rebuild_and_stage(&cfg, &target_dir, lib_name, &control, generation) {
+            let mut clients = 0usize;
+            match rebuild_and_stage(
+                &cfg,
+                &target_dir,
+                lib_name,
+                &control,
+                generation,
+                initial_build_succeeded,
+                &fast_linker,
+                |staged| {
+                    clients = control.notify_reload(generation, staged);
+                },
+            ) {
                 Ok(staged) => {
-                    let clients = control.notify_reload(generation, &staged);
+                    initial_build_succeeded = true;
                     println!(
                         "rune dev: staged {} (notified {clients} host{})",
                         staged

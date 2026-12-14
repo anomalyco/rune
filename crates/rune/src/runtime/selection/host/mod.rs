@@ -125,6 +125,7 @@ impl RuntimeCore {
             return true;
         }
 
+        crate::runtime::hooks::register_selection();
         let mut sel = phase::Selection::new(a_path, a_content, (a_byte, f_byte), (a_byte, a_byte));
         sel.host_owned = true;
         sel.anchor_end = Some(norm_anchor.to_virtual_end(ra));

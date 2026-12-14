@@ -180,6 +180,7 @@ impl<S: 'static> App<S> {
         /// registered). Drop non-essential app caches here and return whether visible state changed
         /// (normally `false`).
         on_memory_warning(f: fn(&mut S, &mut Tx) -> bool) => on_memory_warning;
+    } app_setters! { @opt_hook
         /// Hear the input method for an editor the app draws itself, whose caret is marked with
         /// [`El::ime_cursor`](crate::El::ime_cursor): `Ime::Preedit` with its cursor range (draw it
         /// at the caret, not yet in the text; empty ends it), `Ime::Commit` (insert it) and
@@ -192,7 +193,9 @@ impl<S: 'static> App<S> {
         /// CJK conversion, the emoji picker, dictation), as for `text_input`. While a composition
         /// is open, Return and Escape go to the input method, not `on_key`. Supported on native
         /// windows, mobile, and Web (through the hidden textarea proxy while `El::ime_cursor` is drawn).
-        on_ime(f: fn(&mut S, &crate::Ime, &mut Tx) -> bool) => runtime.on_ime;
+        on_ime(f: fn(&mut S, &crate::Ime, &mut Tx) -> bool) => runtime.on_ime; crate::runtime::hooks::register_edit;
+    }
+    app_setters! { @opt
         /// iOS: fallback handler for VoiceOver's Magic Tap gesture (two-finger double tap,
         /// `accessibilityPerformMagicTap`) when no live, enabled, modal-allowed ancestor of the
         /// VoiceOver-focused element handles it via
@@ -239,6 +242,7 @@ impl<S: 'static> App<S> {
         /// });
         /// ```
         on_back_gesture(f: fn(&mut S, crate::BackGestureEvent, &mut Tx) -> bool) => runtime.on_back_gesture;
+    } app_setters! { @opt_hook
         /// In-window handler for a text field's context menu (right-click, Menu key, Shift+F10) on
         /// platforms where [`crate::popup_menu_supported`] is false (such as Linux), or on macOS
         /// and Windows when opted in via [`Self::in_window_popup_menus`].
@@ -258,7 +262,9 @@ impl<S: 'static> App<S> {
         ///         s.menu = Some(req);
         ///     });
         /// ```
-        on_field_menu(f: fn(&mut S, crate::FieldMenuRequest, &mut Tx)) => runtime.on_field_menu;
+        on_field_menu(f: fn(&mut S, crate::FieldMenuRequest, &mut Tx)) => runtime.on_field_menu; crate::runtime::hooks::register_edit;
+    }
+    app_setters! { @opt
         /// Intercepts a user-initiated window-close request (the native close button, Alt+F4, the
         /// window menu's Close, macOS unhandled ⌘W / Window › Close, and assistive activation of the
         /// custom close button) before the window hides, changes lifecycle or first-frame state, or

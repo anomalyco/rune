@@ -1,0 +1,1 @@
+- Content-address `wasm-bindgen` `snippets/` folders by file SHA-256, stamp per-artifact `?v=<sha256>` cache-busting query strings into generated `index.html` and `--dual-gpu` `loader.js`, and prune stale build-managed artifacts on rebuild in `scripts/web-build.sh`.

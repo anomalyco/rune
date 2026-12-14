@@ -450,12 +450,12 @@ impl<'a> SemanticView<'a> {
 
     #[inline(always)]
     pub(crate) fn spell_pause_caret(self, path: &str, range: (usize, usize)) -> Option<usize> {
-        crate::spell::pause::waiting_for(self.core.edit.spell_watch.as_ref(), path, range)
+        crate::runtime::hooks::spell_pause_waiting_for(self.core.edit.spell_watch.as_ref(), path, range)
     }
 
     #[inline(always)]
     pub(crate) fn spell_pause_sig(self) -> u64 {
-        crate::spell::pause::state_sig(self.core.edit.spell_watch.as_ref())
+        crate::runtime::hooks::spell_pause_state_sig(self.core.edit.spell_watch.as_ref())
     }
 
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]

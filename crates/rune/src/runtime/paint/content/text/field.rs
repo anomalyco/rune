@@ -204,7 +204,7 @@ impl RuntimeCore {
         Some((c, blink_alpha, style))
     }
 
-    pub(super) fn paint_text_field(&mut self, leaf: &mut TextLeaf) {
+    pub(in crate::runtime) fn paint_text_field_impl(&mut self, leaf: &mut TextLeaf) {
         self.paint.extra_carets_scratch.clear();
         let TextLeaf {
             i, s, srgb, now, r, o, color, tk, raster, scale_motion, gliding, ins, x0, x1, y0, y1, origin, rest_origin, glide, off, clip, fade, shown, input_caret, ..
@@ -352,7 +352,7 @@ impl RuntimeCore {
         }
     }
 
-    pub(super) fn paint_selectable_text(
+    pub(in crate::runtime) fn paint_selectable_text_impl(
         &mut self,
         leaf: &mut TextLeaf,
         sel_ranges: &[(usize, usize, usize)],

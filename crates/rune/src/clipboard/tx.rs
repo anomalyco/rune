@@ -121,6 +121,7 @@ impl Tx {
     /// # }
     /// ```
     pub fn offer_primary_selection<S: 'static>(&mut self, text: impl Fn(&S) -> String + 'static) {
+        crate::runtime::hooks::register_selection();
         super::register_clipboard();
         let provider = PrimaryProvider(Rc::new(move |states| states.cast::<S>().map(|s| text(s))));
         self.cold_mut().primary_selection = Some(provider);

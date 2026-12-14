@@ -177,7 +177,7 @@ Options:
   --cdylib                      Opt into native cdylib hot reload (alias for --mode cdylib; also via [package.metadata.rune] hot = \"cdylib\")
   --interactive[=<bool>]        Enable or disable dx interactive TUI (default: auto on TTY)
   --no-interactive              Disable dx interactive TUI (alias for --interactive=false)
-  -j, --jobs <n>                Cargo build jobs (default: RUNE_DEV_JOBS / CARGO_BUILD_JOBS / 2)
+  -j, --jobs <n>                Cargo build jobs (default: RUNE_DEV_JOBS / CARGO_BUILD_JOBS / CPU count)
   --target-dir <dir>            Override Cargo target directory (default: <workspace>/target)
   -h, --help                    Show this help message
 

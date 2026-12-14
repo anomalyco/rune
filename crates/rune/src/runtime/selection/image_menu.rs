@@ -95,6 +95,7 @@ impl ImageMenu {
     /// [`Self::save_bytes`] or [`Self::save_path`] to offer **Save Image As…** on native targets,
     /// and [`Self::address`] to offer **Copy Image Address**.
     pub fn new(image: &crate::Image) -> Self {
+        crate::runtime::hooks::register_selection();
         Self {
             image: image.clone(),
             save: None,
@@ -180,6 +181,7 @@ impl crate::El {
     /// # }
     /// ```
     pub fn image_menu(mut self, menu: ImageMenu) -> Self {
+        crate::runtime::hooks::register_selection();
         self.vis.cold.image_menu = Some(Rc::new(menu));
         self
     }
@@ -301,7 +303,7 @@ impl RuntimeCore {
     /// Opens the opt-in image context menu for node `path` at `(x, y)`, composing with any
     /// enclosing link (in browser order: link items, separator, image items) and selectable text.
     /// Returns `false` when node `path` has an explicit `on_secondary_press` or no `image_menu`.
-    pub(in crate::runtime) fn open_image_menu_at(
+    pub(in crate::runtime) fn open_image_menu_at_impl(
         &mut self,
         app: &dyn ViewDriver,
         path: &str,

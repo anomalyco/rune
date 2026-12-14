@@ -151,7 +151,7 @@ impl RuntimeCore {
     }
 
     /// Every text the selection covers with its selected bytes, in tree order, none empty.
-    pub(in crate::runtime) fn selection_ranges(&self) -> Vec<(usize, usize, usize)> {
+    pub(in crate::runtime) fn selection_ranges_impl(&self) -> Vec<(usize, usize, usize)> {
         use virtual_selection::EndRef;
         if self.is_host_selection() { return self.host_selection_ranges(); }
         let Some(h) = self.selection_holder_end() else { return Vec::new() };
@@ -381,7 +381,7 @@ impl RuntimeCore {
         self.edit.selectable.phase.dragging() && self.pointer.press_held().is_some_and(|h| h.moved) && (!self.selection_ranges().is_empty() || self.has_nonempty_selection())
     }
 
-    pub(in crate::runtime) fn clear_text_selection(&mut self) {
+    pub(in crate::runtime) fn clear_text_selection_impl(&mut self) {
         self.select_step(phase::Event::Clear);
     }
 
@@ -495,7 +495,7 @@ impl RuntimeCore {
     /// The held press moved: extend the selection it started to the pointer, by its unit, into
     /// the other texts of its selection group. The press itself may belong to an ancestor (a
     /// clickable row), so this follows the selection's own text.
-    pub(in crate::runtime) fn selection_drag(&mut self, x: f32, y: f32) {
+    pub(in crate::runtime) fn selection_drag_impl(&mut self, x: f32, y: f32) {
         use virtual_selection::EndRef;
         let Some((selection, unit, armed)) = self.edit.selectable.phase.drag_selection() else { return };
         match armed {
@@ -549,7 +549,7 @@ impl RuntimeCore {
     /// holding it, or all of its selection group (a click on it makes it the holder, as it makes
     /// an AppKit text view first responder), unless a text field has the keyboard. Only the plain
     /// chord: with Shift, Option (Alt), Control, Hyper or XKB Meta added it's the app's shortcut.
-    pub(in crate::runtime) fn selection_key(&mut self, app: &dyn ViewDriver, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    pub(in crate::runtime) fn selection_key_impl(&mut self, app: &dyn ViewDriver, ev: &KeyEvent, tx: &mut Tx) -> bool {
         if tx.key_modifier_state.hyper() || tx.key_modifier_state.xkb_meta() {
             return false;
         }
@@ -585,7 +585,7 @@ impl RuntimeCore {
     /// (`from_touch`) it selects the word under the pointer first when the press is outside the
     /// selection; desktop mouse right-clicks on Windows, Linux and web leave the selection as it
     /// is, as Chromium does. False when the app's handler should run instead.
-    pub(in crate::runtime) fn selection_menu(&mut self, app: &dyn ViewDriver, path: &str, x: f32, y: f32, from_touch: bool) -> bool {
+    pub(in crate::runtime) fn selection_menu_impl(&mut self, app: &dyn ViewDriver, path: &str, x: f32, y: f32, from_touch: bool) -> bool {
         let Some(i) = self.live(path) else { return false };
         if !self.is_selectable(i) || self.tree.nodes[i].handlers.on_secondary_press.is_some() { return false; }
         if (SECONDARY_SELECTS_WORD || self.host.text_menus || from_touch)

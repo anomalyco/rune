@@ -1,3 +1,4 @@
+use std::ffi::OsString;
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::net::TcpStream;
@@ -8,12 +9,18 @@ use std::time::Duration;
 
 use crate::args::DevMode;
 use crate::config::{CrateMeta, FileDevConfig, ResolvedDevConfig};
+use crate::dev::mirror::discover_layout;
+use crate::watch::{FileCache, scan_sources_arc};
 
 use super::{
-    CdylibControl, KEEP_GENERATIONS, build_cdylib_cargo_args, build_host_run_args,
-    built_cdylib_path, cleanup_stale_generations, detect_cdylib_in_manifest_str,
-    detect_cdylib_target, dylib_prefix_and_ext, has_cdylib_opt_in_in_manifest_str,
-    next_generation_in_dir, parse_shadow_generation, shadow_filename, stage_shadow_copy,
+    CdylibControl, FastLinkerProbe, KEEP_GENERATIONS, TargetPlatform, build_cdylib_cargo_args,
+    build_cdylib_cargo_args_with, build_host_run_args, built_cdylib_path,
+    cdylib_build_env_overrides, cleanup_stale_generations, detect_cdylib_in_manifest_str,
+    detect_cdylib_target, dylib_prefix_and_ext, fast_linker_rustc_args,
+    has_cdylib_opt_in_in_manifest_str, has_explicit_linker_in_cargo_config,
+    has_explicit_linker_in_env, next_generation_in_dir, parse_shadow_generation,
+    scan_cdylib_changes, select_linux_linker_flag, shadow_filename, stage_shadow_copy,
+    stage_shadow_copy_and_notify, sysroot_rust_lld_dir,
 };
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -63,7 +70,7 @@ fn sample_cfg(has_hot_feature: bool) -> ResolvedDevConfig {
         port: 18745,
         mode: DevMode::Cdylib,
         interactive: None,
-        jobs: 4,
+        jobs: 8,
         target_dir: None,
         app_args: vec!["--title".to_string(), "two words".to_string()],
     }
@@ -112,7 +119,6 @@ name = "demo-app"
 "#;
     assert_eq!(detect_cdylib_in_manifest_str(bin_only), None);
 
-    // Also verifies workspace sibling package lookup on disk.
     let tmp = TempDir::new("ws-detect");
     fs::write(
         tmp.path().join("Cargo.toml"),
@@ -175,7 +181,6 @@ fn shadow_copy_filenames_and_stale_generation_cleanup_keep_last_two() {
     let built = tmp.path().join("my_app.dll");
     let staging = tmp.path().join("staging");
     fs::create_dir_all(&staging).unwrap();
-    // Unrelated files in staging must survive cleanup.
     fs::write(staging.join("notes.txt"), b"keep").unwrap();
 
     for generation in 1..=5u64 {
@@ -202,28 +207,98 @@ fn shadow_copy_filenames_and_stale_generation_cleanup_keep_last_two() {
     assert_eq!(manifest["generation"], 5);
     assert!(manifest["path"].as_str().unwrap().ends_with("gen-5.dll"));
 
-    // Explicit cleanup to 1 removes gen-4 and leaves gen-5.
     assert_eq!(cleanup_stale_generations(&staging, 1), 1);
     assert!(!staging.join("gen-4.dll").exists());
     assert!(staging.join("gen-5.dll").exists());
 }
 
 #[test]
-fn fast_incremental_cargo_args_enable_debug0_cgu16_and_preserve_app_args() {
+fn notify_callback_fires_after_atomic_rename_and_before_manifest_and_cleanup() {
+    let tmp = TempDir::new("notify-order");
+    let built = tmp.path().join("demo.dll");
+    let staging = tmp.path().join("staging");
+
+    fs::write(&built, b"v1").unwrap();
+    stage_shadow_copy(&built, &staging, 1, "dll").unwrap();
+    fs::write(&built, b"v2").unwrap();
+    stage_shadow_copy(&built, &staging, 2, "dll").unwrap();
+
+    fs::write(&built, b"v3").unwrap();
+    let mut callback_ran = false;
+    let staged = stage_shadow_copy_and_notify(&built, &staging, 3, "dll", |dest| {
+        callback_ran = true;
+        assert_eq!(dest, staging.join("gen-3.dll"));
+        assert_eq!(fs::read(dest).unwrap(), b"v3");
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(staging.join("current.json")).unwrap()).unwrap();
+        assert_eq!(manifest["generation"], 2);
+        assert!(staging.join("gen-1.dll").exists());
+    })
+    .unwrap();
+
+    assert!(callback_ran);
+    assert_eq!(staged, staging.join("gen-3.dll"));
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(staging.join("current.json")).unwrap()).unwrap();
+    assert_eq!(manifest["generation"], 3);
+    assert!(!staging.join("gen-1.dll").exists());
+    assert!(staging.join("gen-2.dll").exists());
+    assert!(staging.join("gen-3.dll").exists());
+}
+
+#[test]
+fn warm_cdylib_args_use_cargo_rustc_offline_leaf_cgu64_and_clear_rustc_wrapper() {
     let cfg = sample_cfg(true);
-    let lib_args = build_cdylib_cargo_args(&cfg);
-    assert_eq!(lib_args[0], "build");
-    assert!(lib_args.contains(&"--lib".to_string()));
-    assert!(lib_args.contains(&"dev".to_string()));
-    assert!(lib_args.contains(&"profile.dev.debug=0".to_string()));
-    assert!(lib_args.contains(&"profile.dev.codegen-units=16".to_string()));
-    assert!(lib_args.contains(&"profile.dev.incremental=true".to_string()));
-    assert!(lib_args.contains(&"hot,extra".to_string()));
+    let initial_args = build_cdylib_cargo_args(&cfg);
+    assert_eq!(initial_args[0], "rustc");
+    assert!(
+        initial_args
+            .windows(2)
+            .any(|w| w == ["--crate-type", "cdylib"])
+    );
+    assert!(initial_args.contains(&"--lib".to_string()));
+    assert!(initial_args.contains(&"dev".to_string()));
+    assert!(initial_args.contains(&"profile.dev.debug=0".to_string()));
+    assert!(initial_args.contains(&"profile.dev.strip=\"none\"".to_string()));
+    assert!(initial_args.contains(&"profile.dev.incremental=true".to_string()));
+    assert!(initial_args.contains(&"profile.dev.package.my-app.opt-level=0".to_string()));
+    assert!(initial_args.contains(&"profile.dev.package.my-app.codegen-units=64".to_string()));
+    assert!(initial_args.contains(&"hot,extra".to_string()));
+    assert!(!initial_args.contains(&"--offline".to_string()));
+    assert!(!initial_args.contains(&"--".to_string()));
+
+    let linker_args = vec![
+        "-C".to_string(),
+        "linker=rust-lld".to_string(),
+        "-C".to_string(),
+        "link-arg=/DEBUG:NONE".to_string(),
+    ];
+    let warm_args = build_cdylib_cargo_args_with(&cfg, true, &linker_args);
+    let offline_pos = warm_args
+        .iter()
+        .position(|a| a == "--offline")
+        .expect("warm rebuild must pass --offline");
+    let dash_pos = warm_args
+        .iter()
+        .position(|a| a == "--")
+        .expect("linker args must follow --");
+    assert!(offline_pos < dash_pos, "--offline must precede --");
+    assert_eq!(&warm_args[dash_pos + 1..], linker_args.as_slice());
+
+    let target_dir = PathBuf::from("/ws/target");
+    let initial_envs = cdylib_build_env_overrides(&cfg, &target_dir, false);
+    assert!(initial_envs.contains(&("CARGO_BUILD_JOBS", OsString::from("8"))));
+    assert!(!initial_envs.iter().any(|(k, _)| *k == "RUSTC_WRAPPER"));
+
+    let warm_envs = cdylib_build_env_overrides(&cfg, &target_dir, true);
+    assert!(warm_envs.contains(&("CARGO_BUILD_JOBS", OsString::from("8"))));
+    assert!(warm_envs.contains(&("RUSTC_WRAPPER", OsString::new())));
 
     let run_args = build_host_run_args(&cfg);
     assert_eq!(run_args[0], "run");
     assert!(run_args.contains(&"--bin".to_string()));
     assert!(run_args.contains(&"my-app".to_string()));
+    assert!(run_args.contains(&"profile.dev.strip=\"none\"".to_string()));
     assert!(run_args.contains(&"hot,extra".to_string()));
     assert!(run_args.ends_with(&[
         "--".to_string(),
@@ -238,7 +313,257 @@ fn fast_incremental_cargo_args_enable_debug0_cgu16_and_preserve_app_args() {
 }
 
 #[test]
-fn cdylib_control_broadcasts_reload_lines_and_cleans_owned_staging_dir() {
+fn fast_linker_flags_match_windows_linux_macos_and_respect_target_scoped_config() {
+    assert_eq!(
+        fast_linker_rustc_args(
+            TargetPlatform::WindowsMsvc,
+            FastLinkerProbe {
+                has_rust_lld: true,
+                has_lld_link: true,
+                ..Default::default()
+            },
+            false,
+        ),
+        vec!["-C", "linker=rust-lld", "-C", "link-arg=/DEBUG:NONE"]
+    );
+    assert_eq!(
+        fast_linker_rustc_args(
+            TargetPlatform::WindowsMsvc,
+            FastLinkerProbe {
+                has_lld_link: true,
+                ..Default::default()
+            },
+            false,
+        ),
+        vec!["-C", "linker=lld-link", "-C", "link-arg=/DEBUG:NONE"]
+    );
+    assert_eq!(
+        fast_linker_rustc_args(
+            TargetPlatform::WindowsMsvc,
+            FastLinkerProbe::default(),
+            false,
+        ),
+        vec!["-C", "link-arg=/DEBUG:NONE"]
+    );
+
+    assert_eq!(
+        fast_linker_rustc_args(
+            TargetPlatform::Linux,
+            FastLinkerProbe {
+                has_wild: true,
+                has_mold: true,
+                has_ld_lld: true,
+                ..Default::default()
+            },
+            false,
+        ),
+        vec!["-C", "link-arg=--ld-path=wild"]
+    );
+    assert_eq!(
+        fast_linker_rustc_args(
+            TargetPlatform::Linux,
+            FastLinkerProbe {
+                has_mold: true,
+                has_ld_lld: true,
+                ..Default::default()
+            },
+            false,
+        ),
+        vec!["-C", "link-arg=-fuse-ld=mold"]
+    );
+    assert_eq!(
+        fast_linker_rustc_args(
+            TargetPlatform::Linux,
+            FastLinkerProbe {
+                has_ld_lld: true,
+                ..Default::default()
+            },
+            false,
+        ),
+        vec!["-C", "link-arg=-fuse-ld=lld"]
+    );
+    assert!(
+        fast_linker_rustc_args(TargetPlatform::Linux, FastLinkerProbe::default(), false).is_empty()
+    );
+
+    assert_eq!(
+        fast_linker_rustc_args(TargetPlatform::MacOs, FastLinkerProbe::default(), false),
+        vec!["-C", "split-debuginfo=off"]
+    );
+
+    for platform in [
+        TargetPlatform::WindowsMsvc,
+        TargetPlatform::Linux,
+        TargetPlatform::MacOs,
+    ] {
+        assert!(
+            fast_linker_rustc_args(
+                platform,
+                FastLinkerProbe {
+                    has_rust_lld: true,
+                    has_wild: true,
+                    ..Default::default()
+                },
+                true,
+            )
+            .is_empty()
+        );
+    }
+
+    // Target-scoped `.cargo/config.toml` detection: Windows linker does not disable Linux/macOS.
+    let win_only_cfg = "[target.x86_64-pc-windows-msvc]\nlinker = \"lld-link\"\n";
+    assert!(has_explicit_linker_in_cargo_config(
+        win_only_cfg,
+        "x86_64-pc-windows-msvc"
+    ));
+    assert!(!has_explicit_linker_in_cargo_config(
+        win_only_cfg,
+        "x86_64-unknown-linux-gnu"
+    ));
+    assert!(!has_explicit_linker_in_cargo_config(
+        win_only_cfg,
+        "aarch64-apple-darwin"
+    ));
+
+    let linux_cfg_expr =
+        "[target.'cfg(target_os = \"linux\")']\nrustflags = [\"-C\", \"link-arg=-fuse-ld=mold\"]\n";
+    assert!(has_explicit_linker_in_cargo_config(
+        linux_cfg_expr,
+        "x86_64-unknown-linux-gnu"
+    ));
+    assert!(!has_explicit_linker_in_cargo_config(
+        linux_cfg_expr,
+        "aarch64-apple-darwin"
+    ));
+    assert!(!has_explicit_linker_in_cargo_config(
+        linux_cfg_expr,
+        "x86_64-pc-windows-msvc"
+    ));
+
+    assert!(has_explicit_linker_in_cargo_config(
+        "[target.'cfg(all())']\nrustflags = [\"-C\", \"link-arg=-fuse-ld=lld\"]\n",
+        "aarch64-apple-darwin"
+    ));
+    assert!(!has_explicit_linker_in_cargo_config(
+        "[build]\nrustflags = [\"-C\", \"target-cpu=native\"]\n",
+        "x86_64-unknown-linux-gnu"
+    ));
+
+    // Env var detection respects active target triple and recognizes CARGO_BUILD_RUSTFLAGS.
+    let win_env = vec![(
+        "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER".to_string(),
+        "lld-link".to_string(),
+    )];
+    assert!(has_explicit_linker_in_env(
+        &win_env,
+        "x86_64-pc-windows-msvc"
+    ));
+    assert!(!has_explicit_linker_in_env(
+        &win_env,
+        "x86_64-unknown-linux-gnu"
+    ));
+    assert!(has_explicit_linker_in_env(
+        &[(
+            "CARGO_BUILD_RUSTFLAGS".to_string(),
+            "-C link-arg=-fuse-ld=mold".to_string()
+        )],
+        "x86_64-unknown-linux-gnu"
+    ));
+    assert!(has_explicit_linker_in_env(
+        &[(
+            "RUSTFLAGS".to_string(),
+            "-C link-arg=--ld-path=wild".to_string()
+        )],
+        "x86_64-unknown-linux-gnu"
+    ));
+    assert!(!has_explicit_linker_in_env(
+        &[("RUSTFLAGS".to_string(), "-C debuginfo=0".to_string())],
+        "x86_64-unknown-linux-gnu"
+    ));
+
+    let tmp = TempDir::new("sysroot-lld");
+    let bin = tmp.path().join("lib/rustlib/x86_64-pc-windows-msvc/bin");
+    assert_eq!(
+        sysroot_rust_lld_dir(tmp.path(), "x86_64-pc-windows-msvc"),
+        None
+    );
+    fs::create_dir_all(&bin).unwrap();
+    fs::write(bin.join("rust-lld.exe"), b"").unwrap();
+    assert_eq!(
+        sysroot_rust_lld_dir(tmp.path(), "x86_64-pc-windows-msvc"),
+        Some(bin)
+    );
+}
+
+#[test]
+fn linux_linker_probe_verifies_cc_driver_flag_support() {
+    let tmp = TempDir::new("linux-cc-probe");
+    let bin = tmp.path().to_path_buf();
+    fs::write(bin.join("wild"), b"").unwrap();
+    fs::write(bin.join("mold"), b"").unwrap();
+    fs::write(bin.join("ld.lld"), b"").unwrap();
+    let dirs = vec![bin];
+
+    // Clang-like cc accepting --ld-path=wild picks wild.
+    let clang_probe = select_linux_linker_flag(&dirs, |f| f == "--ld-path=wild");
+    assert_eq!(
+        fast_linker_rustc_args(TargetPlatform::Linux, clang_probe, false),
+        vec!["-C", "link-arg=--ld-path=wild"]
+    );
+
+    // GCC 12+ rejects Clang's --ld-path=wild and accepts -fuse-ld=mold -> picks mold.
+    let gcc12_probe = select_linux_linker_flag(&dirs, |f| f == "-fuse-ld=mold");
+    assert_eq!(
+        fast_linker_rustc_args(TargetPlatform::Linux, gcc12_probe, false),
+        vec!["-C", "link-arg=-fuse-ld=mold"]
+    );
+
+    // Older GCC rejects both --ld-path=wild and -fuse-ld=mold, accepts -fuse-ld=lld -> picks lld.
+    let old_gcc_probe = select_linux_linker_flag(&dirs, |f| f == "-fuse-ld=lld");
+    assert_eq!(
+        fast_linker_rustc_args(TargetPlatform::Linux, old_gcc_probe, false),
+        vec!["-C", "link-arg=-fuse-ld=lld"]
+    );
+
+    // Driver rejecting all candidate flags falls back cleanly to default linker.
+    let unsupported_probe = select_linux_linker_flag(&dirs, |_| false);
+    assert!(fast_linker_rustc_args(TargetPlatform::Linux, unsupported_probe, false).is_empty());
+}
+
+#[test]
+fn cdylib_incremental_scan_handles_single_file_edit_and_full_rescan() {
+    let tmp = TempDir::new("cdylib-scan");
+    let root = tmp.path();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n[lib]\ncrate-type = [\"cdylib\"]\n",
+    )
+    .unwrap();
+    fs::create_dir_all(root.join("src")).unwrap();
+    let lib_rs = root.join("src/lib.rs");
+    fs::write(&lib_rs, "pub fn a() -> u32 { 1 }\n").unwrap();
+
+    let layout = discover_layout(&root.join("Cargo.toml")).unwrap();
+    let mut cache = FileCache::default();
+    let mut baseline = scan_sources_arc(&mut cache, &layout.source_entries()).unwrap();
+
+    fs::write(&lib_rs, "pub fn a() -> u32 { 22 }\n").unwrap();
+    let diff = scan_cdylib_changes(
+        &layout,
+        &mut cache,
+        &mut baseline,
+        Some(std::slice::from_ref(&lib_rs)),
+    )
+    .unwrap();
+    assert_eq!(diff.all_changed(), vec!["external/src/lib.rs"]);
+
+    fs::write(&lib_rs, "pub fn a() -> u32 { 333 }\n").unwrap();
+    let full_diff = scan_cdylib_changes(&layout, &mut cache, &mut baseline, None).unwrap();
+    assert_eq!(full_diff.all_changed(), vec!["external/src/lib.rs"]);
+}
+
+#[test]
+fn cdylib_control_broadcasts_reload_lines_and_replays_latest_on_late_connect() {
     let control = CdylibControl::new(None).unwrap();
     let staging = control.staging_dir().to_path_buf();
     assert!(staging.is_dir());
@@ -256,23 +581,43 @@ fn cdylib_control_broadcasts_reload_lines_and_cleans_owned_staging_dir() {
         line
     });
 
-    // Wait briefly for the accept thread to register the client.
     for _ in 0..200 {
-        if !control.inner.clients.lock().unwrap().is_empty() {
+        if !control.inner.state.lock().unwrap().clients.is_empty() {
             break;
         }
         thread::sleep(Duration::from_millis(5));
     }
 
-    let staged_path = staging.join("gen-3.dll");
-    let count = control.notify_reload(3, &staged_path);
+    let staged_v3 = staging.join("gen-3.dll");
+    let count = control.notify_reload(3, &staged_v3);
     assert_eq!(count, 1);
 
     let line = client.join().unwrap();
-    assert_eq!(line, format!("RELOAD 3 {}\n", staged_path.display()));
+    assert_eq!(line, format!("RELOAD 3 {}\n", staged_v3.display()));
+
+    // A host connecting AFTER notify_reload (e.g. racing with current.json write) immediately
+    // receives the latest published generation replayed on accept.
+    let late_stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).unwrap();
+    late_stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let mut late_reader = BufReader::new(late_stream);
+    let mut replayed = String::new();
+    late_reader.read_line(&mut replayed).unwrap();
+    assert_eq!(replayed, format!("RELOAD 3 {}\n", staged_v3.display()));
+
+    // Subsequent broadcast also reaches the late-connected client.
+    let staged_v4 = staging.join("gen-4.dll");
+    assert_eq!(control.notify_reload(4, &staged_v4), 1);
+    let mut next_line = String::new();
+    late_reader.read_line(&mut next_line).unwrap();
+    assert_eq!(next_line, format!("RELOAD 4 {}\n", staged_v4.display()));
 
     drop(control);
-    assert!(!staging.exists(), "owned staging dir must be removed on drop");
+    assert!(
+        !staging.exists(),
+        "owned staging dir must be removed on drop"
+    );
 }
 
 #[test]
@@ -309,7 +654,8 @@ crate-type = ["cdylib", "rlib"]
 
     let built = tmp.path().join("demo.dll");
     fs::write(&built, b"new6").unwrap();
-    let staged = stage_shadow_copy(&built, &staging, next_generation_in_dir(&staging), "dll").unwrap();
+    let staged =
+        stage_shadow_copy(&built, &staging, next_generation_in_dir(&staging), "dll").unwrap();
     assert_eq!(staged, staging.join("gen-6.dll"));
     assert!(!staging.join("gen-4.dll").exists());
     assert!(staging.join("gen-5.dll").exists());

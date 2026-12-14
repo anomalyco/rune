@@ -736,7 +736,7 @@ pub(super) fn compute(host: &mut SemanticHost<'_>) -> Stamp {
             )
         }),
         announced: view.announcement().said(),
-        spell_rev: crate::spell::revision(),
+        spell_rev: crate::runtime::hooks::spell_revision(),
         spell_pause: view.spell_pause_sig(),
     }
 }

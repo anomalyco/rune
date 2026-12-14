@@ -513,6 +513,7 @@ impl From<bool> for MultiCaretClick {
 
 impl InputSpec {
     pub(crate) fn new(edit: TextEdit, model_flags: InputModelFlags) -> Self {
+        crate::runtime::hooks::register_edit();
         Self {
             animate_layout: false,
             edit,
