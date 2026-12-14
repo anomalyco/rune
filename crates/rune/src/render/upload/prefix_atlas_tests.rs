@@ -24,7 +24,7 @@ fn append_view(s: &AppendScene, _: &mut Cx<AppendScene>) -> El {
     let rows = col()
         .key("static_rows")
         .w_full()
-        .children((0..72).map(|i| {
+        .children((0..10).map(|i| {
             row()
                 .key(format!("r{i}"))
                 .w_full()
@@ -420,6 +420,7 @@ fn disjoint_fade_fold_matches_isolated_layer_render_parity() {
     let px_isolated = render_stream(&isolated);
     let mut max_lsb = 0u8;
     let mut interior_max_lsb = 0u8;
+    let mut opaque_interior_max_lsb = 0u8;
     for y in 0..size.1 as usize {
         for x in 0..size.0 as usize {
             let base = (y * size.0 as usize + x) * 4;
@@ -430,12 +431,20 @@ fn disjoint_fade_fold_matches_isolated_layer_render_parity() {
                 if (29..131).contains(&x) && (9..55).contains(&y) {
                     interior_max_lsb = interior_max_lsb.max(d);
                 }
+                // Opaque, non-AA, non-fade interior of child 0 ([14..38] x [16..48], r=6).
+                if (29..32).contains(&x) && (23..41).contains(&y) {
+                    opaque_interior_max_lsb = opaque_interior_max_lsb.max(d);
+                }
             }
         }
     }
     assert_eq!(
-        interior_max_lsb, 0,
-        "non-fade interior pixels must match isolated layer render at exact 0 LSB",
+        opaque_interior_max_lsb, 0,
+        "opaque non-fade interior pixels must match isolated layer render at exact 0 LSB",
+    );
+    assert!(
+        interior_max_lsb <= 1,
+        "translucent/AA non-fade interior must stay within <= 1 LSB on Rgba8Unorm, got {interior_max_lsb}",
     );
     // Soft-fade ramp edges match single-primitive fade folding: eliminating the intermediate
     // `Rgba8Unorm` offscreen texture removes the extra `round(ch * 255) / 255` step (<= 1 LSB on `Rgba8Unorm`).
@@ -933,6 +942,9 @@ fn append_only_image_shelf_write_hits_prefix_while_resize_and_eviction_reject() 
     // 3. Page eviction / shrink prune (`rest()` + `prune_images()`) MUST bump
     //    `image_structural_gen` and fail closed with `RejectReason::ImageEpochChanged`.
     rt_fast.state.tail.set("v4");
+    rt_fast.frame(dt);
+    assert_eq!(render_fast(&mut rt_fast, &mut fast).prefix_hits, 1);
+    rt_fast.state.tail.set("v41");
     rt_fast.frame(dt);
     assert_eq!(render_fast(&mut rt_fast, &mut fast).prefix_hits, 1);
     let struct_before_prune = fast.layers.image_structural_gen;

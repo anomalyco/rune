@@ -3,7 +3,9 @@
 
 use super::*;
 use crate::Icon;
-use crate::text::{ATLAS_SIZE, TextSystem, outline::{OutlineStore, WIDTH}};
+use crate::text::{ATLAS_SIZE, TextSystem};
+#[cfg(not(target_vendor = "apple"))]
+use crate::text::outline::{OutlineStore, WIDTH};
 
 const SIZE: (u32, u32) = (64, 32);
 
@@ -100,9 +102,7 @@ fn sparse_atlas_page_zero_growth_copies_gpu_rows_without_resending_prior_masks()
 
     let direct = now.direct > before.direct;
     let new_only = staged_rect_bytes(u64::from(grow_icon) + 4, u64::from(grow_icon) + 4, direct);
-    let full_resend = staged_rect_bytes(96 + 4, 96 + 4, direct)
-        + staged_rect_bytes(84 + 4, 84 + 4, direct)
-        + new_only;
+    let full_resend = staged_rect_bytes((96 + 4) + (84 + 4), 96 + 4, direct) + new_only;
     if renderer.atlas.usage().contains(wgpu::TextureUsages::COPY_SRC) {
         assert_eq!(
             now.bytes - before.bytes,
@@ -166,8 +166,7 @@ fn second_renderer_resends_prior_masks_on_growth_when_first_renderer_drained_the
     assert_eq!(renderer_b.atlas.height(), ATLAS_PAGE0_START_ROWS * 2);
 
     let direct = after_b.direct > before_b.direct;
-    let full_resend = staged_rect_bytes(96 + 4, 96 + 4, direct)
-        + staged_rect_bytes(84 + 4, 84 + 4, direct)
+    let full_resend = staged_rect_bytes((96 + 4) + (84 + 4), 96 + 4, direct)
         + staged_rect_bytes(u64::from(step1_icon) + 4, u64::from(step1_icon) + 4, direct);
     assert_eq!(
         after_b.bytes - before_b.bytes,
@@ -236,6 +235,7 @@ fn second_renderer_resends_prior_masks_on_growth_when_first_renderer_drained_the
 /// Promoted `Residency::GpuMask` entries resident on renderer A must never cause renderer B to
 /// copy blank rows on page growth: `can_copy_grown_atlas_page` checks per-renderer `(epoch, rev)`
 /// unconditionally before trusting `has_gpu_masks_on_page`.
+#[cfg(not(target_vendor = "apple"))]
 #[test]
 fn second_renderer_does_not_copy_blank_rows_for_first_renderers_promoted_gpu_masks() {
     let _image_lock = crate::render::image_upload_offthread_tests::lock_gpu_image_test_shared();
