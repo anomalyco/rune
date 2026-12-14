@@ -353,8 +353,9 @@ impl Catalog {
             let mut batches = Vec::with_capacity(workers);
             batches.push(main_batch);
             for handle in handles {
-                if let Ok(batch) = handle.join() {
-                    batches.push(batch);
+                match handle.join() {
+                    Ok(batch) => batches.push(batch),
+                    Err(payload) => std::panic::resume_unwind(payload),
                 }
             }
             batches

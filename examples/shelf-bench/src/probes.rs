@@ -541,19 +541,34 @@ fn opt_mb_json(v: Option<u64>) -> String {
     }
 }
 
-/// Computes total elapsed time from process start to first presented pixels, preferring the
-/// display system's hardware scanout timestamp (`PresentedOutcome::Presented(Some(at))`) so
-/// post-present main-thread blocking does not inflate the launch measurement.
+/// Computes total elapsed time from process start to first presented pixels at callback time
+/// `now`, preferring a platform-reported presentation timestamp
+/// (`PresentedOutcome::Presented(Some(at))`) when it lies in `[boot_instant, now]` and falling
+/// back to `now.saturating_duration_since(boot_instant)` otherwise so pre-boot clock offsets or
+/// future timestamps cannot skew the metric.
+pub fn first_pixels_elapsed_at(
+    boot_age: Duration,
+    boot_instant: Instant,
+    outcome: PresentedOutcome,
+    now: Instant,
+) -> Duration {
+    let post_main = match outcome {
+        PresentedOutcome::Presented(Some(at)) if at >= boot_instant && at <= now => {
+            at.saturating_duration_since(boot_instant)
+        }
+        _ => now.saturating_duration_since(boot_instant),
+    };
+    boot_age + post_main
+}
+
+/// Computes total elapsed time from process start to first presented pixels using
+/// `rune::time::now()` as the upper validation bound for platform-reported presentation timestamps.
 pub fn first_pixels_elapsed(
     boot_age: Duration,
     boot_instant: Instant,
     outcome: PresentedOutcome,
 ) -> Duration {
-    let post_main = match outcome {
-        PresentedOutcome::Presented(Some(at)) => at.saturating_duration_since(boot_instant),
-        _ => boot_instant.elapsed(),
-    };
-    boot_age + post_main
+    first_pixels_elapsed_at(boot_age, boot_instant, outcome, rune::time::now())
 }
 
 pub fn first_pixels_json(mode: LayoutMode, elapsed: Duration) -> String {
@@ -699,19 +714,80 @@ mod tests {
     }
 
     #[test]
-    fn first_pixels_elapsed_prefers_hardware_scanout_timestamp() {
+    fn first_pixels_elapsed_validates_presentation_timestamp_bounds() {
         let boot_age = Duration::from_millis(42);
-        let boot_instant = rune::time::now();
-        let scanout = boot_instant + Duration::from_millis(63);
-        let exact = first_pixels_elapsed(
+        let pre_boot = rune::time::now();
+        let boot_instant = pre_boot + Duration::from_millis(20);
+        let now = boot_instant + Duration::from_millis(100);
+        let fallback_expected = boot_age + Duration::from_millis(100);
+
+        // Valid timestamp inside [boot_instant, now] is used directly.
+        let valid = first_pixels_elapsed_at(
             boot_age,
             boot_instant,
-            PresentedOutcome::Presented(Some(scanout)),
+            PresentedOutcome::Presented(Some(boot_instant + Duration::from_millis(63))),
+            now,
         );
-        assert_eq!(exact, Duration::from_millis(105));
+        assert_eq!(valid, Duration::from_millis(105));
 
-        let fallback =
-            first_pixels_elapsed(boot_age, boot_instant, PresentedOutcome::Presented(None));
-        assert!(fallback >= boot_age);
+        // Exact endpoints remain valid.
+        assert_eq!(
+            first_pixels_elapsed_at(
+                boot_age,
+                boot_instant,
+                PresentedOutcome::Presented(Some(boot_instant)),
+                now,
+            ),
+            boot_age,
+        );
+        assert_eq!(
+            first_pixels_elapsed_at(
+                boot_age,
+                boot_instant,
+                PresentedOutcome::Presented(Some(now)),
+                now,
+            ),
+            fallback_expected,
+        );
+
+        // Pre-boot timestamp (e.g. Wayland clock offset) must fall back instead of saturating to 0.
+        assert_eq!(
+            first_pixels_elapsed_at(
+                boot_age,
+                boot_instant,
+                PresentedOutcome::Presented(Some(pre_boot)),
+                now,
+            ),
+            fallback_expected,
+        );
+
+        // Future timestamp past callback time must fall back to callback elapsed time.
+        assert_eq!(
+            first_pixels_elapsed_at(
+                boot_age,
+                boot_instant,
+                PresentedOutcome::Presented(Some(now + Duration::from_millis(25))),
+                now,
+            ),
+            fallback_expected,
+        );
+
+        // Missing timestamp and discarded outcomes fall back cleanly.
+        assert_eq!(
+            first_pixels_elapsed_at(
+                boot_age,
+                boot_instant,
+                PresentedOutcome::Presented(None),
+                now,
+            ),
+            fallback_expected,
+        );
+        assert_eq!(
+            first_pixels_elapsed_at(boot_age, boot_instant, PresentedOutcome::Discarded, now),
+            fallback_expected,
+        );
+
+        let live = first_pixels_elapsed(boot_age, pre_boot, PresentedOutcome::Presented(None));
+        assert!(live >= boot_age);
     }
 }
