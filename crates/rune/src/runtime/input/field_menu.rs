@@ -52,6 +52,32 @@ impl RuntimeCore {
         self.host.in_window_popup_menus || !crate::popup_menu_supported()
     }
 
+    /// Whether `(tx, ty)` lands directly inside any painted glyph box of model byte range
+    /// `(ra, rb)` in `e` (never in blank space beside or below a field's text).
+    fn field_range_hit(
+        e: &crate::edit::TextEdit,
+        l: TextFlow<'_>,
+        (ra, rb): (usize, usize),
+        tx: f32,
+        ty: f32,
+        s: f32,
+        single: bool,
+    ) -> bool {
+        if ra >= rb || e.text.is_empty() {
+            return false;
+        }
+        let (da, db) = e.display_selection_range(ra, rb);
+        if da >= db {
+            return false;
+        }
+        let px = tx * s;
+        let max_y = (l.height() - 1e-3).max(0.0);
+        let py = if single || tx < 0.0 { (ty * s).clamp(0.0, max_y) } else { (ty * s).max(0.0) };
+        l.range_boxes(da, db, true)
+            .into_iter()
+            .any(|(bb, _)| px >= bb.x0 as f32 && px <= bb.x1 as f32 && py >= bb.y0 as f32 && py <= bb.y1 as f32)
+    }
+
     /// Word byte range when `(tx, ty)` lands directly on a non-whitespace word box in `e` (not
     /// in the blank space beside or below a field's text).
     fn field_word_hit(
@@ -70,17 +96,7 @@ impl RuntimeCore {
         if wa >= wb || e.text[wa..wb].trim().is_empty() {
             return None;
         }
-        let (da, db) = e.display_selection_range(wa, wb);
-        if da >= db {
-            return None;
-        }
-        let px = tx * s;
-        let max_y = (l.height() - 1e-3).max(0.0);
-        let py = if single || tx < 0.0 { (ty * s).clamp(0.0, max_y) } else { (ty * s).max(0.0) };
-        l.range_boxes(da, db, true)
-            .into_iter()
-            .any(|(bb, _)| px >= bb.x0 as f32 && px <= bb.x1 as f32 && py >= bb.y0 as f32 && py <= bb.y1 as f32)
-            .then_some((wa, wb))
+        Self::field_range_hit(e, l, (wa, wb), tx, ty, s, single).then_some((wa, wb))
     }
 
     pub(in crate::runtime) fn build_field_menu_impl(
@@ -232,25 +248,47 @@ impl RuntimeCore {
                     super::input_click::resolve_input_hit(&e, None, layout.as_ref().zip(point), s, single)
                 }).flatten()
             });
+            let point_in_range = |e: &crate::edit::TextEdit, ra: usize, rb: usize| -> bool {
+                if ra >= rb {
+                    return false;
+                }
+                if let Some((_, lines, gx, gy)) = geom_hit {
+                    crate::runtime::selection::field_lines::geometry_glyph_offset(e, lines, gx, gy)
+                        .is_some_and(|glyph| glyph >= ra && glyph < rb)
+                } else if let Some((l, [tx, ty])) = layout.as_ref().map(TextLayout::view).zip(point) {
+                    Self::field_range_hit(e, l, (ra, rb), tx, ty, s, single)
+                } else {
+                    false
+                }
+            };
             if let Some(h) = resolved_hit {
                 let caret = h.caret;
                 hit_offset = Some(caret);
                 let (a, b) = e.range();
-                // A press in the selection keeps it for Cut and Copy. Elsewhere it moves the caret
-                // there, selecting a misspelled word as Chromium does — and on a touch hold or
-                // `host.text_menus` host, selecting the word under the finger while leaving blank
-                // space beside the text as a caret so the menu offers Paste.
-                if a == b || caret < a || caret > b {
+                // A press in the selection keeps it for Cut and Copy (for touch holds / text-menu
+                // hosts, only when the press lands inside the selected glyph boxes rather than
+                // blank trailing space). Elsewhere it moves the caret there, selecting a misspelled
+                // word when the press lands on its glyphs — and on a touch hold or `host.text_menus`
+                // host, selecting the word under the finger while leaving blank space beside the
+                // text as a caret so the menu offers Paste.
+                let keep_selection = a < b
+                    && if select_word {
+                        point_in_range(&e, a, b)
+                    } else {
+                        caret >= a && caret <= b
+                    };
+                if !keep_selection {
                     let word = spell
                         .then(|| crate::spell::misspelled_at(&e.text, caret))
                         .flatten()
                         .filter(|&(wa, wb)| {
-                            !self
-                                .tree
-                                .nodes
-                                .get(i)
-                                .and_then(|n| n.input.as_deref())
-                                .is_some_and(|inp| inp.is_spellcheck_explicitly_skipped(wa, wb))
+                            point_in_range(&e, wa, wb)
+                                && !self
+                                    .tree
+                                    .nodes
+                                    .get(i)
+                                    .and_then(|n| n.input.as_deref())
+                                    .is_some_and(|inp| inp.is_spellcheck_explicitly_skipped(wa, wb))
                                 && (e.is_plain() || !e.pills().any(|(r, _)| r.start < wb && wa < r.end))
                         })
                         .or_else(|| {
@@ -282,7 +320,7 @@ impl RuntimeCore {
         }
         let Some((menu, field)) = self.build_field_menu(app, i, path.clone(), at, hit_offset) else {
             if focus_changed || changed_sel || has_custom_menu {
-                if (self.host.text_menus || from_touch) && changed_sel {
+                if (self.host.text_menus || from_touch) && (changed_sel || focus_changed) {
                     self.edit.bump_touch_selection_rev();
                 }
                 one.commit = one.commit.instant();
