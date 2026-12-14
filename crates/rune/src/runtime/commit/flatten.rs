@@ -4,11 +4,13 @@ use super::*;
 
 mod cold;
 mod node_prep;
+mod plain_reuse;
 mod source;
 mod text_prep;
 
 use cold::{pack_cold_owned, pack_cold_ref};
 use node_prep::{inherit_hover_within, resolve_path_and_id, take_foreground};
+use plain_reuse::try_reuse_plain_same_slot;
 use source::{
     ChildEnv, ColdMeta, FlattenEl, Picture, ScrollXChild, StyleBuf, apply_scroll_x_child,
     merge_path_handlers, picture_key, picture_side,
@@ -19,7 +21,7 @@ use text_prep::{prepare_text, text_measure_key};
 
 pub(crate) use super::path::in_scope;
 pub(in crate::runtime) use super::path::node_path;
-use super::path::push_segment;
+use super::path::{push_segment, segment_matches_key};
 #[cfg(test)]
 use super::path::push_usize;
 
@@ -63,6 +65,16 @@ fn flatten_node<E: FlattenEl>(
     } = at;
     let scale = t.scale;
     let el_ref = el.as_el();
+    if parent.is_some()
+        && parent_sx.is_none()
+        && t.memo_ctx.committing
+        && el_ref.cold.is_empty()
+        && !el_ref.cold.has_memo()
+        && el_ref.key.as_deref().is_some()
+        && let Some(reused) = try_reuse_plain_same_slot(el_ref, at, t)
+    {
+        return reused;
+    }
     let sx_eligible = el_ref.cold.list_disc.is_none()
         && el_ref.vis.pixels.is_none()
         && el_ref.cold.live.is_empty();
