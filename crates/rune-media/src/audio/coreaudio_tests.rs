@@ -541,7 +541,8 @@ struct FakeCoreAudioState {
     total_written_frames: usize,
     write_cap: Option<usize>,
     inject_error: Option<SinkError>,
-    latency_polls: usize,
+    flushed_pending: bool,
+    post_flush_latency_polls: usize,
     flushes: usize,
     waker_notified: bool,
 }
@@ -585,7 +586,8 @@ impl FakeCoreAudioHandle {
                 total_written_frames: 0,
                 write_cap: None,
                 inject_error: None,
-                latency_polls: 0,
+                flushed_pending: false,
+                post_flush_latency_polls: 0,
                 flushes: 0,
                 waker_notified: false,
             }),
@@ -763,6 +765,7 @@ impl SinkDevice for FakeCoreAudioQueueSink {
         if !g.started && g.tail.in_flight_frames() > 0 {
             g.prime_and_start();
         }
+        g.flushed_pending = true;
         self.0.1.notify_all();
         Ok(())
     }
@@ -772,7 +775,9 @@ impl SinkDevice for FakeCoreAudioQueueSink {
         let staged = g.staging.as_ref().map_or(0, |b| b.len() / g.frame_bytes);
         let now = *g.clock.lock().unwrap_or_else(PoisonError::into_inner);
         let lat = g.tail.latency_frames_at(staged, now);
-        g.latency_polls += 1;
+        if g.flushed_pending && g.tail.in_flight_frames() == 0 && staged == 0 {
+            g.post_flush_latency_polls += 1;
+        }
         self.0.1.notify_all();
         Ok(lat)
     }
@@ -785,6 +790,8 @@ impl SinkDevice for FakeCoreAudioQueueSink {
         g.free_buffers += g.enqueued.len();
         g.enqueued.clear();
         g.started = false;
+        g.flushed_pending = false;
+        g.post_flush_latency_polls = 0;
         g.total_enqueued_frames = 0;
         g.total_written_frames = 0;
         g.flushes += 1;
@@ -819,9 +826,9 @@ fn drain_hw_tail_and_assert_ended(
     let polls_before = {
         let mut g = handle.lock();
         g.waker_notified = false;
-        g.latency_polls
+        g.post_flush_latency_polls
     };
-    handle.wait_for("DrainPoll observes active hardware tail", |g| g.latency_polls > polls_before);
+    handle.wait_for("DrainPoll observes active hardware tail", |g| g.post_flush_latency_polls > polls_before);
     assert_eq!(player.state(), AudioOutputState::Draining);
 
     let tail_exact = frames_to_duration(hw_tail_frames, sample_rate);
@@ -831,9 +838,9 @@ fn drain_hw_tail_and_assert_ended(
     while virtual_elapsed < tail_exact {
         let step = Duration::from_millis(10);
         virtual_elapsed += step;
-        let prev_polls = handle.lock().latency_polls;
+        let prev_polls = handle.lock().post_flush_latency_polls;
         *clock.lock().unwrap_or_else(PoisonError::into_inner) += step;
-        handle.wait_for("DrainPoll observes stepped clock", |g| g.latency_polls > prev_polls || g.waker_notified);
+        handle.wait_for("DrainPoll observes stepped clock", |g| g.post_flush_latency_polls > prev_polls || g.waker_notified);
     }
     handle.wait_for("Ended waker after hardware tail reached zero", |g| g.waker_notified);
     assert_eq!(player.state(), AudioOutputState::Ended);
@@ -905,18 +912,13 @@ fn pre_start_pause_and_rebind_replay_all_staged_frames() {
     let total_frames = 4 * 512usize;
     let ramp: Vec<f32> = (0..total_frames).map(|i| (i as f32) / (total_frames as f32)).collect();
     let clip = AudioClip::from_pcm_f32(48_000, 1, ramp.clone()).unwrap();
+    let spec = AudioOutputSpec::new(SampleFormat::F32, 48_000, 1);
     let (clock, clock_fn) = fake_clock();
 
     // Pause after 640 frames staged/enqueued (< start_enqueued_buffers = 2).
     let (handle, dev) = FakeCoreAudioHandle::new(48_000, 10, timing, clock.clone());
     handle.set_write_cap(Some(640));
-    let player = AudioClipPlayer::from_device(
-        clip.clone(),
-        AudioOutputSpec::new(SampleFormat::F32, 48_000, 1),
-        dev,
-        clock_fn.clone(),
-    )
-    .unwrap();
+    let player = AudioClipPlayer::from_device(clip.clone(), spec.clone(), dev, clock_fn.clone()).unwrap();
     player.play();
     handle.wait_for("640 pre-start frames", |g| g.total_written_frames == 640 && !g.started);
     *clock.lock().unwrap_or_else(PoisonError::into_inner) += Duration::from_millis(100);
@@ -939,14 +941,7 @@ fn pre_start_pause_and_rebind_replay_all_staged_frames() {
         let device = d2_slot.lock().unwrap().take().ok_or_else(|| AudioOutputError::OpenFailed("no device".into()))?;
         Ok(OpenedSink { device, sample_rate: 48_000, channels: 1 })
     });
-    let rebind_player = AudioClipPlayer::from_device_with_reopen(
-        clip,
-        AudioOutputSpec::new(SampleFormat::F32, 48_000, 1),
-        d1,
-        reopen,
-        clock_fn,
-    )
-    .unwrap();
+    let rebind_player = AudioClipPlayer::from_device_with_reopen(clip, spec, d1, reopen, clock_fn).unwrap();
     rebind_player.play();
     h1.wait_for("640 pre-rebind frames", |g| g.total_written_frames == 640 && !g.started);
     *clock.lock().unwrap_or_else(PoisonError::into_inner) += Duration::from_millis(100);
