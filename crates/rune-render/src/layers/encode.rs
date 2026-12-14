@@ -394,13 +394,15 @@ impl Renderer {
     #[inline]
     pub fn draw_layer_range(&self, pass: &mut ActivePass<'_, '_>, format: wgpu::TextureFormat, range: Range<u32>, target: Option<usize>, hook: &mut EffectBackdropHook<'_>) {
         if self.layers.plan.is_empty() {
-            self.draw_plain(pass, format, range, target, range.end == self.count, hook);
+            let include_end = range.end == self.count;
+            self.draw_plain(pass, format, range, target, include_end, hook);
             return;
         }
         if let Some(h) = super::hooks::get() {
             (h.draw_layer_range)(self, pass, format, range, target, hook);
         } else {
-            self.draw_plain(pass, format, range, target, range.end == self.count, hook);
+            let include_end = range.end == self.count;
+            self.draw_plain(pass, format, range, target, include_end, hook);
         }
     }
 

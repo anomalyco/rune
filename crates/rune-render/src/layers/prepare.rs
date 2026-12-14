@@ -533,6 +533,7 @@ impl Renderer {
                         if l.blur > 0.0 {
                             let pipeline = self.layers.blur.as_ref().expect("prepared layer blur");
                             let pool = &self.layers.blur_pool;
+                            let t = self.layers.targets[index].as_mut().expect("a rendering layer has its target");
                             if t.blur.is_none() {
                                 t.blur = Some(pipeline.scratch(device, &t.texture, pool));
                             }
