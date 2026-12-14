@@ -563,10 +563,11 @@ mod tests {
         assert_eq!(pcold.fade.map(f32::to_bits), dest_fade_px.map(f32::to_bits));
         assert_eq!(pcold.fade_origin.map(f32::to_bits), dest_origin_px.map(f32::to_bits));
 
-        // Non-live apply (`paint_at_scale`) leaves `drawn` unchanged.
+        // Non-live apply (`paint_at_scale`) leaves `drawn` unchanged (using isolated pass state).
         clips.set(id, Seen::UNCLIPPED, None);
         let before_drawn = clips.drawn(id).unwrap();
-        clips.apply(id, [0.5, 0.5], scale, (400.0, 300.0), false, &mut pinh_clips, &mut pcold);
+        let (mut non_live_clips, mut non_live_cold) = (pinh_clips, pcold);
+        clips.apply(id, [0.5, 0.5], scale, (400.0, 300.0), false, &mut non_live_clips, &mut non_live_cold);
         assert_eq!(clips.drawn(id).unwrap(), before_drawn);
         clips.apply(id, [0.5, 0.5], scale, (400.0, 300.0), true, &mut pinh_clips, &mut pcold);
         let after_drawn = clips.drawn(id).unwrap();

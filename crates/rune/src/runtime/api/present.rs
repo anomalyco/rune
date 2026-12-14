@@ -110,11 +110,51 @@ impl<S: 'static> Runtime<S> {
     /// `SetTranslation`, `SetOpacity`) and re-composites `self.instances` immediately.
     pub fn present_send_property(&mut self, update: PropertyUpdate) -> Option<Arc<PresentedFrame>> {
         let core = self.core_mut();
+        let is_scroll_update = matches!(
+            update,
+            PropertyUpdate::ScrollDelta { .. }
+                | PropertyUpdate::ScrollImpulse { .. }
+                | PropertyUpdate::StopScrollMomentum { .. }
+                | PropertyUpdate::ScrollCommit { .. }
+        );
         let now_s = core.present_clock_s();
-        let frame = core
+        let mut frame = core
             .ensure_present_bridge(false)
             .send_property(update, now_s);
+        if !core.paint.host_dot_cycles().is_empty() {
+            core.paint.keep.off_once = true;
+        }
+        let saved_scrolls: Vec<(RetainedLayerId, rune_motion::Vec2)> = if !is_scroll_update {
+            frame.as_deref().map_or_else(Vec::new, |f| {
+                f.layers
+                    .iter()
+                    .filter(|l| l.populated_scroll.is_some())
+                    .map(|l| (l.id, l.scroll_offset))
+                    .collect()
+            })
+        } else {
+            Vec::new()
+        };
+        let build_gen0 = core.tree.build_gen;
         let _ = core.sync_retained_present_for_upload();
+        if core.tree.build_gen != build_gen0 && !saved_scrolls.is_empty() {
+            let after = core.paint.present.as_deref().and_then(|b| b.latest_frame());
+            for (id, prev_scroll) in saved_scrolls {
+                if let Some(cur) = after.as_deref().and_then(|f| f.layer(id)) {
+                    let delta = rune_motion::Vec2::new(
+                        prev_scroll.x - cur.scroll_offset.x,
+                        prev_scroll.y - cur.scroll_offset.y,
+                    );
+                    if (delta.x.abs() > 1e-4 || delta.y.abs() > 1e-4)
+                        && let Some(updated) = core
+                            .ensure_present_bridge(false)
+                            .send_property(PropertyUpdate::ScrollDelta { id, delta }, now_s)
+                    {
+                        frame = Some(updated);
+                    }
+                }
+            }
+        }
         frame
     }
 
@@ -129,6 +169,9 @@ impl<S: 'static> Runtime<S> {
             .ensure_present_bridge(false)
             .apply_external_patch(patch, now_s);
         if res.is_ok() {
+            if !core.paint.host_dot_cycles().is_empty() {
+                core.paint.keep.off_once = true;
+            }
             let _ = core.sync_retained_present_for_upload();
         }
         res

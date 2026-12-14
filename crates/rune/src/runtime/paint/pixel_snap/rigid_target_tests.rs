@@ -419,6 +419,8 @@ fn matching_phase_direct_wheel_during_held_collapse_stays_gliding() {
 
     let mut rt = Runtime::new(State { open: true }, view, (300.0, 320.0), Env::new(true, 1.25));
     rt.set_system_reduced_motion(false);
+    rt.set_font_smoothing(crate::FontSmoothing::Windfoil);
+    rt.text.atlas.outlines.set_support(crate::text::outline::Support::Drawn);
     rt.set_wheel_glide(false);
     rt.frame(0.0);
     rt.pointer_move(150.0, 160.0);

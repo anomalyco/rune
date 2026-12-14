@@ -495,6 +495,7 @@ fn counter_sliding_shimmer_preserves_ancestor_offset_snap_and_binade_alignment()
                 (760.0, 80.0),
                 Env::new(true, scale),
             );
+            rt.set_font_smoothing(crate::FontSmoothing::Windfoil);
             rt.frame(0.0);
             let mut seen_lit = 0usize;
             for _ in 0..48 {
@@ -515,6 +516,7 @@ fn counter_sliding_shimmer_preserves_ancestor_offset_snap_and_binade_alignment()
         (760.0, 80.0),
         Env::new(true, 2.0),
     );
+    anim.set_font_smoothing(crate::FontSmoothing::Windfoil);
     anim.frame(0.0);
     anim.update(|s, _| s.off = [14.35, 3.35]);
     let mut seen_anim = 0usize;

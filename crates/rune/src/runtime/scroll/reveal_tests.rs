@@ -422,7 +422,12 @@ mod stick_bottom_and_highlight {
             tx.scroll_center_highlight_unless_visible_in_instant("chat", "row-12", "active");
             false
         });
-        assert!(!rt.frame(DT), "instant highlight center settles in one frame");
+        let anim = rt.frame(DT);
+        assert!(
+            !anim || rt.core().motion.anim_sources() == crate::runtime::AnimSource::VIRTUAL_FILL,
+            "instant highlight center settles motion in one frame (sources={:#x})",
+            rt.core().motion.anim_sources(),
+        );
         assert_eq!(rt.state.views.get(), views_before, "virtual remount skips view");
         assert_eq!(rt.scroll_pinned("chat"), Some(false));
 

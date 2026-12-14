@@ -445,6 +445,7 @@ impl RuntimeCore {
             }
             build_anim |= self.build();
         }
+        self.clear_finished_shut_holds();
         self.finish_keeps();
         self.paint.drawn_rect_wrote = self.write_drawn_rects();
         self.step_placeholder_clearance();
@@ -589,7 +590,13 @@ impl RuntimeCore {
             self.marks.resize(self.instances.len(), 0);
         }
         self.motion.set_anim_sources(sources);
-        self.record_idle_paint_stamp(other_anim, animating, build_anim);
+        if !self.paint.node_caches.is_empty()
+            && self.paint.node_caches.values().any(|c| c.painted_unelided)
+        {
+            self.paint.fast.clear_idle_stamp();
+        } else {
+            self.record_idle_paint_stamp(other_anim, animating, build_anim);
+        }
         animating
     }
 

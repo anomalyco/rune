@@ -470,6 +470,10 @@ fn valid_axis_delta_and_boundary_guards_fail_closed() {
 /// and likewise match uncached output bit-for-bit.
 #[test]
 fn partially_clipped_code_block_up_to_64_lines_hits_quads_across_scroll() {
+    const INTER: &[u8] = include_bytes!("../../../assets/Inter-Regular.ttf");
+    const PLEX: &[u8] = include_bytes!("../../../assets/IBMPlexMono-Regular.ttf");
+    let _fonts = crate::text::with_fonts(&[INTER, PLEX], ("Inter", "IBM Plex Mono"));
+    let make_text = || crate::text::TextSystem::new(&[INTER, PLEX], ("Inter", "IBM Plex Mono"));
     fn code_view(line_count: &usize, _: &mut Cx<usize>) -> El {
         let mut body = String::new();
         let mut spans = Vec::new();
@@ -511,8 +515,8 @@ fn partially_clipped_code_block_up_to_64_lines_hits_quads_across_scroll() {
 
     for scale in [1.1f32, 1.8, 2.0] {
         // 48-line block (<= 64): whole-piece cache survives vis_lines shifts across scroll steps.
-        let mut cached = Runtime::new(48usize, code_view, (380.0, 200.0), Env::new(true, scale));
-        let mut uncached = Runtime::new(48usize, code_view, (380.0, 200.0), Env::new(true, scale));
+        let mut cached = Runtime::with_text(48usize, code_view, (380.0, 200.0), Env::new(true, scale), make_text());
+        let mut uncached = Runtime::with_text(48usize, code_view, (380.0, 200.0), Env::new(true, scale), make_text());
         uncached.paint.text_quads.set_limits(0, 0);
 
         for r in [&mut cached, &mut uncached] {
@@ -573,8 +577,8 @@ fn partially_clipped_code_block_up_to_64_lines_hits_quads_across_scroll() {
     assert!(!ring_tq.is_whole_uncacheable(lid));
 
     // 72-line block (> 64): stays on vis_lines keying and still matches uncached bit-for-bit.
-    let mut cached72 = Runtime::new(72usize, code_view, (380.0, 200.0), Env::new(true, 1.8));
-    let mut uncached72 = Runtime::new(72usize, code_view, (380.0, 200.0), Env::new(true, 1.8));
+    let mut cached72 = Runtime::with_text(72usize, code_view, (380.0, 200.0), Env::new(true, 1.8), make_text());
+    let mut uncached72 = Runtime::with_text(72usize, code_view, (380.0, 200.0), Env::new(true, 1.8), make_text());
     for r in [&mut cached72, &mut uncached72] {
         r.set_font_smoothing(FontSmoothing::WindfoilChromium);
         r.set_outline_gliding(false);

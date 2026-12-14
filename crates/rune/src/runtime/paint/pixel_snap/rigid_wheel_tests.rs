@@ -114,6 +114,8 @@ fn wheel_glide_true_fractional_notch_still_glides_and_settles_smoothly() {
 
     let mut rt = Runtime::new((), view, (200.0, 200.0), Env::new(true, 1.5));
     rt.set_system_reduced_motion(false);
+    rt.set_font_smoothing(crate::FontSmoothing::Windfoil);
+    rt.text.atlas.outlines.set_support(crate::text::outline::Support::Drawn);
     rt.set_wheel_glide(true);
     assert!(!rt.frame(0.0));
     rt.pointer_move(100.0, 100.0);
@@ -220,6 +222,8 @@ fn scroll_xy_vertical_discrete_notch_does_not_interrupt_horizontal_glide() {
 
     let mut rt = Runtime::new((), view, (200.0, 200.0), Env::new(true, 1.5));
     rt.set_system_reduced_motion(false);
+    rt.set_font_smoothing(crate::FontSmoothing::Windfoil);
+    rt.text.atlas.outlines.set_support(crate::text::outline::Support::Drawn);
     rt.set_wheel_glide(false);
     assert!(!rt.frame(0.0));
     rt.pointer_move(100.0, 100.0);
@@ -312,6 +316,8 @@ fn interrupt_scroll_coast_with_trackpad_momentum_off_only_snaps_interrupted_axis
     {
         let mut rt = Runtime::new((), view, (200.0, 200.0), Env::new(true, 1.5));
         rt.set_system_reduced_motion(false);
+        rt.set_font_smoothing(crate::FontSmoothing::Windfoil);
+        rt.text.atlas.outlines.set_support(crate::text::outline::Support::Drawn);
         rt.set_wheel_glide(false);
         rt.set_trackpad_momentum(false);
         assert!(!rt.frame(0.0));
@@ -410,6 +416,8 @@ fn interrupt_scroll_coast_with_trackpad_momentum_off_only_snaps_interrupted_axis
     {
         let mut rt = Runtime::new((), view, (200.0, 200.0), Env::new(true, 1.5));
         rt.set_system_reduced_motion(false);
+        rt.set_font_smoothing(crate::FontSmoothing::Windfoil);
+        rt.text.atlas.outlines.set_support(crate::text::outline::Support::Drawn);
         rt.set_wheel_glide(false);
         rt.set_trackpad_momentum(false);
         assert!(!rt.frame(0.0));
@@ -540,7 +548,7 @@ fn wheel_glide_false_growth_virtual_rows_keeps_hot_with_zero_phantom_rigid_glide
         rt.set_paint_keep_copies(copies_mode);
         rt.frame(0.0);
         rt.pointer_move(150.0, 150.0);
-        for _ in 0..4 {
+        for _ in 0..24 {
             if !rt.frame(1.0 / 60.0) {
                 break;
             }
@@ -558,6 +566,18 @@ fn wheel_glide_false_growth_virtual_rows_keeps_hot_with_zero_phantom_rigid_glide
             assert!(!rt.core().paint.pixel_snap.has_active_rigid(scroll_id), "copies={copies_mode} step={step}: scroll viewport must stay at Rest");
             assert!(!rt.core().paint.pixel_snap.has_active_rigid(list_id), "copies={copies_mode} step={step}: idle .growth() child must stay at Rest");
             assert_eq!(rt.paint_keep_mismatches(), 0);
+        }
+        // Drain deferred unpinned overscan fill from the two large notches before measuring
+        // non-entering PaintKeep reuse on small subsequent steps 2..10.
+        for _ in 0..24 {
+            let moving = rt.frame(1.0 / 60.0);
+            assert!(!rt.core().paint.pixel_snap.easing());
+            assert!(!rt.core().paint.pixel_snap.has_active_rigid(scroll_id));
+            assert!(!rt.core().paint.pixel_snap.has_active_rigid(list_id));
+            assert_eq!(rt.paint_keep_mismatches(), 0);
+            if !moving {
+                break;
+            }
         }
 
         // Frames 2..9: non-entering fractional notches must keep PaintKeep hot across the

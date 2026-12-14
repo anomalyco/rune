@@ -19,6 +19,7 @@ impl state::PaintState {
             RasterPass::Elide { glyphs } => {
                 let entry = self.node_caches.get_mut(&ac.node_id).expect("elided cache entry");
                 entry.scale = ac.scale;
+                entry.painted_unelided = false;
                 let k = if (ac.cur_scale - entry.raster_scale).abs() <= 1e-4 { 1.0 } else { ac.cur_scale / entry.raster_scale.max(1e-4) };
                 let b0 = (ac.origin[0] + entry.rel_bounds[0] * k).floor();
                 let b1 = (ac.origin[1] + entry.rel_bounds[1] * k).floor();
@@ -112,10 +113,12 @@ impl state::PaintState {
             cached_materials = std::mem::take(&mut prev.materials);
             cached_materials.clear();
         }
+        let elided_now = is_resident && surfaces.len() == surface_start;
         self.node_caches.insert(ac.node_id, NodeCache {
             signature: sig, raster_scale: ac.cur_scale, scale: ac.scale, env_scale: ac.env_scale,
             phase: RasterPhase::Raster { paint_hash: ac.paint_hash }, rel_bounds, glyphs,
-            commit_gen, has_screen_units: ac.has_screen_units, materials: cached_materials,
+            commit_gen, has_screen_units: ac.has_screen_units, painted_unelided: !elided_now,
+            materials: cached_materials,
         });
         if is_resident && surfaces.len() == surface_start {
             instances.truncate(start + 1);

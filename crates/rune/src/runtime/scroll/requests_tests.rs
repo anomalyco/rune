@@ -400,6 +400,11 @@ fn long_jump_animated_reveal_commits_once_on_frame_zero_and_lands_exact() {
 
     let mut rt = Runtime::new((), list_view, (300.0, 200.0), Env::new(true, 1.0));
     rt.frame(0.0);
+    for _ in 0..8 {
+        if !rt.frame(DT) {
+            break;
+        }
+    }
     assert_eq!(scroll_offset(&rt), 0.0);
 
     // 1. `unless_visible` on an already-mounted visible row does 0 commits and 0 movement.
@@ -727,6 +732,11 @@ fn gross_under_and_over_estimation_converge_to_exact_measured_row() {
             Env::new(true, 1.0),
         );
         rt.frame(0.0);
+        for _ in 0..8 {
+            if !rt.frame(DT) {
+                break;
+            }
+        }
         let commits0 = rt.stats.commits;
         rt.update_if(|_, tx| {
             tx.scroll_center_in("vp", "r60");

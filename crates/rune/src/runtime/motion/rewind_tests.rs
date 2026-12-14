@@ -116,7 +116,7 @@ fn has_secure_nodes_and_record_rewind_redact_memo_and_exiting_children_under_tog
             .child(el().key("public-peer").size(80.0, 20.0).fill(Color::WHITE));
         if s.show_vault {
             let mut vault = col().key("vault").size(160.0, 100.0).child(memo(
-                "vault-memo-slot",
+                "memo-inside-vault",
                 s.tick,
                 || {
                     el().key("memo-inside-vault")
@@ -264,7 +264,7 @@ fn in_place_focus_sync_promotes_secure_input_without_commit_and_invalidates_prev
                     .local_only(true)
                     .on_edit(|st: &mut FocusSecState| &mut st.first),
             )
-            .child(memo("second-slot", s.tick, || {
+            .child(memo("memo-wrap", s.tick, || {
                 // Rebuilt only when `s.tick` changes; initial mount is non-secure.
                 el().key("memo-wrap").size(220.0, 36.0)
             }))
@@ -292,7 +292,10 @@ fn in_place_focus_sync_promotes_secure_input_without_commit_and_invalidates_prev
         Env::new(true, 1.0),
     );
     rt.frame(0.0);
-    rt.update(|s, tx| tx.record_rewind(Some(&s.rewind)));
+    rt.update(|s, tx| {
+        tx.record_rewind(Some(&s.rewind));
+        tx.focus("plain-first", false);
+    });
     rt.frame(1.0 / 60.0);
     assert!(!rt.tree.has_secure_nodes);
     assert!(!rt.motion.has_secure_nodes);
@@ -691,12 +694,13 @@ fn record_rewind_slot_deltas_falls_back_on_duplicate_keys_preserving_first_sampl
     }
 
     fn view(_: &DupState, _: &mut Cx<DupState>) -> El {
-        // Two sibling elements with the same key produce identical paths / StableKeys.
+        // Two sibling elements whose paths will collide onto one StableKey when exercising
+        // `record_rewind_slot_deltas`'s duplicate-key fallback path.
         col()
             .key("root")
             .size(200.0, 120.0)
-            .child(el().key("dup").size(40.0, 20.0).fill(Color::WHITE))
-            .child(el().key("dup").size(80.0, 30.0).fill(Color::WHITE))
+            .child(el().key("dup-a").size(40.0, 20.0).fill(Color::WHITE))
+            .child(el().key("dup-b").size(80.0, 30.0).fill(Color::WHITE))
     }
 
     let mut rt = Runtime::new(
@@ -709,23 +713,28 @@ fn record_rewind_slot_deltas_falls_back_on_duplicate_keys_preserving_first_sampl
     rt.update(|s, tx| tx.record_rewind(Some(&s.rewind)));
     rt.frame(1.0 / 60.0);
 
-    let dup_indices: Vec<usize> = rt
+    let first_idx = rt
         .tree
         .nodes
         .iter()
-        .enumerate()
-        .filter_map(|(i, n)| (n.key.as_deref() == Some("dup")).then_some(i))
-        .collect();
-    assert_eq!(dup_indices.len(), 2, "expected two duplicate-key nodes");
-    let first_idx = dup_indices[0];
-    let second_idx = dup_indices[1];
+        .position(|n| n.key.as_deref() == Some("dup-a"))
+        .expect("dup-a node");
+    let second_idx = rt
+        .tree
+        .nodes
+        .iter()
+        .position(|n| n.key.as_deref() == Some("dup-b"))
+        .expect("dup-b node");
     let first_rect = rt.paint.drawn[first_idx];
 
-    // Mutate ONLY the second duplicate's drawn rect and call record_rewind_slot_deltas with
-    // changed_nodes = &[second_idx]: first-sample-wins semantics must keep `first_rect`.
+    // Assign identical paths so both mounted nodes hash to the same `StableKey`, then mutate
+    // ONLY the second duplicate's drawn rect and call `record_rewind_slot_deltas` with
+    // `changed_nodes = &[second_idx]`: first-sample-wins semantics must keep `first_rect`.
     let mut deltas = Vec::new();
     {
         let core = rt.core_mut();
+        core.tree.nodes[second_idx].path = core.tree.nodes[first_idx].path.clone();
+        core.motion.rewind_cache.borrow_mut().invalidate();
         core.clock += 1.0 / 60.0;
         core.paint.drawn[second_idx] = [99.0, 77.0, 80.0, 30.0];
         let _ = core.node_lists();

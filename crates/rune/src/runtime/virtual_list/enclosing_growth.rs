@@ -258,7 +258,7 @@ pub(in crate::runtime) fn project_in_tree(
         {
             match mode {
                 TreeGrowthMode::Applied => {
-                    if let Some(g) = motion.grows.get(&node_r.id) {
+                    if !node_c.instant_changes() && let Some(g) = motion.grows.get(&node_r.id) {
                         let top = stack
                             .tops
                             .get(&node_r.id)
@@ -374,7 +374,7 @@ pub(in crate::runtime) fn at_in_tree(
     held: bool,
     mode: TreeGrowthMode<'_>,
 ) -> (f64, bool) {
-    if v.horizontal {
+    if v.horizontal || nodes.get(list_idx).is_some_and(|n| n.growth.is_some()) {
         return v.at(raw_scroll, held);
     }
     let Some(motion) = motion.filter(|m| !m.stacks.is_empty()) else {
@@ -402,7 +402,7 @@ pub(in crate::runtime) fn locate_in_tree(
     held: bool,
     mode: TreeGrowthMode<'_>,
 ) -> (f64, bool) {
-    if v.horizontal {
+    if v.horizontal || nodes.get(list_idx).is_some_and(|n| n.growth.is_some()) {
         return v.locate(raw_scroll, held);
     }
     let Some(motion) = motion.filter(|m| !m.stacks.is_empty()) else {
@@ -489,6 +489,9 @@ pub(in crate::runtime) fn project_prelayout(input: PrelayoutInput<'_>) -> Option
         || input.reduced_motion
         || input.tx.commit.lands()
         || input.enclosing.is_empty()
+        || input
+            .list_committed
+            .is_some_and(|li| input.nodes.get(li).is_some_and(|n| n.growth.is_some()))
     {
         return None;
     }

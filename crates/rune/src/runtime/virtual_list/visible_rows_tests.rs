@@ -562,7 +562,7 @@ fn top_overscroll_excludes_bottom_clipped_row_from_fully_visible() {
     // Top rubber-band overscroll of -20 pt shifts the viewport to content [-20, 80]:
     // row 0 ([0, 50]) stays wholly visible while row 1 ([50, 100]) is clipped at 80.
     let scroll_id = rt.node("scroll").expect("scroll node").id;
-    let rows_path = rt.node("rows").expect("rows node").path.as_str().to_owned();
+    let rows_path = rt.node("scroll/rows").expect("rows node").path.as_str().to_owned();
     assert_eq!(
         rt.core().commit.virtuals[rows_path.as_str()]
             .visible_rows_with_inset(-20.0, false, 0.0, 0.0),
