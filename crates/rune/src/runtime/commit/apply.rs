@@ -423,10 +423,15 @@ impl RuntimeCore {
                     if let Some([[x, y], _]) = turn {
                         LayoutAnim::axes(x, y)
                     // A fitted frame keeps its own spring between turns, even if the
-                    // row already has room. Plain cards grow with the row itself.
-                    } else if nodes[i].vis.reflow_turn.is_none() && nodes[i].vis.growth_card.is_some() && old.is_some_and(|o| {
-                        self.paint.drawn.get(o).is_some_and(|r| r[3] <= scene_rect.h * self.paint.drawn_scale_at(o) + 0.5)
-                    }) {
+                    // row already has room. Plain cards grow with an enclosing vertical
+                    // growth row, and spring vertically on their own outside one.
+                    } else if nodes[i].vis.reflow_turn.is_none()
+                        && nodes[i].vis.growth_card.is_some()
+                        && apply_scratch::in_vertical_growth_row(&nodes, &self.commit.virtuals, i)
+                        && old.is_some_and(|o| {
+                            self.paint.drawn.get(o).is_some_and(|r| r[3] <= scene_rect.h * self.paint.drawn_scale_at(o) + 0.5)
+                        })
+                    {
                         LayoutAnim::axes(anim, Anim::INSTANT)
                     } else {
                         LayoutAnim::new(anim)
