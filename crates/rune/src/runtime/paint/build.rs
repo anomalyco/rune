@@ -554,7 +554,6 @@ impl RuntimeCore {
             } else {
                 1.0
             };
-            let mut growth_card_clamped = false;
             if let Some([inset_b, min_h]) = n.vis.cold.get().and_then(|c| c.growth_card)
                 && !n.instant_changes()
                 && let Some(gb) = pcold.growth_bottom
@@ -563,8 +562,10 @@ impl RuntimeCore {
                 if r[3] > target_b + 0.5 && target_b >= r[1] {
                     r[3] = target_b;
                     r_exact[3] = target_b;
-                    growth_card_clamped = true;
                 }
+                // Keep the rim opaque even while only the row's feather touches it.
+                // Never widen an ancestor clip or erase a closer viewport fade.
+                if gb >= r[1] && (fade_origin[3] - gb).abs() < 0.5 { fade[3] = 0.0; fade_origin[3] = NO_CLIP[3]; }
             }
             let (w, h) = ((r[2] - r[0]).max(0.0), (r[3] - r[1]).max(0.0));
             // `El::rotate`: this subtree draws into a layer turned about its origin.
@@ -621,8 +622,8 @@ impl RuntimeCore {
             let radii = p.radius.0.map(|v| v * sc * s);
 
             let mut growth_bottom = pcold.growth_bottom;
-            let mut mixed_mask_fade = if !p.mask.is_none() || row_mask >= 0.0 || growth_card_clamped {
-                self.apply_node_mask_and_row_fade(i, &p, r, sc * s, row_mask, growth_card_clamped, pcold.growth_bottom, &mut growth_bottom, (&mut clip, &mut fade, &mut fade_origin))
+            let mut mixed_mask_fade = if !p.mask.is_none() || row_mask >= 0.0 {
+                self.apply_node_mask_and_row_fade(i, &p, r, sc * s, row_mask, &mut growth_bottom, (&mut clip, &mut fade, &mut fade_origin))
             } else { None };
             let m = filter_margin + 2.0;
             let vis_r = paint_content::clip::expand_text_line_layout_x(n, self.tree.tables.node_inset(n), screen_r, sc, s);
