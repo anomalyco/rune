@@ -416,39 +416,29 @@ impl WindowFrame<'_> {
         );
         #[cfg(not(feature = "media"))]
         let surfaces_advanced = false;
+        let moving = info.animating || window_moving
+            || self.host.app.rt().retained_present_animating() || surfaces_advanced;
         self.host.idle = Presented::settle_with_policy(
-            &mut l.presented,
-            self.host.app.rt(),
-            &l.config,
-            surface,
-            info.animating
-                || window_moving
-                || self.host.app.rt().retained_present_animating()
-                || surfaces_advanced,
-            next_tick,
-            rests && !surfaces_advanced,
-            self.host.app.compositor_draws_own(),
-            record_moving,
+            &mut l.presented, self.host.app.rt(), &l.config, surface, moving, next_tick,
+            rests && !surfaces_advanced, self.host.app.compositor_draws_own(), record_moving,
         );
         if !self.state.hidden {
             #[cfg(target_os = "macos")]
             rest::note_active_frame_at(now);
-            let _ = rest::step(
-                &mut self.host.rest,
-                RestEvent::Drew {
-                    now,
-                    low: rest::low_memory(),
-                },
-            );
+            let _ = rest::step(&mut self.host.rest, RestEvent::Drew { now, low: rest::low_memory() });
         }
         #[cfg(target_os = "macos")]
         let gesture_active = self.host.app.rt().wheel_gesture_active();
         #[cfg(not(target_os = "macos"))]
         let gesture_active = false;
         #[cfg(target_os = "macos")]
-        let scroll_active = scroll_promotes_drawables(self.host.app.rt(), gesture_active);
-        #[cfg(target_os = "macos")]
-        self.settle_drawable_count(!self.host.idle || trace_frames, scroll_active);
+        {
+            let scroll_active = scroll_promotes_drawables(self.host.app.rt(), gesture_active);
+            let ext = window_moving || surfaces_advanced
+                || (info.animating && !info.runtime_animating) || self.host.app.compositor_animating();
+            let active = frame_promotes_drawables(self.host.app.rt(), self.host.idle, trace_frames, ext, next_tick);
+            self.settle_drawable_count(active, scroll_active);
+        }
         let Some(l) = self.host.win.as_mut() else {
             return;
         };
@@ -490,11 +480,7 @@ impl WindowFrame<'_> {
             if let Some(latency) = next { self.host.apply_frame_latency(latency); }
             return;
         }
-        let next = self
-            .host
-            .win
-            .as_mut()
-            .and_then(|l| l.native.launch_drawables.settle_frame(active, scroll_active));
+        let next = self.host.win.as_mut().and_then(|l| l.native.launch_drawables.settle_frame(active, scroll_active));
         if let Some(latency) = next { self.host.apply_frame_latency(latency); }
     }
 
@@ -514,6 +500,21 @@ impl WindowFrame<'_> {
 #[inline]
 pub(super) fn scroll_promotes_drawables(rt: &RuntimeCore, gesture_active: bool) -> bool {
     gesture_active || rt.has_active_scroll_coast() || rt.scrolling()
+}
+
+/// True when a settled frame represents active motion for `DrawableCountPolicy`, excluding
+/// background-only `AnimSource::VIRTUAL_FILL` overscan hydration from promoting `TwoWarm -> Three`.
+#[cfg(all(not(target_arch = "wasm32"), any(test, target_os = "macos")))]
+#[inline]
+pub(super) fn frame_promotes_drawables(
+    rt: &RuntimeCore, idle: bool, trace_frames: bool, external_moving: bool, next_tick: Option<Instant>,
+) -> bool {
+    if trace_frames { return true; }
+    if idle { return false; }
+    if rt.anim_sources() == crate::runtime::AnimSource::VIRTUAL_FILL
+        && !external_moving && !rt.retained_present_animating()
+    { return !Presented::runtime_idle(rt, false, next_tick); }
+    true
 }
 
 /// Demote only on actual idle/unseen rest (`GiveBackUnused`/`GiveBackAll`), never on active memory warnings.

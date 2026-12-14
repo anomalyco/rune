@@ -587,8 +587,8 @@ fn in_canvas_secondary_window_fires_on_active_trim_and_on_rest_across_lifecycle(
     let shared_origin = mgr.wall_start();
     mgr.for_each_rt_mut(|rt| assert_eq!(rt.wall_start, Some(shared_origin)));
     assert!(mgr.step_rest_windows(RestEvent::Drew { now: t0, low: false }).actions.is_empty());
-    assert!(mgr.rest_wake_deadline(false, t0).is_some());
-    assert!(mgr.rest_wake_deadline(true, t0).is_none());
+    assert!(mgr.rest_wake_deadline(false, true, t0).is_some());
+    assert!(mgr.rest_wake_deadline(true, false, t0).is_none());
 
     // Continuous drawing every 1 s for 35 s fires on_active_trim once at 30 s and never on_rest.
     let mut active_trim_secs = Vec::new();
@@ -620,7 +620,7 @@ fn in_canvas_secondary_window_fires_on_active_trim_and_on_rest_across_lifecycle(
     assert_eq!(idle.actions[0].effect, RestEffect::GiveBackUnused);
     assert!(idle.needs_redraw, "on_rest returning true must request redraw");
     assert_eq!(rests.load(Ordering::SeqCst), 1);
-    assert_eq!(mgr.rest_wake_deadline(false, idle_at), None);
+    assert_eq!(mgr.rest_wake_deadline(false, true, idle_at), None);
 
     // Host canvas going unseen (Occluded(true) / document.hidden) fires GiveBackAll once and is idempotent.
     let unseen = mgr.step_rest_windows(RestEvent::Unseen);
