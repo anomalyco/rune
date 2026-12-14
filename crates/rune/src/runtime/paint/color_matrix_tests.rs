@@ -11,7 +11,7 @@ use std::rc::Rc;
 use crate::color::{Color, srgb_decode, srgb_encode};
 use crate::color_matrix::ColorMatrix;
 use crate::render::cpu_boot::{self, Scene, Target};
-use crate::render::{KIND_GRADIENT, KIND_LAYER, KIND_RADIAL, KIND_RECT, KIND_SHADOW};
+use crate::render::{KIND_GRADIENT, KIND_LAYER, KIND_RADIAL, KIND_RECT, KIND_SHADOW, LAYER_DROP_SHADOW_PARAM, pack_u64_f32};
 use crate::runtime::commit::memo_reuse::same_visual;
 use crate::runtime::paint::inh::{Inh, InhCold, inh_keys};
 use crate::{Cx, El, Env, PaintCommand, Runtime, Shadow, col, el, text};
@@ -539,4 +539,149 @@ fn color_matrix_opacity_keeps_offset_shadow_unbanded_while_alpha_preserving_matr
     rt_gray.frame(0.0);
     let banded = rt_gray.instances.iter().filter(|i| i.params[1] == KIND_RECT && i.uv[2] < 0.0).count();
     assert_eq!(banded, 4, "alpha-preserving grayscale matrix must still band offset shadow");
+}
+
+#[test]
+fn drop_shadow_applies_brightness_color_matrix_and_smart_invert() {
+    fn vivid_color() -> Color {
+        Color { r: srgb_decode(0.9), g: srgb_decode(0.2), b: srgb_decode(0.3), a: 0.8 }
+    }
+
+    #[derive(Clone, Copy)]
+    struct FilterCase {
+        inherit: bool,
+        grayscale: f32,
+        brightness: f32,
+        invert: f32,
+        show_drop: bool,
+    }
+    fn build(st: &FilterCase, _: &mut Cx<FilterCase>) -> El {
+        let vivid = vivid_color();
+        let box_sh = Shadow { x: 0.0, y: 6.0, blur: 8.0, spread: 0.0, color: vivid, inset: false };
+        let mut card = el()
+            .key("card")
+            .absolute(20.0, 20.0)
+            .size(80.0, 60.0)
+            .fill(Color::WHITE)
+            .box_shadow(box_sh);
+        if st.show_drop {
+            card = card.drop_shadow(0.0, 6.0, 8.0, vivid);
+        }
+        let apply = |mut e: El| {
+            if st.grayscale > 0.0 { e = e.grayscale(st.grayscale); }
+            if (st.brightness - 1.0).abs() > 1e-6 { e = e.brightness(st.brightness); }
+            if st.invert > 0.0 { e = e.invert(st.invert); }
+            e
+        };
+        let content = if st.inherit {
+            apply(el().key("wrap").size(160.0, 120.0).child(card))
+        } else {
+            el().key("wrap").size(160.0, 120.0).child(apply(card))
+        };
+        el().size(160.0, 120.0).child(content)
+    }
+    fn inv_view(_: &(), _: &mut Cx<()>) -> El {
+        let vivid = vivid_color();
+        el().size(200.0, 120.0).child(
+            el().key("exempt")
+                .ignores_invert_colors(true)
+                .size(200.0, 120.0)
+                .child(
+                    el().key("ds-exempt")
+                        .absolute(10.0, 10.0)
+                        .size(60.0, 60.0)
+                        .fill(Color::WHITE)
+                        .drop_shadow(0.0, 6.0, 8.0, vivid),
+                )
+                .child(
+                    el().key("ds-cancel")
+                        .ignores_invert_colors(false)
+                        .absolute(100.0, 10.0)
+                        .size(60.0, 60.0)
+                        .fill(Color::WHITE)
+                        .drop_shadow(0.0, 6.0, 8.0, vivid),
+                ),
+        )
+    }
+
+    // 1. Self & inherited grayscale(1.0), brightness(0.5), invert(1.0) in both sRGB and linear
+    //    blend spaces match Kind::Shadow premul math and update state_hash / marker.uv.
+    for srgb_blend in [true, false] {
+        let base_st = FilterCase { inherit: false, grayscale: 0.0, brightness: 1.0, invert: 0.0, show_drop: true };
+        let mut rt_base = Runtime::new(base_st, build, (160.0, 120.0), Env::new(true, 1.0));
+        rt_base.set_srgb_blend(srgb_blend);
+        rt_base.frame(0.0);
+        let base_hash = rt_base.core().layer_drop_shadows()[0].state_hash;
+
+        for (inherit, grayscale, brightness, invert) in [
+            (false, 1.0, 1.0, 0.0),
+            (true, 1.0, 1.0, 0.0),
+            (false, 0.0, 0.5, 0.0),
+            (true, 0.0, 0.5, 0.0),
+            (false, 0.0, 1.0, 1.0),
+            (true, 0.0, 1.0, 1.0),
+            (true, 1.0, 0.5, 0.0),
+        ] {
+            let st = FilterCase { inherit, grayscale, brightness, invert, show_drop: true };
+            let mut rt = Runtime::new(st, build, (160.0, 120.0), Env::new(true, 1.0));
+            rt.set_srgb_blend(srgb_blend);
+            rt.frame(0.0);
+            let (ds_idx, ds_hash, ds_color) = {
+                let ds = &rt.core().layer_drop_shadows()[0];
+                (ds.layer_instance as usize, ds.state_hash, ds.shadows[0].color)
+            };
+            let marker = rt.instances[ds_idx];
+            assert_eq!(marker.params[3], LAYER_DROP_SHADOW_PARAM);
+            assert_eq!(marker.uv, pack_u64_f32(ds_hash));
+            assert_ne!(ds_hash, base_hash, "filtered drop_shadow must update state_hash");
+            let box_fill = rt.instances.iter().find(|i| i.params[1] == KIND_SHADOW).expect("Kind::Shadow").fill;
+            assert!(
+                approx4(ds_color, box_fill, 1e-4),
+                "srgb={srgb_blend} inherit={inherit} g={grayscale} b={brightness} inv={invert}: drop_shadow {ds_color:?} != Kind::Shadow {box_fill:?}",
+            );
+            // Subtree capture & scaled subtree capture preserve in-subtree filters on drop_shadow.
+            let cap_key = if inherit { "wrap" } else { "card" };
+            let cap = rt.core_mut().prepare_subtree_capture(cap_key).expect("prepare_subtree_capture");
+            assert!(approx4(cap.layer_drop_shadows[0].shadows[0].color, box_fill, 1e-4));
+            let scaled = rt.paint_subtree_at_scale(cap_key, 2.0).expect("paint_subtree_at_scale");
+            assert!(approx4(scaled.layer_drop_shadows[0].shadows[0].color, box_fill, 1e-4));
+        }
+    }
+
+    // 2. Retreating drop_shadow inherits grayscale(1.0) + brightness(0.5) while fading out.
+    let mut rt_ret = Runtime::new(
+        FilterCase { inherit: true, grayscale: 1.0, brightness: 0.5, invert: 0.0, show_drop: true },
+        build,
+        (160.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    rt_ret.set_srgb_blend(true);
+    rt_ret.frame(0.0);
+    let active_hash = rt_ret.core().layer_drop_shadows()[0].state_hash;
+    rt_ret.update(|s, tx| { s.show_drop = false; tx.animated(); });
+    rt_ret.frame(1.0 / 60.0);
+    rt_ret.frame(1.0 / 60.0);
+    let ret_ds = &rt_ret.core().layer_drop_shadows()[0];
+    let rc = ret_ds.shadows[0].color;
+    assert!(rc[3] > 0.0 && rc[3] < 0.8, "retreating drop_shadow fades alpha={}", rc[3]);
+    assert!(approx(rc[0], rc[1], 1e-4) && approx(rc[1], rc[2], 1e-4), "retreating shadow is grayscale: {rc:?}");
+    assert_ne!(ret_ds.state_hash, active_hash);
+    assert_eq!(rt_ret.instances[ret_ds.layer_instance as usize].uv, pack_u64_f32(ret_ds.state_hash));
+
+    // 3. system_invert_colors + ignores_invert_colors(true) pre-inverts drop_shadow, while nested
+    //    ignores_invert_colors(false) cancels back to the original colour.
+    let vivid = vivid_color();
+    let mut rt_inv = Runtime::new((), inv_view, (200.0, 120.0), Env::new(true, 1.0));
+    rt_inv.set_srgb_blend(true);
+    rt_inv.frame(0.0);
+    let off_draws = rt_inv.core().layer_drop_shadows().to_vec();
+    rt_inv.set_invert_colors(true);
+    rt_inv.frame(1.0 / 60.0);
+    let on_draws = rt_inv.core().layer_drop_shadows();
+    let expected_inv = ColorMatrix::invert(1.0).apply_premul(vivid.premul_srgb(1.0), true);
+    assert!(approx4(on_draws[0].shadows[0].color, expected_inv, 1e-4), "Smart Invert exempt drop_shadow pre-inverts");
+    assert_ne!(on_draws[0].state_hash, off_draws[0].state_hash);
+    assert_eq!(rt_inv.instances[on_draws[0].layer_instance as usize].uv, pack_u64_f32(on_draws[0].state_hash));
+    assert!(approx4(on_draws[1].shadows[0].color, vivid.premul_srgb(1.0), 1e-4), "ignores_invert_colors(false) cancels Smart Invert");
+    assert_eq!(on_draws[1].state_hash, off_draws[1].state_hash);
 }

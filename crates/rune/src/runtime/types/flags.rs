@@ -168,3 +168,41 @@ impl NodeFlags {
         self.0 = (self.0 & !Self::OPT_ALT_MASK) | (bits << Self::OPT_ALT_SHIFT);
     }
 }
+
+/// Bit-packed layout-axis metadata captured from Taffy's `CompactStyle` at flatten time so
+/// retired or post-compaction nodes never dereference unmounted Taffy slots.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub(crate) struct NodeLayoutFlags(u8);
+
+impl NodeLayoutFlags {
+    pub(in crate::runtime) const STACKS_VERTICALLY: u8 = 1 << 0;
+    pub(in crate::runtime) const STACKS_FORWARD_VERTICALLY: u8 = 1 << 1;
+
+    #[inline(always)]
+    pub(in crate::runtime) fn from_style(style: &rune_taffy::CompactStyle) -> Self {
+        let bits = match style.display() {
+            taffy::style::Display::Flex => match style.flex_direction() {
+                taffy::style::FlexDirection::Column => {
+                    Self::STACKS_VERTICALLY | Self::STACKS_FORWARD_VERTICALLY
+                }
+                taffy::style::FlexDirection::ColumnReverse => Self::STACKS_VERTICALLY,
+                _ => 0,
+            },
+            taffy::style::Display::Block => {
+                Self::STACKS_VERTICALLY | Self::STACKS_FORWARD_VERTICALLY
+            }
+            _ => 0,
+        };
+        Self(bits)
+    }
+
+    #[inline(always)]
+    pub(in crate::runtime) const fn stacks_vertically(self) -> bool {
+        self.0 & Self::STACKS_VERTICALLY != 0
+    }
+
+    #[inline(always)]
+    pub(in crate::runtime) const fn stacks_forward_vertically(self) -> bool {
+        self.0 & Self::STACKS_FORWARD_VERTICALLY != 0
+    }
+}

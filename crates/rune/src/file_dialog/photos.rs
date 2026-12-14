@@ -39,6 +39,7 @@ pub enum PhotoFilter {
     ImagesAndVideos,
 }
 
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 impl PhotoFilter {
     pub(crate) fn name(self) -> &'static str {
         match self {
@@ -66,6 +67,7 @@ pub enum PhotoRepresentation {
     Current,
 }
 
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 impl PhotoRepresentation {
     pub(crate) fn name(self) -> &'static str {
         match self {
@@ -155,6 +157,7 @@ impl PhotoPickerOptions {
         self.selection_limit.is_none_or(|n| n.get() > 1)
     }
 
+    #[cfg(any(feature = "json", target_arch = "wasm32", test))]
     pub(crate) fn to_json(&self) -> serde_json::Value {
         let mut v = serde_json::json!({
             "kind": "photos",

@@ -605,20 +605,20 @@ fn ascii_shape_table_matches_harfrust_bit_for_bit_across_fonts_features_and_edge
     for (font_name, font) in &fonts {
         for (feat_name, feats) in feature_sets {
             let mut warm = Shaper::default();
-            // Warm the shape plan past Cold(1..23) -> Ready (24th run builds AsciiShapeTable).
-            for _ in 0..23 {
+            // Warm the shape plan past Cold(1..7) -> Ready (8th run builds AsciiShapeTable).
+            for _ in 0..7 {
                 let _ = shape_with_options(&mut warm, "warmup cold", font, 16.0, feats);
             }
             assert_eq!(
                 warm.ascii_table_hits(),
                 0,
-                "{font_name}/{feat_name}: must stay Cold before the 24th plain-ASCII run"
+                "{font_name}/{feat_name}: must stay Cold before the 8th plain-ASCII run"
             );
             let _ = shape_with_options(&mut warm, "warmup ready", font, 16.0, feats);
             let hits_before = warm.ascii_table_hits();
             assert_eq!(
                 hits_before, 1,
-                "{font_name}/{feat_name}: 24th ASCII run must build and hit AsciiShapeTable"
+                "{font_name}/{feat_name}: 8th ASCII run must build and hit AsciiShapeTable"
             );
 
             // Forced HarfRust reference shaper with the ASCII fast path explicitly disabled.
@@ -819,170 +819,5 @@ fn plain_ascii_cold_layout_fastpath_handles_empty_kerning_ligatures_crlf_and_wra
     );
 }
 
-#[test]
-fn inter_prose_hits_ascii_table_and_falls_back_on_combining_and_case_context() {
-    const MICRO_PARAGRAPH: &str = "Amber lantern orchard quiet harbor, copper meadow signal drift under a \
-        steady coastal breeze. Pebble willow ember tide along the breakwater while the text shaper \
-        measures clusters, resolves font fallback, breaks wrapped lines, and computes glyph runs \
-        deterministically across desktop platforms. Juniper kestrel lumen and nimbus opal prism keep \
-        line metrics stable during interactive resizing and caret navigation.";
-    let prefixed = format!("[000000] {MICRO_PARAGRAPH}");
-    let inter = inter_font();
-    let mut warm = Shaper::default();
-    for _ in 0..24 {
-        let _ = shape_with_options(&mut warm, "warmup prose", &inter, 14.0, &[]);
-    }
-    assert_eq!(
-        warm.ascii_table_hits(),
-        1,
-        "24th run builds Inter AsciiShapeTable"
-    );
-
-    let mut reference = Shaper::default();
-    reference.set_ascii_fast_path_enabled(false);
-    let mut check = |sample: &str, expect_hit: bool| {
-        let expected = shape_with_options(&mut reference, sample, &inter, 14.0, &[]);
-        let hits_pre = warm.ascii_table_hits();
-        let actual = shape_with_options(&mut warm, sample, &inter, 14.0, &[]);
-        assert_shaped_bit_identical(&expected, &actual, sample);
-        assert_eq!(
-            warm.ascii_table_hits(),
-            hits_pre + usize::from(expect_hit),
-            "{sample:?}"
-        );
-    };
-
-    // Pure-ASCII prose with 'i'/'j', lowercase brackets, and hyphens hits AsciiShapeTable (0-ULP).
-    for s in [
-        MICRO_PARAGRAPH,
-        "Juniper kestrel jumps over quiet islands; [a] hello-world, a: b.",
-        "fi fl ffi",
-        "AVATAR Wait To Yo Va We Te Tr Ta Wo Ly Pa",
-    ] {
-        check(s, true);
-    }
-    // Combining marks after 'i'/'j' (ccmp Format2) and calt punctuation shifts fall back (0-ULP).
-    for s in [
-        prefixed.as_str(),
-        "i\u{0301}",
-        "j\u{0301}",
-        "quiet i\u{0301} harbor",
-        "[A]",
-        ":-)",
-        "a->b",
-    ] {
-        check(s, false);
-    }
-
-    // Cross-run ASCII boundary "A" | "(b)" triggers calt pre_context shift and matches HarfRust.
-    let opts = || ShapeOptions {
-        font_size: 14.0,
-        language: None,
-        features: &[],
-        variations: &[],
-    };
-    let (mut analyzer, mut analysis) = (Analyzer::new(), Analysis::new());
-    analyzer.analyze("A(b)", &AnalysisOptions::default(), &mut analysis);
-    let (mut exp_b, mut act_b) = (ShapedText::new(), ShapedText::new());
-    let b_items = || {
-        [
-            Item {
-                char_end: 1,
-                options: opts(),
-            },
-            Item {
-                char_end: 4,
-                options: opts(),
-            },
-        ]
-    };
-    reference.shape_text(
-        "A(b)",
-        &analysis,
-        &[0, 1, 1, 1],
-        b_items(),
-        SingleFont(inter.clone()),
-        &mut exp_b,
-    );
-    let boundary_hits_pre = warm.ascii_table_hits();
-    warm.shape_text(
-        "A(b)",
-        &analysis,
-        &[0, 1, 1, 1],
-        b_items(),
-        SingleFont(inter.clone()),
-        &mut act_b,
-    );
-    assert_shaped_bit_identical(&exp_b, &act_b, "cross-run A|(b)");
-    assert_eq!(
-        warm.ascii_table_hits(),
-        boundary_hits_pre + 1,
-        "run 0 'A' hits AsciiShapeTable while run 1 '(b)' falls back on edge context"
-    );
-
-    // Opt-in FontSelector::select_ascii_run skips per-grapheme callbacks with bit-exact output.
-    struct AsciiRunSelector {
-        font: FontInstance,
-        run_calls: usize,
-        char_calls: usize,
-    }
-    impl FontSelector for &mut AsciiRunSelector {
-        fn select_font(
-            &mut self,
-            _: &Segment,
-            _: &ShapeOptions<'_>,
-            _: &mut CharCluster,
-        ) -> Option<FontInstanceRef<'_>> {
-            self.char_calls += 1;
-            Some(self.font.as_ref())
-        }
-        fn select_ascii_run(
-            &mut self,
-            _: &Segment,
-            _: &ShapeOptions<'_>,
-            styles: &[u16],
-            _: u128,
-        ) -> Option<FontInstanceRef<'_>> {
-            self.run_calls += 1;
-            let first = *styles.first()?;
-            styles
-                .iter()
-                .all(|&s| s == first)
-                .then_some(self.font.as_ref())
-        }
-    }
-    analyzer.analyze(MICRO_PARAGRAPH, &AnalysisOptions::default(), &mut analysis);
-    let mut fast_sel = AsciiRunSelector {
-        font: inter.clone(),
-        run_calls: 0,
-        char_calls: 0,
-    };
-    let mut fast_shaped = ShapedText::new();
-    let hits_pre = warm.ascii_table_hits();
-    warm.shape_text(
-        MICRO_PARAGRAPH,
-        &analysis,
-        &vec![0_u16; MICRO_PARAGRAPH.len()],
-        [Item {
-            char_end: MICRO_PARAGRAPH.len() as u32,
-            options: opts(),
-        }],
-        &mut fast_sel,
-        &mut fast_shaped,
-    );
-    assert_shaped_bit_identical(
-        &shape_with_options(&mut reference, MICRO_PARAGRAPH, &inter, 14.0, &[]),
-        &fast_shaped,
-        "select_ascii_run",
-    );
-    assert_eq!(
-        (fast_sel.run_calls, fast_sel.char_calls),
-        (1, 0),
-        "single ascii run callback"
-    );
-    assert_eq!(
-        warm.ascii_table_hits(),
-        hits_pre + 1,
-        "select_ascii_run hits AsciiShapeTable"
-    );
-}
+#[path = "shaper_ascii_tests.rs"]
+mod ascii;

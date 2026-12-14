@@ -516,6 +516,7 @@ fn flatten_node<E: FlattenEl>(
             && st.display() != Display::None
     };
     let in_whole_rows = inherited_whole_rows || style.as_ref().whole_rows_column();
+    let layout_flags = types::NodeLayoutFlags::from_style(style.as_ref());
     let (motion_idx, motion_overflow) = t.memo_ctx.tables.intern_motion(motion);
     let cold = if E::cold_is_empty(&cold)
         && custom_role.is_none()
@@ -610,6 +611,7 @@ fn flatten_node<E: FlattenEl>(
         hover_within_idx,
         motion_idx,
         inset_idx: types::NodeTables::ZERO_INSET,
+        layout_flags,
     });
     if let Some((live_placeholder, live_text_seen)) = frozen_live_state
         && (live_placeholder.is_some() || live_text_seen.is_some())

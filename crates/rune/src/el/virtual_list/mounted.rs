@@ -225,7 +225,7 @@ impl VirtualList {
     /// `committing` is true so non-committing probes (`content_height`) cannot swallow a pending
     /// pinned overscan fill.
     pub(crate) fn select_with(&mut self, offset: f64, pinned: bool, budget: SelectBudget<'_>, committing: bool) {
-        let max = self.max_offset();
+        let max = self.camera_max_offset();
         let offset = if pinned { max } else if self.passed { offset } else { offset.min(max) };
         let (pad, gap, vp, est) = (self.pad_start_f64(), f64::from(self.gap), f64::from(self.viewport), f64::from(self.estimate));
         let (mut full_start, full_end) = self.overscan(offset);
@@ -235,6 +235,7 @@ impl VirtualList {
         let continuing_fill = self.overscan_fill != OverscanFill::Settled;
         let mut scroll_fill = false;
         let mut verify_pose_fill = false;
+        let mut instant_unpinned_first = false;
         let overscan_vp = self.overscan_vp();
         // Scale deferred fill budget past `INDEXED_BUDGET` for large configured overscans (up to
         // `MAX_OVERSCAN = 8.0` vp) so hydration finishes well inside `FILL_FRAMES = 12` even with
@@ -292,7 +293,17 @@ impl VirtualList {
                 self.select_viewport_first(offset, true, full_start, full_end, pad, gap, vp, est, shown)
             }
             SelectBudget::UnpinnedFirst(shown) if !pinned => {
-                self.select_viewport_first(offset, false, full_start, full_end, pad, gap, vp, est, shown)
+                let exact = self.exact_heights_in(full_start, full_end);
+                if self.fill_mode != VirtualFill::Lazy
+                    && full_end.saturating_sub(full_start) <= MAX_INSTANT_POSE_ROWS
+                    && (exact || self.grid_cols > 0)
+                {
+                    instant_unpinned_first = true;
+                    verify_pose_fill = !exact;
+                    (full_start, full_end)
+                } else {
+                    self.select_viewport_first(offset, false, full_start, full_end, pad, gap, vp, est, shown)
+                }
             }
             SelectBudget::PinnedFill(shown) if pinned => {
                 if self.pinned_rows() == 0 && fill_cap >= overscan_vp {
@@ -336,7 +347,9 @@ impl VirtualList {
         if committing {
             let scroll_filling = matches!(budget, SelectBudget::Scroll(_) | SelectBudget::InstantPose(_))
                 && (continuing_fill || scroll_fill);
-            let in_fill = pinned || matches!(budget, SelectBudget::UnpinnedFirst(_)) || scroll_filling;
+            let unpinned_first_deferred =
+                matches!(budget, SelectBudget::UnpinnedFirst(_)) && !instant_unpinned_first;
+            let in_fill = pinned || unpinned_first_deferred || scroll_filling;
             let has_more = start > full_start || end < full_end;
             let can_expand = start < end && (start > 0 || (!pinned && end < self.row_count()));
             self.overscan_fill = if in_fill && has_more {
@@ -344,10 +357,9 @@ impl VirtualList {
             } else if can_expand
                 && (matches!(
                     budget,
-                    SelectBudget::PinnedFirst(_)
-                        | SelectBudget::PinnedFill(_)
-                        | SelectBudget::UnpinnedFirst(_)
-                ) || scroll_filling
+                    SelectBudget::PinnedFirst(_) | SelectBudget::PinnedFill(_)
+                ) || unpinned_first_deferred
+                    || scroll_filling
                     || verify_pose_fill)
             {
                 OverscanFill::Verifying {
@@ -573,7 +585,7 @@ impl VirtualList {
         let next_mounted = self.indexed.then(|| Mounted::of(self));
         let geom = (
             norm_f32_bits(self.viewport),
-            norm_f32_bits(self.top),
+            norm_f64_bits(self.top),
             norm_f32_bits(self.pad_top),
             norm_f32_bits(self.pad_bottom),
         );

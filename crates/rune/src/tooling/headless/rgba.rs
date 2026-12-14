@@ -325,7 +325,7 @@ fn not_finite_positive_err(field: &str, got: &dyn std::fmt::Display) -> String {
 }
 
 /// Decodes raw offscreen readback bytes from `format` into linear-light `f32` RGBA channels.
-#[cfg(any(feature = "tooling", feature = "devtools", debug_assertions, test))]
+#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
 pub(super) fn decode_raw_to_linear_f32(raw: &[u8], format: wgpu::TextureFormat) -> Vec<f32> {
     match format {
         wgpu::TextureFormat::Rgba16Float => {

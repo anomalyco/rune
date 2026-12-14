@@ -223,9 +223,9 @@ fn tbdr_gate_rejects_short_streaks_and_large_areas_on_3x_iphone_and_admits_susta
 fn test_device() -> Option<wgpu::Device> {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
     if let Ok(adapter) =
-        pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+        rune_core::task::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
         && let Ok((device, _queue)) =
-            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+            rune_core::task::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
     {
         return Some(device);
     }
@@ -236,10 +236,10 @@ fn test_device() -> Option<wgpu::Device> {
         descriptor.backend_options.noop.enable = true;
         let instance = wgpu::Instance::new(descriptor);
         let adapter =
-            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+            rune_core::task::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
                 .ok()?;
         let (device, _queue) =
-            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok()?;
+            rune_core::task::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok()?;
         Some(device)
     }
     #[cfg(not(feature = "test-gpu-noop"))]
@@ -939,20 +939,23 @@ fn apple_tbdr_24_mib_cap_admits_retina_quiet_blits_and_skips_4k_windows() {
     assert!(!policy.exceeds_cap_for(retina_1280.size, retina_1280.format));
     assert!(policy.exceeds_cap_for(uhd_4k.size, uhd_4k.format));
 
-    // Retina (`2560x1640`, 16.02 MiB): explicit `synthetic_present` primes in 2 frames and drops on
-    // `IdleTrim`, while genuine 1-px edits (`synthetic_present: false`) still gate on `TbdrGate`.
+    // Retina (16.02 MiB): `synthetic_present` clears the 8-frame `TbdrGate` before allocating.
     let mut quiet = RetainedState::Cold;
-    assert_eq!(quiet.step_with_policy(arm_synthetic(retina_1280), policy).0, RetainedEffect::PrimeDirect);
-    quiet.step_with_policy(RetainedEvent::FinishDraw { partial: false }, policy);
+    for expected in 1..=APPLE_TBDR_SMALL_AREA_FRAMES {
+        assert_eq!(quiet.step_with_policy(arm_synthetic(retina_1280), policy).0, RetainedEffect::PrimeDirect);
+        assert!(matches!(quiet, RetainedState::TbdrGate(TbdrDamageGate::Armed { streak, .. }) if streak == expected - 1));
+        quiet.step_with_policy(RetainedEvent::FinishDraw { partial: false }, policy);
+    }
     assert_eq!(quiet.step_with_policy(arm_synthetic(retina_1280), policy).0, RetainedEffect::Allocate);
     assert_eq!(quiet.step_with_policy(RetainedEvent::IdleTrim, policy).0, RetainedEffect::None);
     assert!(matches!(quiet, RetainedState::Cold));
-
+    let mut pop = RetainedState::Cold;
+    assert_eq!(pop.step_with_policy(arm_synthetic(popover), policy).0, RetainedEffect::PrimeDirect);
+    pop.step_with_policy(RetainedEvent::FinishDraw { partial: false }, policy);
+    assert_eq!(pop.step_with_policy(arm_synthetic(popover), policy).0, RetainedEffect::Allocate);
     let mut gated = RetainedState::Cold;
     assert_eq!(gated.step_with_policy(arm_px(retina_1280, 1), policy).0, RetainedEffect::PrimeDirect);
     assert!(matches!(gated, RetainedState::TbdrGate(TbdrDamageGate::Armed { streak: 0, .. })));
-
-    // 4K > 24 MiB target stays Cold (never allocates retained texture or ScrollBack).
     let mut big = RetainedState::Cold;
     for _ in 0..3 {
         assert_eq!(big.step_with_policy(arm_synthetic(uhd_4k), policy).0, RetainedEffect::None);

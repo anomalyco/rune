@@ -145,15 +145,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
 
 [[package]]
-name = "ar_archive_writer"
-version = "0.5.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "523e5e187fff36fcb8d1d19ccf0ca4ca43ec3d158316057f66dc6f72716bc5ec"
-dependencies = [
- "object",
-]
-
-[[package]]
 name = "arboard"
 version = "3.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -535,19 +526,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "blake3"
-version = "1.8.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6d9e454fc11f76977dc803893aff6304ed33d6a26efae8696573bea74baa27ae"
-dependencies = [
- "arrayvec",
- "cc",
- "cfg-if",
- "constant_time_eq",
- "cpufeatures 0.3.1",
-]
-
-[[package]]
 name = "block-buffer"
 version = "0.10.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -826,12 +804,6 @@ dependencies = [
  "quote",
  "unicode-xid",
 ]
-
-[[package]]
-name = "constant_time_eq"
-version = "0.4.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3d52eff69cd5e647efe296129160853a42795992097e8af39800e1060caeea9b"
 
 [[package]]
 name = "core-foundation"
@@ -1413,12 +1385,6 @@ dependencies = [
  "miniz_oxide 0.9.1",
  "zlib-rs",
 ]
-
-[[package]]
-name = "float-cmp"
-version = "0.9.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "98de4bbd547a563b716d8dfa9aad1cb19bfab00f4fa09a6a4ed21dbcf44ce9c4"
 
 [[package]]
 name = "fnv"
@@ -2495,8 +2461,8 @@ name = "lab"
 version = "0.0.1"
 dependencies = [
  "bytemuck",
- "pollster",
  "rune",
+ "rune-core",
  "rune-fx",
  "rune-gpu",
  "rune-light",
@@ -3132,15 +3098,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "object"
-version = "0.39.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2e5a6c098c7a3b6547378093f5cc30bc54fd361ce711e05293a5cc589562739b"
-dependencies = [
- "memchr",
-]
-
-[[package]]
 name = "odometer"
 version = "0.0.1"
 dependencies = [
@@ -3670,12 +3627,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "pollster"
-version = "1.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bc6355899e1c9462875b6757c79f3caa011a1fdae12bbb1a2e72dd1f234f8336"
-
-[[package]]
 name = "polycool"
 version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3797,16 +3748,6 @@ dependencies = [
  "rusty-fork",
  "tempfile",
  "unarray",
-]
-
-[[package]]
-name = "psm"
-version = "0.1.32"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4dcd034599e63b970727f70d79e02d62390a4a84f7c6b827c27c46d5ac3fa622"
-dependencies = [
- "ar_archive_writer",
- "cc",
 ]
 
 [[package]]
@@ -4134,15 +4075,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "rgb"
-version = "0.8.53"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "47b34b781b31e5d73e9fbc8689c70551fd1ade9a19e3e28cfec8580a79290cc4"
-dependencies = [
- "bytemuck",
-]
-
-[[package]]
 name = "rich-clipboard"
 version = "0.0.1"
 dependencies = [
@@ -4181,7 +4113,6 @@ dependencies = [
  "async-channel",
  "async-executor",
  "async-io",
- "blake3",
  "block2",
  "bytemuck",
  "console_error_panic_hook",
@@ -4205,7 +4136,6 @@ dependencies = [
  "objc2-metal",
  "parley",
  "png",
- "pollster",
  "procwatch",
  "raw-window-handle",
  "rfd",
@@ -4313,11 +4243,11 @@ dependencies = [
 name = "rune-cli"
 version = "0.0.1"
 dependencies = [
- "blake3",
  "libc",
  "miniz_oxide 0.9.1",
  "notify",
  "quote",
+ "rune-core",
  "rune-preview",
  "serde_json",
  "syn 2.0.119",
@@ -4384,7 +4314,6 @@ dependencies = [
 name = "rune-gpu"
 version = "0.0.1"
 dependencies = [
- "blake3",
  "bytemuck",
  "libc",
  "naga",
@@ -4394,8 +4323,6 @@ dependencies = [
  "objc2-foundation",
  "objc2-metal",
  "objc2-quartz-core",
- "parking_lot",
- "pollster",
  "procwatch",
  "raw-window-metal",
  "rune-core",
@@ -4458,7 +4385,6 @@ name = "rune-image"
 version = "0.0.1"
 dependencies = [
  "avif-parse",
- "blake3",
  "gif",
  "image",
  "image-webp",
@@ -4533,8 +4459,8 @@ name = "rune-light"
 version = "0.0.1"
 dependencies = [
  "bytemuck",
- "pollster",
  "rune",
+ "rune-core",
  "rune-fx",
  "rune-gpu",
  "rune-staging",
@@ -4555,7 +4481,6 @@ name = "rune-media"
 version = "0.0.1"
 dependencies = [
  "ash",
- "blake3",
  "block2",
  "bytemuck",
  "dispatch2",
@@ -4571,7 +4496,6 @@ dependencies = [
  "objc2-io-surface",
  "objc2-metal",
  "opuscule",
- "pollster",
  "rune-core",
  "rune-gpu",
  "rune-image",
@@ -4669,7 +4593,6 @@ dependencies = [
 name = "rune-preview"
 version = "0.0.1"
 dependencies = [
- "blake3",
  "libc",
  "serde_json",
 ]
@@ -4696,12 +4619,12 @@ dependencies = [
 name = "rune-ref"
 version = "0.0.1"
 dependencies = [
- "blake3",
  "gungraun",
  "half",
  "libm",
  "proptest",
  "rune",
+ "rune-core",
  "rune-fx",
  "serde",
  "serde_json",
@@ -4719,12 +4642,10 @@ dependencies = [
 name = "rune-render"
 version = "0.0.1"
 dependencies = [
- "blake3",
  "bytemuck",
  "libc",
  "naga",
  "objc2",
- "pollster",
  "procwatch",
  "rune-core",
  "rune-gpu",
@@ -4749,7 +4670,6 @@ dependencies = [
  "gif",
  "image-webp",
  "log",
- "rgb",
  "rune-usvg",
  "svgtypes",
  "tiny-skia",
@@ -4802,8 +4722,8 @@ dependencies = [
 name = "rune-taffy"
 version = "0.0.1"
 dependencies = [
+ "libc",
  "procwatch",
- "stacker",
  "taffy",
 ]
 
@@ -4860,7 +4780,6 @@ version = "0.11.4"
 dependencies = [
  "arrayref",
  "bytemuck",
- "strict-num",
 ]
 
 [[package]]
@@ -5489,19 +5408,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 
 [[package]]
-name = "stacker"
-version = "0.1.25"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "707f49d46706bacf8a2b00d51dace3f9de527c13eec3778f570c411f89e69967"
-dependencies = [
- "cc",
- "cfg-if",
- "libc",
- "psm",
- "windows-sys 0.61.2",
-]
-
-[[package]]
 name = "static_assertions"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5512,9 +5418,6 @@ name = "strict-num"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6637bab7722d379c8b41ba849228d680cc12d0a45ba1fa2b48f2a30577a06731"
-dependencies = [
- "float-cmp",
-]
 
 [[package]]
 name = "strum"
@@ -6543,14 +6446,11 @@ dependencies = [
  "bitflags 2.13.2",
  "bytemuck",
  "cfg-if",
- "cfg_aliases",
  "hashbrown",
  "js-sys",
  "log",
  "naga",
- "parking_lot",
  "portable-atomic",
- "profiling",
  "raw-window-handle",
  "smallvec",
  "static_assertions",
@@ -6945,7 +6845,6 @@ dependencies = [
  "block2",
  "bytemuck",
  "calloop",
- "cfg_aliases",
  "concurrent-queue",
  "cursor-icon",
  "dispatch2",

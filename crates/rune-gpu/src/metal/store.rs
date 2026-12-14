@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 #[cfg(debug_assertions)]
 use objc2_metal::MTLResource;
-use parking_lot::Mutex;
+use rune_core::sync::Mutex;
 
 use super::Shared;
 use super::resource::BufferRaw;
@@ -313,7 +313,7 @@ impl Store {
         let held = slots.writes;
         let Some(old) = slots.current.replace(next) else { unreachable!("checked above") };
         slots.spares.push_back((old, held));
-        if slots.spares.len() > SPARES { slots.spares.pop_front(); }
+        let evicted = if slots.spares.len() > SPARES { slots.spares.pop_front() } else { None };
         slots.last_swap = Some(Instant::now());
         let register = !slots.registered;
         if register { slots.registered = true; }
@@ -323,6 +323,7 @@ impl Store {
         // cannot resolve the old storage under the new counter or miss the new allocation.
         SWAPS.fetch_add(1, Ordering::Release);
         drop(slots);
+        drop(evicted);
         if register { shared.register_spare_store(self); }
         true
     }
@@ -363,8 +364,12 @@ impl Store {
                 true
             }
         };
-        // Drop Metal buffer allocations outside the store lock.
-        drop(dropped);
+        // Drop idle Metal buffer allocations outside the store lock inside an autoreleasepool;
+        // each spare had `Arc::strong_count == 1` (zero in-flight command buffers), so
+        // `BufferRaw::drop` marks it `MTLPurgeableState::Empty` right before `objc_release`.
+        if !dropped.is_empty() {
+            objc2::rc::autoreleasepool(|_| drop(dropped));
+        }
         keep_registered
     }
 

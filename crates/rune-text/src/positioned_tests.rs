@@ -605,3 +605,183 @@ fn bench_5000_char_page_perf() {
         hit_med_ns,
     );
 }
+
+#[test]
+fn rtl_positioned_text_caret_hit_blank_line_and_a11y_chunks() {
+    // Line 0: "שלום\n" right-to-left at x=[90, 80, 70, 60], width 10, y=20..34.
+    // Line 1: "\n" (blank line inheriting RTL, anchored at right edge x=100).
+    // Line 2: "עולם" right-to-left at x=[90, 80, 70, 60], width 10, y=54..68.
+    let text = "שלום\n\nעולם";
+    let rects = vec![
+        [90.0, 20.0, 10.0, 14.0], // ש (0..2)
+        [80.0, 20.0, 10.0, 14.0], // ל (2..4)
+        [70.0, 20.0, 10.0, 14.0], // ו (4..6)
+        [60.0, 20.0, 10.0, 14.0], // ם (6..8)
+        [0.0; 4],                 // \n (8..9)
+        [0.0; 4],                 // \n (9..10)
+        [90.0, 54.0, 10.0, 14.0], // ע (10..12)
+        [80.0, 54.0, 10.0, 14.0], // ו (12..14)
+        [70.0, 54.0, 10.0, 14.0], // ל (14..16)
+        [60.0, 54.0, 10.0, 14.0], // ם (16..18)
+    ];
+    let pt = PositionedText::new(text, rects);
+
+    // Carets advance right-to-left across logical bytes of line 0.
+    assert_eq!(pt.caret(0), Some([100.0, 20.0, 0.0, 14.0]));
+    assert_eq!(pt.caret(2), Some([90.0, 20.0, 0.0, 14.0]));
+    assert_eq!(pt.caret(4), Some([80.0, 20.0, 0.0, 14.0]));
+    assert_eq!(pt.caret(6), Some([70.0, 20.0, 0.0, 14.0]));
+    assert_eq!(pt.caret(8), Some([60.0, 20.0, 0.0, 14.0]));
+    // Blank line between RTL lines anchors at the right edge (x1 = 100.0).
+    assert_eq!(pt.caret(9), Some([100.0, 34.0, 0.0, 14.0]));
+    assert_eq!(pt.caret(10), Some([100.0, 54.0, 0.0, 14.0]));
+    assert_eq!(pt.caret(18), Some([60.0, 54.0, 0.0, 14.0]));
+
+    // Exact char hit-testing splits glyphs right=leading, left=trailing.
+    assert_eq!(pt.hit(98.0, 27.0), (0, Some(0)));
+    assert_eq!(pt.hit(92.0, 27.0), (2, Some(0)));
+    assert_eq!(pt.hit(68.0, 27.0), (6, Some(6)));
+    assert_eq!(pt.hit(62.0, 27.0), (8, Some(6)));
+
+    // Outside line bounds (hit_on_line): right of x1 -> logical start, left of x0 -> logical end.
+    assert_eq!(pt.hit(130.0, 27.0), (0, None));
+    assert_eq!(pt.hit(20.0, 27.0), (8, Some(6)));
+
+    // Vertical movement preserves right-edge goal_x across RTL lines.
+    assert_eq!(pt.move_line_strict(0, true, None), Some((9, 100.0)));
+    assert_eq!(pt.move_line_strict(9, true, Some(100.0)), Some((10, 100.0)));
+    assert_eq!(pt.move_line_strict(18, false, None), Some((9, 60.0)));
+    assert_eq!(pt.move_line_strict(9, false, Some(60.0)), Some((8, 60.0)));
+
+    // AccessKit chunks carry `rtl: true` and monotonic right-relative character positions.
+    let chunks: Vec<PositionedA11yChunk> = pt.a11y_lines().collect();
+    assert_eq!(chunks.len(), 3);
+    assert!(chunks[0].rtl);
+    assert_eq!(chunks[0].rect, [60.0, 20.0, 40.0, 14.0]);
+    assert_eq!(chunks[0].positions, vec![0.0, 10.0, 20.0, 30.0, 40.0]);
+    assert_eq!(chunks[0].widths, vec![10.0, 10.0, 10.0, 10.0, 0.0]);
+    assert!(chunks[1].rtl);
+    assert_eq!(chunks[1].rect[0], 100.0);
+    assert!(chunks[2].rtl);
+    assert_eq!(chunks[2].positions, vec![0.0, 10.0, 20.0, 30.0]);
+}
+
+#[test]
+fn rtl_single_char_and_arabic_ligature_subdivide_right_to_left() {
+    // Single-character RTL line falls back to first-strong direction detection.
+    let single = PositionedText::new("ש", vec![[50.0, 10.0, 10.0, 14.0]]);
+    assert_eq!(single.caret(0), Some([60.0, 10.0, 0.0, 14.0]));
+    assert_eq!(single.caret(2), Some([50.0, 10.0, 0.0, 14.0]));
+    assert_eq!(single.hit(58.0, 17.0), (0, Some(0)));
+    assert_eq!(single.hit(52.0, 17.0), (2, Some(0)));
+    assert_eq!(single.hit(80.0, 17.0), (0, None));
+    assert_eq!(single.hit(20.0, 17.0), (2, Some(0)));
+    let single_chunks: Vec<PositionedA11yChunk> = single.a11y_lines().collect();
+    assert_eq!(single_chunks.len(), 1);
+    assert!(single_chunks[0].rtl);
+    assert_eq!(single_chunks[0].positions, vec![0.0]);
+    assert_eq!(single_chunks[0].widths, vec![10.0]);
+
+    // Arabic Lam-Alef ligature ("لا") sharing one box [40..56] subdivides right-to-left:
+    // 'ل' (0..2) takes the right half [48..56], 'ا' (2..4) takes the left half [40..48].
+    let lig = PositionedText::new("لا", vec![[40.0, 20.0, 16.0, 14.0]; 2]);
+    assert_eq!(lig.caret(0), Some([56.0, 20.0, 0.0, 14.0]));
+    assert_eq!(lig.caret(2), Some([48.0, 20.0, 0.0, 14.0]));
+    assert_eq!(lig.caret(4), Some([40.0, 20.0, 0.0, 14.0]));
+    assert_eq!(lig.hit(54.0, 27.0), (0, Some(0)));
+    assert_eq!(lig.hit(50.0, 27.0), (2, Some(0)));
+    assert_eq!(lig.hit(46.0, 27.0), (2, Some(2)));
+    assert_eq!(lig.hit(42.0, 27.0), (4, Some(2)));
+    let lig_chunks: Vec<PositionedA11yChunk> = lig.a11y_lines().collect();
+    assert_eq!(lig_chunks.len(), 1);
+    assert!(lig_chunks[0].rtl);
+    assert_eq!(lig_chunks[0].rect, [40.0, 20.0, 16.0, 14.0]);
+    assert_eq!(lig_chunks[0].positions, vec![0.0, 8.0]);
+    assert_eq!(lig_chunks[0].widths, vec![8.0, 8.0]);
+}
+
+#[test]
+fn mixed_bidi_positioned_text_splits_a11y_runs_and_preserves_ltr_digit_geometry() {
+    // Mixed RTL + LTR digits "אב12": Hebrew RTL at [30..40], [20..30]; digits LTR at [0..10], [10..20].
+    let pt = PositionedText::new(
+        "אב12",
+        vec![
+            [30.0, 20.0, 10.0, 14.0], // א (0..2)
+            [20.0, 20.0, 10.0, 14.0], // ב (2..4)
+            [0.0, 20.0, 10.0, 14.0],  // 1 (4..5)
+            [10.0, 20.0, 10.0, 14.0], // 2 (5..6)
+        ],
+    );
+
+    // AccessKit chunks split into two monotonic directional runs on line 0.
+    let chunks: Vec<PositionedA11yChunk> = pt.a11y_lines().collect();
+    assert_eq!(chunks.len(), 2);
+    assert_eq!((chunks[0].line_idx, chunks[0].range.clone(), chunks[0].rtl, chunks[0].continues_line), (0, 0..4, true, false));
+    assert_eq!(chunks[0].rect, [20.0, 20.0, 20.0, 14.0]);
+    assert_eq!(chunks[0].positions, vec![0.0, 10.0]);
+    assert_eq!(chunks[0].widths, vec![10.0, 10.0]);
+    assert_eq!((chunks[1].line_idx, chunks[1].range.clone(), chunks[1].rtl, chunks[1].continues_line), (0, 4..6, false, true));
+    assert_eq!(chunks[1].rect, [0.0, 20.0, 20.0, 14.0]);
+    assert_eq!(chunks[1].positions, vec![0.0, 10.0]);
+    assert_eq!(chunks[1].widths, vec![10.0, 10.0]);
+
+    // Carets follow RTL across "אב" (40 -> 30) and LTR across "12" (0 -> 10 -> 20).
+    assert_eq!(pt.caret(0), Some([40.0, 20.0, 0.0, 14.0]));
+    assert_eq!(pt.caret(2), Some([30.0, 20.0, 0.0, 14.0]));
+    assert_eq!(pt.caret(4), Some([0.0, 20.0, 0.0, 14.0]));
+    assert_eq!(pt.caret(5), Some([10.0, 20.0, 0.0, 14.0]));
+    assert_eq!(pt.caret(6), Some([20.0, 20.0, 0.0, 14.0]));
+
+    // Hit-testing splits Hebrew right=leading/left=trailing and digits left=leading/right=trailing
+    // both on exact-char hits and vertical-fallback `hit_on_line` hits.
+    assert_eq!(pt.hit(38.0, 27.0), (0, Some(0)));
+    assert_eq!(pt.hit(32.0, 27.0), (2, Some(0)));
+    assert_eq!(pt.hit(28.0, 27.0), (2, Some(2)));
+    assert_eq!(pt.hit(22.0, 27.0), (4, Some(2)));
+    assert_eq!(pt.hit(2.0, 27.0), (4, Some(4)));
+    assert_eq!(pt.hit(8.0, 27.0), (5, Some(4)));
+    assert_eq!(pt.hit(12.0, 27.0), (5, Some(5)));
+    assert_eq!(pt.hit(18.0, 27.0), (6, Some(5)));
+    assert_eq!(pt.hit(2.0, 10.0), (4, Some(4)));
+    assert_eq!(pt.hit(8.0, 10.0), (5, Some(4)));
+
+    // Outer edge hits resolve from the visually leftmost ('1' LTR -> byte 4) and visually
+    // rightmost ('א' RTL -> byte 0) character's own run direction.
+    assert_eq!(pt.hit(-10.0, 27.0), (4, None));
+    assert_eq!(pt.hit(60.0, 27.0), (0, None));
+}
+
+#[test]
+fn mixed_bidi_positioned_text_splits_monotonic_a11y_chunks_across_zero_area_space() {
+    // "אב12 34": RTL "אב" at [60, 50], LTR "12" at [30, 40], zero-area space, LTR "34" at [0, 10].
+    let pt = PositionedText::new(
+        "אב12 34",
+        vec![
+            [60.0, 20.0, 10.0, 14.0], // א (0..2)
+            [50.0, 20.0, 10.0, 14.0], // ב (2..4)
+            [30.0, 20.0, 10.0, 14.0], // 1 (4..5)
+            [40.0, 20.0, 10.0, 14.0], // 2 (5..6)
+            [0.0; 4],                 // ' ' (6..7)
+            [0.0, 20.0, 10.0, 14.0],  // 3 (7..8)
+            [10.0, 20.0, 10.0, 14.0], // 4 (8..9)
+        ],
+    );
+
+    let chunks: Vec<PositionedA11yChunk> = pt.a11y_lines().collect();
+    assert_eq!(chunks.len(), 3);
+    assert_eq!((chunks[0].range.clone(), chunks[0].rtl, chunks[0].continues_line), (0..4, true, false));
+    assert_eq!(chunks[0].positions, vec![0.0, 10.0]);
+    assert_eq!((chunks[1].range.clone(), chunks[1].rtl, chunks[1].continues_line), (4..7, false, true));
+    assert_eq!(chunks[1].positions, vec![0.0, 10.0, 20.0]);
+    assert_eq!((chunks[2].range.clone(), chunks[2].rtl, chunks[2].continues_line), (7..9, false, true));
+    assert_eq!(chunks[2].positions, vec![0.0, 10.0]);
+
+    for chunk in &chunks {
+        assert!(
+            chunk.positions.windows(2).all(|w| w[0] <= w[1]),
+            "chunk {:?} positions must be non-decreasing: {:?}",
+            chunk.range,
+            chunk.positions,
+        );
+    }
+}

@@ -189,24 +189,32 @@ impl Measurement<'_> {
         &mut self,
         mut include: impl FnMut(&str) -> bool,
     ) {
-        for (path, v) in self.virtuals.iter_mut() {
-            if !include(path) {
-                continue;
-            }
-            let scroll_idx = self.path_ids.get(v.scroll_path.as_str())
-                .and_then(|id| self.node_index.get(id))
-                .copied()
-                .filter(|&i| self.nodes.get(i).is_some_and(|n| n.path == v.scroll_path))
-                .or_else(|| self.nodes.iter().position(|n| n.path == v.scroll_path));
-            let list_idx = self.path_ids.get(path.as_str())
-                .and_then(|id| self.node_index.get(id))
-                .copied()
-                .filter(|&i| self.nodes.get(i).is_some_and(|n| n.path == *path && n.virtual_list()))
-                .or_else(|| self.nodes.iter().position(|n| n.path == *path && n.virtual_list()));
-            let scroll = scroll_idx.and_then(|si| self.scrolls.get(&self.nodes[si].id));
-            let sticky = || scroll_idx.and_then(|si| self.nodes[si].scroll).is_some_and(|s| s.stick_bottom);
-            let held = if v.horizontal { false } else { scroll.map_or_else(sticky, |s| s.pinned()) };
-            let raw = if v.horizontal { scroll.map_or(0.0, |s| s.x.offset) } else { scroll.map_or(0.0, |s| s.offset) };
+        // Anchor outer lists before nested ones so nested lists observe their ancestors' anchors.
+        let mut paths: Vec<String> = self.virtuals.keys().filter(|p| include(p)).cloned().collect();
+        if paths.len() > 1 {
+            paths.sort_unstable_by_key(String::len);
+        }
+        for path in paths {
+            let (scroll_idx, list_idx, held, raw) = {
+                let Some(v) = self.virtuals.get(path.as_str()) else { continue };
+                let scroll_idx = self.path_ids.get(v.scroll_path.as_str())
+                    .and_then(|id| self.node_index.get(id))
+                    .copied()
+                    .filter(|&i| self.nodes.get(i).is_some_and(|n| n.path == v.scroll_path))
+                    .or_else(|| self.nodes.iter().position(|n| n.path == v.scroll_path));
+                let list_idx = self.path_ids.get(path.as_str())
+                    .and_then(|id| self.node_index.get(id))
+                    .copied()
+                    .filter(|&i| self.nodes.get(i).is_some_and(|n| n.path == path && n.virtual_list()))
+                    .or_else(|| self.nodes.iter().position(|n| n.path == path && n.virtual_list()));
+                let scroll = scroll_idx.and_then(|si| self.scrolls.get(&self.nodes[si].id));
+                let sticky = || scroll_idx.and_then(|si| self.nodes[si].scroll).is_some_and(|s| s.stick_bottom);
+                let held = if v.horizontal { false } else { scroll.map_or_else(sticky, |s| s.pinned()) };
+                let raw = if v.horizontal { scroll.map_or(0.0, |s| s.x.offset) } else { scroll.map_or(0.0, |s| s.offset) };
+                (scroll_idx, list_idx, held, raw)
+            };
+            let can_anchor = crate::runtime::commit::measure::virtuals::nested_anchor::list_may_own_anchor(self.virtuals, &path, true, raw);
+            let Some(v) = self.virtuals.get_mut(path.as_str()) else { continue };
             let (offset, pinned) = match (list_idx, scroll_idx) {
                 (Some(li), Some(si)) => virtual_list::enclosing_growth::locate_in_tree(
                     self.nodes, li, si, self.motion, v, raw, held,
@@ -214,8 +222,12 @@ impl Measurement<'_> {
                 ),
                 _ => v.locate(raw, held),
             };
-            v.anchor = if held || pinned || v.passed() || v.no_anchor { None } else { v.first_visible(offset.min(v.max_offset()), |_| true) };
-            if held {
+            v.anchor = if held || pinned || v.passed() || v.no_anchor || !can_anchor {
+                None
+            } else {
+                v.first_visible(offset.min(v.camera_max_offset()), |_| true)
+            };
+            if held || !can_anchor {
                 v.anchor_offset = None;
             }
         }

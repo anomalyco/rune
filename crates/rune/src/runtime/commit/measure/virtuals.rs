@@ -3,6 +3,7 @@
 use super::*;
 
 mod keeps;
+pub(in crate::runtime::commit) mod nested_anchor;
 pub(in crate::runtime) mod resize_proportion;
 mod scroll_ctx;
 mod window;
@@ -48,17 +49,15 @@ impl Measurement<'_> {
             commits: self.commits,
             reduced_motion: self.reduced_motion,
             viewport: self.viewport,
+            scrollport_ends: HashMap::default(),
         };
         if virtuals.len() == 1 {
-            let Some((path, v)) = virtuals.iter_mut().next() else { return false };
-            let path = path.as_str();
-            if !include(path) {
-                return false;
-            }
-            let Some(ci) = node_at(ctx.path_ids, ctx.node_index, nodes, path, |n| n.virtual_list()) else {
-                return false;
-            };
-            return !nodes[ci].hidden() && measure_one_virtual(&mut ctx, v, path, ci);
+            let Some(path) = virtuals.keys().next() else { return false };
+            if !include(path.as_str()) { return false; }
+            let Some(ci) = node_at(ctx.path_ids, ctx.node_index, nodes, path.as_str(), |n| n.virtual_list()) else { return false };
+            if nodes[ci].hidden() { return false; }
+            let path = path.clone();
+            return measure_one_virtual(&mut ctx, virtuals, path.as_str(), ci);
         }
         let mut retry = false;
         // Measure outer lists before inner ones in ascending `ci` pre-order so an outer list
@@ -75,8 +74,7 @@ impl Measurement<'_> {
             ordered.sort_unstable_by_key(|(ci, _)| *ci);
         }
         for (ci, path) in ordered {
-            let Some(v) = virtuals.get_mut(path.as_str()) else { continue };
-            retry |= measure_one_virtual(&mut ctx, v, path.as_str(), ci);
+            retry |= measure_one_virtual(&mut ctx, virtuals, path.as_str(), ci);
         }
         retry
     }
@@ -512,16 +510,19 @@ struct MeasureVirtualCtx<'a, 'b> {
     commits: u64,
     reduced_motion: bool,
     viewport: (f32, f32),
+    scrollport_ends: HashMap<(usize, bool), f64>,
 }
 
 fn measure_one_virtual(
     ctx: &mut MeasureVirtualCtx<'_, '_>,
-    v: &mut crate::el::virtual_list::VirtualList,
+    virtuals: &mut HashMap<String, crate::el::virtual_list::VirtualList>,
     path: &str,
     ci: usize,
 ) -> bool {
     let nodes = ctx.nodes;
     let mut retry = false;
+    let (horizontal, sole_scroll_child, nested, si) = {
+        let Some(v) = virtuals.get_mut(path) else { return false };
     if v.is_grid() {
         let skip_grid_measure = ctx.splice_undo.is_none()
             && !v.keys.is_empty()
@@ -585,32 +586,34 @@ fn measure_one_virtual(
             }
         }
     }
-    if let Some(env) = ctx.park_env {
-        v.note_measured_layout(if v.horizontal { nodes[ci].local.h } else { nodes[ci].local.w }, env);
-    }
-    let Some(si) = node_at(ctx.path_ids, ctx.node_index, nodes, &v.scroll_path, |_| true) else {
-        return retry;
+        if let Some(env) = ctx.park_env {
+            v.note_measured_layout(if v.horizontal { nodes[ci].local.h } else { nodes[ci].local.w }, env);
+        }
+        let Some(si) = node_at(ctx.path_ids, ctx.node_index, nodes, &v.scroll_path, |_| true) else { return retry };
+        if nodes[si].hidden() { return retry; }
+        (v.horizontal, v.sole_scroll_child, v.nested, si)
     };
-    if nodes[si].hidden() {
-        return retry;
-    }
     let scroll = &nodes[si];
     let Some(scroll_spec) = scroll.scroll else { return retry };
-    let (vp_ext, c_pos, s_pos, c_ext) = if v.horizontal {
+    let (vp_ext, c_pos, s_pos, c_ext) = if horizontal {
         (scroll.local.w, nodes[ci].target[0], scroll.target[0], nodes[ci].local.w)
     } else {
         (scroll.local.h, nodes[ci].target[1], scroll.target[1], nodes[ci].local.h)
     };
+    let origin_above = if horizontal { 0.0 } else { virtual_layout_origin_between_in(nodes, virtuals, ci, Some(si)) };
+    let top = (f64::from(c_pos - s_pos) + origin_above).max(0.0);
+    let tail = if !sole_scroll_child {
+        let end = nested_anchor::scrollport_logical_end(&mut ctx.scrollport_ends, nodes, virtuals, si, horizontal);
+        let self_omitted = if horizontal { 0.0 } else { virtual_omitted_under_in(nodes, virtuals, ci, &scroll.path) };
+        (end - (f64::from(c_pos) + origin_above + f64::from(c_ext) + self_omitted)).max(0.0)
+    } else { 0.0 };
+    let raw_off = ctx.scrolls.get(&scroll.id).map_or(0.0, |s| if horizontal { s.x.offset } else { s.offset });
+    let can_anchor = !nested || nested_anchor::may_own_anchor(virtuals, path, true, &scroll.path, horizontal, top, true, raw_off);
+    let v = virtuals.get_mut(path).expect("virtual list");
     v.viewport = vp_ext;
-    v.top = (c_pos - s_pos).max(0.0);
-    v.tail = if !v.sole_scroll_child {
-        let end = children(nodes, si)
-            .map(|c| if v.horizontal { nodes[c].target[0] + nodes[c].local.w } else { nodes[c].target[1] + nodes[c].local.h })
-            .fold(0.0f32, f32::max);
-        (end - c_pos - c_ext).max(0.0)
-    } else {
-        0.0
-    };
+    v.top = top;
+    v.tail = tail;
+    if !can_anchor { v.anchor = None; v.anchor_offset = None; }
     let sticky = !v.horizontal && scroll_spec.stick_bottom;
     let kept = ctx.scroll_requests.keeps().any(|k| k.viewport == v.scroll_path);
     let held = !v.horizontal && sticky && (ctx.pin_bottom || (!kept && ctx.scrolls.get(&scroll.id).is_none_or(|s| s.pinned())));
@@ -778,7 +781,7 @@ fn measure_grid_children_fallback<'a>(
 
 /// The direct children of `nodes[p]`, in order, found inside its subtree: the nodes after it
 /// whose parent is it or comes after it. A measured tree is in tree order, exits not yet added.
-fn children(nodes: &[Node], p: usize) -> impl Iterator<Item = usize> + Clone + '_ {
+pub(super) fn children(nodes: &[Node], p: usize) -> impl Iterator<Item = usize> + Clone + '_ {
     let found = (p + 1..nodes.len()).take_while(move |&j| nodes[j].parent() >= Some(p)).filter(move |&j| nodes[j].parent() == Some(p));
     #[cfg(test)]
     assert!(found.clone().eq((0..nodes.len()).filter(|&j| nodes[j].parent() == Some(p))), "node {p}'s children lie outside its subtree");

@@ -179,7 +179,7 @@ impl RuntimeCore {
 
     /// Whether layout callbacks, a drawn-rect live write, or a pending commit/relayout are
     /// waiting for another pass. Used by headless `--settle` to stop early once layout settles.
-    #[cfg(any(feature = "tooling", feature = "devtools", debug_assertions, test))]
+    #[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
     pub(crate) fn layout_settle_pending(&self) -> bool {
         self.needs_commit()
             || self.commit.relayout
@@ -208,7 +208,7 @@ impl RuntimeCore {
 
     /// Runs up to `max_passes` zero-dt passes while [`Self::layout_settle_pending`] holds,
     /// returning the passes run and the latest animating flag.
-    #[cfg(any(feature = "tooling", feature = "devtools", debug_assertions, test))]
+    #[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
     pub(crate) fn settle_layout_passes(
         &mut self,
         app: &mut dyn AppDriver,
@@ -279,13 +279,31 @@ impl RuntimeCore {
             .is_some_and(|reads| reads.has_tracked() && reads.hold())
     }
 
+    /// Invalidates retained text/paint caches alongside commit dirty state so a mid-frame or
+    /// post-paint glyph atlas eviction rebuilds fresh glyph quads on the next frame.
+    pub(crate) fn invalidate_rendered_text(&mut self) {
+        self.paint.keep.cycles.bump_paint();
+        self.paint.keep.invalidate();
+        self.paint.fast.invalidate_idle();
+        self.invalidate();
+    }
+
     /// Invalidates the text atlas for a recreated renderer/surface, also invalidating cached
-    /// runtime instances when GPU-backed outlines had to reset.
+    /// runtime instances and retained paint caches when the atlas or GPU-backed outlines reset.
     pub(crate) fn invalidate_text_atlas(&mut self) {
-        let outlines_before = self.text.atlas.outlines.generation();
+        let before = (
+            self.text.atlas.clock(),
+            self.text.atlas.outlines.generation(),
+            self.text.atlas.resets(),
+        );
         self.text.atlas.invalidate();
-        if self.text.atlas.outlines.generation() != outlines_before {
-            self.invalidate();
+        if (
+            self.text.atlas.clock(),
+            self.text.atlas.outlines.generation(),
+            self.text.atlas.resets(),
+        ) != before
+        {
+            self.invalidate_rendered_text();
         }
     }
 

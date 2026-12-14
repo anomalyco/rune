@@ -19,7 +19,7 @@ mod page;
 mod snapshot;
 #[cfg(any(test, feature = "devtools"))]
 pub(crate) use page::page;
-#[cfg(any(feature = "tooling", feature = "devtools", debug_assertions, test))]
+#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
 pub(crate) use page::page_with_count;
 pub(crate) use page::page_with_limit;
 pub use snapshot::{
@@ -29,7 +29,7 @@ pub use snapshot::{
 pub(crate) use snapshot::{BODY_MARK, CSS_MARK};
 #[cfg(test)]
 pub(crate) use snapshot::static_html_snapshot_hook_registered;
-#[cfg(any(feature = "tooling", feature = "devtools", debug_assertions, test))]
+#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
 pub(crate) use snapshot::fill_template;
 pub(crate) use snapshot::{
     StaticHtmlReadFn, dispatch_static_html_snapshot, register_static_html_snapshot,

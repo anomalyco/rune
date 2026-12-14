@@ -8,7 +8,7 @@ mod node_pack;
 mod tables;
 mod tree_state;
 
-pub(crate) use flags::NodeFlags;
+pub(crate) use flags::{NodeFlags, NodeLayoutFlags};
 pub(crate) use node_cold::{NodeCold, NodeRare};
 pub(crate) use node_pack::{NodeColdSlot, NodeKey, NodePath, NodeText, ParentIdx};
 pub(crate) use rune_present::timing::fast_paths::CrossBoundaryCounts;
@@ -78,6 +78,8 @@ pub(crate) struct Node {
     /// Per-tree table index for padding + border inset (`0` = `[0.0; 4]`, `255` =
     /// `NodeRare::inset_overflow`).
     pub(super) inset_idx: u8,
+    /// Bit-packed layout-axis metadata captured from Taffy's `CompactStyle` (`NodeLayoutFlags`).
+    pub(super) layout_flags: NodeLayoutFlags,
 }
 
 // Keep `Node` packed at 144 bytes on 64-bit (down from 160 B, saving 16 B per node across
@@ -567,7 +569,12 @@ impl Stack {
             if *id == target_id {
                 return Some(y);
             }
-            y += f64::from(g.h) + f64::from(mb);
+            let nested = if self.nested_deficits.is_empty() {
+                0.0
+            } else {
+                self.nested_deficits.get(id).copied().unwrap_or(0.0)
+            };
+            y += (f64::from(g.h) - nested).max(0.0) + f64::from(mb);
         }
         None
     }

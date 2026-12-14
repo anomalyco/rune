@@ -12,12 +12,10 @@ use std::sync::atomic::{AtomicIsize, Ordering};
 use objc2_foundation::NSRange;
 #[cfg(debug_assertions)]
 use objc2_foundation::NSString;
-#[cfg(debug_assertions)]
-use objc2_metal::MTLResource;
 use objc2_metal::{
-    MTLBuffer, MTLCompareFunction, MTLDevice, MTLPixelFormat, MTLResourceOptions, MTLSamplerAddressMode, MTLSamplerBorderColor,
-    MTLSamplerDescriptor, MTLSamplerMinMagFilter, MTLSamplerMipFilter, MTLSamplerState, MTLStorageMode, MTLTexture, MTLTextureDescriptor,
-    MTLTextureType, MTLTextureUsage,
+    MTLBuffer, MTLCompareFunction, MTLDevice, MTLPixelFormat, MTLPurgeableState, MTLResource, MTLResourceOptions, MTLSamplerAddressMode,
+    MTLSamplerBorderColor, MTLSamplerDescriptor, MTLSamplerMinMagFilter, MTLSamplerMipFilter, MTLSamplerState, MTLStorageMode, MTLTexture,
+    MTLTextureDescriptor, MTLTextureType, MTLTextureUsage,
 };
 use wgpu::custom::*;
 
@@ -135,7 +133,18 @@ pub(crate) struct MetalSampler {
     pub(super) raw: Arc<SamplerRaw>,
 }
 
-send_sync!(BufferRaw, MappedRange, TextureRaw, ViewRaw, SamplerRaw);
+/// Marks an owned Metal texture `MTLPurgeableState::Empty` before final `objc_release` once all
+/// `TextureRaw`/`ViewRaw`/`GroupRaw`/retired-`Keep` owners drop and `uses` confirms zero GPU work.
+struct OwnedTexturePurgeGuard { raw: Obj<dyn MTLTexture>, uses: Option<Arc<TextureUses>> }
+impl Drop for OwnedTexturePurgeGuard {
+    fn drop(&mut self) {
+        if self.uses.as_ref().is_none_or(|u| u.active() == 0) {
+            let _ = MTLResource::setPurgeableState(&*self.raw, MTLPurgeableState::Empty);
+        }
+    }
+}
+
+send_sync!(BufferRaw, MappedRange, TextureRaw, ViewRaw, SamplerRaw, OwnedTexturePurgeGuard);
 debug_stub!(MetalBuffer, MappedRange, MetalTexture, MetalView, MetalSampler);
 
 /// Counts one live resource of a kind, for `Device::get_internal_counters`, until dropped.
@@ -154,7 +163,10 @@ impl Drop for Live {
 }
 
 impl Drop for BufferRaw {
-    fn drop(&mut self) { self.live.fetch_sub(1, Ordering::Relaxed); }
+    fn drop(&mut self) {
+        let _ = MTLResource::setPurgeableState(&*self.raw, MTLPurgeableState::Empty);
+        self.live.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 impl BufferRaw {
@@ -202,6 +214,7 @@ impl BufferRaw {
     }
 
     /// Reads a native-endian `u32` at `offset` from shared storage after GPU completion.
+    #[cfg(feature = "metal-ray-query")]
     pub(super) fn read_u32(&self, offset: u64) -> u32 {
         assert!(self.fits(offset, 4), "a read past the end of a buffer");
         let mut bytes = [0u8; 4];
@@ -431,27 +444,29 @@ impl MetalTexture {
         let raw_type = descriptor_texture_type(desc.dimension, layers, sample_count);
         let Some((mtl, is_shared)) = device_texture(shared, desc, mtl_format, layers, raw_type, sample_count) else {
             let name = desc.label.unwrap_or("texture");
-            shared.report(
-                wgpu::ErrorFilter::OutOfMemory,
-                format!(
-                    "{name}: Metal could not allocate {}x{}x{} {:?} texture",
-                    desc.size.width, desc.size.height, desc.size.depth_or_array_layers, desc.format,
-                ),
-            );
+            shared.report(wgpu::ErrorFilter::OutOfMemory, format!(
+                "{name}: Metal could not allocate {}x{}x{} {:?} texture",
+                desc.size.width, desc.size.height, desc.size.depth_or_array_layers, desc.format,
+            ));
             return Self::invalid(shared, desc);
         };
+        Self::owned(shared, mtl, is_shared, desc, mtl_format, layers, raw_type, sample_count)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn owned(
+        shared: &Arc<Shared>, mtl: Obj<dyn MTLTexture>, is_shared: bool, desc: &wgpu::TextureDescriptor<'_>,
+        mtl_format: MTLPixelFormat, layers: u32, raw_type: MTLTextureType, sample_count: u32,
+    ) -> Self {
         let size = texture_extent(&mtl, desc.dimension, layers);
         let uses = (is_shared && desc.usage.contains(wgpu::TextureUsages::COPY_DST)).then(|| Arc::new(TextureUses::new()));
-        let lazy_init = if is_shared || lazy_clear_texture(desc, is_shared) {
-            Some(LazyInit::new(desc.mip_level_count, layers))
-        } else {
-            None
-        };
+        let lazy_init = (is_shared || lazy_clear_texture(desc, is_shared)).then(|| LazyInit::new(desc.mip_level_count, layers));
+        let owner: Owner = Arc::new(OwnedTexturePurgeGuard { raw: mtl.clone(), uses: uses.clone() });
         let raw = TextureRaw { raw: Some(mtl), size, format: desc.format, mtl_format, dimension: desc.dimension, raw_type, sample_count, layers,
             mips: desc.mip_level_count, usage: desc.usage, drawable: false, shared_storage: is_shared, uses, lazy_init,
             #[cfg(test)]
             zero_count: AtomicU64::new(0),
-            owner: None, live: Some(Live::new(&shared.textures)) };
+            owner: Some(owner), live: Some(Live::new(&shared.textures)) };
         MetalTexture { raw: Arc::new(raw), shared: Some(shared.clone()) }
     }
 
@@ -473,19 +488,7 @@ impl MetalTexture {
         let layers = desc.size.depth_or_array_layers.max(1);
         let raw_type = descriptor_texture_type(desc.dimension, layers, 1);
         let (mtl, is_shared) = device_texture(shared, desc, mtl_format, layers, raw_type, 1)?;
-        let size = texture_extent(&mtl, desc.dimension, layers);
-        let uses = (is_shared && desc.usage.contains(wgpu::TextureUsages::COPY_DST)).then(|| Arc::new(TextureUses::new()));
-        let lazy_init = if is_shared || lazy_clear_texture(desc, is_shared) {
-            Some(LazyInit::new(desc.mip_level_count, layers))
-        } else {
-            None
-        };
-        let raw = TextureRaw { raw: Some(mtl), size, format: desc.format, mtl_format, dimension: desc.dimension, raw_type, sample_count: 1, layers,
-            mips: desc.mip_level_count, usage: desc.usage, drawable: false, shared_storage: is_shared, uses, lazy_init,
-            #[cfg(test)]
-            zero_count: AtomicU64::new(0),
-            owner: None, live: Some(Live::new(&shared.textures)) };
-        Some(MetalTexture { raw: Arc::new(raw), shared: Some(shared.clone()) })
+        Some(Self::owned(shared, mtl, is_shared, desc, mtl_format, layers, raw_type, 1))
     }
 
     /// An invalid texture placeholder when Metal refused allocation (or zero-fill buffer creation).
@@ -548,11 +551,12 @@ impl MetalTexture {
         let mtl = shared.device.newTextureWithDescriptor(&d).expect("shared test texture");
         let size = texture_extent(&mtl, desc.dimension, layers);
         let uses = desc.usage.contains(wgpu::TextureUsages::COPY_DST).then(|| Arc::new(TextureUses::new()));
+        let owner: Owner = Arc::new(OwnedTexturePurgeGuard { raw: mtl.clone(), uses: uses.clone() });
         let raw = TextureRaw {
             raw: Some(mtl), size, format: desc.format, mtl_format, dimension: desc.dimension, raw_type, sample_count: 1, layers,
             mips: desc.mip_level_count, usage: desc.usage, drawable: false, shared_storage: true, uses,
             lazy_init: Some(LazyInit::new(desc.mip_level_count, layers)), zero_count: AtomicU64::new(0),
-            owner: None, live: Some(Live::new(&shared.textures)),
+            owner: Some(owner), live: Some(Live::new(&shared.textures)),
         };
         wgpu::Texture::from_custom(MetalTexture { raw: Arc::new(raw), shared: Some(shared.clone()) }, desc)
     }

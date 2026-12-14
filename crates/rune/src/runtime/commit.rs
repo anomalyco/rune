@@ -693,15 +693,27 @@ impl RuntimeCore {
     }
 
     /// Settles `measured`'s layout reads, then re-measures (up to 4 times) while a requested
-    /// focus moves into a node the last pass hadn't mounted.
+    /// focus moves into a node the last pass hadn't mounted or a focus callback mutates state
+    /// or redirects focus.
     fn settle_reads_and_focus(&mut self, app: &mut dyn AppDriver, measured: Measured, tx: &Tx) -> Measured {
         let mut measured = self.settle_layout_reads(app, measured, tx);
-        for _ in 0..4 {
-            if !self.sync_requested_focus(app, &mut measured.nodes, &measured.memo_reused, measured.defaults.no_focus_rescue) { break; }
+        for pass in 0..4 {
+            let changed = self.sync_requested_focus(
+                app,
+                &mut measured.nodes,
+                &measured.memo_reused,
+                measured.defaults.no_focus_rescue,
+                pass > 0,
+            );
+            if !changed {
+                if self.kbd.focus_request.is_some() {
+                    continue;
+                }
+                break;
+            }
             self.discard_measured_for(measured, crate::memo::retained::RetainedFallbackReason::FocusOrIme);
             measured = self.measure(app, tx);
             measured = self.settle_layout_reads(app, measured, tx);
-            if self.kbd.focus_request.is_none() { break; }
         }
         measured
     }

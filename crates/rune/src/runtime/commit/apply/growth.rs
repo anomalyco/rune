@@ -105,7 +105,7 @@ impl RuntimeCore {
                 );
                 let tail_pinned = pinned
                     && !v.passed()
-                    && (v.viewport <= 0.0 || v.tail < v.viewport)
+                    && (v.viewport <= 0.0 || v.tail < f64::from(v.viewport))
                     && v.mounted_row_range().end >= v.row_count();
                 let reader = !(list_pinned || tail_pinned);
                 Some((reader, pinned))
@@ -368,6 +368,7 @@ impl RuntimeCore {
             let (cur_d, nested_moving, nested_growing) = if !self.motion.stacks.is_empty() {
                 nested::compute_nested_growth_deficit(
                     nodes,
+                    nodes.len(),
                     taffy,
                     &self.commit.virtuals,
                     &self.motion,

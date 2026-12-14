@@ -86,8 +86,10 @@ pub(crate) type CompositorFrame<'a> = crate::frame::compositor::CompositorArgs<'
 /// returns whether the view became stale and needs a redraw. When the callback returns `false`,
 /// flushes pending `Tx::wake_after` / keyed wakes so they do not stall on a loop-only window.
 pub(in crate::window) fn trim_unused_app(app: &mut dyn WindowApp) -> bool {
+    let dirty_before = app.rt().needs_commit();
     app.rt_mut().trim_unused();
-    let stale = app.run_on_active_trim();
+    let rt_dirty = !dirty_before && app.rt().needs_commit();
+    let stale = app.run_on_active_trim() || rt_dirty;
     if !stale {
         app.rt_mut().schedule_pending_wakes();
     }
@@ -99,6 +101,7 @@ pub(in crate::window) fn trim_unused_app(app: &mut dyn WindowApp) -> bool {
 /// non-launcher windows, trims Rune's rest caches, invokes `on_rest` (if any), and returns whether
 /// a still-visible window (`!all`) became stale and needs a redraw.
 pub(in crate::window) fn give_back_app(app: &mut dyn WindowApp, all: bool, launcher: bool) -> bool {
+    let dirty_before = app.rt().needs_commit();
     if all && !launcher {
         if rune_image::gpu_budget_active() {
             app.rt_mut().rest_unseen();
@@ -109,8 +112,9 @@ pub(in crate::window) fn give_back_app(app: &mut dyn WindowApp, all: bool, launc
     } else {
         app.rt_mut().rest();
     }
+    let rt_dirty = !dirty_before && app.rt().needs_commit();
     let stale = app.run_on_rest();
-    !all && stale
+    !all && (stale || rt_dirty)
 }
 
 /// Runs the runtime and app half of a desktop OS memory-pressure warning: drops images on unseen
@@ -118,6 +122,7 @@ pub(in crate::window) fn give_back_app(app: &mut dyn WindowApp, all: bool, launc
 /// rest caches, invokes `on_rest` (if any) followed by `on_memory_warning` (if any), and returns
 /// whether a still-visible window (`!all`) became stale and needs a redraw.
 pub(crate) fn memory_warning_app(app: &mut dyn WindowApp, all: bool, launcher: bool) -> bool {
+    let dirty_before = app.rt().needs_commit();
     let critical =
         crate::platform::memory_pressure::current_level() == crate::platform::memory_pressure::MemoryPressure::Critical;
     if rune_image::gpu_budget_active() {
@@ -133,9 +138,10 @@ pub(crate) fn memory_warning_app(app: &mut dyn WindowApp, all: bool, launcher: b
         }
         app.rt_mut().rest();
     }
+    let rt_dirty = !dirty_before && app.rt().needs_commit();
     let rest_stale = app.run_on_rest();
     let warn_stale = app.run_on_memory_warning();
-    !all && (rest_stale || warn_stale)
+    !all && (rest_stale || warn_stale || rt_dirty)
 }
 
 /// Everything the non-generic window host needs of its typed app state `S`.

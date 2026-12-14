@@ -358,7 +358,7 @@ impl RuntimeCore {
         let (list, index) = self.resolve_virtual_row(None, key)?;
         let v = *self.tree.node_index.get(self.tree.path_ids.get(list.scroll_path.as_str())?)?;
         let mid = if center { list.item_extent_f64(index) * 0.5 } else { 0.0 };
-        Some((v, (f64::from(list.top) + f64::from(list.pad_top) + list.prefix(index) + mid - at).max(0.0)))
+        Some((v, (list.top + f64::from(list.pad_top) + list.prefix(index) + mid - at).max(0.0)))
     }
 
     /// Picks the target vertical scroll container for a system "scroll to top" gesture (such as
@@ -586,10 +586,10 @@ impl ScrollState {
         if self.pinned() || matches!(self.mode, ScrollMode::Glide { to: GlideTo::Bottom, .. }) {
             let _ = mode::step(&mut self.mode, mode::Event::Rest);
             self.spring = None;
-        } else if let ScrollMode::Glide { to, .. } = &mut self.mode
-            && let GlideTo::Offset(y) = *to
-        {
+        } else if let ScrollMode::Glide { to, .. } = &mut self.mode && let GlideTo::Offset(y) = *to {
             *to = GlideTo::OffsetDetached(y);
+        } else if let ScrollMode::Wheel { curve, .. } = &mut self.mode {
+            curve.release_pin();
         }
         self.let_down = true;
     }

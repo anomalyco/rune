@@ -589,12 +589,12 @@ impl AnyHost for OverlayHost {
         self.core.sync_file_dialog_suspension(&mut *self.app, event_loop, active);
     }
 
-    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+    #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
     fn as_inspect_overlay(&mut self) -> Option<&mut OverlayHost> {
         Some(self)
     }
 
-    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+    #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
     fn as_inspect_overlay_ref(&self) -> Option<&OverlayHost> {
         Some(self)
     }

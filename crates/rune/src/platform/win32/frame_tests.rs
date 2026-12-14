@@ -1,7 +1,7 @@
 use windows_sys::Win32::Foundation::{POINT, RECT, WPARAM};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     HTCAPTION, HTCLIENT, HTCLOSE, HTMAXBUTTON, HTMINBUTTON, HTTOP, HTTOPLEFT, HTTOPRIGHT,
-    WM_ERASEBKGND, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCHITTEST,
+    WM_ERASEBKGND, WM_GETOBJECT, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCHITTEST,
 };
 
 use crate::titlebar::{Caption, CaptionButton, CaptionState};
@@ -360,6 +360,7 @@ fn unframed_fullscreen_subclass_still_suppresses_erase_and_ncactivate_while_forw
     assert_eq!(unframed_action(WM_NCACTIVATE), UnframedAction::SuppressNcActivate);
     assert_eq!(unframed_action(WM_NCCALCSIZE), UnframedAction::Forward);
     assert_eq!(unframed_action(WM_NCHITTEST), UnframedAction::Forward);
+    assert_eq!(unframed_action(WM_GETOBJECT), UnframedAction::Forward);
 }
 
 #[test]
@@ -502,4 +503,277 @@ fn caption_double_click_guard_suppresses_cross_region_drag_only_to_drag() {
         guard.should_suppress_dblclk(HTCAPTION as WPARAM, 144, POINT { x: 452, y: 27 }, &hits),
         "144 DPI DragOnly -> Drag must suppress WM_NCLBUTTONDBLCLK",
     );
+}
+
+mod live_hwnd_tests {
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+
+    use windows_sys::Win32::Foundation::{E_NOINTERFACE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+    use windows_sys::Win32::UI::Accessibility::UiaRootObjectId;
+    use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
+    use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, GWL_STYLE, GetWindowLongPtrW, IsWindowVisible, IsZoomed,
+        NCCALCSIZE_PARAMS, OBJID_CLIENT, OBJID_TITLEBAR, SendMessageW, SetWindowLongPtrW,
+        WINDOWPOS, WM_GETOBJECT, WM_NCCALCSIZE, WM_NCDESTROY, WS_CAPTION, WS_MAXIMIZE,
+        WS_OVERLAPPEDWINDOW,
+    };
+
+    use super::super::{
+        CaptionDoubleClickGuard, FRAMED, SUBCLASS, State, SubclassRef, borders, frame_thickness,
+        framed, installed, subclass,
+    };
+    use crate::titlebar::CaptionState;
+
+    const PROBE_SUBCLASS: usize = 0x5255_4e54;
+
+    #[derive(Default)]
+    struct GetObjectProbe {
+        forwarded: RefCell<Vec<LPARAM>>,
+    }
+
+    unsafe extern "system" fn probe_subclass(
+        hwnd: HWND,
+        message: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+        id: usize,
+        data: usize,
+    ) -> LRESULT {
+        if message == WM_NCDESTROY {
+            // SAFETY: removes this test subclass before window destruction finishes.
+            unsafe {
+                RemoveWindowSubclass(hwnd, Some(probe_subclass), id);
+                return DefSubclassProc(hwnd, message, wparam, lparam);
+            }
+        }
+        if message == WM_GETOBJECT {
+            // SAFETY: `data` points to `LiveCustomFrameHwnd::probe` (`Box<GetObjectProbe>`),
+            // which stays pinned on the heap until after `DestroyWindow` removes this subclass.
+            let probe = unsafe { &*(data as *const GetObjectProbe) };
+            probe.forwarded.borrow_mut().push(lparam);
+            return 0;
+        }
+        // SAFETY: forwards all other messages unchanged to the default window procedure.
+        unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
+    }
+
+    struct LiveCustomFrameHwnd {
+        hwnd: HWND,
+        _state: Rc<State>,
+        probe: Box<GetObjectProbe>,
+    }
+
+    impl LiveCustomFrameHwnd {
+        fn new(style: u32) -> Self {
+            let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+            // SAFETY: hidden top-level STATIC window owned and destroyed by this thread.
+            let hwnd = unsafe {
+                CreateWindowExW(
+                    0,
+                    class.as_ptr(),
+                    std::ptr::null(),
+                    style,
+                    100,
+                    60,
+                    820,
+                    620,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                )
+            };
+            assert!(!hwnd.is_null(), "CreateWindowExW failed");
+            // SAFETY: read-only visibility query on the live window just created on this thread.
+            assert_eq!(unsafe { IsWindowVisible(hwnd) }, 0, "test window must remain hidden");
+
+            // Install the probe subclass first so `CustomFrame`'s subclass (LIFO) runs before it
+            // and forwarded messages land in `probe_subclass`.
+            let probe = Box::new(GetObjectProbe::default());
+            let probe_data = (&*probe as *const GetObjectProbe) as usize;
+            // SAFETY: `hwnd` is live on this thread; `probe` lives on the heap until `Drop`
+            // destroys `hwnd` (removing `probe_subclass` at `WM_NCDESTROY`).
+            assert_ne!(
+                unsafe { SetWindowSubclass(hwnd, Some(probe_subclass), PROBE_SUBCLASS, probe_data) },
+                0,
+                "SetWindowSubclass(probe) failed",
+            );
+
+            let state = Rc::new(State {
+                height: Cell::new(36.0),
+                controls: Cell::new(true),
+                caption: Cell::new(CaptionState::Idle),
+                dpi_rect: Cell::new(None),
+                drag_hits: RefCell::new(Vec::new()),
+                caption_dblclk: CaptionDoubleClickGuard::new(),
+            });
+            // SAFETY: `hwnd` is live on this thread and `subclass` reclaims its `Rc<State>` ref
+            // on `WM_NCDESTROY`.
+            assert!(
+                unsafe { SubclassRef::<State>::install(hwnd, Some(subclass), SUBCLASS, &state) }
+                    .is_some(),
+                "SubclassRef::install(CustomFrame) failed",
+            );
+            FRAMED.with(|f| f.borrow_mut().push(hwnd as usize));
+            Self { hwnd, _state: state, probe }
+        }
+    }
+
+    impl Drop for LiveCustomFrameHwnd {
+        fn drop(&mut self) {
+            // SAFETY: destroys the test window on this thread; `WM_NCDESTROY` removes both
+            // subclasses and cleans `FRAMED` before `self.probe` is dropped.
+            unsafe {
+                DestroyWindow(self.hwnd);
+            }
+            assert!(!installed(self.hwnd), "WM_NCDESTROY must clean FRAMED");
+        }
+    }
+
+    fn rect_key(r: RECT) -> [i32; 4] {
+        [r.left, r.top, r.right, r.bottom]
+    }
+
+    fn calc_client_both(hwnd: HWND, outer: RECT) -> ([i32; 4], [i32; 4]) {
+        let mut rect_w0 = outer;
+        let lparam_w0 = (&raw mut rect_w0).expose_provenance() as LPARAM;
+        // SAFETY: `hwnd` is live on this thread and `lparam_w0` addresses `rect_w0` for `wParam == 0`.
+        let ret_w0 = unsafe { SendMessageW(hwnd, WM_NCCALCSIZE, 0, lparam_w0) };
+        assert_eq!(ret_w0, 0, "WM_NCCALCSIZE(wParam=0) must return 0");
+
+        let mut pos = WINDOWPOS {
+            hwnd,
+            hwndInsertAfter: std::ptr::null_mut(),
+            x: outer.left,
+            y: outer.top,
+            cx: outer.right - outer.left,
+            cy: outer.bottom - outer.top,
+            flags: 0,
+        };
+        let mut params_w1 = NCCALCSIZE_PARAMS {
+            rgrc: [outer, outer, outer],
+            lppos: &raw mut pos,
+        };
+        let lparam_w1 = (&raw mut params_w1).expose_provenance() as LPARAM;
+        // SAFETY: `hwnd` is live on this thread and `lparam_w1` addresses `params_w1` for `wParam != 0`.
+        let ret_w1 = unsafe { SendMessageW(hwnd, WM_NCCALCSIZE, 1, lparam_w1) };
+        assert_eq!(ret_w1, 0, "WM_NCCALCSIZE(wParam=1) without dpi_drag must return 0");
+        (rect_key(rect_w0), rect_key(params_w1.rgrc[0]))
+    }
+
+    #[test]
+    fn wm_nccalcsize_wparam_zero_matches_wparam_one_for_restored_and_maximized_custom_frame() {
+        // 1. Restored window: wparam=0 matches wparam=1 with 0 top caption inset and preserved sides/bottom.
+        let restored = LiveCustomFrameHwnd::new(WS_OVERLAPPEDWINDOW);
+        // SAFETY: read-only style query on a live test window owned by this thread.
+        assert_eq!(unsafe { IsZoomed(restored.hwnd) }, 0, "restored window must not be zoomed");
+        let restored_outer = RECT { left: 100, top: 60, right: 920, bottom: 680 };
+        let (r_w0, r_w1) = calc_client_both(restored.hwnd, restored_outer);
+        assert_eq!(r_w0, r_w1, "restored WM_NCCALCSIZE wparam=0 must match wparam=1");
+        assert_eq!(r_w0[1], restored_outer.top, "restored wparam=0 must leave 0 top caption inset");
+        assert!(
+            r_w0[0] > restored_outer.left
+                && r_w0[2] < restored_outer.right
+                && r_w0[3] < restored_outer.bottom,
+            "restored wparam=0 must keep invisible side and bottom sizing borders: {r_w0:?}",
+        );
+
+        // 2. Maximized window: wparam=0 matches wparam=1 (including frame thickness and taskbar fit).
+        let maximized = LiveCustomFrameHwnd::new(WS_OVERLAPPEDWINDOW | WS_MAXIMIZE);
+        // SAFETY: read-only style query on a live test window owned by this thread.
+        assert_ne!(unsafe { IsZoomed(maximized.hwnd) }, 0, "maximized window must report IsZoomed");
+        let max_outer = RECT { left: -8, top: -8, right: 1928, bottom: 1048 };
+        let (m_w0, m_w1) = calc_client_both(maximized.hwnd, max_outer);
+        assert_eq!(m_w0, m_w1, "maximized WM_NCCALCSIZE wparam=0 must match wparam=1");
+        // SAFETY: read-only DPI query on a live test window owned by this thread.
+        let dpi = unsafe { GetDpiForWindow(maximized.hwnd) };
+        let thickness = frame_thickness(dpi);
+        let std_top = borders(maximized.hwnd, dpi).top;
+        assert!(
+            m_w0[1] >= max_outer.top + thickness && m_w0[1] < max_outer.top + std_top,
+            "maximized top {m_w0:?} must apply frame thickness ({thickness}) without standard caption ({std_top})",
+        );
+    }
+
+    #[test]
+    fn wm_getobject_suppresses_titlebar_proxy_only_when_framed() {
+        let win = LiveCustomFrameHwnd::new(WS_OVERLAPPEDWINDOW);
+        assert!(framed(win.hwnd), "WS_OVERLAPPEDWINDOW starts framed");
+        win.probe.forwarded.borrow_mut().clear();
+
+        let no_interface = E_NOINTERFACE as LRESULT;
+        let sign_ext = OBJID_TITLEBAR as LPARAM;
+        let zero_ext = (OBJID_TITLEBAR as u32) as usize as LPARAM;
+
+        // 1. Framed custom window: both sign-extended (-2) and zero-extended (0xFFFF_FFFE)
+        //    OBJID_TITLEBAR return E_NOINTERFACE without forwarding to DefSubclassProc.
+        // SAFETY: `win.hwnd` is live on this thread; `WM_GETOBJECT` takes scalar object IDs.
+        unsafe {
+            assert_eq!(
+                SendMessageW(win.hwnd, WM_GETOBJECT, 0, sign_ext),
+                no_interface,
+                "sign-extended OBJID_TITLEBAR must return E_NOINTERFACE",
+            );
+            assert_eq!(
+                SendMessageW(win.hwnd, WM_GETOBJECT, 0, zero_ext),
+                no_interface,
+                "zero-extended OBJID_TITLEBAR must return E_NOINTERFACE",
+            );
+        }
+        assert!(
+            win.probe.forwarded.borrow().is_empty(),
+            "framed OBJID_TITLEBAR must not forward to DefSubclassProc",
+        );
+
+        // 2. Framed custom window: OBJID_CLIENT (-4) and UiaRootObjectId (-25) forward cleanly.
+        let client_id = OBJID_CLIENT as LPARAM;
+        let uia_root_id = UiaRootObjectId as LPARAM;
+        // SAFETY: `win.hwnd` is live on this thread; `WM_GETOBJECT` takes scalar object IDs.
+        unsafe {
+            assert_ne!(
+                SendMessageW(win.hwnd, WM_GETOBJECT, 0, client_id),
+                no_interface,
+                "OBJID_CLIENT must forward cleanly",
+            );
+            assert_ne!(
+                SendMessageW(win.hwnd, WM_GETOBJECT, 0, uia_root_id),
+                no_interface,
+                "UiaRootObjectId must forward cleanly",
+            );
+        }
+        assert_eq!(
+            *win.probe.forwarded.borrow(),
+            vec![client_id, uia_root_id],
+            "OBJID_CLIENT and UiaRootObjectId must reach DefSubclassProc",
+        );
+
+        // 3. Unframed fullscreen mode (WS_CAPTION stripped): WM_GETOBJECT forwards cleanly.
+        // SAFETY: `win.hwnd` is live on this thread; stripping `WS_CAPTION` simulates fullscreen.
+        unsafe {
+            let style = GetWindowLongPtrW(win.hwnd, GWL_STYLE) as u32;
+            SetWindowLongPtrW(win.hwnd, GWL_STYLE, (style & !WS_CAPTION) as isize);
+        }
+        assert!(!framed(win.hwnd), "stripping WS_CAPTION enters unframed fullscreen mode");
+        win.probe.forwarded.borrow_mut().clear();
+        // SAFETY: `win.hwnd` is live on this thread; `WM_GETOBJECT` takes scalar object IDs.
+        unsafe {
+            assert_ne!(
+                SendMessageW(win.hwnd, WM_GETOBJECT, 0, sign_ext),
+                no_interface,
+                "unframed fullscreen must forward sign-extended OBJID_TITLEBAR",
+            );
+            assert_ne!(
+                SendMessageW(win.hwnd, WM_GETOBJECT, 0, zero_ext),
+                no_interface,
+                "unframed fullscreen must forward zero-extended OBJID_TITLEBAR",
+            );
+        }
+        assert_eq!(
+            *win.probe.forwarded.borrow(),
+            vec![sign_ext, zero_ext],
+            "unframed fullscreen must forward WM_GETOBJECT to DefSubclassProc",
+        );
+    }
 }

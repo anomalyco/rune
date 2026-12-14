@@ -7,6 +7,7 @@ const MAX_DIRTY_SCRATCH_CAP: usize = 256;
 
 thread_local! {
     static DIRTY_FOUND_SCRATCH: std::cell::RefCell<Vec<Found>> = const { std::cell::RefCell::new(Vec::new()) };
+    static DIRTY_PARAGRAPHS_SCRATCH: std::cell::RefCell<Vec<Paragraph>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 fn take_dirty_found() -> Vec<Found> {
@@ -29,8 +30,40 @@ fn return_dirty_found(mut v: Vec<Found>) {
         .ok();
 }
 
-pub(super) fn clear_dirty_found() {
+fn take_dirty_paragraphs(min_cap: usize) -> Vec<Paragraph> {
+    let mut v = DIRTY_PARAGRAPHS_SCRATCH
+        .try_with(|cell| cell.try_borrow_mut().map(|mut v| std::mem::take(&mut *v)).unwrap_or_default())
+        .unwrap_or_default();
+    v.clear();
+    if v.capacity() < min_cap {
+        v.reserve(min_cap);
+    }
+    v
+}
+
+fn return_dirty_paragraphs(mut v: Vec<Paragraph>) {
+    v.clear();
+    if v.capacity() > MAX_DIRTY_SCRATCH_CAP {
+        return;
+    }
+    DIRTY_PARAGRAPHS_SCRATCH
+        .try_with(|cell| {
+            if let Ok(mut slot) = cell.try_borrow_mut() {
+                *slot = v;
+            }
+        })
+        .ok();
+}
+
+pub(super) fn clear_dirty_scratch() {
     DIRTY_FOUND_SCRATCH
+        .try_with(|cell| {
+            if let Ok(mut slot) = cell.try_borrow_mut() {
+                *slot = Vec::new();
+            }
+        })
+        .ok();
+    DIRTY_PARAGRAPHS_SCRATCH
         .try_with(|cell| {
             if let Ok(mut slot) = cell.try_borrow_mut() {
                 *slot = Vec::new();
@@ -289,7 +322,7 @@ impl TextSystem {
             .or_else(|| ps.get(tail_start).and_then(|p| p.start_byte().checked_add_signed(delta).and_then(|at| seed_blank(p, at))));
         let (mut new_w_top2, mut new_fw_top2) = (types::Top2Width::default(), types::Top2Width::default());
         let (mut new_mid_shaped_bytes, mut new_mid_shaped_count) = (0usize, 0usize);
-        let mut new_mid: Vec<Paragraph> = Vec::with_capacity(dirty_len);
+        let mut new_mid = take_dirty_paragraphs(dirty_len);
         for (idx, &(a, b, flow, key, _, _)) in dirty_found.iter().enumerate() {
             let k = head_len + idx;
             let kept = if idx < before_mid {
@@ -390,7 +423,7 @@ impl TextSystem {
             let tail_count = pl.paragraphs.len() - tail_start;
             let sup_end = old_mid_len.saturating_sub(after_mid);
             if dirty_len == old_mid_len {
-                for (idx, new_p) in new_mid.into_iter().enumerate() {
+                for (idx, new_p) in new_mid.drain(..).enumerate() {
                     let old_p = std::mem::replace(&mut pl.paragraphs[head_len + idx], new_p);
                     if idx >= before_mid && idx < sup_end {
                         if old_p.start < old_p.end {
@@ -400,7 +433,7 @@ impl TextSystem {
                     }
                 }
             } else {
-                for (idx, old_p) in pl.paragraphs.splice(head_len..tail_start, new_mid).enumerate() {
+                for (idx, old_p) in pl.paragraphs.splice(head_len..tail_start, new_mid.drain(..)).enumerate() {
                     if idx >= before_mid && idx < sup_end {
                         if old_p.start < old_p.end {
                             self.glyph_cache.retire_superseded(&old_p.layout);
@@ -422,10 +455,11 @@ impl TextSystem {
             let tail_count = ps.len() - tail_start;
             let mut paragraphs = types::take_paragraph_vec(head_len + dirty_len + tail_count);
             paragraphs.extend_from_slice(&ps[..head_len]);
-            paragraphs.extend(new_mid);
+            paragraphs.append(&mut new_mid);
             paragraphs.extend_from_slice(&ps[tail_start..]);
             (paragraphs, tail_count, prev_ref.lazy.clone())
         };
+        return_dirty_paragraphs(new_mid);
 
         let mut any_tail_rebroken = false;
         let total_height = if y == prev_tail_y && line_offset == prev_tail_line_offset {

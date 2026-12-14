@@ -279,17 +279,10 @@ impl RuntimeCore {
                         break;
                     }
                     if !pn.virtual_list() {
-                        let vertical = self
-                            .commit
-                            .layout
-                            .mounted_style(pn.id.0, pn.taffy)
-                            .is_some_and(|style| match style.display() {
-                                taffy::style::Display::Flex => {
-                                    style.flex_direction() == taffy::style::FlexDirection::Column
-                                }
-                                taffy::style::Display::Block => true,
-                                _ => false,
-                            });
+                        let vertical = crate::runtime::commit::apply::node_stacks_forward_vertically(
+                            &self.commit.layout,
+                            pn,
+                        );
                         if vertical
                             && !stack_order[stack_count..].iter().any(|&(existing, _)| existing == p)
                         {
@@ -318,6 +311,7 @@ impl RuntimeCore {
                             }
                             let deficit = crate::runtime::commit::apply::compute_nested_growth_deficit(
                                 &self.tree.nodes,
+                                self.commit.memo.present_len,
                                 &self.commit.layout,
                                 &self.commit.virtuals,
                                 &self.motion,
@@ -535,6 +529,7 @@ impl RuntimeCore {
     fn nested_growth_height_delta(&self, root: usize) -> f32 {
         crate::runtime::commit::apply::compute_nested_growth_deficit(
             &self.tree.nodes,
+            self.commit.memo.present_len,
             &self.commit.layout,
             &self.commit.virtuals,
             &self.motion,
@@ -556,18 +551,6 @@ impl RuntimeCore {
                 end += 1;
             }
             end
-        }
-        fn stacks_vertically(taffy: &LayoutEngine, node: &Node) -> bool {
-            taffy
-                .mounted_style(node.id.0, node.taffy)
-                .is_some_and(|style| match style.display() {
-                    taffy::style::Display::Flex => matches!(
-                        style.flex_direction(),
-                        taffy::style::FlexDirection::Column | taffy::style::FlexDirection::ColumnReverse
-                    ),
-                    taffy::style::Display::Block => true,
-                    _ => false,
-                })
         }
         fn visit(core: &RuntimeCore, idx: usize, limit: usize) -> (f64, usize) {
             let nodes = &core.tree.nodes;
@@ -591,7 +574,10 @@ impl RuntimeCore {
                 let phase = stack.pinned_lead + stack.pinned_after.values().copied().sum::<f64>();
                 return (phase, skip_subtree(nodes, idx, limit));
             }
-            let vertical = stacks_vertically(&core.commit.layout, node);
+            let vertical = crate::runtime::commit::apply::node_stacks_vertically(
+                &core.commit.layout,
+                node,
+            );
             let mut sum = 0.0f64;
             let mut max_cur_h = 0.0f64;
             let mut max_prev_h = 0.0f64;

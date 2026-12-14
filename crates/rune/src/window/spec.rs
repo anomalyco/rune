@@ -28,7 +28,7 @@ pub(crate) use display::native_bounds_for;
 #[cfg(any(test, not(target_arch = "wasm32")))]
 pub(crate) use erased::flatten;
 pub(crate) use erased::{has_opened, take_opened, validate};
-#[cfg_attr(not(any(feature = "tooling", debug_assertions)), allow(unused_imports))]
+#[cfg_attr(not(any(feature = "tooling", all(debug_assertions, feature = "json"))), allow(unused_imports))]
 pub(crate) use erased::flatten_with_overlays;
 pub(crate) use limits::WindowSizeLimits;
 #[cfg(not(target_arch = "wasm32"))]
@@ -635,7 +635,7 @@ impl<S: 'static> WindowSpec<S> {
         /// This window's own counters for native trace summaries, like `App::dev_stats`.
         dev_stats(stats: fn() -> String);
         /// This window's playground, like `App::playground`.
-        #[cfg(any(feature = "devtools", debug_assertions, test))]
+        #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
         playground(playground: crate::Playground<S>);
     }
     #[inline]

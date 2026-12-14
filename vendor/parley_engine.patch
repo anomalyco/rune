@@ -1664,10 +1664,10 @@ index 0000000..041b9b9
 +}
 diff --git a/src/shape/ascii_table.rs b/src/shape/ascii_table.rs
 new file mode 100644
-index 0000000..786866e
+index 0000000..80d1b50
 --- /dev/null
 +++ b/src/shape/ascii_table.rs
-@@ -0,0 +1,1393 @@
+@@ -0,0 +1,1719 @@
 +// Copyright 2026 the Parley Authors
 +// SPDX-License-Identifier: Apache-2.0 OR MIT
 +
@@ -1688,7 +1688,7 @@ index 0000000..786866e
 +use skrifa::raw::tables::kern::SubtableKind;
 +use skrifa::raw::tables::layout::{
 +    ChainedSequenceContext, ClassDef, CoverageTable, FeatureList, LangSys, LookupFlag, Script,
-+    ScriptList, SequenceContext,
++    ScriptList, SequenceContext, SequenceLookupRecord,
 +};
 +use skrifa::raw::{FontRef, ReadError, TableProvider};
 +use skrifa::{GlyphId, GlyphId16, MetadataProvider, Tag};
@@ -1701,6 +1701,41 @@ index 0000000..786866e
 +const TOTAL_SLOTS: usize = 97;
 +const PRINTABLE_MASK: u128 = ((1_u128 << ASCII_COUNT) - 1) << ASCII_START;
 +const ALL_AUDITED_MASK: u128 = PRINTABLE_MASK | (1_u128 << b'\r') | (1_u128 << b'\n');
++/// Number of disjoint contextual/ligature dirty spans stored inline in [`SegmentPlan`].
++const INLINE_DIRTY_SPANS: usize = 8;
++/// Upper bound on disjoint contextual/ligature dirty spans shaped separately in one run.
++const MAX_DIRTY_SPANS: usize = 512;
++/// Plain-ASCII bytes required per additional dirty-span slot above [`INLINE_DIRTY_SPANS`].
++const BYTES_PER_DIRTY_SPAN_BUDGET: usize = 64;
++/// Minimum clean ASCII bytes required for segmented shaping to beat one full `harfrust` call.
++const MIN_SEGMENT_CLEAN_BYTES: usize = 16;
++/// Maximum boundary padding per dirty-span side; deeper contextual tables stay whole-run only.
++const MAX_SEGMENT_PAD: u8 = 24;
++
++/// Non-overlapping padded dirty spans inside a plain-ASCII run that require `harfrust` shaping,
++/// leaving all remaining bytes to direct [`AsciiShapeTable`] emission.
++pub(crate) struct SegmentPlan {
++    inline: [(u32, u32); INLINE_DIRTY_SPANS],
++    overflow: Vec<(u32, u32)>,
++    len: usize,
++    dirty_bytes: usize,
++}
++
++impl SegmentPlan {
++    #[inline]
++    pub(crate) fn dirty_spans(&self) -> &[(u32, u32)] {
++        if self.overflow.is_empty() {
++            &self.inline[..self.len]
++        } else {
++            &self.overflow
++        }
++    }
++
++    #[inline]
++    pub(crate) const fn dirty_bytes(&self) -> usize {
++        self.dirty_bytes
++    }
++}
 +
 +/// Returns whether every byte in `bytes` lies in the audited plain-ASCII set
 +/// (`0x20..=0x7E` plus `\r`/`\n`).
@@ -1757,6 +1792,8 @@ index 0000000..786866e
 +    kern_right: Box<[u8]>,
 +    kern_delta: Box<[i32]>,
 +    normalized_coords: Box<[harfrust::NormalizedCoord]>,
++    segment_guard: u8,
++    segment_pad: u8,
 +}
 +
 +impl AsciiShapeTable {
@@ -1797,6 +1834,121 @@ index 0000000..786866e
 +            }
 +        }
 +        true
++    }
++
++    /// Plans padded dirty spans for a plain-ASCII run that missed whole-run [`Self::can_shape`]
++    /// solely due to contextual/ligature pairs in `fallback_next_mask`.
++    ///
++    /// Returns `None` if any byte is outside `allowed`, if active lookups disable segmentation
++    /// (`segment_pad == 0`), if `bytes.len()` exceeds `u32::MAX`, if disjoint dirty spans exceed
++    /// `(bytes.len() / BYTES_PER_DIRTY_SPAN_BUDGET).clamp(INLINE_DIRTY_SPANS, MAX_DIRTY_SPANS)`,
++    /// if a multi-span run exceeding `INLINE_DIRTY_SPANS` has more than half its bytes dirty, or
++    /// if fewer than `MIN_SEGMENT_CLEAN_BYTES` clean bytes remain after padding.
++    pub(crate) fn plan_segments(
++        &self,
++        bytes: &[u8],
++        used_mask: u128,
++        text_is_plain_ascii: bool,
++        whole_text: bool,
++    ) -> Option<SegmentPlan> {
++        let n = bytes.len();
++        if self.segment_pad == 0
++            || n < MIN_SEGMENT_CLEAN_BYTES + 2
++            || u32::try_from(n).is_err()
++        {
++            return None;
++        }
++        let mut allowed = self.eligible_mask;
++        if !text_is_plain_ascii {
++            allowed &= !self.non_ascii_context_unsafe_mask;
++        }
++        if !whole_text {
++            allowed &= !self.edge_context_unsafe_mask;
++        }
++        if (used_mask & !allowed) != 0 {
++            return None;
++        }
++        if (used_mask & self.fallback_first_mask) == 0
++            || (used_mask & self.fallback_second_mask) == 0
++        {
++            return None;
++        }
++
++        let max_spans = (n / BYTES_PER_DIRTY_SPAN_BUDGET).clamp(INLINE_DIRTY_SPANS, MAX_DIRTY_SPANS);
++        let pad = usize::from(self.segment_pad);
++        let mut inline = [(0_u32, 0_u32); INLINE_DIRTY_SPANS];
++        let mut overflow = Vec::new();
++        let mut len = 0_usize;
++        let mut dirty_bytes = 0_usize;
++        let mut i = 0_usize;
++        while i + 1 < n {
++            let b0 = bytes[i];
++            if b0 >= ASCII_START
++                && has_byte(
++                    self.fallback_next_mask[usize::from(b0 - ASCII_START)],
++                    bytes[i + 1],
++                )
++            {
++                let start = i.saturating_sub(pad);
++                let end = (i + 2).saturating_add(pad).min(n);
++                #[expect(clippy::cast_possible_truncation, reason = "n verified <= u32::MAX above")]
++                let (start_u32, end_u32) = (start as u32, end as u32);
++                if len > 0 {
++                    let last = if overflow.is_empty() {
++                        &mut inline[len - 1]
++                    } else {
++                        &mut overflow[len - 1]
++                    };
++                    if start <= last.1 as usize {
++                        if end > last.1 as usize {
++                            dirty_bytes += end - last.1 as usize;
++                            last.1 = end_u32;
++                            if len > INLINE_DIRTY_SPANS && dirty_bytes > n / 2 {
++                                return None;
++                            }
++                        }
++                        i += 1;
++                        continue;
++                    }
++                }
++                if len == max_spans {
++                    return None;
++                }
++                let next_dirty_bytes = dirty_bytes + (end - start);
++                if len >= INLINE_DIRTY_SPANS && next_dirty_bytes > n / 2 {
++                    return None;
++                }
++                if len < INLINE_DIRTY_SPANS {
++                    inline[len] = (start_u32, end_u32);
++                } else {
++                    if overflow.is_empty() {
++                        overflow.reserve(INLINE_DIRTY_SPANS * 2);
++                        overflow.extend_from_slice(&inline);
++                    }
++                    overflow.push((start_u32, end_u32));
++                }
++                len += 1;
++                dirty_bytes = next_dirty_bytes;
++            }
++            i += 1;
++        }
++        if len == 0
++            || n.saturating_sub(dirty_bytes) < MIN_SEGMENT_CLEAN_BYTES
++            || (len > INLINE_DIRTY_SPANS && dirty_bytes > n / 2)
++        {
++            return None;
++        }
++        Some(SegmentPlan {
++            inline,
++            overflow,
++            len,
++            dirty_bytes,
++        })
++    }
++
++    #[inline(always)]
++    pub(crate) const fn segment_guard(&self) -> u8 {
++        self.segment_guard
 +    }
 +
 +    #[inline(always)]
@@ -1876,6 +2028,19 @@ index 0000000..786866e
 +    edge_unsafe: u128,
 +    fallback_next_mask: [u128; ASCII_COUNT],
 +    pair_deltas: Option<Vec<i32>>,
++    any_skip_non_marks: bool,
++    nested_unsafe: bool,
++    max_back: u8,
++    max_look: u8,
++    max_input_tail: u8,
++}
++
++#[inline]
++fn bump_u8(dst: &mut u8, val: usize) {
++    let clamped = u8::try_from(val).unwrap_or(u8::MAX);
++    if clamped > *dst {
++        *dst = clamped;
++    }
 +}
 +
 +struct LangSysResult {
@@ -1938,6 +2103,11 @@ index 0000000..786866e
 +        edge_unsafe: 0,
 +        fallback_next_mask: [0_u128; ASCII_COUNT],
 +        pair_deltas: None,
++        any_skip_non_marks: false,
++        nested_unsafe: false,
++        max_back: 0,
++        max_look: 0,
++        max_input_tail: 0,
 +    };
 +
 +    for slot in 0..TOTAL_SLOTS {
@@ -2111,6 +2281,20 @@ index 0000000..786866e
 +        kern_offsets[ASCII_COUNT] = u16::try_from(kern_right.len()).ok()?;
 +    }
 +
++    let (segment_guard, segment_pad) = if st.any_skip_non_marks || st.nested_unsafe {
++        (0_u8, 0_u8)
++    } else {
++        let guard = st.max_back.saturating_add(st.max_look).max(1);
++        let extra_in = st.max_input_tail.saturating_sub(1);
++        // +1 keeps even the innermost byte of the left guard strictly before `core_start`.
++        let pad = guard.saturating_add(extra_in).saturating_add(1);
++        if pad <= MAX_SEGMENT_PAD {
++            (guard, pad)
++        } else {
++            (0_u8, 0_u8)
++        }
++    };
++
 +    Some(Box::new(AsciiShapeTable {
 +        eligible_mask: st.eligible,
 +        non_ascii_context_unsafe_mask: st.ctx_unsafe & st.eligible,
@@ -2126,6 +2310,8 @@ index 0000000..786866e
 +        kern_right: kern_right.into_boxed_slice(),
 +        kern_delta: kern_delta.into_boxed_slice(),
 +        normalized_coords: coords.into(),
++        segment_guard,
++        segment_pad,
 +    }))
 +}
 +
@@ -2358,15 +2544,24 @@ index 0000000..786866e
 +    ctx: &SequenceContext<'_>,
 +    sets: &[Vec<GlyphId16>],
 +    skips: bool,
++    audit_nested: &mut impl FnMut(&[SequenceLookupRecord], &mut AuditState) -> Option<()>,
 +    st: &mut AuditState,
 +) -> Option<()> {
 +    match ctx {
 +        SequenceContext::Format1(f1) => {
++            let rule_sets = f1.seq_rule_sets();
++            for rs in rule_sets.iter().flatten() {
++                let rs = rs.ok()?;
++                for rule in rs.seq_rules().iter() {
++                    let rule = rule.ok()?;
++                    bump_u8(&mut st.max_input_tail, rule.input_sequence().len());
++                    audit_nested(rule.seq_lookup_records(), st)?;
++                }
++            }
 +            let cov = f1.coverage().ok()?;
 +            if covered_mask(sets, &cov, st.eligible) == 0 {
 +                return Some(());
 +            }
-+            let rule_sets = f1.seq_rule_sets();
 +            for (slot, gids) in sets.iter().enumerate() {
 +                let b = slot_to_byte(slot);
 +                if !has_byte(st.eligible, b) {
@@ -2407,12 +2602,20 @@ index 0000000..786866e
 +            }
 +        }
 +        SequenceContext::Format2(f2) => {
++            let rule_sets = f2.class_seq_rule_sets();
++            for rs in rule_sets.iter().flatten() {
++                let rs = rs.ok()?;
++                for rule in rs.class_seq_rules().iter() {
++                    let rule = rule.ok()?;
++                    bump_u8(&mut st.max_input_tail, rule.input_sequence().len());
++                    audit_nested(rule.seq_lookup_records(), st)?;
++                }
++            }
 +            let cov = f2.coverage().ok()?;
 +            if covered_mask(sets, &cov, st.eligible) == 0 {
 +                return Some(());
 +            }
 +            let cd = f2.class_def().ok()?;
-+            let rule_sets = f2.class_seq_rule_sets();
 +            for (slot, gids) in sets.iter().enumerate() {
 +                let b = slot_to_byte(slot);
 +                if !has_byte(st.eligible, b) {
@@ -2455,6 +2658,11 @@ index 0000000..786866e
 +            }
 +        }
 +        SequenceContext::Format3(f3) => {
++            bump_u8(
++                &mut st.max_input_tail,
++                f3.coverages().len().saturating_sub(1),
++            );
++            audit_nested(f3.seq_lookup_records(), st)?;
 +            if f3.seq_lookup_records().is_empty() {
 +                return Some(());
 +            }
@@ -2482,15 +2690,26 @@ index 0000000..786866e
 +    ctx: &ChainedSequenceContext<'_>,
 +    sets: &[Vec<GlyphId16>],
 +    skips: bool,
++    audit_nested: &mut impl FnMut(&[SequenceLookupRecord], &mut AuditState) -> Option<()>,
 +    st: &mut AuditState,
 +) -> Option<()> {
 +    match ctx {
 +        ChainedSequenceContext::Format1(f1) => {
++            let rule_sets = f1.chained_seq_rule_sets();
++            for rs in rule_sets.iter().flatten() {
++                let rs = rs.ok()?;
++                for rule in rs.chained_seq_rules().iter() {
++                    let rule = rule.ok()?;
++                    bump_u8(&mut st.max_back, rule.backtrack_sequence().len());
++                    bump_u8(&mut st.max_input_tail, rule.input_sequence().len());
++                    bump_u8(&mut st.max_look, rule.lookahead_sequence().len());
++                    audit_nested(rule.seq_lookup_records(), st)?;
++                }
++            }
 +            let cov = f1.coverage().ok()?;
 +            if covered_mask(sets, &cov, st.eligible) == 0 {
 +                return Some(());
 +            }
-+            let rule_sets = f1.chained_seq_rule_sets();
 +            for (slot, gids) in sets.iter().enumerate() {
 +                let b = slot_to_byte(slot);
 +                if !has_byte(st.eligible, b) {
@@ -2535,6 +2754,17 @@ index 0000000..786866e
 +            }
 +        }
 +        ChainedSequenceContext::Format2(f2) => {
++            let rule_sets = f2.chained_class_seq_rule_sets();
++            for rs in rule_sets.iter().flatten() {
++                let rs = rs.ok()?;
++                for rule in rs.chained_class_seq_rules().iter() {
++                    let rule = rule.ok()?;
++                    bump_u8(&mut st.max_back, rule.backtrack_sequence().len());
++                    bump_u8(&mut st.max_input_tail, rule.input_sequence().len());
++                    bump_u8(&mut st.max_look, rule.lookahead_sequence().len());
++                    audit_nested(rule.seq_lookup_records(), st)?;
++                }
++            }
 +            let cov = f2.coverage().ok()?;
 +            if covered_mask(sets, &cov, st.eligible) == 0 {
 +                return Some(());
@@ -2542,7 +2772,6 @@ index 0000000..786866e
 +            let bcd = f2.backtrack_class_def().ok()?;
 +            let icd = f2.input_class_def().ok()?;
 +            let lcd = f2.lookahead_class_def().ok()?;
-+            let rule_sets = f2.chained_class_seq_rule_sets();
 +            for (slot, gids) in sets.iter().enumerate() {
 +                let b = slot_to_byte(slot);
 +                if !has_byte(st.eligible, b) {
@@ -2589,6 +2818,13 @@ index 0000000..786866e
 +            }
 +        }
 +        ChainedSequenceContext::Format3(f3) => {
++            bump_u8(&mut st.max_back, f3.backtrack_coverages().len());
++            bump_u8(
++                &mut st.max_input_tail,
++                f3.input_coverages().len().saturating_sub(1),
++            );
++            bump_u8(&mut st.max_look, f3.lookahead_coverages().len());
++            audit_nested(f3.seq_lookup_records(), st)?;
 +            if f3.seq_lookup_records().is_empty() {
 +                return Some(());
 +            }
@@ -2666,11 +2902,54 @@ index 0000000..786866e
 +    active.dedup();
 +
 +    let lookups = ll.lookups();
++    let mut audit_nested_gsub =
++        |records: &[SequenceLookupRecord], st: &mut AuditState| -> Option<()> {
++            for rec in records {
++                let Ok(sub_lookup) = lookups.get(usize::from(rec.lookup_list_index())) else {
++                    st.nested_unsafe = true;
++                    continue;
++                };
++                let sub_flag = sub_lookup.lookup_flag();
++                if sub_flag.contains(LookupFlag::IGNORE_BASE_GLYPHS)
++                    || sub_flag.contains(LookupFlag::IGNORE_LIGATURES)
++                {
++                    st.any_skip_non_marks = true;
++                    continue;
++                }
++                match sub_lookup.subtables().ok()? {
++                    SubstitutionSubtables::EmptyExtension | SubstitutionSubtables::Single(_) => {}
++                    SubstitutionSubtables::Ligature(subs) => {
++                        let seq_idx = usize::from(rec.sequence_index());
++                        for sub in subs.iter() {
++                            let sub = sub.ok()?;
++                            for lset in sub.ligature_sets().iter() {
++                                let lset = lset.ok()?;
++                                for lig in lset.ligatures().iter() {
++                                    let comps = lig.ok()?.component_glyph_ids().len();
++                                    bump_u8(&mut st.max_input_tail, seq_idx.saturating_add(comps));
++                                }
++                            }
++                        }
++                    }
++                    SubstitutionSubtables::Multiple(_)
++                    | SubstitutionSubtables::Alternate(_)
++                    | SubstitutionSubtables::Contextual(_)
++                    | SubstitutionSubtables::ChainContextual(_)
++                    | SubstitutionSubtables::Reverse(_) => {
++                        st.nested_unsafe = true;
++                    }
++                }
++            }
++            Some(())
++        };
 +    for idx in active {
 +        let lookup = lookups.get(usize::from(idx)).ok()?;
 +        let flag = lookup.lookup_flag();
 +        let skips = flag.contains(LookupFlag::IGNORE_BASE_GLYPHS)
 +            || flag.contains(LookupFlag::IGNORE_LIGATURES);
++        if skips {
++            st.any_skip_non_marks = true;
++        }
 +        match lookup.subtables().ok()? {
 +            SubstitutionSubtables::EmptyExtension => {}
 +            SubstitutionSubtables::Single(subs) => {
@@ -2724,12 +3003,21 @@ index 0000000..786866e
 +            SubstitutionSubtables::Ligature(subs) => {
 +                for sub in subs.iter() {
 +                    let sub = sub.ok()?;
++                    let lsets = sub.ligature_sets();
++                    for lset in lsets.iter() {
++                        let lset = lset.ok()?;
++                        for lig in lset.ligatures().iter() {
++                            bump_u8(
++                                &mut st.max_input_tail,
++                                lig.ok()?.component_glyph_ids().len(),
++                            );
++                        }
++                    }
 +                    let cov = sub.coverage().ok()?;
 +                    if skips {
 +                        st.eligible &= !covered_mask(reachable, &cov, st.eligible);
 +                        continue;
 +                    }
-+                    let lsets = sub.ligature_sets();
 +                    for s1 in 0..TOTAL_SLOTS {
 +                        let b1 = slot_to_byte(s1);
 +                        if !has_byte(st.eligible, b1) {
@@ -2760,17 +3048,19 @@ index 0000000..786866e
 +            }
 +            SubstitutionSubtables::Contextual(subs) => {
 +                for sub in subs.iter() {
-+                    audit_seq(&sub.ok()?, reachable, skips, st)?;
++                    audit_seq(&sub.ok()?, reachable, skips, &mut audit_nested_gsub, st)?;
 +                }
 +            }
 +            SubstitutionSubtables::ChainContextual(subs) => {
 +                for sub in subs.iter() {
-+                    audit_chained(&sub.ok()?, reachable, skips, st)?;
++                    audit_chained(&sub.ok()?, reachable, skips, &mut audit_nested_gsub, st)?;
 +                }
 +            }
 +            SubstitutionSubtables::Reverse(subs) => {
 +                for sub in subs.iter() {
 +                    let sub = sub.ok()?;
++                    bump_u8(&mut st.max_back, sub.backtrack_coverages().len());
++                    bump_u8(&mut st.max_look, sub.lookahead_coverages().len());
 +                    let in0 = covered_mask(reachable, &sub.coverage().ok()?, st.eligible);
 +                    if in0 == 0 {
 +                        continue;
@@ -2886,12 +3176,48 @@ index 0000000..786866e
 +
 +    let sets: Vec<Vec<GlyphId16>> = slot_gid.iter().map(|&g| vec![g]).collect();
 +    let empty_ctx = ValueContext::default();
++    let mut audit_nested_gpos =
++        |records: &[SequenceLookupRecord], st: &mut AuditState| -> Option<()> {
++            for rec in records {
++                let Ok(sub_lookup) = lookups.get(usize::from(rec.lookup_list_index())) else {
++                    st.nested_unsafe = true;
++                    continue;
++                };
++                let sub_flag = sub_lookup.lookup_flag();
++                if sub_flag.contains(LookupFlag::IGNORE_BASE_GLYPHS)
++                    || sub_flag.contains(LookupFlag::IGNORE_LIGATURES)
++                {
++                    st.any_skip_non_marks = true;
++                    continue;
++                }
++                match sub_lookup.subtables().ok()? {
++                    PositionSubtables::EmptyExtension | PositionSubtables::Single(_) => {}
++                    PositionSubtables::Pair(_) => {
++                        let reach = usize::from(rec.sequence_index()).saturating_add(1);
++                        bump_u8(&mut st.max_look, reach);
++                        bump_u8(&mut st.max_input_tail, reach);
++                    }
++                    PositionSubtables::Cursive(_)
++                    | PositionSubtables::MarkToBase(_)
++                    | PositionSubtables::MarkToLig(_)
++                    | PositionSubtables::MarkToMark(_)
++                    | PositionSubtables::Contextual(_)
++                    | PositionSubtables::ChainContextual(_) => {
++                        st.nested_unsafe = true;
++                    }
++                }
++            }
++            Some(())
++        };
 +
 +    for idx in active {
 +        let lookup = lookups.get(usize::from(idx)).ok()?;
 +        let flag = lookup.lookup_flag();
 +        let skips = flag.contains(LookupFlag::IGNORE_BASE_GLYPHS)
 +            || flag.contains(LookupFlag::IGNORE_LIGATURES);
++        if skips {
++            st.any_skip_non_marks = true;
++        }
 +        match lookup.subtables().ok()? {
 +            PositionSubtables::EmptyExtension | PositionSubtables::Single(_) => {}
 +            PositionSubtables::Pair(subs) => {
@@ -2946,12 +3272,12 @@ index 0000000..786866e
 +            }
 +            PositionSubtables::Contextual(subs) => {
 +                for sub in subs.iter() {
-+                    audit_seq(&sub.ok()?, &sets, skips, st)?;
++                    audit_seq(&sub.ok()?, &sets, skips, &mut audit_nested_gpos, st)?;
 +                }
 +            }
 +            PositionSubtables::ChainContextual(subs) => {
 +                for sub in subs.iter() {
-+                    audit_chained(&sub.ok()?, &sets, skips, st)?;
++                    audit_chained(&sub.ok()?, &sets, skips, &mut audit_nested_gpos, st)?;
 +                }
 +            }
 +        }
@@ -3062,7 +3388,7 @@ index 0000000..786866e
 +    Some(())
 +}
 diff --git a/src/shape/cache.rs b/src/shape/cache.rs
-index cb8d3c5..d5b02e6 100644
+index cb8d3c5..f54ee1b 100644
 --- a/src/shape/cache.rs
 +++ b/src/shape/cache.rs
 @@ -2,9 +2,12 @@
@@ -3163,15 +3489,23 @@ index cb8d3c5..d5b02e6 100644
  pub(crate) struct ShapePlanKey<'a> {
      /// The font collection's blob ID.
      font_blob_id: u64,
-@@ -176,3 +243,94 @@ impl<'a> From<ShapePlanKey<'a>> for ShapePlanId {
+@@ -176,3 +243,102 @@ impl<'a> From<ShapePlanKey<'a>> for ShapePlanId {
          }
      }
  }
 +
 +/// Minimum plain-ASCII runs on a cached `ShapePlan` before building an [`AsciiShapeTable`].
-+/// Deferring past initial UI frame launches avoids synchronous OpenType table audits and
-+/// single-glyph `harfrust` probes on Frame 0 while keeping hot prose and scroll workloads warm.
-+pub(crate) const ASCII_TABLE_WARMUP_RUNS: u8 = 24;
++/// Deferring past initial single-run UI labels avoids synchronous OpenType table audits and
++/// single-glyph `harfrust` probes on Frame 0 while warming quickly on short paragraphs and
++/// repeated prose.
++pub(crate) const ASCII_TABLE_WARMUP_RUNS: u8 = 8;
++
++/// Plain-ASCII run byte length at or above which an [`AsciiShapeTable`] is built immediately on
++/// the first run instead of waiting for [`ASCII_TABLE_WARMUP_RUNS`].
++///
++/// Building the 95-glyph table once is strictly cheaper than full-run `harfrust` shaping on
++/// multi-kilobyte paragraphs and avoids losing the fast path after a `LayoutContext` reset.
++pub(crate) const ASCII_TABLE_WARMUP_BYTES: usize = 2_048;
 +
 +/// Explicit lazy state machine for per-`ShapePlan` ASCII fast-path eligibility
 +/// (Rune: `vendor/parley_engine.patch`).
@@ -3572,7 +3906,7 @@ index 9ab03ce..6f68a37 100644
  mod cache;
  mod cluster;
 diff --git a/src/shape/shaped_text.rs b/src/shape/shaped_text.rs
-index 63afadd..2bbb648 100644
+index 63afadd..f08180a 100644
 --- a/src/shape/shaped_text.rs
 +++ b/src/shape/shaped_text.rs
 @@ -15,8 +15,8 @@ use crate::{
@@ -3802,20 +4136,26 @@ index 63afadd..2bbb648 100644
          let scale_factor = options.font_size / units_per_em;
          let shaped_clusters_start = self.shaped_clusters.len();
  
-@@ -384,6 +487,9 @@ impl ShapedText {
+@@ -384,6 +487,323 @@ impl ShapedText {
              .map(|cluster| cluster.advance)
              .sum();
  
 +        if self.runs.is_empty() {
 +            self.runs.reserve_exact(1);
 +        }
-         self.runs.push(ShapedRun {
-             range,
-             font_size: options.font_size,
-@@ -397,6 +503,130 @@ impl ShapedText {
-             font_metrics,
-         });
-     }
++        self.runs.push(ShapedRun {
++            range,
++            font_size: options.font_size,
++            font_index,
++            characters_range: characters_start as u32..self.characters.len() as u32,
++            shaped_clusters_range,
++            glyphs_range: glyphs_start..self.glyphs.len(),
++            normalized_coords_range,
++            bidi_level: segment.bidi_level,
++            advance: run_advance,
++            font_metrics,
++        });
++    }
 +
 +    /// Fast single-pass run builder for HarfRust-verified plain-ASCII LTR runs
 +    /// (Rune: `vendor/parley_engine.patch`), producing bit-for-bit identical [`ShapedText`]
@@ -3940,10 +4280,187 @@ index 63afadd..2bbb648 100644
 +            font_metrics,
 +        });
 +    }
- }
- 
- /// One shaped run, belonging to a [`ShapedText`].
-@@ -463,6 +693,11 @@ fn process_shaped_clusters<'a>(
++
++    /// Fast direct run builder for segmented plain-ASCII LTR runs (Rune:
++    /// `vendor/parley_engine.patch`), emitting clean intervals directly from `table` without
++    /// intermediate `GlyphInfo`/`GlyphPosition` buffers while delegating only verified dirty
++    /// spans in `dirty_span_glyphs` (`(d_start, d_end, glyph_end)`) to
++    /// `process_shaped_clusters`.
++    #[expect(clippy::cast_possible_truncation, reason = "Deferred")]
++    pub(crate) fn push_segmented_ascii_run(
++        &mut self,
++        text: &str,
++        range: TextRange,
++        segment: &Segment,
++        options: &ShapeOptions<'_>,
++        char_info: &[CharInfo],
++        char_style_indices: &[u16],
++        font: &FontInstance,
++        table: &AsciiShapeTable,
++        dirty_span_glyphs: &[(u32, u32, u32)],
++        dirty_glyph_infos: &[harfrust::GlyphInfo],
++        dirty_glyph_positions: &[harfrust::GlyphPosition],
++        (font_metrics, units_per_em): (FontMetrics, f32),
++    ) {
++        let run_bytes = &text.as_bytes()[range.byte_range.clone()];
++        let n = run_bytes.len();
++        debug_assert_eq!(
++            range.char_range.len(),
++            n,
++            "ASCII run byte length must equal character count"
++        );
++
++        let normalized_coords_range = {
++            let start = self.normalized_coords.len();
++            self.normalized_coords.extend(
++                table
++                    .normalized_coords()
++                    .iter()
++                    .map(|c| NormalizedCoord::from_bits(c.to_bits())),
++            );
++            start..self.normalized_coords.len()
++        };
++
++        let font_index = self
++            .fonts
++            .iter()
++            .position(|f| f == font)
++            .unwrap_or_else(|| {
++                let index = self.fonts.len();
++                if self.fonts.is_empty() {
++                    self.fonts.reserve_exact(1);
++                }
++                self.fonts.push(font.clone());
++                index
++            });
++
++        let scale_factor = options.font_size / units_per_em;
++        let characters_start = self.characters.len();
++        let shaped_clusters_start = self.shaped_clusters.len();
++        let glyphs_start = self.glyphs.len();
++        let byte_base = range.byte_range.start;
++        let run_char_info = &char_info[range.char_range.clone()];
++        let run_styles = &char_style_indices[range.char_range.clone()];
++
++        let emit_clean = |characters: &mut Vec<Character>,
++                          shaped_clusters: &mut Vec<ShapedCluster>,
++                          glyphs_len: usize,
++                          c_start: usize,
++                          c_end: usize| {
++            for i in c_start..c_end {
++                let b = run_bytes[i];
++                let ch = char::from(b);
++                let info = run_char_info[i];
++                let style_index = run_styles[i];
++                let whitespace = Whitespace::from_char(ch);
++                let soft_wrap = info.is_soft_wrap_opportunity();
++                let grapheme_start = i == 0 || info.is_grapheme_start();
++
++                characters.push(Character {
++                    text_byte_start: (byte_base + i) as u32,
++                    style_index,
++                    whitespace,
++                    flags: CharacterFlags::new(ch, info.is_word_boundary(), soft_wrap),
++                    grapheme_start,
++                });
++
++                let (glyph_offset, glyph_len, inline_glyph, advance) =
++                    if whitespace == Whitespace::Newline {
++                        (glyphs_len as u32, 0_u8, false, 0.0_f32)
++                    } else {
++                        let idx = usize::from(b - 0x20);
++                        let mut adv_units = table.base_x_advance(idx);
++                        if i + 1 < n {
++                            let next_b = run_bytes[i + 1];
++                            if next_b >= 0x20 {
++                                adv_units = adv_units.saturating_add(table.pair_delta(b, next_b));
++                            }
++                        }
++                        // Add `0.0` to match `process_shaped_clusters`'s accumulator for `-0.0`.
++                        let adv = 0.0_f32 + (adv_units as f32) * scale_factor;
++                        (u32::from(table.glyph_id(idx)), 1_u8, true, adv)
++                    };
++
++                let flags = ShapedClusterFlags::new(glyph_len)
++                    .with_grapheme_start(grapheme_start)
++                    .with_safe_to_break_before(false)
++                    .with_inline_glyph(inline_glyph)
++                    .with_first_char(soft_wrap, whitespace);
++                let packed_start = u32::try_from(characters_start + i).unwrap_or(u32::MAX);
++                shaped_clusters.push(ShapedCluster::new(
++                    packed_start,
++                    1,
++                    style_index,
++                    glyph_offset,
++                    flags,
++                    advance,
++                ));
++            }
++        };
++
++        let mut cursor = 0_usize;
++        let mut g_start = 0_usize;
++        for &(d_start_u32, d_end_u32, g_end_u32) in dirty_span_glyphs {
++            let d_start = d_start_u32 as usize;
++            let d_end = d_end_u32 as usize;
++            let g_end = g_end_u32 as usize;
++            if cursor < d_start {
++                emit_clean(
++                    &mut self.characters,
++                    &mut self.shaped_clusters,
++                    self.glyphs.len(),
++                    cursor,
++                    d_start,
++                );
++            }
++            for i in d_start..d_end {
++                let ch = char::from(run_bytes[i]);
++                let info = run_char_info[i];
++                let style_index = run_styles[i];
++                let soft_wrap = info.is_soft_wrap_opportunity();
++                self.characters.push(Character {
++                    text_byte_start: (byte_base + i) as u32,
++                    style_index,
++                    whitespace: Whitespace::from_char(ch),
++                    flags: CharacterFlags::new(ch, info.is_word_boundary(), soft_wrap),
++                    grapheme_start: i == 0 || info.is_grapheme_start(),
++                });
++            }
++            process_shaped_clusters(
++                &mut self.shaped_clusters,
++                &mut self.glyphs,
++                scale_factor,
++                dirty_glyph_infos[g_start..g_end].iter(),
++                dirty_glyph_positions[g_start..g_end].iter(),
++                &self.characters,
++                characters_start + d_start,
++            );
++            cursor = d_end;
++            g_start = g_end;
++        }
++        if cursor < n {
++            emit_clean(
++                &mut self.characters,
++                &mut self.shaped_clusters,
++                self.glyphs.len(),
++                cursor,
++                n,
++            );
++        }
++
++        let shaped_clusters_range = shaped_clusters_start as u32..self.shaped_clusters.len() as u32;
++        let run_advance = self.shaped_clusters[shaped_clusters_start..]
++            .iter()
++            .map(|cluster| cluster.advance)
++            .sum();
++
++        if self.runs.is_empty() {
++            self.runs.reserve_exact(1);
++        }
+         self.runs.push(ShapedRun {
+             range,
+             font_size: options.font_size,
+@@ -463,6 +883,11 @@ fn process_shaped_clusters<'a>(
      }
  
      /// Flush `cluster`, whose characters end at `char_end`, onto `shaped_clusters`.
@@ -3955,7 +4472,7 @@ index 63afadd..2bbb648 100644
      #[expect(clippy::cast_possible_truncation, reason = "Deferred")]
      fn flush(
          cluster: &mut Cluster,
-@@ -470,26 +705,35 @@ fn process_shaped_clusters<'a>(
+@@ -470,26 +895,35 @@ fn process_shaped_clusters<'a>(
          characters: &[Character],
          shaped_clusters: &mut Vec<ShapedCluster>,
      ) {
@@ -4010,7 +4527,7 @@ index 63afadd..2bbb648 100644
                  .with_grapheme_start(first_character.grapheme_start)
                  // TODO: fill with actual shaping data (`parley` currently just ignores this)
                  .with_safe_to_break_before(false)
-@@ -497,10 +741,22 @@ fn process_shaped_clusters<'a>(
+@@ -497,10 +931,22 @@ fn process_shaped_clusters<'a>(
                  .with_first_char(
                      first_character.flags.is_soft_wrap_opportunity(),
                      first_character.whitespace,
@@ -4038,7 +4555,7 @@ index 63afadd..2bbb648 100644
  
      let mut cluster = Cluster {
 diff --git a/src/shape/shaper.rs b/src/shape/shaper.rs
-index f1ad855..f6db80e 100644
+index f1ad855..d27c403 100644
 --- a/src/shape/shaper.rs
 +++ b/src/shape/shaper.rs
 @@ -5,10 +5,13 @@
@@ -4055,11 +4572,50 @@ index f1ad855..f6db80e 100644
  use crate::{
      Analysis, CharInfo, ShapedText,
      itemize::{Item, Segment, TextRange},
-@@ -83,26 +86,56 @@ impl From<FontInstanceRef<'_>> for FontInstance {
+@@ -83,26 +86,101 @@ impl From<FontInstanceRef<'_>> for FontInstance {
      }
  }
  
 +static TOTAL_SHAPER_BYTES: AtomicUsize = AtomicUsize::new(0);
++
++#[cfg(feature = "std")]
++struct AsciiFontHint {
++    font: FontInstance,
++    coverage_mask: u128,
++}
++
++#[cfg(feature = "std")]
++std::thread_local! {
++    static ASCII_FONT_HINT: core::cell::RefCell<Option<AsciiFontHint>> =
++        const { core::cell::RefCell::new(None) };
++}
++
++#[inline]
++fn match_ascii_font_hint(used_mask: u128, style_indices: &[u16]) -> Option<FontInstance> {
++    #[cfg(feature = "std")]
++    {
++        if used_mask == 0 {
++            return None;
++        }
++        ASCII_FONT_HINT.with(|slot| {
++            let borrow = slot.borrow();
++            let hint = borrow.as_ref()?;
++            if (used_mask & !hint.coverage_mask) != 0 {
++                return None;
++            }
++            let first = *style_indices.first()?;
++            style_indices
++                .iter()
++                .all(|&s| s == first)
++                .then(|| hint.font.clone())
++        })
++    }
++    #[cfg(not(feature = "std"))]
++    {
++        let _ = (used_mask, style_indices);
++        None
++    }
++}
 +
  /// Reusable scratch to shape text using [`Self::shape_text`].
  pub struct Shaper {
@@ -4074,6 +4630,9 @@ index f1ad855..f6db80e 100644
 +    ascii_fast_path_enabled: bool,
 +    ascii_table_hits: usize,
      unicode_buffer: Option<harfrust::UnicodeBuffer>,
++    seg_glyph_infos: Vec<harfrust::GlyphInfo>,
++    seg_glyph_positions: Vec<harfrust::GlyphPosition>,
++    seg_span_glyphs: Vec<(u32, u32, u32)>,
      features: Vec<harfrust::Feature>,
      char_cluster: CharCluster,
 +    peak_buffer_chars: usize,
@@ -4100,6 +4659,9 @@ index f1ad855..f6db80e 100644
 +            ascii_fast_path_enabled: true,
 +            ascii_table_hits: 0,
              unicode_buffer: Some(harfrust::UnicodeBuffer::new()),
++            seg_glyph_infos: Vec::new(),
++            seg_glyph_positions: Vec::new(),
++            seg_span_glyphs: Vec::new(),
              features: Vec::new(),
              char_cluster: CharCluster::default(),
 +            peak_buffer_chars: 0,
@@ -4116,7 +4678,7 @@ index f1ad855..f6db80e 100644
          }
      }
  }
-@@ -114,6 +147,87 @@ impl core::fmt::Debug for Shaper {
+@@ -114,6 +192,127 @@ impl core::fmt::Debug for Shaper {
  }
  
  impl Shaper {
@@ -4153,6 +4715,9 @@ index f1ad855..f6db80e 100644
 +                .map(|e| e.id.heap_bytes())
 +                .sum::<usize>();
 +        let ascii_caches = self.ascii_table_cache.retained_bytes();
++        let seg_scratch = self.seg_glyph_infos.capacity() * size_of::<harfrust::GlyphInfo>()
++            + self.seg_glyph_positions.capacity() * size_of::<harfrust::GlyphPosition>()
++            + self.seg_span_glyphs.capacity() * size_of::<(u32, u32, u32)>();
 +        let features = self.features.capacity() * size_of::<harfrust::Feature>();
 +        let char_cluster = self.char_cluster.retained_bytes();
 +        let unicode_buffer = self.peak_buffer_chars
@@ -4163,6 +4728,7 @@ index f1ad855..f6db80e 100644
 +            + shape_plans
 +            + run_metrics
 +            + ascii_caches
++            + seg_scratch
 +            + features
 +            + char_cluster
 +            + unicode_buffer
@@ -4191,6 +4757,42 @@ index f1ad855..f6db80e 100644
 +        self.ascii_table_hits
 +    }
 +
++    /// Runs `f` with a verified single-face ASCII font hint for uniform-style plain-ASCII
++    /// segments (Rune: `vendor/parley_engine.patch`).
++    ///
++    /// When [`FontSelector::select_ascii_run`] returns `None` on a uniform-style plain-ASCII
++    /// segment whose `used_mask` is a subset of `coverage_mask`, shaping resolves the entire
++    /// segment to `font` in one check without per-grapheme [`FontSelector::select_font`] calls.
++    /// Needs `std`.
++    pub fn with_ascii_font_hint<R>(
++        font: &FontInstance,
++        coverage_mask: u128,
++        f: impl FnOnce() -> R,
++    ) -> R {
++        #[cfg(feature = "std")]
++        {
++            struct Reset(Option<AsciiFontHint>);
++            impl Drop for Reset {
++                fn drop(&mut self) {
++                    ASCII_FONT_HINT.with(|slot| *slot.borrow_mut() = self.0.take());
++                }
++            }
++            let prev = ASCII_FONT_HINT.with(|slot| {
++                slot.borrow_mut().replace(AsciiFontHint {
++                    font: font.clone(),
++                    coverage_mask,
++                })
++            });
++            let _reset = Reset(prev);
++            f()
++        }
++        #[cfg(not(feature = "std"))]
++        {
++            let _ = (font, coverage_mask);
++            f()
++        }
++    }
++
 +    fn sync_retained_bytes(&mut self) {
 +        let bytes = self.retained_bytes();
 +        if bytes > self.reported_bytes {
@@ -4204,7 +4806,7 @@ index f1ad855..f6db80e 100644
      /// Shape text into glyphs, overwriting `shaped_text`.
      ///
      /// The `text` passed in must be the same as used for producing `analysis`.
-@@ -124,7 +238,7 @@ impl Shaper {
+@@ -124,7 +323,7 @@ impl Shaper {
      /// language.
      ///
      /// `char_style_indices` holds per-character style indices; these are copied onto
@@ -4213,7 +4815,7 @@ index f1ad855..f6db80e 100644
      /// cluster's style index is that of its logically first constituent character.
      ///
      /// Characters that don't have a particular script have their script resolved based on
-@@ -147,16 +261,21 @@ impl Shaper {
+@@ -147,16 +346,21 @@ impl Shaper {
          mut select_font: impl FontSelector,
          shaped_text: &mut ShapedText,
      ) {
@@ -4237,7 +4839,7 @@ index f1ad855..f6db80e 100644
          let mut previous_item_end = 0;
          let mut itemizer = analysis.itemize(text);
  
-@@ -172,29 +291,34 @@ impl Shaper {
+@@ -172,29 +376,34 @@ impl Shaper {
  
              loop {
                  let segment = itemizer
@@ -4277,7 +4879,7 @@ index f1ad855..f6db80e 100644
  
                  debug_assert!(
                      segment.range.char_range.end <= item.char_end as usize,
-@@ -208,6 +332,13 @@ impl Shaper {
+@@ -208,6 +417,13 @@ impl Shaper {
              previous_item_end = item.char_end;
          }
  
@@ -4291,7 +4893,7 @@ index f1ad855..f6db80e 100644
          assert_eq!(
              previous_item_end as usize, char_count,
              "`items` does not cover the entire source text"
-@@ -220,6 +351,331 @@ impl Shaper {
+@@ -220,6 +436,593 @@ impl Shaper {
      }
  }
  
@@ -4380,6 +4982,7 @@ index f1ad855..f6db80e 100644
 +
 +    let whole_text = range.byte_range.start == 0 && range.byte_range.end == text.len();
 +    let mut build_ascii_table = false;
++    let mut segmented_plan: Option<ascii_table::SegmentPlan> = None;
 +    if let Some(used_mask) = run_ascii_mask {
 +        let plan_key = cache::ShapePlanKey::new(
 +            font.font.data.id(),
@@ -4391,6 +4994,7 @@ index f1ad855..f6db80e 100644
 +            &scx.features,
 +            Some(options.variations),
 +        );
++        let large_ascii_run = run_text.len() >= cache::ASCII_TABLE_WARMUP_BYTES;
 +        let mut need_insert_cold = false;
 +        match scx.ascii_table_cache.get_mut(&plan_key) {
 +            Some(cache::AsciiTableState::Ready(table)) => {
@@ -4421,16 +5025,25 @@ index f1ad855..f6db80e 100644
 +                    scx.ascii_table_hits += 1;
 +                    return;
 +                }
++                segmented_plan = table.plan_segments(
++                    run_text.as_bytes(),
++                    used_mask,
++                    text_is_plain_ascii,
++                    whole_text,
++                );
 +            }
 +            Some(cache::AsciiTableState::Cold(runs)) => {
 +                *runs = runs.saturating_add(1);
-+                if *runs >= cache::ASCII_TABLE_WARMUP_RUNS {
++                if *runs >= cache::ASCII_TABLE_WARMUP_RUNS || large_ascii_run {
 +                    build_ascii_table = true;
 +                }
 +            }
 +            Some(cache::AsciiTableState::Ineligible) => {}
 +            None => {
 +                need_insert_cold = true;
++                if large_ascii_run {
++                    build_ascii_table = true;
++                }
 +            }
 +        }
 +        if need_insert_cold {
@@ -4523,13 +5136,79 @@ index f1ad855..f6db80e 100644
 +            *shaper_grew = true;
 +            if let Some(used_mask) = run_ascii_mask
 +                && let cache::AsciiTableState::Ready(table) = &*slot
-+                && table.can_shape(
++            {
++                if table.can_shape(
 +                    run_text.as_bytes(),
 +                    used_mask,
 +                    text_is_plain_ascii,
 +                    whole_text,
-+                )
-+            {
++                ) {
++                    let metrics = resolve_run_metrics(
++                        &mut scx.run_metrics_cache,
++                        font,
++                        options,
++                        table.normalized_coords(),
++                        shaper_grew,
++                    );
++                    shaped_text.push_ascii_run(
++                        text,
++                        range,
++                        segment,
++                        options,
++                        char_info,
++                        char_style_indices,
++                        font,
++                        table,
++                        metrics,
++                    );
++                    scx.ascii_table_hits += 1;
++                    scx.unicode_buffer = Some(buffer);
++                    return;
++                }
++                segmented_plan = table.plan_segments(
++                    run_text.as_bytes(),
++                    used_mask,
++                    text_is_plain_ascii,
++                    whole_text,
++                );
++            }
++        }
++    }
++
++    if let Some(plan) = segmented_plan {
++        let plan_key = cache::ShapePlanKey::new(
++            font.font.data.id(),
++            font.font.index,
++            &font.synthesis,
++            direction,
++            hb_script,
++            language.cloned(),
++            &scx.features,
++            Some(options.variations),
++        );
++        if let Some(cache::AsciiTableState::Ready(table)) = scx.ascii_table_cache.get_mut(&plan_key)
++        {
++            let (ok, returned_buf) = try_shape_ascii_segmented(
++                text,
++                &range,
++                options,
++                direction,
++                hb_script,
++                language,
++                &scx.features,
++                &harf_shaper,
++                shaper_plan,
++                table,
++                &plan,
++                buffer,
++                &mut scx.peak_buffer_chars,
++                &mut scx.seg_glyph_infos,
++                &mut scx.seg_glyph_positions,
++                &mut scx.seg_span_glyphs,
++                shaper_grew,
++            );
++            buffer = returned_buf;
++            if ok {
 +                let metrics = resolve_run_metrics(
 +                    &mut scx.run_metrics_cache,
 +                    font,
@@ -4537,7 +5216,7 @@ index f1ad855..f6db80e 100644
 +                    table.normalized_coords(),
 +                    shaper_grew,
 +                );
-+                shaped_text.push_ascii_run(
++                shaped_text.push_segmented_ascii_run(
 +                    text,
 +                    range,
 +                    segment,
@@ -4546,6 +5225,9 @@ index f1ad855..f6db80e 100644
 +                    char_style_indices,
 +                    font,
 +                    table,
++                    &scx.seg_span_glyphs,
++                    &scx.seg_glyph_infos,
++                    &scx.seg_glyph_positions,
 +                    metrics,
 +                );
 +                scx.ascii_table_hits += 1;
@@ -4620,10 +5302,192 @@ index f1ad855..f6db80e 100644
 +    scx.unicode_buffer = Some(glyph_buffer.clear());
 +}
 +
++/// Shapes only the padded contextual/ligature dirty spans in `plan` via `harf_shaper` with
++/// relative cluster indices, verifying boundary guards for 0-ULP parity with full-run `harfrust`
++/// shaping before any clean bytes are emitted.
++fn try_shape_ascii_segmented(
++    text: &str,
++    range: &TextRange,
++    options: &ShapeOptions<'_>,
++    direction: harfrust::Direction,
++    hb_script: harfrust::Script,
++    language: Option<&harfrust::Language>,
++    features: &[harfrust::Feature],
++    harf_shaper: &harfrust::Shaper<'_>,
++    shaper_plan: &harfrust::ShapePlan,
++    table: &ascii_table::AsciiShapeTable,
++    plan: &ascii_table::SegmentPlan,
++    mut buffer: harfrust::UnicodeBuffer,
++    peak_buffer_chars: &mut usize,
++    seg_glyph_infos: &mut Vec<harfrust::GlyphInfo>,
++    seg_glyph_positions: &mut Vec<harfrust::GlyphPosition>,
++    seg_span_glyphs: &mut Vec<(u32, u32, u32)>,
++    shaper_grew: &mut bool,
++) -> (bool, harfrust::UnicodeBuffer) {
++    let run_bytes = &text.as_bytes()[range.byte_range.clone()];
++    let n = run_bytes.len();
++    let guard = usize::from(table.segment_guard());
++    if guard == 0 {
++        return (false, buffer);
++    }
++
++    let dirty_spans = plan.dirty_spans();
++    let infos_cap_before = seg_glyph_infos.capacity();
++    let pos_cap_before = seg_glyph_positions.capacity();
++    let spans_cap_before = seg_span_glyphs.capacity();
++    seg_glyph_infos.clear();
++    seg_glyph_positions.clear();
++    seg_span_glyphs.clear();
++    seg_glyph_infos.reserve(plan.dirty_bytes());
++    seg_glyph_positions.reserve(plan.dirty_bytes());
++    seg_span_glyphs.reserve(dirty_spans.len());
++    if seg_glyph_infos.capacity() != infos_cap_before
++        || seg_glyph_positions.capacity() != pos_cap_before
++        || seg_span_glyphs.capacity() != spans_cap_before
++    {
++        *shaper_grew = true;
++    }
++
++    for &(d_start_u32, d_end_u32) in dirty_spans {
++        let d_start = d_start_u32 as usize;
++        let d_end = d_end_u32 as usize;
++        let d_len = d_end - d_start;
++        buffer.clear();
++        buffer.set_cluster_level(harfrust::BufferClusterLevel::MonotoneCharacters);
++        buffer.reserve(d_len);
++        if d_len > *peak_buffer_chars {
++            *peak_buffer_chars = d_len;
++            *shaper_grew = true;
++        }
++        #[expect(clippy::cast_possible_truncation, reason = "run length fits in u32")]
++        for (i, &b) in run_bytes[d_start..d_end].iter().enumerate() {
++            buffer.add(char::from(b), i as u32);
++        }
++        let abs_start = range.byte_range.start + d_start;
++        let abs_end = range.byte_range.start + d_end;
++        buffer.set_pre_context(&text[..abs_start]);
++        buffer.set_post_context(&text[abs_end..]);
++        buffer.set_direction(direction);
++        buffer.set_script(hb_script);
++        if let Some(lang) = language {
++            buffer.set_language(lang.clone());
++        }
++
++        let gbuf = harf_shaper.shape(
++            buffer,
++            HarfShapeOptions::new()
++                .plan(Some(shaper_plan))
++                .features(features)
++                .point_size(Some(options.font_size)),
++        );
++        let (infos, positions) = (gbuf.glyph_infos(), gbuf.glyph_positions());
++        let min_needed = usize::from(d_start > 0) * guard + usize::from(d_end < n) * guard;
++        if infos.len() != positions.len() || infos.len() < min_needed {
++            return (false, gbuf.clear());
++        }
++
++        if d_start > 0 {
++            for k in 0..guard {
++                let pos = d_start + k;
++                let b = run_bytes[pos];
++                if b < 0x20 {
++                    return (false, gbuf.clear());
++                }
++                let idx = usize::from(b - 0x20);
++                let next_b = run_bytes[pos + 1];
++                let expected_adv = table.base_x_advance(idx).saturating_add(if next_b >= 0x20 {
++                    table.pair_delta(b, next_b)
++                } else {
++                    0
++                });
++                let info = &infos[k];
++                let gp = &positions[k];
++                #[expect(clippy::cast_possible_truncation, reason = "guard fits in u32")]
++                let expected_cluster = k as u32;
++                if info.cluster != expected_cluster
++                    || info.glyph_id != u32::from(table.glyph_id(idx))
++                    || gp.x_offset != 0
++                    || gp.y_offset != 0
++                    || gp.y_advance != 0
++                    || gp.x_advance != expected_adv
++                {
++                    return (false, gbuf.clear());
++                }
++            }
++        }
++        if d_end < n {
++            let tail_start = infos.len() - guard;
++            for k in 0..guard {
++                let pos = d_end - guard + k;
++                let b = run_bytes[pos];
++                if b < 0x20 {
++                    return (false, gbuf.clear());
++                }
++                let idx = usize::from(b - 0x20);
++                let expected_adv = if k + 1 < guard {
++                    let next_b = run_bytes[pos + 1];
++                    table.base_x_advance(idx).saturating_add(if next_b >= 0x20 {
++                        table.pair_delta(b, next_b)
++                    } else {
++                        0
++                    })
++                } else {
++                    table.base_x_advance(idx)
++                };
++                let info = &infos[tail_start + k];
++                let gp = &positions[tail_start + k];
++                #[expect(clippy::cast_possible_truncation, reason = "run length fits in u32")]
++                let expected_cluster = (d_len - guard + k) as u32;
++                if info.cluster != expected_cluster
++                    || info.glyph_id != u32::from(table.glyph_id(idx))
++                    || gp.x_offset != 0
++                    || gp.y_offset != 0
++                    || gp.y_advance != 0
++                    || gp.x_advance != expected_adv
++                {
++                    return (false, gbuf.clear());
++                }
++            }
++        }
++
++        seg_glyph_infos.extend_from_slice(infos);
++        seg_glyph_positions.extend_from_slice(positions);
++        if d_end < n {
++            let last_b = run_bytes[d_end - 1];
++            let next_b = run_bytes[d_end];
++            if next_b >= 0x20
++                && let Some(last_pos) = seg_glyph_positions.last_mut()
++            {
++                last_pos.x_advance = last_pos
++                    .x_advance
++                    .saturating_add(table.pair_delta(last_b, next_b));
++            }
++        }
++        let Ok(glyph_end_u32) = u32::try_from(seg_glyph_infos.len()) else {
++            if seg_glyph_infos.capacity() != infos_cap_before
++                || seg_glyph_positions.capacity() != pos_cap_before
++                || seg_span_glyphs.capacity() != spans_cap_before
++            {
++                *shaper_grew = true;
++            }
++            return (false, gbuf.clear());
++        };
++        seg_span_glyphs.push((d_start_u32, d_end_u32, glyph_end_u32));
++        if seg_glyph_infos.capacity() != infos_cap_before
++            || seg_glyph_positions.capacity() != pos_cap_before
++            || seg_span_glyphs.capacity() != spans_cap_before
++        {
++            *shaper_grew = true;
++        }
++        buffer = gbuf.clear();
++    }
++    (true, buffer)
++}
++
  /// Shape one segment.
  ///
  /// Returns `Err(())` if shaping should be aborted, which happens iff [`FontSelector::select_font`]
-@@ -227,12 +683,14 @@ impl Shaper {
+@@ -227,12 +1030,14 @@ impl Shaper {
  fn shape_segment(
      scx: &mut Shaper,
      text: &str,
@@ -4638,7 +5502,7 @@ index f1ad855..f6db80e 100644
  ) -> Result<(), ()> {
      select_font.begin_segment(segment, options);
  
-@@ -249,8 +707,6 @@ fn shape_segment(
+@@ -249,8 +1054,6 @@ fn shape_segment(
          return Ok(()); // No clusters
      }
  
@@ -4647,7 +5511,7 @@ index f1ad855..f6db80e 100644
      // Shaping inputs that are constant over the segment.
      let direction = if segment.bidi_level.is_rtl() {
          harfrust::Direction::RightToLeft
-@@ -271,110 +727,39 @@ fn shape_segment(
+@@ -271,110 +1074,42 @@ fn shape_segment(
          )
      }));
  
@@ -4656,7 +5520,13 @@ index f1ad855..f6db80e 100644
 -        // TODO: How do we want to handle errors like this?
 -        let font_ref =
 -            harfrust::FontRef::from_index(font.font.data.as_ref(), font.font.index).unwrap();
--
++    // Pre-scan plain ASCII segments once so single-run shaping avoids rescanning bytes, while
++    // keeping exact per-grapheme `select_font` calls to preserve font-stack fallback priority and
++    // custom selector behaviour with zero duplicate callbacks.
++    let seg_ascii_mask = (segment_text.len() == segment_char_info.len())
++        .then(|| ascii_table::scan_plain_ascii(segment_text.as_bytes()))
++        .flatten();
+ 
 -        // Create harfrust shaper
 -        let shaper_data = scx.shape_data_cache.entry(
 -            cache::ShapeDataKey::new(font.font.data.id(), font.font.index),
@@ -4686,8 +5556,23 @@ index f1ad855..f6db80e 100644
 -                font.font.data.id(),
 -                font.font.index,
 -                &font.synthesis,
--                direction,
--                hb_script,
++    // Opt-in single-face ASCII fast path: selectors that override `select_ascii_run` can
++    // verify segment-wide coverage in one `u128` check and skip per-grapheme `select_font`.
++    // Callers with a verified primary face can also scope `Shaper::with_ascii_font_hint`.
++    if let Some(used_mask) = seg_ascii_mask {
++        let fast_font = select_font
++            .select_ascii_run(segment, options, segment_char_style_indices, used_mask)
++            .map(FontInstance::from)
++            .or_else(|| match_ascii_font_hint(used_mask, segment_char_style_indices));
++        if let Some(run_font) = fast_font {
++            shape_run(
++                scx,
++                text,
++                text_is_plain_ascii,
++                segment,
++                options,
+                 direction,
+                 hb_script,
 -                language.clone(),
 -                &scx.features,
 -                Some(options.variations),
@@ -4730,7 +5615,17 @@ index f1ad855..f6db80e 100644
 -
 -        if let Some(lang) = &language {
 -            buffer.set_language(lang.clone());
--        }
++                language.as_ref(),
++                char_info,
++                char_style_indices,
++                &run_font,
++                segment.range.clone(),
++                Some(used_mask),
++                shaped_text,
++                shaper_grew,
++            );
++            return Ok(());
+         }
 -
 -        let glyph_buffer = harf_shaper.shape(
 -            buffer,
@@ -4739,52 +5634,27 @@ index f1ad855..f6db80e 100644
 -                .features(&scx.features)
 -                .point_size(Some(options.font_size)),
 -        );
-+    // Pre-scan plain ASCII segments once so single-run shaping avoids rescanning bytes, while
-+    // keeping exact per-grapheme `select_font` calls to preserve font-stack fallback priority and
-+    // custom selector behaviour with zero duplicate callbacks.
-+    let seg_ascii_mask = (segment_text.len() == segment_char_info.len())
-+        .then(|| ascii_table::scan_plain_ascii(segment_text.as_bytes()))
-+        .flatten();
- 
+-
 -        shaped_text.push_run(
-+    // Opt-in single-face ASCII fast path: selectors that override `select_ascii_run` can
-+    // verify segment-wide coverage in one `u128` check and skip per-grapheme `select_font`.
-+    if let Some(used_mask) = seg_ascii_mask
-+        && let Some(font) =
-+            select_font.select_ascii_run(segment, options, segment_char_style_indices, used_mask)
-+    {
-+        let run_font: FontInstance = font.into();
-+        shape_run(
-+            scx,
-             text,
+-            text,
 -            range,
-+            text_is_plain_ascii,
-             segment,
-             options,
-+            direction,
-+            hb_script,
-+            language.as_ref(),
-             char_info,
-             char_style_indices,
+-            segment,
+-            options,
+-            char_info,
+-            char_style_indices,
 -            font,
 -            &glyph_buffer,
 -            harf_shaper.coords(),
-+            &run_font,
-+            segment.range.clone(),
-+            Some(used_mask),
-+            shaped_text,
-+            shaper_grew,
-         );
+-        );
 -
 -        // Replace buffer to reuse allocation in the next run.
 -        scx.unicode_buffer = Some(glyph_buffer.clear());
 -    };
-+        return Ok(());
 +    }
  
      // This is the run being accumulated, i.e., consecutive graphemes for which `select_font`
      // returns the same font.
-@@ -398,7 +783,8 @@ fn shape_segment(
+@@ -398,7 +1133,8 @@ fn shape_segment(
  
      for grapheme_length in grapheme_lengths {
          let (byte_start, char_start) = (byte_end, char_end);
@@ -4794,7 +5664,7 @@ index f1ad855..f6db80e 100644
          char_end += grapheme_length;
          let grapheme = TextRange {
              byte_range: byte_start..byte_end,
-@@ -406,7 +792,7 @@ fn shape_segment(
+@@ -406,7 +1142,7 @@ fn shape_segment(
          };
  
          let font = select_font
@@ -4803,7 +5673,7 @@ index f1ad855..f6db80e 100644
              .ok_or(())?;
  
          if let Some((run_font, run_range)) = &mut run
-@@ -415,15 +801,51 @@ fn shape_segment(
+@@ -415,15 +1151,51 @@ fn shape_segment(
              run_range.byte_range.end = byte_end;
              run_range.char_range.end = char_end;
          } else {
@@ -4858,7 +5728,7 @@ index f1ad855..f6db80e 100644
      }
  
      Ok(())
-@@ -447,6 +869,116 @@ fn variations_iter<'a>(
+@@ -447,6 +1219,116 @@ fn variations_iter<'a>(
          }))
  }
  
@@ -4975,7 +5845,7 @@ index f1ad855..f6db80e 100644
  pub(crate) fn script_to_harfrust(script: fontique::Script) -> harfrust::Script {
      harfrust::Script::from_iso15924_tag(harfrust::Tag::new(&script.to_bytes()))
          .unwrap_or(harfrust::script::UNKNOWN)
-@@ -473,4 +1005,21 @@ pub trait FontSelector {
+@@ -473,4 +1355,21 @@ pub trait FontSelector {
          options: &ShapeOptions<'_>,
          cluster: &mut CharCluster,
      ) -> Option<FontInstanceRef<'_>>;

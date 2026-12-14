@@ -1,23 +1,98 @@
 // Copyright 2018 the Resvg Authors
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
-use strict_num::ApproxEqUlps;
 use svgtypes::{Align, AspectRatio};
 pub use tiny_skia_path::{NonZeroRect, Rect, Size, Transform};
+
+/// Approximate equality comparisons within ULPs (Units in the Last Place).
+pub trait ApproxEqUlps {
+    /// Signed integer type representing ULP counts.
+    type Ulps: Copy;
+
+    /// Tests whether `self` and `other` are within `ulps` ULPs.
+    fn approx_eq_ulps(&self, other: &Self, ulps: Self::Ulps) -> bool;
+
+    /// Tests whether `self` and `other` are not within `ulps` ULPs.
+    #[inline]
+    fn approx_ne_ulps(&self, other: &Self, ulps: Self::Ulps) -> bool {
+        !self.approx_eq_ulps(other, ulps)
+    }
+}
+
+impl ApproxEqUlps for f32 {
+    type Ulps = i32;
+
+    #[inline]
+    fn approx_eq_ulps(&self, other: &f32, ulps: i32) -> bool {
+        if *self == *other {
+            return true;
+        }
+        if self.is_sign_positive() != other.is_sign_positive() {
+            return false;
+        }
+        let diff = (self.to_bits() as i32).wrapping_sub(other.to_bits() as i32);
+        diff >= -ulps && diff <= ulps
+    }
+}
+
+impl ApproxEqUlps for f64 {
+    type Ulps = i64;
+
+    #[inline]
+    fn approx_eq_ulps(&self, other: &f64, ulps: i64) -> bool {
+        if *self == *other {
+            return true;
+        }
+        if self.is_sign_positive() != other.is_sign_positive() {
+            return false;
+        }
+        let diff = (self.to_bits() as i64).wrapping_sub(other.to_bits() as i64);
+        diff >= -ulps && diff <= ulps
+    }
+}
+
+impl ApproxEqUlps for strict_num::PositiveF32 {
+    type Ulps = i32;
+
+    #[inline]
+    fn approx_eq_ulps(&self, other: &Self, ulps: i32) -> bool {
+        self.get().approx_eq_ulps(&other.get(), ulps)
+    }
+}
+
+impl ApproxEqUlps for strict_num::NonZeroPositiveF32 {
+    type Ulps = i32;
+
+    #[inline]
+    fn approx_eq_ulps(&self, other: &Self, ulps: i32) -> bool {
+        self.get().approx_eq_ulps(&other.get(), ulps)
+    }
+}
+
+impl ApproxEqUlps for strict_num::NormalizedF32 {
+    type Ulps = i32;
+
+    #[inline]
+    fn approx_eq_ulps(&self, other: &Self, ulps: i32) -> bool {
+        self.get().approx_eq_ulps(&other.get(), ulps)
+    }
+}
 
 /// Approximate zero equality comparisons.
 pub trait ApproxZeroUlps: ApproxEqUlps {
     /// Checks if the number is approximately zero.
-    fn approx_zero_ulps(&self, ulps: <Self::Flt as strict_num::Ulps>::U) -> bool;
+    fn approx_zero_ulps(&self, ulps: Self::Ulps) -> bool;
 }
 
 impl ApproxZeroUlps for f32 {
+    #[inline]
     fn approx_zero_ulps(&self, ulps: i32) -> bool {
         self.approx_eq_ulps(&0.0, ulps)
     }
 }
 
 impl ApproxZeroUlps for f64 {
+    #[inline]
     fn approx_zero_ulps(&self, ulps: i64) -> bool {
         self.approx_eq_ulps(&0.0, ulps)
     }

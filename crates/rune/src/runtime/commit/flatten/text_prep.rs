@@ -145,8 +145,11 @@ pub(super) fn prepare_text(
         t.redacted = true;
         t.clear_shape();
         if let Some(inp) = input {
+            crate::text::ParagraphLayout::evict_model_edit_hints(inp.edit.model_id());
             if t.is_input_plain_content() {
                 t.replace_content(inp.edit.display().0.into());
+            } else {
+                t.content.materialize_owned();
             }
         } else {
             t.cold.secure_revealed = true;

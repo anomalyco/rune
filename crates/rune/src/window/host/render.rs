@@ -282,6 +282,8 @@ impl FrameProfile {
 mod prepare;
 #[cfg(test)]
 pub(super) use self::prepare::is_compositor_active;
+#[cfg(test)]
+pub(super) use self::prepare::prepare_default_ui_for_upload;
 pub(super) use self::prepare::prepare_window_render;
 
 /// Outcome of encoding one window frame, separating compositor animation from actual GPU loss.
@@ -353,12 +355,7 @@ pub(super) fn render_window_frame(
                 loop_check_on: rt.loop_check_on(),
                 dirty_images_none: rt.images.dirty_images().is_none(),
                 surfaces_empty: rt.surfaces.is_empty(),
-                effects_empty: rt.element_shaders().is_empty()
-                    && rt.layer_masks().is_empty()
-                    && rt.layer_motion_blurs().is_empty()
-                    && rt.layer_scroll_fade_blurs().is_empty()
-                    && rt.layer_drop_shadows().is_empty()
-                    && rt.backdrop_filters().is_empty(),
+                effects_empty: has_no_effects(rt),
                 has_gpu_timer: renderer.has_gpu_timer(),
                 extra_layer_passes: renderer.layer_stats().extra_passes,
             };
@@ -478,6 +475,18 @@ pub(super) fn render_window_frame(
 mod submit;
 pub(super) use submit::submit_and_present_window;
 
+/// Whether the frame carries no element shaders, layer masks/blurs/shadows, or backdrop filters.
+#[cfg(not(target_arch = "wasm32"))]
+#[inline]
+pub(super) fn has_no_effects(rt: &crate::runtime::RuntimeCore) -> bool {
+    rt.element_shaders().is_empty()
+        && rt.layer_masks().is_empty()
+        && rt.layer_motion_blurs().is_empty()
+        && rt.layer_scroll_fade_blurs().is_empty()
+        && rt.layer_drop_shadows().is_empty()
+        && rt.backdrop_filters().is_empty()
+}
+
 /// Fail-closed pre-lock soundness gate for the empty-damage unchanged-instances cached blit path.
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Copy, Debug)]
@@ -580,9 +589,7 @@ fn try_draw_empty_damage_blit_core(
         return false;
     }
     let runs = d.runs.take();
-    if let Some(retired) = d.retained.promote_or_invalidate_with(|tex| {
-        rune_gpu::set_texture_purgeable(tex, rune_gpu::PurgeableState::NonVolatile)
-    }) {
+    if let Some(retired) = d.retained.promote_non_volatile_or_invalidate() {
         d.armed.clear();
         d.loop_armed = false;
         d.copy_ring.reset();

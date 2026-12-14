@@ -12,7 +12,7 @@ use objc2::runtime::ProtocolObject;
 #[cfg(debug_assertions)]
 use objc2_foundation::NSString;
 use objc2_metal::{MTLBinaryArchive, MTLCommandBuffer, MTLCommandEncoder, MTLComputeCommandEncoder, MTLComputePassDescriptor, MTLComputePipelineDescriptor, MTLComputePipelineState, MTLDevice, MTLSize};
-use parking_lot::Mutex;
+use rune_core::sync::Mutex;
 use wgpu::custom::*;
 
 
@@ -315,10 +315,18 @@ impl MetalComputePass {
                     }
                     super::arg_buffer::apply_compute(enc, base.buffers, &binds.arg_buffers, &group.indirect_resources);
                 }
-                for (slot, _) in &binds.acceleration_structures {
-                    slots.invalidate_buffer(usize::from(base.buffers + slot));
+                #[cfg(feature = "metal-ray-query")]
+                {
+                    for (slot, _) in &binds.acceleration_structures {
+                        slots.invalidate_buffer(usize::from(base.buffers + slot));
+                    }
+                    super::ray_query::apply_compute(rec, enc, group, base.buffers, keep)
                 }
-                super::ray_query::apply_compute(rec, enc, group, base.buffers, keep)
+                #[cfg(not(feature = "metal-ray-query"))]
+                {
+                    let _ = (rec, keep);
+                    true
+                }
             },
             |groups, scratch, keep, slots| {
                 let Some(slot) = layout.stages[COMPUTE].sizes_buffer else { return true };

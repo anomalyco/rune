@@ -70,6 +70,7 @@ path = "examples/minimal.rs"
 
 [dependencies.bytemuck]
 version = "1.16"
+features = ["derive"]
 
 [dependencies.gif]
 version = "0.14.1"
@@ -81,9 +82,6 @@ optional = true
 
 [dependencies.log]
 version = "0.4"
-
-[dependencies.rgb]
-version = "0.8"
 
 [dependencies.svgtypes]
 version = "0.16.2"

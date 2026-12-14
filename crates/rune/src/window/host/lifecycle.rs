@@ -294,7 +294,6 @@ impl Host {
         }
         #[cfg(not(any(target_os = "macos", target_os = "windows", x11)))]
         let _ = w;
-
     }
 
     /// Whether this window is currently idle and eligible to defer a redraw for `Tx::hold_frame`.
@@ -732,6 +731,7 @@ impl Host {
     }
 
     pub(in crate::window) fn rest_step(&mut self, event: RestEvent) {
+        #[cfg(target_os = "macos")] if matches!(event, RestEvent::Unseen) { crate::platform::macos::launch::on_window_rest(self.slot as u64); }
         for effect in rest::step(&mut self.rest, event) {
             match effect {
                 RestEffect::TrimUnused => self.trim_unused(),
@@ -770,7 +770,7 @@ impl Host {
     }
 
     fn give_back(&mut self, all: bool) {
-        self.give_back_with_warning(all, false); #[cfg(target_os = "macos")] self.on_macos_drawable_rest(all);
+        self.give_back_with_warning(all, false); #[cfg(target_os = "macos")] { self.on_macos_drawable_rest(all); crate::platform::macos::launch::on_window_rest(self.slot as u64); }
     }
 
     pub(in crate::window) fn give_back_with_warning(&mut self, all: bool, memory_warning: bool) {

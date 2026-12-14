@@ -343,9 +343,9 @@ fn flags_feature_gating() {
 #[test]
 fn flags_empty_without_dev_tooling() {
     assert!(flags_for(false).is_empty());
-    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions))]
+    #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
     assert_eq!(flags(), flags_for(true));
-    #[cfg(not(any(feature = "tooling", feature = "hot", debug_assertions)))]
+    #[cfg(not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)))]
     assert!(flags().is_empty());
 }
 
@@ -699,7 +699,7 @@ fn non_tooling_release_builds_gate_overlay_vtable_and_live_tooling_hooks() {
     let erased = include_str!("../window/spec/erased.rs").replace("\r\n", "\n");
     assert!(
         erased.contains(
-            "#[cfg(not(any(feature = \"tooling\", feature = \"hot\", debug_assertions, test)))]\n    fn take_overlays(&mut self) -> Vec<AnyWindowSpec> { Vec::new() }"
+            "#[cfg(not(any(feature = \"tooling\", feature = \"hot\", all(debug_assertions, feature = \"json\"), test)))]\n    fn take_overlays(&mut self) -> Vec<AnyWindowSpec> { Vec::new() }"
         ),
         "Erased<S>::take_overlays must stub out without tooling so ErasedOverlay is never instantiated"
     );
@@ -723,11 +723,11 @@ fn non_tooling_release_builds_gate_overlay_vtable_and_live_tooling_hooks() {
 
     let host = include_str!("../window/host.rs").replace("\r\n", "\n");
     for gated in [
-        "#[cfg(any(feature = \"tooling\", feature = \"hot\", debug_assertions, test))]\npub(in crate::window) mod inspect;",
-        "#[cfg(any(feature = \"tooling\", feature = \"hot\", debug_assertions, test))]\npub(in crate::window) mod window_script;",
-        "#[cfg(any(feature = \"tooling\", feature = \"hot\", debug_assertions, test))]\n    pub(in crate::window) trace: Option<crate::tooling::Trace>,",
-        "#[cfg(any(feature = \"tooling\", feature = \"hot\", debug_assertions, test))]\n    pub(in crate::window) window_script: Option<window_script::WindowScript>,",
-        "#[cfg(any(feature = \"tooling\", feature = \"hot\", debug_assertions, test))]\n    pub(in crate::window) inspect: crate::tooling::inspect_socket::HostInspectState,",
+        "#[cfg(any(feature = \"tooling\", feature = \"hot\", all(debug_assertions, feature = \"json\"), test))]\npub(in crate::window) mod inspect;",
+        "#[cfg(any(feature = \"tooling\", feature = \"hot\", all(debug_assertions, feature = \"json\"), test))]\npub(in crate::window) mod window_script;",
+        "#[cfg(any(feature = \"tooling\", feature = \"hot\", all(debug_assertions, feature = \"json\"), test))]\n    pub(in crate::window) trace: Option<crate::tooling::Trace>,",
+        "#[cfg(any(feature = \"tooling\", feature = \"hot\", all(debug_assertions, feature = \"json\"), test))]\n    pub(in crate::window) window_script: Option<window_script::WindowScript>,",
+        "#[cfg(any(feature = \"tooling\", feature = \"hot\", all(debug_assertions, feature = \"json\"), test))]\n    pub(in crate::window) inspect: crate::tooling::inspect_socket::HostInspectState,",
     ] {
         assert!(host.contains(gated), "missing release gate in window/host.rs: {gated}");
     }
@@ -735,7 +735,7 @@ fn non_tooling_release_builds_gate_overlay_vtable_and_live_tooling_hooks() {
     let startup = include_str!("../window/startup.rs").replace("\r\n", "\n");
     assert!(
         startup.contains(
-            "#[cfg(any(feature = \"tooling\", feature = \"hot\", debug_assertions, test))]\n    pub(super) inspect: Option<host::inspect::InspectBridge>,"
+            "#[cfg(any(feature = \"tooling\", feature = \"hot\", all(debug_assertions, feature = \"json\"), test))]\n    pub(super) inspect: Option<host::inspect::InspectBridge>,"
         ),
         "Windows::inspect must be gated out of non-tooling release builds"
     );
@@ -749,7 +749,7 @@ fn non_tooling_release_builds_gate_overlay_vtable_and_live_tooling_hooks() {
     let args = include_str!("args.rs").replace("\r\n", "\n");
     assert!(
         args.contains(
-            "#[cfg(any(feature = \"tooling\", feature = \"hot\", debug_assertions, test))]\n        if a.window_script.is_some()"
+            "#[cfg(any(feature = \"tooling\", feature = \"hot\", all(debug_assertions, feature = \"json\"), test))]\n        if a.window_script.is_some()"
         ),
         "Args::try_parse_split must gate try_read_window_script out of non-tooling release builds"
     );

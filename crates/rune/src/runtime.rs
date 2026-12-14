@@ -84,9 +84,11 @@ mod input;
 pub use input::arena as gesture_arena;
 #[cfg(any(target_os = "ios", test))]
 pub(crate) use input::app_ime::{KeyboardEdit, KeyboardTarget};
-#[cfg(any(target_os = "ios", test))]
+#[cfg(any(target_os = "ios", target_os = "windows", test))]
 pub(crate) use input::field_menu::EditAction;
 pub use input::LargeContentItem;
+#[cfg(target_os = "windows")]
+pub(crate) use input::paste::MAX_PENDING_PASTES;
 pub use input::paste::PasteRequest;
 pub use input::system_context_menu::SystemContextMenuTarget;
 #[cfg(any(target_os = "ios", test))]
@@ -107,7 +109,7 @@ pub(crate) use paint::build::drag_preview::PreparedDragPreview;
 pub(crate) use paint::HostDotCycleDraw;
 pub use paint::ScaledPaint;
 pub use paint::{CaretKind, FrameSnapshot, PaintCluster, PaintCommand, PaintTextRun, RoundedBox, SnapshotFrame, UnsupportedPaint};
-#[cfg(any(feature = "devtools", debug_assertions, test))]
+#[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
 mod paint_probe;
 pub(crate) mod panic_recovery;
 mod pick;
@@ -597,7 +599,7 @@ impl<S: 'static> Runtime<S> {
     }
 
     /// Attaches a live playground to this runtime and keeps `has_playground` in sync.
-    #[cfg_attr(not(any(feature = "devtools", debug_assertions, test)), allow(dead_code))]
+    #[cfg_attr(not(any(feature = "devtools", all(debug_assertions, feature = "json"), test)), allow(dead_code))]
     pub(crate) fn attach_playground(&mut self, live: crate::playground::Live<S>) {
         self.hooks.playground = Some(Box::new(live));
         self.tree.attach_playground();

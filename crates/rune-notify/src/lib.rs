@@ -280,7 +280,7 @@ pub fn delivered(cb: impl FnOnce(Vec<DeliveredNotification>) + Send + 'static) {
     #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
     web::delivered(cb);
     #[cfg(target_os = "windows")]
-    cb(windows::delivered());
+    windows::delivered(cb);
     #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "linux", target_os = "macos", target_os = "windows", all(target_arch = "wasm32", target_os = "unknown"))))]
     cb(Vec::new());
 }

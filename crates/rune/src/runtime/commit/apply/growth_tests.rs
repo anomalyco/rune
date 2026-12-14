@@ -251,6 +251,7 @@ fn parallel_horizontal_container_caps_nested_deficit_by_tallest_sibling() {
     let outer_row_id = rt.tree.nodes[outer_row_idx].id;
     let (deficit, moving, _) = nested::compute_nested_growth_deficit(
         &rt.tree.nodes,
+        rt.core().commit.memo.present_len,
         &rt.commit.layout,
         &rt.commit.virtuals,
         &rt.motion,
@@ -344,4 +345,411 @@ fn removing_concurrently_growing_row_with_nested_deficit_freezes_at_presented_du
     }
     let g_closing = rt.core().motion.grows.get(&outer_row_id).copied().unwrap();
     assert!(g_closing.target == 0.0 && g_closing.h < 99.5, "expected closing after hold, got {g_closing:?}");
+}
+
+#[test]
+fn exiting_scroll_subtree_with_active_nested_growth_survives_layout_compaction_to_len_1() {
+    use crate::{Color, Cx, El, Env, GrowthSpec, Runtime, ScrollSpec, col, el};
+
+    struct State {
+        show: bool,
+        open: bool,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let mut root = col().w_full().h_full();
+        if s.show {
+            let fade = crate::Transition::opacity().springs(rune_motion::SpringPair {
+                enter: Spring::new(0.6, 0.0),
+                exit: Spring::new(0.6, 0.0),
+            });
+            let mut inner_fold = col()
+                .key("inner-fold")
+                .w_full()
+                .fold_glide(Spring::new(0.40, 0.0))
+                .child(el().key("hdr").w_full().h(24.0).fill(Color::WHITE));
+            if s.open {
+                inner_fold = inner_fold.child(el().key("body").w_full().h(80.0).fill(Color::WHITE));
+            }
+            let inner_stack = col()
+                .key("inner-stack")
+                .w_full()
+                .growth(GrowthSpec::default())
+                .child(inner_fold);
+            let wrapper = col()
+                .key("wrapper")
+                .w_full()
+                .child(el().key("lead").w_full().h(260.0).fill(Color::WHITE))
+                .child(inner_stack);
+            let vp = col()
+                .key("vp")
+                .size(300.0, 240.0)
+                .scroll(ScrollSpec::stick_bottom())
+                .child(wrapper);
+            let screen = col()
+                .key("screen")
+                .w_full()
+                .transition(fade)
+                .children((0..400).map(|i| el().key(format!("f{i}")).size(4.0, 0.0)))
+                .child(vp);
+            root = root.child(screen);
+        }
+        root
+    }
+
+    let mut rt = Runtime::new(State { show: true, open: false }, view, (300.0, 240.0), Env::new(true, 1.0));
+    rt.set_system_reduced_motion(false);
+    rt.frame(0.0);
+
+    rt.update(|s, tx| {
+        s.open = true;
+        tx.animated();
+    });
+    rt.frame(0.0);
+
+    let wrapper_before = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("wrapper")).unwrap();
+    let (deficit_before, moving_before, _) = nested::compute_nested_growth_deficit(
+        &rt.tree.nodes,
+        rt.core().commit.memo.present_len,
+        &rt.commit.layout,
+        &rt.commit.virtuals,
+        &rt.motion,
+        |nid| rt.core().is_exiting(nid),
+        wrapper_before,
+    );
+    assert!(moving_before && (deficit_before - 80.0).abs() <= 1e-3, "expected +80 pt deficit before exit, got {deficit_before}");
+
+    // Drop all 400+ nodes to a 1-node root mid-growth spring so LayoutStore compacts below
+    // the retired scroll subtree's old SlotIds.
+    rt.update(|s, tx| {
+        s.show = false;
+        tx.animated();
+    });
+    rt.frame(0.0);
+
+    let present_len = rt.core().commit.memo.present_len;
+    assert_eq!(present_len, 1, "only root must remain mounted after removing fading screen");
+    if rt.core().commit.layout.supports_subtree_layout() {
+        assert!(
+            rt.core().commit.layout.storage_stats().slot_capacity < 400,
+            "LayoutStore must compact below retired nodes' old SlotIds"
+        );
+    }
+    let vp_idx = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("vp")).unwrap();
+    let wrapper_idx = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("wrapper")).unwrap();
+    assert!(vp_idx >= present_len && wrapper_idx >= present_len, "exiting scroll subtree must sit in retired tail");
+    let wrapper_node = &rt.tree.nodes[wrapper_idx];
+    assert!(
+        rt.core().commit.layout.mounted_style(wrapper_node.id.0, wrapper_node.taffy).is_none(),
+        "retired wrapper must not be mounted in Taffy after compaction"
+    );
+    assert!(crate::runtime::commit::apply::node_stacks_vertically(&rt.commit.layout, wrapper_node));
+
+    let (deficit_after, moving_after, _) = nested::compute_nested_growth_deficit(
+        &rt.tree.nodes,
+        present_len,
+        &rt.commit.layout,
+        &rt.commit.virtuals,
+        &rt.motion,
+        |nid| rt.core().is_exiting(nid),
+        wrapper_idx,
+    );
+    assert!(moving_after && (deficit_after - 80.0).abs() <= 1e-3, "expected exact +80 pt deficit after compaction, got {deficit_after}");
+    let ov = rt.core().scroll_overflow(vp_idx);
+    let layout_ov = rt.core().scroll_layout_overflow(vp_idx);
+    assert!(
+        ((layout_ov - ov) - deficit_after).abs() <= 1e-3,
+        "scroll_overflow must preserve nested deficit without panicking: layout_ov={layout_ov}, ov={ov}, deficit={deficit_after}"
+    );
+    rt.frame(1.0 / 60.0);
+}
+
+#[test]
+fn panel_switch_nested_outer_and_inner_growth_survives_slot_recycling_and_preserves_axis() {
+    use crate::{Color, Cx, El, Env, GrowthSpec, Runtime, ScrollSpec, col, el, row};
+
+    struct State {
+        panel: u8,
+        open: bool,
+    }
+    fn mk_stack(stack_key: &'static str, fold_key: &'static str, add_h: f32, open: bool) -> El {
+        let mut fold = col()
+            .key(fold_key)
+            .w(120.0)
+            .fold_glide(Spring::new(0.40, 0.0))
+            .child(el().key("hdr").w_full().h(20.0).fill(Color::WHITE));
+        if open {
+            fold = fold.child(el().key("body").w_full().h(add_h).fill(Color::WHITE));
+        }
+        col().key(stack_key).w(120.0).growth(GrowthSpec::default()).child(fold)
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let content = match s.panel {
+            0 => {
+                let fade = crate::Transition::opacity().springs(rune_motion::SpringPair {
+                    enter: Spring::new(0.6, 0.0),
+                    exit: Spring::new(0.6, 0.0),
+                });
+                let v_wrap = col()
+                    .key("v-wrap")
+                    .w_full()
+                    .child(mk_stack("s1", "f1", 60.0, s.open))
+                    .child(mk_stack("s2", "f2", 40.0, s.open));
+                let h_wrap = row()
+                    .key("h-wrap")
+                    .w_full()
+                    .child(mk_stack("s3", "f3", 50.0, s.open))
+                    .child(el().key("tall-sib").w(120.0).h(120.0).fill(Color::WHITE));
+                let outer_row = col().key("outer-row").w_full().child(v_wrap).child(h_wrap);
+                let outer_stack = col()
+                    .key("outer-stack")
+                    .w_full()
+                    .growth(GrowthSpec::default())
+                    .child(outer_row);
+                col()
+                    .key("panel-a")
+                    .w_full()
+                    .transition(fade)
+                    .child(outer_stack)
+                    .children((0..380).map(|i| el().key(format!("pa{i}")).size(4.0, 0.0)))
+            }
+            1 => row()
+                .key("panel-b")
+                .w_full()
+                .children((0..300).map(|i| row().key(format!("pb{i}")).size(10.0, 1.0))),
+            _ => row()
+                .key("panel-c")
+                .w_full()
+                .children((0..420).map(|i| row().key(format!("pc{i}")).size(10.0, 1.0))),
+        };
+        col()
+            .key("vp")
+            .size(300.0, 260.0)
+            .scroll(ScrollSpec::stick_bottom())
+            .child(content)
+    }
+
+    let mut rt = Runtime::new(State { panel: 0, open: false }, view, (300.0, 260.0), Env::new(true, 1.0));
+    rt.set_system_reduced_motion(false);
+    rt.frame(0.0);
+
+    rt.update(|s, tx| {
+        s.open = true;
+        tx.animated();
+    });
+    rt.frame(0.0);
+
+    // Switch panel A (~400 nodes) -> panel B (300 horizontal rows, keeping live*4 > 1024 so
+    // sparse compaction does not clear the free list after freeing panel A's slots) ->
+    // panel C (420 horizontal rows, guaranteeing panel A's retired `col()` SlotIds are recycled
+    // by live `row()` nodes under both LayoutStore and baseline-taffy while panel A still fades).
+    for next_panel in [1u8, 2] {
+        rt.update(|s, tx| {
+            s.panel = next_panel;
+            tx.animated();
+        });
+        rt.frame(0.0);
+    }
+
+    let present_len = rt.core().commit.memo.present_len;
+    let v_idx = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("v-wrap")).unwrap();
+    let h_idx = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("h-wrap")).unwrap();
+    let outer_row_idx = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("outer-row")).unwrap();
+    assert!(v_idx >= present_len && h_idx >= present_len && outer_row_idx >= present_len);
+
+    let v_node = &rt.tree.nodes[v_idx];
+    let h_node = &rt.tree.nodes[h_idx];
+    assert!(rt.core().commit.layout.mounted_style(v_node.id.0, v_node.taffy).is_none());
+    assert!(rt.core().commit.layout.mounted_style(h_node.id.0, h_node.taffy).is_none());
+    let recycled_row = rt.tree.nodes[..present_len]
+        .iter()
+        .find(|n| n.taffy == v_node.taffy && n.id != v_node.id)
+        .expect("a live horizontal row() must recycle retired v-wrap's SlotId");
+    assert!(
+        !nested::node_stacks_vertically(&rt.commit.layout, recycled_row),
+        "recycled SlotId owner must be a live horizontal row()"
+    );
+    assert!(nested::node_stacks_vertically(&rt.commit.layout, v_node), "retired col() must preserve vertical axis despite row() slot recycling");
+    assert!(nested::node_stacks_forward_vertically(&rt.commit.layout, v_node), "retired col() must preserve forward-vertical axis");
+    assert!(!nested::node_stacks_vertically(&rt.commit.layout, h_node), "retired row() must preserve horizontal axis");
+
+    let (v_def, v_mv, _) = nested::compute_nested_growth_deficit(
+        &rt.tree.nodes, present_len, &rt.commit.layout, &rt.commit.virtuals, &rt.motion, |nid| rt.core().is_exiting(nid), v_idx,
+    );
+    let (h_def, h_mv, _) = nested::compute_nested_growth_deficit(
+        &rt.tree.nodes, present_len, &rt.commit.layout, &rt.commit.virtuals, &rt.motion, |nid| rt.core().is_exiting(nid), h_idx,
+    );
+    let (outer_def, _, _) = nested::compute_nested_growth_deficit(
+        &rt.tree.nodes, present_len, &rt.commit.layout, &rt.commit.virtuals, &rt.motion, |nid| rt.core().is_exiting(nid), outer_row_idx,
+    );
+    assert!(v_mv && (v_def - 100.0).abs() <= 1e-3, "retired col() must sum 60+40=100, not horizontal max 60, got {v_def}");
+    assert!(h_mv && h_def.abs() <= 1e-3, "retired row() must cap parallel deficit at 0, got {h_def}");
+    assert!((outer_def - 100.0).abs() <= 1e-3, "outer-row must preserve exact 100 pt deficit, got {outer_def}");
+    rt.frame(1.0 / 60.0);
+}
+
+#[test]
+fn nested_growth_deficit_exact_after_rest_trim_and_release_hidden_zero_capacity() {
+    use crate::{Color, Cx, El, Env, GrowthSpec, Runtime, ScrollSpec, col, el, row};
+
+    struct State {
+        open: bool,
+    }
+    fn mk_stack(stack_key: &'static str, fold_key: &'static str, add_h: f32, open: bool) -> El {
+        let mut fold = col()
+            .key(fold_key)
+            .w(120.0)
+            .fold_glide(Spring::new(0.40, 0.0))
+            .child(el().key("hdr").w_full().h(20.0).fill(Color::WHITE));
+        if open {
+            fold = fold.child(el().key("body").w_full().h(add_h).fill(Color::WHITE));
+        }
+        col().key(stack_key).w(120.0).growth(GrowthSpec::default()).child(fold)
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let v_wrap = col()
+            .key("v-wrap")
+            .w_full()
+            .child(mk_stack("s1", "f1", 60.0, s.open))
+            .child(mk_stack("s2", "f2", 40.0, s.open));
+        let h_wrap = row()
+            .key("h-wrap")
+            .w_full()
+            .child(mk_stack("s3", "f3", 80.0, s.open))
+            .child(el().key("mid-sib").w(120.0).h(60.0).fill(Color::WHITE));
+        let wrapper = col().key("wrapper").w_full().child(v_wrap).child(h_wrap);
+        col()
+            .key("vp")
+            .size(300.0, 260.0)
+            .scroll(ScrollSpec::stick_bottom())
+            .child(wrapper)
+    }
+
+    let mut rt = Runtime::new(State { open: false }, view, (300.0, 260.0), Env::new(true, 1.0));
+    rt.set_system_reduced_motion(false);
+    rt.frame(0.0);
+
+    rt.update(|s, tx| {
+        s.open = true;
+        tx.animated();
+    });
+    rt.frame(0.0);
+
+    let vp_idx = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("vp")).unwrap();
+    let v_idx = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("v-wrap")).unwrap();
+    let h_idx = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("h-wrap")).unwrap();
+    let measure = |rt: &Runtime<State>| {
+        let present = rt.core().commit.memo.present_len;
+        let v = nested::compute_nested_growth_deficit(
+            &rt.tree.nodes, present, &rt.commit.layout, &rt.commit.virtuals, &rt.motion, |nid| rt.core().is_exiting(nid), v_idx,
+        ).0;
+        let h = nested::compute_nested_growth_deficit(
+            &rt.tree.nodes, present, &rt.commit.layout, &rt.commit.virtuals, &rt.motion, |nid| rt.core().is_exiting(nid), h_idx,
+        ).0;
+        (v, h)
+    };
+
+    let (v0, h0) = measure(&rt);
+    assert!((v0 - 100.0).abs() <= 1e-3 && (h0 - 40.0).abs() <= 1e-3, "initial deficits mismatch: v={v0}, h={h0}");
+
+    rt.core_mut().trim_unused();
+    let (v_trim, h_trim) = measure(&rt);
+    assert!((v_trim - v0).abs() <= 1e-6 && (h_trim - h0).abs() <= 1e-6, "post-trim deficits drifted: ({v_trim}, {h_trim})");
+
+    rt.core_mut().rest();
+    let (v_rest, h_rest) = measure(&rt);
+    assert!((v_rest - v0).abs() <= 1e-6 && (h_rest - h0).abs() <= 1e-6, "post-rest deficits drifted: ({v_rest}, {h_rest})");
+
+    rt.core_mut().release_hidden();
+    assert_eq!(rt.core().commit.layout.storage_stats().slot_capacity, 0, "release_hidden must reset layout to zero capacity");
+    assert!(rt.core().commit.layout.mounted_style(rt.tree.nodes[v_idx].id.0, rt.tree.nodes[v_idx].taffy).is_none());
+    assert!(rt.core().commit.layout.mounted_style(rt.tree.nodes[h_idx].id.0, rt.tree.nodes[h_idx].taffy).is_none());
+    let (v_rel, h_rel) = measure(&rt);
+    assert!((v_rel - v0).abs() <= 1e-6 && (h_rel - h0).abs() <= 1e-6, "post-release_hidden deficits drifted: ({v_rel}, {h_rel})");
+    let _ = rt.core().scroll_overflow(vp_idx);
+}
+
+#[test]
+fn live_root_nested_growth_deficit_ignores_retired_tail_nodes() {
+    use crate::{Color, Cx, El, Env, GrowthSpec, Runtime, ScrollSpec, col, el};
+
+    struct State {
+        show_fading: bool,
+        open: bool,
+    }
+    fn mk_stack(stack_key: &'static str, fold_key: &'static str, add_h: f32, open: bool) -> El {
+        let mut fold = col()
+            .key(fold_key)
+            .w_full()
+            .fold_glide(Spring::new(0.40, 0.0))
+            .child(el().key("hdr").w_full().h(20.0).fill(Color::WHITE));
+        if open {
+            fold = fold.child(el().key("body").w_full().h(add_h).fill(Color::WHITE));
+        }
+        col().key(stack_key).w_full().growth(GrowthSpec::default()).child(fold)
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let mut live_wrap = col()
+            .key("live-wrap")
+            .w_full()
+            .child(mk_stack("live-stack", "live-fold", 30.0, s.open));
+        if s.show_fading {
+            let fade = crate::Transition::opacity().springs(rune_motion::SpringPair {
+                enter: Spring::new(0.6, 0.0),
+                exit: Spring::new(0.6, 0.0),
+            });
+            live_wrap = live_wrap.child(
+                col()
+                    .key("fading-branch")
+                    .w_full()
+                    .transition(fade)
+                    .child(mk_stack("retired-stack", "retired-fold", 80.0, s.open)),
+            );
+        }
+        col()
+            .key("vp")
+            .size(300.0, 260.0)
+            .scroll(ScrollSpec::stick_bottom())
+            .child(live_wrap)
+    }
+
+    let mut rt = Runtime::new(State { show_fading: true, open: false }, view, (300.0, 260.0), Env::new(true, 1.0));
+    rt.set_system_reduced_motion(false);
+    rt.frame(0.0);
+
+    rt.update(|s, tx| {
+        s.open = true;
+        tx.animated();
+    });
+    rt.frame(0.0);
+
+    rt.update(|s, tx| {
+        s.show_fading = false;
+        tx.animated();
+    });
+    rt.frame(0.0);
+
+    let present_len = rt.core().commit.memo.present_len;
+    let live_wrap_idx = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("live-wrap")).unwrap();
+    let fading_idx = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("fading-branch")).unwrap();
+    let retired_stack_idx = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("retired-stack")).unwrap();
+    assert!(live_wrap_idx < present_len, "live-wrap must remain in mounted prefix");
+    assert!(fading_idx >= present_len && retired_stack_idx >= present_len, "fading subtree must sit in retired tail");
+    assert_eq!(rt.tree.nodes[fading_idx].parent(), Some(live_wrap_idx));
+
+    // Even with `is_exiting = |_| false`, live-root clamping to `present_len` must exclude the
+    // retired tail (`+80 pt`) and report only the live child stack (`+30 pt`).
+    let (live_only, _, _) = nested::compute_nested_growth_deficit(
+        &rt.tree.nodes, present_len, &rt.commit.layout, &rt.commit.virtuals, &rt.motion, |_| false, live_wrap_idx,
+    );
+    assert!((live_only - 30.0).abs() <= 1e-3, "live root must ignore retired tail nodes, got {live_only}");
+
+    let (unclamped, _, _) = nested::compute_nested_growth_deficit(
+        &rt.tree.nodes, rt.tree.nodes.len(), &rt.commit.layout, &rt.commit.virtuals, &rt.motion, |_| false, live_wrap_idx,
+    );
+    assert!((unclamped - 110.0).abs() <= 1e-3, "unclamped control must see retired tail under live-wrap, got {unclamped}");
+
+    let (retired_own, _, _) = nested::compute_nested_growth_deficit(
+        &rt.tree.nodes, present_len, &rt.commit.layout, &rt.commit.virtuals, &rt.motion, |_| false, retired_stack_idx,
+    );
+    assert!((retired_own - 80.0).abs() <= 1e-3, "retired root must still scan its own retired subtree, got {retired_own}");
 }

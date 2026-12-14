@@ -268,7 +268,18 @@ impl Node {
             hover_within_idx: NodeTables::NO_HOVER_WITHIN,
             motion_idx: if old.motion_idx == NodeTables::OVERFLOW { NodeTables::DEFAULT_MOTION } else { old.motion_idx },
             inset_idx: if old.inset_idx == NodeTables::OVERFLOW { NodeTables::ZERO_INSET } else { old.inset_idx },
+            layout_flags: old.layout_flags,
         }
+    }
+
+    #[inline(always)]
+    pub(in crate::runtime) const fn stacks_vertically(&self) -> bool {
+        self.layout_flags.stacks_vertically()
+    }
+
+    #[inline(always)]
+    pub(in crate::runtime) const fn stacks_forward_vertically(&self) -> bool {
+        self.layout_flags.stacks_forward_vertically()
     }
 
     /// Its hover track's curves: its own explicit `El::hover_motion`, else the inherited
