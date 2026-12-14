@@ -105,12 +105,14 @@ pub(crate) use policy::{
     resolve_present_mode_with_compositor_clock, win32_compositor_clock_default_mailbox,
     win32_compositor_clock_supported,
 };
-#[cfg(all(not(target_arch = "wasm32"), any(test, target_os = "windows")))]
+#[cfg(target_os = "windows")]
 pub(crate) use policy::should_use_win32_compositor_pacer;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) use policy::resolve_present_mode;
+#[cfg(target_os = "macos")]
+pub(crate) use policy::present_mode_implies_vsync;
 #[cfg(all(not(target_arch = "wasm32"), any(test, target_os = "macos")))]
-pub(crate) use policy::{present_mode_implies_vsync, present_mode_tracks_fifo_drain};
+pub(crate) use policy::present_mode_tracks_fifo_drain;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) use policy::{present_mode, present_mode_with, present_mode_with_latency};
 #[cfg(not(target_arch = "wasm32"))]
