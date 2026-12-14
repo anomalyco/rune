@@ -317,6 +317,7 @@ fn in_place_focus_sync_promotes_secure_input_without_commit_and_invalidates_prev
         key: Key::Tab,
         mods: Mods::default(),
     });
+    rt.frame(1.0 / 60.0);
     assert_eq!(
         rt.stats.commits, commits_before,
         "local_only Tab focus move must not run a commit"

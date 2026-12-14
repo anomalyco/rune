@@ -260,6 +260,7 @@ impl Walk {
             Letter::Lost => {
                 self.rt.cancel_pointer();
                 self.dev.dragging = false;
+                self.dev.presses = None;
             }
             Letter::Down => self.scroll(false),
             Letter::Top => self.scroll(true),

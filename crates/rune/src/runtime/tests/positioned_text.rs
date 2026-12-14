@@ -629,6 +629,8 @@ fn positioned_text_link_paint_mouse_and_touch_press() {
     rt.frame(1.0 / 60.0);
     rt.core_mut().host.popups = Default::default();
     assert!(rt.state.clicked.is_empty());
+    rt.core_mut().clear_text_selection();
+    rt.frame(1.0 / 60.0);
 
     // 8. Touch crossing TOUCH_SLOP into vertical pan clears pressed paint immediately.
     let t4 = rt.core().clock;

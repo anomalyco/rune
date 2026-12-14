@@ -396,8 +396,28 @@ impl RuntimeCore {
                     inject_mid_pass_epoch_bump: std::mem::take(&mut this.commit.reuse.inject_mid_pass_epoch_bump),
                 };
                 let full_virtual_window = tx.cold.as_deref().is_some_and(|c| c.full_virtual_window);
+                let retry_env = (!full_virtual_window).then(|| {
+                    #[cfg(test)]
+                    let mut env = boundary_env.clone();
+                    #[cfg(not(test))]
+                    let env = boundary_env.clone();
+                    #[cfg(test)]
+                    { env.inject_mid_pass_epoch_bump = false; }
+                    env
+                });
                 let (m, text) = this.reused_measurement(app, true);
-                match m.remount_virtuals(text, boundary_env, full_virtual_window) {
+                let outcome = match m.remount_virtuals(text, boundary_env, full_virtual_window) {
+                    commit::remount::RemountOutcome::Retry => {
+                        if let Some(env) = retry_env {
+                            let (m, text) = this.reused_measurement(app, true);
+                            m.remount_virtuals(text, env, true)
+                        } else {
+                            commit::remount::RemountOutcome::Retry
+                        }
+                    }
+                    other => other,
+                };
+                match outcome {
                     commit::remount::RemountOutcome::Measured(measured) => Measured { selection, ..measured },
                     commit::remount::RemountOutcome::Retry => { this.refresh_layout_seen(); this.measure_retry(app, tx) }
                     commit::remount::RemountOutcome::Fallback => { this.refresh_layout_seen(); this.measure(app, tx) }

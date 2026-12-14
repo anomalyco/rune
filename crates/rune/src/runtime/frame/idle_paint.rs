@@ -88,10 +88,12 @@ impl RuntimeCore {
             let Some(st) = self.scroll.scrolls.get(&self.tree.nodes[s].id) else {
                 return false;
             };
+            if self.pointer.touch_scroll().is_some() {
+                return false;
+            }
             if st.moving()
                 || st.direct()
                 || st.coast() != 0.0
-                || st.held
                 || st.nudge.due().is_some()
                 || st.slack.moving()
                 || st.slack.height() == 0.0

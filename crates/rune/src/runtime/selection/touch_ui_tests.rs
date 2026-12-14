@@ -588,9 +588,9 @@ fn secondary_target_inside_virtual_rows_resolves_descendant_selectable_text_with
 
     // 2b. Non-selectable opaque painted sibling overlay INSIDE the same hit wrapper (no .hit())
     //     occludes txt-3 beneath it, so touch fallback must not pierce it.
-    let row3_rect = rt.presented("row-3").unwrap().0;
+    let row3_rect = rt.presented("vr3").unwrap().0;
     let txt3_rect = rt.presented("txt-3").unwrap().0;
-    let row3_id = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("row-3")).unwrap().id;
+    let row3_id = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("vr3")).unwrap().id;
     let (x3, y3) = (txt3_rect[0] + 10.0, txt3_rect[1] + txt3_rect[3] * 0.5);
     rt.core_mut().hit.push_hit(
         row3_id,
@@ -607,8 +607,8 @@ fn secondary_target_inside_virtual_rows_resolves_descendant_selectable_text_with
     // 3. Explicit on_secondary_press on row 2 still wins over descendant selectable text.
     let txt2_rect = rt.presented("txt-2").unwrap().0;
     let (x2, y2) = (txt2_rect[0] + 10.0, txt2_rect[1] + txt2_rect[3] * 0.5);
-    let target2 = rt.core().secondary_target(x2, y2).expect("row-2 target");
-    assert!(target2.ends_with("row-2"), "row on_secondary_press must win, got {target2}");
+    let target2 = rt.core().secondary_target(x2, y2).expect("vr2 target");
+    assert!(target2.ends_with("vr2"), "row on_secondary_press must win, got {target2}");
     rt.secondary_down(x2, y2);
     rt.secondary_up(x2, y2);
     rt.frame(0.0);

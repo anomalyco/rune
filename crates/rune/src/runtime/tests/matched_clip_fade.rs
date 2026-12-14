@@ -519,14 +519,16 @@ fn stop_flight_view(s: &StopFlightApp, _: &mut Cx<StopFlightApp>) -> El {
         if s.mount_other_vp {
             let other_vp = col()
                 .key("other-vp")
+                .transition(Transition::none())
                 .absolute(0.0, 60.0)
                 .size(80.0, 200.0)
                 .scroll(ScrollSpec { stick_bottom: false })
                 .scroll_fade(ScrollFade::feather(40.0).stops(STOP_OTHER_STOPS))
                 .child(
                     col().key("other-content")
+                        .transition(Transition::none())
                         .w_full()
-                        .child(el().w_full().h(360.0).fill(STOP_OTHER_COLOR)),
+                        .child(el().w_full().h(360.0).fill(STOP_OTHER_COLOR).transition(Transition::none())),
                 );
             root = root.child(other_vp);
         }
