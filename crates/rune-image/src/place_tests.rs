@@ -288,6 +288,73 @@ fn hidpi_scales_snap_on_device_grid_and_match_manual_device_pixel_scaling() {
     assert_eq!(SurfaceFit::Fit.source_point_scaled(unscaled, [50.0, 50.0], (60, 40), [40.0, 35.0], 2.0), Some([60.0, 40.0]));
     assert_eq!(SurfaceFit::Fit.source_point_scaled(unscaled, [50.0, 50.0], (60, 40), [9.5, 25.0], 2.0), None);
 
+    // Fractional device-pixel element size at 1.25x: 480x322 pt = 600x402.5 px snaps to
+    // 600x403 px, so a centred 1920x1080 Fit image snaps to y = 33..371 px (26.4..296.8 pt,
+    // height 270.4 pt = 338 device rows).
+    assert_eq!(
+        SurfaceFit::Fit.placement_scaled(c, [480.0, 322.0], (1920, 1080), 1.25),
+        Some(([0.0, 26.4, 480.0, 270.4], [0.0, 0.0, 1.0, 1.0])),
+    );
+    assert_eq!(
+        SurfaceFit::Fit.source_point_scaled(c, [480.0, 322.0], (1920, 1080), [240.0, 26.35], 1.25),
+        None,
+    );
+    assert_eq!(
+        SurfaceFit::Fit.source_point_scaled(c, [480.0, 322.0], (1920, 1080), [240.0, 296.85], 1.25),
+        None,
+    );
+    assert_eq!(
+        SurfaceFit::Fit.source_point_clamped_scaled(c, [480.0, 322.0], (1920, 1080), [240.0, 26.35], 1.25),
+        Some([960.0, 0.0]),
+    );
+    assert_eq!(
+        SurfaceFit::Fit.source_point_clamped_scaled(c, [480.0, 322.0], (1920, 1080), [240.0, 296.85], 1.25),
+        Some([960.0, 1080.0]),
+    );
+    // First and last device-row centres: 33.5 / 1.25 = 26.8 pt and 370.5 / 1.25 = 296.4 pt.
+    near2(
+        SurfaceFit::Fit.source_point_scaled(c, [480.0, 322.0], (1920, 1080), [240.0, 26.8], 1.25),
+        [960.0, 1080.0 * 0.5 / 338.0],
+        1e-4,
+        "1.25x first device-row centre",
+    );
+    near2(
+        SurfaceFit::Fit.source_point_scaled(c, [480.0, 322.0], (1920, 1080), [240.0, 296.4], 1.25),
+        [960.0, 1080.0 * 337.5 / 338.0],
+        1e-4,
+        "1.25x last device-row centre",
+    );
+
+    // Fractional logical sizes across fractional DPI scales snap onto whole device pixels and
+    // match manual device-pixel scaling on every mode and anchor.
+    for scale in [1.0f32, 1.1, 1.25, 1.333_333_4, 1.5, 1.75, 2.0] {
+        for mode in [SurfaceFit::Fit, SurfaceFit::Fill, SurfaceFit::Stretch] {
+            for place in [c, unscaled, SurfacePlace::anchored(Align::Start, Align::End)] {
+                let elem = [101.3, 77.7];
+                let img = (317, 113);
+                let (rect_pt, crop_scaled) = mode.placement_scaled(place, elem, img, scale).unwrap();
+                let (rect_px, crop_px) = mode.placement(place, [elem[0] * scale, elem[1] * scale], img).unwrap();
+                assert_eq!(crop_scaled, crop_px);
+                for (px, pt) in rect_px.into_iter().zip(rect_pt) {
+                    assert_eq!(px, px.round(), "device rect must snap: {rect_px:?}");
+                    assert_eq!(pt, px / scale);
+                }
+                for pt in [[0.0, 0.0], [17.25, 41.5], [50.0, 40.0], [101.3, 77.7], [-3.0, 95.0]] {
+                    assert_eq!(
+                        mode.source_point_scaled(place, elem, img, pt, scale),
+                        mode.source_point(place, [elem[0] * scale, elem[1] * scale], img, [pt[0] * scale, pt[1] * scale]),
+                        "fractional scale={scale} mode={mode:?} place={place:?} pt={pt:?}",
+                    );
+                    assert_eq!(
+                        mode.source_point_clamped_scaled(place, elem, img, pt, scale),
+                        mode.source_point_clamped(place, [elem[0] * scale, elem[1] * scale], img, [pt[0] * scale, pt[1] * scale]),
+                        "fractional clamped scale={scale} mode={mode:?} place={place:?} pt={pt:?}",
+                    );
+                }
+            }
+        }
+    }
+
     // Across arbitrary HiDPI scales, `*_scaled` equals calling device-pixel form on scaled inputs.
     for scale in [0.75f32, 1.0, 1.25, 1.5, 2.0, 3.0] {
         for mode in [SurfaceFit::Fit, SurfaceFit::Fill] {
@@ -322,7 +389,7 @@ fn round_trip_matches_fit_in_across_all_nine_anchors_and_snap_weights() {
                     for elem in [[100.0f32, 77.0], [77.3, 100.0], [0.5, 40.0], [40.0, 0.5]] {
                         for img in [(300u32, 100), (100, 300), (41, 29), (200, 200)] {
                             for snap in [0.0f32, 0.5, 1.0, f32::NAN] {
-                                let (rect, crop) = fit_in(fit_mode, place, [0.0, 0.0, elem[0], elem[1]], img, snap);
+                                let (rect, crop) = placement_px(fit_mode, place, elem, img, 1.0, snap).unwrap();
                                 let (iw, ih) = (img.0 as f32, img.1 as f32);
                                 for (fx, fy) in [(0.0f32, 0.0f32), (0.25, 0.75), (0.5, 0.5), (1.0, 1.0)] {
                                     let p = [rect[0] + rect[2] * fx, rect[1] + rect[3] * fy];

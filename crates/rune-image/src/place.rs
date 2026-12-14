@@ -411,8 +411,29 @@ fn window(span: f32, share: f32) -> (f32, f32) {
     (a, a + span)
 }
 
+/// Quantizes a device-pixel extent onto the 1/64 px grid, matching the runtime's
+/// `pixel_snap::quantize_px` while leaving extreme magnitudes untouched to avoid `f32` overflow.
+#[inline]
+fn quantize_px(v: f32) -> f32 {
+    if v.abs() < 131_072.0 { (v * 64.0).round() / 64.0 + 0.0 } else { v }
+}
+
+/// Snaps a single origin-aligned device-pixel extent `(box_len, exact)` identically to the
+/// runtime's `pixel_snap` edge snapper at rest (`snap_weight = 1.0`) or while easing.
+#[inline]
+fn snap_box_axis(v: f32, snap_weight: f32) -> (f32, f32) {
+    let exact = quantize_px(v);
+    let u = if snap_weight.is_nan() { 0.0 } else { snap_weight.clamp(0.0, 1.0) };
+    if u <= 0.0 || exact < 0.5 {
+        return (exact, exact);
+    }
+    let snapped = (exact + 0.5).floor().max(1.0);
+    let box_len = if u >= 1.0 { snapped } else { exact + (snapped - exact) * u };
+    (box_len, exact)
+}
+
 /// Device-pixel placement `(rect, crop)` for `element_size` logical points at display scale
-/// `scale`, sharing [`fit_in`] directly with `El::pixels_fit` rendering.
+/// `scale`, sharing [`fit_in_exact`] directly with `El::pixels_fit` rendering.
 pub(crate) fn placement_px(
     fit: Option<SurfaceFit>,
     place: SurfacePlace,
@@ -432,7 +453,16 @@ pub(crate) fn placement_px(
     if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
         return None;
     }
-    let (rect, crop) = fit_in(fit, place, [0.0, 0.0, w, h], image_size, snap_weight);
+    let (box_w, exact_w) = snap_box_axis(w, snap_weight);
+    let (box_h, exact_h) = snap_box_axis(h, snap_weight);
+    let (rect, crop) = fit_in_exact(
+        fit,
+        place,
+        [0.0, 0.0, box_w, box_h],
+        [exact_w, exact_h],
+        image_size,
+        snap_weight,
+    );
     if !rect.iter().all(|v| v.is_finite()) || !(rect[2] > 0.0 && rect[3] > 0.0) {
         return None;
     }
@@ -444,7 +474,7 @@ pub(crate) fn placement_px(
 
 /// Maps `point` (element-local logical points at display scale `scale`) onto continuous source
 /// pixel coordinates `[sx, sy]` in `[0.0, image_size.0] × [0.0, image_size.1]`, inverting
-/// [`fit_in`].
+/// [`fit_in_exact`].
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn source_point_for_fit(
     fit: Option<SurfaceFit>,
