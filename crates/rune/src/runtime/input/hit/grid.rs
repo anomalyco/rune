@@ -48,6 +48,8 @@ pub(super) struct SpatialGrid {
     active: bool,
     vw: f32,
     vh: f32,
+    scale_x: f32,
+    scale_y: f32,
     cols: usize,
     rows: usize,
     cell_offsets: Vec<u32>,
@@ -81,7 +83,7 @@ pub(super) struct HitGrids {
 }
 
 impl SpatialGrid {
-    fn retained_bytes(&self) -> usize {
+    pub(super) fn retained_bytes(&self) -> usize {
         let u32_caps = self.cell_offsets.capacity() + self.cell_entries.capacity()
             + self.y_offsets.capacity() + self.y_entries.capacity()
             + self.x_offsets.capacity() + self.x_entries.capacity() + self.overflow.capacity();
@@ -100,17 +102,10 @@ impl HitGrids {
     }
 }
 
-/// Largest `f32` strictly less than positive finite `v`.
-#[inline]
-fn prev_f32_positive(v: f32) -> f32 {
-    debug_assert!(v > 0.0 && v.is_finite());
-    f32::from_bits(v.to_bits() - 1)
-}
-
-/// Monotone non-decreasing cell coordinate in `0..count` for finite `0.0 <= v <= max_v`.
-#[inline]
-fn cell_index(v: f32, max_v: f32, count: usize) -> usize {
-    let f = (f64::from(v) * (count as f64) / f64::from(max_v)).floor();
+/// Division-free monotone non-decreasing cell coordinate in `0..count` for finite `0.0 <= v`.
+#[inline(always)]
+fn cell_index_fast(v: f32, scale: f32, count: usize) -> usize {
+    let f = v * scale;
     if f <= 0.0 { 0 } else { (f as usize).min(count - 1) }
 }
 
@@ -123,7 +118,15 @@ fn grid_dims(len: usize, vw: f32, vh: f32) -> (usize, usize) {
 }
 
 #[inline]
-fn classify_rect(r: [f32; 4], vw: f32, vh: f32, cols: usize, rows: usize) -> Placement {
+fn classify_rect(
+    r: [f32; 4],
+    vw: f32,
+    vh: f32,
+    scale_x: f32,
+    scale_y: f32,
+    cols: usize,
+    rows: usize,
+) -> Placement {
     let [x0, y0, x1, y1] = r;
     if !(x0 < x1 && y0 < y1) {
         return Placement::Skip;
@@ -134,14 +137,16 @@ fn classify_rect(r: [f32; 4], vw: f32, vh: f32, cols: usize, rows: usize) -> Pla
     if x1 <= 0.0 || x0 >= vw || y1 <= 0.0 || y0 >= vh {
         return Placement::Skip;
     }
-    let lo_x = if x0 > 0.0 { x0 } else { 0.0 };
-    let lo_y = if y0 > 0.0 { y0 } else { 0.0 };
-    let hi_x = prev_f32_positive(x1.min(vw));
-    let hi_y = prev_f32_positive(y1.min(vh));
-    let cx0 = cell_index(lo_x, vw, cols);
-    let cx1 = cell_index(hi_x, vw, cols);
-    let cy0 = cell_index(lo_y, vh, rows);
-    let cy1 = cell_index(hi_y, vh, rows);
+    // 1-ULP conservative cell margin at build time so division-free `v * scale` queries never
+    // miss an entry on cell boundaries under f32 rounding or reciprocal scale error.
+    let lo_x = if x0 > 0.0 { x0.next_down().max(0.0) } else { 0.0 };
+    let lo_y = if y0 > 0.0 { y0.next_down().max(0.0) } else { 0.0 };
+    let hi_x = x1.min(vw);
+    let hi_y = y1.min(vh);
+    let cx0 = cell_index_fast(lo_x, scale_x, cols);
+    let cx1 = cell_index_fast(hi_x, scale_x, cols);
+    let cy0 = cell_index_fast(lo_y, scale_y, rows);
+    let cy1 = cell_index_fast(hi_y, scale_y, rows);
     let span_x = cx1 - cx0 + 1;
     let span_y = cy1 - cy0 + 1;
     if span_x * span_y <= MAX_CELLS_PER_RECT {
@@ -189,17 +194,43 @@ pub(super) fn conservative_turned_bbox(t: Turn, r: [f32; 4], s: f32) -> [f32; 4]
     intersect([b[0] - pad, b[1] - pad, b[2] + pad, b[3] + pad], outer)
 }
 
+/// Result of a [`SpatialGrid::query_fast`] lookup: a single slice when at most one bucket
+/// (`cell`, `y_band`, `x_band`, or `overflow`) is populated, avoiding the 4-way merge loop.
+pub(super) enum GridQuery<'a> {
+    Single(&'a [u32]),
+    Multi([&'a [u32]; 4]),
+}
+
 impl SpatialGrid {
     #[inline]
-    fn is_fresh(&self, stamp: GridStamp) -> bool {
+    pub(super) fn is_fresh(&self, stamp: GridStamp) -> bool {
         self.stamp == Some(stamp)
     }
 
-    fn rebuild(&mut self, stamp: GridStamp, vw: f32, vh: f32, len: usize, mut rect_of: impl FnMut(usize) -> [f32; 4]) {
+    #[inline]
+    pub(super) fn deactivate(&mut self) {
+        self.active = false;
+        self.stamp = None;
+    }
+
+    pub(super) fn rebuild(&mut self, stamp: GridStamp, vw: f32, vh: f32, len: usize, rect_of: impl FnMut(usize) -> [f32; 4]) {
+        self.rebuild_raw(vw, vh, len, rect_of);
+        self.stamp = Some(stamp);
+        #[cfg(test)]
+        { self.rebuilds += 1; }
+    }
+
+    pub(super) fn rebuild_raw(&mut self, vw: f32, vh: f32, len: usize, mut rect_of: impl FnMut(usize) -> [f32; 4]) {
         let (cols, rows) = grid_dims(len, vw, vh);
         let num_cells = cols * rows;
+        let inv_vw = 1.0 / vw;
+        let inv_vh = 1.0 / vh;
+        let scale_x = (cols as f32) * inv_vw;
+        let scale_y = (rows as f32) * inv_vh;
         self.vw = vw;
         self.vh = vh;
+        self.scale_x = scale_x;
+        self.scale_y = scale_y;
         self.cols = cols;
         self.rows = rows;
         self.cell_offsets.clear();
@@ -213,7 +244,7 @@ impl SpatialGrid {
         self.scratch.reserve(len);
 
         for idx in 0..len {
-            let p = classify_rect(rect_of(idx), vw, vh, cols, rows);
+            let p = classify_rect(rect_of(idx), vw, vh, scale_x, scale_y, cols, rows);
             self.scratch.push(p);
             match p {
                 Placement::Skip => {}
@@ -282,9 +313,6 @@ impl SpatialGrid {
         self.x_offsets[0] = 0;
 
         self.active = true;
-        self.stamp = Some(stamp);
-        #[cfg(test)]
-        { self.rebuilds += 1; }
     }
 
     #[inline]
@@ -292,13 +320,34 @@ impl SpatialGrid {
         if !self.active || !(x >= 0.0 && y >= 0.0 && x < self.vw && y < self.vh) {
             return None;
         }
-        let cx = cell_index(x, self.vw, self.cols);
-        let cy = cell_index(y, self.vh, self.rows);
+        let cx = cell_index_fast(x, self.scale_x, self.cols);
+        let cy = cell_index_fast(y, self.scale_y, self.rows);
         let ci = cy * self.cols + cx;
         let cell = &self.cell_entries[self.cell_offsets[ci] as usize..self.cell_offsets[ci + 1] as usize];
         let y_band = &self.y_entries[self.y_offsets[cy] as usize..self.y_offsets[cy + 1] as usize];
         let x_band = &self.x_entries[self.x_offsets[cx] as usize..self.x_offsets[cx + 1] as usize];
         Some([cell, y_band, x_band, &self.overflow])
+    }
+
+    /// Fast query returning [`GridQuery::Single`] whenever at most one of the four buckets is
+    /// non-empty at `(x, y)`, letting callers iterate a single slice directly without the 4-way
+    /// tournament merge.
+    #[inline]
+    pub(super) fn query_fast(&self, x: f32, y: f32) -> Option<GridQuery<'_>> {
+        let [cell, y_band, x_band, overflow] = self.query_slices(x, y)?;
+        if y_band.is_empty() && x_band.is_empty() && overflow.is_empty() {
+            return Some(GridQuery::Single(cell));
+        }
+        if cell.is_empty() && x_band.is_empty() && overflow.is_empty() {
+            return Some(GridQuery::Single(y_band));
+        }
+        if cell.is_empty() && y_band.is_empty() && overflow.is_empty() {
+            return Some(GridQuery::Single(x_band));
+        }
+        if cell.is_empty() && y_band.is_empty() && x_band.is_empty() {
+            return Some(GridQuery::Single(overflow));
+        }
+        Some(GridQuery::Multi([cell, y_band, x_band, overflow]))
     }
 
     /// Whether `(x, y)` and its 1-ULP neighbors map to the same grid cell (or the grid is
@@ -314,8 +363,8 @@ impl SpatialGrid {
         if !(x_lo >= 0.0 && y_lo >= 0.0 && x_hi < self.vw && y_hi < self.vh) {
             return false;
         }
-        cell_index(x_lo, self.vw, self.cols) == cell_index(x_hi, self.vw, self.cols)
-            && cell_index(y_lo, self.vh, self.rows) == cell_index(y_hi, self.vh, self.rows)
+        cell_index_fast(x_lo, self.scale_x, self.cols) == cell_index_fast(x_hi, self.scale_x, self.cols)
+            && cell_index_fast(y_lo, self.scale_y, self.rows) == cell_index_fast(y_hi, self.scale_y, self.rows)
     }
 }
 

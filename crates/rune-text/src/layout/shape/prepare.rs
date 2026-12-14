@@ -1,7 +1,97 @@
 //! Prepare per-run spacing, font routing, and embedded boxes for cold shaping.
+use crate::layout::shape_styles::{
+    DIRTY_PLACED_BOXES, DIRTY_SPAN_AXES, DIRTY_SPAN_SPACING, DIRTY_STACKS,
+};
 use super::*;
 
+/// Single-pass byte classification of source text at the top of `layout_with_scratch`, avoiding
+/// redundant full-string ASCII / tab / newline scans across PUA, zero-spacing, script, route,
+/// language, fallback, symbol-spacing, and mono-quantization gates.
+#[derive(Clone, Copy)]
+pub(super) struct TextScanFlags {
+    pub(super) is_ascii: bool,
+    /// True when every byte is printable ASCII (`0x20..=0x7E`), `\t`, `\n`, or `\r`.
+    pub(super) is_printable_ascii: bool,
+    pub(super) first_tab: Option<usize>,
+    pub(super) has_newline: bool,
+}
+
+impl TextScanFlags {
+    #[inline]
+    pub(super) fn scan(text: &str) -> Self {
+        let bytes = text.as_bytes();
+        let mut non_ascii = 0u8;
+        let mut is_printable_ascii = true;
+        let mut first_tab = None;
+        let mut has_newline = false;
+        for (i, &b) in bytes.iter().enumerate() {
+            non_ascii |= b & 0x80;
+            if b < 0x20 {
+                if b == b'\t' {
+                    if first_tab.is_none() {
+                        first_tab = Some(i);
+                    }
+                } else if b == b'\n' || b == b'\r' {
+                    has_newline = true;
+                } else {
+                    is_printable_ascii = false;
+                }
+            } else if b >= 0x7F {
+                is_printable_ascii = false;
+            }
+        }
+        Self {
+            is_ascii: non_ascii == 0,
+            is_printable_ascii,
+            first_tab,
+            has_newline,
+        }
+    }
+}
+
 impl TextSystem {
+    /// Single pass over `layout`'s runs checking (1) whether any run needs exact `trak`/zero-size
+    /// letter-spacing correction and (2) whether every visible run's resolved font face covers
+    /// all printable ASCII (`0x20..=0x7E`), allowing cold shaping to skip both `exact_spacings`
+    /// and `layout_has_notdef` on the common single-font ASCII path.
+    pub(super) fn scan_runs_trak_and_ascii(
+        &mut self,
+        layout: &Layout<Ink>,
+        base_spacing: f32,
+    ) -> (bool, bool) {
+        let mut needs_exact = false;
+        let mut all_visible_cover_ascii = true;
+        let mut last_face: Option<((u64, u32), bool, bool)> = None;
+        for line in layout.lines() {
+            for run in line.runs() {
+                let font_px = run.font_size();
+                if font_px <= 0.0 {
+                    if base_spacing != 0.0 {
+                        needs_exact = true;
+                    }
+                    continue;
+                }
+                let hidden = crate::is_hidden_size(font_px);
+                let f = run.font();
+                let face = (f.data.id(), f.index);
+                let (has_trak, covers_ascii) = match last_face {
+                    Some((k, t, c)) if k == face => (t, c),
+                    _ => {
+                        let (t, c) = self.traks.face_flags(&f.data, f.index);
+                        last_face = Some((face, t, c));
+                        (t, c)
+                    }
+                };
+                if has_trak {
+                    needs_exact = true;
+                }
+                if !hidden && !covers_ascii {
+                    all_visible_cover_ascii = false;
+                }
+            }
+        }
+        (needs_exact, all_visible_cover_ascii)
+    }
     #[allow(clippy::too_many_arguments)]
     pub(super) fn predict_spacing(
         &mut self,
@@ -25,8 +115,9 @@ impl TextSystem {
         let has_font_span = spans
             .iter()
             .any(|s| s.mono || s.italic || s.weight.is_some() || s.size.is_some());
-        scratch.span_spacing.clear();
         if has_font_span {
+            scratch.dirty |= DIRTY_SPAN_SPACING;
+            scratch.span_spacing.clear();
             scratch.span_spacing.extend(spans.iter().map(|s| {
                 if !(s.start < s.end
                     && (s.mono || s.italic || s.weight.is_some() || s.size.is_some()))
@@ -83,7 +174,10 @@ impl TextSystem {
                 1e7
             }
         };
-        scratch.placed_boxes.clear();
+        if !inline_boxes.is_empty() {
+            scratch.dirty |= DIRTY_PLACED_BOXES;
+            scratch.placed_boxes.clear();
+        }
         for (i, ib) in inline_boxes.iter().enumerate() {
             let at = ib.at as usize;
             if at > text.len() || !text.is_char_boundary(at) {
@@ -112,11 +206,12 @@ impl TextSystem {
                 .placed_boxes
                 .push((i, at, w_px, h_px, vertical_align, baseline));
         }
-        scratch.span_axes.clear();
         if spans
             .iter()
             .any(|s| s.mono || s.italic || s.weight.is_some())
         {
+            scratch.dirty |= DIRTY_SPAN_AXES;
+            scratch.span_axes.clear();
             scratch.span_axes.extend(spans.iter().map(|s| {
                 (s.start < s.end && (s.mono || s.italic || s.weight.is_some())).then(|| {
                     let family = if s.mono { Family::Mono } else { style.family };
@@ -147,6 +242,10 @@ impl TextSystem {
         // included). For `Route::Emoji`, any colour emoji family explicitly selected by the app
         // precedes the system emoji fallback so monochrome text fonts still cannot steal emoji.
         // Each of the six {math, emoji, keyboard} × {sans, mono} stacks is built at most once.
+        if scratch.routes.is_empty() {
+            return;
+        }
+        scratch.dirty |= DIRTY_STACKS;
         for s in &mut scratch.stacks {
             s.clear();
         }
@@ -560,5 +659,105 @@ pub(super) fn push_no_wrap(
                 start..start + last_rel,
             );
         }
+    }
+}
+
+impl TextSystem {
+    /// Computes monospace tab widening overrides for `text` when `first_tab.is_some()`.
+    pub(super) fn resolve_tab_widening(
+        &mut self,
+        text: &str,
+        spans: &[Span],
+        flat_styles: &[crate::SpanStyle],
+        mono_style: bool,
+        mono_tab_columns: std::num::NonZeroU8,
+        first_tab: Option<usize>,
+        style: TextStyle,
+        scale: f32,
+    ) -> Vec<(std::ops::Range<usize>, f32)> {
+        if mono_tab_columns.get() <= 1 || first_tab.is_none() {
+            return Vec::new();
+        }
+        let tabs = if flat_styles.is_empty() {
+            mono_tab_stops(text, spans, mono_style, mono_tab_columns)
+        } else {
+            crate::layout::rich::mono_tab_stops_with_styles(
+                text,
+                spans,
+                flat_styles,
+                mono_style,
+                mono_tab_columns,
+            )
+        };
+        if tabs.is_empty() {
+            Vec::new()
+        } else if flat_styles.is_empty() {
+            self.mono_tab_widening(&tabs, spans, style, scale)
+        } else {
+            self.mono_tab_widening_with_styles(&tabs, spans, flat_styles, style, scale)
+        }
+    }
+
+    /// Populates fallback routes (`Math`/`Emoji`/`Keyboard`) for non-ASCII `text`, stripping
+    /// keyboard routes where disallowed or overridden by named span families.
+    pub(super) fn populate_non_ascii_routes(
+        text: &str,
+        family: Family,
+        allow_keyboard_route: bool,
+        flat_styles: &[crate::SpanStyle],
+        scratch: &mut ShapeScratch,
+    ) {
+        fallback::routes_into(text, &mut scratch.routes);
+        if !scratch.routes.is_empty() {
+            scratch.dirty |= crate::layout::shape_styles::DIRTY_ROUTES;
+        }
+        if !allow_keyboard_route
+            || matches!(family, Family::Mono | Family::SystemMono | Family::Named(_))
+        {
+            scratch.routes.retain(|(_, r)| *r != Route::Keyboard);
+        } else if !flat_styles.is_empty()
+            && scratch.routes.iter().any(|(_, r)| *r == Route::Keyboard)
+        {
+            scratch.named_excluded.clear();
+            scratch.named_excluded.extend(
+                flat_styles
+                    .iter()
+                    .filter(|s| matches!(s.span_family(), Some(crate::SpanFamily::Named(_))))
+                    .map(crate::SpanStyle::range),
+            );
+            fallback::strip_keyboard_routes(&mut scratch.routes, &scratch.named_excluded);
+        }
+    }
+    pub(super) fn resolve_route_families(
+        &self,
+        scratch: &ShapeScratch,
+        family: Family,
+        has_mono_span: bool,
+    ) -> (Vec<String>, Vec<String>, Vec<String>, Vec<String>) {
+        if scratch.routes.is_empty() {
+            return (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        }
+        let has_emoji = scratch.routes.iter().any(|(_, r)| *r == Route::Emoji);
+        let preferred_emoji = if has_emoji {
+            self.preferred_emoji_family_names()
+        } else {
+            Vec::new()
+        };
+        let selected_emoji_sans = if has_emoji {
+            self.selected_color_family_names(family, false)
+        } else {
+            Vec::new()
+        };
+        let selected_emoji_mono = if has_emoji && has_mono_span {
+            self.selected_color_family_names(family, true)
+        } else {
+            Vec::new()
+        };
+        let keyboard_families = if scratch.routes.iter().any(|(_, r)| *r == Route::Keyboard) {
+            self.keyboard_family_names()
+        } else {
+            Vec::new()
+        };
+        (preferred_emoji, selected_emoji_sans, selected_emoji_mono, keyboard_families)
     }
 }

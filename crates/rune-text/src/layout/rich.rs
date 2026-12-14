@@ -322,6 +322,27 @@ impl TextSystem {
         scale: f32,
         max_width: Option<f32>,
     ) -> Rc<Layout<Ink>> {
+        if spans.is_empty() {
+            self.follow_global_epochs();
+            let (raw_sk, shape_key, key) = super::hash::plain_layout_keys(
+                text,
+                style,
+                scale,
+                max_width,
+                self.family_features_hash,
+            );
+            if let Some(l) = self.layouts.get_hit_rc(key, self.generation) {
+                if self.shapes.evict_debt() > 0 {
+                    self.shapes.entry(shape_key).or_insert(key);
+                }
+                return l;
+            }
+            let input = TextInput {
+                shape_key: Some(raw_sk),
+                ..TextInput::plain(text, spans, style)
+            };
+            return self.layout_input(&input, scale, max_width, Alignment::Start, Keep::Cached);
+        }
         self.layout_input(
             &TextInput::plain(text, spans, style),
             scale,

@@ -4,6 +4,7 @@ use super::*;
 
 mod grid;
 mod large_content;
+mod packed;
 mod presented;
 mod presented_cursor;
 mod query;
@@ -43,6 +44,11 @@ pub(in crate::runtime) struct HitState {
     /// Lazily built screen-space grids for `hits`, `wheel_hits`, `help_hits`, and `drop_hits`.
     /// Stays `None` (0 bytes allocated) whenever every list stays below `GRID_THRESHOLD`.
     grids: std::cell::RefCell<Option<Box<grid::HitGrids>>>,
+    /// Packed `24 B` hit entries baked during `register_node_hits` (or lazily from `hits`),
+    /// avoiding `NodeIndex` lookups and `Node`/`Cold` pointer chases on point queries.
+    packed_hits: std::cell::RefCell<packed::PackedHits>,
+    /// Lazy screen-space spatial index over drawn nodes for O(1) `Runtime::element_at`.
+    pick_grid: std::cell::RefCell<Option<Box<packed::PickGrid>>>,
 }
 
 impl HitState {
@@ -61,6 +67,8 @@ impl HitState {
             grid_seq: 0,
             prev_hits_seq: 0,
             grids: std::cell::RefCell::new(None),
+            packed_hits: std::cell::RefCell::new(packed::PackedHits::default()),
+            pick_grid: std::cell::RefCell::new(None),
         }
     }
 
@@ -84,10 +92,70 @@ impl HitState {
         self.hits.clear();
         self.wheel_hits.clear();
         self.invalidate_grids();
+        self.packed_hits.get_mut().begin_frame(self.grid_seq);
     }
 
-    /// Re-stamps cached `hits` spatial grid and `present_hits` ID set when the newly painted
-    /// `hits` slice is bit-identical to the previous frame (`!any_turned`, same scale and tree).
+    /// Appends baked `24 B` [`packed::HitEntry`] records for `hits[hits_before..hits_after]`
+    /// while `Node` is hot in L1 during `register_node_hits`.
+    #[inline]
+    pub(in crate::runtime::input::hit) fn record_packed_hits(
+        &mut self,
+        hits_before: usize,
+        hits_after: usize,
+        nodes_gen: u64,
+        commit_gen: u64,
+        meta: (u32, u16, u16),
+    ) {
+        let packed = self.packed_hits.get_mut();
+        if packed.recording_pending && hits_before == 0 {
+            packed.entries.clear();
+            packed.stamp = None;
+            packed.recording = true;
+            packed.recording_pending = false;
+            packed.recorded_nodes_gen = nodes_gen;
+            packed.recorded_commit_gen = commit_gen;
+        }
+        if packed.recording && packed.entries.len() == hits_before {
+            let (node_idx, flags, turn_plus_one) = meta;
+            for &(_, rect) in &self.hits[hits_before..hits_after] {
+                packed.entries.push(packed::HitEntry {
+                    rect,
+                    node_idx,
+                    flags,
+                    turn_plus_one,
+                });
+            }
+        } else {
+            packed.recording = false;
+            packed.recording_pending = false;
+        }
+    }
+
+    /// True when the cached [`packed::PickGrid`] already proved no node in `nodes_gen` carries
+    /// any `El::data` attribute, letting [`RuntimeCore::picked`] skip its ancestor walk.
+    #[inline]
+    pub(in crate::runtime) fn pick_grid_knows_no_data(&self, nodes_gen: u64) -> bool {
+        self.pick_grid
+            .borrow()
+            .as_deref()
+            .is_some_and(|pg| pg.knows_no_data(nodes_gen))
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(in crate::runtime) fn pick_grid_rebuilds(&self) -> usize {
+        self.pick_grid.borrow().as_deref().map_or(0, |pg| pg.rebuilds)
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(in crate::runtime) fn packed_hits_rebuilds(&self) -> usize {
+        self.packed_hits.borrow().rebuilds
+    }
+
+    /// Re-stamps cached `hits` spatial grid, `present_hits` ID set, and packed hit entries when
+    /// the newly painted `hits` slice is bit-identical to the previous frame (`!any_turned`, same
+    /// scale and tree).
     #[inline]
     pub(in crate::runtime) fn carry_unchanged_hits_grid(
         &mut self,
@@ -96,11 +164,14 @@ impl HitState {
         scale_bits: u32,
         nodes_gen: u64,
     ) {
-        let Some(grids) = self.grids.get_mut().as_deref_mut() else { return };
         let prev_seq = self.prev_hits_seq;
         let cur_seq = self.grid_seq;
         let len = self.hits.len();
         let cur_ptr = self.hits.as_ptr().cast();
+        self.packed_hits
+            .get_mut()
+            .carry_unchanged(prev_seq, cur_seq, len, prev_ptr, cur_ptr, nodes_gen);
+        let Some(grids) = self.grids.get_mut().as_deref_mut() else { return };
         let vp = [viewport.0.to_bits(), viewport.1.to_bits()];
         if grids.hits.stamp == Some(grid::GridStamp {
             seq: prev_seq, len, ptr: prev_ptr, viewport: vp, scale_bits, turn_len: 0, nodes_gen,
@@ -136,6 +207,8 @@ impl HitState {
     pub(in crate::runtime) fn clear_grids(&mut self) {
         self.invalidate_grids();
         *self.grids.get_mut() = None;
+        self.packed_hits.get_mut().clear();
+        *self.pick_grid.get_mut() = None;
     }
 
     pub(in crate::runtime) fn clear_disabled_cursor_cache(&mut self) {
@@ -157,6 +230,16 @@ impl HitState {
             .ok()
             .and_then(|g| g.as_deref().map(grid::HitGrids::retained_bytes))
             .unwrap_or(0);
+        let packed_bytes = self
+            .packed_hits
+            .try_borrow()
+            .map_or(0, |p| p.retained_bytes());
+        let pick_bytes = self
+            .pick_grid
+            .try_borrow()
+            .ok()
+            .and_then(|p| p.as_deref().map(packed::PickGrid::retained_bytes))
+            .unwrap_or(0);
         vb(&self.hits)
             .saturating_add(vb(&self.wheel_hits))
             .saturating_add(vb(&self.overlay_hits))
@@ -164,6 +247,8 @@ impl HitState {
             .saturating_add(vb(&self.drop_hits))
             .saturating_add(cursor_bytes)
             .saturating_add(grid_bytes)
+            .saturating_add(packed_bytes)
+            .saturating_add(pick_bytes)
     }
 
     #[inline]
@@ -281,3 +366,6 @@ mod large_content_tests;
 
 #[cfg(test)]
 mod register_tests;
+
+#[cfg(test)]
+mod packed_tests;
