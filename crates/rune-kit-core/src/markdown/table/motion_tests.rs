@@ -372,10 +372,7 @@ fn closing_table_glides_widest_last_row_preserves_mid_flight_spring_and_handles_
         assert!(w_mid > w_open + 1.0 && w_target - w_mid > 80.0, "final row spring launched: {w_open} -> {w_mid} -> {w_target}");
 
         // Stream ends (`streaming: true -> false`) on the very next SSE event while the spring is in flight.
-        rt.update(|d, tx| {
-            tx.instant();
-            d.streaming = false;
-        });
+        rt.update(|d, tx| { tx.instant(); d.streaming = false; });
         rt.frame(dt);
         let w_after_end = table_outer(&rt).rect[2];
         assert!(
@@ -587,10 +584,7 @@ fn aligned_and_rtl_cell_ink_keeps_gliding_when_streaming_ends_mid_flight() {
         let c2_mid = by_suffix(&rt, "/r0/c2");
         assert!(c2_mid.target[2] - c2_mid.rect[2] > 60.0, "spring is mid-flight before stream end: {c2_mid:?}");
 
-        rt.update(|d, tx| {
-            tx.instant();
-            d.streaming = false;
-        });
+        rt.update(|d, tx| { tx.instant(); d.streaming = false; });
 
         let mut prev_code_right = cell_ink_bounds(&rt, c2_mid.rect, 1.0, "mid `42`").1;
         for step in 0..120 {
@@ -633,25 +627,20 @@ fn aligned_and_rtl_cell_ink_keeps_gliding_when_streaming_ends_mid_flight() {
             },
             1.0,
         );
-        // The Arabic digit's side bearing varies with the platform font.
-        // Compare each moving edge with the same stationary label.
-        let paths = ["/th/c1", "/r0/c1", "/r0/c0"];
-        let pads = paths.map(|s| {
+        // Account for each platform font's side bearings, as in the LTR case.
+        let pads = ["/th/c1", "/r0/c1", "/r0/c0"].map(|s| {
             let c = by_suffix(&rt, s).rect;
-            c[0] + c[2] - cell_ink_bounds(&rt, c, 1.0, s).1
+            (s, c[0] + c[2] - cell_ink_bounds(&rt, c, 1.0, s).1)
         });
         push_chunk(&mut rt, "| crates/rune-kit/src/markdown/table/measure.rs | قيمة عربية طويلة جدا لتوسيع العمود الثاني |\n");
         rt.frame(dt);
         rt.frame(dt);
         assert!(by_suffix(&rt, "/r0/c1").target[2] - by_suffix(&rt, "/r0/c1").rect[2] > 60.0);
 
-        rt.update(|d, tx| {
-            tx.instant();
-            d.streaming = false;
-        });
+        rt.update(|d, tx| { tx.instant(); d.streaming = false; });
         for step in 0..120 {
             rt.frame(dt);
-            for (suffix, pad) in paths.into_iter().zip(pads) {
+            for (suffix, pad) in pads {
                 let c = by_suffix(&rt, suffix).rect;
                 let (_, ink_r) = cell_ink_bounds(&rt, c, 1.0, suffix);
                 assert!(

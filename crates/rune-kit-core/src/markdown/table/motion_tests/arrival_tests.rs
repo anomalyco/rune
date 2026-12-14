@@ -502,6 +502,24 @@ fn inline_math_without_glyphs_obeys_the_same_clearance_and_start_fallback() {
     assert!(hidden);
 }
 
+pub(super) fn mask_center(rt: &Runtime<StreamDoc>, g: &rune::render::Instance) -> [f32; 2] {
+    assert!(g.radii[3] == 0.0 && !g.is_lcd_glyph());
+    let page = rt.text.atlas.page_data(g.params[2] as usize).unwrap();
+    let mut moment = [0.0; 2];
+    let mut mass = 0.0;
+    for y in 0..g.rect[3] as usize {
+        let start = (g.uv[1] as usize + y) * rune::text::ATLAS_SIZE as usize + g.uv[0] as usize;
+        for x in 0..g.rect[2] as usize {
+            let a = page[start + x] as f32;
+            mass += a;
+            moment[0] += a * x as f32;
+            moment[1] += a * y as f32;
+        }
+    }
+    assert!(mass > 0.0);
+    std::array::from_fn(|k| (g.rect[k] - 0.5).ceil() + moment[k] / mass)
+}
+
 #[test]
 fn undo_the_undo_wrap_moves_ink_at_subpixel_speed_on_both_axes() {
     use rune::{FontSmoothing, text::outline::Support};
@@ -539,21 +557,7 @@ fn undo_the_undo_wrap_moves_ink_at_subpixel_speed_on_both_axes() {
                 assert!(g.radii[3] > 0.0);
                 return [g.radii[0], g.radii[1]];
             }
-            assert!(g.radii[3] == 0.0 && !g.is_lcd_glyph());
-            let page = rt.text.atlas.page_data(g.params[2] as usize).unwrap();
-            let mut moment = [0.0; 2];
-            let mut mass = 0.0;
-            for y in 0..g.rect[3] as usize {
-                let start = (g.uv[1] as usize + y) * rune::text::ATLAS_SIZE as usize + g.uv[0] as usize;
-                for x in 0..g.rect[2] as usize {
-                    let a = page[start + x] as f32;
-                    mass += a;
-                    moment[0] += a * x as f32;
-                    moment[1] += a * y as f32;
-                }
-            }
-            assert!(mass > 0.0);
-            std::array::from_fn(|k| (g.rect[k] - 0.5).ceil() + moment[k] / mass)
+            mask_center(rt, g)
         };
         let (a, b) = (ink(1), ink(8));
         Some([b[0] - a[0], b[1] - a[1]])

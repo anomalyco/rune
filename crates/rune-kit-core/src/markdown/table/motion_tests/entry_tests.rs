@@ -373,20 +373,8 @@ fn value_centers(rt: &Runtime<StreamDoc>) -> Vec<[f32; 2]> {
         if g.params[1] != rune::render::KIND_GLYPH || g.fill[3] <= 0.0 || l + w <= 2.0 * x || t + h <= 2.0 * y {
             return None;
         }
-        assert!(g.radii[3] == 0.0 && !g.is_lcd_glyph());
-        let page = rt.text.atlas.page_data(g.params[2] as usize).unwrap();
-        let (mut mass, mut mx, mut my) = (0.0, 0.0, 0.0);
-        for row in 0..h as usize {
-            let base = (g.uv[1] as usize + row) * rune::text::ATLAS_SIZE as usize + g.uv[0] as usize;
-            for col in 0..w as usize {
-                let a = page[base + col] as f32;
-                mass += a;
-                mx += a * col as f32;
-                my += a * row as f32;
-            }
-        }
-        assert!(mass > 0.0);
-        Some([(l + mx / mass) / 2.0 - x, (t + my / mass) / 2.0 - y])
+        let [cx, cy] = arrival_tests::mask_center(rt, g);
+        Some([cx / 2.0 - x, cy / 2.0 - y])
     }).collect()
 }
 #[test]
