@@ -930,34 +930,65 @@ fn cross_page_rest_compaction_moves_page2_onto_page0_and_truncates_trailing_page
     for backing in [Backing::Cpu, Backing::Gpu] {
         let mut atlas = ImageAtlas::default();
         atlas.set_backing(backing);
-        // Fill pages 0, 1, and 2 with 512x512 tiles (4 tiles per 1024x1024 page).
-        let p0_keep = make_px(512, 512, [11, 22, 33, 255]);
-        let p0_drop: Vec<Pixels> = (0..3).map(|i| make_px(512, 512, [i as u8, 1, 2, 255])).collect();
+        // Page 0: A (row 0..512, dropped) + B (row 512..1024, kept -> slides intra-page 512->0).
+        // Page 1: 4 dropped tiles. Page 2: C (kept -> moves cross-page 2->0 beside B).
+        let p0_drop_top = make_px(1024, 512, [1, 2, 3, 255]);
+        let p0_keep_b = make_px(512, 512, [11, 22, 33, 255]);
+        let p0_drop_r = make_px(512, 512, [4, 5, 6, 255]);
         let p1_drop: Vec<Pixels> = (0..4).map(|i| make_px(512, 512, [i as u8, 3, 4, 255])).collect();
-        let p2_keep = make_px(512, 512, [200, 100, 50, 255]);
+        let p2_keep_c = make_px(512, 512, [200, 100, 50, 255]);
 
-        assert_eq!(atlas.place(&p0_keep, [512.0; 2]).unwrap().page, 0);
-        for p in &p0_drop { assert_eq!(atlas.place(p, [512.0; 2]).unwrap().page, 0); }
+        assert_eq!(atlas.place(&p0_drop_top, [1024.0, 512.0]).unwrap().page, 0);
+        let b_orig = atlas.place(&p0_keep_b, [512.0; 2]).unwrap();
+        assert_eq!((b_orig.page, b_orig.rect), (0, [0, 512, 512, 512]));
+        assert_eq!(atlas.place(&p0_drop_r, [512.0; 2]).unwrap().page, 0);
         for p in &p1_drop { assert_eq!(atlas.place(p, [512.0; 2]).unwrap().page, 1); }
-        let p2_orig = atlas.place(&p2_keep, [512.0; 2]).unwrap();
-        assert_eq!(p2_orig.page, 2);
+        let c_orig = atlas.place(&p2_keep_c, [512.0; 2]).unwrap();
+        assert_eq!(c_orig.page, 2);
         atlas.end_frame();
         assert_eq!(atlas.pages.len(), 3);
+        // Drain initial GPU uploads before dropping unused tiles so compaction must enqueue fresh non-disjoint writes.
+        for idx in 0..3 { atlas.drain_page_uploads(idx, false, |_, _, _, _, _| {}); }
 
-        // Next frame draws only p0_keep and p2_keep, then rests.
-        atlas.place(&p0_keep, [512.0; 2]).unwrap();
-        atlas.place(&p2_keep, [512.0; 2]).unwrap();
+        atlas.place(&p0_keep_b, [512.0; 2]).unwrap();
+        atlas.place(&p2_keep_c, [512.0; 2]).unwrap();
         atlas.end_frame();
 
         let moved = atlas.rest_with_moves();
         assert_eq!(atlas.pages.len(), 1, "{backing:?}: pages 1 & 2 must empty and truncate");
-        let mv = moved.iter().find(|m| m.old_page == 2 && m.new_page == 0)
-            .expect("page 2 survivor must relocate onto page 0");
-        assert_eq!(mv.old, p2_orig.rect);
-        let p2_now = atlas.place(&p2_keep, [512.0; 2]).unwrap();
-        assert_eq!((p2_now.page, p2_now.rect), (0, mv.new));
+        let mv_b = moved.iter().find(|m| m.old_page == 0 && m.new_page == 0).expect("B slides intra-page");
+        let mv_c = moved.iter().find(|m| m.old_page == 2 && m.new_page == 0).expect("C moves page 2 -> 0");
+        assert_eq!((mv_b.old, mv_c.old), (b_orig.rect, c_orig.rect));
+        if backing == Backing::Gpu {
+            assert!(!atlas.page_writes_all_disjoint(0), "compacted GPU writes must set disjoint = false");
+            for target in [mv_b.new, mv_c.new] {
+                assert!(
+                    atlas.pages[0].pending.iter().any(|p| p.slot_x == target[0] && p.slot_y == target[1] && !p.disjoint),
+                    "relocated rect {target:?} must be queued with disjoint = false",
+                );
+            }
+        }
+        let b_now = atlas.place(&p0_keep_b, [512.0; 2]).unwrap();
+        let c_now = atlas.place(&p2_keep_c, [512.0; 2]).unwrap();
+        assert_eq!((b_now.page, b_now.rect, c_now.page, c_now.rect), (0, mv_b.new, 0, mv_c.new));
         let rgba = atlas.read_page_rgba(0);
-        let off = p2_now.rect[1] as usize * IMAGE_ATLAS_SIZE as usize * 4 + p2_now.rect[0] as usize * 4;
-        assert_eq!(&rgba[off..off + 4], &[200, 100, 50, 255], "{backing:?}: relocated texels intact");
+        let stride = IMAGE_ATLAS_SIZE as usize * 4;
+        assert_eq!(&rgba[b_now.rect[1] as usize * stride + b_now.rect[0] as usize * 4..][..4], &[11, 22, 33, 255]);
+        assert_eq!(&rgba[c_now.rect[1] as usize * stride + c_now.rect[0] as usize * 4..][..4], &[200, 100, 50, 255]);
     }
+    // Released RgbaGpuOnly slot with NO on_reload callback must stay pinned (never relocated or dropped).
+    let mut gpu_pin = ImageAtlas::default();
+    gpu_pin.set_backing(Backing::Gpu);
+    let p0_drop = make_px(1024, 1024, [1, 1, 1, 255]);
+    let no_cb = Pixels::from_rgba_gpu_only(256, 256, [9, 8, 7, 255].repeat(256 * 256));
+    assert_eq!(gpu_pin.place(&p0_drop, [1024.0; 2]).unwrap().page, 0);
+    let orig = gpu_pin.place(&no_cb, [256.0; 2]).unwrap();
+    assert_eq!(orig.page, 1);
+    gpu_pin.end_frame();
+    for idx in 0..2 { gpu_pin.drain_page_uploads(idx, false, |_, _, _, _, _| {}); }
+    assert!(no_cb.with_rgba(|_, _, _| ()).is_none());
+    gpu_pin.place(&no_cb, [256.0; 2]).unwrap();
+    gpu_pin.end_frame();
+    assert!(gpu_pin.rest_with_moves().is_empty(), "non-reloadable released GPU-only slot must not relocate");
+    assert_eq!(gpu_pin.place(&no_cb, [256.0; 2]).unwrap(), orig);
 }

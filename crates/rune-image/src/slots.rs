@@ -97,6 +97,22 @@ impl FrameInner {
         matches!(frame.data, crate::pixels::FrameData::RgbaGpuOnly { .. })
             && frame.on_reload.is_some()
     }
+
+    /// Whether this frame can safely relocate on a GPU-backed atlas page without losing pixels:
+    /// either CPU pixel bytes are still resident or an `on_reload` callback is registered.
+    pub(crate) fn can_relocate_gpu(&self) -> bool {
+        let frame = self.frame.lock().unwrap_or_else(|e| e.into_inner());
+        match &frame.data {
+            crate::pixels::FrameData::Rgba(..)
+            | crate::pixels::FrameData::SharedRgba(..)
+            | crate::pixels::FrameData::Mips(_)
+            | crate::pixels::FrameData::RgbaGpuOnly { bytes: Some(_), .. }
+            | crate::pixels::FrameData::GpuOnly { decoded: Some(_), .. } => true,
+            crate::pixels::FrameData::RgbaGpuOnly { bytes: None, .. } => frame.on_reload.is_some(),
+            crate::pixels::FrameData::GpuOnly { decoded: None, .. }
+            | crate::pixels::FrameData::Empty => false,
+        }
+    }
 }
 
 pub(crate) struct Slot {

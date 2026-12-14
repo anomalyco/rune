@@ -334,12 +334,15 @@ fn visible_give_back_runs_on_rest_before_rt_rest_so_dropped_pixels_free_same_tur
     struct TileState {
         cached: RefCell<Option<Pixels>>,
     }
-    let px = Pixels::from_rgba(256, 256, [12, 34, 56, 255].repeat(256 * 256));
-    let init_px = px.clone();
+    fn init_tile_state() -> TileState {
+        TileState {
+            cached: RefCell::new(Some(Pixels::from_rgba(256, 256, [12, 34, 56, 255].repeat(256 * 256)))),
+        }
+    }
     let spec = AppSpec::new(
         "PreRestDrop",
         (320.0, 240.0),
-        move || TileState { cached: RefCell::new(Some(init_px.clone())) },
+        init_tile_state,
         |_, _| el().size(320.0, 240.0),
     );
     let app = App::new(spec).on_rest(|s: &mut TileState, _| {
@@ -348,6 +351,7 @@ fn visible_give_back_runs_on_rest_before_rt_rest_so_dropped_pixels_free_same_tur
     });
     let mut win = TypedWindowApp::from_app(app, noop_waker());
     render_until_settled(&mut win);
+    let px = win.rt.with_state_ref(|s| s.cached.borrow().clone().unwrap());
     // Place tile into atlas, end frame (so it is Settled { on_screen: true }), then drop our local clone.
     let placed = win.rt_mut().images.place(&px, [256.0, 256.0]).unwrap();
     win.rt_mut().images.end_frame();
@@ -367,7 +371,7 @@ fn visible_give_back_runs_on_rest_before_rt_rest_so_dropped_pixels_free_same_tur
 #[test]
 fn rest_cross_page_compaction_remaps_instance_page_index_and_uv() {
     use crate::Pixels;
-    use crate::render::{IMAGE_ATLAS_SIZE, KIND_IMAGE};
+    use crate::render::KIND_IMAGE;
 
     let p0_keep = Pixels::from_rgba(512, 512, [10, 20, 30, 255].repeat(512 * 512));
     let p0_drop: Vec<Pixels> = (0..3).map(|i| Pixels::from_rgba(512, 512, [i as u8, 1, 2, 255].repeat(512 * 512))).collect();
@@ -413,6 +417,7 @@ fn rest_cross_page_compaction_remaps_instance_page_index_and_uv() {
     assert_eq!(moved_inst.uv[0], expected.rect[0] as f32, "remapped u0 must match relocated slot");
     assert_eq!(moved_inst.uv[1], expected.rect[1] as f32, "remapped v0 must match relocated slot");
     let rgba = rt.images.read_page_rgba(0);
-    let off = expected.rect[1] as usize * IMAGE_ATLAS_SIZE as usize * 4 + expected.rect[0] as usize * 4;
+    let stride = rt.images.pages[0].width as usize * 4;
+    let off = expected.rect[1] as usize * stride + expected.rect[0] as usize * 4;
     assert_eq!(&rgba[off..off + 4], &[220, 110, 40, 255]);
 }

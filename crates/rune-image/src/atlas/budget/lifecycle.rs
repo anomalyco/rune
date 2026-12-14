@@ -469,7 +469,10 @@ impl ImageAtlas {
     /// Visible idle rest (`GiveBackUnused`) while a budget is active: keeps last-frame heads and
     /// all tails resident, demotes unshown heads to `Volatile` (or evicts them on backends without
     /// purgeable memory / when `budget.volatile == 0`), and compacts unmanaged `Pixels` shelves.
-    pub(in crate::atlas) fn rest_budgeted(&mut self) -> Vec<RelocatedSlot> {
+    pub(in crate::atlas) fn rest_budgeted_pinned(
+        &mut self,
+        pinned: &dyn Fn(usize, [u32; 4]) -> bool,
+    ) -> Vec<RelocatedSlot> {
         for (page, x, y, w) in self
             .deferred_prev_frame
             .drain(..)
@@ -481,7 +484,7 @@ impl ImageAtlas {
         }
         let scope = self.budget_scope();
         residency::demote_unshown_heads_for_atlas(self.atlas_id, scope);
-        self.prune_evicted_and_unmanaged_on_rest(false)
+        self.prune_evicted_and_unmanaged_on_rest(false, pinned)
     }
 
     /// Unseen rest (`GiveBackAll`, hidden/minimized/covered) while a budget is active: marks ALL
@@ -505,24 +508,33 @@ impl ImageAtlas {
         }
         let scope = self.budget_scope();
         residency::demote_all_heads_for_atlas(self.atlas_id, scope);
-        let _moved = self.prune_evicted_and_unmanaged_on_rest(true);
+        let _moved = self.prune_evicted_and_unmanaged_on_rest(true, &|_, _| false);
     }
 
-    /// Responds to OS memory pressure (`MemoryPressure::Warning` or `MemoryPressure::Critical`):
-    /// warning demotes non-drawn heads to `Volatile` (all heads when `unseen`), while critical
-    /// pressure evicts all volatile and non-drawn offscreen heads immediately.
+    /// Responds to OS memory pressure (`MemoryPressure::Warning` or `MemoryPressure::Critical`).
     #[doc(hidden)]
     pub fn on_memory_pressure(&mut self, critical: bool, unseen: bool) {
+        let _ = self.on_memory_pressure_with_moves(critical, unseen, |_, _| false);
+    }
+
+    /// Like [`Self::on_memory_pressure`], keeping `pinned(page, rect)` slots in place and
+    /// returning every relocated slot so callers remap runtime & presenter image UVs/pages.
+    #[doc(hidden)]
+    pub fn on_memory_pressure_with_moves(
+        &mut self,
+        critical: bool,
+        unseen: bool,
+        pinned: impl Fn(usize, [u32; 4]) -> bool,
+    ) -> Vec<RelocatedSlot> {
         if !self.gpu_budget_active() {
-            return;
+            return Vec::new();
         }
         if !critical {
             if unseen {
                 self.rest_unseen();
-            } else {
-                let _moved = self.rest_budgeted();
+                return Vec::new();
             }
-            return;
+            return self.rest_budgeted_pinned(&pinned);
         }
         for (page, x, y, w) in self
             .deferred_prev_frame
@@ -535,10 +547,14 @@ impl ImageAtlas {
         }
         let scope = self.budget_scope();
         residency::evict_heads_on_critical_pressure(self.atlas_id, scope, unseen);
-        let _moved = self.prune_evicted_and_unmanaged_on_rest(unseen);
+        self.prune_evicted_and_unmanaged_on_rest(unseen, &pinned)
     }
 
-    fn prune_evicted_and_unmanaged_on_rest(&mut self, drop_all_unmanaged: bool) -> Vec<RelocatedSlot> {
+    fn prune_evicted_and_unmanaged_on_rest(
+        &mut self,
+        drop_all_unmanaged: bool,
+        pinned: &dyn Fn(usize, [u32; 4]) -> bool,
+    ) -> Vec<RelocatedSlot> {
         let scope = self.budget_scope();
         let mut reloads = Vec::new();
         let Self { pages, slots, .. } = self;
@@ -554,7 +570,9 @@ impl ImageAtlas {
                 match s.exposure {
                     crate::slots::SlotExposure::Settled { on_screen: true } => s.live.strong_count() > 0,
                     crate::slots::SlotExposure::Settled { on_screen: false } => {
-                        s.live.upgrade().is_some_and(|inner| !inner.has_reload_callback())
+                        s.live.upgrade().is_some_and(|inner| {
+                            !inner.has_reload_callback() || pinned(s.page, [s.x, s.y, s.w, s.h])
+                        })
                     }
                     _ => false,
                 }
@@ -571,7 +589,7 @@ impl ImageAtlas {
         let moved = if drop_all_unmanaged {
             Vec::new()
         } else {
-            self.compact_shelf_pages_at_rest(&mut reloads)
+            self.compact_shelf_pages_at_rest(&mut reloads, pinned)
         };
         if !moved.is_empty() {
             self.layout_gen = self.layout_gen.wrapping_add(1);
@@ -585,7 +603,9 @@ impl ImageAtlas {
         for i in 0..self.pages.len() {
             if self.pages[i].is_active() && self.pages[i].live_slots == 0 {
                 self.empty_page_at(i);
-            } else if self.pages[i].is_shelf() {
+            } else if self.pages[i].is_shelf()
+                && (!self.pages[i].data().is_empty() || self.page_allows_gpu_relocation(i, pinned))
+            {
                 let prev_h = self.pages[i].height;
                 self.pages[i].shrink_to_fit_rows();
                 if self.pages[i].height != prev_h {

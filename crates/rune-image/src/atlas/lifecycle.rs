@@ -173,8 +173,15 @@ impl ImageAtlas {
     /// callers can remap already-built image instances in place before the next `build()`.
     #[doc(hidden)]
     pub fn rest_with_moves(&mut self) -> Vec<RelocatedSlot> {
+        self.rest_with_moves_pinned(|_, _| false)
+    }
+
+    /// Like [`Self::rest_with_moves`], keeping any slot where `pinned(page, rect)` returns `true`
+    /// (such as slots bound to active element shaders) untouched in place.
+    #[doc(hidden)]
+    pub fn rest_with_moves_pinned(&mut self, pinned: impl Fn(usize, [u32; 4]) -> bool) -> Vec<RelocatedSlot> {
         if self.gpu_budget_active() {
-            return self.rest_budgeted();
+            return self.rest_budgeted_pinned(&pinned);
         }
         for (page, x, y, w) in self.deferred_prev_frame.drain(..).chain(self.deferred_this_frame.drain(..)) {
             if let Some(p) = self.pages.get_mut(page) { p.free_rect(x, y, w); }
@@ -186,7 +193,9 @@ impl ImageAtlas {
                 SlotExposure::Settled { on_screen: true } => (s.live.strong_count() > 0, true),
                 SlotExposure::Settled { on_screen: false } => match s.live.upgrade() {
                     None => (false, false),
-                    Some(inner) if inner.has_reload_callback() => (false, false),
+                    Some(inner) if inner.has_reload_callback() && !pinned(s.page, [s.x, s.y, s.w, s.h]) => {
+                        (false, false)
+                    }
                     Some(_) => (true, false),
                 },
                 SlotExposure::Cold | SlotExposure::OffscreenTouched | SlotExposure::VisibleTouched => {
@@ -202,27 +211,24 @@ impl ImageAtlas {
             keep
         });
         self.retain_starts();
-        let moved = self.compact_shelf_pages_at_rest(&mut reloads);
+        let moved = self.compact_shelf_pages_at_rest(&mut reloads, &pinned);
         if !moved.is_empty() {
             self.layout_gen = self.layout_gen.wrapping_add(1);
             for m in &moved {
                 self.mark_page_dirty(m.new_page);
-                if m.old_page != m.new_page {
-                    self.mark_page_dirty(m.old_page);
-                }
+                if m.old_page != m.new_page { self.mark_page_dirty(m.old_page); }
             }
         }
         for i in 0..self.pages.len() {
-            if self.pages[i].is_active() && self.pages[i].live_slots == 0 {
-                self.empty_page_at(i);
-            } else if self.pages[i].is_active() {
+            if self.pages[i].is_active() && self.pages[i].live_slots == 0 { self.empty_page_at(i); }
+            else if self.pages[i].is_active()
+                && (!self.pages[i].data().is_empty() || self.page_allows_gpu_relocation(i, &pinned))
+            {
                 let prev_h = self.pages[i].height;
                 self.pages[i].shrink_to_fit_rows();
                 if self.pages[i].height != prev_h {
                     self.mark_page_dirty(i);
-                    if self.pages[i].data().is_empty() {
-                        self.collect_page_gpu_only_reloads(i, true, &mut reloads);
-                    }
+                    if self.pages[i].data().is_empty() { self.collect_page_gpu_only_reloads(i, true, &mut reloads); }
                 }
             }
         }
@@ -237,80 +243,130 @@ impl ImageAtlas {
         moved
     }
 
-    /// Compacts shelf pages at rest when moving live slots above empty or fragmented shelves allows
-    /// shrinking to a strictly smaller power-of-two height. Prefers vertical band compaction when
-    /// it already achieves the minimum power-of-two height (leaving untouched upper bands in
-    /// place), and falls back to deterministic height-sorted shelf repacking when coalescing
-    /// fragmented bands achieves a smaller height.
-    pub(super) fn compact_shelf_pages_at_rest(
+    /// Whether every live slot on `page_idx` may safely relocate/recreate without losing pixels or
+    /// invalidating caller-pinned bindings (such as element shaders).
+    pub(super) fn page_allows_gpu_relocation(
+        &self,
+        page_idx: usize,
+        pinned: &dyn Fn(usize, [u32; 4]) -> bool,
+    ) -> bool {
+        let gpu_backed = self.pages[page_idx].data().is_empty();
+        self.slots.values().filter(|s| s.page == page_idx).all(|s| {
+            !pinned(s.page, [s.x, s.y, s.w, s.h])
+                && (!gpu_backed || s.live.upgrade().is_some_and(|inner| inner.can_relocate_gpu()))
+        })
+    }
+
+    /// Enqueues a non-disjoint (`disjoint = false`) GPU upload for a relocated slot on a GPU-backed
+    /// shelf page so destination texels are never stale and Metal write-hazard tracking holds.
+    fn queue_relocated_gpu_slot(
         &mut self,
+        page_idx: usize,
+        key: crate::slots::SlotKey,
+        [nx, ny, w, h]: [u32; 4],
         reloads: &mut Vec<Arc<crate::pixels::FrameInner>>,
-    ) -> Vec<RelocatedSlot> {
-        let mut candidates = Vec::new();
-        for (i, page) in self.pages.iter().enumerate() {
-            if page.is_shelf() && page.live_slots > 0 && page.height > IMAGE_PAGE_START_ROWS {
-                let cur_target = page.target_rows();
-                if cur_target > IMAGE_PAGE_START_ROWS {
-                    candidates.push((i, cur_target));
+    ) {
+        if !self.pages[page_idx].data().is_empty() { return; }
+        let mut has_full = false;
+        for p in &mut self.pages[page_idx].pending {
+            if p.same_slot(nx, ny, w) {
+                p.disjoint = false;
+                if !p.data.is_patch() { has_full = true; }
+            }
+        }
+        if has_full {
+            self.pages[page_idx].mark_dirty_rows(ny, ny + h);
+            self.pages[page_idx].bump_content_gen();
+            return;
+        }
+        let mut queued = false;
+        if let Some(slot) = self.slots.get_mut(&key) && let Some(inner) = slot.live.upgrade() {
+            if inner.is_gpu_only_released() {
+                slot.generation = 0;
+                reloads.push(inner);
+                self.pages[page_idx].mark_dirty_rows(ny, ny + h);
+                self.pages[page_idx].bump_content_gen();
+                queued = true;
+            } else if slot.frame == 0 {
+                let data = inner.frame.lock().unwrap_or_else(|e| e.into_inner()).data.clone();
+                if matches!(data, FrameData::Rgba(..) | FrameData::SharedRgba(..) | FrameData::Mips(_) | FrameData::RgbaGpuOnly { bytes: Some(_), .. }) {
+                    self.pages[page_idx].queue_pending(crate::shelf::PendingWrite {
+                        x: nx, y: ny, w, h, slot_x: nx, slot_y: ny, slot_w: w, slot_h: h,
+                        level: key.1, frame: 0, disjoint: false, data: crate::shelf::PendingData::Frame(data),
+                    });
+                    self.pages[page_idx].mark_dirty_rows(ny, ny + h);
+                    queued = true;
                 }
             }
         }
-        if candidates.is_empty() {
-            let mut moved = Vec::new();
-            self.compact_shelf_pages_cross_page(&mut moved, reloads);
-            return moved;
+        if !queued {
+            self.pages[page_idx].full_upload = true;
+            self.pages[page_idx].dirty = Some((0, self.pages[page_idx].height));
+            self.pages[page_idx].bump_content_gen();
         }
-        let mut stats: Vec<(u64, u32)> = vec![(0, 0); self.pages.len()];
-        let mut is_cand = vec![false; self.pages.len()];
-        for &(i, _) in &candidates {
-            is_cand[i] = true;
-        }
-        for slot in self.slots.values() {
-            if is_cand.get(slot.page).copied().unwrap_or(false) {
-                let (area, max_h) = &mut stats[slot.page];
-                *area = area.saturating_add(slot.area());
-                *max_h = (*max_h).max(slot.h);
-            }
-        }
+    }
 
-        let mut moved = Vec::new();
-        for (page_idx, cur_target) in candidates {
-            let page_w = self.pages[page_idx].width;
-            if page_w == 0 {
-                continue;
-            }
-            let (live_area, max_h) = stats[page_idx];
-            if max_h == 0 || live_area == 0 {
-                continue;
-            }
-            let band_target = ImagePage::rounded_rows(self.pages[page_idx].shelves.live_rows());
-            let min_rows = max_h.max(live_area.div_ceil(u64::from(page_w)) as u32);
-            let min_target = ImagePage::rounded_rows(min_rows);
-
-            if min_target < band_target
-                && min_target < cur_target
-                && self.try_repack_shelf_page(page_idx, band_target.min(cur_target), &mut moved, reloads)
+    /// Compacts shelf pages at rest within and across pages to shrink height and empty trailing
+    /// `4 MiB` pages while keeping caller-pinned and un-reloadable released GPU-only slots in place.
+    pub(super) fn compact_shelf_pages_at_rest(
+        &mut self,
+        reloads: &mut Vec<Arc<crate::pixels::FrameInner>>,
+        pinned: &dyn Fn(usize, [u32; 4]) -> bool,
+    ) -> Vec<RelocatedSlot> {
+        let mut candidates = Vec::new();
+        for (i, page) in self.pages.iter().enumerate() {
+            if page.is_shelf() && page.live_slots > 0 && page.height > IMAGE_PAGE_START_ROWS
+                && page.target_rows() > IMAGE_PAGE_START_ROWS
+                && self.page_allows_gpu_relocation(i, pinned)
             {
-                continue;
-            }
-            if band_target < cur_target {
-                self.compact_shelf_page_bands(page_idx, &mut moved, reloads);
+                candidates.push((i, page.target_rows()));
             }
         }
-        self.compact_shelf_pages_cross_page(&mut moved, reloads);
+        let mut moved = Vec::new();
+        if !candidates.is_empty() {
+            let mut stats: Vec<(u64, u32)> = vec![(0, 0); self.pages.len()];
+            let mut is_cand = vec![false; self.pages.len()];
+            for &(i, _) in &candidates { is_cand[i] = true; }
+            for slot in self.slots.values() {
+                if is_cand.get(slot.page).copied().unwrap_or(false) {
+                    let (area, max_h) = &mut stats[slot.page];
+                    *area = area.saturating_add(slot.area());
+                    *max_h = (*max_h).max(slot.h);
+                }
+            }
+            for (page_idx, cur_target) in candidates {
+                let page_w = self.pages[page_idx].width;
+                let (live_area, max_h) = stats[page_idx];
+                if page_w == 0 || max_h == 0 || live_area == 0 { continue; }
+                let band_target = ImagePage::rounded_rows(self.pages[page_idx].shelves.live_rows());
+                let min_target = ImagePage::rounded_rows(max_h.max(live_area.div_ceil(u64::from(page_w)) as u32));
+                if min_target < band_target && min_target < cur_target
+                    && self.try_repack_shelf_page(page_idx, band_target.min(cur_target), &mut moved, reloads)
+                {
+                    continue;
+                }
+                if band_target < cur_target {
+                    self.compact_shelf_page_bands(page_idx, &mut moved, reloads);
+                }
+            }
+        }
+        self.compact_shelf_pages_cross_page(&mut moved, reloads, pinned);
         moved
     }
 
     /// Downward cross-page bin-pack: moves every surviving slot off higher shelf pages `hi`
     /// (`len-1..=1`) into free shelf space on lower compatible pages `0..hi` whenever all live
-    /// slots on `hi` fit, emptying trailing `4 MiB` pages for immediate truncation/GPU release.
+    /// slots on `hi` fit and can safely relocate, emptying trailing `4 MiB` pages for truncation.
     fn compact_shelf_pages_cross_page(
         &mut self,
         moved: &mut Vec<RelocatedSlot>,
         reloads: &mut Vec<Arc<crate::pixels::FrameInner>>,
+        pinned: &dyn Fn(usize, [u32; 4]) -> bool,
     ) {
         for hi in (1..self.pages.len()).rev() {
-            if !self.pages[hi].is_active() || !self.pages[hi].is_shelf() || self.pages[hi].live_slots == 0 {
+            if !self.pages[hi].is_active() || !self.pages[hi].is_shelf() || self.pages[hi].live_slots == 0
+                || !self.page_allows_gpu_relocation(hi, pinned)
+            {
                 continue;
             }
             let (hi_w, hi_cpu) = (self.pages[hi].width, !self.pages[hi].data().is_empty());
@@ -332,6 +388,9 @@ impl ImageAtlas {
                 if let Some((dst, new_rect)) = placed { plan.push((key, old, dst, new_rect)); }
                 else { all_fit = false; break; }
             }
+            if all_fit && !hi_cpu && plan.iter().any(|&(_, _, dst, _)| {
+                self.pages[dst].shelves.used_rows() > self.pages[dst].height && !self.page_allows_gpu_relocation(dst, pinned)
+            }) { all_fit = false; }
             if !all_fit {
                 for &(_, _, dst, [nx, ny, w, _]) in plan.iter().rev() { self.pages[dst].free_rect(nx, ny, w); }
                 continue;
@@ -376,43 +435,17 @@ impl ImageAtlas {
                         if p.same_slot(ox, oy, w) {
                             p.x = p.x.saturating_sub(ox).saturating_add(nx);
                             p.y = p.y.saturating_sub(oy).saturating_add(ny);
-                            (p.slot_x, p.slot_y) = (nx, ny);
+                            (p.slot_x, p.slot_y, p.disjoint) = (nx, ny, false);
                             moved_p.push(p);
                         } else { keep_p.push(p); }
                     }
                     self.pages[hi].pending = keep_p;
-                    let has_full = moved_p.iter().any(|p| !p.data.is_patch());
                     for p in moved_p {
                         let (py0, py1) = (p.y, p.y.saturating_add(p.h));
                         self.pages[dst].queue_pending(p);
                         self.pages[dst].mark_dirty_rows(py0, py1);
                     }
-                    if !grew_dst.contains(&dst) && !has_full {
-                        let mut queued = false;
-                        if let Some(slot) = self.slots.get_mut(&key) && let Some(inner) = slot.live.upgrade() {
-                            if inner.is_gpu_only_released() {
-                                slot.generation = 0;
-                                reloads.push(inner);
-                                self.pages[dst].mark_dirty_rows(ny, ny + h);
-                                queued = true;
-                            } else if slot.frame == 0 {
-                                let data = inner.frame.lock().unwrap_or_else(|e| e.into_inner()).data.clone();
-                                if matches!(data, FrameData::Rgba(..) | FrameData::SharedRgba(..) | FrameData::Mips(_) | FrameData::RgbaGpuOnly { bytes: Some(_), .. }) {
-                                    self.pages[dst].queue_pending(crate::shelf::PendingWrite {
-                                        x: nx, y: ny, w, h, slot_x: nx, slot_y: ny, slot_w: w, slot_h: h,
-                                        level: key.1, frame: 0, disjoint: false, data: crate::shelf::PendingData::Frame(data),
-                                    });
-                                    self.pages[dst].mark_dirty_rows(ny, ny + h);
-                                    queued = true;
-                                }
-                            }
-                        }
-                        if !queued {
-                            self.pages[dst].full_upload = true;
-                            self.pages[dst].dirty = Some((0, self.pages[dst].height));
-                            self.pages[dst].bump_content_gen();
-                        }
-                    }
+                    self.queue_relocated_gpu_slot(dst, key, new, reloads);
                 }
                 let (mut moved_d, mut keep_d) = (Vec::new(), Vec::new());
                 for mut e in self.pages[hi].deferred_gpu_only_releases.drain(..) {
@@ -443,31 +476,28 @@ impl ImageAtlas {
         reloads: &mut Vec<Arc<crate::pixels::FrameInner>>,
     ) {
         let shifts = self.pages[page_idx].shelves.compact_bands();
-        if shifts.is_empty() {
-            return;
-        }
+        if shifts.is_empty() { return; }
         self.pages[page_idx].shift_cpu_bands(&shifts);
         self.pages[page_idx].shift_pending_bands(&shifts);
-        for slot in self.slots.values_mut() {
+        for p in &mut self.pages[page_idx].pending { p.disjoint = false; }
+        let mut moved_keys = Vec::new();
+        for (&key, slot) in self.slots.iter_mut() {
             if slot.page == page_idx
                 && let Ok(idx) = shifts.binary_search_by_key(&slot.y, |&(old_y, _, _)| old_y)
             {
                 let old = [slot.x, slot.y, slot.w, slot.h];
                 let new_y = shifts[idx].1;
                 slot.y = new_y;
-                if page_idx < IMAGE_ATLAS_MAX_PAGES {
-                    slot.relocate = false;
-                }
-                moved.push(RelocatedSlot {
-                    old_page: page_idx,
-                    new_page: page_idx,
-                    old,
-                    new: [slot.x, new_y, slot.w, slot.h],
-                });
+                if page_idx < IMAGE_ATLAS_MAX_PAGES { slot.relocate = false; }
+                let new = [slot.x, new_y, slot.w, slot.h];
+                moved.push(RelocatedSlot { old_page: page_idx, new_page: page_idx, old, new });
+                moved_keys.push((key, new));
             }
         }
         if self.pages[page_idx].data().is_empty() {
-            self.collect_page_gpu_only_reloads(page_idx, true, reloads);
+            for (key, new) in moved_keys {
+                self.queue_relocated_gpu_slot(page_idx, key, new, reloads);
+            }
         }
     }
 
@@ -479,50 +509,38 @@ impl ImageAtlas {
         reloads: &mut Vec<Arc<crate::pixels::FrameInner>>,
     ) -> bool {
         let mut page_slots: Vec<(crate::slots::SlotKey, [u32; 4])> = self
-            .slots
-            .iter()
-            .filter(|(_, s)| s.page == page_idx)
-            .map(|(&k, s)| (k, [s.x, s.y, s.w, s.h]))
-            .collect();
-        if page_slots.is_empty() {
-            return false;
-        }
-        page_slots.sort_unstable_by_key(|&(key, [x, y, w, h])| {
-            (std::cmp::Reverse(h), std::cmp::Reverse(w), y, x, key)
-        });
+            .slots.iter().filter(|(_, s)| s.page == page_idx)
+            .map(|(&k, s)| (k, [s.x, s.y, s.w, s.h])).collect();
+        if page_slots.is_empty() { return false; }
+        page_slots.sort_unstable_by_key(|&(k, [x, y, w, h])| (std::cmp::Reverse(h), std::cmp::Reverse(w), y, x, k));
         let mut fresh = crate::shelf::Shelves::default();
-        let mut placed: Vec<(crate::slots::SlotKey, [u32; 4], [u32; 4])> =
-            Vec::with_capacity(page_slots.len());
+        let mut placed = Vec::with_capacity(page_slots.len());
         for &(key, old @ [_, _, w, h]) in &page_slots {
-            let Some((nx, ny)) = fresh.alloc_shelf(w, h) else {
-                return false;
-            };
+            let Some((nx, ny)) = fresh.alloc_shelf(w, h) else { return false };
             placed.push((key, old, [nx, ny, w, h]));
         }
         let new_target = ImagePage::rounded_rows(fresh.used_rows());
-        if new_target >= beat_target {
-            return false;
-        }
-        let placements: Vec<([u32; 4], [u32; 4])> =
-            placed.iter().map(|&(_, old, new)| (old, new)).collect();
+        if new_target >= beat_target { return false; }
+        let placements: Vec<([u32; 4], [u32; 4])> = placed.iter().map(|&(_, o, n)| (o, n)).collect();
         let page = &mut self.pages[page_idx];
         page.repack_cpu_slots(new_target, &placements);
         page.remap_pending(&placements);
+        for p in &mut page.pending { p.disjoint = false; }
         page.shelves = fresh;
+        let gpu_backed = page.data().is_empty();
+        let mut moved_keys = Vec::new();
         for (key, old, new) in placed {
             if let Some(slot) = self.slots.get_mut(&key) {
-                slot.x = new[0];
-                slot.y = new[1];
-                if page_idx < IMAGE_ATLAS_MAX_PAGES {
-                    slot.relocate = false;
-                }
+                (slot.x, slot.y) = (new[0], new[1]);
+                if page_idx < IMAGE_ATLAS_MAX_PAGES { slot.relocate = false; }
             }
             if old != new {
                 moved.push(RelocatedSlot { old_page: page_idx, new_page: page_idx, old, new });
+                if gpu_backed { moved_keys.push((key, new)); }
             }
         }
-        if self.pages[page_idx].data().is_empty() {
-            self.collect_page_gpu_only_reloads(page_idx, true, reloads);
+        for (key, new) in moved_keys {
+            self.queue_relocated_gpu_slot(page_idx, key, new, reloads);
         }
         true
     }

@@ -173,8 +173,7 @@ pub(crate) struct Presented {
     shown: bool,
     instances_len: usize,
     instances_digest: [u64; 2],
-    visible_len: usize,
-    visible_digest: [u64; 2],
+    visible_snapshot: Option<(usize, [u64; 2])>,
     /// Single-entry per-frame digest cache keyed on `(build_gen, paint_count, loop_steps, len)` so
     /// `unchanged_tick_surface` and `settle_surface` hash each built frame's `rt.instances` at most once.
     digest_cache: std::cell::Cell<Option<(DigestKey, [u64; 2])>>,
@@ -339,7 +338,7 @@ impl Presented {
         if let Some(p) = this.as_mut() {
             p.valid = false;
             p.shown = false;
-            (p.instances_len, p.instances_digest, p.visible_len, p.visible_digest) = (0, [0; 2], 0, [0; 2]);
+            (p.instances_len, p.instances_digest, p.visible_snapshot) = (0, [0; 2], None);
             p.digest_cache.set(None);
             p.clear_stamps();
         }
@@ -557,8 +556,7 @@ impl Presented {
             shown: true,
             instances_len: 0,
             instances_digest: [0; 2],
-            visible_len: 0,
-            visible_digest: [0; 2],
+            visible_snapshot: None,
             digest_cache: std::cell::Cell::new(None),
             #[cfg(test)]
             digest_computations: std::cell::Cell::new(0),
@@ -578,12 +576,12 @@ impl Presented {
         p.shown = true;
         p.clear_stamps();
         if composed {
-            (p.instances_len, p.instances_digest, p.visible_len, p.visible_digest) = (0, [0; 2], 0, [0; 2]);
+            (p.instances_len, p.instances_digest, p.visible_snapshot) = (0, [0; 2], None);
             p.digest_cache.set(None);
         } else {
             p.instances_len = rt.instances.len();
             p.instances_digest = p.digest_for(rt);
-            (p.visible_len, p.visible_digest) = visible_instances_digest(&rt.instances, config.width, config.height);
+            p.visible_snapshot = visible_instances_digest(&rt.instances, config.width, config.height);
             #[cfg(feature = "media")]
             p.surfaces.extend(
                 rt.surfaces
@@ -679,11 +677,30 @@ impl Presented {
         self.unchanged_tick_surface(rt, config, PresentedSurface::default())
     }
 
+    /// Whether `rt.instances` matches the full recorded instance length and 128-bit digest.
+    #[inline]
+    pub(crate) fn exact_instances_match(&self, rt: &RuntimeCore) -> bool {
+        self.shown && self.instances_len == rt.instances.len() && self.instances_digest == self.digest_for(rt)
+    }
+
     pub(crate) fn unchanged_tick_surface(
         &self,
         rt: &RuntimeCore,
         config: &wgpu::SurfaceConfiguration,
         surface: PresentedSurface,
+    ) -> bool {
+        self.unchanged_tick_surface_with(rt, config, surface, false)
+    }
+
+    /// Like [`Self::unchanged_tick_surface`]; when `allow_sole_virtual_fill` is `true`, permits
+    /// viewport-visible-only equality for purely clipped off-screen `virtual_fill` batches with
+    /// clean glyph uploads and zero `Kind::Layer` markers.
+    pub(crate) fn unchanged_tick_surface_with(
+        &self,
+        rt: &RuntimeCore,
+        config: &wgpu::SurfaceConfiguration,
+        surface: PresentedSurface,
+        allow_sole_virtual_fill: bool,
     ) -> bool {
         self.shown
             && !rt.wants_pending_pose_arm()
@@ -697,7 +714,7 @@ impl Presented {
             && !rt.has_pending_frame_captures()
             && !rt.has_pending_subtree_captures()
             && !rt.has_pending_after_presented()
-            && self.same_shown_surface(rt, config, surface)
+            && self.same_shown_surface(rt, config, surface, allow_sole_virtual_fill)
     }
 
     /// Whether `rt`'s built frame draws what this one did: the same instances, `SurfaceDraw`
@@ -727,7 +744,7 @@ impl Presented {
         config: &wgpu::SurfaceConfiguration,
         surface: PresentedSurface,
     ) -> bool {
-        self.valid && self.same_shown_surface(rt, config, surface)
+        self.valid && self.same_shown_surface(rt, config, surface, false)
     }
 
     fn same_shown_surface(
@@ -735,13 +752,16 @@ impl Presented {
         rt: &RuntimeCore,
         config: &wgpu::SurfaceConfiguration,
         surface: PresentedSurface,
+        allow_sole_virtual_fill: bool,
     ) -> bool {
         let atlas = &rt.text.atlas;
-        let cur_meta = PresentedMeta::sample(rt, config, surface, false);
-        let meta_base_ok = PresentedMeta { atlas_rasterized: self.meta.atlas_rasterized, ..cur_meta } == self.meta;
+        let glyph_uploads_clean = atlas.dirty.is_none()
+            && atlas.pages.iter().all(|p| p.dirty.is_none())
+            && !atlas.has_pending_fills();
         let stamps_ok = self.shown
             && !self.meta.composed && !self.meta.has_compositor_markers && !rt.paint.has_compositor_markers()
-            && meta_base_ok && !rt.paint.shader_clocks_active() && !rt.paint.videos_active() && !rt.paint.animated_icons()
+            && self.meta == PresentedMeta::sample(rt, config, surface, false)
+            && !rt.paint.shader_clocks_active() && !rt.paint.videos_active() && !rt.paint.animated_icons()
             && self.materials.as_slice() == rt.system_materials()
             && self.host_dot_cycles.as_slice() == rt.paint.host_dot_cycles()
             && self.native_views.len() == rt.native_views().len()
@@ -758,25 +778,22 @@ impl Presented {
             && self.layer_motion_blurs.as_slice() == rt.layer_motion_blurs()
             && self.layer_drop_shadows.as_slice() == rt.layer_drop_shadows()
             && self.backdrop_filters.as_slice() == rt.backdrop_filters()
-            && !atlas.has_pending_fills()
+            && glyph_uploads_clean
             && rt.images.all_shown_current();
         if !stamps_ok { return false; }
-        let exact = self.meta.atlas_rasterized == cur_meta.atlas_rasterized
-            && atlas.dirty.is_none()
-            && atlas.pages.iter().all(|p| p.dirty.is_none())
-            && rt.images.pages.iter().all(|p| p.dirty.is_none())
+        let exact = rt.images.pages.iter().all(|p| p.dirty.is_none())
             && self.instances_len == rt.instances.len()
             && self.instances_digest == self.digest_for(rt);
         if exact { return true; }
-        // Purely off-screen clipped overscan (e.g. virtual_fill) leaves all visible instances,
-        // scrollbar thumbs, and visible image/glyph regions identical: skip acquiring a drawable.
-        !rt.has_active_scroll_coast()
+        // Scoped strictly to sole `virtual_fill` batches with clean glyph uploads and zero layers.
+        allow_sole_virtual_fill
+            && !rt.has_active_scroll_coast()
             && !rt.wheel_gesture_active()
-            && visible_instances_digest(&rt.instances, config.width, config.height) == (self.visible_len, self.visible_digest)
+            && self.visible_snapshot.is_some()
+            && visible_instances_digest(&rt.instances, config.width, config.height) == self.visible_snapshot
             && no_visible_dirty_image(rt, config.width, config.height)
     }
 }
-
 #[cfg(test)]
 #[path = "presented_surface_tests.rs"]
 mod surface_tests;

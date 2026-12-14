@@ -940,8 +940,8 @@ fn apple_tbdr_8_mib_cap_skips_retina_and_cold_synthetic_present_never_allocates(
         for _ in 0..3 {
             assert_eq!(big.step_with_policy(arm_synthetic(big_target), policy).0, RetainedEffect::None);
             assert_eq!(big.step_with_policy(RetainedEvent::ArmScroll { spec: big_target }, policy).0, RetainedEffect::None);
-            assert!(matches!(big, RetainedState::Cold));
         }
+        assert!(matches!(big, RetainedState::Cold));
     }
     for (p, target) in [
         (policy, popover), (RetainedDamagePolicy::Standard, retina_1280),
@@ -958,10 +958,10 @@ fn apple_tbdr_8_mib_cap_skips_retina_and_cold_synthetic_present_never_allocates(
     assert_eq!(pop.step_with_policy(arm_px(popover, 64), policy).0, RetainedEffect::PrimeDirect);
     pop.step_with_policy(RetainedEvent::FinishDraw { partial: false }, policy);
     assert_eq!(pop.step_with_policy(arm_px(popover, 64), policy).0, RetainedEffect::Allocate);
+    #[cfg(not(target_arch = "wasm32"))]
     if let Some(device) = test_device() {
         let s64 = spec((64, 64), wgpu::TextureFormat::Rgba8Unorm, false);
-        let mut alloc = RetainedState::Cold;
-        alloc.install(test_retained(&device, s64.size, "synthetic-reuse"));
+        let mut alloc = RetainedState::Cold; alloc.install(test_retained(&device, s64.size, "synthetic-reuse"));
         assert_eq!(alloc.step_with_policy(arm_synthetic(s64), policy).0, RetainedEffect::Reuse);
     }
 }

@@ -1,110 +1,53 @@
 //! Viewport-visible instance digest and dirty-image overlap checks for [`super::Presented`],
-//! allowing purely off-screen clipped overscan hydration (such as `virtual_fill`) to settle
-//! without acquiring a new swapchain drawable while failing closed on any visible change.
+//! allowing purely off-screen clipped `virtual_fill` overscan hydration to settle without
+//! acquiring a new swapchain drawable while failing closed on any `Kind::Layer` marker or
+//! visible change.
 
 use crate::runtime::RuntimeCore;
 
 use super::{DIGEST_K0, DIGEST_K1, DIGEST_K2, finish_digest, mix_digest_chunk};
 
-/// Returns `(visible_count, digest)` hashing only viewport-visible (unclipped) instances in
-/// `0..w × 0..h`, so clipped off-screen `virtual_fill` overscan rows do not perturb the digest
-/// while any visible quad, scrollbar thumb, or viewport-overlapping layer change invalidates it.
+/// Returns `Some((visible_count, digest))` hashing only viewport-visible (unclipped) instances in
+/// `0..w × 0..h`, or `None` (fail closed to full equality) whenever any `Kind::Layer` /
+/// `Kind::LayerEnd` marker is present (`Instance::layer_bounds` returns `[0; 4]` for scope markers).
 pub(super) fn visible_instances_digest(
     instances: &[crate::render::Instance],
     w: u32,
     h: u32,
-) -> (usize, [u64; 2]) {
+) -> Option<(usize, [u64; 2])> {
     let (wi, hi, wf, hf) = (w as i32, h as i32, w as f32, h as f32);
     let (mut h0, mut h1, mut count) = (DIGEST_K1, DIGEST_K0, 0usize);
-    let mut layer_vis = [false; 16];
-    let mut depth = 0usize;
-    let hash_inst = |h0: &mut u64, h1: &mut u64, inst: &crate::render::Instance| {
-        let (chunks, _) = bytemuck::bytes_of(inst).as_chunks::<16>();
-        for chunk in chunks {
-            mix_digest_chunk(h0, h1, chunk);
-        }
-    };
     for inst in instances {
         let visible = match inst.kind() {
-            Some(crate::render::Kind::Layer) => {
-                let b = inst.layer_bounds();
-                let parent = depth == 0 || layer_vis[(depth - 1).min(15)];
-                let vis = parent
-                    && b[2] > b[0]
-                    && b[3] > b[1]
-                    && b[2] > 0.0
-                    && b[3] > 0.0
-                    && b[0] < wf
-                    && b[1] < hf;
-                if depth < 16 {
-                    layer_vis[depth] = vis;
-                }
-                depth += 1;
-                vis
-            }
-            Some(crate::render::Kind::LayerEnd) => {
-                depth = depth.saturating_sub(1);
-                depth >= 16 || layer_vis[depth]
-            }
+            Some(crate::render::Kind::Layer | crate::render::Kind::LayerEnd) => return None,
             Some(crate::render::Kind::Effect | crate::render::Kind::BackdropBlur) => {
-                if depth > 0 {
-                    depth > 16 || layer_vis[depth - 1]
-                } else {
-                    let (x0, y0, x1, y1) = inst.layer_bounds_non_scope();
-                    x1 > x0 && y1 > y0 && x1 > 0.0 && y1 > 0.0 && x0 < wf && y0 < hf
-                }
+                let (x0, y0, x1, y1) = inst.layer_bounds_non_scope();
+                x1 > x0 && y1 > y0 && x1 > 0.0 && y1 > 0.0 && x0 < wf && y0 < hf
             }
-            _ => {
-                if depth > 0 {
-                    depth > 16 || layer_vis[depth - 1]
-                } else {
-                    inst.pixel_bounds(wi, hi) != [0; 4]
-                }
-            }
+            _ => inst.pixel_bounds(wi, hi) != [0; 4],
         };
         if visible {
-            hash_inst(&mut h0, &mut h1, inst);
+            let (chunks, _) = bytemuck::bytes_of(inst).as_chunks::<16>();
+            for chunk in chunks {
+                mix_digest_chunk(&mut h0, &mut h1, chunk);
+            }
             count += 1;
         }
     }
     h0 ^= (count as u64).wrapping_mul(DIGEST_K0);
     h1 ^= (count as u64).wrapping_mul(DIGEST_K2);
-    (count, finish_digest(h0, h1))
+    Some((count, finish_digest(h0, h1)))
 }
 
-/// Returns `true` iff no viewport-visible `KIND_IMAGE` instance samples a dirty, resized, or
-/// full-upload image page, failing closed on any overlap or unknown page state.
+/// Returns `true` iff no `Kind::Layer` marker is present and no viewport-visible `KIND_IMAGE`
+/// instance samples a dirty, resized, pending-adopt, or full-upload image page.
 pub(super) fn no_visible_dirty_image(rt: &RuntimeCore, w: u32, h: u32) -> bool {
-    let (wi, hi, wf, hf) = (w as i32, h as i32, w as f32, h as f32);
-    let mut layer_vis = [false; 16];
-    let mut depth = 0usize;
+    let (wi, hi) = (w as i32, h as i32);
     for inst in &rt.instances {
         match inst.kind() {
-            Some(crate::render::Kind::Layer) => {
-                let b = inst.layer_bounds();
-                let parent = depth == 0 || layer_vis[(depth - 1).min(15)];
-                let vis = parent
-                    && b[2] > b[0]
-                    && b[3] > b[1]
-                    && b[2] > 0.0
-                    && b[3] > 0.0
-                    && b[0] < wf
-                    && b[1] < hf;
-                if depth < 16 {
-                    layer_vis[depth] = vis;
-                }
-                depth += 1;
-            }
-            Some(crate::render::Kind::LayerEnd) => {
-                depth = depth.saturating_sub(1);
-            }
+            Some(crate::render::Kind::Layer | crate::render::Kind::LayerEnd) => return false,
             Some(crate::render::Kind::Image) => {
-                let visible = if depth > 0 {
-                    depth > 16 || layer_vis[depth - 1]
-                } else {
-                    inst.pixel_bounds(wi, hi) != [0; 4]
-                };
-                if !visible {
+                if inst.pixel_bounds(wi, hi) == [0; 4] {
                     continue;
                 }
                 let page_f = inst.params[0];

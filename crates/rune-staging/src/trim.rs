@@ -157,16 +157,17 @@ impl Staging {
     /// Frees retained oversized (> `KEEP_CHUNK_MAX`) chunks, resets the oversized pool, transitions
     /// the normal ring to `SmallActive`, invalidates in-flight `> IDLE_KEEP_BYTES` (256 KiB–2 MiB)
     /// returns so they drop on completion, and trims idle normal chunks down to
-    /// `IDLE_KEEP_CHUNKS` / `IDLE_KEEP_BYTES` (1 chunk, 128 KiB total). On Apple Silicon unified
-    /// memory where direct in-place texture writes are active (`uses_shared_textures`), also drops
-    /// the final idle `128 KiB` chunk at rest so steady idle staging holds `0 B`.
+    /// `IDLE_KEEP_CHUNKS` / `IDLE_KEEP_BYTES` (1 chunk, 128 KiB total).
     pub fn trim_oversized(&self) {
-        let drop_idle_chunk = cfg!(all(target_vendor = "apple", target_arch = "aarch64"))
-            && crate::direct::DIRECT_TEXTURE_RECT.get().is_some();
-        self.trim_oversized_inner(drop_idle_chunk);
+        self.trim_oversized_for(false);
     }
 
-    pub(crate) fn trim_oversized_inner(&self, drop_idle_chunk: bool) {
+    /// Like [`Self::trim_oversized`], additionally dropping the final idle `128 KiB` chunk when
+    /// `shared_textures` is `true` for this device (Apple Silicon unified memory with in-place
+    /// shared-texture writes): idle free/returned chunks release to `0 B` immediately and
+    /// in-flight chunks drop once retired via `ring::Event::TrimAll`.
+    pub fn trim_oversized_for(&self, shared_textures: bool) {
+        let drop_idle_chunk = shared_textures;
         self.with_locked(|s, atomics, returned, retired| {
             let event = if drop_idle_chunk { ring::Event::TrimAll } else { ring::Event::SoftTrim };
             if matches!(ring::step(&mut s.normal, event), Some(ring::Effect::InvalidateAboveIdle)) {

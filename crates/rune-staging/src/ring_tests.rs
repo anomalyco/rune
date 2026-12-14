@@ -812,12 +812,12 @@ fn trim_oversized_drops_final_idle_chunk_when_shared_textures_enabled() {
     crate::tests::flush_and_wait(&device, &queue, &st);
     assert_eq!(crate::tests::kept_normal_bytes(&st), CHUNK);
 
-    // Non-shared-texture hosts keep the warm 128 KiB idle floor.
-    st.trim_oversized_inner(false);
+    // Non-shared-texture devices keep the warm 128 KiB idle floor.
+    st.trim_oversized_for(false);
     assert_eq!(crate::tests::kept_normal_bytes(&st), CHUNK);
 
-    // Unified-memory shared-texture hosts drop the final 128 KiB idle chunk to 0 B at rest.
-    st.trim_oversized_inner(true);
+    // Unified-memory shared-texture devices drop the final 128 KiB idle chunk to 0 B at rest.
+    st.trim_oversized_for(true);
     assert_eq!(crate::tests::kept_normal_bytes(&st), 0);
     assert_eq!(st.residency().allocated_bytes, 0);
 }

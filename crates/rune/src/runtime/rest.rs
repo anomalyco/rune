@@ -449,11 +449,31 @@ impl RuntimeCore {
         self.rest_inner(true);
     }
 
-    /// Trims budgeted GPU image residency in response to OS memory pressure (`Warning` demotes
-    /// offscreen heads to volatile; `Critical` frees volatile and offscreen heads immediately).
+    /// Trims budgeted GPU image residency on OS memory pressure and remaps any compacted slots.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn on_memory_pressure(&mut self, critical: bool, unseen: bool) {
-        self.images.on_memory_pressure(critical, unseen);
+        if !unseen { self.classify_settled_image_visibility(); }
+        let pinned = self.element_shader_pinned_rects();
+        let moved = self.images.on_memory_pressure_with_moves(critical, unseen, |p, r| slot_overlaps_pinned(p, r, &pinned));
+        self.finish_compacted_image_moves(&moved);
+    }
+
+    /// Invalidates `UploadPrefixTracker` after a visible-only quiet settlement.
+    #[inline]
+    pub(crate) fn invalidate_upload_prefix(&mut self) { self.paint.fast.upload_prefix.invalidate(); }
+
+    fn finish_compacted_image_moves(&mut self, moved: &[crate::pixels::RelocatedSlot]) {
+        if moved.is_empty() { return; }
+        self.remap_compacted_image_uvs(moved);
+        self.paint.keep.cycles.bump_paint();
+        self.paint.keep.invalidate();
+        self.paint.fast.invalidate_idle();
+    }
+
+    fn element_shader_pinned_rects(&self) -> Vec<(usize, [f32; 4])> {
+        self.element_shaders().iter()
+            .flat_map(|d| d.textures.iter().filter_map(|t| t.page.map(|p| (p as usize, t.atlas_uv))))
+            .collect()
     }
 
     fn rest_inner(&mut self, unseen_budgeted: bool) {
@@ -472,13 +492,11 @@ impl RuntimeCore {
             self.images.rest_unseen();
         } else {
             self.classify_settled_image_visibility();
-            let moved = self.images.rest_with_moves();
-            if !moved.is_empty() {
-                self.remap_compacted_image_uvs(&moved);
-                self.paint.keep.cycles.bump_paint();
-                self.paint.keep.invalidate();
-                self.paint.fast.invalidate_idle();
-            }
+            let pinned = self.element_shader_pinned_rects();
+            let moved = self.images.rest_with_moves_pinned(|page, rect| {
+                slot_overlaps_pinned(page, rect, &pinned)
+            });
+            self.finish_compacted_image_moves(&moved);
         }
         #[cfg(not(target_arch = "wasm32"))]
         self.motion.rest_rewind();
@@ -507,47 +525,28 @@ impl RuntimeCore {
     /// Fast post-`on_rest` image atlas sweep used after unseen `GiveBackAll` (`all == true`).
     pub(crate) fn sweep_images_after_on_rest(&mut self, unseen_budgeted: bool) {
         if self.images.pages.is_empty() { return; }
-        if unseen_budgeted {
-            self.images.rest_unseen();
-        } else {
-            self.classify_settled_image_visibility();
-            let moved = self.images.rest_with_moves();
-            if !moved.is_empty() {
-                self.remap_compacted_image_uvs(&moved);
-                self.paint.keep.cycles.bump_paint();
-                self.paint.keep.invalidate();
-                self.paint.fast.invalidate_idle();
-            }
-        }
+        if unseen_budgeted { self.images.rest_unseen(); return; }
+        self.classify_settled_image_visibility();
+        let pinned = self.element_shader_pinned_rects();
+        let moved = self.images.rest_with_moves_pinned(|p, r| slot_overlaps_pinned(p, r, &pinned));
+        self.finish_compacted_image_moves(&moved);
     }
 
-    /// Classifies settled `ImageAtlas` slots as `on_screen: true/false` from `self.instances` so
-    /// clipped off-screen overscan reloadable `RgbaGpuOnly` slots evict cleanly at rest.
+    /// Classifies settled `ImageAtlas` slots as `on_screen: true/false`; images inside any
+    /// `Kind::Layer` scope or referenced by element shaders are conservatively kept `on_screen: true`.
     fn classify_settled_image_visibility(&mut self) {
-        let vp_w = (self.viewport.0 * self.env.scale).ceil() as i32;
-        let vp_h = (self.viewport.1 * self.env.scale).ceil() as i32;
-        if self.instances.is_empty() || vp_w <= 0 || vp_h <= 0 || self.images.pages.is_empty()
-            || !self.element_shaders().is_empty()
-        {
-            return;
-        }
-        let mut visible_quads: Vec<(usize, [f32; 2])> = Vec::new();
-        let mut layer_vis: Vec<bool> = Vec::new();
+        let (vp_w, vp_h) = ((self.viewport.0 * self.env.scale).ceil() as i32, (self.viewport.1 * self.env.scale).ceil() as i32);
+        if self.instances.is_empty() || vp_w <= 0 || vp_h <= 0 || self.images.pages.is_empty() { return; }
+        let (mut visible_quads, mut layer_depth) = (Vec::new(), 0usize);
         for inst in &self.instances {
             match inst.kind() {
-                Some(crate::render::Kind::Layer) => {
-                    let b = inst.layer_bounds();
-                    let overlaps = b[2] > b[0] && b[3] > b[1] && b[2] > 0.0 && b[3] > 0.0
-                        && b[0] < vp_w as f32 && b[1] < vp_h as f32;
-                    layer_vis.push(layer_vis.last().copied().unwrap_or(true) && overlaps);
-                }
-                Some(crate::render::Kind::LayerEnd) => { layer_vis.pop(); }
+                Some(crate::render::Kind::Layer) => layer_depth += 1,
+                Some(crate::render::Kind::LayerEnd) => { if layer_depth == 0 { return; } layer_depth -= 1; }
                 Some(crate::render::Kind::Image) => {
-                    let is_vis = layer_vis.last().copied().unwrap_or_else(|| inst.pixel_bounds(vp_w, vp_h) != [0; 4]);
                     let page_f = inst.params[0];
-                    if is_vis && page_f.is_finite() && page_f >= 0.0 && page_f.fract() == 0.0
-                        && inst.uv[0].is_finite() && inst.uv[1].is_finite()
-                        && inst.uv[2] > 0.0 && inst.uv[3] > 0.0
+                    if (layer_depth > 0 || inst.pixel_bounds(vp_w, vp_h) != [0; 4])
+                        && page_f.is_finite() && page_f >= 0.0 && page_f.fract() == 0.0
+                        && inst.uv[0].is_finite() && inst.uv[1].is_finite() && inst.uv[2] > 0.0 && inst.uv[3] > 0.0
                     {
                         visible_quads.push((page_f as usize, [inst.uv[0], inst.uv[1]]));
                     }
@@ -555,8 +554,10 @@ impl RuntimeCore {
                 _ => {}
             }
         }
-        self.images.mark_settled_visibility(|page, [sx, sy, sw, sh]| {
-            visible_quads.iter().any(|&(p, [u0, v0])| {
+        if layer_depth != 0 { return; }
+        let pinned = self.element_shader_pinned_rects();
+        self.images.mark_settled_visibility(|page, rect @ [sx, sy, sw, sh]| {
+            slot_overlaps_pinned(page, rect, &pinned) || visible_quads.iter().any(|&(p, [u0, v0])| {
                 p == page && u0 >= sx as f32 && u0 < (sx + sw) as f32 && v0 >= sy as f32 && v0 < (sy + sh) as f32
             })
         });
@@ -732,6 +733,15 @@ impl RuntimeCore {
         }
         any
     }
+}
+
+fn slot_overlaps_pinned(page: usize, [sx, sy, sw, sh]: [u32; 4], pinned: &[(usize, [f32; 4])]) -> bool {
+    pinned.iter().any(|&(p, [u0, v0, uw, vh])| {
+        p == page
+            && u0.is_finite() && v0.is_finite() && uw > 0.0 && vh > 0.0
+            && u0 < (sx + sw) as f32 && (u0 + uw) > sx as f32
+            && v0 < (sy + sh) as f32 && (v0 + vh) > sy as f32
+    })
 }
 
 fn relocated_image_uv_target(
