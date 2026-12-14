@@ -69,7 +69,7 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
         let hue = ((s.tick * 7 + i * 40) % 360) as f32;
         el().size(12.0, 12.0).radius(3.0).fill(oklch(0.7, 0.15, hue))
     });
-    let grid = row().key("grid").size(42.0, 42.0).wrap().gap(3.0).children(cells);
+    let grid = row().key("grid").size(42.0, 42.0).flex_wrap().gap(3.0).children(cells);
     let body = col().gap(16.0)
         .child(row().gap(16.0).center_y().child(grid).child(rune::text("Only the grid changes")))
         .child(page);

@@ -903,3 +903,57 @@ fn live_text_ignored_respects_rune_perf_warn_zero() {
         assert_eq!(log.len(), 3, "re-enabling after suppression still warns once per site: {log:?}");
     }
 }
+
+#[test]
+fn text_wrap_ignored_warns_once_per_site_for_wrap_set_wrap_and_wrap_anywhere() {
+    let _clock = FakeStallClock::new();
+    take_log();
+
+    let edit = crate::TextEdit::new("hello");
+    let style = crate::TextStyle::new(14.0, 400.0);
+    // Valid text elements stay silent, including single_line().wrap_anywhere().
+    let _ = crate::text("plain").wrap();
+    let mut t = crate::text("inplace");
+    t.set_wrap();
+    let _ = crate::rich("styled", vec![]).wrap();
+    let _ = crate::text("any").wrap_anywhere();
+    let _ = crate::text_input(&edit, style).wrap();
+    let _ = crate::text_input(&edit, style).single_line().wrap_anywhere();
+    assert_eq!(take_log(), Vec::<String>::new(), "text elements must not warn");
+
+    // Non-text elements warn once per call site with exact caller file:line, method, and hint.
+    let base = line!();
+    for _ in 0..3 {
+        let _ = row().wrap();
+        let mut b = col();
+        b.set_wrap();
+        let _ = crate::el().wrap_anywhere();
+    }
+    let log = take_log();
+    let expected: &[(u32, &str)] = &[
+        (base + 2, "`.wrap()`"),
+        (base + 4, "`.set_wrap()`"),
+        (base + 5, "`.wrap_anywhere()`"),
+    ];
+    assert_eq!(log.len(), expected.len(), "expected 3 deduplicated warnings, got {log:?}");
+    for &(line, method) in expected {
+        let loc = format!("{}:{line}:", file!());
+        assert!(
+            log.iter().any(|entry| {
+                entry.contains(&loc)
+                    && entry.contains(method)
+                    && entry.contains(".flex_wrap()")
+                    && !entry.contains("wrap.rs")
+            }),
+            "missing warning for {loc} ({method}) in {log:?}"
+        );
+    }
+
+    // RUNE_PERF_WARN=0 (FakeEnabled(false)) silences fresh call sites.
+    let _off = FakeEnabled::new(false);
+    let _ = row().wrap();
+    let mut c = crate::el();
+    c.set_wrap();
+    let _ = col().wrap_anywhere();
+    assert_eq!(take_log(), Vec::<String>::new(), "FakeEnabled(false) must silence warnings");
+}
