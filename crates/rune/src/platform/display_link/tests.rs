@@ -677,39 +677,42 @@ fn legacy_watchdog_blocks_cpu_overrun_and_shares_promotion_cooldown() {
     let r120 = FrameRateRange { minimum: 80.0, maximum: 120.0, preferred: 120.0 };
     let mut wd = ProMotionWatchdog::new();
 
-    // CPU overrun (`work >= hw_period`) suppresses legacy 12-tick watchdog rebuilds without
-    // advancing backoff.
+    // CPU overrun (`work >= hw_period`) and missing CPU work (`None`) suppress legacy 12-tick
+    // watchdog rebuilds without advancing backoff, matching `ProMotionWatchdog::observe`.
+    let cpu_fast = Some(Duration::from_millis(2));
+    assert!(!admit_legacy_watchdog_rebuild(&mut wd, t0, hw, None, true));
     assert!(!admit_legacy_watchdog_rebuild(&mut wd, t0, hw, Some(hw), true));
     assert!(!admit_legacy_watchdog_rebuild(&mut wd, t0, hw, Some(Duration::from_millis(12)), true));
     assert_eq!(wd.backoff_step(), 0);
     assert!(!wd.in_cooldown(t0));
 
-    // When within CPU budget (or `None`), an admitted legacy rebuild advances the shared cooldown
-    // clock so neither watchdog can fire again before `WATCHDOG_COOLDOWNS[0]` (1 s) expires.
-    assert!(admit_legacy_watchdog_rebuild(&mut wd, t0, hw, Some(Duration::from_millis(2)), true));
+    // With a confirmed `< hw_period` CPU sample, an admitted legacy rebuild advances the shared
+    // cooldown clock so neither watchdog can fire again before `WATCHDOG_COOLDOWNS[0]` (1 s).
+    assert!(admit_legacy_watchdog_rebuild(&mut wd, t0, hw, cpu_fast, true));
     assert_eq!(wd.backoff_step(), 1);
     assert!(wd.in_cooldown(t0 + WATCHDOG_COOLDOWNS[0] - Duration::from_millis(1)));
 
     let mid_cooldown = t0 + Duration::from_millis(500);
-    assert!(!admit_legacy_watchdog_rebuild(&mut wd, mid_cooldown, hw, Some(Duration::from_millis(2)), true));
+    assert!(!admit_legacy_watchdog_rebuild(&mut wd, mid_cooldown, hw, cpu_fast, true));
     assert!(!admit_legacy_watchdog_rebuild(&mut wd, mid_cooldown, hw, None, true));
     for _ in 0..WATCHDOG_WEDGED_TICKS {
-        assert!(!wd.observe(mid_cooldown, true, Some(r120), hw, Some(p60), Some(Duration::from_millis(2)), false));
+        assert!(!wd.observe(mid_cooldown, true, Some(r120), hw, Some(p60), cpu_fast, false));
     }
 
     // Once cooldown expires, a `ProMotionWatchdog` rebuild arms the 2 s tier, which also blocks
-    // the legacy watchdog until 2 s elapses.
+    // the legacy watchdog until 2 s elapses; missing CPU work still cannot trigger it afterward.
     let t1 = t0 + WATCHDOG_COOLDOWNS[0];
-    assert!(wd.observe(t1, true, Some(r120), hw, Some(p60), Some(Duration::from_millis(2)), false));
+    assert!(wd.observe(t1, true, Some(r120), hw, Some(p60), cpu_fast, false));
     assert_eq!(wd.backoff_step(), 2);
     assert!(!admit_legacy_watchdog_rebuild(
         &mut wd,
         t1 + WATCHDOG_COOLDOWNS[1] - Duration::from_millis(1),
         hw,
-        None,
+        cpu_fast,
         true,
     ));
-    assert!(admit_legacy_watchdog_rebuild(&mut wd, t1 + WATCHDOG_COOLDOWNS[1], hw, None, true));
+    assert!(!admit_legacy_watchdog_rebuild(&mut wd, t1 + WATCHDOG_COOLDOWNS[1], hw, None, true));
+    assert!(admit_legacy_watchdog_rebuild(&mut wd, t1 + WATCHDOG_COOLDOWNS[1], hw, cpu_fast, true));
     assert_eq!(wd.backoff_step(), 3);
 }
 
@@ -761,4 +764,27 @@ fn resolve_ca_tick_exact_16_period_boundary_and_ancient_phase_alignment() {
     assert!(lead_0 >= min_lead && lead_0 <= min_lead + hw);
     let step_dt = anc_1.target.unwrap().saturating_duration_since(anc_0.target.unwrap());
     assert!(step_dt.abs_diff(hw) <= Duration::from_micros(1));
+
+    // Real 120 Hz period at `media_now = 1000.0` (non-power-of-two f64 ULP boundary): exact
+    // 16-period deficit advances 16 periods (not 17) while `deficit == 0.0` still advances 1.
+    let hw120 = Duration::from_nanos(1_000_000_000 / 120);
+    let hw120_secs = hw120.as_secs_f64();
+    let min120 = hw120 / 4;
+    let min120_secs = min120.as_secs_f64();
+    let m1000 = 1_000.0_f64;
+    let fired1000 = (m1000 - 0.000_2).to_bits();
+
+    let raw120_16 = m1000 + min120_secs - 16.0 * hw120_secs;
+    let mut ps120 = false;
+    let r120_16 = resolve_ca_tick(t0, m1000, raw120_16.to_bits(), fired1000, hw120, false, false, &mut ps120);
+    assert!(r120_16.phase_shifted && !r120_16.stale);
+    assert!(r120_16.target.unwrap().saturating_duration_since(t0).abs_diff(min120) <= Duration::from_micros(1));
+
+    let raw120_zero = m1000 + min120_secs;
+    let r120_0 = resolve_ca_tick(t0, m1000, raw120_zero.to_bits(), fired1000, hw120, false, false, &mut ps120);
+    assert!(r120_0.phase_shifted && !r120_0.stale);
+    assert!(
+        r120_0.target.unwrap().saturating_duration_since(t0).abs_diff(min120 + hw120)
+            <= Duration::from_micros(1)
+    );
 }

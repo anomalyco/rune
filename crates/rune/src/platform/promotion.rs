@@ -325,16 +325,18 @@ pub(crate) fn resolve_ca_tick(
         };
     }
 
+    const PERIOD_EPS: f64 = 1e-9;
     let deficit = (media_now + min_lead_secs) - raw_target_secs;
     let projected_secs = if deficit < 0.0 {
         raw_target_secs + hw_secs
-    } else if deficit <= hw_secs * 16.0 {
-        let steps = (deficit / hw_secs).ceil().max(1.0);
+    } else if deficit <= hw_secs * (16.0 + PERIOD_EPS) {
+        let steps = ((deficit / hw_secs) - PERIOD_EPS).ceil().max(1.0);
         raw_target_secs + steps * hw_secs
     } else {
         let rem = deficit.rem_euclid(hw_secs);
         let aligned = if rem.is_finite() {
-            media_now + min_lead_secs + if rem == 0.0 { 0.0 } else { hw_secs - rem }
+            let advance = if rem <= hw_secs * PERIOD_EPS { 0.0 } else { hw_secs - rem };
+            media_now + min_lead_secs + advance
         } else {
             f64::NAN
         };

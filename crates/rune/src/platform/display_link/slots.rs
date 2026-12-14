@@ -551,7 +551,7 @@ pub(super) fn admit_legacy_watchdog_rebuild(
     if !legacy_requested {
         return false;
     }
-    if !cpu_work.is_none_or(|work| work < hw_period) || cadence_watchdog.in_cooldown(now) {
+    if !cpu_work.is_some_and(|work| work < hw_period) || cadence_watchdog.in_cooldown(now) {
         return false;
     }
     cadence_watchdog.note_rebuild(now);
