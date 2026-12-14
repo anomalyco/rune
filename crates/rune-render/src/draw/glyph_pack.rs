@@ -192,11 +192,14 @@ pub struct GlyphPackStats {
     pub gross_glyph_bytes_saved: u64,
 
     // -- Actual GPU instance upload traffic & capacities (from `upload.rs`) --
-    /// Actual instance spans written via `write_span` / `write_patched` (zero on unchanged frames).
+    /// Actual wide `128 B` instance-buffer writes staged to `Renderer::instances` (excluding
+    /// skipped compact runs, including compact-exit repairs and 1:1 image promotion splits; zero
+    /// on unchanged or pure-compact frames).
     pub actual_upload_spans: u64,
-    /// Actual instances written to the GPU instance buffer.
+    /// Actual wide `128 B` instances staged to `Renderer::instances` (excluding skipped compact
+    /// runs, including compact-exit repairs).
     pub actual_upload_instances: u64,
-    /// Actual bytes written to the GPU instance buffer (`actual_upload_instances * 128`).
+    /// Actual wide bytes staged to `Renderer::instances` (`actual_upload_instances * 128`).
     pub actual_upload_bytes: u64,
     /// Peak observed CPU shadow `Uploads::instances` capacity in bytes.
     pub cpu_instances_cap_bytes: u64,

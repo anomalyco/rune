@@ -1,7 +1,12 @@
 use std::ops::Range;
 
-use crate::draw::compact_glyph::for_each_repair_range;
+use bytemuck::Zeroable as _;
 
+use crate::draw::compact_glyph::for_each_repair_range;
+use crate::upload::image_fast::{SpanImageScan, is_promotable_unit_image};
+use crate::{Instance, KIND_IMAGE, KIND_RECT, NO_CLIP, shader_consts};
+
+use super::flush::{WideWriteStats, flush_wide_with_compact};
 use super::super::{
     GlobalsWritePlan, NATIVE_WIDE_HOLE_COALESCE_MAX, WASM_WIDE_COALESCE_MAX_SKIPPED,
     WASM_WIDE_HOLE_COALESCE_MAX, WIDE_COALESCE_MAX_SKIPPED, WIDE_HOLE_COALESCE_MAX,
@@ -169,4 +174,259 @@ fn native_for_each_excluding_coalesced_bridges_small_holes_and_preserves_repair_
         })
         .sum();
     assert!(bridged <= WIDE_COALESCE_MAX_SKIPPED);
+}
+
+fn rect_inst(x: f32) -> Instance {
+    Instance {
+        rect: [x, 0.0, 10.0, 10.0],
+        fill: [0.2, 0.4, 0.6, 1.0],
+        params: [0.0, KIND_RECT, 0.0, 1.0],
+        clip: NO_CLIP,
+        ..Instance::zeroed()
+    }
+}
+
+fn promotable_unit_image(x: f32) -> Instance {
+    Instance {
+        rect: [x, 0.0, 16.0, 16.0],
+        fill: [1.0; 4],
+        params: [0.0, KIND_IMAGE, 0.0, 1.0],
+        uv: [0.0, 0.0, 16.0, 16.0],
+        clip: NO_CLIP,
+        ..Instance::zeroed()
+    }
+}
+
+struct RecordedWide {
+    writes: Vec<(u64, Vec<u8>)>,
+    stats: WideWriteStats,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_flush(
+    instances: &[Instance],
+    dirty_spans: &[(Range<usize>, SpanImageScan)],
+    prev_skipped: &[Range<u32>],
+    new_skipped: &[Range<u32>],
+    can_keep_prefix: bool,
+    first_dirty: usize,
+    max_hole: usize,
+    track: bool,
+) -> RecordedWide {
+    let mut promoted = Vec::new();
+    let mut flushed_ranges = Vec::new();
+    let mut stats = WideWriteStats::default();
+    let mut writes = Vec::new();
+    flush_wide_with_compact(
+        &mut promoted,
+        instances,
+        dirty_spans,
+        prev_skipped,
+        new_skipped,
+        &mut flushed_ranges,
+        can_keep_prefix,
+        first_dirty,
+        max_hole,
+        track,
+        &mut stats,
+        |off, bytes| writes.push((off, bytes.to_vec())),
+    );
+    assert!(flushed_ranges.is_empty());
+    RecordedWide { writes, stats }
+}
+
+fn assert_recorded_matches_stats(rec: &RecordedWide) {
+    let stride = std::mem::size_of::<Instance>() as u64;
+    let total_bytes: u64 = rec.writes.iter().map(|(_, b)| b.len() as u64).sum();
+    assert_eq!(rec.stats.spans, rec.writes.len() as u64);
+    assert_eq!(rec.stats.bytes, total_bytes);
+    assert_eq!(rec.stats.instances(), total_bytes / stride);
+}
+
+#[test]
+fn flush_wide_with_compact_tracks_actual_writes_across_skip_coalesce_repair_image_promote_and_untracked() {
+    let stride = std::mem::size_of::<Instance>() as u64;
+    let rects: Vec<Instance> = (0..200).map(|i| rect_inst(i as f32 * 4.0)).collect();
+
+    // 1. Unchanged frame (no dirty spans, identical compact skipped ranges): 0 writes.
+    let rec = run_flush(&rects, &[], &[10..30], &[10..30], true, 200, NATIVE_WIDE_HOLE_COALESCE_MAX, true);
+    assert!(rec.writes.is_empty());
+    assert_eq!(rec.stats, WideWriteStats::default());
+    assert_eq!(rec.stats.instances(), 0);
+
+    // 2. Fully skipped compact dirty range: 0 wide writes.
+    let rec = run_flush(
+        &rects,
+        &[(0..100, SpanImageScan::ProvenNone)],
+        &[],
+        &[0..100],
+        true,
+        0,
+        NATIVE_WIDE_HOLE_COALESCE_MAX,
+        true,
+    );
+    assert!(rec.writes.is_empty());
+    assert_eq!(rec.stats, WideWriteStats::default());
+
+    // 3. Partially skipped dirty span with compact hole > max_hole (80 > 32): splits into 2 writes.
+    let rec = run_flush(
+        &rects,
+        &[(0..200, SpanImageScan::ProvenNone)],
+        &[],
+        &[20..100],
+        true,
+        0,
+        NATIVE_WIDE_HOLE_COALESCE_MAX,
+        true,
+    );
+    assert_recorded_matches_stats(&rec);
+    assert_eq!(
+        rec.writes.iter().map(|(o, b)| (*o, b.len() as u64)).collect::<Vec<_>>(),
+        vec![(0, 20 * stride), (100 * stride, 100 * stride)],
+    );
+    assert_eq!(rec.stats.spans, 2);
+    assert_eq!(rec.stats.instances(), 120);
+
+    // 4. Coalesced interior hole <= max_hole (24 <= 32, <= 25% of 200): bridges into 1 wide write.
+    let rec = run_flush(
+        &rects,
+        &[(0..200, SpanImageScan::ProvenNone)],
+        &[],
+        &[40..64],
+        true,
+        0,
+        NATIVE_WIDE_HOLE_COALESCE_MAX,
+        true,
+    );
+    assert_recorded_matches_stats(&rec);
+    assert_eq!(
+        rec.writes.iter().map(|(o, b)| (*o, b.len() as u64)).collect::<Vec<_>>(),
+        vec![(0, 200 * stride)],
+    );
+    assert_eq!(rec.stats.spans, 1);
+    assert_eq!(rec.stats.instances(), 200);
+
+    // 5a. Compact-exit full repair (empty dirty spans, all previously skipped runs leave compact).
+    let rec = run_flush(
+        &rects,
+        &[],
+        &[10..40, 80..110],
+        &[],
+        true,
+        0,
+        NATIVE_WIDE_HOLE_COALESCE_MAX,
+        true,
+    );
+    assert_recorded_matches_stats(&rec);
+    assert_eq!(
+        rec.writes.iter().map(|(o, b)| (*o, b.len() as u64)).collect::<Vec<_>>(),
+        vec![(10 * stride, 30 * stride), (80 * stride, 30 * stride)],
+    );
+    assert_eq!(rec.stats.spans, 2);
+    assert_eq!(rec.stats.instances(), 60);
+
+    // 5b. Compact-exit partial repair (dirty span covers 20..30, new_skipped keeps 40..55).
+    let rec = run_flush(
+        &rects,
+        &[(20..30, SpanImageScan::ProvenNone)],
+        &[10..60],
+        &[40..55],
+        true,
+        20,
+        NATIVE_WIDE_HOLE_COALESCE_MAX,
+        true,
+    );
+    assert_recorded_matches_stats(&rec);
+    assert_eq!(
+        rec.writes.iter().map(|(o, b)| (*o, b.len() as u64)).collect::<Vec<_>>(),
+        vec![
+            (20 * stride, 10 * stride),
+            (10 * stride, 10 * stride),
+            (30 * stride, 10 * stride),
+            (55 * stride, 5 * stride),
+        ],
+    );
+    assert_eq!(rec.stats.spans, 4);
+    assert_eq!(rec.stats.instances(), 35);
+
+    // 5c. Compact-exit prefix-kept repair vs deferred-event full repair (`can_keep_prefix`).
+    let rec = run_flush(
+        &rects,
+        &[],
+        &[10..30, 100..150],
+        &[10..30, 100..120],
+        true,
+        100,
+        NATIVE_WIDE_HOLE_COALESCE_MAX,
+        true,
+    );
+    assert_recorded_matches_stats(&rec);
+    assert_eq!(
+        rec.writes.iter().map(|(o, b)| (*o, b.len() as u64)).collect::<Vec<_>>(),
+        vec![(120 * stride, 30 * stride)],
+    );
+    let rec_deferred = run_flush(
+        &rects,
+        &[],
+        &[10..30, 100..150],
+        &[],
+        false,
+        100,
+        NATIVE_WIDE_HOLE_COALESCE_MAX,
+        true,
+    );
+    assert_recorded_matches_stats(&rec_deferred);
+    assert_eq!(
+        rec_deferred.writes.iter().map(|(o, b)| (*o, b.len() as u64)).collect::<Vec<_>>(),
+        vec![(10 * stride, 20 * stride), (100 * stride, 50 * stride)],
+    );
+    assert_eq!(rec_deferred.stats.spans, 2);
+    assert_eq!(rec_deferred.stats.instances(), 70);
+
+    // 6. 1:1 Kind::Image nearest-promotion splits a single dirty span into 3 wide writes.
+    let img_span = [
+        rect_inst(0.0),
+        rect_inst(10.0),
+        promotable_unit_image(20.0),
+        rect_inst(40.0),
+        rect_inst(50.0),
+    ];
+    assert!(is_promotable_unit_image(&img_span[2]));
+    let rec = run_flush(
+        &img_span,
+        &[(0..5, SpanImageScan::Unknown)],
+        &[],
+        &[],
+        true,
+        0,
+        NATIVE_WIDE_HOLE_COALESCE_MAX,
+        true,
+    );
+    assert_recorded_matches_stats(&rec);
+    assert_eq!(
+        rec.writes.iter().map(|(o, b)| (*o, b.len() as u64)).collect::<Vec<_>>(),
+        vec![(0, 2 * stride), (2 * stride, stride), (3 * stride, 2 * stride)],
+    );
+    let promoted_inst: Instance = bytemuck::pod_read_unaligned(&rec.writes[1].1);
+    assert_ne!(
+        ((promoted_inst.params[2] + 0.5) as u32) & shader_consts::IMAGE_FLAG_NEAREST,
+        0,
+    );
+    assert_eq!(rec.stats.spans, 3);
+    assert_eq!(rec.stats.instances(), 5);
+
+    // 7. `track = false` emits identical wide writes while leaving WideWriteStats untouched.
+    let rec = run_flush(
+        &rects,
+        &[(20..30, SpanImageScan::ProvenNone)],
+        &[10..60],
+        &[40..55],
+        true,
+        20,
+        NATIVE_WIDE_HOLE_COALESCE_MAX,
+        false,
+    );
+    assert_eq!(rec.writes.len(), 4);
+    assert_eq!(rec.writes.iter().map(|(_, b)| b.len() as u64).sum::<u64>(), 35 * stride);
+    assert_eq!(rec.stats, WideWriteStats::default());
 }
