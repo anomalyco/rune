@@ -26,6 +26,7 @@ pub(super) fn note_headless_cpu_init() {
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg_attr(not(feature = "cpu-boot"), allow(dead_code))]
 pub(super) fn headless_cpu_init_count() -> usize {
     HEADLESS_CPU_INITS.with(std::cell::Cell::get)
 }
@@ -622,13 +623,14 @@ fn init_headless_renderers(
         d.encode().is_hdr()
             || d.requested_format().is_some_and(crate::tooling::record::is_high_depth_format)
     });
-    let cpu_eligible = frame::headless_cpu_eligible(
-        has_any_comp,
-        gpu_sink.is_some(),
-        initial_gpu.is_some(),
-        args.cpu_boot.is_some(),
-        is_hdr,
-    );
+    let cpu_eligible = cfg!(feature = "cpu-boot")
+        && frame::headless_cpu_eligible(
+            has_any_comp,
+            gpu_sink.is_some(),
+            initial_gpu.is_some(),
+            args.cpu_boot.is_some(),
+            is_hdr,
+        );
 
     let (gpu, cpu, init_ms, dims) = if skip_gpu_upfront(
         args,

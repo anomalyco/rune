@@ -620,8 +620,69 @@ mod crate_local_assets {
                 .unwrap_or_else(|err| panic!("{err}"));
         }
         assert!(
-            total_checked >= 7,
-            "expected at least 7 crate-local font include_bytes! checks, saw {total_checked}"
+            total_checked >= 4,
+            "expected at least 4 crate-local web font include_bytes! checks, saw {total_checked}"
+        );
+    }
+
+    #[cfg(all(
+        not(all(target_arch = "wasm32", target_os = "unknown")),
+        feature = "embedded-fonts",
+    ))]
+    #[test]
+    fn packed_native_inter_inflates_byte_for_byte_and_shrinks_binary_payload() {
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let local_assets = manifest_dir.join("assets");
+        let native_files = ["Inter-Regular.ttf", "Inter-Medium.ttf", "Inter-SemiBold.ttf"];
+
+        let mut raw_total = 0usize;
+        let mut packed_total = 0usize;
+
+        for (i, rel) in native_files.iter().enumerate() {
+            let on_disk = fs::read(local_assets.join(rel)).expect("read local native Inter font");
+            let packed = super::super::PACKED_NATIVE_INTER[i];
+            raw_total += on_disk.len();
+            packed_total += packed.len();
+
+            assert!(
+                packed.len() < on_disk.len() * 2 / 3,
+                "expected significant DEFLATE savings for {rel}: packed {} vs raw {}",
+                packed.len(),
+                on_disk.len(),
+            );
+
+            let inflated = super::super::native_inter_bytes(i);
+            assert_eq!(
+                inflated.len(),
+                on_disk.len(),
+                "inflated length mismatch for {rel}",
+            );
+            assert_eq!(
+                inflated.as_ref(),
+                on_disk.as_slice(),
+                "inflated bytes must match raw {rel} byte-for-byte",
+            );
+
+            // Second lookup hits the cached OnceLock allocation and Blob ID.
+            let inflated_again = super::super::native_inter_bytes(i);
+            assert!(
+                std::sync::Arc::ptr_eq(inflated, inflated_again),
+                "native_inter_bytes({i}) must return the cached OnceLock Arc",
+            );
+
+            let blob_a = super::super::native_inter_blob(i);
+            let blob_b = super::super::native_inter_blob(i);
+            assert_eq!(blob_a.id(), blob_b.id(), "native_inter_blob({i}) must reuse Blob ID");
+            assert_eq!(
+                blob_a.as_ref(),
+                on_disk.as_slice(),
+                "native_inter_blob({i}) bytes must match raw {rel} byte-for-byte",
+            );
+        }
+
+        assert!(
+            packed_total < raw_total * 6 / 10,
+            "expected total packed Inter bytes ({packed_total}) to save over 40% vs raw ({raw_total})",
         );
     }
 

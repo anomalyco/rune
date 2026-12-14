@@ -332,7 +332,8 @@ impl Host {
                     #[cfg(target_os = "linux")]
                     let (gpu, surface, configured) = {
                         let can_open_cpu = crate::window::CpuFirst::linux_can_open_on_cpu(visible, self.wayland);
-                        let cpu_fallback_eligible = !self.is_terminal_gpu_policy()
+                        let cpu_fallback_eligible = cfg!(feature = "cpu-boot")
+                            && !self.is_terminal_gpu_policy()
                             && self.effective_cpu_first().transparent_gpu_fallback(
                                 can_open_cpu,
                                 transparent,
@@ -350,7 +351,8 @@ impl Host {
                         ) {
                             Ok(ok) => ok,
                             Err(err) => {
-                                if !self.is_terminal_gpu_policy()
+                                if cfg!(feature = "cpu-boot")
+                                    && !self.is_terminal_gpu_policy()
                                     && self.effective_cpu_first().transparent_gpu_fallback(
                                         can_open_cpu,
                                         transparent,

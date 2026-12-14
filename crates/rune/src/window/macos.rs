@@ -131,11 +131,12 @@ mod live {
 
     /// Whether `run_configured` should skip `prewarm_gpu()` on macOS for this launch's `CpuFirst`.
     pub(in crate::window) fn skip_prewarm(mode: CpuFirst) -> bool {
-        should_skip_prewarm_lazy(
-            mode.effective(),
-            crate::gpu::pick::env_policy(),
-            crate::platform::macos::has_metal_device,
-        )
+        cfg!(feature = "cpu-boot")
+            && should_skip_prewarm_lazy(
+                mode.effective(),
+                crate::gpu::pick::env_policy(),
+                crate::platform::macos::has_metal_device,
+            )
     }
 
     impl Host {

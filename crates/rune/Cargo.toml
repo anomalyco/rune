@@ -7,10 +7,19 @@ description = "GPU-rendered Rust UI framework (wgpu, winit) with keyed element t
 autotests = false
 
 [features]
-default = ["accessibility", "bmp", "dbus", "devtools", "embedded-fonts", "gif", "gles", "hunspell", "icc", "ico", "jpeg", "jspi", "macos-media", "media", "metal-backend", "metal-wgsl-compiler", "pdf-preview", "png", "svg", "svg-raster", "wayland-csd-frame", "wayland-csd-title", "web-video", "webp", "wgpu-metal-fallback", "windows-media", "x11", "rune-core/default", "rune-gpu/default", "rune-image/default", "rune-media?/default", "rune-render/default", "rune-text/default", "rune-transfer/default"]
+default = ["accessibility", "bmp", "cpu-boot", "dbus", "devtools", "embedded-fonts", "gif", "gles", "hunspell", "icc", "ico", "jpeg", "jspi", "macos-media", "media", "metal-backend", "metal-wgsl-compiler", "pdf-preview", "png", "svg", "svg-raster", "wayland-csd-frame", "wayland-csd-title", "web-video", "webp", "wgpu-metal-fallback", "windows-media", "x11", "rune-core/default", "rune-gpu/default", "rune-image/default", "rune-media?/default", "rune-render/default", "rune-text/default", "rune-transfer/default"]
+# Software CPU rasterizer (`render::cpu_boot`, `CpuPainter`): paints CPU-first startup frames
+# before GPU initialization on Windows, Linux, and full-window web pages, provides GPU-less VM
+# and headless fallback, permanent Windows CPU overlays, and synchronous CPU subtree captures.
+# On by default; disable with `default-features = false` (for example on lean Apple Silicon
+# Metal or DX12 builds) to omit the software rasterizer (~0.35 MiB of release code) and open
+# windows directly on the GPU. `CpuFirst` stays intact as a public type and acts as GPU-first
+# when this feature is off.
+cpu-boot = []
 # Bundle Inter (Regular, Medium, SemiBold; on web also IBM Plex Mono) as the fonts text falls back
-# to when the app registers none. Disable when AppSpec::fonts supplies the app's own fonts to omit
-# the bytes (about 1.25 MB native).
+# to when the app registers none. Native Inter faces are DEFLATE-packed at build time (~0.57 MiB
+# compressed vs ~1.19 MiB raw) and inflated lazily on first use. Disable when AppSpec::fonts
+# supplies the app's own fonts to omit the bytes completely.
 embedded-fonts = ["rune-text/embedded-fonts"]
 # Web (`wasm32`): enable JS Promise Integration (JSPI) task fibers (`rune::task::start_runners`,
 # `rune::task::wait`, `rune::task::sleep`). Automatically compiled out when building with

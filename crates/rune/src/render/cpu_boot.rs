@@ -22,58 +22,99 @@
 //!
 //! Nothing here runs or allocates until it's called: no statics to initialise, no tables.
 
+#[cfg(feature = "cpu-boot")]
 use super::{Instance, Kind};
+#[cfg(feature = "cpu-boot")]
 use crate::pixels::ImageAtlas;
+#[cfg(feature = "cpu-boot")]
 use crate::text::{Atlas, FontSmoothing};
 
+#[cfg(feature = "cpu-boot")]
 mod backdrop;
+#[cfg(feature = "cpu-boot")]
 pub(super) mod bin;
+#[cfg(feature = "cpu-boot")]
 mod blend;
+#[cfg(feature = "cpu-boot")]
 mod cache;
+#[cfg(feature = "cpu-boot")]
 mod damage;
+#[cfg(feature = "cpu-boot")]
 mod drift;
+#[cfg(feature = "cpu-boot")]
 mod fill;
+#[cfg(feature = "cpu-boot")]
 mod image_stamps;
+#[cfg(feature = "cpu-boot")]
 mod painter;
+#[cfg(feature = "cpu-boot")]
 mod pool;
+#[cfg(feature = "cpu-boot")]
 mod raster;
+#[cfg(feature = "cpu-boot")]
 mod scroll;
+#[cfg(feature = "cpu-boot")]
 #[doc(hidden)]
 pub mod record;
+#[cfg(feature = "cpu-boot")]
 mod shade;
+#[cfg(feature = "cpu-boot")]
 pub(crate) mod subtree;
+#[cfg(feature = "cpu-boot")]
 pub(crate) mod tool;
 
-#[cfg(test)]
+#[cfg(not(feature = "cpu-boot"))]
+mod stub;
+
+#[cfg(all(test, feature = "cpu-boot"))]
 mod cache_tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "cpu-boot"))]
 mod conic_tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "cpu-boot"))]
 mod edge_coverage_tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "cpu-boot"))]
 mod effect_fallback_tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "cpu-boot"))]
 mod image_stamps_tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "cpu-boot"))]
 mod tests;
 
+#[cfg(feature = "cpu-boot")]
 pub use drift::{Drift, Pixels, drift, drift_wanted, last_drift};
+#[cfg(feature = "cpu-boot")]
 pub use fill::{FillReport, attach_text, fill_masks};
+#[cfg(feature = "cpu-boot")]
 #[cfg_attr(
     not(any(target_os = "windows", target_os = "linux", target_os = "macos", test)),
     allow(unused_imports)
 )]
 pub(crate) use scroll::{ScrollBlit, UploadPlan};
+#[cfg(feature = "cpu-boot")]
 pub use painter::{CpuPainter, Painted};
+
+#[cfg(not(feature = "cpu-boot"))]
+#[allow(unused_imports)]
+pub use stub::{
+    CpuPainter, Drift, FillReport, Image, Painted, Pixels, Scene, attach_text, drift,
+    drift_wanted, fill_masks, last_drift, paint, record,
+};
+#[cfg(not(feature = "cpu-boot"))]
+#[allow(unused_imports)]
+pub(crate) use stub::{ScrollBlit, UploadPlan, subtree, tool};
+#[cfg(all(test, not(feature = "cpu-boot")))]
+#[allow(unused_imports)]
+pub(super) use stub::bin;
 
 /// Inline storage for up to `N` atlas pages so steady-frame `Scene::new` performs zero heap
 /// allocations in the common case (0..=4 pages), spilling to `Vec` only when a scene exceeds `N`.
+#[cfg(feature = "cpu-boot")]
 #[derive(Clone)]
 enum SmallPages<T: Clone + Default, const N: usize> {
     Inline { items: [T; N], len: usize },
     Heap(Vec<T>),
 }
 
+#[cfg(feature = "cpu-boot")]
 impl<T: Clone + Default, const N: usize> std::ops::Deref for SmallPages<T, N> {
     type Target = [T];
     #[inline]
@@ -85,6 +126,7 @@ impl<T: Clone + Default, const N: usize> std::ops::Deref for SmallPages<T, N> {
     }
 }
 
+#[cfg(feature = "cpu-boot")]
 impl<'b, T: Clone + Default, const N: usize> IntoIterator for &'b SmallPages<T, N> {
     type Item = &'b T;
     type IntoIter = std::slice::Iter<'b, T>;
@@ -94,6 +136,7 @@ impl<'b, T: Clone + Default, const N: usize> IntoIterator for &'b SmallPages<T, 
     }
 }
 
+#[cfg(feature = "cpu-boot")]
 impl<T: Clone + Default, const N: usize> FromIterator<T> for SmallPages<T, N> {
     fn from_iter<I: IntoIterator<Item = T>>(iter: I) -> Self {
         let mut items = std::array::from_fn(|_| T::default());
@@ -118,6 +161,7 @@ impl<T: Clone + Default, const N: usize> FromIterator<T> for SmallPages<T, N> {
 }
 
 /// One frame's draw data, borrowed from the runtime that built it.
+#[cfg(feature = "cpu-boot")]
 pub struct Scene<'a> {
     instances: &'a [Instance],
     glyph_pages: SmallPages<std::borrow::Cow<'a, [u8]>, 4>,
@@ -147,6 +191,7 @@ pub struct Scene<'a> {
 }
 
 /// A scene's switches (`Scene::flags`).
+#[cfg(feature = "cpu-boot")]
 #[derive(Clone, Copy, PartialEq, Debug)]
 struct Flags {
     srgb_blend: bool,
@@ -159,6 +204,7 @@ struct Flags {
 }
 
 /// An image atlas page: RGBA8 texels, `width * 4` bytes a row.
+#[cfg(feature = "cpu-boot")]
 #[derive(Clone, Default)]
 pub struct Image<'a> {
     width: u32,
@@ -169,6 +215,7 @@ pub struct Image<'a> {
     content_gen: u64,
 }
 
+#[cfg(feature = "cpu-boot")]
 impl<'a> Image<'a> {
     /// Synthetic or recorded page without an [`ImageAtlas`] content epoch (always hashed on demand).
     #[inline]
@@ -182,6 +229,7 @@ impl<'a> Image<'a> {
     }
 }
 
+#[cfg(feature = "cpu-boot")]
 impl<'a> Scene<'a> {
     /// The frame `instances` draws with `atlas`'s glyph masks and `images`' pages into a
     /// `size` (device pixels) target cleared to `clear` (`Runtime::clear_color`), blending in
@@ -591,9 +639,13 @@ impl NeedsGpu {
 /// Where `paint` writes: `width × height` pixels, four bytes each in memory order B, G, R, A,
 /// `stride` bytes from one row's start to the next, row 0 at the top.
 pub struct Target<'a> {
+    #[cfg_attr(not(feature = "cpu-boot"), allow(dead_code))]
     pixels: &'a mut [u8],
+    #[cfg_attr(not(feature = "cpu-boot"), allow(dead_code))]
     width: u32,
+    #[cfg_attr(not(feature = "cpu-boot"), allow(dead_code))]
     height: u32,
+    #[cfg_attr(not(feature = "cpu-boot"), allow(dead_code))]
     stride: usize,
 }
 
@@ -641,6 +693,7 @@ pub struct Report {
 
 /// Paints `scene` into `target` on `threads` threads (the calling one among them), or says why
 /// only the GPU can.
+#[cfg(feature = "cpu-boot")]
 pub fn paint(scene: &Scene<'_>, target: &mut Target<'_>, threads: usize) -> Result<Report, NeedsGpu> {
     if let Some(why) = scene.blocking_needs_gpu() { return Err(why); }
     check_target(scene, target)?;
@@ -663,6 +716,7 @@ pub fn paint(scene: &Scene<'_>, target: &mut Target<'_>, threads: usize) -> Resu
 }
 
 /// Whether `target` is `scene`'s size, with rows at least a row of pixels apart.
+#[cfg(feature = "cpu-boot")]
 fn check_target(scene: &Scene<'_>, target: &Target<'_>) -> Result<(), NeedsGpu> {
     let (w, h) = scene.size;
     let fits = target.width == w && target.height == h && target.stride >= w as usize * 4
@@ -670,11 +724,13 @@ fn check_target(scene: &Scene<'_>, target: &Target<'_>) -> Result<(), NeedsGpu> 
     if fits { Ok(()) } else { Err(NeedsGpu::Target) }
 }
 
+#[cfg(feature = "cpu-boot")]
 fn ns(d: std::time::Duration) -> u64 {
     u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)
 }
 
 /// Clears `v` and shrinks its allocation to `peak` when capacity exceeds `2 × peak`.
+#[cfg(feature = "cpu-boot")]
 #[cfg_attr(
     not(any(target_os = "windows", target_os = "linux", target_os = "macos", test)),
     allow(dead_code)
@@ -688,6 +744,7 @@ fn shrink_hysteresis<T>(v: &mut Vec<T>, peak: usize) {
 }
 
 /// Shrinks `v` to `v.len()` while preserving live contents when capacity exceeds `2 × len`.
+#[cfg(feature = "cpu-boot")]
 #[cfg_attr(
     not(any(target_os = "windows", target_os = "linux", target_os = "macos", test)),
     allow(dead_code)
@@ -700,6 +757,7 @@ fn shrink_live<T>(v: &mut Vec<T>) {
 }
 
 /// Clears `v` and releases its backing allocation to zero capacity.
+#[cfg(feature = "cpu-boot")]
 #[inline]
 fn clear_and_release<T>(v: &mut Vec<T>) {
     v.clear();

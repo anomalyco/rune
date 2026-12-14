@@ -163,7 +163,7 @@ impl Host {
         let cloak = crate::platform::win32::Cloak::default();
         // Its first frame on the CPU renderer, painted before it shows (`cpu_frame`).
         #[cfg(target_os = "windows")]
-        let cpu_first = visible && !launcher && !self.is_terminal_gpu_policy() && cpu_frame::opens_on_cpu(self);
+        let cpu_first = cfg!(feature = "cpu-boot") && visible && !launcher && !self.is_terminal_gpu_policy() && cpu_frame::opens_on_cpu(self);
         #[cfg(target_os = "windows")]
         if visible && !cpu_first {
             // Unfocused (`App::open_inactive` or `WindowsWindowOptions::no_activate`), it never activates.
@@ -346,7 +346,7 @@ impl Host {
             None
         };
         #[cfg(target_os = "macos")]
-        if !self.is_terminal_gpu_policy() && crate::window::macos::opens_on_cpu(self) {
+        if cfg!(feature = "cpu-boot") && !self.is_terminal_gpu_policy() && crate::window::macos::opens_on_cpu(self) {
             match self.open_on_cpu(
                 event_loop,
                 window,
@@ -363,7 +363,7 @@ impl Host {
             }
         }
         #[cfg(target_os = "linux")]
-        let (window, mut a11y, mut wayland_transient) = if crate::window::CpuFirst::linux_can_open_on_cpu(visible, self.wayland) && !self.is_terminal_gpu_policy() && crate::window::linux::cpu_frame::opens_on_cpu(self) {
+        let (window, mut a11y, mut wayland_transient) = if cfg!(feature = "cpu-boot") && crate::window::CpuFirst::linux_can_open_on_cpu(visible, self.wayland) && !self.is_terminal_gpu_policy() && crate::window::linux::cpu_frame::opens_on_cpu(self) {
             match self.open_on_cpu(event_loop, window, a11y, wayland_transient, crate::window::linux::cpu_frame::CpuOpen { built, visible, own_frame }) {
                 Ok(()) => {
                     #[cfg(x11)]
