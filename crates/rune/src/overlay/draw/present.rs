@@ -339,6 +339,10 @@ fn gate(overlay: &mut OverlayFrame<'_>) -> Gate {
                 CoveredCommitGate::Normal => {}
                 CoveredCommitGate::CommitPastFrame => {
                     bypass_layer_frame = true;
+                    #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
+                    {
+                        overlay.covered_commit_bypass = true;
+                    }
                 }
                 CoveredCommitGate::FailNotCommitted => {
                     if overlay.app.rt().has_pending_input() {
@@ -673,7 +677,31 @@ fn acquire(overlay: &mut OverlayFrame<'_>) -> Acquire<wgpu::SurfaceTexture> {
     // wgpu checks the panel's occlusion itself before it hands out a drawable.
     #[cfg(target_os = "macos")]
     let _shown = if overlay.presume { crate::platform::macos::PresumeShown::new(&live.surface) } else { None };
-    match crate::window::acquire_checked(
+    #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
+    let acquired = if overlay.covered_commit_bypass {
+        crate::window::acquire_checked_capped(
+            &live.surface,
+            gpu,
+            &live.config,
+            true,
+            1,
+            &mut overlay.core.meter,
+            !overlay.read_occlusion,
+            Duration::ZERO,
+        )
+    } else {
+        crate::window::acquire_checked(
+            &live.surface,
+            gpu,
+            &live.config,
+            true,
+            if overlay.prewarm { 2 } else { 1 },
+            &mut overlay.core.meter,
+            !overlay.read_occlusion,
+        )
+    };
+    #[cfg(not(all(unix, not(target_vendor = "apple"), not(target_os = "android"))))]
+    let acquired = crate::window::acquire_checked(
         &live.surface,
         gpu,
         &live.config,
@@ -681,7 +709,8 @@ fn acquire(overlay: &mut OverlayFrame<'_>) -> Acquire<wgpu::SurfaceTexture> {
         if overlay.prewarm { 2 } else { 1 },
         &mut overlay.core.meter,
         !overlay.read_occlusion,
-    ) {
+    );
+    match acquired {
         Ok(frame) => {
             overlay.core.note_frame_texture_acquired();
             Acquire::Ready(frame)

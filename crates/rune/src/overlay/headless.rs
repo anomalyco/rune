@@ -179,7 +179,7 @@ impl OverlayHost {
         self.app.close_updates();
         self.app.close_after_hidden();
         let _closed = self.app.close_after_presented();
-        let _closed_committed = self.app.close_after_committed();
+        self.core.close_after_committed(&mut *self.app);
     }
 }
 

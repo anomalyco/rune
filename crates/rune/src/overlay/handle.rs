@@ -279,7 +279,8 @@ impl<T: 'static> OverlayHandle<T> {
     ///
     /// If the overlay is already shown, clean, idle, and committed, `f` runs on the next
     /// event-loop turn with [`CommittedOutcome::Committed`](crate::CommittedOutcome::Committed)
-    /// without forcing a redraw. On Wayland layer-shell surfaces whose compositor stops sending
+    /// without forcing a redraw (and a callback that emits no `Tx` frame work leaves the overlay
+    /// clean; call `OverlayHandle::update` or emit `Tx` work to schedule a repaint). On Wayland layer-shell surfaces whose compositor stops sending
     /// `wl_surface.frame` callbacks while covered, `Mailbox` and `Immediate` surfaces perform one
     /// non-blocking commit without keeping animations spinning, while blocking FIFO presentation
     /// modes answer [`CommittedOutcome::NotCommitted`](crate::CommittedOutcome::NotCommitted)

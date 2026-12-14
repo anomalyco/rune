@@ -298,7 +298,7 @@ impl<T: 'static> crate::overlay::OverlayApp for TestOverlayApp<'_, T> {
     fn close_after_presented(&mut self) -> bool { false }
     fn take_after_committed(&mut self) -> Vec<u64> { Vec::new() }
     fn close_after_committed(&mut self) -> Vec<u64> { Vec::new() }
-    fn deliver_after_committed(&mut self, _id: u64, _outcome: crate::CommittedOutcome) -> bool { false }
+    fn deliver_after_committed(&mut self, _id: u64, _outcome: crate::CommittedOutcome) -> (bool, bool) { (false, false) }
     fn cancel_all_after_committed(&mut self) -> bool { false }
     fn has_compositor(&self) -> bool { false }
     fn compositor_features(&self) -> wgpu::Features { wgpu::Features::empty() }

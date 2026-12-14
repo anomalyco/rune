@@ -142,12 +142,15 @@ impl AfterCommittedState {
         }
     }
 
-    /// Promotes every `AlreadyCurrentNextTurn` batch into `WaitingCommit` so callbacks never
-    /// report `Committed` while `&mut T` has uncommitted changes ahead of the surface buffer.
-    pub(super) fn promote_already_current_to_waiting(&mut self) -> bool {
+    /// Promotes every pending next-turn batch (`AlreadyCurrentNextTurn` or `CommittedNextTurn`)
+    /// into `WaitingCommit` so callbacks never report `Committed` while `&mut T` holds newer,
+    /// uncommitted changes ahead of the surface buffer.
+    pub(super) fn promote_next_turn_to_waiting(&mut self) -> bool {
         let mut promoted = false;
         for batch in &mut self.batches {
-            if let Batch::AlreadyCurrentNextTurn { ids, .. } = batch {
+            if let Batch::AlreadyCurrentNextTurn { ids, .. }
+            | Batch::CommittedNextTurn { ids, .. } = batch
+            {
                 let ids = std::mem::take(ids);
                 *batch = Batch::WaitingCommit { ids };
                 promoted = true;
@@ -254,10 +257,12 @@ impl AfterCommittedState {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl OverlayCore {
-    fn state_needs_commit(&self, app: &dyn OverlayApp) -> bool {
+    /// True when new state, input, live values, font fallbacks, or pending Wayland configure
+    /// work arrived since the last committed frame (does not include steady-state animation
+    /// `!self.idle`, so animating overlays still deliver `CommittedNextTurn`).
+    fn has_intervening_mutation(&self, app: &dyn OverlayApp) -> bool {
         let rt = app.rt();
         self.dirty
-            || !self.idle
             || rt.stale()
             || rt.needs_commit()
             || rt.has_input_waiting()
@@ -265,7 +270,10 @@ impl OverlayCore {
             || rt.text.async_fallbacks_ready()
             || self.has_pending_layer()
             || self.wayland_resize.is_pending()
-            || app.compositor_animating()
+    }
+
+    fn state_needs_commit(&self, app: &dyn OverlayApp) -> bool {
+        !self.idle || app.compositor_animating() || self.has_intervening_mutation(app)
     }
 
     /// True when the overlay's latest state is already committed to its live visible surface and
@@ -343,12 +351,12 @@ impl OverlayCore {
     }
 
     /// Drains newly queued `OverlayHandle::after_committed` callbacks after this turn's requests
-    /// and visibility changes have applied, promoting any pending `AlreadyCurrentNextTurn` batch
-    /// if state became dirty.
+    /// and visibility changes have applied, promoting any pending next-turn batch if state became
+    /// dirty before delivery.
     pub(super) fn sync_after_committed(&mut self, app: &mut dyn OverlayApp) {
         if !self.after_committed.is_empty()
-            && self.state_needs_commit(app)
-            && self.after_committed.promote_already_current_to_waiting()
+            && self.has_intervening_mutation(app)
+            && self.after_committed.promote_next_turn_to_waiting()
         {
             self.release_frame_hold();
         }
@@ -405,8 +413,9 @@ impl OverlayCore {
         }
     }
 
-    /// Promotes any `AlreadyCurrentNextTurn` batch if state dirtied before delivery, then runs
-    /// ready next-turn `after_committed` batches on the UI thread.
+    /// Promotes any pending next-turn batch (`AlreadyCurrentNextTurn` or `CommittedNextTurn`)
+    /// if state dirtied before delivery, then runs ready next-turn `after_committed` batches on
+    /// the UI thread.
     pub(super) fn poll_after_committed(&mut self, app: &mut dyn OverlayApp) {
         if self.after_committed.is_empty() {
             return;
@@ -415,8 +424,8 @@ impl OverlayCore {
             self.fail_after_committed(app);
             return;
         }
-        if self.state_needs_commit(app)
-            && self.after_committed.promote_already_current_to_waiting()
+        if self.has_intervening_mutation(app)
+            && self.after_committed.promote_next_turn_to_waiting()
         {
             self.release_frame_hold();
         }
@@ -459,31 +468,51 @@ impl OverlayCore {
         app.cancel_all_after_committed();
     }
 
-    /// Runs `completed` callbacks on the UI thread in order and flushes any `Tx` side effects,
-    /// matching [`OverlayCore::deliver_after_presented`].
+    /// Runs `completed` callbacks on the UI thread in order and flushes any `Tx` side effects
+    /// without marking the overlay dirty when callbacks perform no frame-affecting work.
     pub(super) fn deliver_after_committed(
         &mut self,
         app: &mut dyn OverlayApp,
         completed: Vec<(u64, CommittedOutcome)>,
     ) {
         let mut any = false;
+        let mut stale = false;
         for (id, outcome) in completed {
-            any |= app.deliver_after_committed(id, outcome);
+            let (ran, changed) = app.deliver_after_committed(id, outcome);
+            any |= ran;
+            stale |= changed;
         }
         if !any {
             return;
         }
         self.clipboard.flush_core(app.rt_mut());
-        self.open_popup(app);
-        self.open_file_dialog(app);
-        app.rt_mut().schedule_pending_wakes();
         let close_requested = matches!(
             app.rt_mut().shell_request.take(),
             Some(crate::el::Shell::Close)
         );
+        let was_dirty = self.dirty;
+        if !close_requested {
+            self.open_popup(app);
+        }
+        let popup_dirtied = !was_dirty && self.dirty;
+        let dialog_answered = if close_requested {
+            false
+        } else {
+            self.open_file_dialog(app)
+        };
+        app.rt_mut().schedule_pending_wakes();
         self.take_window_requests(app.rt_mut());
         if close_requested {
             self.hide(app);
+            return;
+        }
+        let needs_redraw = stale
+            || popup_dirtied
+            || dialog_answered
+            || app.rt().stale()
+            || app.rt().needs_commit()
+            || app.rt().has_input_waiting();
+        if !needs_redraw {
             return;
         }
         if self.presence.drawing() {

@@ -104,6 +104,35 @@ fn already_committed_clean_state_delivers_next_turn_without_redraw_and_promotes_
     );
     assert!(overlay.after_committed.is_empty());
     assert!(!overlay.after_committed.has_pending_next_turn());
+    assert!(
+        !overlay.dirty,
+        "no-op already-current callback must not schedule a redraw"
+    );
+    assert!(
+        !overlay.rt.core().stale(),
+        "no-op already-current callback must not invalidate runtime"
+    );
+    assert!(
+        overlay.is_current_state_committed(),
+        "overlay must remain clean after no-op callback delivery"
+    );
+
+    // A callback that emits Tx frame work DOES schedule a redraw.
+    handle.after_committed(|s, outcome, tx| {
+        s.outcomes.push(("with_tx", outcome));
+        tx.focus("field", true);
+    });
+    overlay.sync_after_committed();
+    overlay.after_committed_new_turn();
+    overlay.poll_after_committed();
+    assert_eq!(
+        overlay.rt.state.outcomes.last(),
+        Some(&("with_tx", CommittedOutcome::Committed))
+    );
+    assert!(
+        overlay.dirty,
+        "callback emitting Tx frame work must mark overlay dirty"
+    );
 
     // 2. If `update` mutates `&mut T` before delivery, `AlreadyCurrentNextTurn` promotes to
     //    `WaitingCommit` so `Committed` never fires ahead of the committed buffer.
@@ -142,6 +171,100 @@ fn already_committed_clean_state_delivers_next_turn_without_redraw_and_promotes_
         vec![("promoted", CommittedOutcome::Committed)]
     );
     assert!(overlay.after_committed.is_empty());
+}
+
+#[test]
+fn intervening_update_promotes_committed_next_turn_while_animation_still_delivers() {
+    // 1. An intervening update landing between GPU commit (CommittedNextTurn) and next-turn
+    //    delivery must promote back to WaitingCommit so Committed never fires while &mut T holds
+    //    newer uncommitted state.
+    let (mut overlay, handle, wakes) = make_overlay();
+    mark_committed_clean(&mut overlay, &wakes);
+    overlay.rt.update(|s, _| s.value = 1);
+    overlay.dirty = true;
+
+    handle.after_committed(|s, outcome, _| s.outcomes.push(("intervening", outcome)));
+    overlay.sync_after_committed();
+    assert!(overlay.after_committed.has_waiting_commit());
+
+    // Frame 1 commits state v1 -> moves to CommittedNextTurn.
+    overlay.rt.frame(0.0);
+    overlay.dirty = false;
+    overlay.note_overlay_committed(false, true);
+    assert!(overlay.after_committed.has_pending_next_turn());
+    assert!(!overlay.after_committed.has_waiting_commit());
+
+    // Next turn starts, then state v2 arrives before poll_after_committed delivers.
+    overlay.after_committed_new_turn();
+    overlay.rt.update(|s, _| s.value = 2);
+    overlay.dirty = true;
+    overlay.poll_after_committed();
+    assert!(
+        overlay.rt.state.outcomes.is_empty(),
+        "intervening update must promote CommittedNextTurn -> WaitingCommit"
+    );
+    assert!(overlay.after_committed.has_waiting_commit());
+    assert!(!overlay.after_committed.has_pending_next_turn());
+
+    // Frame 2 commits state v2 -> next turn delivers Committed with &mut T matching v2.
+    overlay.rt.frame(0.0);
+    overlay.dirty = false;
+    overlay.note_overlay_committed(false, true);
+    overlay.after_committed_new_turn();
+    overlay.poll_after_committed();
+    assert_eq!(overlay.rt.state.value, 2);
+    assert_eq!(
+        overlay.rt.state.outcomes,
+        vec![("intervening", CommittedOutcome::Committed)]
+    );
+    assert!(!overlay.dirty);
+
+    // 2. Steady-state animation (!idle, !dirty, !stale) must NOT starve CommittedNextTurn delivery.
+    let (mut overlay, handle, wakes) = make_overlay();
+    mark_committed_clean(&mut overlay, &wakes);
+    overlay.idle = false;
+    handle.after_committed(|s, outcome, _| s.outcomes.push(("animating", outcome)));
+    overlay.sync_after_committed();
+    assert!(overlay.after_committed.has_waiting_commit());
+
+    overlay.note_overlay_committed(false, true);
+    overlay.after_committed_new_turn();
+    overlay.poll_after_committed();
+    assert_eq!(
+        overlay.rt.state.outcomes,
+        vec![("animating", CommittedOutcome::Committed)]
+    );
+    assert!(overlay.after_committed.is_empty());
+}
+
+#[test]
+fn headless_rejection_delivers_not_committed_and_ignores_late_callbacks() {
+    let app = AppSpec::new("hud", (40.0, 20.0), State::default, view);
+    let spec = OverlaySpec::new("hud", app.size, view);
+    let (host, handle) = super::super::OverlayHost::new(
+        spec,
+        State::default(),
+        &app,
+        super::super::AppOverlayDefaults::default(),
+    );
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen_cb = Arc::clone(&seen);
+    handle.after_committed(move |_, outcome, _| {
+        seen_cb.lock().unwrap().push(outcome);
+    });
+
+    host.reject_headless("duplicate overlay key".into());
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![CommittedOutcome::NotCommitted],
+        "reject_headless must deliver NotCommitted instead of dropping queued callbacks"
+    );
+
+    let seen_late = Arc::clone(&seen);
+    handle.after_committed(move |_, outcome, _| {
+        seen_late.lock().unwrap().push(outcome);
+    });
+    assert_eq!(seen.lock().unwrap().len(), 1);
 }
 
 #[test]

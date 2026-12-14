@@ -9591,7 +9591,7 @@ index 1775875..0ca614f 100644
 +    }
 +}
 diff --git a/src/vulkan/mod.rs b/src/vulkan/mod.rs
-index 51e7414..11b193f 100644
+index 51e7414..e35e981 100644
 --- a/src/vulkan/mod.rs
 +++ b/src/vulkan/mod.rs
 @@ -167,6 +167,13 @@ pub struct InstanceShared {
@@ -9617,7 +9617,7 @@ index 51e7414..11b193f 100644
              entry: _,
              has_nv_optimus,
              android_sdk_version,
-@@ -275,6 +284,30 @@ impl Surface {
+@@ -275,6 +284,43 @@ impl Surface {
              .expect("Surface should have a native Vulkan swapchain")
              .set_next_present_time(present_timing);
      }
@@ -9645,10 +9645,23 @@ index 51e7414..11b193f 100644
 +            .and_then(|sc| sc.as_any().downcast_ref::<swapchain::NativeSwapchain>())
 +            .is_some_and(swapchain::NativeSwapchain::presents_rects)
 +    }
++
++    /// Rune: caps the timeout of the next `acquire_texture` call on this surface's active native
++    /// Vulkan swap chain (one-shot, consumed by that acquire). Passing `None` clears any pending
++    /// cap. Ignored when unconfigured or not a native Vulkan swap chain.
++    pub fn set_next_acquire_timeout(&self, timeout: Option<core::time::Duration>) {
++        let mut swapchain = self.swapchain.write();
++        if let Some(sc) = swapchain
++            .as_mut()
++            .and_then(|sc| sc.as_any_mut().downcast_mut::<swapchain::NativeSwapchain>())
++        {
++            sc.set_next_acquire_timeout(timeout);
++        }
++    }
  }
 
  #[derive(Debug)]
-@@ -323,6 +356,9 @@ struct DeviceExtensionFunctions {
+@@ -323,6 +369,9 @@ struct DeviceExtensionFunctions {
      debug_utils: Option<ext::debug_utils::Device>,
      draw_indirect_count: Option<khr::draw_indirect_count::Device>,
      timeline_semaphore: Option<ExtensionFn<khr::timeline_semaphore::Device>>,
@@ -9658,7 +9671,7 @@ index 51e7414..11b193f 100644
      ray_tracing: Option<RayTracingDeviceExtensionFunctions>,
      ray_tracing_pipelines: Option<khr::ray_tracing_pipeline::Device>,
      mesh_shading: Option<ext::mesh_shader::Device>,
-@@ -428,6 +464,10 @@ struct PrivateCapabilities {
+@@ -428,6 +477,10 @@ struct PrivateCapabilities {
      /// The data size parameter is just this * the group count, so we store this to not
      /// require an unnecessary parameter.
      ray_tracing_pipeline_group_data_size: u32,
@@ -9669,7 +9682,7 @@ index 51e7414..11b193f 100644
  }
 
  bitflags::bitflags!(
-@@ -520,6 +560,14 @@ struct DeviceShared {
+@@ -520,6 +573,14 @@ struct DeviceShared {
      render_passes: Mutex<FastHashMap<RenderPassKey, vk::RenderPass>>,
      sampler_cache: Mutex<sampler::SamplerCache>,
      memory_allocations_counter: InternalCounter,
@@ -9684,7 +9697,7 @@ index 51e7414..11b193f 100644
 
      /// Because we have cached framebuffers which are not deleted from until
      /// the device is destroyed, if the implementation of vulkan re-uses handles
-@@ -685,7 +733,11 @@ impl Drop for Queue {
+@@ -685,7 +746,11 @@ impl Drop for Queue {
  }
  #[derive(Debug)]
  enum BufferMemoryBacking {
@@ -9697,7 +9710,7 @@ index 51e7414..11b193f 100644
      VulkanMemory {
          memory: vk::DeviceMemory,
          offset: u64,
-@@ -695,19 +747,19 @@ enum BufferMemoryBacking {
+@@ -695,19 +760,19 @@ enum BufferMemoryBacking {
  impl BufferMemoryBacking {
      fn memory(&self) -> vk::DeviceMemory {
          match self {
@@ -9720,7 +9733,7 @@ index 51e7414..11b193f 100644
              Self::VulkanMemory { size, .. } => *size,
          }
      }
-@@ -817,9 +869,14 @@ pub enum TextureMemory {
+@@ -817,9 +882,14 @@ pub enum TextureMemory {
  pub struct Texture {
      raw: vk::Image,
      memory: TextureMemory,
@@ -9735,7 +9748,7 @@ index 51e7414..11b193f 100644
 
      // The `drop_guard` field must be the last field of this struct so it is dropped last.
      // Do not add new fields after it.
-@@ -1072,6 +1129,13 @@ pub struct CommandEncoder {
+@@ -1072,6 +1142,13 @@ pub struct CommandEncoder {
      /// These could be in any Vulkan state except "pending".
      discarded: Vec<vk::CommandBuffer>,
 
@@ -9749,7 +9762,7 @@ index 51e7414..11b193f 100644
      /// If this is true, the active renderpass enabled a debug span,
      /// and needs to be disabled on renderpass close.
      rpass_debug_marker_active: bool,
-@@ -1147,7 +1211,7 @@ impl crate::DynCommandBuffer for CommandBuffer {}
+@@ -1147,7 +1224,7 @@ impl crate::DynCommandBuffer for CommandBuffer {}
  pub enum ShaderModule {
      Raw(vk::ShaderModule),
      Intermediate {
@@ -9759,7 +9772,7 @@ index 51e7414..11b193f 100644
      },
  }
 diff --git a/src/vulkan/swapchain/native.rs b/src/vulkan/swapchain/native.rs
-index 218b9ef..4b29a6f 100644
+index 218b9ef..e6e4f53 100644
 --- a/src/vulkan/swapchain/native.rs
 +++ b/src/vulkan/swapchain/native.rs
 @@ -285,9 +285,21 @@ impl Surface for NativeSurface {
@@ -9785,25 +9798,30 @@ index 218b9ef..4b29a6f 100644
          Ok(Box::new(NativeSwapchain {
              raw,
              functor,
-@@ -299,6 +311,7 @@ impl Surface for NativeSurface {
+@@ -299,6 +311,8 @@ impl Surface for NativeSurface {
              next_acquire_index: 0,
              present_semaphores,
              next_present_time: None,
++            next_acquire_timeout: None,
 +            present_rects,
          }))
      }
 
-@@ -365,6 +378,9 @@ pub(crate) struct NativeSwapchain {
+@@ -365,6 +379,13 @@ pub(crate) struct NativeSwapchain {
      /// This must only be set if [`wgt::Features::VULKAN_GOOGLE_DISPLAY_TIMING`] is enabled, and
      /// so the VK_GOOGLE_display_timing extension is present.
      next_present_time: Option<vk::PresentTimeGOOGLE>,
++
++    /// Rune: one-shot cap on the next `acquire()` timeout so non-blocking covered commits fail
++    /// fast instead of stalling for wgpu's 1-second default.
++    next_acquire_timeout: Option<core::time::Duration>,
 +
 +    /// Rune: pending `VK_KHR_incremental_present` rectangles for the next present.
 +    present_rects: PresentRects,
  }
 
  impl Drop for NativeSwapchain {
-@@ -395,24 +411,15 @@ impl Swapchain for NativeSwapchain {
+@@ -395,24 +416,15 @@ impl Swapchain for NativeSwapchain {
              unsafe { device.shared.raw.destroy_fence(fence, None) }
          }
 
@@ -9837,15 +9855,30 @@ index 218b9ef..4b29a6f 100644
      }
 
      unsafe fn acquire(
-@@ -420,6 +427,7 @@ impl Swapchain for NativeSwapchain {
+@@ -420,7 +432,13 @@ impl Swapchain for NativeSwapchain {
          timeout: Option<core::time::Duration>,
          fence: &crate::vulkan::Fence,
      ) -> Result<crate::AcquiredSurfaceTexture<crate::api::Vulkan>, crate::SurfaceError> {
+-        let mut timeout_ns = match timeout {
 +        self.present_rects.on_acquire();
-         let mut timeout_ns = match timeout {
++        let effective_timeout = match (timeout, self.next_acquire_timeout.take()) {
++            (Some(t), Some(cap)) => Some(t.min(cap)),
++            (None, Some(cap)) => Some(cap),
++            (t, None) => t,
++        };
++        let mut timeout_ns = match effective_timeout {
              Some(duration) => duration.as_nanos() as u64,
              None => u64::MAX,
-@@ -533,6 +541,7 @@ impl Swapchain for NativeSwapchain {
+         };
+@@ -487,6 +505,7 @@ impl Swapchain for NativeSwapchain {
+             Err(error) => {
+                 return match error {
+                     vk::Result::TIMEOUT => Err(crate::SurfaceError::Timeout),
++                    vk::Result::NOT_READY if timeout_ns == 0 => Err(crate::SurfaceError::Timeout),
+                     vk::Result::NOT_READY | vk::Result::ERROR_OUT_OF_DATE_KHR => {
+                         Err(crate::SurfaceError::Outdated)
+                     }
+@@ -533,6 +552,7 @@ impl Swapchain for NativeSwapchain {
                  raw: self.images[index as usize],
                  drop_guard: None,
                  memory: crate::vulkan::TextureMemory::External,
@@ -9853,7 +9886,7 @@ index 218b9ef..4b29a6f 100644
                  format: self.config.format,
                  copy_size: crate::CopyExtent {
                      width: self.config.extent.width,
-@@ -540,6 +549,7 @@ impl Swapchain for NativeSwapchain {
+@@ -540,6 +560,7 @@ impl Swapchain for NativeSwapchain {
                      depth: 1,
                  },
                  identity,
@@ -9861,7 +9894,7 @@ index 218b9ef..4b29a6f 100644
              },
              metadata: Box::new(NativeSurfaceTextureMetadata {
                  acquire_semaphores: acquire_semaphore_arc,
-@@ -556,7 +566,7 @@ impl Swapchain for NativeSwapchain {
+@@ -556,7 +577,7 @@ impl Swapchain for NativeSwapchain {
          &mut self,
          _texture: crate::vulkan::SurfaceTexture,
      ) -> Result<(), crate::SurfaceError> {
@@ -9870,7 +9903,7 @@ index 218b9ef..4b29a6f 100644
          Ok(())
      }
 
-@@ -588,14 +598,14 @@ impl Swapchain for NativeSwapchain {
+@@ -588,14 +609,14 @@ impl Swapchain for NativeSwapchain {
 
          let swapchains = [self.raw];
          let image_indices = [texture.index];
@@ -9887,7 +9920,7 @@ index 218b9ef..4b29a6f 100644
              debug_assert!(
                  self.device
                      .features
-@@ -605,23 +615,33 @@ impl Swapchain for NativeSwapchain {
+@@ -605,23 +626,33 @@ impl Swapchain for NativeSwapchain {
              present_times = [present_time];
              display_timing = vk::PresentTimesInfoGOOGLE::default().times(&present_times);
              // SAFETY: We know that VK_GOOGLE_display_timing is present because of the safety contract on `next_present_time`.
@@ -9897,8 +9930,7 @@ index 218b9ef..4b29a6f 100644
 -        };
 +            vk_info = vk_info.push_next(&mut display_timing);
 +        }
-
--        let suboptimal = {
++
 +        let present_rects = self.present_rects.take_for_present();
 +        let present_region;
 +        let mut present_regions;
@@ -9910,7 +9942,8 @@ index 218b9ef..4b29a6f 100644
 +            // `present_regions` all outlive `vk_info` and `queue_present`.
 +            vk_info = vk_info.push_next(&mut present_regions);
 +        }
-+
+
+-        let suboptimal = {
 +        let present_result = {
              profiling::scope!("vkQueuePresentKHR");
 -            unsafe { self.functor.queue_present(queue.raw, &vk_info) }.map_err(|error| {
@@ -9935,7 +9968,7 @@ index 218b9ef..4b29a6f 100644
          if suboptimal {
              // We treat `VK_SUBOPTIMAL_KHR` as `VK_SUCCESS` on Android.
              // On Android 10+, libvulkan's `vkQueuePresentKHR` implementation returns `VK_SUBOPTIMAL_KHR` if not doing pre-rotation
-@@ -647,6 +667,14 @@ impl NativeSwapchain {
+@@ -647,6 +678,18 @@ impl NativeSwapchain {
          self.raw
      }
 
@@ -9947,10 +9980,14 @@ index 218b9ef..4b29a6f 100644
 +        self.present_rects.supported()
 +    }
 +
++    pub(crate) fn set_next_acquire_timeout(&mut self, timeout: Option<core::time::Duration>) {
++        self.next_acquire_timeout = timeout;
++    }
++
      pub fn set_next_present_time(&mut self, present_timing: vk::PresentTimeGOOGLE) {
          let features = wgt::Features::VULKAN_GOOGLE_DISPLAY_TIMING;
          if self.device.features.contains(features) {
-@@ -681,8 +709,8 @@ impl NativeSwapchain {
+@@ -681,8 +724,8 @@ impl NativeSwapchain {
  }
 
  /// Semaphore used to acquire a swapchain image.
@@ -9960,7 +9997,7 @@ index 218b9ef..4b29a6f 100644
      /// A semaphore that is signaled when this image is safe for us to modify.
      ///
      /// When [`vkAcquireNextImageKHR`] returns the index of the next swapchain
-@@ -730,8 +758,9 @@ struct SwapchainAcquireSemaphore {
+@@ -730,8 +773,9 @@ struct SwapchainAcquireSemaphore {
  }
 
  impl SwapchainAcquireSemaphore {
@@ -9971,7 +10008,7 @@ index 218b9ef..4b29a6f 100644
              acquire: device
                  .new_binary_semaphore(&format!("SwapchainImageSemaphore: Index {index} acquire"))?,
              should_wait_for_acquire: true,
-@@ -766,15 +795,28 @@ impl SwapchainAcquireSemaphore {
+@@ -766,15 +810,28 @@ impl SwapchainAcquireSemaphore {
          self.should_wait_for_acquire = true;
      }
 
@@ -10003,7 +10040,7 @@ index 218b9ef..4b29a6f 100644
      /// A pool of semaphores for ordering presentation after drawing.
      ///
      /// The first [`present_index`] semaphores in this vector are:
-@@ -821,8 +863,9 @@ struct SwapchainPresentSemaphores {
+@@ -821,8 +878,9 @@ struct SwapchainPresentSemaphores {
  }
 
  impl SwapchainPresentSemaphores {
@@ -10014,7 +10051,7 @@ index 218b9ef..4b29a6f 100644
              present: Vec::new(),
              present_index: 0,
              frame_index,
-@@ -876,10 +919,23 @@ impl SwapchainPresentSemaphores {
+@@ -876,10 +934,23 @@ impl SwapchainPresentSemaphores {
          self.present[0..self.present_index].to_vec()
      }
 
@@ -10040,7 +10077,7 @@ index 218b9ef..4b29a6f 100644
              }
          }
      }
-@@ -935,3 +991,176 @@ impl<'a> SwapchainSubmissionSemaphoreGuard for NativeSwapchainSubmissionSemaphor
+@@ -935,3 +1006,176 @@ impl<'a> SwapchainSubmissionSemaphoreGuard for NativeSwapchainSubmissionSemaphor
              .map(SemaphoreType::Binary)
      }
  }

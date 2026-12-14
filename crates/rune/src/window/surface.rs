@@ -73,6 +73,8 @@ pub(crate) use pacing::{
 };
 #[cfg(all(not(target_arch = "wasm32"), any(test, not(target_os = "macos"))))]
 pub(crate) use pacing::acquire;
+#[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
+pub(crate) use pacing::acquire_checked_capped;
 #[cfg(all(
     not(target_arch = "wasm32"),
     any(

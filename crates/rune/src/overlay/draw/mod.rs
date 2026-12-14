@@ -49,6 +49,8 @@ struct OverlayFrame<'a> {
     /// Whether this frame required drawable `COPY_SRC` (captured before `take_frame_captures`).
     #[cfg(target_os = "macos")]
     used_copy_src: bool,
+    #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
+    covered_commit_bypass: bool,
     only_loops: bool,
     looped: Option<Vec<u32>>,
     now: Option<Instant>,
@@ -314,6 +316,8 @@ impl OverlayCore {
             presume: false,
             #[cfg(target_os = "macos")]
             used_copy_src: false,
+            #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
+            covered_commit_bypass: false,
             only_loops: false,
             looped: None,
             now: None,

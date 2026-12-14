@@ -63,8 +63,9 @@ pub(super) trait OverlayApp {
     /// Closes the `after_committed` queue and moves any remaining queued callbacks into this
     /// host's slot, returning their monotonic IDs.
     fn close_after_committed(&mut self) -> Vec<u64>;
-    /// Runs the stored `after_committed` callback with `id` on the UI thread via `rt.update`.
-    fn deliver_after_committed(&mut self, id: u64, outcome: CommittedOutcome) -> bool;
+    /// Runs the stored `after_committed` callback with `id` on the UI thread via `rt.update_if`,
+    /// returning `(ran, stale)` so no-op callbacks do not schedule a redundant redraw.
+    fn deliver_after_committed(&mut self, id: u64, outcome: crate::CommittedOutcome) -> (bool, bool);
     /// Runs every still-unanswered `after_committed` callback once with
     /// [`CommittedOutcome::NotCommitted`], bounded against re-entrant re-queueing.
     fn cancel_all_after_committed(&mut self) -> bool;
@@ -267,15 +268,18 @@ impl<T: 'static> AfterCommittedSlot<T> {
         rt: &mut Runtime<T>,
         id: u64,
         outcome: CommittedOutcome,
-    ) -> bool {
+    ) -> (bool, bool) {
         let Some(pos) = self.callbacks.iter().position(|(cb_id, _)| *cb_id == id) else {
-            return false;
+            return (false, false);
         };
         let Some((_, f)) = self.callbacks.remove(pos) else {
-            return false;
+            return (false, false);
         };
-        rt.update(move |s, tx| f(s, outcome, tx));
-        true
+        let stale = rt.update_if(move |s, tx| {
+            f(s, outcome, tx);
+            false
+        });
+        (true, stale)
     }
 
     pub(super) fn cancel_all(&mut self, rt: &mut Runtime<T>) -> bool {
@@ -286,7 +290,10 @@ impl<T: 'static> AfterCommittedSlot<T> {
                 break;
             }
             for (_, f) in pending {
-                rt.update(move |s, tx| f(s, CommittedOutcome::NotCommitted, tx));
+                let _ = rt.update_if(move |s, tx| {
+                    f(s, CommittedOutcome::NotCommitted, tx);
+                    false
+                });
                 any = true;
             }
         }
@@ -421,7 +428,7 @@ macro_rules! impl_overlay_app {
                 self.after_committed_slot.close_from_shared()
             }
 
-            fn deliver_after_committed(&mut self, id: u64, outcome: CommittedOutcome) -> bool {
+            fn deliver_after_committed(&mut self, id: u64, outcome: crate::CommittedOutcome) -> (bool, bool) {
                 self.after_committed_slot.deliver(&mut $($deref)? self.rt, id, outcome)
             }
 
