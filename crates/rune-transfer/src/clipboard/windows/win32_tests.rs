@@ -1,5 +1,6 @@
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, mpsc};
 
+use windows_sys::Win32::Foundation::{GetLastError, SetLastError};
 use windows_sys::Win32::System::DataExchange::{
     GetClipboardOwner, GetClipboardSequenceNumber, GetOpenClipboardWindow,
 };
@@ -35,11 +36,19 @@ fn snapshot_clipboard() -> Result<Vec<(u32, Zeroizing<Vec<u8>>)>, String> {
     };
     let mut formats = Vec::new();
     let mut fmt = 0u32;
-    // SAFETY: `_guard` holds the clipboard open on this thread for enumeration.
+    // SAFETY: `_guard` holds the clipboard open on this thread for enumeration; clearing and
+    // checking thread-local last error distinguishes end-of-enumeration from an API failure.
     unsafe {
         loop {
+            SetLastError(0);
             fmt = EnumClipboardFormats(fmt);
             if fmt == 0 {
+                let err = GetLastError();
+                if err != 0 {
+                    return Err(format!(
+                        "EnumClipboardFormats failed during snapshot (GetLastError={err})"
+                    ));
+                }
                 break;
             }
             formats.push(fmt);
