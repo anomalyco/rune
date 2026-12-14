@@ -169,3 +169,67 @@ fn compact_four_to_eight_node_row_memos_park_and_splice_cleanly() {
     assert_same_tree(&rt_m, &rt_f, "unmount-tiny");
     assert_eq!(rt_m.commit.memo.parked.len(), 0, "3-node subtree (< MIN_PARK_LEN) must not park");
 }
+
+#[test]
+fn parked_flat_core_accounts_for_captured_handler_closure_bytes() {
+    struct ClosureTab {
+        active: usize,
+        large_capture: bool,
+    }
+    fn view(s: &ClosureTab, _: &mut Cx<ClosureTab>) -> El {
+        let body = if s.active == 0 {
+            let large = s.large_capture;
+            memo("closure-tab", large, move || {
+                let mut rows = Vec::with_capacity(6);
+                for i in 0..6 {
+                    let row_el = if large {
+                        let payload = [i as u8; 512];
+                        let rare_payload = [i as u8; 512];
+                        el().size(40.0, 20.0)
+                            .key(format!("r-{i}"))
+                            .on_press(move |_: &mut ClosureTab| {
+                                std::hint::black_box(payload);
+                            })
+                            .on_double_press(move |_: &mut ClosureTab| {
+                                std::hint::black_box(rare_payload);
+                            })
+                    } else {
+                        el().size(40.0, 20.0)
+                            .key(format!("r-{i}"))
+                            .on_press(|_: &mut ClosureTab| {})
+                            .on_double_press(|_: &mut ClosureTab| {})
+                    };
+                    rows.push(row_el);
+                }
+                col().w_full().h(200.0).children(rows)
+            })
+        } else {
+            memo("other-tab", 1u32, || col().w_full().h(200.0).child(text("Other").key("o")))
+        };
+        col().key("root").w_full().h_full().child(body)
+    }
+
+    let parked_bytes = |large_capture: bool| -> usize {
+        let mut rt = Runtime::new(
+            ClosureTab { active: 0, large_capture },
+            view,
+            (320.0, 240.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt.update(|s, tx| {
+            tx.instant();
+            s.active = 1;
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.commit.memo.parked.len(), 1, "closure tab must park on unmount");
+        rt.commit.memo.parked.total_bytes()
+    };
+
+    let small = parked_bytes(false);
+    let large = parked_bytes(true);
+    assert!(
+        large >= small + 6 * 1024,
+        "ParkedFlatCore estimated_bytes must include captured inline & rare closure heap bytes (small={small}, large={large})",
+    );
+}

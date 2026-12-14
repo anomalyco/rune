@@ -130,6 +130,90 @@ impl GpuOnlyRgbaBytes {
     }
 }
 
+/// Owned straight-alpha RGBA buffer tracked against [`crate::IMAGE_CACHES_GAUGE`] by heap
+/// `capacity()`. Stored inside `Arc<LeasedRgba>` so cloning `FrameData` never double-counts and
+/// `Arc::get_mut` keeps steady-state `Pixels::replace` / `update_rects` zero-allocation.
+pub(crate) struct LeasedRgba {
+    pub(super) data: Vec<u8>,
+    lease: procwatch::Lease,
+}
+
+impl LeasedRgba {
+    pub(super) fn new(data: Vec<u8>) -> Self {
+        let lease = crate::IMAGE_CACHES_GAUGE.track(data.capacity());
+        Self { data, lease }
+    }
+
+    pub(super) fn replace_vec(&mut self, next: Vec<u8>) -> Vec<u8> {
+        let next_cap = next.capacity();
+        let old = std::mem::replace(&mut self.data, next);
+        self.lease.set(next_cap);
+        old
+    }
+
+    pub(super) fn into_vec(self) -> Vec<u8> {
+        self.data
+    }
+
+    #[inline]
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        self.data.as_slice()
+    }
+
+    #[cfg(test)]
+    pub(super) fn leased_bytes(&self) -> usize {
+        self.lease.bytes()
+    }
+}
+
+impl std::ops::Deref for LeasedRgba {
+    type Target = [u8];
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        self.data.as_slice()
+    }
+}
+
+/// Shared straight-alpha `Arc<[u8]>` paired with a deduplicated [`SharedRgbaLease`] on
+/// [`crate::IMAGE_CACHES_GAUGE`]. `_lease` is listed before `data` so the address key is released
+/// before the underlying `Arc<[u8]>` can be freed and reused.
+pub(crate) struct LeasedSharedRgba {
+    _lease: SharedRgbaLease,
+    pub(super) data: Arc<[u8]>,
+}
+
+impl LeasedSharedRgba {
+    pub(super) fn new(data: Arc<[u8]>) -> Self {
+        let lease = SharedRgbaLease::acquire(&data);
+        Self { _lease: lease, data }
+    }
+
+    #[inline]
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        self.data.as_ref()
+    }
+
+    #[cfg(test)]
+    pub(super) fn leased_bytes(&self) -> usize {
+        self._lease.leased_bytes()
+    }
+}
+
+impl std::ops::Deref for LeasedSharedRgba {
+    type Target = [u8];
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        self.data.as_ref()
+    }
+}
+
+impl AsRef<[u8]> for LeasedSharedRgba {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        self.data.as_ref()
+    }
+}
+
 #[cfg(test)]
 pub(super) fn shared_lease_entry(rgba: &Arc<[u8]>) -> (usize, usize) {
     SharedRgbaLease::entry_for(rgba)

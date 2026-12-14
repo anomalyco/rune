@@ -314,6 +314,7 @@ impl PaintState {
             + win_mat + self.paint_rank.as_ref().map_or(0, vb)
             + mb(&self.icon_anim_clocks) + mb(&self.edge_top) + mb(&self.static_scales)
             + mb(&self.last_anchor_targets) + mb(&self.node_caches) + mb(&self.text_rows)
+            + self.fast.retained_bytes() + self.gradient_glyphs.retained_bytes()
             + unresolved_tbl + unresolved_str
     }
 

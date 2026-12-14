@@ -270,11 +270,17 @@ fn estimate_nodes_backing_bytes(nodes: &[Node]) -> usize {
         if let Some(h) = n.handlers.get()
             && seen.insert(std::ptr::from_ref(h).addr())
         {
-            bytes = bytes.saturating_add(rc_hdr).saturating_add(size_of_val(h));
+            bytes = bytes
+                .saturating_add(rc_hdr)
+                .saturating_add(size_of_val(h))
+                .saturating_add(h.inline_closure_heap_bytes_dedup(&mut seen));
             if let Some(r) = h.rare.get()
                 && seen.insert(std::ptr::from_ref(r).addr())
             {
-                bytes = bytes.saturating_add(rc_hdr).saturating_add(size_of_val(r));
+                bytes = bytes
+                    .saturating_add(rc_hdr)
+                    .saturating_add(size_of_val(r))
+                    .saturating_add(r.closure_heap_bytes_dedup(&mut seen));
             }
         }
         if let Some(ex) = n.vis.cold.extra_get()

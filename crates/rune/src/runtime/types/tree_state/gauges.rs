@@ -22,7 +22,7 @@ fn map_cap_bytes<K, V, S>(m: &std::collections::HashMap<K, V, S>) -> usize {
 fn handlers_retained_bytes(
     h: &crate::el::Handlers,
     seen: &mut HashSet<usize>,
-    memo_active: bool,
+    in_memo: bool,
 ) -> usize {
     let rc_hdr = 2 * size_of::<usize>();
     let mut bytes = rc_hdr
@@ -30,7 +30,7 @@ fn handlers_retained_bytes(
         .saturating_add(h.inline_closure_heap_bytes_dedup(seen));
     if let Some(r) = h.rare.get()
         && (h.rare.strong_count() == 1
-            || (!memo_active && seen.insert(std::ptr::from_ref(r).addr())))
+            || (!in_memo && seen.insert(std::ptr::from_ref(r).addr())))
     {
         bytes = bytes
             .saturating_add(rc_hdr)
@@ -73,13 +73,13 @@ fn handlers_retained_bytes(
 fn visual_cold_retained_bytes(
     vc: &crate::el::VisualCold,
     seen: &mut HashSet<usize>,
-    memo_active: bool,
+    in_memo: bool,
 ) -> usize {
     let rc_hdr = 2 * size_of::<usize>();
     let mut bytes = rc_hdr.saturating_add(size_of_val(vc));
     if let Some(vr) = vc.rare.get()
         && (vc.rare.strong_count() == 1
-            || (!memo_active && seen.insert(std::ptr::from_ref(vr).addr())))
+            || (!in_memo && seen.insert(std::ptr::from_ref(vr).addr())))
     {
         bytes = bytes
             .saturating_add(rc_hdr)
@@ -90,20 +90,24 @@ fn visual_cold_retained_bytes(
 
 impl TreeState {
     /// Retained heap bytes of node arenas, shared `Rc<str>` paths, text/visual/cold boxes,
-    /// deduplicated dynamic handler closures, `NodeTables`, and lookup tables. `Rc` boxes with
-    /// `strong_count() == 1` count directly; shared `Rc`s skip when `memo_active` and deduplicate
-    /// via `seen` otherwise.
+    /// deduplicated dynamic handler closures, `NodeTables`, and lookup tables.
+    ///
+    /// When `memo_active` is true, only nodes belonging to a mounted `memo(...)`/`region(...)`
+    /// subtree (`NodeCold::memo.is_some()` or an ancestor carrying one) skip shared `Rc`s (which
+    /// `rune.runtime.memo.live` already accounts for). Nodes outside any mounted memo subtree
+    /// deduplicate shared `Rc`s via `seen`, so `Rc`s shared solely with `FrozenMap`,
+    /// `ParkedKey::List`, or sibling clones are never silently dropped from `rune.runtime.nodes`.
     pub(in crate::runtime) fn retained_bytes(&self, memo_active: bool) -> usize {
         #[inline]
         fn count_memo_shared<T: ?Sized>(
             strong: usize,
             shared: &T,
-            memo_active: bool,
+            in_memo: bool,
             seen: &mut HashSet<usize>,
         ) -> bool {
             if strong == 1 {
                 true
-            } else if memo_active {
+            } else if in_memo {
                 false
             } else {
                 seen.insert(std::ptr::from_ref(shared).cast::<u8>().addr())
@@ -121,39 +125,59 @@ impl TreeState {
         let mut text_box_bytes = 0usize;
         let mut extra_box_bytes = 0usize;
         let mut cold_box_bytes = 0usize;
+        // Preorder propagation of memo-subtree membership: when `memo_active`, a node's `Rc`
+        // fields can only be shared with `MemoCache` entries if the node itself or an ancestor
+        // is a mounted memo root (`n.cold.get().is_some_and(|c| c.memo.is_some())`).
+        let mut memo_mask: Vec<bool> = if memo_active {
+            Vec::with_capacity(self.nodes.len())
+        } else {
+            Vec::new()
+        };
         for n in &self.nodes {
+            let in_memo = if memo_active {
+                let is_root = n.cold.get().is_some_and(|c| c.memo.is_some());
+                let from_parent = n
+                    .parent()
+                    .and_then(|p| memo_mask.get(p).copied())
+                    .unwrap_or(false);
+                let inside = is_root || from_parent;
+                memo_mask.push(inside);
+                inside
+            } else {
+                false
+            };
             if !n.path.is_empty() && n.path.strong_count() == 1 {
                 path_bytes = path_bytes
                     .saturating_add(rc_hdr)
                     .saturating_add(n.path.len());
             }
             if let Some(k) = n.key.as_ref()
-                && count_memo_shared(Rc::strong_count(k), k.as_ref(), memo_active, &mut seen)
+                && count_memo_shared(Rc::strong_count(k), k.as_ref(), in_memo, &mut seen)
             {
                 key_bytes = key_bytes.saturating_add(rc_hdr).saturating_add(k.len());
             }
             if let Some(h) = n.handlers.get()
-                && count_memo_shared(n.handlers.strong_count(), h, memo_active, &mut seen)
+                && count_memo_shared(n.handlers.strong_count(), h, in_memo, &mut seen)
             {
                 extra_box_bytes = extra_box_bytes.saturating_add(handlers_retained_bytes(
                     h,
                     &mut seen,
-                    memo_active,
+                    in_memo,
                 ));
             }
             if let Some(ex) = n.vis.cold.extra_get()
-                && count_memo_shared(n.vis.cold.extra_strong_count(), ex, memo_active, &mut seen)
+                && count_memo_shared(n.vis.cold.extra_strong_count(), ex, in_memo, &mut seen)
             {
                 extra_box_bytes = extra_box_bytes
                     .saturating_add(rc_hdr)
                     .saturating_add(size_of_val(ex));
                 if let Some(vc) = ex.cold.get()
-                    && count_memo_shared(ex.cold.strong_count(), vc, memo_active, &mut seen)
+                    && count_memo_shared(ex.cold.strong_count(), vc, in_memo, &mut seen)
                 {
                     extra_box_bytes = extra_box_bytes.saturating_add(visual_cold_retained_bytes(
                         vc,
                         &mut seen,
-                        memo_active,
+                        in_memo,
                     ));
                 }
             }
@@ -161,7 +185,7 @@ impl TreeState {
                 if let Some(tn) = ex.text.as_ref() {
                     text_box_bytes = text_box_bytes.saturating_add(size_of_val(ex));
                     let spec: &TextSpec = &tn.spec;
-                    if count_memo_shared(tn.spec.strong_count(), spec, memo_active, &mut seen) {
+                    if count_memo_shared(tn.spec.strong_count(), spec, in_memo, &mut seen) {
                         text_box_bytes = text_box_bytes
                             .saturating_add(rc_hdr)
                             .saturating_add(spec.retained_bytes(&mut seen));
@@ -173,7 +197,7 @@ impl TreeState {
                     && (ex.cold.strong_count() == 1 || seen.insert(std::ptr::from_ref(c) as usize))
                 {
                     cold_box_bytes =
-                        cold_box_bytes.saturating_add(c.retained_bytes(&mut seen, memo_active));
+                        cold_box_bytes.saturating_add(c.retained_bytes(&mut seen, in_memo));
                 }
             }
         }
@@ -217,9 +241,13 @@ impl TreeState {
 
 impl RuntimeCore {
     /// Syncs commit-sampled `procwatch::Gauge::heap` arena leases (`layout`, `nodes`, `paint`,
-    /// `interaction`).
+    /// `interaction`, and the process-global `rune.core.tracked` slab).
     #[inline]
     pub(in crate::runtime) fn sync_arena_gauges(&mut self) {
+        static TRACKED_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.core.tracked");
+        if procwatch::gauges_enabled() {
+            TRACKED_GAUGE.set(rune_core::tracked_slab_bytes());
+        }
         self.commit.sync_layout_gauge();
         self.tree
             .sync_nodes_gauge_only(!self.commit.memo.is_empty());
@@ -334,6 +362,52 @@ mod tests {
         assert!(
             two_distinct >= two_shared + 256,
             "cloned TxHandler across sibling nodes must not double-count ({two_distinct} vs {two_shared})",
+        );
+    }
+
+    #[test]
+    fn tree_retained_bytes_keeps_non_memo_shared_rc_when_memo_active_and_skips_memo_subtree() {
+        use crate::{memo, text};
+
+        // Sibling nodes outside any `memo(...)` sharing one `TxHandler` must still be counted
+        // once even when an unrelated `memo(...)` exists in the same tree (`memo_active == true`).
+        let mut rt = Runtime::new(
+            (),
+            |_, _| {
+                let payload = [7u8; 512];
+                let shared = TxHandler::new(move |_: &mut (), _: &mut Tx| {
+                    std::hint::black_box(payload);
+                });
+                col()
+                    .child(memo("unrelated-memo", 1u32, || text("inside memo")))
+                    .child(el().on_press(shared.clone()))
+                    .child(el().on_press(shared))
+            },
+            (160.0, 80.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        assert!(!rt.core().commit.memo.is_empty());
+
+        let mut rt_small = Runtime::new(
+            (),
+            |_, _| {
+                let shared = TxHandler::new(|_: &mut (), _: &mut Tx| {});
+                col()
+                    .child(memo("unrelated-memo", 1u32, || text("inside memo")))
+                    .child(el().on_press(shared.clone()))
+                    .child(el().on_press(shared))
+            },
+            (160.0, 80.0),
+            Env::new(true, 1.0),
+        );
+        rt_small.frame(0.0);
+
+        let large_bytes = rt.core().tree.retained_bytes(true);
+        let small_bytes = rt_small.core().tree.retained_bytes(true);
+        assert!(
+            large_bytes >= small_bytes + 512,
+            "non-memo shared Rc must not be dropped when memo_active (large={large_bytes}, small={small_bytes})",
         );
     }
 }

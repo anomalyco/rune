@@ -191,6 +191,10 @@ impl FixedSizeHeap {
     fn is_full(&self) -> bool {
         self.availability == 0
     }
+
+    fn is_empty(&self) -> bool {
+        self.availability == !0
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -256,12 +260,63 @@ impl CpuPool {
     pub(super) fn free_handle(&mut self, handle: Handle) {
         self.heaps[handle.heap_index].free_handle(handle.raw);
         self.available_heap_indices.insert(handle.heap_index);
+        // Rune: pop surplus trailing empty heaps (keeping a 1-heap warm floor) so peak
+        // descriptor bursts do not hold COM ID3D12DescriptorHeaps and Vec capacity permanently.
+        let mut popped = false;
+        while self.heaps.len() > 1 && self.heaps.last().is_some_and(FixedSizeHeap::is_empty) {
+            let last = self.heaps.len() - 1;
+            self.heaps.pop();
+            self.available_heap_indices.remove(last);
+            popped = true;
+        }
+        if popped {
+            let len = self.heaps.len();
+            let cap = self.heaps.capacity();
+            if cap >= 8 && len.saturating_mul(4) <= cap {
+                self.heaps.shrink_to(len.saturating_mul(2).max(4));
+            }
+        }
+    }
+}
+
+/// Rune: retained `CpuHeapInner::stage` capacity floor after clearing a bind-group upload batch.
+const CPU_HEAP_STAGE_RETAIN_CAPACITY: usize = 64;
+
+/// Rune: thin `Vec` wrapper for `CpuHeapInner::stage` that applies 4x/2x hysteresis `shrink_to`
+/// on `clear()` so peak descriptor bursts do not retain oversized staging buffers permanently.
+pub(super) struct StageVec(Vec<Direct3D12::D3D12_CPU_DESCRIPTOR_HANDLE>);
+
+impl StageVec {
+    const fn new() -> Self {
+        Self(Vec::new())
+    }
+
+    pub(super) fn clear(&mut self) {
+        let used = self.0.len();
+        self.0.clear();
+        let shrink_trigger = used.saturating_mul(4).max(CPU_HEAP_STAGE_RETAIN_CAPACITY);
+        if self.0.capacity() > shrink_trigger {
+            self.0
+                .shrink_to(used.saturating_mul(2).max(CPU_HEAP_STAGE_RETAIN_CAPACITY));
+        }
+    }
+
+    pub(super) fn push(&mut self, handle: Direct3D12::D3D12_CPU_DESCRIPTOR_HANDLE) {
+        self.0.push(handle);
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub(super) fn as_ptr(&self) -> *const Direct3D12::D3D12_CPU_DESCRIPTOR_HANDLE {
+        self.0.as_ptr()
     }
 }
 
 pub(super) struct CpuHeapInner {
     pub _raw: Direct3D12::ID3D12DescriptorHeap,
-    pub stage: Vec<Direct3D12::D3D12_CPU_DESCRIPTOR_HANDLE>,
+    pub stage: StageVec,
 }
 
 pub(super) struct CpuHeap {
@@ -295,7 +350,7 @@ impl CpuHeap {
         Ok(Self {
             inner: Mutex::new(CpuHeapInner {
                 _raw: raw,
-                stage: Vec::new(),
+                stage: StageVec::new(),
             }),
             start,
             handle_size,
