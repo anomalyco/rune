@@ -132,7 +132,7 @@ impl RuntimeCore {
             {
                 return false;
             }
-            self.finish_ime(app, tx, true);
+            self.finish_ime_before_edit(app, tx);
             let expected = drop.source_range;
             let dst = drop.drop_offset;
             let copy = drop.copy;
@@ -185,7 +185,7 @@ impl RuntimeCore {
             return false;
         }
         self.set_focus(app, Some(drop.target_path.clone()), false);
-        self.finish_ime(app, tx, true);
+        self.finish_ime_before_edit(app, tx);
         let inserted = self.edit_input_at_path(
             app,
             &drop.target_path,
@@ -305,7 +305,7 @@ impl RuntimeCore {
             })
             .unwrap_or(0);
         self.set_focus(app, Some(path.clone()), false);
-        self.finish_ime(app, tx, true);
+        self.finish_ime_before_edit(app, tx);
         self.edit_input_at_path(app, &path, |edit| edit.insert_text_at(drop_byte, text), tx)
     }
 }

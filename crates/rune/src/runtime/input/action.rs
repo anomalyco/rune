@@ -7,11 +7,11 @@ mod queue;
 pub(in crate::runtime) use queue::action_path;
 pub(crate) use queue::merge;
 pub(in crate::runtime) use queue::{
-    ActionQueue, ActionResult, ModifiersSnapshot, Queued, live_only_handler, nodes_local_only,
+    ActionQueue, ActionResult, ModifiersSnapshot, Queued, live_only_handler_for, nodes_local_only,
     order_drag_ends,
 };
 #[cfg(debug_assertions)]
-use queue::{handler_name, stall_path};
+use queue::{handler_name_for, stall_path};
 
 /// Target verification policy carried by a queued [`Action::Paste`].
 pub(in crate::runtime) enum PasteTarget {
@@ -273,11 +273,14 @@ impl RuntimeCore {
         tx: &mut Tx,
     ) -> ActionResult {
         #[cfg(debug_assertions)]
-        let (name, path, at) = (
-            handler_name(&action),
-            stall_path(&action).map(str::to_owned),
-            self.handler_location(&action),
-        );
+        let (name, path, at) = {
+            let app_ime = self.action_targets_app_ime(app, &action);
+            (
+                handler_name_for(&action, app_ime),
+                stall_path(&action).map(str::to_owned),
+                self.handler_location(&action),
+            )
+        };
         let stall = crate::tooling::perf_warn::Stall::start();
         let timed = self
             .interaction_note(&action)
@@ -353,14 +356,15 @@ impl RuntimeCore {
         });
         let mut one = self.transaction(app);
         one.press_activation = press_activation;
+        let app_ime = self.action_targets_app_ime(app, &action);
         // Debug builds name the element too, for the stale-view warning.
         #[cfg(debug_assertions)]
-        let live_label = live_only_handler(&action).map(|h| match action_path(&action) {
+        let live_label = live_only_handler_for(&action, app_ime).map(|h| match action_path(&action) {
             Some(path) => format!("{h} on {path:?}"),
             None => h.to_owned(),
         });
         #[cfg(not(debug_assertions))]
-        let live_label = live_only_handler(&action);
+        let live_label = live_only_handler_for(&action, app_ime);
         let element_local = self.action_local_only(&action);
         let is_physical = matches!(action, Action::Physical(..));
         let panic_el = self
