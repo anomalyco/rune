@@ -2,14 +2,20 @@
 
 use std::sync::atomic::Ordering;
 
+use objc2::rc::Retained;
+use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol};
+use objc2::{ClassType, Message, define_class, msg_send};
+
 use super::cache::PipelineCache;
 use super::instance;
 
-fn device() -> (wgpu::Device, wgpu::Queue) {
+fn device() -> Option<(wgpu::Device, wgpu::Queue)> {
     let adapter = pollster::block_on(instance().request_adapter(&Default::default())).unwrap();
-    assert!(adapter.features().contains(wgpu::Features::PIPELINE_CACHE));
+    if !adapter.features().contains(wgpu::Features::PIPELINE_CACHE) {
+        return None;
+    }
     let desc = wgpu::DeviceDescriptor { required_features: wgpu::Features::PIPELINE_CACHE, ..Default::default() };
-    pollster::block_on(adapter.request_device(&desc)).unwrap()
+    Some(pollster::block_on(adapter.request_device(&desc)).unwrap())
 }
 
 fn cache(device: &wgpu::Device, data: Option<&[u8]>) -> wgpu::PipelineCache {
@@ -93,13 +99,13 @@ const WANT: ([u32; 4], [u8; 4]) = ([4, 7, 10, 13], [64, 128, 191, 255]);
 
 #[test]
 fn a_saved_cache_makes_working_pipelines_without_compiling_them() {
-    let (device, queue) = device();
+    let Some((device, queue)) = device() else { return };
     let first = cache(&device, None);
     assert_eq!(run(&device, &queue, Some(&first)), (WANT.0.to_vec(), WANT.1.to_vec()));
     assert_eq!(misses(&first), 2, "an empty cache compiles both pipelines into its archive");
     let data = first.get_data().expect("the archive serializes");
     // As on a later launch: another device, from the saved bytes.
-    let (device, queue) = self::device();
+    let Some((device, queue)) = self::device() else { return };
     let again = cache(&device, Some(&data));
     assert_eq!(run(&device, &queue, Some(&again)), (WANT.0.to_vec(), WANT.1.to_vec()));
     assert_eq!(misses(&again), 0, "both pipelines came from the archive");
@@ -108,7 +114,7 @@ fn a_saved_cache_makes_working_pipelines_without_compiling_them() {
 
 #[test]
 fn stale_or_foreign_data_recompiles_instead_of_failing() {
-    let (device, queue) = device();
+    let Some((device, queue)) = device() else { return };
     let good = cache(&device, None);
     run(&device, &queue, Some(&good));
     let good = good.get_data().unwrap();
@@ -128,7 +134,7 @@ fn stale_or_foreign_data_recompiles_instead_of_failing() {
 
 #[test]
 fn threads_share_one_cache() {
-    let (device, queue) = device();
+    let Some((device, queue)) = device() else { return };
     let shared = cache(&device, None);
     std::thread::scope(|s| {
         for _ in 0..4 { s.spawn(|| assert_eq!(run(&device, &queue, Some(&shared)).0, WANT.0)); }
@@ -160,7 +166,7 @@ fn wgpus_metal_backend_has_no_pipeline_cache() {
 /// wgpu has it; with a fallback it starts an empty cache quietly.
 #[test]
 fn unusable_data_without_a_fallback_is_a_validation_error() {
-    let (device, _queue) = device();
+    let Some((device, _queue)) = device() else { return };
     let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
     // SAFETY: the backend checks the data's header and Metal checks the archive.
     let _cache = unsafe { device.create_pipeline_cache(&wgpu::PipelineCacheDescriptor { label: Some("stale"), data: Some(b"not a cache"), fallback: false }) };
@@ -168,4 +174,112 @@ fn unusable_data_without_a_fallback_is_a_validation_error() {
     let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
     let _cache = cache(&device, Some(b"not a cache"));
     assert!(pollster::block_on(scope.pop()).is_none(), "quietly empty with one");
+}
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[name = "RuneGpuTestNoBinaryArchiveDevice"]
+    struct NoBinaryArchiveDevice;
+
+    unsafe impl NSObjectProtocol for NoBinaryArchiveDevice {}
+);
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[name = "RuneGpuTestLegacyBinaryArchiveDevice"]
+    struct LegacyBinaryArchiveDevice;
+
+    unsafe impl NSObjectProtocol for LegacyBinaryArchiveDevice {}
+
+    impl LegacyBinaryArchiveDevice {
+        #[unsafe(method(newBinaryArchiveWithDescriptor:error:))]
+        fn new_binary_archive(
+            &self,
+            _desc: *const AnyObject,
+            _err: *mut *mut AnyObject,
+        ) -> *mut AnyObject {
+            std::ptr::null_mut()
+        }
+    }
+);
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[name = "RuneGpuTestNilArchitectureDevice"]
+    struct NilArchitectureDevice;
+
+    unsafe impl NSObjectProtocol for NilArchitectureDevice {}
+
+    impl NilArchitectureDevice {
+        #[unsafe(method(newBinaryArchiveWithDescriptor:error:))]
+        fn new_binary_archive(
+            &self,
+            _desc: *const AnyObject,
+            _err: *mut *mut AnyObject,
+        ) -> *mut AnyObject {
+            std::ptr::null_mut()
+        }
+
+        #[unsafe(method_id(architecture))]
+        fn architecture(&self) -> Option<Retained<NSObject>> {
+            None
+        }
+    }
+);
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[name = "RuneGpuTestValidArchitectureDevice"]
+    struct ValidArchitectureDevice;
+
+    unsafe impl NSObjectProtocol for ValidArchitectureDevice {}
+
+    impl ValidArchitectureDevice {
+        #[unsafe(method(newBinaryArchiveWithDescriptor:error:))]
+        fn new_binary_archive(
+            &self,
+            _desc: *const AnyObject,
+            _err: *mut *mut AnyObject,
+        ) -> *mut AnyObject {
+            std::ptr::null_mut()
+        }
+
+        #[unsafe(method_id(architecture))]
+        fn architecture(&self) -> Option<Retained<NSObject>> {
+            Some(Retained::into_super(self.retain()))
+        }
+    }
+);
+
+#[test]
+fn binary_archive_probe_guards_missing_selector_and_nil_architecture() {
+    // SAFETY: Each test class inherits `NSObject`'s `+new` and returns a newly allocated instance.
+    let (no_archive, legacy, nil_arch, valid_arch): (
+        Retained<AnyObject>,
+        Retained<AnyObject>,
+        Retained<AnyObject>,
+        Retained<AnyObject>,
+    ) = unsafe {
+        (
+            msg_send![NoBinaryArchiveDevice::class(), new],
+            msg_send![LegacyBinaryArchiveDevice::class(), new],
+            msg_send![NilArchitectureDevice::class(), new],
+            msg_send![ValidArchitectureDevice::class(), new],
+        )
+    };
+    assert_eq!(super::device::probe_binary_archive_obj(&no_archive), Some(false));
+    if objc2::available!(macos = 11.0, ios = 14.0, tvos = 14.0, visionos = 1.0) {
+        assert_eq!(super::device::probe_binary_archive_obj(&legacy), None);
+        if objc2::available!(macos = 13.0, ios = 16.0, tvos = 16.0, visionos = 1.0) {
+            assert_eq!(super::device::probe_binary_archive_obj(&nil_arch), Some(false));
+            assert_eq!(super::device::probe_binary_archive_obj(&valid_arch), Some(true));
+        } else {
+            assert_eq!(super::device::probe_binary_archive_obj(&nil_arch), None);
+            assert_eq!(super::device::probe_binary_archive_obj(&valid_arch), None);
+        }
+    } else {
+        assert_eq!(super::device::probe_binary_archive_obj(&legacy), Some(false));
+        assert_eq!(super::device::probe_binary_archive_obj(&nil_arch), Some(false));
+        assert_eq!(super::device::probe_binary_archive_obj(&valid_arch), Some(false));
+    }
 }

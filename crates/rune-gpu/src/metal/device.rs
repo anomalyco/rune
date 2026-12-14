@@ -477,6 +477,48 @@ pub(super) fn probe_bc_texture_compression(raw: &ProtocolObject<dyn MTLDevice>) 
         .then(|| raw.supportsBCTextureCompression())
 }
 
+/// Probes whether `obj` (an `MTLDevice` Objective-C object) can safely create an
+/// `MTLBinaryArchive`.
+///
+/// Returns `Some(false)` when `newBinaryArchiveWithDescriptor:error:` is unavailable or when
+/// `-[MTLDevice architecture]` is exposed and returns `nil` (some Intel and paravirtualized macOS
+/// devices return a `nil` architecture, which aborts inside Metal's
+/// `+[MTLLoader sliceIDForDevice:legacyDriverVersion:airntDriverVersion:]`). Returns `Some(true)`
+/// when both checks pass, and `None` when binary archives are supported on an OS or proxy class
+/// without the `architecture` selector (pre-macOS 13 / iOS 16).
+pub(super) fn probe_binary_archive_obj(obj: &AnyObject) -> Option<bool> {
+    let cls = AnyObject::class(obj);
+    if !(objc2::available!(macos = 11.0, ios = 14.0, tvos = 14.0, visionos = 1.0)
+        && cls.responds_to(objc2::sel!(newBinaryArchiveWithDescriptor:error:)))
+    {
+        return Some(false);
+    }
+    if !(objc2::available!(macos = 13.0, ios = 16.0, tvos = 16.0, visionos = 1.0)
+        && cls.responds_to(objc2::sel!(architecture)))
+    {
+        return None;
+    }
+    let has_architecture = objc2::rc::autoreleasepool(|_| {
+        // SAFETY: `cls.responds_to(sel!(architecture))` verified the selector exists on `obj`'s
+        // class; `-[MTLDevice architecture]` takes no arguments and returns an autoreleased
+        // `MTLArchitecture *` that may be `nil` at runtime despite SDK nonnull annotations.
+        let arch: Option<objc2::rc::Retained<AnyObject>> =
+            unsafe { objc2::msg_send![obj, architecture] };
+        arch.is_some()
+    });
+    Some(has_architecture)
+}
+
+/// Probes whether `raw` can safely create an `MTLBinaryArchive` (`Features::PIPELINE_CACHE`).
+pub(super) fn probe_binary_archive(raw: &ProtocolObject<dyn MTLDevice>) -> Option<bool> {
+    probe_binary_archive_obj(raw.as_ref())
+}
+
+/// Whether `raw` can safely back a `PipelineCache` with an `MTLBinaryArchive`.
+pub(super) fn supports_binary_archive(raw: &ProtocolObject<dyn MTLDevice>) -> bool {
+    probe_binary_archive(raw).unwrap_or(true)
+}
+
 /// Queries whether `-[MTLDevice argumentBuffersSupport]` reports Tier 2 or higher.
 pub(super) fn probe_argument_buffers_tier2(raw: &ProtocolObject<dyn MTLDevice>) -> bool {
     objc2::available!(macos = 10.13, ios = 11.0, tvos = 11.0, visionos = 1.0)
@@ -504,6 +546,7 @@ pub(super) fn capabilities(device: &Obj<dyn MTLDevice>) -> crate::features::Meta
     let raw = &**device;
     let float32_filtering = probe_float32_filtering(raw);
     let bc_texture_compression = probe_bc_texture_compression(raw);
+    let binary_archive = probe_binary_archive(raw);
     let argument_buffers_tier2 = probe_argument_buffers_tier2(raw);
     let supports_raytracing = probe_raytracing(raw);
     let counter = super::query::probe_counter_caps(raw);
@@ -522,6 +565,7 @@ pub(super) fn capabilities(device: &Obj<dyn MTLDevice>) -> crate::features::Meta
         metal3: raw.supportsFamily(MTLGPUFamily::Metal3),
         float32_filtering,
         bc_texture_compression,
+        binary_archive,
         argument_buffers_tier2,
         supports_raytracing,
         msl_version: msl_version(raw).0,
