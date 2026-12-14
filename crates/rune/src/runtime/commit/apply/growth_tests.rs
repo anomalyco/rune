@@ -515,7 +515,7 @@ fn panel_switch_nested_outer_and_inner_growth_survives_slot_recycling_and_preser
             1 => row()
                 .key("panel-b")
                 .w_full()
-                .children((0..200).map(|i| row().key(format!("pb{i}")).size(10.0, 1.0))),
+                .children((0..300).map(|i| row().key(format!("pb{i}")).size(10.0, 1.0))),
             _ => row()
                 .key("panel-c")
                 .w_full()
@@ -538,7 +538,8 @@ fn panel_switch_nested_outer_and_inner_growth_survives_slot_recycling_and_preser
     });
     rt.frame(0.0);
 
-    // Switch panel A (~400 nodes) -> panel B (200 horizontal rows, freeing panel A's slots) ->
+    // Switch panel A (~400 nodes) -> panel B (300 horizontal rows, keeping live*4 > 1024 so
+    // sparse compaction does not clear the free list after freeing panel A's slots) ->
     // panel C (420 horizontal rows, guaranteeing panel A's retired `col()` SlotIds are recycled
     // by live `row()` nodes under both LayoutStore and baseline-taffy while panel A still fades).
     for next_panel in [1u8, 2] {
