@@ -348,7 +348,7 @@ fn bulk_sibling_keep_copy_rebases_mixed_hits_accurately() {
                 // Deliberately leave sibling 0 without a hit handler and attach handlers to odd
                 // siblings so `merged_ranges[0]` starts at a non-zero sibling inside the bulk run.
                 if i % 2 == 1 {
-                    item = item.on_press(|st: &mut State, _| st.clicks += 1);
+                    item = item.on_press(|st: &mut State| st.clicks += 1);
                 }
                 item
             }))

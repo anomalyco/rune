@@ -158,7 +158,7 @@ fn virtual_grid_coalesces_sibling_reused_spans_and_matches_fresh_parity() {
         custom_pad: Option<(usize, f32)>,
     }
 
-    fn view(s: &State, _: &mut Cx<State>) -> El {
+    fn view(_s: &State, _: &mut Cx<State>) -> El {
         let font = TextStyle::new(12.0, 400.0);
         col()
             .key("vp")
@@ -557,8 +557,9 @@ fn clean_apply_spans_checks_resting_and_replaced_view_on_later_coalesced_sibling
         .flags
         .set(types::NodeFlags::VIRTUAL_LIST, true);
     let mut vl = crate::el::virtual_list::VirtualList::default();
-    vl.keys_fresh = true;
-    vl.held = false;
+    vl.set_keys_deduping(vec!["old-0".into(), "old-1".into()], 1, None, false);
+    vl.shown.insert("old-0".into());
+    vl.set_keys_deduping(vec!["new-0".into(), "new-1".into()], 2, None, false);
     assert!(vl.replaced_view());
     core.commit.virtuals.insert(list_path, vl);
     out.clear();
