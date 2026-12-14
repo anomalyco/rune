@@ -400,7 +400,7 @@ fn give_back_drains_cached_layer_pools_and_damage_volatile_requires_confirmed_id
 
     // `give_back(false)` drains retained & spare pools completely (no unpromoted volatile leftovers).
     let mut resident = std::collections::HashMap::from([(42u64, 1u64)]);
-    let images = rune_image::pixels::ImageAtlas::new();
+    let images = rune_image::pixels::ImageAtlas::default();
     renderer.give_back(false, &mut resident, &images);
     assert!(renderer.layers.retained.is_empty());
     assert!(renderer.layers.spare.is_empty());
