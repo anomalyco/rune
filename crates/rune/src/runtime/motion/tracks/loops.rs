@@ -153,10 +153,11 @@ impl MotionState {
 
     /// Reconciles loop tracks after a commit, catching running loops up on the app clock first.
     /// `lands` (an explicit `tx.commit.lands()`) finishes every finite track and snaps every
-    /// track's envelope; `instant` (e.g. `Tx::instant` or `El::instant_changes`) snaps envelope
-    /// toggles without cutting other running finite tracks short; `reduced_motion` does both only
-    /// for the tracks it holds, so an essential one plays out and eases in and out as it does
-    /// without it. Periodic loops keep their phase either way (`LoopTrack::finish`).
+    /// track's envelope; `instant` (e.g. `Tx::instant` or `El::instant_changes`) snaps only tracks
+    /// whose enabled state actually toggles on this commit, leaving already-cooling/warming tracks
+    /// and other running finite tracks undisturbed; `reduced_motion` does both only for the tracks
+    /// it holds, so an essential one plays out and eases in and out as it does without it. Periodic
+    /// loops keep their phase either way (`LoopTrack::finish`).
     #[allow(clippy::too_many_arguments)]
     pub(in crate::runtime) fn sync_loops(
         &mut self,
@@ -179,7 +180,7 @@ impl MotionState {
                 } else {
                     t
                 };
-                let snap = lands || instant || n.instant_changes();
+                let toggle_snap = instant || n.instant_changes();
                 if !n.hidden()
                     && let Some(&spec) = n.looping.as_deref()
                 {
@@ -189,8 +190,9 @@ impl MotionState {
                         .loops
                         .entry(n.id)
                         .and_modify(|l| {
+                            let toggled = !l.is_enabled();
                             l.retime_with_times_at(spec, times, t, start);
-                            l.set_enabled(true, t, snap || l.held(reduced_motion));
+                            l.set_enabled(true, t, lands || (toggle_snap && toggled) || l.held(reduced_motion));
                         })
                         .or_insert_with(|| match times {
                             Some(count) => rune_motion::LoopTrack::with_times(spec, count, start),
@@ -200,7 +202,8 @@ impl MotionState {
                         track.finish();
                     }
                 } else if let Some(l) = self.loops.get_mut(&n.id) {
-                    l.set_enabled(false, t, snap || l.held(reduced_motion));
+                    let toggled = l.is_enabled();
+                    l.set_enabled(false, t, lands || (toggle_snap && toggled) || l.held(reduced_motion));
                 }
             }
         }

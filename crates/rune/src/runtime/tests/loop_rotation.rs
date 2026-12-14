@@ -355,3 +355,48 @@ fn partially_visible_rotating_bar_spins_past_ninety_degrees_while_swept_offscree
     assert!(!offscreen.frame(0.0), "genuinely offscreen swept circle must not animate");
     assert_eq!(offscreen.wake_deadline(), None, "genuinely offscreen swept circle must arm zero wakes");
 }
+
+#[test]
+fn unrelated_instant_commit_does_not_snap_already_cooling_non_rotation_loop() {
+    struct State {
+        pulsing: bool,
+        tick: u32,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let mut pulse = el().key("pulse").size(40.0, 40.0).fill(Color::WHITE);
+        if s.pulsing {
+            pulse = pulse.looping(LoopSpec::scale(1.0, 0.0, 0.5, 1.5));
+        }
+        col()
+            .size(120.0, 120.0)
+            .child(pulse)
+            .child(el().key("other").size(10.0, 10.0).opacity(if s.tick.is_multiple_of(2) { 1.0 } else { 0.5 }))
+    }
+
+    let mut rt = Runtime::new(State { pulsing: true, tick: 0 }, view, (120.0, 120.0), Env::new(true, 1.0));
+    assert!(rt.frame(0.0));
+    assert!(rt.frame(0.5));
+    assert!(approx(rt.presented_pose("pulse").unwrap().scale(), 1.5, 1e-3));
+
+    // Drop the scale loop on an animated commit: begins cooling toward 1.0 over 0.18 s.
+    rt.update(|s, _| s.pulsing = false);
+    assert!(rt.frame(1.0 / 60.0));
+    let cooling_before = rt.presented_pose("pulse").unwrap().scale();
+    assert!(
+        cooling_before > 1.05 && cooling_before < 1.5,
+        "scale loop should be mid-cooldown: {cooling_before}"
+    );
+
+    // An unrelated tx.instant() commit must leave the already-cooling loop cooling undisturbed.
+    rt.update(|s, tx| {
+        tx.instant();
+        s.tick += 1;
+    });
+    assert!(rt.frame(0.0), "already-cooling scale loop must keep cooling after unrelated tx.instant()");
+    let cooling_after = rt.presented_pose("pulse").unwrap().scale();
+    assert!(
+        approx(cooling_after, cooling_before, 1e-3) && cooling_after > 1.05,
+        "unrelated tx.instant() must not snap cooling scale to 1.0: before={cooling_before}, after={cooling_after}"
+    );
+}

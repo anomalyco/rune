@@ -462,6 +462,11 @@ impl LoopTrack {
     /// Cool to rest without stopping or resetting phase. Reversal inherits envelope velocity.
     /// A finite track that cooled mid-play carries on from where its phase had reached; one
     /// that played out stays `Done` and does not replay.
+    /// Whether this track is currently enabled (`amplitude.target() > 0.0`).
+    #[inline]
+    pub fn is_enabled(&self) -> bool {
+        self.amplitude.target() > 0.0
+    }
     pub fn enabled(&mut self, enabled: bool, now: f64) {
         self.set_enabled(enabled, now, false);
     }
