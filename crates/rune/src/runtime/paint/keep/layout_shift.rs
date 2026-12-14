@@ -23,7 +23,7 @@ pub(in crate::runtime::paint) fn reserve_twin_headroom<T>(now: &mut Vec<T>, was_
     let low = was_len.saturating_add((was_len >> 5).max((floor >> 2).min(16)));
     if now.capacity() < low {
         let target = headroom_for::<T>(was_len, floor);
-        if target > now.capacity() { let _ = now.try_reserve_exact(target - now.len()); }
+        if target > now.capacity() { let _res = now.try_reserve_exact(target - now.len()); }
     }
 }
 
@@ -246,7 +246,9 @@ fn plan_layout_shift(
     if pcold.group_rect != [old_gr[0] + ddx, old_gr[1], old_gr[2] + ddx, old_gr[3]] && (pcold.group_hidden || (sr.flags & shift::INNER_GROUP_HIDDEN) != 0) { return None; }
     let ((prev_vp, cur_vp), is_visible, non_pow2_hits) = ((k.prev_vp, k.vp), (sr.flags & shift::ANY_SEEN) != 0, !pow2 && (r.range_mask & RANGE_HIT_ANY) != 0);
     let vp_edges = reclip::changed_edges(prev_vp, cur_vp, prev_vp, cur_vp);
-    if (vp_edges != 0 && !pow2) || (is_visible && !r.layout_vis()) { return None; }
+    if (vp_edges != 0 && !pow2) || (is_visible && !r.layout_vis())
+        || (non_pow2_hits && ((r.range_mask & RANGE_OVERLAY) != 0 || rt.tree.has_hover_scale || rt.tree.has_group_scale || pcold.group_hidden || (sr.flags & shift::INNER_GROUP_HIDDEN) != 0))
+    { return None; }
 
     let (store, has_tracks, rigid_x) = (rt.scene.store(), rt.scene.store().track_len() > 0, pixel_snap::quantize_px(pinh.rigid[0] * s));
     let (eff_shift_x, mut depth, mut common_shift_x, mut any_gliding) = ((rigid_x + 0.5).floor(), 0usize, None::<f32>, false);
@@ -385,18 +387,41 @@ fn fold_child_rec(nodes: &[Node], k: &mut PaintKeep, child: usize, parent: usize
     shift::fold_into_parent(nodes, &mut k.shift, closed, child, parent);
 }
 
-#[inline(always)]
-fn requantize_non_pow2_hits(rt: &mut RuntimeCore, r: PaintRec, bases: KeepBases, ddx: f32, s: f32) {
-    let ex = &rt.paint.keep.prev_rec_extras;
-    let fix_px = |dst: &mut [f32; 4], src: [f32; 4]| { dst[0] = expected_drawn_x(src[0], ddx, s, false); dst[2] = expected_drawn_x(src[2], ddx, s, false); };
-    let fix_pt = |dst: &mut [f32; 4], src: [f32; 4]| { dst[0] = grid(src[0] + ddx, s); dst[2] = grid(src[2] + ddx, s); };
-    let rg = |a: [u32; 2]| a[0] as usize..a[1] as usize;
-    for ((_, dst), &(_, src)) in rt.hit.hits[bases[1]..].iter_mut().zip(&rt.paint.keep.hits[rg(r.hits(ex))]) { fix_px(dst, src); }
+/// Reconstructs exact `[x0, x1]` hit bounds matching `build.rs:366-373` + `register_node_hits`
+/// bit-for-bit at non-power-of-two DPI scales (preserving `x0 + grid(local.w, s)` right-edge bits).
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub(super) fn node_hit_x_bounds(
+    tree: &types::TreeState, paint: &state::PaintState, scene: &Scene,
+    id: NodeId, root_i: usize, outer_clip: [f32; 4], s: f32, for_hit: bool,
+) -> Option<[f32; 2]> {
+    let &idx = tree.node_index.get(&id)?;
+    let (n, h, p) = (&tree.nodes[idx], paint.inh_scratch[idx], scene.presented(id)?);
+    let (rect_pt, _) = offscreen_node_rect_px(&p, n, h.dx, h.dy, s);
+    let (mut x0, mut x1) = if for_hit { ((rect_pt[0] * s) / s, (rect_pt[2] * s) / s) } else { (rect_pt[0], rect_pt[2]) };
+    if let Some(pr) = n.parent() {
+        let c = if idx == root_i { outer_clip } else { paint.inh_clip_of(&paint.inh_scratch[pr]) };
+        (x0, x1) = (x0.max(c[0] / s), x1.min(c[2] / s));
+    }
+    Some([x0, x1])
+}
+
+#[inline]
+fn recompute_non_pow2_hits(rt: &mut RuntimeCore, root_i: usize, outer_clip: [f32; 4], bases: KeepBases, s: f32) {
+    let (tree, paint, scene) = (&rt.tree, &rt.paint, &rt.scene);
+    for (id, rect) in &mut rt.hit.hits[bases[1]..] {
+        if let Some([x0, x1]) = node_hit_x_bounds(tree, paint, scene, *id, root_i, outer_clip, s, true) { (rect[0], rect[2]) = (x0, x1); }
+    }
     rt.hit.sync_recorded_packed_hit_rects_from(bases[1]);
-    for ((_, dst), &(_, src)) in rt.hit.wheel_hits[bases[2]..].iter_mut().zip(&rt.paint.keep.wheel[rg(r.wheel(ex))]) { fix_pt(dst, src); }
-    for (dst, &src) in rt.hit.overlay_hits[bases[3]..].iter_mut().zip(&rt.paint.keep.overlay[rg(r.overlay(ex))]) { fix_px(dst, src); }
-    for ((_, dst, _, _), &(_, src, _, _)) in rt.hit.help_hits[bases[4]..].iter_mut().zip(&rt.paint.keep.help[rg(r.help(ex))]) { fix_pt(dst, src); }
-    for ((_, dst, _), &(_, src, _)) in rt.hit.drop_hits[bases[5]..].iter_mut().zip(&rt.paint.keep.drop[rg(r.drop_hits(ex))]) { fix_pt(dst, src); }
+    for (id, rect) in &mut rt.hit.wheel_hits[bases[2]..] {
+        if let Some([x0, x1]) = node_hit_x_bounds(tree, paint, scene, *id, root_i, outer_clip, s, false) { (rect[0], rect[2]) = (x0, x1); }
+    }
+    for (id, rect, _, _) in &mut rt.hit.help_hits[bases[4]..] {
+        if let Some([x0, x1]) = node_hit_x_bounds(tree, paint, scene, *id, root_i, outer_clip, s, false) { (rect[0], rect[2]) = (x0, x1); }
+    }
+    for (id, rect, _) in &mut rt.hit.drop_hits[bases[5]..] {
+        if let Some([x0, x1]) = node_hit_x_bounds(tree, paint, scene, *id, root_i, outer_clip, s, false) { (rect[0], rect[2]) = (x0, x1); }
+    }
 }
 
 impl RuntimeCore {
@@ -439,7 +464,6 @@ impl RuntimeCore {
         let (r, bases) = self.begin_kept_copy(o);
         if sp.mode == shift::ShiftMode::Visible {
             shift::copy_kept_visible(self, r, bases, glyph_count, Some(&sp));
-            if !pow2 && (r.range_mask & RANGE_HIT_ANY) != 0 { requantize_non_pow2_hits(self, r, bases, sp.ddx, s); }
             if (sp.flags & shift::HAS_OUTLINE_GLYPH) != 0 {
                 for j in i..end { if self.tree.nodes[j].text().is_some() { self.text.keep_outline_moving(self.tree.nodes[j].id.0); } }
                 self.paint.keep.has_outlines = true;
@@ -515,6 +539,9 @@ impl RuntimeCore {
             if has_sticky { self.scroll.sticky_frame.copy_shifted_one(idx, old_idx, &self.paint.keep.sticky_frame, sp.ddx, 0.0, &mut last_sticky); }
             if idx + 1 < end && self.tree.nodes[idx + 1].parent() == Some(idx) { stack[depth] = (idx, new_sp, steps); depth += 1; }
         }
+        if sp.mode == shift::ShiftMode::Visible && !pow2 && (r.range_mask & RANGE_HIT_ANY) != 0 {
+            recompute_non_pow2_hits(self, i, sp.outer_clip, bases, s);
+        }
         let (root_up, k) = (self.tree.nodes[i].parent().map_or(0, |pr| (i - pr) as u32), &mut self.paint.keep);
         let deltas = reclip::RebaseDeltas::new(r.inst[0], r.extra_starts(&k.prev_rec_extras), bases, o, i);
         for d in 0..len {
@@ -550,7 +577,7 @@ pub(super) fn check_layout_shifted(rt: &mut RuntimeCore, r: usize, o: usize, pla
         { if rg[0] != rg[1] { differ.push(name); } }
     } else {
         if !rt.instances_match_layout_shift(o, len, now, was, &sp) { differ.push("instances"); }
-        rt.check_layout_shifted_hits(now, was, sp.ddx, s, pow2, &mut differ);
+        rt.check_layout_shifted_hits(r, now, was, sp.ddx, sp.outer_clip, s, pow2, &mut differ);
     }
     if (0..len).any(|d| { let od = k.drawn[o + d]; rt.paint.drawn[r + d].map(f32::to_bits) != [expected_drawn_x(od[0], sp.ddx, s, pow2), od[1], od[2], od[3]].map(f32::to_bits) })
         || !rt.paint.kept_drawn_scale_eq(r, o, len) || !rt.paint.kept_seen_eq(r, o, len) { differ.push("drawn rects"); }

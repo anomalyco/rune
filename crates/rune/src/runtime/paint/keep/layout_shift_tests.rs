@@ -116,7 +116,7 @@ fn panel_markdown_view(s: &PanelState, _: &mut Cx<PanelState>) -> El {
         col()
             .key("md-header")
             .w(640.0)
-            .p(12.0)
+            .px(12.0).py(12.0)
             .radius(8.0)
             .fill(rgb(0.16, 0.19, 0.24))
             .border(1.0, rgb(0.28, 0.32, 0.40))
@@ -141,7 +141,7 @@ fn panel_markdown_view(s: &PanelState, _: &mut Cx<PanelState>) -> El {
             col()
                 .key(format!("md-para-{p}"))
                 .w(640.0)
-                .p(10.0)
+                .px(10.0).py(10.0)
                 .radius(6.0)
                 .fill(rgb(0.13, 0.15, 0.19))
                 .child(
@@ -171,7 +171,7 @@ fn panel_markdown_view(s: &PanelState, _: &mut Cx<PanelState>) -> El {
                 .key("preview-pane")
                 .w(680.0)
                 .h(700.0)
-                .p(20.0)
+                .px(20.0).py(20.0)
                 .motion(Spring::new(0.42, 0.0))
                 .fill(rgb(0.10, 0.11, 0.14))
                 .child(doc),
@@ -241,7 +241,7 @@ fn splitter_view(s: &SplitState, _: &mut Cx<SplitState>) -> El {
                 col()
                     .key(format!("split-card-{c}"))
                     .w(480.0)
-                    .p(12.0)
+                    .px(12.0).py(12.0)
                     .radius(6.0)
                     .fill(rgb(0.18, 0.21, 0.27))
                     .border(1.0, rgb(0.30, 0.34, 0.42))
@@ -258,7 +258,7 @@ fn splitter_view(s: &SplitState, _: &mut Cx<SplitState>) -> El {
         .key("split-right")
         .w(520.0)
         .h(480.0)
-        .p(16.0)
+        .px(16.0).py(16.0)
         .motion(spr)
         .motion_snaps()
         .fill(rgb(0.11, 0.13, 0.17))
@@ -330,14 +330,14 @@ fn long_glide_view(s: &LongGlideState, _: &mut Cx<LongGlideState>) -> El {
                 .key("carrier")
                 .w(420.0)
                 .h(260.0)
-                .p(16.0)
+                .px(16.0).py(16.0)
                 .motion(spr)
                 .fill(rgb(0.14, 0.16, 0.20))
                 .child(
                     col()
                         .key("framed-parent")
                         .size(200.0, 120.0)
-                        .p(20.0)
+                        .px(20.0).py(20.0)
                         .radius(8.0)
                         .fill(rgb(0.20, 0.25, 0.34))
                         .border(1.0, rgb(0.36, 0.42, 0.54))
@@ -411,7 +411,7 @@ fn suite4_fail_closed_subpixel_atlas_and_fractional_target() {
                     .key("a-pane")
                     .w(420.0)
                     .h(160.0)
-                    .p(12.0)
+                    .px(12.0).py(12.0)
                     .motion(spr)
                     .fill(rgb(0.12, 0.14, 0.18))
                     .child(
@@ -463,7 +463,7 @@ fn suite4_fail_closed_subpixel_atlas_and_fractional_target() {
                     .key("f-pane")
                     .w(400.0)
                     .h(200.0)
-                    .p(12.0)
+                    .px(12.0).py(12.0)
                     .motion(spr)
                     .fill(rgb(0.14, 0.16, 0.20))
                     .child(
@@ -544,7 +544,7 @@ fn suite4_fail_closed_offcenter_snap_parent_and_press_fill_release() {
             .w(400.0)
             .h(120.0)
             .child(el().key("p-pad").w(s.shift_x).h(120.0).motion(Spring::NONE))
-            .child(col().key("p-wrap").w(200.0).h(120.0).p(10.0).motion(Spring::NONE).child(btn))
+            .child(col().key("p-wrap").w(200.0).h(120.0).px(10.0).py(10.0).motion(Spring::NONE).child(btn))
     }
     let mut pr_rts = make_triple(
         LongGlideState { shift_x: 20.0 },
@@ -610,7 +610,7 @@ fn suite4_fail_closed_clips_fades_rounded_offscreen_and_concurrent_child_spring(
                             .key("s-track")
                             .w(600.0)
                             .h(180.0)
-                            .p(16.0)
+                            .px(16.0).py(16.0)
                             .motion(spr)
                             .child(
                                 col()
@@ -661,7 +661,7 @@ fn suite4_fail_closed_clips_fades_rounded_offscreen_and_concurrent_child_spring(
                             .key("c-track")
                             .w(900.0)
                             .h(400.0)
-                            .p(32.0)
+                            .px(32.0).py(32.0)
                             .gap(16.0)
                             .motion(spr)
                             .child(
@@ -721,7 +721,7 @@ fn suite4_fail_closed_clips_fades_rounded_offscreen_and_concurrent_child_spring(
                     .key("m-pane")
                     .w(480.0)
                     .h(400.0)
-                    .p(16.0)
+                    .px(16.0).py(16.0)
                     .gap(12.0)
                     .motion(spr)
                     .fill(rgb(0.11, 0.13, 0.16))
@@ -779,4 +779,46 @@ fn suite4_fail_closed_clips_fades_rounded_offscreen_and_concurrent_child_spring(
         conc_rts[1].paint.keep.stats.shifted_hits > 0,
         "suite4e: sibling cards must still reuse via layout_shift while anim-child runs its own spring"
     );
+}
+
+#[test]
+fn suite4_non_pow2_hit_right_edge_bit_exact_1_5x() {
+    // 1.5x scale, 140 pt button moving from 181 px (120.666664 pt) to 193 px (128.666672 pt):
+    // fresh `build.rs:370` computes `x0 + grid(140.0, 1.5) = 268.666687 (0x43865556)`, whereas
+    // independently requantizing `old_x1` drifts by 1 ULP to `0x43865555`.
+    fn btn_view(s: &LongGlideState, _: &mut Cx<LongGlideState>) -> El {
+        let btn = crate::memo("btn-140", (), || {
+            el().key("btn-140")
+                .size(140.0, 32.0)
+                .fill(rgb(0.22, 0.46, 0.86))
+                .on_press(|_: &mut LongGlideState| {})
+        });
+        row()
+            .w(600.0)
+            .h(200.0)
+            .child(el().key("b-pad").w(s.shift_x).h(200.0).motion(Spring::NONE))
+            .child(btn)
+    }
+    let mut rts = make_triple(
+        LongGlideState { shift_x: 181.0 / 1.5 },
+        btn_view,
+        (600.0, 200.0),
+        1.5,
+        false,
+    );
+    for r in &mut rts {
+        r.update(|s, _| s.shift_x = 193.0 / 1.5);
+    }
+    step_triple(&mut rts, 1.0 / 60.0);
+    assert_triple_parity(&rts, "suite4-1.5x-140pt-hit-right-edge");
+    assert!(
+        rts[1].paint.keep.stats.shifted_hits > 0,
+        "1.5x 140pt button integer-pixel move (181px -> 193px) must reuse via layout_shift"
+    );
+    let btn_idx = node_idx(&rts[1], "btn-140");
+    let btn_id = rts[1].tree.nodes[btn_idx].id;
+    let copied_rect = rts[1].hit.hits.iter().find(|&&(id, _)| id == btn_id).expect("copied hit").1;
+    let fresh_rect = rts[2].hit.hits.iter().find(|&&(id, _)| id == btn_id).expect("fresh hit").1;
+    assert_eq!(copied_rect[2].to_bits(), 0x4386_5556, "copied right edge must be exact 0x43865556");
+    assert_eq!(fresh_rect[2].to_bits(), 0x4386_5556, "fresh right edge must be exact 0x43865556");
 }
