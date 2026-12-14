@@ -217,7 +217,10 @@ impl RuntimeCore {
             if h.just_finished_give || self.fold_header_giving(&h.path) {
                 return Some(st.laid().unwrap_or(st.max));
             }
-            if !(h.just_finished_shut_frames > 0 || self.fold_header_shut(&h.path)) {
+            if !(h.just_finished_shut_frames > 0
+                || self.fold_header_shut(&h.path)
+                || self.fold_hold_spine_moving(&h.path, vp))
+            {
                 continue;
             }
             let Some(hi) = self.live_index(&h.path) else { continue };

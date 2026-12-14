@@ -222,3 +222,67 @@ fn layer_settled_steady_and_hash_track_motion_easing_and_layer_fields() {
     assert!(!g.layer_settled(l1) && !g.layer_steady(l1));
     assert!(g.layer_settled(l2) && g.layer_steady(l2));
 }
+
+#[test]
+fn preview_kept_x_glide_matches_glide_when_from_ne_to_and_rejects_diverging_spans() {
+    let (size, m_rest) = ([800.0, 600.0], [10.25, 20.0, 110.25, 60.0]);
+    let mut g = Glides::default();
+
+    // Constant-width horizontal translation with g.from != g.to (from = +0.25, to = -0.25).
+    let id = NodeId(70);
+    let prev_by = [4.5, 0.0, 4.5, 0.0];
+    let prev_r = [14.75, 20.0, 114.75, 60.0];
+    let cur_by = [3.375, 0.0, 3.375, 0.0];
+    let cur_r = [13.625, 20.0, 113.625, 60.0];
+    g.begin_frame(0.0, size);
+    let (prev_out, _) = g.glide(id, Motion { by: prev_by, rest: m_rest, k: 1.0 }, prev_r, RigidSnap::rigid_only([0.0; 2]), None);
+    let rec = g.glides[&id];
+    assert_ne!(rec.from[0].to_bits(), rec.to[0].to_bits(), "test requires g.from[0] != g.to[0]");
+    assert_ne!(rec.from[2].to_bits(), rec.to[2].to_bits(), "test requires g.from[2] != g.to[2]");
+
+    g.begin_frame(1.0 / 60.0, size);
+    let pv = g
+        .preview_kept_x_glide(
+            id,
+            m_rest,
+            [cur_r[0], cur_r[2]],
+            [prev_r[0], prev_r[2]],
+            [cur_by[0], cur_by[2]],
+            [prev_by[0], prev_by[2]],
+            0.0,
+            0.0,
+            None,
+            false,
+        )
+        .expect("constant-width horizontal glide with g.from != g.to should preview");
+    let (fresh_out, fresh_parent) = g.glide(id, Motion { by: cur_by, rest: m_rest, k: 1.0 }, cur_r, RigidSnap::rigid_only([0.0; 2]), None);
+    assert_eq!(pv.prev_out_x.map(f32::to_bits), [prev_out[0].to_bits(), prev_out[2].to_bits()]);
+    assert_eq!(pv.out_x.map(f32::to_bits), [fresh_out[0].to_bits(), fresh_out[2].to_bits()]);
+    assert_eq!(pv.left.map(f32::to_bits), fresh_parent.left.map(f32::to_bits));
+
+    // Diverging horizontal edge spans (span[0] = 4.5 != span[2] = 9.5) must fail closed.
+    let id_div = NodeId(71);
+    let div_prev_by = [4.5, 0.0, 9.5, 0.0];
+    let div_prev_r = [14.75, 20.0, 119.75, 60.0];
+    let div_cur_by = [2.25, 0.0, 7.25, 0.0];
+    let div_cur_r = [12.5, 20.0, 117.5, 60.0];
+    g.begin_frame(2.0 / 60.0, size);
+    g.glide(id_div, Motion { by: div_prev_by, rest: m_rest, k: 1.0 }, div_prev_r, RigidSnap::rigid_only([0.0; 2]), None);
+    g.begin_frame(3.0 / 60.0, size);
+    assert!(
+        g.preview_kept_x_glide(
+            id_div,
+            m_rest,
+            [div_cur_r[0], div_cur_r[2]],
+            [div_prev_r[0], div_prev_r[2]],
+            [div_cur_by[0], div_cur_by[2]],
+            [div_prev_by[0], div_prev_by[2]],
+            0.0,
+            0.0,
+            None,
+            false,
+        )
+        .is_none(),
+        "diverging horizontal glide spans must fail closed"
+    );
+}

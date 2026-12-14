@@ -259,9 +259,10 @@ impl Glides {
             if tr.phase[a] == RigidPhase::Rest
                 && delta <= RIGID_EPS
                 && tr.corr[a].abs() < RIGID_EPS
+                && !moving_hint[a]
             {
                 tr.corr[a] = rc;
-                if was_snapped[a] && !moving_hint[a] && a == 1 {
+                if was_snapped[a] && a == 1 {
                     tr.snapped_y_frame = Some(frame);
                     self.snapped_y_this_frame = true;
                 }
