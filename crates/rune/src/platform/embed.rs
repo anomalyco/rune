@@ -684,3 +684,6 @@ mod desktop;
 #[cfg(all(test, target_os = "macos"))]
 #[path = "embed_tests.rs"]
 mod tests;
+
+#[cfg(all(test, target_os = "macos"))]
+mod framebuffer_tests;

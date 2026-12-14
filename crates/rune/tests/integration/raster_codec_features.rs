@@ -38,9 +38,13 @@ fn raster_codec_features_are_default_on_and_opt_out_cleanly_across_manifests() {
 
     assert!(
         rune_manifest.contains(
-            r#"png = ["rune-image/png", "rune-text/png", "rune-transfer/png", "dep:image", "dep:png"]"#
+            r#"png = ["rune-image/png", "rune-text/png", "rune-transfer/png", "dep:png"]"#
         ),
-        "rune `png` feature must forward to rune-image, rune-text, rune-transfer, and optional image/png"
+        "rune `png` feature must forward to rune-image, rune-text, rune-transfer, and optional dep:png"
+    );
+    assert!(
+        !rune_manifest.contains("dep:image"),
+        "rune manifest must not reintroduce optional dep:image"
     );
     for feat in ["jpeg", "gif", "webp", "bmp", "ico", "icc"] {
         assert!(

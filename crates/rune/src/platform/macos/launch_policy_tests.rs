@@ -246,7 +246,7 @@ fn vendored_winit_macos_view_defers_input_context_and_patch_is_synced() {
     .replace("\r\n", "\n");
 
     assert!(
-        view.contains("#[method_id(inputContext)]"),
+        view.contains("#[unsafe(method_id(inputContext))]"),
         "WinitView must override -[NSView inputContext] so AppKit does not eagerly create NSTextInputContext at window creation",
     );
     assert!(
@@ -279,7 +279,7 @@ fn vendored_winit_macos_view_defers_input_context_and_patch_is_synced() {
     ))
     .expect("read vendor/winit.patch");
     for needle in [
-        "+        #[method_id(inputContext)]",
+        "+        #[unsafe(method_id(inputContext))]",
         "+            if self.is_ime_enabled() {",
         "+        let Some(window) = NSView::window(self) else {",
         "+pub(crate) struct LazyInputContext {",

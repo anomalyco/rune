@@ -736,6 +736,9 @@ fn gpu_reused_atlas_slot_is_transparent_until_uploaded() {
     rt.settle_all();
     rt.frame(1.0 / 60.0);
     rt.core_mut().images.rest();
+    if let Some(serial) = rt.core_mut().images.seal_page_free_serial(0) {
+        rt.core_mut().images.advance_page_retired_serial(0, serial);
+    }
 
     // Frame 3: place `blue` (settling enter fade) reusing `green`'s freed atlas slot on page 0.
     rt.state.slot = Some(blue);
