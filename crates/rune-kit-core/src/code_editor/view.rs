@@ -30,6 +30,20 @@ macro_rules! with_some {
     };
 }
 
+/// `\n` bytes in `s`, counted eight bytes at a time via carry-free MSB-masked SWAR.
+#[inline]
+pub(super) fn count_newlines(s: &[u8]) -> usize {
+    let (chunks, rem) = s.as_chunks::<8>();
+    let mut n = 0usize;
+    for &c in chunks {
+        let xor = u64::from_le_bytes(c) ^ 0x0a0a_0a0a_0a0a_0a0a;
+        let eq_lo = (xor & 0x7f7f_7f7f_7f7f_7f7f).wrapping_add(0x7f7f_7f7f_7f7f_7f7f);
+        let eq = !(eq_lo | xor | 0x7f7f_7f7f_7f7f_7f7f);
+        n += eq.count_ones() as usize;
+    }
+    n + rem.iter().filter(|&&b| b == b'\n').count()
+}
+
 /// Borrows `edit.text` zero-copy when no display transforms, IME preedit, or secure masking are
 /// active, and computes the caret's byte offset in the resulting display text.
 pub(super) fn display_text_and_caret(edit: &TextEdit) -> (Cow<'_, str>, usize) {
@@ -109,7 +123,7 @@ impl CodeEditor {
         let plan = if has_plan {
             let (display_text, line_count, active_line) = if has_folds {
                 let focus_clamped = edit.focus.min(edit.text.len());
-                let active_src = edit.text.as_bytes()[..focus_clamped].iter().filter(|&&b| b == b'\n').count();
+                let active_src = count_newlines(&edit.text.as_bytes()[..focus_clamped]);
                 let display_text = if !edit.has_display_transforms() && edit.preedit().is_none() && !edit.is_masked() {
                     match &fold_byte_map {
                         Some(bm) => bm.display_text(&edit.text),
@@ -127,8 +141,8 @@ impl CodeEditor {
                 let (display_text, display_caret) = display_text_and_caret(&edit);
                 let bytes = display_text.as_bytes();
                 let caret_clamped = display_caret.min(bytes.len());
-                let active_line = bytes[..caret_clamped].iter().filter(|&&b| b == b'\n').count();
-                let tail_newlines = bytes[caret_clamped..].iter().filter(|&&b| b == b'\n').count();
+                let active_line = count_newlines(&bytes[..caret_clamped]);
+                let tail_newlines = count_newlines(&bytes[caret_clamped..]);
                 (display_text, active_line + tail_newlines + 1, active_line)
             };
             let wrap_width = resolve_wrap(line_count);
@@ -297,15 +311,17 @@ impl CodeEditor {
                     {
                         return true;
                     }
-                    // `(text_fingerprint, selection)` before the key, and whether it was handled.
-                    let Some(((before_fp, before_sel), true)) = lens.try_call(s.reborrow()).map(|e| {
-                        let before = (e.text_fingerprint(), (e.anchor, e.focus));
+                    // `(content_revision, selection)` before the key, and whether it was handled.
+                    // `handle_code_key` mutates only through `TextEdit` editing methods, so
+                    // `content_revision()` detects text changes in O(1) without hashing the doc.
+                    let Some(((before_rev, before_sel), true)) = lens.try_call(s.reborrow()).map(|e| {
+                        let before = (e.content_revision(), (e.anchor, e.focus));
                         (before, handle_code_key(e, ev, edit_opts))
                     }) else {
                         return false;
                     };
                     let (text_changed, sel_changed) = lens.try_call(s.reborrow()).map_or((false, false), |e| {
-                        (e.text_fingerprint() != before_fp, (e.anchor, e.focus) != before_sel)
+                        (e.content_revision() != before_rev, (e.anchor, e.focus) != before_sel)
                     });
                     if text_changed && let Some(f) = &change_for_key {
                         f.call(s.reborrow(), tx);

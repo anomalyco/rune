@@ -151,6 +151,16 @@ impl RuntimeCore {
             !self.scene.exiting().is_empty(),
         );
         scratch.released_layouts.clear();
+        recycle_replaced_inputs(
+            &mut old_nodes,
+            old_present_len,
+            &nodes,
+            present_len,
+            &self.tree.node_index,
+            &scratch.prev_summary.flags.inputs,
+            &next_summary.flags.inputs,
+            prev_summary_valid,
+        );
         if !any_gone {
             self.tree.exit_slots.clear();
             old_nodes =
@@ -362,5 +372,88 @@ impl RuntimeCore {
             modal_cb |= self.sync_modals(app);
         }
         modal_cb || step_cb || follows_cb || self.kbd.focus_request.is_some()
+    }
+}
+
+/// Recycles retired non-secure `Box<InputSpec>` allocations (carrying pre-allocated `String`
+/// capacity) for text fields that stay mounted as plain non-secure inputs, while guaranteeing that
+/// secure, inherited-secure, transitioning-to-secure, exiting, and unmounted fields drop normally
+/// so `TextEdit::drop` zeroizes their buffers immediately.
+#[allow(clippy::too_many_arguments)]
+fn recycle_replaced_inputs(
+    old_nodes: &mut [Node],
+    old_present_len: usize,
+    nodes: &[Node],
+    present_len: usize,
+    node_index: &NodeIndex,
+    prev_inputs: &[usize],
+    next_inputs: &[usize],
+    prev_summary_valid: bool,
+) {
+    let old_present_len = old_present_len.min(old_nodes.len());
+    if old_present_len == 0 || (prev_summary_valid && prev_inputs.is_empty()) {
+        return;
+    }
+    let handle = |old: &mut Node| {
+        if old.is_moved_stub() {
+            return;
+        }
+        let Some(old_inp) = old.input.as_deref() else {
+            return;
+        };
+        let model_id = old_inp.edit.model_id();
+        if old.is_secure() || old.in_secure() || old_inp.edit.is_secure() {
+            crate::el::InputSpec::evict_model_from_pool(model_id);
+            return;
+        }
+        let mut found_live = false;
+        let mut any_live_secure = false;
+        for &ni in next_inputs {
+            let Some(new_node) = nodes.get(ni).filter(|_| ni < present_len) else {
+                continue;
+            };
+            let Some(new_inp) = new_node.input.as_deref() else {
+                continue;
+            };
+            if new_inp.edit.model_id() != model_id {
+                continue;
+            }
+            found_live = true;
+            if new_node.is_secure()
+                || new_node.in_secure()
+                || new_inp.edit.is_secure()
+                || std::iter::successors(new_node.parent(), |&p| nodes[p].parent())
+                    .any(|k| nodes[k].is_secure() || nodes[k].in_secure())
+            {
+                any_live_secure = true;
+                break;
+            }
+        }
+        if !found_live || any_live_secure {
+            crate::el::InputSpec::evict_model_from_pool(model_id);
+            return;
+        }
+        if !node_index.get(&old.id).is_some_and(|&ni| ni < present_len) {
+            return;
+        }
+        if let Some(boxed) = old
+            .cold
+            .get_mut_if_some()
+            .and_then(|c| c.rare.get_mut_if_some())
+            .and_then(|r| r.input.take())
+        {
+            crate::el::InputSpec::recycle_box(model_id, boxed);
+        }
+    };
+    if prev_summary_valid {
+        for &oi in prev_inputs {
+            if let Some(old) = old_nodes.get_mut(oi).filter(|_| oi < old_present_len) {
+                handle(old);
+            }
+        }
+    } else {
+        for old in &mut old_nodes[..old_present_len] {
+            handle(old);
+        }
     }
 }

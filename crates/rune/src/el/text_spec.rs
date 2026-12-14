@@ -287,7 +287,9 @@ impl TextSpec {
     /// Borrowed read-only layout inputs resolving plain input content against `input`.
     pub(crate) fn as_text_input_with<'a>(&'a self, input: Option<&'a crate::el::InputSpec>, scale: f32) -> crate::text::TextInput<'a> {
         let single_line = input.is_some_and(|i| i.single_line);
-        let mut out = self.as_text_input_for(self.display_str(input), scale, input.is_some() && !single_line);
+        let content = self.display_str(input);
+        let shape_key = self.shape_key_with(input, content, scale);
+        let mut out = self.as_text_input_with_key(content, shape_key, input.is_some() && !single_line);
         if single_line { out.by_paragraph = false; }
         out.masked_display = match input {
             Some(inp) => inp.edit.is_masked(),
@@ -358,8 +360,42 @@ impl TextSpec {
 
     /// Like [`Self::key_shape`], resolving plain input content against `input`.
     pub(crate) fn key_shape_with(&mut self, input: Option<&crate::el::InputSpec>, scale: f32) {
-        let next = (!self.redacted).then(|| (scale.to_bits(), self.fresh_shape_key_for(self.display_str(input), scale)));
-        self.set_shape(next);
+        if self.redacted {
+            self.clear_shape();
+            return;
+        }
+        let content = self.display_str(input);
+        let key = if self.is_input_plain_content()
+            && let Some(inp) = input
+            && !inp.single_line
+            && let Some(text_hash) = inp.edit.certified_text_hash()
+            && self.by_paragraph_for(content, true)
+            && content.contains('\n')
+        {
+            let key = self.para_input_shape_key(content, text_hash, scale);
+            crate::text::ParagraphLayout::certify_edit_hint_shape(
+                inp.edit.text.as_ptr().addr(),
+                inp.edit.text.len(),
+                text_hash,
+                key,
+            );
+            key
+        } else {
+            let key = self.fresh_shape_key_for(content, scale);
+            if self.is_input_plain_content()
+                && let Some(inp) = input
+                && let Some(text_hash) = inp.edit.certified_text_hash()
+            {
+                crate::text::ParagraphLayout::certify_edit_hint_shape(
+                    inp.edit.text.as_ptr().addr(),
+                    inp.edit.text.len(),
+                    text_hash,
+                    key,
+                );
+            }
+            key
+        };
+        self.set_shape(Some((scale.to_bits(), key)));
     }
 
     /// The key [`Self::key_shape`] kept at `scale`.
@@ -370,8 +406,29 @@ impl TextSpec {
 
     /// The key [`Self::key_shape_with`] kept at `scale`, checked against `content` in debug builds.
     pub(crate) fn shape_key_for(&self, content: &str, scale: f32) -> Option<u64> {
+        self.shape_key_with(None, content, scale)
+    }
+
+    /// Like [`Self::shape_key_for`], allowing the certified multi-paragraph input fast-path key.
+    #[cfg_attr(not(debug_assertions), allow(unused_variables))]
+    pub(crate) fn shape_key_with(
+        &self,
+        input: Option<&crate::el::InputSpec>,
+        content: &str,
+        scale: f32,
+    ) -> Option<u64> {
         let (_, key) = self.shape().filter(|s| s.0 == scale.to_bits())?;
-        debug_assert_eq!(key, self.fresh_shape_key_for(content, scale), "a text changed after its shape key was taken");
+        #[cfg(debug_assertions)]
+        {
+            let fast_ok = input.is_none_or(|i| !i.single_line)
+                && self.by_paragraph_for(content, true)
+                && content.contains('\n')
+                && key == self.para_input_shape_key(content, crate::edit::TextEdit::hash_bytes(content.as_bytes()), scale);
+            debug_assert!(
+                fast_ok || key == self.fresh_shape_key_for(content, scale),
+                "a text changed after its shape key was taken",
+            );
+        }
         Some(key)
     }
 
@@ -388,6 +445,19 @@ impl TextSpec {
     /// [`crate::text::shape_key`] of `content` with this text's style and attributes.
     pub(crate) fn fresh_shape_key_for(&self, content: &str, scale: f32) -> u64 {
         let key = crate::text::shape_key(content, if self.spans.proof().is_paint_only() { &[] } else { &self.spans }, self.style, scale, self.wrap_anywhere(), &self.cold.pills);
+        self.mix_shape_attrs(key, content)
+    }
+
+    fn para_input_shape_key(&self, content: &str, text_hash: u64, scale: f32) -> u64 {
+        let style_key = crate::text::shape_key("", if self.spans.proof().is_paint_only() { &[] } else { &self.spans }, self.style, scale, self.wrap_anywhere(), &self.cold.pills);
+        let key = style_key.rotate_left(13)
+            ^ text_hash.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            ^ (content.len() as u64).wrapping_mul(0x517c_c1b7_2722_0a95)
+            ^ 0x7061_7261_696e_7075;
+        self.mix_shape_attrs(key, content)
+    }
+
+    fn mix_shape_attrs(&self, key: u64, content: &str) -> u64 {
         let key = crate::text::mix_span_boxes(key, &self.cold.span_boxes);
         let key = crate::text::mix_inline_boxes(key, &self.cold.inline_boxes);
         let key = crate::text::mix_line_widgets(key, &self.cold.line_widgets);
