@@ -8,6 +8,7 @@
 
 mod bounds;
 mod decode;
+mod gain;
 mod player;
 mod trim;
 

@@ -1,6 +1,7 @@
 //! [`AudioClipPlayer`]: gapless, sample-accurate decoded-clip player layered on [`AudioOutput`].
 
-use super::bounds::PlaybackCursor;
+use super::bounds::{MAX_RATE, MIN_RATE, PlaybackCursor};
+use super::gain::DEFAULT_DECLICK_RAMP;
 use super::{AudioClip, AudioClipError, AudioLoopBounds};
 use crate::audio::{
     AudioBackend, AudioEvent, AudioOutput, AudioOutputError, AudioOutputSpec, AudioOutputState,
@@ -48,6 +49,9 @@ impl fmt::Debug for AudioClipPlayer {
             .field("sample_rate", &self.clip.sample_rate())
             .field("channels", &self.clip.channels())
             .field("total_frames", &self.clip.total_frames())
+            .field("rate", &cur.rate())
+            .field("volume", &cur.volume())
+            .field("muted", &cur.muted())
             .field("looping", &cur.looping())
             .field("playable_range", &cur.resolved().playable_range())
             .field("loop_range", &cur.resolved().loop_range())
@@ -121,17 +125,22 @@ impl AudioClipPlayer {
         spec: AudioOutputSpec,
         open_fn: impl FnOnce(AudioOutputSpec) -> Result<AudioOutput, AudioOutputError>,
     ) -> Result<Self, AudioOutputError> {
-        let cursor = Arc::new(Mutex::new(PlaybackCursor::new(
+        let (initial_volume, initial_muted) = spec.configured_gain();
+        let cursor = Arc::new(Mutex::new(PlaybackCursor::with_gain(
             clip.total_frames(),
             clip.sample_rate(),
             clip.sample_rate(),
+            initial_volume,
+            initial_muted,
         )));
         let output_weak: Arc<OnceLock<Weak<worker::Shared>>> = Arc::new(OnceLock::new());
         let cb_weak = output_weak.clone();
         let cb_cursor = cursor.clone();
         let cb_clip = clip.clone();
 
-        let configured = spec.on_render(move |dst, info| {
+        // Keep the underlying pull `AudioOutput` at unity / unmuted so `AudioClipPlayer` owns
+        // click-free per-sample gain ramping inside its render cursor without double-scaling.
+        let configured = spec.volume(1.0).muted(false).on_render(move |dst, info| {
             let (rendered, reached_eof) = {
                 let mut cur = cb_cursor.lock().unwrap_or_else(PoisonError::into_inner);
                 cur.render(&cb_clip, dst, info)
@@ -330,24 +339,112 @@ impl AudioClipPlayer {
         self.cursor.lock().unwrap_or_else(PoisonError::into_inner).bounds()
     }
 
+    /// Sets the playback speed multiplier (`1.0` is normal speed, clamped to `0.01..=64.0`,
+    /// matching [`Player::set_rate`](crate::Player::set_rate)). Non-finite and non-positive
+    /// (`<= 0.0`) values are ignored.
+    ///
+    /// Live changes rebase seamlessly at the next unaccepted frame while preserving sub-frame
+    /// phase so there is no discontinuity or dropped sample. Calling `set_rate` while a
+    /// non-looping clip is draining its final device buffer restarts from the current heard frame
+    /// at the new speed.
+    pub fn set_rate(&self, rate: f32) {
+        if !rate.is_finite() || rate <= 0.0 {
+            return;
+        }
+        let clamped = rate.clamp(MIN_RATE, MAX_RATE);
+        let state = self.output.state();
+        let pos = self.output.position();
+        if matches!(state, AudioOutputState::Draining) {
+            let out_rate = self.output.sample_rate();
+            let restarted = {
+                let mut cur = self.cursor.lock().unwrap_or_else(PoisonError::into_inner);
+                if cur.rate() == clamped {
+                    return;
+                }
+                cur.reset_for_rate_while_draining(clamped, pos.heard_frames(), out_rate)
+            };
+            if restarted {
+                self.output.flush();
+                self.output.play();
+            }
+            return;
+        }
+        let mut cur = self.cursor.lock().unwrap_or_else(PoisonError::into_inner);
+        cur.rebase_rate(clamped, pos.accepted_frames(), pos.heard_frames());
+    }
+
+    /// Current playback speed multiplier (`1.0` by default, clamped to `0.01..=64.0`).
+    pub fn rate(&self) -> f32 {
+        self.cursor.lock().unwrap_or_else(PoisonError::into_inner).rate()
+    }
+
     /// Sets post-render linear volume gain in `0.0..=1.0`. Non-finite values are ignored.
+    ///
+    /// While playing, transitions ramp linearly over 5 ms to prevent audible clicks; while paused
+    /// or ended, the new gain snaps immediately so pre-[`play`](Self::play) configuration has no
+    /// unintended fade.
     pub fn set_volume(&self, volume: f32) {
-        self.output.set_volume(volume);
+        if !volume.is_finite() {
+            return;
+        }
+        let playing = self.output.is_playing();
+        let pos = self.output.position();
+        let out_rate = self.output.sample_rate();
+        let anchor = if playing { pos.accepted_frames() } else { pos.heard_frames() };
+        self.cursor.lock().unwrap_or_else(PoisonError::into_inner).set_volume(
+            volume,
+            anchor,
+            DEFAULT_DECLICK_RAMP,
+            out_rate,
+            !playing,
+        );
+    }
+
+    /// Sets post-render linear volume gain in `0.0..=1.0`, ramping linearly over `duration`.
+    /// Non-finite values are ignored; [`Duration::ZERO`] snaps immediately.
+    pub fn set_volume_ramped(&self, volume: f32, duration: Duration) {
+        if !volume.is_finite() {
+            return;
+        }
+        let playing = self.output.is_playing();
+        let pos = self.output.position();
+        let out_rate = self.output.sample_rate();
+        let anchor = if playing { pos.accepted_frames() } else { pos.heard_frames() };
+        self.cursor.lock().unwrap_or_else(PoisonError::into_inner).set_volume(
+            volume,
+            anchor,
+            duration,
+            out_rate,
+            false,
+        );
     }
 
     /// Current post-render linear volume gain in `0.0..=1.0`.
     pub fn volume(&self) -> f32 {
-        self.output.volume()
+        self.cursor.lock().unwrap_or_else(PoisonError::into_inner).volume()
     }
 
     /// Mutes or unmutes playback without pausing or losing position.
+    ///
+    /// While playing, transitions ramp linearly over 5 ms to prevent audible clicks; while paused
+    /// or ended, the mute state snaps immediately.
     pub fn set_muted(&self, muted: bool) {
-        self.output.set_muted(muted);
+        let playing = self.output.is_playing();
+        let pos = self.output.position();
+        let out_rate = self.output.sample_rate();
+        let anchor = if playing { pos.accepted_frames() } else { pos.heard_frames() };
+        self.cursor.lock().unwrap_or_else(PoisonError::into_inner).set_muted(
+            muted,
+            anchor,
+            DEFAULT_DECLICK_RAMP,
+            out_rate,
+            !playing,
+        );
     }
 
     /// Whether playback is currently muted.
     pub fn muted(&self) -> bool {
-        self.output.muted()
+        self.cursor.lock().unwrap_or_else(PoisonError::into_inner).muted()
     }
 
     /// Installs a waker notified when discrete [`AudioEvent`] transitions occur (such as
