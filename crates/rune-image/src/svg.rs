@@ -98,7 +98,7 @@ mod imp {
         use usvg::{ImageHrefResolver, ImageKind, Options};
         #[cfg(feature = "svg-text")]
         let sub_fonts = fonts.clone();
-        let mut opts = Options {
+        let opts = Options {
             max_depth: max_xml_depth as u32,
             image_href_resolver: ImageHrefResolver {
                 resolve_string: Box::new(|_, _| None),
@@ -165,9 +165,10 @@ mod imp {
             ..Options::default()
         };
         #[cfg(feature = "svg-text")]
-        if let Some(prepared) = fonts {
-            prepared.apply(&mut opts);
-        }
+        let opts = match fonts {
+            Some(prepared) => prepared.apply(opts),
+            None => opts,
+        };
         opts
     }
 

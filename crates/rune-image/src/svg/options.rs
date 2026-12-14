@@ -166,6 +166,14 @@ impl PreparedSvgFonts {
                     "SVG font data contains no valid font faces".into(),
                 ));
             }
+            for &id in &ids {
+                let valid = db.with_face_data(id, validate_sfnt_face).unwrap_or(false);
+                if !valid {
+                    return Err(ImageError(
+                        "SVG font data contains incomplete or malformed font tables".into(),
+                    ));
+                }
+            }
             if first_family.is_none() {
                 first_family = ids.iter().find_map(|&id| {
                     db.face(id)
@@ -192,10 +200,169 @@ impl PreparedSvgFonts {
     }
 
     /// Installs the isolated font database and default family name into `usvg::Options`.
-    pub(super) fn apply(&self, usvg_opts: &mut usvg::Options<'_>) {
+    pub(super) fn apply(&self, mut usvg_opts: usvg::Options<'static>) -> usvg::Options<'static> {
         usvg_opts.fontdb = Arc::clone(&self.db);
         if let Some(ref family) = self.fallback_family {
             usvg_opts.font_family = family.to_string();
         }
+        usvg_opts
     }
+}
+
+#[cfg(feature = "svg-text")]
+fn read_be_u16(data: &[u8], offset: usize) -> Option<u16> {
+    let end = offset.checked_add(2)?;
+    let bytes: [u8; 2] = data.get(offset..end)?.try_into().ok()?;
+    Some(u16::from_be_bytes(bytes))
+}
+
+#[cfg(feature = "svg-text")]
+fn read_be_u32(data: &[u8], offset: usize) -> Option<u32> {
+    let end = offset.checked_add(4)?;
+    let bytes: [u8; 4] = data.get(offset..end)?.try_into().ok()?;
+    Some(u32::from_be_bytes(bytes))
+}
+
+/// Validates that a loaded `fontdb` face has an in-bounds SFNT/TTC table directory plus valid
+/// `head`, `maxp` (`numGlyphs > 0`), `hhea`, `hmtx`, `cmap`, and glyph outline or bitmap/SVG
+/// tables (`glyf`+`loca`, `CFF `, `CFF2`, `SVG `, `CBDT`, `sbix`, `EBDT`).
+///
+/// `fontdb` itself only parses `name`, `OS/2`, and `post`, so header-only or truncated blobs
+/// with a `name` table would otherwise pass `load_font_source` and silently drop glyphs later.
+#[cfg(feature = "svg-text")]
+fn validate_sfnt_face(data: &[u8], face_index: u32) -> bool {
+    let sfnt_offset = if data.get(0..4) == Some(b"ttcf") {
+        let Some(version) = read_be_u32(data, 4) else {
+            return false;
+        };
+        if version != 0x0001_0000 && version != 0x0002_0000 {
+            return false;
+        }
+        let Some(num_fonts) = read_be_u32(data, 8) else {
+            return false;
+        };
+        if face_index >= num_fonts {
+            return false;
+        }
+        let Some(entry_off) = (face_index as usize)
+            .checked_mul(4)
+            .and_then(|n| 12usize.checked_add(n))
+        else {
+            return false;
+        };
+        let Some(off) = read_be_u32(data, entry_off) else {
+            return false;
+        };
+        off as usize
+    } else {
+        if face_index != 0 {
+            return false;
+        }
+        0usize
+    };
+
+    let Some(sfnt_ver) = sfnt_offset
+        .checked_add(4)
+        .and_then(|end| data.get(sfnt_offset..end))
+    else {
+        return false;
+    };
+    if !matches!(sfnt_ver, b"\x00\x01\x00\x00" | b"OTTO" | b"true" | b"typ1") {
+        return false;
+    }
+
+    let Some(num_tables) = read_be_u16(data, sfnt_offset + 4) else {
+        return false;
+    };
+    if num_tables == 0 {
+        return false;
+    }
+    let Some(dir_start) = sfnt_offset.checked_add(12) else {
+        return false;
+    };
+    let Some(dir_end) = dir_start.checked_add(usize::from(num_tables) * 16) else {
+        return false;
+    };
+    if dir_end > data.len() {
+        return false;
+    }
+
+    let mut has_head = false;
+    let mut has_maxp = false;
+    let mut has_hhea = false;
+    let mut has_hmtx = false;
+    let mut has_cmap = false;
+    let mut has_glyf = false;
+    let mut has_loca = false;
+    let mut has_other_glyphs = false;
+
+    for i in 0..usize::from(num_tables) {
+        let rec = dir_start + i * 16;
+        let tag = &data[rec..rec + 4];
+        let Some(offset) = read_be_u32(data, rec + 8) else {
+            return false;
+        };
+        let Some(length) = read_be_u32(data, rec + 12) else {
+            return false;
+        };
+        let Some(end) = (offset as usize).checked_add(length as usize) else {
+            return false;
+        };
+        if end > data.len() {
+            return false;
+        }
+        let table = &data[offset as usize..end];
+        match tag {
+            b"head" => {
+                if table.len() < 54 {
+                    return false;
+                }
+                let magic = read_be_u32(table, 12);
+                let upem = read_be_u16(table, 18);
+                if magic != Some(0x5F0F_3CF5) || !upem.is_some_and(|u| (16..=16384).contains(&u)) {
+                    return false;
+                }
+                has_head = true;
+            }
+            b"maxp" => {
+                if table.len() < 6 || read_be_u16(table, 4).unwrap_or(0) == 0 {
+                    return false;
+                }
+                has_maxp = true;
+            }
+            b"hhea" => {
+                if table.len() < 36 {
+                    return false;
+                }
+                has_hhea = true;
+            }
+            b"hmtx" => {
+                if table.len() < 4 {
+                    return false;
+                }
+                has_hmtx = true;
+            }
+            b"cmap" => {
+                if table.len() < 4 {
+                    return false;
+                }
+                has_cmap = true;
+            }
+            b"glyf" => has_glyf = !table.is_empty(),
+            b"loca" => has_loca = !table.is_empty(),
+            b"CFF " | b"CFF2" | b"SVG " | b"CBDT" | b"sbix" | b"EBDT" => {
+                if !table.is_empty() {
+                    has_other_glyphs = true;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    has_head
+        && has_maxp
+        && has_hhea
+        && has_hmtx
+        && has_cmap
+        && ((has_glyf && has_loca) || has_other_glyphs)
 }

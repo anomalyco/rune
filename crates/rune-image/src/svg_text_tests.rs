@@ -304,6 +304,48 @@ fn make_synthetic_ttf(family: &str, weight: u16, rect: (i16, i16, i16, i16)) -> 
     out
 }
 
+/// Builds a minimal SFNT blob containing ONLY a valid `name` table (enough for `fontdb`'s
+/// metadata parser, but missing `head`/`maxp`/`hhea`/`hmtx`/`cmap`/`glyf`/`loca`).
+fn make_name_only_sfnt(family: &str) -> Vec<u8> {
+    let entries: [(u16, &str); 2] = [(1, family), (6, family)];
+    let mut strings = Vec::new();
+    let header_len = 6u16 + 12 * entries.len() as u16;
+    let mut name = Vec::new();
+    be16(&mut name, 0);
+    be16(&mut name, entries.len() as u16);
+    be16(&mut name, header_len);
+    for (name_id, text) in entries {
+        let start = strings.len() as u16;
+        for unit in text.encode_utf16() {
+            be16(&mut strings, unit);
+        }
+        let len = strings.len() as u16 - start;
+        be16(&mut name, 3);
+        be16(&mut name, 1);
+        be16(&mut name, 0x0409);
+        be16(&mut name, name_id);
+        be16(&mut name, len);
+        be16(&mut name, start);
+    }
+    name.extend_from_slice(&strings);
+
+    let mut out = Vec::new();
+    be32(&mut out, 0x0001_0000);
+    be16(&mut out, 1); // numTables
+    be16(&mut out, 16); // searchRange
+    be16(&mut out, 0); // entrySelector
+    be16(&mut out, 0); // rangeShift
+    out.extend_from_slice(b"name");
+    be32(&mut out, sfnt_checksum(&name));
+    be32(&mut out, 28); // offset = 12 + 16
+    be32(&mut out, name.len() as u32);
+    out.extend_from_slice(&name);
+    while out.len() % 4 != 0 {
+        out.push(0);
+    }
+    out
+}
+
 fn base64_encode(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
@@ -491,6 +533,19 @@ fn rejects_empty_invalid_over_budget_fonts_and_respects_image_limits() {
     assert!(
         invalid_err.0.contains("no valid font faces"),
         "expected invalid-font error, got: {invalid_err}"
+    );
+
+    // Header + `name`-only SFNT blob (parsable by `fontdb` metadata alone, but missing glyph
+    // tables like `head`/`maxp`/`cmap`/`glyf`) is rejected.
+    let header_only = make_name_only_sfnt("RuneHeaderOnlyFont");
+    let incomplete_err = svg_rgba_with_options(
+        svg,
+        &SvgRasterOptions::new(64).font_bytes(header_only),
+    )
+    .expect_err("header/name-only SFNT blob without glyph tables must be rejected");
+    assert!(
+        incomplete_err.0.contains("incomplete or malformed"),
+        "expected incomplete-tables error, got: {incomplete_err}"
     );
 
     // Exceeding MAX_SVG_FONT_BLOBS is rejected.
