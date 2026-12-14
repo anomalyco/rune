@@ -6,8 +6,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use crate::{
-    App, AppSpec, Cx, El, Env, FontSmoothing, PanicPhase, Runtime, SharedWindowSpec, Tx, Waker,
-    col, el,
+    App, AppSpec, ClockChangeKind, CloseResponse, Cx, El, Env, FontSmoothing, NetworkKind,
+    NetworkStatus, PanicPhase, QuitReason, QuitResponse, Runtime, SharedWindowSpec, Tx, Waker, col,
+    el,
 };
 
 #[test]
@@ -499,4 +500,297 @@ fn standalone_runtime_and_el_tx_sizes_stay_unchanged() {
     assert!(rt.shared_window_keys().is_empty());
     rt.frame(0.0);
     assert!(!rt.headless_handle_woken());
+}
+
+#[test]
+fn rejected_shared_window_opens_close_handles_with_exact_failures() {
+    #[derive(Default)]
+    struct State;
+
+    fn view(_: &State, _: &mut Cx<State>) -> El {
+        el().size(120.0, 80.0)
+    }
+
+    fn wrong_view(_: &u32, _: &mut Cx<u32>) -> El {
+        el().size(120.0, 80.0)
+    }
+
+    let app = App::new(AppSpec::new("Main", (200.0, 100.0), State::default, view));
+    let handle = app.handle();
+    let mut rt = app.headless_runtime((200.0, 100.0), Env::default());
+    rt.frame(0.0);
+
+    // 1. Empty keys fail via both AppHandle and Tx.
+    let empty_handle = handle.open_shared_window(SharedWindowSpec::new("", "Empty", (120.0, 80.0), view));
+    let mut empty_tx = None;
+    rt.update(|_, tx| {
+        empty_tx = Some(tx.open_shared_window(SharedWindowSpec::new("", "Empty Tx", (120.0, 80.0), view)));
+    });
+    let empty_tx = empty_tx.unwrap();
+    assert!(empty_handle.is_closed());
+    assert_eq!(empty_handle.failure().as_deref(), Some("empty window key"));
+    assert!(empty_tx.is_closed());
+    assert_eq!(empty_tx.failure().as_deref(), Some("empty window key"));
+
+    // 2. Primary-key collision while primary window is open.
+    let dup_primary = handle.open_shared_window(SharedWindowSpec::new("main", "Dup Main", (120.0, 80.0), view));
+    rt.frame(1.0 / 60.0);
+    assert!(dup_primary.is_closed());
+    assert_eq!(dup_primary.failure().as_deref(), Some("a window keyed \"main\" is already open"));
+
+    // 3. Open secondary collision via both AppHandle and Tx.
+    let inspector = handle.open_shared_window(SharedWindowSpec::new("inspector", "Inspector", (120.0, 80.0), view));
+    rt.frame(1.0 / 60.0);
+    assert!(!inspector.is_closed());
+    assert_eq!(inspector.failure(), None);
+
+    let dup_sec_handle =
+        handle.open_shared_window(SharedWindowSpec::new("inspector", "Dup Inspector", (120.0, 80.0), view));
+    let mut dup_sec_tx = None;
+    rt.update(|_, tx| {
+        dup_sec_tx = Some(tx.open_shared_window(SharedWindowSpec::new(
+            "inspector",
+            "Dup Inspector Tx",
+            (120.0, 80.0),
+            view,
+        )));
+    });
+    let dup_sec_tx = dup_sec_tx.unwrap();
+    assert!(dup_sec_handle.is_closed());
+    assert_eq!(
+        dup_sec_handle.failure().as_deref(),
+        Some("a window keyed \"inspector\" is already open"),
+    );
+    assert!(dup_sec_tx.is_closed());
+    assert_eq!(
+        dup_sec_tx.failure().as_deref(),
+        Some("a window keyed \"inspector\" is already open"),
+    );
+    assert!(!inspector.is_closed());
+
+    // 4. Hidden keep_running window still owns its key and rejects duplicate opens.
+    let palette = handle.open_shared_window(
+        SharedWindowSpec::new("palette", "Palette", (120.0, 80.0), view).keep_running(),
+    );
+    rt.frame(1.0 / 60.0);
+    assert!(rt.request_close_window("palette"));
+    assert!(!palette.is_closed());
+    let dup_hidden =
+        handle.open_shared_window(SharedWindowSpec::new("palette", "Dup Palette", (120.0, 80.0), view));
+    rt.frame(1.0 / 60.0);
+    assert!(dup_hidden.is_closed());
+    assert_eq!(
+        dup_hidden.failure().as_deref(),
+        Some("a window keyed \"palette\" is already open"),
+    );
+
+    // 5. State type mismatch closes the returned handle with the expected state type name.
+    let mut wrong_type = None;
+    rt.update(|_, tx| {
+        wrong_type = Some(tx.open_shared_window(SharedWindowSpec::<u32>::new(
+            "wrong-type",
+            "Wrong",
+            (120.0, 80.0),
+            wrong_view,
+        )));
+    });
+    let wrong_type = wrong_type.unwrap();
+    let expected_mismatch = format!(
+        "Tx::open_shared_window state type mismatch (expected {})",
+        std::any::type_name::<State>(),
+    );
+    assert!(wrong_type.is_closed());
+    assert_eq!(wrong_type.failure().as_deref(), Some(expected_mismatch.as_str()));
+
+    // 6. Post-close opens fail with "parent window is closed" once no visible window remains
+    // (a hidden keep_running secondary window alone does not keep the app alive).
+    assert!(rt.request_close_window("inspector"));
+    assert_eq!(rt.request_close(), CloseResponse::Close);
+    let post_close_handle =
+        handle.open_shared_window(SharedWindowSpec::new("after-close-h", "After", (120.0, 80.0), view));
+    let mut post_close_tx = None;
+    rt.update(|_, tx| {
+        post_close_tx = Some(tx.open_shared_window(SharedWindowSpec::new(
+            "after-close-tx",
+            "After Tx",
+            (120.0, 80.0),
+            view,
+        )));
+    });
+    let post_close_tx = post_close_tx.unwrap();
+    assert!(post_close_handle.is_closed());
+    assert_eq!(post_close_handle.failure().as_deref(), Some("parent window is closed"));
+    assert!(post_close_tx.is_closed());
+    assert_eq!(post_close_tx.failure().as_deref(), Some("parent window is closed"));
+    assert!(rt.shared_window_keys().is_empty());
+
+    // 7. Post-quit opens also fail with "parent window is closed".
+    let mut quit_app = App::new(AppSpec::new("Main", (200.0, 100.0), State::default, view));
+    let _quit_sec = quit_app.shared_window(SharedWindowSpec::new("sec", "Sec", (120.0, 80.0), view));
+    let quit_handle = quit_app.handle();
+    let mut quit_rt = quit_app.headless_runtime((200.0, 100.0), Env::default());
+    quit_rt.frame(0.0);
+    assert_eq!(quit_rt.request_quit(QuitReason::User), QuitResponse::Quit);
+    let post_quit_handle =
+        quit_handle.open_shared_window(SharedWindowSpec::new("after-quit-h", "After Quit", (120.0, 80.0), view));
+    let mut post_quit_tx = None;
+    quit_rt.update(|_, tx| {
+        post_quit_tx = Some(tx.open_shared_window(SharedWindowSpec::new(
+            "after-quit-tx",
+            "After Quit Tx",
+            (120.0, 80.0),
+            view,
+        )));
+    });
+    let post_quit_tx = post_quit_tx.unwrap();
+    assert!(post_quit_handle.is_closed());
+    assert_eq!(post_quit_handle.failure().as_deref(), Some("parent window is closed"));
+    assert!(post_quit_tx.is_closed());
+    assert_eq!(post_quit_tx.failure().as_deref(), Some("parent window is closed"));
+}
+
+#[test]
+fn network_status_clock_change_and_wall_time_broadcast_and_seed_shared_windows() {
+    #[derive(Default)]
+    struct State {
+        net_events: Vec<(Option<String>, NetworkStatus)>,
+        clock_events: Vec<(Option<String>, ClockChangeKind)>,
+    }
+
+    fn view(_: &State, cx: &mut Cx<State>) -> El {
+        let net = cx.network_status();
+        let clock_gen = cx.clock_generation();
+        let ms = cx.unix_ms();
+        el().key(format!("net-{}-gen-{clock_gen}-ms-{ms}", net.is_online()))
+            .size(160.0, 80.0)
+    }
+
+    fn on_net(s: &mut State, status: NetworkStatus, tx: &mut Tx) {
+        s.net_events.push((tx.window_key().map(str::to_owned), status));
+    }
+
+    fn on_clock(s: &mut State, kind: ClockChangeKind, tx: &mut Tx) {
+        s.clock_events.push((tx.window_key().map(str::to_owned), kind));
+    }
+
+    let mut app = App::new(AppSpec::new("Main", (200.0, 100.0), State::default, view))
+        .on_network_change(on_net)
+        .on_clock_change(on_clock);
+    let _sec = app.shared_window(
+        SharedWindowSpec::new("sec", "Sec", (160.0, 80.0), view)
+            .on_network_change(on_net)
+            .on_clock_change(on_clock),
+    );
+    let handle = app.handle();
+    let mut rt = app.headless_runtime((200.0, 100.0), Env::default());
+
+    rt.frame(0.0);
+    rt.with_window("sec", |w| {
+        w.frame(0.0);
+    });
+
+    // Pin virtual wall clock across primary and existing secondary windows.
+    let base = crate::time::UNIX_EPOCH + Duration::from_secs(1_768_435_200);
+    rt.set_wall_time(base);
+    assert_eq!(rt.wall_time(), base);
+    assert_eq!(rt.with_window("sec", |w| w.wall_time()), Some(base));
+
+    // Broadcast set_network_status to primary and existing secondary windows.
+    assert!(rt.set_network_status(NetworkStatus::OFFLINE));
+    assert!(!rt.set_network_status(NetworkStatus::OFFLINE));
+    assert_eq!(rt.network_status(), NetworkStatus::OFFLINE);
+    assert_eq!(rt.with_window("sec", |w| w.network_status()), Some(NetworkStatus::OFFLINE));
+    assert_eq!(
+        rt.state.net_events,
+        [
+            (Some("main".into()), NetworkStatus::OFFLINE),
+            (Some("sec".into()), NetworkStatus::OFFLINE),
+        ],
+    );
+
+    // Advance virtual wall clock and broadcast notify_clock_change.
+    rt.advance_wall_time(Duration::from_secs(90));
+    let expected_wall = base + Duration::from_secs(90);
+    let expected_ms = 1_768_435_290_000_i64;
+    assert_eq!(rt.wall_time(), expected_wall);
+    assert_eq!(rt.with_window("sec", |w| w.wall_time()), Some(expected_wall));
+
+    rt.notify_clock_change(ClockChangeKind::TimeZoneChanged);
+    assert_eq!(rt.clock_generation(), 1);
+    assert_eq!(rt.with_window("sec", |w| w.clock_generation()), Some(1));
+    assert_eq!(
+        rt.state.clock_events,
+        [
+            (Some("main".into()), ClockChangeKind::TimeZoneChanged),
+            (Some("sec".into()), ClockChangeKind::TimeZoneChanged),
+        ],
+    );
+
+    rt.frame(0.0);
+    assert!(rt.find(&format!("net-false-gen-1-ms-{expected_ms}")).is_some());
+    assert_eq!(
+        rt.with_window("sec", |w| {
+            w.frame(0.0);
+            w.find(&format!("net-false-gen-1-ms-{expected_ms}")).is_some()
+        }),
+        Some(true),
+    );
+
+    // Newly opened secondary window inherits active network status and pinned virtual wall clock
+    // without firing on_network_change for the initial seed.
+    let late_handle = handle.open_shared_window(
+        SharedWindowSpec::new("late", "Late", (160.0, 80.0), view)
+            .on_network_change(on_net)
+            .on_clock_change(on_clock),
+    );
+    assert_eq!(
+        rt.with_window("late", |w| (w.network_status(), w.wall_time())),
+        Some((NetworkStatus::OFFLINE, expected_wall)),
+    );
+    assert!(!late_handle.is_closed());
+    assert_eq!(rt.state.net_events.len(), 2, "initial network seed must not fire on_network_change");
+    assert_eq!(
+        rt.with_window("late", |w| {
+            w.frame(0.0);
+            w.find(&format!("net-false-gen-0-ms-{expected_ms}")).is_some()
+        }),
+        Some(true),
+    );
+
+    // Subsequent network transition broadcasts to primary, existing, and newly opened windows.
+    let wifi = NetworkStatus::online_with(NetworkKind::Wifi);
+    assert!(rt.set_network_status(wifi));
+    assert_eq!(
+        rt.state.net_events,
+        [
+            (Some("main".into()), NetworkStatus::OFFLINE),
+            (Some("sec".into()), NetworkStatus::OFFLINE),
+            (Some("main".into()), wifi),
+            (Some("sec".into()), wifi),
+            (Some("late".into()), wifi),
+        ],
+    );
+
+    // Closing primary skips primary hooks while syncing primary status and continuing broadcasts
+    // to remaining secondary windows.
+    assert_eq!(rt.request_close(), CloseResponse::Close);
+    rt.state.net_events.clear();
+    rt.state.clock_events.clear();
+    assert!(rt.set_network_status(NetworkStatus::OFFLINE));
+    assert_eq!(rt.network_status(), NetworkStatus::OFFLINE);
+    assert_eq!(
+        rt.state.net_events,
+        [
+            (Some("sec".into()), NetworkStatus::OFFLINE),
+            (Some("late".into()), NetworkStatus::OFFLINE),
+        ],
+    );
+    rt.notify_clock_change(ClockChangeKind::SystemClockAdjusted);
+    assert_eq!(
+        rt.state.clock_events,
+        [
+            (Some("sec".into()), ClockChangeKind::SystemClockAdjusted),
+            (Some("late".into()), ClockChangeKind::SystemClockAdjusted),
+        ],
+    );
 }

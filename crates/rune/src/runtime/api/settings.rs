@@ -642,9 +642,7 @@ impl<S: 'static> Runtime<S> {
     /// transitions. Returns whether the stored status changed.
     #[inline(always)]
     pub fn set_network_status(&mut self, status: crate::NetworkStatus) -> bool {
-        let changed = self.with_scoped_driver(|core, app| core.set_network_status(app, status));
-        self.drain_headless_shared_windows();
-        changed
+        self.set_network_status_all(status)
     }
 
     /// Sets [`App::on_popup_menu`](crate::App::on_popup_menu) on this runtime, for hosts that build
@@ -681,8 +679,7 @@ impl<S: 'static> Runtime<S> {
     /// memos, invokes `on_clock_change` if registered, and immediately re-evaluates all armed
     /// wall-clock deadlines.
     pub fn notify_clock_change(&mut self, kind: crate::ClockChangeKind) {
-        let (core, mut app) = self.split_mut();
-        core.notify_clock_change_with_driver(&mut app, kind);
+        self.notify_clock_change_all(kind);
     }
 
     /// Pins this runtime's virtual wall clock to `at` at its current logical clock, advancing
@@ -690,14 +687,14 @@ impl<S: 'static> Runtime<S> {
     /// wall-clock deadlines and clock jumps.
     #[inline(always)]
     pub fn set_wall_time(&mut self, at: crate::time::SystemTime) {
-        self.core_mut().set_wall_time_core(at);
+        self.set_wall_time_all(at);
     }
 
     /// Advances this runtime's virtual wall clock by `by` without advancing the logical clock
     /// (simulating sleep/wake or a forward NTP step).
     #[inline(always)]
     pub fn advance_wall_time(&mut self, by: std::time::Duration) {
-        self.core_mut().advance_wall_time_core(by);
+        self.advance_wall_time_all(by);
     }
 
     /// Returns the runtime's current wall-clock time (virtual when set via

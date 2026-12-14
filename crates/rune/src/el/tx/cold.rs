@@ -8,17 +8,19 @@ use crate::el::{CopyImageCallback, PendingClipboardRead, PickRead};
 
 use super::{FocusAsk, FullScreenRequest, GpuResourcesRead, KeyedWake, KeyedWakeOp, MenuReturnFocusOp, SelectRequest, Shell, SubtreeCaptureRequest, WakeKey};
 
+type SharedWindowPayload = (Box<dyn std::any::Any>, crate::WindowHandle);
+
 /// Type-erased `SharedWindowSpec<S>` + `WindowHandle` queued by `Tx::open_shared_window`.
 #[derive(Clone)]
-pub(crate) struct SharedWindowRequest(Rc<Cell<Option<Box<dyn std::any::Any>>>>);
+pub(crate) struct SharedWindowRequest(Rc<Cell<Option<SharedWindowPayload>>>);
 
 impl SharedWindowRequest {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn new<S: 'static>(spec: crate::SharedWindowSpec<S>, handle: crate::WindowHandle) -> Self {
-        Self(Rc::new(Cell::new(Some(Box::new((spec, handle))))))
+        Self(Rc::new(Cell::new(Some((Box::new(spec), handle)))))
     }
 
-    pub(crate) fn take(&self) -> Option<Box<dyn std::any::Any>> {
+    pub(crate) fn take(&self) -> Option<(Box<dyn std::any::Any>, crate::WindowHandle)> {
         self.0.take()
     }
 }
