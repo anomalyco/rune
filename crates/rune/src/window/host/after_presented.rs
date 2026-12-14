@@ -223,6 +223,15 @@ impl Host {
         }
         self.clipboard.flush_core(self.app.rt_mut());
         self.app.rt_mut().schedule_pending_wakes();
+        let _ = self.app.driver(|rt, app| rt.try_route_pending_pose_scroll(app));
+        let pose_clean = {
+            let rt = self.app.rt();
+            !rt.needs_commit()
+                && !rt.stale()
+                && !rt.live_pending()
+                && !rt.has_pending_input()
+                && rt.can_pose_only_frame_ignoring_poll()
+        };
         if let Some(w) = self.win.as_mut()
             && self.life.shown()
         {
@@ -231,7 +240,11 @@ impl Host {
             } else {
                 w.timer_frame.no_longer_quiet();
             }
-            w.loop_frame.touched();
+            if pose_clean {
+                w.loop_frame.touched_wheel();
+            } else {
+                w.loop_frame.touched();
+            }
             w.request_redraw();
         }
     }

@@ -31,6 +31,8 @@ pub(in crate::window::host) fn prepare_window_render(
         Some(l) => ((l.config.width, l.config.height), l.alpha.is_some()),
         None => unreachable!("window lives across frame"),
     };
+    let mut pose_plan = pose_plan;
+    host.flush_disjoint_images_for_pose(&mut pose_plan);
     let (encoded_present_frame_id, pose_only) =
         host.prepare_retained_pose_for_render(pose_plan, size, has_alpha);
     let (Some(l), Some((gpu, renderer))) = (host.win.as_mut(), host.gpu.as_mut()) else {
@@ -116,10 +118,13 @@ pub(in crate::window::host) fn prepare_window_render(
     let encoder = renderer.core.track_command_encoder(create_frame_encoder(gpu));
     // Check retained pose arming BEFORE damage planning so an arming frame neither wastes
     // partial-damage work nor leaves stale armed damage rects behind on the renderer.
+    // Re-check post-upload image state so freshly uploaded or disjoint offscreen shelf tiles do
+    // not block arming while bound-page or visible-slot retries still fail closed.
+    let blocking_dirty_images = !host.app.rt().dirty_images_safe_for_pose_only();
     let pose_arming = host.maybe_stage_arm_retained_pose(
         size,
         has_alpha,
-        !dirty_images.is_none(),
+        blocking_dirty_images,
         looped.is_some(),
     );
     let compositor_active = is_compositor_active(host.app.as_ref());

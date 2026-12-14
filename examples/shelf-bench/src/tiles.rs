@@ -1,4 +1,8 @@
-//! Deterministic 7,300-item catalog and procedural RGBA image tile pool.
+//! Deterministic 7,300-item catalog and lazy GPU-only procedural RGBA image tile pool.
+
+use std::cell::OnceCell;
+use std::fmt;
+use std::rc::Rc;
 
 use rune::{Color, Pixels, oklch};
 
@@ -53,11 +57,26 @@ const SUBTITLES: [&str; 8] = [
     "35mm · f/4.5 · Twilight",
 ];
 
-/// Metadata for one item in the 7,300-item image shelf.
-#[derive(Clone, Debug)]
+/// Display adapter formatting one catalog item's deterministic title without an intermediate `String`.
+#[derive(Clone, Copy)]
+pub struct TitleDisplay {
+    adj: &'static str,
+    noun: &'static str,
+    num: usize,
+}
+
+impl fmt::Display for TitleDisplay {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} {} #{:04}", self.adj, self.noun, self.num)
+    }
+}
+
+/// Metadata for one item in the 7,300-item image shelf (zero per-item heap allocations).
+#[derive(Clone, Copy, Debug)]
 pub struct CatalogItem {
     pub id: usize,
-    pub title: String,
+    pub adj_index: u8,
+    pub noun_index: u8,
     pub subtitle: &'static str,
     pub tag: &'static str,
     pub tag_index: u8,
@@ -67,16 +86,136 @@ pub struct CatalogItem {
     pub accent: Color,
 }
 
-/// Deterministic catalog paired with its cached procedural RGBA `Pixels` pool.
+impl CatalogItem {
+    /// Formats this item's deterministic title (`"{adj} {noun} #{:04}"`) into a stack buffer.
+    pub fn format_title_into<'a>(&self, buf: &'a mut [u8; 32]) -> &'a str {
+        let len = self.write_title_bytes(buf);
+        std::str::from_utf8(&buf[..len]).unwrap_or("")
+    }
+
+    /// Returns a zero-allocation `Display` adapter for this item's title.
+    #[inline]
+    pub fn title_display(&self) -> TitleDisplay {
+        TitleDisplay {
+            adj: ADJECTIVES[usize::from(self.adj_index)],
+            noun: NOUNS[usize::from(self.noun_index)],
+            num: self.id + 1,
+        }
+    }
+
+    /// Case-insensitive ASCII substring check against this item's title with zero heap allocations.
+    pub fn title_contains_ascii_ci(&self, needle_lower: &str) -> bool {
+        let mut buf = [0u8; 32];
+        let len = self.write_title_bytes(&mut buf);
+        buf[..len].make_ascii_lowercase();
+        std::str::from_utf8(&buf[..len]).is_ok_and(|s| s.contains(needle_lower))
+    }
+
+    #[cfg(test)]
+    pub fn title_string(&self) -> String {
+        let mut buf = [0u8; 32];
+        self.format_title_into(&mut buf).to_owned()
+    }
+
+    fn write_title_bytes(&self, buf: &mut [u8; 32]) -> usize {
+        let adj = ADJECTIVES[usize::from(self.adj_index)].as_bytes();
+        let noun = NOUNS[usize::from(self.noun_index)].as_bytes();
+        let mut len = 0usize;
+        let mut push = |bytes: &[u8]| {
+            let end = (len + bytes.len()).min(buf.len());
+            let take = end - len;
+            buf[len..end].copy_from_slice(&bytes[..take]);
+            len = end;
+        };
+        push(adj);
+        push(b" ");
+        push(noun);
+        push(b" #");
+        let mut digits = [0u8; 20];
+        let n = write_usize_digits(self.id + 1, 4, &mut digits);
+        push(&digits[..n]);
+        len
+    }
+}
+
+/// Formats `prefix` followed by decimal `value` into a 24-byte stack buffer (zero heap allocs).
+pub fn format_prefixed_usize<'a>(prefix: &[u8], value: usize, buf: &'a mut [u8; 24]) -> &'a str {
+    let mut len = 0usize;
+    let p_len = prefix.len().min(buf.len());
+    buf[..p_len].copy_from_slice(&prefix[..p_len]);
+    len += p_len;
+    let mut digits = [0u8; 20];
+    let n = write_usize_digits(value, 1, &mut digits);
+    let end = (len + n).min(buf.len());
+    buf[len..end].copy_from_slice(&digits[..end - len]);
+    std::str::from_utf8(&buf[..end]).unwrap_or("")
+}
+
+fn write_usize_digits(mut value: usize, min_width: usize, out: &mut [u8; 20]) -> usize {
+    let mut rev = [0u8; 20];
+    let mut n = 0usize;
+    loop {
+        rev[n] = b'0' + (value % 10) as u8;
+        n += 1;
+        value /= 10;
+        if value == 0 {
+            break;
+        }
+    }
+    while n < min_width && n < rev.len() {
+        rev[n] = b'0';
+        n += 1;
+    }
+    for (dst, &src) in out.iter_mut().zip(rev[..n].iter().rev()) {
+        *dst = src;
+    }
+    n
+}
+
+/// Single contiguous string slab holding pre-computed item keys (2 heap allocs for all 7,300 keys).
+struct KeySlab {
+    bytes: Box<str>,
+    offsets: Box<[u32]>,
+}
+
+impl KeySlab {
+    fn build(prefix: &[u8], count: usize) -> Self {
+        let mut bytes = String::with_capacity(count * (prefix.len() + 4));
+        let mut offsets = Vec::with_capacity(count + 1);
+        let mut scratch = [0u8; 24];
+        offsets.push(0);
+        for id in 0..count {
+            bytes.push_str(format_prefixed_usize(prefix, id, &mut scratch));
+            offsets.push(bytes.len() as u32);
+        }
+        Self {
+            bytes: bytes.into_boxed_str(),
+            offsets: offsets.into_boxed_slice(),
+        }
+    }
+
+    #[inline]
+    fn get(&self, id: usize) -> &str {
+        let start = self.offsets[id] as usize;
+        let end = self.offsets[id + 1] as usize;
+        &self.bytes[start..end]
+    }
+}
+
+/// Deterministic catalog paired with a lazily materialized GPU-only procedural RGBA `Pixels` pool.
 pub struct Catalog {
     pub items: Vec<CatalogItem>,
-    pub tiles: Vec<Pixels>,
+    tiles: Box<[OnceCell<Pixels>]>,
+    uniform_keys: KeySlab,
+    masonry_keys: Box<[OnceCell<Rc<str>>]>,
 }
 
 impl Catalog {
-    /// Builds all 128 procedural RGBA image tiles and all 7,300 deterministic catalog items.
+    /// Builds all 7,300 deterministic catalog items without eagerly rasterizing off-screen tiles.
     pub fn build() -> Self {
-        let tiles: Vec<Pixels> = (0..TILE_POOL_SIZE).map(generate_tile).collect();
+        let tiles: Box<[OnceCell<Pixels>]> = (0..TILE_POOL_SIZE).map(|_| OnceCell::new()).collect();
+        let masonry_keys: Box<[OnceCell<Rc<str>>]> = (0..ITEM_COUNT).map(|_| OnceCell::new()).collect();
+        let uniform_keys = KeySlab::build(b"u-", ITEM_COUNT);
         let mut items = Vec::with_capacity(ITEM_COUNT);
         let mut state = 0x5EED_7300_A1B2_C3D4_u64;
 
@@ -91,17 +230,16 @@ impl Catalog {
             let variant = h2 % (TILE_POOL_SIZE / ASPECT_BUCKETS.len());
             let tile_index = variant * ASPECT_BUCKETS.len() + bucket;
             let tag_index = (h3 % TAGS.len()) as u8;
-
-            let adj = ADJECTIVES[(id + h1) % ADJECTIVES.len()];
-            let noun = NOUNS[(id / ADJECTIVES.len() + h2) % NOUNS.len()];
-            let title = format!("{adj} {noun} #{:04}", id + 1);
+            let adj_index = ((id + h1) % ADJECTIVES.len()) as u8;
+            let noun_index = ((id / ADJECTIVES.len() + h2) % NOUNS.len()) as u8;
             let subtitle = SUBTITLES[(h1 + h3) % SUBTITLES.len()];
             let palette_seed = (state ^ (state >> 32)) as u32;
             let hue = ((palette_seed % 360) as f32) * 0.85 + 20.0;
 
             items.push(CatalogItem {
                 id,
-                title,
+                adj_index,
+                noun_index,
                 subtitle,
                 tag: TAGS[usize::from(tag_index)],
                 tag_index,
@@ -112,7 +250,38 @@ impl Catalog {
             });
         }
 
-        Self { items, tiles }
+        Self {
+            items,
+            tiles,
+            uniform_keys,
+            masonry_keys,
+        }
+    }
+
+    /// Lazily generates and caches the GPU-only `Pixels` handle for `index` on first draw.
+    #[inline]
+    pub fn tile(&self, index: usize) -> &Pixels {
+        self.tiles[index].get_or_init(|| generate_tile(index))
+    }
+
+    /// Returns the pre-computed `"u-{id}"` row key for uniform grid items with zero allocation.
+    #[inline]
+    pub fn uniform_key(&self, id: usize) -> &str {
+        self.uniform_keys.get(id)
+    }
+
+    /// Returns the lazily cached shared `Rc<str>` `"m-{id}"` key for masonry cards (zero-alloc reuse).
+    #[inline]
+    pub fn masonry_key(&self, id: usize) -> &Rc<str> {
+        self.masonry_keys[id].get_or_init(|| {
+            let mut buf = [0u8; 24];
+            Rc::from(format_prefixed_usize(b"m-", id, &mut buf))
+        })
+    }
+
+    #[cfg(test)]
+    pub fn materialized_tile_count(&self) -> usize {
+        self.tiles.iter().filter(|cell| cell.get().is_some()).count()
     }
 
     /// Returns item indices matching an optional case-insensitive query and optional tag filter.
@@ -132,7 +301,7 @@ impl Catalog {
                     return None;
                 }
                 if needle.is_empty()
-                    || item.title.to_ascii_lowercase().contains(&needle)
+                    || item.title_contains_ascii_ci(&needle)
                     || item.tag.to_ascii_lowercase().contains(&needle)
                     || item.subtitle.to_ascii_lowercase().contains(&needle)
                 {
@@ -145,8 +314,22 @@ impl Catalog {
     }
 }
 
-/// Generates one crisp procedural gradient + geometric artwork tile as `rune::Pixels`.
+/// Generates one GPU-only procedural artwork tile with deterministic `on_reload` regeneration.
 fn generate_tile(index: usize) -> Pixels {
+    let (w, h, rgba) = rasterize_tile_rgba(index);
+    let pixels = Pixels::from_rgba_gpu_only(w, h, rgba);
+    pixels.on_reload(move |px| reload_tile(index, px));
+    pixels
+}
+
+/// Deterministically regenerates tile `index` into `px` after GPU eviction, hide/wake, or compaction.
+fn reload_tile(index: usize, px: &Pixels) {
+    let (w, h, rgba) = rasterize_tile_rgba(index);
+    px.set_gpu_only(w, h, rgba);
+}
+
+/// Rasterizes one crisp procedural gradient + geometric artwork tile as straight RGBA8 bytes.
+fn rasterize_tile_rgba(index: usize) -> (u32, u32, Vec<u8>) {
     let (w, h) = ASPECT_BUCKETS[index % ASPECT_BUCKETS.len()];
     let seed = splitmix64((index as u64).wrapping_add(1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
     let (top, bot, accent, highlight) = tile_palette(seed);
@@ -236,7 +419,11 @@ fn generate_tile(index: usize) -> Pixels {
                         g = lerp(g, highlight[1], 0.22);
                         b = lerp(b, highlight[2], 0.22);
                     }
-                    if xf > cx - radius * 0.7 && xf < cx + radius * 0.7 && yf > cy - radius * 0.8 && yf < cy + radius * 0.8 {
+                    if xf > cx - radius * 0.7
+                        && xf < cx + radius * 0.7
+                        && yf > cy - radius * 0.8
+                        && yf < cy + radius * 0.8
+                    {
                         r = lerp(r, accent[0], 0.58);
                         g = lerp(g, accent[1], 0.58);
                         b = lerp(b, accent[2], 0.58);
@@ -245,7 +432,8 @@ fn generate_tile(index: usize) -> Pixels {
                 _ => {
                     // Split duotone arch with luminous crown.
                     let arch_y = cy + radius * 0.4;
-                    let in_arch = (yf >= arch_y && (xf - cx).abs() < radius) || (yf < arch_y && d2 < r2);
+                    let in_arch =
+                        (yf >= arch_y && (xf - cx).abs() < radius) || (yf < arch_y && d2 < r2);
                     if in_arch {
                         let k = 0.75 - ty * 0.25;
                         r = lerp(r, accent[0], k);
@@ -270,7 +458,7 @@ fn generate_tile(index: usize) -> Pixels {
         }
     }
 
-    Pixels::from_rgba(w, h, rgba)
+    (w, h, rgba)
 }
 
 fn tile_palette(seed: u64) -> ([f32; 3], [f32; 3], [f32; 3], [f32; 3]) {
@@ -306,16 +494,82 @@ fn splitmix64(mut x: u64) -> u64 {
 mod tests {
     use super::*;
 
+    fn fnv1a_rgba(w: u32, h: u32, bytes: &[u8]) -> u64 {
+        let mut h_acc = 0xcbf2_9ce4_8422_2325_u64;
+        for b in w.to_le_bytes().into_iter().chain(h.to_le_bytes()) {
+            h_acc = (h_acc ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        for &b in bytes {
+            h_acc = (h_acc ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        h_acc
+    }
+
     #[test]
-    fn catalog_is_deterministic_with_7300_items_and_128_tiles() {
+    fn catalog_is_deterministic_with_7300_items_and_lazy_128_tiles() {
         let a = Catalog::build();
         let b = Catalog::build();
         assert_eq!(a.items.len(), ITEM_COUNT);
-        assert_eq!(a.tiles.len(), TILE_POOL_SIZE);
-        assert_eq!(a.items[0].title, b.items[0].title);
-        assert_eq!(a.items[7_299].title, b.items[7_299].title);
+        assert_eq!(a.materialized_tile_count(), 0, "off-screen tiles must stay unmaterialized on startup");
+        assert_eq!(a.items[0].title_string(), b.items[0].title_string());
+        assert_eq!(a.items[7_299].title_string(), b.items[7_299].title_string());
         assert_eq!(a.items[42].palette_seed, b.items[42].palette_seed);
-        assert!(a.tiles.iter().all(|p| p.with_rgba(|w, h, bytes| w > 0 && h > 0 && !bytes.is_empty()).unwrap_or(false)));
+        assert_eq!(a.uniform_key(0), "u-0");
+        assert_eq!(a.uniform_key(7_299), "u-7299");
+        assert_eq!(a.masonry_key(0).as_ref(), "m-0");
+        assert_eq!(a.masonry_key(7_299).as_ref(), "m-7299");
+        for idx in 0..TILE_POOL_SIZE {
+            assert!(
+                a.tile(idx)
+                    .with_rgba(|w, h, bytes| w > 0 && h > 0 && !bytes.is_empty())
+                    .unwrap_or(false)
+            );
+        }
+        assert_eq!(a.materialized_tile_count(), TILE_POOL_SIZE);
+    }
+
+    #[test]
+    fn gpu_only_tile_reload_preserves_exact_pixel_hashes_via_real_on_reload_dispatch() {
+        let catalog = Catalog::build();
+        for idx in [0usize, 1, 7, 15, 31, 63, 127] {
+            let px = catalog.tile(idx);
+            let initial = px
+                .with_rgba(|w, h, bytes| (w, h, fnv1a_rgba(w, h, bytes)))
+                .expect("pre-upload GPU-only tile keeps RGBA readable");
+            let (tw, th, _) = initial;
+            let sig_before = px.signature();
+
+            // Paint the tile into a real Runtime ImageAtlas, drain + release CPU RGBA bytes,
+            // then clear the atlas so Rune itself fires the registered `on_reload` callback.
+            let mut rt = rune::runtime::Runtime::new(
+                (px.clone(), tw as f32, th as f32),
+                |(p, w, h), _| rune::el().size(*w, *h).pixels_fit(p, rune::SurfaceFit::Fill),
+                (tw as f32, th as f32),
+                rune::Env::new(true, 1.0),
+            );
+            let _ = rt.frame(0.0);
+            {
+                let paint = rt.paint_buffers_mut();
+                let mut dirty = Vec::new();
+                paint.images.take_dirty_pages(&mut dirty);
+                for page in dirty {
+                    paint.images.drain_page_uploads(page, false, |_, _, _, _, _| {});
+                }
+                paint.images.release_cpu_pages();
+                assert!(
+                    px.with_rgba(|_, _, _| ()).is_none(),
+                    "tile {idx} CPU RGBA bytes must release after upload",
+                );
+                assert!(paint.images.clear(), "atlas clear must evict uploaded tile {idx}");
+            }
+
+            // Registered `on_reload` callback must have run synchronously and restored exact bytes.
+            let reloaded = px
+                .with_rgba(|w, h, bytes| (w, h, fnv1a_rgba(w, h, bytes)))
+                .expect("real on_reload dispatch must restore tile RGBA bytes");
+            assert_eq!(reloaded, initial, "tile {idx} hash must stay byte-identical across on_reload");
+            assert_ne!(px.signature(), sig_before, "on_reload must bump Pixels generation");
+        }
     }
 
     #[test]

@@ -27,7 +27,18 @@ use crate::probes::{
     ProbeState, SHELF_SCROLL_KEY, ScrollStep, emit_json_line, first_pixels_json, idle_ram_json,
     parse_args,
 };
-use crate::tiles::{Catalog, ITEM_COUNT, TAGS};
+use crate::tiles::{Catalog, ITEM_COUNT, TAGS, format_prefixed_usize};
+
+const TAG_KEYS: [&str; 8] = [
+    "tag-Architecture",
+    "tag-Landscape",
+    "tag-Portrait",
+    "tag-Minimal",
+    "tag-Botanical",
+    "tag-Editorial",
+    "tag-Abstract",
+    "tag-Coastal",
+];
 
 #[global_allocator]
 static ALLOC: procwatch::alloc::Counting = procwatch::alloc::Counting::system();
@@ -307,10 +318,10 @@ fn mode_pill(label: &'static str, active: bool, target: LayoutMode, p: Palette) 
 }
 
 fn header_bar(s: &AppState, p: Palette) -> El {
-    let count = if s.visible.len() == ITEM_COUNT {
-        format!("{ITEM_COUNT} items")
+    let count: Cow<'static, str> = if s.visible.len() == ITEM_COUNT {
+        Cow::Borrowed("7300 items")
     } else {
-        format!("{} / {ITEM_COUNT}", s.visible.len())
+        Cow::Owned(format!("{} / {ITEM_COUNT}", s.visible.len()))
     };
     let brand = row().gap(10.0).items_center()
         .child(el().size(10.0, 10.0).radius(5.0).fill(p.accent))
@@ -352,13 +363,13 @@ fn header_bar(s: &AppState, p: Palette) -> El {
 
 fn filter_bar(s: &AppState, cols: usize, p: Palette) -> El {
     let mut chips = row().gap(6.0).items_center()
-        .child(tag_chip("All", None, s.tag_filter.is_none(), p));
+        .child(tag_chip("tag-All", "All", None, s.tag_filter.is_none(), p));
     for (idx, &label) in TAGS.iter().enumerate() {
         let tag = Some(idx as u8);
-        chips = chips.child(tag_chip(label, tag, s.tag_filter == tag, p));
+        chips = chips.child(tag_chip(TAG_KEYS[idx], label, tag, s.tag_filter == tag, p));
     }
     let status = match s.selected_id.and_then(|id| s.catalog.items.get(id)) {
-        Some(item) => format!("Selected: {} · {} · #{:06x}", item.title, item.tag, item.palette_seed & 0xFF_FFFF),
+        Some(item) => format!("Selected: {} · {} · #{:06x}", item.title_display(), item.tag, item.palette_seed & 0xFF_FFFF),
         None => format!("Mode: {} · {cols} cols · Click any card to inspect", s.mode.as_str()),
     };
     row().key("filter-bar").w_full().h(FILTER_BAR_H).px(SHELF_PAD).gap(12.0)
@@ -367,8 +378,8 @@ fn filter_bar(s: &AppState, cols: usize, p: Palette) -> El {
         .child(text(status).font(TextStyle::new(11.5, 400.0)).color(p.text_muted).truncate())
 }
 
-fn tag_chip(label: &'static str, tag: Option<u8>, active: bool, p: Palette) -> El {
-    row().key(format!("tag-{label}")).h(24.0).px(10.0).center().radius(12.0)
+fn tag_chip(key: &'static str, label: &'static str, tag: Option<u8>, active: bool, p: Palette) -> El {
+    row().key(key).h(24.0).px(10.0).center().radius(12.0)
         .fill(if active { p.accent.alpha(0.22) } else { p.pill_bg })
         .border(1.0, if active { p.accent } else { p.card_border })
         .hover(oklcha(1.0, 0.0, 0.0, 0.05)).cursor(Cursor::Pointer)
@@ -408,10 +419,13 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             (plan.strips.len(), plan.version)
         };
         col().key("masonry-shelf").w_full().px(SHELF_PAD).py(SHELF_PAD).growth(GrowthSpec::default())
-            .virtual_rows(
+            .virtual_rows_key_with(
                 strip_count,
                 STRIP_H,
-                |_: &AppState, i| Cow::Owned(format!("ms-{i}")),
+                |_: &AppState, i, emit| {
+                    let mut buf = [0u8; 24];
+                    emit(format_prefixed_usize(b"ms-", i, &mut buf));
+                },
                 move |s: &AppState, i| build_masonry_strip(s, i, p),
             )
             .virtual_row_heights(|s: &AppState, i| s.masonry.borrow().strips.get(i).map_or(STRIP_H, |st| st.h))
@@ -424,11 +438,11 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             .virtual_grid(
                 s.visible.len(),
                 (uniform_col_w, UNIFORM_CARD_H),
-                |s: &AppState, i| Cow::Owned(format!("u-{}", s.visible[i])),
+                |s: &AppState, i| Cow::Borrowed(s.catalog.uniform_key(s.visible[i])),
                 move |s: &AppState, i| {
                     let item = &s.catalog.items[s.visible[i]];
                     let id = item.id;
-                    let pixels = &s.catalog.tiles[item.tile_index];
+                    let pixels = s.catalog.tile(item.tile_index);
                     build_card(item, pixels, uniform_col_w, UNIFORM_MEDIA_H, s.selected_id == Some(id), p, move |st: &mut AppState| {
                         st.selected_id = if st.selected_id == Some(id) { None } else { Some(id) };
                     })
@@ -459,11 +473,11 @@ fn build_masonry_strip(s: &AppState, strip_idx: usize, p: Palette) -> El {
         .map(|placed| {
             let item = &s.catalog.items[placed.catalog_idx];
             let id = item.id;
-            let pixels = &s.catalog.tiles[item.tile_index];
+            let pixels = s.catalog.tile(item.tile_index);
             build_card(item, pixels, placed.w, placed.media_h, s.selected_id == Some(id), p, move |st: &mut AppState| {
                 st.selected_id = if st.selected_id == Some(id) { None } else { Some(id) };
             })
-            .key(format!("m-{id}"))
+            .key(s.catalog.masonry_key(id))
             .absolute(placed.x, placed.y - strip.y)
         })
         .collect();
