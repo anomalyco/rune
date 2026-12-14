@@ -447,7 +447,7 @@ fn virtual_fill_modes_match_repro_lazy_rests_and_eager_fills_in_one_frame() {
         Env::new(true, 1.0),
     );
     assert!(rt_b.frame(1.0 / 60.0), "Budgeted schedules follow-up fill frames");
-    assert_ne!(rt_b.anim_sources() & AnimSource::VIRTUAL_FILL, 0);
+    assert_ne!(rt_b.core().anim_sources() & AnimSource::VIRTUAL_FILL, 0);
     assert_eq!(rt_b.commit.virtuals()[path].range, 0..15);
     let mut follow_ups = 0usize;
     while rt_b.frame(1.0 / 60.0) {
@@ -456,7 +456,7 @@ fn virtual_fill_modes_match_repro_lazy_rests_and_eager_fills_in_one_frame() {
     }
     assert!(follow_ups >= 1, "Budgeted takes follow-up fill frames");
     assert_eq!(rt_b.commit.virtuals()[path].range, 0..40);
-    assert_eq!(rt_b.anim_sources() & AnimSource::VIRTUAL_FILL, 0);
+    assert_eq!(rt_b.core().anim_sources() & AnimSource::VIRTUAL_FILL, 0);
 
     // 2. Lazy on 1280x800, 40 x 58 pt rows: mounts viewport + 0.05 vp guard (0..15) and rests in 1 frame.
     let mut rt_l = Runtime::new(
@@ -474,13 +474,13 @@ fn virtual_fill_modes_match_repro_lazy_rests_and_eager_fills_in_one_frame() {
         Env::new(true, 1.0),
     );
     assert!(!rt_l.frame(1.0 / 60.0), "Lazy rests after 1 frame with zero idle fill frames");
-    assert_eq!(rt_l.anim_sources() & AnimSource::VIRTUAL_FILL, 0);
+    assert_eq!(rt_l.core().anim_sources() & AnimSource::VIRTUAL_FILL, 0);
     assert_eq!(rt_l.commit.virtuals()[path].range, 0..15);
 
     // A later scroll/input frame tops up overscan within budget while still resting afterwards.
     rt_l.update(|_, tx| tx.scroll_to_instant("scroll", 0.0, 58.0));
     assert!(!rt_l.frame(1.0 / 60.0), "Lazy scroll top-up schedules no idle fill frames");
-    assert_eq!(rt_l.anim_sources() & AnimSource::VIRTUAL_FILL, 0);
+    assert_eq!(rt_l.core().anim_sources() & AnimSource::VIRTUAL_FILL, 0);
     let topped = rt_l.commit.virtuals()[path].range.clone();
     assert!(topped.end > 15 && topped.end < 40, "Lazy tops up overscan within budget: {topped:?}");
 
@@ -508,7 +508,7 @@ fn virtual_fill_modes_match_repro_lazy_rests_and_eager_fills_in_one_frame() {
     assert!(settled_end >= 21, "Lazy reaches 0.5 vp overscan after top-up: {settled_end}");
     rt_edge.update(|_, tx| tx.scroll_to_instant("scroll", 0.0, 300.0));
     assert!(!rt_edge.frame(1.0 / 60.0));
-    assert_eq!(rt_edge.anim_sources() & AnimSource::VIRTUAL_FILL, 0);
+    assert_eq!(rt_edge.core().anim_sources() & AnimSource::VIRTUAL_FILL, 0);
     assert!(
         rt_edge.commit.virtuals()[path].range.end > settled_end,
         "Lazy commits forward at edge: {:?} vs {settled_end}",
@@ -564,7 +564,7 @@ fn virtual_fill_modes_match_repro_lazy_rests_and_eager_fills_in_one_frame() {
         Env::new(true, 1.0),
     );
     assert!(!rt_pin.frame(1.0 / 60.0));
-    assert_eq!(rt_pin.anim_sources() & AnimSource::VIRTUAL_FILL, 0);
+    assert_eq!(rt_pin.core().anim_sources() & AnimSource::VIRTUAL_FILL, 0);
     assert_eq!(rt_pin.commit.virtuals()[path].range, 25..40);
 
     // 3. Eager mounts all 40 rows in 1 frame and rests (normal and 3x overestimated height).
@@ -584,7 +584,7 @@ fn virtual_fill_modes_match_repro_lazy_rests_and_eager_fills_in_one_frame() {
             Env::new(true, 1.0),
         );
         assert!(!rt_e.frame(1.0 / 60.0), "Eager (est={est}) rests after 1 frame");
-        assert_eq!(rt_e.anim_sources() & AnimSource::VIRTUAL_FILL, 0);
+        assert_eq!(rt_e.core().anim_sources() & AnimSource::VIRTUAL_FILL, 0);
         assert_eq!(
             rt_e.commit.virtuals()[path].range,
             0..40,
@@ -644,14 +644,14 @@ fn virtual_fill_mixed_lazy_and_budgeted_drains_cleanly_to_idle() {
 
     let mut rt = Runtime::new(Mixed, view, (1280.0, 800.0), Env::new(true, 1.0));
     assert!(rt.frame(1.0 / 60.0), "Budgeted sibling schedules fill frames");
-    assert_ne!(rt.anim_sources() & AnimSource::VIRTUAL_FILL, 0);
+    assert_ne!(rt.core().anim_sources() & AnimSource::VIRTUAL_FILL, 0);
 
     let mut steps = 0usize;
     while rt.frame(1.0 / 60.0) {
         steps += 1;
         assert!(steps < 20, "Mixed window must drain to idle without Lazy stalling Fill");
     }
-    assert_eq!(rt.anim_sources() & AnimSource::VIRTUAL_FILL, 0);
+    assert_eq!(rt.core().anim_sources() & AnimSource::VIRTUAL_FILL, 0);
     let budgeted = &rt.commit.virtuals()["root/budgeted-scroll/budgeted-rows"];
     let lazy = &rt.commit.virtuals()["root/lazy-scroll/lazy-rows"];
     assert!(!budgeted.has_deferred_overscan_fill(), "Budgeted sibling finished filling");
@@ -734,7 +734,7 @@ fn virtual_fill_dynamic_transitions_work_plain_and_inside_memo_and_region() {
         // Lazy -> Budgeted: resumes fill and drains to 0..40.
         rt.update(|s, _| *s.fill = VirtualFill::Budgeted);
         assert!(rt.frame(1.0 / 60.0));
-        assert_ne!(rt.anim_sources() & AnimSource::VIRTUAL_FILL, 0);
+        assert_ne!(rt.core().anim_sources() & AnimSource::VIRTUAL_FILL, 0);
         let mut steps = 0usize;
         while rt.frame(1.0 / 60.0) {
             steps += 1;
@@ -748,13 +748,13 @@ fn virtual_fill_dynamic_transitions_work_plain_and_inside_memo_and_region() {
         assert_eq!(rt.commit.virtuals()[path].range, 0..15);
         rt.update(|s, _| *s.fill = VirtualFill::Lazy);
         assert!(!rt.frame(1.0 / 60.0));
-        assert_eq!(rt.anim_sources() & AnimSource::VIRTUAL_FILL, 0);
+        assert_eq!(rt.core().anim_sources() & AnimSource::VIRTUAL_FILL, 0);
         assert!(rt.commit.virtuals()[path].range.end < 40);
 
         // Lazy -> Eager: fills all 40 rows in one commit and rests.
         rt.update(|s, _| *s.fill = VirtualFill::Eager);
         assert!(!rt.frame(1.0 / 60.0));
-        assert_eq!(rt.anim_sources() & AnimSource::VIRTUAL_FILL, 0);
+        assert_eq!(rt.core().anim_sources() & AnimSource::VIRTUAL_FILL, 0);
         assert_eq!(rt.commit.virtuals()[path].range, 0..40);
 
         // Eager -> Lazy + replaced keys: mounts viewport + guard (0..15) and rests.
@@ -763,7 +763,7 @@ fn virtual_fill_dynamic_transitions_work_plain_and_inside_memo_and_region() {
             *s.generation += 1;
         });
         assert!(!rt.frame(1.0 / 60.0));
-        assert_eq!(rt.anim_sources() & AnimSource::VIRTUAL_FILL, 0);
+        assert_eq!(rt.core().anim_sources() & AnimSource::VIRTUAL_FILL, 0);
         assert_eq!(rt.commit.virtuals()[path].range, 0..15);
     }
 }
@@ -812,7 +812,7 @@ fn virtual_fill_eager_long_overestimated_list_stays_virtualized_and_rests_in_one
         Env::new(true, 1.0),
     );
     assert!(!rt.frame(1.0 / 60.0), "Long overestimated Eager list must rest after 1 frame");
-    assert_eq!(rt.anim_sources() & AnimSource::VIRTUAL_FILL, 0);
+    assert_eq!(rt.core().anim_sources() & AnimSource::VIRTUAL_FILL, 0);
     let range = rt.commit.virtuals()["scroll/rows"].range.clone();
     assert!(
         range.start == 0 && range.end >= 42 && range.end < 100,
@@ -923,7 +923,7 @@ fn virtual_fill_overestimated_eager_sibling_never_breaks_lazy_or_budgeted_siblin
             !rt_el.frame(1.0 / 60.0),
             "Eager + Lazy (progressive_thin={progressive_thin}) must rest after 1 frame",
         );
-        assert_eq!(rt_el.anim_sources() & AnimSource::VIRTUAL_FILL, 0);
+        assert_eq!(rt_el.core().anim_sources() & AnimSource::VIRTUAL_FILL, 0);
         let eager_r = rt_el.commit.virtuals()["root/eager-scroll/eager-rows"].range.clone();
         let lazy_r = rt_el.commit.virtuals()["root/lazy-scroll/lazy-rows"].range.clone();
         assert!(eager_r.end < 200, "Eager sibling stays virtualized: {eager_r:?}");
@@ -957,7 +957,7 @@ fn virtual_fill_overestimated_eager_sibling_never_breaks_lazy_or_budgeted_siblin
             steps += 1;
             assert!(steps < 20, "Mixed Eager+Lazy+Budgeted must drain cleanly to idle");
         }
-        assert_eq!(rt_all.anim_sources() & AnimSource::VIRTUAL_FILL, 0);
+        assert_eq!(rt_all.core().anim_sources() & AnimSource::VIRTUAL_FILL, 0);
         assert!(!rt_all.commit.virtuals()["root/budgeted-scroll/budgeted-rows"].has_deferred_overscan_fill());
         assert!(rt_all.commit.virtuals()["root/lazy-scroll/lazy-rows"].range.end < 42);
     }
