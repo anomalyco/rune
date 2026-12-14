@@ -156,7 +156,7 @@ impl QueueInterface for MetalQueue {
         );
     }
     fn submit(&self, command_buffers: &mut dyn Iterator<Item = DispatchCommandBuffer>) -> u64 {
-        let last = {
+        let (last, needs_retire) = {
             let mut st = self.0.lock();
             self.0.flush_held(&mut st);
             self.0.commit_clears(&mut st);
@@ -176,14 +176,20 @@ impl QueueInterface for MetalQueue {
                 let value = st.last;
                 keep.stamp_submit_with_pool(value, Some(&self.0.pool));
                 if drawable {
+                    // Reserve this frame's FIFO slot in `MTLCommandQueue` now so Metal begins
+                    // queue placement ahead of `Queue::present` (both async `presentDrawable:`
+                    // and transactional `commit` + `waitUntilScheduled`).
+                    cb.enqueue();
                     st.held = Some(Held { cb, value, keep, has_external_wait });
                 } else {
                     self.0.commit_pending(&mut st, Pending { value, cb, keep, drawable: None, has_external_wait });
                 }
             }
-            st.last
+            (st.last, !st.retire.is_empty() || !st.callbacks.is_empty())
         };
-        self.0.retire();
+        if needs_retire {
+            self.0.retire();
+        }
         self.0.trim_spares(false);
         last
     }
@@ -225,10 +231,16 @@ impl QueueInterface for MetalQueue {
                     Held { cb, value: st.last, keep: Keep::default(), has_external_wait: false }
                 }
             };
-            if !output.transaction {
+            // Commit the frame command buffer as early as possible (before queue bookkeeping)
+            // and drop `st` before `waitUntilScheduled()` so transactional `presentsWithTransaction`
+            // frames overlap GPU scheduling with any concurrent queue/pacing work while keeping
+            // synchronous `mtl_drawable.present()` flicker-free inside the active `CATransaction`.
+            let wait_cb = if output.transaction {
+                Some(cb.clone())
+            } else {
                 cb.presentDrawable(mtl_drawable);
-            }
-            let wait_cb = output.transaction.then(|| cb.clone());
+                None
+            };
             self.0.commit_pending(&mut st, Pending { value, cb, keep, drawable: Some(drawable.clone()), has_external_wait });
             st.frames.push_back(FrameEntry {
                 surface_id: output.surface_id,

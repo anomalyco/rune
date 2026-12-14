@@ -17,6 +17,10 @@ pub const UNIFORM_MEDIA_H: f32 = 196.0;
 pub const UNIFORM_CARD_H: f32 = UNIFORM_MEDIA_H + CARD_FOOTER_H;
 pub const STRIP_H: f32 = 480.0;
 pub const SHELF_OVERSCAN_VP: f32 = 2.0;
+/// Pre-window Frame-0 tile prewarm overscan (`1.15x` viewport) so Frame 0 displays 100% of initial
+/// visible tiles plus a safety guard while post-Frame-0 `VirtualFill::Budgeted` hydrates the full
+/// `SHELF_OVERSCAN_VP` scroll window.
+pub const SHELF_FRAME0_PREWARM_OVERSCAN_VP: f32 = 0.15;
 pub const SHELF_OVERSCAN_EDGE: f32 = 0.5;
 
 /// Visual layout mode for the 7,300-item image shelf.
@@ -245,7 +249,8 @@ impl Palette {
 
 /// Bitmask of procedural tile indices intersecting the shelf viewport expanded by `overscan_vp`
 /// viewport heights. At `0.0`, matches strictly visible cards for idle pruning; at
-/// `SHELF_OVERSCAN_VP`, matches the full strips/rows mounted on Frame 0 for parallel prewarm.
+/// `SHELF_FRAME0_PREWARM_OVERSCAN_VP`, matches the initial Frame-0 viewport plus guard for parallel
+/// prewarm without rasterizing the full `SHELF_OVERSCAN_VP` scroll window before first pixels.
 pub fn tile_mask_for_band(
     catalog: &Catalog,
     visible: &[usize],
@@ -547,7 +552,7 @@ mod tests {
         let mut uniform_catalog = Catalog::build();
         let visible: Vec<usize> = (0..uniform_catalog.items.len()).collect();
         let empty_masonry = MasonryPlan::empty();
-        let uniform_prewarm = tile_mask_for_band(
+        let uniform_full_overscan = tile_mask_for_band(
             &uniform_catalog,
             &visible,
             LayoutMode::Uniform,
@@ -555,6 +560,15 @@ mod tests {
             (WINDOW_W, WINDOW_H),
             0.0,
             SHELF_OVERSCAN_VP,
+        );
+        let uniform_prewarm = tile_mask_for_band(
+            &uniform_catalog,
+            &visible,
+            LayoutMode::Uniform,
+            &empty_masonry,
+            (WINDOW_W, WINDOW_H),
+            0.0,
+            SHELF_FRAME0_PREWARM_OVERSCAN_VP,
         );
         let uniform_vis = tile_mask_for_band(
             &uniform_catalog,
@@ -574,8 +588,14 @@ mod tests {
             0,
             "visible tiles must be a subset of Frame-0 prewarm"
         );
+        assert_eq!(
+            uniform_prewarm & !uniform_full_overscan,
+            0,
+            "Frame-0 prewarm must stay within runtime scroll overscan"
+        );
         assert!(
             uniform_prewarm.count_ones() >= 15
+                && uniform_prewarm.count_ones() < uniform_full_overscan.count_ones()
                 && (uniform_prewarm.count_ones() as usize) < TILE_POOL_SIZE
         );
         uniform_catalog.prewarm_tiles(uniform_prewarm);
@@ -596,7 +616,7 @@ mod tests {
         let mut masonry_catalog = Catalog::build();
         let mut masonry = MasonryPlan::empty();
         masonry.ensure(&masonry_catalog, &visible, WINDOW_W - SHELF_PAD * 2.0, 1);
-        let masonry_prewarm = tile_mask_for_band(
+        let masonry_full_overscan = tile_mask_for_band(
             &masonry_catalog,
             &visible,
             LayoutMode::Masonry,
@@ -604,6 +624,15 @@ mod tests {
             (WINDOW_W, WINDOW_H),
             0.0,
             SHELF_OVERSCAN_VP,
+        );
+        let masonry_prewarm = tile_mask_for_band(
+            &masonry_catalog,
+            &visible,
+            LayoutMode::Masonry,
+            &masonry,
+            (WINDOW_W, WINDOW_H),
+            0.0,
+            SHELF_FRAME0_PREWARM_OVERSCAN_VP,
         );
         let masonry_vis = tile_mask_for_band(
             &masonry_catalog,
@@ -619,8 +648,14 @@ mod tests {
             0,
             "visible masonry tiles must be a subset of Frame-0 prewarm"
         );
+        assert_eq!(
+            masonry_prewarm & !masonry_full_overscan,
+            0,
+            "Frame-0 masonry prewarm must stay within runtime scroll overscan"
+        );
         assert!(
             masonry_prewarm.count_ones() >= 15
+                && masonry_prewarm.count_ones() < masonry_full_overscan.count_ones()
                 && (masonry_prewarm.count_ones() as usize) < TILE_POOL_SIZE
         );
         masonry_catalog.prewarm_tiles(masonry_prewarm);

@@ -19,9 +19,10 @@ use rune::{
 };
 
 use crate::layout::{
-    CARD_GAP, FILTER_BAR_H, HEADER_H, LayoutMode, MasonryPlan, Palette, SHELF_OVERSCAN_EDGE,
-    SHELF_OVERSCAN_VP, SHELF_PAD, STRIP_H, UNIFORM_CARD_H, UNIFORM_MEDIA_H, WINDOW_H, WINDOW_W,
-    build_card, empty_shelf_state, mode_pill, shelf_columns, tag_chip, tile_mask_for_band,
+    CARD_GAP, FILTER_BAR_H, HEADER_H, LayoutMode, MasonryPlan, Palette,
+    SHELF_FRAME0_PREWARM_OVERSCAN_VP, SHELF_OVERSCAN_EDGE, SHELF_OVERSCAN_VP, SHELF_PAD, STRIP_H,
+    UNIFORM_CARD_H, UNIFORM_MEDIA_H, WINDOW_H, WINDOW_W, build_card, empty_shelf_state, mode_pill,
+    shelf_columns, tag_chip, tile_mask_for_band,
 };
 use crate::probes::{
     FirstPixelsPhase, FrameKind, IdleRamPhase, MAX_DISCARD_RETRIES, ProbeRecorder, ProbeState,
@@ -75,7 +76,7 @@ impl PrewarmedShelf {
             &masonry,
             (WINDOW_W, WINDOW_H),
             0.0,
-            SHELF_OVERSCAN_VP,
+            SHELF_FRAME0_PREWARM_OVERSCAN_VP,
         );
         catalog.prewarm_tiles(initial_tiles);
         Self {

@@ -130,7 +130,7 @@ impl ApplicationDelegate {
         if !is_bundled && !app.setActivationPolicy(NSApplicationActivationPolicy::Regular) {
             return;
         }
-        if self.ivars().default_menu {
+        if should_install_default_menu(self.ivars().default_menu, || app.mainMenu().is_some()) {
             menu::initialize(&app);
         }
         self.ivars().waker.borrow_mut().start();
@@ -177,7 +177,7 @@ impl ApplicationDelegate {
 
         // `will_finish_launching` did the rest already.
         if !self.ivars().init_dispatched.get() {
-            if self.ivars().default_menu {
+            if should_install_default_menu(self.ivars().default_menu, || app.mainMenu().is_some()) {
                 // The menubar initialization should be before the `NewEvents` event, to allow
                 // overriding of the default menu even if it's created
                 menu::initialize(&app);
@@ -495,20 +495,35 @@ fn min_timeout(a: Option<Instant>, b: Option<Instant>) -> Option<Instant> {
 /// If this becomes too bothersome to maintain, it can probably be removed
 /// without too much damage.
 #[inline]
+fn should_install_default_menu(default_menu: bool, has_main_menu: impl FnOnce() -> bool) -> bool {
+    default_menu && !has_main_menu()
+}
+
+#[inline]
 fn should_activate_window_on_launch(
     visible: bool,
+    already_key: bool,
     can_become_key: bool,
     wants_initial_activation: bool,
 ) -> bool {
-    visible && can_become_key && wants_initial_activation
+    visible && !already_key && can_become_key && wants_initial_activation
 }
 
 fn window_activation_hack(app: &NSApplication) {
     // TODO: Proper ordering of the windows
     app.windows().into_iter().for_each(|window| {
-        // Call `makeKeyAndOrderFront` only if the window is visible, can become key, and did not
-        // opt out of initial focus (`WindowAttributes::with_active(false)`), so non-activating
-        // panels and windows opened inactive via `orderFront:` stay inactive.
+        let visible = window.isVisible();
+        let already_key = visible && window.isKeyWindow();
+        let can_become_key = visible && !already_key && window.canBecomeKeyWindow();
+        if !can_become_key {
+            crate::tracing::trace!(
+                "Skipping activating invisible, already-key, or non-key window"
+            );
+            return;
+        }
+        // Call `makeKeyAndOrderFront` only if the window is visible, not already key, can become
+        // key, and did not opt out of initial focus (`WindowAttributes::with_active(false)`), so
+        // non-activating panels and windows opened inactive via `orderFront:` stay inactive.
         let wants_initial_activation = window.delegate().is_none_or(|delegate| {
             if delegate.isKindOfClass(super::window_delegate::WindowDelegate::class()) {
                 // SAFETY: Just checked that `delegate` is an instance of `WindowDelegate`.
@@ -520,8 +535,9 @@ fn window_activation_hack(app: &NSApplication) {
             }
         });
         if should_activate_window_on_launch(
-            window.isVisible(),
-            window.canBecomeKeyWindow(),
+            visible,
+            already_key,
+            can_become_key,
             wants_initial_activation,
         ) {
             crate::tracing::trace!("Activating visible window");
@@ -549,11 +565,21 @@ mod tests {
     }
 
     #[test]
+    fn default_menu_install_short_circuits_when_disabled_or_already_present() {
+        assert!(!should_install_default_menu(false, || {
+            panic!("default_menu == false must not query NSApplication::mainMenu")
+        }));
+        assert!(!should_install_default_menu(true, || true));
+        assert!(should_install_default_menu(true, || false));
+    }
+
+    #[test]
     fn window_activation_hack_respects_visibility_key_capability_and_active_intent() {
-        assert!(should_activate_window_on_launch(true, true, true));
-        assert!(!should_activate_window_on_launch(false, true, true));
-        assert!(!should_activate_window_on_launch(true, false, true));
-        assert!(!should_activate_window_on_launch(true, true, false));
-        assert!(!should_activate_window_on_launch(false, false, false));
+        assert!(should_activate_window_on_launch(true, false, true, true));
+        assert!(!should_activate_window_on_launch(true, true, true, true));
+        assert!(!should_activate_window_on_launch(false, false, true, true));
+        assert!(!should_activate_window_on_launch(true, false, false, true));
+        assert!(!should_activate_window_on_launch(true, false, true, false));
+        assert!(!should_activate_window_on_launch(false, false, false, false));
     }
 }
