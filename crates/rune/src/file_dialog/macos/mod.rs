@@ -37,6 +37,20 @@ pub(super) fn non_blank_label(opt: Option<&str>) -> Option<&str> {
     opt.filter(|s| !s.trim().is_empty() && !s.contains('\0'))
 }
 
+/// Clears options ignored by folder dialogs (`file_name` and `filters`) before constructing an
+/// `rfd::AsyncFileDialog`, so `rfd`'s macOS backend never appends `file_name` onto
+/// `starting_directory` during `pick_folder` / `pick_folders`.
+pub(super) fn sanitize_rfd_options(
+    kind: FileDialogKind,
+    mut options: FileDialogOptions,
+) -> FileDialogOptions {
+    if kind == FileDialogKind::Folder {
+        options.file_name = None;
+        options.filters.clear();
+    }
+    options
+}
+
 /// Returns `true` when macOS should present Rune's direct `NSOpenPanel` rather than `rfd`.
 pub(super) fn uses_native_open_panel(kind: FileDialogKind, options: &FileDialogOptions) -> bool {
     let custom_text = non_blank_label(options.confirm_label.as_deref()).is_some()

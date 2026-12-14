@@ -659,3 +659,30 @@ fn panel_response_abort_maps_to_error_instead_of_silent_cancel() {
         .expect_err("NSModalResponseAbort must surface an error for Save");
     assert!(err_save.0.contains("-1001"));
 }
+
+#[test]
+fn rfd_options_ignore_file_name_and_filters_for_folder_dialogs() {
+    use super::sanitize_rfd_options;
+
+    let opts = FileDialogOptions {
+        title: "Add Folders".into(),
+        directory: Some(PathBuf::from("/work")),
+        file_name: Some("ignored.txt".into()),
+        ..Default::default()
+    }
+    .filter("Rust", &["rs"]);
+
+    let folder = sanitize_rfd_options(FileDialogKind::Folder, opts.clone());
+    assert_eq!(folder.title, "Add Folders");
+    assert_eq!(folder.directory, Some(PathBuf::from("/work")));
+    assert_eq!(folder.file_name, None);
+    assert!(folder.filters.is_empty());
+
+    let open = sanitize_rfd_options(FileDialogKind::Open, opts.clone());
+    assert_eq!(open.file_name.as_deref(), Some("ignored.txt"));
+    assert_eq!(open.filters, opts.filters);
+
+    let save = sanitize_rfd_options(FileDialogKind::Save, opts.clone());
+    assert_eq!(save.file_name.as_deref(), Some("ignored.txt"));
+    assert_eq!(save.filters, opts.filters);
+}
