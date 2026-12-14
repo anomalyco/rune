@@ -913,7 +913,7 @@ fn fill_text_mutates_sole_owner_in_place_and_restores_layout_on_stale_epoch() {
 }
 
 #[test]
-fn focused_multiline_input_defers_fill_until_after_frame_zero_paint() {
+fn focused_multiline_input_shapes_visible_rows_on_frame_zero_and_defers_offscreen() {
     struct InputState {
         edit: crate::TextEdit,
     }
@@ -930,7 +930,7 @@ fn focused_multiline_input_defers_fill_until_after_frame_zero_paint() {
                 stick_bottom: false,
             })
             .child(
-                crate::text_input(&s.edit, TextStyle::new(12.0, 400.0).mono())
+                crate::text_input(&s.edit, TextStyle::new(12.0, 400.0).lh(16.0).mono())
                     .key("editor")
                     .w(260.0)
                     .wrap()
@@ -938,11 +938,17 @@ fn focused_multiline_input_defers_fill_until_after_frame_zero_paint() {
                     .on_edit(|s: &mut InputState| &mut s.edit),
             )
     }
-    let mut rt = Runtime::new(InputState { edit }, view, (320.0, 240.0), Env::new(true, 1.0));
+    let mut rt = Runtime::new(InputState { edit }, view, (320.0, 120.0), Env::new(true, 1.0));
     rt.frame(0.0);
+    let pl0 = doc_layout(&rt, "editor");
+    let visible: Vec<_> = pl0.paragraphs.iter().filter(|q| q.y < 100.0).collect();
     assert!(
-        doc_layout(&rt, "editor").waiting(),
-        "focused multi-line text_input must keep waiting() true after frame 0 paint",
+        visible.len() > 4 && visible.iter().all(|q| q.is_shaped()),
+        "frame 0 must shape all visible rows inside the viewport beyond the 4 eager leading lines",
+    );
+    assert!(
+        pl0.waiting(),
+        "offscreen lines beyond viewport + reach must stay deferred on frame 0",
     );
     let mut filled = false;
     for _ in 0..1_000 {
