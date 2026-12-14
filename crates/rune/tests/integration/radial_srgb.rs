@@ -440,38 +440,41 @@ fn srgb_blend_images_surfaces_keycaps_and_compositor() {
     );
 
     // 4. Secondary runtime (`--keys` and `--pointer` overlay) propagates srgb_blend.
-    let dir = std::env::temp_dir().join(format!("rune-keys-srgb-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let script_path = dir.join("script.json");
-    std::fs::write(
-        &script_path,
-        r#"[{"t": 0.0, "type": "key", "name": "a"}, {"t": 0.0, "type": "click", "x": 90, "y": 20}]"#,
-    )
-    .unwrap();
-    let (_, _, px_keys_srgb) = snap_app(
-        App::new(AppSpec::new("keys-srgb", (160.0, 80.0), || (), |_, _| el().size(160.0, 80.0).fill(hex("#808080").unwrap())))
-            .srgb_blend(true),
-        "keys-srgb",
-        &[
-            "--script",
-            script_path.to_str().unwrap(),
-            "--keys",
-            "bottom-left",
-            "--keys-theme",
-            "dark",
-            "--pointer",
-            "--at",
-            "0.25",
-        ],
-    );
-    std::fs::remove_dir_all(&dir).unwrap();
-    // Dark keycap at bottom-left (x=30, y=45) has fill oklcha(0.22, 0, 0, 0.96):
-    // sRGB-encoded fill is ~24/255 (blended ~26), whereas unpropagated linear fill into non-sRGB was ~4/255.
-    let p_cap = pixel(&px_keys_srgb, 160, 30, 45);
-    assert!(
-        p_cap[0] >= 20 && p_cap[0] <= 35,
-        "keycaps overlay runtime should encode cap fill in sRGB space (~26, not ~4), got {p_cap:?}"
-    );
+    #[cfg(feature = "keys-overlay")]
+    {
+        let dir = std::env::temp_dir().join(format!("rune-keys-srgb-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script_path = dir.join("script.json");
+        std::fs::write(
+            &script_path,
+            r#"[{"t": 0.0, "type": "key", "name": "a"}, {"t": 0.0, "type": "click", "x": 90, "y": 20}]"#,
+        )
+        .unwrap();
+        let (_, _, px_keys_srgb) = snap_app(
+            App::new(AppSpec::new("keys-srgb", (160.0, 80.0), || (), |_, _| el().size(160.0, 80.0).fill(hex("#808080").unwrap())))
+                .srgb_blend(true),
+            "keys-srgb",
+            &[
+                "--script",
+                script_path.to_str().unwrap(),
+                "--keys",
+                "bottom-left",
+                "--keys-theme",
+                "dark",
+                "--pointer",
+                "--at",
+                "0.25",
+            ],
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+        // Dark keycap at bottom-left (x=30, y=45) has fill oklcha(0.22, 0, 0, 0.96):
+        // sRGB-encoded fill is ~24/255 (blended ~26), whereas unpropagated linear fill into non-sRGB was ~4/255.
+        let p_cap = pixel(&px_keys_srgb, 160, 30, 45);
+        assert!(
+            p_cap[0] >= 20 && p_cap[0] <= 35,
+            "keycaps overlay runtime should encode cap fill in sRGB space (~26, not ~4), got {p_cap:?}"
+        );
+    }
 
     // 5. A Compositor sees the blend mode and the matching non-sRGB target format.
     static COMP_STATE: std::sync::OnceLock<(bool, wgpu::TextureFormat)> = std::sync::OnceLock::new();

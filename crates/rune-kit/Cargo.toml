@@ -7,12 +7,10 @@ description = "Generic, themable components for Rune. Components read only seman
 autotests = false
 
 [dependencies]
-# Always request `studio` on `rune-kit-core` so legacy `rune-kit` consumers with
-# `default-features = false` keep every studio component while sharing one canonical `Kit` type.
-rune-kit-core = { workspace = true, features = ["studio"] }
+rune-kit-core = { workspace = true }
 
 [features]
-default = ["syntax"]
+default = ["syntax", "studio"]
 # Built-in syntax highlighting via `rune-highlights` (80 languages). Disable with
 # `default-features = false` to drop the lexers when an app provides its own highlighter or
 # draws no code.
@@ -32,8 +30,9 @@ math = ["markdown", "rune-kit-core/math"]
 serde = ["rune-kit-core/serde"]
 # Phase timings for the headless benches (`markdown_resize`).
 frame-profile = ["rune-kit-core/frame-profile"]
-# Studio components are always enabled on `rune-kit`; exposed as pass-through aliases for explicit
-# feature lists.
+# Authoring and studio components. Enabled by default on `rune-kit` for backward compatibility;
+# disable with `default-features = false` (and opt back into `syntax` or individual studio
+# features as needed) to avoid compiling unused studio widgets.
 studio = ["rune-kit-core/studio"]
 ansi-log = ["rune-kit-core/ansi-log"]
 chart = ["rune-kit-core/chart"]
@@ -87,12 +86,15 @@ serde_json = { workspace = true }
 
 [[test]]
 name = "a11y"
+required-features = ["studio"]
 
 [[test]]
 name = "integration"
+required-features = ["studio"]
 
 [[test]]
 name = "labels"
+required-features = ["studio"]
 
 [[test]]
 name = "markdown"

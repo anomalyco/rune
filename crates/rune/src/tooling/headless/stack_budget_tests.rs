@@ -91,7 +91,7 @@ fn headless_pool_runs_on_2mib_thread_stack() {
                 "--snap".into(),
                 snap_path.to_str().unwrap().into(),
             ];
-            if cfg!(any(debug_assertions, feature = "keys-overlay")) {
+            if cfg!(feature = "keys-overlay") {
                 cpu_args.extend(["--keys".into(), "bottom-left".into(), "--pointer".into()]);
             }
             App::new(cpu_spec)
