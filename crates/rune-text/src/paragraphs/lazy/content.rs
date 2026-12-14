@@ -5,7 +5,7 @@ use std::borrow::Cow;
 use std::ops::Range;
 use std::rc::Rc;
 
-use super::super::keying::count_newlines;
+use super::super::keying::{common_end, common_start, count_newlines};
 
 /// Maximum inserted slice size eligible for piece-backed splicing before compacting to a single
 /// contiguous `Rc<str>`.
@@ -117,6 +117,45 @@ impl LazyContent {
             idx += 1;
         }
         total
+    }
+
+    /// Exact `(common_prefix, common_suffix)` byte lengths between `self` and `new_bytes`,
+    /// walking `self.pieces` forward with [`common_start`] and backward with [`common_end`]
+    /// without allocating.
+    pub(in crate::paragraphs) fn common_prefix_suffix(&self, new_bytes: &[u8]) -> (usize, usize) {
+        let new_len = new_bytes.len();
+        let mut prefix = 0usize;
+        for p in self.pieces.iter() {
+            if prefix >= new_len {
+                break;
+            }
+            let slice = p.as_str().as_bytes();
+            let step = common_start(slice, &new_bytes[prefix..]);
+            prefix += step;
+            if step < slice.len() {
+                break;
+            }
+        }
+        if prefix == self.len && self.len == new_len {
+            return (self.len, self.len);
+        }
+        let max_suffix = self.len.min(new_len) - prefix;
+        let mut suffix = 0usize;
+        for p in self.pieces.iter().rev() {
+            if suffix >= max_suffix {
+                break;
+            }
+            let slice = p.as_str().as_bytes();
+            let avail = slice.len().min(max_suffix - suffix);
+            let old_tail = &slice[slice.len() - avail..];
+            let new_tail = &new_bytes[new_len - suffix - avail..new_len - suffix];
+            let step = common_end(old_tail, new_tail);
+            suffix += step;
+            if step < avail {
+                break;
+            }
+        }
+        (prefix, suffix)
     }
 
     /// Exact byte equality against `s`, used by unfinished direct-editor rebreak verification.

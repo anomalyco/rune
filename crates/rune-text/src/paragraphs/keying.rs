@@ -463,7 +463,8 @@ pub(super) fn reuse_bounds(
     prev: &ParagraphLayout,
     content: &str,
     hint: Option<EditHint>,
-    lazy_rebreak_content: Option<&lazy::LazyContent>,
+    lazy_content: Option<&lazy::LazyContent>,
+    rebreak_any: bool,
     incoming_shape_key: Option<u64>,
     layout_spans: &[Span],
     layout_disjoint: bool,
@@ -477,7 +478,8 @@ pub(super) fn reuse_bounds(
     let new_len = new_bytes.len();
     let old_spans = keyed.spans.as_deref().unwrap_or(&[]);
 
-    let hint_diff = (|| -> Option<(usize, usize, bool)> {
+    // Compute `verified_hint` once to avoid repeating `fx_hash_bytes` across fast/fallback paths.
+    let verified_hint = (|| -> Option<(u64, EditHint, bool)> {
         let (prev_model, prev_rev, h) = (keyed.model_id?, keyed.rev?, hint?);
         if prev_model != h.model_id {
             return None;
@@ -492,6 +494,10 @@ pub(super) fn reuse_bounds(
         if !certified && fx_hash_bytes(new_bytes) != h.text_hash {
             return None;
         }
+        Some((prev_rev, h, certified))
+    })();
+
+    let hint_diff = verified_hint.and_then(|(prev_rev, h, certified)| -> Option<(usize, usize, bool)> {
         if h.rev == prev_rev && keyed.text_hash == h.text_hash && old_len == new_len {
             if !certified && let Some(lazy) = prev.lazy.as_deref() && !lazy.content.eq_str(content) {
                 return None;
@@ -526,25 +532,33 @@ pub(super) fn reuse_bounds(
             return None;
         }
         Some((at, old_len - after_removed, certified))
-    })();
+    });
 
     let (raw_prefix, raw_suffix, certified) = if let Some((p, s, c)) = hint_diff {
         (p, s, c)
     } else if let Some(old) = keyed.content.as_deref() {
         let (p, s) = diff_cached(old.as_bytes(), new_bytes, last);
         (p, s, false)
-    } else if let Some(lazy_old) = lazy_rebreak_content
+    } else if let Some((prev_rev, h, _)) = verified_hint
+        && h.rev != prev_rev
+        && let Some(lazy_old) = lazy_content
+        && lazy_old.len() == old_len
+    {
+        let (p, s) = lazy_old.common_prefix_suffix(new_bytes);
+        (p, s, true)
+    } else if rebreak_any
+        && let Some(lazy_old) = lazy_content
         && lazy_old.len() == old_len
         && old_len == new_len
         && hint.is_none_or(|h| h.text_hash == keyed.text_hash)
         && lazy_old.eq_str(content)
     {
-        (old_len, old_len, false)
+        (old_len, old_len, true)
     } else {
         return None;
     };
 
-    let (prefix, suffix) = bound_by_spans(
+    let (mut prefix, suffix) = bound_by_spans(
         old_spans,
         keyed.disjoint_spans,
         old_len,
@@ -554,9 +568,12 @@ pub(super) fn reuse_bounds(
         raw_prefix,
         raw_suffix,
     );
-    let suffix = suffix.min(old_len.min(new_len) - prefix);
-    if !content.is_char_boundary(prefix) || !content.is_char_boundary(new_len - suffix) {
-        return None;
+    let mut suffix = suffix.min(old_len.min(new_len) - prefix);
+    while prefix > 0 && !content.is_char_boundary(prefix) {
+        prefix -= 1;
+    }
+    while suffix > 0 && !content.is_char_boundary(new_len - suffix) {
+        suffix -= 1;
     }
     let ps = &prev.paragraphs;
     // Before the edit: paragraph `i` ends before `prefix` iff its following line starts at `<= prefix`.

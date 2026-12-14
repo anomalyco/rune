@@ -86,19 +86,22 @@ impl TextSystem {
         };
         let (content, style) = (spec.content, spec.style);
         let (bytes, ps) = (content.as_bytes(), &prev_ref.paragraphs);
-        let (head_len, tail_start, delta) = (bounds.head_len, bounds.tail_start, bounds.byte_delta);
-        let old_mid = &ps[head_len..tail_start];
+        let (head_len, mut tail_start, delta) = (bounds.head_len, bounds.tail_start, bounds.byte_delta);
+        let mut entering = bounds.entering;
         if let Some(pl) = prev_ref.lazy.as_deref()
             && (!can_defer
                 || !pl.has_config_parity(spec, scale, style_key, forced, start_flow)
-                || !old_mid.iter().all(Paragraph::is_shaped))
+                || !ps[head_len..tail_start].iter().all(Paragraph::is_shaped))
         {
             return SpliceOutcome::Fallback;
         }
         let at = if head_len == 0 { 0 } else { next_line_start(bytes, ps[head_len - 1].end_byte()) };
         let head_flow = if head_len == 0 { start_flow } else { ps[head_len - 1].flow() };
-        let t_new = if tail_start < ps.len() {
-            (ps[tail_start].start_byte() as isize + delta) as usize
+        let mut t_new = if tail_start < ps.len() {
+            let Some(tn) = ps[tail_start].start_byte().checked_add_signed(delta) else {
+                return SpliceOutcome::RejectBounds;
+            };
+            tn
         } else {
             content.len()
         };
@@ -118,7 +121,7 @@ impl TextSystem {
             return SpliceOutcome::Fallback;
         };
         let old_len = prev_keyed_ref.doc_len;
-        let t_old = if tail_start < ps.len() { ps[tail_start].start_byte() } else { old_len };
+        let mut t_old = if tail_start < ps.len() { ps[tail_start].start_byte() } else { old_len };
         let mut verified_lazy_content = match prev_ref.lazy.as_deref() {
             Some(pl) => {
                 if at > t_old || at > t_new {
@@ -134,10 +137,59 @@ impl TextSystem {
         let mut dirty_found = take_dirty_found();
         dirty_found.clear();
         key_paragraphs(spec, layout_spans, style_key, layout_disjoint, at, dirty_end, head_flow, forced, None, &mut self.line_scan, &mut dirty_found);
-        if tail_start < ps.len() && dirty_found.last().map_or(head_flow, |f| f.2) != bounds.entering {
-            return_dirty_found(dirty_found);
-            return SpliceOutcome::Fallback;
+        // Bounded shaped-tail direction convergence: when a direction flip reaches `tail_start`,
+        // advance across up to `LAZY_MIN` already-shaped tail paragraphs until a strong character
+        // restores `entering` flow; if a waiting run or `LAZY_MIN` is reached, fall back so
+        // `lay_out_paragraphs` can defer the remaining neutral tail via `tail_runs`.
+        let mut converged_steps = 0usize;
+        while tail_start < ps.len() && dirty_found.last().map_or(head_flow, |f| f.2) != entering {
+            if converged_steps >= LAZY_MIN || !ps[tail_start].is_shaped() {
+                return_dirty_found(dirty_found);
+                return SpliceOutcome::Fallback;
+            }
+            let (Some(p_start), Some(p_end)) = (
+                ps[tail_start].start_byte().checked_add_signed(delta),
+                ps[tail_start].end_byte().checked_add_signed(delta),
+            ) else {
+                return_dirty_found(dirty_found);
+                return SpliceOutcome::RejectBounds;
+            };
+            if p_start > p_end || p_end > content.len() || !content.is_char_boundary(p_start) || !content.is_char_boundary(p_end) {
+                return_dirty_found(dirty_found);
+                return SpliceOutcome::RejectBounds;
+            }
+            let cur_flow = dirty_found.last().map_or(head_flow, |f| f.2);
+            key_paragraphs(spec, layout_spans, style_key, layout_disjoint, p_start, p_end, cur_flow, forced, None, &mut self.line_scan, &mut dirty_found);
+            entering = ps[tail_start].flow();
+            tail_start += 1;
+            converged_steps += 1;
+            t_old = if tail_start < ps.len() { ps[tail_start].start_byte() } else { old_len };
+            t_new = if tail_start < ps.len() {
+                let Some(tn) = ps[tail_start].start_byte().checked_add_signed(delta) else {
+                    return_dirty_found(dirty_found);
+                    return SpliceOutcome::RejectBounds;
+                };
+                tn
+            } else {
+                content.len()
+            };
         }
+        if converged_steps > 0
+            && let Some(pl) = prev_ref.lazy.as_deref()
+        {
+            if at > t_old || at > t_new {
+                return_dirty_found(dirty_found);
+                return SpliceOutcome::RejectBounds;
+            }
+            match pl.content.splice_checked(old_len, at, t_old, &content[at..t_new], content, bounds.certified) {
+                Some(c) => verified_lazy_content = Some(c),
+                None => {
+                    return_dirty_found(dirty_found);
+                    return SpliceOutcome::RejectBounds;
+                }
+            }
+        }
+        let old_mid = &ps[head_len..tail_start];
 
         // All preconditions verified: this splice is committed to succeed. Capture read-only state
         // from `prev_ref` before optionally unwrapping it for in-place `Vec<Paragraph>` reuse.

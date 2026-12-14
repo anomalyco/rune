@@ -224,14 +224,14 @@ impl TextSystem {
             && align == Alignment::Start && start_flow == Flow::Ltr && forced != Some(Flow::Rtl)));
         let mut bounds = {
             let prev = prev_rc.as_deref();
-            let lazy_rebreak_source = prev
-                .filter(|_| input && can_defer && (rebreak || rebreak_first))
+            let lazy_source = prev
+                .filter(|_| input && can_defer)
                 .and_then(|p| p.lazy.as_deref())
                 .filter(|l| l.has_config_parity(spec, scale, style_key, forced, start_flow))
                 .map(|l| &l.content);
             prev
                 .filter(|_| no_pills_or_blocks)
-                .and_then(|p| reuse_bounds(p, content, hint, lazy_rebreak_source, spec.shape_key, &layout_spans, layout_disjoint, style_key, start_flow, &mut self.last_diff))
+                .and_then(|p| reuse_bounds(p, content, hint, lazy_source, rebreak || rebreak_first, spec.shape_key, &layout_spans, layout_disjoint, style_key, start_flow, &mut self.last_diff))
         };
         if let Some(b) = bounds
             && prev_rc.is_some()
@@ -290,7 +290,11 @@ impl TextSystem {
                         (s, e, q.flow(), q.key, Box::default(), q.is_run().then_some((q.height, q.widths[0], q.lines)))
                     }));
                 } else {
-                    key_paragraphs(spec, &layout_spans, style_key, layout_disjoint, t, content.len(), start_flow, forced, None, &mut self.line_scan, &mut found);
+                    let tail_ascii = (can_defer && (measuring || content.len().saturating_sub(t) > LAZY_MIN && count_newlines(&bytes[t..]) >= LAZY_MIN))
+                        .then(|| ascii.clone().or_else(|| self.ascii_line_with(style, scale, spec.wrap_anywhere, spec.element_features).filter(|a| !spec.by_line || a.fixed_pitch)))
+                        .flatten();
+                    let tail_runs = tail_ascii.as_deref().map(|m| Runs { ascii: m, max_width, edit: true, eager: (eager_s.saturating_sub(found.len()), eager_e) });
+                    key_paragraphs(spec, &layout_spans, style_key, layout_disjoint, t, content.len(), start_flow, forced, tail_runs, &mut self.line_scan, &mut found);
                 }
             }
             None => key_paragraphs(spec, &layout_spans, style_key, layout_disjoint, at, content.len(), start_flow, forced, runs, &mut self.line_scan, &mut found),

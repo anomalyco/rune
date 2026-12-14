@@ -27,6 +27,8 @@ mod keying;
 mod layout;
 mod lazy;
 #[cfg(test)]
+mod lazy_burst_tests;
+#[cfg(test)]
 mod lazy_splice_tests;
 #[cfg(test)]
 mod nowrap_tests;
