@@ -125,10 +125,11 @@ impl RuntimeCore {
             } else {
                 1.0
             };
-            let fallback_baked = if self.tree.has_retained_layer {
-                self.maybe_prepare_retained_fallback_paint(i, s, &mut pinh, &mut pcold_buf)
-            } else { None };
-            if fallback_baked.is_none() && let Some(len) = self.keep_or_paint(i, &pinh, pinh_clips, pcold_buf.as_ref(), &mut glyph_count) {
+            let fallback_baked = self.tree.has_retained_layer.then(|| self.maybe_prepare_retained_fallback_paint(i, s, &mut pinh, &mut pcold_buf)).flatten();
+            if fallback_baked.is_none()
+                && let Some(len) = self.keep_or_paint(i, &pinh, pinh_clips, pcold_buf.as_ref(), &mut glyph_count)
+                    .or_else(|| self.try_skip_offscreen_subtree(i, &pinh, pinh_clips, pcold_buf.as_ref(), parent_cold, parent_clip_id, vp, s, tree_order))
+            {
                 skip_to = paint_index + len;
                 continue;
             }
