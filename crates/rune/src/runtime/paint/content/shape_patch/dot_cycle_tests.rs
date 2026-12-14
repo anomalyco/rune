@@ -192,6 +192,7 @@ fn quiet_repaint_shifting_splice_declines_with_kept_dot_cycles_without_underflow
         col()
             .key("root")
             .size(180.0, 80.0)
+            .gap(4.0)
             .fill(BG)
             .child(el().key("chart").size(120.0, 24.0).shape_with_rev(
                 Rc::clone(&s.rev),
@@ -285,6 +286,7 @@ fn quiet_repaint_shifting_splice_declines_with_kept_dot_cycles_without_underflow
         col()
             .key("root")
             .size(180.0, 80.0)
+            .gap(4.0)
             .fill(BG)
             .child(
                 el().key("dc-before")
