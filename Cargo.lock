@@ -5699,6 +5699,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "shelf-bench"
+version = "0.0.1"
+dependencies = [
+ "procwatch",
+ "rune",
+]
+
+[[package]]
 name = "shlex"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

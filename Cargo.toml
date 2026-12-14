@@ -83,6 +83,7 @@ members = [
     "examples/site-scenes",
     "examples/psychoscript-panel",
     "examples/perf-bench",
+    "examples/shelf-bench",
 ]
 # Default cargo check/test targets: the core framework, libraries and theme.
 # Excludes examples/*, www/app, rune-psychoscript (optional pure-Rust JS scripting crate), rune-notify/rune-mac
