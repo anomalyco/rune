@@ -287,23 +287,18 @@ impl TextSystem {
     /// a settled `Residency::GpuMask(g)` entry whose `OutlineStore` record was already released,
     /// using the retained font blob (`masks.fonts`) and variation coordinates (`outline_coords`).
     pub(crate) fn reconstruct_gpu_mask(&self, key: &GlyphKey, g: crate::atlas::AtlasGlyph) -> Option<Vec<u8>> {
+        self.reconstruct_gpu_mask_at(key, g, [0, 0])
+    }
+
+    pub(crate) fn reconstruct_gpu_mask_at(&self, key: &GlyphKey, g: crate::atlas::AtlasGlyph, at: [u32; 2]) -> Option<Vec<u8>> {
         let blob = self.mask_font_blob(key.font)?;
         let coords: &[i16] = self
             .outline_coords
             .get(&(key.font, key.index(), key.coords))
             .map_or(&[], |c| c.as_ref());
         let mut scratch = GpuMaskScratch::unbounded();
-        reconstruct_gpu_mask_inner(
-            &mut scratch,
-            key,
-            u32::from(g.w),
-            u32::from(g.h),
-            g.lcd,
-            blob.as_ref(),
-            coords,
-            CgHintSource::Live(&self.apple),
-        )
-        .then_some(scratch.bytes)
+        reconstruct_gpu_mask_inner(&mut scratch, key, at, u32::from(g.w), u32::from(g.h), g.lcd, blob.as_ref(), coords, CgHintSource::Live(&self.apple))
+            .then_some(scratch.bytes)
     }
 
     /// Copies `quad`'s grayscale coverage mask (`w × h` bytes, `0..=255`, row-major) into `out`.
@@ -464,6 +459,7 @@ pub(crate) fn reconstruct_gpu_mask_with_scratch(
     reconstruct_gpu_mask_inner(
         scratch,
         key,
+        [0, 0],
         raw_w,
         h,
         lcd,
@@ -477,6 +473,7 @@ pub(crate) fn reconstruct_gpu_mask_with_scratch(
 fn reconstruct_gpu_mask_inner(
     scratch: &mut GpuMaskScratch,
     key: &GlyphKey,
+    at: [u32; 2],
     raw_w: u32,
     h: u32,
     lcd: bool,
@@ -678,7 +675,7 @@ fn reconstruct_gpu_mask_inner(
     }
     scratch.bytes.clear();
     scratch.bytes.reserve(need);
-    outline::fill_mask(store, &fill, [0, 0], raw_w, h, &mut scratch.bytes);
+    outline::fill_mask(store, &fill, at, raw_w, h, &mut scratch.bytes);
     scratch.bytes.len() == need
 }
 
