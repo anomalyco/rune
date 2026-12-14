@@ -197,8 +197,8 @@ fn try_preplan_scroll(
         scroll_scratch,
     ) {
         scroll::HintedScrollOutcome::Planned(sp) => sp,
-        scroll::HintedScrollOutcome::RejectedAfterDelta => {
-            ctx.record_tested((hdx, hdy));
+        scroll::HintedScrollOutcome::RejectedAfterDelta(vote_rect) => {
+            ctx.record_tested((hdx, hdy), vote_rect);
             return PreplanScroll::None(ctx);
         }
         scroll::HintedScrollOutcome::NoCandidate => {

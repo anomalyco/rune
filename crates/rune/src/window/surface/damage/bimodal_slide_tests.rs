@@ -330,32 +330,34 @@ fn vertical_scroll_succeeds_even_when_stratified_samples_hit_horizontal_or_stati
 }
 
 #[test]
-fn tested_deltas_preserve_multiple_rejections_and_no_candidate_never_suppresses_vote_axis() {
+fn tested_deltas_preserve_multiple_rejections_and_allow_wider_full_scan_vote_rect() {
     let size = (1920u32, 1040u32);
 
     // Part (a): Two rejected hints must NEVER overwrite the first rejection and re-run it via `vote_axis`.
-    // Build a scene where `(-8, 0)` is the winning `Axis::Horizontal` candidate (1,200 glyphs) and
-    // `(-16, 0)` is a secondary rejected candidate (400 glyphs), plus 43 unmatched bars (> 45% dirty)
-    // forcing both `(-8, 0)` and `(-16, 0)` to be rejected by `plan_scroll_for_delta`.
+    // Interleave `[1 × (-16, 0), 3 × (-8, 0)]` across 400 rounds (`400` glyphs at `-16`, `1,200`
+    // glyphs at `-8`) so `collect_hinted_vote_rect` reaches ALL voters for BOTH `(-8, 0)` and
+    // `(-16, 0)` well inside the 1,024-probe budget, paired with 43 unmatched bars (> 45% dirty)
+    // forcing both candidates to run and fail inside `plan_scroll_for_delta`.
     let build_two_rejected = |dx1: f32, dx2: f32, flip_bars: bool| -> Vec<Instance> {
         let mut out = Vec::with_capacity(1_700);
         let clip1 = [20.0, 0.0, 520.0, 1040.0];
-        for i in 0..1_200usize {
-            out.push(mk_glyph(
-                40.0 + (i % 40) as f32 * 11.0 + dx1,
-                20.0 + (i / 40) as f32 * 32.0,
-                1_000.0 + i as f32,
-                clip1,
-            ));
-        }
         let clip2 = [540.0, 0.0, 1000.0, 1040.0];
-        for i in 0..400usize {
+        for r in 0..400usize {
             out.push(mk_glyph(
-                560.0 + (i % 20) as f32 * 20.0 + dx2,
-                20.0 + (i / 20) as f32 * 48.0,
-                5_000.0 + i as f32,
+                564.0 + (r % 20) as f32 * 20.0 + dx2,
+                20.0 + (r / 20) as f32 * 48.0,
+                5_000.0 + r as f32,
                 clip2,
             ));
+            for k in 0..3usize {
+                let i = r * 3 + k;
+                out.push(mk_glyph(
+                    40.0 + (i % 40) as f32 * 11.0 + dx1,
+                    20.0 + (i / 40) as f32 * 32.0,
+                    1_000.0 + i as f32,
+                    clip1,
+                ));
+            }
         }
         let clip_b = [1020.0, 0.0, 1920.0, 1040.0];
         let bar_fill = if flip_bars { [0.65, 0.25, 0.30, 1.0] } else { [0.20, 0.25, 0.30, 1.0] };
@@ -367,16 +369,25 @@ fn tested_deltas_preserve_multiple_rejections_and_no_candidate_never_suppresses_
     let a0 = build_two_rejected(0.0, 0.0, false);
     let a1 = build_two_rejected(-8.0, -16.0, true);
 
+    // Pre-diff tests `(-8, 0)` and records its exact rejected `(delta, vote_rect)`.
+    let mut s_pre = scroll::ScrollScratch::default();
+    let scroll::HintedScrollOutcome::RejectedAfterDelta(vote_rect_neg8) =
+        scroll::plan_scroll_hinted(&a0, &a1, 0, 0, -8, 0, size, &[], &mut s_pre)
+    else {
+        panic!("expected (-8, 0) to run plan_scroll_for_delta and return RejectedAfterDelta");
+    };
+    assert_eq!(s_pre.delta_plan_calls, 1);
+
     let mut ctx = scroll::ScrollPlanContext::default();
-    ctx.record_tested((-8, 0)); // Already rejected during pre-diff planning.
+    ctx.record_tested((-8, 0), vote_rect_neg8);
     let mut s = scroll::ScrollScratch::default();
     let res = scroll::plan_scroll_with_context(&a0, &a1, size, &[], 0, Some((-16, 0)), ctx, &mut s);
     assert!(res.is_none(), "both (-16, 0) and (-8, 0) must be rejected on >45% dirty bars");
-    // Only `(-16, 0)` should have invoked `plan_scroll_for_delta`; `(-8, 0)` from `vote_axis`
-    // must still be remembered in `tested_deltas` and skipped!
+    // `(-16, 0)` actually ran `plan_scroll_for_delta` once, and `(-8, 0)` from `vote_axis`
+    // matched the recorded `((-8, 0), vote_rect_neg8)` and was NOT re-run!
     assert_eq!(
         s.delta_plan_calls, 1,
-        "second rejected hint (-16, 0) must not overwrite first rejection (-8, 0) (got {} calls)",
+        "second rejected hint (-16, 0) must run once and must not overwrite first rejection (-8, 0) (got {} calls)",
         s.delta_plan_calls,
     );
 
@@ -387,9 +398,6 @@ fn tested_deltas_preserve_multiple_rejections_and_no_candidate_never_suppresses_
     let build_delayed_scroll = |scroll_y: f32, tag_offset: f32| -> Vec<Instance> {
         let mut out = Vec::with_capacity(1_800);
         out.push(mk_rect(0.0, 0.0, 1280.0, 720.0, CLEAR, NO_CLIP));
-        // 600 unmatched prefix items (> RESYNC_INITIAL = 512) inside a tiny 40×40 corner badge
-        // (`< 0.2%` of viewport) so `collect_hinted_vote_rect` exhausts `MAX_HINT_RESYNC_PROBES`
-        // with `votes == 0` and returns `NoCandidate` without ever calling `plan_scroll_for_delta`!
         let badge_clip = [4.0, 4.0, 44.0, 44.0];
         for i in 0..600usize {
             out.push(mk_glyph(
@@ -399,7 +407,6 @@ fn tested_deltas_preserve_multiple_rejections_and_no_candidate_never_suppresses_
                 badge_clip,
             ));
         }
-        // Valid vertical scrolling content (`dy = -24`) covering > 70% of the viewport.
         for row in 0..30usize {
             let y = 48.0 + row as f32 * 24.0 - scroll_y;
             if y + 24.0 <= 48.0 || y >= 700.0 {
@@ -420,12 +427,8 @@ fn tested_deltas_preserve_multiple_rejections_and_no_candidate_never_suppresses_
         matches!(outcome, scroll::HintedScrollOutcome::NoCandidate),
         "long unmatched prefix must yield NoCandidate before running plan_scroll_for_delta",
     );
-    assert_eq!(
-        s_hint.delta_plan_calls, 0,
-        "NoCandidate must not have called plan_scroll_for_delta",
-    );
+    assert_eq!(s_hint.delta_plan_calls, 0);
 
-    // Full `Damage` pipeline with `prev_delta` or no hint still finds `(0, -24)` via `vote_axis`!
     let mut dmg = Damage::default();
     let _ = dmg.plan_with_images_surfaces_and_scroll_hint_inline(
         None, &d0, size_v, CLEAR, 1, GlyphAtlas::default(), [0.0; 2], true, &[], &[], 0, true, false,
@@ -440,6 +443,87 @@ fn tested_deltas_preserve_multiple_rejections_and_no_candidate_never_suppresses_
         );
     };
     assert_eq!(blit.delta(), (0, -24));
+
+    // Part (c): Narrow-strip counterexample — 8 matching glyphs in a `< MIN_BLIT_DIM` (14 px tall)
+    // strip followed by an unmatched corner badge that exhausts the 1,024-probe resync budget
+    // before an index-shifted virtualized vertical list for the SAME delta `(0, -24)`.
+    // Pre-diff `plan_scroll_hinted` runs `plan_scroll_for_delta` on the narrow `vote_rect` and
+    // rejects it (`MIN_BLIT_DIM`), returning `RejectedAfterDelta(narrow_rect)`. Because
+    // `ScrollPlanContext` keys rejections by BOTH `(dx, dy)` and `vote_rect`, post-diff `vote_axis`
+    // produces the strictly wider full-screen `vote_rect` for `(0, -24)` and STILL succeeds with
+    // `InlinePlan::ScrollBlit`!
+    let build_narrow_plus_badge_scroll = |scroll_y: f32, tag_offset: f32| -> Vec<Instance> {
+        let mut out = Vec::with_capacity(1_200);
+        out.push(mk_rect(0.0, 0.0, 1280.0, 720.0, CLEAR, NO_CLIP));
+        // 8 matching glyphs in a single 12 px tall row (`y = 84 -> 60`, height 14 px < MIN_BLIT_DIM = 32).
+        for col in 0..8usize {
+            out.push(mk_glyph(
+                180.0 + col as f32 * 24.0,
+                84.0 - scroll_y,
+                70_000.0 + col as f32,
+                vp_clip,
+            ));
+        }
+        // 60 unmatched corner-badge glyphs (`[4..44, 4..44]`, < 0.2% of viewport): with `votes == 8`,
+        // `win == 32` consumes 96 probes/step and exhausts `MAX_HINT_RESYNC_PROBES` (1,024) in 11
+        // steps before reaching the index-shifted virtualized list below.
+        let badge_clip = [4.0, 4.0, 44.0, 44.0];
+        for i in 0..60usize {
+            out.push(mk_glyph(
+                6.0 + (i % 4) as f32 * 8.0,
+                6.0 + ((i / 4) % 4) as f32 * 8.0,
+                tag_offset + i as f32,
+                badge_clip,
+            ));
+        }
+        // Index-shifted virtualized vertical list (`30` rows × `36` cols = `1,008` visible glyphs,
+        // row 0 exits and row 28 enters on `scroll_y = 24.0` -> index offset +36) covering > 70%
+        // of the viewport.
+        for row in 0..30usize {
+            let y = 108.0 + row as f32 * 24.0 - scroll_y;
+            if y + 24.0 <= 108.0 || y >= 700.0 {
+                continue;
+            }
+            for col in 0..36usize {
+                out.push(mk_glyph(
+                    180.0 + col as f32 * 29.0,
+                    y + 3.0,
+                    80_000.0 + (row * 64 + col) as f32,
+                    vp_clip,
+                ));
+            }
+        }
+        out
+    };
+    let n0 = build_narrow_plus_badge_scroll(0.0, 200.0);
+    let n1 = build_narrow_plus_badge_scroll(24.0, 90_000.0);
+
+    let mut s_narrow = scroll::ScrollScratch::default();
+    let scroll::HintedScrollOutcome::RejectedAfterDelta(narrow_rect) =
+        scroll::plan_scroll_hinted(&n0, &n1, 1, 0, 0, -24, size_v, &[], &mut s_narrow)
+    else {
+        panic!("narrow 8-glyph strip + long badge must reject inside plan_scroll_for_delta");
+    };
+    assert_eq!(s_narrow.delta_plan_calls, 1);
+    assert!(
+        narrow_rect[3] - narrow_rect[1] < 32,
+        "truncated hinted vote_rect must be narrower than MIN_BLIT_DIM (got {narrow_rect:?})",
+    );
+
+    let mut dmg_n = Damage::default();
+    let _ = dmg_n.plan_with_images_surfaces_and_scroll_hint_inline(
+        None, &n0, size_v, CLEAR, 1, GlyphAtlas::default(), [0.0; 2], true, &[], &[], 0, true, false,
+    );
+    let planned_n = dmg_n.plan_with_images_surfaces_and_scroll_hint_inline(
+        Some(&n0), &n1, size_v, CLEAR, 1, GlyphAtlas::default(), [0.0; 2], true, &[], &[], 0, true, false,
+    );
+    let InlinePlan::ScrollBlit { blit: blit_n, .. } = planned_n.plan else {
+        panic!(
+            "rejected narrow hinted vote_rect must not suppress wider full-scan ScrollBlit for same delta, got {:?}",
+            planned_n.plan,
+        );
+    };
+    assert_eq!(blit_n.delta(), (0, -24));
 }
 
 #[test]

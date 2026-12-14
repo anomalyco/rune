@@ -261,7 +261,7 @@ pub(super) fn plan_scroll_hinted(
     if has_layers { map_all_layer_ends(old, new, s); }
     match plan_scroll_for_delta(old, new, prefix, suffix, dx, dy, vote_rect, size, extra_dirty, has_layers, has_hazards, s) {
         Some(plan) => HintedScrollOutcome::Planned(plan),
-        None => HintedScrollOutcome::RejectedAfterDelta,
+        None => HintedScrollOutcome::RejectedAfterDelta(vote_rect),
     }
 }
 
@@ -275,9 +275,9 @@ pub(super) fn plan_scroll(
     plan_scroll_with_context(old, new, size, extra_dirty, skip_prefix, hint, ScrollPlanContext::default(), s)
 }
 
-/// Like [`plan_scroll`], reusing pre-diff context (`ctx`) so post-diff planning never re-runs
-/// `plan_scroll_for_delta` on any delta that already ran and returned `None` (across both hinted
-/// and `vote_axis` candidates), while preserving full exactness across both axes.
+/// Like [`plan_scroll`], reusing pre-diff context (`ctx`) so post-diff planning skips exact
+/// duplicate `(delta, vote_rect)` evaluations without suppressing a wider full-scan `vote_rect`
+/// for the same delta, while preserving full exactness across both axes.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn plan_scroll_with_context(
     old: &[Instance], new: &[Instance], size: (u32, u32), extra_dirty: &[[u32; 4]],
@@ -295,21 +295,21 @@ pub(super) fn plan_scroll_with_context(
     let (prefix, suffix) = trim_common_edges(old, new, skip_prefix);
     if has_layers { map_all_layer_ends(old, new, s); }
     if let Some((hdx, hdy)) = hint
-        && !ctx.was_tested((hdx, hdy))
         && let Some(vote_rect) = collect_hinted_vote_rect(old, new, prefix, suffix, hdx, hdy, size)
+        && !ctx.was_tested((hdx, hdy), vote_rect)
     {
         if let Some(plan) = plan_scroll_for_delta(old, new, prefix, suffix, hdx, hdy, vote_rect, size, extra_dirty, has_layers, has_hazards, s) {
             return Some(plan);
         }
-        ctx.record_tested((hdx, hdy));
+        ctx.record_tested((hdx, hdy), vote_rect);
     }
     for axis in [Axis::Vertical, Axis::Horizontal] {
         let Some((dx, dy, vote_rect)) = vote_axis(old, new, size, s, axis) else { continue };
-        if ctx.was_tested((dx, dy)) { continue; }
+        if ctx.was_tested((dx, dy), vote_rect) { continue; }
         if let Some(plan) = plan_scroll_for_delta(old, new, prefix, suffix, dx, dy, vote_rect, size, extra_dirty, has_layers, has_hazards, s) {
             return Some(plan);
         }
-        ctx.record_tested((dx, dy));
+        ctx.record_tested((dx, dy), vote_rect);
     }
     None
 }
