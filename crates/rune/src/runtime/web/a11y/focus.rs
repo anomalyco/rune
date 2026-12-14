@@ -6,8 +6,9 @@ use std::hash::{Hash, Hasher};
 
 use serde_json::{Value, json};
 
+use super::patch::clean_zero;
 use super::text::{clean_slice_for, link_description};
-use super::{A11yMirror, CheckedAttr, RuntimeCore, checked_attr, checked_str, clean_slice, finite_range};
+use super::{A11yMirror, CheckedAttr, RuntimeCore, checked_attr, checked_str, clean_slice, finite_range, round1};
 use crate::a11y::roles;
 
 #[derive(Clone, Copy)]
@@ -115,54 +116,93 @@ impl RuntimeCore {
         hasher.finish().max(1)
     }
 
+    /// Focused target's CSS-pixel border box `[x, y, w, h]` relative to the canvas viewport,
+    /// scaled by UI zoom and quantized to 0.1 px (matching `mirror_rect`).
+    fn web_focus_rect(&self, i: usize, inline_link: Option<usize>) -> [f32; 4] {
+        let b = match inline_link {
+            Some(k) => self
+                .link_boxes_for(i, k, self.drawn_box(i))
+                .into_iter()
+                .map(|(_, r)| r)
+                .reduce(|a, b| [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])])
+                .unwrap_or_else(|| self.drawn_box(i)),
+            None => self.drawn_box(i),
+        };
+        let z = f64::from(self.zoom());
+        let (left, right) = (f64::from(b[0]) * z, f64::from(b[2]) * z);
+        let (top, bottom) = (f64::from(b[1]) * z, f64::from(b[3]) * z);
+        [
+            clean_zero(round1(left as f32)),
+            clean_zero(round1(top as f32)),
+            clean_zero(round1((right - left).max(0.0) as f32)),
+            clean_zero(round1((bottom - top).max(0.0) as f32)),
+        ]
+    }
+
     pub(crate) fn web_a11y_focus<'a>(&self, mirror: &'a mut A11yMirror) -> Option<&'a str> {
-        let at = (
-            self.commit.commits,
-            self.frame.live_text_gen,
-            self.kbd.focus.path().unwrap_or_default().to_owned(),
-            self.link_focus(),
-            self.web_caret_selection_digest(),
-        );
-        if mirror.focus_at == at { return None; }
-        mirror.focus_at = at;
+        let link_focus = self.link_focus();
         // A field naming a highlighted row (`El::active_descendant`, the palette's): the row is
         // what a reader is told about, as the native trees hand it focus.
-        let next = self.focused_index().map(|i| {
+        let focused = self.focused_index().map(|i| {
             // Secure inputs stay on the password focus proxy and never announce suggestion rows.
             let in_secure = std::iter::successors(Some(i), |&j| self.tree.nodes[j].parent())
                 .any(|j| self.tree.nodes[j].is_secure());
             let active = (!in_secure).then(|| self.a11y_active_descendant(i)).flatten();
-            match active {
-                Some(row) => {
-                    let mut item = self.web_focus_item(row);
-                    if let Some(o) = item.as_object_mut() {
-                        o.insert("f".into(), json!(self.mirror_name_with_help(i, None).0.unwrap_or_default()));
-                        if let Some(ac) = self.mirror_aria(i).auto_complete {
-                            o.insert("fac".into(), json!(ac.as_aria()));
-                        }
-                        let host = &self.tree.nodes[i];
-                        if host.input.is_some()
-                            && host.role() != "combobox"
-                            && let Some(ti) = host.a11y.more.as_deref().and_then(|m| m.test_id.as_deref()).filter(|s| !s.is_empty())
-                        {
-                            o.insert("fti".into(), json!(ti));
-                        }
-                        self.web_attach_caret_selection(i, o);
+            let target = active.unwrap_or(i);
+            let inline_link = (active.is_none() && !self.tree.nodes[target].is_secure())
+                .then_some(link_focus)
+                .flatten()
+                .filter(|&k| {
+                    self.tree.nodes[target]
+                        .text_spec()
+                        .filter(|t| !t.redacted)
+                        .and_then(|spec| spec.cold.links.get(k))
+                        .is_some()
+                });
+            (i, active, target, inline_link)
+        });
+        let rect = focused.map_or([0.0; 4], |(_, _, target, inline_link)| {
+            self.web_focus_rect(target, inline_link)
+        });
+        let at = (
+            self.commit.commits,
+            self.frame.live_text_gen,
+            self.kbd.focus.path().unwrap_or_default().to_owned(),
+            link_focus,
+            self.web_caret_selection_digest(),
+            rect.map(f32::to_bits),
+        );
+        if mirror.focus_at == at { return None; }
+        mirror.focus_at = at;
+        let next = focused.map(|(i, active, _, inline_link)| match active {
+            Some(row) => {
+                let mut item = self.web_focus_item(row, None, rect);
+                if let Some(o) = item.as_object_mut() {
+                    o.insert("f".into(), json!(self.mirror_name_with_help(i, None).0.unwrap_or_default()));
+                    if let Some(ac) = self.mirror_aria(i).auto_complete {
+                        o.insert("fac".into(), json!(ac.as_aria()));
                     }
-                    item.to_string()
+                    let host = &self.tree.nodes[i];
+                    if host.input.is_some()
+                        && host.role() != "combobox"
+                        && let Some(ti) = host.a11y.more.as_deref().and_then(|m| m.test_id.as_deref()).filter(|s| !s.is_empty())
+                    {
+                        o.insert("fti".into(), json!(ti));
+                    }
+                    self.web_attach_caret_selection(i, o);
                 }
-                None => self.web_focus_item(i).to_string(),
+                item.to_string()
             }
+            None => self.web_focus_item(i, inline_link, rect).to_string(),
         }).unwrap_or_default();
         if mirror.focus_json == next { return None; }
         mirror.focus_json = next;
         Some(&mirror.focus_json)
     }
 
-    fn web_focus_item(&self, i: usize) -> Value {
+    fn web_focus_item(&self, i: usize, inline_link: Option<usize>, rect: [f32; 4]) -> Value {
         let n = &self.tree.nodes[i];
-        if self.focused_index() == Some(i) && !n.is_secure()
-            && let Some(k) = self.link_focus()
+        if let Some(k) = inline_link
             && let Some(spec) = n.text_spec().filter(|t| !t.redacted)
             && let Some(link) = spec.cold.links.get(k)
         {
@@ -175,6 +215,7 @@ impl RuntimeCore {
             let mut o = serde_json::Map::new();
             o.insert("o".into(), json!(role));
             o.insert("t".into(), json!(name));
+            o.insert("r".into(), json!(rect));
             if let Some(d) = link_description(link.help.as_deref(), &name) {
                 o.insert("d".into(), json!(d));
             }
@@ -194,6 +235,7 @@ impl RuntimeCore {
         };
         let mut o = serde_json::Map::new();
         o.insert("o".into(), json!(focus_role));
+        o.insert("r".into(), json!(rect));
         let desc = self.descendant_label(i, self.subtree_end(i));
         let (named, help_as_name) = self.mirror_name_with_help(i, (!desc.is_empty()).then_some(desc));
         let name = named

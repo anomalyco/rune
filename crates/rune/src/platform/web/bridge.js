@@ -450,7 +450,7 @@ function syncEmbeddedMirrorBox(h) {
     if (typeof w !== 'number' || typeof ht !== 'number' || w <= 0 || ht <= 0) return;
     const left = typeof h.canvas.offsetLeft === 'number' ? h.canvas.offsetLeft : 0;
     const top = typeof h.canvas.offsetTop === 'number' ? h.canvas.offsetTop : 0;
-    for (const layer of [h.a11y, h.webImages, h.nativeViews]) {
+    for (const layer of [h.a11y, h.focusContainer, h.webImages, h.nativeViews]) {
         if (!layer) continue;
         layer.style.left = `${left}px`;
         layer.style.top = `${top}px`;
@@ -540,7 +540,7 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         a11y.style.cssText = 'position:fixed;inset:0;overflow:hidden;pointer-events:none;z-index:1;color:transparent;forced-color-adjust:none;';
         document.body.append(a11y);
     }
-    const h = { instanceId, canvas, form, textarea, input, password, a11y, canvasObserver: null, addedRole: false, addedAriaLabel: false, docLangSaved: false, docLangBefore: null, docLangFallback: null, pickStyle: null, automation: auto, testIdAttr: safeTestIdAttr(testIdAttr), a11yNodes: new Map(), a11yByPath: new Map(), a11yPointers: new Map(), forwardedClick: null, webImages: null, webImageNodes: new Map(), nativeViews: null, nativeViewStyle: null, nativeViewSlots: new Map(), nativeViewFocusedId: null, nvEntering: null, nvReclaiming: false, nvFocusGen: 0, nvListeners: [], pageHeight: 0, mirrorSel: false, field: textarea, key: '', base: 0, value: '', domValue: '', crlfs: null,
+    const h = { instanceId, canvas, form, textarea, input, password, a11y, focusContainer: null, focusRow: null, focusProxies: null, focusTurn: 0, focusActive: false, focusSemSig: '', focusOwner: null, canvasObserver: null, addedRole: false, addedAriaLabel: false, docLangSaved: false, docLangBefore: null, docLangFallback: null, pickStyle: null, automation: auto, testIdAttr: safeTestIdAttr(testIdAttr), a11yNodes: new Map(), a11yByPath: new Map(), a11yPointers: new Map(), forwardedClick: null, webImages: null, webImageNodes: new Map(), nativeViews: null, nativeViewStyle: null, nativeViewSlots: new Map(), nativeViewFocusedId: null, nvEntering: null, nvReclaiming: false, nvFocusGen: 0, nvListeners: [], pageHeight: 0, mirrorSel: false, field: textarea, key: '', base: 0, value: '', domValue: '', crlfs: null,
         inputMode: 'text', enterKeyHint: '', autofill: '', peerKey: '', peerSecure: false,
         appIme: false, appImeEnabled: false, appImePending: false, appImePreedit: null, appImeJustEnded: false,
         selection: null, copyText: '', composing: false, composition: '', compositionPending: false, compositionGen: 0, compositionJustEnded: false, shift: false, modBits: 0, listeners: [], syncing: false, disposed: false,
@@ -2089,7 +2089,7 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         // Printing prints what's on screen (the canvas, and the mirror's text over it, which the
         // PDF keeps selectable), fitted to the paper's width rather than cut off at its edge.
         const style = document.createElement('style');
-        style.textContent = '@media print{canvas,[data-rune-web-images],[data-rune-a11y],[data-rune-native-views]{transform:scale(var(--rune-print-scale,1));transform-origin:0 0}}';
+        style.textContent = '@media print{canvas,[data-rune-web-images],[data-rune-a11y],[data-rune-focus-container],[data-rune-native-views]{transform:scale(var(--rune-print-scale,1));transform-origin:0 0}}';
         document.head.append(style);
         listen(window, 'beforeprint', () => {
             // An A4 or Letter page's printable width at the browser's default margins, in CSS pixels.
@@ -2837,8 +2837,11 @@ export function syncAutoscroll(h, active) {
 
 function ownsBridgeTarget(h, target) {
     return target === h.canvas || target === h.textarea || target === h.input || target === h.password || target === h.form
-        || (typeof Node === 'function' && target instanceof Node && !!h.a11y?.contains?.(target))
-        || (typeof Node === 'function' && target instanceof Node && !!h.touchHandles?.root?.contains?.(target))
+        || (typeof Node === 'function' && target instanceof Node && (
+            !!h.a11y?.contains?.(target)
+            || !!h.focusContainer?.contains?.(target)
+            || !!h.touchHandles?.root?.contains?.(target)
+        ))
         || isNativeViewTarget(h, target);
 }
 
@@ -2883,6 +2886,7 @@ function restoreBridgeSubtreesAfterTabExit(h) {
     h.tabExitSavedInert = null;
     if (!saved) return;
     if (h.a11y) h.a11y.inert = saved.a11y;
+    if (h.focusContainer && saved.focusContainer !== undefined) h.focusContainer.inert = saved.focusContainer;
     if (h.nativeViews && saved.nativeViews !== undefined) h.nativeViews.inert = saved.nativeViews;
 }
 
@@ -2891,10 +2895,19 @@ function suspendBridgeSubtreesForTabExit(h) {
     if (!h.tabExitSavedInert) {
         h.tabExitSavedInert = {
             a11y: h.a11y ? !!h.a11y.inert : false,
+            focusContainer: h.focusContainer ? !!h.focusContainer.inert : undefined,
             nativeViews: h.nativeViews ? !!h.nativeViews.inert : undefined,
         };
+    } else {
+        if (h.focusContainer && h.tabExitSavedInert.focusContainer === undefined) {
+            h.tabExitSavedInert.focusContainer = !!h.focusContainer.inert;
+        }
+        if (h.nativeViews && h.tabExitSavedInert.nativeViews === undefined) {
+            h.tabExitSavedInert.nativeViews = !!h.nativeViews.inert;
+        }
     }
     if (h.a11y) h.a11y.inert = true;
+    if (h.focusContainer) h.focusContainer.inert = true;
     if (h.nativeViews) h.nativeViews.inert = true;
     if (h.tabExitRestoreTimer) clearTimeout(h.tabExitRestoreTimer);
     h.tabExitRestoreTimer = setTimeout(() => restoreBridgeSubtreesAfterTabExit(h), 0);
@@ -3732,6 +3745,7 @@ function applyKeyboardShift(h) {
     const sibling = h.canvas.previousElementSibling;
     const isUnderlayCpu = sibling?.hasAttribute?.('data-rune-cpu') && !sibling?.hasAttribute?.('data-rune-canvas');
     const targets = isUnderlayCpu ? [h.canvas, sibling, h.a11y] : [h.canvas, h.a11y];
+    if (h.focusContainer) targets.push(h.focusContainer);
     if (h.webImages) targets.push(h.webImages);
     if (h.nativeViews) targets.push(h.nativeViews);
     for (const target of targets) target.style.transform = value;
@@ -4901,6 +4915,8 @@ const FOCUS_REQUIRED_CONTAINER = Object.freeze({
     rowheader: 'grid',
 });
 
+const FOCUS_PROXY_HIDDEN_STYLE = 'position:absolute;left:0;top:0;width:0;height:0;margin:0;padding:0;border:0;overflow:hidden;pointer-events:none;';
+
 function clearFocusProxy(el) {
     for (const a of [...el.attributes]) {
         if (a.name === 'role' || a.name.startsWith('aria-') || a.name === 'data-rune-selection') {
@@ -4908,7 +4924,50 @@ function clearFocusProxy(el) {
         }
     }
     el.setAttribute('aria-hidden', 'true');
+    el.style.cssText = FOCUS_PROXY_HIDDEN_STYLE;
     el.textContent = '';
+}
+
+function setFocusProxyRect(el, rect) {
+    const [rawX, rawY, rawW, rawH] = Array.isArray(rect) && rect.length >= 4 ? rect : [0, 0, 0, 0];
+    const x = Number.isFinite(rawX) ? round1(rawX) : 0;
+    const y = Number.isFinite(rawY) ? round1(rawY) : 0;
+    const w = Number.isFinite(rawW) && rawW > 0 ? round1(rawW) : 0;
+    const bh = Number.isFinite(rawH) && rawH > 0 ? round1(rawH) : 0;
+    el.style.cssText = `position:absolute;left:${x}px;top:${y}px;width:${w}px;height:${bh}px;margin:0;padding:0;border:0;overflow:hidden;pointer-events:none;color:transparent;`;
+}
+
+function setOwnsToken(el, token, present) {
+    if (!el || !token) return;
+    const raw = el.getAttribute('aria-owns') ?? '';
+    const tokens = raw.trim() ? raw.trim().split(/\s+/) : [];
+    const idx = tokens.indexOf(token);
+    if (present) {
+        if (idx >= 0) return;
+        tokens.push(token);
+    } else {
+        if (idx < 0) return;
+        tokens.splice(idx, 1);
+    }
+    if (tokens.length > 0) el.setAttribute('aria-owns', tokens.join(' '));
+    else el.removeAttribute('aria-owns');
+}
+
+function syncFocusOwnership(h, owner) {
+    const id = h.focusContainer?.id;
+    if (!id) return;
+    for (const target of [h.canvas, h.textarea, h.input]) {
+        if (target !== owner) setOwnsToken(target, id, false);
+    }
+    if (owner) setOwnsToken(owner, id, true);
+}
+
+function focusSemanticSignature(f) {
+    if (!f || typeof f !== 'object') return '';
+    const keys = Object.keys(f).filter(k => k !== 'r').sort();
+    const copy = {};
+    for (const k of keys) copy[k] = f[k];
+    return JSON.stringify(copy);
 }
 
 function resetFocusWrapper(el) {
@@ -4967,24 +5026,44 @@ export function focusA11y(h, json) {
     const f = json ? JSON.parse(json) : null;
     if (!h.focusProxies) {
         const container = document.createElement('div');
+        container.id = `rune-focus-container-${h.instanceId}`;
         container.setAttribute('data-rune-focus-container', '');
         container.setAttribute('role', 'none');
+        const embeddedOverlay = Boolean(h.embedded && h.canvas.parentElement);
+        container.style.cssText = embeddedOverlay
+            ? 'position:absolute;inset:0;overflow:hidden;pointer-events:none;z-index:1;color:transparent;forced-color-adjust:none;'
+            : 'position:fixed;inset:0;overflow:hidden;pointer-events:none;z-index:1;color:transparent;forced-color-adjust:none;';
+        if (h.keyboardShiftY > 0) {
+            container.style.transform = `translate3d(0, ${-h.keyboardShiftY}px, 0)`;
+        }
         const row = document.createElement('div');
         row.setAttribute('data-rune-focus-row', '');
         row.setAttribute('role', 'none');
+        row.style.cssText = 'position:absolute;inset:0;margin:0;padding:0;border:0;pointer-events:none;';
         container.append(row);
-        h.canvas.append(container);
+        const a11yParent = h.a11y?.parentNode ?? h.a11y?.parentElement ?? null;
+        if (embeddedOverlay) {
+            if (a11yParent) a11yParent.insertBefore(container, h.a11y);
+            else h.canvas.after(container);
+        } else {
+            (a11yParent ?? document.body).append(container);
+        }
         h.focusContainer = container;
         h.focusRow = row;
+        if (embeddedOverlay) syncEmbeddedMirrorBox(h);
         h.focusProxies = [0, 1].map(n => {
             const el = document.createElement('div');
             el.id = `rune-focus-${h.instanceId}-${n}`;
             el.tabIndex = -1;
             el.setAttribute('aria-hidden', 'true');
+            el.style.cssText = FOCUS_PROXY_HIDDEN_STYLE;
             row.append(el);
             return el;
         });
         h.focusTurn = 0;
+        h.focusActive = false;
+        h.focusSemSig = '';
+        h.focusOwner = null;
         if (!h.canvas.hasAttribute('role')) {
             h.canvas.setAttribute('role', 'application');
             h.addedRole = true;
@@ -4999,6 +5078,10 @@ export function focusA11y(h, json) {
         h.canvas.removeAttribute('aria-activedescendant');
         h.textarea.removeAttribute('aria-activedescendant');
         h.input.removeAttribute('aria-activedescendant');
+        syncFocusOwnership(h, null);
+        h.focusActive = false;
+        h.focusSemSig = '';
+        h.focusOwner = null;
         syncFocusWrappers(h, null);
         for (const p of h.focusProxies) clearFocusProxy(p);
         syncFieldA11y(h.textarea, null, 'Text input', h.testIdAttr);
@@ -5014,6 +5097,10 @@ export function focusA11y(h, json) {
         h.canvas.removeAttribute('aria-activedescendant');
         h.textarea.removeAttribute('aria-activedescendant');
         h.input.removeAttribute('aria-activedescendant');
+        syncFocusOwnership(h, null);
+        h.focusActive = false;
+        h.focusSemSig = '';
+        h.focusOwner = null;
         syncFocusWrappers(h, null);
         for (const p of h.focusProxies) clearFocusProxy(p);
         if (h.automation && activeAutoTextbox(h)) {
@@ -5032,6 +5119,16 @@ export function focusA11y(h, json) {
         clearMirrorSelection(h);
         return;
     }
+    const fieldOwns = Boolean(f.f);
+    const owner = fieldOwns ? activeText : h.canvas;
+    const nextSemSig = focusSemanticSignature(f);
+    if (h.focusActive && h.focusSemSig === nextSemSig && h.focusOwner === owner) {
+        // Geometry-only movement (scroll, zoom, resize, live_offset): reposition the active proxy
+        // in place without flipping focusTurn or rewriting aria-activedescendant so AT does not
+        // re-announce the same focused control.
+        setFocusProxyRect(h.focusProxies[h.focusTurn], f.r);
+        return;
+    }
     syncFieldA11y(h.password, null, 'Password input', h.testIdAttr);
     syncFieldA11y(activeText === h.input ? h.textarea : h.input, null, 'Text input', h.testIdAttr);
     activeText.removeAttribute('aria-keyshortcuts');
@@ -5047,6 +5144,7 @@ export function focusA11y(h, json) {
     const el = h.focusProxies[h.focusTurn];
     clearFocusProxy(el);
     el.removeAttribute('aria-hidden');
+    setFocusProxyRect(el, f.r);
     el.setAttribute('role', f.o);
     el.setAttribute('aria-label', f.t ?? '');
     if (f.d) el.setAttribute('aria-description', f.d);
@@ -5096,15 +5194,25 @@ export function focusA11y(h, json) {
         if (RANGE_ROLES.has(f.o)) el.setAttribute('aria-valuetext', f.v);
         else el.textContent = f.v;
     }
-    h.canvas.setAttribute('aria-activedescendant', el.id);
-    // Typing in a field whose highlighted row this is (the palette): the field says it too.
     const inactiveText = activeText === h.input ? h.textarea : h.input;
     inactiveText.removeAttribute('aria-activedescendant');
     inactiveText.removeAttribute('aria-autocomplete');
-    activeText.setAttribute('aria-activedescendant', el.id);
+    syncFocusOwnership(h, owner);
+    if (fieldOwns) {
+        // Typing in a field whose highlighted row this is (combobox/palette): only the owning text
+        // field exposes aria-activedescendant so WAI-ARIA 1.2 single-owner aria-owns stays valid.
+        h.canvas.removeAttribute('aria-activedescendant');
+        activeText.setAttribute('aria-activedescendant', el.id);
+    } else {
+        activeText.removeAttribute('aria-activedescendant');
+        h.canvas.setAttribute('aria-activedescendant', el.id);
+    }
     const taAc = f.fac ?? (f.o === 'combobox' ? f.ac : undefined);
     if (taAc) activeText.setAttribute('aria-autocomplete', taAc);
     else activeText.removeAttribute('aria-autocomplete');
+    h.focusActive = true;
+    h.focusSemSig = nextSemSig;
+    h.focusOwner = owner;
 }
 
 // `Tx::announce`: two live regions in the mirror, polite and assertive, made the first time
@@ -6809,6 +6917,10 @@ export function destroy(h) {
         h.pickStyle.remove();
         h.pickStyle = null;
     }
+    syncFocusOwnership(h, null);
+    h.focusActive = false;
+    h.focusSemSig = '';
+    h.focusOwner = null;
     if (h.focusProxies) {
         for (const p of h.focusProxies) p.remove();
         h.focusProxies = null;
@@ -6822,6 +6934,8 @@ export function destroy(h) {
         h.focusContainer = null;
     }
     h.canvas.removeAttribute('aria-activedescendant');
+    h.textarea.removeAttribute('aria-activedescendant');
+    h.input.removeAttribute('aria-activedescendant');
     if (h.addedRole) {
         h.canvas.removeAttribute('role');
         h.addedRole = false;

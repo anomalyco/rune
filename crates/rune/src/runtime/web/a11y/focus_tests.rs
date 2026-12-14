@@ -488,3 +488,172 @@ fn web_focus_proxy_preserves_virtual_and_explicit_set_pos_and_omits_standalone_c
         }
     }
 }
+
+#[test]
+fn web_focus_proxy_emits_css_bounds_across_controls_active_descendant_inline_links_zoom_and_scroll() {
+    use crate::{Key, KeyEvent, Link, Mods, TextEdit, rich, text_input};
+
+    struct State {
+        zoom: f32,
+        palette: TextEdit,
+    }
+
+    fn view(s: &State, cx: &mut Cx<State>) -> El {
+        cx.zoom(s.zoom);
+        col()
+            .key("root")
+            .size(480.0, 420.0)
+            .child(
+                el().key("save-btn")
+                    .role("button")
+                    .label("Save")
+                    .focusable(true)
+                    .on_press(|_: &mut State| {})
+                    .absolute(20.0, 30.0)
+                    .size(100.0, 32.0),
+            )
+            .child(
+                text_input(&s.palette, crate::tok::type_::BODY)
+                    .single_line()
+                    .key("pal")
+                    .label("Command")
+                    .active_descendant("pal-opt")
+                    .absolute(16.0, 80.0)
+                    .size(200.0, 28.0)
+                    .on_edit(|s: &mut State| &mut s.palette),
+            )
+            .child(
+                col()
+                    .key("pal-list")
+                    .role("listbox")
+                    .label("Commands")
+                    .absolute(16.0, 120.0)
+                    .size(200.0, 60.0)
+                    .child(
+                        el().key("pal-opt")
+                            .role("option")
+                            .label("Run")
+                            .size(160.0, 24.0),
+                    ),
+            )
+            .child(
+                rich("Open Local app and Docs", vec![])
+                    .key("para")
+                    .font(crate::tok::type_::BODY)
+                    .absolute(16.0, 196.0)
+                    .size(320.0, 28.0)
+                    .link(Link::new(5..14, "https://example.com/local"))
+                    .link(Link::new(19..23, "https://example.com/docs"))
+                    .on_link(|_: &mut State, _, _| {}),
+            )
+            .child(
+                col()
+                    .key("scroller")
+                    .absolute(16.0, 240.0)
+                    .size(300.0, 120.0)
+                    .scroll(ScrollSpec::default())
+                    .child(el().size(280.0, 40.0))
+                    .child(
+                        el().key("scroll-btn")
+                            .role("button")
+                            .label("Scrolled Action")
+                            .focusable(true)
+                            .on_press(|_: &mut State| {})
+                            .size(120.0, 28.0),
+                    )
+                    .child(el().size(280.0, 260.0)),
+            )
+    }
+
+    let mut rt = Runtime::new(
+        State { zoom: 1.0, palette: TextEdit::default() },
+        view,
+        (480.0, 420.0),
+        Env::new(true, 1.0),
+    );
+    rt.set_full_keyboard_access(true);
+    rt.frame(0.0);
+    let mut mirror = A11yMirror::default();
+
+    // 1. Standard button emits exact CSS-pixel [x, y, w, h] bounds.
+    let btn = focus_of(&mut rt, &mut mirror, "save-btn");
+    assert_eq!(btn["o"], json!("button"));
+    assert_eq!(btn["r"], json!([20.0, 30.0, 100.0, 32.0]));
+    assert!(rt.core().web_a11y_focus(&mut mirror).is_none(), "idle frame emits no duplicate focus update");
+
+    // 2. El::active_descendant emits the highlighted option row's bounds, not the host text input's.
+    let pal = focus_of(&mut rt, &mut mirror, "pal");
+    assert_eq!(pal["o"], json!("option"));
+    assert_eq!(pal["f"], json!("Command"));
+    assert_eq!(pal["r"], json!([16.0, 120.0, 160.0, 24.0]));
+
+    // 3. Inline links emit the union of link_boxes_for for the focused link, distinct per link.
+    let para_idx = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("para")).unwrap();
+    rt.update(|_, tx| tx.focus("pal", true));
+    rt.frame(0.0);
+    let _ = rt.core().web_a11y_focus(&mut mirror);
+    rt.key(KeyEvent { key: Key::Tab, mods: Mods::default() });
+    rt.frame(0.0);
+    let link0: Value = serde_json::from_str(
+        rt.core().web_a11y_focus(&mut mirror).expect("focus proxy for inline link 0"),
+    ).unwrap();
+    assert_eq!(link0["o"], json!("link"));
+    assert_eq!(link0["t"], json!("Local app"));
+    let r0: [f64; 4] = serde_json::from_value(link0["r"].clone()).expect("link 0 rect");
+    assert!(r0[2] > 0.0 && r0[2] < 320.0 && r0[3] > 0.0, "link 0 rect should be tighter than paragraph: {r0:?}");
+    let expected_l0 = rt.core().link_boxes_for(para_idx, 0, rt.core().drawn_box(para_idx))
+        .into_iter().map(|(_, b)| b)
+        .reduce(|a, b| [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])])
+        .expect("link 0 boxes");
+    assert!((r0[0] - f64::from(expected_l0[0])).abs() <= 0.15, "link 0 x: {r0:?} vs {expected_l0:?}");
+    assert!((r0[1] - f64::from(expected_l0[1])).abs() <= 0.15, "link 0 y: {r0:?} vs {expected_l0:?}");
+
+    rt.key(KeyEvent { key: Key::Tab, mods: Mods::default() });
+    rt.frame(0.0);
+    let link1: Value = serde_json::from_str(
+        rt.core().web_a11y_focus(&mut mirror).expect("focus proxy for inline link 1"),
+    ).unwrap();
+    assert_eq!(link1["o"], json!("link"));
+    assert_eq!(link1["t"], json!("Docs"));
+    let r1: [f64; 4] = serde_json::from_value(link1["r"].clone()).expect("link 1 rect");
+    assert!(r1[0] > r0[0], "second inline link must sit to the right of first: {r0:?} vs {r1:?}");
+    assert!(r1[2] > 0.0 && r1[3] > 0.0);
+
+    // 4. UI zoom scales emitted CSS-pixel bounds for both controls and active-descendant rows.
+    rt.update(|s, tx| {
+        s.zoom = 1.5;
+        tx.focus("save-btn", true);
+    });
+    rt.frame(0.0);
+    let btn_zoomed: Value = serde_json::from_str(
+        rt.core().web_a11y_focus(&mut mirror).expect("zoomed button focus"),
+    ).unwrap();
+    assert_eq!(btn_zoomed["r"], json!([30.0, 45.0, 150.0, 48.0]));
+
+    let pal_zoomed = focus_of(&mut rt, &mut mirror, "pal");
+    assert_eq!(pal_zoomed["r"], json!([24.0, 180.0, 240.0, 36.0]));
+
+    // 5. Zero-commit scroll movement updates focus_at bounds without requiring a tree commit.
+    rt.update(|s, tx| {
+        s.zoom = 1.0;
+        tx.focus("scroll-btn", true);
+    });
+    rt.frame(0.0);
+    let before_scroll: Value = serde_json::from_str(
+        rt.core().web_a11y_focus(&mut mirror).expect("scroll-btn initial focus"),
+    ).unwrap();
+    let r_before: [f64; 4] = serde_json::from_value(before_scroll["r"].clone()).expect("initial scroll-btn rect");
+    assert_eq!(r_before, [16.0, 280.0, 120.0, 28.0]);
+
+    rt.set_wheel_glide(false);
+    let commits_before = rt.core().commit.commits;
+    rt.wheel(120.0, 280.0, -40.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.core().commit.commits, commits_before, "wheel scroll must not commit tree");
+    let after_scroll: Value = serde_json::from_str(
+        rt.core().web_a11y_focus(&mut mirror).expect("zero-commit scroll must re-emit updated bounds"),
+    ).unwrap();
+    let r_after: [f64; 4] = serde_json::from_value(after_scroll["r"].clone()).expect("scrolled rect");
+    assert_eq!(r_after, [16.0, 240.0, 120.0, 28.0], "scrolling down by 40 px must shift focused button upward by 40 px");
+    assert!(rt.core().web_a11y_focus(&mut mirror).is_none(), "idle frame after scroll emits no duplicate focus update");
+}
