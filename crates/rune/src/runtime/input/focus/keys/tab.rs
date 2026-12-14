@@ -309,19 +309,26 @@ impl RuntimeCore {
         } else {
             order[next]
         };
-        if let Some(host) = self
+        let local_target = if let Some(host) = self
             .caret_row_stops_host_of(target)
             .filter(|&h| layer_scope.is_none_or(|l| path_inside(&self.tree.nodes, h, l)))
         {
             self.enter_caret_row_stops_host(app, host, shift, &tab_ctx, tx);
+            true
         } else {
+            let target_local = self.is_node_local_only(target);
             self.kbd
                 .native_view_focus
                 .set_next_entry_dir(crate::native_view::focus::FocusDir::from_back(shift));
             self.focus_and_reveal_links(app, target, shift, tx);
-        }
+            target_local
+        };
         tx.local_only = true;
-        FocusKeyOutcome::Local
+        if local_target {
+            FocusKeyOutcome::Local
+        } else {
+            FocusKeyOutcome::Handled
+        }
     }
 
     /// Enters Rune keyboard focus from the host page on `Tab` (`backward == false`, landing on

@@ -507,4 +507,30 @@ impl TxCold {
     pub(crate) fn scrolls(&self) -> bool {
         self.scroll_requested() || !self.scroll_stops.is_empty() || !self.scroll_releases.is_empty()
     }
+
+    /// Frame work excluding focus-reveal `scroll_to` entries so `local_only` keyboard focus moves
+    /// can stay zero-commit while still committing any other queued frame work.
+    pub(crate) fn non_reveal_frame_work(&self) -> bool {
+        !self.scroll_bottom.is_empty()
+            || !self.scroll_pages.is_empty()
+            || !self.scroll_offsets.is_empty()
+            || !self.scroll_flings.is_empty()
+            || !self.scroll_stops.is_empty()
+            || !self.scroll_releases.is_empty()
+            || !self.keep_on_screen.is_empty()
+            || !self.text_flights.is_empty()
+            || !self.launches.is_empty()
+            || !self.pick_reads.is_empty()
+            || !self.highlight_reads.is_empty()
+            || !self.subtree_captures.is_empty()
+            || !self.haptics.is_empty()
+            || !self.frame_captures.is_empty()
+            || !self.after_presented.is_empty()
+            || self.select.is_some()
+            || self.field_menu_resolution.is_some()
+            || self.popup_menu_resolution.is_some()
+            || !self.drop_finishes.is_empty()
+            || self.recover_panic
+            || !self.retained_invalidations.is_empty()
+    }
 }
