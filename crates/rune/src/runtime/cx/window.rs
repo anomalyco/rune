@@ -51,6 +51,13 @@ impl CxCore {
         crate::memo::read_window_height(self.window_size.1);
         self.window_size.1
     }
+
+    #[inline(never)]
+    pub(crate) fn popup_menu_fallback_open(&self) -> bool {
+        let open = self.popup_fallback_open.get();
+        crate::memo::read_popup_open(&self.popup_fallback_open, open);
+        open
+    }
 }
 
 impl<S> Cx<S> {
@@ -550,11 +557,7 @@ impl<S> Cx<S> {
     /// assert!(rt.find("closed").is_some());
     /// ```
     #[inline]
-    pub fn popup_menu_fallback_open(&self) -> bool {
-        let open = self.core.popup_fallback_open.get();
-        crate::memo::read_popup_open(&self.core.popup_fallback_open, open);
-        open
-    }
+    pub fn popup_menu_fallback_open(&self) -> bool { self.core.popup_menu_fallback_open() }
     /// Whether the active surface and OS/compositor can currently activate `backdrop`, even while
     /// [`WindowBackdrop::None`](crate::WindowBackdrop::None) is selected.
     ///

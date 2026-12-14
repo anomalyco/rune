@@ -690,16 +690,14 @@ impl<S: 'static> Runtime<S> {
     /// wall-clock deadlines and clock jumps.
     #[inline(always)]
     pub fn set_wall_time(&mut self, at: crate::time::SystemTime) {
-        let clock = self.core().clock;
-        self.core_mut().frame.set_virtual_wall_time(at, clock);
+        self.core_mut().set_wall_time_core(at);
     }
 
     /// Advances this runtime's virtual wall clock by `by` without advancing the logical clock
     /// (simulating sleep/wake or a forward NTP step).
     #[inline(always)]
     pub fn advance_wall_time(&mut self, by: std::time::Duration) {
-        let clock = self.core().clock;
-        self.core_mut().frame.advance_virtual_wall_time(by, clock);
+        self.core_mut().advance_wall_time_core(by);
     }
 
     /// Returns the runtime's current wall-clock time (virtual when set via
@@ -707,22 +705,20 @@ impl<S: 'static> Runtime<S> {
     /// [`rune::time::system_now`](crate::time::system_now) live).
     #[inline(always)]
     pub fn wall_time(&self) -> crate::time::SystemTime {
-        let clock = self.core().clock;
-        self.core().frame.wall_now(clock)
+        self.core().wall_time_core()
     }
 
     /// Sets the host caret blink `(on, off)` durations in seconds, or `None` when the OS
     /// disables caret blinking (steady caret). Non-positive or non-finite values disable blinking.
     #[inline(always)]
     pub fn set_system_caret_blink(&mut self, period: Option<(f64, f64)>) {
-        let timing = period.and_then(|(on, off)| crate::platform::caret_blink::CaretBlinkTiming::from_secs(on, off));
-        self.core_mut().set_system_caret_blink(timing);
+        self.core_mut().set_system_caret_blink_secs(period);
     }
 
     /// Host caret blink `(on, off)` durations in seconds, or `None` when OS blinking is disabled.
     #[inline(always)]
     pub fn system_caret_blink(&self) -> Option<(f64, f64)> {
-        self.core().host.system_caret_blink().map(crate::platform::caret_blink::CaretBlinkTiming::as_secs_pair)
+        self.core().system_caret_blink_secs()
     }
 
     /// Sets the preferred language list reported by [`Cx::system_languages`] and [`Cx::locale`]

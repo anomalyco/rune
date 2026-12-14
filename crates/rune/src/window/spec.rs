@@ -57,6 +57,7 @@ macro_rules! forward_app_builders {
     );* $(;)?) => {
         $(
             $(#[$meta])*
+            #[inline]
             pub fn $name(mut self, $($arg: $ty),*) -> Self {
                 self.app = forward_app_builders!(@call self.app, $name $(, $target)?, ($($arg),*));
                 self
@@ -636,6 +637,7 @@ impl<S: 'static> WindowSpec<S> {
         /// This window's playground, like `App::playground`.
         playground(playground: crate::Playground<S>);
     }
+    #[inline]
     fn flush_pending_options(&mut self) {
         self.options.apply_pending_extra(
             &mut self.app.macos_window,
@@ -653,6 +655,7 @@ impl<S: 'static> WindowSpec<S> {
     ///     .macos_window(MacWindowOptions::default().accepts_first_mouse(false).show_title(true));
     /// let _ = spec;
     /// ```
+    #[inline]
     pub fn macos_window(mut self, options: crate::MacWindowOptions) -> Self {
         self.flush_pending_options();
         self.app = self.app.macos_window(options);
@@ -667,6 +670,7 @@ impl<S: 'static> WindowSpec<S> {
     ///     .windows_window(WindowsWindowOptions::default().tool_window(true));
     /// let _ = spec;
     /// ```
+    #[inline]
     pub fn windows_window(mut self, options: crate::WindowsWindowOptions) -> Self {
         self.flush_pending_options();
         self.app = self.app.windows_window(options);
@@ -682,6 +686,7 @@ impl<S: 'static> WindowSpec<S> {
     ///     .resize_edges(ResizeEdges::Never);
     /// let _ = spec;
     /// ```
+    #[inline]
     pub fn resize_edges(mut self, edges: crate::ResizeEdges) -> Self {
         self.flush_pending_options();
         self.app = self.app.resize_edges(edges);
@@ -689,18 +694,21 @@ impl<S: 'static> WindowSpec<S> {
     }
     /// Makes this window transient for `parent`, applied before it maps on Linux/BSD, like
     /// [`App::transient_for`].
+    #[inline]
     pub fn transient_for(mut self, parent: impl Into<crate::TransientParent>) -> Self {
         self.flush_pending_options();
         self.app = self.app.transient_for(parent);
         self
     }
     /// Marks this window as modal to its transient parent on Linux/BSD, like [`App::modal`].
+    #[inline]
     pub fn modal(mut self, modal: bool) -> Self {
         self.flush_pending_options();
         self.app = self.app.modal(modal);
         self
     }
     /// Configure the underlying `App` directly for any per-window builder not forwarded here.
+    #[inline]
     pub fn map_app(mut self, f: impl FnOnce(App<S>) -> App<S>) -> Self {
         self.flush_pending_options();
         self.app = f(self.app);
@@ -709,6 +717,7 @@ impl<S: 'static> WindowSpec<S> {
     /// Replaces this window's portable and platform options (including presets such as
     /// `WindowOptions::launcher_panel()`), preserving prior `resize_edges` and `transient_for` /
     /// `modal` settings unless `options` sets them explicitly.
+    #[inline]
     pub fn options(mut self, options: WindowOptions) -> Self {
         options.apply_to(
             &mut self.options,
