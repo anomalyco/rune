@@ -860,14 +860,14 @@ fn assume_old_present_drew_nothing_and_reenter_unseen_row_work_with_exiting_grow
 
     // 3. View-replacing filter drops every visible row while keeping mounted unseen row `off_keep_num`:
     // `any_replaced` populates `unseen_ids` and `reenter_unseen_row` transitions `off_keep_id` to Entering.
-    assert_eq!(rt.scene.phase(off_keep_id), Some(rune_motion::PresencePhase::Present));
+    assert_eq!(rt.scene.phase(off_keep_id), Some(PresencePhase::Present));
     rt.update(|s, tx| {
         s.rows = (off_keep_num..40).collect();
         tx.animated();
     });
     rt.frame(1.0 / 60.0);
     assert!(
-        matches!(rt.scene.phase(off_keep_id), Some(rune_motion::PresencePhase::Entering { .. })),
+        matches!(rt.scene.phase(off_keep_id), Some(PresencePhase::Entering { .. })),
         "surviving previously-unseen row must re-enter as Entering on replaced_view(), got {:?}",
         rt.scene.phase(off_keep_id)
     );
