@@ -167,9 +167,10 @@ fn probationary_single_hit_churn_stays_bounded_and_recycles_into_layout_pool() {
         }
         text.end_commit();
         let heap = text.layouts.heap_bytes();
+        let cap = PROB_STALE_BYTES.min(1 << 20);
         assert!(
-            heap <= (1 << 20) && heap <= PROB_STALE_BYTES,
-            "commit {commit}: continuous single-hit churn exceeded probationary cap ({heap} B, cap={PROB_STALE_BYTES})",
+            heap <= cap,
+            "commit {commit}: continuous single-hit churn exceeded probationary cap ({heap} B, cap={cap})",
         );
         if commit > PROB_MAX_AGE_COMMITS as usize {
             assert!(
