@@ -8,7 +8,7 @@ mod node_pack;
 mod tables;
 mod tree_state;
 
-pub(crate) use flags::NodeFlags;
+pub(crate) use flags::{NodeFlags, NodeLayoutFlags};
 pub(crate) use node_cold::{NodeCold, NodeRare};
 pub(crate) use node_pack::{NodeColdSlot, NodeKey, NodePath, NodeText, ParentIdx};
 pub(crate) use rune_present::timing::fast_paths::CrossBoundaryCounts;
@@ -78,6 +78,8 @@ pub(crate) struct Node {
     /// Per-tree table index for padding + border inset (`0` = `[0.0; 4]`, `255` =
     /// `NodeRare::inset_overflow`).
     pub(super) inset_idx: u8,
+    /// Bit-packed layout-axis metadata captured from Taffy's `CompactStyle` (`NodeLayoutFlags`).
+    pub(super) layout_flags: NodeLayoutFlags,
 }
 
 // Keep `Node` packed at 144 bytes on 64-bit (down from 160 B, saving 16 B per node across

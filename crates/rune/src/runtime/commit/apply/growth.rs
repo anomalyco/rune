@@ -368,6 +368,7 @@ impl RuntimeCore {
             let (cur_d, nested_moving, nested_growing) = if !self.motion.stacks.is_empty() {
                 nested::compute_nested_growth_deficit(
                     nodes,
+                    nodes.len(),
                     taffy,
                     &self.commit.virtuals,
                     &self.motion,

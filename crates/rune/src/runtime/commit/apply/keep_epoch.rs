@@ -167,7 +167,7 @@ fn same_node(
         id, path: _, key,
         handlers, cold, vis, target: _, local,
         taffy: _, epoch: _, flags, parent_idx: _, role_tag, vis_flags,
-        hover_within_idx: _, motion_idx: _, inset_idx: _,
+        hover_within_idx: _, motion_idx: _, inset_idx: _, layout_flags,
     } = new;
 
     // Moved stubs and text inputs never count as unchanged.
@@ -180,6 +180,7 @@ fn same_node(
         || old.role_tag != *role_tag
         || !old.flags.same_for_epoch(*flags)
         || old.vis_flags != *vis_flags
+        || old.layout_flags != *layout_flags
         || old.local.w.to_bits() != local.w.to_bits()
         || old.local.h.to_bits() != local.h.to_bits()
         || !old.same_inset_bits(new)
