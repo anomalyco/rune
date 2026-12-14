@@ -74,19 +74,68 @@ impl TextSystem {
         self.last_diff = None;
         self.line_scan = None;
         if !self.superseded.is_empty() {
+            const SUPERSEDED_DIRECT_LIMIT: usize = 512;
             let gone = &self.superseded;
-            self.layouts
-                .retain_evicting(&mut self.shapes, &mut self.layout_ids, true, |_, e| {
-                    e.used == g || !gone.contains(&e.shape)
-                });
-            self.elisions
-                .retain(|_, e| e.used == g || !gone.contains(&e.shape));
-            self.paragraphs.retain_evicting(
-                &mut self.layouts,
-                &mut self.layout_ids,
-                true,
-                |_, e| e.used == g || !gone.contains(&e.shape),
-            );
+            if self.layouts.len() > 0 {
+                let mut used_direct = false;
+                if gone.len() <= SUPERSEDED_DIRECT_LIMIT && self.shapes.len() == self.layouts.len()
+                {
+                    let mut desynced = false;
+                    let mut evicted = false;
+                    for &shape in gone {
+                        let Some(&key) = self.shapes.get(&shape) else {
+                            continue;
+                        };
+                        match self.layouts.get(&key) {
+                            Some(e) if e.shape == shape => {
+                                if e.used != g
+                                    && self.layouts.remove_recycling_deferred(
+                                        &key,
+                                        &mut self.shapes,
+                                        &mut self.layout_ids,
+                                    )
+                                {
+                                    evicted = true;
+                                }
+                            }
+                            _ => {
+                                desynced = true;
+                                break;
+                            }
+                        }
+                    }
+                    if evicted {
+                        self.layouts.finish_recycling_batch();
+                    }
+                    used_direct = !desynced;
+                }
+                if !used_direct {
+                    self.layouts.retain_evicting(
+                        &mut self.shapes,
+                        &mut self.layout_ids,
+                        true,
+                        |_, e| e.used == g || !gone.contains(&e.shape),
+                    );
+                }
+                debug_assert!(
+                    self.layouts
+                        .values()
+                        .all(|e| e.used == g || !gone.contains(&e.shape)),
+                    "direct superseded eviction missed a superseded layout",
+                );
+            }
+            if self.elisions.len() > 0 {
+                self.elisions
+                    .retain(|_, e| e.used == g || !gone.contains(&e.shape));
+            }
+            if self.paragraphs.len() > 0 {
+                self.paragraphs.retain_evicting(
+                    &mut self.layouts,
+                    &mut self.layout_ids,
+                    true,
+                    |_, e| e.used == g || !gone.contains(&e.shape),
+                );
+            }
             self.superseded.clear();
         }
         evict_shared_slru(
@@ -521,26 +570,11 @@ impl TextSystem {
     #[doc(hidden)]
     pub fn touch_kept_layouts(&mut self) {
         let g = self.generation;
-        for (_, e) in self.layouts.iter_mut() {
-            if Rc::strong_count(&e.value) > 1 {
-                e.touch(g);
-            }
-        }
-        for (_, e) in self.paragraphs.iter_mut() {
-            if Rc::strong_count(&e.value) > 1 {
-                e.touch(g);
-            }
-        }
-        for (_, e) in self.elisions.iter_mut() {
-            if Rc::strong_count(&e.value.layout) > 1 {
-                e.touch(g);
-            }
-        }
-        for (_, e) in self.runs.iter_mut() {
-            if Rc::strong_count(&e.value) > 1 {
-                e.touch(g);
-            }
-        }
+        self.layouts.touch_where(g, |v| Rc::strong_count(v) > 1);
+        self.paragraphs.touch_where(g, |v| Rc::strong_count(v) > 1);
+        self.elisions
+            .touch_where(g, |v| Rc::strong_count(&v.layout) > 1);
+        self.runs.touch_where(g, |v| Rc::strong_count(v) > 1);
     }
 
     #[doc(hidden)]

@@ -133,6 +133,7 @@ fn scrub_redacted_text_cold(t: &mut TextSpec, input: Option<&InputSpec>) {
 pub(super) fn prepare_text(
     text: &mut Option<crate::cold::SharedBox<TextSpec>>,
     input: Option<&InputSpec>,
+    old_text: Option<&TextSpec>,
     scale: f32,
     flow: Option<crate::el::Flow>,
     in_secure: bool,
@@ -225,7 +226,28 @@ pub(super) fn prepare_text(
     if text.as_ref().is_some_and(|t| t.redacted || t.shape().is_none_or(|s| s.0 != scale.to_bits()))
         && let Some(t) = text
     {
-        t.key_shape_with(input, scale);
+        let scale_bits = scale.to_bits();
+        if input.is_none()
+            && !t.redacted
+            && t.spans.is_empty()
+            && t.cold.get().is_none()
+            && let Some(prev) = old_text
+            && !prev.redacted
+            && prev.spans.is_empty()
+            && prev.cold.get().is_none()
+            && let Some((prev_scale, prev_key)) = prev.shape()
+            && prev_scale == scale_bits
+            && TextSpec::style_ptr_eq(t, prev)
+            && t.dir() == prev.dir()
+            && t.wrap_anywhere() == prev.wrap_anywhere()
+            && t.total_fit() == prev.total_fit()
+            && t.content_str() == prev.content_str()
+        {
+            debug_assert_eq!(prev_key, t.fresh_shape_key_for(t.content_str(), scale));
+            t.set_shape(Some((prev_scale, prev_key)));
+        } else {
+            t.key_shape_with(input, scale);
+        }
     }
     text_measure_key(text.as_deref(), input, scale)
 }

@@ -188,3 +188,80 @@ fn layout_live_removal_keeps_shape_index_repair_intact_on_warm_hit() {
     let _mid = ts.layout_rich(text, &[], style, 1.0, Some(220.0));
     assert_eq!(ts.shaped, shaped_before);
 }
+
+#[test]
+fn direct_superseded_eviction_matches_full_retain_evicting_and_preserves_live_entries() {
+    let style = TextStyle::new(14.0, 400.0);
+    let mut direct = TextSystem::default();
+    let mut fallback = TextSystem::default();
+
+    // Populate 600 single-width layouts in both systems (promoted across 2 commits so SLRU keeps
+    // them warm). On `fallback`, add one extra multi-width layout so `shapes.len() != layouts.len()`,
+    // forcing `fallback` onto the full `retain_evicting` sweep while `direct` runs O(|superseded|).
+    let texts: Vec<String> = (0..600).map(|i| format!("row item {i} steady text")).collect();
+    let mut shapes = Vec::with_capacity(texts.len());
+    for s in &texts {
+        drop(direct.layout_rich(s, &[], style, 1.0, Some(300.0)));
+        drop(fallback.layout_rich(s, &[], style, 1.0, Some(300.0)));
+        shapes.push(crate::shape_key(s, &[], style, 1.0, false, &[]));
+    }
+    let extra_text = "multi width sentinel layout that stays outside direct bijection";
+    let extra_w1 = fallback.layout_rich(extra_text, &[], style, 1.0, Some(300.0));
+    let extra_w2 = fallback.layout_rich(extra_text, &[], style, 1.0, Some(120.0));
+    direct.end_commit();
+    fallback.end_commit();
+
+    // Promote all entries on commit 1.
+    for s in &texts {
+        drop(direct.layout_rich(s, &[], style, 1.0, Some(300.0)));
+        drop(fallback.layout_rich(s, &[], style, 1.0, Some(300.0)));
+    }
+    direct.end_commit();
+    fallback.end_commit();
+    assert_eq!(direct.shapes.len(), direct.layouts.len());
+    assert!(fallback.shapes.len() < fallback.layouts.len());
+
+    // Commit 2: touch indices 0..10 (so they are `used == g` and MUST survive even when superseded),
+    // leave 10..600 untouched (`used != g`), and supersede 0..100 + a non-existent shape key.
+    for s in &texts[0..10] {
+        drop(direct.layout_rich(s, &[], style, 1.0, Some(300.0)));
+        drop(fallback.layout_rich(s, &[], style, 1.0, Some(300.0)));
+    }
+    for &sk in &shapes[0..100] {
+        direct.supersede(sk);
+        fallback.supersede(sk);
+    }
+    direct.supersede(0xDEAD_BEEF_CAFE_0001);
+    fallback.supersede(0xDEAD_BEEF_CAFE_0001);
+    direct.end_commit();
+    fallback.end_commit();
+
+    // Exactly 90 entries (indices 10..100) evicted; 0..10 (used this commit) and 100..600 survive.
+    assert_eq!(direct.cached_layout_count(), 510);
+    assert_eq!(fallback.cached_layout_count(), 512); // 510 + 2 extra_w1/extra_w2
+    assert_eq!(direct.shapes.len(), direct.layouts.len());
+    for (i, &sk) in shapes.iter().enumerate() {
+        let should_live = i < 10 || i >= 100;
+        assert_eq!(
+            direct.shapes.contains_key(&sk),
+            should_live,
+            "direct shape presence mismatch at index {i}"
+        );
+        assert_eq!(
+            fallback.shapes.contains_key(&sk),
+            should_live,
+            "fallback shape presence mismatch at index {i}"
+        );
+    }
+    assert_eq!(direct.cached_layout_bytes(), fallback.cached_layout_bytes() - {
+        let mut extra_bytes = 0u64;
+        for e in fallback.layouts.values() {
+            if Rc::ptr_eq(&e.value, &extra_w1) || Rc::ptr_eq(&e.value, &extra_w2) {
+                extra_bytes += e.cost as u64;
+            }
+        }
+        extra_bytes
+    });
+    assert!(direct.layouts.recycled_count() > 0, "evicted direct entries must recycle into LayoutPool");
+    drop((extra_w1, extra_w2));
+}

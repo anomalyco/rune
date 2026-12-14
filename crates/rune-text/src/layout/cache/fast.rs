@@ -242,6 +242,123 @@ impl std::ops::Deref for ShapeIndex {
     }
 }
 
+impl<T> super::Cache<T> {
+    #[inline]
+    pub(super) fn has_probationary(&self) -> bool {
+        self.has_probationary
+    }
+
+    #[inline]
+    pub(super) fn used_gen_bytes(&self, g: u32) -> u64 {
+        if self.used_gen == g {
+            self.used_gen_bytes
+        } else {
+            0
+        }
+    }
+
+    #[inline]
+    pub(super) fn oldest_prob_gen(&self) -> u32 {
+        self.oldest_prob_gen
+    }
+
+    #[inline]
+    pub(super) fn prob_bytes(&self) -> u64 {
+        if self.has_probationary {
+            self.prob_bytes
+        } else {
+            0
+        }
+    }
+
+    #[inline]
+    pub(super) fn sync_prob_scan(&mut self, has_prob: bool, oldest_prob_gen: u32, prob_bytes: u64) {
+        self.has_probationary = has_prob;
+        self.oldest_prob_gen = oldest_prob_gen;
+        self.prob_bytes = if has_prob { prob_bytes } else { 0 };
+    }
+
+    #[inline]
+    pub(super) fn note_used_after_insert(&mut self, g: u32, cost: u32) {
+        if self.map.len() == 1 {
+            self.used_gen = g;
+            self.used_gen_bytes = cost as u64;
+        } else if self.used_gen == g {
+            self.used_gen_bytes = self.used_gen_bytes.saturating_add(cost as u64);
+        } else if g.wrapping_sub(self.used_gen) < (1u32 << 31) {
+            self.used_gen = g;
+            self.used_gen_bytes = cost as u64;
+        }
+    }
+
+    #[inline]
+    pub(super) fn note_used_touch(&mut self, g: u32, cost: u32, was_promoted: bool) {
+        if self.used_gen == g {
+            self.used_gen_bytes = self.used_gen_bytes.saturating_add(cost as u64);
+        } else if g.wrapping_sub(self.used_gen) < (1u32 << 31) {
+            self.used_gen = g;
+            self.used_gen_bytes = cost as u64;
+        }
+        if !was_promoted {
+            self.prob_bytes = self.prob_bytes.saturating_sub(cost as u64);
+        }
+    }
+
+    #[inline]
+    pub(super) fn note_prob_entry(&mut self, used: u32, cost: u32) {
+        if !self.has_probationary {
+            self.has_probationary = true;
+            self.oldest_prob_gen = used;
+            self.prob_bytes = cost as u64;
+        } else {
+            let diff = self.oldest_prob_gen.wrapping_sub(used);
+            if diff != 0 && diff < (1u32 << 31) {
+                self.oldest_prob_gen = used;
+            }
+            self.prob_bytes = self.prob_bytes.saturating_add(cost as u64);
+        }
+    }
+
+    #[inline]
+    pub(super) fn note_removed_entry(&mut self, used: u32, cost: u32, promoted: bool) {
+        if used == self.used_gen {
+            self.used_gen_bytes = self.used_gen_bytes.saturating_sub(cost as u64);
+        }
+        if !promoted {
+            self.prob_bytes = self.prob_bytes.saturating_sub(cost as u64);
+        }
+    }
+
+    #[inline]
+    pub(super) fn touch_where(&mut self, g: u32, mut pred: impl FnMut(&T) -> bool) {
+        if self.map.is_empty() {
+            return;
+        }
+        let mut used_g = 0u64;
+        let mut has_prob = false;
+        let mut oldest_prob = 0u32;
+        let mut prob_bytes = 0u64;
+        for (_, e) in self.map.iter_mut() {
+            if pred(&e.value) {
+                e.touch(g);
+            }
+            if e.used == g {
+                used_g = used_g.saturating_add(e.cost as u64);
+            }
+            if !e.is_promoted() {
+                if !has_prob || g.wrapping_sub(e.used) > g.wrapping_sub(oldest_prob) {
+                    has_prob = true;
+                    oldest_prob = e.used;
+                }
+                prob_bytes = prob_bytes.saturating_add(e.cost as u64);
+            }
+        }
+        self.used_gen = g;
+        self.used_gen_bytes = used_g;
+        self.sync_prob_scan(has_prob, oldest_prob, prob_bytes);
+    }
+}
+
 #[cfg(test)]
 #[path = "fast_tests.rs"]
 mod fast_tests;

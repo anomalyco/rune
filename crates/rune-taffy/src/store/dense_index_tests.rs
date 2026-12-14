@@ -280,3 +280,82 @@ fn trim_in_place_demotes_surviving_high_dense_key_to_sparse_and_shrinks_dense_ve
     assert_eq!(store.measure_hash(1500), Some(Some(1500)));
     assert!(store.mounted_style(1500, SlotId(0)).is_some());
 }
+
+#[test]
+fn sync_node_hinted_handles_valid_stale_reused_oob_zero_and_sparse_hints_identically() {
+    let mut hinted = LayoutStore::with_capacity(64);
+    let mut plain = LayoutStore::with_capacity(64);
+
+    let st_a = CompactStyle::rune_base(taffy::style::FlexDirection::Row);
+    let mut st_b = CompactStyle::rune_base(taffy::style::FlexDirection::Column);
+    st_b.set_padding_all(8.0);
+
+    // Commit 1: mount keys 0 (zero-key edge case), 1, 2 (dense), and 99_999 (sparse).
+    hinted.begin_commit();
+    plain.begin_commit();
+    let mut slots_h = Vec::new();
+    let mut slots_p = Vec::new();
+    for (idx, &k) in [0u64, 1, 2, 99_999].iter().enumerate() {
+        let mh = hinted.begin_children();
+        let (sh, dh) = hinted.sync_node_hinted(k, None, idx as u32, st_a.clone(), Some(k + 10), false, mh, false);
+        let mp = plain.begin_children();
+        let (sp, dp) = plain.sync_node(k, idx as u32, st_a.clone(), Some(k + 10), false, mp, false);
+        assert_eq!((sh, dh), (sp, dp));
+        slots_h.push(sh);
+        slots_p.push(sp);
+    }
+    hinted.finish_flatten();
+    plain.finish_flatten();
+
+    // Commit 2: unmount key 1 (so `slots_h[1]` enters `free`), keep 0, 2, 99_999 using valid hints
+    // (including key 0 and sparse key 99_999), and pass an OOB hint (`SlotId(9999)`) for a new key 3
+    // that recycles `slots_h[1]`.
+    hinted.begin_commit();
+    plain.begin_commit();
+    for (idx, &(k, hint, style)) in [
+        (0u64, Some(slots_h[0]), st_a.clone()),
+        (2u64, Some(slots_h[2]), st_b.clone()),
+        (99_999u64, Some(slots_h[3]), st_a.clone()),
+        (3u64, Some(SlotId(9999)), st_a.clone()),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let mh = hinted.begin_children();
+        let (sh, dh) = hinted.sync_node_hinted(k, *hint, idx as u32, style.clone(), Some(k + 10), false, mh, false);
+        let mp = plain.begin_children();
+        let (sp, dp) = plain.sync_node(k, idx as u32, style.clone(), Some(k + 10), false, mp, false);
+        assert_eq!((sh, dh), (sp, dp));
+    }
+    hinted.finish_flatten();
+    plain.finish_flatten();
+
+    // Commit 3: `slots_h[1]` is now owned by key 3 (reused!). Passing stale hint `Some(slots_h[1])`
+    // for key 2 (actually at `slots_h[2]`), stale hint `Some(slots_h[0])` for key 99_999, and
+    // stale hint `Some(slots_h[2])` for key 0 must fall back to key_get with exact parity.
+    hinted.begin_commit();
+    plain.begin_commit();
+    for (idx, &(k, hint)) in [
+        (0u64, Some(slots_h[2])),
+        (2u64, Some(slots_h[1])),
+        (3u64, Some(slots_h[1])),
+        (99_999u64, Some(slots_h[0])),
+        (1u64, Some(slots_h[1])), // remounted key 1 whose old slot now belongs to key 3
+    ]
+    .iter()
+    .enumerate()
+    {
+        let mh = hinted.begin_children();
+        let (sh, dh) = hinted.sync_node_hinted(k, *hint, idx as u32, st_a.clone(), Some(k + 20), false, mh, false);
+        let mp = plain.begin_children();
+        let (sp, dp) = plain.sync_node(k, idx as u32, st_a.clone(), Some(k + 20), false, mp, false);
+        assert_eq!((sh, dh), (sp, dp));
+    }
+    hinted.finish_flatten();
+    plain.finish_flatten();
+    assert_eq!(hinted.live_count(), plain.live_count());
+    for k in [0u64, 1, 2, 3, 99_999] {
+        assert_eq!(hinted.mounted_node_index(k), plain.mounted_node_index(k));
+        assert_eq!(hinted.measure_hash(k), plain.measure_hash(k));
+    }
+}

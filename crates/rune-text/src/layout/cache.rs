@@ -57,6 +57,10 @@ pub(crate) struct Cache<T> {
     l1: Option<Box<L1Cache>>,
     l1_len: usize,
     has_probationary: bool,
+    used_gen: u32,
+    used_gen_bytes: u64,
+    oldest_prob_gen: u32,
+    prob_bytes: u64,
 }
 
 impl<T> Cache<T> {
@@ -68,6 +72,10 @@ impl<T> Cache<T> {
             l1: None,
             l1_len: 0,
             has_probationary: false,
+            used_gen: 0,
+            used_gen_bytes: 0,
+            oldest_prob_gen: 0,
+            prob_bytes: 0,
             map: KeyMap::default(),
             bytes: 0,
             direct_bytes: 0,
@@ -99,8 +107,6 @@ pub(crate) fn hashbrown_map_bytes(cap: usize, entry_size: usize) -> usize {
         .saturating_mul(entry_size.saturating_add(1))
         .saturating_add(16)
 }
-
-
 
 impl<T> Cache<T> {
     /// Hashbrown physical bucket + control-byte + group-padding overhead of `self.map`.
@@ -141,16 +147,6 @@ impl<T> Cache<T> {
     pub(super) fn clear_l1(&mut self) {
         self.l1 = None;
         self.l1_len = self.map.len();
-    }
-
-    #[inline]
-    pub(super) fn has_probationary(&self) -> bool {
-        self.has_probationary
-    }
-
-    #[inline]
-    pub(super) fn set_probationary(&mut self, has_probationary: bool) {
-        self.has_probationary = has_probationary;
     }
 
     #[inline]
@@ -271,6 +267,12 @@ pub(super) fn take_layout_cx_resets() -> usize {
 fn retain_shapes(shapes: &mut ShapeIndex, layouts: &Cache<Rc<Layout<Ink>>>) {
     #[cfg(test)]
     SHAPES_RETAINS.with(|c| c.set(c.get() + 1));
+    if shapes.map.len() == layouts.len() {
+        debug_assert!(shapes.map.values().all(|key| layouts.contains_key(key)));
+        shapes.evict_debt = 0;
+        shapes.sync_gauge();
+        return;
+    }
     let before = shapes.map.len();
     shapes.map.retain(|_, key| layouts.contains_key(key));
     // Repoint any evicted `shapes[shape]` to a surviving layout (preferring definite over repeat probe),
@@ -361,8 +363,12 @@ impl Cache<Rc<Layout<Ink>>> {
     #[inline]
     fn get_hit_rc_slow(&mut self, key: u64, g: u32) -> Option<Rc<Layout<Ink>>> {
         let entry = self.map.get_mut(&key)?;
+        let (was_used, was_promoted, cost) = (entry.used, entry.is_promoted(), entry.cost);
         entry.touch(g);
         let rc = entry.value.clone();
+        if was_used != g {
+            self.note_used_touch(g, cost, was_promoted);
+        }
         self.l1.get_or_insert_with(L1Cache::new).put(key, g, &rc);
         self.l1_len = self.map.len();
         Some(rc)
