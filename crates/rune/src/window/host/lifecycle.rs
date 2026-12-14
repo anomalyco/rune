@@ -496,6 +496,8 @@ impl Host {
             }
             WakeWork::Paint => {
                 let now = crate::time::now();
+                #[cfg(target_os = "macos")]
+                crate::window::state::heap_trim::note_active_frame_at(now);
                 if let Some(w) = &mut self.win && urgent && !w.backing_off(now) { w.admit_urgent_frame(); }
                 let can_hold = shown && self.can_hold_frame(self.app.compositor_animating(), now);
                 let quiet_app = self.can_arm_quiet_app_wake(wake, producer_only && !answered && !offscreen_changed, !stale_before, untouched_before, poll_only, urgent, asked_hold.is_none(), shown, now);

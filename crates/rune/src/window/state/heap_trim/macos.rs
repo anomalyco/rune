@@ -54,7 +54,9 @@ impl Drop for InFlightGuard {
         let c = coord();
         {
             let mut g = c.state.lock().unwrap_or_else(PoisonError::into_inner);
-            let _ = step(&mut g, TrimEvent::Finished { now: crate::time::now() });
+            if !self.post_compile {
+                let _ = step(&mut g, TrimEvent::Finished { now: crate::time::now() });
+            }
             IN_FLIGHT.store(false, Ordering::Release);
         }
         if self.post_compile {
@@ -69,7 +71,6 @@ impl Drop for InFlightGuard {
 
 /// Records active-frame rendering on any window so an overlay hide or single-window focus change
 /// skips process-wide `malloc_zone_pressure_relief(NULL, 0)` while another window is animating.
-#[allow(dead_code)]
 pub(super) fn note_active_frame(now: crate::time::Instant) {
     let c = coord();
     let mut g = c.last_active.lock().unwrap_or_else(PoisonError::into_inner);
@@ -122,24 +123,20 @@ fn spawn_relief(task_name: &'static str, post_compile: bool, enforce_quiet: bool
         }
         return;
     }
-    let should_spawn = {
-        let mut g = c.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let ok = step(&mut g, TrimEvent::Rested { now })
-            .into_iter()
-            .any(|e| matches!(e, TrimEffect::Trim));
-        if !ok {
-            IN_FLIGHT.store(false, Ordering::Release);
+    if !post_compile {
+        let should_spawn = {
+            let mut g = c.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let ok = step(&mut g, TrimEvent::Rested { now })
+                .into_iter()
+                .any(|e| matches!(e, TrimEffect::Trim));
+            if !ok {
+                IN_FLIGHT.store(false, Ordering::Release);
+            }
+            ok
+        };
+        if !should_spawn {
+            return;
         }
-        ok
-    };
-    if !should_spawn {
-        if post_compile {
-            POST_COMPILE
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .finish(false);
-        }
-        return;
     }
     // Move RAII guard into worker closure: both spawn failure and worker unwind drop it cleanly.
     let mut guard = InFlightGuard { post_compile, completed: false };
@@ -163,7 +160,7 @@ pub(super) fn maybe_trim_heap() {
 pub(super) fn wait_idle() {
     let c = coord();
     let mut g = c.state.lock().unwrap_or_else(PoisonError::into_inner);
-    while matches!(*g, TrimState::Running) {
+    while matches!(*g, TrimState::Running) || IN_FLIGHT.load(Ordering::Acquire) {
         g = c.done.wait(g).unwrap_or_else(PoisonError::into_inner);
     }
 }
@@ -185,4 +182,9 @@ pub(super) fn reset_cooldown_for_test() {
         }
     }
     *c.last_active.lock().unwrap_or_else(PoisonError::into_inner) = None;
+}
+
+#[cfg(test)]
+pub(super) fn reset_post_compile_for_test() {
+    *POST_COMPILE.lock().unwrap_or_else(PoisonError::into_inner) = PostCompileTrim::Pending;
 }

@@ -530,10 +530,12 @@ fn post_compile_trim_state_is_one_shot_and_retries_only_on_spawn_failure() {
     state.finish(false);
     assert_eq!(state, PostCompileTrim::Done);
 
-    // Off Linux/glibc, maybe_trim_heap_post_compile() is a safe no-op.
+    // Off Linux/glibc, glibc `trim_calls()` stays 0 (`OPT_OUT_LOCK` serializes macOS relief tests).
     #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
     {
+        let _guard = OPT_OUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         maybe_trim_heap_post_compile();
+        test_support::wait_idle();
         assert_eq!(test_support::trim_calls(), 0);
     }
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -607,5 +609,58 @@ fn macos_pressure_relief_coalesces_respects_cooldown_quiet_window_and_opt_out() 
         test_support::wait_idle();
         assert_eq!(test_support::macos_relief_calls(), after_first);
         set_trim_enabled(true);
+    }
+}
+
+#[test]
+fn startup_post_compile_trim_does_not_poison_first_rest_after_cooldown() {
+    let t0 = crate::time::now();
+    let mut post_compile = PostCompileTrim::default();
+    let mut trim_state = TrimState::default();
+    let mut rest_state = Rest::default();
+
+    // A one-shot post-compile trim completes at t0 + 15 ms, leaving TrimState untouched.
+    assert!(post_compile.try_start());
+    post_compile.finish(true);
+    assert_eq!(post_compile, PostCompileTrim::Done);
+    assert_eq!(trim_state, TrimState::Idle { last_done: None });
+
+    // Window draws at t0 and rests at t0 + REST_AFTER (2 s << TRIM_MIN_GAP = 30 s):
+    // the first idle rest must still emit TrimEffect::Trim.
+    assert!(rest::step(&mut rest_state, RestEvent::Drew { now: t0, low: false }).is_empty());
+    let rest_eff: Vec<_> = rest::step(&mut rest_state, RestEvent::Woke { now: t0 + REST_AFTER })
+        .into_iter()
+        .collect();
+    assert_eq!(rest_eff, vec![RestEffect::GiveBackUnused]);
+    assert_eq!(
+        step(&mut trim_state, TrimEvent::Rested { now: t0 + REST_AFTER })
+            .into_iter()
+            .collect::<Vec<_>>(),
+        vec![TrimEffect::Trim],
+        "post-compile startup trim must never block the t = REST_AFTER (2 s) idle rest trim",
+    );
+
+    #[cfg(target_os = "macos")]
+    {
+        let _guard = OPT_OUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        set_trim_enabled(true);
+        test_support::wait_idle();
+        test_support::reset_cooldown();
+        super::heap_trim::reset_macos_post_compile_for_test();
+        let before = test_support::macos_relief_calls();
+
+        maybe_trim_heap_post_compile();
+        test_support::wait_idle();
+        let after_post = test_support::macos_relief_calls();
+        assert_eq!(after_post, before + 1, "post-compile relief runs once");
+
+        // Immediately resting without resetting the 30 s cooldown must still run relief.
+        maybe_trim_heap();
+        test_support::wait_idle();
+        assert_eq!(
+            test_support::macos_relief_calls(),
+            after_post + 1,
+            "macOS post-compile relief must not poison TrimState's 30 s rest cooldown",
+        );
     }
 }

@@ -183,8 +183,13 @@ impl Renderer {
         #[cfg(not(target_arch = "wasm32"))]
         let pipeline_cache = cache::for_device(device).map(|c| std::sync::Arc::downgrade(&c));
         cache::flush_pipeline_cache_async(device);
+        // Linux/glibc trims arena fragmentation once after startup Vulkan shader compilation;
+        // macOS skips this pre-Frame-1 hook so startup never spawns a relief pass before Frame 1 /
+        // Frame 2 pipelines and archive release complete (idle rest at `REST_AFTER` runs relief).
         #[cfg(not(target_arch = "wasm32"))]
-        crate::host::maybe_trim_heap_post_compile();
+        if !cfg!(target_os = "macos") {
+            crate::host::maybe_trim_heap_post_compile();
+        }
         let atlas = rune_staging::OwnedTexture::from(Self::atlas_texture(device, matches!(uber, variant::Uber::Windfoil { .. }), ATLAS_PAGE0_START_ROWS));
         let bind_group = Self::bind_group(device, &bgl, &globals, uber.outlines(), &atlas, &stand_in, &image_sampler, None);
         let adapter_info = device.adapter_info();

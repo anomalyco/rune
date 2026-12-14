@@ -69,6 +69,9 @@ static TRIM_ENABLED: AtomicBool = AtomicBool::new(true);
 static TRIM_C_HEAP: AtomicBool = AtomicBool::new(false);
 
 /// One-shot state machine for the startup post-compile background heap trim.
+///
+/// Intentionally independent of [`TrimState`]'s [`TRIM_MIN_GAP`] (30 s) rest cooldown so a
+/// post-compile pass never blocks the first idle rest trim at `REST_AFTER`.
 #[cfg(any(test, all(target_os = "linux", target_env = "gnu"), target_os = "macos"))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum PostCompileTrim {
@@ -223,9 +226,13 @@ pub(crate) fn maybe_trim_heap() {
 /// Notes active-frame rendering at `now` so process-wide macOS pressure relief waits for
 /// all windows to go quiet before running.
 #[cfg(target_os = "macos")]
-#[allow(dead_code)]
 pub(crate) fn note_active_frame_at(now: Instant) {
     macos::note_active_frame(now);
+}
+
+#[cfg(all(test, target_os = "macos"))]
+pub(super) fn reset_macos_post_compile_for_test() {
+    macos::reset_post_compile_for_test();
 }
 
 /// Triggers guarded background `malloc_zone_pressure_relief(NULL, 0)` on macOS at idle rest.

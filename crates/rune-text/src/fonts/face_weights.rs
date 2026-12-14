@@ -7,8 +7,17 @@
 use std::sync::{Arc, Mutex};
 
 use parley::fontique::{
-    Blob, Collection, CollectionOptions, FamilyId, FontInfo, FontInfoOverride, FontStyle,
-    FontWeight, FontWidth,
+    Blob, Collection, FamilyId, FontInfo, FontInfoOverride, FontStyle, FontWeight, FontWidth,
+};
+use skrifa::raw::{
+    FileRef, FontRef, TableProvider as _, TopLevelTable as _,
+    tables::{
+        cmap::Cmap,
+        head::{Head, MacStyle},
+        name::{Name, NameString},
+        os2::{Os2, SelectionFlags},
+    },
+    types::{NameId, Tag},
 };
 
 /// One face's declared weights: the face of `family` whose own weight (its `OS/2` weight class)
@@ -47,45 +56,173 @@ pub(crate) fn declared_snapshot() -> &'static [FaceWeights] {
     DECLARED.lock().map_or(&[][..], |d| *d)
 }
 
-fn single_face_override(
-    collection: &mut Collection,
-    added: &[(FamilyId, Vec<FontInfo>)],
-    faces: &[FaceWeights],
-) -> Option<FontWeight> {
-    // An override applies to every face of the file, so a collection file stays as it is.
-    let [(id, fonts)] = added else { return None };
-    let [font] = fonts.as_slice() else { return None };
-    let range = collection
-        .family_name(*id)
-        .and_then(|name| range_in(faces, name, font.weight().value()))?;
-    Some(FontWeight::new(range.1))
-}
-
 type ProbedTarget = (String, FontWidth, FontStyle, FontWeight);
 
-/// Inspects `blob` in a clean temporary collection without mutating the live collection, returning
-/// each face's effective `(family_name, width, style, weight)` and any single-face override.
+/// Mirrors `fontique::scan::english_or_first` so probed family names match
+/// `Collection::register_fonts` identically.
+fn english_or_first<'a>(names: &Name<'a>, id: NameId) -> Option<NameString<'a>> {
+    let mut best_rank = -1i8;
+    let mut best_record = None;
+    for (i, record) in names.name_record().iter().enumerate().filter(|x| x.1.name_id() == id) {
+        let rank = match (i, record.language_id()) {
+            (_, 0x0409) => {
+                best_record = Some(record);
+                break;
+            }
+            (_, 0) => 2,
+            (0, _) => 1,
+            _ => continue,
+        };
+        if rank > best_rank {
+            best_rank = rank;
+            best_record = Some(record);
+        }
+    }
+    best_record.and_then(|record| record.string(names.string_data()).ok())
+}
+
+/// Mirrors `fontique::CharmapIndex::new` without constructing a throwaway `Collection`.
+fn has_usable_cmap(font: &FontRef<'_>) -> bool {
+    let Ok(cmap) = font.cmap() else { return false };
+    let Some(cmap_offset) = font
+        .table_directory()
+        .table_records()
+        .iter()
+        .find(|rec| rec.tag() == Cmap::TAG)
+        .map(|rec| rec.offset())
+    else {
+        return false;
+    };
+    let Some((_, rec, _)) = cmap.best_subtable() else {
+        return false;
+    };
+    cmap_offset.checked_add(rec.subtable_offset().to_u32()).is_some()
+}
+
+fn width_from_width_class(width_class: u16) -> FontWidth {
+    FontWidth::from_ratio(match width_class {
+        0..=1 => 0.5,
+        2 => 0.625,
+        3 => 0.75,
+        4 => 0.875,
+        5 => 1.0,
+        6 => 1.125,
+        7 => 1.25,
+        8 => 1.5,
+        _ => 2.0,
+    })
+}
+
+fn from_os2(font: &FontRef<'_>, os2: &Os2<'_>) -> (FontWidth, FontStyle, FontWeight) {
+    let width = width_from_width_class(os2.us_width_class());
+    let fs_selection = os2.fs_selection();
+    let style = if fs_selection.contains(SelectionFlags::ITALIC) {
+        FontStyle::Italic
+    } else if fs_selection.contains(SelectionFlags::OBLIQUE) {
+        let angle = font.post().ok().map(|p| p.italic_angle().to_f64() as f32);
+        FontStyle::Oblique(angle)
+    } else {
+        FontStyle::Normal
+    };
+    let weight = FontWeight::new(f32::from(os2.us_weight_class()));
+    (width, style, weight)
+}
+
+fn from_head(head: &Head<'_>) -> (FontWidth, FontStyle, FontWeight) {
+    let mac_style = head.mac_style();
+    let style = if mac_style.contains(MacStyle::ITALIC) {
+        FontStyle::Italic
+    } else {
+        FontStyle::default()
+    };
+    let weight = if mac_style.contains(MacStyle::BOLD) {
+        FontWeight::BOLD
+    } else {
+        FontWeight::default()
+    };
+    (FontWidth::default(), style, weight)
+}
+
+/// Mirrors `fontique::font::read_attributes` (`OS/2` + `post`, falling back to `head`).
+fn read_face_attributes(font: &FontRef<'_>) -> (FontWidth, FontStyle, FontWeight) {
+    if let Ok(os2) = font.os2() {
+        from_os2(font, &os2)
+    } else if let Ok(head) = font.head() {
+        from_head(&head)
+    } else {
+        (FontWidth::default(), FontStyle::Normal, FontWeight::default())
+    }
+}
+
+/// Extracts `(family_name, width, style, native_weight)` from one SFNT face using `skrifa`,
+/// skipping faces that `fontique::Collection::register_fonts` itself rejects (`hvgl`, missing or
+/// empty `name`, or unusable `cmap`).
+fn probe_face(font: &FontRef<'_>) -> Option<ProbedTarget> {
+    if font.table_data(Tag::new(b"hvgl")).is_some() {
+        return None;
+    }
+    let name_table = font.name().ok()?;
+    let name_str = english_or_first(&name_table, NameId::TYPOGRAPHIC_FAMILY_NAME)
+        .or_else(|| english_or_first(&name_table, NameId::FAMILY_NAME))?;
+    let family: String = name_str.chars().collect();
+    if family.is_empty() || !has_usable_cmap(font) {
+        return None;
+    }
+    let (width, style, weight) = read_face_attributes(font);
+    Some((family, width, style, weight))
+}
+
+/// Inspects `blob` directly via `skrifa::raw::FileRef` without allocating a throwaway
+/// `fontique::Collection`, returning each registerable face's effective
+/// `(family_name, width, style, weight)` and any single-face weight override.
 fn probe_faces(
     blob: &Blob<u8>,
     faces: &[FaceWeights],
 ) -> Option<(Vec<ProbedTarget>, Option<FontWeight>)> {
-    let mut probe = Collection::new(CollectionOptions { shared: false, system_fonts: false });
-    let probed = probe.register_fonts(blob.clone(), None);
-    if probed.is_empty() {
-        return None;
-    }
-    let override_weight = single_face_override(&mut probe, &probed, faces);
+    let file = FileRef::new(blob.as_ref()).ok()?;
     let mut targets = Vec::new();
-    for (family_id, fonts) in probed {
-        let Some(name) = probe.family_name(family_id).map(str::to_owned) else {
-            continue;
-        };
-        for font in fonts {
-            let effective_weight = override_weight.unwrap_or_else(|| font.weight());
-            targets.push((name.clone(), font.width(), font.style(), effective_weight));
+    for face in file.fonts().flatten() {
+        if let Some(target) = probe_face(&face) {
+            targets.push(target);
         }
     }
+    if targets.is_empty() {
+        return None;
+    }
+    // An override applies to every face of the file, so a collection file stays as it is.
+    let override_weight = if targets.len() == 1 {
+        range_in(faces, &targets[0].0, targets[0].3.value())
+            .map(|range| FontWeight::new(range.1))
+    } else {
+        None
+    };
+    if let Some(weight) = override_weight {
+        targets[0].3 = weight;
+    }
     Some((targets, override_weight))
+}
+
+/// Lightweight probe for additive registration (`register_blob_with`): returns `None` when `blob`
+/// contains zero registerable faces, `Some(Some(weight))` for a single registerable face matching
+/// `faces`, or `Some(None)` for unmatched single faces and multi-face collections (stopping at
+/// the second valid face without scanning the rest of a TTC).
+fn probe_single_face_override(
+    blob: &Blob<u8>,
+    faces: &[FaceWeights],
+) -> Option<Option<FontWeight>> {
+    let file = FileRef::new(blob.as_ref()).ok()?;
+    let mut first: Option<(String, FontWeight)> = None;
+    for face in file.fonts().flatten() {
+        let Some((family, _, _, weight)) = probe_face(&face) else {
+            continue;
+        };
+        if first.is_some() {
+            return Some(None);
+        }
+        first = Some((family, weight));
+    }
+    let (family, weight) = first?;
+    Some(range_in(faces, &family, weight.value()).map(|range| FontWeight::new(range.1)))
 }
 
 fn unique_family_ids(added: Vec<(FamilyId, Vec<FontInfo>)>) -> Vec<FamilyId> {
@@ -185,7 +322,7 @@ pub(crate) fn register_blob_with(
     let override_weight = if faces.is_empty() {
         None
     } else {
-        let Some((_, weight)) = probe_faces(&blob, faces) else {
+        let Some(weight) = probe_single_face_override(&blob, faces) else {
             return Vec::new();
         };
         weight
@@ -239,6 +376,20 @@ pub fn warm_default_fonts() {
     let _ = crate::system::shared_fonts::SharedDefaultFonts::global();
 }
 
+/// Initializes the process-wide shared font collection for `fonts` (`SharedDefaultFonts::global()`
+/// when `fonts` is empty, or `SharedDefaultFonts::for_custom(fonts)` when non-empty) on the
+/// calling thread so the first window's `TextSystem::for_window` hits an already-warmed `OnceLock`
+/// without parsing unused bundled default fonts.
+#[cfg(not(target_arch = "wasm32"))]
+#[doc(hidden)]
+pub fn warm_fonts(fonts: &'static [&'static [u8]]) {
+    if fonts.is_empty() {
+        let _ = crate::system::shared_fonts::SharedDefaultFonts::global();
+    } else {
+        let _ = crate::system::shared_fonts::SharedDefaultFonts::for_custom(fonts);
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 thread_local! {
     static BOOT_ASYNC_WAKER: std::cell::RefCell<Option<Arc<dyn Fn() + Send + Sync>>> =
@@ -270,3 +421,7 @@ pub fn with_boot_async_system_fallbacks<R>(
 pub(crate) fn boot_async_fallback_waker() -> Option<Arc<dyn Fn() + Send + Sync>> {
     BOOT_ASYNC_WAKER.with(|slot| slot.borrow().clone())
 }
+
+#[cfg(test)]
+#[path = "face_weights_tests.rs"]
+mod tests;

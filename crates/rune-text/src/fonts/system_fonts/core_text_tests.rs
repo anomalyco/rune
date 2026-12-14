@@ -189,3 +189,25 @@ fn later_chinese_characters_take_the_family_already_found() {
         assert_eq!(names(&got), simplified, "{ch}");
     }
 }
+
+/// CoreText queries on plain background threads (without a `CFRunLoop`) run inside an Objective-C
+/// autorelease pool that drains on both normal return and unwind.
+#[test]
+fn core_text_queries_drain_autorelease_pool_on_plain_background_thread() {
+    std::thread::Builder::new()
+        .name("core-text-pool-test".into())
+        .spawn(|| {
+            let _ = primary_mono_file(&["Menlo"]);
+            let _ = family_files(&["Menlo"]);
+            let _ = fallback_family_files(&['⏵'], None);
+            let caught = std::panic::catch_unwind(|| {
+                with_autorelease_pool::<()>(|| {
+                    panic!("simulated unwind inside autorelease pool");
+                });
+            });
+            assert!(caught.is_err());
+        })
+        .expect("spawn test thread")
+        .join()
+        .expect("background CoreText thread must exit cleanly");
+}
