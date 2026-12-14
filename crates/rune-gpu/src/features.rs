@@ -4,8 +4,10 @@
 //! `METAL_FEATURES` is the union of features the native backend implements; [`metal_features`]
 //! narrows it to what a specific `MTLDevice` actually supports based on Metal GPU family,
 //! `-[MTLDevice supports32BitFloatFiltering]`, `-[MTLDevice supportsBCTextureCompression]`,
+//! `-[MTLDevice newBinaryArchiveWithDescriptor:error:]` / `-[MTLDevice architecture]`,
 //! stage-boundary timestamp counter sampling, and selected MSL version so older Intel/OCLP Macs,
-//! pre-A9 Apple GPUs, and iOS chips never falsely advertise unsupported capabilities.
+//! paravirtualized macOS GPUs, pre-A9 Apple GPUs, and iOS chips never falsely advertise
+//! unsupported capabilities.
 
 /// Minimum MSL `(major, minor)` version required to offer `SHADER_F16` (`half` types and
 /// arithmetic). MSL defines `half` starting in 1.1 on macOS (1.0 on iOS); Rune's runtime MSL
@@ -95,6 +97,12 @@ pub(crate) struct MetalCapabilities {
     /// Result of `-[MTLDevice supportsBCTextureCompression]`, or `None` when the OS or proxy class
     /// (such as `CaptureMTLDevice`) does not declare the selector.
     pub(crate) bc_texture_compression: Option<bool>,
+    /// Whether the device can safely create an `MTLBinaryArchive` (`PIPELINE_CACHE`), probed from
+    /// `-[MTLDevice newBinaryArchiveWithDescriptor:error:]` and `-[MTLDevice architecture]`.
+    /// `Some(false)` when the archive selector is absent or `architecture` returns `nil` (which
+    /// otherwise aborts inside Metal's `MTLLoader`); `None` when binary archives are supported on
+    /// an OS or proxy class without the `architecture` selector (pre-macOS 13 / iOS 16).
+    pub(crate) binary_archive: Option<bool>,
     /// `argumentBuffersSupport() >= MTLArgumentBuffersTier::Tier2` (Metal Tier 2 argument buffers).
     pub(crate) argument_buffers_tier2: bool,
     /// Both `-[MTLDevice supportsRaytracing]` and `-[MTLDevice supportsRaytracingFromRender]`.
@@ -109,6 +117,21 @@ pub(crate) struct SampleCounts {
     pub(crate) x2: bool,
     pub(crate) x4: bool,
     pub(crate) x8: bool,
+}
+
+/// Whether `caps` can safely back `PIPELINE_CACHE` with an `MTLBinaryArchive`.
+///
+/// Uses the runtime `newBinaryArchiveWithDescriptor:error:` and `-[MTLDevice architecture]`
+/// probe whenever available: returns `false` when the archive selector is unavailable or
+/// `architecture` returns `nil` (some Intel and paravirtualized macOS devices abort inside
+/// `+[MTLLoader sliceIDForDevice:legacyDriverVersion:airntDriverVersion:]` when creating an
+/// archive with a `nil` architecture). When `None` (pre-macOS 13 / iOS 16 or a proxy class
+/// without `architecture`), falls back to `true`.
+pub(crate) const fn supports_pipeline_cache(caps: MetalCapabilities) -> bool {
+    match caps.binary_archive {
+        Some(supported) => supported,
+        None => true,
+    }
 }
 
 /// Whether `caps` supports linear/trilinear filtering on `R32Float`, `Rg32Float`, and
@@ -250,6 +273,10 @@ pub(crate) fn metal_features(caps: MetalCapabilities) -> wgpu::Features {
         supports_indirect_first_instance(caps),
     );
     features.set(
+        wgpu::Features::PIPELINE_CACHE,
+        supports_pipeline_cache(caps),
+    );
+    features.set(
         wgpu::Features::FLOAT32_FILTERABLE,
         supports_float32_filterable(caps),
     );
@@ -331,6 +358,8 @@ pub(crate) use texture_format::{
     is_mapped_texture_format, is_supported_texture_format, is_supported_vertex_format,
 };
 
+#[cfg(test)]
+mod pipeline_cache_tests;
 #[cfg(test)]
 #[path = "features_tests.rs"]
 mod tests;

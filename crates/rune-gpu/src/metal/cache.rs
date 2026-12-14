@@ -34,7 +34,9 @@ struct CachedData {
 
 #[derive(Debug)]
 pub(crate) struct PipelineCache {
-    /// None only if Metal refused even an empty archive: pipelines are then made without one.
+    /// `None` if the device lacks `MTLBinaryArchive` / non-nil `architecture` support (so archive
+    /// creation is skipped to avoid aborting in Metal) or if Metal refused even an empty archive:
+    /// pipelines are then made without one.
     archive: Option<Obj<dyn MTLBinaryArchive>>,
     /// The file the archive was loaded from, removed with the cache.
     file: Option<PathBuf>,
@@ -108,6 +110,20 @@ impl PipelineCache {
     /// that a validation error, as wgpu does; the cache then starts empty either way).
     pub(super) fn new(device: &ProtocolObject<dyn MTLDevice>, desc: &wgpu::PipelineCacheDescriptor<'_>) -> (Self, bool) {
         let key = key(device);
+        if !super::device::supports_binary_archive(device) {
+            return (
+                PipelineCache {
+                    archive: None,
+                    file: None,
+                    key,
+                    archive_lock: Mutex::new(()),
+                    data: Mutex::new(CachedData::default()),
+                    #[cfg(test)]
+                    misses: AtomicU64::new(0),
+                },
+                desc.data.is_some(),
+            );
+        }
         let archive = desc.data.and_then(|data| data.strip_prefix(MAGIC.as_slice())?.strip_prefix(key.as_slice()));
         if let Some((archive, file)) = archive.and_then(|bytes| load(device, bytes)) {
             let bytes = desc.data.map(<[u8]>::to_vec);

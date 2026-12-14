@@ -122,6 +122,10 @@ fn metal_adapter_stays_native_and_advertises_supported_features() {
     assert_eq!(features.contains(wgpu::Features::FLOAT32_FILTERABLE), supports_f32_filter);
     assert_eq!(features.contains(wgpu::Features::RG11B10UFLOAT_RENDERABLE), supports_rg11);
     assert_eq!(features.contains(wgpu::Features::SHADER_F16), supports_f16);
+    assert_eq!(
+        features.contains(wgpu::Features::PIPELINE_CACHE),
+        super::device::supports_binary_archive(raw),
+    );
     assert_eq!(device.features(), features & WANTED);
     assert!(crate::backend::serves(&device, WANTED));
 

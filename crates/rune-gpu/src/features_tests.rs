@@ -3,7 +3,7 @@ use super::{
     SHADER_F16_MIN_MSL, SampleCounts, clamp_copy_size_to_mip_virtual, is_mapped_texture_format,
     is_supported_texture_format, is_supported_vertex_format, max_color_attachment_bytes_per_sample,
     max_color_attachments, metal_features, pack_block_rows, supports_float32_filterable,
-    supports_indirect_first_instance,
+    supports_indirect_first_instance, supports_pipeline_cache,
     supports_rg11b10ufloat_renderable, supports_shader_f16, supports_texture_compression_astc,
     supports_texture_compression_astc_hdr, supports_texture_compression_astc_sliced_3d,
     supports_texture_compression_bc, supports_texture_compression_etc2,
@@ -153,6 +153,7 @@ fn apple_silicon_m3_and_m4_macos_offer_all_features_including_compression() {
         metal3: true,
         float32_filtering: Some(true),
         bc_texture_compression: Some(true),
+        binary_archive: Some(true),
         argument_buffers_tier2: true,
         supports_raytracing: true,
         msl_version: (4, 0),
@@ -163,6 +164,7 @@ fn apple_silicon_m3_and_m4_macos_offer_all_features_including_compression() {
     assert!(supports_timestamp_query_inside_encoders(m3_max));
     assert!(!supports_timestamp_query_inside_passes(m3_max));
     assert!(supports_indirect_first_instance(m3_max));
+    assert!(supports_pipeline_cache(m3_max));
     assert!(supports_float32_filterable(m3_max));
     assert!(supports_rg11b10ufloat_renderable(m3_max));
     assert!(supports_shader_f16(m3_max));
@@ -190,6 +192,7 @@ fn apple_silicon_m1_and_m2_macos_and_capture_proxy_offer_all_features() {
         metal3: true,
         float32_filtering: Some(true),
         bc_texture_compression: Some(true),
+        binary_archive: Some(true),
         argument_buffers_tier2: true,
         supports_raytracing: true,
         msl_version: (3, 2),
@@ -197,11 +200,13 @@ fn apple_silicon_m1_and_m2_macos_and_capture_proxy_offer_all_features() {
     let expected = METAL_FEATURES - wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES;
     assert_eq!(metal_features(m1), expected);
 
-    // Under CaptureMTLDevice the proxy may not declare `supports32BitFloatFiltering` or
-    // `supportsBCTextureCompression`; `Mac2` guarantees both per Metal Feature Set Tables.
+    // Under CaptureMTLDevice the proxy may not declare `supports32BitFloatFiltering`,
+    // `supportsBCTextureCompression`, or `architecture`; `Mac2` guarantees float/BC and
+    // absent `architecture` falls back to `PIPELINE_CACHE` enabled.
     let capture_proxy = MetalCapabilities {
         float32_filtering: None,
         bc_texture_compression: None,
+        binary_archive: None,
         ..m1
     };
     assert_eq!(metal_features(capture_proxy), expected);
@@ -227,6 +232,7 @@ fn ios_apple_gpu_families_gate_float32_rg11b10_and_compression_accurately() {
         metal3: true,
         float32_filtering: None,
         bc_texture_compression: Some(false),
+        binary_archive: Some(true),
         argument_buffers_tier2: true,
         supports_raytracing: true,
         msl_version: (3, 2),
@@ -257,6 +263,7 @@ fn ios_apple_gpu_families_gate_float32_rg11b10_and_compression_accurately() {
         metal3: true,
         float32_filtering: Some(false),
         bc_texture_compression: Some(false),
+        binary_archive: Some(true),
         argument_buffers_tier2: true,
         supports_raytracing: true,
         msl_version: (3, 1),
@@ -299,6 +306,7 @@ fn ios_apple_gpu_families_gate_float32_rg11b10_and_compression_accurately() {
         metal3: false,
         float32_filtering: Some(false),
         bc_texture_compression: Some(false),
+        binary_archive: None,
         argument_buffers_tier2: false,
         supports_raytracing: false,
         msl_version: (2, 3),
@@ -343,6 +351,7 @@ fn intel_amd_and_legacy_mac_gpus_never_falsely_advertise_unsupported_features() 
         metal3: false,
         float32_filtering: Some(true),
         bc_texture_compression: Some(true),
+        binary_archive: Some(true),
         argument_buffers_tier2: true,
         supports_raytracing: false,
         msl_version: (3, 1),
@@ -399,11 +408,13 @@ fn paravirtual_gpu_and_low_msl_version_gating() {
         metal3: false,
         float32_filtering: Some(false),
         bc_texture_compression: Some(false),
+        binary_archive: Some(false),
         argument_buffers_tier2: false,
         supports_raytracing: false,
         msl_version: (3, 1),
     };
     let pv_features = metal_features(pv_no_filter);
+    assert!(!pv_features.contains(F::PIPELINE_CACHE));
     assert!(!pv_features.contains(F::FLOAT32_FILTERABLE));
     assert!(!pv_features.contains(F::TEXTURE_COMPRESSION_BC));
     assert!(!pv_features.contains(F::TEXTURE_COMPRESSION_ASTC_HDR));
