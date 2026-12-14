@@ -98,7 +98,7 @@ impl ImageAtlas {
         }
     }
 
-    fn unindex_slot_kind(&mut self, key: SlotKey, page_idx: usize) {
+    pub(super) fn unindex_slot_kind(&mut self, key: SlotKey, page_idx: usize) {
         let Some(page) = self.pages.get(page_idx) else { return };
         if page.is_standalone_image() {
             if let Some(list) = self.head_slots_by_source.get_mut(&key.0) {
@@ -172,6 +172,39 @@ impl ImageAtlas {
         // quad can sample `index` and any unmounted previous-frame quad is already diffed by
         // `Damage::plan`. Still mark `index` dirty so `upload_images` releases its GPU texture.
         self.mark_page_dirty(index);
+    }
+
+    /// Rebuilds only page-level O(1) indices (`free_pages`, `shown_pages`, `touched_pages`,
+    /// `shared_tail_pages`, `unmanaged_pages`, `has_cpu_page_data`) without scanning `self.slots`.
+    pub(super) fn rebuild_page_indices(&mut self) {
+        self.shared_tail_pages.clear();
+        self.free_pages.clear();
+        self.shown_pages.clear();
+        self.touched_pages.clear();
+        self.unmanaged_pages.clear();
+        self.has_cpu_page_data = false;
+        for (idx, page) in self.pages.iter().enumerate() {
+            if !page.is_active() {
+                self.free_pages.push(idx);
+                continue;
+            }
+            if !page.data().is_empty() || !page.deferred_gpu_only_releases.is_empty() {
+                self.has_cpu_page_data = true;
+            }
+            if let Some(shared) = page.shared_tail_ref() {
+                self.shared_tail_pages
+                    .insert((shared.device_key, shared.tail_page_id), idx);
+            } else if !page.is_standalone_image() && !page.is_tail_page() {
+                self.unmanaged_pages.insert(idx);
+            }
+            if page.shown {
+                self.shown_pages.push(idx);
+            }
+            if page.touched {
+                self.touched_pages.push(idx);
+            }
+        }
+        self.budget_pages_dirty = true;
     }
 
     /// Rebuilds the O(1) source/free/shown/unmanaged indices after a full-retain maintenance pass

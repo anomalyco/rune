@@ -686,10 +686,24 @@ fn run_android_turn_drives_video_lifecycle_rotation_seek_loop_and_error_teardown
     assert_eq!(host.pushed[0].1, Orient::ROTATE_90_CW);
     assert_eq!(ctl.presented, Some(0.5));
 
-    // Exact seek dispatches to host.
+    // Exact seek dispatches to host and settles once the sought frame lands.
     step(&mut ctl, Event::Seek { to: 2.0, exact: true });
+    host.current_time = 2.0;
+    host.next_frame = Some(decode_frame_to_byte_frame(AndroidDecodedFrame {
+        width: 2,
+        height: 2,
+        rotation_degrees: 90,
+        pts_us: 2_000_000,
+        color: ColorInfo::default(),
+        full_range: false,
+        pixels: AndroidFramePixels::Rgba8 {
+            data: vec![255; 16],
+            row_stride: 8,
+        },
+    }));
     assert!(run_android_turn(&mut ctl, &src, &[], &mut host, now + Duration::from_millis(32), true));
     assert_eq!(host.seeks, vec![(2.0, true)]);
+    assert_eq!(ctl.presented, Some(2.0));
 
     // Looping end-of-stream triggers restart instead of staying ended.
     host.ended = true;

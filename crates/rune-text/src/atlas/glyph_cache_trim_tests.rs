@@ -323,8 +323,15 @@ fn glyph_cache_entries_table_shrinks_with_1_25x_hysteresis_and_syncs_gauge() {
         "320 entries should allocate a 512-bucket table, got cap {peak_cap}",
     );
 
-    // Soft active trim drops the 160 unheld layouts and orphaned glyph entries; 1.25x hysteresis
-    // shrinks the map from 512 buckets (`448`) down to 256 buckets (`224`, which 2x left unshrunk).
+    // Advance past SOFT_TRIM_STALE_FRAMES (120) so the 160 cache-only unheld entries become
+    // eligible for soft active eviction even while the 16 MiB layout cache retains their layouts.
+    for _ in 0..=120 {
+        ts.begin_frame();
+        ts.end_commit();
+    }
+
+    // Soft active trim drops the 160 stale unheld entries; 1.25x hysteresis shrinks the map
+    // from 512 buckets (`448`) down to 256 buckets (`224`, which 2x left unshrunk).
     ts.trim_unused();
     assert_eq!(ts.glyph_cache.len(), 160);
     let active_cap = ts.glyph_cache.entries.capacity();
