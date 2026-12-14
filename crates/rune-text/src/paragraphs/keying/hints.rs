@@ -329,3 +329,41 @@ impl Keyed {
         }
     }
 }
+
+/// Validates an incoming [`EditHint`] against `content` and `incoming_shape_key`, returning
+/// `(hint, certified)` only when either a same-commit `certified_shape_key` matches or live bytes
+/// match `hint.content_hash()`, and any `preedit` splice coordinates satisfy checked arithmetic
+/// and UTF-8 char boundaries in `content`.
+pub(in crate::paragraphs) fn validate_hint(
+    hint: Option<EditHint>,
+    content: &str,
+    incoming_shape_key: Option<u64>,
+) -> Option<(EditHint, bool)> {
+    let h = hint?;
+    let new_bytes = content.as_bytes();
+    let new_len = new_bytes.len();
+    // Skip full-document re-hashing when this exact `(ptr, len, content_hash)` snapshot was
+    // already certified with the matching `shape_key` in this commit; otherwise re-verify live
+    // bytes so stale address reuse or out-of-band `pub TextEdit.text` writes never pass.
+    let certified = matches!(
+        (h.certified_shape_key, incoming_shape_key),
+        (Some(cert), Some(sk)) if cert == sk
+    );
+    if !certified && fx_hash_bytes(new_bytes) != h.content_hash() {
+        return None;
+    }
+    if let Some(dp) = h.preedit {
+        let (at, removed, inserted) = (dp.at as usize, dp.removed as usize, dp.inserted as usize);
+        let after_inserted = at.checked_add(inserted)?;
+        let after_removed = at.checked_add(removed)?;
+        let base_len = new_len.checked_sub(inserted)?.checked_add(removed)?;
+        if after_inserted > new_len
+            || after_removed > base_len
+            || !content.is_char_boundary(at)
+            || !content.is_char_boundary(after_inserted)
+        {
+            return None;
+        }
+    }
+    Some((h, certified))
+}

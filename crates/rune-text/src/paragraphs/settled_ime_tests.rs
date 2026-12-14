@@ -574,3 +574,57 @@ fn forged_or_stale_preedit_hints_fail_closed_with_cold_parity() {
     assert_eq!(ParagraphLayout::hint_content_hash(&buf_a), None);
     assert_eq!(ParagraphLayout::hint_content_hash(&buf_b), Some(hb));
 }
+
+#[test]
+fn rejected_hint_is_not_persisted_into_keyed_across_two_transitions() {
+    let style = TextStyle::new(14.0, 400.0);
+    let scale = 1.0;
+    let max_w = Some(420.0);
+    let (doc0, ranges) = build_doc_sep(40, "\n", |i| format!("two-step line {i:02} 日本語 body"));
+    let h0 = keying::fx_hash_bytes(doc0.as_bytes());
+    let model = 7264_401u64;
+
+    let mut ts = local_text_system();
+    ParagraphLayout::note_edit_hint(doc0.as_ptr().addr(), doc0.len(), model, 1, h0, None);
+    let TextLayout::Paragraphs(pl0_raw) = ts.layout_text(&editor_input(&doc0, &[], style), true, scale, max_w, Alignment::Start, None) else {
+        panic!("expected initial ParagraphLayout");
+    };
+    let pl0 = settle(&mut ts, pl0_raw);
+
+    // Transition 1: line 0 actually changes (`doc1`), but an invalid/mismatched `EditHint`
+    // claims `(model, rev = 1, text_hash = h0)` (wrong hash for `doc1`). `validate_hint` rejects
+    // it and `Keyed::new` MUST NOT persist `(model, rev = 1, h0)` on `pl1`.
+    let doc1 = splice_str(&doc0, 0, 1, "Z");
+    assert_ne!(keying::fx_hash_bytes(doc1.as_bytes()), h0);
+    ParagraphLayout::note_edit_hint(doc1.as_ptr().addr(), doc1.len(), model, 1, h0, None);
+    let pl1 = relayout(&mut ts, &editor_input(&doc1, &[], style), scale, max_w, pl0, true, "t1-rejected-hint");
+    let pl1 = settle(&mut ts, pl1);
+    assert_cold_parity(&pl1, &cold_settled(&doc1, &[], style, scale, max_w), "t1-rejected-hint");
+    assert!(
+        pl1.keyed.as_ref().is_some_and(|k| k.model_id.is_none() && k.content.is_some()),
+        "rejected hint must not be persisted into Keyed metadata"
+    );
+
+    // Transition 2: a valid preedit hint now arrives anchored to `(model, rev = 1, h0)` over
+    // `doc0` + preedit on line 10 (`doc2`, whose line 0 is still `'t'`, NOT `'Z'`). Because `pl1`
+    // did NOT persist the rejected `(model, rev = 1, h0)` identity, Transition 2 cannot falsely
+    // match `hint_diff` against `pl1` and leave stale `'Z'` on line 0; it must match cold `doc2`.
+    let doc2 = splice_str(&doc0, ranges[10].0 + 4, ranges[10].0 + 4, "に");
+    let h2 = keying::fx_hash_bytes(doc2.as_bytes());
+    ParagraphLayout::note_preedit_hint(
+        doc2.as_ptr().addr(),
+        doc2.len(),
+        model,
+        1,
+        h0,
+        (h2, (ranges[10].0 + 4) as u32, 0, "に".len() as u32),
+        None,
+    );
+    let pl2 = relayout(&mut ts, &editor_input(&doc2, &[], style), scale, max_w, pl1, true, "t2-after-rejected");
+    let pl2 = settle(&mut ts, pl2);
+    assert_cold_parity(&pl2, &cold_settled(&doc2, &[], style, scale, max_w), "t2-after-rejected");
+    assert!(
+        pl2.keyed.as_ref().is_some_and(|k| k.model_id == Some(model) && k.preedit.is_some() && k.content.is_none()),
+        "subsequent valid preedit hint should resume hinted Keyed metadata cleanly"
+    );
+}

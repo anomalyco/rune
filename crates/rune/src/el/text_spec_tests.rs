@@ -765,4 +765,52 @@ fn settled_multiline_text_input_ime_lifecycle_retains_shaped_paragraphs_and_secu
         None,
         "chaining .secure() must evict preedit hints for that model"
     );
+
+    // 6. Inherited ancestor `.secure()` container also evicts direct & preedit hints on descendants.
+    struct InheritedSecureApp {
+        direct: TextEdit,
+        composing: TextEdit,
+    }
+    fn inherited_secure_view(s: &InheritedSecureApp, _: &mut Cx<InheritedSecureApp>) -> El {
+        crate::col()
+            .size(300.0, 120.0)
+            .secure()
+            .child(text_input(&s.direct, TextStyle::new(14.0, 400.0)).key("inh-direct").size(260.0, 40.0))
+            .child(text_input(&s.composing, TextStyle::new(14.0, 400.0)).key("inh-pre").size(260.0, 40.0))
+    }
+    let mut inh_comp = TextEdit::new("secret line 1\nsecret line 2");
+    inh_comp.set_caret(6);
+    let _ = inh_comp.ime(&Ime::Preedit("に".into(), Some((0, 3)), Vec::new()));
+    let mut inh_rt = Runtime::new(
+        InheritedSecureApp {
+            direct: TextEdit::new("direct secret\nsecond line"),
+            composing: inh_comp,
+        },
+        inherited_secure_view,
+        (300.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    inh_rt.frame(0.0);
+    for k in ["inh-direct", "inh-pre"] {
+        let node = inh_rt
+            .tree
+            .nodes
+            .iter()
+            .find(|n| n.key.as_deref() == Some(k))
+            .expect("inherited secure descendant node");
+        let ts = node.text_spec().expect("descendant text spec");
+        let inp = node.input.as_deref().expect("descendant input spec");
+        assert!(ts.redacted, "{k}: inherited secure descendant must be redacted");
+        assert!(!ts.is_input_plain_content(), "{k}: inherited secure descendant must not borrow plain edit text");
+        assert_eq!(
+            ParagraphLayout::hint_content_hash(inp.edit.text.as_str()),
+            None,
+            "{k}: inherited secure container must evict direct edit hints"
+        );
+        assert_eq!(
+            ParagraphLayout::hint_content_hash(ts.content.as_str()),
+            None,
+            "{k}: inherited secure container must evict preedit hints"
+        );
+    }
 }

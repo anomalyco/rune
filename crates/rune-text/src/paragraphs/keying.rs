@@ -374,6 +374,7 @@ fn settled_paragraph_bounds(
 /// falling back to direct `LazyContent` byte comparison, `common_start`/`common_end` against
 /// `keyed.content`, settled per-paragraph key matching (`settled_paragraph_bounds`), or full
 /// re-key on any mismatch.
+#[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn reuse_bounds(
     prev: &ParagraphLayout,
@@ -389,40 +390,43 @@ pub(super) fn reuse_bounds(
     start_flow: Flow,
     last: &mut Option<([usize; 4], usize, usize)>,
 ) -> Option<ReuseBounds> {
+    let valid_hint = validate_hint(hint, content, incoming_shape_key);
+    reuse_bounds_validated(
+        prev,
+        content,
+        hint.is_some(),
+        valid_hint,
+        lazy_content,
+        rebreak_any,
+        layout_spans,
+        layout_disjoint,
+        style_key,
+        forced,
+        start_flow,
+        last,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn reuse_bounds_validated(
+    prev: &ParagraphLayout,
+    content: &str,
+    hint_present: bool,
+    valid_hint: Option<(EditHint, bool)>,
+    lazy_content: Option<&lazy::LazyContent>,
+    rebreak_any: bool,
+    layout_spans: &[Span],
+    layout_disjoint: bool,
+    style_key: u64,
+    forced: Option<Flow>,
+    start_flow: Flow,
+    last: &mut Option<([usize; 4], usize, usize)>,
+) -> Option<ReuseBounds> {
     let keyed = prev.keyed.as_ref().filter(|k| k.style_key == style_key && k.start_flow == start_flow)?;
     let old_len = keyed.doc_len;
     let new_bytes = content.as_bytes();
     let new_len = new_bytes.len();
     let old_spans = keyed.spans.as_deref().unwrap_or(&[]);
-
-    // Validate any incoming `EditHint` once so fast/fallback paths never hash `new_bytes` twice.
-    let valid_hint = (|| -> Option<(EditHint, bool)> {
-        let h = hint?;
-        // Skip full-document re-hashing when this exact `(ptr, len, content_hash)` snapshot was
-        // already certified with the matching `shape_key` in this commit; otherwise re-verify live
-        // bytes so stale address reuse or out-of-band `pub TextEdit.text` writes never pass.
-        let certified = matches!(
-            (h.certified_shape_key, incoming_shape_key),
-            (Some(cert), Some(sk)) if cert == sk
-        );
-        if !certified && fx_hash_bytes(new_bytes) != h.content_hash() {
-            return None;
-        }
-        if let Some(dp) = h.preedit {
-            let (at, removed, inserted) = (dp.at as usize, dp.removed as usize, dp.inserted as usize);
-            let after_inserted = at.checked_add(inserted)?;
-            let after_removed = at.checked_add(removed)?;
-            let base_len = new_len.checked_sub(inserted)?.checked_add(removed)?;
-            if after_inserted > new_len
-                || after_removed > base_len
-                || !content.is_char_boundary(at)
-                || !content.is_char_boundary(after_inserted)
-            {
-                return None;
-            }
-        }
-        Some((h, certified))
-    })();
 
     let verified_hint = valid_hint.and_then(|(h, certified)| {
         let (prev_model, prev_rev) = (keyed.model_id?, keyed.rev.get()?);
@@ -511,12 +515,11 @@ pub(super) fn reuse_bounds(
         Some((pre, suf, certified))
     });
 
-    let can_diff_lazy = match hint {
-        None => true,
-        Some(_) => {
-            verified_hint.is_some_and(|(prev_rev, h, _)| h.rev != prev_rev)
-                || (keyed.model_id.is_none() && valid_hint.is_some())
-        }
+    let can_diff_lazy = if !hint_present {
+        true
+    } else {
+        verified_hint.is_some_and(|(prev_rev, h, _)| h.rev != prev_rev)
+            || (keyed.model_id.is_none() && valid_hint.is_some())
     };
 
     let (raw_prefix, raw_suffix, certified) = if let Some((p, s, c)) = hint_diff {
@@ -548,7 +551,7 @@ pub(super) fn reuse_bounds(
         && let Some(lazy_old) = lazy_content
         && lazy_old.len() == old_len
         && old_len == new_len
-        && hint.is_none_or(|h| h.text_hash == keyed.text_hash && h.preedit == keyed.preedit)
+        && (!hint_present || valid_hint.is_some_and(|(h, _)| h.text_hash == keyed.text_hash && h.preedit == keyed.preedit))
         && lazy_old.eq_str(content)
     {
         (old_len, old_len, true)

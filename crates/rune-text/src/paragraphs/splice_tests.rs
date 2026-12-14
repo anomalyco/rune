@@ -857,7 +857,7 @@ fn settled_small_doc_preserves_cache_on_backspace_while_waiting_and_large_docs_s
     ParagraphLayout::note_edit_hint(doc2.as_ptr().addr(), doc2.len(), model, 4, h2, Some((3, 4, h0, h2, edit_at as u32, 0, 1)));
     let k0 = pl0_back.keyed.as_ref().expect("keyed");
     let mut last_diff = None;
-    let b2 = reuse_bounds(&pl0_back, &doc2, lookup_edit_hint(&doc2), None, false, None, &[], true, k0.style_key, k0.start_flow, &mut last_diff)
+    let b2 = reuse_bounds(&pl0_back, &doc2, lookup_edit_hint(&doc2), None, false, None, &[], true, k0.style_key, None, k0.start_flow, &mut last_diff)
         .expect("D0 -> D2 after Backspace cache hit must still compute O(1) ReuseBounds");
     assert_eq!((b2.head_len, b2.tail_start, b2.byte_delta), (edited_rec, edited_rec + 1, 1));
     let pl2 = layout_owned_para(&mut ts, &doc2, style, scale, max_w, Some(pl0_back));
