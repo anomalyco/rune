@@ -1,4 +1,4 @@
-use rune::{Cx, El, Env, Key, KeyEvent, Mods, Runtime, col, row, text};
+use rune::{Cx, El, Env, Key, KeyEvent, Mods, Runtime, ScrollSpec, WheelEvent, col, row, text};
 use serde_json::Value;
 
 use super::*;
@@ -793,4 +793,169 @@ fn select_boundary_confines_overlay_and_survives_placement_and_gap() {
 
     let cleared = rect_of(Spec { boundary: Some("pane"), clear_after: true, ..base });
     assert_eq!(cleared, unbounded, "empty boundary clears prior boundary");
+}
+
+#[test]
+fn select_open_scrolls_active_option_into_view_within_listbox_scope() {
+    struct App {
+        options: Vec<SelectOption>,
+        current: Option<String>,
+        highlighted: Option<String>,
+        open: bool,
+        key_by_index: bool,
+        emit_active_descendant: bool,
+        split: bool,
+        tick: usize,
+    }
+    fn make(s: &App) -> Select {
+        Select::new("sel")
+            .label("Items")
+            .options(&s.options)
+            .current(s.current.as_deref())
+            .highlighted(s.highlighted.as_deref())
+            .open(s.open)
+            .key_options_by_index(s.key_by_index)
+            .emit_active_descendant(s.emit_active_descendant)
+            .trigger(row().size(140.0, 28.0).child(text(format!("t{}", s.tick)).a11y_hidden()))
+            .surface(col().w(160.0).max_h(120.0).min_h(0.0).shrink())
+            .wrap_rows(|rows| col().key("vp").w_full().shrink().min_h(0.0).scroll(ScrollSpec::default()).child(rows))
+            .render_option(|opt| row().w_full().h(24.0).child(text(opt.label).a11y_hidden()))
+            .on_toggle(|a: &mut App| a.open = !a.open)
+            .on_close(|a: &mut App| a.open = false)
+    }
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let mut layer = Vec::new();
+        let trigger = if s.split {
+            let t = make(s).build_trigger();
+            make(s).build_overlay(&mut layer);
+            t
+        } else {
+            make(s).build(&mut layer)
+        };
+        let outer = col().key("outer-scroll").size(140.0, 120.0).scroll(ScrollSpec::default()).child(
+            col().w_full().children((0..30).map(|i| {
+                row().key(format!("option{i}")).w_full().h(24.0).child(text(format!("Outer {i}")).a11y_hidden())
+            })),
+        );
+        root(row().w_full().h_full().gap(16.0).padding(12.0).child(outer).child(trigger), layer)
+    }
+    let find_in = |rt: &Runtime<App>, scope: &str, key: &str| {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key) && e.path.contains(scope) && !e.exiting)
+            .unwrap_or_else(|| panic!("missing element {key:?} in scope {scope:?}"))
+    };
+
+    let options: Vec<SelectOption> = (0..30).map(|i| SelectOption::new(format!("o{i}"), format!("Option {i}"))).collect();
+    let mut rt = Runtime::new(
+        App {
+            options, current: Some("o27".into()), highlighted: None,
+            open: false, key_by_index: false, emit_active_descendant: true, split: false, tick: 0,
+        },
+        view,
+        (420.0, 320.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    // Opening reveals current off-screen option without scrolling outer viewport.
+    click_el(&mut rt, "sel-trigger");
+    rt.settle_all();
+    rt.frame(0.0);
+    let o27 = find_in(&rt, "/sel-content/", "sel-option-o27");
+    assert!(o27.visible[3] > 0.0 && o27.scrolled[1] > 0.0, "o27 must scroll into view on open: {o27:?}");
+    assert_eq!(find_in(&rt, "/outer-scroll/", "option27").scrolled[1], 0.0, "outer viewport must stay unscrolled");
+
+    // User wheel scroll is preserved across unrelated re-renders while open.
+    let lb = find_el(&rt, "sel-content").rect;
+    rt.wheel_event(WheelEvent::new(0.0, 1200.0).at(lb[0] + lb[2] * 0.5, lb[1] + lb[3] * 0.5).precise(true));
+    rt.frame(1.0 / 60.0);
+    rt.settle_all();
+    rt.frame(0.0);
+    let after_wheel = find_in(&rt, "/sel-content/", "sel-option-o0");
+    assert!(after_wheel.visible[3] > 0.0 && after_wheel.scrolled[1] == 0.0, "wheel scroll brings o0 into view");
+    rt.update(|a, _| a.tick += 1);
+    rt.frame(1.0 / 60.0);
+    rt.settle_all();
+    rt.frame(0.0);
+    let after_rerender = find_in(&rt, "/sel-content/", "sel-option-o0");
+    assert!(after_rerender.visible[3] > 0.0 && after_rerender.scrolled[1] == 0.0, "re-render must not reset wheel scroll");
+
+    // Closing and reopening with `highlighted` reveals highlighted over `current`.
+    press(&mut rt, Key::Escape, Mods::default());
+    assert!(!rt.state.open);
+    rt.update(|a, _| { a.current = Some("o2".into()); a.highlighted = Some("o25".into()); a.open = true; });
+    rt.frame(1.0 / 60.0);
+    rt.settle_all();
+    rt.frame(0.0);
+    assert!(find_in(&rt, "/sel-content/", "sel-option-o25").visible[3] > 0.0, "highlighted o25 must be revealed");
+
+    // key_options_by_index(true) + emit_active_descendant(false) + split build scopes to listbox.
+    rt.update(|a, _| a.open = false);
+    rt.frame(1.0 / 60.0);
+    rt.update(|a, _| {
+        a.current = Some("o27".into()); a.highlighted = None;
+        a.key_by_index = true; a.emit_active_descendant = false; a.split = true; a.open = true;
+    });
+    rt.frame(1.0 / 60.0);
+    rt.settle_all();
+    rt.frame(0.0);
+    let idx27 = find_in(&rt, "/sel-content/", "option27");
+    assert!(idx27.visible[3] > 0.0 && idx27.scrolled[1] > 0.0, "split index-keyed option27 must scroll into view");
+    assert_eq!(find_in(&rt, "/outer-scroll/", "option27").scrolled[1], 0.0, "outer option27 must stay unscrolled");
+}
+
+#[test]
+fn select_disabled_with_open_state_reports_collapsed_in_both_builder_orders() {
+    struct App { picker: SelectState, disabled: bool, mode: u8, split: bool }
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let opts = [SelectOption::new("a", "Alpha"), SelectOption::new("b", "Beta")];
+        let build_sel = || {
+            let base = Select::new("sel")
+                .label("Choice")
+                .options(&opts)
+                .current(Some("a"))
+                .trigger(row().size(120.0, 24.0))
+                .render_option(|opt| row().size(120.0, 22.0).child(text(opt.label).a11y_hidden()));
+            match s.mode {
+                0 => base.open(true).disabled(s.disabled),
+                1 => base.disabled(s.disabled).open(true),
+                2 => base.open_state(&s.picker, |a: &mut App| &mut a.picker).disabled(s.disabled),
+                _ => base.disabled(s.disabled).open_state(&s.picker, |a: &mut App| &mut a.picker),
+            }
+        };
+        let mut layer = Vec::new();
+        let trigger = if s.split {
+            let t = build_sel().build_trigger();
+            build_sel().build_overlay(&mut layer);
+            t
+        } else {
+            build_sel().build(&mut layer)
+        };
+        root(col().w_full().h_full().child(trigger), layer)
+    }
+
+    for split in [false, true] {
+        for mode in 0..4u8 {
+            let mut rt = Runtime::new(
+                App { picker: SelectState::with_open(true), disabled: true, mode, split },
+                view,
+                (320.0, 240.0),
+                Env::new(true, 1.0),
+            );
+            rt.frame(0.0);
+            let tree = rt.accessibility_json();
+            let trig = find_a11y(&tree, "sel-trigger").expect("trigger");
+            assert!(has_state(trig, "disabled") && has_state(trig, "collapsed") && !has_state(trig, "expanded"), "mode={mode} split={split}: {trig}");
+            assert_eq!(find_el(&rt, "sel-trigger").expanded, Some(false));
+            assert!(find_a11y(&tree, "sel-content").is_none(), "no overlay while disabled");
+
+            rt.update(|a, _| a.disabled = false);
+            rt.frame(0.0);
+            let tree = rt.accessibility_json();
+            let trig = find_a11y(&tree, "sel-trigger").expect("re-enabled trigger");
+            assert!(has_state(trig, "expanded") && !has_state(trig, "collapsed"), "mode={mode} split={split}: re-expands");
+            assert!(find_a11y(&tree, "sel-content").is_some(), "overlay mounts when re-enabled");
+        }
+    }
 }
