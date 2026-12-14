@@ -134,3 +134,57 @@ fn l1_warm_cache_preserves_strong_count_and_invalidates_on_evict_font_and_langua
     assert_eq!(Rc::as_ptr(&via_rich), Rc::as_ptr(&via_input));
     assert_eq!(ts.shaped, 4);
 }
+#[test]
+fn packed_style_hash_avoids_algebraic_float_lane_collisions() {
+    let a = TextStyle::new(10.0, 400.0).lh(20.0);
+    let b = TextStyle::new(22.5, 211.0).lh(20.0);
+    assert_ne!(
+        hash::text_hash("sample", &[], a, 1.0, None),
+        hash::text_hash("sample", &[], b, 1.0, None),
+        "distinct (size, weight) pairs must not collide"
+    );
+    // Sweep across combinations of (size, weight, lh, tracking) ensuring zero collisions.
+    let mut seen = rustc_hash::FxHashSet::default();
+    for size_i in 0..16 {
+        let size = 10.0 + (size_i as f32) * 1.25;
+        for weight_i in 0..8 {
+            let weight = 200.0 + (weight_i as f32) * 100.0;
+            for lh_i in 0..4 {
+                let lh = 16.0 + (lh_i as f32) * 4.0;
+                let style = TextStyle::new(size, weight).lh(lh);
+                let h = hash::text_hash("collision sweep", &[], style, 1.0, None);
+                assert!(
+                    seen.insert(h),
+                    "unexpected 64-bit hash collision for size={size} weight={weight} lh={lh}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn layout_live_removal_keeps_shape_index_repair_intact_on_warm_hit() {
+    let mut ts = TextSystem::default();
+    let style = TextStyle::new(14.0, 400.0);
+    let text = "Surviving layout after layout_live moves another cached width must repair ShapeIndex.";
+
+    // Cache two definite widths: hold `wide` so `narrow` is the unheld entry `shapes` points to.
+    let wide = ts.layout_rich(text, &[], style, 1.0, Some(320.0));
+    let narrow = ts.layout_rich(text, &[], style, 1.0, Some(160.0));
+    drop(narrow);
+    ts.end_commit();
+
+    // `layout_live` moves `narrow` in place and removes the temporary unconstrained entry from
+    // `layouts` and `shapes`, incrementing `evict_debt` so `wide` repairs `shapes` on warm hit.
+    let _live = ts.layout_live(text, style, 1.0);
+    let shaped_before = ts.shaped;
+
+    // Warm hit on `wide` repairs `shapes[shape_key] = wide_key`.
+    let hit = ts.layout_rich(text, &[], style, 1.0, Some(320.0));
+    assert_eq!(Rc::as_ptr(&hit), Rc::as_ptr(&wide));
+    assert_eq!(ts.shaped, shaped_before);
+
+    // Next width change re-breaks from the repaired `shapes` entry with zero fresh shaping.
+    let _mid = ts.layout_rich(text, &[], style, 1.0, Some(220.0));
+    assert_eq!(ts.shaped, shaped_before);
+}

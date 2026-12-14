@@ -7,7 +7,7 @@ use super::*;
 
 /// `!node.inert()` at bake time (combined with dynamic `exiting` / `modal_scope` fast checks).
 pub(super) const HIT_LIVE_ALLOWED: u16 = 1 << 0;
-/// Node satisfies static primary-target criteria (`is_primary_target` minus exiting/modal).
+/// Node satisfies unconditional static primary-target criteria (excluding live `is_selectable`).
 pub(super) const HIT_PRIMARY_TARGET: u16 = 1 << 1;
 /// Node sets `El::hover_passes_below`.
 pub(super) const HIT_HOVER_BELOW: u16 = 1 << 2;
@@ -15,10 +15,14 @@ pub(super) const HIT_HOVER_BELOW: u16 = 1 << 2;
 pub(super) const HIT_HAS_SLANT: u16 = 1 << 3;
 /// Node paints inside a turned (`El::rotate`) layer (`turn_plus_one != 0`).
 pub(super) const HIT_HAS_TURN: u16 = 1 << 4;
-/// Node itself has an explicit `El::cursor` (or active `SELECTABLE_CURSOR`).
+/// Node itself sets an unconditional explicit `El::cursor` (not gated on `SELECTABLE_CURSOR`).
 pub(super) const HIT_EXPLICIT_CURSOR: u16 = 1 << 5;
 /// Node sets a non-`None` `El::window_drag`.
 pub(super) const HIT_WINDOW_DRAG: u16 = 1 << 6;
+/// Node is selectable non-input text without another primary handler; recheck `is_selectable` live.
+pub(super) const HIT_MAY_BE_SELECTABLE: u16 = 1 << 7;
+/// Node carries `TextFlags::SELECTABLE_CURSOR`; recheck `explicit_cursor` live in `cursor_target`.
+pub(super) const HIT_CHECK_CURSOR: u16 = 1 << 8;
 
 /// Packed `24 B` hit-test entry carrying screen-space rect, resolved node index, baked flags,
 /// and 1-based turn index so upright unslanted point hit queries execute with zero `NodeIndex`
@@ -130,14 +134,19 @@ pub(super) struct PickGridStamp {
     turn_len: usize,
     order_len: usize,
     order_ptr: *const (),
+    has_hover_scale: bool,
+    has_group_scale: bool,
 }
 
-/// Lazy screen-space spatial index over drawn nodes with pre-clipped bounding rects, making
-/// `Runtime::element_at` (`Pick::default()` / `Pick::transparent`) O(1) per query.
+/// Lazy screen-space spatial index over drawn nodes with pre-clipped bounding rects, avoiding
+/// full-tree scans on repeated `Runtime::element_at` (`Pick::default()` / `Pick::transparent`).
 #[derive(Default)]
 pub(super) struct PickGrid {
     stamp: Option<PickGridStamp>,
     entries: Vec<PickEntry>,
+    /// Live `(node_idx, P_HOVER_SCALE bits, P_GROUP_SCALE bits)` snapshot for nodes carrying
+    /// hover/group scale so live scale changes between paint and query always refresh `PickGrid`.
+    scale_snapshot: Vec<(u32, u32, u32)>,
     grid: SpatialGrid,
     has_any_data: bool,
     data_nodes_gen: u64,
@@ -153,12 +162,32 @@ impl PickGrid {
     }
 
     #[inline]
+    fn is_fresh(&self, stamp: PickGridStamp, nodes: &[Node], scene: &Scene) -> bool {
+        if self.stamp != Some(stamp) {
+            return false;
+        }
+        self.scale_snapshot.iter().all(|&(idx, hb, gb)| {
+            let Some(n) = nodes.get(idx as usize) else {
+                return false;
+            };
+            let h = scene.get(n.id, P_HOVER_SCALE).unwrap_or(1.0).to_bits();
+            let g = scene.get(n.id, P_GROUP_SCALE).unwrap_or(1.0).to_bits();
+            h == hb && g == gb
+        })
+    }
+
+    #[inline]
     pub(super) fn retained_bytes(&self) -> usize {
         std::mem::size_of::<Self>()
             .saturating_add(
                 self.entries
                     .capacity()
                     .saturating_mul(std::mem::size_of::<PickEntry>()),
+            )
+            .saturating_add(
+                self.scale_snapshot
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<(u32, u32, u32)>()),
             )
             .saturating_add(self.grid.retained_bytes())
     }
@@ -186,8 +215,10 @@ impl RuntimeCore {
         if !n.inert() {
             flags |= HIT_LIVE_ALLOWED;
         }
-        if self.is_primary_target_static(i) {
+        if self.is_primary_target_without_selectable(i) {
             flags |= HIT_PRIMARY_TARGET;
+        } else if n.input.is_none() && n.text().is_some_and(|t| t.selectable && !t.redacted) {
+            flags |= HIT_MAY_BE_SELECTABLE;
         }
         if n.focus.hover_below {
             flags |= HIT_HOVER_BELOW;
@@ -198,7 +229,12 @@ impl RuntimeCore {
         if turn_plus_one != 0 {
             flags |= HIT_HAS_TURN;
         }
-        if self.explicit_cursor(i).is_some() {
+        let has_selectable_cursor = n
+            .text()
+            .is_some_and(|t| t.flags.has(crate::el::TextFlags::SELECTABLE_CURSOR));
+        if has_selectable_cursor {
+            flags |= HIT_CHECK_CURSOR;
+        } else if n.handlers.cursor.is_some() {
             flags |= HIT_EXPLICIT_CURSOR;
         }
         if n.window_drag() != crate::el::WindowDrag::None {
@@ -375,6 +411,8 @@ impl RuntimeCore {
                 turn_len: self.paint.turn_scratch.len(),
                 order_len: order.len(),
                 order_ptr: order.as_ptr().cast(),
+                has_hover_scale: self.tree.has_hover_scale,
+                has_group_scale: self.tree.has_group_scale,
             })
     }
 
@@ -390,6 +428,19 @@ impl RuntimeCore {
             .any(|node| node.cold.get().is_some_and(|c| !c.data.is_empty()));
         let mut slot = self.hit.pick_grid.borrow_mut();
         let pg = slot.get_or_insert_with(|| Box::new(PickGrid::default()));
+        pg.scale_snapshot.clear();
+        if stamp.has_hover_scale || stamp.has_group_scale {
+            for (idx, node) in self.tree.nodes.iter().enumerate() {
+                if let Some(vc) = node.vis.cold.get()
+                    && (vc.hover_scale.is_some() || vc.group_scale.is_some())
+                    && let Ok(i32_idx) = u32::try_from(idx)
+                {
+                    let hb = self.scene.get(node.id, P_HOVER_SCALE).unwrap_or(1.0).to_bits();
+                    let gb = self.scene.get(node.id, P_GROUP_SCALE).unwrap_or(1.0).to_bits();
+                    pg.scale_snapshot.push((i32_idx, hb, gb));
+                }
+            }
+        }
         pg.entries.clear();
         pg.entries.reserve(count);
         for k in 0..count {
@@ -455,7 +506,7 @@ impl RuntimeCore {
         let stamp = self.pick_grid_stamp(order)?;
         let borrow = {
             let b = self.hit.pick_grid.borrow();
-            if b.as_deref().is_some_and(|pg| pg.stamp == Some(stamp)) {
+            if b.as_deref().is_some_and(|pg| pg.is_fresh(stamp, &self.tree.nodes, &self.scene)) {
                 b
             } else {
                 drop(b);
@@ -528,7 +579,7 @@ impl RuntimeCore {
         };
         let borrow = {
             let b = self.hit.pick_grid.borrow();
-            if b.as_deref().is_some_and(|pg| pg.stamp == Some(stamp)) {
+            if b.as_deref().is_some_and(|pg| pg.is_fresh(stamp, &self.tree.nodes, &self.scene)) {
                 b
             } else {
                 drop(b);

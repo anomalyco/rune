@@ -7,7 +7,7 @@ use std::rc::Rc;
 
 use parley::fontique::Blob;
 use skrifa::raw::TableProvider;
-use skrifa::{FontRef, MetadataProvider, Tag};
+use skrifa::{FontRef, Tag};
 
 /// A font's horizontal track-0 tracking, in font units, at each point size its table lists.
 pub(crate) struct Trak {
@@ -103,39 +103,12 @@ impl Trak {
     }
 }
 
-#[derive(Clone)]
-struct FaceTrakInfo {
-    trak: Option<Rc<Trak>>,
-    /// True when the face's cmap maps every printable ASCII codepoint (`0x20..=0x7E`) to a
-    /// non-zero glyph ID, guaranteeing zero `.notdef` glyphs for printable ASCII runs.
-    covers_printable_ascii: bool,
-}
-
-impl FaceTrakInfo {
-    fn from_blob(data: &Blob<u8>, index: u32) -> Self {
-        let Some(font) = FontRef::from_index(data.as_ref(), index).ok() else {
-            return Self {
-                trak: None,
-                covers_printable_ascii: false,
-            };
-        };
-        let trak = Trak::of(&font).map(Rc::new);
-        let cmap = font.charmap();
-        let covers_printable_ascii = (0x20u32..=0x7Eu32)
-            .all(|cp| cmap.map(cp).is_some_and(|g| g.to_u32() != 0));
-        Self {
-            trak,
-            covers_printable_ascii,
-        }
-    }
-}
-
-/// Fonts' `trak` tables and printable-ASCII cmap coverage, by blob and index, fronted by a
-/// 1-slot cache for consecutive runs from the same face.
+/// Fonts' `trak` tables (None for an untracked font), by blob and index, fronted by a 1-slot
+/// cache for consecutive runs from the same face.
 #[derive(Default)]
 pub(crate) struct Traks {
-    last: Option<((u64, u32), FaceTrakInfo)>,
-    map: rune_core::HashMap<(u64, u32), FaceTrakInfo>,
+    last: Option<((u64, u32), Option<Rc<Trak>>)>,
+    map: rune_core::HashMap<(u64, u32), Option<Rc<Trak>>>,
 }
 
 impl Traks {
@@ -144,38 +117,42 @@ impl Traks {
     }
 
     #[inline]
-    fn resolve(&mut self, data: &Blob<u8>, index: u32) -> &FaceTrakInfo {
+    fn resolve(&mut self, data: &Blob<u8>, index: u32) -> &Option<Rc<Trak>> {
         let key = (data.id(), index);
         if self.last.as_ref().is_some_and(|(k, _)| *k == key) {
             return &self.last.as_ref().unwrap().1;
         }
-        let info = self
+        let resolved = self
             .map
             .entry(key)
-            .or_insert_with(|| FaceTrakInfo::from_blob(data, index))
+            .or_insert_with(|| {
+                FontRef::from_index(data.as_ref(), index)
+                    .ok()
+                    .and_then(|f| Trak::of(&f))
+                    .map(Rc::new)
+            })
             .clone();
-        self.last = Some((key, info));
+        self.last = Some((key, resolved));
         &self.last.as_ref().unwrap().1
     }
 
-    /// Returns `(has_trak, covers_printable_ascii)` for `(data, index)` without cloning `Rc<Trak>`.
+    /// Returns whether `(data, index)` has an AAT `trak` table without cloning `Rc<Trak>`.
     #[inline]
-    pub(crate) fn face_flags(&mut self, data: &Blob<u8>, index: u32) -> (bool, bool) {
-        let info = self.resolve(data, index);
-        (info.trak.is_some(), info.covers_printable_ascii)
+    pub(crate) fn has_trak(&mut self, data: &Blob<u8>, index: u32) -> bool {
+        self.resolve(data, index).is_some()
     }
 }
 
 pub(crate) fn font_trak(traks: &mut Traks, data: &Blob<u8>, index: u32) -> Option<Rc<Trak>> {
-    traks.resolve(data, index).trak.clone()
+    traks.resolve(data, index).clone()
 }
 
 pub(crate) fn traks_heap_bytes(traks: &Traks) -> usize {
-    let table = traks.map.capacity() * (std::mem::size_of::<((u64, u32), FaceTrakInfo)>() + 1);
+    let table = traks.map.capacity() * (std::mem::size_of::<((u64, u32), Option<Rc<Trak>>)>() + 1);
     let inner: usize = traks
         .map
         .values()
-        .filter_map(|info| info.trak.as_ref())
+        .filter_map(|t| t.as_ref())
         .map(|t| std::mem::size_of::<Trak>() + t.sizes.capacity() * std::mem::size_of::<(f32, f32)>())
         .sum();
     table + inner

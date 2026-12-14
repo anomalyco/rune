@@ -663,13 +663,7 @@ impl TextSystem {
             && base_trak == 0.0
             && scratch.zero_spacing.is_empty()
             && style.size > 0.0;
-        let (needs_exact, mut all_visible_cover_ascii) = if can_skip_exact || scan.is_printable_ascii
-        {
-            self.scan_runs_trak_and_ascii(&layout, base_spacing)
-        } else {
-            (true, false)
-        };
-        let mut exact = if can_skip_exact && !needs_exact {
+        let mut exact = if can_skip_exact && !self.runs_need_exact_spacing(&layout, base_spacing) {
             Vec::new()
         } else {
             span_ls.exact_spacings(
@@ -701,7 +695,6 @@ impl TextSystem {
             );
         }
         if !exact.is_empty() {
-            all_visible_cover_ascii = false;
             build_into(
                 &mut layout,
                 &mut self.layout_cx,
@@ -766,9 +759,7 @@ impl TextSystem {
             &scratch.routes,
         );
         self.check_embedded_inter_demand(&layout, text, style, spans, &flat_styles);
-        if !self.has_unresolved_fallback
-            && !(scan.is_printable_ascii && all_visible_cover_ascii)
-            && crate::layout::shape_styles::layout_has_notdef(&layout)
+        if !self.has_unresolved_fallback && crate::layout::shape_styles::layout_has_notdef(&layout)
         {
             self.has_unresolved_fallback = true;
         }

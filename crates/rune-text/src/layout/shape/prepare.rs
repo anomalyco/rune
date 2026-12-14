@@ -10,8 +10,6 @@ use super::*;
 #[derive(Clone, Copy)]
 pub(super) struct TextScanFlags {
     pub(super) is_ascii: bool,
-    /// True when every byte is printable ASCII (`0x20..=0x7E`), `\t`, `\n`, or `\r`.
-    pub(super) is_printable_ascii: bool,
     pub(super) first_tab: Option<usize>,
     pub(super) has_newline: bool,
 }
@@ -21,28 +19,20 @@ impl TextScanFlags {
     pub(super) fn scan(text: &str) -> Self {
         let bytes = text.as_bytes();
         let mut non_ascii = 0u8;
-        let mut is_printable_ascii = true;
         let mut first_tab = None;
         let mut has_newline = false;
         for (i, &b) in bytes.iter().enumerate() {
             non_ascii |= b & 0x80;
-            if b < 0x20 {
-                if b == b'\t' {
-                    if first_tab.is_none() {
-                        first_tab = Some(i);
-                    }
+            if b <= b'\r' {
+                if b == b'\t' && first_tab.is_none() {
+                    first_tab = Some(i);
                 } else if b == b'\n' || b == b'\r' {
                     has_newline = true;
-                } else {
-                    is_printable_ascii = false;
                 }
-            } else if b >= 0x7F {
-                is_printable_ascii = false;
             }
         }
         Self {
             is_ascii: non_ascii == 0,
-            is_printable_ascii,
             first_tab,
             has_newline,
         }
@@ -50,47 +40,35 @@ impl TextScanFlags {
 }
 
 impl TextSystem {
-    /// Single pass over `layout`'s runs checking (1) whether any run needs exact `trak`/zero-size
-    /// letter-spacing correction and (2) whether every visible run's resolved font face covers
-    /// all printable ASCII (`0x20..=0x7E`), allowing cold shaping to skip both `exact_spacings`
-    /// and `layout_has_notdef` on the common single-font ASCII path.
-    pub(super) fn scan_runs_trak_and_ascii(
+    /// Checks whether any shaped run requires `exact_spacings` (an AAT `trak` table or a
+    /// zero-size run with non-zero `base_spacing`), caching the last face ID across lines so
+    /// single-font wrapped paragraphs avoid `Rc<Trak>` clones and per-run subrange walks.
+    pub(super) fn runs_need_exact_spacing(
         &mut self,
         layout: &Layout<Ink>,
         base_spacing: f32,
-    ) -> (bool, bool) {
-        let mut needs_exact = false;
-        let mut all_visible_cover_ascii = true;
-        let mut last_face: Option<((u64, u32), bool, bool)> = None;
+    ) -> bool {
+        let mut last_face: Option<(u64, u32)> = None;
         for line in layout.lines() {
             for run in line.runs() {
-                let font_px = run.font_size();
-                if font_px <= 0.0 {
+                if run.font_size() <= 0.0 {
                     if base_spacing != 0.0 {
-                        needs_exact = true;
+                        return true;
                     }
                     continue;
                 }
-                let hidden = crate::is_hidden_size(font_px);
                 let f = run.font();
                 let face = (f.data.id(), f.index);
-                let (has_trak, covers_ascii) = match last_face {
-                    Some((k, t, c)) if k == face => (t, c),
-                    _ => {
-                        let (t, c) = self.traks.face_flags(&f.data, f.index);
-                        last_face = Some((face, t, c));
-                        (t, c)
-                    }
-                };
-                if has_trak {
-                    needs_exact = true;
+                if last_face == Some(face) {
+                    continue;
                 }
-                if !hidden && !covers_ascii {
-                    all_visible_cover_ascii = false;
+                if self.traks.has_trak(&f.data, f.index) {
+                    return true;
                 }
+                last_face = Some(face);
             }
         }
-        (needs_exact, all_visible_cover_ascii)
+        false
     }
     #[allow(clippy::too_many_arguments)]
     pub(super) fn predict_spacing(

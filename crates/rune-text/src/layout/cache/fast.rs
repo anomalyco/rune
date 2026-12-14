@@ -196,7 +196,11 @@ impl ShapeIndex {
 
     #[inline]
     pub(crate) fn remove(&mut self, k: &u64) -> Option<u64> {
-        self.map.remove(k)
+        let removed = self.map.remove(k);
+        if removed.is_some() {
+            self.evict_debt = self.evict_debt.saturating_add(1);
+        }
+        removed
     }
 
     #[inline]

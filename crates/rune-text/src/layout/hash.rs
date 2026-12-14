@@ -13,7 +13,20 @@ use rune_core::tok::{OpticalSize, TextStyle};
 pub(crate) struct KeyHasher(u64);
 
 const SEED: u64 = 0x243f_6a88_85a3_08d3;
-const MUL: u64 = 0x9e37_79b9_7f4a_7c15;
+const STYLE_K0: u64 = 0x9e37_79b9_7f4a_7c15;
+const STYLE_K1: u64 = 0xbf58_476d_1ce4_e5b9;
+const STYLE_K2: u64 = 0x94d0_49bb_1331_11eb;
+
+/// Bijective 64-bit SplitMix64 (Stafford Mix13) avalanche permutation: strictly invertible so
+/// single-word differences never fold-collide and carry-based additions break XOR linearity.
+#[inline(always)]
+fn mix64(mut x: u64) -> u64 {
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
 
 impl Hasher for KeyHasher {
     #[inline(always)]
@@ -32,8 +45,7 @@ impl Hasher for KeyHasher {
     fn write_usize(&mut self, i: usize) { self.write_u64(i as u64) }
     #[inline(always)]
     fn write_u64(&mut self, i: u64) {
-        let full = ((self.0 ^ i ^ SEED) as u128).wrapping_mul(MUL as u128);
-        self.0 = (full as u64) ^ ((full >> 64) as u64);
+        self.0 = mix64(self.0.wrapping_add(SEED) ^ i);
     }
     #[inline(always)]
     fn finish(&self) -> u64 { self.0 }
@@ -103,9 +115,13 @@ pub(crate) fn text_hash_with_proof(
         | (opt_tag << 36)
         | ((has_var as u64) << 38)
         | ((has_feat as u64) << 39);
-    h.write_u64(w0);
-    h.write_u64(w1);
-    h.write_u64(w2);
+    // Independent odd lane multipliers + bijective SplitMix64 rounds prevent algebraic
+    // cancellation between packed float bit-lanes (size/weight vs line_height/tracking).
+    let mut acc = h.0;
+    acc = mix64(acc.wrapping_add(STYLE_K0) ^ w0.wrapping_mul(STYLE_K0));
+    acc = mix64(acc.wrapping_add(STYLE_K1) ^ w1.wrapping_mul(STYLE_K1));
+    acc = mix64(acc.wrapping_add(STYLE_K2) ^ w2.wrapping_mul(STYLE_K2));
+    h.0 = acc;
     if let Some(w) = width {
         h.write_u64(w.to_bits() as u64);
     }

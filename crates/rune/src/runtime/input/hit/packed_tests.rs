@@ -293,3 +293,43 @@ fn pick_grid_matches_brute_force_and_picked_shares_node_rc_without_allocating() 
     assert_eq!(p_with_data.data::<Tag>().map(|t| t.0), Some("root-tag"));
     assert!(!rt.core().hit.pick_grid_knows_no_data(rt.core().tree.nodes_gen()));
 }
+#[test]
+fn pick_grid_refreshes_when_live_hover_scale_changes_without_repaint() {
+    use crate::runtime::motion::props::P_HOVER_SCALE;
+
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let mut root = col().size(640.0, 480.0);
+        for idx in 0..(GRID_THRESHOLD + 16) {
+            let x = ((idx % 16) as f32) * 36.0 + 4.0;
+            let y = ((idx / 16) as f32) * 32.0 + 4.0;
+            let mut item = el()
+                .key(format!("hs-{idx}"))
+                .absolute(x, y)
+                .size(30.0, 24.0);
+            if idx == 0 {
+                item = item.hover_scale(1.5);
+            }
+            root = root.child(item);
+        }
+        root
+    }
+
+    let mut rt = Runtime::new((), view, (640.0, 480.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert_eq!(rt.element_at(12.0, 12.0).and_then(|p| p.key().map(str::to_owned)).as_deref(), Some("hs-0"));
+    assert_eq!(rt.core().hit.pick_grid_rebuilds(), 1);
+
+    // Mutate P_HOVER_SCALE directly in `scene` without repainting: PickGrid must detect the live
+    // scale change and refresh instead of serving stale cached bounds.
+    let id0 = rt
+        .core()
+        .tree
+        .nodes
+        .iter()
+        .find(|n| n.key.as_deref() == Some("hs-0"))
+        .unwrap()
+        .id;
+    rt.core_mut().scene.set(id0, P_HOVER_SCALE, 1.5);
+    let _ = rt.element_at(12.0, 12.0);
+    assert_eq!(rt.core().hit.pick_grid_rebuilds(), 2);
+}

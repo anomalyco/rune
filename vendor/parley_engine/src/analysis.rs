@@ -950,9 +950,17 @@ fn analyze_ascii_fast(
     options: &AnalysisOptions<'_>,
     analysis: &mut Analysis,
 ) -> bool {
+    // Only enter the fast path for the known stateless `CHROMIUM_LINE_BREAK_OVERRIDE` so a custom
+    // (potentially stateful) `line_break_override` callback is never invoked twice via fallback.
     let Some(lb_override) = options.line_break_override else {
         return false;
     };
+    if !core::ptr::addr_eq(
+        core::ptr::from_ref(lb_override),
+        core::ptr::from_ref(crate::break_overrides::CHROMIUM_LINE_BREAK_OVERRIDE),
+    ) {
+        return false;
+    }
     if !options.break_spaces.iter().all(Range::is_empty) {
         return false;
     }
@@ -1311,5 +1319,32 @@ mod test {
                 );
             }
         }
+    }
+
+    #[test]
+    fn custom_stateful_line_break_override_is_invoked_exactly_once_per_pair() {
+        use core::sync::atomic::{AtomicUsize, Ordering};
+
+        use crate::break_overrides::LineBreakContext;
+        use crate::{Analysis, AnalysisOptions, Analyzer};
+
+        let calls = AtomicUsize::new(0);
+        let cb = |cx: LineBreakContext| -> Option<bool> {
+            calls.fetch_add(1, Ordering::Relaxed);
+            (cx.before == '/').then_some(true)
+        };
+        let mut analyzer = Analyzer::new();
+        let mut analysis = Analysis::new();
+        let text = "alpha/beta gamma";
+        let options = AnalysisOptions {
+            line_break_override: Some(&cb),
+            ..AnalysisOptions::default()
+        };
+        analyzer.analyze(text, &options, &mut analysis);
+        assert_eq!(
+            calls.load(Ordering::Relaxed),
+            text.len() - 1,
+            "custom override must run exactly once per adjacent pair (never replayed via fallback)"
+        );
     }
 }
