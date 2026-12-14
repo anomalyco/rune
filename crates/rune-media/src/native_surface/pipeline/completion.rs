@@ -47,14 +47,12 @@ impl CompletionWake {
                 state.signal = Signal::Pending;
                 self.shared.condvar.notify_one();
             }
-            Signal::Polling { ref mut rewake } => {
+            Signal::Polling { rewake: false } => {
                 state.exit_when_idle = false;
-                if !*rewake {
-                    *rewake = true;
-                    self.shared.condvar.notify_one();
-                }
+                state.signal = Signal::Polling { rewake: true };
+                self.shared.condvar.notify_one();
             }
-            Signal::Pending => {
+            Signal::Polling { rewake: true } | Signal::Pending => {
                 state.exit_when_idle = false;
             }
             Signal::Stopped => {}
@@ -265,15 +263,13 @@ impl CompletionWorker {
                 self.wake.shared.condvar.notify_one();
                 true
             }
-            Signal::Polling { ref mut rewake } => {
+            Signal::Polling { rewake: false } => {
                 state.exit_when_idle = false;
-                if !*rewake {
-                    *rewake = true;
-                    self.wake.shared.condvar.notify_one();
-                }
+                state.signal = Signal::Polling { rewake: true };
+                self.wake.shared.condvar.notify_one();
                 true
             }
-            Signal::Pending => {
+            Signal::Polling { rewake: true } | Signal::Pending => {
                 state.exit_when_idle = false;
                 true
             }
