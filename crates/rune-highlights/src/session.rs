@@ -199,7 +199,7 @@ impl HighlightSession {
     #[inline]
     pub(super) fn sync_gauge(&mut self) {
         if self.lease.is_some() {
-            let bytes = self.memory_bytes();
+            let bytes = self.rust_heap_bytes();
             if let Some(lease) = &mut self.lease {
                 lease.set(bytes);
             }
@@ -503,12 +503,25 @@ impl HighlightSession {
         }
     }
 
-    /// Heap memory owned by this session in bytes (for bounded host caches and eviction).
+    /// Total memory owned by this session in bytes (for bounded host caches and eviction,
+    /// including browser-owned `WebAssembly.Memory` on `wasm32`).
     pub fn memory_bytes(&self) -> usize {
         match &self.engine {
             Engine::Plain(doc) => doc.memory_bytes(),
             Engine::Auto(doc) => doc.memory_bytes(),
             Engine::Live { wasm, .. } => size_of::<Wasm>() + wasm.memory_bytes(),
+            Engine::Compact(doc) => doc.memory_bytes(),
+            Engine::Evicted | Engine::Faulted => 0,
+        }
+    }
+
+    /// Rust-allocator heap bytes owned by this session (excludes browser-owned `WebAssembly.Memory`
+    /// on `wasm32` so `procwatch::Gauge::heap("rune.highlights")` only reports Rust-heap memory).
+    pub fn rust_heap_bytes(&self) -> usize {
+        match &self.engine {
+            Engine::Plain(doc) => doc.memory_bytes(),
+            Engine::Auto(doc) => doc.memory_bytes(),
+            Engine::Live { wasm, .. } => size_of::<Wasm>() + wasm.rust_heap_bytes(),
             Engine::Compact(doc) => doc.memory_bytes(),
             Engine::Evicted | Engine::Faulted => 0,
         }

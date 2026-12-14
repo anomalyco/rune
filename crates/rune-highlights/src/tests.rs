@@ -624,7 +624,7 @@ fn standalone_highlight_session_tracks_heap_gauge_and_ungauged_skips_it() {
     assert_eq!(HIGHLIGHTS_GAUGE.kind(), procwatch::GaugeKind::Heap);
 
     let mut session = HighlightSession::new(Lang::from_name("rust").unwrap(), "fn main() { let x = 1; }\n");
-    let expected = session.memory_bytes();
+    let expected = session.rust_heap_bytes();
     assert!(expected > 0);
     if procwatch::gauges_enabled() {
         assert_eq!(session.leased_bytes(), expected);
@@ -633,7 +633,7 @@ fn standalone_highlight_session_tracks_heap_gauge_and_ungauged_skips_it() {
 
     session.flush();
     if procwatch::gauges_enabled() {
-        assert_eq!(session.leased_bytes(), session.memory_bytes());
+        assert_eq!(session.leased_bytes(), session.rust_heap_bytes());
     }
 
     session.evict();

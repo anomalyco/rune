@@ -171,12 +171,16 @@ fn compact_four_to_eight_node_row_memos_park_and_splice_cleanly() {
 }
 
 #[test]
-fn parked_flat_core_accounts_for_captured_handler_closure_bytes() {
+fn parked_flat_core_deduplicates_memo_closures_and_charges_unmemoized_list_closures() {
+    use std::borrow::Cow;
+
+    use crate::ScrollSpec;
+
     struct ClosureTab {
         active: usize,
         large_capture: bool,
     }
-    fn view(s: &ClosureTab, _: &mut Cx<ClosureTab>) -> El {
+    fn memo_view(s: &ClosureTab, _: &mut Cx<ClosureTab>) -> El {
         let body = if s.active == 0 {
             let large = s.large_capture;
             memo("closure-tab", large, move || {
@@ -209,10 +213,12 @@ fn parked_flat_core_accounts_for_captured_handler_closure_bytes() {
         col().key("root").w_full().h_full().child(body)
     }
 
-    let parked_bytes = |large_capture: bool| -> usize {
+    // 1. Memo-backed parked subtree: MemoCache::cold_bytes() already accounts the shared handler
+    // closures on `rune.runtime.memo.cold`, so ParkedFlatCore must NOT double-charge them.
+    let measure_memo = |large_capture: bool| -> (usize, u64) {
         let mut rt = Runtime::new(
             ClosureTab { active: 0, large_capture },
-            view,
+            memo_view,
             (320.0, 240.0),
             Env::new(true, 1.0),
         );
@@ -223,13 +229,77 @@ fn parked_flat_core_accounts_for_captured_handler_closure_bytes() {
         });
         rt.frame(1.0 / 60.0);
         assert_eq!(rt.commit.memo.parked.len(), 1, "closure tab must park on unmount");
+        (rt.commit.memo.parked.total_bytes(), rt.commit.memo.cold_bytes())
+    };
+    let (memo_parked_small, memo_cold_small) = measure_memo(false);
+    let (memo_parked_large, memo_cold_large) = measure_memo(true);
+    assert!(
+        memo_cold_large >= memo_cold_small + 6 * 1024,
+        "MemoCache cold entry must account captured closures (small={memo_cold_small}, large={memo_cold_large})",
+    );
+    assert!(
+        memo_parked_large < memo_parked_small + 1024,
+        "ParkedFlatCore must not double-count closures already accounted by MemoCache (small={memo_parked_small}, large={memo_parked_large})",
+    );
+
+    // 2. Unmemoized `ParkedKey::List` (`virtual_rows` outside any `memo(...)`): its row closures
+    // are NOT in `MemoCache`, so `ParkedFlatCore` must include their full captured closure bytes.
+    fn list_view(s: &ClosureTab, _: &mut Cx<ClosureTab>) -> El {
+        let body = if s.active == 0 {
+            col()
+                .key("scroll-host")
+                .w_full()
+                .h(200.0)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .child(col().key("rows").w_full().virtual_rows(
+                    6,
+                    20.0,
+                    |_: &ClosureTab, i| Cow::Owned(format!("vr-{i}")),
+                    |st: &ClosureTab, i| {
+                        if st.large_capture {
+                            let payload = [i as u8; 512];
+                            let rare_payload = [i as u8; 512];
+                            el().size(40.0, 20.0)
+                                .on_press(move |_: &mut ClosureTab| {
+                                    std::hint::black_box(payload);
+                                })
+                                .on_double_press(move |_: &mut ClosureTab| {
+                                    std::hint::black_box(rare_payload);
+                                })
+                        } else {
+                            el().size(40.0, 20.0)
+                                .on_press(|_: &mut ClosureTab| {})
+                                .on_double_press(|_: &mut ClosureTab| {})
+                        }
+                    },
+                ))
+        } else {
+            el().key("other").w_full().h(200.0).child(text("Other").key("o"))
+        };
+        col().key("root").w_full().h_full().child(body)
+    }
+
+    let measure_list = |large_capture: bool| -> usize {
+        let mut rt = Runtime::new(
+            ClosureTab { active: 0, large_capture },
+            list_view,
+            (320.0, 240.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt.update(|s, tx| {
+            tx.instant();
+            s.active = 1;
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.commit.memo.parked.len(), 1, "virtual_rows list must park on unmount");
+        assert_eq!(rt.commit.memo.cold_bytes(), 0, "unmemoized list has 0 MemoCache cold bytes");
         rt.commit.memo.parked.total_bytes()
     };
-
-    let small = parked_bytes(false);
-    let large = parked_bytes(true);
+    let list_small = measure_list(false);
+    let list_large = measure_list(true);
     assert!(
-        large >= small + 6 * 1024,
-        "ParkedFlatCore estimated_bytes must include captured inline & rare closure heap bytes (small={small}, large={large})",
+        list_large >= list_small + 6 * 1024,
+        "unmemoized ParkedKey::List must include captured inline & rare closure heap bytes (small={list_small}, large={list_large})",
     );
 }

@@ -59,7 +59,7 @@ impl paint_state::PaintState {
 }
 
 impl types::TreeState {
-    pub(super) fn rest(&mut self, drop_spare: bool, memo_active: bool) {
+    pub(super) fn rest(&mut self, drop_spare: bool, memo: Option<&crate::memo::MemoCache>) {
         let live = self.nodes.len();
         let input_fresh = self.fresh_input_indices().is_some();
         shrink_vec(&mut self.nodes, 64);
@@ -90,7 +90,7 @@ impl types::TreeState {
         self.key_index.rest();
         self.lists.rest();
         self.report_gates.rest();
-        self.sync_nodes_gauge(memo_active);
+        self.sync_nodes_gauge(memo);
     }
 }
 
@@ -251,9 +251,11 @@ impl RuntimeCore {
         self.commit.rest();
         self.commit.dirty = true;
         self.commit.relayout = true;
-        self.tree.sync_nodes_gauge(false);
+        self.tree.sync_nodes_gauge(None);
         self.commit.sync_scene_gauge(&self.scene);
         self.sync_interaction_gauge();
+        rune_core::shrink_tracked_slab();
+        types::sync_tracked_slab_gauge();
     }
 
     fn shrink_frame_tables(&mut self, idle_rest: bool) {
@@ -298,6 +300,8 @@ impl RuntimeCore {
         self.scene.shrink_to_live();
         self.commit.sync_scene_gauge(&self.scene);
         self.sync_interaction_gauge();
+        rune_core::shrink_tracked_slab();
+        types::sync_tracked_slab_gauge();
         if let Some(a11y) = self.host.a11y_mut() {
             a11y.rest();
         }
@@ -339,7 +343,7 @@ impl RuntimeCore {
         // commits occurred in the last 30 s window, drop `spare_nodes`'s backing buffer too.
         let drop_spare = self.host.companion.record_trim_commits(self.commit.commits);
         self.prune_path_ids();
-        self.tree.rest(drop_spare, !self.commit.memo.is_empty());
+        self.tree.rest(drop_spare, Some(&self.commit.memo));
         let now_s = self.now_clock();
         self.commit.trim_unused(now_s);
         self.touch_visible_glyph_cache();
@@ -365,7 +369,7 @@ impl RuntimeCore {
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn trim_after_view_close(&mut self) {
         self.prune_path_ids();
-        self.tree.rest(true, !self.commit.memo.is_empty());
+        self.tree.rest(true, Some(&self.commit.memo));
         self.commit.trim_after_view_close();
         self.touch_visible_glyph_cache();
         if self.text.trim_after_view_close() {
@@ -422,7 +426,7 @@ impl RuntimeCore {
     fn rest_inner(&mut self, unseen_budgeted: bool) {
         self.host.companion.note_rest_commits(self.commit.commits);
         self.prune_path_ids();
-        self.tree.rest(true, !self.commit.memo.is_empty());
+        self.tree.rest(true, Some(&self.commit.memo));
         self.commit.rest();
         self.touch_visible_glyph_cache();
         if self.text.rest() {

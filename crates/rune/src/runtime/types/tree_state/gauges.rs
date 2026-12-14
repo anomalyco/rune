@@ -19,10 +19,22 @@ fn map_cap_bytes<K, V, S>(m: &std::collections::HashMap<K, V, S>) -> usize {
         .saturating_mul(size_of::<(K, V)>().saturating_add(1))
 }
 
+/// Process-global Rust-heap breakdown gauge for `rune_core::Tracked`'s slot table and free-slot
+/// pool.
+static TRACKED_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.core.tracked");
+
+/// Refreshes `rune.core.tracked` from `rune_core::tracked_slab_bytes()`.
+#[inline]
+pub(in crate::runtime) fn sync_tracked_slab_gauge() {
+    if procwatch::gauges_enabled() {
+        TRACKED_GAUGE.set(rune_core::tracked_slab_bytes());
+    }
+}
+
 fn handlers_retained_bytes(
     h: &crate::el::Handlers,
     seen: &mut HashSet<usize>,
-    in_memo: bool,
+    skip_shared: bool,
 ) -> usize {
     let rc_hdr = 2 * size_of::<usize>();
     let mut bytes = rc_hdr
@@ -30,7 +42,7 @@ fn handlers_retained_bytes(
         .saturating_add(h.inline_closure_heap_bytes_dedup(seen));
     if let Some(r) = h.rare.get()
         && (h.rare.strong_count() == 1
-            || (!in_memo && seen.insert(std::ptr::from_ref(r).addr())))
+            || (!skip_shared && seen.insert(std::ptr::from_ref(r).addr())))
     {
         bytes = bytes
             .saturating_add(rc_hdr)
@@ -73,13 +85,13 @@ fn handlers_retained_bytes(
 fn visual_cold_retained_bytes(
     vc: &crate::el::VisualCold,
     seen: &mut HashSet<usize>,
-    in_memo: bool,
+    skip_shared: bool,
 ) -> usize {
     let rc_hdr = 2 * size_of::<usize>();
     let mut bytes = rc_hdr.saturating_add(size_of_val(vc));
     if let Some(vr) = vc.rare.get()
         && (vc.rare.strong_count() == 1
-            || (!in_memo && seen.insert(std::ptr::from_ref(vr).addr())))
+            || (!skip_shared && seen.insert(std::ptr::from_ref(vr).addr())))
     {
         bytes = bytes
             .saturating_add(rc_hdr)
@@ -92,22 +104,43 @@ impl TreeState {
     /// Retained heap bytes of node arenas, shared `Rc<str>` paths, text/visual/cold boxes,
     /// deduplicated dynamic handler closures, `NodeTables`, and lookup tables.
     ///
-    /// When `memo_active` is true, only nodes belonging to a mounted `memo(...)`/`region(...)`
-    /// subtree (`NodeCold::memo.is_some()` or an ancestor carrying one) skip shared `Rc`s (which
-    /// `rune.runtime.memo.live` already accounts for). Nodes outside any mounted memo subtree
-    /// deduplicate shared `Rc`s via `seen`, so `Rc`s shared solely with `FrozenMap`,
-    /// `ParkedKey::List`, or sibling clones are never silently dropped from `rune.runtime.nodes`.
+    /// When `memo` is `Some(cache)` and non-empty, `seen` is pre-seeded with every shared `Rc`
+    /// pointer owned by `cache`'s named (`entries`) and digest-backed (`digest_entries`) memo
+    /// entries, so neither named nor digest-backed memos are double-counted across
+    /// `rune.runtime.nodes` and `rune.runtime.memo.{live,cold}` while non-memo shared `Rc`s
+    /// (such as `FrozenMap`, `ParkedKey::List`, or sibling clones) are counted once.
+    pub(in crate::runtime) fn retained_bytes_with_memo(
+        &self,
+        memo: Option<&crate::memo::MemoCache>,
+    ) -> usize {
+        let mut seen: HashSet<usize> = HashSet::default();
+        if let Some(cache) = memo
+            && !cache.is_empty()
+        {
+            cache.seed_owned_rc_addrs(&mut seen);
+        }
+        self.retained_bytes_inner(false, &mut seen)
+    }
+
+    /// Retained heap bytes with a boolean fallback (`memo_active`) for callers without a
+    /// `MemoCache` reference; skips shared `Rc`s when `memo_active` is true.
+    #[cfg(test)]
     pub(in crate::runtime) fn retained_bytes(&self, memo_active: bool) -> usize {
+        let mut seen: HashSet<usize> = HashSet::default();
+        self.retained_bytes_inner(memo_active, &mut seen)
+    }
+
+    fn retained_bytes_inner(&self, skip_shared: bool, seen: &mut HashSet<usize>) -> usize {
         #[inline]
-        fn count_memo_shared<T: ?Sized>(
+        fn count_shared<T: ?Sized>(
             strong: usize,
             shared: &T,
-            in_memo: bool,
+            skip_shared: bool,
             seen: &mut HashSet<usize>,
         ) -> bool {
             if strong == 1 {
                 true
-            } else if in_memo {
+            } else if skip_shared {
                 false
             } else {
                 seen.insert(std::ptr::from_ref(shared).cast::<u8>().addr())
@@ -120,64 +153,43 @@ impl TreeState {
             .filter(|p| !p.is_empty())
             .map(|p| rc_hdr.saturating_add(p.len()))
             .sum();
-        let mut seen: HashSet<usize> = HashSet::default();
         let mut key_bytes = 0usize;
         let mut text_box_bytes = 0usize;
         let mut extra_box_bytes = 0usize;
         let mut cold_box_bytes = 0usize;
-        // Preorder propagation of memo-subtree membership: when `memo_active`, a node's `Rc`
-        // fields can only be shared with `MemoCache` entries if the node itself or an ancestor
-        // is a mounted memo root (`n.cold.get().is_some_and(|c| c.memo.is_some())`).
-        let mut memo_mask: Vec<bool> = if memo_active {
-            Vec::with_capacity(self.nodes.len())
-        } else {
-            Vec::new()
-        };
         for n in &self.nodes {
-            let in_memo = if memo_active {
-                let is_root = n.cold.get().is_some_and(|c| c.memo.is_some());
-                let from_parent = n
-                    .parent()
-                    .and_then(|p| memo_mask.get(p).copied())
-                    .unwrap_or(false);
-                let inside = is_root || from_parent;
-                memo_mask.push(inside);
-                inside
-            } else {
-                false
-            };
             if !n.path.is_empty() && n.path.strong_count() == 1 {
                 path_bytes = path_bytes
                     .saturating_add(rc_hdr)
                     .saturating_add(n.path.len());
             }
             if let Some(k) = n.key.as_ref()
-                && count_memo_shared(Rc::strong_count(k), k.as_ref(), in_memo, &mut seen)
+                && count_shared(Rc::strong_count(k), k.as_ref(), skip_shared, seen)
             {
                 key_bytes = key_bytes.saturating_add(rc_hdr).saturating_add(k.len());
             }
             if let Some(h) = n.handlers.get()
-                && count_memo_shared(n.handlers.strong_count(), h, in_memo, &mut seen)
+                && count_shared(n.handlers.strong_count(), h, skip_shared, seen)
             {
                 extra_box_bytes = extra_box_bytes.saturating_add(handlers_retained_bytes(
                     h,
-                    &mut seen,
-                    in_memo,
+                    seen,
+                    skip_shared,
                 ));
             }
             if let Some(ex) = n.vis.cold.extra_get()
-                && count_memo_shared(n.vis.cold.extra_strong_count(), ex, in_memo, &mut seen)
+                && count_shared(n.vis.cold.extra_strong_count(), ex, skip_shared, seen)
             {
                 extra_box_bytes = extra_box_bytes
                     .saturating_add(rc_hdr)
                     .saturating_add(size_of_val(ex));
                 if let Some(vc) = ex.cold.get()
-                    && count_memo_shared(ex.cold.strong_count(), vc, in_memo, &mut seen)
+                    && count_shared(ex.cold.strong_count(), vc, skip_shared, seen)
                 {
                     extra_box_bytes = extra_box_bytes.saturating_add(visual_cold_retained_bytes(
                         vc,
-                        &mut seen,
-                        in_memo,
+                        seen,
+                        skip_shared,
                     ));
                 }
             }
@@ -185,10 +197,10 @@ impl TreeState {
                 if let Some(tn) = ex.text.as_ref() {
                     text_box_bytes = text_box_bytes.saturating_add(size_of_val(ex));
                     let spec: &TextSpec = &tn.spec;
-                    if count_memo_shared(tn.spec.strong_count(), spec, in_memo, &mut seen) {
+                    if count_shared(tn.spec.strong_count(), spec, skip_shared, seen) {
                         text_box_bytes = text_box_bytes
                             .saturating_add(rc_hdr)
-                            .saturating_add(spec.retained_bytes(&mut seen));
+                            .saturating_add(spec.retained_bytes(seen));
                     }
                 } else {
                     cold_box_bytes = cold_box_bytes.saturating_add(size_of_val(ex));
@@ -197,7 +209,7 @@ impl TreeState {
                     && (ex.cold.strong_count() == 1 || seen.insert(std::ptr::from_ref(c) as usize))
                 {
                     cold_box_bytes =
-                        cold_box_bytes.saturating_add(c.retained_bytes(&mut seen, in_memo));
+                        cold_box_bytes.saturating_add(c.retained_bytes(seen, skip_shared));
                 }
             }
         }
@@ -224,18 +236,21 @@ impl TreeState {
 
     /// Syncs `rune.runtime.nodes` without compacting `NodeTables` (used on post-commit ticks).
     #[inline]
-    pub(in crate::runtime) fn sync_nodes_gauge_only(&mut self, memo_active: bool) {
+    pub(in crate::runtime) fn sync_nodes_gauge_only(
+        &mut self,
+        memo: Option<&crate::memo::MemoCache>,
+    ) {
         if procwatch::gauges_enabled() {
-            self.nodes_gauge.set(self.retained_bytes(memo_active));
+            self.nodes_gauge.set(self.retained_bytes_with_memo(memo));
         }
     }
 
     /// Compacts saturated `NodeTables` (when `spare_nodes` is empty) and syncs
     /// `rune.runtime.nodes` on `TreeState::rest` / `release_hidden`.
     #[inline]
-    pub(in crate::runtime) fn sync_nodes_gauge(&mut self, memo_active: bool) {
+    pub(in crate::runtime) fn sync_nodes_gauge(&mut self, memo: Option<&crate::memo::MemoCache>) {
         self.maybe_compact_tables();
-        self.sync_nodes_gauge_only(memo_active);
+        self.sync_nodes_gauge_only(memo);
     }
 }
 
@@ -244,13 +259,9 @@ impl RuntimeCore {
     /// `interaction`, and the process-global `rune.core.tracked` slab).
     #[inline]
     pub(in crate::runtime) fn sync_arena_gauges(&mut self) {
-        static TRACKED_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.core.tracked");
-        if procwatch::gauges_enabled() {
-            TRACKED_GAUGE.set(rune_core::tracked_slab_bytes());
-        }
+        sync_tracked_slab_gauge();
         self.commit.sync_layout_gauge();
-        self.tree
-            .sync_nodes_gauge_only(!self.commit.memo.is_empty());
+        self.tree.sync_nodes_gauge_only(Some(&self.commit.memo));
         self.paint
             .sync_paint_gauge(self.instances.capacity(), self.marks.capacity());
         self.sync_interaction_gauge();
@@ -289,7 +300,7 @@ impl RuntimeCore {
     /// `fonts_shared` is `true` so callers can report shared fonts once without double-counting.
     #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
     pub(crate) fn memory_estimate(&mut self) -> (crate::app::RuntimeMemory, bool, u64) {
-        let retained_tree_bytes = self.tree.retained_bytes(!self.commit.memo.is_empty()) as u64;
+        let retained_tree_bytes = self.tree.retained_bytes_with_memo(Some(&self.commit.memo)) as u64;
         let layout_bytes = self.commit.layout_and_virtuals_bytes() as u64;
         let paint_interaction_bytes = self
             .paint
@@ -366,11 +377,11 @@ mod tests {
     }
 
     #[test]
-    fn tree_retained_bytes_keeps_non_memo_shared_rc_when_memo_active_and_skips_memo_subtree() {
+    fn tree_retained_bytes_deduplicates_named_and_digest_memos_while_keeping_non_memo_shared_rc() {
         use crate::{memo, text};
 
-        // Sibling nodes outside any `memo(...)` sharing one `TxHandler` must still be counted
-        // once even when an unrelated `memo(...)` exists in the same tree (`memo_active == true`).
+        // 1. Sibling nodes outside any memo sharing one `TxHandler` must still be counted once
+        // even when unrelated named memos exist in `MemoCache`.
         let mut rt = Runtime::new(
             (),
             |_, _| {
@@ -403,11 +414,44 @@ mod tests {
         );
         rt_small.frame(0.0);
 
-        let large_bytes = rt.core().tree.retained_bytes(true);
-        let small_bytes = rt_small.core().tree.retained_bytes(true);
+        let large_bytes = rt.core().tree.retained_bytes_with_memo(Some(&rt.core().commit.memo));
+        let small_bytes =
+            rt_small.core().tree.retained_bytes_with_memo(Some(&rt_small.core().commit.memo));
         assert!(
             large_bytes >= small_bytes + 512,
-            "non-memo shared Rc must not be dropped when memo_active (large={large_bytes}, small={small_bytes})",
+            "non-memo shared Rc must not be dropped when MemoCache is active (large={large_bytes}, small={small_bytes})",
+        );
+
+        // 2. Digest-backed `memo::cached` subtrees (which leave `NodeCold::memo == None`) must
+        // NOT double-count their shared `Handlers` / closures in `TreeState::retained_bytes_with_memo`
+        // because `MemoCache` already accounts them in `rune.runtime.memo.live`.
+        let run_digest = |large: bool| -> usize {
+            let mut r = Runtime::new(
+                large,
+                |&big, _| {
+                    col().child(crate::memo::cached((1u64, u64::from(big)), move || {
+                        if big {
+                            let cap = [5u8; 1024];
+                            el().on_press(move |_: &mut bool| {
+                                std::hint::black_box(cap);
+                            })
+                        } else {
+                            el().on_press(|_: &mut bool| {})
+                        }
+                    }))
+                },
+                (160.0, 80.0),
+                Env::new(true, 1.0),
+            );
+            r.frame(0.0);
+            assert!(!r.core().commit.memo.is_empty());
+            r.core().tree.retained_bytes_with_memo(Some(&r.core().commit.memo))
+        };
+        let digest_small = run_digest(false);
+        let digest_large = run_digest(true);
+        assert!(
+            digest_large < digest_small + 512,
+            "digest-backed memo::cached closures must not double-count in TreeState (small={digest_small}, large={digest_large})",
         );
     }
 }

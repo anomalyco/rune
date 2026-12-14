@@ -243,7 +243,6 @@ fn maybe_shrink_free(free: &mut BinaryHeap<Reverse<u32>>) {
 fn alloc_slot_global() -> u32 {
     let mut pool = crate::sync::lock_unpoisoned(&SLOT_POOL);
     if let Some(Reverse(slot)) = pool.free.pop() {
-        maybe_shrink_free(&mut pool.free);
         return slot;
     }
     if pool.next > u64::from(u32::MAX) {
@@ -252,6 +251,14 @@ fn alloc_slot_global() -> u32 {
     let slot = pool.next as u32;
     pool.next += 1;
     slot
+}
+
+/// Shrinks `SLOT_POOL.free`'s heap capacity with 4×/2× hysteresis when oversized relative to its
+/// current length. Invoked on rest / hidden-release sweeps rather than hot `Tracked` allocations
+/// to avoid shrink/regrow thrash under burst churn.
+pub fn shrink_tracked_slab() {
+    let mut pool = crate::sync::lock_unpoisoned(&SLOT_POOL);
+    maybe_shrink_free(&mut pool.free);
 }
 
 /// Approximate retained heap bytes of the global [`super::Tracked`] slab: all initialized
@@ -472,13 +479,28 @@ mod tests {
         );
         assert!(free.capacity() >= SLOT_POOL_SHRINK_MIN_CAP / 2);
 
-        // Ensure at least one slot bucket exists and tracked_slab_bytes reports bucket + pool bytes.
-        let key = alloc_cell();
-        let bytes = tracked_slab_bytes();
+        // Ensure at least one slot bucket exists and tracked_slab_bytes / shrink_tracked_slab work
+        // against the real global `SLOT_POOL` (including reclaiming an oversized free heap).
+        let keys: Vec<_> = (0..5_000).map(|_| alloc_cell()).collect();
+        for k in keys {
+            let _ = free_cell(k);
+        }
+        // Drain most recycled slots out of `SLOT_POOL.free` via alloc, then run `shrink_tracked_slab`.
+        let held: Vec<_> = (0..4_500).map(|_| alloc_cell()).collect();
+        let before_bytes = tracked_slab_bytes();
+        shrink_tracked_slab();
+        let after_bytes = tracked_slab_bytes();
         assert!(
-            bytes >= (FIRST_BUCKET_LEN as usize) * std::mem::size_of::<SlotMeta>(),
-            "tracked_slab_bytes must include allocated SLOTS buckets (got {bytes})",
+            after_bytes <= before_bytes,
+            "shrink_tracked_slab must never increase slab bytes ({before_bytes} -> {after_bytes})",
         );
-        let _ = free_cell(key);
+        assert!(
+            after_bytes >= (FIRST_BUCKET_LEN as usize) * std::mem::size_of::<SlotMeta>(),
+            "tracked_slab_bytes must include allocated SLOTS buckets (got {after_bytes})",
+        );
+        for k in held {
+            let _ = free_cell(k);
+        }
+        shrink_tracked_slab();
     }
 }

@@ -37,7 +37,7 @@ index 621eea4..73f87a1 100644
          })
      }
 diff --git a/src/dx12/command.rs b/src/dx12/command.rs
-index 9e90e26..42d0d3e 100644
+index 9e90e26..7d2f014 100644
 --- a/src/dx12/command.rs
 +++ b/src/dx12/command.rs
 @@ -1,6 +1,7 @@
@@ -437,15 +437,23 @@ index 9e90e26..42d0d3e 100644
  fn make_box(origin: &wgt::Origin3d, size: &crate::CopyExtent) -> Direct3D12::D3D12_BOX {
      Direct3D12::D3D12_BOX {
          left: origin.x,
-@@ -75,6 +456,7 @@ impl Drop for super::CommandEncoder {
+@@ -75,20 +456,201 @@ impl Drop for super::CommandEncoder {
      fn drop(&mut self) {
          use crate::CommandEncoder;
          unsafe { self.discard_encoding() }
 +        self.close_deferred_open();
 
++        let mut retired = super::descriptor::RetiredHeaps::default();
          let mut rtv_pool = self.rtv_pool.lock();
          for handle in self.temp_rtv_handles.drain(..) {
-@@ -87,8 +469,186 @@ impl Drop for super::CommandEncoder {
+-            rtv_pool.free_handle(handle);
++            rtv_pool.free_handle_into(handle, &mut retired);
+         }
+         drop(rtv_pool);
++        drop(retired);
+
+         self.counters.command_encoders.sub(1);
+     }
  }
 
  impl super::CommandEncoder {
@@ -633,7 +641,7 @@ index 9e90e26..42d0d3e 100644
          self.pass.kind = kind;
          if let Some(label) = label {
              let (wide_label, size) = self.temp.prepare_marker(label);
-@@ -103,10 +663,14 @@ impl super::CommandEncoder {
+@@ -103,10 +665,14 @@ impl super::CommandEncoder {
                  Some(self.shared.sampler_heap.heap().clone()),
              ])
          };
@@ -649,7 +657,7 @@ index 9e90e26..42d0d3e 100644
          unsafe { list.SetDescriptorHeaps(&[]) };
          if self.pass.has_label {
              unsafe { list.EndEvent() };
-@@ -115,8 +679,11 @@ impl super::CommandEncoder {
+@@ -115,8 +681,11 @@ impl super::CommandEncoder {
      }
 
      unsafe fn prepare_vertex_buffers(&mut self) {
@@ -662,7 +670,7 @@ index 9e90e26..42d0d3e 100644
              let index = self.pass.dirty_vertex_buffers.trailing_zeros();
              self.pass.dirty_vertex_buffers ^= 1 << index;
              unsafe {
-@@ -188,8 +755,14 @@ impl super::CommandEncoder {
+@@ -188,8 +757,14 @@ impl super::CommandEncoder {
      fn update_root_elements(&mut self) {
          use super::PassKind as Pk;
 
@@ -678,7 +686,7 @@ index 9e90e26..42d0d3e 100644
              let index = self.pass.dirty_root_elements.trailing_zeros();
              self.pass.dirty_root_elements ^= 1 << index;
 
-@@ -383,70 +956,189 @@ impl super::CommandEncoder {
+@@ -383,70 +958,189 @@ impl super::CommandEncoder {
 
          (t, buffer)
      }
@@ -911,7 +919,7 @@ index 9e90e26..42d0d3e 100644
      }
 
      unsafe fn transition_buffers<'a, T>(&mut self, barriers: T)
-@@ -494,14 +1186,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -494,14 +1188,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
              }
          }
 
@@ -927,7 +935,7 @@ index 9e90e26..42d0d3e 100644
      }
 
      unsafe fn transition_textures<'a, T>(&mut self, barriers: T)
-@@ -593,26 +1278,28 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -593,26 +1280,28 @@ impl crate::CommandEncoder for super::CommandEncoder {
              }
          }
 
@@ -965,7 +973,7 @@ index 9e90e26..42d0d3e 100644
      }
 
      unsafe fn copy_buffer_to_buffer<T>(
-@@ -623,8 +1310,12 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -623,8 +1312,12 @@ impl crate::CommandEncoder for super::CommandEncoder {
      ) where
          T: Iterator<Item = crate::BufferCopy>,
      {
@@ -979,7 +987,7 @@ index 9e90e26..42d0d3e 100644
              unsafe {
                  list.CopyBufferRegion(
                      &dst.resource,
-@@ -634,6 +1325,10 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -634,6 +1327,10 @@ impl crate::CommandEncoder for super::CommandEncoder {
                      r.size.get(),
                  )
              };
@@ -990,7 +998,7 @@ index 9e90e26..42d0d3e 100644
          }
      }
 
-@@ -646,9 +1341,14 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -646,9 +1343,14 @@ impl crate::CommandEncoder for super::CommandEncoder {
      ) where
          T: Iterator<Item = crate::TextureCopy>,
      {
@@ -1006,7 +1014,7 @@ index 9e90e26..42d0d3e 100644
              let src_location = Direct3D12::D3D12_TEXTURE_COPY_LOCATION {
                  pResource: unsafe { borrow_interface_temporarily(&src.resource) },
                  Type: Direct3D12::D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-@@ -664,18 +1364,70 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -664,18 +1366,70 @@ impl crate::CommandEncoder for super::CommandEncoder {
                  },
              };
 
@@ -1088,7 +1096,7 @@ index 9e90e26..42d0d3e 100644
          }
      }
 
-@@ -688,8 +1440,12 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -688,8 +1442,12 @@ impl crate::CommandEncoder for super::CommandEncoder {
          T: Iterator<Item = crate::BufferTextureCopy>,
      {
          let offset_alignment = self.shared.private_caps.texture_data_placement_alignment();
@@ -1101,7 +1109,7 @@ index 9e90e26..42d0d3e 100644
              let is_offset_aligned = naive_copy_region.buffer_layout.offset % offset_alignment == 0;
              let (final_copy_region, src) = if is_offset_aligned {
                  (naive_copy_region, src)
-@@ -715,7 +1471,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -715,7 +1473,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
                  (intermediate_to_dst_region, intermediate_buf)
              };
 
@@ -1110,7 +1118,7 @@ index 9e90e26..42d0d3e 100644
 
              let src_location = Direct3D12::D3D12_TEXTURE_COPY_LOCATION {
                  pResource: unsafe { borrow_interface_temporarily(&src.resource) },
-@@ -744,7 +1500,9 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -744,7 +1502,9 @@ impl crate::CommandEncoder for super::CommandEncoder {
                      Some(&src_box),
                  )
              };
@@ -1120,7 +1128,7 @@ index 9e90e26..42d0d3e 100644
      }
 
      unsafe fn copy_texture_to_buffer<T>(
-@@ -760,7 +1518,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -760,7 +1520,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
                              src: &super::Texture,
                              dst: &super::Buffer,
                              r: crate::BufferTextureCopy| {
@@ -1129,7 +1137,7 @@ index 9e90e26..42d0d3e 100644
 
              let src_location = Direct3D12::D3D12_TEXTURE_COPY_LOCATION {
                  pResource: unsafe { borrow_interface_temporarily(&src.resource) },
-@@ -781,11 +1539,15 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -781,11 +1541,15 @@ impl crate::CommandEncoder for super::CommandEncoder {
              unsafe {
                  list.CopyTextureRegion(&dst_location, 0, 0, 0, &src_location, Some(&src_box))
              };
@@ -1145,7 +1153,7 @@ index 9e90e26..42d0d3e 100644
              let is_offset_aligned = r.buffer_layout.offset % offset_alignment == 0;
              if is_offset_aligned {
                  copy_aligned(self, src, dst, r)
-@@ -816,24 +1578,33 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -816,24 +1580,33 @@ impl crate::CommandEncoder for super::CommandEncoder {
      }
 
      unsafe fn begin_query(&mut self, set: &super::QuerySet, index: u32) {
@@ -1184,7 +1192,7 @@ index 9e90e26..42d0d3e 100644
                  &set.raw,
                  Direct3D12::D3D12_QUERY_TYPE_TIMESTAMP,
                  index,
-@@ -845,9 +1616,12 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -845,9 +1618,12 @@ impl crate::CommandEncoder for super::CommandEncoder {
          acceleration_structure: &super::AccelerationStructure,
          buf: &super::Buffer,
      ) {
@@ -1199,7 +1207,7 @@ index 9e90e26..42d0d3e 100644
              .unwrap()
              .cast::<Direct3D12::ID3D12GraphicsCommandList4>()
              .unwrap();
-@@ -874,8 +1648,11 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -874,8 +1650,11 @@ impl crate::CommandEncoder for super::CommandEncoder {
          offset: wgt::BufferAddress,
          _stride: wgt::BufferSize,
      ) {
@@ -1212,7 +1220,7 @@ index 9e90e26..42d0d3e 100644
                  &set.raw,
                  set.raw_ty,
                  range.start,
-@@ -893,6 +1670,9 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -893,6 +1672,9 @@ impl crate::CommandEncoder for super::CommandEncoder {
          desc: &crate::RenderPassDescriptor<super::QuerySet, super::TextureView>,
      ) -> Result<(), crate::DeviceError> {
          unsafe { self.begin_pass(super::PassKind::Render, desc.label) };
@@ -1222,7 +1230,7 @@ index 9e90e26..42d0d3e 100644
 
          // Start timestamp if any (before all other commands but after debug marker)
          if let Some(timestamp_writes) = desc.timestamp_writes.as_ref() {
-@@ -950,7 +1730,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -950,7 +1732,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
              }
          });
 
@@ -1231,7 +1239,7 @@ index 9e90e26..42d0d3e 100644
          unsafe {
              list.OMSetRenderTargets(
                  desc.color_attachments.len() as u32,
-@@ -1044,7 +1824,10 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1044,7 +1826,10 @@ impl crate::CommandEncoder for super::CommandEncoder {
 
      unsafe fn end_render_pass(&mut self) {
          if !self.pass.resolves.is_empty() {
@@ -1243,7 +1251,7 @@ index 9e90e26..42d0d3e 100644
              self.temp.barriers.clear();
 
              // All the targets are expected to be in `COLOR_TARGET` state,
-@@ -1214,29 +1997,40 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1214,29 +1999,40 @@ impl crate::CommandEncoder for super::CommandEncoder {
      }
 
      unsafe fn insert_debug_marker(&mut self, label: &str) {
@@ -1290,7 +1298,7 @@ index 9e90e26..42d0d3e 100644
 
          if self.pass.layout.signature != pipeline.layout.signature {
              // D3D12 requires full reset on signature change
-@@ -1274,7 +2068,9 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1274,7 +2070,9 @@ impl crate::CommandEncoder for super::CommandEncoder {
              Format: auxil::dxgi::conv::map_index_format(format),
          };
 
@@ -1301,7 +1309,7 @@ index 9e90e26..42d0d3e 100644
      }
      unsafe fn set_vertex_buffer<'a>(
          &mut self,
-@@ -1288,6 +2084,9 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1288,6 +2086,9 @@ impl crate::CommandEncoder for super::CommandEncoder {
      }
 
      unsafe fn set_viewport(&mut self, rect: &crate::Rect<f32>, depth_range: Range<f32>) {
@@ -1311,7 +1319,7 @@ index 9e90e26..42d0d3e 100644
          let raw_vp = Direct3D12::D3D12_VIEWPORT {
              TopLeftX: rect.x,
              TopLeftY: rect.y,
-@@ -1296,32 +2095,29 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1296,32 +2097,29 @@ impl crate::CommandEncoder for super::CommandEncoder {
              MinDepth: depth_range.start,
              MaxDepth: depth_range.end,
          };
@@ -1355,7 +1363,7 @@ index 9e90e26..42d0d3e 100644
      }
 
      unsafe fn draw(
-@@ -1332,13 +2128,15 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1332,13 +2130,15 @@ impl crate::CommandEncoder for super::CommandEncoder {
          instance_count: u32,
      ) {
          unsafe { self.prepare_draw(first_vertex as i32, first_instance) };
@@ -1378,7 +1386,7 @@ index 9e90e26..42d0d3e 100644
          }
      }
      unsafe fn draw_indexed(
-@@ -1350,14 +2148,16 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1350,14 +2150,16 @@ impl crate::CommandEncoder for super::CommandEncoder {
          instance_count: u32,
      ) {
          unsafe { self.prepare_draw(base_vertex, first_instance) };
@@ -1403,7 +1411,7 @@ index 9e90e26..42d0d3e 100644
          }
      }
      unsafe fn draw_mesh_tasks(
-@@ -1367,8 +2167,10 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1367,8 +2169,10 @@ impl crate::CommandEncoder for super::CommandEncoder {
          group_count_z: u32,
      ) {
          self.prepare_dispatch([group_count_x, group_count_y, group_count_z]);
@@ -1416,7 +1424,7 @@ index 9e90e26..42d0d3e 100644
          unsafe {
              cmd_list6.DispatchMesh(group_count_x, group_count_y, group_count_z);
          }
-@@ -1393,16 +2195,19 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1393,16 +2197,19 @@ impl crate::CommandEncoder for super::CommandEncoder {
              unsafe { self.prepare_draw(0, 0) };
          }
 
@@ -1438,7 +1446,7 @@ index 9e90e26..42d0d3e 100644
                  cmd_signature,
                  draw_count,
                  &buffer.resource,
-@@ -1432,16 +2237,19 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1432,16 +2239,19 @@ impl crate::CommandEncoder for super::CommandEncoder {
              unsafe { self.prepare_draw(0, 0) };
          }
 
@@ -1460,7 +1468,7 @@ index 9e90e26..42d0d3e 100644
                  cmd_signature,
                  draw_count,
                  &buffer.resource,
-@@ -1458,9 +2266,11 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1458,9 +2268,11 @@ impl crate::CommandEncoder for super::CommandEncoder {
          draw_count: u32,
      ) {
          self.prepare_dispatch([0; 3]);
@@ -1475,7 +1483,7 @@ index 9e90e26..42d0d3e 100644
              panic!("Feature `MESH_SHADING` not enabled");
          };
          unsafe {
-@@ -1476,15 +2286,17 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1476,15 +2288,17 @@ impl crate::CommandEncoder for super::CommandEncoder {
          max_count: u32,
      ) {
          unsafe { self.prepare_draw(0, 0) };
@@ -1502,7 +1510,7 @@ index 9e90e26..42d0d3e 100644
          }
      }
      unsafe fn draw_indexed_indirect_count(
-@@ -1496,15 +2308,17 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1496,15 +2310,17 @@ impl crate::CommandEncoder for super::CommandEncoder {
          max_count: u32,
      ) {
          unsafe { self.prepare_draw(0, 0) };
@@ -1529,7 +1537,7 @@ index 9e90e26..42d0d3e 100644
          }
      }
      unsafe fn draw_mesh_tasks_indirect_count(
-@@ -1516,9 +2330,11 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1516,9 +2332,11 @@ impl crate::CommandEncoder for super::CommandEncoder {
          max_count: u32,
      ) {
          self.prepare_dispatch([0; 3]);
@@ -1544,7 +1552,7 @@ index 9e90e26..42d0d3e 100644
              panic!("Feature `MESH_SHADING` not enabled");
          };
          unsafe {
-@@ -1558,7 +2374,9 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1558,7 +2376,9 @@ impl crate::CommandEncoder for super::CommandEncoder {
      }
 
      unsafe fn set_compute_pipeline(&mut self, pipeline: &super::ComputePipeline) {
@@ -1555,7 +1563,7 @@ index 9e90e26..42d0d3e 100644
 
          if self.pass.layout.signature != pipeline.layout.signature {
              // D3D12 requires full reset on signature change
-@@ -1571,7 +2389,9 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1571,7 +2391,9 @@ impl crate::CommandEncoder for super::CommandEncoder {
 
      unsafe fn dispatch_workgroups(&mut self, count @ [x, y, z]: [u32; 3]) {
          self.prepare_dispatch(count);
@@ -1566,7 +1574,7 @@ index 9e90e26..42d0d3e 100644
      }
 
      unsafe fn dispatch_workgroups_indirect(
-@@ -1592,16 +2412,19 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1592,16 +2414,19 @@ impl crate::CommandEncoder for super::CommandEncoder {
              self.prepare_dispatch([0; 3]);
          }
 
@@ -1588,7 +1596,7 @@ index 9e90e26..42d0d3e 100644
                  cmd_signature,
                  1,
                  &buffer.resource,
-@@ -1626,11 +2449,14 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1626,11 +2451,14 @@ impl crate::CommandEncoder for super::CommandEncoder {
              >,
          >,
      {
@@ -1605,7 +1613,7 @@ index 9e90e26..42d0d3e 100644
              .unwrap()
              .cast::<Direct3D12::ID3D12GraphicsCommandList4>()
              .unwrap();
-@@ -1794,10 +2620,13 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1794,10 +2622,13 @@ impl crate::CommandEncoder for super::CommandEncoder {
          &mut self,
          _barriers: crate::AccelerationStructureBarrier,
      ) {
@@ -1621,7 +1629,7 @@ index 9e90e26..42d0d3e 100644
              .unwrap()
              .cast::<Direct3D12::ID3D12GraphicsCommandList4>()
              .unwrap();
-@@ -1820,9 +2649,12 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1820,9 +2651,12 @@ impl crate::CommandEncoder for super::CommandEncoder {
          dst: &super::AccelerationStructure,
          copy: wgt::AccelerationStructureCopy,
      ) {
@@ -1636,7 +1644,7 @@ index 9e90e26..42d0d3e 100644
              .unwrap()
              .cast::<Direct3D12::ID3D12GraphicsCommandList4>()
              .unwrap();
-@@ -1866,3 +2698,891 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1866,3 +2700,891 @@ impl crate::CommandEncoder for super::CommandEncoder {
          unreachable!("Ray tracing pipelines not supported")
      }
  }
@@ -2542,7 +2550,7 @@ index 46ef3da..035f9bd 100644
                      crate::SurfaceError::Other("Error loading dcomp.dll")
                  })
 diff --git a/src/dx12/descriptor.rs b/src/dx12/descriptor.rs
-index f57ba46..6b08c80 100644
+index f57ba46..0f7d196 100644
 --- a/src/dx12/descriptor.rs
 +++ b/src/dx12/descriptor.rs
 @@ -37,6 +37,10 @@ pub(super) struct GeneralHeap {
@@ -2599,8 +2607,128 @@ index f57ba46..6b08c80 100644
      }
  }
 
+@@ -172,6 +191,10 @@ impl FixedSizeHeap {
+     fn is_full(&self) -> bool {
+         self.availability == 0
+     }
++
++    fn is_empty(&self) -> bool {
++        self.availability == !0
++    }
+ }
+
+ #[derive(Clone, Copy)]
+@@ -234,15 +257,97 @@ impl CpuPool {
+         Ok(handle)
+     }
+
+-    pub(super) fn free_handle(&mut self, handle: Handle) {
++    /// Rune: frees `handle` and returns any popped surplus trailing empty heaps (keeping a 1-heap
++    /// warm floor) so callers drop COM `ID3D12DescriptorHeap` handles strictly after releasing the
++    /// `CpuPool` mutex.
++    #[must_use = "drop retired heaps after releasing the CpuPool mutex"]
++    pub(super) fn free_handle(&mut self, handle: Handle) -> RetiredHeaps {
++        let mut retired = RetiredHeaps::default();
++        self.free_handle_into(handle, &mut retired);
++        retired
++    }
++
++    pub(super) fn free_handle_into(&mut self, handle: Handle, retired: &mut RetiredHeaps) {
+         self.heaps[handle.heap_index].free_handle(handle.raw);
+         self.available_heap_indices.insert(handle.heap_index);
++        // Rune: pop surplus trailing empty heaps (keeping a 1-heap warm floor) so peak
++        // descriptor bursts do not hold COM ID3D12DescriptorHeaps and Vec capacity permanently.
++        let mut popped = false;
++        while self.heaps.len() > 1 && self.heaps.last().is_some_and(FixedSizeHeap::is_empty) {
++            let last = self.heaps.len() - 1;
++            if let Some(heap) = self.heaps.pop() {
++                retired.push(heap);
++            }
++            self.available_heap_indices.remove(last);
++            popped = true;
++        }
++        if popped {
++            let len = self.heaps.len();
++            let cap = self.heaps.capacity();
++            if cap >= 8 && len.saturating_mul(4) <= cap {
++                self.heaps.shrink_to(len.saturating_mul(2).max(4));
++            }
++        }
++    }
++}
++
++/// Rune: trailing empty descriptor heaps popped under `CpuPool`'s mutex so callers drop the
++/// underlying COM `ID3D12DescriptorHeap` handles outside the lock (zero heap allocation for 0 or 1
++/// retired heap).
++#[derive(Default)]
++pub(super) struct RetiredHeaps {
++    first: Option<FixedSizeHeap>,
++    rest: Vec<FixedSizeHeap>,
++}
++
++impl RetiredHeaps {
++    fn push(&mut self, heap: FixedSizeHeap) {
++        if self.first.is_none() {
++            self.first = Some(heap);
++        } else {
++            self.rest.push(heap);
++        }
++    }
++}
++
++/// Rune: retained `CpuHeapInner::stage` capacity floor after clearing a bind-group upload batch.
++const CPU_HEAP_STAGE_RETAIN_CAPACITY: usize = 64;
++
++/// Rune: thin `Vec` wrapper for `CpuHeapInner::stage` that applies 4x/2x hysteresis `shrink_to`
++/// on `clear()` so peak descriptor bursts do not retain oversized staging buffers permanently.
++pub(super) struct StageVec(Vec<Direct3D12::D3D12_CPU_DESCRIPTOR_HANDLE>);
++
++impl StageVec {
++    const fn new() -> Self {
++        Self(Vec::new())
++    }
++
++    pub(super) fn clear(&mut self) {
++        let used = self.0.len();
++        self.0.clear();
++        let shrink_trigger = used.saturating_mul(4).max(CPU_HEAP_STAGE_RETAIN_CAPACITY);
++        if self.0.capacity() > shrink_trigger {
++            self.0
++                .shrink_to(used.saturating_mul(2).max(CPU_HEAP_STAGE_RETAIN_CAPACITY));
++        }
++    }
++
++    pub(super) fn push(&mut self, handle: Direct3D12::D3D12_CPU_DESCRIPTOR_HANDLE) {
++        self.0.push(handle);
++    }
++
++    pub(super) fn len(&self) -> usize {
++        self.0.len()
++    }
++
++    pub(super) fn as_ptr(&self) -> *const Direct3D12::D3D12_CPU_DESCRIPTOR_HANDLE {
++        self.0.as_ptr()
+     }
+ }
+
+ pub(super) struct CpuHeapInner {
+     pub _raw: Direct3D12::ID3D12DescriptorHeap,
+-    pub stage: Vec<Direct3D12::D3D12_CPU_DESCRIPTOR_HANDLE>,
++    pub stage: StageVec,
+ }
+
+ pub(super) struct CpuHeap {
+@@ -276,7 +381,7 @@ impl CpuHeap {
+         Ok(Self {
+             inner: Mutex::new(CpuHeapInner {
+                 _raw: raw,
+-                stage: Vec::new(),
++                stage: StageVec::new(),
+             }),
+             start,
+             handle_size,
 diff --git a/src/dx12/device.rs b/src/dx12/device.rs
-index 63fb313..d41c26b 100644
+index 63fb313..28dd632 100644
 --- a/src/dx12/device.rs
 +++ b/src/dx12/device.rs
 @@ -1,8 +1,8 @@
@@ -2993,7 +3121,58 @@ index 63fb313..d41c26b 100644
          })
      }
 
-@@ -825,8 +1017,13 @@ impl crate::Device for super::Device {
+@@ -720,25 +912,37 @@ impl crate::Device for super::Device {
+
+     unsafe fn destroy_texture_view(&self, view: super::TextureView) {
+         if view.handle_srv.is_some() || view.handle_uav.is_some() {
+-            let mut pool = self.srv_uav_pool.lock();
+-            if let Some(handle) = view.handle_srv {
+-                pool.free_handle(handle);
+-            }
+-            if let Some(handle) = view.handle_uav {
+-                pool.free_handle(handle);
++            let mut retired = descriptor::RetiredHeaps::default();
++            {
++                let mut pool = self.srv_uav_pool.lock();
++                if let Some(handle) = view.handle_srv {
++                    pool.free_handle_into(handle, &mut retired);
++                }
++                if let Some(handle) = view.handle_uav {
++                    pool.free_handle_into(handle, &mut retired);
++                }
+             }
++            drop(retired);
+         }
+         if let Some(handle) = view.handle_rtv {
+-            self.rtv_pool.lock().free_handle(handle);
++            let retired = {
++                let mut pool = self.rtv_pool.lock();
++                pool.free_handle(handle)
++            };
++            drop(retired);
+         }
+         if view.handle_dsv_ro.is_some() || view.handle_dsv_rw.is_some() {
+-            let mut pool = self.dsv_pool.lock();
+-            if let Some(handle) = view.handle_dsv_ro {
+-                pool.free_handle(handle);
+-            }
+-            if let Some(handle) = view.handle_dsv_rw {
+-                pool.free_handle(handle);
++            let mut retired = descriptor::RetiredHeaps::default();
++            {
++                let mut pool = self.dsv_pool.lock();
++                if let Some(handle) = view.handle_dsv_ro {
++                    pool.free_handle_into(handle, &mut retired);
++                }
++                if let Some(handle) = view.handle_dsv_rw {
++                    pool.free_handle_into(handle, &mut retired);
++                }
+             }
++            drop(retired);
+         }
+
+         self.counters.texture_views.sub(1);
+@@ -825,8 +1029,13 @@ impl crate::Device for super::Device {
              temp_rtv_handles: Vec::new(),
              intermediate_copy_bufs: Vec::new(),
              null_rtv_handle: self.null_rtv_handle,
@@ -3008,7 +3187,7 @@ index 63fb313..d41c26b 100644
              pass: super::PassState::new(),
              temp: super::Temp::default(),
              end_of_pass_timer_query: None,
-@@ -1760,41 +1957,7 @@ impl crate::Device for super::Device {
+@@ -1760,41 +1969,7 @@ impl crate::Device for super::Device {
          }
 
          let sampler_index_buffer = if !sampler_indexes.is_empty() {
@@ -3051,7 +3230,7 @@ index 63fb313..d41c26b 100644
 
              let srv_desc = Direct3D12::D3D12_SHADER_RESOURCE_VIEW_DESC {
                  Format: Dxgi::Common::DXGI_FORMAT_UNKNOWN,
-@@ -1816,27 +1979,35 @@ impl crate::Device for super::Device {
+@@ -1816,27 +1991,35 @@ impl crate::Device for super::Device {
 
              unsafe {
                  self.raw
@@ -3092,7 +3271,7 @@ index 63fb313..d41c26b 100644
              }
              None => None,
          };
-@@ -1856,8 +2027,7 @@ impl crate::Device for super::Device {
+@@ -1856,8 +2039,7 @@ impl crate::Device for super::Device {
          }
 
          if let Some(sampler_buffer) = group.sampler_index_buffer {
@@ -3102,7 +3281,7 @@ index 63fb313..d41c26b 100644
          }
 
          self.counters.bind_groups.sub(1);
-@@ -2163,7 +2333,11 @@ impl crate::Device for super::Device {
+@@ -2163,7 +2345,11 @@ impl crate::Device for super::Device {
                  let mut stream = stream_desc.to_stream();
                  unsafe {
                      profiling::scope!("ID3D12Device2::CreatePipelineState");
@@ -3115,7 +3294,7 @@ index 63fb313..d41c26b 100644
                          crate::PipelineError::Linkage(shader_stages, err.to_string())
                      })?
                  }
-@@ -2171,7 +2345,11 @@ impl crate::Device for super::Device {
+@@ -2171,7 +2357,11 @@ impl crate::Device for super::Device {
                  unsafe {
                      // Safety: `stream_desc` entirely outlives the `desc`.
                      let desc = stream_desc.to_graphics_pipeline_descriptor();
@@ -3128,7 +3307,7 @@ index 63fb313..d41c26b 100644
                          crate::PipelineError::Linkage(shader_stages, err.to_string())
                      })?
                  }
-@@ -2208,6 +2386,7 @@ impl crate::Device for super::Device {
+@@ -2208,6 +2398,7 @@ impl crate::Device for super::Device {
 
          let pair = {
              profiling::scope!("ID3D12Device::CreateComputePipelineState");
@@ -3136,7 +3315,7 @@ index 63fb313..d41c26b 100644
              unsafe {
                  self.raw.CreateComputePipelineState(
                      &Direct3D12::D3D12_COMPUTE_PIPELINE_STATE_DESC {
-@@ -2346,7 +2525,7 @@ impl crate::Device for super::Device {
+@@ -2346,7 +2537,7 @@ impl crate::Device for super::Device {
 
          self.counters.fences.add(1);
 
@@ -3145,7 +3324,7 @@ index 63fb313..d41c26b 100644
      }
      unsafe fn destroy_fence(&self, _fence: super::Fence) {
          self.counters.fences.sub(1);
-@@ -2356,7 +2535,7 @@ impl crate::Device for super::Device {
+@@ -2356,7 +2547,7 @@ impl crate::Device for super::Device {
          &self,
          fence: &super::Fence,
      ) -> Result<crate::FenceValue, crate::DeviceError> {
@@ -3154,7 +3333,7 @@ index 63fb313..d41c26b 100644
      }
      unsafe fn wait(
          &self,
-@@ -2367,7 +2546,8 @@ impl crate::Device for super::Device {
+@@ -2367,7 +2558,8 @@ impl crate::Device for super::Device {
          let timeout = timeout.unwrap_or(Duration::MAX);
 
          // We first check if the fence has already reached the value we're waiting for.
@@ -3164,7 +3343,7 @@ index 63fb313..d41c26b 100644
          if fence_value >= value {
              return Ok(true);
          }
-@@ -2408,17 +2588,23 @@ impl crate::Device for super::Device {
+@@ -2408,17 +2600,23 @@ impl crate::Device for super::Device {
 
              log::trace!("Waiting for fence value {value} for {remaining_wait_duration:?}");
 
@@ -3192,7 +3371,7 @@ index 63fb313..d41c26b 100644
                  Foundation::WAIT_TIMEOUT => {
                      log::trace!("Wait timed out!");
                      break Ok(false);
-@@ -2429,7 +2615,10 @@ impl crate::Device for super::Device {
+@@ -2429,7 +2627,10 @@ impl crate::Device for super::Device {
                  }
              };
 
@@ -3204,7 +3383,7 @@ index 63fb313..d41c26b 100644
              log::trace!("Wait complete! Fence actual value: {fence_value}");
 
              if fence_value >= value {
-@@ -2689,3 +2878,110 @@ impl crate::Device for super::Device {
+@@ -2689,3 +2890,110 @@ impl crate::Device for super::Device {
          Ok(())
      }
  }
@@ -3382,7 +3561,7 @@ index fdb63bc..90f0874 100644
 +    }
 +}
 diff --git a/src/dx12/mod.rs b/src/dx12/mod.rs
-index 285d635..187ae05 100644
+index 285d635..43bc843 100644
 --- a/src/dx12/mod.rs
 +++ b/src/dx12/mod.rs
 @@ -92,7 +92,14 @@ mod suballocation;
@@ -3814,7 +3993,7 @@ index 285d635..187ae05 100644
  }
 
  unsafe impl Send for DeviceShared {}
-@@ -781,6 +1138,10 @@ pub struct Device {
+@@ -781,13 +1138,21 @@ pub struct Device {
      mem_allocator: Allocator,
      compiler_container: Arc<shader_compilation::CompilerContainer>,
      shader_cache: Mutex<ShaderCache>,
@@ -3825,7 +4004,19 @@ index 285d635..187ae05 100644
      counters: Arc<wgt::HalCounters>,
      limits: wgt::Limits,
  }
-@@ -802,14 +1163,223 @@ impl Drop for Device {
+
+ impl Drop for Device {
+     fn drop(&mut self) {
+-        self.rtv_pool.lock().free_handle(self.null_rtv_handle);
++        let retired = {
++            let mut pool = self.rtv_pool.lock();
++            pool.free_handle(self.null_rtv_handle)
++        };
++        drop(retired);
+         if self
+             .shared
+             .private_caps
+@@ -802,14 +1167,223 @@ impl Drop for Device {
  unsafe impl Send for Device {}
  unsafe impl Sync for Device {}
 
@@ -4049,7 +4240,7 @@ index 285d635..187ae05 100644
  }
 
  impl Queue {
-@@ -861,12 +1431,15 @@ unsafe impl Sync for Queue {}
+@@ -861,12 +1435,15 @@ unsafe impl Sync for Queue {}
  struct Temp {
      marker: Vec<u16>,
      barriers: Vec<Direct3D12::D3D12_RESOURCE_BARRIER>,
@@ -4065,7 +4256,7 @@ index 285d635..187ae05 100644
      }
  }
 
-@@ -991,8 +1564,25 @@ pub struct CommandEncoder {
+@@ -991,8 +1568,25 @@ pub struct CommandEncoder {
      intermediate_copy_bufs: Vec<Buffer>,
 
      null_rtv_handle: descriptor::Handle,
@@ -4093,7 +4284,7 @@ index 285d635..187ae05 100644
      pass: PassState,
      temp: Temp,
 
-@@ -1015,9 +1605,26 @@ impl fmt::Debug for CommandEncoder {
+@@ -1015,9 +1609,26 @@ impl fmt::Debug for CommandEncoder {
      }
  }
 
@@ -4121,7 +4312,7 @@ index 285d635..187ae05 100644
  }
 
  impl crate::DynCommandBuffer for CommandBuffer {}
-@@ -1060,6 +1667,13 @@ impl crate::BufferBinding<'_, Buffer> {
+@@ -1060,6 +1671,13 @@ impl crate::BufferBinding<'_, Buffer> {
      }
  }
 
@@ -4135,7 +4326,7 @@ index 285d635..187ae05 100644
  #[derive(Debug)]
  pub struct Texture {
      resource: Direct3D12::ID3D12Resource,
-@@ -1074,6 +1688,9 @@ pub struct Texture {
+@@ -1074,6 +1692,9 @@ pub struct Texture {
      /// importers wrapping one plane of a multi-plane DXGI resource as a
      /// single-plane wgpu texture.
      plane_slice_override: Option<u32>,
@@ -4145,7 +4336,7 @@ index 285d635..187ae05 100644
  }
 
  impl Texture {
-@@ -1120,6 +1737,28 @@ impl Texture {
+@@ -1120,6 +1741,28 @@ impl Texture {
      pub(super) fn plane_slice_override(&self) -> Option<u32> {
          self.plane_slice_override
      }
@@ -4174,7 +4365,7 @@ index 285d635..187ae05 100644
  }
 
  impl crate::DynTexture for Texture {}
-@@ -1209,6 +1848,8 @@ unsafe impl Sync for QuerySet {}
+@@ -1209,6 +1852,8 @@ unsafe impl Sync for QuerySet {}
  #[derive(Debug)]
  pub struct Fence {
      raw: Direct3D12::ID3D12Fence,
@@ -4183,7 +4374,7 @@ index 285d635..187ae05 100644
  }
 
  impl crate::DynFence for Fence {}
-@@ -1240,6 +1881,7 @@ enum DynamicBuffer {
+@@ -1240,6 +1885,7 @@ enum DynamicBuffer {
 
  #[derive(Debug)]
  struct SamplerIndexBuffer {
@@ -4191,7 +4382,7 @@ index 285d635..187ae05 100644
      buffer: Direct3D12::ID3D12Resource,
      allocation: suballocation::Allocation,
  }
-@@ -1247,7 +1889,7 @@ struct SamplerIndexBuffer {
+@@ -1247,7 +1893,7 @@ struct SamplerIndexBuffer {
  #[derive(Debug)]
  pub struct BindGroup {
      handle_views: Option<descriptor::DualHandle>,
@@ -4200,7 +4391,7 @@ index 285d635..187ae05 100644
      dynamic_buffers: Vec<DynamicBuffer>,
  }
 
-@@ -1466,6 +2108,47 @@ fn map_surface_color_space(
+@@ -1466,6 +2112,47 @@ fn map_surface_color_space(
      }
  }
 
@@ -4248,7 +4439,7 @@ index 285d635..187ae05 100644
  impl crate::Surface for Surface {
      type A = Api;
 
-@@ -1474,16 +2157,9 @@ impl crate::Surface for Surface {
+@@ -1474,16 +2161,9 @@ impl crate::Surface for Surface {
          device: &Device,
          config: &crate::SurfaceConfiguration,
      ) -> Result<(), crate::SurfaceError> {
@@ -4268,7 +4459,7 @@ index 285d635..187ae05 100644
 
          // While `configure`s contract ensures that no work on the GPU's main queues
          // are in flight, we still need to wait for the present queue to be idle.
-@@ -1500,7 +2176,17 @@ impl crate::Surface for Surface {
+@@ -1500,7 +2180,17 @@ impl crate::Surface for Surface {
          // For high latency extra buffers seems excessive, so go with a minimum of 3 and beyond that add 1.
          let swap_chain_buffer = (config.maximum_frame_latency + 1).min(16);
 
@@ -4287,7 +4478,7 @@ index 285d635..187ae05 100644
              //Note: this path doesn't properly re-initialize all of the things
              Some(sc) => {
                  let raw = unsafe { sc.release_resources() };
-@@ -1535,13 +2221,23 @@ impl crate::Surface for Surface {
+@@ -1535,13 +2225,23 @@ impl crate::Surface for Surface {
                      BufferUsage: Dxgi::DXGI_USAGE_RENDER_TARGET_OUTPUT,
                      BufferCount: swap_chain_buffer,
                      Scaling: Dxgi::DXGI_SCALING_STRETCH,
@@ -4312,7 +4503,7 @@ index 285d635..187ae05 100644
                          profiling::scope!("IDXGIFactory2::CreateSwapChainForComposition");
                          unsafe {
                              self.factory.CreateSwapChainForComposition(
-@@ -1555,19 +2251,24 @@ impl crate::Surface for Surface {
+@@ -1555,19 +2255,24 @@ impl crate::Surface for Surface {
                          profiling::scope!(
                              "IDXGIFactoryMedia::CreateSwapChainForCompositionSurfaceHandle"
                          );
@@ -4346,7 +4537,7 @@ index 285d635..187ae05 100644
                          profiling::scope!("IDXGIFactory2::CreateSwapChainForHwnd");
                          unsafe {
                              self.factory.CreateSwapChainForHwnd(
-@@ -1700,8 +2401,10 @@ impl crate::Surface for Surface {
+@@ -1700,8 +2405,10 @@ impl crate::Surface for Surface {
              waitable,
              acquired_count: 0,
              present_mode: config.present_mode,
@@ -4357,7 +4548,7 @@ index 285d635..187ae05 100644
          });
 
          Ok(())
-@@ -1755,6 +2458,7 @@ impl crate::Surface for Surface {
+@@ -1755,6 +2462,7 @@ impl crate::Surface for Surface {
                  sc.format.theoretical_memory_footprint(sc.size),
              ),
              plane_slice_override: None,
@@ -4365,7 +4556,7 @@ index 285d635..187ae05 100644
          };
          Ok(crate::AcquiredSurfaceTexture {
              texture,
-@@ -1768,6 +2472,34 @@ impl crate::Surface for Surface {
+@@ -1768,6 +2476,34 @@ impl crate::Surface for Surface {
      }
  }
 
@@ -4400,7 +4591,7 @@ index 285d635..187ae05 100644
  impl crate::Queue for Queue {
      type A = Api;
 
-@@ -1777,12 +2509,20 @@ impl crate::Queue for Queue {
+@@ -1777,12 +2513,20 @@ impl crate::Queue for Queue {
          _surface_textures: &[&Texture],
          (signal_fence, signal_value): (&Fence, crate::FenceValue),
      ) -> Result<(), crate::DeviceError> {
@@ -4425,7 +4616,7 @@ index 285d635..187ae05 100644
          // Drain caller-staged waits before ExecuteCommandLists so the
          // GPU queue blocks on each foreign signal before running our
          // command lists. D3D12 queue commands are FIFO - Wait calls
-@@ -1790,25 +2530,198 @@ impl crate::Queue for Queue {
+@@ -1790,25 +2534,198 @@ impl crate::Queue for Queue {
          {
              let mut waits = self.pending_waits.lock();
              for (fence, value) in waits.drain(..) {
@@ -4630,7 +4821,7 @@ index 285d635..187ae05 100644
              }
          }
 
-@@ -1838,9 +2751,24 @@ impl crate::Queue for Queue {
+@@ -1838,9 +2755,24 @@ impl crate::Queue for Queue {
          };
 
          profiling::scope!("IDXGISwapchain3::Present");
@@ -4658,7 +4849,7 @@ index 285d635..187ae05 100644
 
          Ok(())
      }
-@@ -1851,18 +2779,52 @@ impl crate::Queue for Queue {
+@@ -1851,18 +2783,52 @@ impl crate::Queue for Queue {
      }
 
      unsafe fn wait_for_idle(&self) -> Result<(), crate::DeviceError> {

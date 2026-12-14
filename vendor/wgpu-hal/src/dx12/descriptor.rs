@@ -257,7 +257,17 @@ impl CpuPool {
         Ok(handle)
     }
 
-    pub(super) fn free_handle(&mut self, handle: Handle) {
+    /// Rune: frees `handle` and returns any popped surplus trailing empty heaps (keeping a 1-heap
+    /// warm floor) so callers drop COM `ID3D12DescriptorHeap` handles strictly after releasing the
+    /// `CpuPool` mutex.
+    #[must_use = "drop retired heaps after releasing the CpuPool mutex"]
+    pub(super) fn free_handle(&mut self, handle: Handle) -> RetiredHeaps {
+        let mut retired = RetiredHeaps::default();
+        self.free_handle_into(handle, &mut retired);
+        retired
+    }
+
+    pub(super) fn free_handle_into(&mut self, handle: Handle, retired: &mut RetiredHeaps) {
         self.heaps[handle.heap_index].free_handle(handle.raw);
         self.available_heap_indices.insert(handle.heap_index);
         // Rune: pop surplus trailing empty heaps (keeping a 1-heap warm floor) so peak
@@ -265,7 +275,9 @@ impl CpuPool {
         let mut popped = false;
         while self.heaps.len() > 1 && self.heaps.last().is_some_and(FixedSizeHeap::is_empty) {
             let last = self.heaps.len() - 1;
-            self.heaps.pop();
+            if let Some(heap) = self.heaps.pop() {
+                retired.push(heap);
+            }
             self.available_heap_indices.remove(last);
             popped = true;
         }
@@ -275,6 +287,25 @@ impl CpuPool {
             if cap >= 8 && len.saturating_mul(4) <= cap {
                 self.heaps.shrink_to(len.saturating_mul(2).max(4));
             }
+        }
+    }
+}
+
+/// Rune: trailing empty descriptor heaps popped under `CpuPool`'s mutex so callers drop the
+/// underlying COM `ID3D12DescriptorHeap` handles outside the lock (zero heap allocation for 0 or 1
+/// retired heap).
+#[derive(Default)]
+pub(super) struct RetiredHeaps {
+    first: Option<FixedSizeHeap>,
+    rest: Vec<FixedSizeHeap>,
+}
+
+impl RetiredHeaps {
+    fn push(&mut self, heap: FixedSizeHeap) {
+        if self.first.is_none() {
+            self.first = Some(heap);
+        } else {
+            self.rest.push(heap);
         }
     }
 }

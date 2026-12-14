@@ -27,6 +27,9 @@ impl SharedRgbaLease {
     }
 
     fn acquire(rgba: &Arc<[u8]>) -> Self {
+        if !procwatch::gauges_enabled() {
+            return Self { key: 0 };
+        }
         let key = rgba.as_ptr() as usize;
         let mut map = Self::table().lock().unwrap_or_else(|e| e.into_inner());
         if let Some(entry) = map.get_mut(&key) {
@@ -45,12 +48,18 @@ impl SharedRgbaLease {
 
     #[cfg(test)]
     fn leased_bytes(&self) -> usize {
+        if self.key == 0 {
+            return 0;
+        }
         let map = Self::table().lock().unwrap_or_else(|e| e.into_inner());
         map.get(&self.key).map_or(0, |e| e._lease.bytes())
     }
 
     #[cfg(test)]
     pub(super) fn entry_for(rgba: &Arc<[u8]>) -> (usize, usize) {
+        if !procwatch::gauges_enabled() {
+            return (0, 0);
+        }
         let key = rgba.as_ptr() as usize;
         let map = Self::table().lock().unwrap_or_else(|e| e.into_inner());
         map.get(&key).map_or((0, 0), |e| (e.refs, e._lease.bytes()))
@@ -59,6 +68,9 @@ impl SharedRgbaLease {
 
 impl Drop for SharedRgbaLease {
     fn drop(&mut self) {
+        if !procwatch::gauges_enabled() || self.key == 0 {
+            return;
+        }
         let mut map = Self::table().lock().unwrap_or_else(|e| e.into_inner());
         if let Some(entry) = map.get_mut(&self.key) {
             entry.refs -= 1;
