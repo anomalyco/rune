@@ -190,8 +190,9 @@ impl Draw {
         }
     }
 
-    /// Transitions any draw state to `Draw::TerminalFailed`, destroying any live GPU device.
-    pub(super) fn enter_terminal_failed(&mut self) {
+    /// Transitions any draw state to `Draw::TerminalFailed`, unconfiguring any live WebGPU
+    /// surface and destroying the GPU device only when `destroy_device` is true.
+    pub(super) fn enter_terminal_failed(&mut self, destroy_device: bool) {
         let mut mode = self.mode();
         let release = mode
             .step(WebDrawEvent::TerminalLatch)
@@ -200,12 +201,18 @@ impl Draw {
         let old = std::mem::replace(self, Draw::TerminalFailed);
         if release {
             match old {
-                Draw::Gpu(side) => {
-                    side.gpu.device.destroy();
+                Draw::Gpu(mut side) => {
+                    let _ = super::gpu::unconfigure_surface(&mut side);
+                    if destroy_device {
+                        side.gpu.device.destroy();
+                    }
                     drop(side);
                 }
-                Draw::HandingOver(h) => {
-                    h.side.gpu.device.destroy();
+                Draw::HandingOver(mut h) => {
+                    let _ = super::gpu::unconfigure_surface(&mut h.side);
+                    if destroy_device {
+                        h.side.gpu.device.destroy();
+                    }
                     drop(h);
                 }
                 _ => {}

@@ -51,6 +51,8 @@ extern "C" {
     fn probe_webgpu_canvas_js(
         device: &JsValue,
         source_canvas: &web_sys::HtmlCanvasElement,
+        probe_width: u32,
+        probe_height: u32,
         srgb_blend: bool,
         transparent: bool,
     ) -> js_sys::Promise;
@@ -118,11 +120,13 @@ pub(super) fn unconfigure_webgpu_canvas(canvas: &web_sys::HtmlCanvasElement) {
     let _ = unconfigure_webgpu_canvas_js(canvas);
 }
 
-/// Probes WebGPU swapchain presentation on fresh detached `96 × 260` canvases before locking
-/// `source_canvas` to `"webgpu"`, returning the first passing [`super::web_math::WebGpuCanvasProfile`].
+/// Probes WebGPU swapchain presentation on fresh detached canvases sized to `probe_size` before
+/// locking `source_canvas` to `"webgpu"`, returning the first passing
+/// [`super::web_math::WebGpuCanvasProfile`].
 pub(super) async fn probe_webgpu_canvas(
     device: &wgpu::Device,
     source_canvas: &web_sys::HtmlCanvasElement,
+    probe_size: (u32, u32),
     srgb_blend: bool,
     transparent: bool,
 ) -> Result<super::web_math::WebGpuCanvasProfile, String> {
@@ -132,6 +136,8 @@ pub(super) async fn probe_webgpu_canvas(
     let res = wasm_bindgen_futures::JsFuture::from(probe_webgpu_canvas_js(
         js,
         source_canvas,
+        probe_size.0,
+        probe_size.1,
         srgb_blend,
         transparent,
     ))
