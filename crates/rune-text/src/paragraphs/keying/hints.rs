@@ -275,6 +275,10 @@ impl Keyed {
                 Some(
                     last_keyed
                         .and_then(|k| k.content.as_ref())
+                        .or_else(|| {
+                            last.and_then(|l| l.lazy.as_deref())
+                                .and_then(|lz| lz.content.as_whole_rc())
+                        })
                         .filter(|c| ***c == *content)
                         .cloned()
                         .unwrap_or_else(|| Rc::from(content)),
@@ -284,6 +288,7 @@ impl Keyed {
         let spans = (!layout_spans.is_empty()).then(|| {
             last_keyed
                 .and_then(|k| k.spans.as_ref())
+                .or_else(|| last.and_then(|l| l.lazy.as_deref()).map(|lz| &lz.spans))
                 .filter(|s| s.as_ref() == layout_spans)
                 .cloned()
                 .unwrap_or_else(|| Rc::from(layout_spans))
@@ -307,6 +312,44 @@ impl Keyed {
             cost_units: std::cell::Cell::new(0),
             tracked_bytes: std::cell::Cell::new(0),
         }
+    }
+
+    /// Selects the best unchanged layout snapshot matching `whole` for sharing `Rc<str>` /
+    /// `Rc<[Span]>`: prefers `last_paragraphs` when it carries `keyed` or `lazy`, else `prev`.
+    #[inline]
+    pub(in crate::paragraphs) fn snapshot_source<'a>(
+        last_paragraphs: Option<&'a ParagraphLayout>,
+        prev: Option<&'a ParagraphLayout>,
+        whole: u64,
+    ) -> Option<&'a ParagraphLayout> {
+        last_paragraphs
+            .filter(|o| o.whole == whole && (o.keyed.is_some() || o.lazy.is_some()))
+            .or_else(|| prev.filter(|p| p.whole == whole))
+    }
+
+    /// Returns a verified whole-document `Rc<str>` matching `content` from `keyed`,
+    /// `last_paragraphs.lazy`, or `prev.lazy` so pending resizes reuse the buffer directly
+    /// without running `LazyContent::splice_checked`.
+    #[inline]
+    pub(in crate::paragraphs) fn reuse_whole_rc<'a>(
+        keyed: Option<&'a Keyed>,
+        last_paragraphs: Option<&'a ParagraphLayout>,
+        prev: Option<&'a ParagraphLayout>,
+        whole: u64,
+        content: &str,
+    ) -> Option<&'a Rc<str>> {
+        keyed.and_then(|k| k.content.as_ref()).or_else(|| {
+            last_paragraphs
+                .filter(|o| o.whole == whole)
+                .and_then(|o| o.lazy.as_deref())
+                .and_then(|pl| pl.content.as_whole_rc())
+                .or_else(|| {
+                    prev.filter(|p| p.whole == whole)
+                        .and_then(|p| p.lazy.as_deref())
+                        .and_then(|pl| pl.content.as_whole_rc())
+                })
+                .filter(|c| ***c == *content)
+        })
     }
 
     #[inline]

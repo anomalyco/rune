@@ -747,8 +747,8 @@ impl TextSystem {
         let (stamped_epoch, final_primary_face) = fallback_retain::finish_build_epoch(self, epoch_start, primary_face, style);
         let (width, full_width) = (width_top2.max, full_width_top2.max);
         exact_int_y &= y < 16_777_216.0;
-        // Share layout spans across widths; omit full-doc `Rc<str>` copy when `TextEdit` rev hint is present.
-        let mut keyed = no_pills_or_blocks.then(|| Keyed::new(self.last_paragraphs.as_deref(), content, keyed_hint, &layout_spans, layout_disjoint, style_key, start_flow, width_top2, full_width_top2, exact_int_y));
+        // Share unchanged content/spans across widths and commits; omit full-doc `Rc<str>` copy when `TextEdit` rev hint is present.
+        let mut keyed = no_pills_or_blocks.then(|| Keyed::new(Keyed::snapshot_source(self.last_paragraphs.as_deref(), prev, whole), content, keyed_hint, &layout_spans, layout_disjoint, style_key, start_flow, width_top2, full_width_top2, exact_int_y));
         if let Some(k) = keyed.as_mut() {
             k.set_fallback_summary(final_primary_face, unclean_shaped);
             #[cfg(debug_assertions)]
@@ -758,29 +758,26 @@ impl TextSystem {
             }
         }
         let id = types::ParagraphLayoutId::next();
-        let lazy = (waiting > 0)
-            .then(|| {
-                ascii
-                    .take()
-                    .flatten()
-                    .or_else(|| self.ascii_line_with(style, scale, spec.wrap_anywhere, spec.element_features))
-            })
-            .flatten()
-            .map(|ascii| {
-            let t_new = tail_first_start.unwrap_or(content.len());
-            let lazy_content = if let (Some(p), Some(b)) = (prev, bounds)
+        let lazy_ascii = (waiting > 0)
+            .then(|| ascii.take().flatten().or_else(|| self.ascii_line_with(style, scale, spec.wrap_anywhere, spec.element_features)))
+            .flatten();
+        let lazy = lazy_ascii.map(|ascii| {
+            let lazy_content = if let Some(rc) = Keyed::reuse_whole_rc(keyed.as_ref(), self.last_paragraphs.as_deref(), prev, whole, content) {
+                lazy::LazyContent::whole(rc.clone())
+            } else if let (Some(p), Some(b)) = (prev, bounds)
                 && let (Some(pl), Some(pk)) = (p.lazy.as_deref(), p.keyed.as_ref())
             {
+                let t_new = tail_first_start.unwrap_or(content.len());
                 let t_old = if b.tail_start < p.paragraphs.len() { p.paragraphs[b.tail_start].start_byte() } else { pk.doc_len };
                 if at <= t_old && at <= t_new && t_new - at <= lazy::MAX_SPLICE_INSERT {
                     pl.content
                         .splice_checked(pk.doc_len, at, t_old, &content[at..t_new], content, b.certified)
-                        .unwrap_or_else(|| lazy::LazyContent::whole(keyed.as_ref().and_then(|k| k.content.clone()).unwrap_or_else(|| Rc::from(content))))
+                        .unwrap_or_else(|| lazy::LazyContent::whole(Rc::from(content)))
                 } else {
-                    lazy::LazyContent::whole(keyed.as_ref().and_then(|k| k.content.clone()).unwrap_or_else(|| Rc::from(content)))
+                    lazy::LazyContent::whole(Rc::from(content))
                 }
             } else {
-                lazy::LazyContent::whole(keyed.as_ref().and_then(|k| k.content.clone()).unwrap_or_else(|| Rc::from(content)))
+                lazy::LazyContent::whole(Rc::from(content))
             };
             Rc::new(Lazy {
                 content: lazy_content,
