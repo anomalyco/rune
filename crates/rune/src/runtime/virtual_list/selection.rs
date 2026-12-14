@@ -156,8 +156,8 @@ impl RuntimeCore {
                 let mut cur = i;
                 while let Some(p) = self.tree.nodes[cur].parent() {
                     if let Some(v) = self.commit.virtuals.get(self.tree.nodes[p].path.as_str()) {
-                        let row_key = self.tree.nodes[cur].key.clone()?;
-                        let row_index = v.index_of(&row_key)?;
+                        let row_key = self.tree.nodes[cur].key.as_deref()?;
+                        let row_index = v.index_of(row_key)?;
                         let row_path = &self.tree.nodes[cur].path;
                         let rel_path = if i == cur {
                             String::new()
@@ -166,7 +166,7 @@ impl RuntimeCore {
                         };
                         return Some(VirtualEnd {
                             list_path: self.tree.nodes[p].path.to_string(),
-                            row_key: row_key.to_string(),
+                            row_key: row_key.to_owned(),
                             row_index,
                             rel_path,
                             offset,

@@ -148,7 +148,7 @@ impl RuntimeCore {
             let before_dirty = self.commit.dirty;
             self.commit.dirty = false;
             match self.caret_row_tab(app, backward, &tab_ctx, &mut step_tx) {
-                FocusKeyOutcome::Handled | FocusKeyOutcome::FocusExited => {
+                FocusKeyOutcome::Local | FocusKeyOutcome::Handled | FocusKeyOutcome::FocusExited => {
                     let cb_dirty = self.commit.dirty;
                     self.commit.dirty |= before_dirty;
                     let after_is_input = self

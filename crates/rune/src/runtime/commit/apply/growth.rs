@@ -193,7 +193,11 @@ impl RuntimeCore {
                 }
                 true
             } else {
-                self.motion.grows.remove(&old);
+                if self.motion.grows.remove(&old).is_some_and(|g| g.h <= 0.01)
+                    && !stack.shut_exits.contains(&old)
+                {
+                    stack.shut_exits.push(old);
+                }
                 stack.closing.remove(&old);
                 if !stack.margins.is_empty() {
                     stack.margins.remove(&old);
@@ -239,6 +243,7 @@ impl RuntimeCore {
             let layout_h = nodes[j].target[3] - nodes[j].target[1];
             let mut h = layout_h;
             let was_closing = stack.closing.remove(&id).is_some();
+            if !stack.shut_exits.is_empty() { stack.shut_exits.retain(|&s| s != id); }
             let prev_margin = if stack.margins.is_empty() { None } else { stack.margins.get(&id).copied() };
             stack.tops.insert(id, nodes[j].target[1] - ctop);
             let streaming = nodes[j].streaming();

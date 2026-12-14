@@ -713,7 +713,7 @@ fn validation_and_unsupported_sites_honor_error_scopes() {
     let ptr = objc2::rc::Retained::as_ptr(&layer).cast_mut().cast();
     // SAFETY: `layer` is a live CAMetalLayer that outlives `surface`.
     #[allow(unsafe_code)]
-    let surface = unsafe { super::instance().create_surface_unsafe(wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(ptr)) }.unwrap();
+    let surface = unsafe { crate::create_metal_surface_from_layer(&super::instance(), ptr) }.unwrap();
     let s = device.push_error_scope(wgpu::ErrorFilter::Validation);
     surface.configure(&device, &wgpu::SurfaceConfiguration {
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,

@@ -39,9 +39,8 @@ fn an_occluded_surface_never_asks_wgpu_and_draws_once_visible() {
     // SAFETY: `layer` and `view` are live ObjC objects owned by this test; `view` outlives `layer`.
     let _: () = unsafe { msg_send![&*layer, setDelegate: &*view] };
     let instance = Gpu::instance();
-    let target = wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(Retained::as_ptr(&layer) as *mut std::ffi::c_void);
     // SAFETY: `layer` is a live `CAMetalLayer` that outlives `surface` in this test.
-    let surface = unsafe { instance.create_surface_unsafe(target) }.expect("a Metal layer surface");
+    let surface = unsafe { crate::gpu::create_metal_surface_from_layer(&instance, Retained::as_ptr(&layer).cast_mut().cast()) }.expect("a Metal layer surface");
     let gpu = match Gpu::try_new(instance, Some(&surface)) {
         Ok(gpu) => gpu,
         Err(error) => return eprintln!("skipped: {error}"),
@@ -110,9 +109,8 @@ fn a_presumed_shown_surface_gets_its_first_drawable_while_reported_covered() {
     // SAFETY: `layer` and `view` are live ObjC objects owned by this test; `view` outlives `layer`.
     let _: () = unsafe { msg_send![&*layer, setDelegate: &*view] };
     let instance = Gpu::instance();
-    let target = wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(Retained::as_ptr(&layer) as *mut std::ffi::c_void);
     // SAFETY: `layer` is a live `CAMetalLayer` that outlives `surface` in this test.
-    let surface = unsafe { instance.create_surface_unsafe(target) }.expect("a Metal layer surface");
+    let surface = unsafe { crate::gpu::create_metal_surface_from_layer(&instance, Retained::as_ptr(&layer).cast_mut().cast()) }.expect("a Metal layer surface");
     let gpu = match Gpu::try_new(instance, Some(&surface)) {
         Ok(gpu) => gpu,
         Err(error) => return eprintln!("skipped: {error}"),

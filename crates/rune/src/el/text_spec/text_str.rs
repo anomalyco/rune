@@ -354,7 +354,7 @@ impl From<&str> for TextStr {
         } else if s.len() <= INLINE_CAP {
             Self::Inline(InlineTextStr::from_short(s))
         } else {
-            Self::Owned(Box::from(s))
+            Self::Owned(crate::el::pool::alloc_exact_boxed_str(s))
         }
     }
 }
@@ -371,7 +371,7 @@ impl From<String> for TextStr {
             }
             Self::EMPTY
         } else if s.capacity() > s.len() {
-            let boxed: Box<str> = Box::from(s.as_str());
+            let boxed = crate::el::pool::alloc_exact_boxed_str(s.as_str());
             drop(crate::edit::Wiped(s));
             Self::Owned(boxed)
         } else {

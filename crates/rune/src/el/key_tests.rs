@@ -1,4 +1,21 @@
-use super::{El, col, el, row, text};
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::rc::Rc;
+
+#[cfg(target_pointer_width = "64")]
+use super::TextSpec;
+use super::{El, ElKey, TextStr, col, el, row, text};
+#[cfg(target_pointer_width = "64")]
+use crate::runtime::Node;
+use crate::runtime::NodeKey;
+use crate::tooling::test_alloc::allocs;
+use crate::{Cx, Env, Runtime};
+
+fn hash_val<T: Hash>(v: &T) -> u64 {
+    let mut h = DefaultHasher::new();
+    v.hash(&mut h);
+    h.finish()
+}
 
 #[test]
 fn unkeyed_elements_return_none() {
@@ -40,4 +57,152 @@ fn helper_can_inspect_key_before_mount() {
 
     let keyed = el().key(String::from("row-42"));
     assert_eq!(inspect(&keyed), Some("row-42"));
+}
+
+#[test]
+fn el_key_and_node_key_inline_boundaries_utf8_and_rc_sharing() {
+    assert_eq!(std::mem::size_of::<ElKey>(), std::mem::size_of::<Option<String>>());
+    assert_eq!(std::mem::size_of::<NodeKey>(), std::mem::size_of::<Option<Rc<str>>>());
+    #[cfg(target_pointer_width = "64")]
+    {
+        assert_eq!(std::mem::size_of::<El>(), 160);
+        assert_eq!(std::mem::size_of::<Node>(), 144);
+        assert_eq!(std::mem::size_of::<TextSpec>(), 112);
+        assert_eq!(std::mem::size_of::<TextStr>(), 24);
+        assert_eq!(std::mem::size_of::<ElKey>(), 24);
+        assert_eq!(std::mem::size_of::<NodeKey>(), 16);
+    }
+    #[cfg(target_pointer_width = "32")]
+    {
+        assert_eq!(std::mem::size_of::<TextStr>(), 12);
+        assert_eq!(std::mem::size_of::<ElKey>(), 12);
+        assert_eq!(std::mem::size_of::<NodeKey>(), 8);
+    }
+
+    // Absent `NONE` vs empty inline `Some("")`.
+    let none_key = NodeKey::NONE;
+    assert!(none_key.is_none());
+    assert!(!none_key.is_some());
+    assert!(!none_key.is_inline());
+    assert!(!none_key.is_shared());
+    assert_eq!(none_key.as_deref(), None);
+    assert_eq!(none_key.shared_heap_info(), None);
+    assert_eq!(hash_val(&none_key), hash_val(&Option::<&str>::None));
+    assert_eq!(format!("{none_key:?}"), "None");
+
+    // Inline boundary sweep: empty, 1 B, 14 B, 15 B (`NODE_KEY_INLINE_CAP` on 64-bit), 22 B, 23 B,
+    // and multi-byte UTF-8.
+    const S14: &str = "0123456789abcd";
+    const S15: &str = "0123456789abcde";
+    const S22: &str = "0123456789012345678901";
+    const S23: &str = "01234567890123456789012";
+    const UTF8_12: &str = "🦀🦀🦀";
+    const UTF8_14: &str = "ééééééé";
+    const UTF8_16: &str = "🦀🦀🦀🦀";
+    const UTF8_22: &str = "ééééééééééé";
+    const UTF8_24: &str = "éééééééééééé";
+    assert_eq!(S14.len(), 14);
+    assert_eq!(S15.len(), 15);
+    assert_eq!(S22.len(), 22);
+    assert_eq!(S23.len(), 23);
+    assert_eq!(UTF8_12.len(), 12);
+    assert_eq!(UTF8_14.len(), 14);
+    assert_eq!(UTF8_16.len(), 16);
+    assert_eq!(UTF8_22.len(), 22);
+    assert_eq!(UTF8_24.len(), 24);
+
+    let cases = [
+        "",
+        "a",
+        "row-49999",
+        S14,
+        S15,
+        S22,
+        S23,
+        UTF8_12,
+        UTF8_14,
+        UTF8_16,
+        UTF8_22,
+        UTF8_24,
+    ];
+    for &raw in &cases {
+        let before = allocs();
+        let e = el().key(raw);
+        let el_allocs = allocs() - before;
+        assert_eq!(e.key_ref(), Some(raw));
+        if raw.len() <= ElKey::INLINE_CAP {
+            assert_eq!(el_allocs, 0, "El::key({raw:?}) len={} must not allocate", raw.len());
+            assert!(e.key.is_inline(), "El::key({raw:?}) must stay inline");
+            assert_eq!(e.key.shared_str(), None, "inline ElKey must report shared_str() == None");
+        } else {
+            assert!(!e.key.is_inline(), "El::key({raw:?}) len={} must spill", raw.len());
+            assert_eq!(e.key.shared_str(), Some(raw));
+        }
+
+        let before = allocs();
+        let nk = NodeKey::from_str(raw);
+        let nk_allocs = allocs() - before;
+        assert!(nk.is_some());
+        assert!(!nk.is_none());
+        assert_eq!(nk.as_deref(), Some(raw));
+        assert_eq!(nk.clone(), nk);
+        assert_eq!(hash_val(&nk), hash_val(&Some(raw)));
+        assert_eq!(format!("{nk:?}"), format!("{:?}", Some(raw)));
+        assert_ne!(nk, NodeKey::NONE);
+        if raw.len() <= NodeKey::INLINE_CAP {
+            assert_eq!(nk_allocs, 0, "NodeKey::from_str({raw:?}) must not allocate");
+            assert!(nk.is_inline());
+            assert!(!nk.is_shared());
+            assert_eq!(nk.shared_heap_info(), None);
+        } else {
+            assert!(!nk.is_inline());
+            assert!(nk.is_shared());
+            assert_eq!(nk.shared_heap_info(), Some((1, raw)));
+        }
+
+        // Cross-representation equality: inline `NodeKey` equals `Shared(Rc<str>)` with same text.
+        let rc_nk = NodeKey::from_rc(Rc::from(raw));
+        assert_eq!(nk, rc_nk);
+        assert_eq!(hash_val(&nk), hash_val(&rc_nk));
+    }
+
+    // Long and short `Rc<str>` keys preserve pointer identity with zero heap allocations.
+    for raw in ["short-rc", "long-shared-rc-key-exceeding-twenty-two-bytes-easily"] {
+        let shared: Rc<str> = Rc::from(raw);
+        let before = allocs();
+        let e = el().key(Rc::clone(&shared));
+        let nk = e.key.to_node_key();
+        let nk_clone = nk.clone();
+        assert_eq!(allocs() - before, 0, "Rc<str> ElKey/NodeKey must allocate 0 bytes");
+        assert_eq!(e.key.shared_str(), Some(raw));
+        assert!(Rc::ptr_eq(&e.key.shared_rc().unwrap(), &shared));
+        assert!(Rc::ptr_eq(&nk.shared_rc().unwrap(), &shared));
+        assert!(Rc::ptr_eq(&nk_clone.shared_rc().unwrap(), &shared));
+        assert_eq!(nk.as_deref(), Some(raw));
+        assert_eq!(nk.shared_heap_info().unwrap().1, raw);
+    }
+
+    // End-to-end Runtime flatten keeps short keys inline on `Node::key`.
+    fn flatten_view(_: &(), _: &mut Cx<()>) -> El {
+        col()
+            .key("root")
+            .size(200.0, 200.0)
+            .child(el().key("row-49999").size(100.0, 20.0))
+            .child(el().key(UTF8_14).size(100.0, 20.0))
+            .child(el().key(S15).size(100.0, 20.0))
+            .child(el().key(S23).size(100.0, 20.0))
+    }
+
+    let mut rt = Runtime::new((), flatten_view, (200.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    for key in ["row-49999", UTF8_14, S15, S23] {
+        let node = rt
+            .tree
+            .nodes
+            .iter()
+            .find(|n| n.key.as_deref() == Some(key))
+            .expect("flattened keyed node");
+        assert_eq!(node.key.is_inline(), key.len() <= NodeKey::INLINE_CAP);
+        assert_eq!(node.key.is_shared(), key.len() > NodeKey::INLINE_CAP);
+    }
 }

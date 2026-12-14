@@ -258,3 +258,87 @@ fn duplicate_keys_capture_virtual_rows_and_portals() {
     assert_eq!(prt.duplicate_keys()[0].parent_path, "menu");
     assert_eq!(prt.duplicate_keys()[0].sibling_count, 2);
 }
+
+#[test]
+fn single_pass_unique_detects_duplicates_across_widths_and_matches_exact_repair() {
+    use super::{SeenHashes, clean, repair, unique};
+
+    // Leaf and single-child leaf trees short-circuit `clean` before touching TLS `SEEN_HASHES`.
+    assert!(clean(&el().key("leaf")));
+    assert!(clean(&col().key("wrap").child(el().key("only"))));
+
+    // Sweep sibling counts from 1 up to 10,000 (covering <= 8 inline path, table growth across
+    // multiple doublings, and generation-stamp reuse without clearing).
+    let mut scratch = Vec::new();
+    for count in [1usize, 2, 7, 8, 9, 16, 17, 64, 513, 2_048, 10_000] {
+        let unique_kids: Vec<El> = (0..count).map(|i| el().key(format!("item:{i}"))).collect();
+        assert!(
+            unique(&[], &unique_kids, &mut scratch),
+            "all {count} distinct keys must pass unique()"
+        );
+        let mut clean_tree = col().key("list").children(unique_kids);
+        assert!(clean(&clean_tree));
+        assert!(repair(&mut clean_tree).is_empty());
+
+        if count >= 2 {
+            // Place a duplicate at the tail colliding with an early key (and interleaved unkeyed
+            // siblings so index order differs from keyed count).
+            let dup_target = count / 3;
+            let mut dup_kids: Vec<El> = (0..count)
+                .map(|i| {
+                    if i == count - 1 {
+                        el().key(format!("item:{dup_target}"))
+                    } else if i % 11 == 0 && i != dup_target {
+                        el()
+                    } else {
+                        el().key(format!("item:{i}"))
+                    }
+                })
+                .collect();
+            assert!(
+                !unique(&[], &dup_kids, &mut scratch),
+                "duplicate among {count} siblings must fail unique()"
+            );
+            // Also verify split `shared` + `own` slices across the boundary.
+            let split = count / 2;
+            assert!(
+                !unique(&dup_kids[..split], &dup_kids[split..], &mut scratch),
+                "duplicate spanning shared/own slices at count={count} must fail unique()"
+            );
+            let mut dup_tree = col().key("list").children(std::mem::take(&mut dup_kids));
+            assert!(!clean(&dup_tree));
+            let found = repair(&mut dup_tree);
+            assert_eq!(found.len(), 1);
+            assert_eq!(found[0].key, format!("item:{dup_target}"));
+            assert_eq!(found[0].parent_path, "list");
+            assert_eq!(found[0].sibling_count, count);
+            assert_eq!(
+                dup_tree.children[count - 1].key.to_string_opt().as_deref(),
+                Some(format!("item:{dup_target}#dup1").as_str())
+            );
+            assert!(clean(&dup_tree));
+        }
+    }
+
+    // Direct `SeenHashes` table edge cases: hash-slot collisions (linear probing across wrapped
+    // table end) and `u32::MAX` stamp wraparound.
+    let mut table = SeenHashes {
+        slots: vec![(0, 0); 32],
+        stamp: u32::MAX - 1,
+    };
+    let s1 = table.begin();
+    assert_eq!(s1, u32::MAX);
+    let mut c1 = 0usize;
+    // All 16 hashes map to slot 31 (`slot_index == 31`) forcing wrap-around probing into 0..14.
+    for i in 0..16u64 {
+        let h = (i << 32) | (i ^ 31);
+        assert!(table.insert(s1, h, &mut c1));
+    }
+    // Exact duplicate hash must be rejected.
+    assert!(!table.insert(s1, (7u64 << 32) | (7u64 ^ 31), &mut c1));
+    // Next `begin()` wraps `u32::MAX -> 0 -> 1` and clears stale stamps cleanly.
+    let s2 = table.begin();
+    assert_eq!(s2, 1);
+    let mut c2 = 0usize;
+    assert!(table.insert(s2, (7u64 << 32) | (7u64 ^ 31), &mut c2));
+}

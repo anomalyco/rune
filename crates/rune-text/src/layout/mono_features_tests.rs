@@ -3,7 +3,7 @@
 
 use std::ops::Range;
 
-use parley::{Alignment, PositionedLayoutItem};
+use parley::Alignment;
 use rune_core::tok::TextStyle;
 
 use crate::*;
@@ -14,9 +14,7 @@ const PLEX: &[u8] = include_bytes!("../../../rune/assets/IBMPlexMono-Regular.ttf
 fn glyph_ids_in(layout: &parley::Layout<Ink>, range: Range<usize>) -> Vec<u32> {
     let mut ids = Vec::new();
     for line in layout.lines() {
-        for item in line.items() {
-            let PositionedLayoutItem::GlyphRun(gr) = item else { continue };
-            let run = gr.run();
+        for run in line.runs() {
             let r = run.text_range();
             if r.start < range.end && range.start < r.end {
                 for cluster in run.visual_clusters() {

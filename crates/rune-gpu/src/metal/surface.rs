@@ -89,6 +89,10 @@ pub(crate) struct MetalSurface {
     last_timeout: AtomicU8,
     wake_armed: AtomicBool,
     compact_wide_color: AtomicBool,
+    /// Set when `configure` deferred mutating `CAMetalLayer` (device loss or pending external
+    /// `MTLEvent` wait) so `get_current_texture` returns `Outdated` instead of `Good` with stale
+    /// dimensions or format until reconfiguration succeeds.
+    needs_reconfigure: AtomicBool,
 }
 
 impl Drop for MetalSurface {
@@ -100,6 +104,7 @@ impl Drop for MetalSurface {
         }
         self.last_timeout.store(TIMEOUT_NONE, Ordering::Relaxed);
         self.wake_armed.store(false, Ordering::Relaxed);
+        self.needs_reconfigure.store(false, Ordering::Relaxed);
         if let Some(cfg) = self.configured.get_mut().take() {
             cfg.shared.cancel_pace_wake(self.id);
         }
@@ -143,16 +148,7 @@ enum ResolvedColorSpace {
 /// `target` must hold a valid, non-null, live `CALayer`, AppKit `NSView`, or UIKit `UIView`
 /// handle for the duration of this call; AppKit and UIKit view targets must be created on the
 /// main thread.
-pub(super) unsafe fn create(target: wgpu::SurfaceTargetUnsafe) -> DispatchSurface {
-    // SAFETY: caller guarantees `target` holds a live layer or view (on the main thread for AppKit/UIKit views).
-    let layer = unsafe {
-        match target {
-            wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(layer) => Layer::from_ca_layer(std::ptr::NonNull::new(layer).expect("a CALayer")),
-            wgpu::SurfaceTargetUnsafe::RawHandle { raw_window_handle: wgpu::rwh::RawWindowHandle::AppKit(handle), .. } => Layer::from_ns_view(handle.ns_view),
-            wgpu::SurfaceTargetUnsafe::RawHandle { raw_window_handle: wgpu::rwh::RawWindowHandle::UiKit(handle), .. } => Layer::from_ui_view(handle.ui_view),
-            _ => panic!("RUNE_GPU_BACKEND=metal needs an AppKit or UIKit view or a CALayer"),
-        }
-    };
+fn from_raw_layer(layer: Layer) -> DispatchSurface {
     // SAFETY: `into_raw` hands over its retain of a CAMetalLayer.
     let layer = unsafe { Retained::from_raw(layer.into_raw().as_ptr().cast::<CAMetalLayer>()) }.expect("a CAMetalLayer");
     let id = NEXT_SURFACE_ID.fetch_add(1, Ordering::Relaxed);
@@ -168,7 +164,68 @@ pub(super) unsafe fn create(target: wgpu::SurfaceTargetUnsafe) -> DispatchSurfac
         last_timeout: AtomicU8::new(TIMEOUT_NONE),
         wake_armed: AtomicBool::new(false),
         compact_wide_color: AtomicBool::new(false),
+        needs_reconfigure: AtomicBool::new(false),
     })
+}
+
+pub(super) unsafe fn create(target: wgpu::SurfaceTargetUnsafe) -> DispatchSurface {
+    // SAFETY: caller guarantees `target` holds a live layer or view (on the main thread for AppKit/UIKit views).
+    let layer = unsafe {
+        match target {
+            #[cfg(feature = "wgpu-metal-fallback")]
+            wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(layer) => Layer::from_ca_layer(std::ptr::NonNull::new(layer).expect("a CALayer")),
+            wgpu::SurfaceTargetUnsafe::RawHandle { raw_window_handle: wgpu::rwh::RawWindowHandle::AppKit(handle), .. } => Layer::from_ns_view(handle.ns_view),
+            wgpu::SurfaceTargetUnsafe::RawHandle { raw_window_handle: wgpu::rwh::RawWindowHandle::UiKit(handle), .. } => Layer::from_ui_view(handle.ui_view),
+            _ => panic!("RUNE_GPU_BACKEND=metal needs an AppKit or UIKit view or a CALayer"),
+        }
+    };
+    from_raw_layer(layer)
+}
+
+/// One-shot `InstanceInterface` wrapper used by [`create_surface_from_layer`] to construct a
+/// `wgpu::Surface<'static>` directly from a `CALayer` pointer without `wgpu/metal`'s
+/// `SurfaceTargetUnsafe::CoreAnimationLayer` variant.
+struct CaLayerSurfaceFactory(std::ptr::NonNull<std::ffi::c_void>);
+send_sync!(CaLayerSurfaceFactory);
+super::shader::debug_stub!(CaLayerSurfaceFactory);
+
+impl InstanceInterface for CaLayerSurfaceFactory {
+    fn new(_: wgpu::InstanceDescriptor) -> Self {
+        unreachable!("CaLayerSurfaceFactory is only constructed directly")
+    }
+    unsafe fn create_surface(&self, _: wgpu::SurfaceTargetUnsafe) -> Result<DispatchSurface, wgpu::CreateSurfaceError> {
+        // SAFETY: `create_surface_from_layer` requires caller to pass a live `CALayer` pointer.
+        Ok(from_raw_layer(unsafe { Layer::from_ca_layer(self.0) }))
+    }
+    fn request_adapter(&self, _: &wgpu::RequestAdapterOptions<'_, '_>) -> std::pin::Pin<Box<dyn RequestAdapterFuture>> {
+        unreachable!("CaLayerSurfaceFactory only creates surfaces")
+    }
+    fn poll_all_devices(&self, _: bool) -> bool { true }
+    fn wgsl_language_features(&self) -> wgpu::WgslLanguageFeatures { wgpu::WgslLanguageFeatures::empty() }
+    fn enumerate_adapters(&self, _: wgpu::Backends) -> std::pin::Pin<Box<dyn EnumerateAdapterFuture>> {
+        unreachable!("CaLayerSurfaceFactory only creates surfaces")
+    }
+}
+
+/// Creates a native Metal `wgpu::Surface<'static>` directly from a non-null `CALayer` /
+/// `CAMetalLayer` pointer without requiring `wgpu/metal`.
+///
+/// # Safety
+///
+/// `layer` must be a valid, live `CALayer` / `CAMetalLayer` pointer that outlives the returned
+/// surface.
+pub(crate) unsafe fn create_surface_from_layer(layer: *mut std::ffi::c_void) -> Result<wgpu::Surface<'static>, String> {
+    let Some(ptr) = std::ptr::NonNull::new(layer) else {
+        return Err("null CAMetalLayer pointer".into());
+    };
+    let factory = wgpu::Instance::from_custom(CaLayerSurfaceFactory(ptr));
+    let dummy = wgpu::SurfaceTargetUnsafe::RawHandle {
+        raw_display_handle: None,
+        raw_window_handle: wgpu::rwh::RawWindowHandle::AppKit(wgpu::rwh::AppKitWindowHandle::new(ptr)),
+    };
+    // SAFETY: `CaLayerSurfaceFactory::create_surface` ignores `dummy` and forwards `ptr` to
+    // `Layer::from_ca_layer`, which the caller guarantees is a valid live `CALayer`.
+    unsafe { factory.create_surface_unsafe(dummy) }.map_err(|e| format!("create_surface_unsafe: {e}"))
 }
 
 impl MetalSurface {
@@ -194,6 +251,9 @@ impl MetalSurface {
     pub(super) fn set_frame_latency(&self, max_in_flight: u32) -> bool {
         let clamped = max_in_flight.clamp(1, 2) as usize;
         let _layer_guard = self.layer_lock.lock();
+        if self.needs_reconfigure.load(Ordering::Acquire) {
+            return false;
+        }
         let (shared, prev) = {
             let guard = self.configured.lock();
             let Some(cfg) = guard.as_ref() else {
@@ -333,8 +393,34 @@ impl SurfaceInterface for MetalSurface {
         // When explicitly tagging the layer (`Srgb`, `DisplayP3`, `Extended*`, `Bt2100*`), save
         // the pre-override `colorspace` so returning to `Auto` restores it cleanly.
         let max_in_flight = config.desired_maximum_frame_latency.clamp(1, 2) as usize;
-        let prev_configured = {
+        let (prev_shared, prev_configured) = 'configure: {
             let _layer_guard = self.layer_lock.lock();
+            if device.shared.is_lost() {
+                let prev_shared = self.configured.lock().as_ref().map(|c| c.shared.clone());
+                if let Some(p) = &prev_shared {
+                    p.cancel_pace_wake(self.id);
+                }
+                self.needs_reconfigure.store(true, Ordering::Release);
+                break 'configure (prev_shared, None);
+            }
+            let prev_shared = self.configured.lock().as_ref().map(|c| c.shared.clone());
+            if let Some(prev) = &prev_shared {
+                prev.cancel_pace_wake(self.id);
+                match prev.drain_surface(self.id) {
+                    super::submit::DrainOutcome::Drained => {}
+                    super::submit::DrainOutcome::DeviceLost
+                        if !Arc::ptr_eq(prev, &device.shared) => {}
+                    super::submit::DrainOutcome::DeviceLost => {
+                        let old = self.configured.lock().take();
+                        self.needs_reconfigure.store(true, Ordering::Release);
+                        break 'configure (prev_shared, old);
+                    }
+                    super::submit::DrainOutcome::ExternalWait => {
+                        self.needs_reconfigure.store(true, Ordering::Release);
+                        break 'configure (prev_shared, None);
+                    }
+                }
+            }
             let current_colorspace = layer.colorspace();
             let (target_space, wants_edr, prev_configured) = {
                 let mut guard = self.configured.lock();
@@ -366,6 +452,7 @@ impl SurfaceInterface for MetalSurface {
             }
             self.last_timeout.store(TIMEOUT_NONE, Ordering::Relaxed);
             self.wake_armed.store(false, Ordering::Release);
+            self.needs_reconfigure.store(false, Ordering::Release);
 
             layer.setDevice(Some(&device.shared.device));
             layer.setPixelFormat(mtl_format);
@@ -392,12 +479,10 @@ impl SurfaceInterface for MetalSurface {
                 layer.setAllowsNextDrawableTimeout(true);
                 layer.setDisplaySyncEnabled(!matches!(config.present_mode, wgpu::PresentMode::Immediate | wgpu::PresentMode::AutoNoVsync));
             }
-            prev_configured
+            (prev_shared, prev_configured)
         };
-        if let Some(prev) = prev_configured {
-            prev.shared.cancel_pace_wake(self.id);
-            drop(prev);
-        }
+        drop(prev_configured);
+        drop(prev_shared);
     }
 
     fn get_current_texture(&self) -> (Option<DispatchTexture>, wgpu::SurfaceStatus, DispatchSurfaceOutputDetail) {
@@ -417,6 +502,10 @@ impl SurfaceInterface for MetalSurface {
             )
         };
         let layer_guard = self.layer_lock.lock();
+        if self.needs_reconfigure.load(Ordering::Acquire) {
+            drop(layer_guard);
+            return none(wgpu::SurfaceStatus::Outdated, None);
+        }
         let (shared, format, usage, max_in_flight) = match self.configured.lock().as_ref() {
             Some(cfg) => (Some(cfg.shared.clone()), cfg.format, cfg.usage, cfg.max_in_flight),
             None => (None, wgpu::TextureFormat::Bgra8Unorm, wgpu::TextureUsages::RENDER_ATTACHMENT, IN_FLIGHT),

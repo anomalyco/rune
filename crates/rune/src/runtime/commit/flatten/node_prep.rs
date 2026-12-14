@@ -6,14 +6,14 @@ use super::*;
 pub(super) fn resolve_path_and_id(
     path_buf: &str,
     memo_ctx: &mut memo_reuse::MemoFlattenCtx<'_>,
-) -> (types::NodePath, NodeId) {
+) -> (types::NodePath, NodeId, Option<usize>) {
     let old_limit = memo_ctx.old_present_len.min(memo_ctx.old_nodes.len());
     if memo_ctx.committing && memo_ctx.old_cursor < old_limit {
         let oi = memo_ctx.old_cursor;
         let old = &memo_ctx.old_nodes[oi];
         if !path_buf.is_empty() && !old.is_moved_stub() && old.path == path_buf {
             memo_ctx.old_cursor = oi + 1;
-            return (old.path.clone(), old.id);
+            return (old.path.clone(), old.id, Some(oi));
         }
     }
     resolve_path_and_id_miss_cold(path_buf, memo_ctx, old_limit)
@@ -25,22 +25,26 @@ fn resolve_path_and_id_miss_cold(
     path_buf: &str,
     memo_ctx: &mut memo_reuse::MemoFlattenCtx<'_>,
     old_limit: usize,
-) -> (types::NodePath, NodeId) {
+) -> (types::NodePath, NodeId, Option<usize>) {
     if let Some((existing, &id)) = memo_ctx.path_ids.get_key_value(path_buf) {
+        let mut old_idx = None;
         if memo_ctx.committing
             && let Some(&oi) = memo_ctx.old_node_index.get(&id)
             && oi < old_limit
             && memo_ctx.old_nodes[oi].id == id
         {
             memo_ctx.old_cursor = oi + 1;
+            if !memo_ctx.old_nodes[oi].is_moved_stub() {
+                old_idx = Some(oi);
+            }
         }
-        return (existing.clone(), id);
+        return (existing.clone(), id, old_idx);
     }
     let path = types::NodePath::from(path_buf);
     let id = NodeId(*memo_ctx.next_id);
     *memo_ctx.next_id += 1;
     memo_ctx.path_ids.insert(path.clone(), id);
-    (path, id)
+    (path, id, None)
 }
 
 /// Text, an icon, and a text field's placeholder, caret and selection that weren't given a

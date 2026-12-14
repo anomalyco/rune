@@ -236,6 +236,7 @@ impl Measurement<'_> {
         let anchor_offset = (!held && !pinned && !v.passed()).then_some(offset);
         let spliced = if !same
             && appended.is_none()
+            && (!el.cold.virtual_rows_append_only || prefix_invariant)
             && v.grid_cols == 0
             && !v.keys.is_empty()
             && let Some(rows) = source

@@ -427,6 +427,41 @@ impl SlruPlan {
     }
 }
 
+#[derive(Default)]
+struct ProbTracker {
+    has: bool,
+    oldest: u32,
+    bytes: u64,
+}
+
+impl ProbTracker {
+    #[inline]
+    fn record<T>(&mut self, e: &Entry<T>, g: u32) {
+        if !e.is_promoted() {
+            if !self.has || g.wrapping_sub(e.used) > g.wrapping_sub(self.oldest) {
+                self.has = true;
+                self.oldest = e.used;
+            }
+            self.bytes = self.bytes.saturating_add(e.cost as u64);
+        }
+    }
+
+    #[inline]
+    fn sync<T>(self, cache: &mut Cache<T>) {
+        cache.sync_prob_scan(self.has, self.oldest, self.bytes);
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static STALE_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn take_stale_scans() -> usize {
+    STALE_SCANS.with(|c| c.replace(0))
+}
+
 /// Drops what `cache` hasn't used in the current commit (`age >= 1`) once stale entries plus
 /// hashbrown `map_bytes()` outgrow `budget` bytes, using 2-segment scan-resistant SLRU while
 /// preserving entries pinned live by mounted nodes (`CachePinned::is_pinned`).
@@ -437,6 +472,9 @@ pub(super) fn evict_to<T: CachePinned + CacheValue>(cache: &mut Cache<T>, g: u32
     }
     shrink_oversized_map(cache, budget);
     let entry_budget = budget.saturating_sub(cache.map_bytes());
+    if cache.total_bytes().saturating_sub(cache.used_gen_bytes(g)) <= entry_budget as u64 {
+        return;
+    }
     let mut stale_bytes = 0usize;
     for e in cache.values() {
         if e.used == g || e.value.is_pinned() {
@@ -461,21 +499,15 @@ pub(super) fn evict_to<T: CachePinned + CacheValue>(cache: &mut Cache<T>, g: u32
         }
     }
     let mut plan = SlruPlan::build(&mut prot, &mut prob, entry_budget, None);
-    let mut has_prob = false;
+    let mut pt = ProbTracker::default();
     cache.retain(|_, e| {
-        if e.used == g || e.value.is_pinned() {
-            if !e.is_promoted() {
-                has_prob = true;
-            }
-            return true;
-        }
-        let keep = plan.keep(e, g.wrapping_sub(e.used));
-        if keep && !e.is_promoted() {
-            has_prob = true;
+        let keep = e.used == g || e.value.is_pinned() || plan.keep(e, g.wrapping_sub(e.used));
+        if keep {
+            pt.record(e, g);
         }
         keep
     });
-    cache.set_probationary(has_prob);
+    pt.sync(cache);
     shrink_oversized_map(cache, budget);
 }
 
@@ -488,20 +520,24 @@ struct StaleScan {
     has_over_age: bool,
     stale_bytes: usize,
     prob_stale_bytes: usize,
-    has_prob: bool,
+    prob: ProbTracker,
 }
 
 fn scan_stale<T: CachePinned>(cache: &Cache<T>, g: u32, max_age: Option<u32>) -> StaleScan {
+    #[cfg(test)]
+    if cache.len() > 0 {
+        STALE_SCANS.with(|c| c.set(c.get() + 1));
+    }
     let mut out = StaleScan {
         has_over_age: false,
         stale_bytes: 0,
         prob_stale_bytes: 0,
-        has_prob: false,
+        prob: ProbTracker::default(),
     };
     for e in cache.values() {
         let promoted = e.is_promoted();
         if !promoted {
-            out.has_prob = true;
+            out.prob.record(e, g);
         }
         if e.used == g || e.value.is_pinned() {
             continue;
@@ -577,10 +613,35 @@ pub(super) fn evict_shared_slru(
     let map_bytes = layouts.map_bytes().saturating_add(paragraphs.map_bytes());
     let entry_budget = budget.saturating_sub(map_bytes);
     let prob_cap = PROB_STALE_BYTES.min(entry_budget);
+    // O(1) fast-out when no entry in either cache can possibly be over-age or exceed the stale or
+    // probationary budgets (`used_gen_bytes(g)` is a sound lower bound on current-commit bytes;
+    // `oldest_prob_gen` and `prob_bytes` are conservative upper bounds on probationary age/bytes).
+    if max_age.is_none() {
+        let total_entries = layouts.total_bytes().saturating_add(paragraphs.total_bytes());
+        let cur_entries = layouts
+            .used_gen_bytes(g)
+            .saturating_add(paragraphs.used_gen_bytes(g));
+        let max_stale = total_entries.saturating_sub(cur_entries);
+        let l_prob_ok = !layouts.has_probationary()
+            || g.wrapping_sub(layouts.oldest_prob_gen()) <= PROB_MAX_AGE_COMMITS;
+        let p_prob_ok = !paragraphs.has_probationary()
+            || g.wrapping_sub(paragraphs.oldest_prob_gen()) <= PROB_MAX_AGE_COMMITS;
+        let max_prob_stale = layouts
+            .prob_bytes()
+            .saturating_add(paragraphs.prob_bytes())
+            .min(max_stale);
+        if l_prob_ok
+            && p_prob_ok
+            && max_stale <= entry_budget as u64
+            && max_prob_stale <= prob_cap as u64
+        {
+            return;
+        }
+    }
     let l_scan = scan_stale(layouts, g, max_age);
     let p_scan = scan_stale(paragraphs, g, max_age);
-    layouts.set_probationary(l_scan.has_prob);
-    paragraphs.set_probationary(p_scan.has_prob);
+    l_scan.prob.sync(layouts);
+    p_scan.prob.sync(paragraphs);
     let has_over_age = l_scan.has_over_age || p_scan.has_over_age;
     let stale_bytes = l_scan.stale_bytes.saturating_add(p_scan.stale_bytes);
     let prob_stale_bytes = l_scan
@@ -589,74 +650,26 @@ pub(super) fn evict_shared_slru(
     if !has_over_age && stale_bytes <= entry_budget && prob_stale_bytes <= prob_cap {
         return;
     }
-    if stale_bytes <= entry_budget && prob_stale_bytes <= prob_cap {
-        let mut evicted_shapes: Vec<u64> = Vec::new();
-        let mut layouts_still_prob = false;
-        layouts.retain_evicting(shapes, layout_ids, recycle, |_, e| {
-            let keep = e.used == g
-                || e.value.is_pinned()
-                || !is_over_age(e, g.wrapping_sub(e.used), max_age);
-            if keep {
-                if !e.is_promoted() {
-                    layouts_still_prob = true;
-                }
-            } else if recycle && e.shape != 0 {
-                evicted_shapes.push(e.shape);
-            }
-            keep
-        });
-        if recycle {
-            layouts.record_ghost_shapes(&evicted_shapes);
-        }
-        layouts.set_probationary(layouts_still_prob);
-        let mut evicted_para_shapes: Vec<u64> = Vec::new();
-        let mut paragraphs_still_prob = false;
-        paragraphs.retain_evicting(layouts, layout_ids, recycle, |_, e| {
-            let keep = e.used == g
-                || e.value.is_pinned()
-                || !is_over_age(e, g.wrapping_sub(e.used), max_age);
-            if keep {
-                if !e.is_promoted() {
-                    paragraphs_still_prob = true;
-                }
-            } else if recycle && e.shape != 0 {
-                evicted_para_shapes.push(e.shape);
-            }
-            keep
-        });
-        if recycle {
-            paragraphs.record_ghost_shapes(&evicted_para_shapes);
-        }
-        paragraphs.set_probationary(paragraphs_still_prob);
-        shrink_oversized_shared(layouts, paragraphs, budget);
-        return;
-    }
-    let mut prot = Vec::new();
-    let mut prob = Vec::new();
-    collect_slru_items(layouts, g, max_age, &mut prot, &mut prob);
-    collect_slru_items(paragraphs, g, max_age, &mut prot, &mut prob);
-    let mut plan = SlruPlan::build(&mut prot, &mut prob, entry_budget, Some(prob_cap));
+    let mut plan = if stale_bytes <= entry_budget && prob_stale_bytes <= prob_cap {
+        None
+    } else {
+        let mut prot = Vec::new();
+        let mut prob = Vec::new();
+        collect_slru_items(layouts, g, max_age, &mut prot, &mut prob);
+        collect_slru_items(paragraphs, g, max_age, &mut prot, &mut prob);
+        Some(SlruPlan::build(&mut prot, &mut prob, entry_budget, Some(prob_cap)))
+    };
     let mut evicted_shapes: Vec<u64> = Vec::new();
-    let mut layouts_still_prob = false;
+    let mut l_prob = ProbTracker::default();
     layouts.retain_evicting(shapes, layout_ids, recycle, |_, e| {
-        if e.used == g || e.value.is_pinned() {
-            if !e.is_promoted() {
-                layouts_still_prob = true;
-            }
-            return true;
-        }
-        let age = g.wrapping_sub(e.used);
-        if is_over_age(e, age, max_age) {
-            if recycle && e.shape != 0 {
-                evicted_shapes.push(e.shape);
-            }
-            return false;
-        }
-        let keep = plan.keep(e, age);
+        let keep = if e.used == g || e.value.is_pinned() {
+            true
+        } else {
+            let age = g.wrapping_sub(e.used);
+            !is_over_age(e, age, max_age) && plan.as_mut().is_none_or(|p| p.keep(e, age))
+        };
         if keep {
-            if !e.is_promoted() {
-                layouts_still_prob = true;
-            }
+            l_prob.record(e, g);
         } else if recycle && e.shape != 0 {
             evicted_shapes.push(e.shape);
         }
@@ -665,28 +678,18 @@ pub(super) fn evict_shared_slru(
     if recycle {
         layouts.record_ghost_shapes(&evicted_shapes);
     }
-    layouts.set_probationary(layouts_still_prob);
+    l_prob.sync(layouts);
     let mut evicted_para_shapes: Vec<u64> = Vec::new();
-    let mut paragraphs_still_prob = false;
+    let mut p_prob = ProbTracker::default();
     paragraphs.retain_evicting(layouts, layout_ids, recycle, |_, e| {
-        if e.used == g || e.value.is_pinned() {
-            if !e.is_promoted() {
-                paragraphs_still_prob = true;
-            }
-            return true;
-        }
-        let age = g.wrapping_sub(e.used);
-        if is_over_age(e, age, max_age) {
-            if recycle && e.shape != 0 {
-                evicted_para_shapes.push(e.shape);
-            }
-            return false;
-        }
-        let keep = plan.keep(e, age);
+        let keep = if e.used == g || e.value.is_pinned() {
+            true
+        } else {
+            let age = g.wrapping_sub(e.used);
+            !is_over_age(e, age, max_age) && plan.as_mut().is_none_or(|p| p.keep(e, age))
+        };
         if keep {
-            if !e.is_promoted() {
-                paragraphs_still_prob = true;
-            }
+            p_prob.record(e, g);
         } else if recycle && e.shape != 0 {
             evicted_para_shapes.push(e.shape);
         }
@@ -695,7 +698,7 @@ pub(super) fn evict_shared_slru(
     if recycle {
         paragraphs.record_ghost_shapes(&evicted_para_shapes);
     }
-    paragraphs.set_probationary(paragraphs_still_prob);
+    p_prob.sync(paragraphs);
     shrink_oversized_shared(layouts, paragraphs, budget);
 }
 
@@ -731,55 +734,41 @@ pub(super) fn evict_stale_to<T: CacheValue>(
     if !has_over_age && stale_bytes <= entry_budget {
         return;
     }
-    if stale_bytes <= entry_budget {
-        let mut has_prob = false;
-        cache.retain(|_, e| {
-            let keep = keep_always(e) || g.wrapping_sub(e.used) < max_age;
-            if keep && !e.is_promoted() {
-                has_prob = true;
+    let mut plan = if stale_bytes <= entry_budget {
+        None
+    } else {
+        let mut prot = Vec::new();
+        let mut prob = Vec::new();
+        for e in cache.values() {
+            if keep_always(e) {
+                continue;
             }
-            keep
-        });
-        cache.set_probationary(has_prob);
-        shrink_oversized_map(cache, budget);
-        return;
-    }
-    let mut prot = Vec::new();
-    let mut prob = Vec::new();
-    for e in cache.values() {
-        if keep_always(e) {
-            continue;
+            let age = g.wrapping_sub(e.used);
+            if age >= max_age {
+                continue;
+            }
+            if e.is_promoted() {
+                prot.push((age, e.cost as usize));
+            } else {
+                prob.push((age, e.cost as usize));
+            }
         }
-        let age = g.wrapping_sub(e.used);
-        if age >= max_age {
-            continue;
-        }
-        if e.is_promoted() {
-            prot.push((age, e.cost as usize));
-        } else {
-            prob.push((age, e.cost as usize));
-        }
-    }
-    let mut plan = SlruPlan::build(&mut prot, &mut prob, entry_budget, None);
-    let mut has_prob = false;
+        Some(SlruPlan::build(&mut prot, &mut prob, entry_budget, None))
+    };
+    let mut pt = ProbTracker::default();
     cache.retain(|_, e| {
-        if keep_always(e) {
-            if !e.is_promoted() {
-                has_prob = true;
-            }
-            return true;
-        }
-        let age = g.wrapping_sub(e.used);
-        if age >= max_age {
-            return false;
-        }
-        let keep = plan.keep(e, age);
-        if keep && !e.is_promoted() {
-            has_prob = true;
+        let keep = if keep_always(e) {
+            true
+        } else {
+            let age = g.wrapping_sub(e.used);
+            age < max_age && plan.as_mut().is_none_or(|p| p.keep(e, age))
+        };
+        if keep {
+            pt.record(e, g);
         }
         keep
     });
-    cache.set_probationary(has_prob);
+    pt.sync(cache);
     shrink_oversized_map(cache, budget);
 }
 

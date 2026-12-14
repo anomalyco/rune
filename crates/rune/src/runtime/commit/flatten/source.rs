@@ -288,7 +288,7 @@ pub(super) struct ColdMeta {
 }
 
 pub(super) type FinishedWork<S, C, K> = (
-    Option<Rc<str>>,
+    types::NodeKey,
     crate::cold::Cold<crate::el::Handlers>,
     Option<crate::cold::SharedBox<TextSpec>>,
     Visual,
@@ -476,7 +476,7 @@ impl FlattenEl for El {
     #[inline(always)] fn text_and_vis_mut<'a>(&'a mut self, _: &'a mut ()) -> (&'a mut Option<crate::cold::SharedBox<TextSpec>>, &'a mut Visual) { (&mut self.text, &mut self.vis) }
     #[inline(always)] fn style_mut_and_vis<'a>(&'a mut self, _: &'a mut ()) -> (&'a mut CompactStyle, &'a Visual) { (&mut self.style, &self.vis) }
     #[inline(always)] fn finish(mut self, _: ()) -> FinishedWork<Self::Style, Self::Cold, Self::Children> {
-        let key = self.key.take_rc();
+        let key = self.key.take_node_key();
         let handlers = std::mem::take(&mut self.handlers);
         let text = self.text.take();
         let vis = std::mem::take(&mut self.vis);
@@ -546,7 +546,7 @@ impl<'e> FlattenEl for &'e El {
     #[inline(always)] fn text_and_vis_mut<'a>(&'a mut self, s: &'a mut RefScratch<'e>) -> (&'a mut Option<crate::cold::SharedBox<TextSpec>>, &'a mut Visual) { (&mut s.text, &mut s.vis) }
     #[inline(always)] fn style_mut_and_vis<'a>(&'a mut self, s: &'a mut RefScratch<'e>) -> (&'a mut CompactStyle, &'a Visual) { (s.style.to_mut(), &s.vis) }
     #[inline(always)] fn finish(self, s: RefScratch<'e>) -> FinishedWork<Self::Style, Self::Cold, Self::Children> {
-        (self.key.clone_rc(), self.handlers.clone(), s.text, s.vis, self.cold.get(), s.style, self)
+        (self.key.to_node_key(), self.handlers.clone(), s.text, s.vis, self.cold.get(), s.style, self)
     }
     #[inline(always)] fn cold_is_empty(cold: &Self::Cold) -> bool { cold.is_none() }
     #[inline(always)] fn pack_cold(cold: Self::Cold, meta: ColdMeta) -> crate::cold::Cold<NodeCold> { pack_cold_ref(cold, meta) }

@@ -1,5 +1,5 @@
 diff --git a/Cargo.toml b/Cargo.toml
-index 4bfded8..808ee0a 100644
+index 4bfded8..19c3978 100644
 --- a/Cargo.toml
 +++ b/Cargo.toml
 @@ -303,6 +303,7 @@ features = [
@@ -105,7 +105,14 @@ index 4bfded8..808ee0a 100644
      "NSAppearance",
      "NSApplication",
      "NSBitmapImageRep",
-@@ -490,25 +519,41 @@ features = [
+@@ -484,31 +513,48 @@ features = [
+     "NSScreen",
+     "NSTextInputClient",
+     "NSTextInputContext",
++    "NSTrackingArea",
+     "NSView",
+     "NSWindow",
+     "NSWindowScripting",
      "NSWindowTabGroup",
  ]
  
@@ -152,7 +159,7 @@ index 4bfded8..808ee0a 100644
      "NSValue",
  ]
  
-@@ -523,31 +568,28 @@ version = "0.4.1"
+@@ -523,31 +569,28 @@ version = "0.4.1"
  version = "1.7.1"
  
  [target.'cfg(target_os = "windows")'.dependencies.windows-sys]
@@ -8757,10 +8764,10 @@ index 0000000..dcb6330
 +    }
 +}
 diff --git a/src/platform_impl/macos/view.rs b/src/platform_impl/macos/view.rs
-index c7ca5bc..d070417 100644
+index c7ca5bc..03a9326 100644
 --- a/src/platform_impl/macos/view.rs
 +++ b/src/platform_impl/macos/view.rs
-@@ -3,16 +3,17 @@ use std::cell::{Cell, RefCell};
+@@ -3,16 +3,18 @@ use std::cell::{Cell, RefCell};
  use std::collections::{HashMap, VecDeque};
  use std::ptr;
  
@@ -8768,12 +8775,13 @@ index c7ca5bc..d070417 100644
 +use objc2::rc::{Retained, Weak};
  use objc2::runtime::{AnyObject, Sel};
 -use objc2::{declare_class, msg_send_id, mutability, sel, ClassType, DeclaredClass};
-+use objc2::{define_class, msg_send, sel, DefinedClass, MainThreadMarker, MainThreadOnly, Message};
++use objc2::{define_class, msg_send, sel, AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, Message};
  use objc2_app_kit::{
 -    NSApplication, NSCursor, NSEvent, NSEventPhase, NSResponder, NSTextInputClient,
 -    NSTrackingRectTag, NSView, NSViewFrameDidChangeNotification,
 +    NSApplication, NSCursor, NSEvent, NSEventPhase, NSEventType, NSResponder, NSTextInputClient,
-+    NSTextInputContext, NSTrackingRectTag, NSView, NSViewFrameDidChangeNotification,
++    NSTextInputContext, NSTrackingArea, NSTrackingAreaOptions, NSTrackingRectTag, NSView,
++    NSViewFrameDidChangeNotification,
 +    NSWindowStyleMask,
  };
  use objc2_foundation::{
@@ -8784,7 +8792,7 @@ index c7ca5bc..d070417 100644
      NSPoint, NSRange, NSRect, NSSize, NSString, NSUInteger,
  };
  
-@@ -24,13 +25,15 @@ use super::event::{
+@@ -24,13 +26,15 @@ use super::event::{
  };
  use super::window::WinitWindow;
  use super::DEVICE_ID;
@@ -8801,7 +8809,7 @@ index c7ca5bc..d070417 100644
  
  #[derive(Debug)]
  struct CursorState {
-@@ -44,23 +47,6 @@ impl Default for CursorState {
+@@ -44,23 +48,6 @@ impl Default for CursorState {
      }
  }
  
@@ -8825,7 +8833,7 @@ index c7ca5bc..d070417 100644
  bitflags::bitflags! {
      #[derive(Debug, Clone, Copy, PartialEq)]
      struct ModLocationMask: u8 {
-@@ -114,57 +100,55 @@ pub struct ViewState {
+@@ -114,57 +101,55 @@ pub struct ViewState {
      app_delegate: Retained<ApplicationDelegate>,
  
      cursor_state: RefCell<CursorState>,
@@ -8902,7 +8910,7 @@ index c7ca5bc..d070417 100644
              if let Some(tracking_rect) = self.ivars().tracking_rect.take() {
                  self.removeTrackingRect(tracking_rect);
              }
-@@ -177,9 +161,10 @@ declare_class!(
+@@ -177,9 +162,10 @@ declare_class!(
              self.ivars().tracking_rect.set(Some(tracking_rect));
          }
  
@@ -8915,7 +8923,7 @@ index c7ca5bc..d070417 100644
              if let Some(tracking_rect) = self.ivars().tracking_rect.take() {
                  self.removeTrackingRect(tracking_rect);
              }
-@@ -199,7 +184,16 @@ declare_class!(
+@@ -199,7 +185,16 @@ declare_class!(
              self.queue_event(WindowEvent::Resized(size));
          }
  
@@ -8933,7 +8941,7 @@ index c7ca5bc..d070417 100644
          fn draw_rect(&self, _rect: NSRect) {
              trace_scope!("drawRect:");
  
-@@ -211,43 +205,83 @@ declare_class!(
+@@ -211,43 +206,83 @@ declare_class!(
              // This is a direct subclass of NSView, no need to call superclass' drawRect:
          }
  
@@ -9026,7 +9034,7 @@ index c7ca5bc..d070417 100644
          fn marked_range(&self) -> NSRange {
              trace_scope!("markedRange");
              let length = self.ivars().marked_text.borrow().length();
-@@ -259,58 +293,69 @@ declare_class!(
+@@ -259,58 +294,69 @@ declare_class!(
              }
          }
  
@@ -9118,7 +9126,7 @@ index c7ca5bc..d070417 100644
              let cursor_range = if string.is_empty() {
                  // An empty string basically means that there's no preedit, so indicate that by
                  // sending a `None` cursor range.
-@@ -323,8 +368,8 @@ declare_class!(
+@@ -323,8 +369,8 @@ declare_class!(
                  let location = selected_range.location.min(len);
                  let end = selected_range.end().min(len);
                  // Convert the selected range from UTF-16 indices to UTF-8 indices.
@@ -9129,7 +9137,7 @@ index c7ca5bc..d070417 100644
                  let lowerbound_utf8 = sub_string_a.len();
                  let upperbound_utf8 = sub_string_b.len();
                  Some((lowerbound_utf8, upperbound_utf8))
-@@ -334,46 +379,57 @@ declare_class!(
+@@ -334,46 +380,57 @@ declare_class!(
              self.queue_event(WindowEvent::Ime(Ime::Preedit(string.to_string(), cursor_range)));
          }
  
@@ -9202,7 +9210,7 @@ index c7ca5bc..d070417 100644
          fn first_rect_for_character_range(
              &self,
              _range: NSRange,
-@@ -389,72 +445,89 @@ declare_class!(
+@@ -389,72 +446,89 @@ declare_class!(
                  .convertRectToScreen(self.convertRect_toView(rect, None))
          }
  
@@ -9335,7 +9343,7 @@ index c7ca5bc..d070417 100644
              let event = replace_event(event, self.option_as_alt());
  
              // The `interpretKeyEvents` function might call
-@@ -465,10 +538,10 @@ declare_class!(
+@@ -465,10 +539,10 @@ declare_class!(
              // is not handled by IME and should be handled by the application)
              if self.ivars().ime_allowed.get() {
                  let events_for_nsview = NSArray::from_slice(&[&*event]);
@@ -9348,7 +9356,7 @@ index c7ca5bc..d070417 100644
                      // Remove any marked text, so normal input can continue.
                      *self.ivars().marked_text.borrow_mut() = NSMutableAttributedString::new();
                  }
-@@ -476,19 +549,14 @@ declare_class!(
+@@ -476,19 +550,14 @@ declare_class!(
  
              self.update_modifiers(&event, false);
  
@@ -9375,7 +9383,7 @@ index c7ca5bc..d070417 100644
                  self.queue_event(WindowEvent::KeyboardInput {
                      device_id: DEVICE_ID,
                      event: key_event,
-@@ -497,7 +565,7 @@ declare_class!(
+@@ -497,7 +566,7 @@ declare_class!(
              }
          }
  
@@ -9384,7 +9392,7 @@ index c7ca5bc..d070417 100644
          fn key_up(&self, event: &NSEvent) {
              trace_scope!("keyUp:");
  
-@@ -505,10 +573,7 @@ declare_class!(
+@@ -505,10 +574,7 @@ declare_class!(
              self.update_modifiers(&event, false);
  
              // We want to send keyboard input when we are currently in the ground state.
@@ -9396,7 +9404,7 @@ index c7ca5bc..d070417 100644
                  self.queue_event(WindowEvent::KeyboardInput {
                      device_id: DEVICE_ID,
                      event: create_key_event(&event, false, false),
-@@ -517,14 +582,15 @@ declare_class!(
+@@ -517,14 +583,15 @@ declare_class!(
              }
          }
  
@@ -9414,7 +9422,7 @@ index c7ca5bc..d070417 100644
          fn insert_tab(&self, _sender: Option<&AnyObject>) {
              trace_scope!("insertTab:");
              let window = self.window();
-@@ -535,9 +601,9 @@ declare_class!(
+@@ -535,9 +602,9 @@ declare_class!(
              }
          }
  
@@ -9426,7 +9434,7 @@ index c7ca5bc..d070417 100644
              let window = self.window();
              if let Some(first_responder) = window.firstResponder() {
                  if *first_responder == ***self {
-@@ -548,7 +614,7 @@ declare_class!(
+@@ -548,7 +615,7 @@ declare_class!(
  
          // Allows us to receive Cmd-. (the shortcut for closing a dialog)
          // https://bugs.eclipse.org/bugs/show_bug.cgi?id=300620#c6
@@ -9435,7 +9443,7 @@ index c7ca5bc..d070417 100644
          fn cancel_operation(&self, _sender: Option<&AnyObject>) {
              let mtm = MainThreadMarker::from(self);
              trace_scope!("cancelOperation:");
-@@ -558,7 +624,7 @@ declare_class!(
+@@ -558,7 +625,7 @@ declare_class!(
                  .expect("could not find current event");
  
              self.update_modifiers(&event, false);
@@ -9444,7 +9452,7 @@ index c7ca5bc..d070417 100644
  
              self.queue_event(WindowEvent::KeyboardInput {
                  device_id: DEVICE_ID,
-@@ -578,42 +644,45 @@ declare_class!(
+@@ -578,42 +645,45 @@ declare_class!(
          //
          // See https://github.com/rust-windowing/winit/pull/1490 for history.
  
@@ -9496,7 +9504,7 @@ index c7ca5bc..d070417 100644
          fn other_mouse_up(&self, event: &NSEvent) {
              trace_scope!("otherMouseUp:");
              self.mouse_motion(event);
-@@ -622,52 +691,54 @@ declare_class!(
+@@ -622,52 +692,54 @@ declare_class!(
  
          // No tracing on these because that would be overly verbose
  
@@ -9561,7 +9569,7 @@ index c7ca5bc..d070417 100644
                      let delta = LogicalPosition::new(x, y).to_physical(self.scale_factor());
                      MouseScrollDelta::PixelDelta(delta)
                  } else {
-@@ -677,22 +748,21 @@ declare_class!(
+@@ -677,22 +749,21 @@ declare_class!(
  
              // The "momentum phase," if any, has higher priority than touch phase (the two should
              // be mutually exclusive anyhow, which is why the API is rather incoherent). If no momentum
@@ -9596,7 +9604,7 @@ index c7ca5bc..d070417 100644
              self.queue_event(WindowEvent::MouseWheel {
                  device_id: DEVICE_ID,
                  delta,
-@@ -700,14 +770,15 @@ declare_class!(
+@@ -700,14 +771,15 @@ declare_class!(
              });
          }
  
@@ -9615,7 +9623,7 @@ index c7ca5bc..d070417 100644
                  NSEventPhase::Began => TouchPhase::Started,
                  NSEventPhase::Changed => TouchPhase::Moved,
                  NSEventPhase::Cancelled => TouchPhase::Cancelled,
-@@ -717,30 +788,32 @@ declare_class!(
+@@ -717,30 +789,32 @@ declare_class!(
  
              self.queue_event(WindowEvent::PinchGesture {
                  device_id: DEVICE_ID,
@@ -9654,7 +9662,7 @@ index c7ca5bc..d070417 100644
                  NSEventPhase::Began => TouchPhase::Started,
                  NSEventPhase::Changed => TouchPhase::Moved,
                  NSEventPhase::Cancelled => TouchPhase::Cancelled,
-@@ -750,39 +823,172 @@ declare_class!(
+@@ -750,39 +824,172 @@ declare_class!(
  
              self.queue_event(WindowEvent::RotationGesture {
                  device_id: DEVICE_ID,
@@ -9835,7 +9843,7 @@ index c7ca5bc..d070417 100644
  impl WinitView {
      pub(super) fn new(
          app_delegate: &ApplicationDelegate,
-@@ -794,24 +1000,26 @@ impl WinitView {
+@@ -794,24 +1001,26 @@ impl WinitView {
          let this = mtm.alloc().set_ivars(ViewState {
              app_delegate: app_delegate.retain(),
              cursor_state: Default::default(),
@@ -9867,11 +9875,25 @@ index c7ca5bc..d070417 100644
          unsafe {
              notification_center.addObserver_selector_name_object(
                  &this,
-@@ -821,7 +1029,10 @@ impl WinitView {
+@@ -821,7 +1030,24 @@ impl WinitView {
              )
          }
  
 -        *this.ivars().input_source.borrow_mut() = this.current_input_source();
++        // Keep delivering `mouseMoved:` to `WinitView` even when a hosted child `NSView`
++        // (for example `WKWebView` or `NSTextField`) becomes the window's first responder and
++        // swallows responder-chain `mouseMoved:` events.
++        let tracking_area = unsafe {
++            NSTrackingArea::initWithRect_options_owner_userInfo(
++                NSTrackingArea::alloc(),
++                NSRect::ZERO,
++                mouse_moved_tracking_options(),
++                Some(&this),
++                None,
++            )
++        };
++        this.addTrackingArea(&tracking_area);
++
 +        // The input source is not read here: making the view's input context and asking the
 +        // keyboard's input source took about 8,500 µs of a first window's creation. It is
 +        // compared only while the IME is enabled (`keyDown:`), and `setMarkedText:` reads it
@@ -9879,7 +9901,7 @@ index c7ca5bc..d070417 100644
  
          this
      }
-@@ -831,7 +1042,7 @@ impl WinitView {
+@@ -831,7 +1057,7 @@ impl WinitView {
          // That only returns a window _after_ the view has been attached though!
          // (which is incompatible with `frameDidChange:`)
          //
@@ -9888,7 +9910,7 @@ index c7ca5bc..d070417 100644
          self.ivars()._ns_window.load().expect("view to have a window")
      }
  
-@@ -843,14 +1054,53 @@ impl WinitView {
+@@ -843,14 +1069,53 @@ impl WinitView {
          self.window().backingScaleFactor() as f64
      }
  
@@ -9945,7 +9967,7 @@ index c7ca5bc..d070417 100644
              .map(|input_source| input_source.to_string())
              .unwrap_or_default()
      }
-@@ -882,24 +1132,49 @@ impl WinitView {
+@@ -882,24 +1147,49 @@ impl WinitView {
              return;
          }
          self.ivars().ime_allowed.set(ime_allowed);
@@ -10000,7 +10022,7 @@ index c7ca5bc..d070417 100644
      }
  
      /// Reset modifiers and emit a synthetic ModifiersChanged event if deemed necessary.
-@@ -935,8 +1210,8 @@ impl WinitView {
+@@ -935,8 +1225,8 @@ impl WinitView {
          // later will work though, since the flags are attached to the event and contain valid
          // information.
          'send_event: {
@@ -10011,7 +10033,7 @@ index c7ca5bc..d070417 100644
                  let physical_key = scancode_to_physicalkey(scancode as u32);
  
                  let logical_key = code_to_key(physical_key, scancode);
-@@ -1046,6 +1321,48 @@ impl WinitView {
+@@ -1046,6 +1336,48 @@ impl WinitView {
          self.queue_event(WindowEvent::ModifiersChanged(self.ivars().modifiers.get()));
      }
  
@@ -10060,7 +10082,7 @@ index c7ca5bc..d070417 100644
      fn mouse_click(&self, event: &NSEvent, button_state: ElementState) {
          let button = mouse_button(event);
  
-@@ -1059,7 +1376,15 @@ impl WinitView {
+@@ -1059,7 +1391,15 @@ impl WinitView {
      }
  
      fn mouse_motion(&self, event: &NSEvent) {
@@ -10077,7 +10099,7 @@ index c7ca5bc..d070417 100644
          let view_point = self.convertPoint_fromView(window_point, None);
          let frame = self.frame();
  
-@@ -1068,20 +1393,30 @@ impl WinitView {
+@@ -1068,20 +1408,30 @@ impl WinitView {
              || view_point.x > frame.size.width
              || view_point.y > frame.size.height
          {
@@ -10111,7 +10133,7 @@ index c7ca5bc..d070417 100644
          });
      }
  }
-@@ -1093,7 +1428,7 @@ fn mouse_button(event: &NSEvent) -> MouseButton {
+@@ -1093,7 +1443,7 @@ fn mouse_button(event: &NSEvent) -> MouseButton {
      // For the other events, it's always set to 0.
      // MacOS only defines the left, right and middle buttons, 3..=31 are left as generic buttons,
      // but 3 and 4 are very commonly used as Back and Forward by hardware vendors and applications.
@@ -10120,7 +10142,7 @@ index c7ca5bc..d070417 100644
          0 => MouseButton::Left,
          1 => MouseButton::Right,
          2 => MouseButton::Middle,
-@@ -1117,26 +1452,264 @@ fn replace_event(event: &NSEvent, option_as_alt: OptionAsAlt) -> Retained<NSEven
+@@ -1117,26 +1467,279 @@ fn replace_event(event: &NSEvent, option_as_alt: OptionAsAlt) -> Retained<NSEven
          && !ev_mods.super_key();
  
      if ignore_alt_characters {
@@ -10248,6 +10270,12 @@ index c7ca5bc..d070417 100644
 +        bounds
 +    };
 +    Some((CursorRectKind::Custom, rect))
++}
++
++fn mouse_moved_tracking_options() -> NSTrackingAreaOptions {
++    NSTrackingAreaOptions::MouseMoved
++        | NSTrackingAreaOptions::ActiveAlways
++        | NSTrackingAreaOptions::InVisibleRect
 +}
 +
 +#[inline]
@@ -10401,6 +10429,15 @@ index c7ca5bc..d070417 100644
 +        assert!(should_emit_synthetic_mouse_motion(cached, p2));
 +        // Clearing on cursor enter/exit, frame resize, or backing scale change re-enables emit.
 +        assert!(should_emit_synthetic_mouse_motion(None, p0));
++    }
++
++    #[test]
++    fn mouse_moved_tracking_options_tracks_visible_rect_always() {
++        let opts = mouse_moved_tracking_options();
++        assert!(opts.contains(NSTrackingAreaOptions::MouseMoved));
++        assert!(opts.contains(NSTrackingAreaOptions::ActiveAlways));
++        assert!(opts.contains(NSTrackingAreaOptions::InVisibleRect));
++        assert!(!opts.contains(NSTrackingAreaOptions::ActiveWhenFirstResponder));
      }
  }
 diff --git a/src/platform_impl/macos/window.rs b/src/platform_impl/macos/window.rs

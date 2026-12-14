@@ -110,6 +110,18 @@ fn gpu_init_panic(error: String) -> ! {
     panic!("{error}")
 }
 
+/// Outlined error when a wgpu Metal instance is requested on an Apple build compiled without
+/// `wgpu-metal-fallback`.
+#[cfg(all(target_vendor = "apple", not(feature = "wgpu-metal-fallback")))]
+#[cold]
+#[inline(never)]
+fn wgpu_metal_fallback_disabled() -> ! {
+    #[cfg(feature = "metal-backend")]
+    panic!("GpuBackend::Wgpu requires Rune's `wgpu-metal-fallback` feature on Apple targets");
+    #[cfg(not(feature = "metal-backend"))]
+    panic!("no Apple GPU backend is enabled (enable Rune's `metal-backend` or `wgpu-metal-fallback` feature)")
+}
+
 impl Gpu {
     /// Adopts an app-owned wgpu `instance`, `adapter`, `device`, and `queue` after validating
     /// adapter/device consistency and Rune's minimum renderer limits. Installs Rune's device-lost
@@ -174,11 +186,13 @@ impl Gpu {
 
     /// Active DX12 swap-chain presentation system on Windows: DirectComposition (`DxgiFromVisual`)
     /// by default, overridden explicitly by `WGPU_DX12_PRESENTATION_SYSTEM` (`visual` or `hwnd`).
+    #[cfg_attr(all(target_vendor = "apple", not(feature = "wgpu-metal-fallback"), not(test)), allow(dead_code))]
     pub(crate) fn dx12_swapchain_kind() -> wgpu::Dx12SwapchainKind {
         wgpu::Dx12SwapchainKind::DxgiFromVisual.with_env()
     }
 
     /// Active DX12 shader compiler: full-path `dxcompiler.dll` beside the executable, else FXC.
+    #[cfg_attr(all(target_vendor = "apple", not(feature = "wgpu-metal-fallback"), not(test)), allow(dead_code))]
     pub(crate) fn dx12_compiler() -> wgpu::Dx12Compiler { crate::gpu::dx12_compiler::pick() }
 
     /// Whether this process has fallen back from direct Linux Vulkan driver loading to an
@@ -348,15 +362,36 @@ impl Gpu {
     /// 40 ms on a Mac's first launch after an install or update). Indirect draws a compositor
     /// records on Rune's device still work; wgpu just doesn't check their argument buffers.
     pub fn instance() -> wgpu::Instance {
-        #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
-        if crate::gpu::metal::enabled() { return crate::gpu::metal::instance(); }
-        Self::wgpu_instance()
+        #[cfg(all(target_vendor = "apple", not(feature = "wgpu-metal-fallback")))]
+        {
+            #[cfg(feature = "metal-backend")]
+            {
+                if !crate::gpu::metal::enabled() {
+                    wgpu_metal_fallback_disabled();
+                }
+                crate::gpu::metal::instance()
+            }
+            #[cfg(not(feature = "metal-backend"))]
+            wgpu_metal_fallback_disabled()
+        }
+        #[cfg(not(all(target_vendor = "apple", not(feature = "wgpu-metal-fallback"))))]
+        {
+            #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+            if crate::gpu::metal::enabled() { return crate::gpu::metal::instance(); }
+            Self::wgpu_instance()
+        }
     }
 
     /// `instance`, or wgpu's when the native Metal backend is only the default and lacks one of
     /// the features a compositor wants (`Compositor::features`).
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn instance_for(wanted: wgpu::Features) -> wgpu::Instance {
+        #[cfg(all(target_vendor = "apple", not(feature = "wgpu-metal-fallback")))]
+        {
+            let _ = wanted;
+            Self::instance()
+        }
+        #[cfg(not(all(target_vendor = "apple", not(feature = "wgpu-metal-fallback"))))]
         if crate::gpu::backend::wgpu_for(wanted) { Self::wgpu_instance() } else { Self::instance() }
     }
 
@@ -366,7 +401,7 @@ impl Gpu {
     }
 
     /// The default wgpu backends for this target: DX12 alone on Windows, all backends elsewhere.
-    #[cfg_attr(all(target_arch = "wasm32", not(test)), allow(dead_code))]
+    #[cfg_attr(any(all(target_arch = "wasm32", not(test)), all(target_vendor = "apple", not(feature = "wgpu-metal-fallback"), not(test))), allow(dead_code))]
     pub(crate) const fn default_backends() -> wgpu::Backends {
         crate::gpu::backend::default_wgpu_backends()
     }
@@ -381,26 +416,33 @@ impl Gpu {
     /// by default so healthy Vulkan hosts never load `libEGL` (with lazy GL fallback or explicit
     /// `RUNE_GPU_BACKEND=gl`), and active backends elsewhere.
     pub(crate) fn wgpu_instance() -> wgpu::Instance {
-        #[cfg(target_os = "windows")]
-        let instance = {
-            // Windows uses DX12 exclusively (`active_backends() == Backends::DX12`), so instance
-            // creation never touches Vulkan loaders or D3D12 device-removal serialization. Keep
-            // both `GPU_INIT` and `MADE_INSTANCES` unlocked across `wgpu::Instance::new` so
-            // `wgpu-hal` `log::*` callbacks and diagnostic hooks never run under internal GPU locks.
-            let instance = Self::wgpu_instance_on(Self::active_backends(), false);
-            crate::marks::mark("gpu.instance");
-            crate::gpu::dx12_compiler::flush_fallback_notice();
+        #[cfg(all(target_vendor = "apple", not(feature = "wgpu-metal-fallback")))]
+        {
+            wgpu_metal_fallback_disabled()
+        }
+        #[cfg(not(all(target_vendor = "apple", not(feature = "wgpu-metal-fallback"))))]
+        {
+            #[cfg(target_os = "windows")]
+            let instance = {
+                // Windows uses DX12 exclusively (`active_backends() == Backends::DX12`), so instance
+                // creation never touches Vulkan loaders or D3D12 device-removal serialization. Keep
+                // both `GPU_INIT` and `MADE_INSTANCES` unlocked across `wgpu::Instance::new` so
+                // `wgpu-hal` `log::*` callbacks and diagnostic hooks never run under internal GPU locks.
+                let instance = Self::wgpu_instance_on(Self::active_backends(), false);
+                crate::marks::mark("gpu.instance");
+                crate::gpu::dx12_compiler::flush_fallback_notice();
+                instance
+            };
+            #[cfg(not(target_os = "windows"))]
+            let instance = {
+                let _serial = GPU_INIT.lock().unwrap_or_else(|e| e.into_inner());
+                Self::wgpu_instance_on(
+                    Self::active_backends(),
+                    Self::direct_vulkan_bypassed() || crate::gpu::power::preferred().is_some(),
+                )
+            };
             instance
-        };
-        #[cfg(not(target_os = "windows"))]
-        let instance = {
-            let _serial = GPU_INIT.lock().unwrap_or_else(|e| e.into_inner());
-            Self::wgpu_instance_on(
-                Self::active_backends(),
-                Self::direct_vulkan_bypassed() || crate::gpu::power::preferred().is_some(),
-            )
-        };
-        instance
+        }
     }
 
     /// Cached wgpu instance for a specific backend mask, keyed by `(backends, display_gen)` so
@@ -461,7 +503,12 @@ impl Gpu {
 
     /// One instance per (backends, display-handle, direct-vs-unlimited scope) for the process.
     fn wgpu_instance_on(backends: wgpu::Backends, unlimited_vulkan: bool) -> wgpu::Instance {
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(all(target_vendor = "apple", not(feature = "wgpu-metal-fallback")))]
+        {
+            let _ = (backends, unlimited_vulkan);
+            wgpu_metal_fallback_disabled()
+        }
+        #[cfg(all(not(target_arch = "wasm32"), not(all(target_vendor = "apple", not(feature = "wgpu-metal-fallback")))))]
         {
             policy::cached_wgpu_instance(backends, unlimited_vulkan, || Self::new_wgpu_instance(backends, unlimited_vulkan))
         }
@@ -486,6 +533,7 @@ impl Gpu {
     }
 
     #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
+    #[cfg_attr(all(target_vendor = "apple", not(feature = "wgpu-metal-fallback"), not(test)), allow(dead_code))]
     fn new_wgpu_instance(backends: wgpu::Backends, unlimited_vulkan: bool) -> (wgpu::Instance, bool) {
         #[cfg(target_os = "linux")]
         {
@@ -516,7 +564,12 @@ impl Gpu {
             );
             (instance, false)
         }
-        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        #[cfg(all(target_vendor = "apple", not(feature = "wgpu-metal-fallback")))]
+        {
+            let _ = (backends, unlimited_vulkan);
+            wgpu_metal_fallback_disabled()
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "windows", all(target_vendor = "apple", not(feature = "wgpu-metal-fallback")))))]
         {
             (wgpu::Instance::new(Self::instance_descriptor(backends, false)), false)
         }
@@ -529,6 +582,7 @@ impl Gpu {
     /// remain unchanged from wgpu's build-config defaults. When `allow_noncompliant` is true,
     /// `ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER` is set so Vulkan drivers reporting conformance
     /// version `0.0.0.0` (such as Mesa Honeykrisp/Aurora on Apple silicon Linux) are enumerated.
+    #[cfg_attr(all(target_vendor = "apple", not(feature = "wgpu-metal-fallback"), not(test)), allow(dead_code))]
     fn instance_descriptor(
         backends: wgpu::Backends,
         allow_noncompliant: bool,

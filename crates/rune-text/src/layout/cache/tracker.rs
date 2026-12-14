@@ -573,13 +573,11 @@ impl<T: CacheValue> Cache<T> {
         {
             v.prepared |= PROMOTED_BIT;
         }
-        if !v.is_promoted() {
-            self.has_probationary = true;
-        }
-        let added = v.cost as u64;
-        let added_direct = v.value.direct_gauge_bytes(v.cost) as u64;
+        let (v_used, v_cost, v_promoted) = (v.used, v.cost, v.is_promoted());
+        let added = v_cost as u64;
+        let added_direct = v.value.direct_gauge_bytes(v_cost) as u64;
         if procwatch::gauges_enabled() {
-            self.tracker.with_mut(|tr| v.value.tracker_acquire(tr, v.cost));
+            self.tracker.with_mut(|tr| v.value.tracker_acquire(tr, v_cost));
         }
         let prev = self.map.insert(k, v);
         if let Some(l1) = self.l1.as_deref_mut() {
@@ -587,11 +585,16 @@ impl<T: CacheValue> Cache<T> {
         }
         self.l1_len = self.map.len();
         if let Some(old) = &prev {
+            self.note_removed_entry(old.used, old.cost, old.is_promoted());
             self.bytes -= old.cost as u64;
             self.direct_bytes -= old.value.direct_gauge_bytes(old.cost) as u64;
             if procwatch::gauges_enabled() {
                 self.tracker.with_mut(|tr| old.value.tracker_release(tr));
             }
+        }
+        self.note_used_after_insert(v_used, v_cost);
+        if !v_promoted {
+            self.note_prob_entry(v_used, v_cost);
         }
         self.bytes += added;
         self.direct_bytes += added_direct;
@@ -634,6 +637,7 @@ impl<T: CacheValue> Cache<T> {
             l1.evict_slot(*k);
         }
         self.l1_len = self.map.len();
+        self.note_removed_entry(prev.used, prev.cost, prev.is_promoted());
         self.bytes -= prev.cost as u64;
         self.direct_bytes -= prev.value.direct_gauge_bytes(prev.cost) as u64;
         self.sync_gauge();
@@ -648,12 +652,21 @@ impl<T: CacheValue> Cache<T> {
         let tracker = &self.tracker;
         let bytes = &mut self.bytes;
         let direct_bytes = &mut self.direct_bytes;
+        let used_gen = self.used_gen;
+        let used_gen_bytes = &mut self.used_gen_bytes;
+        let prob_bytes = &mut self.prob_bytes;
         let map = &mut self.map;
         if procwatch::gauges_enabled() && tracker.0.is_some() {
             tracker.with_mut(|tr| {
                 for (_, e) in map.extract_if(|k, e| !f(k, e)) {
                     *bytes -= e.cost as u64;
                     *direct_bytes -= e.value.direct_gauge_bytes(e.cost) as u64;
+                    if e.used == used_gen {
+                        *used_gen_bytes = used_gen_bytes.saturating_sub(e.cost as u64);
+                    }
+                    if !e.is_promoted() {
+                        *prob_bytes = prob_bytes.saturating_sub(e.cost as u64);
+                    }
                     e.value.tracker_release(tr);
                 }
                 tr.prune_detached();
@@ -662,6 +675,12 @@ impl<T: CacheValue> Cache<T> {
             for (_, e) in map.extract_if(|k, e| !f(k, e)) {
                 *bytes -= e.cost as u64;
                 *direct_bytes -= e.value.direct_gauge_bytes(e.cost) as u64;
+                if e.used == used_gen {
+                    *used_gen_bytes = used_gen_bytes.saturating_sub(e.cost as u64);
+                }
+                if !e.is_promoted() {
+                    *prob_bytes = prob_bytes.saturating_sub(e.cost as u64);
+                }
             }
         }
         if let Some(l1) = self.l1.as_deref_mut() {
@@ -679,6 +698,10 @@ impl<T: CacheValue> Cache<T> {
         self.l1 = None;
         self.l1_len = 0;
         self.has_probationary = false;
+        self.used_gen = 0;
+        self.used_gen_bytes = 0;
+        self.oldest_prob_gen = 0;
+        self.prob_bytes = 0;
         if procwatch::gauges_enabled() && self.tracker.0.is_some() {
             let map = &mut self.map;
             self.tracker.with_mut(|tr| {

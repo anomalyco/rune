@@ -102,15 +102,14 @@ impl Open {
     }
 }
 
-#[derive(Debug)]
 pub(crate) struct MetalEncoder {
     id: u64,
     rec: Option<Arc<Mutex<Rec>>>,
 }
 
 /// A finished encoder's buffer, until a submit takes it.
-#[derive(Debug)]
 pub(crate) struct MetalCommandBuffer(Mutex<Option<Recorded>>);
+super::shader::debug_stub!(MetalEncoder, MetalCommandBuffer);
 
 #[derive(Debug)]
 pub(super) struct Recorded {

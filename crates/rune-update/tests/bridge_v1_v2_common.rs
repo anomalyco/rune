@@ -282,7 +282,10 @@ fn desktop_thin_link_staged_simulator_links_companion_dll_from_v2_argv() {
     std::fs::remove_dir_all(&sandbox).ok();
 }
 
-#[cfg(feature = "diff")]
+#[cfg(all(
+    feature = "diff",
+    not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))
+))]
 #[test]
 fn dual_delta_magic_ocpatch_and_rnpatch_roundtrip_and_mismatch_rejected() {
     use rune_update::delta::{DiffOptions, apply_patch, create_patch, inspect_patch_with_format};

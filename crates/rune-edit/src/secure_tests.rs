@@ -63,3 +63,100 @@ fn a_mid_character_byte_maps_to_the_bullet_before_it() {
     assert_eq!(e.display_index(usize::MAX), 5 * bullet, "past the end is the end");
     assert_eq!(e.model_index(2 * bullet), 3, "the reverse map still lands on 'é''s end");
 }
+
+#[test]
+fn refresh_view_snapshot_into_reuses_plain_capacity_and_never_reuses_secure() {
+    let mut edit = TextEdit::new("hello world, enough bytes to heap allocate cleanly!");
+    let mut dst = edit.view_snapshot();
+    dst.text.reserve(256);
+    let ptr = dst.text.as_ptr();
+    let cap = dst.text.capacity();
+
+    edit.insert(" more text");
+    edit.refresh_view_snapshot_into(&mut dst);
+    assert_eq!(dst.text.as_ptr(), ptr, "plain snapshot refresh must reuse dst.text allocation");
+    assert_eq!(dst.text.capacity(), cap);
+    assert_eq!(dst.text, edit.text);
+    assert!(dst.same_model(&edit));
+    assert_eq!(dst.content_revision(), edit.content_revision());
+    assert!(dst.certified_text_hash().is_none(), "snapshot refresh must leave certified=false until certified");
+
+    // `reset_for_non_secure_pool` clears text while preserving capacity for plain snapshots.
+    assert!(dst.reset_for_non_secure_pool());
+    assert!(dst.text.is_empty());
+    assert_eq!(dst.text.as_ptr(), ptr);
+    assert_eq!(dst.text.capacity(), cap);
+
+    // Secure source or destination must never reuse capacity and must drop/replace cleanly.
+    let mut sec = TextEdit::new("top-secret-password").secure();
+    assert!(!sec.reset_for_non_secure_pool(), "secure TextEdit must refuse non-secure pool reset");
+    assert_eq!(sec.text, "top-secret-password");
+    sec.refresh_view_snapshot_into(&mut dst);
+    assert!(dst.is_secure());
+    assert_ne!(dst.text.as_ptr(), ptr);
+    assert_eq!(dst.text, "top-secret-password");
+
+    let sec_ptr = dst.text.as_ptr();
+    edit.refresh_view_snapshot_into(&mut dst);
+    assert!(!dst.is_secure());
+    assert_ne!(dst.text.as_ptr(), sec_ptr, "plain refresh over secure dst must replace & wipe old dst");
+    assert_eq!(dst.text, edit.text);
+}
+
+#[test]
+fn prefix_shared_splice_hash_matches_full_hash_and_detects_direct_text_mutation() {
+    let mut edit = TextEdit::new("0123456789abcdef\nsecond line with 日本語 and 🙂\nthird line");
+    let full_check = |e: &TextEdit, label: &str| {
+        let (_, live_hash) = e.text_fingerprint();
+        assert_eq!(TextEdit::hash_bytes(e.text.as_bytes()), live_hash, "{label}");
+        assert_eq!(e.cached_text_hash(), Some(live_hash), "{label}: cached hash must match live bytes");
+        let le = e.last_edit().expect("last_edit present");
+        assert_eq!(le.new_hash, live_hash, "{label}: LastEdit.new_hash must match full hash");
+    };
+
+    // Edits at start, unaligned middle offsets (1..17), and end.
+    for (i, pos) in [0usize, 1, 7, 8, 9, 15, 16, 17, 25].into_iter().enumerate() {
+        let prev = edit.text_fingerprint().1;
+        let at = edit.text.floor_char_boundary(pos.min(edit.text.len()));
+        edit.set_caret(at);
+        edit.insert(if i % 2 == 0 { "X" } else { "漢" });
+        assert_eq!(edit.last_edit().unwrap().prev_hash, prev, "step {i}: prev_hash must match");
+        full_check(&edit, "insert");
+    }
+
+    // Undo and redo preserve exact pre/post hashes.
+    let before_undo = edit.text_fingerprint().1;
+    edit.undo();
+    assert_eq!(edit.last_edit().unwrap().prev_hash, before_undo);
+    full_check(&edit, "undo");
+    let before_redo = edit.text_fingerprint().1;
+    edit.redo();
+    assert_eq!(edit.last_edit().unwrap().prev_hash, before_redo);
+    full_check(&edit, "redo");
+
+    // Out-of-band direct writes to `pub text: String` (both length-changing and same-length UTF-8)
+    // must never reuse a stale cached hash as `prev_hash`.
+    let mut direct = TextEdit::new("a\nb\nc");
+    direct.set_caret(5);
+    direct.insert("!");
+    direct.set_selection(5, 6);
+    direct.insert("");
+    assert_eq!(direct.text, "a\nb\nc");
+    let stale_hash = direct.cached_text_hash().expect("cached hash after splice");
+    assert_eq!(stale_hash, TextEdit::hash_bytes(b"a\nb\nc"));
+
+    // Same-byte-length direct overwrite (`5` bytes -> `5` bytes).
+    direct.text = String::from("a\n€");
+    assert_eq!(direct.text.len(), 5);
+    let live_direct_hash = direct.text_fingerprint().1;
+    assert_ne!(live_direct_hash, stale_hash);
+    direct.set_caret(5);
+    direct.insert("!");
+    let le = direct.last_edit().expect("last_edit after direct overwrite");
+    assert_eq!(le.prev_hash, live_direct_hash, "splice must hash live bytes, never stale cached hash");
+    assert_eq!(le.new_hash, TextEdit::hash_bytes("a\n€!".as_bytes()));
+
+    // Length-changing direct push invalidates cached_text_hash immediately.
+    direct.text.push_str(" extra");
+    assert!(direct.cached_text_hash().is_none(), "length mismatch must invalidate cached_text_hash");
+}
