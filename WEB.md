@@ -19,6 +19,10 @@ scripts/web-build.sh web-hello --out target/web
 Serve the entire output folder over HTTPS, including `snippets/`. A local HTTP server on
 `localhost` also works for development. The host must serve `.wasm` as `application/wasm`.
 No application server, SharedArrayBuffer, COOP or COEP headers are required.
+Release builds content-address each `snippets/<crate>-<sha256>/` folder by the SHA-256 of its
+files and stamp 16-hex `?v=<sha256>` query strings into the generated `index.html` (and
+`loader.js` under `--dual-gpu`), so CDNs and browser caches pick up updated JS, Wasm, and
+`wasm-bindgen` snippets as soon as `index.html` refreshes.
 `--opt` additionally runs an installed `wasm-opt -Oz`; the default build does not need it.
 `--size` selects the slower, smaller release preset (`CARGO_PROFILE_RELEASE_OPT_LEVEL=z`,
 `CARGO_PROFILE_RELEASE_LTO=fat`, `CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1`,
@@ -63,11 +67,14 @@ python3 -m http.server 8000 -d target/web   # then open http://localhost:8000
 
 WebGPU works over plain HTTP on `localhost`; from another machine the page needs HTTPS. In
 watch mode the script writes `reload.js`, which polls `.stamp` in the same folder and reloads
-when a build changes it, and the generated page cache-busts `app.js` and `app_bg.wasm`. A
-failed build leaves the page as it was. Each build stages its files in `.next` and renames them
-into place, so a page loading mid-build gets one build's `app.js` and `app_bg.wasm`. Reloading
-resets the app's state unless the app opts in with `App::dev_state(save, restore)`, which carries
-opaque bytes across `--dev --watch` reloads via `sessionStorage` (no-op in release builds).
+when a build changes it, and the generated page dynamically cache-busts `app.js` and
+`app_bg.wasm` on each reload (non-watch builds stamp deterministic 16-hex SHA-256 `?v=` hashes
+instead). A failed build leaves the page as it was. Each build stages its files in `.next`,
+renames them into place, and prunes stale build-managed artifacts while preserving custom files
+(such as an unmarked `index.html`, `favicon.ico`, or `_headers`), so a page loading mid-build
+gets one build's `app.js` and `app_bg.wasm`. Reloading resets the app's state unless the app
+opts in with `App::dev_state(save, restore)`, which carries opaque bytes across `--dev --watch`
+reloads via `sessionStorage` (no-op in release builds).
 
 ## Dual WebGPU + WebGL2 builds (`--dual-gpu`)
 
@@ -87,10 +94,13 @@ scripts/web-build.sh web-hello --dual-gpu --out target/web
   `--webgl-feature NAME`).
 - `loader.js`: a tiny ES module that probes `navigator.gpu && await navigator.gpu.requestAdapter()`
   before fetching any wasm. WebGPU browsers download only `app.js` + `app_bg.wasm`; browsers
-  without a working WebGPU adapter download only `app-webgl.js` + `app-webgl_bg.wasm`. Append
-  `?renderer=webgl` (or `?renderer=webgpu`) to the page URL to force a variant for testing.
+  without a working WebGPU adapter download only `app-webgl.js` + `app-webgl_bg.wasm`. Build
+  output stamps each variant's 16-hex SHA-256 hashes into `loader.js` (and `index.html` imports
+  `./loader.js?v=<sha256>`), so `bootRune()` cache-busts the selected JS and Wasm independently.
+  Append `?renderer=webgl` (or `?renderer=webgpu`) to the page URL to force a variant for testing.
 
-Custom `--no-html` pages can reuse the generated loader directly:
+Custom `--no-html` pages can reuse the generated loader directly (pass `{ cacheBust }` to
+override the stamped hashes, or `{ versions: null }` to disable query strings):
 
 ```js
 import { bootRune } from './loader.js';
