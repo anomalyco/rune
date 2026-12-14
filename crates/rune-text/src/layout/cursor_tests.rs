@@ -960,3 +960,34 @@ fn midpoint_rounding_and_pill_caret_width_match_original_arithmetic() {
         assert_eq!(got.x1.to_bits(), expected_x1.to_bits(), "pill caret x1 width rounding mismatch at byte {byte}");
     }
 }
+
+#[test]
+fn trailing_empty_line_hit_test_handles_plain_and_inline_box_lines() {
+    let mut ts = TextSystem::default();
+    let style = TextStyle::new(14.0, 400.0);
+
+    // Trailing empty line without an inline box preserves EOF Downstream affinity.
+    let plain = layout(&mut ts, "alpha\n", Some(300.0));
+    let plain_last = plain.len() - 1;
+    let pm = *plain.get(plain_last).expect("trailing plain line").metrics();
+    let p_mid_y = (pm.block_min_coord + pm.block_max_coord) * 0.5;
+    for x in [-8.0f32, 0.0, 40.0] {
+        let c = cursor_from_point(&plain, x, p_mid_y);
+        let h = hit_line_middle(&plain, plain_last, x).expect("hit trailing plain line");
+        assert_eq!((c.index(), c.affinity()), (6, Affinity::Downstream));
+        assert_eq!((h.index(), h.affinity()), (6, Affinity::Downstream));
+    }
+
+    // Trailing line with an inline box at EOF still hit-tests the inline box cleanly.
+    let ib = [InlineBoxRun { at: 6, slot: InlineBox::new(40.0, 16.0), child: 0 }];
+    let boxed = ts.layout_inline_with("alpha\n", &[], &ib, style, 1.0, Some(300.0), RichLayoutOptions::default());
+    let box_last = boxed.len() - 1;
+    let bm = *boxed.get(box_last).expect("trailing inline-box line").metrics();
+    let b_mid_y = (bm.block_min_coord + bm.block_max_coord) * 0.5;
+    for x in [-8.0f32, 20.0, 80.0] {
+        let c = cursor_from_point(&boxed, x, b_mid_y);
+        let h = hit_line_middle(&boxed, box_last, x).expect("hit trailing inline-box line");
+        assert_eq!(c.index(), 6);
+        assert_eq!((h.index(), h.affinity()), (c.index(), c.affinity()));
+    }
+}
