@@ -477,11 +477,21 @@ fn horizontal_scroll_reserves_close_and_status_slot_at_rest_without_fading_or_ji
         assert_eq!(rect_of(&rt, &tkey)[2], r_before[2], "activating {id} must not resize it");
     }
 
-    // Long tab capped at 140pt truncates/fades while staying strictly left of its status slot.
-    let capped_lbl = child_of(&rt, "t-capped", "label");
+    // Long tab capped at 140pt: at rest its empty slot leaves the title running to the tab's end;
+    // under the pointer the title shows faded, strictly left of the close button.
+    rt.pointer_move(500.0, 70.0);
+    rt.frame(1.0 / 60.0);
+    let capped_rest = child_of(&rt, "t-capped", "label-rest");
     let capped_slot = child_of(&rt, "t-capped", "status");
     assert_eq!(rect_of(&rt, "t-capped")[2], 140.0);
-    assert!(capped_lbl.text_cut, "capped long label should truncate/fade");
+    assert!(capped_rest.text_cut, "capped long label should truncate/fade at the tab's end");
+    assert!(capped_rest.rect[0] + capped_rest.rect[2] > capped_slot.rect[0], "at rest the title runs over the empty slot");
+    let r_capped = rect_of(&rt, "t-capped");
+    rt.pointer_move(r_capped[0] + 10.0, r_capped[1] + r_capped[3] / 2.0);
+    rt.frame(1.0 / 60.0);
+    let capped_lbl = child_of(&rt, "t-capped", "label");
+    assert!(capped_lbl.opacity > 0.99, "the hovered title shows");
+    assert!(capped_lbl.text_cut, "capped long label should truncate/fade under the pointer");
     assert!(capped_lbl.rect[0] + capped_lbl.rect[2] <= capped_slot.rect[0] + 0.01);
 
     // Under hover_none(true), a closable tab with a status mark reserves extra room for the mark beside close.

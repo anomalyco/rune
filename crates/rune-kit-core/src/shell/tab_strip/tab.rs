@@ -90,8 +90,6 @@ pub(super) fn build(item: TabItemCore<'_>, at: Place, prev: Option<&str>, st: &S
     let group_torn = group_lifted && st.drag.torn_out();
     let editing = item.editor.is_some();
     let status = item.status;
-    // Emphasized whatever the pointer does; a hover emphasizes the rest (`title`, `status_slot`).
-    let emphasized = at.active || status.is_some() || editing;
     let icon_only = at.density == TabDensity::IconOnly;
     let dotted = matches!(status, Some(TabItemStatus::Attention | TabItemStatus::Unread | TabItemStatus::Failed));
     let busy = status == Some(TabItemStatus::Busy);
@@ -152,7 +150,7 @@ pub(super) fn build(item: TabItemCore<'_>, at: Place, prev: Option<&str>, st: &S
     let slot_auto_title = auto_help && (item.pinned || title_hides_on_hover(&at, has_slot, room, k));
     let auto_label_help = auto_help && !slot_auto_title;
     let title = (!icon_only).then(|| {
-        title(&item.title, item.editor, &at, TitleLook { vertical, emphasized: emphasized || touch, has_slot, room }, k)
+        title(&item.title, item.editor, &at, TitleLook { vertical, slot_at_rest: status.is_some() || touch, has_slot, room }, k)
     });
     pill = match (item.subtitle, title) {
         (Some(sub), Some(t)) if vertical => {
@@ -169,7 +167,7 @@ pub(super) fn build(item: TabItemCore<'_>, at: Place, prev: Option<&str>, st: &S
     };
     // What the pointer lays over the slot's ground where the tab has no overlay of its own.
     let hover_overlay = (overlay == Color::TRANSPARENT).then_some(c.hover);
-    let look = SlotLook { status, active: at.active, vertical, icon_only, hover_overlay, closable, composite, h, width: at.width, touch };
+    let look = SlotLook { status, active: at.active, icon_only, hover_overlay, closable, composite, h, width: at.width, touch };
     if let Some(slot) = status_slot(look, st, bind, &id, k) {
         pill = pill.child(slot);
     }
@@ -355,7 +353,10 @@ fn lead(avatar: Option<El>, glyph: Option<&'static rune::Icon>, active: bool, ba
 
 struct TitleLook {
     vertical: bool,
-    emphasized: bool,
+    /// The slot shows something without the pointer (a status mark, or a touch screen's close
+    /// button), so the title fades clear of it at rest. Otherwise the slot is empty until a
+    /// hover, and only the hovered title makes room for it, active tab or not.
+    slot_at_rest: bool,
     has_slot: bool,
     room: f32,
 }
@@ -364,7 +365,6 @@ struct TitleLook {
 struct SlotLook {
     status: Option<TabItemStatus>,
     active: bool,
-    vertical: bool,
     icon_only: bool,
     /// The overlay the slot's ground takes under the pointer, when the tab has none at rest.
     hover_overlay: Option<Color>,

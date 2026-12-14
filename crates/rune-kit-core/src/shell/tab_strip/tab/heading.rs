@@ -47,7 +47,7 @@ pub(in super::super) fn intrinsic_width(title: &str, has_slot: bool, touch_statu
 
 /// The title: clipped, never ellipsised, fading out before the status and close slot.
 pub(super) fn title(title: &str, editor: Option<El>, at: &Place, look: TitleLook, k: &Kit) -> El {
-    let TitleLook { vertical, emphasized, has_slot, room } = look;
+    let TitleLook { vertical, slot_at_rest, has_slot, room } = look;
     let c = &k.c;
     let font = title_font(k);
     let ink = if at.active || editor.is_some() { c.text_base } else { c.text_faint };
@@ -74,7 +74,7 @@ pub(super) fn title(title: &str, editor: Option<El>, at: &Place, look: TitleLook
         // short label or shifts neighbours. Fade only when the label overflows its clamped box.
         let margin = if has_slot { room } else { PLAIN_END };
         if title_hides_on_hover(at, has_slot, room, k) {
-            if emphasized {
+            if slot_at_rest {
                 let label = text(title.to_owned())
                     .key("label")
                     .font(font)
@@ -88,11 +88,25 @@ pub(super) fn title(title: &str, editor: Option<El>, at: &Place, look: TitleLook
             let rest = label.truncate_fade_width(fade / font.size);
             return row().key("title").grow(1.0).shrink().min_w(0.0).mr(PLAIN_END).child(hidden(rest.group_opacity(1.0, 0.0)));
         }
-        let fitted = label.truncate_fade_width(fade / font.size);
-        return row().key("title").grow(1.0).shrink().min_w(0.0).mr(margin).child(fitted);
+        if !has_slot || slot_at_rest {
+            let fitted = label.truncate_fade_width(fade / font.size);
+            return row().key("title").grow(1.0).shrink().min_w(0.0).mr(margin).child(fitted);
+        }
+        // The slot is empty at rest: a clamped title runs to the tab's end, and makes room for
+        // the close button only while the pointer shows it.
+        let rest = row().key("rest").grow(1.0).shrink().min_w(0.0).mr(PLAIN_END)
+            .child(hidden(label.clone().key("label-rest").truncate_fade_width(fade / font.size).group_opacity(1.0, 0.0)));
+        let hovered = hidden(
+            row()
+                .key("hovered")
+                .pin(Some(0.0), Some(0.0), Some(room), Some(0.0))
+                .group_opacity(0.0, 1.0)
+                .child(label.truncate_fade_width(fade / font.size)),
+        );
+        return row().key("title").grow(1.0).shrink().min_w(0.0).child(rest).child(hovered);
     }
     // A compact tab hides its title while the status or close slot would cover it.
-    if compact && emphasized {
+    if compact && slot_at_rest {
         // Hidden in place and in the rest colour, so nothing about it animates unseen.
         let label = text(title.to_owned())
             .key("label")
@@ -106,7 +120,7 @@ pub(super) fn title(title: &str, editor: Option<El>, at: &Place, look: TitleLook
     }
     let wrap = row().key("title").grow(1.0).shrink().min_w(0.0);
     let clipped = |label: El| label.truncate_fade_width(0.0);
-    if emphasized {
+    if slot_at_rest {
         // X-only linear fade preserves tall diacritics (Myanmar, Khmer, Thai) vertically, and
         // inheriting the strip's direction mirrors the fade onto the trailing close/status edge.
         return wrap.mr(if open { end } else { room }).clip_fade_x_linear(0.0, fade).child(clipped(label));
