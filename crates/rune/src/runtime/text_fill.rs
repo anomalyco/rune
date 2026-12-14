@@ -36,6 +36,23 @@ fn effective_reach(is_input: bool, rows: (f32, f32), reach: Option<f32>) -> f32 
     }
 }
 
+/// Whether `p` has any unshaped paragraph overlapping the inclusive vertical band `[top, bottom]`.
+#[inline]
+fn has_waiting_in_rows(p: &crate::text::ParagraphLayout, top: f32, bottom: f32) -> bool {
+    if !p.waiting() || top.is_nan() || bottom.is_nan() {
+        return false;
+    }
+    let start = match p.paragraphs.first() {
+        Some(first) if first.y + first.height >= top => 0,
+        Some(_) => p.paragraphs.partition_point(|q| q.y + q.height < top),
+        None => return false,
+    };
+    p.paragraphs[start..]
+        .iter()
+        .take_while(|q| q.y <= bottom)
+        .any(|q| !q.is_shaped() && q.y + q.height >= top)
+}
+
 #[inline]
 fn has_waiting_in_reach(
     p: &crate::text::ParagraphLayout,
@@ -48,9 +65,7 @@ fn has_waiting_in_reach(
     if eff_reach.is_infinite() {
         return true;
     }
-    p.paragraphs.iter().any(|q| {
-        !q.is_shaped() && q.y + q.height >= rows.0 - eff_reach && q.y <= rows.1 + eff_reach
-    })
+    has_waiting_in_rows(p, rows.0 - eff_reach, rows.1 + eff_reach)
 }
 
 /// Visible vertical row range (in unscaled layout device pixels) drawn by `paint_content` and `fill_visible_by_line`.
@@ -87,16 +102,7 @@ impl types::TreeState {
             let Some(crate::text::TextLayout::Paragraphs(p)) = &n.text_layout() else {
                 return false;
             };
-            if !p.waiting() {
-                return false;
-            }
-            if n.input.is_some() {
-                return true;
-            }
-            let reach = (r1 - r0).max(0.0) + 1.0;
-            p.paragraphs
-                .iter()
-                .any(|q| !q.is_shaped() && q.y + q.height >= r0 - reach && q.y <= r1 + reach)
+            has_waiting_in_reach(p, (r0, r1), effective_reach(n.input.is_some(), (r0, r1), None))
         })
     }
 }
@@ -252,11 +258,7 @@ impl RuntimeCore {
             };
         let rows = visible_text_rows(spec, rest_y, shown, tk, raster, s);
         let rows = (rows.start, rows.end);
-        if !p
-            .paragraphs
-            .iter()
-            .any(|q| !q.is_shaped() && q.y + q.height >= rows.0 && q.y <= rows.1)
-        {
+        if !has_waiting_in_rows(p, rows.0, rows.1) {
             return;
         }
         let unwrapped = !spec.wrap;
@@ -421,15 +423,7 @@ impl RuntimeCore {
                     - TextFlow::Paragraphs(&p).full_width())
                 .abs()
                     > 0.5;
-            if is_input {
-                more |= built.waiting();
-            } else {
-                more |= built.paragraphs.iter().any(|q| {
-                    !q.is_shaped()
-                        && q.y + q.height >= rows.0 - eff_reach
-                        && q.y <= rows.1 + eff_reach
-                });
-            }
+            more |= has_waiting_in_reach(&built, rows, eff_reach);
             let n = &mut self.tree.nodes[i];
             n.set_text_layout(Some(crate::text::TextLayout::Paragraphs(built)));
             n.set_text_epoch(self.text.text_epoch());

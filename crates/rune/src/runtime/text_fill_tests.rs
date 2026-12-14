@@ -28,7 +28,7 @@ fn assert_balanced(events: &[(FrameStage, StageBoundary)]) {
     assert!(stack.is_empty(), "unclosed stages: {stack:?} in {events:?}");
 }
 
-fn shaped_count(rt: &Runtime<DocState>, key: &str) -> usize {
+fn doc_layout<S: 'static>(rt: &Runtime<S>, key: &str) -> Rc<crate::text::ParagraphLayout> {
     let node = rt
         .core()
         .tree
@@ -39,7 +39,15 @@ fn shaped_count(rt: &Runtime<DocState>, key: &str) -> usize {
     let Some(crate::text::TextLayout::Paragraphs(p)) = node.text_layout() else {
         panic!("expected ParagraphLayout for {key}");
     };
-    p.paragraphs.iter().filter(|q| q.is_shaped()).count()
+    p.clone()
+}
+
+fn shaped_count<S: 'static>(rt: &Runtime<S>, key: &str) -> usize {
+    doc_layout(rt, key)
+        .paragraphs
+        .iter()
+        .filter(|q| q.is_shaped())
+        .count()
 }
 
 fn waiting_in_reach(rt: &Runtime<DocState>, key: &str) -> bool {
@@ -331,4 +339,400 @@ fn budgeted_fill_text_rotates_cursor_so_later_visible_blocks_are_not_starved() {
         shaped_count(&rt, "doc-b") > b1,
         "second budgeted pass must rotate cursor and advance doc-b instead of starving it"
     );
+}
+
+fn linear_rows_oracle(p: &crate::text::ParagraphLayout, top: f32, bottom: f32) -> bool {
+    p.waiting()
+        && p.paragraphs
+            .iter()
+            .any(|q| !q.is_shaped() && q.y + q.height >= top && q.y <= bottom)
+}
+
+fn linear_reach_oracle(
+    p: &crate::text::ParagraphLayout,
+    rows: (f32, f32),
+    eff_reach: f32,
+) -> bool {
+    if !p.waiting() {
+        return false;
+    }
+    if eff_reach.is_infinite() {
+        return true;
+    }
+    linear_rows_oracle(p, rows.0 - eff_reach, rows.1 + eff_reach)
+}
+
+fn build_by_line_layout(
+    ts: &mut TextSystem,
+    content: &str,
+    scale: f32,
+    max_width: Option<f32>,
+) -> Rc<crate::text::ParagraphLayout> {
+    let style = TextStyle::new(12.0, 400.0).mono();
+    let mut input = crate::text::TextInput::plain(content, &[], style);
+    input.by_line = true;
+    match ts.layout_text(&input, false, scale, max_width, parley::Alignment::Start, None) {
+        TextLayout::Paragraphs(p) => p,
+        _ => panic!("expected ParagraphLayout for by_line text"),
+    }
+}
+
+fn assert_layout_matches_linear_oracle(p: &crate::text::ParagraphLayout, label: &str) {
+    assert!(p.waiting(), "{label}: fixture must retain waiting paragraphs");
+    let mut seen_rows = (false, false);
+    let mut seen_reach = (false, false);
+
+    let mut check_rows = |top: f32, bottom: f32| {
+        let actual = has_waiting_in_rows(p, top, bottom);
+        let expected = linear_rows_oracle(p, top, bottom);
+        assert_eq!(actual, expected, "{label}: rows=({top}, {bottom})");
+        seen_rows.0 |= !actual;
+        seen_rows.1 |= actual;
+    };
+    let mut check_reach = |rows: (f32, f32), eff_reach: f32| {
+        let actual = has_waiting_in_reach(p, rows, eff_reach);
+        let expected = linear_reach_oracle(p, rows, eff_reach);
+        assert_eq!(actual, expected, "{label}: rows={rows:?}, reach={eff_reach}");
+        seen_reach.0 |= !actual;
+        seen_reach.1 |= actual;
+    };
+
+    let reaches = [0.0_f32, 0.5, 1.0, f32::INFINITY];
+    for q in &p.paragraphs {
+        let y0 = q.y;
+        let y1 = q.y + q.height;
+        for (top, bottom) in [
+            (y0, y0),
+            (y1, y1),
+            (y0 - 0.25, y0 - 0.25),
+            (y0 + 0.25, y0 + 0.25),
+            (y1 - 0.25, y1 - 0.25),
+            (y1 + 0.25, y1 + 0.25),
+            (y0 - 0.25, y0 + 0.25),
+            (y1 - 0.25, y1 + 0.25),
+            (y0, y1),
+            (y0 + 0.25, y1 - 0.25),
+            (y0 - 0.25, y1 + 0.25),
+            (y0 + 40.0, y0 - 40.0),
+            (y1 + 40.0, y1 - 40.0),
+        ] {
+            check_rows(top, bottom);
+        }
+        for &reach in &reaches {
+            check_reach((y0, y0), reach);
+            check_reach((y1, y1), reach);
+            check_reach((y0 - 0.25, y1 + 0.25), reach);
+            check_reach((y0 + 40.0, y0 - 40.0), reach);
+        }
+    }
+
+    let last_end = p.paragraphs.last().map_or(0.0, |q| q.y + q.height);
+    let specials = [
+        (-100.0, -0.25),
+        (last_end + 0.25, last_end + 100.0),
+        (0.0, last_end),
+        (f32::NEG_INFINITY, f32::INFINITY),
+        (f32::INFINITY, f32::INFINITY),
+        (f32::NEG_INFINITY, f32::NEG_INFINITY),
+        (f32::INFINITY, f32::NEG_INFINITY),
+        (f32::NEG_INFINITY, 0.0),
+        (last_end + 1.0, f32::INFINITY),
+        (f32::NAN, 0.0),
+        (0.0, f32::NAN),
+        (f32::NAN, f32::NAN),
+        (f32::NAN, f32::INFINITY),
+        (f32::NEG_INFINITY, f32::NAN),
+    ];
+    for (top, bottom) in specials {
+        check_rows(top, bottom);
+        for &reach in &reaches {
+            check_reach((top, bottom), reach);
+        }
+    }
+    check_reach((0.0, last_end), f32::NAN);
+
+    assert!(
+        seen_rows.0 && seen_rows.1,
+        "{label}: has_waiting_in_rows must observe both false and true",
+    );
+    assert!(
+        seen_reach.0 && seen_reach.1,
+        "{label}: has_waiting_in_reach must observe both false and true",
+    );
+}
+
+#[test]
+fn has_waiting_in_rows_and_reach_match_linear_oracle_across_edges_and_special_floats() {
+    let mut ts = TextSystem::default();
+
+    // 1. Separated 512-line `by_line` layout (blank lines prevent run coalescing), partially
+    //    filled in the middle so shaped and waiting records alternate around a shaped interior.
+    let separated_src = (0..=512)
+        .map(|i| format!("line {i:03} ok"))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let separated_base = build_by_line_layout(&mut ts, &separated_src, 1.0, Some(360.0));
+    let mid_sep = &separated_base.paragraphs[separated_base.paragraphs.len() / 2];
+    let (separated, _) = ts
+        .fill_paragraphs(
+            &separated_base,
+            std::time::Duration::MAX,
+            (mid_sep.y, mid_sep.y + 80.0),
+            0.0,
+        )
+        .expect("partial fill separated layout");
+    assert_eq!(separated.paragraphs.len(), 1_025);
+    assert_layout_matches_linear_oracle(&separated, "separated-512");
+
+    // 2. Dense multi-run `by_line` layout (> RUN_LINES = 512), partially filled in the middle so a
+    //    waiting run splits between remaining multi-line waiting runs.
+    let dense_src = (0..1_200)
+        .map(|i| format!("dense {i:04} ok"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let dense_base = build_by_line_layout(&mut ts, &dense_src, 1.0, Some(360.0));
+    assert!(
+        dense_base
+            .paragraphs
+            .iter()
+            .filter(|q| !q.is_shaped() && q.lines > 1)
+            .count()
+            >= 2,
+        "dense layout must contain multiple waiting runs",
+    );
+    let dense_mid_y = dense_base
+        .paragraphs
+        .last()
+        .map_or(0.0, |q| (q.y + q.height) * 0.5);
+    let (dense, _) = ts
+        .fill_paragraphs(
+            &dense_base,
+            std::time::Duration::MAX,
+            (dense_mid_y, dense_mid_y + 80.0),
+            0.0,
+        )
+        .expect("partial fill dense multi-run layout");
+    assert_layout_matches_linear_oracle(&dense, "dense-multi-run");
+
+    // 3. Wrapped multi-line `by_line` layout at fractional 1.333_333_4x scale, partially filled in
+    //    the middle to exercise `y.floor()` vs `y.round()` fractional-phase boundaries.
+    let scale = 1.333_333_4_f32;
+    let wrapped_src = (0..256)
+        .map(|i| {
+            if i % 8 == 0 {
+                format!(
+                    "wrapped paragraph {i:03} with enough words to break across multiple visual lines at narrow width"
+                )
+            } else {
+                format!("row {i:03} ok")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let wrapped_base = build_by_line_layout(&mut ts, &wrapped_src, scale, Some(160.0 * scale));
+    let wrapped_mid_y = wrapped_base
+        .paragraphs
+        .last()
+        .map_or(0.0, |q| (q.y + q.height) * 0.5);
+    let (wrapped, _) = ts
+        .fill_paragraphs(
+            &wrapped_base,
+            std::time::Duration::MAX,
+            (wrapped_mid_y, wrapped_mid_y + 80.0),
+            0.0,
+        )
+        .expect("partial fill wrapped fractional-scale layout");
+    assert!(
+        wrapped
+            .paragraphs
+            .iter()
+            .any(|q| q.is_shaped() && q.layout.len() > 1),
+        "wrapped fractional-scale layout must contain multi-line shaped paragraphs",
+    );
+    assert_layout_matches_linear_oracle(&wrapped, "wrapped-1.333x");
+
+    // 4. Fully filled layout (`!waiting()`) must short-circuit to false across all queries.
+    let (filled, _) = ts
+        .fill_paragraphs(
+            &wrapped,
+            std::time::Duration::MAX,
+            (0.0, f32::INFINITY),
+            f32::INFINITY,
+        )
+        .expect("full fill layout");
+    assert!(!filled.waiting());
+    assert!(!has_waiting_in_rows(&filled, f32::NEG_INFINITY, f32::INFINITY));
+    assert!(!has_waiting_in_reach(&filled, (0.0, 100.0), f32::INFINITY));
+    assert!(!has_waiting_in_rows(&filled, f32::NAN, f32::NAN));
+}
+
+struct SeparatedScrollState {
+    sibling: &'static str,
+    body: String,
+}
+
+fn separated_scroll_view(s: &SeparatedScrollState, _: &mut Cx<SeparatedScrollState>) -> El {
+    let sibling = el()
+        .key("sibling")
+        .size(if s.sibling == "A" { 100.0 } else { 140.0 }, 20.0)
+        .fill(if s.sibling == "A" {
+            Color::WHITE
+        } else {
+            Color::BLACK
+        });
+    let scroll = col()
+        .key("scroll")
+        .size(300.0, 220.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .child(
+            text(s.body.as_str())
+                .key("doc")
+                .font(TextStyle::new(12.0, 400.0).mono())
+                .w(280.0)
+                .wrap()
+                .by_line(),
+        );
+    col().size(300.0, 260.0).child(sibling).child(scroll)
+}
+
+fn scroll_id<S: 'static>(rt: &Runtime<S>, key: &str) -> NodeId {
+    rt.core()
+        .tree
+        .nodes
+        .iter()
+        .find(|n| n.named(key))
+        .expect("named scroll node")
+        .id
+}
+
+fn scroll_offset<S: 'static>(rt: &Runtime<S>, key: &str) -> f64 {
+    let id = scroll_id(rt, key);
+    rt.core().scroll.scrolls[&id].offset
+}
+
+#[test]
+fn settled_separated_by_line_view_stays_idle_and_preserves_offscreen_waiting_across_sibling_updates()
+{
+    let body = (0..=2_048)
+        .map(|i| format!("line {i:04} ok"))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let mut rt = Runtime::new(
+        SeparatedScrollState { sibling: "A", body },
+        separated_scroll_view,
+        (300.0, 260.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    let settle = |rt: &mut Runtime<SeparatedScrollState>| {
+        for _ in 0..256 {
+            if !rt.core().text_fill_due() {
+                break;
+            }
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(
+            !rt.core().text_fill_due(),
+            "visible viewport and margin must settle cleanly",
+        );
+    };
+    settle(&mut rt);
+
+    let p_top = doc_layout(&rt, "doc");
+    assert_eq!(p_top.paragraphs.len(), 4_097);
+    assert!(
+        p_top.waiting(),
+        "settled top view must preserve off-screen waiting records",
+    );
+    let shaped_top = shaped_count(&rt, "doc");
+    assert!(
+        shaped_top < 2_400,
+        "settled top view must leave off-screen waiting lines unshaped: shaped={shaped_top}",
+    );
+
+    let events = Rc::new(RefCell::new(Vec::<(FrameStage, StageBoundary)>::new()));
+    let sink = events.clone();
+    let spec = AppSpec::new("text-fill-separated", (300.0, 260.0), || (), |_, _| el());
+    let mut app =
+        App::new(spec).on_frame_stage(move |e| sink.borrow_mut().push((e.stage(), e.boundary())));
+    let obs = crate::frame::stage::new_host_observability(app.observability.take(), Some("main"));
+    let mut seq = 1u64;
+
+    let mut assert_sibling_toggles_idle = |rt: &mut Runtime<SeparatedScrollState>, phase: &str| {
+        let expected_shaped = shaped_count(rt, "doc");
+        let expected_gen = rt.core().tree.text_fill_gen;
+        let expected_offset = scroll_offset(rt, "scroll");
+        for next in ["B", "A"] {
+            rt.update(|s, _| s.sibling = next);
+            events.borrow_mut().clear();
+            {
+                let _scope = obs.scope_stages(Some(seq));
+                let _rt_guard = crate::frame::stage::StageGuard::enter(FrameStage::Runtime);
+                rt.frame(1.0 / 60.0);
+            }
+            seq += 1;
+            let captured = events.borrow().clone();
+            assert_balanced(&captured);
+            assert!(
+                !captured.iter().any(|&(s, _)| s == FrameStage::Text),
+                "{phase} toggle -> {next} must emit 0 FrameStage::Text spans: {captured:?}",
+            );
+            assert_eq!(
+                shaped_count(rt, "doc"),
+                expected_shaped,
+                "{phase} toggle -> {next} must not shape off-screen paragraphs",
+            );
+            assert_eq!(
+                rt.core().tree.text_fill_gen,
+                expected_gen,
+                "{phase} toggle -> {next} must not advance text_fill_gen",
+            );
+            assert_eq!(
+                scroll_offset(rt, "scroll").to_bits(),
+                expected_offset.to_bits(),
+                "{phase} toggle -> {next} must preserve scroll offset",
+            );
+            assert!(
+                !rt.core().text_fill_due(),
+                "{phase} toggle -> {next} must keep text_fill_due false",
+            );
+            assert!(
+                doc_layout(rt, "doc").waiting(),
+                "{phase} toggle -> {next} must preserve off-screen waiting paragraphs",
+            );
+        }
+    };
+
+    assert_sibling_toggles_idle(&mut rt, "top");
+
+    // Jump scroll to the middle of the 4,097-record document, shape visible + margin, settle,
+    // and verify sibling toggles stay completely idle there too.
+    let total_h = p_top.paragraphs.last().map_or(0.0, |q| q.y + q.height);
+    let mid_offset = f64::from(total_h * 0.5).floor();
+    let sid = scroll_id(&rt, "scroll");
+    rt.core_mut().scroll.scrolls.get_mut(&sid).unwrap().offset = mid_offset;
+    rt.frame(1.0 / 60.0);
+    settle(&mut rt);
+
+    let p_mid = doc_layout(&rt, "doc");
+    assert_eq!(p_mid.paragraphs.len(), 4_097);
+    assert!(
+        p_mid.waiting(),
+        "settled middle view must still preserve off-screen waiting records",
+    );
+    let shaped_mid = shaped_count(&rt, "doc");
+    assert!(
+        shaped_mid > shaped_top,
+        "scrolling to middle must shape newly visible/margin records: mid={shaped_mid}, top={shaped_top}",
+    );
+    assert!(
+        shaped_mid < 2_600,
+        "settled middle view must keep distant records unshaped: shaped={shaped_mid}",
+    );
+    assert_eq!(scroll_offset(&rt, "scroll").to_bits(), mid_offset.to_bits());
+
+    assert_sibling_toggles_idle(&mut rt, "middle");
 }
