@@ -378,7 +378,7 @@ fn a11y_activation_materializes_all_deferred_rows() {
         input_row: None,
         edit: TextEdit::new(""),
     };
-    let (mut culled, reference) = paired_runtimes(state, (960.0, 600.0));
+    let (mut culled, mut reference) = paired_runtimes(state, (960.0, 600.0));
     assert!(node_by_key(&culled, "title-290").text_layout().is_none());
 
     culled.a11y_activate("test");
