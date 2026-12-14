@@ -109,6 +109,42 @@ impl TreeState {
     /// entries, so neither named nor digest-backed memos are double-counted across
     /// `rune.runtime.nodes` and `rune.runtime.memo.{live,cold}` while non-memo shared `Rc`s
     /// (such as `FrozenMap`, `ParkedKey::List`, or sibling clones) are counted once.
+    fn has_shared_rcs(&self) -> bool {
+        self.nodes.iter().any(|n| {
+            n.key.as_ref().is_some_and(|k| Rc::strong_count(k) > 1)
+                || n.handlers.get().is_some()
+                || n.vis.cold.extra_get().is_some_and(|ex| {
+                    n.vis.cold.extra_strong_count() > 1
+                        || ex.cold.get().is_some_and(|vc| {
+                            ex.cold.strong_count() > 1 || vc.rare.strong_count() > 1
+                        })
+                })
+                || n.cold.extra().is_some_and(|ex| {
+                    ex.text.as_ref().is_some_and(|tn| {
+                        tn.spec.strong_count() > 1
+                            || matches!(&tn.spec.content, crate::el::TextStr::Shared(rc) if Rc::strong_count(rc) > 1)
+                            || matches!(
+                                &tn.spec.spans,
+                                crate::el::SharedSpans::Shared(rc)
+                                    | crate::el::SharedSpans::SharedCertified(rc, _)
+                                    if Rc::strong_count(rc) > 1
+                            )
+                            || matches!(
+                                &tn.spec.spans,
+                                crate::el::SharedSpans::ColorShared(rc, _)
+                                    if Rc::strong_count(rc) > 1
+                            )
+                            || !tn.spec.cold.is_empty()
+                    }) || ex.cold.get().is_some_and(|c| {
+                        ex.cold.strong_count() > 1
+                            || c.focus.strong_count() > 1
+                            || c.rare.strong_count() > 1
+                            || c.memo.as_ref().is_some_and(|(p, _)| Rc::strong_count(p) > 1)
+                    })
+                })
+        })
+    }
+
     pub(in crate::runtime) fn retained_bytes_with_memo(
         &self,
         memo: Option<&crate::memo::MemoCache>,
@@ -116,6 +152,7 @@ impl TreeState {
         let mut seen: HashSet<usize> = HashSet::default();
         if let Some(cache) = memo
             && !cache.is_empty()
+            && self.has_shared_rcs()
         {
             cache.seed_owned_rc_addrs(&mut seen);
         }

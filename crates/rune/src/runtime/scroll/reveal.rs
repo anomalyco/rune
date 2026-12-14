@@ -206,10 +206,10 @@ impl RuntimeCore {
         if glide && self.try_begin_glide_reveal(app, r, released) {
             return;
         }
-        let (mut window, was) = self.reveal_row_once(app, r, true, !glide, released);
+        let (mut window, was) = self.reveal_row_once(app, r, true, instant || glide, !glide, released);
         for _ in 0..8 {
             if !window { break; }
-            window = self.reveal_row_once(app, r, false, !glide, released).0;
+            window = self.reveal_row_once(app, r, false, instant || glide, !glide, released).0;
         }
         if glide {
             if let Some(Was { id, offset: start, glide: v, viewport }) = was
@@ -242,7 +242,7 @@ impl RuntimeCore {
                 moved
             });
             if clamped && self.virtual_viewport_uncovered() {
-                let mut vtx = Tx { commit: Commit::Instant, ..Tx::default() };
+                let mut vtx = Tx { commit: if instant { Commit::Instant } else { Commit::Animate }, ..Tx::default() };
                 vtx.cold_mut().full_virtual_window = true;
                 self.commit_virtual_scroll(app, &vtx);
                 if let Some(i) = self.tree.nodes.iter().position(|n| n.id == id) {
@@ -600,7 +600,7 @@ impl RuntimeCore {
     /// One placement of [`Self::reveal_row`]: whether it committed, and on the first, where the
     /// viewport stood before. After the first, it moves only when the row would land somewhere
     /// else.
-    fn reveal_row_once(&mut self, app: &mut dyn AppDriver, r: &ScrollReveal, first: bool, full_window: bool, released: &[NodeId]) -> (bool, Option<Was>) {
+    fn reveal_row_once(&mut self, app: &mut dyn AppDriver, r: &ScrollReveal, first: bool, instant: bool, full_window: bool, released: &[NodeId]) -> (bool, Option<Was>) {
         let (scope, key, highlight, center) = (r.scope.as_deref(), r.key.as_str(), r.highlight.as_deref(), r.center);
         let Some(g) = self.resolve_reveal_geometry(r) else { return (false, None) };
         let detach = g.stick && released.contains(&g.id);
@@ -669,7 +669,7 @@ impl RuntimeCore {
         }
         let window = if first || g.estimated { self.virtual_window_changed() } else { self.virtual_viewport_uncovered() };
         if window {
-            let mut vtx = Tx { commit: Commit::Instant, ..Tx::default() };
+            let mut vtx = Tx { commit: if instant { Commit::Instant } else { Commit::Animate }, ..Tx::default() };
             if full_window { vtx.cold_mut().full_virtual_window = true; }
             self.commit_virtual_scroll(app, &vtx);
             // The commit measured rows that were estimates: the next placement clamps to the end

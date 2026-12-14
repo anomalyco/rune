@@ -407,6 +407,16 @@ impl RuntimeCore {
                 // finishes settling, this stack rebases onto the new resting pixel phase instead
                 // of resuming a stale pre-scroll `from_corr`.
                 self.paint.pixel_snap.rest_rigid(id, raw);
+            } else if should_snap_scroll_to_pixels(s, self.text.draws_outline_glides()) {
+                // Match `is_scroll`: atlas-only smoothing modes (e.g. macOS default
+                // `FontSmoothing::On`) snap rigid growth translations to whole physical pixels so
+                // streaming growth keeps `PaintKeep` and glyph `subpy` stable without per-frame
+                // subpixel glyph allocations.
+                self.paint.pixel_snap.rest_rigid(id, raw);
+                if !pcold.rigid_gliding[1] {
+                    next_cold.rigid_corr[1] = 0.0;
+                    next_cold.rigid_gliding[1] = false;
+                }
             } else {
                 let stack_moving = self.growth_stack_moving(id);
                 if scroll_snapped_y || self.enclosing_scroll_snapped_y(i) {

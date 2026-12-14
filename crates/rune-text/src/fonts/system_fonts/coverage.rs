@@ -199,6 +199,7 @@ impl TextSystem {
         include_symbols: bool,
     ) -> Vec<FamilyId> {
         let mut ids = Vec::new();
+        let lazy_pua = self.active_lazy_pua_families();
         let system = self.system_mono.as_deref().unwrap_or_default();
         let mono_scripts = self.mono_scripts.as_deref().unwrap_or(&[]);
         let collection = &mut self.font_cx.collection;
@@ -206,6 +207,7 @@ impl TextSystem {
         let push_tail = |collection: &mut Collection, primary: &str, extra: &[&'static str], ids: &mut Vec<FamilyId>| {
             push_family_ids(collection, aliases, family_list(primary, system, self.sans.as_str()), ids);
             push_named_ids(collection, aliases, extra.iter().copied(), ids);
+            push_named_ids(collection, aliases, lazy_pua.iter().map(String::as_str), ids);
             if include_symbols {
                 let symbols = non_emoji(&self.symbol_families, self.emoji);
                 push_named_ids(collection, aliases, symbols, ids);

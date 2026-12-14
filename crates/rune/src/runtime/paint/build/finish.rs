@@ -19,7 +19,7 @@ pub(super) struct PaintFrameInit {
     pub(super) now: f64,
     pub(super) vp: [f32; 4],
     pub(super) glyph_count: usize,
-    pub(super) ambient: Option<f32>,
+    pub(super) ambient: Option<f64>,
     pub(super) layers: Vec<(usize, usize, usize)>,
     pub(super) paint_state_hash: u64,
     pub(super) flying: bool,

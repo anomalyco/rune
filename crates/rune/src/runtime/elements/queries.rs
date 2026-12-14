@@ -214,7 +214,7 @@ impl RuntimeCore {
     /// [`Self::presented`] and [`Self::presented_pose`] agree with [`Self::elements`] and paint).
     pub(super) fn presented_index(&self, selector: &str) -> Option<usize> {
         self.tree.nodes.iter().enumerate().position(|(i, n)| {
-            crate::flight::selects(selector, &n.path, n.key.as_deref())
+            n.named(selector)
                 && self.scene.presented(n.id).is_some()
                 && !self.subtree_unmounted(i)
         })

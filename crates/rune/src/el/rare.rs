@@ -10,8 +10,9 @@ use crate::cold::{Cold, Empty};
 use crate::el::{A11y, Anchor, FocusSpec, GrowthSpec, ImePurpose, InputSpec, OptionAsAlt, ScrollAxes, ScrollEdges, ScrollSpec, Sticky, WindowDrag};
 
 /// Common element cold fields kept inline (`<= 160 B` on 64-bit, matching `NodeCold`) so elements
-/// that only set `label`, `help`, `a11y`, `focus`, `input`, `transition`, `scroll`, `motion`, or
-/// `memo` avoid allocating the ~750 B [`ElRare`] tail. Rare fields auto-deref through `rare`.
+/// that only set `label`, `help`, `a11y`, `focus`, `input`, `scroll`, `trace_name`,
+/// `trace_namespace`, or `memo` avoid allocating the ~750 B [`ElRare`] tail. Rare fields
+/// auto-deref through `rare`.
 #[derive(Clone)]
 pub(crate) struct ElCold {
     pub(crate) rare: Cold<ElRare>,
@@ -19,12 +20,12 @@ pub(crate) struct ElCold {
     /// Memo attachment preserved when `cold_mut()` materializes `ElCold` on a memo placeholder.
     pub(crate) memo: Option<crate::memo::BuiltRc>,
     pub(crate) input: Option<Box<InputSpec>>,
-    pub(crate) transition: Option<Box<Transition>>,
     /// `El::level` and `El::expanded`.
     pub(crate) a11y: A11y,
     pub(crate) label: Option<std::borrow::Cow<'static, str>>,
-    pub(crate) help: Option<String>,
-    pub(crate) motion: Option<Spring>,
+    pub(crate) help: Option<Box<str>>,
+    pub(crate) trace_name: Option<&'static str>,
+    pub(crate) trace_namespace: Option<(&'static str, &'static str)>,
     pub(crate) time_scale: f32,
     pub(crate) scroll: Option<ScrollSpec>,
     pub(crate) scroll_axes: ScrollAxes,
@@ -78,8 +79,8 @@ pub(crate) enum RowBottom {
 pub(crate) struct ElRare {
     pub(crate) looping: Option<Box<rune_motion::LoopSpec>>,
     pub(crate) loop_times: Option<u32>,
-    pub(crate) trace_name: Option<&'static str>,
-    pub(crate) trace_namespace: Option<(&'static str, &'static str)>,
+    pub(crate) transition: Option<Box<Transition>>,
+    pub(crate) motion: Option<Spring>,
     pub(crate) ride_bottom: Option<RowBottom>,
     /// A role outside `RoleTag`'s table, read when the tag is `RoleTag::CUSTOM`.
     pub(crate) role: &'static str,
@@ -210,11 +211,11 @@ impl Empty for ElCold {
         focus: Cold::NONE,
         memo: None,
         input: None,
-        transition: None,
         a11y: A11y::EMPTY,
         label: None,
         help: None,
-        motion: None,
+        trace_name: None,
+        trace_namespace: None,
         time_scale: 1.0,
         scroll: None,
         scroll_axes: ScrollAxes::Y,
@@ -229,7 +230,7 @@ impl Empty for ElCold {
 
 impl Empty for ElRare {
     const EMPTY: &'static Self = &ElRare {
-        looping: None, loop_times: None, trace_name: None, trace_namespace: None,
+        looping: None, loop_times: None, transition: None, motion: None,
         ride_bottom: None, role: "group", live: Vec::new(), above: None, above_boundary: None,
         portal: None, span_y_of: None, frame_motion: None, opacity_motion: None, lead: None,
         animated_changes: false, unmirrored: false, width_leads: false, instant_entrances: false, option_as_alt: OptionAsAlt::None,

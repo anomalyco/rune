@@ -748,7 +748,7 @@ fn fill_rects<S>(rt: &Runtime<S>, hex: &str) -> Vec<[f32; 4]> {
     let want = rune::color::hex(hex).unwrap().premul(1.0);
     rt.instances
         .iter()
-        .filter(|i| i.params[1] == rune::render::KIND_RECT && i.fill.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-3))
+        .filter(|i| i.params[1] == rune::render::KIND_RECT && i.fill[3] > 1e-3 && i.fill[3] <= want[3] + 1e-3 && (0..3).all(|k| (i.fill[k] - want[k] * (i.fill[3] / want[3])).abs() < 1e-3))
         .map(|i| i.rect)
         .collect()
 }

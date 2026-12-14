@@ -182,6 +182,7 @@ impl TextSystem {
         let _ = is_default;
         let (sans, mono) = families::slots(families.0, families.1);
         let family_features_hash = fonts::family_features::family_features_map_hash(&family_features);
+        let layout_tracker = layout::cache::LayoutTracker::shared();
         TextSystem {
             script_fallbacks,
             family_features,
@@ -192,6 +193,10 @@ impl TextSystem {
             system_fonts,
             measurer,
             font_cx: FontContext { collection, source_cache },
+            layouts: Cache::with_tracker(layout_tracker.clone()),
+            elisions: Cache::with_tracker(layout_tracker.clone()),
+            paragraphs: Cache::with_tracker(layout_tracker.clone()),
+            runs: Cache::with_tracker(layout_tracker),
             families: (families.0.to_owned(), families.1.to_owned()),
             sans,
             mono,
@@ -209,7 +214,7 @@ impl TextSystem {
     /// live [`TextSystem`] in thread-local storage.
     pub(crate) fn empty() -> Self {
         let collection = Collection::new(CollectionOptions { shared: false, system_fonts: false });
-        let layout_tracker = layout::cache::LayoutTracker::shared();
+        let layout_tracker = layout::cache::LayoutTracker::empty();
         TextSystem {
             font_cx: FontContext { collection, source_cache: SourceCache::default() },
             layout_cx: layout::shaper_gauge::TrackedLayoutCx::new(),

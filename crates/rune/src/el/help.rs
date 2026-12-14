@@ -298,7 +298,7 @@ impl El {
                 rare.help_cut_rest = 0;
             }
             let cold = self.cold_mut();
-            cold.help = (!text.is_empty()).then_some(text);
+            cold.help = (!text.is_empty()).then(|| text.into_boxed_str());
             cold.help_cut = false;
         }
         self
@@ -364,8 +364,8 @@ impl El {
     fn help_row_inner(mut self, text: String) -> Self {
         match self.cold.get_mut_if_some().and_then(|c| c.help.as_mut()) {
             Some(h) => {
-                h.push(HELP_ROW);
-                h.push_str(&text);
+                let mut s = String::with_capacity(h.len() + HELP_ROW.len_utf8() + text.len());
+                s.push_str(h); s.push(HELP_ROW); s.push_str(&text); *h = s.into_boxed_str();
             }
             None => {
                 self.set_help(text);
@@ -386,22 +386,21 @@ impl El {
 
     fn help_keys_inner(mut self, keys: &mut dyn Iterator<Item = HelpKey>) -> Self {
         if let Some(cold) = self.cold.get_mut_if_some() && let Some(h) = cold.help.as_mut() {
-            let mut idx = h.matches(HELP_KEY).count() as u32;
+            let mut s = String::from(&**h);
+            let mut idx = s.matches(HELP_KEY).count() as u32;
             for k in keys {
                 if !k.label.contains([HELP_KEY, HELP_ROW]) {
                     if k.icon.is_none() && k.label.is_empty() {
                         continue;
                     }
-                    h.push(HELP_KEY);
-                    h.push_str(&k.label);
+                    s.push(HELP_KEY);
+                    s.push_str(&k.label);
                 } else {
                     let has_text = k.label.chars().any(|c| c != HELP_KEY && c != HELP_ROW);
-                    if k.icon.is_none() && !has_text {
-                        continue;
-                    }
-                    h.push(HELP_KEY);
+                    if k.icon.is_none() && !has_text { continue; }
+                    s.push(HELP_KEY);
                     if has_text {
-                        h.extend(k.label.chars().filter(|&c| c != HELP_KEY && c != HELP_ROW));
+                        s.extend(k.label.chars().filter(|&c| c != HELP_KEY && c != HELP_ROW));
                     }
                 }
                 if let Some(icon) = k.icon {
@@ -409,6 +408,7 @@ impl El {
                 }
                 idx += 1;
             }
+            *h = s.into_boxed_str();
         }
         self
     }
