@@ -197,6 +197,23 @@ fn pixels_fit_matrix_matches_snapshot_and_pointer_helpers_across_fractional_scal
                 approx_rect(helper_rect, painted_rect, 1e-4, &format!("{label} rect"));
                 approx_rect(helper_crop, painted_crop, 1e-5, &format!("{label} crop"));
 
+                // Exact top-left and bottom-right corners of `placement_scaled` must round-trip
+                // cleanly without 1-ULP rejection (including `[101.3, 77.7]` at 1.5x and 1.75x).
+                let tl = [helper_rect[0], helper_rect[1]];
+                let br = [helper_rect[0] + helper_rect[2], helper_rect[1] + helper_rect[3]];
+                approx_pt(
+                    fit.source_point_scaled(place, elem, img_size, tl, scale),
+                    [helper_crop[0] * img_size.0 as f32, helper_crop[1] * img_size.1 as f32],
+                    1e-3,
+                    &format!("{label} top-left corner"),
+                );
+                approx_pt(
+                    fit.source_point_scaled(place, elem, img_size, br, scale),
+                    [helper_crop[2] * img_size.0 as f32, helper_crop[3] * img_size.1 as f32],
+                    1e-3,
+                    &format!("{label} bottom-right corner"),
+                );
+
                 // Probe the centre of the painted image through on_pointer_move_any.
                 let cx = painted_rect[0] + painted_rect[2] * 0.5;
                 let cy = painted_rect[1] + painted_rect[3] * 0.5;
@@ -250,4 +267,53 @@ fn pixels_fit_matrix_matches_snapshot_and_pointer_helpers_across_fractional_scal
             }
         }
     }
+}
+
+#[test]
+fn grid_round_trip_parity_at_175_percent_matches_painted_snapshot() {
+    let scale = 1.75f32;
+    let img_size = (180u32, 90u32);
+    let elem = [17.71f32, 40.0];
+    let pixels = Pixels::from_rgba(
+        img_size.0,
+        img_size.1,
+        vec![0x80; (img_size.0 * img_size.1 * 4) as usize],
+    );
+    let place = SurfacePlace::CENTRED;
+    let mut rt = Runtime::new(
+        State {
+            pixels,
+            fit: SurfaceFit::Fit,
+            place,
+            elem_size: elem,
+            moves: Rc::new(RefCell::new(Vec::new())),
+        },
+        view,
+        (60.0, 60.0),
+        Env::new(true, scale),
+    );
+
+    let (_, painted_rect, painted_crop) = snapshot_image(&mut rt);
+    let (helper_rect, helper_crop) = SurfaceFit::Fit
+        .placement_scaled(place, elem, img_size, scale)
+        .expect("valid placement_scaled");
+    let want_rect = [0.0, 28.0 / scale, 31.0 / scale, 15.0 / scale];
+    approx_rect(painted_rect, want_rect, 1e-4, "painted 1.75x [17.71, 40.0] rect");
+    approx_rect(helper_rect, painted_rect, 1e-4, "placement_scaled vs painted rect");
+    approx_rect(helper_crop, painted_crop, 1e-5, "placement_scaled vs painted crop");
+
+    let tl = [helper_rect[0], helper_rect[1]];
+    let br = [helper_rect[0] + helper_rect[2], helper_rect[1] + helper_rect[3]];
+    approx_pt(
+        SurfaceFit::Fit.source_point_scaled(place, elem, img_size, tl, scale),
+        [0.0, 0.0],
+        1e-3,
+        "1.75x top-left corner",
+    );
+    approx_pt(
+        SurfaceFit::Fit.source_point_scaled(place, elem, img_size, br, scale),
+        [180.0, 90.0],
+        1e-3,
+        "1.75x bottom-right corner",
+    );
 }

@@ -325,8 +325,16 @@ fn hidpi_scales_snap_on_device_grid_and_match_manual_device_pixel_scaling() {
         "1.25x last device-row centre",
     );
 
-    // Fractional logical sizes across fractional DPI scales snap onto whole device pixels and
-    // match manual device-pixel scaling on every mode and anchor.
+    // `grid(v, s) * s` round-trip parity with `paint/build.rs`: `[17.71, 40.0]` at 1.75x with a
+    // centred 180x90 Fit image lands on `[0, 28, 31, 15]` device px (not `[0, 27, 31, 16]`).
+    assert_eq!(
+        SurfaceFit::Fit.placement_scaled(c, [17.71, 40.0], (180, 90), 1.75),
+        Some(([0.0, 28.0 / 1.75, 31.0 / 1.75, 15.0 / 1.75], [0.0, 0.0, 1.0, 1.0])),
+    );
+
+    // Fractional logical sizes across fractional DPI scales snap onto whole device pixels,
+    // match manual device-pixel scaling, and round-trip exact top-left and bottom-right corners
+    // (including 1.5x and 1.75x where `(rect[1] + rect[3]) * scale` rounds 1 ULP past the edge).
     for scale in [1.0f32, 1.1, 1.25, 1.333_333_4, 1.5, 1.75, 2.0] {
         for mode in [SurfaceFit::Fit, SurfaceFit::Fill, SurfaceFit::Stretch] {
             for place in [c, unscaled, SurfacePlace::anchored(Align::Start, Align::End)] {
@@ -339,6 +347,29 @@ fn hidpi_scales_snap_on_device_grid_and_match_manual_device_pixel_scaling() {
                     assert_eq!(px, px.round(), "device rect must snap: {rect_px:?}");
                     assert_eq!(pt, px / scale);
                 }
+                let (iw, ih) = (img.0 as f32, img.1 as f32);
+                let tl = [rect_pt[0], rect_pt[1]];
+                let br = [rect_pt[0] + rect_pt[2], rect_pt[1] + rect_pt[3]];
+                near2(
+                    mode.source_point_scaled(place, elem, img, tl, scale),
+                    [crop_scaled[0] * iw, crop_scaled[1] * ih],
+                    1e-3,
+                    "placement_scaled top-left round-trip",
+                );
+                near2(
+                    mode.source_point_scaled(place, elem, img, br, scale),
+                    [crop_scaled[2] * iw, crop_scaled[3] * ih],
+                    1e-3,
+                    "placement_scaled bottom-right round-trip",
+                );
+                assert_eq!(
+                    mode.source_point_scaled(place, elem, img, [br[0] + 1e-3, tl[1] + rect_pt[3] * 0.5], scale),
+                    None,
+                );
+                assert_eq!(
+                    mode.source_point_scaled(place, elem, img, [tl[0] + rect_pt[2] * 0.5, br[1] + 1e-3], scale),
+                    None,
+                );
                 for pt in [[0.0, 0.0], [17.25, 41.5], [50.0, 40.0], [101.3, 77.7], [-3.0, 95.0]] {
                     assert_eq!(
                         mode.source_point_scaled(place, elem, img, pt, scale),
@@ -353,6 +384,18 @@ fn hidpi_scales_snap_on_device_grid_and_match_manual_device_pixel_scaling() {
                 }
             }
         }
+    }
+    // Explicit 1-ULP bottom-edge boundary check on `[101.3, 77.7]` centred Fit with (180, 120) at 1.5x and 1.75x.
+    for scale in [1.5f32, 1.75] {
+        let (rect_pt, _) = SurfaceFit::Fit.placement_scaled(c, [101.3, 77.7], (180, 120), scale).unwrap();
+        let tl = [rect_pt[0], rect_pt[1]];
+        let br = [rect_pt[0] + rect_pt[2], rect_pt[1] + rect_pt[3]];
+        near2(SurfaceFit::Fit.source_point_scaled(c, [101.3, 77.7], (180, 120), tl, scale), [0.0, 0.0], 1e-3, "1-ULP tl");
+        near2(SurfaceFit::Fit.source_point_scaled(c, [101.3, 77.7], (180, 120), br, scale), [180.0, 120.0], 1e-3, "1-ULP br");
+        assert_eq!(
+            SurfaceFit::Fit.source_point_scaled(c, [101.3, 77.7], (180, 120), [br[0] * 0.5, br[1] + 1e-3], scale),
+            None,
+        );
     }
 
     // Across arbitrary HiDPI scales, `*_scaled` equals calling device-pixel form on scaled inputs.

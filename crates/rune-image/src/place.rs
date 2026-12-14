@@ -59,6 +59,11 @@ impl SurfaceFit {
     /// point), snaps on the device-pixel grid, and returns the drawn rectangle in element-local
     /// logical points alongside the visible source crop fractions `[x0, y0, x1, y1]`.
     ///
+    /// Because this helper takes only `element_size` (without the element's window-space origin),
+    /// exact device-pixel parity with `El::pixels_fit` holds when the element's origin lies on the
+    /// device-pixel grid (`origin * scale` integral, such as `[0.0, 0.0]`); an element at a
+    /// fractional window origin can differ by up to ±1 device pixel from edge-pair snapping.
+    ///
     /// Returns `None` when `scale` is non-positive or non-finite, or under the same conditions as
     /// [`Self::placement`].
     ///
@@ -160,6 +165,11 @@ impl SurfaceFit {
     /// (`Env::scale`, device pixels per logical point), applies whole-pixel snapping on the
     /// device-pixel grid (and one texel per device pixel when `place.unscaled` is `true`), and
     /// returns continuous source pixel coordinates `[sx, sy]`.
+    ///
+    /// Because this helper takes only `element_size` (without the element's window-space origin),
+    /// exact device-pixel parity with `El::pixels_fit` holds when the element's origin lies on the
+    /// device-pixel grid (`origin * scale` integral, such as `[0.0, 0.0]`); an element at a
+    /// fractional window origin can differ by up to ±1 device pixel from edge-pair snapping.
     ///
     /// Returns `None` when `scale` is non-positive or non-finite, or under the same conditions as
     /// [`Self::source_point`].
@@ -418,17 +428,41 @@ fn quantize_px(v: f32) -> f32 {
     if v.abs() < 131_072.0 { (v * 64.0).round() / 64.0 + 0.0 } else { v }
 }
 
-/// Snaps a single origin-aligned device-pixel extent `(box_len, exact)` identically to the
-/// runtime's `pixel_snap` edge snapper at rest (`snap_weight = 1.0`) or while easing.
+/// Converts a logical extent `v_pt` to device pixels via the runtime's `grid(v, s) * s`
+/// 1/64 px round-trip (`paint/build.rs`), falling back to `v_pt * scale` on extreme magnitudes
+/// to avoid `f32` overflow.
 #[inline]
-fn snap_box_axis(v: f32, snap_weight: f32) -> (f32, f32) {
-    let exact = quantize_px(v);
+fn grid_px(v_pt: f32, scale: f32) -> f32 {
+    let px = v_pt * scale;
+    if px.abs() < 131_072.0 {
+        let q = 64.0 * scale;
+        if q.is_finite() && q > 0.0 {
+            let v_q = (v_pt * q).round() / q;
+            if v_q.is_finite() {
+                return v_q * scale;
+            }
+        }
+    }
+    px
+}
+
+/// Snaps a single origin-aligned logical extent `(box_len, exact)` in device pixels identically
+/// to the runtime's `paint/build.rs` + `pixel_snap` edge snapper at rest (`snap_weight = 1.0`)
+/// or while easing.
+#[inline]
+fn snap_box_axis(v_pt: f32, scale: f32, snap_weight: f32) -> (f32, f32) {
+    let raw = v_pt * scale;
     let u = if snap_weight.is_nan() { 0.0 } else { snap_weight.clamp(0.0, 1.0) };
-    if u <= 0.0 || exact < 0.5 {
+    if u <= 0.0 {
+        return (raw, raw);
+    }
+    let exact = grid_px(v_pt, scale);
+    let rest = quantize_px(exact);
+    if rest < 0.5 {
         return (exact, exact);
     }
-    let snapped = (exact + 0.5).floor().max(1.0);
-    let box_len = if u >= 1.0 { snapped } else { exact + (snapped - exact) * u };
+    let snapped = (rest + 0.5).floor().max(1.0);
+    let box_len = if u >= 1.0 { snapped } else { rest + (snapped - rest) * u };
     (box_len, exact)
 }
 
@@ -453,8 +487,8 @@ pub(crate) fn placement_px(
     if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
         return None;
     }
-    let (box_w, exact_w) = snap_box_axis(w, snap_weight);
-    let (box_h, exact_h) = snap_box_axis(h, snap_weight);
+    let (box_w, exact_w) = snap_box_axis(ew, scale, snap_weight);
+    let (box_h, exact_h) = snap_box_axis(eh, scale, snap_weight);
     let (rect, crop) = fit_in_exact(
         fit,
         place,
@@ -499,7 +533,10 @@ pub(crate) fn source_point_for_fit(
     if !rx.is_finite() || !ry.is_finite() {
         return None;
     }
-    if !clamp && (px < dx || px > rx || py < dy || py > ry) {
+    if !clamp
+        && (!in_axis(point[0], px, dx, dw, rx, scale)
+            || !in_axis(point[1], py, dy, dh, ry, scale))
+    {
         return None;
     }
     let tx = axis_fraction(px, dx, dw, rx);
@@ -510,6 +547,20 @@ pub(crate) fn source_point_for_fit(
     let sx = (lo_x + (hi_x - lo_x) * tx).clamp(lo_x, hi_x);
     let sy = (lo_y + (hi_y - lo_y) * ty).clamp(lo_y, hi_y);
     (sx.is_finite() && sy.is_finite()).then_some([sx, sy])
+}
+
+/// Accepts points inside the device-pixel span `[start_px, end_px]` or on the exact logical
+/// boundary `[start_px / scale, start_px / scale + len_px / scale]` returned by
+/// `SurfaceFit::placement_scaled`, preventing 1-ULP round-trip multiplication from falsely
+/// rejecting exact bottom/right corners.
+#[inline]
+fn in_axis(pt: f32, px: f32, start_px: f32, len_px: f32, end_px: f32, scale: f32) -> bool {
+    if px >= start_px && px <= end_px {
+        return true;
+    }
+    let lo = start_px / scale;
+    let hi = lo + len_px / scale;
+    lo.is_finite() && hi.is_finite() && pt >= lo && pt <= hi
 }
 
 #[inline]
