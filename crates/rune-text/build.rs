@@ -7,6 +7,7 @@
 //! artifact is already Brotli/gzip-compressed over HTTP), and builds with `embedded-fonts` off
 //! skip packing completely.
 
+use std::ffi::OsStr;
 use std::path::Path;
 
 const NATIVE_INTER_FONTS: [(&str, &str); 3] = [
@@ -19,8 +20,9 @@ fn main() {
     println!("cargo::rerun-if-changed=build.rs");
     println!("cargo::rerun-if-env-changed=CARGO_FEATURE_EMBEDDED_FONTS");
 
-    let is_browser_wasm = std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("wasm32")
-        && std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("unknown");
+    let is_browser_wasm = std::env::var_os("CARGO_CFG_TARGET_ARCH").as_deref()
+        == Some(OsStr::new("wasm32"))
+        && std::env::var_os("CARGO_CFG_TARGET_OS").as_deref() == Some(OsStr::new("unknown"));
     if is_browser_wasm || std::env::var_os("CARGO_FEATURE_EMBEDDED_FONTS").is_none() {
         return;
     }
