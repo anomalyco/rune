@@ -255,6 +255,48 @@ impl RowDownsampler {
 }
 
 /// Scans a PNG datastream's chunks (pre- or post-`IDAT`, bounded to 4096 chunks) for an `eXIf`
+/// chunk. Returns `Some(orientation)` when `eXIf` is found or `IEND` is reached cleanly within
+/// the cap, or `None` on malformed/truncated chunk framing or hitting the 4096-chunk cap before
+/// `IEND` (so pre-scaled paths fall back to full decode -> orient -> fit).
+#[cfg(any(
+    feature = "png",
+    all(
+        not(all(target_arch = "wasm32", target_os = "unknown")),
+        any(feature = "jpeg", feature = "gif", feature = "webp", feature = "bmp", feature = "ico", feature = "exr")
+    )
+))]
+pub(crate) fn png_exif_orientation_checked(
+    bytes: &[u8],
+) -> Option<crate::decode::orient::Orientation> {
+    use crate::decode::orient::Orientation;
+    if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return None;
+    }
+    let mut pos = 8usize;
+    for _ in 0..4_096 {
+        let header = bytes.get(pos..pos + 12)?;
+        let len = u32::from_be_bytes([header[0], header[1], header[2], header[3]]) as usize;
+        let kind = &header[4..8];
+        let data_end = (pos + 8).checked_add(len)?;
+        let next = data_end.checked_add(4)?;
+        if next > bytes.len() {
+            return None;
+        }
+        if kind == b"eXIf" {
+            return Some(
+                Orientation::from_exif_chunk(&bytes[pos + 8..data_end])
+                    .unwrap_or(Orientation::NoTransforms),
+            );
+        }
+        if kind == b"IEND" {
+            return Some(Orientation::NoTransforms);
+        }
+        pos = next;
+    }
+    None
+}
+
+/// Scans a PNG datastream's chunks (pre- or post-`IDAT`, bounded to 4096 chunks) for an `eXIf`
 /// chunk and returns its EXIF orientation, or `NoTransforms` when absent or malformed.
 #[cfg(any(
     feature = "png",
@@ -264,30 +306,7 @@ impl RowDownsampler {
     )
 ))]
 pub(crate) fn png_exif_orientation(bytes: &[u8]) -> crate::decode::orient::Orientation {
-    use crate::decode::orient::Orientation;
-    if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        return Orientation::NoTransforms;
-    }
-    let mut pos = 8usize;
-    for _ in 0..4_096 {
-        let Some(header) = bytes.get(pos..pos + 12) else { break };
-        let len = u32::from_be_bytes([header[0], header[1], header[2], header[3]]) as usize;
-        let kind = &header[4..8];
-        let Some(data_end) = (pos + 8).checked_add(len) else { break };
-        let Some(next) = data_end.checked_add(4) else { break };
-        if next > bytes.len() {
-            break;
-        }
-        if kind == b"eXIf" {
-            return Orientation::from_exif_chunk(&bytes[pos + 8..data_end])
-                .unwrap_or(Orientation::NoTransforms);
-        }
-        if kind == b"IEND" {
-            break;
-        }
-        pos = next;
-    }
-    Orientation::NoTransforms
+    png_exif_orientation_checked(bytes).unwrap_or(crate::decode::orient::Orientation::NoTransforms)
 }
 
 /// Scans a RIFF WebP container (bounded to 4096 chunks) for an `EXIF` chunk and returns its EXIF
@@ -354,7 +373,9 @@ pub(crate) fn decode_png_scaled(
     if !budget.source_fits_dimensions(dw, dh) {
         return ResizedDecodeOutcome::Decoded(Err(over_budget()));
     }
-    let pre_orientation = png_exif_orientation(bytes);
+    let Some(pre_orientation) = png_exif_orientation_checked(bytes) else {
+        return ResizedDecodeOutcome::Fallback;
+    };
     let sensor_target = resize.for_sensor_orientation(crate::decode::swaps_axes(pre_orientation));
     let (target_w, target_h) = sensor_target.dimensions(dw, dh);
     if !budget.fits(target_w, target_h, 4) {

@@ -772,14 +772,40 @@ fn large_jpeg_streamed_png_panorama_and_multi_entry_icns_contain_decodes() {
         }
     }
     let big_jpg = inject_jpeg_exif_orientation(&encode_rgb_jpeg(1024, 512, &jpg_rgb), 6);
+    // Direct RGB8 decode (1.5 MiB) succeeds below the 2 MiB full-RGBA8 size under tight 64 KiB
+    // output max_alloc, while rejecting source budgets below the 1.5 MiB RGB8 buffer.
     let jpg_limits = ImageLimits::new()
         .with_max_side(64)
         .with_max_source_side(1024)
         .with_max_source_pixels(1024 * 512)
-        .with_max_source_alloc(2 * 1024 * 1024)
-        .with_max_alloc(512 * 1024);
+        .with_max_source_alloc(1_600 * 1024)
+        .with_max_alloc(64 * 1024);
     let (jw, jh, jpg_out) = raster_rgba_contain(&big_jpg, 64, 64, jpg_limits).unwrap();
     assert_eq!((jw, jh), (32, 64));
+    assert!(
+        raster_rgba_contain(
+            &big_jpg,
+            64,
+            64,
+            jpg_limits.with_max_source_alloc(512 * 1024),
+        )
+        .is_err()
+    );
+
+    // Progressive SOF2 (0xFFC2) 1024x512 JPEG enforces MCU-rounded i16 coefficient budget
+    // (1024 * 512 * 3 * 2 = 3 MiB) before decoding, failing under 2 MiB max_source_alloc.
+    let mut prog_jpg = big_jpg.clone();
+    let sof0 = prog_jpg.windows(2).position(|w| w == [0xff, 0xc0]).expect("SOF0 marker");
+    prog_jpg[sof0 + 1] = 0xc2;
+    assert!(
+        raster_rgba_contain(
+            &prog_jpg,
+            64,
+            64,
+            jpg_limits.with_max_source_alloc(2 * 1024 * 1024),
+        )
+        .is_err()
+    );
     let j_top = pixel_at(&jpg_out, jw, 16, 8);
     let j_mid_l = pixel_at(&jpg_out, jw, 8, 32);
     let j_mid_r = pixel_at(&jpg_out, jw, 24, 32);
@@ -880,4 +906,67 @@ fn rejects_invalid_empty_svg_ktx2_and_zero_pixel_limits() {
     assert!(raster_rgba_contain(&valid_png, 16, 16, ImageLimits::new().with_max_pixels(0)).is_err());
     assert!(raster_rgba_contain(&valid_png, 16, 16, ImageLimits::new().with_max_alloc(0)).is_err());
     assert!(raster_rgba_contain(&valid_png, 16, 16, ImageLimits::new().with_max_alloc(3)).is_err());
+}
+
+// 10. Streamed wide-gamut PNG matches unstreamed pre-clip sRGB reference bit-for-bit
+#[test]
+fn streamed_wide_gamut_png_matches_unstreamed_reference() {
+    let mut raw = Vec::with_capacity(32 * 16 * 4);
+    for y in 0..16 {
+        for x in 0..32 {
+            let p = if (x + y) % 2 == 0 { [255, 0, 0, 255] } else { [0, 180, 180, 255] };
+            raw.extend_from_slice(&p);
+        }
+    }
+    let base = encode_png_rgba(32, 16, &raw, None);
+    for (cicp, conv) in [
+        ([12u8, 13, 0, 1], crate::mips::convert_straight_p3_to_srgb as fn(&mut [u8])),
+        ([9u8, 13, 0, 1], crate::mips::convert_straight_bt2020_to_srgb as fn(&mut [u8])),
+    ] {
+        let wide_png = inject_png_chunk_after_ihdr(&base, b"cICP", &cicp);
+        let (w, h, got) = raster_rgba_contain(&wide_png, 16, 8, ImageLimits::new()).unwrap();
+        let mut ref_rgba = raw.clone();
+        conv(&mut ref_rgba);
+        let (_, _, expected) = crate::mips::downsample_rgba_to(32, 16, ref_rgba, 16, 8).unwrap();
+        assert_eq!((w, h, got), (16, 8, expected));
+    }
+}
+
+// 11. Late PNG eXIf beyond 4,096 chunks falls back safely to full decode -> orient -> fit
+#[test]
+fn late_png_exif_beyond_4096_chunks_falls_back_safely() {
+    let mut sensor = Vec::with_capacity(120 * 40 * 4);
+    for y in 0..40 {
+        for x in 0..120 {
+            let p = if x < 40 {
+                [0, 0, 0, 255]
+            } else if x >= 80 {
+                [255, 255, 255, 255]
+            } else if y < 20 {
+                [240, 20, 20, 255]
+            } else {
+                [20, 40, 240, 255]
+            };
+            sensor.extend_from_slice(&p);
+        }
+    }
+    let base = encode_png_rgba(120, 40, &sensor, None);
+    let ihdr_len = u32::from_be_bytes(base[8..12].try_into().unwrap()) as usize;
+    let split = 8 + 12 + ihdr_len;
+    let iend_pos = base.len() - 12;
+    let mut late = Vec::with_capacity(base.len() + 4_100 * 14 + 64);
+    late.extend_from_slice(&base[..split]);
+    for _ in 0..4_100 {
+        push_png_chunk(&mut late, b"tEXt", b"k ");
+    }
+    late.extend_from_slice(&base[split..iend_pos]);
+    push_png_chunk(&mut late, b"eXIf", &tiff_exif_orientation(6));
+    late.extend_from_slice(&base[iend_pos..]);
+
+    let (w, h, rgba) = raster_rgba_contain(&late, 20, 60, ImageLimits::new()).unwrap();
+    assert_eq!((w, h), (20, 60));
+    assert_eq!(pixel_at(&rgba, w, 10, 5), [0, 0, 0, 255]);
+    assert_eq!(pixel_at(&rgba, w, 5, 30), [20, 40, 240, 255]);
+    assert_eq!(pixel_at(&rgba, w, 15, 30), [240, 20, 20, 255]);
+    assert_eq!(pixel_at(&rgba, w, 10, 55), [255, 255, 255, 255]);
 }
