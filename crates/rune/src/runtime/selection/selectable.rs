@@ -319,17 +319,47 @@ impl RuntimeCore {
         (!drawn.is_empty()).then(|| (drawn, self.copy_html()))
     }
 
-    /// The texts of `ranges` joined as copying joins them.
-    fn joined(&self, ranges: &[(usize, usize, usize)]) -> String {
+    /// Joins mounted selected `ranges` in tree order, preserving intervening empty text nodes in
+    /// the same selection group as line breaks without including them in `on_piece`.
+    pub(in crate::runtime) fn join_mounted_ranges(
+        &self,
+        ranges: &[(usize, usize, usize)],
+        max_bytes: usize,
+        mut on_piece: impl FnMut(usize, Range<usize>, &str),
+    ) -> (String, bool) {
+        if ranges.is_empty() {
+            return (String::new(), false);
+        }
+        let (first_i, last_i) = (ranges[0].0, ranges[ranges.len() - 1].0);
+        let g = self.group_of(first_i);
         let mut out = CopyJoin::default();
         let mut prev: Option<usize> = None;
-        for &(i, a, b) in ranges {
-            let Some(spec) = self.tree.nodes[i].text() else { continue };
-            let Some(piece) = spec.copy_slice(a as u32, b as u32) else { continue };
-            out.push(spec, a..b, &piece, prev.is_some_and(|p| self.beside(p, i)), usize::MAX);
-            prev = Some(i);
+        let mut rk = 0usize;
+        let mut capped = false;
+        for j in first_i..=last_i {
+            if ranges.get(rk).is_some_and(|r| r.0 == j) {
+                let (_, a, b) = ranges[rk];
+                rk += 1;
+                let Some(spec) = self.tree.nodes[j].text() else { continue };
+                let Some(piece) = spec.copy_slice(a as u32, b as u32) else { continue };
+                capped = out.push(spec, a..b, &piece, prev.is_some_and(|p| self.beside(p, j)), max_bytes);
+                on_piece(j, a..b, &piece);
+                prev = Some(j);
+                if capped {
+                    break;
+                }
+            } else if g.is_some_and(|g| self.member(j, g)) && self.content_of(j).is_empty() {
+                let Some(spec) = self.tree.nodes[j].text() else { continue };
+                out.push_empty(spec, prev.is_some_and(|p| self.beside(p, j)));
+                prev = Some(j);
+            }
         }
-        out.finish()
+        (out.finish(), capped)
+    }
+
+    /// The texts of `ranges` joined as copying joins them.
+    fn joined(&self, ranges: &[(usize, usize, usize)]) -> String {
+        self.join_mounted_ranges(ranges, usize::MAX, |_, _, _| {}).0
     }
 
     /// Text `i` was drawn beside text `p` on the same line, past it on either side: a table row's

@@ -12,43 +12,85 @@ use crate::el::TextSpec;
 #[derive(Default)]
 pub(crate) struct CopyJoin {
     out: String,
-    /// The newlines the last piece wants after it.
-    after: u8,
     pieces: usize,
     /// The first piece's prefix, in bytes: dropped when a single text is copied partially.
     first_prefix: usize,
+    /// Pending empty row steps between the previous non-empty piece and the next one.
+    pending_breaks: u32,
+    /// The newlines the last piece wants after it.
+    after: u8,
+    /// Max requested break count accumulated across skipped empty row steps.
+    want_breaks: u8,
     /// Whether the first piece covers the entire copied content of its element.
     first_whole: bool,
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<CopyJoin>() <= 48);
 
 impl CopyJoin {
     /// The text so far.
     pub(crate) fn text(&self) -> &str { &self.out }
 
+    /// Records a selected empty text node (e.g. a blank line inside a multi-line selection) so a
+    /// subsequent non-empty piece emits the line breaks it crossed without adding leading or
+    /// trailing blank lines.
+    pub(crate) fn push_empty(&mut self, spec: &TextSpec, beside: bool) {
+        if self.pieces == 0 {
+            return;
+        }
+        if beside {
+            self.after = self.after.max(spec.cold.copy_breaks[1]);
+        } else {
+            self.pending_breaks = self.pending_breaks.saturating_add(1);
+            self.want_breaks = self.want_breaks.max(self.after.max(spec.cold.copy_breaks[0]).max(1));
+            self.after = spec.cold.copy_breaks[1];
+        }
+    }
+
     /// Adds `piece`, what bytes `range` of `spec` copy as. `beside`: it sits beside the last
     /// piece, as a table row's next cell does. `true` when `cap` bytes cut it short.
     pub(crate) fn push(&mut self, spec: &TextSpec, range: Range<usize>, piece: &str, beside: bool, cap: usize) -> bool {
+        let prefix = spec.cold.copy_prefix.as_deref().filter(|_| from_start(spec, &range)).unwrap_or("");
+        if piece.is_empty() && prefix.is_empty() {
+            if spec.content_str().is_empty() {
+                self.push_empty(spec, beside);
+            }
+            return false;
+        }
         let (sep_tab, newlines) = if self.pieces > 0 {
-            if beside {
+            if beside && self.pending_breaks == 0 {
                 (true, 0usize)
             } else {
-                let want = usize::from(self.after.max(spec.cold.copy_breaks[0]).max(1));
+                let row_steps = (self.pending_breaks as usize).saturating_add(usize::from(!beside));
+                let step_want = usize::from(if beside {
+                    self.want_breaks.max(spec.cold.copy_breaks[0]).max(1)
+                } else {
+                    self.want_breaks.max(self.after.max(spec.cold.copy_breaks[0]).max(1))
+                });
+                let want = step_want.max(row_steps);
                 let have = self.out.bytes().rev().take_while(|&b| b == b'\n').count();
                 (false, want.saturating_sub(have))
             }
         } else {
             (false, 0)
         };
-        let prefix = spec.cold.copy_prefix.as_deref().filter(|_| from_start(spec, &range)).unwrap_or("");
-        if self.pieces == 0 {
-            self.first_prefix = prefix.len();
-            self.first_whole = is_whole_copied(spec, &range);
-        }
+        let is_first = self.pieces == 0;
         let lead_len = usize::from(sep_tab) + newlines + prefix.len();
         self.pieces += 1;
         self.after = spec.cold.copy_breaks[1];
+        self.pending_breaks = 0;
+        self.want_breaks = 0;
         if self.out.len() + lead_len > cap {
+            if is_first {
+                self.first_prefix = 0;
+                self.first_whole = is_whole_copied(spec, &range);
+            }
             return true;
+        }
+        if is_first {
+            self.first_prefix = prefix.len();
+            self.first_whole = is_whole_copied(spec, &range);
         }
         if sep_tab {
             self.out.push('\t');
@@ -69,7 +111,8 @@ impl CopyJoin {
     /// covering the whole copied text of that element keeps it.
     pub(crate) fn finish(mut self) -> String {
         if self.pieces == 1 && self.first_prefix > 0 && !self.first_whole {
-            self.out.drain(..self.first_prefix);
+            let cut = floor_boundary(&self.out, self.first_prefix.min(self.out.len()));
+            self.out.drain(..cut);
         }
         self.out
     }
