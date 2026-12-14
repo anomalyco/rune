@@ -7,8 +7,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use rune_cli::dev::hot::{ensure_workspace_lockfile, ensure_workspace_lockfile_with};
 use rune_cli::dev::mirror::{discover_layout, sync_mirror};
 use rune_cli::git_rev::{
-    is_upstream_rune_url, parse_ls_remote_rev, resolve_git_rev, resolve_remote_dev_rev,
-    same_repo_url, upstream_dev_rev,
+    is_upstream_rune_url, parse_ls_remote_rev, resolve_git_rev, resolve_git_rev_with_local,
+    resolve_local_upstream_dev_rev, resolve_remote_dev_rev, same_repo_url, upstream_dev_rev,
 };
 use rune_cli::android::manifest::{parse_android_manifest, validate_android_package_id};
 use rune_cli::args::{Command as CliCommand, NewArgs, help_text, parse};
@@ -212,6 +212,48 @@ fn git_rev_url_matching_ls_remote_parsing_and_precedence() {
         },
     );
     assert_eq!(rev.as_deref(), Some("cccccccccccccccccccccccccccccccccccccccc"));
+
+    // 6. Empty DEFAULT_REV (untracked local build) uses scaffold-time verified local upstream rev
+    //    before falling back to network or `branch = "dev"`.
+    let mut remote_called = false;
+    let rev = resolve_git_rev_with_local(
+        None,
+        "https://github.com/anomalyco/rune",
+        "https://github.com/anomalyco/rune",
+        "",
+        || Some("dddddddddddddddddddddddddddddddddddddddd".to_string()),
+        |_| {
+            remote_called = true;
+            None
+        },
+    );
+    assert_eq!(
+        rev.as_deref(),
+        Some("dddddddddddddddddddddddddddddddddddddddd")
+    );
+    assert!(!remote_called);
+
+    // 7. Custom --git URL must NOT invoke the anomalyco/rune local upstream fallback.
+    let mut local_called = false;
+    let rev = resolve_git_rev_with_local(
+        None,
+        "https://github.com/someone/rune",
+        "https://github.com/anomalyco/rune",
+        "",
+        || {
+            local_called = true;
+            Some("dddddddddddddddddddddddddddddddddddddddd".to_string())
+        },
+        |url| {
+            assert_eq!(url, "https://github.com/someone/rune");
+            Some("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee".to_string())
+        },
+    );
+    assert_eq!(
+        rev.as_deref(),
+        Some("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee")
+    );
+    assert!(!local_called);
 }
 
 #[test]
@@ -277,7 +319,25 @@ fn upstream_dev_rev_never_pins_fork_or_unpushed_local_commits() {
     );
     assert_eq!(upstream_dev_rev(&cargo_db).rev, None);
 
-    // Case 6: resolve_remote_dev_rev works end-to-end against a local bare repo (zero network).
+    // Case 6: resolve_local_upstream_dev_rev skips empty/non-repo paths and resolves verified
+    // upstream base (never unpushed local commit or fork-only checkout).
+    let missing = tmp.path().join("does-not-exist");
+    assert_eq!(
+        resolve_local_upstream_dev_rev(&[
+            Path::new(""),
+            missing.as_path(),
+            cargo_db.as_path(),
+            repo.as_path(),
+        ])
+        .as_deref(),
+        Some(sha_a.as_str())
+    );
+    assert_eq!(
+        resolve_local_upstream_dev_rev(&[Path::new(""), missing.as_path(), cargo_db.as_path()]),
+        None
+    );
+
+    // Case 7: resolve_remote_dev_rev works end-to-end against a local bare repo (zero network).
     let bare = tmp.path().join("upstream.git");
     fs::create_dir_all(&bare).unwrap();
     git_ok(&bare, &["init", "--bare", "-q"]);
