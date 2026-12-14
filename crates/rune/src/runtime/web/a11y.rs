@@ -9,7 +9,6 @@ use serde_json::Value;
 use super::*;
 use crate::a11y::roles;
 
-#[cfg(any(test, target_arch = "wasm32"))]
 mod actions;
 #[cfg(any(test, target_arch = "wasm32"))]
 mod focus;
