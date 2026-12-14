@@ -366,6 +366,9 @@ impl CommitState {
         self.a11y_reused.rest();
         self.retained.rest();
         self.recent_virtuals.clear();
+        for v in self.virtuals.values_mut() {
+            v.rest();
+        }
         self.layout_seen.flush_cold();
         self.layout.trim_in_place(true);
         self.shrink_tables();

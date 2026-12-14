@@ -4,14 +4,19 @@
 //! long the list is.
 
 use std::borrow::Cow;
+use std::collections::VecDeque;
 use std::rc::Rc;
 
 use crate::El;
+use crate::el::virtual_list::RowKey;
 
 mod builders;
 mod erased;
 mod estimates;
+mod ops;
 mod sections;
+
+use ops::{ErasedRowSource, TypedRowSource, WithKeyRowSource, cow_common_prefix_deque, cow_common_suffix_deque};
 
 pub use sections::{GridSection, GridSectionItem};
 
@@ -226,221 +231,13 @@ impl EagerSetItems {
     }
 }
 
-pub(crate) type BuildFn = dyn Fn(crate::states::StatesRef<'_>, usize) -> El;
-
-/// Monomorphized batch key operations for [`RowSource`].
-///
-/// Hoists the `StatesRef` downcast and virtual dispatch once per commit/splice instead of once
-/// per row, letting LLVM inline the key closure and compare UTF-8 bytes directly via
-/// `RowKey::as_bytes()` without per-row UTF-8 validation.
-pub(crate) trait RowKeyOps {
-    fn common_prefix(
-        &self,
-        state: crate::states::StatesRef<'_>,
-        existing: &[crate::el::virtual_list::RowKey],
-        limit: usize,
-    ) -> usize;
-
-    fn common_suffix(
-        &self,
-        state: crate::states::StatesRef<'_>,
-        existing: &[crate::el::virtual_list::RowKey],
-        prefix: usize,
-        count: usize,
-    ) -> usize;
-
-    fn key_mismatch(
-        &self,
-        state: crate::states::StatesRef<'_>,
-        index: usize,
-        expected: &str,
-    ) -> Option<String>;
-
-    fn collect_range(
-        &self,
-        state: crate::states::StatesRef<'_>,
-        range: std::ops::Range<usize>,
-        out: &mut Vec<crate::el::virtual_list::RowKey>,
-    );
-
-    #[cfg(test)]
-    fn cow_key<'a>(&self, state: crate::states::StatesRef<'a>, index: usize) -> Cow<'a, str>;
-}
-
-struct CowKeyOps<S, F> {
-    key: F,
-    _state: std::marker::PhantomData<fn(&S)>,
-}
-
-impl<S: 'static, F> RowKeyOps for CowKeyOps<S, F>
-where
-    F: for<'a> Fn(&'a S, usize) -> Cow<'a, str> + 'static,
-{
-    fn common_prefix(
-        &self,
-        s: crate::states::StatesRef<'_>,
-        existing: &[crate::el::virtual_list::RowKey],
-        limit: usize,
-    ) -> usize {
-        let st = state::<S>(s);
-        for (i, exp) in existing[..limit].iter().enumerate() {
-            if (self.key)(st, i).as_bytes() != exp.as_bytes() {
-                return i;
-            }
-        }
-        limit
-    }
-
-    fn common_suffix(
-        &self,
-        s: crate::states::StatesRef<'_>,
-        existing: &[crate::el::virtual_list::RowKey],
-        prefix: usize,
-        count: usize,
-    ) -> usize {
-        let st = state::<S>(s);
-        let old_len = existing.len();
-        let max_suf = (old_len - prefix).min(count - prefix);
-        let mut k = 0usize;
-        while k < max_suf {
-            let old_i = old_len - 1 - k;
-            let new_i = count - 1 - k;
-            if (self.key)(st, new_i).as_bytes() != existing[old_i].as_bytes() {
-                break;
-            }
-            k += 1;
-        }
-        k
-    }
-
-    fn key_mismatch(
-        &self,
-        s: crate::states::StatesRef<'_>,
-        index: usize,
-        expected: &str,
-    ) -> Option<String> {
-        let got = (self.key)(state::<S>(s), index);
-        (got.as_bytes() != expected.as_bytes()).then(|| got.into_owned())
-    }
-
-    fn collect_range(
-        &self,
-        s: crate::states::StatesRef<'_>,
-        range: std::ops::Range<usize>,
-        out: &mut Vec<crate::el::virtual_list::RowKey>,
-    ) {
-        let st = state::<S>(s);
-        for i in range {
-            out.push(crate::el::virtual_list::RowKey::from((self.key)(st, i)));
-        }
-    }
-
-    #[cfg(test)]
-    fn cow_key<'a>(&self, s: crate::states::StatesRef<'a>, index: usize) -> Cow<'a, str> {
-        (self.key)(state::<S>(s), index)
-    }
-}
-
-struct WithKeyOps<S, F> {
-    key: F,
-    _state: std::marker::PhantomData<fn(&S)>,
-}
-
-impl<S: 'static, F> RowKeyOps for WithKeyOps<S, F>
-where
-    F: Fn(&S, usize, &mut dyn FnMut(&str)) + 'static,
-{
-    fn common_prefix(
-        &self,
-        s: crate::states::StatesRef<'_>,
-        existing: &[crate::el::virtual_list::RowKey],
-        limit: usize,
-    ) -> usize {
-        let st = state::<S>(s);
-        for (i, exp) in existing[..limit].iter().enumerate() {
-            let expected = exp.as_bytes();
-            let mut matched = expected.is_empty();
-            (self.key)(st, i, &mut |k| matched = k.as_bytes() == expected);
-            if !matched {
-                return i;
-            }
-        }
-        limit
-    }
-
-    fn common_suffix(
-        &self,
-        s: crate::states::StatesRef<'_>,
-        existing: &[crate::el::virtual_list::RowKey],
-        prefix: usize,
-        count: usize,
-    ) -> usize {
-        let st = state::<S>(s);
-        let old_len = existing.len();
-        let max_suf = (old_len - prefix).min(count - prefix);
-        let mut k = 0usize;
-        while k < max_suf {
-            let old_i = old_len - 1 - k;
-            let new_i = count - 1 - k;
-            let expected = existing[old_i].as_bytes();
-            let mut matched = expected.is_empty();
-            (self.key)(st, new_i, &mut |got| matched = got.as_bytes() == expected);
-            if !matched {
-                break;
-            }
-            k += 1;
-        }
-        k
-    }
-
-    fn key_mismatch(
-        &self,
-        s: crate::states::StatesRef<'_>,
-        index: usize,
-        expected: &str,
-    ) -> Option<String> {
-        let st = state::<S>(s);
-        let mut mismatch: Option<String> = None;
-        let mut called = false;
-        (self.key)(st, index, &mut |k| {
-            called = true;
-            mismatch = (k.as_bytes() != expected.as_bytes()).then(|| k.to_owned());
-        });
-        if called {
-            mismatch
-        } else {
-            (!expected.is_empty()).then(String::new)
-        }
-    }
-
-    fn collect_range(
-        &self,
-        s: crate::states::StatesRef<'_>,
-        range: std::ops::Range<usize>,
-        out: &mut Vec<crate::el::virtual_list::RowKey>,
-    ) {
-        let st = state::<S>(s);
-        for i in range {
-            let mut key: Option<crate::el::virtual_list::RowKey> = None;
-            (self.key)(st, i, &mut |k| key = Some(crate::el::virtual_list::RowKey::new(k)));
-            out.push(key.unwrap_or_default());
-        }
-    }
-
-    #[cfg(test)]
-    fn cow_key<'a>(&self, _s: crate::states::StatesRef<'a>, _index: usize) -> Cow<'a, str> {
-        panic!("expected Cow key source")
-    }
-}
-
 static NEXT_ROW_SOURCE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// The rows of an index-built list, built at layout time from the window's state.
 pub(crate) struct RowSource {
     pub(crate) id: std::num::NonZeroU64,
     pub(crate) count: usize,
-    key: Box<dyn RowKeyOps>,
-    pub(crate) build: Box<BuildFn>,
+    ops: Box<dyn ErasedRowSource>,
     pub(crate) deps: Option<crate::memo::deferred::Deferred>,
     pub(crate) provided: Option<Rc<crate::runtime::ScopeNode>>,
     tracked: bool,
@@ -473,12 +270,12 @@ impl RowSource {
 
     pub(crate) fn build_row(&self, state: crate::states::StatesRef<'_>, index: usize) -> El {
         crate::runtime::with_provided(self.provided.as_ref(), || {
-            self.record_row(index, || (self.build)(state, index))
+            self.record_row(index, || self.ops.build_row(state, index))
         })
     }
 
     pub(crate) fn build_row_unrecorded(&self, state: crate::states::StatesRef<'_>, index: usize) -> El {
-        crate::runtime::with_provided(self.provided.as_ref(), || (self.build)(state, index))
+        crate::runtime::with_provided(self.provided.as_ref(), || self.ops.build_row(state, index))
     }
 
     pub(crate) fn retain_rows(&self, live: impl FnMut(usize) -> bool) {
@@ -495,10 +292,9 @@ impl RowSource {
         key: impl for<'a> Fn(&'a S, usize) -> Cow<'a, str> + 'static,
         build: impl Fn(&S, usize) -> El + 'static,
     ) -> Self {
-        Self::from_parts(
+        Self::from_ops(
             count,
-            Box::new(CowKeyOps { key, _state: std::marker::PhantomData::<fn(&S)> }),
-            Box::new(move |s, i| build(state::<S>(s), i)),
+            Box::new(TypedRowSource { key, build, _state: std::marker::PhantomData::<fn(&S)> }),
         )
     }
 
@@ -507,16 +303,15 @@ impl RowSource {
         key: impl Fn(&S, usize, &mut dyn FnMut(&str)) + 'static,
         build: impl Fn(&S, usize) -> El + 'static,
     ) -> Self {
-        Self::from_parts(
+        Self::from_ops(
             count,
-            Box::new(WithKeyOps { key, _state: std::marker::PhantomData::<fn(&S)> }),
-            Box::new(move |s, i| build(state::<S>(s), i)),
+            Box::new(WithKeyRowSource { key, build, _state: std::marker::PhantomData::<fn(&S)> }),
         )
     }
 
     #[cfg(test)]
     pub(super) fn cow_key<'a>(&self, state: crate::states::StatesRef<'a>, index: usize) -> Cow<'a, str> {
-        self.key.cow_key(state, index)
+        self.ops.cow_key(state, index)
     }
 
     /// Length of the longest matching prefix between `self` and `existing`.
@@ -524,13 +319,13 @@ impl RowSource {
     pub(crate) fn common_prefix_len(
         &self,
         state: crate::states::StatesRef<'_>,
-        existing: &[crate::el::virtual_list::RowKey],
+        existing: &VecDeque<RowKey>,
     ) -> usize {
         let limit = self.count.min(existing.len());
         if limit == 0 {
             return 0;
         }
-        self.key.common_prefix(state, existing, limit)
+        self.ops.common_prefix(state, existing, limit)
     }
 
     /// Length of the longest matching suffix between `self` and `existing` after `prefix`.
@@ -538,19 +333,19 @@ impl RowSource {
     pub(crate) fn common_suffix_len(
         &self,
         state: crate::states::StatesRef<'_>,
-        existing: &[crate::el::virtual_list::RowKey],
+        existing: &VecDeque<RowKey>,
         prefix: usize,
     ) -> usize {
         if prefix >= self.count || prefix >= existing.len() {
             return 0;
         }
-        self.key.common_suffix(state, existing, prefix, self.count)
+        self.ops.common_suffix(state, existing, prefix, self.count)
     }
 
     pub(crate) fn all_keys_match(
         &self,
         state: crate::states::StatesRef<'_>,
-        existing: &[crate::el::virtual_list::RowKey],
+        existing: &VecDeque<RowKey>,
     ) -> bool {
         self.count == existing.len() && self.common_prefix_len(state, existing) == self.count
     }
@@ -561,13 +356,10 @@ impl RowSource {
         index: usize,
         expected: &str,
     ) -> Option<String> {
-        self.key.key_mismatch(state, index, expected)
+        self.ops.key_mismatch(state, index, expected)
     }
 
-    pub(crate) fn collect_keys(
-        &self,
-        state: crate::states::StatesRef<'_>,
-    ) -> Vec<crate::el::virtual_list::RowKey> {
+    pub(crate) fn collect_keys(&self, state: crate::states::StatesRef<'_>) -> Vec<RowKey> {
         self.collect_keys_range(state, 0..self.count)
     }
 
@@ -575,15 +367,26 @@ impl RowSource {
         &self,
         state: crate::states::StatesRef<'_>,
         range: std::ops::Range<usize>,
-    ) -> Vec<crate::el::virtual_list::RowKey> {
+    ) -> Vec<RowKey> {
         let mut out = Vec::with_capacity(range.len());
-        if !range.is_empty() {
-            self.key.collect_range(state, range, &mut out);
-        }
+        self.collect_keys_range_into(state, range, &mut out);
         out
     }
 
-    fn from_parts(count: usize, key: Box<dyn RowKeyOps>, build: Box<BuildFn>) -> Self {
+    pub(crate) fn collect_keys_range_into(
+        &self,
+        state: crate::states::StatesRef<'_>,
+        range: std::ops::Range<usize>,
+        out: &mut Vec<RowKey>,
+    ) {
+        out.clear();
+        if !range.is_empty() {
+            out.reserve(range.len());
+            self.ops.collect_range(state, range, out);
+        }
+    }
+
+    fn from_ops(count: usize, ops: Box<dyn ErasedRowSource>) -> Self {
         let id = std::num::NonZeroU64::new(
             NEXT_ROW_SOURCE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         )
@@ -591,8 +394,7 @@ impl RowSource {
         RowSource {
             id,
             count,
-            key,
-            build,
+            ops,
             deps: crate::memo::deferred::Deferred::capture(),
             provided: crate::runtime::capture_provided(),
             tracked: crate::tracked::is_recording(),
@@ -685,3 +487,6 @@ mod erased_virtual_tests;
 #[cfg(test)]
 #[path = "virtual_rows_key_with_tests.rs"]
 mod key_with_tests;
+
+#[cfg(test)]
+mod row_source_tests;

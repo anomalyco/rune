@@ -19,6 +19,10 @@ pub(in crate::runtime) mod joined;
 pub(in crate::runtime) struct Reorder {
     /// How far each moved row's top jumped: where it was drawn, less where it now lays out.
     jumps: HashMap<NodeId, f32>,
+    old_at: HashMap<NodeId, usize>,
+    kept: Vec<(NodeId, usize)>,
+    before: Vec<(usize, NodeId)>,
+    was: HashMap<NodeId, f32>,
 }
 
 impl Reorder {
@@ -38,38 +42,87 @@ impl Reorder {
         new_margin: impl Fn(NodeId) -> (f32, f32),
     ) {
         self.jumps.clear();
-        if !animates || old == new { return; }
-        let old_at: HashMap<NodeId, usize> = old.iter().enumerate().filter(|(_, id)| h(**id).is_some()).map(|(k, id)| (*id, k)).collect();
-        let kept: Vec<(NodeId, usize)> = new.iter().filter_map(|id| old_at.get(id).map(|&k| (*id, k))).collect();
-        if kept.windows(2).all(|w| w[0].1 < w[1].1) { return; }
-        let mut before: Vec<(usize, NodeId)> = kept.iter().map(|&(id, k)| (k, id)).collect();
-        before.sort_unstable_by_key(|&(k, _)| k);
+        if !animates || old == new {
+            return;
+        }
+        self.old_at.clear();
+        self.old_at.extend(
+            old.iter()
+                .enumerate()
+                .filter(|(_, id)| h(**id).is_some())
+                .map(|(k, id)| (*id, k)),
+        );
+        self.kept.clear();
+        self.kept.extend(
+            new.iter()
+                .filter_map(|id| self.old_at.get(id).map(|&k| (*id, k))),
+        );
+        if self.kept.windows(2).all(|w| w[0].1 < w[1].1) {
+            return;
+        }
+        self.before.clear();
+        self.before.extend(self.kept.iter().map(|&(id, k)| (k, id)));
+        self.before.sort_unstable_by_key(|&(k, _)| k);
         let mut top = 0.0;
-        let mut was: HashMap<NodeId, f32> = HashMap::default();
-        for (idx, (_, id)) in before.into_iter().enumerate() {
+        self.was.clear();
+        for (idx, &(_, id)) in self.before.iter().enumerate() {
             if idx > 0 {
                 top += gap;
             }
             let (mt, mb) = old_margin(id);
             top += mt;
-            was.insert(id, top);
+            self.was.insert(id, top);
             top += h(id).unwrap_or(0.0) + mb;
         }
         let mut top = 0.0;
-        for (idx, (id, _)) in kept.into_iter().enumerate() {
+        for (idx, &(id, _)) in self.kept.iter().enumerate() {
             if idx > 0 {
                 top += gap;
             }
             let (mt, mb) = new_margin(id);
             top += mt;
-            let jump = was[&id] - top;
-            if jump.abs() > 1.0 / 64.0 { self.jumps.insert(id, jump); }
+            let jump = self.was[&id] - top;
+            if jump.abs() > 1.0 / 64.0 {
+                self.jumps.insert(id, jump);
+            }
             top += h(id).unwrap_or(0.0) + mb;
         }
     }
 
     pub(in crate::runtime) fn jump(&self, id: NodeId) -> f32 {
         self.jumps.get(&id).copied().unwrap_or(0.0)
+    }
+
+    /// Clears and releases transient reorder scratch buffers while idle and trims excess `jumps`
+    /// capacity.
+    pub(in crate::runtime) fn rest(&mut self) {
+        use crate::runtime::rest::{shrink_clear, shrink_map};
+        shrink_map(&mut self.jumps, 16);
+        self.old_at.clear();
+        shrink_map(&mut self.old_at, 0);
+        shrink_clear(&mut self.kept, 0);
+        shrink_clear(&mut self.before, 0);
+        self.was.clear();
+        shrink_map(&mut self.was, 0);
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn estimated_bytes(&self) -> usize {
+        self.jumps
+            .capacity()
+            .saturating_mul(size_of::<(NodeId, f32)>() + 1)
+            .saturating_add(
+                self.old_at
+                    .capacity()
+                    .saturating_mul(size_of::<(NodeId, usize)>() + 1),
+            )
+            .saturating_add(self.kept.capacity().saturating_mul(size_of::<(NodeId, usize)>()))
+            .saturating_add(self.before.capacity().saturating_mul(size_of::<(usize, NodeId)>()))
+            .saturating_add(
+                self.was
+                    .capacity()
+                    .saturating_mul(size_of::<(NodeId, f32)>() + 1),
+            )
     }
 }
 

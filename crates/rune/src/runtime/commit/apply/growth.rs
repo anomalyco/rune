@@ -206,7 +206,7 @@ impl RuntimeCore {
         stack.width = width;
         stack.pending_heights.retain(|id, _| new_set.contains(id));
         stack.gap = crate::el::virtual_list::gap_y(taffy.style(nodes[c].taffy));
-        let mut resolved_margins = Vec::new();
+        let mut resolved_margins = apply_scratch::take_cleared(&mut scratch.resolved_margins);
         let (pad_top, pad_bottom) = resolve_stack_margins(
             c,
             rows,
@@ -509,8 +509,8 @@ impl RuntimeCore {
                 self.live_row(&nodes[j], &stack.reorder, ink, joins, v, &range)
             }));
         }
-        opened.clear(); shut.clear(); reopened.clear(); held_folds.clear();
-        (scratch.opened, scratch.shut, scratch.reopened, scratch.held_folds) = (opened, shut, reopened, held_folds);
+        opened.clear(); shut.clear(); reopened.clear(); held_folds.clear(); resolved_margins.clear();
+        (scratch.opened, scratch.shut, scratch.reopened, scratch.held_folds, scratch.resolved_margins) = (opened, shut, reopened, held_folds, resolved_margins);
         scratch.order = std::mem::replace(&mut stack.order, order);
         self.motion.stacks.insert(cid, stack);
     }

@@ -11,7 +11,6 @@ mod validate;
 use super::{EndRef, MAX_VIRTUAL_COPY_BYTES, MAX_VIRTUAL_COPY_ROWS};
 use crate::runtime::selectable::{CopyJoin, LazyVirtualSelection, SelectedText, TextSelection};
 use crate::runtime::{RuntimeCore, ViewDriver};
-use validate::hash_keys;
 
 /// Per-step work budget for [`Runtime::step_selection_copy`](crate::Runtime::step_selection_copy).
 ///
@@ -356,7 +355,7 @@ impl RuntimeCore {
                     first_row_key: v.keys[r0].as_str().into(),
                     last_row_key: v.keys[r1].as_str().into(),
                     total_rows: r1 - r0 + 1,
-                    keys_hash: hash_keys(&v.keys[r0..=r1]),
+                    keys_hash: v.hash_keys_range(r0..=r1),
                     last_validated_commit: self.commit.commits,
                     cached_r0: r0,
                     phase: SpanPhase::BeforeList,
@@ -385,7 +384,7 @@ impl RuntimeCore {
                     first_row_key: v.keys[r0].as_str().into(),
                     last_row_key: v.keys[r1].as_str().into(),
                     total_rows: seg_rows,
-                    keys_hash: hash_keys(&v.keys[r0..=r1]),
+                    keys_hash: v.hash_keys_range(r0..=r1),
                     cached_r0: r0,
                     first_in_list: self.ord_in_list(&first_ord, ln),
                     last_in_list: self.ord_in_list(&last_ord, ln),

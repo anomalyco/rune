@@ -252,15 +252,16 @@ impl Measurement<'_> {
                 let skip_anchor_on_reorder = anchor_offset.is_some()
                     && rows.count == v.keys.len()
                     && (slides || list.is_some_and(|list| self.nodes.iter().any(|n| n.vis.offset != [0.0; 2] && n.parent() == Some(list))));
-                let mid_keys = rows.collect_keys_range(state, prefix..new_hi);
                 if let Some(undo) = self.splice_undo.as_mut() {
                     undo.promote_full(path, v);
                 }
+                let mut mid_keys = v.take_splice_mid_keys();
+                rows.collect_keys_range_into(state, prefix..new_hi, &mut mid_keys);
                 let memo = &mut *self.memo;
                 let committing = self.committing;
-                v.try_splice_rekey(
+                let res = v.try_splice_rekey_with_buf(
                     prefix..old_hi,
-                    mid_keys,
+                    &mut mid_keys,
                     self.commits,
                     anchor_offset,
                     skip_anchor_on_reorder,
@@ -272,7 +273,9 @@ impl Measurement<'_> {
                             );
                         }
                     },
-                )
+                );
+                v.return_splice_mid_keys(mid_keys);
+                res
             } else {
                 None
             }
