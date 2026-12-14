@@ -162,7 +162,7 @@ fn two_edits_before_one_layout_retain_filled_interior_lines_and_snapshot_immutab
             Some((2, 3, h2, h3, 1, 0, 1)),
         );
         let shaped_before = ts.shaped;
-        let TextLayout::Paragraphs(pl3) = if use_owned {
+        let tl3 = if use_owned {
             ts.layout_text_owned(
                 &editor_input(&doc_step3, &[], style),
                 true,
@@ -180,7 +180,8 @@ fn two_edits_before_one_layout_retain_filled_interior_lines_and_snapshot_immutab
                 Alignment::Start,
                 Some(&TextLayout::Paragraphs(pl0)),
             )
-        } else {
+        };
+        let TextLayout::Paragraphs(pl3) = tl3 else {
             panic!("{label}: expected ParagraphLayout after burst");
         };
         assert_eq!(ts.shaped - shaped_before, 1, "{label}: only line 0 may reshape across 2-edit burst");

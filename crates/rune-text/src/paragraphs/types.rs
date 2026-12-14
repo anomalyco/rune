@@ -476,29 +476,20 @@ impl ParagraphLayout {
     }
 
     /// Cache cost in `LAYOUT_PER_BYTE` units: shaped text bytes plus one `LAYOUT_BASE` (`32`)
-    /// per extra shaped paragraph plus the `Paragraph` vec and any boxed `ParagraphExtra` metadata.
+    /// per extra unique shaped paragraph plus the `Paragraph` vec and boxed `ParagraphExtra`.
     pub(super) fn cache_cost(&self) -> usize {
-        let mut seen_buf = [0usize; 4];
-        let mut seen_len = 0usize;
+        let (mut seen_buf, mut seen_len) = ([0usize; 4], 0usize);
         let mut seen_overflow: Option<rustc_hash::FxHashSet<usize>> = None;
         let (mut bytes, mut n, mut extra_bytes) = (0usize, 0usize, 0usize);
         for p in &self.paragraphs {
             extra_bytes += p.extra_bytes();
-            if !p.is_shaped() {
-                continue;
-            }
+            if !p.is_shaped() { continue; }
             bytes += p.end_byte() - p.start_byte();
             if p.start == p.end {
                 let addr = Rc::as_ptr(&p.layout).addr();
-                if seen_buf[..seen_len].contains(&addr) {
-                    continue;
-                }
-                if seen_len < seen_buf.len() {
-                    seen_buf[seen_len] = addr;
-                    seen_len += 1;
-                } else if !seen_overflow.get_or_insert_with(rustc_hash::FxHashSet::default).insert(addr) {
-                    continue;
-                }
+                if seen_buf[..seen_len].contains(&addr) { continue; }
+                if seen_len < seen_buf.len() { seen_buf[seen_len] = addr; seen_len += 1; }
+                else if !seen_overflow.get_or_insert_with(rustc_hash::FxHashSet::default).insert(addr) { continue; }
             }
             n += 1;
         }

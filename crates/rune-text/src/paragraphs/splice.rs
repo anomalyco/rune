@@ -254,12 +254,13 @@ impl TextSystem {
         let (mut old_max_hits_w, mut old_touched_sec_w) = (0u32, false);
         let (mut old_max_hits_fw, mut old_touched_sec_fw) = (0u32, false);
         let (prev_w_top2, prev_fw_top2) = (prev_keyed_ref.width_top2, prev_keyed_ref.full_width_top2);
-        let (mut old_mid_shaped_bytes, mut old_mid_shaped_count) = (0usize, 0usize);
+        let (mut old_mid_shaped_bytes, mut old_mid_shaped_count, mut mid_has_blank) = (0usize, 0usize, false);
         for old_p in old_mid {
             prev_tail_y += f64::from(old_p.height);
             prev_tail_line_offset = prev_tail_line_offset.saturating_add(flow::para_visual_lines(old_p).min(u32::MAX as usize) as u32);
             old_mid_shaped_bytes += old_p.end_byte() - old_p.start_byte();
             old_mid_shaped_count += 1;
+            mid_has_blank |= old_p.start == old_p.end;
             if old_p.widths[0] == prev_w_top2.max {
                 old_max_hits_w = old_max_hits_w.saturating_add(1);
             } else if prev_w_top2.second > 0.0 && old_p.widths[0] == prev_w_top2.second {
@@ -276,6 +277,16 @@ impl TextSystem {
         let line = style.line_px() * scale;
         let pretty = spec.by_line && spec.pretty && !input;
         let pretty_active = pretty && max_width.is_some() && !matches!(style.family, Family::Mono | Family::SystemMono);
+        let can_share_blank = !spec.is_byte_order() && spec.hanging_indent.is_none() && spec.text_indent == 0.0;
+        let seed_blank = |p: &Paragraph, byte_at: usize| {
+            (can_share_blank && p.is_shaped() && p.start == p.end && p.flow() == Flow::Ltr && p.y_frac == 0.0
+                && (layout_spans.is_empty() || spans_in(layout_spans, byte_at, byte_at, &[], layout_disjoint).next().is_none()))
+                .then(|| (p.layout.clone(), p.height, p.widths))
+        };
+        let mut shared_blank: Option<(Rc<Layout<Ink>>, f32, [f32; 2])> = head_len
+            .checked_sub(1)
+            .and_then(|i| seed_blank(&ps[i], ps[i].start_byte()))
+            .or_else(|| ps.get(tail_start).and_then(|p| p.start_byte().checked_add_signed(delta).and_then(|at| seed_blank(p, at))));
         let (mut new_w_top2, mut new_fw_top2) = (types::Top2Width::default(), types::Top2Width::default());
         let (mut new_mid_shaped_bytes, mut new_mid_shaped_count) = (0usize, 0usize);
         let mut new_mid: Vec<Paragraph> = Vec::with_capacity(dirty_len);
@@ -289,26 +300,42 @@ impl TextSystem {
                 None
             };
             let twin = other.and_then(|o| o.paragraphs.get(k)).filter(|o| !pretty_active && o.key == key && o.is_shaped());
+            let blank_eligible = can_share_blank && a == b && flow == Flow::Ltr
+                && (layout_spans.is_empty() || spans_in(layout_spans, a, b, &[], layout_disjoint).next().is_none());
             let words = &content[a..b];
-            let mut layout = match (kept, twin) {
-                (Some(o), _) => o.layout.clone(),
+            let (mut layout, mut height, mut widths) = match (kept, twin) {
+                (Some(o), _) => {
+                    if blank_eligible && shared_blank.is_none() && o.y_frac == 0.0 {
+                        shared_blank = Some((o.layout.clone(), o.height, o.widths));
+                    }
+                    (o.layout.clone(), o.height, o.widths)
+                }
                 (None, Some(o)) => {
-                    let mut l = o.layout.clone();
-                    let text = if matches!(spec.hanging_indent, HangingIndent::Chars(_)) { words } else { "" };
-                    line_break::rebreak(Rc::make_mut(&mut l), text, &[], crate::CodeBlockLayout::DEFAULT, 0.0, spec.hanging_indent, &[], style.size, scale, max_width, spec.wrap_anywhere, align);
-                    self.layout_ids.build(&l);
-                    l
+                    if blank_eligible && let Some((blank_l, blank_h, blank_w)) = &shared_blank {
+                        (blank_l.clone(), *blank_h, *blank_w)
+                    } else {
+                        let mut l = o.layout.clone();
+                        let text = if matches!(spec.hanging_indent, HangingIndent::Chars(_)) { words } else { "" };
+                        line_break::rebreak(Rc::make_mut(&mut l), text, &[], crate::CodeBlockLayout::DEFAULT, 0.0, spec.hanging_indent, &[], style.size, scale, max_width, spec.wrap_anywhere, align);
+                        self.layout_ids.build(&l);
+                        let (h, w) = (if a == b { l.height().max(line) } else { l.height() }, [l.width(), l.full_width()]);
+                        if blank_eligible && l.len() <= 1 { shared_blank = Some((l.clone(), h, w)); }
+                        (l, h, w)
+                    }
                 }
                 (None, None) => {
-                    let para_dir = if spec.is_byte_order() { TextDir::ByteOrder } else { TextDir::Fixed(flow) };
-                    let spans_vec: Vec<Span> = if layout_spans.is_empty() { Vec::new() } else { spans_in(layout_spans, a, b, &[], layout_disjoint).collect() };
-                    let para_in = TextInput { shape_key: Some(key), hanging_indent: spec.hanging_indent, element_features: spec.element_features, mono_tab_columns: spec.mono_tab_columns, line_height_mode: spec.line_height_mode, wrap_anywhere: spec.wrap_anywhere, pretty, dir: para_dir, ..TextInput::plain(words, &spans_vec, style) };
-                    self.layout_input(&para_in, scale, max_width, align, Keep::Owned)
+                    if blank_eligible && let Some((blank_l, blank_h, blank_w)) = &shared_blank {
+                        (blank_l.clone(), *blank_h, *blank_w)
+                    } else {
+                        let para_dir = if spec.is_byte_order() { TextDir::ByteOrder } else { TextDir::Fixed(flow) };
+                        let spans_vec: Vec<Span> = if layout_spans.is_empty() { Vec::new() } else { spans_in(layout_spans, a, b, &[], layout_disjoint).collect() };
+                        let para_in = TextInput { shape_key: Some(key), hanging_indent: spec.hanging_indent, element_features: spec.element_features, mono_tab_columns: spec.mono_tab_columns, line_height_mode: spec.line_height_mode, wrap_anywhere: spec.wrap_anywhere, pretty, dir: para_dir, ..TextInput::plain(words, &spans_vec, style) };
+                        let l = self.layout_input(&para_in, scale, max_width, align, Keep::Owned);
+                        let (h, w) = (if a == b { l.height().max(line) } else { l.height() }, [l.width(), l.full_width()]);
+                        if blank_eligible && l.len() <= 1 { shared_blank = Some((l.clone(), h, w)); }
+                        (l, h, w)
+                    }
                 }
-            };
-            let (mut height, mut widths) = match kept {
-                Some(o) => (o.height, o.widths),
-                None => (if a == b { layout.height().max(line) } else { layout.height() }, [layout.width(), layout.full_width()]),
             };
             let want_frac = if layout.len() > 1 { (y - y.floor()) as f32 } else { 0.0 };
             if (want_frac - kept.map_or(0.0, |o| o.y_frac)).abs() > 1e-5 {
@@ -323,6 +350,7 @@ impl TextSystem {
             exact_int_y &= height.fract() == 0.0;
             new_mid_shaped_bytes += b - a;
             new_mid_shaped_count += 1;
+            mid_has_blank |= a == b;
             let para = Paragraph { start: Paragraph::sat_u32(a), end: Paragraph::sat_u32(b), y: py, y_frac: want_frac, height, widths, key, extra: None, layout, lines: 1, line_offset, flags: Paragraph::pack_flags(flow, true, false) };
             line_offset = line_offset.saturating_add(flow::para_visual_lines(&para).min(u32::MAX as usize) as u32);
             new_mid.push(para);
@@ -365,14 +393,18 @@ impl TextSystem {
                 for (idx, new_p) in new_mid.into_iter().enumerate() {
                     let old_p = std::mem::replace(&mut pl.paragraphs[head_len + idx], new_p);
                     if idx >= before_mid && idx < sup_end {
-                        self.glyph_cache.retire_superseded(&old_p.layout);
+                        if old_p.start < old_p.end {
+                            self.glyph_cache.retire_superseded(&old_p.layout);
+                        }
                         self.layouts.recycle_owned_layout(old_p.layout, &mut self.layout_ids);
                     }
                 }
             } else {
                 for (idx, old_p) in pl.paragraphs.splice(head_len..tail_start, new_mid).enumerate() {
                     if idx >= before_mid && idx < sup_end {
-                        self.glyph_cache.retire_superseded(&old_p.layout);
+                        if old_p.start < old_p.end {
+                            self.glyph_cache.retire_superseded(&old_p.layout);
+                        }
                         self.layouts.recycle_owned_layout(old_p.layout, &mut self.layout_ids);
                     }
                 }
@@ -383,7 +415,9 @@ impl TextSystem {
             let ps = &prev_ref.paragraphs;
             let old_mid = &ps[head_len..tail_start];
             for superseded in &old_mid[before_mid..old_mid_len.saturating_sub(after_mid)] {
-                self.glyph_cache.retire_superseded(&superseded.layout);
+                if superseded.start < superseded.end {
+                    self.glyph_cache.retire_superseded(&superseded.layout);
+                }
             }
             let tail_count = ps.len() - tail_start;
             let mut paragraphs = types::take_paragraph_vec(head_len + dirty_len + tail_count);
@@ -454,22 +488,21 @@ impl TextSystem {
             let next_spans = keyed.spans.clone().unwrap_or_else(|| {
                 if lz.spans.is_empty() { lz.spans.clone() } else { Rc::from(&[][..]) }
             });
-            let (sb, sc) = if lz.cost_stats.0 == prev_id {
+            let next_cost_stats = if !mid_has_blank && lz.cost_stats.0 == prev_id {
                 (
+                    new_id,
                     lz.cost_stats.1.saturating_sub(old_mid_shaped_bytes) + new_mid_shaped_bytes,
                     lz.cost_stats.2.saturating_sub(old_mid_shaped_count) + new_mid_shaped_count,
                 )
             } else {
-                paragraphs.iter().fold((0usize, 0usize), |(b, n), p| {
-                    if p.is_shaped() { (b + (p.end_byte() - p.start_byte()), n + 1) } else { (b, n) }
-                })
+                (types::ParagraphLayoutId::next(), 0, 0)
             };
             let lz_mut = Rc::make_mut(&mut lz);
             lz_mut.content = next_content;
             lz_mut.spans = next_spans;
             lz_mut.disjoint_spans = layout_disjoint;
             lz_mut.cache_key = cache_key;
-            lz_mut.cost_stats = (new_id, sb, sc);
+            lz_mut.cost_stats = next_cost_stats;
             lz
         });
         SpliceOutcome::Spliced(ParagraphLayout {

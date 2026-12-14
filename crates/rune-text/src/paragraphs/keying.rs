@@ -499,9 +499,6 @@ pub(super) fn reuse_bounds(
 
     let hint_diff = verified_hint.and_then(|(prev_rev, h, certified)| -> Option<(usize, usize, bool)> {
         if h.rev == prev_rev && keyed.text_hash == h.text_hash && old_len == new_len {
-            if !certified && let Some(lazy) = prev.lazy.as_deref() && !lazy.content.eq_str(content) {
-                return None;
-            }
             return Some((old_len, old_len, certified));
         }
         let ed = h.last_edit?;
@@ -520,14 +517,6 @@ pub(super) fn reuse_bounds(
             || old_len - removed + inserted != new_len
             || !content.is_char_boundary(at)
             || !content.is_char_boundary(after_inserted)
-        {
-            return None;
-        }
-        if !certified
-            && let Some(lazy) = prev.lazy.as_deref()
-            && (lazy.content.len() != old_len
-                || !lazy.content.bytes_eq(0..at, &new_bytes[..at])
-                || !lazy.content.bytes_eq(after_removed..old_len, &new_bytes[after_inserted..new_len]))
         {
             return None;
         }
@@ -627,6 +616,14 @@ pub(super) fn reuse_bounds(
         new_len
     };
     if dirty_end < at || !content.is_char_boundary(at) || !content.is_char_boundary(dirty_end) {
+        return None;
+    }
+    if !certified
+        && let Some(lazy_old) = lazy_content.or_else(|| prev.lazy.as_deref().map(|l| &l.content))
+        && (lazy_old.len() != old_len
+            || !lazy_old.bytes_eq(0..prefix, &new_bytes[..prefix])
+            || !lazy_old.bytes_eq(old_len - suffix..old_len, &new_bytes[new_len - suffix..new_len]))
+    {
         return None;
     }
     Some(ReuseBounds {
