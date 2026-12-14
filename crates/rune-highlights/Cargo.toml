@@ -19,7 +19,7 @@ wasm-bindgen-futures = { workspace = true }
 web-sys = { workspace = true, features = ["RequestInit", "RequestMode", "Response", "Window"] }
 
 [build-dependencies]
-wasmparser = { version = "0.245", default-features = false, features = ["std", "simd"] }
+wasmparser = { version = "0.239", default-features = false, features = ["std", "simd"] }
 
 [lints]
 workspace = true
