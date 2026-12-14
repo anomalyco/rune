@@ -607,13 +607,14 @@ impl RuntimeCore {
             return false;
         };
         let Some(access) = access else { return false };
-        let Some((saved_overrides, before_rev, before_len, before_sel)) = access(app.states()).map(|edit| {
+        let Some((saved_overrides, before_fp, before_sel)) = access(app.states()).map(|edit| {
             edit.set_single_line(single_line);
             if secure && !edit.is_secure() { edit.set_secure(true); }
             if let Some(rev) = revealed_override { edit.set_revealed(rev); }
             if let Some(line_home_end) = line_home_end_override { edit.set_line_home_end(line_home_end); }
             let saved = crate::runtime::selection::click::SavedEditOverrides::apply(edit, overrides);
-            (saved, edit.content_revision(), edit.text.len(), edit.caret_stamp())
+            let before_fp = change.as_ref().map(|_| edit.text_fingerprint());
+            (saved, before_fp, edit.caret_stamp())
         }) else { return false };
         let field_local = self.focused_input_local_only();
         self.edit.input_click.clear_last();
@@ -628,7 +629,7 @@ impl RuntimeCore {
         self.edit.caret_follow = true;
         self.edit.caret_blink.activity();
         if let Some(change) = change
-            && access(app.states()).is_some_and(|e| e.content_revision() != before_rev || e.text.len() != before_len)
+            && access(app.states()).is_some_and(|e| before_fp != Some(e.text_fingerprint()))
         {
             change(app.states(), tx);
             if let Some(edit) = access(app.states()) { edit.mark_edited(); }

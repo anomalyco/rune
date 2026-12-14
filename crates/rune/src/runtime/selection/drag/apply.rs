@@ -52,7 +52,7 @@ impl RuntimeCore {
         let Some(access) = access else {
             return false;
         };
-        let Some((saved_overrides, before_rev, before_len, before_sel)) = access(app.states()).map(|edit| {
+        let Some((saved_overrides, before_fp, before_sel)) = access(app.states()).map(|edit| {
             edit.set_single_line(single_line);
             if secure && !edit.is_secure() {
                 edit.set_secure(true);
@@ -64,7 +64,8 @@ impl RuntimeCore {
                 edit.set_line_home_end(lhe);
             }
             let saved = SavedEditOverrides::apply(edit, overrides);
-            (saved, edit.content_revision(), edit.text.len(), edit.caret_stamp())
+            let before_fp = change.as_ref().map(|_| edit.text_fingerprint());
+            (saved, before_fp, edit.caret_stamp())
         }) else {
             return false;
         };
@@ -83,7 +84,7 @@ impl RuntimeCore {
         self.edit.caret_blink.activity();
         if let Some(change) = change
             && access(app.states())
-                .is_some_and(|e| e.content_revision() != before_rev || e.text.len() != before_len)
+                .is_some_and(|e| before_fp != Some(e.text_fingerprint()))
         {
             change(app.states(), tx);
             if let Some(edit) = access(app.states()) {

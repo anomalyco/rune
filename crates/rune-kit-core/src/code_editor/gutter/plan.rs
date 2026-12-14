@@ -6,6 +6,7 @@ use std::rc::Rc;
 use rune::TextStyle;
 use rune::el::TextStr;
 
+use super::wrap_rows::visual_rows_per_logical_line_uncached;
 use super::{resolve_gutter_digits, resolve_gutter_width_with_folds, visual_rows_per_logical_line};
 use crate::code_editor::fold::{FoldByteMap, FoldMap, FoldMarker, resolve_line_starts};
 
@@ -233,6 +234,34 @@ impl GutterPlan {
         folds: Option<&FoldMap>,
         byte_map: Option<&FoldByteMap>,
     ) -> GutterPlan {
+        Self::build_with_folds_inner(authored_source, display_text, line_count, style, opts, folds, byte_map, false)
+    }
+
+    /// Uncached variant of [`Self::build_with_folds`] for `.secure()` editors so plaintext never
+    /// enters the shared wrap-row or gutter-plan caches.
+    pub(in crate::code_editor) fn build_with_folds_secure(
+        authored_source: &str,
+        display_text: &str,
+        line_count: usize,
+        style: TextStyle,
+        opts: GutterOptions<'_>,
+        folds: Option<&FoldMap>,
+        byte_map: Option<&FoldByteMap>,
+    ) -> GutterPlan {
+        Self::build_with_folds_inner(authored_source, display_text, line_count, style, opts, folds, byte_map, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_with_folds_inner(
+        authored_source: &str,
+        display_text: &str,
+        line_count: usize,
+        style: TextStyle,
+        opts: GutterOptions<'_>,
+        folds: Option<&FoldMap>,
+        byte_map: Option<&FoldByteMap>,
+        secure: bool,
+    ) -> GutterPlan {
         if !opts.format_numbers && opts.active_line.is_none() {
             return GutterPlan::default();
         }
@@ -276,7 +305,18 @@ impl GutterPlan {
             if folds.is_some_and(FoldMap::has_collapsed) { projected_starts.as_deref() } else { line_starts };
 
         let visual_rows = opts.wrap_width.filter(|&w| w > 0.0 && w.is_finite()).map(|w| {
-            visual_rows_per_logical_line(display_text, vis_count, style, w, opts.wrap_anywhere, measure_starts)
+            if secure {
+                visual_rows_per_logical_line_uncached(
+                    display_text,
+                    vis_count,
+                    style,
+                    w,
+                    opts.wrap_anywhere,
+                    measure_starts,
+                )
+            } else {
+                visual_rows_per_logical_line(display_text, vis_count, style, w, opts.wrap_anywhere, measure_starts)
+            }
         });
 
         if !opts.format_numbers {
@@ -313,7 +353,7 @@ impl GutterPlan {
             has_folds,
         );
 
-        let plan_cache = (!has_folds).then(plan_cache_slot);
+        let plan_cache = (!has_folds && !secure).then(plan_cache_slot);
         if let Some(slot) = &plan_cache
             && let Some(hit) = slot.borrow_mut().get(first_line, vis_count, visual_rows.as_ref())
         {

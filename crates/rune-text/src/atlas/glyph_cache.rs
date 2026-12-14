@@ -605,6 +605,7 @@ mod spare_ring_tests {
         assert_eq!(ts.glyph_cache.spare_ring.iter().filter(|s| s.is_some()).count(), SPARE_RING_LEN);
         ts.glyph_cache.clear();
         assert_eq!(ts.glyph_cache.spare_ring.iter().filter(|s| s.is_some()).count(), 0);
+        ts.glyph_cache.release();
         assert_eq!(ts.glyph_cache.retained_bytes(), 0);
     }
 }

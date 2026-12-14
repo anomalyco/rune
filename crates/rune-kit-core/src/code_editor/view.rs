@@ -134,24 +134,37 @@ impl CodeEditor {
             let wrap_width = resolve_wrap(line_count);
             plan_wrap_width = wrap_width;
             let source_text: &str = if has_folds { &edit.text } else { &display_text };
-            GutterPlan::build_with_folds(
-                source_text,
-                &display_text,
-                line_count,
-                style,
-                GutterOptions {
-                    first_line: self.surface.first_line,
-                    min_digits: self.surface.gutter_digits,
-                    explicit_width: self.gutter_width,
-                    active_line: Some(active_line),
-                    wrap_width,
-                    wrap_anywhere: self.wrap_anywhere,
-                    line_starts: None,
-                    format_numbers: self.surface.line_numbers,
-                },
-                has_folds.then_some(&fold_map),
-                fold_byte_map.as_ref(),
-            )
+            let gutter_opts = GutterOptions {
+                first_line: self.surface.first_line,
+                min_digits: self.surface.gutter_digits,
+                explicit_width: self.gutter_width,
+                active_line: Some(active_line),
+                wrap_width,
+                wrap_anywhere: self.wrap_anywhere,
+                line_starts: None,
+                format_numbers: self.surface.line_numbers,
+            };
+            if edit.is_secure() {
+                GutterPlan::build_with_folds_secure(
+                    source_text,
+                    &display_text,
+                    line_count,
+                    style,
+                    gutter_opts,
+                    has_folds.then_some(&fold_map),
+                    fold_byte_map.as_ref(),
+                )
+            } else {
+                GutterPlan::build_with_folds(
+                    source_text,
+                    &display_text,
+                    line_count,
+                    style,
+                    gutter_opts,
+                    has_folds.then_some(&fold_map),
+                    fold_byte_map.as_ref(),
+                )
+            }
         } else {
             GutterPlan::default()
         };
@@ -177,12 +190,19 @@ impl CodeEditor {
             handle.publish_snapshot(snapshot, wrap_settled);
         }
 
-        // Syntax highlighting spans (cached per revision) + user spans.
-        let spans = self.surface.take_merged_shared_spans(k, self.highlighter.as_ref(), self.highlight_key, lang, &edit.text);
+        // Syntax highlighting spans (cached per revision) + user spans; never pass secure
+        // plaintext into the shared highlight cache or bracket matcher.
+        let spans = if edit.is_secure() {
+            rune::SharedSpans::from_vec(std::mem::take(&mut self.surface.extra_spans))
+        } else {
+            self.surface
+                .take_merged_shared_spans(k, self.highlighter.as_ref(), self.highlight_key, lang, &edit.text)
+        };
         let min_inner = self.surface.min_inner(line_px, pad_y);
         let focused = edit.focused;
         let bracket_pair = (self.highlight_matching_brackets
             && !disabled
+            && !edit.is_secure()
             && !edit.is_composing()
             && edit.anchor == edit.focus)
             .then(|| find_matching_bracket(&edit.text, edit.focus))
@@ -277,16 +297,15 @@ impl CodeEditor {
                     {
                         return true;
                     }
-                    // `(content_revision, text length, selection)` before the key, and whether it was handled.
-                    let Some(((before_rev, before_len, before_sel), true)) = lens.try_call(s.reborrow()).map(|e| {
-                        let before = (e.content_revision(), e.text.len(), (e.anchor, e.focus));
+                    // `(text_fingerprint, selection)` before the key, and whether it was handled.
+                    let Some(((before_fp, before_sel), true)) = lens.try_call(s.reborrow()).map(|e| {
+                        let before = (e.text_fingerprint(), (e.anchor, e.focus));
                         (before, handle_code_key(e, ev, edit_opts))
                     }) else {
                         return false;
                     };
                     let (text_changed, sel_changed) = lens.try_call(s.reborrow()).map_or((false, false), |e| {
-                        let tc = e.content_revision() != before_rev || e.text.len() != before_len;
-                        (tc, (e.anchor, e.focus) != before_sel)
+                        (e.text_fingerprint() != before_fp, (e.anchor, e.focus) != before_sel)
                     });
                     if text_changed && let Some(f) = &change_for_key {
                         f.call(s.reborrow(), tx);

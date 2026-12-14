@@ -107,6 +107,9 @@ pub struct TextEdit {
     /// The style the next typed text takes: a mark toggled on an empty selection arms it.
     typing: Typing,
     history: Arc<History>,
+    /// Stable per-model identity preserved across `clone()` and `view_snapshot()` without
+    /// coupling focus routing to `Arc<History>`.
+    identity: secure::ModelIdentity,
     /// Set inside [`TextEdit::undo_group`]: edits record nothing until the outermost group ends.
     group: Group,
     secure: bool,
@@ -313,6 +316,7 @@ impl TextEdit {
             soft_breaks: self.soft_breaks.clone(),
             typing: self.typing.clone(),
             history: history::empty_history(),
+            identity: self.identity.clone(),
             group: Group::Closed,
             secure: self.secure,
             revealed: self.revealed,

@@ -2,17 +2,17 @@ use rune::{Color, El, Icon, RichStyle, Span, TextEdit, TextStyle, Tx, col, row, 
 
 use crate::{Acts, Kit, State, headless};
 
-use super::{ActionButton, EditActs, action_button, editor_input, trailing_slot};
+use super::{ActionButton, EditActs, action_button, editor_input_owned, trailing_slot};
 
 /// The older labelled field (`components/text-field`): label over a bordered 32 point input.
 ///
 /// Draws a visible label and a wrapped, assertive [`Self::error`] line, but has no `secure`,
 /// `on_change` or visible help text. Prefer [`crate::Field`] with [`crate::TextInput`] or
 /// [`crate::TextArea`] for new forms.
-pub struct TextField<'a> {
+pub struct TextField {
     label: String,
     description: Option<String>,
-    edit: &'a TextEdit,
+    edit: TextEdit,
     placeholder: String,
     hide_label: bool,
     ghost: bool,
@@ -25,17 +25,17 @@ pub struct TextField<'a> {
     copy_acts: Acts,
 }
 
-impl<'a> TextField<'a> {
+impl TextField {
     #[inline]
-    pub fn new(label: impl Into<String>, edit: &'a TextEdit) -> TextField<'a> {
+    pub fn new(label: impl Into<String>, edit: &TextEdit) -> TextField {
         Self::new_owned(label.into(), edit)
     }
 
-    fn new_owned(label: String, edit: &'a TextEdit) -> TextField<'a> {
+    fn new_owned(label: String, edit: &TextEdit) -> TextField {
         TextField {
             label,
             description: None,
-            edit,
+            edit: edit.view_snapshot(),
             placeholder: String::new(),
             hide_label: false,
             ghost: false,
@@ -109,7 +109,7 @@ impl<'a> TextField<'a> {
         let disabled = self.state == State::Disabled;
         let body = k.text(TextStyle::new(14.0, 400.0).lh(21.0));
         let raw =
-            editor_input(k, self.edit, body, c.text_strong, self.placeholder.clone(), c.text_weak).grow(1.0).shrink();
+            editor_input_owned(k, self.edit, body, c.text_strong, self.placeholder.clone(), c.text_weak).grow(1.0).shrink();
         // Description and error describe the editor; the label above names it.
         let field = headless::TextField::wrap(raw)
             .multiline(self.multiline)

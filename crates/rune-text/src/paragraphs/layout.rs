@@ -19,11 +19,23 @@ fn return_dirty_found(mut v: Vec<Found>) {
     if v.capacity() > MAX_DIRTY_SCRATCH_CAP {
         return;
     }
-    let _ = DIRTY_FOUND_SCRATCH.try_with(|cell| {
-        if let Ok(mut slot) = cell.try_borrow_mut() {
-            *slot = v;
-        }
-    });
+    DIRTY_FOUND_SCRATCH
+        .try_with(|cell| {
+            if let Ok(mut slot) = cell.try_borrow_mut() {
+                *slot = v;
+            }
+        })
+        .ok();
+}
+
+pub(crate) fn clear_paragraph_scratch() {
+    DIRTY_FOUND_SCRATCH
+        .try_with(|cell| {
+            if let Ok(mut slot) = cell.try_borrow_mut() {
+                *slot = Vec::new();
+            }
+        })
+        .ok();
 }
 
 impl TextSystem {
@@ -176,7 +188,7 @@ impl TextSystem {
         let hint = no_pills_or_blocks.then(|| lookup_edit_hint(content)).flatten();
         let bounds = prev
             .filter(|_| no_pills_or_blocks)
-            .and_then(|p| reuse_bounds(p, content, whole, hint, &layout_spans, layout_disjoint, style_key, start_flow, &mut self.last_diff));
+            .and_then(|p| reuse_bounds(p, content, hint, &layout_spans, layout_disjoint, style_key, start_flow, &mut self.last_diff));
         let rebreak = prev.is_some_and(|p| p.max_width != max_width || p.align != align || p.hanging_indent != spec.hanging_indent);
         let rebreak_first = prev.is_some_and(|p| p.text_indent != spec.text_indent);
         let can_defer = no_pills_or_blocks && spec.line_height_mode == crate::LineHeightMode::Relative && (!spec.by_line || (matches!(style.family, Family::Mono | Family::SystemMono)
@@ -462,7 +474,7 @@ impl TextSystem {
         let (qa, qd) = (asc_px.round(), desc_px.round());
         let blank_box = [qa + ((line - (qa + qd)) * 0.5).floor(), asc_px, desc_px];
         // Share layout spans across widths; omit full-doc `Rc<str>` copy when `TextEdit` rev hint is present.
-        let keyed = no_pills_or_blocks.then(|| Keyed::new(self.last_paragraphs.as_deref(), content, hint.map(|h| h.rev), &layout_spans, layout_disjoint, style_key, start_flow));
+        let keyed = no_pills_or_blocks.then(|| Keyed::new(self.last_paragraphs.as_deref(), content, hint, &layout_spans, layout_disjoint, style_key, start_flow));
         let lazy = (waiting > 0).then(|| self.ascii_line_with(style, scale, spec.wrap_anywhere, spec.element_features)).flatten().map(|ascii| Rc::new(Lazy {
             content: keyed.as_ref().and_then(|k| k.content.clone()).unwrap_or_else(|| Rc::from(content)),
             spans: keyed.as_ref().and_then(|k| k.spans.clone()).unwrap_or_else(|| if layout_spans.is_empty() { Rc::from(&[][..]) } else { Rc::from(layout_spans.as_slice()) }),
@@ -618,7 +630,7 @@ impl TextSystem {
         } else {
             paragraphs.iter().fold((0.0f32, 0.0f32), |(w, fw), p| (w.max(p.widths[0]), fw.max(p.widths[1])))
         };
-        let keyed = Some(Keyed::new(self.last_paragraphs.as_deref(), content, hint.map(|h| h.rev), layout_spans, layout_disjoint, style_key, start_flow));
+        let keyed = Some(Keyed::new(self.last_paragraphs.as_deref(), content, hint, layout_spans, layout_disjoint, style_key, start_flow));
         Some(ParagraphLayout { id: types::ParagraphLayoutId::next(), paragraphs, line_widgets: Vec::new(), width, full_width, height: total_height, max_width, align, text_indent: spec.text_indent, text_indent_px: prev.text_indent_px, hanging_indent: spec.hanging_indent, line_layouts: Box::default(), scale, code_block: spec.code_block, whole, shaped_epoch: self.shaped_epoch, newline: prev.newline, blank_box: prev.blank_box, disjoint_spans, span_proof, keyed, lazy: None })
     }
 }
@@ -656,21 +668,26 @@ mod splice_tests {
         let max_w = Some(600.0);
 
         let mut ts = TextSystem::default();
+        let model = 42u64;
         let doc0 = String::from("para zero\npara one\npara two\npara three\npara four\npara five");
-        ParagraphLayout::note_edit_hint(doc0.as_ptr().addr(), doc0.len(), 1, None);
+        let h0 = keying::fx_hash_bytes(doc0.as_bytes());
+        ParagraphLayout::note_edit_hint(doc0.as_ptr().addr(), doc0.len(), model, 1, h0, None);
         let tl0 = ts.layout_text(&plain_para_input(&doc0, style), true, scale, max_w, Alignment::Start, None);
         let TextLayout::Paragraphs(pl0) = tl0 else { panic!("expected ParagraphLayout") };
-        assert!(pl0.keyed.as_ref().is_some_and(|k| k.content.is_none() && k.rev == Some(1)));
+        assert!(pl0.keyed.as_ref().is_some_and(|k| k.content.is_none() && k.rev == Some(1) && k.model_id == Some(model)));
 
         // Single-char edit inside paragraph 2 (`"para two"` -> `"para tXwo"`): height and lines unchanged.
         let mut doc1 = doc0.clone();
         let edit_at = doc0.find("two").unwrap() + 1;
         doc1.insert(edit_at, 'X');
+        let h1 = keying::fx_hash_bytes(doc1.as_bytes());
         ParagraphLayout::note_edit_hint(
             doc1.as_ptr().addr(),
             doc1.len(),
+            model,
             2,
-            Some((1, 2, edit_at as u32, 0, 1)),
+            h1,
+            Some((1, 2, h0, h1, edit_at as u32, 0, 1)),
         );
         let shaped_before = ts.shaped;
         let tl1 = ts.layout_text(
@@ -701,11 +718,14 @@ mod splice_tests {
         // Insert a newline inside paragraph 2: height and visual lines grow, tail y & line_offset shift cleanly.
         let mut doc2 = doc1.clone();
         doc2.insert(edit_at + 1, '\n');
+        let h2 = keying::fx_hash_bytes(doc2.as_bytes());
         ParagraphLayout::note_edit_hint(
             doc2.as_ptr().addr(),
             doc2.len(),
+            model,
             3,
-            Some((2, 3, (edit_at + 1) as u32, 0, 1)),
+            h2,
+            Some((2, 3, h1, h2, (edit_at + 1) as u32, 0, 1)),
         );
         let tl2 = ts.layout_text(
             &plain_para_input(&doc2, style),
@@ -727,11 +747,14 @@ mod splice_tests {
         // Delete the newline back: height shrinks and matches cold build bit-for-bit.
         let mut doc3 = doc2.clone();
         doc3.remove(edit_at + 1);
+        let h3 = keying::fx_hash_bytes(doc3.as_bytes());
         ParagraphLayout::note_edit_hint(
             doc3.as_ptr().addr(),
             doc3.len(),
+            model,
             4,
-            Some((3, 4, (edit_at + 1) as u32, 1, 0)),
+            h3,
+            Some((3, 4, h2, h3, (edit_at + 1) as u32, 1, 0)),
         );
         let tl3 = ts.layout_text(
             &plain_para_input(&doc3, style),
@@ -743,6 +766,60 @@ mod splice_tests {
         );
         let TextLayout::Paragraphs(pl3) = tl3 else { panic!("expected ParagraphLayout") };
         assert_layouts_identical(&pl3, &cold1);
+    }
+
+    /// Regression test: direct mutation of `pub TextEdit.text` from `"a\nb\nc"` (5 B) to
+    /// `"a\n€"` (5 B, multi-byte UTF-8) followed by appending `"!"` must never panic on invalid
+    /// UTF-8 slice boundaries and must match a cold build identically.
+    #[test]
+    fn splice_rejects_stale_hint_after_direct_multibyte_text_mutation() {
+        let style = TextStyle::new(14.0, 400.0);
+        let scale = 2.0;
+        let max_w = Some(400.0);
+        let model = 99u64;
+
+        let mut ts = TextSystem::default();
+        let doc0 = String::from("a\nb\nc");
+        let h0 = keying::fx_hash_bytes(doc0.as_bytes());
+        ParagraphLayout::note_edit_hint(doc0.as_ptr().addr(), doc0.len(), model, 0, h0, None);
+        let TextLayout::Paragraphs(pl0) =
+            ts.layout_text(&plain_para_input(&doc0, style), true, scale, max_w, Alignment::Start, None)
+        else {
+            panic!("expected ParagraphLayout");
+        };
+
+        // Simulate direct external assignment `edit.text = "a\n€".into()` (same 5-byte length,
+        // rev unchanged at 0) followed by `edit.insert("!")` at byte 5.
+        let direct = String::from("a\n€");
+        let h_direct = keying::fx_hash_bytes(direct.as_bytes());
+        let doc1 = String::from("a\n€!");
+        let h1 = keying::fx_hash_bytes(doc1.as_bytes());
+        ParagraphLayout::note_edit_hint(
+            doc1.as_ptr().addr(),
+            doc1.len(),
+            model,
+            1,
+            h1,
+            Some((0, 1, h_direct, h1, 5, 0, 1)),
+        );
+        let TextLayout::Paragraphs(pl1) = ts.layout_text(
+            &plain_para_input(&doc1, style),
+            true,
+            scale,
+            max_w,
+            Alignment::Start,
+            Some(&TextLayout::Paragraphs(pl0)),
+        ) else {
+            panic!("expected ParagraphLayout");
+        };
+
+        let mut cold_ts = TextSystem::default();
+        let TextLayout::Paragraphs(cold1) =
+            cold_ts.layout_text(&plain_para_input(&doc1, style), true, scale, max_w, Alignment::Start, None)
+        else {
+            panic!("expected ParagraphLayout");
+        };
+        assert_layouts_identical(&pl1, &cold1);
     }
 }
 

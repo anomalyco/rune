@@ -56,11 +56,13 @@ fn return_scratch(mut scratch: WrapRowsScratch) {
     if scratch.changed.capacity() > MAX_SCRATCH_CAP {
         scratch.changed = Vec::new();
     }
-    let _ = WRAP_SCRATCH.try_with(|cell| {
-        if let Ok(mut s) = cell.try_borrow_mut() {
-            *s = scratch;
-        }
-    });
+    WRAP_SCRATCH
+        .try_with(|cell| {
+            if let Ok(mut s) = cell.try_borrow_mut() {
+                *s = scratch;
+            }
+        })
+        .ok();
 }
 
 #[cfg(test)]
@@ -143,6 +145,26 @@ pub(super) struct WrapRowsBucket {
     config: WrapRowsConfig,
     /// Most-recently-used document at the back (`entries.last()`).
     entries: Vec<WrapRowsDoc>,
+}
+
+/// Uncached counterpart of [`visual_rows_per_logical_line`] for `.secure()` editors: measures
+/// visual rows directly without reading, writing, or retaining plaintext in `GutterCaches` or
+/// thread-local scratch buffers.
+pub(super) fn visual_rows_per_logical_line_uncached(
+    display_text: &str,
+    line_count: usize,
+    style: TextStyle,
+    wrap_width: f32,
+    wrap_anywhere: bool,
+    line_starts: Option<&[usize]>,
+) -> Rc<[usize]> {
+    let line_starts = line_starts.filter(|s| !s.is_empty());
+    let line_count = line_starts.map_or(line_count, <[usize]>::len).max(1);
+    if display_text.is_empty() {
+        return std::iter::repeat_n(1usize, line_count).collect();
+    }
+    let options = if wrap_anywhere { RichLayoutOptions::new().wrap_anywhere() } else { RichLayoutOptions::default() };
+    full_measure_rows(display_text, line_count, style, wrap_width, options, line_starts)
 }
 
 /// Counts visual lines per logical line at `wrap_width` points using Parley's own line breaker,

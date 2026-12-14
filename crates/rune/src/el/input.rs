@@ -625,12 +625,16 @@ impl El {
 
 fn register_direct_hint(edit: &TextEdit) -> bool {
     let direct = edit.is_direct_display();
-    if direct && !edit.text.is_empty() {
-        let last = edit.last_edit().map(|le| (le.prev_rev, le.new_rev, le.at, le.removed, le.inserted));
+    if direct && !edit.text.is_empty() && !edit.is_secure() {
+        let last = edit
+            .last_edit()
+            .map(|le| (le.prev_rev, le.new_rev, le.prev_hash, le.new_hash, le.at, le.removed, le.inserted));
         crate::text::ParagraphLayout::note_edit_hint(
             edit.text.as_ptr().addr(),
             edit.text.len(),
+            edit.model_id(),
             edit.content_revision(),
+            edit.text_fingerprint().1,
             last,
         );
     }
