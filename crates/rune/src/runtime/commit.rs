@@ -658,8 +658,8 @@ impl RuntimeCore {
                 if let Some(n) = nodes.get_mut(me as usize) { n.taffy = slot; }
             });
         }
-        if self.commit.commits <= 1 || self.commit.commits.is_multiple_of(16) { self.sync_arena_gauges(); self.commit.sync_scene_gauge(&self.scene); }
         self.track_focused_rows();
+        if self.commit.commits <= 1 || self.commit.commits.is_multiple_of(16) { self.sync_arena_gauges(); self.commit.sync_scene_gauge(&self.scene); }
         #[cfg(debug_assertions)]
         if COMMITS.get() % 16 == 1 { self.a11y_warn_nameless(); }
         if !pruned { self.prune_text_selection(); }
