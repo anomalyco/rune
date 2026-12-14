@@ -773,7 +773,7 @@ fn mid_flight_set_frame_with_identical_target_preserves_completion_and_edges() {
     stale.insert(sid, NodeSpec::new(r0), Mount::Initial);
     stale.insert(other, NodeSpec::new(r0), Mount::Initial);
     stale.frame_at(0.0);
-    stale.set_frame(sid, r2, Curve::tween(0.10, Easing::LINEAR));
+    stale.set_frame(sid, r2, Anim::from(Curve::tween(0.10, Easing::LINEAR)));
     stale.frame_at(0.02);
     stale.store_mut().remove(sid, prop::FRAME);
     stale.store_mut().set(other, prop::OPACITY, 0.5);
