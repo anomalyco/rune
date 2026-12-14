@@ -8,11 +8,13 @@ mod worker;
 use super::super::phases::Item;
 use super::super::{Kind, Meta, Shared};
 use super::abi::{GstApi, gst_api};
-use super::caps::VIDEO_APPSINK_CAPS;
-use super::ffi::{GstBusRef, GstCapsRef, GstElementRef};
-use super::state::{ResolvedSource, is_start_seek, sanitize_time};
+use super::caps::build_appsink_caps;
+use super::ffi::{GstBusRef, GstCapsRef, GstElementRef, GstSampleRef};
+use super::gpu::prefers_custom_decoder_order;
+use super::lifecycle::DmabufLifecycle;
+use super::state::{DecodedFrame, ResolvedSource, is_start_seek, sanitize_time};
 use crate::lock::lock;
-use crate::native_surface::ByteFrame;
+use crate::native_surface::linux as ns_linux;
 use rune_core::time::Instant;
 use std::ffi::CString;
 use std::sync::{Arc, Condvar, Mutex};
@@ -20,19 +22,27 @@ use std::sync::{Arc, Condvar, Mutex};
 /// Poll slice for active playback / preroll (16 ms in GStreamer nanoseconds).
 pub(super) const POLL_NS: u64 = 16_000_000;
 
-/// Owns a GStreamer `playbin3`/`playbin` pipeline and guarantees `GST_STATE_NULL` transition
-/// before any element or bus reference is unreffed (equivalent to `gst_clear_object`).
+/// Owns a GStreamer `playbin`/`playbin3` pipeline and guarantees `GST_STATE_NULL` transition
+/// before any element, bus, or quarantined dmabuf sample reference is released.
 pub(super) struct GstPipeline {
     pub(super) appsink: Option<GstElementRef>,
     pub(super) bus: GstBusRef,
     pub(super) playbin: GstElementRef,
+    /// Explicit `(fourcc, modifier)` pairs advertised for zero-copy dmabuf import on this
+    /// pipeline (empty for headless, audio-only, software renderer, downgraded playback, or
+    /// missing `libgstallocators`).
+    pub(super) import_formats: Vec<(u32, u64)>,
+    pub(super) dmabuf_disabled: bool,
+    pub(super) dmabuf_lifecycle: Arc<DmabufLifecycle<GstSampleRef>>,
 }
 
 impl Drop for GstPipeline {
     fn drop(&mut self) {
-        // Transition to NULL synchronously before dropping `appsink`, `bus`, and `playbin` so all
-        // GStreamer streaming threads stop and release audio/video resources cleanly.
+        // Transition to NULL synchronously BEFORE releasing quarantined `GstSampleRef`s and
+        // dropping `appsink`/`bus`/`playbin` so hardware decoders stop first and cannot overwrite
+        // any timed-out GPU dmabuf while live.
         self.playbin.set_null();
+        self.dmabuf_lifecycle.mark_pipeline_stopped();
     }
 }
 
@@ -44,8 +54,31 @@ impl GstPipeline {
         kind: Kind,
         headless: bool,
     ) -> Result<Self, String> {
-        let playbin = GstElementRef::make(api, c"playbin3")
-            .or_else(|_| GstElementRef::make(api, c"playbin"))?;
+        Self::build_with_dmabuf(api, source, headers, kind, headless, !headless)
+    }
+
+    pub(super) fn build_with_dmabuf(
+        api: GstApi,
+        source: &ResolvedSource,
+        headers: &[(String, String)],
+        kind: Kind,
+        headless: bool,
+        allow_dmabuf_hint: bool,
+    ) -> Result<Self, String> {
+        let gpu = (!headless && kind == Kind::Video).then(ns_linux::render_gpu_info).flatten();
+        // Prefer `playbin` (`uridecodebin` / `decodebin`, which exposes per-pipeline
+        // `autoplug-sort` across all GStreamer 1.x versions) on recognized NVIDIA/Intel/AMD GPUs
+        // so decoder preference stays scoped strictly to this pipeline with zero global rank edits.
+        let playbin = if prefers_custom_decoder_order(gpu.as_ref()) {
+            GstElementRef::make(api, c"playbin")
+                .or_else(|_| GstElementRef::make(api, c"playbin3"))?
+        } else {
+            GstElementRef::make(api, c"playbin3")
+                .or_else(|_| GstElementRef::make(api, c"playbin"))?
+        };
+        if let Some(gpu) = gpu {
+            playbin.connect_gpu_decoder_sort(gpu);
+        }
 
         match source {
             ResolvedSource::Uri(uri) => {
@@ -62,10 +95,23 @@ impl GstPipeline {
             }
         }
 
+        let mut import_formats = Vec::new();
+        let mut dmabuf_disabled = !allow_dmabuf_hint;
         let appsink = match kind {
             Kind::Video => {
                 let sink = GstElementRef::make(api, c"appsink")?;
-                let c_caps = CString::new(VIDEO_APPSINK_CAPS)
+                let allow_dmabuf = !headless
+                    && allow_dmabuf_hint
+                    && api.supports_dmabuf()
+                    && ns_linux::import_target().is_some();
+                if allow_dmabuf {
+                    import_formats = ns_linux::import_formats();
+                }
+                if import_formats.is_empty() {
+                    dmabuf_disabled = true;
+                }
+                let caps_str = build_appsink_caps(&import_formats, allow_dmabuf);
+                let c_caps = CString::new(caps_str)
                     .map_err(|_| "invalid appsink caps literal".to_owned())?;
                 let caps = GstCapsRef::from_str(api, &c_caps)?;
                 let max_buffers = if headless { 1 } else { 2 };
@@ -99,7 +145,37 @@ impl GstPipeline {
             .bus()
             .ok_or_else(|| "GStreamer pipeline did not provide a message bus".to_owned())?;
 
-        Ok(Self { appsink, bus, playbin })
+        Ok(Self {
+            appsink,
+            bus,
+            playbin,
+            import_formats,
+            dmabuf_disabled,
+            dmabuf_lifecycle: Arc::new(DmabufLifecycle::new()),
+        })
+    }
+
+    /// Disables dmabuf negotiation on this pipeline instance, switches `appsink` to system-memory
+    /// `VIDEO_APPSINK_CAPS`, and pushes upstream `GST_EVENT_RECONFIGURE`. Idempotent.
+    pub(super) fn downgrade_dmabuf(&mut self) {
+        if self.dmabuf_disabled {
+            return;
+        }
+        self.dmabuf_disabled = true;
+        self.import_formats.clear();
+        self.dmabuf_lifecycle.request_downgrade();
+        if let Some(sink) = &self.appsink {
+            sink.appsink_downgrade_to_system_memory();
+        }
+    }
+
+    /// Applies any deferred downgrade requested by Vulkan dmabuf import failure or quarantine
+    /// pressure; returns `true` when dmabuf is disabled on this pipeline.
+    pub(super) fn sync_dmabuf_downgrade(&mut self) -> bool {
+        if !self.dmabuf_disabled && self.dmabuf_lifecycle.is_downgrade_requested() {
+            self.downgrade_dmabuf();
+        }
+        self.dmabuf_disabled
     }
 
     pub(super) fn detect_has_audio(&self, kind: Kind, stream_has_audio: Option<bool>) -> bool {
@@ -151,7 +227,7 @@ struct WorkerState {
     held_frame_id: Option<u64>,
     position: f64,
     position_at: Option<Instant>,
-    latest_frame: Option<(ByteFrame, f64)>,
+    latest_frame: Option<(DecodedFrame, f64)>,
 }
 
 struct WorkerChannel {
@@ -381,18 +457,18 @@ impl WorkerHandle {
     pub(super) fn take_frame(
         &self,
         alloc_id: &mut dyn FnMut() -> u64,
-    ) -> Option<(ByteFrame, f64, u64)> {
+    ) -> Option<(DecodedFrame, f64, u64)> {
         let now = rune_core::time::now();
         let (frame, wake) = {
             let mut s = lock(&self.channel.state);
             s.last_pulled_at = now;
-            let frame = s.latest_frame.take().map(|(bytes, pts)| {
+            let frame = s.latest_frame.take().map(|(decoded, pts)| {
                 let id = alloc_id();
                 if s.hold_first_frame && s.first_frame_held_since.is_some() {
                     s.held_frame_id = Some(id);
                     s.first_frame_held_since = Some(now);
                 }
-                (bytes, pts, id)
+                (decoded, pts, id)
             });
             let mut wake = false;
             if s.undrawn_suppressed || s.undrawn_paused {

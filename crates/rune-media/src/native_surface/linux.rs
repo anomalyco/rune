@@ -346,8 +346,21 @@ pub struct ImportTarget {
     pub render_node: Option<String>,
 }
 
+/// PCI vendor ID and optional DRM render node of the Vulkan physical device Rune draws windows on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RenderGpuInfo {
+    pub vendor_id: u32,
+    pub render_node: Option<String>,
+}
+
+static RENDER_GPU: Mutex<Option<RenderGpuInfo>> = Mutex::new(None);
 static TARGET: Mutex<Option<ImportTarget>> = Mutex::new(None);
 static FORMATS: Mutex<Vec<(u32, u64)>> = Mutex::new(Vec::new());
+
+/// The Vulkan render GPU recorded by the last window Rune created, when available.
+pub(crate) fn render_gpu_info() -> Option<RenderGpuInfo> {
+    crate::lock::lock(&RENDER_GPU).clone()
+}
 
 /// The GPU the last window Rune made draws on, once one has been made with a Vulkan device that
 /// imports dmabufs (`VK_EXT_external_memory_dma_buf` and `VK_EXT_image_drm_format_modifier`);
@@ -369,15 +382,19 @@ pub fn import_formats_for_device(device: &wgpu::Device) -> Vec<(u32, u64)> {
     vulkan::query_device_modifiers(device).pairs(device.features())
 }
 
-/// Remembers `device`'s GPU and importable DRM `(fourcc, modifier)` pairs for [`import_target`]
-/// and [`import_formats`].
+/// Remembers `device`'s GPU and importable DRM `(fourcc, modifier)` pairs for [`import_target`],
+/// [`import_formats`], and [`render_gpu_info`].
 pub(crate) fn note_device(device: &wgpu::Device) {
+    let gpu = vulkan::render_gpu_info(device);
     let supported = device.features().contains(wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF);
-    let target = supported.then(|| ImportTarget { render_node: vulkan::render_node(device) });
+    let target = supported.then(|| ImportTarget {
+        render_node: gpu.as_ref().and_then(|info| info.render_node.clone()),
+    });
     let formats = if supported { import_formats_for_device(device) } else { Vec::new() };
+    let old_gpu = std::mem::replace(&mut *crate::lock::lock(&RENDER_GPU), gpu);
     let old_target = std::mem::replace(&mut *crate::lock::lock(&TARGET), target);
     let old_formats = std::mem::replace(&mut *crate::lock::lock(&FORMATS), formats);
-    drop((old_target, old_formats));
+    drop((old_gpu, old_target, old_formats));
 }
 
 /// `frame`'s picture on `device`, through the importer in `slot`. Tells the producer about every

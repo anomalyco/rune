@@ -257,13 +257,22 @@ fn query_importable(
             .contains(vk::ExternalMemoryFeatureFlags::IMPORTABLE)
 }
 
-/// Returns `/dev/dri/renderD<minor>` when `VK_EXT_physical_device_drm` is available on `device`.
+/// Returns the Vulkan physical device's PCI vendor ID and optional `/dev/dri/renderD<minor>`
+/// render node when `VK_EXT_physical_device_drm` is available on `device`.
 #[allow(unsafe_code)]
-pub(super) fn render_node(device: &wgpu::Device) -> Option<String> {
+pub(super) fn render_gpu_info(device: &wgpu::Device) -> Option<super::RenderGpuInfo> {
     // SAFETY: raw handles are only read-only queried.
     let hal = unsafe { device.as_hal::<Vulkan>() }?;
     let instance = hal.shared_instance().raw_instance();
     let physical = hal.raw_physical_device();
+    // SAFETY: plain Vulkan 1.0 read-only query on live instance and physical device handles.
+    let vendor_id = unsafe { instance.get_physical_device_properties(physical).vendor_id };
+    let render_node = query_render_node(instance, physical);
+    Some(super::RenderGpuInfo { vendor_id, render_node })
+}
+
+#[allow(unsafe_code)]
+fn query_render_node(instance: &ash::Instance, physical: vk::PhysicalDevice) -> Option<String> {
     // SAFETY: plain queries on live handles; DRM properties are chained only when supported.
     unsafe {
         let extensions = instance.enumerate_device_extension_properties(physical).ok()?;
