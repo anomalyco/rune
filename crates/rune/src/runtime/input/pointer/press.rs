@@ -265,11 +265,26 @@ impl RuntimeCore {
             }
             return true;
         };
-        let disabled = self.node_disabled(ti);
-        let link = self.link_at(ti, x, y).filter(|_| !disabled && !self.edit.selectable.phase.dragging());
-        let on_link = link.is_some();
         // Any press breaks a pending pair unless it's the second press of it.
         let pending = self.pointer.press.take_first();
+        if self.node_disabled(ti) {
+            self.pointer.clear_press_clicks();
+            self.host.titlebar.other_press();
+            if let Some(ji) = self.textbox_input(ti) {
+                let now = self.now_clock();
+                if touch { self.input_touch_down(ji, (x, y), now, false, None); }
+                else {
+                    self.input_down(ji, (x, y), now, false, None, ji == ti, activation);
+                    if prev_pos.is_some_and(|p| p != (x, y)) { self.refresh_hover(x, y); }
+                }
+            } else if !touch {
+                self.apply_press_focus(ti, x, y, false);
+                if prev_pos.is_some_and(|p| p != (x, y)) { self.refresh_hover(x, y); }
+            }
+            return true;
+        }
+        let link = self.link_at(ti, x, y).filter(|_| !self.edit.selectable.phase.dragging());
+        let on_link = link.is_some();
         if self.bare_drag_region(ti) {
             self.pointer.clear_press_clicks();
             let now = self.input_clock();
@@ -290,7 +305,7 @@ impl RuntimeCore {
         let now = self.now_clock();
         let n = &self.tree.nodes[ti];
         let clicks = self.pointer.press_click(&n.path, crate::PointerButton::Primary, now, (x, y), self.double_click_interval, touch);
-        let second = !disabled && n.handlers.on_double_press.is_some() && pending.is_some_and(|first| {
+        let second = n.handlers.on_double_press.is_some() && pending.is_some_and(|first| {
             first.path == n.path
                 && first.touch == touch
                 && press_run::follows(first.at, first.point, now, (x, y), self.double_click_interval, touch)
@@ -307,9 +322,7 @@ impl RuntimeCore {
             }
             return true;
         }
-        if !disabled {
-            self.try_capture_pointer_lock(ti, x, y, touch);
-        }
+        self.try_capture_pointer_lock(ti, x, y, touch);
         if !touch {
             self.apply_press_focus(ti, x, y, on_link);
         }
@@ -317,13 +330,13 @@ impl RuntimeCore {
         let d = self.down_drag(ti, x, y, clicks, touch);
         let path = n.path.clone();
         let threshold = n.handlers.drag_threshold.unwrap_or(crate::drag_out::DRAG_THRESHOLD);
-        let drag_out = (!disabled && self.drags_out(n)).then_some(threshold);
-        let app_drag_threshold = (!disabled && n.handlers.app_drag.as_ref().is_some_and(|s| s.payload.is_some())).then_some(threshold);
-        let drag_handler = (!disabled && drag_out.is_none() && app_drag_threshold.is_none()).then(|| n.handlers.on_drag.clone()).flatten();
+        let drag_out = self.drags_out(n).then_some(threshold);
+        let app_drag_threshold = n.handlers.app_drag.as_ref().is_some_and(|s| s.payload.is_some()).then_some(threshold);
+        let drag_handler = (drag_out.is_none() && app_drag_threshold.is_none()).then(|| n.handlers.on_drag.clone()).flatten();
         if drag_handler.is_some() {
             self.frame.queue.push_press(Action::Drag(path.to_string(), d, crate::PointerButton::Primary), activation);
         }
-        let on_down = !disabled && !touch && n.handlers.press_on_down && n.handlers.on_press.is_some();
+        let on_down = !touch && n.handlers.press_on_down && n.handlers.on_press.is_some();
         if on_down {
             let point = self.pointer_event(ti, x, y).with_touch(false);
             self.frame.queue.push_press(Action::Press(path.to_string(), crate::PointerButton::Primary, false, Some(point), clicks), activation);

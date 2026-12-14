@@ -416,10 +416,11 @@ fn recycle_replaced_inputs(
     prev_summary_valid: bool,
 ) {
     let old_present_len = old_present_len.min(old_nodes.len());
-    if old_present_len == 0 || (prev_summary_valid && prev_inputs.is_empty()) {
+    let has_exiting = old_present_len < old_nodes.len();
+    if old_nodes.is_empty() || (!has_exiting && prev_summary_valid && prev_inputs.is_empty()) {
         return;
     }
-    let handle = |old: &mut Node| {
+    let handle = |old: &mut Node, is_present: bool| {
         if old.is_moved_stub() {
             return;
         }
@@ -479,7 +480,7 @@ fn recycle_replaced_inputs(
             }
             return;
         }
-        if !node_index.get(&old.id).is_some_and(|&ni| ni < present_len) {
+        if !is_present || !node_index.get(&old.id).is_some_and(|&ni| ni < present_len) {
             return;
         }
         if let Some(boxed) = old
@@ -494,12 +495,15 @@ fn recycle_replaced_inputs(
     if prev_summary_valid {
         for &oi in prev_inputs {
             if let Some(old) = old_nodes.get_mut(oi).filter(|_| oi < old_present_len) {
-                handle(old);
+                handle(old, true);
             }
         }
     } else {
         for old in &mut old_nodes[..old_present_len] {
-            handle(old);
+            handle(old, true);
         }
+    }
+    for old in &mut old_nodes[old_present_len..] {
+        handle(old, false);
     }
 }
