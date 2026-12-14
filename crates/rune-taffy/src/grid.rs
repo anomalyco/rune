@@ -9,6 +9,7 @@
 
 mod place;
 mod track;
+mod uniform;
 
 use taffy::geometry::{AbstractAxis, Line, Point, Rect, Size};
 use taffy::style::{
@@ -293,6 +294,35 @@ where
         {
             return Some(LayoutOutput::from_outer_size(Size { width, height: 0.0 }));
         }
+    }
+
+    if let Some(out) = uniform::try_compute_uniform_grid(
+        view,
+        node,
+        &uniform::UniformGridCtx {
+            inputs,
+            col_base,
+            contain,
+            padding,
+            border,
+            padding_border_size,
+            min_size,
+            max_size,
+            preferred_size,
+            scrollbar_gutter,
+            is_scroll_container,
+            content_box_inset,
+            align_content,
+            justify_content,
+            align_items,
+            justify_items,
+            inner_min_size,
+            inner_node_size,
+            flow,
+            gap,
+        },
+    ) {
+        return Some(out);
     }
 
     let explicit_cols = expand_explicit_axis(view, node, true, outer_node_size.width.is_some(), gap.width)?;
