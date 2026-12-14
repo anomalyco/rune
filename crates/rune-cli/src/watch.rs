@@ -1,14 +1,22 @@
 //! Cross-platform, race-free file scanning and change detection for `rune dev`.
 
+mod watcher;
+
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
-use std::time::{Duration, Instant, SystemTime};
+use std::sync::Arc;
+use std::time::SystemTime;
 
-use notify::{RecursiveMode, Watcher};
+#[cfg(test)]
+use watcher::WatchSignal;
+pub(crate) use watcher::collect_watchable_child_dirs;
+pub use watcher::{
+    FALLBACK_POLL_INTERVAL, FileWatcher, IDLE_LIVENESS_INTERVAL, MAX_COALESCE, SETTLE_WINDOW,
+    WatchEvent, WatchWait, dedup_watch_roots, is_ignored_event_path, plan_watch_roots,
+};
 
 const SKIP_DIRS: &[&str] = &["target", ".git", "__pycache__", "node_modules"];
 
@@ -28,8 +36,7 @@ struct FileStamp {
 
 impl FileStamp {
     fn from_path(path: &Path) -> io::Result<Self> {
-        let meta = fs::metadata(path)?;
-        Ok(Self::from_meta(&meta))
+        Ok(Self::from_meta(&fs::metadata(path)?))
     }
 
     fn from_meta(meta: &fs::Metadata) -> Self {
@@ -58,10 +65,15 @@ impl FileStamp {
 /// A deterministic snapshot mapping normalized POSIX keys to file bytes.
 pub type Snapshot = BTreeMap<String, Vec<u8>>;
 
-/// Caches file metadata stamps + contents so unchanged files are not re-read on every poll.
+/// Shared-bytes snapshot mapping normalized POSIX keys to immutable `Arc<[u8]>` buffers so
+/// unchanged files require only an `Arc::clone` instead of copying file contents.
+pub type ArcSnapshot = BTreeMap<String, Arc<[u8]>>;
+
+/// Caches file metadata stamps + shared contents so unchanged files are not re-read or copied
+/// on every scan.
 #[derive(Debug, Default)]
 pub struct FileCache {
-    entries: BTreeMap<String, (FileStamp, Vec<u8>)>,
+    entries: BTreeMap<String, (FileStamp, Arc<[u8]>)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -92,16 +104,18 @@ impl SnapshotDiff {
     }
 }
 
-/// Computes the exact set of added, removed, and modified keys between two snapshots.
-pub fn diff_snapshots(before: &Snapshot, after: &Snapshot) -> SnapshotDiff {
+fn diff_maps<V>(
+    before: &BTreeMap<String, V>,
+    after: &BTreeMap<String, V>,
+    same: impl Fn(&V, &V) -> bool,
+) -> SnapshotDiff {
     let mut added = Vec::new();
     let mut removed = Vec::new();
     let mut modified = Vec::new();
-
-    for (k, after_bytes) in after {
+    for (k, after_val) in after {
         match before.get(k) {
             None => added.push(k.clone()),
-            Some(before_bytes) if before_bytes != after_bytes => modified.push(k.clone()),
+            Some(before_val) if !same(before_val, after_val) => modified.push(k.clone()),
             Some(_) => {}
         }
     }
@@ -117,16 +131,47 @@ pub fn diff_snapshots(before: &Snapshot, after: &Snapshot) -> SnapshotDiff {
     }
 }
 
-/// Returns `true` if a file path should be ignored for security or build-noise reasons
-/// (`.git` pointer files, `.env*`, and `*.pem` / `*.key`).
+/// Computes the exact set of added, removed, and modified keys between two snapshots.
+pub fn diff_snapshots(before: &Snapshot, after: &Snapshot) -> SnapshotDiff {
+    diff_maps(before, after, |a, b| a == b)
+}
+
+/// Computes the exact set of added, removed, and modified keys between two `Arc`-backed snapshots,
+/// short-circuiting unchanged files via `Arc::ptr_eq`.
+pub fn diff_arc_snapshots(before: &ArcSnapshot, after: &ArcSnapshot) -> SnapshotDiff {
+    diff_maps(before, after, |a, b| {
+        Arc::ptr_eq(a, b) || a.as_ref() == b.as_ref()
+    })
+}
+
+/// Returns `true` when `name` matches one of the skipped build/VCS directory names.
+pub(crate) fn is_skip_dir_name(name: &OsStr) -> bool {
+    name.to_str().is_some_and(|n| SKIP_DIRS.contains(&n))
+}
+
+fn is_jetbrains_temp_name(name: &str) -> bool {
+    name.find("___jb_")
+        .is_some_and(|idx| name[idx + "___jb_".len()..].ends_with("___"))
+}
+
+/// Returns `true` if a file path should be ignored for security or editor/build-noise reasons
+/// (`.git` pointer files, `.env*`, `*.pem` / `*.key`, and editor swap/temp/backup files such as
+/// `*.swp`, `*.swx`, `*.tmp`, `*.bak`, `*~`, `.#*`, `#*#`, `*___jb_*___`, and Vim `4913`).
 pub fn is_ignored_file(path: &Path) -> bool {
     let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
-    if name == ".git" || name.starts_with(".env") {
+    if name == ".git"
+        || name.starts_with(".env")
+        || name == "4913"
+        || name.ends_with('~')
+        || name.starts_with(".#")
+        || (name.len() >= 2 && name.starts_with('#') && name.ends_with('#'))
+        || is_jetbrains_temp_name(name)
+    {
         return true;
     }
     matches!(
         path.extension().and_then(|s| s.to_str()),
-        Some("pem" | "key")
+        Some("pem" | "key" | "swp" | "swx" | "tmp" | "bak")
     )
 }
 
@@ -154,11 +199,9 @@ fn walk_recursive(root: &Path, dir: &Path, out: &mut Vec<String>) {
         // Build the joined `PathBuf` only for entries that are walked or kept. A non-UTF-8 name
         // never equals an ASCII skip name, so `to_str` matches the lossy comparison.
         if file_type.is_dir() {
-            let name = entry.file_name();
-            if name.to_str().is_some_and(|n| SKIP_DIRS.contains(&n)) {
-                continue;
+            if !is_skip_dir_name(&entry.file_name()) {
+                walk_recursive(root, &entry.path(), out);
             }
-            walk_recursive(root, &entry.path(), out);
         } else if file_type.is_file() {
             let path = entry.path();
             if !is_ignored_file(&path)
@@ -173,14 +216,14 @@ fn walk_recursive(root: &Path, dir: &Path, out: &mut Vec<String>) {
     }
 }
 
-/// Scans `sources` (`(key, host_path)` pairs), reading bytes only when metadata changed.
+/// Scans `sources` (`(key, host_path)` pairs) into an `Arc<[u8]>`-backed snapshot, reading bytes
+/// only when metadata changed and reusing shared `Arc` buffers for unchanged files.
 /// If any file changes while being read, returns `Err` without mutating `cache`.
-pub fn scan_sources(
+pub fn scan_sources_arc(
     cache: &mut FileCache,
     sources: &[(String, PathBuf)],
-) -> io::Result<Snapshot> {
-    let mut next_entries: BTreeMap<String, (FileStamp, Vec<u8>)> = BTreeMap::new();
-
+) -> io::Result<ArcSnapshot> {
+    let mut next_entries: BTreeMap<String, (FileStamp, Arc<[u8]>)> = BTreeMap::new();
     for (key, path) in sources {
         if is_ignored_file(path) {
             continue;
@@ -190,272 +233,140 @@ pub fn scan_sources(
             Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
             Err(err) => return Err(err),
         };
-
         if let Some((cached_stamp, cached_bytes)) = cache.entries.get(key)
             && *cached_stamp == before
         {
-            next_entries.insert(key.clone(), (before, cached_bytes.clone()));
+            next_entries.insert(key.clone(), (before, Arc::clone(cached_bytes)));
             continue;
         }
-
-        let data = fs::read(path)?;
-        let after = FileStamp::from_path(path)?;
-        if after != before {
+        let data: Arc<[u8]> = fs::read(path)?.into();
+        if FileStamp::from_path(path)? != before {
             return Err(io::Error::other(format!(
                 "input changed while reading: {key}"
             )));
         }
         next_entries.insert(key.clone(), (before, data));
     }
-
     let snapshot = next_entries
         .iter()
-        .map(|(k, (_, bytes))| (k.clone(), bytes.clone()))
+        .map(|(k, (_, bytes))| (k.clone(), Arc::clone(bytes)))
         .collect();
     cache.entries = next_entries;
     Ok(snapshot)
 }
 
-
-/// Quiet write-settle window after the first filesystem event before scanning, coalescing
-/// editor temp-file + rename bursts into a single reload.
-pub const SETTLE_WINDOW: Duration = Duration::from_millis(8);
-
-/// Maximum time a continuous burst of filesystem events may defer a reload.
-pub const MAX_COALESCE: Duration = Duration::from_millis(60);
-
-/// Fast adaptive poll interval used when an OS file watcher cannot watch every root or emits a
-/// rescan/overflow error.
-pub const FALLBACK_POLL_INTERVAL: Duration = Duration::from_millis(15);
-
-/// Blocking wait slice used while idle so dev loops can check child process liveness without
-/// walking directories or statting files.
-pub const IDLE_LIVENESS_INTERVAL: Duration = Duration::from_millis(50);
-
-/// Host-only monotonic clock helper (`rune-cli` does not depend on `rune-core`).
-#[allow(clippy::disallowed_methods)]
-fn monotonic_now() -> Instant {
-    Instant::now()
+/// Scans `sources` (`(key, host_path)` pairs), reading bytes only when metadata changed.
+/// If any file changes while being read, returns `Err` without mutating `cache`.
+pub fn scan_sources(cache: &mut FileCache, sources: &[(String, PathBuf)]) -> io::Result<Snapshot> {
+    Ok(scan_sources_arc(cache, sources)?
+        .into_iter()
+        .map(|(k, bytes)| (k, bytes.to_vec()))
+        .collect())
 }
 
-/// Outcome of waiting for filesystem changes via [`FileWatcher::wait_for_change`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WatchWait {
-    /// At least one relevant filesystem event arrived (or the polling fallback slice elapsed).
-    Changed,
-    /// No relevant filesystem event arrived before the wait deadline expired.
-    Timeout,
-}
-
-/// Returns `true` when an OS filesystem event path points inside a skipped build/VCS directory
-/// (`target`, `.git`, `__pycache__`, `node_modules`) relative to `roots`, or matches
-/// [`is_ignored_file`].
-pub fn is_ignored_event_path(path: &Path, roots: &[PathBuf]) -> bool {
-    if is_ignored_file(path) {
-        return true;
+/// Incrementally stats and reads only the specific `(key, host_path)` candidates reported by the
+/// OS watcher, updating `cache` and `baseline` in place and returning the exact [`SnapshotDiff`]
+/// without walking any directories.
+///
+/// If any candidate file changes while being read (editor mid-save), returns `Err` without
+/// mutating `cache` or `baseline`.
+pub fn scan_incremental_paths(
+    cache: &mut FileCache,
+    baseline: &mut ArcSnapshot,
+    candidates: &[(String, PathBuf)],
+) -> io::Result<SnapshotDiff> {
+    enum PendingOp {
+        Remove(String),
+        Upsert {
+            key: String,
+            stamp: FileStamp,
+            data: Arc<[u8]>,
+        },
     }
-    let rel = roots
-        .iter()
-        .find_map(|root| path.strip_prefix(root).ok())
-        .unwrap_or(path);
-    rel.components().any(|comp| {
-        matches!(
-            comp,
-            std::path::Component::Normal(name)
-                if name.to_str().is_some_and(|s| SKIP_DIRS.contains(&s))
-        )
+
+    let mut ops: Vec<PendingOp> = Vec::with_capacity(candidates.len());
+    let mut seen_keys: Vec<&str> = Vec::with_capacity(candidates.len());
+    for (key, path) in candidates {
+        if seen_keys.contains(&key.as_str()) {
+            continue;
+        }
+        seen_keys.push(key.as_str());
+        if is_ignored_file(path) {
+            continue;
+        }
+        let meta = match fs::symlink_metadata(path) {
+            Ok(m) => m,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                ops.push(PendingOp::Remove(key.clone()));
+                continue;
+            }
+            Err(err) => return Err(err),
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            continue;
+        }
+        let before = FileStamp::from_meta(&meta);
+        if let Some((cached_stamp, cached_bytes)) = cache.entries.get(key)
+            && *cached_stamp == before
+        {
+            if !baseline.contains_key(key) {
+                ops.push(PendingOp::Upsert {
+                    key: key.clone(),
+                    stamp: before,
+                    data: Arc::clone(cached_bytes),
+                });
+            }
+            continue;
+        }
+        let data: Arc<[u8]> = fs::read(path)?.into();
+        if FileStamp::from_path(path)? != before {
+            return Err(io::Error::other(format!(
+                "input changed while reading: {key}"
+            )));
+        }
+        ops.push(PendingOp::Upsert {
+            key: key.clone(),
+            stamp: before,
+            data,
+        });
+    }
+
+    let mut added = Vec::new();
+    let mut removed = Vec::new();
+    let mut modified = Vec::new();
+    for op in ops {
+        match op {
+            PendingOp::Remove(key) => {
+                cache.entries.remove(&key);
+                if baseline.remove(&key).is_some() {
+                    removed.push(key);
+                }
+            }
+            PendingOp::Upsert { key, stamp, data } => {
+                cache
+                    .entries
+                    .insert(key.clone(), (stamp, Arc::clone(&data)));
+                match baseline.get(&key) {
+                    None => {
+                        baseline.insert(key.clone(), data);
+                        added.push(key);
+                    }
+                    Some(prev) if prev.as_ref() != data.as_ref() => {
+                        baseline.insert(key.clone(), data);
+                        modified.push(key);
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+    }
+    Ok(SnapshotDiff {
+        added,
+        removed,
+        modified,
     })
 }
 
-/// Deduplicates recursive watch roots by dropping paths already covered by an ancestor root.
-pub fn dedup_watch_roots(roots: &[PathBuf]) -> Vec<PathBuf> {
-    let mut unique: Vec<PathBuf> = Vec::with_capacity(roots.len());
-    for root in roots {
-        if !unique.contains(root) {
-            unique.push(root.clone());
-        }
-    }
-    unique.sort_by_key(|p| p.components().count());
-    let mut kept: Vec<PathBuf> = Vec::with_capacity(unique.len());
-    for root in unique {
-        if !kept.iter().any(|ancestor| root.starts_with(ancestor)) {
-            kept.push(root);
-        }
-    }
-    kept
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum WatchSignal {
-    Event,
-    FallbackToPoll,
-}
-
-enum WatchBackend {
-    Notify {
-        _watcher: notify::RecommendedWatcher,
-        rx: Receiver<WatchSignal>,
-    },
-    Polling,
-}
-
-/// Event-driven filesystem watcher with an 8 ms write-settle coalesce window and an automatic
-/// 15 ms polling fallback when any watch root fails to register or the backend reports an error
-/// or rescan condition (`Flag::Rescan` / `EventKind::Other`).
-pub struct FileWatcher {
-    backend: WatchBackend,
-    fallback_polling: AtomicBool,
-}
-
-impl FileWatcher {
-    /// Starts watching `recursive_roots` recursively and `non_recursive_roots` at top level.
-    ///
-    /// Callers should construct `FileWatcher` BEFORE capturing the initial baseline snapshot so
-    /// edits arriving during startup are buffered and reconciled immediately. Falls back cleanly
-    /// to [`FALLBACK_POLL_INTERVAL`] polling if the OS watcher cannot be initialized or if any
-    /// existing root fails to register.
-    pub fn from_roots(recursive_roots: &[PathBuf], non_recursive_roots: &[PathBuf]) -> Self {
-        let recursive = dedup_watch_roots(recursive_roots);
-        let non_recursive: Vec<PathBuf> = non_recursive_roots
-            .iter()
-            .filter(|dir| !recursive.iter().any(|r| dir.starts_with(r)))
-            .cloned()
-            .collect();
-
-        if recursive.is_empty() && non_recursive.is_empty() {
-            return Self::polling();
-        }
-
-        let mut all_roots = Vec::with_capacity(recursive.len() + non_recursive.len());
-        all_roots.extend(recursive.iter().cloned());
-        all_roots.extend(non_recursive.iter().cloned());
-
-        let (tx, rx) = mpsc::channel::<WatchSignal>();
-        let filter_roots = all_roots;
-        let watcher_res =
-            notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
-                let Ok(event) = event else {
-                    tx.send(WatchSignal::FallbackToPoll).ok();
-                    return;
-                };
-                if event.need_rescan() || event.kind.is_other() {
-                    tx.send(WatchSignal::FallbackToPoll).ok();
-                    return;
-                }
-                if !event.kind.is_modify() && !event.kind.is_create() && !event.kind.is_remove() {
-                    return;
-                }
-                if !event.paths.is_empty()
-                    && event
-                        .paths
-                        .iter()
-                        .all(|p| is_ignored_event_path(p, &filter_roots))
-                {
-                    return;
-                }
-                tx.send(WatchSignal::Event).ok();
-            });
-
-        let Ok(mut watcher) = watcher_res else {
-            return Self::polling();
-        };
-
-        let mut watched_any = false;
-        for dir in &recursive {
-            if !dir.is_dir() {
-                continue;
-            }
-            if watcher.watch(dir, RecursiveMode::Recursive).is_err() {
-                // Partial watch failure: fall back to polling so no directory goes blind.
-                return Self::polling();
-            }
-            watched_any = true;
-        }
-        for dir in &non_recursive {
-            if !dir.is_dir() {
-                continue;
-            }
-            if watcher.watch(dir, RecursiveMode::NonRecursive).is_err() {
-                return Self::polling();
-            }
-            watched_any = true;
-        }
-
-        if !watched_any {
-            return Self::polling();
-        }
-
-        Self {
-            backend: WatchBackend::Notify {
-                _watcher: watcher,
-                rx,
-            },
-            fallback_polling: AtomicBool::new(false),
-        }
-    }
-
-    fn polling() -> Self {
-        Self {
-            backend: WatchBackend::Polling,
-            fallback_polling: AtomicBool::new(true),
-        }
-    }
-
-    /// Returns `true` when backed by a healthy OS event watcher rather than the polling fallback.
-    pub fn is_event_driven(&self) -> bool {
-        matches!(self.backend, WatchBackend::Notify { .. })
-            && !self.fallback_polling.load(Ordering::Acquire)
-    }
-
-    /// Waits up to `max_wait` for a filesystem event. When an event arrives, drains subsequent
-    /// burst events until [`SETTLE_WINDOW`] of quiet elapses (capped at [`MAX_COALESCE`]).
-    pub fn wait_for_change(&self, max_wait: Duration) -> WatchWait {
-        if self.fallback_polling.load(Ordering::Acquire) {
-            std::thread::sleep(max_wait.min(FALLBACK_POLL_INTERVAL));
-            return WatchWait::Changed;
-        }
-        match &self.backend {
-            WatchBackend::Notify { rx, .. } => match rx.recv_timeout(max_wait) {
-                Ok(WatchSignal::FallbackToPoll) => {
-                    self.fallback_polling.store(true, Ordering::Release);
-                    WatchWait::Changed
-                }
-                Ok(WatchSignal::Event) => {
-                    let burst_start = monotonic_now();
-                    loop {
-                        let remaining = MAX_COALESCE.saturating_sub(burst_start.elapsed());
-                        if remaining.is_zero() {
-                            break;
-                        }
-                        match rx.recv_timeout(SETTLE_WINDOW.min(remaining)) {
-                            Ok(WatchSignal::Event) => continue,
-                            Ok(WatchSignal::FallbackToPoll) => {
-                                self.fallback_polling.store(true, Ordering::Release);
-                                break;
-                            }
-                            Err(RecvTimeoutError::Timeout) => break,
-                            Err(RecvTimeoutError::Disconnected) => {
-                                self.fallback_polling.store(true, Ordering::Release);
-                                break;
-                            }
-                        }
-                    }
-                    WatchWait::Changed
-                }
-                Err(RecvTimeoutError::Timeout) => WatchWait::Timeout,
-                Err(RecvTimeoutError::Disconnected) => {
-                    self.fallback_polling.store(true, Ordering::Release);
-                    std::thread::sleep(max_wait.min(FALLBACK_POLL_INTERVAL));
-                    WatchWait::Changed
-                }
-            },
-            WatchBackend::Polling => {
-                std::thread::sleep(max_wait.min(FALLBACK_POLL_INTERVAL));
-                WatchWait::Changed
-            }
-        }
-    }
-}
 #[cfg(test)]
 #[path = "watch_tests.rs"]
 mod tests;
