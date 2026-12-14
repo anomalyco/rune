@@ -12,11 +12,11 @@ fn spec(size: (u32, u32), format: wgpu::TextureFormat, needs_blit: bool) -> Reta
 }
 
 fn arm(spec: RetainedSpec) -> RetainedEvent {
-    RetainedEvent::Arm { spec, armed_pixels: 128 }
+    RetainedEvent::Arm { spec, armed_pixels: 128, synthetic_present: false }
 }
 
 fn arm_px(spec: RetainedSpec, armed_pixels: u64) -> RetainedEvent {
-    RetainedEvent::Arm { spec, armed_pixels }
+    RetainedEvent::Arm { spec, armed_pixels, synthetic_present: false }
 }
 
 #[test]

@@ -280,16 +280,12 @@ impl RuntimeCore {
             };
             if !need { break; }
             // A jump is at once, and so are the rows it mounts: none fades in where it lands.
-            let mut vtx = Tx { commit: Commit::Instant, ..Tx::default() };
-            let mut fit_any = false;
-            let fit_all = self.commit.virtuals.iter().all(|(p, v)| {
-                if !self.wants_window(p, v) { return true; }
-                let (off, pin) = self.tree.virtual_window_offset(&self.scroll.scrolls, &self.motion, p, v);
-                fit_any = true;
-                v.fits_instant_pose_overscan(off, pin)
-            });
-            if fit_any && fit_all { vtx.cold_mut().full_virtual_window = true; }
-            self.commit_virtual_scroll(app, &vtx);
+            for v in self.commit.virtuals.values_mut() {
+                let jumped = self.tree.id_of_path(&v.scroll_path).is_some_and(|sid| jumps.iter().any(|&(id, ..)| id == sid));
+                v.set_instant_pose_fill(jumped);
+            }
+            self.commit_virtual_scroll(app, &Tx { commit: Commit::Instant, ..Tx::default() });
+            for v in self.commit.virtuals.values_mut() { v.set_instant_pose_fill(false); }
             self.step_scroll(0.0);
             for (j, key, at, mode) in &anchors {
                 if let Some((vi, raw_to)) = self.anchor_offset(key, *at, *mode) {

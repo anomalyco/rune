@@ -293,9 +293,11 @@ pub enum RetainedState {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RetainedEvent {
     /// A partial-damage frame is being armed for `spec` covering `armed_pixels` target pixels.
+    /// `synthetic_present` is `true` only for empty-damage `[[0, 0, 1, 1]]` synthetic presents.
     Arm {
         spec: RetainedSpec,
         armed_pixels: u64,
+        synthetic_present: bool,
     },
     /// A validated GPU scroll-blit frame is being armed for `spec`, preserving 2-frame priming
     /// on TBDR policies instead of waiting on `TbdrDamageGate`.
@@ -358,9 +360,10 @@ impl RetainedState {
         spec: RetainedSpec,
         armed_pixels: u64,
         scroll_blit: bool,
+        synthetic_present: bool,
         policy: RetainedDamagePolicy,
     ) -> (RetainedEffect, Option<Retained>) {
-        let synthetic_empty = policy == RetainedDamagePolicy::AppleTbdr && armed_pixels == 1;
+        let synthetic_empty = policy == RetainedDamagePolicy::AppleTbdr && synthetic_present;
         let gated = !scroll_blit && !synthetic_empty && policy.gates_small_area_for(spec.size, spec.format);
         let eligible = !gated || spec.is_small_area(armed_pixels);
         if policy.exceeds_cap_for(spec.size, spec.format) {
@@ -517,7 +520,7 @@ impl RetainedState {
         now: impl FnOnce() -> Instant,
     ) -> (RetainedEffect, Option<Retained>) {
         match event {
-            RetainedEvent::Arm { spec, armed_pixels } => {
+            RetainedEvent::Arm { spec, armed_pixels, synthetic_present } => {
                 if self.is_suppressed_unfocused() {
                     return (RetainedEffect::None, None);
                 }
@@ -527,7 +530,7 @@ impl RetainedState {
                 {
                     return (RetainedEffect::None, self.release_preserving_focus());
                 }
-                return self.arm(spec, armed_pixels, false, policy);
+                return self.arm(spec, armed_pixels, false, synthetic_present, policy);
             }
             RetainedEvent::ArmScroll { spec } => {
                 if let Some(since) = self.unfocused_since() {
@@ -573,7 +576,7 @@ impl RetainedState {
                         }
                     }
                 }
-                return self.arm(spec, 0, true, policy);
+                return self.arm(spec, 0, true, false, policy);
             }
             RetainedEvent::WindowFocus { focused: true } => match self {
                 Self::ColdUnfocused { .. } => *self = Self::Cold,

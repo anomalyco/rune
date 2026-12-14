@@ -300,7 +300,7 @@ pub(in crate::window::host) fn prepare_window_render(
                             (None, Some("unfocused"))
                         }
                         damage::InlinePlan::Part { draw, present } => {
-                            renderer.arm_damage_culled(
+                            renderer.arm_damage_culled_with_synthetic(
                                 &gpu.device,
                                 &gpu.queue,
                                 &rt.instances,
@@ -309,6 +309,7 @@ pub(in crate::window::host) fn prepare_window_render(
                                 size,
                                 l.config.format,
                                 copy_dst,
+                                l.damage.synthetic_present,
                             );
                             let first_dirty = match (
                                 planned.first_dirty_image,

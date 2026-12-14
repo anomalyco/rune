@@ -16,7 +16,11 @@ fn spec(size: (u32, u32), format: wgpu::TextureFormat, needs_blit: bool) -> Reta
 }
 
 fn arm_px(spec: RetainedSpec, armed_pixels: u64) -> RetainedEvent {
-    RetainedEvent::Arm { spec, armed_pixels }
+    RetainedEvent::Arm { spec, armed_pixels, synthetic_present: false }
+}
+
+fn arm_synthetic(spec: RetainedSpec) -> RetainedEvent {
+    RetainedEvent::Arm { spec, armed_pixels: 1, synthetic_present: true }
 }
 
 #[test]
@@ -644,14 +648,18 @@ fn low_fill_rate_uma_primes_in_two_frames_and_splits_behind_release_from_tbdr_ar
         RetainedEffect::Allocate
     );
 
-    // AppleTbdr > 8 MiB bypasses retained allocation immediately; MobileTbdr > 8 MiB retains its
-    // 8-frame <= 20% small-area gate and rejects > 20% partial arms.
+    // AppleTbdr > 24 MiB bypasses retained allocation immediately, while 16.02 MiB Retina windows
+    // admit small-area frames via `TbdrDamageGate`; MobileTbdr > 8 MiB retains its 8-frame gate.
+    let over_24_mib = spec((3072, 2049), wgpu::TextureFormat::Bgra8Unorm, false); // 24.01 MiB
+    let retina_16_mib = spec((2560, 1640), wgpu::TextureFormat::Bgra8Unorm, false); // 16.02 MiB
     let big_viewport = u64::from(over_8_mib.size.0) * u64::from(over_8_mib.size.1);
     let big_over_20 = big_viewport / 5 + 1;
     let big_small = armed_rect_pixels(&[[16, 16, 40, 20]], over_8_mib.size);
     let mut apple_st = RetainedState::Cold;
-    assert_eq!(apple_st.step_with_policy(arm_px(over_8_mib, big_small), tbdr).0, RetainedEffect::None);
+    assert_eq!(apple_st.step_with_policy(arm_px(over_24_mib, big_small), tbdr).0, RetainedEffect::None);
     assert!(matches!(apple_st, RetainedState::Cold));
+    assert_eq!(apple_st.step_with_policy(arm_px(retina_16_mib, big_small), tbdr).0, RetainedEffect::PrimeDirect);
+    assert!(matches!(apple_st, RetainedState::TbdrGate(TbdrDamageGate::Armed { spec: s, streak: 0 }) if s == retina_16_mib));
 
     let mobile = RetainedDamagePolicy::MobileTbdr;
     let mut tbdr_st = RetainedState::Cold;
@@ -931,23 +939,23 @@ fn apple_tbdr_24_mib_cap_admits_retina_quiet_blits_and_skips_4k_windows() {
     assert!(!policy.exceeds_cap_for(retina_1280.size, retina_1280.format));
     assert!(policy.exceeds_cap_for(uhd_4k.size, uhd_4k.format));
 
-    // Standard Retina window (`2560x1640`, 16.02 MiB): 1-px synthetic empty-damage frames prime in
-    // 2 frames (unlocking `EmptyDamageBlitGate`), while > 1 px partial damage still gates 8 frames.
+    // Retina (`2560x1640`, 16.02 MiB): explicit `synthetic_present` primes in 2 frames and drops on
+    // `IdleTrim`, while genuine 1-px edits (`synthetic_present: false`) still gate on `TbdrGate`.
     let mut quiet = RetainedState::Cold;
-    assert_eq!(quiet.step_with_policy(arm_px(retina_1280, 1), policy).0, RetainedEffect::PrimeDirect);
+    assert_eq!(quiet.step_with_policy(arm_synthetic(retina_1280), policy).0, RetainedEffect::PrimeDirect);
     quiet.step_with_policy(RetainedEvent::FinishDraw { partial: false }, policy);
-    assert_eq!(quiet.step_with_policy(arm_px(retina_1280, 1), policy).0, RetainedEffect::Allocate);
+    assert_eq!(quiet.step_with_policy(arm_synthetic(retina_1280), policy).0, RetainedEffect::Allocate);
     assert_eq!(quiet.step_with_policy(RetainedEvent::IdleTrim, policy).0, RetainedEffect::None);
     assert!(matches!(quiet, RetainedState::Cold));
 
     let mut gated = RetainedState::Cold;
-    assert_eq!(gated.step_with_policy(arm_px(retina_1280, 64), policy).0, RetainedEffect::PrimeDirect);
+    assert_eq!(gated.step_with_policy(arm_px(retina_1280, 1), policy).0, RetainedEffect::PrimeDirect);
     assert!(matches!(gated, RetainedState::TbdrGate(TbdrDamageGate::Armed { streak: 0, .. })));
 
     // 4K > 24 MiB target stays Cold (never allocates retained texture or ScrollBack).
     let mut big = RetainedState::Cold;
     for _ in 0..3 {
-        assert_eq!(big.step_with_policy(arm_px(uhd_4k, 1), policy).0, RetainedEffect::None);
+        assert_eq!(big.step_with_policy(arm_synthetic(uhd_4k), policy).0, RetainedEffect::None);
         assert_eq!(big.step_with_policy(RetainedEvent::ArmScroll { spec: uhd_4k }, policy).0, RetainedEffect::None);
         assert!(matches!(big, RetainedState::Cold));
     }

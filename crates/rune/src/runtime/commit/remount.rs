@@ -200,8 +200,11 @@ impl Measurement<'_> {
                 scroll_offset::shift_scroll_anchor(self.scrolls, self.touch_scroll, scroll_id, horizontal, delta, overscroll);
             }
             let shown = std::mem::take(&mut v.shown);
+            let instant_pose = v.take_instant_pose_fill();
             let budget = if full_virtual_window || v.fill_mode() == crate::el::VirtualFill::Eager {
                 crate::el::virtual_list::SelectBudget::None
+            } else if instant_pose && v.fits_instant_pose_overscan(offset, pinned) {
+                crate::el::virtual_list::SelectBudget::InstantPose(&shown)
             } else if pinned {
                 if v.has_deferred_overscan_fill() {
                     crate::el::virtual_list::SelectBudget::PinnedFill(&shown)

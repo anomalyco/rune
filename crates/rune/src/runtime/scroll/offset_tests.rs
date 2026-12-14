@@ -797,3 +797,60 @@ fn scroll_to_y_remount_settles_indexed_small_overscan_for_immediate_pose_certifi
         v.range,
     );
 }
+
+#[test]
+fn scroll_to_y_instant_pose_override_stays_scoped_to_jumped_list() {
+    use std::borrow::Cow;
+
+    fn dual_view(_: &(), _: &mut Cx<()>) -> El {
+        let list_a = col()
+            .key("rows-a")
+            .w_full()
+            .virtual_rows(
+                80,
+                480.0,
+                |_: &(), i| Cow::Owned(format!("a-{i}")),
+                |_: &(), _| el().w_full().h(480.0),
+            )
+            .virtual_row_heights(|_: &(), _| 480.0)
+            .virtual_overscan(2.0, 0.5);
+        let list_b = col()
+            .key("rows-b")
+            .w_full()
+            .virtual_rows(
+                120,
+                32.0,
+                |_: &(), i| Cow::Owned(format!("b-{i}")),
+                |_: &(), _| el().w_full().h(32.0),
+            );
+        row()
+            .key("root")
+            .size(640.0, 720.0)
+            .child(col().key("scroll-a").size(320.0, 720.0).scroll(ScrollSpec::default()).child(list_a))
+            .child(col().key("scroll-b").size(320.0, 180.0).scroll(ScrollSpec::default()).child(list_b))
+    }
+
+    let mut rt = Runtime::new((), dual_view, (640.0, 720.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let path_a = "root/scroll-a/rows-a";
+    let path_b = "root/scroll-b/rows-b";
+    assert!(rt.core().commit.virtuals[path_b].has_deferred_overscan_fill());
+    let b_end_before = rt.core().commit.virtuals[path_b].range.end;
+
+    // Jumping `scroll-a` to an uncovered offset remounts `rows-a` in full without forcing
+    // unrelated sibling `rows-b` to dump its entire deferred overscan window.
+    rt.update_if(|_, tx| {
+        tx.live_only();
+        tx.scroll_to_y("scroll-a", 4_800.0);
+        false
+    });
+    let _ = rt.frame(DT);
+    let v_a = &rt.core().commit.virtuals[path_a];
+    let v_b = &rt.core().commit.virtuals[path_b];
+    assert!(!v_a.has_deferred_overscan_fill(), "jumped list settles immediately (range={:?})", v_a.range);
+    assert!(
+        v_b.range.end < 17 && v_b.has_deferred_overscan_fill(),
+        "unrelated sibling must stay budgeted instead of dumping full overscan (before={b_end_before}, after={:?})",
+        v_b.range,
+    );
+}

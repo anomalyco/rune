@@ -43,6 +43,10 @@ pub(crate) enum SelectBudget<'a> {
     /// `INDEXED_BUDGET` (at least one unmounted row) above per frame while keeping
     /// [`OverscanFill::Deferred`] until `start == full_start`.
     PinnedFill(&'a HashSet<RowKey>),
+    /// Per-list instant programmatic scroll remount: mount the full target overscan in one pass
+    /// when `<= MAX_INSTANT_POSE_ROWS` rows are unmounted, settling immediately when row heights
+    /// are exact or entering [`OverscanFill::Verifying`] until layout confirms coverage.
+    InstantPose(&'a HashSet<RowKey>),
 }
 
 impl<'a> SelectBudget<'a> {
@@ -114,6 +118,26 @@ impl VirtualList {
     #[inline]
     pub(crate) fn set_overscan_fill(&mut self, fill: OverscanFill) {
         self.overscan_fill = fill;
+    }
+
+    #[inline]
+    pub(crate) fn set_instant_pose_fill(&mut self, enable: bool) {
+        self.instant_pose_fill = enable;
+    }
+
+    #[inline]
+    pub(crate) fn take_instant_pose_fill(&mut self) -> bool {
+        std::mem::replace(&mut self.instant_pose_fill, false)
+    }
+
+    /// Whether every row in `start..end` has an exact pre-layout height (`known_height` or
+    /// previously measured), guaranteeing layout cannot shrink a row and expose new overscan rows.
+    #[inline]
+    fn exact_heights_in(&self, start: usize, end: usize) -> bool {
+        (start..end).all(|r| {
+            self.known_height(r).is_some()
+                || self.measured.get(r).is_some_and(|m| m.is_some())
+        })
     }
 
     /// Number of rows in `full_start..full_end` not currently present in `shown`.
@@ -210,6 +234,7 @@ impl VirtualList {
         }
         let continuing_fill = self.overscan_fill != OverscanFill::Settled;
         let mut scroll_fill = false;
+        let mut verify_pose_fill = false;
         let overscan_vp = self.overscan_vp();
         // Scale deferred fill budget past `INDEXED_BUDGET` for large configured overscans (up to
         // `MAX_OVERSCAN = 8.0` vp) so hydration finishes well inside `FILL_FRAMES = 12` even with
@@ -240,6 +265,9 @@ impl VirtualList {
                     && self.unmounted_rows_in(full_start, full_end, shown) <= MAX_INSTANT_POSE_ROWS;
                 let picked = if cap >= overscan_vp || exact_stride_pose_fit {
                     scroll_fill = false;
+                    if exact_stride_pose_fit && !self.exact_heights_in(full_start, full_end) {
+                        verify_pose_fill = true;
+                    }
                     (full_start, full_end)
                 } else {
                     scroll_fill = burst;
@@ -247,6 +275,18 @@ impl VirtualList {
                     self.select_budgeted(offset, full_start, full_end, pad, gap, vp, est, shown, budget_px)
                 };
                 self.expand_for_undershoot(offset, false, pad, gap, vp, est, picked)
+            }
+            SelectBudget::InstantPose(shown) if !pinned => {
+                if self.unmounted_rows_in(full_start, full_end, shown) <= MAX_INSTANT_POSE_ROWS {
+                    scroll_fill = false;
+                    verify_pose_fill = !self.exact_heights_in(full_start, full_end);
+                    (full_start, full_end)
+                } else {
+                    scroll_fill = true;
+                    let budget_px = vp * f64::from(fill_cap);
+                    let picked = self.select_budgeted(offset, full_start, full_end, pad, gap, vp, est, shown, budget_px);
+                    self.expand_for_undershoot(offset, false, pad, gap, vp, est, picked)
+                }
             }
             SelectBudget::PinnedFirst(shown) if pinned => {
                 self.select_viewport_first(offset, true, full_start, full_end, pad, gap, vp, est, shown)
@@ -294,7 +334,8 @@ impl VirtualList {
         self.anchor = if disable { None } else { self.anchor_at(offset) };
         end = end.max(start);
         if committing {
-            let scroll_filling = matches!(budget, SelectBudget::Scroll(_)) && (continuing_fill || scroll_fill);
+            let scroll_filling = matches!(budget, SelectBudget::Scroll(_) | SelectBudget::InstantPose(_))
+                && (continuing_fill || scroll_fill);
             let in_fill = pinned || matches!(budget, SelectBudget::UnpinnedFirst(_)) || scroll_filling;
             let has_more = start > full_start || end < full_end;
             let can_expand = start < end && (start > 0 || (!pinned && end < self.row_count()));
@@ -306,7 +347,8 @@ impl VirtualList {
                     SelectBudget::PinnedFirst(_)
                         | SelectBudget::PinnedFill(_)
                         | SelectBudget::UnpinnedFirst(_)
-                ) || scroll_filling)
+                ) || scroll_filling
+                    || verify_pose_fill)
             {
                 OverscanFill::Verifying {
                     offset_bits: offset.to_bits(),
@@ -602,6 +644,7 @@ impl VirtualList {
         self.clear_reported_visible();
         self.mounted = None;
         self.overscan_fill = OverscanFill::Settled;
+        self.instant_pose_fill = false;
         self.keys_gen = self.keys_gen.wrapping_add(1);
         self.layout_gen = self.layout_gen.wrapping_add(1);
         self.last_committed_geom = None;
