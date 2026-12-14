@@ -102,6 +102,10 @@ pub enum FocusKind {
     WhenShown,
     /// [`Tx::return_focus`].
     Return,
+    /// [`Tx::focus_next_in`].
+    NextIn,
+    /// [`Tx::focus_previous_in`].
+    PreviousIn,
 }
 
 /// A request to move focus to a keyed element ([`Requested::focus`]).
@@ -236,6 +240,8 @@ impl<'a> Requested<'a> {
                 FocusAsk::Focus => FocusKind::Focus,
                 FocusAsk::WhenShown => FocusKind::WhenShown,
                 FocusAsk::Return => FocusKind::Return,
+                FocusAsk::NextIn => FocusKind::NextIn,
+                FocusAsk::PreviousIn => FocusKind::PreviousIn,
             },
         })
     }

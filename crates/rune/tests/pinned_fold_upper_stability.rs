@@ -267,11 +267,14 @@ fn upper_and_fixed_footer_simultaneous_invariance_and_midflight_reversal() {
                 prev_u = u;
             }
 
-            // Mid-flight reversal: dt = 0 must not jump upper OR footer.
+            // Mid-flight reversal: cancels row_phase_pt -> 0.0 while row_dy is still active;
+            // dt = 0 and every settling frame (specifically including 1.8125x Windfoil) must hold
+            // footer 0.000 px invariant without inheriting viewport rigid_corr.
             rt.update(|s, tx| {
                 s.open = false;
                 tx.animated();
             });
+            let mut saw_reversal_frames = 0usize;
             for f in 0..160 {
                 rt.frame(if f == 0 { 0.0 } else { 1.0 / 120.0 });
                 let tag = format!("scale={scale} mode={smoothing:?} rev f={f}");
@@ -283,12 +286,17 @@ fn upper_and_fixed_footer_simultaneous_invariance_and_midflight_reversal() {
                 }
                 assert_spacing_invariant(&u, &base_upper, &tag);
                 assert_exact_eq(&ft, &base_footer, 1e-4, &format!("{tag} footer rev"));
+                if f > 0 && rt.animating {
+                    saw_reversal_frames += 1;
+                }
                 prev_u = u;
                 if !rt.animating && f > 6 {
                     break;
                 }
             }
+            assert!(saw_reversal_frames >= 5, "scale={scale}: expected active mid-flight reversal frames");
             assert_exact_eq(&prev_u, &base_upper, 1e-4, "closed rest matches initial baseline");
+            assert_exact_eq(&glyph_ys(&rt, is_footer), &base_footer, 1e-4, "footer rest matches baseline");
         }
     }
 }
@@ -530,24 +538,52 @@ fn two_fold_middle_cohort_and_mid_fold_wheel_detach_handoff() {
             assert_exact_eq(&glyph_ys(&rt, is_footer), &base_b, 1e-4, &format!("scale={scale} B idle {extra}"));
         }
 
-        // Phase 3: close F_2 and detach mid-fold via `rt.wheel(...)` -> clean handoff with 0 PaintKeep mismatches.
+        // Phase 3: close F_2 and detach mid-fold via `rt.wheel(...)` -> strict per-glyph delta
+        // continuity across the detach frame (matching wheel step with zero uniform unpin pop)
+        // and 0 PaintKeep mismatches.
+        let wheel_dy = 36.0_f32;
+        let expected_wheel_px = wheel_dy * scale;
         rt.update(|s, tx| {
             s.open2 = false;
             tx.animated();
         });
+        let mut prev_a_detach = glyph_ys(&rt, is_upper);
+        let mut prev_m_detach = glyph_ys(&rt, is_middle);
         for f in 0..80 {
             if f == 6 {
-                rt.wheel(200.0, 220.0, 36.0);
+                rt.wheel(200.0, 220.0, wheel_dy);
             }
             rt.frame(if f == 0 { 0.0 } else { 1.0 / 120.0 });
             let tag = format!("scale={scale} wheel-detach f={f}");
             assert_eq!(rt.paint_keep_mismatches(), 0, "{tag}");
-            if f >= 6 {
-                assert_eq!(rt.scroll_pinned("vp"), Some(false), "{tag}: wheel must detach pin");
-            }
+            let a = glyph_ys(&rt, is_upper);
             let m = glyph_ys(&rt, is_middle);
+            if f == 6 {
+                assert_eq!(rt.scroll_pinned("vp"), Some(false), "{tag}: wheel must detach pin");
+                let max_abs_delta_a = a.iter().zip(&prev_a_detach)
+                    .map(|(&y, &p)| ((y - p) - expected_wheel_px).abs())
+                    .fold(0.0_f32, f32::max);
+                let max_abs_delta_m = m.iter().zip(&prev_m_detach)
+                    .map(|(&y, &p)| ((y - p) - expected_wheel_px).abs())
+                    .fold(0.0_f32, f32::max);
+                assert!(
+                    max_abs_delta_a <= 0.55,
+                    "{tag}: Cohort A detach delta err {max_abs_delta_a} px exceeded wheel step {expected_wheel_px}"
+                );
+                assert!(
+                    max_abs_delta_m <= 0.55,
+                    "{tag}: Cohort M detach delta err {max_abs_delta_m} px exceeded wheel step {expected_wheel_px}"
+                );
+                let cohort_diff = ((m[0] - prev_m_detach[0]) - (a[0] - prev_a_detach[0])).abs();
+                assert!(cohort_diff <= 0.55, "{tag}: Cohort M vs A detach pop {cohort_diff} px");
+            } else if f > 6 {
+                assert_eq!(rt.scroll_pinned("vp"), Some(false), "{tag}: wheel must stay detached");
+            }
+            assert_spacing_invariant(&a, &before_a2, &format!("{tag} A spacing"));
             assert_spacing_invariant(&m, &before_m2, &format!("{tag} M spacing"));
             assert!(m.iter().all(|y| y.is_finite()), "{tag}: non-finite glyph y");
+            prev_a_detach = a;
+            prev_m_detach = m;
             if !rt.animating && f > 12 {
                 break;
             }

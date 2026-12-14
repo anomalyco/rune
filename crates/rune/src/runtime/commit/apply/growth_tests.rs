@@ -81,3 +81,25 @@ fn merge_growth_order_matches_linear_dedupe_across_threshold() {
         assert!(order_seen.is_empty(), "scratch set cleared after merge");
     }
 }
+
+#[test]
+fn causal_pinned_deltas_walk_order_top_to_bottom_across_grow_and_close() {
+    let upper = NodeId(1);
+    let mid = NodeId(2);
+    let lower_closing = NodeId(3);
+    let order = [upper, mid, lower_closing];
+    // Push lower_closing BEFORE upper (as `merge_growth_order` does before the surviving rows loop).
+    let deltas = [(lower_closing, -20.0), (upper, 20.0)];
+    let mut pinned_after = HashMap::default();
+    let (mut spare, mut avail) = (0.0_f64, 5.0_f64);
+
+    apply_causal_pinned_deltas(&order, &deltas, &mut pinned_after, &mut spare, &mut avail);
+
+    assert_eq!(pinned_after.get(&upper).copied(), Some(20.0), "upper row must record full +20 pt causal prefix");
+    assert_eq!(pinned_after.get(&lower_closing).copied(), Some(-20.0), "lower closing row cancels against post-upper avail=25 pt");
+    assert!((avail - 5.0).abs() < 1e-9 && spare == 0.0, "final overflow budget preserved");
+    let prefix_at_mid = pinned_after.get(&upper).copied().unwrap_or(0.0);
+    let prefix_after_lower = prefix_at_mid + pinned_after.get(&lower_closing).copied().unwrap_or(0.0);
+    assert_eq!(prefix_at_mid, 20.0);
+    assert_eq!(prefix_after_lower, 0.0);
+}

@@ -164,6 +164,18 @@ fn focus_kind_precedence_and_blur() {
         tx.requested().focus(),
         Some(FocusRequest { scope: Some("row-3"), key: "grip", ring: false, kind: FocusKind::WhenShown }),
     );
+
+    tx.focus_next_in("settings", true);
+    assert_eq!(
+        tx.requested().focus(),
+        Some(FocusRequest { scope: Some("settings"), key: "", ring: true, kind: FocusKind::NextIn }),
+    );
+
+    tx.focus_previous_in("settings", false);
+    assert_eq!(
+        tx.requested().focus(),
+        Some(FocusRequest { scope: Some("settings"), key: "", ring: false, kind: FocusKind::PreviousIn }),
+    );
 }
 
 #[test]

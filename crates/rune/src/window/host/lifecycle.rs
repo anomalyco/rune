@@ -742,14 +742,12 @@ impl Host {
     /// Runs a due non-blocking retry of what a give-back left in flight; once it retires on a
     /// rested window, the staging chunks it held are trimmed too.
     pub(in crate::window) fn retire_due(&mut self, now: crate::time::Instant) {
-        if self.retire.poll_due(now) && self.rest == crate::window::Rest::Rested {
-            if let Some((_, renderer)) = &mut self.gpu {
-                renderer.trim_uploads();
-            }
+        if !self.retire.poll_due(now) { return; }
+        #[cfg(target_os = "macos")] self.on_macos_drawable_retire_due();
+        if self.rest == crate::window::Rest::Rested {
+            if let Some((_, renderer)) = &mut self.gpu { renderer.trim_uploads(); }
             #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
-            if let Some((_, renderer)) = &mut self.parked_gpu {
-                renderer.trim_uploads();
-            }
+            if let Some((_, renderer)) = &mut self.parked_gpu { renderer.trim_uploads(); }
         }
     }
 
@@ -769,7 +767,9 @@ impl Host {
         crate::window::rest::maybe_trim_heap();
     }
 
-    fn give_back(&mut self, all: bool) { self.give_back_with_warning(all, false); }
+    fn give_back(&mut self, all: bool) {
+        self.give_back_with_warning(all, false); #[cfg(target_os = "macos")] self.on_macos_drawable_rest(all);
+    }
 
     pub(in crate::window) fn give_back_with_warning(&mut self, all: bool, memory_warning: bool) {
         if let Some(w) = self.win.as_mut() && (all || !crate::window::Presented::is_valid(&w.presented)) {

@@ -180,7 +180,10 @@ impl RuntimeCore {
             if self.kbd.focus.path().is_some() {
                 self.kbd.focus_request = Some(focus_machine::FocusRequest::Blur);
                 self.commit.dirty = true;
-            } else if matches!(self.kbd.focus_request, Some(focus_machine::FocusRequest::Focus(..))) {
+            } else if matches!(
+                self.kbd.focus_request,
+                Some(focus_machine::FocusRequest::Focus(..) | focus_machine::FocusRequest::StepIn { .. })
+            ) {
                 self.kbd.focus_request = None;
             }
             // An explicit blur is not the temporary pointer-down blur of a scrim, and nothing
@@ -189,7 +192,16 @@ impl RuntimeCore {
             self.kbd.focus.step(focus_machine::FocusEvent::Settled);
         }
         if let Some((scope, key, ring, ask)) = tx.take_cold(|cold| &mut cold.focus_to) {
-            self.kbd.focus_request = Some(focus_machine::FocusRequest::Focus(scope, key, ring, ask));
+            self.kbd.focus_request = Some(match ask {
+                crate::el::FocusAsk::NextIn | crate::el::FocusAsk::PreviousIn => {
+                    focus_machine::FocusRequest::StepIn {
+                        scope: scope.unwrap_or_default(),
+                        backward: ask == crate::el::FocusAsk::PreviousIn,
+                        ring,
+                    }
+                }
+                _ => focus_machine::FocusRequest::Focus(scope, key, ring, ask),
+            });
             self.commit.dirty = true;
         } else if !had_explicit && matches!(return_op, Some(crate::el::MenuReturnFocusOp::Restore)) {
             if let Some(saved) = self.kbd.access_keys.take_saved_focus() {

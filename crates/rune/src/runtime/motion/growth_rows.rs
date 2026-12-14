@@ -297,7 +297,9 @@ impl RuntimeCore {
                 let Some(ride) = self.tree.nodes[i].cold.get().and_then(|c| c.ride_bottom) else { continue };
                 let id = self.tree.nodes[i].id;
                 if self.subtree_exiting(i) {
-                    if let Some(&frozen) = self.motion.ride_dy.get(&id) {
+                    if any_row_unsettled
+                        && let Some(&frozen) = self.motion.ride_dy.get(&id)
+                    {
                         self.paint.row_dy[i] += frozen;
                         if !self.paint.row_dy_exact.is_empty() {
                             self.paint.row_dy_exact[i] += f64::from(frozen);

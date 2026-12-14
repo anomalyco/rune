@@ -123,14 +123,13 @@ impl RuntimeCore {
         let rows = &scratch.rows;
         let existed = self.motion.stacks.contains_key(&cid) && !tx.commit.lands();
         let mut stack = self.motion.stacks.remove(&cid).unwrap_or_default();
-        if first || !existed || concealing || stack.pinned_scale != scale {
+        let scale_changed = stack.pinned_scale != scale;
+        if first || !existed || concealing || scale_changed {
             stack.pinned_lead = 0.0;
             stack.pinned_after.clear();
+            stack.layout_slots.clear();
+            stack.prev_gap = 0.0;
             stack.pinned_scale = scale;
-            if first || !existed || concealing {
-                stack.layout_slots.clear();
-                stack.prev_gap = 0.0;
-            }
         }
         let pinned_budget = std::iter::successors(nodes[c].parent(), |&p| nodes[p].parent())
             .find(|&p| nodes[p].scroll.is_some() && nodes[p].scroll_axes.y())
@@ -138,13 +137,15 @@ impl RuntimeCore {
             .and_then(|p| self.scroll.scrolls.get(&nodes[p].id))
             .filter(|st| st.pinned())
             .and_then(|st| st.prev_layout_overflow);
-        let track_pinned_causal = pinned_budget.is_some() && existed && !first && !concealing && !self.reduced_motion;
+        let track_pinned_causal = pinned_budget.is_some()
+            && existed && !first && !concealing && !scale_changed && !self.reduced_motion;
         let (mut local_spare, mut local_avail) = match pinned_budget {
             Some(ov) if track_pinned_causal => ((-ov).max(0.0), ov.max(0.0)),
             _ => (0.0, 0.0),
         };
         let prev_gap = stack.prev_gap;
         let mut live_slot_count = stack.layout_slots.len();
+        let mut causal_deltas: Vec<(NodeId, f64)> = Vec::new();
         scratch.new_ids.clear();
         scratch.new_ids.extend(rows.iter().map(|&j| nodes[j].id));
         let new_ids = &scratch.new_ids;
@@ -210,7 +211,7 @@ impl RuntimeCore {
                         let gap_term = if live_slot_count > 1 { f64::from(prev_gap) } else { 0.0 };
                         live_slot_count = live_slot_count.saturating_sub(1);
                         if track_pinned_causal {
-                            record_pinned_delta(&mut stack.pinned_after, old, -(prev_slot + gap_term), &mut local_spare, &mut local_avail);
+                            causal_deltas.push((old, -(prev_slot + gap_term)));
                         }
                     }
                     if !stack.margins.is_empty() && let Some(prev) = stack.margins.get(&old).copied() {
@@ -241,7 +242,7 @@ impl RuntimeCore {
         stack.width = width;
         stack.pending_heights.retain(|id, _| new_set.contains(id));
         stack.gap = crate::el::virtual_list::gap_y(taffy.style(nodes[c].taffy));
-        let mut resolved_margins = Vec::new();
+        let mut resolved_margins = apply_scratch::take_cleared(&mut scratch.resolved_margins);
         let (pad_top, pad_bottom) = resolve_stack_margins(
             c,
             rows,
@@ -410,7 +411,7 @@ impl RuntimeCore {
                     None => 0.0,
                 };
                 if dh.abs() > 1e-6 {
-                    record_pinned_delta(&mut stack.pinned_after, id, dh, &mut local_spare, &mut local_avail);
+                    causal_deltas.push((id, dh));
                 }
             }
             if resolved_mt == 0.0 && resolved_mb == 0.0 {
@@ -511,6 +512,9 @@ impl RuntimeCore {
             || order.iter().any(|r| self.motion.grows.get(r).is_some_and(|g| g.moving()));
         // Order holds the rows this commit brought and the ones still closing; no others.
         stack.tops.retain(|id, _| new_set.contains(id) || stack.closing.contains_key(id));
+        if !causal_deltas.is_empty() {
+            apply_causal_pinned_deltas(&order, &causal_deltas, &mut stack.pinned_after, &mut local_spare, &mut local_avail);
+        }
         stack.layout_slots.retain(|id, _| new_set.contains(id));
         stack.prev_gap = stack.gap;
         if !stack.margins.is_empty() {
@@ -564,8 +568,8 @@ impl RuntimeCore {
                 self.live_row(&nodes[j], &stack.reorder, ink, joins, v, &range)
             }));
         }
-        opened.clear(); shut.clear(); reopened.clear(); held_folds.clear();
-        (scratch.opened, scratch.shut, scratch.reopened, scratch.held_folds) = (opened, shut, reopened, held_folds);
+        opened.clear(); shut.clear(); reopened.clear(); held_folds.clear(); resolved_margins.clear();
+        (scratch.opened, scratch.shut, scratch.reopened, scratch.held_folds, scratch.resolved_margins) = (opened, shut, reopened, held_folds, resolved_margins);
         scratch.order = std::mem::replace(&mut stack.order, order);
         self.motion.stacks.insert(cid, stack);
     }
@@ -735,6 +739,33 @@ fn merge_growth_order(
 /// stream, follows its fill from the top instead; riding it would fight the pace.
 fn rides_from_end(g: &GrowTrack) -> bool {
     !g.streaming && !g.paced() && (g.lift() > 0.0 || (g.glide().is_some() && g.target > 1e-4))
+}
+
+/// Applies surviving and newly closing row slot deltas in strict top-to-bottom `order` so
+/// upper growth increases `avail` before lower closing rows consume it.
+fn apply_causal_pinned_deltas(
+    order: &[NodeId],
+    deltas: &[(NodeId, f64)],
+    pinned_after: &mut HashMap<NodeId, f64>,
+    spare: &mut f64,
+    avail: &mut f64,
+) {
+    if deltas.len() == 1 {
+        let (id, dh) = deltas[0];
+        record_pinned_delta(pinned_after, id, dh, spare, avail);
+        return;
+    }
+    for &id in order {
+        let mut sum = 0.0;
+        for &(did, dh) in deltas {
+            if did == id {
+                sum += dh;
+            }
+        }
+        if sum != 0.0 {
+            record_pinned_delta(pinned_after, id, sum, spare, avail);
+        }
+    }
 }
 
 /// Records the scroll-absorbed portion of animated row slot delta `dh` against viewport `spare`/`avail`.

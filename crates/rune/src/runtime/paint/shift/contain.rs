@@ -246,16 +246,25 @@ pub(super) fn verify_shift(
 pub(super) fn visible_safe_bounds(
     sr: ShiftRec,
     pcold: &InhCold,
-    vp: [f32; 4],
+    (prev_vp, cur_vp): ([f32; 4], [f32; 4]),
     (old_outer_clip, old_outer_paint_clip): ([f32; 4], [f32; 4]),
     (pinh_clip, vis_clip): ([f32; 4], [f32; 4]),
     (old_fade_origin, old_paint_fade_origin): ([f32; 4], [f32; 4]),
     (clip_changed, fade_origin_changed, check_edges): (bool, bool, u8),
     (ddx, ddy, ddx_px, ddy_px, shift_x, shift_y): (f32, f32, f32, f32, f32, f32),
 ) -> bool {
-    let mut new_safe = intersect(intersect(pinh_clip, vis_clip), vp);
+    let vp_changed = prev_vp.map(f32::to_bits) != cur_vp.map(f32::to_bits);
+    if vp_changed
+        && (!(prev_vp[2] > prev_vp[0] && prev_vp[3] > prev_vp[1])
+            || !(cur_vp[2] > cur_vp[0] && cur_vp[3] > cur_vp[1]))
+    {
+        return false;
+    }
+    let mut new_safe = intersect(intersect(pinh_clip, vis_clip), cur_vp);
     let mut old_safe = if clip_changed {
-        safe_with_old(vp, old_outer_clip, old_outer_paint_clip)
+        safe_with_old(prev_vp, old_outer_clip, old_outer_paint_clip)
+    } else if vp_changed {
+        intersect(intersect(pinh_clip, vis_clip), prev_vp)
     } else {
         new_safe
     };
@@ -316,7 +325,7 @@ pub(super) fn edge_clip_flat_rect_ok(
     o: usize,
     sr: ShiftRec,
     pcold: &InhCold,
-    vp: [f32; 4],
+    (prev_vp, cur_vp): ([f32; 4], [f32; 4]),
     (old_outer_clip, old_outer_paint_clip): ([f32; 4], [f32; 4]),
     (pinh_clip, vis_clip): ([f32; 4], [f32; 4]),
     (clip_changed, fade_origin_changed): (bool, bool),
@@ -355,8 +364,8 @@ pub(super) fn edge_clip_flat_rect_ok(
     {
         return false;
     }
-    let old_vis = intersect(old_clip, vp);
-    let new_vis = intersect(vis_clip, vp);
+    let old_vis = intersect(old_clip, prev_vp);
+    let new_vis = intersect(vis_clip, cur_vp);
     if !(old_vis[2] > old_vis[0] && old_vis[3] > old_vis[1])
         || !(new_vis[2] > new_vis[0] && new_vis[3] > new_vis[1])
     {

@@ -579,6 +579,7 @@ impl VirtualList {
         self.layout_gen = self.layout_gen.wrapping_add(1);
         self.last_committed_geom = None;
         self.row_reads = Default::default();
+        self.rest();
         self.heights_cache.drop_reconcile_callbacks();
         self.heights_cache.commit_restored();
     }
@@ -633,6 +634,8 @@ impl VirtualList {
             full_rows,
             self.grid_row_map.estimated_bytes(),
             self.selection.estimated_bytes(),
+            self.splice_scratch.estimated_bytes(),
+            self.grid_style_cache.estimated_bytes(),
         ]
         .into_iter()
         .fold(0usize, usize::saturating_add)

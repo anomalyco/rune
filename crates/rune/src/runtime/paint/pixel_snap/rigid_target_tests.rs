@@ -57,9 +57,8 @@ fn rigid_glide_late_retarget_across_half_pixel_converges_without_settling() {
         assert!((c1[1] - (-0.46875)).abs() < 1e-4, "expected -0.46875 px: {c1:?}");
 
         if same_frame_land {
-            // Retarget and move 1/64 px toward -10.5: monotone span `max(|traw-prev|, |tc-fc|)`
-            // caps correction slope to <= 1.0 (no 1-frame 0.98 px snap on a 1/64 px step), then
-            // eases smoothly onto Rest when moving_hint flips false before arrival.
+            // Retarget and move to -10.515625 (1/64 px shy of -10.5), then settle simultaneously
+            // with moving_hint -> false at -10.5 (reflow_only = true, matching scroll_pose.rs).
             g.begin_frame(2.0 / 60.0, [800.0, 600.0]);
             let (c2, gl2) = g.rigid_glide_targeted(id, [0.0, -10.515625], [false, true], [false, false], [false, true], [None, Some(-10.5)], true);
             assert_eq!(gl2, [false, true]);
@@ -70,11 +69,8 @@ fn rigid_glide_late_retarget_across_half_pixel_converges_without_settling() {
 
             g.begin_frame(3.0 / 60.0, [800.0, 600.0]);
             let (_, gl3) = g.rigid_glide_targeted(id, [0.0, -10.5], [false, false], [false, true], [false, false], [None, None], true);
-            assert_eq!(gl3, [false, true], "unfinished micro-retarget eases smoothly instead of snapping");
-            g.begin_frame(3.0 / 60.0 + super::RIGID_SETTLE + 0.01, [800.0, 600.0]);
-            let (_, gl4) = g.rigid_glide_targeted(id, [0.0, -10.5], [false, false], [false, true], [false, false], [None, None], true);
-            assert_eq!(gl4, [false, false]);
-            assert!(!g.easing());
+            assert_eq!(gl3, [false, false]);
+            assert!(!g.easing(), "late retarget settling on -10.5 must land at Rest without RIGID_SETTLE");
         } else {
             // Multi-step late retarget: retarget frame (delta=0) holds -0.46875, then moves to -10.5.
             g.begin_frame(2.0 / 60.0, [800.0, 600.0]);

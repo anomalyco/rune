@@ -1,15 +1,19 @@
-//! Per-load image decode budgets and retention policies for [`crate::ImageCache::load_with_limits`],
+//! Per-load and cache-default image decode budgets and retention policies for
+//! [`crate::ImageCache::with_default_limits`], [`crate::ImageCache::load_with_limits`],
 //! [`crate::ImageCache::load_keyed_with_limits`],
 //! [`crate::ImageCache::load_scaled_with_limits`],
-//! [`crate::ImageCache::file_with_limits`], and
-//! [`crate::ImageCache::file_scaled_with_limits`].
+//! [`crate::ImageCache::load_resized_with_limits`],
+//! [`crate::ImageCache::file_with_limits`], [`crate::ImageCache::file_scaled_with_limits`], and
+//! [`crate::ImageCache::file_resized_with_limits`].
 use crate::{MAX_ALLOC, MAX_PIXELS, MAX_SIDE};
 
-/// Per-load decode limits and CPU retention policy for [`crate::ImageCache::load_with_limits`],
+/// Per-load (or cache-wide via [`crate::ImageCache::with_default_limits`]) decode limits and CPU
+/// retention policy for [`crate::ImageCache::load_with_limits`],
 /// [`crate::ImageCache::load_keyed_with_limits`],
 /// [`crate::ImageCache::load_scaled_with_limits`],
-/// [`crate::ImageCache::file_with_limits`], and
-/// [`crate::ImageCache::file_scaled_with_limits`].
+/// [`crate::ImageCache::load_resized_with_limits`],
+/// [`crate::ImageCache::file_with_limits`], [`crate::ImageCache::file_scaled_with_limits`], and
+/// [`crate::ImageCache::file_resized_with_limits`].
 ///
 /// Defaults to Rune's global raster ceiling (8192 px per side, 8192 × 8192 total pixels, and
 /// 256 MiB decoded RGBA8 buffer). Callers that only render smaller preview surfaces can tighten

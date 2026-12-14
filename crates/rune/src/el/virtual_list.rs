@@ -1,5 +1,6 @@
 //! Virtual row bookkeeping. Only geometry outside the mounted window is estimated.
 
+use std::collections::VecDeque;
 use std::ops::Range;
 use std::rc::Rc;
 
@@ -71,10 +72,10 @@ pub(crate) const SCENE_ORIGIN_SPAN: f64 = 4_096.0;
 #[derive(Clone, Debug, Default)]
 pub(crate) struct VirtualList {
     /// Row keys in order; replace them with [`VirtualList::set_keys_deduping`].
-    pub keys: Vec<RowKey>,
+    pub keys: VecDeque<RowKey>,
     places: Places,
     /// Each row's measured height, once it has been laid out, in `keys` order.
-    measured: Vec<OptExtent>,
+    measured: VecDeque<OptExtent>,
     /// Each row's app-supplied known height (`El::virtual_row_heights`), in `keys` order; stays
     /// empty (zero allocations) when no known heights are supplied.
     known: Vec<OptExtent>,
@@ -86,7 +87,9 @@ pub(crate) struct VirtualList {
     /// (zero allocations) until a row opts out.
     row_no_anchor: Vec<bool>,
     /// The commit each row in `keys` first appeared in.
-    born: Vec<u64>,
+    born: VecDeque<u64>,
+    /// Pooled scratch buffers for bounded [`Self::try_splice_rekey`] edits.
+    splice_scratch: splice::SpliceScratch,
     /// `keys` changed since the frame began ([`VirtualList::frame_begins`]).
     keys_fresh: bool,
     /// The last change to `keys` kept a row the reader could see.
@@ -132,6 +135,8 @@ pub(crate) struct VirtualList {
     grid_row_map: GridRowMap,
     /// Available outer container width (points) used for full-width grid headers on the last pass.
     pub grid_avail_w: f32,
+    /// Cached `Display::Grid` `CompactStyle` keyed by `(base_style, cols, cell_w_bits, pad_start_bits, pad_end_bits)`.
+    grid_style_cache: GridStyleCacheSlot,
     /// Opt-in `(overscan, edge)` in viewports (`El::virtual_overscan`), already clamped;
     /// `None` keeps `OVERSCAN` and `INDEXED_EDGE` (or `EAGER_EDGE` for `virtualize`).
     overscan_override: Option<(f32, f32)>,
@@ -437,6 +442,7 @@ impl VirtualList {
         if self.overscan_override.is_some() { 0 } else { PINNED_ROWS }
     }
 
+    #[cfg(test)]
     pub fn set_height(&mut self, key: &str, height: f32) {
         let Some(i) = self.index_of(key) else { return };
         self.set_measured_slot(i, Some(height));
@@ -459,6 +465,129 @@ impl VirtualList {
         if self.row_count() == 0 { return None; }
         let (idx, _) = self.extents.index_at_offset_with_pad(self.pad_start_f64(), pos_in_list);
         Some(self.first_item_of_row(idx).min(self.keys.len() - 1))
+    }
+
+    /// Releases pooled splice scratch buffers and the cached grid style while idle or parked.
+    pub(crate) fn rest(&mut self) {
+        self.splice_scratch.rest();
+        self.grid_style_cache.0 = None;
+    }
+
+    /// Applies `Display::Grid` column tracks and vertical window padding to `style`, reusing the
+    /// cached `Rc<ColdStyle::Full>` across frames whenever `(base_style, cols, cell_w, pad_start,
+    /// pad_end)` matches so `LayoutStore::sync_node` hits `Rc::ptr_eq` with zero allocation.
+    pub(crate) fn apply_grid_style(
+        &mut self,
+        style: &mut rune_taffy::CompactStyle,
+        cols: usize,
+        cell_w: f32,
+        pad_start: f32,
+        pad_end: f32,
+    ) {
+        let cell_w_bits = cell_w.to_bits();
+        let pad_start_bits = pad_start.to_bits();
+        let pad_end_bits = pad_end.to_bits();
+        if let Some(cache) = self.grid_style_cache.0.as_mut()
+            && cache.cols == cols
+            && cache.cell_w_bits == cell_w_bits
+            && cache.base == *style
+        {
+            if cache.pad_start_bits != pad_start_bits || cache.pad_end_bits != pad_end_bits {
+                cache.resolved.set_pad_top(pad_start);
+                cache.resolved.set_pad_bottom(pad_end);
+                cache.pad_start_bits = pad_start_bits;
+                cache.pad_end_bits = pad_end_bits;
+            }
+            *style = cache.resolved.clone();
+            return;
+        }
+        let base = style.clone();
+        let tracks = vec![(cell_w, 0.0); cols];
+        style.set_grid_columns(&tracks);
+        style.set_pad_top(pad_start);
+        style.set_pad_bottom(pad_end);
+        self.grid_style_cache.0 = Some(Box::new(GridStyleCache {
+            base,
+            cols,
+            cell_w_bits,
+            pad_start_bits,
+            pad_end_bits,
+            resolved: style.clone(),
+        }));
+    }
+
+    /// Hashes `self.keys[range]` identically to `<[RowKey] as Hash>::hash`.
+    #[inline]
+    pub(crate) fn hash_key_range(
+        &self,
+        range: std::ops::RangeInclusive<usize>,
+        hasher: &mut impl std::hash::Hasher,
+    ) {
+        use std::hash::Hash as _;
+        let (start, end) = (*range.start(), *range.end());
+        if start > end {
+            hasher.write_usize(0);
+            return;
+        }
+        hasher.write_usize(end - start + 1);
+        for i in start..=end {
+            self.keys[i].hash(hasher);
+        }
+    }
+
+    /// Computes an `FxHasher` digest of `self.keys[range]`, matching `hash_keys(&keys[range])`.
+    #[inline]
+    pub(crate) fn hash_keys_range(&self, range: std::ops::RangeInclusive<usize>) -> u64 {
+        use std::hash::Hasher as _;
+        let mut h = rustc_hash::FxHasher::default();
+        self.hash_key_range(range, &mut h);
+        h.finish()
+    }
+
+    #[inline]
+    pub(crate) fn take_splice_mid_keys(&mut self) -> Vec<RowKey> {
+        let mut buf = std::mem::take(&mut self.splice_scratch.mid_keys);
+        buf.clear();
+        buf
+    }
+
+    #[inline]
+    pub(crate) fn return_splice_mid_keys(&mut self, mut buf: Vec<RowKey>) {
+        buf.clear();
+        if buf.capacity() > 4096 {
+            buf.shrink_to(256);
+        }
+        self.splice_scratch.mid_keys = buf;
+    }
+}
+
+#[derive(Debug)]
+struct GridStyleCache {
+    base: rune_taffy::CompactStyle,
+    cols: usize,
+    cell_w_bits: u32,
+    pad_start_bits: u32,
+    pad_end_bits: u32,
+    resolved: rune_taffy::CompactStyle,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct GridStyleCacheSlot(Option<Box<GridStyleCache>>);
+
+impl Clone for GridStyleCacheSlot {
+    #[inline]
+    fn clone(&self) -> Self {
+        Self(None)
+    }
+}
+
+impl GridStyleCacheSlot {
+    /// Counts only the uniquely owned `Box<GridStyleCache>` wrapper: `resolved`'s shared
+    /// `Rc<ColdStyle>` is already accounted by `LayoutStore::storage_stats` (`rune.runtime.layout`),
+    /// and `base` is either inline or shared with the originating element/memo.
+    #[inline]
+    pub(super) fn estimated_bytes(&self) -> usize {
+        self.0.as_ref().map_or(0, |_| size_of::<GridStyleCache>())
     }
 }
 

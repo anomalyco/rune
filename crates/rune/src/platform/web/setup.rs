@@ -549,6 +549,9 @@ impl Browser {
             _memory,
         };
         run.sync_gpu_panic_state();
+        if run.pinch_zoom_eligible() && run.input.pinch_scale > 1.0 {
+            let _ = run.sync_surface_scale(&window);
+        }
         *self.running.borrow_mut() = Some(run);
         if !queued_shared.is_empty() {
             for island in queued_shared {

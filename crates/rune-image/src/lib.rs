@@ -253,11 +253,23 @@ pub(crate) enum Followers {
     Done,
 }
 
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+static REQUEST_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Allocates a strictly increasing draw/request epoch sequence number for LIFO decode priority.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[inline]
+pub(crate) fn next_request_seq() -> u64 {
+    REQUEST_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 pub(crate) struct State {
     id: ImageId,
     pixels: Pixels,
     decoded: OnceLock<Result<DecodedSlot, DecodeFailure>>,
     ready: std::sync::atomic::AtomicBool,
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    last_requested_seq: std::sync::atomic::AtomicU64,
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     ready_wait: (std::sync::Mutex<()>, std::sync::Condvar),
     reload: std::sync::Mutex<Option<ReloadSpec>>,
@@ -291,6 +303,8 @@ impl State {
             pixels,
             decoded: OnceLock::new(),
             ready: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+            last_requested_seq: std::sync::atomic::AtomicU64::new(next_request_seq()),
             #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
             ready_wait: (std::sync::Mutex::new(()), std::sync::Condvar::new()),
             reload: std::sync::Mutex::new(reload),
@@ -350,6 +364,24 @@ impl State {
     #[inline]
     pub(crate) fn is_ready(&self) -> bool {
         self.ready.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Bumps this image's recency epoch so pending decodes currently visible in the viewport
+    /// jump ahead of stale off-screen jobs in the LIFO decode queue.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    #[inline]
+    pub(crate) fn touch_request_seq(&self) -> u64 {
+        let seq = next_request_seq();
+        self.last_requested_seq
+            .fetch_max(seq, std::sync::atomic::Ordering::Relaxed)
+            .max(seq)
+    }
+
+    /// Returns this image's most recent draw/request epoch sequence number.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    #[inline]
+    pub(crate) fn request_seq(&self) -> u64 {
+        self.last_requested_seq.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Atomically flips `ready` from `false` to `true` and wakes any `Image::wait` threads.

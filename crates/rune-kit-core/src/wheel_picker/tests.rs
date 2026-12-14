@@ -399,7 +399,7 @@ fn runtime_accesskit_spinbutton_and_listbox_roles() {
     assert_eq!(lb["name"], "Duration");
     assert_eq!(lb["value"], "Beta");
     let opt = find_a11y(&tree, "w-row-1").expect("selected option node");
-    assert_eq!(opt["role"], "option");
+    assert_eq!(opt["role"], "list-box-option");
     assert_eq!(opt["name"], "Beta");
 }
 

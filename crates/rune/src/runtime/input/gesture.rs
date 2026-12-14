@@ -114,27 +114,38 @@ impl RuntimeCore {
         }
     }
 
-    /// Dismisses an active modal ([`crate::El::modal_wheel_outside`]) or non-modal scrim
-    /// ([`crate::El::wheel_dismiss_below`]) on an outside non-momentum wheel and queues
-    /// [`Action::WheelRepost`] so the delta routes beneath once the dismissal commits.
-    pub(super) fn dismiss_modal_on_wheel(&mut self, gesture: Attempt, ev: WheelEvent, phased: bool) -> bool {
-        if ev.momentum { return false; }
+    pub(super) fn modal_wheel_dismiss_target(
+        &self,
+        gesture: Attempt,
+        ev: WheelEvent,
+        phased: bool,
+    ) -> Option<action::WheelRepostTarget> {
+        if ev.momentum { return None; }
         let owner_allows = (matches!(self.scroll.wheel_owner(), WheelOwner::Unpicked { .. })
             && !(phased && self.scroll.wheel_forward_of(gesture).is_some()))
             || (!phased && matches!(self.scroll.wheel_owner(), WheelOwner::Vertical | WheelOwner::Horizontal(_)));
-        if !owner_allows { return false; }
-        let target = if let Some(i) = self.modal_blocking_point(ev.x, ev.y)
+        if !owner_allows { return None; }
+        if let Some(i) = self.modal_blocking_point(ev.x, ev.y)
             && self.tree.nodes[i].handlers.modal.as_ref().is_some_and(|m| m.wheel_outside && m.dismiss.is_some())
         {
-            action::WheelRepostTarget::Modal { modal: self.tree.nodes[i].path.to_string(), outer: self.outer_modal_path(i) }
+            Some(action::WheelRepostTarget::Modal { modal: self.tree.nodes[i].path.to_string(), outer: self.outer_modal_path(i) })
         } else if let Some(i) = self.chain_start(ev.x, ev.y)
             && self.tree.nodes[i].focus.get().is_some_and(|f| f.wheel_dismiss)
             && self.tree.nodes[i].handlers.get().is_some_and(|h| h.on_press.is_some())
             && !self.covered_by_overlay_above(i, ev.x, ev.y)
         {
             let outer = self.active_modal().map(|m| self.tree.nodes[m].path.to_string());
-            action::WheelRepostTarget::Scrim { scrim: self.tree.nodes[i].path.to_string(), outer }
+            Some(action::WheelRepostTarget::Scrim { scrim: self.tree.nodes[i].path.to_string(), outer })
         } else {
+            None
+        }
+    }
+
+    /// Dismisses an active modal ([`crate::El::modal_wheel_outside`]) or non-modal scrim
+    /// ([`crate::El::wheel_dismiss_below`]) on an outside non-momentum wheel and queues
+    /// [`Action::WheelRepost`] so the delta routes beneath once the dismissal commits.
+    pub(super) fn dismiss_modal_on_wheel(&mut self, gesture: Attempt, ev: WheelEvent, phased: bool) -> bool {
+        let Some(target) = self.modal_wheel_dismiss_target(gesture, ev, phased) else {
             return false;
         };
         if !matches!(self.scroll.wheel_owner(), WheelOwner::Unpicked { .. }) {

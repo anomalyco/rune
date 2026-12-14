@@ -662,7 +662,7 @@ impl WindowFrame<'_> {
         let _ = settled_idle;
         #[cfg(target_os = "macos")]
         if settled_idle {
-            self.settle_launch_drawables(now);
+            self.settle_drawable_count_idle();
         }
         if let Some(l) = self.host.win.as_ref() {
             self.host.meter.set_pacing(l.pacing_state(pacing_moving));

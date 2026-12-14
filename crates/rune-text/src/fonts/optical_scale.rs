@@ -7,31 +7,45 @@
 //! so Tibetan and similar scripts render at full legible optical size beside Latin UI text.
 
 use std::ops::Range;
+#[cfg(any(windows, test))]
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(any(windows, test))]
 use std::sync::{OnceLock, RwLock};
 
 use parley::Layout;
+#[cfg(any(windows, test))]
 use parley::fontique::Blob;
+#[cfg(any(windows, test))]
 use rustc_hash::FxHashMap;
+#[cfg(any(windows, test))]
 use skrifa::MetadataProvider;
+#[cfg(any(windows, test))]
 use skrifa::string::StringId;
 
 use crate::Ink;
 
 /// Lower and upper bounds applied to platform fallback scale factors.
+#[cfg(any(windows, test))]
 const MIN_SCALE: f32 = 0.5;
+#[cfg(any(windows, test))]
 const MAX_SCALE: f32 = 2.5;
 /// Maximum cached `(blob_id, face_index)` lookups before clearing the memo table.
+#[cfg(any(windows, test))]
 const MAX_BLOB_CACHE: usize = 512;
 
+#[cfg(any(windows, test))]
 static HAS_SCALES: AtomicBool = AtomicBool::new(false);
+#[cfg(any(windows, test))]
 static FAMILY_SCALES: OnceLock<RwLock<FxHashMap<String, f32>>> = OnceLock::new();
+#[cfg(any(windows, test))]
 static BLOB_SCALES: OnceLock<RwLock<FxHashMap<(u64, u32), Option<(f32, Box<str>)>>>> = OnceLock::new();
 
+#[cfg(any(windows, test))]
 fn family_scales() -> &'static RwLock<FxHashMap<String, f32>> {
     FAMILY_SCALES.get_or_init(|| RwLock::new(FxHashMap::default()))
 }
 
+#[cfg(any(windows, test))]
 fn blob_scales() -> &'static RwLock<FxHashMap<(u64, u32), Option<(f32, Box<str>)>>> {
     BLOB_SCALES.get_or_init(|| RwLock::new(FxHashMap::default()))
 }
@@ -40,7 +54,7 @@ fn blob_scales() -> &'static RwLock<FxHashMap<(u64, u32), Option<(f32, Box<str>)
 ///
 /// Returns `None` for unity (`~1.0`), non-finite, or non-positive values so normal fallback fonts
 /// pay zero shaping overhead.
-#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+#[cfg(any(windows, test))]
 pub(crate) fn sanitize_scale(scale: f32) -> Option<f32> {
     if scale.is_finite() && scale > 0.0 && (scale - 1.0).abs() > 1e-3 {
         Some(scale.clamp(MIN_SCALE, MAX_SCALE))
@@ -50,7 +64,7 @@ pub(crate) fn sanitize_scale(scale: f32) -> Option<f32> {
 }
 
 /// Records the optical fallback `scale` factor reported for `family_name` (case-insensitive).
-#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+#[cfg(any(windows, test))]
 pub(crate) fn record_family_scale(family_name: &str, scale: f32) {
     let Some(clamped) = sanitize_scale(scale) else {
         return;
@@ -73,6 +87,7 @@ pub(crate) fn record_family_scale(family_name: &str, scale: f32) {
 }
 
 /// Returns the recorded optical fallback scale factor for `family_name`, if any.
+#[cfg(any(windows, test))]
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn scale_for_family(family_name: &str) -> Option<f32> {
     if !HAS_SCALES.load(Ordering::Acquire) {
@@ -90,11 +105,13 @@ pub(crate) fn scale_for_family(family_name: &str) -> Option<f32> {
 }
 
 /// Returns the recorded optical fallback scale factor for the font face `(blob, index)`, if any.
+#[cfg(any(windows, test))]
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn scale_for_font(blob: &Blob<u8>, index: u32) -> Option<f32> {
     font_scale_and_family(blob, index).map(|(factor, _)| factor)
 }
 
+#[cfg(any(windows, test))]
 fn font_scale_and_family(blob: &Blob<u8>, index: u32) -> Option<(f32, Box<str>)> {
     if !HAS_SCALES.load(Ordering::Acquire) {
         return None;
@@ -116,6 +133,7 @@ fn font_scale_and_family(blob: &Blob<u8>, index: u32) -> Option<(f32, Box<str>)>
     resolved
 }
 
+#[cfg(any(windows, test))]
 fn resolve_blob_scale(blob: &Blob<u8>, index: u32) -> Option<(f32, Box<str>)> {
     let face = skrifa::FontRef::from_index(blob.as_ref(), index).ok()?;
     let map = family_scales().read().unwrap_or_else(|e| e.into_inner());
@@ -133,13 +151,33 @@ fn resolve_blob_scale(blob: &Blob<u8>, index: u32) -> Option<(f32, Box<str>)> {
 impl crate::TextSystem {
     /// Computes coalesced `(byte_range, scaled_pt_size)` overrides for shaped fallback runs
     /// resolved to a font with a recorded non-unit optical scale factor.
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    #[cfg(not(any(windows, test)))]
+    pub(crate) fn optical_scale_corrections(
+        &mut self,
+        _layout: &Layout<Ink>,
+        _text: &str,
+        _layout_scale: f32,
+        _base_family: rune_core::tok::Family,
+        _flat_styles: &[crate::SpanStyle],
+        _mono_spans: &crate::layout::span_map::SpanMap<()>,
+        _script_runs: &[(Range<usize>, [u8; 4])],
+    ) -> Vec<(Range<usize>, f32)> {
+        Vec::new()
+    }
+
+    /// Computes coalesced `(byte_range, scaled_pt_size)` overrides for shaped fallback runs
+    /// resolved to a font with a recorded non-unit optical scale factor.
     ///
     /// Runs spanning both automatic-fallback bytes and explicitly-selected-family bytes (via
     /// `SpanFamily`, `Span::mono`, element `style.family`, app `sans`/`mono` slots, or
     /// app-registered `script_fallbacks`) are split at every style boundary so explicitly
     /// selected spans are never scaled while adjacent fallback spans still receive the
     /// platform optical scale.
+    #[inline]
     #[allow(clippy::too_many_arguments)]
+    #[cfg(any(windows, test))]
     pub(crate) fn optical_scale_corrections(
         &mut self,
         layout: &Layout<Ink>,
@@ -156,6 +194,7 @@ impl crate::TextSystem {
         let len = text.len();
         let mut out: Vec<(Range<usize>, f32)> = Vec::new();
         let mut cuts: Vec<usize> = Vec::new();
+        let mut last_unscaled_face: Option<(u64, u32)> = None;
         for line in layout.lines() {
             for run in line.runs() {
                 let range = run.text_range();
@@ -164,7 +203,12 @@ impl crate::TextSystem {
                     continue;
                 }
                 let font = run.font();
+                let face = (font.data.id(), font.index);
+                if last_unscaled_face == Some(face) {
+                    continue;
+                }
                 let Some((factor, family_key)) = font_scale_and_family(&font.data, font.index) else {
+                    last_unscaled_face = Some(face);
                     continue;
                 };
                 cuts.clear();
@@ -241,6 +285,7 @@ impl crate::TextSystem {
     /// `sans`/`mono` slots, or app-registered `script_fallbacks`), rather than reached via
     /// automatic system fallback.
     #[allow(clippy::too_many_arguments)]
+    #[cfg(any(windows, test))]
     fn is_explicit_family_at(
         &mut self,
         at: usize,

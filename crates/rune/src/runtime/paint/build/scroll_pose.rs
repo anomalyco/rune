@@ -135,8 +135,9 @@ fn apply_row_dy_exact(
 
 impl RuntimeCore {
     #[inline]
-    fn enclosing_scroll_row_ctx(&self, i: usize, own_rdy_exact: f64) -> Option<(usize, bool, f64)> {
+    fn enclosing_scroll_row_ctx(&self, i: usize, own_rdy_exact: f64) -> Option<(usize, bool, bool, f64)> {
         let mut anc_had_phase = false;
+        let mut anc_had_dy = false;
         let mut cum_row_dy = own_rdy_exact;
         let mut cur = if self.tree.nodes[i].above.is_some() {
             return None;
@@ -146,16 +147,20 @@ impl RuntimeCore {
         while let Some(anc) = cur {
             let n = &self.tree.nodes[anc];
             if n.scroll.is_some() && n.scroll_axes.y() {
-                return Some((anc, anc_had_phase, cum_row_dy));
+                return Some((anc, anc_had_phase, anc_had_dy, cum_row_dy));
             }
             if self.paint.row_phase_pt_at(anc) != 0.0 {
                 anc_had_phase = true;
             }
-            cum_row_dy += if !self.paint.row_dy_exact.is_empty() {
+            let anc_dy = if !self.paint.row_dy_exact.is_empty() {
                 self.paint.row_dy_exact_at(anc)
             } else {
                 f64::from(self.paint.row_dy_at(anc))
             };
+            if anc_dy != 0.0 {
+                anc_had_dy = true;
+                cum_row_dy += anc_dy;
+            }
             if n.above.is_some() {
                 return None;
             }
@@ -189,14 +194,14 @@ impl RuntimeCore {
         apply_row_dy_exact(
             pinh, pcold_buf, &self.paint, rdy, rdy_exact, row_phase_pt != 0.0, virtual_origin, virtual_sub_err, s,
         );
-        if row_phase_pt == 0.0 || !s.is_finite() || s <= 0.0 {
+        if (row_phase_pt == 0.0 && rdy_exact == 0.0) || !s.is_finite() || s <= 0.0 {
             return;
         }
         let cur_cold = pcold_buf.unwrap_or_else(|| *self.paint.inh_cold_of(pinh));
         if !cur_cold.in_scroll || (pinh.scale - 1.0).abs() > 1e-5 {
             return;
         }
-        let Some((scroll_idx, anc_had_phase, cum_row_dy)) = self.enclosing_scroll_row_ctx(i, rdy_exact) else {
+        let Some((scroll_idx, anc_had_phase, anc_had_dy, cum_row_dy)) = self.enclosing_scroll_row_ctx(i, rdy_exact) else {
             return;
         };
         let scroll_id = self.tree.nodes[scroll_idx].id;
@@ -207,25 +212,32 @@ impl RuntimeCore {
             return;
         };
         let (drawn_now, exact_now, s64) = (st.paint_drawn_y, st.paint_exact_y, f64::from(s));
-        let quant_cancel = if anc_had_phase { 0.0 } else { drawn_now - exact_now };
-        let exact_shift_px = row_phase_pt * s64;
-        let rigid_shift_px = (row_phase_pt + quant_cancel) * s64;
-        let pc = pcold_buf.get_or_insert(cur_cold);
-        if rigid_shift_px.is_finite() && exact_shift_px.is_finite() {
-            combine_phase_quad(pc, wrap_phase_quad(rigid_shift_px, exact_shift_px, 0));
-        }
-        let n = &self.tree.nodes[i];
-        let own_rigid = n.scroll.is_some() || n.scroll_axes.x() || n.growth.is_some();
-        let node_id = n.id;
-        let row_raw = [
-            pixel_snap::quantize_px(pinh.rigid[0] * s),
-            quantize_rigid_y(pinh.rigid[1], pc.scroll_rigid_err, pc.snap_phase, pc.snap_phase_err, s),
-        ];
         let pinned_tracking = st.pinned()
             && !st.user_hand_moving()
             && st.slack.height() == 0.0
             && self.pointer.touch_scroll().is_none_or(|ts| ts.id() != scroll_id || ts.horizontal());
         let aim_y = if pinned_tracking { self.viewport_pinned_aim_y(paint_scroll_idx, st) } else { None };
+        let n = &self.tree.nodes[i];
+        let own_rigid = n.scroll.is_some() || n.scroll_axes.x() || n.growth.is_some();
+        let node_id = n.id;
+        // When `row_phase_pt == 0.0` (e.g. a reversed fold whose prefix cancelled back to zero while
+        // `row_dy` still settles) under an unpinned viewport, keep inheriting the viewport's glide
+        // unless this row already owns an active track that needs to settle cleanly.
+        if row_phase_pt == 0.0 && aim_y.is_none() && !self.paint.pixel_snap.has_active_rigid(node_id) {
+            return;
+        }
+        let anc_cancelled = anc_had_phase || (aim_y.is_some() && anc_had_dy);
+        let quant_cancel = if anc_cancelled { 0.0 } else { drawn_now - exact_now };
+        let exact_shift_px = row_phase_pt * s64;
+        let rigid_shift_px = (row_phase_pt + quant_cancel) * s64;
+        let pc = pcold_buf.get_or_insert(cur_cold);
+        if (row_phase_pt != 0.0 || quant_cancel != 0.0) && rigid_shift_px.is_finite() && exact_shift_px.is_finite() {
+            combine_phase_quad(pc, wrap_phase_quad(rigid_shift_px, exact_shift_px, 0));
+        }
+        let row_raw = [
+            pixel_snap::quantize_px(pinh.rigid[0] * s),
+            quantize_rigid_y(pinh.rigid[1], pc.scroll_rigid_err, pc.snap_phase, pc.snap_phase_err, s),
+        ];
         let snap_to_px = self.host.renderer_kind.is_cpu()
             || rigid::should_snap_scroll_to_pixels(s, self.text.draws_outline_glides());
         let masked = self.paint.is_masked_snapshot_pass();
@@ -296,25 +308,26 @@ impl RuntimeCore {
         let rest_h = if self.is_exiting(n.id) { 0.0 } else { n.local.h };
         let own_phase = self.paint.row_phase_pt_at(i);
         let after_delta = self.paint.row_after_phase_pt_at(i) - own_phase;
-        let after_phase = if after_delta != 0.0 && pcold.in_scroll && scale > 0.0 && scale.is_finite() {
+        let after_phase = if (after_delta != 0.0 || (row_h >= 0.0 && (row_h - rest_h).abs() > 1e-4))
+            && pcold.in_scroll
+            && scale > 0.0
+            && scale.is_finite()
+        {
             let own_rdy = if !self.paint.row_dy_exact.is_empty() {
                 self.paint.row_dy_exact_at(i)
             } else {
                 f64::from(self.paint.row_dy_at(i))
             };
-            self.enclosing_scroll_row_ctx(i, own_rdy).and_then(|(scroll_idx, anc_had_phase, cum_row_dy)| {
+            self.enclosing_scroll_row_ctx(i, own_rdy).and_then(|(scroll_idx, anc_had_phase, anc_had_dy, cum_row_dy)| {
                 let scroll_id = self.tree.nodes[scroll_idx].id;
                 let st = self.scroll.scrolls.get(&scroll_id)?;
                 let paint_idx = st.paint_scroll_idx.filter(|&si| si == scroll_idx)?;
-                let quant_cancel = if own_phase != 0.0 || anc_had_phase {
-                    0.0
-                } else {
-                    st.paint_drawn_y - st.paint_exact_y
-                };
                 let pinned_tracking = st.pinned()
                     && !st.user_hand_moving()
                     && st.slack.height() == 0.0
                     && self.pointer.touch_scroll().is_none_or(|ts| ts.id() != scroll_id || ts.horizontal());
+                let self_cancelled = own_phase != 0.0 || anc_had_phase || (pinned_tracking && (own_rdy != 0.0 || anc_had_dy));
+                let quant_cancel = if self_cancelled { 0.0 } else { st.paint_drawn_y - st.paint_exact_y };
                 let dh_row = f64::from(row_h) - f64::from(rest_h);
                 let stationary = pinned_tracking
                     && self.viewport_pinned_aim_y(paint_idx, st).is_some_and(|aim| {

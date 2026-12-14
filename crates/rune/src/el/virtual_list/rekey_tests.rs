@@ -127,7 +127,7 @@ fn set_keys_deduping_preserves_heights_birth_anchor_and_reorder_semantics() {
     assert!(!v.mounts_quietly(0, 3), "newly inserted row born at commit 3");
 
     // Animated reorder (skip_anchor_on_reorder = true) suppresses anchor but keeps held = true.
-    let mut reordered = v.keys.clone();
+    let mut reordered: Vec<RowKey> = v.keys.iter().cloned().collect();
     reordered.swap(0, 1);
     let (anchor, _) = v.set_keys_deduping(reordered.clone(), 4, Some(200.0), true);
     assert_eq!(anchor, None);
@@ -359,7 +359,7 @@ fn try_splice_rekey_matches_full_set_keys_deduping_across_prepend_mid_insert_del
         skip_reorder: bool,
         expected_dropped: &[&str],
     ) {
-        let mut full_keys = oracle.keys.clone();
+        let mut full_keys: Vec<RowKey> = oracle.keys.iter().cloned().collect();
         full_keys.splice(old_range.clone(), mid.clone());
         let (exp_anchor, renamed) =
             oracle.set_keys_deduping(full_keys, commit, offset, skip_reorder);
@@ -438,7 +438,7 @@ fn try_splice_rekey_matches_full_set_keys_deduping_across_prepend_mid_insert_del
         &tail_refs,
     );
     // 6. Small window reorder (reverse 6 rows, keeping born/measured/known/estimates/no_anchor).
-    let reordered: Vec<RowKey> = oracle.keys[40..46].iter().rev().cloned().collect();
+    let reordered: Vec<RowKey> = (40..46).rev().map(|i| oracle.keys[i].clone()).collect();
     apply_step(&mut spliced, &mut oracle, "window-reorder", 40..46, reordered, 7, Some(1_100.0), true, &[]);
     // 7. Mixed replacement: keep 2 keys from old_range + add 3 new keys, drop the other 2.
     let kept_a = oracle.keys[50].clone();
@@ -521,7 +521,7 @@ fn places_splice_range_handles_forward_and_backward_shifts_across_hash_collision
         }
     };
 
-    let assert_all_indexed = |places: &Places, keys: &[RowKey], step: &str| {
+    let assert_all_indexed = |places: &Places, keys: &std::collections::VecDeque<RowKey>, step: &str| {
         for (i, k) in keys.iter().enumerate() {
             assert_eq!(
                 places.get_hashed(keys, k, hash_fn(k)),
@@ -535,43 +535,49 @@ fn places_splice_range_handles_forward_and_backward_shifts_across_hash_collision
 
     // 64 keys so `small_side_limit = by_hash.len() / 8 >= 7`, guaranteeing small-prefix and
     // small-suffix shift branches run on the 3-key colliding clusters at both ends.
-    let mut keys: Vec<RowKey> = Vec::with_capacity(64);
+    let mut init_keys: Vec<RowKey> = Vec::with_capacity(64);
     for i in 0..3 {
-        keys.push(RowKey::from(format!("col-head-{i}")));
+        init_keys.push(RowKey::from(format!("col-head-{i}")));
     }
     for i in 3..61 {
-        keys.push(RowKey::from(format!("mid-{i}")));
+        init_keys.push(RowKey::from(format!("mid-{i}")));
     }
     for i in 0..3 {
-        keys.push(RowKey::from(format!("col-tail-{i}")));
+        init_keys.push(RowKey::from(format!("col-tail-{i}")));
     }
-    let (mut places, renamed) = Places::from_keys_deduping_with(&mut keys, hash_fn);
+    let (mut places, renamed) = Places::from_keys_deduping_with(&mut init_keys, hash_fn);
     assert!(renamed.is_empty());
     assert_eq!(places.collided_len(), 4, "2 collided keys per 3-key colliding cluster");
+    let mut keys = std::collections::VecDeque::from(init_keys);
     assert_all_indexed(&places, &keys, "initial");
 
     // 1. Near-tail forward shift (+1, then +2) directly before adjacent hash-colliding keys.
     let tail_start = keys.len() - 3;
-    places.splice_range_with(&mut keys, tail_start..tail_start, vec![RowKey::from("ins-t0")], hash_fn);
+    places.splice_range_with(
+        &mut keys,
+        tail_start..tail_start,
+        [RowKey::from("ins-t0")].into_iter(),
+        hash_fn,
+    );
     assert_all_indexed(&places, &keys, "near-tail-insert-1");
 
     let tail_start = keys.len() - 3;
     places.splice_range_with(
         &mut keys,
         tail_start..tail_start,
-        vec![RowKey::from("ins-t1"), RowKey::from("ins-t2")],
+        [RowKey::from("ins-t1"), RowKey::from("ins-t2")].into_iter(),
         hash_fn,
     );
     assert_all_indexed(&places, &keys, "near-tail-insert-2");
 
     // 2. Near-tail backward shift (-2) right before the colliding tail cluster.
     let tail_start = keys.len() - 3;
-    places.splice_range_with(&mut keys, tail_start - 2..tail_start, Vec::new(), hash_fn);
+    places.splice_range_with(&mut keys, tail_start - 2..tail_start, std::iter::empty(), hash_fn);
     assert_all_indexed(&places, &keys, "near-tail-delete-2");
 
     // 3. Near-front delete (-2, so prefix raw indices shift forward by +2) right after the
     //    colliding head cluster.
-    places.splice_range_with(&mut keys, 3..5, Vec::new(), hash_fn);
+    places.splice_range_with(&mut keys, 3..5, std::iter::empty(), hash_fn);
     assert_all_indexed(&places, &keys, "near-front-delete-2");
 
     // 4. Near-front insert (+2, so prefix raw indices shift backward by -2) right after the
@@ -579,14 +585,169 @@ fn places_splice_range_handles_forward_and_backward_shifts_across_hash_collision
     places.splice_range_with(
         &mut keys,
         3..3,
-        vec![RowKey::from("ins-h0"), RowKey::from("ins-h1")],
+        [RowKey::from("ins-h0"), RowKey::from("ins-h1")].into_iter(),
         hash_fn,
     );
     assert_all_indexed(&places, &keys, "near-front-insert-2");
 
     // 5. Removing the primary occupant of a colliding bucket promotes a surviving secondary key.
     let tail_start = keys.len() - 3;
-    places.splice_range_with(&mut keys, tail_start..tail_start + 1, Vec::new(), hash_fn);
+    places.splice_range_with(&mut keys, tail_start..tail_start + 1, std::iter::empty(), hash_fn);
     assert_all_indexed(&places, &keys, "remove-colliding-primary");
     assert_eq!(places.get_hashed(&keys, "col-tail-0", hash_fn("col-tail-0")), None);
+}
+
+#[test]
+fn vecdeque_splice_churn_duplicate_rollback_and_undo_match_oracle_bit_for_bit() {
+    let make_key = |prefix: &str, i: usize| -> RowKey {
+        if i % 3 == 0 {
+            RowKey::from(format!("{prefix}-spilled-long-row-key-{i:04}"))
+        } else {
+            RowKey::from(format!("{prefix}-{i}"))
+        }
+    };
+    let mut spliced = VirtualList { viewport: 320.0, ..Default::default() };
+    spliced.set_estimate(24.0);
+    spliced.set_gap(2.0);
+    let init: Vec<RowKey> = (0..200).map(|i| make_key("r", i)).collect();
+    spliced.set_keys_deduping(init, 1, None, false);
+    for i in (0..200).step_by(5) {
+        let k = spliced.keys[i].as_str().to_owned();
+        spliced.set_height(&k, 28.0 + (i % 7) as f32 * 4.0);
+    }
+    let mut oracle = spliced.clone();
+
+    let assert_exact = |a: &VirtualList, b: &VirtualList, step: &str| {
+        assert_eq!(a.keys, b.keys, "{step}: keys");
+        assert_eq!(a.born, b.born, "{step}: born");
+        assert_eq!(a.measured, b.measured, "{step}: measured");
+        assert_eq!(a.extent(), b.extent(), "{step}: extent");
+        assert_eq!(a.keys_fresh, b.keys_fresh, "{step}: keys_fresh");
+        assert_eq!(a.held, b.held, "{step}: held");
+        for (i, k) in a.keys.iter().enumerate() {
+            assert_eq!(a.index_of(k), Some(i), "{step}: index_of({k:?})");
+        }
+    };
+
+    // 1. Prepend 16 rows at `0..0` first so `VecDeque::push_front` wraps `head` into the tail of
+    //    the ring buffer (making both `as_slices()` halves non-empty), then run sustained
+    //    front/near-front churn (`remove(3)` + `insert(1)` + 12-item reorder) across the wrapped
+    //    ring while reusing `SpliceScratch`.
+    let mut mid_buf = Vec::new();
+    {
+        let pre: Vec<RowKey> = (0..16).map(|i| make_key("pre", i)).collect();
+        let mut full: Vec<RowKey> = oracle.keys.iter().cloned().collect();
+        full.splice(0..0, pre.clone());
+        let (exp_a, _) = oracle.set_keys_deduping(full, 2, Some(480.0), false);
+        mid_buf.extend(pre);
+        let got_a = spliced
+            .try_splice_rekey_with_buf(0..0, &mut mid_buf, 2, Some(480.0), false, |_| {})
+            .expect("prepend-16");
+        assert_eq!(got_a, exp_a);
+        assert_exact(&spliced, &oracle, "prepend-16-wrap");
+        assert!(
+            !spliced.keys.as_slices().0.is_empty() && !spliced.keys.as_slices().1.is_empty(),
+            "prepend must wrap VecDeque across both ring slices"
+        );
+    }
+    for step in 0..40usize {
+        let commit = (step + 3) as u64;
+        // Remove near front (index 3)
+        {
+            let mut full: Vec<RowKey> = oracle.keys.iter().cloned().collect();
+            full.splice(3..4, std::iter::empty());
+            let (exp_a, _) = oracle.set_keys_deduping(full, commit, Some(480.0), false);
+            mid_buf.clear();
+            let got_a = spliced
+                .try_splice_rekey_with_buf(3..4, &mut mid_buf, commit, Some(480.0), false, |_| {})
+                .expect("delete(3)");
+            assert_eq!(got_a, exp_a);
+            assert_exact(&spliced, &oracle, "churn-del-3");
+        }
+        // Insert near front (index 1)
+        {
+            let k = make_key("ins", step);
+            let mut full: Vec<RowKey> = oracle.keys.iter().cloned().collect();
+            full.splice(1..1, [k.clone()]);
+            let (exp_a, _) = oracle.set_keys_deduping(full, commit, Some(480.0), false);
+            mid_buf.clear();
+            mid_buf.push(k);
+            let got_a = spliced
+                .try_splice_rekey_with_buf(1..1, &mut mid_buf, commit, Some(480.0), false, |_| {})
+                .expect("insert(1)");
+            assert_eq!(got_a, exp_a);
+            assert_exact(&spliced, &oracle, "churn-ins-1");
+        }
+        // Larger 12-item reorder near front (> 8 exercises pooled `seen_by_hash`)
+        if step % 10 == 5 {
+            let rev: Vec<RowKey> = (2..14).rev().map(|i| oracle.keys[i].clone()).collect();
+            let mut full: Vec<RowKey> = oracle.keys.iter().cloned().collect();
+            full.splice(2..14, rev.clone());
+            let (exp_a, _) = oracle.set_keys_deduping(full, commit, Some(480.0), true);
+            mid_buf.clear();
+            mid_buf.extend(rev);
+            let got_a = spliced
+                .try_splice_rekey_with_buf(2..14, &mut mid_buf, commit, Some(480.0), true, |_| {})
+                .expect("reorder-12");
+            assert_eq!(got_a, exp_a);
+            assert_exact(&spliced, &oracle, "churn-reorder-12");
+        }
+    }
+    assert!(
+        !spliced.keys.as_slices().1.is_empty(),
+        "repeated front edits must wrap VecDeque into both ring slices"
+    );
+
+    // 2. Duplicate pre-validation fails closed without mutating `spliced` (for <=8 and >8 batches).
+    let snap_keys = spliced.keys.clone();
+    let snap_born = spliced.born.clone();
+    let snap_measured = spliced.measured.clone();
+    let snap_gen = spliced.keys_gen();
+    // 2a. Internal duplicate in small batch (<= 8)
+    let small_dup = vec![RowKey::from("dup-small"), RowKey::from("u1"), RowKey::from("dup-small")];
+    assert!(spliced.try_splice_rekey(10..12, small_dup, 99, Some(400.0), false, |_| {
+        panic!("rejected small duplicate must not emit dropped keys");
+    }).is_none());
+    // 2b. Internal duplicate in large batch (> 8, exercises `seen_by_hash`)
+    let mut big_dup: Vec<RowKey> = (0..12).map(|i| RowKey::from(format!("bd-{i}"))).collect();
+    big_dup[10] = big_dup[3].clone();
+    assert!(spliced.try_splice_rekey(10..12, big_dup, 99, Some(400.0), false, |_| {
+        panic!("rejected large duplicate must not emit dropped keys");
+    }).is_none());
+    // 2c. Collision against surviving suffix key in large batch (> 8)
+    let mut ext_dup: Vec<RowKey> = (0..12).map(|i| RowKey::from(format!("ed-{i}"))).collect();
+    ext_dup[9] = spliced.keys[spliced.keys.len() - 1].clone();
+    assert!(spliced.try_splice_rekey(10..12, ext_dup, 99, Some(400.0), false, |_| {
+        panic!("rejected external duplicate must not emit dropped keys");
+    }).is_none());
+    assert_eq!(spliced.keys, snap_keys);
+    assert_eq!(spliced.born, snap_born);
+    assert_eq!(spliced.measured, snap_measured);
+    assert_eq!(spliced.keys_gen(), snap_gen);
+
+    // 3. `SpliceScratch` bytes are accounted in `estimated_bytes()` and released on `rest()`.
+    let bytes_before_rest = spliced.estimated_bytes();
+    assert!(spliced.splice_scratch.estimated_bytes() > 0);
+    spliced.rest();
+    assert_eq!(spliced.splice_scratch.estimated_bytes(), 0);
+    assert!(spliced.estimated_bytes() < bytes_before_rest);
+
+    // 4. `VirtualListUndo` delta + promoted full rollback restores exact pre-splice VecDeque state.
+    let mut undo = VirtualListUndo::capture(&spliced);
+    undo.promote_full(&spliced);
+    assert!(
+        spliced
+            .try_splice_rekey(
+                0..2,
+                vec![RowKey::from("undo-a"), RowKey::from("undo-b"), RowKey::from("undo-c")],
+                100,
+                Some(400.0),
+                false,
+                |_| {},
+            )
+            .is_some()
+    );
+    assert_ne!(spliced.keys, snap_keys);
+    undo.restore(&mut spliced);
+    assert_exact(&spliced, &oracle, "undo-restore");
 }

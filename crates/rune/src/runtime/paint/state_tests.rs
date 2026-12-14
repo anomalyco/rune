@@ -572,9 +572,12 @@ fn smooth_scroll_100_steps_keeps_inh_clips_bounded() {
 
     let mut fast = Runtime::new((), view, (340.0, 360.0), Env::new(true, 1.0));
     let mut ref_rt = Runtime::new((), view, (340.0, 360.0), Env::new(true, 1.0));
-    fast.set_system_reduced_motion(false);
+    for rt in [&mut fast, &mut ref_rt] {
+        rt.set_font_smoothing(crate::FontSmoothing::Windfoil);
+        rt.text.atlas.outlines.set_support(crate::text::outline::Support::Drawn);
+        rt.set_system_reduced_motion(false);
+    }
     fast.wall_start = Some(crate::time::now());
-    ref_rt.set_system_reduced_motion(false);
     fast.frame(0.0);
     ref_rt.frame(0.0);
     assert!(fast.core().tree.has_sticky, "tree must exercise StickyFrameTable");
@@ -671,8 +674,11 @@ fn loop_step_into_reuses_caller_buffer_capacity_and_matches_loop_step() {
 
     let mut rt_into = Runtime::new((), view, (240.0, 360.0), Env::new(true, 1.0));
     let mut rt_alloc = Runtime::new((), view, (240.0, 360.0), Env::new(true, 1.0));
-    rt_into.set_system_reduced_motion(false);
-    rt_alloc.set_system_reduced_motion(false);
+    for rt in [&mut rt_into, &mut rt_alloc] {
+        rt.set_font_smoothing(crate::FontSmoothing::Windfoil);
+        rt.text.atlas.outlines.set_support(crate::text::outline::Support::Drawn);
+        rt.set_system_reduced_motion(false);
+    }
     let now = crate::time::now();
     rt_into.wall_start = Some(now);
     rt_alloc.wall_start = Some(now);

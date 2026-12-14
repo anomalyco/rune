@@ -519,11 +519,21 @@ mod gpu_tests {
         );
         assert_eq!(px_live, expected_a_red, "Frame 2 must render exact red pixels, never uninitialized black");
 
-        // Dropping `enc_held` later increments `staging.lost()` and Frame 3 recovers cleanly.
+        // Dropping `enc_held` increments `staging.lost()` on staged backends so Frame 3 re-uploads
+        // descriptors; on UMA direct-write (`lost` unchanged), confirmed descriptors stay valid.
+        let lost_before_c = fresh.uploads.staging(&gpu.device, &gpu.queue).lost();
         drop(enc_held);
         let w_post_held = fresh.layers.descriptor_writes();
         let px_post = render_and_poll(&gpu, &mut fresh, &mut fresh_atlas, &target, &scene_a_red, size);
-        assert!(fresh.layers.descriptor_writes() >= w_post_held + 2, "late drop of held encoder must invalidate");
+        if fresh.uploads.staging(&gpu.device, &gpu.queue).lost() > lost_before_c {
+            assert!(fresh.layers.descriptor_writes() >= w_post_held + 2, "late drop of held encoder must invalidate");
+        } else {
+            assert_eq!(
+                fresh.layers.descriptor_writes(),
+                w_post_held,
+                "UMA direct-write keeps confirmed descriptors when dropping an unsubmitted encoder"
+            );
+        }
         assert_eq!(px_post, expected_a_red);
 
         // Sub-case D: Late submission of a held conflicting encoder B AFTER A completes on the same

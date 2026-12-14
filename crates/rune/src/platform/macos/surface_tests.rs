@@ -276,17 +276,17 @@ fn overlay_panel_color_space_options_drive_panel_seam_and_metal_layer() {
     drop(surface);
 }
 /// Verifies on a standalone off-screen `CAMetalLayer` (never attached to any `NSWindow` or
-/// `NSView`) that `frame_latency` and `LaunchDrawables` drive `maximumDrawableCount` as
-/// specified on both Rune's native Metal backend and wgpu's Metal backend: default (`None`)
-/// starts capped at 2 drawables and raises to 3 once settled, whereas `Some(1)` stays steady
-/// at 2 drawables before and after settle.
+/// `NSView`) that `frame_latency` and `DrawableCountPolicy` (`LaunchDrawables`) drive
+/// `maximumDrawableCount` as specified on both Rune's native Metal backend and wgpu's Metal
+/// backend: default (`None`) starts at 2 drawables across Frame 1 idle, promotes to 3 on
+/// continuous motion / gesture (via the native fast path without `Surface::configure` on native
+/// Metal), demotes back to 2 on idle rest on native Metal, and `Some(1)` stays at 2 permanently.
 #[test]
 fn metal_layer_maximum_drawable_count_follows_frame_latency_and_launch_drawables() {
-    use std::time::Duration;
     use objc2::runtime::{AnyClass, AnyObject};
     use crate::window::{LaunchDrawables, frame_latency};
 
-    let check_instance = |instance: wgpu::Instance, label: &str| {
+    let check_instance = |instance: wgpu::Instance, is_native: bool, label: &str| {
         // SAFETY: new off-screen layer, never added to a window or view, used on this thread only.
         let layer: Retained<AnyObject> = unsafe { msg_send![AnyClass::get(c"CAMetalLayer").expect("QuartzCore"), new] };
         // SAFETY: `layer` is a live `CAMetalLayer`; `superlayer` returns a borrowed `CALayer*` or null.
@@ -317,25 +317,45 @@ fn metal_layer_maximum_drawable_count_follows_frame_latency_and_launch_drawables
             unsafe { msg_send![&*layer, maximumDrawableCount] }
         };
 
-        // Default (`None` -> latency 2): capped at 2 drawables at launch, 3 after settle.
-        let t0 = crate::time::now();
-        let mut launch = LaunchDrawables::cap(&mut config);
+        // Default (`None` -> ceiling 2): starts at 2 drawables through Frame 1 idle.
+        let mut policy = LaunchDrawables::cap(&mut config);
         surface.configure(&device, &config);
-        assert_eq!(max_drawables(), 2, "{label}: launch cap holds 2 drawables");
-        let steady = launch.settle(true, t0).expect("default launch raises to steady latency 2");
-        assert_eq!(steady, 2);
-        config.desired_maximum_frame_latency = steady;
-        surface.configure(&device, &config);
-        assert_eq!(max_drawables(), 3, "{label}: settled default holds 3 drawables");
+        assert_eq!(max_drawables(), 2, "{label}: launch starts at 2 drawables");
+        assert_eq!(policy.settle_frame(false, false), None, "{label}: Frame 1 idle stays at 2");
+        assert_eq!(max_drawables(), 2, "{label}: idle reading keeps 2 drawables");
 
-        // Opt-in `frame_latency(1)`: `LaunchDrawables::cap` returns Steady and stays at 2.
+        // Continuous motion promotes Two -> TwoWarm -> Three (3 drawables).
+        assert_eq!(policy.settle_frame(true, false), None, "{label}: 1 active frame warms without allocating");
+        let promoted = policy.settle_frame(true, false).expect("2 consecutive active frames promote to 3 drawables");
+        assert_eq!(promoted, 2);
+        config.desired_maximum_frame_latency = promoted;
+        if is_native {
+            assert!(crate::gpu::set_metal_surface_frame_latency(&surface, promoted));
+        } else {
+            assert!(!crate::gpu::set_metal_surface_frame_latency(&surface, promoted));
+            surface.configure(&device, &config);
+        }
+        assert_eq!(max_drawables(), 3, "{label}: continuous motion holds 3 drawables");
+
+        // Idle rest demotes Three -> Two on native Metal via fast path; wgpu stays at 3.
+        if is_native {
+            let demoted = policy.idle_rest(true, true).expect("native Metal demotes on drained idle rest");
+            assert_eq!(demoted, 1);
+            assert!(crate::gpu::set_metal_surface_frame_latency(&surface, demoted));
+            assert_eq!(max_drawables(), 2, "{label}: idle rest returns to 2 drawables");
+        } else {
+            assert_eq!(policy.idle_rest(true, false), None, "{label}: wgpu skips idle demote");
+            assert_eq!(max_drawables(), 3, "{label}: wgpu keeps 3 drawables without reconfigure");
+        }
+
+        // Opt-in `frame_latency(1)`: stays FixedTwo and keeps 2 drawables even during gestures.
         config.desired_maximum_frame_latency = frame_latency(Some(1));
-        let mut launch = LaunchDrawables::cap(&mut config);
+        let mut fixed = LaunchDrawables::cap(&mut config);
         surface.configure(&device, &config);
         assert_eq!(max_drawables(), 2, "{label}: frame_latency(1) keeps 2 drawables");
-        assert_eq!(launch.settle(true, t0), None);
-        assert_eq!(launch.settle(false, t0 + Duration::from_secs(2)), None);
-        assert_eq!(max_drawables(), 2, "{label}: frame_latency(1) stays at 2 after settle");
+        assert_eq!(fixed.settle_frame(true, true), None);
+        assert_eq!(fixed.idle_rest(true, is_native), None);
+        assert_eq!(max_drawables(), 2, "{label}: frame_latency(1) stays at 2 during motion");
 
         // Clamping: 0 -> 1 (2 drawables), 3 -> 2 (3 drawables).
         config.desired_maximum_frame_latency = frame_latency(Some(0));
@@ -348,11 +368,11 @@ fn metal_layer_maximum_drawable_count_follows_frame_latency_and_launch_drawables
     };
 
     #[cfg(feature = "metal-backend")]
-    check_instance(crate::gpu::metal::instance(), "native-metal");
+    check_instance(crate::gpu::metal::instance(), true, "native-metal");
 
     let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
     desc.backends = wgpu::Backends::METAL;
-    check_instance(wgpu::Instance::new(desc), "wgpu-metal");
+    check_instance(wgpu::Instance::new(desc), false, "wgpu-metal");
 }
 /// Driving a standalone detached `CAMetalLayer` (never attached to any `NSWindow` or `NSView`)
 /// and `Renderer` through 24 live-resize (`presentsWithTransaction`) size changes followed by
