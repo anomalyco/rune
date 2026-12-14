@@ -602,3 +602,108 @@ fn clickable_edge_labels_are_focusable_buttons_supporting_pointer_and_keyboard()
     assert_eq!(rt.state.graph.edge(&"e1".into()).unwrap().label.as_deref(), Some("OR"));
     assert_eq!(rt.state.pressed.len(), 3);
 }
+
+#[test]
+fn enlarged_port_keeps_off_edge_node_mounted_with_zero_overscan() {
+    struct App {
+        graph: NodeGraphState,
+        port_radius: f32,
+        port_hit_size: f32,
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        col().size(800.0, 600.0).child(
+            NodeGraph::new(|a: &mut App| &mut a.graph)
+                .key("port-cull")
+                .overscan(0.0)
+                .port_radius(s.port_radius)
+                .port_hit_size(s.port_hit_size)
+                .build(&s.graph, [800.0, 600.0]),
+        )
+    }
+
+    // At 800x600 scale 1.0, visible_world spans roughly x in [-399.5, 400.5].
+    // Placing `off` at x = 416.0 puts its left-side port anchor 15.5 world pts past the edge.
+    let mut graph = NodeGraphState::new();
+    graph.add_node(step_node("off", "Off-edge", [416.0, -30.0]));
+
+    let mut rt = Runtime::new(
+        App { graph, port_radius: DEFAULT_PORT_RADIUS, port_hit_size: DEFAULT_PORT_HIT_SIZE },
+        view,
+        (800.0, 600.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    let node_key = node_el_key("port-cull", &"off".into());
+    let port_key = port_el_key("port-cull", &"off".into(), &"in".into());
+    assert!(rt.state.graph.visible_node_ids([800.0, 600.0], 0.0).is_empty());
+
+    // Default port radius (5.0 => active 6.0) and hit size (18.0 => half 9.0) do not reach 15.5.
+    assert!(!rt.elements().iter().any(|e| e.key.as_deref() == Some(node_key.as_str())));
+
+    // Enlarged hit target (40.0 => half 20.0 > 15.5) keeps the node and port mounted.
+    rt.update(|s, _| s.port_hit_size = 40.0);
+    rt.frame(1.0 / 60.0);
+    let elems = rt.elements();
+    assert!(elems.iter().any(|e| e.key.as_deref() == Some(node_key.as_str())));
+    assert!(elems.iter().any(|e| e.key.as_deref() == Some(port_key.as_str())));
+
+    // Enlarged port radius (16.0 => active dot extent 19.2 > 15.5) also keeps it mounted.
+    rt.update(|s, _| {
+        s.port_hit_size = DEFAULT_PORT_HIT_SIZE;
+        s.port_radius = 16.0;
+    });
+    rt.frame(1.0 / 60.0);
+    let elems = rt.elements();
+    assert!(elems.iter().any(|e| e.key.as_deref() == Some(node_key.as_str())));
+    assert!(elems.iter().any(|e| e.key.as_deref() == Some(port_key.as_str())));
+}
+
+#[test]
+fn thick_edge_outside_viewport_centerline_is_not_culled_when_stroke_or_glow_intersects() {
+    let mut g = NodeGraphState::new();
+    // At 800x600 scale 1.0, visible_world spans y in [-299.5, 300.5].
+    // Straight edge centerline at y = -332.0 sits 32.5 world pts above the top edge (> 24.0).
+    g.add_node(
+        GraphNode::new("a", "A", [-200.0, -362.0])
+            .size(120.0, 60.0)
+            .port(PortSpec::output("out", "Out").side(PortSide::Right).offset(0.5)),
+    );
+    g.add_node(
+        GraphNode::new("b", "B", [80.0, -362.0])
+            .size(120.0, 60.0)
+            .port(PortSpec::input("in", "In").side(PortSide::Left).offset(0.5)),
+    );
+    let edge = GraphEdge::new("e1", PortEndpoint::new("a", "out"), PortEndpoint::new("b", "in"))
+        .style(EdgeStyle::Straight);
+    g.add_edge(edge.clone());
+    g.measure_viewport([800.0, 600.0], 0.0, 0.25, 8.0);
+
+    // Default edge_width (1.75 => pad 24.0 < 32.5) stays culled.
+    g.prepare_build(NodeGraphLook::dark(), GridStyle::None, 0.0);
+    assert!(g.edges_shape().get().is_empty());
+
+    // Thick edge (80.0 => half-stroke 40.0 > 32.5) intersects the viewport and is NOT culled.
+    let mut thick = NodeGraphLook::dark();
+    thick.edge_width = 80.0;
+    g.prepare_build(thick, GridStyle::None, 0.0);
+    assert!(!g.edges_shape().get().is_empty());
+
+    // Custom-routed thick path also uses the expanded stroke margin.
+    g.set_edge_router(|from, _fs, to, _ts, _edge| Some(Path::new().move_to(from).line_to(to)));
+    g.prepare_build(thick, GridStyle::None, 0.0);
+    assert!(!g.edges_shape().get().is_empty());
+    g.clear_edge_router();
+
+    // Selection extra + glow halo (60.0 + 4.0 + 3.0 = 67.0 => half 33.5 > 32.5) keeps selected
+    // edge painted while unselected resting edge (60.0 => half 30.0 < 32.5) stays culled.
+    let mut glow_look = NodeGraphLook::dark();
+    glow_look.edge_width = 60.0;
+    glow_look.edge_selected_extra = 4.0;
+    g.prepare_build(glow_look, GridStyle::None, 0.0);
+    assert!(g.edges_shape().get().is_empty());
+    g.select_edge(&edge.id, false);
+    g.prepare_build(glow_look, GridStyle::None, 0.0);
+    assert!(!g.edges_shape().get().is_empty());
+}

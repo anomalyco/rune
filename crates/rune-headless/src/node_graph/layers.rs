@@ -152,6 +152,7 @@ pub(crate) fn build_edges_shape<'a>(
 ) -> Shape {
     let w = look.edge_width;
     let base_w = (w * scale).clamp(1.25_f32.min(w), 4.0_f32.max(w * 2.0));
+    let safe_scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
     // Paint resting edges first, then hovered, then selected so highlights read cleanly.
     for pass in 0..3u8 {
         for item in edges {
@@ -173,11 +174,18 @@ pub(crate) fn build_edges_shape<'a>(
                 let c = item.edge.color.unwrap_or_else(|| look.edge_tone(item.edge.tone));
                 (c, base_w)
             };
+            let max_stroke_px = if item.selected { width + 3.0 } else { width };
+            let edge_pad = 24.0_f32.max(max_stroke_px * 0.5 / safe_scale);
             if let Some(custom) = &item.custom_path {
                 let Some(raw) = custom.bounds() else {
                     continue;
                 };
-                let bounds = [raw[0] - 24.0, raw[1] - 24.0, raw[2] + 48.0, raw[3] + 48.0];
+                let bounds = [
+                    raw[0] - edge_pad,
+                    raw[1] - edge_pad,
+                    raw[2] + edge_pad * 2.0,
+                    raw[3] + edge_pad * 2.0,
+                ];
                 if !rects_intersect(bounds, visible_world) {
                     continue;
                 }
@@ -206,7 +214,7 @@ pub(crate) fn build_edges_shape<'a>(
                     item.from_side,
                     item.to_world,
                     item.to_side,
-                    24.0,
+                    edge_pad,
                 );
                 if !rects_intersect(bounds, visible_world) {
                     continue;

@@ -487,13 +487,27 @@ impl<S: 'static> NodeGraph<S> {
         let node_count = state.nodes().len();
         let eff_rects = state.compute_effective_rects();
 
+        // Ports are laid out in world units centered on node edges (active dot radius
+        // `1.2 * port_radius`, pointer hit target half-extent `0.5 * port_hit_size`).
+        let port_cull_pad = (look.port_radius * 1.2).max(look.port_hit_size * 0.5);
+
         let mut world_children: Vec<El> = Vec::with_capacity(node_count.min(64));
         for (idx, node) in state.nodes().iter().enumerate() {
             let eff_rect = eff_rects[idx];
             let selected = state.is_node_selected(&node.id);
             let dragging = state.is_node_actively_dragged(&node.id);
             let drop_target = state.phase().drop_target() == Some(&node.id);
-            if !selected && !dragging && !drop_target && !rects_intersect(eff_rect, visible_world) {
+            let cull_rect = if node.ports.is_empty() {
+                eff_rect
+            } else {
+                [
+                    eff_rect[0] - port_cull_pad,
+                    eff_rect[1] - port_cull_pad,
+                    eff_rect[2] + port_cull_pad * 2.0,
+                    eff_rect[3] + port_cull_pad * 2.0,
+                ]
+            };
+            if !selected && !dragging && !drop_target && !rects_intersect(cull_rect, visible_world) {
                 continue;
             }
             let layout_pos = match state.active_drag_delta_for(&node.id) {
