@@ -210,9 +210,9 @@ rune-perf = { path = "crates/rune-perf" }
 rune-present = { path = "crates/rune-present" }
 rune-perf-monitor = { path = "crates/rune-perf-monitor" }
 rune-preview = { path = "crates/rune-preview" }
-rune-render = { path = "crates/rune-render", default-features = false }
 rune-ref = { path = "crates/rune-ref" }
 rune-register = { path = "crates/rune-register" }
+rune-render = { path = "crates/rune-render", default-features = false }
 rune-speech = { path = "crates/rune-speech" }
 rune-spell = { path = "crates/rune-spell", default-features = false }
 rune-staging = { path = "crates/rune-staging" }

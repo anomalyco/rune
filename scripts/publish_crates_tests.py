@@ -98,20 +98,32 @@ for member in root["workspace"]["members"]:
 
 
 def find_bash() -> str:
-    if os.name == "nt":
-        git_exe = shutil.which("git")
-        candidates: list[Path] = []
-        if git_exe:
-            git_root = Path(git_exe).resolve().parent.parent
-            candidates.extend([git_root / "bin" / "bash.exe", git_root / "usr" / "bin" / "bash.exe"])
-        candidates.extend([Path("C:/Program Files/Git/bin/bash.exe"), Path("C:/Program Files/Git/usr/bin/bash.exe")])
-        for path in candidates:
-            if path.is_file():
-                return str(path)
+    env_bash = os.environ.get("BASH")
+    if env_bash and Path(env_bash).is_file():
+        return env_bash
     bash = shutil.which("bash")
-    if not bash:
-        raise RuntimeError("bash executable not found on PATH")
-    return bash
+    if bash and (os.name != "nt" or "system32" not in Path(bash).resolve().as_posix().lower()):
+        return bash
+    git_exe = shutil.which("git")
+    if git_exe:
+        exec_path = subprocess.run(
+            [git_exe, "--exec-path"],
+            text=True,
+            capture_output=True,
+            check=False,
+        ).stdout.strip()
+        roots = list(Path(exec_path).resolve().parents) if exec_path else []
+        roots.extend(Path(git_exe).resolve().parents)
+        exe_names = ("bash.exe", "bash") if os.name == "nt" else ("bash",)
+        for root in roots:
+            for sub in ("bin", "usr/bin"):
+                for name in exe_names:
+                    candidate = root / sub / name
+                    if candidate.is_file():
+                        return str(candidate)
+    if bash:
+        return bash
+    raise RuntimeError("bash executable not found via BASH, PATH, or git --exec-path")
 
 
 def install_fake_cargo(bin_dir: Path) -> Path:
@@ -154,6 +166,7 @@ class PublishCratesTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls._tmp = tempfile.TemporaryDirectory(prefix="rune-publish-test-")
+        cls.addClassCleanup(cls._tmp.cleanup)
         cls.tmp_dir = Path(cls._tmp.name)
         cls.bin_dir = cls.tmp_dir / "stub-bin"
         cls.log_path = install_fake_cargo(cls.bin_dir)
@@ -164,10 +177,6 @@ class PublishCratesTests(unittest.TestCase):
                 f"publish-crates.sh failed (rc={cls.result.returncode}):\n"
                 f"STDOUT:\n{cls.result.stdout}\nSTDERR:\n{cls.result.stderr}"
             )
-
-    @classmethod
-    def tearDownClass(cls) -> None:
-        cls._tmp.cleanup()
 
     def test_staged_workspace_has_30_members_and_rewritten_deps(self) -> None:
         root = tomllib.loads((self.stage_dir / "src" / "Cargo.toml").read_text(encoding="utf-8"))
@@ -253,6 +262,7 @@ class PublishCratesTests(unittest.TestCase):
             "TypeId::of::<rune_kit::Kit>()",
             'Button::new("Hello").build(',
             "rune_register::",
+            "slice!(SMOKE_ITEMS: &'static str);",
         ):
             self.assertIn(needle, main_rs)
 

@@ -820,7 +820,7 @@ scan_tree() {
         -print0 \
       | xargs -0 grep -HnE -- "$HYGIENE_RE" 2>/dev/null \
       | grep -Fv 'host.example.ts.net' \
-      | grep -Fv '/Users/alice/' || true
+      | grep -Ev '(^|/)src/tray/file_drop_tests\.rs:[0-9]+:.*(/Users/alice/)' || true
     find "$@" -type f \
         ! -path '*/tests/*' \
         ! -path '*/examples/*' \
@@ -953,7 +953,7 @@ use rune_headless::Placement;
 use rune_kit::{Button, Kit};
 use rune_register::{collect, register, slice};
 
-slice!(static SMOKE_ITEMS: &'static str);
+slice!(SMOKE_ITEMS: &'static str);
 register!(SMOKE_ITEMS: &'static str = ["smoke"]);
 
 fn view(_: &(), _: &mut Cx<()>) -> El {
