@@ -401,8 +401,8 @@ impl RuntimeCore {
     /// dirty or disturbing mounted views or active loops.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn trim_after_view_close(&mut self) {
-        self.prune_path_ids_if_needed();
         self.commit.trim_after_view_close();
+        self.prune_path_ids_if_needed();
         self.tree.rest(true, Some(&self.commit.memo));
         self.touch_visible_glyph_cache();
         if self.text.trim_after_view_close() {
@@ -458,8 +458,8 @@ impl RuntimeCore {
 
     fn rest_inner(&mut self, unseen_budgeted: bool) {
         self.host.companion.note_rest_commits(self.commit.commits);
-        self.prune_path_ids_if_needed();
         self.commit.rest();
+        self.prune_path_ids_if_needed();
         self.tree.rest(true, Some(&self.commit.memo));
         self.touch_visible_glyph_cache();
         if self.text.rest() {

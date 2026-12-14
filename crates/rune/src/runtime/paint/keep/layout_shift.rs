@@ -209,19 +209,25 @@ fn plan_layout_shift(
     let parent = rt.tree.nodes[i].parent();
     if let Some(p) = parent && (rt.paint.self_origin_delta.get(p).is_some_and(|&v| v != ([0.0; 2], [0.0; 2])) || rt.paint.offset_snap_now.get(p).is_some_and(Option::is_some)) { return None; }
     let (pinh_clip, vis_clip) = pinh_clips;
-    let (old_outer_clip, old_outer_paint_clip, old_ent) = match parent {
+    let (old_outer_clip, old_outer_paint_clip, old_ent, parent_sf) = match parent {
         Some(p) => {
             let po = k.old[p];
             if po == NONE { return None; }
             let ph = k.inh[po as usize];
             let ocold = ph.cold.checked_sub(1).map_or(&InhCold::DEFAULT, |c| &k.inh_cold[c as usize]);
             if !inh_scalars_eq(pinh, &ph) || ocold.first_fade != 1.0 || !cold_eq_modulo_layout(pcold, ocold) { return None; }
+            let sf_pair = rt.tree.has_sticky.then(|| (rt.scroll.sticky_frame[p], k.sticky_frame[po as usize]));
+            if let Some((cur_sf, old_sf)) = sf_pair
+                && (0..6).any(|e| cur_sf[e].to_bits() != old_sf[e].to_bits())
+            {
+                return None;
+            }
             let (oc, opc) = k.prev_inh_clips_of(&ph);
-            (oc, opc, ocold)
+            (oc, opc, ocold, sf_pair)
         }
         None => {
             if !inh_scalars_eq(pinh, &rt.root_inh()) || !cold_eq_modulo_layout(pcold, &InhCold::DEFAULT) { return None; }
-            (pinh_clip, vis_clip, &InhCold::DEFAULT)
+            (pinh_clip, vis_clip, &InhCold::DEFAULT, None)
         }
     };
     let (s, pow2) = (rt.env.scale, shift::is_pow2_scale(rt.env.scale));
@@ -235,6 +241,10 @@ fn plan_layout_shift(
         || cur_drawn0[3].to_bits() != old_drawn0[3].to_bits() || !ddx.is_finite() || ddx == 0.0 || grid(ddx, s) != ddx
         || !ddx_px.is_finite() || ddx.abs() >= max_mag || cur_drawn0[0].abs() >= max_mag || old_drawn0[0].abs() >= max_mag
         || !((sr.cull[0] > 0.0 && sr.cull[0] + ddx_px > 0.0) || (sr.cull[2] < 0.0 && sr.cull[2] + ddx_px < 0.0))
+        || parent_sf.is_some_and(|(cur_sf, old_sf)| {
+            (old_sf[6] + ddx).to_bits() != cur_sf[6].to_bits()
+                || (old_sf[7] + ddx).to_bits() != cur_sf[7].to_bits()
+        })
     { return None; }
     let (clip_edges, (old_gr, old_fo, old_pfo)) = (reclip::changed_edges(old_outer_clip, pinh_clip, old_outer_paint_clip, vis_clip), (old_ent.group_rect, old_ent.fade_origin, old_ent.paint_fade_origin));
     let (clip_changed, fade_edges) = (clip_edges != 0, reclip::fade_origin_changed_edges(old_fo, pcold.fade_origin, old_pfo, pcold.paint_fade_origin));
@@ -257,7 +267,12 @@ fn plan_layout_shift(
         let (j, old_j, n) = (i + d, o + d, &rt.tree.nodes[i + d]);
         if store.is_node_animating(n.id) || store.get(n.id, prop::OFFSET).is_some()
             || pose::size_frac(&rt.scene, n) != [None, None] || rt.paint.row_h_at(j) >= 0.0 || rt.paint.row_dy_at(j) != 0.0
-            || n.above.is_some() || n.sticky.is_some() || n.vis_flags.no_pixel_snap()
+            || n.above.is_some() || n.sticky.is_some() || n.scroll.is_some() || n.vis_flags.no_pixel_snap()
+            || (rt.tree.has_sticky
+                && (rt.scroll.sticky_frame.is_ancestor(j)
+                    || parent_sf.is_some_and(|(_, old_sf)| {
+                        k.sticky_frame[old_j].map(f32::to_bits) != old_sf.map(f32::to_bits)
+                    })))
             || n.vis.cold.get().is_some_and(|vc| vc.paint_contain.is_some()) || pose::interaction_scale(&rt.scene, n) != 1.0
             || (n.vis.tracks_press() && rt.scene.get(n.id, P_PRESS).unwrap_or(0.0) != 0.0)
             || (non_pow2_hits && n.text().and_then(|t| t.cold.get()).is_some_and(|tc| !tc.links.is_empty() || !tc.helps.is_empty() || !tc.line_layouts.is_empty() || tc.pills.iter().any(|p| p.bare.as_deref().is_some_and(|b| b.help.is_some()))))

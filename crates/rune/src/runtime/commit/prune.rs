@@ -557,12 +557,14 @@ impl RuntimeCore {
         remap.clear();
         remap.resize(old.len(), None);
         self.tree.node_index.rebuild(old.len());
+        let mut pruned_text_layout = false;
         types::NodePath::without_retired_tracking(|| {
             for (old_idx, mut n) in old.drain(..).enumerate() {
                 if !self.scene.contains(n.id) {
                     if old_idx < old_present_len {
                         present_unchanged = false;
                     }
+                    pruned_text_layout |= n.text_layout().is_some();
                     if !n.path.is_empty() && self.tree.retired_paths.len() < 2048 {
                         self.tree.retired_paths.push(n.path.as_str().to_owned());
                     }
@@ -584,6 +586,10 @@ impl RuntimeCore {
             }
         });
         self.tree.spare_nodes = old;
+        if pruned_text_layout {
+            self.text.touch_kept_layouts();
+            self.text.end_commit();
+        }
         self.commit.memo.on_prune(&remap);
         self.commit.a11y_reused.on_prune(prev_nodes_gen, self.tree.nodes_gen(), &remap);
         remap.clear();
