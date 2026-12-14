@@ -666,3 +666,226 @@ fn dirty_image_inside_pointwise_mask_and_fade_layers_stays_partial_and_rejects_c
         assert_eq!(planned.first_dirty_image, None);
     }
 }
+
+#[test]
+fn gpu_dirty_image_inside_pointwise_mask_and_fade_layers_keeps_retained_current_without_kept_behind() {
+    use bytemuck::Zeroable;
+    use crate::pixels::{ImageAtlas, Pixels};
+    use crate::render::{
+        Gpu, Instance, KIND_IMAGE, KIND_RECT, KeptDraw, LAYER_MASK_PARAM, LayerMaskDraw, LayerSpec,
+        NO_CLIP, OFFSCREEN_FORMAT, Renderer, pack_fade, pack_u64_f32,
+    };
+    use rune_render::damaged::{LayerPartialMode, RetainedDamagePolicy};
+    use super::InlinePlan;
+
+    let Some(gpu) = Gpu::test_headless() else { return };
+    let size = (320u32, 200u32);
+    let clear = [0.05, 0.06, 0.08, 1.0];
+    let layer_clip = [40.0, 32.0, 140.0, 128.0];
+    let solid = |rgba: [u8; 4]| rgba.repeat(16 * 16);
+
+    for (label, is_mask) in [
+        ("LAYER_MASK_PARAM", true),
+        ("LAYER_FADE_STOPS_PARAM", false),
+    ] {
+        let px = Pixels::from_rgba(16, 16, solid([255, 0, 0, 255]));
+        let mut images = ImageAtlas::default();
+        let placed = images.place(&px, [120.0, 112.0]).expect("place pixels");
+        images.end_frame();
+
+        let (layer_open, masks) = if is_mask {
+            let draw = LayerMaskDraw::new(
+                1,
+                [30.0, 24.0, 120.0, 112.0],
+                0.0,
+                &[(0.0, 1.0), (1.0, 1.0)],
+            );
+            let mut open = Instance::begin_layer(
+                [30.0, 24.0, 120.0, 112.0],
+                layer_clip,
+                LayerSpec { clip_radius: 10.0, ..LayerSpec::default() },
+            );
+            open.params[3] = LAYER_MASK_PARAM;
+            open.uv = pack_u64_f32(draw.state_hash);
+            (open, vec![draw])
+        } else {
+            let mut open = Instance::begin_layer(
+                [30.0, 24.0, 120.0, 112.0],
+                layer_clip,
+                LayerSpec { clip_radius: 10.0, ..LayerSpec::default() },
+            )
+            .with_fade_stops([0.15, 0.85]);
+            let clip_radii = open.fade[3];
+            open.fade = pack_fade([0.0, 12.0, 0.0, 12.0], [0.0; 4], layer_clip);
+            open.fade[3] = clip_radii;
+            (open, Vec::new())
+        };
+
+        let instances = vec![
+            Instance {
+                rect: [0.0, 0.0, size.0 as f32, size.1 as f32],
+                fill: clear,
+                params: [0.0, KIND_RECT, 0.0, 1.0],
+                clip: NO_CLIP,
+                ..Zeroable::zeroed()
+            },
+            layer_open,
+            // Image intentionally extends outside `layer_clip` (`x = 30..150, y = 24..136`) so
+            // localized damage clips to `[39, 31, 141, 129]`.
+            Instance {
+                rect: [30.0, 24.0, 120.0, 112.0],
+                fill: [0.0, 0.0, 0.0, 1.0],
+                params: [placed.page as f32, KIND_IMAGE, 0.0, 1.0],
+                uv: placed.rect.map(|v| v as f32),
+                clip: NO_CLIP,
+                ..Zeroable::zeroed()
+            },
+            Instance::end_layer(),
+        ];
+
+        let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+        renderer.set_retained_damage_policy(RetainedDamagePolicy::Standard);
+        renderer.set_fade_stops([0.0; 2]);
+        let mut atlas = crate::text::Atlas::new();
+        let mut dmg = Damage::default();
+        let tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("pointwise-image-damage-target"),
+            size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: OFFSCREEN_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::COPY_DST
+                | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = tex.create_view(&Default::default());
+        let readback = rune_staging::Readback::new(&gpu.device, "pointwise-img-rb", size.0, size.1, 4);
+
+        // Seed RetainedState to Current across the 2-frame priming sequence (`PrimeDirect` -> `Allocate`).
+        for seed in 0..2u32 {
+            renderer.upload_images(&gpu.device, &gpu.queue, &mut images);
+            renderer.set_layer_masks(&masks);
+            renderer.next_instances(u64::from(seed) + 1, None, &instances);
+            renderer.prepare_ui(&gpu.device, &gpu.queue, &mut atlas, &instances, size);
+            if seed == 0 {
+                let p0 = dmg.plan_with_images_inline(
+                    None, &instances, size, clear, 1, GlyphAtlas::of(&atlas), [0.0; 2], true, &[], 0, true,
+                );
+                assert_eq!(p0.plan, InlinePlan::All("no previous frame"));
+            }
+            renderer.arm_damage_culled(
+                &gpu.device, &gpu.queue, &instances, &[[0, 0, size.0, size.1]], clear, size, OFFSCREEN_FORMAT, true,
+            );
+            let mut enc = gpu.device.create_command_encoder(&Default::default());
+            assert!(renderer.draw_armed(&mut enc, &view));
+            assert_eq!(renderer.damage_drawn(), Ok(KeptDraw::Whole));
+            renderer.submit(&gpu.queue, enc);
+        }
+        assert!(
+            renderer.lock_damage().retained.is_current(),
+            "{label}: retained frame must be Current after priming",
+        );
+
+        // Frame 2: in-place image update inside the pointwise layer -> plans InlinePlan::Part
+        // clipped to `layer_clip`, executes `KeptDraw::Partial` with `LayerPartialMode::Pointwise`,
+        // updates rendered pixels, and keeps `RetainedState::Current`.
+        px.set(16, 16, solid([0, 255, 0, 255]));
+        assert!(images.try_refresh_shown_in_place().is_some());
+        let dirty = images.dirty_images();
+        assert!(!dirty.as_rects().is_empty(), "{label}: expected dirty atlas rect");
+        renderer.upload_images(&gpu.device, &gpu.queue, &mut images);
+        let p_dirty = dmg.plan_with_images_inline(
+            renderer.last_instances(),
+            &instances,
+            size,
+            clear,
+            1,
+            GlyphAtlas::of(&atlas),
+            [0.0; 2],
+            true,
+            dirty.as_rects(),
+            0,
+            true,
+        );
+        assert_eq!(p_dirty.first_dirty_image, Some(2));
+        let InlinePlan::Part { draw, present } = p_dirty.plan else {
+            panic!("{label}: expected InlinePlan::Part on in-place image update, got {:?}", p_dirty.plan);
+        };
+        assert_eq!(draw.as_slice(), &[[39, 31, 102, 98]]);
+        assert_eq!(present.as_slice(), &[[39, 31, 141, 129]]);
+
+        renderer.set_layer_masks(&masks);
+        renderer.next_instances(3, None, &instances);
+        renderer.prepare_ui(&gpu.device, &gpu.queue, &mut atlas, &instances, size);
+        assert_eq!(
+            renderer.layers.hazards.entries.len(),
+            1,
+            "{label}: expected isolated layer hazard entry",
+        );
+        assert_eq!(
+            renderer.layers.hazards.entries[0].partial_mode,
+            LayerPartialMode::Pointwise,
+            "{label}: layer must be certified LayerPartialMode::Pointwise",
+        );
+        renderer.arm_damage_culled(
+            &gpu.device, &gpu.queue, &instances, draw.as_slice(), clear, size, OFFSCREEN_FORMAT, true,
+        );
+        renderer.note_armed_dirty_image(&instances, p_dirty.first_dirty_image);
+        let mut enc = gpu.device.create_command_encoder(&Default::default());
+        assert!(renderer.draw_armed(&mut enc, &view), "{label}: draw_armed must stay partial");
+        assert_eq!(renderer.damage_drawn(), Ok(KeptDraw::Partial), "{label}: must draw KeptDraw::Partial");
+        readback.copy_from(&mut enc, &tex);
+        renderer.submit(&gpu.queue, enc);
+        assert!(
+            renderer.lock_damage().retained.is_current(),
+            "{label}: RetainedState must stay Current after partial dirty-image draw",
+        );
+        let frame_bytes = readback.read(&gpu.device);
+        let off = ((80 * size.0 + 90) * 4) as usize;
+        let center = [frame_bytes[off], frame_bytes[off + 1], frame_bytes[off + 2], frame_bytes[off + 3]];
+        assert!(
+            center[1] > 200 && center[0] < 20 && center[2] < 20,
+            "{label}: partial draw must update center pixel to green, got {center:?}",
+        );
+
+        // Frame 3: follow-up unchanged frame stays KeptDraw::Partial (zero KeptDraw::Whole
+        // `"kept behind"` catch-up redraw) and preserves `RetainedState::Current`.
+        renderer.upload_images(&gpu.device, &gpu.queue, &mut images);
+        let p_next = dmg.plan_with_images_inline(
+            renderer.last_instances(),
+            &instances,
+            size,
+            clear,
+            1,
+            GlyphAtlas::of(&atlas),
+            [0.0; 2],
+            true,
+            &[],
+            0,
+            true,
+        );
+        let InlinePlan::Part { draw: next_draw, .. } = p_next.plan else {
+            panic!("{label}: follow-up frame must stay InlinePlan::Part, got {:?}", p_next.plan);
+        };
+        renderer.set_layer_masks(&masks);
+        renderer.next_instances(4, None, &instances);
+        renderer.prepare_ui(&gpu.device, &gpu.queue, &mut atlas, &instances, size);
+        renderer.arm_damage_culled(
+            &gpu.device, &gpu.queue, &instances, next_draw.as_slice(), clear, size, OFFSCREEN_FORMAT, true,
+        );
+        let mut enc = gpu.device.create_command_encoder(&Default::default());
+        assert!(renderer.draw_armed(&mut enc, &view), "{label}: follow-up draw_armed must stay partial");
+        assert_eq!(
+            renderer.damage_drawn(),
+            Ok(KeptDraw::Partial),
+            "{label}: follow-up frame must NOT fall back to KeptDraw::Whole (kept behind)",
+        );
+        renderer.submit(&gpu.queue, enc);
+        assert!(
+            renderer.lock_damage().retained.is_current(),
+            "{label}: RetainedState must remain Current on follow-up frame",
+        );
+    }
+}
