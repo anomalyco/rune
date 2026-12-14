@@ -547,6 +547,9 @@ name = "stationary_fold_paint_stability"
 name = "pinned_fold_upper_stability"
 
 [[test]]
+name = "transcript_wheel_fold_tests"
+
+[[test]]
 name = "motion_gate_ci"
 required-features = ["devtools"]
 
