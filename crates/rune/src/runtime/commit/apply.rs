@@ -7,7 +7,8 @@ mod exits;
 mod finalize;
 mod growth;
 pub(in crate::runtime) use growth::nested::{
-    compute_nested_growth_deficit, node_stacks_forward_vertically, node_stacks_vertically,
+    compute_nested_growth_deficit, mark_growth_shifted_siblings, node_stacks_forward_vertically,
+    node_stacks_vertically,
 };
 pub(in crate::runtime::commit) use growth::{resolve_margin_len, resolve_stack_margins};
 mod keep_epoch;
@@ -234,38 +235,9 @@ impl RuntimeCore {
         if first && !tracing && nodes.len() >= 64 {
             self.scene.reserve_resting(nodes.len());
         }
-        // Direct in-flow children of forward-vertical containers following an earlier sibling
-        // subtree with a vertical `.growth(...)` stack receive `cum_dy = -deficit` in
-        // `place_growth_rows`; keep `prop::FRAME.y` instant so `tx.animated()` does not
-        // double-subtract `deficit` against `row_dy`.
-        let mut growth_shifted = Vec::new();
-        if !next_summary.growth.is_empty() && !self.motion.stacks.is_empty() {
-            let mut earliest: Vec<(usize, usize)> = Vec::new();
-            for &gi in &next_summary.growth {
-                if !nodes[gi].in_flow() || !self.motion.stacks.contains_key(&nodes[gi].id) { continue; }
-                let mut child = gi;
-                while let Some(p) = nodes[child].parent() {
-                    let pn = &nodes[p];
-                    if pn.scroll.is_some() || pn.growth.is_some() { break; }
-                    if !pn.virtual_list() && node_stacks_forward_vertically(&taffy, pn) {
-                        if let Some(e) = earliest.iter_mut().find(|(ep, _)| *ep == p) { e.1 = e.1.min(child); }
-                        else { earliest.push((p, child)); }
-                    }
-                    if !pn.in_flow() || (pn.virtual_list() && !self.commit.virtuals.get(pn.path.as_str()).is_some_and(crate::el::virtual_list::VirtualList::uses_growth_rows)) { break; }
-                    child = p;
-                }
-            }
-            if !earliest.is_empty() {
-                growth_shifted.resize(nodes.len(), false);
-                for (p, first_child) in earliest {
-                    let mut ch = first_child + 1;
-                    while ch < nodes.len() && nodes[ch].parent().is_some_and(|par| par >= p) {
-                        if nodes[ch].parent() == Some(p) && nodes[ch].in_flow() { growth_shifted[ch] = true; }
-                        ch += 1;
-                    }
-                }
-            }
-        }
+        let growth_shifted = mark_growth_shifted_siblings(
+            &next_summary.growth, &nodes, &taffy, &self.commit.virtuals, &self.motion, |nid| self.is_exiting(nid),
+        );
         let mut live_row = None;
         let mut i = 0usize;
         while i < nodes.len() {

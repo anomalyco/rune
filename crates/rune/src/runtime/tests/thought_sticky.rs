@@ -375,3 +375,69 @@ fn nested_thought_sticky_retarget_partial_reopen_does_not_keep_stale_section_shr
     assert!(saw_closing, "partial reopening must leave the outer fold shutting");
     assert!(rt.scroll.fold_sections.is_empty());
 }
+
+fn delegated_retarget_sections(s: &RetargetSections, _: &mut Cx<RetargetSections>) -> El {
+    let section = |key: &'static str, header: &'static str, stack_key: &'static str, row_key: &'static str, height: f32| {
+        col().key(key).w_full()
+            .child(el().key(header).w_full().h(28.0).fill(Color::WHITE).sticky_top(0.0))
+            .child(
+                col().key(stack_key).w_full().growth(GrowthSpec::default())
+                    .child(
+                        col().key(row_key).w_full().fold_glide(rune_motion::Spring::new(0.18, 0.0))
+                            .child(col().w_full().h(height).child(el().w_full().h(1500.0))),
+                    ),
+            )
+    };
+    col().key("scroll").size(400.0, 600.0).scroll(ScrollSpec { stick_bottom: true })
+        .child(
+            col().key("stack").w_full().growth(GrowthSpec::default())
+                .child(
+                    col().key("outer-row").w_full().fold_glide(rune_motion::Spring::new(0.18, 0.0))
+                        .child(section("first-section", "first-header", "first-stack", "first-row", s.first))
+                        .child(section("second-section", "second-header", "second-stack", "second-row", s.second)),
+                ),
+        )
+}
+
+#[test]
+fn nested_thought_sticky_delegated_partial_reopen_does_not_keep_stale_section_shrink() {
+    let mut rt = Runtime::new(
+        RetargetSections { first: 500.0, second: 1500.0 },
+        delegated_retarget_sections,
+        (400.0, 600.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    for _ in 0..120 { rt.frame(1.0 / 120.0); }
+    rt.update(|s, _| { s.first = 0.0; s.second = 0.0; });
+    for _ in 0..4 { rt.frame(1.0 / 120.0); }
+    // Restore the first nested section while the second nested fold is still closing under the
+    // delegated outer fold (`delta_d > 0` while `cur_d < -0.5`): the restored section must clear
+    // its stale `fold_sections` loss instead of borrowing the lower section's remaining close.
+    rt.update(|s, _| s.first = 500.0);
+    let mut saw_delegated_closing = false;
+    for frame in 0..120 {
+        rt.frame(1.0 / 120.0);
+        let els = rt.elements();
+        let header = els.iter().find(|e| e.key.as_deref() == Some("first-header")).unwrap();
+        let i = rt.core().node_index(&header.path).unwrap();
+        let p = rt.tree.nodes[i].parent().unwrap();
+        let outer = els.iter().find(|e| e.key.as_deref() == Some("outer-row")).unwrap();
+        let a = rt.core().node_index(&outer.path).unwrap();
+        let outer_target_h = rt.tree.nodes[a].target[3] - rt.tree.nodes[a].target[1];
+        saw_delegated_closing |= !rt.motion.grows[&rt.tree.nodes[a].id].shutting_fold()
+            && rt.paint.row_h_at(a) > outer_target_h + 0.5;
+        let bound = rt.scroll.sticky_frame[p][3].min(rt.scroll.sticky_frame[a][3]);
+        let (sticky, _) = rt.core().sticky_frame_of(i, crate::el::StickyEdge::Top);
+        assert!(
+            sticky[3] <= bound + 0.5,
+            "frame {frame}: restored delegated section borrowed sibling shrink: {} > {bound}",
+            sticky[3],
+        );
+        if bound <= 0.0 {
+            assert!(header.visible[3] < 0.5, "frame {frame}: offscreen restored section must not reappear");
+        }
+    }
+    assert!(saw_delegated_closing, "partial reopening must keep delegated outer closing active");
+    assert!(rt.scroll.fold_sections.is_empty());
+}
