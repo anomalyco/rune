@@ -22,6 +22,8 @@
 mod backend;
 mod focus;
 #[cfg(test)]
+mod hover_tests;
+#[cfg(test)]
 mod key_equiv_tests;
 mod views;
 mod watch;

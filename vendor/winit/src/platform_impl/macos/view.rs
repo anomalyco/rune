@@ -8,7 +8,8 @@ use objc2::runtime::{AnyObject, Sel};
 use objc2::{declare_class, msg_send_id, mutability, sel, ClassType, DeclaredClass};
 use objc2_app_kit::{
     NSApplication, NSCursor, NSEvent, NSEventPhase, NSEventType, NSResponder, NSTextInputClient,
-    NSTextInputContext, NSTrackingRectTag, NSView, NSViewFrameDidChangeNotification,
+    NSTextInputContext, NSTrackingArea, NSTrackingAreaOptions, NSTrackingRectTag, NSView,
+    NSViewFrameDidChangeNotification,
     NSWindowStyleMask,
 };
 use objc2_foundation::{
@@ -1039,6 +1040,20 @@ impl WinitView {
             )
         }
 
+        // Keep delivering `mouseMoved:` to `WinitView` even when a hosted child `NSView`
+        // (for example `WKWebView` or `NSTextField`) becomes the window's first responder and
+        // swallows responder-chain `mouseMoved:` events.
+        let tracking_area = unsafe {
+            NSTrackingArea::initWithRect_options_owner_userInfo(
+                NSTrackingArea::alloc(),
+                NSRect::ZERO,
+                mouse_moved_tracking_options(),
+                Some(&this),
+                None,
+            )
+        };
+        unsafe { this.addTrackingArea(&tracking_area) };
+
         // The input source is not read here: making the view's input context and asking the
         // keyboard's input source took about 8,500 µs of a first window's creation. It is
         // compared only while the IME is enabled (`keyDown:`), and `setMarkedText:` reads it
@@ -1574,6 +1589,12 @@ fn cursor_rect_action(
     Some((CursorRectKind::Custom, rect))
 }
 
+fn mouse_moved_tracking_options() -> NSTrackingAreaOptions {
+    NSTrackingAreaOptions::NSTrackingMouseMoved
+        | NSTrackingAreaOptions::NSTrackingActiveAlways
+        | NSTrackingAreaOptions::NSTrackingInVisibleRect
+}
+
 #[inline]
 fn physical_position_key(position: PhysicalPosition<f64>) -> (u64, u64) {
     (position.x.to_bits(), position.y.to_bits())
@@ -1725,5 +1746,14 @@ mod tests {
         assert!(should_emit_synthetic_mouse_motion(cached, p2));
         // Clearing on cursor enter/exit, frame resize, or backing scale change re-enables emit.
         assert!(should_emit_synthetic_mouse_motion(None, p0));
+    }
+
+    #[test]
+    fn mouse_moved_tracking_options_tracks_visible_rect_always() {
+        let opts = mouse_moved_tracking_options();
+        assert!(opts.contains(NSTrackingAreaOptions::NSTrackingMouseMoved));
+        assert!(opts.contains(NSTrackingAreaOptions::NSTrackingActiveAlways));
+        assert!(opts.contains(NSTrackingAreaOptions::NSTrackingInVisibleRect));
+        assert!(!opts.contains(NSTrackingAreaOptions::NSTrackingActiveWhenFirstResponder));
     }
 }
