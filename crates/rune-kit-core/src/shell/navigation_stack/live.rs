@@ -20,8 +20,10 @@ pub(super) struct FocusSync {
 }
 
 pub(super) struct LiveSlide {
-    pub(super) top_offset: Live<[f32; 2]>,
-    pub(super) underlay_offset: Live<[f32; 2]>,
+    pub(super) pages: RefCell<HashMap<String, Live<[f32; 2]>>>,
+    pub(super) active_slot: RefCell<Option<String>>,
+    pub(super) underlay_slot: RefCell<Option<String>>,
+    pub(super) covered_slots: RefCell<Vec<String>>,
     pub(super) scrim_opacity: Live<f32>,
     pub(super) width: Cell<f32>,
     pub(super) drag_active: Cell<bool>,
@@ -47,8 +49,10 @@ pub(super) struct UnmanagedSwipe {
 impl LiveSlide {
     fn new() -> Self {
         Self {
-            top_offset: Live::new([0.0, 0.0]),
-            underlay_offset: Live::new([0.0, 0.0]),
+            pages: RefCell::new(HashMap::new()),
+            active_slot: RefCell::new(None),
+            underlay_slot: RefCell::new(None),
+            covered_slots: RefCell::new(Vec::new()),
             scrim_opacity: Live::new(0.0),
             width: Cell::new(0.0),
             drag_active: Cell::new(false),
@@ -62,16 +66,110 @@ impl LiveSlide {
         }
     }
 
-    pub(super) fn snap_rest(&self) {
-        self.top_offset.snap([0.0, 0.0]);
-        self.underlay_offset.snap([0.0, 0.0]);
+    pub(super) fn prepare_pages(
+        &self,
+        mounted_keys: &[String],
+        active_key: &str,
+        underlay_key: Option<&str>,
+        covered_keys: &[String],
+    ) {
+        {
+            let mut pages = self.pages.borrow_mut();
+            pages.retain(|k, _| mounted_keys.iter().any(|mk| mk == k));
+            for key in mounted_keys {
+                pages.entry(key.clone()).or_insert_with(|| Live::new([0.0, 0.0]));
+            }
+        }
+        *self.active_slot.borrow_mut() = Some(active_key.to_owned());
+        *self.underlay_slot.borrow_mut() = underlay_key.map(str::to_owned);
+        let mut covered = self.covered_slots.borrow_mut();
+        covered.clear();
+        covered.extend(covered_keys.iter().cloned());
+    }
+
+    pub(super) fn page_live(&self, slot_key: &str) -> Live<[f32; 2]> {
+        if let Some(live) = self.pages.borrow().get(slot_key) {
+            return live.clone();
+        }
+        let created = Live::new([0.0, 0.0]);
+        self.pages.borrow_mut().insert(slot_key.to_owned(), created.clone());
+        created
+    }
+
+    pub(super) fn snap_page(&self, slot_key: &str, x: f32) {
+        if let Some(live) = self.pages.borrow().get(slot_key) {
+            live.snap([x, 0.0]);
+        }
+    }
+
+    pub(super) fn set_page(&self, slot_key: &str, x: f32) {
+        if let Some(live) = self.pages.borrow().get(slot_key) {
+            live.set([x, 0.0]);
+        }
+    }
+
+    pub(super) fn set_page_with_velocity(&self, slot_key: &str, target_x: f32, vel_x: f32) {
+        if let Some(live) = self.pages.borrow().get(slot_key) {
+            set_x_offset(live, target_x, vel_x);
+        }
+    }
+
+    pub(super) fn snap_covered_pages(&self, x: f32) {
+        let covered = self.covered_slots.borrow();
+        let pages = self.pages.borrow();
+        for key in covered.iter() {
+            if let Some(live) = pages.get(key) {
+                live.snap([x, 0.0]);
+            }
+        }
+    }
+
+    pub(super) fn snap_active_to_rest(&self) {
+        let pages = self.pages.borrow();
+        if let Some(k) = self.active_slot.borrow().as_deref()
+            && let Some(live) = pages.get(k)
+        {
+            live.snap([0.0, 0.0]);
+        }
+        if let Some(k) = self.underlay_slot.borrow().as_deref()
+            && let Some(live) = pages.get(k)
+        {
+            live.snap([0.0, 0.0]);
+        }
         self.scrim_opacity.snap(0.0);
     }
 
-    pub(super) fn snap_offsets(&self, o: NavigationOffsets) {
-        self.top_offset.snap([o.top_x, 0.0]);
-        self.underlay_offset.snap([o.underlay_x, 0.0]);
+    pub(super) fn snap_active_pair(&self, o: NavigationOffsets) {
+        let pages = self.pages.borrow();
+        if let Some(k) = self.active_slot.borrow().as_deref()
+            && let Some(live) = pages.get(k)
+        {
+            live.snap([o.top_x, 0.0]);
+        }
+        if let Some(k) = self.underlay_slot.borrow().as_deref()
+            && let Some(live) = pages.get(k)
+        {
+            live.snap([o.underlay_x, 0.0]);
+        }
         self.scrim_opacity.snap(o.scrim_opacity);
+    }
+
+    pub(super) fn set_active_with_velocity(&self, target_x: f32, vel_x: f32) {
+        let pages = self.pages.borrow();
+        if let Some(k) = self.active_slot.borrow().as_deref()
+            && let Some(live) = pages.get(k)
+        {
+            live.set_with_velocity([target_x, 0.0], [vel_x, 0.0]);
+        }
+    }
+
+    pub(super) fn set_underlay(&self, target_x: f32) {
+        let pages = self.pages.borrow();
+        if let Some(k) = self.underlay_slot.borrow().as_deref()
+            && let Some(live) = pages.get(k)
+        {
+            live.set([target_x, 0.0]);
+        }
     }
 }
 
@@ -106,7 +204,7 @@ pub(super) fn build_scrim(key: &str, k: &Kit, slot: &LiveSlide, anim: Anim) -> E
         .a11y_hidden()
 }
 
-pub(super) fn set_x_offset(live: &Live<[f32; 2]>, target_x: f32, vel_x: f32) {
+fn set_x_offset(live: &Live<[f32; 2]>, target_x: f32, vel_x: f32) {
     if vel_x.abs() > 1e-2 {
         live.set_with_velocity([target_x, 0.0], [vel_x, 0.0]);
     } else {
@@ -204,20 +302,20 @@ pub(super) fn apply_swipe_end_effects<Id>(
         match eff {
             NavigationEffect::SwipeCommitted { velocity, .. } => {
                 if snap_immediately {
-                    slot.snap_rest();
+                    slot.snap_active_to_rest();
                 } else {
-                    slot.top_offset.set_with_velocity([dir_sign * width, 0.0], [dir_sign * velocity, 0.0]);
-                    slot.underlay_offset.set([0.0, 0.0]);
+                    slot.set_active_with_velocity(dir_sign * width, dir_sign * velocity);
+                    slot.set_underlay(0.0);
                     slot.scrim_opacity.set(0.0);
                 }
             }
             NavigationEffect::SwipeCancelled { velocity, .. } => {
                 if snap_immediately {
-                    slot.snap_rest();
+                    slot.snap_active_to_rest();
                 } else {
                     let rest = page_offsets(0.0, width, cfg, rtl);
-                    slot.top_offset.set_with_velocity([0.0, 0.0], [dir_sign * velocity, 0.0]);
-                    slot.underlay_offset.set([rest.underlay_x, 0.0]);
+                    slot.set_active_with_velocity(0.0, dir_sign * velocity);
+                    slot.set_underlay(rest.underlay_x);
                     slot.scrim_opacity.set(rest.scrim_opacity);
                 }
             }

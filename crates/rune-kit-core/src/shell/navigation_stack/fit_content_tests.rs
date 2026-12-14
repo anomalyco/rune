@@ -122,7 +122,7 @@ fn fit_content_sizes_to_active_page_and_animates_between_steps() {
         "expected animated height between {expected_step1} and {expected_step2}, got {}",
         mid_grow[3]
     );
-    assert!(rt.presented("fit-nav-underlay-page-confirm").is_some(), "underlay pinned during push");
+    assert!(rt.presented("fit-nav-page-confirm").is_some(), "underlay pinned during push");
     assert!(rt.presented("fit-nav-scrim").is_some(), "scrim pinned during push");
 
     rt.update(|s, tx| {
@@ -152,7 +152,7 @@ fn fit_content_sizes_to_active_page_and_animates_between_steps() {
         "expected animated shrink height between {expected_step1} and {expected_step2}, got {}",
         mid_shrink[3]
     );
-    let (departing_rect, _) = rt.presented("fit-nav-departing-page-form").expect("departing step 2");
+    let (departing_rect, _) = rt.presented("fit-nav-page-form").expect("departing step 2");
     assert!(
         departing_rect[0] > mid_shrink[0] + 1.0,
         "departing layer slides horizontally while pinned: {departing_rect:?} vs {mid_shrink:?}"

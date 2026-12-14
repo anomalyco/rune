@@ -1,0 +1,1 @@
+- Fixed `NavigationStack` resetting scroll position on push and skipping the horizontal return slide on pop by preserving covered stack entries under stable per-slot keys and per-page live offset tracks (#7459).
