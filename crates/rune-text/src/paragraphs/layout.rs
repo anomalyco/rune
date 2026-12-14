@@ -175,11 +175,13 @@ impl TextSystem {
                 } else {
                     span::is_slice_sorted_disjoint(spec.spans)
                 };
-                let want_proof = SpanProof::from_resolved(cached.span_proof.get().is_paint_only(), want_disjoint);
-                if cached.disjoint_spans.get() != want_disjoint || cached.span_proof.get() != want_proof {
-                    cached.update_span_proof_in_place(want_disjoint, want_proof);
+                let want_proof = SpanProof::from_resolved(cached.span_proof.is_paint_only(), want_disjoint);
+                if cached.disjoint_spans == want_disjoint && cached.span_proof == want_proof {
+                    return TextLayout::Paragraphs(cached.clone());
                 }
-                return TextLayout::Paragraphs(cached.clone());
+                let updated = Rc::new(cached.with_span_proof(want_disjoint, want_proof));
+                self.paragraphs.replace_value_shared_paragraphs(&key, updated.clone());
+                return TextLayout::Paragraphs(updated);
             }
             let stale_rc = e.value.clone();
             let was_promoted = e.is_promoted();
@@ -244,8 +246,9 @@ impl TextSystem {
         let built = Rc::new(self.lay_out_paragraphs(spec, effective_proof, input, scale, max_width, align, (whole, key), prev, take_owned_key, prev_poisoned, other.as_deref()));
         if let Some(old_last) = self.last_paragraphs.replace(built.clone())
             && let Ok(old_pl) = Rc::try_unwrap(old_last)
+            && let Ok(v) = Rc::try_unwrap(old_pl.paragraphs)
         {
-            types::recycle_paragraph_vec(old_pl.paragraphs);
+            types::recycle_paragraph_vec(v);
         }
         let cost = built.cache_cost_fast();
         if let Some(k) = built.keyed.as_ref() {
@@ -785,7 +788,7 @@ impl TextSystem {
         });
         let text_indent_px = line_break::indent_px(spec.text_indent, scale);
         let stored_ll: Box<[LineLayout]> = if trimmed_ll.is_empty() { Box::default() } else { trimmed_ll.iter().map(|ll| ll.normalized()).collect() };
-        ParagraphLayout { id: std::cell::Cell::new(id), paragraphs, line_widgets: placed_widgets, width, full_width, height: y as f32, max_width, align, text_indent: spec.text_indent, text_indent_px, hanging_indent: spec.hanging_indent, line_layouts: stored_ll, scale, code_block: spec.code_block, whole, shaped_epoch: std::cell::Cell::new(stamped_epoch), newline, blank_box, disjoint_spans: std::cell::Cell::new(disjoint_spans), span_proof: std::cell::Cell::new(span_proof), keyed, lazy }
+        ParagraphLayout { id, paragraphs: Rc::new(paragraphs), line_widgets: placed_widgets, width, full_width, height: y as f32, max_width, align, text_indent: spec.text_indent, text_indent_px, hanging_indent: spec.hanging_indent, line_layouts: stored_ll, scale, code_block: spec.code_block, whole, shaped_epoch: std::cell::Cell::new(stamped_epoch), newline, blank_box, disjoint_spans, span_proof, keyed, lazy }
     }
 
 }

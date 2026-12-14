@@ -73,7 +73,7 @@ impl TextLayout {
     pub fn span_proof(&self) -> Option<SpanProof> {
         match self {
             TextLayout::Single(_) | TextLayout::Columns(_) | TextLayout::Custom(_) => None,
-            TextLayout::Paragraphs(p) => Some(p.span_proof.get()),
+            TextLayout::Paragraphs(p) => Some(p.span_proof),
         }
     }
 }
@@ -221,8 +221,8 @@ impl ParagraphLayoutId {
 #[derive(Clone)]
 pub struct ParagraphLayout {
     /// Process-monotonic non-zero identity stamped on every built, filled, or re-proven layout.
-    pub(super) id: std::cell::Cell<ParagraphLayoutId>,
-    pub paragraphs: Vec<Paragraph>,
+    pub(super) id: ParagraphLayoutId,
+    pub paragraphs: Rc<Vec<Paragraph>>,
     /// Placed full-width block widgets (`El::line_widget`), empty when none are attached.
     pub line_widgets: Vec<PlacedLineWidget>,
     pub(crate) width: f32,
@@ -251,9 +251,9 @@ pub struct ParagraphLayout {
     /// `[baseline, ascent, descent]` of one line in the base font (device px), for blank lines.
     pub(crate) blank_box: [f32; 3],
     /// Whether `spec.spans` is sorted and non-overlapping, allowing binary-search slicing.
-    pub(crate) disjoint_spans: std::cell::Cell<bool>,
+    pub(crate) disjoint_spans: bool,
     /// Proven layout-impact and disjointness metadata for the `spans` slice this layout resolved.
-    pub(crate) span_proof: std::cell::Cell<SpanProof>,
+    pub(crate) span_proof: SpanProof,
     /// What the next edit's keys start from (`Keyed`): the text and layout spans it laid out,
     /// when it had no pills, boxes, indent or non-paragraph blocks, in the style and starting
     /// direction its keys were made in.
@@ -322,8 +322,8 @@ impl ParagraphLayout {
     /// filled (`fill_paragraphs`), or updated (`with_span_proof`).
     #[inline]
     #[doc(hidden)]
-    pub fn id(&self) -> std::num::NonZeroU64 {
-        self.id.get().get()
+    pub const fn id(&self) -> std::num::NonZeroU64 {
+        self.id.get()
     }
 
     /// Wrap width (device px) this layout was broken at, for single-width ownership transfer.
@@ -336,8 +336,8 @@ impl ParagraphLayout {
 
     /// Proven span classification resolved when this paragraph layout was constructed.
     #[inline]
-    pub fn span_proof(&self) -> SpanProof {
-        self.span_proof.get()
+    pub const fn span_proof(&self) -> SpanProof {
+        self.span_proof
     }
 
     /// Character advances for waiting start-aligned ASCII paragraphs (`a11y::text::lines`).
@@ -371,12 +371,12 @@ impl ParagraphLayout {
     /// Paragraph owning content byte `at` (clamped to the last paragraph when past the end).
     pub(crate) fn piece_at(&self, at: usize) -> Piece<'_> {
         let k = self.paragraphs.partition_point(|q| q.end_byte() < at).min(self.paragraphs.len() - 1);
-        Piece::of_paragraph(k, &self.paragraphs[k], self.disjoint_spans.get(), self.nowrap_rtl_width())
+        Piece::of_paragraph(k, &self.paragraphs[k], self.disjoint_spans, self.nowrap_rtl_width())
     }
 
     /// Paragraphs whose byte range or trailing newline intersects `a..b`.
     pub(crate) fn paragraph_window(&self, a: usize, b: usize) -> impl Iterator<Item = Piece<'_>> {
-        let (from, disjoint, nowrap_w) = (self.paragraphs.partition_point(|q| q.end_byte() < a), self.disjoint_spans.get(), self.nowrap_rtl_width());
+        let (from, disjoint, nowrap_w) = (self.paragraphs.partition_point(|q| q.end_byte() < a), self.disjoint_spans, self.nowrap_rtl_width());
         self.paragraphs[from..].iter().enumerate().take_while(move |(_, q)| q.start_byte() < b).map(move |(i, q)| Piece::of_paragraph(from + i, q, disjoint, nowrap_w))
     }
 
@@ -393,29 +393,18 @@ impl ParagraphLayout {
         let Self { id: _, paragraphs: _, line_widgets, width: _, full_width: _, height: _, shaped_epoch: _, lazy: _, max_width, align, text_indent, text_indent_px, hanging_indent, line_layouts, scale, code_block, whole, newline, blank_box, disjoint_spans, span_proof, keyed } = self;
         let mut next_keyed = keyed.clone();
         if let Some(k) = next_keyed.as_mut() { k.set_metrics(width_top2, full_width_top2, exact_int_y); k.unclean_shaped = k.unclean_shaped.saturating_add(unclean_added); }
-        Self { id: std::cell::Cell::new(id), paragraphs, line_widgets: line_widgets.clone(), width: width_top2.max, full_width: full_width_top2.max, height, shaped_epoch: std::cell::Cell::new(shaped_epoch), lazy, max_width: *max_width, align: *align, text_indent: *text_indent, text_indent_px: *text_indent_px, hanging_indent: *hanging_indent, line_layouts: line_layouts.clone(), scale: *scale, code_block: *code_block, whole: *whole, newline: *newline, blank_box: *blank_box, disjoint_spans: disjoint_spans.clone(), span_proof: span_proof.clone(), keyed: next_keyed }
+        Self { id, paragraphs: Rc::new(paragraphs), line_widgets: line_widgets.clone(), width: width_top2.max, full_width: full_width_top2.max, height, shaped_epoch: std::cell::Cell::new(shaped_epoch), lazy, max_width: *max_width, align: *align, text_indent: *text_indent, text_indent_px: *text_indent_px, hanging_indent: *hanging_indent, line_layouts: line_layouts.clone(), scale: *scale, code_block: *code_block, whole: *whole, newline: *newline, blank_box: *blank_box, disjoint_spans: *disjoint_spans, span_proof: *span_proof, keyed: next_keyed }
     }
 
-    #[inline]
-    pub(crate) fn tracked_bytes(&self) -> u32 {
-        self.keyed.as_ref().map_or(0, |k| k.tracked_bytes.get())
+    /// O(1) header clone updating `disjoint_spans` / `span_proof` with a fresh id while sharing
+    /// `paragraphs` via `Rc::clone` so existing snapshots stay immutable.
+    pub(super) fn with_span_proof(&self, disjoint_spans: bool, span_proof: SpanProof) -> Self {
+        let Self { id: _, paragraphs, line_widgets, width, full_width, height, max_width, align, text_indent, text_indent_px, hanging_indent, line_layouts, scale, code_block, whole, shaped_epoch, newline, blank_box, disjoint_spans: _, span_proof: _, keyed, lazy } = self;
+        Self { id: ParagraphLayoutId::next(), paragraphs: Rc::clone(paragraphs), line_widgets: line_widgets.clone(), width: *width, full_width: *full_width, height: *height, max_width: *max_width, align: *align, text_indent: *text_indent, text_indent_px: *text_indent_px, hanging_indent: *hanging_indent, line_layouts: line_layouts.clone(), scale: *scale, code_block: *code_block, whole: *whole, shaped_epoch: shaped_epoch.clone(), newline: *newline, blank_box: *blank_box, disjoint_spans, span_proof, keyed: keyed.clone(), lazy: lazy.clone() }
     }
 
-    #[inline]
-    pub(crate) fn set_tracked_bytes(&self, bytes: u32) {
-        if let Some(k) = self.keyed.as_ref() {
-            k.tracked_bytes.set(bytes);
-        }
-    }
-
-    #[inline]
-    pub(super) fn update_span_proof_in_place(&self, disjoint_spans: bool, span_proof: SpanProof) -> ParagraphLayoutId {
-        let new_id = ParagraphLayoutId::next();
-        self.id.set(new_id);
-        self.disjoint_spans.set(disjoint_spans);
-        self.span_proof.set(span_proof);
-        new_id
-    }
+    #[inline] pub(crate) fn tracked_bytes(&self) -> u32 { self.keyed.as_ref().map_or(0, |k| k.tracked_bytes.get()) }
+    #[inline] pub(crate) fn set_tracked_bytes(&self, bytes: u32) { if let Some(k) = self.keyed.as_ref() { k.tracked_bytes.set(bytes); } }
 
     #[inline]
     pub(super) fn cache_cost_from_stats(para_len: usize, shaped_bytes: usize, shaped_count: usize) -> usize {
@@ -424,7 +413,7 @@ impl ParagraphLayout {
 
     /// O(1) cache cost when `self.lazy` tracks exact `cost_stats` for `self.id`.
     pub(super) fn cache_cost_fast(&self) -> usize {
-        if let Some(lazy) = self.lazy.as_deref() && lazy.cost_stats.0 == self.id.get() {
+        if let Some(lazy) = self.lazy.as_deref() && lazy.cost_stats.0 == self.id {
             let cost = Self::cache_cost_from_stats(self.paragraphs.len(), lazy.cost_stats.1, lazy.cost_stats.2);
             #[cfg(debug_assertions)]
             if self.paragraphs.len() <= 1024 { debug_assert_eq!(cost, self.cache_cost()); }
@@ -439,7 +428,7 @@ impl ParagraphLayout {
         let (mut seen_buf, mut seen_len) = ([0usize; 4], 0usize);
         let mut seen_overflow: Option<rustc_hash::FxHashSet<usize>> = None;
         let (mut bytes, mut n, mut extra_bytes) = (0usize, 0usize, 0usize);
-        for p in &self.paragraphs {
+        for p in self.paragraphs.iter() {
             extra_bytes += p.extra_bytes();
             if !p.is_shaped() { continue; }
             bytes += p.end_byte() - p.start_byte();
@@ -704,7 +693,7 @@ impl TextFlow<'_> {
     /// Proven span classification when backed by a [`ParagraphLayout`].
     pub fn span_proof(self) -> Option<SpanProof> {
         match self {
-            TextFlow::Paragraphs(p) => Some(p.span_proof.get()),
+            TextFlow::Paragraphs(p) => Some(p.span_proof),
             TextFlow::Single(_) | TextFlow::Columns(_) | TextFlow::Custom(_) => None,
         }
     }

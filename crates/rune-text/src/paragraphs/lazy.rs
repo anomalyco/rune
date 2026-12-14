@@ -331,9 +331,9 @@ impl TextSystem {
         }
         let mut lazy = laid.lazy.clone()?;
         let cache_key = lazy.cache_key;
-        let mut paragraphs = laid.paragraphs.clone();
+        let mut paragraphs = (*laid.paragraphs).clone();
         let meta = FillMeta {
-            old_id: laid.id.get(),
+            old_id: laid.id,
             old_height: laid.height,
             max_width: laid.max_width,
             align: laid.align,
@@ -426,7 +426,7 @@ impl TextSystem {
         let pl = Rc::get_mut(laid).expect("verified sole Rc owner");
         let mut lazy = pl.lazy.take().expect("checked lazy present");
         let meta = FillMeta {
-            old_id: pl.id.get(),
+            old_id: pl.id,
             old_height: pl.height,
             max_width: pl.max_width,
             align: pl.align,
@@ -437,9 +437,9 @@ impl TextSystem {
             prev_metrics: pl.keyed.as_ref().map(|k| (k.width_top2, k.full_width_top2, k.exact_int_y)),
             primary_face: pl.keyed.as_ref().and_then(|k| k.primary_face),
         };
-        let out = self.fill_paragraphs_core(&mut pl.paragraphs, &lazy, meta, budget, rows, reach);
+        let out = self.fill_paragraphs_core(Rc::make_mut(&mut pl.paragraphs), &lazy, meta, budget, rows, reach);
         let new_id = types::ParagraphLayoutId::next();
-        pl.id.set(new_id);
+        pl.id = new_id;
         pl.width = out.width_top2.max;
         pl.full_width = out.full_width_top2.max;
         pl.height = out.height;

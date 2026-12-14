@@ -237,7 +237,7 @@ impl TextSystem {
             .count();
 
         let epoch_start = self.shaped_epoch;
-        let prev_id = prev_ref.id.get();
+        let prev_id = prev_ref.id;
         let prev_height = prev_ref.height;
         let prev_text_indent_px = prev_ref.text_indent_px;
         let prev_newline = prev_ref.newline;
@@ -438,12 +438,16 @@ impl TextSystem {
         };
 
         let tail_new_start = head_len + dirty_len;
-        let (mut paragraphs, tail_count, mut prev_lazy_rc) = if let Some(mut pl) = owned_pl {
-            let tail_count = pl.paragraphs.len() - tail_start;
+        let (mut paragraphs, tail_count, mut prev_lazy_rc) = if let Some(pl) = owned_pl {
+            let mut vec = match Rc::try_unwrap(pl.paragraphs) {
+                Ok(v) => v,
+                Err(rc) => (*rc).clone(),
+            };
+            let tail_count = vec.len() - tail_start;
             let sup_end = old_mid_len.saturating_sub(after_mid);
             if dirty_len == old_mid_len {
                 for (idx, new_p) in new_mid.drain(..).enumerate() {
-                    let old_p = std::mem::replace(&mut pl.paragraphs[head_len + idx], new_p);
+                    let old_p = std::mem::replace(&mut vec[head_len + idx], new_p);
                     if idx >= before_mid && idx < sup_end {
                         if old_p.start < old_p.end {
                             self.glyph_cache.retire_superseded(&old_p.layout);
@@ -452,7 +456,7 @@ impl TextSystem {
                     }
                 }
             } else {
-                for (idx, old_p) in pl.paragraphs.splice(head_len..tail_start, new_mid.drain(..)).enumerate() {
+                for (idx, old_p) in vec.splice(head_len..tail_start, new_mid.drain(..)).enumerate() {
                     if idx >= before_mid && idx < sup_end {
                         if old_p.start < old_p.end {
                             self.glyph_cache.retire_superseded(&old_p.layout);
@@ -461,7 +465,7 @@ impl TextSystem {
                     }
                 }
             }
-            (pl.paragraphs, tail_count, pl.lazy)
+            (vec, tail_count, pl.lazy)
         } else {
             let prev_ref = prev.as_deref().expect("prev still present on borrowed path");
             let ps = &prev_ref.paragraphs;
@@ -576,8 +580,8 @@ impl TextSystem {
             lz
         });
         SpliceOutcome::Spliced(ParagraphLayout {
-            id: std::cell::Cell::new(new_id),
-            paragraphs,
+            id: new_id,
+            paragraphs: Rc::new(paragraphs),
             line_widgets: Vec::new(),
             width,
             full_width,
@@ -594,8 +598,8 @@ impl TextSystem {
             shaped_epoch: std::cell::Cell::new(stamped_epoch),
             newline: prev_newline,
             blank_box: prev_blank_box,
-            disjoint_spans: std::cell::Cell::new(disjoint_spans),
-            span_proof: std::cell::Cell::new(span_proof),
+            disjoint_spans,
+            span_proof,
             keyed: Some(keyed),
             lazy: next_lazy,
         })

@@ -305,7 +305,7 @@ impl TextFlow<'_> {
                     if !q.is_shaped() || q.start == q.end {
                         return (q.y, q.y + q.height);
                     }
-                    let piece = Piece::of_paragraph(k, q, pl.disjoint_spans.get(), pl.nowrap_rtl_width());
+                    let piece = Piece::of_paragraph(k, q, pl.disjoint_spans, pl.nowrap_rtl_width());
                     let Some((sa, sb)) = piece.clip(start, end) else {
                         return (q.y, q.y + q.height);
                     };

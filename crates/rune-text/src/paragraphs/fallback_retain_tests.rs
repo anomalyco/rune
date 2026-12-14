@@ -585,9 +585,9 @@ fn layout_tracker_stays_zero_balanced_across_promotion_refresh_and_rest() {
     let style = TextStyle::new(14.0, 400.0);
     let max_w = Some(240.0);
 
-    // Tier 1 sole-owner promotion + externally-shared snapshot promotion.
+    // Tier 1 sole-owner promotion + externally-shared snapshot promotion (including shared blanks).
     let clean_doc: String = (0..40)
-        .map(|i| format!("Tracker clean line {i:02}: wrapping prose for sole-owner and shared promotion"))
+        .map(|i| if i % 8 == 3 { String::new() } else { format!("Tracker clean line {i:02}: wrapping prose for sole-owner and shared promotion") })
         .collect::<Vec<_>>()
         .join("\n");
     let clean0 = ts.layout_text_owned(
@@ -646,10 +646,11 @@ fn layout_tracker_stays_zero_balanced_across_promotion_refresh_and_rest() {
         active_after_build,
         "repeated Tier 1 promotions must keep tracked_active_bytes invariant"
     );
-    // Evict from `self.paragraphs` and promote from `prev` (uncached O(1) whole-tracked re-insert).
+    // Evict from `self.paragraphs` and promote from `prev` (single detached record -> O(1) re-insert).
     drop(snapshot);
     ts.paragraphs.clear();
     assert_eq!(ts.paragraphs.tracked_active_bytes(), 0);
+    assert_eq!(ts.paragraphs.detached_count(), 1, "standalone evicted layout must fold into 1 detached record");
     assert_eq!(ts.paragraphs.detached_bytes(), active_after_build);
     ts.invalidate_for_system_fallback();
     let clean3 = ts.layout_text_owned(
@@ -668,13 +669,49 @@ fn layout_tracker_stays_zero_balanced_across_promotion_refresh_and_rest() {
     assert_eq!(
         ts.paragraphs.tracked_active_bytes(),
         active_after_build,
-        "uncached Tier 1 reinsertion must restore exact full active gauge bytes"
+        "uncached Tier 1 reinsertion must restore exact deduplicated active gauge bytes (including shared blanks)"
     );
-    assert_eq!(
-        ts.paragraphs.detached_bytes(),
-        0,
-        "uncached Tier 1 reinsertion must clear stale detached bytes"
+    assert_eq!(ts.paragraphs.detached_count(), 0);
+    assert_eq!(ts.paragraphs.detached_bytes(), 0);
+
+    // Shared snapshot with overlapping paint-only spans stays immutable when promoted with disjoint
+    // spans, while sharing the exact same `Rc<Vec<Paragraph>>` in O(1).
+    let overlap_spans = [
+        Span::new(0, 12).color(rune_core::color::Color { r: 1.0, g: 0.2, b: 0.2, a: 1.0 }),
+        Span::new(4, 16).color(rune_core::color::Color { r: 0.2, g: 0.8, b: 0.2, a: 1.0 }),
+    ];
+    let snap_overlap = ts.layout_text(
+        &editor_input(&clean_doc, &overlap_spans, style),
+        true,
+        1.0,
+        max_w,
+        Alignment::Start,
+        None,
     );
+    let snap_overlap_pl = as_paragraphs(&snap_overlap).clone();
+    assert!(!snap_overlap_pl.disjoint_spans);
+    let snap_overlap_id = snap_overlap_pl.id();
+    ts.invalidate_for_system_fallback();
+    let promoted_disjoint = ts.layout_text(
+        &editor_input(&clean_doc, &[], style),
+        true,
+        1.0,
+        max_w,
+        Alignment::Start,
+        None,
+    );
+    let promoted_disjoint_pl = as_paragraphs(&promoted_disjoint);
+    assert!(promoted_disjoint_pl.disjoint_spans);
+    assert!(!snap_overlap_pl.disjoint_spans, "shared older snapshot must keep disjoint_spans=false");
+    assert_eq!(snap_overlap_pl.id(), snap_overlap_id, "shared older snapshot id must stay immutable");
+    assert_ne!(promoted_disjoint_pl.id(), snap_overlap_id);
+    assert!(
+        Rc::ptr_eq(&snap_overlap_pl.paragraphs, &promoted_disjoint_pl.paragraphs),
+        "O(1) with_span_proof must share Rc<Vec<Paragraph>> without cloning Vec<Paragraph>"
+    );
+    drop(snap_overlap);
+    drop(snap_overlap_pl);
+    drop(promoted_disjoint);
     drop(clean3);
 
     // Tier 2 partial refresh with superseded `.notdef` layout recycling.

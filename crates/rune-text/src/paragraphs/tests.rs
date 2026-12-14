@@ -166,7 +166,7 @@ fn as_paragraphs(tl: &TextLayout) -> &Rc<ParagraphLayout> {
 
 fn assert_waiting_runs_span_free(pl: &ParagraphLayout, spans: &[Span]) {
     let layout_spans: Vec<&Span> = span::layout_spans(spans).collect();
-    for p in &pl.paragraphs {
+    for p in pl.paragraphs.iter() {
         if !p.is_shaped() {
             assert!(
                 !layout_spans.iter().any(|s| (s.start as usize) < p.end_byte() && p.start_byte() < s.end as usize && {
@@ -743,11 +743,11 @@ fn fill_paragraphs_preserves_text_indent_and_applies_to_first_paragraph() {
 
     let indent_pt = 24.0;
     let indent_px = line_break::indent_px(indent_pt, scale);
-    let mut indented_paras = pl0.paragraphs.clone();
+    let mut indented_paras = (*pl0.paragraphs).clone();
     indented_paras[0].set_shaped(false);
     let indented_waiting = ParagraphLayout {
-        id: std::cell::Cell::new(types::ParagraphLayoutId::next()),
-        paragraphs: indented_paras,
+        id: types::ParagraphLayoutId::next(),
+        paragraphs: Rc::new(indented_paras),
         line_widgets: Vec::new(),
         width: pl0.width,
         full_width: pl0.full_width,
@@ -764,8 +764,8 @@ fn fill_paragraphs_preserves_text_indent_and_applies_to_first_paragraph() {
         shaped_epoch: pl0.shaped_epoch.clone(),
         newline: pl0.newline,
         blank_box: pl0.blank_box,
-        disjoint_spans: pl0.disjoint_spans.clone(),
-        span_proof: pl0.span_proof.clone(),
+        disjoint_spans: pl0.disjoint_spans,
+        span_proof: pl0.span_proof,
         keyed: pl0.keyed.clone(),
         lazy: pl0.lazy.clone(),
     };

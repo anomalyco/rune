@@ -116,7 +116,7 @@ impl<'a> TextFlow<'a> {
                 let from = p.paragraphs.partition_point(|q| q.y + q.height < top);
                 let mut paragraphs = p.paragraphs.iter().enumerate();
                 if from > 0 { paragraphs.nth(from - 1); }
-                Pieces { whole: None, paragraphs, columns: None, disjoint_spans: p.disjoint_spans.get(), nowrap_width: p.nowrap_rtl_width(), top, bottom }
+                Pieces { whole: None, paragraphs, columns: None, disjoint_spans: p.disjoint_spans, nowrap_width: p.nowrap_rtl_width(), top, bottom }
             }
         }
     }
@@ -156,7 +156,7 @@ impl<'a> TextFlow<'a> {
                         k -= 1;
                     }
                 }
-                Piece::of_paragraph(k, &p.paragraphs[k], p.disjoint_spans.get(), p.nowrap_rtl_width())
+                Piece::of_paragraph(k, &p.paragraphs[k], p.disjoint_spans, p.nowrap_rtl_width())
             }
         }
     }
@@ -374,7 +374,7 @@ impl<'a> TextFlow<'a> {
             false if p.index > 0 => (p.index - 1, pl.paragraphs[p.index - 1].layout.len().max(1) - 1),
             false => return (!strict).then_some((0, parley::layout::Affinity::Downstream, x)),
         };
-        let t = Piece::of_paragraph(k, &pl.paragraphs[k], pl.disjoint_spans.get(), pl.nowrap_rtl_width());
+        let t = Piece::of_paragraph(k, &pl.paragraphs[k], pl.disjoint_spans, pl.nowrap_rtl_width());
         let hit = if t.is_blank() { None } else { cursor::hit_line_middle(t.layout, line, x - t.x) };
         let Some(hit) = hit else {
             return Some((t.start, parley::layout::Affinity::Downstream, x));
@@ -418,7 +418,7 @@ impl<'a> TextFlow<'a> {
             TextFlow::Paragraphs(pl) => {
                 if pl.paragraphs.is_empty() { return (0, parley::layout::Affinity::Downstream); }
                 let k = if first { 0 } else { pl.paragraphs.len() - 1 };
-                let t = Piece::of_paragraph(k, &pl.paragraphs[k], pl.disjoint_spans.get(), pl.nowrap_rtl_width());
+                let t = Piece::of_paragraph(k, &pl.paragraphs[k], pl.disjoint_spans, pl.nowrap_rtl_width());
                 if t.is_blank() || t.layout.is_empty() {
                     return (t.start, parley::layout::Affinity::Downstream);
                 }
