@@ -256,9 +256,7 @@ impl RuntimeCore {
         let n = &self.tree.nodes[i];
         if n.is_secure() { return None; }
         if let Some(inp) = n.input.as_deref() {
-            let laid = n.text_layout()?;
-            let [tx, ty] = self.input_text_point(i, x, y)?;
-            return Some(input_click::hit(&inp.edit, laid.view(), tx, ty, self.env.scale, inp.single_line).caret);
+            return self.input_hit_at(i, &inp.edit, x, y, inp.single_line).map(|h| h.caret);
         }
         self.text_index_at(i, x, y)
     }

@@ -38,6 +38,12 @@ fn layer_core() -> Option<(Retained<AnyObject>, Box<super::LayerHostCore>, (f32,
     Some((layer, core, size, scale, now))
 }
 
+/// Polls Metal work to completion before presenting so tight test loops avoid non-blocking timeout.
+fn draw_frame<S: 'static>(host: &mut LayerHost<S>) -> super::EmbedFrame {
+    let _ = host.core.gpu.device.poll(wgpu::PollType::wait_indefinitely());
+    host.frame()
+}
+
 #[test]
 fn layer_host_keeps_srgb_blending_by_default() {
     let Some((layer, mut core, size, scale, now)) = layer_core() else { return };
@@ -232,12 +238,12 @@ fn layer_host_preserves_framebuffer_only_and_upgrades_lazily_for_backdrop_blur()
         host.core.surface.as_ref().expect("attached").config.usage,
         wgpu::TextureUsages::RENDER_ATTACHMENT,
     );
-    assert!(host.frame().drew);
+    assert!(draw_frame(&mut host).drew);
     assert!(framebuffer_only(), "plain frame should keep framebufferOnly = YES");
 
     // Turning on backdrop_blur upgrades lazily inside the same frame without dropping it.
     host.runtime_mut().update(|blur, _| *blur = true);
-    assert!(host.frame().drew, "frame introducing backdrop_blur must still present");
+    assert!(draw_frame(&mut host).drew, "frame introducing backdrop_blur must still present");
     let attached = host.core.surface.as_ref().expect("attached");
     let caps_usages = attached.surface.get_capabilities(&host.core.gpu.adapter).usages;
     assert_eq!(
@@ -251,10 +257,10 @@ fn layer_host_preserves_framebuffer_only_and_upgrades_lazily_for_backdrop_blur()
     // Turning backdrop_blur off holds COPY_SRC through cooldown, then restores framebufferOnly = YES.
     host.runtime_mut().update(|blur, _| *blur = false);
     for _ in 0..crate::window::COPY_SRC_IDLE_FRAMES {
-        assert!(host.frame().drew);
+        assert!(draw_frame(&mut host).drew);
         assert!(!framebuffer_only(), "cooldown prevents immediate drawable pool thrash");
     }
-    assert!(host.frame().drew);
+    assert!(draw_frame(&mut host).drew);
     assert_eq!(
         host.core.surface.as_ref().expect("attached").config.usage,
         wgpu::TextureUsages::RENDER_ATTACHMENT,
@@ -327,12 +333,12 @@ fn layer_host_partial_redraw_preserves_framebuffer_only_and_resets_on_lifecycle(
             s.caret_on = !s.caret_on;
             tx.instant();
         });
-        assert!(host.frame().drew);
+        assert!(draw_frame(host).drew);
         host.core.damage.last_drawn()
     };
 
     // Frame 1 whole, Frame 2 prime Whole, Frame 3 catch-up Whole, Frame 4 Partial — all with framebufferOnly = YES.
-    assert!(host.frame().drew);
+    assert!(draw_frame(&mut host).drew);
     assert_eq!(host.core.damage.last_drawn(), Some(Err("not armed")));
     assert!(fb_only(&layer1));
     assert_eq!(toggle(&mut host), Some(Ok(KeptDraw::Whole)));
@@ -392,7 +398,7 @@ fn layer_host_partial_redraw_preserves_framebuffer_only_and_resets_on_lifecycle(
         s.blur = true;
         tx.instant();
     });
-    assert!(host.frame().drew);
+    assert!(draw_frame(&mut host).drew);
     assert_eq!(host.core.damage.last_drawn(), Some(Err("not armed")));
     assert!(!fb_only(&layer2));
     assert_eq!(toggle(&mut host), Some(Ok(KeptDraw::Whole)));
@@ -553,26 +559,26 @@ fn layer_host_transparent_panel_preserves_alpha_across_resize_reattach_and_non_l
     assert_transparent(&host, &layer1, "initial");
     // Requesting LCD subpixel smoothing on a transparent LayerHost must keep grayscale text.
     host.runtime_mut().set_font_smoothing(FontSmoothing::WindfoilRgb);
-    assert!(host.frame().drew);
+    assert!(draw_frame(&mut host).drew);
     assert_transparent(&host, &layer1, "after first frame + WindfoilRgb");
 
     // Resize & scale change preserve transparent alpha mode and CAMetalLayer.isOpaque = NO.
     host.resize((160.0, 100.0), 2.0);
-    assert!(host.frame().drew);
+    assert!(draw_frame(&mut host).drew);
     assert_transparent(&host, &layer1, "after resize");
 
     host.resize((160.0, 100.0), 1.0);
-    assert!(host.frame().drew);
+    assert!(draw_frame(&mut host).drew);
     assert_transparent(&host, &layer1, "after scale change");
 
     // Blend-mode switch preserves transparent alpha mode and CAMetalLayer.isOpaque = NO.
     host.runtime_mut().set_srgb_blend(false);
-    assert!(host.frame().drew);
+    assert!(draw_frame(&mut host).drew);
     assert_transparent(&host, &layer1, "after linear reblend");
 
     // Lazy COPY_SRC upgrade for backdrop_blur preserves transparent alpha mode and isOpaque = NO.
     host.runtime_mut().update(|blur, _| *blur = true);
-    assert!(host.frame().drew);
+    assert!(draw_frame(&mut host).drew);
     assert_transparent(&host, &layer1, "after COPY_SRC upgrade");
 
     // Detach and reattach onto a fresh opaque CAMetalLayer preserves transparency on layer2.
@@ -588,7 +594,7 @@ fn layer_host_transparent_panel_preserves_alpha_across_resize_reattach_and_non_l
         )
         .expect("reattach transparent CAMetalLayer");
     }
-    assert!(host.frame().drew);
+    assert!(draw_frame(&mut host).drew);
     assert_transparent(&host, &layer2, "after detach/reattach");
 
     drop(host);

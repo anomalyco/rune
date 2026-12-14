@@ -547,9 +547,20 @@ fn resizes_content_keyboard_open_and_shrink_request_caret_follow_and_reveal_fiel
     assert!(!opened.has_visual_band);
     rt.frame(1.0 / 60.0);
     let y_after_open = rt.scroll_offset_f64("vp").unwrap().1;
+    let caret_open = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("lower"))
+        .and_then(|e| e.caret)
+        .expect("focused lower field caret rect after keyboard open");
+    assert!(caret_open[3] >= 14.0, "caret height must be non-trivial, got {caret_open:?}");
     assert!(
-        y_after_open > 80.0,
-        "focused lower field must scroll into view above 460 pt viewport, got y={y_after_open}"
+        caret_open[1] >= 0.0 && caret_open[1] + caret_open[3] <= 460.5,
+        "focused lower field caret {caret_open:?} must sit strictly inside 460 pt viewport above keyboard (y={y_after_open})"
+    );
+    assert!(
+        y_after_open >= f64::from(500.0 + caret_open[3] - 460.0) - 0.5,
+        "focused lower field caret must scroll to reveal its bottom above 460 pt viewport, got y={y_after_open} for caret={caret_open:?}"
     );
 
     // Emoji panel grows the `resizes-content` keyboard further (460 -> 410): must follow caret again.
@@ -562,6 +573,16 @@ fn resizes_content_keyboard_open_and_shrink_request_caret_follow_and_reveal_fiel
     assert!(emoji.caret_follow, "further resizes-content shrink must request caret_follow");
     rt.frame(1.0 / 60.0);
     let y_after_emoji = rt.scroll_offset_f64("vp").unwrap().1;
+    let caret_emoji = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("lower"))
+        .and_then(|e| e.caret)
+        .expect("focused lower field caret rect after emoji shrink");
+    assert!(
+        caret_emoji[1] >= 0.0 && caret_emoji[1] + caret_emoji[3] <= 410.5,
+        "focused lower field caret {caret_emoji:?} must sit strictly inside 410 pt viewport after emoji shrink (y={y_after_emoji})"
+    );
     assert!(
         y_after_emoji > y_after_open + 30.0,
         "emoji panel shrink must scroll caret further into view: {y_after_open} -> {y_after_emoji}"

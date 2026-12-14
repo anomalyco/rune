@@ -907,8 +907,9 @@ fn declined_raw_on_touch_second_finger_at_hold_deadline_cancels_menu_while_claim
     assert!(rt.pointer.touch.hold_deadline().is_some());
 
     // Finger 2 lands on declining on_touch pad (queued in frame.queue); next frame crosses LONG_PRESS.
+    rt.frame(0.49);
     rt.touch(2, TouchPhase::Started, 80.0, 120.0, 0.49);
-    rt.frame(LONG_PRESS + 0.05);
+    rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.secondary, 0, "declined raw second finger must cancel pending hold before menu fires");
     assert_eq!(rt.state.taps, 0);
     assert_eq!(rt.state.pressing, [true, false]);
@@ -935,8 +936,9 @@ fn declined_raw_on_touch_second_finger_at_hold_deadline_cancels_menu_while_claim
     rt_claim.frame(0.0);
     rt_claim.touch(1, TouchPhase::Started, 80.0, 40.0, 0.0);
     rt_claim.frame(0.0);
+    rt_claim.frame(0.49);
     rt_claim.touch(2, TouchPhase::Started, 80.0, 120.0, 0.49);
-    rt_claim.frame(LONG_PRESS + 0.05);
+    rt_claim.frame(1.0 / 60.0);
     assert_eq!(rt_claim.state.secondary, 1, "claimed raw on_touch finger must not block unrelated long-press");
     assert!(rt_claim.core().touch_in_menu());
     rt_claim.touch(1, TouchPhase::Ended, 80.0, 40.0, 0.6);

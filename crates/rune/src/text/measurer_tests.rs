@@ -263,6 +263,7 @@ fn custom_measurer_text_edit_click_drag_keys_scroll_placeholder_and_preedit() {
         Env::new(true, 1.0),
         ts,
     );
+    rt.set_key_platform(crate::KeyPlatform::Linux);
     rt.frame(0.0);
     assert_eq!(rt.text.shaped, 0, "placeholder and fields must invoke zero Parley shaping");
 
@@ -400,6 +401,8 @@ fn custom_measurer_fallback_secure_masking_and_text_geometry_precedence() {
     rt_c.pointer_up(gr[0] + 45.0, gr[1] + 15.0);
     rt_c.frame(1.0 / 60.0);
     assert_eq!(rt_c.state.app_drawn.focus, 1);
+    let caret = rt_c.core().edit.caret_rect().expect("focused text_geometry caret rect");
+    assert!((caret[0] - (gr[0] + 50.0)).abs() <= 2.0, "expected 50pt caret from text_geometry, got {caret:?}");
 }
 
 #[test]

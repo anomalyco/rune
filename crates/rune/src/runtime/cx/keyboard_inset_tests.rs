@@ -122,6 +122,7 @@ fn animated_keyboard_inset_progresses_smoothly_along_uikit_curve_without_jumping
         s.seen.borrow_mut().push((kb, target, vis));
         col().size(393.0, 852.0).child(
             el().key("composer")
+                .instant_changes()
                 .w(393.0)
                 .h(48.0)
                 .absolute(0.0, (852.0 - 48.0 - kb).max(0.0)),

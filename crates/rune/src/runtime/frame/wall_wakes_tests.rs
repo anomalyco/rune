@@ -423,15 +423,15 @@ fn wants_clock_watch_tracks_cx_clock_generation_across_memo_relayout_retained_an
         |s: &MemoState, cx: &mut Cx<MemoState>| {
             s.views.set(s.views.get() + 1);
             match s.mode {
-                0 => text(format!("off:{}", s.unrelated)).key("body"),
-                1 => text(format!("direct:{}:{}", cx.clock_generation(), s.unrelated)).key("body"),
+                0 => text(format!("off:{}", s.unrelated)).key("body").transition(crate::Transition::none()),
+                1 => text(format!("direct:{}:{}", cx.clock_generation(), s.unrelated)).key("body").transition(crate::Transition::none()),
                 _ => col()
                     .w_full()
                     .h_full()
                     .child(text(format!("u:{}", s.unrelated)).key("u"))
                     .child(memo("clock-memo", 0u8, || {
                         s.memo_builds.set(s.memo_builds.get() + 1);
-                        text(format!("gen:{}", cx.clock_generation())).key("m")
+                        text(format!("gen:{}", cx.clock_generation()))
                     })),
             }
         },

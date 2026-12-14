@@ -494,10 +494,9 @@ impl RuntimeCore {
     fn on_misspelled_word(&self, path: &str) -> bool {
         let Some(i) = self.live(path) else { return false };
         let n = &self.tree.nodes[i];
-        let (Some(input), Some((x, y)), Some(layout)) = (n.input.as_deref(), self.pointer.pos, n.text_layout()) else { return false };
+        let (Some(input), Some((x, y))) = (n.input.as_deref(), self.pointer.pos) else { return false };
         if !input.spellcheck || input.edit.is_secure() || self.tree.node_is_secure(i) || self.is_node_read_only(i) { return false; }
-        let Some([tx, ty]) = self.input_text_point(i, x, y) else { return false };
-        let caret = super::input_click::hit(&input.edit, layout.view(), tx, ty, self.env.scale, input.single_line).caret;
+        let Some(caret) = self.input_hit_at(i, &input.edit, x, y, input.single_line).map(|h| h.caret) else { return false };
         crate::spell::misspelled_at(&input.edit.text, caret)
             .is_some_and(|(a, b)| !input.is_spellcheck_skipped(a, b))
     }

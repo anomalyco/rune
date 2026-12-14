@@ -583,6 +583,9 @@ fn in_canvas_secondary_window_fires_on_active_trim_and_on_rest_across_lifecycle(
     let _ = mgr.drain_all(None);
 
     let t0 = crate::time::now();
+    // Started child windows and overlays must automatically share the manager's single wall_start.
+    let shared_origin = mgr.wall_start();
+    mgr.for_each_rt_mut(|rt| assert_eq!(rt.wall_start, Some(shared_origin)));
     assert!(mgr.step_rest_windows(RestEvent::Drew { now: t0, low: false }).actions.is_empty());
     assert!(mgr.rest_wake_deadline(false, t0).is_some());
     assert!(mgr.rest_wake_deadline(true, t0).is_none());
@@ -633,7 +636,11 @@ fn in_canvas_secondary_window_fires_on_active_trim_and_on_rest_across_lifecycle(
     assert!(!mgr.trim_unused_covered());
     assert_eq!(trims.load(Ordering::SeqCst), 2);
     assert!(mgr.earliest_wake_deadline().is_some());
-    let after_child_due = crate::time::now() + Duration::from_secs(10);
+    assert!(!mgr.any_covered_timer_due(t0));
+    // Advance the shared wall-clock origin past the 5 s child wake so both the due check and
+    // `RuntimeCore::covered_wake` (which reads `wall_start.elapsed()`) see the timer due.
+    let after_child_due = crate::time::now();
+    mgr.set_wall_start(after_child_due - Duration::from_secs(10));
     assert!(mgr.any_covered_timer_due(after_child_due));
     let (_, next_deadline) = mgr.covered_wake_due(after_child_due);
     assert_eq!(next_deadline, None, "due child timer must clear after covered_wake_due");
