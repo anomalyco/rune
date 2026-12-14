@@ -357,6 +357,9 @@ impl TextSystem {
             }
         }
         if !names.is_empty() {
+            if let Some(shared) = &self.shared_fonts {
+                shared.bump_mutation_epoch();
+            }
             self.fallbacks.clear_color_family_cache();
             self.sync_cjk_fallbacks();
             self.drop_shaped();
