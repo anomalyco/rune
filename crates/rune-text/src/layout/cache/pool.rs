@@ -206,6 +206,10 @@ impl Cache<Rc<Layout<Ink>>> {
         let Some(e) = self.map.remove(k) else {
             return;
         };
+        if let Some(l1) = self.l1.as_deref_mut() {
+            l1.evict_slot(*k);
+        }
+        self.l1_len = self.map.len();
         self.bytes -= e.cost as u64;
         self.sync_gauge();
         shapes.note_evicted(e.shape, *k);
@@ -227,10 +231,14 @@ impl Cache<Rc<Layout<Ink>>> {
         let map = &mut self.map;
         let bytes = &mut self.bytes;
         let pool = &mut self.recycle;
+        let l1 = &mut self.l1;
         let mut release = |mut tr: Option<&mut LayoutTracker>| {
             for (k, e) in map.extract_if(|k, e| !keep(k, e)) {
                 *bytes -= e.cost as u64;
                 evicted = true;
+                if let Some(l1) = l1.as_deref_mut() {
+                    l1.evict_slot(k);
+                }
                 shapes.note_evicted(e.shape, k);
                 layout_ids.forget(&e.value);
                 if let Some(tr) = tr.as_deref_mut() {

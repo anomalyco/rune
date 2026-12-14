@@ -573,6 +573,9 @@ impl<T: CacheValue> Cache<T> {
         {
             v.prepared |= PROMOTED_BIT;
         }
+        if !v.is_promoted() {
+            self.has_probationary = true;
+        }
         let added = v.cost as u64;
         let added_direct = v.value.direct_gauge_bytes(v.cost) as u64;
         if procwatch::gauges_enabled() {
@@ -675,6 +678,7 @@ impl<T: CacheValue> Cache<T> {
         self.ghost = None;
         self.l1 = None;
         self.l1_len = 0;
+        self.has_probationary = false;
         if procwatch::gauges_enabled() && self.tracker.0.is_some() {
             let map = &mut self.map;
             self.tracker.with_mut(|tr| {

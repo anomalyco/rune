@@ -191,6 +191,9 @@ fn stale_layouts_stay_within_their_budget_newest_kept() {
     for label in &labels {
         text.layout_rich(label, &[], style, 2.0, None);
         text.end_commit();
+        // Second commit hit promotes the entry into the protected SLRU working set.
+        text.layout_rich(label, &[], style, 2.0, None);
+        text.end_commit();
     }
     // One more commit so even the last label is stale (age >= 1).
     text.end_commit();
@@ -214,7 +217,11 @@ fn a_view_over_the_budget_keeps_a_budget_of_its_layouts() {
     show(&mut text);
     text.end_commit();
     assert_eq!(text.layouts.len(), count, "the current commit is never evicted");
-    // On the next commit (age == 1), the outgoing view enters the STALE_BYTES LRU immediately.
+    // Second commit hit promotes the viewed working set into the protected SLRU segment.
+    show(&mut text);
+    text.end_commit();
+    assert_eq!(text.layouts.len(), count, "the current commit is never evicted");
+    // On the next commit (age == 1), the outgoing view enters the STALE_BYTES SLRU immediately.
     text.end_commit();
     let heap = text.layouts.heap_bytes();
     assert!(heap <= STALE_BYTES, "{heap}");

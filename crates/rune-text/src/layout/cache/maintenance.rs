@@ -62,7 +62,9 @@ impl TextSystem {
     }
 
     /// commits, and older ones via 2-segment scan-resistant SLRU within the shared
-    /// `layouts + paragraphs` budget (`STALE_BYTES`) and secondary budgets
+    /// `layouts + paragraphs` budget (`STALE_BYTES`) — capping unreferenced single-hit
+    /// probationary entries to `PROB_STALE_BYTES` and aging them out after `PROB_MAX_AGE_COMMITS`
+    /// commits with immediate `LayoutPool` recycling — plus secondary budgets
     /// (`STALE_ELISION_BYTES`, `STALE_RUN_BYTES`).
     pub fn end_commit(&mut self) {
         let g = self.generation;
@@ -201,6 +203,7 @@ impl TextSystem {
         if clear_probe_and_pool {
             self.layouts.clear_hints();
             self.layouts.clear_recycled();
+            self.paragraphs.clear_ghost();
         }
         let layouts_before = self.layouts.len();
         if self.generation > 0 {
