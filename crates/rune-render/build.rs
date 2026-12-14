@@ -6,8 +6,8 @@
 //! `core.autocrlf=true`) builds the same text, and the same hashes, as an LF one. The text and its
 //! BLAKE3 go to `$OUT_DIR/uber_wgsl.rs` (render/uber_wgsl.rs includes it). Precompiled DX12 and
 //! Metal staleness checks run only for targets and features that actually ship those shaders; when
-//! `RUNE_REQUIRE_PRECOMPILED_SHADERS` is enabled, any stale or missing shader for the active target
-//! fails the build instead of emitting a `cargo::warning`.
+//! `RUNE_REQUIRE_PRECOMPILED_SHADERS` is enabled, any stale or missing shader or mismatched layout
+//! hash for the active target fails the build instead of emitting a `cargo::warning`.
 //!
 //! Canonical constants and ABI parameters from `src/shaders/*.wgsl` are parsed by
 //! `crates/rune-paint/build.rs` into `rune_paint::shader_consts`, so Rust mirrors share one source
@@ -25,6 +25,7 @@ fn main() {
     println!("cargo::rerun-if-changed=src/precompiled_check.rs");
     println!("cargo::rerun-if-changed=src/wgsl_minify.rs");
     println!("cargo::rerun-if-env-changed=RUNE_REQUIRE_PRECOMPILED_SHADERS");
+    println!("cargo::rustc-check-cfg=cfg(rune_require_precompiled_shaders)");
 
     let mut rerun = |path: &str| {
         println!("cargo::rerun-if-changed={path}");
@@ -33,6 +34,7 @@ fn main() {
     let wgsl = precompiled_check::ShaderTexts::load(root, &mut rerun);
     let uber = wgsl.assemble_uber();
     let pinned_off = precompiled_check::parse_pinned_kind_decl(&wgsl.shader);
+    precompiled_check::validate_pinned_marker(&uber.classic, &uber.windfoil, &pinned_off);
 
     let target_os = std::env::var_os("CARGO_CFG_TARGET_OS")
         .and_then(|v| v.into_string().ok())
@@ -42,14 +44,17 @@ fn main() {
     let require_val =
         std::env::var_os("RUNE_REQUIRE_PRECOMPILED_SHADERS").and_then(|v| v.into_string().ok());
     let require_precompiled = precompiled_check::env_flag_enabled(require_val.as_deref());
+    if require_precompiled {
+        println!("cargo::rustc-cfg=rune_require_precompiled_shaders");
+    }
 
     let mut report = precompiled_check::StaleReport::default();
     let dxbc_decls = if precompiled_check::target_checks_dxbc(&target_os) {
-        precompiled_check::check_dxbc(root, &wgsl, &uber, &pinned_off, &mut report, &mut rerun)
+        precompiled_check::check_dxbc(root, &wgsl, &uber, &pinned_off, &[], &mut report, &mut rerun)
     } else {
         String::new()
     };
-    if precompiled_check::target_checks_metallib(
+    let metallib_decls = if precompiled_check::target_checks_metallib(
         &target_os,
         has_metal_backend,
         has_wgpu_metal_fallback,
@@ -60,10 +65,16 @@ fn main() {
             &uber.windfoil_hash,
             has_metal_backend,
             has_wgpu_metal_fallback,
+            &[],
             &mut report,
             &mut rerun,
-        );
-    }
+        )
+    } else {
+        let uber_expr = precompiled_check::opt_file_expr(root, "src/shaders/uber.metallib");
+        format!(
+            "#[cfg(any(any(test, feature = \"test-hooks\"), all(target_os = \"macos\", feature = \"wgpu-metal-fallback\")))]\npub(crate) const UBER_METALLIB_BYTES: &[u8] = {uber_expr};\n"
+        )
+    };
 
     if !report.messages.is_empty() {
         if require_precompiled {
@@ -196,7 +207,7 @@ fn main() {
          /// BLAKE3 of raw Windfoil WGSL, which Windows and macOS ship bytecode for.\n\
          #[doc(hidden)]\n\
          pub const WINDFOIL_BLAKE3: &str = \"{windfoil_hash}\";\n\
-         {dxbc_decls}"
+         {metallib_decls}{dxbc_decls}"
         ),
     );
 }

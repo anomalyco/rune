@@ -1,10 +1,10 @@
 //! Unit tests for `precompiled_check` (target gating, `RUNE_REQUIRE_PRECOMPILED_SHADERS`,
-//! WGSL/hash extraction, clean-tree verification, and synthetic staleness perturbations).
+//! WGSL/hash/ABI extraction, clean-tree verification, missing-blob fallback, and synthetic perturbations).
 
 use super::precompiled_check::{
     DXBC_PINNED_SPECS, GLYPH_BRANCH, OUTLINE_BRANCH, StaleReport, blake3_hex, env_flag_enabled,
     extract_const, format_require_error, parse_pinned_kind_decl, recorded_in, recorded_list_in,
-    target_checks_dxbc, target_checks_metallib,
+    recorded_u64_in, target_checks_dxbc, target_checks_metallib, validate_pinned_marker,
 };
 
 #[test]
@@ -79,16 +79,21 @@ fn pure_parsing_and_formatting_helpers() {
         "xyz"
     );
     assert_eq!(
+        recorded_u64_in("pub const A: u64 = 0xbc5b_f311530ef8f0;\nconst B: u64 = 42;\n", "A"),
+        Some(0xbc5b_f311_530e_f8f0)
+    );
+    assert_eq!(recorded_u64_in("const B: u64 = 42;\n", "B"), Some(42));
+    assert_eq!(recorded_u64_in("const B: u64 = 42;\n", "MISSING"), None);
+    assert_eq!(
         recorded_list_in("pub const LIST: [&str; 2] = [\"aa\", \"bb\"];\n", "LIST"),
         vec!["aa".to_owned(), "bb".to_owned()]
     );
     let src = "const PRIV: &str = r#\"hello \"world\"\"#;\npub const PUB: &str = r\"plain\";\n";
     assert_eq!(extract_const(src, "PRIV"), "hello \"world\"");
     assert_eq!(extract_const(src, "PUB"), "plain");
-    assert_eq!(
-        parse_pinned_kind_decl("// comment\nconst PINNED_KIND: f32 = -1.0; // trailing\n"),
-        "const PINNED_KIND: f32 = -1.0;"
-    );
+    let decl = parse_pinned_kind_decl("// comment\nconst PINNED_KIND: f32 = -1.0; // trailing\n");
+    assert_eq!(decl, "const PINNED_KIND: f32 = -1.0;");
+    validate_pinned_marker(&format!("// clip\n{decl}"), &format!("// wf\n{decl}"), &decl);
     let mut report = StaleReport::default();
     report.messages.push("shader A stale".to_owned());
     report.messages.push("shader B missing".to_owned());
@@ -98,6 +103,13 @@ fn pure_parsing_and_formatting_helpers() {
     assert!(err.contains("shader A stale") && err.contains("shader B missing"));
 }
 
+#[test]
+#[should_panic(expected = "assembled Classic WGSL")]
+fn validate_pinned_marker_rejects_duplicate_in_classic() {
+    let decl = "const PINNED_KIND: f32 = -1.0;";
+    validate_pinned_marker(&format!("{decl}\n{decl}"), decl, decl);
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 mod fs_tests {
     use std::path::{Path, PathBuf};
@@ -105,10 +117,13 @@ mod fs_tests {
 
     use super::super::precompiled_check::{
         DXBC_PINNED_SPECS, GLYPH_BRANCH, ShaderTexts, StaleReport, blake3_hex, check_dxbc,
-        check_metallib, parse_pinned_kind_decl,
+        check_metallib, opt_file_expr, parse_pinned_kind_decl, validate_pinned_marker,
     };
 
     static TMP_SEQ: AtomicUsize = AtomicUsize::new(0);
+    const TEST_UBER_ABI: u64 = 0x1111_2222_3333_4444;
+    const TEST_COMPACT_ABI: u64 = 0x5555_6666_7777_8888;
+    const TEST_PASS_ABI: u64 = 0x9999_aaaa_bbbb_cccc;
 
     struct TempTree(PathBuf);
 
@@ -130,6 +145,10 @@ mod fs_tests {
                 std::fs::create_dir_all(parent).expect("create parent dirs");
             }
             std::fs::write(&path, bytes).expect("write fixture file");
+        }
+
+        fn remove(&self, rel: &str) {
+            drop(std::fs::remove_file(self.0.join(rel)));
         }
 
         fn path(&self) -> &Path {
@@ -198,6 +217,7 @@ mod fs_tests {
         let wgsl = ShaderTexts::load(tree.path(), &mut |_| {});
         let uber = wgsl.assemble_uber();
         let pinned_off = parse_pinned_kind_decl(&wgsl.shader);
+        validate_pinned_marker(&uber.classic, &uber.windfoil, &pinned_off);
 
         for rel in [
             "src/shaders/uber.metallib",
@@ -209,11 +229,19 @@ mod fs_tests {
         }
         tree.write(
             "src/uber/metallib_hash.rs",
-            format!("pub const UBER_WGSL_BLAKE3: &str = \"{}\";\n", uber.classic_hash).as_bytes(),
+            format!(
+                "pub const UBER_WGSL_BLAKE3: &str = \"{}\";\npub const UBER_ABI_FNV64: u64 = {TEST_UBER_ABI:#018x};\n",
+                uber.classic_hash
+            )
+            .as_bytes(),
         );
         tree.write(
             "src/uber/windfoil_hash.rs",
-            format!("pub const WINDFOIL_WGSL_BLAKE3: &str = \"{}\";\n", uber.windfoil_hash).as_bytes(),
+            format!(
+                "pub const WINDFOIL_WGSL_BLAKE3: &str = \"{}\";\npub const WINDFOIL_ABI_FNV64: u64 = {TEST_UBER_ABI:#018x};\n",
+                uber.windfoil_hash
+            )
+            .as_bytes(),
         );
 
         let blob_hash = blake3_hex(b"DXBC");
@@ -222,7 +250,11 @@ mod fs_tests {
         }
         tree.write(
             "src/uber/dxbc_hash.rs",
-            format!("pub const UBER_DXBC_WGSL_BLAKE3: &str = \"{}\";\n", uber.windfoil_hash).as_bytes(),
+            format!(
+                "pub const UBER_DXBC_WGSL_BLAKE3: &str = \"{}\";\npub const UBER_DXBC_ABI_FNV64: u64 = {TEST_UBER_ABI:#018x};\n",
+                uber.windfoil_hash
+            )
+            .as_bytes(),
         );
         let pinned_wgsl: Vec<String> = DXBC_PINNED_SPECS
             .iter()
@@ -270,69 +302,78 @@ mod fs_tests {
         );
         let glyph_compact_h = blake3_hex(format!("{clip}\n{}", wgsl.glyph_compact).as_bytes());
         let paired_and_inline = [
-            ("glyph_compact", "GLYPH_COMPACT", glyph_compact_h.clone()),
-            ("rect_opaque", "RECT_OPAQUE", blake3_hex(wgsl.rect_opaque.as_bytes())),
-            ("rect_fast", "RECT_FAST", blake3_hex(wgsl.rect_fast.as_bytes())),
-            ("glyph_compact_lcd", "GLYPH_COMPACT_LCD", blake3_hex(format!("enable dual_source_blending;\n{clip}\n{}", wgsl.glyph_compact_lcd).as_bytes())),
-            ("glyph_lcd_atlas", "GLYPH_LCD_ATLAS", blake3_hex(format!("enable dual_source_blending;\n{clip}\n{}", wgsl.glyph_lcd_atlas).as_bytes())),
-            ("blur_atlas", "BLUR_ATLAS", blake3_hex(wgsl.blur_atlas.as_bytes())),
-            ("blur_atlas_composite", "BLUR_ATLAS_COMPOSITE", blake3_hex(format!("{clip}\n{}", wgsl.blur_atlas_composite).as_bytes())),
-            ("glyph_compact_unfaded", "GLYPH_COMPACT_UNFADED", blake3_hex(wgsl.glyph_compact_unfaded.as_bytes())),
-            ("glyph_compact_lcd_unfaded", "GLYPH_COMPACT_LCD_UNFADED", blake3_hex(format!("enable dual_source_blending;\n{}", wgsl.glyph_compact_lcd_unfaded).as_bytes())),
-            ("image_fast", "IMAGE_FAST", blake3_hex(wgsl.image_fast.as_bytes())),
-            ("backdrop_filter_composite", "BACKDROP_FILTER_COMPOSITE", blake3_hex(format!("{clip}\n// filter").as_bytes())),
-            ("affine", "AFFINE", blake3_hex(format!("{clip}\n// affine").as_bytes())),
-            ("layer_mask", "LAYER_MASK", blake3_hex(format!("{clip}\n// mask").as_bytes())),
-            ("scroll_fade_blur_pass1", "SCROLL_FADE_BLUR_PASS1", blake3_hex(b"// pass1\n// gauss")),
-            ("scroll_fade_blur_composite", "SCROLL_FADE_BLUR_COMPOSITE", blake3_hex(format!("{clip}\n// comp\n// gauss").as_bytes())),
-            ("drop_shadow_alpha_blur", "DROP_SHADOW_ALPHA_BLUR", blake3_hex(b"// ds_blur")),
-            ("drop_shadow_composite", "DROP_SHADOW_COMPOSITE", blake3_hex(format!("{clip}\n// ds_comp").as_bytes())),
-            ("cutout", "CUTOUT", blake3_hex(format!("{clip}\n// cutout").as_bytes())),
-            ("motion_blur", "MOTION_BLUR", blake3_hex(format!("{clip}\n// motion_blur").as_bytes())),
+            ("glyph_compact", "GLYPH_COMPACT", glyph_compact_h.clone(), TEST_COMPACT_ABI),
+            ("rect_opaque", "RECT_OPAQUE", blake3_hex(wgsl.rect_opaque.as_bytes()), TEST_UBER_ABI),
+            ("rect_fast", "RECT_FAST", blake3_hex(wgsl.rect_fast.as_bytes()), TEST_UBER_ABI),
+            ("glyph_compact_lcd", "GLYPH_COMPACT_LCD", blake3_hex(format!("enable dual_source_blending;\n{clip}\n{}", wgsl.glyph_compact_lcd).as_bytes()), TEST_COMPACT_ABI),
+            ("glyph_lcd_atlas", "GLYPH_LCD_ATLAS", blake3_hex(format!("enable dual_source_blending;\n{clip}\n{}", wgsl.glyph_lcd_atlas).as_bytes()), TEST_UBER_ABI),
+            ("blur_atlas", "BLUR_ATLAS", blake3_hex(wgsl.blur_atlas.as_bytes()), TEST_PASS_ABI),
+            ("blur_atlas_composite", "BLUR_ATLAS_COMPOSITE", blake3_hex(format!("{clip}\n{}", wgsl.blur_atlas_composite).as_bytes()), TEST_UBER_ABI),
+            ("glyph_compact_unfaded", "GLYPH_COMPACT_UNFADED", blake3_hex(wgsl.glyph_compact_unfaded.as_bytes()), TEST_COMPACT_ABI),
+            ("glyph_compact_lcd_unfaded", "GLYPH_COMPACT_LCD_UNFADED", blake3_hex(format!("enable dual_source_blending;\n{}", wgsl.glyph_compact_lcd_unfaded).as_bytes()), TEST_COMPACT_ABI),
+            ("image_fast", "IMAGE_FAST", blake3_hex(wgsl.image_fast.as_bytes()), TEST_UBER_ABI),
+            ("backdrop_filter_composite", "BACKDROP_FILTER_COMPOSITE", blake3_hex(format!("{clip}\n// filter").as_bytes()), TEST_PASS_ABI),
+            ("affine", "AFFINE", blake3_hex(format!("{clip}\n// affine").as_bytes()), TEST_UBER_ABI),
+            ("layer_mask", "LAYER_MASK", blake3_hex(format!("{clip}\n// mask").as_bytes()), TEST_PASS_ABI),
+            ("scroll_fade_blur_pass1", "SCROLL_FADE_BLUR_PASS1", blake3_hex(b"// pass1\n// gauss"), TEST_PASS_ABI),
+            ("scroll_fade_blur_composite", "SCROLL_FADE_BLUR_COMPOSITE", blake3_hex(format!("{clip}\n// comp\n// gauss").as_bytes()), TEST_PASS_ABI),
+            ("drop_shadow_alpha_blur", "DROP_SHADOW_ALPHA_BLUR", blake3_hex(b"// ds_blur"), TEST_PASS_ABI),
+            ("drop_shadow_composite", "DROP_SHADOW_COMPOSITE", blake3_hex(format!("{clip}\n// ds_comp").as_bytes()), TEST_PASS_ABI),
+            ("cutout", "CUTOUT", blake3_hex(format!("{clip}\n// cutout").as_bytes()), TEST_PASS_ABI),
+            ("motion_blur", "MOTION_BLUR", blake3_hex(format!("{clip}\n// motion_blur").as_bytes()), TEST_PASS_ABI),
         ];
-        for (stem, ident, wgsl_h) in paired_and_inline {
+        for (stem, ident, wgsl_h, abi) in paired_and_inline {
             tree.write(&format!("shaders/dxbc/{stem}.vs.dxbc"), b"DXBC");
             tree.write(&format!("shaders/dxbc/{stem}.fs.dxbc"), b"DXBC");
             pass_file.push_str(&format!(
                 "pub const {ident}_DXBC_WGSL_BLAKE3: &str = \"{wgsl_h}\";\n\
                  pub const {ident}_DXBC_VS_BLAKE3: &str = \"{blob_hash}\";\n\
-                 pub const {ident}_DXBC_FS_BLAKE3: &str = \"{blob_hash}\";\n"
+                 pub const {ident}_DXBC_FS_BLAKE3: &str = \"{blob_hash}\";\n\
+                 pub const {ident}_DXBC_ABI_FNV64: u64 = {abi:#018x};\n"
             ));
         }
         tree.write("shaders/dxbc/glyph_compact_lcd_gray.fs.dxbc", b"DXBC");
         pass_file.push_str(&format!(
             "pub const GLYPH_COMPACT_LCD_GRAY_DXBC_WGSL_BLAKE3: &str = \"{glyph_compact_h}\";\n\
              pub const GLYPH_COMPACT_LCD_GRAY_DXBC_VS_BLAKE3: &str = \"{blob_hash}\";\n\
-             pub const GLYPH_COMPACT_LCD_GRAY_DXBC_FS_BLAKE3: &str = \"{blob_hash}\";\n"
+             pub const GLYPH_COMPACT_LCD_GRAY_DXBC_FS_BLAKE3: &str = \"{blob_hash}\";\n\
+             pub const GLYPH_COMPACT_LCD_GRAY_DXBC_ABI_FNV64: u64 = {TEST_COMPACT_ABI:#018x};\n"
         ));
         tree.write("src/uber/pass_dxbc_hash.rs", pass_file.as_bytes());
         tree
     }
 
-    fn run_dxbc(root: &Path) -> StaleReport {
+    fn run_dxbc(root: &Path, expected_abis: &[(&str, u64)]) -> (StaleReport, String) {
         let wgsl = ShaderTexts::load(root, &mut |_| {});
         let uber = wgsl.assemble_uber();
         let pinned_off = parse_pinned_kind_decl(&wgsl.shader);
+        validate_pinned_marker(&uber.classic, &uber.windfoil, &pinned_off);
         let mut report = StaleReport::default();
-        let decls = check_dxbc(root, &wgsl, &uber, &pinned_off, &mut report, &mut |_| {});
+        let decls = check_dxbc(root, &wgsl, &uber, &pinned_off, expected_abis, &mut report, &mut |_| {});
         assert!(decls.contains("PINNED_VS_BLAKE3"));
-        report
+        (report, decls)
     }
 
-    fn run_metallib(root: &Path, metal_backend: bool, wgpu_fallback: bool) -> StaleReport {
+    fn run_metallib(
+        root: &Path,
+        metal_backend: bool,
+        wgpu_fallback: bool,
+        expected_abis: &[(&str, u64)],
+    ) -> (StaleReport, String) {
         let wgsl = ShaderTexts::load(root, &mut |_| {});
         let uber = wgsl.assemble_uber();
         let mut report = StaleReport::default();
-        check_metallib(
+        let decls = check_metallib(
             root,
             &uber.classic_hash,
             &uber.windfoil_hash,
             metal_backend,
             wgpu_fallback,
+            expected_abis,
             &mut report,
             &mut |_| {},
         );
-        report
+        (report, decls)
     }
 
     #[test]
@@ -341,13 +382,37 @@ mod fs_tests {
         if !root.join("src/shaders/shader.wgsl").is_file() {
             return;
         }
-        let dxbc_report = run_dxbc(root);
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        let wf_abi = Some(crate::variant::windfoil_abi_hash());
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        let wf_abi: Option<u64> = None;
+        let dxbc_abis: Vec<(&str, u64)> = [
+            ("GLYPH_COMPACT_DXBC_ABI_FNV64", crate::draw::compact_glyph::glyph_compact_abi_hash()),
+            ("BLUR_ATLAS_DXBC_ABI_FNV64", crate::layers::blur_atlas::blur_atlas_abi_hash()),
+            ("BACKDROP_FILTER_COMPOSITE_DXBC_ABI_FNV64", crate::backdrop_blur::filter::backdrop_filter_composite_abi_hash()),
+            ("LAYER_MASK_DXBC_ABI_FNV64", crate::layers::mask::layer_mask_abi_hash()),
+            ("SCROLL_FADE_BLUR_PASS1_DXBC_ABI_FNV64", crate::layers::scroll_fade_blur::scroll_fade_blur_pass1_abi_hash()),
+            ("SCROLL_FADE_BLUR_COMPOSITE_DXBC_ABI_FNV64", crate::layers::scroll_fade_blur::scroll_fade_blur_composite_abi_hash()),
+            ("DROP_SHADOW_ALPHA_BLUR_DXBC_ABI_FNV64", crate::layers::drop_shadow::drop_shadow_alpha_blur_abi_hash()),
+            ("DROP_SHADOW_COMPOSITE_DXBC_ABI_FNV64", crate::layers::drop_shadow::drop_shadow_composite_abi_hash()),
+            ("CUTOUT_DXBC_ABI_FNV64", crate::layers::cutout::cutout_abi_hash()),
+            ("MOTION_BLUR_DXBC_ABI_FNV64", crate::layers::motion_blur::motion_blur_abi_hash()),
+        ]
+        .into_iter()
+        .chain(wf_abi.map(|abi| ("UBER_DXBC_ABI_FNV64", abi)))
+        .collect();
+        let metal_abis: Vec<(&str, u64)> = [("UBER_ABI_FNV64", crate::metallib::uber_abi_hash())]
+            .into_iter()
+            .chain(wf_abi.map(|abi| ("WINDFOIL_ABI_FNV64", abi)))
+            .collect();
+
+        let (dxbc_report, _) = run_dxbc(root, &dxbc_abis);
         assert!(
             dxbc_report.messages.is_empty(),
             "checked-in DX12 shaders should be fresh: {:#?}",
             dxbc_report.messages
         );
-        let metal_report = run_metallib(root, true, true);
+        let (metal_report, _) = run_metallib(root, true, true, &metal_abis);
         assert!(
             metal_report.messages.is_empty(),
             "checked-in Metal shaders should be fresh: {:#?}",
@@ -358,11 +423,9 @@ mod fs_tests {
     #[test]
     fn synthetic_perturbations_catch_stale_dxbc_and_metallib() {
         let tree = make_fresh_fixture("perturb");
-        assert!(run_dxbc(tree.path()).messages.is_empty());
-        assert!(run_metallib(tree.path(), true, true).messages.is_empty());
+        assert!(run_dxbc(tree.path(), &[]).0.messages.is_empty());
+        assert!(run_metallib(tree.path(), true, true, &[]).0.messages.is_empty());
 
-        // Mutate inline WGSL (both `pub const` and private `const`), standalone WGSL, paired WGSL,
-        // a pinned fragment blob, and an uber DXBC blob.
         tree.write("src/layers/affine.rs", b"pub const WGSL: &str = r#\"// affine v2\"#;\n");
         tree.write(
             "src/layers/scroll_fade_blur/wgsl.rs",
@@ -374,7 +437,7 @@ mod fs_tests {
         tree.write("src/shaders/rect_fast.wgsl", b"// rect_fast v2");
         tree.write("shaders/dxbc/uber.fs-k0.dxbc", b"");
         tree.write("shaders/dxbc/uber.fs-dual.dxbc", b"");
-        let dxbc_stale = run_dxbc(tree.path());
+        let (dxbc_stale, _) = run_dxbc(tree.path(), &[]);
         assert!(dxbc_stale.messages.iter().any(|m| m.contains("affine")));
         assert!(dxbc_stale.messages.iter().any(|m| m.contains("scroll_fade_blur_pass1")));
         assert!(dxbc_stale.messages.iter().any(|m| m.contains("alpha")));
@@ -382,28 +445,69 @@ mod fs_tests {
         assert!(dxbc_stale.messages.iter().any(|m| m.contains("k0")));
         assert!(dxbc_stale.messages.iter().any(|m| m.contains("uber.fs-dual.dxbc")));
 
-        // Metal: empty fallback metallib fails when fallback feature is enabled, but passes when
-        // only `metal-backend` is enabled; empty native metallib fails when `metal-backend` is on.
         tree.write("src/shaders/uber.metallib", b"");
-        assert!(run_metallib(tree.path(), false, true)
-            .messages
-            .iter()
-            .any(|m| m.contains("uber.metallib")));
-        assert!(run_metallib(tree.path(), true, false).messages.is_empty());
+        assert!(run_metallib(tree.path(), false, true, &[]).0.messages.iter().any(|m| m.contains("uber.metallib")));
+        assert!(run_metallib(tree.path(), true, false, &[]).0.messages.is_empty());
 
         tree.write("src/shaders/uber_windfoil_native.metallib", b"");
-        assert!(run_metallib(tree.path(), true, false)
-            .messages
-            .iter()
-            .any(|m| m.contains("uber_windfoil_native.metallib")));
+        assert!(run_metallib(tree.path(), true, false, &[]).0.messages.iter().any(|m| m.contains("uber_windfoil_native.metallib")));
 
         tree.write(
             "src/uber/metallib_hash.rs",
-            b"pub const UBER_WGSL_BLAKE3: &str = \"0000\";\n",
+            format!("pub const UBER_WGSL_BLAKE3: &str = \"0000\";\npub const UBER_ABI_FNV64: u64 = {TEST_UBER_ABI:#018x};\n").as_bytes(),
         );
-        assert!(run_metallib(tree.path(), true, false)
-            .messages
-            .iter()
-            .any(|m| m.contains("uber.metallib")));
+        assert!(run_metallib(tree.path(), true, false, &[]).0.messages.iter().any(|m| m.contains("uber.metallib")));
+    }
+
+    #[test]
+    fn synthetic_layout_abi_mismatch_is_caught() {
+        let tree = make_fresh_fixture("abi");
+        let wrong_abi = 0xdead_beef_cafe_babe;
+
+        // Live layout change (expected ABI differs from recorded hash) fails both DXBC and Metal.
+        let (dxbc_uber_abi, _) = run_dxbc(tree.path(), &[("UBER_DXBC_ABI_FNV64", wrong_abi)]);
+        assert!(dxbc_uber_abi.messages.iter().any(|m| m.contains("UBER_DXBC_ABI_FNV64")));
+
+        let (dxbc_pass_abi, _) = run_dxbc(tree.path(), &[("BLUR_ATLAS_DXBC_ABI_FNV64", wrong_abi)]);
+        assert!(dxbc_pass_abi.messages.iter().any(|m| m.contains("blur_atlas")));
+
+        let (metal_abi, _) = run_metallib(tree.path(), true, true, &[("UBER_ABI_FNV64", wrong_abi), ("WINDFOIL_ABI_FNV64", wrong_abi)]);
+        assert!(metal_abi.messages.iter().any(|m| m.contains("UBER_ABI_FNV64")));
+        assert!(metal_abi.messages.iter().any(|m| m.contains("WINDFOIL_ABI_FNV64")));
+
+        // Zeroed recorded ABI or shared-layout drift is caught even without live expected ABIs.
+        let orig_pass = std::fs::read_to_string(tree.path().join("src/uber/pass_dxbc_hash.rs")).unwrap();
+        let bad_pass = orig_pass.replace(
+            &format!("RECT_FAST_DXBC_ABI_FNV64: u64 = {TEST_UBER_ABI:#018x}"),
+            "RECT_FAST_DXBC_ABI_FNV64: u64 = 0x0000000000000000",
+        );
+        tree.write("src/uber/pass_dxbc_hash.rs", bad_pass.as_bytes());
+        assert!(run_dxbc(tree.path(), &[]).0.messages.iter().any(|m| m.contains("rect_fast")));
+    }
+
+    #[test]
+    fn missing_blobs_emit_empty_slices_instead_of_include_bytes() {
+        let tree = make_fresh_fixture("missing");
+        tree.remove("shaders/dxbc/uber.vs.dxbc");
+        tree.remove("shaders/dxbc/alpha.vs.dxbc");
+        tree.remove("shaders/dxbc/layer_blur.fs2.dxbc");
+        tree.remove("src/shaders/uber.metallib");
+        tree.remove("src/shaders/uber_windfoil_native.metallib");
+
+        assert_eq!(opt_file_expr(tree.path(), "src/shaders/uber.metallib"), "b\"\"");
+        assert!(opt_file_expr(tree.path(), "src/shaders/uber_native.metallib").starts_with("include_bytes!("));
+
+        let (dxbc_report, dxbc_decls) = run_dxbc(tree.path(), &[]);
+        assert!(dxbc_report.messages.iter().any(|m| m.contains("uber.vs.dxbc")));
+        assert!(dxbc_report.messages.iter().any(|m| m.contains("alpha")));
+        assert!(dxbc_report.messages.iter().any(|m| m.contains("layer_blur")));
+        assert!(dxbc_decls.contains("UBER_DXBC_BYTES: [&[u8]; 4] = [b\"\""));
+        assert!(dxbc_decls.contains("ALPHA_DXBC_BYTES: [&[u8]; 2] = [b\"\""));
+
+        let (metal_report, metal_decls) = run_metallib(tree.path(), true, true, &[]);
+        assert!(metal_report.messages.iter().any(|m| m.contains("uber.metallib")));
+        assert!(metal_report.messages.iter().any(|m| m.contains("uber_windfoil_native.metallib")));
+        assert!(metal_decls.contains("UBER_METALLIB_BYTES: &[u8] = b\"\";"));
+        assert!(metal_decls.contains("UBER_WINDFOIL_NATIVE_METALLIB_BYTES: &[u8] = b\"\";"));
     }
 }
