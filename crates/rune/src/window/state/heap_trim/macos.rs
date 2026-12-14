@@ -8,13 +8,13 @@
 //! rest without contending on zone locks during active frames.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use super::{
-    MACOS_QUIET_MIN_GAP, PostCompileTrim, TrimEffect, TrimEvent, TrimState, quiet_window_elapsed,
-    step, trim_enabled,
+    MACOS_QUIET_MIN_GAP, MacosCoordinatorState, PostCompileTrim, TrimState, quiet_window_elapsed,
+    trim_enabled,
 };
 
 unsafe extern "C" {
@@ -22,26 +22,25 @@ unsafe extern "C" {
 }
 
 struct Coordinator {
-    state: Mutex<TrimState>,
+    state: Mutex<MacosCoordinatorState>,
     last_active: Mutex<Option<crate::time::Instant>>,
     done: Condvar,
 }
 
 static COORD: OnceLock<Coordinator> = OnceLock::new();
-static IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 static POST_COMPILE: Mutex<PostCompileTrim> = Mutex::new(PostCompileTrim::Pending);
 static RELIEF_CALLS: AtomicU64 = AtomicU64::new(0);
 static LAST_RELIEF_NANOS: AtomicU64 = AtomicU64::new(0);
 
 fn coord() -> &'static Coordinator {
     COORD.get_or_init(|| Coordinator {
-        state: Mutex::new(TrimState::default()),
+        state: Mutex::new(MacosCoordinatorState::default()),
         last_active: Mutex::new(None),
         done: Condvar::new(),
     })
 }
 
-/// RAII unwind-safe guard ensuring `TrimState::Running -> Idle`, `IN_FLIGHT = false`,
+/// RAII unwind-safe guard ensuring `TrimState::Running -> Idle`, `in_flight = false`,
 /// `POST_COMPILE` completion, and `Condvar::notify_all()` always run even if spawning fails or
 /// the background task panics.
 struct InFlightGuard {
@@ -54,10 +53,7 @@ impl Drop for InFlightGuard {
         let c = coord();
         {
             let mut g = c.state.lock().unwrap_or_else(PoisonError::into_inner);
-            if !self.post_compile {
-                let _ = step(&mut g, TrimEvent::Finished { now: crate::time::now() });
-            }
-            IN_FLIGHT.store(false, Ordering::Release);
+            g.finish(self.post_compile, crate::time::now());
         }
         if self.post_compile {
             POST_COMPILE
@@ -74,7 +70,9 @@ impl Drop for InFlightGuard {
 pub(super) fn note_active_frame(now: crate::time::Instant) {
     let c = coord();
     let mut g = c.last_active.lock().unwrap_or_else(PoisonError::into_inner);
-    *g = Some(now);
+    if g.is_none_or(|prev| now > prev) {
+        *g = Some(now);
+    }
 }
 
 #[inline]
@@ -110,11 +108,11 @@ fn spawn_relief(task_name: &'static str, post_compile: bool, enforce_quiet: bool
     {
         return;
     }
-    // Single-flight fast path: skip lock acquisition if a relief pass is already running.
-    if IN_FLIGHT
-        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-        .is_err()
-    {
+    let admitted = {
+        let mut g = c.state.lock().unwrap_or_else(PoisonError::into_inner);
+        g.try_admit(post_compile, now)
+    };
+    if !admitted {
         if post_compile {
             POST_COMPILE
                 .lock()
@@ -122,21 +120,6 @@ fn spawn_relief(task_name: &'static str, post_compile: bool, enforce_quiet: bool
                 .finish(false);
         }
         return;
-    }
-    if !post_compile {
-        let should_spawn = {
-            let mut g = c.state.lock().unwrap_or_else(PoisonError::into_inner);
-            let ok = step(&mut g, TrimEvent::Rested { now })
-                .into_iter()
-                .any(|e| matches!(e, TrimEffect::Trim));
-            if !ok {
-                IN_FLIGHT.store(false, Ordering::Release);
-            }
-            ok
-        };
-        if !should_spawn {
-            return;
-        }
     }
     // Move RAII guard into worker closure: both spawn failure and worker unwind drop it cleanly.
     let mut guard = InFlightGuard { post_compile, completed: false };
@@ -160,7 +143,7 @@ pub(super) fn maybe_trim_heap() {
 pub(super) fn wait_idle() {
     let c = coord();
     let mut g = c.state.lock().unwrap_or_else(PoisonError::into_inner);
-    while matches!(*g, TrimState::Running) || IN_FLIGHT.load(Ordering::Acquire) {
+    while g.is_busy() {
         g = c.done.wait(g).unwrap_or_else(PoisonError::into_inner);
     }
 }
@@ -177,8 +160,8 @@ pub(super) fn reset_cooldown_for_test() {
     let c = coord();
     {
         let mut g = c.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if matches!(*g, TrimState::Idle { .. }) {
-            *g = TrimState::Idle { last_done: None };
+        if matches!(g.trim, TrimState::Idle { .. }) {
+            g.trim = TrimState::Idle { last_done: None };
         }
     }
     *c.last_active.lock().unwrap_or_else(PoisonError::into_inner) = None;

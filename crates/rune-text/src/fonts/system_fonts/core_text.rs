@@ -31,7 +31,7 @@ use super::apple_names::{
 use super::chinese::ChineseFallbacks;
 
 #[link(name = "objc", kind = "dylib")]
-unsafe extern "C" {
+unsafe extern "C-unwind" {
     fn objc_autoreleasePoolPush() -> *mut std::ffi::c_void;
     fn objc_autoreleasePoolPop(pool: *mut std::ffi::c_void);
 }
@@ -68,21 +68,22 @@ pub(super) fn installed_families() -> Vec<super::installed::RawFamily> {
     with_autorelease_pool(|| {
         const WGHT_TAG: i64 = u32::from_be_bytes(*b"wght") as i64;
         let mut out = Vec::new();
-        // SAFETY: CoreText collection and descriptor attributes are read-only and retain-counted.
-        unsafe {
+        // SAFETY: CoreText's available-font collection and descriptor array are read-only and
+        // retain-counted.
+        let descriptors: CFRetained<CFArray<CTFontDescriptor>> = unsafe {
             let collection = CTFontCollection::from_available_fonts(None);
             let Some(descriptors) = collection.matching_font_descriptors() else {
                 return out;
             };
-            let descriptors: CFRetained<CFArray<CTFontDescriptor>> =
-                CFRetained::cast_unchecked(descriptors);
-            for i in 0..descriptors.len() {
-                with_autorelease_pool(|| {
-                    // SAFETY: `descriptors` is a retained `CFArray<CTFontDescriptor>` and all
-                    // queried CoreText descriptor attributes are read-only and retain-counted.
-                    unsafe {
-                        let Some(descriptor) = descriptors.get(i) else { return };
-                        let Some(name) = descriptor
+            CFRetained::cast_unchecked(descriptors)
+        };
+        for i in 0..descriptors.len() {
+            with_autorelease_pool(|| {
+                // SAFETY: `descriptors` is a retained `CFArray<CTFontDescriptor>` and all queried
+                // CoreText descriptor attributes are read-only and retain-counted.
+                unsafe {
+                    let Some(descriptor) = descriptors.get(i) else { return };
+                    let Some(name) = descriptor
                         .attribute(kCTFontFamilyNameAttribute)
                         .and_then(|v| v.downcast::<CFString>().ok())
                         .map(|s| s.to_string())
@@ -147,10 +148,9 @@ pub(super) fn installed_families() -> Vec<super::installed::RawFamily> {
                             }
                         }
                     }
-                        out.push(super::installed::RawFamily { name, monospace, weights });
-                    }
-                });
-            }
+                    out.push(super::installed::RawFamily { name, monospace, weights });
+                }
+            });
         }
         out
     })

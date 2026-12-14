@@ -138,6 +138,47 @@ pub(crate) enum TrimEffect {
     Trim,
 }
 
+/// Single-mutex admission and in-flight state for macOS pressure relief: cooldown rejection never
+/// sets `in_flight`, post-compile relief shares `in_flight` mutual exclusion without touching
+/// `TrimState`'s 30 s cooldown, and `finish` always clears `in_flight` before `Condvar::notify_all`.
+#[cfg(any(test, target_os = "macos"))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct MacosCoordinatorState {
+    pub(super) trim: TrimState,
+    pub(super) in_flight: bool,
+}
+
+#[cfg(any(test, target_os = "macos"))]
+impl MacosCoordinatorState {
+    pub(super) fn try_admit(&mut self, post_compile: bool, now: Instant) -> bool {
+        if self.in_flight {
+            return false;
+        }
+        if !post_compile {
+            let ok = step(&mut self.trim, TrimEvent::Rested { now })
+                .into_iter()
+                .any(|e| matches!(e, TrimEffect::Trim));
+            if !ok {
+                return false;
+            }
+        }
+        self.in_flight = true;
+        true
+    }
+
+    pub(super) fn finish(&mut self, post_compile: bool, now: Instant) {
+        if !post_compile {
+            let _ = step(&mut self.trim, TrimEvent::Finished { now });
+        }
+        self.in_flight = false;
+    }
+
+    #[inline]
+    pub(super) fn is_busy(&self) -> bool {
+        self.in_flight || matches!(self.trim, TrimState::Running)
+    }
+}
+
 /// Pure transition for [`TrimState`]:
 /// - first rest trims immediately;
 /// - concurrent rests while `Running` coalesce into the in-flight trim;

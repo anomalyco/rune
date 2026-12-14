@@ -3,11 +3,11 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use super::heap_trim::{
-    HeapSample, MACOS_QUIET_MIN_GAP, PROBE_SIZE, PostCompileTrim, ProbeCache, ProbeOutcome,
-    ProbeSizes, TRIM_MIN_GAP, TrimEffect, TrimEvent, TrimState, env_allows_trim, maybe_trim_heap,
-    maybe_trim_heap_post_compile, probe_glibc_samples, probe_glibc_tiers, probe_glibc_used,
-    quiet_window_elapsed, set_trim_c_heap, set_trim_enabled, step, test_support,
-    trim_c_heap_enabled, trim_enabled, uses_glibc_allocator,
+    HeapSample, MACOS_QUIET_MIN_GAP, MacosCoordinatorState, PROBE_SIZE, PostCompileTrim,
+    ProbeCache, ProbeOutcome, ProbeSizes, TRIM_MIN_GAP, TrimEffect, TrimEvent, TrimState,
+    env_allows_trim, maybe_trim_heap, maybe_trim_heap_post_compile, probe_glibc_samples,
+    probe_glibc_tiers, probe_glibc_used, quiet_window_elapsed, set_trim_c_heap, set_trim_enabled,
+    step, test_support, trim_c_heap_enabled, trim_enabled, uses_glibc_allocator,
 };
 use super::rest::{self, REST_AFTER, Rest, RestEffect, RestEvent};
 
@@ -619,25 +619,44 @@ fn startup_post_compile_trim_does_not_poison_first_rest_after_cooldown() {
     let mut trim_state = TrimState::default();
     let mut rest_state = Rest::default();
 
-    // A one-shot post-compile trim completes at t0 + 15 ms, leaving TrimState untouched.
+    // A one-shot post-compile trim completes at t0 + 15 ms, leaving TrimState untouched while
+    // still preventing concurrent rest overlap while in flight.
+    let mut gate = MacosCoordinatorState::default();
     assert!(post_compile.try_start());
+    assert!(gate.try_admit(true, t0 + Duration::from_millis(15)));
+    assert!(gate.is_busy());
+    assert!(!gate.try_admit(false, t0 + Duration::from_millis(20)), "in-flight post-compile blocks overlap");
+    gate.finish(true, t0 + Duration::from_millis(25));
     post_compile.finish(true);
     assert_eq!(post_compile, PostCompileTrim::Done);
-    assert_eq!(trim_state, TrimState::Idle { last_done: None });
+    assert!(!gate.is_busy());
+    assert_eq!(gate.trim, TrimState::Idle { last_done: None });
 
     // Window draws at t0 and rests at t0 + REST_AFTER (2 s << TRIM_MIN_GAP = 30 s):
-    // the first idle rest must still emit TrimEffect::Trim.
+    // the first idle rest must still be admitted cleanly.
     assert!(rest::step(&mut rest_state, RestEvent::Drew { now: t0, low: false }).is_empty());
     let rest_eff: Vec<_> = rest::step(&mut rest_state, RestEvent::Woke { now: t0 + REST_AFTER })
         .into_iter()
         .collect();
     assert_eq!(rest_eff, vec![RestEffect::GiveBackUnused]);
+    assert!(
+        gate.try_admit(false, t0 + REST_AFTER),
+        "post-compile startup trim must never block the t = REST_AFTER (2 s) idle rest trim",
+    );
+    assert!(gate.is_busy());
+    let rest_done = t0 + REST_AFTER + Duration::from_millis(5);
+    gate.finish(false, rest_done);
+    assert!(!gate.is_busy());
+
+    // Cooldown rejection inside 30 s must return false WITHOUT setting `in_flight` (preventing
+    // any lost wakeup for `wait_idle()`).
+    assert!(!gate.try_admit(false, rest_done + Duration::from_secs(1)));
+    assert!(!gate.is_busy(), "cooldown rejection must never leave in_flight/busy set");
     assert_eq!(
         step(&mut trim_state, TrimEvent::Rested { now: t0 + REST_AFTER })
             .into_iter()
             .collect::<Vec<_>>(),
         vec![TrimEffect::Trim],
-        "post-compile startup trim must never block the t = REST_AFTER (2 s) idle rest trim",
     );
 
     #[cfg(target_os = "macos")]
@@ -661,6 +680,24 @@ fn startup_post_compile_trim_does_not_poison_first_rest_after_cooldown() {
             test_support::macos_relief_calls(),
             after_post + 1,
             "macOS post-compile relief must not poison TrimState's 30 s rest cooldown",
+        );
+
+        // Racing `wait_idle()` against cooldown-rejected `maybe_trim_heap()` calls must never
+        // block or lose a wakeup.
+        let calls_before_reject = test_support::macos_relief_calls();
+        let waiter = std::thread::spawn(|| {
+            for _ in 0..64 {
+                test_support::wait_idle();
+            }
+        });
+        for _ in 0..64 {
+            maybe_trim_heap();
+        }
+        waiter.join().expect("wait_idle must never block on cooldown-rejected rests");
+        assert_eq!(
+            test_support::macos_relief_calls(),
+            calls_before_reject,
+            "cooldown-rejected calls must not trigger extra relief passes",
         );
     }
 }

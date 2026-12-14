@@ -431,6 +431,8 @@ impl WindowFrame<'_> {
             record_moving,
         );
         if !self.state.hidden {
+            #[cfg(target_os = "macos")]
+            rest::note_active_frame_at(now);
             let _ = rest::step(
                 &mut self.host.rest,
                 RestEvent::Drew {

@@ -56,6 +56,21 @@ pub(crate) fn declared_snapshot() -> &'static [FaceWeights] {
     DECLARED.lock().map_or(&[][..], |d| *d)
 }
 
+/// Value equality for [`FaceWeights`] slices with an O(1) pointer+length fast path.
+/// Compares `f32::to_bits()` so cache keys stay deterministic across `-0.0` / `NaN` edge cases.
+pub(crate) fn same_declared(a: &[FaceWeights], b: &[FaceWeights]) -> bool {
+    if std::ptr::eq(a.as_ptr(), b.as_ptr()) && a.len() == b.len() {
+        return true;
+    }
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(x, y)| {
+            x.family == y.family
+                && x.weight.to_bits() == y.weight.to_bits()
+                && x.range.0.to_bits() == y.range.0.to_bits()
+                && x.range.1.to_bits() == y.range.1.to_bits()
+        })
+}
+
 type ProbedTarget = (String, FontWidth, FontStyle, FontWeight);
 
 /// Mirrors `fontique::scan::english_or_first` so probed family names match
@@ -246,10 +261,21 @@ pub(crate) fn register(
     aliases: &mut super::aliases::FamilyAliases,
     data: &'static [u8],
 ) -> Vec<FamilyId> {
+    register_with(collection, aliases, data, declared_snapshot())
+}
+
+/// Registers the static font file `data` using an explicit [`FaceWeights`] snapshot so a whole
+/// font set is registered consistently even if [`set_face_weights`] runs concurrently.
+pub(crate) fn register_with(
+    collection: &mut Collection,
+    aliases: &mut super::aliases::FamilyAliases,
+    data: &'static [u8],
+    faces: &[FaceWeights],
+) -> Vec<FamilyId> {
     let Some(blob) = super::woff2::normalize_static_font(data) else {
         return Vec::new();
     };
-    register_blob_with(collection, aliases, blob, declared_snapshot())
+    register_blob_with(collection, aliases, blob, faces)
 }
 
 pub(crate) fn register_blob(
@@ -337,20 +363,10 @@ pub(crate) fn register_blob_with(
 }
 
 /// Registers a bundled canonical SFNT face whose family name (`canonical_family`), native weight
-/// (`native_weight`), and absence of localized `name`-table aliases are known at compile time.
-/// Resolves any declared [`FaceWeights`] override in O(1) without constructing a probe
-/// `Collection` and skips scanning OpenType `name` records on startup.
-#[cfg(any(test, feature = "embedded-fonts"))]
-pub(crate) fn register_canonical_blob(
-    collection: &mut Collection,
-    blob: Blob<u8>,
-    canonical_family: &str,
-    native_weight: f32,
-) -> Vec<FamilyId> {
-    register_canonical_blob_with(collection, blob, canonical_family, native_weight, declared_snapshot())
-}
-
-/// Testable form of [`register_canonical_blob`] taking an explicit `faces` slice.
+/// (`native_weight`), and absence of localized `name`-table aliases are known at compile time,
+/// using an explicit [`FaceWeights`] declaration snapshot `faces`. Resolves any declared override
+/// in O(1) without constructing a probe `Collection` and skips scanning OpenType `name` records on
+/// startup.
 #[cfg(any(test, feature = "embedded-fonts"))]
 pub(crate) fn register_canonical_blob_with(
     collection: &mut Collection,
