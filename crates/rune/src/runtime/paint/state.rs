@@ -168,6 +168,19 @@ pub(crate) struct PaintState {
     /// Each still text piece's quads as it last drew them (`paint_content`), replaced in place
     /// when a node's layout changes and bounded in entries and bytes.
     pub(in crate::runtime) text_quads: quads::TextQuads,
+    /// Persistent grayscale text-quad cache reserved for isolated `paint_*_at_scale` passes so
+    /// repeated scaled repaints hit warm glyph quads without polluting live `text_quads`.
+    pub(in crate::runtime) isolated_text_quads: quads::TextQuads,
+    /// Pooled per-node scratch reused across isolated `paint_*_at_scale` and
+    /// `prepare_subtree_capture` walks (`SavedNodeScratch`), released on idle `rest()`.
+    pub(in crate::runtime::paint) isolated_node_scratch: Vec<(usize, Inh, [f32; 4], f32, bool)>,
+    /// Pooled open-layer stack reused across isolated paint walks, released on idle `rest()`.
+    pub(in crate::runtime::paint) isolated_layers_scratch: Vec<(usize, usize, usize)>,
+    /// Previous isolated scaled paint's emitted `Instance` count for single-allocation reserve.
+    pub(in crate::runtime::paint) isolated_instance_cap: usize,
+    /// Cached `(build_gen, nodes_gen, node_len, max_backdrop_blur_pt)` for O(1) repeated
+    /// `backdrop_blur_crop_pad` checks in `paint_rect_at_scale`.
+    pub(in crate::runtime::paint) isolated_backdrop_blur: Option<(u64, u64, usize, f32)>,
     /// Bounded cache of gradient-shaded glyph RGBA images (`El::text_gradient`).
     pub(in crate::runtime) gradient_glyphs: super::content::GradientGlyphCache,
     /// `El::system_material` elements built this frame, in paint order.
@@ -311,6 +324,11 @@ impl PaintState {
             text_rows: HashMap::default(),
             text_fill_cursor: 0,
             text_quads: quads::TextQuads::new(),
+            isolated_text_quads: quads::TextQuads::new(),
+            isolated_node_scratch: Vec::new(),
+            isolated_layers_scratch: Vec::new(),
+            isolated_instance_cap: 0,
+            isolated_backdrop_blur: None,
             gradient_glyphs: super::content::GradientGlyphCache::new(),
             materials: Vec::new(),
             web_images: Vec::new(),
@@ -362,7 +380,25 @@ impl PaintState {
             tree,
         );
         if self.present.as_mut().is_some_and(|p| p.rest(idle_rest)) { self.present = None; }
-        if idle_rest { scratch::clear_range_pool(); }
+        if idle_rest {
+            self.isolated_text_quads.clear();
+            self.isolated_node_scratch = Vec::new();
+            self.isolated_layers_scratch = Vec::new();
+            self.isolated_instance_cap = 0;
+            self.isolated_backdrop_blur = None;
+            scratch::clear_range_pool();
+        } else {
+            self.isolated_text_quads.trim_unused(
+                |id| tree.node_index.contains_key(&id),
+                |id| tree.node_index.get(&id).is_some_and(|&i| self.seen.get(i).copied().unwrap_or(false)),
+            );
+            if self.isolated_node_scratch.capacity() > 64 {
+                self.isolated_node_scratch = Vec::new();
+            }
+            if self.isolated_layers_scratch.capacity() > 16 {
+                self.isolated_layers_scratch = Vec::new();
+            }
+        }
     }
 
     #[inline]

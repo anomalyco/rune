@@ -101,6 +101,47 @@ fn isolated_root_inh(core: &RuntimeCore, root_idx: usize) -> (Inh, InhCold) {
     (pinh, pcold)
 }
 
+/// Zero-allocation node traversal order for isolated scaled and subtree paint walks.
+#[derive(Clone, Copy)]
+pub(super) enum WalkOrder<'a> {
+    /// Storage order `0..len` without heap allocation.
+    Sequential(usize),
+    /// `PaintState::layer_paint_order[0..len]` indexed directly so `layer_paint_order` stays in
+    /// place for `close_layers_for_node`.
+    Indexed(usize),
+    /// Explicit subtree paint order slice.
+    Subtree(&'a [usize]),
+}
+
+impl WalkOrder<'_> {
+    #[inline]
+    pub(super) fn len(self) -> usize {
+        match self {
+            Self::Sequential(n) | Self::Indexed(n) => n,
+            Self::Subtree(s) => s.len(),
+        }
+    }
+
+    #[inline]
+    pub(super) fn is_empty(self) -> bool {
+        self.len() == 0
+    }
+
+    #[inline]
+    pub(super) fn at(self, pos: usize, layer_order: &[u32]) -> usize {
+        match self {
+            Self::Sequential(_) => pos,
+            Self::Indexed(_) => layer_order[pos] as usize,
+            Self::Subtree(s) => s[pos],
+        }
+    }
+
+    #[inline]
+    pub(super) fn get(self, pos: usize, layer_order: &[u32]) -> Option<usize> {
+        (pos < self.len()).then(|| self.at(pos, layer_order))
+    }
+}
+
 pub(super) struct SavedNodeScratch {
     nodes: Vec<(usize, Inh, [f32; 4], f32, bool)>,
     drawn_scale_was_empty: bool,
@@ -108,12 +149,16 @@ pub(super) struct SavedNodeScratch {
 
 pub(super) fn save_node_scratch(
     paint: &mut paint_state::PaintState,
-    order: &[usize],
+    order: WalkOrder<'_>,
     clear_drawn: bool,
 ) -> SavedNodeScratch {
     let drawn_scale_was_empty = paint.drawn_scale.is_empty();
-    let mut nodes = Vec::with_capacity(order.len());
-    for &idx in order {
+    let mut nodes = std::mem::take(&mut paint.isolated_node_scratch);
+    nodes.clear();
+    let len = order.len();
+    nodes.reserve(len);
+    for pos in 0..len {
+        let idx = order.at(pos, &paint.layer_paint_order);
         nodes.push((idx, paint.inh_scratch[idx], paint.drawn[idx], paint.drawn_scale_at(idx), paint.seen[idx]));
         if clear_drawn {
             paint.drawn[idx] = [0.0; 4];
@@ -122,7 +167,7 @@ pub(super) fn save_node_scratch(
     SavedNodeScratch { nodes, drawn_scale_was_empty }
 }
 
-pub(super) fn restore_node_scratch(paint: &mut paint_state::PaintState, saved: &SavedNodeScratch) {
+pub(super) fn restore_node_scratch(paint: &mut paint_state::PaintState, saved: &mut SavedNodeScratch) {
     let n_nodes = paint.drawn.len();
     for &(idx, inh, drawn, drawn_scale, seen) in &saved.nodes {
         paint.inh_scratch[idx] = inh;
@@ -134,6 +179,11 @@ pub(super) fn restore_node_scratch(paint: &mut paint_state::PaintState, saved: &
     }
     if saved.drawn_scale_was_empty {
         paint.drawn_scale.clear();
+    }
+    let mut buf = std::mem::take(&mut saved.nodes);
+    buf.clear();
+    if paint.isolated_node_scratch.capacity() < buf.capacity() {
+        paint.isolated_node_scratch = buf;
     }
 }
 
@@ -211,7 +261,7 @@ impl RuntimeCore {
 
     pub(super) fn run_isolated_paint_walk(
         &mut self,
-        order: &[usize],
+        order: WalkOrder<'_>,
         mode: IsolatedScaleMode,
         scope: WalkScope<'_>,
     ) -> Result<IsolatedWalkOutput, String> {
@@ -260,10 +310,11 @@ impl RuntimeCore {
         let saved_surfaces = std::mem::take(&mut self.surfaces);
         let saved_marks = std::mem::take(&mut self.marks);
         let saved_track_marks = std::mem::replace(&mut self.track_marks, false);
-        let saved_nodes = save_node_scratch(&mut self.paint, &order, false);
+        let walk_order = WalkOrder::Subtree(&order);
+        let mut saved_nodes = save_node_scratch(&mut self.paint, walk_order, false);
 
         let scope = WalkScope::Subtree { key, root_idx, root_pinh, root_pcold };
-        let walk_res = self.run_isolated_paint_walk(&order, IsolatedScaleMode::LiveNative, scope);
+        let walk_res = self.run_isolated_paint_walk(walk_order, IsolatedScaleMode::LiveNative, scope);
 
         let mut instances = std::mem::replace(&mut self.instances, saved_instances);
         self.paint.selection_rect_indices = saved_selection_rects;
@@ -271,7 +322,7 @@ impl RuntimeCore {
         self.surfaces = saved_surfaces;
         self.marks = saved_marks;
         self.track_marks = saved_track_marks;
-        restore_node_scratch(&mut self.paint, &saved_nodes);
+        restore_node_scratch(&mut self.paint, &mut saved_nodes);
 
         let mut out = walk_res?;
         out.translate_to_origin(&mut instances, &mut []);

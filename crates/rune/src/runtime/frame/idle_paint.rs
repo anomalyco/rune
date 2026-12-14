@@ -458,10 +458,21 @@ impl RuntimeCore {
             return IdleBuildSkip::Rebuild;
         }
         let cur = self.compute_idle_paint_stamp();
-        let stamp_ok = if has_dirty_shapes && self.has_dirty_active_shape() {
-            cur.matches_ignoring_active_shapes(prev)
-        } else {
+        let ignore_active_shapes = has_dirty_shapes && self.has_dirty_active_shape();
+        let ignore_hard_caret = self.has_hard_caret_slot();
+        let stamp_ok = if !ignore_active_shapes && !ignore_hard_caret {
             cur == prev
+        } else {
+            let (mut a, mut b) = (cur, prev);
+            if ignore_active_shapes {
+                a.active_shape_hash = 0;
+                b.active_shape_hash = 0;
+            }
+            if ignore_hard_caret {
+                a.caret_blink_stamp = 0;
+                b.caret_blink_stamp = 0;
+            }
+            a == b
         };
         if !stamp_ok {
             return IdleBuildSkip::Rebuild;
