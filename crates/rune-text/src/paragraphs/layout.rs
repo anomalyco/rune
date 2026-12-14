@@ -249,7 +249,9 @@ impl TextSystem {
         let no_pills_or_blocks = trimmed_ll.is_empty() && spec.pills.is_empty() && spec.span_boxes.is_empty() && spec.inline_boxes.is_empty() && spec.line_widgets.is_empty() && spec.no_wrap_ranges.is_empty() && spec.span_styles.is_empty() && spec.text_indent == 0.0 && spec.blocks.iter().all(|&b| b == Block::Paragraph);
         let forced = spec.paragraphs_flow();
         let start_flow = forced.unwrap_or(spec.plaintext_flow());
-        let hint = no_pills_or_blocks.then(|| lookup_edit_hint(content)).flatten();
+        let raw_hint = no_pills_or_blocks.then(|| lookup_edit_hint(content)).flatten();
+        let valid_hint = keying::validate_hint(raw_hint, content, spec.shape_key);
+        let keyed_hint = valid_hint.map(|(h, _)| h);
         let rebreak = prev_rc.as_deref().is_some_and(|p| p.max_width != max_width || p.align != align || p.hanging_indent != spec.hanging_indent);
         let rebreak_first = prev_rc.as_deref().is_some_and(|p| p.text_indent != spec.text_indent);
         let can_defer = no_pills_or_blocks && spec.line_height_mode == crate::LineHeightMode::Relative && (!spec.by_line || (matches!(style.family, Family::Mono | Family::SystemMono)
@@ -263,14 +265,14 @@ impl TextSystem {
                 .map(|l| &l.content);
             prev
                 .filter(|_| no_pills_or_blocks)
-                .and_then(|p| reuse_bounds(p, content, hint, lazy_source, rebreak || rebreak_first, spec.shape_key, &layout_spans, layout_disjoint, style_key, start_flow, &mut self.last_diff))
+                .and_then(|p| keying::reuse_bounds_validated(p, content, raw_hint.is_some(), valid_hint, lazy_source, rebreak || rebreak_first, &layout_spans, layout_disjoint, style_key, forced, start_flow, &mut self.last_diff))
         };
         if let Some(b) = bounds
             && prev_rc.is_some()
             && !rebreak
             && !rebreak_first
         {
-            match self.try_splice_paragraphs(spec, input, scale, max_width, align, (whole, cache_key), &mut prev_rc, take_owned_key, other, b, hint, &layout_spans, layout_disjoint, disjoint_spans, span_proof, style_key, forced, start_flow, can_defer) {
+            match self.try_splice_paragraphs(spec, input, scale, max_width, align, (whole, cache_key), &mut prev_rc, take_owned_key, other, b, keyed_hint, &layout_spans, layout_disjoint, disjoint_spans, span_proof, style_key, forced, start_flow, can_defer) {
                 splice::SpliceOutcome::Spliced(spliced) => return spliced,
                 splice::SpliceOutcome::RejectBounds => bounds = None,
                 splice::SpliceOutcome::Fallback => {}
@@ -665,7 +667,7 @@ impl TextSystem {
         let (width, full_width) = (width_top2.max, full_width_top2.max);
         exact_int_y &= y < 16_777_216.0;
         // Share layout spans across widths; omit full-doc `Rc<str>` copy when `TextEdit` rev hint is present.
-        let keyed = no_pills_or_blocks.then(|| Keyed::new(self.last_paragraphs.as_deref(), content, hint, &layout_spans, layout_disjoint, style_key, start_flow, width_top2, full_width_top2, exact_int_y));
+        let keyed = no_pills_or_blocks.then(|| Keyed::new(self.last_paragraphs.as_deref(), content, keyed_hint, &layout_spans, layout_disjoint, style_key, start_flow, width_top2, full_width_top2, exact_int_y));
         let id = types::ParagraphLayoutId::next();
         let lazy = (waiting > 0)
             .then(|| {
