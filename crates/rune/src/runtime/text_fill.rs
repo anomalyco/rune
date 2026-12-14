@@ -356,7 +356,11 @@ impl RuntimeCore {
         }
 
         let unpainted_rows = if pre_first_paint { pre_paint_rows } else { (0.0, 0.0) };
-        let unpainted_reach = effective_reach(!pre_first_paint, unpainted_rows, reach);
+        let unpainted_reach = if pre_first_paint {
+            reach.map_or(0.0, |r| (unpainted_rows.1 - unpainted_rows.0).max(0.0) * r + 1.0)
+        } else {
+            effective_reach(true, unpainted_rows, reach)
+        };
         if let Some(ix) = self.tree.fresh_input_indices() {
             for &i in &ix.inputs {
                 let n = &self.tree.nodes[i];
@@ -419,7 +423,7 @@ impl RuntimeCore {
 
         let _text_stage =
             crate::frame::stage::StageGuard::enter(crate::frame::stage::FrameStage::Text);
-        let started = bounded.then(crate::time::now);
+        let started = (bounded && !pre_first_paint).then(crate::time::now);
         let mut more = false;
         let mut shaped_any = false;
 
@@ -432,7 +436,7 @@ impl RuntimeCore {
                 }
                 budget.saturating_sub(elapsed)
             } else {
-                budget
+                std::time::Duration::MAX
             };
             let old_full_width = match self.tree.nodes[i].text_layout() {
                 Some(crate::text::TextLayout::Paragraphs(p)) if p.waiting() => {
