@@ -12,9 +12,12 @@ use std::ptr;
 use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
+pub(super) mod attach;
+pub(super) mod thread_name;
+
 use jni_sys::{
-    JNI_EDETACHED, JNI_FALSE, JNI_OK, JNI_TRUE, JNI_VERSION_1_6, JNIEnv, JNINativeMethod, JavaVM,
-    jbyte, jbyteArray, jclass, jint, jintArray, jlong, jmethodID, jobject, jsize, jstring, jvalue,
+    JNI_FALSE, JNI_OK, JNI_TRUE, JNIEnv, JNINativeMethod, JavaVM, jbyte, jbyteArray, jclass, jint,
+    jintArray, jlong, jmethodID, jobject, jsize, jstring, jvalue,
 };
 
 static JAVA_VM: AtomicPtr<JavaVM> = AtomicPtr::new(ptr::null_mut());
@@ -48,19 +51,6 @@ unsafe impl Send for ClipboardBridge {}
 // SAFETY: `RuneClipboard` methods are thread-safe and accessed via a thread-attached `JNIEnv*`.
 unsafe impl Sync for ClipboardBridge {}
 
-struct DetachGuard(*mut JavaVM);
-
-impl Drop for DetachGuard {
-    fn drop(&mut self) {
-        // SAFETY: `self.0` is the process `JavaVM*` that we attached on this thread.
-        unsafe {
-            if let Some(detach) = (**self.0).DetachCurrentThread {
-                detach(self.0);
-            }
-        }
-    }
-}
-
 /// Runs one JNI entry point's body, turning a panic into `fallback`.
 ///
 /// A panic that unwinds out of an `extern "system"` frame reaches `panic_cannot_unwind` and
@@ -87,35 +77,10 @@ pub(super) fn set_java_vm(vm: *mut JavaVM) {
     JAVA_VM.store(vm, Ordering::Release);
 }
 
-/// Runs `f` with a `JNIEnv*` attached to the current thread, detaching automatically on exit
-/// when this call attached the thread.
+/// Runs `f` with a `JNIEnv*` attached to the current thread, caching daemon attachment per
+/// thread with preserved OS thread names and detaching automatically on thread exit.
 pub(super) fn with_jni_env<R>(f: impl FnOnce(*mut JNIEnv) -> R) -> Option<R> {
-    let vm = JAVA_VM.load(Ordering::Acquire);
-    if vm.is_null() {
-        return None;
-    }
-    let mut env_ptr: *mut c_void = ptr::null_mut();
-    // SAFETY: `vm` is valid for the lifetime of the ART process; `GetEnv` writes into `env_ptr`.
-    let rc = unsafe {
-        let get_env = (**vm).GetEnv?;
-        get_env(vm, &mut env_ptr, JNI_VERSION_1_6)
-    };
-    let _detach = if rc == JNI_EDETACHED {
-        // SAFETY: attaching the current Rust thread to `vm` writes a valid `JNIEnv*` to `env_ptr`.
-        let attach_rc = unsafe {
-            let attach = (**vm).AttachCurrentThread?;
-            attach(vm, &mut env_ptr, ptr::null_mut())
-        };
-        if attach_rc != JNI_OK || env_ptr.is_null() {
-            return None;
-        }
-        Some(DetachGuard(vm))
-    } else if rc == JNI_OK && !env_ptr.is_null() {
-        None
-    } else {
-        return None;
-    };
-    Some(f(env_ptr.cast::<JNIEnv>()))
+    attach::with_jni_env(JAVA_VM.load(Ordering::Acquire), f)
 }
 
 pub(super) unsafe fn jni_clear_exception(env: *mut JNIEnv) -> bool {
