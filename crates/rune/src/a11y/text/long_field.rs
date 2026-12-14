@@ -7,7 +7,6 @@ use std::hash::{Hash, Hasher};
 
 use super::RUN_MAX_BYTES;
 use super::runs::{self, DrawnText, Line, build_visual_line, push_piece_lines_in, push_span_chunks};
-use super::spelling;
 use super::super::tree::{LINES_BOX_CLASS, LINE_CLASS, LINK_BASE, Walk, drawn_line_id, lines_box_id, round};
 use crate::runtime::caret_index;
 use crate::runtime::semantic::SemanticView;
@@ -152,7 +151,7 @@ pub(crate) fn lines_box_print(view: SemanticView<'_>, i: usize, w: &Walk) -> u64
         input.spellcheck.hash(&mut h);
         if input.spellcheck && !secure && !read_only && !e.is_secure() {
             input.spellcheck_skip.hash(&mut h);
-            crate::spell::revision().hash(&mut h);
+            crate::runtime::hooks::spell_revision().hash(&mut h);
             if e.focused {
                 view.spell_pause_caret(&n.path, e.range()).hash(&mut h);
             }
@@ -228,7 +227,7 @@ pub(in crate::a11y) fn build_lines_box(view: SemanticView<'_>, i: usize, w: &Wal
                     }
                 });
             }
-            let disp_misspelled = spelling::field_display_misspelled_in_bands(view, i, full_content, &bands);
+            let disp_misspelled = crate::runtime::hooks::a11y_field_display_misspelled_in_bands(view, i, full_content, &bands);
             if !disp_misspelled.is_empty() {
                 let drawn_len = drawn_text.len();
                 let mut elided_misspelled = Vec::with_capacity(disp_misspelled.len());
@@ -254,7 +253,7 @@ pub(in crate::a11y) fn build_lines_box(view: SemanticView<'_>, i: usize, w: &Wal
                     });
                 }
                 if !elided_misspelled.is_empty() {
-                    drawn = spelling::split_lines_for_spelling_with(
+                    drawn = crate::runtime::hooks::a11y_split_lines_for_spelling_with(
                         None,
                         drawn,
                         &elided_misspelled,
@@ -277,9 +276,9 @@ pub(in crate::a11y) fn build_lines_box(view: SemanticView<'_>, i: usize, w: &Wal
                     bands.push((l.range.start, l.range.end));
                 }
             }
-            let misspelled = spelling::field_display_misspelled_in_bands(view, i, full_content, &bands);
+            let misspelled = crate::runtime::hooks::a11y_field_display_misspelled_in_bands(view, i, full_content, &bands);
             if !misspelled.is_empty() {
-                drawn = spelling::split_lines_for_spelling_with(
+                drawn = crate::runtime::hooks::a11y_split_lines_for_spelling_with(
                     None,
                     drawn,
                     &misspelled,

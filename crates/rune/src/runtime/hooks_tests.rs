@@ -531,3 +531,254 @@ fn element_shader_and_compositor_builders_register_metal_wgsl_compiler() {
         "ElementShader and Compositor builders must register the native Metal WGSL compiler hook"
     );
 }
+
+#[test]
+fn edit_constructors_register_edit_and_selection_hooks_and_dispatch_identically() {
+    use crate::{
+        App, AppSpec, El, Ime, Key, KeyEvent, Mods, SecretInput, TextEdit, edit_access,
+        edit_access_opt, secret_input, text_input,
+    };
+
+    struct EditState {
+        body: TextEdit,
+    }
+
+    let body = TextEdit::new("hello");
+    let _ = text_input(&body, TextStyle::new(14.0, 400.0));
+    assert!(
+        edit().is_some(),
+        "text_input must register EDIT_HOOK"
+    );
+    assert!(
+        selection().is_some(),
+        "EDIT_HOOK registration must also register SELECTION_HOOK"
+    );
+
+    // Additional edit/IME entrypoints also register cleanly.
+    let _ = El::text_input_owned(TextEdit::new("owned"), TextStyle::new(14.0, 400.0));
+    let secret = SecretInput::new("secret");
+    let _ = secret_input(&secret, TextStyle::new(14.0, 400.0));
+    let _access = edit_access(|s: &mut EditState| &mut s.body);
+    let _access_opt = edit_access_opt(|s: &mut EditState| Some(&mut s.body));
+    let _ = el().ime_cursor();
+    let _ = App::new(AppSpec::new("ime", (100.0, 60.0), || (), |_, _| el()))
+        .on_ime(|_, _, _| false)
+        .on_field_menu(|_, _, _| {});
+
+    let board = crate::clipboard::memory();
+    let mut rt = Runtime::new(
+        EditState {
+            body: TextEdit::new("hello"),
+        },
+        |s: &EditState, _: &mut Cx<EditState>| {
+            text_input(&s.body, TextStyle::new(14.0, 400.0))
+                .key("field")
+                .size(200.0, 40.0)
+                .on_edit(|s: &mut EditState| &mut s.body)
+        },
+        (240.0, 80.0),
+        Env::new(true, 1.0),
+    );
+    rt.use_clipboard(&board);
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.focus("field", false));
+    rt.frame(1.0 / 60.0);
+
+    // Typing, Cmd+A, Cmd+C, and IME commit dispatch identically through EDIT_HOOK.
+    rt.key(KeyEvent {
+        key: Key::Text("!".into()),
+        mods: Mods::default(),
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.body.text, "hello!");
+
+    rt.ime(Ime::Commit(" world".into()));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.body.text, "hello! world");
+
+    let cmd = Mods {
+        cmd: true,
+        ..Mods::default()
+    };
+    rt.key(KeyEvent {
+        key: Key::Command('a'),
+        mods: cmd,
+    });
+    rt.key(KeyEvent {
+        key: Key::Command('c'),
+        mods: cmd,
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        board.text().as_deref().map(String::as_str),
+        Some("hello! world"),
+        "Cmd+A / Cmd+C in text_input must copy via EDIT_HOOK"
+    );
+
+    // Right-click opens field_menu via EDIT_HOOK.
+    let (fx, fy) = rt.find("field").expect("field rect");
+    rt.secondary_down(fx, fy);
+    rt.secondary_up(fx, fy);
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.popup_menu().is_some(),
+        "secondary click on text_input must open field_menu via EDIT_HOOK"
+    );
+}
+
+#[test]
+fn selection_and_image_menu_constructors_register_hook_and_dispatch_identically() {
+    use crate::{ImageCache, ImageMenu, Key, KeyEvent, Mods, col, text};
+
+    let _ = text("selectable").selectable(true);
+    let _ = col().selection_group(true);
+    assert!(
+        selection().is_some(),
+        "El::selectable / El::selection_group must register SELECTION_HOOK"
+    );
+
+    let cache = ImageCache::new(Arc::new(|| {}));
+    let rgba: Vec<u8> = (0..16u8).flat_map(|i| [i * 15, 255 - i * 15, 42, 255]).collect();
+    let img = cache.rgba(4, 4, rgba);
+    img.wait().expect("decoded test image");
+    let _ = el().image_menu(ImageMenu::new(&img));
+
+    let board = crate::clipboard::memory();
+    let mut rt = Runtime::new(
+        img,
+        |image: &crate::Image, _: &mut Cx<crate::Image>| {
+            col()
+                .selection_group(true)
+                .size(240.0, 120.0)
+                .child(
+                    text("alpha beta")
+                        .key("copy-me")
+                        .font(TextStyle::new(14.0, 400.0))
+                        .selectable(true),
+                )
+                .child(
+                    el().key("photo")
+                        .size(40.0, 40.0)
+                        .image_menu(ImageMenu::new(image)),
+                )
+        },
+        (240.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    rt.use_clipboard(&board);
+    rt.frame(0.0);
+
+    // Programmatic selection + Cmd+C dispatches through SELECTION_HOOK.
+    rt.update(|_, tx| tx.select_text("copy-me", 0..5));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.selected_text().as_deref(), Some("alpha"));
+
+    rt.key(KeyEvent {
+        key: Key::Command('c'),
+        mods: Mods {
+            cmd: true,
+            ..Mods::default()
+        },
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        board.text().as_deref().map(String::as_str),
+        Some("alpha"),
+        "Cmd+C on selectable text must copy via SELECTION_HOOK"
+    );
+
+    // Right-click on opted-in image opens ImageMenu via SELECTION_HOOK.
+    let (px, py) = rt.find("photo").expect("photo rect");
+    rt.secondary_down(px, py);
+    rt.secondary_up(px, py);
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.popup_menu().is_some(),
+        "secondary click on El::image_menu must open image menu via SELECTION_HOOK"
+    );
+}
+
+#[test]
+fn grid_constructors_register_grid_hook_and_paint_and_expose_a11y_identically() {
+    let row = Rc::new(GridRow::new(
+        "term row",
+        Vec::new(),
+        TextStyle::new(13.0, 400.0),
+    ));
+    assert!(
+        super::grid().is_some(),
+        "GridRow::new / grid() must register GRID_HOOK"
+    );
+
+    let mut rt = Runtime::new(
+        row,
+        |r: &Rc<GridRow>, _: &mut Cx<Rc<GridRow>>| {
+            grid(12, 8.0, 16.0, vec![Rc::clone(r)])
+                .key("term")
+                .grid_caret(2, 0)
+                .size(96.0, 32.0)
+        },
+        (120.0, 48.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    assert!(
+        !rt.instances.is_empty(),
+        "grid() must emit glyph instances via GRID_HOOK"
+    );
+
+    rt.a11y_activate("GridHookTest");
+    rt.frame(1.0 / 60.0);
+    let update = rt.a11y_update().expect("initial a11y update");
+    assert!(
+        update
+            .nodes
+            .iter()
+            .any(|(_, node)| node.value().is_some_and(|v| v.contains("term row"))),
+        "a11y tree must emit grid row text runs via GRID_HOOK"
+    );
+}
+
+#[test]
+fn virtual_constructors_register_virtual_hook_and_mount_window_identically() {
+    use crate::{GrowthSpec, ScrollSpec, col, text};
+
+    let mut rt = Runtime::new(
+        200usize,
+        |&count: &usize, _: &mut Cx<usize>| {
+            col()
+                .key("scroll")
+                .size(200.0, 120.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(
+                    col()
+                        .key("rows")
+                        .w_full()
+                        .growth(GrowthSpec::default())
+                        .virtual_rows(
+                            count,
+                            24.0,
+                            |_: &usize, i| format!("row-{i}").into(),
+                            |_: &usize, i| text(format!("item {i}")).h(24.0),
+                        ),
+                )
+        },
+        (200.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    assert!(
+        virtuals().is_some(),
+        "El::virtual_rows / El::virtualize must register VIRTUAL_HOOK"
+    );
+    assert!(
+        rt.find("row-0").is_some(),
+        "virtual_rows must mount visible rows via VIRTUAL_HOOK"
+    );
+    assert!(
+        rt.find("row-199").is_none(),
+        "virtual_rows must cull far offscreen rows via VIRTUAL_HOOK"
+    );
+}

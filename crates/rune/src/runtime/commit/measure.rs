@@ -1,7 +1,7 @@
 use super::*;
 use crate::el::ElFlags;
 
-pub(super) mod virtuals;
+pub(in crate::runtime) mod virtuals;
 pub(in crate::runtime) use virtuals::collect_virtual_inputs;
 pub(in crate::runtime) use virtuals::resize_proportion::ResizeProportions;
 

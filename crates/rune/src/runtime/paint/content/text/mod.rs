@@ -13,7 +13,7 @@ use super::{icon::IconPaint, *};
 
 /// Shared per-leaf geometry and paint state across text setup, field overlays, decorations and
 /// glyph emission.
-pub(in crate::runtime::paint) struct TextLeaf {
+pub(in crate::runtime) struct TextLeaf {
     pub(in crate::runtime::paint) i: usize,
     pub(in crate::runtime::paint) text_start: usize,
     pub(in crate::runtime::paint) s: f32,
@@ -163,7 +163,7 @@ impl RuntimeCore {
                 && (laid.single().is_some() || laid.custom().is_some())
             {
                 let flow = laid.view();
-                let raw_scroll = single_line_scroll(&mut self.edit.input_scroll, &n.path, inp, spec.display_str(Some(inp)), flow, s, (x1 - x0) / tk.max(1e-4));
+                let raw_scroll = crate::runtime::hooks::single_line_scroll(&mut self.edit.input_scroll, &n.path, inp, spec.display_str(Some(inp)), flow, s, (x1 - x0) / tk.max(1e-4));
                 Some((raw_scroll, flow.full_width() * tk > x1 - x0 || raw_scroll.abs() > 0.0))
             } else {
                 None

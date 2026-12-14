@@ -540,7 +540,13 @@ fn windows_active_layout_uses_ime() -> bool {
 /// using a non-IME keyboard layout, pre-associates the Win32 `HIMC` (`ImeAllowed::Parked`)
 /// during an idle post-frame turn so the first keystroke avoids the `msctf.dll` activation stall.
 #[cfg(target_os = "windows")]
+#[inline]
 pub(crate) fn prewarm_win32_ime(window: &Window, rt: &RuntimeCore, ime_state: &mut ImeSync) {
+    crate::runtime::hooks::prewarm_win32_ime(window, rt, ime_state);
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn prewarm_win32_ime_impl(window: &Window, rt: &RuntimeCore, ime_state: &mut ImeSync) {
     // Only park `HIMC` when the `RUNI` subclass is active so unfocused IME suppression and
     // `WM_INPUTLANGCHANGE` layout-switch detachment are guaranteed.
     if !crate::platform::ime::install(window) {
@@ -562,8 +568,19 @@ pub(crate) fn prewarm_win32_ime(window: &Window, rt: &RuntimeCore, ime_state: &m
 }
 
 /// Synchronizes a window's OS IME allowance, cursor area, and published text with the runtime.
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[cfg_attr(any(target_arch = "wasm32", target_os = "ios", target_os = "android"), allow(dead_code))]
+#[inline]
 pub(crate) fn sync_ime(
+    window: &Window,
+    rt: &mut RuntimeCore,
+    ime_state: &mut ImeSync,
+    focused: bool,
+) {
+    crate::runtime::hooks::sync_ime(window, rt, ime_state, focused);
+}
+
+#[cfg_attr(any(target_arch = "wasm32", target_os = "ios", target_os = "android"), allow(dead_code))]
+pub(crate) fn sync_ime_impl(
     window: &Window,
     rt: &mut RuntimeCore,
     ime_state: &mut ImeSync,

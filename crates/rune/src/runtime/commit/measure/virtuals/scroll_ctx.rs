@@ -89,7 +89,7 @@ impl RuntimeCore {
 /// viewport each windows against, as `window_tree` would find them. False when one can't be
 /// windowed without expanding: a list built from children, or a memo given extra children.
 #[derive(Clone, Copy)]
-pub(in crate::runtime::commit) struct ScrollCtx<'a> {
+pub(in crate::runtime) struct ScrollCtx<'a> {
     pub(in crate::runtime::commit::measure) path: &'a str,
     pub(in crate::runtime::commit::measure) sticky: bool,
     pub(super) axes: crate::el::ScrollAxes,

@@ -469,7 +469,7 @@ impl crate::runtime::RuntimeCore {
 
     /// The `El::on_selection_change` calls owed since the last check: each element whose part
     /// of the selection changed, started or cleared.
-    pub(in crate::runtime) fn selection_changes(
+    pub(in crate::runtime) fn selection_changes_impl(
         &mut self,
         app: &dyn crate::runtime::ViewDriver,
     ) -> Vec<crate::runtime::Action> {

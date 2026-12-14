@@ -28,9 +28,7 @@ impl RuntimeCore {
         self.follow_font_families();
         // Sync live page URL in case a programmatic `web::push_url` / `replace_url` ran reentrantly.
         self.sync_live_page_url();
-        for v in self.commit.virtuals.values_mut() {
-            v.frame_begins();
-        }
+        hooks::virtual_frame_begins(&mut self.commit.virtuals);
         self.frame.cache_counts = crate::FrameCacheCounts::default();
         let (memo_hits0, memo_misses0) = self.commit.memo_counts();
         self.paint.reset_keep_frame_counts();
@@ -186,7 +184,7 @@ impl RuntimeCore {
         // Marks are paint's (`paint::content`), and this frame paints: a pause that ends or words
         // the checker brought back show without the view running again.
         let (wake, spell_marked) =
-            crate::spell::pause::tick(&mut self.edit.spell_watch, self.clock);
+            hooks::spell_pause_tick(&mut self.edit.spell_watch, self.clock);
         if let Some(at) = wake
             && let Some(delay) = Tx::wake_delay(at, self.clock)
         {
