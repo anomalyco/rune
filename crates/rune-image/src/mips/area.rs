@@ -13,11 +13,36 @@ const WEIGHT_SUM: u32 = 1 << WEIGHT_BITS;
 const WEIGHT_HALF: u64 = 1u64 << (WEIGHT_BITS - 1);
 
 /// Output-row polling interval for mid-resample cancellation checks.
-const ALIVE_ROW_STRIDE: u32 = 32;
+pub(super) const ALIVE_ROW_STRIDE: u32 = 32;
 /// Source-row polling interval inside large vertical filter spans or opaque pre-scans.
-const ALIVE_SRC_STRIDE: usize = 64;
+pub(super) const ALIVE_SRC_STRIDE: usize = 64;
 /// Peak scratch ceiling for linear-`u16` strip dyadic `2×` pre-halving (`48 KiB`).
 const MAX_DYADIC_STRIP_BYTES: u64 = 48_000;
+/// Maximum single-axis downscale ratio for 24-bit fixed-point `AxisWeights` (`16,384×`, keeping
+/// `>= 1024` fixed-point weight units per tap). Larger ratios use exact `f64` area resampling.
+const MAX_FIXED_POINT_RATIO: u64 = 16_384;
+
+#[cold]
+#[inline(never)]
+fn oom_err() -> ImageError {
+    ImageError("out of memory allocating RGBA resampling buffer".into())
+}
+
+/// Fallibly allocates a zero-initialized scratch vector of `len` elements.
+pub(super) fn try_vec_zeroed<T: Copy>(len: usize, zero: T) -> Result<Vec<T>, ImageError> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(len).map_err(|_| oom_err())?;
+    v.resize(len, zero);
+    Ok(v)
+}
+
+/// Fallibly resizes a reusable scratch vector to `len` elements without aborting on OOM.
+fn try_resize_zeroed<T: Copy>(v: &mut Vec<T>, len: usize, zero: T) -> Result<(), ImageError> {
+    v.clear();
+    v.try_reserve_exact(len).map_err(|_| oom_err())?;
+    v.resize(len, zero);
+    Ok(())
+}
 
 pub(super) trait SourcePixel: Copy {
     const OPAQUE: bool;
@@ -57,12 +82,18 @@ pub(crate) struct AxisWeights {
 }
 
 impl AxisWeights {
-    pub(crate) fn new(src_len: u32, dst_len: u32) -> Self {
+    pub(crate) fn try_new(src_len: u32, dst_len: u32) -> Result<Self, ImageError> {
         let src_f = f64::from(src_len);
         let dst_f = f64::from(dst_len);
-        let est_taps = (src_len as usize).saturating_add(dst_len as usize * 2);
-        let mut spans = Vec::with_capacity(dst_len as usize);
-        let mut weights = Vec::with_capacity(est_taps);
+        let dst_usize = usize::try_from(dst_len).map_err(|_| oom_err())?;
+        let est_taps = usize::try_from(src_len)
+            .ok()
+            .and_then(|s| dst_usize.checked_mul(2).and_then(|d2| s.checked_add(d2)))
+            .ok_or_else(oom_err)?;
+        let mut spans = Vec::new();
+        spans.try_reserve_exact(dst_usize).map_err(|_| oom_err())?;
+        let mut weights = Vec::new();
+        weights.try_reserve_exact(est_taps).map_err(|_| oom_err())?;
         for d in 0..dst_len {
             let s0 = (f64::from(d) * src_f / dst_f).min(src_f);
             let s1 = if d + 1 == dst_len {
@@ -89,7 +120,7 @@ impl AxisWeights {
             }
             spans.push(AxisSpan { start, offset, len: end - start });
         }
-        Self { spans, weights }
+        Ok(Self { spans, weights })
     }
 
     #[inline(always)]
@@ -285,11 +316,10 @@ fn halve_source_strip_linear_u16<P: SourcePixel>(
     out_rows: u32,
     out: &mut Vec<[u16; 3]>,
     dec: &[u16; 256],
-) {
+) -> Result<(), ImageError> {
     let w = w as usize;
     let nw = w / 2;
-    out.clear();
-    out.resize(out_rows as usize * nw, [0; 3]);
+    try_resize_zeroed(out, out_rows as usize * nw, [0; 3])?;
     let dst_rows = out.chunks_exact_mut(nw);
     for (y, dst_row) in (0..out_rows as usize).zip(dst_rows) {
         let row0 = &strip[2 * y * w..(2 * y + 1) * w];
@@ -323,16 +353,21 @@ fn halve_source_strip_linear_u16<P: SourcePixel>(
             ];
         }
     }
+    Ok(())
 }
 
 /// Pure linear `u16` `2×2` box-halving step (`sw × sh` -> `(sw/2) × (sh/2)`) with zero sRGB
 /// re-encoding between dyadic levels.
-fn halve_linear_u16_rows(sw: u32, sh: u32, src: &[[u16; 3]], out: &mut Vec<[u16; 3]>) {
+fn halve_linear_u16_rows(
+    sw: u32,
+    sh: u32,
+    src: &[[u16; 3]],
+    out: &mut Vec<[u16; 3]>,
+) -> Result<(), ImageError> {
     let w = sw as usize;
     let nw = w / 2;
     let nh = (sh / 2) as usize;
-    out.clear();
-    out.resize(nh * nw, [0; 3]);
+    try_resize_zeroed(out, nh * nw, [0; 3])?;
     let dst_rows = out.chunks_exact_mut(nw);
     for (y, dst_row) in (0..nh).zip(dst_rows) {
         let row0 = &src[2 * y * w..(2 * y + 1) * w];
@@ -350,6 +385,7 @@ fn halve_linear_u16_rows(sw: u32, sh: u32, src: &[[u16; 3]], out: &mut Vec<[u16;
             ];
         }
     }
+    Ok(())
 }
 
 /// Halves `1 << shifts` opaque source rows down to 1 linear-`u16` RGB row of width `w >> shifts`
@@ -361,28 +397,72 @@ fn halve_strip_to_one_linear_row<P: SourcePixel>(
     cur: &mut Vec<[u16; 3]>,
     next: &mut Vec<[u16; 3]>,
     dec: &[u16; 256],
-) {
+) -> Result<(), ImageError> {
     let mut sw = w >> 1;
     let mut sh = 1u32 << (shifts - 1);
-    halve_source_strip_linear_u16(w, strip, sh, cur, dec);
+    halve_source_strip_linear_u16(w, strip, sh, cur, dec)?;
     for _ in 1..shifts {
-        halve_linear_u16_rows(sw, sh, cur, next);
+        halve_linear_u16_rows(sw, sh, cur, next)?;
         std::mem::swap(cur, next);
         sw >>= 1;
         sh >>= 1;
     }
+    Ok(())
 }
 
 /// Fallibly allocates an output straight-alpha RGBA8 buffer for `nw × nh` pixels.
-fn alloc_rgba_out(nw: u32, nh: u32) -> Result<Vec<u8>, ImageError> {
+pub(super) fn alloc_rgba_out(nw: u32, nh: u32) -> Result<Vec<u8>, ImageError> {
     let len = usize::try_from(nw)
         .ok()
         .and_then(|w| usize::try_from(nh).ok().and_then(|h| w.checked_mul(h)?.checked_mul(4)))
         .ok_or_else(|| ImageError("RGBA output dimensions overflow buffer size".into()))?;
     let mut out = Vec::new();
-    out.try_reserve_exact(len)
-        .map_err(|_| ImageError("out of memory allocating RGBA output buffer".into()))?;
+    out.try_reserve_exact(len).map_err(|_| oom_err())?;
     Ok(out)
+}
+
+/// Validates dimensions, byte length, raster caps, and axis filter-table budget for
+/// [`downsample_rgba`] before any allocation occurs.
+pub(crate) fn validate_downsample_rgba(
+    width: u32,
+    height: u32,
+    byte_len: usize,
+    dst_width: u32,
+    dst_height: u32,
+) -> Result<(), ImageError> {
+    if width == 0 || height == 0 || dst_width == 0 || dst_height == 0 {
+        return Err(ImageError("RGBA image dimensions must be non-zero".into()));
+    }
+    if dst_width > width || dst_height > height {
+        return Err(ImageError(
+            "downsample_rgba only supports downscaling (destination exceeds source dimensions)"
+                .into(),
+        ));
+    }
+    if dst_width > crate::MAX_SIDE
+        || dst_height > crate::MAX_SIDE
+        || u64::from(dst_width) * u64::from(dst_height) * 4 > crate::MAX_ALLOC
+    {
+        return Err(ImageError(
+            "RGBA destination dimensions exceed maximum raster limits".into(),
+        ));
+    }
+    let expected = usize::try_from(width)
+        .ok()
+        .and_then(|w| usize::try_from(height).ok().and_then(|h| w.checked_mul(h)?.checked_mul(4)));
+    if expected != Some(byte_len) {
+        return Err(ImageError(
+            "RGBA buffer length does not match width * height * 4".into(),
+        ));
+    }
+    if u64::from(width) + 2 * u64::from(dst_width) > crate::MAX_PIXELS
+        || u64::from(height) + 2 * u64::from(dst_height) > crate::MAX_PIXELS
+    {
+        return Err(ImageError(
+            "RGBA source dimensions exceed maximum filter table budget".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Downscales straight-alpha sRGB RGBA8 pixels (`width * height * 4` bytes, rows top first)
@@ -410,42 +490,10 @@ pub fn downsample_rgba(
     dst_width: u32,
     dst_height: u32,
 ) -> Result<Vec<u8>, ImageError> {
-    if width == 0 || height == 0 || dst_width == 0 || dst_height == 0 {
-        return Err(ImageError("RGBA image dimensions must be non-zero".into()));
-    }
-    if dst_width > width || dst_height > height {
-        return Err(ImageError(
-            "downsample_rgba only supports downscaling (destination exceeds source dimensions)"
-                .into(),
-        ));
-    }
-    if dst_width > crate::MAX_SIDE
-        || dst_height > crate::MAX_SIDE
-        || u64::from(dst_width) * u64::from(dst_height) * 4 > crate::MAX_ALLOC
-    {
-        return Err(ImageError(
-            "RGBA destination dimensions exceed maximum raster limits".into(),
-        ));
-    }
-    let expected = usize::try_from(width)
-        .ok()
-        .and_then(|w| usize::try_from(height).ok().and_then(|h| w.checked_mul(h)?.checked_mul(4)));
-    if expected != Some(rgba.len()) {
-        return Err(ImageError(
-            "RGBA buffer length does not match width * height * 4".into(),
-        ));
-    }
-    if u64::from(width) + 2 * u64::from(dst_width) > crate::MAX_PIXELS
-        || u64::from(height) + 2 * u64::from(dst_height) > crate::MAX_PIXELS
-    {
-        return Err(ImageError(
-            "RGBA source dimensions exceed maximum filter table budget".into(),
-        ));
-    }
+    validate_downsample_rgba(width, height, rgba.len(), dst_width, dst_height)?;
     if (dst_width, dst_height) == (width, height) {
         let mut out = Vec::new();
-        out.try_reserve_exact(rgba.len())
-            .map_err(|_| ImageError("out of memory allocating RGBA output buffer".into()))?;
+        out.try_reserve_exact(rgba.len()).map_err(|_| oom_err())?;
         out.extend_from_slice(rgba);
         return Ok(out);
     }
@@ -482,7 +530,11 @@ fn downsample_dyadic_opaque_alive<P: SourcePixel>(
                 return None;
             }
             let base = y as usize * strip_pixels;
-            halve_strip_to_one_linear_row(w, &src[base..base + strip_pixels], shifts, &mut cur, &mut next, dec);
+            if let Err(err) = halve_strip_to_one_linear_row(
+                w, &src[base..base + strip_pixels], shifts, &mut cur, &mut next, dec,
+            ) {
+                return Some(Err(err));
+            }
             for p in &cur {
                 out.extend_from_slice(&[
                     srgb.encode_u16_opaque(p[0]),
@@ -495,10 +547,22 @@ fn downsample_dyadic_opaque_alive<P: SourcePixel>(
         return Some(Ok(out));
     }
 
-    let x_weights = AxisWeights::new(cw, nw);
-    let y_weights = AxisWeights::new(ch, nh);
-    let mut horiz = vec![[0u32; 3]; nw as usize];
-    let mut vert = vec![[0u64; 3]; nw as usize];
+    let x_weights = match AxisWeights::try_new(cw, nw) {
+        Ok(v) => v,
+        Err(err) => return Some(Err(err)),
+    };
+    let y_weights = match AxisWeights::try_new(ch, nh) {
+        Ok(v) => v,
+        Err(err) => return Some(Err(err)),
+    };
+    let mut horiz = match try_vec_zeroed(nw as usize, [0u32; 3]) {
+        Ok(v) => v,
+        Err(err) => return Some(Err(err)),
+    };
+    let mut vert = match try_vec_zeroed(nw as usize, [0u64; 3]) {
+        Ok(v) => v,
+        Err(err) => return Some(Err(err)),
+    };
     for y in 0..nh {
         if y % ALIVE_ROW_STRIDE == 0 && !alive() {
             return None;
@@ -514,7 +578,11 @@ fn downsample_dyadic_opaque_alive<P: SourcePixel>(
             }
             let hy = (ys.start + yi as u32) as usize;
             let base = hy * strip_pixels;
-            halve_strip_to_one_linear_row(w, &src[base..base + strip_pixels], shifts, &mut cur, &mut next, dec);
+            if let Err(err) = halve_strip_to_one_linear_row(
+                w, &src[base..base + strip_pixels], shifts, &mut cur, &mut next, dec,
+            ) {
+                return Some(Err(err));
+            }
             horiz_opaque_linear_u16(&cur, &x_weights, &mut horiz);
             accum_vert_opaque(&horiz, wy, &mut vert);
         }
@@ -568,6 +636,12 @@ pub(super) fn downsample_area_alive<P: SourcePixel>(
         opaque
     };
 
+    if u64::from(w) > u64::from(nw) * MAX_FIXED_POINT_RATIO
+        || u64::from(h) > u64::from(nh) * MAX_FIXED_POINT_RATIO
+    {
+        return super::precise::downsample_area_f64_alive(w, h, src, nw, nh, is_opaque, alive);
+    }
+
     if is_opaque {
         let mut shifts = 0u32;
         let mut cw = w;
@@ -597,10 +671,22 @@ pub(super) fn downsample_area_alive<P: SourcePixel>(
             Ok(out) => out,
             Err(err) => return Some(Err(err)),
         };
-        let x_weights = AxisWeights::new(w, nw);
-        let y_weights = AxisWeights::new(h, nh);
-        let mut horiz = vec![[0u32; 3]; nw as usize];
-        let mut vert = vec![[0u64; 3]; nw as usize];
+        let x_weights = match AxisWeights::try_new(w, nw) {
+            Ok(v) => v,
+            Err(err) => return Some(Err(err)),
+        };
+        let y_weights = match AxisWeights::try_new(h, nh) {
+            Ok(v) => v,
+            Err(err) => return Some(Err(err)),
+        };
+        let mut horiz = match try_vec_zeroed(nw as usize, [0u32; 3]) {
+            Ok(v) => v,
+            Err(err) => return Some(Err(err)),
+        };
+        let mut vert = match try_vec_zeroed(nw as usize, [0u64; 3]) {
+            Ok(v) => v,
+            Err(err) => return Some(Err(err)),
+        };
         for y in 0..nh {
             if y % ALIVE_ROW_STRIDE == 0 && !alive() {
                 return None;
@@ -628,10 +714,22 @@ pub(super) fn downsample_area_alive<P: SourcePixel>(
         Ok(out) => out,
         Err(err) => return Some(Err(err)),
     };
-    let x_weights = AxisWeights::new(w, nw);
-    let y_weights = AxisWeights::new(h, nh);
-    let mut horiz = vec![[0u32; 4]; nw as usize];
-    let mut vert = vec![[0u64; 4]; nw as usize];
+    let x_weights = match AxisWeights::try_new(w, nw) {
+        Ok(v) => v,
+        Err(err) => return Some(Err(err)),
+    };
+    let y_weights = match AxisWeights::try_new(h, nh) {
+        Ok(v) => v,
+        Err(err) => return Some(Err(err)),
+    };
+    let mut horiz = match try_vec_zeroed(nw as usize, [0u32; 4]) {
+        Ok(v) => v,
+        Err(err) => return Some(Err(err)),
+    };
+    let mut vert = match try_vec_zeroed(nw as usize, [0u64; 4]) {
+        Ok(v) => v,
+        Err(err) => return Some(Err(err)),
+    };
     for y in 0..nh {
         if y % ALIVE_ROW_STRIDE == 0 && !alive() {
             return None;

@@ -4,6 +4,7 @@ use super::{ColorGamut, Decoded, ImageError, Mip, MipChain};
 
 mod area;
 mod halve;
+mod precise;
 mod srgb;
 
 pub use area::downsample_rgba;
@@ -11,7 +12,7 @@ use area::{downsample_area_alive, downsample_rgba_alive};
 #[allow(unused_imports)]
 pub(crate) use area::{
     AxisWeights, accum_vert_opaque, accum_vert_rgba, emit_opaque_row, emit_rgba_row,
-    horiz_opaque_rgb, horiz_opaque_rgba, horiz_rgba,
+    horiz_opaque_rgb, horiz_opaque_rgba, horiz_rgba, validate_downsample_rgba,
 };
 use halve::downsample_mip_rows;
 use srgb::SRGB;

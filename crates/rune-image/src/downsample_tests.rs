@@ -2,6 +2,7 @@
 //! `8192` px/side, linear-premultiplied sRGB accuracy, 1:1 exact bit-identity, and upfront input
 //! validation without external codec dependencies.
 
+use crate::mips::validate_downsample_rgba;
 use crate::{MAX_PIXELS, MAX_SIDE, downsample_rgba};
 
 fn fill_solid(width: u32, height: u32, px: [u8; 4]) -> Vec<u8> {
@@ -178,9 +179,63 @@ fn downsample_rgba_rejects_invalid_inputs_without_panicking() {
     assert!(downsample_rgba(4, 4, &too_long, 2, 2).is_err());
     assert!(downsample_rgba(1, 1, &[], 1, 1).is_err());
 
-    // Overflowing dimensions and filter-table budget bounds.
+    // Overflowing dimensions.
     assert!(downsample_rgba(u32::MAX, u32::MAX, &[], 1, 1).is_err());
     assert!(downsample_rgba(u32::MAX, 2, &[], 1, 1).is_err());
     assert!(downsample_rgba(1 << 16, 1 << 16, &[], 1, 1).is_err());
-    assert!(downsample_rgba((MAX_PIXELS + 1) as u32, 1, &[], 1, 1).is_err());
+}
+
+#[test]
+fn downsample_rgba_extreme_ratio_alternating_pixels_preserves_linear_midpoint() {
+    // 65,536 × 1 -> 1 × 1 crosses the 16,384× exact-f64 fallback threshold on all targets
+    // (including wasm32): alternating black/white must average to linear 0.5 = sRGB 188 (±1).
+    let wide_bw = [0u8, 0, 0, 255, 255, 255, 255, 255].repeat(32_768);
+    let out_op = downsample_rgba(65_536, 1, &wide_bw, 1, 1).expect("65536x1 -> 1x1 opaque");
+    assert_eq!(out_op.len(), 4);
+    assert!((187..=189).contains(&out_op[0]), "expected sRGB ~188, got {:?}", out_op);
+    assert_eq!(out_op[0], out_op[1]);
+    assert_eq!(out_op[1], out_op[2]);
+    assert_eq!(out_op[3], 255);
+
+    // Translucent extreme ratio: alternating opaque red and transparent green must not bleed green.
+    let wide_tr = [255u8, 0, 0, 255, 0, 255, 0, 0].repeat(32_768);
+    let out_tr = downsample_rgba(65_536, 1, &wide_tr, 1, 1).expect("65536x1 -> 1x1 translucent");
+    assert_eq!(out_tr[0], 255);
+    assert_eq!(out_tr[1], 0);
+    assert_eq!(out_tr[2], 0);
+    assert!((127..=128).contains(&out_tr[3]), "expected ~128 alpha, got {:?}", out_tr);
+
+    // 33,554,432 × 1 -> 1 × 1 (2× the 24-bit fixed-point weight sum) where 24-bit quantization
+    // would otherwise emit alternating [1, 0] taps and collapse alternating black/white to 0 or 255.
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let huge_bw = [0u8, 0, 0, 255, 255, 255, 255, 255].repeat(16_777_216);
+        let out_huge = downsample_rgba(33_554_432, 1, &huge_bw, 1, 1)
+            .expect("33554432x1 -> 1x1 extreme ratio");
+        assert_eq!(out_huge.len(), 4);
+        assert!((187..=189).contains(&out_huge[0]), "expected sRGB ~188, got {:?}", out_huge);
+        assert_eq!(out_huge[0], out_huge[1]);
+        assert_eq!(out_huge[1], out_huge[2]);
+        assert_eq!(out_huge[3], 255);
+    }
+}
+
+#[test]
+fn validate_downsample_rgba_enforces_filter_table_budget_after_length_check() {
+    // Exact budget boundary: src + 2 * dst == MAX_PIXELS succeeds without allocating pixels.
+    let ok_side = (MAX_PIXELS - 2) as u32;
+    let ok_bytes = ok_side as usize * 4;
+    assert!(validate_downsample_rgba(ok_side, 1, ok_bytes, 1, 1).is_ok());
+    assert!(validate_downsample_rgba(1, ok_side, ok_bytes, 1, 1).is_ok());
+
+    // One pixel past budget with a matching byte length genuinely hits the filter-table budget error.
+    let over_side = (MAX_PIXELS - 1) as u32;
+    let over_bytes = over_side as usize * 4;
+    let err_w = validate_downsample_rgba(over_side, 1, over_bytes, 1, 1)
+        .expect_err("horizontal filter-table budget must reject src + 2*dst > MAX_PIXELS");
+    assert!(err_w.0.contains("filter table budget"), "unexpected error: {}", err_w);
+
+    let err_h = validate_downsample_rgba(1, over_side, over_bytes, 1, 1)
+        .expect_err("vertical filter-table budget must reject src + 2*dst > MAX_PIXELS");
+    assert!(err_h.0.contains("filter table budget"), "unexpected error: {}", err_h);
 }
