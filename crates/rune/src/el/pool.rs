@@ -1,7 +1,7 @@
 //! Thread-local allocation pools for transient `El` tree builds:
 //!
 //! - Size-classed `Vec<El>` child buffers (`cap <= 4`, `<= 8`, `<= 16`, `<= 64`, `<= 256`, bounded
-//!   by `MAX_CHILDREN_POOL_BYTES = 8 MiB`),
+//!   by `MAX_CHILDREN_POOL_BYTES = 40 MiB`),
 //! - Two oversized `large_children` `Vec<El>` slots (`cap > 256`, bounded by
 //!   `MAX_LARGE_CHILDREN_POOL_BYTES = 16 MiB`, avoiding OS `VirtualAlloc`/`mmap` churn on large
 //!   flat lists such as `col().children(50k)`),
@@ -40,8 +40,10 @@ static EL_POOL_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.el.pool");
 const BUCKET_CAPS: [usize; 5] = [4, 8, 16, 64, 256];
 const MAX_CHILDREN_CAP: usize = BUCKET_CAPS[BUCKET_CAPS.len() - 1];
 
-/// Maximum combined heap bytes retained across all size-classed `Vec<El>` child buffers (`8 MiB`).
-pub(crate) const MAX_CHILDREN_POOL_BYTES: usize = 8 << 20;
+/// Maximum combined heap bytes retained across all size-classed `Vec<El>` child buffers (`40 MiB`,
+/// covering 50k-row eager rebuilds with zero `malloc`/`free` churn; trimmed to
+/// `TRIM_KEEP_CHILDREN_PER_BUCKET` on active trim and drained to `0 B` on idle `rest()`).
+pub(crate) const MAX_CHILDREN_POOL_BYTES: usize = 40 << 20;
 
 /// Number of oversized `Vec<El>` slots (`cap > 256`) kept warm across active rebuilds.
 const MAX_LARGE_CHILDREN_SLOTS: usize = 2;

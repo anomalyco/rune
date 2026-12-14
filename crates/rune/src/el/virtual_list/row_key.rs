@@ -72,6 +72,24 @@ impl RowKey {
         }
     }
 
+    /// Compares this key's UTF-8 bytes against `other` using inline word-wise fixed-chunk loads
+    /// for short keys (`<= 16` bytes) to avoid per-row `memcmp` calls across large list scans.
+    #[inline(always)]
+    pub(crate) fn eq_str(&self, other: &str) -> bool {
+        let b = other.as_bytes();
+        let a = match &self.0 {
+            RowKeyRepr::Inline { len, bytes } => {
+                let n = usize::from(*len);
+                if n != b.len() {
+                    return false;
+                }
+                &bytes[..n.min(INLINE_CAP)]
+            }
+            RowKeyRepr::Spilled(s) => s.as_bytes(),
+        };
+        eq_bytes_fast(a, b)
+    }
+
     /// Borrows this key as a `&str`.
     #[inline]
     pub(crate) fn as_str(&self) -> &str {
@@ -147,10 +165,56 @@ impl Borrow<str> for RowKey {
     }
 }
 
+#[inline(always)]
+fn eq_bytes_fast(a: &[u8], b: &[u8]) -> bool {
+    let len = a.len();
+    if len != b.len() {
+        return false;
+    }
+    if len <= 16 {
+        if len >= 8 {
+            return match (
+                a.first_chunk::<8>(),
+                b.first_chunk::<8>(),
+                a.last_chunk::<8>(),
+                b.last_chunk::<8>(),
+            ) {
+                (Some(a0), Some(b0), Some(a1), Some(b1)) => {
+                    u64::from_ne_bytes(*a0) == u64::from_ne_bytes(*b0)
+                        && u64::from_ne_bytes(*a1) == u64::from_ne_bytes(*b1)
+                }
+                _ => false,
+            };
+        }
+        if len >= 4 {
+            return match (
+                a.first_chunk::<4>(),
+                b.first_chunk::<4>(),
+                a.last_chunk::<4>(),
+                b.last_chunk::<4>(),
+            ) {
+                (Some(a0), Some(b0), Some(a1), Some(b1)) => {
+                    u32::from_ne_bytes(*a0) == u32::from_ne_bytes(*b0)
+                        && u32::from_ne_bytes(*a1) == u32::from_ne_bytes(*b1)
+                }
+                _ => false,
+            };
+        }
+        return match len {
+            0 => true,
+            1 => a[0] == b[0],
+            2 => a[0] == b[0] && a[1] == b[1],
+            3 => a[0] == b[0] && a[1] == b[1] && a[2] == b[2],
+            _ => unreachable!(),
+        };
+    }
+    a == b
+}
+
 impl PartialEq for RowKey {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
-        self.as_bytes() == other.as_bytes()
+        eq_bytes_fast(self.as_bytes(), other.as_bytes())
     }
 }
 
@@ -180,56 +244,62 @@ impl Hash for RowKey {
 impl PartialEq<str> for RowKey {
     #[inline]
     fn eq(&self, other: &str) -> bool {
-        self.as_bytes() == other.as_bytes()
+        self.eq_str(other)
     }
 }
 
 impl PartialEq<&str> for RowKey {
     #[inline]
     fn eq(&self, other: &&str) -> bool {
-        self.as_bytes() == other.as_bytes()
+        self.eq_str(other)
     }
 }
 
 impl PartialEq<String> for RowKey {
     #[inline]
     fn eq(&self, other: &String) -> bool {
-        self.as_bytes() == other.as_bytes()
+        self.eq_str(other.as_str())
     }
 }
 
 impl PartialEq<Cow<'_, str>> for RowKey {
     #[inline]
     fn eq(&self, other: &Cow<'_, str>) -> bool {
-        self.as_bytes() == other.as_bytes()
+        match other {
+            Cow::Borrowed(s) => self.eq_str(s),
+            Cow::Owned(s) => self.eq_str(s.as_str()),
+        }
     }
 }
 
 impl PartialEq<RowKey> for str {
     #[inline]
     fn eq(&self, other: &RowKey) -> bool {
-        self.as_bytes() == other.as_bytes()
+        other.eq_str(self)
     }
 }
 
 impl PartialEq<RowKey> for &str {
     #[inline]
     fn eq(&self, other: &RowKey) -> bool {
-        self.as_bytes() == other.as_bytes()
+        other.eq_str(self)
     }
 }
 
 impl PartialEq<RowKey> for String {
     #[inline]
     fn eq(&self, other: &RowKey) -> bool {
-        self.as_bytes() == other.as_bytes()
+        other.eq_str(self.as_str())
     }
 }
 
 impl PartialEq<RowKey> for Cow<'_, str> {
     #[inline]
     fn eq(&self, other: &RowKey) -> bool {
-        self.as_bytes() == other.as_bytes()
+        match self {
+            Cow::Borrowed(s) => other.eq_str(s),
+            Cow::Owned(s) => other.eq_str(s.as_str()),
+        }
     }
 }
 

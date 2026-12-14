@@ -52,6 +52,14 @@ pub(super) trait ErasedRowSource {
     fn cow_key<'a>(&self, state: crate::states::StatesRef<'a>, index: usize) -> Cow<'a, str>;
 }
 
+#[inline(always)]
+fn cow_eq_row_key(key: Cow<'_, str>, expected: &RowKey) -> bool {
+    match key {
+        Cow::Borrowed(s) => expected.eq_str(s),
+        Cow::Owned(s) => expected.eq_str(s.as_str()),
+    }
+}
+
 #[inline]
 fn cow_common_prefix_slice<'a, T: Copy>(
     st: T,
@@ -62,14 +70,10 @@ fn cow_common_prefix_slice<'a, T: Copy>(
     let len = slice.len();
     let mut i = 0usize;
     while i + 4 <= len {
-        let k0 = key(st, base_idx + i);
-        let k1 = key(st, base_idx + i + 1);
-        let k2 = key(st, base_idx + i + 2);
-        let k3 = key(st, base_idx + i + 3);
-        let b0 = k0.as_bytes() == slice[i].as_bytes();
-        let b1 = k1.as_bytes() == slice[i + 1].as_bytes();
-        let b2 = k2.as_bytes() == slice[i + 2].as_bytes();
-        let b3 = k3.as_bytes() == slice[i + 3].as_bytes();
+        let b0 = cow_eq_row_key(key(st, base_idx + i), &slice[i]);
+        let b1 = cow_eq_row_key(key(st, base_idx + i + 1), &slice[i + 1]);
+        let b2 = cow_eq_row_key(key(st, base_idx + i + 2), &slice[i + 2]);
+        let b3 = cow_eq_row_key(key(st, base_idx + i + 3), &slice[i + 3]);
         if !(b0 & b1 & b2 & b3) {
             if !b0 { return i; }
             if !b1 { return i + 1; }
@@ -79,7 +83,7 @@ fn cow_common_prefix_slice<'a, T: Copy>(
         i += 4;
     }
     while i < len {
-        if key(st, base_idx + i).as_bytes() != slice[i].as_bytes() {
+        if !cow_eq_row_key(key(st, base_idx + i), &slice[i]) {
             return i;
         }
         i += 1;
@@ -116,14 +120,10 @@ fn cow_common_suffix_slice<'a, T: Copy>(
     while k + 4 <= len {
         let o0 = len - 1 - k;
         let n0 = new_end_idx - 1 - k;
-        let k0 = key(st, n0);
-        let k1 = key(st, n0 - 1);
-        let k2 = key(st, n0 - 2);
-        let k3 = key(st, n0 - 3);
-        let b0 = k0.as_bytes() == slice[o0].as_bytes();
-        let b1 = k1.as_bytes() == slice[o0 - 1].as_bytes();
-        let b2 = k2.as_bytes() == slice[o0 - 2].as_bytes();
-        let b3 = k3.as_bytes() == slice[o0 - 3].as_bytes();
+        let b0 = cow_eq_row_key(key(st, n0), &slice[o0]);
+        let b1 = cow_eq_row_key(key(st, n0 - 1), &slice[o0 - 1]);
+        let b2 = cow_eq_row_key(key(st, n0 - 2), &slice[o0 - 2]);
+        let b3 = cow_eq_row_key(key(st, n0 - 3), &slice[o0 - 3]);
         if !(b0 & b1 & b2 & b3) {
             if !b0 { return k; }
             if !b1 { return k + 1; }
@@ -135,7 +135,7 @@ fn cow_common_suffix_slice<'a, T: Copy>(
     while k < len {
         let o = len - 1 - k;
         let n = new_end_idx - 1 - k;
-        if key(st, n).as_bytes() != slice[o].as_bytes() {
+        if !cow_eq_row_key(key(st, n), &slice[o]) {
             return k;
         }
         k += 1;
@@ -178,9 +178,8 @@ fn with_key_common_prefix_slice<S>(
     base_idx: usize,
 ) -> usize {
     for (i, exp) in slice.iter().enumerate() {
-        let expected = exp.as_bytes();
-        let mut matched = expected.is_empty();
-        key(st, base_idx + i, &mut |k| matched = k.as_bytes() == expected);
+        let mut matched = exp.as_bytes().is_empty();
+        key(st, base_idx + i, &mut |k| matched = exp.eq_str(k));
         if !matched {
             return i;
         }
@@ -200,9 +199,9 @@ fn with_key_common_suffix_slice<S>(
     while k < len {
         let old_i = len - 1 - k;
         let new_i = new_end_idx - 1 - k;
-        let expected = slice[old_i].as_bytes();
-        let mut matched = expected.is_empty();
-        key(st, new_i, &mut |got| matched = got.as_bytes() == expected);
+        let exp = &slice[old_i];
+        let mut matched = exp.as_bytes().is_empty();
+        key(st, new_i, &mut |got| matched = exp.eq_str(got));
         if !matched {
             break;
         }

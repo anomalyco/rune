@@ -489,6 +489,13 @@ impl super::VirtualList {
 
     pub(crate) fn set_row_height(&mut self, row: usize, height: f32) {
         if row >= self.measured.len() { return; }
+        if height.is_finite()
+            && !self.extents.has_stale()
+            && !self.heights_cache.is_pending()
+            && self.measured[row].to_option().is_some_and(|prev| prev.to_bits() == height.to_bits())
+        {
+            return;
+        }
         self.set_measured_slot(row, Some(height));
         if height.is_finite() {
             self.extents.set_extent(row, f64::from(height));
