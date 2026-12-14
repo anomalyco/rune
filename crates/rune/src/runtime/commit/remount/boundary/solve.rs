@@ -6,6 +6,29 @@ use crate::el::{Flow, Pin};
 use super::*;
 use super::{EmitBoundary, RemountBoundaryBlocker, RemountBoundaryEnv, validate_interior_subtree};
 
+#[cfg(not(feature = "baseline-taffy"))]
+#[inline(always)]
+fn boxes_clean_since_apply(taffy: &LayoutEngine) -> bool { taffy.boxes_clean_since_apply() }
+#[cfg(feature = "baseline-taffy")]
+#[inline(always)]
+fn boxes_clean_since_apply(_taffy: &LayoutEngine) -> bool { false }
+
+#[cfg(not(feature = "baseline-taffy"))]
+#[inline(always)]
+fn is_box_written(taffy: &LayoutEngine, slot: rune_taffy::SlotId) -> bool { taffy.is_box_written(slot) }
+#[cfg(feature = "baseline-taffy")]
+#[inline(always)]
+fn is_box_written(_taffy: &LayoutEngine, _slot: rune_taffy::SlotId) -> bool { true }
+
+#[cfg(debug_assertions)]
+#[inline]
+fn rect_bits_eq(a: MRect, b: MRect) -> bool {
+    a.x.to_bits() == b.x.to_bits()
+        && a.y.to_bits() == b.y.to_bits()
+        && a.w.to_bits() == b.w.to_bits()
+        && a.h.to_bits() == b.h.to_bits()
+}
+
 #[inline]
 pub(super) fn box_layout_bit_exact(a: BoxLayout, b: BoxLayout) -> bool {
     a.x.to_bits() == b.x.to_bits()
@@ -167,33 +190,148 @@ fn propagate_spine_first_baseline(taffy: &mut LayoutEngine, nodes: &[Node], new_
     }
 }
 
-fn place_interior_subtree(
+#[inline]
+fn place_interior_node(
     taffy: &LayoutEngine,
     nodes: &mut [Node],
     tables: &mut types::NodeTables,
+    i: usize,
+) {
+    let mut l = taffy.box_layout(nodes[i].taffy);
+    if let Some(p) = nodes[i]
+        .parent()
+        .filter(|&p| nodes[p].flow() == Flow::Rtl && nodes[i].pin() == Pin::Flowing)
+    {
+        l.x = nodes[p].local.w - l.x - l.w;
+    }
+    if nodes[i].flow() == Flow::Rtl {
+        l.inset.swap(0, 2);
+    }
+    nodes[i].local = MRect::new(l.x, l.y, l.w, l.h);
+    let (px, py) = nodes[i]
+        .parent()
+        .map_or((0.0, 0.0), |p| (nodes[p].target[0], nodes[p].target[1]));
+    let x = px + l.x;
+    let y = py + l.y;
+    nodes[i].target = [x, y, x + l.w, y + l.h];
+    tables.set_node_inset(&mut nodes[i], l.inset);
+}
+
+/// Places `(start + 1)..end`, copying clean reused interior spans (such as stationary virtual
+/// strips and fixed-size `.absolute(..)` OOF cards whose Taffy slots were not rewritten) verbatim
+/// without per-node `box_layout` or `NodeTables` inset updates. Returns the count of nodes placed
+/// via `taffy.box_layout`.
+fn place_interior_subtree(
+    taffy: &LayoutEngine,
+    old_nodes: &[Node],
+    nodes: &mut [Node],
+    tables: &mut types::NodeTables,
+    reused: &[memo_reuse::ReusedSpan],
     start: usize,
     end: usize,
-) {
-    for i in (start + 1)..end {
-        let mut l = taffy.box_layout(nodes[i].taffy);
-        if let Some(p) = nodes[i]
-            .parent()
-            .filter(|&p| nodes[p].flow() == Flow::Rtl && nodes[i].pin() == Pin::Flowing)
-        {
-            l.x = nodes[p].local.w - l.x - l.w;
+) -> usize {
+    let can_fast_span = boxes_clean_since_apply(taffy);
+    let mut span_idx = 0usize;
+    let mut placed_count = 0usize;
+    let mut i = start + 1;
+    while i < end {
+        place_interior_node(taffy, nodes, tables, i);
+        placed_count += 1;
+        if can_fast_span {
+            while span_idx < reused.len()
+                && reused[span_idx].new_start + reused[span_idx].len <= i
+            {
+                span_idx += 1;
+            }
+            if let Some(span) = reused.get(span_idx)
+                && span.new_start == i
+                && span.same_path
+                && span.len > 1
+                && span.old_start + span.len <= old_nodes.len()
+                && span.new_start + span.len <= end
+                && nodes[i].flow() != Flow::Rtl
+                && nodes[i].local.w > 0.0
+                && nodes[i].local.h > 0.0
+                && !nodes[i]
+                    .text_spec()
+                    .is_some_and(text_layout::needs_inline_placement)
+            {
+                let old_root = &old_nodes[span.old_start];
+                let root_sized_same = nodes[i].id != NodeId(0)
+                    && nodes[i].id == old_root.id
+                    && nodes[i].taffy == old_root.taffy
+                    && nodes[i].local.w.to_bits() == old_root.local.w.to_bits()
+                    && nodes[i].local.h.to_bits() == old_root.local.h.to_bits()
+                    && nodes[i].same_inset_bits(old_root);
+                if root_sized_same {
+                    let same_target =
+                        nodes[i].target.map(f32::to_bits) == old_root.target.map(f32::to_bits);
+                    let span_root = i;
+                    let mut k = 1usize;
+                    while k < span.len {
+                        let ni = span_root + k;
+                        let oi = span.old_start + k;
+                        let old = &old_nodes[oi];
+                        let n = &nodes[ni];
+                        let parent = n.parent();
+                        let can_copy = n.id != NodeId(0)
+                            && n.id == old.id
+                            && n.taffy == old.taffy
+                            && !is_box_written(taffy, n.taffy)
+                            && n.flow() != Flow::Rtl
+                            && parent.is_some_and(|p| {
+                                p >= span_root && p < ni && nodes[p].flow() != Flow::Rtl
+                            })
+                            && !n
+                                .text_spec()
+                                .is_some_and(text_layout::needs_inline_placement);
+                        if !can_copy {
+                            break;
+                        }
+                        let p = parent.unwrap();
+                        nodes[ni].local = old.local;
+                        if same_target {
+                            nodes[ni].target = old.target;
+                        } else {
+                            let x = nodes[p].target[0] + old.local.x;
+                            let y = nodes[p].target[1] + old.local.y;
+                            nodes[ni].target = [x, y, x + old.local.w, y + old.local.h];
+                        }
+                        nodes[ni].copy_inset_from(old);
+                        #[cfg(debug_assertions)]
+                        {
+                            let expected = taffy.box_layout(nodes[ni].taffy);
+                            debug_assert!(
+                                rect_bits_eq(
+                                    nodes[ni].local,
+                                    MRect::new(expected.x, expected.y, expected.w, expected.h)
+                                ),
+                                "remount interior reused span local mismatch at node {ni}"
+                            );
+                            let ex = nodes[p].target[0] + expected.x;
+                            let ey = nodes[p].target[1] + expected.y;
+                            let expected_target = [ex, ey, ex + expected.w, ey + expected.h];
+                            debug_assert_eq!(
+                                nodes[ni].target.map(f32::to_bits),
+                                expected_target.map(f32::to_bits),
+                                "remount interior reused span target mismatch at node {ni}"
+                            );
+                            debug_assert_eq!(
+                                tables.node_inset(&nodes[ni]).map(f32::to_bits),
+                                expected.inset.map(f32::to_bits),
+                                "remount interior reused span inset mismatch at node {ni}"
+                            );
+                        }
+                        k += 1;
+                    }
+                    i = span_root + k;
+                    continue;
+                }
+            }
         }
-        if nodes[i].flow() == Flow::Rtl {
-            l.inset.swap(0, 2);
-        }
-        nodes[i].local = MRect::new(l.x, l.y, l.w, l.h);
-        let (px, py) = nodes[i]
-            .parent()
-            .map_or((0.0, 0.0), |p| (nodes[p].target[0], nodes[p].target[1]));
-        let x = px + l.x;
-        let y = py + l.y;
-        nodes[i].target = [x, y, x + l.w, y + l.h];
-        tables.set_node_inset(&mut nodes[i], l.inset);
+        i += 1;
     }
+    placed_count
 }
 
 impl Measurement<'_> {
@@ -387,8 +525,15 @@ impl Measurement<'_> {
                 }
             }
         }
-        place_interior_subtree(taffy, nodes, self.tables, new_scroll_idx, new_scroll_end);
-        let placed_count = new_scroll_end.saturating_sub(new_scroll_idx + 1);
+        let placed_count = place_interior_subtree(
+            taffy,
+            self.nodes,
+            nodes,
+            self.tables,
+            reused,
+            new_scroll_idx,
+            new_scroll_end,
+        );
 
         if let Err(blocker) = emit_boundary.layout_reads.check_list_projections(
             nodes,
@@ -535,7 +680,20 @@ impl Measurement<'_> {
             return false;
         };
         let ins = self.tables.node_inset(&nodes[i]);
-        let w = (taffy.box_layout(nodes[i].taffy).w - ins[0] - ins[2]).max(0.0);
+        let detached_inline = nodes[i].local.w == 0.0
+            || nodes[i]
+                .parent()
+                .is_some_and(|p| nodes[p].text_spec().is_some_and(text_layout::needs_inline_placement));
+        let raw_w = if detached_inline {
+            taffy.box_layout(nodes[i].taffy).w
+        } else {
+            debug_assert_eq!(
+                nodes[i].local.w.to_bits(),
+                taffy.box_layout(nodes[i].taffy).w.to_bits()
+            );
+            nodes[i].local.w
+        };
+        let w = (raw_w - ins[0] - ins[2]).max(0.0);
         let prev_text_epoch = nodes[i].text_epoch();
         let epoch_stale = prev_text_epoch != text.text_epoch();
         let mut epoch_bumped = false;
@@ -636,3 +794,7 @@ impl<S: 'static> Runtime<S> {
         self.core_mut().commit.reuse.inject_mid_pass_epoch_bump = true;
     }
 }
+
+#[cfg(test)]
+#[path = "solve_tests.rs"]
+mod solve_tests;

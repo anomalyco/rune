@@ -24,8 +24,10 @@ impl ImageAtlas {
                 return Some((i, x, y, disjoint));
             }
         }
+        if !reclaim_stale { return None; }
         let is_shelf_req = w <= IMAGE_ATLAS_SIZE && h <= IMAGE_ATLAS_SIZE;
-        // Full: start over an idle shelf page before growing.
+        // At or past the atlas bound: start over an idle shelf page before reallocating or
+        // evicting individual stale slots.
         if is_shelf_req && let Some(i) = self.pages[..limit].iter().enumerate().position(|(i, p)| {
             !p.shown && !p.touched && p.is_shelf() && !p.shelves.is_empty() && !self.page_pinned(i)
         }) {
@@ -41,8 +43,7 @@ impl ImageAtlas {
             Self::notify_gpu_only_reloads(reloads);
             return Some((i, x, y, disjoint));
         }
-        if !reclaim_stale { return None; }
-        // At or past the atlas bound: reclaim idle pages or stale unshown slots on shelf pages.
+        // Still over the atlas bound: reclaim idle pages or stale unshown slots on shelf pages.
         let budget_active = self.gpu_budget_active();
         if let Some(i) = self.pages[..limit].iter().enumerate().position(|(i, p)| {
             !p.shown

@@ -1,0 +1,220 @@
+//! Unit and headless GPU parity tests for the empty-damage unchanged-instances cached blit path.
+
+use super::{EmptyDamageBlitGate, try_draw_empty_damage_blit_core};
+use crate::render::{Gpu, KeptDraw, OFFSCREEN_FORMAT, OFFSCREEN_FORMAT_LINEAR, Renderer};
+use crate::{Color, Cx, El, Env, Runtime, col, el, text};
+
+fn valid_gate() -> EmptyDamageBlitGate {
+    EmptyDamageBlitGate {
+        pose_only: false,
+        ui_prepared: true,
+        has_alpha: false,
+        synthetic_present: true,
+        has_single_pixel_part: true,
+        loop_check_on: false,
+        dirty_images_none: true,
+        surfaces_empty: true,
+        effects_empty: true,
+        has_gpu_timer: false,
+        extra_layer_passes: 0,
+    }
+}
+
+#[test]
+fn empty_damage_blit_gate_fails_closed_on_every_ineligible_input() {
+    assert!(valid_gate().eligible());
+    assert!(!EmptyDamageBlitGate { pose_only: true, ..valid_gate() }.eligible());
+    assert!(!EmptyDamageBlitGate { ui_prepared: false, ..valid_gate() }.eligible());
+    assert!(!EmptyDamageBlitGate { has_alpha: true, ..valid_gate() }.eligible());
+    assert!(!EmptyDamageBlitGate { synthetic_present: false, ..valid_gate() }.eligible());
+    assert!(!EmptyDamageBlitGate { has_single_pixel_part: false, ..valid_gate() }.eligible());
+    assert!(!EmptyDamageBlitGate { loop_check_on: true, ..valid_gate() }.eligible());
+    assert!(!EmptyDamageBlitGate { dirty_images_none: false, ..valid_gate() }.eligible());
+    assert!(!EmptyDamageBlitGate { surfaces_empty: false, ..valid_gate() }.eligible());
+    assert!(!EmptyDamageBlitGate { effects_empty: false, ..valid_gate() }.eligible());
+    assert!(!EmptyDamageBlitGate { has_gpu_timer: true, ..valid_gate() }.eligible());
+    assert!(!EmptyDamageBlitGate { extra_layer_passes: 1, ..valid_gate() }.eligible());
+}
+
+fn demo_view(_: &(), _: &mut Cx<()>) -> El {
+    col()
+        .w_full()
+        .h_full()
+        .fill(Color::srgb_u8(30, 36, 46))
+        .px(12.0)
+        .py(10.0)
+        .gap(8.0)
+        .child(el().size(96.0, 28.0).radius(6.0).fill(Color::srgb_u8(62, 143, 224)))
+        .child(text("Quiet cached blit").color(Color::srgb_u8(242, 245, 250)))
+}
+
+#[test]
+fn empty_damage_blit_matches_retained_pixels_with_single_pass_and_fails_closed() {
+    let Some(gpu) = Gpu::test_headless() else { return };
+    let size = (160u32, 96u32);
+
+    for (copy_dst, expected_passes, expected_draws) in [(false, 1u8, 1u16), (true, 0u8, 0u16)] {
+        let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+        let mut rt = Runtime::new((), demo_view, (size.0 as f32, size.1 as f32), Env::new(true, 1.0));
+        rt.frame(0.0);
+        let clear = rt.clear_color();
+        renderer.set_fade_stops(rt.fade_stops());
+
+        let make_target = |label: &'static str, sz: (u32, u32), fmt: wgpu::TextureFormat| {
+            let mut usage = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC;
+            if copy_dst {
+                usage |= wgpu::TextureUsages::COPY_DST;
+            }
+            let tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d { width: sz.0, height: sz.1, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: fmt,
+                usage,
+                view_formats: &[],
+            });
+            let view = tex.create_view(&Default::default());
+            (tex, view)
+        };
+
+        // Prime (frame 0) and catch up (frame 1) so `RetainedState::Current` holds the scene.
+        let mut reference = Vec::new();
+        for step in 0..2 {
+            let (tex, view) = make_target("seed", size, OFFSCREEN_FORMAT);
+            let readback = rune_staging::Readback::new(&gpu.device, "seed-rb", size.0, size.1, 4);
+            renderer.prepare_ui(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, size);
+            renderer.arm_damage_culled(
+                &gpu.device,
+                &gpu.queue,
+                &rt.instances,
+                &[[0, 0, 1, 1]],
+                clear,
+                size,
+                OFFSCREEN_FORMAT,
+                copy_dst,
+            );
+            // Before `RetainedState::Current` is reached, the fast path MUST fail closed.
+            let mut enc = gpu.device.create_command_encoder(&Default::default());
+            assert!(
+                !try_draw_empty_damage_blit_core(
+                    &renderer,
+                    &mut enc,
+                    &view,
+                    OFFSCREEN_FORMAT,
+                    OFFSCREEN_FORMAT,
+                    size,
+                    clear,
+                ),
+                "step {step} (copy_dst={copy_dst}): non-Current retained state must fail closed",
+            );
+            assert!(renderer.draw_armed(&mut enc, &view));
+            assert_eq!(renderer.damage_drawn(), Ok(KeptDraw::Whole));
+            readback.copy_from(&mut enc, &tex);
+            renderer.submit(&gpu.queue, enc);
+            reference = readback.read(&gpu.device);
+        }
+
+        // Steady unchanged frame: arm synthetic [0, 0, 1, 1] and verify fail-closed mismatches first.
+        renderer.prepare_ui(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, size);
+        renderer.arm_damage_culled(
+            &gpu.device,
+            &gpu.queue,
+            &rt.instances,
+            &[[0, 0, 1, 1]],
+            clear,
+            size,
+            OFFSCREEN_FORMAT,
+            copy_dst,
+        );
+        {
+            let (_, wrong_sz_view) = make_target("wrong-sz", (size.0 / 2, size.1 / 2), OFFSCREEN_FORMAT);
+            let mut enc = gpu.device.create_command_encoder(&Default::default());
+            assert!(!try_draw_empty_damage_blit_core(
+                &renderer,
+                &mut enc,
+                &wrong_sz_view,
+                OFFSCREEN_FORMAT,
+                OFFSCREEN_FORMAT,
+                size,
+                clear,
+            ));
+            let (_, view) = make_target("wrong-fmt", size, OFFSCREEN_FORMAT);
+            assert!(!try_draw_empty_damage_blit_core(
+                &renderer,
+                &mut enc,
+                &view,
+                OFFSCREEN_FORMAT_LINEAR,
+                OFFSCREEN_FORMAT,
+                size,
+                clear,
+            ));
+            assert!(!try_draw_empty_damage_blit_core(
+                &renderer,
+                &mut enc,
+                &view,
+                OFFSCREEN_FORMAT,
+                OFFSCREEN_FORMAT,
+                size,
+                [1.0, 0.0, 0.0, 1.0],
+            ));
+        }
+
+        // Exact match takes the single-pass blit (or copy) path with pixel-exact output.
+        let (tex, view) = make_target("quiet-blit", size, OFFSCREEN_FORMAT);
+        let readback = rune_staging::Readback::new(&gpu.device, "quiet-rb", size.0, size.1, 4);
+        renderer.core.reset_frame_draw_stats();
+        let mut enc = gpu.device.create_command_encoder(&Default::default());
+        assert!(
+            try_draw_empty_damage_blit_core(
+                &renderer,
+                &mut enc,
+                &view,
+                OFFSCREEN_FORMAT,
+                OFFSCREEN_FORMAT,
+                size,
+                clear,
+            ),
+            "copy_dst={copy_dst}: Current empty-damage frame must take cached blit fast path",
+        );
+        let stats = renderer.core.take_frame_draw_stats();
+        assert_eq!(
+            (stats.render_passes, stats.draw_calls),
+            (expected_passes, expected_draws),
+            "copy_dst={copy_dst}: unexpected pass/draw counts",
+        );
+        assert_eq!(renderer.damage_drawn(), Ok(KeptDraw::Partial));
+        readback.copy_from(&mut enc, &tex);
+        renderer.submit(&gpu.queue, enc);
+        let got = readback.read(&gpu.device);
+        assert_eq!(got, reference, "copy_dst={copy_dst}: cached blit pixels must match retained frame exactly");
+
+        // Non-synthetic armed rect (> 1x1) must fail closed even when RetainedState is Current.
+        renderer.arm_damage_culled(
+            &gpu.device,
+            &gpu.queue,
+            &rt.instances,
+            &[[0, 0, 16, 16]],
+            clear,
+            size,
+            OFFSCREEN_FORMAT,
+            copy_dst,
+        );
+        let (_, view2) = make_target("non-empty", size, OFFSCREEN_FORMAT);
+        let mut enc2 = gpu.device.create_command_encoder(&Default::default());
+        assert!(
+            !try_draw_empty_damage_blit_core(
+                &renderer,
+                &mut enc2,
+                &view2,
+                OFFSCREEN_FORMAT,
+                OFFSCREEN_FORMAT,
+                size,
+                clear,
+            ),
+            "copy_dst={copy_dst}: non-synthetic damage rect must fail closed",
+        );
+        assert_eq!(renderer.damage_drawn(), Err("not armed"));
+    }
+}
