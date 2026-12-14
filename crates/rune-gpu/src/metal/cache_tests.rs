@@ -409,30 +409,26 @@ fn binary_archive_probe_guards_missing_selector_and_nil_architecture() {
             msg_send![ValidArchitectureDevice::class(), new],
         )
     };
-    assert_eq!(super::device::probe_binary_archive_obj(&no_archive), Some(false));
-    if objc2::available!(macos = 11.0, ios = 14.0, tvos = 14.0, visionos = 1.0) {
-        if objc2::available!(macos = 13.0, ios = 16.0, tvos = 16.0, visionos = 1.0) {
-            // Fail closed on macOS 13+ / iOS 16+ when `architecture` or its non-empty `name` is absent.
-            assert_eq!(super::device::probe_binary_archive_obj(&legacy), Some(false));
-            assert_eq!(super::device::probe_binary_archive_obj(&nil_arch), Some(false));
-            assert_eq!(super::device::probe_binary_archive_obj(&no_name_arch), Some(false));
-            assert_eq!(super::device::probe_binary_archive_obj(&nil_name_arch), Some(false));
-            assert_eq!(super::device::probe_binary_archive_obj(&empty_name_arch), Some(false));
-            assert_eq!(super::device::probe_binary_archive_obj(&valid_arch), Some(true));
-        } else {
-            assert_eq!(super::device::probe_binary_archive_obj(&legacy), Some(true));
-            assert_eq!(super::device::probe_binary_archive_obj(&nil_arch), Some(true));
-            assert_eq!(super::device::probe_binary_archive_obj(&no_name_arch), Some(true));
-            assert_eq!(super::device::probe_binary_archive_obj(&nil_name_arch), Some(true));
-            assert_eq!(super::device::probe_binary_archive_obj(&empty_name_arch), Some(true));
-            assert_eq!(super::device::probe_binary_archive_obj(&valid_arch), Some(true));
-        }
+    // SAFETY: Every mock device class above defines `MTLDevice`-compatible `architecture` and
+    // `MTLArchitecture`-compatible `name` getter signatures whenever it responds to them.
+    let probe = |obj: &AnyObject| unsafe { super::device::probe_binary_archive_obj(obj) };
+    assert_eq!(probe(&no_archive), Some(false));
+    if objc2::available!(macos = 13.0, ios = 16.0, tvos = 16.0, visionos = 1.0) {
+        // Fail closed whenever `architecture` or its non-empty `name` is absent.
+        assert_eq!(probe(&legacy), Some(false));
+        assert_eq!(probe(&nil_arch), Some(false));
+        assert_eq!(probe(&no_name_arch), Some(false));
+        assert_eq!(probe(&nil_name_arch), Some(false));
+        assert_eq!(probe(&empty_name_arch), Some(false));
+        assert_eq!(probe(&valid_arch), Some(true));
     } else {
-        assert_eq!(super::device::probe_binary_archive_obj(&legacy), Some(false));
-        assert_eq!(super::device::probe_binary_archive_obj(&nil_arch), Some(false));
-        assert_eq!(super::device::probe_binary_archive_obj(&no_name_arch), Some(false));
-        assert_eq!(super::device::probe_binary_archive_obj(&nil_name_arch), Some(false));
-        assert_eq!(super::device::probe_binary_archive_obj(&empty_name_arch), Some(false));
-        assert_eq!(super::device::probe_binary_archive_obj(&valid_arch), Some(false));
+        // Fail closed on OS versions below macOS 13 / iOS 16 / tvOS 16 / visionOS 1 where
+        // `-[MTLDevice architecture]` cannot be verified.
+        assert_eq!(probe(&legacy), Some(false));
+        assert_eq!(probe(&nil_arch), Some(false));
+        assert_eq!(probe(&no_name_arch), Some(false));
+        assert_eq!(probe(&nil_name_arch), Some(false));
+        assert_eq!(probe(&empty_name_arch), Some(false));
+        assert_eq!(probe(&valid_arch), Some(false));
     }
 }

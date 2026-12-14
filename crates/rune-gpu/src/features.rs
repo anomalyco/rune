@@ -99,9 +99,9 @@ pub(crate) struct MetalCapabilities {
     pub(crate) bc_texture_compression: Option<bool>,
     /// Whether the device can safely create an `MTLBinaryArchive` (`PIPELINE_CACHE`), probed from
     /// `MTLGPUFamily::Apple1`, non-paravirtual device name,
-    /// `-[MTLDevice newBinaryArchiveWithDescriptor:error:]`, and (on macOS 13+ / iOS 16+) a
-    /// non-nil `-[MTLDevice architecture]` with a non-empty `name`. Fails closed (`false`) when
-    /// `Some(false)` or `None`.
+    /// `-[MTLDevice newBinaryArchiveWithDescriptor:error:]`, and a non-nil
+    /// `-[MTLDevice architecture]` with a non-empty `name` (macOS 13+ / iOS 16+ / tvOS 16+ /
+    /// visionOS 1+). Fails closed (`false`) when `Some(false)` or `None`.
     pub(crate) binary_archive: Option<bool>,
     /// `argumentBuffersSupport() >= MTLArgumentBuffersTier::Tier2` (Metal Tier 2 argument buffers).
     pub(crate) argument_buffers_tier2: bool,
@@ -130,8 +130,8 @@ pub(crate) fn is_paravirtual_metal_device_name(name: &str) -> bool {
 /// Fails closed: requires an Apple-family GPU (`MTLGPUFamily::Apple1`, excluding Intel/AMD
 /// x86_64 Macs and Intel macOS VMs where `MTLLoader` can abort on a `nil` internal target
 /// architecture) AND an explicit `Some(true)` runtime probe confirming a non-paravirtual device,
-/// `newBinaryArchiveWithDescriptor:error:`, and (on macOS 13+ / iOS 16+) a non-nil
-/// `-[MTLDevice architecture]` with a non-empty `name`.
+/// `newBinaryArchiveWithDescriptor:error:`, and a non-nil `-[MTLDevice architecture]` with a
+/// non-empty `name` (macOS 13+ / iOS 16+ / tvOS 16+ / visionOS 1+).
 pub(crate) const fn supports_pipeline_cache(caps: MetalCapabilities) -> bool {
     caps.apple1 && matches!(caps.binary_archive, Some(true))
 }
