@@ -365,7 +365,7 @@ fn solve_single_pass_main(
             if c.target_main.maybe_min(c.max_main) < c.flex_basis {
                 return false;
             }
-            0.0
+            (c.padding + c.border).sum_axes().main_axis(dir)
         } else {
             c.resolved_min_main
         };
@@ -470,13 +470,17 @@ where
             .main_axis(dir);
         let pb_main = c_padding.main_axis_sum(dir) + c_border.main_axis_sum(dir);
 
-        // Explicit `flex_basis` with `min-width/height: auto` not bounded by `size.main` requires
-        // eager `MinContent` to compute `hyp_inner`; fall back cleanly to `compute_preliminary`.
-        if style_min_main.is_none()
-            && let Some(fb) = fb_resolved
-            && size.main_axis(dir).is_none_or(|sz| sz > fb.max(pb_main))
-        {
-            return None;
+        // Defer `MinContent` only when `size.main` bounds it (§4.5) or the child is a leaf
+        // (`child_count == 0`); container children with auto main size need eager `MinContent`.
+        let size_main = size.main_axis(dir);
+        if style_min_main.is_none() {
+            let bounded = match fb_resolved {
+                Some(fb) => size_main.is_some_and(|sz| sz <= fb.max(pb_main)),
+                None => size_main.is_some() || view.child_count(child) == 0,
+            };
+            if !bounded {
+                return None;
+            }
         }
 
         *slot = FastFlexChild {

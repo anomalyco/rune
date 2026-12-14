@@ -7,9 +7,8 @@ use std::cell::Cell;
 
 use taffy::geometry::{Line, Point, Rect, Size};
 use taffy::style::{
-    AlignContent, AlignItems, AlignSelf, AvailableSpace, BoxSizing, Direction, Display,
-    FlexDirection, FlexWrap, JustifyContent, LengthPercentage, LengthPercentageAuto, Overflow,
-    Position, Style,
+    AlignItems, AlignSelf, AvailableSpace, BoxSizing, Direction, Display, FlexDirection, FlexWrap,
+    JustifyContent, LengthPercentage, LengthPercentageAuto, Overflow, Position, Style,
 };
 use taffy::style_helpers::{auto, length, percent};
 use taffy::tree::{Baselines, LayoutInput, LayoutOutput, RequestedAxis, RunMode, SizingMode};
@@ -21,15 +20,15 @@ use crate::view::LayoutStoreView;
 use crate::{BaselineLayoutStore, BoxLayout, CompactStyle, LayoutStore, SlotId};
 
 #[derive(Clone)]
-struct Spec {
-    key: u64,
-    style: Style,
-    intrinsic: Option<(f32, f32, Option<f32>)>,
-    children: Vec<Spec>,
+pub(super) struct Spec {
+    pub(super) key: u64,
+    pub(super) style: Style,
+    pub(super) intrinsic: Option<(f32, f32, Option<f32>)>,
+    pub(super) children: Vec<Spec>,
 }
 
 impl Spec {
-    fn container(key: u64, style: Style, children: Vec<Spec>) -> Self {
+    pub(super) fn container(key: u64, style: Style, children: Vec<Spec>) -> Self {
         Self {
             key,
             style,
@@ -37,7 +36,7 @@ impl Spec {
             children,
         }
     }
-    fn leaf(key: u64, style: Style, w: f32, h: f32, baseline: Option<f32>) -> Self {
+    pub(super) fn leaf(key: u64, style: Style, w: f32, h: f32, baseline: Option<f32>) -> Self {
         Self {
             key,
             style,
@@ -47,7 +46,7 @@ impl Spec {
     }
 }
 
-fn rect_lp(l: f32, r: f32, t: f32, b: f32) -> Rect<LengthPercentage> {
+pub(super) fn rect_lp(l: f32, r: f32, t: f32, b: f32) -> Rect<LengthPercentage> {
     Rect {
         left: length(l),
         right: length(r),
@@ -55,7 +54,7 @@ fn rect_lp(l: f32, r: f32, t: f32, b: f32) -> Rect<LengthPercentage> {
         bottom: length(b),
     }
 }
-fn rect_lpa(l: f32, r: f32, t: f32, b: f32) -> Rect<LengthPercentageAuto> {
+pub(super) fn rect_lpa(l: f32, r: f32, t: f32, b: f32) -> Rect<LengthPercentageAuto> {
     Rect {
         left: length(l),
         right: length(r),
@@ -63,26 +62,26 @@ fn rect_lpa(l: f32, r: f32, t: f32, b: f32) -> Rect<LengthPercentageAuto> {
         bottom: length(b),
     }
 }
-fn sz_len(w: f32, h: f32) -> Size<taffy::style::Dimension> {
+pub(super) fn sz_len(w: f32, h: f32) -> Size<taffy::style::Dimension> {
     Size {
         width: length(w),
         height: length(h),
     }
 }
-fn lpa_len(w: f32, h: f32) -> Size<LengthPercentageAuto> {
+pub(super) fn lpa_len(w: f32, h: f32) -> Size<LengthPercentageAuto> {
     Size {
         width: length(w),
         height: length(h),
     }
 }
-fn gap_len(w: f32, h: f32) -> Size<LengthPercentage> {
+pub(super) fn gap_len(w: f32, h: f32) -> Size<LengthPercentage> {
     Size {
         width: length(w),
         height: length(h),
     }
 }
 
-type Intrinsics = Vec<Option<(f32, f32, Option<f32>)>>;
+pub(super) type Intrinsics = Vec<Option<(f32, f32, Option<f32>)>>;
 
 fn sync_compact(
     s: &mut LayoutStore,
@@ -119,7 +118,7 @@ fn sync_compact(
     slot
 }
 
-fn build_compact(spec: &Spec) -> (LayoutStore, SlotId, Vec<(u64, SlotId)>, Intrinsics) {
+pub(super) fn build_compact(spec: &Spec) -> (LayoutStore, SlotId, Vec<(u64, SlotId)>, Intrinsics) {
     let mut store = LayoutStore::new();
     store.begin_commit();
     let (mut idx, mut slots, mut intr) = (0u32, Vec::new(), Vec::new());
@@ -128,7 +127,9 @@ fn build_compact(spec: &Spec) -> (LayoutStore, SlotId, Vec<(u64, SlotId)>, Intri
     (store, root, slots, intr)
 }
 
-fn build_base(spec: &Spec) -> (BaselineLayoutStore, SlotId, Vec<(u64, SlotId)>, Intrinsics) {
+pub(super) fn build_base(
+    spec: &Spec,
+) -> (BaselineLayoutStore, SlotId, Vec<(u64, SlotId)>, Intrinsics) {
     fn rec(
         s: &mut BaselineLayoutStore,
         sp: &Spec,
@@ -167,7 +168,7 @@ fn build_base(spec: &Spec) -> (BaselineLayoutStore, SlotId, Vec<(u64, SlotId)>, 
     (store, root, slots, intr)
 }
 
-fn measure_leaf(
+pub(super) fn measure_leaf(
     inputs: LayoutInput,
     ctx: Option<usize>,
     style: &CompactStyle,
@@ -206,7 +207,7 @@ fn measure_leaf(
     out
 }
 
-fn assert_bits(label: &str, field: &str, a: f32, b: f32) {
+pub(super) fn assert_bits(label: &str, field: &str, a: f32, b: f32) {
     assert_eq!(a.to_bits(), b.to_bits(), "{label} {field}: {a:?} != {b:?}");
 }
 
@@ -218,7 +219,7 @@ fn assert_opt_bits(label: &str, field: &str, a: Option<f32>, b: Option<f32>) {
     );
 }
 
-fn assert_box_exact(label: &str, key: u64, a: BoxLayout, b: BoxLayout) {
+pub(super) fn assert_box_exact(label: &str, key: u64, a: BoxLayout, b: BoxLayout) {
     let t = format!("{label}[k={key}]");
     assert_bits(&t, "x", a.x, b.x);
     assert_bits(&t, "y", a.y, b.y);
@@ -315,7 +316,7 @@ fn with_view<R>(
     f(&mut view)
 }
 
-fn assert_0ulp_parity(label: &str, spec: &Spec, w: f32, h: f32, expect_fast_hit: bool) {
+pub(super) fn assert_0ulp_parity(label: &str, spec: &Spec, w: f32, h: f32, expect_fast_hit: bool) {
     let (mut fast_store, f_root, f_slots, f_intr) = build_compact(spec);
     let (mut prelim_store, p_root, p_slots, p_intr) = build_compact(spec);
     let input = perform_input(w, h);
@@ -837,193 +838,4 @@ fn fast_line_fails_closed_on_reverse_and_all_ineligible_cases() {
         store.scratch.heap_bytes() > 0,
         "scroll_cull_targets must bypass fast_line"
     );
-}
-
-#[test]
-fn lazy_min_content_defers_probes_and_resolves_nested_shrink() {
-    let make_20 = |w: f32| {
-        Spec::container(
-            1,
-            Style {
-                display: Display::Flex,
-                flex_direction: FlexDirection::Row,
-                gap: gap_len(2.0, 0.0),
-                size: sz_len(w, 40.0),
-                ..Style::DEFAULT
-            },
-            (0..20u64)
-                .map(|i| {
-                    Spec::leaf(
-                        10 + i,
-                        Style {
-                            flex_grow: if i % 4 == 0 { 1.0 } else { 0.0 },
-                            flex_shrink: 1.0,
-                            ..Style::DEFAULT
-                        },
-                        30.0,
-                        20.0,
-                        Some(14.0),
-                    )
-                })
-                .collect(),
-        )
-    };
-
-    let count_min_probes = |spec: &Spec, w: f32, h: f32| {
-        let (mut s, r, _, intr) = build_compact(spec);
-        let probes = Cell::new(0usize);
-        let room = Size {
-            width: AvailableSpace::Definite(w),
-            height: AvailableSpace::Definite(h),
-        };
-        s.compute_layout(r, room, |inp, ctx, st| {
-            measure_leaf(inp, ctx, st, &intr, Some(&probes))
-        });
-        probes.get()
-    };
-    let wide = make_20(1000.0);
-    assert_eq!(
-        count_min_probes(&wide, 1000.0, 40.0),
-        0,
-        "growing container must defer MinContent"
-    );
-    assert_0ulp_parity("lazy/wide_20", &wide, 1000.0, 40.0, false);
-
-    let narrow = make_20(400.0);
-    assert!(
-        count_min_probes(&narrow, 400.0, 40.0) > 0,
-        "shrinking min-width:auto must resolve MinContent"
-    );
-    assert_0ulp_parity("lazy/narrow_20", &narrow, 400.0, 40.0, false);
-
-    // Nested flex shrinking inside outer lazy MinContent resolution (stack-indexed flex_unfrozen).
-    let nested = Spec::container(
-        1,
-        Style {
-            display: Display::Flex,
-            flex_direction: FlexDirection::Row,
-            gap: gap_len(4.0, 0.0),
-            size: sz_len(220.0, 80.0),
-            ..Style::DEFAULT
-        },
-        (0..4u64)
-            .map(|g| {
-                Spec::container(
-                    100 + g * 10,
-                    Style {
-                        display: Display::Flex,
-                        flex_direction: FlexDirection::Row,
-                        flex_shrink: 1.0,
-                        gap: gap_len(2.0, 0.0),
-                        ..Style::DEFAULT
-                    },
-                    vec![
-                        Spec::leaf(
-                            101 + g * 10,
-                            Style {
-                                flex_grow: 1.0,
-                                flex_shrink: 1.0,
-                                ..Style::DEFAULT
-                            },
-                            60.0,
-                            24.0,
-                            Some(15.0),
-                        ),
-                        Spec::leaf(
-                            102 + g * 10,
-                            Style {
-                                flex_shrink: 1.0,
-                                ..Style::DEFAULT
-                            },
-                            50.0,
-                            24.0,
-                            Some(15.0),
-                        ),
-                    ],
-                )
-            })
-            .collect(),
-    );
-    assert_0ulp_parity("lazy/nested_shrink", &nested, 220.0, 80.0, false);
-}
-
-#[test]
-fn fast_line_align_content_and_warm_cache_hit_0ulp_parity() {
-    let spec = Spec::container(
-        1,
-        Style {
-            display: Display::Flex,
-            flex_direction: FlexDirection::Row,
-            align_items: AlignItems::CENTER,
-            align_content: AlignContent::CENTER,
-            justify_content: JustifyContent::SPACE_BETWEEN,
-            padding: rect_lp(12.0, 12.0, 4.0, 4.0),
-            gap: gap_len(10.0, 0.0),
-            size: sz_len(400.0, 34.0),
-            ..Style::DEFAULT
-        },
-        vec![
-            Spec::leaf(
-                2,
-                Style {
-                    flex_grow: 1.0,
-                    flex_shrink: 1.0,
-                    flex_basis: length(0.0),
-                    min_size: Size {
-                        width: length(0.0),
-                        height: auto(),
-                    },
-                    overflow: Point {
-                        x: Overflow::Hidden,
-                        y: Overflow::Hidden,
-                    },
-                    ..Style::DEFAULT
-                },
-                260.0,
-                16.0,
-                Some(12.0),
-            ),
-            Spec::leaf(
-                3,
-                Style {
-                    flex_grow: 0.0,
-                    flex_shrink: 0.0,
-                    ..Style::DEFAULT
-                },
-                64.0,
-                14.0,
-                Some(11.0),
-            ),
-        ],
-    );
-    assert_0ulp_parity("list_row_warm", &spec, 400.0, 34.0, true);
-
-    let (mut store, root, slots, intr) = build_compact(&spec);
-    let probes = Cell::new(0usize);
-    let room = Size {
-        width: AvailableSpace::Definite(400.0),
-        height: AvailableSpace::Definite(34.0),
-    };
-    store.compute_layout(root, room, |inp, ctx, st| {
-        measure_leaf(inp, ctx, st, &intr, Some(&probes))
-    });
-    assert_eq!(
-        probes.get(),
-        0,
-        "list row fast_line must emit zero MinContent probes"
-    );
-    assert_eq!(
-        store.scratch.heap_bytes(),
-        0,
-        "list row must use zero SolverScratch"
-    );
-
-    let first_boxes: Vec<BoxLayout> = slots.iter().map(|&(_, s)| store.box_layout(s)).collect();
-    store.compute_layout(root, room, |inp, ctx, st| {
-        measure_leaf(inp, ctx, st, &intr, Some(&probes))
-    });
-    assert_eq!(store.last_computed_nodes(), 0);
-    for (&(k, s), &first) in slots.iter().zip(first_boxes.iter()) {
-        assert_box_exact("list_row_warm_2", k, store.box_layout(s), first);
-    }
 }

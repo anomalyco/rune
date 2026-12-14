@@ -9,6 +9,8 @@ mod align;
 pub(crate) mod cull;
 mod fast_line;
 #[cfg(test)]
+mod fast_line_edge_tests;
+#[cfg(test)]
 mod fast_line_tests;
 mod sizing;
 

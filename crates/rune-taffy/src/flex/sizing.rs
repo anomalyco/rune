@@ -8,6 +8,7 @@ use taffy::style::{AlignSelf, AvailableSpace, BoxSizing, CoreStyle, FlexboxItemS
 use taffy::style_helpers::{TaffyMaxContent, TaffyMinContent};
 use taffy::tree::{
     LayoutFlexboxContainer, LayoutInput, LayoutOutput, LayoutPartialTree, RunMode, SizingMode,
+    TraversePartialTree,
 };
 use taffy::util::{MaybeMath, MaybeResolve};
 
@@ -230,10 +231,13 @@ pub(super) fn determine_flex_base_size<F>(
             }
             None if constants.has_definite_main_size
                 && (child_size.main_axis(dir).is_some_and(|sz| sz <= flex_basis)
-                    || (measured_flex_basis_avail == Some(AvailableSpace::MaxContent) && child_aspect.is_none())) =>
+                    || (measured_flex_basis_avail == Some(AvailableSpace::MaxContent)
+                        && child_aspect.is_none()
+                        && view.child_count(child_node) == 0)) =>
             {
-                // Deferred sentinel: `determine_container_main_size` is skipped and `resolved_min_main <= flex_basis`,
-                // so `hyp_inner` is bit-identical without `MinContent`; resolved lazily in `resolve_flexible_lengths`.
+                // Deferred sentinel: `determine_container_main_size` is skipped and the clamped min-content
+                // suggestion is `<= flex_basis` (bounded by `size.main` per CSS Flexbox §4.5 or monotonic
+                // leaf `MaxContent`); resolved lazily in `resolve_flexible_lengths` with exact `pb_axes_sum` floor.
                 f32::NAN
             }
             None => {
@@ -662,15 +666,21 @@ pub(super) fn resolve_flexible_lengths<F>(
         let mut total_violation = 0.0f32;
         for u in unfrozen_base..unfrozen_end {
             let item_idx = line_start + view.store.scratch.flex_unfrozen[u] as usize;
-            let (target_main, mut min_main, max_main, flex_basis) = {
+            let (target_main, mut min_main, max_main, flex_basis, pb_axes_sum_main) = {
                 let c = &view.store.scratch.flex_items[item_idx];
-                (c.target_size.main_axis(dir), c.resolved_minimum_main_size, c.max_size.main_axis(dir), c.flex_basis)
+                (
+                    c.target_size.main_axis(dir),
+                    c.resolved_minimum_main_size,
+                    c.max_size.main_axis(dir),
+                    c.flex_basis,
+                    (c.padding + c.border).sum_axes().main_axis(dir),
+                )
             };
             if min_main.is_nan() {
                 if target_main.maybe_min(max_main) < flex_basis {
                     min_main = resolve_deferred_minimum_main_size(view, item_idx, constants, available_space);
                 } else {
-                    min_main = 0.0;
+                    min_main = pb_axes_sum_main;
                 }
             }
             let c = &mut view.store.scratch.flex_items[item_idx];
