@@ -343,7 +343,7 @@ pub(super) struct HeadlessLoop<'a> {
     pub(super) gpu_only_frames: usize,
     pub(super) reports: crate::frame::encoded::FrameReports,
     pub(super) trace: Option<Box<Trace>>,
-    #[cfg(any(feature = "devtools", debug_assertions, test))]
+    #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
     pub(super) gate: Option<Box<crate::motion_gate::Sampler>>,
     pub(super) frame_anim: Option<crate::window::frame::FrameAnim>,
     pub(super) idle: bool,

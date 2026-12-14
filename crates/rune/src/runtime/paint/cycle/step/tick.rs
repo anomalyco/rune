@@ -147,7 +147,7 @@ impl RuntimeCore {
             // to `Damage::plan` via `held_instances`.
             self.paint.keep.cycles.bump_paint();
         }
-        #[cfg(any(feature = "devtools", debug_assertions, test))]
+        #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
         self.record_cycle_rewind();
         if !patched.is_empty() {
             self.paint.fast.loop_steps = self.paint.fast.loop_steps.wrapping_add(1);
@@ -288,7 +288,7 @@ impl RuntimeCore {
         }
     }
 
-    #[cfg(any(feature = "devtools", debug_assertions, test))]
+    #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     fn record_cycle_rewind(&mut self) {
         if self.motion.rewind().is_none_or(crate::rewind::Rewind::is_paused) {

@@ -321,7 +321,7 @@ pub fn pick_quiet_with_requirement(
         presented,
         hardware_only,
         || {
-            let adapters = pollster::block_on(instance.enumerate_adapters(crate::backend::default_wgpu_backends()));
+            let adapters = rune_core::task::block_on(instance.enumerate_adapters(crate::backend::default_wgpu_backends()));
             let infos: Vec<_> = adapters.iter().map(|a| (a.get_info(), usable(a))).collect();
             (adapters, infos)
         },
@@ -360,7 +360,7 @@ pub fn pick_software_quiet(instance: &wgpu::Instance, surface: Option<&wgpu::Sur
     if let Some(picked) = dxgi::pick_software(instance, surface) {
         return Ok(log(picked?, None));
     }
-    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+    let adapter = rune_core::task::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
         power_preference: wgpu::PowerPreference::LowPower,
         force_fallback_adapter: true,
         compatible_surface: surface,
@@ -390,7 +390,7 @@ fn request(instance: &wgpu::Instance, surface: Option<&wgpu::Surface<'_>>, power
     if let Some(adapter) = crate::fallback::pick_linux_ranked(instance, surface, power_preference) {
         return Ok(adapter);
     }
-    pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+    rune_core::task::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
         power_preference, force_fallback_adapter: false, compatible_surface: surface, apply_limit_buckets: false,
     }))
     .map_err(|error| format!("no GPU adapter: {error}"))

@@ -130,7 +130,7 @@ impl Slide {
     }
 
     /// Appends node indices in this slide whose `paint.drawn` moved and that carry a `Rewind` tag.
-    #[cfg_attr(not(any(feature = "devtools", debug_assertions, test)), allow(dead_code))]
+    #[cfg_attr(not(any(feature = "devtools", all(debug_assertions, feature = "json"), test)), allow(dead_code))]
     pub(super) fn push_rewind_nodes(&self, nodes: &[Node], out: &mut Vec<usize>) {
         if !self.has_rewind_target {
             return;

@@ -646,7 +646,7 @@ struct Out {
         }
         let wanted = wgpu::Features::EXTERNAL_TEXTURE
             | (base.adapter.features() & wgpu::Features::TEXTURE_FORMAT_16BIT_NORM);
-        let (device, queue) = pollster::block_on(base.adapter.request_device(&wgpu::DeviceDescriptor {
+        let (device, queue) = rune_core::task::block_on(base.adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("ext-tex-test"),
             required_features: wanted,
             required_limits: base.adapter.limits(),

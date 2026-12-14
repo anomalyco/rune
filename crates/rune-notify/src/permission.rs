@@ -84,7 +84,7 @@ pub fn permission(cb: impl FnOnce(Permission) + Send + 'static) {
     #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
     crate::web::permission(cb);
     #[cfg(target_os = "windows")]
-    cb(crate::windows::permission());
+    crate::windows::permission(cb);
     #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "linux", target_os = "macos", target_os = "windows", all(target_arch = "wasm32", target_os = "unknown"))))]
     cb(Permission::Unavailable);
 }

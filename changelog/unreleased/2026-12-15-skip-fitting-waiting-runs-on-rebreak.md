@@ -1,0 +1,1 @@
+- **Text layout (`rune-text`):** Skipped re-scanning and re-measuring deferred printable-ASCII paragraph runs on rebreaks when their widest line still fits within the new `max_width` and layout configuration matches, cutting redundant full-run re-keying during pane resizes and alignment changes.

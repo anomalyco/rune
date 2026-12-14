@@ -1,0 +1,1 @@
+- **Text layout (`rune-text`):** Streamed retained head and tail paragraphs directly into placement during paragraph reflows instead of staging full-document `Found`, `items`, and `next_starts` vectors, cutting temporary key allocations on unchanged and localized resizes to only the newly keyed middle records.

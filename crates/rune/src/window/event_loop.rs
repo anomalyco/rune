@@ -157,11 +157,11 @@ fn run_configured(_: Factory, _: Args, _: LaunchConfig) -> Result<(), String> {
 #[allow(unsafe_code)]
 fn run_configured(factory: Factory, args: Args, config: LaunchConfig) -> Result<(), String> {
     let _ = (config.accessory, config.open_inactive, config.single_instance_dbus);
-    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+    #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
     if args.inspect_socket.is_some() {
         crate::tooling::inspect_socket::check_launch_support(crate::tooling::dev_tooling_enabled())?;
     }
-    #[cfg(not(any(feature = "tooling", feature = "hot", debug_assertions, test)))]
+    #[cfg(not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)))]
     {
         if args.inspect_socket.is_some() {
             return Err(crate::tooling::inspect_socket::TOOLING_DISABLED_ERROR.to_owned());
@@ -297,7 +297,7 @@ fn run_configured(factory: Factory, args: Args, config: LaunchConfig) -> Result<
             TURN_QUEUED.store(false, std::sync::atomic::Ordering::Release);
         }
     }));
-    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+    #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
     let inspect = if let Some(path) = args.inspect_socket.as_deref() {
         let wake_proxy = proxy.clone();
         let wake: crate::runtime::Waker = std::sync::Arc::new(move || {
@@ -349,7 +349,7 @@ fn run_configured(factory: Factory, args: Args, config: LaunchConfig) -> Result<
         deferred_flash_quit: Default::default(),
         #[cfg(all(debug_assertions, not(target_os = "android")))]
         dev_state: None,
-        #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+        #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
         inspect,
     };
     crate::open_url::incoming::prepare();

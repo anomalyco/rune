@@ -127,32 +127,12 @@ impl RuntimeCore {
             open_cache, skip_paint, is_flight, raised, own_scale_moving, scale_motion, cover,
             own_turn, node_turn, turn_index, growth_bottom, in_open_layer, own_faded, loop_drawn, layers,
         } = d;
-            let eff_brightness = self.node_eff_brightness(i, pcold.brightness);
+            let (eff_brightness, smart_invert_exempt, eff_color_matrix) = self.node_eff_color_filters(i, pcold);
             if (eff_brightness - 1.0).abs() > 1e-6 {
                 if self.paint.is_snapshot() { self.snapshot_apply_brightness(i, eff_brightness); }
                 else { blend::apply_instances_brightness(&mut self.instances[first_instance..], eff_brightness, self.paint.srgb_blend); }
                 self.paint.keep.cycles.drop_slot_for(i);
             }
-            let smart_invert_exempt = if self.host.system_invert_colors {
-                self.tree.nodes[i].vis.cold.get().and_then(|c| c.ignores_invert_colors).unwrap_or(pcold.smart_invert_exempt)
-            } else {
-                false
-            };
-            let eff_color_matrix = {
-                let resolved = self.tree.nodes[i].vis.resolve_color_matrix(pcold.color_matrix);
-                if smart_invert_exempt != pcold.smart_invert_exempt {
-                    let inv = crate::color_matrix::ColorMatrix::invert(1.0);
-                    match resolved {
-                        Some(m) => {
-                            let combined = m.then(inv);
-                            (!combined.is_identity()).then_some(combined)
-                        }
-                        None => Some(inv),
-                    }
-                } else {
-                    resolved
-                }
-            };
             if let Some(matrix) = eff_color_matrix {
                 if self.paint.is_snapshot() { self.snapshot_apply_color_matrix(i, matrix); }
                 else { blend::apply_instances_color_matrix(&mut self.instances[first_instance..], matrix, self.paint.srgb_blend); }
@@ -476,10 +456,42 @@ impl RuntimeCore {
             }
     }
 
+    /// Composed `(eff_brightness, smart_invert_exempt, eff_color_matrix)` for node `i` under
+    /// inherited `pcold`, combining `El::brightness`, `El::color_matrix` presets, and Smart Invert.
+    #[inline]
+    pub(in crate::runtime::paint::build) fn node_eff_color_filters(
+        &self,
+        i: usize,
+        pcold: &InhCold,
+    ) -> (f32, bool, Option<crate::color_matrix::ColorMatrix>) {
+        let eff_brightness = self.node_eff_brightness(i, pcold.brightness);
+        let smart_invert_exempt = if self.host.system_invert_colors {
+            self.tree.nodes[i].vis.cold.get().and_then(|c| c.ignores_invert_colors).unwrap_or(pcold.smart_invert_exempt)
+        } else {
+            false
+        };
+        let eff_color_matrix = {
+            let resolved = self.tree.nodes[i].vis.resolve_color_matrix(pcold.color_matrix);
+            if smart_invert_exempt != pcold.smart_invert_exempt {
+                let inv = crate::color_matrix::ColorMatrix::invert(1.0);
+                match resolved {
+                    Some(m) => {
+                        let combined = m.then(inv);
+                        (!combined.is_identity()).then_some(combined)
+                    }
+                    None => Some(inv),
+                }
+            } else {
+                resolved
+            }
+        };
+        (eff_brightness, smart_invert_exempt, eff_color_matrix)
+    }
+
     /// Composed `El::brightness` (including animated `P_BRIGHTNESS`, `hover_brightness`, and
     /// `press_brightness`) multiplied onto `inherited` and clamped `>= 0.0`.
     #[inline]
-    pub(super) fn node_eff_brightness(&self, i: usize, inherited: f32) -> f32 {
+    fn node_eff_brightness(&self, i: usize, inherited: f32) -> f32 {
         let n = &self.tree.nodes[i];
         let has_tracks = self.scene.store().track_len() > 0;
         let mut own_b = if has_tracks {

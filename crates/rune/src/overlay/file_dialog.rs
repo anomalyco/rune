@@ -294,7 +294,7 @@ impl OverlayCore {
     }
 }
 
-#[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+#[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
 impl super::OverlayHost {
     #[inline]
     pub(crate) fn inspect_presented_frame(&self) -> u64 {

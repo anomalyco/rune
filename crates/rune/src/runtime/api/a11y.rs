@@ -71,9 +71,11 @@ impl<S: 'static> Runtime<S> {
     #[inline(always)]
     pub fn accessibility_tree(&self) -> accesskit::TreeUpdate { self.core().accessibility_tree() }
 
+    #[cfg(any(feature = "json", target_arch = "wasm32", test))]
     #[inline(always)]
     pub fn accessibility_json(&self) -> serde_json::Value { self.core().accessibility_json() }
 
+    #[cfg(any(feature = "json", target_arch = "wasm32", test))]
     #[inline(always)]
     pub fn a11y_json(&self) -> String { self.core().a11y_json() }
 

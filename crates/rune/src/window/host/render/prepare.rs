@@ -402,50 +402,25 @@ pub(in crate::window::host) fn prepare_window_render(
     };
     // Run default-UI `prepare_ui` inside `FrameStage::Upload` so shadow diffing, compact glyph
     // repacking, and staging writes are not misattributed to `FrameStage::Encode`.
-    let ui_prepared = if !compositor_active
+    let (ui_prepared, need_recovery_redraw) = if !compositor_active
         && !pose_arming
         && !host.poll_gpu_loss()
         && let Some((gpu, renderer)) = host.gpu.as_mut()
     {
-        let rt = host.app.rt_mut();
-        renderer.set_fade_stops(rt.fade_stops());
-        crate::frame::host_step::sync_effect_slices(renderer, rt);
-        let before = (
-            rt.text.atlas.clock(),
-            rt.text.atlas.outlines.generation(),
-            rt.text.atlas.resident_caches.len(),
+        let invalidated = prepare_default_ui_for_upload(
+            gpu,
+            renderer,
+            host.app.rt_mut(),
+            size,
+            upload_paint,
         );
-        let paint = rt.paint_buffers_mut();
-        renderer.prepare_ui(&gpu.device, &gpu.queue, paint.atlas, paint.instances, size);
-        let invalidated = rt.text.atlas.clock() != before.0
-            || rt.text.atlas.outlines.generation() != before.1
-            || rt.text.atlas.resident_caches.len() < before.2;
-        if invalidated {
-            rt.invalidate();
-        }
-        let has_shadow = !invalidated
-            && renderer
-                .core
-                .held_instances(upload_paint, rt.instances.len())
-                .is_some();
-        if has_shadow {
-            let clear = rt.clear_color_for([size.0 as f32, size.1 as f32]);
-            rt.frame.latch_default_ui_prepared(
-                renderer.core.prepare_seq(),
-                size,
-                clear,
-                renderer.fade_stops(),
-                renderer.srgb_blend(),
-                upload_paint,
-                rt.instances.len(),
-            );
-        } else {
-            rt.frame.clear_default_ui_prepared();
-        }
-        !invalidated
+        (true, invalidated)
     } else {
-        false
+        (false, false)
     };
+    if need_recovery_redraw && let Some(l) = host.win.as_ref() {
+        l.request_redraw();
+    }
     profile.mark_uploaded();
     RenderPrep::Ready(PreparedWindowFrame {
         frame: drawable,
@@ -461,6 +436,56 @@ pub(in crate::window::host) fn prepare_window_render(
         pose_only: false,
         ui_prepared,
     })
+}
+
+/// Runs default-UI `prepare_ui` inside `FrameStage::Upload`, invalidates retained text/paint
+/// caches if an atlas eviction occurred mid-prepare, and latches `default_ui_prepared` whenever
+/// the renderer holds a matching `Baseline::Shadow` or compact `Baseline::Hashes` baseline so
+/// delegating compositors never run a redundant second `prepare_ui` on the same frame.
+pub(in crate::window::host) fn prepare_default_ui_for_upload(
+    gpu: &crate::render::Gpu,
+    renderer: &mut crate::render::Renderer,
+    rt: &mut crate::runtime::RuntimeCore,
+    size: (u32, u32),
+    upload_paint: u64,
+) -> bool {
+    renderer.set_fade_stops(rt.fade_stops());
+    crate::frame::host_step::sync_effect_slices(renderer, rt);
+    let before = (
+        rt.text.atlas.clock(),
+        rt.text.atlas.outlines.generation(),
+        rt.text.atlas.resets(),
+        rt.text.atlas.resident_caches.len(),
+    );
+    let paint = rt.paint_buffers_mut();
+    renderer.prepare_ui(&gpu.device, &gpu.queue, paint.atlas, paint.instances, size);
+    let invalidated = rt.text.atlas.clock() != before.0
+        || rt.text.atlas.outlines.generation() != before.1
+        || rt.text.atlas.resets() != before.2
+        || rt.text.atlas.resident_caches.len() < before.3;
+    if invalidated {
+        rt.invalidate_rendered_text();
+    }
+    if renderer
+        .core
+        .matches_prepared_ui_baseline(upload_paint, rt.instances.len())
+    {
+        let clear = rt.clear_color_for([size.0 as f32, size.1 as f32]);
+        let post_ui_paint = rt.upload_baseline_paint(true);
+        rt.frame.latch_default_ui_prepared(
+            renderer.core.prepare_seq(),
+            size,
+            clear,
+            renderer.fade_stops(),
+            renderer.srgb_blend(),
+            post_ui_paint,
+            upload_paint,
+            rt.instances.len(),
+        );
+    } else {
+        rt.frame.clear_default_ui_prepared();
+    }
+    invalidated
 }
 
 /// Fail-closed pre-plan probe deciding whether an actively paced unfocused window may evaluate

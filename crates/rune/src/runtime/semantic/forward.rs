@@ -137,6 +137,7 @@ impl RuntimeCore {
 
     /// [`Runtime::accessibility_tree`] as nested JSON, as `--tree` writes it under
     /// `"accessibility"`.
+    #[cfg(any(feature = "json", target_arch = "wasm32", test))]
     #[inline]
     pub fn accessibility_json(&self) -> serde_json::Value {
         crate::a11y::tree::accessibility_json(self.semantic_view())

@@ -107,8 +107,9 @@ mod query;
 #[cfg(all(test, target_os = "macos"))]
 mod query_tests;
 mod queue;
+#[cfg(feature = "metal-ray-query")]
 mod ray_query;
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, target_os = "macos", feature = "metal-ray-query"))]
 mod ray_query_tests;
 mod resource;
 mod shader;
@@ -280,7 +281,14 @@ pub fn drop_builtin_shader_library(device: &wgpu::Device) -> bool {
 /// The wgpu features this backend can offer when supported by the `MTLDevice`: a compositor
 /// that wants others draws with wgpu unless the app or `RUNE_GPU_BACKEND` asked for this
 /// backend (`backend::wgpu_for`).
+#[cfg(feature = "metal-ray-query")]
+#[cfg_attr(not(any(test, feature = "wgpu-metal-fallback")), allow(dead_code))]
 pub(crate) const FEATURES: wgpu::Features = crate::features::METAL_FEATURES;
+
+#[cfg(not(feature = "metal-ray-query"))]
+#[cfg_attr(not(any(test, feature = "wgpu-metal-fallback")), allow(dead_code))]
+pub(crate) const FEATURES: wgpu::Features =
+    crate::features::METAL_FEATURES.difference(wgpu::Features::EXPERIMENTAL_RAY_QUERY);
 
 /// The most immediate data a pipeline takes: what `setVertexBytes` and `setFragmentBytes` copy.
 const MAX_IMMEDIATE_SIZE: u32 = 4096;
@@ -725,7 +733,10 @@ struct MetalAdapter {
 impl MetalAdapter {
     fn new(device: Obj<dyn MTLDevice>) -> Self {
         let caps = device::capabilities(&device);
-        let features = crate::features::metal_features(caps);
+        #[cfg_attr(feature = "metal-ray-query", allow(unused_mut))]
+        let mut features = crate::features::metal_features(caps);
+        #[cfg(not(feature = "metal-ray-query"))]
+        features.remove(wgpu::Features::EXPERIMENTAL_RAY_QUERY);
         Self { device, caps, features }
     }
 }
@@ -764,7 +775,10 @@ fn limits(device: &ProtocolObject<dyn MTLDevice>, caps: crate::features::MetalCa
     let threads = device.maxThreadsPerThreadgroup();
     let apple4 = device.supportsFamily(objc2_metal::MTLGPUFamily::Apple4);
     let apple7 = device.supportsFamily(objc2_metal::MTLGPUFamily::Apple7);
+    #[cfg(feature = "metal-ray-query")]
     let rq = crate::ray_query::adapter_limits(caps);
+    #[cfg(not(feature = "metal-ray-query"))]
+    let rq = crate::ray_query::RayQueryLimits::default();
     wgpu::Limits {
         max_texture_dimension_1d: 16384, max_texture_dimension_2d: 16384, max_texture_array_layers: 2048,
         max_color_attachments: crate::features::max_color_attachments(caps),

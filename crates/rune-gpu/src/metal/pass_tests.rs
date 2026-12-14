@@ -100,10 +100,10 @@ fn a_pipeline_an_error_scope_caught_draws_nothing() {
             label: Some("broken module"),
             source: wgpu::ShaderSource::Wgsl("@vertex fn vs() -> @builtin(position) vec4<f32> { return missing_symbol; }".into()),
         });
-        drop(pollster::block_on(scope.pop()));
+        drop(rune_core::task::block_on(scope.pop()));
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let pipeline = pipeline("broken", &module);
-        let error = pollster::block_on(scope.pop());
+        let error = rune_core::task::block_on(scope.pop());
         assert!(matches!(error, Some(wgpu::Error::Validation { .. })), "the broken pipeline: got {error:?}");
         pipeline
     };
@@ -200,10 +200,10 @@ fn unbinding_a_depth_stencil_pipeline_resets_with_default_state() {
             label: Some("broken_depth_module"),
             source: wgpu::ShaderSource::Wgsl("@vertex fn vs() -> @builtin(position) vec4<f32> { return missing_symbol; }".into()),
         });
-        drop(pollster::block_on(scope.pop()));
+        drop(rune_core::task::block_on(scope.pop()));
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let p = make_pipeline("broken_depth", &bad);
-        assert!(matches!(pollster::block_on(scope.pop()), Some(wgpu::Error::Validation { .. })));
+        assert!(matches!(rune_core::task::block_on(scope.pop()), Some(wgpu::Error::Validation { .. })));
         p
     };
 

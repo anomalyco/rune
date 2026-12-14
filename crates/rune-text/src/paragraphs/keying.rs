@@ -2,8 +2,10 @@
 
 use std::hash::{Hash, Hasher};
 
-use super::types::Top2Width;
 use super::*;
+
+mod hints;
+pub(super) use hints::*;
 
 /// A paragraph found in a text: its bytes, direction, key and isolated pills, and for a run of
 /// waiting lines its height, width and line count.
@@ -204,248 +206,6 @@ pub(crate) struct LineScan {
     flags: Vec<u8>,
 }
 
-/// Fast 64-bit FxHash matching `rune_edit::secure::fx_hash_bytes` to verify document identity
-/// across `LastEdit` splice hints without retaining a duplicate `Rc<str>` copy.
-#[inline]
-pub(super) fn fx_hash_bytes(bytes: &[u8]) -> u64 {
-    const K: u64 = 0x517c_c1b7_2722_0a95;
-    let mut h = 0u64;
-    let (chunks, rem) = bytes.as_chunks::<8>();
-    for &chunk in chunks {
-        h = (h.rotate_left(5) ^ u64::from_le_bytes(chunk)).wrapping_mul(K);
-    }
-    if !rem.is_empty() {
-        let mut tail = [0u8; 8];
-        tail[..rem.len()].copy_from_slice(rem);
-        h = (h.rotate_left(5) ^ u64::from_le_bytes(tail)).wrapping_mul(K);
-    }
-    (h.rotate_left(5) ^ bytes.len() as u64).wrapping_mul(K)
-}
-
-/// Byte-level splice bounds and pre/post content hashes recorded by an upstream `TextEdit` edit.
-#[derive(Clone, Copy)]
-pub(super) struct EditSplice {
-    pub(super) prev_rev: u64,
-    pub(super) new_rev: u64,
-    pub(super) prev_hash: u64,
-    pub(super) new_hash: u64,
-    pub(super) at: u32,
-    pub(super) removed: u32,
-    pub(super) inserted: u32,
-}
-
-/// Model identity, revision, content hash, and optional single-range splice hint registered for a
-/// direct-display `TextEdit` buffer `(ptr, len)` just before layout.
-#[derive(Clone, Copy)]
-pub(super) struct EditHint {
-    ptr: usize,
-    len: usize,
-    pub(super) model_id: u64,
-    pub(super) rev: u64,
-    pub(super) text_hash: u64,
-    /// Optional `TextInput::shape_key` bound to this exact certified `(ptr, len, text_hash)`
-    /// snapshot in the same commit; when matched, `reuse_bounds` skips re-hashing `content`.
-    pub(super) certified_shape_key: Option<u64>,
-    pub(super) last_edit: Option<EditSplice>,
-}
-
-const EDIT_HINT_SLOTS: usize = 4;
-
-thread_local! {
-    static EDIT_HINTS: std::cell::RefCell<([Option<EditHint>; EDIT_HINT_SLOTS], usize)> =
-        const { std::cell::RefCell::new(([None; EDIT_HINT_SLOTS], 0)) };
-}
-
-pub(super) fn note_edit_hint(
-    ptr: usize,
-    len: usize,
-    model_id: u64,
-    rev: u64,
-    text_hash: u64,
-    last_edit: Option<(u64, u64, u64, u64, u32, u32, u32)>,
-) {
-    let hint = EditHint {
-        ptr,
-        len,
-        model_id,
-        rev,
-        text_hash,
-        certified_shape_key: None,
-        last_edit: last_edit.map(|(prev_rev, new_rev, prev_hash, new_hash, at, removed, inserted)| EditSplice {
-            prev_rev,
-            new_rev,
-            prev_hash,
-            new_hash,
-            at,
-            removed,
-            inserted,
-        }),
-    };
-    EDIT_HINTS
-        .try_with(|cell| {
-            let Ok(mut state) = cell.try_borrow_mut() else {
-                return;
-            };
-            if let Some(slot) = state.0.iter_mut().find(|s| s.is_some_and(|h| h.ptr == ptr)) {
-                *slot = Some(hint);
-                return;
-            }
-            let idx = state.1 % EDIT_HINT_SLOTS;
-            state.0[idx] = Some(hint);
-            state.1 = (idx + 1) % EDIT_HINT_SLOTS;
-        })
-        .ok();
-}
-
-pub(super) fn certify_edit_hint_shape(ptr: usize, len: usize, text_hash: u64, shape_key: u64) {
-    EDIT_HINTS
-        .try_with(|cell| {
-            let Ok(mut state) = cell.try_borrow_mut() else {
-                return;
-            };
-            if let Some(slot) = state
-                .0
-                .iter_mut()
-                .flatten()
-                .find(|h| h.ptr == ptr && h.len == len && h.text_hash == text_hash)
-            {
-                slot.certified_shape_key = Some(shape_key);
-            }
-        })
-        .ok();
-}
-
-pub(super) fn clear_edit_hints() {
-    EDIT_HINTS
-        .try_with(|cell| {
-            if let Ok(mut state) = cell.try_borrow_mut() {
-                state.0 = [None; EDIT_HINT_SLOTS];
-                state.1 = 0;
-            }
-        })
-        .ok();
-}
-
-pub(super) fn lookup_edit_hint(content: &str) -> Option<EditHint> {
-    let ptr = content.as_ptr().addr();
-    let len = content.len();
-    EDIT_HINTS
-        .try_with(|cell| {
-            let Ok(state) = cell.try_borrow() else {
-                return None;
-            };
-            state.0.iter().copied().flatten().find(|h| h.ptr == ptr && h.len == len)
-        })
-        .ok()
-        .flatten()
-}
-
-
-/// A text's key inputs that aren't per paragraph, so an edit keys only the paragraphs it touched
-/// and takes the others' keys as they were. Interactive `TextEdit` fields carry
-/// `(model_id, rev, text_hash)` without copying `content` into an `Rc<str>`; non-editor callers
-/// retain `content` for `common_start`/`common_end` fallback diffs.
-#[derive(Clone)]
-pub(crate) struct Keyed {
-    pub(super) content: Option<Rc<str>>,
-    pub(super) model_id: Option<u64>,
-    pub(super) rev: std::cell::Cell<Option<u64>>,
-    pub(super) text_hash: u64,
-    pub(super) doc_len: usize,
-    pub(super) spans: Option<Rc<[Span]>>,
-    pub(super) disjoint_spans: bool,
-    pub(super) style_key: u64,
-    pub(super) start_flow: Flow,
-    pub(super) width_top2: Top2Width,
-    pub(super) full_width_top2: Top2Width,
-    /// True when every paragraph boundary `y` is an exact integer below `2^24`, so
-    /// `f64::from(ps[k].y)` matches the cumulative `f64` sum of `ps[..k]` bit-for-bit.
-    pub(super) exact_int_y: bool,
-}
-
-impl Keyed {
-    /// Builds [`Keyed`] for a layout pass, skipping the full-document `Rc<str>` copy whenever a
-    /// `TextEdit` `(model_id, rev, text_hash)` hint is known, and sharing `content` / `spans`
-    /// with `last` when equal.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn new(
-        last: Option<&ParagraphLayout>,
-        content: &str,
-        hint: Option<EditHint>,
-        layout_spans: &[Span],
-        disjoint_spans: bool,
-        style_key: u64,
-        start_flow: Flow,
-        width_top2: Top2Width,
-        full_width_top2: Top2Width,
-        exact_int_y: bool,
-    ) -> Self {
-        let last_keyed = last.and_then(|l| l.keyed.as_ref());
-        let (model_id, rev, text_hash, content_rc) = match hint {
-            Some(h) => (Some(h.model_id), Some(h.rev), h.text_hash, None),
-            None => (
-                None,
-                None,
-                0,
-                Some(
-                    last_keyed
-                        .and_then(|k| k.content.as_ref())
-                        .filter(|c| ***c == *content)
-                        .cloned()
-                        .unwrap_or_else(|| Rc::from(content)),
-                ),
-            ),
-        };
-        let spans = (!layout_spans.is_empty()).then(|| {
-            last_keyed
-                .and_then(|k| k.spans.as_ref())
-                .filter(|s| s.as_ref() == layout_spans)
-                .cloned()
-                .unwrap_or_else(|| Rc::from(layout_spans))
-        });
-        Self {
-            content: content_rc,
-            model_id,
-            rev: std::cell::Cell::new(rev),
-            text_hash,
-            doc_len: content.len(),
-            spans,
-            disjoint_spans,
-            style_key,
-            start_flow,
-            width_top2,
-            full_width_top2,
-            exact_int_y,
-        }
-    }
-
-    #[inline]
-    pub(super) fn set_metrics(&mut self, width_top2: Top2Width, full_width_top2: Top2Width, exact_int_y: bool) {
-        self.width_top2 = width_top2;
-        self.full_width_top2 = full_width_top2;
-        self.exact_int_y = exact_int_y;
-    }
-
-    /// Refreshes the tracked `TextEdit` revision watermark when a cache hit serves an unchanged
-    /// layout at a newer revision of the same `(model_id, doc_len, text_hash)` (e.g. after
-    /// `D0 -> D1 -> D0` Backspace/Undo), so a follow-up `D0 -> D2` edit still splices in O(1).
-    pub(super) fn refresh_hint_rev(&self, content: &str, incoming_shape_key: Option<u64>, hint: EditHint) {
-        if self.model_id != Some(hint.model_id)
-            || self.doc_len != content.len()
-            || self.text_hash != hint.text_hash
-            || self.rev.get() == Some(hint.rev)
-        {
-            return;
-        }
-        let certified = matches!(
-            (hint.certified_shape_key, incoming_shape_key),
-            (Some(cert), Some(sk)) if cert == sk
-        );
-        if certified || fx_hash_bytes(content.as_bytes()) == hint.text_hash {
-            self.rev.set(Some(hint.rev));
-        }
-    }
-}
 
 /// Stack-inline splice bounds of `prev.paragraphs` kept whole before (`..head_len`) and after
 /// (`tail_start..`, shifted by `byte_delta`) an edit, with the flow entering the tail.
@@ -474,12 +234,147 @@ fn diff_cached(old: &[u8], new: &[u8], last: &mut Option<([usize; 4], usize, usi
     }
 }
 
+#[inline]
+fn plain_paragraph_key(
+    words: &str,
+    a: usize,
+    b: usize,
+    style_key: u64,
+    flow: Flow,
+    layout_spans: &[Span],
+    disjoint_spans: bool,
+) -> u64 {
+    let mut h = hash::KeyHasher::default();
+    (words, style_key, flow == Flow::Rtl, Block::Paragraph).hash(&mut h);
+    hash_layout_spans(layout_spans, a, b, &[], disjoint_spans, &mut h);
+    h.finish()
+}
+
+/// Forward-matches prefix paragraphs and backward-matches suffix paragraphs of a settled
+/// (`prev.lazy.is_none()`) plain-block layout against `content` using each paragraph's stored
+/// byte span, exact `\n` vs `\r\n` separator parity, resolved `Flow`, and 64-bit paragraph key.
+/// Returns `None` when neither end matches (for example a wholesale paste) so lazy deferral still
+/// runs.
+#[allow(clippy::too_many_arguments)]
+fn settled_paragraph_bounds(
+    ps: &[Paragraph],
+    old_len: usize,
+    content: &str,
+    layout_spans: &[Span],
+    layout_disjoint: bool,
+    style_key: u64,
+    forced: Option<Flow>,
+    start_flow: Flow,
+) -> Option<(usize, usize)> {
+    let new_bytes = content.as_bytes();
+    let new_len = new_bytes.len();
+    let mut raw_prefix = 0usize;
+    let mut head_matched = 0usize;
+    let mut prev_flow = start_flow;
+
+    for (i, p) in ps.iter().enumerate() {
+        if !p.is_shaped() || p.is_run() {
+            break;
+        }
+        let (a, b) = (p.start_byte(), p.end_byte());
+        if b < a || b > new_len || !content.is_char_boundary(a) || !content.is_char_boundary(b) {
+            break;
+        }
+        let next_prefix = if let Some(next_p) = ps.get(i + 1) {
+            let next_a = next_p.start_byte();
+            let Some(sep) = next_a.checked_sub(b) else {
+                break;
+            };
+            let sep_ok = match sep {
+                1 => new_bytes.get(b) == Some(&b'\n') && !(b > a && new_bytes[b - 1] == b'\r'),
+                2 => new_bytes.get(b) == Some(&b'\r') && new_bytes.get(b + 1) == Some(&b'\n'),
+                _ => false,
+            };
+            if !sep_ok {
+                break;
+            }
+            next_a
+        } else {
+            if b != old_len || b != new_len {
+                break;
+            }
+            new_len
+        };
+        let words = &content[a..b];
+        if words.as_bytes().contains(&b'\n') {
+            break;
+        }
+        let flow = forced.or_else(|| flow_of(words, &[])).unwrap_or(prev_flow);
+        if flow != p.flow()
+            || plain_paragraph_key(words, a, b, style_key, flow, layout_spans, layout_disjoint) != p.key
+        {
+            break;
+        }
+        prev_flow = flow;
+        raw_prefix = next_prefix;
+        head_matched = i + 1;
+    }
+
+    let mut raw_suffix = 0usize;
+    for i in (head_matched.max(1)..ps.len()).rev() {
+        let p = &ps[i];
+        if !p.is_shaped() || p.is_run() {
+            break;
+        }
+        let (old_a, old_b) = (p.start_byte(), p.end_byte());
+        if old_b < old_a || old_b > old_len {
+            break;
+        }
+        if i + 1 == ps.len() && old_b != old_len {
+            break;
+        }
+        let prev_end = ps[i - 1].end_byte();
+        let Some(sep_before) = old_a.checked_sub(prev_end) else {
+            break;
+        };
+        let Some(new_a) = new_len.checked_sub(old_len - old_a) else {
+            break;
+        };
+        let new_b = new_a + (old_b - old_a);
+        if new_b > new_len
+            || new_a < sep_before
+            || new_a - sep_before < raw_prefix
+            || !content.is_char_boundary(new_a)
+            || !content.is_char_boundary(new_b)
+        {
+            break;
+        }
+        let sep_ok = match sep_before {
+            1 => new_bytes[new_a - 1] == b'\n' && !(new_a >= 2 && new_bytes[new_a - 2] == b'\r'),
+            2 => new_bytes[new_a - 2] == b'\r' && new_bytes[new_a - 1] == b'\n',
+            _ => false,
+        };
+        if !sep_ok {
+            break;
+        }
+        let words = &content[new_a..new_b];
+        if words.as_bytes().contains(&b'\n') {
+            break;
+        }
+        let flow = forced.or_else(|| flow_of(words, &[])).unwrap_or(ps[i - 1].flow());
+        if flow != p.flow()
+            || plain_paragraph_key(words, new_a, new_b, style_key, flow, layout_spans, layout_disjoint) != p.key
+        {
+            break;
+        }
+        raw_suffix = old_len - prev_end;
+    }
+
+    (raw_prefix > 0 || raw_suffix > 0).then_some((raw_prefix, raw_suffix))
+}
+
 /// Computes [`ReuseBounds`] for `prev`'s paragraphs that `content` keeps byte for byte (newline
 /// and layout spans included), requiring verified `(model_id, prev_rev, prev_hash, new_hash)` and
-/// UTF-8 char-boundary checks before trusting `LastEdit` splice bounds, and falling back to
-/// direct `LazyContent` byte comparison (for unhinted display/IME transitions, revision jumps, or
-/// exact rebreaks), `common_start`/`common_end` against `keyed.content`, or full re-key on any
-/// mismatch.
+/// UTF-8 char-boundary checks before trusting `LastEdit` or IME preedit splice bounds, and
+/// falling back to direct `LazyContent` byte comparison, `common_start`/`common_end` against
+/// `keyed.content`, settled per-paragraph key matching (`settled_paragraph_bounds`), or full
+/// re-key on any mismatch.
+#[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn reuse_bounds(
     prev: &ParagraphLayout,
@@ -491,6 +386,39 @@ pub(super) fn reuse_bounds(
     layout_spans: &[Span],
     layout_disjoint: bool,
     style_key: u64,
+    forced: Option<Flow>,
+    start_flow: Flow,
+    last: &mut Option<([usize; 4], usize, usize)>,
+) -> Option<ReuseBounds> {
+    let valid_hint = validate_hint(hint, content, incoming_shape_key);
+    reuse_bounds_validated(
+        prev,
+        content,
+        hint.is_some(),
+        valid_hint,
+        lazy_content,
+        rebreak_any,
+        layout_spans,
+        layout_disjoint,
+        style_key,
+        forced,
+        start_flow,
+        last,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn reuse_bounds_validated(
+    prev: &ParagraphLayout,
+    content: &str,
+    hint_present: bool,
+    valid_hint: Option<(EditHint, bool)>,
+    lazy_content: Option<&lazy::LazyContent>,
+    rebreak_any: bool,
+    layout_spans: &[Span],
+    layout_disjoint: bool,
+    style_key: u64,
+    forced: Option<Flow>,
     start_flow: Flow,
     last: &mut Option<([usize; 4], usize, usize)>,
 ) -> Option<ReuseBounds> {
@@ -500,59 +428,98 @@ pub(super) fn reuse_bounds(
     let new_len = new_bytes.len();
     let old_spans = keyed.spans.as_deref().unwrap_or(&[]);
 
-    // Validate any incoming `EditHint` once so fast/fallback paths never hash `new_bytes` twice.
-    let valid_hint = (|| -> Option<(EditHint, bool)> {
-        let h = hint?;
-        // Skip full-document re-hashing when this exact `(ptr, len, text_hash)` snapshot was
-        // already certified with the matching `shape_key` in this commit; otherwise re-verify live
-        // bytes so stale address reuse or out-of-band `pub TextEdit.text` writes never pass.
-        let certified = matches!(
-            (h.certified_shape_key, incoming_shape_key),
-            (Some(cert), Some(sk)) if cert == sk
-        );
-        if !certified && fx_hash_bytes(new_bytes) != h.text_hash {
-            return None;
-        }
-        Some((h, certified))
-    })();
-
     let verified_hint = valid_hint.and_then(|(h, certified)| {
         let (prev_model, prev_rev) = (keyed.model_id?, keyed.rev.get()?);
         (prev_model == h.model_id).then_some((prev_rev, h, certified))
     });
 
     let hint_diff = verified_hint.and_then(|(prev_rev, h, certified)| -> Option<(usize, usize, bool)> {
-        if h.rev == prev_rev && keyed.text_hash == h.text_hash && old_len == new_len {
+        if h.rev == prev_rev
+            && keyed.text_hash == h.text_hash
+            && keyed.preedit == h.preedit
+            && old_len == new_len
+        {
             return Some((old_len, old_len, certified));
         }
-        let ed = h.last_edit?;
-        if ed.prev_rev != prev_rev
-            || ed.new_rev != h.rev
-            || ed.prev_hash != keyed.text_hash
-            || ed.new_hash != h.text_hash
+        let (prev_base_len, pre_p1, suf_p1) = match keyed.preedit {
+            None => (old_len, old_len, old_len),
+            Some(p1) => {
+                let (at, removed, inserted) = (p1.at as usize, p1.removed as usize, p1.inserted as usize);
+                let after_inserted = at.checked_add(inserted)?;
+                if after_inserted > old_len {
+                    return None;
+                }
+                let base_len = old_len.checked_sub(inserted)?.checked_add(removed)?;
+                if at.checked_add(removed)? > base_len {
+                    return None;
+                }
+                (base_len, at, old_len - after_inserted)
+            }
+        };
+        let (curr_base_len, pre_p2, suf_p2) = match h.preedit {
+            None => (new_len, new_len, new_len),
+            Some(p2) => {
+                let (at, removed, inserted) = (p2.at as usize, p2.removed as usize, p2.inserted as usize);
+                let after_inserted = at.checked_add(inserted)?;
+                if after_inserted > new_len {
+                    return None;
+                }
+                let base_len = new_len.checked_sub(inserted)?.checked_add(removed)?;
+                if at.checked_add(removed)? > base_len {
+                    return None;
+                }
+                (base_len, at, new_len - after_inserted)
+            }
+        };
+        let (pre_ed, suf_ed) = if h.rev == prev_rev
+            && keyed.text_hash == h.text_hash
+            && prev_base_len == curr_base_len
+        {
+            (prev_base_len, prev_base_len)
+        } else {
+            let ed = h.last_edit?;
+            if ed.prev_rev != prev_rev
+                || ed.new_rev != h.rev
+                || ed.prev_hash != keyed.text_hash
+                || ed.new_hash != h.text_hash
+            {
+                return None;
+            }
+            let (at, removed, inserted) = (ed.at as usize, ed.removed as usize, ed.inserted as usize);
+            let after_removed = at.checked_add(removed)?;
+            let after_inserted = at.checked_add(inserted)?;
+            if after_removed > prev_base_len
+                || after_inserted > curr_base_len
+                || prev_base_len - removed + inserted != curr_base_len
+            {
+                return None;
+            }
+            if h.preedit.is_none()
+                && (!content.is_char_boundary(at) || !content.is_char_boundary(after_inserted))
+            {
+                return None;
+            }
+            (at, prev_base_len - after_removed)
+        };
+        let pre = pre_p1.min(pre_ed).min(pre_p2);
+        let suf = suf_p1.min(suf_ed).min(suf_p2);
+        if pre > old_len
+            || pre > new_len
+            || suf > old_len
+            || suf > new_len
+            || !content.is_char_boundary(pre)
+            || !content.is_char_boundary(new_len - suf)
         {
             return None;
         }
-        let (at, removed, inserted) = (ed.at as usize, ed.removed as usize, ed.inserted as usize);
-        let after_removed = at.checked_add(removed)?;
-        let after_inserted = at.checked_add(inserted)?;
-        if after_removed > old_len
-            || after_inserted > new_len
-            || old_len - removed + inserted != new_len
-            || !content.is_char_boundary(at)
-            || !content.is_char_boundary(after_inserted)
-        {
-            return None;
-        }
-        Some((at, old_len - after_removed, certified))
+        Some((pre, suf, certified))
     });
 
-    let can_diff_lazy = match hint {
-        None => true,
-        Some(_) => {
-            verified_hint.is_some_and(|(prev_rev, h, _)| h.rev != prev_rev)
-                || (keyed.model_id.is_none() && valid_hint.is_some())
-        }
+    let can_diff_lazy = if !hint_present {
+        true
+    } else {
+        verified_hint.is_some_and(|(prev_rev, h, _)| h.rev != prev_rev)
+            || (keyed.model_id.is_none() && valid_hint.is_some())
     };
 
     let (raw_prefix, raw_suffix, certified) = if let Some((p, s, c)) = hint_diff {
@@ -566,11 +533,25 @@ pub(super) fn reuse_bounds(
     } else if let Some(old) = keyed.content.as_deref() {
         let (p, s) = diff_cached(old.as_bytes(), new_bytes, last);
         (p, s, false)
+    } else if can_diff_lazy
+        && prev.lazy.is_none()
+        && let Some((p, s)) = settled_paragraph_bounds(
+            &prev.paragraphs,
+            old_len,
+            content,
+            layout_spans,
+            layout_disjoint,
+            style_key,
+            forced,
+            start_flow,
+        )
+    {
+        (p, s, false)
     } else if rebreak_any
         && let Some(lazy_old) = lazy_content
         && lazy_old.len() == old_len
         && old_len == new_len
-        && hint.is_none_or(|h| h.text_hash == keyed.text_hash)
+        && (!hint_present || valid_hint.is_some_and(|(h, _)| h.text_hash == keyed.text_hash && h.preedit == keyed.preedit))
         && lazy_old.eq_str(content)
     {
         (old_len, old_len, true)

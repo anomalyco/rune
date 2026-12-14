@@ -7,7 +7,7 @@
 use super::*;
 
 fn native_adapter() -> wgpu::Adapter {
-    pollster::block_on(instance().request_adapter(&Default::default()))
+    rune_core::task::block_on(instance().request_adapter(&Default::default()))
         .expect("native Metal adapter")
 }
 
@@ -15,7 +15,7 @@ fn wgpu_metal_adapter() -> wgpu::Adapter {
     let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
     descriptor.backends = wgpu::Backends::METAL;
     let inst = wgpu::Instance::new(descriptor);
-    pollster::block_on(inst.request_adapter(&Default::default())).expect("wgpu Metal adapter")
+    rune_core::task::block_on(inst.request_adapter(&Default::default())).expect("wgpu Metal adapter")
 }
 
 fn plain_device(adapter: &wgpu::Adapter) -> (wgpu::Device, wgpu::Queue) {
@@ -24,7 +24,7 @@ fn plain_device(adapter: &wgpu::Adapter) -> (wgpu::Device, wgpu::Queue) {
         required_limits: adapter.limits(),
         ..Default::default()
     };
-    pollster::block_on(adapter.request_device(&desc)).expect("Metal device with empty features")
+    rune_core::task::block_on(adapter.request_device(&desc)).expect("Metal device with empty features")
 }
 
 fn read_texture(
@@ -89,7 +89,7 @@ fn adapter_limits_match_wgpu_metal_color_attachment_limits() {
     assert!(nl.max_color_attachments == 8 || nl.max_color_attachments == 4);
 
     // Lowering `required_limits.max_color_attachments` clamps device limits and enforces validation.
-    let (dev4, q4) = pollster::block_on(native.request_device(&wgpu::DeviceDescriptor {
+    let (dev4, q4) = rune_core::task::block_on(native.request_device(&wgpu::DeviceDescriptor {
         required_features: wgpu::Features::empty(),
         required_limits: wgpu::Limits::downlevel_defaults(),
         ..Default::default()
@@ -108,7 +108,7 @@ fn adapter_limits_match_wgpu_metal_color_attachment_limits() {
             multiview_mask: None,
         });
     }
-    let err = pollster::block_on(scope.pop()).expect("5 attachments must fail on 4-limit device");
+    let err = rune_core::task::block_on(scope.pop()).expect("5 attachments must fail on 4-limit device");
     assert!(err.to_string().contains("more than 4 color attachments"), "{err}");
     q4.submit([enc.finish()]);
 }
@@ -163,12 +163,12 @@ fn all_42_core_texture_formats_create_and_roundtrip_without_features() {
         let n_scope = nd.push_error_scope(wgpu::ErrorFilter::Validation);
         let nt = nd.create_texture(&desc);
         let _nv = nt.create_view(&Default::default());
-        assert_eq!(pollster::block_on(n_scope.pop()).map(|e| e.to_string()), None, "native {fmt:?}");
+        assert_eq!(rune_core::task::block_on(n_scope.pop()).map(|e| e.to_string()), None, "native {fmt:?}");
 
         let w_scope = wd.push_error_scope(wgpu::ErrorFilter::Validation);
         let wt = wd.create_texture(&desc);
         let _wv = wt.create_view(&Default::default());
-        assert_eq!(pollster::block_on(w_scope.pop()).map(|e| e.to_string()), None, "wgpu {fmt:?}");
+        assert_eq!(rune_core::task::block_on(w_scope.pop()).map(|e| e.to_string()), None, "wgpu {fmt:?}");
 
         if fmt.is_depth_stencil_format() {
             continue;
@@ -430,7 +430,7 @@ fn draw_vertex_format(
         multiview_mask: None,
         cache: None,
     });
-    assert_eq!(pollster::block_on(scope.pop()).map(|e| e.to_string()), None, "pipeline {format:?}");
+    assert_eq!(rune_core::task::block_on(scope.pop()).map(|e| e.to_string()), None, "pipeline {format:?}");
 
     let mut data = [0u8; 48];
     data[0..16].copy_from_slice(&vertex_bytes);
@@ -868,7 +868,7 @@ fn unsupported_formats_and_over_limit_mrt_report_validation_without_panicking() 
             usage: U::TEXTURE_BINDING | U::COPY_DST,
             view_formats: &[],
         });
-        assert!(pollster::block_on(scope.pop()).is_some(), "{fmt:?} must emit Validation");
+        assert!(rune_core::task::block_on(scope.pop()).is_some(), "{fmt:?} must emit Validation");
         let _v = tex.create_view(&Default::default());
     }
 
@@ -910,8 +910,8 @@ fn unsupported_formats_and_over_limit_mrt_report_validation_without_panicking() 
             multiview_mask: None,
             cache: None,
         });
-        assert!(pollster::block_on(validation.pop()).is_some(), "{vf:?} must emit Validation");
-        assert!(pollster::block_on(internal.pop()).is_none(), "{vf:?} must not emit Internal");
+        assert!(rune_core::task::block_on(validation.pop()).is_some(), "{vf:?} must emit Validation");
+        assert!(rune_core::task::block_on(internal.pop()).is_none(), "{vf:?} must not emit Internal");
     }
 
     // Over-limit render pass (> max_color_attachments) emits Validation instead of panicking.
@@ -929,7 +929,7 @@ fn unsupported_formats_and_over_limit_mrt_report_validation_without_panicking() 
         });
         pass.draw(0..3, 0..1);
     }
-    assert!(pollster::block_on(scope.pop()).is_some(), "over-limit pass must emit Validation");
+    assert!(rune_core::task::block_on(scope.pop()).is_some(), "over-limit pass must emit Validation");
     q.submit([enc.finish()]);
     dev.poll(wgpu::PollType::wait_indefinitely()).unwrap();
 }

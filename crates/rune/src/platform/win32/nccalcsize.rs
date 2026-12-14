@@ -1,10 +1,11 @@
-//! `WM_NCCALCSIZE` with `wParam != 0` carries a pointer to an OS-owned `NCCALCSIZE_PARAMS` that
-//! the next window procedure reads and writes while `DefSubclassProc` forwards the message (and
-//! that a procedure it re-enters may touch again). A Rust `&mut NCCALCSIZE_PARAMS` held across
-//! that call would claim exclusive access to memory the callee mutates, which Rust's aliasing
-//! model makes undefined behaviour even when no pixel shows it. `NcCalcSize` holds only the raw
-//! pointer: each rect is copied out or in by one short raw place read or write (`&raw const` /
-//! `&raw mut` projection, never a reference), and every handler fits rects as local values.
+//! `WM_NCCALCSIZE` carries a pointer to an OS-owned buffer (`NCCALCSIZE_PARAMS` when `wParam != 0`,
+//! or `RECT` when `wParam == 0`) that the next window procedure reads and writes while
+//! `DefSubclassProc` forwards the message (and that a procedure it re-enters may touch again). A
+//! Rust `&mut NCCALCSIZE_PARAMS` or `&mut RECT` held across that call would claim exclusive access
+//! to memory the callee mutates, which Rust's aliasing model makes undefined behaviour even when
+//! no pixel shows it. `NcCalcSize` and `NcCalcRect` hold only the raw pointer: each rect is copied
+//! out or in by one short raw place read or write (never a reference), and every handler fits
+//! rects as local values.
 
 #![allow(unsafe_code)]
 
@@ -50,6 +51,36 @@ impl NcCalcSize {
         let (dest, src) = valid_rects(client, old_client);
         self.set_rect(1, dest);
         self.set_rect(2, src);
+    }
+}
+
+/// The `RECT` of one `WM_NCCALCSIZE` message with `wParam == 0`, held only as a raw pointer so no
+/// Rust reference to the OS buffer exists while the message is forwarded. On entry it holds the
+/// proposed outer window rect; after forwarding and adjustment it holds the new client rect.
+pub(super) struct NcCalcRect(*mut RECT);
+
+impl NcCalcRect {
+    /// # Safety
+    ///
+    /// `lparam` must be the `lParam` of a `WM_NCCALCSIZE` message with `wParam == 0` that this
+    /// thread is dispatching, so it addresses a live, aligned, readable and writable `RECT`; the
+    /// handle must not be used after that dispatch returns.
+    pub(super) unsafe fn from_lparam(lparam: LPARAM) -> Self {
+        Self(std::ptr::with_exposed_provenance_mut(lparam as usize))
+    }
+
+    /// A copy of the current `RECT`. The access ends before this returns.
+    pub(super) fn get(&self) -> RECT {
+        // SAFETY: `from_lparam`'s contract keeps `self.0` valid and aligned for reads during this
+        // message's dispatch; the copy ends the access before returning.
+        unsafe { self.0.read() }
+    }
+
+    /// Stores `rect`, overwriting the buffer.
+    pub(super) fn set(&self, rect: RECT) {
+        // SAFETY: `from_lparam`'s contract keeps `self.0` valid and aligned for writes during this
+        // message's dispatch; the write ends the access before returning.
+        unsafe { self.0.write(rect) }
     }
 }
 

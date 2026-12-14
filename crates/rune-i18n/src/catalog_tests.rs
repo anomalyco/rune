@@ -370,3 +370,67 @@ fn fallback_parents_is_acyclic_for_regional_source_duplicates_and_empty_catalog(
     let empty = fallback_parents(core::iter::empty::<&str>());
     assert!(FallbackChain::new(&empty, 0).next().is_none());
 }
+
+#[test]
+fn get_isolated_skips_missing_keys_and_initializes_once_concurrently() {
+    const THREADS: usize = 8;
+    const MISSING: [u8; 8] = span(u32::MAX, 0);
+    static SPANS: [[u8; 8]; 2] = [span(0, 4), MISSING];
+
+    // Unloaded locale returns None without initializing isolated storage.
+    let unloaded = Messages::later();
+    assert_eq!(unloaded.get_isolated(0), None);
+    assert!(unloaded.isolated.get().is_none());
+
+    // Missing or out-of-bounds keys return None without allocating an isolated table.
+    let messages = Messages::new("Save", SPANS.as_flattened());
+    assert_eq!(messages.get_isolated(1), None);
+    assert_eq!(messages.get_isolated(99), None);
+    assert!(messages.isolated.get().is_none());
+
+    // Concurrent first hits initialize the isolated table once and share the same &'static str.
+    let start = Barrier::new(THREADS);
+    let observed: Vec<&'static str> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..THREADS)
+            .map(|_| {
+                let start = &start;
+                let messages = &messages;
+                scope.spawn(move || {
+                    start.wait();
+                    messages.get_isolated(0).unwrap()
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+
+    assert!(messages.isolated.get().is_some());
+    let first = observed[0];
+    assert_eq!(first, "\u{2066}Save\u{2069}");
+    for seen in &observed {
+        assert_eq!(*seen, first);
+        assert_eq!(seen.as_ptr(), first.as_ptr());
+    }
+    assert_eq!(messages.get(0), Some("Save"));
+    assert_eq!(messages.get_isolated(1), None);
+}
+
+#[test]
+fn load_json_on_rtl_child_stores_only_own_keys_without_baking_ltr_fallback() {
+    static EN_SPANS: [[u8; 8]; 2] = [span(0, 5), span(5, 4)];
+    static LOCALES: [LocaleInfo; 3] = [
+        LocaleInfo::new("en", "en", "English", false),
+        LocaleInfo::new("ar", "ar", "العربية", true),
+        LocaleInfo::new("ar_eg", "ar-EG", "العربية (مصر)", true),
+    ];
+    static MESSAGES: [Messages; 3] = [
+        Messages::new("LocalSave", EN_SPANS.as_flattened()),
+        Messages::later(),
+        Messages::later(),
+    ];
+    static CATALOG: Catalog = Catalog::new(&["local", "save"], &[], &[], &LOCALES, &MESSAGES);
+
+    CATALOG.load_json(2, r#"{"local": "مصري"}"#).expect("load ar-EG");
+    assert_eq!(MESSAGES[2].get(0), Some("مصري"));
+    assert_eq!(MESSAGES[2].get(1), None);
+}

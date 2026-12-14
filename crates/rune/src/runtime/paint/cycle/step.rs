@@ -246,7 +246,7 @@ impl RuntimeCore {
         if !self.animating && !due { return Err("no loop due"); }
         if !self.slots_hold() || (due && !has_icons && !has_tracks && !has_live && !has_scroll && !has_caret_pulse && !has_hard_caret_step && self.ambient.is_none()) { return Err("a slot moved"); }
         if has_icons && !self.icon_slots_ready() { return Err("an animated icon needs an atlas slot"); }
-        #[cfg(any(feature = "devtools", debug_assertions, test))]
+        #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
         let rewind_active = if let Some(rewind) = self.motion.rewind() {
             if !rewind.can_record_unchanged(self.motion.rewind_writer_id(), self.viewport) {
                 return Err("rewind: needs sync");
@@ -262,7 +262,7 @@ impl RuntimeCore {
         } else {
             false
         };
-        #[cfg(not(any(feature = "devtools", debug_assertions, test)))]
+        #[cfg(not(any(feature = "devtools", all(debug_assertions, feature = "json"), test)))]
         let rewind_active = false;
         let mut t = self.t + dt * f64::from(self.time_scale);
         if !self.animating && let Some((deadline, animation_time)) = self.motion.loop_wake() {
@@ -339,7 +339,7 @@ impl RuntimeCore {
             self.paint.icon_anim_wake = icon_wake;
         }
         self.rearm_loop_wake(icon_wake);
-        #[cfg(any(feature = "devtools", debug_assertions, test))]
+        #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
         if rewind_active {
             self.record_loop_rewind(&opacity_plan);
         }
@@ -761,7 +761,7 @@ impl RuntimeCore {
 
 
 
-    #[cfg(any(feature = "devtools", debug_assertions, test))]
+    #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
     pub(super) fn record_loop_rewind(&mut self, opacity_plan: &fast::OpacityPlan) {
         let c = &self.paint.keep.cycles;
         let any_slide = c.slides.iter().any(|sl| sl.has_rewind_target);

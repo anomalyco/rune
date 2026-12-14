@@ -425,7 +425,7 @@ fn backdrop_filter_pipelines_cache_in_device_cache_and_survive_idle_shader_drop(
         classic_filter.ensure_composite(&gpu.device, OFFSCREEN_FORMAT);
         assert_eq!(classic_filter.composites.len(), 1);
         assert!(
-            pollster::block_on(scope.pop()).is_none(),
+            rune_core::task::block_on(scope.pop()).is_none(),
             "cache-bypassed Classic BackdropFilterGpu must emit zero validation errors",
         );
     });

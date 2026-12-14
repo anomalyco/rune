@@ -294,7 +294,7 @@ impl RuntimeCore {
 
     fn live_touch_handler(&self, path: &str) -> Option<(usize, TouchFn)> {
         let i = self.live_index(path)?;
-        if !self.allowed(i) { return None; }
+        if !self.allowed(i) || self.node_disabled(i) { return None; }
         Some((i, self.tree.nodes[i].handlers.gestures.as_deref()?.touch.clone()?))
     }
 
