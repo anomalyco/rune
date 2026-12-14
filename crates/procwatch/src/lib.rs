@@ -29,6 +29,7 @@
 
 pub mod alloc;
 pub mod gauge;
+mod macos;
 mod os_version;
 mod usage;
 mod watcher;
@@ -40,6 +41,8 @@ pub use gauge::Lease;
 pub use gauge::external_gauges;
 pub use gauge::gauges;
 pub use gauge::gauges_enabled;
+pub use macos::MacosFootprint;
+pub use macos::macos_footprint;
 pub use os_version::OsVersion;
 pub use os_version::os_version;
 pub use usage::Usage;
@@ -257,7 +260,7 @@ pub(crate) fn macos_usage() -> Usage {
 
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
-fn rusage(pid: i32) -> Option<libc::rusage_info_v4> {
+pub(crate) fn rusage(pid: i32) -> Option<libc::rusage_info_v4> {
     let mut usage = std::mem::MaybeUninit::<libc::rusage_info_v4>::zeroed();
     // SAFETY: a zeroed buffer of the size RUSAGE_INFO_V4 fills; read only on success.
     unsafe {

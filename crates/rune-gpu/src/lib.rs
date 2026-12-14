@@ -300,6 +300,41 @@ pub fn metal_device_blit_encoders_created(device: &wgpu::Device) -> u64 {
     }
 }
 
+/// O(1) driver-reported total bytes currently allocated by the Apple Metal device backing
+/// `device` (`-[MTLDevice currentAllocatedSize]`), or `None` on non-Metal backends or OS
+/// versions without the selector.
+#[cfg_attr(not(target_vendor = "apple"), allow(unused_variables))]
+#[allow(unsafe_code)]
+pub fn metal_current_allocated_size(device: &wgpu::Device) -> Option<u64> {
+    #[cfg(target_vendor = "apple")]
+    {
+        #[cfg(feature = "metal-backend")]
+        if let Some(dev) = device.as_custom::<metal::MetalDevice>() {
+            return dev.current_allocated_size();
+        }
+        // SAFETY: read-only access to the live `wgpu-hal` Metal device wrapper without mutating
+        // `wgpu` ownership invariants.
+        if let Some(hal) = unsafe { device.as_hal::<wgpu::hal::api::Metal>() } {
+            if objc2::available!(macos = 10.13, ios = 11.0, tvos = 11.0, visionos = 1.0) {
+                // SAFETY: `hal.raw_device()` is a live `ProtocolObject<dyn MTLDevice>`, whose
+                // layout is transparent over `AnyObject`, and its lifetime is tied to `hal`.
+                let raw_obj: &objc2::runtime::AnyObject = unsafe {
+                    &*std::ptr::from_ref(&**hal.raw_device()).cast::<objc2::runtime::AnyObject>()
+                };
+                if objc2::runtime::AnyObject::class(raw_obj)
+                    .responds_to(objc2::sel!(currentAllocatedSize))
+                {
+                    // SAFETY: `currentAllocatedSize` selector presence was verified via
+                    // `responds_to` above and returns `NSUInteger` (`usize`).
+                    let bytes: usize = unsafe { objc2::msg_send![raw_obj, currentAllocatedSize] };
+                    return Some(bytes as u64);
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Opt-in environment switch for GPU-less test hosts (such as a headless Linux container without
 /// Vulkan): when set to `"1"`, `"true"`, `"TRUE"`, or `"yes"`, GPU test helpers skip with one
 /// clear line (or use wgpu's noop backend when `test-gpu-noop` is enabled for non-pixel tests)
