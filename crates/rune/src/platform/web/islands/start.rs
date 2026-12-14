@@ -131,6 +131,7 @@ impl IslandManager {
                     &window,
                     None,
                     pending.size,
+                    true,
                     pending.fit_height,
                     false,
                     pending.srgb_blend,
