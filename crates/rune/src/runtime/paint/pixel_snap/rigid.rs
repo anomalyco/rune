@@ -48,6 +48,9 @@ enum RigidPhase {
         /// Target quantized rigid position when target-locked under `hold_corr`, so a final
         /// landing step arriving at `target` on the frame `moving_hint` flips `false` lands at `Rest`.
         target: Option<f32>,
+        /// True while carrying over a targeted/held correction across consecutive wheel steps
+        /// after detaching mid-fold, cleared once scrolling stops/settles.
+        carry: bool,
     },
     Settling {
         /// Correction drawn when motion stopped.
@@ -297,7 +300,7 @@ impl Glides {
                     } else {
                         RIGID_RELEASE_PX
                     };
-                    phase[a] = RigidPhase::Moving { from_corr, to_corr, travel: 0.0, release_px, held: hold_corr[a], target: hold_corr[a].then(|| target_raw[a].filter(|v| v.is_finite())).flatten() };
+                    phase[a] = RigidPhase::Moving { from_corr, to_corr, travel: 0.0, release_px, held: hold_corr[a], target: hold_corr[a].then(|| target_raw[a].filter(|v| v.is_finite())).flatten(), carry: false };
                     corr[a] = from_corr;
                     out_corr[a] = from_corr;
                     gliding[a] = true;
@@ -347,7 +350,7 @@ impl Glides {
                     };
                     let c = from_corr + (to_corr - from_corr) * u;
                     let c = if c.abs() < RIGID_EPS { 0.0 } else { c };
-                    tr.phase[a] = RigidPhase::Moving { from_corr, to_corr, travel, release_px, held: hold_corr[a], target: hold_corr[a].then(|| target_raw[a].filter(|v| v.is_finite())).flatten() };
+                    tr.phase[a] = RigidPhase::Moving { from_corr, to_corr, travel, release_px, held: hold_corr[a], target: hold_corr[a].then(|| target_raw[a].filter(|v| v.is_finite())).flatten(), carry: false };
                     tr.corr[a] = c;
                     out_corr[a] = c;
                     gliding[a] = true;
@@ -381,18 +384,19 @@ impl Glides {
                         RIGID_RELEASE_PX
                     }
                 };
-                let (from_corr, to_corr, travel, release_px) = match tr.phase[a] {
+                let (from_corr, to_corr, travel, release_px, next_carry) = match tr.phase[a] {
                     RigidPhase::Rest | RigidPhase::Settling { .. } => {
                         let fc = tr.corr[a];
                         let tc = if hold_corr[a] { target_corr[a].unwrap_or(fc) } else { 0.0 };
                         let span = target_span_for(fc, tc);
                         let trv = if (tc - fc).abs() < RIGID_EPS { 0.0 } else { delta.min(span) };
-                        (fc, tc, trv, span)
+                        (fc, tc, trv, span, false)
                     }
-                    RigidPhase::Moving { from_corr, to_corr, travel, release_px, held, target } => {
+                    RigidPhase::Moving { from_corr, to_corr, travel, release_px, held, target, carry } => {
+                        let carrying = !hold_corr[a] && ((held && target.is_some()) || carry);
                         let next_to = if hold_corr[a] {
                             target_corr[a].unwrap_or(to_corr)
-                        } else if held && target.is_some() {
+                        } else if carrying {
                             tr.corr[a]
                         } else {
                             0.0
@@ -400,11 +404,11 @@ impl Glides {
                         if (next_to - to_corr).abs() >= RIGID_EPS {
                             let fc = tr.corr[a];
                             let span = target_span_for(fc, next_to);
-                            (fc, next_to, delta.min(span), span)
+                            (fc, next_to, delta.min(span), span, carrying)
                         } else if (to_corr - from_corr).abs() < RIGID_EPS {
-                            (from_corr, to_corr, 0.0, release_px)
+                            (from_corr, to_corr, 0.0, release_px, carrying)
                         } else {
-                            (from_corr, to_corr, (travel + delta).min(release_px), release_px)
+                            (from_corr, to_corr, (travel + delta).min(release_px), release_px, carrying)
                         }
                     }
                 };
@@ -419,7 +423,7 @@ impl Glides {
                 };
                 let c = from_corr + (to_corr - from_corr) * u;
                 let c = if c.abs() < RIGID_EPS { 0.0 } else { c };
-                tr.phase[a] = RigidPhase::Moving { from_corr, to_corr, travel, release_px, held: hold_corr[a], target: hold_corr[a].then(|| target_raw[a].filter(|v| v.is_finite())).flatten() };
+                tr.phase[a] = RigidPhase::Moving { from_corr, to_corr, travel, release_px, held: hold_corr[a] || next_carry, target: hold_corr[a].then(|| target_raw[a].filter(|v| v.is_finite())).flatten(), carry: next_carry };
                 tr.corr[a] = c;
                 out_corr[a] = c;
                 gliding[a] = true;
@@ -637,7 +641,7 @@ impl Glides {
             RigidTrack::new(
                 raw,
                 [0.0; 2],
-                [RigidPhase::Moving { from_corr: 0.0, to_corr: 0.0, travel: RIGID_RELEASE_PX, release_px: RIGID_RELEASE_PX, held: false, target: None }; 2],
+                [RigidPhase::Moving { from_corr: 0.0, to_corr: 0.0, travel: RIGID_RELEASE_PX, release_px: RIGID_RELEASE_PX, held: false, target: None, carry: false }; 2],
                 self.frame,
             )
         });

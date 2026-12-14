@@ -550,7 +550,7 @@ fn two_fold_middle_cohort_and_mid_fold_wheel_detach_handoff() {
         let mut prev_a_detach = glyph_ys(&rt, is_upper);
         let mut prev_m_detach = glyph_ys(&rt, is_middle);
         for f in 0..80 {
-            if f == 6 {
+            if matches!(f, 6 | 7) {
                 rt.wheel(200.0, 220.0, wheel_dy);
             }
             rt.frame(if f == 0 { 0.0 } else { 1.0 / 120.0 });
@@ -558,7 +558,7 @@ fn two_fold_middle_cohort_and_mid_fold_wheel_detach_handoff() {
             assert_eq!(rt.paint_keep_mismatches(), 0, "{tag}");
             let a = glyph_ys(&rt, is_upper);
             let m = glyph_ys(&rt, is_middle);
-            if f == 6 {
+            if matches!(f, 6 | 7) {
                 assert_eq!(rt.scroll_pinned("vp"), Some(false), "{tag}: wheel must detach pin");
                 let max_abs_delta_a = a.iter().zip(&prev_a_detach)
                     .map(|(&y, &p)| ((y - p) - expected_wheel_px).abs())
@@ -576,7 +576,7 @@ fn two_fold_middle_cohort_and_mid_fold_wheel_detach_handoff() {
                 );
                 let cohort_diff = ((m[0] - prev_m_detach[0]) - (a[0] - prev_a_detach[0])).abs();
                 assert!(cohort_diff <= 0.05, "{tag}: Cohort M vs A detach pop {cohort_diff} px");
-            } else if f > 6 {
+            } else if f > 7 {
                 assert_eq!(rt.scroll_pinned("vp"), Some(false), "{tag}: wheel must stay detached");
             }
             assert_spacing_invariant(&a, &before_a2, &format!("{tag} A spacing"));
