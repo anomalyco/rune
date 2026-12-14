@@ -74,7 +74,7 @@ fn role_to_traits_mapping_covers_voiceover_and_control_roles() {
         (Role::ColumnHeader, IosTraits::HEADER),
         (Role::RowHeader, IosTraits::HEADER),
         (Role::Label, IosTraits::STATIC_TEXT),
-        (Role::SearchInput, IosTraits::SEARCH_FIELD),
+        (Role::SearchInput, IosTraits::TEXT_ENTRY.union(IosTraits::SEARCH_FIELD)),
         (Role::TabList, IosTraits::TAB_BAR),
         (
             Role::ProgressIndicator,

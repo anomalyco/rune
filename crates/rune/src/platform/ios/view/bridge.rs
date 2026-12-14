@@ -5,8 +5,12 @@
 
 use std::path::PathBuf;
 
+#[cfg(feature = "accessibility")]
+use objc2::msg_send;
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
+#[cfg(feature = "accessibility")]
+use objc2::runtime::Bool;
 use rune_transfer::drag_out::{DragOperation, DragOperations, DragOutStart, DragOutcome};
 
 use crate::platform::ios::drag_drop::DropSessionKind;
@@ -419,4 +423,32 @@ pub(in crate::platform::ios) unsafe fn dispatch_edit_action(
         // SAFETY: `view` is strongly retained and `cell.inner` borrow has ended.
         unsafe { step_view_retained(&view, Event::Wake) };
     }
+}
+
+/// Returns the live `RuneTextInput` subview iff it currently holds UIKit first responder.
+///
+/// Drops the `text_host` `RefCell` borrow before sending `isFirstResponder` so any reentrant
+/// UIKit callback cannot trigger a borrow conflict.
+#[cfg(feature = "accessibility")]
+pub(in crate::platform::ios) unsafe fn active_first_responder_text_input(
+    view: &AnyObject,
+) -> Option<Retained<AnyObject>> {
+    // SAFETY: caller guarantees `view` is a live `RuneView` on UIKit's main thread.
+    let cell = unsafe { cell_ptr(view) };
+    if cell.is_null() {
+        return None;
+    }
+    // SAFETY: `cell` stays alive while `view` is retained on the main thread.
+    let cell_ref = unsafe { &*cell };
+    if !cell_ref.slot.is_alive() {
+        return None;
+    }
+    let responder = {
+        let host = cell_ref.text_host.try_borrow().ok()?;
+        host.current_responder()?
+    };
+    // SAFETY: `text_host` borrow has dropped; `responder` is a strongly retained live
+    // `RuneTextInput` on the main thread.
+    let is_first: Bool = unsafe { msg_send![&*responder, isFirstResponder] };
+    is_first.as_bool().then_some(responder)
 }

@@ -29,23 +29,10 @@ use super::machine::Event;
 use super::view::{retain_live_view, step_view_retained, with_inner_mut};
 
 mod element;
+mod text_input;
 
 #[link(name = "UIKit", kind = "framework")]
 unsafe extern "C" {
-    static UIAccessibilityTraitNone: u64;
-    static UIAccessibilityTraitButton: u64;
-    static UIAccessibilityTraitLink: u64;
-    static UIAccessibilityTraitImage: u64;
-    static UIAccessibilityTraitSelected: u64;
-    static UIAccessibilityTraitStaticText: u64;
-    static UIAccessibilityTraitNotEnabled: u64;
-    static UIAccessibilityTraitUpdatesFrequently: u64;
-    static UIAccessibilityTraitSearchField: u64;
-    static UIAccessibilityTraitAdjustable: u64;
-    static UIAccessibilityTraitHeader: u64;
-    static UIAccessibilityTraitTabBar: u64;
-    static UIAccessibilityTraitAllowsDirectInteraction: u64;
-
     static UIAccessibilityScreenChangedNotification: u32;
     static UIAccessibilityLayoutChangedNotification: u32;
     static UIAccessibilityAnnouncementNotification: u32;
@@ -156,67 +143,6 @@ pub(super) fn is_assistive_running() -> bool {
         UIAccessibilityIsVoiceOverRunning().as_bool()
             || UIAccessibilityIsSwitchControlRunning().as_bool()
     }
-}
-
-unsafe fn uikit_traits(traits: IosTraits) -> u64 {
-    // SAFETY: immutable UIKit `UIAccessibilityTraits` global constant.
-    let mut out = unsafe { UIAccessibilityTraitNone };
-    if traits.contains(IosTraits::BUTTON) {
-        // SAFETY: immutable UIKit `UIAccessibilityTraits` global constant.
-        out |= unsafe { UIAccessibilityTraitButton };
-    }
-    if traits.contains(IosTraits::LINK) {
-        // SAFETY: immutable UIKit `UIAccessibilityTraits` global constant.
-        out |= unsafe { UIAccessibilityTraitLink };
-    }
-    if traits.contains(IosTraits::IMAGE) {
-        // SAFETY: immutable UIKit `UIAccessibilityTraits` global constant.
-        out |= unsafe { UIAccessibilityTraitImage };
-    }
-    if traits.contains(IosTraits::SELECTED) {
-        // SAFETY: immutable UIKit `UIAccessibilityTraits` global constant.
-        out |= unsafe { UIAccessibilityTraitSelected };
-    }
-    if traits.contains(IosTraits::STATIC_TEXT) {
-        // SAFETY: immutable UIKit `UIAccessibilityTraits` global constant.
-        out |= unsafe { UIAccessibilityTraitStaticText };
-    }
-    if traits.contains(IosTraits::NOT_ENABLED) {
-        // SAFETY: immutable UIKit `UIAccessibilityTraits` global constant.
-        out |= unsafe { UIAccessibilityTraitNotEnabled };
-    }
-    if traits.contains(IosTraits::UPDATES_FREQUENTLY) {
-        // SAFETY: immutable UIKit `UIAccessibilityTraits` global constant.
-        out |= unsafe { UIAccessibilityTraitUpdatesFrequently };
-    }
-    if traits.contains(IosTraits::SEARCH_FIELD) {
-        // SAFETY: immutable UIKit `UIAccessibilityTraits` global constant.
-        out |= unsafe { UIAccessibilityTraitSearchField };
-    }
-    if traits.contains(IosTraits::ADJUSTABLE) {
-        // SAFETY: immutable UIKit `UIAccessibilityTraits` global constant.
-        out |= unsafe { UIAccessibilityTraitAdjustable };
-    }
-    if traits.contains(IosTraits::HEADER) {
-        // SAFETY: immutable UIKit `UIAccessibilityTraits` global constant.
-        out |= unsafe { UIAccessibilityTraitHeader };
-    }
-    if traits.contains(IosTraits::TAB_BAR) {
-        // SAFETY: immutable UIKit `UIAccessibilityTraits` global constant.
-        out |= unsafe { UIAccessibilityTraitTabBar };
-    }
-    if traits.contains(IosTraits::ALLOWS_DIRECT_INTERACTION) {
-        // SAFETY: immutable UIKit `UIAccessibilityTraits` global constant.
-        out |= unsafe { UIAccessibilityTraitAllowsDirectInteraction };
-    }
-    out
-}
-
-fn new_mutable_array(capacity: usize) -> Option<Retained<AnyObject>> {
-    let arr = NSMutableArray::<AnyObject>::arrayWithCapacity(capacity);
-    Some(Retained::into_super(Retained::into_super(
-        Retained::into_super(arr),
-    )))
 }
 
 /// Schedules a delayed main-queue flush for scroll-throttled accessibility updates.
@@ -367,9 +293,25 @@ impl IosAccessibilityHost {
             .reserve(descs.len().saturating_sub(self.elements_by_node.len()));
         for desc in descs {
             self.live_ids.insert(desc.node_id.0);
-            if !self.elements_by_node.contains_key(&desc.node_id.0)
+            let needs_alloc = match self.elements_by_node.get(&desc.node_id.0) {
+                // SAFETY: `el` is a live accessibility element owned by `elements_by_node`.
+                Some(el) if unsafe { element::matches_kind(el, desc) } => false,
+                Some(_) => {
+                    self.elements_by_node.remove(&desc.node_id.0);
+                    true
+                }
+                None => true,
+            };
+            if needs_alloc
                 // SAFETY: `view` is a live `RuneView` container on the main thread.
-                && let Some(fresh) = unsafe { element::allocate_element(view, slot, desc.node_id) }
+                && let Some(fresh) = unsafe {
+                    element::allocate_element(
+                        view,
+                        slot,
+                        desc.node_id,
+                        desc.traits.contains(IosTraits::TEXT_ENTRY),
+                    )
+                }
             {
                 self.elements_by_node.insert(desc.node_id.0, fresh);
             }
