@@ -194,7 +194,7 @@ impl RuntimeCore {
         // Permit skipping while `self.clock < due` and the sole armed wake matches `caret_blink.due()`,
         // keeping the armed wake intact across skipped quiet frames.
         let loop_wake_ok = match self.motion.loop_wake() {
-            None => true,
+            None => self.edit.caret_blink.due().is_none(),
             Some((due, at)) => {
                 self.clock < due
                     && (self
@@ -288,6 +288,9 @@ impl RuntimeCore {
             return IdleBuildSkip::Rebuild;
         }
         let cur = self.compute_idle_paint_stamp();
+        if self.has_hard_caret_slot() && cur.caret_blink_stamp != prev.caret_blink_stamp {
+            return self.try_skip_quiet_loop_build(prev);
+        }
         if shape_only {
             let spliced = if passive_only {
                 cur == prev && self.try_splice_passive_frame()

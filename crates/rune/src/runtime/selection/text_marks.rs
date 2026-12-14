@@ -55,6 +55,7 @@ impl<S> Cx<S> {
 impl RuntimeCore {
     /// The marks the view declared, as (node, start, end) for each mounted text that still
     /// holds its marked bytes, in node order.
+    #[cfg(test)]
     pub(in crate::runtime) fn mark_ranges(&self) -> Vec<(usize, usize, usize)> {
         let mut out = Vec::new();
         self.mark_ranges_into(&mut out);

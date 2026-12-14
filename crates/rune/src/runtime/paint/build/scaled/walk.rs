@@ -8,6 +8,22 @@ use super::super::*;
 
 mod node;
 
+/// RAII guard returning the pooled `layers` stack to `PaintState` on return, error, or unwind.
+struct IsolatedPassGuard<'a> {
+    core: &'a mut RuntimeCore,
+    pass: PaintPass,
+}
+
+impl Drop for IsolatedPassGuard<'_> {
+    fn drop(&mut self) {
+        let mut layers = std::mem::take(&mut self.pass.layers);
+        layers.clear();
+        if self.core.paint.isolated_layers_scratch.capacity() < layers.capacity() {
+            self.core.paint.isolated_layers_scratch = layers;
+        }
+    }
+}
+
 /// State shared by all nodes of one isolated paint pass.
 struct PaintPass {
     mode: IsolatedScaleMode,
@@ -103,7 +119,7 @@ impl RuntimeCore {
         self.mark_ranges_into(mark_ranges.as_mut_vec());
         let mut layers = std::mem::take(&mut self.paint.isolated_layers_scratch);
         layers.clear();
-        let mut pass = PaintPass {
+        let pass = PaintPass {
             mode,
             scale: s,
             n_nodes: self.tree.nodes.len(),
@@ -122,12 +138,8 @@ impl RuntimeCore {
             layers,
             active_cache: None,
         };
-        let res = self.paint_isolated_nodes_inner(&mut pass, order, scope);
-        pass.layers.clear();
-        if self.paint.isolated_layers_scratch.capacity() < pass.layers.capacity() {
-            self.paint.isolated_layers_scratch = pass.layers;
-        }
-        res
+        let mut guard = IsolatedPassGuard { core: self, pass };
+        guard.core.paint_isolated_nodes_inner(&mut guard.pass, order, scope)
     }
 
     fn paint_isolated_nodes_inner(

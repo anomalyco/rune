@@ -254,6 +254,7 @@ struct ScaledGuard<'a> {
     selection_rect_indices: Vec<usize>,
     surfaces: Vec<crate::render::PaintSurfaceDraw>,
     marks: Vec<u32>,
+    text_quads_swapped: bool,
     text_rows: HashMap<NodeId, (f32, f32)>,
     pending_shape_slot: Option<super::super::content::shape_patch::PendingShapeSlot>,
     caret_pulse: Option<paint_keep::cycle::CaretPulseSlot>,
@@ -261,7 +262,7 @@ struct ScaledGuard<'a> {
     caret_blink_seen: bool,
     input_scroll: Option<HashMap<String, f32>>,
     stuck: Option<Vec<[f32; 2]>>,
-    nodes: SavedNodeScratch,
+    nodes: Option<SavedNodeScratch>,
     smoothing: (crate::text::FontSmoothing, bool, bool),
     switched_smoothing: bool,
     isolated_scale_ratio: Option<f32>,
@@ -269,21 +270,8 @@ struct ScaledGuard<'a> {
 
 impl<'a> ScaledGuard<'a> {
     fn enter(core: &'a mut RuntimeCore, order: WalkOrder<'_>, ratio: f32, reserve_cap: usize) -> Self {
-        let instances = std::mem::replace(&mut core.instances, Vec::with_capacity(reserve_cap));
-        let selection_rect_indices = std::mem::take(&mut core.paint.selection_rect_indices);
-        let surfaces = std::mem::take(&mut core.surfaces);
-        let marks = std::mem::take(&mut core.marks);
-        // Swap live `text_quads` with the persistent `isolated_text_quads` cache (swapped back on
-        // drop, including on unwind) so repeated scaled repaints hit warm grayscale glyph quads
-        // without polluting live subpixel LCD or native-scale caches.
-        std::mem::swap(&mut core.paint.text_quads, &mut core.paint.isolated_text_quads);
-        core.paint.text_quads.begin_frame();
-        let text_rows = std::mem::take(&mut core.paint.text_rows);
-        let pending_shape_slot = core.paint.fast.pending_shape_slot.take();
-        let caret_pulse = core.paint.keep.cycles.caret_pulse.take();
-        let node_image = std::mem::replace(&mut core.paint.node_image, paint_keep::NodeImage::None);
-        let caret_blink_seen = core.paint.caret_blink_seen;
-        let isolated_scale_ratio = core.paint.fast.isolated_scale_ratio.replace(ratio);
+        // Perform allocating snapshots before mutating `core` so any panic leaves `core` untouched.
+        let next_instances = Vec::with_capacity(reserve_cap);
         let has_inputs = !core.edit.input_scroll.is_empty()
             || match core.tree.fresh_input_indices() {
                 Some(ix) => !ix.inputs.is_empty(),
@@ -294,28 +282,29 @@ impl<'a> ScaledGuard<'a> {
             };
         let input_scroll = has_inputs.then(|| core.edit.input_scroll.clone());
         let stuck = core.tree.has_sticky.then(|| core.scroll.stuck.clone());
-        // Clear `drawn` for nodes about to be painted so forward anchor lookups fall back to
-        // scaled layout coordinates instead of mixing unscaled live-frame rects.
-        let nodes = save_node_scratch(&mut core.paint, order, true);
         let prev_req = core.text.font_smoothing();
         let prev_lcd = core.text.atlas.lcd;
         let prev_lcd_wanted = core.text.atlas.lcd_wanted;
-        let switched_smoothing = if let Some(gray) = grayscale_twin(prev_req) {
-            core.text.set_font_smoothing(gray);
-            true
-        } else if prev_lcd || prev_lcd_wanted {
-            core.text.atlas.lcd = false;
-            core.text.atlas.lcd_wanted = false;
-            true
-        } else {
-            false
-        };
-        Self {
+
+        // Construct the RAII guard before swapping caches or mutating per-node scratch / font
+        // smoothing so any setup panic still unwinds through `Drop` and restores live state.
+        let instances = std::mem::replace(&mut core.instances, next_instances);
+        let selection_rect_indices = std::mem::take(&mut core.paint.selection_rect_indices);
+        let surfaces = std::mem::take(&mut core.surfaces);
+        let marks = std::mem::take(&mut core.marks);
+        let text_rows = std::mem::take(&mut core.paint.text_rows);
+        let pending_shape_slot = core.paint.fast.pending_shape_slot.take();
+        let caret_pulse = core.paint.keep.cycles.caret_pulse.take();
+        let node_image = std::mem::replace(&mut core.paint.node_image, paint_keep::NodeImage::None);
+        let caret_blink_seen = core.paint.caret_blink_seen;
+        let isolated_scale_ratio = core.paint.fast.isolated_scale_ratio.replace(ratio);
+        let mut guard = Self {
             core,
             instances,
             selection_rect_indices,
             surfaces,
             marks,
+            text_quads_swapped: false,
             text_rows,
             pending_shape_slot,
             caret_pulse,
@@ -323,11 +312,28 @@ impl<'a> ScaledGuard<'a> {
             caret_blink_seen,
             input_scroll,
             stuck,
-            nodes,
+            nodes: None,
             smoothing: (prev_req, prev_lcd, prev_lcd_wanted),
-            switched_smoothing,
+            switched_smoothing: false,
             isolated_scale_ratio,
+        };
+        // Swap live `text_quads` with persistent `isolated_text_quads` only after `guard` is live
+        // so repeated scaled repaints hit warm grayscale glyph quads and always swap back on drop.
+        std::mem::swap(&mut guard.core.paint.text_quads, &mut guard.core.paint.isolated_text_quads);
+        guard.text_quads_swapped = true;
+        guard.core.paint.text_quads.begin_frame();
+        // Clear `drawn` for nodes about to be painted so forward anchor lookups fall back to
+        // scaled layout coordinates instead of mixing unscaled live-frame rects.
+        guard.nodes = Some(save_node_scratch(&mut guard.core.paint, order, true));
+        if let Some(gray) = grayscale_twin(prev_req) {
+            guard.switched_smoothing = true;
+            guard.core.text.set_font_smoothing(gray);
+        } else if prev_lcd || prev_lcd_wanted {
+            guard.switched_smoothing = true;
+            guard.core.text.atlas.lcd = false;
+            guard.core.text.atlas.lcd_wanted = false;
         }
+        guard
     }
 }
 
@@ -338,7 +344,9 @@ impl Drop for ScaledGuard<'_> {
         self.core.paint.selection_rect_indices = std::mem::take(&mut self.selection_rect_indices);
         self.core.surfaces = std::mem::take(&mut self.surfaces);
         self.core.marks = std::mem::take(&mut self.marks);
-        std::mem::swap(&mut self.core.paint.text_quads, &mut self.core.paint.isolated_text_quads);
+        if self.text_quads_swapped {
+            std::mem::swap(&mut self.core.paint.text_quads, &mut self.core.paint.isolated_text_quads);
+        }
         self.core.paint.text_rows = std::mem::take(&mut self.text_rows);
         self.core.paint.fast.pending_shape_slot = self.pending_shape_slot;
         self.core.paint.keep.cycles.caret_pulse = self.caret_pulse.take();
@@ -350,7 +358,9 @@ impl Drop for ScaledGuard<'_> {
         if let Some(stuck) = self.stuck.take() {
             self.core.scroll.stuck = stuck;
         }
-        restore_node_scratch(&mut self.core.paint, &mut self.nodes);
+        if let Some(nodes) = self.nodes.as_mut() {
+            restore_node_scratch(&mut self.core.paint, nodes);
+        }
         if self.switched_smoothing {
             let (prev_req, prev_lcd, prev_lcd_wanted) = self.smoothing;
             self.core.text.set_font_smoothing(prev_req);

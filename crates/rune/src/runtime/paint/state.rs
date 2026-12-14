@@ -381,11 +381,7 @@ impl PaintState {
         );
         if self.present.as_mut().is_some_and(|p| p.rest(idle_rest)) { self.present = None; }
         if idle_rest {
-            self.isolated_text_quads.clear();
-            self.isolated_node_scratch = Vec::new();
-            self.isolated_layers_scratch = Vec::new();
-            self.isolated_instance_cap = 0;
-            self.isolated_backdrop_blur = None;
+            self.clear_isolated_caches();
             scratch::clear_range_pool();
         } else {
             self.isolated_text_quads.trim_unused(
@@ -399,6 +395,17 @@ impl PaintState {
                 self.isolated_layers_scratch = Vec::new();
             }
         }
+    }
+
+    /// Releases persistent isolated-paint quad cache and pooled scratch buffers (on idle rest or
+    /// hidden-window cleanup).
+    #[inline]
+    pub(in crate::runtime) fn clear_isolated_caches(&mut self) {
+        self.isolated_text_quads.clear();
+        self.isolated_node_scratch = Vec::new();
+        self.isolated_layers_scratch = Vec::new();
+        self.isolated_instance_cap = 0;
+        self.isolated_backdrop_blur = None;
     }
 
     #[inline]
