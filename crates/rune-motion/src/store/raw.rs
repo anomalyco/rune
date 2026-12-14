@@ -123,6 +123,46 @@ impl AnimationStore {
         core::array::from_fn(|i| self.final_target(l0 + i))
     }
 
+    /// True when track `t` is actively animating on a [`Curve::Decay`] lane (whose resting
+    /// endpoint is derived from velocity rather than the caller's target).
+    pub(crate) fn is_active_decay(&self, t: usize) -> bool {
+        if self.t_slot[t] == NONE {
+            return false;
+        }
+        let l0 = self.t_lane0[t] as usize;
+        let n = self.t_n[t] as usize;
+        self.l_curve[l0..l0 + n].iter().any(|c| matches!(c, Curve::Decay(_)))
+    }
+
+    /// Active completion token on track `id` (`0` when absent, settled, or untokened).
+    #[inline]
+    pub(crate) fn active_token(&self, id: TrackId) -> u64 {
+        if self.contains(id) && self.t_slot[id.index as usize] != NONE {
+            self.t_meta[id.index as usize].token
+        } else {
+            0
+        }
+    }
+
+    /// Attaches `token` to an active track that does not already carry one.
+    #[inline]
+    pub(crate) fn attach_active_token(&mut self, id: TrackId, token: u64) {
+        if self.contains(id) && self.t_slot[id.index as usize] != NONE {
+            let m = &mut self.t_meta[id.index as usize];
+            if m.token == 0 {
+                m.token = token;
+            }
+        }
+    }
+
+    /// Clears any completion token from an active track without emitting a cancellation event.
+    #[inline]
+    pub(crate) fn clear_active_token(&mut self, id: TrackId) {
+        if self.contains(id) && self.t_slot[id.index as usize] != NONE {
+            self.t_meta[id.index as usize].token = 0;
+        }
+    }
+
     pub(super) fn lane_values(&self, t: usize) -> &[f32] {
         let l0 = self.t_lane0[t] as usize;
         &self.l_value[l0..l0 + self.t_n[t] as usize]

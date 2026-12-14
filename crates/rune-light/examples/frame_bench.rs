@@ -13,8 +13,8 @@ const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 
 fn main() {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).expect("adapter");
-    let (device, queue) = pollster::block_on(adapter.request_device(&Default::default())).expect("device");
+    let adapter = rune_core::task::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).expect("adapter");
+    let (device, queue) = rune_core::task::block_on(adapter.request_device(&Default::default())).expect("device");
     let view = |format| {
         device
             .create_texture(&wgpu::TextureDescriptor {

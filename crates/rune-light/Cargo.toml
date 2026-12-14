@@ -12,11 +12,11 @@ test-gpu-counters = ["wgpu/counters"]
 
 [dependencies]
 rune-staging = { workspace = true }
-wgpu = { workspace = true, features = ["std", "parking_lot", "wgsl"] }
+wgpu = { workspace = true, features = ["std", "wgsl"] }
 bytemuck = { workspace = true }
 
 [target.'cfg(target_vendor = "apple")'.dependencies]
-rune-gpu = { workspace = true }
+rune-gpu = { workspace = true, features = ["metal-ray-query"] }
 wgpu = { workspace = true, features = ["metal", "custom"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
@@ -31,7 +31,7 @@ wgpu = { workspace = true, features = ["webgpu"] }
 [dev-dependencies]
 rune = { workspace = true, default-features = true }
 rune-fx = { workspace = true }
-pollster = { workspace = true }
+rune-core = { workspace = true }
 winit = { workspace = true, features = ["rwh_06", "x11", "wayland", "wayland-dlopen", "wayland-csd-adwaita-notitle"] }
 
 [[example]]
