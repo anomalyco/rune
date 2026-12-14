@@ -323,7 +323,7 @@ impl RuntimeCore {
         let s = self.env.scale;
         let (x0, x1) = (t[0] + ins[0], t[2] - ins[2]);
         let (y0, y1) = (y + ins[1], y + (t[3] - t[1]) - ins[3]);
-        let ox = text_x(spec, x0, x1, text_width(flow.full_width()) / s, flow.flow());
+        let ox = text_x_flow(spec, x0, x1, text_width(flow.full_width()) / s, flow, 1.0 / s);
         let oy = text_y(spec, y0, y1, text_height(spec, flow, s) / s);
         let drawn_byte = n.elided.map_or(byte, |e| e.range(byte, byte).0);
         let bb = flow.caret(drawn_byte, affinity, width_pt * s);
@@ -341,7 +341,7 @@ impl RuntimeCore {
         let ins = self.tree.tables.node_inset(n);
         let (x0, x1) = (n.target[0] + ins[0], n.target[2] - ins[2]);
         let (y0, y1) = (n.target[1] + ins[1], n.target[3] - ins[3]);
-        let ox = text_x(spec, x0, x1, text_width(flow.full_width()) / s, flow.flow());
+        let ox = text_x_flow(spec, x0, x1, text_width(flow.full_width()) / s, flow, 1.0 / s);
         let oy = text_y(spec, y0, y1, text_height(spec, flow, s) / s);
         Some([ox, oy])
     }

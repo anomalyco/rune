@@ -11,8 +11,8 @@ use std::hash::{Hash as _, Hasher as _};
 use std::ops::Range;
 use std::rc::Rc;
 
-use rune::TextStyle;
 use rune::text::RichLayoutOptions;
+use rune::{Direction, TextStyle};
 
 use super::gutter_caches_slot;
 use crate::syntax::hash_of;
@@ -53,11 +53,27 @@ struct LineKey {
     byte_len: u32,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// Measured per-logical-line visual row count and vertical heights cached incrementally across edits.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(in crate::code_editor) struct LineRowMetrics {
+    pub(in crate::code_editor) visual_rows: u32,
+    pub(in crate::code_editor) line_height: f32,
+    pub(in crate::code_editor) first_subrow_height: f32,
+}
+
+impl LineRowMetrics {
+    #[inline]
+    pub(in crate::code_editor) fn uniform(rows: u32, line_px: f32) -> Self {
+        let r = rows.max(1);
+        Self { visual_rows: r, line_height: r as f32 * line_px, first_subrow_height: line_px }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
 struct LineWrapMeta {
     hash: u64,
     byte_len: u32,
-    visual_rows: u32,
+    metrics: LineRowMetrics,
 }
 
 impl LineWrapMeta {
@@ -76,6 +92,7 @@ struct WrapRowsDoc {
     line_starts_hash: u64,
     lines: Rc<[LineWrapMeta]>,
     rows: Rc<[usize]>,
+    metrics: Rc<[LineRowMetrics]>,
 }
 
 impl WrapRowsDoc {
@@ -89,6 +106,7 @@ impl WrapRowsDoc {
             .len()
             .saturating_mul(size_of::<LineWrapMeta>())
             .saturating_add(self.rows.len().saturating_mul(size_of::<usize>()))
+            .saturating_add(self.metrics.len().saturating_mul(size_of::<LineRowMetrics>()))
             .saturating_add(96)
     }
 }
@@ -96,7 +114,7 @@ impl WrapRowsDoc {
 #[derive(Clone, Copy, PartialEq)]
 struct WrapRowsConfig {
     style: TextStyle,
-    width_bits: u32,
+    width_bits: Option<u32>,
     wrap_anywhere: bool,
     font_epoch: u64,
 }
@@ -110,6 +128,7 @@ pub(super) struct WrapRowsBucket {
 /// Counts visual lines per logical line at `wrap_width` points using Parley's own line breaker,
 /// incrementally reusing unchanged prefix/suffix logical lines from the per-runtime cache keyed by
 /// style, exact width, wrap mode, and font epoch.
+#[cfg(test)]
 pub(in crate::code_editor) fn visual_rows_per_logical_line(
     display_text: &str,
     line_count: usize,
@@ -118,12 +137,40 @@ pub(in crate::code_editor) fn visual_rows_per_logical_line(
     wrap_anywhere: bool,
     line_starts: Option<&[usize]>,
 ) -> Rc<[usize]> {
+    cached_wrap_doc(display_text, line_count, style, Some(wrap_width), wrap_anywhere, line_starts).0
+}
+
+/// Incrementally measures per-logical-line visual row count, total height, and first-subrow height
+/// at optional `wrap_width` points, reusing unchanged prefix/suffix lines from the per-runtime cache.
+pub(in crate::code_editor) fn line_metrics_per_logical_line(
+    display_text: &str,
+    line_count: usize,
+    style: TextStyle,
+    wrap_width: Option<f32>,
+    wrap_anywhere: bool,
+    line_starts: Option<&[usize]>,
+) -> Rc<[LineRowMetrics]> {
+    cached_wrap_doc(display_text, line_count, style, wrap_width, wrap_anywhere, line_starts).1
+}
+
+fn cached_wrap_doc(
+    display_text: &str,
+    line_count: usize,
+    style: TextStyle,
+    wrap_width: Option<f32>,
+    wrap_anywhere: bool,
+    line_starts: Option<&[usize]>,
+) -> (Rc<[usize]>, Rc<[LineRowMetrics]>) {
     let line_starts = line_starts.filter(|s| !s.is_empty());
     let line_count = line_starts.map_or(line_count, <[usize]>::len).max(1);
+    let line_px = style.line_px();
     if display_text.is_empty() {
-        return std::iter::repeat_n(1usize, line_count).collect();
+        let rows: Rc<[usize]> = std::iter::repeat_n(1usize, line_count).collect();
+        let metrics: Rc<[LineRowMetrics]> = std::iter::repeat_n(LineRowMetrics::uniform(1, line_px), line_count).collect();
+        return (rows, metrics);
     }
-    let width_bits = if wrap_width == 0.0 { 0u32 } else { wrap_width.to_bits() };
+    let width_bits = wrap_width.map(|w| if w == 0.0 { 0u32 } else { w.to_bits() });
+    let wrap_anywhere = wrap_width.is_some() && wrap_anywhere;
     let font_epoch = rune::text::font_epoch();
     let line_starts_hash = hash_line_starts(line_starts);
     let config = WrapRowsConfig { style, width_bits, wrap_anywhere, font_epoch };
@@ -137,7 +184,7 @@ pub(in crate::code_editor) fn visual_rows_per_logical_line(
         let mut guard = caches.borrow_mut();
         if let Some(bucket) = guard.wrap_rows.get(&config_key).filter(|b| b.config == config) {
             if let Some(hit) = bucket.entries.iter().find(|e| e.identity() == target_id) {
-                return hit.rows.clone();
+                return (hit.rows.clone(), hit.metrics.clone());
             }
             bucket.entries.clone()
         } else {
@@ -145,7 +192,10 @@ pub(in crate::code_editor) fn visual_rows_per_logical_line(
         }
     };
 
-    let options = if wrap_anywhere { RichLayoutOptions::new().wrap_anywhere() } else { RichLayoutOptions::default() };
+    let mut options = RichLayoutOptions::new().direction(Direction::Ltr);
+    if wrap_anywhere {
+        options = options.wrap_anywhere();
+    }
     let Some(ranges) = logical_line_ranges(display_text, line_count, line_starts) else {
         return full_measure_rows(display_text, line_count, style, wrap_width, options, line_starts);
     };
@@ -187,23 +237,25 @@ pub(in crate::code_editor) fn visual_rows_per_logical_line(
 
     let lo = prefix;
     let hi = line_count - suffix;
-    let changed_rows = measure_changed_range(display_text, &ranges, lo, hi, style, wrap_width, options);
+    let changed = measure_changed_range(display_text, &ranges, lo, hi, style, wrap_width, options);
 
     let mut new_meta = Vec::with_capacity(line_count);
     let mut counts = Vec::with_capacity(line_count);
+    let mut line_metrics = Vec::with_capacity(line_count);
     if let Some(old) = old_ref
         && prefix > 0
     {
         for &m in &old[..prefix] {
             new_meta.push(m);
-            counts.push(m.visual_rows as usize);
+            counts.push(m.metrics.visual_rows as usize);
+            line_metrics.push(m.metrics);
         }
     }
-    for (offset, &vis) in changed_rows.iter().enumerate() {
+    for (offset, &lm) in changed.iter().enumerate() {
         let key = new_keys[lo + offset];
-        let vis = vis.max(1);
-        new_meta.push(LineWrapMeta { hash: key.hash, byte_len: key.byte_len, visual_rows: vis });
-        counts.push(vis as usize);
+        new_meta.push(LineWrapMeta { hash: key.hash, byte_len: key.byte_len, metrics: lm });
+        counts.push(lm.visual_rows as usize);
+        line_metrics.push(lm);
     }
     if let Some(old) = old_ref
         && suffix > 0
@@ -211,11 +263,13 @@ pub(in crate::code_editor) fn visual_rows_per_logical_line(
         let tail_start = old.len() - suffix;
         for &m in &old[tail_start..] {
             new_meta.push(m);
-            counts.push(m.visual_rows as usize);
+            counts.push(m.metrics.visual_rows as usize);
+            line_metrics.push(m.metrics);
         }
     }
 
     let rows: Rc<[usize]> = counts.into();
+    let metrics: Rc<[LineRowMetrics]> = line_metrics.into();
     let doc = WrapRowsDoc {
         doc_hash,
         edges,
@@ -224,6 +278,7 @@ pub(in crate::code_editor) fn visual_rows_per_logical_line(
         line_starts_hash,
         lines: new_meta.into(),
         rows: rows.clone(),
+        metrics: metrics.clone(),
     };
     let doc_bytes = doc.estimated_bytes();
     if doc_bytes <= WRAP_ROWS_BUDGET {
@@ -254,7 +309,7 @@ pub(in crate::code_editor) fn visual_rows_per_logical_line(
         guard.wrap_rows.insert(config_key, WrapRowsBucket { config, entries }, total_bytes);
         guard.wrap_rows.evict_lru_to(WRAP_ROWS_BUDGET, &config_key);
     }
-    rows
+    (rows, metrics)
 }
 
 fn hash_line_starts(line_starts: Option<&[usize]>) -> u64 {
@@ -354,60 +409,87 @@ fn logical_line_ranges(
     Some(ranges)
 }
 
+fn metrics_from_subrows(subrows: &[(f32, f32)], line_px: f32) -> LineRowMetrics {
+    if subrows.is_empty() {
+        return LineRowMetrics::uniform(1, line_px);
+    }
+    let mut prev_y = 0.0f32;
+    let mut cursor_y = 0.0f32;
+    let mut first_y = 0.0f32;
+    let mut first_h = line_px;
+    for (idx, &(bmin, bmax)) in subrows.iter().enumerate() {
+        let raw_y = if bmin.is_finite() { bmin.max(0.0) } else { cursor_y };
+        let y = if idx == 0 { raw_y } else { raw_y.max(prev_y) };
+        let raw_h = if bmax.is_finite() { bmax - raw_y } else { f32::NAN };
+        let h = if raw_h.is_finite() && raw_h > 0.0 { raw_h } else { line_px };
+        if idx == 0 {
+            first_y = y;
+            first_h = h;
+        }
+        prev_y = y;
+        cursor_y = cursor_y.max(y + h);
+    }
+    let line_height = (cursor_y - first_y).max(0.0);
+    LineRowMetrics {
+        visual_rows: subrows.len().min(u32::MAX as usize) as u32,
+        line_height: if line_height > 0.0 { line_height } else { line_px },
+        first_subrow_height: first_h,
+    }
+}
+
 fn measure_changed_range(
     display_text: &str,
     ranges: &[Range<usize>],
     lo: usize,
     hi: usize,
     style: TextStyle,
-    wrap_width: f32,
+    wrap_width: Option<f32>,
     options: RichLayoutOptions,
-) -> Vec<u32> {
+) -> Vec<LineRowMetrics> {
     let count = hi.saturating_sub(lo);
     if count == 0 {
         return Vec::new();
     }
+    let line_px = style.line_px();
     if count > BATCH_MEASURE_THRESHOLD && ranges[lo..hi].windows(2).all(|w| w[0].end < w[1].start) {
         let slice_start = ranges[lo].start;
         let slice_end = ranges[hi - 1].end;
         let sub = &display_text[slice_start..slice_end];
         if sub.is_empty() {
-            return vec![1u32; count];
+            return vec![LineRowMetrics::uniform(1, line_px); count];
         }
         record_measured_lines(count);
-        let lines = rune::text::measure_lines_with(sub, style, Some(wrap_width), options);
-        let mut out = vec![0u32; count];
+        let lines = rune::text::measure_line_metrics_with(sub, style, wrap_width, options);
+        let mut per_line: Vec<Vec<(f32, f32)>> = vec![Vec::new(); count];
         let sub_bytes = sub.as_bytes();
         let trailing_nl = sub_bytes.last() == Some(&b'\n');
         let last_rel = ranges[hi - 1].start - slice_start;
         let mut rel_idx = 0usize;
-        for (range, _) in lines {
-            let start = range.start.min(sub_bytes.len());
-            if range.is_empty() && start == sub_bytes.len() && trailing_nl && last_rel < sub_bytes.len() {
+        for line in lines {
+            let start = line.range.start.min(sub_bytes.len());
+            if line.range.is_empty() && start == sub_bytes.len() && trailing_nl && last_rel < sub_bytes.len() {
                 continue;
             }
             while rel_idx + 1 < count && ranges[lo + rel_idx + 1].start - slice_start <= start {
                 rel_idx += 1;
             }
-            out[rel_idx] = out[rel_idx].saturating_add(1);
+            per_line[rel_idx].push((line.block_min, line.block_max));
         }
-        for c in &mut out {
-            if *c == 0 {
-                *c = 1;
-            }
-        }
-        return out;
+        return per_line.iter().map(|s| metrics_from_subrows(s, line_px)).collect();
     }
 
     let mut out = Vec::with_capacity(count);
+    let mut subrows = Vec::new();
     for r in &ranges[lo..hi] {
         let slice = &display_text[r.start..r.end];
         if slice.is_empty() {
-            out.push(1);
+            out.push(LineRowMetrics::uniform(1, line_px));
         } else {
             record_measured_lines(1);
-            let n = rune::text::measure_lines_with(slice, style, Some(wrap_width), options).len().max(1);
-            out.push(n.min(u32::MAX as usize) as u32);
+            let measured = rune::text::measure_line_metrics_with(slice, style, wrap_width, options);
+            subrows.clear();
+            subrows.extend(measured.into_iter().map(|l| (l.block_min, l.block_max)));
+            out.push(metrics_from_subrows(&subrows, line_px));
         }
     }
     out
@@ -418,13 +500,14 @@ fn full_measure_rows(
     display_text: &str,
     line_count: usize,
     style: TextStyle,
-    wrap_width: f32,
+    wrap_width: Option<f32>,
     options: RichLayoutOptions,
     line_starts: Option<&[usize]>,
-) -> Rc<[usize]> {
+) -> (Rc<[usize]>, Rc<[LineRowMetrics]>) {
     record_measured_lines(line_count);
-    let lines = rune::text::measure_lines_with(display_text, style, Some(wrap_width), options);
-    let mut counts = vec![0usize; line_count];
+    let line_px = style.line_px();
+    let lines = rune::text::measure_line_metrics_with(display_text, style, wrap_width, options);
+    let mut per_line: Vec<Vec<(f32, f32)>> = vec![Vec::new(); line_count];
     if !lines.is_empty() {
         let bytes = display_text.as_bytes();
         if let Some(starts) = line_starts {
@@ -432,37 +515,34 @@ fn full_measure_rows(
             let last_rel = starts[starts.len() - 1].saturating_sub(base);
             let trailing_nl = bytes.last() == Some(&b'\n');
             let mut logical = 0usize;
-            for (range, _) in lines {
-                let start = range.start.min(bytes.len());
-                if range.is_empty() && start == bytes.len() && trailing_nl && last_rel < bytes.len() {
+            for line in lines {
+                let start = line.range.start.min(bytes.len());
+                if line.range.is_empty() && start == bytes.len() && trailing_nl && last_rel < bytes.len() {
                     continue;
                 }
                 while logical + 1 < starts.len() && starts[logical + 1].saturating_sub(base) <= start {
                     logical += 1;
                 }
-                counts[logical] += 1;
+                per_line[logical].push((line.block_min, line.block_max));
             }
         } else {
             let mut cursor = 0usize;
             let mut logical = 0usize;
-            for (range, _) in lines {
-                let start = range.start.min(bytes.len());
+            for line in lines {
+                let start = line.range.start.min(bytes.len());
                 while cursor < start {
                     if bytes[cursor] == b'\n' {
                         logical += 1;
                     }
                     cursor += 1;
                 }
-                if let Some(slot) = counts.get_mut(logical) {
-                    *slot += 1;
+                if let Some(slot) = per_line.get_mut(logical) {
+                    slot.push((line.block_min, line.block_max));
                 }
             }
         }
     }
-    for c in &mut counts {
-        if *c == 0 {
-            *c = 1;
-        }
-    }
-    counts.into()
+    let metrics: Rc<[LineRowMetrics]> = per_line.iter().map(|s| metrics_from_subrows(s, line_px)).collect();
+    let rows: Rc<[usize]> = metrics.iter().map(|m| m.visual_rows as usize).collect();
+    (rows, metrics)
 }

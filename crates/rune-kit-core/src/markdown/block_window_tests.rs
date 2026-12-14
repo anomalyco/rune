@@ -144,16 +144,16 @@ fn windowed_false_and_small_docs_stay_eager_while_large_docs_window_and_remount(
         .expect("vblocks must mount")
         .path
         .clone();
-    let vblock_prefix = format!("{vblocks_path}/");
-    let top_block_key = |e: &rune::runtime::ElementInfo| -> Option<&str> {
+    fn top_block_key<'a>(e: &'a rune::runtime::ElementInfo, vblock_prefix: &str) -> Option<&'a str> {
         if e.exiting {
             return None;
         }
-        let rest = e.path.strip_prefix(&vblock_prefix)?;
+        let rest = e.path.strip_prefix(vblock_prefix)?;
         (!rest.contains('/')).then_some(rest)
-    };
-    assert!(els0.iter().any(|e| top_block_key(e) == Some("b0")), "first block must mount");
-    assert!(!els0.iter().any(|e| top_block_key(e) == Some("b119")), "tail block must stay unmounted");
+    }
+    let vblock_prefix = format!("{vblocks_path}/");
+    assert!(els0.iter().any(|e| top_block_key(e, &vblock_prefix) == Some("b0")), "first block must mount");
+    assert!(!els0.iter().any(|e| top_block_key(e, &vblock_prefix) == Some("b119")), "tail block must stay unmounted");
 
     let views_before = views.get();
     let rebuilds_before = win_rt.stats.rebuilds;
@@ -170,10 +170,10 @@ fn windowed_false_and_small_docs_stay_eager_while_large_docs_window_and_remount(
     assert!(win_rt.stats.remounts > remounts_before, "wheel scroll must advance via CommitKind::Remount");
 
     let els1 = win_rt.elements();
-    assert!(!els1.iter().any(|e| top_block_key(e) == Some("b0")), "b0 must evict after scrolling down");
+    assert!(!els1.iter().any(|e| top_block_key(e, &vblock_prefix) == Some("b0")), "b0 must evict after scrolling down");
     assert!(
         els1.iter().any(|e| {
-            top_block_key(e).is_some_and(|k| {
+            top_block_key(e, &vblock_prefix).is_some_and(|k| {
                 k.strip_prefix('b').and_then(|n| n.parse::<usize>().ok()).is_some_and(|n| n >= 20)
             })
         }),

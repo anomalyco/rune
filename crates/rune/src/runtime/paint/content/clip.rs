@@ -165,8 +165,8 @@ impl RuntimeCore {
         let flow = TextFlow::Single(layout);
         let w = text_width(layout.full_width() * sc);
         let h = text_height(spec, flow, s) * sc;
-        let ox_a = text_x(spec, r[0] + ins[0], r[2] - ins[2], w, flow.flow());
-        let ox_b = text_x(spec, r_exact[0] + ins[0], r_exact[2] - ins[2], w, flow.flow());
+        let ox_a = text_x_flow(spec, r[0] + ins[0], r[2] - ins[2], w, flow, sc);
+        let ox_b = text_x_flow(spec, r_exact[0] + ins[0], r_exact[2] - ins[2], w, flow, sc);
         let (ox_lo, ox_hi) = (ox_a.min(ox_b), ox_a.max(ox_b));
         let oy_a = text_y(spec, r[1] + ins[1], r[3] - ins[3], h);
         let oy_b = text_y(spec, r_exact[1] + ins[1], r_exact[3] - ins[3], h);

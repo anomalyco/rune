@@ -20,6 +20,7 @@ use rune::{
 };
 
 pub(super) use self::plan::{GutterOptions, GutterPlan};
+#[cfg(test)]
 pub(super) use self::wrap_rows::visual_rows_per_logical_line;
 use self::wrap_rows::{WRAP_ROWS_BUDGET, WrapRowsBucket};
 use super::fold::{
@@ -469,19 +470,22 @@ pub(super) fn build_gutter(
     editor_select: Option<EditorGutterSelect>,
     disabled: bool,
 ) -> El {
+    let aligned_lines = std::mem::take(&mut plan.aligned_lines);
     let gutter_text = std::mem::take(&mut plan.gutter_text);
     let mut numbers = text(gutter_text)
         .key("gutter-numbers")
         .dir(Direction::Ltr)
         .font(style)
         .align(Align::End)
-        .color(k.c.text_faint)
+        .color(if aligned_lines.is_empty() { k.c.text_faint } else { Color::TRANSPARENT })
         .w_full()
         .by_line();
-    if plan.total_height > 0.0 {
+    if !aligned_lines.is_empty() && plan.total_height > 0.0 {
+        numbers = numbers.h(plan.total_height);
+    } else if plan.total_height > 0.0 {
         numbers = numbers.min_h(plan.total_height);
     }
-    if active_bg.is_some() && plan.active_num_range.start < plan.active_num_range.end {
+    if aligned_lines.is_empty() && active_bg.is_some() && plan.active_num_range.start < plan.active_num_range.end {
         numbers =
             numbers.spans(vec![Span::new(plan.active_num_range.start, plan.active_num_range.end).color(k.c.text_base)]);
     }
@@ -496,16 +500,20 @@ pub(super) fn build_gutter(
         .fill(k.c.layer_01)
         .border_sides([0.0, 1.0, 0.0, 0.0], k.c.border_muted);
 
-    if plan.has_folds {
+    let (pad_l, pad_r) = if plan.has_folds {
         let want_r = FOLD_LANE_WIDTH + 4.0;
-        let (pad_l, pad_r) = if plan.gutter_width >= GUTTER_PAD_X + want_r + 4.0 {
+        if plan.gutter_width >= GUTTER_PAD_X + want_r + 4.0 {
             (GUTTER_PAD_X, want_r)
         } else {
             let avail = (plan.gutter_width - 4.0).max(0.0);
             let r = want_r.min(avail);
             let l = GUTTER_PAD_X.min((avail - r).max(0.0));
             (l, r)
-        };
+        }
+    } else {
+        (GUTTER_PAD_X, GUTTER_PAD_X)
+    };
+    if plan.has_folds {
         gutter = gutter.pl(pad_l).pr(pad_r);
         numbers = numbers.a11y_hidden();
     } else {
@@ -527,6 +535,11 @@ pub(super) fn build_gutter(
     }
 
     gutter = gutter.child(numbers);
+    if !aligned_lines.is_empty() {
+        for line_el in plan::build_aligned_gutter_lines(k, &aligned_lines, style, pad_l, pad_r, pad_y, active_bg.is_some()) {
+            gutter = gutter.child(line_el);
+        }
+    }
     let interactive = !disabled && (on_gutter_press.is_some() || editor_select.is_some());
     let fold_markers = std::mem::take(&mut plan.fold_markers);
     if !fold_markers.is_empty() {

@@ -114,18 +114,48 @@ pub(in crate::runtime) fn text_extent(inset: [f32; 4], spec: &TextSpec, layout: 
     let (y0, y1) = (r[1] + inset[1], r[1] + r[3] - inset[3]);
     let (lo, hi) = layout.extent().unwrap_or((0.0, layout.full_width()));
     let th = text_height(spec, layout, scale) / scale;
-    let origin = [text_x(spec, x0, x1, layout.full_width() / scale, layout.flow()), text_y(spec, y0, y1, th)];
+    let origin = [text_x_flow(spec, x0, x1, layout.full_width() / scale, layout, 1.0 / scale), text_y(spec, y0, y1, th)];
     let x = origin[0] + lo / scale;
     (MRect::new(x, origin[1], ((hi - lo) / scale).min(x1 - x).max(0.0),
         th.min((y1 - y0).max(0.0))), origin)
 }
 
+/// The wrap advance (in device px) that Parley aligned a wrapped layout against, or `None` when
+/// unavailable (empty, unconstrained, multi-column, or custom measurer layouts).
+fn layout_wrap_width(flow: TextFlow<'_>) -> Option<f32> {
+    let valid = |w: f32| w.is_finite() && w > 0.0 && w < 1e6;
+    match flow {
+        TextFlow::Single(l) => l.get(0).map(|ln| ln.metrics().inline_max_coord).filter(|&w| valid(w)),
+        TextFlow::Paragraphs(p) => p
+            .paragraphs
+            .iter()
+            .find_map(|q| q.layout.get(0).map(|ln| ln.metrics().inline_max_coord))
+            .filter(|&w| valid(w)),
+        TextFlow::Columns(_) | TextFlow::Custom(_) => None,
+    }
+}
+
+/// Like [`text_x`], using `flow`'s Parley wrap advance (scaled by `to_box`) for wrapped RTL
+/// `Align::Start` lines so short lines never double-align past `x1` while mid-spring width
+/// differences stay pinned flush to `x1`.
+pub(in crate::runtime) fn text_x_flow(spec: &TextSpec, x0: f32, x1: f32, width: f32, flow: TextFlow<'_>, to_box: f32) -> f32 {
+    let dir = flow.flow();
+    if line_alignment(spec) != parley::Alignment::Start {
+        return x0;
+    }
+    if dir == crate::el::Flow::Rtl && spec.wrap {
+        return layout_wrap_width(flow).map_or(x0, |w| x1 - w * to_box);
+    }
+    text_x(spec, x0, x1, width, dir)
+}
+
 /// Where a `width`-wide text line starts between `x0` and `x1`. Wrapped text with non-start
 /// alignment aligns each line inside the wrap width itself, so it starts at `x0`. A right-to-left
-/// paragraph (`flow`, its layout's base level) starts at its right edge.
+/// paragraph (`flow`, its layout's base level) starts at its right edge; wrapped RTL lines use
+/// [`text_x_flow`] to align against the layout's wrap advance rather than `full_width`.
 pub(in crate::runtime) fn text_x(spec: &TextSpec, x0: f32, x1: f32, width: f32, flow: crate::el::Flow) -> f32 {
     use crate::el::Flow;
-    if line_alignment(spec) != parley::Alignment::Start {
+    if line_alignment(spec) != parley::Alignment::Start || (flow == Flow::Rtl && spec.wrap) {
         return x0;
     }
     match (spec.align, flow) {

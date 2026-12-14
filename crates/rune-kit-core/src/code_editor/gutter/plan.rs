@@ -1,11 +1,21 @@
 use std::fmt::Write as _;
 use std::ops::Range;
 
-use rune::text::RichLayoutOptions;
-use rune::{Direction, TextStyle};
+use rune::{Align, Direction, El, TextStyle, text};
 
-use super::{resolve_gutter_digits, resolve_gutter_width_with_folds, visual_rows_per_logical_line};
+use super::wrap_rows::{LineRowMetrics, line_metrics_per_logical_line};
+use super::{resolve_gutter_digits, resolve_gutter_width_with_folds};
+use crate::Kit;
 use crate::code_editor::fold::{FoldByteMap, FoldMap, FoldMarker, resolve_line_starts};
+
+/// One visible line number pinned to its measured vertical row when any row inflates above `line_px`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(in crate::code_editor) struct AlignedGutterLine {
+    pub(in crate::code_editor) line_number: usize,
+    pub(in crate::code_editor) y: f32,
+    pub(in crate::code_editor) height: f32,
+    pub(in crate::code_editor) active: bool,
+}
 
 /// Inputs controlling line-number formatting, width, and wrap measurement for [`GutterPlan`].
 #[derive(Clone, Copy)]
@@ -35,91 +45,63 @@ pub(in crate::code_editor) struct GutterPlan {
     pub(in crate::code_editor) row_to_source_line: Vec<usize>,
     pub(in crate::code_editor) row_ys: Vec<f32>,
     pub(in crate::code_editor) total_height: f32,
+    pub(in crate::code_editor) aligned_lines: Vec<AlignedGutterLine>,
     pub(in crate::code_editor) collapsed_fold_ends: Vec<(usize, usize)>,
 }
 
-fn measure_per_line_metrics(
-    display_text: &str,
-    vis_count: usize,
-    style: TextStyle,
-    wrap_width: Option<f32>,
-    wrap_anywhere: bool,
-    measure_starts: Option<&[usize]>,
-) -> Vec<Vec<(f32, f32)>> {
-    let mut per_line: Vec<Vec<(f32, f32)>> = vec![Vec::new(); vis_count];
-    if display_text.is_empty() {
-        return per_line;
-    }
-    let mut layout_opts = RichLayoutOptions::new().direction(Direction::Ltr);
-    if wrap_width.is_some() && wrap_anywhere {
-        layout_opts = layout_opts.wrap_anywhere();
-    }
-    let measured = rune::text::measure_line_metrics_with(display_text, style, wrap_width, layout_opts);
-    if measured.is_empty() {
-        return per_line;
-    }
-    let disp_bytes = display_text.as_bytes();
-    let disp_starts = resolve_line_starts(display_text, measure_starts);
-    if disp_starts.is_empty() {
-        return per_line;
-    }
-    let trailing_nl = disp_bytes.last() == Some(&b'\n');
-    let last_disp = disp_starts[disp_starts.len() - 1];
-    let mut vis_idx = 0usize;
-    for line in measured {
-        let start = line.range.start.min(disp_bytes.len());
-        if line.range.is_empty()
-            && start == disp_bytes.len()
-            && trailing_nl
-            && last_disp < disp_bytes.len()
-        {
-            continue;
-        }
-        while vis_idx + 1 < disp_starts.len() && disp_starts[vis_idx + 1] <= start {
-            vis_idx += 1;
-        }
-        if vis_idx < vis_count {
-            per_line[vis_idx].push((line.block_min, line.block_max));
+fn push_line_row_ys(m: LineRowMetrics, line_px: f32, cursor_y: &mut f32, mut row_ys: Option<&mut Vec<f32>>) -> (usize, f32, f32, f32) {
+    let rows = (m.visual_rows as usize).max(1);
+    let row_y = *cursor_y;
+    let line_h = if m.line_height.is_finite() && m.line_height > 0.0 {
+        m.line_height
+    } else {
+        rows as f32 * line_px
+    };
+    let first_h = if m.first_subrow_height.is_finite() && m.first_subrow_height > 0.0 {
+        m.first_subrow_height.min(line_h)
+    } else {
+        line_px.min(line_h)
+    };
+    if let Some(ys) = row_ys.as_deref_mut() {
+        ys.push(row_y);
+        if rows > 1 {
+            let rem_step = (line_h - first_h).max(0.0) / (rows - 1) as f32;
+            for sub in 1..rows {
+                ys.push(row_y + first_h + (sub - 1) as f32 * rem_step);
+            }
         }
     }
-    per_line
+    *cursor_y += line_h;
+    (rows, row_y, line_h, first_h)
 }
 
-fn advance_line_rows(
-    metrics: &[(f32, f32)],
-    rows: usize,
-    line_px: f32,
-    prev_row_y: &mut f32,
-    cursor_y: &mut f32,
-    mut row_ys: Option<&mut Vec<f32>>,
-) -> (f32, f32, f32) {
-    let mut row_y = 0.0f32;
-    let mut first_subrow_h = line_px;
-    let mut last_end = 0.0f32;
-    for sub in 0..rows {
-        let (y, h) = if let Some(&(block_min, block_max)) = metrics.get(sub) {
-            let raw_y = if block_min.is_finite() { block_min.max(0.0) } else { *cursor_y };
-            let y = raw_y.max(*prev_row_y);
-            let raw_h = if block_max.is_finite() { block_max - raw_y } else { f32::NAN };
-            let h = if raw_h.is_finite() && raw_h > 0.0 { raw_h } else { line_px };
-            (y, h)
-        } else {
-            let y = (*cursor_y).max(*prev_row_y);
-            (y, line_px)
-        };
-        if sub == 0 {
-            row_y = y;
-            first_subrow_h = h;
-        }
-        if let Some(ys) = row_ys.as_deref_mut() {
-            ys.push(y);
-        }
-        *prev_row_y = y;
-        *cursor_y = (*cursor_y).max(y + h);
-        last_end = y + h;
-    }
-    let line_h = (last_end - row_y).max(0.0);
-    (row_y, line_h, first_subrow_h)
+/// Builds pinned right-aligned line-number elements at each visible line's measured `y` coordinate
+/// when CJK/fallback font metrics inflate one or more rows above `line_px`.
+pub(super) fn build_aligned_gutter_lines(
+    k: &Kit,
+    lines: &[AlignedGutterLine],
+    style: TextStyle,
+    pad_l: f32,
+    pad_r: f32,
+    pad_y: f32,
+    show_active: bool,
+) -> Vec<El> {
+    lines
+        .iter()
+        .enumerate()
+        .map(|(idx, line)| {
+            let color = if show_active && line.active { k.c.text_base } else { k.c.text_faint };
+            text(line.line_number.to_string())
+                .key(format!("gutter-line-{idx}"))
+                .dir(Direction::Ltr)
+                .font(style)
+                .align(Align::End)
+                .color(color)
+                .pin(Some(pad_l), Some(pad_y + line.y), Some(pad_r), None)
+                .h(line.height)
+                .a11y_hidden()
+        })
+        .collect()
 }
 
 impl GutterPlan {
@@ -260,21 +242,15 @@ impl GutterPlan {
             if folds.is_some_and(FoldMap::has_collapsed) { projected_starts.as_deref() } else { line_starts };
 
         let wrap_width = opts.wrap_width.filter(|&w| w > 0.0 && w.is_finite());
-        let visual_rows = wrap_width.map(|w| {
-            visual_rows_per_logical_line(display_text, vis_count, style, w, opts.wrap_anywhere, measure_starts)
-        });
-        let per_line_metrics =
-            measure_per_line_metrics(display_text, vis_count, style, wrap_width, opts.wrap_anywhere, measure_starts);
+        let line_metrics =
+            line_metrics_per_logical_line(display_text, vis_count, style, wrap_width, opts.wrap_anywhere, measure_starts);
 
         if !opts.format_numbers {
-            let mut prev_row_y = 0.0f32;
             let mut cursor_y = 0.0f32;
             let mut active_y = 0.0f32;
             let mut active_h = 0.0f32;
-            for (vis_idx, metrics) in per_line_metrics.iter().enumerate() {
-                let rows = visual_rows.as_deref().map_or(1, |v| v[vis_idx]).max(1);
-                let (row_y, line_h, _) =
-                    advance_line_rows(metrics, rows, line_px, &mut prev_row_y, &mut cursor_y, None);
+            for (vis_idx, &m) in line_metrics.iter().enumerate() {
+                let (_, row_y, line_h, _) = push_line_row_ys(m, line_px, &mut cursor_y, None);
                 if active_vis == Some(vis_idx) {
                     active_y = row_y;
                     active_h = line_h;
@@ -293,6 +269,7 @@ impl GutterPlan {
                 row_to_source_line: Vec::new(),
                 row_ys: Vec::new(),
                 total_height: cursor_y,
+                aligned_lines: Vec::new(),
                 collapsed_fold_ends: Vec::new(),
             };
         }
@@ -308,27 +285,39 @@ impl GutterPlan {
         );
         let mut gutter_text = String::with_capacity(vis_count.saturating_mul(digits + 1));
         let mut fold_markers = Vec::with_capacity(folds.map_or(0, |f| f.ranges().len()));
-        let total_rows = visual_rows.as_deref().map_or(vis_count, |v| v.iter().copied().sum());
+        let total_rows: usize = line_metrics.iter().map(|m| (m.visual_rows as usize).max(1)).sum();
+        let has_inflated = line_px.is_finite()
+            && line_px > 0.0
+            && line_metrics.iter().any(|m| {
+                let r = (m.visual_rows as usize).max(1);
+                m.line_height > r as f32 * line_px + 0.25 || m.first_subrow_height > line_px + 0.25
+            });
         let mut row_to_source_line = Vec::with_capacity(total_rows);
         let mut row_ys = Vec::with_capacity(total_rows);
+        let mut aligned_lines = if has_inflated { Vec::with_capacity(vis_count) } else { Vec::new() };
         let mut collapsed_fold_ends = Vec::new();
         let mut active_num_range = 0..0;
-        let mut prev_row_y = 0.0f32;
         let mut cursor_y = 0.0f32;
         let mut active_y = 0.0f32;
         let mut active_h = line_px;
 
-        for (vis_idx, metrics) in per_line_metrics.iter().enumerate() {
+        for (vis_idx, &m) in line_metrics.iter().enumerate() {
             let src_line = vis_sources.as_ref().and_then(|v| v.get(vis_idx).copied()).unwrap_or(vis_idx);
-            let rows = visual_rows.as_deref().map_or(1, |v| v[vis_idx]).max(1);
-            let (row_y, line_h, first_subrow_h) =
-                advance_line_rows(metrics, rows, line_px, &mut prev_row_y, &mut cursor_y, Some(&mut row_ys));
+            let (rows, row_y, line_h, first_subrow_h) = push_line_row_ys(m, line_px, &mut cursor_y, Some(&mut row_ys));
             let is_active = active_vis == Some(vis_idx);
             if is_active {
                 active_y = row_y;
                 active_h = line_h;
             }
             let line_number = first_line.saturating_add(src_line);
+            if has_inflated {
+                aligned_lines.push(AlignedGutterLine {
+                    line_number,
+                    y: row_y,
+                    height: first_subrow_h,
+                    active: is_active,
+                });
+            }
             let num_start = gutter_text.len();
             write!(&mut gutter_text, "{line_number}").ok();
             let num_end = gutter_text.len();
@@ -379,6 +368,7 @@ impl GutterPlan {
             row_to_source_line,
             row_ys,
             total_height: cursor_y,
+            aligned_lines,
             collapsed_fold_ends,
         }
     }
