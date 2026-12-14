@@ -150,6 +150,7 @@ impl RuntimeCore {
             if obs.is_none() && chrome.is_none() {
                 continue;
             }
+            let phased_for_vp = chrome.is_some() && self.scroll.wheel_phased_carries(n.id, now);
             let Some(st) = self.scroll.scrolls.get_mut(&n.id) else {
                 continue;
             };
@@ -184,7 +185,7 @@ impl RuntimeCore {
                         && (lazy_arm_vp == Some(n.id) || captured_root == Some(n.id)));
                 let suppress_glide = by_hand
                     || wheel_active
-                    || self.scroll.wheel_phased_carries(n.id, now)
+                    || phased_for_vp
                     || coast_id == Some(n.id)
                     || pose_for_vp;
                 expired_hold |= c.poll_expired_pose_hold(now);
