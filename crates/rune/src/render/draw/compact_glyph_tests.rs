@@ -781,6 +781,8 @@ fn compact_gray_glyph_stream_cuts_upload_bytes_and_tracks_residency_and_trim() {
     assert_eq!(compact_delta, (n as u64) * COMPACT_GLYPH_BYTES);
     assert_eq!(wide_delta - compact_delta, (n as u64) * 104);
     let scroll_stats = compact_r.take_glyph_pack_stats();
+    assert_eq!(scroll_stats.actual_upload_spans, 0);
+    assert_eq!(scroll_stats.actual_upload_bytes, 0);
     assert_eq!(scroll_stats.compact_upload_glyphs, n as u64);
     assert_eq!(scroll_stats.compact_upload_bytes, (n as u64) * 24);
     assert_eq!(scroll_stats.compact_style_upload_bytes, 0);
