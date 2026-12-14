@@ -103,7 +103,12 @@ impl RuntimeCore {
                     pinned,
                     virtual_list::enclosing_growth::TreeGrowthMode::Applied,
                 );
-                Some((!list_pinned, pinned))
+                let tail_pinned = pinned
+                    && !v.passed()
+                    && (v.viewport <= 0.0 || v.tail < v.viewport)
+                    && v.mounted_row_range().end >= v.row_count();
+                let reader = !(list_pinned || tail_pinned);
+                Some((reader, pinned))
             })
             .unwrap_or_default();
         let reading = reader && !revealed_now;

@@ -586,15 +586,18 @@ impl RuntimeCore {
             let edges = TailEdges { id: n.id, top: raw_top - cum_phase, bottom: raw_bottom - after_phase_pt };
             RowSample { edges, settled, h_settled, row_dy, after_phase_pt, bottom_dy }
         };
+        let prefers_tail = |ch: usize| self.tree.nodes[ch].local.h > 1e-4 || self.motion.stacks.contains_key(&self.tree.nodes[ch].id);
         let (mut tail_node, mut last) = if pinned {
-            let mut last_idx = None;
+            let (mut pref, mut fallback) = (None, None);
             for j in live_children(container) {
-                rows.push(row_entry(j, base_y64, 0.0, 0.0, true));
-                last_idx = Some(j);
+                let entry = row_entry(j, base_y64, 0.0, 0.0, true);
+                rows.push(entry);
+                fallback = Some((j, entry));
+                if prefers_tail(j) { pref = Some((j, entry)); }
             }
-            (last_idx, rows.last().copied())
+            pref.or(fallback).map_or((None, None), |(j, e)| (Some(j), Some(e)))
         } else {
-            let last_idx = live_children(container).last();
+            let last_idx = live_children(container).filter(|&ch| prefers_tail(ch)).last().or_else(|| live_children(container).last());
             (last_idx, last_idx.map(|j| row_entry(j, base_y64, 0.0, 0.0, true)))
         };
         // Descend into nested growth stacks so `SnapPhase` sees the deepest tail row's causal phase.
@@ -619,7 +622,7 @@ impl RuntimeCore {
                     .then_some(cur_j);
                 if found_stack.is_none() {
                     for _ in 0..8 {
-                        let Some(child) = live_children(probe).last() else { break };
+                        let Some(child) = live_children(probe).filter(|&ch| prefers_tail(ch)).last().or_else(|| live_children(probe).last()) else { break };
                         let cn = &self.tree.nodes[child];
                         if cn.scroll.is_some() { break; }
                         extra_y64 += f64::from(cn.local.y);

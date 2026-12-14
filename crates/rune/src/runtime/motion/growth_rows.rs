@@ -269,6 +269,70 @@ impl RuntimeCore {
                 }
             }
         }
+        if any_row_unsettled || !self.paint.row_after_phase_pt.is_empty() {
+            let stack_count = stack_order.len();
+            for idx in 0..stack_count {
+                let mut cur = self.tree.nodes[stack_order[idx].0].parent();
+                while let Some(p) = cur {
+                    let pn = &self.tree.nodes[p];
+                    if pn.scroll.is_some() || pn.growth.is_some() {
+                        break;
+                    }
+                    if !pn.virtual_list() {
+                        let vertical = self
+                            .commit
+                            .layout
+                            .mounted_style(pn.id.0, pn.taffy)
+                            .is_some_and(|style| match style.display() {
+                                taffy::style::Display::Flex => {
+                                    style.flex_direction() == taffy::style::FlexDirection::Column
+                                }
+                                taffy::style::Display::Block => true,
+                                _ => false,
+                            });
+                        if vertical
+                            && !stack_order[stack_count..].iter().any(|&(existing, _)| existing == p)
+                        {
+                            stack_order.push((p, pn.id));
+                        }
+                    }
+                    cur = pn.parent();
+                }
+            }
+            for idx in stack_count..stack_order.len() {
+                let p = stack_order[idx].0;
+                let mut cum_dy = 0.0f64;
+                let mut cum_phase = 0.0f64;
+                let mut ch = p + 1;
+                while ch < n_nodes && self.tree.nodes[ch].parent().is_some_and(|par| par >= p) {
+                    if self.tree.nodes[ch].parent() == Some(p) {
+                        let cn = &self.tree.nodes[ch];
+                        if cn.in_flow() && !self.is_exiting(cn.id) {
+                            if cum_dy.abs() > 1e-6 || cum_phase != 0.0 {
+                                self.paint.ensure_growth_rows(n_nodes);
+                                self.paint.row_dy[ch] += cum_dy as f32;
+                                self.paint.ensure_row_phases(n_nodes);
+                                self.paint.row_dy_exact[ch] += cum_dy;
+                                self.paint.row_phase_pt[ch] += cum_phase;
+                                self.paint.row_after_phase_pt[ch] += cum_phase;
+                            }
+                            let deficit = crate::runtime::commit::apply::compute_nested_growth_deficit(
+                                &self.tree.nodes,
+                                &self.commit.layout,
+                                &self.commit.virtuals,
+                                &self.motion,
+                                |nid| self.is_exiting(nid),
+                                ch,
+                            )
+                            .0;
+                            cum_dy -= deficit;
+                            cum_phase += self.subtree_pinned_after_delta(ch);
+                        }
+                    }
+                    ch += 1;
+                }
+            }
+        }
         stack_order.clear();
         self.motion.order_scratch = stack_order;
         // The height spring may finish before the presence fade. The row has left
@@ -332,15 +396,42 @@ impl RuntimeCore {
                     if any_row_unsettled
                         && let Some(&frozen) = self.motion.ride_dy.get(&id)
                     {
-                        self.paint.row_dy[i] += frozen;
-                        if !self.paint.row_dy_exact.is_empty() {
-                            self.paint.row_dy_exact[i] += f64::from(frozen);
+                        let mut anc_dy = 0.0f64;
+                        let mut cur = self.tree.nodes[i].parent();
+                        while let Some(anc) = cur {
+                            if self.tree.nodes[anc].scroll.is_some()
+                                || (self.paint.row_h[anc] >= 0.0
+                                    && self.tree.nodes[anc].growth.is_none()
+                                    && !self.tree.nodes[anc].cold.get().is_some_and(|c| c.ride_bottom == Some(RowBottom::Stretch)))
+                            {
+                                break;
+                            }
+                            anc_dy += if !self.paint.row_dy_exact.is_empty() {
+                                self.paint.row_dy_exact_at(anc)
+                            } else {
+                                f64::from(self.paint.row_dy_at(anc))
+                            };
+                            cur = self.tree.nodes[anc].parent();
+                        }
+                        let rem64 = f64::from(frozen) - anc_dy;
+                        let rem = rem64 as f32;
+                        if rem.abs() > 1e-4 {
+                            self.paint.row_dy[i] += rem;
+                            if !self.paint.row_dy_exact.is_empty() {
+                                self.paint.row_dy_exact[i] += rem64;
+                            }
                         }
                     }
                     continue;
                 }
                 let mut cur = self.tree.nodes[i].parent();
-                let mut applied = 0.0f32;
+                let mut applied: Option<f32> = None;
+                let mut carried_dy = if !self.paint.row_dy_exact.is_empty() {
+                    self.paint.row_dy_exact_at(i)
+                } else {
+                    f64::from(self.paint.row_dy_at(i))
+                };
+                let mut carried_phase = self.paint.row_phase_pt_at(i);
                 while let Some(anc) = cur {
                     if self.tree.nodes[anc].scroll.is_some() { break; }
                     if self.paint.row_h[anc] >= 0.0 && self.tree.nodes[anc].growth.is_none()
@@ -356,8 +447,9 @@ impl RuntimeCore {
                             }
                             break;
                         };
-                        let phase_delta = self.paint.row_after_phase_pt_at(anc) - self.paint.row_phase_pt_at(anc);
-                        if phase_delta != 0.0 {
+                        let phase_delta = (self.paint.row_after_phase_pt_at(anc) - self.paint.row_phase_pt_at(anc))
+                            - carried_phase;
+                        if phase_delta.abs() > 1e-9 {
                             self.paint.ensure_row_phases(n_nodes);
                             self.paint.row_phase_pt[i] += phase_delta;
                         }
@@ -370,24 +462,33 @@ impl RuntimeCore {
                             } else {
                                 (layout_h - deficit).max(0.0)
                             };
-                            let shift64 = (f64::from(self.paint.row_h[anc]) - f64::from(effective_layout_h))
+                            let total_shift64 = (f64::from(self.paint.row_h[anc]) - f64::from(effective_layout_h))
                                 .max(f64::from((min_top - local_y).min(0.0)));
+                            let shift64 = total_shift64 - carried_dy;
                             let shift = shift64 as f32;
                             if shift.abs() > 1e-4 {
                                 self.paint.row_dy[i] += shift;
-                                if !self.paint.row_dy_exact.is_empty() || phase_delta != 0.0 {
+                                if !self.paint.row_dy_exact.is_empty() || phase_delta.abs() > 1e-9 {
                                     self.paint.ensure_row_phases(n_nodes);
                                     self.paint.row_dy_exact[i] += shift64;
                                 }
-                                applied = shift;
+                            }
+                            if total_shift64.abs() > 1e-4 || carried_dy.abs() > 1e-4 {
+                                applied = Some(total_shift64 as f32);
                             }
                         }
                         break;
                     }
+                    carried_dy += if !self.paint.row_dy_exact.is_empty() {
+                        self.paint.row_dy_exact_at(anc)
+                    } else {
+                        f64::from(self.paint.row_dy_at(anc))
+                    };
+                    carried_phase += self.paint.row_phase_pt_at(anc);
                     cur = self.tree.nodes[anc].parent();
                 }
-                if applied != 0.0 {
-                    self.motion.ride_dy.insert(id, applied);
+                if let Some(total) = applied {
+                    self.motion.ride_dy.insert(id, total);
                 } else {
                     self.motion.ride_dy.remove(&id);
                 }
@@ -441,6 +542,88 @@ impl RuntimeCore {
             root,
         )
         .0 as f32
+    }
+
+    /// Aggregate causal pinned-growth phase (`pinned_lead + sum(pinned_after)`) across top-most
+    /// live in-flow vertical growth stacks at or under `root`, stopping at nested scrollports,
+    /// non-growth virtual lists, and exiting subtrees. Vertical containers sum child phases while
+    /// horizontal/parallel containers compare `max(cur_h) - max(prev_h)` across live in-flow
+    /// children so neither overtaking nor side-by-side stacks overcount.
+    fn subtree_pinned_after_delta(&self, root: usize) -> f64 {
+        fn skip_subtree(nodes: &[Node], idx: usize, limit: usize) -> usize {
+            let mut end = idx + 1;
+            while end < limit && nodes[end].parent().is_some_and(|p| p >= idx) {
+                end += 1;
+            }
+            end
+        }
+        fn stacks_vertically(taffy: &LayoutEngine, node: &Node) -> bool {
+            taffy
+                .mounted_style(node.id.0, node.taffy)
+                .is_some_and(|style| match style.display() {
+                    taffy::style::Display::Flex => matches!(
+                        style.flex_direction(),
+                        taffy::style::FlexDirection::Column | taffy::style::FlexDirection::ColumnReverse
+                    ),
+                    taffy::style::Display::Block => true,
+                    _ => false,
+                })
+        }
+        fn visit(core: &RuntimeCore, idx: usize, limit: usize) -> (f64, usize) {
+            let nodes = &core.tree.nodes;
+            let node = &nodes[idx];
+            let non_growth_virtual = node.virtual_list()
+                && !core
+                    .commit
+                    .virtuals
+                    .get(node.path.as_str())
+                    .is_some_and(crate::el::virtual_list::VirtualList::uses_growth_rows);
+            if !node.in_flow()
+                || node.scroll.is_some()
+                || non_growth_virtual
+                || core.is_exiting(node.id)
+            {
+                return (0.0, skip_subtree(nodes, idx, limit));
+            }
+            if node.growth.is_some()
+                && let Some(stack) = core.motion.stacks.get(&node.id)
+            {
+                let phase = stack.pinned_lead + stack.pinned_after.values().copied().sum::<f64>();
+                return (phase, skip_subtree(nodes, idx, limit));
+            }
+            let vertical = stacks_vertically(&core.commit.layout, node);
+            let mut sum = 0.0f64;
+            let mut max_cur_h = 0.0f64;
+            let mut max_prev_h = 0.0f64;
+            let mut k = idx + 1;
+            while k < limit && nodes[k].parent().is_some_and(|p| p >= idx) {
+                let child = &nodes[k];
+                let in_flow_live = child.in_flow() && !core.is_exiting(child.id);
+                let cur_h = if !vertical && in_flow_live {
+                    f64::from(child.local.h.max(0.0))
+                } else {
+                    0.0
+                };
+                let (phase, next_k) = visit(core, k, limit);
+                if vertical {
+                    sum += phase;
+                } else if in_flow_live {
+                    let prev_h = (cur_h - phase).max(0.0);
+                    max_cur_h = max_cur_h.max(cur_h);
+                    max_prev_h = max_prev_h.max(prev_h);
+                }
+                k = next_k;
+            }
+            let combined = if vertical { sum } else { max_cur_h - max_prev_h };
+            let combined = if combined.abs() <= 1e-9 { 0.0 } else { combined };
+            (combined, k)
+        }
+        let nodes = &self.tree.nodes;
+        if self.motion.stacks.is_empty() || root >= nodes.len() {
+            return 0.0;
+        }
+        let limit = skip_subtree(nodes, root, nodes.len());
+        visit(self, root, limit).0
     }
 
     /// Something inside row `ri` is leaving. Leaving nodes follow the ones that stay, so they

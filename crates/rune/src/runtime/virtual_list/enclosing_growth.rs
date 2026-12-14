@@ -116,6 +116,8 @@ pub(in crate::runtime) struct PrelayoutInput<'a> {
     pub node_index: &'a NodeIndex,
     pub motion: Option<&'a tracks::MotionState>,
     pub v: &'a crate::el::virtual_list::VirtualList,
+    pub raw_scroll: f64,
+    pub held: bool,
     pub tx: &'a Tx,
     pub first: bool,
     pub reduced_motion: bool,
@@ -217,6 +219,68 @@ fn pre_apply_stack_shift(
     (dy, has_closing_above)
 }
 
+fn own_list_deficit(nodes: &[Node], motion: &tracks::MotionState, list_idx: usize) -> f64 {
+    let Some(node) = nodes.get(list_idx) else {
+        return 0.0;
+    };
+    if node.growth.is_none() {
+        return 0.0;
+    }
+    let Some(ls) = motion.stacks.get(&node.id) else {
+        return 0.0;
+    };
+    let layout_h = f64::from((node.target[3] - node.target[1]).max(0.0));
+    let presented_h = tracks::MotionState::stack_presented_h(ls, &ls.order, &motion.grows);
+    let d = layout_h - presented_h;
+    if d.abs() <= 1e-6 { 0.0 } else { d }
+}
+
+fn stack_unsettled_outside_row(
+    nodes: &[Node],
+    c: usize,
+    rid: NodeId,
+    stack: &Stack,
+    motion: &tracks::MotionState,
+) -> bool {
+    if !stack.closing.is_empty()
+        || !stack.pending_heights.is_empty()
+        || stack.width_hold != types::WidthHold::Off
+        || stack.handoff.row().is_some()
+        || !stack.runs.is_empty()
+        || stack.slides.has_other_row(rid)
+    {
+        return true;
+    }
+    for &oid in &stack.order {
+        if oid == rid {
+            continue;
+        }
+        if stack.nested_deficits.get(&oid).is_some_and(|d| d.abs() > 0.5) {
+            return true;
+        }
+        if let Some(og) = motion.grows.get(&oid)
+            && (og.moving() || stack.row_margin_unsettled(&oid, og.h))
+        {
+            return true;
+        }
+    }
+    for node in nodes.iter().skip(c.saturating_add(1)) {
+        if node.parent().is_none_or(|p| p < c) {
+            break;
+        }
+        if node.parent() != Some(c) || !node.in_flow() || node.id == rid {
+            continue;
+        }
+        if let Some(og) = motion.grows.get(&node.id) {
+            let o_layout_h = node.target[3] - node.target[1];
+            if (f64::from(og.h) - f64::from(o_layout_h)).abs() > 0.5 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Walks enclosing `.growth(...)` ancestors between `list_idx` and `scroll_idx` (stopping at any
 /// `above.is_some()` overlay boundary) and computes their aggregate vertical shift `dy` and
 /// whether any enclosing growth stack is unsettled.
@@ -235,6 +299,7 @@ pub(in crate::runtime) fn project_in_tree(
         return EnclosingGrowthProjection::default();
     }
     let list_path = nodes[list_idx].path.as_str();
+    let list_own_d = own_list_deficit(nodes, motion, list_idx);
     let mut r = list_idx;
     let mut steps = 0usize;
     let mut dy = 0.0f64;
@@ -273,10 +338,12 @@ pub(in crate::runtime) fn project_in_tree(
                             dy -= f64::from(g.lift());
                         }
                         let layout_h = node_r.target[3] - node_r.target[1];
+                        let r_nested_d = stack.nested_deficits.get(&node_r.id).copied().unwrap_or(0.0);
                         if (f64::from(g.h) - f64::from(layout_h)).abs() > 0.5
                             || g.moving()
-                            || stack.moving
-                            || stack.growing
+                            || stack.slides.has_row(node_r.id)
+                            || stack_unsettled_outside_row(nodes, c, node_r.id, stack, motion)
+                            || (r_nested_d - list_own_d).abs() > 0.5
                             || stack.row_margin_unsettled(&node_r.id, g.h)
                         {
                             unsettled = true;
@@ -500,8 +567,12 @@ pub(in crate::runtime) fn project_prelayout(input: PrelayoutInput<'_>) -> Option
     let asks_growth = !input.tx.growth_asked().is_empty();
     let list_extent = input.v.extent();
     let has_known_top = input.list_committed.is_some() || !input.trusts_estimates;
+    let list_own_d = input
+        .list_committed
+        .map_or(0.0, |li| own_list_deficit(input.nodes, motion, li));
 
     let mut unsettled = false;
+    let mut non_height_diff_unsettled = false;
     let mut dy = 0.0f64;
     let mut brand_new_base_top: Option<f64> = None;
     let mut outer_dy_above_base = 0.0f64;
@@ -510,9 +581,8 @@ pub(in crate::runtime) fn project_prelayout(input: PrelayoutInput<'_>) -> Option
         let Some(&cid) = input.path_ids.get(stack_path) else {
             return;
         };
-        if committed_node_in(input.nodes, input.node_index, cid, stack_path)
-            .is_some_and(|ci| input.nodes[ci].instant_changes())
-        {
+        let stack_node = committed_node_in(input.nodes, input.node_index, cid, stack_path);
+        if stack_node.is_some_and(|ci| input.nodes[ci].instant_changes()) {
             return;
         }
         let Some(stack) = motion.stacks.get(&cid) else {
@@ -561,14 +631,19 @@ pub(in crate::runtime) fn project_prelayout(input: PrelayoutInput<'_>) -> Option
                 && !g.streaming
                 && target_changed;
             let snap_resized_fold = resized && active_fold;
-            if !(snap_change || snap_resized_fold)
-                && (row_height_diff
-                    || g.moving()
-                    || stack.moving
-                    || stack.growing
-                    || stack.row_margin_unsettled(&rid, g.h))
-            {
-                unsettled = true;
+            let r_nested_d = stack.nested_deficits.get(&rid).copied().unwrap_or(0.0);
+            let outer_other_unsettled = stack_node.map_or(
+                stack.moving || stack.growing,
+                |ci| stack_unsettled_outside_row(input.nodes, ci, rid, stack, motion),
+            ) || (r_nested_d - list_own_d).abs() > 0.5
+                || stack.row_margin_unsettled(&rid, g.h);
+            if !(snap_change || snap_resized_fold) {
+                if g.moving() || stack.slides.has_row(rid) || outer_other_unsettled {
+                    unsettled = true;
+                    non_height_diff_unsettled = true;
+                } else if row_height_diff {
+                    unsettled = true;
+                }
             }
             let top = stack.tops.get(&rid).copied().unwrap_or(0.0);
             let lift = if row_path != input.list_path
@@ -601,9 +676,11 @@ pub(in crate::runtime) fn project_prelayout(input: PrelayoutInput<'_>) -> Option
             if !cut && !virtual_mount {
                 if list_extent > 0.5 || stack.moving || stack.growing {
                     unsettled = true;
+                    non_height_diff_unsettled = true;
                 }
             } else if !tx_snaps && !resized && (stack.moving || stack.growing) {
                 unsettled = true;
+                non_height_diff_unsettled = true;
             }
             if !has_known_top
                 && brand_new_base_top.is_none()
@@ -633,6 +710,12 @@ pub(in crate::runtime) fn project_prelayout(input: PrelayoutInput<'_>) -> Option
     } else {
         (f64::from(input.v.top) + dy).max(0.0)
     };
+    if input.held && !non_height_diff_unsettled && list_own_d > 0.5 {
+        let lo = (input.raw_scroll - eff_top).max(0.0);
+        if input.v.overscan(lo).1 >= input.v.row_count() {
+            return None;
+        }
+    }
     Some(eff_top)
 }
 
@@ -671,6 +754,8 @@ pub(in crate::runtime) fn locate_prelayout(
         node_index,
         motion,
         v,
+        raw_scroll,
+        held,
         tx,
         first,
         reduced_motion,
