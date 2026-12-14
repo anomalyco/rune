@@ -27,7 +27,7 @@ pub(crate) mod pill_chips;
 pub(crate) mod pretty;
 pub(crate) mod rich;
 pub(crate) mod run;
-mod shape;
+pub(crate) mod shape;
 pub(crate) mod shape_styles;
 pub(crate) mod shaper_gauge;
 #[cfg(test)]

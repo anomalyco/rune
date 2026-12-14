@@ -133,11 +133,7 @@ impl TextSystem {
                 scratch,
             );
         }
-        let (language, lang_overrides) = if scan.is_ascii {
-            (self.language, Vec::new())
-        } else {
-            language::paragraph_languages(text, self.language)
-        };
+        let language = prepare::resolve_paragraph_languages(text, self.language, scan, scratch);
         let mono_spans = if has_mono_span
             && (!scan.is_ascii || !flat_styles.is_empty() || !self.family_features.is_empty())
         {
@@ -160,7 +156,9 @@ impl TextSystem {
                 &scratch.routes,
                 language,
             );
-            self.load_cjk_overrides(text, style, &lang_overrides);
+            if !scratch.lang_overrides.is_empty() {
+                self.load_cjk_overrides(text, style, &scratch.lang_overrides);
+            }
         }
         // `trak` tracking at the point size (see `trak.rs`), on top of `style.tracking`. An
         // explicit optical size `o` picks the entry instead, as Core Text tracks `o`-point text
@@ -348,7 +346,7 @@ impl TextSystem {
                 }
                 b.push_default(FontFamily::from(sans));
                 b.push_default(StyleProperty::Locale(language));
-                for (range, lang) in &lang_overrides {
+                for (range, lang) in &scratch.lang_overrides {
                     b.push(StyleProperty::Locale(*lang), range.clone());
                 }
                 b.push_default(StyleProperty::FontSize(style.size));
@@ -685,7 +683,7 @@ impl TextSystem {
                 },
             )
         };
-        if !scan.is_ascii {
+        if scan.may_have_guarded_symbol {
             crate::layout::symbol_spacing::merge_symbol_spacing(
                 &layout,
                 text,

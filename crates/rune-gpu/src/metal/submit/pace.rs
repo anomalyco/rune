@@ -346,16 +346,16 @@ impl Shared {
 
     /// Drains every unretired submission on `surface_id` before reconfiguring its `CAMetalLayer`.
     ///
-    /// Returns `true` once no tracked in-flight work remains for `surface_id`, or `false` when
-    /// device loss left unretired command buffers outstanding or a pending submission waits on an
-    /// external `MTLEvent` (refusing to block or mutate `CAMetalLayer` under either condition).
+    /// Returns `true` once no tracked in-flight work remains for `surface_id` on a live device,
+    /// or `false` when the device is lost or a pending submission waits on an external `MTLEvent`
+    /// (refusing to block or permit `CAMetalLayer` mutation under either condition).
     pub(in super::super) fn drain_surface(&self, surface_id: u64) -> bool {
         let target = {
             let signaled = self.event.signaledValue();
             let mut st = self.lock();
             if self.lost.lock().message.is_some() {
                 st.frames.clear();
-                return st.retire.is_empty();
+                return false;
             }
             st.prune_retired_frames(signaled);
             let Some(value) = st
@@ -385,7 +385,7 @@ impl Shared {
         st.prune_retired_frames(signaled);
         if self.lost.lock().message.is_some() {
             st.frames.clear();
-            return st.retire.is_empty();
+            return false;
         }
         !st.frames.iter().any(|f| f.surface_id == surface_id)
     }

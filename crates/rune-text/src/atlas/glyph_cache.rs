@@ -372,12 +372,12 @@ impl Entry {
             let at = self.coords.len() as u32;
             self.coords.extend_from_slice(coords);
             self.faces.push((face, at, self.coords.len() as u32));
-            let mark_ys = crate::layout::symbol_spacing::run_mark_y_offsets(&glyph_run);
+            let mut mark_y = crate::layout::symbol_spacing::RunMarkY::new(&glyph_run);
             let mut rel = glyph_run.offset();
-            for (run_gi, g) in glyph_run.glyphs().enumerate() {
+            for g in glyph_run.glyphs() {
                 let byte = table.get(gi).copied().unwrap_or(0);
                 gi += 1;
-                let gy = mark_ys.as_ref().and_then(|ys| ys.get(run_gi).copied()).unwrap_or(g.y);
+                let gy = mark_y.next_y(&glyph_run, g);
                 self.push_glyph(g.id, rel, g.x + shift_x, gy, byte, face_idx);
                 rel += g.advance;
             }

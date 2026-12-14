@@ -89,6 +89,10 @@ pub(crate) struct MetalSurface {
     last_timeout: AtomicU8,
     wake_armed: AtomicBool,
     compact_wide_color: AtomicBool,
+    /// Set when `configure` deferred mutating `CAMetalLayer` (device loss or pending external
+    /// `MTLEvent` wait) so `get_current_texture` returns `Outdated` instead of `Good` with stale
+    /// dimensions or format until reconfiguration succeeds.
+    needs_reconfigure: AtomicBool,
 }
 
 impl Drop for MetalSurface {
@@ -100,6 +104,7 @@ impl Drop for MetalSurface {
         }
         self.last_timeout.store(TIMEOUT_NONE, Ordering::Relaxed);
         self.wake_armed.store(false, Ordering::Relaxed);
+        self.needs_reconfigure.store(false, Ordering::Relaxed);
         if let Some(cfg) = self.configured.get_mut().take() {
             cfg.shared.cancel_pace_wake(self.id);
         }
@@ -168,6 +173,7 @@ pub(super) unsafe fn create(target: wgpu::SurfaceTargetUnsafe) -> DispatchSurfac
         last_timeout: AtomicU8::new(TIMEOUT_NONE),
         wake_armed: AtomicBool::new(false),
         compact_wide_color: AtomicBool::new(false),
+        needs_reconfigure: AtomicBool::new(false),
     })
 }
 
@@ -194,6 +200,9 @@ impl MetalSurface {
     pub(super) fn set_frame_latency(&self, max_in_flight: u32) -> bool {
         let clamped = max_in_flight.clamp(1, 2) as usize;
         let _layer_guard = self.layer_lock.lock();
+        if self.needs_reconfigure.load(Ordering::Acquire) {
+            return false;
+        }
         let (shared, prev) = {
             let guard = self.configured.lock();
             let Some(cfg) = guard.as_ref() else {
@@ -339,6 +348,7 @@ impl SurfaceInterface for MetalSurface {
             if let Some(prev) = &prev_shared {
                 prev.cancel_pace_wake(self.id);
                 if !prev.drain_surface(self.id) {
+                    self.needs_reconfigure.store(true, Ordering::Release);
                     break 'configure (prev_shared, None);
                 }
             }
@@ -373,6 +383,7 @@ impl SurfaceInterface for MetalSurface {
             }
             self.last_timeout.store(TIMEOUT_NONE, Ordering::Relaxed);
             self.wake_armed.store(false, Ordering::Release);
+            self.needs_reconfigure.store(false, Ordering::Release);
 
             layer.setDevice(Some(&device.shared.device));
             layer.setPixelFormat(mtl_format);
@@ -422,6 +433,10 @@ impl SurfaceInterface for MetalSurface {
             )
         };
         let layer_guard = self.layer_lock.lock();
+        if self.needs_reconfigure.load(Ordering::Acquire) {
+            drop(layer_guard);
+            return none(wgpu::SurfaceStatus::Outdated, None);
+        }
         let (shared, format, usage, max_in_flight) = match self.configured.lock().as_ref() {
             Some(cfg) => (Some(cfg.shared.clone()), cfg.format, cfg.usage, cfg.max_in_flight),
             None => (None, wgpu::TextureFormat::Bgra8Unorm, wgpu::TextureUsages::RENDER_ATTACHMENT, IN_FLIGHT),

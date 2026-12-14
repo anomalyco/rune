@@ -491,7 +491,10 @@ fn streaming_justify_keeps_atoms_whole_and_nested_tails_stable() {
     let atom_src = "Streamed line keeping `bun run check` and [the docs](https://example.com) whole while words keep arriving";
     let blocks = parse_streaming_with(atom_src, Dialect::default()).0;
     let [Block::Para(inl)] = blocks.as_slice() else { panic!("expected single para: {blocks:?}") };
-    let atoms = super::render::atoms_of(inl);
+    let atoms: Vec<_> = super::render::atoms_of(inl)
+        .into_iter()
+        .map(|r| strip_isolates(&inl.text[..r.start]).len()..strip_isolates(&inl.text[..r.end]).len())
+        .collect();
     assert_eq!(atoms.len(), 2);
 
     for width in [180.0f32, 210.0, 240.0, 270.0] {

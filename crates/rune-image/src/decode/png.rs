@@ -6,10 +6,14 @@
 
 use std::io::Cursor;
 
+use crate::mips::ResizeTarget;
 use crate::{ColorGamut, ImageError, ImageLimits, icc, mips};
 
 use super::orient::Orientation;
-use super::{DecodedRgba, RgbaImage, over_budget};
+#[cfg(any(test, all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "ico")))]
+use super::DecodedRgba;
+use super::raster::{StillRaster, oriented_intrinsic, swaps_axes};
+use super::{RgbaImage, over_budget};
 
 /// Rounds a big-endian 16-bit PNG channel sample to 8 bits, matching `image::color::FromPrimitive`
 /// (`round(c * 255 / 65535) == (c + 128) / 257`).
@@ -19,55 +23,82 @@ fn round_u16_to_u8(hi: u8, lo: u8) -> u8 {
     ((v + 128) / 257) as u8
 }
 
-/// Decodes a still PNG directly via `png::Decoder`, applying ICC/cICP color management,
-/// optional downsampling in sensor coordinates (skipping RGBA8 expansion for opaque RGB8
-/// downscales), and EXIF orientation.
-pub(crate) fn decode_png(
+/// Decodes a still PNG directly via `png::Decoder`, applying ICC/cICP color management (deferred
+/// onto the downscaled buffer when resizing), optional downsampling in sensor coordinates
+/// (skipping RGBA8 expansion for opaque RGB8 downscales), mid-decode `alive` polling, and EXIF
+/// orientation.
+pub(crate) fn decode_png_alive(
     bytes: &[u8],
     budget: ImageLimits,
-    max_px: Option<u32>,
-) -> Result<DecodedRgba, ImageError> {
-    let source_side = if max_px.is_some() { budget.max_source_side() } else { budget.max_side() };
-    let source_alloc = if max_px.is_some() { budget.max_source_alloc() } else { budget.max_alloc() };
+    resize: Option<ResizeTarget>,
+    alive: &dyn Fn() -> bool,
+) -> Option<Result<StillRaster, ImageError>> {
+    if !alive() {
+        return None;
+    }
+    let source_side = if resize.is_some() { budget.max_source_side() } else { budget.max_side() };
+    let source_alloc = if resize.is_some() { budget.max_source_alloc() } else { budget.max_alloc() };
     let png_limit = usize::try_from(source_alloc).unwrap_or(usize::MAX);
     let mut decoder = png::Decoder::new_with_limits(Cursor::new(bytes), png::Limits { bytes: png_limit });
     decoder.set_ignore_text_chunk(true);
     // Use EXPAND (not STRIP_16) so 16-bit PNGs retain all 16 bits for rounded 16->8 conversion.
     decoder.set_transformations(png::Transformations::EXPAND);
 
-    let info = decoder.read_header_info().map_err(|e| ImageError(e.to_string()))?;
+    let info = match decoder.read_header_info() {
+        Ok(i) => i,
+        Err(e) => return Some(Err(ImageError(e.to_string()))),
+    };
     let (dw, dh) = (info.width, info.height);
-    let (tw, th) = max_px.map_or((dw, dh), |m| mips::scaled_dimensions(dw, dh, m));
-    if max_px.is_some() {
+    let pre_orientation = crate::scaled::png_exif_orientation(bytes);
+    let sensor_resize = resize.map(|r| r.for_sensor_orientation(swaps_axes(pre_orientation)));
+    let (tw, th) = sensor_resize.map_or((dw, dh), |r| r.dimensions(dw, dh));
+    if resize.is_some() {
         if !budget.source_fits_dimensions(dw, dh) || !budget.fits(tw, th, 4) {
-            return Err(over_budget());
+            return Some(Err(over_budget()));
         }
     } else if !budget.fits(dw, dh, 4) {
-        return Err(over_budget());
+        return Some(Err(over_budget()));
     }
 
-    let mut reader = decoder.read_info().map_err(|e| ImageError(e.to_string()))?;
+    let mut reader = match decoder.read_info() {
+        Ok(r) => r,
+        Err(e) => return Some(Err(ImageError(e.to_string()))),
+    };
     let (color_type, bit_depth) = reader.output_color_type();
     if !matches!(bit_depth, png::BitDepth::Eight | png::BitDepth::Sixteen) {
-        return Err(ImageError(format!("unsupported expanded PNG bit depth {bit_depth:?}")));
+        return Some(Err(ImageError(format!("unsupported expanded PNG bit depth {bit_depth:?}"))));
     }
-    let raw_size = reader.output_buffer_size().ok_or_else(over_budget)?;
+    let Some(raw_size) = reader.output_buffer_size() else {
+        return Some(Err(over_budget()));
+    };
+    let downscaling = (tw, th) != (dw, dh);
     let is_rgb8_downscale =
-        color_type == png::ColorType::Rgb && bit_depth == png::BitDepth::Eight && (tw, th) != (dw, dh);
+        color_type == png::ColorType::Rgb && bit_depth == png::BitDepth::Eight && downscaling;
     let check_bpp = if is_rgb8_downscale { 3 } else { 4 };
-    if max_px.is_some() {
+    if resize.is_some() {
         if !budget.source_fits_alloc(dw, dh, check_bpp) || (raw_size as u64) > source_alloc {
-            return Err(over_budget());
+            return Some(Err(over_budget()));
         }
     } else if (raw_size as u64) > source_alloc {
-        return Err(over_budget());
+        return Some(Err(over_budget()));
+    }
+    if !alive() {
+        return None;
     }
 
     let mut raw = Vec::new();
-    raw.try_reserve_exact(raw_size).map_err(|_| over_budget())?;
+    if raw.try_reserve_exact(raw_size).is_err() {
+        return Some(Err(over_budget()));
+    }
     raw.resize(raw_size, 0);
-    let out_info = reader.next_frame(&mut raw).map_err(|e| ImageError(e.to_string()))?;
+    let out_info = match reader.next_frame(&mut raw) {
+        Ok(i) => i,
+        Err(e) => return Some(Err(ImageError(e.to_string()))),
+    };
     raw.truncate(out_info.buffer_size());
+    if !alive() {
+        return None;
+    }
     // Drain trailing chunks (e.g. post-IDAT `eXIf`).
     reader.finish().ok();
 
@@ -84,44 +115,105 @@ pub(crate) fn decode_png(
             )
         })
         .or_else(|| icc::png_cicp_gamut(bytes));
-    let mut orientation = reader
-        .info()
-        .exif_metadata
-        .as_deref()
-        .and_then(Orientation::from_exif_chunk)
-        .unwrap_or(Orientation::NoTransforms);
-    if orientation == Orientation::NoTransforms {
-        orientation = crate::scaled::png_exif_orientation(bytes);
-    }
+    let orientation = if pre_orientation != Orientation::NoTransforms {
+        pre_orientation
+    } else {
+        reader
+            .info()
+            .exif_metadata
+            .as_deref()
+            .and_then(Orientation::from_exif_chunk)
+            .unwrap_or(Orientation::NoTransforms)
+    };
+    let intrinsic = oriented_intrinsic(dw, dh, orientation, resize);
 
     if is_rgb8_downscale {
         let gamut = icc::apply_rgb(icc_profile.as_deref(), cicp, &mut raw);
-        let (sw, sh, rgba) =
-            mips::downsample_rgb_to_rgba_with_max_source(dw, dh, &raw, tw, th, source_side)?;
-        let (ow, oh, rgba) = orientation.apply_rgba(sw, sh, rgba)?;
-        if !budget.fits(ow, oh, 4) {
-            return Err(over_budget());
+        if !alive() {
+            return None;
         }
-        return Ok((ow, oh, rgba, gamut));
+        let (sw, sh, rgba) = match mips::downsample_rgb_to_rgba_with_max_source_alive(
+            dw,
+            dh,
+            &raw,
+            tw,
+            th,
+            source_side,
+            alive,
+        )? {
+            Ok(v) => v,
+            Err(e) => return Some(Err(e)),
+        };
+        drop(raw);
+        if !alive() {
+            return None;
+        }
+        let (ow, oh, rgba) = match orientation.apply_rgba(sw, sh, rgba) {
+            Ok(v) => v,
+            Err(e) => return Some(Err(e)),
+        };
+        if !budget.fits(ow, oh, 4) {
+            return Some(Err(over_budget()));
+        }
+        return Some(Ok(StillRaster { width: ow, height: oh, rgba, gamut, intrinsic }));
     }
 
-    let mut rgba = png_buffer_to_rgba8_depth(dw, dh, color_type, bit_depth, raw)?;
-    let gamut = icc::apply_rgba(icc_profile.as_deref(), cicp, &mut rgba);
-    if (tw, th) != (dw, dh) {
-        let (sw, sh, rgba) =
-            mips::downsample_rgba_to_with_max_source(dw, dh, rgba, tw, th, source_side)?;
-        let (ow, oh, rgba) = orientation.apply_rgba(sw, sh, rgba)?;
-        if !budget.fits(ow, oh, 4) {
-            return Err(over_budget());
-        }
-        Ok((ow, oh, rgba, gamut))
-    } else {
-        let (ow, oh, rgba) = orientation.apply_rgba(dw, dh, rgba)?;
-        if !budget.fits(ow, oh, 4) {
-            return Err(over_budget());
-        }
-        Ok((ow, oh, rgba, gamut))
+    let mut rgba = match png_buffer_to_rgba8_depth(dw, dh, color_type, bit_depth, raw) {
+        Ok(v) => v,
+        Err(e) => return Some(Err(e)),
+    };
+    if !alive() {
+        return None;
     }
+    let gamut = icc::apply_rgba(icc_profile.as_deref(), cicp, &mut rgba);
+    if !alive() {
+        return None;
+    }
+    if downscaling {
+        let (sw, sh, rgba) = match mips::downsample_rgba_to_with_max_source_alive(
+            dw,
+            dh,
+            rgba,
+            tw,
+            th,
+            source_side,
+            alive,
+        )? {
+            Ok(v) => v,
+            Err(e) => return Some(Err(e)),
+        };
+        if !alive() {
+            return None;
+        }
+        let (ow, oh, rgba) = match orientation.apply_rgba(sw, sh, rgba) {
+            Ok(v) => v,
+            Err(e) => return Some(Err(e)),
+        };
+        if !budget.fits(ow, oh, 4) {
+            return Some(Err(over_budget()));
+        }
+        Some(Ok(StillRaster { width: ow, height: oh, rgba, gamut, intrinsic }))
+    } else {
+        let (ow, oh, rgba) = match orientation.apply_rgba(dw, dh, rgba) {
+            Ok(v) => v,
+            Err(e) => return Some(Err(e)),
+        };
+        if !budget.fits(ow, oh, 4) {
+            return Some(Err(over_budget()));
+        }
+        Some(Ok(StillRaster { width: ow, height: oh, rgba, gamut, intrinsic }))
+    }
+}
+
+#[cfg(any(test, all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "ico")))]
+pub(crate) fn decode_png(
+    bytes: &[u8],
+    budget: ImageLimits,
+    max_px: Option<u32>,
+) -> Result<DecodedRgba, ImageError> {
+    decode_png_alive(bytes, budget, max_px.map(ResizeTarget::max_square), &|| true)
+        .expect("always alive")
+        .map(StillRaster::into_rgba)
 }
 
 /// Decodes a still PNG directly into straight-alpha RGBA8 with its preserved [`ColorGamut`]

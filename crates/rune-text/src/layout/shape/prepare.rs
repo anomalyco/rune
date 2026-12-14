@@ -8,19 +8,25 @@ use super::*;
 /// redundant full-string ASCII / tab / newline scans across PUA, zero-spacing, script, route,
 /// language, fallback, symbol-spacing, and mono-quantization gates.
 #[derive(Clone, Copy)]
-pub(super) struct TextScanFlags {
-    pub(super) is_ascii: bool,
-    pub(super) first_tab: Option<usize>,
-    pub(super) has_newline: bool,
+pub(crate) struct TextScanFlags {
+    pub(crate) is_ascii: bool,
+    pub(crate) first_tab: Option<usize>,
+    pub(crate) has_newline: bool,
+    pub(crate) has_para_break: bool,
+    pub(crate) may_have_cjk_lang: bool,
+    pub(crate) may_have_guarded_symbol: bool,
 }
 
 impl TextScanFlags {
     #[inline]
-    pub(super) fn scan(text: &str) -> Self {
+    pub(crate) fn scan(text: &str) -> Self {
         let bytes = text.as_bytes();
         let mut non_ascii = 0u8;
         let mut first_tab = None;
         let mut has_newline = false;
+        let mut has_para_sep = false;
+        let mut may_have_cjk_lang = false;
+        let mut may_have_guarded_symbol = false;
         for (i, &b) in bytes.iter().enumerate() {
             non_ascii |= b & 0x80;
             if b <= b'\r' {
@@ -29,14 +35,50 @@ impl TextScanFlags {
                 } else if b == b'\n' || b == b'\r' {
                     has_newline = true;
                 }
+            } else if b >= 0xE1 {
+                if b == 0xE2 {
+                    if let Some(&b1) = bytes.get(i + 1) {
+                        if b1 == 0x83 || (0x86..=0xAB).contains(&b1) {
+                            may_have_guarded_symbol = true;
+                        } else if b1 == 0x80 && bytes.get(i + 2) == Some(&0xA9) {
+                            has_para_sep = true;
+                        }
+                    }
+                } else if b <= 0xEF || (b == 0xF0 && bytes.get(i + 1).is_some_and(|&b1| b1 >= 0xA0)) {
+                    may_have_cjk_lang = true;
+                }
             }
         }
         Self {
             is_ascii: non_ascii == 0,
             first_tab,
             has_newline,
+            has_para_break: has_newline || has_para_sep,
+            may_have_cjk_lang,
+            may_have_guarded_symbol,
         }
     }
+}
+
+/// Resolves the paragraph's default language and (for multi-paragraph text that may contain CJK
+/// scripts) fills `scratch.lang_overrides` in place without per-call heap allocations.
+pub(super) fn resolve_paragraph_languages(
+    text: &str,
+    chosen: Option<parley::fontique::Language>,
+    scan: TextScanFlags,
+    scratch: &mut ShapeScratch,
+) -> Option<parley::fontique::Language> {
+    if !scan.may_have_cjk_lang {
+        return chosen;
+    }
+    if !scan.has_para_break {
+        return language::of_text_non_ascii(text, chosen);
+    }
+    let lang = language::paragraph_languages_into(text, chosen, &mut scratch.lang_overrides);
+    if !scratch.lang_overrides.is_empty() {
+        scratch.dirty |= crate::layout::shape_styles::DIRTY_LANG_OVERRIDES;
+    }
+    lang
 }
 
 impl TextSystem {
