@@ -47,16 +47,11 @@ ignored = ["cfg_aliases"]
 
 [features]
 angle = [
-    "wgpu-core?/angle",
-    "dep:wgpu-core-apple",
-    "wgpu-core-apple?/angle",
-    "dep:wgpu-hal-apple",
-    "dep:smallvec-apple",
+    "wgpu-core/angle",
+    "dep:wgpu-hal",
+    "dep:smallvec",
 ]
-counters = [
-    "wgpu-core?/counters",
-    "wgpu-core-apple?/counters",
-]
+counters = ["wgpu-core?/counters"]
 custom = []
 default = [
     "std",
@@ -79,42 +74,32 @@ gles = ["wgpu-core?/gles"]
 glsl = [
     "naga/glsl-in",
     "wgpu-core?/glsl",
-    "wgpu-core-apple?/glsl",
 ]
 metal = [
-    "wgpu-core?/metal",
-    "dep:wgpu-core-apple",
-    "wgpu-core-apple?/metal",
-    "dep:wgpu-hal-apple",
-    "dep:smallvec-apple",
+    "wgpu-core/metal",
+    "dep:wgpu-hal",
+    "dep:smallvec",
 ]
 naga-ir = ["dep:naga"]
 noop = [
     "wgpu-core/noop",
     "dep:wgpu-hal",
     "dep:smallvec",
-    "dep:wgpu-core-apple",
-    "wgpu-core-apple?/noop",
-    "dep:wgpu-hal-apple",
-    "dep:smallvec-apple",
 ]
 parking_lot = ["dep:parking_lot"]
 serde = [
     "wgpu-core?/serde",
-    "wgpu-core-apple?/serde",
     "wgpu-types/serde",
 ]
 spirv = [
     "naga/spv-in",
     "wgpu-core?/spirv",
-    "wgpu-core-apple?/spirv",
 ]
 static-dxc = ["wgpu-core?/static-dxc"]
 std = [
     "raw-window-handle/std",
     "wgpu-types/std",
     "wgpu-core?/std",
-    "wgpu-core-apple?/std",
     "js-sys?/std",
     "web-sys?/std",
     "wasm-bindgen?/std",
@@ -122,22 +107,18 @@ std = [
 ]
 strict_asserts = [
     "wgpu-core?/strict_asserts",
-    "wgpu-core-apple?/strict_asserts",
     "wgpu-types/strict_asserts",
 ]
 trace = [
     "serde",
     "wgpu-core?/trace",
-    "wgpu-core-apple?/trace",
     "wgpu-types/trace",
 ]
 vulkan = ["wgpu-core?/vulkan"]
 vulkan-portability = [
-    "wgpu-core?/vulkan-portability",
-    "dep:wgpu-core-apple",
-    "wgpu-core-apple?/vulkan-portability",
-    "dep:wgpu-hal-apple",
-    "dep:smallvec-apple",
+    "wgpu-core/vulkan-portability",
+    "dep:wgpu-hal",
+    "dep:smallvec",
 ]
 web = [
     "dep:wasm-bindgen",
@@ -164,10 +145,7 @@ webgpu = [
     "web-sys/WorkerGlobalScope",
     "web-sys/WorkerNavigator",
 ]
-wgsl = [
-    "wgpu-core?/wgsl",
-    "wgpu-core-apple?/wgsl",
-]
+wgsl = ["wgpu-core?/wgsl"]
 
 [lib]
 name = "wgpu"
@@ -289,14 +267,12 @@ features = [
 [target.'cfg(all(not(target_arch = "wasm32"), not(target_vendor = "apple")))'.dependencies.wgpu-hal]
 version = "30.0.0"
 
-[target.'cfg(target_vendor = "apple")'.dependencies.smallvec-apple]
+[target.'cfg(target_vendor = "apple")'.dependencies.smallvec]
 version = "1.14"
-package = "smallvec"
 optional = true
 
-[target.'cfg(target_vendor = "apple")'.dependencies.wgpu-core-apple]
+[target.'cfg(target_vendor = "apple")'.dependencies.wgpu-core]
 version = "30.0.0"
-package = "wgpu-core"
 features = [
     "renderdoc",
     "wgsl",
@@ -304,9 +280,8 @@ features = [
 ]
 optional = true
 
-[target.'cfg(target_vendor = "apple")'.dependencies.wgpu-hal-apple]
+[target.'cfg(target_vendor = "apple")'.dependencies.wgpu-hal]
 version = "30.0.0"
-package = "wgpu-hal"
 optional = true
 
 [target.'cfg(not(target_has_atomic = "64"))'.dependencies.portable-atomic]

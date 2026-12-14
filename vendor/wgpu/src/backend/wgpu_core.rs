@@ -19,10 +19,7 @@ use core::{
 use hashbrown::HashMap;
 
 use arrayvec::ArrayVec;
-#[cfg(not(target_vendor = "apple"))]
 use smallvec::SmallVec;
-#[cfg(target_vendor = "apple")]
-use smallvec_apple::SmallVec;
 use wgc::{
     error::ContextErrorSource, pipeline::CreateShaderModuleError,
     resource::BlasPrepareCompactResult,

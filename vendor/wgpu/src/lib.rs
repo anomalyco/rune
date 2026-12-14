@@ -243,14 +243,10 @@
 extern crate alloc;
 #[cfg(any(std, test))]
 extern crate std;
-#[cfg(all(wgpu_core, not(target_vendor = "apple")))]
+#[cfg(wgpu_core)]
 pub extern crate wgpu_core as wgc;
-#[cfg(all(wgpu_core, target_vendor = "apple"))]
-pub extern crate wgpu_core_apple as wgc;
-#[cfg(all(wgpu_core, not(target_vendor = "apple")))]
+#[cfg(wgpu_core)]
 pub extern crate wgpu_hal as hal;
-#[cfg(all(wgpu_core, target_vendor = "apple"))]
-pub extern crate wgpu_hal_apple as hal;
 pub extern crate wgpu_types as wgt;
 
 //
