@@ -582,7 +582,8 @@ impl CommitState {
     }
 }
 
-pub(super) use measure::{Measured, unwrapped_width};
+pub(super) use flatten::unwrapped_width;
+pub(super) use measure::Measured;
 pub(super) use measurement::Measurement;
 use fired::Fired;
 

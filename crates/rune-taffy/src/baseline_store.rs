@@ -455,6 +455,11 @@ impl BaselineLayoutStore {
     }
 
     #[inline]
+    pub fn has_cached_layout(&self, _id: SlotId) -> bool {
+        false
+    }
+
+    #[inline]
     pub fn clear_slot_cache(&mut self, _id: SlotId) {}
 
     #[inline]

@@ -153,19 +153,9 @@ impl RuntimeCore {
         };
         let selection_active =
             full && !matches!(self.edit.selectable.phase, selectable::phase::Phase::Empty);
-        let eager_scroll_cull_disabled = {
-            #[cfg(test)]
-            {
-                self.commit.eager_scroll_cull.disable_for_test
-            }
-            #[cfg(not(test))]
-            {
-                false
-            }
-        };
         let mut m = measurement!(self, {
             app, viewport: self.viewport, window_size, viewport_metrics, content_sizing, content_limits,
-            selection_active, eager_scroll_cull_disabled,
+            selection_active, eager_scroll_cull_disabled: self.commit.eager_scroll_cull.disabled(),
             prev_eager_culls: self.commit.eager_scroll_cull.viewports(),
             eager_scroll_culls: None,
             caret, caret_read: false, window_size_read: cx::WindowSizeRead::NONE,
@@ -794,24 +784,6 @@ pub(in crate::runtime) struct Measured {
     pub(in crate::runtime) virtual_splice_rollback: Option<Box<retained::VirtualSpliceCheckpoint>>,
     #[cfg(debug_assertions)]
     pub(in crate::runtime) retained_snapshots: Vec<(u64, Vec<String>)>,
-}
-
-/// A horizontal scroll viewport's content without a width of its own, or one filling the
-/// viewport (`w_full`), takes its natural one, unwrapped, and at least the viewport's (CSS
-/// `width: max-content; min-width: 100%`). Any other width stays as set, narrower than the
-/// viewport too. The content never shrinks. The viewport lays it out as a row, where taffy
-/// measures a max-content main size unwrapped (a column measures its height wrapped at the
-/// viewport's width). With vertical scrolling too it keeps its natural height instead of
-/// stretching to the viewport's.
-pub(in crate::runtime) fn unwrapped_width(style: &mut CompactStyle, vertical: bool) {
-    let w = style.size().width;
-    if w.is_auto() || w == Dimension::percent(1.0) {
-        style.set_width(Dimension::max_content());
-        if style.flex_basis() == Dimension::ZERO { style.set_flex_basis(auto()); }
-        if style.min_size().width.is_auto() { style.set_min_width(percent(1.0)); }
-    }
-    style.set_flex_shrink(0.0);
-    if vertical && style.align_self().is_none() { style.set_align_self(Some(AlignSelf::FLEX_START)); }
 }
 
 #[cfg(test)]

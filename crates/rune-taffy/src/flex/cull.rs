@@ -125,11 +125,12 @@ fn resolve_fixed_rect_lp(r: Rect<LengthPercentage>) -> Option<Rect<f32>> {
 fn resolve_non_auto_margin(m: Rect<LengthPercentageAuto>, basis_w: f32) -> Option<Rect<f32>> {
     let one = |v: LengthPercentageAuto| -> Option<f32> {
         let raw = v.into_raw();
-        match raw.tag() {
-            CompactLength::LENGTH_TAG if raw.value().is_finite() => Some(raw.value()),
-            CompactLength::PERCENT_TAG if raw.value().is_finite() => Some(raw.value() * basis_w),
-            _ => None,
-        }
+        let resolved = match raw.tag() {
+            CompactLength::LENGTH_TAG if raw.value().is_finite() => raw.value(),
+            CompactLength::PERCENT_TAG if raw.value().is_finite() => raw.value() * basis_w,
+            _ => return None,
+        };
+        (resolved >= 0.0).then_some(resolved)
     };
     Some(Rect {
         left: one(m.left)?,
@@ -332,8 +333,12 @@ where
             return None;
         }
         let gap_y = fixed_lp(style.gap().height).filter(|&g| g >= 0.0)?;
-        let padding = style.padding().resolve_or_zero(inputs.parent_size.width, no_calc);
-        let border = style.border().resolve_or_zero(inputs.parent_size.width, no_calc);
+        let padding = style
+            .padding()
+            .resolve_or_zero(inputs.parent_size.width, no_calc);
+        let border = style
+            .border()
+            .resolve_or_zero(inputs.parent_size.width, no_calc);
         let min_size = style.min_size().maybe_resolve(inputs.parent_size, no_calc);
         let max_size = style.max_size().maybe_resolve(inputs.parent_size, no_calc);
         let align_items = resolve_normal_alignment(style.align_items());
@@ -374,7 +379,7 @@ where
         for &child_idx in children {
             let cs = &view.store.slots[child_idx as usize].style;
             let rc = resolve_definite_child(cs, inner_w, align_items)?;
-            item_sum += rc.margin.top + rc.h + rc.margin.bottom;
+            item_sum += rc.h + (rc.margin.top + rc.margin.bottom);
         }
     }
 
@@ -420,7 +425,13 @@ where
         } else {
             t.vp_top_inset + list_margin_top
         };
-        (vp_h, list_top, t.scroll_y, t.overscan_viewports, t.pinned_bottom)
+        (
+            vp_h,
+            list_top,
+            t.scroll_y,
+            t.overscan_viewports,
+            t.pinned_bottom,
+        )
     };
 
     let total_content_h = item_sum + total_gap + pb_y;
@@ -466,7 +477,7 @@ where
             _ => 0.0,
         };
         let offset_cross = content_box_inset.left + cross_align_off + rc.margin.left;
-        y_cursor += gap_before + rc.margin.top + rc.h + rc.margin.bottom;
+        y_cursor += gap_before + (rc.margin.top + rc.margin.bottom) + rc.h;
 
         let pinned_match = {
             let pins = &view.store.scroll_cull_targets[target_idx].pinned_children;
@@ -509,7 +520,8 @@ where
             let sz = layout_output.size;
             let ov = layout_output.scrollable_overflow_rect;
             if order == 0 {
-                first_baseline = Some(offset_main + layout_output.baselines.first.unwrap_or(sz.height));
+                first_baseline =
+                    Some(offset_main + layout_output.baselines.first.unwrap_or(sz.height));
             }
             let mut oof = layout_output.oof_candidates.take();
             if !oof.is_empty() {
@@ -520,7 +532,13 @@ where
         } else {
             view.store.clear_slot_cache(SlotId::from_taffy(child));
             culled_count += 1;
-            (Size { width: rc.w, height: rc.h }, Rect::ZERO)
+            (
+                Size {
+                    width: rc.w,
+                    height: rc.h,
+                },
+                Rect::ZERO,
+            )
         };
 
         view.set_unrounded_layout(

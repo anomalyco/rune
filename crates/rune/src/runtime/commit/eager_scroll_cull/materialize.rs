@@ -1,20 +1,25 @@
 //! In-place row materialization & offscreen text release for culled definite-height scroll lists.
 
-use super::{OVERSCAN_VIEWPORTS, subtree_end};
 use super::super::*;
+use super::{OVERSCAN_VIEWPORTS, subtree_end};
 use crate::el::{Flow, Pin};
 
 /// Runs isolated `compute_subtree_layout` on one definite-size row whose interior was deferred,
-/// restoring its authored style afterward while keeping its outer `(x, y, w, h)` intact.
+/// clearing all descendant Taffy caches first so stale font-epoch measurements never survive,
+/// then restoring the row's authored style while keeping its outer `(x, y, w, h)` intact.
 pub(super) fn solve_single_row_subtree(
     taffy: &mut LayoutEngine,
     nodes: &[Node],
     tables: &types::NodeTables,
     text: &mut TextSystem,
     scale: f32,
-    row_idx: usize,
+    row_start: usize,
+    row_end: usize,
 ) {
-    let row_slot = nodes[row_idx].taffy;
+    for n in &nodes[row_start..row_end] {
+        taffy.clear_slot_cache(n.taffy);
+    }
+    let row_slot = nodes[row_start].taffy;
     let bl = taffy.box_layout(row_slot);
     let orig_style = taffy.style(row_slot).clone();
     let mut pinned = orig_style.clone();
@@ -32,7 +37,14 @@ pub(super) fn solve_single_row_subtree(
         height: AvailableSpace::Definite(bl.h),
     };
     text_layout::compute_subtree_layout_with_trailing(
-        taffy, row_slot, room, nodes, tables, text, scale, &[],
+        taffy,
+        row_slot,
+        room,
+        nodes,
+        tables,
+        text,
+        scale,
+        &[],
     );
     taffy.restore_style_after_subtree(row_slot, orig_style);
 }
@@ -67,10 +79,52 @@ fn place_row_descendants(
     }
 }
 
+fn row_matches_reveal(
+    nodes: &[Node],
+    row_start: usize,
+    row_end: usize,
+    scope: Option<&str>,
+    key: &str,
+    highlight: Option<&str>,
+) -> bool {
+    let split_key = key.rsplit_once('/');
+    for n in &nodes[row_start..row_end] {
+        if !super::super::path::in_scope(&n.path, scope) {
+            continue;
+        }
+        if n.named(key) {
+            return true;
+        }
+        if let Some((prefix, tail)) = split_key
+            && (n.named(prefix) || n.named(tail))
+        {
+            return true;
+        }
+        if let Some(spec) = n.text_spec()
+            && !spec.cold.highlights.is_empty()
+            && !n.is_secure()
+        {
+            let h_target = highlight.unwrap_or(key);
+            if spec.cold.highlights.iter().any(|h| {
+                h.key.as_deref().is_some_and(|hk| {
+                    crate::flight::selects_under(h_target, &n.path, hk)
+                        || split_key.is_some_and(|(_, tail)| {
+                            crate::flight::selects_under(tail, &n.path, hk)
+                        })
+                })
+            }) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 impl RuntimeCore {
-    /// Materializes a single deferred row (`row_start..row_end`) in place: solves its interior
-    /// Taffy subtree, places descendants, shapes text, lands frames in `Scene`, and invalidates
-    /// `PaintKeep` epochs so the row paints cleanly on the current frame.
+    /// Materializes a single deferred row (`row_start..row_end`) in place: clears descendant
+    /// Taffy caches, solves its interior subtree, places descendants, shapes text, syncs
+    /// `paint.drawn`, lands frames in `Scene`, and invalidates `PaintKeep` epochs so the row
+    /// paints cleanly on the current frame and exposes exact bounds to `a11y` immediately.
     fn materialize_row_in_place(&mut self, row_start: usize, row_end: usize) {
         let row_id = self.tree.nodes[row_start].id;
         if self.commit.layout.mounted_node_index(row_id.0) != Some(row_start) {
@@ -85,6 +139,7 @@ impl RuntimeCore {
             &mut self.text,
             scale,
             row_start,
+            row_end,
         );
         place_row_descendants(
             &self.commit.layout,
@@ -93,6 +148,30 @@ impl RuntimeCore {
             row_start,
             row_end,
         );
+        let row_target0 = self.tree.nodes[row_start].target;
+        let [rx, ry] = if row_start < self.paint.drawn.len()
+            && (self.paint.drawn[row_start][2] > 0.0 || self.paint.drawn[row_start][3] > 0.0)
+        {
+            [
+                self.paint.drawn[row_start][0],
+                self.paint.drawn[row_start][1],
+            ]
+        } else {
+            let [dx, dy] = scrolled_delta_f64(
+                &self.tree.nodes[..present_len],
+                &self.scroll.scrolls,
+                &self.commit.virtuals,
+                row_start,
+            );
+            [
+                (f64::from(row_target0[0]) + dx) as f32,
+                (f64::from(row_target0[1]) + dy) as f32,
+            ]
+        };
+        if row_start < self.paint.drawn.len() {
+            let rn = &self.tree.nodes[row_start];
+            self.paint.drawn[row_start] = [rx, ry, rn.local.w, rn.local.h];
+        }
         self.tree.nodes[row_start].epoch = crate::runtime::paint_keep::next_epoch();
         self.paint.record_moved([row_id]);
         for j in (row_start + 1)..row_end {
@@ -121,10 +200,83 @@ impl RuntimeCore {
             n.epoch = crate::runtime::paint_keep::next_epoch();
             let nid = n.id;
             let local = n.local;
+            let target = n.target;
+            if j < self.paint.drawn.len() {
+                let dx = target[0] - row_target0[0];
+                let dy = target[1] - row_target0[1];
+                self.paint.drawn[j] = [rx + dx, ry + dy, local.w, local.h];
+            }
             if self.scene.contains(nid) {
                 self.scene.land_frame(nid, local);
             }
             self.paint.record_moved([nid]);
+        }
+    }
+
+    /// Materializes any deferred row containing `key` or `highlight` so `Tx::scroll_into_view`,
+    /// `Tx::scroll_key_to`, and highlight reveals always measure exact target & highlight geometry.
+    pub(in crate::runtime) fn materialize_deferred_for_reveal(
+        &mut self,
+        scope: Option<&str>,
+        key: &str,
+        highlight: Option<&str>,
+    ) {
+        if self.commit.eager_scroll_cull.is_empty() || !self.commit.layout.supports_subtree_layout()
+        {
+            return;
+        }
+        let present_len = self.commit.memo.present_len.min(self.tree.nodes.len());
+        let entries = std::mem::take(&mut self.commit.eager_scroll_cull.viewports);
+        let mut any_materialized = false;
+        let epoch_before = self.text.text_epoch();
+
+        for entry in &entries {
+            if !entry.has_deferred {
+                continue;
+            }
+            let Some(&list_idx) = self
+                .tree
+                .node_index
+                .get(&entry.list_id)
+                .filter(|&&i| i < present_len)
+            else {
+                continue;
+            };
+            let list_end = subtree_end(&self.tree.nodes[..present_len], list_idx);
+            let mut cur = list_idx + 1;
+            while cur < list_end {
+                if self.tree.nodes[cur].parent() != Some(list_idx) {
+                    break;
+                }
+                let row_end = subtree_end(&self.tree.nodes[..present_len], cur);
+                if self.tree.nodes[(cur + 1)..row_end]
+                    .iter()
+                    .any(Node::deferred_offscreen)
+                    && row_matches_reveal(
+                        &self.tree.nodes[..present_len],
+                        cur,
+                        row_end,
+                        scope,
+                        key,
+                        highlight,
+                    )
+                {
+                    self.materialize_row_in_place(cur, row_end);
+                    any_materialized = true;
+                }
+                cur = row_end;
+            }
+        }
+
+        self.commit.eager_scroll_cull.viewports = entries;
+        if any_materialized {
+            self.scene.present();
+            self.text.touch_kept_layouts();
+            self.text.end_commit();
+            if self.text.text_epoch() != epoch_before {
+                self.commit.text_epoch = self.text.text_epoch();
+                self.commit.dirty = true;
+            }
         }
     }
 
@@ -133,8 +285,7 @@ impl RuntimeCore {
     /// and shapes newly-entering rows in place BEFORE paint (zero blank frames!) and releases
     /// `NodeText::layout`s on rows that scrolled far outside the active window.
     pub(in crate::runtime) fn materialize_eager_scroll_culls(&mut self) -> bool {
-        if self.commit.eager_scroll_cull.is_empty()
-            || !self.commit.layout.supports_subtree_layout()
+        if self.commit.eager_scroll_cull.is_empty() || !self.commit.layout.supports_subtree_layout()
         {
             return false;
         }
@@ -205,7 +356,9 @@ impl RuntimeCore {
                         .iter()
                         .any(|n| !n.deferred_offscreen() || n.text_layout().is_some());
                     if has_live_desc {
-                        self.commit.layout.clear_slot_cache(self.tree.nodes[cur].taffy);
+                        for n in &self.tree.nodes[cur..row_end] {
+                            self.commit.layout.clear_slot_cache(n.taffy);
+                        }
                         for n in &mut self.tree.nodes[(cur + 1)..row_end] {
                             n.set_deferred_offscreen(true);
                             if n.text_layout().is_some() {
@@ -245,8 +398,7 @@ impl RuntimeCore {
     /// Forces every deferred offscreen row across all culled eager scroll viewports to
     /// materialize immediately (used when accessibility activates or document-wide selection runs).
     pub(in crate::runtime) fn materialize_all_eager_scroll_culls(&mut self) {
-        if self.commit.eager_scroll_cull.is_empty()
-            || !self.commit.layout.supports_subtree_layout()
+        if self.commit.eager_scroll_cull.is_empty() || !self.commit.layout.supports_subtree_layout()
         {
             return;
         }

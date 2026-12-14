@@ -323,6 +323,7 @@ impl RuntimeCore {
     }
 
     fn try_begin_glide_reveal(&mut self, app: &mut dyn AppDriver, r: &ScrollReveal, released: &[NodeId]) -> bool {
+        self.materialize_deferred_for_reveal(r.scope.as_deref(), &r.key, r.highlight.as_deref());
         let Some(g) = self.resolve_reveal_geometry(r) else { return false };
         if !g.estimated || g.viewport <= 0.0 {
             return false;
@@ -418,6 +419,11 @@ impl RuntimeCore {
         let detached_before = self.scroll.requests.glide_reveal_detached();
         let mut armed = false;
         for _ in 0..2 {
+            self.materialize_deferred_for_reveal(
+                reveal.scope.as_deref(),
+                &reveal.key,
+                reveal.highlight.as_deref(),
+            );
             let Some(g) = self.resolve_reveal_geometry(&reveal) else {
                 self.cancel_glide_reveal_for(id);
                 return armed;
@@ -603,6 +609,7 @@ impl RuntimeCore {
     /// viewport stood before. After the first, it moves only when the row would land somewhere
     /// else.
     fn reveal_row_once(&mut self, app: &mut dyn AppDriver, r: &ScrollReveal, first: bool, instant: bool, full_window: bool, released: &[NodeId]) -> (bool, Option<Was>) {
+        self.materialize_deferred_for_reveal(r.scope.as_deref(), &r.key, r.highlight.as_deref());
         let (scope, key, highlight, center) = (r.scope.as_deref(), r.key.as_str(), r.highlight.as_deref(), r.center);
         let Some(g) = self.resolve_reveal_geometry(r) else { return (false, None) };
         let detach = g.stick && released.contains(&g.id);

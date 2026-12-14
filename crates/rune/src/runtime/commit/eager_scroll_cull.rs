@@ -11,13 +11,18 @@
 //! place BEFORE paint so zero blank frames ever appear, and releases `NodeText::layout`s on rows
 //! that scrolled far out of the active window so live heap stays bounded to visible + overscan.
 
+mod eligibility;
 mod materialize;
 
 use rune_taffy::{MIN_SCROLL_CULL_ROWS, ScrollCullTarget};
-use taffy::style::{CoreStyle, Direction, ExpandedDimension, FlexboxContainerStyle};
+use taffy::style::{CoreStyle, FlexboxContainerStyle};
 
 use super::*;
-use crate::el::{Flow, Pin};
+use crate::el::Flow;
+use eligibility::{
+    PinContext, child_row_style_eligible, inset_all_auto, list_style_eligible,
+    margin_non_neg_no_auto, node_pins_row,
+};
 use materialize::solve_single_row_subtree;
 
 /// Generous overscan in viewport heights above and below the visible scrollport.
@@ -82,6 +87,18 @@ impl EagerScrollCullState {
     }
 
     #[inline]
+    pub(in crate::runtime) fn disabled(&self) -> bool {
+        #[cfg(test)]
+        {
+            self.disable_for_test
+        }
+        #[cfg(not(test))]
+        {
+            false
+        }
+    }
+
+    #[inline]
     pub(in crate::runtime) fn viewports(&self) -> &[EagerCullViewport] {
         &self.viewports
     }
@@ -116,7 +133,11 @@ impl EagerScrollCullState {
     }
 
     /// Drops entries whose viewport or list node left `node_index` after a remount or splice.
-    pub(in crate::runtime) fn prune_for_nodes(&mut self, node_index: &NodeIndex, present_len: usize) {
+    pub(in crate::runtime) fn prune_for_nodes(
+        &mut self,
+        node_index: &NodeIndex,
+        present_len: usize,
+    ) {
         self.viewports.retain(|v| {
             node_index.get(&v.vp_id).is_some_and(|&i| i < present_len)
                 && node_index.get(&v.list_id).is_some_and(|&i| i < present_len)
@@ -151,202 +172,6 @@ impl CullPlan {
     pub(super) fn is_empty(&self) -> bool {
         self.lists.is_empty()
     }
-}
-
-#[inline(always)]
-fn fixed_lp(d: LengthPercentage) -> Option<f32> {
-    let raw = d.into_raw();
-    (raw.tag() == CompactLength::LENGTH_TAG && raw.value().is_finite()).then(|| raw.value())
-}
-
-#[inline(always)]
-fn fixed_or_auto_lpa(v: LengthPercentageAuto) -> Option<Option<f32>> {
-    let raw = v.into_raw();
-    match raw.tag() {
-        CompactLength::AUTO_TAG => Some(None),
-        CompactLength::LENGTH_TAG if raw.value().is_finite() => Some(Some(raw.value())),
-        _ => None,
-    }
-}
-
-#[inline(always)]
-fn rect_lp_all_fixed(r: Rect<LengthPercentage>) -> bool {
-    fixed_lp(r.left).is_some()
-        && fixed_lp(r.right).is_some()
-        && fixed_lp(r.top).is_some()
-        && fixed_lp(r.bottom).is_some()
-}
-
-#[inline(always)]
-fn margin_no_auto(r: Rect<LengthPercentageAuto>) -> bool {
-    !r.left.is_auto() && !r.right.is_auto() && !r.top.is_auto() && !r.bottom.is_auto()
-}
-
-#[inline(always)]
-fn inset_all_auto(r: Rect<LengthPercentageAuto>) -> bool {
-    r.left.is_auto() && r.right.is_auto() && r.top.is_auto() && r.bottom.is_auto()
-}
-
-/// Fast fail-closed style check matching `rune_taffy::flex::cull::try_compute_culled_column_layout`.
-#[inline]
-fn list_style_eligible(st: &CompactStyle) -> bool {
-    st.display() == Display::Flex
-        && st.flex_direction() == FlexDirection::Column
-        && st.flex_wrap() == FlexWrap::NoWrap
-        && st.direction() == Direction::Ltr
-        && st.box_sizing() == BoxSizing::BorderBox
-        && st.aspect_ratio().is_none()
-        && !st.whole_rows_column()
-        && st.scrollbar_width() == 0.0
-        && matches!(
-            st.justify_content().keyword,
-            AlignContentKeyword::Normal
-                | AlignContentKeyword::Stretch
-                | AlignContentKeyword::Start
-                | AlignContentKeyword::FlexStart
-        )
-        && matches!(
-            st.align_content().keyword,
-            AlignContentKeyword::Normal
-                | AlignContentKeyword::Stretch
-                | AlignContentKeyword::Start
-                | AlignContentKeyword::FlexStart
-        )
-        && fixed_lp(st.gap().height).is_some_and(|g| g >= 0.0)
-}
-
-#[inline]
-fn child_row_style_eligible(cs: &CompactStyle, list_align: AlignItems) -> bool {
-    if cs.display() == Display::None
-        || !matches!(cs.position(), Position::Static | Position::Relative)
-        || (cs.position() == Position::Relative && !inset_all_auto(cs.inset()))
-        || cs.box_sizing() != BoxSizing::BorderBox
-        || cs.direction() != Direction::Ltr
-        || cs.aspect_ratio().is_some()
-        || cs.flex_grow() != 0.0
-        || cs.flex_shrink() != 0.0
-        || cs.scrollbar_width() != 0.0
-        || !margin_no_auto(cs.margin())
-        || !rect_lp_all_fixed(cs.padding())
-        || !rect_lp_all_fixed(cs.border())
-    {
-        return false;
-    }
-    let h = match cs.size().height.expand() {
-        ExpandedDimension::Length(v) if v.is_finite() && v >= 0.0 => v,
-        _ => return false,
-    };
-    match cs.flex_basis().expand() {
-        ExpandedDimension::Auto => {}
-        ExpandedDimension::Length(fb) if fb == h => {}
-        _ => return false,
-    }
-    if fixed_or_auto_lpa(cs.min_size().height).is_none_or(|mn| mn.is_some_and(|v| v > h)) {
-        return false;
-    }
-    if fixed_or_auto_lpa(cs.max_size().height).is_none_or(|mx| mx.is_some_and(|v| v < h)) {
-        return false;
-    }
-    let eff_align = match cs.align_self().unwrap_or(list_align).keyword {
-        AlignItemsKeyword::Normal => AlignItemsKeyword::Stretch,
-        kw => kw,
-    };
-    match cs.size().width.expand() {
-        ExpandedDimension::Length(v) => v.is_finite(),
-        ExpandedDimension::Percent(p) => p.is_finite(),
-        ExpandedDimension::Auto => eff_align == AlignItemsKeyword::Stretch,
-        ExpandedDimension::Stretch => true,
-        _ => false,
-    }
-}
-
-/// Whether `node` carries any feature that requires eager layout/shaping even while offscreen
-/// (out-of-flow positioning, overlays, sticky, nested scroll/growth/virtual, text input, live or
-/// animated bindings, layout/visibility observers, secure/redacted/inline/reveal text, focus, or
-/// an active `Cx::layout` read).
-#[inline]
-fn node_pins_row(
-    n: &Node,
-    is_row_root: bool,
-    focused: Option<&str>,
-    layout_reads: &layout_read::LayoutReads,
-) -> bool {
-    if !n.in_flow()
-        || n.vis_flags.raise()
-        || n.virtual_list()
-        || n.virtual_items()
-        || n.is_secure()
-        || n.in_secure()
-        || n.flow() != Flow::Ltr
-        || n.pin() != Pin::Flowing
-    {
-        return true;
-    }
-    if let Some(fp) = focused
-        && (n.path.as_str() == fp
-            || (is_row_root
-                && fp.len() > n.path.len()
-                && fp.starts_with(n.path.as_str())
-                && fp.as_bytes()[n.path.len()] == b'/'))
-    {
-        return true;
-    }
-    if !is_row_root && !layout_reads.is_empty() {
-        let key = n.key.as_deref();
-        let path = n.path.as_str();
-        if layout_reads
-            .iter()
-            .any(|r| r.key == path || key.is_some_and(|k| r.key == k))
-        {
-            return true;
-        }
-    }
-    if let Some(c) = n.cold.get() {
-        if c.scroll.is_some() || c.transition.is_some() {
-            return true;
-        }
-        if let Some(r) = c.rare.get()
-            && (r.input.is_some()
-                || !r.live.is_empty()
-                || r.looping.is_some()
-                || r.matched.is_some()
-                || r.above.is_some()
-                || r.portal.is_some()
-                || r.span_y_of.is_some()
-                || r.sticky.is_some()
-                || r.growth.is_some()
-                || r.aspect_fit.is_some()
-                || r.pixel_aspect.is_some()
-                || r.retained_layer.is_some()
-                || r.native_view.is_some())
-        {
-            return true;
-        }
-    }
-    if !is_row_root
-        && let Some(h) = n.handlers.get()
-        && let Some(r) = h.rare.get()
-        && (r.on_layout.is_some()
-            || r.on_screen_layout.is_some()
-            || r.on_drawn_layout.is_some()
-            || r.on_visible.is_some()
-            || r.on_intersection.is_some()
-            || r.drawn_rect.is_some()
-            || r.reveal_caret.is_some())
-    {
-        return true;
-    }
-    if let Some(spec) = n.text_spec()
-        && (spec.reveal >= 0.0
-            || spec.redacted
-            || spec.by_paragraph(false)
-            || spec.cold.live.is_some()
-            || spec.cold.advance_in.is_some()
-            || text_layout::needs_inline_placement(spec))
-    {
-        return true;
-    }
-    false
 }
 
 #[inline]
@@ -389,6 +214,27 @@ pub(super) fn prepare_cull_plan(
         && nodes.len() >= MIN_SCROLL_CULL_ROWS;
 
     if eligible_globally {
+        let mut external_targets: Vec<&str> = Vec::new();
+        for n in nodes.iter() {
+            if let Some(r) = n.cold.get().and_then(|c| c.rare.get()) {
+                if let Some(a) = r.above.as_ref() {
+                    external_targets.push(a.key.as_str());
+                }
+                if let Some(b) = r.above_boundary.as_deref() {
+                    external_targets.push(b);
+                }
+                if let Some(s) = r.span_y_of.as_deref() {
+                    external_targets.push(s);
+                }
+            }
+        }
+        let pin_ctx = PinContext {
+            focused: m.focused,
+            web_focus: m.defaults.web_focus,
+            layout_reads: &m.layout_reads,
+            external_targets: &external_targets,
+        };
+
         let mut taffy_targets = Vec::new();
         let mut i = 0usize;
         while i < nodes.len() {
@@ -457,7 +303,7 @@ pub(super) fn prepare_cull_plan(
                     && list_style_eligible(cst)
                     && matches!(cst.position(), Position::Static | Position::Relative)
                     && (cst.position() != Position::Relative || inset_all_auto(cst.inset()))
-                    && margin_no_auto(cst.margin());
+                    && margin_non_neg_no_auto(cst.margin());
                 if !wrapper_ok {
                     i += 1;
                     continue;
@@ -470,7 +316,11 @@ pub(super) fn prepare_cull_plan(
                 continue;
             };
 
-            let list_end = if list_idx == i { vp_end } else { subtree_end(nodes, list_idx) };
+            let list_end = if list_idx == i {
+                vp_end
+            } else {
+                subtree_end(nodes, list_idx)
+            };
             let list_align = taffy.style(nodes[list_idx].taffy).align_items();
             let mut rows = Vec::new();
             let mut pinned_children = Vec::new();
@@ -487,10 +337,10 @@ pub(super) fn prepare_cull_plan(
                     break;
                 }
                 let row_ord = rows.len() as u32;
-                let pin = node_pins_row(&nodes[cur], true, m.focused, &m.layout_reads)
+                let pin = node_pins_row(&nodes[cur], true, &pin_ctx)
                     || nodes[(cur + 1)..row_end]
                         .iter()
-                        .any(|d| node_pins_row(d, false, m.focused, &m.layout_reads));
+                        .any(|d| node_pins_row(d, false, &pin_ctx));
                 if pin && row_ord != 0 {
                     pinned_children.push(row_ord);
                 }
@@ -508,7 +358,9 @@ pub(super) fn prepare_cull_plan(
             let vp_id = resolve_node_id(&nodes[i], m.path_ids).unwrap_or(NodeId(0));
             let list_id = resolve_node_id(&nodes[list_idx], m.path_ids).unwrap_or(NodeId(0));
             let vp_spec = nodes[i].scroll.unwrap_or_default();
-            let scroll_st = (vp_id != NodeId(0)).then(|| m.scrolls.get(&vp_id)).flatten();
+            let scroll_st = (vp_id != NodeId(0))
+                .then(|| m.scrolls.get(&vp_id))
+                .flatten();
             let pinned_bottom = vp_spec.stick_bottom && scroll_st.is_none_or(|s| s.pinned());
             let scroll_y = scroll_st.map_or(0.0, |s| s.offset.max(0.0) as f32);
 
@@ -521,14 +373,16 @@ pub(super) fn prepare_cull_plan(
                 })
                 .flatten();
             let needs_dirty = if let Some(p) = prev {
-                p.needs_materialize(scroll_y, p.viewport_h)
+                (scroll_y - p.scroll_y).abs() > 1e-3
+                    || p.needs_materialize(scroll_y, p.viewport_h)
                     || p.pinned_bottom != pinned_bottom
                     || p.pinned_children != pinned_children
             } else {
                 rows.iter().any(|r| {
-                    nodes[(r.start as usize + 1)..(r.end as usize)]
-                        .iter()
-                        .any(Node::deferred_offscreen)
+                    !taffy.has_cached_layout(nodes[r.start as usize].taffy)
+                        || nodes[(r.start as usize + 1)..(r.end as usize)]
+                            .iter()
+                            .any(Node::deferred_offscreen)
                 })
             };
             if needs_dirty && taffy.has_cached_layout(list_slot) {
@@ -579,6 +433,7 @@ pub(super) fn prepare_cull_plan(
                 let end = subtree_end(nodes, list_idx);
                 for n in &mut nodes[list_idx..end] {
                     n.set_deferred_offscreen(false);
+                    taffy.clear_slot_cache(n.taffy);
                 }
                 taffy.mark_dirty_and_ancestors(
                     nodes[list_idx].taffy,
@@ -590,6 +445,7 @@ pub(super) fn prepare_cull_plan(
             for n in nodes.iter_mut() {
                 if n.deferred_offscreen() {
                     n.set_deferred_offscreen(false);
+                    taffy.clear_slot_cache(n.taffy);
                 }
             }
         }
@@ -678,8 +534,8 @@ pub(super) fn mark_deferred_rows(
             continue;
         }
 
-        // Taffy cache hit on `list_slot`: enforce deferral/materialization directly against
-        // cached box layouts so rebuilt nodes never shape 50k offscreen Parley layouts.
+        // Taffy cache hit on `list_slot`: verify every active row actually has solved layout
+        // caches (freshly flattened nodes start with empty flags!) and defer offscreen rows.
         let vp_bl = taffy.box_layout(nodes[pl.vp_idx].taffy);
         let list_bl = taffy.box_layout(nodes[pl.list_idx].taffy);
         let vp_h = vp_bl.h;
@@ -723,15 +579,21 @@ pub(super) fn mark_deferred_rows(
                 in_window || k == 0 || pl.pinned_children.binary_search(&(k as u32)).is_ok();
             nodes[start].set_deferred_offscreen(false);
             if active {
-                if nodes[(start + 1)..end].iter().any(Node::deferred_offscreen) {
-                    solve_single_row_subtree(taffy, nodes, m.tables, text, scale, start);
+                let needs_solve = !taffy.has_cached_layout(nodes[start].taffy)
+                    || nodes[(start + 1)..end]
+                        .iter()
+                        .any(|n| n.deferred_offscreen() || !taffy.has_cached_layout(n.taffy));
+                if needs_solve {
+                    solve_single_row_subtree(taffy, nodes, m.tables, text, scale, start, end);
                 }
                 for n in &mut nodes[(start + 1)..end] {
                     n.set_deferred_offscreen(false);
                 }
             } else {
                 any_deferred = true;
-                taffy.clear_slot_cache(nodes[start].taffy);
+                for n in &nodes[start..end] {
+                    taffy.clear_slot_cache(n.taffy);
+                }
                 for n in &mut nodes[(start + 1)..end] {
                     n.set_deferred_offscreen(true);
                     if n.text_layout().is_some() {
