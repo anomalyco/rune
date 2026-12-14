@@ -95,6 +95,9 @@ where
         first_run = false;
 
         let layout = discover_layout(&cfg.meta.manifest_path)?;
+        // Register watcher BEFORE capturing baseline so edits during startup are never lost.
+        let (rec_roots, top_roots) = layout.watch_roots();
+        let watcher = FileWatcher::from_roots(&rec_roots, &top_roots);
         let sources = layout.source_entries();
         let baseline = scan_sources(&mut cache, &sources).map_err(|err| {
             error_fmt(format_args!("failed to scan project files: {err}"))
@@ -113,8 +116,6 @@ where
         let mut child = ChildGuard::spawn(&mut cmd)
             .map_err(|err| error_fmt(format_args!("failed to invoke cargo run: {err}")))?;
 
-        let (rec_roots, top_roots) = layout.watch_roots();
-        let watcher = FileWatcher::from_roots(&rec_roots, &top_roots);
         let mut waiting_after_error = false;
         let mut retry_scan = false;
 

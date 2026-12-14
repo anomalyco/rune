@@ -1,13 +1,15 @@
-//! Cross-platform native `cdylib` hot-reload loop for `rune dev`.
+//! Cross-platform opt-in native `cdylib` hot-reload loop for `rune dev`.
 //!
-//! Compiles the app crate's `cdylib` library target directly from the workspace with fast
-//! incremental flags (`--profile dev`, `debug = 0`, `codegen-units = 16`) — no private mirror
-//! copy, no full-crate `syn` re-parsing, and no `dx` (`dioxus-cli`) prerequisite on Windows,
-//! macOS, or Linux.
+//! Activated explicitly via `rune dev --cdylib`, `rune dev --mode cdylib`, or
+//! `[package.metadata.rune] hot = "cdylib"` in `Cargo.toml`. Compiles the app crate's `cdylib`
+//! library target directly from the workspace with fast incremental flags (`--profile dev`,
+//! `debug = 0`, `codegen-units = 16`) — no private mirror copy, no full-crate `syn` re-parsing,
+//! and no `dx` (`dioxus-cli`) prerequisite on Windows, macOS, or Linux.
 //!
-//! Each rebuild is shadow-copied into a staging directory as `gen-<N>.{dll,dylib,so}` (keeping
-//! the latest 2 generations) so Windows never encounters DLL/PDB file locks during rebuilds, and
-//! a lightweight loopback notification wakes the running host process immediately.
+//! Each rebuild is shadow-copied into a staging directory as monotonically numbered
+//! `gen-<N>.{dll,dylib,so}` (keeping the latest 2 generations on disk) so Windows never
+//! encounters DLL/PDB file locks during rebuilds, and a lightweight loopback notification wakes
+//! connected host processes without holding the client-list mutex during socket I/O.
 
 use std::fmt;
 use std::fs;
@@ -100,6 +102,25 @@ pub fn parse_shadow_generation(name: &str) -> Option<u64> {
     digits.parse::<u64>().ok()
 }
 
+/// Scans `staging_dir` for any existing `gen-<N>.{dll,dylib,so}` files and returns
+/// `max_existing + 1` (or `1` when none exist), preventing reused staging directories from
+/// colliding with or pruning freshly staged libraries.
+pub fn next_generation_in_dir(staging_dir: &Path) -> u64 {
+    let Ok(entries) = fs::read_dir(staging_dir) else {
+        return 1;
+    };
+    let mut max_existing = 0u64;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if let Some(name) = path.file_name().and_then(|n| n.to_str())
+            && let Some(generation) = parse_shadow_generation(name)
+        {
+            max_existing = max_existing.max(generation);
+        }
+    }
+    max_existing.saturating_add(1)
+}
+
 /// Returns the path where Cargo writes a `cdylib` build output for `lib_name`.
 pub fn built_cdylib_path(
     target_dir: &Path,
@@ -143,8 +164,24 @@ pub fn detect_cdylib_in_manifest_str(toml_text: &str) -> Option<String> {
     (!normalized.is_empty()).then_some(normalized)
 }
 
-/// Detects whether `package` (starting from `manifest_path`) exposes a `cdylib` library target.
-pub fn detect_cdylib_target(manifest_path: &Path, package: &str) -> Option<String> {
+/// Returns `true` when a `Cargo.toml` string explicitly opts into `cdylib` hot reload via
+/// `[package.metadata.rune] hot = "cdylib"`.
+pub fn has_cdylib_opt_in_in_manifest_str(toml_text: &str) -> bool {
+    let Ok(doc) = toml_text.parse::<DocumentMut>() else {
+        return false;
+    };
+    doc.get("package")
+        .and_then(Item::as_table_like)
+        .and_then(|pkg| pkg.get("metadata"))
+        .and_then(Item::as_table_like)
+        .and_then(|meta| meta.get("rune"))
+        .and_then(Item::as_table_like)
+        .and_then(|rune| rune.get("hot"))
+        .and_then(Item::as_str)
+        == Some("cdylib")
+}
+
+fn read_package_manifest_text(manifest_path: &Path, package: &str) -> Option<String> {
     let text = fs::read_to_string(manifest_path).ok()?;
     let doc = text.parse::<DocumentMut>().ok()?;
     let pkg_name = doc
@@ -153,7 +190,7 @@ pub fn detect_cdylib_target(manifest_path: &Path, package: &str) -> Option<Strin
         .and_then(|p| p.get("name"))
         .and_then(Item::as_str);
     if pkg_name == Some(package) {
-        return detect_cdylib_in_manifest_str(&text);
+        return Some(text);
     }
 
     // If `-p <package>` targets a sibling workspace member, look up that member's manifest.
@@ -180,10 +217,23 @@ pub fn detect_cdylib_target(manifest_path: &Path, package: &str) -> Option<Strin
                 .and_then(Item::as_str)
                 == Some(package)
         {
-            return detect_cdylib_in_manifest_str(&member_text);
+            return Some(member_text);
         }
     }
     None
+}
+
+/// Detects whether `package` (starting from `manifest_path`) exposes a `cdylib` library target.
+pub fn detect_cdylib_target(manifest_path: &Path, package: &str) -> Option<String> {
+    let text = read_package_manifest_text(manifest_path, package)?;
+    detect_cdylib_in_manifest_str(&text)
+}
+
+/// Returns `true` when `package` explicitly opts into `cdylib` hot reload in `Cargo.toml` via
+/// `[package.metadata.rune] hot = "cdylib"`.
+pub fn has_cdylib_opt_in(manifest_path: &Path, package: &str) -> bool {
+    read_package_manifest_text(manifest_path, package)
+        .is_some_and(|text| has_cdylib_opt_in_in_manifest_str(&text))
 }
 
 /// Removes stale `gen-<N>.{dll,dylib,so}` shadow copies in `staging_dir`, keeping the newest
@@ -332,7 +382,8 @@ pub fn build_host_run_args(cfg: &ResolvedDevConfig) -> Vec<String> {
 }
 
 struct ControlInner {
-    clients: Mutex<Vec<TcpStream>>,
+    clients: Mutex<Vec<(u64, TcpStream)>>,
+    next_id: AtomicU64,
     closed: AtomicBool,
 }
 
@@ -370,6 +421,7 @@ impl CdylibControl {
         let control_addr = listener.local_addr()?;
         let inner = Arc::new(ControlInner {
             clients: Mutex::new(Vec::new()),
+            next_id: AtomicU64::new(1),
             closed: AtomicBool::new(false),
         });
         let accept_inner = Arc::clone(&inner);
@@ -384,6 +436,7 @@ impl CdylibControl {
                         break;
                     };
                     stream.set_nodelay(true).ok();
+                    let id = accept_inner.next_id.fetch_add(1, Ordering::Relaxed);
                     let rejected = {
                         let Ok(mut guard) = accept_inner.clients.lock() else {
                             continue;
@@ -391,7 +444,7 @@ impl CdylibControl {
                         if accept_inner.closed.load(Ordering::Acquire) {
                             Some(stream)
                         } else {
-                            guard.push(stream);
+                            guard.push((id, stream));
                             None
                         }
                     };
@@ -427,24 +480,43 @@ impl CdylibControl {
             .env("RUNE_HOT", "1");
     }
 
-    /// Pushes `RELOAD <generation> <path>\n` to every connected host process, returning how many
-    /// clients received the message.
+    /// Snapshots connected client sockets out of the mutex before performing blocking TCP writes,
+    /// pushes `RELOAD <generation> <path>\n` to each client, and prunes disconnected clients.
     pub fn notify_reload(&self, generation: u64, staged_path: &Path) -> usize {
         let payload = format!("RELOAD {generation} {}\n", staged_path.display());
-        let Ok(mut guard) = self.inner.clients.lock() else {
-            return 0;
+        let snapshot: Vec<(u64, Option<TcpStream>)> = {
+            let Ok(guard) = self.inner.clients.lock() else {
+                return 0;
+            };
+            guard
+                .iter()
+                .map(|(id, stream)| (*id, stream.try_clone().ok()))
+                .collect()
         };
+
         let mut notified = 0usize;
-        guard.retain_mut(|stream| {
+        let mut dead_ids: Vec<u64> = Vec::new();
+        for (id, maybe_stream) in snapshot {
+            let Some(mut stream) = maybe_stream else {
+                dead_ids.push(id);
+                continue;
+            };
             stream
                 .set_write_timeout(Some(Duration::from_millis(250)))
                 .ok();
             let ok = stream.write_all(payload.as_bytes()).is_ok() && stream.flush().is_ok();
             if ok {
                 notified += 1;
+            } else {
+                dead_ids.push(id);
             }
-            ok
-        });
+        }
+
+        if !dead_ids.is_empty()
+            && let Ok(mut guard) = self.inner.clients.lock()
+        {
+            guard.retain(|(id, _)| !dead_ids.contains(id));
+        }
         notified
     }
 }
@@ -524,8 +596,8 @@ pub fn run_cdylib(cfg: &ResolvedDevConfig, lib_name: &str) -> Result<(), CliErro
     run_cdylib_with_reloader(initial, lib_name, || Ok(cfg.clone()))
 }
 
-/// Runs native `cdylib` hot reload across Windows, macOS, and Linux without `dx`, reloading
-/// config when manifests change.
+/// Runs opt-in native `cdylib` hot reload across Windows, macOS, and Linux without `dx`,
+/// reloading config when manifests change.
 pub fn run_cdylib_with_reloader<F>(
     mut cfg: ResolvedDevConfig,
     lib_name: &str,
@@ -546,7 +618,7 @@ where
     })?;
     let handoff = DevStateHandoff::from_env().ok();
     let mut cache = FileCache::default();
-    let mut generation = 0u64;
+    let mut next_generation = next_generation_in_dir(control.staging_dir());
     let mut first_run = true;
 
     loop {
@@ -568,11 +640,17 @@ where
             .clone()
             .unwrap_or_else(|| default_target_dir_for(&cfg.meta.manifest_path));
         let layout = discover_layout(&cfg.meta.manifest_path)?;
+        // Register the OS file watcher BEFORE capturing the baseline snapshot so edits made
+        // during initial scanning, building, or host startup are never lost.
+        let (rec_roots, top_roots) = layout.watch_roots();
+        let watcher = FileWatcher::from_roots(&rec_roots, &top_roots);
+
         let sources = layout.source_entries();
         let mut baseline = scan_sources(&mut cache, &sources)
             .map_err(|err| error_fmt(format_args!("failed to scan project files: {err}")))?;
 
-        generation += 1;
+        let generation = next_generation;
+        next_generation = next_generation.saturating_add(1);
         if let Err(err) = rebuild_and_stage(&cfg, &target_dir, lib_name, &control, generation) {
             eprintln!("rune dev: initial cdylib build failed: {}", err.message);
         }
@@ -593,8 +671,6 @@ where
         let mut child = ChildGuard::spawn(&mut cmd)
             .map_err(|err| error_fmt(format_args!("failed to invoke cargo run: {err}")))?;
 
-        let (rec_roots, top_roots) = layout.watch_roots();
-        let watcher = FileWatcher::from_roots(&rec_roots, &top_roots);
         let mut waiting_after_error = false;
         let mut retry_scan = false;
 
@@ -645,7 +721,8 @@ where
             }
 
             baseline = current;
-            generation += 1;
+            let generation = next_generation;
+            next_generation = next_generation.saturating_add(1);
             println!(
                 "rune dev: changed {}; rebuilding cdylib gen-{generation}...",
                 ChangedPreview(&changed)

@@ -1,20 +1,84 @@
-//! Type-safe schema-checked view/handler table slot (`HotViewSlot`) for `cdylib` hot reload.
+#![cfg(all(feature = "hot", not(target_arch = "wasm32")))]
+//! Versioned `#[repr(C)]` ABI-checked and panic-contained view/handler slot (`HotViewSlot`) for
+//! `cdylib` hot reload.
 //!
-//! - Same 64-bit `schema_hash`: swaps the view/handler table atomically in-place (`0 ms` state
-//!   migration, keeping window, GPU device, scroll offsets, and springs alive) and calls
-//!   [`Hub::patched`] to invalidate memos and wake the window.
-//! - Changed `schema_hash`: runs `dev_state` `save -> init -> restore` in-memory without tearing
-//!   down the window or GPU device, then calls [`Hub::patched`].
+//! Safety invariants:
+//! - Before resolving or invoking any Rust-ABI view/handler entry point, `HotViewSlot` reads and
+//!   validates an `extern "C"` `#[repr(C)]` [`HotAbiDescriptor`] (`abi_version`, `rustc_abi_hash`,
+//!   `schema_hash`).
+//! - When `schema_hash` changes (incompatible `S` layout), `HotViewSlot` NEVER attempts to
+//!   construct a new `S'` into the host's `S`; it returns [`ReloadOutcome::RestartRequired`] so
+//!   the host persists `DevState` and restarts cleanly.
+//! - Swaps and callback invocations are wrapped in `std::panic::catch_unwind`; replacement tables
+//!   are committed strictly AFTER validation and entry execution succeed.
+//! - Every loaded [`HotLibrary`] is pinned for the process lifetime so closures, vtables, and
+//!   `&'static str`s returned by previous generations can never dangle.
 
-use crate::app::dev_state::DevState;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use super::Hub;
-use super::library::{HotLibrary, HotLibraryError, KEEP_GENERATIONS, take_staged_cdylib};
+use super::library::{HotLibrary, HotLibraryError, take_staged_cdylib};
+
+/// Current ABI version for the `#[repr(C)]` [`HotAbiDescriptor`].
+pub const HOT_ABI_VERSION: u32 = 1;
+
+/// C-ABI descriptor exported by a hot-reloadable `cdylib` under [`super::HOT_DESCRIPTOR_SYMBOL`]
+/// and validated strictly before any Rust-ABI symbol is resolved or called.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HotAbiDescriptor {
+    /// Descriptor layout / protocol version; must equal [`HOT_ABI_VERSION`].
+    pub abi_version: u32,
+    /// Reserved padding (must be `0`).
+    pub reserved: u32,
+    /// Toolchain / crate ABI fingerprint shared by host and `cdylib`.
+    pub rustc_abi_hash: u64,
+    /// 64-bit hash of the app's state schema `S`.
+    pub schema_hash: u64,
+    /// Monotonic reload generation counter.
+    pub generation: u64,
+}
+
+impl HotAbiDescriptor {
+    /// Constructs a descriptor stamped with [`HOT_ABI_VERSION`].
+    pub const fn new(rustc_abi_hash: u64, schema_hash: u64, generation: u64) -> Self {
+        Self {
+            abi_version: HOT_ABI_VERSION,
+            reserved: 0,
+            rustc_abi_hash,
+            schema_hash,
+            generation,
+        }
+    }
+
+    /// Validates `abi_version`, `reserved`, and `rustc_abi_hash` against the running host.
+    pub const fn validate(&self, expected_rustc_abi_hash: u64) -> Result<(), HotAbiMismatch> {
+        if self.abi_version != HOT_ABI_VERSION || self.reserved != 0 {
+            return Err(HotAbiMismatch::UnsupportedAbiVersion {
+                expected: HOT_ABI_VERSION,
+                found: self.abi_version,
+            });
+        }
+        if self.rustc_abi_hash != expected_rustc_abi_hash {
+            return Err(HotAbiMismatch::RustcAbiMismatch {
+                expected: expected_rustc_abi_hash,
+                found: self.rustc_abi_hash,
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Reason a candidate `cdylib` failed [`HotAbiDescriptor`] validation before any Rust symbol ran.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HotAbiMismatch {
+    UnsupportedAbiVersion { expected: u32, found: u32 },
+    RustcAbiMismatch { expected: u64, found: u64 },
+}
 
 /// View and lifecycle hook table exported by a hot-reloadable `cdylib` generation.
 pub struct HotViewTable<S> {
-    /// 64-bit hash of the app's state schema `S`. Matching hashes swap in-place with zero state
-    /// migration; changed hashes trigger `dev_state` save/restore in-memory.
+    /// 64-bit hash of the app's state schema `S`. Must match [`HotAbiDescriptor::schema_hash`].
     pub schema_hash: u64,
     /// Monotonic reload generation counter.
     pub generation: u64,
@@ -24,8 +88,6 @@ pub struct HotViewTable<S> {
     pub poll: Option<fn(&mut S, &mut crate::Tx)>,
     /// Optional keyboard event hook.
     pub on_key: Option<fn(&mut S, crate::KeyEvent, &mut crate::Tx) -> bool>,
-    /// Optional state initializer invoked before `dev_state` restore when `schema_hash` changes.
-    pub init: Option<fn() -> S>,
 }
 
 impl<S> Clone for HotViewTable<S> {
@@ -49,7 +111,6 @@ impl<S> HotViewTable<S> {
             view,
             poll: None,
             on_key: None,
-            init: None,
         }
     }
 
@@ -65,72 +126,67 @@ impl<S> HotViewTable<S> {
         self.on_key = Some(on_key);
         self
     }
-
-    pub const fn with_init(mut self, init: fn() -> S) -> Self {
-        self.init = Some(init);
-        self
-    }
 }
 
-/// Result of swapping a new [`HotViewTable`] into a [`HotViewSlot`].
+/// Result of validating and applying a hot-reloaded view/handler table in [`HotViewSlot`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HotSwapOutcome {
-    /// `schema_hash` matched: swapped the view/handler table atomically in-place (`0 ms` state
-    /// migration) and triggered [`Hub::patched`] to invalidate memos and redraw.
+pub enum ReloadOutcome {
+    /// `abi_version`, `rustc_abi_hash`, and `schema_hash` all matched: committed the new
+    /// view/handler table atomically in-place (`0 ms` state migration) and triggered
+    /// [`Hub::patched`] to clear memos and schedule an immediate redraw.
     InPlace { generation: u64, schema_hash: u64 },
-    /// `schema_hash` changed: ran `dev_state` save -> swap/init -> restore in-memory without
-    /// tearing down the window or GPU device, then triggered [`Hub::patched`].
-    MigratedState {
-        generation: u64,
-        previous_schema: u64,
-        new_schema: u64,
-        saved_bytes: usize,
-    },
-    /// `schema_hash` changed, but no `dev_state` hooks were attached; swapped table (running
-    /// `init` if present) and triggered [`Hub::patched`].
-    SchemaChangedNoMigration {
+    /// State schema hash changed (`previous_schema != new_schema`): the active table was left
+    /// untouched without calling into the new `cdylib`'s Rust entry points. The host should
+    /// persist `DevState` and restart cleanly into the new binary/layout.
+    RestartRequired {
         generation: u64,
         previous_schema: u64,
         new_schema: u64,
     },
+    /// `abi_version` or `rustc_abi_hash` mismatched: the candidate library was rejected before
+    /// any Rust-ABI symbol was resolved or called.
+    AbiMismatch {
+        generation: u64,
+        mismatch: HotAbiMismatch,
+    },
+    /// The descriptor query or table entry panicked; the panic was contained and the previous
+    /// active table remains intact.
+    Panicked { generation: u64 },
 }
 
-/// Type-safe hot-reload slot holding the active [`HotViewTable`], its backing [`HotLibrary`]
-/// generation, optional `dev_state` migration hooks, and the [`Hub`] to wake on swap.
+/// Type-safe, panic-contained hot-reload slot holding the active [`HotViewTable`], its startup
+/// fallback table, lifetime-pinned [`HotLibrary`] handles, and the [`Hub`] to wake on swap.
 pub struct HotViewSlot<S> {
+    rustc_abi_hash: u64,
     table: HotViewTable<S>,
-    active_library: Option<HotLibrary>,
-    retained_libraries: Vec<HotLibrary>,
-    dev_state: Option<DevState<S>>,
+    fallback: HotViewTable<S>,
+    pinned_libraries: Vec<HotLibrary>,
     hub: &'static Hub,
 }
 
 impl<S> HotViewSlot<S> {
     /// Creates a slot wired to the process-wide hot-reload [`Hub`].
-    pub fn new(initial: HotViewTable<S>) -> Self {
-        Self::with_hub(initial, super::hub())
+    pub fn new(rustc_abi_hash: u64, initial: HotViewTable<S>) -> Self {
+        Self::with_hub(rustc_abi_hash, initial, super::hub())
     }
 
     /// Creates a slot wired to an explicit [`Hub`] (used by tests to isolate wake notifications).
-    pub(crate) fn with_hub(initial: HotViewTable<S>, hub: &'static Hub) -> Self {
+    pub(crate) fn with_hub(
+        rustc_abi_hash: u64,
+        initial: HotViewTable<S>,
+        hub: &'static Hub,
+    ) -> Self {
         Self {
+            rustc_abi_hash,
             table: initial,
-            active_library: None,
-            retained_libraries: Vec::new(),
-            dev_state: None,
+            fallback: initial,
+            pinned_libraries: Vec::new(),
             hub,
         }
     }
 
-    /// Attaches in-memory `dev_state` save/restore callbacks used when a reloaded library changes
-    /// its `schema_hash`.
-    pub fn with_dev_state(
-        mut self,
-        save: impl Fn(&S) -> Vec<u8> + 'static,
-        restore: impl Fn(&mut S, Vec<u8>) + 'static,
-    ) -> Self {
-        self.dev_state = Some(DevState::new(save, restore));
-        self
+    pub fn rustc_abi_hash(&self) -> u64 {
+        self.rustc_abi_hash
     }
 
     pub fn schema_hash(&self) -> u64 {
@@ -145,139 +201,195 @@ impl<S> HotViewSlot<S> {
         &self.table
     }
 
+    pub fn pinned_library_count(&self) -> usize {
+        self.pinned_libraries.len()
+    }
+
+    /// Runs the active view builder inside `catch_unwind`; if a hot-reloaded view panics, logs
+    /// and falls back cleanly to the startup view table.
     pub fn view(&self, state: &S, cx: &mut crate::Cx<S>) -> crate::El {
-        (self.table.view)(state, cx)
+        let active = self.table.view;
+        match catch_unwind(AssertUnwindSafe(|| active(state, &mut *cx))) {
+            Ok(el) => el,
+            Err(_) => {
+                eprintln!("rune-hot: reloaded cdylib view panicked; falling back to startup view");
+                (self.fallback.view)(state, cx)
+            }
+        }
     }
 
+    /// Runs the active poll hook inside `catch_unwind`; if a hot-reloaded poll hook panics, logs
+    /// and falls back cleanly to the startup poll hook (when distinct).
     pub fn poll(&self, state: &mut S, tx: &mut crate::Tx) {
-        if let Some(poll) = self.table.poll {
-            poll(state, tx);
+        let Some(poll) = self.table.poll else {
+            return;
+        };
+        if catch_unwind(AssertUnwindSafe(|| poll(&mut *state, &mut *tx))).is_err() {
+            eprintln!("rune-hot: reloaded cdylib poll panicked; falling back to startup poll");
+            if self.table.generation != self.fallback.generation
+                && let Some(fallback_poll) = self.fallback.poll
+            {
+                let _ = catch_unwind(AssertUnwindSafe(|| fallback_poll(&mut *state, &mut *tx)));
+            }
         }
     }
 
+    /// Runs the active key hook inside `catch_unwind`; if a hot-reloaded key hook panics, logs
+    /// and falls back cleanly to the startup key hook (when distinct).
     pub fn on_key(&self, state: &mut S, event: crate::KeyEvent, tx: &mut crate::Tx) -> bool {
-        self.table
-            .on_key
-            .is_some_and(|on_key| on_key(state, event, tx))
-    }
-
-    fn rotate_library(&mut self, next: Option<HotLibrary>) {
-        if let Some(lib) = next {
-            if let Some(previous) = self.active_library.replace(lib) {
-                self.retained_libraries.push(previous);
-                while self.retained_libraries.len() > KEEP_GENERATIONS {
-                    self.retained_libraries.remove(0);
+        let Some(on_key) = self.table.on_key else {
+            return false;
+        };
+        let attempt_event = event.clone();
+        match catch_unwind(AssertUnwindSafe(|| on_key(&mut *state, attempt_event, &mut *tx))) {
+            Ok(handled) => handled,
+            Err(_) => {
+                eprintln!(
+                    "rune-hot: reloaded cdylib on_key panicked; falling back to startup on_key"
+                );
+                if self.table.generation != self.fallback.generation
+                    && let Some(fallback_key) = self.fallback.on_key
+                {
+                    catch_unwind(AssertUnwindSafe(|| fallback_key(&mut *state, event, &mut *tx)))
+                        .unwrap_or(false)
+                } else {
+                    false
                 }
             }
         }
     }
 
-    /// Swaps in `next` using the slot's attached `dev_state` hooks (if any).
-    pub fn swap(
+    /// Transactionally validates `descriptor`, builds the candidate [`HotViewTable`] inside
+    /// `catch_unwind`, and commits it strictly AFTER validation succeeds.
+    ///
+    /// - Matching `abi_version`, `rustc_abi_hash`, and `schema_hash` -> commits new table and
+    ///   calls `hub.patched()`, returning [`ReloadOutcome::InPlace`].
+    /// - Mismatched `abi_version` or `rustc_abi_hash` -> leaves active table untouched and
+    ///   returns [`ReloadOutcome::AbiMismatch`] without calling `build_table`.
+    /// - Changed `schema_hash` -> leaves active table untouched and returns
+    ///   [`ReloadOutcome::RestartRequired`] without calling `build_table`.
+    /// - Panic inside `build_table` -> leaves active table untouched and returns
+    ///   [`ReloadOutcome::Panicked`].
+    pub fn try_swap(
         &mut self,
-        next: HotViewTable<S>,
-        library: Option<HotLibrary>,
-        state: &mut S,
-    ) -> HotSwapOutcome {
-        let dev_state = self.dev_state.take();
-        let outcome = self.swap_with_dev_state(next, library, state, dev_state.as_ref());
-        self.dev_state = dev_state;
-        outcome
-    }
+        descriptor: HotAbiDescriptor,
+        build_table: impl FnOnce() -> HotViewTable<S>,
+    ) -> ReloadOutcome {
+        if let Err(mismatch) = descriptor.validate(self.rustc_abi_hash) {
+            return ReloadOutcome::AbiMismatch {
+                generation: descriptor.generation,
+                mismatch,
+            };
+        }
 
-    /// Swaps in `next` with explicit `dev_state` migration hooks:
-    /// - Matching `schema_hash`: swaps in-place (`0 ms` migration) and calls `hub.patched()`.
-    /// - Changed `schema_hash`: runs `dev_state` save -> swap/init -> restore in-memory and calls
-    ///   `hub.patched()` without tearing down the window or GPU device.
-    pub(crate) fn swap_with_dev_state(
-        &mut self,
-        next: HotViewTable<S>,
-        library: Option<HotLibrary>,
-        state: &mut S,
-        dev_state: Option<&DevState<S>>,
-    ) -> HotSwapOutcome {
         let previous_schema = self.table.schema_hash;
-        let generation = next.generation;
-        let new_schema = next.schema_hash;
+        if descriptor.schema_hash != previous_schema {
+            return ReloadOutcome::RestartRequired {
+                generation: descriptor.generation,
+                previous_schema,
+                new_schema: descriptor.schema_hash,
+            };
+        }
 
-        let outcome = if new_schema == previous_schema {
-            self.table = next;
-            self.rotate_library(library);
-            HotSwapOutcome::InPlace {
-                generation,
-                schema_hash: new_schema,
-            }
-        } else if let Some(ds) = dev_state {
-            let init = next.init;
-            self.table = next;
-            self.rotate_library(library);
-            let saved_bytes = ds.migrate_in_memory(state, |s| {
-                if let Some(init_fn) = init {
-                    *s = init_fn();
-                }
-            });
-            HotSwapOutcome::MigratedState {
-                generation,
-                previous_schema,
-                new_schema,
-                saved_bytes,
-            }
-        } else {
-            let init = next.init;
-            self.table = next;
-            self.rotate_library(library);
-            if let Some(init_fn) = init {
-                *state = init_fn();
-            }
-            HotSwapOutcome::SchemaChangedNoMigration {
-                generation,
-                previous_schema,
-                new_schema,
-            }
+        let Ok(next) = catch_unwind(AssertUnwindSafe(build_table)) else {
+            return ReloadOutcome::Panicked {
+                generation: descriptor.generation,
+            };
         };
 
+        // Belt-and-suspenders check: never publish a table whose schema hash disagrees with the
+        // validated descriptor or the host's live state schema.
+        if next.schema_hash != previous_schema {
+            return ReloadOutcome::RestartRequired {
+                generation: next.generation,
+                previous_schema,
+                new_schema: next.schema_hash,
+            };
+        }
+
+        self.table = next;
         self.hub.patched();
-        outcome
+        ReloadOutcome::InPlace {
+            generation: next.generation,
+            schema_hash: next.schema_hash,
+        }
     }
 
-    /// Loads `entry_symbol` (`fn() -> HotViewTable<S>`) from `library` and swaps it into `self`.
+    /// Pins `library` for the process lifetime, validates its `extern "C"` `#[repr(C)]`
+    /// [`HotAbiDescriptor`] at `descriptor_symbol` FIRST, and only if ABI and `schema_hash` match
+    /// resolves and invokes `entry_symbol` (`fn() -> HotViewTable<S>`) inside `catch_unwind`.
     ///
     /// # Safety
-    /// The `cdylib` must export `entry_symbol` with signature `fn() -> HotViewTable<S>` compiled
-    /// against the same `rune` ABI and toolchain as the host binary.
+    /// - `descriptor_symbol` must export `extern "C" fn() -> HotAbiDescriptor` with matching C
+    ///   ABI layout.
+    /// - When the descriptor validates (`abi_version`, `rustc_abi_hash`, and `schema_hash` match),
+    ///   `entry_symbol` must export `fn() -> HotViewTable<S>` compiled with the matching Rust
+    ///   toolchain and `rune` crate ABI.
     #[allow(unsafe_code)]
     pub unsafe fn reload_library(
         &mut self,
         library: HotLibrary,
+        descriptor_symbol: &str,
         entry_symbol: &str,
-        state: &mut S,
-    ) -> Result<HotSwapOutcome, HotLibraryError> {
-        // SAFETY: caller upholds `entry_symbol` matches `fn() -> HotViewTable<S>` ABI.
-        let entry: fn() -> HotViewTable<S> = unsafe { library.symbol(entry_symbol)? };
-        let next = entry();
-        Ok(self.swap(next, Some(library), state))
+    ) -> Result<ReloadOutcome, HotLibraryError> {
+        let generation = library.generation();
+        // Pin the module handle immediately so even early returns or panics can never `dlclose`
+        // or `FreeLibrary` code that may have run initializers or returned static references.
+        self.pinned_libraries.push(library);
+        let pinned = self
+            .pinned_libraries
+            .last()
+            .expect("just pushed pinned HotLibrary");
+
+        // SAFETY: caller upholds `descriptor_symbol` has `extern "C" fn() -> HotAbiDescriptor` ABI.
+        let descriptor_fn: extern "C" fn() -> HotAbiDescriptor =
+            unsafe { pinned.symbol(descriptor_symbol)? };
+        let Ok(descriptor) = catch_unwind(AssertUnwindSafe(descriptor_fn)) else {
+            return Ok(ReloadOutcome::Panicked { generation });
+        };
+
+        if let Err(mismatch) = descriptor.validate(self.rustc_abi_hash) {
+            return Ok(ReloadOutcome::AbiMismatch {
+                generation: descriptor.generation,
+                mismatch,
+            });
+        }
+        let previous_schema = self.table.schema_hash;
+        if descriptor.schema_hash != previous_schema {
+            return Ok(ReloadOutcome::RestartRequired {
+                generation: descriptor.generation,
+                previous_schema,
+                new_schema: descriptor.schema_hash,
+            });
+        }
+
+        // SAFETY: `abi_version`, `rustc_abi_hash`, and `schema_hash` all matched above; caller
+        // upholds `entry_symbol` exports `fn() -> HotViewTable<S>` with matching Rust ABI.
+        let entry: fn() -> HotViewTable<S> = unsafe { pinned.symbol(entry_symbol)? };
+        Ok(self.try_swap(descriptor, entry))
     }
 
-    /// Polls for a newly staged `cdylib` announced by `rune dev --mode cdylib`, loads it, and
-    /// swaps it into `self`. Returns `None` when no newer generation is pending.
+    /// Polls for a newly staged `cdylib` announced by `rune dev --cdylib`, loads it, and applies
+    /// [`HotViewSlot::reload_library`]. Returns `None` when no newer generation is pending.
     ///
     /// # Safety
-    /// Same ABI invariant as [`HotViewSlot::reload_library`].
+    /// Same safety invariants as [`HotLibrary::load_direct`] and [`HotViewSlot::reload_library`].
     #[allow(unsafe_code)]
     pub unsafe fn poll_staged(
         &mut self,
+        descriptor_symbol: &str,
         entry_symbol: &str,
-        state: &mut S,
-    ) -> Option<Result<HotSwapOutcome, HotLibraryError>> {
+    ) -> Option<Result<ReloadOutcome, HotLibraryError>> {
         let staged = take_staged_cdylib()?;
         if staged.generation <= self.table.generation {
             return None;
         }
-        let lib = match HotLibrary::load_direct(&staged.path, staged.generation) {
+        // SAFETY: forwarded from `poll_staged`'s caller contract.
+        let lib = match unsafe { HotLibrary::load_direct(&staged.path, staged.generation) } {
             Ok(lib) => lib,
             Err(err) => return Some(Err(err)),
         };
-        // SAFETY: forwarded from caller's `poll_staged` contract.
-        Some(unsafe { self.reload_library(lib, entry_symbol, state) })
+        // SAFETY: forwarded from `poll_staged`'s caller contract.
+        Some(unsafe { self.reload_library(lib, descriptor_symbol, entry_symbol) })
     }
 }

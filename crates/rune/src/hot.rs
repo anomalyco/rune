@@ -8,16 +8,22 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
+#[cfg(all(feature = "hot", not(target_arch = "wasm32")))]
 mod library;
+#[cfg(all(feature = "hot", not(target_arch = "wasm32")))]
 mod slot;
 
+#[cfg(all(feature = "hot", not(target_arch = "wasm32")))]
 pub use library::{
-    CDYLIB_CONTROL_ENV, CDYLIB_DIR_ENV, HOT_VIEW_SYMBOL, HotLibrary, HotLibraryError,
-    KEEP_GENERATIONS, StagedCdylib, cdylib_extension, cleanup_stale_generations,
+    CDYLIB_CONTROL_ENV, CDYLIB_DIR_ENV, HOT_DESCRIPTOR_SYMBOL, HOT_VIEW_SYMBOL, HotLibrary,
+    HotLibraryError, KEEP_GENERATIONS, StagedCdylib, cdylib_extension, cleanup_stale_generations,
     latest_staged_cdylib, parse_shadow_generation, shadow_filename, shadow_filename_for,
     take_staged_cdylib,
 };
-pub use slot::{HotSwapOutcome, HotViewSlot, HotViewTable};
+#[cfg(all(feature = "hot", not(target_arch = "wasm32")))]
+pub use slot::{
+    HOT_ABI_VERSION, HotAbiDescriptor, HotAbiMismatch, HotViewSlot, HotViewTable, ReloadOutcome,
+};
 
 use crate::render::{Gpu, OFFSCREEN_FORMAT, OFFSCREEN_FORMAT_LINEAR, Offscreen, Renderer};
 use crate::runtime::{AppDriver, Env, RuntimeCore, Waker};
@@ -208,6 +214,7 @@ fn hub() -> &'static Hub {
 
 #[allow(unsafe_code)]
 fn connect(hub: &'static Hub) {
+    #[cfg(not(target_arch = "wasm32"))]
     if library::connect_cdylib_listener(hub) {
         return;
     }

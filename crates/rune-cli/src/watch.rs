@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -223,8 +224,8 @@ pub const SETTLE_WINDOW: Duration = Duration::from_millis(8);
 /// Maximum time a continuous burst of filesystem events may defer a reload.
 pub const MAX_COALESCE: Duration = Duration::from_millis(60);
 
-/// Fast adaptive poll interval used only when an OS file watcher cannot be registered
-/// (for example when Linux inotify watch limits are exhausted).
+/// Fast adaptive poll interval used when an OS file watcher cannot watch every root or emits a
+/// rescan/overflow error.
 pub const FALLBACK_POLL_INTERVAL: Duration = Duration::from_millis(15);
 
 /// Blocking wait slice used while idle so dev loops can check child process liveness without
@@ -284,25 +285,35 @@ pub fn dedup_watch_roots(roots: &[PathBuf]) -> Vec<PathBuf> {
     kept
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WatchSignal {
+    Event,
+    FallbackToPoll,
+}
+
 enum WatchBackend {
     Notify {
         _watcher: notify::RecommendedWatcher,
-        rx: Receiver<()>,
+        rx: Receiver<WatchSignal>,
     },
     Polling,
 }
 
 /// Event-driven filesystem watcher with an 8 ms write-settle coalesce window and an automatic
-/// 15 ms adaptive polling fallback when OS watch registration fails.
+/// 15 ms polling fallback when any watch root fails to register or the backend reports an error
+/// or rescan condition (`Flag::Rescan` / `EventKind::Other`).
 pub struct FileWatcher {
     backend: WatchBackend,
+    fallback_polling: AtomicBool,
 }
 
 impl FileWatcher {
     /// Starts watching `recursive_roots` recursively and `non_recursive_roots` at top level.
     ///
-    /// Falls back cleanly to [`FALLBACK_POLL_INTERVAL`] polling if the OS watcher cannot be
-    /// initialized or cannot watch all requested roots.
+    /// Callers should construct `FileWatcher` BEFORE capturing the initial baseline snapshot so
+    /// edits arriving during startup are buffered and reconciled immediately. Falls back cleanly
+    /// to [`FALLBACK_POLL_INTERVAL`] polling if the OS watcher cannot be initialized or if any
+    /// existing root fails to register.
     pub fn from_roots(recursive_roots: &[PathBuf], non_recursive_roots: &[PathBuf]) -> Self {
         let recursive = dedup_watch_roots(recursive_roots);
         let non_recursive: Vec<PathBuf> = non_recursive_roots
@@ -312,20 +323,25 @@ impl FileWatcher {
             .collect();
 
         if recursive.is_empty() && non_recursive.is_empty() {
-            return Self {
-                backend: WatchBackend::Polling,
-            };
+            return Self::polling();
         }
 
         let mut all_roots = Vec::with_capacity(recursive.len() + non_recursive.len());
         all_roots.extend(recursive.iter().cloned());
         all_roots.extend(non_recursive.iter().cloned());
 
-        let (tx, rx) = mpsc::channel::<()>();
+        let (tx, rx) = mpsc::channel::<WatchSignal>();
         let filter_roots = all_roots;
         let watcher_res =
             notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
-                let Ok(event) = event else { return };
+                let Ok(event) = event else {
+                    tx.send(WatchSignal::FallbackToPoll).ok();
+                    return;
+                };
+                if event.need_rescan() || event.kind.is_other() {
+                    tx.send(WatchSignal::FallbackToPoll).ok();
+                    return;
+                }
                 if !event.kind.is_modify() && !event.kind.is_create() && !event.kind.is_remove() {
                     return;
                 }
@@ -337,31 +353,36 @@ impl FileWatcher {
                 {
                     return;
                 }
-                tx.send(()).ok();
+                tx.send(WatchSignal::Event).ok();
             });
 
         let Ok(mut watcher) = watcher_res else {
-            return Self {
-                backend: WatchBackend::Polling,
-            };
+            return Self::polling();
         };
 
         let mut watched_any = false;
         for dir in &recursive {
-            if dir.is_dir() && watcher.watch(dir, RecursiveMode::Recursive).is_ok() {
-                watched_any = true;
+            if !dir.is_dir() {
+                continue;
             }
+            if watcher.watch(dir, RecursiveMode::Recursive).is_err() {
+                // Partial watch failure: fall back to polling so no directory goes blind.
+                return Self::polling();
+            }
+            watched_any = true;
         }
         for dir in &non_recursive {
-            if dir.is_dir() && watcher.watch(dir, RecursiveMode::NonRecursive).is_ok() {
-                watched_any = true;
+            if !dir.is_dir() {
+                continue;
             }
+            if watcher.watch(dir, RecursiveMode::NonRecursive).is_err() {
+                return Self::polling();
+            }
+            watched_any = true;
         }
 
         if !watched_any {
-            return Self {
-                backend: WatchBackend::Polling,
-            };
+            return Self::polling();
         }
 
         Self {
@@ -369,20 +390,37 @@ impl FileWatcher {
                 _watcher: watcher,
                 rx,
             },
+            fallback_polling: AtomicBool::new(false),
         }
     }
 
-    /// Returns `true` when backed by an OS event watcher rather than the polling fallback.
+    fn polling() -> Self {
+        Self {
+            backend: WatchBackend::Polling,
+            fallback_polling: AtomicBool::new(true),
+        }
+    }
+
+    /// Returns `true` when backed by a healthy OS event watcher rather than the polling fallback.
     pub fn is_event_driven(&self) -> bool {
         matches!(self.backend, WatchBackend::Notify { .. })
+            && !self.fallback_polling.load(Ordering::Acquire)
     }
 
     /// Waits up to `max_wait` for a filesystem event. When an event arrives, drains subsequent
     /// burst events until [`SETTLE_WINDOW`] of quiet elapses (capped at [`MAX_COALESCE`]).
     pub fn wait_for_change(&self, max_wait: Duration) -> WatchWait {
+        if self.fallback_polling.load(Ordering::Acquire) {
+            std::thread::sleep(max_wait.min(FALLBACK_POLL_INTERVAL));
+            return WatchWait::Changed;
+        }
         match &self.backend {
             WatchBackend::Notify { rx, .. } => match rx.recv_timeout(max_wait) {
-                Ok(()) => {
+                Ok(WatchSignal::FallbackToPoll) => {
+                    self.fallback_polling.store(true, Ordering::Release);
+                    WatchWait::Changed
+                }
+                Ok(WatchSignal::Event) => {
                     let burst_start = monotonic_now();
                     loop {
                         let remaining = MAX_COALESCE.saturating_sub(burst_start.elapsed());
@@ -390,8 +428,14 @@ impl FileWatcher {
                             break;
                         }
                         match rx.recv_timeout(SETTLE_WINDOW.min(remaining)) {
-                            Ok(()) => continue,
-                            Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => {
+                            Ok(WatchSignal::Event) => continue,
+                            Ok(WatchSignal::FallbackToPoll) => {
+                                self.fallback_polling.store(true, Ordering::Release);
+                                break;
+                            }
+                            Err(RecvTimeoutError::Timeout) => break,
+                            Err(RecvTimeoutError::Disconnected) => {
+                                self.fallback_polling.store(true, Ordering::Release);
                                 break;
                             }
                         }
@@ -400,6 +444,7 @@ impl FileWatcher {
                 }
                 Err(RecvTimeoutError::Timeout) => WatchWait::Timeout,
                 Err(RecvTimeoutError::Disconnected) => {
+                    self.fallback_polling.store(true, Ordering::Release);
                     std::thread::sleep(max_wait.min(FALLBACK_POLL_INTERVAL));
                     WatchWait::Changed
                 }
@@ -411,7 +456,6 @@ impl FileWatcher {
         }
     }
 }
-
 #[cfg(test)]
 #[path = "watch_tests.rs"]
 mod tests;

@@ -3,11 +3,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use crate::hot::{Hub, Session};
+use crate::hot::{
+    HOT_ABI_VERSION, HotAbiDescriptor, HotAbiMismatch, HotViewSlot, HotViewTable, Hub,
+    ReloadOutcome, Session,
+};
 use crate::runtime::Env;
-use crate::{Cx, El, col, el};
-
-use crate::hot::{HotSwapOutcome, HotViewSlot, HotViewTable};
+use crate::{Cx, El, Key, KeyEvent, Tx, col, el};
 
 use super::{
     KEEP_GENERATIONS, StagedCdylib, cdylib_extension, cleanup_stale_generations, parse_reload_line,
@@ -78,21 +79,12 @@ fn shadow_filenames_and_stale_generation_cleanup_keep_last_two() {
 #[derive(Debug, PartialEq, Eq)]
 struct DemoState {
     count: u32,
-    label: String,
-    rebuilt_from_init: bool,
-}
-
-impl DemoState {
-    fn init_v2() -> Self {
-        Self {
-            count: 0,
-            label: "v2-default".to_string(),
-            rebuilt_from_init: true,
-        }
-    }
+    fallback_polls: u32,
+    fallback_keys: u32,
 }
 
 static MEMO_BUILDS: AtomicUsize = AtomicUsize::new(0);
+const HOST_ABI: u64 = 0xCAFE_BABE_1234_5678;
 
 fn view_v1(s: &DemoState, _cx: &mut Cx<DemoState>) -> El {
     col().child(crate::memo("card", s.count, || {
@@ -108,81 +100,29 @@ fn view_v2(s: &DemoState, _cx: &mut Cx<DemoState>) -> El {
     }))
 }
 
-#[test]
-fn hot_view_slot_same_schema_swaps_in_place_and_wakes_hub_without_migration() {
-    let hub: &'static Hub = Box::leak(Box::default());
-    let wakes = Arc::new(AtomicU64::new(0));
-    let wakes_clone = Arc::clone(&wakes);
-    let mut session = Session::join(
-        hub,
-        Arc::new(move || {
-            wakes_clone.fetch_add(1, Ordering::Relaxed);
-        }),
-    );
+fn view_panics(_s: &DemoState, _cx: &mut Cx<DemoState>) -> El {
+    panic!("broken hot view")
+}
 
-    let save_calls = Arc::new(AtomicUsize::new(0));
-    let restore_calls = Arc::new(AtomicUsize::new(0));
-    let save_c = Arc::clone(&save_calls);
-    let restore_c = Arc::clone(&restore_calls);
+fn poll_fallback(s: &mut DemoState, _tx: &mut Tx) {
+    s.fallback_polls += 1;
+}
 
-    let mut slot = HotViewSlot::with_hub(HotViewTable::new(0xAAAA_1111, 1, view_v1), hub)
-        .with_dev_state(
-            move |s: &DemoState| {
-                save_c.fetch_add(1, Ordering::Relaxed);
-                format!("{}:{}", s.count, s.label).into_bytes()
-            },
-            move |s: &mut DemoState, bytes| {
-                restore_c.fetch_add(1, Ordering::Relaxed);
-                if let Ok(text) = String::from_utf8(bytes)
-                    && let Some((c, l)) = text.split_once(':')
-                {
-                    s.count = c.parse().unwrap_or(0);
-                    s.label = l.to_string();
-                }
-            },
-        );
+fn poll_panics(_s: &mut DemoState, _tx: &mut Tx) {
+    panic!("broken hot poll")
+}
 
-    let mut state = DemoState {
-        count: 42,
-        label: "live-scroll-preserved".to_string(),
-        rebuilt_from_init: false,
-    };
+fn key_fallback(s: &mut DemoState, _ev: KeyEvent, _tx: &mut Tx) -> bool {
+    s.fallback_keys += 1;
+    true
+}
 
-    assert!(!session.pending());
-    let outcome = slot.swap(
-        HotViewTable::new(0xAAAA_1111, 2, view_v2).with_init(DemoState::init_v2),
-        None,
-        &mut state,
-    );
-
-    assert_eq!(
-        outcome,
-        HotSwapOutcome::InPlace {
-            generation: 2,
-            schema_hash: 0xAAAA_1111,
-        }
-    );
-    assert_eq!(slot.generation(), 2);
-    assert_eq!(slot.schema_hash(), 0xAAAA_1111);
-    assert_eq!(
-        state,
-        DemoState {
-            count: 42,
-            label: "live-scroll-preserved".to_string(),
-            rebuilt_from_init: false,
-        },
-        "same schema hash must preserve live state in-place with zero migration"
-    );
-    assert_eq!(save_calls.load(Ordering::Relaxed), 0);
-    assert_eq!(restore_calls.load(Ordering::Relaxed), 0);
-    assert_eq!(wakes.load(Ordering::Relaxed), 1);
-    assert!(session.pending());
-    assert!(session.changed());
-    assert!(!session.changed());
+fn key_panics(_s: &mut DemoState, _ev: KeyEvent, _tx: &mut Tx) -> bool {
+    panic!("broken hot on_key")
 }
 
 #[test]
-fn hot_view_slot_changed_schema_runs_dev_state_migration_and_wakes_runtime_memos() {
+fn hot_view_slot_same_schema_swaps_in_place_and_wakes_runtime_memos() {
     let hub: &'static Hub = Box::leak(Box::default());
     let wakes = Arc::new(AtomicU64::new(0));
     let wakes_clone = Arc::clone(&wakes);
@@ -193,13 +133,12 @@ fn hot_view_slot_changed_schema_runs_dev_state_migration_and_wakes_runtime_memos
         }),
     );
 
-    // Wire a real Runtime to `hub` so Hub::patched() empties memos and rebuilds on next frame.
     let before_builds = MEMO_BUILDS.load(Ordering::Relaxed);
     let mut rt = crate::Runtime::new(
         DemoState {
-            count: 7,
-            label: "draft".to_string(),
-            rebuilt_from_init: false,
+            count: 42,
+            fallback_polls: 0,
+            fallback_keys: 0,
         },
         view_v1,
         (200.0, 120.0),
@@ -211,83 +150,155 @@ fn hot_view_slot_changed_schema_runs_dev_state_migration_and_wakes_runtime_memos
     let builds_after_first = MEMO_BUILDS.load(Ordering::Relaxed);
     assert!(builds_after_first > before_builds);
 
-    let save_calls = Arc::new(AtomicUsize::new(0));
-    let restore_calls = Arc::new(AtomicUsize::new(0));
-    let save_c = Arc::clone(&save_calls);
-    let restore_c = Arc::clone(&restore_calls);
-
-    let mut slot = HotViewSlot::with_hub(HotViewTable::new(0x1111_0001, 1, view_v1), hub)
-        .with_dev_state(
-            move |s: &DemoState| {
-                save_c.fetch_add(1, Ordering::Relaxed);
-                format!("{}:{}", s.count, s.label).into_bytes()
-            },
-            move |s: &mut DemoState, bytes| {
-                restore_c.fetch_add(1, Ordering::Relaxed);
-                if let Ok(text) = String::from_utf8(bytes)
-                    && let Some((c, l)) = text.split_once(':')
-                {
-                    s.count = c.parse().unwrap_or(0);
-                    s.label = l.to_string();
-                }
-            },
-        );
-
-    let outcome = slot.swap(
-        HotViewTable::new(0x2222_0002, 2, view_v2).with_init(DemoState::init_v2),
-        None,
-        &mut rt.state,
-    );
+    let mut slot = HotViewSlot::with_hub(HOST_ABI, HotViewTable::new(0xAAAA_1111, 1, view_v1), hub);
+    let desc = HotAbiDescriptor::new(HOST_ABI, 0xAAAA_1111, 2);
+    let outcome = slot.try_swap(desc, || HotViewTable::new(0xAAAA_1111, 2, view_v2));
 
     assert_eq!(
         outcome,
-        HotSwapOutcome::MigratedState {
+        ReloadOutcome::InPlace {
             generation: 2,
-            previous_schema: 0x1111_0001,
-            new_schema: 0x2222_0002,
-            saved_bytes: "7:draft".len(),
+            schema_hash: 0xAAAA_1111,
         }
     );
-    assert_eq!(save_calls.load(Ordering::Relaxed), 1);
-    assert_eq!(restore_calls.load(Ordering::Relaxed), 1);
-    assert!(
-        rt.state.rebuilt_from_init,
-        "schema change must initialize fresh state before running dev_state restore"
-    );
-    assert_eq!(rt.state.count, 7);
-    assert_eq!(rt.state.label, "draft");
+    assert_eq!(slot.generation(), 2);
+    assert_eq!(slot.schema_hash(), 0xAAAA_1111);
     assert_eq!(wakes.load(Ordering::Relaxed), 1);
 
-    // Next frame observes Hub::patched(), empties memo cache, and re-runs memoized view!
+    // Next frame observes Hub::patched(), clears memos, and rebuilds without touching live state.
     rt.frame(0.0);
+    assert_eq!(rt.state.count, 42);
     assert!(
         MEMO_BUILDS.load(Ordering::Relaxed) > builds_after_first,
         "Hub::patched() must empty memos so the next frame rebuilds"
     );
+}
 
-    // Without dev_state attached, schema change still swaps, runs init, and wakes Hub.
-    let mut plain_slot = HotViewSlot::with_hub(HotViewTable::new(10, 1, view_v1), hub);
-    let mut state = DemoState {
-        count: 99,
-        label: "old".to_string(),
-        rebuilt_from_init: false,
-    };
-    let no_mig = plain_slot.swap(
-        HotViewTable::new(20, 2, view_v2).with_init(DemoState::init_v2),
-        None,
-        &mut state,
+#[test]
+fn hot_view_slot_rejects_abi_and_schema_mismatches_before_calling_entry() {
+    let hub: &'static Hub = Box::leak(Box::default());
+    let wakes = Arc::new(AtomicU64::new(0));
+    let wakes_clone = Arc::clone(&wakes);
+    let _session = Session::join(
+        hub,
+        Arc::new(move || {
+            wakes_clone.fetch_add(1, Ordering::Relaxed);
+        }),
     );
+
+    let mut slot = HotViewSlot::with_hub(HOST_ABI, HotViewTable::new(0x1111_0001, 1, view_v1), hub);
+    let entry_calls = Arc::new(AtomicUsize::new(0));
+
+    // Wrong ABI version: entry must NOT be invoked and active table stays at gen 1.
+    let mut bad_ver = HotAbiDescriptor::new(HOST_ABI, 0x1111_0001, 2);
+    bad_ver.abi_version = HOT_ABI_VERSION + 1;
+    let c = Arc::clone(&entry_calls);
     assert_eq!(
-        no_mig,
-        HotSwapOutcome::SchemaChangedNoMigration {
+        slot.try_swap(bad_ver, move || {
+            c.fetch_add(1, Ordering::Relaxed);
+            HotViewTable::new(0x1111_0001, 2, view_v2)
+        }),
+        ReloadOutcome::AbiMismatch {
             generation: 2,
-            previous_schema: 10,
-            new_schema: 20,
+            mismatch: HotAbiMismatch::UnsupportedAbiVersion {
+                expected: HOT_ABI_VERSION,
+                found: HOT_ABI_VERSION + 1,
+            },
         }
     );
-    assert!(state.rebuilt_from_init);
-    assert_eq!(state.count, 0);
-    assert_eq!(wakes.load(Ordering::Relaxed), 2);
+    assert_eq!(entry_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(slot.generation(), 1);
+    assert_eq!(wakes.load(Ordering::Relaxed), 0);
+
+    // Wrong rustc ABI hash: rejected before calling entry.
+    let bad_abi = HotAbiDescriptor::new(HOST_ABI ^ 1, 0x1111_0001, 3);
+    let c = Arc::clone(&entry_calls);
+    assert_eq!(
+        slot.try_swap(bad_abi, move || {
+            c.fetch_add(1, Ordering::Relaxed);
+            HotViewTable::new(0x1111_0001, 3, view_v2)
+        }),
+        ReloadOutcome::AbiMismatch {
+            generation: 3,
+            mismatch: HotAbiMismatch::RustcAbiMismatch {
+                expected: HOST_ABI,
+                found: HOST_ABI ^ 1,
+            },
+        }
+    );
+    assert_eq!(entry_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(slot.generation(), 1);
+
+    // Changed schema_hash: returns RestartRequired without calling entry or casting S'.
+    let changed_schema = HotAbiDescriptor::new(HOST_ABI, 0x2222_0002, 4);
+    let c = Arc::clone(&entry_calls);
+    assert_eq!(
+        slot.try_swap(changed_schema, move || {
+            c.fetch_add(1, Ordering::Relaxed);
+            HotViewTable::new(0x2222_0002, 4, view_v2)
+        }),
+        ReloadOutcome::RestartRequired {
+            generation: 4,
+            previous_schema: 0x1111_0001,
+            new_schema: 0x2222_0002,
+        }
+    );
+    assert_eq!(entry_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(slot.generation(), 1);
+    assert_eq!(slot.schema_hash(), 0x1111_0001);
+    assert_eq!(wakes.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn hot_view_slot_contains_panics_during_swap_and_callbacks() {
+    let hub: &'static Hub = Box::leak(Box::default());
+    let initial = HotViewTable::new(0x5555, 1, view_v1)
+        .with_poll(poll_fallback)
+        .with_on_key(key_fallback);
+    let mut slot = HotViewSlot::with_hub(HOST_ABI, initial, hub);
+
+    // Panic inside entry builder is contained and never publishes an unvalidated table.
+    let desc = HotAbiDescriptor::new(HOST_ABI, 0x5555, 2);
+    let panicked = slot.try_swap(desc, || -> HotViewTable<DemoState> {
+        panic!("entry failed");
+    });
+    assert_eq!(panicked, ReloadOutcome::Panicked { generation: 2 });
+    assert_eq!(slot.generation(), 1);
+
+    // Swap in a table whose view/poll/on_key callbacks panic; slot falls back cleanly.
+    let desc3 = HotAbiDescriptor::new(HOST_ABI, 0x5555, 3);
+    let swapped = slot.try_swap(desc3, || {
+        HotViewTable::new(0x5555, 3, view_panics)
+            .with_poll(poll_panics)
+            .with_on_key(key_panics)
+    });
+    assert_eq!(
+        swapped,
+        ReloadOutcome::InPlace {
+            generation: 3,
+            schema_hash: 0x5555,
+        }
+    );
+
+    let mut state = DemoState {
+        count: 3,
+        fallback_polls: 0,
+        fallback_keys: 0,
+    };
+    let mut tx = Tx::default();
+    slot.poll(&mut state, &mut tx);
+    assert_eq!(state.fallback_polls, 1);
+
+    let handled = slot.on_key(
+        &mut state,
+        KeyEvent {
+            key: Key::Function(5),
+            mods: Default::default(),
+        },
+        &mut tx,
+    );
+    assert!(handled);
+    assert_eq!(state.fallback_keys, 1);
 }
 
 #[test]

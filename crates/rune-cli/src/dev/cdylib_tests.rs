@@ -12,8 +12,8 @@ use crate::config::{CrateMeta, FileDevConfig, ResolvedDevConfig};
 use super::{
     CdylibControl, KEEP_GENERATIONS, build_cdylib_cargo_args, build_host_run_args,
     built_cdylib_path, cleanup_stale_generations, detect_cdylib_in_manifest_str,
-    detect_cdylib_target, dylib_prefix_and_ext, parse_shadow_generation, shadow_filename,
-    stage_shadow_copy,
+    detect_cdylib_target, dylib_prefix_and_ext, has_cdylib_opt_in_in_manifest_str,
+    next_generation_in_dir, parse_shadow_generation, shadow_filename, stage_shadow_copy,
 };
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -273,4 +273,45 @@ fn cdylib_control_broadcasts_reload_lines_and_cleans_owned_staging_dir() {
 
     drop(control);
     assert!(!staging.exists(), "owned staging dir must be removed on drop");
+}
+
+#[test]
+fn manifest_opt_in_and_monotonic_generation_numbering_prevent_stale_collisions() {
+    let opted_in = r#"
+[package]
+name = "demo"
+
+[lib]
+crate-type = ["cdylib"]
+
+[package.metadata.rune]
+hot = "cdylib"
+"#;
+    assert!(has_cdylib_opt_in_in_manifest_str(opted_in));
+
+    let dual_target = r#"
+[package]
+name = "kit-gallery"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+"#;
+    assert!(!has_cdylib_opt_in_in_manifest_str(dual_target));
+
+    let tmp = TempDir::new("monotonic-gen");
+    let staging = tmp.path().join("staging");
+    assert_eq!(next_generation_in_dir(&staging), 1);
+
+    fs::create_dir_all(&staging).unwrap();
+    fs::write(staging.join("gen-4.dll"), b"old4").unwrap();
+    fs::write(staging.join("gen-5.dll"), b"old5").unwrap();
+    assert_eq!(next_generation_in_dir(&staging), 6);
+
+    let built = tmp.path().join("demo.dll");
+    fs::write(&built, b"new6").unwrap();
+    let staged = stage_shadow_copy(&built, &staging, next_generation_in_dir(&staging), "dll").unwrap();
+    assert_eq!(staged, staging.join("gen-6.dll"));
+    assert!(!staging.join("gen-4.dll").exists());
+    assert!(staging.join("gen-5.dll").exists());
+    assert!(staging.join("gen-6.dll").exists());
 }

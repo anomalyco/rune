@@ -443,6 +443,9 @@ where
         ensure_workspace_lockfile(&cfg.meta.manifest_path, &cfg.meta.workspace_root)?;
 
         let layout = discover_layout(&cfg.meta.manifest_path)?;
+        // Register watcher BEFORE capturing baseline so edits during startup are never lost.
+        let (rec_roots, top_roots) = layout.watch_roots();
+        let watcher = FileWatcher::from_roots(&rec_roots, &top_roots);
         let sources = layout.source_entries();
         let mut baseline = scan_sources(&mut cache, &sources).map_err(|err| {
             CliError::new(format!("failed to scan project files: {err}"))
@@ -487,8 +490,6 @@ where
             ))
         })?;
 
-        let (rec_roots, top_roots) = layout.watch_roots();
-        let watcher = FileWatcher::from_roots(&rec_roots, &top_roots);
         let mut last_syntax_notice: Option<String> = None;
         let mut retry_scan = false;
 
