@@ -353,12 +353,7 @@ pub(super) fn render_window_frame(
                 loop_check_on: rt.loop_check_on(),
                 dirty_images_none: rt.images.dirty_images().is_none(),
                 surfaces_empty: rt.surfaces.is_empty(),
-                effects_empty: rt.element_shaders().is_empty()
-                    && rt.layer_masks().is_empty()
-                    && rt.layer_motion_blurs().is_empty()
-                    && rt.layer_scroll_fade_blurs().is_empty()
-                    && rt.layer_drop_shadows().is_empty()
-                    && rt.backdrop_filters().is_empty(),
+                effects_empty: has_no_effects(rt),
                 has_gpu_timer: renderer.has_gpu_timer(),
                 extra_layer_passes: renderer.layer_stats().extra_passes,
             };
@@ -477,6 +472,18 @@ pub(super) fn render_window_frame(
 
 mod submit;
 pub(super) use submit::submit_and_present_window;
+
+/// Whether the frame carries no element shaders, layer masks/blurs/shadows, or backdrop filters.
+#[cfg(not(target_arch = "wasm32"))]
+#[inline]
+pub(super) fn has_no_effects(rt: &crate::runtime::RuntimeCore) -> bool {
+    rt.element_shaders().is_empty()
+        && rt.layer_masks().is_empty()
+        && rt.layer_motion_blurs().is_empty()
+        && rt.layer_scroll_fade_blurs().is_empty()
+        && rt.layer_drop_shadows().is_empty()
+        && rt.backdrop_filters().is_empty()
+}
 
 /// Fail-closed pre-lock soundness gate for the empty-damage unchanged-instances cached blit path.
 #[cfg(not(target_arch = "wasm32"))]
