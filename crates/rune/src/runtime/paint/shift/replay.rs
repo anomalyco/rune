@@ -50,7 +50,14 @@ pub(in crate::runtime::paint::keep) fn remap_kept_inh_cold_one(
 /// count from the previous frame, applying `plan`'s translation when scroll-shifting.
 pub(in crate::runtime::paint::keep) fn copy_kept_visible(rt: &mut RuntimeCore, r: PaintRec, b: KeepBases, glyph_count: &mut usize, plan: Option<&ShiftPlan>) {
     copy_prev_slices(rt, r, b[0], b[1], plan.map(|p| [p.ddx, p.ddy]));
-    if let Some(plan) = plan { layers::shift_instances(&mut rt.instances[b[0]..], plan); }
+    if let Some(plan) = plan {
+        layers::shift_instances(&mut rt.instances[b[0]..], plan);
+        if plan.edge_clipped {
+            for q in &mut rt.instances[b[0]..] {
+                q.clip = intersect(q.clip, plan.outer_paint_clip);
+            }
+        }
+    }
     let k = &mut rt.paint.keep;
     let r_pages = r.pages(&k.prev_rec_extras);
     if r_pages[1] > r_pages[0] {

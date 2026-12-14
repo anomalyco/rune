@@ -2,43 +2,27 @@
 
 use super::*;
 
-/// Rejects a `ScrollBlit` whose redraw strip area is not strictly smaller than `InlineArea::Rects`
-/// (e.g., when a static opaque overlay already narrows partial damage more tightly than scrolling).
 #[cfg(not(target_arch = "wasm32"))]
-#[inline]
-fn scroll_beats_area(now: &InlineArea, sp: &scroll::ScrollPlan, size: (u32, u32)) -> bool {
-    if !scroll::prefer_scroll_over_area(now, sp, size) {
-        return false;
-    }
-    match now {
-        InlineArea::All | InlineArea::Many => true,
-        InlineArea::Rects(existing) => {
-            let existing_area: u64 = existing.iter().map(|&r| area_u64(r)).sum();
-            let sp_dirty_area: u64 = sp
-                .draw
-                .iter()
-                .map(|&[_, _, w, h]| u64::from(w).saturating_mul(u64::from(h)))
-                .sum();
-            sp_dirty_area < existing_area
-        }
-    }
-}
+mod continuity;
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) use continuity::ScrollContinuity;
 
-#[cfg(not(target_arch = "wasm32"))]
-fn collect_scroll_image_damage(
+/// Resolves [`images::collect_image_damage`] at most once per `plan_inline_inner` call.
+#[inline]
+fn cached_image_damage<'a>(
+    cache: &'a mut Option<images::ImageDamage>,
     instances: &[Instance],
     dirty_images: &[DirtyAtlasRect],
     size: (u32, u32),
     clip_stack: &mut Vec<[u32; 4]>,
-) -> Option<(Vec<[u32; 4]>, Option<usize>)> {
-    if dirty_images.is_empty() {
-        return Some((Vec::new(), None));
-    }
-    match images::collect_image_damage(instances, dirty_images, size, clip_stack) {
-        images::ImageDamage::Whole => None,
-        images::ImageDamage::None => Some((Vec::new(), None)),
-        images::ImageDamage::Rects { rects, first_idx } => Some((rects, Some(first_idx))),
-    }
+) -> &'a images::ImageDamage {
+    cache.get_or_insert_with(|| {
+        if dirty_images.is_empty() {
+            images::ImageDamage::None
+        } else {
+            images::collect_image_damage(instances, dirty_images, size, clip_stack)
+        }
+    })
 }
 
 impl Damage {
@@ -497,6 +481,8 @@ impl Damage {
             self.synthetic_present = false;
         }
         if size.0 == 0 || size.1 == 0 {
+            #[cfg(not(target_arch = "wasm32"))]
+            self.scroll_continuity.clear();
             self.shape = None;
             return InlineImagePlan {
                 plan: InlinePlan::All("empty"),
@@ -521,11 +507,16 @@ impl Damage {
         let mut scroll_plan = None;
         #[cfg(target_arch = "wasm32")]
         let _ = (allow_scroll, scrolling_hint);
+        let same_surface = prev_shape.is_some_and(|s| s.size == size && s.clear == clear && s.swap == swap);
+        #[cfg(not(target_arch = "wasm32"))]
+        if prev.is_none() || !same_surface {
+            self.scroll_continuity.clear();
+        }
         let (now, why) = match (
             in_place && !whole_frames,
             crate::render::supports_clear(clear),
             prev,
-            prev_shape.is_some_and(|s| s.size == size && s.clear == clear && s.swap == swap),
+            same_surface,
             prev_shape.is_some_and(|s| s.fade_stops == fade_bits),
             prev_shape.is_some_and(|s| s.atlas_resets == atlas.resets),
             !glyph_refill,
@@ -545,59 +536,59 @@ impl Damage {
             (_, _, _, _, _, false, _) => (InlineArea::All, "glyph atlas reset"),
             (_, _, _, _, _, _, false) => (InlineArea::All, "glyph atlas fill"),
             (_, _, Some(last), _, _, _, _) => {
+                let mut image_damage_cache: Option<images::ImageDamage> = None;
+                #[cfg(not(target_arch = "wasm32"))]
+                let active_scroll = self.scroll_continuity.peek(swap, size);
+                #[cfg(not(target_arch = "wasm32"))]
+                let effective_scrolling_hint = scrolling_hint || active_scroll.is_some();
+                #[cfg(not(target_arch = "wasm32"))]
+                let prev_delta = active_scroll.and_then(|h| h.last_delta);
                 #[cfg(not(target_arch = "wasm32"))]
                 let mut preplanned_scroll: Option<(scroll::ScrollPlan, Option<usize>)> = None;
                 #[cfg(not(target_arch = "wasm32"))]
+                if allow_scroll
+                    && surface_rects.is_empty()
+                    && !(atlas.dirty_rows && atlas.rasterized == prev_rasterized)
                 {
-                    let inplace_atlas = atlas.dirty_rows && atlas.rasterized == prev_rasterized;
-                    if allow_scroll && surface_rects.is_empty() && !inplace_atlas {
-                        let (start, end) = trim::trim_common_edges(last, instances, skip_prefix);
-                        if last.len() - start - end >= 64
-                            && instances.len() - start - end >= 64
-                            && let Some((hdx, hdy)) =
-                                scroll::detect_fast_scroll_delta(last, instances, start, end, size)
-                            && let Some((extra_dirty, img_first_idx)) = collect_scroll_image_damage(
-                                instances, dirty_images, size, &mut self.scratch.clip_stack,
-                            )
-                            && let Some(sp) = scroll::plan_scroll_hinted(
-                                last, instances, start, end, hdx, hdy, size, &extra_dirty, &mut self.scroll,
-                            )
-                        {
-                            let suffix_occluded = if end > 0 {
-                                occlude::collect_suffix_occluders(
-                                    last, instances, start, end, size,
-                                    &mut self.scratch.suffix_occluders,
-                                );
-                                !self.scratch.suffix_occluders.is_empty()
-                            } else {
-                                false
-                            };
-                            if !suffix_occluded
-                                && scroll::should_fast_accept_scroll(
-                                    &sp,
-                                    &instances[start..instances.len() - end],
-                                    hdx,
-                                    hdy,
-                                    size,
-                                    scrolling_hint,
-                                )
-                            {
-                                if img_first_idx.is_some() {
-                                    first_dirty_image = img_first_idx;
-                                }
-                                self.seen = Some([
-                                    sp.blit.dst_x, sp.blit.dst_y,
-                                    sp.blit.dst_x + sp.blit.width, sp.blit.dst_y + sp.blit.height,
-                                ]);
-                                self.shape = Some(shape);
-                                self.atlas_rasterized = atlas.rasterized;
-                                return InlineImagePlan {
-                                    plan: InlinePlan::ScrollBlit { blit: sp.blit, draw: sp.draw, present: sp.present },
-                                    first_dirty_image,
-                                };
+                    match continuity::try_preplan_scroll(
+                        last,
+                        instances,
+                        dirty_images,
+                        size,
+                        skip_prefix,
+                        prev_delta,
+                        effective_scrolling_hint,
+                        &mut image_damage_cache,
+                        &mut self.scratch.clip_stack,
+                        &mut self.scratch.suffix_occluders,
+                        &mut self.scroll,
+                    ) {
+                        continuity::PreplanScroll::FastAccept(sp, img_first_idx) => {
+                            if img_first_idx.is_some() {
+                                first_dirty_image = img_first_idx;
                             }
+                            self.scroll_continuity.note_scroll(swap, size, sp.blit.delta());
+                            self.seen = Some([
+                                sp.blit.dst_x,
+                                sp.blit.dst_y,
+                                sp.blit.dst_x + sp.blit.width,
+                                sp.blit.dst_y + sp.blit.height,
+                            ]);
+                            self.shape = Some(shape);
+                            self.atlas_rasterized = atlas.rasterized;
+                            return InlineImagePlan {
+                                plan: InlinePlan::ScrollBlit {
+                                    blit: sp.blit,
+                                    draw: sp.draw,
+                                    present: sp.present,
+                                },
+                                first_dirty_image,
+                            };
+                        }
+                        continuity::PreplanScroll::Deferred(sp, img_first_idx) => {
                             preplanned_scroll = Some((sp, img_first_idx));
                         }
+                        continuity::PreplanScroll::None => {}
                     }
                 }
                 let (now, why, mut seen) = classify_changed_from_inline(
@@ -612,7 +603,8 @@ impl Damage {
                 );
                 let (now, why) = match now {
                     InlineArea::Rects(existing) if !dirty_images.is_empty() => {
-                        match images::collect_image_damage(
+                        match cached_image_damage(
+                            &mut image_damage_cache,
                             instances,
                             dirty_images,
                             size,
@@ -624,10 +616,10 @@ impl Damage {
                             }
                             images::ImageDamage::None => (InlineArea::Rects(existing), why),
                             images::ImageDamage::Rects { rects, first_idx } => {
-                                first_dirty_image = Some(first_idx);
+                                first_dirty_image = Some(*first_idx);
                                 let (merged, merged_why) = images::merge_image_rects(
                                     existing.to_vec(),
-                                    rects,
+                                    rects.clone(),
                                     size,
                                     &mut seen,
                                     most_pct,
@@ -657,46 +649,36 @@ impl Damage {
                     other => (other, why),
                 };
                 #[cfg(not(target_arch = "wasm32"))]
+                if allow_scroll
+                    && scroll::worth_trying_scroll(&now, size)
+                    && surface_rects.is_empty()
+                    && !(atlas.dirty_rows && atlas.rasterized == prev_rasterized)
+                    && why != "glyph atlas"
+                    && why != "image"
+                    && let Some((sp, img_first_idx)) = continuity::try_postplan_scroll(
+                        preplanned_scroll.take(),
+                        &now,
+                        last,
+                        instances,
+                        dirty_images,
+                        size,
+                        skip_prefix,
+                        prev_delta,
+                        &mut image_damage_cache,
+                        &mut self.scratch.clip_stack,
+                        &mut self.scroll,
+                    )
                 {
-                    let inplace_atlas = atlas.dirty_rows && atlas.rasterized == prev_rasterized;
-                    if allow_scroll
-                        && scroll::worth_trying_scroll(&now, size)
-                        && surface_rects.is_empty()
-                        && !inplace_atlas
-                        && why != "glyph atlas"
-                        && why != "image"
-                    {
-                        if let Some((sp, img_first_idx)) = preplanned_scroll.take() {
-                            if scroll_beats_area(&now, &sp, size) {
-                                if img_first_idx.is_some() {
-                                    first_dirty_image = img_first_idx;
-                                }
-                                seen = Some([
-                                    sp.blit.dst_x,
-                                    sp.blit.dst_y,
-                                    sp.blit.dst_x + sp.blit.width,
-                                    sp.blit.dst_y + sp.blit.height,
-                                ]);
-                                scroll_plan = Some(sp);
-                            }
-                        } else if let Some((extra_dirty, img_first_idx)) = collect_scroll_image_damage(
-                            instances, dirty_images, size, &mut self.scratch.clip_stack,
-                        )
-                            && let Some(sp) = scroll::plan_scroll(
-                                last, instances, size, &extra_dirty, skip_prefix, None, &mut self.scroll,
-                            )
-                            && scroll_beats_area(&now, &sp, size)
-                        {
-                            if img_first_idx.is_some() {
-                                first_dirty_image = img_first_idx;
-                            }
-                            seen = Some([
-                                sp.blit.dst_x, sp.blit.dst_y,
-                                sp.blit.dst_x + sp.blit.width, sp.blit.dst_y + sp.blit.height,
-                            ]);
-                            scroll_plan = Some(sp);
-                        }
+                    if img_first_idx.is_some() {
+                        first_dirty_image = img_first_idx;
                     }
+                    seen = Some([
+                        sp.blit.dst_x,
+                        sp.blit.dst_y,
+                        sp.blit.dst_x + sp.blit.width,
+                        sp.blit.dst_y + sp.blit.height,
+                    ]);
+                    scroll_plan = Some(sp);
                 }
                 self.seen = seen;
                 (now, why)
@@ -705,11 +687,27 @@ impl Damage {
         #[cfg(not(target_arch = "wasm32"))]
         if scroll_plan.is_none() {
             self.scroll.note_unused();
+            match now {
+                // Whole-frame redraws (tab/content switch, whole-image invalidation, full reset)
+                // invalidate prior scroll continuity immediately.
+                InlineArea::All | InlineArea::Many => self.scroll_continuity.clear(),
+                // Settled stationary frame with no active scroll hint clears continuity immediately.
+                InlineArea::Rects(r) if r.is_empty() && !scrolling_hint => {
+                    self.scroll_continuity.clear();
+                }
+                InlineArea::Rects(_) if scrolling_hint => {
+                    self.scroll_continuity.note_scroll(swap, size, (0, 0));
+                }
+                InlineArea::Rects(_) => {
+                    self.scroll_continuity.note_non_scroll(swap, size);
+                }
+            }
         }
         self.shape = Some(shape);
         self.atlas_rasterized = atlas.rasterized;
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(sp) = scroll_plan {
+            self.scroll_continuity.note_scroll(swap, size, sp.blit.delta());
             return InlineImagePlan {
                 plan: InlinePlan::ScrollBlit {
                     blit: sp.blit,
@@ -757,6 +755,7 @@ impl Damage {
     ) {
         #[cfg(not(target_arch = "wasm32"))]
         {
+            self.scroll_continuity.clear();
             self.synthetic_present = false;
             self.scroll.note_unused();
         }
@@ -775,6 +774,7 @@ impl Damage {
     pub(crate) fn reset(&mut self) {
         #[cfg(not(target_arch = "wasm32"))]
         {
+            self.scroll_continuity.clear();
             self.synthetic_present = false;
         }
         self.shape = None;
