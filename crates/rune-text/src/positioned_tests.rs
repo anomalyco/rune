@@ -906,3 +906,45 @@ fn multirow_rtl_and_mixed_bidi_hits_and_per_row_a11y_chunks() {
     assert_eq!((bidi_chunks[1].range.clone(), bidi_chunks[1].rect, bidi_chunks[1].rtl, bidi_chunks[1].continues_line), (4..6, [0.0, 20.0, 20.0, 14.0], false, true));
     assert_eq!((bidi_chunks[2].range.clone(), bidi_chunks[2].rect, bidi_chunks[2].rtl, bidi_chunks[2].continues_line), (6..10, [20.0, 38.0, 20.0, 14.0], true, true));
 }
+
+#[test]
+fn tight_leading_superscript_short_left_col_and_stepped_a11y_rows() {
+    // (a) Tight-leading overlapping rows ([0,0,10,20] & [0,18,10,20]) must not subdivide as a ligature.
+    let tight = PositionedText::new("AB", vec![[0.0, 0.0, 10.0, 20.0], [0.0, 18.0, 10.0, 20.0]]);
+    assert_eq!(&*tight.inner.rects, [[0.0, 0.0, 10.0, 20.0], [0.0, 18.0, 10.0, 20.0]].as_slice());
+    assert_eq!(tight.hit(20.0, 5.0), (1, Some(0)));
+    assert_eq!(tight.hit(20.0, 30.0), (2, Some(1)));
+
+    // (b) Baseline [0,10,10,20] + superscript [10,4,6,10] (40% of sup height) stay in one visual row.
+    let sup = PositionedText::new("X2", vec![[0.0, 10.0, 10.0, 20.0], [10.0, 4.0, 6.0, 10.0]]);
+    assert_eq!(sup.hit(40.0, 20.0), (2, Some(1)));
+    assert_eq!(sup.hit(40.0, 8.0), (2, Some(1)));
+    assert_eq!(sup.hit(-5.0, 8.0), (0, None));
+    let sub = PositionedText::new("X2", vec![[0.0, 10.0, 10.0, 20.0], [10.0, 24.0, 6.0, 10.0]]);
+    assert_eq!(sub.hit(40.0, 20.0), (2, Some(1)));
+
+    // (c) Clicking far right of a short left-column row stays on that row (same-column y-band
+    // safeguard), while clicking below a right-column row's inter-glyph gap switches cleanly.
+    let mut b = PageBuilder::new();
+    let _c1_wide = b.push_line("Col1FullRow0", 40.0, 20.0, 10.0, 14.0, "");
+    let c1_short = b.push_line("Hi", 40.0, 38.0, 10.0, 14.0, "");
+    let _c1_r2 = b.push_line("Col1Row2", 40.0, 56.0, 10.0, 14.0, "");
+    let _c2_r0 = b.push_line("Col2Row0", 220.0, 20.0, 10.0, 14.0, "");
+    let c2_r1_start = b.text.len();
+    b.text.push_str("Ab Cd");
+    b.rects.extend_from_slice(&[
+        [220.0, 38.0, 10.0, 14.0], [230.0, 38.0, 10.0, 14.0], [0.0; 4],
+        [250.0, 38.0, 10.0, 14.0], [260.0, 38.0, 10.0, 14.0],
+    ]);
+    let cols = b.build();
+    assert_eq!(cols.hit(150.0, 45.0), (c1_short.end, Some(c1_short.end - 1)));
+    assert_eq!(cols.hit(245.0, 63.0), (c2_r1_start + 2, Some(c2_r1_start + 1)));
+    assert_eq!(cols.hit(247.0, 63.0), (c2_r1_start + 3, Some(c2_r1_start + 3)));
+
+    // (d) Consecutive LTR rows with strictly increasing X split into 2 a11y chunks vertically.
+    let stepped = PositionedText::new("AB", vec![[0.0, 0.0, 40.0, 20.0], [50.0, 25.0, 40.0, 20.0]]);
+    let chunks: Vec<PositionedA11yChunk> = stepped.a11y_lines().collect();
+    assert_eq!(chunks.len(), 2);
+    assert_eq!((chunks[0].range.clone(), chunks[0].rect, chunks[0].continues_line), (0..1, [0.0, 0.0, 40.0, 20.0], false));
+    assert_eq!((chunks[1].range.clone(), chunks[1].rect, chunks[1].continues_line), (1..2, [50.0, 25.0, 40.0, 20.0], true));
+}

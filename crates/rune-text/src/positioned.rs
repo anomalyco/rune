@@ -149,8 +149,9 @@ fn sanitize_rect(r: [f32; 4]) -> [f32; 4] {
 
 #[inline]
 pub(super) fn same_visual_row(a: [f32; 4], b: [f32; 4]) -> bool {
-    a[1].max(b[1]) < (a[1] + a[3]).min(b[1] + b[3])
-        && ((a[1] + a[3] * 0.5) - (b[1] + b[3] * 0.5)).abs() < 0.5 * a[3].max(b[3])
+    let overlap = (a[1] + a[3]).min(b[1] + b[3]) - a[1].max(b[1]);
+    let min_h = a[3].min(b[3]);
+    overlap > 0.0 && min_h > 0.0 && overlap >= 0.35 * min_h
 }
 
 /// Evenly subdivides identical or heavily overlapping adjacent visual rects (ligatures such as
@@ -172,7 +173,7 @@ fn subdivide_ligatures(
         while j < end && is_visual(rects[j]) {
             let c = rects[j];
             let (cx0, cy0, cx1, cy1) = (c[0], c[1], c[0] + c[2], c[1] + c[3]);
-            if gy1.min(cy1) <= gy0.max(cy0) { break; }
+            if !same_visual_row(r0, c) { break; }
             let h_overlap = gx1.min(cx1) - gx0.max(cx0);
             let min_w = (gx1 - gx0).min(c[2]);
             let same_span = (cx0 - gx0).abs() <= 0.01 && (cx1 - gx1).abs() <= 0.01;
