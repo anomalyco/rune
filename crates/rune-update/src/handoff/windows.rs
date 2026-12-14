@@ -154,6 +154,41 @@ impl PublishFailure {
     }
 }
 
+/// Fail-closed outcome decision after a Windows publish swap completes on disk but post-publish
+/// identity verification fails.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PostPublishMismatchOutcome {
+    /// Status reported to [`HandoffEvent::PublishFailed`].
+    pub status: PublishFailure,
+    /// Whether the supervisor may relaunch `root/<exe>` (strictly `true` only when `relaunch` was
+    /// requested and rollback restored a bundle verified against the pre-publish prior identity).
+    pub relaunch_verified: bool,
+}
+
+/// Decides the [`PublishFailure`] status and fail-closed relaunch action after post-publish
+/// identity verification fails and rollback from `.old-*` has been attempted under the install
+/// lock.
+///
+/// Reports [`PublishFailure::Restored`] and permits relaunch only when rollback succeeded and the
+/// restored bundle positively matches the pre-publish prior identity. Any unverified or corrupt
+/// bundle yields [`PublishFailure::Unrestored`] with `relaunch_verified = false`.
+pub const fn post_publish_mismatch_outcome(
+    relaunch: bool,
+    rollback_succeeded: bool,
+    restored_matches_prior: bool,
+) -> PostPublishMismatchOutcome {
+    let restored = rollback_succeeded && restored_matches_prior;
+    let status = if restored {
+        PublishFailure::Restored
+    } else {
+        PublishFailure::Unrestored
+    };
+    PostPublishMismatchOutcome {
+        status,
+        relaunch_verified: relaunch && restored,
+    }
+}
+
 /// Pure Windows `--apply-update` supervisor state machine.
 #[derive(Debug, PartialEq, Eq)]
 pub enum HandoffState<Swap, Child, Pipe> {

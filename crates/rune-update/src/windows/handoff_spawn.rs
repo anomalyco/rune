@@ -240,6 +240,34 @@ pub(super) fn spawn_app(
     Ok(child)
 }
 
+pub(crate) fn reopen_and_record_failure(
+    args: &WindowsApplyArgs,
+    digest: Option<&str>,
+    kind: crate::store::ApplyFailureKind,
+    reason: &str,
+    reopen: bool,
+    log: &ApplyLog,
+) {
+    super::receipt::record_apply_failure_classified(
+        &args.updates,
+        &args.version,
+        digest,
+        kind,
+        reason,
+    );
+    if reopen && let Err(err) = spawn_app(args, None, log) {
+        log.line(&format!("reopening previous install failed: {err}"));
+        let full = format!("{reason}; relaunch failed: {err}");
+        super::receipt::record_apply_failure_classified(
+            &args.updates,
+            &args.version,
+            digest,
+            kind,
+            &full,
+        );
+    }
+}
+
 pub(super) fn wait_new_ready(
     child: &mut Child,
     ready_dir: &Path,

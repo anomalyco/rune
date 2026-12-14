@@ -84,3 +84,6 @@ mod delta_torture;
     not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))
 ))]
 mod packaging_torture;
+
+#[cfg(all(windows, feature = "in-app"))]
+mod windows_recovery_torture;
