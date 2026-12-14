@@ -393,10 +393,31 @@ fn hidpi_scales_snap_on_device_grid_and_match_manual_device_pixel_scaling() {
         near2(SurfaceFit::Fit.source_point_scaled(c, [101.3, 77.7], (180, 120), tl, scale), [0.0, 0.0], 1e-3, "1-ULP tl");
         near2(SurfaceFit::Fit.source_point_scaled(c, [101.3, 77.7], (180, 120), br, scale), [180.0, 120.0], 1e-3, "1-ULP br");
         assert_eq!(
-            SurfaceFit::Fit.source_point_scaled(c, [101.3, 77.7], (180, 120), [br[0] * 0.5, br[1] + 1e-3], scale),
+            SurfaceFit::Fit.source_point_scaled(c, [101.3, 77.7], (180, 120), [br[0] * 0.5, br[1].next_up()], scale),
             None,
         );
     }
+    // Strict 1-ULP logical rejection: on `[101.3, 77.7]` centred Fit (317, 113) at 1.25x,
+    // `(rect[1] + rect[3]).next_up() * 1.25` rounds back to `71.0 px`, yet `source_point_scaled`
+    // must reject `next_up(bottom)` as strictly outside `placement_scaled`'s logical rectangle.
+    let (fit_125_rect, _) = SurfaceFit::Fit.placement_scaled(c, [101.3, 77.7], (317, 113), 1.25).unwrap();
+    let fit_125_mid_x = fit_125_rect[0] + fit_125_rect[2] * 0.5;
+    let fit_125_bot = fit_125_rect[1] + fit_125_rect[3];
+    assert!(
+        SurfaceFit::Fit
+            .source_point_scaled(c, [101.3, 77.7], (317, 113), [fit_125_mid_x, fit_125_bot], 1.25)
+            .is_some(),
+    );
+    assert_eq!(
+        SurfaceFit::Fit.source_point_scaled(
+            c,
+            [101.3, 77.7],
+            (317, 113),
+            [fit_125_mid_x, fit_125_bot.next_up()],
+            1.25,
+        ),
+        None,
+    );
 
     // Across arbitrary HiDPI scales, `*_scaled` equals calling device-pixel form on scaled inputs.
     for scale in [0.75f32, 1.0, 1.25, 1.5, 2.0, 3.0] {

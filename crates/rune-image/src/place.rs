@@ -60,9 +60,9 @@ impl SurfaceFit {
     /// logical points alongside the visible source crop fractions `[x0, y0, x1, y1]`.
     ///
     /// Because this helper takes only `element_size` (without the element's window-space origin),
-    /// exact device-pixel parity with `El::pixels_fit` holds when the element's origin lies on the
-    /// device-pixel grid (`origin * scale` integral, such as `[0.0, 0.0]`); an element at a
-    /// fractional window origin can differ by up to ±1 device pixel from edge-pair snapping.
+    /// exact device-pixel parity with `El::pixels_fit` holds when the element starts at window
+    /// origin `[0.0, 0.0]`; a non-zero window origin can shift edge-pair rounding and `grid(v, s)`
+    /// quantization by up to ±1 device pixel.
     ///
     /// Returns `None` when `scale` is non-positive or non-finite, or under the same conditions as
     /// [`Self::placement`].
@@ -167,9 +167,9 @@ impl SurfaceFit {
     /// returns continuous source pixel coordinates `[sx, sy]`.
     ///
     /// Because this helper takes only `element_size` (without the element's window-space origin),
-    /// exact device-pixel parity with `El::pixels_fit` holds when the element's origin lies on the
-    /// device-pixel grid (`origin * scale` integral, such as `[0.0, 0.0]`); an element at a
-    /// fractional window origin can differ by up to ±1 device pixel from edge-pair snapping.
+    /// exact device-pixel parity with `El::pixels_fit` holds when the element starts at window
+    /// origin `[0.0, 0.0]`; a non-zero window origin can shift edge-pair rounding and `grid(v, s)`
+    /// quantization by up to ±1 device pixel.
     ///
     /// Returns `None` when `scale` is non-positive or non-finite, or under the same conditions as
     /// [`Self::source_point`].
@@ -549,18 +549,21 @@ pub(crate) fn source_point_for_fit(
     (sx.is_finite() && sy.is_finite()).then_some([sx, sy])
 }
 
-/// Accepts points inside the device-pixel span `[start_px, end_px]` or on the exact logical
-/// boundary `[start_px / scale, start_px / scale + len_px / scale]` returned by
-/// `SurfaceFit::placement_scaled`, preventing 1-ULP round-trip multiplication from falsely
-/// rejecting exact bottom/right corners.
+/// Checks whether `pt` lies within the exact logical span
+/// `[start_px / scale, start_px / scale + len_px / scale]` returned by
+/// `SurfaceFit::placement_scaled`, falling back to device pixels only if the logical bounds
+/// overflow. Comparing in logical space first accepts exact `placement_scaled` corners without
+/// 1-ULP multiplication rejection while strictly rejecting `f32::next_up` / `f32::next_down`
+/// points outside the logical rectangle.
 #[inline]
 fn in_axis(pt: f32, px: f32, start_px: f32, len_px: f32, end_px: f32, scale: f32) -> bool {
-    if px >= start_px && px <= end_px {
-        return true;
-    }
     let lo = start_px / scale;
     let hi = lo + len_px / scale;
-    lo.is_finite() && hi.is_finite() && pt >= lo && pt <= hi
+    if lo.is_finite() && hi.is_finite() {
+        pt >= lo && pt <= hi
+    } else {
+        px >= start_px && px <= end_px
+    }
 }
 
 #[inline]
