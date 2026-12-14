@@ -252,6 +252,10 @@ fn flatten_node<E: FlattenEl>(
             portal_meta.is_some_and(crate::el::PortalMeta::owner_freeze_while_selected)
                 || parent.is_some_and(|p| t.nodes[p].freeze_while_selected()),
         );
+    let inherited_whole_rows = el_ref.cold.above.is_none()
+        && portal_meta.is_none()
+        && el_ref.cold.scroll.is_none()
+        && parent.is_some_and(|p| t.nodes[p].in_whole_rows());
     let mirror = dir_effect == crate::el::DirEffect::Mirror;
     let pin = crate::el::Pin::of(el_ref);
     let mirror_shadows = mirror && pin == crate::el::Pin::Flowing;
@@ -260,6 +264,16 @@ fn flatten_node<E: FlattenEl>(
     let (mut s, mut input) = el.new_scratch();
     if let Some(sx) = parent_sx {
         apply_scroll_x_child(el.style_mut(&mut s), sx);
+    }
+    if inherited_whole_rows && el.as_el().cold.growth.is_some() {
+        let st = el.style(&s);
+        if !st.whole_rows()
+            && st.display() == Display::Flex
+            && st.flex_direction() == FlexDirection::Column
+            && st.flex_wrap() == taffy::style::FlexWrap::NoWrap
+        {
+            el.style_mut(&mut s).set_whole_rows();
+        }
     }
     let (measure, secure_measure) = {
         let text = el.text_mut(&mut s);
@@ -489,6 +503,7 @@ fn flatten_node<E: FlattenEl>(
         !matches!(st.position(), Position::Absolute | Position::Fixed)
             && st.display() != Display::None
     };
+    let in_whole_rows = inherited_whole_rows || style.as_ref().whole_rows_column();
     let (motion_idx, motion_overflow) = t.memo_ctx.tables.intern_motion(motion);
     let cold = if E::cold_is_empty(&cold)
         && custom_role.is_none()
@@ -553,6 +568,7 @@ fn flatten_node<E: FlattenEl>(
     node_flags.set(types::NodeFlags::HIDDEN, hidden);
     node_flags.set(types::NodeFlags::INERT, inert);
     node_flags.set_flow(flow);
+    node_flags.set(types::NodeFlags::IN_WHOLE_ROWS, in_whole_rows);
     node_flags.set(types::NodeFlags::IME_CURSOR, flags.has(ElFlags::IME_CURSOR));
     node_flags.set_ime_option_as_alt(option_as_alt);
     node_flags.set(types::NodeFlags::SELECTION_OFF, selection_off);

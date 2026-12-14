@@ -108,12 +108,24 @@ impl RuntimeCore {
                 .take_while(|&a| !(self.tree.nodes[a].scroll.is_some() && self.tree.nodes[a].scroll_axes.y()))
                 .any(|a| self.tree.nodes[a].growth.is_some());
             if nested || enclosing { return f32::INFINITY; }
+            // `ride_from_end` already bounds pinned opening sweeps via `Stage::RideTo`; shutting or
+            // reversing a bottom-pinned fold must never cut `g.h` at `dt = 0`.
+            let pinned_scroll = std::iter::successors(self.tree.nodes[i].parent(), |&a| self.tree.nodes[a].parent())
+                .find(|&a| self.tree.nodes[a].scroll.is_some() && self.tree.nodes[a].scroll_axes.y())
+                .is_some_and(|a| {
+                    self.tree.nodes[a].scroll.is_some_and(|sp| sp.stick_bottom)
+                        && self.scroll.scrolls.get(&self.tree.nodes[a].id)
+                            .is_some_and(|st| st.pinned() && st.slack.height() == 0.0)
+                });
+            if pinned_scroll { return f32::INFINITY; }
         }
         let d = self.paint.drawn[i];
         let k = d[3] / h;
         if k.is_nan() || k <= 0.01 { return f32::INFINITY; }
         let bottom = (self.screen_clip_of_parent(self.tree.nodes[i].parent())[3] / self.env.scale).min(self.viewport.1);
-        h + (bottom - d[1] - d[3]) / k
+        let room = bottom - d[1] - d[3];
+        let room = if room < 0.0 && room * self.env.scale >= -1.0 { 0.0 } else { room };
+        h + room / k
     }
 
     /// Node `i` of the commit is out of sight before and after (`unseen_before_and_after`), so

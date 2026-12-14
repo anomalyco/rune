@@ -83,7 +83,16 @@ impl Measurement<'_> {
                 let win_extent = if horizontal { self.viewport.0 } else { self.viewport.1 };
                 v.last_measured_viewport.min(first.min(win_extent))
             });
-        let whole_rows = !horizontal && grid_spec.is_none() && el.style.whole_rows_column();
+        let inherited_whole_rows = scroll.in_whole_rows
+            && el.cold.growth.is_some()
+            && el.cold.above.is_none()
+            && el.cold.scroll.is_none()
+            && el.style.display() == taffy::style::Display::Flex
+            && el.style.flex_direction() == taffy::style::FlexDirection::Column
+            && el.style.flex_wrap() == taffy::style::FlexWrap::NoWrap;
+        let whole_rows = !horizontal
+            && grid_spec.is_none()
+            && (el.style.whole_rows_column() || inherited_whole_rows);
         let estimate = if whole_rows { (estimate + 0.5).floor() } else { estimate };
         if v.scroll_path != scroll_path {
             v.scroll_path.clear();
