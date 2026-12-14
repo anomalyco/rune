@@ -40,7 +40,7 @@ pub(in crate::a11y) fn update_with_revision(
         let view = host.view();
         let tree = view.a11y()?;
         if !tree.full && !tree.held {
-            if tree.stamp.as_ref() == Some(&stamp) {
+            if tree.stamp.as_ref() == Some(&stamp) && tree.drawn_gen == view.drawn_gen() {
                 return None;
             }
             if tree
@@ -59,6 +59,7 @@ pub(in crate::a11y) fn update_with_revision(
             // their viewport's content space, so only scroll viewports, sticky subtrees, and long
             // fields' drawn-line containers update, with zero work proportional to tree size.
             let scrolled_only = !tree.full && !tree.held
+                && tree.cache.live_geom_clean(view)
                 && tree.stamp.as_ref().is_some_and(|s| Stamp { scrolls: stamp.scrolls, text_fills: stamp.text_fills, ..s.clone() } == stamp);
             // Pure focus move when no watched input, descendant-targeted truncation tooltip, live
             // geometry binding, or queued announcement changed: return the new focus id and skip

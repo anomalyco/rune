@@ -264,7 +264,7 @@ impl RuntimeCore {
         let host_allowed = |cand: usize| {
             (!clamped
                 || clamp_scope.is_some_and(|s| {
-                    cand != s && crate::runtime::input::focus::path_inside(&self.tree.nodes, cand, s)
+                    cand != s && crate::runtime::input::focus::node_in_subtree(&self.tree.nodes, cand, s)
                 }))
                 && ctx.layer_scope_path.as_deref().is_none_or(|lp| {
                     self.live(lp)
@@ -447,7 +447,7 @@ impl RuntimeCore {
         }
         if let Some(sp) = ctx.clamp_scope_path.as_deref()
             && self.clamp_scope_node(sp).is_none_or(|scope| {
-                host == scope || !crate::runtime::input::focus::path_inside(&self.tree.nodes, host, scope)
+                host == scope || !crate::runtime::input::focus::node_in_subtree(&self.tree.nodes, host, scope)
             })
         {
             return FocusKeyOutcome::Ignored;

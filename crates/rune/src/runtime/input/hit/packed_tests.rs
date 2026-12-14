@@ -217,8 +217,13 @@ fn pick_grid_matches_brute_force_and_picked_shares_node_rc_without_allocating() 
         for idx in 0..(GRID_THRESHOLD + 40) {
             let x = ((idx % 16) as f32) * 36.0 + 4.0;
             let y = ((idx / 16) as f32) * 32.0 + 4.0;
+            let key = if idx == 1 {
+                "p-01-shared-rc-key-cell".to_owned()
+            } else {
+                format!("p-{idx}")
+            };
             let mut item = el()
-                .key(format!("p-{idx}"))
+                .key(key)
                 .absolute(x, y)
                 .size(30.0, 24.0);
             if idx == 5 {
@@ -243,7 +248,8 @@ fn pick_grid_matches_brute_force_and_picked_shares_node_rc_without_allocating() 
     );
     rt.frame(0.0);
 
-    // Zero-alloc Picked: path() and key() point directly into Node's Rc<str> buffer.
+    // Zero-alloc Picked: short keys live inline on NodeKey (zero heap alloc), while > 15-byte
+    // keys and paths share Node's Rc<str> buffer without reallocating.
     let p = rt.element_at(12.0, 12.0).expect("hit p-0");
     assert_eq!(p.key(), Some("p-0"));
     assert!(p.data::<Tag>().is_none());
@@ -255,10 +261,18 @@ fn pick_grid_matches_brute_force_and_picked_shares_node_rc_without_allocating() 
         .find(|n| n.key.as_deref() == Some("p-0"))
         .unwrap();
     assert_eq!(p.path().as_ptr(), node_0.path.as_str().as_ptr());
-    assert_eq!(
-        p.key().unwrap().as_ptr(),
-        node_0.key.as_deref().unwrap().as_ptr()
-    );
+    assert!(node_0.key.shared_heap_info().is_none(), "short key must stay inline");
+    let p_long = rt.element_at(48.0, 12.0).expect("hit long key cell");
+    assert_eq!(p_long.key(), Some("p-01-shared-rc-key-cell"));
+    let node_1 = rt
+        .core()
+        .tree
+        .nodes
+        .iter()
+        .find(|n| n.key.as_deref() == Some("p-01-shared-rc-key-cell"))
+        .unwrap();
+    assert!(node_1.key.shared_heap_info().is_some(), "long key must use shared Rc<str>");
+    assert_eq!(p_long.key().unwrap().as_ptr(), node_1.key.as_deref().unwrap().as_ptr());
     assert_eq!(rt.core().hit.pick_grid_rebuilds(), 1);
     assert!(rt.core().hit.pick_grid_knows_no_data(rt.core().tree.nodes_gen()));
 

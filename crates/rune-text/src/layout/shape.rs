@@ -575,6 +575,7 @@ impl TextSystem {
                 align,
                 fit,
                 pretty,
+                has_indented_blocks || spec.code_block != crate::CodeBlockLayout::default(),
                 has_indented_blocks,
                 plain_single,
                 &[],
@@ -634,6 +635,7 @@ impl TextSystem {
         align: Alignment,
         fit: bool,
         pretty: bool,
+        has_indented_blocks: bool,
         indented: bool,
         plain_single: bool,
         no_wrap: &[(usize, usize)],
@@ -666,7 +668,7 @@ impl TextSystem {
             let source = if entry.can_rebreak_in_place(g, max_width, || {
                 // Unlike a second positive width, zero is a min-content probe.
                 // Compare the complete key for simple, unindented layout only.
-                !indented
+                !has_indented_blocks
                     && spec.line_layouts.is_empty()
                     && !fit
                     && spec.text_indent == 0.0

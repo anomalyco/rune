@@ -79,6 +79,7 @@ struct ViewMeasured {
     reused: Vec<memo_reuse::ReusedSpan>,
     above_fit_styles: Vec<(usize, CompactStyle)>,
     root_authored_height: Option<Dimension>,
+    carried_non_reused: bool,
 }
 
 impl RuntimeCore {
@@ -497,7 +498,7 @@ impl Measurement<'_> {
     pub(in crate::runtime) fn finish(self, text: &mut TextSystem, tx: &Tx) -> Measured { self.finish_from(text, tx, 0) }
 
     pub(in crate::runtime) fn finish_from(mut self, text: &mut TextSystem, tx: &Tx, mut passes: usize) -> Measured {
-        let ViewMeasured { layout, nodes, pending: memo_pending, reused: memo_reused, above_fit_styles, root_authored_height } = loop {
+        let ViewMeasured { layout, nodes, pending: memo_pending, reused: memo_reused, above_fit_styles, root_authored_height, carried_non_reused } = loop {
             passes += 1;
             self.pass = Pass::of(passes);
             self.abandon_build_staging();
@@ -538,6 +539,7 @@ impl Measurement<'_> {
             selection: Vec::new(),
             above_fit_styles,
             root_authored_height,
+            carried_non_reused,
             retained_rebuilt: 0,
             retained_region_reads: Vec::new(),
             eager_scroll_culls: self.eager_scroll_culls.take(),
@@ -725,8 +727,8 @@ impl Measurement<'_> {
                 release_kept_layouts(self.nodes, &mut nodes, &taffy, text, &reused, self.released_layouts);
             }
             taffy.finish_flatten();
-            let (taffy, nodes, above_fit_styles) = self.solve(text, taffy, root_id, nodes, &reused);
-            break ViewMeasured { layout: taffy, nodes, pending, reused, above_fit_styles, root_authored_height };
+            let (taffy, nodes, above_fit_styles, carried_non_reused) = self.solve(text, taffy, root_id, nodes, &reused);
+            break ViewMeasured { layout: taffy, nodes, pending, reused, above_fit_styles, root_authored_height, carried_non_reused };
         }
     }
 }
@@ -777,6 +779,7 @@ pub(in crate::runtime) struct Measured {
     pub(in crate::runtime) above_fit_styles: Vec<(usize, CompactStyle)>,
     /// Root element's authored `size.height` before `apply_root_sizing` clamped it (`Some` on rebuild).
     pub(in crate::runtime) root_authored_height: Option<Dimension>,
+    pub(in crate::runtime) carried_non_reused: bool,
     /// Dirty [`RetainedRegion`](crate::RetainedRegion) builders executed when `kind == CommitKind::Retained`.
     pub(in crate::runtime) retained_rebuilt: u64,
     pub(in crate::runtime) retained_region_reads: Vec<(u64, crate::memo::RetainedRegionReads)>,

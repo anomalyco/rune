@@ -126,9 +126,8 @@ fn remeasured_narrow_memo_truncate_keeps_ellipsis_at_same_width() {
     }
 
     fn view(s: &State, _: &mut Cx<State>) -> El {
-        let card = crate::memo("narrow_card", 1u32, || {
+        let card = crate::memo("narrow_trunc", 1u32, || {
             text("A long single-line label that must stay truncated with an ellipsis when remeasured")
-                .key("narrow_trunc")
                 .font(TextStyle::new(14.0, 400.0))
                 .w(96.0)
                 .truncate()
@@ -267,4 +266,66 @@ fn font_epoch_bump_on_remeasured_memo_single_line_bumps_paint_epoch() {
     assert_ne!(head1.epoch, head0.1, "font-epoch reshape must bump PaintKeep epoch");
 
     let _ = rt.core_mut().text.set_families(&orig_sans, &orig_mono);
+}
+
+#[test]
+fn unmounting_single_line_text_layouts_reclaim_when_sibling_carries_layout() {
+    struct State {
+        show_many: bool,
+        tick: u32,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let mut root = crate::col()
+            .key("root")
+            .w_full()
+            .child(
+                text("Persistent single-line label")
+                    .key("keep")
+                    .font(TextStyle::new(14.0, 400.0)),
+            )
+            .child(
+                text(format!("tick {}", s.tick))
+                    .key("tick")
+                    .font(TextStyle::new(14.0, 400.0)),
+            );
+        if s.show_many {
+            for i in 0..64 {
+                root = root.child(
+                    text(format!("transient row {i}"))
+                        .key(format!("row-{i}"))
+                        .font(TextStyle::new(14.0, 400.0)),
+                );
+            }
+        }
+        root
+    }
+
+    let mut rt = Runtime::new(
+        State { show_many: true, tick: 0 },
+        view,
+        (320.0, 240.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    assert!(
+        rt.core().text.cached_layout_count() >= 66,
+        "initial commit must cache all 66 single-line layouts",
+    );
+
+    // Non-memoized rebuild: `keep` carries its single-line layout (`carried_non_reused == true`,
+    // `reused.is_empty()`) while all 64 transient rows unmount. `touch_kept_layouts` must run
+    // only after `old_nodes` drops so dead layouts are not stamped alive across `rest()`.
+    rt.update(|s, tx| {
+        tx.instant();
+        s.show_many = false;
+        s.tick = 1;
+    });
+    rt.frame(1.0 / 60.0);
+    rt.rest();
+    assert_eq!(
+        rt.core().text.cached_layout_count(),
+        2,
+        "rest() must evict all unmounted layouts while retaining only live carried + fresh layouts",
+    );
 }

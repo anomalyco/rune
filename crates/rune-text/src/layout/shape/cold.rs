@@ -76,6 +76,7 @@ impl TextSystem {
                 align,
                 fit,
                 pretty,
+                has_indented_blocks || spec.code_block != crate::CodeBlockLayout::default(),
                 indented,
                 plain_single,
                 &scratch.no_wrap,

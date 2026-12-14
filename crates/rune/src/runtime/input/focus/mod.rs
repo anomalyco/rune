@@ -327,7 +327,7 @@ fn is_window_caption(nodes: &[Node], n: &Node) -> bool {
 }
 
 /// Whether `candidate` is `root` or a descendant of `root`.
-fn node_in_subtree(nodes: &[Node], candidate: usize, root: usize) -> bool {
+pub(in crate::runtime) fn node_in_subtree(nodes: &[Node], candidate: usize, root: usize) -> bool {
     ancestor_indices(nodes, Some(candidate)).any(|k| k == root)
 }
 

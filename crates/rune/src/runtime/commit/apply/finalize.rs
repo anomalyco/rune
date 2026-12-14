@@ -15,6 +15,7 @@ pub(super) struct FinalizeApply {
     pub(super) memo_reused: Vec<memo_reuse::ReusedSpan>,
     pub(super) above_fit_styles: Vec<(usize, CompactStyle)>,
     pub(super) root_authored_height: Option<Dimension>,
+    pub(super) carried_non_reused: bool,
     pub(super) retained_rebuilt: u64,
     pub(super) retained_region_reads: Vec<(u64, crate::memo::RetainedRegionReads)>,
     pub(super) eager_scroll_culls: Option<Vec<eager_scroll_cull::EagerCullViewport>>,
@@ -52,6 +53,7 @@ impl RuntimeCore {
             memo_reused,
             above_fit_styles,
             root_authored_height,
+            carried_non_reused,
             retained_rebuilt,
             retained_region_reads,
             eager_scroll_culls,
@@ -359,6 +361,7 @@ impl RuntimeCore {
             root_authored_height,
         );
         if (had_reused && self.stats.layout_commit_kind != Some("remount_bounded"))
+            || carried_non_reused
             || matches!(kind, relayout::CommitKind::Relayout)
         {
             self.text.touch_kept_layouts();
@@ -413,10 +416,11 @@ fn recycle_replaced_inputs(
     prev_summary_valid: bool,
 ) {
     let old_present_len = old_present_len.min(old_nodes.len());
-    if old_present_len == 0 || (prev_summary_valid && prev_inputs.is_empty()) {
+    let has_exiting = old_present_len < old_nodes.len();
+    if old_nodes.is_empty() || (!has_exiting && prev_summary_valid && prev_inputs.is_empty()) {
         return;
     }
-    let handle = |old: &mut Node| {
+    let handle = |old: &mut Node, is_present: bool| {
         if old.is_moved_stub() {
             return;
         }
@@ -424,6 +428,7 @@ fn recycle_replaced_inputs(
             return;
         };
         let model_id = old_inp.edit.model_id();
+        let had_text = !old_inp.edit.text.is_empty();
         if old.is_secure() || old.in_secure() || old_inp.edit.is_secure() {
             crate::el::InputSpec::evict_model_from_pool(model_id);
             return;
@@ -453,9 +458,29 @@ fn recycle_replaced_inputs(
         }
         if !found_live || any_live_secure {
             crate::el::InputSpec::evict_model_from_pool(model_id);
+            if any_live_secure {
+                drop(
+                    old.cold
+                        .get_mut_if_some()
+                        .and_then(|c| c.rare.get_mut_if_some())
+                        .and_then(|r| r.input.take()),
+                );
+                if let Some(tn) = old.cold.text_mut() {
+                    let spec = &mut tn.spec;
+                    spec.redacted = true;
+                    spec.set_input_plain_content(false);
+                    spec.conceal();
+                    if had_text && spec.content.is_empty() {
+                        spec.content =
+                            crate::el::TextStr::from_static(crate::edit::MULTILINE_SECURE_MASK);
+                    }
+                    tn.layout = None;
+                }
+                old.set_elided(None);
+            }
             return;
         }
-        if !node_index.get(&old.id).is_some_and(|&ni| ni < present_len) {
+        if !is_present || !node_index.get(&old.id).is_some_and(|&ni| ni < present_len) {
             return;
         }
         if let Some(boxed) = old
@@ -470,12 +495,15 @@ fn recycle_replaced_inputs(
     if prev_summary_valid {
         for &oi in prev_inputs {
             if let Some(old) = old_nodes.get_mut(oi).filter(|_| oi < old_present_len) {
-                handle(old);
+                handle(old, true);
             }
         }
     } else {
         for old in &mut old_nodes[..old_present_len] {
-            handle(old);
+            handle(old, true);
         }
+    }
+    for old in &mut old_nodes[old_present_len..] {
+        handle(old, false);
     }
 }

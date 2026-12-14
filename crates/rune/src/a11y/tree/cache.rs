@@ -148,8 +148,12 @@ impl WalkCache {
             view.node_help_text(i as usize)
                 .and_then(|s| NodeIx::from_usize(s.len()))
                 == prev_len
-        }) && self
-            .live_geom_watch
+        }) && self.live_geom_clean(view)
+    }
+
+    #[inline]
+    pub(super) fn live_geom_clean(&self, view: SemanticView<'_>) -> bool {
+        self.live_geom_watch
             .iter()
             .all(|&(i, s0, s1, prev)| live_geom_hash(view, i, s0, s1) == prev)
     }

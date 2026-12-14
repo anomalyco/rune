@@ -554,7 +554,7 @@ impl Measurement<'_> {
             && plans
                 .iter()
                 .all(|p| is_independent_subtree_container(&taffy, &nodes, p.new_idx));
-        let (layout, mut nodes, above_fit_styles) = if can_subtree
+        let (layout, mut nodes, above_fit_styles, carried_non_reused) = if can_subtree
             && self.try_solve_retained_subtrees(
                 text,
                 &mut taffy,
@@ -565,7 +565,7 @@ impl Measurement<'_> {
                 text_epoch,
             )
         {
-            (taffy, nodes, Vec::new())
+            (taffy, nodes, Vec::new(), false)
         } else {
             mark_plans_dirty_to_root(&mut taffy, &nodes, &plans, can_subtree);
             if text.text_epoch() != text_epoch {
@@ -682,6 +682,7 @@ impl Measurement<'_> {
             selection: Vec::new(),
             above_fit_styles,
             root_authored_height: None,
+            carried_non_reused,
             retained_rebuilt,
             retained_region_reads,
             eager_scroll_culls: self.eager_scroll_culls.take(),

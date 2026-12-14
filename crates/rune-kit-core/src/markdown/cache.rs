@@ -201,7 +201,7 @@ impl Cache {
         self.recent.retain(|e| docs.peek(&e.key as &dyn CacheLookup).is_some());
         if self.recent.is_empty() {
             if self.recent.capacity() > 0 {
-                self.recent.shrink_to_fit();
+                self.recent = VecDeque::new();
             }
         } else if self.recent.capacity() > RECENT {
             self.recent.shrink_to(RECENT);

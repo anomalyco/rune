@@ -165,8 +165,10 @@ impl LayoutStore {
         *dense_by_key = new_dense;
         *dense_live = new_dense_live;
         *sparse_by_key = new_sparse;
+        if idle_rest || box_written_slots.iter().any(|&w| w != 0) {
+            *boxes_clean_since_apply = false;
+        }
         box_written_slots.clear();
-        *boxes_clean_since_apply = false;
         *free = Vec::new();
     }
 

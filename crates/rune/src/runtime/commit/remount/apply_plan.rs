@@ -212,7 +212,7 @@ impl Measurement<'_> {
 
         let root_id = nodes[0].taffy;
         let mut skipped_solve = false;
-        let (layout, mut nodes, above_fit_styles) = if can_skip_solve {
+        let (layout, mut nodes, above_fit_styles, carried_non_reused) = if can_skip_solve {
             for (old, n) in self.nodes.iter().zip(nodes.iter_mut()) {
                 n.local = old.local;
                 n.target = old.target;
@@ -245,7 +245,7 @@ impl Measurement<'_> {
                         .saturating_add(text_visited);
                 }
                 skipped_solve = true;
-                (taffy, nodes, Vec::new())
+                (taffy, nodes, Vec::new(), false)
             } else {
                 for n in nodes.iter().filter(|n| n.text().is_some()) {
                     taffy.mark_dirty_and_ancestors(
@@ -315,6 +315,7 @@ impl Measurement<'_> {
             selection: Vec::new(),
             above_fit_styles,
             root_authored_height: None,
+            carried_non_reused,
             retained_rebuilt: 0,
             retained_region_reads: Vec::new(),
             eager_scroll_culls: self.eager_scroll_culls.take(),
@@ -654,7 +655,7 @@ impl Measurement<'_> {
         taffy.finish_flatten();
         let root_id = nodes[0].taffy;
         let mut solved_boundary: Option<(usize, crate::memo::CleanScrollport)> = None;
-        let (mut layout, mut nodes, above_fit_styles) = if let Some(eb) = emit_boundary {
+        let (mut layout, mut nodes, above_fit_styles, carried_non_reused) = if let Some(eb) = emit_boundary {
             let (old_scroll_idx, old_scroll_end) = (eb.old_scroll_idx, eb.old_scroll_end);
             match self.try_solve_remount_boundary(
                 text,
@@ -678,7 +679,7 @@ impl Measurement<'_> {
                             }
                         }
                     }
-                    (taffy, nodes, preserved_above_fit)
+                    (taffy, nodes, preserved_above_fit, false)
                 }
                 Err((blocker, b_idx_opt)) => {
                     pre_blocker = Some(blocker);
@@ -766,6 +767,7 @@ impl Measurement<'_> {
             selection: Vec::new(),
             above_fit_styles,
             root_authored_height: None,
+            carried_non_reused,
             retained_rebuilt: 0,
             retained_region_reads: Vec::new(),
             eager_scroll_culls: self.eager_scroll_culls.take(),

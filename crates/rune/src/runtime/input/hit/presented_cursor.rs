@@ -12,7 +12,8 @@ use super::grid::{
 };
 use crate::present::{
     FrameId, HitEntry, HitQuery, LayerContentKey, PresentBridge, PresentRect, PresentedFrame,
-    RetainedLayerContent, RetainedLayerId, SceneGeneration, TargetRegistry,
+    RetainedLayerContent, RetainedLayerId, RetainedTargetBinding, SceneGeneration, TargetId,
+    TargetRegistry,
 };
 use crate::runtime::RuntimeCore;
 
@@ -42,12 +43,24 @@ struct PresentedRunStamp {
     hit_order_ptr: usize,
 }
 
+type TargetSnap = (TargetId, u64, NodeId, [u32; 4]);
+
+#[inline]
+fn snap_target(t: &RetainedTargetBinding) -> TargetSnap {
+    let r = t.local_rect;
+    (
+        t.target,
+        u64::from(t.generation.0),
+        t.node_id,
+        [r.x.to_bits(), r.y.to_bits(), r.w.to_bits(), r.h.to_bits()],
+    )
+}
+
 /// Cached local-space [`SpatialGrid`] over one [`RetainedLayerContent::targets`] slice, keyed by
 /// [`LayerContentKey`] so 120 Hz `PoseOnly` scroll ticks reuse the same grid without rebuilding.
 struct LayerTargetGrid {
     key: LayerContentKey,
-    targets_len: usize,
-    targets_ptr: usize,
+    targets_snap: Vec<TargetSnap>,
     origin_x: f32,
     origin_y: f32,
     grid: SpatialGrid,
@@ -104,8 +117,7 @@ impl LayerTargetGrid {
         });
         Some(Self {
             key: content.key,
-            targets_len: len,
-            targets_ptr: content.targets.as_ptr().addr(),
+            targets_snap: content.targets.iter().map(snap_target).collect(),
             origin_x,
             origin_y,
             grid,
@@ -115,13 +127,19 @@ impl LayerTargetGrid {
     #[inline]
     fn matches(&self, content: &RetainedLayerContent) -> bool {
         self.key == content.key
-            && self.targets_len == content.targets.len()
-            && self.targets_ptr == content.targets.as_ptr().addr()
+            && self.targets_snap.len() == content.targets.len()
+            && self
+                .targets_snap
+                .iter()
+                .zip(&content.targets)
+                .all(|(snap, t)| *snap == snap_target(t))
     }
 
     #[inline]
     fn heap_bytes(&self) -> usize {
-        self.grid.retained_bytes()
+        self.grid
+            .retained_bytes()
+            .saturating_add(self.targets_snap.capacity().saturating_mul(size_of::<TargetSnap>()))
     }
 }
 

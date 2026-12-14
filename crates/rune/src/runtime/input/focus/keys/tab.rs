@@ -524,7 +524,7 @@ impl RuntimeCore {
         }
         if let Some(sp) = ctx.clamp_scope_path.as_deref() {
             if let Some(scope) = self.clamp_scope_node(sp) {
-                order.retain(|&i| i != scope && path_inside(&self.tree.nodes, i, scope));
+                order.retain(|&i| i != scope && node_in_subtree(&self.tree.nodes, i, scope));
             } else {
                 order.clear();
             }

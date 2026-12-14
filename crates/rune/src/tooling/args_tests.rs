@@ -708,14 +708,17 @@ fn non_tooling_release_builds_gate_overlay_vtable_and_live_tooling_hooks() {
             && erased.contains("DesktopOverlay::try_new"),
         "ErasedOverlay headless/desktop methods must remain present under tooling"
     );
+    assert!(
+        erased.contains(
+            "fn without_tooling_error() -> crate::tooling::StartError {\n    crate::tooling::StartError::Window(crate::tooling::WITHOUT_TOOLING.into())\n}"
+        ),
+        "window/spec/erased.rs must keep without_tooling_error() returning StartError::Window(WITHOUT_TOOLING)"
+    );
     let erased_overlay_pos = erased.find("impl ErasedWindow for ErasedOverlay").expect("ErasedOverlay impl");
     let erased_overlay = &erased[erased_overlay_pos..];
     assert!(
-        erased_overlay
-            .matches("Err(crate::tooling::StartError::Window(crate::tooling::WITHOUT_TOOLING.into()))")
-            .count()
-            >= 3,
-        "ErasedOverlay::headless, into_headless, and desktop must return Err(WITHOUT_TOOLING) without tooling"
+        erased_overlay.matches("Err(without_tooling_error())").count() >= 3,
+        "ErasedOverlay::headless, into_headless, and desktop must return Err(without_tooling_error()) without tooling"
     );
 
     let host = include_str!("../window/host.rs").replace("\r\n", "\n");
