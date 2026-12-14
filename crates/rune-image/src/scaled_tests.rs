@@ -353,3 +353,24 @@ fn web_scaled_preflight_and_resize_target_respect_source_and_output_limits() {
     assert!(scaled::web_resize_target(&jpeg, 1600, tight_out).is_err());
     assert_eq!(scaled::web_resize_target(&jpeg, 512, tight_out), Ok(Some((512, 341))));
 }
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[test]
+fn load_resized_jpeg_respects_exif_orientation_and_preserves_upright_intrinsic_size() {
+    use crate::SurfaceFit;
+
+    // 400x200 sensor JPEG with EXIF Rotate90 -> upright dimensions are 200x400.
+    let base_jpg = encode_solid_rgb_jpeg(400, 200, [40, 120, 200]);
+    let rotated_jpg = inject_jpeg_exif_orientation(&base_jpg, 6);
+    let cache = ImageCache::new(Arc::new(|| {}));
+
+    // Fit into 100x100 pt @ 1x -> upright 50x100, intrinsic stays upright 200x400.
+    let fit = cache.load_resized(rotated_jpg.clone(), [100.0, 100.0], 1.0, SurfaceFit::Fit);
+    assert_eq!(fit.wait(), Ok([50, 100]));
+    assert_eq!(fit.intrinsic_size(), Some([200.0, 400.0]));
+
+    // Fill a 100x80 pt @ 1x card -> upright 100x200 (covers width=100 at 1:1), intrinsic 200x400.
+    let fill = cache.load_resized(rotated_jpg, [100.0, 80.0], 1.0, SurfaceFit::Fill);
+    assert_eq!(fill.wait(), Ok([100, 200]));
+    assert_eq!(fill.intrinsic_size(), Some([200.0, 400.0]));
+}

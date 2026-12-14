@@ -31,6 +31,17 @@ pub(crate) use png::png_buffer_to_rgba8;
     )
 ))]
 pub(crate) use raster::decode_still_raster;
+#[cfg(any(
+    feature = "png",
+    all(
+        not(all(target_arch = "wasm32", target_os = "unknown")),
+        any(feature = "jpeg", feature = "gif", feature = "webp", feature = "bmp", feature = "ico", feature = "exr")
+    )
+))]
+#[allow(unused_imports)]
+pub(crate) use raster::decode_still_raster_alive;
+#[allow(unused_imports)]
+pub(crate) use raster::{StillRaster, oriented_intrinsic, swaps_axes};
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) use raster::disabled_codec_error;
 pub use raster::{RgbaImage, RgbaPixel};
@@ -39,7 +50,9 @@ pub use raster::{png_rgba_bytes, png_rgba8};
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 use crate::image::{Image, Input};
-use crate::mips::{downsample_rgba_to_with_max_source, mip_chain_with_options};
+use crate::mips::{
+    ResizeTarget, downsample_rgba_to_with_max_source_alive, mip_chain_with_options_alive,
+};
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 use crate::pixels;
 use crate::svg::svg_rgba_with_size_and_limits;
@@ -85,14 +98,75 @@ pub(crate) const INLINE_RGBA_PIXELS: u64 = 64 * 64;
 /// pages for the process's life). Task threads reserve the stack `MAX_SVG_DEPTH` needs
 /// (`rune_core::task`'s `STACK`).
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-enum DecodeWork {
+pub(crate) enum DecodeWork {
     Job(Job),
     PublishTail(Weak<State>),
 }
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-static DECODING: Mutex<(std::collections::VecDeque<DecodeWork>, usize)> =
-    Mutex::new((std::collections::VecDeque::new(), 0));
+struct QueuedWork {
+    work: DecodeWork,
+    enqueued_seq: u64,
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub(crate) struct DecodeQueue {
+    pending: Vec<QueuedWork>,
+    workers: usize,
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+impl DecodeQueue {
+    pub(crate) const fn new() -> Self {
+        Self { pending: Vec::new(), workers: 0 }
+    }
+
+    pub(crate) fn push(&mut self, work: DecodeWork) -> u64 {
+        let seq = crate::next_request_seq();
+        self.pending.push(QueuedWork { work, enqueued_seq: seq });
+        seq
+    }
+
+    /// Pops the highest-recency live work item (LIFO across scroll bursts, dynamically promoted
+    /// when `State::touch_request_seq` is bumped on cache hit or draw), collecting cancelled/dead
+    /// entries into `dead` so the caller drops them outside the queue lock.
+    pub(crate) fn pop_next(&mut self, dead: &mut Vec<DecodeWork>) -> Option<DecodeWork> {
+        let mut i = 0;
+        let mut best_idx: Option<usize> = None;
+        let mut best_key: (u64, u64) = (0, 0);
+        while i < self.pending.len() {
+            let enqueued = self.pending[i].enqueued_seq;
+            let prio = match &self.pending[i].work {
+                DecodeWork::PublishTail(weak) => (weak.strong_count() > 0).then_some(u64::MAX),
+                DecodeWork::Job(job) => match &job.target {
+                    JobTarget::Image(weak) => {
+                        weak.upgrade().map(|s| s.request_seq().max(enqueued))
+                    }
+                    JobTarget::Reload(handle) => {
+                        handle.is_wanted().then(|| handle.request_seq().max(enqueued))
+                    }
+                    JobTarget::Pixels { target, ticket } => {
+                        target.is_current(*ticket).then_some(enqueued)
+                    }
+                },
+            };
+            let Some(priority) = prio else {
+                dead.push(self.pending.swap_remove(i).work);
+                continue;
+            };
+            let key = (priority, enqueued);
+            if best_idx.is_none() || key > best_key {
+                best_idx = Some(i);
+                best_key = key;
+            }
+            i += 1;
+        }
+        best_idx.map(|idx| self.pending.swap_remove(idx).work)
+    }
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+static DECODING: Mutex<DecodeQueue> = Mutex::new(DecodeQueue::new());
 
 /// Queues `job`, and starts a decoder for it while fewer than one per core (at most
 /// [`DECODERS`]) run. False when no decoder runs and none could start.
@@ -109,27 +183,31 @@ pub(crate) fn publish_tail_later(state: Weak<State>) -> bool {
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 fn enqueue_work(work: DecodeWork) -> bool {
     let mut d = DECODING.lock().unwrap_or_else(|e| e.into_inner());
-    d.0.push_back(work);
+    let seq = d.push(work);
     let most = DECODERS.min(std::thread::available_parallelism().map_or(1, |n| n.get()));
-    if d.1 >= most {
+    if d.workers >= most {
         return true;
     }
-    d.1 += 1;
+    d.workers += 1;
     drop(d);
     let err = match rune_core::task::spawn("rune-images", decode_jobs) {
         Ok(()) => return true,
         Err(err) => err,
     };
+    let mut dropped_work = None;
     let has_worker = {
         let mut d = DECODING.lock().unwrap_or_else(|e| e.into_inner());
-        d.1 -= 1;
-        if d.1 > 0 {
+        d.workers -= 1;
+        if d.workers > 0 {
             true
         } else {
-            d.0.pop_back();
+            if let Some(pos) = d.pending.iter().rposition(|w| w.enqueued_seq == seq) {
+                dropped_work = Some(d.pending.swap_remove(pos).work);
+            }
             false
         }
     };
+    drop(dropped_work);
     let severity = if has_worker {
         rune_core::diagnostic::DiagnosticSeverity::Degraded
     } else {
@@ -157,8 +235,8 @@ fn decode_jobs() {
             }
             let respawn = {
                 let mut d = DECODING.lock().unwrap_or_else(|e| e.into_inner());
-                if d.0.is_empty() {
-                    d.1 -= 1;
+                if d.pending.is_empty() {
+                    d.workers -= 1;
                     false
                 } else {
                     true
@@ -169,7 +247,7 @@ fn decode_jobs() {
             {
                 {
                     let mut d = DECODING.lock().unwrap_or_else(|e| e.into_inner());
-                    d.1 -= 1;
+                    d.workers -= 1;
                 }
                 rune_core::diagnostic::emit(
                     rune_core::diagnostic::DiagnosticSubsystem::Image,
@@ -182,15 +260,21 @@ fn decode_jobs() {
         }
     }
     let mut guard = DecodeGuard { active: true };
+    let mut dead = Vec::new();
     loop {
         let work = {
             let mut d = DECODING.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(work) = d.0.pop_front() else {
-                d.1 -= 1;
+            let next = d.pop_next(&mut dead);
+            if next.is_none() {
+                d.workers -= 1;
                 guard.active = false;
-                return;
-            };
-            work
+            }
+            next
+        };
+        // Drop dead/cancelled jobs outside the `DECODING` lock.
+        dead.clear();
+        let Some(work) = work else {
+            return;
         };
         let job = match work {
             DecodeWork::PublishTail(weak) => {
@@ -470,87 +554,139 @@ pub(crate) fn decode_scaled_with_limits_alive(
     limits: ImageLimits,
     alive: &dyn Fn() -> bool,
 ) -> Option<Result<Decoded, ImageError>> {
-    decode_alive(bytes, Some(max_px), limits, alive)
+    decode_alive(bytes, Some(ResizeTarget::max_square(max_px)), limits, alive)
+}
+
+pub(crate) fn decode_resized_with_limits_alive(
+    bytes: Arc<[u8]>,
+    resize: ResizeTarget,
+    limits: ImageLimits,
+    alive: &dyn Fn() -> bool,
+) -> Option<Result<Decoded, ImageError>> {
+    decode_alive(bytes, Some(resize), limits, alive)
+}
+
+pub(crate) fn svg_target_px(bytes: &[u8], target: ResizeTarget, limits: ImageLimits) -> u32 {
+    if !target.preserve_intrinsic {
+        return target.max_px();
+    }
+    let Ok((iw, ih)) = crate::svg::svg_preflight_dimensions(bytes, limits) else {
+        return target.max_px();
+    };
+    if iw == 0 || ih == 0 {
+        return target.max_px();
+    }
+    let (iwf, ihf) = (f64::from(iw), f64::from(ih));
+    let (twf, thf) = (f64::from(target.width), f64::from(target.height));
+    let scale = match target.fit {
+        crate::place::SurfaceFit::Fit => (twf / iwf).min(thf / ihf),
+        crate::place::SurfaceFit::Fill => (twf / iwf).max(thf / ihf),
+        crate::place::SurfaceFit::Stretch => return target.max_px(),
+    };
+    (iwf.max(ihf) * scale).round().clamp(1.0, f64::from(MAX_SIDE)) as u32
 }
 
 fn decode_alive(
     bytes: Arc<[u8]>,
-    max_px: Option<u32>,
+    resize: Option<ResizeTarget>,
     limits: ImageLimits,
     alive: &dyn Fn() -> bool,
 ) -> Option<Result<Decoded, ImageError>> {
     if !alive() { return None; }
+    let max_px = resize.map(ResizeTarget::max_px);
     if crate::ktx2::is_ktx2(&bytes) {
         return crate::ktx2::decode_bytes_with_limits(&bytes, max_px, limits, alive);
     }
     if is_svg(&bytes) {
-        let (w, h, intrinsic, rgba) = match svg_rgba_with_size_and_limits(&bytes, max_px.unwrap_or(0), limits) {
+        let svg_px = resize.map_or(0, |t| svg_target_px(&bytes, t, limits));
+        let (w, h, intrinsic, rgba) = match svg_rgba_with_size_and_limits(&bytes, svg_px, limits) {
             Ok(v) => v,
             Err(e) => return Some(Err(e)),
         };
         if !alive() { return None; }
-        return Some(mip_chain_with_options(w, h, &rgba, Some(intrinsic), ColorGamut::Srgb, limits.mips()));
+        return mip_chain_with_options_alive(w, h, &rgba, Some(intrinsic), ColorGamut::Srgb, limits.mips(), alive);
     }
-    let (w, h, rgba, gamut) = if avif::is_avif(&bytes) {
-        let avif_limits = if max_px.is_some() { limits.for_source_decode() } else { limits };
+    let raster = if avif::is_avif(&bytes) {
+        let avif_limits = if resize.is_some() { limits.for_source_decode() } else { limits };
         let (w, h, rgba) = match avif::rgba_with_limits(&bytes, avif_limits) {
             Ok(v) => v,
             Err(e) => return Some(Err(e)),
         };
         if !alive() { return None; }
-        if let Some(max_px) = max_px {
-            let (nw, nh) = crate::mips::scaled_dimensions(w, h, max_px);
+        if let Some(target) = resize {
+            let (nw, nh) = target.dimensions(w, h);
             if !limits.fits(nw, nh, 4) {
                 return Some(Err(over_budget()));
             }
-            match downsample_rgba_to_with_max_source(w, h, rgba, nw, nh, limits.max_source_side()) {
-                Ok((rw, rh, rgba)) => (rw, rh, rgba, ColorGamut::Srgb),
+            let (rw, rh, rgba) = match downsample_rgba_to_with_max_source_alive(w, h, rgba, nw, nh, limits.max_source_side(), alive)? {
+                Ok(v) => v,
                 Err(e) => return Some(Err(e)),
+            };
+            StillRaster {
+                width: rw,
+                height: rh,
+                rgba,
+                gamut: ColorGamut::Srgb,
+                intrinsic: target.preserve_intrinsic.then_some([w as f32, h as f32]),
             }
         } else {
-            return Some(mip_chain_with_options(w, h, &rgba, None, ColorGamut::Srgb, limits.mips()));
+            return mip_chain_with_options_alive(w, h, &rgba, None, ColorGamut::Srgb, limits.mips(), alive);
         }
     } else if jxl::is_jxl(&bytes) {
-        let jxl_limits = if max_px.is_some() { limits.for_source_decode() } else { limits };
+        let jxl_limits = if resize.is_some() { limits.for_source_decode() } else { limits };
         let (w, h, rgba) = match jxl::rgba_with_limits(&bytes, jxl_limits) {
             Ok(v) => v,
             Err(e) => return Some(Err(e)),
         };
         if !alive() { return None; }
-        if let Some(max_px) = max_px {
-            let (nw, nh) = crate::mips::scaled_dimensions(w, h, max_px);
+        if let Some(target) = resize {
+            let (nw, nh) = target.dimensions(w, h);
             if !limits.fits(nw, nh, 4) {
                 return Some(Err(over_budget()));
             }
-            match downsample_rgba_to_with_max_source(w, h, rgba, nw, nh, limits.max_source_side()) {
-                Ok((rw, rh, rgba)) => (rw, rh, rgba, ColorGamut::Srgb),
+            let (rw, rh, rgba) = match downsample_rgba_to_with_max_source_alive(w, h, rgba, nw, nh, limits.max_source_side(), alive)? {
+                Ok(v) => v,
                 Err(e) => return Some(Err(e)),
+            };
+            StillRaster {
+                width: rw,
+                height: rh,
+                rgba,
+                gamut: ColorGamut::Srgb,
+                intrinsic: target.preserve_intrinsic.then_some([w as f32, h as f32]),
             }
         } else {
-            return Some(mip_chain_with_options(w, h, &rgba, None, ColorGamut::Srgb, limits.mips()));
+            return mip_chain_with_options_alive(w, h, &rgba, None, ColorGamut::Srgb, limits.mips(), alive);
         }
     } else if heif::is_heif(&bytes) {
-        let heif_limits = if max_px.is_some() { limits.for_source_decode() } else { limits };
+        let heif_limits = if resize.is_some() { limits.for_source_decode() } else { limits };
         let (w, h, rgba, gamut) = match heif::rgba_with_limits(&bytes, heif_limits) {
             Ok(v) => v,
             Err(e) => return Some(Err(e.into())),
         };
         if !alive() { return None; }
-        if let Some(max_px) = max_px {
-            let (nw, nh) = crate::mips::scaled_dimensions(w, h, max_px);
+        if let Some(target) = resize {
+            let (nw, nh) = target.dimensions(w, h);
             if !limits.fits(nw, nh, 4) {
                 return Some(Err(over_budget()));
             }
-            match downsample_rgba_to_with_max_source(w, h, rgba, nw, nh, limits.max_source_side()) {
-                Ok((rw, rh, rgba)) => (rw, rh, rgba, gamut),
+            let (rw, rh, rgba) = match downsample_rgba_to_with_max_source_alive(w, h, rgba, nw, nh, limits.max_source_side(), alive)? {
+                Ok(v) => v,
                 Err(e) => return Some(Err(e)),
+            };
+            StillRaster {
+                width: rw,
+                height: rh,
+                rgba,
+                gamut,
+                intrinsic: target.preserve_intrinsic.then_some([w as f32, h as f32]),
             }
         } else {
-            return Some(mip_chain_with_options(w, h, &rgba, None, gamut, limits.mips()));
+            return mip_chain_with_options_alive(w, h, &rgba, None, gamut, limits.mips(), alive);
         }
     } else {
         let bytes: Arc<[u8]> = if bytes.starts_with(b"icns") {
-            let icns_limits = if max_px.is_some() { limits.for_source_decode() } else { limits };
+            let icns_limits = if resize.is_some() { limits.for_source_decode() } else { limits };
             match icns_png_with_limits(&bytes, icns_limits) {
                 Ok(b) => Arc::from(b),
                 Err(e) => return Some(Err(e)),
@@ -558,7 +694,50 @@ fn decode_alive(
         } else {
             bytes
         };
-        if limits.first_frame_only() || max_px.is_none() || limits.stream_animations_over().is_some() {
+        #[cfg(any(
+            feature = "png",
+            all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "gif", feature = "webp"))
+        ))]
+        if let Some(target) = resize
+            && target.preserve_intrinsic
+            && (limits.first_frame_only() || limits.stream_animations_over().is_none())
+        {
+            match animated::decode_first_frame_rgba(&bytes, limits.for_source_decode()) {
+                animated::AnimatedFirstFrame::Done(Ok((w, h, rgba, gamut))) => {
+                    if !alive() { return None; }
+                    let (nw, nh) = target.dimensions(w, h);
+                    if !limits.fits(nw, nh, 4) {
+                        return Some(Err(over_budget()));
+                    }
+                    let (rw, rh, rgba) = match downsample_rgba_to_with_max_source_alive(
+                        w,
+                        h,
+                        rgba,
+                        nw,
+                        nh,
+                        limits.max_source_side(),
+                        alive,
+                    )? {
+                        Ok(v) => v,
+                        Err(e) => return Some(Err(e)),
+                    };
+                    return mip_chain_with_options_alive(
+                        rw,
+                        rh,
+                        &rgba,
+                        Some([w as f32, h as f32]),
+                        gamut,
+                        limits.mips(),
+                        alive,
+                    );
+                }
+                animated::AnimatedFirstFrame::Done(Err(e)) => return Some(Err(e)),
+                animated::AnimatedFirstFrame::NotAnimated => {}
+            }
+        }
+        if (resize.is_none() || !resize.is_some_and(|r| r.preserve_intrinsic) || limits.stream_animations_over().is_some())
+            && (limits.first_frame_only() || resize.is_none() || limits.stream_animations_over().is_some())
+        {
             match animated::decode_with_limits(&bytes, max_px, limits, alive) {
                 animated::AnimatedDecode::Done(res) => return Some(res),
                 animated::AnimatedDecode::Cancelled => return None,
@@ -566,14 +745,22 @@ fn decode_alive(
             }
         }
         if !alive() { return None; }
-        match raster::decode_still_raster_with_limits(&bytes, limits, max_px, alive) {
+        match raster::decode_still_raster_with_limits(&bytes, limits, resize, alive) {
             Some(Ok(v)) => v,
             Some(Err(e)) => return Some(Err(e)),
             None => return None,
         }
     };
     if !alive() { return None; }
-    Some(mip_chain_with_options(w, h, &rgba, None, gamut, limits.mips()))
+    mip_chain_with_options_alive(
+        raster.width,
+        raster.height,
+        &raster.rgba,
+        raster.intrinsic,
+        raster.gamut,
+        limits.mips(),
+        alive,
+    )
 }
 
 pub(crate) type DecodedRgba = (u32, u32, Vec<u8>, ColorGamut);

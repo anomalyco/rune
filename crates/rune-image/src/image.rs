@@ -7,20 +7,19 @@ use std::sync::mpsc;
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 use crate::app_icon;
-use crate::decode::{decode_scaled_with_limits_alive, decode_with_limits_alive};
+use crate::decode::{
+    decode_resized_with_limits_alive, decode_scaled_with_limits_alive, decode_with_limits_alive,
+};
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-use crate::decode::{has_svg_extension, is_svg};
+use crate::decode::{has_svg_extension, is_svg, svg_target_px};
 use crate::freedesktop;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 use crate::from_url;
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-use crate::mips::mip_chain_with_options;
-use crate::mips::{mip_chain, mip_chain_with_intrinsic};
+use crate::mips::{ResizeTarget, mip_chain_with_options_alive};
 use crate::pixels::Pixels;
 use crate::svg::svg_rgba_with_size;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 use crate::svg::svg_rgba_with_size_and_limits;
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 use crate::ColorGamut;
 use crate::{DecodeFailure, Decoded, DecodedSlot, ImageError, ImageId, ImageLimits, State};
 
@@ -43,7 +42,13 @@ impl Image {
     /// The shared static pixel handle, ready to pass to `El::pixels` after decoding. While
     /// any clone of it lives (an element drawing it), the cache hands back this image.
     pub(crate) fn state(&self) -> &Arc<State> { &self.0 }
-    pub fn pixels(&self) -> &Pixels { &self.1 }
+    pub fn pixels(&self) -> &Pixels {
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        if !self.0.is_ready() {
+            self.0.touch_request_seq();
+        }
+        &self.1
+    }
     /// Returns a derived [`Pixels`] sharing this image's decoded frames and cache lifetime with a
     /// dedicated atlas slot, wake source, and per-view [`AnimationControl`](crate::AnimationControl).
     ///
@@ -52,6 +57,10 @@ impl Image {
     /// pixel buffers or disturbing one another. Transport calls issued on `control` before async
     /// decode finishes take effect on the first rendered frame.
     pub fn controlled(&self, control: &crate::AnimationControl) -> Pixels {
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        if !self.0.is_ready() {
+            self.0.touch_request_seq();
+        }
         self.1.with_animation_control(control)
     }
     pub fn id(&self) -> ImageId { self.0.id }
@@ -193,6 +202,10 @@ impl Image {
     /// on the upload worker and wake the app when resident. No-op for multi-frame animations or
     /// failed decodes.
     pub fn warm(&self) {
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        if !self.0.is_ready() {
+            self.0.touch_request_seq();
+        }
         self.0.gpu.mark_warm_requested();
         crate::residency::touch_warm_source(self.1.id);
         if self.is_resident() {
@@ -489,6 +502,7 @@ pub(crate) enum Input {
     EncodedLimited(Arc<[u8]>, Box<ImageLimits>),
     EncodedScaled(Arc<[u8]>, u32),
     EncodedScaledLimited(Arc<[u8]>, u32, Box<ImageLimits>),
+    EncodedResized(Box<(Arc<[u8]>, ResizeTarget, ImageLimits)>),
     Rgba(u32, u32, Arc<[u8]>),
     Blocks(Box<crate::Blocks>),
     Icon(
@@ -503,6 +517,8 @@ pub(crate) enum Input {
     FileLimited(Box<(std::path::PathBuf, u32, ImageLimits)>),
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     FileScaled(Box<(std::path::PathBuf, u32, ImageLimits)>),
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    FileResized(Box<(std::path::PathBuf, ResizeTarget, ImageLimits)>),
     /// `ImageCache::url`, and `ImageCache::file` on web.
     Url(String, u32),
     /// `ImageCache::file_with_limits` on web.
@@ -511,6 +527,9 @@ pub(crate) enum Input {
     /// `ImageCache::file_scaled` / `file_scaled_with_limits` on web.
     #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
     UrlScaled(Box<(String, u32, ImageLimits)>),
+    /// `ImageCache::file_resized` / `file_resized_with_limits` on web.
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    UrlResized(Box<(String, ResizeTarget, ImageLimits)>),
     /// A decoder that panics, standing in for a codec bug.
     #[cfg(test)]
     Panic,
@@ -556,21 +575,25 @@ impl Input {
             Input::EncodedLimited(bytes, limits) => decode_with_limits_alive(bytes, *limits, alive).map(|r| r.map_err(DecodeFailure::from)),
             Input::EncodedScaled(bytes, max_px) => decode_scaled_with_limits_alive(bytes, max_px, ImageLimits::new(), alive).map(|r| r.map_err(DecodeFailure::from)),
             Input::EncodedScaledLimited(bytes, max_px, limits) => decode_scaled_with_limits_alive(bytes, max_px, *limits, alive).map(|r| r.map_err(DecodeFailure::from)),
-            Input::Rgba(w, h, bytes) => Some(mip_chain(w, h, &bytes).map_err(DecodeFailure::from)),
+            Input::EncodedResized(resized) => {
+                let (bytes, target, limits) = *resized;
+                decode_resized_with_limits_alive(bytes, target, limits, alive).map(|r| r.map_err(DecodeFailure::from))
+            }
+            Input::Rgba(w, h, bytes) => mip_chain_with_options_alive(w, h, &bytes, None, ColorGamut::Srgb, true, alive).map(|r| r.map_err(DecodeFailure::from)),
             Input::Blocks(blocks) => Some(crate::blocks::BlockMipChain::from_blocks(*blocks, ImageLimits::new()).map_err(DecodeFailure::from)),
             Input::Svg(bytes, px) => {
                 let (w, h, intrinsic, rgba) = match svg_rgba_with_size(&bytes, px) {
                     Ok(v) => v,
                     Err(e) => return Some(Err(DecodeFailure::from(e))),
                 };
-                if !alive() { return None; }
-                Some(mip_chain_with_intrinsic(w, h, &rgba, Some(intrinsic)).map_err(DecodeFailure::from))
+                mip_chain_with_options_alive(w, h, &rgba, Some(intrinsic), ColorGamut::Srgb, true, alive).map(|r| r.map_err(DecodeFailure::from))
             }
             Input::Icon(_) => Some(Err(DecodeFailure::from(ImageError("filesystem images are unsupported on web".into())))),
             Input::ThemedIcon(req) => Some(freedesktop::decode_themed_request(*req)),
             Input::Url(url, _) => Some(Err(DecodeFailure::from(ImageError(format!("{url}: fetched, not decoded"))))),
             Input::UrlLimited(limited) => Some(Err(DecodeFailure::from(ImageError(format!("{}: fetched, not decoded", limited.0))))),
             Input::UrlScaled(scaled) => Some(Err(DecodeFailure::from(ImageError(format!("{}: fetched, not decoded", scaled.0))))),
+            Input::UrlResized(resized) => Some(Err(DecodeFailure::from(ImageError(format!("{}: fetched, not decoded", resized.0))))),
             #[cfg(test)]
             Input::Panic => panic!("decoder bug"),
         }
@@ -591,15 +614,18 @@ impl Input {
             Input::EncodedLimited(bytes, limits) => decode_with_limits_alive(bytes, *limits, alive).map(wrap),
             Input::EncodedScaled(bytes, max_px) => decode_scaled_with_limits_alive(bytes, max_px, ImageLimits::new(), alive).map(wrap),
             Input::EncodedScaledLimited(bytes, max_px, limits) => decode_scaled_with_limits_alive(bytes, max_px, *limits, alive).map(wrap),
-            Input::Rgba(w, h, bytes) => Some(wrap(mip_chain(w, h, &bytes))),
+            Input::EncodedResized(resized) => {
+                let (bytes, target, limits) = *resized;
+                decode_resized_with_limits_alive(bytes, target, limits, alive).map(wrap)
+            }
+            Input::Rgba(w, h, bytes) => mip_chain_with_options_alive(w, h, &bytes, None, ColorGamut::Srgb, true, alive).map(wrap),
             Input::Blocks(blocks) => Some(wrap(crate::blocks::BlockMipChain::from_blocks(*blocks, ImageLimits::new()))),
             Input::Svg(bytes, px) => {
                 let (w, h, intrinsic, rgba) = match svg_rgba_with_size(&bytes, px) {
                     Ok(v) => v,
                     Err(e) => return Some(DecodeOutcome::Decoded(Err(DecodeFailure::from(e)))),
                 };
-                if !alive() { return None; }
-                Some(wrap(mip_chain_with_intrinsic(w, h, &rgba, Some(intrinsic))))
+                mip_chain_with_options_alive(w, h, &rgba, Some(intrinsic), ColorGamut::Srgb, true, alive).map(wrap)
             }
             Input::Icon(icon) => {
                 let (path, nominal_px, scale, raster_px) = *icon;
@@ -619,8 +645,7 @@ impl Input {
                         Ok(v) => v,
                         Err(e) => return Some(DecodeOutcome::Decoded(Err(DecodeFailure::from(e)))),
                     };
-                    if !alive() { return None; }
-                    Some(wrap(mip_chain_with_intrinsic(w, h, &rgba, Some(intrinsic))))
+                    mip_chain_with_options_alive(w, h, &rgba, Some(intrinsic), ColorGamut::Srgb, true, alive).map(wrap)
                 } else {
                     decode_with_limits_alive(Arc::from(bytes), ImageLimits::new(), alive).map(wrap)
                 }
@@ -639,8 +664,7 @@ impl Input {
                         Ok(v) => v,
                         Err(e) => return Some(DecodeOutcome::Decoded(Err(DecodeFailure::from(e)))),
                     };
-                    if !alive() { return None; }
-                    Some(wrap(mip_chain_with_options(w, h, &rgba, Some(intrinsic), ColorGamut::Srgb, limits.mips())))
+                    mip_chain_with_options_alive(w, h, &rgba, Some(intrinsic), ColorGamut::Srgb, limits.mips(), alive).map(wrap)
                 } else {
                     decode_with_limits_alive(Arc::from(bytes), limits, alive).map(wrap)
                 }
@@ -660,10 +684,30 @@ impl Input {
                         Ok(v) => v,
                         Err(e) => return Some(DecodeOutcome::Decoded(Err(DecodeFailure::from(e)))),
                     };
-                    if !alive() { return None; }
-                    Some(wrap(mip_chain_with_options(w, h, &rgba, Some(intrinsic), ColorGamut::Srgb, limits.mips())))
+                    mip_chain_with_options_alive(w, h, &rgba, Some(intrinsic), ColorGamut::Srgb, limits.mips(), alive).map(wrap)
                 } else {
                     decode_scaled_with_limits_alive(Arc::from(bytes), max_px, limits, alive).map(wrap)
+                }
+            }
+            Input::FileResized(resized) => {
+                let (path, target, limits) = *resized;
+                let max_file_bytes = crate::MAX_ALLOC.max(limits.max_source_alloc());
+                let bytes = match crate::ktx2::read_file_or_ktx2_with_hook(&path, max_file_bytes, Some(target.max_px()), limits, alive, on_ktx2)? {
+                    Ok(crate::ktx2::FileOrKtx2::Ktx2 { decoded }) => return Some(DecodeOutcome::Decoded(Ok(decoded))),
+                    Ok(crate::ktx2::FileOrKtx2::Followed(c)) => return Some(DecodeOutcome::Followed(c)),
+                    Ok(crate::ktx2::FileOrKtx2::Bytes(b)) => b,
+                    Err(e) => return Some(DecodeOutcome::Decoded(Err(e))),
+                };
+                if !alive() { return None; }
+                if has_svg_extension(&path) || is_svg(&bytes) {
+                    let svg_px = svg_target_px(&bytes, target, limits);
+                    let (w, h, intrinsic, rgba) = match svg_rgba_with_size_and_limits(&bytes, svg_px, limits) {
+                        Ok(v) => v,
+                        Err(e) => return Some(DecodeOutcome::Decoded(Err(DecodeFailure::from(e)))),
+                    };
+                    mip_chain_with_options_alive(w, h, &rgba, Some(intrinsic), ColorGamut::Srgb, limits.mips(), alive).map(wrap)
+                } else {
+                    decode_resized_with_limits_alive(Arc::from(bytes), target, limits, alive).map(wrap)
                 }
             }
             Input::Url(url, px) => {
