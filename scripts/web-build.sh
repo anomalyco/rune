@@ -182,7 +182,7 @@ write_html() {
         import="import init from './app.js?v=${js_hash}';"
         load="await init({ module_or_path: './app_bg.wasm?v=${wasm_hash}' });"
     fi
-    cat > "$out/index.html" <<HTML
+    cat > "$out/index.html" <<HTML || return 1
 <!doctype html>
 $marker
 <html lang="en">
@@ -341,7 +341,7 @@ sys.stdout.write(next(iter(dirs)))
                 echo "missing Rune full Inter face: $dir/$face" >&2
                 return 1
             fi
-            cp "$dir/$face" "$dest/"
+            cp "$dir/$face" "$dest/" || return 1
         done
     fi
 }
@@ -447,13 +447,13 @@ sys.stdout.write(next(iter(dirs)))
         if [[ $dir != /* && $dir != [A-Za-z]:/* && -n ${root:-} && -d "$root/$dir" ]]; then
             dir="$root/$dir"
         fi
-        mkdir -p "$dest/math"
+        mkdir -p "$dest/math" || return 1
         for asset in "${assets[@]}"; do
             if [[ ! -f "$dir/$asset" ]]; then
                 echo "missing Rune math asset: $dir/$asset" >&2
                 return 1
             fi
-            cp "$dir/$asset" "$dest/math/"
+            cp "$dir/$asset" "$dest/math/" || return 1
         done
     fi
 }
@@ -563,7 +563,7 @@ sys.stdout.write(next(iter(dirs)))
             echo "missing Rune highlights module: $dir/highlights.wasm" >&2
             return 1
         fi
-        cp "$dir/highlights.wasm" "$dest/highlights.wasm"
+        cp "$dir/highlights.wasm" "$dest/highlights.wasm" || return 1
     fi
 }
 
@@ -1252,6 +1252,103 @@ sys.stdout.write(next(iter(dirs)))
     fi
 }
 
+# Publishes staged files from `$next` into `$out` non-destructively (installing each file
+# individually without `rm -rf` on shared directories such as `math/` or `snippets/`), records
+# sorted relative POSIX file paths in `.rune-web-build-manifest`, prunes only exact stale file
+# paths from the previous manifest, and removes now-empty subdirectories bottom-up with `rmdir`.
+publish_staged_output() {
+    local next_dir=$1 out_dir=$2
+    python3 - "$next_dir" "$out_dir" <<'PY'
+import os, pathlib, sys
+
+next_dir = pathlib.Path(sys.argv[1])
+out_dir = pathlib.Path(sys.argv[2])
+manifest_name = ".rune-web-build-manifest"
+prev_manifest = out_dir / manifest_name
+next_manifest = next_dir / manifest_name
+
+MANAGED_FILES = {
+    "app.js",
+    "app.d.ts",
+    "app_bg.wasm",
+    "app_bg.wasm.d.ts",
+    "app-webgl.js",
+    "app-webgl.d.ts",
+    "app-webgl_bg.wasm",
+    "app-webgl_bg.wasm.d.ts",
+    "loader.js",
+    "Inter-Regular.ttf",
+    "Inter-Medium.ttf",
+    "Inter-SemiBold.ttf",
+    "highlights.wasm",
+    "mermaid.wasm",
+    "spell.wasm",
+}
+MANAGED_DIRS = {"snippets", "math"}
+
+
+def is_allowed_manifest_path(rel: str) -> bool:
+    if not rel or rel.startswith("/") or "\\" in rel:
+        return False
+    parts = rel.split("/")
+    if any(p in ("", ".", "..") or ":" in p for p in parts):
+        return False
+    if rel in (manifest_name, "index.html"):
+        return False
+    if len(parts) == 1:
+        return parts[0] in MANAGED_FILES
+    return parts[0] in MANAGED_DIRS
+
+
+new_files = []
+for dirpath, dirnames, filenames in os.walk(next_dir, followlinks=False):
+    dirnames.sort()
+    filenames.sort()
+    for name in filenames:
+        p = pathlib.Path(dirpath) / name
+        rel = p.relative_to(next_dir).as_posix()
+        if rel in (manifest_name, "index.html"):
+            continue
+        if p.is_symlink():
+            sys.exit(f"refusing symlink in staged web build output: {rel}")
+        new_files.append(rel)
+
+new_files.sort()
+new_set = set(new_files)
+next_manifest.write_text("".join(f"{rel}\n" for rel in new_files), encoding="utf-8", newline="\n")
+
+to_prune = []
+if prev_manifest.is_file():
+    for raw in prev_manifest.read_text(encoding="utf-8").splitlines():
+        rel = raw.rstrip("\r")
+        if is_allowed_manifest_path(rel) and rel not in new_set:
+            to_prune.append(rel)
+
+for rel in new_files:
+    src = next_dir / rel
+    dst = out_dir / rel
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    os.replace(src, dst)
+
+for rel in to_prune:
+    target = out_dir / rel
+    if target.is_file() or target.is_symlink():
+        target.unlink()
+    parent = target.parent
+    while parent != out_dir:
+        try:
+            parent.rmdir()
+        except OSError:
+            break
+        parent = parent.parent
+
+os.replace(next_manifest, prev_manifest)
+
+for dirpath, _, _ in os.walk(next_dir, topdown=False, followlinks=False):
+    pathlib.Path(dirpath).rmdir()
+PY
+}
+
 build_once() {
     local start=$SECONDS
     # Build into a staging folder beside the output, then rename each file into place, so a
@@ -1289,59 +1386,7 @@ build_once() {
         cp "$script_dir/web-loader.mjs" "$next/loader.js" || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
         stamp_loader_versions "$next" || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
     fi
-    local managed_artifacts=(
-        app.js app.d.ts app_bg.wasm app_bg.wasm.d.ts
-        app-webgl.js app-webgl.d.ts app-webgl_bg.wasm app-webgl_bg.wasm.d.ts
-        loader.js snippets math
-        Inter-Regular.ttf Inter-Medium.ttf Inter-SemiBold.ttf
-        highlights.wasm mermaid.wasm spell.wasm
-    )
-    local manifest_name=".rune-web-build-manifest"
-    local prev_manifest="$out/$manifest_name"
-    local next_manifest="$next/$manifest_name"
-    local managed current_managed=()
-    for managed in "${managed_artifacts[@]}"; do
-        if [[ -e "$next/$managed" ]]; then
-            current_managed+=("$managed")
-        fi
-    done
-    if (( ${#current_managed[@]} )); then
-        printf '%s\n' "${current_managed[@]}" | LC_ALL=C sort > "$next_manifest" || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
-    else
-        : > "$next_manifest" || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
-    fi
-    local prune=()
-    if [[ -f "$prev_manifest" ]]; then
-        local prev_entry allowed
-        while IFS= read -r prev_entry || [[ -n $prev_entry ]]; do
-            prev_entry=${prev_entry%$'\r'}
-            [[ -n $prev_entry ]] || continue
-            allowed=false
-            for managed in "${managed_artifacts[@]}"; do
-                if [[ $prev_entry == "$managed" ]]; then
-                    allowed=true
-                    break
-                fi
-            done
-            if $allowed && [[ ! -e "$next/$prev_entry" ]]; then
-                prune+=("$prev_entry")
-            fi
-        done < "$prev_manifest" || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
-    fi
-    local entry base
-    for entry in "$next"/*; do
-        [[ -e $entry ]] || continue
-        base=$(basename "$entry") || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
-        if [[ -d $entry ]]; then
-            rm -rf "${out:?}/$base" || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
-        fi
-        mv -f "$entry" "$out/" || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
-    done
-    for managed in ${prune[@]+"${prune[@]}"}; do
-        rm -rf "${out:?}/$managed" || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
-    done
-    mv -f "$next_manifest" "$prev_manifest" || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
-    rmdir "$next" || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
+    publish_staged_output "$next" "$out" || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
     if $html; then
         if [[ ! -e $out/index.html ]] || grep -qF "$marker" "$out/index.html"; then
             write_html || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }

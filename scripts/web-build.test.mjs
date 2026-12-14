@@ -1230,13 +1230,20 @@ fi
         assert.ok(existsSync(join(ws.out, 'snippets')));
         assert.equal(readFileSync(join(ws.out, 'math', 'custom.txt'), 'utf8'), 'user-owned math\n');
 
-        // Defense in depth: even if non-allowlisted entries appeared in the manifest, never prune them.
+        const manifest2 = readFileSync(join(ws.out, '.rune-web-build-manifest'), 'utf8').trim().split(/\r?\n/);
+        assert.ok(
+            manifest2.some((line) => /^snippets\/rune-[0-9a-f]{16}\/inline0\.js$/.test(line)),
+            `manifest must track exact snippet file paths, got: ${manifest2.join(', ')}`,
+        );
+        assert.ok(!manifest2.includes('snippets'), 'manifest must record file paths, not directory names');
+
+        // Defense in depth: even if non-allowlisted or traversal entries appeared in the manifest, never prune them.
         writeFileSync(
             join(ws.out, '.rune-web-build-manifest'),
-            `${readFileSync(join(ws.out, '.rune-web-build-manifest'), 'utf8')}index.html\nfavicon.ico\n`,
+            `${readFileSync(join(ws.out, '.rune-web-build-manifest'), 'utf8')}index.html\nfavicon.ico\n../outside\n/abs.js\nmath/../favicon.ico\n`,
         );
 
-        // Build 3 (single-GPU without snippets or .d.ts): prunes manifest-tracked Rune outputs only.
+        // Build 3 (single-GPU without snippets or .d.ts): prunes manifest-tracked Rune files and now-empty snippet dirs only.
         rmSync(emitExtraFlag);
         execFileSync('bash', [SCRIPT, 'demo', '--out', ws.out], { cwd: ws.dir, env: ws.env });
 
@@ -1260,6 +1267,58 @@ fi
         assert.equal(readFileSync(join(ws.out, 'index.html'), 'utf8'), customHtml);
         assert.equal(readFileSync(join(ws.out, 'favicon.ico'), 'utf8'), 'ico-bytes');
         assert.equal(readFileSync(join(ws.out, '_headers'), 'utf8'), '/*\n  Cache-Control: public\n');
+    } finally {
+        rmSync(ws.dir, { recursive: true, force: true });
+    }
+});
+
+test('non-destructive publication preserves user math/custom.txt when math is enabled and prunes only Rune math files when disabled', () => {
+    const ws = makeStubWorkspace();
+    try {
+        const mathSrcDir = join(ws.dir, 'crates', 'rune-kit-core', 'assets', 'math');
+        mkdirSync(mathSrcDir, { recursive: true });
+        writeFileSync(join(mathSrcDir, 'ratex-math.wasm.deflate'), 'rune-ratex-bytes');
+        writeFileSync(join(mathSrcDir, 'katex-fonts.pack.deflate'), 'rune-katex-bytes');
+
+        const mathEnabledFlag = join(ws.dir, 'math-enabled');
+        writeFileSync(mathEnabledFlag, '1');
+        const cargoPath = join(ws.dir, 'bin', 'cargo');
+        const origCargo = readFileSync(cargoPath, 'utf8');
+        const ratexDep = toPosix(join(mathSrcDir, 'ratex-math.wasm.deflate'));
+        writeFileSync(
+            cargoPath,
+            origCargo.replace(
+                ': > "$artifact_dir/demo.d"',
+                `if [[ -f "${toPosix(mathEnabledFlag)}" ]]; then printf 'demo.wasm: %s\\n' '${ratexDep}' > "$artifact_dir/demo.d"; else : > "$artifact_dir/demo.d"; fi`,
+            ),
+        );
+        chmodSync(cargoPath, 0o755);
+
+        // Pre-existing user file inside math/ before math-enabled build.
+        mkdirSync(join(ws.out, 'math'), { recursive: true });
+        writeFileSync(join(ws.out, 'math', 'custom.txt'), 'keep-me-even-with-math\n');
+
+        // Build 1: math enabled -> installs Rune math assets beside math/custom.txt without deleting it.
+        execFileSync('bash', [SCRIPT, 'demo', '--out', ws.out], { cwd: ws.dir, env: ws.env });
+        assert.equal(readFileSync(join(ws.out, 'math', 'custom.txt'), 'utf8'), 'keep-me-even-with-math\n');
+        assert.equal(readFileSync(join(ws.out, 'math', 'ratex-math.wasm.deflate'), 'utf8'), 'rune-ratex-bytes');
+        assert.equal(readFileSync(join(ws.out, 'math', 'katex-fonts.pack.deflate'), 'utf8'), 'rune-katex-bytes');
+        const manifestWithMath = readFileSync(join(ws.out, '.rune-web-build-manifest'), 'utf8').trim().split(/\r?\n/);
+        assert.deepEqual(manifestWithMath, [
+            'app.js',
+            'app_bg.wasm',
+            'math/katex-fonts.pack.deflate',
+            'math/ratex-math.wasm.deflate',
+        ]);
+
+        // Build 2: math disabled -> prunes only Rune's math files while keeping math/ and math/custom.txt.
+        rmSync(mathEnabledFlag);
+        execFileSync('bash', [SCRIPT, 'demo', '--out', ws.out], { cwd: ws.dir, env: ws.env });
+        assert.equal(existsSync(join(ws.out, 'math', 'ratex-math.wasm.deflate')), false);
+        assert.equal(existsSync(join(ws.out, 'math', 'katex-fonts.pack.deflate')), false);
+        assert.equal(readFileSync(join(ws.out, 'math', 'custom.txt'), 'utf8'), 'keep-me-even-with-math\n');
+        const manifestWithoutMath = readFileSync(join(ws.out, '.rune-web-build-manifest'), 'utf8').trim().split(/\r?\n/);
+        assert.deepEqual(manifestWithoutMath, ['app.js', 'app_bg.wasm']);
     } finally {
         rmSync(ws.dir, { recursive: true, force: true });
     }
