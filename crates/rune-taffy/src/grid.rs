@@ -142,7 +142,9 @@ where
                     let RepetitionCount::Count(n) = rep.count() else {
                         return None;
                     };
-                    if !rep.tracks().all(|t| track_is_fast(t, definite_axis)) {
+                    if rep.lines_names().any(|mut names| names.next().is_some())
+                        || !rep.tracks().all(|t| track_is_fast(t, definite_axis))
+                    {
                         return None;
                     }
                     rep_count = n as usize;
@@ -213,11 +215,13 @@ where
     let col_base = view.store.scratch.grid_cols.len();
     let row_base = view.store.scratch.grid_rows.len();
     let item_base = view.store.scratch.grid_items.len();
-    let out = try_compute_grid_inner(view, node, inputs, col_base, row_base, item_base);
+    let occ_base = view.store.scratch.grid_occ.len();
+    let out = try_compute_grid_inner(view, node, inputs, col_base, row_base, item_base, occ_base);
     view.store.scratch.note_grid_peaks();
     view.store.scratch.grid_cols.truncate(col_base);
     view.store.scratch.grid_rows.truncate(row_base);
     view.store.scratch.grid_items.truncate(item_base);
+    view.store.scratch.grid_occ.truncate(occ_base);
     out
 }
 
@@ -229,6 +233,7 @@ fn try_compute_grid_inner<F>(
     col_base: usize,
     row_base: usize,
     item_base: usize,
+    occ_base: usize,
 ) -> Option<LayoutOutput>
 where
     F: FnMut(LayoutInput, Option<usize>, &CompactStyle) -> LayoutOutput,
@@ -243,9 +248,15 @@ where
     ) = {
         let style = view.get_grid_container_style(node);
         if style.direction() != Direction::Ltr
-            || style.grid_template_areas().is_some()
-            || style.grid_template_column_names().is_some()
-            || style.grid_template_row_names().is_some()
+            || style.grid_template_area_row_count() > 0
+            || style.grid_template_area_column_count() > 0
+            || style.grid_template_areas().is_some_and(|it| it.into_iter().next().is_some())
+            || style
+                .grid_template_column_names()
+                .is_some_and(|mut it| it.any(|mut names| names.next().is_some()))
+            || style
+                .grid_template_row_names()
+                .is_some_and(|mut it| it.any(|mut names| names.next().is_some()))
         {
             return None;
         }
@@ -396,7 +407,6 @@ where
                 known_dims_cache: None,
                 y_position: 0.0,
                 height: 0.0,
-                baseline: None,
             }
         };
         view.store.scratch.grid_items.push(item);
@@ -440,6 +450,25 @@ where
         let rows = explicit_rows.max(max_def_row + 1);
         if cols > MAX_FAST_GRID_TRACKS || rows > MAX_FAST_GRID_TRACKS {
             return None;
+        }
+        if item_count > 1 {
+            let cells = cols.checked_mul(rows)?;
+            if cells > 1_000_000 {
+                return None;
+            }
+            let words = cells.div_ceil(64);
+            view.store.scratch.grid_occ.resize(occ_base + words, 0);
+            let s = &mut view.store.scratch;
+            let occ = &mut s.grid_occ[occ_base..occ_base + words];
+            for it in &s.grid_items[item_base..item_end] {
+                let bit = (it.row_track as usize) * cols + (it.col_track as usize);
+                let mask = 1u64 << (bit & 63);
+                let word = &mut occ[bit >> 6];
+                if (*word & mask) != 0 {
+                    return None;
+                }
+                *word |= mask;
+            }
         }
         for it in &mut view.store.scratch.grid_items[item_base..item_end] {
             it.col_track = 2 * it.col_track + 1;
@@ -496,7 +525,7 @@ where
     let initial_row_sum: f32 = view.store.scratch.grid_rows[row_base..row_end].iter().map(|t| t.base_size).sum();
 
     let resolved_style_size = known_dimensions.or(preferred_size);
-    let container_border_box = Size {
+    let mut container_border_box = Size {
         width: resolved_style_size
             .width
             .unwrap_or_else(|| initial_col_sum + content_box_inset.horizontal_axis_sum())
@@ -508,7 +537,7 @@ where
             .maybe_clamp(min_size.height, max_size.height)
             .max(padding_border_size.height),
     };
-    let container_content_box = Size {
+    let mut container_content_box = Size {
         width: (container_border_box.width - content_box_inset.horizontal_axis_sum()).max(0.0),
         height: (container_border_box.height - content_box_inset.vertical_axis_sum()).max(0.0),
     };
@@ -518,11 +547,18 @@ where
     }
 
     inner_node_size = container_content_box.map(Some);
+    let has_pct_col = view.store.scratch.grid_cols[col_base..col_end]
+        .iter()
+        .any(|t| t.min.uses_percentage() || t.max.uses_percentage());
+    let has_pct_row = view.store.scratch.grid_rows[row_base..row_end]
+        .iter()
+        .any(|t| t.min.uses_percentage() || t.max.uses_percentage());
     let any_intrinsic_col = view.store.scratch.grid_cols[col_base..col_end]
         .iter()
         .any(|t| !t.is_gutter && t.has_intrinsic_sizing_function());
+    let mut rerun_cols = false;
+    let mut rerun_rows = false;
     if any_intrinsic_col {
-        let mut rerun_cols = false;
         for item_idx in item_base..item_end {
             let Some(area) = ({
                 let s = &view.store.scratch;
@@ -532,7 +568,7 @@ where
                     None
                 } else {
                     let rt = s.grid_rows[row_base + item.row_track as usize];
-                    let col_est = track::definite_track_value(ct.max.into_raw(), inner_node_size.width);
+                    let col_est = track::definite_equal_track_size(&ct, inner_node_size.width);
                     Some(Size { width: col_est, height: Some(rt.base_size) })
                 }
             }) else {
@@ -565,7 +601,6 @@ where
                 .iter()
                 .any(|t| !t.is_gutter && t.has_intrinsic_sizing_function());
             if any_intrinsic_row {
-                let mut rerun_rows = false;
                 for item_idx in item_base..item_end {
                     let Some(area) = ({
                         let s = &view.store.scratch;
@@ -575,7 +610,7 @@ where
                             None
                         } else {
                             let ct = s.grid_cols[col_base + item.col_track as usize];
-                            let row_est = track::definite_track_value(rt.max.into_raw(), inner_node_size.height);
+                            let row_est = track::definite_equal_track_size(&rt, inner_node_size.height);
                             Some(Size { width: Some(ct.base_size), height: row_est })
                         }
                     }) else {
@@ -609,9 +644,32 @@ where
         }
     }
 
+    if (rerun_cols && !has_pct_col) || (rerun_rows && !has_pct_row) {
+        if rerun_cols && !has_pct_col {
+            let final_col_sum: f32 = view.store.scratch.grid_cols[col_base..col_end].iter().map(|t| t.base_size).sum();
+            container_border_box.width = resolved_style_size
+                .width
+                .unwrap_or_else(|| final_col_sum + content_box_inset.horizontal_axis_sum())
+                .maybe_clamp(min_size.width, max_size.width)
+                .max(padding_border_size.width);
+            container_content_box.width = (container_border_box.width - content_box_inset.horizontal_axis_sum()).max(0.0);
+        }
+        if rerun_rows && !has_pct_row {
+            let final_row_sum: f32 = view.store.scratch.grid_rows[row_base..row_end].iter().map(|t| t.base_size).sum();
+            container_border_box.height = resolved_style_size
+                .height
+                .unwrap_or_else(|| final_row_sum + content_box_inset.vertical_axis_sum())
+                .maybe_clamp(min_size.height, max_size.height)
+                .max(padding_border_size.height);
+            container_content_box.height = (container_border_box.height - content_box_inset.vertical_axis_sum()).max(0.0);
+        }
+    }
+
+    let inline_without_scrollbar = (container_border_box.width - padding_border_size.width).max(0.0);
+    let inline_gutter_for_align = scrollbar_gutter.x.min(inline_without_scrollbar);
     align_tracks(
         container_content_box.width,
-        padding.horizontal_components(),
+        Line { start: padding.left, end: padding.right + inline_gutter_for_align },
         border.horizontal_components(),
         &mut view.store.scratch.grid_cols[col_base..col_end],
         justify_content,
@@ -642,7 +700,7 @@ where
                 it,
             )
         };
-        let (contrib, y, h, base) = align_and_position_item(
+        let (contrib, y, h) = align_and_position_item(
             view,
             item,
             grid_area,
@@ -654,7 +712,6 @@ where
         let it_mut = &mut view.store.scratch.grid_items[item_idx];
         it_mut.y_position = y;
         it_mut.height = h;
-        it_mut.baseline = base;
     }
 
     let abs_inset = border
@@ -680,7 +737,7 @@ where
         let items = &view.store.scratch.grid_items[item_base..item_end];
         let first_row = items.iter().map(|it| it.row_track).min().unwrap();
         let first_item = items.iter().find(|it| it.row_track == first_row).unwrap();
-        Some(first_item.y_position + first_item.baseline.unwrap_or(first_item.height))
+        Some(first_item.y_position + first_item.height)
     };
 
     if !view.store.grid_infos.is_empty() {

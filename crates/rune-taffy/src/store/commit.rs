@@ -13,6 +13,13 @@ impl LayoutStore {
     #[inline]
     pub fn begin_commit(&mut self) {
         self.phase = CommitPhase::Flattening;
+        self.commit_gen = self.commit_gen.wrapping_add(1);
+        if self.commit_gen == 0 {
+            self.commit_gen = 1;
+            for slot in &mut self.slots {
+                slot.born_commit = 0;
+            }
+        }
         core::mem::swap(&mut self.prev_children, &mut self.curr_children);
         self.curr_children.clear();
         core::mem::swap(&mut self.prev_live_slots, &mut self.curr_live_slots);
@@ -94,6 +101,7 @@ impl LayoutStore {
         }
         for (_, new_key, slot, node_idx) in items {
             if let Some(stale) = self.by_key.remove(&new_key) {
+                let was_prev_live = self.slots[stale as usize].born_commit != self.commit_gen;
                 clear_slot_resources(
                     &mut self.slots[stale as usize],
                     stale,
@@ -101,8 +109,11 @@ impl LayoutStore {
                     &mut self.grid_infos,
                     &mut self.resolved_insets,
                 );
-                if self.node_idx[stale as usize] != UNMOUNTED {
-                    self.visited_existing = self.visited_existing.saturating_sub(1);
+                if was_prev_live {
+                    if self.node_idx[stale as usize] != UNMOUNTED {
+                        self.visited_existing = self.visited_existing.saturating_sub(1);
+                    }
+                    self.prev_live = self.prev_live.saturating_sub(1);
                 }
                 self.node_idx[stale as usize] = UNMOUNTED;
                 self.slot_keys[stale as usize] = 0;
@@ -110,7 +121,6 @@ impl LayoutStore {
                     self.zero_key_slot = None;
                 }
                 self.free.push(stale);
-                self.prev_live = self.prev_live.saturating_sub(1);
             }
             self.by_key.insert(new_key, slot.0);
             self.slot_keys[slot.0 as usize] = new_key;
@@ -222,6 +232,7 @@ impl LayoutStore {
                     | if measure.is_some() { HAS_CTX_BIT } else { 0 }
                     | MUTATED_BIT,
                 cache_overflow: NO_OVERFLOW,
+                born_commit: self.commit_gen,
             };
             let s = if let Some(free_s) = self.free.pop() {
                 let idx = free_s as usize;
@@ -392,6 +403,7 @@ impl LayoutStore {
                     | if measure.is_some() { HAS_CTX_BIT } else { 0 }
                     | MUTATED_BIT,
                 cache_overflow: NO_OVERFLOW,
+                born_commit: self.commit_gen,
             };
             self.node_idx[idx] = node_idx;
             self.slot_keys[idx] = key;

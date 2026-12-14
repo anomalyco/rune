@@ -100,6 +100,7 @@ pub struct LayoutStore {
     resolved_insets: KeyMap<[f32; 4]>,
     pub(crate) scratch: SolverScratch,
     phase: CommitPhase,
+    commit_gen: u32,
     prev_live: usize,
     visited_existing: usize,
     last_computed: usize,
@@ -135,6 +136,7 @@ impl LayoutStore {
             resolved_insets: KeyMap::default(),
             scratch: SolverScratch::new(),
             phase: CommitPhase::BetweenCommits,
+            commit_gen: 0,
             prev_live: 0,
             visited_existing: 0,
             last_computed: 0,
@@ -307,6 +309,9 @@ impl LayoutStore {
     /// no out-of-flow children (disabled by default to avoid per-grid heap allocations).
     #[inline]
     pub fn set_retain_grid_info(&mut self, retain: bool) {
+        if retain && !self.retain_grid_info {
+            self.mark_all_dirty();
+        }
         self.retain_grid_info = retain;
     }
 

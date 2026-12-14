@@ -29,6 +29,13 @@ pub(super) fn definite_track_value(raw: CompactLength, parent_size: Option<f32>)
 }
 
 #[inline(always)]
+pub(super) fn definite_equal_track_size(track: &FastTrack, parent_size: Option<f32>) -> Option<f32> {
+    let min_sz = definite_track_value(track.min.into_raw(), parent_size)?;
+    let max_sz = definite_track_value(track.max.into_raw(), parent_size)?;
+    (min_sz == max_sz).then_some(track.base_size)
+}
+
+#[inline(always)]
 fn track_limit_for_axis(track: &FastTrack, parent_size: Option<f32>, use_base: bool) -> Option<f32> {
     if use_base {
         Some(track.base_size)
@@ -51,12 +58,12 @@ fn item_grid_area_size(
         AbstractAxis::Block => (&other_tracks[item.col_track as usize], &axis_tracks[item.row_track as usize]),
     };
     let width = if axis == AbstractAxis::Inline {
-        definite_track_value(col_track.max.into_raw(), inner_node_size.width)
+        definite_equal_track_size(col_track, inner_node_size.width)
     } else {
         track_limit_for_axis(col_track, inner_node_size.width, use_other_base)
     };
     let height = if axis == AbstractAxis::Block {
-        definite_track_value(row_track.max.into_raw(), inner_node_size.height)
+        definite_equal_track_size(row_track, inner_node_size.height)
     } else {
         track_limit_for_axis(row_track, inner_node_size.height, use_other_base)
     };

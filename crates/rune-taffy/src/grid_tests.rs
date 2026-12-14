@@ -372,9 +372,8 @@ fn detailed_grid_info_reports_tracks_items_and_clears_when_stale() {
     comp.compute_layout(cr, room, |inputs, _, style| crate::compute_leaf_layout(inputs, style, |_, _| Size::ZERO));
     assert!(comp.detailed_grid_info(cr).is_none());
 
-    // Inspector opt-in retains DetailedGridInfo with exact parity against BaselineLayoutStore.
+    // Inspector opt-in invalidates warm layouts automatically and retains DetailedGridInfo.
     comp.set_retain_grid_info(true);
-    comp.mark_all_dirty();
     comp.compute_layout(cr, room, |inputs, _, style| crate::compute_leaf_layout(inputs, style, |_, _| Size::ZERO));
     base.compute_layout(br, room, |inputs, _, style| {
         LayoutOutput::from_outer_size(crate::compute_leaf_layout(inputs, style, |_, _| Size::ZERO).size)

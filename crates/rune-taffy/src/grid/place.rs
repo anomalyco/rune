@@ -26,7 +26,7 @@ pub(super) fn align_and_position_item<F>(
     container_border: Rect<f32>,
     container_is_scroll_container: bool,
     bubbled_candidates: &mut OofCandidates,
-) -> (Rect<f32>, f32, f32, Option<f32>)
+) -> (Rect<f32>, f32, f32)
 where
     F: FnMut(LayoutInput, Option<usize>, &CompactStyle) -> LayoutOutput,
 {
@@ -215,7 +215,7 @@ where
         item.contain,
         container_is_scroll_container,
     );
-    (contrib, y, height, layout_output.baselines.first)
+    (contrib, y, height)
 }
 
 #[inline]

@@ -489,7 +489,12 @@ pub(super) fn determine_container_main_size<F>(
 }
 
 #[inline]
-pub(super) fn resolve_flexible_lengths(items: &mut [FlexItem], unfrozen: &mut Vec<u32>, constants: &AlgoConstants) {
+pub(super) fn resolve_flexible_lengths(
+    items: &mut [FlexItem],
+    unfrozen: &mut Vec<u32>,
+    peak_unfrozen: &mut usize,
+    constants: &AlgoConstants,
+) {
     let dir = constants.dir;
     let total_main_gap = sum_axis_gaps(constants.gap.main_axis(dir), items.len());
     let total_hyp_outer: f32 = items.iter().map(|c| c.hypothetical_outer_size.main_axis(dir)).sum();
@@ -524,22 +529,24 @@ pub(super) fn resolve_flexible_lengths(items: &mut [FlexItem], unfrozen: &mut Ve
 
     loop {
         unfrozen.clear();
-        let mut used_space = total_main_gap;
+        let mut items_used_space = 0.0f32;
         let mut sum_flex_grow = 0.0f32;
         let mut sum_flex_shrink = 0.0f32;
         for (idx, child) in items.iter().enumerate() {
             if child.frozen {
-                used_space += child.outer_target_size.main_axis(dir);
+                items_used_space += child.outer_target_size.main_axis(dir);
             } else {
-                used_space += child.flex_basis + child.margin.main_axis_sum(dir);
+                items_used_space += child.flex_basis + child.margin.main_axis_sum(dir);
                 sum_flex_grow += child.flex_grow;
                 sum_flex_shrink += child.flex_shrink;
                 unfrozen.push(idx as u32);
             }
         }
+        *peak_unfrozen = (*peak_unfrozen).max(unfrozen.len());
         if unfrozen.is_empty() {
             break;
         }
+        let used_space = total_main_gap + items_used_space;
 
         let free_space = if growing && sum_flex_grow < 1.0 {
             (initial_free_space * sum_flex_grow - total_main_gap)

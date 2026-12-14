@@ -248,7 +248,12 @@ where
         let scratch = &mut view.store.scratch;
         for line in &scratch.flex_lines[line_base..line_end] {
             let (s, e) = (line.start as usize, line.end as usize);
-            resolve_flexible_lengths(&mut scratch.flex_items[s..e], &mut scratch.flex_unfrozen, &constants);
+            resolve_flexible_lengths(
+                &mut scratch.flex_items[s..e],
+                &mut scratch.flex_unfrozen,
+                &mut scratch.peak_flex_unfrozen,
+                &constants,
+            );
         }
     }
 

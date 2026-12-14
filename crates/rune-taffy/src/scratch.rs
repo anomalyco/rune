@@ -167,7 +167,6 @@ pub(crate) struct FastGridItem {
     pub(crate) known_dims_cache: Option<(Size<Option<f32>>, Size<Option<f32>>)>,
     pub(crate) y_position: f32,
     pub(crate) height: f32,
-    pub(crate) baseline: Option<f32>,
 }
 
 /// Stack-indexed scratch arenas shared across recursive Flexbox and Grid layout passes.
@@ -182,12 +181,14 @@ pub(crate) struct SolverScratch {
     pub(crate) grid_cols: Vec<FastTrack>,
     pub(crate) grid_rows: Vec<FastTrack>,
     pub(crate) grid_items: Vec<FastGridItem>,
+    pub(crate) grid_occ: Vec<u64>,
     peak_flex_items: usize,
     peak_flex_lines: usize,
-    peak_flex_unfrozen: usize,
+    pub(crate) peak_flex_unfrozen: usize,
     peak_grid_cols: usize,
     peak_grid_rows: usize,
     peak_grid_items: usize,
+    peak_grid_occ: usize,
     lease: procwatch::Lease,
 }
 
@@ -215,6 +216,7 @@ impl fmt::Debug for SolverScratch {
             .field("grid_cols_cap", &self.grid_cols.capacity())
             .field("grid_rows_cap", &self.grid_rows.capacity())
             .field("grid_items_cap", &self.grid_items.capacity())
+            .field("grid_occ_cap", &self.grid_occ.capacity())
             .field("leased_bytes", &self.lease.bytes())
             .finish()
     }
@@ -248,12 +250,14 @@ impl SolverScratch {
             grid_cols: Vec::new(),
             grid_rows: Vec::new(),
             grid_items: Vec::new(),
+            grid_occ: Vec::new(),
             peak_flex_items: 0,
             peak_flex_lines: 0,
             peak_flex_unfrozen: 0,
             peak_grid_cols: 0,
             peak_grid_rows: 0,
             peak_grid_items: 0,
+            peak_grid_occ: 0,
             lease: procwatch::Lease::empty(&SCRATCH_GAUGE),
         }
     }
@@ -270,6 +274,7 @@ impl SolverScratch {
         self.peak_grid_cols = self.peak_grid_cols.max(self.grid_cols.len());
         self.peak_grid_rows = self.peak_grid_rows.max(self.grid_rows.len());
         self.peak_grid_items = self.peak_grid_items.max(self.grid_items.len());
+        self.peak_grid_occ = self.peak_grid_occ.max(self.grid_occ.len());
     }
 
     /// Total allocated Rust-heap capacity held by all scratch arenas in bytes.
@@ -280,6 +285,7 @@ impl SolverScratch {
             + self.flex_unfrozen.capacity() * size_of::<u32>()
             + (self.grid_cols.capacity() + self.grid_rows.capacity()) * size_of::<FastTrack>()
             + self.grid_items.capacity() * size_of::<FastGridItem>()
+            + self.grid_occ.capacity() * size_of::<u64>()
     }
 
     /// Synchronizes the `rune.taffy.scratch` `procwatch::Gauge::heap` lease with current capacity.
@@ -299,12 +305,14 @@ impl SolverScratch {
             self.grid_cols = Vec::new();
             self.grid_rows = Vec::new();
             self.grid_items = Vec::new();
+            self.grid_occ = Vec::new();
             self.peak_flex_items = 0;
             self.peak_flex_lines = 0;
             self.peak_flex_unfrozen = 0;
             self.peak_grid_cols = 0;
             self.peak_grid_rows = 0;
             self.peak_grid_items = 0;
+            self.peak_grid_occ = 0;
         } else {
             shrink_scratch_vec(&mut self.flex_items, &mut self.peak_flex_items, 64);
             shrink_scratch_vec(&mut self.flex_lines, &mut self.peak_flex_lines, 16);
@@ -312,6 +320,7 @@ impl SolverScratch {
             shrink_scratch_vec(&mut self.grid_cols, &mut self.peak_grid_cols, 32);
             shrink_scratch_vec(&mut self.grid_rows, &mut self.peak_grid_rows, 32);
             shrink_scratch_vec(&mut self.grid_items, &mut self.peak_grid_items, 64);
+            shrink_scratch_vec(&mut self.grid_occ, &mut self.peak_grid_occ, 16);
         }
         self.sync_gauge();
     }

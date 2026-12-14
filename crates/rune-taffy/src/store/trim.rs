@@ -396,8 +396,7 @@ impl LayoutStore {
                 + self.prev_live_slots.capacity()
                 + self.free.capacity())
                 * core::mem::size_of::<u32>()
-            + key_map_bytes(&self.by_key)
-            + self.scratch.heap_bytes();
+            + key_map_bytes(&self.by_key);
         let mut cold_style_bytes = 0usize;
         let mut seen_styles: HashSet<usize, BuildHasherDefault<FxU64>> = HashSet::default();
         for &s in self.by_key.values() {

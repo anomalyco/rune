@@ -615,3 +615,200 @@ fn dense_inline_measure_hash_and_unmounted_slot_cleanup() {
     assert_eq!(store.measure_hash(2), Some(Some(0xCAFE_BABE)));
     assert_eq!(store.zero_key_slot, None);
 }
+
+#[test]
+fn flex_pixel_rounding_matches_taffy_bit_for_bit() {
+    let make_item = |key: u64, basis: f32| {
+        NodeSpec::from_style(
+            key,
+            Style {
+                flex_grow: 1.0,
+                flex_basis: length(basis),
+                size: Size { width: auto(), height: length(20.0) },
+                ..Style::DEFAULT
+            },
+            Vec::new(),
+        )
+    };
+    let root = NodeSpec::from_style(
+        1,
+        Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            gap: Size { width: length(10.0), height: length(0.0) },
+            size: Size { width: length(40.0), height: length(20.0) },
+            ..Style::DEFAULT
+        },
+        vec![make_item(2, 6.7), make_item(3, 7.7)],
+    );
+
+    let mut comp = LayoutStore::new();
+    let mut base = BaselineLayoutStore::new();
+
+    comp.begin_commit();
+    let (mut ci, mut c_slots, mut c_intr) = (0u32, Vec::new(), Vec::new());
+    let (c_root, _) = sync_compact(&mut comp, &root, &mut ci, &mut c_slots, &mut c_intr);
+    comp.finish_flatten();
+
+    base.begin_commit();
+    let (mut bi, mut b_slots, mut b_intr) = (0u32, Vec::new(), Vec::new());
+    let (b_root, _) = sync_baseline(&mut base, &root, &mut bi, &mut b_slots, &mut b_intr);
+    base.finish_flatten();
+
+    let room = Size {
+        width: AvailableSpace::Definite(40.0),
+        height: AvailableSpace::Definite(20.0),
+    };
+    comp.compute_layout(c_root, room, |inp, ctx, st| measure_leaf(inp, ctx, st, &c_intr));
+    base.compute_layout(b_root, room, |inp, ctx, st| measure_leaf(inp, ctx, st, &b_intr));
+
+    let c0 = comp.box_layout(c_slots[0].1);
+    let c1 = comp.box_layout(c_slots[1].1);
+    let b0 = base.box_layout(b_slots[0].1);
+    let b1 = base.box_layout(b_slots[1].1);
+    assert_eq!(c0.w.to_bits(), 14.5_f32.to_bits(), "item 0 width must be exact 14.5");
+    assert_eq!(c0.w.to_bits(), b0.w.to_bits());
+    assert_eq!(c1.w.to_bits(), b1.w.to_bits());
+    assert_eq!(c0.x.to_bits(), b0.x.to_bits());
+    assert_eq!(c1.x.to_bits(), b1.x.to_bits());
+
+    // Active trim preserves flex_unfrozen warm capacity (peak recorded before clear).
+    assert!(comp.scratch.flex_unfrozen.capacity() > 0);
+    comp.trim_in_place(false);
+    assert!(
+        comp.scratch.flex_unfrozen.capacity() > 0,
+        "active trim must retain warm flex_unfrozen capacity"
+    );
+    // StorageStats excludes SolverScratch (tracked exclusively on rune.taffy.scratch).
+    let stats_with_scratch = comp.storage_stats().total_retained_bytes;
+    comp.scratch.trim(true);
+    assert_eq!(comp.scratch.heap_bytes(), 0);
+    assert_eq!(
+        comp.storage_stats().total_retained_bytes,
+        stats_with_scratch,
+        "storage_stats must not double-count SolverScratch bytes"
+    );
+}
+
+#[test]
+fn grid_minmax_intrinsic_baseline_and_overlapping_explicit_match_taffy() {
+    // 1. minmax(auto, 100px) inside a 50px container must not force a 100px grid area.
+    let g_minmax = NodeSpec::from_style(
+        10,
+        Style {
+            display: Display::Grid,
+            grid_template_columns: vec![minmax(auto(), length(100.0))],
+            grid_template_rows: vec![auto()],
+            size: Size { width: length(50.0), height: auto() },
+            ..Style::DEFAULT
+        },
+        vec![NodeSpec::leaf(11, Style::DEFAULT, 80.0, 16.0, Some(12.0))],
+    );
+
+    // 2. Auto-sized intrinsic grid with text leaf carrying explicit baseline.
+    let g_base = NodeSpec::from_style(
+        20,
+        Style {
+            display: Display::Grid,
+            grid_template_columns: vec![auto(), auto()],
+            grid_template_rows: vec![auto()],
+            gap: Size { width: length(6.0), height: length(4.0) },
+            ..Style::DEFAULT
+        },
+        vec![
+            NodeSpec::leaf(21, Style::DEFAULT, 60.0, 26.0, Some(15.0)),
+            NodeSpec::leaf(22, Style::DEFAULT, 40.0, 20.0, Some(11.0)),
+        ],
+    );
+
+    // 3. Overlapping explicit 1x1 placement falls back cleanly to taffy::compute_grid_layout.
+    let mut ov_a = CompactStyle::rune_base(FlexDirection::Column);
+    ov_a.set_grid_place(0, 1, 0, 1);
+    ov_a.set_height(length(24.0));
+    let mut ov_b = CompactStyle::rune_base(FlexDirection::Column);
+    ov_b.set_grid_place(0, 1, 0, 1);
+    ov_b.set_height(length(38.0));
+    let mut g_ov_st = CompactStyle::rune_base(FlexDirection::Row);
+    g_ov_st.set_equal_columns(2);
+    g_ov_st.set_width(length(200.0));
+    let g_overlap = NodeSpec::from_compact(
+        30,
+        g_ov_st,
+        vec![
+            NodeSpec::from_compact(31, ov_a, Vec::new()),
+            NodeSpec::from_compact(32, ov_b, Vec::new()),
+        ],
+    );
+
+    let root = NodeSpec::from_style(
+        1,
+        Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Column,
+            gap: Size { width: length(0.0), height: length(8.0) },
+            size: Size { width: length(300.0), height: auto() },
+            ..Style::DEFAULT
+        },
+        vec![g_minmax, g_base, g_overlap],
+    );
+    assert_tree_parity("grid-edge-cases", &root, &[(300.0, 600.0), (160.0, 600.0)]);
+
+    // Verify grid container baseline parity (matches upstream item bottom edge y + h).
+    let mut comp = LayoutStore::new();
+    let mut base = BaselineLayoutStore::new();
+    let base_grid = NodeSpec::from_style(
+        1,
+        Style {
+            display: Display::Grid,
+            grid_template_columns: vec![length(80.0)],
+            grid_template_rows: vec![auto()],
+            ..Style::DEFAULT
+        },
+        vec![NodeSpec::leaf(2, Style::DEFAULT, 60.0, 28.0, Some(14.0))],
+    );
+    comp.begin_commit();
+    let (mut ci, mut c_slots, mut c_intr) = (0u32, Vec::new(), Vec::new());
+    let (cr, _) = sync_compact(&mut comp, &base_grid, &mut ci, &mut c_slots, &mut c_intr);
+    comp.finish_flatten();
+
+    base.begin_commit();
+    let (mut bi, mut b_slots, mut b_intr) = (0u32, Vec::new(), Vec::new());
+    let (br, _) = sync_baseline(&mut base, &base_grid, &mut bi, &mut b_slots, &mut b_intr);
+    base.finish_flatten();
+
+    let room = Size {
+        width: AvailableSpace::Definite(200.0),
+        height: AvailableSpace::Definite(200.0),
+    };
+    comp.compute_layout(cr, room, |inp, ctx, st| measure_leaf(inp, ctx, st, &c_intr));
+    base.compute_layout(br, room, |inp, ctx, st| measure_leaf(inp, ctx, st, &b_intr));
+    assert!(comp.scratch.heap_bytes() > 0, "ordinary grid must enter scratch fast path");
+    assert_eq!(comp.first_baseline(cr), base.first_baseline(br));
+}
+
+#[test]
+fn rekey_collision_with_newly_mounted_key_still_evicts_unmounted_sibling() {
+    let mut store = LayoutStore::new();
+
+    // Commit 1: mount {A=10, B=20}.
+    store.begin_commit();
+    let m1 = store.begin_children();
+    let (slot_a, _) = store.sync_node(10, 0, CompactStyle::default(), None, false, m1, false);
+    let m2 = store.begin_children();
+    let (_slot_b, _) = store.sync_node(20, 1, CompactStyle::default(), None, false, m2, false);
+    store.finish_flatten();
+    assert_eq!(store.live_count(), 2);
+
+    // Commit 2: mount new key X=30, then rekey A(10) -> X(30), leaving B(20) unmounted.
+    store.begin_commit();
+    let mx = store.begin_children();
+    let (_slot_x, _) = store.sync_node(30, 0, CompactStyle::default(), None, false, mx, false);
+    let batch = [(10u64, 30u64, slot_a, 1u32)];
+    store.rekey_and_reuse_batch(batch.into_iter());
+    store.finish_flatten();
+
+    assert_eq!(store.live_count(), 1, "unmounted B must be evicted from by_key");
+    assert_eq!(store.mounted_node_index(20), None, "B must not remain in by_key");
+    assert_eq!(store.mounted_node_index(10), None, "old key A must be gone");
+    assert_eq!(store.mounted_node_index(30), Some(1), "rekeyed X must be mounted");
+}

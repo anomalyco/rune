@@ -89,6 +89,9 @@ pub(crate) struct RetainedSlot {
     pub(crate) child_start: u32,
     pub(crate) child_len_and_flags: u32,
     pub(crate) cache_overflow: u32,
+    /// Commit generation when this slot was allocated (`0` when freed or compacted); fills
+    /// existing 4-byte alignment padding so `RetainedSlot` stays 152 B on 64-bit.
+    pub(crate) born_commit: u32,
 }
 
 const _: () = assert!(core::mem::size_of::<RetainedSlot>() <= 160);
@@ -106,6 +109,7 @@ impl RetainedSlot {
             child_start: 0,
             child_len_and_flags: 0,
             cache_overflow: NO_OVERFLOW,
+            born_commit: 0,
         }
     }
 
