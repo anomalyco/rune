@@ -310,7 +310,8 @@ fn validate_sfnt_face_at(data: &[u8], sfnt_offset: usize) -> bool {
     let mut cmap: Option<&[u8]> = None;
     let mut glyf: Option<&[u8]> = None;
     let mut loca: Option<&[u8]> = None;
-    let mut has_cff = false;
+    let mut cff: Option<&[u8]> = None;
+    let mut cff2: Option<&[u8]> = None;
 
     for i in 0..usize::from(num_tables) {
         let rec = dir_start + i * 16;
@@ -336,7 +337,8 @@ fn validate_sfnt_face_at(data: &[u8], sfnt_offset: usize) -> bool {
             b"cmap" => cmap = Some(table),
             b"glyf" => glyf = Some(table),
             b"loca" => loca = Some(table),
-            b"CFF " | b"CFF2" if !table.is_empty() => has_cff = true,
+            b"CFF " => cff = Some(table),
+            b"CFF2" => cff2 = Some(table),
             _ => {}
         }
     }
@@ -420,11 +422,7 @@ fn validate_sfnt_face_at(data: &[u8], sfnt_offset: usize) -> bool {
             return false;
         };
         let sub_off = sub_off as usize;
-        if sub_off >= cmap_dir_end
-            && sub_off
-                .checked_add(2)
-                .is_some_and(|end| end <= cmap.len())
-        {
+        if sub_off >= cmap_dir_end && validate_cmap_subtable(cmap, sub_off) {
             has_valid_cmap_subtable = true;
             break;
         }
@@ -434,14 +432,97 @@ fn validate_sfnt_face_at(data: &[u8], sfnt_offset: usize) -> bool {
     }
 
     let has_valid_truetype = match (glyf, loca) {
-        (Some(g), Some(l)) if !g.is_empty() => {
-            let entry_bytes: usize = if index_to_loc_format == 0 { 2 } else { 4 };
-            (usize::from(num_glyphs) + 1)
-                .checked_mul(entry_bytes)
-                .is_some_and(|min_loca| l.len() >= min_loca)
-        }
+        (Some(g), Some(l)) => validate_truetype_loca(g, l, num_glyphs, index_to_loc_format),
         _ => false,
     };
+    let has_valid_cff = cff.is_some_and(|t| {
+        t.len() >= 4 && t[0] == 1 && t[2] >= 4 && usize::from(t[2]) <= t.len()
+    });
+    let has_valid_cff2 = cff2.is_some_and(|t| {
+        t.len() >= 5 && t[0] == 2 && t[2] >= 5 && usize::from(t[2]) <= t.len()
+    });
 
-    has_valid_truetype || has_cff
+    has_valid_truetype || has_valid_cff || has_valid_cff2
+}
+
+#[cfg(feature = "svg-text")]
+fn validate_cmap_subtable(cmap: &[u8], sub_off: usize) -> bool {
+    let Some(format) = read_be_u16(cmap, sub_off) else {
+        return false;
+    };
+    let (min_len, declared_len): (usize, usize) = match format {
+        0 | 2 | 4 | 6 => {
+            let Some(len_off) = sub_off.checked_add(2) else {
+                return false;
+            };
+            let Some(len) = read_be_u16(cmap, len_off) else {
+                return false;
+            };
+            (6, usize::from(len))
+        }
+        8 | 10 | 12 | 13 => {
+            let Some(len_off) = sub_off.checked_add(4) else {
+                return false;
+            };
+            let Some(len) = read_be_u32(cmap, len_off) else {
+                return false;
+            };
+            (12, len as usize)
+        }
+        14 => {
+            let Some(len_off) = sub_off.checked_add(2) else {
+                return false;
+            };
+            let Some(len) = read_be_u32(cmap, len_off) else {
+                return false;
+            };
+            (10, len as usize)
+        }
+        _ => return false,
+    };
+    if declared_len < min_len {
+        return false;
+    }
+    sub_off
+        .checked_add(declared_len)
+        .is_some_and(|end| end <= cmap.len())
+}
+
+#[cfg(feature = "svg-text")]
+fn validate_truetype_loca(
+    glyf: &[u8],
+    loca: &[u8],
+    num_glyphs: u16,
+    index_to_loc_format: u16,
+) -> bool {
+    if glyf.is_empty() {
+        return false;
+    }
+    let entry_count = usize::from(num_glyphs) + 1;
+    let entry_bytes: usize = if index_to_loc_format == 0 { 2 } else { 4 };
+    let Some(min_loca) = entry_count.checked_mul(entry_bytes) else {
+        return false;
+    };
+    if loca.len() < min_loca {
+        return false;
+    }
+    let mut prev = 0usize;
+    for i in 0..entry_count {
+        let offset = if index_to_loc_format == 0 {
+            let Some(raw) = read_be_u16(loca, i * 2) else {
+                return false;
+            };
+            usize::from(raw) * 2
+        } else {
+            let Some(raw) = read_be_u32(loca, i * 4) else {
+                return false;
+            };
+            raw as usize
+        };
+        if offset < prev || offset > glyf.len() {
+            return false;
+        }
+        prev = offset;
+    }
+    true
 }

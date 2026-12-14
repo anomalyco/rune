@@ -363,6 +363,19 @@ fn patch_sfnt_table_length(font: &[u8], target_tag: &[u8; 4], new_length: u32) -
     out
 }
 
+/// Returns the byte offset of a named table inside a single-face SFNT binary.
+fn find_sfnt_table_offset(font: &[u8], target_tag: &[u8; 4]) -> usize {
+    let num_tables = u16::from_be_bytes([font[4], font[5]]) as usize;
+    for i in 0..num_tables {
+        let rec = 12 + i * 16;
+        if &font[rec..rec + 4] == target_tag {
+            return u32::from_be_bytes([font[rec + 8], font[rec + 9], font[rec + 10], font[rec + 11]])
+                as usize;
+        }
+    }
+    panic!("table {:?} not found in synthetic SFNT", target_tag);
+}
+
 fn base64_encode(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
@@ -578,18 +591,45 @@ fn rejects_empty_invalid_over_budget_fonts_and_respects_image_limits() {
         "expected incomplete-tables error, got: {incomplete_err}"
     );
 
-    // Truncated internal tables (`hmtx`, `loca`, `cmap` directory & subtable) inside an otherwise
-    // valid SFNT are rejected.
-    for (tag, bad_len) in [(b"hmtx", 4u32), (b"loca", 8u32), (b"cmap", 8u32), (b"cmap", 20u32)] {
+    // Truncated internal tables (`hmtx`, `loca`, `cmap` directory, subtable offset, and subtable
+    // declared length) inside an otherwise valid SFNT are rejected.
+    for (tag, bad_len) in [
+        (b"hmtx", 4u32),
+        (b"loca", 8u32),
+        (b"cmap", 8u32),
+        (b"cmap", 20u32),
+        (b"cmap", 100u32),
+    ] {
         let truncated = patch_sfnt_table_length(&regular, tag, bad_len);
         let trunc_err = svg_rgba_with_options(svg, &SvgRasterOptions::new(64).font_bytes(truncated))
             .expect_err("truncated SFNT table must be rejected before fontdb");
         assert!(
             trunc_err.0.contains("incomplete or malformed"),
-            "expected truncated {:?} error, got: {trunc_err}",
+            "expected truncated {:?} (len={bad_len}) error, got: {trunc_err}",
             std::str::from_utf8(tag)
         );
     }
+
+    // Out-of-bounds and non-monotonic `loca` offsets into `glyf` are rejected.
+    let loca_off = find_sfnt_table_offset(&regular, b"loca");
+    let mut oob_loca = regular.to_vec();
+    oob_loca[loca_off + 12..loca_off + 16].copy_from_slice(&100u32.to_be_bytes());
+    let oob_err = svg_rgba_with_options(svg, &SvgRasterOptions::new(64).font_bytes(oob_loca))
+        .expect_err("out-of-bounds loca offset must be rejected");
+    assert!(
+        oob_err.0.contains("incomplete or malformed"),
+        "expected out-of-bounds loca error, got: {oob_err}"
+    );
+
+    let mut non_mono_loca = regular.to_vec();
+    non_mono_loca[loca_off + 4..loca_off + 8].copy_from_slice(&20u32.to_be_bytes());
+    non_mono_loca[loca_off + 8..loca_off + 12].copy_from_slice(&0u32.to_be_bytes());
+    let mono_err = svg_rgba_with_options(svg, &SvgRasterOptions::new(64).font_bytes(non_mono_loca))
+        .expect_err("non-monotonic loca offsets must be rejected");
+    assert!(
+        mono_err.0.contains("incomplete or malformed"),
+        "expected non-monotonic loca error, got: {mono_err}"
+    );
 
     // Exceeding MAX_SVG_FONT_BLOBS is rejected.
     let mut too_many = SvgRasterOptions::new(64);
