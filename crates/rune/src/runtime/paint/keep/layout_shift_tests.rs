@@ -822,3 +822,169 @@ fn suite4_non_pow2_hit_right_edge_bit_exact_1_5x() {
     assert_eq!(copied_rect[2].to_bits(), 0x4386_5556, "copied right edge must be exact 0x43865556");
     assert_eq!(fresh_rect[2].to_bits(), 0x4386_5556, "fresh right edge must be exact 0x43865556");
 }
+
+#[test]
+fn virtual_growth_resize_layout_shift_and_offscreen_overscan_strict_parity() {
+    use std::borrow::Cow;
+    use crate::{GrowthSpec, ScrollSpec};
+
+    #[derive(Clone)]
+    struct VirtState {
+        items: Vec<String>,
+        tick: u32,
+        grow_tall: bool,
+        sticky: bool,
+    }
+
+    fn virt_view(s: &VirtState, _: &mut Cx<VirtState>) -> El {
+        let mut list = col()
+            .key("vlist")
+            .w_full()
+            .growth(GrowthSpec::default())
+            .virtual_rows(
+                s.items.len(),
+                36.0,
+                |s: &VirtState, i| Cow::Borrowed(s.items[i].as_str()),
+                |s: &VirtState, i| {
+                    let h = if s.grow_tall && i == 2 { 92.0 } else { 36.0 };
+                    let badge = text(format!("b-{}", s.tick))
+                        .font(TextStyle::new(12.0, 500.0))
+                        .color(Color::WHITE);
+                    let mut r = row()
+                        .w_full()
+                        .h(h)
+                        .px(10.0)
+                        .center_y()
+                        .justify_between()
+                        .fill(if i % 2 == 0 {
+                            rgb(0.10, 0.12, 0.16)
+                        } else {
+                            rgb(0.13, 0.15, 0.20)
+                        })
+                        .child(
+                            text(s.items[i].as_str())
+                                .font(TextStyle::new(13.0, 400.0))
+                                .color(Color::WHITE),
+                        )
+                        .child(badge);
+                    if s.sticky && i % 15 == 0 {
+                        r = r.sticky_top(0.0);
+                    }
+                    r
+                },
+            );
+        if s.sticky {
+            list = list.virtual_rows_version(0u64);
+        }
+        col().w_full().h_full().fill(rgb(0.05, 0.06, 0.08)).child(
+            col()
+                .key("vp")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .child(list),
+        )
+    }
+
+    let items: Vec<String> = (0..400).map(|i| format!("vrow-{i:04}")).collect();
+    let mut rts = make_triple(
+        VirtState { items: items.clone(), tick: 0, grow_tall: false, sticky: false },
+        virt_view,
+        (960.0, 400.0),
+        2.0,
+        false,
+    );
+    // Settle initial budgeted overscan & growth tracks.
+    for _ in 0..40 {
+        if !step_triple(&mut rts, 1.0 / 60.0) {
+            break;
+        }
+    }
+    assert_triple_parity(&rts, "virt-initial-settled");
+
+    // 1. Scroll into middle so overscan rows exist both above and below the scrollport, then dirty
+    //    every mounted row to exercise scroll-clipped offscreen overscan fast-skip under strict check.
+    for r in &mut rts {
+        r.update(|_, tx| {
+            tx.instant();
+            tx.scroll_to_y("vp", 3600.0);
+        });
+    }
+    for _ in 0..30 {
+        if !step_triple(&mut rts, 1.0 / 60.0) {
+            break;
+        }
+    }
+    assert_triple_parity(&rts, "virt-scrolled-settled");
+    for tick in 1..=3 {
+        for r in &mut rts {
+            r.update(|s, _| s.tick = tick);
+        }
+        step_triple(&mut rts, 1.0 / 60.0);
+        assert_triple_parity(&rts, &format!("virt-offscreen-skip-dirty tick={tick}"));
+    }
+
+    // 2. Resize settled `.growth(..)` virtual list: right-aligned badges shift horizontally via LayoutShift.
+    let hits_before = rts[1].paint.keep.stats.shifted_hits;
+    for (step, w) in [(0, 1280.0), (1, 960.0)] {
+        for r in &mut rts {
+            r.set_viewport((w, 400.0), 2.0);
+        }
+        step_triple(&mut rts, 1.0 / 60.0);
+        assert_triple_parity(&rts, &format!("virt-growth-resize step={step} w={w}"));
+    }
+    assert!(
+        rts[1].paint.keep.stats.shifted_hits > hits_before,
+        "settled .growth(..) virtual list resize must reuse horizontally shifted badges via LayoutShift"
+    );
+
+    // 3. Scroll back to top and settle first, then trigger an animated growth spring (without
+    //    `tx.instant()`) on row 2 and verify intermediate animated heights under strict parity.
+    for r in &mut rts {
+        r.update(|_, tx| {
+            tx.instant();
+            tx.scroll_to_y("vp", 0.0);
+        });
+    }
+    for _ in 0..20 {
+        if !step_triple(&mut rts, 1.0 / 60.0) { break; }
+    }
+    for r in &mut rts {
+        r.update(|s, _| s.grow_tall = true);
+    }
+    let mut saw_intermediate_growth = false;
+    for step in 1..=24 {
+        step_triple(&mut rts, 1.0 / 60.0);
+        assert_triple_parity(&rts, &format!("virt-active-growth-spring step={step}"));
+        let rh = rts[1].paint.row_h_at(node_idx(&rts[1], "vrow-0002"));
+        if rh > 36.5 && rh < 91.5 { saw_intermediate_growth = true; }
+    }
+    assert!(saw_intermediate_growth, "growth spring must animate through intermediate heights");
+
+    // 4. Sticky section headers inside scrolled virtual list must fail closed cleanly with zero mismatches.
+    let mut sticky_rts = make_triple(
+        VirtState { items, tick: 0, grow_tall: false, sticky: true },
+        virt_view,
+        (960.0, 400.0),
+        2.0,
+        false,
+    );
+    for _ in 0..30 {
+        if !step_triple(&mut sticky_rts, 1.0 / 60.0) {
+            break;
+        }
+    }
+    for y in [400.0, 1100.0, 2200.0] {
+        for r in &mut sticky_rts {
+            r.update(|_, tx| {
+                tx.instant();
+                tx.scroll_to_y("vp", y);
+            });
+        }
+        for step in 0..4 {
+            step_triple(&mut sticky_rts, 1.0 / 60.0);
+            assert_triple_parity(&sticky_rts, &format!("virt-sticky y={y} step={step}"));
+        }
+    }
+}
