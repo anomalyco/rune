@@ -306,7 +306,8 @@ impl Image {
         defer_sync_tail: bool,
     ) -> bool {
         let reload = self.0.reload.lock().unwrap_or_else(|e| e.into_inner()).take();
-        let (slot, has_mips, still_non_empty, budget_plan) = match (decoded, reload) {
+        use crate::gpu_upload::BudgetTailPublish;
+        let (slot, has_mips, still_non_empty, budget_outcome) = match (decoded, reload) {
             (Ok(decoded), Some(reload)) if decoded.motion.is_none() && decoded.is_non_empty() => {
                 let decoded = Arc::new(decoded);
                 let handle = crate::GpuOnlyImage::new(
@@ -315,28 +316,28 @@ impl Image {
                     Arc::downgrade(&self.0),
                 );
                 self.0.pixels.store_gpu_only(Arc::clone(&handle), Arc::clone(&decoded));
-                let plan = if on_worker {
+                let outcome = if on_worker {
                     crate::gpu_upload::publish_budget_tails_on_decode(&self.0, &decoded, Some(&handle))
                 } else {
-                    None
+                    BudgetTailPublish::NotBudgeted
                 };
-                (Ok(DecodedSlot::GpuOnly(handle)), true, true, plan)
+                (Ok(DecodedSlot::GpuOnly(handle)), true, true, outcome)
             }
             (Ok(decoded), reload) => {
                 drop(reload);
                 let still = decoded.motion.is_none() && decoded.is_non_empty();
                 let decoded = Arc::new(decoded);
                 self.0.pixels.store_mips(Arc::clone(&decoded));
-                let plan = if on_worker && still {
+                let outcome = if on_worker && still {
                     crate::gpu_upload::publish_budget_tails_on_decode(&self.0, &decoded, None)
                 } else {
-                    None
+                    BudgetTailPublish::NotBudgeted
                 };
-                (Ok(DecodedSlot::Retained(decoded)), true, still, plan)
+                (Ok(DecodedSlot::Retained(decoded)), true, still, outcome)
             }
             (Err(err), reload) => {
                 drop(reload);
-                (Err(err.into()), false, false, None)
+                (Err(err.into()), false, false, BudgetTailPublish::NotBudgeted)
             }
         };
         if self.0.decoded.set(slot).is_err() {
@@ -347,15 +348,25 @@ impl Image {
             return false;
         }
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-        if on_worker && still_non_empty && budget_plan.is_none() && self.0.gpu_budget_active() {
-            self.notify_followers_decoded();
-            crate::gpu_upload::defer_pre_device_tail(Arc::downgrade(&self.0));
-            return false;
+        if on_worker && still_non_empty && self.0.gpu_budget_active() {
+            match budget_outcome {
+                BudgetTailPublish::NoUploader | BudgetTailPublish::NotBudgeted => {
+                    self.notify_followers_decoded();
+                    crate::gpu_upload::defer_pre_device_tail(Arc::downgrade(&self.0));
+                    return false;
+                }
+                BudgetTailPublish::Rejected(rejected_gen) => {
+                    self.notify_followers_decoded();
+                    crate::gpu_upload::defer_rejected_tail(Arc::downgrade(&self.0), rejected_gen);
+                    return false;
+                }
+                BudgetTailPublish::Published(_) => {}
+            }
         }
         let won = self.0.mark_ready();
         if won && has_mips {
             self.0.pixels.notify_all();
-            if let Some(plan) = budget_plan {
+            if let BudgetTailPublish::Published(plan) = budget_outcome {
                 crate::gpu_upload::start_budget_heads_after_decode(&self.0, plan);
             } else if self.0.gpu.warm_requested() {
                 let _queued = crate::gpu_upload::dispatch_gpu_upload(&self.0, None);

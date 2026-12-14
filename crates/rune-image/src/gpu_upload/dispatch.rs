@@ -1,7 +1,7 @@
 //! Global off-UI-thread GPU uploader registry, budgeted decode-worker tail publication, and
 //! head-upload dispatch for [`super`].
 
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use super::GpuUploadPayload;
@@ -30,6 +30,10 @@ pub trait GpuImageUploader: Send + Sync + 'static {
 
 static UPLOADERS: Mutex<Vec<Weak<dyn GpuImageUploader>>> = Mutex::new(Vec::new());
 
+/// Monotonic generation bumped whenever live uploader registration, test allowlists, or exclusive
+/// test-scope isolation changes so rejected tail jobs only re-flush when eligibility changed.
+static UPLOADER_GEN: AtomicU64 = AtomicU64::new(0);
+
 #[cfg(any(test, feature = "test-hooks"))]
 static ALLOWED_UPLOADER_DEVICES: Mutex<Option<Vec<u64>>> = Mutex::new(None);
 
@@ -47,6 +51,14 @@ pub fn set_allowed_gpu_uploaders_for_test(devices: Option<&[u64]>) {
             .unwrap_or_else(|e| e.into_inner());
         *allowed = devices.map(|s| s.to_vec());
     }
+    UPLOADER_GEN.fetch_add(1, Ordering::AcqRel);
+    flush_pending_pre_device_tails();
+}
+
+/// Flushes any parked tail publication work when an exclusive `test_scope` exits.
+#[cfg(all(any(test, feature = "test-hooks"), not(all(target_arch = "wasm32", target_os = "unknown"))))]
+pub(super) fn on_test_scope_exit() {
+    UPLOADER_GEN.fetch_add(1, Ordering::AcqRel);
     flush_pending_pre_device_tails();
 }
 
@@ -55,7 +67,7 @@ enum UploaderFilter {
     Any,
     Only(Vec<u64>),
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-    Exclude(Vec<u64>),
+    None,
 }
 
 #[cfg(any(test, feature = "test-hooks"))]
@@ -66,7 +78,7 @@ impl UploaderFilter {
             Self::Any => true,
             Self::Only(keys) => keys.contains(&device_key),
             #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-            Self::Exclude(keys) => !keys.contains(&device_key),
+            Self::None => false,
         }
     }
 }
@@ -77,17 +89,16 @@ fn uploader_filter_for_epoch(epoch: u64) -> UploaderFilter {
     if ae == 0 {
         return UploaderFilter::Any;
     }
-    let Some(keys) = ALLOWED_UPLOADER_DEVICES
+    if epoch != ae {
+        return UploaderFilter::None;
+    }
+    match ALLOWED_UPLOADER_DEVICES
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone()
-    else {
-        return UploaderFilter::Any;
-    };
-    if epoch == ae {
-        UploaderFilter::Only(keys)
-    } else {
-        UploaderFilter::Exclude(keys)
+    {
+        Some(keys) => UploaderFilter::Only(keys),
+        None => UploaderFilter::Any,
     }
 }
 
@@ -142,6 +153,7 @@ pub fn register_gpu_uploader(uploader: Weak<dyn GpuImageUploader>) {
         }
     }
     if key.is_some() {
+        UPLOADER_GEN.fetch_add(1, Ordering::AcqRel);
         flush_pending_pre_device_tails();
     }
 }
@@ -228,19 +240,31 @@ fn park_pending_tail_no_flush(state: Weak<State>) {
     }
 }
 
-/// Records `state` as awaiting device tail publication (under `gpu_budget_active()`), flushing
-/// immediately if an uploader registered concurrently after a pre-device miss or budget cleared.
+/// Records `state` as awaiting device tail publication after observing no eligible live uploader,
+/// unconditionally rechecking after parking so a concurrent uploader registration, allowlist
+/// update, or budget clear can never leave `state` stranded without a wake-up.
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) fn defer_pre_device_tail(state: Weak<State>) {
     let epoch = state.upgrade().map_or(0, |s| state_epoch(&s));
-    let had_uploader = has_any_live_uploader_for_epoch(epoch);
     park_pending_tail_no_flush(state.clone());
-    // Recheck strictly AFTER parking so a concurrent budget clear or uploader registration
-    // during parking can never leave `state` stranded without a wake-up.
     let budget_still_on = state
         .upgrade()
         .map_or(crate::residency::gpu_budget_active(), |s| s.gpu_budget_active());
-    if !budget_still_on || (!had_uploader && has_any_live_uploader_for_epoch(epoch)) {
+    if !budget_still_on || has_any_live_uploader_for_epoch(epoch) {
+        flush_pending_pre_device_tails();
+    }
+}
+
+/// Records `state` after every live uploader rejected tail publication, flushing only if the
+/// budget cleared or uploader eligibility changed (`UPLOADER_GEN != rejected_gen`) since the
+/// attempt so a perpetually rejecting uploader never busy-spins.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub(crate) fn defer_rejected_tail(state: Weak<State>, rejected_gen: u64) {
+    park_pending_tail_no_flush(state.clone());
+    let budget_still_on = state
+        .upgrade()
+        .map_or(crate::residency::gpu_budget_active(), |s| s.gpu_budget_active());
+    if !budget_still_on || UPLOADER_GEN.load(Ordering::Acquire) != rejected_gen {
         flush_pending_pre_device_tails();
     }
 }
@@ -372,16 +396,20 @@ pub(crate) fn run_publish_tail_job(state: Arc<State>) {
             return;
         }
     };
-    let Some(plan) = publish_budget_tails_on_decode(&state, &decoded, gpu_only.as_ref()) else {
-        if state.gpu_budget_active() {
-            // Either no uploader is registered yet OR every live uploader rejected tail
-            // publication: never lie with `is_ready() == true`; park until a live uploader
-            // registers or the budget is cleared.
+    let plan = match publish_budget_tails_on_decode(&state, &decoded, gpu_only.as_ref()) {
+        BudgetTailPublish::Published(plan) => plan,
+        BudgetTailPublish::NotBudgeted => {
+            finalize_ready_without_tail(&state);
+            return;
+        }
+        BudgetTailPublish::NoUploader => {
             defer_pre_device_tail(Arc::downgrade(&state));
             return;
         }
-        finalize_ready_without_tail(&state);
-        return;
+        BudgetTailPublish::Rejected(rejected_gen) => {
+            defer_rejected_tail(Arc::downgrade(&state), rejected_gen);
+            return;
+        }
     };
     if !state.mark_ready() {
         return;
@@ -428,21 +456,33 @@ pub(crate) struct BudgetDecodeUploadPlan {
     head_bytes: u64,
 }
 
+/// Result of attempting off-thread budgeted tail publication during decode or deferred retry.
+#[cfg_attr(all(target_arch = "wasm32", target_os = "unknown"), allow(dead_code))]
+pub(crate) enum BudgetTailPublish {
+    Published(BudgetDecodeUploadPlan),
+    NotBudgeted,
+    NoUploader,
+    Rejected(u64),
+}
+
 /// Runs on the background decode worker BEFORE `State::decoded` is published (so `is_ready()` and
 /// `Image::wait()` turn true only after the tail is drawable in VRAM on every live device).
 pub(crate) fn publish_budget_tails_on_decode(
     state: &Arc<State>,
     decoded: &Arc<Decoded>,
     gpu_only: Option<&Arc<GpuOnlyImage>>,
-) -> Option<BudgetDecodeUploadPlan> {
+) -> BudgetTailPublish {
     if !state.gpu_budget_active() {
-        return None;
+        return BudgetTailPublish::NotBudgeted;
     }
+    let gen_before = UPLOADER_GEN.load(Ordering::Acquire);
     let uploaders = live_uploaders(None, state_epoch(state));
     if uploaders.is_empty() {
-        return None;
+        return BudgetTailPublish::NoUploader;
     }
-    let base_size = decoded.size()?;
+    let Some(base_size) = decoded.size() else {
+        return BudgetTailPublish::NotBudgeted;
+    };
     let mip_count = decoded.mip_count();
     let generation = state.pixels.inner.generation.load(Ordering::Acquire);
     let head_mips = crate::residency::head_mip_count(base_size, mip_count);
@@ -467,10 +507,10 @@ pub(crate) fn publish_budget_tails_on_decode(
             }
         }
         if !any_tail_published {
-            return None;
+            return BudgetTailPublish::Rejected(gen_before);
         }
     }
-    Some(BudgetDecodeUploadPlan {
+    BudgetTailPublish::Published(BudgetDecodeUploadPlan {
         uploaders,
         decoded: Arc::clone(decoded),
         gpu_only: gpu_only.cloned(),

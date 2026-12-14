@@ -16,12 +16,13 @@ mod payload;
 
 pub use dispatch::{GpuImageUploader, register_gpu_uploader, unregister_gpu_uploader};
 pub(crate) use dispatch::{
-    dispatch_gpu_tail_level_for_pixels, dispatch_gpu_upload, dispatch_gpu_upload_for_pixels,
-    has_live_uploader, on_budget_cleared, publish_budget_tails_on_decode,
-    schedule_tail_publish_or_defer, start_budget_heads_after_decode,
+    BudgetTailPublish, dispatch_gpu_tail_level_for_pixels, dispatch_gpu_upload,
+    dispatch_gpu_upload_for_pixels, has_live_uploader, on_budget_cleared,
+    publish_budget_tails_on_decode, schedule_tail_publish_or_defer,
+    start_budget_heads_after_decode,
 };
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-pub(crate) use dispatch::{defer_pre_device_tail, run_publish_tail_job};
+pub(crate) use dispatch::{defer_pre_device_tail, defer_rejected_tail, run_publish_tail_job};
 #[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), any(test, not(feature = "test-hooks"))))]
 pub(crate) use dispatch::has_any_live_uploader;
 #[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), not(test), feature = "test-hooks"))]
@@ -70,6 +71,7 @@ pub mod test_scope {
         fn drop(&mut self) {
             OWNED_EPOCH.with(|c| c.set(self.prev_thread_epoch));
             ACTIVE_EPOCH.store(0, Ordering::Release);
+            super::dispatch::on_test_scope_exit();
         }
     }
 
