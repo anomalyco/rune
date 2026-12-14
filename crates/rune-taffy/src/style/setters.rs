@@ -350,6 +350,28 @@ impl CompactStyle {
         self.modify_cold(|s| s.flex_basis = basis);
     }
 
+    /// Sets CSS `display`, lazily registering the CSS Grid or Block solver when
+    /// `Display::Grid`, `Display::Block`, or `Display::FlowRoot` is selected.
+    #[inline(always)]
+    pub fn set_display(&mut self, display: Display) {
+        match display {
+            Display::Grid => {
+                crate::register_css_grid_layout();
+                self.modify_cold(|s| s.display = Display::Grid);
+                return;
+            }
+            Display::Block | Display::FlowRoot => {
+                crate::register_block_layout();
+            }
+            Display::Flex | Display::None => {}
+        }
+        if !self.is_full() {
+            self.mode_flags = (self.mode_flags & !MODE_DISPLAY_MASK) | encode_display(display);
+        } else {
+            self.modify_cold(|s| s.display = display);
+        }
+    }
+
     #[inline(always)]
     pub fn set_flex_wrap(&mut self, wrap: FlexWrap) {
         if let Some(code) = encode_wrap(wrap) {

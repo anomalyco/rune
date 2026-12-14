@@ -791,3 +791,57 @@ fn virtual_constructors_register_virtual_hook_and_mount_window_identically() {
         "virtual_rows must cull far offscreen rows via VIRTUAL_HOOK"
     );
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn overlay_constructors_register_overlay_hook_and_drain_pending_overlays() {
+    use crate::{App, AppSpec, OverlaySpec};
+
+    let mut app = App::new(AppSpec::new("overlay-hook", (200.0, 120.0), || (), |_, _| el()));
+    let app_handle = app.handle();
+
+    let _spec = OverlaySpec::new("spec-only", (80.0, 32.0), |_: &(), _| el());
+    assert!(
+        overlay().is_some() && overlay_registered(),
+        "OverlaySpec::new must register OVERLAY_HOOK"
+    );
+
+    let _handle = app_handle.overlay(|| {
+        (
+            OverlaySpec::new("queued-hud", (120.0, 40.0), |_: &(), _| el()),
+            7usize,
+        )
+    });
+    assert!(
+        has_pending_overlays(&app.shared.core),
+        "has_pending_overlays must report queued AppHandle::overlay builders via OVERLAY_HOOK"
+    );
+
+    let defaults = crate::overlay::OverlayDefaults::from_spec(
+        &app.spec,
+        crate::overlay::AppOverlayDefaults::default(),
+        None,
+        crate::PrewarmEffects::NONE,
+        None,
+    );
+    let drained = take_pending_overlays(&app.shared.core, &defaults);
+    assert_eq!(
+        drained.len(),
+        1,
+        "take_pending_overlays must build and return queued overlays via OVERLAY_HOOK"
+    );
+    assert!(
+        !has_pending_overlays(&app.shared.core),
+        "draining via take_pending_overlays must empty the queue"
+    );
+    assert!(
+        take_pending_overlays(&app.shared.core, &defaults).is_empty(),
+        "subsequent take_pending_overlays must return empty"
+    );
+
+    let _direct = app.overlay(
+        OverlaySpec::new("direct-hud", (100.0, 32.0), |_: &(), _| el()),
+        (),
+    );
+    assert_eq!(app.overlays.len(), 1);
+}

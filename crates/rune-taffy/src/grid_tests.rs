@@ -945,3 +945,45 @@ fn css_grid_hook_registers_from_setters_and_matches_baseline_with_oof() {
         comp.last_computed_nodes()
     );
 }
+
+#[test]
+fn block_layout_hook_registers_from_set_display_and_matches_baseline() {
+    for mode in [Display::Block, Display::FlowRoot] {
+        let mut container = CompactStyle::rune_base(FlexDirection::Row);
+        container.set_width(length(240.0));
+        container.set_display(mode);
+        assert_eq!(container.display(), mode);
+        assert!(
+            crate::view::block_layout_hook_registered(),
+            "CompactStyle::set_display({mode:?}) must register BLOCK_LAYOUT_HOOK"
+        );
+
+        let mut c0 = CompactStyle::rune_base(FlexDirection::Column);
+        c0.set_display(Display::Block);
+        c0.set_height(length(28.0));
+        c0.set_margin_bottom(10.0);
+        let mut c1 = CompactStyle::rune_base(FlexDirection::Column);
+        c1.set_display(Display::Block);
+        c1.set_height(length(36.0));
+        c1.set_margin_top(14.0);
+        let kids = [c0, c1];
+        let room = Size {
+            width: AvailableSpace::Definite(240.0),
+            height: AvailableSpace::Definite(200.0),
+        };
+        let mut comp = LayoutStore::new();
+        let mut base = BaselineLayoutStore::new();
+        let (cr, ck) = layout_compact_custom(&mut comp, container.clone(), &kids, room);
+        let (br, bk) = layout_baseline_custom(&mut base, container, &kids, room);
+
+        assert_eq!(comp.box_layout(cr), base.box_layout(br), "{mode:?} root");
+        for i in 0..kids.len() {
+            assert_eq!(comp.box_layout(ck[i]), base.box_layout(bk[i]), "{mode:?} child {i}");
+        }
+        assert!(
+            comp.last_computed_nodes() > kids.len(),
+            "BLOCK_LAYOUT_HOOK must propagate computed_nodes (got {})",
+            comp.last_computed_nodes()
+        );
+    }
+}
