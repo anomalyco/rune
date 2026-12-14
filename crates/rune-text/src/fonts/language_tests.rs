@@ -179,3 +179,48 @@ fn multi_paragraph_shaping_isolates_japanese_and_traditional_chinese_han() {
         "Chinese paragraph must not be hijacked to Japanese font, got {para2:?}"
     );
 }
+
+#[test]
+fn text_scan_flags_cjk_lang_has_zero_false_negatives() {
+    let en = Language::parse("en").ok();
+    let mut buf = [0u8; 4];
+    for cp in 0u32..=0x10_FFFF {
+        let Some(ch) = char::from_u32(cp) else { continue };
+        let s = ch.encode_utf8(&mut buf);
+        if of_text(s, en) != en {
+            assert!(
+                crate::layout::shape::prepare::TextScanFlags::scan(s).may_have_cjk_lang,
+                "TextScanFlags::may_have_cjk_lang missed CJK scalar U+{cp:04X}"
+            );
+        }
+    }
+    for ch in ['é', 'ü', '“', '—', '→', '≥', '⌘', '✓', '😀', '🚀'] {
+        let s = ch.encode_utf8(&mut buf);
+        assert!(
+            !crate::layout::shape::prepare::TextScanFlags::scan(s).may_have_cjk_lang,
+            "unexpected CJK language flag for U+{:04X}",
+            ch as u32
+        );
+    }
+    let ps = crate::layout::shape::prepare::TextScanFlags::scan("日本語\u{2029}中文");
+    assert!(ps.has_para_break);
+    assert!(!ps.has_newline);
+    assert!(ps.may_have_cjk_lang);
+}
+
+#[test]
+fn paragraph_languages_into_reuses_scratch_and_matches_owned() {
+    let zht = Language::parse("zh-Hant").ok();
+    let en = Language::parse("en").ok();
+    let mut scratch = vec![(0..1, en)];
+    for (text, chosen) in [
+        ("plain ascii\nsecond line", en),
+        ("設定を開く", zht),
+        ("日本語のテスト\n\n繁體中文：直骨角次令海\n\n한국어 漢字", zht),
+        ("日本語のテスト\u{2029}繁體中文：直骨角次令海", en),
+    ] {
+        let expected = paragraph_languages(text, chosen);
+        let default = paragraph_languages_into(text, chosen, &mut scratch);
+        assert_eq!((default, scratch.clone()), expected, "mismatch on {text:?}");
+    }
+}

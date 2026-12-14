@@ -354,13 +354,14 @@ impl TextSystem {
             }
         }
         // Check already-loaded emoji/math fonts before deciding whether any fallback work is needed.
-        if !emoji {
+        if !emoji && !emoji_chars.is_empty() {
             let loaded_emoji = self.emoji;
             self.drain_uncovered(&mut emoji_chars, loaded_emoji.as_slice(), attributes, &mut missing, Some(&mut symbol_math_chars));
         }
-        if !math {
-            let loaded_math: Vec<&'static str> = self.math.as_deref().unwrap_or(&[]).to_vec();
-            self.drain_uncovered(&mut math_chars, &loaded_math, attributes, &mut missing, None);
+        if !math && !math_chars.is_empty() {
+            let loaded_math = self.math.take();
+            self.drain_uncovered(&mut math_chars, loaded_math.as_deref().unwrap_or(&[]), attributes, &mut missing, None);
+            self.math = loaded_math;
         }
         #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
         let windows_upgrades_empty = msyh_upgrade.is_empty() && segoe_upgrade.is_empty();
@@ -412,13 +413,14 @@ impl TextSystem {
                 self.load_msyh_weights_maybe_async(msyh_upgrade);
             }
         }
-        if emoji && self.load_emoji_maybe_async() {
+        if emoji && self.load_emoji_maybe_async() && !emoji_chars.is_empty() {
             let loaded_emoji = self.emoji;
             self.drain_uncovered(&mut emoji_chars, loaded_emoji.as_slice(), attributes, &mut missing, Some(&mut symbol_math_chars));
         }
-        if math && self.load_math_maybe_async() {
-            let loaded_math: Vec<&'static str> = self.math.as_deref().unwrap_or(&[]).to_vec();
-            self.drain_uncovered(&mut math_chars, &loaded_math, attributes, &mut missing, None);
+        if math && self.load_math_maybe_async() && !math_chars.is_empty() {
+            let loaded_math = self.math.take();
+            self.drain_uncovered(&mut math_chars, loaded_math.as_deref().unwrap_or(&[]), attributes, &mut missing, None);
+            self.math = loaded_math;
         }
         #[cfg(windows)]
         self.finish_windows_missing(missing, locale.as_deref(), missing_segoe, segoe_upgrade, style, attributes);
