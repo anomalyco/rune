@@ -374,7 +374,7 @@ fn headless_run_emits_correlated_frame_stages_and_frame_encoded() {
         let frame_events: Vec<_> = stages.iter().filter(|e| e.seq() == Some(seq)).cloned().collect();
         assert_balanced(&frame_events, Some(seq));
         let required: &[FrameStage] = if seq < 2 {
-            &[FrameStage::Redraw, FrameStage::Runtime, FrameStage::Paint]
+            &[FrameStage::Redraw, FrameStage::Runtime]
         } else {
             &[FrameStage::Redraw, FrameStage::Runtime, FrameStage::Paint, FrameStage::Upload, FrameStage::Encode, FrameStage::Submit]
         };

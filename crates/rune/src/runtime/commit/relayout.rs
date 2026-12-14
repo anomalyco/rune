@@ -406,11 +406,17 @@ impl RuntimeCore {
                     env
                 });
                 let (m, text) = this.reused_measurement(app, true);
-                let outcome = match m.remount_virtuals(text, boundary_env, full_virtual_window) {
+                let outcome = match m.remount_virtuals_pass(
+                    text,
+                    boundary_env,
+                    full_virtual_window,
+                    retry_env.is_some(),
+                    false,
+                ) {
                     commit::remount::RemountOutcome::Retry => {
                         if let Some(env) = retry_env {
                             let (m, text) = this.reused_measurement(app, true);
-                            m.remount_virtuals(text, env, true)
+                            m.remount_virtuals_pass(text, env, true, false, true)
                         } else {
                             commit::remount::RemountOutcome::Retry
                         }

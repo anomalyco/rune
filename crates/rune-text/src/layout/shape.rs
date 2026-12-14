@@ -627,9 +627,7 @@ impl TextSystem {
             let entry = self.layouts.get_mut(&prev)?;
             if plain_single && entry.fits_single_line(max_width) {
                 entry.touch(g);
-                if max_width.is_some()
-                    && prev != hash::break_key(shape_key, None, align, None, 0.0, crate::HangingIndent::None)
-                {
+                if max_width.is_some() {
                     entry.clear_unconstrained();
                 }
                 return Some(entry.value.clone());

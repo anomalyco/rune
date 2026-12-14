@@ -67,6 +67,13 @@ fn list_children_match_mounted(
         if nodes[cur].key.as_deref() != Some(v.keys[row_i].as_str()) {
             return false;
         }
+        let mut row_end = cur + 1;
+        while row_end < nodes.len() && nodes[row_end].parent().is_some_and(|p| p >= cur) {
+            row_end += 1;
+        }
+        if !emit::subtree_taffy_live(nodes, taffy, cur..row_end) {
+            return false;
+        }
         if v.pinned_header == Some(row_i) {
             if nodes[cur].in_flow()
                 || taffy.style(nodes[cur].taffy).inset().top
@@ -77,10 +84,6 @@ fn list_children_match_mounted(
         } else if !nodes[cur].in_flow() {
             return false;
         }
-        let mut row_end = cur + 1;
-        while row_end < nodes.len() && nodes[row_end].parent().is_some_and(|p| p >= cur) {
-            row_end += 1;
-        }
         cur = row_end;
     }
     expected.next().is_none()
@@ -88,7 +91,11 @@ fn list_children_match_mounted(
 
 /// Whether a staged `virtual_items` container already has the exact same mounted direct children
 /// in the exact same order, so its entire subtree can move intact as a single `ReusedSpan`.
-fn items_plan_unchanged(nodes: &[Node], plan: &virtual_items::ItemsPlan) -> bool {
+fn items_plan_unchanged(
+    nodes: &[Node],
+    taffy: &LayoutEngine,
+    plan: &virtual_items::ItemsPlan,
+) -> bool {
     let mut cur = plan.old_idx + 1;
     let mut idx = 0usize;
     while cur < plan.subtree_end {
@@ -104,6 +111,9 @@ fn items_plan_unchanged(nodes: &[Node], plan: &virtual_items::ItemsPlan) -> bool
         while item_end < plan.subtree_end && nodes[item_end].parent().is_some_and(|p| p >= cur) {
             item_end += 1;
         }
+        if !emit::subtree_taffy_live(nodes, taffy, cur..item_end) {
+            return false;
+        }
         cur = item_end;
     }
     idx == plan.next_mounted.len()
@@ -115,6 +125,17 @@ impl Measurement<'_> {
         text: &mut TextSystem,
         boundary_env: RemountBoundaryEnv,
         full_virtual_window: bool,
+    ) -> RemountOutcome {
+        self.remount_virtuals_pass(text, boundary_env, full_virtual_window, false, false)
+    }
+
+    pub(in crate::runtime) fn remount_virtuals_pass(
+        self,
+        text: &mut TextSystem,
+        boundary_env: RemountBoundaryEnv,
+        full_virtual_window: bool,
+        allow_retry_preserve: bool,
+        is_retry: bool,
     ) -> RemountOutcome {
         self.virtual_culled.clear();
         self.key_diagnostics.begin_commit();
@@ -216,7 +237,8 @@ impl Measurement<'_> {
                 .collect();
 
             let window_unchanged = v.mounted == Some(crate::el::virtual_list::Mounted::of(v));
-            let unchanged = window_unchanged
+            let unchanged = !is_retry
+                && window_unchanged
                 && focused.is_none()
                 && pinned_rows.is_empty()
                 && v.selection.pins.texts().is_empty()
@@ -326,7 +348,7 @@ impl Measurement<'_> {
                     |path| eligible_items.contains(path),
                 );
                 for item_plan in item_plans {
-                    if items_plan_unchanged(self.nodes, &item_plan) {
+                    if !is_retry && items_plan_unchanged(self.nodes, self.layout, &item_plan) {
                         skipped.indices.push(item_plan.old_idx);
                         skipped.items.push(item_plan.path);
                     } else {
@@ -412,7 +434,9 @@ impl Measurement<'_> {
                 }
                 Plan::Items(plan) => {
                     for (key, &(is, ie)) in &plan.mounted_items {
-                        if !plan.next_mounted.contains(key) && range_has_portal(is, ie) {
+                        let stays = plan.next_mounted.contains(key)
+                            && emit::can_reuse_item(self.nodes, self.layout, plan, key);
+                        if !stays && range_has_portal(is, ie) {
                             self.virtual_items.clear_staged();
                             return RemountOutcome::Fallback;
                         }
@@ -458,8 +482,9 @@ impl Measurement<'_> {
                         .next_mounted
                         .iter()
                         .filter_map(|key| {
-                            plan.mounted_items
-                                .get(key)
+                            emit::can_reuse_item(self.nodes, self.layout, plan, key)
+                                .then(|| plan.mounted_items.get(key))
+                                .flatten()
                                 .map(|&(is, _)| self.nodes[is].path.as_str())
                         })
                         .collect(),
@@ -494,7 +519,7 @@ impl Measurement<'_> {
             });
         }
 
-        self.apply_remount_plan(text, boundary_env, plans, &skipped)
+        self.apply_remount_plan(text, boundary_env, plans, &skipped, allow_retry_preserve)
     }
 }
 
