@@ -619,7 +619,8 @@ impl RuntimeCore {
                     .then_some(cur_j);
                 if found_stack.is_none() {
                     for _ in 0..8 {
-                        let Some(child) = live_children(probe).last() else { break };
+                        let Some(child) = live_children(probe).filter(|&ch| self.tree.nodes[ch].local.h > 1e-4 || self.motion.stacks.contains_key(&self.tree.nodes[ch].id)).last()
+                            .or_else(|| live_children(probe).last()) else { break };
                         let cn = &self.tree.nodes[child];
                         if cn.scroll.is_some() { break; }
                         extra_y64 += f64::from(cn.local.y);
