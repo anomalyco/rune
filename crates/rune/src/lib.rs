@@ -147,7 +147,7 @@ pub use el::{
     PayloadHoverHandler, Phase, PhysicalInputHandler, PillPressHandler, PillStyle, PointerEvent,
     PointerHandler, PointerKind, PointerMetrics, PointerPress, PressActivation, RadialRadius,
     RevealUnit, RotateHandler, ScaleMode, ScreenScale, ScrollAnchor, ScrollBoolHandler, ScrollFade,
-    ScrollGlide, ScrollSnapAlign, ScrollSnapAxis, ScrollSnapHandler, ScrollSnapStop,
+    ScrollFling, ScrollGlide, ScrollSnapAlign, ScrollSnapAxis, ScrollSnapHandler, ScrollSnapStop,
     ScrollSnapType, ScrollSpec, SelectionChangeHandler, SelectionMenuBuildHandler,
     SelectionMenuPickHandler, SelectionStyle, ShaderPending, ShaderSpec,
     ShaderStatus, ShaderUniforms, Shadow, SharedSpans, Shell, Side, SmartMagnifyHandler,

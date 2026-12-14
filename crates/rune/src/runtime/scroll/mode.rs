@@ -349,13 +349,14 @@ impl XMotion {
         dt: f32,
         allow_rubber: bool,
         instant: bool,
+        brake: scroll_fling::CoastBrake,
     ) -> XStepped {
         let v0 = match *self {
             XMotion::Momentum(v) => v,
             _ => 0.0,
         };
         let (next_v, moving, source, _) =
-            scroll_fling::step_elastic_coast(offset, v0, max, dt, allow_rubber, instant);
+            scroll_fling::step_elastic_coast(offset, v0, max, dt, allow_rubber, instant, brake);
         *self = if next_v != 0.0 {
             XMotion::Momentum(next_v)
         } else {

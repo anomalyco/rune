@@ -18,6 +18,7 @@ impl requests::ScrollTables {
         track_hand: bool,
         allow_rubber: bool,
         instant: bool,
+        shared_t_stop: Option<f64>,
     ) -> (bool, bool) {
         let Some(st) = self.scrolls.get_mut(&id) else {
             return (false, false);
@@ -27,6 +28,7 @@ impl requests::ScrollTables {
         let elastic = st.coast_elastic[0] && matches!(st.x.motion, XMotion::Momentum(_) | XMotion::Rest);
         if !elastic {
             st.coast_elastic[0] = false;
+            st.coast_decel[0] = 0.0;
         }
         let hand = track_hand
             && (was_wheel
@@ -35,7 +37,8 @@ impl requests::ScrollTables {
                 || (matches!(st.x.motion, XMotion::Glide { snap: true, .. }) && st.hand_at(now)));
         let max = st.x.max;
         let stepped = if elastic {
-            st.x.motion.step_elastic(&mut st.x.offset, max, dt, allow_rubber, instant)
+            let brake = scroll_fling::CoastBrake::from_decel(st.coast_decel[0], shared_t_stop);
+            st.x.motion.step_elastic(&mut st.x.offset, max, dt, allow_rubber, instant, brake)
         } else {
             let frame = mode::XFrame {
                 spring: st.spring,
@@ -48,6 +51,7 @@ impl requests::ScrollTables {
         };
         if elastic && !stepped.moving {
             st.coast_elastic[0] = false;
+            st.coast_decel[0] = 0.0;
         }
         if !matches!(st.x.motion, XMotion::Glide { snap: true, .. }) {
             st.fling_snap[0] = false;
@@ -159,7 +163,13 @@ impl RuntimeCore {
     }
 
     /// Steps viewport `i`'s horizontal limit and momentum, as `step_scroll` does the vertical.
-    pub(in crate::runtime) fn step_scroll_x(&mut self, i: usize, dt: f32, catch_up: bool) -> bool {
+    pub(in crate::runtime) fn step_scroll_x(
+        &mut self,
+        i: usize,
+        dt: f32,
+        catch_up: bool,
+        shared_t_stop: Option<f64>,
+    ) -> bool {
         let id = self.tree.nodes[i].id;
         let overflow = self.scroll_overflow_x(i);
         if let Some(active) = self.step_touch_scroll(id, overflow, dt, true) {
@@ -172,7 +182,7 @@ impl RuntimeCore {
         let instant = self.reduced_motion || self.settled;
         let (moving, hand_stepped) = self.scroll.step_x_state(
             id, overflow, dt, catch_up, scale, land_wheel, self.clock, track_hand, allow_rubber,
-            instant,
+            instant, shared_t_stop,
         );
         if hand_stepped {
             self.note_hand_scroll_frame(id, self.clock);

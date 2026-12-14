@@ -1,0 +1,564 @@
+use super::*;
+use crate::el::{El, col, el, row};
+use crate::runtime::scroll::snap::fling_distance_decel;
+use crate::runtime::scroll::touch::TOUCH_END_COAST_VEL;
+use crate::{
+    Cx, Direction, Env, OverscrollBehavior, Runtime, ScrollFling, ScrollPos, ScrollSnapAlign,
+    ScrollSnapType, ScrollSource, ScrollSpec,
+};
+use std::cell::RefCell;
+use std::rc::Rc;
+
+const DT: f64 = 1.0 / 60.0;
+
+#[derive(Default)]
+struct ListState {
+    rows: usize,
+    overscroll: OverscrollBehavior,
+    sources: Rc<RefCell<Vec<ScrollSource>>>,
+}
+
+fn vertical_view(s: &ListState, _: &mut Cx<ListState>) -> El {
+    let rows = col()
+        .key("rows")
+        .w_full()
+        .children((0..s.rows).map(|k| el().key(format!("r{k}")).w_full().h(40.0)));
+    let sources = Rc::clone(&s.sources);
+    col().size(200.0, 200.0).child(
+        col()
+            .key("list")
+            .size(200.0, 200.0)
+            .scroll(ScrollSpec::default())
+            .overscroll_behavior(s.overscroll)
+            .on_scroll_offset(move |pos: ScrollPos| {
+                if pos.source != ScrollSource::None {
+                    sources.borrow_mut().push(pos.source);
+                }
+            })
+            .child(rows),
+    )
+}
+
+#[derive(Default)]
+struct BoardState {
+    overscroll: OverscrollBehavior,
+    sources: Rc<RefCell<Vec<ScrollSource>>>,
+}
+
+fn board_view(s: &BoardState, _: &mut Cx<BoardState>) -> El {
+    let sources = Rc::clone(&s.sources);
+    let grid = (0..10).fold(col(), |c, r| {
+        c.child((0..10).fold(row(), |rw, i| {
+            rw.child(el().key(format!("c{r}-{i}")).size(100.0, 100.0))
+        }))
+    });
+    col().size(200.0, 200.0).child(
+        col()
+            .key("board")
+            .size(200.0, 200.0)
+            .scroll_xy()
+            .overscroll_behavior(s.overscroll)
+            .on_scroll_offset(move |pos: ScrollPos| {
+                if pos.source != ScrollSource::None {
+                    sources.borrow_mut().push(pos.source);
+                }
+            })
+            .child(grid),
+    )
+}
+
+fn strip_view(dir: &Direction, _: &mut Cx<Direction>) -> El {
+    let tiles = row().children((0..20).map(|k| el().key(format!("t{k}")).size(100.0, 100.0)));
+    col().size(200.0, 100.0).child(
+        col()
+            .key("strip")
+            .size(200.0, 100.0)
+            .dir(*dir)
+            .scroll_x()
+            .child(tiles),
+    )
+}
+
+fn snap_view(_: &(), _: &mut Cx<()>) -> El {
+    let items = col().w_full().children((0..10).map(|k| {
+        el().key(format!("s{k}"))
+            .w_full()
+            .h(200.0)
+            .scroll_snap_align(ScrollSnapAlign::Start)
+    }));
+    col().size(200.0, 200.0).child(
+        col()
+            .key("snap")
+            .size(200.0, 200.0)
+            .scroll(ScrollSpec::default())
+            .scroll_snap_type(ScrollSnapType::y_mandatory())
+            .child(items),
+    )
+}
+
+fn scroll_state<'a, S: 'static>(rt: &'a Runtime<S>, key: &str) -> &'a ScrollState {
+    let i = rt
+        .tree
+        .nodes
+        .iter()
+        .position(|n| n.named(key))
+        .unwrap_or_else(|| panic!("missing {key}"));
+    let id = rt.tree.nodes[i].id;
+    rt.scroll
+        .scrolls
+        .get(&id)
+        .unwrap_or_else(|| panic!("no scroll state for {key}"))
+}
+
+fn scroll_state_mut<'a, S: 'static>(rt: &'a mut Runtime<S>, key: &str) -> &'a mut ScrollState {
+    let i = rt
+        .tree
+        .nodes
+        .iter()
+        .position(|n| n.named(key))
+        .unwrap_or_else(|| panic!("missing {key}"));
+    let id = rt.tree.nodes[i].id;
+    rt.scroll
+        .scrolls
+        .get_mut(&id)
+        .unwrap_or_else(|| panic!("no scroll state for {key}"))
+}
+
+fn settle<S: 'static>(rt: &mut Runtime<S>, max_frames: usize) -> usize {
+    for frame in 1..=max_frames {
+        if !rt.frame(DT) {
+            return frame;
+        }
+    }
+    panic!("scroll never settled within {max_frames} frames");
+}
+
+#[test]
+fn tx_fling_with_constant_deceleration_matches_exact_analytic_travel_and_duration() {
+    let decel = 1500.0_f32;
+    for speed in [75.0_f32, 600.0, 2000.0] {
+        let mut rt = Runtime::new(
+            ListState { rows: 100, ..Default::default() },
+            vertical_view,
+            (200.0, 200.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt.state.sources.borrow_mut().clear();
+
+        rt.update(|_, tx| {
+            tx.fling_with("list", [0.0, -speed], ScrollFling::deceleration(decel));
+        });
+        assert!(rt.frame(0.0), "fresh linear-decel fling (v={speed}) must animate");
+        assert_eq!(scroll_state(&rt, "list").coast_elastic, [false, true]);
+        assert_eq!(scroll_state(&rt, "list").coast_decel, [0.0, decel]);
+
+        let frames = settle(&mut rt, 300);
+        let expected_dist = f64::from(speed) * f64::from(speed) / (2.0 * f64::from(decel));
+        let expected_time = f64::from(speed) / f64::from(decel);
+        let actual_time = frames as f64 * DT;
+        let st = scroll_state(&rt, "list");
+
+        assert!(
+            (st.offset - expected_dist).abs() < 1e-2,
+            "v={speed} a={decel}: expected analytic travel {expected_dist:.4} pt, got {:.4} pt",
+            st.offset
+        );
+        assert!(
+            (actual_time - expected_time).abs() <= DT + 1e-6,
+            "v={speed} a={decel}: expected duration {expected_time:.4} s, settled in {frames} frames ({actual_time:.4} s)"
+        );
+        assert_eq!(st.coast(), 0.0);
+        assert_eq!(st.coast_elastic, [false, false]);
+        assert_eq!(st.coast_decel, [0.0, 0.0]);
+        assert!(rt.state.sources.borrow().contains(&ScrollSource::Momentum));
+        assert!(!rt.frame(DT), "settled linear-decel viewport must stay idle");
+    }
+
+    // Sub-10 pt/s velocity has zero TOUCH_END_COAST_VEL cutoff and reaches exact rest.
+    let mut rt_slow = Runtime::new(
+        ListState { rows: 40, ..Default::default() },
+        vertical_view,
+        (200.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt_slow.frame(0.0);
+    rt_slow.update(|_, tx| tx.fling_with("list", [0.0, -5.0], ScrollFling::deceleration(10.0)));
+    assert!(rt_slow.frame(0.0), "5 pt/s linear-decel fling must not be clipped by 10 pt/s cutoff");
+    let slow_frames = settle(&mut rt_slow, 120);
+    assert!((29..=32).contains(&slow_frames), "expected ~30 frames (0.5 s), got {slow_frames}");
+    let expected_slow = 25.0 / 20.0;
+    assert!(
+        (scroll_state(&rt_slow, "list").offset - expected_slow).abs() < 1e-3,
+        "expected {expected_slow:.4} pt, got {:.4} pt",
+        scroll_state(&rt_slow, "list").offset
+    );
+    assert_eq!(scroll_state(&rt_slow, "list").coast(), 0.0);
+    assert_eq!(scroll_state(&rt_slow, "list").coast_decel, [0.0, 0.0]);
+}
+
+#[test]
+fn tx_fling_with_horizontal_ltr_rtl_and_default_touch_parity() {
+    // 1. Horizontal LTR and RTL respect flow with full constant deceleration `a`.
+    for (dir, vx) in [(Direction::Ltr, -600.0_f32), (Direction::Rtl, 600.0_f32)] {
+        let mut rt = Runtime::new(dir, strip_view, (200.0, 100.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.update(|_, tx| tx.fling_with("strip", [vx, -900.0], ScrollFling::deceleration(1500.0)));
+        assert!(rt.frame(0.0));
+        assert_eq!(scroll_state(&rt, "strip").coast_decel, [1500.0, 0.0]);
+        let frames = settle(&mut rt, 120);
+        assert_eq!(frames, 24, "600 pt/s at 1500 pt/s^2 stops in 24 frames (0.4 s)");
+        let st = scroll_state(&rt, "strip");
+        assert!((st.x.offset - 120.0).abs() < 1e-2, "dir={dir:?}: got {:.4}", st.x.offset);
+        assert_eq!(st.offset, 0.0, "horizontal-only viewport must ignore Y");
+        assert_eq!(st.coast_decel, [0.0, 0.0]);
+    }
+
+    // 2. ScrollFling::new() / Default matches touch-parity exponential decay.
+    assert_eq!(ScrollFling::default(), ScrollFling::new());
+    let mut rt = Runtime::new(
+        ListState { rows: 100, ..Default::default() },
+        vertical_view,
+        (200.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.fling_with("list", [0.0, -900.0], ScrollFling::default()));
+    assert!(rt.frame(0.0));
+    assert_eq!(scroll_state(&rt, "list").coast_decel, [0.0, 0.0]);
+    settle(&mut rt, 300);
+    let expected = f64::from(900.0 - TOUCH_END_COAST_VEL) / f64::from(SCROLL_DECAY);
+    assert!((scroll_state(&rt, "list").offset - expected).abs() < 5.0);
+}
+
+#[test]
+fn tx_fling_with_2d_scroll_xy_diagonal_travels_straight_line_and_stops_simultaneously() {
+    let mut rt = Runtime::new(BoardState::default(), board_view, (200.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    // 3-4-5 triangle: |v| = 1000 pt/s, a = 1500 pt/s^2 -> (a_x, a_y) = (900, 1200) pt/s^2,
+    // both axes stop at t = 2/3 s (40 frames at 60 Hz) at (200.0, 266.6667).
+    rt.update(|_, tx| {
+        tx.fling_with("board", [-600.0, -800.0], ScrollFling::deceleration(1500.0));
+    });
+    assert!(rt.frame(0.0));
+    let initial = scroll_state(&rt, "board");
+    assert!((initial.coast_decel[0] - 900.0).abs() < 1e-3);
+    assert!((initial.coast_decel[1] - 1200.0).abs() < 1e-3);
+
+    let mut stop_frame_x = None;
+    let mut stop_frame_y = None;
+    let mut max_perp_err = 0.0_f64;
+    for frame in 1..=120 {
+        let active = rt.frame(DT);
+        let st = scroll_state(&rt, "board");
+        let perp_err = (st.x.offset * 800.0 - st.offset * 600.0).abs() / 1000.0;
+        max_perp_err = max_perp_err.max(perp_err);
+        if stop_frame_x.is_none() && st.x.coast() == 0.0 && !st.coast_elastic[0] {
+            stop_frame_x = Some(frame);
+        }
+        if stop_frame_y.is_none() && st.coast() == 0.0 && !st.coast_elastic[1] {
+            stop_frame_y = Some(frame);
+        }
+        if !active {
+            break;
+        }
+    }
+
+    assert_eq!(stop_frame_x, Some(40), "X must stop at frame 40 (2/3 s)");
+    assert_eq!(stop_frame_y, Some(40), "Y must stop simultaneously at frame 40 (2/3 s)");
+    assert!(max_perp_err < 1e-3, "diagonal trajectory drifted from straight line: {max_perp_err:.6} pt");
+    let st = scroll_state(&rt, "board");
+    assert!((st.x.offset - 200.0).abs() < 1e-2, "expected X=200.0, got {:.4}", st.x.offset);
+    assert!((st.offset - (800.0 / 3.0)).abs() < 1e-2, "expected Y=266.6667, got {:.4}", st.offset);
+    assert_eq!(st.coast_elastic, [false, false]);
+    assert_eq!(st.coast_decel, [0.0, 0.0]);
+
+    // Non-Pythagorean diagonal [-560, -330] @ 1500 pt/s^2 must still stop on the exact same
+    // 60 Hz frame with zero per-axis float rounding skew.
+    rt.update(|_, tx| tx.scroll_to_instant("board", 0.0, 0.0));
+    rt.frame(0.0);
+    rt.update(|_, tx| {
+        tx.fling_with("board", [-560.0, -330.0], ScrollFling::deceleration(1500.0));
+    });
+    assert!(rt.frame(0.0));
+    let mut stop_x_skew = None;
+    let mut stop_y_skew = None;
+    let mut max_err_skew = 0.0_f64;
+    let speed_skew = 560.0_f64.hypot(330.0);
+    for frame in 1..=120 {
+        let active = rt.frame(DT);
+        let st = scroll_state(&rt, "board");
+        let perp_err = (st.x.offset * 330.0 - st.offset * 560.0).abs() / speed_skew;
+        max_err_skew = max_err_skew.max(perp_err);
+        if stop_x_skew.is_none() && st.x.coast() == 0.0 && !st.coast_elastic[0] {
+            stop_x_skew = Some(frame);
+        }
+        if stop_y_skew.is_none() && st.coast() == 0.0 && !st.coast_elastic[1] {
+            stop_y_skew = Some(frame);
+        }
+        if !active {
+            break;
+        }
+    }
+    assert!(stop_x_skew.is_some(), "[-560, -330] X must settle");
+    assert_eq!(
+        stop_x_skew, stop_y_skew,
+        "[-560, -330] @ 1500 pt/s^2 must stop simultaneously on both axes (x={stop_x_skew:?}, y={stop_y_skew:?})"
+    );
+    assert!(max_err_skew < 1e-3, "[-560, -330] drifted from straight line: {max_err_skew:.6} pt");
+    let st_skew = scroll_state(&rt, "board");
+    let exp_dist_skew = speed_skew * speed_skew / 3000.0;
+    assert!((st_skew.x.offset - exp_dist_skew * (560.0 / speed_skew)).abs() < 1e-2);
+    assert!((st_skew.offset - exp_dist_skew * (330.0 / speed_skew)).abs() < 1e-2);
+
+    // Axis-aligned fling on 2D scroll_xy reduces to full deceleration `a` on that axis.
+    rt.update(|_, tx| tx.scroll_to_instant("board", 0.0, 0.0));
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.fling_with("board", [0.0, -600.0], ScrollFling::deceleration(1500.0)));
+    assert!(rt.frame(0.0));
+    assert_eq!(scroll_state(&rt, "board").coast_decel, [0.0, 1500.0]);
+    let frames = settle(&mut rt, 120);
+    assert_eq!(frames, 24);
+    assert!((scroll_state(&rt, "board").offset - 120.0).abs() < 1e-2);
+    assert_eq!(scroll_state(&rt, "board").x.offset, 0.0);
+}
+
+#[test]
+fn tx_fling_with_css_scroll_snap_projects_constant_deceleration_distance() {
+    // Pure analytic helper checks.
+    assert!((fling_distance_decel(2000.0, 1500.0) - (4_000_000.0 / 3000.0)).abs() < 1e-9);
+    assert!((fling_distance_decel(-600.0, 1500.0) + 120.0).abs() < 1e-9);
+    for bad in [0.0_f32, -100.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        assert_eq!(fling_distance_decel(900.0, bad), 0.0);
+    }
+    assert_eq!(fling_distance_decel(f32::NAN, 1500.0), 0.0);
+
+    // At v = 2000 pt/s:
+    // - exponential distance = (2000 - 10) / 2.002 = 994 pt -> snap s5 (1000.0)
+    // - decel = 1500 pt/s^2 -> 2000^2 / 3000 = 1333.33 pt -> snap s7 (1400.0)
+    // - decel = 3500 pt/s^2 -> 2000^2 / 7000 = 571.43 pt -> snap s3 (600.0)
+    let mut rt_far = Runtime::new((), snap_view, (200.0, 200.0), Env::new(true, 1.0));
+    rt_far.frame(0.0);
+    rt_far.update(|_, tx| {
+        tx.fling_with("snap", [0.0, -2000.0], ScrollFling::deceleration(1500.0));
+    });
+    assert!(rt_far.frame(0.0));
+    assert_eq!(scroll_state(&rt_far, "snap").coast_elastic, [false, false]);
+    assert_eq!(scroll_state(&rt_far, "snap").coast_decel, [0.0, 0.0]);
+    settle(&mut rt_far, 300);
+    assert!(
+        (scroll_state(&rt_far, "snap").offset - 1400.0).abs() < 0.5,
+        "expected snap landing at 1400.0, got {:.2}",
+        scroll_state(&rt_far, "snap").offset
+    );
+
+    let mut rt_near = Runtime::new((), snap_view, (200.0, 200.0), Env::new(true, 1.0));
+    rt_near.frame(0.0);
+    rt_near.update(|_, tx| {
+        tx.fling_with("snap", [0.0, -2000.0], ScrollFling::deceleration(3500.0));
+    });
+    assert!(rt_near.frame(0.0));
+    settle(&mut rt_near, 300);
+    assert!(
+        (scroll_state(&rt_near, "snap").offset - 600.0).abs() < 0.5,
+        "expected snap landing at 600.0, got {:.2}",
+        scroll_state(&rt_near, "snap").offset
+    );
+}
+
+#[test]
+fn tx_fling_with_elastic_overscroll_rebound_and_overscroll_none_wall_clamp() {
+    // 1. Elastic overscroll rebounds past 0 and clears coast_decel cleanly.
+    let mut rt = Runtime::new(BoardState::default(), board_view, (200.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.state.sources.borrow_mut().clear();
+
+    rt.update(|_, tx| {
+        tx.fling_with("board", [1200.0, 1200.0], ScrollFling::deceleration(1500.0));
+    });
+    let (mut min_x, mut min_y) = (0.0_f64, 0.0_f64);
+    for _ in 0..300 {
+        let active = rt.frame(DT);
+        let st = scroll_state(&rt, "board");
+        min_x = min_x.min(st.x.offset);
+        min_y = min_y.min(st.offset);
+        if !active {
+            break;
+        }
+    }
+    assert!(min_x < -1.0 && min_y < -1.0, "expected elastic overscroll: ({min_x:.2}, {min_y:.2})");
+    assert!(rt.state.sources.borrow().contains(&ScrollSource::EdgeReturn));
+    let st = scroll_state(&rt, "board");
+    assert_eq!(st.x.offset, 0.0);
+    assert_eq!(st.offset, 0.0);
+    assert_eq!(st.coast_elastic, [false, false]);
+    assert_eq!(st.coast_decel, [0.0, 0.0]);
+
+    // 2. OverscrollBehavior::None clamps flush at the wall without overshooting.
+    let mut rt_none = Runtime::new(
+        BoardState { overscroll: OverscrollBehavior::None, ..Default::default() },
+        board_view,
+        (200.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt_none.frame(0.0);
+    rt_none.update(|_, tx| tx.scroll_to_instant("board", 25.0, 25.0));
+    rt_none.frame(0.0);
+    rt_none.update(|_, tx| {
+        tx.fling_with("board", [1200.0, 1200.0], ScrollFling::deceleration(1500.0));
+    });
+    for _ in 0..120 {
+        let active = rt_none.frame(DT);
+        let st = scroll_state(&rt_none, "board");
+        assert!(st.x.offset >= 0.0 && st.offset >= 0.0, "OverscrollBehavior::None must clamp flush");
+        if !active {
+            break;
+        }
+    }
+    let st_none = scroll_state(&rt_none, "board");
+    assert_eq!(st_none.x.offset, 0.0);
+    assert_eq!(st_none.offset, 0.0);
+    assert_eq!(st_none.coast_elastic, [false, false]);
+    assert_eq!(st_none.coast_decel, [0.0, 0.0]);
+}
+
+#[test]
+fn stop_scroll_and_mouse_press_interrupt_linear_decel_and_clear_coast_decel() {
+    let mut rt = Runtime::new(
+        ListState { rows: 100, ..Default::default() },
+        vertical_view,
+        (200.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    // 1. Tx::stop_scroll halts an in-flight linear-decel fling immediately.
+    rt.update(|_, tx| tx.fling_with("list", [0.0, -1500.0], ScrollFling::deceleration(1500.0)));
+    for _ in 0..5 {
+        assert!(rt.frame(DT));
+    }
+    let mid = scroll_state(&rt, "list").offset;
+    assert!(mid > 50.0);
+    rt.update(|_, tx| tx.stop_scroll("list"));
+    assert!(!rt.frame(DT), "stop_scroll must halt linear-decel fling immediately");
+    assert_eq!(scroll_state(&rt, "list").offset, mid);
+    assert_eq!(scroll_state(&rt, "list").coast(), 0.0);
+    assert_eq!(scroll_state(&rt, "list").coast_elastic, [false, false]);
+    assert_eq!(scroll_state(&rt, "list").coast_decel, [0.0, 0.0]);
+
+    // 2. Mouse press halts an in-bounds linear-decel fling and clears coast_decel.
+    rt.update(|_, tx| tx.fling_with("list", [0.0, -1500.0], ScrollFling::deceleration(1500.0)));
+    for _ in 0..5 {
+        assert!(rt.frame(DT));
+    }
+    let mid2 = scroll_state(&rt, "list").offset;
+    rt.pointer_down(100.0, 100.0);
+    assert!(!rt.frame(DT), "mouse press must halt linear-decel fling immediately");
+    assert_eq!(scroll_state(&rt, "list").offset, mid2);
+    assert_eq!(scroll_state(&rt, "list").coast_elastic, [false, false]);
+    assert_eq!(scroll_state(&rt, "list").coast_decel, [0.0, 0.0]);
+    rt.pointer_up(100.0, 100.0);
+    rt.frame(DT);
+
+    // 3. Mouse press on an overscrolled linear-decel fling zeroes velocity & coast_decel,
+    // while keeping elastic rebound active until it returns to 0.0.
+    rt.update(|_, tx| tx.scroll_to_instant("list", 0.0, 0.0));
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.fling_with("list", [0.0, 1500.0], ScrollFling::deceleration(1500.0)));
+    for _ in 0..3 {
+        assert!(rt.frame(DT));
+    }
+    assert!(scroll_state(&rt, "list").offset < -5.0);
+    rt.pointer_down(100.0, 100.0);
+    assert_eq!(scroll_state(&rt, "list").coast(), 0.0);
+    assert_eq!(scroll_state(&rt, "list").coast_decel, [0.0, 0.0]);
+    assert_eq!(scroll_state(&rt, "list").coast_elastic, [false, true]);
+    settle(&mut rt, 300);
+    assert_eq!(scroll_state(&rt, "list").offset, 0.0);
+    assert_eq!(scroll_state(&rt, "list").coast_elastic, [false, false]);
+    assert_eq!(scroll_state(&rt, "list").coast_decel, [0.0, 0.0]);
+}
+
+#[test]
+fn reduced_motion_tx_instant_and_invalid_deceleration_fallbacks() {
+    // 1. Reduced motion & Tx::instant skip linear-decel momentum and land CSS Scroll Snap.
+    let mut rt_rm = Runtime::new((), snap_view, (200.0, 200.0), Env::new(true, 1.0));
+    rt_rm.set_system_reduced_motion(true);
+    rt_rm.frame(0.0);
+    scroll_state_mut(&mut rt_rm, "snap").offset = 160.0;
+    rt_rm.update(|_, tx| {
+        tx.fling_with("snap", [0.0, -2000.0], ScrollFling::deceleration(1500.0));
+    });
+    assert!(!rt_rm.frame(DT));
+    assert_eq!(scroll_state(&rt_rm, "snap").offset, 200.0);
+    assert_eq!(scroll_state(&rt_rm, "snap").coast_decel, [0.0, 0.0]);
+
+    let mut rt_inst = Runtime::new((), snap_view, (200.0, 200.0), Env::new(true, 1.0));
+    rt_inst.frame(0.0);
+    scroll_state_mut(&mut rt_inst, "snap").offset = 160.0;
+    rt_inst.update(|_, tx| {
+        tx.instant();
+        tx.fling_with("snap", [0.0, -2000.0], ScrollFling::deceleration(1500.0));
+    });
+    assert!(!rt_inst.frame(DT));
+    assert_eq!(scroll_state(&rt_inst, "snap").offset, 200.0);
+    assert_eq!(scroll_state(&rt_inst, "snap").coast_decel, [0.0, 0.0]);
+
+    // 2. Non-positive and non-finite deceleration falls back to 0.0 travel/rest when in-bounds,
+    // and still rebounds cleanly when already overscrolled.
+    let mut rt = Runtime::new(
+        ListState { rows: 60, ..Default::default() },
+        vertical_view,
+        (200.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.scroll_to_instant("list", 0.0, 100.0));
+    rt.frame(0.0);
+    for bad in [0.0_f32, -1500.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        rt.update(|_, tx| {
+            tx.fling_with("list", [0.0, -1200.0], ScrollFling::deceleration(bad));
+        });
+        assert!(!rt.frame(DT), "bad decel {bad:?} must settle at rest with 0.0 travel");
+        let st = scroll_state(&rt, "list");
+        assert_eq!(st.offset, 100.0, "bad decel {bad:?} must not travel");
+        assert_eq!(st.coast(), 0.0);
+        assert_eq!(st.coast_elastic, [false, false]);
+        assert_eq!(st.coast_decel, [0.0, 0.0]);
+    }
+
+    // Genuinely overscrolled + invalid decel preserves overscroll and rebounds back to 0.0.
+    rt.update(|_, tx| tx.scroll_to_instant("list", 0.0, 0.0));
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.fling_with("list", [0.0, 1500.0], ScrollFling::deceleration(1500.0)));
+    for _ in 0..3 {
+        assert!(rt.frame(DT));
+    }
+    let overscrolled_y = scroll_state(&rt, "list").offset;
+    assert!(overscrolled_y < -5.0, "expected genuine elastic overscroll, got {overscrolled_y:.2}");
+    rt.update(|_, tx| tx.fling_with("list", [0.0, 900.0], ScrollFling::deceleration(f32::NAN)));
+    assert!(rt.frame(0.0), "overscrolled viewport with invalid decel must keep rebounding");
+    assert!(
+        scroll_state(&rt, "list").offset < -5.0,
+        "invalid decel must preserve existing overscroll for rebound instead of clamping"
+    );
+    assert_eq!(scroll_state(&rt, "list").coast(), 0.0);
+    assert_eq!(scroll_state(&rt, "list").coast_elastic, [false, true]);
+    assert_eq!(scroll_state(&rt, "list").coast_decel, [0.0, 0.0]);
+    settle(&mut rt, 300);
+    assert_eq!(scroll_state(&rt, "list").offset, 0.0);
+    assert_eq!(scroll_state(&rt, "list").coast_elastic, [false, false]);
+    assert_eq!(scroll_state(&rt, "list").coast_decel, [0.0, 0.0]);
+}
+
+#[test]
+fn scroll_fling_preserves_el_and_tx_size_budgets() {
+    #[cfg(target_pointer_width = "64")]
+    assert_eq!(std::mem::size_of::<El>(), 160, "El must remain 160 bytes");
+    assert!(
+        std::mem::size_of::<Tx>() <= 400,
+        "Tx must remain <= 400 bytes, got {}",
+        std::mem::size_of::<Tx>()
+    );
+}

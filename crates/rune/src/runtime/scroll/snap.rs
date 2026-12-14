@@ -315,15 +315,38 @@ impl RuntimeCore {
         offset_vel: f32,
         stop_vel: f32,
     ) -> bool {
+        let v = if offset_vel.is_finite() { offset_vel } else { 0.0 };
+        self.start_snap_fling_projected(id, h, v, fling_distance_to(v, stop_vel))
+    }
+
+    /// Like [`Self::start_snap_fling`], projecting exact natural coast distance under constant
+    /// linear deceleration `decel` (`pt/s²`) to rest (`v * |v| / (2 * decel)`).
+    pub(in crate::runtime) fn start_snap_fling_with_decel(
+        &mut self,
+        id: NodeId,
+        h: bool,
+        offset_vel: f32,
+        decel: f32,
+    ) -> bool {
+        let v = if offset_vel.is_finite() { offset_vel } else { 0.0 };
+        self.start_snap_fling_projected(id, h, v, fling_distance_decel(v, decel))
+    }
+
+    fn start_snap_fling_projected(
+        &mut self,
+        id: NodeId,
+        h: bool,
+        v: f32,
+        natural_distance: f64,
+    ) -> bool {
         let Some(&i) = self.tree.node_index.get(&id) else { return false };
         if !self.snap_axis_active(i, h) { return false; }
-        let v = if offset_vel.is_finite() { offset_vel } else { 0.0 };
         let Some((cur, max, preferred, cross)) = self.scroll.scrolls.get(&id).map(|st| {
             let (cur, max) = axis_cur_max(st, h);
             (cur, max, st.snap.target(h), self.cross_axis_state(i, h, st))
         }) else { return false };
         if cur < -1e-4 || cur > max + 1e-4 { return false; }
-        let intended = (cur + fling_distance_to(v, stop_vel)).clamp(0.0, max);
+        let intended = (cur + natural_distance).clamp(0.0, max);
         let strategy = if v.abs() >= MIN_DIRECTIONAL_FLING {
             SnapStrategy::EndAndDirection { start: cur, intended, dir: f64::from(v.signum()) }
         } else {

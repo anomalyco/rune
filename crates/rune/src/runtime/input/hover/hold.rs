@@ -211,6 +211,8 @@ pub(super) fn scroll_hand_carries(s: &ScrollState, now: f64) -> bool {
         || matches!(s.x.motion, XMotion::Wheel(_))
         || s.coast().abs() > 1.0
         || s.x.coast().abs() > 1.0
+        || s.coast_elastic[0]
+        || s.coast_elastic[1]
 }
 
 /// Viewport `s` moves content under a still pointer at `now`: a glide, a hand scroll, an app's
