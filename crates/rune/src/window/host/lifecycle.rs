@@ -690,7 +690,9 @@ impl Host {
         { l.native.prime.stop(); }
         let was = self.life.cover(cover, on);
         l.backoff_step(BackoffEvent::Uncovered);
-        l.presented = None;
+        if was != self.life.covered() {
+            l.presented = None;
+        }
         let live = self.life.uncovered() && !l.minimized();
         if self.life.covered() {
             let _ = hold::step(&mut self.frame_hold, FrameHoldEvent::Reset);

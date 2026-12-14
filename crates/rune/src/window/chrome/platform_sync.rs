@@ -608,6 +608,22 @@ mod tests {
             "mouse_moved_tracking_options must combine MouseMoved | ActiveAlways | InVisibleRect",
         );
 
+        let window = std::fs::read_to_string(
+            manifest.join("../../vendor/winit/src/platform_impl/macos/window.rs"),
+        )
+        .expect("read vendor/winit macOS window.rs")
+        .replace("\r\n", "\n");
+        assert!(
+            view.contains("pub(super) fn mouse_motion_if_changed(&self, event: &NSEvent)"),
+            "WinitView::mouse_motion_if_changed must be pub(super) for WinitWindow::sendEvent: forwarding",
+        );
+        assert!(
+            window.contains("#[unsafe(method(sendEvent:))]")
+                && window.contains("NSEventType::MouseMoved")
+                && window.contains("winit_view.mouse_motion_if_changed(event)"),
+            "WinitWindow::sendEvent: must forward subview MouseMoved events to WinitView::mouse_motion_if_changed",
+        );
+
         for needle in [
             "+    \"NSTrackingArea\",",
             "+    NSTextInputContext, NSTrackingArea, NSTrackingAreaOptions, NSTrackingRectTag, NSView,",
@@ -618,6 +634,9 @@ mod tests {
             "+    NSTrackingAreaOptions::MouseMoved",
             "+        | NSTrackingAreaOptions::ActiveAlways",
             "+        | NSTrackingAreaOptions::InVisibleRect",
+            "+    pub(super) fn mouse_motion_if_changed(&self, event: &NSEvent) {",
+            "+        #[unsafe(method(sendEvent:))]",
+            "+                            winit_view.mouse_motion_if_changed(event);",
         ] {
             assert!(
                 patch.contains(needle),

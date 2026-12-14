@@ -15,7 +15,7 @@ use objc2_core_graphics::{
     CGGetActiveDisplayList, CGMainDisplayID,
 };
 use objc2_foundation::{ns_string, NSNumber, NSPoint, NSRect};
-use tracing::warn;
+use crate::tracing::warn;
 
 use super::ffi;
 use crate::dpi::{LogicalPosition, PhysicalPosition, PhysicalSize};

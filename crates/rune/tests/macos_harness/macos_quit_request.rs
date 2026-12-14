@@ -493,19 +493,35 @@ mod mac {
 
     fn case_app_initiated_no_spurious_mac_reply() {
         rune::orderly_exit();
+        struct State {
+            dirty: bool,
+            after_defer: Option<Box<dyn FnOnce() + Send>>,
+        }
         let decisions = std::sync::Arc::new(Mutex::new(Vec::<bool>::new()));
-        let app = App::new(AppSpec::new("app-init-no-reply", (120.0, 80.0), || false, |_, _| el()))
-            .args(Vec::<String>::new())
-            .accessory()
-            .windowless()
-            .on_quit_request_with_reason(|dirty, reason, _| {
-                eprintln!("ASK_REASON={reason:?}:DIRTY={dirty}");
-                if *dirty { QuitResponse::Defer } else { QuitResponse::Allow }
-            })
-            .on_quit(|_, _| {
-                eprintln!("QUIT_REASON={:?}", rune::quit_reason());
-                QUIT_COUNT.fetch_add(1, Ordering::SeqCst);
-            });
+        let app = App::new(AppSpec::new(
+            "app-init-no-reply",
+            (120.0, 80.0),
+            || State { dirty: false, after_defer: None },
+            |_, _| el(),
+        ))
+        .args(Vec::<String>::new())
+        .accessory()
+        .windowless()
+        .on_quit_request_with_reason(|s, reason, _| {
+            eprintln!("ASK_REASON={reason:?}:DIRTY={}", s.dirty);
+            if s.dirty {
+                if let Some(next) = s.after_defer.take() {
+                    on_default_mode(next);
+                }
+                QuitResponse::Defer
+            } else {
+                QuitResponse::Allow
+            }
+        })
+        .on_quit(|_, _| {
+            eprintln!("QUIT_REASON={:?}", rune::quit_reason());
+            QUIT_COUNT.fetch_add(1, Ordering::SeqCst);
+        });
         thread_local! {
             static ACTIVE_SPY: std::cell::RefCell<Option<ReplySpyGuard>> = const { std::cell::RefCell::new(None) };
         }
@@ -525,26 +541,34 @@ mod mac {
             ACTIVE_SPY.with(|s| *s.borrow_mut() = Some(install_reply_spy(&ns)));
 
             // 1. Dirty deferral + cancel via request_quit_then(Update) -> zero AppKit replies.
-            drive.update(|dirty, _| *dirty = true);
+            // Sequence cancel_quit() alone once dirty deferral actually runs, then start step 2
+            // from inside the first decision callback so a second request_quit_then cannot
+            // overwrite HandleQuitConsent::Cancel in WindowRequests before it drains.
+            let h_cancel = drive.clone();
+            drive.update(move |s, _| {
+                s.dirty = true;
+                s.after_defer = Some(Box::new(move || {
+                    h_cancel.cancel_quit();
+                }));
+            });
             let d1 = std::sync::Arc::clone(&dec);
+            let dec2 = std::sync::Arc::clone(&dec);
+            let h_step2 = drive.clone();
             drive.request_quit_then(rune::QuitReason::Update, move |ok| {
                 d1.lock().unwrap().push(ok);
                 eprintln!("DECISION_1={ok}");
-            });
-            let h2 = drive.clone();
-            let dec2 = std::sync::Arc::clone(&dec);
-            on_default_mode(move || {
-                h2.cancel_quit();
-                // 2. Clean handoff -> on_decision(true), still zero AppKit replies, then handle.quit().
-                h2.update(|dirty, _| *dirty = false);
-                let h3 = h2.clone();
-                let d2 = std::sync::Arc::clone(&dec2);
-                h2.request_quit_then(rune::QuitReason::Update, move |ok| {
-                    d2.lock().unwrap().push(ok);
-                    eprintln!("DECISION_2={ok}");
-                    eprintln!("MAC_REPLIES_BEFORE_QUIT={}", REPLY_CALL_COUNT.load(Ordering::SeqCst));
-                    assert_eq!(REPLY_CALL_COUNT.load(Ordering::SeqCst), 0);
-                    h3.quit();
+                assert!(!ok, "cancel_quit must resolve deferred handoff with false");
+                on_default_mode(move || {
+                    // 2. Clean handoff -> on_decision(true), still zero AppKit replies, then handle.quit().
+                    h_step2.update(|s, _| s.dirty = false);
+                    let h3 = h_step2.clone();
+                    h_step2.request_quit_then(rune::QuitReason::Update, move |ok| {
+                        dec2.lock().unwrap().push(ok);
+                        eprintln!("DECISION_2={ok}");
+                        eprintln!("MAC_REPLIES_BEFORE_QUIT={}", REPLY_CALL_COUNT.load(Ordering::SeqCst));
+                        assert_eq!(REPLY_CALL_COUNT.load(Ordering::SeqCst), 0);
+                        h3.quit();
+                    });
                 });
             });
         });

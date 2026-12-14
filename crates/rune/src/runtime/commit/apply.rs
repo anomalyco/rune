@@ -6,6 +6,7 @@ mod channels;
 mod exits;
 mod finalize;
 mod growth;
+pub(in crate::runtime) use growth::nested::compute_nested_growth_deficit;
 pub(in crate::runtime::commit) use growth::{resolve_margin_len, resolve_stack_margins};
 mod keep_epoch;
 pub(in crate::runtime) mod scan;

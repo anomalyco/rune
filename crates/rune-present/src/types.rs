@@ -304,6 +304,16 @@ impl SnapPolicy {
             Self::Unsnapped => v,
         }
     }
+
+    /// Snaps a 2D scroll offset by snapping the applied scroll translation `-value` at
+    /// `dpi_scale` and negating back so settled ties match `pixel_snap::round` (`+∞`).
+    #[inline]
+    pub fn snap_scroll_offset(self, value: Vec2, dpi_scale: f32, moving: bool) -> Vec2 {
+        let neg = Vec2::new(-value.x, -value.y);
+        let snapped = self.snap_translation(neg, dpi_scale, moving);
+        let clean = |v: f32| if v == 0.0 { 0.0 } else { v };
+        Vec2::new(clean(-snapped.x), clean(-snapped.y))
+    }
 }
 
 /// Interactive hit-test region owned by a retained layer, in content-local points.

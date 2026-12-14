@@ -5,8 +5,11 @@ use std::io::Write as _;
 
 use serde_json::{Value, json};
 
+use crate::FrameCacheCounts;
+#[cfg(any(feature = "tooling", feature = "devtools", debug_assertions, test))]
 use crate::time::Instant;
-use crate::{FrameCacheCounts, FrameStage, FrameStageEvent, StageBoundary};
+#[cfg(any(feature = "tooling", feature = "devtools", debug_assertions, test))]
+use crate::{FrameStage, FrameStageEvent, StageBoundary};
 
 /// Per-pass CPU and optional GPU timing entry recorded for one render pass group within a frame.
 #[derive(Clone, Debug, PartialEq)]
@@ -362,6 +365,7 @@ fn round_ms(ms: f64) -> f64 {
     (clean * 1000.0).round() / 1000.0
 }
 
+#[cfg(any(feature = "tooling", feature = "devtools", debug_assertions, test))]
 #[derive(Default)]
 struct StageSpan {
     depth: u32,
@@ -369,6 +373,7 @@ struct StageSpan {
     total_ms: f64,
 }
 
+#[cfg(any(feature = "tooling", feature = "devtools", debug_assertions, test))]
 impl StageSpan {
     fn reset(&mut self) {
         self.depth = 0;
@@ -399,12 +404,14 @@ impl StageSpan {
 
 /// Accumulates `FrameStage::Layout` and `FrameStage::Paint` wall-clock spans within one stepped
 /// frame without double-counting nested scopes.
+#[cfg(any(feature = "tooling", feature = "devtools", debug_assertions, test))]
 #[derive(Default)]
 pub(super) struct StageAccumulator {
     layout: StageSpan,
     paint: StageSpan,
 }
 
+#[cfg(any(feature = "tooling", feature = "devtools", debug_assertions, test))]
 impl StageAccumulator {
     pub(super) fn reset(&mut self) {
         self.layout.reset();
@@ -436,7 +443,7 @@ impl StageAccumulator {
 
 /// Single-frame GPU timestamp query helper backed by `wgpu::Features::TIMESTAMP_QUERY` (and
 /// `wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS` when bracketing custom compositors).
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "devtools", debug_assertions, test)))]
 pub(super) struct GpuTimer {
     queries: wgpu::QuerySet,
     resolve: wgpu::Buffer,
@@ -445,7 +452,7 @@ pub(super) struct GpuTimer {
     inside_encoders: bool,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "devtools", debug_assertions, test)))]
 impl GpuTimer {
     /// Allocates a 2-slot timestamp query set and staging buffer when `gpu` supports
     /// [`wgpu::Features::TIMESTAMP_QUERY`]; returns `None` otherwise.
@@ -542,7 +549,7 @@ impl GpuTimer {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "devtools", debug_assertions, test)))]
 fn create_timestamp_read_buffer(device: &wgpu::Device) -> wgpu::Buffer {
     device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("rune-headless-pass-timestamps-read"),
@@ -554,7 +561,7 @@ fn create_timestamp_read_buffer(device: &wgpu::Device) -> wgpu::Buffer {
 
 /// Classifies a timestamp staging-buffer poll + `map_async` outcome into
 /// `(should_read, is_mapped, needs_reset)`.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "devtools", debug_assertions, test)))]
 pub(super) fn classify_timestamp_map(
     poll_ok: bool,
     map_result: Option<Result<(), wgpu::BufferAsyncError>>,
@@ -567,7 +574,7 @@ pub(super) fn classify_timestamp_map(
 
 /// Converts a `[begin, end]` GPU timestamp tick pair into milliseconds, returning `None` when
 /// ticks are reversed, zeroed, sentinel (`u64::MAX`), or the timestamp period is invalid.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "devtools", debug_assertions, test)))]
 pub(super) fn decode_timestamp_ms(begin: u64, end: u64, period_ns: f32) -> Option<f64> {
     if end >= begin
         && (begin != 0 || end != 0)

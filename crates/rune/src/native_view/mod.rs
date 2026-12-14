@@ -51,13 +51,13 @@ mod draw;
 pub(crate) mod focus;
 #[cfg(target_os = "ios")]
 pub(crate) mod ios;
-pub(crate) mod linux;
+#[cfg(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))] pub(crate) mod linux;
 #[cfg(target_os = "macos")]
 pub(crate) mod macos;
 #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "windows", target_arch = "wasm32", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))))]
 mod stub;
-pub(crate) mod web;
-pub(crate) mod windows;
+#[cfg(any(test, target_arch = "wasm32"))] pub(crate) mod web;
+#[cfg(any(test, target_os = "windows"))] pub(crate) mod windows;
 
 #[cfg(test)]
 mod focus_tests;

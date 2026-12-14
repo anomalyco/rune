@@ -90,6 +90,7 @@ fn canvas_vector_helpers_live_sync_and_size_invariants() {
     assert!(x1 > x0 + 15.0, "rect should advance from {x0} to ≈20, got {x1}");
     assert_eq!(builds.load(Ordering::Relaxed), initial_builds, "no view rebuild on live sync");
 }
+#[cfg(feature = "json")]
 const LOTTIE_SAMPLE_JSON: &str = r#"{
   "v": "5.12.2",
   "nm": "Loader Spinner",
@@ -125,11 +126,13 @@ const LOTTIE_SAMPLE_JSON: &str = r#"{
   ]
 }"#;
 
+#[cfg(feature = "json")]
 struct LottieRuntimeState {
     builds: Arc<AtomicUsize>,
     control: crate::LottieControl,
 }
 
+#[cfg(feature = "json")]
 #[test]
 fn lottie_element_a11y_live_playback_reduced_motion_and_size_invariants() {
     assert_eq!(std::mem::size_of::<El>(), 160, "El must remain 160 bytes");
@@ -207,6 +210,7 @@ fn lottie_element_a11y_live_playback_reduced_motion_and_size_invariants() {
     assert!(!in_a11y, "a11y_hidden decorative lottie must be excluded from a11y tree");
 }
 
+#[cfg(feature = "json")]
 #[test]
 fn lottie_cache_loads_cached_animation_into_runtime_and_keeps_size_invariants() {
     assert_eq!(std::mem::size_of::<El>(), 160, "El must remain 160 bytes");

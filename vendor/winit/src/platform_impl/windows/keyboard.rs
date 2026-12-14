@@ -25,7 +25,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use smol_str::SmolStr;
-use tracing::{trace, warn};
+use crate::tracing::{trace, warn};
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::event::{ElementState, KeyEvent};

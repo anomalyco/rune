@@ -352,7 +352,7 @@ fn web_event_files_become_bounded_handles() {
 
 #[test]
 fn web_files_are_rich_and_text_forms_drop_them() {
-    let files = web_file::from_event(&serde_json::json!([{ "id": 1, "name": "a.zip", "type": "", "size": 3 }]));
+    let files = vec![WebFile::new(1, "a.zip".into(), String::new(), 3)];
     let content = ClipboardContent::new("").with_web_files(files);
     assert!(content.is_rich() && !content.has_plain());
     assert!(!format!("{content:?}").contains("a.zip"), "Debug never shows names");

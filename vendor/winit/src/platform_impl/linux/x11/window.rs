@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::{cmp, env};
 
-use tracing::{debug, info, warn};
+use crate::tracing::{debug, info, warn};
 use x11rb::connection::Connection;
 use x11rb::properties::{WmHints, WmSizeHints, WmSizeHintsSpecification};
 use x11rb::protocol::shape::{ConnectionExt as ShapeExt, SK, SO};
@@ -1680,7 +1680,7 @@ impl UnownedWindow {
             },
             #[cfg(wayland_platform)]
             Cursor::Custom(RootCustomCursor { inner: PlatformCustomCursor::Wayland(_) }) => {
-                tracing::error!("passed a Wayland cursor to X11 backend")
+                crate::tracing::error!("passed a Wayland cursor to X11 backend")
             },
         }
     }
@@ -1975,7 +1975,7 @@ impl UnownedWindow {
                 .expect_then_ignore_error("Failed to set input focus");
         }
         if let Err(e) = self.xconn.flush_requests() {
-            tracing::error!(
+            crate::tracing::error!(
                 "`flush` returned an error when focusing the window. Error was: {}",
                 e
             );

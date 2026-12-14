@@ -304,3 +304,67 @@ fn causal_fold_phase_quad_cancels_stationary_suffix_across_fractional_scales() {
         }
     }
 }
+
+#[test]
+fn growth_row_snapped_bottom_uses_post_after_delta_corr_instead_of_stale_pre_corr() {
+    let mut scene = Scene::new();
+    scene.set_pixel_scale(1.0);
+    let row_id = NodeId(42);
+    scene.insert(row_id, NodeSpec::new(Rect::new(0.0, 100.0, 400.0, 500.4375)), Mount::Initial);
+    scene.frame_at(0.0);
+
+    // Pre-after_delta pcold carries stale rigid_corr[1] = -0.4375 px (from row top phase).
+    // Post-after_delta tail target sits at exact integer grid (after_corr = Some(0.0)).
+    let scroll = -180.0_f32;
+    let pinh = Inh { dy: scroll, rigid: [0.0, scroll], ..Inh::default() };
+    let pcold = InhCold {
+        in_scroll: true,
+        rigid_gliding: [false, true],
+        rigid_corr: [0.0, -0.4375],
+        ..InhCold::DEFAULT
+    };
+    let row_h = 500.0_f32;
+    let rest_h = 500.4375_f32;
+    let after_delta = 0.4375_f64;
+
+    let without_after_corr = growth_row_snapped_bottom_with(
+        &scene,
+        row_id,
+        None,
+        None,
+        100.0,
+        420.0,
+        row_h,
+        rest_h,
+        0.0,
+        &pinh,
+        &pcold,
+        scroll,
+        Some((after_delta, 0.0, false, None)),
+        1.0,
+    )
+    .unwrap();
+    let with_after_corr = growth_row_snapped_bottom_with(
+        &scene,
+        row_id,
+        None,
+        None,
+        100.0,
+        420.0,
+        row_h,
+        rest_h,
+        0.0,
+        &pinh,
+        &pcold,
+        scroll,
+        Some((after_delta, 0.0, false, Some(0.0))),
+        1.0,
+    )
+    .unwrap();
+
+    assert!(
+        (with_after_corr - without_after_corr - 0.4375).abs() <= 1e-4,
+        "after_corr must eliminate the stale -0.4375 px pre-after_delta dip ({without_after_corr} -> {with_after_corr})"
+    );
+    assert_eq!(with_after_corr, 420.0, "post-after_delta bottom must land cleanly at 420.0");
+}

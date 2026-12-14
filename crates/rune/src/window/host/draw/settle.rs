@@ -151,10 +151,12 @@ impl WindowFrame<'_> {
             l.redraw_step(RedrawEvent::DrewOutsidePaint);
         }
         #[cfg(target_os = "macos")]
+        let redraw_ev = crate::window::surface::redraw::macos_draw_redraw_event(self.host.in_paint(), self.host.ime_waits);
+        #[cfg(target_os = "macos")]
         if let Some(l) = self.host.win.as_mut() {
             l.native.copy_src.note_presented(self.state.used_copy_src);
             l.native.metal_alpha.note_presented(self.state.used_metal_alpha);
-            l.redraw_step(RedrawEvent::DrewOutsidePaint);
+            l.redraw_step(redraw_ev);
             if let Some(pacing) = &mut l.native.pacing {
                 pacing.presented(submitted);
             }
@@ -265,6 +267,12 @@ impl WindowFrame<'_> {
         {
             self.host.rearm_window_wayland_presentation(seq);
         }
+        #[cfg(target_os = "macos")]
+        let macos_hook = self.host.win.as_ref().is_some_and(|l| l.native.present.is_some());
+        #[cfg(target_os = "macos")]
+        if !self.state.hidden && macos_hook && let Some(seq) = drawable {
+            self.host.after_presented.rearm_drawable(seq);
+        }
         let after_ids = if self.state.hidden {
             Vec::new()
         } else {
@@ -286,17 +294,10 @@ impl WindowFrame<'_> {
                 }
                 #[cfg(target_os = "macos")]
                 {
-                    drawable
-                        .filter(|_| {
-                            self.host
-                                .win
-                                .as_ref()
-                                .is_some_and(|l| l.native.present.is_some())
-                        })
-                        .map_or(
-                            crate::frame::after_presented::WaitKind::NextTurn { ready: false },
-                            crate::frame::after_presented::WaitKind::Drawable,
-                        )
+                    drawable.filter(|_| macos_hook).map_or(
+                        crate::frame::after_presented::WaitKind::NextTurn { ready: false },
+                        crate::frame::after_presented::WaitKind::Drawable,
+                    )
                 }
                 #[cfg(target_os = "windows")]
                 {

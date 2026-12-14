@@ -171,9 +171,6 @@ features = [
 [dependencies.cfg-if]
 version = "1"
 
-[dependencies.document-features]
-version = "0.2.10"
-
 [dependencies.hashbrown]
 version = "0.17"
 features = [

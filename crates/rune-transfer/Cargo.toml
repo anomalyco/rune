@@ -13,8 +13,8 @@ default = ["png", "x11"]
 # paths and `ClipboardImage::to_rgba` are omitted.
 png = ["rune-image/png", "dep:png"]
 # Linux and the BSDs: X11 clipboard (`x11rb` and `arboard`). Off, the clipboard and primary
-# selection fallback go through Wayland (`ext_data_control_v1` / `zwlr_data_control_v1` /
-# `wl-clipboard-rs`) without linking any X library. No effect on other platforms.
+# selection fallback go through Wayland (`ext_data_control_v1` / `zwlr_data_control_v1`)
+# without linking any X library. No effect on other platforms.
 x11 = ["dep:x11rb", "dep:arboard"]
 
 [dependencies]
@@ -23,13 +23,13 @@ rune-core = { workspace = true }
 rune-edit = { workspace = true }
 rune-image = { workspace = true }
 rustc-hash = { workspace = true }
-serde_json = { workspace = true }
 zeroize = { workspace = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
+js-sys = { workspace = true }
+serde_json = { workspace = true }
 wasm-bindgen = { workspace = true }
 wasm-bindgen-futures = { workspace = true }
-js-sys = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
@@ -54,12 +54,14 @@ windows-core = { workspace = true }
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Storage_FileSystem", "Win32_System_DataExchange", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))'.dependencies]
-arboard = { version = "3.6", default-features = false, features = ["wayland-data-control"], optional = true }
+arboard = { version = "3.6", default-features = false, optional = true }
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
-wl-clipboard-rs = "0.9"
 x11rb = { version = "0.13", optional = true, features = ["xfixes", "allow-unsafe-code", "dl-libxcb"] }
+
+[dev-dependencies]
+serde_json = { workspace = true }
 
 [lints]
 workspace = true

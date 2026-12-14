@@ -61,7 +61,8 @@
 //! To enable GLSL shaders, enable the `glsl` feature of `wgpu`.
 //!
 //! ## Feature flags
-#![doc = document_features::document_features!()]
+//!
+//! See `Cargo.toml` for the available backend, shader-input, and platform feature flags.
 //!
 //! ### Feature Aliases
 //!

@@ -126,6 +126,7 @@ impl Node {
     #[inline(always)] pub(crate) const fn selection_off(&self) -> bool { self.flags.has(NodeFlags::SELECTION_OFF) }
     #[inline(always)] pub(in crate::runtime) fn set_selection_off(&mut self, on: bool) { self.flags.set(NodeFlags::SELECTION_OFF, on); }
     #[inline(always)] pub(crate) const fn flow(&self) -> crate::el::Flow { self.flags.flow() }
+    #[inline(always)] pub(in crate::runtime) const fn in_whole_rows(&self) -> bool { self.flags.has(NodeFlags::IN_WHOLE_ROWS) }
     #[inline(always)] pub(in crate::runtime) const fn in_flow(&self) -> bool { self.flags.has(NodeFlags::IN_FLOW) }
     #[inline(always)] pub(in crate::runtime) const fn has_table_overflow(&self) -> bool {
         self.motion_idx == NodeTables::OVERFLOW

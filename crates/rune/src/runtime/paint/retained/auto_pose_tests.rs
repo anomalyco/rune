@@ -572,3 +572,77 @@ fn disjoint_offscreen_image_upload_preserves_pose_only_while_recreate_or_visible
     assert!(!rt.core().dirty_images_safe_for_pose_only());
     assert!(rt.core().can_pose_only_frame().is_err());
 }
+
+#[test]
+fn drawn_rects_and_viewport_scroll_sync_match_half_pixel_floor_rounding() {
+    use crate::Live;
+    use crate::present::{PopulatedRange, RetainedLayerId, RetainedLayerSpec, ScrollConfig};
+
+    struct HalfPxState {
+        row_rect: Live<[f32; 4]>,
+    }
+
+    fn view(s: &HalfPxState, _: &mut Cx<HalfPxState>) -> El {
+        let spec = RetainedLayerSpec::new(RetainedLayerId(41)).with_scroll(ScrollConfig::vertical(
+            PopulatedRange::vertical(0.0, 500.0),
+            0.0,
+        ));
+        el().w_full().h_full().fill(WIN_BG).child(
+            col()
+                .key("half-px-scroll")
+                .absolute(10.0, 12.0)
+                .size(180.0, 140.0)
+                .scroll(ScrollSpec::default())
+                .child(
+                    el().key("row-0")
+                        .size(160.0, 30.0)
+                        .fill(BAND_A)
+                        .drawn_rect_into(&s.row_rect),
+                )
+                .child(el().size(160.0, 360.0).fill(BAND_B))
+                .retained_layer(spec),
+        )
+    }
+
+    let mut rt = Runtime::new(
+        HalfPxState { row_rect: Live::new([0.0; 4]) },
+        view,
+        (220.0, 180.0),
+        Env::new(true, 1.0),
+    );
+    let _ = rt.frame(0.0);
+    let _ = rt.frame(1.0 / 60.0);
+    let base_y = rt.state.row_rect.get()[1];
+
+    // Settled -0.5 px translation in sync_captured_drawn_rects_for_frame rounds toward +infinity (0 px, not -1 px).
+    let mut half_frame = (*rt.present_latest_frame().expect("initial frame")).clone();
+    let layer0 = half_frame.layers.iter_mut().find(|l| l.id == RetainedLayerId(41)).expect("layer 41");
+    layer0.has_active_motion = false;
+    layer0.snapped_translation.y = -0.5;
+    rt.core().sync_captured_drawn_rects_for_frame(&half_frame, None);
+    assert!(
+        (rt.state.row_rect.get()[1] - base_y).abs() <= 1e-4,
+        "settled -0.5 px translation must round to 0 px, got {} vs base {base_y}",
+        rt.state.row_rect.get()[1],
+    );
+
+    // Logical scroll offset 20.5 at 1.0x DPI captures base_scroll_offset.y == 20.0 and preserves
+    // logical 20.5 in presenter after commit sync instead of snapping away to 21.0.
+    rt.wheel_event(
+        WheelEvent::new(0.0, -20.5)
+            .at(80.0, 80.0)
+            .phase(GesturePhase::Began)
+            .precise(true)
+            .notch(false),
+    );
+    for _ in 0..10 {
+        let _ = rt.frame(1.0 / 60.0);
+    }
+    let content = rt.present_layer_content(RetainedLayerId(41)).expect("captured content");
+    assert_eq!(content.base_scroll_offset.y, 20.0);
+    let frame = rt.present_latest_frame().expect("scrolled frame");
+    let sample = frame.layer(RetainedLayerId(41)).expect("scrolled sample");
+    assert!((sample.scroll_offset.y - 20.5).abs() <= 1e-4);
+    assert_eq!(sample.snapped_scroll_offset.y, 20.0);
+    assert!((rt.state.row_rect.get()[1] - (base_y - 20.0)).abs() <= 1e-4);
+}

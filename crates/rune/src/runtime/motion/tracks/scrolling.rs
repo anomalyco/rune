@@ -231,7 +231,20 @@ impl RuntimeCore {
                     } else {
                         0.0
                     };
-                    f64::from(n.target[3] - n.target[1]) + extra
+                    let nested_deficit = if self.motion.stacks.is_empty() {
+                        0.0
+                    } else {
+                        crate::runtime::commit::apply::compute_nested_growth_deficit(
+                            &self.tree.nodes,
+                            &self.commit.layout,
+                            &self.commit.virtuals,
+                            &self.motion,
+                            |nid| self.is_exiting(nid),
+                            c,
+                        )
+                        .0
+                    };
+                    (f64::from(n.target[3] - n.target[1]) + extra - nested_deficit).max(0.0)
                 });
                 f64::from(n.target[1] - view[1]) + ext
             })

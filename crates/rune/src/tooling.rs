@@ -3,14 +3,14 @@
 
 use std::path::PathBuf;
 
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use crate::compose::Compositor;
-use crate::edit::{Key, KeyEvent, Mods};
+use crate::edit::KeyEvent;
 use crate::el::{El, Tx};
-use crate::render::write_png;
-use crate::runtime::{Cx, Env, Runtime, RuntimeCore, Waker};
+use crate::runtime::{Cx, Env, Runtime, Waker};
 use crate::text::TextSystem;
+
 
 pub use crate::tooling::headless_run::{HeadlessRun, PointerAction, ScriptEvent, ScriptPoint, TimedEvent, WindowFrame, headless_run};
 
@@ -132,6 +132,7 @@ pub(crate) enum RunScope {
 
 /// Scopes headless runtime, audio, `headless_run()`, timing gate, and virtual display state to
 /// the current thread, restoring every slot on drop (including during unwind).
+#[cfg(any(feature = "tooling", feature = "devtools", debug_assertions, test))]
 #[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", debug_assertions))), allow(dead_code))]
 #[must_use = "hold the guard for the duration of the scoped headless run"]
 pub(crate) struct HeadlessScopeGuard {
@@ -141,6 +142,7 @@ pub(crate) struct HeadlessScopeGuard {
     _displays: crate::window::displays::DisplaysGuard,
 }
 
+#[cfg(any(feature = "tooling", feature = "devtools", debug_assertions, test))]
 #[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", debug_assertions))), allow(dead_code))]
 impl HeadlessScopeGuard {
     pub(crate) fn enter() -> Self {
@@ -169,6 +171,7 @@ pub(crate) fn clear_tree_hook() {
     *TREE_HOOK.write().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
+#[cfg(any(feature = "tooling", feature = "devtools", debug_assertions, test))]
 pub(crate) fn apply_tree_hook(tree: &mut Value) {
     let hook = TREE_HOOK.read().unwrap_or_else(|e| e.into_inner()).clone();
     if let Some(hook) = hook { hook(tree); }
@@ -176,6 +179,7 @@ pub(crate) fn apply_tree_hook(tree: &mut Value) {
 
 /// Output path for `--tree-at` entry `index`: `<stem>.<index>.json` when `base` ends with
 /// `.json`, otherwise `<base>.<index>.json`.
+#[cfg(any(feature = "tooling", feature = "devtools", debug_assertions, test))]
 pub(crate) fn tree_at_path(base: &std::path::Path, index: usize) -> PathBuf {
     if base.extension().is_some_and(|ext| ext == "json") {
         base.with_extension(format!("{index}.json"))
@@ -186,6 +190,7 @@ pub(crate) fn tree_at_path(base: &std::path::Path, index: usize) -> PathBuf {
     }
 }
 
+#[cfg(any(feature = "tooling", feature = "devtools", debug_assertions, test))]
 #[cfg_attr(not(any(feature = "tooling", debug_assertions)), allow(dead_code))]
 pub(crate) fn try_write_tree_file(path: &std::path::Path, text: &str) -> Result<(), String> {
     if let Some(parent) = path.parent() && !parent.as_os_str().is_empty() {
@@ -195,6 +200,7 @@ pub(crate) fn try_write_tree_file(path: &std::path::Path, text: &str) -> Result<
 }
 
 /// `"{path}: {err}"` for a failed file operation, outlined so callers' success paths stay small.
+#[cfg(any(feature = "tooling", feature = "devtools", debug_assertions, test))]
 #[cfg_attr(not(any(feature = "tooling", debug_assertions)), allow(dead_code))]
 #[cold] #[inline(never)]
 pub(crate) fn path_error(path: &std::path::Path, err: &dyn std::fmt::Display) -> String {
@@ -312,36 +318,26 @@ pub(crate) fn runtime_for_configured<S: 'static>(
     rt
 }
 
+#[cfg(any(feature = "tooling", feature = "devtools", debug_assertions, test))]
+use {crate::edit::{Key, Mods}, crate::render::write_png, crate::runtime::RuntimeCore, serde_json::json};
+
 mod app_args;
-#[path = "tooling/args.rs"]
-mod args;
+#[path = "tooling/args.rs"] mod args;
 mod chrome_spec;
-#[path = "tooling/crop.rs"]
-mod crop;
-mod discovery;
-#[path = "tooling/eased_input.rs"]
-mod eased_input;
-pub(crate) use eased_input::step_resize;
-#[path = "tooling/events.rs"]
-mod events;
-#[path = "tooling/flags.rs"]
-mod flags;
-#[path = "tooling/frame_sink.rs"]
-mod frame_sink;
-#[path = "tooling/headless.rs"]
-mod headless;
-#[path = "tooling/loop_check.rs"]
-mod loop_check;
-#[path = "tooling/html.rs"]
-pub(crate) mod html;
-#[path = "tooling/key_names.rs"]
-mod key_names;
-#[path = "tooling/script.rs"]
-mod script;
-#[path = "tooling/strip.rs"]
-mod strip;
-#[path = "tooling/trace.rs"]
-mod trace;
+#[cfg(any(feature = "tooling", feature = "devtools", debug_assertions, test))] #[path = "tooling/crop.rs"] mod crop;
+#[cfg(any(feature = "tooling", feature = "devtools", debug_assertions, test))] mod discovery;
+#[cfg(any(feature = "tooling", feature = "devtools", debug_assertions, test))] #[path = "tooling/eased_input.rs"] mod eased_input;
+#[cfg(any(feature = "tooling", feature = "devtools", debug_assertions, test))] pub(crate) use eased_input::step_resize;
+#[cfg(any(feature = "tooling", feature = "devtools", debug_assertions, test))] #[path = "tooling/events.rs"] mod events;
+#[path = "tooling/flags.rs"] mod flags;
+#[path = "tooling/frame_sink.rs"] mod frame_sink;
+#[path = "tooling/headless.rs"] mod headless;
+#[cfg(any(feature = "tooling", feature = "devtools", debug_assertions, test))] #[path = "tooling/loop_check.rs"] mod loop_check;
+#[cfg(any(feature = "tooling", feature = "devtools", debug_assertions, test))] #[path = "tooling/html.rs"] pub(crate) mod html;
+#[cfg(any(feature = "tooling", feature = "devtools", debug_assertions, test))] #[path = "tooling/key_names.rs"] mod key_names;
+#[cfg(any(feature = "tooling", feature = "devtools", debug_assertions, test))] #[path = "tooling/script.rs"] mod script;
+#[cfg(any(feature = "tooling", feature = "devtools", debug_assertions, test))] #[path = "tooling/strip.rs"] mod strip;
+#[cfg(any(feature = "tooling", feature = "devtools", debug_assertions, test))] #[path = "tooling/trace.rs"] mod trace;
 
 pub use app_args::{extra_args, set_extra_args};
 pub(crate) use app_args::{ExtraArgsGuard, set_process_extra_args};
@@ -351,7 +347,7 @@ pub use chrome_spec::Chrome;
 pub use flags::{FlagSpec, FlagValue, flags};
 pub use frame_sink::{CaptureEncode, CapturedFrame, CapturedGpuFrame, FnFrameSink, FrameSink, GpuFrameRequest, GpuFrameSink, capture_color_info, frame_sink_fn};
 pub(crate) use args::*;
-pub(crate) use events::*;
+#[cfg(any(feature = "tooling", feature = "devtools", debug_assertions, test))] pub(crate) use events::*;
 pub use headless::{
     DEFAULT_SHUTTER_ANGLE, HeadlessPixelFormat, HeadlessStepper, HeadlessStepperConfig,
     LinearRgbaFrame, MAX_SHUTTER_SAMPLES, PassTimings, RenderPassTiming, RgbaFrame, Shutter,
@@ -359,15 +355,13 @@ pub use headless::{
 };
 pub use perf_warn::launch::process_age;
 pub(crate) use headless::*;
-pub(crate) use key_names::{key_named, script_key_base, script_mods};
-#[cfg(test)]
-use script::parse_script;
-pub(crate) use script::{try_parse_script, try_parse_script_bounded};
-pub(crate) use strip::*;
-#[cfg(test)]
-pub(crate) use trace::tree_json;
-pub(crate) use trace::{FrameTiming, Trace, tree_json_core};
-use trace::r2;
+#[cfg(any(feature = "tooling", feature = "devtools", debug_assertions, test))] pub(crate) use key_names::{key_named, script_key_base, script_mods};
+#[cfg(test)] use script::parse_script;
+#[cfg(any(feature = "tooling", feature = "devtools", debug_assertions, test))] pub(crate) use script::{try_parse_script, try_parse_script_bounded};
+#[cfg(any(feature = "tooling", feature = "devtools", debug_assertions, test))] pub(crate) use strip::*;
+#[cfg(test)] pub(crate) use trace::tree_json;
+#[cfg(any(feature = "tooling", feature = "devtools", debug_assertions, test))] pub(crate) use trace::{FrameTiming, Trace, tree_json_core};
+#[cfg(any(feature = "tooling", feature = "devtools", debug_assertions, test))] use trace::r2;
 
 /// Opens the app's window and quits when it closes (`App` for other lifetimes), or renders
 /// headless for the tooling arguments.
@@ -590,6 +584,7 @@ fn run_window_factory(options: crate::RunOptions, cpu_first: crate::CpuFirst, ar
 /// Lists the windows, or renders the one `--window KEY` selects (the first by default) with its
 /// own state. Windows that apps added with `App::window` or opened with `open_window` are
 /// selectable too.
+#[cfg(any(feature = "tooling", feature = "devtools", debug_assertions, test))]
 fn headless_window(windows: Vec<crate::AnyWindowSpec>, displays: &[crate::Display], args: Args, options: crate::RunOptions, cpu_first: crate::CpuFirst) -> Result<(), StartError> {
     let mut windows = crate::windows::flatten_with_overlays(windows.into_iter().chain(crate::windows::take_opened()));
     crate::windows::validate(&windows).map_err(StartError::Headless)?;
@@ -687,6 +682,7 @@ pub(crate) fn apply_scene<S: 'static>(spec: &AppSpec<S>, s: &mut S, scene: Optio
 /// The script's displays and pointer, which headless `place()` resolves against. Without
 /// scripted displays, a `--desktop` run has one display the size of its output: `--size`, else
 /// the backdrop's pixels at `--scale`.
+#[cfg(any(feature = "tooling", feature = "devtools", debug_assertions, test))]
 #[cfg_attr(not(any(feature = "tooling", debug_assertions)), allow(dead_code))]
 pub(crate) fn try_desktop(args: &Args, script: Option<&Value>) -> Result<crate::desktop::displays::VirtualDesktop, String> {
     let scale = f64::from(args.scale.unwrap_or(2.0));
@@ -710,7 +706,7 @@ pub(crate) fn try_desktop(args: &Args, script: Option<&Value>) -> Result<crate::
 
 /// Reads bounded header bytes from `path` and probes its encoded `(width, height)` via
 /// `rune_image::probe_raster` without decoding pixel data.
-#[cfg(feature = "png")]
+#[cfg(all(feature = "png", any(feature = "tooling", feature = "devtools", debug_assertions, test)))]
 #[cfg_attr(not(any(feature = "tooling", debug_assertions)), allow(dead_code))]
 fn probe_image_dimensions(path: &std::path::Path) -> Result<(u32, u32), String> {
     use std::io::Read as _;
@@ -737,14 +733,14 @@ pub(crate) mod headless_run;
 pub(crate) mod inspect_socket;
 #[cfg(not(any(feature = "devtools", debug_assertions, test)))]
 pub(crate) use crate::devtools::inspect_socket;
-pub(crate) mod interaction;
+#[cfg(any(feature = "tooling", feature = "devtools", debug_assertions, test))] pub(crate) mod interaction;
 pub(crate) mod perf_warn;
-#[cfg(feature = "devtools")]
-pub mod preview;
-pub(crate) mod record;
-// Only headless runs use it; a release build without `tooling` keeps the module but not its callers.
-#[cfg_attr(not(any(feature = "tooling", debug_assertions)), allow(dead_code, unused_imports))]
+#[cfg(feature = "devtools")] pub mod preview;
+#[cfg(any(feature = "tooling", feature = "devtools", debug_assertions, test))] pub(crate) mod record;
+#[cfg(any(feature = "tooling", feature = "devtools", debug_assertions, test))] #[cfg_attr(not(any(feature = "tooling", debug_assertions)), allow(dead_code, unused_imports))]
 pub(crate) mod virtual_desktop;
+#[cfg(not(any(feature = "tooling", feature = "devtools", debug_assertions, test)))] #[path = "tooling/lean_stubs.rs"] mod lean_stubs;
+#[cfg(not(any(feature = "tooling", feature = "devtools", debug_assertions, test)))] pub(crate) use lean_stubs::{interaction, record, virtual_desktop};
 #[cfg(test)]
 pub(crate) mod test_alloc;
 #[cfg(test)]

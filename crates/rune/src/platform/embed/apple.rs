@@ -3,7 +3,7 @@
 #![allow(unsafe_code)]
 
 use std::ffi::c_void;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::render::{Gpu, Renderer};
 use crate::runtime::{Env, RuntimeCore, Waker};
@@ -12,23 +12,45 @@ use crate::tooling::{AppSpec, runtime_for_configured};
 
 use super::{EmbedError, LayerHost, LayerHostCore, LayerHostOptions};
 
-static SHARED_GPU: OnceLock<Result<Arc<Gpu>, String>> = OnceLock::new();
+static SHARED_GPU: Mutex<Option<Arc<Gpu>>> = Mutex::new(None);
+
+fn create_shared_gpu() -> Result<Arc<Gpu>, String> {
+    #[cfg(all(target_vendor = "apple", not(feature = "metal-backend"), not(feature = "wgpu-metal-fallback")))]
+    {
+        return Err("no Apple GPU backend is enabled (enable Rune's `metal-backend` or `wgpu-metal-fallback` feature)".into());
+    }
+    #[cfg(all(target_vendor = "apple", feature = "metal-backend", not(feature = "wgpu-metal-fallback")))]
+    if !crate::gpu::metal::enabled() {
+        return Err("GpuBackend::Wgpu requires Rune's `wgpu-metal-fallback` feature on Apple targets".into());
+    }
+    #[cfg(any(not(target_vendor = "apple"), feature = "metal-backend", feature = "wgpu-metal-fallback"))]
+    Gpu::try_for_display(Gpu::instance(), wgpu::Features::empty()).map(Arc::new)
+}
 
 fn shared_gpu() -> Result<Arc<Gpu>, String> {
-    SHARED_GPU
-        .get_or_init(|| {
-            #[cfg(all(target_vendor = "apple", not(feature = "metal-backend"), not(feature = "wgpu-metal-fallback")))]
-            {
-                return Err("no Apple GPU backend is enabled (enable Rune's `metal-backend` or `wgpu-metal-fallback` feature)".into());
+    let mut evicted: Option<Arc<Gpu>> = None;
+    let mut slot = SHARED_GPU.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(gpu) = slot.as_ref() {
+        if gpu.is_lost() {
+            evicted = slot.take();
+        } else {
+            return Ok(Arc::clone(gpu));
+        }
+    }
+    let fresh = create_shared_gpu();
+    let result = match fresh {
+        Ok(gpu) => {
+            let prev = slot.replace(Arc::clone(&gpu));
+            if prev.is_some() {
+                evicted = prev;
             }
-            #[cfg(all(target_vendor = "apple", feature = "metal-backend", not(feature = "wgpu-metal-fallback")))]
-            if !crate::gpu::metal::enabled() {
-                return Err("GpuBackend::Wgpu requires Rune's `wgpu-metal-fallback` feature on Apple targets".into());
-            }
-            #[cfg(any(not(target_vendor = "apple"), feature = "metal-backend", feature = "wgpu-metal-fallback"))]
-            Gpu::try_for_display(Gpu::instance(), wgpu::Features::empty()).map(Arc::new)
-        })
-        .clone()
+            Ok(gpu)
+        }
+        Err(err) => Err(err),
+    };
+    drop(slot);
+    drop(evicted);
+    result
 }
 
 /// Warms the shared Metal device and compiles the default `Bgra8Unorm` uber pipeline on a

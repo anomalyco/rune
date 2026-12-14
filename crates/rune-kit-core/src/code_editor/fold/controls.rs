@@ -106,6 +106,7 @@ pub(in crate::code_editor) fn build_fold_controls(
             .radius(k.radius_xs().min(2.0))
             .motion(Spring::NONE)
             .motion_intent(MotionIntent::STEP)
+            .transition(rune::Transition::none())
             .child(icon(glyph, glyph_size).color(tint).a11y_hidden());
         if !disabled && let Some(cb) = on_toggle {
             let cb = cb.clone();

@@ -27,7 +27,7 @@ pub(super) use cpu::{
 };
 
 /// Bound on extra zero-dt layout-callback passes `--settle` runs at the capture frame.
-pub(in crate::tooling) const SETTLE_PASSES: usize = 3;
+pub(in crate::tooling) use super::SETTLE_PASSES;
 
 /// Maximum sleep interval between readiness polls when a background worker does not call `wake()`.
 const SETTLE_POLL_STEP: std::time::Duration = std::time::Duration::from_millis(2);

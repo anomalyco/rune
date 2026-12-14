@@ -24,6 +24,7 @@ use std::cell::Cell;
 // keys, Fx hashing.
 use crate::HashMap;
 
+#[cfg(feature = "json")]
 use serde_json::Value;
 
 pub use crate::color::{ Color, hex, srgb_decode, srgb_encode };
@@ -109,6 +110,7 @@ pub fn srgb_equivalent(c: Color, bg: Color) -> Color {
 }
 
 /// Builds a theme error message off the parse success path.
+#[cfg(feature = "json")]
 #[cold]
 #[inline(never)]
 fn theme_err(args: std::fmt::Arguments<'_>) -> String {
@@ -116,12 +118,14 @@ fn theme_err(args: std::fmt::Arguments<'_>) -> String {
 }
 
 impl Theme {
+    #[cfg(feature = "json")]
     pub fn from_json(src: &str, dark: bool) -> Result<Theme, String> {
         Theme::from_value(&serde_json::from_str(src).map_err(|e| theme_err(format_args!("theme: {e}")))?, dark)
     }
 
     /// [`Theme::from_json`] from the document already parsed, for a caller that reads more of it
     /// or builds both appearances from one parse.
+    #[cfg(feature = "json")]
     pub fn from_value(v: &Value, dark: bool) -> Result<Theme, String> {
         let palette = v.get("palette").and_then(Value::as_object);
         let mode = if dark { "dark" } else { "light" };

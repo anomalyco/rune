@@ -6,7 +6,11 @@ license.workspace = true
 description = "Content-addressed image decoding, linear-light mip generation, shelf pixel atlas, SVG/AVIF/JXL/EXR/HEIF codecs, and OS app icon rasterization for Rune."
 
 [features]
-default = ["bmp", "gif", "icc", "ico", "jpeg", "pdf-preview", "png", "svg", "svg-raster", "web-browser", "webp"]
+default = ["bmp", "gif", "icc", "ico", "jpeg", "json", "pdf-preview", "png", "svg", "svg-raster", "web-browser", "webp"]
+# Bodymovin / dotLottie JSON parsing via `rune-core/json`. On by default so `LottieCache`
+# decodes Lottie animations out of the box; disable with `default-features = false` to omit
+# `serde` and `serde_json` completely.
+json = ["rune-core/json"]
 # Web (`wasm32-unknown-unknown`): enable browser JS bindings (`from_url.js`, `fetch`,
 # `createImageBitmap`, WebCodecs `ImageDecoder`, and Canvas 2D SVG rasterization) and async
 # `wasm_bindgen_futures::spawn_local` scheduling. Off (for example with `default-features = false`),

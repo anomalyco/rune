@@ -2,11 +2,12 @@
 
 use dispatch2::MainThreadBound;
 use objc2::rc::{autoreleasepool, Retained};
-use objc2::{define_class, MainThreadMarker, MainThreadOnly, Message};
-use objc2_app_kit::{NSResponder, NSWindow};
+use objc2::{define_class, msg_send, MainThreadMarker, MainThreadOnly, Message};
+use objc2_app_kit::{NSEvent, NSEventType, NSResponder, NSWindow};
 use objc2_foundation::NSObject;
 
 use super::event_loop::ActiveEventLoop;
+use super::view::WinitView;
 use super::window_delegate::WindowDelegate;
 use crate::error::OsError as RootOsError;
 use crate::window::WindowAttributes;
@@ -110,6 +111,27 @@ define_class!(
         fn can_become_key_window(&self) -> bool {
             trace_scope!("canBecomeKeyWindow");
             true
+        }
+
+        #[unsafe(method(sendEvent:))]
+        fn send_event(&self, event: &NSEvent) {
+            trace_scope!("sendEvent:");
+            let _: () = unsafe { msg_send![super(self), sendEvent: event] };
+            if event.r#type() == NSEventType::MouseMoved {
+                if let Some(content_view) = self.contentView() {
+                    if let Some(winit_view) = content_view.downcast_ref::<WinitView>() {
+                        let is_first_responder = self.firstResponder().is_some_and(|responder| {
+                            std::ptr::eq(
+                                Retained::as_ptr(&responder),
+                                Retained::as_ptr(&content_view).cast::<NSResponder>(),
+                            )
+                        });
+                        if !is_first_responder {
+                            winit_view.mouse_motion_if_changed(event);
+                        }
+                    }
+                }
+            }
         }
     }
 );

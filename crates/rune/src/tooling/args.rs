@@ -8,15 +8,26 @@ mod options;
 mod values;
 
 pub use options::is_headless;
-pub(crate) use values::{
-    Length, LivePrefs, PreferPrefs, TreeTime, parse_prefer, parse_size, parse_stage,
-};
+pub(crate) use values::{Length, PreferPrefs, TreeTime};
+#[cfg(any(feature = "tooling", feature = "devtools", debug_assertions, test))]
+pub(crate) use values::LivePrefs;
+#[cfg(any(
+    not(all(target_arch = "wasm32", not(feature = "tooling"))),
+    feature = "devtools",
+    debug_assertions,
+    test,
+))]
+pub(crate) use values::{parse_prefer, parse_size, parse_stage};
 #[cfg(not(all(target_arch = "wasm32", not(feature = "tooling"))))]
 pub(crate) use values::{
     mark_time, parse_font_smoothing, parse_scale, parse_scroll_bars, parse_text_scale,
     parse_tree_at, try_num,
 };
 
+#[cfg_attr(
+    not(any(feature = "tooling", feature = "devtools", debug_assertions, test)),
+    allow(dead_code)
+)]
 #[derive(Clone, Default, Debug)]
 pub struct Args {
     #[cfg(feature = "hot")]

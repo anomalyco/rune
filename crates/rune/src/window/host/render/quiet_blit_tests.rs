@@ -215,6 +215,6 @@ fn empty_damage_blit_matches_retained_pixels_with_single_pass_and_fails_closed()
             ),
             "copy_dst={copy_dst}: non-synthetic damage rect must fail closed",
         );
-        assert_eq!(renderer.damage_drawn(), Err("not armed"));
+        assert_eq!(renderer.damage_drawn(), Err("drawn by the compositor"));
     }
 }

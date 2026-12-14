@@ -9,6 +9,7 @@ pub(in crate::runtime) const MAX_MOUNT_ROUNDS: usize = 4;
 impl RuntimeCore {
     /// Whether any live, non-exiting, non-unmounted element with `El::on_mount` has not fired yet
     /// (for example after hitting [`MAX_MOUNT_ROUNDS`] in a chained mount).
+    #[cfg_attr(not(any(feature = "tooling", feature = "devtools", debug_assertions, test)), allow(dead_code))]
     pub(in crate::runtime) fn mounts_pending(&self) -> bool {
         if !self.tree.has_mount || self.commit.mounted_gen() == self.commit.commit_gen() {
             return false;

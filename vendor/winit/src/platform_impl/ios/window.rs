@@ -12,7 +12,7 @@ use objc2_ui_kit::{
     UIApplication, UICoordinateSpace, UIResponder, UIScreen, UIScreenOverscanCompensation, UIView,
     UIViewController, UIWindow,
 };
-use tracing::{debug, warn};
+use crate::tracing::{debug, warn};
 
 use super::app_state::EventWrapper;
 use super::view::WinitView;

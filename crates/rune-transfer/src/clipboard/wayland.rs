@@ -262,9 +262,65 @@ impl DataControlBoard {
         Self::open_with(connect_data_control)
     }
 
+    #[cfg(any(target_os = "linux", test))]
+    pub(super) fn open_primary() -> Option<Self> {
+        std::env::var_os("WAYLAND_DISPLAY")?;
+        Self::open_with(|ownership, wake| {
+            connect_data_control(ownership, wake)
+                .filter(|(_, _, _, state)| state.supports_primary_selection())
+        })
+    }
+
+    #[cfg(x11)]
+    pub(super) fn read_clipboard_format_once(mime: &str, max_bytes: usize) -> Option<Vec<u8>> {
+        wire::read_format_once(SelectionKind::Clipboard, mime, max_bytes)
+    }
+
     #[cfg(test)]
     pub(super) fn open_with_connection(conn: wayland_client::Connection) -> Option<Self> {
         Self::open_with(move |ownership, wake| wire::connect_data_control_on(conn, ownership, wake))
+    }
+
+    #[cfg(test)]
+    pub(super) fn open_primary_with_connection(conn: wayland_client::Connection) -> Option<Self> {
+        Self::open_with(move |ownership, wake| {
+            wire::connect_data_control_on(conn, ownership, wake)
+                .filter(|(_, _, _, state)| state.supports_primary_selection())
+        })
+    }
+
+    fn write_kind(
+        &mut self,
+        kind: SelectionKind,
+        offer: &ClipboardOffer,
+        secret: bool,
+    ) -> Result<(), String> {
+        if self.worker.is_none() {
+            if kind != SelectionKind::Clipboard {
+                offer.fire_lost();
+                return Err("Wayland window device does not write primary selection".into());
+            }
+            return Self::write_window_device(offer, secret, send_clipboard, READ_TIMEOUT);
+        }
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let (reply, rx) = mpsc::channel();
+        if !self.send(Cmd::WriteOffer {
+            kind,
+            offer: offer.clone(),
+            secret,
+            cancelled: Arc::clone(&cancelled),
+            reply,
+        }) {
+            offer.fire_lost();
+            return Err("Wayland clipboard worker stopped".into());
+        }
+        Self::wait_write_reply(offer, &cancelled, &rx, READ_TIMEOUT)
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    pub(super) fn write_primary_text(&mut self, text: String) -> Result<(), String> {
+        let offer = ClipboardOffer::new().text(text);
+        self.write_kind(SelectionKind::Primary, &offer, false)
     }
 
     fn send(&self, cmd: Cmd) -> bool {
@@ -315,21 +371,7 @@ impl Backend for DataControlBoard {
     }
 
     fn write_offer(&mut self, offer: &ClipboardOffer, secret: bool) -> Result<(), String> {
-        if self.worker.is_none() {
-            return Self::write_window_device(offer, secret, send_clipboard, READ_TIMEOUT);
-        }
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let (reply, rx) = mpsc::channel();
-        if !self.send(Cmd::WriteOffer {
-            offer: offer.clone(),
-            secret,
-            cancelled: Arc::clone(&cancelled),
-            reply,
-        }) {
-            offer.fire_lost();
-            return Err("Wayland clipboard worker stopped".into());
-        }
-        Self::wait_write_reply(offer, &cancelled, &rx, READ_TIMEOUT)
+        self.write_kind(SelectionKind::Clipboard, offer, secret)
     }
 
     fn text(&mut self) -> Option<Zeroizing<String>> {
@@ -407,33 +449,34 @@ impl Backend for DataControlBoard {
     }
 }
 
-/// Primary-selection fallback over `wl-clipboard-rs` when built without the `x11` feature.
-#[cfg(wayland_only)]
-pub(super) struct Clipboard;
+/// In-process Wayland primary-selection board over `ext_data_control_v1` / `zwlr_data_control_v1`.
+#[cfg(target_os = "linux")]
+pub(super) struct Clipboard(DataControlBoard);
 
-#[cfg(wayland_only)]
+#[cfg(target_os = "linux")]
 impl Clipboard {
     pub(super) fn open() -> Option<Self> {
-        wl_clipboard_rs::utils::is_primary_selection_supported().ok().map(|_| Self)
+        DataControlBoard::open_primary().map(Self)
     }
 
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    pub(super) fn write_primary(&self, text: String) {
-        use wl_clipboard_rs::copy::{self, MimeSource, MimeType, Source};
-        let mut options = copy::Options::new();
-        options.clipboard(copy::ClipboardType::Primary);
-        let src = MimeSource { source: Source::Bytes(text.into_bytes().into()), mime_type: MimeType::Text };
-        options.copy_multi(vec![src]).ok();
+    pub(super) fn write_primary(&mut self, text: String) {
+        self.0.write_primary_text(text).ok();
     }
 
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    pub(super) fn read_primary(&self) -> Option<String> {
-        use std::io::Read;
-        use wl_clipboard_rs::paste::{self, Seat};
-        let (mut pipe, _) = paste::get_contents(paste::ClipboardType::Primary, Seat::Unspecified, paste::MimeType::Text).ok()?;
-        let mut bytes = Vec::new();
-        pipe.read_to_end(&mut bytes).ok()?;
-        String::from_utf8(bytes).ok().filter(|t| !t.is_empty())
+    pub(super) fn read_primary(&mut self) -> Option<String> {
+        self.0.primary_text()
+    }
+
+    pub(super) fn holds_primary(&self) -> bool {
+        self.0.holds_selection()
+    }
+
+    pub(super) fn set_ownership_wake(&mut self, wake: Arc<dyn Fn() + Send + Sync>) {
+        self.0.set_ownership_wake(wake);
+    }
+
+    pub(super) fn is_alive(&self) -> bool {
+        self.0.is_alive()
     }
 }
 

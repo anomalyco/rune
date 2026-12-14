@@ -802,6 +802,16 @@ fn direct_move_line_and_hit_line_middle_match_reference_across_ltr_rtl_wrapped_a
     let (eof_b, eof_aff, _) =
         move_line_strict(&cases[0].1, 13, Affinity::Downstream, true, None).expect("move to trailing empty line");
     assert_eq!((eof_b, eof_aff), (ltr_multi.len(), Affinity::Downstream));
+    let quoted_l = &cases[3].1;
+    let qm = *quoted_l.get(3).expect("quoted trailing line 3").metrics();
+    assert!(qm.inline_min_coord > 0.0);
+    let q_mid_y = (qm.block_min_coord + qm.block_max_coord) * 0.5;
+    for x in [0.0f32, qm.inline_min_coord + 8.0] {
+        let c = cursor_from_point(quoted_l, x, q_mid_y);
+        let h = hit_line_middle(quoted_l, 3, x).expect("quoted line 3");
+        assert_eq!((c.index(), c.affinity()), (quoted_text.len(), Affinity::Downstream));
+        assert_eq!((h.index(), h.affinity()), (quoted_text.len(), Affinity::Downstream));
+    }
 
     // 2. move_line walks every explicit-newline line (including blank and trailing empty line)
     //    down and back up while preserving goal_x bit-for-bit, clamping to byte 0 at line 0.

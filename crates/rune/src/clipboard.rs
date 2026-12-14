@@ -103,8 +103,8 @@ pub(crate) fn ensure_host_hooks() {
 }
 
 /// Browser file-handle helper ensuring the host JS bridge is registered before claiming handles.
+#[cfg(target_arch = "wasm32")]
 pub(crate) mod web_file {
-    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     pub(crate) fn from_event(files: &serde_json::Value) -> Vec<super::WebFile> {
         super::ensure_host_hooks();
         rune_transfer::clipboard::web_file::from_event(files)

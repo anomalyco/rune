@@ -692,3 +692,78 @@ fn unseen_before_and_after_short_circuits_instant_tab_swap_and_preserves_animate
     assert_eq!(rt.scene.phase(on_ie), Some(PresencePhase::Entering));
     assert_eq!(rt.scene.phase(off_ie), Some(PresencePhase::Present));
 }
+
+#[test]
+fn fold_limit_is_unbounded_for_pinned_stick_bottom_and_tolerates_one_pixel_snap_rounding() {
+    struct State {
+        stick_bottom: bool,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let spec = if s.stick_bottom {
+            ScrollSpec::stick_bottom()
+        } else {
+            ScrollSpec::default()
+        };
+        let stack = col()
+            .key("stack")
+            .w_full()
+            .growth(crate::GrowthSpec::default())
+            .child(el().key("spacer").w_full().h(300.0).fill(Color::WHITE))
+            .child(
+                el().key("fold")
+                    .w_full()
+                    .h(80.0)
+                    .fill(Color::WHITE)
+                    .fold_glide(Spring::new(0.20, 0.0)),
+            );
+        col().key("vp").size(200.0, 280.40625).scroll(spec).child(stack)
+    }
+
+    // 1. Pinned stick_bottom scrollport with zero slack returns f32::INFINITY when !held so
+    //    shutting/reversing a pinned fold never cuts g.h at dt = 0.
+    let mut rt_pinned = Runtime::new(
+        State { stick_bottom: true },
+        view,
+        (200.0, 300.0),
+        Env::new(true, 1.98),
+    );
+    rt_pinned.frame(0.0);
+    let fold_idx = rt_pinned.tree.nodes.iter().position(|n| n.key.as_deref() == Some("fold")).unwrap();
+    let fold_id = rt_pinned.tree.nodes[fold_idx].id;
+    let mut finder = paint_tracks::Finder::default();
+    let lim_pinned = rt_pinned.core().fold_limit(fold_id, fold_idx, false, &mut finder);
+    assert!(
+        lim_pinned.is_infinite(),
+        "pinned stick_bottom fold must return INFINITY when !held, got {lim_pinned}"
+    );
+
+    // 2. Non-pinned scrollport: sub-1px negative room (clip rounding) clamps to 0.0 (limit == h),
+    //    while truly offscreen rows (> 1 device px past clip bottom) still receive a finite cut < h.
+    let mut rt_plain = Runtime::new(
+        State { stick_bottom: false },
+        view,
+        (200.0, 300.0),
+        Env::new(true, 2.0),
+    );
+    rt_plain.frame(0.0);
+    let idx = rt_plain.tree.nodes.iter().position(|n| n.key.as_deref() == Some("fold")).unwrap();
+    let id = rt_plain.tree.nodes[idx].id;
+    let vp_clip_bottom = rt_plain.core().screen_clip_of_parent(rt_plain.tree.nodes[idx].parent())[3]
+        / rt_plain.core().env.scale;
+    // Place row flush + 0.25 pt (0.5 device px at 2x) past clip bottom: tolerated -> limit == h.
+    rt_plain.core_mut().paint.drawn[idx] = [0.0, vp_clip_bottom - 79.75, 200.0, 80.0];
+    let mut finder_snap = paint_tracks::Finder::default();
+    let lim_snap = rt_plain.core().fold_limit(id, idx, false, &mut finder_snap);
+    assert!(
+        (lim_snap - 80.0).abs() <= 1e-4,
+        "sub-1px clip rounding must not cut g.h, got {lim_snap}"
+    );
+    // Place row 10 pt (20 device px at 2x) past clip bottom: truly offscreen -> cut to 70 pt.
+    rt_plain.core_mut().paint.drawn[idx] = [0.0, vp_clip_bottom - 70.0, 200.0, 80.0];
+    let mut finder_cut = paint_tracks::Finder::default();
+    let lim_cut = rt_plain.core().fold_limit(id, idx, false, &mut finder_cut);
+    assert!(
+        (lim_cut - 70.0).abs() <= 1e-4,
+        "truly offscreen row must cut to 70.0, got {lim_cut}"
+    );
+}

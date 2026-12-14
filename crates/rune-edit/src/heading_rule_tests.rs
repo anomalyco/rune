@@ -90,6 +90,7 @@ fn heading_reports_bold_active_and_ignores_bold_toggle_while_keeping_other_marks
     assert!(e.has_mark(&Mark::Bold));
 
     // Toggling/removing/setting Bold on a heading is a no-op and records no undo step.
+    #[cfg(feature = "json")]
     let hist_before = e.history_json(32, 64 * 1024);
     e.toggle_mark(Mark::Bold);
     e.remove_mark(&Mark::Bold);
@@ -97,6 +98,7 @@ fn heading_reports_bold_active_and_ignores_bold_toggle_while_keeping_other_marks
     e.key(&cmd('b'), None);
     assert!(e.has_mark(&Mark::Bold));
     assert!(e.marks().is_empty());
+    #[cfg(feature = "json")]
     assert_eq!(e.history_json(32, 64 * 1024), hist_before);
 
     // Other inline marks (Italic, Underline, Code, Link) still apply normally on headings.
@@ -341,20 +343,23 @@ fn html_round_trip_and_history_json_for_headings_and_rules() {
     assert_eq!(solo.blocks(), &[Block::Rule]);
     assert_eq!(solo.to_html(), "<hr>");
 
-    // History JSON preserves Heading levels and Rule across undo/redo.
-    let mut h = TextEdit::new("Title").rich();
-    h.set_block(Block::Heading(2));
-    h.set_caret(5);
-    h.insert_rule();
-    let json = h.history_json(32, 64 * 1024).expect("history json");
-    let mut loaded = TextEdit::from_parts(h.text.clone(), h.marks().to_vec(), h.blocks().to_vec());
-    assert!(loaded.restore_history_json(&json));
-    loaded.undo();
-    assert_eq!(loaded.text, "Title");
-    assert_eq!(loaded.blocks(), &[Block::Heading(2)]);
-    loaded.redo();
-    assert_eq!(loaded.text, "Title\n\n");
-    assert_eq!(loaded.blocks(), &[Block::Heading(2), Block::Rule, Block::Paragraph]);
+    #[cfg(feature = "json")]
+    {
+        // History JSON preserves Heading levels and Rule across undo/redo.
+        let mut h = TextEdit::new("Title").rich();
+        h.set_block(Block::Heading(2));
+        h.set_caret(5);
+        h.insert_rule();
+        let json = h.history_json(32, 64 * 1024).expect("history json");
+        let mut loaded = TextEdit::from_parts(h.text.clone(), h.marks().to_vec(), h.blocks().to_vec());
+        assert!(loaded.restore_history_json(&json));
+        loaded.undo();
+        assert_eq!(loaded.text, "Title");
+        assert_eq!(loaded.blocks(), &[Block::Heading(2)]);
+        loaded.redo();
+        assert_eq!(loaded.text, "Title\n\n");
+        assert_eq!(loaded.blocks(), &[Block::Heading(2), Block::Rule, Block::Paragraph]);
+    }
 }
 
 #[test]
