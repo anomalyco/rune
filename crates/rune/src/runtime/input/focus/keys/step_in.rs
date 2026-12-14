@@ -104,12 +104,11 @@ impl RuntimeCore {
             return cb_dirty;
         }
 
-        let trap_modal = self.modal_tab_scope().or_else(|| {
-            lost_modal
-                .as_deref()
-                .and_then(|mp| self.live(mp))
-                .filter(|&m| self.is_active_modal(m))
-        });
+        let trap_modal = lost_modal
+            .as_deref()
+            .and_then(|mp| self.live(mp))
+            .filter(|&m| self.is_active_modal(m))
+            .or_else(|| self.modal_tab_scope());
         let layer_scope = self.active_key_layer().filter(|&l| {
             self.focus_inside_layer(l)
                 || lost_layer

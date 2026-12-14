@@ -284,6 +284,7 @@ pub(in crate::runtime) struct XFrame {
     pub(in crate::runtime) catch_up: bool,
     pub(in crate::runtime) scale: f64,
     pub(in crate::runtime) land_wheel: bool,
+    pub(in crate::runtime) settled: bool,
 }
 
 /// What a horizontal step did: whether it keeps moving, the cause to note when it moved the
@@ -298,16 +299,22 @@ impl XMotion {
     /// Steps the horizontal `offset` (limit `max`) one frame of this motion, leaving the motion
     /// that carries on.
     pub(in crate::runtime) fn step(&mut self, offset: &mut f64, max: f64, frame: XFrame) -> XStepped {
-        let XFrame { spring, dt, catch_up, scale, land_wheel } = frame;
+        let XFrame { spring, dt, catch_up, scale, land_wheel, settled } = frame;
         let before = *offset;
         let (moving, source, by_hand) = match *self {
             XMotion::Glide { v, aim, direct, snap } => {
-                let mut glide = Some(v);
-                let spring = spring.unwrap_or(crate::tok::motion::GLIDE);
-                let moving = scroll_offset::glide_axis(spring, offset, &mut glide, aim.min(max), dt);
-                *self = glide.map_or(XMotion::Rest, |v| XMotion::Glide { v, aim, direct, snap });
                 let src = if direct { crate::ScrollSource::Direct } else if snap { crate::ScrollSource::Momentum } else { crate::ScrollSource::Programmatic };
-                (moving, src, direct)
+                if settled && snap {
+                    *offset = aim.clamp(0.0, max);
+                    *self = XMotion::Rest;
+                    (false, src, direct)
+                } else {
+                    let mut glide = Some(v);
+                    let spring = spring.unwrap_or(crate::tok::motion::GLIDE);
+                    let moving = scroll_offset::glide_axis(spring, offset, &mut glide, aim.min(max), dt);
+                    *self = glide.map_or(XMotion::Rest, |v| XMotion::Glide { v, aim, direct, snap });
+                    (moving, src, direct)
+                }
             }
             XMotion::Momentum(v) if v.abs() > 1.0 => {
                 let decay = (-SCROLL_DECAY * dt).exp();

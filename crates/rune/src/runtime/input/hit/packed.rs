@@ -2,7 +2,7 @@
 //! screen-space [`PickGrid`] accelerating [`RuntimeCore::element_at`] / `elements_at`.
 use std::ops::ControlFlow;
 
-use super::grid::{GRID_THRESHOLD, GridQuery, SpatialGrid};
+use super::grid::{GRID_THRESHOLD, SpatialGrid, find_rev_query};
 use super::*;
 
 /// `!node.inert()` at bake time (combined with dynamic `exiting` / `modal_scope` fast checks).
@@ -52,6 +52,13 @@ pub(super) struct PackedStamp {
 pub(super) struct PackedHits {
     pub(super) stamp: Option<PackedStamp>,
     pub(super) entries: Vec<HitEntry>,
+    /// Previous frame's packed hit entries aligned 1:1 with `PaintKeep::hits` so `PaintKeep`
+    /// copies (including scroll-shifted copies) preserve `HitEntry` records directly with zero
+    /// `NodeIndex` lookups or fallback rebuilds.
+    pub(super) prev_entries: Vec<HitEntry>,
+    /// `(nodes_gen, commit_gen, turn_len, hits_len)` of `prev_entries` when snapshotted at
+    /// `clear_frame_hits`, validating 1:1 alignment with `PaintKeep::hits` before copying.
+    pub(super) prev_meta: Option<(u64, u64, usize, usize)>,
     pub(super) recording: bool,
     pub(super) recording_pending: bool,
     pub(super) recorded_seq: u64,
@@ -63,7 +70,33 @@ pub(super) struct PackedHits {
 
 impl PackedHits {
     #[inline]
-    pub(super) fn begin_frame(&mut self, cur_seq: u64) {
+    pub(super) fn begin_frame(&mut self, prev_seq: u64, cur_seq: u64, retry: bool) {
+        // On a normal (non-retry) paint frame, snapshot the previous frame's complete packed
+        // entries into `prev_entries` so `PaintKeep` copies (including scroll shifts) can
+        // splice/translate `HitEntry` slices in place without falling back to a full `NodeIndex`
+        // rebuild. On a same-frame retry pass (`retry == true`), `keep_swap()` did not run so
+        // `PaintKeep::hits` still holds the prior frame's hits; preserve `prev_entries`/`prev_meta`.
+        if !retry {
+            if self.recording && self.recorded_seq == prev_seq {
+                let meta = (
+                    self.recorded_nodes_gen,
+                    self.recorded_commit_gen,
+                    0usize,
+                    self.entries.len(),
+                );
+                std::mem::swap(&mut self.entries, &mut self.prev_entries);
+                self.prev_meta = Some(meta);
+            } else if let Some(s) = self.stamp
+                && s.seq == prev_seq
+                && self.entries.len() == s.len
+            {
+                let meta = (s.nodes_gen, s.commit_gen, s.turn_len, s.len);
+                std::mem::swap(&mut self.entries, &mut self.prev_entries);
+                self.prev_meta = Some(meta);
+            } else {
+                self.prev_meta = None;
+            }
+        }
         self.recording = false;
         self.recording_pending = true;
         self.recorded_seq = cur_seq;
@@ -86,24 +119,38 @@ impl PackedHits {
             && s.nodes_gen == nodes_gen
             && s.turn_len == 0
         {
-            s.seq = cur_seq;
-            s.ptr = cur_ptr;
-            self.recording = false;
-            self.recording_pending = false;
+            // `begin_frame` swapped `entries` into `prev_entries`; swap back only when this
+            // frame did not already record a fresh matching `entries` slice.
+            if !(self.recording && self.recorded_seq == cur_seq && self.entries.len() == len)
+                && self.prev_entries.len() == len
+            {
+                std::mem::swap(&mut self.entries, &mut self.prev_entries);
+            }
+            if self.entries.len() == len {
+                s.seq = cur_seq;
+                s.ptr = cur_ptr;
+                self.recording = false;
+                self.recording_pending = false;
+            } else {
+                self.stamp = None;
+            }
         }
     }
 
     pub(super) fn clear(&mut self) {
         self.stamp = None;
+        self.prev_meta = None;
         self.recording = false;
         self.recording_pending = false;
         self.entries = Vec::new();
+        self.prev_entries = Vec::new();
     }
 
     #[inline]
     pub(super) fn retained_bytes(&self) -> usize {
         self.entries
             .capacity()
+            .saturating_add(self.prev_entries.capacity())
             .saturating_mul(std::mem::size_of::<HitEntry>())
     }
 }
@@ -357,25 +404,40 @@ impl RuntimeCore {
             }
             return None;
         };
-        match query {
-            GridQuery::Single(indices) => {
-                for &idx in indices.iter().rev() {
-                    if let Some(out) = f(entries[idx as usize]) {
-                        return Some(out);
-                    }
-                }
-                None
+        find_rev_query(query, |idx| f(entries[idx]))
+    }
+
+    /// Fast packed interactive hit lookup for `Pick::interactive(true)` (`!drop_targets`,
+    /// non-retained): uses `HitEntry.node_idx` and `HIT_LIVE_ALLOWED` directly, eliminating two
+    /// `NodeIndex` `HashMap` probes and `Node`/`VisualCold` pointer chases per candidate while
+    /// preserving exact `drawn`, exiting, modal, scope, slant, and turn parity with `find_hit_at`.
+    #[inline]
+    pub(in crate::runtime) fn find_packed_interactive_hit_at(
+        &self,
+        x: f32,
+        y: f32,
+        scope: Option<usize>,
+    ) -> Option<usize> {
+        let drawn_len = self.paint.drawn.len();
+        let check_exit = !self.scene.exiting().is_empty();
+        let check_modal = self.kbd.modal_scope.is_some();
+        self.find_packed_hit_at(x, y, |e| {
+            if (e.flags & HIT_LIVE_ALLOWED) == 0
+                || e.node_idx == u32::MAX
+                || !self.hit_entry_contains(e, x, y)
+            {
+                return None;
             }
-            GridQuery::Multi(slices) => {
-                let mut cur = grid::RevCursor::Grid(slices);
-                while let Some(idx) = cur.next() {
-                    if let Some(out) = f(entries[idx]) {
-                        return Some(out);
-                    }
-                }
-                None
+            let i = e.node_idx as usize;
+            if i >= drawn_len
+                || (check_exit && self.subtree_exiting(i))
+                || (check_modal && !self.kbd.modal_member(i))
+                || scope.is_some_and(|sc| !self.tree.is_descendant(i, sc))
+            {
+                return None;
             }
-        }
+            Some(i)
+        })
     }
 
     /// Visits packed `24 B` [`HitEntry`]s at `(x, y)` in reverse paint order until `Break`.
@@ -421,11 +483,17 @@ impl RuntimeCore {
     fn rebuild_pick_grid(&self, stamp: PickGridStamp, order: &[u32]) {
         let n = self.tree.nodes.len();
         let count = if order.is_empty() { n } else { order.len() };
-        let has_any_data = self
-            .tree
-            .nodes
-            .iter()
-            .any(|node| node.cold.get().is_some_and(|c| !c.data.is_empty()));
+        let has_any_data = if self.knows_no_el_data() {
+            let present_len = self.commit.memo.present_len.min(self.tree.nodes.len());
+            self.tree.nodes[present_len..]
+                .iter()
+                .any(|node| node.cold.get().is_some_and(|c| !c.data.is_empty()))
+        } else {
+            self.tree
+                .nodes
+                .iter()
+                .any(|node| node.cold.get().is_some_and(|c| !c.data.is_empty()))
+        };
         let mut slot = self.hit.pick_grid.borrow_mut();
         let pg = slot.get_or_insert_with(|| Box::new(PickGrid::default()));
         pg.scale_snapshot.clear();
@@ -442,7 +510,7 @@ impl RuntimeCore {
             }
         }
         pg.entries.clear();
-        pg.entries.reserve(count);
+        pg.entries.reserve(count.min(256));
         for k in 0..count {
             let i = if order.is_empty() { k } else { order[k] as usize };
             let Some(h) = self.paint.inh_scratch.get(i) else {
@@ -535,21 +603,7 @@ impl RuntimeCore {
             hit.then_some(i)
         };
         let found = match pg.grid.query_fast(x, y) {
-            Some(GridQuery::Single(indices)) => indices
-                .iter()
-                .rev()
-                .find_map(|&idx| check(pg.entries[idx as usize])),
-            Some(GridQuery::Multi(slices)) => {
-                let mut cur = grid::RevCursor::Grid(slices);
-                let mut hit = None;
-                while let Some(idx) = cur.next() {
-                    if let Some(i) = check(pg.entries[idx]) {
-                        hit = Some(i);
-                        break;
-                    }
-                }
-                hit
-            }
+            Some(query) => find_rev_query(query, |idx| check(pg.entries[idx])),
             None => pg.entries.iter().rev().find_map(|&e| check(e)),
         };
         Some(found)
@@ -612,16 +666,11 @@ impl RuntimeCore {
             }
         };
         match pg.grid.query_fast(x, y) {
-            Some(GridQuery::Single(indices)) => {
-                for &idx in indices.iter().rev() {
-                    push_if(pg.entries[idx as usize]);
-                }
-            }
-            Some(GridQuery::Multi(slices)) => {
-                let mut cur = grid::RevCursor::Grid(slices);
-                while let Some(idx) = cur.next() {
+            Some(query) => {
+                let _ = find_rev_query(query, |idx| {
                     push_if(pg.entries[idx]);
-                }
+                    None::<()>
+                });
             }
             None => {
                 for &e in pg.entries.iter().rev() {

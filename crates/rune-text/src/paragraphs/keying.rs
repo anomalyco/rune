@@ -391,12 +391,14 @@ fn diff_cached(old: &[u8], new: &[u8], last: &mut Option<([usize; 4], usize, usi
 /// Computes [`ReuseBounds`] for `prev`'s paragraphs that `content` keeps byte for byte (newline
 /// and layout spans included), requiring verified `(model_id, prev_rev, prev_hash, new_hash)` and
 /// UTF-8 char-boundary checks before trusting `LastEdit` splice bounds, and falling back to
-/// `common_start`/`common_end` (or full re-key) on any mismatch.
+/// `common_start`/`common_end`, exact `lazy_rebreak_content` byte equality for unfinished direct
+/// editors, or full re-key on any mismatch.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn reuse_bounds(
     prev: &ParagraphLayout,
     content: &str,
     hint: Option<EditHint>,
+    lazy_rebreak_content: Option<&str>,
     layout_spans: &[Span],
     layout_disjoint: bool,
     style_key: u64,
@@ -444,9 +446,19 @@ pub(super) fn reuse_bounds(
         Some((at, old_len - after_removed))
     })();
 
-    let (raw_prefix, raw_suffix) = match hint_diff {
-        Some(pair) => pair,
-        None => diff_cached(keyed.content.as_ref()?.as_bytes(), new_bytes, last),
+    let (raw_prefix, raw_suffix) = if let Some(pair) = hint_diff {
+        pair
+    } else if let Some(old) = keyed.content.as_deref() {
+        diff_cached(old.as_bytes(), new_bytes, last)
+    } else if let Some(lazy_old) = lazy_rebreak_content
+        && lazy_old.len() == old_len
+        && old_len == new_len
+        && hint.is_none_or(|h| h.text_hash == keyed.text_hash)
+        && lazy_old.as_bytes() == new_bytes
+    {
+        (old_len, old_len)
+    } else {
+        return None;
     };
 
     let (prefix, suffix) = bound_by_spans(

@@ -883,6 +883,38 @@ fn disabling_focused_control_in_scoped_modal_same_commit_stays_inside_modal() {
     rt.update(|_, tx| tx.focus_next_in("scope", true));
     rt.frame(0.0);
     assert_eq!(focused_key(&rt).as_deref(), Some("m2"));
+
+    // Nested scoped drawer inside a window modal: disabling its last focused control in the same
+    // commit must stay trapped inside the drawer rather than escaping to a window-modal sibling.
+    struct Nested {
+        disable_drawer_btn: bool,
+    }
+    fn nested_view(s: &Nested, _: &mut Cx<Nested>) -> El {
+        col().key("win-dlg").role("dialog").size(360.0, 220.0).modal(false, |_: &mut Nested| {})
+            .child(ctrl("win-sibling", "button"))
+            .child(
+                col().key("drawer-host").size(220.0, 140.0)
+                    .child(
+                        col().key("nested-drawer").role("dialog").size(180.0, 100.0)
+                            .modal(false, |_: &mut Nested| {})
+                            .modal_scope("drawer-host")
+                            .child(ctrl("d-only", "button").disabled(s.disable_drawer_btn)),
+                    ),
+            )
+    }
+    let mut nrt = Runtime::new(Nested { disable_drawer_btn: false }, nested_view, (360.0, 220.0), Env::new(true, 1.0));
+    nrt.frame(0.0);
+    assert_eq!(focused_key(&nrt).as_deref(), Some("d-only"));
+    nrt.update(|s, tx| {
+        s.disable_drawer_btn = true;
+        tx.focus_next_in("win-dlg", true);
+    });
+    nrt.frame(0.0);
+    assert_ne!(
+        focused_key(&nrt).as_deref(),
+        Some("win-sibling"),
+        "disabling the last control in a nested scoped drawer must not escape to the enclosing window modal"
+    );
 }
 
 #[test]

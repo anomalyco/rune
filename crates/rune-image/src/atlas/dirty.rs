@@ -214,6 +214,305 @@ impl ImageAtlas {
         }
         Some(updated)
     }
+
+    /// Whether any active shelf/raw page has freed spans not yet sealed into a GPU completion
+    /// fence.
+    #[doc(hidden)]
+    pub fn has_any_unsealed_frees(&self) -> bool {
+        self.pages
+            .iter()
+            .any(|p| p.is_active() && p.shelves.has_unsealed_frees())
+    }
+
+    /// Whether active page `index` has freed spans not yet sealed into a GPU completion fence.
+    #[doc(hidden)]
+    pub fn page_has_unsealed_frees(&self, index: usize) -> bool {
+        self.pages
+            .get(index)
+            .is_some_and(|p| p.is_active() && p.shelves.has_unsealed_frees())
+    }
+
+    /// Seals all unsealed frees on page `index` under a single monotonic serial so the caller can
+    /// attach a GPU completion fence covering every prior submission that could sample those spans.
+    #[doc(hidden)]
+    pub fn seal_page_free_serial(&mut self, index: usize) -> Option<u64> {
+        let page = self.pages.get_mut(index)?;
+        if !page.is_active() {
+            return None;
+        }
+        page.shelves.seal_free_serial()
+    }
+
+    /// Advances the proven-completed GPU retirement serial on page `index` once its fence signals.
+    #[doc(hidden)]
+    pub fn advance_page_retired_serial(&mut self, index: usize, completed: u64) {
+        if let Some(page) = self.pages.get_mut(index) {
+            page.shelves.advance_retired_serial(completed);
+        }
+    }
+
+    /// Retires every prior free on page `index` after replacing or rotating in a fresh/idle GPU
+    /// texture (`uses == 0`).
+    #[doc(hidden)]
+    pub fn retire_all_page_frees(&mut self, index: usize) {
+        if let Some(page) = self.pages.get_mut(index) {
+            page.shelves.retire_all_frees();
+        }
+    }
+
+    /// Whether active page `index` still needs a follow-up GPU upload on the next frame (either a
+    /// missing `with_gpu_only(true)` reload retry or non-visible shelf writes deferred by the
+    /// per-frame upload budget).
+    #[doc(hidden)]
+    pub fn page_needs_upload_retry(&self, index: usize) -> bool {
+        self.pages
+            .get(index)
+            .is_some_and(|p| p.is_active() && (p.needs_upload_retry() || !p.pending.is_empty()))
+    }
+
+    /// Whether active page `index` is eligible for budgeted incremental shelf uploads.
+    #[doc(hidden)]
+    pub fn page_can_budget_incremental(&self, index: usize) -> bool {
+        self.pages.get(index).is_some_and(|p| {
+            p.is_active()
+                && p.is_shelf()
+                && p.data().is_empty()
+                && !p.full_upload
+                && !p.resized
+                && !p.pending.is_empty()
+        })
+    }
+
+    /// Plans which pending writes on GPU-backed shelf page `index` should upload this frame under
+    /// `(budget_remaining, deferred_uploaded_any)`, returning a per-write `(upload, is_urgent)`
+    /// decision list.
+    ///
+    /// - Visible (`touched` or `shown`) slots and mid-frame resized rects held in
+    ///   `deferred_this_frame` are ALWAYS marked urgent and uploaded immediately.
+    /// - Non-visible writes consume `budget_remaining`, with a dedicated forward-progress slot
+    ///   (`!deferred_uploaded_any`) independent of visible uploads so recurring visible traffic can
+    ///   never starve deferred work.
+    fn plan_budgeted_pending(
+        &self,
+        index: usize,
+        mut budget_remaining: usize,
+        mut deferred_uploaded_any: bool,
+    ) -> Vec<(bool, bool)> {
+        let page = &self.pages[index];
+        let mut visible_rects: Vec<[u32; 4]> = Vec::new();
+        for &key in self.touched_slots.iter().chain(&self.shown_slots) {
+            if let Some(slot) = self.slots.get(&key)
+                && slot.page == index
+                && (slot.touched || slot.shown)
+            {
+                let rect = [slot.x, slot.y, slot.w, slot.h];
+                if !visible_rects.contains(&rect) {
+                    visible_rects.push(rect);
+                }
+            }
+        }
+        let mut plan = vec![(false, false); page.pending.len()];
+        // Pass 1: all urgent writes (visible or mid-frame resized rects retained for this frame's
+        // first draw) upload immediately and debit the frame budget without consuming the
+        // dedicated deferred forward-progress slot.
+        for (i, p) in page.pending.iter().enumerate() {
+            let slot_rect = [p.slot_x, p.slot_y, p.slot_w, p.slot_h];
+            let urgent = visible_rects.contains(&slot_rect)
+                || self
+                    .deferred_this_frame
+                    .iter()
+                    .any(|&(dp, dx, dy, dw)| dp == index && p.same_slot(dx, dy, dw));
+            if urgent {
+                plan[i] = (true, true);
+                budget_remaining = budget_remaining.saturating_sub(p.byte_len());
+            }
+        }
+        // Pass 2: budget non-urgent writes while preserving per-slot order and guaranteeing
+        // forward progress on at least one deferred write per frame.
+        let mut deferred_slots: Vec<(u32, u32, u32)> = Vec::new();
+        for (i, p) in page.pending.iter().enumerate() {
+            if plan[i].1 {
+                continue;
+            }
+            let slot_already_deferred = deferred_slots
+                .iter()
+                .any(|&(dx, dy, dw)| p.same_slot(dx, dy, dw));
+            let write_bytes = p.byte_len();
+            if !slot_already_deferred && (write_bytes <= budget_remaining || !deferred_uploaded_any)
+            {
+                plan[i] = (true, false);
+                budget_remaining = budget_remaining.saturating_sub(write_bytes);
+                deferred_uploaded_any = true;
+            } else {
+                deferred_slots.push((p.slot_x, p.slot_y, p.slot_w));
+            }
+        }
+        plan
+    }
+
+    /// Peeks the atlas-texel rectangles of pending writes on GPU-backed page `index` that will
+    /// actually upload this frame under `(budget_remaining, deferred_uploaded_any)`, returning
+    /// `false` when a full-page upload is required.
+    #[doc(hidden)]
+    pub fn peek_budgeted_pending_write_rects(
+        &self,
+        index: usize,
+        budget_remaining: usize,
+        deferred_uploaded_any: bool,
+        out: &mut Vec<[u32; 4]>,
+    ) -> bool {
+        out.clear();
+        let Some(p) = self.pages.get(index) else { return false };
+        if !p.is_active() || !p.data().is_empty() || p.full_upload || p.resized {
+            return false;
+        }
+        if !p.is_shelf() {
+            for w in &p.pending {
+                out.push([w.x, w.y, w.w, w.h]);
+            }
+            return !out.is_empty();
+        }
+        if p.pending.is_empty() {
+            return false;
+        }
+        let total = p
+            .pending
+            .iter()
+            .fold(0usize, |acc, w| acc.saturating_add(w.byte_len()));
+        if total <= budget_remaining {
+            for w in &p.pending {
+                out.push([w.x, w.y, w.w, w.h]);
+            }
+            return true;
+        }
+        let plan = self.plan_budgeted_pending(index, budget_remaining, deferred_uploaded_any);
+        for (w, &(will_upload, _)) in p.pending.iter().zip(&plan) {
+            if will_upload {
+                out.push([w.x, w.y, w.w, w.h]);
+            }
+        }
+        true
+    }
+
+    /// Like [`Self::drain_page_uploads`], but applies a per-frame byte budget to non-visible
+    /// incremental pending shelf writes.
+    ///
+    /// - Visible (`touched` or `shown`) and mid-frame resized (`deferred_this_frame`) writes
+    ///   always upload immediately (zero blank flicker).
+    /// - CPU-backed, full-page, or `force_full` uploads always drain completely.
+    /// - Non-visible incremental pending writes respect `budget_remaining`, while always
+    ///   uploading at least one deferred write when `*deferred_uploaded_any == false` so recurring
+    ///   visible uploads or oversized tiles never starve deferred work.
+    /// - Returns `true` when excess non-visible writes were deferred to the next frame.
+    #[doc(hidden)]
+    pub fn drain_page_uploads_budgeted(
+        &mut self,
+        index: usize,
+        force_full: bool,
+        budget_remaining: &mut usize,
+        deferred_uploaded_any: &mut bool,
+        mut upload: impl FnMut(u32, u32, u32, u32, &[u8]),
+    ) -> bool {
+        if force_full || !self.page_can_budget_incremental(index) {
+            self.drain_page_uploads(index, force_full, |x, y, w, h, bytes| {
+                *budget_remaining = budget_remaining.saturating_sub(bytes.len());
+                upload(x, y, w, h, bytes);
+            });
+            return false;
+        }
+
+        let (page_w, page_h, total_bytes) = {
+            let page = &self.pages[index];
+            let total = page
+                .pending
+                .iter()
+                .fold(0usize, |acc, p| acc.saturating_add(p.byte_len()));
+            (page.width, page.height, total)
+        };
+        if total_bytes <= *budget_remaining {
+            self.drain_page_uploads(index, false, |x, y, w, h, bytes| {
+                *budget_remaining = budget_remaining.saturating_sub(bytes.len());
+                upload(x, y, w, h, bytes);
+            });
+            return false;
+        }
+
+        let plan = self.plan_budgeted_pending(index, *budget_remaining, *deferred_uploaded_any);
+        let pending = std::mem::take(&mut self.pages[index].pending);
+        let mut decoded_releases: Vec<(
+            std::sync::Arc<crate::GpuOnlyImage>,
+            std::sync::Arc<crate::Decoded>,
+        )> = Vec::new();
+        let mut pixel_releases: Vec<std::sync::Arc<crate::pixels::GpuOnlyRgbaBytes>> = Vec::new();
+        let mut deferred: Vec<crate::shelf::PendingWrite> = Vec::new();
+
+        for (p, (will_upload, is_urgent)) in pending.into_iter().zip(plan) {
+            if !will_upload {
+                deferred.push(p);
+                continue;
+            }
+            if p.x + p.w <= page_w
+                && p.y + p.h <= page_h
+                && let Some(bytes) = p.data.slice(p.level, p.frame, p.w, p.h)
+            {
+                upload(p.x, p.y, p.w, p.h, bytes);
+                *budget_remaining = budget_remaining.saturating_sub(bytes.len());
+                if !is_urgent {
+                    *deferred_uploaded_any = true;
+                }
+                match &p.data {
+                    crate::shelf::PendingData::Frame(FrameData::GpuOnly {
+                        handle,
+                        decoded: Some(decoded),
+                    }) => {
+                        decoded_releases.push((
+                            std::sync::Arc::clone(handle),
+                            std::sync::Arc::clone(decoded),
+                        ));
+                    }
+                    crate::shelf::PendingData::Frame(FrameData::RgbaGpuOnly {
+                        bytes: Some(rgba),
+                        ..
+                    }) => {
+                        pixel_releases.push(std::sync::Arc::clone(rgba));
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let any_deferred = !deferred.is_empty();
+        {
+            let page = &mut self.pages[index];
+            page.pending_adopt = false;
+            page.dirty = None;
+            page.dirty_rects.clear();
+            page.dirty_overflow = false;
+            if any_deferred {
+                for p in &deferred {
+                    page.record_dirty_rect(
+                        [p.x, p.y, p.w, p.h],
+                        [p.slot_x, p.slot_y, p.slot_w, p.slot_h],
+                    );
+                    page.mark_dirty_rows(p.y, p.y + p.h);
+                }
+                page.pending = deferred;
+            } else {
+                page.gpu_uploaded = true;
+            }
+        }
+        if any_deferred {
+            self.mark_page_dirty(index);
+        }
+        for (handle, decoded) in decoded_releases {
+            handle.release_cpu(&decoded);
+        }
+        for rgba in pixel_releases {
+            rgba.release();
+        }
+        self.sync_gauge();
+        any_deferred
+    }
 }
 
 #[cfg(test)]

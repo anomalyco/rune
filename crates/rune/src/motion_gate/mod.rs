@@ -61,7 +61,7 @@ pub use check::{
     semantic_id_of, short,
 };
 #[cfg(feature = "png")]
-pub use check::sheet;
+pub use check::{SheetImage, sheet};
 pub use gate::{Allow, AllowRow, Cell, Job, Report, allowed, gate, gate_rows, report, report_rows, run};
 pub use metrics::{CellMetrics, metrics};
 pub(crate) use gate::evidence;

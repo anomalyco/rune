@@ -58,6 +58,8 @@ pub(in crate::runtime) struct FlagSummary {
     pub(in crate::runtime::commit) any_press_nodes: Vec<usize>,
     pub(in crate::runtime::commit) modal_nodes: Vec<usize>,
     pub(in crate::runtime::commit) portal_roots: Vec<usize>,
+    /// Sorted indices in `0..present_len` carrying one or more `El::data` attachments.
+    pub(in crate::runtime) el_data_nodes: Vec<usize>,
 }
 
 impl FlagSummary {
@@ -82,6 +84,7 @@ impl FlagSummary {
         self.any_press_nodes.clear();
         self.modal_nodes.clear();
         self.portal_roots.clear();
+        self.el_data_nodes.clear();
     }
 
     #[inline]
@@ -103,6 +106,9 @@ impl FlagSummary {
             |i| self.return_to.push(i),
             |packed| self.fade_stops.push((node_idx, packed)),
         );
+        if n.cold.get().is_some_and(|c| !c.data.is_empty()) {
+            self.el_data_nodes.push(node_idx);
+        }
         if bits != 0 {
             self.flag_nodes.push((node_idx, bits));
             self.flag_bits |= bits;
@@ -167,6 +173,7 @@ impl FlagSummary {
             (&prev.any_press_nodes, &mut self.any_press_nodes),
             (&prev.modal_nodes, &mut self.modal_nodes),
             (&prev.portal_roots, &mut self.portal_roots),
+            (&prev.el_data_nodes, &mut self.el_data_nodes),
         ] {
             if src.is_empty() {
                 continue;
@@ -198,6 +205,7 @@ impl FlagSummary {
             &mut self.any_press_nodes,
             &mut self.modal_nodes,
             &mut self.portal_roots,
+            &mut self.el_data_nodes,
         ] {
             shrink_vec(v, 16);
         }
@@ -221,6 +229,7 @@ impl FlagSummary {
             &mut self.any_press_nodes,
             &mut self.modal_nodes,
             &mut self.portal_roots,
+            &mut self.el_data_nodes,
         ] {
             shrink_clear(v, 16);
         }
@@ -242,6 +251,7 @@ impl FlagSummary {
                 &self.any_press_nodes,
                 &self.modal_nodes,
                 &self.portal_roots,
+                &self.el_data_nodes,
             ]
             .into_iter()
             .map(|v| v.capacity() * size_of::<usize>())
@@ -459,6 +469,23 @@ pub(super) fn classify_node_flags(
         bits |= F_PAINT_ORDER;
     }
     bits
+}
+
+impl RuntimeCore {
+    /// Returns `true` when the commit's sparse `FlagSummary` already proves no mounted node in
+    /// `0..present_len` carries `El::data`, letting [`RuntimeCore::picked`] skip its ancestor
+    /// walk in O(1) without touching `PickGrid` or walking `Node::cold`.
+    #[inline]
+    pub(in crate::runtime) fn knows_no_el_data(&self) -> bool {
+        let present_len = self.commit.memo.present_len.min(self.tree.nodes.len());
+        let summary = &self.commit.apply_scratch.prev_summary;
+        summary.matches(
+            self.tree.nodes_gen(),
+            present_len,
+            self.tree.nodes.len(),
+            self.tree.nodes.as_ptr() as usize,
+        ) && summary.flags.el_data_nodes.is_empty()
+    }
 }
 
 pub(super) fn propagate_secure_flags(nodes: &mut [Node], preorder: bool) {

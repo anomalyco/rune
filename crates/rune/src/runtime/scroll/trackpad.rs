@@ -460,6 +460,7 @@ impl RuntimeCore {
                         st.coast_decel[0] = 0.0;
                         if st.x.offset >= 0.0 && st.x.offset <= st.x.max {
                             st.coast_elastic[0] = false;
+                            st.coast_keep_reduced[0] = false;
                             settled = true;
                         }
                     } else if st.fling_snap[0] {
@@ -474,6 +475,7 @@ impl RuntimeCore {
                         st.coast_decel[1] = 0.0;
                         if st.offset >= 0.0 && st.offset <= st.max {
                             st.coast_elastic[1] = false;
+                            st.coast_keep_reduced[1] = false;
                             settled = true;
                         }
                     } else if st.fling_snap[1] {
@@ -511,9 +513,7 @@ impl RuntimeCore {
                         st.offset = st.offset.clamp(0.0, st.max);
                         st.halt();
                     }
-                    st.coast_elastic[axis] = false;
-                    st.coast_decel[axis] = 0.0;
-                    st.fling_snap[axis] = false;
+                    st.clear_fling_axis(axis);
                     interrupted = true;
                 }
                 if interrupted {

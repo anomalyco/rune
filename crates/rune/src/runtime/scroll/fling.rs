@@ -180,10 +180,11 @@ impl RuntimeCore {
         flings: Vec<(String, [f32; 2], crate::el::ScrollFling)>,
         snaps: bool,
     ) {
-        let instant = snaps || self.reduced_motion || self.settled;
         let track_hand = self.tracks_hand_scroll_hover();
         let now = self.now_clock();
         for (key, velocity, options) in flings {
+            let keep_reduced = options.keeps_under_reduced_motion();
+            let instant = snaps || (self.reduced_motion && !keep_reduced) || self.settled;
             let curve = match options.constant_deceleration() {
                 None => FlingCurve::Touch,
                 Some(a) if a.is_finite() && a > 0.0 => FlingCurve::Constant(a),
@@ -218,9 +219,7 @@ impl RuntimeCore {
                     }
                     if let Some(st) = self.scroll.scrolls.get_mut(&id) {
                         let axis = if h { 0 } else { 1 };
-                        st.coast_elastic[axis] = false;
-                        st.coast_decel[axis] = 0.0;
-                        st.fling_snap[axis] = false;
+                        st.clear_fling_axis(axis);
                         if h {
                             let before = st.x.offset;
                             st.x.offset = st.x.offset.clamp(0.0, st.x.max);
@@ -324,9 +323,7 @@ impl RuntimeCore {
                     && ((off <= 0.0 && offset_vel < 0.0) || (off >= max && offset_vel > 0.0));
                 if at_wall {
                     if let Some(st) = self.scroll.scrolls.get_mut(&id) {
-                        st.coast_elastic[axis] = false;
-                        st.coast_decel[axis] = 0.0;
-                        st.fling_snap[axis] = false;
+                        st.clear_fling_axis(axis);
                         if h {
                             st.x.offset = st.x.offset.clamp(0.0, st.x.max);
                             st.x.motion = XMotion::Rest;
@@ -345,19 +342,21 @@ impl RuntimeCore {
                 };
                 let snapped = match curve {
                     FlingCurve::Constant(_) if decel > 0.0 => {
-                        self.start_snap_fling_with_decel(id, h, offset_vel, decel)
+                        self.start_snap_fling_with_decel(id, h, offset_vel, decel, keep_reduced)
                     }
                     _ => self.start_snap_fling_with_stop(
                         id,
                         h,
                         offset_vel,
                         scroll_touch::TOUCH_END_COAST_VEL,
+                        keep_reduced,
                     ),
                 };
                 if snapped {
                     if let Some(st) = self.scroll.scrolls.get_mut(&id) {
                         st.coast_elastic[axis] = false;
                         st.coast_decel[axis] = 0.0;
+                        st.coast_keep_reduced[axis] = false;
                         let gliding = if h {
                             matches!(st.x.motion, XMotion::Glide { snap: true, .. })
                         } else {
@@ -384,13 +383,12 @@ impl RuntimeCore {
                         }
                         st.coast_elastic[axis] = true;
                         st.coast_decel[axis] = if starts_coast { decel } else { 0.0 };
+                        st.coast_keep_reduced[axis] = keep_reduced;
                         st.fling_snap[axis] = false;
                     }
                     any_started = true;
                 } else if let Some(st) = self.scroll.scrolls.get_mut(&id) {
-                    st.coast_elastic[axis] = false;
-                    st.coast_decel[axis] = 0.0;
-                    st.fling_snap[axis] = false;
+                    st.clear_fling_axis(axis);
                     if h {
                         st.x.motion = XMotion::Rest;
                     } else {

@@ -108,6 +108,7 @@ where
 {
     pub(crate) store: &'s mut LayoutStore,
     pub(crate) measure_leaf: F,
+    pub(crate) leaf_parent_independent: bool,
     pub(crate) in_whole_rows_col: bool,
     pub(crate) keep_grid_info: bool,
     pub(crate) container_ctx: Option<ContainerCtx>,
@@ -426,11 +427,18 @@ where
         let idx = u64::from(node_id) as usize;
         let store = &mut *self.store;
         let slot = &mut store.slots[idx];
-        // Custom leaf measurers receive the full `LayoutInput` (including `parent_size.height`),
-        // so only container slots (handled by built-in Taffy algorithms) may ignore `parent_size.height`.
-        let ignore_parent_h = slot.child_len() != 0 && slot.style.ignores_parent_height();
-        slot.cache
-            .get_with_parent_h(slot.cache_overflow, &store.cache_overflows, input, ignore_parent_h)
+        // Custom leaf measurers receive the full `LayoutInput` (including `parent_size`), so
+        // leaf slots only mask parent axes when the caller opts in via `leaf_parent_independent`.
+        let allow_mask = slot.child_len() != 0 || self.leaf_parent_independent;
+        let ignore_parent_w = allow_mask && slot.style.ignores_parent_width();
+        let ignore_parent_h = allow_mask && slot.style.ignores_parent_height();
+        slot.cache.get_masked(
+            slot.cache_overflow,
+            &store.cache_overflows,
+            input,
+            ignore_parent_w,
+            ignore_parent_h,
+        )
     }
 
     #[inline(always)]
@@ -438,8 +446,17 @@ where
         let idx = u64::from(node_id) as usize;
         let store = &mut *self.store;
         let slot = &mut store.slots[idx];
-        slot.cache
-            .store(&mut slot.cache_overflow, &mut store.cache_overflows, input, layout_output);
+        let allow_mask = slot.child_len() != 0 || self.leaf_parent_independent;
+        let ignore_parent_w = allow_mask && slot.style.ignores_parent_width();
+        let ignore_parent_h = allow_mask && slot.style.ignores_parent_height();
+        slot.cache.store_masked(
+            &mut slot.cache_overflow,
+            &mut store.cache_overflows,
+            input,
+            layout_output,
+            ignore_parent_w,
+            ignore_parent_h,
+        );
     }
 
     #[inline(always)]

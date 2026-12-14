@@ -4,7 +4,13 @@
 use super::{Backing, IMAGE_ATLAS_MAX_BYTES, IMAGE_ATLAS_MAX_PAGES, IMAGE_ATLAS_SIZE, ImageAtlas, ImagePage};
 
 impl ImageAtlas {
-    pub(super) fn try_allocate_within(&mut self, w: u32, h: u32, max_pages: usize, reclaim_stale: bool) -> Option<(usize, u32, u32)> {
+    pub(super) fn try_allocate_within(
+        &mut self,
+        w: u32,
+        h: u32,
+        max_pages: usize,
+        reclaim_stale: bool,
+    ) -> Option<(usize, u32, u32, bool)> {
         let retain_cpu = self.backing == Backing::Cpu;
         let limit = max_pages.min(self.pages.len());
         for i in 0..limit {
@@ -13,9 +19,9 @@ impl ImageAtlas {
                 if retain_cpu { self.has_cpu_page_data = true; }
                 self.budget_pages_dirty = true;
             }
-            if let Some((x, y)) = self.pages[i].allocate(w, h) {
+            if let Some((x, y, disjoint)) = self.pages[i].allocate(w, h) {
                 self.mark_page_dirty(i);
-                return Some((i, x, y));
+                return Some((i, x, y, disjoint));
             }
         }
         let is_shelf_req = w <= IMAGE_ATLAS_SIZE && h <= IMAGE_ATLAS_SIZE;
@@ -28,12 +34,12 @@ impl ImageAtlas {
             self.slots.drop_page(&mut self.pages, i);
             let page = &mut self.pages[i];
             page.reset_shelves();
-            let (x, y) = page.allocate(w, h).unwrap();
+            let (x, y, disjoint) = page.allocate(w, h).unwrap();
             self.rebuild_budget_indices();
             self.dirty_whole = true;
             self.mark_page_dirty(i);
             Self::notify_gpu_only_reloads(reloads);
-            return Some((i, x, y));
+            return Some((i, x, y, disjoint));
         }
         if !reclaim_stale { return None; }
         // At or past the atlas bound: reclaim idle pages or stale unshown slots on shelf pages.
@@ -48,12 +54,12 @@ impl ImageAtlas {
             self.collect_page_gpu_only_reloads(i, false, &mut reloads);
             self.slots.drop_page(&mut self.pages, i);
             self.pages[i] = ImagePage::new(w, h, retain_cpu);
-            let (x, y) = self.pages[i].allocate(w, h).unwrap();
+            let (x, y, disjoint) = self.pages[i].allocate(w, h).unwrap();
             self.rebuild_budget_indices();
             self.dirty_whole = true;
             self.mark_page_dirty(i);
             Self::notify_gpu_only_reloads(reloads);
-            return Some((i, x, y));
+            return Some((i, x, y, disjoint));
         }
         if !is_shelf_req { return None; }
         let (pinned, stale) = self.slots.page_stats(&self.pages, limit);
@@ -71,10 +77,10 @@ impl ImageAtlas {
                 if let Some(s) = self.remove_indexed_slot(&key) {
                     Self::collect_gpu_only_reload(&s, &mut reloads);
                     self.pages[s.page].free_rect(s.x, s.y, s.w);
-                    if let Some((x, y)) = self.pages[s.page].allocate(w, h) {
+                    if let Some((x, y, disjoint)) = self.pages[s.page].allocate(w, h) {
                         self.mark_page_dirty(s.page);
                         Self::notify_gpu_only_reloads(reloads);
-                        return Some((s.page, x, y));
+                        return Some((s.page, x, y, disjoint));
                     }
                 }
             }
@@ -83,7 +89,7 @@ impl ImageAtlas {
         None
     }
 
-    pub(super) fn allocate(&mut self, w: u32, h: u32) -> (usize, u32, u32) {
+    pub(super) fn allocate(&mut self, w: u32, h: u32) -> (usize, u32, u32, bool) {
         let need_bytes = ImagePage::initial_bytes(w, h);
         let reclaim = self.pages.len() >= IMAGE_ATLAS_MAX_PAGES
             || self.total_bytes().saturating_add(need_bytes) > IMAGE_ATLAS_MAX_BYTES;
@@ -92,7 +98,7 @@ impl ImageAtlas {
         }
         let retain_cpu = self.backing == Backing::Cpu;
         let mut page = ImagePage::new(w, h, retain_cpu);
-        let (x, y) = page.allocate(w, h).unwrap();
+        let (x, y, disjoint) = page.allocate(w, h).unwrap();
         if retain_cpu {
             self.has_cpu_page_data = true;
         }
@@ -100,7 +106,7 @@ impl ImageAtlas {
         self.pages.push(page);
         let idx = self.pages.len() - 1;
         self.mark_page_dirty(idx);
-        (idx, x, y)
+        (idx, x, y, disjoint)
     }
 
     fn page_pinned(&self, page: usize) -> bool {

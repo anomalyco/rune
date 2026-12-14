@@ -18,35 +18,105 @@ const FAST_DIFF_MAX: usize = MANY - 1;
 const FAST_STACK_MAX: usize = 16;
 /// Maximum qualifying opaque `Kind::Rect` candidates scanned per contiguous diff run.
 const MAX_RUN_CANDIDATES: usize = 16;
-/// Early mismatch sample size at which `try_same_len_fast_diff` checks for a uniform rigid shift
-/// on `> MANY` slices so scroll frames bail after 64 probes instead of scanning 1,023 instances.
+/// Early mismatch sample size at which `try_same_len_fast_diff` checks for a uniform or
+/// bimodal rigid shift on `> MANY` slices so scroll and split-pane slide frames bail after 64
+/// probes instead of scanning 1,023 instances.
 const SCROLL_EARLY_BAIL: usize = 64;
 
-/// Returns `true` when at least three-quarters of the sampled mismatched indices share one
-/// non-zero axis-aligned integer translation `(dx, dy)` on a `> MANY` slice.
-fn looks_like_uniform_scroll(old: &[Instance], new: &[Instance], diffs: &[usize]) -> bool {
-    let mut tally = [(0i32, 0i32, 0usize); 4];
+/// Outcome of [`try_same_len_fast_diff`].
+pub(super) enum FastDiffOutcome {
+    /// Exact partial-damage result computed without touching `Scratch::counts`.
+    Done(InlineArea, usize),
+    /// `> MANY` slice whose sampled mismatches translate rigidly across one or more deltas AND
+    /// whose complete-`old` Bloom prefilter proves `new` contains `> MANY` unmatched additions
+    /// without populating `Scratch::counts`.
+    BulkShifted,
+    /// Delegate to the general streaming multiset diff.
+    DelegateGeneral,
+}
+
+/// Returns `true` when at least three-quarters of the sampled mismatched indices translate `rect`
+/// by one or more non-zero finite axis-aligned or 2D deltas while preserving instance identity
+/// fields (`rect[2..4]`, `params`, `uv`, `fill`) — covering both uniform scrolls and bimodal
+/// split-velocity side-panel slides while leaving arbitrary disjoint pane swaps on the general path.
+fn looks_like_bulk_shift(old: &[Instance], new: &[Instance], diffs: &[usize]) -> bool {
+    let mut tally = [(0u32, 0u32, 0usize); 4];
     let threshold = (diffs.len() * 3) / 4;
+    let mut shifted_total = 0usize;
     for &i in diffs {
-        let (dx, dy) = (new[i].rect[0] - old[i].rect[0], new[i].rect[1] - old[i].rect[1]);
-        if (dx == 0.0) == (dy == 0.0)
-            || dx.fract() != 0.0
-            || dy.fract() != 0.0
+        let (o, n) = (&old[i], &new[i]);
+        let (dx, dy) = (n.rect[0] - o.rect[0], n.rect[1] - o.rect[1]);
+        if (dx == 0.0 && dy == 0.0)
             || !dx.is_finite()
             || !dy.is_finite()
+            || o.rect[2] != n.rect[2]
+            || o.rect[3] != n.rect[3]
+            || o.params != n.params
+            || o.uv != n.uv
+            || o.fill != n.fill
         {
             continue;
         }
-        let (idx, idy) = (dx as i32, dy as i32);
+        let bx = if dx == 0.0 { 0.0f32.to_bits() } else { dx.to_bits() };
+        let by = if dy == 0.0 { 0.0f32.to_bits() } else { dy.to_bits() };
         for slot in &mut tally {
-            if slot.2 == 0 || (slot.0 == idx && slot.1 == idy) {
-                slot.0 = idx;
-                slot.1 = idy;
+            if slot.2 == 0 || (slot.0 == bx && slot.1 == by) {
+                slot.0 = bx;
+                slot.1 = by;
                 slot.2 += 1;
-                if slot.2 >= threshold {
+                shifted_total += 1;
+                if shifted_total >= threshold {
                     return true;
                 }
                 break;
+            }
+        }
+    }
+    false
+}
+
+/// Zero-allocation stack Bloom prefilter proof that `changed_general` is mathematically guaranteed
+/// to exceed `MANY` net additions on equal-length trimmed slices (`old.len() == new.len()`).
+///
+/// Inserts **every** element of `old` into a 65,536-bit stack Bloom filter (`[u64; 1024]`, 8 KiB,
+/// `k = 2` hashes) before probing `new`. Because a Bloom filter has zero false negatives against
+/// the complete `old` multiset, any `inst` in `new` that misses either bit is 100% guaranteed not
+/// to appear *anywhere* in `old`, so it is a genuine unmatched addition regardless of element
+/// ordering or duplicates (for example `A×1025, B×1024 -> B×1024, A, C, A×1023` records only `1`
+/// miss for `C` and stays on the exact general path). Once `misses > MANY`, `changed_general` is
+/// mathematically guaranteed to overflow `max_added = MANY` and return
+/// `middle_union_with_occlude(..., Area::Many)` without allocating `Scratch::counts`.
+fn proves_many_added_bloom(old: &[Instance], new: &[Instance]) -> bool {
+    const WORDS: usize = 1024; // 65,536 bits = 8 KiB on the stack
+    const BIT_MASK: usize = WORDS * 64 - 1;
+    const MAX_BLOOM_OLD: usize = 32_768;
+    #[inline]
+    fn mix(h: u64) -> (usize, usize) {
+        let mut x = h ^ (h >> 33);
+        x = x.wrapping_mul(0xff51_afd7_ed55_8ccd);
+        x ^= x >> 33;
+        x = x.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+        x ^= x >> 33;
+        ((x as usize) & BIT_MASK, ((x >> 16) as usize) & BIT_MASK)
+    }
+    if old.len() <= MANY || new.len() <= MANY || old.len() > MAX_BLOOM_OLD {
+        return false;
+    }
+    let mut bits = [0u64; WORDS];
+    for inst in old {
+        let (b0, b1) = mix(hash(inst));
+        bits[b0 >> 6] |= 1u64 << (b0 & 63);
+        bits[b1 >> 6] |= 1u64 << (b1 & 63);
+    }
+    let mut misses = 0usize;
+    for inst in new {
+        let (b0, b1) = mix(hash(inst));
+        if (bits[b0 >> 6] & (1u64 << (b0 & 63))) == 0
+            || (bits[b1 >> 6] & (1u64 << (b1 & 63))) == 0
+        {
+            misses += 1;
+            if misses > MANY {
+                return true;
             }
         }
     }
@@ -188,7 +258,9 @@ fn has_enclosing_or_middle_spatial_layer(old_prefix: &[Instance], old: &[Instanc
 /// chunks avoids hashing and probing `~2N` instances when two distant elements animate (e.g. a
 /// sidebar spinner and a composer caret).
 ///
-/// Returns `None` (delegating cleanly to the general multiset diff) whenever:
+/// Returns [`FastDiffOutcome::BulkShifted`] when a `> MANY` slice's sampled mismatches are a
+/// uniform or bimodal rigid translation whose net additions are proven to exceed `MANY` without
+/// allocating `Scratch::counts`, or [`FastDiffOutcome::DelegateGeneral`] whenever:
 /// - mismatched indices reach `FAST_DIFF_MAX`,
 /// - any mismatched entry is `Kind::Layer` or `Kind::LayerEnd` (which can alter enclosing layer
 ///   stacks or require full-scope expansion),
@@ -203,7 +275,7 @@ pub(super) fn try_same_len_fast_diff(
     size: (u32, u32),
     s: &mut Scratch,
     most_pct: u32,
-) -> Option<(InlineArea, usize)> {
+) -> FastDiffOutcome {
     debug_assert_eq!(old.len(), new.len());
     s.diffs.clear();
     let mut offset = 0usize;
@@ -216,19 +288,23 @@ pub(super) fn try_same_len_fast_diff(
         for i in offset..chunk_end {
             if bytemuck::bytes_of(&old[i]) != bytemuck::bytes_of(&new[i]) {
                 if s.diffs.len() >= FAST_DIFF_MAX {
-                    return None;
+                    return FastDiffOutcome::DelegateGeneral;
                 }
                 if matches!(old[i].kind(), Some(Kind::Layer | Kind::LayerEnd))
                     || matches!(new[i].kind(), Some(Kind::Layer | Kind::LayerEnd))
                 {
-                    return None;
+                    return FastDiffOutcome::DelegateGeneral;
                 }
                 s.diffs.push(i);
                 if s.diffs.len() == SCROLL_EARLY_BAIL
                     && old.len() > MANY
-                    && looks_like_uniform_scroll(old, new, &s.diffs)
+                    && looks_like_bulk_shift(old, new, &s.diffs)
                 {
-                    return None;
+                    return if proves_many_added_bloom(old, new) {
+                        FastDiffOutcome::BulkShifted
+                    } else {
+                        FastDiffOutcome::DelegateGeneral
+                    };
                 }
             }
         }
@@ -236,10 +312,10 @@ pub(super) fn try_same_len_fast_diff(
     }
     let m = s.diffs.len();
     if m == 0 {
-        return Some((InlineArea::Rects(RectList::new()), 0));
+        return FastDiffOutcome::Done(InlineArea::Rects(RectList::new()), 0);
     }
     if has_enclosing_or_middle_spatial_layer(old_prefix, old) {
-        return None;
+        return FastDiffOutcome::DelegateGeneral;
     }
     s.each.clear();
     s.sym_holes.clear();
@@ -263,7 +339,7 @@ pub(super) fn try_same_len_fast_diff(
                 let old_c = old_h[..m].iter().filter(|&&x| x == h).count();
                 let new_c = new_h[..m].iter().filter(|&&x| x == h).count();
                 if old_c == new_c {
-                    return None;
+                    return FastDiffOutcome::DelegateGeneral;
                 }
             }
         }
@@ -362,7 +438,7 @@ pub(super) fn try_same_len_fast_diff(
                 let n_start = ni;
                 while ni < m && s.fast_new[ni].0 == next_h { ni += 1; }
                 if oi - o_start == ni - n_start {
-                    return None;
+                    return FastDiffOutcome::DelegateGeneral;
                 }
             }
         }
@@ -441,5 +517,5 @@ pub(super) fn try_same_len_fast_diff(
     } else {
         finalize_with_holes_inline(&mut s.each, &s.sym_holes, size)
     };
-    Some((area, used))
+    FastDiffOutcome::Done(area, used)
 }
