@@ -274,6 +274,44 @@ fn tx_fling_with_2d_scroll_xy_diagonal_travels_straight_line_and_stops_simultane
     assert_eq!(st.coast_elastic, [false, false]);
     assert_eq!(st.coast_decel, [0.0, 0.0]);
 
+    // Non-Pythagorean diagonal [-560, -330] @ 1500 pt/s^2 must still stop on the exact same
+    // 60 Hz frame with zero per-axis float rounding skew.
+    rt.update(|_, tx| tx.scroll_to_instant("board", 0.0, 0.0));
+    rt.frame(0.0);
+    rt.update(|_, tx| {
+        tx.fling_with("board", [-560.0, -330.0], ScrollFling::deceleration(1500.0));
+    });
+    assert!(rt.frame(0.0));
+    let mut stop_x_skew = None;
+    let mut stop_y_skew = None;
+    let mut max_err_skew = 0.0_f64;
+    let speed_skew = 560.0_f64.hypot(330.0);
+    for frame in 1..=120 {
+        let active = rt.frame(DT);
+        let st = scroll_state(&rt, "board");
+        let perp_err = (st.x.offset * 330.0 - st.offset * 560.0).abs() / speed_skew;
+        max_err_skew = max_err_skew.max(perp_err);
+        if stop_x_skew.is_none() && st.x.coast() == 0.0 && !st.coast_elastic[0] {
+            stop_x_skew = Some(frame);
+        }
+        if stop_y_skew.is_none() && st.coast() == 0.0 && !st.coast_elastic[1] {
+            stop_y_skew = Some(frame);
+        }
+        if !active {
+            break;
+        }
+    }
+    assert!(stop_x_skew.is_some(), "[-560, -330] X must settle");
+    assert_eq!(
+        stop_x_skew, stop_y_skew,
+        "[-560, -330] @ 1500 pt/s^2 must stop simultaneously on both axes (x={stop_x_skew:?}, y={stop_y_skew:?})"
+    );
+    assert!(max_err_skew < 1e-3, "[-560, -330] drifted from straight line: {max_err_skew:.6} pt");
+    let st_skew = scroll_state(&rt, "board");
+    let exp_dist_skew = speed_skew * speed_skew / 3000.0;
+    assert!((st_skew.x.offset - exp_dist_skew * (560.0 / speed_skew)).abs() < 1e-2);
+    assert!((st_skew.offset - exp_dist_skew * (330.0 / speed_skew)).abs() < 1e-2);
+
     // Axis-aligned fling on 2D scroll_xy reduces to full deceleration `a` on that axis.
     rt.update(|_, tx| tx.scroll_to_instant("board", 0.0, 0.0));
     rt.frame(0.0);
@@ -490,20 +528,33 @@ fn reduced_motion_tx_instant_and_invalid_deceleration_fallbacks() {
         assert_eq!(st.coast_decel, [0.0, 0.0]);
     }
 
-    // Already overscrolled + invalid decel rebounds back to 0.0.
-    scroll_state_mut(&mut rt, "list").offset = -30.0;
+    // Genuinely overscrolled + invalid decel preserves overscroll and rebounds back to 0.0.
+    rt.update(|_, tx| tx.scroll_to_instant("list", 0.0, 0.0));
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.fling_with("list", [0.0, 1500.0], ScrollFling::deceleration(1500.0)));
+    for _ in 0..3 {
+        assert!(rt.frame(DT));
+    }
+    let overscrolled_y = scroll_state(&rt, "list").offset;
+    assert!(overscrolled_y < -5.0, "expected genuine elastic overscroll, got {overscrolled_y:.2}");
     rt.update(|_, tx| tx.fling_with("list", [0.0, 900.0], ScrollFling::deceleration(f32::NAN)));
-    assert!(rt.frame(0.0));
+    assert!(rt.frame(0.0), "overscrolled viewport with invalid decel must keep rebounding");
+    assert!(
+        scroll_state(&rt, "list").offset < -5.0,
+        "invalid decel must preserve existing overscroll for rebound instead of clamping"
+    );
     assert_eq!(scroll_state(&rt, "list").coast(), 0.0);
     assert_eq!(scroll_state(&rt, "list").coast_elastic, [false, true]);
     assert_eq!(scroll_state(&rt, "list").coast_decel, [0.0, 0.0]);
     settle(&mut rt, 300);
     assert_eq!(scroll_state(&rt, "list").offset, 0.0);
     assert_eq!(scroll_state(&rt, "list").coast_elastic, [false, false]);
+    assert_eq!(scroll_state(&rt, "list").coast_decel, [0.0, 0.0]);
 }
 
 #[test]
 fn scroll_fling_preserves_el_and_tx_size_budgets() {
+    #[cfg(target_pointer_width = "64")]
     assert_eq!(std::mem::size_of::<El>(), 160, "El must remain 160 bytes");
     assert!(
         std::mem::size_of::<Tx>() <= 400,

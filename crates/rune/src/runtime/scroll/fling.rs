@@ -27,11 +27,63 @@ enum FlingCurve {
     StopOnly,
 }
 
+/// Braking law for one axis of an elastic `Tx::fling` / `Tx::fling_with` coast.
+#[derive(Clone, Copy)]
+pub(in crate::runtime) enum CoastBrake {
+    Touch,
+    Linear { decel: f32, shared_t_stop: Option<f64> },
+}
+
+impl CoastBrake {
+    #[inline]
+    pub(in crate::runtime) fn from_decel(decel: f32, shared_t_stop: Option<f64>) -> Self {
+        if decel.is_finite() && decel > 0.0 {
+            Self::Linear { decel, shared_t_stop }
+        } else {
+            Self::Touch
+        }
+    }
+}
+
+/// Shared remaining stop time (seconds) for a 2D `scroll_xy` linear-deceleration coast when both
+/// axes are actively moving in-bounds, so both axes step with the identical velocity decay ratio
+/// and reach `v == 0.0` on the exact same frame despite `f32` rounding.
+#[inline]
+pub(in crate::runtime) fn shared_linear_t_stop(
+    st: &ScrollState,
+    axes: crate::el::ScrollAxes,
+) -> Option<f64> {
+    if !(axes.x() && axes.y() && st.coast_elastic[0] && st.coast_elastic[1]) {
+        return None;
+    }
+    let (dx, dy) = (st.coast_decel[0], st.coast_decel[1]);
+    let (vx, vy) = (st.x.coast(), st.coast());
+    if dx.is_finite()
+        && dx > 0.0
+        && dy.is_finite()
+        && dy > 0.0
+        && vx.is_finite()
+        && vx != 0.0
+        && vy.is_finite()
+        && vy != 0.0
+        && st.x.offset >= 0.0
+        && st.x.offset <= st.x.max
+        && st.offset >= 0.0
+        && st.offset <= st.max
+    {
+        let tx = f64::from(vx).abs() / f64::from(dx);
+        let ty = f64::from(vy).abs() / f64::from(dy);
+        Some(tx.max(ty))
+    } else {
+        None
+    }
+}
+
 /// Steps one axis of an elastic `Tx::fling` / `Tx::fling_with` coast
 /// (`coast_elastic[axis] == true`) by `dt` seconds, using either constant linear deceleration
-/// (`decel > 0.0` in `pt/s²`, exact finite-time rest at `v == 0.0`) or touch-parity exponential
-/// decay (`SCROLL_DECAY` with `TOUCH_END_COAST_VEL` stop cutoff), plus `scroll_touch::rebound`
-/// edge return.
+/// (`CoastBrake::Linear`, exact finite-time rest at `v == 0.0`) or touch-parity exponential decay
+/// (`SCROLL_DECAY` with `TOUCH_END_COAST_VEL` stop cutoff), plus `scroll_touch::rebound` edge
+/// return.
 ///
 /// Returns `(next_v, moving, source, moved)`.
 pub(in crate::runtime) fn step_elastic_coast(
@@ -41,12 +93,12 @@ pub(in crate::runtime) fn step_elastic_coast(
     dt: f32,
     allow_rubber: bool,
     instant: bool,
-    decel: f32,
+    brake: CoastBrake,
 ) -> (f32, bool, crate::ScrollSource, bool) {
     let before = *offset;
     let edge = before.clamp(0.0, max);
     let mut v = if v0.is_finite() { v0 } else { 0.0 };
-    let linear = decel.is_finite() && decel > 0.0;
+    let linear = matches!(brake, CoastBrake::Linear { .. });
     let source = if instant {
         *offset = edge;
         v = 0.0;
@@ -72,28 +124,30 @@ pub(in crate::runtime) fn step_elastic_coast(
             crate::ScrollSource::None
         }
     } else {
-        let (next, next_v) = if linear {
-            if v == 0.0 {
-                (before, 0.0)
-            } else {
-                let v64 = f64::from(v);
-                let a64 = f64::from(decel);
-                let dt64 = f64::from(dt.max(0.0));
-                let t_stop = v64.abs() / a64;
-                if dt64 >= t_stop {
-                    (before + 0.5 * v64 * t_stop, 0.0)
+        let (next, next_v) = match brake {
+            CoastBrake::Linear { decel, shared_t_stop } => {
+                if v == 0.0 {
+                    (before, 0.0)
                 } else {
-                    let sign = v64.signum();
-                    let delta = v64 * dt64 - 0.5 * sign * a64 * dt64 * dt64;
-                    let nv = (v64 - sign * a64 * dt64) as f32;
-                    let nv = if nv.signum() == v.signum() && nv != 0.0 { nv } else { 0.0 };
-                    (before + delta, nv)
+                    let v64 = f64::from(v);
+                    let dt64 = f64::from(dt.max(0.0));
+                    let t_stop = shared_t_stop.unwrap_or_else(|| v64.abs() / f64::from(decel));
+                    if dt64 >= t_stop {
+                        (before + 0.5 * v64 * t_stop, 0.0)
+                    } else {
+                        let rem = ((t_stop - dt64) / t_stop).max(0.0);
+                        let delta = 0.5 * v64 * (1.0 + rem) * dt64;
+                        let nv = (v64 * rem) as f32;
+                        let nv = if nv.signum() == v.signum() && nv != 0.0 { nv } else { 0.0 };
+                        (before + delta, nv)
+                    }
                 }
             }
-        } else {
-            let decay = (-SCROLL_DECAY * dt).exp();
-            let next = before + f64::from(v * (1.0 - decay) / SCROLL_DECAY);
-            (next, v * decay)
+            CoastBrake::Touch => {
+                let decay = (-SCROLL_DECAY * dt).exp();
+                let next = before + f64::from(v * (1.0 - decay) / SCROLL_DECAY);
+                (next, v * decay)
+            }
         };
         if !allow_rubber && (next < 0.0 || next > max) {
             *offset = next.clamp(0.0, max);
@@ -230,14 +284,32 @@ impl RuntimeCore {
                 }) else {
                     continue;
                 };
+                let allow_rubber = self.allows_rubber_band(id, h);
+                let prior_overscroll = allow_rubber
+                    .then(|| {
+                        self.scroll.scrolls.get(&id).and_then(|st| {
+                            let (off, max) =
+                                if h { (st.x.offset, st.x.max) } else { (st.offset, st.max) };
+                            (off < 0.0 || off > max).then_some(off)
+                        })
+                    })
+                    .flatten();
                 self.interrupt_scroll_coast(Some((id, h)));
+                if let Some(ov) = prior_overscroll
+                    && let Some(st) = self.scroll.scrolls.get_mut(&id)
+                {
+                    if h {
+                        st.x.offset = ov;
+                    } else {
+                        st.offset = ov;
+                    }
+                }
                 if !h {
                     self.cancel_glide_reveal_for(id);
                     if let Some(st) = self.scroll.scrolls.get_mut(&id) {
                         st.fold_slack();
                     }
                 }
-                let allow_rubber = self.allows_rubber_band(id, h);
                 let Some((off, max)) = self.scroll.scrolls.get(&id).map(|st| {
                     if h {
                         (st.x.offset, st.x.max)

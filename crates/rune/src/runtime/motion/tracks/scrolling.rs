@@ -242,8 +242,13 @@ impl RuntimeCore {
             }
             let id = self.tree.nodes[i].id;
             let axes = self.tree.nodes[i].scroll_axes;
+            let shared_t_stop = self
+                .scroll
+                .scrolls
+                .get(&id)
+                .and_then(|st| crate::runtime::scroll_fling::shared_linear_t_stop(st, axes));
             if axes.x() {
-                moving |= self.step_scroll_x(i, dt, catch_up);
+                moving |= self.step_scroll_x(i, dt, catch_up, shared_t_stop);
             }
             // A horizontal viewport doesn't move vertically, even with content taller than it.
             let overflow = if axes.y() {
@@ -348,7 +353,10 @@ impl RuntimeCore {
                         dt,
                         allow_rubber_y,
                         instant_y,
-                        st.coast_decel[1],
+                        crate::runtime::scroll_fling::CoastBrake::from_decel(
+                            st.coast_decel[1],
+                            shared_t_stop,
+                        ),
                     );
                 let _ = scroll_mode::step(
                     &mut st.mode,
