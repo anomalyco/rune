@@ -15,7 +15,7 @@ use super::windows::HostedWindow;
 
 impl HostedWindow {
     #[allow(clippy::too_many_arguments)]
-    #[cfg_attr(not(any(feature = "tooling", feature = "hot", debug_assertions, test)), allow(dead_code))]
+    #[cfg_attr(not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)), allow(dead_code))]
     pub(crate) fn from_shared_spec<S: 'static>(
         mut spec: SharedWindowSpec<S>,
         shared_state: Rc<SharedState<S>>,
@@ -163,7 +163,7 @@ impl HostedWindow {
             last_down: (0.0, 0.0),
             drag_target: None,
             quit_hook_ran: false,
-            #[cfg(all(not(target_arch = "wasm32"), any(feature = "devtools", debug_assertions, test)))]
+            #[cfg(all(not(target_arch = "wasm32"), any(feature = "devtools", all(debug_assertions, feature = "json"), test)))]
             inspect: Default::default(),
         }
     }

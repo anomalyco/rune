@@ -434,7 +434,7 @@ fn escaped_css_len(s: &str) -> usize {
 }
 
 /// Same as [`page`], plus the total number of elements emitted in the merged HTML body.
-#[cfg(any(feature = "tooling", feature = "devtools", debug_assertions, test))]
+#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
 pub(crate) fn page_with_count(widths: &[(f32, Vec<ExportNode>)]) -> (String, String, usize) {
     match page_with_limit(widths, None, 0, None, false) {
         Ok(res) => res,

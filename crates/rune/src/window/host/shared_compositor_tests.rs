@@ -694,11 +694,11 @@ fn drive_compositor_frame<S: 'static>(
             crate::frame::host_step::sync_effect_slices(renderer, rt);
             let paint = rt.paint_buffers_mut();
             renderer.prepare_ui(&gpu.device, &gpu.queue, paint.atlas, paint.instances, size);
-            if renderer.core.held_instances(rt.paint_count(), rt.instances.len()).is_some() {
+            if renderer.core.matches_prepared_ui_baseline(rt.paint_count(), rt.instances.len()) {
                 let clear = rt.clear_color_for([size.0 as f32, size.1 as f32]);
                 rt.frame.latch_default_ui_prepared(
                     renderer.core.prepare_seq(), size, clear, renderer.fade_stops(),
-                    renderer.srgb_blend(), rt.paint_count(), rt.instances.len(),
+                    renderer.srgb_blend(), rt.paint_count(), rt.paint_count(), rt.instances.len(),
                 );
             }
         }

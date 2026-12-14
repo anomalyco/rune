@@ -32,7 +32,7 @@ impl Windows {
             let mut on_displays = Vec::new();
             this.hosts = start_all(specs, |slot, spec| {
                 let traced = trace_window.as_deref() == Some(spec.key());
-                spec.start(this.args.clone(), Start { proxy: this.proxy.clone(), slot, gpu: this.gpu.clone(), wayland, traced, dynamic: false, #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))] inspect_socket: this.inspect.is_some(), overlays: &mut overlays, on_display_close: &mut on_display_close, on_displays: &mut on_displays, #[cfg(all(debug_assertions, not(target_os = "android")))] dev_states: &mut pending_dev_states })
+                spec.start(this.args.clone(), Start { proxy: this.proxy.clone(), slot, gpu: this.gpu.clone(), wayland, traced, dynamic: false, #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))] inspect_socket: this.inspect.is_some(), overlays: &mut overlays, on_display_close: &mut on_display_close, on_displays: &mut on_displays, #[cfg(all(debug_assertions, not(target_os = "android")))] dev_states: &mut pending_dev_states })
             }, |host| host.resumed(event_loop));
             for (slot, host) in this.hosts.iter().enumerate() {
                 if host.is_some() {
@@ -189,7 +189,7 @@ impl Windows {
                 this.memory_warning(event_loop);
                 this.cleanup(event_loop);
             }
-            #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+            #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
             if !event_loop.exiting()
                 && let Some(inspect) = this.inspect.as_mut()
             {
@@ -248,9 +248,9 @@ impl Windows {
             this.apply_wayland_wake(event_loop, effects);
             // Layer surfaces have no redraw events: keep turning while one animates (its vsync
             // paces the loop). Hosts whose only motion is an ambient loop sleep until its next step.
-            #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+            #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
             let inspect_deadline = this.inspect.as_ref().and_then(|i| i.next_deadline());
-            #[cfg(not(any(feature = "tooling", feature = "hot", debug_assertions, test)))]
+            #[cfg(not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)))]
             let inspect_deadline = None;
             let deadline = this
                 .hosts
@@ -344,7 +344,7 @@ impl Windows {
                 bridge.shutdown();
             }
         }
-        #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+        #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
         if let Some(inspect) = self.inspect.as_mut() {
             inspect.shutdown_with_hosts(&mut self.hosts);
         }

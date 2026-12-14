@@ -19,6 +19,20 @@ use super::{
 use crate::layout::shaper_gauge;
 use crate::{Ink, Layout, TextStyle, TextSystem, shape_key};
 
+/// Maximum commits a steady-state [`TextSystem::touch_kept_layouts`] scan may be deferred before
+/// running a full pass.
+const KEPT_TOUCH_DEFER_MAX_COMMITS: u32 = 16;
+
+#[cfg(test)]
+thread_local! {
+    static KEPT_TOUCH_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn take_kept_touch_scans() -> usize {
+    KEPT_TOUCH_SCANS.with(|c| c.replace(0))
+}
+
 /// Trimming policy for [`TextSystem::trim_caches`].
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TrimMode {
@@ -74,12 +88,12 @@ impl TextSystem {
         self.last_diff = None;
         self.line_scan = None;
         if !self.superseded.is_empty() {
+            self.flush_pending_kept_touch();
             const SUPERSEDED_DIRECT_LIMIT: usize = 512;
             let gone = &self.superseded;
             if self.layouts.len() > 0 {
                 let mut used_direct = false;
-                if gone.len() <= SUPERSEDED_DIRECT_LIMIT
-                    && self.shapes.is_exact(self.layouts.len())
+                if gone.len() <= SUPERSEDED_DIRECT_LIMIT && self.shapes.is_exact(self.layouts.len())
                 {
                     let mut desynced = false;
                     let mut evicted = false;
@@ -141,6 +155,19 @@ impl TextSystem {
                 );
             }
             self.superseded.clear();
+        }
+        if self.shapes.has_pending_kept_touch()
+            && (self.layouts.has_probationary()
+                || self.paragraphs.has_probationary()
+                || self
+                    .layouts
+                    .heap_bytes()
+                    .saturating_add(self.paragraphs.heap_bytes())
+                    > STALE_BYTES
+                || self.elisions.len() > 0
+                || self.runs.len() > 0)
+        {
+            self.flush_pending_kept_touch();
         }
         evict_shared_slru(
             &mut self.layouts,
@@ -228,6 +255,7 @@ impl TextSystem {
     }
 
     fn trim_caches(&mut self, mode: TrimMode) -> bool {
+        self.flush_pending_kept_touch();
         fn shrink_map<K: Eq + std::hash::Hash, V, S: std::hash::BuildHasher>(
             m: &mut std::collections::HashMap<K, V, S>,
             floor: usize,
@@ -301,12 +329,7 @@ impl TextSystem {
                                 false,
                             )
                         } else {
-                            (
-                                STALE_BYTES,
-                                STALE_ELISION_BYTES,
-                                STALE_RUN_BYTES,
-                                true,
-                            )
+                            (STALE_BYTES, STALE_ELISION_BYTES, STALE_RUN_BYTES, true)
                         };
                     self.last_paragraphs = None;
                     evict_shared_slru(
@@ -327,13 +350,9 @@ impl TextSystem {
                         TRIM_MAX_AGE_COMMITS,
                         |e| e.used == g || Rc::strong_count(&e.value.layout) > 1,
                     );
-                    evict_stale_to(
-                        &mut self.runs,
-                        g,
-                        run_budget,
-                        TRIM_MAX_AGE_COMMITS,
-                        |e| e.used == g || Rc::strong_count(&e.value) > 1,
-                    );
+                    evict_stale_to(&mut self.runs, g, run_budget, TRIM_MAX_AGE_COMMITS, |e| {
+                        e.used == g || Rc::strong_count(&e.value) > 1
+                    });
                 }
                 #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
                 TrimMode::ActiveSoft | TrimMode::ColdTrim => {
@@ -478,6 +497,7 @@ impl TextSystem {
             crate::fonts::system_fonts::blobs::trim_idle();
         }
         self.sync_fonts_gauge();
+        self.shapes.reset_kept_touch();
         if trim_measurer {
             crate::measure::rest();
         }
@@ -584,6 +604,31 @@ impl TextSystem {
         layout
     }
 
+    fn run_kept_touch(&mut self, g: u32, deferred_since: Option<u32>) {
+        #[cfg(test)]
+        KEPT_TOUCH_SCANS.with(|c| c.set(c.get() + 1));
+        let in_window = |used: u32| -> bool {
+            deferred_since
+                .is_some_and(|last_gen| used.wrapping_sub(last_gen) < g.wrapping_sub(last_gen))
+        };
+        self.layouts
+            .touch_where(g, |v, used| in_window(used) || Rc::strong_count(v) > 1);
+        self.paragraphs
+            .touch_where(g, |v, used| in_window(used) || Rc::strong_count(v) > 1);
+        self.elisions.touch_where(g, |v, used| {
+            in_window(used) || Rc::strong_count(&v.layout) > 1
+        });
+        self.runs
+            .touch_where(g, |v, used| in_window(used) || Rc::strong_count(v) > 1);
+        self.shapes.mark_kept_touch_fresh(g);
+    }
+
+    fn flush_pending_kept_touch(&mut self) {
+        if let Some((last_gen, pending_g)) = self.shapes.take_pending_kept_touch() {
+            self.run_kept_touch(pending_g, Some(last_gen));
+        }
+    }
+
     /// Refreshes `used` to the current commit generation for cached layouts, paragraphs, and
     /// elisions still held by mounted nodes (`Rc::strong_count > 1`) when a commit fast-pathed
     /// reused text nodes past [`Self::layout_text`]. Keeps those entries live across
@@ -591,11 +636,22 @@ impl TextSystem {
     #[doc(hidden)]
     pub fn touch_kept_layouts(&mut self) {
         let g = self.generation;
-        self.layouts.touch_where(g, |v| Rc::strong_count(v) > 1);
-        self.paragraphs.touch_where(g, |v| Rc::strong_count(v) > 1);
-        self.elisions
-            .touch_where(g, |v| Rc::strong_count(&v.layout) > 1);
-        self.runs.touch_where(g, |v| Rc::strong_count(v) > 1);
+        if !self.layouts.has_probationary()
+            && !self.paragraphs.has_probationary()
+            && self.elisions.len() == 0
+            && self.runs.len() == 0
+            && self
+                .layouts
+                .heap_bytes()
+                .saturating_add(self.paragraphs.heap_bytes())
+                <= (STALE_BYTES * 3) / 4
+            && self
+                .shapes
+                .try_defer_kept_touch(g, KEPT_TOUCH_DEFER_MAX_COMMITS)
+        {
+            return;
+        }
+        self.run_kept_touch(g, None);
     }
 
     #[doc(hidden)]

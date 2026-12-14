@@ -179,7 +179,7 @@ impl Presenter {
 
     /// Dismisses any in-flight native file dialog future (and macOS sheet) after the runtime's
     /// pending dialog has already been resolved synthetically (for example via `--inspect-socket`).
-    #[cfg_attr(not(any(feature = "tooling", feature = "hot", debug_assertions, test)), allow(dead_code))]
+    #[cfg_attr(not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)), allow(dead_code))]
     pub(crate) fn dismiss(&mut self) {
         self.stop();
     }

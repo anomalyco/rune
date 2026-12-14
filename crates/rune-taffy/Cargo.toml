@@ -18,8 +18,8 @@ taffy = { workspace = true, features = ["std", "flexbox", "grid", "block_layout"
 [dev-dependencies]
 taffy = { workspace = true, features = ["taffy_tree"] }
 
-[target.'cfg(any(windows, target_os = "macos", target_os = "linux"))'.dependencies]
-stacker = "0.1"
+[target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
+libc = { workspace = true }
 
 [lints]
 workspace = true

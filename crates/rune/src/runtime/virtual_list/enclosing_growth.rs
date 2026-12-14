@@ -115,6 +115,7 @@ pub(in crate::runtime) struct PrelayoutInput<'a> {
     pub path_ids: &'a HashMap<types::NodePath, NodeId>,
     pub node_index: &'a NodeIndex,
     pub motion: Option<&'a tracks::MotionState>,
+    pub virtuals: &'a HashMap<String, crate::el::virtual_list::VirtualList>,
     pub v: &'a crate::el::virtual_list::VirtualList,
     pub raw_scroll: f64,
     pub held: bool,
@@ -449,7 +450,7 @@ pub(in crate::runtime) fn at_in_tree(
     };
     let proj = project_in_tree(nodes, list_idx, scroll_idx, motion, mode);
     if proj.unsettled {
-        let eff_top = (f64::from(v.top) + proj.dy).max(0.0);
+        let eff_top = (v.top + proj.dy).max(0.0);
         ((raw_scroll - eff_top).max(0.0), false)
     } else {
         v.at(raw_scroll, held)
@@ -477,7 +478,7 @@ pub(in crate::runtime) fn locate_in_tree(
     };
     let proj = project_in_tree(nodes, list_idx, scroll_idx, motion, mode);
     if proj.unsettled {
-        let eff_top = (f64::from(v.top) + proj.dy).max(0.0);
+        let eff_top = (v.top + proj.dy).max(0.0);
         let list_offset = (raw_scroll - eff_top).max(0.0);
         v.set_passed((v.nested || !v.sole_scroll_child) && list_offset >= v.extent());
         (list_offset, false)
@@ -548,6 +549,18 @@ pub(in crate::runtime) fn has_unsettled_enclosing_growth_for_cert(
     false
 }
 
+#[inline]
+fn stack_logical_top(
+    nodes: &[Node], virtuals: &HashMap<String, crate::el::virtual_list::VirtualList>,
+    ci: usize, si: usize, stack_path: &str,
+) -> f64 {
+    let origin_above = virtual_layout_origin_between_in(nodes, virtuals, ci, Some(si));
+    let own_origin = if nodes[ci].virtual_list() {
+        virtuals.get(stack_path).map_or(0.0, |v| v.layout_origin)
+    } else { 0.0 };
+    (f64::from(nodes[ci].target[1] - nodes[si].target[1]) + origin_above + own_origin).max(0.0)
+}
+
 /// Pre-layout enclosing-growth projection for `Measurement::window` (and parked-list probes).
 /// Returns `Some(eff_top)` when any enclosing non-instant `.growth(...)` stack is unsettled or
 /// will grow/open on this commit, or `None` when settled.
@@ -612,9 +625,10 @@ pub(in crate::runtime) fn project_prelayout(input: PrelayoutInput<'_>) -> Option
                 (Some(ri), None) if !input.trusts_estimates => {
                     let rn = &input.nodes[ri];
                     let row_scroll_top = input.prev_scroll.map_or(0.0, |si| {
-                        f64::from((rn.target[1] - input.nodes[si].target[1]).max(0.0))
+                        let origin = virtual_layout_origin_between_in(input.nodes, input.virtuals, ri, Some(si));
+                        (f64::from(rn.target[1] - input.nodes[si].target[1]) + origin).max(0.0)
                     });
-                    let top_in_row = (f64::from(input.v.top) - row_scroll_top).max(0.0);
+                    let top_in_row = (input.v.top - row_scroll_top).max(0.0);
                     top_in_row + list_extent
                 }
                 _ => list_extent,
@@ -662,8 +676,7 @@ pub(in crate::runtime) fn project_prelayout(input: PrelayoutInput<'_>) -> Option
                     committed_node_in(input.nodes, input.node_index, cid, stack_path),
                     input.prev_scroll,
                 ) {
-                    let stack_top =
-                        f64::from((input.nodes[ci].target[1] - input.nodes[si].target[1]).max(0.0));
+                    let stack_top = stack_logical_top(input.nodes, input.virtuals, ci, si, stack_path);
                     let row_top = pres_top.unwrap_or_else(|| f64::from(top));
                     brand_new_base_top = Some((stack_top + row_top - lift).max(0.0));
                 } else {
@@ -689,8 +702,7 @@ pub(in crate::runtime) fn project_prelayout(input: PrelayoutInput<'_>) -> Option
                     input.prev_scroll,
                 )
             {
-                let stack_top =
-                    f64::from((input.nodes[ci].target[1] - input.nodes[si].target[1]).max(0.0));
+                let stack_top = stack_logical_top(input.nodes, input.virtuals, ci, si, stack_path);
                 let stack_end = (tracks::MotionState::stack_presented_h(
                     stack,
                     &stack.order,
@@ -708,7 +720,7 @@ pub(in crate::runtime) fn project_prelayout(input: PrelayoutInput<'_>) -> Option
     let eff_top = if let Some(base) = brand_new_base_top {
         (base + outer_dy_above_base).max(0.0)
     } else {
-        (f64::from(input.v.top) + dy).max(0.0)
+        (input.v.top + dy).max(0.0)
     };
     if input.held && !non_height_diff_unsettled && list_own_d > 0.5 {
         let lo = (input.raw_scroll - eff_top).max(0.0);
@@ -724,43 +736,22 @@ pub(in crate::runtime) fn project_prelayout(input: PrelayoutInput<'_>) -> Option
 #[allow(clippy::too_many_arguments)]
 #[inline]
 pub(in crate::runtime) fn locate_prelayout(
-    enclosing: EnclosingGrowth<'_>,
-    list_path: &str,
-    list_committed: Option<usize>,
-    prev_scroll: Option<usize>,
-    prior_list_extent: f64,
-    trusts_estimates: bool,
-    nodes: &[Node],
-    path_ids: &HashMap<types::NodePath, NodeId>,
-    node_index: &NodeIndex,
-    motion: Option<&tracks::MotionState>,
-    v: &mut crate::el::virtual_list::VirtualList,
-    raw_scroll: f64,
-    held: bool,
-    tx: &Tx,
-    first: bool,
-    reduced_motion: bool,
-    viewport: (f32, f32),
+    enclosing: EnclosingGrowth<'_>, list_path: &str, list_committed: Option<usize>,
+    prev_scroll: Option<usize>, prior_list_extent: f64, trusts_estimates: bool,
+    nodes: &[Node], path_ids: &HashMap<types::NodePath, NodeId>, node_index: &NodeIndex,
+    motion: Option<&tracks::MotionState>, virtuals: &mut HashMap<String, crate::el::virtual_list::VirtualList>,
+    raw_scroll: f64, held: bool, tx: &Tx, first: bool, reduced_motion: bool, viewport: (f32, f32),
 ) -> (f64, bool) {
-    if let Some(eff_top) = project_prelayout(PrelayoutInput {
-        enclosing,
-        list_path,
-        list_committed,
-        prev_scroll,
-        prior_list_extent,
-        trusts_estimates,
-        nodes,
-        path_ids,
-        node_index,
-        motion,
-        v,
-        raw_scroll,
-        held,
-        tx,
-        first,
-        reduced_motion,
-        viewport,
-    }) {
+    let eff_top = {
+        let v = &virtuals[list_path];
+        project_prelayout(PrelayoutInput {
+            enclosing, list_path, list_committed, prev_scroll, prior_list_extent, trusts_estimates,
+            nodes, path_ids, node_index, motion, virtuals, v, raw_scroll, held, tx, first,
+            reduced_motion, viewport,
+        })
+    };
+    let v = virtuals.get_mut(list_path).expect("virtual list");
+    if let Some(eff_top) = eff_top {
         let lo = (raw_scroll - eff_top).max(0.0);
         v.set_passed((v.nested || !v.sole_scroll_child) && lo >= v.extent());
         (lo, false)

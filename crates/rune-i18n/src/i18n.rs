@@ -239,10 +239,13 @@ impl I18n {
 
     fn plural_form_in(&self, locale: usize, key: PluralKey, category: PluralCategory) -> &'static str {
         let forms = self.catalog.plural_forms(key);
-        let pick = |locale: usize, cat: PluralCategory| forms[cat.index()].and_then(|k| self.get_in(locale, k));
-        let in_locale = |locale: usize| {
-            pick(locale, category)
-                .or_else(|| (category != PluralCategory::Other).then(|| pick(locale, PluralCategory::Other)).flatten())
+        let req_rtl = self.catalog.is_rtl(locale);
+        let pick = |anc: usize, cat: PluralCategory| {
+            forms[cat.index()].and_then(|k| self.get_in_for(req_rtl, anc, k))
+        };
+        let in_locale = |anc: usize| {
+            pick(anc, category)
+                .or_else(|| (category != PluralCategory::Other).then(|| pick(anc, PluralCategory::Other)).flatten())
         };
         self.catalog
             .fallback_chain(locale)
@@ -250,12 +253,20 @@ impl I18n {
             .unwrap_or_else(|| self.catalog.plural_name(key))
     }
 
-    fn get_in(&self, locale: usize, key: usize) -> Option<&'static str> {
-        self.catalog.messages(locale).and_then(|messages| messages.get(key))
+    fn get_in_for(&self, req_rtl: bool, anc: usize, key: usize) -> Option<&'static str> {
+        let messages = self.catalog.messages(anc)?;
+        if req_rtl && !self.catalog.is_rtl(anc) {
+            messages.get_isolated(key)
+        } else {
+            messages.get(key)
+        }
     }
 
     fn get(&self, locale: usize, key: usize) -> Option<&'static str> {
-        self.catalog.fallback_chain(locale).find_map(|loc| self.get_in(loc, key))
+        let req_rtl = self.catalog.is_rtl(locale);
+        self.catalog
+            .fallback_chain(locale)
+            .find_map(|anc| self.get_in_for(req_rtl, anc, key))
     }
 
     fn formats(&self) -> &Formats {

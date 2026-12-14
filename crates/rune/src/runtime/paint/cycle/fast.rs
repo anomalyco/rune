@@ -229,7 +229,7 @@ impl OpacityTrackSlot {
         if next.is_finite() { self.hit_scale = next; }
     }
 
-    #[cfg_attr(not(any(feature = "devtools", debug_assertions, test)), allow(dead_code))]
+    #[cfg_attr(not(any(feature = "devtools", all(debug_assertions, feature = "json"), test)), allow(dead_code))]
     pub(super) fn push_rewind_nodes(&self, nodes: &[Node], out: &mut Vec<usize>) {
         if !self.has_rewind_target {
             return;

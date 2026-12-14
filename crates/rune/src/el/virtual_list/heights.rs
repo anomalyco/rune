@@ -9,7 +9,7 @@ mod env;
 mod known;
 mod stamp;
 
-pub(crate) use env::{KnownHeightsKey, VirtualParkEnv, norm_f32_bits};
+pub(crate) use env::{KnownHeightsKey, VirtualParkEnv, norm_f32_bits, norm_f64_bits};
 pub(super) use env::normalize_known_height;
 pub(super) use stamp::StampSlot;
 

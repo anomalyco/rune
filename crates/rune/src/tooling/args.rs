@@ -9,12 +9,12 @@ mod values;
 
 pub use options::is_headless;
 pub(crate) use values::{Length, PreferPrefs, TreeTime};
-#[cfg(any(feature = "tooling", feature = "devtools", debug_assertions, test))]
+#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
 pub(crate) use values::LivePrefs;
 #[cfg(any(
     not(all(target_arch = "wasm32", not(feature = "tooling"))),
     feature = "devtools",
-    debug_assertions,
+    all(debug_assertions, feature = "json"),
     test,
 ))]
 pub(crate) use values::{parse_prefer, parse_size, parse_stage};
@@ -25,7 +25,7 @@ pub(crate) use values::{
 };
 
 #[cfg_attr(
-    not(any(feature = "tooling", feature = "devtools", debug_assertions, test)),
+    not(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test)),
     allow(dead_code)
 )]
 #[derive(Clone, Default, Debug)]
@@ -155,7 +155,7 @@ pub struct Args {
 /// and in release builds compiled with Rune's `tooling` (or `hot`) feature.
 #[inline]
 pub(crate) const fn dev_tooling_enabled() -> bool {
-    cfg!(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "hot", debug_assertions)))
+    cfg!(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -414,7 +414,7 @@ impl Args {
         }
         a.validate().map_err(|e| StartError::Headless(e.into()))?;
         // Parsed here, before any window opens: an unreadable or malformed file ends the run now.
-        #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+        #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
         if a.window_script.is_some() {
             super::try_read_window_script(&a).map_err(StartError::Headless)?;
         }

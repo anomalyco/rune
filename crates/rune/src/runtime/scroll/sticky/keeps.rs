@@ -158,7 +158,7 @@ impl RuntimeCore {
         let v = self.commit.virtuals.get(v_path)?;
         if v.horizontal { return None; }
         let idx = v.index_of(row_key)?;
-        Some(f64::from(v.top) + f64::from(v.pad_top) + v.item_offset(idx) + f64::from(*in_row))
+        Some(v.top + f64::from(v.pad_top) + v.item_offset(idx) + f64::from(*in_row))
     }
 
     fn resolve_keep_target(&self, k: &mut Keep, s: usize) -> ResolvedKeep {
