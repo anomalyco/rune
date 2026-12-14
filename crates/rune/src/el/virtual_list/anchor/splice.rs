@@ -4,7 +4,6 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use super::super::RowKey;
-use super::super::places::{Places, assert_row_count_fits_u32};
 use super::{OptExtent, ScrollAnchor, VirtualList};
 use crate::runtime::HashSet;
 
@@ -78,7 +77,6 @@ impl VirtualList {
             Some(o) => anchor.is_some() || self.any_visible_in_viewport(o, survives),
             None => range.len() < prev_len,
         };
-        let is_pure_append = range.start == prev_len && range.end == prev_len;
         let shrank = added < range.len();
         if let Some(exts) = new_extents {
             self.extents.splice(range.clone(), exts.iter().copied());
@@ -133,23 +131,7 @@ impl VirtualList {
             }
         }
         let new_keys: Vec<RowKey> = new_keys.into_iter().map(RowKey::from).collect();
-        if is_pure_append {
-            assert_row_count_fits_u32(self.keys.len().saturating_add(added));
-            self.places.reserve(added);
-            self.keys.reserve(added);
-            for key in new_keys {
-                let idx = self.keys.len();
-                self.places.insert(&self.keys, &key, idx);
-                self.keys.push(key);
-            }
-        } else {
-            self.keys.splice(range.clone(), new_keys);
-            let mut places = Places::with_capacity(self.keys.len());
-            for (idx, key) in self.keys.iter().enumerate() {
-                places.insert(&self.keys, key, idx);
-            }
-            self.places = places;
-        }
+        self.places.splice_range(&mut self.keys, range.clone(), new_keys);
         if shrank {
             shrink_hysteresis(&mut self.keys);
             shrink_hysteresis(&mut self.born);

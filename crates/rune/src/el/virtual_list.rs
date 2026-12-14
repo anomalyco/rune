@@ -21,6 +21,7 @@ mod reconcile;
 mod rekey;
 mod row_key;
 mod sections;
+mod splice;
 mod sticky;
 mod undo;
 mod window;
@@ -33,7 +34,7 @@ pub(crate) use mounted::{OverscanFill, SelectBudget};
 use opt_extent::OptExtent;
 use places::Places;
 pub(crate) use reconcile::{ExactNeed, SyncContext};
-pub(crate) use row_key::RowKey;
+pub(crate) use row_key::{RowKey, RowKeySet};
 pub(crate) use undo::VirtualListUndo;
 
 /// How an index-built virtual list ([`El::virtual_rows`](crate::El::virtual_rows),
@@ -92,7 +93,7 @@ pub(crate) struct VirtualList {
     held: bool,
     /// Rows mounted with their insertion transition and not yet drawn; the runtime lands the
     /// ones that drew nothing (`runtime/unseen_presence.rs`).
-    pub entering: HashSet<String>,
+    pub entering: RowKeySet,
     /// Chunked order-statistic B-tree storing per-row extents and exact `f64` cumulative sums.
     extents: RowExtentIndex,
     pub range: Range<usize>,
@@ -147,9 +148,9 @@ pub(crate) struct VirtualList {
     pub(crate) eager_set_items: Option<crate::el::virtual_rows::EagerSetItems>,
     /// The rows the last applied commit mounted. Every measurement of a commit compares with
     /// these, not with the pass before it.
-    pub shown: HashSet<String>,
+    pub shown: HashSet<RowKey>,
     /// The rows drawn inside the viewport on the last frame (`Runtime::note_drawn_rows`).
-    pub drawn: Vec<String>,
+    pub drawn: Vec<RowKey>,
     /// The row holding the focused element, kept while that row is scrolled out.
     pub focused_row: Option<String>,
     /// Offscreen row state for text selection: the rows its anchor and focus pin, their texts
@@ -331,8 +332,8 @@ impl VirtualList {
     /// replaces leave with their exits. Rows mounting with their transition are noted in
     /// `entering`, and the runtime lands the ones that drew out of view, so only what shows fades.
     pub fn mounts_quietly(&mut self, i: usize, commit: u64) -> bool {
-        let quiet = self.born[i] < commit && !(self.replaced_view() && !self.shown.contains(self.keys[i].as_str()));
-        if !quiet { self.entering.insert(self.keys[i].as_str().to_owned()); }
+        let quiet = self.born[i] < commit && !(self.replaced_view() && !self.shown.contains(&self.keys[i]));
+        if !quiet { self.entering.insert(self.keys[i].clone()); }
         quiet
     }
 

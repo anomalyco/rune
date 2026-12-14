@@ -220,6 +220,7 @@ pub(crate) struct MemoCache {
     pure_counts: HashMap<(u64, u64, u64, u64), u32>,
     nested_scratch: Vec<(EntryKey, u64)>,
     live_ids_scratch: crate::runtime::HashSet<u64>,
+    dropped_virtual_rows: crate::runtime::HashSet<u64>,
     cold_evict_scratch: Vec<ColdEvictItem>,
     ghost: retention::GhostRing,
     pub(crate) present_len: usize,
@@ -266,6 +267,7 @@ impl MemoCache {
         self.id_scratch = String::new();
         self.nested_scratch = Vec::new();
         self.live_ids_scratch = crate::runtime::HashSet::default();
+        self.dropped_virtual_rows = crate::runtime::HashSet::default();
         self.cold_evict_scratch = Vec::new();
         self.ghost.clear();
         self.remount_clean_scrollport = None;

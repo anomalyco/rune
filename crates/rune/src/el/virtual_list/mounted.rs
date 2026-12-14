@@ -24,20 +24,20 @@ pub(crate) enum SelectBudget<'a> {
     /// to `INDEXED_BUDGET.max(overscan_vp / 6.0)` per side whenever the viewport is uncovered,
     /// buffer falls below the floor, or an active [`OverscanFill`] run is still completing;
     /// pinned lists stay unbudgeted on normal non-deferred commits.
-    Scroll(&'a HashSet<String>),
+    Scroll(&'a HashSet<RowKey>),
     /// Freshly mounted, restored, or replaced bottom-pinned pass (including `!lands` tab switches
     /// and early fresh-window retries): mount 100% of visible rows plus `PINNED_FIRST_GUARD` above
     /// and mark [`OverscanFill::Deferred`] if any rows remain.
-    PinnedFirst(&'a HashSet<String>),
+    PinnedFirst(&'a HashSet<RowKey>),
     /// Freshly mounted, restored, or replaced unpinned pass (including instant/unprompted opens
     /// and early fresh-window retries) on anchored lists: mount 100% of visible rows plus
     /// `PINNED_FIRST_GUARD` around the viewport on Frame 0 and mark [`OverscanFill::Deferred`] so
     /// offscreen overscan hydrates progressively via `virtual_fill`.
-    UnpinnedFirst(&'a HashSet<String>),
+    UnpinnedFirst(&'a HashSet<RowKey>),
     /// Incremental bottom-pinned overscan fill: mount 100% of visible rows plus up to
     /// `INDEXED_BUDGET` (at least one unmounted row) above per frame while keeping
     /// [`OverscanFill::Deferred`] until `start == full_start`.
-    PinnedFill(&'a HashSet<String>),
+    PinnedFill(&'a HashSet<RowKey>),
 }
 
 impl<'a> SelectBudget<'a> {
@@ -57,7 +57,7 @@ impl<'a> SelectBudget<'a> {
         fresh_window: bool,
         deferred_overscan_fill: bool,
         fill_mode: VirtualFill,
-        shown: &'a HashSet<String>,
+        shown: &'a HashSet<RowKey>,
     ) -> Self {
         if !indexed || rescaled || force_all || fill_mode == VirtualFill::Eager {
             return Self::None;
@@ -302,7 +302,7 @@ impl VirtualList {
         gap: f64,
         vp: f64,
         est: f64,
-        shown: &HashSet<String>,
+        shown: &HashSet<RowKey>,
     ) -> (usize, usize) {
         let first = self.extents.first_ending_after_with_pad(pad, offset).max(full_start);
         let last = self.extents.first_starting_at_or_after_with_pad(pad, offset + vp).max(first);
@@ -442,7 +442,7 @@ impl VirtualList {
         gap: f64,
         vp: f64,
         est: f64,
-        shown: &HashSet<String>,
+        shown: &HashSet<RowKey>,
         budget: f64,
     ) -> (usize, usize) {
         let row_mounted = |r: usize| {
@@ -496,8 +496,8 @@ impl VirtualList {
         let capacity = (self.range.len().saturating_add(1).saturating_mul(4)).max(64);
         if shown.capacity() > capacity { shown.shrink_to(capacity); }
         for i in self.mounted_indices() {
-            let key = self.keys[i].as_str();
-            if !shown.contains(key) { shown.insert(key.to_owned()); }
+            let key = &self.keys[i];
+            if !shown.contains(key) { shown.insert(key.clone()); }
         }
         self.shown = shown;
         let next_mounted = self.indexed.then(|| Mounted::of(self));
@@ -586,17 +586,14 @@ impl VirtualList {
     /// key string bytes (`O(1)` per row key), extent B-tree nodes, and offscreen selection pins,
     /// omitting shared `Rc<[usize]>` sticky headers already accounted elsewhere.
     pub(crate) fn estimated_bytes(&self) -> usize {
-        let entering = self.entering.iter().fold(
-            self.entering.capacity().saturating_mul(size_of::<String>() + 1),
-            |acc, s| acc.saturating_add(s.capacity()),
-        );
+        let entering = self.entering.estimated_bytes();
         let shown = self.shown.iter().fold(
-            self.shown.capacity().saturating_mul(size_of::<String>() + 1),
-            |acc, s| acc.saturating_add(s.capacity()),
+            self.shown.capacity().saturating_mul(size_of::<RowKey>() + 1),
+            |acc, k| acc.saturating_add(k.heap_bytes()),
         );
         let drawn = self.drawn.iter().fold(
-            self.drawn.capacity().saturating_mul(size_of::<String>()),
-            |acc, s| acc.saturating_add(s.capacity()),
+            self.drawn.capacity().saturating_mul(size_of::<RowKey>()),
+            |acc, k| acc.saturating_add(k.heap_bytes()),
         );
         let strings = [
             self.scroll_path.capacity(),

@@ -712,3 +712,102 @@ fn slru_enforces_parent_first_for_direct_wrappers_revisits_skipped_leaves_and_pr
     );
     assert_cold_gauge_exact(&cache);
 }
+
+#[test]
+fn virtual_row_cold_entries_use_isolated_budget_drop_on_removal_and_protect_tabs() {
+    use super::{VIRTUAL_ROW_COLD_MAX_BYTES, VIRTUAL_ROW_COLD_MAX_ENTRIES};
+
+    let mut cache = MemoCache::default();
+
+    // 1. Seed 4 view-level tab memos (`virtual_row == 0`) across 2 commits so they promote,
+    //    then unmount them so they sit warm in the tab/view SLRU pool.
+    for _ in 0..2 {
+        let since = cache.next_pass();
+        let g = enter_cache(cache);
+        for t in 0..4u32 {
+            drop(memo(format!("tab-{t}"), 0u32, || text(format!("Tab {t} payload"))));
+        }
+        cache = g.finish().0;
+        cache.keep_since(since, f64::NAN);
+    }
+
+    // 2. Churn `VIRTUAL_ROW_COLD_MAX_ENTRIES + 128` offscreen virtual-row memos (`virtual_row != 0`)
+    //    across commits: cold virtual-row count and bytes must stay within the compact isolated
+    //    budget, never evict the 4 cold tabs, and never pollute `GhostRing`.
+    let total_vrows = VIRTUAL_ROW_COLD_MAX_ENTRIES + 128;
+    for chunk_start in (0..total_vrows).step_by(32) {
+        let since = cache.next_pass();
+        let g = enter_cache(cache);
+        drop(memo("active-shell", 0u32, el));
+        for i in chunk_start..(chunk_start + 32).min(total_vrows) {
+            let tag = virtual_row_tag("list", &format!("k-{i}"));
+            drop(in_virtual_row(tag, || {
+                memo(format!("row-{i}"), 0u32, || text("x".repeat(3072)))
+            }));
+        }
+        cache = g.finish().0;
+        cache.keep_since(since, f64::NAN);
+    }
+    // Move the last batch cold too.
+    let since = cache.next_pass();
+    let g = enter_cache(cache);
+    drop(memo("active-shell", 0u32, el));
+    cache = g.finish().0;
+    cache.keep_since(since, f64::NAN);
+
+    assert!(
+        cache.cold_virtual_row_len() <= VIRTUAL_ROW_COLD_MAX_ENTRIES,
+        "cold virtual-row entries ({}) must stay <= {VIRTUAL_ROW_COLD_MAX_ENTRIES}",
+        cache.cold_virtual_row_len(),
+    );
+    assert!(
+        cache.cold_virtual_row_bytes() <= VIRTUAL_ROW_COLD_MAX_BYTES,
+        "cold virtual-row bytes ({}) must stay <= {VIRTUAL_ROW_COLD_MAX_BYTES}",
+        cache.cold_virtual_row_bytes(),
+    );
+    assert_eq!(cache.cold_view_len(), 4, "all 4 cold tab memos must survive virtual-row churn");
+    for t in 0..4u32 {
+        assert!(cache.entries.contains_key(format!("tab-{t}").as_str()), "tab-{t} preserved");
+    }
+    assert_eq!(cache.ghost.len(), 0, "virtual-row cold evictions must not pollute tab GhostRing");
+    assert_cold_gauge_exact(&cache);
+
+    // 3. Explicit virtual-list row drop (`note_dropped_virtual_row`) immediately evicts cold
+    //    entries for the dropped row while preserving still-live rows and other scrolled-out rows.
+    let tag_drop = virtual_row_tag("list", "deleted-row");
+    let tag_keep = virtual_row_tag("list", "scrolled-row");
+    let tag_live = virtual_row_tag("list", "live-row");
+    let since = cache.next_pass();
+    let g = enter_cache(cache);
+    drop(memo("active-shell", 0u32, el));
+    for (tag, name) in [(tag_drop, "d"), (tag_keep, "k"), (tag_live, "l")] {
+        drop(in_virtual_row(tag, || memo(name, 0u32, || text("row"))));
+    }
+    cache = g.finish().0;
+    cache.keep_since(since, f64::NAN);
+
+    // Next commit: `tag_live` stays mounted, `tag_drop` and `tag_keep` unmount, and the list
+    // reports both `tag_drop` and (defensively) `tag_live` as dropped.
+    let since = cache.next_pass();
+    let g = enter_cache(cache);
+    drop(memo("active-shell", 0u32, el));
+    drop(in_virtual_row(tag_live, || memo("l", 0u32, || text("row"))));
+    cache = g.finish().0;
+    cache.note_dropped_virtual_row(tag_drop);
+    cache.note_dropped_virtual_row(tag_live);
+    cache.keep_since(since, f64::NAN);
+
+    assert!(
+        !cache.entries.values().any(|e| e.virtual_row == tag_drop),
+        "cold entry whose virtual list dropped it must evict immediately",
+    );
+    assert!(
+        cache.entries.values().any(|e| e.virtual_row == tag_keep && e.cold_since != 0),
+        "scrolled-out virtual row not dropped by its list stays warm within budget",
+    );
+    assert!(
+        cache.entries.values().any(|e| e.virtual_row == tag_live && e.cold_since == 0),
+        "still-live virtual row must never be dropped even if its tag was noted",
+    );
+    assert_cold_gauge_exact(&cache);
+}
