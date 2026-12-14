@@ -92,7 +92,15 @@ mod worker;
     all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"),
     test
 )))]
-pub(crate) use stub::{Motion, clock, control, web};
+pub(crate) use stub::{Motion, clock, control};
+#[cfg(not(any(
+    feature = "png",
+    all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "gif", feature = "webp")),
+    all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"),
+    test
+)))]
+#[allow(unused_imports)]
+pub(crate) use stub::web;
 #[cfg(all(
     not(all(target_arch = "wasm32", target_os = "unknown")),
     not(any(feature = "gif", feature = "webp", feature = "png", test))
