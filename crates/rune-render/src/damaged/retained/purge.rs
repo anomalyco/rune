@@ -42,6 +42,10 @@ pub fn mark_volatile(retained: &Retained) {
     if let Some(back) = retained.scroll_back.as_ref() {
         let _ = set_texture_purgeable(&back.texture, PurgeableState::Volatile);
     }
+    retained
+        .hazards
+        .volatile
+        .store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Promotes `retained` back to [`PurgeableState::NonVolatile`] before reuse using `promote`
@@ -55,6 +59,10 @@ pub fn promote_with(
     retained: &mut Retained,
     mut promote: impl FnMut(&wgpu::Texture) -> Option<PurgeableState>,
 ) -> PromoteResult {
+    retained
+        .hazards
+        .volatile
+        .store(false, std::sync::atomic::Ordering::Relaxed);
     let main = classify_promotion(promote(&retained.texture));
     if let Some(back) = retained.scroll_back.as_ref()
         && classify_promotion(promote(&back.texture)) == PromoteResult::Purged
@@ -64,11 +72,29 @@ pub fn promote_with(
     main
 }
 
+/// Like [`promote_with`], fast-returning [`PromoteResult::Resident`] without invoking `promote`
+/// when `retained` is not marked `Volatile`.
+#[inline]
+pub(crate) fn promote_non_volatile_with(
+    retained: &mut Retained,
+    promote: impl FnMut(&wgpu::Texture) -> Option<PurgeableState>,
+) -> PromoteResult {
+    if !retained
+        .hazards
+        .volatile
+        .swap(false, std::sync::atomic::Ordering::Relaxed)
+    {
+        return PromoteResult::Resident;
+    }
+    promote_with(retained, promote)
+}
+
 /// Promotes `retained` (and any attached `scroll_back`) back to
-/// [`PurgeableState::NonVolatile`] on Apple Metal backends.
+/// [`PurgeableState::NonVolatile`] on Apple Metal backends, fast-returning
+/// [`PromoteResult::Resident`] with zero Metal FFI while already non-volatile.
 #[inline]
 pub fn promote_non_volatile(retained: &mut Retained) -> PromoteResult {
-    promote_with(retained, |tex| {
+    promote_non_volatile_with(retained, |tex| {
         set_texture_purgeable(tex, PurgeableState::NonVolatile)
     })
 }
@@ -83,6 +109,20 @@ impl super::RetainedState {
         let purged = self
             .as_allocated_mut()
             .is_some_and(|(r, _)| promote_with(r, promote) == PromoteResult::Purged);
+        if purged {
+            self.release_preserving_focus()
+        } else {
+            None
+        }
+    }
+
+    /// Promotes any volatile allocated retained texture back to `NonVolatile` on Apple Metal
+    /// backends, fast-returning `None` with zero Metal FFI while already non-volatile; if reported
+    /// `Empty`, retires it to `Cold` (preserving unfocused state).
+    pub fn promote_non_volatile_or_invalidate(&mut self) -> Option<Retained> {
+        let purged = self
+            .as_allocated_mut()
+            .is_some_and(|(r, _)| promote_non_volatile(r) == PromoteResult::Purged);
         if purged {
             self.release_preserving_focus()
         } else {

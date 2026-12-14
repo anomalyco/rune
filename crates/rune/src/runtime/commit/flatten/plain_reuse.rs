@@ -285,6 +285,8 @@ pub(super) fn try_reuse_plain_same_slot(
         types::NodeFlags::FREEZE_WHILE_SELECTED,
         parent_node.freeze_while_selected(),
     );
+    let root_in_whole_rows = parent_node.in_whole_rows() || el.style.whole_rows_column();
+    root_flags.set(types::NodeFlags::IN_WHOLE_ROWS, root_in_whole_rows);
     let scale_bits = t.scale.to_bits();
     let fg = t.memo_ctx.foreground;
     let hw_idx = parent_node.hover_within_idx;
@@ -313,6 +315,10 @@ pub(super) fn try_reuse_plain_same_slot(
             if !child.children.is_empty() {
                 return None;
             }
+            child_flags.set(
+                types::NodeFlags::IN_WHOLE_ROWS,
+                root_in_whole_rows || child.style.whole_rows_column(),
+            );
             let old_child = &old_nodes[oi + 1 + k];
             if old_child.parent() != Some(oi)
                 || old_child.key.as_deref() != child.key.as_deref()
@@ -373,3 +379,7 @@ pub(super) fn try_reuse_plain_same_slot(
     PLAIN_SLOT_REUSE_HITS.with(|c| c.set(c.get().wrapping_add(1)));
     Some((root_taffy, false))
 }
+
+#[cfg(test)]
+#[path = "plain_reuse_tests.rs"]
+mod tests;

@@ -589,9 +589,7 @@ fn try_draw_empty_damage_blit_core(
         return false;
     }
     let runs = d.runs.take();
-    if let Some(retired) = d.retained.promote_or_invalidate_with(|tex| {
-        rune_gpu::set_texture_purgeable(tex, rune_gpu::PurgeableState::NonVolatile)
-    }) {
+    if let Some(retired) = d.retained.promote_non_volatile_or_invalidate() {
         d.armed.clear();
         d.loop_armed = false;
         d.copy_ring.reset();
