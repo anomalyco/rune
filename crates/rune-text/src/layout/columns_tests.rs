@@ -548,3 +548,44 @@ fn layout_columns_orphans_widows_and_hit_testing_across_adjusted_breaks() {
         }
     }
 }
+
+#[test]
+fn constrained_dp_solves_three_column_widows_and_non_greedy_heights() {
+    // 1. 3-column widows: 5 equal-height lines, 3 columns, widows(2), 2-line (40px) budget.
+    //    Greedy produces 2+1+2 (violating widows(2) on the middle column); DP finds 1+2+2.
+    let eq5: Vec<(f32, f32)> = (0..5).map(|i| (i as f32 * 20.0, (i + 1) as f32 * 20.0)).collect();
+    let para5 = vec![(0, 5); 5];
+    assert_eq!(
+        partition_sequential_constrained(&eq5, &para5, 3, Some(40.0), 1, 2),
+        vec![0..1, 1..3, 3..5]
+    );
+    assert_eq!(
+        partition_balanced_constrained(&eq5, &para5, 3, 1, 2),
+        vec![0..1, 1..3, 3..5]
+    );
+
+    // 2. Non-greedy variable heights: [20, 20, 20, 30, 40, 40], 3 columns, orphans(2) + widows(2),
+    //    80px budget. Greedy packs 0..3 (60px) and gets stuck (3+2+1 violates widows or 90px
+    //    balanced); DP finds 2+2+2 ([0..2, 2..4, 4..6]) fitting strictly within 80px.
+    let heights = [20.0f32, 20.0, 20.0, 30.0, 40.0, 40.0];
+    let mut y = 0.0f32;
+    let var6: Vec<(f32, f32)> = heights
+        .iter()
+        .map(|&h| {
+            let pair = (y, y + h);
+            y += h;
+            pair
+        })
+        .collect();
+    let para6 = vec![(0, 6); 6];
+    let seq = partition_sequential_constrained(&var6, &para6, 3, Some(80.0), 2, 2);
+    assert_eq!(seq, vec![0..2, 2..4, 4..6]);
+    for col in &seq {
+        assert!(span_height(&var6, col.start, col.end) <= 80.0);
+    }
+    let bal = partition_balanced_constrained(&var6, &para6, 3, 2, 2);
+    assert_eq!(bal, vec![0..2, 2..4, 4..6]);
+    for col in &bal {
+        assert!(span_height(&var6, col.start, col.end) <= 80.0);
+    }
+}

@@ -532,46 +532,137 @@ fn paragraph_bounds(layout: &Layout<Ink>, line_count: usize) -> Vec<(usize, usiz
     para
 }
 
-#[inline]
-fn break_satisfies_orphans(para: &[(usize, usize)], start: usize, k: usize, orphans: usize) -> bool {
-    let (p_start, _) = para[k];
-    k == p_start || k - p_start.max(start) >= orphans
-}
-
-#[inline]
-fn break_is_valid(
+/// Exact `O(cols * n)` backward feasibility DP for constrained multi-column partitioning.
+///
+/// Every column slice `s..e` obeys CSS Fragmentation `orphans` and `widows`: a fragment starting
+/// mid-paragraph (`s > p_start`) keeps `>= widows` lines of that paragraph at its top, and a
+/// fragment ending mid-paragraph (`e < q_end`) keeps `>= orphans` lines at its bottom. Ties prefer
+/// fullest earlier columns.
+#[allow(clippy::too_many_arguments)]
+fn dp_partition(
+    bounds: &[(f32, f32)],
     para: &[(usize, usize)],
-    start: usize,
-    k: usize,
+    count: usize,
+    cap: f64,
+    allow_last_overflow: bool,
     orphans: usize,
     widows: usize,
-) -> bool {
-    let (p_start, p_end) = para[k];
-    k == p_start || (k - p_start.max(start) >= orphans && p_end - k >= widows)
-}
+    reconstruct: bool,
+) -> Option<Vec<Range<usize>>> {
+    let len = bounds.len();
+    let cols = count.min(len);
+    if cols == 0 {
+        return None;
+    }
 
-fn find_valid_break(
-    para: &[(usize, usize)],
-    start: usize,
-    max_end: usize,
-    orphans: usize,
-    widows: usize,
-) -> Option<usize> {
-    (start + 1..=max_end)
-        .rev()
-        .find(|&k| break_is_valid(para, start, k, orphans, widows))
-}
+    let mut valid_start = vec![false; len + 1];
+    for (i, (&(p_start, p_end), slot)) in para.iter().zip(&mut valid_start[..len]).enumerate() {
+        *slot = i == p_start || p_end - i >= widows;
+    }
+    valid_start[len] = true;
 
-fn fallback_break(
-    para: &[(usize, usize)],
-    start: usize,
-    max_end: usize,
-    orphans: usize,
-) -> usize {
-    (start + 1..=max_end)
-        .rev()
-        .find(|&k| break_satisfies_orphans(para, start, k, orphans))
-        .unwrap_or(max_end)
+    let mut end_ok = vec![false; len + 1];
+    for (i, (&(q_start, q_end), slot)) in para.iter().zip(&mut end_ok[1..=len]).enumerate() {
+        let e = i + 1;
+        *slot = e == q_end || e - q_start >= orphans;
+    }
+
+    let mut max_end = vec![0usize; len];
+    let mut r = 1usize;
+    for (s, slot) in max_end.iter_mut().enumerate() {
+        if r <= s {
+            r = s + 1;
+        }
+        while r > s + 1 && span_height(bounds, s, r) > cap {
+            r -= 1;
+        }
+        while r < len && span_height(bounds, s, r + 1) <= cap {
+            r += 1;
+        }
+        *slot = r;
+    }
+
+    let mut prev_reach = vec![false; len + 1];
+    prev_reach[len] = true;
+    let mut cur_reach = vec![false; len + 1];
+    let mut prev_good = vec![usize::MAX; len + 1];
+    let mut prev_good_ok = vec![usize::MAX; len + 1];
+    let mut next = if reconstruct { vec![0usize; cols * len] } else { Vec::new() };
+
+    for rem in 1..=cols {
+        let mut last_good = usize::MAX;
+        let mut last_good_ok = usize::MAX;
+        for e in 0..=len {
+            if prev_reach[e] && valid_start[e] {
+                last_good = e;
+                if end_ok[e] {
+                    last_good_ok = e;
+                }
+            }
+            prev_good[e] = last_good;
+            prev_good_ok[e] = last_good_ok;
+        }
+
+        cur_reach.fill(false);
+        cur_reach[len] = true;
+        let overflow_col = allow_last_overflow && rem == 1;
+        let row_off = (rem - 1) * len;
+
+        for s in 0..len {
+            if !valid_start[s] {
+                continue;
+            }
+            let (p_start, p_end) = para[s];
+            let hi = if overflow_col { len } else { max_end[s] };
+            let mut chosen = 0usize;
+
+            if hi >= p_end {
+                let e2 = prev_good_ok[hi];
+                if e2 != usize::MAX && e2 >= p_end {
+                    chosen = e2;
+                }
+            }
+            if chosen == 0 && p_end > 1 {
+                let min_step = if s == p_start { orphans } else { orphans.max(widows) };
+                let lo1 = s.saturating_add(min_step);
+                let hi1 = hi.min(p_end - 1);
+                if lo1 <= hi1 {
+                    let e1 = prev_good[hi1];
+                    if e1 != usize::MAX && e1 >= lo1 {
+                        chosen = e1;
+                    }
+                }
+            }
+
+            if chosen > 0 {
+                cur_reach[s] = true;
+                if reconstruct {
+                    next[row_off + s] = chosen;
+                }
+            }
+        }
+        std::mem::swap(&mut prev_reach, &mut cur_reach);
+    }
+
+    if !prev_reach[0] {
+        return None;
+    }
+    if !reconstruct {
+        return Some(Vec::new());
+    }
+
+    let mut out = Vec::with_capacity(cols);
+    let mut s = 0usize;
+    for rem in (1..=cols).rev() {
+        if s >= len {
+            break;
+        }
+        let e = next[(rem - 1) * len + s];
+        debug_assert!(e > s && e <= len);
+        out.push(s..e);
+        s = e;
+    }
+    Some(out)
 }
 
 fn partition_sequential_constrained(
@@ -587,30 +678,17 @@ fn partition_sequential_constrained(
         return Vec::from([0..len]);
     };
     let limit = f64::from(cap.max(0.0)) + SEQUENTIAL_SLACK_PX;
-    let mut start = 0usize;
-    let mut out = Vec::with_capacity(count.min(len));
-    for col in 0..count {
-        if start >= len {
-            break;
-        }
-        if col + 1 == count {
-            out.push(start..len);
-            break;
-        }
-        let mut max_end = start + 1;
-        while max_end < len && span_height(bounds, start, max_end + 1) <= limit {
-            max_end += 1;
-        }
-        let end = if max_end >= len {
-            len
-        } else {
-            find_valid_break(para, start, max_end, orphans, widows)
-                .unwrap_or_else(|| fallback_break(para, start, max_end, orphans))
-        };
-        out.push(start..end);
-        start = end;
-    }
-    out
+    dp_partition(bounds, para, count, limit, false, orphans, widows, true)
+        .or_else(|| dp_partition(bounds, para, count, limit, true, orphans, widows, true))
+        .or_else(|| {
+            (widows > 1 && orphans > 1)
+                .then(|| {
+                    dp_partition(bounds, para, count, limit, false, orphans, 1, true)
+                        .or_else(|| dp_partition(bounds, para, count, limit, true, orphans, 1, true))
+                })
+                .flatten()
+        })
+        .unwrap_or_else(|| partition_sequential(bounds, count, max_height))
 }
 
 fn partition_balanced_constrained(
@@ -624,70 +702,18 @@ fn partition_balanced_constrained(
     let mut lo = (0..len)
         .map(|i| span_height(bounds, i, i + 1))
         .fold(0.0f64, f64::max);
-    let total = span_height(bounds, 0, len);
-    let mut hi = total;
-    let fits = |cap: f64| -> bool {
-        let mut cols = 0usize;
-        let mut start = 0usize;
-        while start < len {
-            cols += 1;
-            if cols > count {
-                return false;
-            }
-            let mut max_end = start + 1;
-            while max_end < len && span_height(bounds, start, max_end + 1) <= cap {
-                max_end += 1;
-            }
-            if max_end >= len {
-                return true;
-            }
-            if cols == count {
-                return false;
-            }
-            let Some(end) = find_valid_break(para, start, max_end, orphans, widows) else {
-                if cap >= total {
-                    start = fallback_break(para, start, max_end, orphans);
-                    continue;
-                }
-                return false;
-            };
-            start = end;
-        }
-        true
-    };
+    let mut hi = span_height(bounds, 0, len);
     for _ in 0..48 {
         let mid = lo + (hi - lo) * 0.5;
-        if fits(mid) {
+        if dp_partition(bounds, para, count, mid, false, orphans, widows, false).is_some() {
             hi = mid;
         } else {
             lo = mid;
         }
     }
     let best = hi + 1e-5 * hi.max(1.0);
-    let mut start = 0usize;
-    let mut out = Vec::with_capacity(count.min(len));
-    for col in 0..count {
-        if start >= len {
-            break;
-        }
-        if col + 1 == count {
-            out.push(start..len);
-            break;
-        }
-        let mut max_end = start + 1;
-        while max_end < len && span_height(bounds, start, max_end + 1) <= best {
-            max_end += 1;
-        }
-        let end = if max_end >= len {
-            len
-        } else {
-            find_valid_break(para, start, max_end, orphans, widows)
-                .unwrap_or_else(|| fallback_break(para, start, max_end, orphans))
-        };
-        out.push(start..end);
-        start = end;
-    }
-    out
+    dp_partition(bounds, para, count, best, false, orphans, widows, true)
+        .unwrap_or_else(|| partition_balanced(bounds, count))
 }
 
 impl TextSystem {
