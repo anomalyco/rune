@@ -90,3 +90,48 @@ fn web_fonts_shape_like_the_native_ones() {
     assert!(native.len() > 300);
     assert_eq!(native, web);
 }
+
+#[test]
+fn canonical_bundled_inter_registers_all_three_weights_without_scanning_name_aliases() {
+    use parley::fontique::{Blob, Collection, CollectionOptions, FontWeight};
+    use std::sync::Arc;
+
+    let mut collection = Collection::new(CollectionOptions { shared: false, system_fonts: false });
+    let mut aliases = crate::fonts::aliases::FamilyAliases::default();
+    let (registered, _) = crate::fonts::default_fonts::register_boot_fonts(&mut collection, &mut aliases, &[]);
+    assert!(!registered.is_empty(), "bundled Inter must register at least one family id");
+    assert_eq!(aliases.len(), 0, "canonical Inter registration must skip OpenType name-table alias scans");
+
+    let inter_id = collection.family_id(crate::fonts::default_fonts::BUNDLED_INTER_FAMILY).expect("Inter family");
+    let weights: Vec<f32> = collection
+        .family(inter_id)
+        .expect("Inter family data")
+        .fonts()
+        .iter()
+        .map(|f| f.weight().value())
+        .collect();
+    for expected in crate::fonts::default_fonts::BUNDLED_INTER_WEIGHTS {
+        assert!(weights.contains(&expected), "expected bundled Inter weight {expected} in {weights:?}");
+    }
+
+    // O(1) FaceWeights override works identically via register_canonical_blob_with.
+    let mut custom = Collection::new(CollectionOptions { shared: false, system_fonts: false });
+    let overrides = [FaceWeights { family: "Inter", weight: 500.0, range: (450.0, 550.0) }];
+    let blob = Blob::new(Arc::new(NATIVE[1]));
+    let ids = crate::fonts::face_weights::register_canonical_blob_with(
+        &mut custom,
+        blob,
+        "Inter",
+        500.0,
+        &overrides,
+    );
+    assert_eq!(ids.len(), 1);
+    let custom_weights: Vec<FontWeight> = custom
+        .family(ids[0])
+        .expect("custom Inter")
+        .fonts()
+        .iter()
+        .map(|f| f.weight())
+        .collect();
+    assert_eq!(custom_weights, vec![FontWeight::new(550.0)]);
+}

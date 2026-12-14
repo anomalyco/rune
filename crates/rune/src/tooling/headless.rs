@@ -164,7 +164,18 @@ pub fn headless<S: 'static>(app: crate::app::App<S>, args: Args) {
 /// `headless`, returning the error when argument/script/scene parsing or GPU/renderer setup fails,
 /// when a window whose own arguments aren't headless can't open, or when `--html` fails to write.
 pub(crate) fn try_headless<S: 'static>(mut app: crate::app::App<S>, args: Args) -> Result<(), StartError> {
-    crate::render::discard_prewarm();
+    struct DiscardPrewarmOnExit(bool);
+    impl Drop for DiscardPrewarmOnExit {
+        fn drop(&mut self) {
+            if self.0 {
+                crate::render::discard_prewarm();
+            }
+        }
+    }
+    if !args.first_pixels {
+        crate::render::discard_prewarm();
+    }
+    let _discard_unclaimed_prewarm = DiscardPrewarmOnExit(args.first_pixels);
     let _opened = OpenedGuard::new();
     let primary_key = app.primary_window_key().to_owned();
     if app.windows.is_empty() && !app.has_pending_headless_overlays() && args.desktop.is_none() {

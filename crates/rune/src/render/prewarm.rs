@@ -68,6 +68,7 @@ impl Slot {
         let thread = std::thread::Builder::new()
             .name("rune-gpu-prewarm".into())
             .spawn(move || {
+                crate::platform::macos::launch::interactive();
                 struct ActiveGuard(bool);
                 impl Drop for ActiveGuard {
                     fn drop(&mut self) {

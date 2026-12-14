@@ -223,12 +223,37 @@ impl HeadlessGpu {
                 (gpu, renderer)
             }
             None => {
-                let (gpu, renderer) = Gpu::for_headless_setup_with_policy(features, allow_software_gl, |gpu| {
-                    Renderer::try_new_classified(&gpu.device, target_format)
-                        .map_err(crate::render::SurfaceSetupError::from_shader)
-                })
-                .map_err(classify_headless_gpu_setup_error)?;
-                (Arc::new(gpu), renderer)
+                #[cfg(not(target_arch = "wasm32"))]
+                let prewarmed = if args.first_pixels {
+                    crate::render::warmup::take_prewarmed_gpu().and_then(|(gpu, mut renderer)| {
+                        if gpu.is_lost() || !gpu.device.features().contains(features) {
+                            return None;
+                        }
+                        if !allow_software_gl
+                            && gpu.backend() == wgpu::Backend::Gl
+                            && crate::gpu::pick::is_software_info(&gpu.adapter.get_info())
+                        {
+                            return None;
+                        }
+                        renderer.try_set_format(&gpu.device, target_format).ok()?;
+                        Some((Arc::new(gpu), renderer))
+                    })
+                } else {
+                    None
+                };
+                #[cfg(target_arch = "wasm32")]
+                let prewarmed: Option<(Arc<Gpu>, Renderer)> = None;
+                match prewarmed {
+                    Some(pair) => pair,
+                    None => {
+                        let (gpu, renderer) = Gpu::for_headless_setup_with_policy(features, allow_software_gl, |gpu| {
+                            Renderer::try_new_classified(&gpu.device, target_format)
+                                .map_err(crate::render::SurfaceSetupError::from_shader)
+                        })
+                        .map_err(classify_headless_gpu_setup_error)?;
+                        (Arc::new(gpu), renderer)
+                    }
+                }
             }
         };
         renderer.attach_gpu(&gpu);

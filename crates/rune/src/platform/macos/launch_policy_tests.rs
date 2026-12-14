@@ -98,15 +98,15 @@ fn defaults_to_plain_launch_for_both_bundles_and_bare_executables() {
 }
 
 #[test]
-fn promotes_foreground_for_activating_bundles_even_without_parallel_launch() {
-    // Plain launch keeps off-thread warm-up disabled by default, while bundled activating
-    // launches still promote main-thread foreground scheduling.
+fn promotes_foreground_for_activating_launches_even_when_unbundled_or_plain() {
+    // Plain launch keeps off-thread warm-up disabled by default, while activating non-accessory
+    // launches (both bundled .app and unbundled binaries) promote main-thread foreground QoS.
     assert!(!should_parallel_launch(true, false, false));
     assert!(!should_parallel_launch_for(true, false, false, true));
     assert!(should_promote_foreground(true, true));
+    assert!(should_promote_foreground(false, true));
 
-    // Bare executables and inactive/accessory launches never promote foreground scheduling.
-    assert!(!should_promote_foreground(false, true));
+    // Inactive and accessory launches never promote foreground scheduling.
     assert!(!should_promote_foreground(true, false));
     assert!(!should_promote_foreground(false, false));
 }

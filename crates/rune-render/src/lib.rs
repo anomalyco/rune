@@ -162,7 +162,7 @@ pub use offscreen::{OFFSCREEN_FORMAT, OFFSCREEN_FORMAT_LINEAR, Offscreen};
 pub use pass::blit::should_prefer_blit as should_prefer_backdrop_blit;
 #[cfg(target_arch = "wasm32")]
 pub use pipelines::cache::evict_by_id;
-#[cfg(any(target_os = "android", target_os = "linux"))]
+#[cfg(any(target_os = "android", target_os = "linux", target_os = "macos"))]
 pub use pipelines::cache::flush_pipeline_cache_async;
 #[cfg(any(target_arch = "wasm32", test, feature = "test-hooks"))]
 pub use pipelines::cache::without_cache as without_pipeline_cache;
@@ -217,15 +217,10 @@ pub fn backdrop_blur_visible(instance: &Instance, viewport: (u32, u32)) -> bool 
 /// atlas shrinks reclaim page 0 down to this floor.
 pub const ATLAS_START_ROWS: u32 = 256;
 
-/// Initial rows for glyph atlas page 0 on the GPU.
-///
-/// Desktop GPU targets pre-size page 0 to `1024` rows (`2048 × 1024` `R8Unorm` = `2.0 MiB`) so
-/// opening dense code/diff views with monospace, bold, and italic glyphs avoids `256 -> 512 -> 1024`
-/// page-0 reallocations and `rebind_all` storms. Mobile (`ios`, `android`) and `wasm32` keep
-/// `ATLAS_START_ROWS` (`256` rows = `512 KiB`) for tighter memory headroom.
-#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
-pub const ATLAS_PAGE0_START_ROWS: u32 = 1024;
-#[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
+/// Initial rows for glyph atlas page 0 on the GPU (`256` rows = `512 KiB`, matching
+/// [`ATLAS_START_ROWS`]). Power-of-two growth (`256 -> 512 -> 1024 -> 2048`) expands page 0 on
+/// demand when dense views fill more rows, saving `1.5 MiB` of upfront Frame-1 VRAM and reducing
+/// first-frame allocation cost across desktop, mobile, and web targets.
 pub const ATLAS_PAGE0_START_ROWS: u32 = ATLAS_START_ROWS;
 
 /// `RUNE_LOOP_CHECK=2` found a picture that differed from the whole frame's (`pixel_check`), so
@@ -397,6 +392,18 @@ impl Renderer {
     #[inline]
     pub fn device_key(&self) -> DeviceKey {
         self.device_key
+    }
+
+    #[inline]
+    pub(crate) fn first_frame_submitted(&self) -> bool {
+        self.first_frame_submitted.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Marks that the first frame has been submitted on this renderer (used when a secondary or
+    /// overlay renderer encodes into a command buffer submitted by the primary renderer).
+    #[inline]
+    pub fn note_first_frame_submitted(&self) {
+        self.first_frame_submitted.store(true, std::sync::atomic::Ordering::Release);
     }
 
     #[doc(hidden)]

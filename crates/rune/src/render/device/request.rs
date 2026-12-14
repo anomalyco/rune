@@ -383,7 +383,7 @@ impl Gpu {
         // Precompiled uber shaders: a metallib on macOS, DXBC on Windows.
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         let features = features | wgpu::Features::PASSTHROUGH_SHADERS;
-        #[cfg(any(target_os = "android", target_os = "linux"))]
+        #[cfg(any(target_os = "android", target_os = "linux", target_os = "macos"))]
         let features = features | wgpu::Features::PIPELINE_CACHE;
         features
     }
@@ -493,6 +493,10 @@ mod tests {
         assert_eq!(
             optional.contains(wgpu::Features::TEXTURE_FORMAT_P010),
             cfg!(all(feature = "media", target_os = "linux")),
+        );
+        assert_eq!(
+            optional.contains(wgpu::Features::PIPELINE_CACHE),
+            cfg!(any(target_os = "android", target_os = "linux", target_os = "macos")),
         );
 
         // Explicit compositor features pass through alongside Rune's optional defaults.
