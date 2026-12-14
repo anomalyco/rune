@@ -241,7 +241,7 @@ pub fn slice_has_layers_or_effects(instances: &[Instance]) -> bool {
 
 /// Immutable metadata describing one armed direct source-over retained layer uploaded into the
 /// window's GPU instance buffer at `[prefix_end .. prefix_end + retained_len)`.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ArmedPoseLayer {
     pub layer_id: RetainedLayerId,
     pub layer_generation: TargetGeneration,
@@ -297,7 +297,7 @@ impl PosePlan {
 }
 
 /// Explicit lifecycle state machine for the Phase 1 GPU pose-only fast path.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub enum PoseFastPathState {
     /// Standard full commit / CPU-splice path; no retained layer armed for GPU pose writes.
     #[default]
@@ -324,6 +324,15 @@ impl PoseFastPathState {
     /// Returns the armed layer metadata when currently `Armed`.
     #[inline]
     pub const fn armed(&self) -> Option<&ArmedPoseLayer> {
+        match self {
+            Self::Armed(a) => Some(a),
+            Self::Full | Self::PosePending { .. } | Self::Reconcile { .. } => None,
+        }
+    }
+
+    /// Returns a mutable reference to the armed layer metadata when currently `Armed`.
+    #[inline]
+    pub fn armed_mut(&mut self) -> Option<&mut ArmedPoseLayer> {
         match self {
             Self::Armed(a) => Some(a),
             Self::Full | Self::PosePending { .. } | Self::Reconcile { .. } => None,
@@ -365,7 +374,7 @@ pub struct PoseFrameInput {
 }
 
 /// Events driving [`step_pose_fast_path`].
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum PoseFastPathEvent {
     /// Arm one validated direct source-over retained layer after a full commit.
     Arm(ArmedPoseLayer),

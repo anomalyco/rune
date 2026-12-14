@@ -134,7 +134,7 @@ impl ScrollChromeDriver for NativeBarChromeDriver {
                 // Overlay fade opacity (`200 ms` `CSS_FADE`) and delayed `press-hover` hit gate
                 // are handled on `PoseOnly` without blocking arming; only thumb geometry/fill must
                 // be settled.
-                if !settled_visuals() {
+                if !settled_thumb() {
                     return None;
                 }
                 true
