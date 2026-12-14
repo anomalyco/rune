@@ -199,6 +199,7 @@ impl El {
         mut self,
         f: impl Fn(&S) -> Option<crate::DragItem> + 'static,
     ) -> Self {
+        crate::drag_out::register_drag_out();
         self.handlers.drag_out = Some(Rc::new(move |s| {
             f(s.cast::<S>()
                 .expect("handler registered for a different state type than the app's"))

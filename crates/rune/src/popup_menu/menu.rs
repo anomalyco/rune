@@ -102,12 +102,24 @@ pub enum PopupEntry {
 
 /// The items of a native pop-up or context menu. Ids must be unique across the menu and its
 /// submenus.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct PopupMenu {
     pub(crate) entries: Vec<PopupEntry>,
     pub(crate) selected: Option<String>,
     pub(crate) style: Option<PopupMenuStyle>,
     pub(crate) access_key: Option<char>,
+}
+
+impl Default for PopupMenu {
+    fn default() -> Self {
+        super::register_popup_menu();
+        Self {
+            entries: Vec::new(),
+            selected: None,
+            style: None,
+            access_key: None,
+        }
+    }
 }
 
 impl PopupMenu {

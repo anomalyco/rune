@@ -643,7 +643,7 @@ impl RuntimeCore {
             let drawn = pi.px as f32 * tk;
             if drawn <= 1e-4 { continue; }
             let fg = pi.fg.unwrap_or(pill_fg_default);
-            let kind = self.text.icon_kind(pi.icon);
+            let kind = crate::runtime::hooks::icon_kind(&mut self.text, pi.icon);
             let icon_o = o * reveal.map_or(1.0, |fade_rev| fade_rev.alpha(pi.start, node_time));
             if icon_o > 0.0005 && let Some(rec) = self.paint.fast.snapshot.as_deref_mut() {
                 emit_snapshot_inline_icon(rec, Some(i), pi.icon, kind, [at[0], at[1], drawn, drawn], fg, icon_o, inv_s);
@@ -690,7 +690,7 @@ impl RuntimeCore {
             let Some(icon) = pill.icon else { continue };
             let fg = pill.fg.unwrap_or(color);
             if drawn[0] <= 1e-4 { continue; }
-            let kind = self.text.icon_kind(icon);
+            let kind = crate::runtime::hooks::icon_kind(&mut self.text, icon);
             let icon_o = o * reveal.map_or(1.0, |fade_rev| fade_rev.alpha(pill.start, node_time));
             if icon_o > 0.0005 && let Some(rec) = self.paint.fast.snapshot.as_deref_mut() {
                 emit_snapshot_inline_icon(rec, Some(i), icon, kind, [at[0], at[1], drawn[0], drawn[0]], fg, icon_o, inv_s);

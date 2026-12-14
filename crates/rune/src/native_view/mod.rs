@@ -101,6 +101,27 @@ use self::stub::Backend;
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
+/// Registers the native-view paint and host coordinator hooks on first [`NativeView`],
+/// [`El::native_view`](crate::El::native_view), or [`El::native_view_under`](crate::El::native_view_under)
+/// use.
+#[inline]
+pub(crate) fn register_native_view() {
+    crate::runtime::hooks::register_native_view_paint();
+    #[cfg(target_os = "macos")]
+    macos::register_native_views();
+    #[cfg(target_os = "windows")]
+    windows::register_native_views();
+    #[cfg(all(
+        unix,
+        not(target_os = "macos"),
+        not(target_os = "ios"),
+        not(target_os = "android")
+    ))]
+    linux::register_native_views();
+    #[cfg(target_arch = "wasm32")]
+    web::register_native_views();
+}
+
 /// Where a hosted [`NativeView`] composites relative to Rune's canvas.
 ///
 /// - [`Self::Above`] (the default, used by [`El::native_view`](crate::El::native_view)) stacks
@@ -190,6 +211,7 @@ impl NativeView {
     /// Off the main thread or on platforms without native view hosting yet, returns an unbacked
     /// slot whose [`HasWindowHandle::window_handle`] returns `Err(HandleError::Unavailable)`.
     pub fn new() -> Self {
+        register_native_view();
         let id = NativeViewId::next();
         Self {
             inner: Rc::new(NativeViewInner {
@@ -496,6 +518,7 @@ impl crate::El {
     /// let _host = el().size(320.0, 200.0).radius(8.0).native_view(&slot);
     /// ```
     pub fn native_view(mut self, view: &NativeView) -> Self {
+        register_native_view();
         self.cold_mut().native_view = Some(view.with_placement(NativeViewPlacement::Above));
         self
     }
@@ -520,6 +543,7 @@ impl crate::El {
     /// On targets where [`NativeView::under_supported`] is `false`, records
     /// [`NativeViewPlacement::Above`] gracefully.
     pub fn native_view_under(mut self, view: &NativeView) -> Self {
+        register_native_view();
         let placement = if NativeView::under_supported() {
             NativeViewPlacement::Under
         } else {
@@ -535,6 +559,7 @@ impl crate::El {
         view: &NativeView,
         placement: NativeViewPlacement,
     ) -> Self {
+        register_native_view();
         self.cold_mut().native_view = Some(view.with_placement(placement));
         self
     }

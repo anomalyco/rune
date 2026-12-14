@@ -19,26 +19,39 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::*;
 
+mod icon;
+
+pub(crate) use icon::register_icon;
+pub(crate) use paint::native_view::register_native_view_paint;
+#[cfg(test)]
+pub(crate) use paint::native_view::native_view_paint_hook_registered;
+#[cfg(test)]
+pub(in crate::runtime) use icon::icon;
+pub(in crate::runtime) use icon::{
+    draw_tip_icon, icon_kind, icon_kind_source, icon_slots_ready, node_has_live_animated_icon,
+    paint_inline_icon, paint_leaf_icon, predict_icon_slots, sample_icon_slots,
+};
+
 /// Safe, lock-free one-way registration slot backed by [`OnceLock`] (zero `unsafe`).
-pub(in crate::runtime) struct HookSlot<T> {
+pub(crate) struct HookSlot<T> {
     inner: OnceLock<T>,
 }
 
 impl<T> HookSlot<T> {
     /// Creates an empty, unregistered hook slot.
-    pub(in crate::runtime) const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self { inner: OnceLock::new() }
     }
 
     /// Reads the registered hook table, or `None` if never registered.
     #[inline(always)]
-    pub(in crate::runtime) fn get(&self) -> Option<&T> {
+    pub(crate) fn get(&self) -> Option<&T> {
         self.inner.get()
     }
 
     /// Registers `hooks` once; concurrent or duplicate registrations are no-ops.
     #[inline]
-    pub(in crate::runtime) fn register(&self, hooks: T) {
+    pub(crate) fn register(&self, hooks: T) {
         self.inner.set(hooks).ok();
     }
 }

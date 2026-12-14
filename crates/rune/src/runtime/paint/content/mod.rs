@@ -1,7 +1,7 @@
 //! Leaf content painting inside a box: vector shapes, images, icons and rich text.
 
 pub(in crate::runtime) mod clip;
-pub(in crate::runtime::paint) mod icon;
+pub(in crate::runtime) mod icon;
 pub(in crate::runtime) mod shader;
 mod shape;
 pub(in crate::runtime) mod shape_patch;
@@ -128,7 +128,7 @@ impl RuntimeCore {
         let group = group_lit(&self.scene, &self.tree.nodes[i], b.group);
         self.paint_box_shape_and_pixels(i, &b);
         if let (Some((ic, _)), Some(tc)) = (self.tree.nodes[i].vis.icon.clone(), text_color) {
-            self.paint_leaf_icon(i, &b, &ic, group, tc);
+            crate::runtime::hooks::paint_leaf_icon(self, i, &b, &ic, group, tc);
             None
         } else if self.tree.nodes[i].text_spec().is_some_and(|t| t.positioned().is_some()) {
             let text_start = self.instances.len();
