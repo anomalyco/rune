@@ -12,7 +12,114 @@ pub(super) fn take_plain_ascii_fast_hits() -> usize {
     PLAIN_ASCII_FAST_HITS.with(|c| c.replace(0))
 }
 
+const ASCII_CMAP_CACHE_SLOTS: usize = 16;
+
+#[derive(Copy, Clone)]
+struct AsciiCmapEntry {
+    blob_id: u64,
+    face_index: u32,
+    mask: u128,
+}
+
+thread_local! {
+    static ASCII_CMAP_CACHE: std::cell::RefCell<([AsciiCmapEntry; ASCII_CMAP_CACHE_SLOTS], usize)> =
+        const {
+            std::cell::RefCell::new((
+                [AsciiCmapEntry {
+                    blob_id: 0,
+                    face_index: 0,
+                    mask: 0,
+                }; ASCII_CMAP_CACHE_SLOTS],
+                0,
+            ))
+        };
+}
+
+fn cached_ascii_cmap_mask(
+    blob_id: u64,
+    face_index: u32,
+    charmap: &parley::fontique::Charmap<'_>,
+) -> u128 {
+    if let Some(mask) = ASCII_CMAP_CACHE.with(|cache| {
+        let (entries, len) = &*cache.borrow();
+        entries[..*len]
+            .iter()
+            .find(|e| e.blob_id == blob_id && e.face_index == face_index)
+            .map(|e| e.mask)
+    }) {
+        return mask;
+    }
+    let mut mask = 0_u128;
+    for b in 0x20_u8..=0x7E_u8 {
+        if charmap.map(b).is_some_and(|g| g != 0) {
+            mask |= 1_u128 << b;
+        }
+    }
+    ASCII_CMAP_CACHE.with(|cache| {
+        let (entries, len) = &mut *cache.borrow_mut();
+        let slot = if *len < ASCII_CMAP_CACHE_SLOTS {
+            let idx = *len;
+            *len += 1;
+            idx
+        } else {
+            entries.rotate_left(1);
+            ASCII_CMAP_CACHE_SLOTS - 1
+        };
+        entries[slot] = AsciiCmapEntry {
+            blob_id,
+            face_index,
+            mask,
+        };
+    });
+    mask
+}
+
 impl TextSystem {
+    /// Resolves the first candidate face in `families` matching `(weight, italic)` that carries a
+    /// valid `cmap`, paired with its cached printable-ASCII (`0x20..=0x7E`) coverage bitmask.
+    ///
+    /// Queries only the explicit family stack (without script fallbacks) so any face covering all
+    /// ASCII bytes in the paragraph matches `parley`'s per-cluster `FontSelector` identically.
+    fn resolve_plain_ascii_font_hint(
+        &mut self,
+        families: &[FontFamilyName<'_>],
+        weight: f32,
+        italic: bool,
+    ) -> Option<(parley_engine::FontInstance, u128)> {
+        let mut query = self
+            .font_cx
+            .collection
+            .query(&mut self.font_cx.source_cache);
+        query.set_families(families.iter().map(|f| match f {
+            FontFamilyName::Named(name) => parley::fontique::QueryFamily::Named(name.as_ref()),
+            FontFamilyName::Generic(g) => parley::fontique::QueryFamily::Generic(*g),
+        }));
+        query.set_attributes(parley::fontique::Attributes {
+            width: parley::fontique::FontWidth::NORMAL,
+            style: if italic {
+                FontStyle::Italic
+            } else {
+                FontStyle::Normal
+            },
+            weight: FontWeight::new(weight),
+        });
+        let mut found = None;
+        query.matches_with(|font| {
+            let Some(charmap) = font.charmap() else {
+                return parley::fontique::QueryStatus::Continue;
+            };
+            let mask = cached_ascii_cmap_mask(font.blob.id(), font.index, &charmap);
+            found = Some((
+                parley_engine::FontInstance {
+                    font: parley_engine::FontData::new(font.blob.clone(), font.index),
+                    synthesis: font.synthesis,
+                },
+                mask,
+            ));
+            parley::fontique::QueryStatus::Stop
+        });
+        found
+    }
     /// Direct shaping fast path for plain, printable, single-line ASCII text with no spans,
     /// span styles, inline extras, tabs, script fallbacks, `trak`, or Windows system-font
     /// weight/bold overrides. Falls back to the full path if `plain_ascii_single_face_clean`
@@ -84,6 +191,7 @@ impl TextSystem {
         } else {
             self.layouts.take_recycled(text.len())
         };
+        let ascii_hint = self.resolve_plain_ascii_font_hint(sans, style.weight, style.italic);
         let layout = Rc::make_mut(&mut layout_rc);
         {
             let mut b = self
@@ -135,18 +243,25 @@ impl TextSystem {
             if style.tracking != 0.0 {
                 b.push_default(StyleProperty::LetterSpacing(style.tracking));
             }
-            crate::fonts::web_fallback::build_layout_into(
-                b,
-                layout,
-                text,
-                byte_order,
-                no_wrap_analysis,
-                sans,
-                &[],
-                mono_style,
-                &[],
-                &[],
-            );
+            let build = || {
+                crate::fonts::web_fallback::build_layout_into(
+                    b,
+                    layout,
+                    text,
+                    byte_order,
+                    no_wrap_analysis,
+                    sans,
+                    &[],
+                    mono_style,
+                    &[],
+                    &[],
+                );
+            };
+            if let Some((ref hint_font, hint_mask)) = ascii_hint {
+                parley_engine::Shaper::with_ascii_font_hint(hint_font, hint_mask, build);
+            } else {
+                build();
+            }
         }
         layout.break_all_lines(max_width);
         if !self.plain_ascii_single_face_clean(layout, predicted_family_feats.as_deref(), false) {

@@ -245,9 +245,10 @@ impl<'a> From<ShapePlanKey<'a>> for ShapePlanId {
 }
 
 /// Minimum plain-ASCII runs on a cached `ShapePlan` before building an [`AsciiShapeTable`].
-/// Deferring past initial UI frame launches avoids synchronous OpenType table audits and
-/// single-glyph `harfrust` probes on Frame 0 while keeping hot prose and scroll workloads warm.
-pub(crate) const ASCII_TABLE_WARMUP_RUNS: u8 = 24;
+/// Deferring past initial single-run UI labels avoids synchronous OpenType table audits and
+/// single-glyph `harfrust` probes on Frame 0 while warming quickly on short paragraphs and
+/// repeated prose.
+pub(crate) const ASCII_TABLE_WARMUP_RUNS: u8 = 8;
 
 /// Explicit lazy state machine for per-`ShapePlan` ASCII fast-path eligibility
 /// (Rune: `vendor/parley_engine.patch`).
