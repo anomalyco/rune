@@ -94,15 +94,7 @@ impl RuntimeCore {
                 mb.layer_instance = bridge.shifts.offset_for(mb.layer_instance);
             }
             for sfb in &mut self.paint.layer_scroll_fade_blurs {
-                sfb.layer_instance = bridge.shifts.offset_for(sfb.layer_instance);
-                for r in &mut sfb.exempt_ranges {
-                    r.start = bridge.shifts.offset_for(r.start);
-                    r.end = bridge.shifts.offset_for(r.end);
-                }
-                sfb.refresh_hash();
-                if let Some(m) = self.instances.get_mut(sfb.layer_instance as usize) {
-                    m.uv = crate::render::pack_u64_f32(sfb.state_hash);
-                }
+                shift_scroll_fade_blur_for_splice(sfb, &bridge.shifts, &mut self.instances);
             }
             for bf in &mut self.paint.backdrop_filters {
                 bf.instance = bridge.shifts.offset_for(bf.instance);
@@ -742,6 +734,30 @@ fn retain_shifted_rects(
         }
     }
     vec.truncate(write);
+}
+
+/// Shifts a `LayerScrollFadeBlurDraw` and its half-open `[start, end)` sticky `exempt_ranges`
+/// across retained splices, preserving exclusive-end semantics (`z_slot < r.end`) so a retained
+/// layer spliced immediately after an exempt range is never absorbed into it.
+pub(super) fn shift_scroll_fade_blur_for_splice(
+    sfb: &mut crate::render::LayerScrollFadeBlurDraw,
+    shifts: &rune_present::composite::CompositeShifts,
+    instances: &mut [Instance],
+) {
+    sfb.layer_instance = shifts.offset_for(sfb.layer_instance);
+    for r in &mut sfb.exempt_ranges {
+        if r.start < r.end {
+            r.start = shifts.offset_for(r.start);
+            r.end = shifts.offset_for(r.end - 1).saturating_add(1);
+        } else {
+            r.start = shifts.offset_for(r.start);
+            r.end = r.start;
+        }
+    }
+    sfb.refresh_hash();
+    if let Some(m) = instances.get_mut(sfb.layer_instance as usize) {
+        m.uv = crate::render::pack_u64_f32(sfb.state_hash);
+    }
 }
 
 /// Applies deterministic `z_slot` splice offsets from `bridge.base_*_offsets` so repeated

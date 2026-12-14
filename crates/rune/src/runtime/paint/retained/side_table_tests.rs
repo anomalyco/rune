@@ -15,7 +15,7 @@ use crate::render::{
 };
 use crate::{
     BackdropBlur, Color, Cx, El, ElementShader, Env, MotionBlur, Runtime, ScrollFade, ScrollSpec,
-    ShaderSpec, col, el,
+    ShaderSpec, WheelEvent, col, el,
 };
 
 const BG: Color = Color { r: 0.08, g: 0.10, b: 0.14, a: 1.0 };
@@ -341,6 +341,13 @@ fn pose_chrome_effect_rects_clear_validates_chrome_motion_blur_reach_and_span() 
     let mut rt = Runtime::new((), view, (260.0, 240.0), Env::new(true, 1.0));
     let _ = rt.frame(0.0);
     let _ = rt.present_arm_pose_headless([260, 240]).expect("arm pose");
+    rt.wheel_event(
+        WheelEvent::new(0.0, -72.0)
+            .at(120.0, 110.0)
+            .precise(false)
+            .notch(true),
+    );
+    assert!(rt.core().retained_present_animating());
     let retained_start = rt
         .core()
         .paint
@@ -427,4 +434,140 @@ fn pose_chrome_effect_rects_clear_validates_chrome_motion_blur_reach_and_span() 
     );
     rt.core_mut().paint.layer_motion_blurs.clear();
     rt.present_shutdown();
+}
+#[test]
+fn exempt_range_exclusive_end_does_not_absorb_following_sibling_on_splice_or_isolate() {
+    use rune_paint::{Blend, ClipCurve, Instance, LayerSpec, NO_CLIP};
+    use rune_present::composite::{CompositeShift, CompositeShifts};
+
+    use crate::render::{LayerScrollFadeBlurDraw, ScrollFadeBlurEdge, ScrollFadeExemptRange};
+
+    let make_sfb = |ranges: Vec<ScrollFadeExemptRange>| {
+        let mut sfb = LayerScrollFadeBlurDraw::new(
+            1,
+            [0.0, 0.0, 120.0, 80.0],
+            [
+                ScrollFadeBlurEdge::default(),
+                ScrollFadeBlurEdge { strip_width_px: 24.0, sigma_edge_px: 4.0 },
+                ScrollFadeBlurEdge::default(),
+                ScrollFadeBlurEdge::default(),
+            ],
+        )
+        .expect("active scroll fade blur");
+        sfb.exempt_ranges = ranges;
+        sfb.refresh_hash();
+        sfb
+    };
+
+    // 1. Direct `shift_instances_from`: insertion at exclusive `r.end` must NOT extend `r.end`.
+    let mut sfb = make_sfb(vec![
+        ScrollFadeExemptRange { start: 2, end: 5, edge_mask: 1 << 1 },
+        ScrollFadeExemptRange { start: 5, end: 5, edge_mask: 1 << 1 },
+    ]);
+    sfb.shift_instances_from(5, 3);
+    assert_eq!(sfb.layer_instance, 1);
+    assert_eq!(sfb.exempt_ranges[0], ScrollFadeExemptRange { start: 2, end: 5, edge_mask: 1 << 1 });
+    assert_eq!(sfb.exempt_ranges[1], ScrollFadeExemptRange { start: 8, end: 8, edge_mask: 1 << 1 });
+
+    // Insertion strictly inside `[2, 5)` extends `end` only; insertion at `start` shifts both.
+    let mut sfb_inner = make_sfb(vec![ScrollFadeExemptRange { start: 2, end: 5, edge_mask: 1 << 1 }]);
+    sfb_inner.shift_instances_from(4, 2);
+    assert_eq!(sfb_inner.exempt_ranges[0], ScrollFadeExemptRange { start: 2, end: 7, edge_mask: 1 << 1 });
+    sfb_inner.shift_instances_from(2, 3);
+    assert_eq!(sfb_inner.exempt_ranges[0], ScrollFadeExemptRange { start: 5, end: 10, edge_mask: 1 << 1 });
+
+    // 2. `finish_retained_paint` splice helper: retained splice at `z_slot == r.end` must NOT extend `r.end`.
+    let mut sfb_splice = make_sfb(vec![
+        ScrollFadeExemptRange { start: 2, end: 5, edge_mask: 1 << 1 },
+        ScrollFadeExemptRange { start: 5, end: 5, edge_mask: 1 << 1 },
+    ]);
+    let mut instances = vec![
+        Instance::begin_layer(
+            [0.0, 0.0, 120.0, 80.0],
+            NO_CLIP,
+            LayerSpec { opacity: 1.0, blend: Blend::SourceOver, blur: 0.0, clip_radius: 0.0, clip_curve: ClipCurve::Circular },
+        );
+        12
+    ];
+    let shifts = CompositeShifts {
+        entries: vec![CompositeShift { z_slot: 5, surface_slot: 0, inserted: 4 }],
+    };
+    super::fallback::shift_scroll_fade_blur_for_splice(&mut sfb_splice, &shifts, &mut instances);
+    assert_eq!(sfb_splice.layer_instance, 1);
+    assert_eq!(
+        sfb_splice.exempt_ranges[0],
+        ScrollFadeExemptRange { start: 2, end: 5, edge_mask: 1 << 1 },
+        "retained splice at z_slot == exempt_range.end must not absorb following sibling"
+    );
+    assert_eq!(
+        sfb_splice.exempt_ranges[1],
+        ScrollFadeExemptRange { start: 9, end: 9, edge_mask: 1 << 1 },
+        "empty range at z_slot == start == end stays empty"
+    );
+    assert_eq!(instances[1].uv, pack_u64_f32(sfb_splice.state_hash));
+
+    // Splice strictly before `start` shifts `[2, 5)` cleanly to `[6, 9)` without changing length.
+    let mut sfb_before = make_sfb(vec![ScrollFadeExemptRange { start: 2, end: 5, edge_mask: 1 << 1 }]);
+    let shifts_before = CompositeShifts {
+        entries: vec![CompositeShift { z_slot: 1, surface_slot: 0, inserted: 4 }],
+    };
+    super::fallback::shift_scroll_fade_blur_for_splice(&mut sfb_before, &shifts_before, &mut instances);
+    assert_eq!(sfb_before.layer_instance, 5);
+    assert_eq!(sfb_before.exempt_ranges[0], ScrollFadeExemptRange { start: 6, end: 9, edge_mask: 1 << 1 });
+    assert_eq!(instances[5].uv, pack_u64_f32(sfb_before.state_hash));
+
+    // 3. End-to-end `isolate_opacity`: fallback retained sibling right after a section whose
+    //    nested sticky header paints last inserts `Kind::Layer` at `inst_start == exempt_range.end`
+    //    and must NOT extend `exempt_range.end`.
+    fn run_sibling(opacity: f32) -> Runtime<f32> {
+        let mut rt = Runtime::new(
+            opacity,
+            |op: &f32, _: &mut Cx<f32>| {
+                let spec = RetainedLayerSpec::new(RetainedLayerId(7310)).with_opacity(*op);
+                el().w_full().h_full().fill(BG).child(
+                    col()
+                        .key("outer-sfb")
+                        .size(160.0, 120.0)
+                        .scroll(ScrollSpec::default())
+                        .scroll_fade(ScrollFade::strength(24.0).blur(4.0))
+                        .child(
+                            col()
+                                .w_full()
+                                .child(el().w_full().h(20.0).fill(FG_A).sticky_top(0.0))
+                                .child(el().w_full().h(40.0).fill(FG_B)),
+                        )
+                        .child(
+                            el().key("after-sticky")
+                                .w_full()
+                                .h(80.0)
+                                .fill(FG_B)
+                                .retained_layer(spec),
+                        )
+                        .children((0..12).map(|_| el().w_full().h(24.0).fill(FG_B))),
+                )
+            },
+            (200.0, 160.0),
+            Env::new(true, 1.0),
+        );
+        let _ = rt.frame(0.0);
+        rt.update(|_, tx| tx.scroll_to_instant("outer-sfb", 0.0, 40.0));
+        let _ = rt.frame(1.0 / 60.0);
+        rt
+    }
+
+    let plain = run_sibling(1.0);
+    let isolated = run_sibling(0.5);
+    assert_eq!(plain.core().layer_scroll_fade_blurs().len(), 1);
+    assert_eq!(isolated.core().layer_scroll_fade_blurs().len(), 1);
+    let r_plain = plain.core().layer_scroll_fade_blurs()[0].exempt_ranges[0];
+    let r_iso = isolated.core().layer_scroll_fade_blurs()[0].exempt_ranges[0];
+    assert_eq!(
+        r_iso, r_plain,
+        "isolate_opacity on sibling immediately after sticky header must not extend exempt_range.end"
+    );
+    assert_eq!(
+        isolated.core().instances[r_iso.end as usize].kind(),
+        Some(Kind::Layer),
+        "following isolated sibling's opening Kind::Layer starts at exclusive exempt_range.end"
+    );
 }
