@@ -189,9 +189,9 @@ pub(in crate::runtime) struct PaintKeep {
     prev_nodes_gen: Option<u64>,
     old_identity_len: Option<usize>,
     end_nodes_gen: Option<u64>,
-    pub(super) same_topo: scan::SameTopoState,
-    pub(super) prev_plain_own: Option<u64>,
-    pub(super) prev_any_screen_box: bool,
+    same_topo: scan::SameTopoState,
+    prev_plain_own: Option<u64>,
+    prev_any_screen_box: bool,
     /// What `keep_begin` found for each node while copying is on: its own key, so `keep_open`
     /// doesn't ask again.
     own_at: Vec<u64>,
