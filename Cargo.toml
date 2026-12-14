@@ -304,8 +304,9 @@ strip = "debuginfo"
 opt-level = 0
 
 [profile.release]
+opt-level = "s"
 lto = "thin"
-codegen-units = 16
+codegen-units = 1
 strip = "symbols"
 
 # Keep the optional `math` sandbox interpreter compact (saves ~558 KiB in FAT-LTO release builds
@@ -320,6 +321,21 @@ opt-level = "z"
 opt-level = "z"
 [profile.release.package.wasmparser]
 opt-level = "z"
+
+# Keep small, compute-dense inner-loop leaf crates at -O2/-O3 so motion springs, instance packing,
+# layout, glyph/path rasterization, and content hashing stay fast while the workspace builds at -Os.
+[profile.release.package.rune-motion]
+opt-level = 3
+[profile.release.package.rune-paint]
+opt-level = 3
+[profile.release.package.rune-taffy]
+opt-level = 2
+[profile.release.package.zeno]
+opt-level = 3
+[profile.release.package.blake3]
+opt-level = 3
+[profile.release.package.rune-tiny-skia-path]
+opt-level = 3
 
 # Benchmarks and perf numbers. Same codegen as release, keeping symbols for profiling and
 # pinned flags for comparable timings. The runtime bench scripts refuse binaries built with any other profile.
