@@ -12,9 +12,11 @@ use std::ops::Range;
 use std::sync::OnceLock;
 
 use super::Layers;
-use crate::{ActivePass, Atlas, EffectBackdropHook, Instance, Renderer, backdrop_blur};
+#[cfg(all(not(target_arch = "wasm32"), any(test, feature = "test-hooks")))]
+use crate::breaker;
 #[cfg(not(target_arch = "wasm32"))]
-use crate::{breaker, layer_blur};
+use crate::layer_blur;
+use crate::{ActivePass, Atlas, EffectBackdropHook, Instance, Renderer, backdrop_blur};
 
 /// Dispatch table for all offscreen layer-effect passes, pool trims, and warm builders.
 #[allow(clippy::type_complexity)]

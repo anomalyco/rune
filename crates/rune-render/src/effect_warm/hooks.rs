@@ -82,6 +82,7 @@ pub fn register_for_effects(effects: PrewarmEffects) {
 }
 
 /// Returns the registered effect-warm hooks, or `None` if no prewarm entrypoint has run.
+#[cfg(not(target_arch = "wasm32"))]
 #[inline(always)]
 pub(crate) fn get() -> Option<&'static EffectWarmHooks> {
     EFFECT_WARM_HOOK.get()
