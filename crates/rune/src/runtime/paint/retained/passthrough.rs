@@ -154,7 +154,7 @@ impl RuntimeCore {
     /// `(commit_gen, nodes_gen)` and `(scroll_offset, half_span)` so subsequent frames in the
     /// same viewport span route directly to open-time zero-overscan pass-through
     /// (`BASE_CAPTURE_SLOT = 0`), while scrolling a full viewport away re-probes `PoseOnly`.
-    fn record_close_ineligible_memo(
+    pub(super) fn record_close_ineligible_memo(
         &mut self,
         id: RetainedLayerId,
         scroll_offset: [f32; 2],
@@ -677,4 +677,92 @@ impl RuntimeCore {
         }
         false
     }
+
+    #[inline]
+    fn pose_extra_telemetry_slot(
+        &self,
+    ) -> std::rc::Rc<std::cell::RefCell<RuntimePoseExtraTelemetry>> {
+        let _scope = self.host.companion.scope(self.commit.commit_gen());
+        crate::runtime_slot(RuntimePoseExtraTelemetry::default, None)
+    }
+
+    /// Records a committed GPU pose arm on this runtime's supplemental telemetry slot.
+    #[inline]
+    pub(crate) fn record_pose_arm_committed(&self) {
+        self.pose_extra_telemetry_slot()
+            .borrow_mut()
+            .0
+            .record_arm_committed();
+    }
+
+    /// Records a granular `PoseNoArmedReason` sub-reason on this runtime's supplemental telemetry slot.
+    #[inline]
+    pub(super) fn record_pose_no_armed_subreason(&self, reason: rune_present::PoseNoArmedReason) {
+        self.pose_extra_telemetry_slot()
+            .borrow_mut()
+            .0
+            .record_no_armed_subreason(reason);
+    }
+
+    /// Merges supplemental runtime arm-commit and `NoArmedLayer` sub-reason counters into `tel`.
+    #[inline]
+    pub(super) fn merge_pose_extra_telemetry(&self, tel: &mut crate::present::PoseTelemetry) {
+        if self.paint.present.is_some() || self.tree.has_retained_layer {
+            let slot = self.pose_extra_telemetry_slot();
+            tel.merge_subcounters(&slot.borrow().0);
+        }
+    }
+
+    /// Classifies why `viewport_id` currently has no armed GPU pose layer.
+    pub(super) fn classify_unarmed_pose_subreason(
+        &self,
+        viewport_id: rune_motion::NodeId,
+        can_lazy_arm: bool,
+    ) -> rune_present::PoseNoArmedReason {
+        use crate::present::{PoseFastPathState, PresentBridge};
+        use rune_present::PoseNoArmedReason;
+        let Some(bridge) = self.paint.present.as_deref() else {
+            return PoseNoArmedReason::NotCaptured;
+        };
+        if matches!(bridge.pose_state(), PoseFastPathState::Reconcile { .. }) {
+            return PoseNoArmedReason::Reconciling;
+        }
+        if !bridge.has_active_layers() || bridge.contents.is_empty() {
+            return PoseNoArmedReason::NotCaptured;
+        }
+        if can_lazy_arm {
+            return PoseNoArmedReason::NotYetCommitted;
+        }
+        if bridge.consecutive_zero_pose_arms() >= PresentBridge::MAX_ZERO_YIELD_REARMS {
+            return PoseNoArmedReason::Invalidated;
+        }
+        if !bridge.has_base_stream() {
+            return PoseNoArmedReason::NoDirectSurface;
+        }
+        if self.has_continuous_pose_blocker_for(Some(viewport_id)) {
+            return PoseNoArmedReason::Disabled;
+        }
+        if !self.viewport_allows_pose_only_scroll(viewport_id) {
+            return PoseNoArmedReason::NotScrollable;
+        }
+        PoseNoArmedReason::Other
+    }
+
+    /// Classifies and records a `NoArmedLayer` sub-reason at the frame-gate rejection boundary.
+    pub(super) fn record_gate_no_armed_subreason(&self) {
+        use crate::present::PoseFastPathState;
+        use rune_present::PoseNoArmedReason;
+        let sub = match self.paint.present.as_deref() {
+            None => PoseNoArmedReason::NotCaptured,
+            Some(b) if matches!(b.pose_state(), PoseFastPathState::Reconcile { .. }) => {
+                PoseNoArmedReason::Reconciling
+            }
+            Some(b) if b.contents.is_empty() => PoseNoArmedReason::NotCaptured,
+            Some(_) => PoseNoArmedReason::NotYetCommitted,
+        };
+        self.record_pose_no_armed_subreason(sub);
+    }
 }
+
+#[derive(Default)]
+struct RuntimePoseExtraTelemetry(crate::present::PoseTelemetry);

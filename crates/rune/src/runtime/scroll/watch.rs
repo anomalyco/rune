@@ -30,6 +30,7 @@ enum PendingTell {
         std::rc::Rc<dyn crate::present::ScrollChromeDriver>,
         crate::ScrollPos,
         bool,
+        bool,
     ),
 }
 
@@ -91,11 +92,12 @@ impl RuntimeCore {
             if n.hidden() { continue; }
             let Some(driver) = n.cold.get().and_then(|c| c.rare.get()).and_then(|r| r.scroll_chrome.as_ref()) else { continue };
             let Some(st) = self.scroll.scrolls.get_mut(&n.id) else { continue };
-            let Some(old) = st.chrome_watch.told else { continue };
+            let prev = st.chrome_watch.told;
+            let source = prev.map_or(crate::ScrollSource::None, |old| old.source);
             let offset = [st.x.offset as f32, st.offset as f32 + st.slack.height()];
             let max = [st.x.max as f32, st.max as f32];
-            let at = viewport_scroll_pos(n, &self.scene, offset, max, old.source);
-            if same_geometry(old, at) {
+            let at = viewport_scroll_pos(n, &self.scene, offset, max, source);
+            if prev.is_some_and(|old| same_geometry(old, at)) {
                 continue;
             }
             // Drivers without a geometry-only path still need the corrected offset
@@ -117,6 +119,21 @@ impl RuntimeCore {
         let now = self.clock;
         let mut expired_hold = false;
         let mut calls: Vec<PendingTell> = Vec::new();
+        let wheel_phased = self.scroll.wheel_active_phased(now);
+        let coast_id = match self.pointer.touch_scroll() {
+            Some(super::touch::TouchScroll::Coasting { id, .. }) => Some(id),
+            _ => None,
+        };
+        let (wants_pose_arm, armed_root) = self
+            .paint
+            .present
+            .as_deref()
+            .map_or((false, None), |b| {
+                (
+                    b.wants_lazy_pose_arm(),
+                    b.armed_pose_layer().map(|a| a.root_node),
+                )
+            });
         let lists = self.node_lists();
         for &i in &lists.on_scroll_offset {
             let n = &self.tree.nodes[i];
@@ -135,6 +152,7 @@ impl RuntimeCore {
             let Some(st) = self.scroll.scrolls.get_mut(&n.id) else {
                 continue;
             };
+            let wheel_active = st.mode.wheel().is_some();
             let (by_hand, source) = match scroll_mode::step(&mut st.mode, ModeEvent::Take)
                 .into_iter()
                 .next()
@@ -160,10 +178,21 @@ impl RuntimeCore {
                 }
             }
             if let Some(c) = chrome {
+                let suppress_glide = by_hand
+                    || wheel_active
+                    || wheel_phased
+                    || coast_id == Some(n.id)
+                    || wants_pose_arm
+                    || armed_root == Some(n.id);
                 expired_hold |= c.poll_expired_pose_hold(now);
                 for effect in step_chrome(&mut st.chrome_watch, at, c, by_hand) {
                     let Effect::Tell { at, scrolled } = effect;
-                    calls.push(PendingTell::Chrome(c.clone(), at, scrolled));
+                    calls.push(PendingTell::Chrome(
+                        c.clone(),
+                        at,
+                        scrolled,
+                        scrolled || suppress_glide,
+                    ));
                 }
             }
         }
@@ -174,9 +203,9 @@ impl RuntimeCore {
                     f(*at);
                     SCROLL_WATCH_STATE.set(prev_ctx);
                 }
-                PendingTell::Chrome(c, at, scrolled) => {
+                PendingTell::Chrome(c, at, scrolled, suppress_glide) => {
                     let prev_ctx = SCROLL_WATCH_STATE.replace((*scrolled, instant, now));
-                    c.on_normal_scroll(*at, *scrolled, instant, now);
+                    c.on_normal_scroll(*at, *suppress_glide, instant, now);
                     SCROLL_WATCH_STATE.set(prev_ctx);
                 }
             }

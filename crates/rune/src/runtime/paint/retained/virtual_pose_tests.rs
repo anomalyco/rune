@@ -893,3 +893,102 @@ fn fail_closed_rejects_multiple_nested_2d_eager_pinned_rebased_focused_and_mutat
         Err(PoseRejectReason::UnrelatedDirtyOrCommit)
     );
 }
+
+#[test]
+fn unrelated_sibling_commit_keeps_virtual_window_certificate_live_while_list_mutation_disarms() {
+    #[derive(Clone)]
+    struct SiblingState {
+        sibling_tick: u64,
+        list_ver: u64,
+        rows: usize,
+    }
+
+    fn sibling_view(s: &SiblingState, _: &mut Cx<SiblingState>) -> El {
+        let rows = s.rows;
+        let list_pane = crate::memo("tl-memo", (s.list_ver, rows), move || {
+            let list = col()
+                .key("vlist")
+                .w_full()
+                .growth(GrowthSpec::default())
+                .virtual_rows(
+                    rows,
+                    32.0,
+                    |_: &SiblingState, i| format!("row-{i}").into(),
+                    |_: &SiblingState, i| {
+                        el().size(180.0, 32.0)
+                            .fill(if i % 2 == 0 { BAND_A } else { BAND_B })
+                            .child(text(format!("row {i}")))
+                    },
+                );
+            let spec = RetainedLayerSpec::new(RetainedLayerId(42))
+                .with_scroll(ScrollConfig::vertical(PopulatedRange::default(), 0.0));
+            col()
+                .key("sc-tl")
+                .absolute(10.0, 36.0)
+                .size(200.0, 150.0)
+                .fill(SCROLLER_BG)
+                .scroll(ScrollSpec::default())
+                .child(list)
+                .retained_layer(spec)
+        });
+        el().w_full()
+            .h_full()
+            .fill(WIN_BG)
+            .child(
+                el().key("sib-badge")
+                    .absolute(10.0, 6.0)
+                    .size(200.0, 24.0)
+                    .child(text(format!("tick {}", s.sibling_tick))),
+            )
+            .child(list_pane)
+    }
+
+    let mut rt = Runtime::new(
+        SiblingState {
+            sibling_tick: 0,
+            list_ver: 0,
+            rows: 80,
+        },
+        sibling_view,
+        (240.0, 210.0),
+        Env::new(true, 1.0),
+    );
+    settle_initial(&mut rt);
+    arm_bridge_direct(&mut rt, [240, 210]);
+    let armed = *rt
+        .core()
+        .paint
+        .present
+        .as_deref()
+        .unwrap()
+        .armed_pose_layer()
+        .expect("armed virtual layer");
+    let cert0 = armed.virtual_window.expect("VirtualWindowCertificate");
+    assert_eq!(rt.core().verify_armed_virtual_window_live(&armed, None), Ok(()));
+
+    // Unrelated sibling UI commit bumps `commit_gen` without touching the memoized scrollport:
+    // `VirtualWindowCertificate` liveness remains valid (`Ok(())`)!
+    rt.update(|s, _| s.sibling_tick += 1);
+    let _ = rt.frame(1.0 / 60.0);
+    assert!(
+        rt.core().commit.commit_gen() > cert0.commit_gen,
+        "sibling update must advance global commit_gen"
+    );
+    assert_eq!(
+        rt.core().verify_armed_virtual_window_live(&armed, None),
+        Ok(()),
+        "unrelated sibling commit must not disarm scrollport-scoped VirtualWindowCertificate"
+    );
+
+    // Real virtual-list mutation invalidates the certificate fail-closed (`GenerationMismatch`).
+    rt.update(|s, _| {
+        s.list_ver += 1;
+        s.rows += 20;
+    });
+    let _ = rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.core().verify_armed_virtual_window_live(&armed, None),
+        Err(PoseRejectReason::GenerationMismatch),
+        "real virtual-list mutation must disarm VirtualWindowCertificate fail-closed"
+    );
+}

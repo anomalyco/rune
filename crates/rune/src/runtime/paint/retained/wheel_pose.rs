@@ -98,6 +98,7 @@ impl RuntimeCore {
                     aim_offset,
                     &bridge.contents[0],
                 ));
+            let sub = self.classify_unarmed_pose_subreason(viewport_id, can_lazy_arm);
             if let Some(bridge) = self.paint.present.as_deref_mut() {
                 bridge.record_pose_wheel_frame();
                 if can_lazy_arm {
@@ -105,6 +106,7 @@ impl RuntimeCore {
                 }
                 bridge.record_pose_rejection(PoseRejectReason::NoArmedLayer);
             }
+            self.record_pose_no_armed_subreason(sub);
             return false;
         };
 
@@ -185,6 +187,7 @@ impl RuntimeCore {
         {
             return;
         }
+        let sub = self.classify_unarmed_pose_subreason(viewport_id, false);
         let Some(bridge) = self.paint.present.as_deref_mut() else {
             return;
         };
@@ -194,6 +197,7 @@ impl RuntimeCore {
         bridge.record_pose_wheel_frame();
         bridge.request_lazy_pose_arm();
         bridge.record_pose_rejection(PoseRejectReason::NoArmedLayer);
+        self.record_pose_no_armed_subreason(sub);
     }
 
     fn viewport_allows_passthrough_pose_prearm(
@@ -330,7 +334,9 @@ impl RuntimeCore {
             return Err(PoseRejectReason::UnrelatedDirtyOrCommit);
         }
         let now_clock = self.now_clock();
-        if (self.motion.anim_sources() & !self.pose_frame_allowed_anim_sources(now_clock)) != 0 {
+        let allowed = self.pose_frame_allowed_anim_sources(now_clock)
+            | if self.only_armed_chrome_opacity_tracks_active() { AnimSource::TRACKS } else { 0 };
+        if (self.motion.anim_sources() & !allowed) != 0 {
             return Err(PoseRejectReason::UnrelatedDirtyOrCommit);
         }
         if !self.scroll.requests.is_empty()
@@ -702,7 +708,7 @@ impl RuntimeCore {
             crate::present::PoseFastPathState::Armed(_)
         );
         let active_wheel_gesture = active_runtime_glide || wheel_only || can_take_pose;
-        match classify_pose_gate_rejection(PoseGateRejectInput {
+        let record_no_armed = match classify_pose_gate_rejection(PoseGateRejectInput {
             reason,
             was_armed,
             active_wheel_gesture,
@@ -715,18 +721,20 @@ impl RuntimeCore {
                     let _ = bridge.invalidate_pose(reason, None, Vec2::ZERO);
                 }
                 bridge.request_same_gesture_rearm();
+                false
             }
             PoseGateRejectAction::Disarm => {
                 bridge.clear_lazy_pose_arm();
                 let _ = bridge.invalidate_pose(reason, None, Vec2::ZERO);
+                false
             }
             PoseGateRejectAction::RecordOnly { rearm } => {
-                if rearm {
-                    bridge.request_same_gesture_rearm();
-                }
+                if rearm { bridge.request_same_gesture_rearm(); }
                 bridge.record_pose_rejection(reason);
+                reason == PoseRejectReason::NoArmedLayer
             }
-        }
+        };
+        if record_no_armed { self.record_gate_no_armed_subreason(); }
     }
 }
 

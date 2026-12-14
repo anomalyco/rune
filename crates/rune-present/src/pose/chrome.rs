@@ -55,6 +55,56 @@ impl Default for PoseChromeQuad {
     }
 }
 
+impl PoseChromeQuad {
+    /// Returns a copy of this chrome quad with its premultiplied `fill`, `border`, and
+    /// `params[3]` scaled from its template opacity (`instance.params[3]`) to `opacity`.
+    #[inline]
+    pub fn with_opacity(mut self, opacity: f32) -> Option<Self> {
+        self.instance = scale_thumb_instance_opacity(self.instance, opacity)?;
+        Some(self)
+    }
+
+    /// Scales this chrome quad's premultiplied `fill`, `border`, and `params[3]` in place to
+    /// `opacity`, returning `true` when the instance is valid and updated.
+    #[inline]
+    pub fn set_opacity(&mut self, opacity: f32) -> bool {
+        let Some(updated) = scale_thumb_instance_opacity(self.instance, opacity) else {
+            return false;
+        };
+        self.instance = updated;
+        true
+    }
+}
+
+/// Scales a plain `Kind::Rect` thumb template instance's premultiplied `fill`, `border`, and
+/// `params[3]` from its arm-time opacity (`template.params[3]`) to `opacity` (`0.0..=1.0`).
+#[inline]
+fn scale_thumb_instance_opacity(template: Instance, opacity: f32) -> Option<Instance> {
+    if template.kind() != Some(Kind::Rect) || template.fade != [0; 4] || !opacity.is_finite() {
+        return None;
+    }
+    let base_opacity = template.params[3];
+    if !base_opacity.is_finite() || base_opacity <= 0.001 || base_opacity > 1.0 + 1e-5 {
+        return None;
+    }
+    let target = opacity.clamp(0.0, 1.0);
+    if (target - base_opacity).abs() <= 1e-6 {
+        return Some(template);
+    }
+    let mut inst = template;
+    if target <= 0.001 {
+        inst.fill = [0.0; 4];
+        inst.border = [0.0; 4];
+        inst.params[3] = 0.0;
+    } else {
+        let inv_base = 1.0 / base_opacity;
+        inst.fill = inst.fill.map(|v| (v * inv_base) * target);
+        inst.border = inst.border.map(|v| (v * inv_base) * target);
+        inst.params[3] = target;
+    }
+    Some(inst)
+}
+
 /// GPU payload summary returned by one submitted `PoseOnly` draw, keeping the 16-byte content
 /// projection uniform write strictly separate from bounded scroll-chrome instance patches.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -348,6 +398,49 @@ impl ArmedScrollChrome {
         })
     }
 
+    /// Evaluates canonical native vertical scrollbar geometry and applies premultiplied `opacity`
+    /// to the emitted thumb `Instance` (scaling `fill`, `border`, and `params[3]` from arm-time
+    /// template opacity).
+    pub fn evaluate_with_opacity(
+        &self,
+        logical_scroll_y: f32,
+        opacity: f32,
+    ) -> Option<EvaluatedScrollChrome> {
+        let mut eval = self.evaluate(logical_scroll_y)?;
+        if let Some(inst) = eval.thumb_instance {
+            eval.thumb_instance = Some(scale_thumb_instance_opacity(inst, opacity)?);
+        }
+        Some(eval)
+    }
+
+    /// Like [`Self::build_pose_quads`], scaling the emitted thumb quad's premultiplied `fill` and
+    /// `params[3]` to `opacity`.
+    pub fn build_pose_quads_with_opacity(
+        &self,
+        prefix_end: u32,
+        retained_len: u32,
+        total_instances: u32,
+        sample_scroll_y: f32,
+        opacity: f32,
+    ) -> Result<
+        (
+            [PoseChromeQuad; POSE_MAX_CHROME_QUADS],
+            u8,
+            EvaluatedScrollChrome,
+        ),
+        PoseRejectReason,
+    > {
+        let (mut quads, count, mut eval) =
+            self.build_pose_quads(prefix_end, retained_len, total_instances, sample_scroll_y)?;
+        if count > 0 {
+            if !quads[0].set_opacity(opacity) {
+                return Err(PoseRejectReason::UnsupportedSubtree);
+            }
+            eval.thumb_instance = Some(quads[0].instance);
+        }
+        Ok((quads, count, eval))
+    }
+
     /// Evaluates and validates the bounded GPU [`PoseChromeQuad`] array for `sample_scroll_y`
     /// against `(prefix_end, retained_len, total_instances)`.
     pub fn build_pose_quads(
@@ -494,4 +587,64 @@ fn snap_chrome_box(
         (r_px[3] - r_px[1]).max(0.0),
     ];
     (inst_rect_px, drawn_xywh_pt, rect_pt)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_rect_inst(fill: [f32; 4], opacity: f32) -> Instance {
+        let mut inst = Instance::zeroed();
+        inst.rect = [194.0, 12.0, 4.0, 40.0];
+        inst.fill = fill.map(|v| v * opacity);
+        inst.params = [0.0, rune_paint::KIND_RECT, 0.0, opacity];
+        inst
+    }
+
+    #[test]
+    fn pose_chrome_quad_scales_premultiplied_fill_and_params_w_from_mid_fade_template() {
+        let base_fill = [0.6, 0.7, 0.8, 0.8];
+        let mid_inst = sample_rect_inst(base_fill, 0.25);
+        let quad = PoseChromeQuad {
+            slot: 12,
+            instance: mid_inst,
+        };
+
+        // Identity opacity returns bit-exact template.
+        let same = quad.with_opacity(0.25).expect("identity opacity");
+        assert_eq!(same, quad);
+
+        // Scaling up from mid-fade 0.25 -> 0.75 matches direct 0.75 premul fill.
+        let scaled = quad.with_opacity(0.75).expect("scale up to 0.75");
+        assert_eq!(scaled.instance.rect, mid_inst.rect);
+        assert!((scaled.instance.params[3] - 0.75).abs() < 1e-6);
+        for k in 0..4 {
+            assert!(
+                (scaled.instance.fill[k] - base_fill[k] * 0.75).abs() < 1e-5,
+                "channel {k}: got {}, expected {}",
+                scaled.instance.fill[k],
+                base_fill[k] * 0.75
+            );
+        }
+
+        // Scaling to full opacity 1.0 recovers full premul fill.
+        let full = quad.with_opacity(1.0).expect("scale to 1.0");
+        assert!((full.instance.params[3] - 1.0).abs() < 1e-6);
+        for k in 0..4 {
+            assert!((full.instance.fill[k] - base_fill[k]).abs() < 1e-5);
+        }
+
+        // Opacity at or below paint cutoff zeroes premul fill and params[3].
+        let hidden = quad.with_opacity(0.0).expect("scale to 0.0");
+        assert_eq!(hidden.instance.fill, [0.0; 4]);
+        assert_eq!(hidden.instance.params[3], 0.0);
+
+        // Non-finite opacity or invalid template fails closed.
+        assert!(quad.with_opacity(f32::NAN).is_none());
+        let bad = PoseChromeQuad {
+            slot: 12,
+            instance: sample_rect_inst(base_fill, 0.0),
+        };
+        assert!(bad.with_opacity(0.5).is_none());
+    }
 }

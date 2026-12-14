@@ -220,7 +220,7 @@ fn try_consume_staged_pose_ui(
                 }
                 return false;
             };
-            if let Some(bridge) = rt.paint.present.as_deref_mut()
+            let armed_committed = if let Some(bridge) = rt.paint.present.as_deref_mut()
                 && let Some(frame) = bridge.latest_frame()
                 && let Ok((armed, _)) = bridge.plan_arm_single_layer(
                     &frame,
@@ -230,6 +230,12 @@ fn try_consume_staged_pose_ui(
                 )
             {
                 let _ = bridge.commit_armed_pose(armed);
+                bridge.armed_pose_layer().is_some()
+            } else {
+                false
+            };
+            if armed_committed {
+                rt.record_pose_arm_committed();
             }
             true
         }

@@ -390,6 +390,11 @@ mod gpu_reconcile {
         let _ = renderer
             .arm_retained_pose_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt)
             .unwrap();
+        assert_eq!(
+            rt.present_pose_telemetry().arms_committed,
+            1,
+            "compose::draw_default_ui ArmAndDraw must increment PoseTelemetry::arms_committed"
+        );
         let child_uploads0 = renderer.upload_staging_stats().writes;
 
         // Step one clean PoseOnly frame and verify separate 16B content + 128B chrome accounting.
@@ -536,4 +541,168 @@ fn uncertifiable_scroll_chrome_routes_directly_to_passthrough_without_retry() {
         super::keep::BASE_CAPTURE_SLOT,
         "passthrough scrollport must stay on BASE_CAPTURE_SLOT = 0"
     );
+}
+
+#[test]
+fn uncertified_scroll_chrome_memoizes_fallback_with_zero_repeated_retries() {
+    fn extra_quad_bar_view(bar: &Rc<TestNativeBar>, _: &mut Cx<Rc<TestNativeBar>>) -> El {
+        let vp = col()
+            .key("vp")
+            .absolute(16.0, 20.0)
+            .size(200.0, 140.0)
+            .fill(BOX_BG)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .children((0..24usize).map(|i| {
+                el().key(format!("r-{i}"))
+                    .w_full()
+                    .h(24.0)
+                    .child(text(format!("Line {i:02}")).color(Color::WHITE))
+            }))
+            .retained_layer(RetainedLayerSpec::new(RetainedLayerId(11)).with_scroll(
+                ScrollConfig::vertical(PopulatedRange::vertical(0.0, 900.0), 0.0),
+            ));
+        let (_area, key, outer, viewport) = vp.wrap_scroll_area(("chrome_tests", 99, 1));
+        let bar_vp = bar.clone();
+        let viewport = viewport.bind_path(move |_, patch| {
+            patch.native_scroll_chrome(Rc::new(TestDriver(bar_vp.clone())));
+        });
+        let bar_track = bar.clone();
+        let area = outer
+            .bind_path(move |area_path, patch| {
+                let target = crate::child_path(area_path, &key);
+                let slot = el()
+                    .key("thumb-slot")
+                    .absolute(0.0, 0.0)
+                    .live_rect(bar_track.slot.smooth(Spring::NONE))
+                    .child(
+                        el().key("thumb")
+                            .absolute(0.0, 0.0)
+                            .live_rect(bar_track.thumb.smooth(Spring::NONE))
+                            .radius(2.0)
+                            .live_fill(bar_track.fill.smooth(Spring::NONE)),
+                    );
+                // Extra painted sibling inside `"scroll-bar"` makes `track_inst_count == 2 != 1`,
+                // passing open precheck and failing close certification to exercise retry memoization.
+                let track = el()
+                    .key("scroll-bar")
+                    .absolute(0.0, 0.0)
+                    .live_rect(&bar_track.track)
+                    .fill(BOX_BG)
+                    .wheel_scrolls(target)
+                    .child(slot);
+                patch.child(track);
+            })
+            .child(viewport);
+        el().w_full().h_full().fill(BG).child(area)
+    }
+
+    let bar = TestNativeBar::new();
+    let mut rt = Runtime::new(bar, extra_quad_bar_view, (260.0, 190.0), Env::new(true, 1.0));
+    let _ = rt.frame(0.0);
+    assert!(
+        rt.present_layer_content(RetainedLayerId(11)).is_none(),
+        "uncertified scroll chrome must fall back to passthrough"
+    );
+    assert!(
+        rt.core()
+            .paint
+            .keep
+            .retained
+            .close_ineligible
+            .iter()
+            .flatten()
+            .any(|m| m.id == RetainedLayerId(11)),
+        "uncertified scroll chrome retry must populate close_ineligible memo"
+    );
+
+    // Subsequent builds at the same commit/nodes gen and viewport span must take open-time
+    // passthrough directly with 0 repeated `RetainedRetry` passes!
+    for _ in 0..3 {
+        rt.core_mut().build();
+        let bridge = rt.core().paint.present.as_deref().expect("bridge");
+        assert!(
+            !bridge.retry_fallback_build && bridge.fallback_fresh_ids.is_empty(),
+            "memoized uncertified chrome must not trigger repeated RetainedRetry double-paints"
+        );
+    }
+}
+
+#[test]
+fn project_kept_chrome_reseeds_bar_after_clear_retained_pose_chrome_watch() {
+    let bar = TestNativeBar::new();
+    let mut rt = Runtime::new(
+        HarnessState {
+            bar: bar.clone(),
+            retained: true,
+        },
+        harness_view,
+        (260.0, 190.0),
+        Env::new(true, 1.0),
+    );
+    let _ = rt.frame(0.0);
+    let vp_id = rt
+        .core()
+        .tree
+        .nodes
+        .iter()
+        .find(|n| n.key.as_deref() == Some("vp"))
+        .expect("vp node")
+        .id;
+
+    // Simulate disarm clearing `st.chrome_watch.told = None`, then an anchor keep updating `st.offset`.
+    rt.core_mut().clear_retained_pose_chrome_watch();
+    rt.core_mut().scroll.scrolls.get_mut(&vp_id).unwrap().offset = 64.0;
+    assert!(
+        rt.core_mut().project_kept_chrome(false),
+        "project_kept_chrome must re-seed Bar::pos when chrome_watch.told is None"
+    );
+    assert_eq!(
+        bar.pos.get().offset[1],
+        64.0,
+        "Bar::pos must match authoritative ScrollState after clear_retained_pose_chrome_watch"
+    );
+}
+
+#[test]
+fn pose_telemetry_records_no_armed_subreasons_and_arms_committed() {
+    use rune_present::PoseNoArmedReason;
+
+    let bar = TestNativeBar::new();
+    let mut rt = Runtime::new(
+        HarnessState {
+            bar,
+            retained: true,
+        },
+        harness_view,
+        (260.0, 190.0),
+        Env::new(true, 1.0),
+    );
+    let _ = rt.frame(0.0);
+    let tel0 = rt.present_pose_telemetry();
+
+    // Wheeling an unarmed captured retained viewport increments `NoArmedLayer` + `NotYetCommitted`.
+    rt.wheel_event(
+        WheelEvent::new(0.0, -24.0)
+            .at(100.0, 80.0)
+            .phase(GesturePhase::Began)
+            .precise(true)
+            .notch(false),
+    );
+    let tel1 = rt.present_pose_telemetry();
+    assert_eq!(
+        tel1.rejection_count(PoseRejectReason::NoArmedLayer),
+        tel0.rejection_count(PoseRejectReason::NoArmedLayer) + 1
+    );
+    assert_eq!(
+        tel1.no_armed_subreason_count(PoseNoArmedReason::NotYetCommitted),
+        tel0.no_armed_subreason_count(PoseNoArmedReason::NotYetCommitted) + 1,
+        "unarmed captured wheel must increment NotYetCommitted subreason"
+    );
+
+    // Committing an arm via runtime telemetry helper (used by `compose/paint.rs`) increments
+    // `arms_committed` monotonically in `present_pose_telemetry()`.
+    rt.core().record_pose_arm_committed();
+    let tel2 = rt.present_pose_telemetry();
+    assert_eq!(tel2.arms_committed, tel1.arms_committed + 1);
+    assert!(tel2.is_monotonic_from(&tel1));
 }

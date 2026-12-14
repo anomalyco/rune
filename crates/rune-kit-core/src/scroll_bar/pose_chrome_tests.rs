@@ -311,7 +311,6 @@ fn fail_closed_rejection_for_hidden_overlay_custom_observer_and_non_native_style
     //    horizontal, 2-axis) all reject fail-closed!
     let non_native_styles = [
         ("from_kit", ScrollBarStyle::from_kit(&k).always_visible()),
-        ("scroll_view_mid_fade", ScrollBarStyle::scroll_view(&k)),
         ("menu_scroll", ScrollBarStyle::menu_scroll(THUMB_REST, THUMB_HOVER)),
         ("windows_arrows", ScrollBarStyle::windows(&k)),
         ("track_fill", ScrollBarStyle::native(THUMB_REST, THUMB_HOVER).inside().always_visible().track(ROW_EVEN)),
@@ -472,11 +471,22 @@ fn scroll_view_and_hover_target_certify_once_settled_advance_hold_and_fade_out_a
 
         rt.pointer_move(100.0, 100.0);
         let _ = rt.frame(1.0 / 60.0);
-        assert_eq!(
-            rt.present_arm_pose_headless([280, 220]),
-            Err(PoseRejectReason::UnsupportedSubtree),
-            "targeted={targeted}: mid-CSS_FADE scroll_view bar must reject PoseOnly"
-        );
+        let mid_op = bar_opacity(&rt);
+        assert!(mid_op > 0.001 && mid_op < 0.999, "targeted={targeted}: mid-CSS_FADE opacity {mid_op}");
+        let mid_arm = rt
+            .present_arm_pose_headless([280, 220])
+            .expect("mid-CSS_FADE scroll_view bar must admit PoseOnly without veto");
+        assert_eq!(mid_arm.chrome_count, 1);
+        assert!((mid_arm.chrome[0].instance.params[3] - mid_op).abs() < 1e-3);
+        rt.wheel_event(WheelEvent::new(0.0, -20.0).at(100.0, 100.0).precise(true).notch(false));
+        let mid_step = rt
+            .present_step_pose_headless([280, 220])
+            .expect("mid-CSS_FADE scroll_view bar must step PoseOnly with thumb alpha + rect parity");
+        assert_eq!(mid_step.chrome_count, 1);
+        assert!(mid_step.chrome[0].instance.rect[1] > mid_arm.chrome[0].instance.rect[1]);
+        assert!(mid_step.chrome[0].instance.params[3] > mid_op);
+        assert!((mid_step.chrome[0].instance.params[3] - bar_opacity(&rt)).abs() < 1e-3);
+        assert!(mid_step.chrome[0].instance.fill[3] > mid_arm.chrome[0].instance.fill[3]);
 
         for _ in 0..24 {
             let _ = rt.frame(1.0 / 60.0);
@@ -490,7 +500,7 @@ fn scroll_view_and_hover_target_certify_once_settled_advance_hold_and_fade_out_a
 
         let thumb0 = find_rect(&rt, "thumb");
         let views0 = rt.state.views.get();
-        let mut cur_clock = 26.0 / 60.0;
+        let mut cur_clock = 26.0 / 60.0 + 1.0 / 120.0;
 
         rt.wheel_event(
             WheelEvent::new(0.0, -90.0).at(100.0, 100.0).phase(GesturePhase::Began).precise(true).notch(false),

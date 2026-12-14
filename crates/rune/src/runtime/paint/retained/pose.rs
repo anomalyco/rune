@@ -36,9 +36,16 @@ impl RuntimeCore {
         moved: bool,
     ) -> Result<(Vec2, Vec2), PoseRejectReason> {
         let Some(bridge) = self.paint.present.as_deref() else {
+            if self.node_declares_retained_layer(viewport_id) {
+                self.record_pose_no_armed_subreason(rune_present::PoseNoArmedReason::NotCaptured);
+            }
             return Err(PoseRejectReason::NoArmedLayer);
         };
         if !bridge.has_active_layers() {
+            if self.node_declares_retained_layer(viewport_id) {
+                let sub = self.classify_unarmed_pose_subreason(viewport_id, false);
+                self.record_pose_no_armed_subreason(sub);
+            }
             return Err(PoseRejectReason::NoArmedLayer);
         }
         let scroll_f64 = self
@@ -58,6 +65,7 @@ impl RuntimeCore {
                 && bridge.contents.len() == 1
                 && bridge.contents[0].root_node == viewport_id
                 && self.viewport_allows_lazy_pose_arm(viewport_id, new_offset, &bridge.contents[0]);
+            let sub = self.classify_unarmed_pose_subreason(viewport_id, can_lazy_arm);
             if let Some(bridge) = self.paint.present.as_deref_mut() {
                 bridge.record_pose_wheel_frame();
                 if can_lazy_arm {
@@ -65,6 +73,7 @@ impl RuntimeCore {
                 }
                 bridge.record_pose_rejection(PoseRejectReason::NoArmedLayer);
             }
+            self.record_pose_no_armed_subreason(sub);
             return Err(PoseRejectReason::NoArmedLayer);
         };
 
@@ -255,8 +264,9 @@ impl RuntimeCore {
             .get()
             .and_then(|c| c.rare.get())
             .and_then(|r| r.scroll_chrome.as_ref())
-            && (chrome.snapshot_vertical_native(self.now_clock()).is_none()
-                || self.scroll_chrome_animating(viewport_idx))
+            && chrome
+                .snapshot_vertical_native(self.now_clock())
+                .is_none_or(|snap| self.scroll_chrome_blocking_anim(viewport_idx, snap.overlay))
         {
             return false;
         }
@@ -403,11 +413,14 @@ impl RuntimeCore {
         {
             return Err(PoseRejectReason::CompositorOrEffectPass);
         }
+        let chrome_fade = self.only_armed_chrome_opacity_tracks_active();
+        let allowed = self.pose_frame_allowed_anim_sources(now_clock)
+            | if chrome_fade { crate::runtime::AnimSource::TRACKS } else { 0 };
         let sources = self.motion.anim_sources();
-        if (sources & !self.pose_frame_allowed_anim_sources(now_clock)) != 0 {
+        if (sources & !allowed) != 0 {
             return Err(PoseRejectReason::UnrelatedDirtyOrCommit);
         }
-        if self.animating && !bridge.is_animating() && !coast_pose && !wheel_pose {
+        if self.animating && !bridge.is_animating() && !coast_pose && !wheel_pose && !chrome_fade {
             let only_exempt_paced = sources != 0
                 && self.paced_loops_exempt_for_pose_frame(now_clock)
                 && (sources & !super::wheel_pose::PACED_LOOP_ANIM_SOURCES) == 0;
@@ -451,6 +464,7 @@ impl RuntimeCore {
             .as_deref()
             .is_some_and(|b| !b.has_pending_pose_wheel())
             && self.any_wheel_ease_active();
+        let prev_clock = self.clock;
         let wheel_step = if step_wheel {
             self.advance_wheel_ease_for_pose(explicit_dt_s)?
         } else {
@@ -500,6 +514,10 @@ impl RuntimeCore {
             ),
             Err(_) => (None, None),
         };
+        let res = res.map(|mut plan| {
+            self.step_pose_chrome_opacity(prev_clock, wheel_step.is_some(), explicit_dt_s, &mut plan, &mut bridge);
+            plan
+        });
         self.paint.present = Some(bridge);
         match res {
             Ok(plan) => {
@@ -554,10 +572,13 @@ impl RuntimeCore {
     /// Returns admission and exact rejection-reason telemetry for GPU pose-only retained scrolling.
     #[inline]
     pub(crate) fn present_pose_telemetry(&self) -> PoseTelemetry {
-        self.paint
+        let mut tel = self
+            .paint
             .present
             .as_deref()
-            .map_or_else(PoseTelemetry::default, |b| b.pose_telemetry())
+            .map_or_else(PoseTelemetry::default, |b| b.pose_telemetry());
+        self.merge_pose_extra_telemetry(&mut tel);
+        tel
     }
 
     #[inline]
