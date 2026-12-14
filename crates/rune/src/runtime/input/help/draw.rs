@@ -238,7 +238,7 @@ impl RuntimeCore {
                         let exact = *size * s;
                         if exact > 1e-4 {
                             let origin = [cap[0] + ((cap[2] - exact) * 0.5).round(), cap[1] + ((cap[3] - exact) * 0.5).round()];
-                            self.draw_tip_icon(icon, exact, at_k(origin), k, key.ink, alpha);
+                            crate::runtime::hooks::draw_tip_icon(self, icon, exact, at_k(origin), k, key.ink, alpha);
                         }
                     }
                 }
@@ -271,7 +271,7 @@ impl RuntimeCore {
 
     /// Draws an icon keycap's vector icon `exact` device pixels across with its top left at
     /// `pos`, scaled by `k` and at `alpha`.
-    fn draw_tip_icon(&mut self, icon: &'static crate::Icon, exact: f32, pos: [f32; 2], k: f32, ink: Color, alpha: f32) {
+    pub(in crate::runtime) fn draw_tip_icon_impl(&mut self, icon: &'static crate::Icon, exact: f32, pos: [f32; 2], k: f32, ink: Color, alpha: f32) {
         let srgb = self.paint.srgb_blend;
         if self.text.icon_kind(icon) == crate::text::IconKind::Color {
             let px = exact.round().max(1.0) as u32;

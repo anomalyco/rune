@@ -84,6 +84,7 @@ impl HelpKey {
     /// own colours for a multi-colour SVG) and reading `label` in the element tree, native
     /// tooltips, and assistive technology.
     pub fn icon(icon: &'static crate::Icon, label: impl Into<String>) -> Self {
+        crate::runtime::hooks::register_icon();
         Self { label: label.into(), icon: Some(HelpKeyIcon { icon, size: None }) }
     }
 
@@ -128,6 +129,7 @@ impl HelpKey {
     /// with [`HelpLook::keycap_icon`](crate::HelpLook::keycap_icon) so string keycaps from
     /// `Shortcut::keycaps()` or string arrays draw as font-independent icons.
     pub fn modifier_icon(label: &str) -> Option<&'static crate::Icon> {
+        crate::runtime::hooks::register_icon();
         match label {
             "⌘" => Some(&CMD_ICON),
             "⇧" => Some(&SHIFT_ICON),

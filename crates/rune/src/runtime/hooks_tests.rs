@@ -298,3 +298,205 @@ fn video_and_native_surface_register_video_hook_and_emit_surface_draw() {
     assert!(rt_direct.surfaces_mut().is_empty());
     assert!(video().is_some());
 }
+#[test]
+fn icon_constructors_register_icon_hook_and_render_leaf_inline_pill_and_snapshot_identically() {
+    use crate::{HelpKey, HelpLook, Icon, InlineIcon, PaintCommand, PillStyle, icon as icon_el, text};
+
+    static SQUARE_ICON: Icon = Icon {
+        name: "hook-square",
+        view: 16.0,
+        body: r#"<rect x="2" y="2" width="12" height="12" fill="currentColor"/>"#,
+    };
+
+    let _ = icon_el(&SQUARE_ICON, 16.0);
+    assert!(
+        super::icon().is_some(),
+        "icon() must register the SVG icon subsystem hook"
+    );
+
+    let _ = InlineIcon::glyph(&SQUARE_ICON);
+    let _ = HelpKey::icon(&SQUARE_ICON, "K");
+    let _ = HelpKey::cmd();
+    let _ = HelpKey::modifier_icon("⌘");
+    let _ = HelpLook::system(true).keycap_icon(HelpKey::modifier_icon);
+
+    let mut rt = Runtime::new(
+        (),
+        |_: &(), _: &mut Cx<()>| {
+            let body = TextStyle::new(14.0, 400.0);
+            el().size(240.0, 80.0)
+                .child(icon_el(&SQUARE_ICON, 16.0).key("leaf").color(Color::WHITE))
+                .child(
+                    text("hello world")
+                        .key("inline")
+                        .font(body)
+                        .inline_icon(0, InlineIcon::glyph(&SQUARE_ICON).size(14.0))
+                        .pill(6..11, PillStyle::new().icon(&SQUARE_ICON).fg(Color::WHITE)),
+                )
+        },
+        (240.0, 80.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    assert!(
+        !rt.instances.is_empty(),
+        "leaf, inline, and pill icons must emit GPU instances via IconHooks"
+    );
+
+    let snap = rt.frame_snapshot(0.0);
+    let icon_cmds = snap
+        .snapshot
+        .commands
+        .iter()
+        .filter(|cmd| matches!(cmd, PaintCommand::Icon { .. }))
+        .count();
+    assert!(
+        icon_cmds >= 3,
+        "frame_snapshot must emit PaintCommand::Icon for leaf, inline, and pill icons, got {icon_cmds}"
+    );
+}
+
+#[test]
+fn native_view_constructors_register_hook_and_record_draws_identically() {
+    use crate::NativeView;
+
+    let slot = NativeView::new();
+    assert!(
+        native_view_paint_hook_registered(),
+        "NativeView::new must register the native-view paint hook"
+    );
+    #[cfg(target_os = "macos")]
+    assert!(
+        crate::native_view::macos::native_views_hook_registered(),
+        "NativeView::new must register the macOS NativeViews host hook"
+    );
+    #[cfg(target_os = "windows")]
+    assert!(
+        crate::native_view::windows::native_views_hook_registered(),
+        "NativeView::new must register the Windows NativeViews host hook"
+    );
+    #[cfg(all(
+        unix,
+        not(target_os = "macos"),
+        not(target_os = "ios"),
+        not(target_os = "android")
+    ))]
+    assert!(
+        crate::native_view::linux::native_views_hook_registered(),
+        "NativeView::new must register the Linux NativeViews host hook"
+    );
+
+    let mut rt = Runtime::new(
+        slot,
+        |s: &NativeView, _: &mut Cx<NativeView>| {
+            el().size(200.0, 120.0)
+                .child(el().key("nv").size(120.0, 80.0).radius(8.0).native_view(s))
+        },
+        (200.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    assert_eq!(
+        rt.native_views().len(),
+        1,
+        "El::native_view must record a NativeViewDraw via NativeViewPaintHooks"
+    );
+    assert_eq!(rt.native_views()[0].rect, [0.0, 0.0, 120.0, 80.0]);
+}
+
+#[test]
+fn popup_menu_file_dialog_drag_out_and_clipboard_constructors_register_hooks() {
+    use std::path::PathBuf;
+
+    use crate::{
+        DragItem, FileDialogOptions, PopupItem, PopupMenu, TextEdit, text, text_input,
+    };
+
+    // 1. PopupMenu constructor + Tx::popup_menu register and dispatch cleanly.
+    let menu = PopupMenu::new().item(PopupItem::new("a", "Alpha"));
+    #[cfg(not(target_arch = "wasm32"))]
+    assert!(
+        crate::popup_menu::popup_menu_hook_registered(),
+        "PopupMenu::new must register the popup-menu host hook"
+    );
+    let mut rt_popup = Runtime::new(
+        Option::<String>::None,
+        |_: &Option<String>, _: &mut Cx<Option<String>>| el().key("btn").size(80.0, 32.0),
+        (100.0, 60.0),
+        Env::new(true, 1.0),
+    );
+    rt_popup.frame(0.0);
+    rt_popup.update(|_, tx| {
+        tx.popup_menu(menu.clone(), "btn", |s: &mut Option<String>, picked, _| {
+            *s = picked.map(str::to_owned);
+        });
+    });
+    assert_eq!(rt_popup.popup_menu(), Some(&menu));
+    rt_popup.resolve_popup(Some("a")).expect("resolve popup");
+    rt_popup.frame(1.0 / 60.0);
+    assert_eq!(rt_popup.state.as_deref(), Some("a"));
+
+    // 2. FileDialogOptions + Tx::open_file register and resolve cleanly.
+    let opts = FileDialogOptions {
+        title: "Open".into(),
+        ..Default::default()
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    assert!(
+        crate::file_dialog::file_dialog_hook_registered(),
+        "FileDialogOptions::default must register the file-dialog host hook"
+    );
+    let mut rt_fd = Runtime::new(
+        Option::<PathBuf>::None,
+        |_: &Option<PathBuf>, _: &mut Cx<Option<PathBuf>>| el().size(80.0, 32.0),
+        (100.0, 60.0),
+        Env::new(true, 1.0),
+    );
+    rt_fd.frame(0.0);
+    rt_fd.update(|_, tx| {
+        tx.open_file(opts.clone(), |s: &mut Option<PathBuf>, res, _| {
+            if let Ok(path) = res {
+                *s = path;
+            }
+        });
+    });
+    assert!(rt_fd.file_dialog().is_some());
+    rt_fd
+        .resolve_file_dialog(Some(PathBuf::from("example.txt")))
+        .expect("resolve file dialog");
+    rt_fd.frame(1.0 / 60.0);
+    assert_eq!(rt_fd.state.as_deref(), Some(std::path::Path::new("example.txt")));
+
+    // 3. El::drag_out, text_input, El::selectable, El::on_paste, and Tx::copy register hooks.
+    let _ = el().drag_out(|_: &()| Some(DragItem::new().text("drag-item")));
+    #[cfg(not(target_arch = "wasm32"))]
+    assert!(
+        crate::drag_out::drag_out_hook_registered(),
+        "El::drag_out must register the drag-out host hook"
+    );
+
+    let edit = TextEdit::default();
+    let _ = text_input(&edit, TextStyle::new(14.0, 400.0));
+    let _ = text("selectable").selectable(true);
+    let _ = el().on_paste(|_: &mut (), _: &str, _: &mut crate::Tx| {});
+
+    let board = crate::clipboard::memory();
+    let mut rt_clip = Runtime::new(
+        (),
+        |_: &(), _: &mut Cx<()>| el().size(64.0, 32.0),
+        (64.0, 32.0),
+        Env::new(true, 1.0),
+    );
+    rt_clip.use_clipboard(&board);
+    rt_clip.update(|_, tx| tx.copy("hook-clipboard"));
+    rt_clip.frame(0.0);
+    #[cfg(not(target_arch = "wasm32"))]
+    assert!(
+        crate::clipboard::clipboard_hook_registered(),
+        "Tx::copy / text_input / El::selectable must register the clipboard hook"
+    );
+    assert_eq!(
+        board.text().as_deref().map(String::as_str),
+        Some("hook-clipboard")
+    );
+}

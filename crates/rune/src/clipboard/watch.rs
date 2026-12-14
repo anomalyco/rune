@@ -18,6 +18,7 @@ pub(crate) type OnClipboardChange<S> = fn(&mut S, &mut crate::Tx);
 /// Subscribes to OS clipboard change notifications.
 #[must_use = "dropping the subscription stops watching clipboard changes"]
 pub fn on_changed(callback: impl Fn() + Send + Sync + 'static) -> ClipboardSubscription {
+    super::register_clipboard();
     super::ensure_host_hooks();
     rune_transfer::clipboard::on_changed(callback)
 }

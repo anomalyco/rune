@@ -11,7 +11,7 @@ fn icon_on_grid(lo: f32, span: f32, exact: f32, c: f32, shift: f32) -> f32 {
 }
 
 impl RuntimeCore {
-    pub(super) fn paint_leaf_icon(
+    pub(in crate::runtime) fn paint_leaf_icon(
         &mut self,
         i: usize,
         b: &LeafBox,
@@ -236,7 +236,7 @@ impl WakeClock {
 
 /// Where a node's inline and animated icons paint: the text system and paint state they draw
 /// through, the stream they push to, the node's clock, and the look they share with its text.
-pub(super) struct IconPaint<'a> {
+pub(in crate::runtime) struct IconPaint<'a> {
     pub(super) text: &'a mut TextSystem,
     pub(super) paint: &'a mut state::PaintState,
     pub(super) instances: &'a mut Vec<Instance>,
@@ -263,7 +263,7 @@ impl IconPaint<'_> {
     /// at `px`: animated while motion isn't reduced (or playback is explicitly controlled), else
     /// its static quad.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn inline(
+    pub(in crate::runtime) fn inline(
         &mut self,
         icon: &'static crate::text::Icon,
         px: u32,

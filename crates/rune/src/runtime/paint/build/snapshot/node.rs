@@ -597,7 +597,7 @@ impl RuntimeCore {
         }
         let pos = [(r[0] + r[2] - drawn) * 0.5, (r[1] + r[3] - drawn) * 0.5];
         let rect = xywh_pt([pos[0], pos[1], drawn, drawn], inv_s);
-        let kind = self.text.icon_kind_source(ic);
+        let kind = crate::runtime::hooks::icon_kind_source(&mut self.text, ic);
         let (tint, wrap_alpha) = if kind == crate::text::IconKind::Color && !icon_one_color {
             let a = (color.a * o).clamp(0.0, 1.0);
             (None, a < 0.9999)
