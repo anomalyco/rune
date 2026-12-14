@@ -1,0 +1,1 @@
+- Added `El::window_drag_only()` to drag windows without zooming or minimising on double press across macOS, Linux, touch, and Win32 `HTCAPTION` (`WM_NCLBUTTONDBLCLK` suppression), keeping native drag, Snap Layouts, secondary-click window menus, and zero extra `El`/`Node` bytes (#7038).

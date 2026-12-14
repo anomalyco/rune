@@ -269,7 +269,8 @@ impl RuntimeCore {
             self.pointer.clear_press_clicks();
             let now = self.input_clock();
             let defer = !touch && self.host.titlebar.defer_mouse_drag();
-            self.host.titlebar.press_region(now, x, y, self.double_click_interval, defer, touch);
+            let double_click = self.tree.nodes[ti].window_drag() == crate::el::WindowDrag::Drag;
+            self.host.titlebar.press_region(now, x, y, self.double_click_interval, defer, touch, double_click);
             if !touch && self.kbd.focus.path().is_some() && !self.press_keeps_focus(ti) {
                 self.frame.queue.push(Action::Blur);
             }

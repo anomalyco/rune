@@ -8,6 +8,69 @@ mod types;
 pub(crate) use types::InputModelFlags;
 pub use types::{Autofill, EnterKeyHint, InputMode, InputSpec, MultiCaretClick, TextGeometryLine};
 
+/// Which macOS Option key acts as Alt while an [`El::ime_cursor`](crate::El::ime_cursor) caret
+/// holds the input method ([`El::ime_option_as_alt_mode`](crate::El::ime_option_as_alt_mode)).
+///
+/// Mirrors winit's macOS `OptionAsAlt` (`None`, `OnlyLeft`, `OnlyRight`, `Both`). Ignored off
+/// macOS.
+///
+/// ```
+/// use rune::{OptionAsAlt, el};
+///
+/// let caret = el().ime_cursor().ime_option_as_alt_mode(OptionAsAlt::Left);
+/// # let _ = caret;
+/// ```
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum OptionAsAlt {
+    /// Neither Option key acts as Alt: both compose the keyboard layout's characters and reach
+    /// the input method as usual (the default).
+    #[default]
+    None,
+    /// Only the left Option key acts as Alt; the right Option key keeps composing the layout's
+    /// characters (such as `[` or `@` on a German keyboard).
+    Left,
+    /// Only the right Option key acts as Alt; the left Option key keeps composing the layout's
+    /// characters.
+    Right,
+    /// Both Option keys act as Alt (same as `El::ime_option_as_alt(true)`).
+    Both,
+}
+
+impl From<bool> for OptionAsAlt {
+    #[inline]
+    fn from(on: bool) -> Self {
+        if on { Self::Both } else { Self::None }
+    }
+}
+
+/// Content purpose hint published to the platform input method while an
+/// [`El::ime_cursor`](crate::El::ime_cursor) caret holds the input method
+/// ([`El::ime_purpose`](crate::El::ime_purpose)).
+///
+/// Mirrors winit's `ImePurpose` (`Normal`, `Password`, `Terminal`). Used on Wayland
+/// (`zwp_text_input_v3.set_content_type`), where compositors and virtual keyboards adapt
+/// their input behaviour to the surface (for example, KDE Plasma Keyboard skips its
+/// hold-key accent popup for `Terminal` so key repeat works while IME composition stays
+/// available). Ignored on platforms where winit does not expose IME purpose.
+///
+/// ```
+/// use rune::{ImePurpose, el};
+///
+/// let caret = el().ime_cursor().ime_purpose(ImePurpose::Terminal);
+/// # let _ = caret;
+/// ```
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ImePurpose {
+    /// Ordinary text input (the default).
+    #[default]
+    Normal,
+    /// Password or secret input.
+    Password,
+    /// Terminal input.
+    Terminal,
+}
+
 /// A text field showing `edit`; route edits back with `.on_edit(|s| &mut s.field)`.
 ///
 /// Multi-line by default (see [`El::single_line`]), but multi-line layout does not imply newline

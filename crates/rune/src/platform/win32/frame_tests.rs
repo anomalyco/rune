@@ -6,12 +6,12 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use crate::titlebar::{Caption, CaptionButton, CaptionState};
 
-use crate::runtime::DragHit;
+use crate::runtime::{DragHit, DragHitKind};
 
 use super::{
-    DragHitSync, HitWindow, UnframedAction, adjust_track_height, client_hit, custom_borders,
-    dpi_scaled_outer_size, drag_hit_code, nccalcsize_restored, outer_size, owned_button,
-    unframed_action,
+    CaptionDoubleClickGuard, DragHitSync, HitWindow, UnframedAction, adjust_track_height,
+    client_hit, custom_borders, dpi_scaled_outer_size, drag_hit_code, nccalcsize_restored,
+    outer_size, owned_button, suppress_caption_double_click, unframed_action,
 };
 
 fn caption() -> Caption {
@@ -133,8 +133,8 @@ fn restored_border_math_is_consistent_across_size_placement_and_dpi() {
 fn window_drag_regions_answer_htcaption_after_edges_caption_buttons_and_interactive_children() {
     // Full-width titlebar [0, 0, 800, 36] with a button [20, 4, 100, 32] painted above it.
     let hits = [
-        DragHit { rect: [20.0, 4.0, 100.0, 32.0], drag: false },
-        DragHit { rect: [0.0, 0.0, 800.0, 36.0], drag: true },
+        DragHit { rect: [20.0, 4.0, 100.0, 32.0], drag: false, double_click: false },
+        DragHit { rect: [0.0, 0.0, 800.0, 36.0], drag: true, double_click: true },
     ];
     // Bare titlebar returns HTCAPTION.
     assert_eq!(client_hit(&at(caption(), 400, 18), &hits), HTCAPTION);
@@ -343,8 +343,8 @@ fn hidden_caption_keeps_top_resize_edge_and_releases_button_area_to_client_or_dr
     // With a full-width .window_drag() bar and an app-drawn Close button [754..800],
     // top edge still resizes, the app button stays HTCLIENT, and bare space answers HTCAPTION.
     let hits = [
-        DragHit { rect: [754.0, 0.0, 800.0, 36.0], drag: false },
-        DragHit { rect: [0.0, 0.0, 800.0, 36.0], drag: true },
+        DragHit { rect: [754.0, 0.0, 800.0, 36.0], drag: false, double_click: false },
+        DragHit { rect: [0.0, 0.0, 800.0, 36.0], drag: true, double_click: true },
     ];
     assert_eq!(client_hit(&at(hidden, 796, 2), &hits), HTTOPRIGHT, "top-right resize beats drag");
     assert_eq!(client_hit(&at(hidden, 775, 18), &hits), HTCLIENT, "app-drawn close button stays HTCLIENT");
@@ -379,4 +379,127 @@ fn standard_frame_borders_include_menu_bar_height_when_attached() {
             with_menu.top,
         );
     }
+}
+
+#[test]
+fn window_drag_only_answers_htcaption_and_suppresses_caption_double_click() {
+    use crate::{Cx, El, Env, Runtime, el, row};
+
+    // 1. Direct hit table: both Drag and DragOnly answer HTCAPTION, while only DragOnly sets
+    //    suppress_caption_double_click (at 96 DPI and 144 DPI / 150% scale).
+    let hits = [
+        DragHit { rect: [20.0, 4.0, 80.0, 32.0], drag: false, double_click: false },
+        DragHit { rect: [0.0, 0.0, 300.0, 36.0], drag: true, double_click: false },
+        DragHit { rect: [300.0, 0.0, 800.0, 36.0], drag: true, double_click: true },
+    ];
+    assert_eq!(client_hit(&at(caption(), 150, 18), &hits), HTCAPTION, "drag_only answers HTCAPTION");
+    assert_eq!(client_hit(&at(caption(), 450, 18), &hits), HTCAPTION, "window_drag answers HTCAPTION");
+    assert_eq!(client_hit(&at(caption(), 50, 18), &hits), HTCLIENT, "interactive child answers HTCLIENT");
+    assert_eq!(client_hit(&at(caption(), 150, 2), &hits), HTTOP, "top resize edge still beats drag_only");
+    assert_eq!(drag_hit_code(96, POINT { x: 150, y: 18 }, &hits), HTCAPTION);
+    assert_eq!(drag_hit_code(144, POINT { x: 225, y: 27 }, &hits), HTCAPTION);
+
+    assert!(suppress_caption_double_click(96, POINT { x: 150, y: 18 }, &hits), "96 DPI drag_only suppresses WM_NCLBUTTONDBLCLK");
+    assert!(suppress_caption_double_click(144, POINT { x: 225, y: 27 }, &hits), "144 DPI drag_only suppresses WM_NCLBUTTONDBLCLK");
+    assert!(!suppress_caption_double_click(96, POINT { x: 450, y: 18 }, &hits), "window_drag keeps native WM_NCLBUTTONDBLCLK");
+    assert!(!suppress_caption_double_click(144, POINT { x: 675, y: 27 }, &hits), "144 DPI window_drag keeps native WM_NCLBUTTONDBLCLK");
+    assert!(!suppress_caption_double_click(96, POINT { x: 50, y: 18 }, &hits), "child control is Client, not suppressed");
+    assert!(!suppress_caption_double_click(96, POINT { x: 150, y: 80 }, &hits), "below bar is Client");
+    assert!(!suppress_caption_double_click(0, POINT { x: 150, y: 18 }, &hits), "dpi=0 returns false");
+
+    // 2. Runtime commit + DragHitSync: switching a bar between window_drag() and window_drag_only()
+    //    refreshes drag hits and flips the WM_NCLBUTTONDBLCLK predicate cleanly.
+    struct S { drag_only: bool }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let left = row().key("left").size(300.0, 36.0)
+            .child(el().key("btn").size(60.0, 36.0).on_press(|_: &mut S| {}))
+            .child(el().key("nodrag").size(60.0, 36.0).no_window_drag());
+        let left = if s.drag_only { left.window_drag_only() } else { left.window_drag() };
+        row().key("bar").size(600.0, 36.0)
+            .child(left)
+            .child(el().key("right").size(300.0, 36.0).window_drag())
+    }
+
+    let mut rt = Runtime::new(S { drag_only: true }, view, (600.0, 120.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let mut sync = DragHitSync::default();
+    let needs = |sync: &mut DragHitSync, rt: &Runtime<S>| {
+        sync.needs_update(rt.core().commit_generation(), rt.core().drag_hit_gen(), rt.core().zoom(), rt.core().env.scale, rt.core().viewport, false)
+    };
+    assert!(needs(&mut sync, &rt));
+    let hits = rt.core().window_drag_hits();
+    assert_eq!(crate::runtime::drag_hit_at(&hits, 200.0, 18.0), DragHitKind::Caption { double_click: false });
+    assert_eq!(crate::runtime::drag_hit_at(&hits, 450.0, 18.0), DragHitKind::Caption { double_click: true });
+    assert_eq!(crate::runtime::drag_hit_at(&hits, 30.0, 18.0), DragHitKind::Client);
+    assert_eq!(crate::runtime::drag_hit_at(&hits, 90.0, 18.0), DragHitKind::Client);
+    assert_eq!(drag_hit_code(96, POINT { x: 200, y: 18 }, &hits), HTCAPTION);
+    assert!(suppress_caption_double_click(96, POINT { x: 200, y: 18 }, &hits));
+    assert!(!suppress_caption_double_click(96, POINT { x: 450, y: 18 }, &hits));
+
+    // Toggle back to window_drag() -> DragHitSync marks dirty and suppression turns off.
+    rt.update(|s, _| s.drag_only = false);
+    rt.frame(0.016);
+    assert!(needs(&mut sync, &rt), "switching window_drag_only -> window_drag must trigger DragHitSync");
+    let hits2 = rt.core().window_drag_hits();
+    assert_eq!(crate::runtime::drag_hit_at(&hits2, 200.0, 18.0), DragHitKind::Caption { double_click: true });
+    assert!(!suppress_caption_double_click(96, POINT { x: 200, y: 18 }, &hits2));
+}
+
+#[test]
+fn caption_double_click_guard_suppresses_cross_region_drag_only_to_drag() {
+    let hits = [
+        DragHit { rect: [0.0, 0.0, 300.0, 36.0], drag: true, double_click: false },
+        DragHit { rect: [300.0, 0.0, 800.0, 36.0], drag: true, double_click: true },
+    ];
+    let guard = CaptionDoubleClickGuard::new();
+    let only_pt = POINT { x: 299, y: 18 };
+    let drag_pt = POINT { x: 301, y: 18 };
+
+    // 1. Cross-region DragOnly -> Drag within Windows' native slop: first press disarms zoom,
+    //    so WM_NCLBUTTONDBLCLK on Drag is still suppressed.
+    guard.note_nc_down(HTCAPTION as WPARAM, 96, only_pt, &hits);
+    assert!(
+        guard.should_suppress_dblclk(HTCAPTION as WPARAM, 96, drag_pt, &hits),
+        "DragOnly -> Drag must suppress WM_NCLBUTTONDBLCLK",
+    );
+
+    // 2. Subsequent Drag -> Drag double-click works normally once guard reset.
+    guard.note_nc_down(HTCAPTION as WPARAM, 96, drag_pt, &hits);
+    assert!(
+        !guard.should_suppress_dblclk(HTCAPTION as WPARAM, 96, drag_pt, &hits),
+        "Drag -> Drag must keep native WM_NCLBUTTONDBLCLK",
+    );
+
+    // 3. Cross-region Drag -> DragOnly suppresses on the second click.
+    guard.note_nc_down(HTCAPTION as WPARAM, 96, drag_pt, &hits);
+    assert!(
+        guard.should_suppress_dblclk(HTCAPTION as WPARAM, 96, only_pt, &hits),
+        "Drag -> DragOnly must suppress WM_NCLBUTTONDBLCLK",
+    );
+
+    // 4. Client click (WM_LBUTTONDOWN) or non-caption NC click resets a prior DragOnly click.
+    guard.note_nc_down(HTCAPTION as WPARAM, 96, only_pt, &hits);
+    guard.note_client_down();
+    assert!(
+        !guard.should_suppress_dblclk(HTCAPTION as WPARAM, 96, drag_pt, &hits),
+        "client click must clear prior DragOnly suppression",
+    );
+    guard.note_nc_down(HTCAPTION as WPARAM, 96, only_pt, &hits);
+    guard.note_nc_down(HTTOP as WPARAM, 96, POINT { x: 299, y: 2 }, &hits);
+    assert!(
+        !guard.should_suppress_dblclk(HTCAPTION as WPARAM, 96, drag_pt, &hits),
+        "non-caption NC click must clear prior DragOnly suppression",
+    );
+
+    // 5. Non-HTCAPTION WM_NCLBUTTONDBLCLK is never suppressed (and does not touch guard).
+    guard.note_nc_down(HTCAPTION as WPARAM, 96, only_pt, &hits);
+    assert!(!guard.should_suppress_dblclk(HTTOP as WPARAM, 96, POINT { x: 299, y: 2 }, &hits));
+    assert!(guard.should_suppress_dblclk(HTCAPTION as WPARAM, 96, drag_pt, &hits));
+
+    // 6. Scaled DPI (144 DPI / 150%) cross-region DragOnly -> Drag suppression.
+    guard.note_nc_down(HTCAPTION as WPARAM, 144, POINT { x: 448, y: 27 }, &hits);
+    assert!(
+        guard.should_suppress_dblclk(HTCAPTION as WPARAM, 144, POINT { x: 452, y: 27 }, &hits),
+        "144 DPI DragOnly -> Drag must suppress WM_NCLBUTTONDBLCLK",
+    );
 }

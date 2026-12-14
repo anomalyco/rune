@@ -57,26 +57,43 @@ pub(in crate::runtime) struct Titlebar {
     headless_chrome: crate::Chrome,
 }
 
-/// One entry in the committed bare `.window_drag()` hit-test region, in top-to-bottom paint
-/// order and window points `[x0, y0, x1, y1]`: the first rect containing a point decides whether
-/// Windows answers `HTCAPTION` (`drag == true`) or `HTCLIENT` (`drag == false`).
+/// One entry in the committed bare `.window_drag()` / `.window_drag_only()` hit-test region, in
+/// top-to-bottom paint order and window points `[x0, y0, x1, y1]`: the first rect containing a
+/// point decides whether Windows answers `HTCAPTION` (`drag == true`) or `HTCLIENT`
+/// (`drag == false`), and whether a double-click on that `HTCAPTION` region zooms (`double_click`).
 #[cfg(target_os = "windows")]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct DragHit {
     pub rect: [f32; 4],
     pub drag: bool,
+    pub double_click: bool,
 }
 
-/// Whether window point `(x, y)` hits a bare `.window_drag()` region in `hits` (top-to-bottom).
+/// What a window point hits in the committed bare drag hit-test list.
 #[cfg(target_os = "windows")]
-pub(crate) fn drag_hit_at(hits: &[DragHit], x: f32, y: f32) -> bool {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DragHitKind {
+    /// Client area (`HTCLIENT`).
+    Client,
+    /// Bare drag region (`HTCAPTION`); `double_click` is `true` for `El::window_drag` and
+    /// `false` for `El::window_drag_only`.
+    Caption { double_click: bool },
+}
+
+/// What window point `(x, y)` hits in `hits` (top-to-bottom).
+#[cfg(target_os = "windows")]
+pub(crate) fn drag_hit_at(hits: &[DragHit], x: f32, y: f32) -> DragHitKind {
     for hit in hits {
         let r = hit.rect;
         if x >= r[0] && y >= r[1] && x < r[2] && y < r[3] {
-            return hit.drag;
+            return if hit.drag {
+                DragHitKind::Caption { double_click: hit.double_click }
+            } else {
+                DragHitKind::Client
+            };
         }
     }
-    false
+    DragHitKind::Client
 }
 
 /// The window menu (Restore, Move, Size, Minimize, Maximize, Close) a custom titlebar opens
@@ -117,10 +134,21 @@ impl Titlebar {
         DEFER_MOUSE_DRAG
     }
 
-    /// A press on a `.window_drag()` region: drag (at once or after [`press::DRAG_THRESHOLD`] when
-    /// `defer`), or the double-click action on its second press.
-    pub(in crate::runtime) fn press_region(&mut self, now: f64, x: f32, y: f32, interval: f64, defer: bool, touch: bool) {
-        self.act(Event::Region { now, point: (x, y), interval, defer, touch });
+    /// A press on a `.window_drag()` or `.window_drag_only()` region: drag (at once or after
+    /// [`press::DRAG_THRESHOLD`] when `defer`), or the double-click action on its second press
+    /// when `double_click` is true.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::runtime) fn press_region(
+        &mut self,
+        now: f64,
+        x: f32,
+        y: f32,
+        interval: f64,
+        defer: bool,
+        touch: bool,
+        double_click: bool,
+    ) {
+        self.act(Event::Region { now, point: (x, y), interval, defer, touch, double_click });
     }
 
     /// Pointer motion while a deferred bare `.window_drag()` press may be held.
@@ -277,11 +305,11 @@ impl RuntimeCore {
         self.host.titlebar.act(Event::SecondaryUp { region });
     }
 
-    /// A `.window_drag()` element with nothing of its own to do with a press: a press there
-    /// moves the window, and a secondary click opens the window menu.
+    /// A `.window_drag()` or `.window_drag_only()` element with nothing of its own to do with a
+    /// press: a press there moves the window, and a secondary click opens the window menu.
     pub(in crate::runtime) fn bare_drag_region(&self, t: usize) -> bool {
         let n = &self.tree.nodes[t];
-        n.window_drag() == crate::el::WindowDrag::Drag && n.handlers.on_press.is_none() && n.handlers.on_double_press.is_none() && n.handlers.on_drag.is_none()
+        n.window_drag().is_drag() && n.handlers.on_press.is_none() && n.handlers.on_double_press.is_none() && n.handlers.on_drag.is_none()
             && n.handlers.drag_out.is_none() && self.textbox_input(t).is_none()
     }
 
@@ -355,13 +383,15 @@ impl RuntimeCore {
                     if self.subtree_exiting(j) || !self.allowed(j) || self.win32_bare_drag_region(j) || self.help_text(j, link).is_none() { continue; }
                     let rect = self.to_window(self.hit_screen_rect(hid, hr));
                     if rect[2] <= rect[0] || rect[3] <= rect[1] || !overlaps(rect) { continue; }
-                    out.push(DragHit { rect, drag: false });
+                    out.push(DragHit { rect, drag: false, double_click: false });
                 }
                 let Some(&i) = self.tree.node_index.get(&id) else { return };
                 if self.subtree_exiting(i) || !self.allowed(i) { return; }
                 let rect = self.to_window(self.hit_screen_rect(id, r));
                 if rect[2] <= rect[0] || rect[3] <= rect[1] || !overlaps(rect) { return; }
-                out.push(DragHit { rect, drag: self.win32_bare_drag_region(i) });
+                let drag = self.win32_bare_drag_region(i);
+                let double_click = drag && self.tree.nodes[i].window_drag() == crate::el::WindowDrag::Drag;
+                out.push(DragHit { rect, drag, double_click });
             },
         );
         out
