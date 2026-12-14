@@ -122,7 +122,7 @@ impl Measurement<'_> {
             let owned = self.scroll_requests.owns(&v.scroll_path);
             let anchor_owned = self.scroll_requests.owns_anchor(&v.scroll_path);
             retry |= resize_proportion::finish_measured(
-                self.resize_proportions, self.scrolls, self.touch_scroll, self.pass.forced(), v,
+                self.resize_proportions, self.scrolls, self.touch_scroll, self.pass, v,
                 resize_proportion::ConfirmInput {
                     committing: self.committing, nodes, list_idx: ci, scroll_idx: si, list_path: path,
                     held, owned, anchor_owned, tx, touch_scroll: *self.touch_scroll,

@@ -767,3 +767,198 @@ fn virtual_fill_dynamic_transitions_work_plain_and_inside_memo_and_region() {
         assert_eq!(rt.commit.virtuals()[path].range, 0..15);
     }
 }
+
+#[test]
+fn virtual_fill_eager_long_overestimated_list_stays_virtualized_and_rests_in_one_frame() {
+    use std::borrow::Cow;
+
+    use crate::runtime::AnimSource;
+    use crate::{Color, Cx, El, Env, GrowthSpec, Runtime, ScrollSpec, col, el};
+
+    struct LongEager {
+        count: usize,
+        est: f32,
+        row_h: f32,
+    }
+
+    fn view(s: &LongEager, _: &mut Cx<LongEager>) -> El {
+        col()
+            .key("scroll")
+            .w_full()
+            .h_full()
+            .scroll(ScrollSpec { stick_bottom: false })
+            .child(
+                col()
+                    .key("rows")
+                    .w_full()
+                    .growth(GrowthSpec::default())
+                    .virtual_fill(VirtualFill::Eager)
+                    .virtual_rows(
+                        s.count,
+                        s.est,
+                        |_: &LongEager, i| Cow::Owned(format!("r{i}")),
+                        |s: &LongEager, _| el().w_full().h(s.row_h).fill(Color::WHITE),
+                    ),
+            )
+    }
+
+    // 500 rows with 3x overestimate (174 pt est vs 58 pt actual) on 800 pt viewport:
+    // target window is 3.0 vp = 2400 pt (~42 rows). Must converge without hitting Pass::Forced
+    // (which would mount all 500 rows) and rest after 1 frame.
+    let mut rt = Runtime::new(
+        LongEager { count: 500, est: 174.0, row_h: 58.0 },
+        view,
+        (1280.0, 800.0),
+        Env::new(true, 1.0),
+    );
+    assert!(!rt.frame(1.0 / 60.0), "Long overestimated Eager list must rest after 1 frame");
+    assert_eq!(rt.anim_sources() & AnimSource::VIRTUAL_FILL, 0);
+    let range = rt.commit.virtuals()["scroll/rows"].range.clone();
+    assert!(
+        range.start == 0 && range.end >= 42 && range.end < 100,
+        "Long overestimated Eager list must stay virtualized at target overscan (~42 rows, never all 500): {range:?}",
+    );
+}
+
+#[test]
+fn virtual_fill_overestimated_eager_sibling_never_breaks_lazy_or_budgeted_sibling_budget() {
+    use std::borrow::Cow;
+
+    use crate::runtime::AnimSource;
+    use crate::{Color, Cx, El, Env, GrowthSpec, Runtime, ScrollSpec, col, el, row};
+
+    struct Siblings {
+        with_budgeted: bool,
+        progressive_thin: bool,
+    }
+
+    fn view(s: &Siblings, _: &mut Cx<Siblings>) -> El {
+        let progressive = s.progressive_thin;
+        let eager_list = col()
+            .key("eager-rows")
+            .w_full()
+            .growth(GrowthSpec::default())
+            .virtual_fill(VirtualFill::Eager)
+            .virtual_rows(
+                500,
+                174.0,
+                |_: &Siblings, i| Cow::Owned(format!("e-{i}")),
+                move |_: &Siblings, i| {
+                    // Progressive thinning forces extra measurement passes even with undershoot
+                    // projection, verifying sibling isolation past pass 4.
+                    let h = if progressive {
+                        match i {
+                            0..=4 => 174.0,
+                            5..=13 => 110.0,
+                            14..=19 => 40.0,
+                            20..=23 => 20.0,
+                            24..=31 => 12.0,
+                            _ => 50.0,
+                        }
+                    } else {
+                        58.0
+                    };
+                    el().w_full().h(h).fill(Color::WHITE)
+                },
+            );
+        let lazy_list = col()
+            .key("lazy-rows")
+            .w_full()
+            .growth(GrowthSpec::default())
+            .virtual_fill(VirtualFill::Lazy)
+            .virtual_rows(
+                200,
+                58.0,
+                |_: &Siblings, i| Cow::Owned(format!("l-{i}")),
+                |_: &Siblings, _| el().w_full().h(58.0).fill(Color::WHITE),
+            );
+        let mut root = row().key("root").w_full().h_full().children([
+            col()
+                .key("eager-scroll")
+                .w(400.0)
+                .h_full()
+                .scroll(ScrollSpec { stick_bottom: false })
+                .child(eager_list),
+            col()
+                .key("lazy-scroll")
+                .w(400.0)
+                .h_full()
+                .scroll(ScrollSpec { stick_bottom: false })
+                .child(lazy_list),
+        ]);
+        if s.with_budgeted {
+            let budgeted_list = col()
+                .key("budgeted-rows")
+                .w_full()
+                .growth(GrowthSpec::default())
+                .virtual_overscan(0.5, 0.25)
+                .virtual_fill(VirtualFill::Budgeted)
+                .virtual_rows(
+                    200,
+                    58.0,
+                    |_: &Siblings, i| Cow::Owned(format!("b-{i}")),
+                    |_: &Siblings, _| el().w_full().h(58.0).fill(Color::WHITE),
+                );
+            root = root.child(
+                col()
+                    .key("budgeted-scroll")
+                    .w(400.0)
+                    .h_full()
+                    .scroll(ScrollSpec { stick_bottom: false })
+                    .child(budgeted_list),
+            );
+        }
+        root
+    }
+
+    for progressive_thin in [false, true] {
+        // 1. Eager + Lazy only: rests after Frame 0, Lazy mounts only viewport + 0.05 vp guard (0..15).
+        let mut rt_el = Runtime::new(
+            Siblings { with_budgeted: false, progressive_thin },
+            view,
+            (1280.0, 800.0),
+            Env::new(true, 1.0),
+        );
+        assert!(
+            !rt_el.frame(1.0 / 60.0),
+            "Eager + Lazy (progressive_thin={progressive_thin}) must rest after 1 frame",
+        );
+        assert_eq!(rt_el.anim_sources() & AnimSource::VIRTUAL_FILL, 0);
+        let eager_r = rt_el.commit.virtuals()["root/eager-scroll/eager-rows"].range.clone();
+        let lazy_r = rt_el.commit.virtuals()["root/lazy-scroll/lazy-rows"].range.clone();
+        assert!(eager_r.end < 200, "Eager sibling stays virtualized: {eager_r:?}");
+        assert_eq!(
+            lazy_r,
+            0..15,
+            "Lazy sibling must mount only viewport + 0.05 vp guard on Frame 0 (progressive_thin={progressive_thin})",
+        );
+
+        // 2. Eager + Lazy + Budgeted: on Frame 0, BOTH Lazy and Budgeted keep 0..15 budget;
+        //    then Budgeted drains to idle while Lazy stops with unmounted overscan remaining.
+        let mut rt_all = Runtime::new(
+            Siblings { with_budgeted: true, progressive_thin },
+            view,
+            (1280.0, 800.0),
+            Env::new(true, 1.0),
+        );
+        assert!(rt_all.frame(1.0 / 60.0), "Budgeted sibling schedules follow-up fill");
+        assert_eq!(
+            rt_all.commit.virtuals()["root/lazy-scroll/lazy-rows"].range,
+            0..15,
+            "Lazy sibling keeps viewport + guard on Frame 0 alongside Eager + Budgeted",
+        );
+        assert_eq!(
+            rt_all.commit.virtuals()["root/budgeted-scroll/budgeted-rows"].range,
+            0..15,
+            "Budgeted sibling keeps viewport + guard on Frame 0 alongside Eager",
+        );
+        let mut steps = 0usize;
+        while rt_all.frame(1.0 / 60.0) {
+            steps += 1;
+            assert!(steps < 20, "Mixed Eager+Lazy+Budgeted must drain cleanly to idle");
+        }
+        assert_eq!(rt_all.anim_sources() & AnimSource::VIRTUAL_FILL, 0);
+        assert!(!rt_all.commit.virtuals()["root/budgeted-scroll/budgeted-rows"].has_deferred_overscan_fill());
+        assert!(rt_all.commit.virtuals()["root/lazy-scroll/lazy-rows"].range.end < 42);
+    }
+}

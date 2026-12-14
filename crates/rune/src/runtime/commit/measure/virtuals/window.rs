@@ -377,8 +377,11 @@ impl Measurement<'_> {
         // row-height overestimates do not dump full overscan on Frame 1; later retries widen before Forced.
         let full_virtual_window = tx.cold.as_deref().is_some_and(|c| c.full_virtual_window);
         let eager_fill = full_virtual_window || v.fill_mode() == crate::el::VirtualFill::Eager;
-        let spreads = self.pass.spreads_rows() && !eager_fill;
-        let budgets_fresh_retry = matches!(self.pass, Pass::Retry { n: ..=4 }) && !eager_fill;
+        let self_covered_retry = matches!(self.pass, Pass::Retry { .. })
+            && !v.range.is_empty()
+            && !v.viewport_uncovered(offset, pinned);
+        let spreads = (self.pass.spreads_rows() || self_covered_retry) && !eager_fill;
+        let budgets_fresh_retry = (matches!(self.pass, Pass::Retry { n: ..=4 }) || self_covered_retry) && !eager_fill;
         let fresh_window = (shown.is_empty() || restored || v.replaced_view())
             && (!pinned || v.fill_mode() == crate::el::VirtualFill::Lazy || tx.commit.lands() || self.commits > 0);
         let budget = crate::el::virtual_list::SelectBudget::for_window(v.indexed, spreads, budgets_fresh_retry, rescaled, pinned, v.no_anchor || held, tx.commit.lands(), self.committing, force_all, fresh_window, v.has_deferred_overscan_fill(), v.fill_mode(), &shown);
