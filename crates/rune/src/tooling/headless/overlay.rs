@@ -160,6 +160,7 @@ impl HostedWindow {
             last_down: (0.0, 0.0),
             drag_target: None,
             quit_hook_ran: false,
+            #[cfg(any(feature = "devtools", debug_assertions, test))]
             inspect: Default::default(),
         })
     }
