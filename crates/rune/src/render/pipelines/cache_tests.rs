@@ -741,7 +741,7 @@ fn drop_effect_shader_modules_releases_modules_keeps_pipelines_and_recreates_on_
     assert!(mask.has_shader_module());
     r.layers.mask = Some(mask);
 
-    let mut mb = MotionBlurPipelines::new(device, &r.bind_layout);
+    let mut mb = MotionBlurPipelines::new(device, &r.bind_layout, r.uber_key);
     mb.ensure(device, OFFSCREEN_FORMAT, BlendMode::Normal);
     assert!(mb.has_shader_module());
     r.layers.motion_blur = Some(mb);

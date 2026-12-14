@@ -302,7 +302,7 @@ impl Renderer {
         mask.ensure_for_format(device, self.format);
         let mut affine = AffinePipelines::new(device, &self.bind_layout, self.uber_key);
         affine.ensure_for_format(device, self.format);
-        let mut cutout = InlineCutoutPipelines::new(device, &self.bind_layout);
+        let mut cutout = InlineCutoutPipelines::new(device, &self.bind_layout, self.uber_key);
         cutout.ensure_for_format(device, self.format);
         build_motion_blur(device, &self.bind_layout, self.format);
     }
@@ -351,7 +351,7 @@ impl Renderer {
                 mask.ensure_for_format(device, self.format);
                 let mut affine = AffinePipelines::new(device, &self.bind_layout, self.uber_key);
                 affine.ensure_for_format(device, self.format);
-                let mut cutout = InlineCutoutPipelines::new(device, &self.bind_layout);
+                let mut cutout = InlineCutoutPipelines::new(device, &self.bind_layout, self.uber_key);
                 cutout.ensure_for_format(device, self.format);
                 build_motion_blur(device, &self.bind_layout, self.format);
             })),

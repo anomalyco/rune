@@ -132,6 +132,8 @@ mod draw_suite {
 mod dxbc_suite {
     use crate::render::*;
     use rune_render::dxbc::*;
+    #[path = "dxbc_layers_tests.rs"]
+    mod layers_tests;
     #[path = "dxbc_tests.rs"]
     mod tests;
 }

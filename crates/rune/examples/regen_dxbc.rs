@@ -382,6 +382,51 @@ fn main() {
 
     drop(logged);
 
+    let compile_inline_pass = |stem: &str, wgsl: &str, abi_hash: u64, make: &dyn Fn()| {
+        let start = HLSL.lock().unwrap().len();
+        make();
+        let logged = HLSL.lock().unwrap();
+        let (vs_blob, fs_blob) = (
+            fxc(&stage(&logged[start..], "vs"), "vs", "vs_5_1"),
+            fxc(&stage(&logged[start..], "fs"), "fs", "ps_5_1"),
+        );
+        std::fs::write(format!("{dxbc_dir}/{stem}.vs.dxbc"), &vs_blob).unwrap();
+        std::fs::write(format!("{dxbc_dir}/{stem}.fs.dxbc"), &fs_blob).unwrap();
+        let wgsl_h = blake3::hash(wgsl.replace("\r\n", "\n").as_bytes()).to_hex();
+        let vs_h = blake3::hash(&vs_blob).to_hex();
+        let fs_h = blake3::hash(&fs_blob).to_hex();
+        println!(
+            "{stem}.vs.dxbc {} bytes, {stem}.fs.dxbc {} bytes, WGSL {wgsl_h}, ABI {abi_hash:#018x}",
+            vs_blob.len(),
+            fs_blob.len()
+        );
+        (wgsl_h, vs_h, fs_h, abi_hash)
+    };
+    let (ds_blur_wgsl, ds_blur_vs, ds_blur_fs, ds_blur_abi) = compile_inline_pass(
+        "drop_shadow_alpha_blur",
+        rune::render::drop_shadow_alpha_blur_wgsl,
+        rune::render::drop_shadow_alpha_blur_abi_hash(),
+        &|| renderer.make_drop_shadow_alpha_blur(&gpu.device),
+    );
+    let (ds_comp_wgsl, ds_comp_vs, ds_comp_fs, ds_comp_abi) = compile_inline_pass(
+        "drop_shadow_composite",
+        &rune::render::drop_shadow_composite_wgsl(),
+        rune::render::drop_shadow_composite_abi_hash(),
+        &|| renderer.make_drop_shadow_composite(&gpu.device),
+    );
+    let (cutout_wgsl, cutout_vs, cutout_fs, cutout_abi) = compile_inline_pass(
+        "cutout",
+        &rune::render::cutout_wgsl(),
+        rune::render::cutout_abi_hash(),
+        &|| renderer.make_cutout(&gpu.device),
+    );
+    let (mb_wgsl, mb_vs, mb_fs, mb_abi) = compile_inline_pass(
+        "motion_blur",
+        &rune::render::motion_blur_wgsl(),
+        rune::render::motion_blur_abi_hash(),
+        &|| renderer.make_motion_blur(&gpu.device),
+    );
+
     // The outline-free wide dual-source LCD atlas glyph pass (`glyph_lcd_atlas.wgsl`).
     let start = HLSL.lock().unwrap().len();
     renderer.make_glyph_lcd_atlas(&gpu.device);
@@ -516,7 +561,23 @@ fn main() {
          pub const SCROLL_FADE_BLUR_COMPOSITE_DXBC_WGSL_BLAKE3: &str = \"{sfb_comp_wgsl}\";\n\
          pub const SCROLL_FADE_BLUR_COMPOSITE_DXBC_VS_BLAKE3: &str = \"{sfb_comp_vs_hash}\";\n\
          pub const SCROLL_FADE_BLUR_COMPOSITE_DXBC_FS_BLAKE3: &str = \"{sfb_comp_fs_hash}\";\n\
-         pub const SCROLL_FADE_BLUR_COMPOSITE_DXBC_ABI_FNV64: u64 = {sfb_comp_abi:#018x};\n")).unwrap();
+         pub const SCROLL_FADE_BLUR_COMPOSITE_DXBC_ABI_FNV64: u64 = {sfb_comp_abi:#018x};\n\
+         pub const DROP_SHADOW_ALPHA_BLUR_DXBC_WGSL_BLAKE3: &str = \"{ds_blur_wgsl}\";\n\
+         pub const DROP_SHADOW_ALPHA_BLUR_DXBC_VS_BLAKE3: &str = \"{ds_blur_vs}\";\n\
+         pub const DROP_SHADOW_ALPHA_BLUR_DXBC_FS_BLAKE3: &str = \"{ds_blur_fs}\";\n\
+         pub const DROP_SHADOW_ALPHA_BLUR_DXBC_ABI_FNV64: u64 = {ds_blur_abi:#018x};\n\
+         pub const DROP_SHADOW_COMPOSITE_DXBC_WGSL_BLAKE3: &str = \"{ds_comp_wgsl}\";\n\
+         pub const DROP_SHADOW_COMPOSITE_DXBC_VS_BLAKE3: &str = \"{ds_comp_vs}\";\n\
+         pub const DROP_SHADOW_COMPOSITE_DXBC_FS_BLAKE3: &str = \"{ds_comp_fs}\";\n\
+         pub const DROP_SHADOW_COMPOSITE_DXBC_ABI_FNV64: u64 = {ds_comp_abi:#018x};\n\
+         pub const CUTOUT_DXBC_WGSL_BLAKE3: &str = \"{cutout_wgsl}\";\n\
+         pub const CUTOUT_DXBC_VS_BLAKE3: &str = \"{cutout_vs}\";\n\
+         pub const CUTOUT_DXBC_FS_BLAKE3: &str = \"{cutout_fs}\";\n\
+         pub const CUTOUT_DXBC_ABI_FNV64: u64 = {cutout_abi:#018x};\n\
+         pub const MOTION_BLUR_DXBC_WGSL_BLAKE3: &str = \"{mb_wgsl}\";\n\
+         pub const MOTION_BLUR_DXBC_VS_BLAKE3: &str = \"{mb_vs}\";\n\
+         pub const MOTION_BLUR_DXBC_FS_BLAKE3: &str = \"{mb_fs}\";\n\
+         pub const MOTION_BLUR_DXBC_ABI_FNV64: u64 = {mb_abi:#018x};\n")).unwrap();
 
 }
 
