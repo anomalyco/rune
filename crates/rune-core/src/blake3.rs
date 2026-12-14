@@ -116,8 +116,15 @@ impl PartialEq<String> for HexString {
 }
 
 /// A 256-bit BLAKE3 hash digest.
-#[derive(Clone, Copy, Eq, Hash)]
+#[derive(Clone, Copy, Eq)]
 pub struct Hash([u8; OUT_LEN]);
+
+impl std::hash::Hash for Hash {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        state.write(&self.0);
+    }
+}
 
 impl PartialEq for Hash {
     #[inline]
