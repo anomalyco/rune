@@ -568,7 +568,7 @@ fn avif_inspect_extracts_primary_colr_prof_and_ricc_profiles() {
     assert_eq!(inspect(&build_avif_with_colr(&[(1, b"pr")])), Ok(None));
 }
 
-#[cfg(all(feature = "avif", not(any(target_arch = "arm", all(target_arch = "wasm32", target_os = "unknown")))))]
+#[cfg(all(feature = "avif", feature = "icc", not(any(target_arch = "arm", all(target_arch = "wasm32", target_os = "unknown")))))]
 fn inject_colr_into_hello_avif(orig: &[u8], fourcc: &[u8; 4], icc: &[u8]) -> Vec<u8> {
     let u32_be = |b: &[u8]| u32::from_be_bytes(b.try_into().unwrap()) as usize;
     let ftyp_len = u32_be(&orig[0..4]);
@@ -660,7 +660,7 @@ fn inject_colr_into_hello_avif(orig: &[u8], fourcc: &[u8; 4], icc: &[u8]) -> Vec
     [&orig[..ftyp_len], &new_meta, mdat].concat()
 }
 
-#[cfg(all(feature = "avif", not(any(target_arch = "arm", all(target_arch = "wasm32", target_os = "unknown")))))]
+#[cfg(all(feature = "avif", feature = "icc", not(any(target_arch = "arm", all(target_arch = "wasm32", target_os = "unknown")))))]
 #[test]
 fn avif_rgba_converts_display_p3_colr_prof_and_ricc_and_falls_back_on_srgb_or_corrupt() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../www/public/img/hello-320.avif");

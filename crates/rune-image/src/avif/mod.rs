@@ -130,7 +130,7 @@ pub(super) fn upright_size(bytes: &[u8], w: u32, h: u32) -> Option<[u32; 2]> {
     Some(orientation.upright_dimensions(w, h))
 }
 
-#[cfg(all(test, feature = "icc"))]
+#[cfg(test)]
 #[path = "tests.rs"]
 mod tests;
 

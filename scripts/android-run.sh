@@ -238,10 +238,10 @@ else
       fi
     fi
   done
-  if [ -n "$BEST_ABOVE_PATH" ]; then
-    CC_PATH="$BEST_ABOVE_PATH"
-  elif [ -n "$BEST_BELOW_PATH" ]; then
+  if [ -n "$BEST_BELOW_PATH" ]; then
     CC_PATH="$BEST_BELOW_PATH"
+  elif [ -n "$BEST_ABOVE_PATH" ]; then
+    CC_PATH="$BEST_ABOVE_PATH"
   fi
 fi
 AR_PATH="$NDK_BIN/llvm-ar"
