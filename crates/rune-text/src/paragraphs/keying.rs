@@ -435,6 +435,9 @@ pub(super) struct ReuseBounds {
     pub(super) tail_start: usize,
     pub(super) byte_delta: isize,
     pub(super) entering: Flow,
+    /// True only when `EditHint` was certified in this commit via matching
+    /// `certified_shape_key == incoming_shape_key`.
+    pub(super) certified: bool,
 }
 
 fn diff_cached(old: &[u8], new: &[u8], last: &mut Option<([usize; 4], usize, usize)>) -> (usize, usize) {
@@ -474,7 +477,7 @@ pub(super) fn reuse_bounds(
     let new_len = new_bytes.len();
     let old_spans = keyed.spans.as_deref().unwrap_or(&[]);
 
-    let hint_diff = (|| -> Option<(usize, usize)> {
+    let hint_diff = (|| -> Option<(usize, usize, bool)> {
         let (prev_model, prev_rev, h) = (keyed.model_id?, keyed.rev?, hint?);
         if prev_model != h.model_id {
             return None;
@@ -482,15 +485,18 @@ pub(super) fn reuse_bounds(
         // Skip full-document re-hashing when this exact `(ptr, len, text_hash)` snapshot was
         // already certified with the matching `shape_key` in this commit; otherwise re-verify live
         // bytes so stale address reuse or out-of-band `pub TextEdit.text` writes never pass.
-        let verified = match (h.certified_shape_key, incoming_shape_key) {
-            (Some(cert), Some(sk)) if cert == sk => true,
-            _ => fx_hash_bytes(new_bytes) == h.text_hash,
-        };
-        if !verified {
+        let certified = matches!(
+            (h.certified_shape_key, incoming_shape_key),
+            (Some(cert), Some(sk)) if cert == sk
+        );
+        if !certified && fx_hash_bytes(new_bytes) != h.text_hash {
             return None;
         }
         if h.rev == prev_rev && keyed.text_hash == h.text_hash && old_len == new_len {
-            return Some((old_len, old_len));
+            if !certified && let Some(lazy) = prev.lazy.as_deref() && !lazy.content.eq_str(content) {
+                return None;
+            }
+            return Some((old_len, old_len, certified));
         }
         let ed = h.last_edit?;
         if ed.prev_rev != prev_rev
@@ -511,20 +517,29 @@ pub(super) fn reuse_bounds(
         {
             return None;
         }
-        Some((at, old_len - after_removed))
+        if !certified
+            && let Some(lazy) = prev.lazy.as_deref()
+            && (lazy.content.len() != old_len
+                || !lazy.content.bytes_eq(0..at, &new_bytes[..at])
+                || !lazy.content.bytes_eq(after_removed..old_len, &new_bytes[after_inserted..new_len]))
+        {
+            return None;
+        }
+        Some((at, old_len - after_removed, certified))
     })();
 
-    let (raw_prefix, raw_suffix) = if let Some(pair) = hint_diff {
-        pair
+    let (raw_prefix, raw_suffix, certified) = if let Some((p, s, c)) = hint_diff {
+        (p, s, c)
     } else if let Some(old) = keyed.content.as_deref() {
-        diff_cached(old.as_bytes(), new_bytes, last)
+        let (p, s) = diff_cached(old.as_bytes(), new_bytes, last);
+        (p, s, false)
     } else if let Some(lazy_old) = lazy_rebreak_content
         && lazy_old.len() == old_len
         && old_len == new_len
         && hint.is_none_or(|h| h.text_hash == keyed.text_hash)
         && lazy_old.eq_str(content)
     {
-        (old_len, old_len)
+        (old_len, old_len, false)
     } else {
         return None;
     };
@@ -602,6 +617,7 @@ pub(super) fn reuse_bounds(
         tail_start: t,
         byte_delta,
         entering: t.checked_sub(1).map_or(start_flow, |i| ps[i].flow()),
+        certified,
     })
 }
 

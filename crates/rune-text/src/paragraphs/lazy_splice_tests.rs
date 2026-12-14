@@ -35,6 +35,7 @@ fn finish_fill(ts: &mut TextSystem, mut pl: Rc<ParagraphLayout>) -> Rc<Paragraph
         return pl;
     }
     let _ = ts.fill_paragraphs_in_place(&mut pl, std::time::Duration::MAX, (0.0, f32::INFINITY), f32::INFINITY);
+    assert!(!pl.waiting(), "finish_fill must drain all waiting paragraphs");
     pl
 }
 
@@ -74,6 +75,77 @@ fn note_splice_edit(doc: &str, model: u64, prev_rev: u64, prev_hash: u64, at: us
     new_hash
 }
 
+#[allow(clippy::too_many_arguments)]
+fn step_edit(
+    ts: &mut TextSystem,
+    pl: &mut Option<Rc<ParagraphLayout>>,
+    doc: &mut String,
+    spans: &mut [Span],
+    model: u64,
+    rev: &mut u64,
+    hash: &mut u64,
+    style: TextStyle,
+    scale: f32,
+    max_w: Option<f32>,
+    label: &str,
+    at: usize,
+    remove_len: usize,
+    insert: &str,
+    expect_lazy_splice: bool,
+) {
+    doc.replace_range(at..at + remove_len, insert);
+    let delta = insert.len() as isize - remove_len as isize;
+    for s in spans.iter_mut() {
+        if (s.start as usize) >= at + remove_len {
+            s.start = (s.start as isize + delta) as u32;
+            s.end = (s.end as isize + delta) as u32;
+        }
+    }
+    *hash = note_splice_edit(doc, model, *rev, *hash, at, remove_len, insert.len());
+    *rev += 1;
+
+    let shaped_before = ts.shaped;
+    let prev = pl.take().map(TextLayout::Paragraphs);
+    let TextLayout::Paragraphs(next) = ts.layout_text_owned(
+        &editor_input(doc, spans, style),
+        true,
+        scale,
+        max_w,
+        Alignment::Start,
+        prev,
+    ) else {
+        panic!("{label}: expected ParagraphLayout");
+    };
+    let shaped_delta = ts.shaped - shaped_before;
+    if expect_lazy_splice {
+        assert!(
+            shaped_delta <= 2,
+            "{label}: lazy splice must shape only dirty paragraphs, shaped {shaped_delta}"
+        );
+        assert!(next.waiting(), "{label}: offscreen waiting lines must stay deferred");
+    }
+
+    // Drain and verify parity against isolated `TextSystem` instances so verification never
+    // contaminates the primary editor's `ts` cache.
+    let mut verify_inc_ts = local_text_system();
+    let filled_inc = finish_fill(&mut verify_inc_ts, next.clone());
+    let mut verify_cold_ts = local_text_system();
+    let TextLayout::Paragraphs(cold_raw) = verify_cold_ts.layout_text(
+        &editor_input(doc, spans, style),
+        true,
+        scale,
+        max_w,
+        Alignment::Start,
+        None,
+    ) else {
+        panic!("{label}: expected cold ParagraphLayout");
+    };
+    let filled_cold = finish_fill(&mut verify_cold_ts, cold_raw);
+    assert_layouts_bit_exact(&filled_inc, &filled_cold, label);
+
+    *pl = Some(next);
+}
+
 // ---------------------------------------------------------------------------------------------
 // Group 1: 600-line mixed-script lazy splice parity (typing, Backspace, Enter, join, replace, >64 KiB paste)
 // ---------------------------------------------------------------------------------------------
@@ -102,7 +174,7 @@ fn lazy_splice_600_lines_mixed_script_crlf_spans_matches_cold_build() {
     let mut hash = keying::fx_hash_bytes(doc.as_bytes());
     ParagraphLayout::note_edit_hint(doc.as_ptr().addr(), doc.len(), model, rev, hash, None);
 
-    let TextLayout::Paragraphs(mut pl) = ts.layout_text_owned(
+    let TextLayout::Paragraphs(pl0) = ts.layout_text_owned(
         &editor_input(&doc, &spans, style),
         true,
         scale,
@@ -112,78 +184,27 @@ fn lazy_splice_600_lines_mixed_script_crlf_spans_matches_cold_build() {
     ) else {
         panic!("expected ParagraphLayout");
     };
-    assert!(pl.waiting(), "600-line doc must leave interior lines waiting");
-    let initial_waiting_runs = pl.paragraphs.iter().filter(|p| !p.is_shaped()).count();
-    assert!(initial_waiting_runs > 0);
-
-    // Helper to apply an edit and assert lazy splice parity + minimal shaping + offscreen waiting preserved.
-    let mut step_edit = |label: &str, at: usize, remove_len: usize, insert: &str, expect_lazy_splice: bool| {
-        doc.replace_range(at..at + remove_len, insert);
-        let delta = insert.len() as isize - remove_len as isize;
-        for s in &mut spans {
-            if (s.start as usize) >= at + remove_len {
-                s.start = (s.start as isize + delta) as u32;
-                s.end = (s.end as isize + delta) as u32;
-            }
-        }
-        hash = note_splice_edit(&doc, model, rev, hash, at, remove_len, insert.len());
-        rev += 1;
-
-        let shaped_before = ts.shaped;
-        let TextLayout::Paragraphs(next) = ts.layout_text_owned(
-            &editor_input(&doc, &spans, style),
-            true,
-            scale,
-            max_w,
-            Alignment::Start,
-            Some(TextLayout::Paragraphs(pl.clone())),
-        ) else {
-            panic!("{label}: expected ParagraphLayout");
-        };
-        let shaped_delta = ts.shaped - shaped_before;
-        if expect_lazy_splice {
-            assert!(
-                shaped_delta <= 2,
-                "{label}: lazy splice must shape only dirty paragraphs, shaped {shaped_delta}"
-            );
-            assert!(next.waiting(), "{label}: offscreen waiting lines must stay deferred");
-        }
-        pl = next;
-
-        // Verify parity against a cold build once filled on a cloned snapshot (keeping `pl` waiting!).
-        let mut verify_ts = local_text_system();
-        let filled_inc = finish_fill(&mut ts, pl.clone());
-        let TextLayout::Paragraphs(cold_raw) = verify_ts.layout_text(
-            &editor_input(&doc, &spans, style),
-            true,
-            scale,
-            max_w,
-            Alignment::Start,
-            None,
-        ) else {
-            panic!("{label}: expected cold ParagraphLayout");
-        };
-        let filled_cold = finish_fill(&mut verify_ts, cold_raw);
-        assert_layouts_bit_exact(&filled_inc, &filled_cold, label);
-    };
+    assert!(pl0.waiting(), "600-line doc must leave interior lines waiting");
+    assert!(pl0.paragraphs.iter().any(|p| !p.is_shaped()));
+    let mut pl = Some(pl0);
 
     // 1. Typing inside visible shaped line 3.
     let p3 = doc.find("Editable visible").unwrap() + 8;
-    step_edit("typing-visible", p3, 0, "X", true);
+    step_edit(&mut ts, &mut pl, &mut doc, &mut spans, model, &mut rev, &mut hash, style, scale, max_w, "typing-visible", p3, 0, "X", true);
 
     // 2. Backspace inside visible shaped line 3.
-    step_edit("backspace-visible", p3, 1, "", true);
+    step_edit(&mut ts, &mut pl, &mut doc, &mut spans, model, &mut rev, &mut hash, style, scale, max_w, "backspace-visible", p3, 1, "", true);
 
     // 3. Enter splitting visible shaped line 3 into two lines.
-    step_edit("enter-split", p3, 0, "\r\n", true);
+    step_edit(&mut ts, &mut pl, &mut doc, &mut spans, model, &mut rev, &mut hash, style, scale, max_w, "enter-split", p3, 0, "\r\n", true);
 
     // 4. Backspace joining the two lines back together.
-    step_edit("backspace-join", p3, 2, "", true);
+    step_edit(&mut ts, &mut pl, &mut doc, &mut spans, model, &mut rev, &mut hash, style, scale, max_w, "backspace-join", p3, 2, "", true);
 
     // 5. Selection replacement crossing Arabic/Hebrew lines (lines 1..2).
     let ar_pos = doc.find("مرحبا").unwrap();
     let he_end = doc.find("שלום").unwrap() + "שלום".len();
-    step_edit("selection-replace-bidi", ar_pos, he_end - ar_pos, "replaced-é-א", true);
+    step_edit(&mut ts, &mut pl, &mut doc, &mut spans, model, &mut rev, &mut hash, style, scale, max_w, "selection-replace-bidi", ar_pos, he_end - ar_pos, "replaced-é-א", true);
 
     // 6. >64 KiB paste (> LAZY_MIN lines) declines fast splice cleanly and matches cold build.
     let big_paste: String = (0..1800)
@@ -191,10 +212,11 @@ fn lazy_splice_600_lines_mixed_script_crlf_spans_matches_cold_build() {
         .collect();
     assert!(big_paste.len() > 64 * 1024);
     let tail_edit = doc.find("Editable").unwrap();
-    step_edit("paste-over-64kib", tail_edit, 0, &big_paste, false);
-    assert!(pl.waiting(), "large paste should still defer offscreen lines");
+    step_edit(&mut ts, &mut pl, &mut doc, &mut spans, model, &mut rev, &mut hash, style, scale, max_w, "paste-over-64kib", tail_edit, 0, &big_paste, false);
+    let pl_final = pl.as_ref().expect("final layout");
+    assert!(pl_final.waiting(), "large paste should still defer offscreen lines");
     assert_eq!(
-        pl.lazy.as_ref().expect("lazy").content.piece_count(),
+        pl_final.lazy.as_ref().expect("lazy").content.piece_count(),
         1,
         ">64 KiB paste must compact LazyContent to a single contiguous Rc<str>"
     );
@@ -285,11 +307,12 @@ fn partial_fill_outward_cursors_and_top2_parity_across_scales_and_min_content() 
 
 // ---------------------------------------------------------------------------------------------
 // Group 3: LazyContent multi-site reuse, CRLF at tail_start, >50% bulk delete compaction,
-// >32 piece compaction, and stale/colliding hint fallback
+// >32 piece compaction (40 edits spaced >= 5,000 bytes apart), and uncertified deep-suffix
+// stale-hint rejection
 // ---------------------------------------------------------------------------------------------
 
 #[test]
-fn lazy_content_piece_bounds_coalescing_crlf_compaction_and_stale_fallback() {
+fn lazy_content_piece_bounds_coalescing_crlf_compaction_and_stale_rejection() {
     let base: String = (0..800).map(|i| format!("row {i:04} payload text\r\n")).collect();
     let mut doc = base.clone();
     let mut lc = lazy::LazyContent::whole(Rc::from(base.as_str()));
@@ -302,7 +325,7 @@ fn lazy_content_piece_bounds_coalescing_crlf_compaction_and_stale_fallback() {
         let old_len = doc.len();
         doc.insert(site0, ch);
         let s = ch.to_string();
-        lc = lc.splice_checked(old_len, site0, site0, &s, &doc);
+        lc = lc.splice_checked(old_len, site0, site0, &s, &doc, true).expect("valid splice");
         assert!(lc.eq_str(&doc));
         assert!(lc.piece_count() <= 3, "sequential typing must coalesce: got {}", lc.piece_count());
     }
@@ -313,10 +336,9 @@ fn lazy_content_piece_bounds_coalescing_crlf_compaction_and_stale_fallback() {
         let pos = doc.find(&needle).unwrap() + needle.len();
         let old_len = doc.len();
         doc.insert_str(pos, " [edited]");
-        lc = lc.splice_checked(old_len, pos, pos, " [edited]", &doc);
+        lc = lc.splice_checked(old_len, pos, pos, " [edited]", &doc, false).expect("valid splice");
         assert!(lc.eq_str(&doc));
         assert!(lc.piece_count() <= 32);
-        // Verify slice across piece boundary matches `doc` byte-for-byte.
         let lo = pos.saturating_sub(12);
         let hi = (pos + 20).min(doc.len());
         assert_eq!(lc.slice(lo..hi).as_ref(), &doc[lo..hi]);
@@ -327,49 +349,136 @@ fn lazy_content_piece_bounds_coalescing_crlf_compaction_and_stale_fallback() {
     let crlf_pos = doc.find("\r\n").unwrap();
     let old_len = doc.len();
     doc.replace_range(crlf_pos..crlf_pos + 2, "!\r\n");
-    lc = lc.splice_checked(old_len, crlf_pos, crlf_pos + 2, "!\r\n", &doc);
+    lc = lc.splice_checked(old_len, crlf_pos, crlf_pos + 2, "!\r\n", &doc, false).expect("crlf splice");
     assert!(lc.eq_str(&doc));
     assert_eq!(lc.slice(0..crlf_pos + 3).as_ref(), &doc[..crlf_pos + 3]);
 
-    // 4. Stale/colliding hint fallback: tampered prefix byte outside `[at..t_old]` forces `whole`.
+    // 4. Stale/colliding hint rejection: tampered prefix byte returns None (never silently trusts).
     let mut tampered = doc.clone();
     tampered.replace_range(0..1, "Z");
     let mid_pos = doc.len() / 2;
-    let recovered = lc.splice_checked(doc.len(), mid_pos, mid_pos, "", &tampered);
-    assert!(recovered.eq_str(&tampered));
-    assert_eq!(recovered.piece_count(), 1, "mismatched boundary check must fall back to whole");
+    assert!(
+        lc.splice_checked(doc.len(), mid_pos, mid_pos, "", &tampered, true).is_none(),
+        "boundary mismatch must return None"
+    );
 
     // 5. >50% bulk delete compacts backing capacity back to live length.
-    let del_start = doc.len() / 5;
-    let del_end = (doc.len() * 4) / 5;
-    let del_start = doc.floor_char_boundary(del_start);
-    let del_end = doc.ceil_char_boundary(del_end);
+    let del_start = doc.floor_char_boundary(doc.len() / 5);
+    let del_end = doc.ceil_char_boundary((doc.len() * 4) / 5);
     let old_len = doc.len();
     doc.drain(del_start..del_end);
-    let compacted = lc.splice_checked(old_len, del_start, del_end, "", &doc);
+    let compacted = lc.splice_checked(old_len, del_start, del_end, "", &doc, false).expect("bulk delete");
     assert!(compacted.eq_str(&doc));
     assert_eq!(compacted.piece_count(), 1, ">50% delete must compact to 1 piece");
     assert_eq!(compacted.backing_bytes(), doc.len(), "compacted backing bytes must equal live len");
 
-    // 6. >32 distinct edit sites compacts cleanly back to 1 piece.
-    let big: String = (0..400).map(|i| format!("line-{i:04}-payload-text-0123456789\n")).collect();
+    // 6. 40 edits spaced >= 5,000 bytes apart (> COALESCE_MAX = 4096) genuinely cross MAX_PIECES = 32
+    //    and compact cleanly back to 1 piece while preserving exact byte equality.
+    let pad = "b".repeat(5200);
+    let big: String = (0..40).map(|i| format!("blk-{i:02}-{pad}\n")).collect();
     let mut many_doc = big.clone();
     let mut many_lc = lazy::LazyContent::whole(Rc::from(big.as_str()));
-    let mut saw_compaction = false;
-    for k in 0..20usize {
-        let needle = format!("line-{:04}-", k * 18 + 5);
+    let mut compactions = 0usize;
+    let mut peak_pieces = 1usize;
+    for k in 0..40usize {
+        let needle = format!("blk-{k:02}-");
         let at = many_doc.find(&needle).unwrap() + needle.len();
         let old_len = many_doc.len();
         many_doc.insert_str(at, "X");
         let prev_pieces = many_lc.piece_count();
-        many_lc = many_lc.splice_checked(old_len, at, at, "X", &many_doc);
+        many_lc = many_lc
+            .splice_checked(old_len, at, at, "X", &many_doc, true)
+            .expect("spaced edit must verify");
         assert!(many_lc.eq_str(&many_doc));
-        assert!(many_lc.piece_count() <= 32);
-        if prev_pieces >= 31 && many_lc.piece_count() == 1 {
-            saw_compaction = true;
+        let now_pieces = many_lc.piece_count();
+        peak_pieces = peak_pieces.max(now_pieces);
+        assert!(now_pieces <= 32, "piece count must never exceed 32: got {now_pieces}");
+        if prev_pieces >= 31 && now_pieces == 1 {
+            compactions += 1;
         }
     }
-    assert!(saw_compaction, "exceeding 32 pieces must compact back to 1 piece");
+    assert!(peak_pieces >= 31, "spaced edits must accumulate near MAX_PIECES before compacting: peak={peak_pieces}");
+    assert!(compactions >= 2, "40 edits spaced >= 5,000 bytes apart must trigger >= 2 compactions: got {compactions}");
+}
+
+#[test]
+fn uncertified_stale_hint_with_deep_suffix_mutation_is_rejected_and_matches_cold_build() {
+    let style = TextStyle::new(14.0, 400.0);
+    let scale = 1.0;
+    let max_w = Some(460.0);
+    let model = 71920u64;
+
+    let (doc0, ranges) = build_doc_with_sep(400, "\n", |i| format!("line {i:04} deep suffix verification payload"));
+    let mut ts = local_text_system();
+    let h0 = keying::fx_hash_bytes(doc0.as_bytes());
+    ParagraphLayout::note_edit_hint(doc0.as_ptr().addr(), doc0.len(), model, 1, h0, None);
+    let TextLayout::Paragraphs(pl0) = ts.layout_text_owned(
+        &editor_input(&doc0, &[], style),
+        true,
+        scale,
+        max_w,
+        Alignment::Start,
+        None,
+    ) else {
+        panic!("expected ParagraphLayout");
+    };
+    assert!(pl0.waiting(), "400-line doc must start waiting");
+
+    // Apply a reported 1-byte insert on visible line 2 AND an unreported 1-byte same-length flip
+    // > 2,000 bytes deep inside the retained waiting suffix (outside every 64-byte boundary window!).
+    let mut doc1 = doc0.clone();
+    let edit_at = ranges[2].0 + 5;
+    doc1.insert(edit_at, 'X');
+    let deep_idx = ranges[60].0 + 1 + 10;
+    assert!(deep_idx > edit_at + 2_000 && deep_idx + 128 < doc1.len(), "deep mutation must sit >2,000 bytes from splice and far from EOF");
+    let orig_byte = doc1.as_bytes()[deep_idx];
+    let flipped = if orig_byte == b'Q' { "W" } else { "Q" };
+    doc1.replace_range(deep_idx..deep_idx + 1, flipped);
+
+    // Direct `LazyContent::splice_checked(..., certified = false)` must reject the unreported byte.
+    let pl0_lazy = pl0.lazy.as_ref().expect("lazy");
+    let t_old = ranges[3].0;
+    let t_new = t_old + 1;
+    assert!(
+        pl0_lazy
+            .content
+            .splice_checked(doc0.len(), ranges[2].0, t_old, &doc1[ranges[2].0..t_new], &doc1, false)
+            .is_none(),
+        "uncertified splice_checked must reject unreported 1-byte mutation 2,000+ bytes deep"
+    );
+
+    // Uncertified `EditHint` carrying `fx_hash_bytes(doc1)` (no `certify_edit_hint_shape`!)
+    // must be rejected before committing stale waiting runs, producing a layout bit-exact to cold.
+    let _h1 = note_splice_edit(&doc1, model, 1, h0, edit_at, 0, 1);
+    let TextLayout::Paragraphs(pl1) = ts.layout_text_owned(
+        &editor_input(&doc1, &[], style),
+        true,
+        scale,
+        max_w,
+        Alignment::Start,
+        Some(TextLayout::Paragraphs(pl0)),
+    ) else {
+        panic!("expected ParagraphLayout");
+    };
+    if let Some(lz) = pl1.lazy.as_deref() {
+        assert!(lz.content.eq_str(&doc1), "resulting LazyContent must match doc1 byte-for-byte");
+    }
+
+    let mut verify_inc_ts = local_text_system();
+    let filled_inc = finish_fill(&mut verify_inc_ts, pl1);
+    let mut cold_ts = local_text_system();
+    let TextLayout::Paragraphs(cold_raw) = cold_ts.layout_text(
+        &editor_input(&doc1, &[], style),
+        true,
+        scale,
+        max_w,
+        Alignment::Start,
+        None,
+    ) else {
+        panic!("expected cold ParagraphLayout");
+    };
+    let filled_cold = finish_fill(&mut cold_ts, cold_raw);
+    assert_layouts_bit_exact(&filled_inc, &filled_cold, "uncertified-deep-suffix-rejection");
 }
 
 // ---------------------------------------------------------------------------------------------

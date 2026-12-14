@@ -569,7 +569,9 @@ impl TextSystem {
             {
                 let t_old = if b.tail_start < p.paragraphs.len() { p.paragraphs[b.tail_start].start_byte() } else { pk.doc_len };
                 if at <= t_old && at <= t_new && t_new - at <= lazy::MAX_SPLICE_INSERT {
-                    pl.content.splice_checked(pk.doc_len, at, t_old, &content[at..t_new], content)
+                    pl.content
+                        .splice_checked(pk.doc_len, at, t_old, &content[at..t_new], content, b.certified)
+                        .unwrap_or_else(|| lazy::LazyContent::whole(keyed.as_ref().and_then(|k| k.content.clone()).unwrap_or_else(|| Rc::from(content))))
                 } else {
                     lazy::LazyContent::whole(keyed.as_ref().and_then(|k| k.content.clone()).unwrap_or_else(|| Rc::from(content)))
                 }

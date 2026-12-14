@@ -101,6 +101,15 @@ impl TextSystem {
         let prev_keyed_ref = prev_ref.keyed.as_ref()?;
         let old_len = prev_keyed_ref.doc_len;
         let t_old = if tail_start < ps.len() { ps[tail_start].start_byte() } else { old_len };
+        let mut verified_lazy_content = match prev_ref.lazy.as_deref() {
+            Some(pl) => {
+                if at > t_old || at > t_new {
+                    return None;
+                }
+                Some(pl.content.splice_checked(old_len, at, t_old, &content[at..t_new], content, bounds.certified)?)
+            }
+            None => None,
+        };
         let mut dirty_found = take_dirty_found();
         dirty_found.clear();
         key_paragraphs(spec, layout_spans, style_key, layout_disjoint, at, dirty_end, head_flow, forced, None, &mut self.line_scan, &mut dirty_found);
@@ -366,11 +375,9 @@ impl TextSystem {
         let keyed = Keyed::new(self.last_paragraphs.as_deref(), content, hint, layout_spans, layout_disjoint, style_key, start_flow, width_top2, full_width_top2, exact_int_y);
         let new_id = types::ParagraphLayoutId::next();
         let next_lazy = prev_lazy_rc.take().map(|mut lz| {
-            let next_content = if at <= t_old && at <= t_new {
-                lz.content.splice_checked(old_len, at, t_old, &content[at..t_new], content)
-            } else {
-                lazy::LazyContent::whole(keyed.content.clone().unwrap_or_else(|| Rc::from(content)))
-            };
+            let next_content = verified_lazy_content
+                .take()
+                .unwrap_or_else(|| lazy::LazyContent::whole(keyed.content.clone().unwrap_or_else(|| Rc::from(content))));
             let next_spans = keyed.spans.clone().unwrap_or_else(|| {
                 if lz.spans.is_empty() { lz.spans.clone() } else { Rc::from(&[][..]) }
             });

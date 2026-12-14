@@ -149,7 +149,7 @@ impl LazyContent {
         p.src.is_char_boundary(p.start as usize + (at - p_doc_start))
     }
 
-    fn bytes_eq(&self, range: Range<usize>, expected: &[u8]) -> bool {
+    pub(in crate::paragraphs) fn bytes_eq(&self, range: Range<usize>, expected: &[u8]) -> bool {
         if range.end.saturating_sub(range.start) != expected.len() || range.end > self.len {
             return false;
         }
@@ -175,10 +175,12 @@ impl LazyContent {
     }
 
     /// Produces the updated [`LazyContent`] after replacing `at..t_old` with `mid` inside
-    /// `full_new`. Verifies `self.len == old_len`, UTF-8 boundaries, and O(1) 64-byte prefix/suffix
-    /// windows around `at` and `t_old`/`t_new`; coalesces adjacent small pieces (`<= 4096` bytes);
-    /// and compacts to `Self::whole(Rc::from(full_new))` on any mismatch, inserts `> 64 KiB`,
-    /// piece count `> 32`, or retained ratio `< 50%` of unique backing capacity.
+    /// `full_new`, returning `None` on ANY structural, boundary, or retained-region mismatch.
+    /// When `certified` is `true` (same-commit `certified_shape_key` match), verifies the four
+    /// O(1) 64-byte prefix/suffix boundary windows; when `!certified`, verifies every retained
+    /// byte (`0..at` and `t_old..old_len`). On valid input, coalesces adjacent small pieces
+    /// (`<= 4096` bytes) and compacts to `Some(Self::whole(Rc::from(full_new)))` when inserts
+    /// exceed 64 KiB, pieces exceed 32, or retained bytes fall below 50% of backing capacity.
     pub(in crate::paragraphs) fn splice_checked(
         &self,
         old_len: usize,
@@ -186,18 +188,16 @@ impl LazyContent {
         t_old: usize,
         mid: &str,
         full_new: &str,
-    ) -> Self {
+        certified: bool,
+    ) -> Option<Self> {
         let new_bytes = full_new.as_bytes();
         let new_len = new_bytes.len();
-        let Some(t_new) = at.checked_add(mid.len()) else {
-            return Self::whole(Rc::from(full_new));
-        };
+        let t_new = at.checked_add(mid.len())?;
         if self.len != old_len
             || at > t_old
             || t_old > old_len
             || t_new > new_len
             || old_len - t_old != new_len - t_new
-            || mid.len() > MAX_SPLICE_INSERT
             || u32::try_from(new_len).is_err()
             || !full_new.is_char_boundary(at)
             || !full_new.is_char_boundary(t_new)
@@ -205,7 +205,7 @@ impl LazyContent {
             || !self.is_char_boundary(t_old)
             || &new_bytes[at..t_new] != mid.as_bytes()
         {
-            return Self::whole(Rc::from(full_new));
+            return None;
         }
         let pre_head = at.min(BOUNDARY_CHECK_BYTES);
         let pre_tail_start = at.saturating_sub(BOUNDARY_CHECK_BYTES);
@@ -217,7 +217,16 @@ impl LazyContent {
             || !self.bytes_eq(t_old..t_old + suf_head, &new_bytes[t_new..t_new + suf_head])
             || !self.bytes_eq(old_len - suf_tail..old_len, &new_bytes[new_len - suf_tail..new_len])
         {
-            return Self::whole(Rc::from(full_new));
+            return None;
+        }
+        if !certified
+            && (!self.bytes_eq(0..at, &new_bytes[..at])
+                || !self.bytes_eq(t_old..old_len, &new_bytes[t_new..new_len]))
+        {
+            return None;
+        }
+        if mid.len() > MAX_SPLICE_INSERT {
+            return Some(Self::whole(Rc::from(full_new)));
         }
 
         let mut out: Vec<LazyPiece> = Vec::with_capacity((self.pieces.len() + 2).min(MAX_PIECES + 2));
@@ -308,11 +317,11 @@ impl LazyContent {
         }
 
         if out.len() > MAX_PIECES {
-            return Self::whole(Rc::from(full_new));
+            return Some(Self::whole(Rc::from(full_new)));
         }
         let backing_bytes = unique_backing_bytes(&out);
         if backing_bytes > 0 && new_len.saturating_mul(2) < backing_bytes {
-            return Self::whole(Rc::from(full_new));
+            return Some(Self::whole(Rc::from(full_new)));
         }
         let mut doc_end = 0u32;
         for p in &mut out {
@@ -320,7 +329,7 @@ impl LazyContent {
             p.doc_end = doc_end;
         }
         debug_assert_eq!(doc_end as usize, new_len);
-        Self { pieces: out.into_boxed_slice(), len: new_len }
+        Some(Self { pieces: out.into_boxed_slice(), len: new_len })
     }
 
     #[cfg(test)]
