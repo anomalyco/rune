@@ -14,7 +14,7 @@ pub(crate) use node_pack::{NodeColdSlot, NodePath, NodeText, ParentIdx};
 pub(crate) use rune_present::timing::fast_paths::CrossBoundaryCounts;
 pub(crate) use tables::NodeTables;
 pub(crate) use tree_state::TreeState;
-pub(in crate::runtime) use tree_state::{HitGeomMeta, InputIndices};
+pub(in crate::runtime) use tree_state::{HitGeomMeta, InputIndices, sync_tracked_slab_gauge};
 
 /// A node's place under a growth stack's row. The row's height carries vertical motion there.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
