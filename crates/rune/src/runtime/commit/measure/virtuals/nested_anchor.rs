@@ -7,8 +7,8 @@
 //! owns scroll anchoring and this list must not apply a competing `anchor_delta`.
 
 use crate::el::virtual_list::VirtualList;
-use crate::runtime::HashMap;
 use crate::runtime::commit::path::segment_matches_key;
+use crate::runtime::{HashMap, Node, virtual_omitted_under_in};
 
 /// Returns `true` when `list_path` may hold a scroll anchor for `raw_scroll_offset`.
 ///
@@ -80,4 +80,30 @@ pub(in crate::runtime::commit) fn list_may_own_anchor(
         top_known,
         raw_scroll_offset,
     )
+}
+
+/// Returns the cached logical content end (in window coordinates) of scrollport `si` along
+/// `horizontal`, computing it at most once per scrollport per measurement pass so many nested
+/// lists sharing one scrollport do not rescan its children and virtual tables repeatedly.
+#[inline]
+pub(super) fn scrollport_logical_end(
+    cache: &mut HashMap<(usize, bool), f64>,
+    nodes: &[Node],
+    virtuals: &HashMap<String, VirtualList>,
+    si: usize,
+    horizontal: bool,
+) -> f64 {
+    *cache.entry((si, horizontal)).or_insert_with(|| {
+        let vp_path = &nodes[si].path;
+        super::children(nodes, si)
+            .map(|c| {
+                if horizontal {
+                    f64::from(nodes[c].target[0] + nodes[c].local.w)
+                } else {
+                    f64::from(nodes[c].target[1] + nodes[c].local.h)
+                        + virtual_omitted_under_in(nodes, virtuals, c, vp_path)
+                }
+            })
+            .fold(0.0f64, f64::max)
+    })
 }

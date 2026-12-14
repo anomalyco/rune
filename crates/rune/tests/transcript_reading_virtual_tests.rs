@@ -559,6 +559,11 @@ fn run_case_d_scenario(
         assert!(step > 0.0, "{tag}: first moving step must be positive, got {step:.4}");
     }
 
+    let final_off = rt.scroll_offset_f64("vp").expect("vp final off").1;
+    assert!(
+        (final_off - expected_land_off).abs() <= 1e-2,
+        "{tag}: final scroll offset={final_off:.4} expected={expected_land_off:.4} (start={actual_start_off:.4}, shift={expected_anchor_shift:.4})"
+    );
     let final_y = rect_of(&rt, "marker")[1];
     let travel = f64::from(final_y - y0);
     let expected_travel = actual_start_off + expected_anchor_shift - expected_land_off;

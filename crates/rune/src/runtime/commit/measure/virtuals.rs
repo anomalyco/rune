@@ -49,6 +49,7 @@ impl Measurement<'_> {
             commits: self.commits,
             reduced_motion: self.reduced_motion,
             viewport: self.viewport,
+            scrollport_ends: HashMap::default(),
         };
         if virtuals.len() == 1 {
             let Some(path) = virtuals.keys().next() else { return false };
@@ -497,6 +498,7 @@ struct MeasureVirtualCtx<'a, 'b> {
     commits: u64,
     reduced_motion: bool,
     viewport: (f32, f32),
+    scrollport_ends: HashMap<(usize, bool), f64>,
 }
 
 fn measure_one_virtual(
@@ -583,16 +585,9 @@ fn measure_one_virtual(
     let origin_above = if horizontal { 0.0 } else { virtual_layout_origin_between_in(nodes, virtuals, ci, Some(si)) };
     let top = (f64::from(c_pos - s_pos) + origin_above).max(0.0);
     let tail = if !sole_scroll_child {
-        if horizontal {
-            let end = children(nodes, si).map(|c| f64::from(nodes[c].target[0] + nodes[c].local.w)).fold(0.0f64, f64::max);
-            (end - f64::from(c_pos) - f64::from(c_ext)).max(0.0)
-        } else {
-            let self_omitted = virtual_omitted_under_in(nodes, virtuals, ci, &scroll.path);
-            let end = children(nodes, si)
-                .map(|c| f64::from(nodes[c].target[1] + nodes[c].local.h) + virtual_omitted_under_in(nodes, virtuals, c, &scroll.path))
-                .fold(0.0f64, f64::max);
-            (end - (f64::from(c_pos) + origin_above + f64::from(c_ext) + self_omitted)).max(0.0)
-        }
+        let end = nested_anchor::scrollport_logical_end(&mut ctx.scrollport_ends, nodes, virtuals, si, horizontal);
+        let self_omitted = if horizontal { 0.0 } else { virtual_omitted_under_in(nodes, virtuals, ci, &scroll.path) };
+        (end - (f64::from(c_pos) + origin_above + f64::from(c_ext) + self_omitted)).max(0.0)
     } else { 0.0 };
     let raw_off = ctx.scrolls.get(&scroll.id).map_or(0.0, |s| if horizontal { s.x.offset } else { s.offset });
     let can_anchor = !nested || nested_anchor::may_own_anchor(virtuals, path, true, &scroll.path, horizontal, top, true, raw_off);
@@ -768,7 +763,7 @@ fn measure_grid_children_fallback<'a>(
 
 /// The direct children of `nodes[p]`, in order, found inside its subtree: the nodes after it
 /// whose parent is it or comes after it. A measured tree is in tree order, exits not yet added.
-fn children(nodes: &[Node], p: usize) -> impl Iterator<Item = usize> + Clone + '_ {
+pub(super) fn children(nodes: &[Node], p: usize) -> impl Iterator<Item = usize> + Clone + '_ {
     let found = (p + 1..nodes.len()).take_while(move |&j| nodes[j].parent() >= Some(p)).filter(move |&j| nodes[j].parent() == Some(p));
     #[cfg(test)]
     assert!(found.clone().eq((0..nodes.len()).filter(|&j| nodes[j].parent() == Some(p))), "node {p}'s children lie outside its subtree");

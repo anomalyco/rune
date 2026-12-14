@@ -213,7 +213,7 @@ impl Measurement<'_> {
                 let raw = if v.horizontal { scroll.map_or(0.0, |s| s.x.offset) } else { scroll.map_or(0.0, |s| s.offset) };
                 (scroll_idx, list_idx, held, raw)
             };
-            let can_anchor = measure::virtuals::nested_anchor::list_may_own_anchor(self.virtuals, &path, true, raw);
+            let can_anchor = crate::runtime::commit::measure::virtuals::nested_anchor::list_may_own_anchor(self.virtuals, &path, true, raw);
             let Some(v) = self.virtuals.get_mut(path.as_str()) else { continue };
             let (offset, pinned) = match (list_idx, scroll_idx) {
                 (Some(li), Some(si)) => virtual_list::enclosing_growth::locate_in_tree(
