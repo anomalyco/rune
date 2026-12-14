@@ -315,11 +315,21 @@ impl RuntimeCore {
         reach: Option<f32>,
         scope: TextFillScope,
     ) -> bool {
-        // Candidate entry: `(node_idx, is_input, rows, priority_tier)`.
+        // Candidate entry: `(node_idx, rows, eff_reach, priority_tier)`.
         // Tier 0: visible painted nodes (`paint.text_rows`) and the focused node.
         // Tier 1: unpainted off-screen waiting `input` nodes.
+        // Before frame 0's first paint (`paint.drawn.is_empty()`), bound unpainted `input` nodes
+        // to the visible viewport band with a finite reach so visible rows shape on frame 0 while
+        // off-screen lines stay deferred until frame 1+.
+        let pre_first_paint = self.paint.drawn.is_empty();
+        let scale = if self.env.scale.is_finite() && self.env.scale > 0.0 {
+            self.env.scale
+        } else {
+            1.0
+        };
+        let pre_paint_rows = (0.0, self.viewport.1.max(0.0) * scale);
         let focused = self.kbd.focused_index(&self.tree);
-        let mut candidates: Vec<(usize, bool, (f32, f32), u8)> = Vec::new();
+        let mut candidates: Vec<(usize, (f32, f32), f32, u8)> = Vec::new();
         let mut needs_prune = false;
 
         for (&id, &rows) in &self.paint.text_rows {
@@ -339,13 +349,18 @@ impl RuntimeCore {
             if !scope.contains(&self.tree, i) {
                 continue;
             }
-            let is_input = n.input.is_some();
-            let eff_reach = effective_reach(is_input, rows, reach);
+            let eff_reach = effective_reach(n.input.is_some(), rows, reach);
             if has_waiting_in_reach(p, rows, eff_reach) {
-                candidates.push((i, is_input, rows, 0));
+                candidates.push((i, rows, eff_reach, 0));
             }
         }
 
+        let unpainted_rows = if pre_first_paint { pre_paint_rows } else { (0.0, 0.0) };
+        let unpainted_reach = if pre_first_paint {
+            reach.map_or(0.0, |r| (unpainted_rows.1 - unpainted_rows.0).max(0.0) * r + 1.0)
+        } else {
+            effective_reach(true, unpainted_rows, reach)
+        };
         if let Some(ix) = self.tree.fresh_input_indices() {
             for &i in &ix.inputs {
                 let n = &self.tree.nodes[i];
@@ -355,11 +370,9 @@ impl RuntimeCore {
                 let Some(crate::text::TextLayout::Paragraphs(p)) = n.text_layout() else {
                     continue;
                 };
-                let rows = (0.0, 0.0);
-                let eff_reach = effective_reach(true, rows, reach);
-                if has_waiting_in_reach(p, rows, eff_reach) {
+                if has_waiting_in_reach(p, unpainted_rows, unpainted_reach) {
                     let tier = u8::from(Some(i) != focused);
-                    candidates.push((i, true, rows, tier));
+                    candidates.push((i, unpainted_rows, unpainted_reach, tier));
                 }
             }
         } else {
@@ -373,11 +386,9 @@ impl RuntimeCore {
                 let Some(crate::text::TextLayout::Paragraphs(p)) = n.text_layout() else {
                     continue;
                 };
-                let rows = (0.0, 0.0);
-                let eff_reach = effective_reach(true, rows, reach);
-                if has_waiting_in_reach(p, rows, eff_reach) {
+                if has_waiting_in_reach(p, unpainted_rows, unpainted_reach) {
                     let tier = u8::from(Some(i) != focused);
-                    candidates.push((i, true, rows, tier));
+                    candidates.push((i, unpainted_rows, unpainted_reach, tier));
                 }
             }
         }
@@ -412,11 +423,11 @@ impl RuntimeCore {
 
         let _text_stage =
             crate::frame::stage::StageGuard::enter(crate::frame::stage::FrameStage::Text);
-        let started = bounded.then(crate::time::now);
+        let started = (bounded && !pre_first_paint).then(crate::time::now);
         let mut more = false;
         let mut shaped_any = false;
 
-        for &(i, is_input, rows, _) in &candidates {
+        for &(i, rows, eff_reach, _) in &candidates {
             let rem_budget = if let Some(start) = started {
                 let elapsed = start.elapsed();
                 if shaped_any && elapsed >= budget {
@@ -425,7 +436,7 @@ impl RuntimeCore {
                 }
                 budget.saturating_sub(elapsed)
             } else {
-                budget
+                std::time::Duration::MAX
             };
             let old_full_width = match self.tree.nodes[i].text_layout() {
                 Some(crate::text::TextLayout::Paragraphs(p)) if p.waiting() => {
@@ -438,7 +449,6 @@ impl RuntimeCore {
             else {
                 continue;
             };
-            let eff_reach = effective_reach(is_input, rows, reach);
             let Some(moved) = self
                 .text
                 .fill_paragraphs_in_place(&mut p, rem_budget, rows, eff_reach)

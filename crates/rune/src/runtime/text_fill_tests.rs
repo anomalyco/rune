@@ -911,3 +911,52 @@ fn fill_text_mutates_sole_owner_in_place_and_restores_layout_on_stale_epoch() {
     );
     let _ = rt.core_mut().text.clear_family_features("Inter");
 }
+
+#[test]
+fn focused_multiline_input_shapes_visible_rows_on_frame_zero_and_defers_offscreen() {
+    struct InputState {
+        edit: crate::TextEdit,
+    }
+    let body = (0..320)
+        .map(|i| format!("line {i:03} ok"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut edit = crate::TextEdit::new(body);
+    edit.focused = true;
+    fn view(s: &InputState, _: &mut Cx<InputState>) -> El {
+        col()
+            .size(280.0, 100.0)
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .child(
+                crate::text_input(&s.edit, TextStyle::new(12.0, 400.0).lh(16.0).mono())
+                    .key("editor")
+                    .w(260.0)
+                    .wrap()
+                    .by_line()
+                    .on_edit(|s: &mut InputState| &mut s.edit),
+            )
+    }
+    let mut rt = Runtime::new(InputState { edit }, view, (320.0, 120.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let pl0 = doc_layout(&rt, "editor");
+    let visible: Vec<_> = pl0.paragraphs.iter().filter(|q| q.y < 100.0).collect();
+    assert!(
+        visible.len() > 4 && visible.iter().all(|q| q.is_shaped()),
+        "frame 0 must shape all visible rows inside the viewport beyond the 4 eager leading lines",
+    );
+    assert!(
+        pl0.waiting(),
+        "offscreen lines beyond viewport + reach must stay deferred on frame 0",
+    );
+    let mut filled = false;
+    for _ in 0..1_000 {
+        rt.frame(1.0 / 60.0);
+        if !doc_layout(&rt, "editor").waiting() {
+            filled = true;
+            break;
+        }
+    }
+    assert!(filled, "background fill must finish shaping focused text_input on frame 1+");
+}

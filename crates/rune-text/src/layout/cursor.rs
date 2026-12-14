@@ -384,7 +384,11 @@ fn cursor_from_point_on_line(layout: &Layout<Ink>, line_ix: usize, line: parley:
     let (m, r) = (line.metrics(), line.text_range());
     // Trailing empty line (e.g. after a final `\n`, or an empty layout): match Parley's
     // `Cursor::from_point` EOF `Affinity::Downstream` rather than `from_byte_index`'s `Upstream`.
-    if r.start == r.end && line.is_empty() && line_ix + 1 == layout.len() {
+    let line_has_no_content = !line
+        .items()
+        .any(|it| matches!(it, PositionedLayoutItem::InlineBox(_)))
+        && line.runs().all(|run| run.visual_clusters().next().is_none());
+    if r.start == r.end && line_has_no_content && line_ix + 1 == layout.len() {
         return Cursor::from_point(layout, 0.0, f32::INFINITY);
     }
     if layout.inline_boxes().next().is_some() {

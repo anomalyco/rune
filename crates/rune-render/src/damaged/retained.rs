@@ -630,11 +630,10 @@ impl RetainedState {
                         Self::PrimedUnfocused { spec, since }
                     }
                     Self::Behind {
-                        retained,
-                        frames_since_partial,
-                        last_partial_at,
-                        unfocused_since,
-                        ..
+                        retained, frames_since_partial, last_partial_at, unfocused_since, ..
+                    }
+                    | Self::Current {
+                        retained, frames_since_partial, last_partial_at, unfocused_since,
                     } => Self::Current {
                         retained,
                         frames_since_partial: if partial {
