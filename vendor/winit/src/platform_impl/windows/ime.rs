@@ -4,19 +4,17 @@ use std::ffi::{c_void, OsString};
 use std::os::windows::prelude::OsStringExt;
 use std::ptr::null_mut;
 
-use windows_sys::Win32::Foundation::{POINT, RECT};
-use windows_sys::Win32::Globalization::HIMC;
+use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
 use windows_sys::Win32::UI::Input::Ime::{
     ImmAssociateContextEx, ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext,
     ImmSetCandidateWindow, ImmSetCompositionWindow, ATTR_TARGET_CONVERTED,
     ATTR_TARGET_NOTCONVERTED, CANDIDATEFORM, CFS_EXCLUDE, CFS_POINT, COMPOSITIONFORM, GCS_COMPATTR,
-    GCS_COMPCLAUSE, GCS_COMPSTR, GCS_CURSORPOS, GCS_RESULTSTR, IACE_CHILDREN, IACE_DEFAULT,
+    GCS_COMPCLAUSE, GCS_COMPSTR, GCS_CURSORPOS, GCS_RESULTSTR, HIMC, IACE_CHILDREN, IACE_DEFAULT,
     IMN_CHANGECANDIDATE, IMN_CLOSECANDIDATE, IMN_OPENCANDIDATE,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_IMMENABLED};
 
 use crate::dpi::{Position, Size};
-use crate::platform::windows::HWND;
 
 /// Win32 IMM32 supports up to four candidate list windows (`dwIndex` `0..=3`).
 pub(crate) const MAX_CANDIDATE_LISTS: u32 = 4;
@@ -101,7 +99,7 @@ impl ImeContext {
             return;
         }
 
-        let mask = if self.hwnd != 0 {
+        let mask = if !self.hwnd.is_null() {
             CANDIDATE_STATES.with(|states| {
                 states.borrow_mut().entry(self.hwnd).or_default().set_cursor_area(spot, size)
             })
@@ -109,7 +107,7 @@ impl ImeContext {
             1
         };
 
-        if self.himc == 0 {
+        if self.himc.is_null() {
             return;
         }
 
@@ -134,7 +132,7 @@ impl ImeContext {
         lparam: isize,
         scale_factor: f64,
     ) {
-        if hwnd == 0 {
+        if hwnd.is_null() {
             return;
         }
 
@@ -153,7 +151,7 @@ impl ImeContext {
         }
 
         let ime_context = unsafe { ImeContext::current(hwnd) };
-        if ime_context.himc == 0 {
+        if ime_context.himc.is_null() {
             return;
         }
 
@@ -165,7 +163,7 @@ impl ImeContext {
     }
 
     pub(crate) fn on_end_composition(hwnd: HWND) {
-        if hwnd == 0 {
+        if hwnd.is_null() {
             return;
         }
         CANDIDATE_STATES.with(|states| {
@@ -176,7 +174,7 @@ impl ImeContext {
     }
 
     pub(crate) fn remove_window_state(hwnd: HWND) {
-        if hwnd == 0 {
+        if hwnd.is_null() {
             return;
         }
         CANDIDATE_STATES.with(|states| {
@@ -185,7 +183,7 @@ impl ImeContext {
     }
 
     pub unsafe fn set_ime_allowed(hwnd: HWND, allowed: bool) {
-        if !allowed && hwnd != 0 {
+        if !allowed && !hwnd.is_null() {
             CANDIDATE_STATES.with(|states| {
                 if let Some(state) = states.borrow_mut().get_mut(&hwnd) {
                     state.on_ime_allowed(false);
@@ -198,9 +196,9 @@ impl ImeContext {
         }
 
         if allowed {
-            unsafe { ImmAssociateContextEx(hwnd, 0, IACE_DEFAULT) };
+            unsafe { ImmAssociateContextEx(hwnd, null_mut(), IACE_DEFAULT) };
         } else {
-            unsafe { ImmAssociateContextEx(hwnd, 0, IACE_CHILDREN) };
+            unsafe { ImmAssociateContextEx(hwnd, null_mut(), IACE_CHILDREN) };
         }
     }
 
@@ -211,7 +209,7 @@ impl ImeContext {
 
 impl Drop for ImeContext {
     fn drop(&mut self) {
-        if self.himc != 0 {
+        if !self.himc.is_null() {
             unsafe { ImmReleaseContext(self.hwnd, self.himc) };
         }
     }

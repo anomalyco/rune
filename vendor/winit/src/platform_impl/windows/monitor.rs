@@ -2,7 +2,8 @@ use std::collections::{BTreeSet, VecDeque};
 use std::hash::Hash;
 use std::{io, mem, ptr};
 
-use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, RECT};
+use windows_sys::core::BOOL;
+use windows_sys::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
 use windows_sys::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, EnumDisplaySettingsExW, GetMonitorInfoW, MonitorFromPoint,
     MonitorFromWindow, DEVMODEW, DM_BITSPERPEL, DM_DISPLAYFREQUENCY, DM_PELSHEIGHT, DM_PELSWIDTH,
@@ -85,6 +86,7 @@ pub struct MonitorHandle(HMONITOR);
 // https://github.com/retep998/winapi-rs/issues/396
 
 unsafe impl Send for MonitorHandle {}
+unsafe impl Sync for MonitorHandle {}
 
 unsafe extern "system" fn monitor_enum_proc(
     hmonitor: HMONITOR,
@@ -101,7 +103,7 @@ pub fn available_monitors() -> VecDeque<MonitorHandle> {
     let mut monitors: VecDeque<MonitorHandle> = VecDeque::new();
     unsafe {
         EnumDisplayMonitors(
-            0,
+            ptr::null_mut(),
             ptr::null(),
             Some(monitor_enum_proc),
             &mut monitors as *mut _ as LPARAM,
@@ -162,7 +164,12 @@ impl MonitorHandle {
     }
 
     #[inline]
-    pub fn hmonitor(&self) -> HMONITOR {
+    pub fn hmonitor(&self) -> crate::platform::windows::HMONITOR {
+        self.0 as _
+    }
+
+    #[inline]
+    pub(crate) fn raw_hmonitor(&self) -> HMONITOR {
         self.0
     }
 

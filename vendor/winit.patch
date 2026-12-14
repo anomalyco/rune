@@ -1,5 +1,5 @@
 diff --git a/Cargo.toml b/Cargo.toml
-index 4bfded8..b3eb69b 100644
+index 4bfded8..462cbce 100644
 --- a/Cargo.toml
 +++ b/Cargo.toml
 @@ -303,6 +303,7 @@ features = [
@@ -9,6 +9,42 @@ index 4bfded8..b3eb69b 100644
 +    "sync",
      "xinput",
      "xkb",
+ ]
+@@ -523,31 +524,28 @@ version = "0.4.1"
+ version = "1.7.1"
+ 
+ [target.'cfg(target_os = "windows")'.dependencies.windows-sys]
+-version = "0.52.0"
++version = "0.61"
+ features = [
+     "Win32_Devices_HumanInterfaceDevice",
+     "Win32_Foundation",
+-    "Win32_Globalization",
+     "Win32_Graphics_Dwm",
+     "Win32_Graphics_Gdi",
+-    "Win32_Media",
+-    "Win32_System_Com_StructuredStorage",
++    "Win32_Security",
+     "Win32_System_Com",
++    "Win32_System_Com_StructuredStorage",
+     "Win32_System_LibraryLoader",
+     "Win32_System_Ole",
+-    "Win32_Security",
+     "Win32_System_SystemInformation",
+     "Win32_System_SystemServices",
+     "Win32_System_Threading",
+-    "Win32_System_WindowsProgramming",
+     "Win32_UI_Accessibility",
+     "Win32_UI_Controls",
+     "Win32_UI_HiDpi",
++    "Win32_UI_Input",
+     "Win32_UI_Input_Ime",
+     "Win32_UI_Input_KeyboardAndMouse",
+     "Win32_UI_Input_Pointer",
+     "Win32_UI_Input_Touch",
+     "Win32_UI_Shell",
+-    "Win32_UI_TextServices",
+     "Win32_UI_WindowsAndMessaging",
  ]
 diff --git a/src/event_loop.rs b/src/event_loop.rs
 index 233374b..5cd0ae3 100644
@@ -354,6 +390,26 @@ index 9c1a8e4..c7627f0 100644
  }
  
  /// Additional methods on [`WindowAttributes`] that are specific to Wayland.
+diff --git a/src/platform/web.rs b/src/platform/web.rs
+index f257ca4..46c53c9 100644
+--- a/src/platform/web.rs
++++ b/src/platform/web.rs
+@@ -463,3 +463,15 @@ impl Display for CustomCursorError {
+ }
+ 
+ impl Error for CustomCursorError {}
++
++/// Disconnects every browser observer (`ResizeObserver`, `IntersectionObserver`),
++/// `MediaQueryList` listener, DOM event listener, pending `requestAnimationFrame`, and
++/// scheduled timer owned by winit's web backend.
++///
++/// Safe to invoke from a `wasm32` panic hook (without borrowing winit's event-loop or
++/// canvas `RefCell`s) so tearing down or restarting a module in place leaves no dead
++/// observers firing back into the old instance.
++pub fn detach_all_web_listeners() {
++    #[cfg(web_platform)]
++    crate::platform_impl::detach_all_web_listeners();
++}
 diff --git a/src/platform/windows.rs b/src/platform/windows.rs
 index e4593be..5f1b921 100644
 --- a/src/platform/windows.rs
@@ -3890,7 +3946,7 @@ index 691e40a..6ea55cc 100644
 +    }
 +}
 diff --git a/src/platform_impl/linux/x11/event_processor.rs b/src/platform_impl/linux/x11/event_processor.rs
-index 79f5c114f0..e9fb541ea7 100644
+index 79f5c11..e9fb541 100644
 --- a/src/platform_impl/linux/x11/event_processor.rs
 +++ b/src/platform_impl/linux/x11/event_processor.rs
 @@ -1,5 +1,5 @@
@@ -4730,7 +4786,7 @@ index f29b314..d7f4522 100644
              c.ignore_error();
          }
 diff --git a/src/platform_impl/linux/x11/window.rs b/src/platform_impl/linux/x11/window.rs
-index 7e15d5f242..91805e1704 100644
+index 7e15d5f..91805e1 100644
 --- a/src/platform_impl/linux/x11/window.rs
 +++ b/src/platform_impl/linux/x11/window.rs
 @@ -2,6 +2,7 @@ use std::ffi::CString;
@@ -8661,6 +8717,204 @@ index 3bfce68..f370f5a 100644
  #[cfg(orbital_platform)]
  mod orbital;
  #[cfg(web_platform)]
+diff --git a/src/platform_impl/web/event_loop/runner.rs b/src/platform_impl/web/event_loop/runner.rs
+index d9ba3d3..8fd755e 100644
+--- a/src/platform_impl/web/event_loop/runner.rs
++++ b/src/platform_impl/web/event_loop/runner.rs
+@@ -198,6 +198,7 @@ impl Shared {
+ 
+     pub fn notify_destroy_window(&self, id: WindowId) {
+         self.0.destroy_pending.borrow_mut().push_back(id);
++        self.send_events::<EventWrapper>(iter::empty());
+     }
+ 
+     // Set the event callback to use for the event loop runner
+@@ -384,21 +385,14 @@ impl Shared {
+             "visibilitychange",
+             Closure::new(move |_| {
+                 if !runner.0.suspended.get() {
+-                    for (id, canvas, _) in &*runner.0.all_canvases.borrow() {
+-                        if let Some(canvas) = canvas.upgrade() {
+-                            let is_visible = backend::is_visible(runner.document());
+-                            // only fire if:
+-                            // - not visible and intersects
+-                            // - not visible and we don't know if it intersects yet
+-                            // - visible and intersects
+-                            if let (false, Some(true) | None) | (true, Some(true)) =
+-                                (is_visible, canvas.borrow().is_intersecting)
+-                            {
+-                                runner.send_event(Event::WindowEvent {
+-                                    window_id: *id,
+-                                    event: WindowEvent::Occluded(!is_visible),
+-                                });
+-                            }
++                    let canvases: Vec<_> = runner.0.all_canvases.borrow().iter().map(|(id, c, _)| (*id, c.clone())).collect();
++                    for (window_id, canvas) in canvases {
++                        let Some(canvas) = canvas.upgrade() else { continue };
++                        let is_visible = backend::is_visible(runner.document());
++                        let fire = matches!((is_visible, canvas.borrow().is_intersecting), (false, Some(true) | None) | (true, Some(true)));
++                        drop(canvas);
++                        if fire {
++                            runner.send_event(Event::WindowEvent { window_id, event: WindowEvent::Occluded(!is_visible) });
+                         }
+                     }
+                 }
+@@ -542,13 +536,16 @@ impl Shared {
+     // Process the destroy-pending windows. This should only be called from
+     // `run_until_cleared`, somewhere between emitting `NewEvents` and `AboutToWait`.
+     fn process_destroy_pending_windows(&self) {
+-        while let Some(id) = self.0.destroy_pending.borrow_mut().pop_front() {
+-            self.0.all_canvases.borrow_mut().retain(|&(item_id, ..)| item_id != id);
+-            self.handle_event(Event::WindowEvent {
+-                window_id: id,
+-                event: crate::event::WindowEvent::Destroyed,
+-            });
++        loop {
++            let Some(id) = self.0.destroy_pending.borrow_mut().pop_front() else { break };
++            let mut removed = Vec::new();
++            let mut canvases = self.0.all_canvases.borrow_mut();
++            let mut i = 0;
++            while i < canvases.len() { if canvases[i].0 == id { removed.push(canvases.swap_remove(i)); } else { i += 1; } }
++            drop(canvases);
++            drop(removed);
+             self.0.redraw_pending.borrow_mut().remove(&id);
++            self.handle_event(Event::WindowEvent { window_id: id, event: crate::event::WindowEvent::Destroyed });
+         }
+     }
+ 
+@@ -570,8 +567,10 @@ impl Shared {
+                 event: WindowEvent::RedrawRequested,
+             });
+         }
++        self.process_destroy_pending_windows();
+ 
+         self.handle_event(Event::AboutToWait);
++        self.process_destroy_pending_windows();
+ 
+         self.apply_control_flow();
+         // If the event loop is closed, it has been closed this iteration and now the closing
+diff --git a/src/platform_impl/web/mod.rs b/src/platform_impl/web/mod.rs
+index 969d8bb..fbbd6e2 100644
+--- a/src/platform_impl/web/mod.rs
++++ b/src/platform_impl/web/mod.rs
+@@ -42,6 +42,10 @@ pub use self::window::{PlatformSpecificWindowAttributes, Window, WindowId};
+ 
+ pub(crate) use self::keyboard::KeyEventExtra;
+ use self::web_sys as backend;
++
++pub(crate) fn detach_all_web_listeners() {
++    backend::detach_all();
++}
+ pub(crate) use crate::icon::NoIcon as PlatformIcon;
+ pub(crate) use crate::platform_impl::Fullscreen;
+ pub(crate) use cursor::{
+diff --git a/src/platform_impl/web/web_sys/animation_frame.rs b/src/platform_impl/web/web_sys/animation_frame.rs
+index 17aa8f6..4666062 100644
+--- a/src/platform_impl/web/web_sys/animation_frame.rs
++++ b/src/platform_impl/web/web_sys/animation_frame.rs
+@@ -3,10 +3,13 @@ use std::rc::Rc;
+ use wasm_bindgen::closure::Closure;
+ use wasm_bindgen::JsCast;
+ 
++use super::detach::DetachGuard;
++
+ pub struct AnimationFrameHandler {
+     window: web_sys::Window,
+     closure: Closure<dyn FnMut()>,
+     handle: Rc<Cell<Option<i32>>>,
++    _detach: DetachGuard,
+ }
+ 
+ impl AnimationFrameHandler {
+@@ -16,8 +19,15 @@ impl AnimationFrameHandler {
+             let handle = handle.clone();
+             move || handle.set(None)
+         });
++        let detach_window = window.clone();
++        let detach_handle = handle.clone();
++        let _detach = DetachGuard::new(move || {
++            if let Some(id) = detach_handle.take() {
++                let _ = detach_window.cancel_animation_frame(id);
++            }
++        });
+ 
+-        Self { window, closure, handle }
++        Self { window, closure, handle, _detach }
+     }
+ 
+     pub fn on_animation_frame<F>(&mut self, mut f: F)
+diff --git a/src/platform_impl/web/web_sys/detach.rs b/src/platform_impl/web/web_sys/detach.rs
+new file mode 100644
+index 0000000..3868e79
+--- /dev/null
++++ b/src/platform_impl/web/web_sys/detach.rs
+@@ -0,0 +1,66 @@
++//! Thread-local detach registry for winit's web backend observers, DOM listeners, media-query
++//! listeners, animation-frame requests, and scheduled timers.
++//!
++//! Allows fatal `wasm32` panic teardown (`winit::platform::web::detach_all_web_listeners`) to
++//! disconnect every browser callback immediately using cloned JS handles without borrowing
++//! `Canvas` or `Runner` `RefCell`s that may be held on the panicking call stack.
++
++use std::cell::RefCell;
++
++struct Entry {
++    id: u64,
++    detach: Box<dyn FnOnce()>,
++}
++
++#[derive(Default)]
++struct Registry {
++    next_id: u64,
++    entries: Vec<Entry>,
++}
++
++thread_local! {
++    static REGISTRY: RefCell<Registry> = RefCell::default();
++}
++
++#[derive(Debug)]
++pub(crate) struct DetachGuard(u64);
++
++impl DetachGuard {
++    pub(crate) fn new(detach: impl FnOnce() + 'static) -> Self {
++        let id = REGISTRY.with(|reg| {
++            let mut reg = reg.borrow_mut();
++            let id = reg.next_id.wrapping_add(1).max(1);
++            reg.next_id = id;
++            reg.entries.push(Entry { id, detach: Box::new(detach) });
++            id
++        });
++        Self(id)
++    }
++}
++
++impl Drop for DetachGuard {
++    fn drop(&mut self) {
++        let id = self.0;
++        REGISTRY
++            .try_with(|reg| {
++                if let Ok(mut reg) = reg.try_borrow_mut() {
++                    reg.entries.retain(|entry| entry.id != id);
++                }
++            })
++            .ok();
++    }
++}
++
++/// Disconnects every registered browser observer, DOM event listener, media-query listener,
++/// animation-frame request, and scheduled timer owned by winit's web backend.
++pub(crate) fn detach_all() {
++    let entries = REGISTRY.with(|reg| {
++        let Ok(mut reg) = reg.try_borrow_mut() else {
++            return Vec::new();
++        };
++        std::mem::take(&mut reg.entries)
++    });
++    for entry in entries.into_iter().rev() {
++        (entry.detach)();
++    }
++}
 diff --git a/src/platform_impl/web/web_sys/event.rs b/src/platform_impl/web/web_sys/event.rs
 index ddd1257..7f2e0e8 100644
 --- a/src/platform_impl/web/web_sys/event.rs
@@ -8800,6 +9054,139 @@ index ddd1257..7f2e0e8 100644
  }
  
  // TODO: Remove when Safari supports `getCoalescedEvents`.
+diff --git a/src/platform_impl/web/web_sys/event_handle.rs b/src/platform_impl/web/web_sys/event_handle.rs
+index 4474af3..dea768c 100644
+--- a/src/platform_impl/web/web_sys/event_handle.rs
++++ b/src/platform_impl/web/web_sys/event_handle.rs
+@@ -1,10 +1,14 @@
++use js_sys::Function;
+ use wasm_bindgen::prelude::Closure;
+ use wasm_bindgen::JsCast;
+ use web_sys::EventTarget;
+ 
++use super::detach::DetachGuard;
++
+ pub struct EventListenerHandle<T: ?Sized> {
+     target: EventTarget,
+     event_type: &'static str,
++    _detach: DetachGuard,
+     listener: Closure<T>,
+ }
+ 
+@@ -14,10 +18,16 @@ impl<T: ?Sized> EventListenerHandle<T> {
+         U: Into<EventTarget>,
+     {
+         let target = target.into();
++        let listener_fn: &Function = listener.as_ref().unchecked_ref();
+         target
+-            .add_event_listener_with_callback(event_type, listener.as_ref().unchecked_ref())
++            .add_event_listener_with_callback(event_type, listener_fn)
+             .expect("Failed to add event listener");
+-        EventListenerHandle { target, event_type, listener }
++        let detach_target = target.clone();
++        let detach_fn = listener_fn.clone();
++        let _detach = DetachGuard::new(move || {
++            let _ = detach_target.remove_event_listener_with_callback(event_type, &detach_fn);
++        });
++        EventListenerHandle { target, event_type, _detach, listener }
+     }
+ }
+ 
+diff --git a/src/platform_impl/web/web_sys/intersection_handle.rs b/src/platform_impl/web/web_sys/intersection_handle.rs
+index 9f63e84..405bd80 100644
+--- a/src/platform_impl/web/web_sys/intersection_handle.rs
++++ b/src/platform_impl/web/web_sys/intersection_handle.rs
+@@ -3,8 +3,11 @@ use wasm_bindgen::prelude::Closure;
+ use wasm_bindgen::JsCast;
+ use web_sys::{Element, IntersectionObserver, IntersectionObserverEntry};
+ 
++use super::detach::DetachGuard;
++
+ pub(super) struct IntersectionObserverHandle {
+     observer: IntersectionObserver,
++    _detach: DetachGuard,
+     _closure: Closure<dyn FnMut(Array)>,
+ }
+ 
+@@ -14,15 +17,20 @@ impl IntersectionObserverHandle {
+         F: 'static + FnMut(bool),
+     {
+         let closure = Closure::new(move |entries: Array| {
+-            let entry: IntersectionObserverEntry = entries.get(0).unchecked_into();
++            let Some(last) = entries.length().checked_sub(1) else {
++                return;
++            };
++            let entry: IntersectionObserverEntry = entries.get(last).unchecked_into();
+             callback(entry.is_intersecting());
+         });
+         let observer = IntersectionObserver::new(closure.as_ref().unchecked_ref())
+             // we don't provide any `options`
+             .expect("Invalid `options`");
+         observer.observe(element);
++        let detach_observer = observer.clone();
++        let _detach = DetachGuard::new(move || detach_observer.disconnect());
+ 
+-        Self { observer, _closure: closure }
++        Self { observer, _detach, _closure: closure }
+     }
+ }
+ 
+diff --git a/src/platform_impl/web/web_sys/media_query_handle.rs b/src/platform_impl/web/web_sys/media_query_handle.rs
+index 766157a..960a441 100644
+--- a/src/platform_impl/web/web_sys/media_query_handle.rs
++++ b/src/platform_impl/web/web_sys/media_query_handle.rs
+@@ -1,9 +1,13 @@
++use js_sys::Function;
+ use wasm_bindgen::prelude::Closure;
+ use wasm_bindgen::JsCast;
+ use web_sys::MediaQueryList;
+ 
++use super::detach::DetachGuard;
++
+ pub(super) struct MediaQueryListHandle {
+     mql: MediaQueryList,
++    _detach: DetachGuard,
+     closure: Closure<dyn FnMut()>,
+ }
+ 
+@@ -24,10 +28,15 @@ impl MediaQueryListHandle {
+         // TODO: Replace obsolete `addListener()` with `addEventListener()` and use
+         // `MediaQueryListEvent` instead of cloning the `MediaQueryList`.
+         // Requires Safari v14.
+-        mql.add_listener_with_opt_callback(Some(closure.as_ref().unchecked_ref()))
+-            .expect("Invalid listener");
++        let listener_fn: &Function = closure.as_ref().unchecked_ref();
++        mql.add_listener_with_opt_callback(Some(listener_fn)).expect("Invalid listener");
++        let detach_mql = mql.clone();
++        let detach_fn = listener_fn.clone();
++        let _detach = DetachGuard::new(move || {
++            let _ = detach_mql.remove_listener_with_opt_callback(Some(&detach_fn));
++        });
+ 
+-        Self { mql, closure }
++        Self { mql, _detach, closure }
+     }
+ 
+     pub fn mql(&self) -> &MediaQueryList {
+diff --git a/src/platform_impl/web/web_sys/mod.rs b/src/platform_impl/web/web_sys/mod.rs
+index 08962b4..b69c8bf 100644
+--- a/src/platform_impl/web/web_sys/mod.rs
++++ b/src/platform_impl/web/web_sys/mod.rs
+@@ -1,5 +1,6 @@
+ mod animation_frame;
+ mod canvas;
++mod detach;
+ pub mod event;
+ mod event_handle;
+ mod fullscreen;
+@@ -12,6 +13,7 @@ mod schedule;
+ use std::sync::OnceLock;
+ 
+ pub use self::canvas::{Canvas, Style};
++pub(crate) use self::detach::detach_all;
+ pub use self::event::ButtonsState;
+ pub use self::event_handle::EventListenerHandle;
+ pub use self::resize_scaling::ResizeScaleHandle;
 diff --git a/src/platform_impl/web/web_sys/pointer.rs b/src/platform_impl/web/web_sys/pointer.rs
 index 3ee168b..30ca983 100644
 --- a/src/platform_impl/web/web_sys/pointer.rs
@@ -8836,48 +9223,301 @@ index 3ee168b..30ca983 100644
                      ),
                  };
              }));
+diff --git a/src/platform_impl/web/web_sys/resize_scaling.rs b/src/platform_impl/web/web_sys/resize_scaling.rs
+index 4d10b3a..2380a23 100644
+--- a/src/platform_impl/web/web_sys/resize_scaling.rs
++++ b/src/platform_impl/web/web_sys/resize_scaling.rs
+@@ -11,6 +11,7 @@ use crate::dpi::{LogicalSize, PhysicalSize};
+ 
+ use super::super::backend;
+ use super::canvas::Style;
++use super::detach::DetachGuard;
+ use super::media_query_handle::MediaQueryListHandle;
+ 
+ use std::cell::{Cell, RefCell};
+@@ -55,6 +56,7 @@ struct ResizeScaleInternal {
+     style: Style,
+     mql: RefCell<MediaQueryListHandle>,
+     observer: ResizeObserver,
++    _observer_detach: DetachGuard,
+     _observer_closure: Closure<dyn FnMut(Array, ResizeObserver)>,
+     scale_handler: Box<dyn Fn(PhysicalSize<u32>, f64)>,
+     resize_handler: Box<dyn Fn(PhysicalSize<u32>)>,
+@@ -98,6 +100,8 @@ impl ResizeScaleInternal {
+                 }
+             });
+             let observer = Self::create_observer(&canvas, observer_closure.as_ref());
++            let detach_observer = observer.clone();
++            let _observer_detach = DetachGuard::new(move || detach_observer.disconnect());
+ 
+             Self {
+                 window,
+@@ -106,6 +110,7 @@ impl ResizeScaleInternal {
+                 style,
+                 mql: RefCell::new(mql),
+                 observer,
++                _observer_detach,
+                 _observer_closure: observer_closure,
+                 scale_handler: Box::new(scale_handler),
+                 resize_handler: Box::new(resize_handler),
+diff --git a/src/platform_impl/web/web_sys/schedule.rs b/src/platform_impl/web/web_sys/schedule.rs
+index eb97068..1c1d787 100644
+--- a/src/platform_impl/web/web_sys/schedule.rs
++++ b/src/platform_impl/web/web_sys/schedule.rs
+@@ -10,9 +10,12 @@ use web_sys::{
+ 
+ use crate::platform::web::{PollStrategy, WaitUntilStrategy};
+ 
++use super::detach::DetachGuard;
++
+ #[derive(Debug)]
+ pub struct Schedule {
+     _closure: Closure<dyn FnMut()>,
++    _detach: DetachGuard,
+     inner: Inner,
+ }
+ 
+@@ -102,7 +105,9 @@ impl Schedule {
+                 .catch(handler);
+         });
+ 
+-        Schedule { _closure: closure, inner: Inner::Scheduler { controller } }
++        let detach_controller = controller.clone();
++        let _detach = DetachGuard::new(move || detach_controller.abort());
++        Schedule { _closure: closure, _detach, inner: Inner::Scheduler { controller } }
+     }
+ 
+     fn new_idle_callback<F>(window: web_sys::Window, f: F) -> Schedule
+@@ -114,7 +119,9 @@ impl Schedule {
+             .request_idle_callback(closure.as_ref().unchecked_ref())
+             .expect("Failed to request idle callback");
+ 
+-        Schedule { _closure: closure, inner: Inner::IdleCallback { window, handle } }
++        let detach_window = window.clone();
++        let _detach = DetachGuard::new(move || detach_window.cancel_idle_callback(handle));
++        Schedule { _closure: closure, _detach, inner: Inner::IdleCallback { window, handle } }
+     }
+ 
+     fn new_timeout<F>(window: web_sys::Window, f: F, duration: Option<Duration>) -> Schedule
+@@ -156,8 +163,16 @@ impl Schedule {
+         }
+         .expect("Failed to set timeout");
+ 
++        let detach_window = window.clone();
++        let detach_port = port_1.clone();
++        let _detach = DetachGuard::new(move || {
++            detach_window.clear_timeout_with_handle(handle);
++            detach_port.close();
++            detach_port.set_onmessage(None);
++        });
+         Schedule {
+             _closure: closure,
++            _detach,
+             inner: Inner::Timeout {
+                 window,
+                 handle,
+@@ -202,7 +217,12 @@ impl Schedule {
+             })
+             .expect("`Worker.postMessage()` is not expected to fail");
+ 
+-        Schedule { _closure: closure, inner: Inner::Worker(port_1) }
++        let detach_port = port_1.clone();
++        let _detach = DetachGuard::new(move || {
++            detach_port.close();
++            detach_port.set_onmessage(None);
++        });
++        Schedule { _closure: closure, _detach, inner: Inner::Worker(port_1) }
+     }
+ }
+ 
+diff --git a/src/platform_impl/web/window.rs b/src/platform_impl/web/window.rs
+index 29ca730..618b291 100644
+--- a/src/platform_impl/web/window.rs
++++ b/src/platform_impl/web/window.rs
+@@ -12,7 +12,7 @@ use super::r#async::Dispatcher;
+ use super::{backend, ActiveEventLoop, Fullscreen};
+ use web_sys::HtmlCanvasElement;
+ 
+-use std::cell::RefCell;
++use std::cell::{Cell, RefCell};
+ use std::collections::VecDeque;
+ use std::rc::Rc;
+ use std::sync::Arc;
+@@ -25,7 +25,7 @@ pub struct Inner {
+     id: WindowId,
+     pub window: web_sys::Window,
+     canvas: Rc<RefCell<backend::Canvas>>,
+-    destroy_fn: Option<Box<dyn FnOnce()>>,
++    destroy_fn: Cell<Option<Box<dyn FnOnce()>>>,
+ }
+ 
+ impl Window {
+@@ -51,7 +51,7 @@ impl Window {
+         let runner = target.runner.clone();
+         let destroy_fn = Box::new(move || runner.notify_destroy_window(RootWI(id)));
+ 
+-        let inner = Inner { id, window: window.clone(), canvas, destroy_fn: Some(destroy_fn) };
++        let inner = Inner { id, window: window.clone(), canvas, destroy_fn: Cell::new(Some(destroy_fn)) };
+ 
+         inner.set_title(&attr.title);
+         inner.set_maximized(attr.maximized);
+@@ -420,8 +420,22 @@ impl Inner {
+     }
+ }
+ 
++impl Drop for Window {
++    fn drop(&mut self) {
++        self.inner.dispatch(|inner| {
++            if let Ok(mut canvas) = inner.canvas.try_borrow_mut() {
++                canvas.remove_listeners();
++            }
++            if let Some(destroy_fn) = inner.destroy_fn.take() {
++                destroy_fn();
++            }
++        });
++    }
++}
++
+ impl Drop for Inner {
+     fn drop(&mut self) {
++        self.canvas.borrow_mut().remove_listeners();
+         if let Some(destroy_fn) = self.destroy_fn.take() {
+             destroy_fn();
+         }
 diff --git a/src/platform_impl/windows/dark_mode.rs b/src/platform_impl/windows/dark_mode.rs
-index 366e44c..67c4fc5 100644
+index 366e44c..ef470c9 100644
 --- a/src/platform_impl/windows/dark_mode.rs
 +++ b/src/platform_impl/windows/dark_mode.rs
-@@ -5,7 +5,9 @@ use std::{ffi::c_void, ptr};
+@@ -3,9 +3,11 @@
+ use std::{ffi::c_void, ptr};
+ 
  use crate::utils::Lazy;
- use windows_sys::core::PCSTR;
- use windows_sys::Win32::Foundation::{BOOL, HWND, NTSTATUS, S_OK};
+-use windows_sys::core::PCSTR;
+-use windows_sys::Win32::Foundation::{BOOL, HWND, NTSTATUS, S_OK};
 -use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryA};
++use windows_sys::core::{BOOL, PCSTR};
++use windows_sys::Win32::Foundation::{HWND, NTSTATUS, S_OK};
 +use windows_sys::Win32::System::LibraryLoader::{
 +    GetProcAddress, LoadLibraryExA, LOAD_LIBRARY_SEARCH_SYSTEM32,
 +};
  use windows_sys::Win32::System::SystemInformation::OSVERSIONINFOW;
  use windows_sys::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTA};
  use windows_sys::Win32::UI::Controls::SetWindowTheme;
-@@ -138,7 +140,9 @@ fn should_apps_use_dark_mode() -> bool {
+@@ -138,9 +140,14 @@ fn should_apps_use_dark_mode() -> bool {
              return None;
          }
  
 -        let module = LoadLibraryA("uxtheme.dll\0".as_ptr().cast());
 +        // Rune: load uxtheme.dll from System32 only, not the app directory or CWD.
-+        let module =
-+            LoadLibraryExA("uxtheme.dll\0".as_ptr().cast(), 0, LOAD_LIBRARY_SEARCH_SYSTEM32);
++        let module = LoadLibraryExA(
++            "uxtheme.dll\0".as_ptr().cast(),
++            ptr::null_mut(),
++            LOAD_LIBRARY_SEARCH_SYSTEM32,
++        );
  
-         if module == 0 {
+-        if module == 0 {
++        if module.is_null() {
              return None;
+         }
+ 
+diff --git a/src/platform_impl/windows/definitions.rs b/src/platform_impl/windows/definitions.rs
+index c015ffc..02f73e2 100644
+--- a/src/platform_impl/windows/definitions.rs
++++ b/src/platform_impl/windows/definitions.rs
+@@ -3,11 +3,15 @@
+ 
+ use std::ffi::c_void;
+ 
+-use windows_sys::core::{IUnknown, GUID, HRESULT};
+-use windows_sys::Win32::Foundation::{BOOL, HWND, POINTL};
+-use windows_sys::Win32::System::Com::{
+-    IAdviseSink, IDataObject, IEnumFORMATETC, IEnumSTATDATA, FORMATETC, STGMEDIUM,
+-};
++use windows_sys::core::{BOOL, GUID, HRESULT};
++use windows_sys::Win32::Foundation::{HWND, POINTL};
++use windows_sys::Win32::System::Com::{FORMATETC, STGMEDIUM};
++
++pub type IUnknown = *mut c_void;
++pub type IDataObject = *mut c_void;
++pub type IAdviseSink = *mut c_void;
++pub type IEnumFORMATETC = *mut c_void;
++pub type IEnumSTATDATA = *mut c_void;
+ 
+ #[repr(C)]
+ pub struct IUnknownVtbl {
+diff --git a/src/platform_impl/windows/dpi.rs b/src/platform_impl/windows/dpi.rs
+index 5880069..d016f94 100644
+--- a/src/platform_impl/windows/dpi.rs
++++ b/src/platform_impl/windows/dpi.rs
+@@ -73,7 +73,7 @@ pub fn dpi_to_scale_factor(dpi: u32) -> f64 {
+ 
+ pub unsafe fn hwnd_dpi(hwnd: HWND) -> u32 {
+     let hdc = unsafe { GetDC(hwnd) };
+-    if hdc == 0 {
++    if hdc.is_null() {
+         panic!("[winit] `GetDC` returned null!");
+     }
+     if let Some(GetDpiForWindow) = *GET_DPI_FOR_WINDOW {
+@@ -85,7 +85,7 @@ pub unsafe fn hwnd_dpi(hwnd: HWND) -> u32 {
+     } else if let Some(GetDpiForMonitor) = *GET_DPI_FOR_MONITOR {
+         // We are on Windows 8.1 or later.
+         let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+-        if monitor == 0 {
++        if monitor.is_null() {
+             return BASE_DPI;
+         }
+ 
+diff --git a/src/platform_impl/windows/drop_handler.rs b/src/platform_impl/windows/drop_handler.rs
+index 38cb5c5..b3a34e9 100644
+--- a/src/platform_impl/windows/drop_handler.rs
++++ b/src/platform_impl/windows/drop_handler.rs
+@@ -4,16 +4,16 @@ use std::path::PathBuf;
+ use std::ptr;
+ use std::sync::atomic::{AtomicUsize, Ordering};
+ 
+-use windows_sys::core::{IUnknown, GUID, HRESULT};
++use windows_sys::core::{GUID, HRESULT};
+ use windows_sys::Win32::Foundation::{DV_E_FORMATETC, HWND, POINTL, S_OK};
+-use windows_sys::Win32::System::Com::{IDataObject, DVASPECT_CONTENT, FORMATETC, TYMED_HGLOBAL};
++use windows_sys::Win32::System::Com::{DVASPECT_CONTENT, FORMATETC, TYMED_HGLOBAL};
+ use windows_sys::Win32::System::Ole::{CF_HDROP, DROPEFFECT_COPY, DROPEFFECT_NONE};
+ use windows_sys::Win32::UI::Shell::{DragFinish, DragQueryFileW, HDROP};
+ 
+ use tracing::debug;
+ 
+ use crate::platform_impl::platform::definitions::{
+-    IDataObjectVtbl, IDropTarget, IDropTargetVtbl, IUnknownVtbl,
++    IDataObject, IDataObjectVtbl, IDropTarget, IDropTargetVtbl, IUnknown, IUnknownVtbl,
+ };
+ use crate::platform_impl::platform::WindowId;
+ 
+@@ -174,7 +174,7 @@ impl FileDropHandler {
+         let get_data_fn = unsafe { (*(*data_obj).cast::<IDataObjectVtbl>()).GetData };
+         let get_data_result = unsafe { get_data_fn(data_obj as *mut _, &drop_format, &mut medium) };
+         if get_data_result >= 0 {
+-            let hdrop = unsafe { medium.u.hGlobal as HDROP };
++            let hdrop: HDROP = unsafe { medium.u.hGlobal };
+ 
+             // The second parameter (0xFFFFFFFF) instructs the function to return the item count
+             let item_count = unsafe { DragQueryFileW(hdrop, 0xffffffff, ptr::null_mut(), 0) };
 diff --git a/src/platform_impl/windows/event_loop.rs b/src/platform_impl/windows/event_loop.rs
-index 6d60c1c..7ad4ddc 100644
+index 6d60c1c..519215b 100644
 --- a/src/platform_impl/windows/event_loop.rs
 +++ b/src/platform_impl/windows/event_loop.rs
-@@ -18,8 +18,9 @@ use crate::utils::Lazy;
+@@ -16,10 +16,11 @@ use std::{mem, panic, ptr};
  
- use windows_sys::Win32::Devices::HumanInterfaceDevice::MOUSE_MOVE_RELATIVE;
+ use crate::utils::Lazy;
+ 
+-use windows_sys::Win32::Devices::HumanInterfaceDevice::MOUSE_MOVE_RELATIVE;
++use windows_sys::core::BOOL;
  use windows_sys::Win32::Foundation::{
--    GetLastError, FALSE, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WAIT_FAILED, WPARAM,
-+    GetLastError, BOOL, FALSE, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WAIT_FAILED, WPARAM,
+     GetLastError, FALSE, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WAIT_FAILED, WPARAM,
  };
 +use windows_sys::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_CLOAK};
  use windows_sys::Win32::Graphics::Gdi::{
      GetMonitorInfoW, MonitorFromRect, MonitorFromWindow, RedrawWindow, ScreenToClient,
      ValidateRect, MONITORINFO, MONITOR_DEFAULTTONULL, RDW_INTERNALPAINT, SC_SCREENSAVE,
-@@ -30,9 +31,9 @@ use windows_sys::Win32::System::Threading::{
+@@ -30,18 +31,20 @@ use windows_sys::Win32::System::Threading::{
      CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, INFINITE, TIMER_ALL_ACCESS,
  };
  use windows_sys::Win32::UI::Controls::{HOVER_DEFAULT, WM_MOUSELEAVE};
@@ -8889,7 +9529,21 @@ index 6d60c1c..7ad4ddc 100644
  };
  use windows_sys::Win32::UI::Input::Pointer::{
      POINTER_FLAG_DOWN, POINTER_FLAG_UP, POINTER_FLAG_UPDATE,
-@@ -51,15 +52,17 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
+ };
+ use windows_sys::Win32::UI::Input::Touch::{
+-    CloseTouchInputHandle, GetTouchInputInfo, TOUCHEVENTF_DOWN, TOUCHEVENTF_MOVE, TOUCHEVENTF_UP,
+-    TOUCHINPUT,
++    CloseTouchInputHandle, GetTouchInputInfo, HTOUCHINPUT, TOUCHEVENTF_DOWN, TOUCHEVENTF_MOVE,
++    TOUCHEVENTF_UP, TOUCHINPUT,
++};
++use windows_sys::Win32::UI::Input::{
++    MOUSE_MOVE_RELATIVE, RAWINPUT, RIM_TYPEKEYBOARD, RIM_TYPEMOUSE,
+ };
+-use windows_sys::Win32::UI::Input::{RAWINPUT, RIM_TYPEKEYBOARD, RIM_TYPEMOUSE};
+ use windows_sys::Win32::UI::WindowsAndMessaging::{
+     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetCursorPos,
+     GetMenu, LoadCursorW, MsgWaitForMultipleObjectsEx, PeekMessageW, PostMessageW,
+@@ -51,15 +54,17 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
      PT_TOUCH, QS_ALLINPUT, RI_MOUSE_HWHEEL, RI_MOUSE_WHEEL, SC_MINIMIZE, SC_RESTORE,
      SIZE_MAXIMIZED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WHEEL_DELTA, WINDOWPOS,
      WMSZ_BOTTOM, WMSZ_BOTTOMLEFT, WMSZ_BOTTOMRIGHT, WMSZ_LEFT, WMSZ_RIGHT, WMSZ_TOP, WMSZ_TOPLEFT,
@@ -8915,7 +9569,7 @@ index 6d60c1c..7ad4ddc 100644
      WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_OVERLAPPED, WS_POPUP, WS_VISIBLE,
  };
  
-@@ -75,7 +78,9 @@ use crate::platform_impl::platform::dark_mode::try_theme;
+@@ -75,7 +80,9 @@ use crate::platform_impl::platform::dark_mode::try_theme;
  use crate::platform_impl::platform::dpi::{become_dpi_aware, dpi_to_scale_factor};
  use crate::platform_impl::platform::drop_handler::FileDropHandler;
  use crate::platform_impl::platform::icon::WinCursor;
@@ -8926,7 +9580,70 @@ index 6d60c1c..7ad4ddc 100644
  use crate::platform_impl::platform::keyboard::KeyEventBuilder;
  use crate::platform_impl::platform::keyboard_layout::LAYOUT_CACHE;
  use crate::platform_impl::platform::monitor::{self, MonitorHandle};
-@@ -950,6 +955,17 @@ fn create_event_target_window() -> HWND {
+@@ -405,7 +412,7 @@ impl<T: 'static> EventLoop<T> {
+ 
+         loop {
+             unsafe {
+-                if PeekMessageW(&mut msg, 0, 0, 0, PM_REMOVE) == false.into() {
++                if PeekMessageW(&mut msg, ptr::null_mut(), 0, 0, PM_REMOVE) == false.into() {
+                     break;
+                 }
+ 
+@@ -645,10 +652,10 @@ fn create_high_resolution_timer() -> Option<OwnedHandle> {
+         // CREATE_WAITABLE_TIMER_HIGH_RESOLUTION is supported only after
+         // Win10 1803 but it is already default option for rustc
+         // (std uses it to implement `std::thread::sleep`).
+-        if handle == 0 {
++        if handle.is_null() {
+             None
+         } else {
+-            Some(OwnedHandle::from_raw_handle(handle as *mut c_void))
++            Some(OwnedHandle::from_raw_handle(handle))
+         }
+     }
+ }
+@@ -670,7 +677,7 @@ unsafe fn set_high_resolution_timer(timer: RawHandle, timeout: Duration) -> Resu
+     // Use negative time to indicate relative time.
+     let due_time: i64 = -(intervals_to_wait as i64);
+     unsafe {
+-        let set_result = SetWaitableTimer(timer as HANDLE, &due_time, 0, None, ptr::null(), FALSE);
++        let set_result = SetWaitableTimer(timer, &due_time, 0, None, ptr::null(), FALSE);
+         if set_result != FALSE {
+             Ok(())
+         } else {
+@@ -818,6 +825,7 @@ pub struct EventLoopProxy<T: 'static> {
+     event_send: Sender<T>,
+ }
+ unsafe impl<T: Send + 'static> Send for EventLoopProxy<T> {}
++unsafe impl<T: Send + 'static> Sync for EventLoopProxy<T> {}
+ 
+ impl<T: 'static> Clone for EventLoopProxy<T> {
+     fn clone(&self) -> Self {
+@@ -917,12 +925,12 @@ fn create_event_target_window() -> HWND {
+             cbClsExtra: 0,
+             cbWndExtra: 0,
+             hInstance: util::get_instance_handle(),
+-            hIcon: 0,
+-            hCursor: 0, // must be null in order for cursor state to work properly
+-            hbrBackground: 0,
++            hIcon: ptr::null_mut(),
++            hCursor: ptr::null_mut(), // must be null in order for cursor state to work properly
++            hbrBackground: ptr::null_mut(),
+             lpszMenuName: ptr::null(),
+             lpszClassName: THREAD_EVENT_TARGET_WINDOW_CLASS.as_ptr(),
+-            hIconSm: 0,
++            hIconSm: ptr::null_mut(),
+         };
+ 
+         RegisterClassExW(&class);
+@@ -945,11 +953,22 @@ fn create_event_target_window() -> HWND {
+             0,
+             0,
+             0,
+-            0,
+-            0,
++            ptr::null_mut(),
++            ptr::null_mut(),
              util::get_instance_handle(),
              ptr::null(),
          );
@@ -8944,7 +9661,7 @@ index 6d60c1c..7ad4ddc 100644
  
          super::set_window_long(
              window,
-@@ -1137,8 +1153,17 @@ unsafe fn public_window_callback_inner(
+@@ -1137,8 +1156,17 @@ unsafe fn public_window_callback_inner(
  
      let keyboard_callback = || {
          use crate::event::WindowEvent::KeyboardInput;
@@ -8964,7 +9681,7 @@ index 6d60c1c..7ad4ddc 100644
          for event in events {
              userdata.send_event(Event::WindowEvent {
                  window_id: RootWindowId(WindowId(window)),
-@@ -1165,6 +1190,13 @@ unsafe fn public_window_callback_inner(
+@@ -1165,6 +1193,13 @@ unsafe fn public_window_callback_inner(
                  result = ProcResult::DefWindowProc(wparam);
                  return;
              }
@@ -8978,7 +9695,7 @@ index 6d60c1c..7ad4ddc 100644
  
              let params = unsafe { &mut *(lparam as *mut NCCALCSIZE_PARAMS) };
  
-@@ -1217,35 +1249,47 @@ unsafe fn public_window_callback_inner(
+@@ -1217,35 +1252,47 @@ unsafe fn public_window_callback_inner(
          },
  
          WM_NCLBUTTONDOWN => {
@@ -9054,7 +9771,7 @@ index 6d60c1c..7ad4ddc 100644
          },
  
          WM_CLOSE => {
-@@ -1268,6 +1312,7 @@ unsafe fn public_window_callback_inner(
+@@ -1268,6 +1315,7 @@ unsafe fn public_window_callback_inner(
          },
  
          WM_NCDESTROY => {
@@ -9062,7 +9779,38 @@ index 6d60c1c..7ad4ddc 100644
              unsafe { super::set_window_long(window, GWL_USERDATA, 0) };
              userdata.userdata_removed.set(true);
              result = ProcResult::Value(0);
-@@ -1543,8 +1588,10 @@ unsafe fn public_window_callback_inner(
+@@ -1293,7 +1341,7 @@ unsafe fn public_window_callback_inner(
+             // after marking `WM_PAINT` as handled.
+             result = ProcResult::Value(unsafe { DefWindowProcW(window, msg, wparam, lparam) });
+             if std::mem::take(&mut userdata.window_state_lock().redraw_requested) {
+-                unsafe { RedrawWindow(window, ptr::null(), 0, RDW_INTERNALPAINT) };
++                unsafe { RedrawWindow(window, ptr::null(), ptr::null_mut(), RDW_INTERNALPAINT) };
+             }
+         },
+         WM_WINDOWPOSCHANGING => {
+@@ -1342,10 +1390,10 @@ unsafe fn public_window_callback_inner(
+                     let new_monitor = unsafe { MonitorFromRect(&new_rect, MONITOR_DEFAULTTONULL) };
+                     match fullscreen {
+                         Fullscreen::Borderless(ref mut fullscreen_monitor) => {
+-                            if new_monitor != 0
++                            if !new_monitor.is_null()
+                                 && fullscreen_monitor
+                                     .as_ref()
+-                                    .map(|monitor| new_monitor != monitor.hmonitor())
++                                    .map(|monitor| new_monitor != monitor.raw_hmonitor())
+                                     .unwrap_or(true)
+                             {
+                                 if let Ok(new_monitor_info) = monitor::get_monitor_info(new_monitor)
+@@ -1360,7 +1408,7 @@ unsafe fn public_window_callback_inner(
+                             }
+                         },
+                         Fullscreen::Exclusive(ref video_mode) => {
+-                            let old_monitor = video_mode.monitor.hmonitor();
++                            let old_monitor = video_mode.monitor.raw_hmonitor();
+                             if let Ok(old_monitor_info) = monitor::get_monitor_info(old_monitor) {
+                                 let old_monitor_rect = old_monitor_info.monitorInfo.rcMonitor;
+                                 window_pos.x = old_monitor_rect.left;
+@@ -1543,8 +1591,10 @@ unsafe fn public_window_callback_inner(
  
                  // Google Japanese Input and ATOK have both flags, so
                  // first, receive composing result if exist.
@@ -9073,7 +9821,7 @@ index 6d60c1c..7ad4ddc 100644
                          userdata.window_state_lock().ime_state = ImeState::Enabled;
  
                          userdata.send_event(Event::WindowEvent {
-@@ -1559,17 +1606,21 @@ unsafe fn public_window_callback_inner(
+@@ -1559,17 +1609,21 @@ unsafe fn public_window_callback_inner(
                  }
  
                  // Next, receive preedit range for next composing if exist.
@@ -9103,7 +9851,7 @@ index 6d60c1c..7ad4ddc 100644
                      }
                  }
              }
-@@ -1579,6 +1630,7 @@ unsafe fn public_window_callback_inner(
+@@ -1579,6 +1633,7 @@ unsafe fn public_window_callback_inner(
          },
  
          WM_IME_ENDCOMPOSITION => {
@@ -9111,7 +9859,7 @@ index 6d60c1c..7ad4ddc 100644
              let ime_allowed_or_composing = {
                  let w = userdata.window_state_lock();
                  w.ime_allowed || w.ime_state != ImeState::Disabled
-@@ -1611,6 +1663,19 @@ unsafe fn public_window_callback_inner(
+@@ -1611,6 +1666,19 @@ unsafe fn public_window_callback_inner(
              result = ProcResult::DefWindowProc(wparam);
          },
  
@@ -9131,7 +9879,7 @@ index 6d60c1c..7ad4ddc 100644
          WM_IME_SETCONTEXT => {
              // IME UI visibility flags are in lparam.
              let lparam = lparam & !(ISC_SHOWUICOMPOSITIONWINDOW as isize);
-@@ -1765,7 +1830,7 @@ unsafe fn public_window_callback_inner(
+@@ -1765,20 +1833,20 @@ unsafe fn public_window_callback_inner(
          },
  
          WM_KEYDOWN | WM_SYSKEYDOWN => {
@@ -9140,7 +9888,13 @@ index 6d60c1c..7ad4ddc 100644
                  result = ProcResult::DefWindowProc(wparam);
              }
          },
-@@ -1778,7 +1843,7 @@ unsafe fn public_window_callback_inner(
+ 
+         WM_KEYUP | WM_SYSKEYUP => {
+-            if msg == WM_SYSKEYUP && unsafe { GetMenu(window) != 0 } {
++            if msg == WM_SYSKEYUP && unsafe { !GetMenu(window).is_null() } {
+                 // let Windows handle event if the window has a native menu, a modal event loop
+                 // is started here on Alt key up.
+                 result = ProcResult::DefWindowProc(wparam);
              }
          },
  
@@ -9149,7 +9903,7 @@ index 6d60c1c..7ad4ddc 100644
              use crate::event::ElementState::Pressed;
              use crate::event::MouseButton::Left;
              use crate::event::WindowEvent::MouseInput;
-@@ -1810,7 +1875,7 @@ unsafe fn public_window_callback_inner(
+@@ -1810,7 +1878,7 @@ unsafe fn public_window_callback_inner(
              result = ProcResult::Value(0);
          },
  
@@ -9158,7 +9912,7 @@ index 6d60c1c..7ad4ddc 100644
              use crate::event::ElementState::Pressed;
              use crate::event::MouseButton::Right;
              use crate::event::WindowEvent::MouseInput;
-@@ -1842,7 +1907,7 @@ unsafe fn public_window_callback_inner(
+@@ -1842,7 +1910,7 @@ unsafe fn public_window_callback_inner(
              result = ProcResult::Value(0);
          },
  
@@ -9167,7 +9921,7 @@ index 6d60c1c..7ad4ddc 100644
              use crate::event::ElementState::Pressed;
              use crate::event::MouseButton::Middle;
              use crate::event::WindowEvent::MouseInput;
-@@ -1874,7 +1939,7 @@ unsafe fn public_window_callback_inner(
+@@ -1874,7 +1942,7 @@ unsafe fn public_window_callback_inner(
              result = ProcResult::Value(0);
          },
  
@@ -9176,7 +9930,67 @@ index 6d60c1c..7ad4ddc 100644
              use crate::event::ElementState::Pressed;
              use crate::event::MouseButton::{Back, Forward, Other};
              use crate::event::WindowEvent::MouseInput;
-@@ -2674,3 +2739,198 @@ fn get_pointer_move_kind(
+@@ -1929,7 +1997,7 @@ unsafe fn public_window_callback_inner(
+             // If it is the same as our window, then we're essentially retaining the capture. This
+             // can happen if `SetCapture` is called on our window when it already has the mouse
+             // capture.
+-            if lparam != window {
++            if lparam as HWND != window {
+                 userdata.window_state_lock().mouse.capture_count = 0;
+             }
+             result = ProcResult::Value(0);
+@@ -1938,7 +2006,7 @@ unsafe fn public_window_callback_inner(
+         WM_TOUCH => {
+             let pcount = super::loword(wparam as u32) as usize;
+             let mut inputs = Vec::with_capacity(pcount);
+-            let htouch = lparam;
++            let htouch = lparam as HTOUCHINPUT;
+             if unsafe {
+                 GetTouchInputInfo(
+                     htouch,
+@@ -2176,7 +2244,7 @@ unsafe fn public_window_callback_inner(
+                 Some(selected_cursor) => {
+                     let hcursor = match selected_cursor {
+                         SelectedCursor::Named(cursor_icon) => unsafe {
+-                            LoadCursorW(0, util::to_windows_cursor(cursor_icon))
++                            LoadCursorW(ptr::null_mut(), util::to_windows_cursor(cursor_icon))
+                         },
+                         SelectedCursor::Custom(cursor) => cursor.as_raw_handle(),
+                     };
+@@ -2408,7 +2476,7 @@ unsafe fn public_window_callback_inner(
+             unsafe {
+                 SetWindowPos(
+                     window,
+-                    0,
++                    ptr::null_mut(),
+                     new_outer_rect.left,
+                     new_outer_rect.top,
+                     new_outer_rect.right - new_outer_rect.left,
+@@ -2488,7 +2556,7 @@ unsafe extern "system" fn thread_event_target_callback(
+     let userdata = unsafe { Box::from_raw(userdata_ptr) };
+ 
+     if msg != WM_PAINT {
+-        unsafe { RedrawWindow(window, ptr::null(), 0, RDW_INTERNALPAINT) };
++        unsafe { RedrawWindow(window, ptr::null(), ptr::null_mut(), RDW_INTERNALPAINT) };
+     }
+ 
+     let mut userdata_removed = false;
+@@ -2561,12 +2629,12 @@ unsafe fn handle_raw_input(userdata: &ThreadMsgTargetData, data: RAWINPUT) {
+     use crate::event::ElementState::{Pressed, Released};
+     use crate::event::MouseScrollDelta::LineDelta;
+ 
+-    let device_id = wrap_device_id(data.header.hDevice as _);
++    let device_id = wrap_device_id(data.header.hDevice as usize as u32);
+ 
+     if data.header.dwType == RIM_TYPEMOUSE {
+         let mouse = unsafe { data.data.mouse };
+ 
+-        if util::has_flag(mouse.usFlags as u32, MOUSE_MOVE_RELATIVE) {
++        if util::has_flag(mouse.usFlags, MOUSE_MOVE_RELATIVE) {
+             let x = mouse.lLastX as f64;
+             let y = mouse.lLastY as f64;
+ 
+@@ -2674,3 +2742,202 @@ fn get_pointer_move_kind(
          PointerMoveKind::None
      }
  }
@@ -9207,7 +10021,7 @@ index 6d60c1c..7ad4ddc 100644
 +    }
 +
 +    fn test_window_data() -> (WindowData, Rc<RefCell<Vec<(ElementState, MouseButton)>>>) {
-+        let runner = Rc::new(EventLoopRunner::new(0));
++        let runner = Rc::new(EventLoopRunner::new(ptr::null_mut()));
 +        let events = Rc::new(RefCell::new(Vec::new()));
 +        let userdata = WindowData {
 +            window_state: Arc::new(Mutex::new(WindowState::new(
@@ -9254,13 +10068,16 @@ index 6d60c1c..7ad4ddc 100644
 +        for (dblclk_msg, up_msg, wparam, expected_button) in cases {
 +            events.borrow_mut().clear();
 +
-+            let down_res =
-+                unsafe { public_window_callback_inner(0, dblclk_msg, wparam, 0, &userdata) };
++            let down_res = unsafe {
++                public_window_callback_inner(ptr::null_mut(), dblclk_msg, wparam, 0, &userdata)
++            };
 +            assert_eq!(down_res, 0);
 +            assert_eq!(userdata.window_state_lock().mouse.capture_count, 1);
 +            assert_eq!(*events.borrow(), vec![(ElementState::Pressed, expected_button)]);
 +
-+            let up_res = unsafe { public_window_callback_inner(0, up_msg, wparam, 0, &userdata) };
++            let up_res = unsafe {
++                public_window_callback_inner(ptr::null_mut(), up_msg, wparam, 0, &userdata)
++            };
 +            assert_eq!(up_res, 0);
 +            assert_eq!(userdata.window_state_lock().mouse.capture_count, 0);
 +            assert_eq!(
@@ -9300,7 +10117,8 @@ index 6d60c1c..7ad4ddc 100644
 +        ];
 +
 +        for (msg, expected_capture) in sequence {
-+            let res = unsafe { public_window_callback_inner(0, msg, 0, 0, &userdata) };
++            let res =
++                unsafe { public_window_callback_inner(ptr::null_mut(), msg, 0, 0, &userdata) };
 +            assert_eq!(res, 0);
 +            assert_eq!(userdata.window_state_lock().mouse.capture_count, expected_capture);
 +        }
@@ -9353,16 +10171,16 @@ index 6d60c1c..7ad4ddc 100644
 +        const KF_UP: isize = 1 << 31;
 +
 +        let down_res = unsafe {
-+            public_window_callback_inner(0, WM_SYSKEYDOWN, VK_F4 as WPARAM, (SC_F4 << 16) | KF_ALTDOWN | 1, &userdata)
++            public_window_callback_inner(ptr::null_mut(), WM_SYSKEYDOWN, VK_F4 as WPARAM, (SC_F4 << 16) | KF_ALTDOWN | 1, &userdata)
 +        };
 +        assert_eq!(down_res, 0);
 +
 +        let up_res = unsafe {
-+            public_window_callback_inner(0, WM_SYSKEYUP, VK_F4 as WPARAM, (SC_F4 << 16) | KF_ALTDOWN | KF_REPEAT | KF_UP | 1, &userdata)
++            public_window_callback_inner(ptr::null_mut(), WM_SYSKEYUP, VK_F4 as WPARAM, (SC_F4 << 16) | KF_ALTDOWN | KF_REPEAT | KF_UP | 1, &userdata)
 +        };
 +        assert_eq!(up_res, 0);
 +
-+        let close_res = unsafe { public_window_callback_inner(0, WM_CLOSE, 0, 0, &userdata) };
++        let close_res = unsafe { public_window_callback_inner(ptr::null_mut(), WM_CLOSE, 0, 0, &userdata) };
 +        assert_eq!(close_res, 0);
 +
 +        assert_eq!(
@@ -9375,29 +10193,160 @@ index 6d60c1c..7ad4ddc 100644
 +        );
 +    }
 +}
+diff --git a/src/platform_impl/windows/icon.rs b/src/platform_impl/windows/icon.rs
+index 4e5fe69..ae8dd77 100644
+--- a/src/platform_impl/windows/icon.rs
++++ b/src/platform_impl/windows/icon.rs
+@@ -1,7 +1,7 @@
+ use std::ffi::c_void;
+ use std::path::Path;
+ use std::sync::Arc;
+-use std::{fmt, io, mem};
++use std::{fmt, io, mem, ptr};
+ 
+ use cursor_icon::CursorIcon;
+ use windows_sys::core::PCWSTR;
+@@ -40,7 +40,7 @@ impl RgbaIcon {
+         assert_eq!(and_mask.len(), pixel_count);
+         let handle = unsafe {
+             CreateIcon(
+-                0,
++                ptr::null_mut(),
+                 self.width as i32,
+                 self.height as i32,
+                 1,
+@@ -49,7 +49,7 @@ impl RgbaIcon {
+                 rgba.as_ptr(),
+             )
+         };
+-        if handle != 0 {
++        if !handle.is_null() {
+             Ok(WinIcon::from_handle(handle))
+         } else {
+             Err(BadIcon::OsError(io::Error::last_os_error()))
+@@ -68,6 +68,9 @@ struct RaiiIcon {
+     handle: HICON,
+ }
+ 
++unsafe impl Send for RaiiIcon {}
++unsafe impl Sync for RaiiIcon {}
++
+ #[derive(Clone)]
+ pub struct WinIcon {
+     inner: Arc<RaiiIcon>,
+@@ -91,7 +94,7 @@ impl WinIcon {
+ 
+         let handle = unsafe {
+             LoadImageW(
+-                0,
++                ptr::null_mut(),
+                 wide_path.as_ptr(),
+                 IMAGE_ICON,
+                 width,
+@@ -99,8 +102,8 @@ impl WinIcon {
+                 LR_DEFAULTSIZE | LR_LOADFROMFILE,
+             )
+         };
+-        if handle != 0 {
+-            Ok(WinIcon::from_handle(handle as HICON))
++        if !handle.is_null() {
++            Ok(WinIcon::from_handle(handle))
+         } else {
+             Err(BadIcon::OsError(io::Error::last_os_error()))
+         }
+@@ -137,8 +140,8 @@ impl WinIcon {
+                 LR_DEFAULTSIZE,
+             )
+         };
+-        if handle != 0 {
+-            Ok(WinIcon::from_handle(handle as HICON))
++        if !handle.is_null() {
++            Ok(WinIcon::from_handle(handle))
+         } else {
+             Err(BadIcon::OsError(io::Error::last_os_error()))
+         }
+@@ -151,7 +154,7 @@ impl WinIcon {
+ 
+     pub fn set_for_window(&self, hwnd: HWND, icon_type: IconType) {
+         unsafe {
+-            SendMessageW(hwnd, WM_SETICON, icon_type as usize, self.as_raw_handle());
++            SendMessageW(hwnd, WM_SETICON, icon_type as usize, self.as_raw_handle() as isize);
+         }
+     }
+ 
+@@ -205,13 +208,13 @@ impl WinCursor {
+         let h = image.height as i32;
+ 
+         unsafe {
+-            let hdc_screen = GetDC(0);
+-            if hdc_screen == 0 {
++            let hdc_screen = GetDC(ptr::null_mut());
++            if hdc_screen.is_null() {
+                 return Err(io::Error::last_os_error());
+             }
+             let hbm_color = CreateCompatibleBitmap(hdc_screen, w, h);
+-            ReleaseDC(0, hdc_screen);
+-            if hbm_color == 0 {
++            ReleaseDC(ptr::null_mut(), hdc_screen);
++            if hbm_color.is_null() {
+                 return Err(io::Error::last_os_error());
+             }
+             if SetBitmapBits(hbm_color, bgra.len() as u32, bgra.as_ptr() as *const c_void) == 0 {
+@@ -222,7 +225,7 @@ impl WinCursor {
+             // Mask created according to https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-createbitmap#parameters
+             let mask_bits: Vec<u8> = vec![0xff; ((((w + 15) >> 4) << 1) * h) as usize];
+             let hbm_mask = CreateBitmap(w, h, 1, 1, mask_bits.as_ptr() as *const _);
+-            if hbm_mask == 0 {
++            if hbm_mask.is_null() {
+                 DeleteObject(hbm_color);
+                 return Err(io::Error::last_os_error());
+             }
+@@ -238,7 +241,7 @@ impl WinCursor {
+             let handle = CreateIconIndirect(&icon_info as *const _);
+             DeleteObject(hbm_color);
+             DeleteObject(hbm_mask);
+-            if handle == 0 {
++            if handle.is_null() {
+                 return Err(io::Error::last_os_error());
+             }
+ 
+@@ -252,6 +255,9 @@ pub struct RaiiCursor {
+     handle: HCURSOR,
+ }
+ 
++unsafe impl Send for RaiiCursor {}
++unsafe impl Sync for RaiiCursor {}
++
+ impl Drop for RaiiCursor {
+     fn drop(&mut self) {
+         unsafe { DestroyCursor(self.handle) };
 diff --git a/src/platform_impl/windows/ime.rs b/src/platform_impl/windows/ime.rs
-index eb65abf..33bda3b 100644
+index eb65abf..20dbccb 100644
 --- a/src/platform_impl/windows/ime.rs
 +++ b/src/platform_impl/windows/ime.rs
-@@ -1,3 +1,5 @@
+@@ -1,19 +1,30 @@
 +use std::cell::RefCell;
 +use std::collections::HashMap;
  use std::ffi::{c_void, OsString};
  use std::os::windows::prelude::OsStringExt;
  use std::ptr::null_mut;
-@@ -8,13 +10,24 @@ use windows_sys::Win32::UI::Input::Ime::{
+ 
+-use windows_sys::Win32::Foundation::{POINT, RECT};
+-use windows_sys::Win32::Globalization::HIMC;
++use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
+ use windows_sys::Win32::UI::Input::Ime::{
      ImmAssociateContextEx, ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext,
      ImmSetCandidateWindow, ImmSetCompositionWindow, ATTR_TARGET_CONVERTED,
      ATTR_TARGET_NOTCONVERTED, CANDIDATEFORM, CFS_EXCLUDE, CFS_POINT, COMPOSITIONFORM, GCS_COMPATTR,
 -    GCS_COMPSTR, GCS_CURSORPOS, GCS_RESULTSTR, IACE_CHILDREN, IACE_DEFAULT,
-+    GCS_COMPCLAUSE, GCS_COMPSTR, GCS_CURSORPOS, GCS_RESULTSTR, IACE_CHILDREN, IACE_DEFAULT,
++    GCS_COMPCLAUSE, GCS_COMPSTR, GCS_CURSORPOS, GCS_RESULTSTR, HIMC, IACE_CHILDREN, IACE_DEFAULT,
 +    IMN_CHANGECANDIDATE, IMN_CLOSECANDIDATE, IMN_OPENCANDIDATE,
  };
  use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_IMMENABLED};
  
  use crate::dpi::{Position, Size};
- use crate::platform::windows::HWND;
- 
+-use crate::platform::windows::HWND;
++
 +/// Win32 IMM32 supports up to four candidate list windows (`dwIndex` `0..=3`).
 +pub(crate) const MAX_CANDIDATE_LISTS: u32 = 4;
 +/// Bitmask covering valid Win32 candidate list indices `0..4`.
@@ -9407,11 +10356,10 @@ index eb65abf..33bda3b 100644
 +    static CANDIDATE_STATES: RefCell<HashMap<HWND, CandidateWindowState>> =
 +        RefCell::new(HashMap::new());
 +}
-+
+ 
  pub struct ImeContext {
      hwnd: HWND,
-     himc: HIMC,
-@@ -32,38 +45,9 @@ impl ImeContext {
+@@ -32,38 +43,9 @@ impl ImeContext {
          let text = unsafe { self.get_composition_string(GCS_COMPSTR) }?;
          let attrs = unsafe { self.get_composition_data(GCS_COMPATTR) }.unwrap_or_default();
  
@@ -9453,7 +10401,7 @@ index eb65abf..33bda3b 100644
  
          Some((text, first, last))
      }
-@@ -74,7 +58,7 @@ impl ImeContext {
+@@ -74,7 +56,7 @@ impl ImeContext {
  
      unsafe fn get_composition_cursor(&self, text: &str) -> Option<usize> {
          let cursor = unsafe { ImmGetCompositionStringW(self.himc, GCS_CURSORPOS, null_mut(), 0) };
@@ -9462,7 +10410,7 @@ index eb65abf..33bda3b 100644
      }
  
      unsafe fn get_composition_string(&self, gcs_mode: u32) -> Option<String> {
-@@ -117,28 +101,98 @@ impl ImeContext {
+@@ -117,36 +99,106 @@ impl ImeContext {
              return;
          }
  
@@ -9479,7 +10427,7 @@ index eb65abf..33bda3b 100644
 -            dwStyle: CFS_POINT,
 -            ptCurrentPos: POINT { x, y: y + height },
 -            rcArea: rc_area,
-+        let mask = if self.hwnd != 0 {
++        let mask = if !self.hwnd.is_null() {
 +            CANDIDATE_STATES.with(|states| {
 +                states.borrow_mut().entry(self.hwnd).or_default().set_cursor_area(spot, size)
 +            })
@@ -9487,7 +10435,7 @@ index eb65abf..33bda3b 100644
 +            1
          };
  
-+        if self.himc == 0 {
++        if self.himc.is_null() {
 +            return;
 +        }
 +
@@ -9513,7 +10461,7 @@ index eb65abf..33bda3b 100644
 +        lparam: isize,
 +        scale_factor: f64,
 +    ) {
-+        if hwnd == 0 {
++        if hwnd.is_null() {
 +            return;
 +        }
 +
@@ -9532,7 +10480,7 @@ index eb65abf..33bda3b 100644
 +        }
 +
 +        let ime_context = unsafe { ImeContext::current(hwnd) };
-+        if ime_context.himc == 0 {
++        if ime_context.himc.is_null() {
 +            return;
 +        }
 +
@@ -9544,7 +10492,7 @@ index eb65abf..33bda3b 100644
      }
  
 +    pub(crate) fn on_end_composition(hwnd: HWND) {
-+        if hwnd == 0 {
++        if hwnd.is_null() {
 +            return;
 +        }
 +        CANDIDATE_STATES.with(|states| {
@@ -9555,7 +10503,7 @@ index eb65abf..33bda3b 100644
 +    }
 +
 +    pub(crate) fn remove_window_state(hwnd: HWND) {
-+        if hwnd == 0 {
++        if hwnd.is_null() {
 +            return;
 +        }
 +        CANDIDATE_STATES.with(|states| {
@@ -9564,7 +10512,7 @@ index eb65abf..33bda3b 100644
 +    }
 +
      pub unsafe fn set_ime_allowed(hwnd: HWND, allowed: bool) {
-+        if !allowed && hwnd != 0 {
++        if !allowed && !hwnd.is_null() {
 +            CANDIDATE_STATES.with(|states| {
 +                if let Some(state) = states.borrow_mut().get_mut(&hwnd) {
 +                    state.on_ime_allowed(false);
@@ -9575,12 +10523,22 @@ index eb65abf..33bda3b 100644
          if !unsafe { ImeContext::system_has_ime() } {
              return;
          }
-@@ -157,6 +211,421 @@ impl ImeContext {
+ 
+         if allowed {
+-            unsafe { ImmAssociateContextEx(hwnd, 0, IACE_DEFAULT) };
++            unsafe { ImmAssociateContextEx(hwnd, null_mut(), IACE_DEFAULT) };
+         } else {
+-            unsafe { ImmAssociateContextEx(hwnd, 0, IACE_CHILDREN) };
++            unsafe { ImmAssociateContextEx(hwnd, null_mut(), IACE_CHILDREN) };
+         }
+     }
+ 
+@@ -157,6 +209,421 @@ impl ImeContext {
  
  impl Drop for ImeContext {
      fn drop(&mut self) {
 -        unsafe { ImmReleaseContext(self.hwnd, self.himc) };
-+        if self.himc != 0 {
++        if !self.himc.is_null() {
 +            unsafe { ImmReleaseContext(self.hwnd, self.himc) };
 +        }
 +    }
@@ -9999,10 +10957,10 @@ index eb65abf..33bda3b 100644
      }
  }
 diff --git a/src/platform_impl/windows/keyboard.rs b/src/platform_impl/windows/keyboard.rs
-index 9c10949..467a8d3 100644
+index 9c10949..77fbc80 100644
 --- a/src/platform_impl/windows/keyboard.rs
 +++ b/src/platform_impl/windows/keyboard.rs
-@@ -4,18 +4,20 @@ use std::mem::MaybeUninit;
+@@ -4,20 +4,21 @@ use std::mem::MaybeUninit;
  use std::os::windows::ffi::OsStringExt;
  use std::sync::atomic::AtomicU32;
  use std::sync::atomic::Ordering::Relaxed;
@@ -10013,7 +10971,8 @@ index 9c10949..467a8d3 100644
  use windows_sys::Win32::Foundation::{HWND, LPARAM, WPARAM};
  use windows_sys::Win32::System::SystemServices::LANG_KOREAN;
  use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-     GetAsyncKeyState, GetKeyState, GetKeyboardLayout, GetKeyboardState, MapVirtualKeyExW,
+-    GetAsyncKeyState, GetKeyState, GetKeyboardLayout, GetKeyboardState, MapVirtualKeyExW,
++    GetAsyncKeyState, GetKeyState, GetKeyboardLayout, GetKeyboardState, MapVirtualKeyExW, HKL,
      MAPVK_VK_TO_VSC_EX, MAPVK_VSC_TO_VK_EX, VIRTUAL_KEY, VK_ABNT_C2, VK_ADD, VK_CAPITAL, VK_CLEAR,
 -    VK_CONTROL, VK_DECIMAL, VK_DELETE, VK_DIVIDE, VK_DOWN, VK_END, VK_F4, VK_HOME, VK_INSERT,
 +    VK_CONTROL, VK_DECIMAL, VK_DELETE, VK_DIVIDE, VK_DOWN, VK_END, VK_HOME, VK_INSERT,
@@ -10024,9 +10983,11 @@ index 9c10949..467a8d3 100644
 +    VK_NUMPAD8, VK_NUMPAD9, VK_PACKET, VK_PRIOR, VK_RCONTROL, VK_RETURN, VK_RIGHT, VK_RMENU,
 +    VK_RSHIFT, VK_RWIN, VK_SCROLL, VK_SHIFT, VK_SUBTRACT, VK_UP,
  };
- use windows_sys::Win32::UI::TextServices::HKL;
+-use windows_sys::Win32::UI::TextServices::HKL;
  use windows_sys::Win32::UI::WindowsAndMessaging::{
-@@ -64,23 +66,39 @@ pub struct MessageAsKeyEvent {
+     PeekMessageW, MSG, PM_NOREMOVE, WM_CHAR, WM_DEADCHAR, WM_KEYDOWN, WM_KEYFIRST, WM_KEYLAST,
+     WM_KEYUP, WM_KILLFOCUS, WM_SETFOCUS, WM_SYSCHAR, WM_SYSDEADCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP,
+@@ -64,23 +65,39 @@ pub struct MessageAsKeyEvent {
  /// text input. The "sequence" only consists of one WM_KEYUP / WM_SYSKEYUP event.
  pub struct KeyEventBuilder {
      event_info: Mutex<Option<PartialKeyEventInfo>>,
@@ -10067,7 +11028,7 @@ index 9c10949..467a8d3 100644
          result: &mut ProcResult,
      ) -> Vec<MessageAsKeyEvent> {
          enum MatchResult {
-@@ -98,17 +116,29 @@ impl KeyEventBuilder {
+@@ -98,17 +115,29 @@ impl KeyEventBuilder {
                      MatchResult::MessagesToDispatch(self.pending.complete_multi(key_events))
                  },
                  WM_KILLFOCUS => {
@@ -10101,7 +11062,7 @@ index 9c10949..467a8d3 100644
                      let pending_token = self.pending.add_pending();
                      *result = ProcResult::Value(0);
  
-@@ -168,40 +198,63 @@ impl KeyEventBuilder {
+@@ -168,40 +197,63 @@ impl KeyEventBuilder {
                  WM_CHAR | WM_SYSCHAR => {
                      let mut event_info = self.event_info.lock().unwrap();
                      if event_info.is_none() {
@@ -10196,7 +11157,7 @@ index 9c10949..467a8d3 100644
                          }
                      }
                      // It's important that we unlock the mutex, and create the pending event token
-@@ -224,6 +277,14 @@ impl KeyEventBuilder {
+@@ -224,6 +276,14 @@ impl KeyEventBuilder {
                                  return MatchResult::TokenToRemove(pending_token);
                              },
                          };
@@ -10211,7 +11172,7 @@ index 9c10949..467a8d3 100644
                          let mut layouts = LAYOUT_CACHE.lock().unwrap();
                          // It's okay to call `ToUnicode` here, because at this point the dead key
                          // is already consumed by the character.
-@@ -238,10 +299,11 @@ impl KeyEventBuilder {
+@@ -238,10 +298,11 @@ impl KeyEventBuilder {
                              mod_state.contains(WindowsModifiers::CONTROL)
                          };
  
@@ -10227,11 +11188,55 @@ index 9c10949..467a8d3 100644
                              event_info.text = PartialText::System(event_info.utf16parts.clone());
                          } else {
                              let mod_no_ctrl = mod_state.remove_only_ctrl();
-@@ -510,7 +572,14 @@ impl PartialKeyEventInfo {
+@@ -346,7 +407,7 @@ impl KeyEventBuilder {
+                 key_state,
+                 caps_lock_on,
+                 num_lock_on,
+-                locale_id as HKL,
++                locale_id as usize as HKL,
+                 &mut layouts,
+             );
+             if let Some(event) = event {
+@@ -368,7 +429,7 @@ impl KeyEventBuilder {
+                     key_state,
+                     caps_lock_on,
+                     num_lock_on,
+-                    locale_id as HKL,
++                    locale_id as usize as HKL,
+                     layouts,
+                 );
+                 if let Some(event) = event {
+@@ -386,7 +447,7 @@ impl KeyEventBuilder {
+                         key_state,
+                         caps_lock_on,
+                         num_lock_on,
+-                        locale_id as HKL,
++                        locale_id as usize as HKL,
+                         layouts,
+                     );
+                     if let Some(event) = event {
+@@ -429,7 +490,7 @@ impl KeyEventBuilder {
+         let physical_key = scancode_to_physicalkey(scancode as u32);
+         let mods =
+             if caps_lock_on { WindowsModifiers::CAPS_LOCK } else { WindowsModifiers::empty() };
+-        let layout = layouts.layouts.get(&(locale_id as u64)).unwrap();
++        let layout = layouts.layouts.get(&(locale_id as usize as u64)).unwrap();
+         let logical_key = layout.get_key(mods, num_lock_on, vk, &physical_key);
+         let key_without_modifiers =
+             layout.get_key(WindowsModifiers::empty(), false, vk, &physical_key);
+@@ -506,12 +567,21 @@ impl PartialKeyEventInfo {
+         let scancode = if lparam_struct.scancode == 0 {
+             // In some cases (often with media keys) the device reports a scancode of 0 but a
+             // valid virtual key. In these cases we obtain the scancode from the virtual key.
+-            unsafe { MapVirtualKeyExW(vkey as u32, MAPVK_VK_TO_VSC_EX, layout.hkl as HKL) as u16 }
++            unsafe {
++                MapVirtualKeyExW(vkey as u32, MAPVK_VK_TO_VSC_EX, layout.hkl as usize as HKL) as u16
++            }
          } else {
              new_ex_scancode(lparam_struct.scancode, lparam_struct.extended)
          };
 -        let physical_key = scancode_to_physicalkey(scancode as u32);
+-        let location = get_location(scancode, layout.hkl as HKL);
 +        // Rune: a VK_PACKET carries text, not a key: it is named as a bare WM_CHAR is
 +        // (`standalone_char_event`), `Unidentified(NativeKeyCode::Unidentified)`, which Windows
 +        // never reports for a real key (an unknown scan code is `NativeKeyCode::Windows(_)`).
@@ -10240,10 +11245,11 @@ index 9c10949..467a8d3 100644
 +        } else {
 +            scancode_to_physicalkey(scancode as u32)
 +        };
-         let location = get_location(scancode, layout.hkl as HKL);
++        let location = get_location(scancode, layout.hkl as usize as HKL);
  
          let kbd_state = get_kbd_state();
-@@ -541,9 +610,11 @@ impl PartialKeyEventInfo {
+         let mods = WindowsModifiers::active_modifiers(&kbd_state);
+@@ -541,9 +611,11 @@ impl PartialKeyEventInfo {
  
          let logical_key = if let Some(key) = code_as_key.clone() {
              PartialLogicalKey::This(key)
@@ -10257,7 +11263,7 @@ index 9c10949..467a8d3 100644
              PartialLogicalKey::TextOr(preliminary_logical_key)
          } else {
              PartialLogicalKey::This(preliminary_logical_key)
-@@ -612,7 +683,12 @@ impl PartialKeyEventInfo {
+@@ -612,7 +684,12 @@ impl PartialKeyEventInfo {
          let logical_key = match self.logical_key {
              PartialLogicalKey::TextOr(fallback) => match text.as_ref() {
                  Some(s) => {
@@ -10271,7 +11277,7 @@ index 9c10949..467a8d3 100644
                          fallback
                      } else {
                          Key::Character(s.clone())
-@@ -638,6 +714,604 @@ impl PartialKeyEventInfo {
+@@ -638,6 +715,605 @@ impl PartialKeyEventInfo {
      }
  }
  
@@ -10694,6 +11700,7 @@ index 9c10949..467a8d3 100644
 +    //! posts `TranslateMessage`'s copy itself, where the driver log shows it: after the key-up,
 +    //! with the key-down's `lParam`.
 +    use std::mem::MaybeUninit;
++    use std::ptr;
 +
 +    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 +    use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_PACKET;
@@ -10719,16 +11726,16 @@ index 9c10949..467a8d3 100644
 +        let mut msg = MaybeUninit::<MSG>::zeroed();
 +        // SAFETY: plain Win32 calls on this thread's own queue; `msg` is written before it is read.
 +        unsafe {
-+            PeekMessageW(msg.as_mut_ptr(), 0, 0, 0, PM_NOREMOVE);
++            PeekMessageW(msg.as_mut_ptr(), ptr::null_mut(), 0, 0, PM_NOREMOVE);
 +            let thread = GetCurrentThreadId();
 +            for &(kind, wparam, lparam) in messages {
 +                assert_ne!(PostThreadMessageW(thread, kind, wparam, lparam), 0, "post {kind:#x}");
 +            }
 +            let mut typed = String::new();
-+            while PeekMessageW(msg.as_mut_ptr(), 0, 0, 0, PM_REMOVE) != 0 {
++            while PeekMessageW(msg.as_mut_ptr(), ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
 +                let m = msg.assume_init_ref();
 +                let mut result = ProcResult::DefWindowProc(m.wParam);
-+                for ev in builder.process_message(0, m.message, m.wParam, m.lParam, false, &mut result) {
++                for ev in builder.process_message(ptr::null_mut(), m.message, m.wParam, m.lParam, false, &mut result) {
 +                    if ev.event.state == ElementState::Pressed {
 +                        typed.push_str(ev.event.text.as_deref().unwrap_or(""));
 +                    }
@@ -10852,7 +11859,7 @@ index 9c10949..467a8d3 100644
 +
 +        let b = KeyEventBuilder::default();
 +        let mut res = ProcResult::DefWindowProc(VK_F4 as usize);
-+        let press = b.process_message(0, WM_SYSKEYDOWN, VK_F4 as usize, (SC_F4 << 16) | KF_ALTDOWN | 1, false, &mut res);
++        let press = b.process_message(ptr::null_mut(), WM_SYSKEYDOWN, VK_F4 as usize, (SC_F4 << 16) | KF_ALTDOWN | 1, false, &mut res);
 +        assert_eq!(press.len(), 1);
 +        assert_eq!(press[0].event.state, ElementState::Pressed);
 +        assert_eq!(press[0].event.physical_key, PhysicalKey::Code(KeyCode::F4));
@@ -10861,12 +11868,12 @@ index 9c10949..467a8d3 100644
 +        assert!(!press[0].is_synthetic);
 +        assert!(matches!(res, ProcResult::Value(0)));
 +
-+        let repeat = b.process_message(0, WM_SYSKEYDOWN, VK_F4 as usize, (SC_F4 << 16) | KF_ALTDOWN | KF_REPEAT | 1, false, &mut res);
++        let repeat = b.process_message(ptr::null_mut(), WM_SYSKEYDOWN, VK_F4 as usize, (SC_F4 << 16) | KF_ALTDOWN | KF_REPEAT | 1, false, &mut res);
 +        assert_eq!(repeat.len(), 1);
 +        assert_eq!(repeat[0].event.state, ElementState::Pressed);
 +        assert!(repeat[0].event.repeat);
 +
-+        let release = b.process_message(0, WM_SYSKEYUP, VK_F4 as usize, (SC_F4 << 16) | KF_ALTDOWN | KF_REPEAT | KF_UP | 1, false, &mut res);
++        let release = b.process_message(ptr::null_mut(), WM_SYSKEYUP, VK_F4 as usize, (SC_F4 << 16) | KF_ALTDOWN | KF_REPEAT | KF_UP | 1, false, &mut res);
 +        assert_eq!(release.len(), 1);
 +        assert_eq!(release[0].event.state, ElementState::Released);
 +        assert_eq!(release[0].event.physical_key, PhysicalKey::Code(KeyCode::F4));
@@ -10876,10 +11883,37 @@ index 9c10949..467a8d3 100644
  #[derive(Debug, Copy, Clone)]
  struct KeyLParam {
      pub scancode: u8,
+@@ -906,7 +1582,7 @@ pub(crate) fn physicalkey_to_scancode(physical_key: PhysicalKey) -> Option<u32>
+ 
+     let hkl = unsafe { GetKeyboardLayout(0) };
+ 
+-    let primary_lang_id = primarylangid(loword(hkl as u32));
++    let primary_lang_id = primarylangid(loword(hkl as usize as u32));
+     let is_korean = primary_lang_id as u32 == LANG_KOREAN;
+ 
+     let code = match physical_key {
 diff --git a/src/platform_impl/windows/keyboard_layout.rs b/src/platform_impl/windows/keyboard_layout.rs
-index 5340e43..c4aa8c1 100644
+index 5340e43..d37ebf2 100644
 --- a/src/platform_impl/windows/keyboard_layout.rs
 +++ b/src/platform_impl/windows/keyboard_layout.rs
+@@ -8,7 +8,8 @@ use crate::utils::Lazy;
+ use smol_str::SmolStr;
+ use windows_sys::Win32::System::SystemServices::{LANG_JAPANESE, LANG_KOREAN};
+ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+-    GetKeyState, GetKeyboardLayout, MapVirtualKeyExW, ToUnicodeEx, MAPVK_VK_TO_VSC_EX, VIRTUAL_KEY,
++    GetKeyState, GetKeyboardLayout, MapVirtualKeyExW, ToUnicodeEx, HKL, MAPVK_VK_TO_VSC_EX,
++    VIRTUAL_KEY,
+     VK_ACCEPT, VK_ADD, VK_APPS, VK_ATTN, VK_BACK, VK_BROWSER_BACK, VK_BROWSER_FAVORITES,
+     VK_BROWSER_FORWARD, VK_BROWSER_HOME, VK_BROWSER_REFRESH, VK_BROWSER_SEARCH, VK_BROWSER_STOP,
+     VK_CANCEL, VK_CAPITAL, VK_CLEAR, VK_CONTROL, VK_CONVERT, VK_CRSEL, VK_DECIMAL, VK_DELETE,
+@@ -40,7 +41,6 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+     VK_SCROLL, VK_SELECT, VK_SEPARATOR, VK_SHIFT, VK_SLEEP, VK_SNAPSHOT, VK_SPACE, VK_SUBTRACT,
+     VK_TAB, VK_UP, VK_VOLUME_DOWN, VK_VOLUME_MUTE, VK_VOLUME_UP, VK_XBUTTON1, VK_XBUTTON2, VK_ZOOM,
+ };
+-use windows_sys::Win32::UI::TextServices::HKL;
+ 
+ use crate::keyboard::{Key, KeyCode, ModifiersState, NamedKey, NativeKey, PhysicalKey};
+ use crate::platform_impl::{loword, primarylangid, scancode_to_physicalkey};
 @@ -48,10 +48,26 @@ use crate::platform_impl::{loword, primarylangid, scancode_to_physicalkey};
  pub(crate) static LAYOUT_CACHE: Lazy<Mutex<LayoutCache>> =
      Lazy::new(|| Mutex::new(LayoutCache::default()));
@@ -10888,7 +11922,7 @@ index 5340e43..c4aa8c1 100644
 +/// thread. The first key or mouse message a window's thread handles builds it otherwise (every
 +/// virtual key through `ToUnicodeEx`, 8-10 ms), so a window's first input waited for it.
 +pub(crate) fn warm_layout(thread: u32) {
-+    let hkl = unsafe { GetKeyboardLayout(thread) } as u64;
++    let hkl = unsafe { GetKeyboardLayout(thread) } as usize as u64;
 +    if LAYOUT_CACHE.lock().unwrap().layouts.contains_key(&hkl) {
 +        return;
 +    }
@@ -10907,6 +11941,15 @@ index 5340e43..c4aa8c1 100644
  const NUMPAD_VKEYS: [VIRTUAL_KEY; 16] = [
      VK_NUMPAD0,
      VK_NUMPAD1,
+@@ -262,7 +278,7 @@ impl LayoutCache {
+     /// prepares the layout if it isn't known.
+     /// The current layout is then returned.
+     pub fn get_current_layout(&mut self) -> (u64, &Layout) {
+-        let locale_id = unsafe { GetKeyboardLayout(0) } as u64;
++        let locale_id = unsafe { GetKeyboardLayout(0) } as usize as u64;
+         match self.layouts.entry(locale_id) {
+             Entry::Occupied(entry) => (locale_id, entry.into_mut()),
+             Entry::Vacant(entry) => {
 @@ -280,6 +296,10 @@ impl LayoutCache {
          mods.set(ModifiersState::CONTROL, key_pressed(VK_CONTROL) && !filter_out_altgr);
          mods.set(ModifiersState::ALT, key_pressed(VK_MENU) && !filter_out_altgr);
@@ -10918,11 +11961,68 @@ index 5340e43..c4aa8c1 100644
          mods
      }
  
+@@ -311,7 +331,8 @@ impl LayoutCache {
+         // map_value: Key  <-  map_vkey: VK
+         layout.numlock_off_keys.reserve(NUMPAD_KEYCODES.len());
+         for vk in 0..256 {
+-            let scancode = unsafe { MapVirtualKeyExW(vk, MAPVK_VK_TO_VSC_EX, locale_id as HKL) };
++            let scancode =
++                unsafe { MapVirtualKeyExW(vk, MAPVK_VK_TO_VSC_EX, locale_id as usize as HKL) };
+             if scancode == 0 {
+                 continue;
+             }
+@@ -338,7 +359,8 @@ impl LayoutCache {
+         layout.numlock_on_keys.reserve(NUMPAD_VKEYS.len());
+         for vk in NUMPAD_VKEYS.iter() {
+             let vk = (*vk) as u32;
+-            let scancode = unsafe { MapVirtualKeyExW(vk, MAPVK_VK_TO_VSC_EX, locale_id as HKL) };
++            let scancode =
++                unsafe { MapVirtualKeyExW(vk, MAPVK_VK_TO_VSC_EX, locale_id as usize as HKL) };
+             let unicode = Self::to_unicode_string(&key_state, vk, scancode, locale_id);
+             if let ToUnicodeResult::Str(s) = unicode {
+                 layout.numlock_on_keys.insert(vk as VIRTUAL_KEY, Key::Character(SmolStr::new(s)));
+@@ -359,7 +381,7 @@ impl LayoutCache {
+             // giving the key state for the virtual key used for indexing.
+             for vk in 0..256 {
+                 let scancode =
+-                    unsafe { MapVirtualKeyExW(vk, MAPVK_VK_TO_VSC_EX, locale_id as HKL) };
++                    unsafe { MapVirtualKeyExW(vk, MAPVK_VK_TO_VSC_EX, locale_id as usize as HKL) };
+                 if scancode == 0 {
+                     continue;
+                 }
+@@ -458,7 +480,7 @@ impl LayoutCache {
+                 (&mut label_wide[0]) as *mut _,
+                 label_wide.len() as i32,
+                 0,
+-                locale_id as HKL,
++                locale_id as usize as HKL,
+             );
+             if wide_len < 0 {
+                 // If it's dead, we run `ToUnicode` again to consume the dead-key
+@@ -469,7 +491,7 @@ impl LayoutCache {
+                     (&mut label_wide[0]) as *mut _,
+                     label_wide.len() as i32,
+                     0,
+-                    locale_id as HKL,
++                    locale_id as usize as HKL,
+                 );
+                 if wide_len > 0 {
+                     let os_string = OsString::from_wide(&label_wide[0..wide_len as usize]);
 diff --git a/src/platform_impl/windows/mod.rs b/src/platform_impl/windows/mod.rs
-index 9bb02fd..89a61a2 100644
+index 9bb02fd..290f490 100644
 --- a/src/platform_impl/windows/mod.rs
 +++ b/src/platform_impl/windows/mod.rs
-@@ -8,6 +8,7 @@ pub(crate) use self::event_loop::{
+@@ -1,6 +1,8 @@
++use std::ptr;
++
+ use smol_str::SmolStr;
+ use windows_sys::Win32::Foundation::{HANDLE, HWND};
+-use windows_sys::Win32::UI::WindowsAndMessaging::{HMENU, WINDOW_LONG_PTR_INDEX};
++use windows_sys::Win32::UI::WindowsAndMessaging::WINDOW_LONG_PTR_INDEX;
+ 
+ pub(crate) use self::event_loop::{
+     ActiveEventLoop, EventLoop, EventLoopProxy, OwnedDisplayHandle,
+@@ -8,6 +10,7 @@ pub(crate) use self::event_loop::{
  };
  pub(crate) use self::icon::{SelectedCursor, WinIcon};
  pub(crate) use self::keyboard::{physicalkey_to_scancode, scancode_to_physicalkey};
@@ -10930,13 +12030,121 @@ index 9bb02fd..89a61a2 100644
  pub(crate) use self::monitor::{MonitorHandle, VideoModeHandle};
  pub(crate) use self::window::Window;
  
+@@ -23,8 +26,8 @@ use crate::platform::windows::{BackdropType, Color, CornerPreference};
+ 
+ #[derive(Clone, Debug)]
+ pub struct PlatformSpecificWindowAttributes {
+-    pub owner: Option<HWND>,
+-    pub menu: Option<HMENU>,
++    pub owner: Option<crate::platform::windows::HWND>,
++    pub menu: Option<crate::platform::windows::HMENU>,
+     pub taskbar_icon: Option<Icon>,
+     pub no_redirection_bitmap: bool,
+     pub drag_and_drop: bool,
+@@ -75,7 +78,7 @@ impl DeviceId {
+ impl DeviceId {
+     pub fn persistent_identifier(&self) -> Option<String> {
+         if self.0 != 0 {
+-            raw_input::get_raw_input_device_name(self.0 as HANDLE)
++            raw_input::get_raw_input_device_name(self.0 as usize as HANDLE)
+         } else {
+             None
+         }
+@@ -104,13 +107,13 @@ unsafe impl Sync for WindowId {}
+ 
+ impl WindowId {
+     pub const fn dummy() -> Self {
+-        WindowId(0)
++        WindowId(ptr::null_mut())
+     }
+ }
+ 
+ impl From<WindowId> for u64 {
+     fn from(window_id: WindowId) -> Self {
+-        window_id.0 as u64
++        window_id.0 as usize as u64
+     }
+ }
+ 
+@@ -122,7 +125,7 @@ impl From<WindowId> for HWND {
+ 
+ impl From<u64> for WindowId {
+     fn from(raw_id: u64) -> Self {
+-        Self(raw_id as HWND)
++        Self(raw_id as usize as HWND)
+     }
+ }
+ 
+diff --git a/src/platform_impl/windows/monitor.rs b/src/platform_impl/windows/monitor.rs
+index 9a880db..a90e178 100644
+--- a/src/platform_impl/windows/monitor.rs
++++ b/src/platform_impl/windows/monitor.rs
+@@ -2,7 +2,8 @@ use std::collections::{BTreeSet, VecDeque};
+ use std::hash::Hash;
+ use std::{io, mem, ptr};
+ 
+-use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, RECT};
++use windows_sys::core::BOOL;
++use windows_sys::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
+ use windows_sys::Win32::Graphics::Gdi::{
+     EnumDisplayMonitors, EnumDisplaySettingsExW, GetMonitorInfoW, MonitorFromPoint,
+     MonitorFromWindow, DEVMODEW, DM_BITSPERPEL, DM_DISPLAYFREQUENCY, DM_PELSHEIGHT, DM_PELSWIDTH,
+@@ -85,6 +86,7 @@ pub struct MonitorHandle(HMONITOR);
+ // https://github.com/retep998/winapi-rs/issues/396
+ 
+ unsafe impl Send for MonitorHandle {}
++unsafe impl Sync for MonitorHandle {}
+ 
+ unsafe extern "system" fn monitor_enum_proc(
+     hmonitor: HMONITOR,
+@@ -101,7 +103,7 @@ pub fn available_monitors() -> VecDeque<MonitorHandle> {
+     let mut monitors: VecDeque<MonitorHandle> = VecDeque::new();
+     unsafe {
+         EnumDisplayMonitors(
+-            0,
++            ptr::null_mut(),
+             ptr::null(),
+             Some(monitor_enum_proc),
+             &mut monitors as *mut _ as LPARAM,
+@@ -162,7 +164,12 @@ impl MonitorHandle {
+     }
+ 
+     #[inline]
+-    pub fn hmonitor(&self) -> HMONITOR {
++    pub fn hmonitor(&self) -> crate::platform::windows::HMONITOR {
++        self.0 as _
++    }
++
++    #[inline]
++    pub(crate) fn raw_hmonitor(&self) -> HMONITOR {
+         self.0
+     }
+ 
+diff --git a/src/platform_impl/windows/raw_input.rs b/src/platform_impl/windows/raw_input.rs
+index f78a7bb..90b4dd1 100644
+--- a/src/platform_impl/windows/raw_input.rs
++++ b/src/platform_impl/windows/raw_input.rs
+@@ -139,7 +139,7 @@ pub fn register_all_mice_and_keyboards_for_raw_input(
+     // RIDEV_REMOVE: don't receive device events (requires NULL hwndTarget)
+     let flags = match filter {
+         DeviceEvents::Never => {
+-            window_handle = 0;
++            window_handle = ptr::null_mut();
+             RIDEV_REMOVE
+         },
+         DeviceEvents::WhenFocused => RIDEV_DEVNOTIFY,
 diff --git a/src/platform_impl/windows/util.rs b/src/platform_impl/windows/util.rs
-index a3a7705..c398067 100644
+index a3a7705..4b32eb0 100644
 --- a/src/platform_impl/windows/util.rs
 +++ b/src/platform_impl/windows/util.rs
-@@ -9,7 +9,9 @@ use crate::utils::Lazy;
- use windows_sys::core::{HRESULT, PCWSTR};
- use windows_sys::Win32::Foundation::{BOOL, HANDLE, HMODULE, HWND, POINT, RECT};
+@@ -6,10 +6,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
+ use std::{io, mem, ptr};
+ 
+ use crate::utils::Lazy;
+-use windows_sys::core::{HRESULT, PCWSTR};
+-use windows_sys::Win32::Foundation::{BOOL, HANDLE, HMODULE, HWND, POINT, RECT};
++use windows_sys::core::{BOOL, HRESULT, PCWSTR};
++use windows_sys::Win32::Foundation::{HANDLE, HMODULE, HWND, POINT, RECT};
  use windows_sys::Win32::Graphics::Gdi::{ClientToScreen, HMONITOR};
 -use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryA};
 +use windows_sys::Win32::System::LibraryLoader::{
@@ -10945,18 +12153,21 @@ index a3a7705..c398067 100644
  use windows_sys::Win32::System::SystemServices::IMAGE_DOS_HEADER;
  use windows_sys::Win32::UI::HiDpi::{
      DPI_AWARENESS_CONTEXT, MONITOR_DPI_TYPE, PROCESS_DPI_AWARENESS,
-@@ -195,7 +197,8 @@ pub(super) fn get_function_impl(library: &str, function: &str) -> Option<*const
+@@ -195,8 +197,10 @@ pub(super) fn get_function_impl(library: &str, function: &str) -> Option<*const
      assert_eq!(function.chars().last(), Some('\0'));
  
      // Library names we will use are ASCII so we can use the A version to avoid string conversion.
 -    let module = unsafe { LoadLibraryA(library.as_ptr()) };
+-    if module == 0 {
 +    // Rune: load Windows system DLLs from System32 only, not the app directory or CWD.
-+    let module = unsafe { LoadLibraryExA(library.as_ptr(), 0, LOAD_LIBRARY_SEARCH_SYSTEM32) };
-     if module == 0 {
++    let module =
++        unsafe { LoadLibraryExA(library.as_ptr(), ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) };
++    if module.is_null() {
          return None;
      }
+ 
 diff --git a/src/platform_impl/windows/window.rs b/src/platform_impl/windows/window.rs
-index 228c6f0..68e7893 100644
+index 228c6f0..de95116 100644
 --- a/src/platform_impl/windows/window.rs
 +++ b/src/platform_impl/windows/window.rs
 @@ -32,10 +32,11 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
@@ -10984,7 +12195,220 @@ index 228c6f0..68e7893 100644
  };
  use crate::platform_impl::platform::{util, Fullscreen, SelectedCursor, WindowId};
  use crate::window::{
-@@ -514,7 +515,7 @@ impl Window {
+@@ -73,6 +74,19 @@ use crate::window::{
+     WindowButtons, WindowLevel,
+ };
+ 
++#[derive(Clone, Copy)]
++struct SendHwnd(HWND);
++
++unsafe impl Send for SendHwnd {}
++unsafe impl Sync for SendHwnd {}
++
++impl SendHwnd {
++    #[inline]
++    fn raw(self) -> HWND {
++        self.0
++    }
++}
++
+ /// The Win32 implementation of the main `Window` object.
+ pub(crate) struct Window {
+     /// Main handle for the window.
+@@ -85,6 +99,9 @@ pub(crate) struct Window {
+     thread_executor: event_loop::EventLoopThreadExecutor,
+ }
+ 
++unsafe impl Send for Window {}
++unsafe impl Sync for Window {}
++
+ impl Window {
+     pub(crate) fn new(
+         event_loop: &ActiveEventLoop,
+@@ -119,10 +136,10 @@ impl Window {
+     }
+ 
+     pub fn set_transparent(&self, transparent: bool) {
+-        let window = self.window;
++        let window = SendHwnd(self.window);
+         let window_state = Arc::clone(&self.window_state);
+         self.thread_executor.execute_in_thread(move || {
+-            let _ = &window;
++            let window = window.raw();
+             WindowState::set_window_flags(window_state.lock().unwrap(), window, |f| {
+                 f.set(WindowFlags::TRANSPARENT, transparent)
+             });
+@@ -133,10 +150,10 @@ impl Window {
+ 
+     #[inline]
+     pub fn set_visible(&self, visible: bool) {
+-        let window = self.window;
++        let window = SendHwnd(self.window);
+         let window_state = Arc::clone(&self.window_state);
+         self.thread_executor.execute_in_thread(move || {
+-            let _ = &window;
++            let window = window.raw();
+             WindowState::set_window_flags(window_state.lock().unwrap(), window, |f| {
+                 f.set(WindowFlags::VISIBLE, visible)
+             });
+@@ -153,7 +170,7 @@ impl Window {
+         // NOTE: mark that we requested a redraw to handle requests during `WM_PAINT` handling.
+         self.window_state.lock().unwrap().redraw_requested = true;
+         unsafe {
+-            RedrawWindow(self.hwnd(), ptr::null(), 0, RDW_INTERNALPAINT);
++            RedrawWindow(self.hwnd(), ptr::null(), ptr::null_mut(), RDW_INTERNALPAINT);
+         }
+     }
+ 
+@@ -188,9 +205,9 @@ impl Window {
+         let (x, y): (i32, i32) = position.to_physical::<i32>(self.scale_factor()).into();
+ 
+         let window_state = Arc::clone(&self.window_state);
+-        let window = self.window;
++        let window = SendHwnd(self.window);
+         self.thread_executor.execute_in_thread(move || {
+-            let _ = &window;
++            let window = window.raw();
+             WindowState::set_window_flags(window_state.lock().unwrap(), window, |f| {
+                 f.set(WindowFlags::MAXIMIZED, false)
+             });
+@@ -199,14 +216,14 @@ impl Window {
+         unsafe {
+             SetWindowPos(
+                 self.hwnd(),
+-                0,
++                ptr::null_mut(),
+                 x,
+                 y,
+                 0,
+                 0,
+                 SWP_ASYNCWINDOWPOS | SWP_NOZORDER | SWP_NOSIZE | SWP_NOACTIVATE,
+             );
+-            InvalidateRgn(self.hwnd(), 0, false.into());
++            InvalidateRgn(self.hwnd(), ptr::null_mut(), false.into());
+         }
+     }
+ 
+@@ -242,9 +259,9 @@ impl Window {
+ 
+         if physical_size != self.inner_size() {
+             let window_state = Arc::clone(&self.window_state);
+-            let window = self.window;
++            let window = SendHwnd(self.window);
+             self.thread_executor.execute_in_thread(move || {
+-                let _ = &window;
++                let window = window.raw();
+                 WindowState::set_window_flags(window_state.lock().unwrap(), window, |f| {
+                     f.set(WindowFlags::MAXIMIZED, false)
+                 });
+@@ -284,11 +301,11 @@ impl Window {
+ 
+     #[inline]
+     pub fn set_resizable(&self, resizable: bool) {
+-        let window = self.window;
++        let window = SendHwnd(self.window);
+         let window_state = Arc::clone(&self.window_state);
+ 
+         self.thread_executor.execute_in_thread(move || {
+-            let _ = &window;
++            let window = window.raw();
+             WindowState::set_window_flags(window_state.lock().unwrap(), window, |f| {
+                 f.set(WindowFlags::RESIZABLE, resizable)
+             });
+@@ -303,11 +320,11 @@ impl Window {
+ 
+     #[inline]
+     pub fn set_enabled_buttons(&self, buttons: WindowButtons) {
+-        let window = self.window;
++        let window = SendHwnd(self.window);
+         let window_state = Arc::clone(&self.window_state);
+ 
+         self.thread_executor.execute_in_thread(move || {
+-            let _ = &window;
++            let window = window.raw();
+             WindowState::set_window_flags(window_state.lock().unwrap(), window, |f| {
+                 f.set(WindowFlags::MINIMIZABLE, buttons.contains(WindowButtons::MINIMIZE));
+                 f.set(WindowFlags::MAXIMIZABLE, buttons.contains(WindowButtons::MAXIMIZE));
+@@ -341,7 +358,7 @@ impl Window {
+     #[inline]
+     pub fn raw_window_handle_rwh_04(&self) -> rwh_04::RawWindowHandle {
+         let mut window_handle = rwh_04::Win32Handle::empty();
+-        window_handle.hwnd = self.window as *mut _;
++        window_handle.hwnd = self.window;
+         let hinstance = unsafe { super::get_window_long(self.hwnd(), GWLP_HINSTANCE) };
+         window_handle.hinstance = hinstance as *mut _;
+         rwh_04::RawWindowHandle::Win32(window_handle)
+@@ -351,7 +368,7 @@ impl Window {
+     #[inline]
+     pub fn raw_window_handle_rwh_05(&self) -> rwh_05::RawWindowHandle {
+         let mut window_handle = rwh_05::Win32WindowHandle::empty();
+-        window_handle.hwnd = self.window as *mut _;
++        window_handle.hwnd = self.window;
+         let hinstance = unsafe { super::get_window_long(self.hwnd(), GWLP_HINSTANCE) };
+         window_handle.hinstance = hinstance as *mut _;
+         rwh_05::RawWindowHandle::Win32(window_handle)
+@@ -370,7 +387,7 @@ impl Window {
+     ) -> Result<rwh_06::RawWindowHandle, rwh_06::HandleError> {
+         let mut window_handle = rwh_06::Win32WindowHandle::new(unsafe {
+             // SAFETY: Handle will never be zero.
+-            std::num::NonZeroIsize::new_unchecked(self.window)
++            std::num::NonZeroIsize::new_unchecked(self.window as isize)
+         });
+         let hinstance = unsafe { super::get_window_long(self.hwnd(), GWLP_HINSTANCE) };
+         window_handle.hinstance = std::num::NonZeroIsize::new(hinstance);
+@@ -405,7 +422,7 @@ impl Window {
+             Cursor::Icon(icon) => {
+                 self.window_state_lock().mouse.selected_cursor = SelectedCursor::Named(icon);
+                 self.thread_executor.execute_in_thread(move || unsafe {
+-                    let cursor = LoadCursorW(0, util::to_windows_cursor(icon));
++                    let cursor = LoadCursorW(ptr::null_mut(), util::to_windows_cursor(icon));
+                     SetCursor(cursor);
+                 });
+             },
+@@ -428,12 +445,12 @@ impl Window {
+ 
+     #[inline]
+     pub fn set_cursor_grab(&self, mode: CursorGrabMode) -> Result<(), ExternalError> {
+-        let window = self.window;
++        let window = SendHwnd(self.window);
+         let window_state = Arc::clone(&self.window_state);
+         let (tx, rx) = channel();
+ 
+         self.thread_executor.execute_in_thread(move || {
+-            let _ = &window;
++            let window = window.raw();
+             let result = window_state
+                 .lock()
+                 .unwrap()
+@@ -450,12 +467,12 @@ impl Window {
+ 
+     #[inline]
+     pub fn set_cursor_visible(&self, visible: bool) {
+-        let window = self.window;
++        let window = SendHwnd(self.window);
+         let window_state = Arc::clone(&self.window_state);
+         let (tx, rx) = channel();
+ 
+         self.thread_executor.execute_in_thread(move || {
+-            let _ = &window;
++            let window = window.raw();
+             let result = window_state
+                 .lock()
+                 .unwrap()
+@@ -490,10 +507,11 @@ impl Window {
+     }
+ 
+     unsafe fn handle_os_dragging(&self, wparam: WPARAM) {
+-        let window = self.window;
++        let window = SendHwnd(self.window);
+         let window_state = self.window_state.clone();
+ 
+         self.thread_executor.execute_in_thread(move || {
++            let window = window.raw();
+             {
+                 let mut guard = window_state.lock().unwrap();
+                 if !guard.dragging {
+@@ -514,7 +532,7 @@ impl Window {
              unsafe { ReleaseCapture() };
  
              unsafe {
@@ -10993,8 +12417,113 @@ index 228c6f0..68e7893 100644
              };
          });
      }
-@@ -776,8 +777,49 @@ impl Window {
-                 PeekMessageW(&mut msg, 0, 0, 0, PM_NOREMOVE);
+@@ -566,7 +584,7 @@ impl Window {
+ 
+             // get the current system menu
+             let h_menu = GetSystemMenu(self.hwnd(), 0);
+-            if h_menu == 0 {
++            if h_menu.is_null() {
+                 warn!("The corresponding window doesn't have a system menu");
+                 // This situation should not be treated as an error so just return without showing
+                 // menu.
+@@ -630,9 +648,10 @@ impl Window {
+ 
+     #[inline]
+     pub fn set_cursor_hittest(&self, hittest: bool) -> Result<(), ExternalError> {
+-        let window = self.window;
++        let window = SendHwnd(self.window);
+         let window_state = Arc::clone(&self.window_state);
+         self.thread_executor.execute_in_thread(move || {
++            let window = window.raw();
+             WindowState::set_window_flags(window_state.lock().unwrap(), window, |f| {
+                 f.set(WindowFlags::IGNORE_CURSOR_EVENT, !hittest)
+             });
+@@ -648,13 +667,13 @@ impl Window {
+ 
+     #[inline]
+     pub fn set_minimized(&self, minimized: bool) {
+-        let window = self.window;
++        let window = SendHwnd(self.window);
+         let window_state = Arc::clone(&self.window_state);
+ 
+         let is_minimized = util::is_minimized(self.hwnd());
+ 
+         self.thread_executor.execute_in_thread(move || {
+-            let _ = &window;
++            let window = window.raw();
+             WindowState::set_window_flags_in_place(&mut window_state.lock().unwrap(), |f| {
+                 f.set(WindowFlags::MINIMIZED, is_minimized)
+             });
+@@ -671,11 +690,11 @@ impl Window {
+ 
+     #[inline]
+     pub fn set_maximized(&self, maximized: bool) {
+-        let window = self.window;
++        let window = SendHwnd(self.window);
+         let window_state = Arc::clone(&self.window_state);
+ 
+         self.thread_executor.execute_in_thread(move || {
+-            let _ = &window;
++            let window = window.raw();
+             WindowState::set_window_flags(window_state.lock().unwrap(), window, |f| {
+                 f.set(WindowFlags::MAXIMIZED, maximized)
+             });
+@@ -696,7 +715,7 @@ impl Window {
+ 
+     #[inline]
+     pub fn set_fullscreen(&self, fullscreen: Option<Fullscreen>) {
+-        let window = self.window;
++        let window = SendHwnd(self.window);
+         let window_state = Arc::clone(&self.window_state);
+ 
+         let mut window_state_lock = window_state.lock().unwrap();
+@@ -708,7 +727,7 @@ impl Window {
+             // Return if saved Borderless(monitor) is the same as current monitor when requested
+             // fullscreen is Borderless(None)
+             (Some(Fullscreen::Borderless(Some(monitor))), Some(Fullscreen::Borderless(None)))
+-                if *monitor == monitor::current_monitor(window) =>
++                if *monitor == monitor::current_monitor(window.raw()) =>
+             {
+                 return
+             },
+@@ -719,19 +738,19 @@ impl Window {
+         drop(window_state_lock);
+ 
+         self.thread_executor.execute_in_thread(move || {
+-            let _ = &window;
++            let window = window.raw();
+             // Change video mode if we're transitioning to or from exclusive
+             // fullscreen
+             match (&old_fullscreen, &fullscreen) {
+                 (_, Some(Fullscreen::Exclusive(video_mode))) => {
+                     let monitor = video_mode.monitor();
+-                    let monitor_info = monitor::get_monitor_info(monitor.hmonitor()).unwrap();
++                    let monitor_info = monitor::get_monitor_info(monitor.raw_hmonitor()).unwrap();
+ 
+                     let res = unsafe {
+                         ChangeDisplaySettingsExW(
+                             monitor_info.szDevice.as_ptr(),
+                             &*video_mode.native_video_mode,
+-                            0,
++                            ptr::null_mut(),
+                             CDS_FULLSCREEN,
+                             ptr::null(),
+                         )
+@@ -748,7 +767,7 @@ impl Window {
+                         ChangeDisplaySettingsExW(
+                             ptr::null(),
+                             ptr::null(),
+-                            0,
++                            ptr::null_mut(),
+                             CDS_FULLSCREEN,
+                             ptr::null(),
+                         )
+@@ -773,11 +792,52 @@ impl Window {
+                 // fine, taking control back from the DWM and ensuring that the `SetWindowPos` call
+                 // below goes through.
+                 let mut msg = mem::zeroed();
+-                PeekMessageW(&mut msg, 0, 0, 0, PM_NOREMOVE);
++                PeekMessageW(&mut msg, ptr::null_mut(), 0, 0, PM_NOREMOVE);
              }
  
 -            // Update window style
@@ -11045,7 +12574,7 @@ index 228c6f0..68e7893 100644
                  f.set(
                      WindowFlags::MARKER_EXCLUSIVE_FULLSCREEN,
                      matches!(fullscreen, Some(Fullscreen::Exclusive(_))),
-@@ -788,59 +830,11 @@ impl Window {
+@@ -788,70 +848,22 @@ impl Window {
                  );
              });
  
@@ -11104,11 +12633,85 @@ index 228c6f0..68e7893 100644
 -                        }
 -                    }
 -                },
-+                InvalidateRgn(window, 0, false.into());
++                InvalidateRgn(window, ptr::null_mut(), false.into());
              }
          });
      }
-@@ -960,7 +954,12 @@ impl Window {
+ 
+     #[inline]
+     pub fn set_decorations(&self, decorations: bool) {
+-        let window = self.window;
++        let window = SendHwnd(self.window);
+         let window_state = Arc::clone(&self.window_state);
+ 
+         self.thread_executor.execute_in_thread(move || {
+-            let _ = &window;
++            let window = window.raw();
+             WindowState::set_window_flags(window_state.lock().unwrap(), window, |f| {
+                 f.set(WindowFlags::MARKER_DECORATIONS, decorations)
+             });
+@@ -866,11 +878,11 @@ impl Window {
+ 
+     #[inline]
+     pub fn set_window_level(&self, level: WindowLevel) {
+-        let window = self.window;
++        let window = SendHwnd(self.window);
+         let window_state = Arc::clone(&self.window_state);
+ 
+         self.thread_executor.execute_in_thread(move || {
+-            let _ = &window;
++            let window = window.raw();
+             WindowState::set_window_flags(window_state.lock().unwrap(), window, |f| {
+                 f.set(WindowFlags::ALWAYS_ON_TOP, level == WindowLevel::AlwaysOnTop);
+                 f.set(WindowFlags::ALWAYS_ON_BOTTOM, level == WindowLevel::AlwaysOnBottom);
+@@ -910,21 +922,21 @@ impl Window {
+ 
+     #[inline]
+     pub fn set_ime_cursor_area(&self, spot: Position, size: Size) {
+-        let window = self.window;
++        let window = SendHwnd(self.window);
+         let state = self.window_state.clone();
+         self.thread_executor.execute_in_thread(move || unsafe {
+             let scale_factor = state.lock().unwrap().scale_factor;
+-            ImeContext::current(window).set_ime_cursor_area(spot, size, scale_factor);
++            ImeContext::current(window.raw()).set_ime_cursor_area(spot, size, scale_factor);
+         });
+     }
+ 
+     #[inline]
+     pub fn set_ime_allowed(&self, allowed: bool) {
+-        let window = self.window;
++        let window = SendHwnd(self.window);
+         let state = self.window_state.clone();
+         self.thread_executor.execute_in_thread(move || unsafe {
+             state.lock().unwrap().ime_allowed = allowed;
+-            ImeContext::set_ime_allowed(window, allowed);
++            ImeContext::set_ime_allowed(window.raw(), allowed);
+         })
+     }
+ 
+@@ -933,9 +945,9 @@ impl Window {
+ 
+     #[inline]
+     pub fn request_user_attention(&self, request_type: Option<UserAttentionType>) {
+-        let window = self.window;
++        let window = SendHwnd(self.window);
+         let active_window_handle = unsafe { GetActiveWindow() };
+-        if window == active_window_handle {
++        if window.raw() == active_window_handle {
+             return;
+         }
+ 
+@@ -949,7 +961,7 @@ impl Window {
+ 
+             let flash_info = FLASHWINFO {
+                 cbSize: mem::size_of::<FLASHWINFO>() as u32,
+-                hwnd: window,
++                hwnd: window.raw(),
+                 dwFlags: flags,
+                 uCount: count,
+                 dwTimeout: 0,
+@@ -960,7 +972,12 @@ impl Window {
  
      #[inline]
      pub fn set_theme(&self, theme: Option<Theme>) {
@@ -11122,7 +12725,21 @@ index 228c6f0..68e7893 100644
      }
  
      #[inline]
-@@ -1246,7 +1245,12 @@ impl InitData<'_> {
+@@ -989,11 +1006,11 @@ impl Window {
+ 
+     #[inline]
+     pub fn set_undecorated_shadow(&self, shadow: bool) {
+-        let window = self.window;
++        let window = SendHwnd(self.window);
+         let window_state = Arc::clone(&self.window_state);
+ 
+         self.thread_executor.execute_in_thread(move || {
+-            let _ = &window;
++            let window = window.raw();
+             WindowState::set_window_flags(window_state.lock().unwrap(), window, |f| {
+                 f.set(WindowFlags::MARKER_UNDECORATED_SHADOW, shadow)
+             });
+@@ -1246,7 +1263,12 @@ impl InitData<'_> {
              unsafe { DeleteObject(region) };
          }
  
@@ -11136,7 +12753,7 @@ index 228c6f0..68e7893 100644
          win.set_window_icon(self.attributes.window_icon.clone());
          win.set_taskbar_icon(self.attributes.platform_specific.taskbar_icon.clone());
  
-@@ -1328,6 +1332,11 @@ unsafe fn init(
+@@ -1328,12 +1350,17 @@ unsafe fn init(
      // Will be changed later using `window.set_enabled_buttons` but we need to set a default here
      // so the diffing later can work.
      window_flags.set(WindowFlags::CLOSABLE, true);
@@ -11148,7 +12765,14 @@ index 228c6f0..68e7893 100644
      window_flags.set(WindowFlags::CLIP_CHILDREN, attributes.platform_specific.clip_children);
  
      let mut fallback_parent = || match attributes.platform_specific.owner {
-@@ -1360,6 +1369,18 @@ unsafe fn init(
+         Some(parent) => {
+             window_flags.set(WindowFlags::POPUP, true);
+-            Some(parent)
++            Some(parent as HWND)
+         },
+         None => {
+             window_flags.set(WindowFlags::ON_TASKBAR, true);
+@@ -1360,6 +1387,18 @@ unsafe fn init(
      let menu = attributes.platform_specific.menu;
      let fullscreen = attributes.fullscreen.clone();
      let maximized = attributes.maximized;
@@ -11167,7 +12791,7 @@ index 228c6f0..68e7893 100644
      let mut initdata = InitData { event_loop, attributes, window_flags, window: None };
  
      let (style, ex_style) = window_flags.to_window_styles();
-@@ -1369,10 +1390,10 @@ unsafe fn init(
+@@ -1369,12 +1408,12 @@ unsafe fn init(
              class_name.as_ptr(),
              title.as_ptr(),
              style,
@@ -11175,14 +12799,44 @@ index 228c6f0..68e7893 100644
 -            CW_USEDEFAULT,
 -            CW_USEDEFAULT,
 -            CW_USEDEFAULT,
+-            parent.unwrap_or(0),
+-            menu.unwrap_or(0),
 +            x,
 +            y,
 +            width,
 +            height,
-             parent.unwrap_or(0),
-             menu.unwrap_or(0),
++            parent.unwrap_or(ptr::null_mut()),
++            menu.map_or(ptr::null_mut(), |m| m as _),
              util::get_instance_handle(),
-@@ -1573,3 +1594,30 @@ unsafe fn force_window_active(handle: HWND) {
+             &mut initdata as *mut _ as *mut _,
+         )
+@@ -1385,7 +1424,7 @@ unsafe fn init(
+         panic::resume_unwind(panic_error)
+     }
+ 
+-    if handle == 0 {
++    if handle.is_null() {
+         return Err(os_error!(io::Error::last_os_error()));
+     }
+ 
+@@ -1414,12 +1453,12 @@ unsafe fn register_window_class(class_name: &[u16]) {
+         cbClsExtra: 0,
+         cbWndExtra: 0,
+         hInstance: util::get_instance_handle(),
+-        hIcon: 0,
+-        hCursor: 0, // must be null in order for cursor state to work properly
+-        hbrBackground: 0,
++        hIcon: ptr::null_mut(),
++        hCursor: ptr::null_mut(), // must be null in order for cursor state to work properly
++        hbrBackground: ptr::null_mut(),
+         lpszMenuName: ptr::null(),
+         lpszClassName: class_name.as_ptr(),
+-        hIconSm: 0,
++        hIconSm: ptr::null_mut(),
+     };
+ 
+     // We ignore errors because registering the same window class twice would trigger
+@@ -1573,3 +1612,30 @@ unsafe fn force_window_active(handle: HWND) {
  
      unsafe { SetForegroundWindow(handle) };
  }
@@ -11214,18 +12868,19 @@ index 228c6f0..68e7893 100644
 +    }
 +}
 diff --git a/src/platform_impl/windows/window_state.rs b/src/platform_impl/windows/window_state.rs
-index 8e24a4f..868f22e 100644
+index 8e24a4f..f8908ba 100644
 --- a/src/platform_impl/windows/window_state.rs
 +++ b/src/platform_impl/windows/window_state.rs
 @@ -4,20 +4,28 @@ use crate::keyboard::ModifiersState;
  use crate::platform_impl::platform::{event_loop, util, Fullscreen, SelectedCursor};
  use crate::window::{Theme, WindowAttributes};
  use bitflags::bitflags;
+-use std::io;
 +use std::cell::RefCell;
- use std::io;
  use std::sync::MutexGuard;
 -use windows_sys::Win32::Foundation::{HWND, RECT};
 -use windows_sys::Win32::Graphics::Gdi::InvalidateRgn;
++use std::{io, ptr};
 +use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 +use windows_sys::Win32::Graphics::Gdi::{InvalidateRgn, MonitorFromRect, MONITOR_DEFAULTTONULL};
 +use windows_sys::Win32::System::Threading::GetCurrentThreadId;
@@ -11327,7 +12982,12 @@ index 8e24a4f..868f22e 100644
              }
          }
  
-@@ -359,28 +392,57 @@ impl WindowFlags {
+@@ -355,32 +388,61 @@ impl WindowFlags {
+                     0,
+                     SWP_ASYNCWINDOWPOS | SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                 );
+-                InvalidateRgn(window, 0, false.into());
++                InvalidateRgn(window, ptr::null_mut(), false.into());
              }
          }
  
@@ -11398,7 +13058,7 @@ index 8e24a4f..868f22e 100644
              let flags = MF_BYCOMMAND
                  | if new.contains(WindowFlags::CLOSABLE) { MF_ENABLED } else { MF_DISABLED };
  
-@@ -389,31 +451,71 @@ impl WindowFlags {
+@@ -389,42 +451,183 @@ impl WindowFlags {
              }
          }
  
@@ -11475,7 +13135,12 @@ index 8e24a4f..868f22e 100644
                  {
                      flags |= SWP_NOACTIVATE;
                  }
-@@ -425,6 +527,107 @@ impl WindowFlags {
+ 
+                 // Refresh the window frame
+-                SetWindowPos(window, 0, 0, 0, 0, 0, flags);
++                SetWindowPos(window, ptr::null_mut(), 0, 0, 0, 0, flags);
+                 SendMessageW(window, event_loop::SET_RETAIN_STATE_ON_SIZE_MSG_ID.get(), 0, 0);
+             }
          }
      }
  
@@ -11504,7 +13169,7 @@ index 8e24a4f..868f22e 100644
 +            };
 +            (hwnd_after, 0)
 +        } else {
-+            (0, SWP_NOZORDER)
++            (ptr::null_mut(), SWP_NOZORDER)
 +        };
 +
 +        let (style, style_ex) = new.to_window_styles();
@@ -11535,7 +13200,7 @@ index 8e24a4f..868f22e 100644
 +                },
 +                FullscreenBounds::Restore(saved) => {
 +                    let monitor_exists =
-+                        MonitorFromRect(&saved.rect, MONITOR_DEFAULTTONULL) != 0;
++                        !MonitorFromRect(&saved.rect, MONITOR_DEFAULTTONULL).is_null();
 +                    if can_restore_rect_directly(
 +                        saved.placement.showCmd,
 +                        saved.rect,
@@ -11583,7 +13248,33 @@ index 8e24a4f..868f22e 100644
      pub fn adjust_rect(self, hwnd: HWND, mut rect: RECT) -> Result<RECT, io::Error> {
          unsafe {
              let mut style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
-@@ -543,3 +746,335 @@ impl CursorFlags {
+@@ -437,7 +640,7 @@ impl WindowFlags {
+             }
+ 
+             util::win_to_err({
+-                let b_menu = GetMenu(hwnd) != 0;
++                let b_menu = !GetMenu(hwnd).is_null();
+                 if let (Some(get_dpi_for_window), Some(adjust_window_rect_ex_for_dpi)) =
+                     (*util::GET_DPI_FOR_WINDOW, *util::ADJUST_WINDOW_RECT_EX_FOR_DPI)
+                 {
+@@ -467,14 +670,14 @@ impl WindowFlags {
+             let (width, height): (u32, u32) = self.adjust_size(hwnd, size).into();
+             SetWindowPos(
+                 hwnd,
+-                0,
++                ptr::null_mut(),
+                 0,
+                 0,
+                 width as _,
+                 height as _,
+                 SWP_ASYNCWINDOWPOS | SWP_NOZORDER | SWP_NOREPOSITION | SWP_NOMOVE | SWP_NOACTIVATE,
+             );
+-            InvalidateRgn(hwnd, 0, false.into());
++            InvalidateRgn(hwnd, ptr::null_mut(), false.into());
+         }
+     }
+ }
+@@ -543,3 +746,340 @@ impl CursorFlags {
          Ok(())
      }
  }
@@ -11678,7 +13369,7 @@ index 8e24a4f..868f22e 100644
 +            return 1;
 +        }
 +    }
-+    unsafe { CallNextHookEx(0, code, wparam, lparam) }
++    unsafe { CallNextHookEx(ptr::null_mut(), code, wparam, lparam) }
 +}
 +
 +struct NoActivateShowGuard {
@@ -11699,7 +13390,12 @@ index 8e24a4f..868f22e 100644
 +        }
 +        NO_ACTIVATE_CBT_TARGETS.with(|targets| targets.borrow_mut().push(window));
 +        let hook = unsafe {
-+            SetWindowsHookExW(WH_CBT, Some(cbt_no_activate_hook), 0, GetCurrentThreadId())
++            SetWindowsHookExW(
++                WH_CBT,
++                Some(cbt_no_activate_hook),
++                ptr::null_mut(),
++                GetCurrentThreadId(),
++            )
 +        };
 +        Self { window, added_no_activate, hook }
 +    }
@@ -11707,7 +13403,7 @@ index 8e24a4f..868f22e 100644
 +
 +impl Drop for NoActivateShowGuard {
 +    fn drop(&mut self) {
-+        if self.hook != 0 {
++        if !self.hook.is_null() {
 +            unsafe {
 +                UnhookWindowsHookEx(self.hook);
 +            }
@@ -11919,482 +13615,3 @@ index 8e24a4f..868f22e 100644
 +        );
 +    }
 +}
-diff --git a/src/platform_impl/web/web_sys/intersection_handle.rs b/src/platform_impl/web/web_sys/intersection_handle.rs
-index 9f63e84cb1..a6fffbf4e2 100644
---- a/src/platform_impl/web/web_sys/intersection_handle.rs
-+++ b/src/platform_impl/web/web_sys/intersection_handle.rs
-@@ -14,7 +14,10 @@ impl IntersectionObserverHandle {
-         F: 'static + FnMut(bool),
-     {
-         let closure = Closure::new(move |entries: Array| {
--            let entry: IntersectionObserverEntry = entries.get(0).unchecked_into();
-+            let Some(last) = entries.length().checked_sub(1) else {
-+                return;
-+            };
-+            let entry: IntersectionObserverEntry = entries.get(last).unchecked_into();
-             callback(entry.is_intersecting());
-         });
-         let observer = IntersectionObserver::new(closure.as_ref().unchecked_ref())
-diff --git a/src/platform/web.rs b/src/platform/web.rs
-index f257ca416b..46c53c9660 100644
---- a/src/platform/web.rs
-+++ b/src/platform/web.rs
-@@ -464,2 +464,14 @@ impl Display for CustomCursorError {
-
- impl Error for CustomCursorError {}
-+
-+/// Disconnects every browser observer (`ResizeObserver`, `IntersectionObserver`),
-+/// `MediaQueryList` listener, DOM event listener, pending `requestAnimationFrame`, and
-+/// scheduled timer owned by winit's web backend.
-+///
-+/// Safe to invoke from a `wasm32` panic hook (without borrowing winit's event-loop or
-+/// canvas `RefCell`s) so tearing down or restarting a module in place leaves no dead
-+/// observers firing back into the old instance.
-+pub fn detach_all_web_listeners() {
-+    #[cfg(web_platform)]
-+    crate::platform_impl::detach_all_web_listeners();
-+}
-diff --git a/src/platform_impl/web/mod.rs b/src/platform_impl/web/mod.rs
-index 969d8bb188..fbbd6e2cc7 100644
---- a/src/platform_impl/web/mod.rs
-+++ b/src/platform_impl/web/mod.rs
-@@ -43,4 +43,8 @@ pub use self::window::{PlatformSpecificWindowAttributes, Window, WindowId};
- pub(crate) use self::keyboard::KeyEventExtra;
- use self::web_sys as backend;
-+
-+pub(crate) fn detach_all_web_listeners() {
-+    backend::detach_all();
-+}
- pub(crate) use crate::icon::NoIcon as PlatformIcon;
- pub(crate) use crate::platform_impl::Fullscreen;
-diff --git a/src/platform_impl/web/web_sys/animation_frame.rs b/src/platform_impl/web/web_sys/animation_frame.rs
-index 17aa8f6808..4666062b96 100644
---- a/src/platform_impl/web/web_sys/animation_frame.rs
-+++ b/src/platform_impl/web/web_sys/animation_frame.rs
-@@ -4,8 +4,11 @@ use wasm_bindgen::closure::Closure;
- use wasm_bindgen::JsCast;
-
-+use super::detach::DetachGuard;
-+
- pub struct AnimationFrameHandler {
-     window: web_sys::Window,
-     closure: Closure<dyn FnMut()>,
-     handle: Rc<Cell<Option<i32>>>,
-+    _detach: DetachGuard,
- }
-
-@@ -17,6 +20,13 @@ impl AnimationFrameHandler {
-             move || handle.set(None)
-         });
-+        let detach_window = window.clone();
-+        let detach_handle = handle.clone();
-+        let _detach = DetachGuard::new(move || {
-+            if let Some(id) = detach_handle.take() {
-+                let _ = detach_window.cancel_animation_frame(id);
-+            }
-+        });
-
--        Self { window, closure, handle }
-+        Self { window, closure, handle, _detach }
-     }
-
-diff --git a/src/platform_impl/web/web_sys/detach.rs b/src/platform_impl/web/web_sys/detach.rs
-new file mode 100644
-index 0000000000..3868e7907e
---- /dev/null
-+++ b/src/platform_impl/web/web_sys/detach.rs
-@@ -0,0 +1,66 @@
-+//! Thread-local detach registry for winit's web backend observers, DOM listeners, media-query
-+//! listeners, animation-frame requests, and scheduled timers.
-+//!
-+//! Allows fatal `wasm32` panic teardown (`winit::platform::web::detach_all_web_listeners`) to
-+//! disconnect every browser callback immediately using cloned JS handles without borrowing
-+//! `Canvas` or `Runner` `RefCell`s that may be held on the panicking call stack.
-+
-+use std::cell::RefCell;
-+
-+struct Entry {
-+    id: u64,
-+    detach: Box<dyn FnOnce()>,
-+}
-+
-+#[derive(Default)]
-+struct Registry {
-+    next_id: u64,
-+    entries: Vec<Entry>,
-+}
-+
-+thread_local! {
-+    static REGISTRY: RefCell<Registry> = RefCell::default();
-+}
-+
-+#[derive(Debug)]
-+pub(crate) struct DetachGuard(u64);
-+
-+impl DetachGuard {
-+    pub(crate) fn new(detach: impl FnOnce() + 'static) -> Self {
-+        let id = REGISTRY.with(|reg| {
-+            let mut reg = reg.borrow_mut();
-+            let id = reg.next_id.wrapping_add(1).max(1);
-+            reg.next_id = id;
-+            reg.entries.push(Entry { id, detach: Box::new(detach) });
-+            id
-+        });
-+        Self(id)
-+    }
-+}
-+
-+impl Drop for DetachGuard {
-+    fn drop(&mut self) {
-+        let id = self.0;
-+        REGISTRY
-+            .try_with(|reg| {
-+                if let Ok(mut reg) = reg.try_borrow_mut() {
-+                    reg.entries.retain(|entry| entry.id != id);
-+                }
-+            })
-+            .ok();
-+    }
-+}
-+
-+/// Disconnects every registered browser observer, DOM event listener, media-query listener,
-+/// animation-frame request, and scheduled timer owned by winit's web backend.
-+pub(crate) fn detach_all() {
-+    let entries = REGISTRY.with(|reg| {
-+        let Ok(mut reg) = reg.try_borrow_mut() else {
-+            return Vec::new();
-+        };
-+        std::mem::take(&mut reg.entries)
-+    });
-+    for entry in entries.into_iter().rev() {
-+        (entry.detach)();
-+    }
-+}
-diff --git a/src/platform_impl/web/web_sys/event_handle.rs b/src/platform_impl/web/web_sys/event_handle.rs
-index 4474af3ca5..dea768cd12 100644
---- a/src/platform_impl/web/web_sys/event_handle.rs
-+++ b/src/platform_impl/web/web_sys/event_handle.rs
-@@ -1,9 +1,13 @@
-+use js_sys::Function;
- use wasm_bindgen::prelude::Closure;
- use wasm_bindgen::JsCast;
- use web_sys::EventTarget;
-
-+use super::detach::DetachGuard;
-+
- pub struct EventListenerHandle<T: ?Sized> {
-     target: EventTarget,
-     event_type: &'static str,
-+    _detach: DetachGuard,
-     listener: Closure<T>,
- }
-@@ -15,8 +19,14 @@ impl<T: ?Sized> EventListenerHandle<T> {
-     {
-         let target = target.into();
-+        let listener_fn: &Function = listener.as_ref().unchecked_ref();
-         target
--            .add_event_listener_with_callback(event_type, listener.as_ref().unchecked_ref())
-+            .add_event_listener_with_callback(event_type, listener_fn)
-             .expect("Failed to add event listener");
--        EventListenerHandle { target, event_type, listener }
-+        let detach_target = target.clone();
-+        let detach_fn = listener_fn.clone();
-+        let _detach = DetachGuard::new(move || {
-+            let _ = detach_target.remove_event_listener_with_callback(event_type, &detach_fn);
-+        });
-+        EventListenerHandle { target, event_type, _detach, listener }
-     }
- }
-diff --git a/src/platform_impl/web/web_sys/intersection_handle.rs b/src/platform_impl/web/web_sys/intersection_handle.rs
-index a6fffbf4e2..405bd809d5 100644
---- a/src/platform_impl/web/web_sys/intersection_handle.rs
-+++ b/src/platform_impl/web/web_sys/intersection_handle.rs
-@@ -4,6 +4,9 @@ use wasm_bindgen::JsCast;
- use web_sys::{Element, IntersectionObserver, IntersectionObserverEntry};
-
-+use super::detach::DetachGuard;
-+
- pub(super) struct IntersectionObserverHandle {
-     observer: IntersectionObserver,
-+    _detach: DetachGuard,
-     _closure: Closure<dyn FnMut(Array)>,
- }
-@@ -25,6 +28,8 @@ impl IntersectionObserverHandle {
-             .expect("Invalid `options`");
-         observer.observe(element);
-+        let detach_observer = observer.clone();
-+        let _detach = DetachGuard::new(move || detach_observer.disconnect());
-
--        Self { observer, _closure: closure }
-+        Self { observer, _detach, _closure: closure }
-     }
- }
-diff --git a/src/platform_impl/web/web_sys/media_query_handle.rs b/src/platform_impl/web/web_sys/media_query_handle.rs
-index 766157a681..960a4410bb 100644
---- a/src/platform_impl/web/web_sys/media_query_handle.rs
-+++ b/src/platform_impl/web/web_sys/media_query_handle.rs
-@@ -1,8 +1,12 @@
-+use js_sys::Function;
- use wasm_bindgen::prelude::Closure;
- use wasm_bindgen::JsCast;
- use web_sys::MediaQueryList;
-
-+use super::detach::DetachGuard;
-+
- pub(super) struct MediaQueryListHandle {
-     mql: MediaQueryList,
-+    _detach: DetachGuard,
-     closure: Closure<dyn FnMut()>,
- }
-@@ -25,8 +29,13 @@ impl MediaQueryListHandle {
-         // `MediaQueryListEvent` instead of cloning the `MediaQueryList`.
-         // Requires Safari v14.
--        mql.add_listener_with_opt_callback(Some(closure.as_ref().unchecked_ref()))
--            .expect("Invalid listener");
-+        let listener_fn: &Function = closure.as_ref().unchecked_ref();
-+        mql.add_listener_with_opt_callback(Some(listener_fn)).expect("Invalid listener");
-+        let detach_mql = mql.clone();
-+        let detach_fn = listener_fn.clone();
-+        let _detach = DetachGuard::new(move || {
-+            let _ = detach_mql.remove_listener_with_opt_callback(Some(&detach_fn));
-+        });
-
--        Self { mql, closure }
-+        Self { mql, _detach, closure }
-     }
-
-diff --git a/src/platform_impl/web/web_sys/mod.rs b/src/platform_impl/web/web_sys/mod.rs
-index 08962b49bc..b69c8bfa50 100644
---- a/src/platform_impl/web/web_sys/mod.rs
-+++ b/src/platform_impl/web/web_sys/mod.rs
-@@ -1,4 +1,5 @@
- mod animation_frame;
- mod canvas;
-+mod detach;
- pub mod event;
- mod event_handle;
-@@ -13,4 +14,5 @@ use std::sync::OnceLock;
-
- pub use self::canvas::{Canvas, Style};
-+pub(crate) use self::detach::detach_all;
- pub use self::event::ButtonsState;
- pub use self::event_handle::EventListenerHandle;
-diff --git a/src/platform_impl/web/web_sys/resize_scaling.rs b/src/platform_impl/web/web_sys/resize_scaling.rs
-index 4d10b3ac01..2380a23f2f 100644
---- a/src/platform_impl/web/web_sys/resize_scaling.rs
-+++ b/src/platform_impl/web/web_sys/resize_scaling.rs
-@@ -12,4 +12,5 @@ use crate::dpi::{LogicalSize, PhysicalSize};
- use super::super::backend;
- use super::canvas::Style;
-+use super::detach::DetachGuard;
- use super::media_query_handle::MediaQueryListHandle;
-
-@@ -56,4 +57,5 @@ struct ResizeScaleInternal {
-     mql: RefCell<MediaQueryListHandle>,
-     observer: ResizeObserver,
-+    _observer_detach: DetachGuard,
-     _observer_closure: Closure<dyn FnMut(Array, ResizeObserver)>,
-     scale_handler: Box<dyn Fn(PhysicalSize<u32>, f64)>,
-@@ -99,4 +101,6 @@ impl ResizeScaleInternal {
-             });
-             let observer = Self::create_observer(&canvas, observer_closure.as_ref());
-+            let detach_observer = observer.clone();
-+            let _observer_detach = DetachGuard::new(move || detach_observer.disconnect());
-
-             Self {
-@@ -107,4 +111,5 @@ impl ResizeScaleInternal {
-                 mql: RefCell::new(mql),
-                 observer,
-+                _observer_detach,
-                 _observer_closure: observer_closure,
-                 scale_handler: Box::new(scale_handler),
-diff --git a/src/platform_impl/web/web_sys/schedule.rs b/src/platform_impl/web/web_sys/schedule.rs
-index eb9706843d..1c1d7870d3 100644
---- a/src/platform_impl/web/web_sys/schedule.rs
-+++ b/src/platform_impl/web/web_sys/schedule.rs
-@@ -11,7 +11,10 @@ use web_sys::{
- use crate::platform::web::{PollStrategy, WaitUntilStrategy};
-
-+use super::detach::DetachGuard;
-+
- #[derive(Debug)]
- pub struct Schedule {
-     _closure: Closure<dyn FnMut()>,
-+    _detach: DetachGuard,
-     inner: Inner,
- }
-@@ -103,5 +106,7 @@ impl Schedule {
-         });
-
--        Schedule { _closure: closure, inner: Inner::Scheduler { controller } }
-+        let detach_controller = controller.clone();
-+        let _detach = DetachGuard::new(move || detach_controller.abort());
-+        Schedule { _closure: closure, _detach, inner: Inner::Scheduler { controller } }
-     }
-
-@@ -115,5 +120,7 @@ impl Schedule {
-             .expect("Failed to request idle callback");
-
--        Schedule { _closure: closure, inner: Inner::IdleCallback { window, handle } }
-+        let detach_window = window.clone();
-+        let _detach = DetachGuard::new(move || detach_window.cancel_idle_callback(handle));
-+        Schedule { _closure: closure, _detach, inner: Inner::IdleCallback { window, handle } }
-     }
-
-@@ -157,6 +164,14 @@ impl Schedule {
-         .expect("Failed to set timeout");
-
-+        let detach_window = window.clone();
-+        let detach_port = port_1.clone();
-+        let _detach = DetachGuard::new(move || {
-+            detach_window.clear_timeout_with_handle(handle);
-+            detach_port.close();
-+            detach_port.set_onmessage(None);
-+        });
-         Schedule {
-             _closure: closure,
-+            _detach,
-             inner: Inner::Timeout {
-                 window,
-@@ -203,5 +218,10 @@ impl Schedule {
-             .expect("`Worker.postMessage()` is not expected to fail");
-
--        Schedule { _closure: closure, inner: Inner::Worker(port_1) }
-+        let detach_port = port_1.clone();
-+        let _detach = DetachGuard::new(move || {
-+            detach_port.close();
-+            detach_port.set_onmessage(None);
-+        });
-+        Schedule { _closure: closure, _detach, inner: Inner::Worker(port_1) }
-     }
- }
-diff --git a/src/platform_impl/web/event_loop/runner.rs b/src/platform_impl/web/event_loop/runner.rs
-index d9ba3d3734..8fd755ebd2 100644
---- a/src/platform_impl/web/event_loop/runner.rs
-+++ b/src/platform_impl/web/event_loop/runner.rs
-@@ -198,6 +198,7 @@ impl Shared {
-
-     pub fn notify_destroy_window(&self, id: WindowId) {
-         self.0.destroy_pending.borrow_mut().push_back(id);
-+        self.send_events::<EventWrapper>(iter::empty());
-     }
-
-     // Set the event callback to use for the event loop runner
-@@ -384,21 +385,14 @@ impl Shared {
-             "visibilitychange",
-             Closure::new(move |_| {
-                 if !runner.0.suspended.get() {
--                    for (id, canvas, _) in &*runner.0.all_canvases.borrow() {
--                        if let Some(canvas) = canvas.upgrade() {
--                            let is_visible = backend::is_visible(runner.document());
--                            // only fire if:
--                            // - not visible and intersects
--                            // - not visible and we don't know if it intersects yet
--                            // - visible and intersects
--                            if let (false, Some(true) | None) | (true, Some(true)) =
--                                (is_visible, canvas.borrow().is_intersecting)
--                            {
--                                runner.send_event(Event::WindowEvent {
--                                    window_id: *id,
--                                    event: WindowEvent::Occluded(!is_visible),
--                                });
--                            }
-+                    let canvases: Vec<_> = runner.0.all_canvases.borrow().iter().map(|(id, c, _)| (*id, c.clone())).collect();
-+                    for (window_id, canvas) in canvases {
-+                        let Some(canvas) = canvas.upgrade() else { continue };
-+                        let is_visible = backend::is_visible(runner.document());
-+                        let fire = matches!((is_visible, canvas.borrow().is_intersecting), (false, Some(true) | None) | (true, Some(true)));
-+                        drop(canvas);
-+                        if fire {
-+                            runner.send_event(Event::WindowEvent { window_id, event: WindowEvent::Occluded(!is_visible) });
-                         }
-                     }
-                 }
-@@ -542,13 +536,16 @@ impl Shared {
-     // Process the destroy-pending windows. This should only be called from
-     // `run_until_cleared`, somewhere between emitting `NewEvents` and `AboutToWait`.
-     fn process_destroy_pending_windows(&self) {
--        while let Some(id) = self.0.destroy_pending.borrow_mut().pop_front() {
--            self.0.all_canvases.borrow_mut().retain(|&(item_id, ..)| item_id != id);
--            self.handle_event(Event::WindowEvent {
--                window_id: id,
--                event: crate::event::WindowEvent::Destroyed,
--            });
-+        loop {
-+            let Some(id) = self.0.destroy_pending.borrow_mut().pop_front() else { break };
-+            let mut removed = Vec::new();
-+            let mut canvases = self.0.all_canvases.borrow_mut();
-+            let mut i = 0;
-+            while i < canvases.len() { if canvases[i].0 == id { removed.push(canvases.swap_remove(i)); } else { i += 1; } }
-+            drop(canvases);
-+            drop(removed);
-             self.0.redraw_pending.borrow_mut().remove(&id);
-+            self.handle_event(Event::WindowEvent { window_id: id, event: crate::event::WindowEvent::Destroyed });
-         }
-     }
-
-@@ -570,8 +567,10 @@ impl Shared {
-                 event: WindowEvent::RedrawRequested,
-             });
-         }
-+        self.process_destroy_pending_windows();
-
-         self.handle_event(Event::AboutToWait);
-+        self.process_destroy_pending_windows();
-
-         self.apply_control_flow();
-         // If the event loop is closed, it has been closed this iteration and now the closing
-diff --git a/src/platform_impl/web/window.rs b/src/platform_impl/web/window.rs
-index 29ca730299..618b2912bc 100644
---- a/src/platform_impl/web/window.rs
-+++ b/src/platform_impl/web/window.rs
-@@ -12,7 +12,7 @@ use super::r#async::Dispatcher;
- use super::{backend, ActiveEventLoop, Fullscreen};
- use web_sys::HtmlCanvasElement;
-
--use std::cell::RefCell;
-+use std::cell::{Cell, RefCell};
- use std::collections::VecDeque;
- use std::rc::Rc;
- use std::sync::Arc;
-@@ -25,7 +25,7 @@ pub struct Inner {
-     id: WindowId,
-     pub window: web_sys::Window,
-     canvas: Rc<RefCell<backend::Canvas>>,
--    destroy_fn: Option<Box<dyn FnOnce()>>,
-+    destroy_fn: Cell<Option<Box<dyn FnOnce()>>>,
- }
-
- impl Window {
-@@ -51,7 +51,7 @@ impl Window {
-         let runner = target.runner.clone();
-         let destroy_fn = Box::new(move || runner.notify_destroy_window(RootWI(id)));
-
--        let inner = Inner { id, window: window.clone(), canvas, destroy_fn: Some(destroy_fn) };
-+        let inner = Inner { id, window: window.clone(), canvas, destroy_fn: Cell::new(Some(destroy_fn)) };
-
-         inner.set_title(&attr.title);
-         inner.set_maximized(attr.maximized);
-@@ -420,8 +420,22 @@ impl Inner {
-     }
- }
-
-+impl Drop for Window {
-+    fn drop(&mut self) {
-+        self.inner.dispatch(|inner| {
-+            if let Ok(mut canvas) = inner.canvas.try_borrow_mut() {
-+                canvas.remove_listeners();
-+            }
-+            if let Some(destroy_fn) = inner.destroy_fn.take() {
-+                destroy_fn();
-+            }
-+        });
-+    }
-+}
-+
- impl Drop for Inner {
-     fn drop(&mut self) {
-+        self.canvas.borrow_mut().remove_listeners();
-         if let Some(destroy_fn) = self.destroy_fn.take() {
-             destroy_fn();
-         }
