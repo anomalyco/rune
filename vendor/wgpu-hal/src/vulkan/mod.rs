@@ -564,6 +564,10 @@ struct DeviceShared {
     /// `dedicated_host_buffer_cap` to stay well below `maxMemoryAllocationCount`.
     dedicated_host_buffers: core::sync::atomic::AtomicU32,
     dedicated_host_buffer_cap: u32,
+    /// Rune: live device-local textures holding a dedicated allocation slot, capped at
+    /// `dedicated_device_image_cap` to stay well below `maxMemoryAllocationCount`.
+    dedicated_device_images: core::sync::atomic::AtomicU32,
+    dedicated_device_image_cap: u32,
 
     /// Because we have cached framebuffers which are not deleted from until
     /// the device is destroyed, if the implementation of vulkan re-uses handles
@@ -852,7 +856,11 @@ impl crate::DynAccelerationStructure for AccelerationStructure {}
 #[derive(Debug)]
 pub enum TextureMemory {
     // shared memory in GPU allocator (owned by wgpu-hal)
-    Allocation(gpu_allocator::vulkan::Allocation),
+    Allocation {
+        allocation: gpu_allocator::vulkan::Allocation,
+        /// Rune: true when this texture reserved a slot in `DeviceShared::dedicated_device_images`.
+        dedicated_slot: bool,
+    },
 
     // dedicated memory (owned by wgpu-hal)
     Dedicated(vk::DeviceMemory),
