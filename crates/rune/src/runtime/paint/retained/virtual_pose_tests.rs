@@ -458,8 +458,13 @@ fn visible_rows_observer_admits_intra_band_pose_and_falls_back_on_band_crossing(
     }
     assert_eq!(rt.state.visible_reports.len(), reports0);
 
+    // Driver-less step fails closed on visible_range crossing, while driver-backed PoseOnly slides cleanly!
     rt.wheel_event(WheelEvent::new(0.0, -10.0).at(80.0, 80.0).precise(true));
-    assert!(rt.core().can_pose_only_frame().is_err());
+    assert!(rt.core().can_pose_only_frame().is_ok());
+    assert_eq!(
+        rt.core_mut().step_retained_pose_only([240, 190], 1, 1),
+        Err(PoseRejectReason::OutsidePaintedCoverage)
+    );
     let _ = rt.frame(1.0 / 120.0);
     assert_eq!(
         rt.state.visible_reports.last(),
@@ -937,8 +942,8 @@ fn scrollport_scoped_virtual_window_cert_survives_sibling_commit_and_catches_chi
     );
     settle_initial(&mut rt);
     arm_bridge_direct(&mut rt, [240, 210]);
-    let armed = *rt.core().paint.present.as_deref().unwrap().armed_pose_layer().expect("armed");
-    let cert0 = armed.virtual_window.expect("VirtualWindowCertificate");
+    let armed = rt.core().paint.present.as_deref().unwrap().armed_pose_layer().expect("armed").clone();
+    let cert0 = armed.virtual_window.clone().expect("VirtualWindowCertificate");
     assert_eq!(rt.core().verify_armed_virtual_window_live(&armed, None), Ok(()));
 
     // 1. Unrelated sibling commit bumps `commit_gen` without altering scrollport, descendants, or
@@ -954,14 +959,14 @@ fn scrollport_scoped_virtual_window_cert_survives_sibling_commit_and_catches_chi
     assert!(rt.present_step_pose_headless([240, 210]).is_ok(), "live PresentBridge must admit subsequent PoseOnly scroll");
 
     // 2. Equal-sized mounted child row edit (same height & row count) MUST invalidate!
-    let armed1 = *rt.core().paint.present.as_deref().unwrap().armed_pose_layer().expect("armed1");
+    let armed1 = rt.core().paint.present.as_deref().unwrap().armed_pose_layer().expect("armed1").clone();
     rt.update(|s, _| s.row0_alt = true);
     let _ = rt.frame(1.0 / 60.0);
     assert_eq!(rt.core().verify_armed_virtual_window_live(&armed1, None), Err(PoseRejectReason::GenerationMismatch));
 
     // 3. Ancestor opacity/clip change wrapping the scrollport MUST invalidate!
     arm_bridge_direct(&mut rt, [240, 210]);
-    let armed2 = *rt.core().paint.present.as_deref().unwrap().armed_pose_layer().expect("armed2");
+    let armed2 = rt.core().paint.present.as_deref().unwrap().armed_pose_layer().expect("armed2").clone();
     rt.update(|s, _| s.wrap_opacity = 0.85);
     let _ = rt.frame(1.0 / 60.0);
     assert_eq!(rt.core().verify_armed_virtual_window_live(&armed2, None), Err(PoseRejectReason::GenerationMismatch));
@@ -970,7 +975,7 @@ fn scrollport_scoped_virtual_window_cert_survives_sibling_commit_and_catches_chi
     rt.update(|s, _| s.wrap_opacity = 1.0);
     let _ = rt.frame(1.0 / 60.0);
     arm_bridge_direct(&mut rt, [240, 210]);
-    let armed3 = *rt.core().paint.present.as_deref().unwrap().armed_pose_layer().expect("armed3");
+    let armed3 = rt.core().paint.present.as_deref().unwrap().armed_pose_layer().expect("armed3").clone();
     rt.update(|s, _| s.rows += 20);
     let _ = rt.frame(1.0 / 60.0);
     assert_eq!(rt.core().verify_armed_virtual_window_live(&armed3, None), Err(PoseRejectReason::GenerationMismatch));

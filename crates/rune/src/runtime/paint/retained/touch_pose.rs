@@ -328,7 +328,7 @@ impl RuntimeCore {
             .present
             .as_deref()
             .filter(|b| b.has_base_stream() && b.contents.len() == 1)
-            .and_then(|b| b.armed_pose_layer().copied())
+            .and_then(|b| b.armed_pose_layer().cloned())
         else {
             return Ok(None);
         };

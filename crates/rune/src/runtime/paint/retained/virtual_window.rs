@@ -11,7 +11,7 @@ use crate::el::virtual_list::VirtualList;
 use crate::present::{
     ArmedPoseLayer, ClipProvenance, OpenRetainedCapture, POSE_MAX_RETAINED_INSTANCES,
     POSE_VIRTUAL_REBASE_LIMIT_PT, PaintedCoverage, PopulatedRange, PoseRejectReason, PresentRect,
-    RetainedLayerId, RetainedLayerSpec, ScrollConfig, VirtualWindowCertificate,
+    RetainedLayerId, RetainedLayerSpec, VirtualWindowCertificate,
 };
 
 /// Synthetic `RetainedLayerId` for an implicitly auto-armed vertical scrollport.
@@ -455,6 +455,26 @@ impl RuntimeCore {
         }
         let tb = painted_coverage.threshold_bounds;
 
+        let mounted_row_bounds: std::sync::Arc<[(f32, f32)]> = {
+            let idx = v.extent_index();
+            let gap = idx.gap();
+            let default_ext = idx.default_extent();
+            let mut sum_ext = if cur.start == 0 {
+                0.0
+            } else {
+                v.prefix(cur.start) - (cur.start as f64) * gap
+            };
+            (cur.start..cur.end)
+                .map(|r| {
+                    let ext = idx.extent_of(r).unwrap_or(default_ext);
+                    let gap_before = (r as f64) * gap;
+                    let top = (pad + sum_ext + gap_before) as f32;
+                    sum_ext += ext;
+                    let bot = (pad + sum_ext + gap_before) as f32;
+                    (top, bot)
+                })
+                .collect()
+        };
         let win_vp = PresentRect::new(0.0, 0.0, self.viewport.0, self.viewport.1);
         let subtree_digest = self.scrollport_scoped_digest(cap.node_index, list_idx);
         let cert = VirtualWindowCertificate {
@@ -491,6 +511,7 @@ impl RuntimeCore {
             offset_max_pt: tb.max_pt,
             offset_min_inclusive: tb.min_inclusive,
             offset_max_inclusive: tb.max_inclusive,
+            mounted_row_bounds,
         };
 
         let vp_size = cap.base_bounds.size();
@@ -516,6 +537,27 @@ impl RuntimeCore {
         &self,
         armed: &ArmedPoseLayer,
         candidate_scroll: Option<(f64, f64)>,
+    ) -> Result<(), PoseRejectReason> {
+        self.verify_armed_virtual_window_live_inner(armed, candidate_scroll, false)
+    }
+
+    /// Like [`Self::verify_armed_virtual_window_live`], permitting a certified in-place
+    /// `on_visible_rows` slide within `mounted_row_bounds` so pre-pose routing and frame gating
+    /// admit row-boundary crossings that [`Self::step_retained_pose_only_with_driver`] will
+    /// deliver synchronously.
+    pub(in crate::runtime) fn verify_armed_virtual_window_live_for_slide(
+        &self,
+        armed: &ArmedPoseLayer,
+        candidate_scroll: Option<(f64, f64)>,
+    ) -> Result<(), PoseRejectReason> {
+        self.verify_armed_virtual_window_live_inner(armed, candidate_scroll, true)
+    }
+
+    fn verify_armed_virtual_window_live_inner(
+        &self,
+        armed: &ArmedPoseLayer,
+        candidate_scroll: Option<(f64, f64)>,
+        allow_visible_slide: bool,
     ) -> Result<(), PoseRejectReason> {
         let (sx, sy) = candidate_scroll.unwrap_or_else(|| {
             self.scroll
@@ -595,10 +637,40 @@ impl RuntimeCore {
         let vp_size = armed.base_bounds.size();
         let snapped_x = f64::from(grid(sx as f32, armed.dpi_scale));
         let snapped_y = f64::from(grid(sy as f32, armed.dpi_scale));
-        if !cert.admits_scroll_offset(sx, sy, vp_size)
-            || !cert.admits_visual_scroll_offset(snapped_x, snapped_y, vp_size)
+        if !cert.admits_scroll_offset_with_slide(sx, sy, vp_size, allow_visible_slide)
+            || !cert.admits_visual_scroll_offset_with_slide(
+                snapped_x,
+                snapped_y,
+                vp_size,
+                allow_visible_slide,
+            )
         {
             return Err(PoseRejectReason::OutsidePaintedCoverage);
+        }
+        let sy_cl = sy.clamp(0.0, cert.scroll_max_y_pt);
+        let lo = cert.list_offset_at(sy_cl);
+        if allow_visible_slide
+            && cert.has_visible_rows_observer
+            && (!cert.preserves_visible_range_at(lo)
+                || !cert.preserves_visible_range_at(
+                    cert.list_offset_at(snapped_y.clamp(0.0, cert.scroll_max_y_pt)),
+                ))
+        {
+            let sy32 = sy_cl as f32;
+            let snap32 = snapped_y.clamp(0.0, cert.scroll_max_y_pt) as f32;
+            let Some((s, e)) = cert.visible_range_at(sy32) else {
+                return Err(PoseRejectReason::OutsidePaintedCoverage);
+            };
+            if !cert.can_slide_visible_range_at(sy32)
+                || cert.visible_range_at(snap32) != Some((s, e))
+                || v.visible_range(lo, false) != (s..e)
+                || !list_node
+                    .handlers
+                    .get()
+                    .is_some_and(|h| h.on_visible_rows.is_some())
+            {
+                return Err(PoseRejectReason::OutsidePaintedCoverage);
+            }
         }
 
         if !matches!(self.eligible_virtual_list_for_viewport(vi), Ok(Some((idx, _))) if idx == list_idx)
@@ -608,12 +680,12 @@ impl RuntimeCore {
 
         #[cfg(debug_assertions)]
         {
-            let (lo, lp) = v.at(sy.clamp(0.0, cert.scroll_max_y_pt), false);
+            let (lo, lp) = v.at(sy_cl, false);
             debug_assert!(
                 !lp && !v.needs_window(lo, false) && !v.viewport_uncovered(lo, false),
                 "VirtualWindowCertificate admitted unsafe list_offset={lo} at sy={sy}"
             );
-            if cert.has_visible_rows_observer {
+            if cert.has_visible_rows_observer && !allow_visible_slide {
                 debug_assert_eq!(
                     v.visible_range(lo, false),
                     cert.observed_visible_start..cert.observed_visible_end,

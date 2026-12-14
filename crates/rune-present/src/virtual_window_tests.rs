@@ -1,6 +1,8 @@
 //! Unit tests for [`VirtualWindowCertificate`] `O(1)` admission, remount-edge bounds,
 //! `on_visible_rows` boundary preservation, and presenter `BeginPose` / re-arm validation.
 
+use std::sync::Arc;
+
 use rune_motion::{NodeId, Vec2};
 
 use crate::content::{LayerContentKey, RetainedLayerContent, RetainedLayerSpec};
@@ -57,6 +59,9 @@ fn sample_cert() -> VirtualWindowCertificate {
         offset_max_pt: f64::INFINITY,
         offset_min_inclusive: true,
         offset_max_inclusive: true,
+        mounted_row_bounds: (90..115)
+            .map(|r| ((r as f32) * 30.0, ((r + 1) as f32) * 30.0))
+            .collect::<Arc<[(f32, f32)]>>(),
     }
 }
 
@@ -79,7 +84,7 @@ fn certificate_enforces_both_painted_interval_and_remount_edge_bounds() {
 
     // Conversely, if glyph/leaf culling shrank `painted_interval.max_y` to `3,165.0` (tighter than
     // `3,037.5 + 150 = 3,187.5`), `3,020.0` MUST reject even though `!needs_window` holds!
-    let mut tighter_paint = cert;
+    let mut tighter_paint = cert.clone();
     tighter_paint.painted_interval = PopulatedRange::vertical(2_700.0, 3_165.0);
     assert!(tighter_paint.admits_scroll_offset(0.0, 3_014.0, vp_size));
     assert!(!tighter_paint.admits_scroll_offset(0.0, 3_020.0, vp_size));
@@ -99,6 +104,9 @@ fn certificate_with_header_offset_and_visible_rows_observer_stops_at_row_boundar
     let mut cert = sample_cert();
     cert.mounted_start = 0;
     cert.mounted_end = 10;
+    cert.mounted_row_bounds = (0..10)
+        .map(|r| ((r as f32) * 80.0, ((r + 1) as f32) * 80.0))
+        .collect::<Arc<[(f32, f32)]>>();
     cert.list_top_pt = 50.0;
     cert.mounted_start_end_pt = 0.0;
     cert.mounted_end_start_pt = 800.0;
@@ -144,7 +152,7 @@ fn begin_pose_and_bridge_rearm_gate_virtual_window_certificate_cleanly() {
             0,
             false,
         ),
-        virtual_window: Some(cert),
+        virtual_window: Some(cert.clone()),
         scroll_chrome: None,
         atlas_epoch: 1,
         binding_epoch: 1,
@@ -156,7 +164,7 @@ fn begin_pose_and_bridge_rearm_gate_virtual_window_certificate_cleanly() {
     let mut state = PoseFastPathState::Full;
     let mut tel = PoseTelemetry::default();
     assert_eq!(
-        step_pose_fast_path(&mut state, PoseFastPathEvent::Arm(armed), &mut tel),
+        step_pose_fast_path(&mut state, PoseFastPathEvent::Arm(armed.clone()), &mut tel),
         PoseFastPathEffect::None
     );
 
@@ -260,7 +268,7 @@ fn begin_pose_and_bridge_rearm_gate_virtual_window_certificate_cleanly() {
         overlay_local_rects: Vec::new(),
         glyph_pages_mask: 0,
         painted_coverage: armed.painted_coverage,
-        virtual_window: Some(cert),
+        virtual_window: Some(cert.clone()),
         scroll_chrome: None,
         content_hash: 1,
     };
@@ -595,4 +603,168 @@ fn composite_straddling_rounded_inner_layer_and_offset_fade_wrap_slice_once_with
             ..
         }
     ));
+}
+
+#[test]
+fn visible_range_at_and_slide_observed_visible_cover_overscan_and_fail_closed() {
+    let mut cert = sample_cert();
+    cert.has_visible_rows_observer = true;
+    cert.observed_visible_start = 100;
+    cert.observed_visible_end = 105;
+    cert.visible_offset_min_pt = 3_000.0;
+    cert.visible_offset_max_excl_pt = 3_030.0;
+    cert.visible_bottom_min_excl_pt = 3_120.0;
+    cert.visible_bottom_max_incl_pt = 3_150.0;
+    let vp_size = Vec2::new(200.0, 150.0);
+
+    // Mounted rows 90..115 (30pt each -> [2700, 3450]); safe window is [2962.5, 3037.5].
+    assert_eq!(cert.visible_range_at(3_000.0), Some((100, 105)));
+    assert_eq!(cert.visible_range_at(3_035.0), Some((101, 107)));
+    assert_eq!(cert.visible_range_at(2_965.0), Some((98, 104)));
+    assert!(cert.can_slide_visible_range_at(3_035.0));
+    assert!(cert.can_slide_visible_range_at(2_965.0));
+    assert!(!cert.preserves_visible_range_at(3_035.0));
+    assert!(cert.admits_scroll_offset_with_slide(0.0, 3_035.0, vp_size, true));
+    assert!(!cert.admits_scroll_offset_with_slide(0.0, 3_035.0, vp_size, false));
+
+    // Slide to (101, 107) in O(1): strict admission now succeeds at 3_035.0 and stays bounded.
+    assert!(cert.slide_observed_visible(101, 107));
+    assert_eq!((cert.observed_visible_start, cert.observed_visible_end), (101, 107));
+    assert!(cert.preserves_visible_range_at(3_035.0));
+    assert!(cert.admits_scroll_offset(0.0, 3_035.0, vp_size));
+    assert!(!cert.preserves_visible_range_at(3_000.0));
+
+    // Fail-closed: needs_window_at (2_962.0 / 3_038.0), viewport_uncovered_at (2_650.0),
+    // OutsidePaintedCoverage, rebase limit, and threshold observer crossings.
+    assert_eq!(cert.visible_range_at(2_962.0), None);
+    assert_eq!(cert.visible_range_at(3_038.0), None);
+    assert_eq!(cert.visible_range_at(2_650.0), None);
+    assert_eq!(cert.visible_range_at(POSE_VIRTUAL_REBASE_LIMIT_PT as f32), None);
+    assert!(!cert.can_slide_visible_range_at(2_962.0));
+    assert!(!cert.can_slide_visible_range_at(3_038.0));
+
+    let mut tighter = cert.clone();
+    tighter.painted_interval = PopulatedRange::vertical(2_700.0, 3_170.0);
+    assert_eq!(tighter.visible_range_at(3_035.0), None);
+    assert!(!tighter.can_slide_visible_range_at(3_035.0));
+
+    let mut bounded = cert.clone();
+    bounded.offset_max_pt = 3_020.0;
+    bounded.offset_max_inclusive = false;
+    assert_eq!(bounded.visible_range_at(3_035.0), Some((101, 107)));
+    assert!(!bounded.can_slide_visible_range_at(3_035.0));
+
+    // Never widens beyond [mounted_start, mounted_end) or missing table.
+    assert!(!cert.slide_observed_visible(89, 105));
+    assert!(!cert.slide_observed_visible(101, 116));
+    assert!(!cert.slide_observed_visible(108, 105));
+    assert_eq!((cert.observed_visible_start, cert.observed_visible_end), (101, 107));
+
+    let mut no_bounds = cert.clone();
+    no_bounds.mounted_row_bounds = Arc::from([]);
+    assert_eq!(no_bounds.visible_range_at(3_035.0), None);
+    assert!(!no_bounds.can_slide_visible_range_at(3_035.0));
+    assert!(!no_bounds.slide_observed_visible(100, 105));
+}
+
+#[test]
+fn arm_attempt_state_machine_deferred_allows_same_rev_while_failed_suppresses_until_advance() {
+    use crate::bridge::{ArmAttemptEvent, ArmAttemptState, PresentBridge, step_arm_attempt};
+    use rune_core::time::Instant;
+
+    // 1. Pure state machine transitions.
+    let mut st = ArmAttemptState::default();
+    assert_eq!(st, ArmAttemptState::Untried);
+    step_arm_attempt(&mut st, ArmAttemptEvent::Deferred { rev: 5 });
+    assert_eq!(st, ArmAttemptState::Deferred { rev: 5 });
+    step_arm_attempt(&mut st, ArmAttemptEvent::Armed { rev: 5 });
+    assert_eq!(st, ArmAttemptState::Armed { rev: 5 });
+    step_arm_attempt(&mut st, ArmAttemptEvent::Reset);
+    assert_eq!(st, ArmAttemptState::Untried);
+    step_arm_attempt(&mut st, ArmAttemptEvent::Failed { rev: 5 });
+    assert_eq!(st, ArmAttemptState::Failed { rev: 5 });
+    step_arm_attempt(&mut st, ArmAttemptEvent::Failed { rev: 0 });
+    assert_eq!(st, ArmAttemptState::Untried);
+
+    // 2. PresentBridge integration: Deferred never blocks same base_stream_rev, while Failed
+    //    suppresses retries until base_stream_rev advances.
+    let vp = PresentRect::new(0.0, 0.0, 320.0, 240.0);
+    let mut bridge = PresentBridge::new(vp, 1.0, true, false, Instant::now());
+    let content = RetainedLayerContent {
+        key: LayerContentKey(1),
+        layer_id: RetainedLayerId(7),
+        root_node: NodeId(7),
+        base_bounds: PresentRect::new(0.0, 0.0, 200.0, 150.0),
+        base_clip: PresentRect::new(0.0, 0.0, 200.0, 150.0),
+        base_scroll_offset: Vec2::ZERO,
+        dpi_scale: 1.0,
+        instances: Arc::new(Vec::new()),
+        marks: None,
+        z_slot: 0,
+        surface_slot: 0,
+        hit_slot: 0,
+        wheel_slot: 0,
+        help_slot: 0,
+        drop_slot: 0,
+        overlay_slot: 0,
+        overlay_occluders: Vec::new(),
+        occluders_overflowed: false,
+        targets: Vec::new(),
+        wheel_targets: Vec::new(),
+        help_targets: Vec::new(),
+        overlay_local_rects: Vec::new(),
+        glyph_pages_mask: 0,
+        painted_coverage: PaintedCoverage::default(),
+        virtual_window: None,
+        scroll_chrome: None,
+        content_hash: 1,
+    };
+    let spec = RetainedLayerSpec::new(RetainedLayerId(7))
+        .with_scroll(ScrollConfig::vertical(PopulatedRange::vertical(0.0, 1_000.0), 0.0));
+    let commit_rev = |b: &mut PresentBridge, hash: u64| {
+        let mut c = content.clone();
+        c.content_hash = hash;
+        b.frame_captures.push(crate::bridge::CapturedLayer::Eligible {
+            spec: Box::new(spec.clone()),
+            content: Box::new(c),
+        });
+        let frame = b.commit_captures(vp, 1.0, 0.0).expect("frame");
+        let (mut inst, mut marks, mut ov) = (Vec::new(), Vec::new(), Vec::new());
+        b.save_base_and_composite(
+            &frame,
+            &mut inst,
+            &mut marks,
+            &mut ov,
+            false,
+            core::iter::empty(),
+            core::iter::empty(),
+            core::iter::empty(),
+        );
+    };
+
+    assert!(bridge.already_attempted_arm_for_current_rev(), "rev 0 cannot arm yet");
+    commit_rev(&mut bridge, 1);
+    let rev1 = bridge.base_stream_rev();
+    assert!(rev1 > 0);
+    assert!(!bridge.already_attempted_arm_for_current_rev());
+
+    // Transient deferral at rev1 must NOT block a subsequent settled attempt at rev1.
+    bridge.note_arm_deferred_for_current_rev();
+    assert_eq!(bridge.arm_attempt_state(), ArmAttemptState::Deferred { rev: rev1 });
+    assert!(!bridge.already_attempted_arm_for_current_rev());
+
+    // Structural failure at rev1 suppresses retry at rev1, then clears once rev advances.
+    bridge.note_arm_failed_for_current_rev();
+    assert_eq!(bridge.arm_attempt_state(), ArmAttemptState::Failed { rev: rev1 });
+    assert!(bridge.already_attempted_arm_for_current_rev());
+
+    commit_rev(&mut bridge, 2);
+    let rev2 = bridge.base_stream_rev();
+    assert!(rev2 > rev1);
+    assert!(!bridge.already_attempted_arm_for_current_rev());
+
+    // Armed at rev2 suppresses duplicate arming at rev2.
+    bridge.mark_arm_attempted_for_current_rev();
+    assert_eq!(bridge.arm_attempt_state(), ArmAttemptState::Armed { rev: rev2 });
+    assert!(bridge.already_attempted_arm_for_current_rev());
 }

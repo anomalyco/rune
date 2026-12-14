@@ -17,6 +17,50 @@ mod chrome;
 mod plan;
 mod unpainted;
 
+/// Explicit state machine tracking GPU pose-arming attempts against
+/// [`PresentBridge::base_stream_rev`].
+///
+/// `Deferred { rev }` never blocks a subsequent settled arming attempt at the same
+/// `base_stream_rev`, whereas `Failed { rev }` and `Armed { rev }` suppress redundant retries
+/// on an unchanged static stream until `base_stream_rev` advances or the pose layer disarms.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ArmAttemptState {
+    #[default]
+    Untried,
+    Deferred {
+        rev: u64,
+    },
+    Failed {
+        rev: u64,
+    },
+    Armed {
+        rev: u64,
+    },
+}
+
+/// Events driving [`step_arm_attempt`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArmAttemptEvent {
+    Armed { rev: u64 },
+    Deferred { rev: u64 },
+    Failed { rev: u64 },
+    Reset,
+}
+
+/// Pure transition function for [`ArmAttemptState`].
+#[inline]
+pub fn step_arm_attempt(state: &mut ArmAttemptState, event: ArmAttemptEvent) {
+    *state = match event {
+        ArmAttemptEvent::Armed { rev } if rev > 0 => ArmAttemptState::Armed { rev },
+        ArmAttemptEvent::Deferred { rev } if rev > 0 => ArmAttemptState::Deferred { rev },
+        ArmAttemptEvent::Failed { rev } if rev > 0 => ArmAttemptState::Failed { rev },
+        ArmAttemptEvent::Armed { .. }
+        | ArmAttemptEvent::Deferred { .. }
+        | ArmAttemptEvent::Failed { .. }
+        | ArmAttemptEvent::Reset => ArmAttemptState::Untried,
+    };
+}
+
 /// Explicit bounded lazy/same-gesture arming request state machine on [`PresentBridge`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum LazyPoseArmRequest {
@@ -83,10 +127,36 @@ impl PresentBridge {
         self.base_stream_rev
     }
 
-    /// Returns `true` when host arming was already attempted for the current `base_stream_rev`.
+    /// Current explicit arm-attempt state for [`Self::base_stream_rev`].
+    #[inline]
+    pub fn arm_attempt_state(&self) -> ArmAttemptState {
+        self.arm_attempt
+    }
+
+    /// Returns `true` when host arming already succeeded or structurally failed for the current
+    /// `base_stream_rev`. Transient [`ArmAttemptState::Deferred`] never blocks a subsequent
+    /// settled attempt at the same revision.
     #[inline]
     pub fn already_attempted_arm_for_current_rev(&self) -> bool {
-        self.base_stream_rev == 0 || self.last_arm_attempted_rev == self.base_stream_rev
+        if self.base_stream_rev == 0 {
+            return true;
+        }
+        match self.arm_attempt {
+            ArmAttemptState::Armed { rev } | ArmAttemptState::Failed { rev } => {
+                rev == self.base_stream_rev
+            }
+            ArmAttemptState::Untried | ArmAttemptState::Deferred { .. } => false,
+        }
+    }
+
+    /// Slides the armed layer's certified [`VirtualWindowCertificate`] `observed_visible_*` range
+    /// and `O(1)` bounds in-place after a verified read-only `on_visible_rows` callback.
+    #[inline]
+    pub fn slide_armed_visible_rows(&mut self, first_vis: usize, end_vis: usize) -> bool {
+        self.pose_state
+            .armed_mut()
+            .and_then(|armed| armed.virtual_window.as_mut())
+            .is_some_and(|cert| cert.slide_observed_visible(first_vis, end_vis))
     }
 
     /// Consecutive arm-then-reject cycles in the current gesture that delivered zero `PoseOnly`
@@ -159,7 +229,7 @@ impl PresentBridge {
         if self.pose_state.armed_or_pending().is_none()
             && self.consecutive_zero_pose_arms() < Self::MAX_ZERO_YIELD_REARMS
         {
-            self.last_arm_attempted_rev = 0;
+            step_arm_attempt(&mut self.arm_attempt, ArmAttemptEvent::Reset);
         }
     }
 
@@ -231,16 +301,38 @@ impl PresentBridge {
     /// Records that host arming succeeded/staged for the current `base_stream_rev`.
     #[inline]
     pub fn mark_arm_attempted_for_current_rev(&mut self) {
-        self.last_arm_attempted_rev = self.base_stream_rev;
+        step_arm_attempt(
+            &mut self.arm_attempt,
+            ArmAttemptEvent::Armed {
+                rev: self.base_stream_rev,
+            },
+        );
         self.lazy_pose_arm = LazyPoseArmRequest::Idle;
     }
 
-    /// Records that `plan_arm_single_layer` deferred arming on the current `base_stream_rev`
-    /// (e.g. while budgeted virtual overscan fill is still in flight) without dropping the
-    /// bounded same-gesture re-arm request for subsequent refill commits.
+    /// Records that `plan_arm_single_layer` deferred arming transiently on the current
+    /// `base_stream_rev` without blocking a subsequent settled attempt at the same revision or
+    /// dropping the bounded same-gesture re-arm request.
     #[inline]
     pub fn note_arm_deferred_for_current_rev(&mut self) {
-        self.last_arm_attempted_rev = self.base_stream_rev;
+        step_arm_attempt(
+            &mut self.arm_attempt,
+            ArmAttemptEvent::Deferred {
+                rev: self.base_stream_rev,
+            },
+        );
+    }
+
+    /// Records that host arming structurally failed on the current `base_stream_rev`, preventing
+    /// redundant retries on an unchanged ineligible stream until `base_stream_rev` advances.
+    #[inline]
+    pub fn note_arm_failed_for_current_rev(&mut self) {
+        step_arm_attempt(
+            &mut self.arm_attempt,
+            ArmAttemptEvent::Failed {
+                rev: self.base_stream_rev,
+            },
+        );
     }
 
     /// Consumes whether a completed pose-only scroll burst needs a trailing hover refresh.
@@ -577,9 +669,9 @@ impl PresentBridge {
             self.pose_arm_yield = PoseArmYield::Healthy;
         }
         if was_armed_or_pending && under_cap {
-            self.last_arm_attempted_rev = 0;
+            step_arm_attempt(&mut self.arm_attempt, ArmAttemptEvent::Reset);
         }
-        if let PoseFastPathState::PosePending { plan, .. } = self.pose_state {
+        if let Some(plan) = self.pose_state.pending_plan() {
             let _ = self.mark_discarded(plan.encoded_frame_id);
             self.retire_gpu_frame(plan.encoded_frame_id);
         }

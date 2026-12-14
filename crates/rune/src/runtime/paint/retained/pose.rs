@@ -48,7 +48,7 @@ impl RuntimeCore {
             .map_or((f64::from(new_offset.x), f64::from(new_offset.y)), |s| {
                 (s.x.offset, s.offset)
             });
-        let Some(armed) = bridge.armed_pose_layer().copied() else {
+        let Some(armed) = bridge.armed_pose_layer().cloned() else {
             if !bridge.contents.iter().any(|c| c.root_node == viewport_id)
                 && !self.node_declares_retained_layer(viewport_id)
             {
@@ -83,7 +83,7 @@ impl RuntimeCore {
             return Err(PoseRejectReason::ScrollChainHandoff);
         }
 
-        if let Err(reason) = self.verify_armed_virtual_window_live(&armed, Some(scroll_f64)) {
+        if let Err(reason) = self.verify_armed_virtual_window_live_for_slide(&armed, Some(scroll_f64)) {
             let coverage = reason == PoseRejectReason::OutsidePaintedCoverage;
             self.invalidate_pose_on_route(
                 reason,
@@ -194,7 +194,7 @@ impl RuntimeCore {
         moved: bool,
         no_structural_mutation: bool,
     ) -> bool {
-        if let Some(armed) = self.paint.present.as_deref().and_then(PresentBridge::armed_pose_layer).copied() {
+        if let Some(armed) = self.paint.present.as_deref().and_then(PresentBridge::armed_pose_layer).cloned() {
             if !no_structural_mutation {
                 let rearm = armed.root_node == viewport_id && !self.needs_commit();
                 let reason = if rearm {
@@ -206,7 +206,7 @@ impl RuntimeCore {
                 return false;
             }
             if armed.root_node == viewport_id {
-                let Some(cert) = armed.virtual_window else {
+                let Some(cert) = &armed.virtual_window else {
                     self.invalidate_pose_on_route(PoseRejectReason::UnsupportedSubtree, Some(new_offset), Vec2::ZERO, false);
                     return false;
                 };
@@ -419,7 +419,7 @@ impl RuntimeCore {
             return Err(PoseRejectReason::NoArmedLayer);
         }
         if let Some(armed) = bridge.armed_pose_layer() {
-            self.verify_armed_virtual_window_live(armed, None)?;
+            self.verify_armed_virtual_window_live_for_slide(armed, None)?;
         }
         let capture_blocks = if self.touch_pan_active() {
             self.pointer.has_non_pan_capture()
@@ -516,6 +516,17 @@ impl RuntimeCore {
         atlas_epoch: u64,
         binding_epoch: u64,
     ) -> Result<PosePlan, PoseRejectReason> {
+        self.step_retained_pose_only_inner(None, explicit_dt_s, target_size_px, atlas_epoch, binding_epoch)
+    }
+
+    pub(super) fn step_retained_pose_only_inner(
+        &mut self,
+        app: Option<&mut dyn crate::runtime::AppDriver>,
+        explicit_dt_s: Option<f64>,
+        target_size_px: [u32; 2],
+        atlas_epoch: u64,
+        binding_epoch: u64,
+    ) -> Result<PosePlan, PoseRejectReason> {
         if !self.captured_drawn_rects_unsubscribed() {
             if let Some(bridge) = self.paint.present.as_deref_mut() {
                 bridge.clear_lazy_pose_arm();
@@ -536,27 +547,15 @@ impl RuntimeCore {
         } else {
             None
         };
-        if let Some(armed) = self
-            .paint
-            .present
-            .as_deref()
-            .and_then(PresentBridge::armed_pose_layer)
-            .copied()
+        if let Some(drv) = app
+            && let Err(reason) = self.try_slide_armed_visible_rows_for_pose(drv)
+        {
+            return Err(self.finish_pose_slide_reject(wheel_step, reason));
+        }
+        if let Some(armed) = self.paint.present.as_deref().and_then(PresentBridge::armed_pose_layer).cloned()
             && let Err(reason) = self.verify_armed_virtual_window_live(&armed, None)
         {
-            if let Some(ws) = wheel_step {
-                self.rollback_wheel_ease_pose(ws.rollback, reason, true, true);
-                return Err(reason);
-            }
-            if let Some(bridge) = self.paint.present.as_deref_mut() {
-                if reason == PoseRejectReason::OutsidePaintedCoverage {
-                    bridge.request_same_gesture_rearm();
-                } else {
-                    bridge.clear_lazy_pose_arm();
-                }
-                let _ = bridge.invalidate_pose(reason, None, Vec2::ZERO);
-            }
-            return Err(reason);
+            return Err(self.finish_pose_slide_reject(wheel_step, reason));
         }
         let vp = PresentRect::new(0.0, 0.0, self.viewport.0, self.viewport.1);
         let scale = self.env.scale;

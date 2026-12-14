@@ -75,7 +75,7 @@ impl RuntimeCore {
         let cur_offset = Vec2::new(sx as f32, sy as f32);
         let aim_offset = Vec2::new(sx as f32, aim_y as f32);
 
-        let Some(armed) = bridge.armed_pose_layer().copied() else {
+        let Some(armed) = bridge.armed_pose_layer().cloned() else {
             if !bridge.contents.iter().any(|c| c.root_node == viewport_id)
                 && !self.node_declares_retained_layer(viewport_id)
             {
@@ -121,7 +121,7 @@ impl RuntimeCore {
             return false;
         }
 
-        if let Err(reason) = self.verify_armed_virtual_window_live(&armed, Some((sx, sy))) {
+        if let Err(reason) = self.verify_armed_virtual_window_live_for_slide(&armed, Some((sx, sy))) {
             let coverage = reason == PoseRejectReason::OutsidePaintedCoverage;
             self.invalidate_pose_on_wheel(reason, coverage.then_some(cur_offset), coverage);
             return false;
@@ -439,7 +439,7 @@ impl RuntimeCore {
         let pins = stick && curve.ends_at_end() && next_y == st.max;
         let lands = curve.done() || pins;
 
-        self.verify_armed_virtual_window_live(armed, Some((st.x.offset, next_y)))?;
+        self.verify_armed_virtual_window_live_for_slide(armed, Some((st.x.offset, next_y)))?;
         let next_vec = Vec2::new(st.x.offset as f32, next_y as f32);
         if !armed
             .painted_coverage
@@ -482,7 +482,7 @@ impl RuntimeCore {
             .present
             .as_deref()
             .filter(|b| b.has_base_stream() && b.contents.len() == 1)
-            .and_then(|b| b.armed_pose_layer().copied())
+            .and_then(|b| b.armed_pose_layer().cloned())
         else {
             return Ok(None);
         };
@@ -674,6 +674,7 @@ impl RuntimeCore {
         comp_or_srgb: bool,
     ) {
         let active_runtime_glide = self.wheel_ease_pose_active() || self.touch_coast_animating();
+        let wheel_gesture = self.wheel_gesture_active();
         let continuous_blocker = self.has_continuous_pose_blocker();
         let transient_paced_loop_wake = !continuous_blocker
             && !other_input
@@ -681,11 +682,10 @@ impl RuntimeCore {
             && !comp_or_srgb
             && matches!(runtime_pose, Err(PoseRejectReason::UnrelatedDirtyOrCommit))
             && self.is_transient_paced_loop_wake_tick();
-        let Some(bridge) = self.paint.present.as_deref_mut() else {
-            return;
-        };
+        let Some(bridge) = self.paint.present.as_deref_mut() else { return };
         let can_take_pose = bridge.can_take_pose_only_frame();
-        if !can_take_pose && !wheel_only && !active_runtime_glide {
+        let was_armed = matches!(bridge.pose_state(), crate::present::PoseFastPathState::Armed(_));
+        if !can_take_pose && !wheel_only && !active_runtime_glide && !(was_armed && wheel_gesture) {
             return;
         }
         let reason = match runtime_pose {
@@ -704,11 +704,8 @@ impl RuntimeCore {
             // Already counted during wheel dispatch by `route_wheel_*` / `note_wheel_rejected_for_pose`.
             return;
         }
-        let was_armed = matches!(
-            bridge.pose_state(),
-            crate::present::PoseFastPathState::Armed(_)
-        );
-        let active_wheel_gesture = active_runtime_glide || wheel_only || can_take_pose;
+        let active_wheel_gesture =
+            active_runtime_glide || wheel_only || can_take_pose || wheel_gesture;
         match classify_pose_gate_rejection(PoseGateRejectInput {
             reason,
             was_armed,
@@ -797,3 +794,5 @@ fn classify_pose_gate_rejection(input: PoseGateRejectInput) -> PoseGateRejectAct
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod visible_slide_tests;
