@@ -243,7 +243,7 @@ impl CacheEntries {
 pub struct ImageCache {
     pub(crate) entries: Arc<Mutex<CacheEntries>>,
     waker: rune_core::Waker,
-    #[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
+    #[cfg(all(any(test, feature = "test-hooks"), not(all(target_arch = "wasm32", target_os = "unknown"))))]
     test_gpu_epoch: u64,
 }
 impl ImageCache {
@@ -251,14 +251,14 @@ impl ImageCache {
         Self {
             entries: Arc::new(Mutex::new(CacheEntries::new())),
             waker,
-            #[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
+            #[cfg(all(any(test, feature = "test-hooks"), not(all(target_arch = "wasm32", target_os = "unknown"))))]
             test_gpu_epoch: crate::gpu_upload::test_scope::current_thread_epoch(),
         }
     }
 
     fn new_state(&self, id: ImageId, pixels: Pixels, reload: Option<ReloadSpec>) -> Arc<State> {
         let state = State::new_with_reload_and_waker(id, pixels, reload, Some(self.waker.clone()));
-        #[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
+        #[cfg(all(any(test, feature = "test-hooks"), not(all(target_arch = "wasm32", target_os = "unknown"))))]
         let state = state.with_test_gpu_epoch(self.test_gpu_epoch);
         Arc::new(state)
     }

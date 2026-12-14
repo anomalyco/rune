@@ -16,25 +16,32 @@ mod payload;
 
 pub use dispatch::{GpuImageUploader, register_gpu_uploader, unregister_gpu_uploader};
 pub(crate) use dispatch::{
-    dispatch_gpu_tail_level_for_pixels, dispatch_gpu_upload, dispatch_gpu_upload_for_pixels,
-    has_live_uploader, on_budget_cleared, publish_budget_tails_on_decode,
-    schedule_tail_publish_or_defer, start_budget_heads_after_decode,
+    BudgetTailPublish, dispatch_gpu_tail_level_for_pixels, dispatch_gpu_upload,
+    dispatch_gpu_upload_for_pixels, has_live_uploader, on_budget_cleared,
+    publish_budget_tails_on_decode, schedule_tail_publish_or_defer,
+    start_budget_heads_after_decode,
 };
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-pub(crate) use dispatch::{defer_pre_device_tail, has_any_live_uploader, run_publish_tail_job};
+pub(crate) use dispatch::{defer_pre_device_tail, defer_rejected_tail, run_publish_tail_job};
+#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), not(any(test, feature = "test-hooks"))))]
+pub(crate) use dispatch::has_any_live_uploader;
+#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), any(test, feature = "test-hooks")))]
+pub(crate) use dispatch::has_any_live_uploader_for_epoch;
+#[cfg(any(test, feature = "test-hooks"))]
+pub use dispatch::set_allowed_gpu_uploaders_for_test;
 pub use payload::GpuUploadPayload;
 
 use crate::{BlockFormat, ColorGamut, TailPageMeta};
 
-/// Lock-free test-scope isolation for `rune-image` unit tests that mutate the process-global
-/// GPU residency budget or register mock GPU uploaders.
+/// Lock-free test-scope isolation for tests that mutate the process-global
+/// GPU residency budget or register GPU uploaders.
 ///
 /// Only budget/uploader tests acquire `GLOBAL_GPU_TEST_LOCK` via `enter()`, which publishes a
 /// unique non-zero epoch. Non-budget tests never acquire any lock: their `ImageCache` / `State` /
 /// `ImageAtlas` instances stamp `epoch = 0`, so they never observe another parallel test's global
 /// GPU budget or mock uploader and cannot deadlock even if a test leaks an `ImageCache`.
-#[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
-pub(crate) mod test_scope {
+#[cfg(all(any(test, feature = "test-hooks"), not(all(target_arch = "wasm32", target_os = "unknown"))))]
+pub mod test_scope {
     use std::cell::Cell;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Mutex, MutexGuard};
@@ -47,12 +54,12 @@ pub(crate) mod test_scope {
         static OWNED_EPOCH: Cell<u64> = const { Cell::new(0) };
     }
 
-    pub(crate) struct ScopeGuard {
+    pub struct ScopeGuard {
         prev_thread_epoch: u64,
         _lock: MutexGuard<'static, ()>,
     }
 
-    pub(crate) fn enter() -> ScopeGuard {
+    pub fn enter() -> ScopeGuard {
         let lock = GLOBAL_GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let epoch = NEXT_EPOCH.fetch_add(1, Ordering::Relaxed);
         ACTIVE_EPOCH.store(epoch, Ordering::Release);
@@ -64,7 +71,13 @@ pub(crate) mod test_scope {
         fn drop(&mut self) {
             OWNED_EPOCH.with(|c| c.set(self.prev_thread_epoch));
             ACTIVE_EPOCH.store(0, Ordering::Release);
+            super::dispatch::on_test_scope_exit();
         }
+    }
+
+    #[inline]
+    pub fn active_epoch() -> u64 {
+        ACTIVE_EPOCH.load(Ordering::Acquire)
     }
 
     #[inline]
@@ -72,6 +85,7 @@ pub(crate) mod test_scope {
         OWNED_EPOCH.with(Cell::get)
     }
 
+    #[cfg(test)]
     #[inline]
     pub(crate) fn is_epoch_active(epoch: u64) -> bool {
         epoch != 0 && ACTIVE_EPOCH.load(Ordering::Acquire) == epoch

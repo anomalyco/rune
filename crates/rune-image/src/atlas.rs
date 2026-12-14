@@ -188,19 +188,19 @@ pub struct ImageAtlas {
     /// Number of times `place_at_inner` acquired `pixels.inner.frame`.
     #[cfg(test)]
     pub(crate) frame_locks: u64,
-    #[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
+    #[cfg(all(any(test, feature = "test-hooks"), not(all(target_arch = "wasm32", target_os = "unknown"))))]
     pub(super) test_gpu_epoch: u64,
 }
 
 impl ImageAtlas {
     #[inline]
     pub(crate) fn gpu_budget_active(&self) -> bool {
-        #[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
+        #[cfg(all(any(test, feature = "test-hooks"), not(all(target_arch = "wasm32", target_os = "unknown"))))]
         {
-            crate::residency::gpu_budget_active()
-                && crate::gpu_upload::test_scope::is_epoch_active(self.test_gpu_epoch)
+            let ae = crate::gpu_upload::test_scope::active_epoch();
+            crate::residency::gpu_budget_active() && (ae == 0 || self.test_gpu_epoch == ae)
         }
-        #[cfg(not(all(test, not(all(target_arch = "wasm32", target_os = "unknown")))))]
+        #[cfg(not(all(any(test, feature = "test-hooks"), not(all(target_arch = "wasm32", target_os = "unknown")))))]
         {
             crate::residency::gpu_budget_active()
         }

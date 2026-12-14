@@ -556,6 +556,7 @@ impl Renderer {
                         (e[2] + grow).min(l.frame[2] + grow + rx + dsl),
                         (e[3] + grow).min(l.frame[3] + grow + ry + dst),
                     ];
+                    let pad = super::plan::BUCKET as f32;
                     if clamped[2] > clamped[0]
                         && clamped[3] > clamped[1]
                         && grow == 0.0
@@ -565,10 +566,10 @@ impl Renderer {
                         && dst == 0.0
                         && dsr == 0.0
                         && dsb == 0.0
-                        && e[0] >= 0.0
-                        && e[1] >= 0.0
-                        && e[2] <= viewport.0 as f32
-                        && e[3] <= viewport.1 as f32
+                        && e[0] >= -pad
+                        && e[1] >= -pad
+                        && e[2] <= viewport.0 as f32 + pad
+                        && e[3] <= viewport.1 as f32 + pad
                     {
                         e
                     } else {

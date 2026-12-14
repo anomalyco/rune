@@ -533,9 +533,9 @@ impl Renderer {
             && atlas.has_pending_fills()
             && self.fill_atlas(device, queue, &staging, atlas);
         self.sync_atlas_page_epochs(atlas, &pre_pages);
-        // Sample and persist `atlas.clock()` strictly AFTER uploads and fills complete because
-        // `rows_uploaded()` can evict overlapping `GpuMask` entries mid-frame.
-        let atlas_clock_after = atlas.clock();
+        // Sample `atlas.global_clock()` strictly AFTER uploads/fills complete so real evictions
+        // trip `atlas_evicted` while pure overflow-page appends keep existing glyph pages intact.
+        let atlas_clock_after = atlas.global_clock();
         let atlas_evicted = atlas_clock_after != prev_atlas_clock;
         if atlas_evicted {
             self.uploads.atlas_clock = atlas_clock_after;

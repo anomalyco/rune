@@ -465,16 +465,26 @@ mod gpu_tests {
         assert!(renderer.layers.descriptor_writes() >= w_after_cancel + 2, "canceled unflushed frame must not suppress next frame's upload");
         assert_eq!(px_green, expected_a_green);
 
-        // Sub-case B: Dropped unsubmitted encoder (`Staging::lost()` increments).
+        // Sub-case B: Dropped unsubmitted encoder (`Staging::lost()` increments on staged uploads;
+        // unified-memory direct writes advance `Staging::stats().direct` instead).
+        let stats_before = renderer.uploads.staging(&gpu.device, &gpu.queue).stats();
         renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &scene_b, size);
         let mut enc_dropped = gpu.device.create_command_encoder(&Default::default());
         renderer.draw(&mut enc_dropped, &target.view, [0.0; 4]);
+        let stats_after = renderer.uploads.staging(&gpu.device, &gpu.queue).stats();
         let lost_before = renderer.uploads.staging(&gpu.device, &gpu.queue).lost();
         drop(enc_dropped);
-        assert!(
-            renderer.uploads.staging(&gpu.device, &gpu.queue).lost() > lost_before,
-            "dropped unsubmitted encoder must increment staging.lost()"
-        );
+        if stats_after.flushes > stats_before.flushes {
+            assert!(
+                renderer.uploads.staging(&gpu.device, &gpu.queue).lost() > lost_before,
+                "dropped unsubmitted encoder must increment staging.lost()"
+            );
+        } else {
+            assert!(
+                stats_after.direct > stats_before.direct,
+                "direct upload path must advance staging.stats().direct"
+            );
+        }
         let w_after_drop = renderer.layers.descriptor_writes();
         let px_b = render_and_poll(&gpu, &mut renderer, &mut atlas, &target, &scene_b, size);
         assert!(renderer.layers.descriptor_writes() >= w_after_drop + 2, "dropped encoder must force descriptor resend");

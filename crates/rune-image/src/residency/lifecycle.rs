@@ -515,18 +515,18 @@ pub(crate) fn migrate_scope(old_scope: u64, new_scope: u64) {
         return;
     }
     let mut actions = Vec::new();
+    let mut to_promote = Vec::new();
     {
         let mut c = coordinator().lock().unwrap_or_else(|e| e.into_inner());
-        let old_keys: Vec<HeadKey> = c
-            .heads
-            .keys()
-            .copied()
-            .filter(|k| k.scope == old_scope)
-            .collect();
+        let old_keys: Vec<HeadKey> = c.heads.keys().copied().filter(|k| k.scope == old_scope).collect();
         for old_key in old_keys {
             let Some(old_rec) = c.remove_head_rec(&old_key, false) else { continue };
             let new_key = HeadKey { scope: new_scope, source_id: old_key.source_id };
             if c.heads.contains_key(&new_key) {
+                let old_active = old_rec.state == HeadState::Resident
+                    || !old_rec.drawn_this_frame.is_empty()
+                    || !old_rec.shown_last_frame.is_empty();
+                let protect_shown = !old_rec.shown_last_frame.is_empty();
                 let merged_touch = c.heads[&new_key].last_touch.max(old_rec.last_touch);
                 let cur_state = c.heads[&new_key].state;
                 c.set_head_state(new_key, cur_state, Some(merged_touch));
@@ -534,41 +534,70 @@ pub(crate) fn migrate_scope(old_scope: u64, new_scope: u64) {
                     c.note_drawn(new_key, aid);
                 }
                 for aid in old_rec.pinned_for_submit.0 {
-                    if let Some(existing) = c.heads.get_mut(&new_key)
-                        && existing.pinned_for_submit.insert(aid)
-                    {
+                    if let Some(ex) = c.heads.get_mut(&new_key) && ex.pinned_for_submit.insert(aid) {
                         c.atlas_pinned.entry(aid).or_default().push(new_key);
                     }
                 }
                 for aid in old_rec.shown_last_frame.0 {
-                    if let Some(existing) = c.heads.get_mut(&new_key)
-                        && existing.shown_last_frame.insert(aid)
-                    {
+                    if let Some(ex) = c.heads.get_mut(&new_key) && ex.shown_last_frame.insert(aid) {
                         c.atlas_shown.entry(aid).or_default().push(new_key);
                     }
                 }
-                if let Some(existing) = c.heads.get_mut(&new_key) {
-                    if existing.control.is_none() && old_rec.control.is_some() {
-                        existing.control = old_rec.control;
-                        existing.supports_purgeable = old_rec.supports_purgeable;
+                if let Some(ex) = c.heads.get_mut(&new_key) {
+                    if ex.control.is_none() && old_rec.control.is_some() {
+                        ex.control = old_rec.control;
+                        ex.supports_purgeable = old_rec.supports_purgeable;
                     } else if let Some(ctrl) = old_rec.control {
                         actions.push(DeferredAction::Release(ctrl));
                     }
+                    if cur_state == HeadState::Volatile && old_active {
+                        to_promote.push((new_key, ex.generation, ex.alloc_id, ex.control.clone(), protect_shown));
+                    }
                 }
             } else {
-                for &aid in &old_rec.drawn_this_frame.0 {
-                    c.atlas_drawn.entry(aid).or_default().push(new_key);
-                }
-                for &aid in &old_rec.pinned_for_submit.0 {
-                    c.atlas_pinned.entry(aid).or_default().push(new_key);
-                }
-                for &aid in &old_rec.shown_last_frame.0 {
-                    c.atlas_shown.entry(aid).or_default().push(new_key);
-                }
+                for &aid in &old_rec.drawn_this_frame.0 { c.atlas_drawn.entry(aid).or_default().push(new_key); }
+                for &aid in &old_rec.pinned_for_submit.0 { c.atlas_pinned.entry(aid).or_default().push(new_key); }
+                for &aid in &old_rec.shown_last_frame.0 { c.atlas_shown.entry(aid).or_default().push(new_key); }
                 c.insert_head_rec(new_key, old_rec);
             }
         }
+        if to_promote.is_empty() {
+            let _excess = c.enforce_locked(None, &mut actions);
+        }
+    }
+    if !to_promote.is_empty() {
+        let checked: Vec<_> = to_promote
+            .into_iter()
+            .map(|(k, g, a, ctrl, prot)| (k, g, a, ctrl.as_ref().is_none_or(|h| h.make_non_volatile()), ctrl, prot))
+            .collect();
+        let mut c = coordinator().lock().unwrap_or_else(|e| e.into_inner());
+        let mut protected = Vec::new();
+        for (key, generation, alloc_id, intact, ctrl, protect_shown) in checked {
+            let matches = c.heads.get(&key).is_some_and(|r| {
+                r.generation == generation
+                    && r.alloc_id == alloc_id
+                    && match (&r.control, &ctrl) {
+                        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                        (None, None) => true,
+                        _ => false,
+                    }
+            });
+            if !matches { continue; }
+            if intact {
+                if c.heads.get(&key).is_some_and(|r| r.state == HeadState::Volatile) {
+                    let touch = c.next_clock();
+                    c.set_head_state(key, HeadState::Resident, Some(touch));
+                    if protect_shown { protected.push(key); }
+                }
+            } else if let Some(rec) = c.remove_head_rec(&key, true)
+                && let Some(old_ctrl) = rec.control.or(ctrl)
+            {
+                actions.push(DeferredAction::Release(old_ctrl));
+            }
+        }
+        for &k in &protected { if let Some(r) = c.heads.get_mut(&k) { r.drawn_this_frame.insert(u64::MAX); } }
         let _excess = c.enforce_locked(None, &mut actions);
+        for &k in &protected { if let Some(r) = c.heads.get_mut(&k) { r.drawn_this_frame.remove(u64::MAX); } }
     }
     run_actions(actions);
 }
@@ -761,5 +790,6 @@ pub fn reset_residency_for_test() {
         }
     }
     run_actions(actions);
+    crate::gpu_upload::set_allowed_gpu_uploaders_for_test(None);
     crate::gpu_upload::on_budget_cleared();
 }

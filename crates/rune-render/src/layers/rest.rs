@@ -496,7 +496,7 @@ impl Renderer {
             self.layers.drop_shadow.release_targets();
             self.layers.blur_atlas.release_targets();
             self.layers.release_blur_pool();
-            if rune_image::gpu_budget_active() {
+            if images.is_gpu_budget_active() {
                 let _ = self.reset_drawn_frame_buffers_for_give_back();
                 self.prune_images(images);
             } else {

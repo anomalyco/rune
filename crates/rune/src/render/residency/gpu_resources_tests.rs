@@ -224,6 +224,7 @@ fn renderer_gpu_resource_usage_tracks_creation_growth_retention_and_release() {
         let mut root = el()
             .size(200.0, 200.0)
             .fill(Color { r: 0.1, g: 0.2, b: 0.3, a: 1.0 })
+            .pixels(&s.img)
             .child(text("GPU resource kind breakdown 0123456789"));
         if s.show_cached {
             root = root.child(
@@ -233,7 +234,7 @@ fn renderer_gpu_resource_usage_tracks_creation_growth_retention_and_release() {
                     .opacity(0.95)
                     .key("cached-box")
                     .cache()
-                    .child(el().size(64.0, 64.0).pixels(&s.img)),
+                    .child(el().size(64.0, 40.0).fill(Color::WHITE)),
             );
         }
         if s.show_transient {
@@ -242,6 +243,7 @@ fn renderer_gpu_resource_usage_tracks_creation_growth_retention_and_release() {
                     .size(80.0, 80.0)
                     .fill(Color { r: 0.2, g: 0.8, b: 0.3, a: 1.0 })
                     .opacity(0.5)
+                    .rotate(0.05)
                     .blur(4.0)
                     .child(el().size(40.0, 40.0).fill(Color::WHITE)),
             );
