@@ -302,25 +302,41 @@ fn physical_key_input_with_modifier_routes_standalone_modifier_and_alt_graph_ove
     rt.pointer_up(x, y);
     rt.frame(0.0);
 
+    let recorded_keys = |events: &[PhysicalInput]| -> Vec<(PhysicalKeyCode, bool, Mods, bool)> {
+        events
+            .iter()
+            .map(|ev| match ev {
+                PhysicalInput::Key { key, pressed, mods, repeat, .. } => {
+                    (*key, *pressed, *mods, *repeat)
+                }
+                other => panic!("expected PhysicalInput::Key, got {other:?}"),
+            })
+            .collect()
+    };
+
     // Physical AltRight with layout-level Modifier::AltGraph override (key: None).
-    let alt_down = key_ev(PhysicalKeyCode::AltRight, true, Mods::default());
-    let alt_up = key_ev(PhysicalKeyCode::AltRight, false, Mods::default());
     assert!(rt.physical_key_input_with_modifier(
-        alt_down.clone(),
+        key_ev(PhysicalKeyCode::AltRight, true, Mods::default()),
         None,
         None,
         Some(Modifier::AltGraph),
     ));
     rt.frame(0.0);
     assert!(rt.physical_key_input_with_modifier(
-        alt_up.clone(),
+        key_ev(PhysicalKeyCode::AltRight, false, Mods::default()),
         None,
         None,
         Some(Modifier::AltGraph),
     ));
     rt.frame(0.0);
 
-    assert_eq!(rt.state.physical, [alt_down, alt_up]);
+    assert_eq!(
+        recorded_keys(&rt.state.physical),
+        [
+            (PhysicalKeyCode::AltRight, true, Mods::default(), false),
+            (PhysicalKeyCode::AltRight, false, Mods::default(), false),
+        ]
+    );
     assert_eq!(
         rt.state.keys,
         [
@@ -348,14 +364,28 @@ fn physical_key_input_with_modifier_routes_standalone_modifier_and_alt_graph_ove
     rt.state.physical.clear();
     rt.state.keys.clear();
     let shift = Mods { shift: true, ..Mods::default() };
-    let shift_down = key_ev(PhysicalKeyCode::ShiftLeft, true, Mods::default());
-    let shift_up = key_ev(PhysicalKeyCode::ShiftLeft, false, shift);
-    assert!(rt.physical_key_input_with_modifier(shift_down.clone(), None, None, None));
+    assert!(rt.physical_key_input_with_modifier(
+        key_ev(PhysicalKeyCode::ShiftLeft, true, Mods::default()),
+        None,
+        None,
+        None,
+    ));
     rt.frame(0.0);
-    assert!(rt.physical_key_input_with_modifier(shift_up.clone(), None, None, None));
+    assert!(rt.physical_key_input_with_modifier(
+        key_ev(PhysicalKeyCode::ShiftLeft, false, shift),
+        None,
+        None,
+        None,
+    ));
     rt.frame(0.0);
 
-    assert_eq!(rt.state.physical, [shift_down, shift_up]);
+    assert_eq!(
+        recorded_keys(&rt.state.physical),
+        [
+            (PhysicalKeyCode::ShiftLeft, true, Mods::default(), false),
+            (PhysicalKeyCode::ShiftLeft, false, shift, false),
+        ]
+    );
     assert_eq!(
         rt.state.keys,
         [
