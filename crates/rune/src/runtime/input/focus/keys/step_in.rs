@@ -65,7 +65,9 @@ impl RuntimeCore {
     /// committed tree (after `refresh_modal_index` and `sync_modals`). Returns `true` when focus
     /// callbacks dirtied app state so `commit` can reflect it in the same frame.
     pub(in crate::runtime) fn sync_focus_step(&mut self, app: &mut dyn AppDriver) -> bool {
-        let Some((scope_key, backward, ring, lost_from)) = self.kbd.pending_focus_step.take() else {
+        let Some((scope_key, backward, ring, lost_from, lost_layer)) =
+            self.kbd.pending_focus_step.take()
+        else {
             return false;
         };
         let Some(scope) = self.resolve_focus_step_scope(&scope_key, lost_from.as_deref()) else {
@@ -103,9 +105,12 @@ impl RuntimeCore {
         }
 
         let trap_modal = self.modal_tab_scope();
-        let layer_scope = self
-            .active_key_layer()
-            .filter(|&l| self.focus_inside_layer(l));
+        let layer_scope = self.active_key_layer().filter(|&l| {
+            self.focus_inside_layer(l)
+                || lost_layer
+                    .as_deref()
+                    .is_some_and(|lp| self.tree.nodes[l].path == lp)
+        });
         let tab_ctx = crate::runtime::selectable::caret_browse::TabFilterCtx {
             trap_modal_path: trap_modal.map(|m| self.tree.nodes[m].path.to_string()),
             layer_scope_path: layer_scope.map(|l| self.tree.nodes[l].path.to_string()),
@@ -126,9 +131,14 @@ impl RuntimeCore {
                     && layer_scope.is_none_or(|l| path_inside(&self.tree.nodes, h, l))
             })
         {
+            let before_is_input = self.tree.nodes[fi].input.is_some();
             match self.caret_row_tab(app, backward, &tab_ctx, &mut step_tx) {
                 FocusKeyOutcome::Handled | FocusKeyOutcome::FocusExited => {
-                    let dirty = !step_tx.local_only && !step_tx.live_only;
+                    let after_is_input = self
+                        .focused_index()
+                        .is_some_and(|ni| self.tree.nodes[ni].input.is_some());
+                    let dirty = (!step_tx.local_only && !step_tx.live_only)
+                        || (before_is_input || after_is_input);
                     self.finish_focus_tx(app, &mut step_tx);
                     return dirty;
                 }
@@ -191,6 +201,15 @@ impl RuntimeCore {
             order[next]
         };
 
+        let prev_is_input = self
+            .focused_index()
+            .is_some_and(|fi| self.tree.nodes[fi].input.is_some())
+            || self
+                .kbd
+                .focus
+                .path()
+                .is_some_and(|p| self.commit.virtual_inputs.contains_key(p));
+        let target_is_input = self.tree.nodes[target].input.is_some();
         let cb_changed = if let Some(host) = self.caret_row_stops_host_of(target).filter(|&h| {
             h != scope
                 && path_inside(&self.tree.nodes, h, scope)
@@ -202,14 +221,14 @@ impl RuntimeCore {
             self.kbd
                 .native_view_focus
                 .set_next_entry_dir(crate::native_view::focus::FocusDir::from_back(backward));
-            self.focus_and_reveal_inner(
+            let (changed, cb) = self.focus_and_reveal_inner(
                 app,
                 target,
                 ring,
                 link_focus::LinkFocusEntry::Enter { backward },
                 &mut step_tx,
-            )
-            .1
+            );
+            cb || (changed && (prev_is_input || target_is_input))
         };
         self.finish_focus_tx(app, &mut step_tx);
         cb_changed

@@ -259,12 +259,27 @@ impl RuntimeCore {
     ) -> crate::runtime::input::focus::FocusKeyOutcome {
         use crate::runtime::input::focus::FocusKeyOutcome;
         let Some(host) = self.live(host_path) else { return FocusKeyOutcome::Handled };
-        // If nested inside an outer `caret_row_stops` host, continue stepping inside the outer one
-        // from `host`'s own position as an inner control.
-        if let Some(outer) = self.tree.nodes[host].parent().and_then(|p| self.caret_row_stops_host_of(p)) {
+        let clamped = ctx.clamp_scope_path.is_some();
+        let clamp_scope = ctx.clamp_scope_path.as_deref().and_then(|p| self.live(p));
+        let outer_allowed = |outer: usize| {
+            (!clamped
+                || clamp_scope.is_some_and(|s| {
+                    outer != s && crate::runtime::input::focus::path_inside(&self.tree.nodes, outer, s)
+                }))
+                && ctx.layer_scope_path.as_deref().is_none_or(|lp| {
+                    self.live(lp)
+                        .is_some_and(|l| crate::runtime::input::focus::path_inside(&self.tree.nodes, outer, l))
+                })
+        };
+        // If nested inside an outer `caret_row_stops` host that stays within the active scope/layer,
+        // continue stepping inside the outer one from `host`'s own position as an inner control.
+        if let Some(outer) = self.tree.nodes[host]
+            .parent()
+            .and_then(|p| self.caret_row_stops_host_of(p))
+            .filter(|&o| outer_allowed(o))
+        {
             return self.step_from_inner_control(app, outer, host, back, ctx, tx);
         }
-        let clamped = ctx.clamp_scope_path.is_some();
         let exit_at_boundary = !clamped && self.tab_ctx_exits_host(ctx);
         let no_wrap = clamped || exit_at_boundary;
         let order = self.filtered_tab_order(ctx);
@@ -414,8 +429,16 @@ impl RuntimeCore {
         let Some(focused) = self.focused_index() else { return FocusKeyOutcome::Ignored };
         let Some(host) = self.caret_row_stops_host_of(focused) else { return FocusKeyOutcome::Ignored };
         if let Some(lp) = ctx.layer_scope_path.as_deref()
-            && let Some(layer) = self.live(lp)
-            && !crate::runtime::input::focus::path_inside(&self.tree.nodes, host, layer)
+            && self.live(lp).is_none_or(|layer| {
+                !crate::runtime::input::focus::path_inside(&self.tree.nodes, host, layer)
+            })
+        {
+            return FocusKeyOutcome::Ignored;
+        }
+        if let Some(sp) = ctx.clamp_scope_path.as_deref()
+            && self.live(sp).is_none_or(|scope| {
+                host == scope || !crate::runtime::input::focus::path_inside(&self.tree.nodes, host, scope)
+            })
         {
             return FocusKeyOutcome::Ignored;
         }

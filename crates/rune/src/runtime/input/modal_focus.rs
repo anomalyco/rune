@@ -282,7 +282,8 @@ impl RuntimeCore {
                     cb_dirty |= self.modal_step(app, ModalEvent::FocusOutside { path: path.to_string() });
                 }
             } else if !scoped {
-                if !self.focused_index().is_some_and(|j| self.allowed(j)) {
+                let defer_step = self.kbd.pending_focus_step.is_some() && self.focused_index().is_none();
+                if !defer_step && !self.focused_index().is_some_and(|j| self.allowed(j)) {
                     cb_dirty |= self.modal_step(app, ModalEvent::FocusOutside { path: path.to_string() });
                 }
             } else {
@@ -290,7 +291,8 @@ impl RuntimeCore {
                 // but rescue focus if it is on an inert node or if a focused control inside this
                 // modal unmounted during the commit.
                 let focused_disallowed = self.focused_index().is_some_and(|j| !self.allowed(j));
-                let lost_inside = self.focused_index().is_none()
+                let lost_inside = self.kbd.pending_focus_step.is_none()
+                    && self.focused_index().is_none()
                     && self.kbd.focus_before_commit.as_deref().is_some_and(|p| {
                         p.strip_prefix(path.as_str()).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
                     });

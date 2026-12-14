@@ -504,10 +504,12 @@ impl RuntimeCore {
         {
             order.retain(|&i| path_inside(&self.tree.nodes, i, layer));
         }
-        if let Some(sp) = ctx.clamp_scope_path.as_deref()
-            && let Some(scope) = self.live(sp)
-        {
-            order.retain(|&i| i != scope && path_inside(&self.tree.nodes, i, scope));
+        if let Some(sp) = ctx.clamp_scope_path.as_deref() {
+            if let Some(scope) = self.live(sp) {
+                order.retain(|&i| i != scope && path_inside(&self.tree.nodes, i, scope));
+            } else {
+                order.clear();
+            }
         }
         if !self.kbd.tab_visits_all() && !ctx.option_tab {
             order.retain(|&i| self.tab_mode_admits(i, ctx.option_tab));

@@ -526,3 +526,309 @@ fn respects_modal_and_key_layer_and_inline_links_and_never_emits_focus_exit() {
         std::mem::size_of::<Tx>()
     );
 }
+
+// ---------------------------------------------------------------------------
+// Regression tests for modal scope isolation, same-commit disablement in a
+// key_layer, nested caret_row_stops clamping, virtual caret commits, and
+// immediate TextEdit::focused view updates.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn background_scope_blocked_by_modal_does_not_step_inside_modal() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        col()
+            .key("root")
+            .size(360.0, 260.0)
+            .child(
+                col()
+                    .key("bg-scope")
+                    .size(200.0, 100.0)
+                    .child(ctrl("bg1", "button"))
+                    .child(ctrl("bg2", "button")),
+            )
+            .child(
+                col()
+                    .key("dlg")
+                    .role("dialog")
+                    .size(220.0, 120.0)
+                    .modal(false, |_: &mut ()| {})
+                    .child(ctrl("m1", "button"))
+                    .child(ctrl("m2", "button")),
+            )
+    }
+
+    let mut rt = Runtime::new((), view, (360.0, 260.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert_eq!(focused_key(&rt).as_deref(), Some("m1"));
+
+    // Requesting step inside a scope occluded behind the active modal must fail closed and
+    // leave modal focus untouched (never advance m1 -> m2).
+    rt.update(|_, tx| tx.focus_next_in("bg-scope", true));
+    rt.frame(0.0);
+    assert_eq!(
+        focused_key(&rt).as_deref(),
+        Some("m1"),
+        "focus_next_in targeting a background scope behind a modal must not advance focus inside the modal"
+    );
+
+    rt.update(|_, tx| tx.focus_previous_in("bg-scope", true));
+    rt.frame(0.0);
+    assert_eq!(focused_key(&rt).as_deref(), Some("m1"));
+}
+
+#[test]
+fn disabling_last_control_in_key_layer_same_commit_does_not_escape_layer() {
+    struct State {
+        disable_only: bool,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        col()
+            .key("scope")
+            .size(320.0, 220.0)
+            .child(ctrl("outer-before", "button"))
+            .child(
+                col()
+                    .key("layer")
+                    .size(200.0, 80.0)
+                    .key_layer(|_: &mut State, _, _| false)
+                    .child(ctrl("only-in-layer", "button").disabled(s.disable_only)),
+            )
+            .child(ctrl("outer-after", "button"))
+    }
+
+    let mut rt = Runtime::new(State { disable_only: false }, view, (320.0, 220.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    rt.update(|_, tx| tx.focus("only-in-layer", true));
+    rt.frame(0.0);
+    assert_eq!(focused_key(&rt).as_deref(), Some("only-in-layer"));
+
+    // Disable the sole focusable control inside the key_layer in the same commit as focus_next_in
+    // on the enclosing scope: must remain trapped in the key_layer (no escape to outer-after).
+    rt.update(|s, tx| {
+        s.disable_only = true;
+        tx.focus_next_in("scope", true);
+    });
+    rt.frame(0.0);
+    assert_eq!(
+        focused_key(&rt),
+        None,
+        "disabling the last control in a key_layer must not let focus_next_in escape to outer controls"
+    );
+}
+
+#[test]
+fn nested_caret_row_stops_host_clamps_strictly_inside_scope() {
+    fn style() -> TextStyle {
+        TextStyle::new(14.0, 400.0).lh(20.0)
+    }
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        col()
+            .key("outer-doc")
+            .size(340.0, 240.0)
+            .focusable(true)
+            .selection_group(true)
+            .caret_browsing(true)
+            .caret_row_stops(true)
+            .child(
+                row()
+                    .key("outer-r0")
+                    .size(320.0, 28.0)
+                    .child(text("Outer header").key("outer-t0").font(style()).color(Color::WHITE).selectable(true))
+                    .child(ctrl("outer-before", "button")),
+            )
+            .child(
+                col()
+                    .key("inner-scope")
+                    .size(320.0, 120.0)
+                    .child(
+                        col()
+                            .key("inner-doc")
+                            .size(300.0, 96.0)
+                            .focusable(true)
+                            .selection_group(true)
+                            .caret_browsing(true)
+                            .caret_row_stops(true)
+                            .child(
+                                row()
+                                    .key("in-r0")
+                                    .size(300.0, 28.0)
+                                    .child(text("Inner zero").key("in-t0").font(style()).color(Color::WHITE).selectable(true))
+                                    .child(ctrl("in-b0", "button")),
+                            )
+                            .child(
+                                row()
+                                    .key("in-r1")
+                                    .size(300.0, 28.0)
+                                    .child(text("Inner one").key("in-t1").font(style()).color(Color::WHITE).selectable(true)),
+                            ),
+                    ),
+            )
+            .child(
+                row()
+                    .key("outer-r2")
+                    .size(320.0, 28.0)
+                    .child(text("Outer footer").key("outer-t2").font(style()).color(Color::WHITE).selectable(true))
+                    .child(ctrl("outer-after", "button")),
+            )
+    }
+
+    let mut rt = Runtime::new((), view, (340.0, 240.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    // Enter inner-scope forward: inner-doc@in-t0 -> in-b0 -> inner-doc@in-t1 -> clamp!
+    rt.update(|_, tx| tx.focus_next_in("inner-scope", true));
+    rt.frame(0.0);
+    assert_eq!(focused_key(&rt).as_deref(), Some("inner-doc"));
+
+    rt.update(|_, tx| tx.focus_next_in("inner-scope", true));
+    rt.frame(0.0);
+    assert_eq!(focused_key(&rt).as_deref(), Some("in-b0"));
+
+    rt.update(|_, tx| tx.focus_next_in("inner-scope", true));
+    rt.frame(0.0);
+    assert_eq!(focused_key(&rt).as_deref(), Some("inner-doc"));
+
+    // Stepping past inner-doc's final row must clamp inside inner-scope rather than escaping to outer-doc or outer-after.
+    rt.update(|_, tx| tx.focus_next_in("inner-scope", true));
+    rt.frame(0.0);
+    assert_eq!(
+        focused_key(&rt).as_deref(),
+        Some("inner-doc"),
+        "nested caret_row_stops host must clamp inside inner-scope instead of delegating to outer-doc"
+    );
+
+    // Stepping backward past inner-doc's first row must also clamp inside inner-scope.
+    rt.update(|_, tx| tx.focus_previous_in("inner-scope", true));
+    rt.frame(0.0);
+    assert_eq!(focused_key(&rt).as_deref(), Some("in-b0"));
+    rt.update(|_, tx| tx.focus_previous_in("inner-scope", true));
+    rt.frame(0.0);
+    assert_eq!(focused_key(&rt).as_deref(), Some("inner-doc"));
+    rt.update(|_, tx| tx.focus_previous_in("inner-scope", true));
+    rt.frame(0.0);
+    assert_eq!(focused_key(&rt).as_deref(), Some("inner-doc"));
+}
+
+#[test]
+fn scoped_caret_traversal_preserves_mounted_virtual_row_layout() {
+    fn style() -> TextStyle {
+        TextStyle::new(14.0, 400.0).lh(20.0)
+    }
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let list = col()
+            .key("vlist")
+            .w_full()
+            .growth(crate::GrowthSpec::default())
+            .virtual_overscan(0.0, 0.0)
+            .virtual_rows(
+                30,
+                20.0,
+                |_: &(), i| format!("r{i}").into(),
+                |_: &(), i| {
+                    row().w_full().h(20.0).child(
+                        text(format!("row {i:02}"))
+                            .key(format!("t{i}"))
+                            .font(style())
+                            .color(Color::WHITE)
+                            .selectable(true),
+                    )
+                },
+            );
+        col()
+            .key("scope")
+            .size(320.0, 140.0)
+            .child(
+                col()
+                    .key("vp")
+                    .size(300.0, 100.0)
+                    .scroll(ScrollSpec { stick_bottom: false })
+                    .child(
+                        col()
+                            .key("vdoc")
+                            .w_full()
+                            .focusable(true)
+                            .selection_group(true)
+                            .caret_browsing(true)
+                            .caret_row_stops(true)
+                            .child(list),
+                    ),
+            )
+    }
+
+    let mut rt = Runtime::new((), view, (320.0, 140.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    // Step backward from unfocused into the scoped virtual caret host: enters last row (row 29),
+    // which triggers synchronous commit_virtual_scroll inside sync_focus_step.
+    rt.update(|_, tx| tx.focus_previous_in("scope", true));
+    rt.frame(0.0);
+
+    assert_eq!(focused_key(&rt).as_deref(), Some("vdoc"));
+    let caret_key = {
+        let core = rt.core();
+        core.caret_browse_focus_in(&core.tree.nodes)
+            .and_then(|(fi, _, _)| core.tree.nodes[fi].key.clone())
+    };
+    assert_eq!(caret_key.as_deref(), Some("t29"), "backward entry must mount and land on final virtual row");
+    assert_eq!(
+        rt.core().commit.layout.live_count(),
+        rt.core().tree.nodes.len(),
+        "outer finalizer must not clobber the layout installed by the reentrant virtual scroll commit"
+    );
+}
+
+#[test]
+fn stepping_onto_text_input_without_focus_callback_updates_rendered_view_same_commit() {
+    struct Form {
+        field: TextEdit,
+    }
+    fn view(s: &Form, _: &mut Cx<Form>) -> El {
+        let status = if s.field.focused { "field-focused" } else { "field-idle" };
+        col()
+            .key("scope")
+            .size(300.0, 160.0)
+            .child(ctrl("start", "button"))
+            .child(
+                text_input(&s.field, TextStyle::new(14.0, 400.0))
+                    .key("field")
+                    .size(180.0, 28.0)
+                    .on_edit(|f: &mut Form| &mut f.field),
+            )
+            .child(el().key(status).size(80.0, 20.0))
+    }
+
+    let mut rt = Runtime::new(
+        Form { field: TextEdit::new("hello") },
+        view,
+        (300.0, 160.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    rt.update(|_, tx| tx.focus("start", true));
+    rt.frame(0.0);
+    assert_eq!(focused_key(&rt).as_deref(), Some("start"));
+    assert!(rt.elements().iter().any(|e| e.key.as_deref() == Some("field-idle")));
+
+    // Step onto `field` with no `on_focus_change` handler: the model's `TextEdit::focused` flips
+    // true and the follow-up commit in the same frame renders `field-focused` immediately.
+    rt.update(|_, tx| tx.focus_next_in("scope", true));
+    rt.frame(0.0);
+    assert_eq!(focused_key(&rt).as_deref(), Some("field"));
+    assert!(rt.state.field.focused);
+    assert!(
+        rt.elements().iter().any(|e| e.key.as_deref() == Some("field-focused")),
+        "view reading TextEdit::focused must reflect focused state in the same frame without on_focus_change"
+    );
+
+    // Step back off `field`: `TextEdit::focused` flips false and renders `field-idle` immediately.
+    rt.update(|_, tx| tx.focus_previous_in("scope", true));
+    rt.frame(0.0);
+    assert_eq!(focused_key(&rt).as_deref(), Some("start"));
+    assert!(!rt.state.field.focused);
+    assert!(
+        rt.elements().iter().any(|e| e.key.as_deref() == Some("field-idle")),
+        "view reading TextEdit::focused must reflect blurred state in the same frame without on_focus_change"
+    );
+}

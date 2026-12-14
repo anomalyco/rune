@@ -505,8 +505,8 @@ pub(crate) struct KeyboardState {
     /// Deferred focus transfer into an unmounted virtual list row scrolled in by `focus_group` nav.
     pub(in crate::runtime) pending_virtual_focus: Option<PendingVirtualFocus>,
     /// Pending `Tx::focus_next_in` / `Tx::focus_previous_in` deferred to `finalize_apply`:
-    /// `(scope, backward, ring, lost_from_path)`.
-    pub(in crate::runtime) pending_focus_step: Option<(String, bool, bool, Option<String>)>,
+    /// `(scope, backward, ring, lost_from_path, lost_layer_path)`.
+    pub(in crate::runtime) pending_focus_step: Option<(String, bool, bool, Option<String>, Option<String>)>,
     /// Focused text fields that unmounted without being blurred: while another field holds focus,
     /// remounting one with its old `focused = true` flag does not steal focus back.
     pub(super) unmounted_focused: Vec<std::sync::Weak<crate::edit::History>>,

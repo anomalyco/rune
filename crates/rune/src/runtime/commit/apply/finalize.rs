@@ -300,8 +300,7 @@ impl RuntimeCore {
         if let Some(path) = rebound_press {
             self.rebind_press_path(&path);
         }
-        let modal_cb = self.sync_modals(app);
-        let step_cb = self.sync_focus_step(app);
+        let mut modal_cb = self.sync_modals(app);
         self.sync_held_drag(app);
         let follows_cb = self.sync_follows(app);
         self.motion.sync_loops(
@@ -357,6 +356,10 @@ impl RuntimeCore {
         {
             let env_stamp = self.retained_env_stamp();
             self.commit.retained.update_env_stamp(env_stamp);
+        }
+        let step_cb = self.sync_focus_step(app);
+        if self.kbd.modal_scope.is_some() && self.focused_index().is_none() {
+            modal_cb |= self.sync_modals(app);
         }
         modal_cb || step_cb || follows_cb || self.kbd.focus_request.is_some()
     }

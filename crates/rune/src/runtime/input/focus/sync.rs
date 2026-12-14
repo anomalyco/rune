@@ -449,7 +449,12 @@ impl RuntimeCore {
         self.kbd.pending_focus_step = if newly_requested_win.is_none() {
             step_in.map(|(scope, backward, ring)| {
                 let lost_from = next.is_none().then(|| old_path.clone()).flatten();
-                (scope, backward, ring, lost_from)
+                let lost_layer = lost_from.as_ref().and_then(|_| {
+                    self.active_key_layer()
+                        .filter(|&l| self.focus_inside_layer(l))
+                        .map(|l| self.tree.nodes[l].path.to_string())
+                });
+                (scope, backward, ring, lost_from, lost_layer)
             })
         } else {
             None
