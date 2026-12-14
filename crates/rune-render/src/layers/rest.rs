@@ -603,7 +603,7 @@ impl Renderer {
     /// at idle rest (`give_back`) or park (`clear_for_park`), never during active `trim_unused`.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn release_pipeline_cache(&mut self) {
-        #[cfg(any(target_os = "android", target_os = "linux"))]
+        #[cfg(any(target_os = "android", target_os = "linux", target_os = "macos"))]
         if let Some(cache) = self.pipeline_cache.as_ref().and_then(std::sync::Weak::upgrade) {
             cache.release_disk_cache();
         }

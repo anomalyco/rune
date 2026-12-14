@@ -225,8 +225,13 @@ fn compact_scroll_faded_and_rounded_clip_gray_glyphs_match_wide_0_lsb() {
 
         let wide_px = render_frame(&gpu, &mut wide_r, &mut text_w.atlas, &target_w, &instances, use_ui_prepare);
         let mut compact_px = render_frame(&gpu, &mut compact_r, &mut text_c.atlas, &target_c, &instances, use_ui_prepare);
-        if compact_r.compact_glyphs.is_building() {
-            compact_r.wait_compact_glyphs();
+        if !compact_r.compact_glyphs.is_active() {
+            if !compact_r.compact_glyphs.is_building() {
+                compact_px = render_frame(&gpu, &mut compact_r, &mut text_c.atlas, &target_c, &instances, use_ui_prepare);
+            }
+            if compact_r.compact_glyphs.is_building() {
+                compact_r.wait_compact_glyphs();
+            }
             let _ = compact_r.take_glyph_pack_stats();
             compact_px = render_frame(&gpu, &mut compact_r, &mut text_c.atlas, &target_c, &instances, use_ui_prepare);
         }
@@ -437,7 +442,8 @@ fn compact_lcd_and_pinned_lcd_atlas_match_wide_dual_uber_and_fallbacks_stay_clea
     let _ = seed_mask(&mut text_pre);
     text_pre.atlas.lcd = true;
     text_pre.atlas.lcd_wanted = true;
-    pre_add_r.prepare(&gpu.device, &gpu.queue, &mut text_pre.atlas, &instances, (w, h));
+    let target_pre = Offscreen::with_format(&gpu.device, w, h, OFFSCREEN_FORMAT);
+    let _ = render_frame(&gpu, &mut pre_add_r, &mut text_pre.atlas, &target_pre, &instances, false);
     pre_add_r.wait_lcd();
     pre_add_r.prepare(&gpu.device, &gpu.queue, &mut text_pre.atlas, &instances, (w, h));
     if pre_add_r.compact_glyphs.is_building() {
@@ -498,12 +504,13 @@ fn compact_lcd_and_pinned_lcd_atlas_match_wide_dual_uber_and_fallbacks_stay_clea
     let mut steady_r = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
     let _ = steady_r.select(&gpu.device, crate::render::variant::Event::OutlinesWanted);
     steady_r.set_glyph_pack_telemetry(true);
-    steady_r.prepare_ui(&gpu.device, &gpu.queue, &mut text_pre.atlas, &gray_only, (w, h));
+    let _ = render_frame(&gpu, &mut steady_r, &mut text_pre.atlas, &target_pre, &gray_only, true);
     steady_r.wait_lcd();
+    steady_r.prepare_ui(&gpu.device, &gpu.queue, &mut text_pre.atlas, &gray_only, (w, h));
     if steady_r.compact_glyphs.is_building() {
         steady_r.wait_compact_glyphs();
+        steady_r.prepare_ui(&gpu.device, &gpu.queue, &mut text_pre.atlas, &gray_only, (w, h));
     }
-    steady_r.prepare_ui(&gpu.device, &gpu.queue, &mut text_pre.atlas, &gray_only, (w, h));
     assert!(steady_r.lcd_frame, "gray-only scene on LCD atlas must have lcd_frame == true");
     assert!(
         steady_r.compact_glyphs.active().is_some_and(|cg| {

@@ -172,7 +172,6 @@ impl DevicePipelineCache {
     /// or parked processes do not retain driver compiler memory. Dirty caches flush asynchronously
     /// first and release once the save drains cleanly; active compile borrows and external
     /// `Gpu::pipeline_cache()` / `Frame::pipeline_cache()` clones pin the handle open.
-    #[cfg_attr(target_os = "macos", allow(dead_code))]
     pub fn release_disk_cache(self: &Arc<Self>) {
         let action = self
             .write_disk_cache(|dc| dc.map_or(DiskReleaseAction::None, DeviceDiskCache::request_release))

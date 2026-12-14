@@ -117,10 +117,6 @@ pub(super) fn script_fallback_paths(
 /// Resolves the platform's system monospace font files: optional preferred `(family, files)`
 /// (Linux fontconfig `monospace`) plus deduplicated fallback paths.
 pub(super) fn collect_system_mono_paths() -> (Option<(String, Vec<PathBuf>)>, Vec<PathBuf>) {
-    #[cfg(any(target_vendor = "apple", windows))]
-    if let Some(primary) = super::platform::primary_mono_file(SYSTEM_MONO_FAMILIES) {
-        return (None, vec![primary]);
-    }
     #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
     let preferred = super::fontconfig::monospace();
     #[cfg(not(all(unix, not(target_vendor = "apple"), not(target_os = "android"))))]
@@ -681,6 +677,26 @@ impl TextSystem {
                 }
             },
         ) {
+            // While `FallbackJob::SystemMono` loads bold/italic/fallback monospace faces off-thread,
+            // map only the 1 primary upright face on Apple/Windows so Frame 1 renders real monospace
+            // immediately; `finish_system_mono_preloaded` merges the full stack once it arrives.
+            #[cfg(any(target_vendor = "apple", windows))]
+            if let Some(primary) = super::platform::primary_mono_file(SYSTEM_MONO_FAMILIES) {
+                let _fb = crate::profile::TextStageScope::enter(crate::profile::TextStage::SystemFallback);
+                let added = self.load_font_files(vec![primary]);
+                let mut names: Vec<String> = SYSTEM_MONO_FAMILIES
+                    .iter()
+                    .filter(|n| self.family_aliases.resolve_id(&mut self.font_cx.collection, n).is_some())
+                    .map(|n| (*n).to_owned())
+                    .collect();
+                if names.is_empty() {
+                    names.extend(added.into_iter().filter_map(|id| self.font_cx.collection.family_name(id).map(str::to_owned)));
+                }
+                if !names.is_empty() {
+                    self.system_mono = Some(names);
+                    return self.system_mono.as_deref().unwrap_or_default();
+                }
+            }
             return &[];
         }
         self.system_mono.as_deref().unwrap_or_default()

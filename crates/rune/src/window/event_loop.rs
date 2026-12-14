@@ -212,9 +212,10 @@ fn run_configured(factory: Factory, args: Args, config: LaunchConfig) -> Result<
     if config.opens_at_launch {
         static FONT_PREWARM: std::sync::Once = std::sync::Once::new();
         FONT_PREWARM.call_once(|| {
-            let _ = std::thread::Builder::new()
+            std::thread::Builder::new()
                 .name("rune-font-prewarm".into())
-                .spawn(rune_text::fonts::face_weights::warm_default_fonts);
+                .spawn(rune_text::fonts::face_weights::warm_default_fonts)
+                .ok();
         });
     }
     #[allow(unused_mut)]

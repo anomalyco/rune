@@ -405,14 +405,21 @@ fn make_owned(
         })],
         ..Default::default()
     }));
-    gpu.queue.submit([encoder.finish()]);
+    let submission = gpu.queue.submit([encoder.finish()]);
     if SLOT.is_stopped() {
         if let Some(owner) = &owner {
             gpu.prepare_clean_drop_for(owner, true);
         }
         return BuildOutcome::Failed;
     }
-    rune_gpu::health::poll(&gpu.device, wgpu::PollType::wait_indefinitely()).ok();
+    rune_gpu::health::poll(
+        &gpu.device,
+        wgpu::PollType::Wait {
+            submission_index: Some(submission),
+            timeout: Some(Duration::from_secs(2)),
+        },
+    )
+    .ok();
     if let Some(owner) = &owner
         && (gpu.sample_removal() || gpu.is_lost() || owner.is_failed())
     {
@@ -481,17 +488,13 @@ pub(super) fn start_for(mode: crate::CpuFirst) {
         if resolved == crate::CpuFirst::Only || live().is_some() {
             return;
         }
-        let hardware_only = resolved == crate::CpuFirst::Auto;
-        warm_on_slot(
-            &SLOT,
-            LINGER,
-            None,
-            move |owner| match make_owned(wgpu::Features::empty(), owner, hardware_only) {
-                BuildOutcome::Ready(warmed) => Some(warmed),
-                BuildOutcome::NoHardwareAdapter | BuildOutcome::Failed => None,
-            },
-            None,
-        );
+        // Keep speculative prewarm hardware-only for both `Auto` and `Gpu` so software adapters
+        // (WARP / llvmpipe) are never warmed speculatively, and preserve `NoHardwareAdapter` +
+        // `running_hardware_only` slot metadata for Linux handover classification.
+        let hardware_only = matches!(resolved, crate::CpuFirst::Auto | crate::CpuFirst::Gpu);
+        WarmSlot::start_warm_outcome(&SLOT, LINGER, hardware_only, move || {
+            make_owned(wgpu::Features::empty(), None, hardware_only)
+        });
     }
     #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     let _ = mode;

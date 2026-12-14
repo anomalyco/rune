@@ -291,7 +291,7 @@ impl Host {
 
     /// Whether `on_created`, `on_window`, or `on_window_geometry` already asked to close, quit,
     /// or minimize the window during creation, so synchronous first-frame paths draw nothing.
-    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
     pub(in crate::window) fn closing_at_creation(&self) -> bool {
         let rt = self.app.rt();
         rt.shell_request.is_some() || rt.has_user_close_request() || rt.host.minimize.field()

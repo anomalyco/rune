@@ -34,7 +34,9 @@ impl Host {
                 }
             }
             IdleHandover::Start { defer_software, direct_warp_hwnd } => {
-                self.start_gpu_with(true, false, defer_software, direct_warp_hwnd)
+                // Start `rune-gpu-window` directly at NORMAL priority so handover finishes
+                // promptly without racing a worker-side `lower_priority()` call.
+                self.start_gpu_with(false, false, defer_software, direct_warp_hwnd)
             }
         }
     }

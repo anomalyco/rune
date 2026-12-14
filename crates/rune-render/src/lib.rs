@@ -399,6 +399,13 @@ impl Renderer {
         self.first_frame_submitted.load(std::sync::atomic::Ordering::Acquire)
     }
 
+    /// Marks that the first frame has been submitted on this renderer (used when a secondary or
+    /// overlay renderer encodes into a command buffer submitted by the primary renderer).
+    #[inline]
+    pub fn note_first_frame_submitted(&self) {
+        self.first_frame_submitted.store(true, std::sync::atomic::Ordering::Release);
+    }
+
     #[doc(hidden)]
     #[inline]
     pub fn set_device_key(&mut self, key: DeviceKey) {
