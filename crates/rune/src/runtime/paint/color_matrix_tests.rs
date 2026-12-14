@@ -543,8 +543,9 @@ fn color_matrix_opacity_keeps_offset_shadow_unbanded_while_alpha_preserving_matr
 
 #[test]
 fn drop_shadow_applies_brightness_color_matrix_and_smart_invert() {
-    let vivid = Color { r: srgb_decode(0.9), g: srgb_decode(0.2), b: srgb_decode(0.3), a: 0.8 };
-    let box_sh = Shadow { x: 0.0, y: 6.0, blur: 8.0, spread: 0.0, color: vivid, inset: false };
+    fn vivid_color() -> Color {
+        Color { r: srgb_decode(0.9), g: srgb_decode(0.2), b: srgb_decode(0.3), a: 0.8 }
+    }
 
     #[derive(Clone, Copy)]
     struct FilterCase {
@@ -554,7 +555,9 @@ fn drop_shadow_applies_brightness_color_matrix_and_smart_invert() {
         invert: f32,
         show_drop: bool,
     }
-    let build = |st: &FilterCase, _: &mut Cx<FilterCase>| {
+    fn build(st: &FilterCase, _: &mut Cx<FilterCase>) -> El {
+        let vivid = vivid_color();
+        let box_sh = Shadow { x: 0.0, y: 6.0, blur: 8.0, spread: 0.0, color: vivid, inset: false };
         let mut card = el()
             .key("card")
             .absolute(20.0, 20.0)
@@ -576,7 +579,30 @@ fn drop_shadow_applies_brightness_color_matrix_and_smart_invert() {
             el().key("wrap").size(160.0, 120.0).child(apply(card))
         };
         el().size(160.0, 120.0).child(content)
-    };
+    }
+    fn inv_view(_: &(), _: &mut Cx<()>) -> El {
+        let vivid = vivid_color();
+        el().size(200.0, 120.0).child(
+            el().key("exempt")
+                .ignores_invert_colors(true)
+                .size(200.0, 120.0)
+                .child(
+                    el().key("ds-exempt")
+                        .absolute(10.0, 10.0)
+                        .size(60.0, 60.0)
+                        .fill(Color::WHITE)
+                        .drop_shadow(0.0, 6.0, 8.0, vivid),
+                )
+                .child(
+                    el().key("ds-cancel")
+                        .ignores_invert_colors(false)
+                        .absolute(100.0, 10.0)
+                        .size(60.0, 60.0)
+                        .fill(Color::WHITE)
+                        .drop_shadow(0.0, 6.0, 8.0, vivid),
+                ),
+        )
+    }
 
     // 1. Self & inherited grayscale(1.0), brightness(0.5), invert(1.0) in both sRGB and linear
     //    blend spaces match Kind::Shadow premul math and update state_hash / marker.uv.
@@ -644,33 +670,8 @@ fn drop_shadow_applies_brightness_color_matrix_and_smart_invert() {
 
     // 3. system_invert_colors + ignores_invert_colors(true) pre-inverts drop_shadow, while nested
     //    ignores_invert_colors(false) cancels back to the original colour.
-    let mut rt_inv = Runtime::new(
-        (),
-        |(), _: &mut Cx<()>| {
-            el().size(200.0, 120.0).child(
-                el().key("exempt")
-                    .ignores_invert_colors(true)
-                    .size(200.0, 120.0)
-                    .child(
-                        el().key("ds-exempt")
-                            .absolute(10.0, 10.0)
-                            .size(60.0, 60.0)
-                            .fill(Color::WHITE)
-                            .drop_shadow(0.0, 6.0, 8.0, vivid),
-                    )
-                    .child(
-                        el().key("ds-cancel")
-                            .ignores_invert_colors(false)
-                            .absolute(100.0, 10.0)
-                            .size(60.0, 60.0)
-                            .fill(Color::WHITE)
-                            .drop_shadow(0.0, 6.0, 8.0, vivid),
-                    ),
-            )
-        },
-        (200.0, 120.0),
-        Env::new(true, 1.0),
-    );
+    let vivid = vivid_color();
+    let mut rt_inv = Runtime::new((), inv_view, (200.0, 120.0), Env::new(true, 1.0));
     rt_inv.set_srgb_blend(true);
     rt_inv.frame(0.0);
     let off_draws = rt_inv.core().layer_drop_shadows().to_vec();
