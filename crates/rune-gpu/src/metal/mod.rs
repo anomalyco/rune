@@ -98,6 +98,9 @@ mod layout;
 mod mipmap_tests;
 mod pass;
 mod pipeline;
+mod pool;
+#[cfg(test)]
+mod pool_tests;
 mod query;
 #[cfg(all(test, target_os = "macos"))]
 mod query_tests;

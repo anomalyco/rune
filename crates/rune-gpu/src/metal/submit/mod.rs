@@ -20,6 +20,8 @@ use parking_lot::MutexGuard;
 use wgpu::custom::*;
 
 use self::pace::PaceWaiter;
+use super::pool::{SubmitPool, SubmitSlots};
+use super::resource::ViewRaw;
 use super::{Obj, Shared};
 
 pub(super) use self::encoders::blit_encoders_created;
@@ -53,8 +55,24 @@ fn trim_reused_vec<T>(vec: &mut Vec<T>, used: usize, small_streak: &mut u8) {
     }
 }
 
-const SLOT_PENDING: u64 = 0;
+pub(super) const SLOT_PENDING: u64 = 0;
 const SLOT_CANCELLED: u64 = u64::MAX;
+
+fn reclaim_submit_slot(
+    spare: &mut Option<crate::SubmitSlot>,
+    pool: Option<&SubmitPool>,
+    mut slot: crate::SubmitSlot,
+) {
+    let Some(atomic) = Arc::get_mut(&mut slot) else {
+        return;
+    };
+    *atomic.get_mut() = SLOT_PENDING;
+    if spare.is_none() {
+        *spare = Some(slot);
+    } else if let Some(pool) = pool {
+        pool.recycle_submit_slot(slot);
+    }
+}
 
 /// Per-shared-texture usage and per-encoder submission tracker stored on `TextureRaw::uses`.
 ///
@@ -204,7 +222,8 @@ const KEEP_RECENT: usize = 8;
 pub(super) struct Keep {
     objects: Vec<Arc<dyn Any + Send + Sync>>,
     texture_uses: Vec<Arc<TextureUses>>,
-    submit_slots: Vec<crate::SubmitSlot>,
+    submit_slots: SubmitSlots,
+    spare_slot: Option<crate::SubmitSlot>,
     recent_obj: [usize; KEEP_RECENT],
     recent_tex: [usize; KEEP_RECENT],
     recent_obj_next: u8,
@@ -219,7 +238,8 @@ impl Keep {
         Keep {
             objects: Vec::with_capacity(capacity),
             texture_uses: Vec::new(),
-            submit_slots: Vec::new(),
+            submit_slots: SubmitSlots::default(),
+            spare_slot: None,
             recent_obj: [0; KEEP_RECENT],
             recent_tex: [0; KEEP_RECENT],
             recent_obj_next: 0,
@@ -288,13 +308,22 @@ impl Keep {
         }
         self.record_tex(addr);
         if self.submit_slots.is_empty() {
-            self.submit_slots.push(Arc::new(AtomicU64::new(SLOT_PENDING)));
+            let slot = self
+                .spare_slot
+                .take()
+                .unwrap_or_else(|| Arc::new(AtomicU64::new(SLOT_PENDING)));
+            self.submit_slots.push(slot);
         }
-        uses.begin_use(&self.submit_slots[0]);
+        uses.begin_use(self.submit_slots.first().expect("submit_slots non-empty"));
         self.texture_uses.push(Arc::clone(uses));
     }
 
+    #[cfg(test)]
     pub(super) fn stamp_submit(&mut self, value: u64) {
+        self.stamp_submit_with_pool(value, None);
+    }
+
+    pub(super) fn stamp_submit_with_pool(&mut self, value: u64, pool: Option<&SubmitPool>) {
         if self.submitted {
             return;
         }
@@ -304,12 +333,13 @@ impl Keep {
         for uses in &self.texture_uses {
             uses.record_submit(value);
         }
-        for slot in self.submit_slots.drain(..) {
-            slot.store(value, Ordering::Release);
-        }
+        self.submit_slots.store_all(value);
         for uses in &self.texture_uses {
             uses.prune_closed_slots();
         }
+        let spare = &mut self.spare_slot;
+        self.submit_slots
+            .drain_each(|slot| reclaim_submit_slot(spare, pool, slot));
     }
 
     pub(super) fn texture_use_count(&self, uses: &Arc<TextureUses>) -> usize {
@@ -332,15 +362,15 @@ impl Keep {
     }
 
     pub(super) fn clear(&mut self) {
+        self.clear_with_pool(None);
+    }
+
+    pub(super) fn clear_with_pool(&mut self, pool: Option<&SubmitPool>) {
         self.clear_recent();
         let was_submitted = self.submitted;
         self.submitted = false;
         if !was_submitted {
-            for slot in self.submit_slots.drain(..) {
-                slot.store(SLOT_CANCELLED, Ordering::Release);
-            }
-        } else {
-            self.submit_slots.clear();
+            self.submit_slots.store_all(SLOT_CANCELLED);
         }
         for uses in self.texture_uses.drain(..) {
             if was_submitted {
@@ -349,18 +379,53 @@ impl Keep {
                 uses.cancel_unsubmitted_use();
             }
         }
-        self.objects.clear();
+        let spare = &mut self.spare_slot;
+        self.submit_slots.drain_each(|slot| {
+            if !was_submitted {
+                reclaim_submit_slot(spare, pool, slot);
+            }
+        });
+        if let Some(pool) = pool {
+            for item in self.objects.drain(..) {
+                if let Ok(view) = item.downcast::<ViewRaw>() {
+                    pool.recycle_view_raw(view);
+                }
+            }
+        } else {
+            self.objects.clear();
+        }
     }
 
     /// Empties the keep list and trims spike-bloated backing storage before returning it to
     /// `State::spare` (immediately above 2048 when `used <= cap / 4`, or after 4 consecutive
     /// small-use recycles above 512 so sustained medium frames do not thrash).
+    #[cfg(test)]
     pub(super) fn clear_for_reuse(&mut self) {
+        self.clear_for_reuse_with_pool(None);
+    }
+
+    pub(super) fn clear_for_reuse_with_pool(&mut self, pool: Option<&SubmitPool>) {
         let objects_used = self.objects.len();
         let textures_used = self.texture_uses.len();
-        self.clear();
+        self.clear_with_pool(pool);
         trim_reused_vec(&mut self.objects, objects_used, &mut self.objects_small_streak);
         trim_reused_vec(&mut self.texture_uses, textures_used, &mut self.texture_uses_small_streak);
+        self.submit_slots.trim_overflow();
+    }
+
+    pub(super) fn seed_slot(&mut self, slot: crate::SubmitSlot) {
+        if self.spare_slot.is_none() {
+            self.spare_slot = Some(slot);
+        }
+    }
+
+    pub(super) fn clear_spare_slot(&mut self) {
+        self.spare_slot = None;
+    }
+
+    #[cfg(test)]
+    pub(super) fn spare_slot_ptr(&self) -> Option<usize> {
+        self.spare_slot.as_ref().map(|s| Arc::as_ptr(s).addr())
     }
 
     pub(super) fn capacity(&self) -> usize {
@@ -536,21 +601,43 @@ impl Shared {
         self.state.lock()
     }
 
-    /// An empty keep list, reusing one a retired command buffer emptied.
+    /// An empty keep list, reusing one a retired command buffer emptied and seeding a pooled
+    /// `SubmitSlot` when available so shared-texture passes allocate zero slot cells.
     pub(super) fn keep_list(&self) -> Keep {
-        self.lock().take_keep(32)
+        let mut keep = self.lock().take_keep(32);
+        if keep.spare_slot.is_none()
+            && let Some(slot) = self.pool.take_submit_slot()
+        {
+            keep.seed_slot(slot);
+        }
+        keep
     }
 
     /// Empties `keep`, releasing what it held, trims spike-bloated capacities, and saves it for
     /// a later encoder.
     pub(super) fn recycle(&self, mut keep: Keep) {
-        keep.clear_for_reuse();
+        keep.clear_for_reuse_with_pool(Some(&self.pool));
         if keep.capacity() == 0 {
+            if let Some(slot) = keep.spare_slot.take() {
+                self.pool.recycle_submit_slot(slot);
+            }
             return;
         }
         let mut st = self.lock();
         if st.spare.len() < SPARE_KEEPS {
             st.spare.push(keep);
+        } else if let Some(slot) = keep.spare_slot.take() {
+            drop(st);
+            self.pool.recycle_submit_slot(slot);
+        }
+    }
+
+    /// Releases pooled steady-frame scratch and cached submit-slot cells on idle flush or drop.
+    pub(super) fn trim_submit_pool(&self) {
+        self.pool.trim();
+        let mut st = self.lock();
+        for keep in &mut st.spare {
+            keep.clear_spare_slot();
         }
     }
 
@@ -580,5 +667,6 @@ impl Drop for Shared {
         }
         self.wait_cbs_through(u64::MAX);
         self.retire_inner(true, true);
+        self.trim_submit_pool();
     }
 }

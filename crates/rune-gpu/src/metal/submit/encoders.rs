@@ -153,7 +153,7 @@ impl Shared {
     /// Signals `value` on the shared event, commits `cb`, and tracks `cb` with its unretained
     /// resources until Metal marks `cb` completed.
     pub(in super::super) fn commit_pending(&self, st: &mut State, mut pending: Pending) {
-        pending.keep.stamp_submit(pending.value);
+        pending.keep.stamp_submit_with_pool(pending.value, Some(&self.pool));
         pending.cb.encodeSignalEvent_value(
             ProtocolObject::<dyn MTLEvent>::from_ref(&*self.event),
             pending.value,
@@ -167,7 +167,7 @@ impl Shared {
     fn commit_standalone(&self, st: &mut State, cb: Obj<dyn MTLCommandBuffer>, mut keep: Keep) {
         st.last += 1;
         let value = st.last;
-        keep.stamp_submit(value);
+        keep.stamp_submit_with_pool(value, Some(&self.pool));
         self.commit_pending(
             st,
             Pending {

@@ -16,7 +16,7 @@ use parking_lot::Mutex;
 
 use crate::bundle_check::PassContext;
 use crate::query_check::OcclusionTracker;
-use super::binding::{BoundGroup, StageSlots, StoreCache, recycle_pass_keep};
+use super::binding::{BoundGroup, StageSlots, StoreCache};
 use super::compute::PassBindings;
 use super::encode::Rec;
 use super::layout::{Counts, GroupRaw};
@@ -185,7 +185,7 @@ pub(super) fn note_vertex_slot_clobber(metal_slot: usize, vertex_clobbered: &mut
 
 impl MetalPass {
     fn invalid(rec: Arc<Mutex<Rec>>) -> Self {
-        Self::new(rec, None, PassContext::default(), [None; crate::bundle_check::MAX_COLOR_ATTACHMENTS], Keep::default(), None)
+        Self::new(rec, None, PassContext::default(), [None; crate::bundle_check::MAX_COLOR_ATTACHMENTS], Keep::default(), PassBindings::new(), None)
     }
 
     fn new(
@@ -194,11 +194,12 @@ impl MetalPass {
         context: PassContext,
         compact_xr: CompactColorTargets,
         keep: Keep,
+        bindings: PassBindings,
         occlusion: Option<Box<OcclusionTracker>>,
     ) -> Self {
         MetalPass {
             rec, raw, context, compact_xr, keep, pipeline: None, pipeline_invalid: false,
-            raster: RasterState::default(), bindings: PassBindings::new(),
+            raster: RasterState::default(), bindings,
             index: None, index_invalid: false, vertex: Default::default(), vertex_mask: 0, vertex_invalid: 0,
             bind_state: PassBindState::default(), occlusion,
         }
@@ -398,14 +399,25 @@ fn apply(
 
 impl Drop for MetalPass {
     fn drop(&mut self) {
+        let had_raw = self.raw.is_some();
         let unclosed = self.raw.as_deref().and_then(|raw| {
             let active = query::disable_active_occlusion(raw, self.occlusion.as_deref_mut());
             raw.endEncoding();
             active
         });
-        recycle_pass_keep(&self.rec, &mut self.keep);
+        let shared = {
+            let mut rec = self.rec.lock();
+            if !rec.is_poisoned() {
+                rec.keep.append(&mut self.keep);
+            }
+            rec.shared_arc()
+        };
+        shared.recycle(std::mem::take(&mut self.keep));
+        if had_raw {
+            let bindings = std::mem::replace(&mut self.bindings, PassBindings::new());
+            shared.pool.recycle_pass_bindings(bindings);
+        }
         if let Some(index) = unclosed && !std::thread::panicking() {
-            let shared = self.rec.lock().shared_arc();
             shared.report(
                 wgpu::ErrorFilter::Validation,
                 format!("RenderPass ended with active occlusion query {index} (missing end_occlusion_query)"),

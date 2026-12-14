@@ -117,6 +117,7 @@ pub(in crate::metal) fn new(
         counter_caps,
         timestamp_period,
         state: Mutex::new(State::default()),
+        pool: super::super::pool::SubmitPool::default(),
         buffers: Arc::default(),
         bind_groups: Arc::default(),
         textures: Arc::default(),
