@@ -373,10 +373,13 @@ fn headless_run_emits_correlated_frame_stages_and_frame_encoded() {
         assert_eq!(outcome, FrameOutcome::Drawn);
         let frame_events: Vec<_> = stages.iter().filter(|e| e.seq() == Some(seq)).cloned().collect();
         assert_balanced(&frame_events, Some(seq));
-        let required: &[FrameStage] = if seq < 2 {
+        let required: &[FrameStage] = if seq == 0 {
+            &[FrameStage::Redraw, FrameStage::Runtime, FrameStage::Paint]
+        } else if seq < 2 {
             &[FrameStage::Redraw, FrameStage::Runtime]
         } else {
-            &[FrameStage::Redraw, FrameStage::Runtime, FrameStage::Paint, FrameStage::Upload, FrameStage::Encode, FrameStage::Submit]
+            // Settled capture frame takes IdlePaintSkip (Paint already ran on seq=0).
+            &[FrameStage::Redraw, FrameStage::Runtime, FrameStage::Motion, FrameStage::Upload, FrameStage::Encode, FrameStage::Submit]
         };
         for &stage in required {
             assert!(

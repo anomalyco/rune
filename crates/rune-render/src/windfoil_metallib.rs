@@ -6,6 +6,7 @@
 
 include!("uber/windfoil_hash.rs");
 
+#[cfg(feature = "wgpu-metal-fallback")]
 const LIBRARY: &[u8] = include_bytes!("shaders/uber_windfoil.metallib");
 #[cfg(feature = "metal-backend")]
 const NATIVE_LIBRARY: &[u8] = include_bytes!("shaders/uber_windfoil_native.metallib");
@@ -23,10 +24,14 @@ pub fn load<T>(device: &wgpu::Device, make_pipeline: impl FnOnce(&super::dxbc::S
     let native = rune_gpu::metal::raw_device(device).is_some();
     #[cfg(not(feature = "metal-backend"))]
     let native = false;
+    #[cfg(feature = "wgpu-metal-fallback")]
+    let fallback_library = LIBRARY;
+    #[cfg(not(feature = "wgpu-metal-fallback"))]
+    let fallback_library: &[u8] = &[];
     #[cfg(feature = "metal-backend")]
-    let library = if native { NATIVE_LIBRARY } else { LIBRARY };
+    let library = if native { NATIVE_LIBRARY } else { fallback_library };
     #[cfg(not(feature = "metal-backend"))]
-    let library = LIBRARY;
+    let library = fallback_library;
     if !super::metallib::metallib_enabled() {
         return None;
     }

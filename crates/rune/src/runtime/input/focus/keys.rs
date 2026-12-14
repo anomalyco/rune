@@ -403,7 +403,7 @@ impl RuntimeCore {
 
     /// `shown`: the focus highlight was visible before this key arrived.
     pub(in crate::runtime) fn focus_key(&mut self, app: &mut dyn AppDriver, ev: &KeyEvent, shown: bool, layer_scope: Option<usize>, tx: &mut Tx) -> FocusKeyOutcome {
-        use FocusKeyOutcome::{Handled, Ignored};
+        use FocusKeyOutcome::{Handled, Ignored, Local};
         if tx.key_modifier_state.hyper() || tx.key_modifier_state.xkb_meta() {
             return Ignored;
         }
@@ -411,15 +411,15 @@ impl RuntimeCore {
         if ev.mods.alt && !(ev.mods.cmd || ev.mods.ctrl || ev.mods.logo || ev.mods.shift) && ev.key == Key::Down {
             let Some(i) = self.focused_index().filter(|&i| self.can_focus(i)) else { return Ignored; };
             if self.tree.nodes[i].role() == "combobox" && self.tree.nodes[i].input.is_none() {
-                if tx.key_repeat { tx.local_only = true; return Handled; }
+                if tx.key_repeat { tx.local_only = true; return Local; }
                 self.kbd.focus.step(focus_machine::FocusEvent::Navigated);
                 if let Some(f) = self.tree.nodes[i].handlers.on_press.clone() {
                     f(app.states(), tx);
                     if self.is_node_local_only(i) { tx.local_only = true; }
-                } else {
-                    tx.local_only = true;
+                    return Handled;
                 }
-                return Handled;
+                tx.local_only = true;
+                return Local;
             }
             return Ignored;
         }
@@ -436,20 +436,20 @@ impl RuntimeCore {
         // they reach nothing else; navigation below keeps repeating.
         let repeat = tx.key_repeat;
         if ev.key == Key::Escape && let Some(i) = self.escape_modal() {
-            if repeat { tx.local_only = true; return Handled; }
+            if repeat { tx.local_only = true; return Local; }
             if let Some(f) = self.tree.nodes[i].handlers.modal.as_ref().and_then(|m| m.dismiss.clone()) {
                 self.set_focus(app, None, self.kbd.focus.keyboard());
                 f(app.states(), tx);
                 if self.is_node_local_only(i) { tx.local_only = true; }
-            } else {
-                tx.local_only = true;
+                return Handled;
             }
-            return Handled;
+            tx.local_only = true;
+            return Local;
         }
         if ev.key == Key::Function(6) {
             if layer_scope.is_none() && self.cycle_landmark(app, ev.mods.shift, tx) {
                 tx.local_only = true;
-                return Handled;
+                return Local;
             }
             return Ignored;
         }
@@ -462,7 +462,7 @@ impl RuntimeCore {
                 && self.directional_focus_enter_unfocused(app, ev, layer_scope, tx)
             {
                 tx.local_only = true;
-                return Handled;
+                return Local;
             }
             return Ignored;
         };
@@ -547,22 +547,22 @@ impl RuntimeCore {
                     if let Some(f) = action {
                         f(app.states(), tx);
                         if self.is_node_local_only(target) { tx.local_only = true; }
-                    } else {
-                        tx.local_only = true;
+                        return Handled;
                     }
-                    return Handled;
+                    tx.local_only = true;
+                    return Local;
                 }
             }
         } else if self.tree.nodes[i].role() == "combobox" && self.tree.nodes[i].input.is_none() && matches!(ev.key, Key::Up | Key::Down) {
             // A popup button opens on its arrows as well as Space (NSPopUpButton).
-            if repeat { tx.local_only = true; return Handled; }
+            if repeat { tx.local_only = true; return Local; }
             if let Some(f) = self.tree.nodes[i].handlers.on_press.clone() {
                 f(app.states(), tx);
                 if self.is_node_local_only(i) { tx.local_only = true; }
-            } else {
-                tx.local_only = true;
+                return Handled;
             }
-            return Handled;
+            tx.local_only = true;
+            return Local;
         }
         if self.tree.nodes[i].input.is_none()
             && !self.is_caret_browsing_node(&self.tree.nodes[i])
@@ -570,15 +570,15 @@ impl RuntimeCore {
             && self.directional_focus_key(app, ev, i, layer_scope, tx)
         {
             tx.local_only = true;
-            return Handled;
+            return Local;
         }
         // Space presses the focused control. Return presses only rows and links; for a button
         // it goes on to the default button (`default_button_key`, which ran first) or `on_key`.
         let space = ev.key == Key::Text(" ".into()) && !self.scrolls_on_space(i);
         if self.tree.nodes[i].input.is_none() && (space || (ev.key == Key::Enter && self.takes_return(i))) {
             // A row the user cannot see highlighted (the pointer left it) chooses nothing.
-            if self.tree.nodes[i].focus.highlight.is_some() && !shown { self.kbd.focus.step(focus_machine::FocusEvent::Pointed); tx.local_only = true; return Handled; }
-            if repeat { tx.local_only = true; return Handled; }
+            if self.tree.nodes[i].focus.highlight.is_some() && !shown { self.kbd.focus.step(focus_machine::FocusEvent::Pointed); tx.local_only = true; return Local; }
+            if repeat { tx.local_only = true; return Local; }
             if self.link_key(app, i, tx) {
                 if self.is_node_local_only(i) { tx.local_only = true; }
                 return Handled;
@@ -586,10 +586,10 @@ impl RuntimeCore {
             if let Some(f) = self.tree.nodes[i].handlers.on_press.clone() {
                 f(app.states(), tx);
                 if self.is_node_local_only(i) { tx.local_only = true; }
-            } else {
-                tx.local_only = true;
+                return Handled;
             }
-            return Handled;
+            tx.local_only = true;
+            return Local;
         }
         Ignored
     }

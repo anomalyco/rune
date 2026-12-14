@@ -264,9 +264,20 @@ impl RuntimeCore {
         target_size_px: [u32; 2],
     ) -> Result<crate::present::PosePlan, crate::present::PoseRejectReason> {
         self.can_pose_only_frame()?;
-        let plan = self.step_retained_pose_only(target_size_px, 1, 1)?;
+        let plan = match self.step_retained_pose_only(target_size_px, 1, 1) {
+            Ok(plan) => plan,
+            Err(reason) => {
+                for id in self.take_after_presented() {
+                    self.answer_after_presented(id, crate::PresentedOutcome::Discarded);
+                }
+                return Err(reason);
+            }
+        };
         if let Some(bridge) = self.paint.present.as_deref_mut() {
             bridge.note_pose_submit_succeeded(plan.encoded_frame_id);
+        }
+        for id in self.take_after_presented() {
+            self.answer_after_presented(id, crate::PresentedOutcome::Presented(None));
         }
         Ok(plan)
     }

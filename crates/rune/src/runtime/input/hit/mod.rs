@@ -111,12 +111,14 @@ impl HitState {
         commit_gen: u64,
         meta: (u32, u16, u16),
     ) {
+        let cur_seq = self.grid_seq;
         let packed = self.packed_hits.get_mut();
         if packed.recording_pending && hits_before == 0 {
             packed.entries.clear();
             packed.stamp = None;
             packed.recording = true;
             packed.recording_pending = false;
+            packed.recorded_seq = cur_seq;
             packed.recorded_nodes_gen = nodes_gen;
             packed.recorded_commit_gen = commit_gen;
         }
@@ -154,12 +156,14 @@ impl HitState {
         if prev_range.is_empty() {
             return;
         }
+        let cur_seq = self.grid_seq;
         let packed = self.packed_hits.get_mut();
         if packed.recording_pending && hits_before == 0 {
             packed.entries.clear();
             packed.stamp = None;
             packed.recording = true;
             packed.recording_pending = false;
+            packed.recorded_seq = cur_seq;
             packed.recorded_nodes_gen = nodes_gen;
             packed.recorded_commit_gen = commit_gen;
         }
@@ -368,15 +372,20 @@ impl HitState {
 
     #[inline]
     pub(in crate::runtime) fn clear_help_hits(&mut self) {
+        let had = !self.help_hits.is_empty() || self.help_held.is_some();
         self.help_hits.clear();
         self.help_held = None;
-        self.invalidate_grids();
+        if had {
+            self.invalidate_grids();
+        }
     }
 
     #[inline]
     pub(in crate::runtime) fn clear_drop_hits(&mut self) {
-        self.drop_hits.clear();
-        self.invalidate_grids();
+        if !self.drop_hits.is_empty() {
+            self.drop_hits.clear();
+            self.invalidate_grids();
+        }
     }
 
     /// Synchronizes `packed_hits.recorded_seq` with `self.grid_seq` after clearing sibling hit

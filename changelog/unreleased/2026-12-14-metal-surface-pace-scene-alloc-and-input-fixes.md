@@ -1,0 +1,1 @@
+- Fixed Metal surface reconfiguration pacing, zero-allocation Scene order rebuild after resting promotion, wrapped text and CSS Grid min-content probing, virtual list append-only version gating, packed hit-grid sequence sync, disabled modified-press fallback, local focus-key outcome classification, and DotCycle quantized clock wakes.

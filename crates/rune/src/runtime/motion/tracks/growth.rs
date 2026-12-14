@@ -229,6 +229,7 @@ impl RuntimeCore {
             st_moving |= !stack.pending_heights.is_empty();
             let closing = &stack.closing;
             let margins = &mut stack.margins;
+            let shut_exits = &mut stack.shut_exits;
             stack.order.retain(|id| {
                 let keep = !closing.contains_key(id)
                     || self
@@ -240,6 +241,11 @@ impl RuntimeCore {
                     self.motion.grows.remove(id);
                     if !margins.is_empty() {
                         margins.remove(id);
+                    }
+                    if matches!(self.scene.phase(*id), Some(PresencePhase::Exiting { .. }))
+                        && !shut_exits.contains(id)
+                    {
+                        shut_exits.push(*id);
                     }
                 }
                 keep

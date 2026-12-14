@@ -1,6 +1,6 @@
 //! Access to packed node state, cold metadata, and the placeholder used during commit reuse.
 
-use super::{Anim, Elision, InputSpec, Node, NodeCold, NodeColdSlot, NodeFlags, NodePath, NodeTables, RowLayout, Visual};
+use super::{Anim, Elision, InputSpec, Node, NodeCold, NodeColdSlot, NodeFlags, NodeKey, NodePath, NodeTables, RowLayout, Visual};
 
 impl Node {
     #[inline]
@@ -250,7 +250,7 @@ impl Node {
         Node {
             id: old.id,
             path: NodePath::empty(),
-            key: None,
+            key: NodeKey::NONE,
             handlers: Default::default(),
             cold: NodeColdSlot::NONE,
             vis: Visual::default(),

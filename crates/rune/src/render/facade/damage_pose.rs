@@ -256,6 +256,8 @@ impl Renderer {
         #[doc(hidden)]
         core pub fn first_use_ms(&self, device: &wgpu::Device) -> Vec<(&'static str, f64)>;
         core pub(crate) fn pose_epochs(&self) -> (u64, u64);
+        #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+        core pub(crate) fn armed_pose_image_binding_hash(&self) -> u64;
         core_mut pub(crate) fn disarm_pose(&mut self);
         core_mut pub(crate) fn clear_staged_pose(&mut self);
         core_mut pub(crate) fn stage_pose_op(

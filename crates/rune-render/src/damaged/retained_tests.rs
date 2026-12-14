@@ -792,6 +792,7 @@ fn active_trim_expires_sparse_damage_at_4s_and_unfocus_at_2s() {
     st.install(test_retained(&device, (64, 64), "unfocus current"));
     step(&mut st, partial, 20_000);
     assert!(step(&mut st, RetainedEvent::WindowFocus { focused: false }, 20_100).is_none());
+    step(&mut st, partial, 20_500);
     assert!(step(&mut st, trim, 22_099).is_none(), "< 2 s unfocus keeps retained texture");
     assert!(step(&mut st, trim, 22_100).is_some(), ">= 2 s unfocus releases retained texture");
     assert!(matches!(st, RetainedState::ColdUnfocused { .. }));

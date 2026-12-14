@@ -25,9 +25,8 @@ fn a_metal_layer_pins_its_contents_to_the_window_top_left() {
             let _: () = msg_send![&*parent, setGeometryFlipped: Bool::new(flipped)];
             let _: () = msg_send![&*parent, addSublayer: &*layer];
         }
-        let target = wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(Retained::as_ptr(&layer) as *mut std::ffi::c_void);
         // SAFETY: the layer outlives the surface.
-        let surface = unsafe { crate::render::Gpu::instance().create_surface_unsafe(target) }.expect("a Metal layer surface");
+        let surface = unsafe { crate::gpu::create_metal_surface_from_layer(&crate::render::Gpu::instance(), Retained::as_ptr(&layer).cast_mut().cast()) }.expect("a Metal layer surface");
         pin_contents_top_left(&surface, crate::MacColorSpace::Srgb, None);
         // SAFETY: `layer` is a live `CAMetalLayer`; `contentsGravity` returns a non-null `NSString`.
         let gravity: Retained<objc2_foundation::NSString> = unsafe { msg_send![&*layer, contentsGravity] };
@@ -48,9 +47,8 @@ fn a_metal_layer_clears_colorspace_for_unmanaged() {
     };
     // SAFETY: `parent` and `layer` are live layers owned by this test.
     unsafe { let _: () = msg_send![&*parent, addSublayer: &*layer]; }
-    let target = wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(Retained::as_ptr(&layer) as *mut std::ffi::c_void);
     // SAFETY: the layer outlives the surface.
-    let surface = unsafe { crate::render::Gpu::instance().create_surface_unsafe(target) }.expect("a Metal layer surface");
+    let surface = unsafe { crate::gpu::create_metal_surface_from_layer(&crate::render::Gpu::instance(), Retained::as_ptr(&layer).cast_mut().cast()) }.expect("a Metal layer surface");
 
     pin_contents_top_left(&surface, crate::MacColorSpace::Srgb, None);
     assert_eq!(layer_colorspace_name(&layer).as_deref(), Some("kCGColorSpaceSRGB"));
@@ -112,9 +110,8 @@ fn native_metal_surface_reconfigure_preserves_srgb_and_unmanaged_tags() {
     // SAFETY: new off-screen layer, used on this thread only.
     let layer: Retained<AnyObject> = unsafe { msg_send![AnyClass::get(c"CAMetalLayer").expect("QuartzCore"), new] };
     let instance = crate::gpu::metal::instance();
-    let target = wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(Retained::as_ptr(&layer) as *mut std::ffi::c_void);
     // SAFETY: `layer` outlives `surface`.
-    let surface = unsafe { instance.create_surface_unsafe(target) }.expect("native Metal surface");
+    let surface = unsafe { crate::gpu::create_metal_surface_from_layer(&instance, Retained::as_ptr(&layer).cast_mut().cast()) }.expect("native Metal surface");
     let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
         compatible_surface: Some(&surface),
         ..Default::default()
@@ -172,9 +169,8 @@ fn a_metal_layer_disables_implicit_scale_and_geometry_animations() {
         let _: () = msg_send![&*parent, addSublayer: &*layer];
         let _: () = msg_send![&*layer, setContentsScale: 1.0_f64];
     }
-    let target = wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(Retained::as_ptr(&layer) as *mut std::ffi::c_void);
     // SAFETY: `layer` outlives `surface`.
-    let surface = unsafe { crate::render::Gpu::instance().create_surface_unsafe(target) }.expect("a Metal layer surface");
+    let surface = unsafe { crate::gpu::create_metal_surface_from_layer(&crate::render::Gpu::instance(), Retained::as_ptr(&layer).cast_mut().cast()) }.expect("a Metal layer surface");
     pin_contents_top_left(&surface, crate::MacColorSpace::Srgb, None);
 
     // SAFETY: `layer` is a live `CAMetalLayer` queried on this thread; `+[NSNull null]` returns the singleton.
@@ -232,9 +228,8 @@ fn overlay_panel_color_space_options_drive_panel_seam_and_metal_layer() {
 
     // SAFETY: new off-screen layer, used on this thread only.
     let layer: Retained<AnyObject> = unsafe { msg_send![AnyClass::get(c"CAMetalLayer").expect("QuartzCore"), new] };
-    let target = wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(Retained::as_ptr(&layer) as *mut std::ffi::c_void);
     // SAFETY: `layer` outlives `surface`.
-    let surface = unsafe { crate::render::Gpu::instance().create_surface_unsafe(target) }.expect("overlay Metal layer surface");
+    let surface = unsafe { crate::gpu::create_metal_surface_from_layer(&crate::render::Gpu::instance(), Retained::as_ptr(&layer).cast_mut().cast()) }.expect("overlay Metal layer surface");
     let panel = FakePanel::default();
 
     let srgb_opts = super::super::overlay_panel_native_options(crate::OverlayLevel::Status, crate::MacColorSpace::Srgb);
@@ -292,9 +287,8 @@ fn metal_layer_maximum_drawable_count_follows_frame_latency_and_launch_drawables
         // SAFETY: `layer` is a live `CAMetalLayer`; `superlayer` returns a borrowed `CALayer*` or null.
         let superlayer: *const AnyObject = unsafe { msg_send![&*layer, superlayer] };
         assert!(superlayer.is_null(), "{label}: off-screen layer must stay detached");
-        let target = wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(Retained::as_ptr(&layer) as *mut std::ffi::c_void);
         // SAFETY: `layer` outlives `surface`.
-        let surface = unsafe { instance.create_surface_unsafe(target) }.expect("Metal surface");
+        let surface = unsafe { crate::gpu::create_metal_surface_from_layer(&instance, Retained::as_ptr(&layer).cast_mut().cast()) }.expect("Metal surface");
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             compatible_surface: Some(&surface),
             ..Default::default()
@@ -394,9 +388,8 @@ fn detached_metal_layer_retires_presented_drawables_on_idle_poll_and_bounds_resi
         // SAFETY: `layer` is a live `CAMetalLayer`; `superlayer` returns a borrowed pointer or null.
         let superlayer: *const AnyObject = unsafe { msg_send![&*layer, superlayer] };
         assert!(superlayer.is_null(), "off-screen layer must never attach to a window");
-        let target = wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(Retained::as_ptr(&layer) as *mut std::ffi::c_void);
         // SAFETY: `layer` outlives `surface`.
-        let surface = unsafe { instance.create_surface_unsafe(target) }.expect("Metal surface");
+        let surface = unsafe { crate::gpu::create_metal_surface_from_layer(&instance, Retained::as_ptr(&layer).cast_mut().cast()) }.expect("Metal surface");
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             compatible_surface: Some(&surface),
             ..Default::default()
@@ -535,9 +528,8 @@ fn metal_layer_shrinks_drawable_size_while_hidden_and_restores_before_draw() {
         autoreleasepool(|_| {
             // SAFETY: new detached off-screen layer, never added to any view or window.
             let layer: Retained<AnyObject> = unsafe { msg_send![AnyClass::get(c"CAMetalLayer").expect("QuartzCore"), new] };
-            let target = wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(Retained::as_ptr(&layer) as *mut std::ffi::c_void);
             // SAFETY: `layer` outlives `surface`.
-            let surface = unsafe { instance.create_surface_unsafe(target) }.expect("Metal surface");
+            let surface = unsafe { crate::gpu::create_metal_surface_from_layer(&instance, Retained::as_ptr(&layer).cast_mut().cast()) }.expect("Metal surface");
             let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
                 compatible_surface: Some(&surface),
                 ..Default::default()
@@ -613,9 +605,8 @@ fn metal_layer_display_sync_follows_vsync_setting() {
     let check_instance = |instance: wgpu::Instance, label: &str| {
         // SAFETY: new off-screen layer, never added to a window or view, used on this thread only.
         let layer: Retained<AnyObject> = unsafe { msg_send![AnyClass::get(c"CAMetalLayer").expect("QuartzCore"), new] };
-        let target = wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(Retained::as_ptr(&layer) as *mut std::ffi::c_void);
         // SAFETY: `layer` outlives `surface`.
-        let surface = unsafe { instance.create_surface_unsafe(target) }.expect("Metal surface");
+        let surface = unsafe { crate::gpu::create_metal_surface_from_layer(&instance, Retained::as_ptr(&layer).cast_mut().cast()) }.expect("Metal surface");
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             compatible_surface: Some(&surface),
             ..Default::default()
@@ -721,9 +712,8 @@ fn metal_layer_starts_framebuffer_only_and_upgrades_copy_src_lazily() {
     let check_instance = |instance: wgpu::Instance, label: &str| {
         // SAFETY: new off-screen layer, never added to a window or view, used on this thread only.
         let layer: Retained<AnyObject> = unsafe { msg_send![AnyClass::get(c"CAMetalLayer").expect("QuartzCore"), new] };
-        let target = wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(Retained::as_ptr(&layer) as *mut std::ffi::c_void);
         // SAFETY: `layer` outlives `surface`.
-        let surface = unsafe { instance.create_surface_unsafe(target) }.expect("Metal surface");
+        let surface = unsafe { crate::gpu::create_metal_surface_from_layer(&instance, Retained::as_ptr(&layer).cast_mut().cast()) }.expect("Metal surface");
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             compatible_surface: Some(&surface),
             ..Default::default()

@@ -147,7 +147,7 @@ fn stub_node(id: u64) -> Node {
     Node {
         id: NodeId(id),
         path: types::NodePath::empty(),
-        key: None,
+        key: types::NodeKey::NONE,
         handlers: Default::default(),
         cold: Default::default(),
         vis: Visual::default(),

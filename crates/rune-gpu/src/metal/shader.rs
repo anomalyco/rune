@@ -29,7 +29,22 @@ use wgpu::naga::{
 use super::layout::LayoutRaw;
 use super::{Obj, Shared, builtin, send_sync};
 
-#[derive(Debug)]
+/// Compact `fmt::Debug` stub for `wgpu::custom` Metal wrappers so `Dyn*` vtables do not pull
+/// derived `Debug` formatting code (such as `naga::Module` / `ModuleInfo` or `wgpu::Limits`)
+/// into Apple binaries.
+macro_rules! debug_stub {
+    ($($t:ident),+ $(,)?) => {
+        $(
+            impl std::fmt::Debug for $t {
+                fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.debug_struct(stringify!($t)).finish_non_exhaustive()
+                }
+            }
+        )+
+    };
+}
+pub(super) use debug_stub;
+
 pub(crate) enum ShaderModule {
     Naga(Box<Ir>),
     /// A precompiled library, or why Metal refused it, and its entry points' workgroup sizes.
@@ -38,7 +53,6 @@ pub(crate) enum ShaderModule {
 send_sync!(ShaderModule);
 
 /// A WGSL module, validated when first needed, and the runtime checks its MSL keeps.
-#[derive(Debug)]
 pub(crate) struct Ir {
     label: String,
     source: String,
@@ -46,6 +60,7 @@ pub(crate) struct Ir {
     parsed: OnceLock<Result<(naga::Module, naga::valid::ModuleInfo), String>>,
     pub(super) checks: wgpu::ShaderRuntimeChecks,
 }
+debug_stub!(ShaderModule, Ir);
 
 /// Failure kind returned by `compile` so binding-array capability/layout mismatches route to
 /// `ErrorFilter::Validation` while preserving `ErrorFilter::Internal` for compiler failures.

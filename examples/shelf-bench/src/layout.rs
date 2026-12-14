@@ -227,12 +227,14 @@ pub fn build_card<S: 'static>(
         .corners([10.0, 10.0, 0.0, 0.0])
         .pixels_fit(pixels, SurfaceFit::Fill);
 
+    let mut title_buf = [0u8; 32];
+    let title = item.format_title_into(&mut title_buf);
     let title_row = row()
         .w_full()
         .gap(6.0)
         .items_center()
         .child(
-            text(item.title.as_str())
+            text(title)
                 .font(TextStyle::new(12.5, 600.0))
                 .color(palette.text)
                 .truncate()

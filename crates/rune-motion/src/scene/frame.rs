@@ -279,6 +279,9 @@ impl Scene {
                 }
             }
             self.dirty_slots.clear();
+            if self.order_dirty {
+                self.rebuild_order();
+            }
             self.presented_scale = scale;
             if scale_changed && self.resting.live_len() > 0 {
                 self.emit_resting_on_scale_change();
@@ -309,6 +312,9 @@ impl Scene {
         }
         for &slot in &self.order {
             self.nodes[slot as usize].set_cascades(false);
+        }
+        if self.order_dirty {
+            self.rebuild_order();
         }
         self.presented_scale = scale;
         if scale_changed && self.resting.live_len() > 0 {

@@ -173,7 +173,8 @@ fn flatten_node<E: FlattenEl>(
         None
     };
     let me = t.nodes.len();
-    let (path, id) = resolve_path_and_id(t.path_buf, t.memo_ctx);
+    let (path, id, old_idx) = resolve_path_and_id(t.path_buf, t.memo_ctx);
+    let old_taffy = old_idx.map(|oi| t.memo_ctx.old_nodes[oi].taffy);
     let motion = el_ref
         .cold
         .motion
@@ -263,9 +264,14 @@ fn flatten_node<E: FlattenEl>(
     let (measure, secure_measure) = {
         let text = el.text_mut(&mut s);
         if text.is_some() {
+            let old_text = old_idx
+                .map(|oi| &t.memo_ctx.old_nodes[oi])
+                .filter(|old| old.input.is_none())
+                .and_then(Node::text_spec);
             let mut m = prepare_text(
                 text,
                 input.as_deref(),
+                old_text,
                 scale,
                 directed.then_some(flow),
                 in_secure,
@@ -413,11 +419,8 @@ fn flatten_node<E: FlattenEl>(
         let mut live_w: Option<Dimension> = None;
         let mut live_h: Option<Dimension> = None;
         let prev_old = (t.memo_ctx.committing && !t.memo_ctx.lands)
-            .then(|| t.memo_ctx.old_node_index.get(&id).copied())
-            .flatten()
-            .filter(|&oi| oi < t.memo_ctx.old_present_len && oi < t.memo_ctx.old_nodes.len())
-            .map(|oi| &t.memo_ctx.old_nodes[oi])
-            .filter(|old| !old.is_moved_stub() && old.id == id);
+            .then(|| old_idx.map(|oi| &t.memo_ctx.old_nodes[oi]))
+            .flatten();
         for b in &c.live {
             let is_height = match b.property {
                 crate::live::Property::Width => false,
@@ -643,8 +646,9 @@ fn flatten_node<E: FlattenEl>(
         || t.nodes[me]
             .text_spec()
             .is_some_and(inline::has_auto_line_widgets);
-    let (slot, dirty) = t.taffy.sync_node(
+    let (slot, dirty) = t.taffy.sync_node_hinted(
         id.0,
+        old_taffy,
         me as u32,
         style.into_owned(),
         measure,

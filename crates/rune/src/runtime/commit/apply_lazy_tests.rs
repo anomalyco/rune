@@ -135,6 +135,7 @@ fn resting_parent_supports_presence_exit_matched_geometry_scroll_and_animated_ch
 
     fn view(s: &State, _: &mut Cx<State>) -> El {
         let mut content = col().key("content").size(300.0, 600.0);
+        content = content.child(text("static-header").key("header"));
         if s.show_badge {
             content = content.child(
                 el().key("badge")

@@ -546,6 +546,7 @@ fn adapters_are_the_ones_wgpu_picks() {
 /// Any command buffer of a submission that fails loses a stock wgpu Metal device (the vendored
 /// wgpu-hal), not only the last: here the internal one that waits for an event nothing signals,
 /// which Metal times out after about 5 s, while the submission's own work completes.
+#[cfg(feature = "wgpu-metal-fallback")]
 #[allow(unsafe_code)]
 fn a_failed_command_buffer_loses_a_stock_wgpu_metal_device() {
     use objc2_metal::MTLDevice;
@@ -727,9 +728,8 @@ fn metal_surface_configure_preserves_layer_colorspace() {
     layer.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
     let tagged = layer.colorspace();
     let instance = super::instance();
-    let target = wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(Retained::as_ptr(&layer) as *mut std::ffi::c_void);
     // SAFETY: `layer` outlives `surface`.
-    let surface = unsafe { instance.create_surface_unsafe(target) }.expect("MetalSurface");
+    let surface = unsafe { crate::create_metal_surface_from_layer(&instance, Retained::as_ptr(&layer).cast_mut().cast()) }.expect("MetalSurface");
     let adapter = pollster::block_on(instance.request_adapter(&Default::default())).expect("MetalAdapter");
     let (device, _queue) = pollster::block_on(adapter.request_device(&Default::default())).expect("MetalDevice");
     let mut config = wgpu::SurfaceConfiguration {
@@ -777,9 +777,8 @@ fn metal_surface_configure_sets_maximum_drawable_count_from_frame_latency() {
     let layer = CAMetalLayer::new();
     assert!(layer.superlayer().is_none(), "off-screen layer is never attached to a window");
     let instance = super::instance();
-    let target = wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(Retained::as_ptr(&layer) as *mut std::ffi::c_void);
     // SAFETY: `layer` outlives `surface`.
-    let surface = unsafe { instance.create_surface_unsafe(target) }.expect("MetalSurface");
+    let surface = unsafe { crate::create_metal_surface_from_layer(&instance, Retained::as_ptr(&layer).cast_mut().cast()) }.expect("MetalSurface");
     let adapter = pollster::block_on(instance.request_adapter(&Default::default())).expect("MetalAdapter");
     let (device, _queue) = pollster::block_on(adapter.request_device(&Default::default())).expect("MetalDevice");
     let mut config = wgpu::SurfaceConfiguration {
@@ -812,9 +811,8 @@ fn metal_surface_configure_supports_extended_srgb_linear() {
     use objc2_quartz_core::CAMetalLayer;
     let layer = CAMetalLayer::new();
     let instance = super::instance();
-    let target = wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(Retained::as_ptr(&layer) as *mut std::ffi::c_void);
     // SAFETY: `layer` outlives `surface`.
-    let surface = unsafe { instance.create_surface_unsafe(target) }.expect("MetalSurface");
+    let surface = unsafe { crate::create_metal_surface_from_layer(&instance, Retained::as_ptr(&layer).cast_mut().cast()) }.expect("MetalSurface");
     let adapter = pollster::block_on(instance.request_adapter(&Default::default())).expect("MetalAdapter");
     let caps = surface.get_capabilities(&adapter);
     let f16_caps = caps

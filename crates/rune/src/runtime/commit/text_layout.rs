@@ -266,9 +266,9 @@ pub(in crate::runtime) fn release_kept_layouts(
         let Some(was) = o.text_spec() else { continue };
         match laid {
             Some(TextLayout::Single(ref l)) => {
-                if let Some(lid) = text.layout_id(l) {
-                    released_layouts[idx] = Some((o.id, apply_scratch::ReleasedLayoutId::Single(lid)));
-                }
+                let id = text.layout_id(l).and_then(std::num::NonZeroU64::new);
+                let addr = std::ptr::from_ref(&**l).addr();
+                released_layouts[idx] = Some((o.id, apply_scratch::ReleasedLayoutId::Single { id, addr }));
             }
             Some(TextLayout::Paragraphs(ref p)) if !p.waiting() => {
                 released_layouts[idx] = Some((o.id, apply_scratch::ReleasedLayoutId::Paragraphs(p.id())));
@@ -276,6 +276,7 @@ pub(in crate::runtime) fn release_kept_layouts(
             _ => {}
         }
         let Some(next) = nodes.get_mut(now_idx).filter(|n| n.id == o.id) else { continue };
+        let was_paragraphs = matches!(laid, Some(TextLayout::Paragraphs(_)));
         // A by-paragraph field lays its next text out from this one, keeping the paragraphs
         // they share; measuring reads it there, and laying the text out replaces it.
         if next.text_layout().is_none()
@@ -284,7 +285,13 @@ pub(in crate::runtime) fn release_kept_layouts(
         {
             next.set_text_layout(Some(l));
         }
-        if let (Some((_, shape)), Some(now)) = (was.shape(), next.text_spec()) && now.shape() != was.shape() && edited(was.display_str(o.input.as_deref()), now.display_str(next.input.as_deref())) {
+        // `ParagraphLayout` shapes each paragraph under its own key (not `TextSystem::shapes`),
+        // so skip the full-document `edited()` memcmp and `supersede` sweep for paragraph layouts.
+        if !was_paragraphs
+            && let (Some((_, shape)), Some(now)) = (was.shape(), next.text_spec())
+            && now.shape() != was.shape()
+            && edited(was.display_str(o.input.as_deref()), now.display_str(next.input.as_deref()))
+        {
             text.supersede(shape);
         }
     }

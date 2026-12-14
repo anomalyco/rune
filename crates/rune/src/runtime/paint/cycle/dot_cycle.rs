@@ -463,7 +463,14 @@ impl RuntimeCore {
                     Some(amb) => *amb = Some(amb.map_or(dt, |a| a.min(dt))),
                     None => self.paint.dot_cycle_ambient = Some(self.paint.dot_cycle_ambient.map_or(dt, |a| a.min(dt))),
                 }
-                self.motion.arm_loop_wake(self.clock + dt, self.t + dt * f64::from(self.time_scale));
+                let hz = f64::from(spec.effective_fps());
+                let next_clock = if self.clock >= 0.0 {
+                    (((self.clock * hz) + 1e-9).floor() + 1.0) / hz
+                } else {
+                    self.clock + dt
+                };
+                let wait = (next_clock - self.clock).max(1e-9);
+                self.motion.arm_loop_wake(next_clock, self.t + wait * f64::from(self.time_scale));
             }
         } else if self.time_scale > 0.0 && node_time_scale > 0.0 {
             self.motion.mark_loops_active(true);

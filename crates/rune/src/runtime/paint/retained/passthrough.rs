@@ -7,6 +7,7 @@ use rune_motion::{Vec2, prop};
 use rune_paint::Kind;
 
 use super::keep::{ACTIVE_CAPTURE_SLOT, BASE_CAPTURE_SLOT, CloseIneligibleMemo};
+use super::virtual_window::auto_retained_layer_id;
 use crate::present::{
     CapturedLayer, ClipProvenance, FallbackPose, FallbackReason, LayerTraits, OpenRetainedCapture,
     PaintedCoverage, RetainedLayerId, RetainedLayerSpec,
@@ -527,13 +528,8 @@ impl RuntimeCore {
             if !traits.is_eligible() {
                 continue;
             }
-            for (idx, node) in self.tree.nodes.iter().enumerate() {
-                let matches_id = node
-                    .cold
-                    .get()
-                    .and_then(|c| c.retained_layer.as_deref())
-                    .is_some_and(|s| s.id == *id);
-                if matches_id
+            for idx in 0..self.tree.nodes.len() {
+                if self.node_retained_layer_id(idx) == Some(*id)
                     && let Ok(Some((_, v))) = self.structural_virtual_list_for_viewport(idx)
                     && v.has_deferred_overscan_fill()
                 {
@@ -562,12 +558,7 @@ impl RuntimeCore {
                 continue;
             }
             for (idx, node) in self.tree.nodes.iter().enumerate() {
-                let matches_id = node
-                    .cold
-                    .get()
-                    .and_then(|c| c.retained_layer.as_deref())
-                    .is_some_and(|s| s.id == *id);
-                if !matches_id
+                if self.node_retained_layer_id(idx) != Some(*id)
                     || node.scroll.is_none()
                     || node.hidden()
                     || node.inert()
@@ -657,21 +648,15 @@ impl RuntimeCore {
                 continue;
             }
             for (idx, node) in self.tree.nodes.iter().enumerate() {
-                let matches_id = node
-                    .cold
-                    .get()
-                    .and_then(|c| c.retained_layer.as_deref())
-                    .is_some_and(|s| s.id == *id);
-                if !matches_id || node.scroll.is_none() || !node.scroll_axes.y() || node.scroll_axes.x() {
+                if self.node_retained_layer_id(idx) != Some(*id)
+                    || node.scroll.is_none()
+                    || !node.scroll_axes.y()
+                    || node.scroll_axes.x()
+                {
                     continue;
                 }
-                let Some(st) = self.scroll.scrolls.get(&node.id) else {
-                    continue;
-                };
-                let drawn_y = match st.drawn {
-                    crate::runtime::PixelHold::Unseen => None,
-                    _ => Some(st.drawn.y()),
-                };
+                let Some(st) = self.scroll.scrolls.get(&node.id) else { continue };
+                let drawn_y = (!matches!(st.drawn, crate::runtime::PixelHold::Unseen)).then(|| st.drawn.y());
                 for j in (idx + 1)..self.tree.nodes.len() {
                     if !self.is_descendant_of(j, idx) {
                         break;
@@ -693,46 +678,65 @@ impl RuntimeCore {
     }
 
     #[inline]
-    fn retained_hints_slot(&self) -> std::rc::Rc<std::cell::RefCell<std::cell::Cell<RuntimeRetainedHints>>> {
+    pub(super) fn retained_hints(&self) -> RuntimeRetainedHints {
         let _scope = self.host.companion.scope(self.commit.commit_gen());
-        crate::runtime_slot(|| std::cell::Cell::new(RuntimeRetainedHints::default()), None)
+        crate::runtime_slot(|| std::cell::Cell::new(RuntimeRetainedHints::default()), None).borrow().get()
+    }
+
+    #[inline]
+    pub(super) fn update_retained_hints(&self, f: impl FnOnce(&mut RuntimeRetainedHints)) {
+        let _scope = self.host.companion.scope(self.commit.commit_gen());
+        let slot = crate::runtime_slot(|| std::cell::Cell::new(RuntimeRetainedHints::default()), None);
+        let mut h = slot.borrow().get();
+        f(&mut h);
+        slot.borrow().set(h);
     }
 
     #[inline]
     pub(super) fn note_lazy_pose_arm_viewport(&self, viewport: Option<rune_motion::NodeId>) {
-        let slot = self.retained_hints_slot();
-        let mut h = slot.borrow().get();
-        h.lazy_arm_viewport = viewport;
-        slot.borrow().set(h);
+        self.update_retained_hints(|h| h.lazy_arm_viewport = viewport);
     }
 
     #[inline]
     pub(in crate::runtime) fn lazy_pose_arm_viewport(&self) -> Option<rune_motion::NodeId> {
-        if self.paint.present.is_none() {
-            return None;
-        }
-        self.retained_hints_slot().borrow().get().lazy_arm_viewport
+        self.paint.present.as_ref().and_then(|_| self.retained_hints().lazy_arm_viewport)
+    }
+
+    #[inline]
+    pub(super) fn auto_pose_viewport(&self) -> Option<rune_motion::NodeId> {
+        (self.tree.has_retained_layer || self.paint.present.is_some())
+            .then(|| self.retained_hints().auto_pose_viewport)
+            .flatten()
+    }
+
+    /// Returns the explicit or active implicit auto-pose `RetainedLayerId` for node `idx`.
+    #[inline]
+    pub(super) fn node_retained_layer_id(&self, idx: usize) -> Option<RetainedLayerId> {
+        let node = self.tree.nodes.get(idx)?;
+        node.cold
+            .get()
+            .and_then(|c| c.retained_layer.as_deref())
+            .map(|s| s.id)
+            .or_else(|| (self.auto_pose_viewport() == Some(node.id)).then(|| auto_retained_layer_id(node.id)))
     }
 
     pub(super) fn record_chrome_memo_key(&self, id: RetainedLayerId, key: u64) {
-        let slot = self.retained_hints_slot();
-        let mut h = slot.borrow().get();
-        if let Some(s) = h.chrome_memo_keys.iter_mut().find(|e| e.is_some_and(|(i, _)| i == id)) {
-            *s = Some((id, key));
-        } else if let Some(s) = h.chrome_memo_keys.iter_mut().find(|e| e.is_none()) {
-            *s = Some((id, key));
-        } else {
-            h.chrome_memo_keys.rotate_left(1);
-            h.chrome_memo_keys[3] = Some((id, key));
-        }
-        slot.borrow().set(h);
+        self.update_retained_hints(|h| {
+            if let Some(s) = h.chrome_memo_keys.iter_mut().find(|e| e.is_some_and(|(i, _)| i == id))
+            {
+                *s = Some((id, key));
+            } else if let Some(s) = h.chrome_memo_keys.iter_mut().find(|e| e.is_none()) {
+                *s = Some((id, key));
+            } else {
+                h.chrome_memo_keys.rotate_left(1);
+                h.chrome_memo_keys[3] = Some((id, key));
+            }
+        });
     }
 
     #[inline]
     fn chrome_memo_key_for(&self, id: RetainedLayerId) -> Option<u64> {
-        self.retained_hints_slot()
-            .borrow()
-            .get()
+        self.retained_hints()
             .chrome_memo_keys
             .into_iter()
             .flatten()
@@ -741,14 +745,9 @@ impl RuntimeCore {
 
     #[inline]
     fn clear_chrome_memo_key(&self, id: RetainedLayerId) {
-        let slot = self.retained_hints_slot();
-        let mut h = slot.borrow().get();
-        for s in &mut h.chrome_memo_keys {
-            if s.is_some_and(|(i, _)| i == id) {
-                *s = None;
-            }
-        }
-        slot.borrow().set(h);
+        self.update_retained_hints(|h| {
+            h.chrome_memo_keys.iter_mut().for_each(|s| if s.is_some_and(|(i, _)| i == id) { *s = None; });
+        });
     }
 
     /// Classifies why `viewport_id` currently has no armed GPU pose layer.
@@ -788,7 +787,11 @@ impl RuntimeCore {
 }
 
 #[derive(Clone, Copy, Default)]
-struct RuntimeRetainedHints {
-    lazy_arm_viewport: Option<rune_motion::NodeId>,
+pub(super) struct RuntimeRetainedHints {
+    pub(super) lazy_arm_viewport: Option<rune_motion::NodeId>,
+    pub(super) auto_pose_viewport: Option<rune_motion::NodeId>,
+    pub(super) auto_pose_set_tree_flag: bool,
+    pub(super) auto_pose_commit_gen: u64,
+    pub(super) auto_pose_nodes_gen: u64,
     chrome_memo_keys: [Option<(RetainedLayerId, u64)>; 4],
 }

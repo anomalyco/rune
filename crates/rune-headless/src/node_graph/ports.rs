@@ -104,7 +104,7 @@ pub(super) fn default_port_visual(
     let dot_color = if ctx.connecting_source { look.focus_ring } else { look.port_tone(port.tone) };
     let dot_size = if ctx.connecting_source { ctx.radius * 2.4 } else { ctx.radius * 2.0 };
     let ring_color = if ctx.connecting_source { look.port_active_ring } else { look.port_ring };
-    match ctx.shape {
+    let visual = match ctx.shape {
         PortShape::Circle => el()
             .size(dot_size, dot_size)
             .radius(dot_size * 0.5)
@@ -128,7 +128,8 @@ pub(super) fn default_port_visual(
                 .stroke_with(pts, true, 1.5, LineCap::Round, ring_color);
             canvas(shape).size(dot_size, dot_size).a11y_hidden()
         }
-    }
+    };
+    visual.instant_changes()
 }
 
 /// Minimal headless fallback node/group body painted solely from [`NodeGraphLook`].

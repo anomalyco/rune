@@ -174,7 +174,7 @@ fn compact_four_to_eight_node_row_memos_park_and_splice_cleanly() {
 fn parked_flat_core_deduplicates_memo_closures_and_charges_unmemoized_list_closures() {
     use std::borrow::Cow;
 
-    use crate::ScrollSpec;
+    use crate::{GrowthSpec, ScrollSpec};
 
     struct ClosureTab {
         active: usize,
@@ -251,7 +251,7 @@ fn parked_flat_core_deduplicates_memo_closures_and_charges_unmemoized_list_closu
                 .w_full()
                 .h(200.0)
                 .scroll(ScrollSpec { stick_bottom: false })
-                .child(col().key("rows").w_full().virtual_rows(
+                .child(col().key("rows").w_full().growth(GrowthSpec::default()).virtual_rows(
                     6,
                     20.0,
                     |_: &ClosureTab, i| Cow::Owned(format!("vr-{i}")),
@@ -320,7 +320,6 @@ fn live_virtual_list_skips_individual_row_parking_while_unmounted_tab_and_list_s
         let body = if s.tab == 0 {
             crate::memo::region("list-tab", || {
                 col()
-                    .key("scroll-host")
                     .w_full()
                     .h(200.0)
                     .scroll(ScrollSpec { stick_bottom: false })
@@ -380,6 +379,17 @@ fn live_virtual_list_skips_individual_row_parking_while_unmounted_tab_and_list_s
         0,
         "scrolled-out row memos under a still-mounted virtual list must not park",
     );
+    assert_eq!(rt.commit.memo.parked.entry_index_len(), 0);
+
+    // Scroll back to y = 0.0 before leaving Tab 0 so the parked snapshot captures the top window
+    // and warm-splices cleanly on Tab 0 return (a scroll request during return disqualifies splice).
+    rt.update(|s, tx| {
+        tx.instant();
+        tx.scroll_to_y("list-tab", 0.0);
+        s.tick += 1;
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.commit.memo.parked.len(), 0);
     assert_eq!(rt.commit.memo.parked.entry_index_len(), 0);
 
     // Switch to Tab 1 (unmounting the whole virtual list): `FlatTarget::List` must still park.

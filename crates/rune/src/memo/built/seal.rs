@@ -427,7 +427,7 @@ pub(super) fn seal_memo_el(
 
     let mut bytes = vec_cap_bytes(&el.children);
     let shared = shared_root.or_else(|| el.cold.memo_ref().map(|b| &b.root));
-    if let Some(k) = el.key.as_deref() {
+    if let Some(k) = el.key.shared_str() {
         bytes = bytes.saturating_add(k.len());
     }
     if let Some(m) = el.memo_children() {

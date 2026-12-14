@@ -268,8 +268,8 @@ impl Measurement<'_> {
                 {
                     row_end += 1;
                 }
-                if let Some(k) = &self.nodes[cur].key {
-                    mounted_rows.insert(k.to_string(), (cur, row_end));
+                if let Some(k) = self.nodes[cur].key.as_deref() {
+                    mounted_rows.insert(k.to_owned(), (cur, row_end));
                 }
                 cur = row_end;
             }
