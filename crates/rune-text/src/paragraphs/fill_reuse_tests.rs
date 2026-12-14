@@ -239,16 +239,25 @@ fn filled_repeated_lines_match_cold_non_deferred_parity_and_isolate_snapshots() 
     ));
     assert_full_parity(&edited, &cold_ed, &samples_ed, "edited-vs-cold");
 
-    // Fallback `lay_out_paragraphs` rebuild (>= LAZY_MIN inserted lines) on a partially-filled
-    // doc with shared repeated rows must re-seed exact deduplicated `cost_stats`.
-    let mut pl_part = expect_paragraphs(ts.layout_text(&editor_input(&doc, &[], style), true, 1.0, Some(640.0), Alignment::Start, None));
+    // Fallback `lay_out_paragraphs` rebuild (>= LAZY_MIN inserted lines) on a fresh TextSystem
+    // with partially-filled shared rows must re-seed exact deduplicated `cost_stats` and preserve
+    // cached glyph quads for surviving shared siblings when one instance is superseded.
+    let mut ts_fb = local_text_system();
+    let mut pl_part = expect_paragraphs(ts_fb.layout_text(&editor_input(&doc, &[], style), true, 1.0, Some(640.0), Alignment::Start, None));
+    assert!(pl_part.waiting(), "fresh TextSystem layout must start deferred");
     let lh = pl_part.waiting_ascii().expect("ascii").height;
-    let _ = ts.fill_paragraphs_in_place(&mut pl_part, Duration::MAX, (4.0 * lh, 24.0 * lh), 0.0);
+    let _ = ts_fb.fill_paragraphs_in_place(&mut pl_part, Duration::MAX, (4.0 * lh, 24.0 * lh), 0.0);
     assert!(pl_part.waiting() && Rc::ptr_eq(&pl_part.paragraphs[4].layout, &pl_part.paragraphs[11].layout));
+    ts_fb.set_glyph_inks(Color::WHITE, &[]);
+    let mut quads = Vec::new();
+    ts_fb.glyphs_in_band_cached(&pl_part.paragraphs[4].layout, [0.0, 0.0], 1.0, false, f32::NEG_INFINITY..f32::INFINITY, &mut quads);
+    assert_eq!(ts_fb.glyph_cache.len(), 1);
     let mut prepended: Vec<String> = (0..10).map(|i| format!("inserted banner {i}")).collect();
-    prepended.extend(lines.iter().cloned());
+    let mut fb_lines = lines.clone();
+    fb_lines[4] = "INFO superseded first shared row".to_owned();
+    prepended.extend(fb_lines);
     let (doc_big, _) = build_doc(&prepended);
-    let rebuilt = expect_paragraphs(ts.layout_text(
+    let rebuilt = expect_paragraphs(ts_fb.layout_text(
         &editor_input(&doc_big, &[], style),
         true,
         1.0,
@@ -258,6 +267,7 @@ fn filled_repeated_lines_match_cold_non_deferred_parity_and_isolate_snapshots() 
     ));
     assert!(rebuilt.waiting());
     assert_eq!(rebuilt.cache_cost_fast(), rebuilt.cache_cost_parts_uncounted().0, "fallback rebuild cost_stats parity");
+    assert_eq!(ts_fb.glyph_cache.len(), 1, "retire_superseded must not evict glyph quads of surviving shared siblings");
 }
 
 #[test]
@@ -333,6 +343,7 @@ fn fill_reuse_excludes_spans_line_layouts_indent_long_wrapped_rtl_and_epoch() {
 
     // 5. Font / shaped_epoch change blocks stale fill and forces fresh non-aliased Rc on rebuild.
     let mut pl_ep = expect_paragraphs(ts.layout_text(&editor_input(&doc, &[], style), true, 1.0, Some(640.0), Alignment::Start, None));
+    assert!(pl_ep.waiting());
     let lh = pl_ep.waiting_ascii().expect("ascii").height;
     let _ = ts.fill_paragraphs_in_place(&mut pl_ep, Duration::MAX, (4.0 * lh, 12.0 * lh), 0.0);
     let old_shared = Rc::clone(&pl_ep.paragraphs[5].layout);
@@ -419,4 +430,29 @@ fn layout_tracker_charges_shared_fill_layouts_once_and_zeroes_on_evict_clear() {
     assert_eq!(ts.paragraphs.tracked_active_bytes(), 0, "active bytes must return to 0 after unpinned clear");
     assert_eq!(ts.paragraphs.detached_bytes(), 0, "shared non-empty layouts must not leak detached bytes on clear");
     assert_eq!(ts.paragraphs.detached_count(), 0, "shared non-empty layouts must not leave phantom detached entries");
+
+    // Independently retained row Rc: evicting and dropping `pl3` must keep `LAYOUTS_GAUGE`
+    // charging the retained shared row until that external Rc is dropped.
+    let mut pl3 = expect_paragraphs(ts.layout_text(&spec, true, 1.0, Some(640.0), Alignment::Start, None));
+    assert!(pl3.waiting());
+    let _ = ts.fill_paragraphs_in_place(&mut pl3, Duration::MAX, (4.0 * lh, 43.5 * lh), 0.0);
+    let ext_row = Rc::clone(&pl3.paragraphs[4].layout);
+    let ext_cost = crate::layout::cache::layout_heap_bytes(&ext_row);
+    assert!(ext_cost > 0);
+    ts.last_paragraphs = None;
+    ts.paragraphs.clear();
+    assert_eq!(ts.paragraphs.tracked_active_bytes(), 0);
+    drop(pl3);
+    ts.paragraphs.prune_detached();
+    assert_eq!(ts.paragraphs.detached_count(), 1, "externally retained shared row must stay detached after pl3 drops");
+    assert_eq!(ts.paragraphs.detached_bytes(), ext_cost, "detached bytes must match retained shared row");
+    assert_eq!(ts.paragraphs.detached_gauge_bytes(), ext_cost);
+    if procwatch::gauges_enabled() {
+        assert!(crate::layout::cache::LAYOUTS_GAUGE.get() >= ext_cost as i64);
+    }
+    drop(ext_row);
+    ts.paragraphs.prune_detached();
+    assert_eq!(ts.paragraphs.detached_count(), 0);
+    assert_eq!(ts.paragraphs.detached_bytes(), 0);
+    assert_eq!(ts.paragraphs.detached_gauge_bytes(), 0);
 }

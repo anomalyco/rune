@@ -739,19 +739,19 @@ impl Cache<Rc<ParagraphLayout>> {
 fn try_release_standalone_paragraph(pl: &ParagraphLayout, tracker: &mut LayoutTracker) -> bool {
     let pl_addr = Rc::as_ptr(&pl.paragraphs).addr();
     if !procwatch::gauges_enabled() || tracker.active_refs(pl_addr) != 1 { return false; }
-    let (mut blank_buf, mut blank_len) = ([(0usize, 0u32); 4], 0usize);
-    let mut blank_overflow: Option<rustc_hash::FxHashMap<usize, u32>> = None;
+    let (mut blank_buf, mut blank_len) = ([(0usize, 0u32, 0usize); 4], 0usize);
+    let mut blank_overflow: Option<rustc_hash::FxHashMap<usize, (u32, usize)>> = None;
     for p in pl.paragraphs.iter() {
         if !p.is_shaped() { continue; }
-        let addr = Rc::as_ptr(&p.layout).addr();
-        if Rc::strong_count(&p.layout) > 1 {
-            if let Some((_, c)) = blank_buf[..blank_len].iter_mut().find(|(a, _)| *a == addr) { *c += 1; }
-            else if blank_len < blank_buf.len() { blank_buf[blank_len] = (addr, 1); blank_len += 1; }
-            else { *blank_overflow.get_or_insert_with(rustc_hash::FxHashMap::default).entry(addr).or_insert(0) += 1; }
+        let (addr, sc) = (Rc::as_ptr(&p.layout).addr(), Rc::strong_count(&p.layout));
+        if sc > 1 {
+            if let Some((_, c, _)) = blank_buf[..blank_len].iter_mut().find(|(a, _, _)| *a == addr) { *c += 1; }
+            else if blank_len < blank_buf.len() { blank_buf[blank_len] = (addr, 1, sc); blank_len += 1; }
+            else { blank_overflow.get_or_insert_with(rustc_hash::FxHashMap::default).entry(addr).or_insert((0, sc)).0 += 1; }
         } else if tracker.active_refs(addr) != 1 { return false; }
     }
-    if blank_buf[..blank_len].iter().any(|&(a, c)| tracker.active_refs(a) != c)
-        || blank_overflow.as_ref().is_some_and(|m| m.iter().any(|(&a, &c)| tracker.active_refs(a) != c)) { return false; }
+    if blank_buf[..blank_len].iter().any(|&(a, c, sc)| sc > c as usize || tracker.active_refs(a) != c)
+        || blank_overflow.as_ref().is_some_and(|m| m.iter().any(|(&a, &(c, sc))| sc > c as usize || tracker.active_refs(a) != c)) { return false; }
     let mut total = u64::from(tracker.remove_active_exact(pl_addr));
     for p in pl.paragraphs.iter() { if p.is_shaped() { total = total.saturating_add(u64::from(tracker.remove_active_exact(Rc::as_ptr(&p.layout).addr()))); } }
     tracker.sync_active_gauge();
