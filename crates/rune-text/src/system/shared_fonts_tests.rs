@@ -626,3 +626,65 @@ fn warm_remaining_bundled_inter_populates_all_weights_after_regular_publishes() 
     weights.sort_by(f32::total_cmp);
     assert_eq!(weights, vec![400.0, 500.0, 600.0]);
 }
+
+#[cfg(all(
+    not(all(target_arch = "wasm32", target_os = "unknown")),
+    any(test, feature = "embedded-fonts"),
+))]
+#[test]
+fn lazy_bundled_inter_matches_fully_warmed_css_weight_selection_across_all_weights() {
+    use crate::fonts::default_fonts::BundledInterMask;
+    use rune_core::tok::{Family, TextStyle};
+
+    let first_glyph_blob_id = |layout: &parley::Layout<crate::Ink>| {
+        layout
+            .lines()
+            .flat_map(|line| line.items())
+            .find_map(|item| match item {
+                parley::PositionedLayoutItem::GlyphRun(run) => Some(run.run().font().data.id()),
+                _ => None,
+            })
+            .expect("shaped glyph run")
+    };
+
+    let warmed = SharedDefaultFonts::new();
+    warmed.warm_remaining_bundled_inter();
+    let mut ts_warm = TextSystem::new_with_shared_default(&warmed, ("Inter", "ui-monospace"));
+
+    for weight in [100.0, 300.0, 400.0, 401.0, 425.0, 450.0, 500.0, 549.0, 550.0, 600.0, 700.0, 900.0] {
+        let cold = SharedDefaultFonts::new();
+        let mut ts_cold = TextSystem::new_with_shared_default(&cold, ("Inter", "ui-monospace"));
+
+        let cold_layout = ts_cold.layout_rich("Shelf Bench", &[], TextStyle::new(14.0, weight), 1.0, None);
+        let warm_layout = ts_warm.layout_rich("Shelf Bench", &[], TextStyle::new(14.0, weight), 1.0, None);
+        assert_eq!(
+            first_glyph_blob_id(&cold_layout),
+            first_glyph_blob_id(&warm_layout),
+            "cold lazy Inter glyph face at weight {weight} must match fully-warmed Inter identically",
+        );
+        let cold_primary = ts_cold.primary_font(Family::Sans, weight, false).expect("cold primary");
+        let warm_primary = ts_warm.primary_font(Family::Sans, weight, false).expect("warm primary");
+        assert_eq!(
+            cold_primary.blob.id(),
+            warm_primary.blob.id(),
+            "cold lazy primary_font at weight {weight} must match fully-warmed Inter identically",
+        );
+
+        let mask = cold.state.bundled_inter_mask();
+        if weight <= 400.0 {
+            assert_eq!(mask, BundledInterMask::REGULAR_400, "weight {weight} stays Regular400-only");
+        } else if weight <= 500.0 {
+            assert_eq!(
+                mask,
+                BundledInterMask::REGULAR_400.union(BundledInterMask::MEDIUM_500),
+                "weight {weight} inflates Medium500 without SemiBold600",
+            );
+        } else if weight >= 550.0 {
+            assert_eq!(
+                mask,
+                BundledInterMask::REGULAR_400.union(BundledInterMask::SEMIBOLD_600),
+                "weight {weight} inflates SemiBold600 without Medium500",
+            );
+        }
+    }
+}

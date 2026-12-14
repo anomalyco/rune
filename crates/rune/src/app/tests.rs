@@ -927,10 +927,11 @@ fn init_send_propagates_prewarm_panic_on_join() {
         },
     );
     app.start_prewarm_init();
-    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let _ = app.try_into_parts(None);
-    }));
-    let payload = caught.expect_err("prewarm panic must propagate via resume_unwind");
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| app.try_into_parts(None)));
+    let payload = match caught {
+        Ok(_) => panic!("prewarm panic must propagate via resume_unwind"),
+        Err(payload) => payload,
+    };
     let msg = payload
         .downcast_ref::<&str>()
         .copied()
@@ -938,4 +939,42 @@ fn init_send_propagates_prewarm_panic_on_join() {
         .unwrap_or("");
     assert!(msg.contains("prewarm boom"), "unexpected panic payload: {msg:?}");
     assert!(!finish_ran.load(Ordering::SeqCst), "finish must not run when prewarm panics");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn init_send_drop_reaps_running_worker_without_leaking_or_double_panicking() {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::mpsc;
+
+    let finished = Arc::new(AtomicBool::new(false));
+    let f_worker = Arc::clone(&finished);
+    let (started_tx, started_rx) = mpsc::channel();
+    let spec = AppSpec::<u32>::without_init("DropReap", (200.0, 120.0), |_: &u32, _: &mut Cx<u32>| el());
+    let mut app = App::new(spec).init_send(
+        move || {
+            started_tx.send(()).expect("signal started");
+            std::thread::sleep(std::time::Duration::from_millis(15));
+            f_worker.store(true, Ordering::SeqCst);
+            7u32
+        },
+        |v| v,
+    );
+    app.start_prewarm_init();
+    started_rx.recv().expect("worker started");
+    drop(app);
+    assert!(
+        finished.load(Ordering::SeqCst),
+        "dropping App with Running init_send must join and reap the worker before returning",
+    );
+
+    // Dropping a Running panicking worker during an unwind must not double-panic.
+    let spec_p = AppSpec::<u32>::without_init("DropPanic", (200.0, 120.0), |_: &u32, _: &mut Cx<u32>| el());
+    let mut panicking_app = App::new(spec_p).init_send(|| -> u32 { panic!("worker fail") }, |v| v);
+    panicking_app.start_prewarm_init();
+    let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let _guard = panicking_app;
+        panic!("startup unwind");
+    }));
+    assert!(unwind.is_err(), "outer unwind must complete without aborting from double-panic");
 }

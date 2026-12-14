@@ -332,7 +332,7 @@ impl TextSystem {
     }
 
     /// Lazily inflates and registers bundled Inter `Medium500` / `SemiBold600` into a shared
-    /// default collection before glyph layout whenever a query or shape requests `weight > 425.0`.
+    /// default collection before glyph layout whenever a query or shape requests `weight > 400.0`.
     #[inline]
     fn ensure_bundled_inter_for_weight(&mut self, weight: f32) {
         #[cfg(all(
@@ -340,7 +340,7 @@ impl TextSystem {
             any(test, feature = "embedded-fonts"),
         ))]
         {
-            if weight <= 425.0 {
+            if !weight.is_finite() || weight <= 400.0 {
                 return;
             }
             let Some(shared) = self.shared_fonts.as_ref() else {

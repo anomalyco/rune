@@ -240,6 +240,8 @@ impl Measurement<'_> {
                 && !scroll_ctx.resize_proportion
                 && !has_pending_scroll_request
                 && (!v.no_anchor || v.fill_mode() == crate::el::VirtualFill::Lazy)
+                && el.cold.virtual_row_heights.is_none()
+                && el.cold.virtual_row_estimates.is_none()
                 && v.sticky_headers.is_none()
                 && target_full_rows.is_none()
                 && self.focused.is_none()
@@ -464,7 +466,7 @@ impl Measurement<'_> {
         {
             undo.promote_full(path, v);
         }
-        let (mut heights_changed, mut estimates_changed) = v.sync_extents_checked(
+        let (heights_changed, estimates_changed) = v.sync_extents_checked(
             el.cold.virtual_row_heights.as_ref(),
             heights_key,
             el.cold.virtual_row_estimates.as_ref(),
@@ -482,49 +484,8 @@ impl Measurement<'_> {
                 exact_need,
             },
         );
-        let mut prefix_bootstrapped =
+        let prefix_bootstrapped =
             frame0_prefix_cap.is_some() && source.is_some_and(|rows| v.keys.len() < rows.count);
-        if prefix_bootstrapped
-            && (heights_changed || estimates_changed)
-            && v.prefix(v.row_count()) < f64::from(v.viewport)
-            && let Some(rows) = source
-        {
-            // Known heights / estimates in `0..cap` were shorter than `estimate` and do not cover
-            // the viewport; hydrate all keys immediately so Frame 0 covers 100% of the viewport.
-            prefix_bootstrapped = false;
-            let full_keys = rows.collect_keys(state);
-            let (_, renamed) = v.set_keys_deduping_notifying(full_keys, self.commits, None, false, |_| {});
-            if !renamed.is_empty() {
-                let sibling_count = v.keys.len();
-                let duplicates: Vec<_> = renamed.iter().map(|(_, key)| crate::input::key_diagnostics::DuplicateKey {
-                    key: key.clone(),
-                    parent_path: path.to_owned(),
-                    sibling_count,
-                    message: format!("duplicate virtual row key {key:?} under {path:?}; give rows unique keys"),
-                }).collect();
-                self.key_diagnostics.record_duplicates(duplicates);
-            }
-            let (hc, ec) = v.sync_extents_checked(
-                el.cold.virtual_row_heights.as_ref(),
-                heights_key,
-                el.cold.virtual_row_estimates.as_ref(),
-                estimates_key,
-                state,
-                crate::el::virtual_list::SyncContext {
-                    offset,
-                    pinned,
-                    anchor_key: None,
-                    same_keys: false,
-                    appended_from: None,
-                    allow_unchanged_skip: false,
-                    force_eager: v.grid_cols > 0 || is_rtl || scroll_ctx.resize_proportion || force_all,
-                    allow_offscreen_step: !self.hold_windows && self.pass.trusts_estimates(),
-                    exact_need,
-                },
-            );
-            heights_changed |= hc;
-            estimates_changed |= ec;
-        }
         let (post_offset, post_pinned) = virtual_list::enclosing_growth::locate_prelayout(
             enclosing_growth, path, list, prev_scroll, prior_list_extent, self.pass.trusts_estimates(),
             self.nodes, self.path_ids, self.node_index, self.motion, self.virtuals, raw_scroll_offset, held,
@@ -588,6 +549,7 @@ impl Measurement<'_> {
         // A live-only check's commit keeps the rows mounted now while they still cover the
         // viewport, as skipping the commit would: re-picking the overscan for a viewport that
         // changed since would build rows the handler had nothing to do with.
+        v.prefix_bootstrap = None;
         if self.hold_windows && !restored && same && !sole_changed && !overscan_changed && !fill_changed && !sticky_changed && !grid_cols_changed && !heights_changed && !estimates_changed && self.pass.spreads_rows() && !force_all && !v.needs_window(offset, pinned) {
             v.hold(offset, pinned);
         } else {
@@ -603,6 +565,10 @@ impl Measurement<'_> {
             if tail_rows > 0 {
                 let tail_extent =
                     (tail_rows as f64) * (f64::from(estimate) + f64::from(v.gap_val()));
+                v.prefix_bootstrap = Some(crate::el::virtual_list::PrefixBootstrap {
+                    total_items: rows.count,
+                    tail_extent,
+                });
                 v.after_f64 += tail_extent;
                 v.after = v.after_f64 as f32;
                 (v.layout_origin, v.tail_omitted) = if v.should_rebase() {

@@ -80,8 +80,20 @@ fn frame0_prefix_bootstrap_preserves_total_extent_and_hydrates_on_virtual_fill()
     let path = "vp/rows";
     let scroll_id = rt.core().tree.id_of_path("vp").expect("vp id");
     let max_f0 = rt.core().scroll.scrolls[&scroll_id].max;
+    let extent_f0 = rt.core().commit.virtuals[path].extent();
     let keys_f0 = rt.core().commit.virtuals[path].keys.len();
+    let logical_f0 = rt.core().commit.virtuals[path].logical_item_count();
     let deferred_f0 = rt.core().commit.virtuals[path].has_deferred_overscan_fill();
+
+    assert_eq!(
+        logical_f0, COUNT,
+        "Frame 0 logical_item_count must preserve full count"
+    );
+    assert_eq!(
+        extent_f0.to_bits(),
+        EXPECTED_CONTENT_H.to_bits(),
+        "Frame 0 VirtualList::extent() must match full 1000-row extent bit-for-bit",
+    );
 
     assert!(
         keys_f0 < 64 && key_calls.get() < 64,
@@ -103,6 +115,11 @@ fn frame0_prefix_bootstrap_preserves_total_extent_and_hydrates_on_virtual_fill()
         assert!(fill_frames <= 12, "virtual_fill must settle promptly");
     }
     let max_settled = rt.core().scroll.scrolls[&scroll_id].max;
+    assert_eq!(
+        rt.core().commit.virtuals[path].extent().to_bits(),
+        extent_f0.to_bits(),
+        "settled VirtualList::extent() must match Frame 0 extent bit-for-bit",
+    );
     assert_eq!(
         rt.core().commit.virtuals[path].keys.len(),
         COUNT,
@@ -259,5 +276,228 @@ fn frame0_prefix_bootstrap_hydrates_immediately_on_programmatic_scroll_to() {
         rt.core().commit.virtuals[path].range.contains(&500),
         "target row 500 must be mounted after jump: {:?}",
         rt.core().commit.virtuals[path].range,
+    );
+}
+
+#[test]
+fn frame0_prefix_bootstrap_scroll_key_to_beyond_prefix_hydrates_and_lands() {
+    const COUNT: usize = 1000;
+    const VIEW_H: f32 = 300.0;
+    const ROW_H: f32 = 30.0;
+
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let list = col()
+            .key("rows")
+            .w_full()
+            .growth(GrowthSpec::default())
+            .virtual_rows(
+                COUNT,
+                ROW_H,
+                |_: &(), i| Cow::Owned(format!("r-{i}")),
+                |_: &(), _| el().w_full().h(ROW_H).fill(Color::WHITE),
+            );
+        col()
+            .key("vp")
+            .size(320.0, VIEW_H)
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .child(list)
+    }
+
+    let path = "vp/rows";
+    let mut rt = Runtime::new((), view, (320.0, VIEW_H), Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert!(rt.core().commit.virtuals[path].has_unhydrated_prefix());
+    assert!(rt.core().commit.virtuals[path].keys.len() < 64);
+
+    // Issue a state-unchanged keyed scroll to row 500 (well beyond the Frame-0 prefix).
+    rt.update_if(|_, tx| {
+        tx.scroll_key_to("r-500", 30.0);
+        false
+    });
+    rt.frame(1.0 / 120.0);
+    assert_eq!(
+        rt.core().commit.virtuals[path].keys.len(),
+        COUNT,
+        "scroll_key_to beyond prefix must hydrate all keys instead of silently dropping",
+    );
+    assert!(!rt.core().commit.virtuals[path].has_unhydrated_prefix());
+    assert!(
+        rt.core().commit.virtuals[path].range.contains(&500),
+        "scroll_key_to target row 500 must be mounted: {:?}",
+        rt.core().commit.virtuals[path].range,
+    );
+    let r500 = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("r-500"))
+        .expect("row 500 element");
+    assert!(
+        (r500.rect[1] - 30.0).abs() < 1.0,
+        "row 500 must land at y=30 pt, got {:?}",
+        r500.rect,
+    );
+}
+
+#[test]
+fn frame0_prefix_bootstrap_skips_heterogeneous_heights_and_hydrates_lazy_lists_and_a11y() {
+    const COUNT: usize = 500;
+    const VIEW_H: f32 = 300.0;
+    const ESTIMATE: f32 = 40.0;
+
+    // 1. Heterogeneous `virtual_row_heights` (including a shorter final row) must bypass prefix
+    //    bootstrap so Frame-0 extent and scroll max are exact.
+    fn view_known(_: &(), _: &mut Cx<()>) -> El {
+        let list = col()
+            .key("rows")
+            .w_full()
+            .growth(GrowthSpec::default())
+            .virtual_rows(
+                COUNT,
+                ESTIMATE,
+                |_: &(), i| Cow::Owned(format!("k-{i}")),
+                |_: &(), i| {
+                    let h = if i == COUNT - 1 {
+                        12.0
+                    } else {
+                        20.0 + (i % 5) as f32 * 10.0
+                    };
+                    el().w_full().h(h).fill(Color::WHITE)
+                },
+            )
+            .virtual_row_heights(|_: &(), i| {
+                if i == COUNT - 1 {
+                    12.0
+                } else {
+                    20.0 + (i % 5) as f32 * 10.0
+                }
+            });
+        col()
+            .key("vp")
+            .size(320.0, VIEW_H)
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .child(list)
+    }
+
+    let expected_known: f64 = (0..COUNT)
+        .map(|i| {
+            if i == COUNT - 1 {
+                12.0
+            } else {
+                20.0 + (i % 5) as f32 * 10.0
+            }
+        })
+        .sum();
+    let mut rt_known = Runtime::new((), view_known, (320.0, VIEW_H), Env::new(true, 1.0));
+    rt_known.frame(0.0);
+    let v_known = &rt_known.core().commit.virtuals["vp/rows"];
+    assert_eq!(
+        v_known.keys.len(),
+        COUNT,
+        "heterogeneous virtual_row_heights must bypass prefix"
+    );
+    assert!((v_known.extent() - expected_known).abs() < 1e-3);
+
+    // 2. Heterogeneous `virtual_row_estimates` must also bypass prefix bootstrap.
+    fn view_est(_: &(), _: &mut Cx<()>) -> El {
+        let list = col()
+            .key("rows")
+            .w_full()
+            .growth(GrowthSpec::default())
+            .virtual_rows(
+                COUNT,
+                ESTIMATE,
+                |_: &(), i| Cow::Owned(format!("e-{i}")),
+                |_: &(), i| {
+                    let h = if i % 2 == 0 { 24.0 } else { 64.0 };
+                    el().w_full().h(h).fill(Color::WHITE)
+                },
+            )
+            .virtual_row_estimates(|_: &(), i| if i % 2 == 0 { 24.0 } else { 64.0 });
+        col()
+            .key("vp")
+            .size(320.0, VIEW_H)
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .child(list)
+    }
+
+    let expected_est: f64 = (0..COUNT)
+        .map(|i| if i % 2 == 0 { 24.0 } else { 64.0 })
+        .sum();
+    let mut rt_est = Runtime::new((), view_est, (320.0, VIEW_H), Env::new(true, 1.0));
+    rt_est.frame(0.0);
+    let v_est = &rt_est.core().commit.virtuals["vp/rows"];
+    assert_eq!(
+        v_est.keys.len(),
+        COUNT,
+        "heterogeneous virtual_row_estimates must bypass prefix"
+    );
+    assert!((v_est.extent() - expected_est).abs() < 1e-3);
+
+    // 3. `VirtualFill::Lazy` uniform list bootstraps Frame-0 prefix, reports true logical count
+    //    for a11y on Frame 0, wakes Frame 1 to hydrate all keys, and then settles idle without
+    //    further offscreen overscan fills.
+    fn view_lazy(_: &(), _: &mut Cx<()>) -> El {
+        let list = col()
+            .key("rows")
+            .role("listbox")
+            .w_full()
+            .growth(GrowthSpec::default())
+            .virtual_fill(crate::VirtualFill::Lazy)
+            .virtual_rows(
+                COUNT,
+                30.0,
+                |_: &(), i| Cow::Owned(format!("l-{i}")),
+                |_: &(), _| el().role("option").w_full().h(30.0).fill(Color::WHITE),
+            );
+        col()
+            .key("vp")
+            .size(320.0, VIEW_H)
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .child(list)
+    }
+
+    let mut rt_lazy = Runtime::new((), view_lazy, (320.0, VIEW_H), Env::new(true, 1.0));
+    let anim_f0 = rt_lazy.frame(0.0);
+    assert!(rt_lazy.core().commit.virtuals["vp/rows"].has_unhydrated_prefix());
+    assert!(rt_lazy.core().commit.virtuals["vp/rows"].keys.len() < 64);
+    assert_eq!(
+        rt_lazy.core().commit.virtuals["vp/rows"].logical_item_count(),
+        COUNT
+    );
+    rt_lazy.a11y_activate("test");
+    let a11y_update = rt_lazy.a11y_update().expect("initial a11y update");
+    let listbox_size = a11y_update
+        .nodes
+        .iter()
+        .find_map(|(_, node)| (node.role() == accesskit::Role::ListBox).then(|| node.size_of_set()))
+        .flatten();
+    assert_eq!(
+        listbox_size,
+        Some(COUNT),
+        "a11y tree must report full item count on Frame 0 before hydration",
+    );
+    assert!(
+        anim_f0,
+        "VirtualFill::Lazy must still wake Frame 1 to hydrate Frame-0 prefix keys"
+    );
+
+    let anim_f1 = rt_lazy.frame(1.0 / 120.0);
+    assert!(!rt_lazy.core().commit.virtuals["vp/rows"].has_unhydrated_prefix());
+    assert_eq!(
+        rt_lazy.core().commit.virtuals["vp/rows"].keys.len(),
+        COUNT,
+        "Frame 1 must hydrate all keys even for VirtualFill::Lazy",
+    );
+    assert!(
+        !anim_f1,
+        "once hydrated, VirtualFill::Lazy must stop idle overscan fills"
     );
 }

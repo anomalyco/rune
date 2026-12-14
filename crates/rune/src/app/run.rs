@@ -78,6 +78,19 @@ impl<T: Send + 'static> PrewarmInitState<T> {
     }
 }
 
+impl<T> Drop for PrewarmInitState<T> {
+    fn drop(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Self::Running(handle) = std::mem::replace(self, Self::Taken) {
+            // Reap any in-flight `"rune-app-init"` worker when startup fails before
+            // `try_into_parts` (e.g. `EventLoop::build()` error, invalid `--scene`, or early
+            // drop) so user prewarm work never leaks detached past `App::try_run`. Ignore worker
+            // panics here so error/unwind paths never double-panic.
+            let _ = handle.join();
+        }
+    }
+}
+
 pub(super) trait PrewarmInit<S> {
     #[cfg(all(test, not(target_arch = "wasm32")))]
     fn start(&mut self);
@@ -147,7 +160,9 @@ impl<S: 'static> App<S> {
     /// On native windowed runs, `prewarm` begins right before the OS event loop initializes;
     /// headless runs, `--scene` failures, and `wasm32` keep `prewarm` lazy (running it
     /// synchronously only after scene validation succeeds, or dropping it unused on error).
-    /// Panics inside `prewarm` propagate onto the main thread when `finish` joins it. Scenes
+    /// Panics inside `prewarm` propagate onto the main thread when `finish` joins it; if startup
+    /// fails before `finish` runs (for example `EventLoop::build()` returns an error), dropping
+    /// `App` joins and reaps the in-flight worker cleanly without double-panicking. Scenes
     /// (`--scene`) and saved-state restoration still apply on top.
     pub fn init_send<T, P, F>(mut self, prewarm: P, finish: F) -> Self
     where

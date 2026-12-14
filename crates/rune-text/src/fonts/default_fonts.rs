@@ -73,16 +73,22 @@ impl BundledInterMask {
         Self(self.0 & !other.0)
     }
 
-    /// Returns the bundled Inter face mask needed to satisfy CSS weight matching for `weight`
-    /// with zero fallback flash (`<= 425.0` is served by `Regular400` alone).
+    /// Returns the bundled Inter face mask needed to match CSS Fonts Level 4 weight selection
+    /// identically to a fully-warmed `[400, 500, 600]` collection (zero timing variance):
+    /// - `<= 400.0` (and non-finite) always selects `Regular400`;
+    /// - `400.0 < w <= 500.0` searches ascending to `500` and selects `Medium500`;
+    /// - `500.0 < w < 550.0` loads both `Medium500` and `SemiBold600` for exact parity;
+    /// - `>= 550.0` selects `SemiBold600`.
     #[inline]
     pub(crate) const fn for_weight(weight: f32, has_face_weight_overrides: bool) -> Self {
-        if weight <= 425.0 {
+        if !weight.is_finite() || weight <= 400.0 {
             Self::NONE
         } else if has_face_weight_overrides {
             Self(Self::MEDIUM_500.0 | Self::SEMIBOLD_600.0)
         } else if weight <= 500.0 {
             Self::MEDIUM_500
+        } else if weight < 550.0 {
+            Self(Self::MEDIUM_500.0 | Self::SEMIBOLD_600.0)
         } else {
             Self::SEMIBOLD_600
         }

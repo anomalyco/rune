@@ -302,10 +302,39 @@ impl RuntimeCore {
         v.needs_window(offset, pinned)
     }
 
+    /// Whether any live virtual list still holds an unhydrated Frame-0 prefix key subset.
+    #[inline]
+    pub(in crate::runtime) fn has_unhydrated_virtual_prefix(&self) -> bool {
+        self.commit
+            .virtuals
+            .values()
+            .any(crate::el::virtual_list::VirtualList::has_unhydrated_prefix)
+    }
+
+    /// Hydrates any Frame-0 prefix-bootstrapped virtual list to its full key set before resolving
+    /// keyed scroll requests (`scroll_key_to`, `scroll_key_center_at`) that may target rows beyond
+    /// the initial prefix.
+    pub(in crate::runtime) fn hydrate_virtual_prefixes_for_offsets(
+        &mut self,
+        app: &mut dyn AppDriver,
+        requests: &[crate::runtime::scroll::offset::ScrollRequest],
+    ) {
+        if self.has_unhydrated_virtual_prefix()
+            && requests
+                .iter()
+                .any(|r| r.anchor != crate::runtime::scroll::offset::ScrollKeyAnchor::None)
+        {
+            self.commit_virtual_scroll(app, &Tx { commit: Commit::Instant, ..Tx::default() });
+        }
+    }
+
     /// Whether an index-built list should schedule a follow-up `VIRTUAL_FILL` frame:
-    /// `VirtualFill::Lazy` only wakes the runtime when its viewport is uncovered (never for
-    /// offscreen overscan), while `Budgeted` and `Eager` follow `wants_window`.
+    /// an unhydrated Frame-0 prefix always wakes Frame 1 to finish key hydration (even on
+    /// `VirtualFill::Lazy`); once hydrated, `Lazy` only wakes when its viewport is uncovered.
     fn wants_fill_frame(&self, path: &str, v: &crate::el::virtual_list::VirtualList) -> bool {
+        if v.has_unhydrated_prefix() {
+            return self.wants_window(path, v);
+        }
         if v.fill_mode() == crate::el::VirtualFill::Lazy {
             self.viewport_uncovered(path, v)
         } else {
@@ -332,7 +361,7 @@ impl RuntimeCore {
         for (path, v) in &self.commit.virtuals {
             if !v.indexed || !self.wants_fill_frame(path, v) { continue; }
             let (offset, pinned) = self.tree.virtual_window_offset(&self.scroll.scrolls, &self.motion, path, v);
-            unfilled += v.unfilled(offset, pinned);
+            unfilled += v.unfilled(offset, pinned).max(usize::from(v.has_unhydrated_prefix()));
         }
         unfilled
     }
