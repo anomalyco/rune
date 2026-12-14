@@ -53,7 +53,7 @@ fn packed_node_interned_tables_preserve_inheritance_memo_reuse_and_gauge() {
         } else {
             Spring::new(0.42, 0.0)
         };
-        let memo_rows = memo("packed-rows", 0u32, || {
+        let memo_rows = memo("memo-root", 0u32, || {
             col().key("memo-root").padding(6.0).children((0..8).map(|i| {
                 el().key(format!("row-{i}")).size(40.0, 16.0).padding(6.0)
             }))

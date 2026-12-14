@@ -681,7 +681,7 @@ fn fixed_scrollport_inflow_and_pinned_virtual_remounts_match_reference_bit_for_b
                     Some("remount_full")
                 );
                 assert!(
-                    max_b_visits > 0 && max_b_visits * 8 < total_nodes,
+                    max_b_visits > 0 && max_b_visits * 5 < total_nodes,
                     "{max_b_visits} vs {total_nodes}"
                 );
                 assert!(

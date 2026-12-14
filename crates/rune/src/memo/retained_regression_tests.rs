@@ -131,7 +131,7 @@ fn virtual_region_view(s: &VirtualRegionState, _: &mut Cx<VirtualRegionState>) -
     s.root_views.fetch_add(1, Ordering::Relaxed);
     let r0b = Arc::clone(&s.row0_builds);
     let r40b = Arc::clone(&s.row40_builds);
-    region("vlist-wrap", || {
+    region("vp", || {
         col()
             .key("vp")
             .size(300.0, 200.0)
@@ -285,7 +285,7 @@ fn scrolled_virtual_rows_anchor_does_not_jump_across_isolated_splice() {
             break;
         }
     }
-    let y0 = find_live(&rt.elements(), "transcript-vp").unwrap().scrolled[1];
+    let y0 = find_live(&rt.elements(), "transcript").unwrap().scrolled[1];
     assert!(y0 > 0.0, "expected scrolled viewport, got {y0}");
     let views0 = root_views.load(Ordering::Relaxed);
 
@@ -296,7 +296,7 @@ fn scrolled_virtual_rows_anchor_does_not_jump_across_isolated_splice() {
             s.status.invalidate();
         });
         rt.frame(1.0 / 60.0);
-        let y_now = find_live(&rt.elements(), "transcript-vp").unwrap().scrolled[1];
+        let y_now = find_live(&rt.elements(), "transcript").unwrap().scrolled[1];
         assert!(
             (y_now - y0).abs() <= 0.01,
             "isolated splice step {step} shifted scrolled sibling from {y0} to {y_now}"

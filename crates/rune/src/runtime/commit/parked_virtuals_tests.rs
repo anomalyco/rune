@@ -895,6 +895,7 @@ fn virtuals_and_scene_gauges_track_active_parked_and_rest_bytes() {
 
     let mut rt = Runtime::new(App { tab: 0, rows: 512 }, view, (400.0, 300.0), Env::new(true, 1.0));
     rt.frame(0.0);
+    rt.commit.sync_virtuals_gauge();
     let live_virtuals = super::virtuals_estimated_bytes(
         &rt.commit.virtuals,
         &rt.commit.recent_virtuals,

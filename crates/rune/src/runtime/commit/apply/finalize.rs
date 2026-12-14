@@ -216,6 +216,7 @@ impl RuntimeCore {
         scratch.prev_summary = next_summary;
         scratch.last_apply_scene_gen = Some(self.scene.mutation_gen());
         self.commit.apply_scratch = scratch;
+        let had_reused = !memo_reused.is_empty();
         let frozen_texts = (!self.edit.selectable.frozen_texts.is_empty())
             .then_some(&self.edit.selectable.frozen_texts);
         self.commit.memo.commit_flattened_with_frozen(
@@ -306,6 +307,11 @@ impl RuntimeCore {
             above_fit_styles,
             root_authored_height,
         );
+        if (had_reused && self.stats.layout_commit_kind != Some("remount_bounded"))
+            || matches!(kind, relayout::CommitKind::Relayout)
+        {
+            self.text.touch_kept_layouts();
+        }
         self.text.end_commit();
         self.commit.text_epoch = self.text.text_epoch();
         self.commit.memo.committed_text_epoch = self.commit.text_epoch;

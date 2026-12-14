@@ -23,6 +23,8 @@ mod boundary_scoping_tests;
 pub(super) mod eligibility;
 mod emit;
 #[cfg(test)]
+mod scratch_tests;
+#[cfg(test)]
 mod tests;
 
 pub(in crate::runtime) use boundary::RemountBoundaryEnv;

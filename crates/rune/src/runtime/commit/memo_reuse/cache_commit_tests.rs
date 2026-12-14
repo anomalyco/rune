@@ -197,7 +197,15 @@ fn virtual_list_scrolled_empty_then_remounted_rebases_span_for_subsequent_memo_r
     settle(&mut rt_m);
     settle(&mut rt_f);
 
-    // Initially scrolled at y = 0, well above the 800 pt spacer: list shrinks to a 1-node span.
+    // Scroll past the list and its trailing overscan so the list shrinks to a 1-node span.
+    for rt in [&mut rt_m, &mut rt_f] {
+        rt.update_if(|_, tx| {
+            tx.instant();
+            tx.scroll_to_y("vp", 1960.0);
+            false
+        });
+        settle_step(rt);
+    }
     let list_path = rt_m
         .commit
         .virtuals()
@@ -260,8 +268,8 @@ fn virtual_list_scrolled_empty_then_remounted_rebases_span_for_subsequent_memo_r
     );
     assert_parity(&rt_m, &rt_f, "rebuild-memo-reuse-after-empty-remount");
 
-    // Scroll completely off-screen (`len == 1`) and back onto screen (`len > 1`), then reuse again.
-    for y in [0.0_f32, 860.0_f32] {
+    // Scroll completely off-screen past trailing overscan (`len == 1`) and back onto screen (`len > 1`), then reuse again.
+    for y in [1960.0_f32, 860.0_f32] {
         for rt in [&mut rt_m, &mut rt_f] {
             rt.update_if(|_, tx| {
                 tx.instant();

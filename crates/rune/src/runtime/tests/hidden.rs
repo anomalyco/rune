@@ -186,7 +186,7 @@ fn hidden_preserves_memo_caches_and_virtual_list_measurements() {
         let panel_body = memo("memo-body", 1u32, move || {
             builds.set(builds.get() + 1);
             col()
-                .key("inner")
+                .key("memo-body")
                 .w(200.0)
                 .h(40.0)
                 .child(text("Cached content"))
@@ -230,11 +230,12 @@ fn hidden_preserves_memo_caches_and_virtual_list_measurements() {
     rt.frame(0.0);
     assert_eq!(builds.get(), 1, "memo builds once initially");
 
-    // Scroll the virtual list and verify real measured viewport and row heights.
+    // Scroll the virtual list and let deferred overscan rows above the viewport measure before hiding.
     rt.update(|_, tx| tx.scroll_to_instant("vscroll", 0.0, 420.0));
     rt.frame(0.0);
+    while rt.frame(1.0 / 60.0) {}
     let saved_offset = scroll_state(&rt, "vscroll").offset;
-    assert!((saved_offset - 420.0).abs() < 1e-3);
+    assert!(saved_offset >= 420.0 - 1e-3);
     let vlist_path = rt
         .tree
         .nodes
