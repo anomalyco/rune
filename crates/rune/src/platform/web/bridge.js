@@ -5134,7 +5134,7 @@ export function focusA11y(h, json) {
     syncFieldA11y(h.password, null, 'Password input', h.testIdAttr);
     syncFieldA11y(activeText === h.input ? h.textarea : h.input, null, 'Text input', h.testIdAttr);
     activeText.removeAttribute('aria-keyshortcuts');
-    if (f.f) activeText.setAttribute('aria-label', f.f);
+    activeText.setAttribute('aria-label', fieldOwns && f.f ? f.f : 'Text input');
     if (f.fti) {
         if (activeText.getAttribute(h.testIdAttr) !== f.fti) activeText.setAttribute(h.testIdAttr, f.fti);
     } else if (activeText.getAttribute(h.testIdAttr) !== null) {

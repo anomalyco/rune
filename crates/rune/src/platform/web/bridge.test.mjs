@@ -2758,7 +2758,7 @@ test('syncA11y and focusA11y mirror, patch, and clear aria-autocomplete on mirro
     assert.equal(h.textarea.getAttribute('aria-autocomplete'), 'inline');
 
     // Active descendant focus keeps the field's aria-autocomplete (f.fac) on textarea while option proxy omits it.
-    bridge.focusA11y(h, JSON.stringify({ o: 'option', t: 'Apple', f: 'Search fruit', fac: 'list' }));
+    bridge.focusA11y(h, JSON.stringify({ o: 'option', t: 'Apple', f: 'Search fruit', fac: 'list', te: true }));
     proxy = h.focusProxies[h.focusTurn];
     assert.equal(proxy.getAttribute('role'), 'option');
     assert.equal(proxy.getAttribute('aria-autocomplete'), null);
@@ -12314,24 +12314,29 @@ test('focusA11y enforces WAI-ARIA 1.2 single-owner aria-owns while preserving ho
         assert.equal(h.input.getAttribute('aria-owns'), null);
         assert.equal(h.input.getAttribute('aria-activedescendant'), null);
 
-        // 2. Named non-editable tree/grid (f.f present, f.te absent): stays owned by canvas, NOT inert textarea.
+        // 2. Named non-editable tree/grid (f.f present, f.te absent): stays owned by canvas, NOT inert textarea,
+        //    and never leaks the tree's label onto the hidden textarea.
         bridge.focusA11y(h, JSON.stringify({ id: 'tree-1', o: 'treeitem', t: 'src', co: 'tree', f: 'Workspace Files', r: [10, 40, 180, 24] }));
         active = h.focusProxies[h.focusTurn];
         assert.equal(canvas.getAttribute('aria-owns'), `host-drawer host-tooltip ${cid}`);
         assert.equal(canvas.getAttribute('aria-activedescendant'), active.id);
         assert.equal(h.textarea.getAttribute('aria-owns'), null);
         assert.equal(h.textarea.getAttribute('aria-activedescendant'), null);
+        assert.equal(h.textarea.getAttribute('aria-label'), 'Text input', 'non-editable tree must not label hidden textarea');
         assert.equal(h.input.getAttribute('aria-owns'), null);
         assert.equal(h.input.getAttribute('aria-activedescendant'), null);
 
-        // 3. Unlabeled editable combobox/field (f.te: true, f.f empty): ownership & aria-activedescendant
-        //    move solely to textarea; canvas keeps pre-existing host tokens without focusContainer id.
+        // 3. Labeled editable field labels textarea, then moving to an unlabeled editable combobox/field
+        //    (f.te: true, f.f empty) resets textarea aria-label to the default 'Text input' and keeps ownership on textarea.
+        bridge.focusA11y(h, JSON.stringify({ id: 'opt-0', o: 'option', t: 'Prior', f: 'Prior Filter', te: true, r: [10, 50, 200, 28] }));
+        assert.equal(h.textarea.getAttribute('aria-label'), 'Prior Filter');
         bridge.focusA11y(h, JSON.stringify({ id: 'opt-1', o: 'option', t: 'Apple', f: '', te: true, r: [10, 56, 200, 28] }));
         active = h.focusProxies[h.focusTurn];
         assert.equal(canvas.getAttribute('aria-owns'), 'host-drawer host-tooltip');
         assert.equal(canvas.getAttribute('aria-activedescendant'), null);
         assert.equal(h.textarea.getAttribute('aria-owns'), cid);
         assert.equal(h.textarea.getAttribute('aria-activedescendant'), active.id);
+        assert.equal(h.textarea.getAttribute('aria-label'), 'Text input', 'unlabeled editable field resets stale textarea label');
         assert.equal(h.input.getAttribute('aria-owns'), null);
         assert.equal(h.input.getAttribute('aria-activedescendant'), null);
 
